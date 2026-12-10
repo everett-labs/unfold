@@ -1,0 +1,55 @@
+{
+  "schema_version": 1,
+  "fixtures": [
+    {
+      "name": "EXT_CRASH_250IV",
+      "file": "ext_crash_250iv.json",
+      "category": "EXTREME"
+    },
+    {
+      "name": "EXT_SHORT_SQUEEZE",
+      "file": "ext_short_squeeze.json",
+      "category": "EXTREME"
+    },
+    {
+      "name": "EXT_BIMODAL_EVENT",
+      "file": "ext_bimodal_event.json",
+      "category": "EXTREME"
+    },
+    {
+      "name": "EXT_LIMIT_UP_FUT",
+      "file": "ext_limit_up_fut.json",
+      "category": "EXTREME"
+    },
+    {
+      "name": "EXT_ULTRA_LOW_VOL",
+      "file": "ext_ultra_low_vol.json",
+      "category": "EXTREME"
+    },
+    {
+      "name": "EXT_5MIN_0DTE",
+      "file": "ext_5min_0dte.json",
+      "category": "EXTREME"
+    },
+    {
+      "name": "SYN_AMERICAN_DISCRETE_DIV",
+      "file": "syn_american_discrete_div.json",
+      "category": "SYN_US_EQUITY"
+    },
+    {
+      "name": "SYN_CRYPTO_INVERSE_PURE",
+      "file": "syn_crypto_inverse_pure.json",
+      "category": "SYN_CRYPTO_INV"
+    },
+    {
+      "name": "SYN_FUTURES_STYLE_MARGIN",
+      "file": "syn_futures_style_margin.json",
+      "category": "SYN_FUT_MARGIN"
+    },
+    {
+      "name": "SYN_DIRTY_PARITY_AND_POISON",
+      "file": "syn_dirty_parity_and_poison.json",
+      "category": "SYN_STRESS"
+    }
+  ]
+}

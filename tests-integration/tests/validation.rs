@@ -1,0 +1,196 @@
+// Copyright 2026 Everett Labs Developers
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+//! Input/config validation, contract boundary, and regression tests for `unfold-core`.
+
+use std::fs;
+use std::path::Path;
+
+use serde::Deserialize;
+use unfold_core::ContractSpec;
+use unfold_core::ErrorKind;
+use unfold_core::ExerciseStyle;
+use unfold_core::FitConfig;
+use unfold_core::OptionChain;
+use unfold_core::QuoteRow;
+use unfold_core::QuoteSide;
+use unfold_core::SettlementKind;
+use unfold_core::UnderlyingKind;
+use unfold_core::unfold;
+
+#[derive(Deserialize)]
+struct FixtureInputOnly {
+    input: OptionChain,
+}
+
+fn load_fixture(name: &str) -> OptionChain {
+    let p = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .unwrap()
+        .join("fixtures")
+        .join(format!("{}.json", name.to_ascii_lowercase()));
+    let raw = fs::read_to_string(&p).unwrap_or_else(|e| panic!("read {p:?}: {e}"));
+    let fx: FixtureInputOnly = serde_json::from_str(&raw).expect("parse fixture");
+    fx.input
+}
+
+#[test]
+fn test_validation_rejects_malformed_inputs_and_configs() {
+    let base = load_fixture("SYN_AMERICAN_DISCRETE_DIV");
+
+    // 1. eep_tree_steps = 0 must return InvalidInput instead of panicking
+    let cfg = FitConfig {
+        eep_tree_steps: 0,
+        ..FitConfig::default()
+    };
+    let err = unfold(&base, Some(cfg)).unwrap_err();
+    assert_eq!(err.kind(), ErrorKind::InvalidInput);
+
+    // 2. Non-positive tail parameters must return InvalidInput
+    let mut cfg = FitConfig::default();
+    cfg.qp.right_tail_lambda = Some(0.0);
+    let err = unfold(&base, Some(cfg)).unwrap_err();
+    assert_eq!(err.kind(), ErrorKind::InvalidInput);
+
+    let mut cfg = FitConfig::default();
+    cfg.qp.left_tail_alpha = Some(1.0);
+    let err = unfold(&base, Some(cfg)).unwrap_err();
+    assert_eq!(err.kind(), ErrorKind::InvalidInput);
+
+    // 3. Unsupported inverse combinations must return InvalidInput
+    let mut bad_inv_am = base.clone();
+    bad_inv_am.spec = ContractSpec {
+        exercise: ExerciseStyle::American,
+        underlying: UnderlyingKind::Spot,
+        settlement: SettlementKind::Inverse,
+        quote_side: QuoteSide::Otm,
+        ..ContractSpec::crypto_inverse()
+    };
+    assert_eq!(
+        unfold(&bad_inv_am, None).unwrap_err().kind(),
+        ErrorKind::InvalidInput
+    );
+
+    let mut bad_inv_both = base.clone();
+    bad_inv_both.spec = ContractSpec {
+        quote_side: QuoteSide::Both,
+        ..ContractSpec::crypto_inverse()
+    };
+    assert_eq!(
+        unfold(&bad_inv_both, None).unwrap_err().kind(),
+        ErrorKind::InvalidInput
+    );
+
+    // 4. Zero tick must return InvalidInput
+    let mut zero_tick = base.clone();
+    zero_tick.rows[0].tick = 0.0;
+    assert_eq!(
+        unfold(&zero_tick, None).unwrap_err().kind(),
+        ErrorKind::InvalidInput
+    );
+
+    // 5. Conflicting T for same expiry label must return InvalidInput
+    let mut conflict_t = base.clone();
+    let exp0 = conflict_t.rows[0].expiry.clone();
+    for r in &mut conflict_t.rows {
+        if r.expiry == exp0 {
+            r.t += 0.01;
+            break;
+        }
+    }
+    assert_eq!(
+        unfold(&conflict_t, None).unwrap_err().kind(),
+        ErrorKind::InvalidInput
+    );
+
+    // 6. Distinct expiry labels sharing identical T must return InvalidInput
+    let mut dup_t = base.clone();
+    let t0 = dup_t.rows[0].t;
+    dup_t.rows.push(QuoteRow {
+        contract_id: "DUP-T-C".into(),
+        expiry: "DUP-EXPIRY".into(),
+        t: t0,
+        k: 100.0,
+        is_call: true,
+        bid: 1.0,
+        ask: 1.1,
+        tick: 0.01,
+        bid_size: 1.0,
+        ask_size: 1.0,
+        public_forward: None,
+    });
+    assert_eq!(
+        unfold(&dup_t, None).unwrap_err().kind(),
+        ErrorKind::InvalidInput
+    );
+}
+
+#[test]
+fn test_skipped_audit_returns_none() {
+    let base = load_fixture("EXT_BIMODAL_EVENT");
+    let cfg = FitConfig {
+        run_audit: false,
+        ..FitConfig::default()
+    };
+    let out = unfold(&base, Some(cfg)).expect("fit with run_audit=false");
+    assert!(out.audit.is_none());
+}
+
+#[test]
+fn test_inverse_partial_public_forward_uses_parity_for_missing_expiries() {
+    let mut chain = load_fixture("SYN_CRYPTO_INVERSE_PURE");
+    let base_out = unfold(&chain, None).expect("baseline inverse fit");
+    let f_base = base_out.surface.carry().f.clone();
+
+    // Supply public_forward ONLY on expiry 0
+    let exp0 = base_out.surface.expiries()[0].clone();
+    for r in &mut chain.rows {
+        if r.expiry == exp0 {
+            r.public_forward = Some(f_base[0]);
+        }
+    }
+    let mixed_out = unfold(&chain, None).expect("mixed inverse fit");
+    let f_mixed = &mixed_out.surface.carry().f;
+
+    // Later expiries must still match parity forwards (NOT flat-extrapolated to f_base[0])
+    for j in 0..f_base.len() {
+        let rel = (f_mixed[j] - f_base[j]).abs() / f_base[j];
+        assert!(
+            rel < 1e-4,
+            "expiry {j}: mixed F={} diverged from parity F={}",
+            f_mixed[j],
+            f_base[j]
+        );
+    }
+}
+
+#[test]
+fn test_discrete_dividend_cash_is_expiry_invariant() {
+    let chain = load_fixture("SYN_AMERICAN_DISCRETE_DIV");
+    let out = unfold(&chain, None).expect("american discrete div fit");
+    let carry = out.surface.carry();
+    let n = out.surface.n_expiries();
+    assert!(n >= 2);
+
+    // Every later expiry must see the exact same (tau_k, cash_k) prefix for earlier events
+    let full_divs = carry.discrete_dividends_up_to(n - 1, 2e-4);
+    assert!(!full_divs.is_empty(), "expected at least one dividend");
+    for j in 0..(n - 1) {
+        let sub_divs = carry.discrete_dividends_up_to(j, 2e-4);
+        for (i, &(tau, cash)) in sub_divs.iter().enumerate() {
+            assert_eq!(tau, full_divs[i].0);
+            assert!((cash - full_divs[i].1).abs() < 1e-12);
+        }
+    }
+}
