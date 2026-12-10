@@ -156,7 +156,9 @@ pub fn audit_surface(
     let mut amer_worst: Option<AmericanCalendarWorst> = None;
     let is_spot_amer = surface.spec().is_american() && !surface.spec().is_futures();
 
-    let eff_amer_tol = american_tol.max(2e-5 * surface.carry().s0);
+    let s0_ref = surface.carry().s0;
+    let tick_tol = chain.map_or(0.0, |ch| (0.75 * ch.tick).min(1e-4 * s0_ref));
+    let eff_amer_tol = american_tol.max(2e-5 * s0_ref).max(tick_tol);
 
     if let Some(ch) = chain.filter(|_| is_spot_amer && n > 1) {
         let expiries = surface.expiries();
@@ -187,9 +189,10 @@ pub fn audit_surface(
                     let mut lo_v = p_lo[i];
                     let mut hi_v = p_hi[i];
                     let mut inv = lo_v - hi_v;
-                    // Re-check any candidate inversion with even/odd averaged 200/201-step trees
-                    // to eliminate O(1/N) binomial sawtooth discretization false positives.
-                    if inv > eff_amer_tol {
+                    // Re-check any candidate inversion above the noise floor that could set the
+                    // reported maximum using even/odd averaged 200/201-step trees, eliminating
+                    // O(1/N) binomial sawtooth discretization artifacts.
+                    if inv > max_amer_cal_viol.max(0.1 * eff_amer_tol) {
                         let k = common[i];
                         lo_v = 0.5
                             * (surface.american_price_slice_scalar(j, k, is_call, 200)
