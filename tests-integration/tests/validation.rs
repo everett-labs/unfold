@@ -194,3 +194,33 @@ fn test_discrete_dividend_cash_is_expiry_invariant() {
         }
     }
 }
+
+#[test]
+fn test_iv_slice_scalar_strict_inversion() {
+    let chain = load_fixture("EXT_BIMODAL_EVENT");
+    let out = unfold(&chain, None).expect("bimodal fit");
+    let surf = &out.surface;
+    let f0 = surf.carry().f[0];
+    let t0 = surf.times()[0];
+
+    // Non-positive or non-finite strike returns None
+    assert!(surf.iv_slice_scalar(0, 0.0).is_none());
+    assert!(surf.iv_slice_scalar(0, -10.0).is_none());
+    assert!(surf.iv_slice_scalar(0, f64::NAN).is_none());
+
+    // Whenever iv_slice_scalar returns Some(iv), re-pricing with Black-76 matches spline price
+    for mult in [0.75, 0.85, 0.95, 1.0, 1.05, 1.15, 1.30] {
+        let k = f0 * mult;
+        let c_surf = surf.normalized_call_slice_scalar(0, mult);
+        if let Some(iv) = surf.iv_slice_scalar(0, k) {
+            let c_rt = unfold_core::black::normalized_call_from_w(mult, iv * iv * t0);
+            assert!(
+                (c_rt - c_surf).abs() < 1e-9,
+                "mult={mult}: round-trip mismatch c_rt={c_rt} vs c_surf={c_surf}"
+            );
+        }
+        // Smoothed IV always remains finite and positive
+        let iv_sm = surf.iv_smoothed_slice_scalar(0, k);
+        assert!(iv_sm.is_finite() && iv_sm > 0.0);
+    }
+}

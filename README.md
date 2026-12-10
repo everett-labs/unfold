@@ -53,7 +53,7 @@ fn run(rows: Vec<QuoteRow>) -> Result<()> {
 
     let f0 = out.surface.carry().f[0];
     let atm_density = out.surface.density_at_strike_scalar(0, f0);
-    let atm_iv = out.surface.iv_slice_scalar(0, f0);
+    let atm_iv = out.surface.iv_slice_scalar(0, f0).expect("ATM IV");
     println!("F={f0:.4}, p(F)={atm_density:.6}, ATM IV={:.2}%", atm_iv * 100.0);
     Ok(())
 }

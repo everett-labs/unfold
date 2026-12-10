@@ -54,7 +54,9 @@ fn active_iv_grid(surf: &unfold_core::SplineSurface, j: usize) -> Vec<f64> {
     (0..31)
         .map(|i| {
             let k = -1.5 * s_atm + (3.0 * s_atm) * (i as f64 / 30.0);
-            surf.iv_slice_scalar(j, fj * k.exp()) * 100.0
+            surf.iv_slice_scalar(j, fj * k.exp())
+                .expect("active-band IV must invert")
+                * 100.0
         })
         .collect()
 }

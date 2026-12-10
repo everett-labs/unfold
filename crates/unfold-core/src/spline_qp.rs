@@ -432,7 +432,7 @@ impl SplineSurface {
             let fj = surf.carry.f[j];
             let tj = surf.times[j];
             for i in 0..m {
-                let iv_ji = surf.iv_slice_scalar(j, fj * surf.x_grid[i]);
+                let iv_ji = surf.iv_smoothed_slice_scalar(j, fj * surf.x_grid[i]);
                 let w_raw = iv_ji * iv_ji * tj;
                 let prev = surf.w_grid[j * m + i];
                 let dw = (w_raw - prev).clamp(dw_min, dw_max);
@@ -626,22 +626,39 @@ impl SplineSurface {
             + alpha * self.normalized_call_slice_scalar(hi, x)
     }
 
-    /// Exact unblended European implied volatility inverted directly from spline price `c_j(K/F)`.
+    /// Strict European implied volatility inverted directly from the fitted spline price
+    /// `c_j(K/F)`.
+    ///
+    /// Returns `None` if `K <= 0`, the spline has negligible/zero time value in the extreme wings,
+    /// or Black-76 inversion fails. Unlike [`Self::iv_smoothed_slice_scalar`], this never blends
+    /// with or silently falls back to the Stage-1 wing prior, so `Some(iv)` is always consistent
+    /// with [`Self::european_price_slice_scalar`].
     #[inline]
-    pub fn iv_exact_slice_scalar(&self, j: usize, k: f64) -> f64 {
+    pub fn iv_slice_scalar(&self, j: usize, k: f64) -> Option<f64> {
+        if !k.is_finite() || k <= 0.0 {
+            return None;
+        }
         let x = k / self.carry.f[j];
         let c = self.normalized_call_slice_scalar(j, x);
         let iv_sp = implied_vol_from_normalized_call(x, c, self.times[j]);
-        if iv_sp.is_finite() && iv_sp > 1e-4 {
-            iv_sp
-        } else {
-            self.prior.iv(j, x.ln())
-        }
+        (iv_sp.is_finite() && iv_sp > 1e-4).then_some(iv_sp)
     }
 
-    /// C1 tail-blended European implied volatility at expiry `j` and strike `K`.
+    /// Internal exact IV with prior fallback used only as the volatility input to the American EEP
+    /// tree.
     #[inline]
-    pub fn iv_slice_scalar(&self, j: usize, k: f64) -> f64 {
+    pub(crate) fn iv_for_eep_scalar(&self, j: usize, k: f64) -> f64 {
+        self.iv_slice_scalar(j, k)
+            .unwrap_or_else(|| self.prior.iv(j, (k / self.carry.f[j]).max(1e-12).ln()))
+    }
+
+    /// C1 tail-smoothed European implied volatility at expiry `j` and strike `K`.
+    ///
+    /// Smoothly blends the spline-implied volatility into the shifted Stage-1 wing prior when
+    /// normalized OTM time value falls below `6e-5`, guaranteeing a finite, smooth far-wing IV
+    /// curve at the cost of diverging from [`Self::european_price_slice_scalar`] in the far wings.
+    #[inline]
+    pub fn iv_smoothed_slice_scalar(&self, j: usize, k: f64) -> f64 {
         let x = k / self.carry.f[j];
         let c = self.normalized_call_slice_scalar(j, x);
         let otm_tv = if x >= 1.0 { c } else { c - (1.0 - x) };
@@ -703,7 +720,7 @@ impl SplineSurface {
         if !self.spec.is_american() {
             return v_euro;
         }
-        let sigma = self.iv_exact_slice_scalar(j, k);
+        let sigma = self.iv_for_eep_scalar(j, k);
         let t_j = self.times[j];
         if self.spec.is_futures() {
             let f_j = self.carry.f[j];
@@ -804,7 +821,7 @@ impl SplineSurface {
                 .iter()
                 .map(|&(k, ic)| {
                     let v_euro = self.european_price_slice_scalar(j, k, ic);
-                    let sig = self.iv_exact_slice_scalar(j, k);
+                    let sig = self.iv_for_eep_scalar(j, k);
                     let (_, _, eep) = american_eep_single(
                         f_j,
                         k,
@@ -847,7 +864,7 @@ impl SplineSurface {
             .iter()
             .map(|&(k, ic)| {
                 let v_euro = self.european_price_slice_scalar(j, k, ic);
-                let sig = self.iv_exact_slice_scalar(j, k);
+                let sig = self.iv_for_eep_scalar(j, k);
                 let (_, _, eep) = if j > 0 {
                     let (vt, vw) = self.strike_var_schedule_one(j, k);
                     american_eep_single(

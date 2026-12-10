@@ -26,6 +26,7 @@ use std::path::PathBuf;
 
 use serde::Deserialize;
 use unfold_core::OptionChain;
+use unfold_core::black::normalized_call_from_w;
 use unfold_core::unfold;
 
 #[derive(Deserialize)]
@@ -240,10 +241,22 @@ fn verify_fixture(path: &Path) -> Result<(), String> {
     let mut max_am_t = 0.0_f64;
     for (j, sl) in exp.slices.iter().enumerate() {
         let dens_scale = sl.density.iter().copied().fold(1.0_f64, f64::max);
+        let tj = out.surface.times()[j];
         for (i, (&k, &x)) in sl.k.iter().zip(&sl.x).enumerate() {
             let c_got = out.surface.normalized_call_slice_scalar(j, x);
             let d_got = out.surface.density_slice_scalar(j, x);
-            let iv_got = out.surface.iv_slice_scalar(j, k);
+            let iv_got = out.surface.iv_smoothed_slice_scalar(j, k);
+            if let Some(iv_exact) = out.surface.iv_slice_scalar(j, k) {
+                let x_actual = k / carry.f[j];
+                let c_actual = out.surface.normalized_call_slice_scalar(j, x_actual);
+                let c_rt = normalized_call_from_w(x_actual, iv_exact * iv_exact * tj);
+                let rt_err = (c_rt - c_actual).abs();
+                if !rt_err.is_finite() || rt_err > 1e-8 {
+                    errs.push(format!(
+                        "slice {j} K={k}: exact IV round-trip err {rt_err:.2e} > 1e-8"
+                    ));
+                }
+            }
             update_max_checked(
                 &mut max_c_err,
                 (c_got - sl.c_norm[i]).abs(),
@@ -351,8 +364,14 @@ fn verify_fixture(path: &Path) -> Result<(), String> {
     }
     if extra.require_right_skew {
         let f0 = carry.f[0];
-        let iv_lo = out.surface.iv_slice_scalar(0, 0.90 * f0);
-        let iv_hi = out.surface.iv_slice_scalar(0, 1.15 * f0);
+        let iv_lo = out
+            .surface
+            .iv_slice_scalar(0, 0.90 * f0)
+            .unwrap_or(f64::NAN);
+        let iv_hi = out
+            .surface
+            .iv_slice_scalar(0, 1.15 * f0)
+            .unwrap_or(f64::NAN);
         if !iv_hi.is_finite() || !iv_lo.is_finite() || iv_hi <= iv_lo {
             errs.push(format!(
                 "expected right skew (iv_hi={iv_hi:.4} <= iv_lo={iv_lo:.4})"

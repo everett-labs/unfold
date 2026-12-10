@@ -335,7 +335,7 @@ impl UnfoldEngine {
                     let f_j = carry_cur.f[j];
                     let r_j = carry_cur.r[j];
                     for r in rows {
-                        let sig = ref_surf.iv_exact_slice_scalar(j, r.k);
+                        let sig = ref_surf.iv_for_eep_scalar(j, r.k);
                         let (_, _, eep) = american_eep_single(
                             f_j,
                             r.k,
@@ -372,7 +372,7 @@ impl UnfoldEngine {
                     };
                     let cs = cs_opt.as_ref().unwrap();
                     for r in rows {
-                        let sig = ref_surf.iv_exact_slice_scalar(j, r.k);
+                        let sig = ref_surf.iv_for_eep_scalar(j, r.k);
                         let (_, _, eep) = if j > 0 {
                             let (vt, vw) = ref_surf.strike_var_schedule_one(j, r.k);
                             american_eep_single(
