@@ -1170,6 +1170,10 @@ pub fn detect_otm_static_outliers(
             let w_l = 1.0 - w_r;
             let chord_hi = w_l * cal + w_r * car;
             let viol_up = (cbm - chord_hi) / tm.max(1e-12);
+            let same_side = (xr < 1.0 - 1e-12) || (xl >= 1.0 - 1e-12);
+            if same_side && viol_up > 0.0 {
+                max_mono_ticks = max_mono_ticks.max(viol_up);
+            }
             if viol_up > 1.0 {
                 outlier_ids.insert(idm.to_string());
                 up_flagged.insert(idm);

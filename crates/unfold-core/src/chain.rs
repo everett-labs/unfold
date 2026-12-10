@@ -162,7 +162,7 @@ impl ContractSpec {
     pub fn cn_index() -> Self {
         Self {
             exercise: ExerciseStyle::European,
-            underlying: UnderlyingKind::Spot,
+            underlying: UnderlyingKind::Futures,
             settlement: SettlementKind::Linear,
             quote_side: QuoteSide::Otm,
             premium_style: PremiumStyle::Upfront,

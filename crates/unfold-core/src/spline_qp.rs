@@ -168,7 +168,7 @@ pub fn build_common_x_grid(
         .max(1e-12)
         .sqrt();
 
-    let k_min = (k_min_listed - 0.12).min(-0.45).min(-2.5 * max_s).max(-2.8);
+    let k_min = (k_min_listed - 0.12).min(-0.45).min(-2.5 * max_s).max(-4.6);
     let k_max_cap = 2.0_f64.max((k_max_listed + 0.15).min(2.8));
     let k_max = (k_max_listed + 0.14)
         .max(0.45)
