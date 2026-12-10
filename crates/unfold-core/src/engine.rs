@@ -371,40 +371,23 @@ impl UnfoldEngine {
                         cfg.eep_tree_steps
                     };
                     let cs = cs_opt.as_ref().unwrap();
+                    let var_sched = (j > 0).then(|| ref_surf.atm_var_schedule(j));
                     for r in rows {
                         let sig = ref_surf.iv_for_eep_scalar(j, r.k);
-                        let (_, _, eep) = if j > 0 {
-                            let (vt, vw) = ref_surf.strike_var_schedule_one(j, r.k);
-                            american_eep_single(
-                                carry_cur.s0,
-                                r.k,
-                                t_j,
-                                carry_cur.r[j],
-                                q_use,
-                                sig,
-                                r.is_call,
-                                eff_steps,
-                                &divs,
-                                Some(carry_cur.f[j]),
-                                Some(cs),
-                                Some((vt, &vw)),
-                            )
-                        } else {
-                            american_eep_single(
-                                carry_cur.s0,
-                                r.k,
-                                t_j,
-                                carry_cur.r[j],
-                                q_use,
-                                sig,
-                                r.is_call,
-                                eff_steps,
-                                &divs,
-                                Some(carry_cur.f[j]),
-                                Some(cs),
-                                None,
-                            )
-                        };
+                        let (_, _, eep) = american_eep_single(
+                            carry_cur.s0,
+                            r.k,
+                            t_j,
+                            carry_cur.r[j],
+                            q_use,
+                            sig,
+                            r.is_call,
+                            eff_steps,
+                            &divs,
+                            Some(carry_cur.f[j]),
+                            Some(cs),
+                            var_sched,
+                        );
                         out_all.insert(r.contract_id.clone(), eep);
                         if r.is_call {
                             out_c.insert(r.contract_id.clone(), eep);

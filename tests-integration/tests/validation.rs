@@ -337,3 +337,105 @@ fn test_american_deep_itm_put_no_calendar_ratchet() {
         );
     }
 }
+
+#[test]
+fn test_american_long_itm_put_immune_to_short_wing_skew() {
+    use unfold_core::american::american_eep_single;
+
+    let s0 = 350.0_f64;
+    let r = 0.05_f64;
+    let q = 0.003_f64;
+    let tick = 0.01_f64;
+
+    // Short-dated expiries carry steep right-wing call skew (like a bullion/commodity ETF),
+    // while the 2Y expiry has a nearly flat ~25% smile. A fixed-strike variance clock would
+    // feed the short-dated far-wing IV (~60%) into the front of the 2Y tree, inflating deep-ITM
+    // American puts above their market ask; an ATM variance clock keeps them inside bid-ask.
+    let expiries = [
+        ("2026-12-24", 0.04_f64, 0.26_f64, 1.30_f64),
+        ("2027-01-22", 0.12_f64, 0.26_f64, 0.70_f64),
+        ("2027-06-18", 0.52_f64, 0.25_f64, 0.20_f64),
+        ("2029-01-19", 2.10_f64, 0.25_f64, 0.03_f64),
+    ];
+    let mut rows = Vec::new();
+    for (exp, t, atm_vol, right_skew) in expiries {
+        let f = s0 * ((r - q) * t).exp();
+        for ki in 280..=490 {
+            if ki % 10 != 0 {
+                continue;
+            }
+            let k = ki as f64;
+            let lk = (k / f).ln();
+            let sigma = (atm_vol + right_skew * lk.max(0.0) + 0.12 * lk * lk).clamp(0.18, 0.75);
+            for is_call in [true, false] {
+                let (v_am, _, _) = american_eep_single(
+                    s0,
+                    k,
+                    t,
+                    r,
+                    q,
+                    sigma,
+                    is_call,
+                    150,
+                    &[],
+                    Some(f),
+                    None,
+                    None,
+                );
+                let hs = if (is_call && k >= f) || (!is_call && k < f) {
+                    (0.015 * v_am).clamp(0.05, 0.50)
+                } else {
+                    1.00
+                };
+                let bid = (v_am - hs).max(tick);
+                let ask = v_am + hs;
+                rows.push(QuoteRow {
+                    contract_id: format!("SYN_SKEW_{exp}_{}_{ki}", if is_call { "C" } else { "P" }),
+                    expiry: exp.to_string(),
+                    t,
+                    k,
+                    is_call,
+                    bid,
+                    ask,
+                    bid_size: 10.0,
+                    ask_size: 10.0,
+                    tick,
+                    public_forward: None,
+                });
+            }
+        }
+    }
+
+    let chain = OptionChain {
+        underlying: "SYN_AMER_SKEW".to_string(),
+        snapshot_utc: "2026-12-10T16:00:00Z".to_string(),
+        currency: "USD".to_string(),
+        tick,
+        spec: ContractSpec::us_equity(),
+        spot_ref: Some(s0),
+        rows,
+    };
+
+    let out = unfold(&chain, None).expect("american skew fit");
+    let audit = out.audit.as_ref().expect("audit report");
+    assert!(audit.passed, "audit failed: {audit:?}");
+
+    let surf = &out.surface;
+    let j = expiries.len() - 1;
+    let deep_puts: Vec<&QuoteRow> = chain
+        .rows
+        .iter()
+        .filter(|row| row.expiry == "2029-01-19" && !row.is_call && row.k >= 440.0)
+        .collect();
+    let contracts: Vec<(f64, bool)> = deep_puts.iter().map(|row| (row.k, false)).collect();
+    let model_px = surf.american_price_slice_batch(j, &contracts, 150);
+    for (row, px) in deep_puts.iter().zip(model_px) {
+        let overshoot = (px - row.ask).max(0.0);
+        assert!(
+            overshoot <= 0.15,
+            "K={} deep-ITM put inflated above ask: model={px:.3} > ask={:.3} (overshoot={overshoot:.3})",
+            row.k,
+            row.ask
+        );
+    }
+}

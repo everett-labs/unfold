@@ -27,7 +27,6 @@ use exn::ResultExt;
 use crate::american::CarryScheduleRef;
 use crate::american::american_eep_single;
 use crate::black::implied_vol_from_normalized_call;
-use crate::black::interp_clamped;
 use crate::black::normalized_call_from_w;
 use crate::black::normalized_vega_sigma;
 use crate::carry::CarryCurve;
@@ -234,9 +233,8 @@ pub struct SplineSurface {
     theta_clock: Option<Pchip>,
     tail_delta_l: Vec<f64>,
     tail_delta_r: Vec<f64>,
-    /// Precomputed expiry-independent variance clock `W_grid` of shape `(n_expiries + 1) x
-    /// n_grid`.
-    w_grid: Vec<f64>,
+    /// Precomputed expiry-independent ATM variance clock `W_atm` of length `n_expiries + 1`.
+    w_atm: Vec<f64>,
     t_knots_all: Vec<f64>,
 }
 
@@ -298,7 +296,7 @@ impl SplineSurface {
             theta_clock: None,
             tail_delta_l: vec![0.0; n],
             tail_delta_r: vec![0.0; n],
-            w_grid: vec![0.0; (n + 1) * m],
+            w_atm: vec![0.0; n + 1],
             t_knots_all: Vec::with_capacity(n + 1),
         };
 
@@ -411,7 +409,9 @@ impl SplineSurface {
             }
         }
 
-        // Precompute expiry-independent monotone variance clock W_grid: (n + 1) x m
+        // Precompute expiry-independent monotone ATM variance clock W_atm: length (n + 1).
+        // Using the ATM total-variance curve avoids poisoning short-to-long American tree
+        // steps with short-dated far-wing skew when evaluating long-dated ITM strikes.
         surf.t_knots_all.push(0.0);
         surf.t_knots_all.extend_from_slice(&surf.times);
         let mut v_samples: Vec<f64> = (0..n)
@@ -429,15 +429,10 @@ impl SplineSurface {
             let dt_j = (surf.t_knots_all[j + 1] - surf.t_knots_all[j]).max(1e-9);
             let dw_min = 0.25 * v_ref * dt_j;
             let dw_max = 3.50 * v_ref * dt_j;
-            let fj = surf.carry.f[j];
-            let tj = surf.times[j];
-            for i in 0..m {
-                let iv_ji = surf.iv_smoothed_slice_scalar(j, fj * surf.x_grid[i]);
-                let w_raw = iv_ji * iv_ji * tj;
-                let prev = surf.w_grid[j * m + i];
-                let dw = (w_raw - prev).clamp(dw_min, dw_max);
-                surf.w_grid[(j + 1) * m + i] = prev + dw;
-            }
+            let w_raw = surf.theta_atm[j];
+            let prev = surf.w_atm[j];
+            let dw = (w_raw - prev).clamp(dw_min, dw_max);
+            surf.w_atm[j + 1] = prev + dw;
         }
 
         surf
@@ -693,19 +688,10 @@ impl SplineSurface {
         scale * norm
     }
 
-    /// Build expiry-consistent strike variance clock `W[0..=j+1]` for one strike `K`.
-    pub fn strike_var_schedule_one(&self, j: usize, k: f64) -> (&[f64], Vec<f64>) {
-        let m = self.x_grid.len();
-        let x0 = self.x_grid[0];
-        let x_end = self.x_grid[m - 1];
-        let mut w = vec![0.0_f64; j + 2];
-        for idx_k in 0..=j {
-            let xk = (k / self.carry.f[idx_k]).clamp(x0, x_end);
-            let row = (idx_k + 1) * m;
-            let wk = interp_clamped(xk, &self.x_grid, &self.w_grid[row..(row + m)]);
-            w[idx_k + 1] = wk.max(w[idx_k] + 1e-10);
-        }
-        (&self.t_knots_all[..(j + 2)], w)
+    /// Expiry-consistent ATM variance clock `(T[0..=j+1], W_atm[0..=j+1])` up to expiry `j`.
+    #[inline]
+    pub fn atm_var_schedule(&self, j: usize) -> (&[f64], &[f64]) {
+        (&self.t_knots_all[..(j + 2)], &self.w_atm[..(j + 2)])
     }
 
     /// American option price at expiry `j`, strike `K` (falls back to European for European specs).
@@ -760,38 +746,21 @@ impl SplineSurface {
         };
         let (tk, dk, atk) = self.carry.term_schedule();
         let cs = CarryScheduleRef::new(&tk, &dk, &atk);
-        let (_, _, eep) = if j > 0 {
-            let (vt, vw) = self.strike_var_schedule_one(j, k);
-            american_eep_single(
-                self.carry.s0,
-                k,
-                t_j,
-                self.carry.r[j],
-                q_use,
-                sigma,
-                is_call,
-                eff_steps,
-                &divs,
-                Some(self.carry.f[j]),
-                Some(&cs),
-                Some((vt, &vw)),
-            )
-        } else {
-            american_eep_single(
-                self.carry.s0,
-                k,
-                t_j,
-                self.carry.r[j],
-                q_use,
-                sigma,
-                is_call,
-                eff_steps,
-                &divs,
-                Some(self.carry.f[j]),
-                Some(&cs),
-                None,
-            )
-        };
+        let var_sched = (j > 0).then(|| self.atm_var_schedule(j));
+        let (_, _, eep) = american_eep_single(
+            self.carry.s0,
+            k,
+            t_j,
+            self.carry.r[j],
+            q_use,
+            sigma,
+            is_call,
+            eff_steps,
+            &divs,
+            Some(self.carry.f[j]),
+            Some(&cs),
+            var_sched,
+        );
         let intr = if is_call {
             (self.carry.s0 - k).max(0.0)
         } else {
@@ -860,43 +829,26 @@ impl SplineSurface {
         let (tk, dk, atk) = self.carry.term_schedule();
         let cs = CarryScheduleRef::new(&tk, &dk, &atk);
 
+        let var_sched = (j > 0).then(|| self.atm_var_schedule(j));
         contracts
             .iter()
             .map(|&(k, ic)| {
                 let v_euro = self.european_price_slice_scalar(j, k, ic);
                 let sig = self.iv_for_eep_scalar(j, k);
-                let (_, _, eep) = if j > 0 {
-                    let (vt, vw) = self.strike_var_schedule_one(j, k);
-                    american_eep_single(
-                        self.carry.s0,
-                        k,
-                        t_j,
-                        self.carry.r[j],
-                        q_use,
-                        sig,
-                        ic,
-                        eff_steps,
-                        &divs,
-                        Some(self.carry.f[j]),
-                        Some(&cs),
-                        Some((vt, &vw)),
-                    )
-                } else {
-                    american_eep_single(
-                        self.carry.s0,
-                        k,
-                        t_j,
-                        self.carry.r[j],
-                        q_use,
-                        sig,
-                        ic,
-                        eff_steps,
-                        &divs,
-                        Some(self.carry.f[j]),
-                        Some(&cs),
-                        None,
-                    )
-                };
+                let (_, _, eep) = american_eep_single(
+                    self.carry.s0,
+                    k,
+                    t_j,
+                    self.carry.r[j],
+                    q_use,
+                    sig,
+                    ic,
+                    eff_steps,
+                    &divs,
+                    Some(self.carry.f[j]),
+                    Some(&cs),
+                    var_sched,
+                );
                 let intr = if ic {
                     (self.carry.s0 - k).max(0.0)
                 } else {
