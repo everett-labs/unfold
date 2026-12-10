@@ -245,11 +245,11 @@ fn verify_fixture(path: &Path) -> Result<(), String> {
         for (i, (&k, &x)) in sl.k.iter().zip(&sl.x).enumerate() {
             let c_got = out.surface.normalized_call_slice_scalar(j, x);
             let d_got = out.surface.density_slice_scalar(j, x);
-            let iv_got = out.surface.iv_smoothed_slice_scalar(j, k);
-            if let Some(iv_exact) = out.surface.iv_slice_scalar(j, k) {
+            let iv_got = out.surface.iv_slice_scalar(j, k).unwrap_or(f64::NAN);
+            if iv_got.is_finite() {
                 let x_actual = k / carry.f[j];
                 let c_actual = out.surface.normalized_call_slice_scalar(j, x_actual);
-                let c_rt = normalized_call_from_w(x_actual, iv_exact * iv_exact * tj);
+                let c_rt = normalized_call_from_w(x_actual, iv_got * iv_got * tj);
                 let rt_err = (c_rt - c_actual).abs();
                 if !rt_err.is_finite() || rt_err > 1e-8 {
                     errs.push(format!(

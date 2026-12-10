@@ -68,7 +68,7 @@ pub struct SplineQPConfig {
 impl Default for SplineQPConfig {
     fn default() -> Self {
         Self {
-            n_grid: 68,
+            n_grid: 76,
             quote_l2: 200.0,
             quote_l1: 160.0,
             quote_mid_l2: 0.25,
@@ -76,7 +76,7 @@ impl Default for SplineQPConfig {
             iv_smooth: 12.0,
             tenor_smooth: 2.0,
             density_smooth: 32.0,
-            density_curv: 16.0,
+            density_curv: 2.0,
             time_anchor: 0.0,
             vega_floor_ratio: 2e-3,
             solver_tol: 1e-10,
@@ -175,8 +175,8 @@ pub fn build_common_x_grid(
         .max(2.2 * max_s)
         .min(k_max_cap);
 
-    let s0_band = (3.2 * min_s).clamp(0.008, 0.14);
-    let k_atm = linspace(-s0_band, s0_band, 15, true);
+    let s0_band = (6.0 * min_s).clamp(0.012, 0.16);
+    let k_atm = linspace(-s0_band, s0_band, 21, true);
 
     let k_lo_act = (k_min + 0.04).max((-0.32_f64).min(percentile_sorted(&ks_two, 2.0) - 0.05));
     let k_hi_act = (k_max - 0.04).min(0.32_f64.max(percentile_sorted(&ks_two, 98.0) + 0.08));
@@ -1211,21 +1211,16 @@ pub fn solve_spline_qp(
             } else {
                 false
             };
-            if !is_inverse
-                && !is_itm
-                && (row.bid <= row.tick + 1e-12 || 0.5 * (row.bid + row.ask) <= 2.0 * row.tick)
-            {
-                if row.bid <= row.tick + 1e-12 && row.ask >= 5.0 * row.tick {
-                    w *= 0.08;
-                } else {
-                    w *= 0.25;
-                }
-            }
-            if !is_inverse
-                && row.ask > 2.5 * row.bid + 10.0 * row.tick
-                && (row.ask - row.bid) > 20.0 * row.tick
-            {
+            // Only downweight genuinely wide/noisy low-priced quotes; keep tight 1-2 tick
+            // liquid spreads (e.g. 0DTE 1-tick/2-tick spreads) at full weight.
+            let spread_ticks = (row.ask - row.bid) / row.tick.max(1e-12);
+            if !is_inverse && !is_itm && row.bid <= row.tick + 1e-12 && row.ask >= 5.0 * row.tick {
                 w *= 0.20;
+            } else if !is_inverse
+                && row.ask > 2.5 * row.bid + 10.0 * row.tick
+                && spread_ticks > 20.0
+            {
+                w *= 0.35;
             }
             (sc, w)
         } else {
@@ -1236,8 +1231,9 @@ pub fn solve_spline_qp(
         let is_otm_row = (row.is_call && x >= 1.0 - 1e-12) || (!row.is_call && x < 1.0 - 1e-12);
         let mid_ok = row.is_two_sided()
             && is_otm_row
-            && row.bid >= 2.0 * row.tick - 1e-12
-            && row.ask <= 4.0 * row.bid + 4.0 * row.tick;
+            && ((row.bid >= row.tick - 1e-12 && (row.ask - row.bid) <= 2.5 * row.tick)
+                || (row.bid >= 2.0 * row.tick - 1e-12
+                    && row.ask <= 4.0 * row.bid + 4.0 * row.tick));
 
         q_items.push(QItem {
             j,
@@ -1332,8 +1328,22 @@ pub fn solve_spline_qp(
         }
     }
 
-    // (C) IV adjustment smoothness D2(u) in k
+    // (C) IV adjustment smoothness: H1 slope damping D1(u) + H2 curvature D2(u) in k
     if eff_iv_smooth > 0.0 && m >= 3 {
+        // Gentle H1 slope damping prevents linear extrapolation of u(k) into unquoted wings
+        for j in 0..n {
+            for i in 0..(m - 1) {
+                let d0 = dk[i];
+                let s1 = (0.12 * eff_iv_smooth * 1e-2 / d0).sqrt();
+                let a0 = -s1 / vega_eff[j * m + i];
+                let a1 = s1 / vega_eff[j * m + i + 1];
+                let rhs = -(a0 * c_prior[j * m + i] + a1 * c_prior[j * m + i + 1]);
+                let terms = [(ic(j, i), a0), (ic(j, i + 1), a1)];
+                p_coo.add_quad(&terms, 1.0);
+                q_vec[ic(j, i)] += 2.0 * a0 * rhs;
+                q_vec[ic(j, i + 1)] += 2.0 * a1 * rhs;
+            }
+        }
         for j in 0..n {
             for i in 0..(m - 2) {
                 let d0 = dk[i];
@@ -1412,10 +1422,60 @@ pub fn solve_spline_qp(
         }
     }
 
+    // (E3) Gentle L2 density anchor to f_prior (prevents unquoted far-wing Gibbs lobes)
+    for j in 0..n {
+        let th32 = prior.theta[j].max(1e-8).powf(1.5);
+        for i in 0..m {
+            let hm = if i == 0 {
+                0.5 * h[0]
+            } else if i == m - 1 {
+                0.5 * h[m - 2]
+            } else {
+                0.5 * (h[i - 1] + h[i])
+            };
+            let wf = 4.0 * th32 * hm;
+            let col = if_(j, i);
+            p_coo.push(col, col, 2.0 * wf);
+            q_vec[col] += -2.0 * wf * f_prior[j * m + i];
+        }
+    }
+
     for j in 0..n {
         for i in 0..m {
             p_coo.push(if_(j, i), if_(j, i), 2e-8);
         }
+    }
+
+    // (F) Soft C2 continuity at left/right Robin boundaries (suppresses endpoint IV hooks)
+    let x0_b = x_grid[0];
+    let h0_b = h[0];
+    let h_end_b = h[m - 2];
+    let last_row_b = (n - 1) * m;
+    let a_l_est = cfg.left_tail_alpha.unwrap_or_else(|| {
+        let p0_pr = (c_prior[last_row_b] - (1.0 - x0_b)).max(1e-12);
+        let s0_pr = (c_prior[last_row_b + 1] - c_prior[last_row_b]) / h0_b;
+        let dp0_pr = (1.0 + s0_pr).max(1e-12);
+        (x0_b * dp0_pr / p0_pr).clamp(2.0, 35.0)
+    });
+    let lam_r_est = cfg.right_tail_lambda.unwrap_or_else(|| {
+        let c_end_pr = c_prior[last_row_b + m - 1].max(1e-12);
+        let s_end_pr = (c_prior[last_row_b + m - 1] - c_prior[last_row_b + m - 2]) / h_end_b;
+        (-s_end_pr / c_end_pr).clamp(2.0, 35.0)
+    });
+    let kl_coef = a_l_est * (a_l_est - 1.0) / (x0_b * x0_b);
+    let kr_coef = lam_r_est * lam_r_est;
+    for j in 0..n {
+        let th32 = prior.theta[j].max(1e-8).powf(1.5);
+        let w_end = (60.0 * th32).sqrt();
+        // Left: f_0 - kl_coef * (c_0 - (1 - x0)) = 0
+        let rhs_l = w_end * kl_coef * (1.0 - x0_b);
+        let terms_l = [(if_(j, 0), w_end), (ic(j, 0), -w_end * kl_coef)];
+        p_coo.add_quad(&terms_l, 1.0);
+        q_vec[if_(j, 0)] += 2.0 * w_end * rhs_l;
+        q_vec[ic(j, 0)] += 2.0 * (-w_end * kl_coef) * rhs_l;
+        // Right: f_{m-1} - kr_coef * c_{m-1} = 0
+        let terms_r = [(if_(j, m - 1), w_end), (ic(j, m - 1), -w_end * kr_coef)];
+        p_coo.add_quad(&terms_r, 1.0);
     }
 
     let p_csc = p_coo.into_csc();
@@ -1544,6 +1604,12 @@ pub fn solve_spline_qp(
                 let xj = k_val / fj;
                 let xj1 = k_val / fj1;
                 if !(xj >= x0 && xj <= x_end && xj1 >= x0 && xj1 <= x_end) {
+                    continue;
+                }
+                // Deep-ITM American puts are exercised near-immediately (dEEP/dP_eu ≈ -1),
+                // so freezing EEP from the previous iteration creates a spurious one-way upward
+                // ratchet on the paired OTM call C_{j+1}(K). Mirror the q_items ITM exclusion.
+                if !is_c && xj1 > 1.03 {
                     continue;
                 }
                 let ej = eep_map

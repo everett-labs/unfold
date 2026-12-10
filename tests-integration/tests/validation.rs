@@ -224,3 +224,105 @@ fn test_iv_slice_scalar_strict_inversion() {
         assert!(iv_sm.is_finite() && iv_sm > 0.0);
     }
 }
+
+#[test]
+fn test_american_deep_itm_put_no_calendar_ratchet() {
+    use unfold_core::ContractSpec;
+    use unfold_core::QuoteRow;
+    use unfold_core::american::american_eep_single;
+
+    let s0 = 100.0_f64;
+    let r = 0.05_f64;
+    let q = 0.008_f64;
+    let tick = 0.01_f64;
+
+    // Two long-dated expiries with downward equity skew and overlapping deep-ITM puts (K > 1.1*F).
+    // Freezing EEP on deep-ITM puts in constraint (3b) would create a one-way upward ratchet
+    // pushing far-expiry OTM calls far above their market asks.
+    let expiries = [
+        ("2027-09-30", 0.80_f64, 0.16_f64),
+        ("2029-01-19", 2.10_f64, 0.18_f64),
+    ];
+    let mut rows = Vec::new();
+    for (exp, t, atm_vol) in expiries {
+        let f = s0 * ((r - q) * t).exp();
+        for ki in 75..=145 {
+            if ki % 5 != 0 {
+                continue;
+            }
+            let k = ki as f64;
+            let lk = (k / f).ln();
+            let sigma = (atm_vol - 0.18 * lk + 0.06 * lk * lk).clamp(0.11, 0.45);
+            for is_call in [true, false] {
+                let (v_am, _, _) = american_eep_single(
+                    s0,
+                    k,
+                    t,
+                    r,
+                    q,
+                    sigma,
+                    is_call,
+                    120,
+                    &[],
+                    Some(f),
+                    None,
+                    None,
+                );
+                let hs = if (is_call && k >= f) || (!is_call && k < f) {
+                    (0.015 * v_am).clamp(0.05, 0.40)
+                } else {
+                    0.50
+                };
+                let bid = (v_am - hs).max(tick);
+                let ask = v_am + hs;
+                rows.push(QuoteRow {
+                    contract_id: format!("SYN_{exp}_{}_{ki}", if is_call { "C" } else { "P" }),
+                    expiry: exp.to_string(),
+                    t,
+                    k,
+                    is_call,
+                    bid,
+                    ask,
+                    bid_size: 10.0,
+                    ask_size: 10.0,
+                    tick,
+                    public_forward: None,
+                });
+            }
+        }
+    }
+
+    let chain = OptionChain {
+        underlying: "SYN_AMER_LEAP".to_string(),
+        snapshot_utc: "2026-12-10T16:00:00Z".to_string(),
+        currency: "USD".to_string(),
+        tick,
+        spec: ContractSpec::us_equity(),
+        spot_ref: Some(s0),
+        rows,
+    };
+
+    let out = unfold(&chain, None).expect("american LEAP fit");
+    let audit = out.audit.as_ref().expect("audit report");
+    assert!(audit.passed, "audit failed: {audit:?}");
+
+    // Far-expiry OTM calls at K=120..140 must not be ratcheted above their market asks.
+    let surf = &out.surface;
+    let j = 1usize;
+    let far_calls: Vec<&QuoteRow> = chain
+        .rows
+        .iter()
+        .filter(|row| row.expiry == "2029-01-19" && row.is_call && row.k >= 120.0 && row.k <= 140.0)
+        .collect();
+    let contracts: Vec<(f64, bool)> = far_calls.iter().map(|row| (row.k, true)).collect();
+    let model_px = surf.american_price_slice_batch(j, &contracts, 75);
+    for (row, px) in far_calls.iter().zip(model_px) {
+        let overshoot = (px - row.ask).max(0.0);
+        assert!(
+            overshoot <= 0.05,
+            "K={} call ratcheted above ask: model={px:.3} > ask={:.3} (overshoot={overshoot:.3})",
+            row.k,
+            row.ask
+        );
+    }
+}
