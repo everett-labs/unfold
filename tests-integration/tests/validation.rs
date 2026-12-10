@@ -134,6 +134,17 @@ fn test_validation_rejects_malformed_inputs_and_configs() {
         unfold(&dup_t, None).unwrap_err().kind(),
         ErrorKind::InvalidInput
     );
+
+    // 7. Duplicate (expiry, K, is_call) rows (e.g. AM/PM or adjusted series collision) must return
+    //    InvalidInput
+    let mut dup_contract = base.clone();
+    let mut cloned = dup_contract.rows[0].clone();
+    cloned.contract_id = format!("{}-COLLISION", cloned.contract_id);
+    dup_contract.rows.push(cloned);
+    assert_eq!(
+        unfold(&dup_contract, None).unwrap_err().kind(),
+        ErrorKind::InvalidInput
+    );
 }
 
 #[test]

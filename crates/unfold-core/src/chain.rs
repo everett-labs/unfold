@@ -15,6 +15,7 @@
 //! Option chain snapshots, contract specifications, and bid/ask quote rows.
 
 use std::collections::BTreeMap;
+use std::collections::HashMap;
 
 use serde::Deserialize;
 use serde::Serialize;
@@ -305,6 +306,8 @@ impl OptionChain {
         }
 
         let mut exp_time: BTreeMap<&str, f64> = BTreeMap::new();
+        let mut seen_contracts: HashMap<(&str, u64, bool), &str> =
+            HashMap::with_capacity(self.rows.len());
         for (idx, row) in self.rows.iter().enumerate() {
             if !row.t.is_finite() || row.t <= 0.0 {
                 exn::bail!(UnfoldError::invalid_input(format!(
@@ -349,6 +352,15 @@ impl OptionChain {
             } else {
                 exp_time.insert(row.expiry.as_str(), row.t);
             }
+            let key = (row.expiry.as_str(), row.k.to_bits(), row.is_call);
+            if let Some(&prev_id) = seen_contracts.get(&key) {
+                let side = if row.is_call { "call" } else { "put" };
+                exn::bail!(UnfoldError::invalid_input(format!(
+                    "duplicate {side} contract at expiry `{}` K={}: `{}` collides with `{prev_id}`",
+                    row.expiry, row.k, row.contract_id
+                )));
+            }
+            seen_contracts.insert(key, row.contract_id.as_str());
         }
 
         if exp_time.len() > MAX_EXPIRIES {
