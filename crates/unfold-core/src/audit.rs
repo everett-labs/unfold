@@ -156,6 +156,8 @@ pub fn audit_surface(
     let mut amer_worst: Option<AmericanCalendarWorst> = None;
     let is_spot_amer = surface.spec().is_american() && !surface.spec().is_futures();
 
+    let eff_amer_tol = american_tol.max(2e-5 * surface.carry().s0);
+
     if let Some(ch) = chain.filter(|_| is_spot_amer && n > 1) {
         let expiries = surface.expiries();
         let exp_to_idx: HashMap<&str, usize> = expiries
@@ -182,7 +184,21 @@ pub fn audit_surface(
                 let p_lo = surface.american_price_slice_batch(j, &contracts, 75);
                 let p_hi = surface.american_price_slice_batch(j + 1, &contracts, 75);
                 for i in 0..common.len() {
-                    let inv = p_lo[i] - p_hi[i];
+                    let mut lo_v = p_lo[i];
+                    let mut hi_v = p_hi[i];
+                    let mut inv = lo_v - hi_v;
+                    // Re-check any candidate inversion with even/odd averaged 200/201-step trees
+                    // to eliminate O(1/N) binomial sawtooth discretization false positives.
+                    if inv > eff_amer_tol {
+                        let k = common[i];
+                        lo_v = 0.5
+                            * (surface.american_price_slice_scalar(j, k, is_call, 200)
+                                + surface.american_price_slice_scalar(j, k, is_call, 201));
+                        hi_v = 0.5
+                            * (surface.american_price_slice_scalar(j + 1, k, is_call, 200)
+                                + surface.american_price_slice_scalar(j + 1, k, is_call, 201));
+                        inv = lo_v - hi_v;
+                    }
                     if inv > max_amer_cal_viol {
                         max_amer_cal_viol = inv;
                         amer_worst = Some(AmericanCalendarWorst {
@@ -190,8 +206,8 @@ pub fn audit_surface(
                             expiry_hi: expiries[j + 1].clone(),
                             strike: common[i],
                             is_call,
-                            price_lo: p_lo[i],
-                            price_hi: p_hi[i],
+                            price_lo: lo_v,
+                            price_hi: hi_v,
                             inversion: inv,
                         });
                     }
@@ -200,7 +216,6 @@ pub fn audit_surface(
         }
     }
 
-    let eff_amer_tol = american_tol.max(2e-5 * surface.carry().s0);
     let passed = all_finite
         && max_butterfly_viol <= tol
         && slope_ok
