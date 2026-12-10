@@ -604,8 +604,8 @@ impl SplineSurface {
         let t_clamped = t.clamp(self.times[0], self.times[n - 1]);
         let mut nearest = 0usize;
         let mut best_d = (self.times[0] - t_clamped).abs();
-        for j in 1..n {
-            let d = (self.times[j] - t_clamped).abs();
+        for (j, &tj) in self.times.iter().enumerate().skip(1) {
+            let d = (tj - t_clamped).abs();
             if d < best_d {
                 best_d = d;
                 nearest = j;
