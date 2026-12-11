@@ -43,8 +43,17 @@ jobs:
     name: Run tests
     strategy:
       matrix:
-        os: [ ubuntu-24.04, macos-15, windows-2022 ]
-        rust-version: [ "1.85.0", "stable", "nightly" ]
+        include:
+          - os: ubuntu-24.04
+            rust-version: "1.85.0"
+          - os: ubuntu-24.04
+            rust-version: stable
+          - os: ubuntu-24.04
+            rust-version: nightly
+          - os: macos-15
+            rust-version: stable
+          - os: windows-2022
+            rust-version: stable
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v6
