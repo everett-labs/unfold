@@ -1,63 +1,71 @@
 # Unfold
 
-[![CI][ci-badge]][ci-url]
-[![MSRV 1.85][msrv-badge]][msrv-url]
-[![License][license-badge]][license-url]
+Unfold turns raw option bids and asks into an arbitrage-free price surface and a price distribution for each expiry. With paired calls and puts, it needs no external forward curve or quoted volatilities.
 
-[ci-badge]: https://github.com/everett-labs/unfold/actions/workflows/ci.yml/badge.svg
-[ci-url]: https://github.com/everett-labs/unfold/actions/workflows/ci.yml
-[msrv-badge]: https://img.shields.io/badge/MSRV-1.85-blue
-[msrv-url]: https://releases.rs/docs/1.85.0/
-[license-badge]: https://img.shields.io/badge/license-Apache--2.0-blue
-[license-url]: LICENSE
+[![CI][ci-badge]][ci-url] [![Rust 1.85 or later][msrv-badge]][msrv-url] [![Apache-2.0 license][license-badge]][license-url]
 
-**Unfold** is a pure-Rust engine that extracts arbitrage-free risk-neutral probability distributions, forward and dividend term structures, and implied volatility surfaces directly from option `bid/ask` quotes.
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/images/option-chain-dark.png">
+  <source media="(prefers-color-scheme: light)" srcset="docs/images/option-chain.png">
+  <img alt="Call and put bids and asks imply a 120-day forward of $98.59 and a 25.8% risk-neutral probability of finishing below $90." src="docs/images/option-chain.png">
+</picture>
 
-Instead of fitting parametric models (SVI, Heston, SABR), it solves a sparse convex optimization problem governed by observed order-book intervals and continuous no-arbitrage geometry.
+## What you can recover
 
-## How It Works
+A single fit recovers implied volatility, interest rates, and discrete cash dividends across expiries from the quoted spreads. Each expiry’s distribution shows the central price range and how the probability of a large drop compares with that of a large rise.
 
-1. **Carry & Dividends** — Jointly infers discount factors, forwards, and discrete ex-dividends from put-call parity bounds with L1 outlier absorption and static-arbitrage quote filtering.
-2. **Wing Prior** — Fits a smooth, monotonic dimensionless wing prior across maturities to anchor unquoted tails.
-3. **C² Arbitrage-Free Spline QP** — Jointly solves for normalized call prices and continuous non-negative risk-neutral densities (`f(x) = c''(x) >= 0`) with adaptive Robin tails and exact calendar constraints.
-4. **De-Americanization & Audit** — Strips early-exercise premia with a time-consistent binomial tree synchronized to carry and dividends, then independently verifies convexity, calendar monotonicity, and unit density mass/mean across `(0, ∞)`.
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/images/volatility-carry-dark.png">
+  <source media="(prefers-color-scheme: light)" srcset="docs/images/volatility-carry.png">
+  <img alt="The smile crosses the displayed bid/ask bars. An implied $2.36 dividend falls between 60d and 120d. The 50% and 80% price ranges widen with expiry. At 365d, log returns below −20% and above +20% from the forward have probabilities of 28.8% and 23.4%." src="docs/images/volatility-carry.png">
+</picture>
 
-## Supported Market Conventions
+## Quick start
 
-Contract mechanics are configured explicitly through `ContractSpec`:
-
-- **Exercise**: European, American
-- **Underlying**: Spot (shared spot with carry & discrete dividends), Futures (per-expiry forwards)
-- **Settlement**: Linear, Inverse (coin-margined)
-- **Premium**: Upfront discounted, Futures-style margining
-- **Quote Selection**: Both sides, OTM-only
-
-## Quick Start
+The stateless `unfold` call takes an `OptionChain`. This example reads one as JSON from standard input.
 
 ```rust
-use unfold_core::{ContractSpec, OptionChain, QuoteRow, Result, unfold};
+use unfold_core::{OptionChain, unfold};
 
-fn run(rows: Vec<QuoteRow>) -> Result<()> {
-    let chain = OptionChain {
-        underlying: "EXAMPLE".into(),
-        snapshot_utc: "2026-12-10T00:00:00Z".into(),
-        currency: "USD".into(),
-        tick: 0.01,
-        spec: ContractSpec::eu_index(),
-        spot_ref: Some(100.0),
-        rows,
-    };
-
+fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let chain: OptionChain = serde_json::from_reader(std::io::stdin().lock())?;
     let out = unfold(&chain, None)?;
-    assert!(out.audit.as_ref().is_some_and(|a| a.passed));
+    let surface = &out.surface;
+    let carry = surface.carry();
+    let f = carry.f[0];
+    println!("Carry   | forward {f:.2}, zero rate {:.2}%", 100.0 * carry.r[0]);
+    println!("        | dividend PV steps {:.2?}", carry.div_pv_steps);
 
-    let f0 = out.surface.carry().f[0];
-    let atm_density = out.surface.density_at_strike_scalar(0, f0);
-    let atm_iv = out.surface.iv_slice_scalar(0, f0).expect("ATM IV");
-    println!("F={f0:.4}, p(F)={atm_density:.6}, ATM IV={:.2}%", atm_iv * 100.0);
+    let iv = surface.iv_slice_scalar(0, f)
+        .map_or_else(|| "unavailable".into(), |v| format!("{:.2}%", 100.0 * v));
+    let density = surface.density_at_strike_scalar(0, f);
+    let call = surface.european_price_slice_scalar(0, f, true);
+    println!("Surface | at the forward: call {call:.2}, IV {iv}, density {density:.4}");
+    let passed = out.audit.is_some_and(|a| a.passed);
+    println!("Audit   | passed {passed}, {:.2}% inside bid/ask", out.diagnostics.inside_pct);
     Ok(())
 }
 ```
+
+## Supported contracts
+
+The presets cover common market conventions. Set the fields on `ContractSpec` to describe other supported combinations.
+
+| Market | `ContractSpec` presets | Convention |
+| --- | --- | --- |
+| US equity | `us_equity()` | American, spot, linear |
+| Spot index and ETF | `eu_index()`, `cn_etf()` | European, spot, linear |
+| European futures options | `futures_european()`, `cn_index()`, `vol_index()` | European, futures, linear |
+| American futures options | `futures_american()` | American, futures, linear |
+| Linear crypto | `crypto_linear()` | European, futures, linear |
+| Inverse crypto | `crypto_inverse()` | European, spot, inverse, out-of-the-money quotes |
+| Futures-style margining | `futures_style_margin()` | European, futures, linear, daily mark-to-market |
+
+## How it works
+
+1. **Infer carry.** Paired call and put spreads bound forwards and discount factors through put–call parity. Unfold solves for both across expiries, together with discrete cash dividend steps on spot chains. An L1 penalty limits the influence of conflicting quotes.
+2. **Fit the surface.** One sparse convex quadratic program fits $C^2$ cubic call-price splines across expiries. It penalizes prices outside the quoted spreads and enforces butterfly convexity across strikes and calendar monotonicity at fixed forward moneyness. For American options, a binomial tree estimates the early-exercise premium. The engine removes that premium and refits until the estimates stabilize or the iteration limit is reached.
+3. **Recover density and audit.** The spline curvature and analytic tails give a continuous risk-neutral density with total probability one and mean equal to the forward. An independent audit checks these moments, strike monotonicity and convexity, and calendar ordering between expiries.
 
 ## Development
 
@@ -69,3 +77,10 @@ cargo x lint
 ## License
 
 Licensed under the [Apache License, Version 2.0](LICENSE).
+
+[ci-badge]: https://img.shields.io/github/actions/workflow/status/everett-labs/unfold/ci.yml?branch=main&style=flat-square&label=CI
+[ci-url]: https://github.com/everett-labs/unfold/actions/workflows/ci.yml
+[msrv-badge]: https://img.shields.io/badge/Rust-1.85%2B-586474?style=flat-square&logo=rust&logoColor=white
+[msrv-url]: Cargo.toml
+[license-badge]: https://img.shields.io/badge/License-Apache--2.0-586474?style=flat-square
+[license-url]: LICENSE
