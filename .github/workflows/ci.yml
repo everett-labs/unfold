@@ -125,8 +125,14 @@ jobs:
       - uses: actions/download-artifact@v8
         with:
           name: python-sdist
-      - name: Unpack the source distribution
-        run: mkdir source && tar -xzf unfold_core-*.tar.gz -C source --strip-components=1
+      - name: Unpack sources and normalize Rust paths in the wheel
+        run: |
+          mkdir source
+          tar -xzf unfold_core-*.tar.gz -C source --strip-components=1
+          # The manylinux container builds as root. Other runners use the host toolchain.
+          build_home="${USERPROFILE:-$HOME}"
+          if [[ $RUNNER_OS == Linux ]]; then build_home=/root; fi
+          echo "RUSTFLAGS=--remap-path-prefix=$build_home=/build --remap-path-prefix=$GITHUB_WORKSPACE=/unfold" >> "$GITHUB_ENV"
       - uses: PyO3/maturin-action@v1
         with:
           working-directory: source
