@@ -12,12 +12,12 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//! Fast, panic-free COO -> CSC sparse matrix builder for Clarabel.
+//! Assemble quadratic objectives and linear constraints in row order.
+//! Clarabel takes compressed columns, so sort and merge entries only at the solver boundary.
 
 use clarabel::algebra::CscMatrix;
 
-/// Accumulates `(row, col, val)` triplets and converts cleanly into Clarabel's sorted,
-/// duplicate-merged CSC format (`CscMatrix<f64>`).
+/// Sparse matrix entries in (row, column, value) order.
 #[derive(Debug, Clone)]
 pub struct CooBuilder {
     nrows: usize,
@@ -64,7 +64,7 @@ impl CooBuilder {
     /// Convert accumulated triplets into a valid Clarabel `CscMatrix<f64>` (sorted rows per col,
     /// duplicate entries summed).
     pub fn into_csc(mut self) -> CscMatrix<f64> {
-        // Sort by (col, row)
+        // Sorting also fixes the order in which contributions to each entry are summed.
         self.triplets
             .sort_unstable_by(|a, b| a.1.cmp(&b.1).then_with(|| a.0.cmp(&b.0)));
 
@@ -81,7 +81,6 @@ impl CooBuilder {
                 }
                 iter.next();
                 if rowval.len() > *col_start && rowval.last() == Some(&r) {
-                    // SAFETY: rowval and nzval grow together and the current column has an entry.
                     *nzval.last_mut().expect("duplicate row has a stored value") += v;
                     continue;
                 }
@@ -92,5 +91,52 @@ impl CooBuilder {
         colptr[self.ncols] = rowval.len();
 
         CscMatrix::new(self.nrows, self.ncols, colptr, rowval, nzval)
+    }
+}
+
+/// Append the coefficients and right-hand side together. The number of
+/// constraints need not be known before filtering quotes or refining the grid.
+pub(crate) struct ConstraintRows {
+    matrix: CooBuilder,
+    rhs: Vec<f64>,
+}
+
+impl ConstraintRows {
+    pub fn with_capacity(columns: usize, rows: usize, entries: usize) -> Self {
+        Self {
+            matrix: CooBuilder::with_capacity(0, columns, entries),
+            rhs: Vec::with_capacity(rows),
+        }
+    }
+
+    pub fn rhs(&self) -> &[f64] {
+        &self.rhs
+    }
+
+    pub fn push(&mut self, terms: impl IntoIterator<Item = (usize, f64)>, rhs: f64) {
+        let row = self.rhs.len();
+        self.matrix.nrows += 1;
+        for (column, coefficient) in terms {
+            self.matrix.push(row, column, coefficient);
+        }
+        self.rhs.push(rhs);
+    }
+
+    /// Calendar cuts can be appended after solving a snapshot of the current rows.
+    pub fn matrix(&self) -> CscMatrix<f64> {
+        self.matrix.clone().into_csc()
+    }
+
+    pub fn into_parts(self) -> (CscMatrix<f64>, Vec<f64>) {
+        (self.matrix.into_csc(), self.rhs)
+    }
+
+    #[cfg(test)]
+    pub fn residuals(&self, solution: &[f64]) -> Vec<f64> {
+        let mut values: Vec<_> = self.rhs.iter().map(|b| -b).collect();
+        for &(row, col, coefficient) in &self.matrix.triplets {
+            values[row] += coefficient * solution[col];
+        }
+        values
     }
 }

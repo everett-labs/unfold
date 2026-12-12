@@ -1,0 +1,153 @@
+// Copyright 2026 Everett Labs Developers
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+//! Linear carry programs have only inequality constraints. The per-expiry
+//! conflict check uses P = 0. The joint fit reuses P, A and b when changing q.
+
+use clarabel::algebra::CscMatrix;
+use clarabel::solver::DefaultSettingsBuilder;
+use clarabel::solver::DefaultSolver;
+use clarabel::solver::IPSolver;
+use clarabel::solver::SupportedConeT;
+use exn::ResultExt;
+
+use super::CarryConfig;
+use super::parity::Interval;
+use super::parity::ParityData;
+use crate::chain::ContractSpec;
+use crate::engine::SolverStatus;
+use crate::error::Result;
+use crate::error::UnfoldError;
+use crate::sparse::ConstraintRows;
+use crate::statistics::median;
+
+pub(super) struct Program {
+    p: CscMatrix<f64>,
+    a: CscMatrix<f64>,
+    b: Vec<f64>,
+}
+
+impl Program {
+    pub fn new(p: CscMatrix<f64>, constraints: ConstraintRows) -> Self {
+        let (a, b) = constraints.into_parts();
+        Self { p, a, b }
+    }
+
+    pub fn solve(&self, stage: &str, q: &[f64]) -> Result<Vec<f64>> {
+        let cones = [SupportedConeT::NonnegativeConeT(self.b.len())];
+        let settings = DefaultSettingsBuilder::default()
+            .verbose(false)
+            .tol_gap_abs(1e-10)
+            .tol_gap_rel(1e-10)
+            .tol_feas(1e-10)
+            .build()
+            .or_raise(|| UnfoldError::solver_failure(format!("invalid {stage} settings")))?;
+        let mut solver = DefaultSolver::new(&self.p, q, &self.a, &self.b, &cones, settings)
+            .or_raise(|| UnfoldError::solver_failure(format!("{stage} initialization failed")))?;
+        solver.solve();
+        let solution = solver.solution;
+        SolverStatus::checked(stage, solution.status, solution.iterations, &solution.x)?;
+        Ok(solution.x)
+    }
+}
+
+pub(super) fn conflicts(
+    data: &ParityData,
+    times: &[f64],
+    tick: f64,
+    spec: ContractSpec,
+    cfg: &CarryConfig,
+) -> Result<Vec<f64>> {
+    let mut conflicts = Vec::with_capacity(times.len());
+    for (slice, &t) in data.slices.iter().zip(times) {
+        // This diagnostic uses a fixed cap of 1.02 when negative rates are
+        // allowed. The joint fit has separate maturity-dependent bounds.
+        let (d_min, d_max) = if spec.is_futures_style_margin() {
+            (1.0, 1.0)
+        } else {
+            (
+                (-cfg.max_rate * t).exp(),
+                if cfg.allow_negative_rates { 1.02 } else { 1.0 },
+            )
+        };
+        conflicts.push(minimax_conflict(&slice.pairs, tick, d_min, d_max)?);
+    }
+    Ok(conflicts)
+}
+
+/// Minimize ε ≥ 0 such that lower - 2ε ≤ A - K D ≤ upper + 2ε for every
+/// strike. Widening both legs by ε widens their difference by 2ε.
+fn minimax_conflict(pairs: &[Interval], tick: f64, d_min: f64, d_max: f64) -> Result<f64> {
+    if pairs.is_empty() {
+        return Ok(0.0);
+    }
+    const PREPAID: usize = 0;
+    const DISCOUNT: usize = 1;
+    const EPSILON: usize = 2;
+
+    let mut strikes: Vec<_> = pairs.iter().map(|p| p.strike).collect();
+    let scale = median(&mut strikes).max(1e-8);
+    let mut constraints =
+        ConstraintRows::with_capacity(3, 2 * pairs.len() + 4, 6 * pairs.len() + 4);
+    for pair in pairs {
+        let k = pair.strike / scale;
+        constraints.push(
+            [(PREPAID, 1.0), (DISCOUNT, -k), (EPSILON, -2.0)],
+            pair.upper / scale,
+        );
+        constraints.push(
+            [(PREPAID, -1.0), (DISCOUNT, k), (EPSILON, -2.0)],
+            -pair.lower / scale,
+        );
+    }
+    constraints.push([(PREPAID, -1.0)], 0.0);
+    constraints.push([(DISCOUNT, -1.0)], -d_min);
+    constraints.push([(DISCOUNT, 1.0)], d_max);
+    constraints.push([(EPSILON, -1.0)], 0.0);
+
+    let lp = Program::new(CscMatrix::zeros((3, 3)), constraints);
+    let solution = lp.solve("parity conflict LP", &[0.0, 0.0, 1.0])?;
+    Ok((solution[EPSILON].max(0.0) * scale) / tick.max(1e-12))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::conflicts;
+    use crate::ContractSpec;
+    use crate::ExerciseStyle::European;
+    use crate::ExpiryQuotes;
+    use crate::OptionChain;
+    use crate::PremiumStyle;
+    use crate::Quote;
+    use crate::carry::CarryConfig;
+    use crate::carry::parity;
+
+    #[test]
+    fn minimax_relaxation_is_in_ticks_per_leg() -> crate::Result<()> {
+        // These midpoints imply F = 100 and F = 102 at D = 1. Matching
+        // both at 101 needs a unit of slack in C - P, or two 0.25 ticks per leg.
+        let quotes = vec![
+            Quote::call(100.0, 5.0, 5.0),
+            Quote::put(100.0, 5.0, 5.0),
+            Quote::call(110.0, 2.0, 2.0),
+            Quote::put(110.0, 10.0, 10.0),
+        ];
+        let spec = ContractSpec::linear_futures(European, PremiumStyle::FuturesStyle);
+        let input = OptionChain::new(spec, 0.25, vec![ExpiryQuotes::new(1.0, quotes)]);
+        let data = parity::collect(&input.prepare()?, None)?;
+        let ticks = conflicts(&data, &[1.0], 0.25, spec, &CarryConfig::default())?;
+        assert!((ticks[0] - 2.0).abs() < 1e-6);
+        Ok(())
+    }
+}

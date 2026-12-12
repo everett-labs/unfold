@@ -12,28 +12,19 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//! Robust constrained carry estimation (D(T), A(T), F(T), discrete dividends) & OTM static outlier
-//! filter.
+//! Infer forwards F, discounts D and prepaid forwards A = D F from put-call parity.
+//! Linear spot contracts also identify a spot level and discrete dividends.
 
 mod inverse;
+mod joint;
 mod parity;
-
-use clarabel::algebra::CscMatrix;
-use clarabel::solver::DefaultSettingsBuilder;
-use clarabel::solver::DefaultSolver;
-use clarabel::solver::IPSolver;
-use clarabel::solver::SupportedConeT;
-use exn::ResultExt;
+mod solver;
 
 use crate::american::CarryScheduleRef;
 use crate::black::interp_clamped;
 use crate::chain::ContractSpec;
 use crate::chain::PreparedChain;
-use crate::engine::SolverStatus;
 use crate::error::Result;
-use crate::error::UnfoldError;
-use crate::sparse::CooBuilder;
-use crate::statistics::median;
 use crate::validation::positive;
 
 /// Bounds on fitted zero rates for linear contracts with upfront premiums.
@@ -281,452 +272,90 @@ impl CarryCurve {
     }
 }
 
-/// Exact 3-variable LP lower bound on minimax single-leg parity relaxation (in ticks) via Clarabel.
-/// Variables: [A >= 0, D in [d_min, d_max], eps >= 0] minimizing eps subject to:
-///   A - K_i * D - 2*eps <= hi_i
-///  -A + K_i * D - 2*eps <= -lo_i
-fn minimax_parity_conflict(
-    pairs: &[parity::Interval],
-    tick: f64,
-    d_min: f64,
-    d_max: f64,
-) -> Result<f64> {
-    let m = pairs.len();
-    if m == 0 {
-        return Ok(0.0);
-    }
-    // Scale K by median K for tight LP conditioning
-    let mut k_tmp: Vec<_> = pairs.iter().map(|p| p.strike).collect();
-    let k_scale = median(&mut k_tmp).max(1e-8);
-
-    // 3 vars: a_sc = A/k_scale, d = D, eps_sc = eps/k_scale
-    // Constraints: 2*m pair rows + 4 box rows (a_sc >= 0, d >= d_min, d <= d_max, eps_sc >= 0)
-    let n_rows = 2 * m + 4;
-    let mut a_coo = CooBuilder::with_capacity(n_rows, 3, 6 * m + 4);
-    let mut b = Vec::with_capacity(n_rows);
-    let mut r = 0usize;
-    for pair in pairs {
-        let k_sc = pair.strike / k_scale;
-        a_coo.push(r, 0, 1.0);
-        a_coo.push(r, 1, -k_sc);
-        a_coo.push(r, 2, -2.0);
-        b.push(pair.upper / k_scale);
-        r += 1;
-
-        a_coo.push(r, 0, -1.0);
-        a_coo.push(r, 1, k_sc);
-        a_coo.push(r, 2, -2.0);
-        b.push(-pair.lower / k_scale);
-        r += 1;
-    }
-    // -a_sc <= 0
-    a_coo.push(r, 0, -1.0);
-    b.push(0.0);
-    r += 1;
-    // -d <= -d_min
-    a_coo.push(r, 1, -1.0);
-    b.push(-d_min);
-    r += 1;
-    // d <= d_max
-    a_coo.push(r, 1, 1.0);
-    b.push(d_max);
-    r += 1;
-    // -eps_sc <= 0
-    a_coo.push(r, 2, -1.0);
-    b.push(0.0);
-
-    let p = CscMatrix::zeros((3, 3));
-    let q = vec![0.0, 0.0, 1.0];
-    let a = a_coo.into_csc();
-    let cones = [SupportedConeT::NonnegativeConeT(n_rows)];
-    let settings = DefaultSettingsBuilder::default()
-        .verbose(false)
-        .tol_gap_abs(1e-10)
-        .tol_gap_rel(1e-10)
-        .tol_feas(1e-10)
-        .build()
-        .or_raise(|| UnfoldError::solver_failure("invalid parity conflict LP settings"))?;
-
-    let mut solver = DefaultSolver::new(&p, &q, &a, &b, &cones, settings)
-        .or_raise(|| UnfoldError::solver_failure("parity conflict LP initialization failed"))?;
-    solver.solve();
-    SolverStatus::checked(
-        "parity conflict LP",
-        solver.solution.status,
-        solver.solution.iterations,
-        &solver.solution.x,
-    )?;
-    let eps_sc = solver.solution.x[2].max(0.0);
-    Ok((eps_sc * k_scale) / tick.max(1e-12))
-}
-
-/// Estimate per-expiry D(T), A(T), F(T), and sparse discrete ex-dividends purely from bid/ask
-/// quotes.
+/// Fit the carry curve for one pass. The initial pass uses raw quoted
+/// premiums. Later passes strip the most recent American exercise premium.
 pub(crate) fn estimate_carry(
-    chain: &PreparedChain,
+    chain: &PreparedChain<'_>,
     premiums: Option<&[f64]>,
     cfg: &CarryConfig,
 ) -> Result<CarryCurve> {
     let expiries: Vec<_> = chain.expiries.iter().map(|e| e.label.clone()).collect();
     let times: Vec<_> = chain.expiries.iter().map(|e| e.maturity).collect();
-    let n = expiries.len();
     let spec = chain.spec;
     if spec.is_inverse() {
         return inverse::estimate(chain, expiries, times);
     }
 
-    let is_futures = spec.is_futures();
     let data = parity::collect(chain, premiums)?;
-    let s_scale = data.price_scale;
-
-    // Exact minimax parity conflict per expiry
-    let mut conflicts = vec![0.0; n];
-    for j in 0..n {
-        let pairs = &data.slices[j].pairs;
-        if !pairs.is_empty() {
-            let d_min = if spec.is_futures_style_margin() {
-                1.0
-            } else {
-                (-cfg.max_rate * times[j]).exp()
-            };
-            let d_max = if spec.is_futures_style_margin() {
-                1.0
-            } else if cfg.allow_negative_rates {
-                1.02
-            } else {
-                1.0
-            };
-            conflicts[j] = minimax_parity_conflict(pairs, chain.tick, d_min, d_max)?;
-        }
-    }
-
-    // Flatten normalized pairs: (j, k_sc, lo_sc, hi_sc, eff_scale, atm_w)
-    let mut all_pairs: Vec<(usize, f64, f64, f64, f64, f64)> = Vec::new();
-    for (j, slice) in data.slices.iter().enumerate() {
-        let exp_norm = (12.0 / slice.pairs.len().max(1) as f64).min(1.0);
-        for pair in &slice.pairs {
-            let rel_dist = (pair.strike.max(1e-8) / slice.reference_forward).ln().abs();
-            let atm_w = (-0.5 * rel_dist * rel_dist).exp() * exp_norm;
-            let spread = pair.upper - pair.lower;
-            let eff_scale =
-                (spread.max(2.0 * chain.tick) / s_scale).max(2.0 * chain.tick / s_scale);
-            all_pairs.push((
-                j,
-                pair.strike / s_scale,
-                pair.lower / s_scale,
-                pair.upper / s_scale,
-                eff_scale,
-                atm_w,
-            ));
-        }
-    }
-
-    let m = all_pairs.len();
-    let n_var = 3 * n + 1 + 2 * m;
-    let idx_a = |j: usize| j;
-    let idx_s0 = n;
-    let idx_d = |j: usize| n + 1 + j;
-    let idx_cd = |j: usize| 2 * n + 1 + j;
-    let idx_xp = |p: usize| 3 * n + 1 + p;
-    let idx_xn = |p: usize| 3 * n + 1 + m + p;
-
-    let mut p_coo = CooBuilder::with_capacity(n_var, n_var, 8 * m + 40 * n);
-    let mut q_vec = vec![0.0_f64; n_var];
-
-    // 1. Robust L1 + L2 pair slack loss + weak midpoint tie-breaker
-    let l1_weight = 1.0;
-    let l2_weight = 0.25;
-    let mid_tie = 2e-3;
-    for (p, &(j, k_sc, lo_sc, hi_sc, eff_scale, atm_w)) in all_pairs.iter().enumerate() {
-        let w_l1 = l1_weight * atm_w / eff_scale;
-        let w_l2 = l2_weight * atm_w / (eff_scale * eff_scale);
-        q_vec[idx_xp(p)] += w_l1;
-        q_vec[idx_xn(p)] += w_l1;
-        p_coo.add_quad(&[(idx_xp(p), 1.0)], w_l2);
-        p_coo.add_quad(&[(idx_xn(p), 1.0)], w_l2);
-
-        let mid_sc = 0.5 * (lo_sc + hi_sc);
-        let w_mid = mid_tie * atm_w / (eff_scale * eff_scale);
-        p_coo.add_quad(&[(idx_a(j), 1.0), (idx_d(j), -k_sc)], w_mid);
-        q_vec[idx_a(j)] += -2.0 * w_mid * mid_sc;
-        q_vec[idx_d(j)] += 2.0 * w_mid * k_sc * mid_sc;
-    }
-
-    // 2. Economic regularization on D(T) and A_tilde(T) = A(T) + cdiv(T)
-    let lam_d_curv = 25.0;
-    let lam_a_curv = if is_futures { 0.0 } else { 25.0 };
-    let lam_q_zero = if is_futures { 0.0 } else { 1.0 };
-    let lam_div_l1 = if is_futures { 100.0 } else { 0.25 };
-
-    for j in 0..n {
-        if j == 0 {
-            p_coo.add_quad(&[(idx_cd(0), 1.0)], 1e-3);
-        } else {
-            p_coo.add_quad(&[(idx_cd(j), 1.0), (idx_cd(j - 1), -1.0)], 1e-3);
-        }
-    }
-
-    for j in 0..n {
-        let tj = times[j].max(1.0 / 365.0);
-        if is_futures {
-            if let Some(anchor) = data.slices[j].published.filter(|a| a.weight > 0.0) {
-                let f_sc = anchor.price / s_scale;
-                p_coo.add_quad(&[(idx_a(j), 1.0), (idx_d(j), -f_sc)], anchor.weight);
-            } else {
-                p_coo.add_quad(&[(idx_a(j), 1.0), (idx_s0, -1.0)], 1e-3);
-            }
-            let d_ref = if spec.is_futures_style_margin() {
-                1.0
-            } else {
-                (-0.02 * tj).exp()
-            };
-            let w_dr = 5.0;
-            p_coo.add_quad(&[(idx_d(j), 1.0)], w_dr);
-            q_vec[idx_d(j)] += -2.0 * w_dr * d_ref;
-        } else {
-            let w_q = lam_q_zero / tj.max(0.05);
-            p_coo.add_quad(&[(idx_a(j), 1.0), (idx_cd(j), 1.0), (idx_s0, -1.0)], w_q);
-            let d_ref = (-0.03 * tj).exp();
-            let w_dr = 1e-3;
-            p_coo.add_quad(&[(idx_d(j), 1.0)], w_dr);
-            q_vec[idx_d(j)] += -2.0 * w_dr * d_ref;
-        }
-    }
-
-    if is_futures {
-        p_coo.add_quad(&[(idx_s0, 1.0)], 1e-3);
-        q_vec[idx_s0] += -2.0 * 1e-3;
-    }
-
-    for j in 0..n.saturating_sub(1) {
-        let dt_prev = (times[j] - if j == 0 { 0.0 } else { times[j - 1] }).max(1.0 / 365.0);
-        let dt_next = (times[j + 1] - times[j]).max(1.0 / 365.0);
-        let w_d = lam_d_curv * 0.5 * (dt_prev + dt_next);
-        if j == 0 {
-            let c0 = -(1.0 / dt_next + 1.0 / dt_prev);
-            let c1 = 1.0 / dt_next;
-            let c_const = 1.0 / dt_prev;
-            p_coo.add_quad(&[(idx_d(0), c0), (idx_d(1), c1)], w_d);
-            q_vec[idx_d(0)] += 2.0 * w_d * c0 * c_const;
-            q_vec[idx_d(1)] += 2.0 * w_d * c1 * c_const;
-        } else {
-            p_coo.add_quad(
-                &[
-                    (idx_d(j - 1), 1.0 / dt_prev),
-                    (idx_d(j), -(1.0 / dt_next + 1.0 / dt_prev)),
-                    (idx_d(j + 1), 1.0 / dt_next),
-                ],
-                w_d,
-            );
-        }
-
-        if lam_a_curv > 0.0 {
-            let w_a = lam_a_curv * 0.5 * (dt_prev + dt_next);
-            let inv_p = 1.0 / dt_prev;
-            let inv_n = 1.0 / dt_next;
-            let c_mid = -(inv_p + inv_n);
-            if j == 0 {
-                p_coo.add_quad(
-                    &[
-                        (idx_s0, inv_p),
-                        (idx_a(0), c_mid),
-                        (idx_cd(0), c_mid),
-                        (idx_a(1), inv_n),
-                        (idx_cd(1), inv_n),
-                    ],
-                    w_a,
-                );
-            } else {
-                p_coo.add_quad(
-                    &[
-                        (idx_a(j - 1), inv_p),
-                        (idx_cd(j - 1), inv_p),
-                        (idx_a(j), c_mid),
-                        (idx_cd(j), c_mid),
-                        (idx_a(j + 1), inv_n),
-                        (idx_cd(j + 1), inv_n),
-                    ],
-                    w_a,
-                );
-            }
-        }
-    }
-
-    // Inequality constraints: A_con x <= b_con
-    let est_rows = 4 * m + 7 * n + 2;
-    let mut a_triplets: Vec<(usize, usize, f64)> = Vec::with_capacity(8 * m + 16 * n);
-    let mut b_vec: Vec<f64> = Vec::with_capacity(est_rows);
-    let mut row_id = 0usize;
-
-    let mut add_ineq = |terms: &[(usize, f64)], rhs: f64| {
-        for &(col, val) in terms {
-            a_triplets.push((row_id, col, val));
-        }
-        b_vec.push(rhs);
-        row_id += 1;
-    };
-
-    for (p, &(j, k_sc, lo_sc, hi_sc, _eff, _w)) in all_pairs.iter().enumerate() {
-        add_ineq(
-            &[(idx_a(j), 1.0), (idx_d(j), -k_sc), (idx_xp(p), -1.0)],
-            hi_sc,
-        );
-        add_ineq(
-            &[(idx_a(j), -1.0), (idx_d(j), k_sc), (idx_xn(p), -1.0)],
-            -lo_sc,
-        );
-        add_ineq(&[(idx_xp(p), -1.0)], 0.0);
-        add_ineq(&[(idx_xn(p), -1.0)], 0.0);
-    }
-
-    for j in 0..n {
-        let (d_lo, d_hi) = if spec.is_futures_style_margin() {
-            (1.0, 1.0)
-        } else {
-            let eff_max_r = if data.slices[j].published.is_some() {
-                cfg.max_rate.min(0.06)
-            } else {
-                cfg.max_rate
-            };
-            let lo = (-eff_max_r * times[j]).exp();
-            let hi = if cfg.allow_negative_rates {
-                (0.05 * times[j]).exp()
-            } else {
-                1.0
-            };
-            (lo, hi)
-        };
-        add_ineq(&[(idx_d(j), -1.0)], -d_lo);
-        add_ineq(&[(idx_d(j), 1.0)], d_hi);
-        add_ineq(&[(idx_a(j), -1.0)], -0.1);
-        if j == 0 {
-            add_ineq(&[(idx_cd(0), -1.0)], 0.0);
-        } else {
-            add_ineq(&[(idx_cd(j - 1), 1.0), (idx_cd(j), -1.0)], 0.0);
-        }
-        let div_cap = (0.05 + 0.20 * times[j]).min(0.25);
-        add_ineq(&[(idx_cd(j), 1.0), (idx_s0, -div_cap)], 0.0);
-        if !cfg.allow_negative_rates {
-            if j > 0 {
-                add_ineq(&[(idx_d(j), 1.0), (idx_d(j - 1), -1.0)], 0.0);
-            }
-            if !is_futures {
-                add_ineq(&[(idx_a(j), 1.0), (idx_s0, -(0.02 * times[j]).exp())], 0.0);
-            }
-        }
-    }
-    add_ineq(&[(idx_s0, -1.0)], -0.1);
-
-    let p_csc = p_coo.into_csc();
-    let mut a_coo = CooBuilder::with_capacity(row_id, n_var, a_triplets.len());
-    for (r, c, v) in a_triplets {
-        a_coo.push(r, c, v);
-    }
-    let a_csc = a_coo.into_csc();
-    let cones = [SupportedConeT::NonnegativeConeT(row_id)];
-
-    // 2-pass Candes-Wakin-Boyd reweighted L1 on discrete dividend steps
-    let mut step_weights = vec![lam_div_l1; n];
-    let mut x_sol = vec![0.0_f64; n_var];
-    for _rw in 0..2 {
-        let mut q_cur = q_vec.clone();
-        for j in 0..n.saturating_sub(1) {
-            q_cur[idx_cd(j)] += step_weights[j] - step_weights[j + 1];
-        }
-        q_cur[idx_cd(n - 1)] += step_weights[n - 1];
-
-        let settings = DefaultSettingsBuilder::default()
-            .verbose(false)
-            .tol_gap_abs(1e-10)
-            .tol_gap_rel(1e-10)
-            .tol_feas(1e-10)
-            .build()
-            .or_raise(|| UnfoldError::solver_failure("invalid carry QP settings"))?;
-        let mut solver = DefaultSolver::new(&p_csc, &q_cur, &a_csc, &b_vec, &cones, settings)
-            .or_raise(|| UnfoldError::solver_failure("carry QP solver initialization failed"))?;
-        solver.solve();
-        SolverStatus::checked(
-            "carry QP",
-            solver.solution.status,
-            solver.solution.iterations,
-            &solver.solution.x,
-        )?;
-        x_sol.copy_from_slice(&solver.solution.x);
-
-        let mut prev_cd = 0.0;
-        let mut deltas = vec![0.0; n];
-        let mut max_d = 0.0_f64;
-        for j in 0..n {
-            let cd = x_sol[idx_cd(j)].max(0.0);
-            let dj = (cd - prev_cd).max(0.0);
-            deltas[j] = dj;
-            max_d = max_d.max(dj);
-            prev_cd = cd;
-        }
-        if max_d < 2e-4 {
-            break;
-        }
-        let eps_rw = 2.0e-3;
-        for j in 0..n {
-            step_weights[j] = lam_div_l1 * (2.5 * eps_rw / (deltas[j] + eps_rw));
-        }
-    }
-
-    let a_est: Vec<f64> = (0..n).map(|j| x_sol[idx_a(j)] * s_scale).collect();
-    let mut s0_est = x_sol[idx_s0] * s_scale;
-    let d_est: Vec<f64> = (0..n).map(|j| x_sol[idx_d(j)]).collect();
-    let mut prev_cd = 0.0;
-    let mut div_steps = vec![0.0; n];
-    for j in 0..n {
-        let cd = (x_sol[idx_cd(j)] * s_scale).max(0.0);
-        let d_j = (cd - prev_cd).max(0.0);
-        div_steps[j] = if d_j >= 5e-4 * s0_est { d_j } else { 0.0 };
-        prev_cd = cd;
-    }
-
-    let f_est: Vec<f64> = (0..n).map(|j| a_est[j] / d_est[j]).collect();
-    let r_est: Vec<f64> = (0..n)
-        .map(|j| -d_est[j].max(1e-12).ln() / times[j].max(1e-8))
+    let conflicts = solver::conflicts(&data, &times, chain.tick, spec, cfg)?;
+    let estimates = joint::fit(&data, &times, chain.tick, spec, cfg)?;
+    let sources = data
+        .slices
+        .iter()
+        .map(|slice| CarrySource::JointFit {
+            parity_pairs: slice.pairs.len(),
+            public_forward_weight: slice.published.map(|anchor| anchor.weight),
+        })
+        .collect();
+    let joint::Estimates {
+        prepaid,
+        spot,
+        discounts,
+        dividend_steps,
+    } = estimates;
+    let forwards: Vec<_> = prepaid.iter().zip(&discounts).map(|(a, d)| a / d).collect();
+    let rates: Vec<_> = discounts
+        .iter()
+        .zip(&times)
+        .map(|(&d, &t)| -d.max(1e-12).ln() / t.max(1e-8))
         .collect();
 
-    let (q_est, q_cont_est) = if is_futures {
-        s0_est = f_est[0];
-        (r_est.clone(), r_est.clone())
+    // For futures there is no common spot. Starting at F₀ with q = r
+    // keeps the tree's expected futures price constant.
+    let (initial, yields, continuous_yields) = if spec.is_futures() {
+        (forwards[0], rates.clone(), rates.clone())
     } else {
-        let mut cum = 0.0;
-        let mut q_e = Vec::with_capacity(n);
-        let mut qc_e = Vec::with_capacity(n);
-        for j in 0..n {
-            cum += div_steps[j];
-            let a_tilde = a_est[j] + cum;
-            q_e.push(-(a_est[j] / s0_est).max(1e-12).ln() / times[j].max(1e-8));
-            qc_e.push(-(a_tilde / s0_est).max(1e-12).ln() / times[j].max(1e-8));
-        }
-        (q_e, qc_e)
+        let (total, continuous) = implied_yields(&times, &prepaid, &dividend_steps, spot);
+        (spot, total, continuous)
     };
-
-    let dividends = (!is_futures).then(|| DividendSchedule::new(&times, &d_est, div_steps));
+    let dividends =
+        (!spec.is_futures()).then(|| DividendSchedule::new(&times, &discounts, dividend_steps));
     Ok(CarryCurve {
         expiries,
         times,
-        d: d_est,
-        a: a_est,
-        f: f_est,
-        r: r_est,
-        q: q_est,
-        s0: s0_est,
+        d: discounts,
+        a: prepaid,
+        f: forwards,
+        r: rates,
+        q: yields,
+        s0: initial,
         parity_conflict_ticks: conflicts,
         dividends,
-        q_cont: q_cont_est,
+        q_cont: continuous_yields,
         spec,
-        spot: (!is_futures).then_some(s0_est),
-        sources: (0..n)
-            .map(|j| CarrySource::JointFit {
-                parity_pairs: data.slices[j].pairs.len(),
-                public_forward_weight: data.slices[j].published.map(|a| a.weight),
-            })
-            .collect(),
+        spot: (!spec.is_futures()).then_some(spot),
+        sources,
     })
+}
+
+/// The total yield uses A. Adding back cumulative dividend PV gives the
+/// prepaid forward attributable to continuous carry alone.
+fn implied_yields(
+    times: &[f64],
+    prepaid: &[f64],
+    steps: &[f64],
+    spot: f64,
+) -> (Vec<f64>, Vec<f64>) {
+    let mut cumulative = 0.0;
+    let mut total = Vec::with_capacity(times.len());
+    let mut continuous = Vec::with_capacity(times.len());
+    for (j, &time) in times.iter().enumerate() {
+        cumulative += steps[j];
+        let yield_rate = |a: f64| -(a / spot).max(1e-12).ln() / time.max(1e-8);
+        total.push(yield_rate(prepaid[j]));
+        continuous.push(yield_rate(prepaid[j] + cumulative));
+    }
+    (total, continuous)
 }
 
 #[cfg(test)]

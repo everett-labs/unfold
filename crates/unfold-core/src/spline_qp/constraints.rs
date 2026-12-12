@@ -34,36 +34,31 @@ use crate::chain::PreparedChain;
 use crate::engine::SolverStatus;
 use crate::error::Result;
 use crate::error::UnfoldError;
-use crate::sparse::CooBuilder;
+use crate::sparse::ConstraintRows;
 
 pub(super) struct Constraints {
-    entries: Vec<(usize, usize, f64)>,
-    rhs: Vec<f64>,
+    rows: ConstraintRows,
     n_equalities: usize,
 }
 
 impl Constraints {
     pub(super) fn new(grid: SplineGrid<'_>, tails: TailParameters, n_slacks: usize) -> Self {
         let nodes = grid.n_expiries * grid.x.len();
-        let mut rows = Self {
-            entries: Vec::with_capacity(10 * nodes + 6 * n_slacks),
-            rhs: Vec::with_capacity(3 * nodes + 2 * n_slacks),
+        let mut constraints = Self {
+            rows: ConstraintRows::with_capacity(
+                grid.first_slack() + n_slacks,
+                3 * nodes + 2 * n_slacks,
+                10 * nodes + 6 * n_slacks,
+            ),
             n_equalities: 0,
         };
-        rows.spline_continuity(grid);
-        rows.tail_slopes(grid, tails);
-        rows.n_equalities = rows.rhs.len();
+        constraints.spline_continuity(grid);
+        constraints.tail_slopes(grid, tails);
+        constraints.n_equalities = constraints.rows.rhs().len();
 
-        rows.shape_bounds(grid, tails);
-        rows.calendar_at_knots(grid);
-        rows
-    }
-
-    fn push(&mut self, terms: impl IntoIterator<Item = (usize, f64)>, rhs: f64) {
-        let row = self.rhs.len();
-        self.entries
-            .extend(terms.into_iter().map(|(col, value)| (row, col, value)));
-        self.rhs.push(rhs);
+        constraints.shape_bounds(grid, tails);
+        constraints.calendar_at_knots(grid);
+        constraints
     }
 
     pub(super) fn solve(
@@ -72,10 +67,10 @@ impl Constraints {
         q: &[f64],
         tolerance: f64,
     ) -> Result<(Vec<f64>, SolverStatus)> {
-        let a_csc = self.matrix(q.len());
+        let a_csc = self.rows.matrix();
         let cones = [
             SupportedConeT::ZeroConeT(self.n_equalities),
-            SupportedConeT::NonnegativeConeT(self.rhs.len() - self.n_equalities),
+            SupportedConeT::NonnegativeConeT(self.rows.rhs().len() - self.n_equalities),
         ];
         let settings = DefaultSettingsBuilder::default()
             .verbose(false)
@@ -85,7 +80,7 @@ impl Constraints {
             .build()
             .or_raise(|| UnfoldError::solver_failure("invalid spline QP settings"))?;
 
-        let mut solver = DefaultSolver::new(p, q, &a_csc, &self.rhs, &cones, settings)
+        let mut solver = DefaultSolver::new(p, q, &a_csc, self.rows.rhs(), &cones, settings)
             .or_raise(|| UnfoldError::solver_failure("spline QP solver initialization failed"))?;
         solver.solve();
         let status = SolverStatus::checked(
@@ -97,14 +92,6 @@ impl Constraints {
         Ok((solver.solution.x, status))
     }
 
-    fn matrix(&self, n_vars: usize) -> CscMatrix<f64> {
-        let mut matrix = CooBuilder::with_capacity(self.rhs.len(), n_vars, self.entries.len());
-        for &(row, col, value) in &self.entries {
-            matrix.push(row, col, value);
-        }
-        matrix.into_csc()
-    }
-
     // Adjacent cubics already share c and c''. Match c' at the interior knots.
     fn spline_continuity(&mut self, grid: SplineGrid<'_>) {
         for j in 0..grid.n_expiries {
@@ -112,7 +99,7 @@ impl Constraints {
                 let left = grid.h[i - 1];
                 let right = grid.h[i];
                 let scale = (left * right).sqrt();
-                self.push(
+                self.rows.push(
                     [
                         (grid.call(j, i - 1), scale / left),
                         (grid.call(j, i), -scale * (1.0 / left + 1.0 / right)),
@@ -132,7 +119,7 @@ impl Constraints {
         let x0 = grid.x[0];
         let h = grid.h[0];
         for j in 0..grid.n_expiries {
-            self.push(
+            self.rows.push(
                 [
                     (grid.call(j, 0), tails.alpha + x0 / h),
                     (grid.call(j, 1), -x0 / h),
@@ -146,7 +133,7 @@ impl Constraints {
         let last = grid.x.len() - 1;
         let h = grid.h[last - 1];
         for j in 0..grid.n_expiries {
-            self.push(
+            self.rows.push(
                 [
                     (grid.call(j, last - 1), -1.0 / h),
                     (grid.call(j, last), 1.0 / h + tails.lambda),
@@ -162,27 +149,30 @@ impl Constraints {
         // Linear interpolation of f preserves nonnegativity between knots.
         for j in 0..grid.n_expiries {
             for i in 0..grid.x.len() {
-                self.push([(grid.density(j, i), -1.0)], 0.0);
+                self.rows.push([(grid.density(j, i), -1.0)], 0.0);
             }
         }
 
         // 0 ≤ p(x₀) ≤ x₀/α and c(x_last) ≥ 0.
         let x0 = grid.x[0];
         for j in 0..grid.n_expiries {
-            self.push([(grid.call(j, 0), -1.0)], x0 - 1.0);
+            self.rows.push([(grid.call(j, 0), -1.0)], x0 - 1.0);
         }
         for j in 0..grid.n_expiries {
-            self.push([(grid.call(j, 0), 1.0)], (1.0 - x0) + x0 / tails.alpha);
+            self.rows
+                .push([(grid.call(j, 0), 1.0)], (1.0 - x0) + x0 / tails.alpha);
         }
         for j in 0..grid.n_expiries {
-            self.push([(grid.call(j, grid.x.len() - 1), -1.0)], 0.0);
+            self.rows
+                .push([(grid.call(j, grid.x.len() - 1), -1.0)], 0.0);
         }
     }
 
     fn calendar_at_knots(&mut self, grid: SplineGrid<'_>) {
         for j in 0..grid.n_expiries - 1 {
             for i in 0..grid.x.len() {
-                self.push([(grid.call(j, i), 1.0), (grid.call(j + 1, i), -1.0)], 0.0);
+                self.rows
+                    .push([(grid.call(j, i), 1.0), (grid.call(j + 1, i), -1.0)], 0.0);
             }
         }
     }
@@ -192,7 +182,7 @@ impl Constraints {
         let basis = grid.basis(x);
         let near = grid.call_terms(j, basis);
         let far = grid.call_terms(j + 1, basis).map(|(col, w)| (col, -w));
-        self.push(near.into_iter().chain(far), 0.0);
+        self.rows.push(near.into_iter().chain(far), 0.0);
     }
 
     /// Compare American prices at the same listed K. Each expiry has its own x = K/F.
@@ -244,7 +234,7 @@ impl Constraints {
                 let far = grid
                     .call_terms(j + 1, grid.basis(far_x))
                     .map(|(col, w)| (col, -ratio * w));
-                self.push(near.into_iter().chain(far), rhs * inv_near);
+                self.rows.push(near.into_iter().chain(far), rhs * inv_near);
             }
         }
     }
@@ -256,11 +246,11 @@ impl Constraints {
             let terms = grid
                 .call_terms(quote.expiry, quote.basis)
                 .map(|(col, w)| (col, bound.sign * w));
-            self.push(
+            self.rows.push(
                 terms.into_iter().chain([(slack, -1.0)]),
                 bound.sign * bound.price,
             );
-            self.push([(slack, -1.0)], 0.0);
+            self.rows.push([(slack, -1.0)], 0.0);
         }
     }
 }
@@ -283,15 +273,6 @@ mod tests {
         lambda: 4.0,
     };
 
-    // Positive residuals violate A z ≤ b.
-    fn residuals(rows: &Constraints, solution: &[f64]) -> Vec<f64> {
-        let mut values: Vec<_> = rows.rhs.iter().map(|b| -b).collect();
-        for &(row, col, coefficient) in &rows.entries {
-            values[row] += coefficient * solution[col];
-        }
-        values
-    }
-
     #[test]
     fn calendar_cut_catches_a_crossing_between_ordered_knots() {
         // The far call starts 1/32 above the near call at both knots, but its
@@ -301,11 +282,11 @@ mod tests {
         let cuts = find_subinterval_calendar_violations(GRID.x, &calls, &densities, 2, 1e-7);
         assert_eq!(cuts, [(0, 1.0)]);
 
-        let mut rows = Constraints::new(GRID, TAILS, 0);
+        let mut constraints = Constraints::new(GRID, TAILS, 0);
         let (j, x) = cuts[0];
-        rows.calendar_cut(GRID, j, x);
+        constraints.calendar_cut(GRID, j, x);
         let solution = [0.625, 0.125, 0.0, 0.0, 0.65625, 0.15625, 0.5, 0.5];
-        let values = residuals(&rows, &solution);
+        let values = constraints.rows.residuals(&solution);
         assert_eq!(values.last(), Some(&(1.0 / 32.0)));
     }
 
@@ -321,14 +302,14 @@ mod tests {
             midpoint: None,
         };
         let quotes = [quote(0.5, Some(0.75), None), quote(1.5, None, Some(0.0625))];
-        let mut rows = Constraints::new(GRID, TAILS, 2);
-        let start = rows.rhs.len();
-        rows.quote_spreads(GRID, &quotes);
+        let mut constraints = Constraints::new(GRID, TAILS, 2);
+        let start = constraints.rows.rhs().len();
+        constraints.quote_spreads(GRID, &quotes);
         // Despite the input order, the ask slack comes first. Both slacks exactly
         // cover the distance from the fitted call to their respective bounds.
         let solution = [0.625, 0.125, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0625, 0.125];
         assert_eq!(
-            &residuals(&rows, &solution)[start..],
+            &constraints.rows.residuals(&solution)[start..],
             &[0.0, -0.0625, 0.0, -0.125]
         );
     }
