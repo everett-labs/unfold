@@ -52,8 +52,12 @@ fn load_fixture(name: &str) -> OptionChain {
 }
 
 fn active_iv_grid(surf: &unfold_core::Surface, j: usize) -> Vec<f64> {
-    let s_atm = surf.prior().theta[j].max(1e-8).sqrt();
-    let expiry = surf.expiry(j).unwrap();
+    let expiry = surf.expiry(j).expect("fitted expiry in the active band");
+    let s_atm = expiry
+        .atm_total_variance()
+        .expect("active-band ATM IV must invert")
+        .max(1e-8)
+        .sqrt();
     let fj = expiry.forward();
     (0..31)
         .map(|i| {

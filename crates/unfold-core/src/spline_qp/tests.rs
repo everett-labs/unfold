@@ -1,0 +1,270 @@
+// Copyright 2026 Everett Labs Developers
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+//! Regression checks that depend on the exact fitted spline nodes and tail parameters.
+
+use super::SplineSolution;
+use super::golden::load_fixture;
+use crate::ContractSpec;
+use crate::Engine;
+use crate::ExpiryQuotes;
+use crate::FitConfig;
+use crate::OptionChain;
+use crate::OptionKind::Call;
+use crate::Quote;
+use crate::QuoteSelection;
+use crate::Surface;
+use crate::black::black_price;
+use crate::unfold;
+use crate::unfold_with;
+
+#[test]
+fn distribution_matches_call_slopes_between_knots() {
+    for name in [
+        "ext_crash_250iv",
+        "ext_bimodal_event",
+        "ext_5min_0dte",
+        "syn_crypto_inverse_pure",
+    ] {
+        let surface = unfold(&load_fixture(name)).expect("fit").surface;
+        for expiry in surface.expiries() {
+            let dist = expiry.distribution().normalized();
+            let pricer = expiry.pricer().normalized();
+            let mut prev = 0.0;
+            for pair in surface.x_grid().windows(2) {
+                // The central difference of a cubic at half and quarter widths
+                // gives its exact midpoint slope by Richardson extrapolation.
+                let x = 0.5 * (pair[0] + pair[1]);
+                let call = |z| pricer.european_price(Call, z);
+                let slope = |h| (call(x + h) - call(x - h)) / (2.0 * h);
+                let h = (pair[1] - pair[0]) * 0.5;
+                let derivative = (4.0 * slope(h * 0.5) - slope(h)) / 3.0;
+                let cdf = dist.cdf(x);
+                assert!((derivative + dist.prob_above(x)).abs() < 1e-7);
+                assert!((cdf + dist.prob_above(x) - 1.0).abs() < 1e-13);
+                assert!(cdf >= prev && cdf <= 1.0);
+                prev = cdf;
+            }
+        }
+    }
+}
+
+#[test]
+fn distribution_preserves_small_upper_tail_probabilities() {
+    let surface = unfold(&load_fixture("ext_crash_250iv"))
+        .expect("fit")
+        .surface;
+    let dist = surface
+        .expiries()
+        .next_back()
+        .expect("listed expiry")
+        .distribution()
+        .normalized();
+    let end = surface.x_grid()[surface.n_grid() - 1];
+    let width = 1.0 / surface.right_tail_lambda();
+    let lo = end + 45.0 * width;
+    let hi = lo + width;
+    assert_eq!(dist.cdf(lo), 1.0);
+    assert!(dist.prob_above(lo) > 0.0);
+    assert!(
+        (dist.prob_between(lo, hi) / dist.prob_above(lo) - (1.0 - (-1.0_f64).exp())).abs() < 1e-12
+    );
+}
+
+fn assert_same_nodes(a: &Surface, b: &Surface) {
+    assert_eq!(a.times(), b.times());
+    assert_eq!(a.x_grid(), b.x_grid());
+    assert_eq!(a.c_nodes(), b.c_nodes());
+    assert_eq!(a.f_nodes(), b.f_nodes());
+}
+
+#[test]
+fn test_engine_matches_one_shot_fits() -> crate::Result<()> {
+    let chain = load_fixture("EXT_BIMODAL_EVENT");
+    let default = unfold(&chain)?;
+    let mut cfg = FitConfig::default();
+    let explicit = unfold_with(&chain, &cfg)?;
+    assert_same_nodes(&default.surface, &explicit.surface);
+
+    cfg.carry.max_rate = 0.005;
+    cfg.run_audit = false;
+    let custom = unfold_with(&chain, &cfg)?;
+    let engine = Engine::new(cfg)?;
+    assert_eq!(engine.config().carry.max_rate, 0.005);
+    let reused = engine.fit(&chain)?;
+    assert!(reused.audit.is_none());
+    assert_ne!(
+        custom.surface.carry().discount_factors(),
+        default.surface.carry().discount_factors()
+    );
+    assert_eq!(
+        reused.surface.carry().discount_factors(),
+        custom.surface.carry().discount_factors()
+    );
+    assert_same_nodes(&reused.surface, &custom.surface);
+    Ok(())
+}
+
+#[test]
+fn test_engine_anchors_only_the_requested_fit() -> crate::Result<()> {
+    let mut chain = load_fixture("EXT_BIMODAL_EVENT");
+    let mut cfg = FitConfig::default();
+    cfg.spline.anchor_weight = 1e4;
+    let engine = Engine::new(cfg)?;
+    let previous = engine.fit(&chain)?.surface;
+
+    // Roll forward one day and lift call and put quotes equally around ATM.
+    for expiry in &mut chain.expiries {
+        expiry.maturity -= 1.0 / 365.0;
+        for q in &mut expiry.quotes {
+            let shift = 0.15 * (-((q.strike - 100.0) / 10.0).powi(2)).exp();
+            q.bid = q.bid.map(|p| p + shift);
+            q.ask = q.ask.map(|p| p + shift);
+        }
+    }
+    let plain = engine.fit(&chain)?.surface;
+    let anchored = engine.fit_anchored(&chain, &previous)?.surface;
+    let again = engine.fit(&chain)?.surface;
+    assert_same_nodes(&plain, &again);
+    let [target, fresh, adjusted] = [&previous, &plain, &anchored].map(|surface| {
+        surface
+            .expiries()
+            .next()
+            .expect("first fitted expiry")
+            .pricer()
+            .normalized()
+            .european_price(Call, 1.0)
+    });
+    assert!((adjusted - target).abs() < (fresh - target).abs());
+    println!(
+        "ATM normalized call, previous={target:.10}, plain={fresh:.10}, anchored={adjusted:.10}"
+    );
+    Ok(())
+}
+
+#[test]
+fn test_quote_selection_contract_default_resolves_per_chain() -> crate::Result<()> {
+    let cfg = FitConfig::default();
+    assert_eq!(cfg.quote_selection, QuoteSelection::ContractDefault);
+    let engine = Engine::new(cfg)?;
+    for (name, expected) in [
+        ("EXT_BIMODAL_EVENT", QuoteSelection::All),
+        ("SYN_FUTURES_STYLE_MARGIN", QuoteSelection::OtmOnly),
+        ("SYN_AMERICAN_DISCRETE_DIV", QuoteSelection::All),
+        ("EXT_LIMIT_UP_FUT", QuoteSelection::OtmOnly),
+        ("SYN_CRYPTO_INVERSE_PURE", QuoteSelection::OtmOnly),
+    ] {
+        let chain = load_fixture(name);
+        let base = engine.fit(&chain)?;
+        assert_eq!(base.surface.quote_selection(), expected, "{name}");
+        let explicit = unfold_with(
+            &chain,
+            &FitConfig {
+                quote_selection: expected,
+                ..FitConfig::default()
+            },
+        )?;
+        assert_eq!(
+            base.surface.carry().forwards(),
+            explicit.surface.carry().forwards(),
+            "{name}"
+        );
+        assert_eq!(
+            base.surface.carry().discount_factors(),
+            explicit.surface.carry().discount_factors(),
+            "{name}"
+        );
+        assert_same_nodes(&base.surface, &explicit.surface);
+        assert_eq!(
+            base.diagnostics.quote_fit.n_evaluated_quotes,
+            explicit.diagnostics.quote_fit.n_evaluated_quotes
+        );
+        println!("{name} ContractDefault -> {expected:?}, prices and densities match");
+    }
+    Ok(())
+}
+
+#[test]
+fn anchor_interpolates_between_expiries_and_clamps_outside() -> crate::Result<()> {
+    let expiry = |t| {
+        let mut quotes = Vec::new();
+        for k in [90.0, 95.0, 100.0, 105.0, 110.0] {
+            let call = black_price(100.0, k, t, 0.2, 0.99, true);
+            let put = black_price(100.0, k, t, 0.2, 0.99, false);
+            quotes.push(Quote::call(k, call - 0.05, call + 0.05));
+            quotes.push(Quote::put(k, put - 0.05, put + 0.05));
+        }
+        ExpiryQuotes::new(t, quotes)
+    };
+    let mut chain = OptionChain::new(
+        ContractSpec::default(),
+        0.01,
+        vec![expiry(0.25), expiry(0.75)],
+    );
+    let surface = unfold(&chain)?.surface;
+    let x = 1.05;
+    let first = surface.normalized_call_at_expiry(0, x);
+    let last = surface.normalized_call_at_expiry(1, x);
+    let anchor = |t| surface.normalized_call_clamped(x, t);
+    assert!(first < last);
+    assert_eq!(anchor(0.1), first);
+    assert_eq!(anchor(0.25), first);
+    assert_eq!(anchor(0.75), last);
+    assert_eq!(anchor(1.0), last);
+    // With two expiries the ATM variance clock is linear in maturity.
+    assert!((anchor(0.5) - 0.5 * (first + last)).abs() < 1e-12);
+
+    chain.expiries.truncate(1);
+    let single = unfold(&chain)?.surface;
+    let only = single.normalized_call_at_expiry(0, x);
+    for t in [0.1, 0.25, 1.0] {
+        assert_eq!(single.normalized_call_clamped(x, t), only);
+    }
+    Ok(())
+}
+#[test]
+fn atm_total_variance_ignores_interpolation_adjustments() -> crate::Result<()> {
+    let fit = unfold(&load_fixture("ext_bimodal_event"))?.surface;
+    assert_eq!(fit.n_expiries(), 2);
+
+    // Simulate a near-flat calendar within solver tolerance. The later ATM
+    // price is slightly lower, so the interpolation clock has to lift it.
+    let m = fit.n_grid();
+    let mut calls = fit.c_nodes[..m].repeat(2);
+    for price in &mut calls[m..] {
+        *price = (*price - 1e-12).max(0.0);
+    }
+    let surface = Surface::new(
+        SplineSolution {
+            x_grid: fit.x_grid,
+            c_nodes: calls,
+            f_nodes: fit.f_nodes[..m].repeat(2),
+            left_tail_alpha: fit.left_tail_alpha,
+            right_tail_lambda: fit.right_tail_lambda,
+        },
+        fit.carry,
+        fit.prior,
+        fit.spec,
+        fit.quote_selection,
+        fit.default_min_tree_steps,
+    );
+    let first = surface.expiry(0).expect("first of two expiries");
+    let last = surface.expiry(1).expect("second of two expiries");
+    let iv = last.atm_iv().expect("ATM inversion");
+    let w = last.atm_total_variance().expect("ATM variance");
+    assert_eq!(w, iv * iv * last.maturity());
+    assert!(w < first.atm_total_variance().expect("ATM variance"));
+    assert!(surface.adjusted_atm_variances[1] > surface.adjusted_atm_variances[0]);
+    Ok(())
+}

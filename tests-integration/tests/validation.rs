@@ -425,7 +425,7 @@ fn distribution_coordinates_preserve_events_and_transform_density() {
 }
 
 #[test]
-fn distribution_matches_call_slopes_and_inverts_both_wings() {
+fn distribution_inverts_both_wings() {
     for name in [
         "ext_crash_250iv",
         "ext_bimodal_event",
@@ -435,22 +435,6 @@ fn distribution_matches_call_slopes_and_inverts_both_wings() {
         let surface = unfold(&load_fixture(name)).expect("fit").surface;
         for expiry in surface.expiries() {
             let dist = expiry.distribution().normalized();
-            let pricer = expiry.pricer().normalized();
-            let mut prev = 0.0;
-            for pair in surface.x_grid().windows(2) {
-                // The central difference of a cubic at half and quarter widths
-                // gives its exact midpoint slope by Richardson extrapolation.
-                let x = 0.5 * (pair[0] + pair[1]);
-                let call = |z| pricer.european_price(Call, z);
-                let slope = |h| (call(x + h) - call(x - h)) / (2.0 * h);
-                let h = (pair[1] - pair[0]) * 0.5;
-                let derivative = (4.0 * slope(h * 0.5) - slope(h)) / 3.0;
-                let cdf = dist.cdf(x);
-                assert!((derivative + dist.prob_above(x)).abs() < 1e-7);
-                assert!((cdf + dist.prob_above(x) - 1.0).abs() < 1e-13);
-                assert!(cdf >= prev && cdf <= 1.0);
-                prev = cdf;
-            }
             let mut previous = 0.0;
             for p in [
                 1e-12,
@@ -476,7 +460,7 @@ fn distribution_matches_call_slopes_and_inverts_both_wings() {
 }
 
 #[test]
-fn distribution_endpoints_and_small_upper_tail() {
+fn distribution_endpoints() {
     let surface = unfold(&load_fixture("ext_crash_250iv"))
         .expect("fit")
         .surface;
@@ -499,16 +483,6 @@ fn distribution_endpoints_and_small_upper_tail() {
     assert_eq!(dist.cdf(0.0), 0.0);
     assert_eq!(dist.log_returns().cdf(0.0), dist.cdf(1.0));
     assert_eq!(dist.log_returns().density(1000.0), 0.0);
-
-    let end = surface.x_grid()[surface.n_grid() - 1];
-    let width = 1.0 / surface.right_tail_lambda();
-    let lo = end + 45.0 * width;
-    let hi = lo + width;
-    assert_eq!(dist.cdf(lo), 1.0);
-    assert!(dist.prob_above(lo) > 0.0);
-    assert!(
-        (dist.prob_between(lo, hi) / dist.prob_above(lo) - (1.0 - (-1.0_f64).exp())).abs() < 1e-12
-    );
 }
 
 #[test]
@@ -852,34 +826,6 @@ fn test_unlabelled_expiries_and_inherited_ticks_preserve_fit() {
 }
 
 #[test]
-fn test_engine_matches_one_shot_fits() {
-    let chain = load_fixture("EXT_BIMODAL_EVENT");
-    let default = unfold(&chain).unwrap();
-    let mut cfg = FitConfig::default();
-    let explicit = unfold_with(&chain, &cfg).unwrap();
-    assert_eq!(default.surface.c_nodes(), explicit.surface.c_nodes());
-    assert_eq!(default.surface.f_nodes(), explicit.surface.f_nodes());
-
-    cfg.carry.max_rate = 0.005;
-    cfg.run_audit = false;
-    let custom = unfold_with(&chain, &cfg).unwrap();
-    let engine = Engine::new(cfg).unwrap();
-    assert_eq!(engine.config().carry.max_rate, 0.005);
-    let reused = engine.fit(&chain).unwrap();
-    assert!(reused.audit.is_none());
-    assert_ne!(
-        custom.surface.carry().discount_factors(),
-        default.surface.carry().discount_factors()
-    );
-    assert_eq!(
-        reused.surface.carry().discount_factors(),
-        custom.surface.carry().discount_factors()
-    );
-    assert_eq!(reused.surface.c_nodes(), custom.surface.c_nodes());
-    assert_eq!(reused.surface.f_nodes(), custom.surface.f_nodes());
-}
-
-#[test]
 fn test_engine_rejects_inactive_and_incompatible_anchors() {
     let chain = load_fixture("EXT_BIMODAL_EVENT");
     let anchor = unfold(&chain).unwrap().surface;
@@ -894,43 +840,6 @@ fn test_engine_rejects_inactive_and_incompatible_anchors() {
     let err = engine.fit_anchored(&futures, &anchor).unwrap_err();
     assert_eq!(err.kind(), ErrorKind::InvalidInput);
     assert!(err.message().contains("ContractSpec"));
-}
-
-#[test]
-fn test_engine_anchors_only_the_requested_fit() {
-    let mut chain = load_fixture("EXT_BIMODAL_EVENT");
-    let mut cfg = FitConfig::default();
-    cfg.spline.anchor_weight = 1e4;
-    let engine = Engine::new(cfg).unwrap();
-    let previous = engine.fit(&chain).unwrap().surface;
-
-    // Roll forward one day and lift call and put quotes equally around ATM.
-    for expiry in &mut chain.expiries {
-        expiry.maturity -= 1.0 / 365.0;
-        for q in &mut expiry.quotes {
-            let shift = 0.15 * (-((q.strike - 100.0) / 10.0).powi(2)).exp();
-            q.bid = q.bid.map(|p| p + shift);
-            q.ask = q.ask.map(|p| p + shift);
-        }
-    }
-    let plain = engine.fit(&chain).unwrap().surface;
-    let anchored = engine.fit_anchored(&chain, &previous).unwrap().surface;
-    let again = engine.fit(&chain).unwrap().surface;
-    assert_eq!(plain.c_nodes(), again.c_nodes());
-    assert_eq!(plain.f_nodes(), again.f_nodes());
-    let [target, fresh, adjusted] = [&previous, &plain, &anchored].map(|surface| {
-        surface
-            .expiries()
-            .next()
-            .expect("first fitted expiry")
-            .pricer()
-            .normalized()
-            .european_price(Call, 1.0)
-    });
-    assert!((adjusted - target).abs() < (fresh - target).abs());
-    println!(
-        "ATM normalized call, previous={target:.10}, plain={fresh:.10}, anchored={adjusted:.10}"
-    );
 }
 
 #[test]
@@ -1287,6 +1196,52 @@ fn test_expiry_iv_strict_inversion() {
 }
 
 #[test]
+fn total_variance_reprices_european_equivalents_across_expiries() {
+    for name in [
+        "EXT_BIMODAL_EVENT",
+        "SYN_AMERICAN_DISCRETE_DIV",
+        "SYN_CRYPTO_INVERSE_PURE",
+    ] {
+        let surface = unfold(&load_fixture(name))
+            .expect("fit variance fixture")
+            .surface;
+        for expiry in surface.expiries() {
+            let f = expiry.forward();
+            let pricer = expiry.pricer().normalized();
+            assert_eq!(expiry.atm_total_variance(), expiry.total_variance(f));
+            for x in [0.95, 1.0, 1.05] {
+                let k = f * x;
+                let iv = expiry.iv(k).expect("active strike IV");
+                let w = expiry.total_variance(k).expect("active strike variance");
+                assert_eq!(w, iv * iv * expiry.maturity());
+                let price = unfold_core::black::normalized_call_from_w(x, w);
+                assert!(
+                    (price - pricer.european_price(Call, x)).abs() < 1e-9,
+                    "{name}, K={k}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn total_variance_requires_strict_iv() {
+    let fit = unfold(&load_fixture("SYN_AMERICAN_DISCRETE_DIV")).expect("American fit");
+    let expiry = fit
+        .surface
+        .expiry_by_label("2027-01-29")
+        .expect("listed expiry");
+    for strike in [0.0, -1.0, f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+        assert_eq!(expiry.total_variance(strike), None);
+    }
+    // The remote wing has zero time value but still admits a smoothed IV.
+    let far = expiry.forward() * 1e6;
+    assert!(expiry.iv_smoothed(far).is_finite());
+    assert_eq!(expiry.iv(far), None);
+    assert_eq!(expiry.total_variance(far), None);
+}
+
+#[test]
 fn test_american_deep_itm_put_no_calendar_ratchet() {
     use unfold_core::ContractSpec;
     use unfold_core::american::american_eep_single;
@@ -1594,50 +1549,6 @@ fn test_bid_and_ask_presence_is_independent_of_option_kind() {
     for kind in [OptionKind::Call, OptionKind::Put] {
         assert!(!Quote::bid_only(100.0, kind, 1.0).has_bid_and_ask());
         assert!(!Quote::ask_only(100.0, kind, 1.1).has_bid_and_ask());
-    }
-}
-
-#[test]
-fn test_quote_selection_contract_default_resolves_per_chain() {
-    let cfg = FitConfig::default();
-    assert_eq!(cfg.quote_selection, QuoteSelection::ContractDefault);
-    let engine = Engine::new(cfg).unwrap();
-    for (name, expected) in [
-        ("EXT_BIMODAL_EVENT", QuoteSelection::All),
-        ("SYN_FUTURES_STYLE_MARGIN", QuoteSelection::OtmOnly),
-        ("SYN_AMERICAN_DISCRETE_DIV", QuoteSelection::All),
-        ("EXT_LIMIT_UP_FUT", QuoteSelection::OtmOnly),
-        ("SYN_CRYPTO_INVERSE_PURE", QuoteSelection::OtmOnly),
-    ] {
-        let chain = load_fixture(name);
-        let base = engine.fit(&chain).unwrap();
-        assert_eq!(base.surface.quote_selection(), expected, "{name}");
-        let explicit = unfold_with(
-            &chain,
-            &FitConfig {
-                quote_selection: expected,
-                ..FitConfig::default()
-            },
-        )
-        .unwrap();
-        assert_eq!(
-            base.surface.carry().forwards(),
-            explicit.surface.carry().forwards(),
-            "{name}"
-        );
-        assert_eq!(
-            base.surface.carry().discount_factors(),
-            explicit.surface.carry().discount_factors(),
-            "{name}"
-        );
-        assert_eq!(base.surface.x_grid(), explicit.surface.x_grid(), "{name}");
-        assert_eq!(base.surface.c_nodes(), explicit.surface.c_nodes(), "{name}");
-        assert_eq!(base.surface.f_nodes(), explicit.surface.f_nodes(), "{name}");
-        assert_eq!(
-            base.diagnostics.quote_fit.n_evaluated_quotes,
-            explicit.diagnostics.quote_fit.n_evaluated_quotes
-        );
-        println!("{name} ContractDefault -> {expected:?}, prices and densities match");
     }
 }
 

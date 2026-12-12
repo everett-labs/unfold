@@ -177,6 +177,19 @@ impl<'a> Expiry<'a> {
         self.iv(self.forward())
     }
 
+    /// Total implied variance to expiry, `iv(strike)² × maturity`.
+    /// Uses the strict European-equivalent [IV](Self::iv), including for American
+    /// options. Returns `None` whenever the IV is unavailable.
+    pub fn total_variance(&self, strike: f64) -> Option<f64> {
+        self.iv(strike).map(|iv| iv * iv * self.maturity())
+    }
+
+    /// [Total implied variance](Self::total_variance) at the forward strike.
+    /// Uses the fitted IV without the adjustments applied for maturity interpolation.
+    pub fn atm_total_variance(&self) -> Option<f64> {
+        self.total_variance(self.forward())
+    }
+
     /// European-equivalent IV for a positive strike, blending into the wing prior
     /// at low time value. Far-wing values may diverge from [`Self::iv`].
     pub fn iv_smoothed(&self, strike: f64) -> f64 {

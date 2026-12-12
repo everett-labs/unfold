@@ -565,6 +565,7 @@ dependencies = [
  "exn",
  "libm",
  "serde",
+ "serde_json",
 ]
 
 [[package]]

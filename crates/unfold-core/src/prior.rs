@@ -27,7 +27,7 @@ use crate::pchip::Pchip;
 use crate::validation::non_negative;
 use crate::validation::positive;
 
-/// Configuration for Stage-1 WingPrior.
+/// Settings for the volatility smile used to regularize the fit and smooth the wings.
 #[derive(Debug, Clone)]
 pub struct PriorConfig {
     pub z_cut: f64,
@@ -78,13 +78,13 @@ fn smooth_clamp(z: f64, z_cut: f64, p: f64) -> f64 {
 
 /// Fitted Stage-1 dimensionless wing prior across all expiries.
 #[derive(Debug, Clone)]
-pub struct WingPrior {
-    pub expiries: Vec<Option<String>>,
-    pub times: Vec<f64>,
-    pub theta: Vec<f64>,
-    pub coeffs: Vec<[f64; 4]>,
-    pub z_shift: Vec<f64>,
-    pub config: PriorConfig,
+pub(crate) struct WingPrior {
+    times: Vec<f64>,
+    /// Variance scale for each smile before fitting its shape in log-moneyness.
+    pub(crate) reference_total_variances: Vec<f64>,
+    coeffs: Vec<[f64; 4]>,
+    pub(crate) z_shift: Vec<f64>,
+    config: PriorConfig,
 }
 
 impl WingPrior {
@@ -98,9 +98,9 @@ impl WingPrior {
     }
 
     #[inline]
-    pub fn iv_ratio(&self, j: usize, k: f64) -> f64 {
-        let th = self.theta[j].max(1e-12);
-        let z = k / th.sqrt();
+    fn iv_ratio(&self, j: usize, k: f64) -> f64 {
+        let variance = self.reference_total_variances[j].max(1e-12);
+        let z = k / variance.sqrt();
         let b = self.basis(z, self.z_shift[j]);
         let c = self.coeffs[j];
         let raw_ratio = b[0] * c[0] + b[1] * c[1] + b[2] * c[2] + b[3] * c[3];
@@ -114,14 +114,14 @@ impl WingPrior {
     }
 
     #[inline]
-    pub fn total_variance(&self, j: usize, k: f64) -> f64 {
+    pub(crate) fn total_variance(&self, j: usize, k: f64) -> f64 {
         let r = self.iv_ratio(j, k);
-        self.theta[j] * r * r
+        self.reference_total_variances[j] * r * r
     }
 
     #[inline]
-    pub fn iv(&self, j: usize, k: f64) -> f64 {
-        (self.theta[j] / self.times[j]).sqrt() * self.iv_ratio(j, k)
+    pub(crate) fn iv(&self, j: usize, k: f64) -> f64 {
+        (self.reference_total_variances[j] / self.times[j]).sqrt() * self.iv_ratio(j, k)
     }
 }
 
@@ -280,9 +280,9 @@ pub(crate) fn fit_wing_prior(
         ));
     }
 
-    // Step 1: Estimate ATM total variance theta_j per expiry
-    let mut theta_raw = vec![f64::NAN; n];
-    let mut theta_wt = vec![0.0_f64; n];
+    // Step 1: Estimate ATM total variance per expiry
+    let mut raw_variances = vec![f64::NAN; n];
+    let mut variance_weights = vec![0.0_f64; n];
 
     for j in 0..n {
         let obs = &by_exp[j];
@@ -313,31 +313,34 @@ pub(crate) fn fit_wing_prior(
             if det > 1e-18 {
                 let est = (sxx * sy - sx * sxy) / det;
                 if est > 0.0 {
-                    theta_raw[j] = est;
-                    theta_wt[j] = sw;
+                    raw_variances[j] = est;
+                    variance_weights[j] = sw;
                 }
             }
         }
-        if !theta_raw[j].is_finite() {
+        if !raw_variances[j].is_finite() {
             // SAFETY: empty observation sets were skipped at the start of this iteration.
             let nearest = obs
                 .iter()
                 .min_by(|a, b| a.0.abs().total_cmp(&b.0.abs()))
                 .expect("this expiry has observations");
-            theta_raw[j] = nearest.2 * nearest.2;
-            theta_wt[j] = 1.0;
+            raw_variances[j] = nearest.2 * nearest.2;
+            variance_weights[j] = 1.0;
         }
     }
 
-    let valid_idx: Vec<usize> = (0..n).filter(|&j| theta_raw[j].is_finite()).collect();
-    let theta: Vec<f64> = if valid_idx.len() == 1 {
+    let valid_idx: Vec<usize> = (0..n).filter(|&j| raw_variances[j].is_finite()).collect();
+    let reference_total_variances: Vec<f64> = if valid_idx.len() == 1 {
         let j0 = valid_idx[0];
-        let iv0 = (theta_raw[j0] / carry.times[j0]).sqrt();
+        let iv0 = (raw_variances[j0] / carry.times[j0]).sqrt();
         carry.times.iter().map(|&t| iv0 * iv0 * t).collect()
     } else {
         let obs_t: Vec<f64> = valid_idx.iter().map(|&i| carry.times[i]).collect();
-        let obs_y: Vec<f64> = valid_idx.iter().map(|&i| theta_raw[i]).collect();
-        let obs_w: Vec<f64> = valid_idx.iter().map(|&i| theta_wt[i].max(1.0)).collect();
+        let obs_y: Vec<f64> = valid_idx.iter().map(|&i| raw_variances[i]).collect();
+        let obs_w: Vec<f64> = valid_idx
+            .iter()
+            .map(|&i| variance_weights[i].max(1.0))
+            .collect();
         let mut obs_th = isotonic_increasing(&obs_y, &obs_w);
         for i in 1..obs_th.len() {
             if obs_th[i] <= obs_th[i - 1] {
@@ -369,7 +372,7 @@ pub(crate) fn fit_wing_prior(
     for j in 0..n {
         let obs = &by_exp[j];
         if obs.len() >= 5 {
-            let s_atm = theta[j].sqrt();
+            let s_atm = reference_total_variances[j].sqrt();
             let mut liq: Vec<(f64, f64)> = obs
                 .iter()
                 .filter_map(|&(k, _, sm, _, rsp, _)| {
@@ -413,7 +416,7 @@ pub(crate) fn fit_wing_prior(
     };
     let _ = &mut z_shift;
 
-    // Step 2: Fit pooled 4-param linear model in IV ratio y = s / sqrt(theta_j)
+    // Step 2: Fit pooled 4-param linear model in IV ratio y = s / sqrt(reference variance)
     let eval_basis = |z: f64, z0: f64| -> [f64; 4] {
         let zt = smooth_clamp(z - z0, cfg.z_cut, cfg.clamp_power);
         let kap = cfg.kappa;
@@ -430,7 +433,7 @@ pub(crate) fn fit_wing_prior(
         if obs.is_empty() {
             continue;
         }
-        let s_atm = theta[j].sqrt();
+        let s_atm = reference_total_variances[j].sqrt();
         let w_med = median_vec(obs.iter().map(|o| o.5).collect()).max(1.0);
         for &(k, slo, smid, shi, _, wt) in obs {
             let b = eval_basis(k / s_atm, z_shift[j]);
@@ -517,9 +520,8 @@ pub(crate) fn fit_wing_prior(
     }
 
     Ok(WingPrior {
-        expiries: carry.expiries.clone(),
         times: carry.times.clone(),
-        theta,
+        reference_total_variances,
         coeffs,
         z_shift,
         config: cfg.clone(),

@@ -14,11 +14,8 @@
 
 //! Golden fixture integration tests.
 //!
-//! Verifies all 4 checkpoints against recorded golden outputs:
-//!   1. Carry curve (F, D, S0, discrete dividends)
-//!   2. Prior term structure (theta, z_shift)
-//!   3. Sampled surface values (c_norm, density, IV, American prices)
-//!   4. No-arbitrage audit invariants and declared scenario assertions
+//! Verifies carry, sampled surface values, audit invariants and scenario assertions.
+//! The core crate checks the wing prior and density knots against the same fixtures.
 
 use std::fs;
 use std::path::Path;
@@ -51,7 +48,6 @@ struct FixtureFile {
 #[derive(Deserialize)]
 struct Expected {
     carry: ExpectedCarry,
-    prior: ExpectedPrior,
     slices: Vec<ExpectedSlice>,
     invariants: ExpectedInvariants,
     tolerances: Tolerances,
@@ -67,13 +63,6 @@ struct ExpectedCarry {
     f: Vec<f64>,
     #[serde(rename = "D")]
     d: Vec<f64>,
-}
-
-#[derive(Deserialize)]
-struct ExpectedPrior {
-    theta: Vec<f64>,
-    #[serde(default)]
-    z_shift: Option<Vec<f64>>,
 }
 
 #[derive(Deserialize)]
@@ -94,7 +83,6 @@ struct ExpectedSlice {
 struct ExpectedInvariants {
     audit_passed: bool,
     within_one_tick_pct: f64,
-    slice0_peaks: usize,
 }
 
 #[derive(Deserialize)]
@@ -109,10 +97,6 @@ struct Tolerances {
 struct ExtraAssertions {
     #[serde(default)]
     min_w1t: Option<f64>,
-    #[serde(default)]
-    require_bimodal_slice0: bool,
-    #[serde(default)]
-    require_unimodal: bool,
     #[serde(default)]
     require_right_skew: bool,
     #[serde(default)]
@@ -142,16 +126,6 @@ fn update_max_checked(acc: &mut f64, val: f64, label: &str, errs: &mut Vec<Strin
     }
 }
 
-fn count_peaks(slice: &[f64]) -> usize {
-    let fmax = slice.iter().copied().fold(0.0_f64, f64::max);
-    if fmax <= 0.0 {
-        return 0;
-    }
-    (1..(slice.len().saturating_sub(1)))
-        .filter(|&i| slice[i] > slice[i - 1] && slice[i] >= slice[i + 1] && slice[i] > 0.05 * fmax)
-        .count()
-}
-
 fn verify_fixture(path: &Path) -> Result<(), String> {
     let raw = fs::read_to_string(path).unwrap_or_else(|e| panic!("read {path:?}: {e}"));
     let fx: FixtureFile =
@@ -175,7 +149,6 @@ fn verify_fixture(path: &Path) -> Result<(), String> {
     }
 
     let carry = out.surface.carry();
-    let prior = out.surface.prior();
     let forwards = carry.forwards();
     // Golden fixtures store the pricing convention D = 1 even when rates are unavailable.
     // Recover the actual pricing scale from C(0) in that case.
@@ -207,7 +180,7 @@ fn verify_fixture(path: &Path) -> Result<(), String> {
         return Err(format!("{}: {}", fx.name, errs.join("; ")));
     }
 
-    // Stage 1: Carry curve (F, D, S0)
+    // Carry curve (F, D, S0)
     let mut max_f_rel = 0.0_f64;
     let mut max_d_abs = 0.0_f64;
     // The legacy internal schedule starts at F[0] when there is no spot.
@@ -229,35 +202,7 @@ fn verify_fixture(path: &Path) -> Result<(), String> {
         errs.push(format!("D abs err {max_d_abs:.2e} > {}", tol.carry_rel));
     }
 
-    // Stage 2: Prior theta & z_shift
-    let mut max_th_rel = 0.0_f64;
-    if prior.theta.len() != exp.prior.theta.len() {
-        errs.push(format!(
-            "prior theta length mismatch: got {} exp {}",
-            prior.theta.len(),
-            exp.prior.theta.len()
-        ));
-    } else {
-        for j in 0..exp.prior.theta.len() {
-            let r = (prior.theta[j] - exp.prior.theta[j]).abs() / exp.prior.theta[j].max(1e-10);
-            update_max_checked(&mut max_th_rel, r, "prior theta rel err", &mut errs);
-        }
-        if max_th_rel > 0.02 {
-            errs.push(format!("prior theta rel err {max_th_rel:.2e}"));
-        }
-    }
-    if let Some(exp_zs) = &exp.prior.z_shift {
-        let mut max_zs = 0.0_f64;
-        for (&got, &exp_z) in prior.z_shift.iter().zip(exp_zs) {
-            let dz = (got - exp_z).abs();
-            update_max_checked(&mut max_zs, dz, "prior z_shift err", &mut errs);
-        }
-        if max_zs > 0.05 {
-            errs.push(format!("prior z_shift err {max_zs:.3e} > 0.05"));
-        }
-    }
-
-    // Stage 3: Sampled c_norm, density, IV & American prices
+    // Sampled c_norm, density, IV & American prices
     let mut max_c_err = 0.0_f64;
     let mut max_dens_err = 0.0_f64;
     let mut max_iv_vp = 0.0_f64;
@@ -334,7 +279,7 @@ fn verify_fixture(path: &Path) -> Result<(), String> {
         ));
     }
 
-    // Stage 4: Fit quality & declared scenario assertions
+    // Fit quality & declared scenario assertions
     if out.diagnostics.quote_fit.within_one_tick_pct + tol.w1t_drop_pct
         < exp.invariants.within_one_tick_pct
     {
@@ -383,22 +328,6 @@ fn verify_fixture(path: &Path) -> Result<(), String> {
                 "F0={} deviates from expected {exp_f0} (rel={rel:.4} > {f_tol})",
                 forwards[0]
             ));
-        }
-    }
-    if extra.require_bimodal_slice0 {
-        let m = out.surface.n_grid();
-        let peaks = count_peaks(&out.surface.f_nodes()[..m]);
-        if peaks < 2 || exp.invariants.slice0_peaks < 2 {
-            errs.push(format!("expected bimodal slice0, got peaks={peaks}"));
-        }
-    }
-    if extra.require_unimodal {
-        let m = out.surface.n_grid();
-        for j in 0..out.surface.n_expiries() {
-            let peaks = count_peaks(&out.surface.f_nodes()[j * m..(j + 1) * m]);
-            if peaks != 1 {
-                errs.push(format!("slice {j} expected unimodal, got peaks={peaks}"));
-            }
         }
     }
     if extra.require_right_skew {
