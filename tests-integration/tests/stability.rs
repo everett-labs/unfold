@@ -178,7 +178,7 @@ fn test_poison_quote_resilience() {
         let exp = base_chain
             .expiries
             .iter()
-            .position(|e| e.maturity == base_out.surface.times()[j])
+            .position(|e| e.maturity == base_out.surface.maturities()[j])
             .unwrap();
         let fj = base_out.surface.carry().forwards()[j];
         let base_iv = active_iv_grid(&base_out.surface, j);

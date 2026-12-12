@@ -175,6 +175,7 @@ pub struct CarryCurve {
     // Pricing schedules need a numeric starting value even when spot is unavailable.
     pub(crate) s0: f64,
     spot: Option<f64>,
+    // Estimated spread widening in chain ticks. Zero also covers skipped parity checks.
     pub(crate) parity_conflict_ticks: Vec<f64>,
     dividends: Option<DividendSchedule>,
     q_cont: Vec<f64>,
@@ -228,12 +229,6 @@ impl CarryCurve {
     /// no dividends were detected. Futures and inverse options return `None`.
     pub fn dividends(&self) -> Option<&DividendSchedule> {
         self.dividends.as_ref()
-    }
-
-    /// Estimated widening per option needed to satisfy put-call parity, in
-    /// [chain ticks](crate::OptionChain::tick). Zero also covers expiries with no pairs to check.
-    pub fn parity_conflict_ticks(&self) -> &[f64] {
-        &self.parity_conflict_ticks
     }
 
     /// Origin of each forward, including any missing-data fallback.

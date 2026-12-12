@@ -104,8 +104,8 @@ fn test_reversed_expiries_preserve_forwards_and_prices() -> Result<()> {
     let base = unfold(&chain)?.surface;
     chain.expiries.reverse();
     let reversed = unfold(&chain)?.surface;
-    assert!(reversed.times().windows(2).all(|t| t[0] < t[1]));
-    assert_eq!(base.times(), reversed.times());
+    assert!(reversed.maturities().windows(2).all(|t| t[0] < t[1]));
+    assert_eq!(base.maturities(), reversed.maturities());
     assert_eq!(base.carry().labels(), reversed.carry().labels());
     let mut max_diff = 0.0_f64;
     for (j, (a, b)) in base.expiries().zip(reversed.expiries()).enumerate() {
@@ -1113,11 +1113,10 @@ fn carry_columns_follow_contract_and_maturity_order() {
         let fit = unfold(&chain).unwrap();
         let curve = fit.surface.carry();
         let n = chain.expiries.len();
-        assert_eq!(curve.maturities(), fit.surface.times());
+        assert_eq!(curve.maturities(), fit.surface.maturities());
         assert_eq!(fit.surface.expiries().len(), n);
         assert_eq!(curve.forwards().len(), n);
         assert_eq!(curve.sources().len(), n);
-        assert_eq!(curve.parity_conflict_ticks().len(), n);
         assert_eq!(curve.spot().is_some(), has_spot);
         assert_eq!(curve.discount_factors().is_some(), has_discount);
         assert_eq!(curve.prepaid_forwards().is_some(), has_discount);

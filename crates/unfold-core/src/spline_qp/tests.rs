@@ -83,7 +83,7 @@ fn distribution_preserves_small_upper_tail_probabilities() {
 }
 
 fn assert_same_nodes(a: &Surface, b: &Surface) {
-    assert_eq!(a.times(), b.times());
+    assert_eq!(a.maturities(), b.maturities());
     assert_eq!(a.x_grid(), b.x_grid());
     assert_eq!(a.c_nodes(), b.c_nodes());
     assert_eq!(a.f_nodes(), b.f_nodes());

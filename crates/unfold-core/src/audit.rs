@@ -359,7 +359,11 @@ fn audit_american_calendar(
     if let Some(ch) = chain {
         let mut strikes_by_exp: Vec<BTreeSet<u64>> = vec![BTreeSet::new(); n];
         for e in &ch.expiries {
-            if let Some(j) = surface.times().iter().position(|&t| e.matches_maturity(t)) {
+            if let Some(j) = surface
+                .maturities()
+                .iter()
+                .position(|&t| e.matches_maturity(t))
+            {
                 strikes_by_exp[j].extend(e.quotes.iter().map(|q| q.strike.to_bits()));
             }
         }

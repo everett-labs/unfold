@@ -410,9 +410,9 @@ impl Surface {
         // derive variance directly from the strict IV at each expiry.
         for j in 0..n {
             let c_atm = surf.normalized_call_at_expiry(j, 1.0);
-            let iv_atm = implied_vol_from_normalized_call(1.0, c_atm, surf.times()[j]);
+            let iv_atm = implied_vol_from_normalized_call(1.0, c_atm, surf.maturities()[j]);
             let variance = if iv_atm.is_finite() {
-                iv_atm * iv_atm * surf.times()[j]
+                iv_atm * iv_atm * surf.maturities()[j]
             } else {
                 surf.prior.reference_total_variances[j]
             };
@@ -425,7 +425,7 @@ impl Surface {
         }
         if n >= 2 {
             surf.atm_variance_clock = Some(Pchip::new(
-                surf.times().to_vec(),
+                surf.maturities().to_vec(),
                 surf.adjusted_atm_variances.clone(),
             ));
         }
@@ -470,7 +470,7 @@ impl Surface {
                     surf.x_grid[idx_r]
                 };
                 let c_r = surf.normalized_call_at_expiry(j, x_r);
-                let iv_r = implied_vol_from_normalized_call(x_r, c_r, surf.times()[j]);
+                let iv_r = implied_vol_from_normalized_call(x_r, c_r, surf.maturities()[j]);
                 let pr_r = surf.prior.iv(j, x_r.ln());
                 if iv_r.is_finite() && pr_r.is_finite() {
                     surf.tail_delta_r[j] = (iv_r - pr_r).clamp(-0.50, 0.50);
@@ -511,7 +511,7 @@ impl Surface {
                     surf.x_grid[idx_l]
                 };
                 let c_l = surf.normalized_call_at_expiry(j, x_l);
-                let iv_l = implied_vol_from_normalized_call(x_l, c_l, surf.times()[j]);
+                let iv_l = implied_vol_from_normalized_call(x_l, c_l, surf.maturities()[j]);
                 let pr_l = surf.prior.iv(j, x_l.ln());
                 if iv_l.is_finite() && pr_l.is_finite() {
                     surf.tail_delta_l[j] = (iv_l - pr_l).clamp(-0.50, 0.50);
@@ -525,7 +525,7 @@ impl Surface {
         surf.t_knots_all.push(0.0);
         surf.t_knots_all.extend_from_slice(surf.carry.maturities());
         let mut v_samples: Vec<f64> = (0..n)
-            .map(|j| surf.adjusted_atm_variances[j] / surf.times()[j].max(1e-8))
+            .map(|j| surf.adjusted_atm_variances[j] / surf.maturities()[j].max(1e-8))
             .collect();
         v_samples.sort_by(|a, b| a.total_cmp(b));
         let v_ref = if v_samples.len() % 2 == 1 {
@@ -551,7 +551,7 @@ impl Surface {
     /// Number of distinct fitted maturities.
     #[inline]
     pub fn n_expiries(&self) -> usize {
-        self.times().len()
+        self.maturities().len()
     }
 
     #[inline]
@@ -560,12 +560,13 @@ impl Surface {
     }
 
     /// Times to expiry in years, in the same order as [`Self::expiries`].
+    /// Returns the same slice as [`CarryCurve::maturities`].
     #[inline]
-    pub fn times(&self) -> &[f64] {
+    pub fn maturities(&self) -> &[f64] {
         self.carry.maturities()
     }
 
-    /// Forward prices, rates and dividends in the same expiry order as [`Self::times`].
+    /// Forward prices, rates and dividends in the same expiry order as [`Self::maturities`].
     #[inline]
     pub fn carry(&self) -> &CarryCurve {
         &self.carry
@@ -700,7 +701,7 @@ impl Surface {
         let Some(clock) = &self.atm_variance_clock else {
             return self.normalized_call_at_expiry(0, x);
         };
-        let times = self.times();
+        let times = self.maturities();
         let t_clamped = t.clamp(times[0], times[n - 1]);
         let mut nearest = 0usize;
         let mut best_d = (times[0] - t_clamped).abs();
@@ -726,7 +727,7 @@ impl Surface {
     #[inline]
     pub(crate) fn iv_at_ratio(&self, j: usize, x: f64) -> Option<f64> {
         let c = self.normalized_call_at_expiry(j, x);
-        let iv_sp = implied_vol_from_normalized_call(x, c, self.times()[j]);
+        let iv_sp = implied_vol_from_normalized_call(x, c, self.maturities()[j]);
         (iv_sp.is_finite() && iv_sp > 1e-4).then_some(iv_sp)
     }
 
@@ -748,7 +749,7 @@ impl Surface {
     pub(crate) fn smoothed_iv_at_ratio(&self, j: usize, x: f64) -> f64 {
         let c = self.normalized_call_at_expiry(j, x);
         let otm_tv = if x >= 1.0 { c } else { c - (1.0 - x) };
-        let iv_sp = implied_vol_from_normalized_call(x, c, self.times()[j]);
+        let iv_sp = implied_vol_from_normalized_call(x, c, self.maturities()[j]);
         let iv_pr = self.prior.iv(j, x.ln());
         let delta = if x >= 1.0 {
             self.tail_delta_r[j]
