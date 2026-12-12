@@ -22,6 +22,8 @@ use serde::Serialize;
 use crate::chain::OptionChain;
 use crate::chain::OptionKind;
 use crate::error::Result;
+use crate::expiry::Expiry;
+use crate::expiry::Pricer;
 use crate::spline_qp::Surface;
 use crate::spline_qp::find_subinterval_calendar_violations;
 use crate::validation::non_negative;
@@ -342,6 +344,31 @@ fn audit_calendar(surface: &Surface, tolerance: f64) -> CalendarAudit {
     }
 }
 
+/// Each resolution has its own lazy tree. Reprice the candidates that could
+/// set the maximum on adjacent even and odd grids to reduce lattice oscillation.
+struct CalendarPricers<'a> {
+    coarse: Pricer<'a>,
+    even: Pricer<'a>,
+    odd: Pricer<'a>,
+}
+
+impl<'a> CalendarPricers<'a> {
+    fn new(expiry: Expiry<'a>) -> Result<Self> {
+        Ok(Self {
+            coarse: expiry.pricer().with_min_tree_steps(75)?,
+            even: expiry.pricer().with_min_tree_steps(200)?,
+            odd: expiry.pricer().with_min_tree_steps(201)?,
+        })
+    }
+
+    fn refined(&self, kind: OptionKind, strike: f64) -> Result<f64> {
+        Ok(self
+            .even
+            .price(kind, strike)?
+            .midpoint(self.odd.price(kind, strike)?))
+    }
+}
+
 fn audit_american_calendar(
     surface: &Surface,
     chain: Option<&OptionChain>,
@@ -378,24 +405,17 @@ fn audit_american_calendar(
             }
             checked_pairs += 1;
             // Keep the audit independent of the fit's tree discretization.
-            let lo = earlier.pricer();
-            let hi = later.pricer();
+            let lo = CalendarPricers::new(earlier)?;
+            let hi = CalendarPricers::new(later)?;
             for kind in [OptionKind::Call, OptionKind::Put] {
                 for &k in &common {
                     comparisons += 1;
-                    let mut lo_v = lo.price_with_steps(kind, k, 75)?;
-                    let mut hi_v = hi.price_with_steps(kind, k, 75)?;
+                    let mut lo_v = lo.coarse.price(kind, k)?;
+                    let mut hi_v = hi.coarse.price(kind, k)?;
                     let mut inv = lo_v - hi_v;
-                    // Re-check any candidate inversion above the noise floor that could set the
-                    // reported maximum using even/odd averaged 200/201-step trees, eliminating
-                    // O(1/N) binomial sawtooth discretization artifacts.
                     if inv > max_inversion.max(0.1 * tolerance) {
-                        lo_v = lo
-                            .price_with_steps(kind, k, 200)?
-                            .midpoint(lo.price_with_steps(kind, k, 201)?);
-                        hi_v = hi
-                            .price_with_steps(kind, k, 200)?
-                            .midpoint(hi.price_with_steps(kind, k, 201)?);
+                        lo_v = lo.refined(kind, k)?;
+                        hi_v = hi.refined(kind, k)?;
                         inv = lo_v - hi_v;
                     }
                     if inv > max_inversion {

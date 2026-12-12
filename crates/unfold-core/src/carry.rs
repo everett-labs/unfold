@@ -20,7 +20,6 @@ mod joint;
 mod parity;
 mod solver;
 
-use crate::american::CarryScheduleRef;
 use crate::chain::ContractSpec;
 use crate::chain::PreparedChain;
 use crate::error::Result;
@@ -137,12 +136,15 @@ impl DividendSchedule {
         &self.events
     }
 
-    fn cash_flows_before(&self, maturity: f64) -> Vec<(f64, f64)> {
+    fn cash_flows_before(&self, maturity: f64) -> Vec<CashDividend> {
         self.events
             .iter()
-            .take_while(|e| e.estimated_time < maturity)
-            .filter(|e| e.estimated_time > 1e-9)
-            .map(|e| (e.estimated_time, e.estimated_cash))
+            .take_while(|event| event.estimated_time < maturity)
+            .filter(|event| event.estimated_time > 1e-9)
+            .map(|event| CashDividend {
+                time: event.estimated_time,
+                amount: event.estimated_cash,
+            })
             .collect()
     }
 }
@@ -239,7 +241,7 @@ impl CarryCurve {
 
     /// Yield and cash flows for the American tree. Once a discrete payment is
     /// included, use only the residual continuous yield to avoid double counting.
-    pub(crate) fn tree_dividends(&self, j: usize) -> (f64, Vec<(f64, f64)>) {
+    pub(crate) fn tree_dividends(&self, j: usize) -> (f64, Vec<CashDividend>) {
         let Some(schedule) = self.dividends() else {
             return (self.q[j], Vec::new());
         };
@@ -252,23 +254,49 @@ impl CarryCurve {
         (yield_rate, cash_flows)
     }
 
-    /// The tree grid starts at zero and contains each fitted maturity.
-    pub(crate) fn tree_schedule<'a>(&self, times: &'a [f64]) -> CarryScheduleRef<'a> {
+    /// Include t = 0 and add back the inferred dividend steps before log
+    /// interpolation. The tree will escrow its own pre-expiry cash flows.
+    pub(crate) fn tree_schedule<'a>(&self, times: &'a [f64]) -> TreeSchedule<'a> {
         debug_assert_eq!(&times[1..], self.maturities());
-        let n = self.times.len();
-        let mut d_k = Vec::with_capacity(n + 1);
-        let mut at_k = Vec::with_capacity(n + 1);
-        d_k.push(1.0);
-        at_k.push(self.s0);
-        let mut cum_div = 0.0;
-        for j in 0..n {
-            d_k.push(self.d[j]);
+        let mut log_discounts = Vec::with_capacity(times.len());
+        let mut log_prepaid = Vec::with_capacity(times.len());
+        log_discounts.push(0.0);
+        log_prepaid.push(self.s0.max(1e-12).ln());
+        let mut cumulative_pv = 0.0;
+        for j in 0..self.times.len() {
             if let Some(schedule) = self.dividends() {
-                cum_div += schedule.pv_steps[j];
+                cumulative_pv += schedule.pv_steps[j];
             }
-            at_k.push(self.a[j] + cum_div);
+            log_discounts.push(self.d[j].max(1e-12).ln());
+            log_prepaid.push((self.a[j] + cumulative_pv).max(1e-12).ln());
         }
-        CarryScheduleRef::new(times, &d_k, &at_k)
+        TreeSchedule {
+            times,
+            log_discounts,
+            log_prepaid,
+        }
+    }
+}
+
+#[derive(Debug, PartialEq)]
+pub(crate) struct CashDividend {
+    pub time: f64,
+    pub amount: f64,
+}
+
+pub(crate) struct TreeSchedule<'a> {
+    times: &'a [f64],
+    log_discounts: Vec<f64>,
+    log_prepaid: Vec<f64>,
+}
+
+impl TreeSchedule<'_> {
+    pub fn discount(&self, time: f64) -> f64 {
+        interp_clamped(time, self.times, &self.log_discounts).exp()
+    }
+
+    pub fn prepaid_with_dividends(&self, time: f64) -> f64 {
+        interp_clamped(time, self.times, &self.log_prepaid).exp()
     }
 }
 

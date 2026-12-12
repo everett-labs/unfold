@@ -21,11 +21,9 @@ use super::FitConfig;
 use super::ResolvedQuoteSelection;
 use super::SolverStatus;
 use super::Timing;
-use crate::american::american_eep_single;
-use crate::american::spot_tree_steps;
+use crate::american::TreeMarket;
 use crate::carry::CarryCurve;
 use crate::carry::estimate_carry;
-use crate::chain::OptionKind;
 use crate::chain::PreparedChain;
 use crate::error::Result;
 use crate::error::ResultContextExt;
@@ -141,42 +139,14 @@ impl Calibration<'_> {
     ) -> f64 {
         let start = Instant::now();
         let min_steps = self.config.american.min_tree_steps;
-        let futures = self.chain.spec.is_futures();
-        let schedule = (!futures).then(|| carry.tree_schedule(&previous.t_knots_all));
+        let market = TreeMarket::new(carry, previous);
         let mut max_change = 0.0_f64;
         for (j, rows) in self.chain.expiry_rows().enumerate() {
-            let t = carry.times[j];
-            let rate = carry.r[j];
-            let (underlying, yield_rate, steps, dividends, clock) = if futures {
-                (carry.f[j], rate, min_steps, Vec::new(), None)
-            } else {
-                let (yield_rate, dividends) = carry.tree_dividends(j);
-                let clock = (j > 0).then(|| previous.atm_var_schedule(j));
-                (
-                    carry.s0,
-                    yield_rate,
-                    spot_tree_steps(min_steps, t),
-                    dividends,
-                    clock,
-                )
-            };
+            let tree = market.for_expiry(j, min_steps);
             for i in rows {
                 let row = &self.chain.rows[i];
-                let sigma = previous.iv_for_eep_scalar(j, row.strike);
-                let (_, _, premium) = american_eep_single(
-                    underlying,
-                    row.strike,
-                    t,
-                    rate,
-                    yield_rate,
-                    sigma,
-                    row.kind == OptionKind::Call,
-                    steps,
-                    &dividends,
-                    Some(carry.f[j]),
-                    schedule.as_ref(),
-                    clock,
-                );
+                let sigma = previous.exercise_iv(j, row.strike);
+                let premium = tree.price(row.kind, row.strike, sigma).premium();
                 max_change = max_change.max((premium - premiums[i]).abs());
                 premiums[i] = premium;
             }

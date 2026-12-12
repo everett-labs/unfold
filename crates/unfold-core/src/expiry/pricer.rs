@@ -19,9 +19,8 @@ use std::sync::OnceLock;
 
 use super::Coordinate;
 use super::Expiry;
-use crate::american::CarryScheduleRef;
-use crate::american::american_eep_single;
-use crate::american::spot_tree_steps;
+use crate::american::ExerciseTree;
+use crate::american::TreeMarket;
 use crate::american::validate_tree_steps;
 use crate::chain::OptionKind;
 use crate::error::Result;
@@ -29,8 +28,8 @@ use crate::error::ResultContextExt;
 use crate::validation::non_negative;
 use crate::validation::positive;
 
-/// A reusable pricer for one [`Expiry`]. Spot dividend and carry schedules are
-/// prepared on the first American price request and reused across strikes in that view.
+/// A reusable pricer for one [`Expiry`]. The first American price request
+/// prepares the exercise grid for all strikes in this view.
 ///
 /// | View | Strike input | Premium output |
 /// | --- | --- | --- |
@@ -63,13 +62,7 @@ pub struct Pricer<'a> {
     expiry: Expiry<'a>,
     coordinate: Coordinate,
     min_tree_steps: usize,
-    spot: OnceLock<SpotTree<'a>>,
-}
-
-struct SpotTree<'a> {
-    yield_rate: f64,
-    dividends: Vec<(f64, f64)>,
-    carry: CarryScheduleRef<'a>,
+    tree: OnceLock<ExerciseTree>,
 }
 
 impl<'a> Pricer<'a> {
@@ -78,7 +71,7 @@ impl<'a> Pricer<'a> {
             expiry,
             coordinate: Coordinate::Price,
             min_tree_steps: expiry.surface.default_min_tree_steps,
-            spot: OnceLock::new(),
+            tree: OnceLock::new(),
         }
     }
 
@@ -87,7 +80,7 @@ impl<'a> Pricer<'a> {
             coordinate,
             min_tree_steps: self.min_tree_steps,
             expiry: self.expiry,
-            spot: OnceLock::new(),
+            tree: OnceLock::new(),
         }
     }
 
@@ -110,15 +103,11 @@ impl<'a> Pricer<'a> {
         self.with_coordinate(Coordinate::LogMoneyness)
     }
 
-    fn spot_tree(&self) -> &SpotTree<'a> {
-        self.spot.get_or_init(|| {
+    fn exercise_tree(&self) -> &ExerciseTree {
+        self.tree.get_or_init(|| {
             let surface = self.expiry.surface;
-            let (yield_rate, dividends) = surface.carry().tree_dividends(self.expiry.index);
-            SpotTree {
-                yield_rate,
-                dividends,
-                carry: surface.carry().tree_schedule(&surface.t_knots_all),
-            }
+            TreeMarket::new(surface.carry(), surface)
+                .for_expiry(self.expiry.index, self.min_tree_steps)
         })
     }
 
@@ -126,7 +115,10 @@ impl<'a> Pricer<'a> {
     /// Long-dated American spot options may use more steps. European prices are unaffected.
     pub fn with_min_tree_steps(mut self, steps: usize) -> Result<Self> {
         validate_tree_steps(steps)?;
-        self.min_tree_steps = steps;
+        if steps != self.min_tree_steps {
+            self.tree = OnceLock::new();
+            self.min_tree_steps = steps;
+        }
         Ok(self)
     }
 
@@ -137,7 +129,13 @@ impl<'a> Pricer<'a> {
     /// Returns [`InvalidInput`](crate::ErrorKind::InvalidInput) for an invalid
     /// strike in the current view or an unrepresentable conversion or price.
     pub fn price(&self, kind: OptionKind, strike: f64) -> Result<f64> {
-        self.price_with_steps(kind, strike, self.min_tree_steps)
+        let x = self.strike_ratio(strike)?;
+        let european = self.european_at_ratio(kind, x)?;
+        if self.expiry.surface.spec().is_american() {
+            self.american_price(kind, strike, x, european)
+        } else {
+            Ok(european)
+        }
     }
 
     /// Price (kind, strike coordinate) pairs in input order, including repeats.
@@ -206,35 +204,12 @@ impl<'a> Pricer<'a> {
             return Ok(0.0);
         }
         let european = self.european_at_ratio(kind, x)?;
-        Ok(self.american_price(kind, strike, x, european, self.min_tree_steps)? - european)
+        Ok(self.american_price(kind, strike, x, european)? - european)
     }
 
-    pub(crate) fn price_with_steps(
-        &self,
-        kind: OptionKind,
-        strike: f64,
-        steps: usize,
-    ) -> Result<f64> {
-        let x = self.strike_ratio(strike)?;
-        let european = self.european_at_ratio(kind, x)?;
-        if self.expiry.surface.spec().is_american() {
-            self.american_price(kind, strike, x, european, steps)
-        } else {
-            Ok(european)
-        }
-    }
-
-    fn american_price(
-        &self,
-        kind: OptionKind,
-        strike: f64,
-        x: f64,
-        european: f64,
-        steps: usize,
-    ) -> Result<f64> {
+    fn american_price(&self, kind: OptionKind, strike: f64, x: f64, european: f64) -> Result<f64> {
         let surface = self.expiry.surface;
         let j = self.expiry.index;
-        let t = self.expiry.maturity();
         let forward = self.expiry.forward();
         // The tree, dividends and intrinsic-value floor all use contract units.
         let (strike, scale) = match self.coordinate {
@@ -247,47 +222,15 @@ impl<'a> Pricer<'a> {
                 (k, self.premium_scale())
             }
         };
-        let rate = surface.carry().r[j];
-        let is_call = kind == OptionKind::Call;
-        let sigma = surface.iv_for_eep_scalar(j, strike);
-        let (underlying, yield_rate, steps, dividends, carry, variance) =
-            if surface.spec().is_futures() {
-                (forward, rate, steps, &[][..], None, None)
-            } else {
-                let spot = self.spot_tree();
-                (
-                    surface.carry().s0,
-                    spot.yield_rate,
-                    spot_tree_steps(steps, t),
-                    spot.dividends.as_slice(),
-                    Some(&spot.carry),
-                    (j > 0).then(|| surface.atm_var_schedule(j)),
-                )
-            };
-        let (_, _, premium) = american_eep_single(
-            underlying,
-            strike,
-            t,
-            rate,
-            yield_rate,
-            sigma,
-            is_call,
-            steps,
-            dividends,
-            Some(forward),
-            carry,
-            variance,
-        );
-        let intrinsic = if is_call {
-            underlying - strike
-        } else {
-            strike - underlying
-        };
+        let tree = self.exercise_tree();
+        let sigma = surface.exercise_iv(j, strike);
+        let premium = tree.price(kind, strike, sigma).premium();
+        let intrinsic = kind.intrinsic(tree.underlying, strike);
         // Scale only the tree outputs. A zero premium must leave the spline value unchanged.
         let price = european + premium / scale;
         // f64::max would otherwise replace a NaN price with the exercise value.
         non_negative("American price", price)?;
-        let floor = intrinsic.max(0.0) / scale;
+        let floor = intrinsic / scale;
         non_negative("exercise value", floor)?;
         Ok(price.max(floor))
     }

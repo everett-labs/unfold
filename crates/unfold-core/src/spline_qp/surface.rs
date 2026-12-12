@@ -315,11 +315,11 @@ impl Surface {
         (strict_iv.is_finite() && strict_iv > 1e-4).then_some(strict_iv)
     }
 
-    /// Internal exact IV with prior fallback used only as the volatility input to the American EEP
-    /// tree.
+    /// Use fitted IV for the exercise tree, falling back to the prior
+    /// where the spline price has no usable Black inverse.
     #[inline]
-    pub(crate) fn iv_for_eep_scalar(&self, j: usize, k: f64) -> f64 {
-        let x = k / self.carry.f[j];
+    pub(crate) fn exercise_iv(&self, j: usize, strike: f64) -> f64 {
+        let x = strike / self.carry.f[j];
         self.iv_at_ratio(j, x)
             .unwrap_or_else(|| self.prior.iv(j, x.max(1e-12).ln()))
     }

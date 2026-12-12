@@ -272,3 +272,36 @@ fn atm_total_variance_ignores_interpolation_adjustments() -> crate::Result<()> {
     assert!(surface.adjusted_atm_variances[1] > surface.adjusted_atm_variances[0]);
     Ok(())
 }
+
+#[test]
+fn changing_steps_after_pricing_discards_the_previous_tree() -> crate::Result<()> {
+    let chain = load_fixture("syn_american_discrete_div");
+    let fit = unfold(&chain)?;
+    let expiry = fit
+        .surface
+        .expiry_by_label("2027-01-29")
+        .expect("listed expiry");
+    let pricer = expiry.pricer().with_min_tree_steps(19)?;
+    let first = pricer.price(Call, 95.0)?;
+    let changed = pricer.with_min_tree_steps(121)?.price(Call, 95.0)?;
+    let fresh = expiry
+        .pricer()
+        .with_min_tree_steps(121)?
+        .price(Call, 95.0)?;
+    assert!((changed - first).abs() > 1e-6);
+    assert_eq!(changed, fresh);
+    Ok(())
+}
+
+#[test]
+fn premium_convergence_starts_on_the_second_additional_pass() -> crate::Result<()> {
+    let chain = load_fixture("syn_american_discrete_div");
+    let mut cfg = FitConfig::default();
+    cfg.american.premium_tolerance = f64::MAX;
+    let fit = unfold_with(&chain, &cfg)?;
+    assert_eq!(fit.diagnostics.american_iterations, 2);
+    cfg.american.max_iterations = 1;
+    let fit = unfold_with(&chain, &cfg)?;
+    assert_eq!(fit.diagnostics.american_iterations, 1);
+    Ok(())
+}

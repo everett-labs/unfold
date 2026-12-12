@@ -14,14 +14,45 @@
 
 //! Synthetic chains generated from the same tree used to estimate exercise premiums.
 
-use super::american_eep_single;
+use super::ExerciseTree;
+use super::TreeInputs;
 use crate::ContractSpec;
 use crate::ExerciseStyle::American;
 use crate::ExpiryQuotes;
 use crate::OptionChain;
 use crate::OptionKind;
 use crate::Quote;
+use crate::carry::CashDividend;
 use crate::unfold;
+
+/// Generate the same strike on both sides, widening the in-the-money leg.
+fn quoted_pair(
+    tree: &ExerciseTree,
+    strike: f64,
+    sigma: f64,
+    tick: f64,
+    otm_cap: f64,
+    itm_half_spread: f64,
+) -> [Quote; 2] {
+    [OptionKind::Call, OptionKind::Put].map(|kind| {
+        let price = tree.price(kind, strike, sigma).american;
+        let otm = match kind {
+            OptionKind::Call => strike >= tree.forward,
+            OptionKind::Put => strike < tree.forward,
+        };
+        let half_spread = if otm {
+            (0.015 * price).clamp(0.05, otm_cap)
+        } else {
+            itm_half_spread
+        };
+        let bid = (price - half_spread).max(tick);
+        let ask = price + half_spread;
+        match kind {
+            OptionKind::Call => Quote::call(strike, bid, ask),
+            OptionKind::Put => Quote::put(strike, bid, ask),
+        }
+    })
+}
 
 #[test]
 fn test_american_deep_itm_put_no_calendar_ratchet() -> crate::Result<()> {
@@ -31,7 +62,7 @@ fn test_american_deep_itm_put_no_calendar_ratchet() -> crate::Result<()> {
     let tick = 0.01_f64;
 
     // Two long-dated expiries with downward equity skew and overlapping deep-ITM puts (K > 1.1*F).
-    // Freezing EEP on deep-ITM puts in constraint (3b) would create a one-way upward ratchet
+    // Freezing exercise premiums on deep-ITM puts in the calendar constraints creates a ratchet
     // pushing far-expiry OTM calls far above their market asks.
     let expiries = [
         ("2027-09-30", 0.80_f64, 0.16_f64),
@@ -41,38 +72,23 @@ fn test_american_deep_itm_put_no_calendar_ratchet() -> crate::Result<()> {
     for (exp, t, atm_vol) in expiries {
         let mut quotes = Vec::new();
         let f = s0 * ((r - q) * t).exp();
+        let tree = TreeInputs {
+            underlying: s0,
+            forward: f,
+            maturity: t,
+            rate: r,
+            yield_rate: q,
+            dividends: Vec::new(),
+            schedule: None,
+            variance_clock: None,
+            steps: 120,
+        }
+        .prepare();
         for ki in (75..=145).step_by(5) {
             let k = ki as f64;
             let lk = (k / f).ln();
             let sigma = (atm_vol - 0.18 * lk + 0.06 * lk * lk).clamp(0.11, 0.45);
-            for is_call in [true, false] {
-                let (v_am, _, _) = american_eep_single(
-                    s0,
-                    k,
-                    t,
-                    r,
-                    q,
-                    sigma,
-                    is_call,
-                    120,
-                    &[],
-                    Some(f),
-                    None,
-                    None,
-                );
-                let hs = if (is_call && k >= f) || (!is_call && k < f) {
-                    (0.015 * v_am).clamp(0.05, 0.40)
-                } else {
-                    0.50
-                };
-                let bid = (v_am - hs).max(tick);
-                let ask = v_am + hs;
-                quotes.push(if is_call {
-                    Quote::call(k, bid, ask)
-                } else {
-                    Quote::put(k, bid, ask)
-                });
-            }
+            quotes.extend(quoted_pair(&tree, k, sigma, tick, 0.40, 0.50));
         }
         let mut expiry = ExpiryQuotes::new(t, quotes);
         expiry.label = Some(exp.into());
@@ -137,38 +153,23 @@ fn test_american_long_itm_put_immune_to_short_wing_skew() -> crate::Result<()> {
     for (exp, t, atm_vol, right_skew) in expiries {
         let mut quotes = Vec::new();
         let f = s0 * ((r - q) * t).exp();
+        let tree = TreeInputs {
+            underlying: s0,
+            forward: f,
+            maturity: t,
+            rate: r,
+            yield_rate: q,
+            dividends: Vec::new(),
+            schedule: None,
+            variance_clock: None,
+            steps: 150,
+        }
+        .prepare();
         for ki in (280..=490).step_by(10) {
             let k = ki as f64;
             let lk = (k / f).ln();
             let sigma = (atm_vol + right_skew * lk.max(0.0) + 0.12 * lk * lk).clamp(0.18, 0.75);
-            for is_call in [true, false] {
-                let (v_am, _, _) = american_eep_single(
-                    s0,
-                    k,
-                    t,
-                    r,
-                    q,
-                    sigma,
-                    is_call,
-                    150,
-                    &[],
-                    Some(f),
-                    None,
-                    None,
-                );
-                let hs = if (is_call && k >= f) || (!is_call && k < f) {
-                    (0.015 * v_am).clamp(0.05, 0.50)
-                } else {
-                    1.00
-                };
-                let bid = (v_am - hs).max(tick);
-                let ask = v_am + hs;
-                quotes.push(if is_call {
-                    Quote::call(k, bid, ask)
-                } else {
-                    Quote::put(k, bid, ask)
-                });
-            }
+            quotes.extend(quoted_pair(&tree, k, sigma, tick, 0.50, 1.00));
         }
         let mut expiry = ExpiryQuotes::new(t, quotes);
         expiry.label = Some(exp.into());
@@ -207,4 +208,57 @@ fn test_american_long_itm_put_immune_to_short_wing_skew() -> crate::Result<()> {
         );
     }
     Ok(())
+}
+
+#[test]
+fn escrow_and_exercise_use_the_same_cash_flows() {
+    let inputs = TreeInputs {
+        underlying: 100.0,
+        forward: 95.0,
+        maturity: 1.0,
+        rate: 0.0,
+        yield_rate: 0.0,
+        dividends: vec![
+            CashDividend {
+                time: 0.25,
+                amount: 2.0,
+            },
+            CashDividend {
+                time: 0.60,
+                amount: 3.0,
+            },
+        ],
+        schedule: None,
+        variance_clock: None,
+        steps: 3,
+    };
+    let grid = inputs.prepare().lattice.expect("positive maturity");
+    assert_eq!(grid.escrowed_spot, 95.0);
+    let pv: Vec<_> = grid.steps.iter().map(|s| s.remaining_pv).collect();
+    assert_eq!(pv, [5.0, 3.0, 0.0]);
+    let events: Vec<_> = grid
+        .steps
+        .iter()
+        .flat_map(|s| &s.events)
+        .map(|event| (event.pv_before, event.pv_after))
+        .collect();
+    assert_eq!(events, [(5.0, 3.0), (3.0, 0.0)]);
+}
+
+#[test]
+fn equal_variance_steps_need_not_take_equal_calendar_time() {
+    let inputs = TreeInputs {
+        underlying: 100.0,
+        forward: 100.0,
+        maturity: 1.0,
+        rate: 0.0,
+        yield_rate: 0.0,
+        dividends: Vec::new(),
+        schedule: None,
+        variance_clock: Some((&[0.0, 0.25, 1.0], &[0.0, 0.02, 0.04])),
+        steps: 2,
+    };
+    let grid = inputs.prepare().lattice.expect("positive maturity");
+    assert_eq!(grid.variance_dt, 0.5);
+    assert_eq!(grid.last_dt, 0.75);
 }
