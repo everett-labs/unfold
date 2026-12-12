@@ -15,6 +15,10 @@
 name: CI
 on:
   workflow_call:
+    inputs:
+      release:
+        required: true
+        type: boolean
   pull_request:
     branches: [ main ]
   push:
@@ -22,6 +26,9 @@ on:
 
 permissions:
   contents: read
+
+env:
+  BINDINGS: ${{ inputs.release && 'release/bindings' || 'bindings' }}
 
 concurrency:
   group: ${{ github.workflow }}-${{ github.event_name }}-${{ github.event.number || github.run_id }}
@@ -85,7 +92,9 @@ jobs:
       - uses: actions/setup-python@v6
         with:
           python-version: "3.14"
-      - working-directory: bindings/python
+      - if: inputs.release
+        run: python bindings/prepare_release.py release
+      - working-directory: ${{ env.BINDINGS }}/python
         run: |
           python -m pip install 'maturin>=1.16,<2' twine
           python scripts/notices.py --check
@@ -94,7 +103,7 @@ jobs:
       - uses: actions/upload-artifact@v7
         with:
           name: python-sdist
-          path: bindings/python/dist/*.tar.gz
+          path: ${{ env.BINDINGS }}/python/dist/*.tar.gz
           if-no-files-found: error
 
   wheel:
@@ -140,15 +149,18 @@ jobs:
     runs-on: ubuntu-24.04
     defaults:
       run:
-        working-directory: bindings/wasm
+        working-directory: ${{ env.BINDINGS }}/wasm
     steps:
       - uses: actions/checkout@v6
       - uses: dtolnay/rust-toolchain@stable
         with:
           targets: wasm32-wasip1
+      - if: inputs.release
+        working-directory: .
+        run: python3 bindings/prepare_release.py release
       - uses: Swatinem/rust-cache@v2
         with:
-          workspaces: bindings/wasm
+          workspaces: ${{ env.BINDINGS }}/wasm
       - uses: actions/setup-node@v6
         with:
           node-version: 24
@@ -166,7 +178,7 @@ jobs:
           path: wheels
       - name: Compare the installed abi3 wheel, Wasm and native Rust
         run: |
-          python -m pip install --no-index --no-deps ../../wheels/*.whl
+          python -m pip install --no-index --no-deps "$GITHUB_WORKSPACE"/wheels/*.whl
           PYTHON=python npm run test:bindings
 
   required:

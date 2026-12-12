@@ -28,8 +28,9 @@ def dependencies():
         for dep in nodes[key]["deps"]:
             if any(k["kind"] is None for k in dep["dep_kinds"]):
                 pending.append(dep["pkg"])
+    runtime = (packages[key] for key in seen)
     return sorted(
-        (packages[k] for k in seen if packages[k]["source"]),
+        (p for p in runtime if p["source"] and p["name"] != "unfold-core"),
         key=lambda p: (p["name"], p["version"]),
     )
 

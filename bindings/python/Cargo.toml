@@ -37,7 +37,7 @@ pyo3 = { version = "0.30", features = ["abi3-py39"] }
 pythonize = "0.30"
 self_cell = "1.3"
 unfold-bindings = { path = "../shared" }
-unfold-core = { path = "../../crates/unfold-core", version = "=0.1.0" }
+unfold-core = { path = "../../crates/unfold-core" }
 
 [profile.release]
 lto = "thin"

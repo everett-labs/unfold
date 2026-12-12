@@ -20,6 +20,11 @@ account for the audited five-minute case on x86-64.
 
 ## Releases
 
-The [Python workflow](../.github/workflows/publish-python.yml) publishes the tested
-sdist and wheels for a matching `python-vX.Y.Z` tag. Configure PyPI Trusted Publishing
-for `publish-python.yml` and the `pypi` environment first. The npm package remains private.
+Development and pull requests use the local Rust core. To rehearse a release with
+Python 3.11+, run `python3 bindings/prepare_release.py target/release-src`.
+Build from `target/release-src/bindings` to use the exact locked crates.io version.
+
+Run the [Python workflow](../.github/workflows/publish-python.yml) manually for a dry run.
+Only a matching `python-vX.Y.Z` tag publishes the tested sdist and wheels.
+Configure PyPI Trusted Publishing for `publish-python.yml` and the `pypi` environment
+first. The npm package remains private.

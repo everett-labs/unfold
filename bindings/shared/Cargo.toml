@@ -27,7 +27,7 @@ version = "0.1.0-dev.0"
 
 [dependencies]
 serde = { version = "1", features = ["derive"] }
-unfold-core = { path = "../../crates/unfold-core", version = "=0.1.0" }
+unfold-core = { path = "../../crates/unfold-core" }
 
 [lints.rust]
 unsafe_code = "forbid"

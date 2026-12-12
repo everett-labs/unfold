@@ -16,7 +16,7 @@ function runtimeCrates({ packages, resolve }) {
     }
   }
   visit(resolve.root);
-  return [...seen].sort().map(id => byId.get(id)).filter(pkg => pkg.source);
+  return [...seen].sort().map(id => byId.get(id)).filter(pkg => pkg.source && pkg.name !== "unfold-core");
 }
 
 export function notices(metadata) {

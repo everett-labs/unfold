@@ -33,7 +33,7 @@ rmp-serde = "1.3"
 self_cell = "1.3"
 serde = { version = "1", features = ["derive"] }
 unfold-bindings = { path = "../shared" }
-unfold-core = { path = "../../crates/unfold-core", version = "=0.1.0" }
+unfold-core = { path = "../../crates/unfold-core" }
 
 [dev-dependencies]
 serde_json = { version = "1", features = ["float_roundtrip"] }
