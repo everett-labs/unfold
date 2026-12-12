@@ -20,6 +20,7 @@ use std::time::Duration;
 
 use serde::Deserialize;
 use unfold_core::AmericanConfig;
+use unfold_core::AuditReport;
 use unfold_core::CarryConfig;
 use unfold_core::CarrySource;
 use unfold_core::ContractSpec;
@@ -46,6 +47,7 @@ use unfold_core::SplineConfig;
 use unfold_core::Timing;
 use unfold_core::UnderlyingKind::Futures;
 use unfold_core::UnderlyingKind::Spot;
+use unfold_core::audit_surface;
 use unfold_core::evaluate_quote_fit;
 use unfold_core::unfold;
 use unfold_core::unfold_with;
@@ -857,6 +859,93 @@ fn test_skipped_audit_returns_none() {
 }
 
 #[test]
+fn audit_reports_the_tolerance_used_by_each_check() {
+    let fit = unfold(&load_fixture("ext_bimodal_event")).expect("fit");
+    let tol = 2e-7;
+    let report = audit_surface(&fit.surface, None, tol, 0.05);
+    let shape = report.shape;
+    let dist = report.distribution;
+    let calendar = report.calendar.expect("two expiries");
+
+    assert!(shape.passed && dist.passed && calendar.passed);
+    assert!(shape.all_finite);
+    assert_eq!(shape.tolerance, tol);
+    assert!(shape.min_slope >= -1.0 - tol && shape.max_slope <= tol);
+    assert_eq!(shape.max_butterfly_violation, (-dist.min_density).max(0.0));
+    assert_eq!(dist.tolerance, 1e-4);
+    assert!(dist.max_mass_error <= dist.tolerance && dist.max_mean_error <= dist.tolerance);
+    assert_eq!(calendar.tolerance, tol);
+    assert!(calendar.max_violation <= tol);
+}
+
+#[test]
+fn calendar_checks_follow_expiry_count_and_contract_spec() {
+    let mut single = load_fixture("syn_american_discrete_div");
+    single.expiries.truncate(1);
+    let report = unfold(&single)
+        .expect("single expiry fit")
+        .audit
+        .expect("audit");
+    assert!(report.calendar.is_none());
+    assert!(report.american_calendar.is_none());
+
+    let mut futures = load_fixture("syn_futures_style_margin");
+    futures.spec = ContractSpec::linear_futures(American, FuturesStyle);
+    for chain in [load_fixture("ext_bimodal_event"), futures] {
+        let report = unfold(&chain)
+            .expect("multi-expiry fit")
+            .audit
+            .expect("audit");
+        assert!(report.calendar.expect("normalized calendar").passed);
+        assert!(report.american_calendar.is_none());
+    }
+}
+
+#[test]
+fn american_calendar_distinguishes_partial_coverage_from_no_comparisons() {
+    let mut chain = load_fixture("syn_american_discrete_div");
+    let fit = unfold(&chain).expect("American spot fit");
+    let report = fit.audit.expect("audit");
+    assert_eq!(
+        report.calendar.expect("normalized calendar").checked_pairs,
+        4
+    );
+    let calendar = report.american_calendar.expect("American calendar");
+    // Only the last pair shares a strike (77.2). Each strike checks both calls and puts.
+    assert_eq!((calendar.checked_pairs, calendar.total_pairs), (1, 4));
+    assert_eq!(calendar.comparisons, 2);
+    assert_eq!(calendar.tolerance, 0.75 * chain.tick);
+    assert_eq!(calendar.max_violation, Some(0.0));
+    assert_eq!(calendar.passed, Some(true));
+    assert!(report.passed);
+
+    for expiry in &mut chain.expiries {
+        expiry.quotes.retain(|q| q.strike != 77.2);
+    }
+    for input in [None, Some(&chain)] {
+        let report = audit_surface(&fit.surface, input, 1e-6, 0.05);
+        let calendar = report.american_calendar.as_ref().expect("applicable check");
+        assert_eq!((calendar.checked_pairs, calendar.total_pairs), (0, 4));
+        assert_eq!(calendar.comparisons, 0);
+        assert_eq!(calendar.tolerance, 0.05);
+        assert_eq!(calendar.passed, None);
+        assert_eq!(calendar.max_violation, None);
+        assert!(calendar.worst.is_none());
+        assert!(report.passed);
+
+        let json = serde_json::to_value(&report).expect("encode audit");
+        assert_eq!(
+            json["american_calendar"].get("passed"),
+            Some(&serde_json::Value::Null)
+        );
+        assert_eq!(
+            serde_json::from_value::<AuditReport>(json).expect("decode audit"),
+            report
+        );
+    }
+}
+
+#[test]
 fn expiry_access_uses_fitted_order_and_exact_labels() {
     let mut chain = load_fixture("SYN_CRYPTO_INVERSE_PURE");
     chain.expiries[0].label = Some("Z".into());
@@ -1178,6 +1267,10 @@ fn test_american_deep_itm_put_no_calendar_ratchet() {
     let out = unfold(&chain).expect("american LEAP fit");
     let audit = out.audit.as_ref().expect("audit report");
     assert!(audit.passed, "audit failed: {audit:?}");
+    let calendar = audit.american_calendar.as_ref().expect("American calendar");
+    assert_eq!((calendar.checked_pairs, calendar.total_pairs), (1, 1));
+    assert_eq!(calendar.comparisons, 30); // 15 strikes, both calls and puts.
+    assert_eq!(calendar.passed, Some(true));
 
     // Far-expiry OTM calls at K=120..140 must not be ratcheted above their market asks.
     let surf = &out.surface;

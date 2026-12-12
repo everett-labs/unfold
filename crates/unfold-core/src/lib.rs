@@ -33,8 +33,12 @@ pub mod spline_qp;
 mod validation;
 
 pub use american::AmericanConfig;
+pub use audit::AmericanCalendarAudit;
 pub use audit::AmericanCalendarWorst;
 pub use audit::AuditReport;
+pub use audit::CalendarAudit;
+pub use audit::DistributionAudit;
+pub use audit::ShapeAudit;
 pub use audit::audit_surface;
 pub use carry::CarryConfig;
 pub use carry::CarryCurve;

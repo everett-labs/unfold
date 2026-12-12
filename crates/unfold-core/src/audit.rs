@@ -24,23 +24,93 @@ use crate::chain::OptionKind;
 use crate::spline_qp::Surface;
 use crate::spline_qp::find_subinterval_calendar_violations;
 
-/// Independent full-domain continuous arbitrage & density audit report.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+/// Independent checks of the fitted surface. Coverage is separate from the verdict.
+///
+/// A passing report can have partial American calendar coverage. Inspect
+/// [`AmericanCalendarAudit::checked_pairs`] and [`AmericanCalendarAudit::total_pairs`]
+/// before relying on a fixed-strike comparison across all adjacent expiries.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct AuditReport {
+    /// True when every check that ran passed its tolerance.
     pub passed: bool,
-    pub min_density: f64,
-    pub max_butterfly_violation: f64,
+    pub shape: ShapeAudit,
+    pub distribution: DistributionAudit,
+    /// Normalized calls at fixed `K / F`. Absent for a single expiry.
+    pub calendar: Option<CalendarAudit>,
+    /// Fixed-strike comparison, applicable only to American spot options with multiple expiries.
+    pub american_calendar: Option<AmericanCalendarAudit>,
+}
+
+/// Monotonicity and convexity of the normalized European-equivalent call curve.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct ShapeAudit {
+    pub passed: bool,
+    /// Allowed deviation from nonnegative curvature and the slope bounds `[-1, 0]`.
+    pub tolerance: f64,
+    /// Whether all fitted price and density nodes are finite.
+    pub all_finite: bool,
+    /// Smallest left boundary slope across expiries.
     pub min_slope: f64,
+    /// Largest right boundary slope across expiries.
     pub max_slope: f64,
-    pub max_calendar_violation: f64,
-    pub max_american_calendar_violation: f64,
+    /// Magnitude of the most negative fitted curvature, or zero.
+    pub max_butterfly_violation: f64,
+}
+
+/// Density of the forward ratio, before any probability normalization.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct DistributionAudit {
+    pub passed: bool,
+    /// Absolute tolerance for both moment errors.
+    pub tolerance: f64,
+    /// Minimum fitted node density after clipping. Its sign is checked in [`ShapeAudit`].
+    pub min_density: f64,
+    /// Largest absolute deviation of integrated probability from one.
     pub max_mass_error: f64,
+    /// Largest absolute deviation of the first moment of the forward ratio from one.
     pub max_mean_error: f64,
-    pub american_worst: Option<AmericanCalendarWorst>,
+}
+
+/// Ordering of normalized European-equivalent calls at fixed `K / F`.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct CalendarAudit {
+    pub passed: bool,
+    /// Allowed decrease in normalized call value.
+    pub tolerance: f64,
+    /// Largest decrease from an earlier to a later expiry, or zero.
+    pub max_violation: f64,
+    /// All adjacent expiry pairs on the fitted surface.
+    pub checked_pairs: usize,
+}
+
+/// American spot prices at strikes listed for both members of each adjacent expiry pair.
+///
+/// | Comparisons | `passed` | `max_violation` |
+/// | --- | --- | --- |
+/// | No chain or no common strikes | `None` | `None` |
+/// | Prices ordered | `Some(true)` | `Some(0.0)` |
+/// | Positive inversion | Within tolerance? | `Some(inversion)` |
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct AmericanCalendarAudit {
+    /// Verdict for the comparisons actually made. Absent when none were possible.
+    pub passed: Option<bool>,
+    /// Effective tolerance in premium units, including the spot and tick floors.
+    pub tolerance: f64,
+    /// Largest price inversion in premium units, if any comparisons ran.
+    pub max_violation: Option<f64>,
+    /// Adjacent expiry pairs with at least one common listed strike.
+    pub checked_pairs: usize,
+    /// All adjacent expiry pairs on the fitted surface.
+    pub total_pairs: usize,
+    /// One comparison per pair, common strike and option kind. Tree refinements do not count
+    /// twice.
+    pub comparisons: usize,
+    /// Largest positive inversion, even if it falls within tolerance.
+    pub worst: Option<AmericanCalendarWorst>,
 }
 
 /// Worst fixed-strike American calendar inversion observed during audit.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct AmericanCalendarWorst {
     pub expiry_lo_index: usize,
     pub expiry_hi_index: usize,
@@ -53,14 +123,72 @@ pub struct AmericanCalendarWorst {
     pub inversion: f64,
 }
 
-/// Independently verify continuous static no-arbitrage, unit density mass/mean, and American
-/// calendar.
+/// Check the fitted surface independently of the fit diagnostics.
+///
+/// `tol` applies to shape and normalized calendar checks. `american_tol` is a
+/// minimum in premium units. The optional chain supplies listed strikes and
+/// the tick size for the American check. Without it, that check has no verdict.
 pub fn audit_surface(
     surface: &Surface,
     chain: Option<&OptionChain>,
     tol: f64,
     american_tol: f64,
 ) -> AuditReport {
+    let distribution = audit_distribution(surface);
+    let shape = audit_shape(surface, distribution.min_density, tol);
+    let multiple = surface.n_expiries() > 1;
+    let calendar = multiple.then(|| audit_calendar(surface, tol));
+    let spec = surface.spec();
+    let american_calendar = (multiple && spec.is_american() && !spec.is_futures())
+        .then(|| audit_american_calendar(surface, chain, american_tol));
+
+    let passed = shape.passed
+        && distribution.passed
+        && calendar.is_none_or(|c| c.passed)
+        && american_calendar.as_ref().and_then(|c| c.passed) != Some(false);
+
+    AuditReport {
+        passed,
+        shape,
+        distribution,
+        calendar,
+        american_calendar,
+    }
+}
+
+fn audit_shape(surface: &Surface, min_density: f64, tolerance: f64) -> ShapeAudit {
+    let all_finite = surface
+        .c_nodes()
+        .iter()
+        .chain(surface.f_nodes())
+        .all(|v| v.is_finite());
+    // Curvature is linear between knots. For a convex call curve the extreme
+    // slopes occur at the left and right boundaries.
+    let max_butterfly_violation = (-min_density).max(0.0);
+    let min_slope = surface.s0().iter().copied().fold(f64::INFINITY, f64::min);
+    let max_slope = surface
+        .s_end()
+        .iter()
+        .copied()
+        .fold(f64::NEG_INFINITY, f64::max);
+    let passed = all_finite
+        && max_butterfly_violation <= tolerance
+        && min_slope.is_finite()
+        && max_slope.is_finite()
+        && min_slope >= -1.0 - tolerance
+        && max_slope <= tolerance;
+
+    ShapeAudit {
+        passed,
+        tolerance,
+        all_finite,
+        min_slope,
+        max_slope,
+        max_butterfly_violation,
+    }
+}
+
+fn audit_distribution(surface: &Surface) -> DistributionAudit {
     let n = surface.n_expiries();
     let m = surface.n_grid();
     let x_grid = surface.x_grid();
@@ -69,64 +197,13 @@ pub fn audit_surface(
     let f_nodes = surface.f_nodes();
     let s0 = surface.s0();
     let s_end = surface.s_end();
-
-    let all_finite = c_nodes.iter().all(|v| v.is_finite()) && f_nodes.iter().all(|v| v.is_finite());
-
-    // 1. Exact continuous butterfly check: f_j(x) is piecewise linear on [x0, x_end]
     let min_density = f_nodes.iter().copied().fold(f64::INFINITY, f64::min);
-    let max_butterfly_viol = (-min_density).max(0.0);
 
-    // 2. Slope bounds everywhere (monotone increasing c' => extrema at endpoints)
-    let min_slope = s0.iter().copied().fold(f64::INFINITY, f64::min);
-    let max_slope = s_end.iter().copied().fold(f64::NEG_INFINITY, f64::max);
-    let slope_ok = min_slope.is_finite()
-        && max_slope.is_finite()
-        && (min_slope >= -1.0 - tol)
-        && (max_slope <= tol);
-
-    // 3. Calendar no-arbitrage: knots + exact analytic sub-interval extrema + both Robin tails
-    let mut max_cal_viol = 0.0_f64;
-    if n > 1 {
-        for j in 0..(n - 1) {
-            for i in 0..m {
-                let d = c_nodes[(j + 1) * m + i] - c_nodes[j * m + i];
-                if -d > max_cal_viol {
-                    max_cal_viol = -d;
-                }
-            }
-        }
-        let cuts = find_subinterval_calendar_violations(x_grid, c_nodes, f_nodes, n, 0.0);
-        for (j, x_star) in cuts {
-            let val = surface.normalized_call_slice_scalar(j + 1, x_star)
-                - surface.normalized_call_slice_scalar(j, x_star);
-            if -val > max_cal_viol {
-                max_cal_viol = -val;
-            }
-        }
-        let mut tail_x = Vec::with_capacity(15);
-        for k in 0..10 {
-            let u = 0.05 + 0.90 * (k as f64) / 9.0;
-            tail_x.push(u * x_grid[0]);
-        }
-        for &mult in &[1.05, 1.25, 1.5, 2.0, 3.0] {
-            tail_x.push(x_grid[m - 1] * mult);
-        }
-        for j in 0..(n - 1) {
-            for &xt in &tail_x {
-                let d = surface.normalized_call_slice_scalar(j + 1, xt)
-                    - surface.normalized_call_slice_scalar(j, xt);
-                if -d > max_cal_viol {
-                    max_cal_viol = -d;
-                }
-            }
-        }
-    }
-
-    // 4. Exact density mass and mean integration over (0, infinity)
+    // Integrate the linear density and both analytic tails over (0, infinity).
     let x0 = x_grid[0];
     let x_end = x_grid[m - 1];
-    let mut max_mass_err = 0.0_f64;
-    let mut max_mean_err = 0.0_f64;
+    let mut max_mass_error = 0.0_f64;
+    let mut max_mean_error = 0.0_f64;
     for j in 0..n {
         let row = j * m;
         let mut mass_int = 0.0;
@@ -149,20 +226,85 @@ pub fn audit_surface(
 
         let tot_mass = mass_left + mass_int + mass_right;
         let tot_mean = mean_left + mean_int + mean_right;
-        max_mass_err = max_mass_err.max((tot_mass - 1.0).abs());
-        max_mean_err = max_mean_err.max((tot_mean - 1.0).abs());
+        max_mass_error = max_mass_error.max((tot_mass - 1.0).abs());
+        max_mean_error = max_mean_error.max((tot_mean - 1.0).abs());
     }
 
-    // 5. American fixed-K calendar check across all common listed strikes
-    let mut max_amer_cal_viol = 0.0_f64;
-    let mut amer_worst: Option<AmericanCalendarWorst> = None;
-    let is_spot_amer = surface.spec().is_american() && !surface.spec().is_futures();
+    let tolerance = 1e-4;
+    DistributionAudit {
+        passed: max_mass_error <= tolerance && max_mean_error <= tolerance,
+        tolerance,
+        min_density,
+        max_mass_error,
+        max_mean_error,
+    }
+}
 
+fn audit_calendar(surface: &Surface, tolerance: f64) -> CalendarAudit {
+    let n = surface.n_expiries();
+    let m = surface.n_grid();
+    let x_grid = surface.x_grid();
+    let c_nodes = surface.c_nodes();
+    let f_nodes = surface.f_nodes();
+
+    // Evaluate knots, analytic subinterval extrema and samples in both tails.
+    let mut max_violation = 0.0_f64;
+    for j in 0..(n - 1) {
+        for i in 0..m {
+            let d = c_nodes[(j + 1) * m + i] - c_nodes[j * m + i];
+            if -d > max_violation {
+                max_violation = -d;
+            }
+        }
+    }
+    let cuts = find_subinterval_calendar_violations(x_grid, c_nodes, f_nodes, n, 0.0);
+    for (j, x_star) in cuts {
+        let val = surface.normalized_call_slice_scalar(j + 1, x_star)
+            - surface.normalized_call_slice_scalar(j, x_star);
+        if -val > max_violation {
+            max_violation = -val;
+        }
+    }
+    let mut tail_x = Vec::with_capacity(15);
+    for k in 0..10 {
+        let u = 0.05 + 0.90 * (k as f64) / 9.0;
+        tail_x.push(u * x_grid[0]);
+    }
+    for &mult in &[1.05, 1.25, 1.5, 2.0, 3.0] {
+        tail_x.push(x_grid[m - 1] * mult);
+    }
+    for j in 0..(n - 1) {
+        for &xt in &tail_x {
+            let d = surface.normalized_call_slice_scalar(j + 1, xt)
+                - surface.normalized_call_slice_scalar(j, xt);
+            if -d > max_violation {
+                max_violation = -d;
+            }
+        }
+    }
+    CalendarAudit {
+        passed: max_violation <= tolerance,
+        tolerance,
+        max_violation,
+        checked_pairs: n - 1,
+    }
+}
+
+fn audit_american_calendar(
+    surface: &Surface,
+    chain: Option<&OptionChain>,
+    american_tol: f64,
+) -> AmericanCalendarAudit {
+    let n = surface.n_expiries();
+    let mut checked_pairs = 0;
+    let mut comparisons = 0;
+    let mut max_inversion = 0.0_f64;
+    let mut worst = None;
     let s0_ref = surface.carry().s0;
     let tick_tol = chain.map_or(0.0, |ch| (0.75 * ch.tick).min(1e-4 * s0_ref));
-    let eff_amer_tol = american_tol.max(2e-5 * s0_ref).max(tick_tol);
+    let tolerance = american_tol.max(2e-5 * s0_ref).max(tick_tol);
 
-    if let Some(ch) = chain.filter(|_| is_spot_amer && n > 1) {
+    if let Some(ch) = chain {
         let mut strikes_by_exp: Vec<BTreeSet<u64>> = vec![BTreeSet::new(); n];
         for e in &ch.expiries {
             if let Ok(j) = surface
@@ -181,18 +323,20 @@ pub fn audit_surface(
             if common.is_empty() {
                 continue;
             }
+            checked_pairs += 1;
             // Keep the audit independent of the fit's tree discretization.
             let lo = earlier.pricer();
             let hi = later.pricer();
             for kind in [OptionKind::Call, OptionKind::Put] {
                 for &k in &common {
+                    comparisons += 1;
                     let mut lo_v = lo.price_with_steps(kind, k, 75);
                     let mut hi_v = hi.price_with_steps(kind, k, 75);
                     let mut inv = lo_v - hi_v;
                     // Re-check any candidate inversion above the noise floor that could set the
                     // reported maximum using even/odd averaged 200/201-step trees, eliminating
                     // O(1/N) binomial sawtooth discretization artifacts.
-                    if inv > max_amer_cal_viol.max(0.1 * eff_amer_tol) {
+                    if inv > max_inversion.max(0.1 * tolerance) {
                         lo_v = 0.5
                             * (lo.price_with_steps(kind, k, 200)
                                 + lo.price_with_steps(kind, k, 201));
@@ -201,9 +345,9 @@ pub fn audit_surface(
                                 + hi.price_with_steps(kind, k, 201));
                         inv = lo_v - hi_v;
                     }
-                    if inv > max_amer_cal_viol {
-                        max_amer_cal_viol = inv;
-                        amer_worst = Some(AmericanCalendarWorst {
+                    if inv > max_inversion {
+                        max_inversion = inv;
+                        worst = Some(AmericanCalendarWorst {
                             expiry_lo_index: j,
                             expiry_hi_index: j + 1,
                             expiry_lo: earlier.label().map(str::to_owned),
@@ -220,24 +364,14 @@ pub fn audit_surface(
         }
     }
 
-    let passed = all_finite
-        && max_butterfly_viol <= tol
-        && slope_ok
-        && max_cal_viol <= tol
-        && max_mass_err <= 1e-4
-        && max_mean_err <= 1e-4
-        && (!is_spot_amer || max_amer_cal_viol <= eff_amer_tol);
-
-    AuditReport {
-        passed,
-        min_density,
-        max_butterfly_violation: max_butterfly_viol,
-        min_slope,
-        max_slope,
-        max_calendar_violation: max_cal_viol,
-        max_american_calendar_violation: max_amer_cal_viol,
-        max_mass_error: max_mass_err,
-        max_mean_error: max_mean_err,
-        american_worst: amer_worst,
+    let max_violation = (comparisons > 0).then_some(max_inversion);
+    AmericanCalendarAudit {
+        passed: max_violation.map(|v| v <= tolerance),
+        tolerance,
+        max_violation,
+        checked_pairs,
+        total_pairs: n - 1,
+        comparisons,
+        worst,
     }
 }
