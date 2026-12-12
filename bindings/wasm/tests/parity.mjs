@@ -1,0 +1,352 @@
+import assert from "node:assert/strict";
+import { execFileSync } from "node:child_process";
+import { readFileSync } from "node:fs";
+import { fileURLToPath } from "node:url";
+import { checkSummary, close, wasmLimits } from "./limits.mjs";
+import { comparePricing } from "./pricing.mjs";
+
+export function nativeReference() {
+  const native = JSON.parse(execFileSync("cargo", [
+    "run", "--quiet", "--locked", "--release", "--example", "reference", "--", "--checks",
+  ], { encoding: "utf8", cwd: fileURLToPath(new URL("../", import.meta.url)) }));
+  for (const item of native.fixtures) {
+    item.input = JSON.parse(readFileSync(new URL(`../../../fixtures/${item.file}`, import.meta.url))).input;
+    // Check sorted expiry views, not accidental input order.
+    item.input.expiries.reverse();
+  }
+  native.fixtures.push(...native.additional);
+  delete native.additional;
+  return native;
+}
+
+// Self-contained so the exact same JS cases run in Node and a browser.
+export async function collect({ input, strike, fixtures, rejected, sparse, pricing }) {
+  const { init, unfold, call, put, UnfoldError } = await import("@everett-labs/unfold-core");
+  await Promise.all([init(), init()]);
+  function values(e, k) {
+    const forward = e.forward();
+    const [call, put] = e.prices([["call", k], ["put", k]]);
+    const d = e.distribution();
+    return {
+      forward, zeroRate: e.zeroRate(), atmIv: e.atmIv(), call, put, iv: e.iv(k),
+      totalVariance: e.totalVariance(k), density: d.density(forward), cdf90: d.cdf(90),
+      probAbove: d.probAbove(k), central: d.normalized().probBetween(0.9, 1.1),
+      median: d.quantile(0.5),
+    };
+  }
+  function queries(expiry, point) {
+    function premiums(view, k) {
+      const prices = view.prices([["call", k], ["put", k], ["call", k]]);
+      if (prices[0] !== view.price("call", k) || prices[1] !== view.price("put", k) || prices[2] !== prices[0]) {
+        throw Error("Batch prices differ from scalar queries");
+      }
+      return {
+        prices,
+        european: [view.europeanPrice("call", k), view.europeanPrice("put", k)],
+        premium: [view.earlyExercisePremium("call", k), view.earlyExercisePremium("put", k)],
+      };
+    }
+    const p = expiry.pricer({ min_tree_steps: 300 });
+    const ratio = p.normalized();
+    const tree = premiums(p, point.strike);
+    const normalized = premiums(ratio, point.ratio);
+    const log = premiums(ratio.logMoneyness(), point.log);
+    const original = premiums(expiry, point.strike);
+    if (p.price("put", point.strike) !== tree.prices[1] ||
+        ratio.logMoneyness().normalized().price("call", point.ratio) !== normalized.prices[0] ||
+        expiry.pricer().price("put", point.strike) !== original.prices[1]) {
+      throw Error("Changing pricing views changed a previous result");
+    }
+    return {
+      point, default: original, tree, normalized, log,
+      discountFactor: expiry.discountFactor(), prepaidForward: expiry.prepaidForward(),
+      impliedYield: expiry.impliedYield(), carrySource: expiry.carrySource(),
+      atmTotalVariance: expiry.atmTotalVariance(), ivSmoothed: expiry.ivSmoothed(point.strike),
+    };
+  }
+  const fit = unfold(input);
+  const e = fit.surface.expiry(0);
+  const d = e.distribution();
+  const attempt = fn => {
+    try {
+      fn();
+    } catch (err) {
+      if (!(err instanceof UnfoldError)) throw err;
+      return { kind: err.kind, message: err.message, causes: err.causes };
+    }
+    throw Error("Expected UnfoldError");
+  };
+  const fail = change => attempt(() => {
+    const c = structuredClone(input);
+    change(c, c.expiries[0].quotes);
+    unfold(c).free();
+  });
+  const normalized = e.pricer().normalized();
+  const log = e.pricer().logMoneyness();
+  const errors = {
+    zeroSteps: attempt(() => e.pricer({ min_tree_steps: 0 })),
+    oneStep: attempt(() => e.pricer({ min_tree_steps: 1 })),
+    zeroSmoothed: attempt(() => e.ivSmoothed(0)),
+    tinySmoothed: attempt(() => e.ivSmoothed(Number.MIN_VALUE)),
+    badEuropean: attempt(() => e.europeanPrice("call", -1)),
+    badPremium: attempt(() => e.earlyExercisePremium("put", NaN)),
+    negativeRatio: attempt(() => normalized.price("call", -0.2)),
+    ratioBatch: attempt(() => normalized.prices([["put", 1], ["call", -0.2], ["put", -5]])),
+    logOverflow: attempt(() => log.europeanPrice("call", 1000)),
+    logUnderflow: attempt(() => log.earlyExercisePremium("put", -1000)),
+    logBatch: attempt(() => log.prices([["call", -0.1], ["put", Infinity]])),
+    empty: fail(c => c.expiries = []),
+    emptyExpiry: fail(c => c.expiries[0].quotes = []),
+    noPairs: fail((c, q) => c.expiries[0].quotes = q.filter(x => x.kind === "call")),
+    badTick: fail(c => c.tick = 0),
+    crossed: fail((_, q) => q[4].bid = 4.01),
+    missing: fail((_, q) => q[2] = call(95, null, null)),
+    nonfinite: fail((_, q) => q[6].ask = NaN),
+    duplicate: fail((_, q) => q.push(q[0])),
+    sameMaturity: fail(c => c.expiries.push(c.expiries[0])),
+    badSpec: fail(c => Object.assign(c.spec, { exercise: "american", settlement: "inverse" })),
+    solver: fail((_, q) => q[0] = call(90, 1e8, 1e8)),
+    negativeStrike: attempt(() => e.price("put", -1)),
+    infiniteStrike: attempt(() => e.price("call", Infinity)),
+    badBatch: attempt(() => e.prices([["call", 100], ["put", -2], ["call", -3]])),
+    zeroIv: attempt(() => e.iv(0)),
+    negativeZeroIv: attempt(() => e.iv(-0)),
+    nanIv: attempt(() => e.iv(NaN)),
+    badVariance: attempt(() => e.totalVariance(-1)),
+    tinyStrike: attempt(() => e.iv(Number.MIN_VALUE)),
+  };
+  // These malformed JS values have no typed equivalent in the Rust API.
+  const boundary = {
+    badSteps: attempt(() => e.pricer({ min_tree_steps: true })),
+    fractionalSteps: attempt(() => e.pricer({ min_tree_steps: 2.25 })),
+    negativeSteps: attempt(() => e.pricer({ min_tree_steps: -1 })),
+    overflowSteps: attempt(() => e.pricer({ min_tree_steps: 2 ** 32 })),
+    invalidLayout: attempt(() => e.pricer({ min_tree_steps: 2 ** 32 - 1 })),
+    misspelledSteps: attempt(() => e.pricer({ minTreeSteps: 300 })),
+    badPricerKind: attempt(() => log.prices([["call", 0], ["other", 0.4]])),
+    mixedRatioBatch: attempt(() => normalized.prices([["put", 1], ["call", -0.2], ["put", false]])),
+    badKind: attempt(() => e.prices([["put", 95], ["other", 100]])),
+    badPair: attempt(() => e.prices([["call", 95], ["put"]])),
+    badPriceType: attempt(() => e.prices([["call", "95"]])),
+    scalar: attempt(() => e.sample(100)),
+    object: attempt(() => e.sample({})),
+    badGridType: attempt(() => e.sample([100, "90"])),
+    badGridValue: attempt(() => e.sample(Float64Array.of(100, 0, -1))),
+    positional: fail((_, q) => q[2] = [95, "call", 6.77, 6.87, null, null]),
+    stringBid: fail((_, q) => q[4].bid = "3.90"),
+    booleanBid: fail((_, q) => q[4].bid = true),
+    booleanStrike: attempt(() => e.iv(true)),
+    mapKind: attempt(() => e.price({ call: null }, 100)),
+    mapExercise: fail(c => c.spec.exercise = { european: null }),
+    binaryLabel: fail(c => c.expiries[0].label = new TextEncoder().encode("3M")),
+    unknownField: fail((_, q) => q[0].bid_price = 10.55),
+    mixedBatch: attempt(() => e.prices([["call", 100], ["put", -2], ["other", 95]])),
+    mixedGrid: attempt(() => e.sample([100, 0, false])),
+    unknownColumn: attempt(() => e.sample([100], { fields: ["iv", "calls"] })),
+    duplicateColumn: attempt(() => e.sample([], { fields: ["iv", "iv"] })),
+    strikeColumn: attempt(() => e.sample([], { fields: ["strike"] })),
+    stringFields: attempt(() => e.sample([], { fields: "iv" })),
+    misspelledOption: attempt(() => e.sample([], { field: ["iv"] })),
+    badSelectedPoint: attempt(() => e.sample([100, 0], { fields: ["call"] })),
+    tinySelectedPoint: attempt(() => e.sample([100, Number.MIN_VALUE], { fields: ["density"] })),
+    emptyFieldsBadPoint: attempt(() => e.sample([100, 0], { fields: [] })),
+  };
+  if (fit.surface.expiryByLabel(null) !== null) throw Error("Null label matched an unlabelled expiry");
+  if (e.sample([]).iv.length !== 0) throw Error("Empty sample must have empty columns");
+  const edges = {
+    smoothedWing: e.ivSmoothed(1),
+    ratioZeroPrices: normalized.prices([["call", 0], ["put", 0]]),
+    logAtForward: log.price("put", 0),
+    zeroPrices: e.prices([["call", 0], ["put", 0]]),
+    repeats: e.prices([["put", 100], ["call", 95], ["put", 100]]),
+    farIv: e.iv(1), farVariance: e.totalVariance(1),
+    quantiles: [0, 1, -1, NaN].map(p => d.quantile(p)),
+    tails: [d.cdf(-1), d.cdf(Infinity), d.probAbove(-Infinity), d.density(0), d.probBetween(102, 99)],
+    rightTail: d.probAbove(400),
+    nan: [d.cdf(NaN), d.density(NaN), d.probAbove(NaN), d.probBetween(1, NaN)].map(Number.isNaN),
+    normalized: [d.normalized().cdf(1), d.normalized().density(1), d.normalized().quantile(0.8)],
+    log: [d.logReturns().cdf(0), d.logReturns().density(0), d.logReturns().quantile(0.8)],
+  };
+  function plot(expiry) {
+    const strikes = Float64Array.from({ length: 401 }, (_, i) => 75 + i / 8);
+    const grid = expiry.sample(strikes);
+    const smile = expiry.sample(strikes, { fields: ["iv", "density"] });
+    if (Object.keys(grid).join() !== "strike,call,put,iv,density" ||
+        Object.keys(smile).join() !== "strike,iv,density") throw Error("Unexpected sample columns");
+    return Array.from(strikes, (k, i) => {
+      if (grid.strike[i] !== k || smile.strike[i] !== k ||
+          grid.iv[i] !== smile.iv[i] || grid.density[i] !== smile.density[i]) {
+        throw Error("Selected columns do not match the default sample");
+      }
+      return [grid.call[i], grid.put[i], grid.iv[i], grid.density[i]];
+    });
+  }
+  function checkFields(expiry, points) {
+    const fields = ["prob_above", "total_variance", "cdf", "iv", "density", "put", "call"];
+    const table = expiry.sample(points, { fields });
+    if (Object.keys(table).join() !== ["strike", ...fields].join()) throw Error("Sample order changed");
+    const dist = expiry.distribution();
+    for (const [i, k] of points.entries()) {
+      const expected = {
+        strike: k, call: expiry.price("call", k), put: expiry.price("put", k), iv: expiry.iv(k),
+        density: dist.density(k), cdf: dist.cdf(k), prob_above: dist.probAbove(k),
+        total_variance: expiry.totalVariance(k),
+      };
+      for (const [field, value] of Object.entries(expected)) {
+        if (table[field][i] !== value) throw Error(`sample ${field}[${i}] differs from scalar query`);
+      }
+    }
+  }
+  checkFields(e, [102.5, 1, 400, 102.5]);
+  checkFields(e, []);
+  const onlyStrikes = e.sample([100, 101], { fields: [] });
+  if (Object.keys(onlyStrikes).join() !== "strike" || onlyStrikes.strike.join() !== "100,101") {
+    throw Error("Empty field selection should preserve strikes");
+  }
+  const changed = structuredClone(input);
+  changed.expiries[0].quotes[4] = call(100, 4.30, 4.40);
+  const edited = unfold(changed);
+  function summary(f) {
+    return {
+      spec: f.surface.spec(), quote_selection: f.surface.quoteSelection(),
+      status: f.diagnostics.solver_status, passed: f.audit.passed,
+      quotes: f.diagnostics.n_quotes, evaluated: f.diagnostics.quote_fit.n_evaluated_quotes,
+    };
+  }
+  const scenarioResults = fixtures.map(({ input, expiries }) => {
+    const f = unfold(input);
+    try {
+      for (const expiry of f.surface.expiries()) {
+        checkFields(expiry, [expiry.forward()]);
+        if (expiry.label() !== null && f.surface.expiryByLabel(expiry.label()) !== expiry) {
+          throw Error("Exact label did not locate the expected expiry");
+        }
+      }
+      return {
+        ...summary(f), carry: f.surface.carry(),
+        expiries: f.surface.expiries().map((expiry, i) => ({
+          label: expiry.label(), maturity: expiry.maturity(),
+          pricing: queries(expiry, expiries[i].pricing.point),
+          values: values(expiry, expiries[i].values.forward),
+        })),
+      };
+    } finally {
+      f.free();
+    }
+  });
+  const selected = e.sample([1, strike, 400, strike], { fields: ["prob_above", "total_variance", "cdf", "iv"] });
+  const result = {
+    carry: fit.surface.carry(), pricing: queries(e, pricing.point),
+    sparse: sparse.map(({ input }) => {
+      const f = unfold(input);
+      try { return f.surface.carry(); } finally { f.free(); }
+    }),
+    rejected: rejected.map(({ spec }) => fail(c => { c.spec = spec; })),
+    selected: Object.fromEntries(Object.entries(selected).map(([k, v]) => [k, Array.from(v)])),
+    oneSided: [call(90, 10.55), put(90, null, 0.75, { label: "90P", tick: 0.01 })],
+    values: values(e, strike), ...summary(fit),
+    checks: {
+      errors, boundary, edges, edited: values(edited.surface.expiry(0), strike), editedSummary: summary(edited),
+      plots: [plot(e), plot(edited.surface.expiry(0))],
+    },
+    fixtures: scenarioResults,
+  };
+  edited.free();
+  fit.free();
+  return result;
+}
+
+export function compare(actual, native) {
+  checkSummary(actual, native.summary, "Quick start");
+  checkSummary(actual.checks.editedSummary, native.checks.editedSummary, "Edited quotes");
+  assert.deepEqual(actual.checks.errors, native.checks.errors);
+  assert.equal(native.rejected.length, 9);
+  assert.deepEqual(actual.rejected, native.rejected.map(item => item.error));
+  const paths = {
+    badSteps: "min_tree_steps", fractionalSteps: "min_tree_steps", negativeSteps: "min_tree_steps",
+    overflowSteps: "min_tree_steps", invalidLayout: "american.min_tree_steps is too large for the time grid",
+    misspelledSteps: "pricer options", badPricerKind: "contracts[1]", mixedRatioBatch: "contracts[1]",
+    badKind: "contracts[1]", badPair: "contracts[1]", badPriceType: "contracts[0]",
+    scalar: "strikes", object: "strikes", badGridType: "strikes[1]", badGridValue: "strikes[1]",
+    positional: "expiries[0].quotes[2]", stringBid: "expiries[0].quotes[4].bid",
+    booleanBid: "expiries[0].quotes[4].bid", booleanStrike: "invalid type: boolean",
+    mapKind: "kind", mapExercise: "spec.exercise", binaryLabel: "expiries[0].label",
+    unknownField: "unknown field `bid_price`", mixedBatch: "contracts[1]", mixedGrid: "strikes[1]",
+    unknownColumn: "fields[1]", duplicateColumn: "fields[1]", strikeColumn: "fields[0]",
+    stringFields: "fields", misspelledOption: "sample options", badSelectedPoint: "strikes[1]",
+    tinySelectedPoint: "strikes[1]", emptyFieldsBadPoint: "strikes[1]",
+  };
+  for (const [name, path] of Object.entries(paths)) {
+    const err = actual.checks.boundary[name];
+    assert.equal(err.kind, "InvalidInput");
+    assert.ok(err.message.startsWith(path), err.message);
+  }
+  assert.deepEqual(actual.checks.boundary.badGridValue.causes,
+    ["invalid input: " + native.checks.errors.zeroIv.message]);
+  assert.deepEqual(actual.checks.boundary.mixedRatioBatch, native.checks.errors.ratioBatch);
+  assert.deepEqual(actual.checks.boundary.mixedBatch, native.checks.errors.badBatch);
+  assert.deepEqual(actual.checks.boundary.mixedGrid, actual.checks.boundary.badGridValue);
+  assert.deepEqual(actual.checks.boundary.badSelectedPoint, actual.checks.boundary.badGridValue);
+  assert.deepEqual(actual.checks.boundary.emptyFieldsBadPoint, actual.checks.boundary.badGridValue);
+  assert.deepEqual(actual.checks.boundary.tinySelectedPoint.causes,
+    ["invalid input: " + native.checks.errors.tinyStrike.message]);
+  for (const [name, expected] of Object.entries(native.checks.edges)) {
+    const result = actual.checks.edges[name];
+    if (Array.isArray(expected)) {
+      assert.equal(result.length, expected.length);
+      expected.forEach((x, i) => close(result[i], x, `${name}[${i}]`, 1e-7 * Math.max(1, Math.abs(x))));
+    } else close(result, expected, name, name === "smoothedWing" ? 1e-6 : 1e-7);
+  }
+  // The analytic right tail remains positive even when 1 - cdf rounds to zero.
+  assert.ok(Math.abs(actual.checks.edges.rightTail / native.checks.edges.rightTail - 1) < 1e-4);
+  for (const [scenario, points] of native.checks.plots.entries()) {
+    const plot = actual.checks.plots[scenario];
+    assert.equal(plot.length, points.length);
+    points.forEach((point, i) => point.forEach((expected, j) => {
+      const value = plot[i][j];
+      const k = 75 + i / 8;
+      // Separately bound extrapolation outside the five quoted strikes.
+      const tolerance = (k < 90 || k > 110) && j !== 3 ? 1e-6 : 1e-7;
+      close(value, expected, `plot ${scenario} strike ${k} column ${j}`, tolerance);
+    }));
+  }
+  for (const [name, rust] of Object.entries(native.values)) {
+    const wasm = actual.values[name];
+    close(wasm, rust, name);
+    close(actual.checks.edited[name], native.checks.edited[name], `edited ${name}`);
+  }
+  assert.equal(actual.fixtures.length, native.fixtures.length);
+  comparePricing(actual, native);
+  let count = 0;
+  for (const [i, { file, expiries, input }] of native.fixtures.entries()) {
+    const result = actual.fixtures[i];
+    const expected = native.fixtures[i];
+    checkSummary(result, expected, file, { wasm: true });
+    if (result.status !== expected.status) {
+      console.log(`${file}: Rust (${native.target}) ${expected.status}, Wasm ${result.status}. Both audits passed.`);
+    }
+    assert.equal(result.expiries.length, expiries.length, file);
+    for (const [j, { label, maturity, values }] of expiries.entries()) {
+      count++;
+      const e = result.expiries[j];
+      assert.equal(e.label, label, file);
+      assert.equal(e.maturity, maturity, file);
+      // Fixture scales range from FX to BTC. Use premium ticks for prices,
+      // decimal volatility for IV, and relative bounds for scale-dependent units.
+      const limits = wasmLimits(result, expected, j);
+      const tolerance = {
+        call: input.tick / 100, put: input.tick / 100,
+        atmIv: limits.iv, iv: limits.iv, density: limits.density * Math.max(1, values.density),
+        cdf90: 1e-6, probAbove: limits.probAbove, central: 1e-6,
+        median: 1e-7 * Math.max(1, values.median),
+        forward: 1e-7 * Math.max(1, values.forward),
+      };
+      for (const [key, value] of Object.entries(values)) {
+        close(e.values[key], value, `${file}[${j}].${key}`, tolerance[key]);
+      }
+    }
+  }
+  const specs = new Set(actual.fixtures.map(item => JSON.stringify(item.spec)));
+  assert.equal(specs.size, 7, "All supported contract combinations should be covered");
+  console.log(`Wasm passed against Rust ${native.target} · ${count} expiries · ${Object.keys(native.checks.errors).length} Rust errors · ${Object.keys(paths).length} input checks`);
+}

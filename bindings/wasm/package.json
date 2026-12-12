@@ -1,0 +1,47 @@
+{
+  "name": "@everett-labs/unfold-core",
+  "version": "0.1.0-dev.0",
+  "description": "Fit option bid/ask quotes and query prices, volatility and risk-neutral distributions in Node.js and browsers.",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/everett-labs/unfold.git",
+    "directory": "bindings/wasm"
+  },
+  "keywords": ["options", "volatility", "pricing", "probability", "webassembly"],
+  "private": true,
+  "type": "module",
+  "types": "./dist/index.d.ts",
+  "license": "Apache-2.0",
+  "files": [
+    "dist/LICENSE",
+    "dist/THIRD-PARTY-NOTICES",
+    "dist/index.js",
+    "dist/node.js",
+    "dist/{api,carry,chain,index,pricer,reports,runtime,sample}.d.ts",
+    "dist/unfold.wasm"
+  ],
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "node": "./dist/node.js",
+      "default": "./dist/index.js"
+    }
+  },
+  "scripts": {
+    "build": "node scripts/build.mjs",
+    "prepack": "node scripts/build.mjs --package",
+    "quickstart": "node examples/quickstart.ts",
+    "carry": "node examples/carry.ts",
+    "start": "node scripts/serve.mjs",
+    "test": "node --test tests/*.test.mjs",
+    "test:browser": "node tests/browser.mjs",
+    "test:bindings": "node ../tests/check.mjs"
+  },
+  "devDependencies": {
+    "@msgpack/msgpack": "^3.1.2",
+    "@types/node": "^24.0.0",
+    "playwright-core": "^1.56.1",
+    "typescript": "~5.9.3",
+    "esbuild": "^0.25.12"
+  }
+}

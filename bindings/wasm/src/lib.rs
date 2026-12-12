@@ -1,0 +1,164 @@
+// Copyright 2026 Everett Labs Developers
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+//! Synchronous, single-instance bridge. The JS side copies each request into a
+//! Rust-owned buffer, then decodes its reply before the next call. No caller
+//! supplies a pointer, owns a Rust allocation, or borrows a surface across calls.
+
+mod query;
+
+use std::cell::RefCell;
+use std::collections::BTreeMap;
+
+use query::CachedSurface;
+use query::Query;
+use serde::Deserialize;
+use serde::Serialize;
+use unfold_bindings::CarryCurve;
+use unfold_bindings::Failure;
+use unfold_core::AuditReport;
+use unfold_core::ContractSpec;
+use unfold_core::Diagnostics;
+use unfold_core::Expiry;
+use unfold_core::OptionChain;
+use unfold_core::QuoteSelection;
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+enum Request {
+    Fit(OptionChain),
+    Query(Query),
+    Free,
+}
+
+fn invalid(message: impl ToString) -> Failure {
+    Failure {
+        kind: "InvalidInput".into(),
+        message: message.to_string(),
+        causes: vec![],
+    }
+}
+
+#[derive(Serialize)]
+struct Summary<'a> {
+    id: u32,
+    spec: ContractSpec,
+    quote_selection: &'static str,
+    diagnostics: &'a Diagnostics,
+    audit: &'a Option<AuditReport>,
+    carry: CarryCurve<'a>,
+    expiries: Vec<ExpiryInfo>,
+}
+
+#[derive(Serialize)]
+struct ExpiryInfo {
+    atm_iv: Option<f64>,
+    atm_total_variance: Option<f64>,
+}
+
+impl From<Expiry<'_>> for ExpiryInfo {
+    fn from(e: Expiry<'_>) -> Self {
+        Self {
+            atm_iv: e.atm_iv(),
+            atm_total_variance: e.atm_total_variance(),
+        }
+    }
+}
+
+fn encode(value: impl Serialize) -> Vec<u8> {
+    // All replies are fixed schemas of MessagePack primitives and collections.
+    rmp_serde::to_vec_named(&value).expect("serializable binding response")
+}
+
+#[derive(Default)]
+struct Runtime {
+    buffer: Vec<u8>,
+    surfaces: BTreeMap<u32, CachedSurface>,
+    last_id: u32,
+}
+
+impl Runtime {
+    fn dispatch(&mut self, id: u32, index: usize) -> Result<Vec<u8>, Failure> {
+        let request = rmp_serde::from_slice(&self.buffer).map_err(invalid)?;
+        match request {
+            Request::Fit(chain) => {
+                let fit = unfold_core::unfold(&chain)?;
+                let id = self
+                    .last_id
+                    .checked_add(1)
+                    .ok_or_else(|| invalid("fit ID exhausted"))?;
+                let response = encode(Summary {
+                    id,
+                    spec: fit.surface.spec(),
+                    quote_selection: match fit.surface.quote_selection() {
+                        QuoteSelection::All => "all",
+                        QuoteSelection::OtmOnly => "otm_only",
+                        QuoteSelection::ContractDefault => {
+                            unreachable!("surface resolves quote selection")
+                        }
+                    },
+                    diagnostics: &fit.diagnostics,
+                    audit: &fit.audit,
+                    carry: fit.surface.carry().into(),
+                    expiries: fit.surface.expiries().map(ExpiryInfo::from).collect(),
+                });
+                self.last_id = id;
+                // Reports have already been copied into the reply.
+                self.surfaces.insert(id, fit.surface.into());
+                Ok(response)
+            }
+            Request::Query(op) => self
+                .surfaces
+                .get_mut(&id)
+                .ok_or_else(|| invalid("invalid fit"))?
+                .query(index, op),
+            Request::Free => {
+                self.surfaces.remove(&id);
+                Ok(encode(()))
+            }
+        }
+    }
+}
+
+thread_local! {
+    static RUNTIME: RefCell<Runtime> = RefCell::default();
+}
+
+// SAFETY: The three exports below have unique names in this standalone cdylib.
+// The address is valid only until the next call that can replace the buffer.
+#[unsafe(no_mangle)]
+pub extern "C" fn unfold_reserve(len: usize) -> *mut u8 {
+    RUNTIME.with_borrow_mut(|runtime| {
+        runtime.buffer.resize(len, 0);
+        runtime.buffer.as_mut_ptr()
+    })
+}
+
+/// Return the reply length. Negative lengths identify a serialized Failure.
+#[unsafe(no_mangle)]
+pub extern "C" fn unfold_execute(id: u32, index: usize) -> isize {
+    RUNTIME.with_borrow_mut(|runtime| {
+        let (buffer, sign) = match runtime.dispatch(id, index) {
+            Ok(reply) => (reply, 1),
+            Err(error) => (encode(error), -1),
+        };
+        runtime.buffer = buffer;
+        sign * runtime.buffer.len() as isize
+    })
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn unfold_reply() -> *const u8 {
+    RUNTIME.with_borrow(|runtime| runtime.buffer.as_ptr())
+}

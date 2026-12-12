@@ -1,0 +1,186 @@
+// Copyright 2026 Everett Labs Developers
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+//! Queries borrow a fit for the duration of the call. The most recent pricing
+//! view for each expiry can reuse the core's lazy American spot schedules.
+
+use self_cell::self_cell;
+use serde::Deserialize;
+use unfold_bindings::Failure;
+use unfold_bindings::sample;
+use unfold_core::Expiry;
+use unfold_core::OptionKind;
+use unfold_core::Pricer;
+use unfold_core::Surface;
+
+use super::encode;
+use super::invalid;
+
+#[derive(Deserialize)]
+#[serde(transparent)]
+pub(super) struct Query(Operation);
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+enum Operation {
+    Pricing(Settings, PriceQuery),
+    Iv(f64),
+    IvSmoothed(f64),
+    TotalVariance(f64),
+    Distribution(Coordinate, Probability),
+    Sample {
+        strikes: Vec<f64>,
+        fields: Vec<String>,
+    },
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+enum Coordinate {
+    Price,
+    Normalized,
+    LogReturns,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+enum Probability {
+    Density(f64),
+    Cdf(f64),
+    ProbAbove(f64),
+    ProbBetween(f64, f64),
+    Quantile(f64),
+}
+
+#[derive(Clone, Copy, Deserialize, PartialEq)]
+struct Settings {
+    coordinate: Strike,
+    min_tree_steps: Option<TreeSteps>,
+}
+
+#[derive(Clone, Copy, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+enum Strike {
+    Price,
+    Normalized,
+    LogMoneyness,
+}
+
+// JS numbers use f64 on the wire, including integer-valued settings. Check
+// before casting so truncation and Rust's saturating float casts cannot apply.
+#[derive(Clone, Copy, Deserialize, PartialEq)]
+#[serde(try_from = "f64")]
+struct TreeSteps(usize);
+
+impl TryFrom<f64> for TreeSteps {
+    type Error = &'static str;
+
+    fn try_from(n: f64) -> Result<Self, Self::Error> {
+        if n.fract() != 0.0 || !(0.0..=f64::from(u32::MAX)).contains(&n) {
+            return Err("min_tree_steps must be a nonnegative 32-bit integer");
+        }
+        Ok(Self(n as usize))
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+enum PriceQuery {
+    Validate,
+    Price(OptionKind, f64),
+    Prices(Vec<(OptionKind, f64)>),
+    EuropeanPrice(OptionKind, f64),
+    EarlyExercisePremium(OptionKind, f64),
+}
+
+impl Settings {
+    fn pricer(self, expiry: Expiry<'_>) -> unfold_core::Result<Pricer<'_>> {
+        let mut pricer = expiry.pricer();
+        if let Some(TreeSteps(n)) = self.min_tree_steps {
+            pricer = pricer.with_min_tree_steps(n)?;
+        }
+        Ok(match self.coordinate {
+            Strike::Price => pricer,
+            Strike::Normalized => pricer.normalized(),
+            Strike::LogMoneyness => pricer.log_moneyness(),
+        })
+    }
+}
+
+type Cache<'a> = Vec<Option<(Settings, Pricer<'a>)>>;
+
+// The surface and its borrowing pricers are released together,
+// even if JS created many short-lived views with different settings.
+self_cell!(
+    pub(super) struct CachedSurface {
+        owner: Surface,
+        #[not_covariant]
+        dependent: Cache,
+    }
+);
+
+impl From<Surface> for CachedSurface {
+    fn from(surface: Surface) -> Self {
+        Self::new(surface, |s| s.expiries().map(|_| None).collect())
+    }
+}
+
+impl CachedSurface {
+    pub(super) fn query(&mut self, index: usize, Query(op): Query) -> Result<Vec<u8>, Failure> {
+        self.with_dependent_mut(|surface, cache| {
+            let e = surface
+                .expiry(index)
+                .ok_or_else(|| invalid("invalid expiry"))?;
+            Ok(match op {
+                Operation::Pricing(settings, op) => {
+                    let slot = &mut cache[index];
+                    let pricer = match slot {
+                        Some((active, p)) if *active == settings => p,
+                        _ => &mut slot.insert((settings, settings.pricer(e)?)).1,
+                    };
+                    match op {
+                        PriceQuery::Validate => encode(()),
+                        PriceQuery::Price(kind, k) => encode(pricer.price(kind, k)?),
+                        PriceQuery::Prices(rows) => encode(pricer.prices(&rows)?),
+                        PriceQuery::EuropeanPrice(kind, k) => {
+                            encode(pricer.european_price(kind, k)?)
+                        }
+                        PriceQuery::EarlyExercisePremium(kind, k) => {
+                            encode(pricer.early_exercise_premium(kind, k)?)
+                        }
+                    }
+                }
+                Operation::Iv(k) => encode(e.iv(k)?),
+                Operation::IvSmoothed(k) => encode(e.iv_smoothed(k)?),
+                Operation::TotalVariance(k) => encode(e.total_variance(k)?),
+                Operation::Sample { strikes, fields } => encode(sample(e, &strikes, &fields)?),
+                Operation::Distribution(coordinate, op) => {
+                    let d = e.distribution();
+                    let d = match coordinate {
+                        Coordinate::Price => d,
+                        Coordinate::Normalized => d.normalized(),
+                        Coordinate::LogReturns => d.log_returns(),
+                    };
+                    match op {
+                        Probability::Density(x) => encode(d.density(x)),
+                        Probability::Cdf(x) => encode(d.cdf(x)),
+                        Probability::ProbAbove(x) => encode(d.prob_above(x)),
+                        Probability::ProbBetween(lo, hi) => encode(d.prob_between(lo, hi)),
+                        Probability::Quantile(p) => encode(d.quantile(p)),
+                    }
+                }
+            })
+        })
+    }
+}

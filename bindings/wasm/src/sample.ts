@@ -1,0 +1,50 @@
+import type { Query } from "./runtime.js";
+import { batch, invalid, record } from "./validation.js";
+
+export type StrikeGrid = readonly number[] | Float64Array;
+interface SampleColumns {
+  call: Float64Array;
+  put: Float64Array;
+  iv: (number | null)[];
+  density: Float64Array;
+  cdf: Float64Array;
+  prob_above: Float64Array;
+  total_variance: (number | null)[];
+}
+
+export type SampleField = keyof SampleColumns;
+const defaultFields = ["call", "put", "iv", "density"] as const;
+
+/** Literal field lists infer exact columns. A dynamic list may omit any of its members. */
+export type Sample<F extends readonly SampleField[] = typeof defaultFields> =
+  { strike: Float64Array } & (number extends F["length"]
+    ? Partial<Pick<SampleColumns, F[number]>>
+    : Pick<SampleColumns, F[number]>);
+
+/** @internal */
+export function sampleGrid(query: Query, strikes: StrikeGrid, options?: { fields: readonly SampleField[] }) {
+  query.check();
+  if (options !== undefined) {
+    record(options, "sample options");
+    if (Object.keys(options).some(key => key !== "fields")) invalid("sample options only accept fields");
+  }
+  const fields = options === undefined ? defaultFields : options.fields;
+  if (!Array.isArray(strikes) && !(strikes instanceof Float64Array)) {
+    invalid("strikes must be an array of numbers or Float64Array");
+  }
+  if (!Array.isArray(fields)) invalid("fields must be an array of column names");
+  // Names and duplicate selections are checked by the shared Rust binding.
+  for (const [i, field] of fields.entries()) {
+    if (typeof field !== "string") invalid(`fields[${i}] must be a string`);
+  }
+  const points = Array.from(strikes);
+  const columns = batch("strikes", points, k => typeof k === "number" ? undefined : "must be a number",
+    rows => query.ask<(number | null)[][]>({ sample: { strikes: rows, fields } }));
+  const result: Sample<readonly SampleField[]> = { strike: Float64Array.from(points) };
+  for (let i = 0; i < fields.length; i++) {
+    const field: SampleField = fields[i];
+    if (field === "iv" || field === "total_variance") result[field] = columns[i];
+    else result[field] = Float64Array.from(columns[i] as number[]);
+  }
+  return result;
+}
