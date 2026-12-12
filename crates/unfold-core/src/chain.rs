@@ -294,7 +294,7 @@ pub struct Quote {
 }
 
 impl Quote {
-    fn new(strike: f64, kind: OptionKind, bid: Option<f64>, ask: Option<f64>) -> Self {
+    fn new(kind: OptionKind, strike: f64, bid: Option<f64>, ask: Option<f64>) -> Self {
         Self {
             strike,
             kind,
@@ -307,22 +307,22 @@ impl Quote {
 
     /// Quote both bid and ask for a call.
     pub fn call(strike: f64, bid: f64, ask: f64) -> Self {
-        Self::new(strike, OptionKind::Call, Some(bid), Some(ask))
+        Self::new(OptionKind::Call, strike, Some(bid), Some(ask))
     }
 
     /// Quote both bid and ask for a put.
     pub fn put(strike: f64, bid: f64, ask: f64) -> Self {
-        Self::new(strike, OptionKind::Put, Some(bid), Some(ask))
+        Self::new(OptionKind::Put, strike, Some(bid), Some(ask))
     }
 
     /// Quote a bid when the ask is unavailable.
-    pub fn bid_only(strike: f64, kind: OptionKind, bid: f64) -> Self {
-        Self::new(strike, kind, Some(bid), None)
+    pub fn bid_only(kind: OptionKind, strike: f64, bid: f64) -> Self {
+        Self::new(kind, strike, Some(bid), None)
     }
 
     /// Quote an ask when the bid is unavailable.
-    pub fn ask_only(strike: f64, kind: OptionKind, ask: f64) -> Self {
-        Self::new(strike, kind, None, Some(ask))
+    pub fn ask_only(kind: OptionKind, strike: f64, ask: f64) -> Self {
+        Self::new(kind, strike, None, Some(ask))
     }
 
     /// Whether this contract has both prices. Use [`OptionChain::validate`] to check their values.

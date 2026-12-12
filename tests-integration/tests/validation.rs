@@ -850,8 +850,8 @@ fn test_explicit_bid_ask_prices_and_json_round_trip() {
             vec![
                 q,
                 Quote::put(100.0, 1.0, 1.1),
-                Quote::bid_only(105.0, OptionKind::Put, 5.0),
-                Quote::ask_only(105.0, OptionKind::Call, 0.2),
+                Quote::bid_only(OptionKind::Put, 105.0, 5.0),
+                Quote::ask_only(OptionKind::Call, 105.0, 0.2),
             ],
         )],
     );
@@ -912,7 +912,7 @@ fn test_skipped_audit_returns_none() {
 
 #[test]
 fn json_does_not_turn_an_invalid_bid_into_an_ask_only_quote() {
-    let mut quote = Quote::ask_only(100.0, Call, 1.1);
+    let mut quote = Quote::ask_only(Call, 100.0, 1.1);
     assert!(serde_json::to_string(&quote).is_ok());
     quote.bid = Some(f64::NAN);
     assert!(serde_json::to_string(&quote).is_err());
@@ -1443,8 +1443,8 @@ fn test_one_sided_quotes_do_not_create_parity_pairs() {
         vec![ExpiryQuotes::new(
             0.25,
             vec![
-                Quote::ask_only(100.0, OptionKind::Call, 2.5),
-                Quote::bid_only(100.0, OptionKind::Put, 2.0),
+                Quote::ask_only(OptionKind::Call, 100.0, 2.5),
+                Quote::bid_only(OptionKind::Put, 100.0, 2.0),
             ],
         )],
     );
@@ -1477,7 +1477,7 @@ fn test_minimal_json_without_optional_fields() {
     assert_eq!(chain.spec.premium_style(), Upfront);
     assert_eq!(
         chain.expiries[0].quotes[0],
-        Quote::ask_only(100.0, OptionKind::Put, 2.0)
+        Quote::ask_only(OptionKind::Put, 100.0, 2.0)
     );
     let typo = json.replace("ask", "asks");
     assert!(serde_json::from_str::<OptionChain>(&typo).is_err());
@@ -1488,8 +1488,8 @@ fn test_bid_and_ask_presence_is_independent_of_option_kind() {
     assert!(Quote::call(100.0, 1.0, 1.1).has_bid_and_ask());
     assert!(Quote::put(100.0, 1.0, 1.1).has_bid_and_ask());
     for kind in [OptionKind::Call, OptionKind::Put] {
-        assert!(!Quote::bid_only(100.0, kind, 1.0).has_bid_and_ask());
-        assert!(!Quote::ask_only(100.0, kind, 1.1).has_bid_and_ask());
+        assert!(!Quote::bid_only(kind, 100.0, 1.0).has_bid_and_ask());
+        assert!(!Quote::ask_only(kind, 100.0, 1.1).has_bid_and_ask());
     }
 }
 

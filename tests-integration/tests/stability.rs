@@ -126,12 +126,12 @@ fn test_conflict_ramp_smoothness() {
             rows.push(if cb > 0.0 {
                 Quote::call(k, cb, ca)
             } else {
-                Quote::ask_only(k, OptionKind::Call, ca)
+                Quote::ask_only(OptionKind::Call, k, ca)
             });
             rows.push(if pb > 0.0 {
                 Quote::put(k, pb, pa)
             } else {
-                Quote::ask_only(k, OptionKind::Put, pa)
+                Quote::ask_only(OptionKind::Put, k, pa)
             });
         }
         let mut chain = OptionChain::new(
