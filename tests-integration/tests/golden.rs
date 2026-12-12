@@ -268,15 +268,16 @@ fn verify_fixture(path: &Path) -> Result<(), String> {
             .surface
             .expiry(j)
             .ok_or_else(|| format!("missing fitted expiry {j}"))?;
+        let pricer = expiry.pricer().normalized();
         let dist = expiry.distribution().normalized();
         let tj = expiry.maturity();
         for (i, (&k, &x)) in sl.k.iter().zip(&sl.x).enumerate() {
-            let c_got = out.surface.normalized_call_slice_scalar(j, x);
+            let c_got = pricer.european_price(Call, x);
             let d_got = dist.density(x);
             let iv_got = expiry.iv(k).unwrap_or(f64::NAN);
             if iv_got.is_finite() {
                 let x_actual = k / forwards[j];
-                let c_actual = out.surface.normalized_call_slice_scalar(j, x_actual);
+                let c_actual = pricer.european_price(Call, x_actual);
                 let c_rt = normalized_call_from_w(x_actual, iv_got * iv_got * tj);
                 let rt_err = (c_rt - c_actual).abs();
                 if !rt_err.is_finite() || rt_err > 1e-8 {

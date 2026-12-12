@@ -165,9 +165,13 @@ fn audit_shape(surface: &Surface, min_density: f64, tolerance: f64) -> ShapeAudi
     // Curvature is linear between knots. For a convex call curve the extreme
     // slopes occur at the left and right boundaries.
     let max_butterfly_violation = (-min_density).max(0.0);
-    let min_slope = surface.s0().iter().copied().fold(f64::INFINITY, f64::min);
+    let min_slope = surface
+        .left_slopes()
+        .iter()
+        .copied()
+        .fold(f64::INFINITY, f64::min);
     let max_slope = surface
-        .s_end()
+        .right_slopes()
         .iter()
         .copied()
         .fold(f64::NEG_INFINITY, f64::max);
@@ -195,8 +199,6 @@ fn audit_distribution(surface: &Surface) -> DistributionAudit {
     let h = surface.h();
     let c_nodes = surface.c_nodes();
     let f_nodes = surface.f_nodes();
-    let s0 = surface.s0();
-    let s_end = surface.s_end();
     let min_density = f_nodes.iter().copied().fold(f64::INFINITY, f64::min);
 
     // Integrate the linear density and both analytic tails over (0, infinity).
@@ -217,12 +219,12 @@ fn audit_distribution(surface: &Surface) -> DistributionAudit {
             mass_int += 0.5 * hi * (f0 + f1);
             mean_int += (hi / 6.0) * ((2.0 * xm + xp) * f0 + (xm + 2.0 * xp) * f1);
         }
-        let s0_j = s0[j];
-        let s_end_j = s_end[j];
-        let mass_left = (1.0 + s0_j).max(0.0);
-        let mean_left = (1.0 - c_nodes[row] + x0 * s0_j).max(0.0);
-        let mass_right = (-s_end_j).max(0.0);
-        let mean_right = (c_nodes[row + m - 1] - x_end * s_end_j).max(0.0);
+        let left_slope = surface.left_slopes()[j];
+        let right_slope = surface.right_slopes()[j];
+        let mass_left = (1.0 + left_slope).max(0.0);
+        let mean_left = (1.0 - c_nodes[row] + x0 * left_slope).max(0.0);
+        let mass_right = (-right_slope).max(0.0);
+        let mean_right = (c_nodes[row + m - 1] - x_end * right_slope).max(0.0);
 
         let tot_mass = mass_left + mass_int + mass_right;
         let tot_mean = mean_left + mean_int + mean_right;
@@ -259,8 +261,8 @@ fn audit_calendar(surface: &Surface, tolerance: f64) -> CalendarAudit {
     }
     let cuts = find_subinterval_calendar_violations(x_grid, c_nodes, f_nodes, n, 0.0);
     for (j, x_star) in cuts {
-        let val = surface.normalized_call_slice_scalar(j + 1, x_star)
-            - surface.normalized_call_slice_scalar(j, x_star);
+        let val = surface.normalized_call_at_expiry(j + 1, x_star)
+            - surface.normalized_call_at_expiry(j, x_star);
         if -val > max_violation {
             max_violation = -val;
         }
@@ -275,8 +277,8 @@ fn audit_calendar(surface: &Surface, tolerance: f64) -> CalendarAudit {
     }
     for j in 0..(n - 1) {
         for &xt in &tail_x {
-            let d = surface.normalized_call_slice_scalar(j + 1, xt)
-                - surface.normalized_call_slice_scalar(j, xt);
+            let d = surface.normalized_call_at_expiry(j + 1, xt)
+                - surface.normalized_call_at_expiry(j, xt);
             if -d > max_violation {
                 max_violation = -d;
             }

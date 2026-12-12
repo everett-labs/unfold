@@ -276,6 +276,82 @@ fn pricer_inherits_fit_steps_and_overrides_only_its_own_tree() {
 }
 
 #[test]
+fn normalized_pricing_uses_contract_specific_premium_units() {
+    for name in [
+        "ext_bimodal_event",
+        "syn_american_discrete_div",
+        "ext_limit_up_fut",
+        "syn_futures_style_margin",
+        "syn_crypto_inverse_pure",
+    ] {
+        let chain = load_fixture(name);
+        let fit = unfold(&chain).expect("fit pricing fixture");
+        for expiry in fit.surface.expiries() {
+            let f = expiry.forward();
+            let scale = if chain.spec.is_inverse() {
+                1.0
+            } else if chain.spec.is_futures_style_margin() {
+                f
+            } else {
+                f * expiry.discount_factor().expect("upfront linear discount")
+            };
+            let p = expiry.pricer();
+            let norm = p.normalized();
+            let log = p.log_moneyness();
+            let alias = p.moneyness();
+            let switched = log.normalized();
+            for (kind, x) in [(Call, 0.9_f64), (Call, 1.0), (Put, 1.05)] {
+                let k = x * f;
+                let price = p.price(kind, k) / scale;
+                let european = p.european_price(kind, k) / scale;
+                let premium = p.early_exercise_premium(kind, k) / scale;
+                assert_eq!(alias.price(kind, x), norm.price(kind, x));
+                assert_eq!(switched.price(kind, x), norm.price(kind, x));
+                for (view, value) in [(&norm, x), (&log, x.ln())] {
+                    assert!((view.price(kind, value) - price).abs() < 1e-10, "{name}");
+                    assert!((view.european_price(kind, value) - european).abs() < 1e-10);
+                    assert!((view.early_exercise_premium(kind, value) - premium).abs() < 1e-10);
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn normalized_batches_preserve_tree_overrides_and_contract_order() {
+    let fit = unfold(&load_fixture("syn_american_discrete_div")).expect("American fit");
+    let expiry = fit
+        .surface
+        .expiry_by_label("2027-01-29")
+        .expect("listed expiry");
+    let scale = expiry.prepaid_forward().expect("linear spot contract");
+    let contracts = [(Put, 105.0), (Call, 95.0), (Put, 105.0)];
+    let ratios = contracts.map(|(kind, k)| (kind, k / expiry.forward()));
+    let logs = ratios.map(|(kind, x)| (kind, x.ln()));
+    let p = expiry
+        .pricer()
+        .with_min_tree_steps(300)
+        .expect("valid steps");
+    let norm = p.normalized();
+    let log = expiry
+        .pricer()
+        .log_moneyness()
+        .with_min_tree_steps(300)
+        .expect("valid steps");
+    let expected = p.prices(&contracts);
+    assert!((expected[1] - expiry.price(Call, 95.0)).abs() > 1e-6);
+    let premium = p.early_exercise_premium(Put, 105.0) / scale;
+    assert!(premium > 0.0);
+    assert!((log.early_exercise_premium(Put, logs[0].1) - premium).abs() < 1e-11);
+    for prices in [norm.prices(&ratios), log.prices(&logs)] {
+        assert_eq!(prices.len(), expected.len());
+        for (price, raw) in prices.iter().zip(&expected) {
+            assert!((price - raw / scale).abs() < 1e-11);
+        }
+    }
+}
+
+#[test]
 fn european_contracts_have_zero_exercise_premium() {
     for name in [
         "EXT_BIMODAL_EVENT",
@@ -304,10 +380,13 @@ fn american_futures_use_the_forward_for_immediate_exercise() {
         let fit = unfold(&chain).unwrap();
         for expiry in fit.surface.expiries() {
             let f = expiry.forward();
+            let scale = expiry.prepaid_forward().unwrap_or(f);
+            let normalized = expiry.pricer().normalized();
             let contracts = [(Call, 0.9 * f), (Put, 1.1 * f)];
             for ((kind, k), price) in contracts.into_iter().zip(expiry.prices(&contracts)) {
                 assert!(price >= (f - k).abs());
                 assert_eq!(price, expiry.price(kind, k));
+                assert!((normalized.price(kind, k / f) - price / scale).abs() < 1e-10);
                 assert_eq!(
                     price - expiry.european_price(kind, k),
                     expiry.early_exercise_premium(kind, k)
@@ -354,14 +433,15 @@ fn distribution_matches_call_slopes_and_inverts_both_wings() {
         "syn_crypto_inverse_pure",
     ] {
         let surface = unfold(&load_fixture(name)).expect("fit").surface;
-        for (j, expiry) in surface.expiries().enumerate() {
+        for expiry in surface.expiries() {
             let dist = expiry.distribution().normalized();
+            let pricer = expiry.pricer().normalized();
             let mut prev = 0.0;
             for pair in surface.x_grid().windows(2) {
                 // The central difference of a cubic at half and quarter widths
                 // gives its exact midpoint slope by Richardson extrapolation.
                 let x = 0.5 * (pair[0] + pair[1]);
-                let call = |z| surface.normalized_call_slice_scalar(j, z);
+                let call = |z| pricer.european_price(Call, z);
                 let slope = |h| (call(x + h) - call(x - h)) / (2.0 * h);
                 let h = (pair[1] - pair[0]) * 0.5;
                 let derivative = (4.0 * slope(h * 0.5) - slope(h)) / 3.0;
@@ -838,9 +918,15 @@ fn test_engine_anchors_only_the_requested_fit() {
     let again = engine.fit(&chain).unwrap().surface;
     assert_eq!(plain.c_nodes(), again.c_nodes());
     assert_eq!(plain.f_nodes(), again.f_nodes());
-    let target = previous.normalized_call_slice_scalar(0, 1.0);
-    let fresh = plain.normalized_call_slice_scalar(0, 1.0);
-    let adjusted = anchored.normalized_call_slice_scalar(0, 1.0);
+    let [target, fresh, adjusted] = [&previous, &plain, &anchored].map(|surface| {
+        surface
+            .expiries()
+            .next()
+            .expect("first fitted expiry")
+            .pricer()
+            .normalized()
+            .european_price(Call, 1.0)
+    });
     assert!((adjusted - target).abs() < (fresh - target).abs());
     println!(
         "ATM normalized call, previous={target:.10}, plain={fresh:.10}, anchored={adjusted:.10}"
@@ -1172,8 +1258,8 @@ fn empty_dividend_schedule_is_distinct_from_an_inapplicable_one() {
 fn test_expiry_iv_strict_inversion() {
     let chain = load_fixture("EXT_BIMODAL_EVENT");
     let out = unfold(&chain).expect("bimodal fit");
-    let surf = &out.surface;
-    let expiry = surf.expiry(0).unwrap();
+    let expiry = out.surface.expiry(0).expect("first fitted expiry");
+    let pricer = expiry.pricer().normalized();
     let f0 = expiry.forward();
     let t0 = expiry.maturity();
     assert_eq!(expiry.atm_iv(), expiry.iv(f0));
@@ -1186,7 +1272,7 @@ fn test_expiry_iv_strict_inversion() {
     // Whenever iv returns Some(iv), re-pricing with Black-76 matches spline price
     for mult in [0.75, 0.85, 0.95, 1.0, 1.05, 1.15, 1.30] {
         let k = f0 * mult;
-        let c_surf = surf.normalized_call_slice_scalar(0, mult);
+        let c_surf = pricer.european_price(Call, mult);
         if let Some(iv) = expiry.iv(k) {
             let c_rt = unfold_core::black::normalized_call_from_w(mult, iv * iv * t0);
             assert!(

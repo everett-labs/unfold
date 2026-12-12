@@ -288,8 +288,8 @@ pub struct Surface {
     /// 0`.
     f_nodes: Vec<f64>,
     pub(crate) cumulative: Vec<OnceLock<Cumulative>>,
-    s0: Vec<f64>,
-    s_end: Vec<f64>,
+    left_slopes: Vec<f64>,
+    right_slopes: Vec<f64>,
     prior: WingPrior,
     spec: ContractSpec,
     quote_selection: ResolvedQuoteSelection,
@@ -334,14 +334,14 @@ impl Surface {
         let h0 = h[0];
         let h_end = h[m - 2];
 
-        let mut s0 = vec![0.0; n];
-        let mut s_end = vec![0.0; n];
+        let mut left_slopes = vec![0.0; n];
+        let mut right_slopes = vec![0.0; n];
         for j in 0..n {
             let row = j * m;
-            s0[j] = (c_nodes[row + 1] - c_nodes[row]) / h0
+            left_slopes[j] = (c_nodes[row + 1] - c_nodes[row]) / h0
                 - (h0 / 3.0) * f_nodes[row]
                 - (h0 / 6.0) * f_nodes[row + 1];
-            s_end[j] = (c_nodes[row + m - 1] - c_nodes[row + m - 2]) / h_end
+            right_slopes[j] = (c_nodes[row + m - 1] - c_nodes[row + m - 2]) / h_end
                 + (h_end / 6.0) * f_nodes[row + m - 2]
                 + (h_end / 3.0) * f_nodes[row + m - 1];
         }
@@ -354,8 +354,8 @@ impl Surface {
             c_nodes,
             f_nodes,
             cumulative: vec![OnceLock::new(); n],
-            s0,
-            s_end,
+            left_slopes,
+            right_slopes,
             prior,
             spec,
             quote_selection,
@@ -371,7 +371,7 @@ impl Surface {
 
         // Precompute ATM total variance clock
         for j in 0..n {
-            let c_atm = surf.normalized_call_slice_scalar(j, 1.0);
+            let c_atm = surf.normalized_call_at_expiry(j, 1.0);
             let iv_atm = implied_vol_from_normalized_call(1.0, c_atm, surf.times()[j]);
             let th = if iv_atm.is_finite() {
                 iv_atm * iv_atm * surf.times()[j]
@@ -418,7 +418,7 @@ impl Surface {
                     let mut hi_x = surf.x_grid[idx_r + 1];
                     for _ in 0..8 {
                         let mid_x = 0.5 * (lo_x + hi_x);
-                        if surf.normalized_call_slice_scalar(j, mid_x) >= tv_anchor {
+                        if surf.normalized_call_at_expiry(j, mid_x) >= tv_anchor {
                             lo_x = mid_x;
                         } else {
                             hi_x = mid_x;
@@ -428,7 +428,7 @@ impl Surface {
                 } else {
                     surf.x_grid[idx_r]
                 };
-                let c_r = surf.normalized_call_slice_scalar(j, x_r);
+                let c_r = surf.normalized_call_at_expiry(j, x_r);
                 let iv_r = implied_vol_from_normalized_call(x_r, c_r, surf.times()[j]);
                 let pr_r = surf.prior.iv(j, x_r.ln());
                 if iv_r.is_finite() && pr_r.is_finite() {
@@ -458,7 +458,7 @@ impl Surface {
                     let mut hi_x = surf.x_grid[idx_l];
                     for _ in 0..8 {
                         let mid_x = 0.5 * (lo_x + hi_x);
-                        let p_mid = surf.normalized_call_slice_scalar(j, mid_x) - (1.0 - mid_x);
+                        let p_mid = surf.normalized_call_at_expiry(j, mid_x) - (1.0 - mid_x);
                         if p_mid >= tv_anchor {
                             hi_x = mid_x;
                         } else {
@@ -469,7 +469,7 @@ impl Surface {
                 } else {
                     surf.x_grid[idx_l]
                 };
-                let c_l = surf.normalized_call_slice_scalar(j, x_l);
+                let c_l = surf.normalized_call_at_expiry(j, x_l);
                 let iv_l = implied_vol_from_normalized_call(x_l, c_l, surf.times()[j]);
                 let pr_l = surf.prior.iv(j, x_l.ln());
                 if iv_l.is_finite() && pr_l.is_finite() {
@@ -549,13 +549,13 @@ impl Surface {
     }
 
     #[inline]
-    pub fn s0(&self) -> &[f64] {
-        &self.s0
+    pub(crate) fn left_slopes(&self) -> &[f64] {
+        &self.left_slopes
     }
 
     #[inline]
-    pub fn s_end(&self) -> &[f64] {
-        &self.s_end
+    pub(crate) fn right_slopes(&self) -> &[f64] {
+        &self.right_slopes
     }
 
     #[inline]
@@ -598,7 +598,7 @@ impl Surface {
 
     /// Evaluate exact C2 normalized call price `c_j(x)` for ANY `x > 0` (including Robin tails).
     #[inline]
-    pub fn normalized_call_slice_scalar(&self, j: usize, x: f64) -> f64 {
+    pub(crate) fn normalized_call_at_expiry(&self, j: usize, x: f64) -> f64 {
         let m = self.x_grid.len();
         let row = j * m;
         let x0 = self.x_grid[0];
@@ -658,11 +658,13 @@ impl Surface {
         (1.0 - t) * self.f_nodes[row + idx] + t * self.f_nodes[row + idx + 1]
     }
 
-    /// Arbitrage-free normalized call price at arbitrary `x > 0` and `T in [T_0, T_{N-1}]`.
-    pub fn normalized_call(&self, x: f64, t: f64) -> f64 {
+    /// Interpolate the anchor at fixed `x = K / F` on its ATM variance clock.
+    /// Rolling past a boundary uses the nearest fitted expiry. A single expiry
+    /// supplies the anchor for every requested maturity.
+    fn normalized_call_clamped(&self, x: f64, t: f64) -> f64 {
         let n = self.n_expiries();
         let Some(clock) = &self.theta_clock else {
-            return self.normalized_call_slice_scalar(0, x);
+            return self.normalized_call_at_expiry(0, x);
         };
         let times = self.times();
         let t_clamped = t.clamp(times[0], times[n - 1]);
@@ -676,15 +678,15 @@ impl Surface {
             }
         }
         if best_d < 1e-12 {
-            return self.normalized_call_slice_scalar(nearest, x);
+            return self.normalized_call_at_expiry(nearest, x);
         }
         let hi = times.partition_point(|&v| v < t_clamped).clamp(1, n - 1);
         let lo = hi - 1;
         let th_t = clock.eval(t_clamped);
         let alpha = ((th_t - self.theta_atm[lo]) / (self.theta_atm[hi] - self.theta_atm[lo]))
             .clamp(0.0, 1.0);
-        (1.0 - alpha) * self.normalized_call_slice_scalar(lo, x)
-            + alpha * self.normalized_call_slice_scalar(hi, x)
+        (1.0 - alpha) * self.normalized_call_at_expiry(lo, x)
+            + alpha * self.normalized_call_at_expiry(hi, x)
     }
 
     #[inline]
@@ -693,7 +695,7 @@ impl Surface {
             return None;
         }
         let x = k / self.carry.f[j];
-        let c = self.normalized_call_slice_scalar(j, x);
+        let c = self.normalized_call_at_expiry(j, x);
         let iv_sp = implied_vol_from_normalized_call(x, c, self.times()[j]);
         (iv_sp.is_finite() && iv_sp > 1e-4).then_some(iv_sp)
     }
@@ -714,7 +716,7 @@ impl Surface {
     #[inline]
     pub(crate) fn iv_smoothed_slice_scalar(&self, j: usize, k: f64) -> f64 {
         let x = k / self.carry.f[j];
-        let c = self.normalized_call_slice_scalar(j, x);
+        let c = self.normalized_call_at_expiry(j, x);
         let otm_tv = if x >= 1.0 { c } else { c - (1.0 - x) };
         let iv_sp = implied_vol_from_normalized_call(x, c, self.times()[j]);
         let iv_pr = self.prior.iv(j, x.ln());
@@ -735,7 +737,7 @@ impl Surface {
 
     /// Expiry-consistent ATM variance clock `(T[0..=j+1], W_atm[0..=j+1])` up to expiry `j`.
     #[inline]
-    pub fn atm_var_schedule(&self, j: usize) -> (&[f64], &[f64]) {
+    pub(crate) fn atm_var_schedule(&self, j: usize) -> (&[f64], &[f64]) {
         (&self.t_knots_all[..(j + 2)], &self.w_atm[..(j + 2)])
     }
 }
@@ -890,7 +892,7 @@ pub(crate) fn solve_spline_qp(
         let mut cp = vec![0.0_f64; n * m];
         for j in 0..n {
             for i in 0..m {
-                cp[j * m + i] = previous.normalized_call(x_grid[i], carry.times[j]);
+                cp[j * m + i] = previous.normalized_call_clamped(x_grid[i], carry.times[j]);
             }
         }
         cp
@@ -1567,4 +1569,53 @@ pub(crate) fn solve_spline_qp(
         right_tail_lambda: lam_r,
     };
     Ok((spline, final_status))
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::ContractSpec;
+    use crate::ExpiryQuotes;
+    use crate::OptionChain;
+    use crate::Quote;
+    use crate::black::black_price;
+    use crate::unfold;
+
+    #[test]
+    fn anchor_interpolates_between_expiries_and_clamps_outside() -> crate::Result<()> {
+        let expiry = |t| {
+            let mut quotes = Vec::new();
+            for k in [90.0, 95.0, 100.0, 105.0, 110.0] {
+                let call = black_price(100.0, k, t, 0.2, 0.99, true);
+                let put = black_price(100.0, k, t, 0.2, 0.99, false);
+                quotes.push(Quote::call(k, call - 0.05, call + 0.05));
+                quotes.push(Quote::put(k, put - 0.05, put + 0.05));
+            }
+            ExpiryQuotes::new(t, quotes)
+        };
+        let mut chain = OptionChain::new(
+            ContractSpec::default(),
+            0.01,
+            vec![expiry(0.25), expiry(0.75)],
+        );
+        let surface = unfold(&chain)?.surface;
+        let x = 1.05;
+        let first = surface.normalized_call_at_expiry(0, x);
+        let last = surface.normalized_call_at_expiry(1, x);
+        let anchor = |t| surface.normalized_call_clamped(x, t);
+        assert!(first < last);
+        assert_eq!(anchor(0.1), first);
+        assert_eq!(anchor(0.25), first);
+        assert_eq!(anchor(0.75), last);
+        assert_eq!(anchor(1.0), last);
+        // With two expiries the ATM variance clock is linear in maturity.
+        assert!((anchor(0.5) - 0.5 * (first + last)).abs() < 1e-12);
+
+        chain.expiries.truncate(1);
+        let single = unfold(&chain)?.surface;
+        let only = single.normalized_call_at_expiry(0, x);
+        for t in [0.1, 0.25, 1.0] {
+            assert_eq!(single.normalized_call_clamped(x, t), only);
+        }
+        Ok(())
+    }
 }

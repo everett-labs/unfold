@@ -14,14 +14,8 @@
 
 //! Distribution queries for one fitted expiry.
 
+use super::Coordinate;
 use super::Expiry;
-
-#[derive(Clone, Copy, Debug)]
-enum Coordinate {
-    Price,
-    Normalized,
-    LogReturn,
-}
 
 /// Risk-neutral distribution of the terminal underlying price for one expiry.
 ///
@@ -73,17 +67,13 @@ impl<'a> Distribution<'a> {
     /// Use `ln(K / F)` relative to the forward at this expiry, even from a normalized view.
     pub fn log_returns(&self) -> Self {
         Self {
-            coordinate: Coordinate::LogReturn,
+            coordinate: Coordinate::LogMoneyness,
             ..*self
         }
     }
 
     fn ratio(&self, value: f64) -> f64 {
-        match self.coordinate {
-            Coordinate::Price => value / self.expiry.forward(),
-            Coordinate::Normalized => value,
-            Coordinate::LogReturn => value.exp(),
-        }
+        self.coordinate.ratio(value, self.expiry.forward())
     }
 
     /// Fitted probability density per unit of the active coordinate.
@@ -96,7 +86,7 @@ impl<'a> Distribution<'a> {
         match self.coordinate {
             Coordinate::Price => density / self.expiry.forward(),
             Coordinate::Normalized => density,
-            Coordinate::LogReturn => density * x,
+            Coordinate::LogMoneyness => density * x,
         }
     }
 
@@ -169,7 +159,7 @@ impl<'a> Distribution<'a> {
         Some(match self.coordinate {
             Coordinate::Price => x * self.expiry.forward(),
             Coordinate::Normalized => x,
-            Coordinate::LogReturn => x.ln(),
+            Coordinate::LogMoneyness => x.ln(),
         })
     }
 

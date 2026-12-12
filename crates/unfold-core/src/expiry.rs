@@ -27,6 +27,24 @@ use crate::carry::CarrySource;
 use crate::chain::OptionKind;
 use crate::spline_qp::Surface;
 
+/// Input coordinate shared by the pricer and the terminal distribution.
+#[derive(Clone, Copy, Debug)]
+enum Coordinate {
+    Price,
+    Normalized,
+    LogMoneyness,
+}
+
+impl Coordinate {
+    fn ratio(self, value: f64, forward: f64) -> f64 {
+        match self {
+            Self::Price => value / forward,
+            Self::Normalized => value,
+            Self::LogMoneyness => value.exp(),
+        }
+    }
+}
+
 /// One fitted expiry, borrowed from a [`Surface`].
 ///
 /// Use [`Surface::expiries`] to visit fitted expiries in ascending maturity order.

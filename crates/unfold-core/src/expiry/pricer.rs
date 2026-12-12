@@ -17,6 +17,7 @@
 use std::fmt;
 use std::sync::OnceLock;
 
+use super::Coordinate;
 use super::Expiry;
 use crate::american::CarryScheduleRef;
 use crate::american::american_eep_single;
@@ -26,7 +27,16 @@ use crate::chain::OptionKind;
 use crate::error::Result;
 
 /// A reusable pricer for one [`Expiry`]. Spot dividend and carry schedules are
-/// prepared on the first American price request and reused across strikes.
+/// prepared on the first American price request and reused across strikes in that view.
+///
+/// | View | Strike input | Premium output |
+/// | --- | --- | --- |
+/// | [`Expiry::pricer`] | `K` | Contract units |
+/// | [`normalized()`](Self::normalized) | `K / F` | Normalized |
+/// | [`log_moneyness()`](Self::log_moneyness) | `ln(K / F)` | Normalized |
+///
+/// All price and early exercise premium queries follow this convention.
+/// Changing views preserves the tree settings and leaves the original pricer usable.
 ///
 /// ```
 /// # fn example(expiry: unfold_core::Expiry<'_>) -> unfold_core::Result<()> {
@@ -36,11 +46,18 @@ use crate::error::Result;
 /// let pricer = expiry.pricer().with_min_tree_steps(300)?;
 /// let prices = pricer.prices(&[(Call, 95.0), (Put, 105.0)]);
 /// let premium = pricer.early_exercise_premium(Put, 105.0);
+///
+/// let normalized = pricer.normalized();
+/// let atm = normalized.european_price(Call, 1.0);
+/// let x = 105.0 / expiry.forward();
+/// let put = normalized.price(Put, x);
+/// let log_put = pricer.log_moneyness().price(Put, x.ln());
 /// # Ok(())
 /// # }
 /// ```
 pub struct Pricer<'a> {
     expiry: Expiry<'a>,
+    coordinate: Coordinate,
     min_tree_steps: usize,
     spot: OnceLock<SpotTree<'a>>,
 }
@@ -55,9 +72,38 @@ impl<'a> Pricer<'a> {
     pub(super) fn new(expiry: Expiry<'a>) -> Self {
         Self {
             expiry,
+            coordinate: Coordinate::Price,
             min_tree_steps: expiry.surface.default_min_tree_steps,
             spot: OnceLock::new(),
         }
+    }
+
+    fn with_coordinate(&self, coordinate: Coordinate) -> Self {
+        Self {
+            coordinate,
+            min_tree_steps: self.min_tree_steps,
+            expiry: self.expiry,
+            spot: OnceLock::new(),
+        }
+    }
+
+    /// Accept `K / F` and return normalized premiums. Linear premiums are divided
+    /// by the fitted `D * F`, with `D` constrained to one for futures-style margin.
+    /// Inverse premiums are already normalized.
+    pub fn normalized(&self) -> Self {
+        self.with_coordinate(Coordinate::Normalized)
+    }
+
+    /// Alias for [`normalized()`](Self::normalized), including its premium units.
+    pub fn moneyness(&self) -> Self {
+        self.normalized()
+    }
+
+    /// Accept `ln(K / F)` and return the same normalized premiums as
+    /// [`normalized()`](Self::normalized). The forward strike is at zero, as in
+    /// [`Distribution::log_returns`](crate::Distribution::log_returns).
+    pub fn log_moneyness(&self) -> Self {
+        self.with_coordinate(Coordinate::LogMoneyness)
     }
 
     fn spot_tree(&self) -> &SpotTree<'a> {
@@ -80,12 +126,12 @@ impl<'a> Pricer<'a> {
         Ok(self)
     }
 
-    /// Price under the fitted contract's exercise and settlement conventions.
+    /// Price under the fitted exercise style, in the active view's units.
     pub fn price(&self, kind: OptionKind, strike: f64) -> f64 {
         self.price_with_steps(kind, strike, self.min_tree_steps)
     }
 
-    /// Price (kind, strike) pairs in input order, including repeated contracts.
+    /// Price (kind, strike coordinate) pairs in input order, including repeats.
     pub fn prices(&self, contracts: &[(OptionKind, f64)]) -> Vec<f64> {
         contracts
             .iter()
@@ -93,23 +139,30 @@ impl<'a> Pricer<'a> {
             .collect()
     }
 
+    fn premium_scale(&self) -> f64 {
+        let surface = self.expiry.surface;
+        if surface.spec().is_inverse() {
+            1.0
+        } else {
+            surface.carry().a[self.expiry.index]
+        }
+    }
+
     /// Price assuming European exercise, independent of the tree size.
     pub fn european_price(&self, kind: OptionKind, strike: f64) -> f64 {
-        let x = strike / self.expiry.forward();
+        let x = self.coordinate.ratio(strike, self.expiry.forward());
         let call = self
             .expiry
             .surface
-            .normalized_call_slice_scalar(self.expiry.index, x);
+            .normalized_call_at_expiry(self.expiry.index, x);
         let normalized = match kind {
             OptionKind::Call => call,
             OptionKind::Put => call + x - 1.0,
         };
-        let scale = if self.expiry.surface.spec().is_inverse() {
-            1.0
-        } else {
-            self.expiry.surface.carry().a[self.expiry.index]
-        };
-        scale * normalized
+        match self.coordinate {
+            Coordinate::Price => self.premium_scale() * normalized,
+            _ => normalized,
+        }
     }
 
     /// The contract price less its European equivalent, including any intrinsic-value floor.
@@ -136,6 +189,14 @@ impl<'a> Pricer<'a> {
         let j = self.expiry.index;
         let t = self.expiry.maturity();
         let forward = self.expiry.forward();
+        // The tree, dividends and intrinsic-value floor all use contract units.
+        let (strike, scale) = match self.coordinate {
+            Coordinate::Price => (strike, 1.0),
+            _ => (
+                self.coordinate.ratio(strike, forward) * forward,
+                self.premium_scale(),
+            ),
+        };
         let rate = surface.carry().r[j];
         let is_call = kind == OptionKind::Call;
         let sigma = surface.iv_for_eep_scalar(j, strike);
@@ -172,7 +233,8 @@ impl<'a> Pricer<'a> {
         } else {
             strike - underlying
         };
-        (european + premium).max(intrinsic.max(0.0))
+        // Scale only the tree outputs. A zero premium must leave the spline value unchanged.
+        (european + premium / scale).max(intrinsic.max(0.0) / scale)
     }
 }
 
@@ -180,6 +242,7 @@ impl fmt::Debug for Pricer<'_> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("Pricer")
             .field("expiry", &self.expiry)
+            .field("coordinate", &self.coordinate)
             .field("min_tree_steps", &self.min_tree_steps)
             .finish_non_exhaustive()
     }
