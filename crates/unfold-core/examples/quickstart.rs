@@ -32,15 +32,16 @@ fn main() -> unfold_core::Result<()> {
         Quote::call(110.0, 0.89, 0.99),
         Quote::put(110.0, 10.79, 10.89),
     ];
-    let spec = ContractSpec::linear_spot(ExerciseStyle::European);
-    let expiry = ExpiryQuotes::new(0.25, quotes);
-    let chain = OptionChain::new(spec, 0.01, vec![expiry]);
 
-    let fit = unfold(&chain, None)?;
-    let forward = fit.surface.carry().f[0];
-    println!("Forward {forward:.2}");
-    if let Some(iv) = fit.surface.iv_slice_scalar(0, forward) {
-        println!("ATM IV {:.2}%", 100.0 * iv);
-    }
+    let spec = ContractSpec::linear_spot(ExerciseStyle::European);
+    let tick_size = 0.01;
+    let expiry = ExpiryQuotes::new(0.25, quotes);
+    let chain = OptionChain::new(spec, tick_size, vec![expiry]);
+    let out = unfold(&chain, None)?;
+
+    let f = out.surface.carry().f[0];
+    let iv = out.surface.iv_slice_scalar(0, f);
+    let density = out.surface.density_at_strike_scalar(0, f);
+    println!("forward={f:.2}, iv={iv:.4?}, density={density:.4}");
     Ok(())
 }

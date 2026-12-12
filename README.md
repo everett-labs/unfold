@@ -22,32 +22,40 @@ A single fit recovers implied volatility, interest rates, and discrete cash divi
 
 ## Quick start
 
-Group quotes by expiry. Each `ExpiryQuotes` holds a maturity in years and the contracts that expire together. This example reads an `OptionChain` from standard input. For a complete input, extract the `input` field from [a sample chain](fixtures/ext_bimodal_event.json) with `jq '.input' fixtures/ext_bimodal_event.json`.
+Group call and put quotes by expiry into an `OptionChain`, then call `unfold`.
 
 ```rust
-use unfold_core::{OptionChain, unfold};
+use unfold_core::{ContractSpec, ExerciseStyle, ExpiryQuotes, OptionChain, Quote, unfold};
 
-fn main() -> Result<(), Box<dyn std::error::Error>> {
-    let chain: OptionChain = serde_json::from_reader(std::io::stdin().lock())?;
+fn main() -> unfold_core::Result<()> {
+    let quotes = vec![
+        Quote::call(90.0, 10.55, 10.65),
+        Quote::put(90.0, 0.65, 0.75),
+        Quote::call(95.0, 6.77, 6.87),
+        Quote::put(95.0, 1.82, 1.92),
+        Quote::call(100.0, 3.90, 4.00),
+        Quote::put(100.0, 3.90, 4.00),
+        Quote::call(105.0, 1.99, 2.09),
+        Quote::put(105.0, 6.94, 7.04),
+        Quote::call(110.0, 0.89, 0.99),
+        Quote::put(110.0, 10.79, 10.89),
+    ];
+
+    let spec = ContractSpec::linear_spot(ExerciseStyle::European);
+    let tick_size = 0.01;
+    let expiry = ExpiryQuotes::new(0.25, quotes);
+    let chain = OptionChain::new(spec, tick_size, vec![expiry]);
     let out = unfold(&chain, None)?;
-    let surface = &out.surface;
-    let carry = surface.carry();
-    let f = carry.f[0];
-    println!("Carry   | forward {f:.2}, zero rate {:.2}%", 100.0 * carry.r[0]);
-    println!("        | dividend PV steps {:.2?}", carry.div_pv_steps);
 
-    let iv = surface.iv_slice_scalar(0, f)
-        .map_or_else(|| "unavailable".into(), |v| format!("{:.2}%", 100.0 * v));
-    let density = surface.density_at_strike_scalar(0, f);
-    let call = surface.european_price_slice_scalar(0, f, true);
-    println!("Surface | at the forward: call {call:.2}, IV {iv}, density {density:.4}");
-    let passed = out.audit.is_some_and(|a| a.passed);
-    println!("Audit   | passed {passed}, {:.2}% inside bid/ask", out.diagnostics.inside_pct);
+    let f = out.surface.carry().f[0];
+    let iv = out.surface.iv_slice_scalar(0, f);
+    let density = out.surface.density_at_strike_scalar(0, f);
+    println!("forward={f:.2}, iv={iv:.4?}, density={density:.4}");
     Ok(())
 }
 ```
 
-[Build a chain in Rust](crates/unfold-core/examples/quickstart.rs)
+Run it from the repository with `cargo run --example quickstart`. For a multi-expiry American equity chain with discrete dividends, see [`fixtures/syn_american_discrete_div.json`](fixtures/syn_american_discrete_div.json).
 
 ## Supported contracts
 
