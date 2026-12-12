@@ -15,6 +15,7 @@
 //! Regression checks that depend on the exact fitted spline nodes and tail parameters.
 
 use super::SplineSolution;
+use super::TailParameters;
 use super::golden::load_fixture;
 use crate::ContractSpec;
 use crate::Engine;
@@ -252,10 +253,13 @@ fn atm_total_variance_ignores_interpolation_adjustments() -> crate::Result<()> {
     let surface = Surface::new(
         SplineSolution {
             x_grid: fit.x_grid,
+            h: fit.h,
             c_nodes: calls,
             f_nodes: fit.f_nodes[..m].repeat(2),
-            left_tail_alpha: fit.left_tail_alpha,
-            right_tail_lambda: fit.right_tail_lambda,
+            tails: TailParameters {
+                alpha: fit.left_tail_alpha,
+                lambda: fit.right_tail_lambda,
+            },
         },
         fit.carry,
         fit.prior,

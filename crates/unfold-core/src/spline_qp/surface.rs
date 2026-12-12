@@ -28,6 +28,7 @@ use crate::chain::ContractSpec;
 use crate::chain::OptionKind;
 use crate::engine::ResolvedQuoteSelection;
 use crate::interpolation::Pchip;
+use crate::interpolation::smoothstep;
 use crate::prior::WingPrior;
 use crate::statistics::median;
 
@@ -42,22 +43,17 @@ impl Surface {
     ) -> Self {
         let SplineSolution {
             x_grid,
+            h,
             c_nodes,
-            mut f_nodes,
-            left_tail_alpha,
-            right_tail_lambda,
+            f_nodes,
+            tails,
         } = spline;
         let n = carry.maturities().len();
         let m = x_grid.len();
         assert!(m >= 2, "spline grid requires at least 2 knots");
+        assert_eq!(h.len(), m - 1);
         assert_eq!(c_nodes.len(), n * m);
         assert_eq!(f_nodes.len(), n * m);
-        for v in &mut f_nodes {
-            if *v < 0.0 {
-                *v = 0.0;
-            }
-        }
-        let h: Vec<_> = x_grid.windows(2).map(|pair| pair[1] - pair[0]).collect();
         let h0 = h[0];
         let h_end = h[m - 2];
 
@@ -83,8 +79,8 @@ impl Surface {
             prior,
             spec,
             quote_selection,
-            left_tail_alpha,
-            right_tail_lambda,
+            left_tail_alpha: tails.alpha,
+            right_tail_lambda: tails.lambda,
             adjusted_atm_variances: vec![0.0; n],
             atm_variance_clock: None,
             tail_delta_l: vec![0.0; n],
@@ -332,9 +328,9 @@ impl Surface {
 
     /// Tail-smoothed European implied volatility at expiry `j` and ratio `K / F`.
     ///
-    /// Smoothly blends the spline-implied volatility into the shifted Stage-1 wing prior when
-    /// normalized OTM time value falls below `6e-5`, guaranteeing a finite, smooth far-wing IV
-    /// curve at the cost of diverging from [`crate::Expiry::european_price`] in the far wings.
+    /// As normalized time value falls from 6e−5 to 1.8e−5, move from the
+    /// Black inverse to the shifted prior. Wing IV may then diverge from
+    /// the implied volatility of [`crate::Expiry::european_price`].
     #[inline]
     pub(crate) fn smoothed_iv_at_ratio(&self, j: usize, x: f64) -> f64 {
         let c = self.normalized_call_at_expiry(j, x);
@@ -350,8 +346,7 @@ impl Surface {
 
         let log_lo = 1.8e-5_f64.ln();
         let log_hi = 6.0e-5_f64.ln();
-        let u = ((time_value.max(1e-16).ln() - log_lo) / (log_hi - log_lo)).clamp(0.0, 1.0);
-        let blend = u * u * (3.0 - 2.0 * u);
+        let blend = smoothstep(time_value.max(1e-16).ln(), log_lo, log_hi);
         let spline_iv = if strict_iv.is_finite() {
             strict_iv
         } else {
@@ -360,7 +355,7 @@ impl Surface {
         blend * spline_iv + (1.0 - blend) * iv_tail
     }
 
-    /// Expiry-consistent ATM variance clock `(T[0..=j+1], W_atm[0..=j+1])` up to expiry `j`.
+    /// Calendar times and cumulative ATM variances from zero through expiry j.
     #[inline]
     pub(crate) fn atm_var_schedule(&self, j: usize) -> (&[f64], &[f64]) {
         (

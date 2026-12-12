@@ -14,6 +14,12 @@
 
 //! Linear and shape-preserving cubic interpolation on a nonuniform grid.
 
+/// Smooth transition with zero slope at both ends.
+pub(crate) fn smoothstep(value: f64, low: f64, high: f64) -> f64 {
+    let u = ((value - low) / (high - low)).clamp(0.0, 1.0);
+    u * u * (3.0 - 2.0 * u)
+}
+
 /// Linear interpolation on increasing knots, constant beyond either endpoint.
 #[inline]
 pub(crate) fn interp_clamped(x: f64, knots: &[f64], values: &[f64]) -> f64 {

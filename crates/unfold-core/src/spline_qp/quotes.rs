@@ -21,14 +21,9 @@ use super::SplineGrid;
 use crate::chain::Row;
 use crate::chain::Spread;
 use crate::engine::ResolvedQuoteSelection;
+use crate::interpolation::smoothstep;
 use crate::market::CalibrationQuotes;
 use crate::statistics::percentile_sorted;
-
-/// Smooth transition with zero slope at both ends.
-fn smoothstep(value: f64, low: f64, high: f64) -> f64 {
-    let u = ((value - low) / (high - low)).clamp(0.0, 1.0);
-    u * u * (3.0 - 2.0 * u)
-}
 
 fn parity_severity_ticks(conflicts: &[f64]) -> f64 {
     let mut ticks: Vec<_> = conflicts
@@ -136,38 +131,47 @@ pub(super) fn collect_quotes(
         let premium = market.premium(i);
         let units = market.carry.premium_scale(row.expiry);
         let normalize = |price| row.kind.normalized_call(price, units, x);
-        let bid = row.bid.map(|v| (v - premium).max(0.0));
-        let ask = row.ask.map(|v| (v - premium).max(bid.unwrap_or(0.0)));
         let tick = row.tick / units;
         let mut quote = SplineQuote {
             expiry: row.expiry,
             basis: grid.basis(x),
-            bid: bid.map(normalize),
-            ask: ask.map(normalize),
+            bid: None,
+            ask: None,
             scale: tick.max(1e-5),
             weight: 0.45,
             midpoint: None,
         };
-        // Only a two-sided spread can supply a noise scale and a midpoint target.
-        if let (Some(Spread { bid, ask }), Some(call_bid), Some(call_ask)) =
-            (row.spread(), quote.bid, quote.ask)
-        {
-            let half_spread = 0.5 * (call_ask - call_bid).max(tick);
+        if let Some(observed) = row.spread() {
+            // Measure liquidity on the observed contract, but penalize errors
+            // in European-equivalent normalized call units.
+            let european = observed.without_premium(premium);
+            let call = Spread {
+                bid: normalize(european.bid),
+                ask: normalize(european.ask),
+            };
+            quote.bid = Some(call.bid);
+            quote.ask = Some(call.ask);
+            let half_spread = 0.5 * call.width().max(tick);
             let error = errors.as_ref().map_or(0.0, |v| v[i]);
             quote.scale = half_spread
                 .max(tick)
                 .hypot(cfg.parity_conflict_inflate * error);
-            quote.weight = spread_weight(row, bid, ask, x, cfg.itm_taper, spec.is_inverse());
-            if row.kind.is_otm(x) && reliable_midpoint(bid, ask, row.tick) {
-                quote.midpoint = Some(0.5 * (call_bid + call_ask));
+            quote.weight = spread_weight(row, observed, x, cfg.itm_taper, spec.is_inverse());
+            if row.kind.is_otm(x) && reliable_midpoint(observed, row.tick) {
+                quote.midpoint = Some(call.midpoint());
             }
+        } else {
+            let adjusted = |price: f64| normalize((price - premium).max(0.0));
+            quote.bid = row.bid.map(adjusted);
+            quote.ask = row.ask.map(adjusted);
         }
         quotes.push(quote);
     }
     quotes
 }
 
-fn spread_weight(row: &Row, bid: f64, ask: f64, x: f64, itm_taper: f64, inverse: bool) -> f64 {
+fn spread_weight(row: &Row, observed: Spread, x: f64, itm_taper: f64, inverse: bool) -> f64 {
+    let Spread { bid, ask } = observed;
     let itm = row.kind.is_itm_beyond(x, 0.02);
     let mut weight = 1.0;
     if itm {
@@ -185,7 +189,7 @@ fn spread_weight(row: &Row, bid: f64, ask: f64, x: f64, itm_taper: f64, inverse:
     weight
 }
 
-fn reliable_midpoint(bid: f64, ask: f64, tick: f64) -> bool {
+fn reliable_midpoint(Spread { bid, ask }: Spread, tick: f64) -> bool {
     (bid >= tick - 1e-12 && ask - bid <= 2.5 * tick)
         || (bid >= 2.0 * tick - 1e-12 && ask <= 4.0 * bid + 4.0 * tick)
 }

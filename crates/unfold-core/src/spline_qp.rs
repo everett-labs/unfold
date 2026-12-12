@@ -13,6 +13,11 @@
 // limitations under the License.
 
 //! Joint fit of cubic call price splines with analytic tails.
+//!
+//! Follow `solve_spline_qp` from the common x = K/F grid to quote targets,
+//! quadratic loss and linear constraints. The unknowns at each knot are the
+//! normalized call c and its density f = c″. Both the solver and the audit
+//! check the extrema of adjacent expiry differences between knots.
 
 mod constraints;
 mod grid;
@@ -183,10 +188,10 @@ impl SplineConfig {
 /// Normalized spline nodes and boundary conditions returned by the QP.
 pub(crate) struct SplineSolution {
     x_grid: Vec<f64>,
+    h: Vec<f64>,
     c_nodes: Vec<f64>,
     f_nodes: Vec<f64>,
-    left_tail_alpha: f64,
-    right_tail_lambda: f64,
+    tails: TailParameters,
 }
 
 /// Fitted option prices and risk-neutral distributions across maturities.
@@ -334,6 +339,22 @@ impl SplineGrid<'_> {
         2 * self.n_expiries * self.x.len()
     }
 
+    /// Each expiry occupies one block of calls followed by densities. Ignore
+    /// the trailing quote slacks and clip small negative density residuals
+    /// before checking the calendar or integrating probability.
+    fn unpack_nodes(self, solution: &[f64], calls: &mut [f64], densities: &mut [f64]) {
+        let m = self.x.len();
+        let blocks = solution[..self.first_slack()].chunks_exact(2 * m);
+        let rows = calls.chunks_exact_mut(m).zip(densities.chunks_exact_mut(m));
+        for (block, (call_row, density_row)) in blocks.zip(rows) {
+            let (c, f) = block.split_at(m);
+            call_row.copy_from_slice(c);
+            for (density, &value) in density_row.iter_mut().zip(f) {
+                *density = value.max(0.0);
+            }
+        }
+    }
+
     fn contains(self, x: f64) -> bool {
         x >= self.x[0] && x <= self.x[self.x.len() - 1]
     }
@@ -411,12 +432,7 @@ pub(crate) fn solve_spline_qp(
     let mut refinements = 0;
     let final_status = loop {
         let (solution, status) = constraints.solve(&p, &q, cfg.solver_tol)?;
-        for j in 0..n {
-            for i in 0..m {
-                c_nodes[j * m + i] = solution[grid.call(j, i)];
-                f_nodes[j * m + i] = solution[grid.density(j, i)].max(0.0);
-            }
-        }
+        grid.unpack_nodes(&solution, &mut c_nodes, &mut f_nodes);
 
         if refinements == cfg.max_cal_refinements {
             break status;
@@ -433,10 +449,10 @@ pub(crate) fn solve_spline_qp(
 
     let spline = SplineSolution {
         x_grid,
+        h,
         c_nodes,
         f_nodes,
-        left_tail_alpha: tails.alpha,
-        right_tail_lambda: tails.lambda,
+        tails,
     };
     Ok((spline, final_status))
 }
