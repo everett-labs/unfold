@@ -14,17 +14,13 @@
 
 //! Joint fit of cubic call price splines with analytic tails.
 
+mod constraints;
+
 use std::alloc::Layout;
-use std::collections::BTreeMap;
-use std::collections::BTreeSet;
 use std::collections::HashMap;
 use std::sync::OnceLock;
 
-use clarabel::solver::DefaultSettingsBuilder;
-use clarabel::solver::DefaultSolver;
-use clarabel::solver::IPSolver;
-use clarabel::solver::SupportedConeT;
-use exn::ResultExt;
+use constraints::Constraints;
 use exn::bail;
 
 use crate::black::implied_vol_from_normalized_call;
@@ -833,7 +829,129 @@ pub(crate) fn find_subinterval_calendar_violations(
     cuts
 }
 
-/// Solve the joint multi-maturity Sparse C2 Cubic Spline Convex QP via Clarabel.
+/// QP columns for each expiry are [c at every knot, f at every knot], where f = c''.
+/// Quote slacks follow the last expiry. The prior and output use separate row-major arrays.
+#[derive(Clone, Copy)]
+struct SplineGrid<'a> {
+    x: &'a [f64],
+    h: &'a [f64],
+    n_expiries: usize,
+}
+
+#[derive(Clone, Copy)]
+struct CallBasis {
+    left: usize,
+    weights: [f64; 4],
+}
+
+impl SplineGrid<'_> {
+    fn call(self, expiry: usize, knot: usize) -> usize {
+        2 * expiry * self.x.len() + knot
+    }
+
+    fn density(self, expiry: usize, knot: usize) -> usize {
+        self.call(expiry, knot) + self.x.len()
+    }
+
+    fn contains(self, x: f64) -> bool {
+        x >= self.x[0] && x <= self.x[self.x.len() - 1]
+    }
+
+    /// Cubic interpolation at x = K/F. The right endpoint belongs to the last interval.
+    fn basis(self, x: f64) -> CallBasis {
+        let left = self
+            .x
+            .partition_point(|&knot| knot <= x)
+            .saturating_sub(1)
+            .min(self.x.len() - 2);
+        let h = self.h[left];
+        let t = (x - self.x[left]) / h;
+        let u = 1.0 - t;
+        let scale = h * h / 6.0;
+        CallBasis {
+            left,
+            weights: [u, t, scale * (u * u * u - u), scale * (t * t * t - t)],
+        }
+    }
+
+    fn call_terms(self, expiry: usize, basis: CallBasis) -> [(usize, f64); 4] {
+        let i = basis.left;
+        let [c0, c1, f0, f1] = basis.weights;
+        [
+            (self.call(expiry, i), c0),
+            (self.call(expiry, i + 1), c1),
+            (self.density(expiry, i), f0),
+            (self.density(expiry, i + 1), f1),
+        ]
+    }
+}
+
+#[derive(Clone, Copy)]
+struct TailParameters {
+    alpha: f64,
+    lambda: f64,
+}
+
+impl TailParameters {
+    /// Match the longest-maturity prior's endpoint slopes to p(x) ∝ x^α and c(x) ∝ exp(-λx).
+    fn from_prior(cfg: &SplineConfig, grid: SplineGrid<'_>, calls: &[f64]) -> Self {
+        let x0 = grid.x[0];
+        let last = calls.len() - 1;
+        let alpha = cfg.left_tail_alpha.unwrap_or_else(|| {
+            let put = (calls[0] - (1.0 - x0)).max(1e-12);
+            let call_slope = (calls[1] - calls[0]) / grid.h[0];
+            let put_slope = (1.0 + call_slope).max(1e-12);
+            (x0 * put_slope / put).clamp(2.0, 35.0)
+        });
+        let lambda = cfg.right_tail_lambda.unwrap_or_else(|| {
+            let call = calls[last].max(1e-12);
+            let slope = (calls[last] - calls[last - 1]) / grid.h[last - 1];
+            (-slope / call).clamp(2.0, 35.0)
+        });
+        Self { alpha, lambda }
+    }
+}
+
+/// Bid and ask are European-equivalent prices in normalized call units.
+struct SplineQuote {
+    expiry: usize,
+    basis: CallBasis,
+    bid: Option<f64>,
+    ask: Option<f64>,
+    scale: f64,
+    weight: f64,
+    midpoint: Option<f64>,
+}
+
+struct QuoteBound<'a> {
+    quote: &'a SplineQuote,
+    sign: f64,
+    price: f64,
+}
+
+/// One nonnegative slack per quoted side, ordered asks then bids in both P and A.
+fn quote_slacks(
+    first: usize,
+    quotes: &[SplineQuote],
+) -> impl Iterator<Item = (usize, QuoteBound<'_>)> {
+    let asks = quotes.iter().filter_map(|quote| {
+        Some(QuoteBound {
+            quote,
+            sign: 1.0,
+            price: quote.ask?,
+        })
+    });
+    let bids = quotes.iter().filter_map(|quote| {
+        Some(QuoteBound {
+            quote,
+            sign: -1.0,
+            price: quote.bid?,
+        })
+    });
+    (first..).zip(asks.chain(bids))
+}
+
+/// Fit all expiries jointly on a common grid of normalized strikes x = K/F.
 pub(crate) fn solve_spline_qp(
     chain: &PreparedChain,
     carry: &CarryCurve,
@@ -894,6 +1012,11 @@ pub(crate) fn solve_spline_qp(
     let x_grid = build_common_x_grid(chain, carry, prior, cfg.n_grid)?;
     let m = x_grid.len();
     let h: Vec<f64> = (0..(m - 1)).map(|i| x_grid[i + 1] - x_grid[i]).collect();
+    let grid = SplineGrid {
+        x: &x_grid,
+        h: &h,
+        n_expiries: n,
+    };
     let k_grid: Vec<f64> = x_grid.iter().map(|&x| x.ln()).collect();
     let dk: Vec<f64> = (0..(m - 1)).map(|i| k_grid[i + 1] - k_grid[i]).collect();
 
@@ -954,30 +1077,13 @@ pub(crate) fn solve_spline_qp(
         }
     }
 
-    // Collect quote rows for QP
-    struct QItem {
-        j: usize,
-        seg: usize,
-        w0: f64,
-        w1: f64,
-        w2: f64,
-        w3: f64,
-        has_bid: bool,
-        b_call: f64,
-        has_ask: bool,
-        a_call: f64,
-        scale: f64,
-        wt: f64,
-        mid_ok: bool,
-    }
-
-    let mut q_items: Vec<QItem> = Vec::with_capacity(chain.rows.len());
+    let mut quotes = Vec::with_capacity(chain.rows.len());
     for (i, row) in chain.rows.iter().enumerate() {
         let j = row.expiry;
         let fj = carry.f[j];
         let aj = if is_inverse { 1.0 } else { carry.a[j] };
         let x = row.k / fj;
-        if x < x_grid[0] || x > x_grid[m - 1] {
+        if !grid.contains(x) {
             continue;
         }
         if otm_outliers.contains(&i) {
@@ -999,15 +1105,6 @@ pub(crate) fn solve_spline_qp(
         let bid_e = row.bid.map_or(0.0, |v| (v - eep).max(0.0));
         let ask_e = row.ask.map_or(0.0, |v| (v - eep).max(bid_e));
 
-        let seg = x_grid
-            .partition_point(|&v| v <= x)
-            .saturating_sub(1)
-            .min(m - 2);
-        let hs = h[seg];
-        let t = (x - x_grid[seg]) / hs;
-        let omt = 1.0 - t;
-        let hh6 = hs * hs / 6.0;
-
         let (b_call, a_call) = if row.is_call {
             (bid_e / aj, ask_e / aj)
         } else {
@@ -1016,7 +1113,7 @@ pub(crate) fn solve_spline_qp(
         };
 
         let tick_norm = row.tick / aj;
-        let (q_scale, wt) = if let Some((bid, ask)) = row.bid_ask() {
+        let (scale, weight) = if let Some((bid, ask)) = row.bid_ask() {
             let base_scale = (0.5 * (a_call - b_call).max(tick_norm)).max(tick_norm);
             let par_err = parity_conflict_norm
                 .get(&(j, row.k.to_bits()))
@@ -1054,75 +1151,48 @@ pub(crate) fn solve_spline_qp(
                     || (bid >= 2.0 * row.tick - 1e-12 && ask <= 4.0 * bid + 4.0 * row.tick)
             });
 
-        q_items.push(QItem {
-            j,
-            seg,
-            w0: omt,
-            w1: t,
-            w2: hh6 * (omt * omt * omt - omt),
-            w3: hh6 * (t * t * t - t),
-            has_bid: row.bid.is_some(),
-            b_call,
-            has_ask: row.ask.is_some(),
-            a_call,
-            scale: q_scale,
-            wt,
-            mid_ok,
+        quotes.push(SplineQuote {
+            expiry: j,
+            basis: grid.basis(x),
+            bid: row.bid.map(|_| b_call),
+            ask: row.ask.map(|_| a_call),
+            scale,
+            weight,
+            midpoint: mid_ok.then_some(0.5 * (b_call + a_call)),
         });
     }
 
-    let n_spline = 2 * n * m;
-    let ask_idx: Vec<usize> = q_items
-        .iter()
-        .enumerate()
-        .filter_map(|(i, q)| q.has_ask.then_some(i))
-        .collect();
-    let bid_idx: Vec<usize> = q_items
-        .iter()
-        .enumerate()
-        .filter_map(|(i, q)| q.has_bid.then_some(i))
-        .collect();
-    let n_ask = ask_idx.len();
-    let n_bid = bid_idx.len();
-    let n_var = n_spline + n_ask + n_bid;
-
-    let ic = |j: usize, k: usize| 2 * j * m + k;
-    let if_ = |j: usize, k: usize| 2 * j * m + m + k;
+    let first_slack = 2 * n * m;
+    let n_slacks = quote_slacks(first_slack, &quotes).count();
+    let n_var = first_slack + n_slacks;
 
     // --- OBJECTIVE P (upper tri), q ---
-    let mut p_coo = CooBuilder::with_capacity(n_var, n_var, 20 * n * m + 12 * q_items.len());
+    let mut p_coo = CooBuilder::with_capacity(n_var, n_var, 20 * n * m + 12 * quotes.len());
     let mut q_vec = vec![0.0_f64; n_var];
 
     // (A) Quote slacks
-    for (ai, &qi) in ask_idx.iter().enumerate() {
-        let col = n_spline + ai;
-        let it = &q_items[qi];
-        p_coo.push(col, col, eff_quote_l2 * it.wt / (it.scale * it.scale));
-        q_vec[col] += eff_quote_l1 * it.wt / it.scale;
-    }
-    for (bi, &qi) in bid_idx.iter().enumerate() {
-        let col = n_spline + n_ask + bi;
-        let it = &q_items[qi];
-        p_coo.push(col, col, eff_quote_l2 * it.wt / (it.scale * it.scale));
-        q_vec[col] += eff_quote_l1 * it.wt / it.scale;
+    for (col, bound) in quote_slacks(first_slack, &quotes) {
+        let quote = bound.quote;
+        p_coo.push(
+            col,
+            col,
+            eff_quote_l2 * quote.weight / (quote.scale * quote.scale),
+        );
+        q_vec[col] += eff_quote_l1 * quote.weight / quote.scale;
     }
 
     // (A2) Gentle spread-normalized OTM mid-quote centering
     if eff_quote_mid_l2 > 0.0 {
-        for it in &q_items {
-            if !it.mid_ok {
+        for quote in &quotes {
+            let Some(midpoint) = quote.midpoint else {
                 continue;
-            }
-            let s_mid = (0.5 * eff_quote_mid_l2 * it.wt).sqrt() / it.scale;
-            let c_mid_tgt = 0.5 * (it.b_call + it.a_call);
-            let terms = [
-                (ic(it.j, it.seg), s_mid * it.w0),
-                (ic(it.j, it.seg + 1), s_mid * it.w1),
-                (if_(it.j, it.seg), s_mid * it.w2),
-                (if_(it.j, it.seg + 1), s_mid * it.w3),
-            ];
+            };
+            let scale = (0.5 * eff_quote_mid_l2 * quote.weight).sqrt() / quote.scale;
+            let terms = grid
+                .call_terms(quote.expiry, quote.basis)
+                .map(|(col, w)| (col, scale * w));
             p_coo.add_quad(&terms, 1.0);
-            let rhs_scale = -2.0 * s_mid * c_mid_tgt;
+            let rhs_scale = -2.0 * scale * midpoint;
             for &(col, coef) in &terms {
                 q_vec[col] += coef * rhs_scale;
             }
@@ -1136,7 +1206,7 @@ pub(crate) fn solve_spline_qp(
             let idx = j * m + i;
             let inv_v = 1.0 / vega_eff[idx];
             let wp = cfg.prior_weight * grid_norm * inv_v * inv_v;
-            let col = ic(j, i);
+            let col = grid.call(j, i);
             p_coo.push(col, col, 2.0 * wp);
             q_vec[col] += -2.0 * wp * c_prior[idx];
             if let Some(cp) = &c_prev {
@@ -1157,10 +1227,10 @@ pub(crate) fn solve_spline_qp(
                 let a0 = -s1 / vega_eff[j * m + i];
                 let a1 = s1 / vega_eff[j * m + i + 1];
                 let rhs = -(a0 * c_prior[j * m + i] + a1 * c_prior[j * m + i + 1]);
-                let terms = [(ic(j, i), a0), (ic(j, i + 1), a1)];
+                let terms = [(grid.call(j, i), a0), (grid.call(j, i + 1), a1)];
                 p_coo.add_quad(&terms, 1.0);
-                q_vec[ic(j, i)] += 2.0 * a0 * rhs;
-                q_vec[ic(j, i + 1)] += 2.0 * a1 * rhs;
+                q_vec[grid.call(j, i)] += 2.0 * a0 * rhs;
+                q_vec[grid.call(j, i + 1)] += 2.0 * a1 * rhs;
             }
         }
         for j in 0..n {
@@ -1175,7 +1245,11 @@ pub(crate) fn solve_spline_qp(
                 let rhs = -(c0 * c_prior[j * m + i]
                     + c1 * c_prior[j * m + i + 1]
                     + c2 * c_prior[j * m + i + 2]);
-                let terms = [(ic(j, i), c0), (ic(j, i + 1), c1), (ic(j, i + 2), c2)];
+                let terms = [
+                    (grid.call(j, i), c0),
+                    (grid.call(j, i + 1), c1),
+                    (grid.call(j, i + 2), c2),
+                ];
                 p_coo.add_quad(&terms, 1.0);
                 for &(col, coef) in &terms {
                     q_vec[col] += 2.0 * coef * rhs;
@@ -1193,10 +1267,10 @@ pub(crate) fn solve_spline_qp(
                 let a0 = -s_cal / vega_eff[j * m + i];
                 let a1 = s_cal / vega_eff[(j + 1) * m + i];
                 let rhs = -(a0 * c_prior[j * m + i] + a1 * c_prior[(j + 1) * m + i]);
-                let terms = [(ic(j, i), a0), (ic(j + 1, i), a1)];
+                let terms = [(grid.call(j, i), a0), (grid.call(j + 1, i), a1)];
                 p_coo.add_quad(&terms, 1.0);
-                q_vec[ic(j, i)] += 2.0 * a0 * rhs;
-                q_vec[ic(j + 1, i)] += 2.0 * a1 * rhs;
+                q_vec[grid.call(j, i)] += 2.0 * a0 * rhs;
+                q_vec[grid.call(j + 1, i)] += 2.0 * a1 * rhs;
             }
         }
     }
@@ -1209,10 +1283,10 @@ pub(crate) fn solve_spline_qp(
                 let sf = (eff_density_smooth * th32 / h[i]).sqrt();
                 let df_pr = f_prior[j * m + i + 1] - f_prior[j * m + i];
                 let rhs = -sf * df_pr;
-                let terms = [(if_(j, i), -sf), (if_(j, i + 1), sf)];
+                let terms = [(grid.density(j, i), -sf), (grid.density(j, i + 1), sf)];
                 p_coo.add_quad(&terms, 1.0);
-                q_vec[if_(j, i)] += 2.0 * (-sf) * rhs;
-                q_vec[if_(j, i + 1)] += 2.0 * sf * rhs;
+                q_vec[grid.density(j, i)] += 2.0 * (-sf) * rhs;
+                q_vec[grid.density(j, i + 1)] += 2.0 * sf * rhs;
             }
         }
     }
@@ -1232,7 +1306,11 @@ pub(crate) fn solve_spline_qp(
                 let rhs = -(c0 * f_prior[j * m + i]
                     + c1 * f_prior[j * m + i + 1]
                     + c2 * f_prior[j * m + i + 2]);
-                let terms = [(if_(j, i), c0), (if_(j, i + 1), c1), (if_(j, i + 2), c2)];
+                let terms = [
+                    (grid.density(j, i), c0),
+                    (grid.density(j, i + 1), c1),
+                    (grid.density(j, i + 2), c2),
+                ];
                 p_coo.add_quad(&terms, 1.0);
                 for &(col, coef) in &terms {
                     q_vec[col] += 2.0 * coef * rhs;
@@ -1253,7 +1331,7 @@ pub(crate) fn solve_spline_qp(
                 0.5 * (h[i - 1] + h[i])
             };
             let wf = 4.0 * th32 * hm;
-            let col = if_(j, i);
+            let col = grid.density(j, i);
             p_coo.push(col, col, 2.0 * wf);
             q_vec[col] += -2.0 * wf * f_prior[j * m + i];
         }
@@ -1261,346 +1339,75 @@ pub(crate) fn solve_spline_qp(
 
     for j in 0..n {
         for i in 0..m {
-            p_coo.push(if_(j, i), if_(j, i), 2e-8);
+            p_coo.push(grid.density(j, i), grid.density(j, i), 2e-8);
         }
     }
 
-    // (F) Soft C2 continuity at left/right Robin boundaries (suppresses endpoint IV hooks)
-    let x0_b = x_grid[0];
-    let h0_b = h[0];
-    let h_end_b = h[m - 2];
-    let last_row_b = (n - 1) * m;
-    let a_l_est = cfg.left_tail_alpha.unwrap_or_else(|| {
-        let p0_pr = (c_prior[last_row_b] - (1.0 - x0_b)).max(1e-12);
-        let s0_pr = (c_prior[last_row_b + 1] - c_prior[last_row_b]) / h0_b;
-        let dp0_pr = (1.0 + s0_pr).max(1e-12);
-        (x0_b * dp0_pr / p0_pr).clamp(2.0, 35.0)
-    });
-    let lam_r_est = cfg.right_tail_lambda.unwrap_or_else(|| {
-        let c_end_pr = c_prior[last_row_b + m - 1].max(1e-12);
-        let s_end_pr = (c_prior[last_row_b + m - 1] - c_prior[last_row_b + m - 2]) / h_end_b;
-        (-s_end_pr / c_end_pr).clamp(2.0, 35.0)
-    });
-    let kl_coef = a_l_est * (a_l_est - 1.0) / (x0_b * x0_b);
-    let kr_coef = lam_r_est * lam_r_est;
+    // (F) Penalize density jumps where the spline meets the analytic tails.
+    let tails = TailParameters::from_prior(cfg, grid, &c_prior[(n - 1) * m..]);
+    let x0 = x_grid[0];
+    let kl_coef = tails.alpha * (tails.alpha - 1.0) / (x0 * x0);
+    let kr_coef = tails.lambda * tails.lambda;
     for j in 0..n {
         let th32 = prior.reference_total_variances[j].max(1e-8).powf(1.5);
         let w_end = (60.0 * th32).sqrt();
         // Left: f_0 - kl_coef * (c_0 - (1 - x0)) = 0
-        let rhs_l = w_end * kl_coef * (1.0 - x0_b);
-        let terms_l = [(if_(j, 0), w_end), (ic(j, 0), -w_end * kl_coef)];
+        let rhs_l = w_end * kl_coef * (1.0 - x0);
+        let terms_l = [
+            (grid.density(j, 0), w_end),
+            (grid.call(j, 0), -w_end * kl_coef),
+        ];
         p_coo.add_quad(&terms_l, 1.0);
-        q_vec[if_(j, 0)] += 2.0 * w_end * rhs_l;
-        q_vec[ic(j, 0)] += 2.0 * (-w_end * kl_coef) * rhs_l;
+        q_vec[grid.density(j, 0)] += 2.0 * w_end * rhs_l;
+        q_vec[grid.call(j, 0)] += 2.0 * (-w_end * kl_coef) * rhs_l;
         // Right: f_{m-1} - kr_coef * c_{m-1} = 0
-        let terms_r = [(if_(j, m - 1), w_end), (ic(j, m - 1), -w_end * kr_coef)];
+        let terms_r = [
+            (grid.density(j, m - 1), w_end),
+            (grid.call(j, m - 1), -w_end * kr_coef),
+        ];
         p_coo.add_quad(&terms_r, 1.0);
     }
 
     let p_csc = p_coo.into_csc();
 
-    // --- EQUALITY CONSTRAINTS ---
-    let mut eq_triplets: Vec<(usize, usize, f64)> = Vec::with_capacity(6 * n * m + 8 * n);
-    let mut eq_b: Vec<f64> = Vec::with_capacity(n * m);
-    let mut n_eq = 0usize;
-
-    // 1. C2 cubic spline continuity
-    for j in 0..n {
-        for i in 0..(m - 2) {
-            let h0_i = h[i];
-            let h1_i = h[i + 1];
-            let sc = (h0_i * h1_i).sqrt();
-            eq_triplets.push((n_eq, ic(j, i), sc / h0_i));
-            eq_triplets.push((n_eq, ic(j, i + 1), -sc * (1.0 / h0_i + 1.0 / h1_i)));
-            eq_triplets.push((n_eq, ic(j, i + 2), sc / h1_i));
-            eq_triplets.push((n_eq, if_(j, i), -sc * h0_i / 6.0));
-            eq_triplets.push((n_eq, if_(j, i + 1), -sc * (h0_i + h1_i) / 3.0));
-            eq_triplets.push((n_eq, if_(j, i + 2), -sc * h1_i / 6.0));
-            eq_b.push(0.0);
-            n_eq += 1;
-        }
+    let mut constraints = Constraints::new(grid, tails, n_slacks);
+    if let Some(premiums) = premiums.filter(|_| spec.is_american() && !spec.is_futures() && n > 1) {
+        constraints.american_calendars(grid, chain, carry, premiums);
     }
+    constraints.quote_spreads(grid, &quotes, first_slack);
 
-    // Auto-calibrate Robin tail exponents from longest-maturity prior
-    let x0 = x_grid[0];
-    let x_end = x_grid[m - 1];
-    let h0 = h[0];
-    let h_end = h[m - 2];
-    let last_row = (n - 1) * m;
-
-    let a_l = cfg.left_tail_alpha.unwrap_or_else(|| {
-        let p0_pr = (c_prior[last_row] - (1.0 - x0)).max(1e-12);
-        let s0_pr = (c_prior[last_row + 1] - c_prior[last_row]) / h0;
-        let dp0_pr = (1.0 + s0_pr).max(1e-12);
-        (x0 * dp0_pr / p0_pr).clamp(2.0, 35.0)
-    });
-
-    let lam_r = cfg.right_tail_lambda.unwrap_or_else(|| {
-        let c_end_pr = c_prior[last_row + m - 1].max(1e-12);
-        let s_end_pr = (c_prior[last_row + m - 1] - c_prior[last_row + m - 2]) / h_end;
-        (-s_end_pr / c_end_pr).clamp(2.0, 35.0)
-    });
-
-    // 2. Left & Right Robin boundary equalities
-    for j in 0..n {
-        eq_triplets.push((n_eq, ic(j, 0), a_l + x0 / h0));
-        eq_triplets.push((n_eq, ic(j, 1), -x0 / h0));
-        eq_triplets.push((n_eq, if_(j, 0), x0 * h0 / 3.0));
-        eq_triplets.push((n_eq, if_(j, 1), x0 * h0 / 6.0));
-        eq_b.push(a_l * (1.0 - x0) + x0);
-        n_eq += 1;
-    }
-    for j in 0..n {
-        eq_triplets.push((n_eq, ic(j, m - 2), -1.0 / h_end));
-        eq_triplets.push((n_eq, ic(j, m - 1), 1.0 / h_end + lam_r));
-        eq_triplets.push((n_eq, if_(j, m - 2), h_end / 6.0));
-        eq_triplets.push((n_eq, if_(j, m - 1), h_end / 3.0));
-        eq_b.push(0.0);
-        n_eq += 1;
-    }
-
-    // --- BASE INEQUALITY CONSTRAINTS (A_in x <= b_in) ---
-    let mut in_triplets: Vec<(usize, usize, f64)> =
-        Vec::with_capacity(4 * n * m + 6 * (n_ask + n_bid));
-    let mut in_b: Vec<f64> = Vec::with_capacity(2 * n * m + 2 * (n_ask + n_bid));
-    let mut n_in_base = 0usize;
-
-    // (1) Butterfly: -f_{j,k} <= 0
-    for j in 0..n {
-        for i in 0..m {
-            in_triplets.push((n_in_base, if_(j, i), -1.0));
-            in_b.push(0.0);
-            n_in_base += 1;
-        }
-    }
-
-    // (2) Robin endpoint bounds
-    for j in 0..n {
-        in_triplets.push((n_in_base, ic(j, 0), -1.0));
-        in_b.push(x0 - 1.0);
-        n_in_base += 1;
-    }
-    for j in 0..n {
-        in_triplets.push((n_in_base, ic(j, 0), 1.0));
-        in_b.push((1.0 - x0) + x0 / a_l);
-        n_in_base += 1;
-    }
-    for j in 0..n {
-        in_triplets.push((n_in_base, ic(j, m - 1), -1.0));
-        in_b.push(0.0);
-        n_in_base += 1;
-    }
-
-    // (3) Nodal calendar: c_{j,k} - c_{j+1,k} <= 0
-    for j in 0..n.saturating_sub(1) {
-        for i in 0..m {
-            in_triplets.push((n_in_base, ic(j, i), 1.0));
-            in_triplets.push((n_in_base, ic(j + 1, i), -1.0));
-            in_b.push(0.0);
-            n_in_base += 1;
-        }
-    }
-
-    // (3b) Exact linear American fixed-K calendar constraints across all common listed strikes
-    if let Some(eep) = premiums.filter(|_| spec.is_american() && !spec.is_futures() && n > 1) {
-        let mut by_exp_kt: BTreeMap<(usize, u64, bool), usize> = BTreeMap::new();
-        let mut keys_by_exp: Vec<BTreeSet<(u64, bool)>> = vec![BTreeSet::new(); n];
-        for (i, row) in chain.rows.iter().enumerate() {
-            let j = row.expiry;
-            let kb = row.k.to_bits();
-            by_exp_kt.insert((j, kb, row.is_call), i);
-            keys_by_exp[j].insert((kb, row.is_call));
-        }
-        for j in 0..(n - 1) {
-            let aj = carry.a[j];
-            let aj1 = carry.a[j + 1];
-            let fj = carry.f[j];
-            let fj1 = carry.f[j + 1];
-            let inv_a = 1.0 / aj;
-            for &(kb, is_c) in keys_by_exp[j].intersection(&keys_by_exp[j + 1]) {
-                let k_val = f64::from_bits(kb);
-                let xj = k_val / fj;
-                let xj1 = k_val / fj1;
-                if !(xj >= x0 && xj <= x_end && xj1 >= x0 && xj1 <= x_end) {
-                    continue;
-                }
-                // Deep-ITM American puts are exercised near-immediately (dEEP/dP_eu ≈ -1),
-                // so freezing EEP from the previous iteration creates a spurious one-way upward
-                // ratchet on the paired OTM call C_{j+1}(K). Mirror the q_items ITM exclusion.
-                if !is_c && xj1 > 1.03 {
-                    continue;
-                }
-                let ej = eep[by_exp_kt[&(j, kb, is_c)]];
-                let ej1 = eep[by_exp_kt[&(j + 1, kb, is_c)]];
-
-                let s0_i = x_grid
-                    .partition_point(|&v| v <= xj)
-                    .saturating_sub(1)
-                    .min(m - 2);
-                let hs0 = h[s0_i];
-                let t0 = (xj - x_grid[s0_i]) / hs0;
-                let omt0 = 1.0 - t0;
-                let u2 = (hs0 * hs0 / 6.0) * (omt0 * omt0 * omt0 - omt0);
-                let u3 = (hs0 * hs0 / 6.0) * (t0 * t0 * t0 - t0);
-
-                let s1_i = x_grid
-                    .partition_point(|&v| v <= xj1)
-                    .saturating_sub(1)
-                    .min(m - 2);
-                let hs1 = h[s1_i];
-                let t1 = (xj1 - x_grid[s1_i]) / hs1;
-                let omt1 = 1.0 - t1;
-                let v2 = (hs1 * hs1 / 6.0) * (omt1 * omt1 * omt1 - omt1);
-                let v3 = (hs1 * hs1 / 6.0) * (t1 * t1 * t1 - t1);
-
-                let rhs = (ej1 - ej)
-                    + if is_c {
-                        0.0
-                    } else {
-                        aj1 * (xj1 - 1.0) - aj * (xj - 1.0)
-                    };
-                let ratio = aj1 * inv_a;
-                in_triplets.push((n_in_base, ic(j, s0_i), omt0));
-                in_triplets.push((n_in_base, ic(j, s0_i + 1), t0));
-                in_triplets.push((n_in_base, if_(j, s0_i), u2));
-                in_triplets.push((n_in_base, if_(j, s0_i + 1), u3));
-                in_triplets.push((n_in_base, ic(j + 1, s1_i), -ratio * omt1));
-                in_triplets.push((n_in_base, ic(j + 1, s1_i + 1), -ratio * t1));
-                in_triplets.push((n_in_base, if_(j + 1, s1_i), -ratio * v2));
-                in_triplets.push((n_in_base, if_(j + 1, s1_i + 1), -ratio * v3));
-                in_b.push(rhs * inv_a);
-                n_in_base += 1;
-            }
-        }
-    }
-
-    // (4) Quote ask & bid constraints + slack >= 0
-    for (ai, &qi) in ask_idx.iter().enumerate() {
-        let it = &q_items[qi];
-        let col_p = n_spline + ai;
-        in_triplets.push((n_in_base, ic(it.j, it.seg), it.w0));
-        in_triplets.push((n_in_base, ic(it.j, it.seg + 1), it.w1));
-        in_triplets.push((n_in_base, if_(it.j, it.seg), it.w2));
-        in_triplets.push((n_in_base, if_(it.j, it.seg + 1), it.w3));
-        in_triplets.push((n_in_base, col_p, -1.0));
-        in_b.push(it.a_call);
-        n_in_base += 1;
-
-        in_triplets.push((n_in_base, col_p, -1.0));
-        in_b.push(0.0);
-        n_in_base += 1;
-    }
-
-    for (bi, &qi) in bid_idx.iter().enumerate() {
-        let it = &q_items[qi];
-        let col_n = n_spline + n_ask + bi;
-        in_triplets.push((n_in_base, ic(it.j, it.seg), -it.w0));
-        in_triplets.push((n_in_base, ic(it.j, it.seg + 1), -it.w1));
-        in_triplets.push((n_in_base, if_(it.j, it.seg), -it.w2));
-        in_triplets.push((n_in_base, if_(it.j, it.seg + 1), -it.w3));
-        in_triplets.push((n_in_base, col_n, -1.0));
-        in_b.push(-it.b_call);
-        n_in_base += 1;
-
-        in_triplets.push((n_in_base, col_n, -1.0));
-        in_b.push(0.0);
-        n_in_base += 1;
-    }
-
-    // Analytic sub-interval calendar cutting loop
-    let mut extra_cuts: Vec<(usize, f64)> = Vec::new();
+    // Refine only the calendar inequalities. The objective and all earlier rows stay fixed.
     let mut c_nodes = vec![0.0_f64; n * m];
     let mut f_nodes = vec![0.0_f64; n * m];
-    let mut ref_it = 0;
+    let mut refinements = 0;
     let final_status = loop {
-        let n_in = n_in_base + extra_cuts.len();
-        let n_rows_tot = n_eq + n_in;
-
-        let mut a_coo = CooBuilder::with_capacity(
-            n_rows_tot,
-            n_var,
-            eq_triplets.len() + in_triplets.len() + 8 * extra_cuts.len(),
-        );
-        for &(r, c, v) in &eq_triplets {
-            a_coo.push(r, c, v);
-        }
-        for &(r, c, v) in &in_triplets {
-            a_coo.push(r + n_eq, c, v);
-        }
-        let mut b_vec = Vec::with_capacity(n_rows_tot);
-        b_vec.extend_from_slice(&eq_b);
-        b_vec.extend_from_slice(&in_b);
-
-        for (ci, &(j, x_cut)) in extra_cuts.iter().enumerate() {
-            let row = n_eq + n_in_base + ci;
-            let seg = x_grid
-                .partition_point(|&v| v <= x_cut)
-                .saturating_sub(1)
-                .min(m - 2);
-            let hs = h[seg];
-            let t = (x_cut - x_grid[seg]) / hs;
-            let omt = 1.0 - t;
-            let w2 = (hs * hs / 6.0) * (omt * omt * omt - omt);
-            let w3 = (hs * hs / 6.0) * (t * t * t - t);
-            a_coo.push(row, ic(j, seg), omt);
-            a_coo.push(row, ic(j, seg + 1), t);
-            a_coo.push(row, if_(j, seg), w2);
-            a_coo.push(row, if_(j, seg + 1), w3);
-            a_coo.push(row, ic(j + 1, seg), -omt);
-            a_coo.push(row, ic(j + 1, seg + 1), -t);
-            a_coo.push(row, if_(j + 1, seg), -w2);
-            a_coo.push(row, if_(j + 1, seg + 1), -w3);
-            b_vec.push(0.0);
-        }
-
-        let a_csc = a_coo.into_csc();
-        let cones = [
-            SupportedConeT::ZeroConeT(n_eq),
-            SupportedConeT::NonnegativeConeT(n_in),
-        ];
-        let settings = DefaultSettingsBuilder::default()
-            .verbose(false)
-            .tol_gap_abs(cfg.solver_tol)
-            .tol_gap_rel(cfg.solver_tol)
-            .tol_feas(cfg.solver_tol)
-            .build()
-            .or_raise(|| UnfoldError::solver_failure("invalid spline QP settings"))?;
-
-        let mut solver = DefaultSolver::new(&p_csc, &q_vec, &a_csc, &b_vec, &cones, settings)
-            .or_raise(|| UnfoldError::solver_failure("spline QP solver initialization failed"))?;
-        solver.solve();
-        let status = SolverStatus::checked(
-            "spline QP",
-            solver.solution.status,
-            solver.solution.iterations,
-            &solver.solution.x,
-        )?;
-        let x_sol = &solver.solution.x;
-
+        let (solution, status) = constraints.solve(&p_csc, &q_vec, cfg.solver_tol)?;
         for j in 0..n {
             for i in 0..m {
-                c_nodes[j * m + i] = x_sol[ic(j, i)];
-                f_nodes[j * m + i] = x_sol[if_(j, i)].max(0.0);
+                c_nodes[j * m + i] = solution[grid.call(j, i)];
+                f_nodes[j * m + i] = solution[grid.density(j, i)].max(0.0);
             }
         }
 
-        if ref_it == cfg.max_cal_refinements {
+        if refinements == cfg.max_cal_refinements {
             break status;
         }
         let new_cuts = find_subinterval_calendar_violations(&x_grid, &c_nodes, &f_nodes, n, 1e-7);
         if new_cuts.is_empty() {
             break status;
         }
-        extra_cuts.extend(new_cuts);
-        ref_it += 1;
+        for (j, x) in new_cuts {
+            constraints.calendar_cut(grid, j, x);
+        }
+        refinements += 1;
     };
 
     let spline = SplineSolution {
         x_grid,
         c_nodes,
         f_nodes,
-        left_tail_alpha: a_l,
-        right_tail_lambda: lam_r,
+        left_tail_alpha: tails.alpha,
+        right_tail_lambda: tails.lambda,
     };
     Ok((spline, final_status))
 }
