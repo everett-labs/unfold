@@ -18,7 +18,7 @@
 use super::CallBasis;
 use super::SplineConfig;
 use super::SplineGrid;
-use super::percentile_sorted;
+use super::grid::percentile_sorted;
 use crate::chain::Row;
 use crate::engine::ResolvedQuoteSelection;
 use crate::market::CalibrationQuotes;

@@ -15,6 +15,7 @@
 //! Joint fit of cubic call price splines with analytic tails.
 
 mod constraints;
+mod grid;
 mod objective;
 mod quotes;
 
@@ -23,6 +24,9 @@ use std::sync::OnceLock;
 
 use constraints::Constraints;
 use exn::bail;
+use grid::Cubic;
+use grid::build_common_x_grid;
+pub(crate) use grid::find_subinterval_calendar_violations;
 use objective::Objective;
 use objective::SampledPrior;
 use quotes::SplineQuote;
@@ -31,7 +35,6 @@ use quotes::quote_slacks;
 use crate::black::implied_vol_from_normalized_call;
 use crate::carry::CarryCurve;
 use crate::chain::ContractSpec;
-use crate::chain::PreparedChain;
 use crate::engine::QuoteSelection;
 use crate::engine::ResolvedQuoteSelection;
 use crate::engine::SolverStatus;
@@ -176,119 +179,6 @@ impl SplineConfig {
         }
         Ok(())
     }
-}
-
-fn percentile_sorted(sorted: &[f64], p: f64) -> f64 {
-    let n = sorted.len();
-    if n == 0 {
-        return f64::NAN;
-    }
-    if n == 1 {
-        return sorted[0];
-    }
-    let pos = (p / 100.0) * (n - 1) as f64;
-    let lo = pos.floor() as usize;
-    let hi = (lo + 1).min(n - 1);
-    let frac = pos - lo as f64;
-    sorted[lo] * (1.0 - frac) + sorted[hi] * frac
-}
-
-fn linspace(start: f64, end: f64, n: usize, endpoint: bool) -> Vec<f64> {
-    if n == 0 {
-        return Vec::new();
-    }
-    if n == 1 {
-        return vec![start];
-    }
-    let denom = if endpoint { (n - 1) as f64 } else { n as f64 };
-    (0..n)
-        .map(|i| start + (end - start) * (i as f64) / denom)
-        .collect()
-}
-
-/// Build adaptive common normalized strike grid covering active quotes + 0DTE ATM cluster.
-pub(crate) fn build_common_x_grid(
-    chain: &PreparedChain,
-    carry: &CarryCurve,
-    prior: &WingPrior,
-    n_grid: usize,
-) -> Result<Vec<f64>> {
-    let mut ks_all = Vec::with_capacity(chain.rows.len());
-    let mut ks_two = Vec::with_capacity(chain.rows.len());
-    for row in &chain.rows {
-        let lk = (row.strike / carry.f[row.expiry]).ln();
-        if lk.is_finite() {
-            ks_all.push(lk);
-            if row.bid_ask().is_some() {
-                ks_two.push(lk);
-            }
-        }
-    }
-    if ks_two.is_empty() {
-        ks_two = ks_all.clone();
-    }
-    ks_all.sort_by(|a, b| a.total_cmp(b));
-    ks_two.sort_by(|a, b| a.total_cmp(b));
-
-    let (Some(&k_min_listed), Some(&k_max_listed)) = (ks_all.first(), ks_all.last()) else {
-        bail!(UnfoldError::insufficient_quotes(
-            "no finite log-moneyness for the spline grid"
-        ));
-    };
-    let min_s = prior
-        .reference_total_variances
-        .iter()
-        .copied()
-        .fold(f64::INFINITY, f64::min)
-        .max(1e-12)
-        .sqrt();
-    let max_s = prior
-        .reference_total_variances
-        .iter()
-        .copied()
-        .fold(0.0_f64, f64::max)
-        .max(1e-12)
-        .sqrt();
-
-    let k_min = (k_min_listed - 0.12).min(-0.45).min(-2.5 * max_s).max(-4.6);
-    let k_max_cap = 2.0_f64.max((k_max_listed + 0.15).min(2.8));
-    let k_max = (k_max_listed + 0.14)
-        .max(0.45)
-        .max(2.2 * max_s)
-        .min(k_max_cap);
-
-    let s0_band = (6.0 * min_s).clamp(0.012, 0.16);
-    let k_atm = linspace(-s0_band, s0_band, 21, true);
-
-    let k_lo_act = (k_min + 0.04).max((-0.32_f64).min(percentile_sorted(&ks_two, 2.0) - 0.05));
-    let k_hi_act = (k_max - 0.04).min(0.32_f64.max(percentile_sorted(&ks_two, 98.0) + 0.08));
-
-    let n_rem = n_grid.saturating_sub(12).max(44);
-    let n_act = ((0.76 * n_rem as f64) as usize).max(32);
-    let span_l = (k_lo_act - k_min).max(1e-3);
-    let span_r = (k_max - k_hi_act).max(1e-3);
-    let n_wings = n_rem.saturating_sub(n_act).max(8);
-    let n_left = (((n_wings as f64) * span_l / (span_l + span_r)).round() as usize).max(4);
-    let n_right = n_wings.saturating_sub(n_left).max(4);
-
-    let mut k_all = Vec::with_capacity(n_left + n_act + k_atm.len() + n_right + 1);
-    k_all.extend(linspace(k_min, k_lo_act, n_left, false));
-    k_all.extend(linspace(k_lo_act, k_hi_act, n_act, false));
-    k_all.extend(k_atm);
-    k_all.extend(linspace(k_hi_act, k_max, n_right + 1, true));
-    k_all.sort_by(|a, b| a.total_cmp(b));
-
-    let min_gap =
-        (1.5e-3_f64.max(0.25 * min_s)).min(0.35 * (k_max - k_min) / (n_grid.max(48) as f64));
-    // Keep the first knot in each cluster, then restore the outermost right boundary.
-    let end = k_all.last().copied();
-    k_all.dedup_by(|next, prev| *next - *prev < min_gap);
-    if let (Some(end), Some(tail)) = (end, k_all.last_mut()) {
-        if end - *tail > 1e-6 {
-            *tail = end;
-        }
-    }
-    Ok(k_all.into_iter().map(f64::exp).collect())
 }
 
 /// Normalized spline nodes and boundary conditions returned by the QP.
@@ -629,7 +519,7 @@ impl Surface {
         self.right_tail_lambda
     }
 
-    /// Evaluate exact C2 normalized call price `c_j(x)` for ANY `x > 0` (including Robin tails).
+    /// Normalized European call c(x), extended by analytic tails beyond the grid.
     #[inline]
     pub(crate) fn normalized_call_at_expiry(&self, j: usize, x: f64) -> f64 {
         let m = self.x_grid.len();
@@ -646,22 +536,18 @@ impl Surface {
             let c_end = self.c_nodes[row + m - 1].max(0.0);
             return c_end * (-self.right_tail_lambda * (x - x_end)).exp();
         }
-        let idx = self
-            .x_grid
-            .partition_point(|&v| v <= x)
-            .saturating_sub(1)
-            .min(m - 2);
-        let hm = self.h[idx];
-        let t = (x - self.x_grid[idx]) / hm;
-        let omt = 1.0 - t;
-        omt * self.c_nodes[row + idx]
-            + t * self.c_nodes[row + idx + 1]
-            + (hm * hm / 6.0)
-                * ((omt * omt * omt - omt) * self.f_nodes[row + idx]
-                    + (t * t * t - t) * self.f_nodes[row + idx + 1])
+        let i = grid::interval(&self.x_grid, x);
+        let segment = Cubic {
+            c0: self.c_nodes[row + i],
+            c1: self.c_nodes[row + i + 1],
+            f0: self.f_nodes[row + i],
+            f1: self.f_nodes[row + i + 1],
+            h: self.h[i],
+        };
+        segment.value((x - self.x_grid[i]) / segment.h)
     }
 
-    /// Evaluate exact continuous risk-neutral density `f_j(x) = c_j''(x) >= 0` for ANY `x > 0`.
+    /// Normalized density f = c'' is linear within each grid interval.
     #[inline]
     pub(crate) fn normalized_density(&self, j: usize, x: f64) -> f64 {
         if x <= 0.0 {
@@ -682,11 +568,7 @@ impl Surface {
             let lam = self.right_tail_lambda;
             return c_end * lam * lam * (-lam * (x - x_end)).exp();
         }
-        let idx = self
-            .x_grid
-            .partition_point(|&v| v <= x)
-            .saturating_sub(1)
-            .min(m - 2);
+        let idx = grid::interval(&self.x_grid, x);
         let t = (x - self.x_grid[idx]) / self.h[idx];
         (1.0 - t) * self.f_nodes[row + idx] + t * self.f_nodes[row + idx + 1]
     }
@@ -774,63 +656,6 @@ impl Surface {
     }
 }
 
-/// Exact analytic check of cubic polynomial `d(t) = c_{j+1}(x) - c_j(x)` on every grid interval.
-pub(crate) fn find_subinterval_calendar_violations(
-    x_grid: &[f64],
-    c_nodes: &[f64],
-    f_nodes: &[f64],
-    n: usize,
-    tol: f64,
-) -> Vec<(usize, f64)> {
-    let m = x_grid.len();
-    let mut cuts = Vec::new();
-    for j in 0..n.saturating_sub(1) {
-        let r0 = j * m;
-        let r1 = (j + 1) * m;
-        for i in 0..(m - 1) {
-            let hi = x_grid[i + 1] - x_grid[i];
-            let hh6 = hi * hi / 6.0;
-            let dc0 = c_nodes[r1 + i] - c_nodes[r0 + i];
-            let dc1 = c_nodes[r1 + i + 1] - c_nodes[r0 + i + 1];
-            let df0 = f_nodes[r1 + i] - f_nodes[r0 + i];
-            let df1 = f_nodes[r1 + i + 1] - f_nodes[r0 + i + 1];
-
-            let a2 = hh6 * 3.0 * (df1 - df0);
-            let a1 = hh6 * 6.0 * df0;
-            let a0 = (dc1 - dc0) + hh6 * (-2.0 * df0 - df1);
-            let disc = a1 * a1 - 4.0 * a2 * a0;
-            if disc < 0.0 {
-                continue;
-            }
-            let mut roots = [f64::NAN; 2];
-            let mut n_roots = 0;
-            if a2.abs() < 1e-14 {
-                if a1.abs() > 1e-14 {
-                    roots[0] = -a0 / a1;
-                    n_roots = 1;
-                }
-            } else {
-                let sq = disc.sqrt();
-                roots[0] = (-a1 - sq) / (2.0 * a2);
-                roots[1] = (-a1 + sq) / (2.0 * a2);
-                n_roots = 2;
-            }
-            for &t in &roots[..n_roots] {
-                if t > 1e-6 && t < 1.0 - 1e-6 {
-                    let omt = 1.0 - t;
-                    let val = omt * dc0
-                        + t * dc1
-                        + hh6 * ((omt * omt * omt - omt) * df0 + (t * t * t - t) * df1);
-                    if val < -tol {
-                        cuts.push((j, x_grid[i] + t * hi));
-                    }
-                }
-            }
-        }
-    }
-    cuts
-}
-
 /// QP columns for each expiry are [c at every knot, f at every knot], where f = c''.
 /// Quote slacks follow the last expiry. The prior and output use separate row-major arrays.
 #[derive(Clone, Copy)]
@@ -865,11 +690,7 @@ impl SplineGrid<'_> {
 
     /// Cubic interpolation at x = K/F. The right endpoint belongs to the last interval.
     fn basis(self, x: f64) -> CallBasis {
-        let left = self
-            .x
-            .partition_point(|&knot| knot <= x)
-            .saturating_sub(1)
-            .min(self.x.len() - 2);
+        let left = grid::interval(self.x, x);
         let h = self.h[left];
         let t = (x - self.x[left]) / h;
         let u = 1.0 - t;
