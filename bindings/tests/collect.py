@@ -7,7 +7,7 @@ import sys
 from copy import deepcopy
 from dataclasses import asdict
 
-from unfold_core import UnfoldError, call, put, unfold
+from unfold_py import UnfoldError, call, put, unfold
 
 
 def target():

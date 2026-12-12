@@ -1,5 +1,5 @@
 // Compile against the generated package declarations during npm run build.
-import type { Expiry, Sample, SampleField } from "@everett-labs/unfold-core";
+import type { Expiry, Sample, SampleField } from "@everett-labs/unfold-js";
 
 declare const e: Expiry;
 declare const fields: SampleField[];

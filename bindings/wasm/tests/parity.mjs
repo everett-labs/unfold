@@ -21,7 +21,7 @@ export function nativeReference() {
 
 // Self-contained so the exact same JS cases run in Node and a browser.
 export async function collect({ input, strike, fixtures, rejected, sparse, pricing }) {
-  const { init, unfold, call, put, UnfoldError } = await import("@everett-labs/unfold-core");
+  const { init, unfold, call, put, UnfoldError } = await import("@everett-labs/unfold-js");
   await Promise.all([init(), init()]);
   function values(e, k) {
     const forward = e.forward();

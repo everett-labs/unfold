@@ -1,6 +1,6 @@
 import type {
   CarryCurve, CarrySource, ImpliedDividend, Pricer, PricerOptions, Surface,
-} from "@everett-labs/unfold-core";
+} from "@everett-labs/unfold-js";
 
 declare const surface: Surface;
 const curve: CarryCurve = surface.carry();

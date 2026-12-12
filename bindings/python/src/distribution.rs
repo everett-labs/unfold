@@ -26,7 +26,7 @@ enum Coordinate {
 }
 
 /// Risk-neutral distribution in price, normalized or log-return coordinates.
-#[pyclass(frozen, module = "unfold_core")]
+#[pyclass(frozen, module = "unfold_py")]
 pub(crate) struct Distribution {
     expiry: Expiry,
     coordinate: Coordinate,

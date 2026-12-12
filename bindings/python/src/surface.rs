@@ -35,7 +35,7 @@ use crate::pricer::Pricer;
 use crate::sample;
 
 /// The fitted surface, with expiries in increasing maturity order.
-#[pyclass(frozen, module = "unfold_core")]
+#[pyclass(frozen, module = "unfold_py")]
 #[derive(Clone)]
 pub(crate) struct Surface(Arc<unfold_core::Surface>);
 
@@ -90,7 +90,7 @@ impl Surface {
     #[getter]
     fn carry<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
         let curve = CarryCurve::from(self.0.carry());
-        py.import("unfold_core._reports")?
+        py.import("unfold_py._reports")?
             .call_method1("carry_curve", (pythonize(py, &curve)?,))
     }
 
@@ -112,7 +112,7 @@ impl Surface {
 }
 
 /// Prices, implied volatility and distribution at one fitted maturity.
-#[pyclass(frozen, module = "unfold_core")]
+#[pyclass(frozen, module = "unfold_py")]
 #[derive(Clone)]
 pub(crate) struct Expiry {
     surface: Surface,
@@ -170,7 +170,7 @@ impl Expiry {
     fn carry_source<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
         let source = CarrySource::from(self.view().carry_source());
         let fields = pythonize(py, &source)?.cast_into::<PyDict>()?;
-        py.import("unfold_core._reports")?
+        py.import("unfold_py._reports")?
             .getattr("CarrySource")?
             .call((), Some(&fields))
     }

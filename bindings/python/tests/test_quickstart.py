@@ -7,9 +7,10 @@ from copy import deepcopy
 from dataclasses import FrozenInstanceError
 from decimal import Decimal
 from fractions import Fraction
+from importlib.metadata import metadata
 from itertools import product
 
-import unfold_core as uf
+import unfold_py as uf
 
 from examples.quickstart import chain
 
@@ -28,6 +29,11 @@ class QuickstartTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
         cls.expiry = uf.unfold(chain).surface.expiry(0)
+
+    def test_public_package(self):
+        self.assertEqual(metadata("unfold-py")["Name"], "unfold-py")
+        for cls in (uf.Surface, uf.Expiry, uf.Pricer, uf.Distribution):
+            self.assertEqual(cls.__module__, uf.__name__)
 
     def test_rust_quickstart(self):
         e = self.expiry

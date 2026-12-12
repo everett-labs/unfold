@@ -6,7 +6,7 @@ from copy import deepcopy
 from dataclasses import FrozenInstanceError, asdict
 from pathlib import Path
 
-from unfold_core import CarryCurve, CarrySource, ImpliedDividend, InvalidInputError, unfold
+from unfold_py import CarryCurve, CarrySource, ImpliedDividend, InvalidInputError, unfold
 
 from examples.quickstart import chain as quickstart
 

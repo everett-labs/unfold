@@ -1,6 +1,6 @@
 """Fit five European call–put pairs and query a three-month expiry."""
 
-from unfold_core import OptionChain, call, put, unfold
+from unfold_py import OptionChain, call, put, unfold
 
 # fmt: off
 chain: OptionChain = {

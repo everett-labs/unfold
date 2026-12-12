@@ -14,7 +14,7 @@ test("install the archive offline, check public types and run both Node examples
   const [pkg] = JSON.parse(execFileSync("npm", [
     "pack", archive ?? ".", ...npm, "--json", "--pack-destination", dir,
   ], { encoding: "utf8" }));
-  assert.equal(pkg.name, "@everett-labs/unfold-core");
+  assert.equal(pkg.name, "@everett-labs/unfold-js");
   assert.equal(pkg.version, JSON.parse(readFileSync("package.json", "utf8")).version);
   for (const entry of ["index.js", "node.js", "index.d.ts", "unfold.wasm", "LICENSE", "THIRD-PARTY-NOTICES"]) {
     assert.ok(pkg.files.some(f => f.path === "dist/" + entry), entry);

@@ -12,7 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//! Native entry points for unfold_core. All numerical work stays in Rust.
+//! Native entry points for unfold_py. All numerical work stays in Rust.
 
 mod distribution;
 mod error;

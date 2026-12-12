@@ -7,7 +7,7 @@ import sys
 import unittest
 from concurrent.futures import ThreadPoolExecutor
 
-from unfold_core import InvalidInputError, Pricer, unfold
+from unfold_py import InvalidInputError, Pricer, unfold
 
 from examples.carry import DEFAULT_FIXTURE
 from examples.quickstart import chain

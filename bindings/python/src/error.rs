@@ -20,9 +20,9 @@ use unfold_core::ErrorKind;
 use unfold_core::Exn;
 use unfold_core::UnfoldError;
 
-pyo3::import_exception!(unfold_core, InvalidInputError);
-pyo3::import_exception!(unfold_core, InsufficientQuotesError);
-pyo3::import_exception!(unfold_core, SolverError);
+pyo3::import_exception!(unfold_py, InvalidInputError);
+pyo3::import_exception!(unfold_py, InsufficientQuotesError);
+pyo3::import_exception!(unfold_py, SolverError);
 
 pub(crate) fn invalid(message: String) -> PyErr {
     InvalidInputError::new_err(message)

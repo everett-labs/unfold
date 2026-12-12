@@ -5,7 +5,7 @@ Fit option quotes with [unfold-core 0.1.0](../../crates/unfold-core). Node.js an
 ## Quick start
 
 ```ts
-import { call, init, put, unfold } from "@everett-labs/unfold-core";
+import { call, init, put, unfold } from "@everett-labs/unfold-js";
 
 await init();
 

@@ -1,4 +1,4 @@
-import type { Quote } from "@everett-labs/unfold-core";
+import type { Quote } from "@everett-labs/unfold-js";
 
 export const MIN = 75, MAX = 125;
 export const strikes = Float64Array.from({ length: 401 }, (_, i) => MIN + (MAX - MIN) * i / 400);

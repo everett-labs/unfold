@@ -1,12 +1,12 @@
 # Unfold for Python
 
-Fit option quotes and query prices, implied volatility and risk-neutral
-distributions. No third-party Python runtime dependencies.
+`unfold-py` fits option quotes and computes prices, implied volatility and
+risk-neutral distributions. No third-party Python runtime dependencies.
 
 ## Quick start
 
 ```python
-from unfold_core import call, put, unfold
+from unfold_py import call, put, unfold
 
 fit = unfold({
     "spec": {"exercise": "european", "underlying": "spot", "settlement": "linear"},

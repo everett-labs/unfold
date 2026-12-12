@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { call, init, put, unfold, UnfoldError } from "@everett-labs/unfold-core";
+import { call, init, put, unfold, UnfoldError } from "@everett-labs/unfold-js";
 import { nativeReference, collect, compare } from "./parity.mjs";
 
 const native = nativeReference();

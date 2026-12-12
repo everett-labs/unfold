@@ -1,4 +1,4 @@
-import { init, unfold, UnfoldError, type Fit, type OptionChain, type Quote } from "@everett-labs/unfold-core";
+import { init, unfold, UnfoldError, type Fit, type OptionChain, type Quote } from "@everett-labs/unfold-js";
 import { Chart, MAX, MIN, strikes } from "./chart.js";
 
 const el = (id: string) => document.getElementById(id)!;

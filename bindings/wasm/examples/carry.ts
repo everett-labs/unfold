@@ -1,5 +1,5 @@
 import { readFile } from "node:fs/promises";
-import { init, unfold, type OptionChain } from "@everett-labs/unfold-core";
+import { init, unfold, type OptionChain } from "@everett-labs/unfold-js";
 
 const fixture = process.argv[2] ?? new URL("../../../fixtures/syn_american_discrete_div.json", import.meta.url);
 const { input }: { input: OptionChain } = JSON.parse(await readFile(fixture, "utf8"));

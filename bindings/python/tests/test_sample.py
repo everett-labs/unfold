@@ -5,7 +5,7 @@ import math
 import unittest
 from copy import deepcopy
 
-from unfold_core import InvalidInputError, call, unfold
+from unfold_py import InvalidInputError, call, unfold
 
 from examples.quickstart import chain
 

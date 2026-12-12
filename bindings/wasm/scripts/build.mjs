@@ -47,7 +47,7 @@ if (!process.argv.includes("--package")) {
   writeFileSync("dist/reference.json", cargo(["run", "--quiet", "--example", "reference"]));
   await build({
     entryPoints: ["explorer/app.ts"], outdir: "dist", target: "es2022",
-    format: "esm", bundle: true, external: ["@everett-labs/unfold-core"],
+    format: "esm", bundle: true, external: ["@everett-labs/unfold-js"],
   });
   for (const file of ["index.html", "style.css"]) copyFileSync("explorer/" + file, "dist/" + file);
 }

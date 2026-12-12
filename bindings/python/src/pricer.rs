@@ -42,7 +42,7 @@ enum Coordinate {
 
 /// Reusable pricing view of one expiry. Changing coordinates returns a new
 /// view with the same tree settings and leaves the original unchanged.
-#[pyclass(frozen, module = "unfold_core")]
+#[pyclass(frozen, module = "unfold_py")]
 pub(crate) struct Pricer {
     inner: PricerCell,
     min_tree_steps: Option<usize>,

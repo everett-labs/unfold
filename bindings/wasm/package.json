@@ -1,5 +1,5 @@
 {
-  "name": "@everett-labs/unfold-core",
+  "name": "@everett-labs/unfold-js",
   "version": "0.1.0-dev.0",
   "description": "Fit option bid/ask quotes and query prices, volatility and risk-neutral distributions in Node.js and browsers.",
   "repository": {

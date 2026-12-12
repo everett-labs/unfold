@@ -1,4 +1,4 @@
-import { type OptionChain, call, init, put, unfold } from "@everett-labs/unfold-core";
+import { type OptionChain, call, init, put, unfold } from "@everett-labs/unfold-js";
 
 await init();
 

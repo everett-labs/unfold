@@ -4,10 +4,10 @@ Both bindings call [unfold-core 0.1.0](../crates/unfold-core) directly.
 Use `unfold(chain)` with the same [OptionChain](../crates/unfold-core/src/chain.rs)
 and independent `call` and `put` quotes.
 
-| Binding | Import | Example |
+| Package | Import | Example |
 | --- | --- | --- |
-| [Python](python/) | `from unfold_core import call, put, unfold` | [quickstart.py](python/examples/quickstart.py) |
-| [JavaScript / TypeScript](wasm/) | `import { call, init, put, unfold } from "@everett-labs/unfold-core"` | [quickstart.ts](wasm/examples/quickstart.ts) |
+| [`unfold-py`](python/) | `from unfold_py import call, put, unfold` | [quickstart.py](python/examples/quickstart.py) |
+| [`@everett-labs/unfold-js`](wasm/) | `import { call, init, put, unfold } from "@everett-labs/unfold-js"` | [quickstart.ts](wasm/examples/quickstart.ts) |
 
 ## Check both implementations
 

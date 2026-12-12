@@ -4,7 +4,7 @@ import argparse
 import json
 from pathlib import Path
 
-from unfold_core import OptionChain, unfold
+from unfold_py import OptionChain, unfold
 
 DEFAULT_FIXTURE = (
     Path(__file__).resolve().parents[3] / "fixtures" / "syn_american_discrete_div.json"
