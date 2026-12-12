@@ -14,11 +14,15 @@
 
 //! Fit a single chain with [`unfold`] or [`unfold_with`], or reuse an [`Engine`].
 
+mod diagnostics;
+
 use std::time::Instant;
 
+pub use diagnostics::Diagnostics;
+pub use diagnostics::QuoteFitMetrics;
+pub use diagnostics::SolverStatus;
+pub use diagnostics::Timing;
 use exn::bail;
-use serde::Deserialize;
-use serde::Serialize;
 
 use crate::american::AmericanConfig;
 use crate::american::american_eep_single;
@@ -132,40 +136,6 @@ pub struct Fit {
     pub diagnostics: Diagnostics,
 }
 
-/// Runtime and quote-fit diagnostics.
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct Diagnostics {
-    pub total_ms: f64,
-    pub carry_ms: f64,
-    pub prior_ms: f64,
-    pub qp_ms: f64,
-    pub eep_ms: f64,
-    pub audit_ms: f64,
-    pub n_expiries: usize,
-    pub n_quotes: usize,
-    /// Quotes with both a bid and an ask used to compute the fit metrics.
-    pub n_evaluated_quotes: usize,
-    pub inside_pct: f64,
-    pub within_one_tick_pct: f64,
-    pub mean_outside_ticks: f64,
-    pub max_outside_ticks: f64,
-    pub max_outside_price: f64,
-    pub solver_status: String,
-    pub eep_iterations: usize,
-}
-
-/// Quote-fit evaluation metrics against market bid/ask intervals.
-#[derive(Debug, Clone, Copy)]
-pub struct QuoteFitMetrics {
-    /// Quotes with both a bid and an ask used to compute the fit metrics.
-    pub n_evaluated_quotes: usize,
-    pub inside_pct: f64,
-    pub within_one_tick_pct: f64,
-    pub mean_outside_ticks: f64,
-    pub max_outside_ticks: f64,
-    pub max_outside_price: f64,
-}
-
 /// Evaluate bid/ask interval fit using the surface’s fitted pricing settings.
 pub fn evaluate_quote_fit(
     surface: &Surface,
@@ -205,14 +175,7 @@ pub fn evaluate_quote_fit(
     }
 
     if vt2.is_empty() {
-        return QuoteFitMetrics {
-            n_evaluated_quotes: 0,
-            inside_pct: 0.0,
-            within_one_tick_pct: 0.0,
-            mean_outside_ticks: 0.0,
-            max_outside_ticks: 0.0,
-            max_outside_price: 0.0,
-        };
+        return QuoteFitMetrics::default();
     }
 
     let n = vt2.len() as f64;
@@ -224,7 +187,7 @@ pub fn evaluate_quote_fit(
 
     QuoteFitMetrics {
         n_evaluated_quotes: vt2.len(),
-        inside_pct: 100.0 * inside_cnt / n,
+        inside_spread_pct: 100.0 * inside_cnt / n,
         within_one_tick_pct: 100.0 * w1t_cnt / n,
         mean_outside_ticks: mean_t,
         max_outside_ticks: max_t,
@@ -299,26 +262,23 @@ impl Engine {
         cfg: &FitConfig,
         anchor: Option<&Surface>,
     ) -> Result<Fit> {
+        let start = Instant::now();
         let chain = &input.prepare()?;
         let name = input.label.as_deref().unwrap_or("option chain");
-
-        let t_start = Instant::now();
         let spec = chain.spec;
         let selection = cfg.quote_selection.resolve(spec)?;
-
-        let mut carry_ms = 0.0;
-        let mut prior_ms = 0.0;
-        let mut qp_ms = 0.0;
-        let mut eep_ms = 0.0;
+        let mut timing = Timing {
+            prepare: start.elapsed(),
+            ..Timing::default()
+        };
 
         // All fitting stages index premiums by the same maturity-sorted row, before filtering.
         let mut premiums: Option<Vec<f64>> = None;
 
-        let is_amer_style = spec.is_american();
-        let n_passes = if is_amer_style {
-            cfg.american.max_iterations + 1
+        let max_iterations = if spec.is_american() {
+            cfg.american.max_iterations
         } else {
-            1
+            0
         };
 
         let compute_eep_for_carry = |carry_cur: &CarryCurve, ref_surf: &Surface| {
@@ -383,20 +343,15 @@ impl Engine {
             result
         };
 
-        let mut surface_opt: Option<Surface> = None;
-        let mut status_str = String::new();
-        let mut executed_eep_iters = 0usize;
-
-        for it in 0..n_passes {
-            if is_amer_style && it > 0 {
-                executed_eep_iters = it;
-            }
+        let mut previous = None;
+        let mut it = 0;
+        let (surface, solver_status) = loop {
             let t0 = Instant::now();
             let carry = estimate_carry(chain, premiums.as_deref(), &cfg.carry, true)
                 .with_context(|| format!("carry estimation failed for `{}` (pass {it})", name))?;
-            carry_ms += t0.elapsed().as_secs_f64() * 1000.0;
+            timing.carry += t0.elapsed();
 
-            let max_delta = if let (Some(old), Some(ps)) = (&mut premiums, &surface_opt) {
+            let max_delta = if let (Some(old), Some(ps)) = (&mut premiums, &previous) {
                 let t1 = Instant::now();
                 let updated = compute_eep_for_carry(&carry, ps);
                 let delta = updated
@@ -405,7 +360,7 @@ impl Engine {
                     .map(|(a, b)| (a - b).abs())
                     .fold(0.0_f64, f64::max);
                 *old = updated;
-                eep_ms += t1.elapsed().as_secs_f64() * 1000.0;
+                timing.early_exercise += t1.elapsed();
                 delta
             } else {
                 f64::INFINITY
@@ -416,17 +371,17 @@ impl Engine {
                 .with_context(|| {
                     format!("wing prior calibration failed for `{}` (pass {it})", name)
                 })?;
-            prior_ms += t0.elapsed().as_secs_f64() * 1000.0;
+            timing.prior += t0.elapsed();
 
-            let is_final_pass = (it == n_passes - 1)
-                || (is_amer_style && it >= 2 && max_delta < cfg.american.premium_tolerance);
+            let is_final_pass =
+                it == max_iterations || (it >= 2 && max_delta < cfg.american.premium_tolerance);
             let mut spline_cfg = cfg.spline.clone();
             if !is_final_pass {
                 spline_cfg.max_cal_refinements = 0;
             }
 
             let t0 = Instant::now();
-            let (spline, st) = solve_spline_qp(
+            let (spline, status) = solve_spline_qp(
                 chain,
                 &carry,
                 &prior,
@@ -444,51 +399,37 @@ impl Engine {
                 selection,
                 cfg.american.min_tree_steps,
             );
-            qp_ms += t0.elapsed().as_secs_f64() * 1000.0;
-            status_str = st;
-
-            if is_amer_style && it == 0 && n_passes > 1 {
+            timing.spline += t0.elapsed();
+            if is_final_pass {
+                break (surface, status);
+            }
+            if it == 0 {
                 let t1 = Instant::now();
                 premiums = Some(compute_eep_for_carry(surface.carry(), &surface));
-                eep_ms += t1.elapsed().as_secs_f64() * 1000.0;
+                timing.early_exercise += t1.elapsed();
             }
-            surface_opt = Some(surface);
-            if is_final_pass {
-                break;
-            }
-        }
-
-        // SAFETY: both exercise styles run an initial pass or return a fit error.
-        let surface = surface_opt.expect("the initial pass produced a surface");
-
-        let t0 = Instant::now();
-        let audit = if cfg.run_audit {
-            Some(audit_surface(&surface, Some(input), 1e-6, 1e-3))
-        } else {
-            None
+            previous = Some(surface);
+            it += 1;
         };
-        let audit_ms = t0.elapsed().as_secs_f64() * 1000.0;
 
-        let qfit = evaluate_quote_fit(&surface, input, 1e-4);
-        let total_ms = t_start.elapsed().as_secs_f64() * 1000.0;
+        let audit = cfg.run_audit.then(|| {
+            let t0 = Instant::now();
+            let report = audit_surface(&surface, Some(input), 1e-6, 1e-3);
+            timing.audit = t0.elapsed();
+            report
+        });
+        let t0 = Instant::now();
+        let quote_fit = evaluate_quote_fit(&surface, input, 1e-4);
+        timing.quote_fit = t0.elapsed();
+        timing.total = start.elapsed();
 
         let diagnostics = Diagnostics {
-            total_ms,
-            carry_ms,
-            prior_ms,
-            qp_ms,
-            eep_ms,
-            audit_ms,
             n_expiries: surface.n_expiries(),
             n_quotes: chain.rows.len(),
-            n_evaluated_quotes: qfit.n_evaluated_quotes,
-            inside_pct: qfit.inside_pct,
-            within_one_tick_pct: qfit.within_one_tick_pct,
-            mean_outside_ticks: qfit.mean_outside_ticks,
-            max_outside_ticks: qfit.max_outside_ticks,
-            max_outside_price: qfit.max_outside_price,
-            solver_status: status_str,
-            eep_iterations: executed_eep_iters,
+            quote_fit,
+            timing,
+            solver_status,
+            american_iterations: it,
         };
 
         Ok(Fit {

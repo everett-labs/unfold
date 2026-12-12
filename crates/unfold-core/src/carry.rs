@@ -22,7 +22,6 @@ use clarabel::algebra::CscMatrix;
 use clarabel::solver::DefaultSettingsBuilder;
 use clarabel::solver::DefaultSolver;
 use clarabel::solver::IPSolver;
-use clarabel::solver::SolverStatus;
 use clarabel::solver::SupportedConeT;
 use exn::ResultExt;
 use exn::bail;
@@ -31,6 +30,7 @@ use crate::american::CarryScheduleRef;
 use crate::black::interp_clamped;
 use crate::chain::ContractSpec;
 use crate::chain::PreparedChain;
+use crate::engine::SolverStatus;
 use crate::error::Result;
 use crate::error::UnfoldError;
 use crate::sparse::CooBuilder;
@@ -60,21 +60,6 @@ impl CarryConfig {
     pub fn validate(&self) -> Result<()> {
         positive("carry.max_rate", self.max_rate)
     }
-}
-
-pub(crate) fn ensure_solver_ok(
-    stage: &str,
-    status: SolverStatus,
-    iterations: u32,
-    x: &[f64],
-) -> Result<()> {
-    let ok_status = matches!(status, SolverStatus::Solved | SolverStatus::AlmostSolved);
-    if !ok_status || !x.iter().all(|v| v.is_finite()) {
-        bail!(UnfoldError::solver_failure(format!(
-            "{stage} solver failed (status={status:?}, iterations={iterations})"
-        )));
-    }
-    Ok(())
 }
 
 /// How a forward at one fitted maturity was obtained.
@@ -371,7 +356,7 @@ fn minimax_parity_conflict(
     let mut solver = DefaultSolver::new(&p, &q, &a, &b, &cones, settings)
         .or_raise(|| UnfoldError::solver_failure("parity conflict LP initialization failed"))?;
     solver.solve();
-    ensure_solver_ok(
+    SolverStatus::checked(
         "parity conflict LP",
         solver.solution.status,
         solver.solution.iterations,
@@ -1070,7 +1055,7 @@ pub(crate) fn estimate_carry(
         let mut solver = DefaultSolver::new(&p_csc, &q_cur, &a_csc, &b_vec, &cones, settings)
             .or_raise(|| UnfoldError::solver_failure("carry QP solver initialization failed"))?;
         solver.solve();
-        ensure_solver_ok(
+        SolverStatus::checked(
             "carry QP",
             solver.solution.status,
             solver.solution.iterations,

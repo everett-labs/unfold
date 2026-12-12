@@ -32,11 +32,11 @@ use crate::black::normalized_call_from_w;
 use crate::black::normalized_vega_sigma;
 use crate::carry::CarryCurve;
 use crate::carry::detect_otm_static_outliers;
-use crate::carry::ensure_solver_ok;
 use crate::chain::ContractSpec;
 use crate::chain::PreparedChain;
 use crate::engine::QuoteSelection;
 use crate::engine::ResolvedQuoteSelection;
+use crate::engine::SolverStatus;
 use crate::error::Result;
 use crate::error::UnfoldError;
 use crate::expiry::Cumulative;
@@ -806,7 +806,7 @@ pub(crate) fn solve_spline_qp(
     quote_selection: ResolvedQuoteSelection,
     premiums: Option<&[f64]>,
     anchor: Option<&Surface>,
-) -> Result<(SplineSolution, String)> {
+) -> Result<(SplineSolution, SolverStatus)> {
     let spec = chain.spec;
     let is_inverse = spec.is_inverse();
     let is_otm_only = quote_selection == ResolvedQuoteSelection::OtmOnly;
@@ -1475,9 +1475,8 @@ pub(crate) fn solve_spline_qp(
     let mut extra_cuts: Vec<(usize, f64)> = Vec::new();
     let mut c_nodes = vec![0.0_f64; n * m];
     let mut f_nodes = vec![0.0_f64; n * m];
-    let mut status_str = String::from("unknown");
-
-    for ref_it in 0..=cfg.max_cal_refinements {
+    let mut ref_it = 0;
+    let final_status = loop {
         let n_in = n_in_base + extra_cuts.len();
         let n_rows_tot = n_eq + n_in;
 
@@ -1534,14 +1533,13 @@ pub(crate) fn solve_spline_qp(
         let mut solver = DefaultSolver::new(&p_csc, &q_vec, &a_csc, &b_vec, &cones, settings)
             .or_raise(|| UnfoldError::solver_failure("spline QP solver initialization failed"))?;
         solver.solve();
-        ensure_solver_ok(
+        let status = SolverStatus::checked(
             "spline QP",
             solver.solution.status,
             solver.solution.iterations,
             &solver.solution.x,
         )?;
         let x_sol = &solver.solution.x;
-        status_str = format!("{:?}", solver.solution.status);
 
         for j in 0..n {
             for i in 0..m {
@@ -1551,14 +1549,15 @@ pub(crate) fn solve_spline_qp(
         }
 
         if ref_it == cfg.max_cal_refinements {
-            break;
+            break status;
         }
         let new_cuts = find_subinterval_calendar_violations(&x_grid, &c_nodes, &f_nodes, n, 1e-7);
         if new_cuts.is_empty() {
-            break;
+            break status;
         }
         extra_cuts.extend(new_cuts);
-    }
+        ref_it += 1;
+    };
 
     let spline = SplineSolution {
         x_grid,
@@ -1567,5 +1566,5 @@ pub(crate) fn solve_spline_qp(
         left_tail_alpha: a_l,
         right_tail_lambda: lam_r,
     };
-    Ok((spline, status_str))
+    Ok((spline, final_status))
 }

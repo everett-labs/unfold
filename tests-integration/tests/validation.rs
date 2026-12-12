@@ -16,12 +16,14 @@
 
 use std::fs;
 use std::path::Path;
+use std::time::Duration;
 
 use serde::Deserialize;
 use unfold_core::AmericanConfig;
 use unfold_core::CarryConfig;
 use unfold_core::CarrySource;
 use unfold_core::ContractSpec;
+use unfold_core::Diagnostics;
 use unfold_core::Engine;
 use unfold_core::ErrorKind;
 use unfold_core::ExerciseStyle::American;
@@ -39,7 +41,9 @@ use unfold_core::Quote;
 use unfold_core::QuoteSelection;
 use unfold_core::SettlementKind::Inverse;
 use unfold_core::SettlementKind::Linear;
+use unfold_core::SolverStatus;
 use unfold_core::SplineConfig;
+use unfold_core::Timing;
 use unfold_core::UnderlyingKind::Futures;
 use unfold_core::UnderlyingKind::Spot;
 use unfold_core::evaluate_quote_fit;
@@ -115,6 +119,80 @@ fn test_reversed_expiries_preserve_forwards_and_prices() {
     }
     assert_eq!(max_diff, 0.0);
     println!("Reversed expiries, max price change = {max_diff:.3e}");
+}
+
+#[test]
+fn diagnostics_match_quote_evaluation_and_skip_unused_stages() {
+    let chain = load_fixture("ext_bimodal_event");
+    let cfg = FitConfig {
+        run_audit: false,
+        ..FitConfig::default()
+    };
+    let fit = unfold_with(&chain, &cfg).expect("fit European options");
+    let d = &fit.diagnostics;
+    assert_eq!(d.quote_fit, evaluate_quote_fit(&fit.surface, &chain, 1e-4));
+    assert_eq!(d.american_iterations, 0);
+    let t = d.timing;
+    assert_eq!(t.early_exercise, Duration::ZERO);
+    assert_eq!(t.audit, Duration::ZERO);
+    assert!(t.total >= t.prepare + t.carry + t.prior + t.spline + t.quote_fit);
+    let json = serde_json::to_value(d).expect("serialize diagnostics");
+    assert_eq!(
+        json["quote_fit"]["inside_spread_pct"],
+        d.quote_fit.inside_spread_pct
+    );
+    assert_eq!(json["american_iterations"], 0);
+    assert_eq!(json["timing"]["audit_ms"], 0.0);
+    assert!(json.get("total_ms").is_none());
+    assert!(json.get("inside_pct").is_none());
+    let decoded: Diagnostics = serde_json::from_value(json).expect("deserialize diagnostics");
+    assert_eq!(&decoded, d);
+}
+
+#[test]
+fn timing_json_uses_fractional_milliseconds() {
+    let timing = Timing {
+        total: Duration::from_nanos(1_234_567_890),
+        prepare: Duration::from_nanos(1),
+        carry: Duration::from_micros(2),
+        prior: Duration::from_micros(3),
+        spline: Duration::from_micros(4),
+        early_exercise: Duration::from_micros(5),
+        audit: Duration::from_micros(6),
+        quote_fit: Duration::from_micros(7),
+    };
+    let mut json = serde_json::json!({
+        "total_ms": 1234.56789,
+        "prepare_ms": 0.000001,
+        "carry_ms": 0.002,
+        "prior_ms": 0.003,
+        "spline_ms": 0.004,
+        "early_exercise_ms": 0.005,
+        "audit_ms": 0.006,
+        "quote_fit_ms": 0.007,
+    });
+    assert_eq!(serde_json::to_value(timing).expect("encode timing"), json);
+    let decoded: Timing = serde_json::from_str(&json.to_string()).expect("decode timing");
+    assert_eq!(decoded, timing);
+    for bad in [-1.0, f64::MAX] {
+        json["total_ms"] = bad.into();
+        assert!(serde_json::from_value::<Timing>(json.clone()).is_err());
+    }
+}
+
+#[test]
+fn solver_status_preserves_json_names() {
+    for (status, name) in [
+        (SolverStatus::Solved, "Solved"),
+        (SolverStatus::AlmostSolved, "AlmostSolved"),
+    ] {
+        let encoded = serde_json::to_value(status).expect("encode solver status");
+        assert_eq!(encoded, name);
+        assert_eq!(
+            serde_json::from_value::<SolverStatus>(encoded).expect("decode solver status"),
+            status
+        );
+    }
 }
 
 #[test]
@@ -549,7 +627,7 @@ fn test_config_overrides_reach_the_fit() {
         ..FitConfig::default()
     };
     let fit = unfold_with(&chain, &cfg).unwrap();
-    assert_eq!(fit.diagnostics.eep_iterations, 2);
+    assert_eq!(fit.diagnostics.american_iterations, 2);
     let rates = fit.surface.carry().zero_rates().unwrap();
     assert!(rates.iter().any(|&r| r < 0.0));
     assert!(rates.iter().all(|&r| r <= 0.025 + 1e-8));
@@ -1224,8 +1302,8 @@ fn assert_same_fit_when_relabelled(chain: &OptionChain, relabelled: &OptionChain
     println!(
         "{} inside bid/ask: {:.6}% -> {:.6}%",
         chain.label.as_deref().unwrap_or("chain"),
-        base.diagnostics.inside_pct,
-        other.diagnostics.inside_pct
+        base.diagnostics.quote_fit.inside_spread_pct,
+        other.diagnostics.quote_fit.inside_spread_pct
     );
     assert_eq!(
         base.surface.carry().forwards(),
@@ -1235,7 +1313,10 @@ fn assert_same_fit_when_relabelled(chain: &OptionChain, relabelled: &OptionChain
         base.surface.carry().discount_factors(),
         other.surface.carry().discount_factors()
     );
-    assert_eq!(base.diagnostics.inside_pct, other.diagnostics.inside_pct);
+    assert_eq!(
+        base.diagnostics.quote_fit.inside_spread_pct,
+        other.diagnostics.quote_fit.inside_spread_pct
+    );
     for (j, expiry) in chain.expiries.iter().enumerate() {
         let contracts: Vec<_> = expiry.quotes.iter().map(|r| (r.kind, r.strike)).collect();
         assert_eq!(
@@ -1374,8 +1455,8 @@ fn test_quote_selection_contract_default_resolves_per_chain() {
         assert_eq!(base.surface.c_nodes(), explicit.surface.c_nodes(), "{name}");
         assert_eq!(base.surface.f_nodes(), explicit.surface.f_nodes(), "{name}");
         assert_eq!(
-            base.diagnostics.n_evaluated_quotes,
-            explicit.diagnostics.n_evaluated_quotes
+            base.diagnostics.quote_fit.n_evaluated_quotes,
+            explicit.diagnostics.quote_fit.n_evaluated_quotes
         );
         println!("{name} ContractDefault -> {expected:?}, prices and densities match");
     }
@@ -1431,8 +1512,8 @@ fn test_quote_selection_preserves_european_carry_and_drives_evaluation() {
             }
         }
         assert!(n_otm > 0 && n_otm < n_all);
-        assert_eq!(all.diagnostics.n_evaluated_quotes, n_all);
-        assert_eq!(otm.diagnostics.n_evaluated_quotes, n_otm);
+        assert_eq!(all.diagnostics.quote_fit.n_evaluated_quotes, n_all);
+        assert_eq!(otm.diagnostics.quote_fit.n_evaluated_quotes, n_otm);
         assert_eq!(
             evaluate_quote_fit(&otm.surface, &chain, 0.0).n_evaluated_quotes,
             n_otm

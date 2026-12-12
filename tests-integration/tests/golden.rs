@@ -334,19 +334,21 @@ fn verify_fixture(path: &Path) -> Result<(), String> {
     }
 
     // Stage 4: Fit quality & declared scenario assertions
-    if out.diagnostics.within_one_tick_pct + tol.w1t_drop_pct < exp.invariants.within_one_tick_pct {
+    if out.diagnostics.quote_fit.within_one_tick_pct + tol.w1t_drop_pct
+        < exp.invariants.within_one_tick_pct
+    {
         errs.push(format!(
             "w1t dropped: {:.1}% vs exp {:.1}%",
-            out.diagnostics.within_one_tick_pct, exp.invariants.within_one_tick_pct
+            out.diagnostics.quote_fit.within_one_tick_pct, exp.invariants.within_one_tick_pct
         ));
     }
     if let Some(min_w1t) = extra
         .min_w1t
-        .filter(|&m| out.diagnostics.within_one_tick_pct < m)
+        .filter(|&m| out.diagnostics.quote_fit.within_one_tick_pct < m)
     {
         errs.push(format!(
             "w1t {:.1}% < min_w1t {:.1}%",
-            out.diagnostics.within_one_tick_pct, min_w1t
+            out.diagnostics.quote_fit.within_one_tick_pct, min_w1t
         ));
     }
     if extra.require_d_eq_1 {
@@ -419,8 +421,8 @@ fn verify_fixture(path: &Path) -> Result<(), String> {
         max_dens_err,
         max_iv_vp,
         max_am_t,
-        out.diagnostics.within_one_tick_pct,
-        out.diagnostics.total_ms,
+        out.diagnostics.quote_fit.within_one_tick_pct,
+        out.diagnostics.timing.total.as_secs_f64() * 1000.0,
         if errs.is_empty() {
             String::new()
         } else {
