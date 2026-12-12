@@ -43,7 +43,7 @@ pub(super) fn build_common_x_grid(
         let k = (row.strike / carry.f[row.expiry]).ln();
         if k.is_finite() {
             listed.push(k);
-            if row.bid_ask().is_some() {
+            if row.spread().is_some() {
                 two_sided.push(k);
             }
         }

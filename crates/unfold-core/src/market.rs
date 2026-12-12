@@ -21,6 +21,7 @@ use crate::carry::CarryCurve;
 use crate::chain::OptionKind;
 use crate::chain::PreparedChain;
 use crate::chain::Row;
+use crate::chain::Spread;
 
 /// Carry and premiums change between American passes. Row indices always refer
 /// to the unfiltered chain, including single-sided quotes.
@@ -79,7 +80,7 @@ impl Outliers {
             let scale = carry.premium_scale(j);
             for i in rows {
                 let row = &chain.rows[i];
-                let Some((bid, ask)) = row.bid_ask() else {
+                let Some(Spread { bid, ask }) = row.spread() else {
                     continue;
                 };
                 let x = row.strike / carry.f[j];
@@ -114,7 +115,7 @@ impl Outliers {
     fn monotonicity(&mut self, rows: &[Row], outward: &[usize]) {
         let mut lowest_ask = f64::INFINITY;
         for &i in outward {
-            let (bid, ask) = rows[i].bid_ask().expect("two-sided OTM quote");
+            let Spread { bid, ask } = rows[i].spread().expect("two-sided OTM quote");
             let excess_ticks = (bid - lowest_ask) / rows[i].tick.max(1e-12);
             self.max_violation_ticks = self.max_violation_ticks.max(excess_ticks);
             if excess_ticks > 1.0 {

@@ -19,6 +19,7 @@ use super::CallBasis;
 use super::SplineConfig;
 use super::SplineGrid;
 use crate::chain::Row;
+use crate::chain::Spread;
 use crate::engine::ResolvedQuoteSelection;
 use crate::market::CalibrationQuotes;
 use crate::statistics::percentile_sorted;
@@ -148,8 +149,8 @@ pub(super) fn collect_quotes(
             midpoint: None,
         };
         // Only a two-sided spread can supply a noise scale and a midpoint target.
-        if let (Some((bid, ask)), Some(call_bid), Some(call_ask)) =
-            (row.bid_ask(), quote.bid, quote.ask)
+        if let (Some(Spread { bid, ask }), Some(call_bid), Some(call_ask)) =
+            (row.spread(), quote.bid, quote.ask)
         {
             let half_spread = 0.5 * (call_ask - call_bid).max(tick);
             let error = errors.as_ref().map_or(0.0, |v| v[i]);
