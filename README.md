@@ -2,7 +2,7 @@
 
 Unfold turns raw option bids and asks into an arbitrage-free price surface and a price distribution for each expiry. With paired calls and puts, it needs no external forward curve or quoted volatilities.
 
-[![CI][ci-badge]][ci-url] [![crates.io][crates-badge]][crates-url] [![docs.rs][docs-badge]][docs-url] [![Rust 1.85 or later][msrv-badge]][msrv-url] [![Apache-2.0 license][license-badge]][license-url]
+[![CI][ci-badge]][ci-url] [![crates.io][crates-badge]][crates-url] [![npm][npm-badge]][npm-url] [![PyPI][pypi-badge]][pypi-url] [![docs.rs][docs-badge]][docs-url] [![Rust 1.85 or later][msrv-badge]][msrv-url] [![Apache-2.0 license][license-badge]][license-url]
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="docs/images/option-chain-dark.png">
@@ -100,6 +100,10 @@ Licensed under the [Apache License, Version 2.0](LICENSE).
 [ci-url]: https://github.com/everett-labs/unfold/actions/workflows/ci.yml
 [crates-badge]: https://img.shields.io/crates/v/unfold-core?style=flat-square&label=crates.io
 [crates-url]: https://crates.io/crates/unfold-core
+[npm-badge]: https://img.shields.io/npm/v/@everett-labs/unfold-js?style=flat-square&label=npm
+[npm-url]: https://www.npmjs.com/package/@everett-labs/unfold-js
+[pypi-badge]: https://img.shields.io/pypi/v/unfold-py?style=flat-square&label=PyPI
+[pypi-url]: https://pypi.org/project/unfold-py/
 [docs-badge]: https://img.shields.io/docsrs/unfold-core?style=flat-square&label=docs.rs
 [docs-url]: https://docs.rs/unfold-core/
 [msrv-badge]: https://img.shields.io/badge/Rust-1.85%2B-586474?style=flat-square&logo=rust&logoColor=white

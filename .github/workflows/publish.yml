@@ -1,0 +1,103 @@
+# Copyright 2026 Everett Labs Developers
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+name: Publish
+run-name: ${{ inputs.publish && 'Publish' || 'Verify' }} unfold-py (artifact ${{ inputs.artifact_id }})
+on:
+  workflow_dispatch:
+    inputs:
+      artifact_id:
+        description: Artifact ID of the reviewed bindings archive
+        type: string
+        required: true
+      publish:
+        description: Upload unfold-py to PyPI (leave unchecked to verify only)
+        type: boolean
+        default: false
+
+permissions: {}
+
+jobs:
+  verify:
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-24.04
+    permissions:
+      actions: read
+    outputs:
+      run_id: ${{ steps.ci.outputs.run_id }}
+    steps:
+      - name: Match the tested sources to main
+        id: ci
+        env:
+          GH_TOKEN: ${{ github.token }}
+          ARTIFACT_ID: ${{ inputs.artifact_id }}
+        run: |
+          [[ $ARTIFACT_ID =~ ^[1-9][0-9]*$ ]]
+          api="repos/$GITHUB_REPOSITORY/actions"
+          run_id=$(gh api "$api/artifacts/$ARTIFACT_ID" | jq -er '
+            select(.name == "bindings" and .expired == false) | .workflow_run.id')
+          sha=$(gh api "$api/runs/$run_id" | jq -er '
+            select(.path == ".github/workflows/ci.yml" and .event == "workflow_dispatch"
+              and .conclusion == "success" and .head_repository.full_name == env.GITHUB_REPOSITORY)
+            | .head_sha')
+
+          # A release branch may have been squash-merged. Allow changes to the
+          # publishing workflow and the two READMEs outside the packages.
+          if [[ $sha != "$GITHUB_SHA" ]]; then
+            git init -q
+            git fetch -q --no-tags --depth=1 "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY.git" "$sha" "$GITHUB_SHA"
+            git diff --exit-code --name-only "$sha" "$GITHUB_SHA" -- . \
+              ':!README.md' ':!bindings/README.md' ':!.github/workflows/publish.yml'
+          fi
+
+          echo "run_id=$run_id" >> "$GITHUB_OUTPUT"
+
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          github-token: ${{ github.token }}
+          run-id: ${{ steps.ci.outputs.run_id }}
+          artifact-ids: ${{ inputs.artifact_id }}
+          path: packages
+      - name: Check the Python release files
+        working-directory: packages/python
+        shell: bash
+        run: |
+          shopt -s nullglob dotglob
+          sources=(unfold_py-*.tar.gz)
+          [[ ${#sources[@]} == 1 ]]
+          wheels=("${sources[0]%.tar.gz}"-cp39-abi3-*.whl)
+          files=(*)
+          [[ ${#wheels[@]} == 5 && ${#files[@]} == 6 ]]
+          sha256sum "${files[@]}" | sed 's/^/    /' | tee -a "$GITHUB_STEP_SUMMARY"
+
+  pypi:
+    needs: verify
+    if: inputs.publish
+    runs-on: ubuntu-24.04
+    environment:
+      name: pypi
+      url: https://pypi.org/project/unfold-py/
+    permissions:
+      actions: read
+      id-token: write
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          github-token: ${{ github.token }}
+          run-id: ${{ needs.verify.outputs.run_id }}
+          artifact-ids: ${{ inputs.artifact_id }}
+          path: packages
+      - uses: pypa/gh-action-pypi-publish@7245906fb61fa33a13554f9d5fb856fe61758086 # release/v1
+        with:
+          packages-dir: packages/python/
