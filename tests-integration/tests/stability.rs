@@ -26,13 +26,13 @@ use std::path::Path;
 use std::path::PathBuf;
 
 use serde::Deserialize;
+use tests_integration::reference_call;
 use unfold_core::ContractSpec;
 use unfold_core::ExerciseStyle;
 use unfold_core::ExpiryQuotes;
 use unfold_core::OptionChain;
 use unfold_core::OptionKind;
 use unfold_core::Quote;
-use unfold_core::black::normalized_call_from_w;
 use unfold_core::unfold;
 
 #[derive(Deserialize)]
@@ -94,7 +94,7 @@ fn test_conflict_ramp_smoothness() {
             let x = k / f;
             let lk = x.ln();
             let sig = 0.25 + 0.30 * (-lk).max(0.0) + 0.15 * lk * lk;
-            d * f * normalized_call_from_w(x, sig * sig * t)
+            d * f * reference_call(x, sig * sig * t)
         })
         .collect();
     let p_true: Vec<f64> = ks

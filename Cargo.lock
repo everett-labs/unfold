@@ -532,6 +532,7 @@ dependencies = [
 name = "tests-integration"
 version = "0.0.0"
 dependencies = [
+ "libm",
  "serde",
  "serde_json",
  "unfold-core",

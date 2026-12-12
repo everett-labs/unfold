@@ -18,9 +18,9 @@
 //! term structures, and smooth implied volatility manifolds directly from raw option `bid/ask`
 //! quotes.
 
-pub mod american;
+mod american;
 pub mod audit;
-pub mod black;
+mod black;
 pub mod carry;
 pub mod chain;
 pub mod engine;
@@ -29,7 +29,7 @@ mod expiry;
 pub(crate) mod pchip;
 mod prior;
 pub(crate) mod sparse;
-pub mod spline_qp;
+mod spline_qp;
 mod validation;
 
 pub use american::AmericanConfig;

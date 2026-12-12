@@ -22,10 +22,10 @@ use std::path::Path;
 use std::path::PathBuf;
 
 use serde::Deserialize;
+use tests_integration::reference_call;
 use unfold_core::OptionChain;
 use unfold_core::OptionKind::Call;
 use unfold_core::OptionKind::Put;
-use unfold_core::black::normalized_call_from_w;
 use unfold_core::unfold;
 
 #[derive(Deserialize)]
@@ -223,7 +223,7 @@ fn verify_fixture(path: &Path) -> Result<(), String> {
             if iv_got.is_finite() {
                 let x_actual = k / forwards[j];
                 let c_actual = pricer.european_price(Call, x_actual);
-                let c_rt = normalized_call_from_w(x_actual, iv_got * iv_got * tj);
+                let c_rt = reference_call(x_actual, iv_got * iv_got * tj);
                 let rt_err = (c_rt - c_actual).abs();
                 if !rt_err.is_finite() || rt_err > 1e-8 {
                     errs.push(format!(

@@ -21,19 +21,19 @@ const INV_SQRT_2PI: f64 = 0.3989422804014327; // 1 / sqrt(2 * pi)
 
 /// Standard normal probability density function `phi(x)`.
 #[inline]
-pub fn norm_pdf(x: f64) -> f64 {
+fn norm_pdf(x: f64) -> f64 {
     INV_SQRT_2PI * (-0.5 * x * x).exp()
 }
 
 /// Standard normal cumulative distribution function `Phi(x)` accurate to ~1e-15 across tails.
 #[inline]
-pub fn norm_cdf(x: f64) -> f64 {
+pub(crate) fn norm_cdf(x: f64) -> f64 {
     0.5 * libm::erfc(-x * FRAC_1_SQRT_2)
 }
 
 /// Normalized Black-76 call price `c(x, w) = C / (D * F)` where `x = K / F` and `w = sigma^2 * T`.
 #[inline]
-pub fn normalized_call_from_w(x: f64, w: f64) -> f64 {
+pub(crate) fn normalized_call_from_w(x: f64, w: f64) -> f64 {
     let intrinsic = (1.0 - x).max(0.0);
     if w <= 1e-16 || x <= 0.0 {
         return intrinsic;
@@ -53,7 +53,7 @@ pub fn normalized_call_from_w(x: f64, w: f64) -> f64 {
 
 /// Normalized Black-76 put price `p(x, w) = P / (D * F) = c(x, w) + x - 1`.
 #[inline]
-pub fn normalized_put_from_w(x: f64, w: f64) -> f64 {
+fn normalized_put_from_w(x: f64, w: f64) -> f64 {
     let intrinsic = (x - 1.0).max(0.0);
     if w <= 1e-16 || x <= 0.0 {
         return intrinsic;
@@ -73,7 +73,7 @@ pub fn normalized_put_from_w(x: f64, w: f64) -> f64 {
 
 /// `dc / d(sigma) = sqrt(T) * phi(d1)` for normalized call price `c = C / (D * F)`.
 #[inline]
-pub fn normalized_vega_sigma(x: f64, w: f64, t: f64) -> f64 {
+pub(crate) fn normalized_vega_sigma(x: f64, w: f64, t: f64) -> f64 {
     if w <= 1e-16 || x <= 0.0 || t <= 0.0 {
         return 0.0;
     }
@@ -82,19 +82,9 @@ pub fn normalized_vega_sigma(x: f64, w: f64, t: f64) -> f64 {
     t.sqrt() * norm_pdf(d1)
 }
 
-/// `dc / ds` where `s = sqrt(w) = sigma * sqrt(T)`.
-#[inline]
-pub fn normalized_vega_s(x: f64, s: f64) -> f64 {
-    if s <= 1e-12 || x <= 0.0 {
-        return 0.0;
-    }
-    let d1 = -x.ln() / s + 0.5 * s;
-    norm_pdf(d1)
-}
-
 /// Black-76 European option price: `D * F * c(K/F, sigma^2 T)` (or put).
 #[inline]
-pub fn black_price(f: f64, k: f64, t: f64, sigma: f64, d: f64, is_call: bool) -> f64 {
+pub(crate) fn black_price(f: f64, k: f64, t: f64, sigma: f64, d: f64, is_call: bool) -> f64 {
     let x = k / f;
     let w = sigma * sigma * t;
     let norm = if is_call {
@@ -109,7 +99,7 @@ pub fn black_price(f: f64, k: f64, t: f64, sigma: f64, d: f64, is_call: bool) ->
 ///
 /// Uses OTM time-value coordinates + safeguarded Halley/log-Newton + bisection fallback.
 /// Returns `f64::NAN` if `c` violates static arbitrage bounds `(1 - x)^+ <= c < 1`.
-pub fn implied_s_from_normalized_call(x: f64, c: f64) -> f64 {
+pub(crate) fn implied_s_from_normalized_call(x: f64, c: f64) -> f64 {
     if !(x.is_finite() && c.is_finite()) || x <= 0.0 {
         return f64::NAN;
     }
@@ -194,7 +184,7 @@ pub fn implied_s_from_normalized_call(x: f64, c: f64) -> f64 {
 
 /// Invert normalized call price `c(x, sigma^2 T) -> annualized implied volatility sigma`.
 #[inline]
-pub fn implied_vol_from_normalized_call(x: f64, c: f64, t: f64) -> f64 {
+pub(crate) fn implied_vol_from_normalized_call(x: f64, c: f64, t: f64) -> f64 {
     if t <= 0.0 {
         return f64::NAN;
     }
@@ -203,7 +193,7 @@ pub fn implied_vol_from_normalized_call(x: f64, c: f64, t: f64) -> f64 {
 
 /// Clamped 1D linear interpolation.
 #[inline]
-pub fn interp_clamped(x: f64, xp: &[f64], fp: &[f64]) -> f64 {
+pub(crate) fn interp_clamped(x: f64, xp: &[f64], fp: &[f64]) -> f64 {
     let n = xp.len();
     debug_assert_eq!(n, fp.len());
     if n == 0 {

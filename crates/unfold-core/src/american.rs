@@ -18,7 +18,7 @@
 //! - Escrowed discrete dividends with exact intra-step ex-dividend stopping (tau_k^- Calls, tau_k^+
 //!   Puts)
 //! - Time-consistent forward term structure `(t_knots, D_knots, A_tilde_knots)`
-//! - Strike-specific variance clock `W_k(K)` guaranteeing Bellman optimality across maturities
+//! - Optional ATM variance clock shared across strikes for a given expiry
 //! - C^inf smoothly blended control variate (zero discontinuity at immediate-exercise boundary)
 
 use std::alloc::Layout;
@@ -111,14 +111,14 @@ fn bs_step(s: f64, k: f64, dt: f64, r: f64, q: f64, sig: f64, is_call: bool) -> 
 }
 
 /// Optional term-structure carry schedule `(t_knots, D_knots, A_tilde_knots)`.
-pub struct CarryScheduleRef<'a> {
-    pub t_knots: &'a [f64],
-    pub log_d: Vec<f64>,
-    pub log_at: Vec<f64>,
+pub(crate) struct CarryScheduleRef<'a> {
+    t_knots: &'a [f64],
+    log_d: Vec<f64>,
+    log_at: Vec<f64>,
 }
 
 impl<'a> CarryScheduleRef<'a> {
-    pub fn new(t_knots: &'a [f64], d_knots: &[f64], at_knots: &[f64]) -> Self {
+    pub(crate) fn new(t_knots: &'a [f64], d_knots: &[f64], at_knots: &[f64]) -> Self {
         Self {
             t_knots,
             log_d: d_knots.iter().map(|&v| v.max(1e-12).ln()).collect(),
@@ -127,12 +127,12 @@ impl<'a> CarryScheduleRef<'a> {
     }
 
     #[inline]
-    pub fn interp_d(&self, t: f64) -> f64 {
+    fn interp_d(&self, t: f64) -> f64 {
         interp_clamped(t, self.t_knots, &self.log_d).exp()
     }
 
     #[inline]
-    pub fn interp_at(&self, t: f64) -> f64 {
+    fn interp_at(&self, t: f64) -> f64 {
         interp_clamped(t, self.t_knots, &self.log_at).exp()
     }
 }
@@ -140,7 +140,7 @@ impl<'a> CarryScheduleRef<'a> {
 /// Compute `(V_american, V_european_black, EEP)` for a single option using time-consistent BBS
 /// tree.
 #[expect(clippy::too_many_arguments)]
-pub fn american_eep_single(
+pub(crate) fn american_eep_single(
     s0: f64,
     k: f64,
     t: f64,
@@ -152,7 +152,7 @@ pub fn american_eep_single(
     div_schedule: &[(f64, f64)],
     f_target: Option<f64>,
     carry_sched: Option<&CarryScheduleRef<'_>>,
-    var_sched: Option<(&[f64], &[f64])>, // (t_knots, W_knots) for this strike
+    var_sched: Option<(&[f64], &[f64])>, // (times, cumulative ATM variances)
 ) -> (f64, f64, f64) {
     let use_ts = carry_sched.is_some() && t > 1e-10;
     let divs_raw: Vec<(f64, f64)> = div_schedule
@@ -437,3 +437,6 @@ pub fn american_eep_single(
     let eep_out = (v_amer_out - v_euro_bs).max(0.0);
     (v_amer_out, v_euro_bs, eep_out)
 }
+
+#[cfg(test)]
+mod tests;
