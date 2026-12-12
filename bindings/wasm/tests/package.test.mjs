@@ -10,15 +10,17 @@ test("install the archive offline, check public types and run both Node examples
   const dir = mkdtempSync(join(tmpdir(), "unfold-consumer-"));
   t.after(() => rmSync(dir, { recursive: true, force: true }));
   const npm = ["--offline", "--ignore-scripts", "--no-audit", "--no-fund", "--cache", join(dir, "cache")];
+  const archive = process.env.UNFOLD_TARBALL ? resolve(process.env.UNFOLD_TARBALL) : undefined;
   const [pkg] = JSON.parse(execFileSync("npm", [
-    "pack", ...npm, "--json", "--pack-destination", dir,
+    "pack", archive ?? ".", ...npm, "--json", "--pack-destination", dir,
   ], { encoding: "utf8" }));
   assert.equal(pkg.name, "@everett-labs/unfold-core");
+  assert.equal(pkg.version, JSON.parse(readFileSync("package.json", "utf8")).version);
   for (const entry of ["index.js", "node.js", "index.d.ts", "unfold.wasm", "LICENSE", "THIRD-PARTY-NOTICES"]) {
     assert.ok(pkg.files.some(f => f.path === "dist/" + entry), entry);
   }
   writeFileSync(join(dir, "package.json"), '{"private":true,"type":"module"}');
-  execFileSync("npm", ["install", ...npm, "./" + pkg.filename], { cwd: dir });
+  execFileSync("npm", ["install", ...npm, archive ?? "./" + pkg.filename], { cwd: dir });
   const root = join(dir, "node_modules", pkg.name);
   const installed = file => readFileSync(join(root, file));
   for (const { path } of pkg.files) {

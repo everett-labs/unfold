@@ -20,11 +20,20 @@ account for the audited five-minute case on x86-64.
 
 ## Releases
 
-Development and pull requests use the local Rust core. To rehearse a release with
-Python 3.11+, run `python3 bindings/prepare_release.py target/release-src`.
-Build from `target/release-src/bindings` to use the exact locked crates.io version.
+Pushes and PRs test the local Rust core. Manual [CI](../.github/workflows/ci.yml)
+runs build both bindings against the exact locked version on crates.io. Only the
+staged npm package drops `private`. CI never publishes.
 
-Run the [Python workflow](../.github/workflows/publish-python.yml) manually for a dry run.
-Only a matching `python-vX.Y.Z` tag publishes the tested sdist and wheels.
-Configure PyPI Trusted Publishing for `publish-python.yml` and the `pypi` environment
-first. The npm package remains private.
+1. Set the release versions in `python/Cargo.toml` and `wasm/package.json` and update
+   their lockfiles. Run **Actions → CI → Run workflow** on that revision.
+2. After **Required** passes, extract the `bindings` artifact into an empty directory.
+   Verify the versions, five wheels, one sdist and one npm archive.
+3. Check the archives before uploading them from that directory.
+
+| Registry | Check | Publish |
+| --- | --- | --- |
+| PyPI | `python -m twine check --strict python/*` | `python -m twine upload python/*` |
+| npm | `npm publish ./npm/*.tgz --access public --dry-run` | `npm publish ./npm/*.tgz --access public` |
+
+To stage the sources locally with Python 3.11+, run
+`python3 bindings/prepare_release.py target/release-src` from the repository root.
