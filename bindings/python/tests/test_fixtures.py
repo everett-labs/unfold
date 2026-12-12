@@ -1,0 +1,164 @@
+"""Fit the repository's full option chains without a format adapter."""
+
+import json
+import unittest
+from copy import deepcopy
+from dataclasses import FrozenInstanceError, asdict
+from pathlib import Path
+
+from unfold_core import CarryCurve, CarrySource, ImpliedDividend, InvalidInputError, unfold
+
+from examples.quickstart import chain as quickstart
+
+FIXTURES = Path(__file__).resolve().parents[3] / "fixtures"
+
+
+def read(name):
+    return json.loads((FIXTURES / name).read_text(encoding="utf-8"))
+
+
+class FixtureTests(unittest.TestCase):
+    def test_inputs_in_reverse_order(self):
+        for item in read("manifest.json")["fixtures"]:
+            with self.subTest(name=item["name"]):
+                chain = read(item["file"])["input"]
+                expiries = chain["expiries"]
+                expiries.reverse()
+                before = deepcopy(chain)
+                result = unfold(chain)
+                self.assertEqual(chain, before)
+                self.assertEqual(result.diagnostics.n_expiries, len(expiries))
+                self.assertEqual(
+                    result.diagnostics.n_quotes, sum(len(e["quotes"]) for e in expiries)
+                )
+                self.assertIn(result.diagnostics.solver_status, ("Solved", "AlmostSolved"))
+                self.assertTrue(result.audit.passed)
+                surface = result.surface
+                carry = surface.carry
+                self.assertEqual(len(surface.expiries), len(expiries))
+                self.assertEqual(carry.labels, tuple(e.label for e in surface.expiries))
+                self.assertEqual(carry.maturities, tuple(e.maturity for e in surface.expiries))
+                self.assertEqual(carry.forwards, tuple(e.forward for e in surface.expiries))
+                self.assertEqual(carry.sources, tuple(e.carry_source for e in surface.expiries))
+                for column, key in (
+                    (carry.discount_factors, "discount_factor"),
+                    (carry.prepaid_forwards, "prepaid_forward"),
+                    (carry.zero_rates, "zero_rate"),
+                    (carry.implied_yields, "implied_yield"),
+                ):
+                    scalars = tuple(getattr(e, key) for e in surface.expiries)
+                    self.assertEqual(column, None if all(v is None for v in scalars) else scalars)
+                for i, expected in enumerate(sorted(expiries, key=lambda e: e["maturity"])):
+                    e = surface.expiry(i)
+                    self.assertEqual(e.maturity, expected["maturity"])
+                    self.assertEqual(e.label, expected.get("label"))
+                    if e.label is not None:
+                        self.assertEqual(surface.expiry_by_label(e.label).maturity, e.maturity)
+                    k = e.forward
+                    data = e.sample([k])
+                    self.assertEqual(data["iv"], [e.atm_iv])
+                    self.assertEqual(e.total_variance(k), e.atm_total_variance)
+                    self.assertEqual(data["density"], [e.distribution.density(k)])
+                    self.assertEqual(data["call"], [e.price("call", k)])
+                    self.assertEqual(data["put"], [e.price("put", k)])
+                    self.assertEqual(
+                        e.pricer().prices([("put", k), ("call", k)]),
+                        [data["put"][0], data["call"][0]],
+                    )
+
+    def test_unordered_error_indices_refer_to_input(self):
+        chain = read("syn_american_discrete_div.json")["input"]
+        chain["expiries"].reverse()
+        chain["expiries"][1]["quotes"][2].update(bid=1, ask=0.5)
+        with self.assertRaisesRegex(
+            InvalidInputError, r"expiries\[1\].quotes\[2\].*bid exceeds ask"
+        ):
+            unfold(chain)
+
+    def test_distinct_audit_and_quote_fit_reports(self):
+        american = unfold(read("syn_american_discrete_div.json")["input"])
+        check = american.audit.american_calendar
+        self.assertTrue(check.passed)
+        self.assertEqual((check.checked_pairs, check.total_pairs), (1, 4))
+        self.assertEqual(american.diagnostics.n_quotes, 227)
+        self.assertEqual(american.diagnostics.quote_fit.n_evaluated_quotes, 222)
+        dirty = unfold(read("syn_dirty_parity_and_poison.json")["input"])
+        self.assertTrue(dirty.audit.passed)
+        metric = dirty.diagnostics.quote_fit
+        self.assertEqual(metric.n_evaluated_quotes, 27)
+        self.assertAlmostEqual(metric.inside_spread_pct, 100 * 24 / 27)
+
+
+class CarryTests(unittest.TestCase):
+    def test_empty_schedule_and_immutable_snapshot(self):
+        curve = unfold(quickstart).surface.carry
+        self.assertIsInstance(curve, CarryCurve)
+        self.assertEqual(curve.labels, (None,))
+        self.assertEqual(curve.dividends, ())
+        self.assertEqual(curve.sources, (CarrySource("joint_fit", 5, None),))
+        self.assertAlmostEqual(curve.spot, 99.00002088637665)
+        self.assertAlmostEqual(curve.prepaid_forwards[0], 99.00002029749707)
+        self.assertAlmostEqual(curve.implied_yields[0], 2.379310888726954e-08, places=10)
+        with self.assertRaises(FrozenInstanceError):
+            curve.spot = 1
+        with self.assertRaises(TypeError):
+            curve.forwards[0] = 1
+        with self.assertRaises(FrozenInstanceError):
+            curve.sources[0].parity_pairs = 1
+
+    def test_dividend_window_is_independent_of_expiry_indices(self):
+        chain = read("syn_american_discrete_div.json")["input"]
+        chain["expiries"].reverse()
+        curve = unfold(chain).surface.carry
+        (event,) = curve.dividends
+        self.assertIsInstance(event, ImpliedDividend)
+        self.assertEqual((event.earliest, event.latest), curve.maturities[:2])
+        self.assertAlmostEqual(event.estimated_time, 0.0876712329)
+        self.assertAlmostEqual(event.present_value, 0.3870921931638455)
+        self.assertAlmostEqual(event.estimated_cash, 0.387733689538337)
+        with self.assertRaises(FrozenInstanceError):
+            event.estimated_cash = 0
+        # The public records can be converted to the same JSON columns as JS.
+        data = json.loads(json.dumps(asdict(curve), allow_nan=False))
+        self.assertEqual(data["dividends"], [asdict(event)])
+
+    def test_zero_weight_and_unavailable_columns(self):
+        futures = unfold(read("ext_limit_up_fut.json")["input"]).surface.carry
+        self.assertEqual(futures.sources[0], CarrySource("joint_fit", 9, 0.0))
+        self.assertIsNone(futures.spot)
+        self.assertIsNotNone(futures.discount_factors)
+        self.assertIsNone(futures.implied_yields)
+        self.assertIsNone(futures.dividends)
+        for name in ("syn_crypto_inverse_pure", "syn_futures_style_margin"):
+            result = unfold(read(name + ".json")["input"])
+            self.assertEqual(result.surface.quote_selection, "otm_only")
+            curve = result.surface.carry
+            self.assertIsNone(curve.zero_rates)
+            self.assertIsNone(curve.discount_factors)
+            self.assertIsNone(curve.prepaid_forwards)
+            self.assertIsNone(curve.implied_yields)
+            self.assertIsNone(curve.dividends)
+            if name == "syn_futures_style_margin":
+                self.assertEqual(curve.sources[0].public_forward_weight, 5000.0)
+
+    def test_inverse_forward_sources(self):
+        chain = read("syn_crypto_inverse_pure.json")["input"]
+        curve = unfold(chain).surface.carry
+        self.assertEqual(curve.spot, 50000)
+        self.assertEqual(curve.sources, (CarrySource("inverse_parity", None, None),) * 3)
+        self.assertIsNone(unfold(dict(chain, spot_ref=None)).surface.carry.spot)
+
+        for expiry in chain["expiries"]:
+            expiry["quotes"] = [q for q in expiry["quotes"] if q["kind"] == "call"]
+        for indices, kinds in [
+            ((), ["spot_reference"] * 3),
+            ((1,), ["flat_extrapolation", "public_forward", "flat_extrapolation"]),
+            ((0, 2), ["public_forward", "interpolated", "public_forward"]),
+        ]:
+            with self.subTest(indices=indices):
+                for i, expiry in enumerate(chain["expiries"]):
+                    expiry["public_forward"] = curve.forwards[i] if i in indices else None
+                carry = unfold(chain).surface.carry
+                self.assertEqual(carry.sources, tuple(CarrySource(k, None, None) for k in kinds))
+                if not indices:
+                    self.assertEqual(carry.forwards, (carry.spot,) * 3)

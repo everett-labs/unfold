@@ -1,0 +1,259 @@
+// Copyright 2026 Everett Labs Developers
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+//! Read-only views. Each expiry owns a handle to the immutable surface.
+
+use std::sync::Arc;
+
+use pyo3::exceptions::PyOverflowError;
+use pyo3::exceptions::PyTypeError;
+use pyo3::prelude::*;
+use pyo3::types::PyBool;
+use pyo3::types::PyDict;
+use pythonize::pythonize;
+use unfold_bindings::CarryCurve;
+use unfold_bindings::CarrySource;
+use unfold_core::QuoteSelection;
+
+use crate::distribution::Distribution;
+use crate::error::python_error;
+use crate::input;
+use crate::input::Number;
+use crate::pricer;
+use crate::pricer::Pricer;
+use crate::sample;
+
+/// The fitted surface, with expiries in increasing maturity order.
+#[pyclass(frozen, module = "unfold_core")]
+#[derive(Clone)]
+pub(crate) struct Surface(Arc<unfold_core::Surface>);
+
+impl Surface {
+    pub(crate) fn new(surface: unfold_core::Surface) -> Self {
+        Self(Arc::new(surface))
+    }
+
+    fn at(&self, index: usize) -> Expiry {
+        Expiry {
+            surface: self.clone(),
+            index,
+        }
+    }
+}
+
+#[pymethods]
+impl Surface {
+    /// Return the expiry at a zero-based index, or None if out of range.
+    fn expiry(&self, index: &Bound<'_, PyAny>) -> PyResult<Option<Expiry>> {
+        if index.is_instance_of::<PyBool>() {
+            return Ok(None);
+        }
+        let i = match index.extract::<usize>() {
+            Err(err)
+                if err.is_instance_of::<PyOverflowError>(index.py())
+                    || err.is_instance_of::<PyTypeError>(index.py()) =>
+            {
+                return Ok(None);
+            }
+            other => other?,
+        };
+        Ok(self.0.expiry(i).map(|_| self.at(i)))
+    }
+
+    /// Exact, case-sensitive lookup. Unlabelled expiries are skipped.
+    fn expiry_by_label(&self, label: Option<&str>) -> Option<Expiry> {
+        let label = label?;
+        self.0
+            .expiries()
+            .position(|e| e.label() == Some(label))
+            .map(|i| self.at(i))
+    }
+
+    /// A fresh list in increasing maturity order.
+    #[getter]
+    fn expiries(&self) -> Vec<Expiry> {
+        (0..self.0.n_expiries()).map(|i| self.at(i)).collect()
+    }
+
+    /// An immutable snapshot of the carry columns and inferred dividend windows.
+    #[getter]
+    fn carry<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
+        let curve = CarryCurve::from(self.0.carry());
+        py.import("unfold_core._reports")?
+            .call_method1("carry_curve", (pythonize(py, &curve)?,))
+    }
+
+    /// Resolved contract conventions, including premium style.
+    #[getter]
+    fn spec<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
+        Ok(pythonize(py, &self.0.spec())?)
+    }
+
+    /// Applied selection rule for repricing quotes on this surface.
+    #[getter]
+    fn quote_selection(&self) -> &'static str {
+        match self.0.quote_selection() {
+            QuoteSelection::All => "all",
+            QuoteSelection::OtmOnly => "otm_only",
+            QuoteSelection::ContractDefault => unreachable!("selection resolved when fitting"),
+        }
+    }
+}
+
+/// Prices, implied volatility and distribution at one fitted maturity.
+#[pyclass(frozen, module = "unfold_core")]
+#[derive(Clone)]
+pub(crate) struct Expiry {
+    surface: Surface,
+    index: usize,
+}
+
+impl Expiry {
+    pub(crate) fn view(&self) -> unfold_core::Expiry<'_> {
+        self.surface
+            .0
+            .expiry(self.index)
+            .expect("index from this immutable surface")
+    }
+}
+
+#[pymethods]
+impl Expiry {
+    #[getter]
+    fn label(&self) -> Option<&str> {
+        self.view().label()
+    }
+
+    /// Time to expiry in years.
+    #[getter]
+    fn maturity(&self) -> f64 {
+        self.view().maturity()
+    }
+
+    /// Forward in the same units as the strike.
+    #[getter]
+    fn forward(&self) -> f64 {
+        self.view().forward()
+    }
+
+    /// Discount factor for upfront linear contracts, otherwise None.
+    #[getter]
+    fn discount_factor(&self) -> Option<f64> {
+        self.view().discount_factor()
+    }
+
+    /// Discounted forward for upfront linear contracts, otherwise None.
+    #[getter]
+    fn prepaid_forward(&self) -> Option<f64> {
+        self.view().prepaid_forward()
+    }
+
+    /// Total yield including discrete dividends, available for linear spot only.
+    #[getter]
+    fn implied_yield(&self) -> Option<f64> {
+        self.view().implied_yield()
+    }
+
+    /// How the forward was obtained for this maturity.
+    #[getter]
+    fn carry_source<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
+        let source = CarrySource::from(self.view().carry_source());
+        let fields = pythonize(py, &source)?.cast_into::<PyDict>()?;
+        py.import("unfold_core._reports")?
+            .getattr("CarrySource")?
+            .call((), Some(&fields))
+    }
+
+    /// Continuously compounded zero rate as a decimal, or None.
+    #[getter]
+    fn zero_rate(&self) -> Option<f64> {
+        self.view().zero_rate()
+    }
+
+    /// Annualized implied volatility at the forward as a decimal, or None.
+    #[getter]
+    fn atm_iv(&self) -> Option<f64> {
+        self.view().atm_iv()
+    }
+
+    /// Total implied variance at the forward, or None if strict IV is unavailable.
+    #[getter]
+    fn atm_total_variance(&self) -> Option<f64> {
+        self.view().atm_total_variance()
+    }
+
+    /// Create a reusable pricer. Omit min_tree_steps to use the fitted minimum.
+    #[pyo3(signature = (*, min_tree_steps=None))]
+    fn pricer(&self, min_tree_steps: Option<Number<usize>>) -> PyResult<Pricer> {
+        Pricer::new(self.clone(), min_tree_steps.map(|s| s.0))
+    }
+
+    /// Premium in contract units under the fitted exercise convention.
+    fn price(&self, py: Python<'_>, kind: &str, strike: Number) -> PyResult<f64> {
+        let kind = input::kind(kind, "kind")?;
+        py.detach(|| self.view().price(kind, strike.0))
+            .map_err(python_error)
+    }
+
+    /// Price (kind, strike) tuples in input order, including repeated contracts.
+    fn prices(&self, contracts: &Bound<'_, PyAny>) -> PyResult<Vec<f64>> {
+        pricer::prices(&self.view().pricer(), contracts)
+    }
+
+    /// Premium under European exercise, including for American contracts.
+    fn european_price(&self, kind: &str, strike: Number) -> PyResult<f64> {
+        self.view()
+            .european_price(input::kind(kind, "kind")?, strike.0)
+            .map_err(python_error)
+    }
+
+    /// Price less the European price, including any intrinsic value floor.
+    fn early_exercise_premium(&self, py: Python<'_>, kind: &str, strike: Number) -> PyResult<f64> {
+        let kind = input::kind(kind, "kind")?;
+        py.detach(|| self.view().early_exercise_premium(kind, strike.0))
+            .map_err(python_error)
+    }
+
+    /// Annualized Black-76 volatility as a decimal, or None if unavailable.
+    fn iv(&self, strike: Number) -> PyResult<Option<f64>> {
+        self.view().iv(strike.0).map_err(python_error)
+    }
+
+    /// European-equivalent IV blended into the wing prior at low time value.
+    fn iv_smoothed(&self, strike: Number) -> PyResult<f64> {
+        self.view().iv_smoothed(strike.0).map_err(python_error)
+    }
+
+    /// Implied variance to expiry, or None if IV is unavailable.
+    fn total_variance(&self, strike: Number) -> PyResult<Option<f64>> {
+        self.view().total_variance(strike.0).map_err(python_error)
+    }
+
+    /// Sample positive strikes in order. By default return strike, call, put,
+    /// iv and density. Other selectable fields are cdf, prob_above and total_variance.
+    #[pyo3(signature = (strikes, *, fields=None))]
+    fn sample<'py>(
+        &self,
+        strikes: &Bound<'py, PyAny>,
+        fields: Option<&Bound<'py, PyAny>>,
+    ) -> PyResult<Bound<'py, PyDict>> {
+        sample::sample(self.view(), strikes, fields)
+    }
+
+    /// Risk-neutral distribution in terminal price units.
+    #[getter]
+    fn distribution(&self) -> Distribution {
+        Distribution::new(self.clone())
+    }
+}

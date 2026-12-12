@@ -1,0 +1,58 @@
+# Copyright 2026 Everett Labs Developers
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+[build-system]
+build-backend = "maturin"
+requires = ["maturin>=1.16,<2"]
+
+[project]
+authors = [{ name = "Everett Labs Developers" }]
+classifiers = [
+  "Programming Language :: Python :: 3",
+  "Programming Language :: Python :: Implementation :: CPython",
+  "Programming Language :: Rust",
+  "Topic :: Office/Business :: Financial",
+  "Topic :: Scientific/Engineering :: Mathematics",
+]
+description = "Fit option bid/ask quotes and query prices, volatility and risk-neutral distributions."
+dynamic = ["version"]
+keywords = ["options", "volatility", "pricing", "probability"]
+license = "Apache-2.0"
+license-files = ["LICENSE", "THIRD_PARTY_NOTICES.txt"]
+name = "unfold-core"
+readme = "README.md"
+requires-python = ">=3.9"
+
+[project.urls]
+Issues = "https://github.com/everett-labs/unfold/issues"
+Repository = "https://github.com/everett-labs/unfold"
+
+[tool.maturin]
+exclude = ["**/shared/Cargo.lock", "**/unfold-core/examples/**"]
+locked = true
+module-name = "unfold_core._native"
+python-source = "python"
+strip = true
+
+[tool.maturin.sbom]
+# The generated Cargo report embeds absolute paths to local crates.
+rust = false
+
+[tool.ruff]
+line-length = 100
+target-version = "py39"
+
+[tool.ruff.lint.pyupgrade]
+# Keep the public dataclasses introspectable with get_type_hints on Python 3.9.
+keep-runtime-typing = true

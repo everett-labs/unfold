@@ -1,0 +1,7 @@
+/.venv/
+/target/
+__pycache__/
+*.so
+*.pyd
+.mypy_cache/
+.ruff_cache/
