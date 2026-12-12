@@ -24,9 +24,9 @@ use unfold_core::ExerciseStyle;
 use unfold_core::ExpiryQuotes;
 use unfold_core::FitConfig;
 use unfold_core::OptionChain;
-use unfold_core::OptionSide;
+use unfold_core::OptionKind;
 use unfold_core::Quote;
-use unfold_core::QuoteSide;
+use unfold_core::QuoteSelection;
 use unfold_core::SettlementKind;
 use unfold_core::UnderlyingKind;
 use unfold_core::evaluate_quote_fit;
@@ -49,7 +49,7 @@ fn load_fixture(name: &str) -> OptionChain {
 }
 
 #[test]
-fn test_fixture_quote_sides_survive_import() {
+fn test_fixture_bid_ask_prices_survive_import() {
     let mut total = 0;
     let mut ask_only = 0;
     for (name, rows, missing_bids) in [
@@ -110,12 +110,12 @@ fn test_mixed_ticks_in_quote_fit() {
     for (row, tick) in chain.expiries[0].quotes.iter_mut().zip([0.01, 0.05]) {
         row.tick = Some(tick);
         let bid =
-            surface.european_price_slice_scalar(0, row.strike, row.side == OptionSide::Call) + 0.02;
+            surface.european_price_slice_scalar(0, row.strike, row.kind == OptionKind::Call) + 0.02;
         row.bid = Some(bid);
         row.ask = Some(bid + tick);
     }
     let metrics = evaluate_quote_fit(&surface, &chain, 0.0, 75);
-    assert_eq!(metrics.n_two_sided, 2);
+    assert_eq!(metrics.n_evaluated_quotes, 2);
     assert_eq!(metrics.within_one_tick_pct, 50.0);
     assert!((metrics.mean_outside_ticks - 1.2).abs() < 1e-10);
     assert!((metrics.max_outside_ticks - 2.0).abs() < 1e-10);
@@ -194,7 +194,6 @@ fn test_validation_rejects_malformed_inputs_and_configs() {
         exercise: ExerciseStyle::American,
         underlying: UnderlyingKind::Spot,
         settlement: SettlementKind::Inverse,
-        quote_side: QuoteSide::Otm,
         ..ContractSpec::crypto_inverse()
     };
     assert_eq!(
@@ -202,13 +201,13 @@ fn test_validation_rejects_malformed_inputs_and_configs() {
         ErrorKind::InvalidInput
     );
 
-    let mut bad_inv_both = base.clone();
-    bad_inv_both.spec = ContractSpec {
-        quote_side: QuoteSide::Both,
-        ..ContractSpec::crypto_inverse()
+    let inverse = load_fixture("SYN_CRYPTO_INVERSE_PURE");
+    let all = FitConfig {
+        quote_selection: Some(QuoteSelection::All),
+        ..FitConfig::default()
     };
     assert_eq!(
-        unfold(&bad_inv_both, None).unwrap_err().kind(),
+        unfold(&inverse, Some(all)).unwrap_err().kind(),
         ErrorKind::InvalidInput
     );
 
@@ -284,7 +283,7 @@ fn test_expiry_and_contract_uniqueness() {
 }
 
 #[test]
-fn test_explicit_quote_sides_and_json_round_trip() {
+fn test_explicit_bid_ask_prices_and_json_round_trip() {
     let mut q = Quote::call(100.0, 1.0, 1.0);
     q.tick = Some(0.005);
     let c = OptionChain::new(
@@ -295,16 +294,16 @@ fn test_explicit_quote_sides_and_json_round_trip() {
             vec![
                 q,
                 Quote::put(100.0, 1.0, 1.1),
-                Quote::bid_only(105.0, OptionSide::Put, 5.0),
-                Quote::ask_only(105.0, OptionSide::Call, 0.2),
+                Quote::bid_only(105.0, OptionKind::Put, 5.0),
+                Quote::ask_only(105.0, OptionKind::Call, 0.2),
             ],
         )],
     );
     c.validate().unwrap();
     let json = serde_json::to_value(&c).unwrap();
     let quotes = &json["expiries"][0]["quotes"];
-    assert_eq!(quotes[0]["side"], "call");
-    assert_eq!(quotes[1]["side"], "put");
+    assert_eq!(quotes[0]["kind"], "call");
+    assert_eq!(quotes[1]["kind"], "put");
     assert!(quotes[2]["ask"].is_null());
     assert!(quotes[3]["bid"].is_null());
     let restored: OptionChain = serde_json::from_value(json).unwrap();
@@ -485,7 +484,7 @@ fn test_american_deep_itm_put_no_calendar_ratchet() {
     let far_calls: Vec<&Quote> = chain.expiries[j]
         .quotes
         .iter()
-        .filter(|row| row.side == OptionSide::Call && row.strike >= 120.0 && row.strike <= 140.0)
+        .filter(|row| row.kind == OptionKind::Call && row.strike >= 120.0 && row.strike <= 140.0)
         .collect();
     let contracts: Vec<(f64, bool)> = far_calls.iter().map(|row| (row.strike, true)).collect();
     let model_px = surf.american_price_slice_batch(j, &contracts, 75);
@@ -575,7 +574,7 @@ fn test_american_long_itm_put_immune_to_short_wing_skew() {
     let deep_puts: Vec<&Quote> = chain.expiries[j]
         .quotes
         .iter()
-        .filter(|row| row.side == OptionSide::Put && row.strike >= 440.0)
+        .filter(|row| row.kind == OptionKind::Put && row.strike >= 440.0)
         .collect();
     let contracts: Vec<(f64, bool)> = deep_puts.iter().map(|row| (row.strike, false)).collect();
     let model_px = surf.american_price_slice_batch(j, &contracts, 150);
@@ -606,7 +605,7 @@ fn assert_same_fit_when_relabelled(chain: &OptionChain, relabelled: &OptionChain
         let contracts: Vec<_> = expiry
             .quotes
             .iter()
-            .map(|r| (r.strike, r.side == OptionSide::Call))
+            .map(|r| (r.strike, r.kind == OptionKind::Call))
             .collect();
         assert_eq!(
             base.surface.american_price_slice_batch(j, &contracts, 75),
@@ -657,8 +656,8 @@ fn test_one_sided_quotes_do_not_create_parity_pairs() {
         vec![ExpiryQuotes::new(
             0.25,
             vec![
-                Quote::ask_only(100.0, OptionSide::Call, 2.5),
-                Quote::bid_only(100.0, OptionSide::Put, 2.0),
+                Quote::ask_only(100.0, OptionKind::Call, 2.5),
+                Quote::bid_only(100.0, OptionKind::Put, 2.0),
             ],
         )],
     );
@@ -688,16 +687,80 @@ fn test_invalid_published_forward_and_spec() {
 #[test]
 fn test_minimal_json_without_optional_fields() {
     let json = r#"{
-        "spec": {"exercise":"european","underlying":"spot","settlement":"linear","quote_side":"both"},
+        "spec": {"exercise":"european","underlying":"spot","settlement":"linear"},
         "tick":0.01,
-        "expiries":[{"maturity":0.25,"quotes":[{"strike":100,"side":"put","ask":2.0}]}]
+        "expiries":[{"maturity":0.25,"quotes":[{"strike":100,"kind":"put","ask":2.0}]}]
     }"#;
     let chain: OptionChain = serde_json::from_str(json).unwrap();
     chain.validate().unwrap();
     assert_eq!(
         chain.expiries[0].quotes[0],
-        Quote::ask_only(100.0, OptionSide::Put, 2.0)
+        Quote::ask_only(100.0, OptionKind::Put, 2.0)
     );
     let typo = json.replace("ask", "asks");
     assert!(serde_json::from_str::<OptionChain>(&typo).is_err());
+}
+
+#[test]
+fn test_bid_and_ask_presence_is_independent_of_option_kind() {
+    assert!(Quote::call(100.0, 1.0, 1.1).has_bid_and_ask());
+    assert!(Quote::put(100.0, 1.0, 1.1).has_bid_and_ask());
+    for kind in [OptionKind::Call, OptionKind::Put] {
+        assert!(!Quote::bid_only(100.0, kind, 1.0).has_bid_and_ask());
+        assert!(!Quote::ask_only(100.0, kind, 1.1).has_bid_and_ask());
+    }
+}
+
+#[test]
+fn test_quote_selection_preserves_parity_pairs_and_drives_evaluation() {
+    for (name, default) in [
+        ("EXT_BIMODAL_EVENT", QuoteSelection::All),
+        ("SYN_FUTURES_STYLE_MARGIN", QuoteSelection::OtmOnly),
+    ] {
+        let chain = load_fixture(name);
+        let fit = |quote_selection| {
+            unfold(
+                &chain,
+                Some(FitConfig {
+                    quote_selection,
+                    ..FitConfig::default()
+                }),
+            )
+            .unwrap()
+        };
+        let base = fit(None);
+        assert_eq!(base.surface.quote_selection(), default);
+        let all = fit(Some(QuoteSelection::All));
+        let otm = fit(Some(QuoteSelection::OtmOnly));
+        assert_eq!(all.surface.carry().f, otm.surface.carry().f);
+        assert_eq!(all.surface.carry().d, otm.surface.carry().d);
+        let mut n_all = 0;
+        let mut n_otm = 0;
+        for (e, &f) in chain.expiries.iter().zip(&all.surface.carry().f) {
+            for q in e.quotes.iter().filter(|q| q.has_bid_and_ask()) {
+                n_all += 1;
+                if (q.kind == OptionKind::Call) == (q.strike / f >= 1.0 - 1e-12) {
+                    n_otm += 1;
+                }
+            }
+        }
+        assert!(n_otm > 0 && n_otm < n_all);
+        assert_eq!(all.diagnostics.n_evaluated_quotes, n_all);
+        assert_eq!(otm.diagnostics.n_evaluated_quotes, n_otm);
+        assert_eq!(
+            evaluate_quote_fit(&otm.surface, &chain, 0.0, 75).n_evaluated_quotes,
+            n_otm
+        );
+        println!(
+            "{name} evaluated quotes: All={n_all}, OtmOnly={n_otm}, forwards and discounts unchanged"
+        );
+    }
+}
+
+#[test]
+fn test_contract_spec_rejects_obsolete_quote_policy() {
+    let mut spec = serde_json::to_value(ContractSpec::eu_index()).unwrap();
+    assert!(spec.get("quote_side").is_none());
+    spec["quote_side"] = "otm".into();
+    assert!(serde_json::from_value::<ContractSpec>(spec).is_err());
 }

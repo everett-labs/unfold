@@ -240,8 +240,8 @@ fn solve_inverse_carry(
             if f_vec[j].is_finite() {
                 continue;
             }
-            let (cbid, cask) = chain.rows[call].two_sided().unwrap();
-            let (pbid, pask) = chain.rows[put].two_sided().unwrap();
+            let (cbid, cask) = chain.rows[call].bid_ask().unwrap();
+            let (pbid, pask) = chain.rows[put].bid_ask().unwrap();
             let k = chain.rows[call].k;
             let lo = cbid - pask;
             let hi = cask - pbid;
@@ -427,8 +427,8 @@ pub(crate) fn estimate_carry(
             let mut best_diff = f64::INFINITY;
             let mut best_f = f64::NAN;
             for &(k, call, put) in &raw_by_exp[j] {
-                let (cbid, cask) = chain.rows[call].two_sided().unwrap();
-                let (pbid, pask) = chain.rows[put].two_sided().unwrap();
+                let (cbid, cask) = chain.rows[call].bid_ask().unwrap();
+                let (pbid, pask) = chain.rows[put].bid_ask().unwrap();
                 let md = 0.5 * (cbid + cask) - 0.5 * (pbid + pask);
                 if md.abs() < best_diff {
                     best_diff = md.abs();
@@ -478,8 +478,8 @@ pub(crate) fn estimate_carry(
                 let d_approx = (-0.02 * times[j]).exp();
                 let mut viols = Vec::new();
                 for &(k, call, put) in &raw_by_exp[j] {
-                    let (cbid, cask) = chain.rows[call].two_sided().unwrap();
-                    let (pbid, pask) = chain.rows[put].two_sided().unwrap();
+                    let (cbid, cask) = chain.rows[call].bid_ask().unwrap();
+                    let (pbid, pask) = chain.rows[put].bid_ask().unwrap();
                     if (k.max(1e-8) / rough_f[j].max(1e-8)).ln().abs() > 0.12 {
                         continue;
                     }
@@ -520,8 +520,8 @@ pub(crate) fn estimate_carry(
         };
 
         for &(k, call, put) in &raw_by_exp[j] {
-            let (cbid, cask) = chain.rows[call].two_sided().unwrap();
-            let (pbid, pask) = chain.rows[put].two_sided().unwrap();
+            let (cbid, cask) = chain.rows[call].bid_ask().unwrap();
+            let (pbid, pask) = chain.rows[put].bid_ask().unwrap();
             let cm = 0.5 * (cbid + cask);
             let pm = 0.5 * (pbid + pask);
 
@@ -589,8 +589,8 @@ pub(crate) fn estimate_carry(
             let mut ranked = raw_by_exp[j].clone();
             ranked.sort_by(|a, b| (a.0 - fj_ref).abs().total_cmp(&(b.0 - fj_ref).abs()));
             for &(k, call, put) in ranked.iter().take(5) {
-                let (cbid, cask) = chain.rows[call].two_sided().unwrap();
-                let (pbid, pask) = chain.rows[put].two_sided().unwrap();
+                let (cbid, cask) = chain.rows[call].bid_ask().unwrap();
+                let (pbid, pask) = chain.rows[put].bid_ask().unwrap();
                 let ec = premiums.map_or(0.0, |v| v[call]);
                 let ep = premiums.map_or(0.0, |v| v[put]);
                 let cb = (cbid - ec).max(0.0);
@@ -1005,7 +1005,7 @@ pub(crate) fn detect_otm_static_outliers(
     let mut n_otm_2s = 0usize;
 
     for (i, row) in chain.rows.iter().enumerate() {
-        let Some((bid, ask)) = row.two_sided() else {
+        let Some((bid, ask)) = row.bid_ask() else {
             continue;
         };
         let j = row.expiry;
@@ -1039,7 +1039,7 @@ pub(crate) fn detect_otm_static_outliers(
         let mut min_ask = f64::INFINITY;
         for i in rlist {
             let r = &chain.rows[i];
-            let (bid, ask) = r.two_sided().unwrap();
+            let (bid, ask) = r.bid_ask().unwrap();
             let vt = (bid - min_ask) / r.tick.max(1e-12);
             max_mono_ticks = max_mono_ticks.max(vt);
             if vt > 1.0 {

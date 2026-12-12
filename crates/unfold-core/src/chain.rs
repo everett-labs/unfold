@@ -54,16 +54,6 @@ pub enum SettlementKind {
     Inverse,
 }
 
-/// Which quote sides participate in smile calibration and quote-fit evaluation.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum QuoteSide {
-    /// Use both ITM and OTM quotes (standard clean equity/ETF chains).
-    Both,
-    /// Use OTM quotes only (drops stale deep-ITM zombie orders on inverse, futures, and CN index).
-    Otm,
-}
-
 /// Option premium payment / margining convention.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -74,13 +64,13 @@ pub enum PremiumStyle {
     FuturesStyle,
 }
 
-/// Explicit 5-dimensional orthogonal contract specification.
+/// Exercise, underlying, settlement and premium conventions.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct ContractSpec {
     pub exercise: ExerciseStyle,
     pub underlying: UnderlyingKind,
     pub settlement: SettlementKind,
-    pub quote_side: QuoteSide,
     #[serde(default = "default_premium_style")]
     pub premium_style: PremiumStyle,
 }
@@ -112,11 +102,6 @@ impl ContractSpec {
     }
 
     #[inline]
-    pub fn is_otm_only(self) -> bool {
-        self.quote_side == QuoteSide::Otm
-    }
-
-    #[inline]
     pub fn is_futures_style_margin(self) -> bool {
         self.premium_style == PremiumStyle::FuturesStyle
     }
@@ -138,11 +123,6 @@ impl ContractSpec {
                 "inverse settlement with American exercise is not supported",
             ));
         }
-        if self.is_inverse() && !self.is_otm_only() {
-            exn::bail!(UnfoldError::invalid_input(
-                "inverse settlement requires QuoteSide::Otm",
-            ));
-        }
         Ok(())
     }
 
@@ -151,7 +131,6 @@ impl ContractSpec {
             exercise: ExerciseStyle::American,
             underlying: UnderlyingKind::Spot,
             settlement: SettlementKind::Linear,
-            quote_side: QuoteSide::Both,
             premium_style: PremiumStyle::Upfront,
         }
     }
@@ -161,7 +140,6 @@ impl ContractSpec {
             exercise: ExerciseStyle::European,
             underlying: UnderlyingKind::Spot,
             settlement: SettlementKind::Linear,
-            quote_side: QuoteSide::Both,
             premium_style: PremiumStyle::Upfront,
         }
     }
@@ -171,23 +149,11 @@ impl ContractSpec {
     }
 
     pub fn cn_index() -> Self {
-        Self {
-            exercise: ExerciseStyle::European,
-            underlying: UnderlyingKind::Futures,
-            settlement: SettlementKind::Linear,
-            quote_side: QuoteSide::Otm,
-            premium_style: PremiumStyle::Upfront,
-        }
+        Self::futures_european()
     }
 
     pub fn vol_index() -> Self {
-        Self {
-            exercise: ExerciseStyle::European,
-            underlying: UnderlyingKind::Futures,
-            settlement: SettlementKind::Linear,
-            quote_side: QuoteSide::Otm,
-            premium_style: PremiumStyle::Upfront,
-        }
+        Self::futures_european()
     }
 
     pub fn crypto_inverse() -> Self {
@@ -195,19 +161,12 @@ impl ContractSpec {
             exercise: ExerciseStyle::European,
             underlying: UnderlyingKind::Spot,
             settlement: SettlementKind::Inverse,
-            quote_side: QuoteSide::Otm,
             premium_style: PremiumStyle::Upfront,
         }
     }
 
     pub fn crypto_linear() -> Self {
-        Self {
-            exercise: ExerciseStyle::European,
-            underlying: UnderlyingKind::Futures,
-            settlement: SettlementKind::Linear,
-            quote_side: QuoteSide::Otm,
-            premium_style: PremiumStyle::Upfront,
-        }
+        Self::futures_european()
     }
 
     pub fn futures_american() -> Self {
@@ -215,7 +174,6 @@ impl ContractSpec {
             exercise: ExerciseStyle::American,
             underlying: UnderlyingKind::Futures,
             settlement: SettlementKind::Linear,
-            quote_side: QuoteSide::Otm,
             premium_style: PremiumStyle::Upfront,
         }
     }
@@ -225,7 +183,6 @@ impl ContractSpec {
             exercise: ExerciseStyle::European,
             underlying: UnderlyingKind::Futures,
             settlement: SettlementKind::Linear,
-            quote_side: QuoteSide::Otm,
             premium_style: PremiumStyle::Upfront,
         }
     }
@@ -235,27 +192,26 @@ impl ContractSpec {
             exercise: ExerciseStyle::European,
             underlying: UnderlyingKind::Futures,
             settlement: SettlementKind::Linear,
-            quote_side: QuoteSide::Otm,
             premium_style: PremiumStyle::FuturesStyle,
         }
     }
 }
 
-/// Direction of the option payoff.
+/// Whether the contract is a call or a put.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
-pub enum OptionSide {
+pub enum OptionKind {
     Call,
     Put,
 }
 
-/// Prices for one contract. Use `None` for a missing side. Supplied prices must
+/// Prices for one contract. Use `None` for a missing bid or ask. Supplied prices must
 /// be finite and positive, with bid at or below ask.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Quote {
     pub strike: f64,
-    pub side: OptionSide,
+    pub kind: OptionKind,
     pub bid: Option<f64>,
     pub ask: Option<f64>,
     /// Override the chain tick for this quote.
@@ -267,10 +223,10 @@ pub struct Quote {
 }
 
 impl Quote {
-    fn new(strike: f64, side: OptionSide, bid: Option<f64>, ask: Option<f64>) -> Self {
+    fn new(strike: f64, kind: OptionKind, bid: Option<f64>, ask: Option<f64>) -> Self {
         Self {
             strike,
-            side,
+            kind,
             bid,
             ask,
             tick: None,
@@ -279,22 +235,23 @@ impl Quote {
     }
 
     pub fn call(strike: f64, bid: f64, ask: f64) -> Self {
-        Self::new(strike, OptionSide::Call, Some(bid), Some(ask))
+        Self::new(strike, OptionKind::Call, Some(bid), Some(ask))
     }
 
     pub fn put(strike: f64, bid: f64, ask: f64) -> Self {
-        Self::new(strike, OptionSide::Put, Some(bid), Some(ask))
+        Self::new(strike, OptionKind::Put, Some(bid), Some(ask))
     }
 
-    pub fn bid_only(strike: f64, side: OptionSide, bid: f64) -> Self {
-        Self::new(strike, side, Some(bid), None)
+    pub fn bid_only(strike: f64, kind: OptionKind, bid: f64) -> Self {
+        Self::new(strike, kind, Some(bid), None)
     }
 
-    pub fn ask_only(strike: f64, side: OptionSide, ask: f64) -> Self {
-        Self::new(strike, side, None, Some(ask))
+    pub fn ask_only(strike: f64, kind: OptionKind, ask: f64) -> Self {
+        Self::new(strike, kind, None, Some(ask))
     }
 
-    pub fn is_two_sided(&self) -> bool {
+    /// Whether this contract has both prices. Use [`OptionChain::validate`] to check their values.
+    pub fn has_bid_and_ask(&self) -> bool {
         self.bid.is_some() && self.ask.is_some()
     }
 }
@@ -356,7 +313,7 @@ impl OptionChain {
     }
 
     /// Check structure, contract uniqueness and quote validity. A valid snapshot
-    /// may still lack enough two-sided quotes for a fit.
+    /// may still lack enough bid/ask pairs for a fit.
     pub fn validate(&self) -> Result<()> {
         self.validated_expiries().map(|_| ())
     }
@@ -409,7 +366,7 @@ impl OptionChain {
                 let invalid = |reason: &str| {
                     UnfoldError::invalid_input(format!(
                         "expiries[{j}].quotes[{i}] ({:?}, strike {}): {reason}",
-                        q.side, q.strike
+                        q.kind, q.strike
                     ))
                 };
                 if !positive(q.strike) || q.tick.is_some_and(|v| !positive(v)) {
@@ -424,7 +381,7 @@ impl OptionChain {
                 if matches!((q.bid, q.ask), (Some(b), Some(a)) if b > a) {
                     exn::bail!(invalid("bid exceeds ask"));
                 }
-                if !contracts.insert((q.strike.to_bits(), q.side)) {
+                if !contracts.insert((q.strike.to_bits(), q.kind)) {
                     exn::bail!(invalid("duplicate contract"));
                 }
             }
@@ -451,17 +408,17 @@ impl OptionChain {
             // Positive finite strikes sort in the same order as their unsigned bits.
             let mut by_strike = BTreeMap::new();
             for q in &e.quotes {
-                if q.is_two_sided() {
+                if q.has_bid_and_ask() {
                     let pair = by_strike.entry(q.strike.to_bits()).or_insert((None, None));
-                    match q.side {
-                        OptionSide::Call => pair.0 = Some(rows.len()),
-                        OptionSide::Put => pair.1 = Some(rows.len()),
+                    match q.kind {
+                        OptionKind::Call => pair.0 = Some(rows.len()),
+                        OptionKind::Put => pair.1 = Some(rows.len()),
                     }
                 }
                 rows.push(Row {
                     expiry: j,
                     k: q.strike,
-                    is_call: q.side == OptionSide::Call,
+                    is_call: q.kind == OptionKind::Call,
                     bid: q.bid,
                     ask: q.ask,
                     tick: q.tick.unwrap_or(self.tick),
@@ -505,7 +462,7 @@ pub(crate) struct Row {
 }
 
 impl Row {
-    pub fn two_sided(&self) -> Option<(f64, f64)> {
+    pub fn bid_ask(&self) -> Option<(f64, f64)> {
         Some((self.bid?, self.ask?))
     }
 }

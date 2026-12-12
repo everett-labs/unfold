@@ -29,7 +29,7 @@ use serde::Deserialize;
 use unfold_core::ContractSpec;
 use unfold_core::ExpiryQuotes;
 use unfold_core::OptionChain;
-use unfold_core::OptionSide;
+use unfold_core::OptionKind;
 use unfold_core::Quote;
 use unfold_core::black::normalized_call_from_w;
 use unfold_core::unfold;
@@ -118,12 +118,12 @@ fn test_conflict_ramp_smoothness() {
             rows.push(if cb > 0.0 {
                 Quote::call(k, cb, ca)
             } else {
-                Quote::ask_only(k, OptionSide::Call, ca)
+                Quote::ask_only(k, OptionKind::Call, ca)
             });
             rows.push(if pb > 0.0 {
                 Quote::put(k, pb, pa)
             } else {
-                Quote::ask_only(k, OptionSide::Put, pa)
+                Quote::ask_only(k, OptionKind::Put, pa)
             });
         }
         let mut chain = OptionChain::new(
@@ -180,8 +180,8 @@ fn test_poison_quote_resilience() {
             .iter()
             .enumerate()
             .filter_map(|(idx, r)| {
-                let is_otm = (r.side == OptionSide::Call) == (r.strike >= fj);
-                if r.is_two_sided()
+                let is_otm = (r.kind == OptionKind::Call) == (r.strike >= fj);
+                if r.has_bid_and_ask()
                     && r.bid.unwrap() >= 2.0 * r.tick.unwrap_or(base_chain.tick)
                     && r.strike >= 0.85 * fj
                     && r.strike <= 1.15 * fj

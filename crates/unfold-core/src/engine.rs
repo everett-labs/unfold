@@ -26,8 +26,9 @@ use crate::audit::AuditReport;
 use crate::audit::audit_surface;
 use crate::carry::CarryCurve;
 use crate::carry::estimate_carry;
+use crate::chain::ContractSpec;
 use crate::chain::OptionChain;
-use crate::chain::OptionSide;
+use crate::chain::OptionKind;
 use crate::error::Result;
 use crate::error::ResultContextExt;
 use crate::error::UnfoldError;
@@ -37,9 +38,36 @@ use crate::spline_qp::SplineQPConfig;
 use crate::spline_qp::SplineSurface;
 use crate::spline_qp::solve_spline_qp;
 
+/// Which strikes to use for surface calibration and quote-fit metrics.
+/// Carry estimation always uses available call/put pairs.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum QuoteSelection {
+    /// Consider both ITM and OTM quotes, subject to the usual quality filters.
+    All,
+    /// Use calls at or above the forward and puts below the forward.
+    OtmOnly,
+}
+
+impl QuoteSelection {
+    fn default_for(spec: ContractSpec) -> Self {
+        if spec.is_futures() || spec.is_inverse() {
+            Self::OtmOnly
+        } else {
+            Self::All
+        }
+    }
+
+    pub(crate) fn includes(self, is_call: bool, moneyness: f64) -> bool {
+        self == Self::All || is_call == (moneyness >= 1.0 - 1e-12)
+    }
+}
+
 /// Full configuration for `UnfoldEngine`.
 #[derive(Debug, Clone)]
 pub struct FitConfig {
+    /// Defaults to [`QuoteSelection::OtmOnly`] for futures and inverse contracts,
+    /// and [`QuoteSelection::All`] for other contracts. Inverse requires OTM only.
+    pub quote_selection: Option<QuoteSelection>,
     pub prior: PriorConfig,
     pub qp: SplineQPConfig,
     pub eep_iterations: usize,
@@ -53,6 +81,7 @@ pub struct FitConfig {
 impl Default for FitConfig {
     fn default() -> Self {
         Self {
+            quote_selection: None,
             prior: PriorConfig::default(),
             qp: SplineQPConfig::default(),
             eep_iterations: 3,
@@ -147,7 +176,8 @@ pub struct SurfaceDiagnostics {
     pub audit_ms: f64,
     pub n_expiries: usize,
     pub n_quotes: usize,
-    pub n_two_sided: usize,
+    /// Quotes with both a bid and an ask used to compute the fit metrics.
+    pub n_evaluated_quotes: usize,
     pub inside_pct: f64,
     pub within_one_tick_pct: f64,
     pub mean_outside_ticks: f64,
@@ -160,7 +190,8 @@ pub struct SurfaceDiagnostics {
 /// Quote-fit evaluation metrics against market bid/ask intervals.
 #[derive(Debug, Clone, Copy)]
 pub struct QuoteFitMetrics {
-    pub n_two_sided: usize,
+    /// Quotes with both a bid and an ask used to compute the fit metrics.
+    pub n_evaluated_quotes: usize,
     pub inside_pct: f64,
     pub within_one_tick_pct: f64,
     pub mean_outside_ticks: f64,
@@ -175,7 +206,7 @@ pub fn evaluate_quote_fit(
     tol_ticks: f64,
     eep_tree_steps: usize,
 ) -> QuoteFitMetrics {
-    let is_otm_only = chain.spec.is_otm_only();
+    let selection = surface.quote_selection();
     let mut vt2: Vec<f64> = Vec::new();
     let mut vp2: Vec<f64> = Vec::new();
 
@@ -189,7 +220,7 @@ pub fn evaluate_quote_fit(
         let rows = &expiry.quotes;
         let contracts: Vec<_> = rows
             .iter()
-            .map(|r| (r.strike, r.side == OptionSide::Call))
+            .map(|r| (r.strike, r.kind == OptionKind::Call))
             .collect();
         let model_px = if surface.spec().is_american() {
             surface.american_price_slice_batch(j, &contracts, eep_tree_steps)
@@ -202,14 +233,8 @@ pub fn evaluate_quote_fit(
 
         let fj = surface.carry().f[j];
         for (r, px) in rows.iter().zip(model_px) {
-            if is_otm_only {
-                let x = r.strike / fj;
-                if r.side == OptionSide::Call && x < 1.0 - 1e-12 {
-                    continue;
-                }
-                if r.side == OptionSide::Put && x >= 1.0 - 1e-12 {
-                    continue;
-                }
+            if !selection.includes(r.kind == OptionKind::Call, r.strike / fj) {
+                continue;
             }
             let (Some(bid), Some(ask)) = (r.bid, r.ask) else {
                 continue;
@@ -222,7 +247,7 @@ pub fn evaluate_quote_fit(
 
     if vt2.is_empty() {
         return QuoteFitMetrics {
-            n_two_sided: 0,
+            n_evaluated_quotes: 0,
             inside_pct: 0.0,
             within_one_tick_pct: 0.0,
             mean_outside_ticks: 0.0,
@@ -239,7 +264,7 @@ pub fn evaluate_quote_fit(
     let max_p = vp2.iter().copied().fold(0.0_f64, f64::max);
 
     QuoteFitMetrics {
-        n_two_sided: vt2.len(),
+        n_evaluated_quotes: vt2.len(),
         inside_pct: 100.0 * inside_cnt / n,
         within_one_tick_pct: 100.0 * w1t_cnt / n,
         mean_outside_ticks: mean_t,
@@ -281,6 +306,14 @@ impl UnfoldEngine {
         let t_start = Instant::now();
         let cfg = &self.config;
         let spec = chain.spec;
+        let selection = cfg
+            .quote_selection
+            .unwrap_or_else(|| QuoteSelection::default_for(spec));
+        if spec.is_inverse() && selection == QuoteSelection::All {
+            bail!(UnfoldError::invalid_input(
+                "inverse settlement requires QuoteSelection::OtmOnly"
+            ));
+        }
 
         let mut carry_ms = 0.0;
         let mut prior_ms = 0.0;
@@ -424,6 +457,7 @@ impl UnfoldEngine {
                 &carry,
                 &prior,
                 &qp_cfg_pass,
+                selection,
                 premiums.as_deref(),
                 prev_surface,
             )
@@ -463,7 +497,7 @@ impl UnfoldEngine {
             audit_ms,
             n_expiries: surface.n_expiries(),
             n_quotes: chain.rows.len(),
-            n_two_sided: qfit.n_two_sided,
+            n_evaluated_quotes: qfit.n_evaluated_quotes,
             inside_pct: qfit.inside_pct,
             within_one_tick_pct: qfit.within_one_tick_pct,
             mean_outside_ticks: qfit.mean_outside_ticks,

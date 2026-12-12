@@ -34,6 +34,7 @@ use crate::carry::detect_otm_static_outliers;
 use crate::carry::ensure_solver_ok;
 use crate::chain::ContractSpec;
 use crate::chain::PreparedChain;
+use crate::engine::QuoteSelection;
 use crate::error::Result;
 use crate::error::UnfoldError;
 use crate::pchip::Pchip;
@@ -129,7 +130,7 @@ pub(crate) fn build_common_x_grid(
         let lk = (row.k / carry.f[row.expiry]).ln();
         if lk.is_finite() {
             ks_all.push(lk);
-            if row.two_sided().is_some() {
+            if row.bid_ask().is_some() {
                 ks_two.push(lk);
             }
         }
@@ -217,6 +218,7 @@ pub struct SplineSurface {
     s_end: Vec<f64>,
     prior: WingPrior,
     spec: ContractSpec,
+    quote_selection: QuoteSelection,
     left_tail_alpha: f64,
     right_tail_lambda: f64,
     theta_atm: Vec<f64>,
@@ -239,6 +241,7 @@ impl SplineSurface {
         mut f_nodes: Vec<f64>,
         prior: WingPrior,
         spec: ContractSpec,
+        quote_selection: QuoteSelection,
         left_tail_alpha: f64,
         right_tail_lambda: f64,
     ) -> Self {
@@ -280,6 +283,7 @@ impl SplineSurface {
             s_end,
             prior,
             spec,
+            quote_selection,
             left_tail_alpha,
             right_tail_lambda,
             theta_atm: vec![0.0; n],
@@ -492,6 +496,11 @@ impl SplineSurface {
     #[inline]
     pub fn spec(&self) -> ContractSpec {
         self.spec
+    }
+
+    /// Effective quote selection used for this fit and subsequent quote evaluation.
+    pub fn quote_selection(&self) -> QuoteSelection {
+        self.quote_selection
     }
 
     #[inline]
@@ -914,12 +923,13 @@ pub(crate) fn solve_spline_qp(
     carry: &CarryCurve,
     prior: &WingPrior,
     cfg: &SplineQPConfig,
+    quote_selection: QuoteSelection,
     premiums: Option<&[f64]>,
     prev_surface: Option<&SplineSurface>,
 ) -> Result<(SplineSurface, String)> {
     let spec = chain.spec;
     let is_inverse = spec.is_inverse();
-    let is_otm_only = spec.is_otm_only();
+    let is_otm_only = quote_selection == QuoteSelection::OtmOnly;
 
     let n = carry.expiries.len();
 
@@ -1013,8 +1023,8 @@ pub(crate) fn solve_spline_qp(
     let mut parity_conflict_norm: HashMap<(usize, u64), f64> = HashMap::new();
     if !is_otm_only {
         for &(j, call, put) in &chain.pairs {
-            let (cbid, cask) = chain.rows[call].two_sided().unwrap();
-            let (pbid, pask) = chain.rows[put].two_sided().unwrap();
+            let (cbid, cask) = chain.rows[call].bid_ask().unwrap();
+            let (pbid, pask) = chain.rows[put].bid_ask().unwrap();
             let ec = premiums.map_or(0.0, |v| v[call]);
             let ep = premiums.map_or(0.0, |v| v[put]);
             let cb = (cbid - ec).max(0.0);
@@ -1060,14 +1070,10 @@ pub(crate) fn solve_spline_qp(
         if otm_outliers.contains(&i) {
             continue;
         }
-        if is_otm_only {
-            if row.is_call && x < 1.0 - 1e-12 {
-                continue;
-            }
-            if !row.is_call && x >= 1.0 - 1e-12 {
-                continue;
-            }
-        } else if spec.is_american() {
+        if !quote_selection.includes(row.is_call, x) {
+            continue;
+        }
+        if !is_otm_only && spec.is_american() {
             if row.is_call && x < 0.97 {
                 continue;
             }
@@ -1097,7 +1103,7 @@ pub(crate) fn solve_spline_qp(
         };
 
         let tick_norm = row.tick / aj;
-        let (q_scale, wt) = if let Some((bid, ask)) = row.two_sided() {
+        let (q_scale, wt) = if let Some((bid, ask)) = row.bid_ask() {
             let base_scale = (0.5 * (a_call - b_call).max(tick_norm)).max(tick_norm);
             let par_err = parity_conflict_norm
                 .get(&(j, row.k.to_bits()))
@@ -1130,7 +1136,7 @@ pub(crate) fn solve_spline_qp(
 
         let is_otm_row = (row.is_call && x >= 1.0 - 1e-12) || (!row.is_call && x < 1.0 - 1e-12);
         let mid_ok = is_otm_row
-            && row.two_sided().is_some_and(|(bid, ask)| {
+            && row.bid_ask().is_some_and(|(bid, ask)| {
                 (bid >= row.tick - 1e-12 && (ask - bid) <= 2.5 * row.tick)
                     || (bid >= 2.0 * row.tick - 1e-12 && ask <= 4.0 * bid + 4.0 * row.tick)
             });
@@ -1686,6 +1692,7 @@ pub(crate) fn solve_spline_qp(
         f_nodes,
         prior.clone(),
         spec,
+        quote_selection,
         a_l,
         lam_r,
     );

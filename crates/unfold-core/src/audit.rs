@@ -20,7 +20,7 @@ use serde::Deserialize;
 use serde::Serialize;
 
 use crate::chain::OptionChain;
-use crate::chain::OptionSide;
+use crate::chain::OptionKind;
 use crate::spline_qp::SplineSurface;
 use crate::spline_qp::find_subinterval_calendar_violations;
 
@@ -47,7 +47,7 @@ pub struct AmericanCalendarWorst {
     pub expiry_lo: Option<String>,
     pub expiry_hi: Option<String>,
     pub strike: f64,
-    pub side: OptionSide,
+    pub kind: OptionKind,
     pub price_lo: f64,
     pub price_hi: f64,
     pub inversion: f64,
@@ -210,10 +210,10 @@ pub fn audit_surface(
                             expiry_lo: expiries[j].clone(),
                             expiry_hi: expiries[j + 1].clone(),
                             strike: common[i],
-                            side: if is_call {
-                                OptionSide::Call
+                            kind: if is_call {
+                                OptionKind::Call
                             } else {
-                                OptionSide::Put
+                                OptionKind::Put
                             },
                             price_lo: lo_v,
                             price_hi: hi_v,

@@ -209,7 +209,7 @@ pub(crate) fn fit_wing_prior(
     let mut total_obs = 0usize;
 
     for (i, row) in chain.rows.iter().enumerate() {
-        let Some((bid, ask)) = row.two_sided() else {
+        let Some((bid, ask)) = row.bid_ask() else {
             continue;
         };
         if static_outliers.contains(&i) {
