@@ -257,11 +257,6 @@ impl Surface {
     }
 
     #[inline]
-    pub(crate) fn h(&self) -> &[f64] {
-        &self.h
-    }
-
-    #[inline]
     pub(crate) fn c_nodes(&self) -> &[f64] {
         &self.c_nodes
     }

@@ -110,6 +110,7 @@ impl<'a> Distribution<'a> {
         }
         let left = self.tails(self.ratio(lo));
         let right = self.tails(self.ratio(hi));
+        // Subtract probabilities on the side with the smaller outer tail.
         if left.below > right.above {
             (left.above - right.above).max(0.0)
         } else {
@@ -126,6 +127,8 @@ impl<'a> Distribution<'a> {
         let surface = self.expiry.surface;
         let grid = surface.x_grid();
         let mass = self.cumulative();
+        // Search the smaller tail so a tiny survival probability is never
+        // reconstructed by subtracting a rounded CDF from one.
         let upper = p > 0.5;
         let target = if upper { 1.0 - p } else { p };
         let i = mass.nodes.partition_point(|node| {
@@ -148,13 +151,8 @@ impl<'a> Distribution<'a> {
             } else {
                 (target - left.below) / (right.below - left.below)
             };
-            // Invert the integral of a linear density without subtracting close roots.
-            let row = self.expiry.index * grid.len();
-            let f0 = surface.f_nodes()[row + i - 1];
-            let f1 = surface.f_nodes()[row + i];
-            let root = ((1.0 - fraction) * f0 * f0 + fraction * f1 * f1).sqrt();
-            let t = fraction * (f0 + f1) / (f0 + root);
-            grid[i - 1] + t * surface.h()[i - 1]
+            let segment = surface.segment(self.expiry.index, i - 1);
+            grid[i - 1] + segment.quantile_offset(fraction)
         };
         Some(match self.coordinate {
             Coordinate::Price => x * self.expiry.forward(),
@@ -202,15 +200,11 @@ impl<'a> Distribution<'a> {
         if grid[i] == x {
             return mass.nodes[i];
         }
-        let row = self.expiry.index * grid.len();
-        let f0 = surface.f_nodes()[row + i - 1];
-        let f1 = surface.f_nodes()[row + i];
-        let dx = x - grid[i - 1];
-        let dy = grid[i] - x;
-        let f = (dy * f0 + dx * f1) / surface.h()[i - 1];
+        let segment = surface.segment(self.expiry.index, i - 1);
+        let (left, right) = segment.split_mass(x - grid[i - 1], grid[i] - x);
         Tails {
-            below: (mass.nodes[i - 1].below + 0.5 * dx * (f0 + f) / mass.total).min(1.0),
-            above: (mass.nodes[i].above + 0.5 * dy * (f + f1) / mass.total).min(1.0),
+            below: (mass.nodes[i - 1].below + left / mass.total).min(1.0),
+            above: (mass.nodes[i].above + right / mass.total).min(1.0),
         }
     }
 }
@@ -235,14 +229,12 @@ impl Cumulative {
         let surface = expiry.surface;
         let grid = surface.x_grid();
         let last = grid.len() - 1;
-        let row = expiry.index * grid.len();
-        let c = &surface.c_nodes()[row..];
-        let f = &surface.f_nodes()[row..];
+        let calls = surface.calls_at(expiry.index);
         let mut nodes = vec![Tails::default(); grid.len()];
-        let put = (c[0] - (1.0 - grid[0])).max(0.0);
+        let put = (calls[0] - (1.0 - grid[0])).max(0.0);
         nodes[0].below = surface.left_tail_alpha() * put / grid[0];
-        nodes[last].above = surface.right_tail_lambda() * c[last].max(0.0);
-        let area = |i: usize| 0.5 * surface.h()[i] * (f[i] + f[i + 1]);
+        nodes[last].above = surface.right_tail_lambda() * calls[last].max(0.0);
+        let area = |i| surface.segment(expiry.index, i).mass();
         for i in 0..last {
             nodes[i + 1].below = nodes[i].below + area(i);
         }

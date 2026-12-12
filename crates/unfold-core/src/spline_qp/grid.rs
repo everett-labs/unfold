@@ -134,7 +134,7 @@ pub(super) fn interval(knots: &[f64], x: f64) -> usize {
 
 /// A cubic in the local coordinate t = (x - x₀)/h. Endpoint densities f = c''
 /// are derivatives with respect to x, so their contributions carry a factor h².
-pub(super) struct Cubic {
+pub(crate) struct Cubic {
     pub c0: f64,
     pub c1: f64,
     pub f0: f64,
@@ -148,6 +148,38 @@ impl Cubic {
         u * self.c0
             + t * self.c1
             + (self.h * self.h / 6.0) * ((u * u * u - u) * self.f0 + (t * t * t - t) * self.f1)
+    }
+
+    pub fn density(&self, t: f64) -> f64 {
+        (1.0 - t) * self.f0 + t * self.f1
+    }
+
+    /// The density is linear in x. Trapezoids therefore integrate it exactly.
+    pub fn mass(&self) -> f64 {
+        0.5 * self.h * (self.f0 + self.f1)
+    }
+
+    /// Integrate x f(x) over the interval [x₀, x₁].
+    pub fn first_moment(&self, x0: f64, x1: f64) -> f64 {
+        (self.h / 6.0) * ((2.0 * x0 + x1) * self.f0 + (x0 + 2.0 * x1) * self.f1)
+    }
+
+    /// Integrate both sides of an interior point independently to retain
+    /// precision when the point is close to either endpoint.
+    pub fn split_mass(&self, left_width: f64, right_width: f64) -> (f64, f64) {
+        let f = (right_width * self.f0 + left_width * self.f1) / self.h;
+        (
+            0.5 * left_width * (self.f0 + f),
+            0.5 * right_width * (f + self.f1),
+        )
+    }
+
+    /// Distance from the left endpoint containing the given mass fraction.
+    /// Rationalize the quadratic root so nearly flat densities stay accurate.
+    pub fn quantile_offset(&self, fraction: f64) -> f64 {
+        let root = ((1.0 - fraction) * self.f0 * self.f0 + fraction * self.f1 * self.f1).sqrt();
+        let t = fraction * (self.f0 + self.f1) / (self.f0 + root);
+        t * self.h
     }
 
     fn stationary_points(&self) -> [Option<f64>; 2] {
@@ -204,6 +236,22 @@ pub(crate) fn find_subinterval_calendar_violations(
 #[cfg(test)]
 mod tests {
     use super::Cubic;
+
+    #[test]
+    fn triangular_density_has_analytic_mass_moment_and_quantile() {
+        // f(x) = (x - 1)/2 for 1 ≤ x ≤ 3, hence F(2) = 1/4.
+        let segment = Cubic {
+            c0: 4.0 / 3.0,
+            c1: 0.0,
+            f0: 0.0,
+            f1: 1.0,
+            h: 2.0,
+        };
+        assert_eq!(segment.mass(), 1.0);
+        assert!((segment.first_moment(1.0, 3.0) - 7.0 / 3.0).abs() < 1e-14);
+        assert_eq!(segment.split_mass(1.0, 1.0), (0.25, 0.75));
+        assert_eq!(segment.quantile_offset(0.25), 1.0);
+    }
 
     #[test]
     fn interior_extrema_of_the_calendar_difference() {

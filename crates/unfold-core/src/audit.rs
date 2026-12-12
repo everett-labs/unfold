@@ -245,43 +245,39 @@ fn audit_shape(surface: &Surface, min_density: f64, tolerance: f64) -> ShapeAudi
 }
 
 fn audit_distribution(surface: &Surface) -> DistributionAudit {
-    let n = surface.n_expiries();
-    let m = surface.n_grid();
-    let x_grid = surface.x_grid();
-    let h = surface.h();
-    let c_nodes = surface.c_nodes();
-    let f_nodes = surface.f_nodes();
-    let min_density = f_nodes.iter().copied().fold(f64::INFINITY, f64::min);
-
-    // Integrate the linear density and both analytic tails over (0, infinity).
-    let x0 = x_grid[0];
-    let x_end = x_grid[m - 1];
+    let grid = surface.x_grid();
+    let last = grid.len() - 1;
+    let min_density = surface
+        .f_nodes()
+        .iter()
+        .copied()
+        .fold(f64::INFINITY, f64::min);
     let mut max_mass_error = 0.0_f64;
     let mut max_mean_error = 0.0_f64;
-    for j in 0..n {
-        let row = j * m;
-        let mut mass_int = 0.0;
-        let mut mean_int = 0.0;
-        for i in 0..(m - 1) {
-            let f0 = f_nodes[row + i];
-            let f1 = f_nodes[row + i + 1];
-            let hi = h[i];
-            let xm = x_grid[i];
-            let xp = x_grid[i + 1];
-            mass_int += 0.5 * hi * (f0 + f1);
-            mean_int += (hi / 6.0) * ((2.0 * xm + xp) * f0 + (xm + 2.0 * xp) * f1);
+    for j in 0..surface.n_expiries() {
+        // Audit raw moments before the CDF normalizes away small mass errors.
+        let mut interior_mass = 0.0;
+        let mut interior_mean = 0.0;
+        for (i, knots) in grid.windows(2).enumerate() {
+            let segment = surface.segment(j, i);
+            interior_mass += segment.mass();
+            interior_mean += segment.first_moment(knots[0], knots[1]);
         }
+
+        // On the right, P(X > x) = −c′(x) and E[X 1{X > x}] = c(x) − x c′(x).
+        // The left tail follows by complement since X = S_T/F has unit mean.
+        let calls = surface.calls_at(j);
         let left_slope = surface.left_slopes()[j];
         let right_slope = surface.right_slopes()[j];
-        let mass_left = (1.0 + left_slope).max(0.0);
-        let mean_left = (1.0 - c_nodes[row] + x0 * left_slope).max(0.0);
-        let mass_right = (-right_slope).max(0.0);
-        let mean_right = (c_nodes[row + m - 1] - x_end * right_slope).max(0.0);
+        let left_mass = (1.0 + left_slope).max(0.0);
+        let left_mean = (1.0 - calls[0] + grid[0] * left_slope).max(0.0);
+        let right_mass = (-right_slope).max(0.0);
+        let right_mean = (calls[last] - grid[last] * right_slope).max(0.0);
 
-        let tot_mass = mass_left + mass_int + mass_right;
-        let tot_mean = mean_left + mean_int + mean_right;
-        max_mass_error = max_mass_error.max((tot_mass - 1.0).abs());
-        max_mean_error = max_mean_error.max((tot_mean - 1.0).abs());
+        let mass = left_mass + interior_mass + right_mass;
+        let mean = left_mean + interior_mean + right_mean;
+        max_mass_error = max_mass_error.max((mass - 1.0).abs());
+        max_mean_error = max_mean_error.max((mean - 1.0).abs());
     }
 
     let tolerance = 1e-4;

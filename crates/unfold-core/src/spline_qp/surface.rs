@@ -225,12 +225,25 @@ impl Surface {
         &self.f_nodes[j * m..(j + 1) * m]
     }
 
+    /// Interval i joins knots i and i+1 within a single expiry.
+    #[inline]
+    pub(crate) fn segment(&self, expiry: usize, i: usize) -> Cubic {
+        let calls = self.calls_at(expiry);
+        let densities = self.densities_at(expiry);
+        Cubic {
+            c0: calls[i],
+            c1: calls[i + 1],
+            f0: densities[i],
+            f1: densities[i + 1],
+            h: self.h[i],
+        }
+    }
+
     /// Normalized European call c(x), extended by analytic tails beyond the grid.
     #[inline]
     pub(crate) fn normalized_call_at_expiry(&self, j: usize, x: f64) -> f64 {
         let m = self.x_grid.len();
         let calls = self.calls_at(j);
-        let densities = self.densities_at(j);
         let x0 = self.x_grid[0];
         let x_end = self.x_grid[m - 1];
 
@@ -244,13 +257,7 @@ impl Surface {
             return c_end * (-self.right_tail_lambda * (x - x_end)).exp();
         }
         let i = grid::interval(&self.x_grid, x);
-        let segment = Cubic {
-            c0: calls[i],
-            c1: calls[i + 1],
-            f0: densities[i],
-            f1: densities[i + 1],
-            h: self.h[i],
-        };
+        let segment = self.segment(j, i);
         segment.value((x - self.x_grid[i]) / segment.h)
     }
 
@@ -262,7 +269,6 @@ impl Surface {
         }
         let m = self.x_grid.len();
         let calls = self.calls_at(j);
-        let densities = self.densities_at(j);
         let x0 = self.x_grid[0];
         let x_end = self.x_grid[m - 1];
 
@@ -276,9 +282,9 @@ impl Surface {
             let lam = self.right_tail_lambda;
             return c_end * lam * lam * (-lam * (x - x_end)).exp();
         }
-        let idx = grid::interval(&self.x_grid, x);
-        let t = (x - self.x_grid[idx]) / self.h[idx];
-        (1.0 - t) * densities[idx] + t * densities[idx + 1]
+        let i = grid::interval(&self.x_grid, x);
+        let segment = self.segment(j, i);
+        segment.density((x - self.x_grid[i]) / segment.h)
     }
 
     /// Interpolate the anchor at fixed `x = K / F` on its ATM variance clock.
