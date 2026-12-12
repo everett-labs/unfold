@@ -22,42 +22,50 @@ A single fit recovers implied volatility, interest rates, and discrete cash divi
 
 ## Quick start
 
-Group call and put quotes by expiry into an `OptionChain`, then call `unfold`.
+Fit five call–put pairs, price the unquoted strike of 102.5, and query the three-month distribution.
 
 ```rust
-use unfold_core::{ContractSpec, ExerciseStyle, ExpiryQuotes, OptionChain, Quote, unfold};
+use unfold_core::ExerciseStyle::European;
+use unfold_core::OptionKind::{Call, Put};
+use unfold_core::{ContractSpec, ExpiryQuotes, OptionChain, Quote, unfold};
 
 fn main() -> unfold_core::Result<()> {
     let quotes = vec![
-        Quote::call(90.0, 10.55, 10.65),
-        Quote::put(90.0, 0.65, 0.75),
-        Quote::call(95.0, 6.77, 6.87),
-        Quote::put(95.0, 1.82, 1.92),
-        Quote::call(100.0, 3.90, 4.00),
-        Quote::put(100.0, 3.90, 4.00),
-        Quote::call(105.0, 1.99, 2.09),
-        Quote::put(105.0, 6.94, 7.04),
-        Quote::call(110.0, 0.89, 0.99),
-        Quote::put(110.0, 10.79, 10.89),
+        Quote::call( 90.0, 10.55, 10.65),  Quote::put( 90.0,  0.65,  0.75),
+        Quote::call( 95.0,  6.77,  6.87),  Quote::put( 95.0,  1.82,  1.92),
+        Quote::call(100.0,  3.90,  4.00),  Quote::put(100.0,  3.90,  4.00),
+        Quote::call(105.0,  1.99,  2.09),  Quote::put(105.0,  6.94,  7.04),
+        Quote::call(110.0,  0.89,  0.99),  Quote::put(110.0, 10.79, 10.89),
     ];
 
-    let spec = ContractSpec::linear_spot(ExerciseStyle::European);
-    let tick_size = 0.01;
+    let spec   = ContractSpec::linear_spot(European);
     let expiry = ExpiryQuotes::new(0.25, quotes);
-    let chain = OptionChain::new(spec, tick_size, vec![expiry]);
-    let out = unfold(&chain)?;
+    let chain  = OptionChain::new(spec, 0.01, vec![expiry]);
+    let fit    = unfold(&chain)?;
 
-    for expiry in out.surface.expiries() {
-        let f = expiry.forward();
-        let iv = expiry.atm_iv();
-        let density = expiry.distribution().density(f);
-        println!("forward={f:.2}, iv={iv:.4?}, density={density:.4}");
+    for expiry in fit.surface.expiries() {
+        let f = expiry.forward();                  // 100.00
+        expiry.zero_rate();                        //   4.02%
+        expiry.atm_iv();                           //  19.85%
+
+        let k = 102.5;
+        expiry.prices(&[(Call, k), (Put, k)])?;    // [2.85, 5.33]
+        expiry.iv(k)?;                             //  19.86%
+        expiry.total_variance(k)?;                 //   0.00986
+
+        let dist = expiry.distribution();
+        dist.density(f);                           //   0.0423
+        dist.cdf(90.0);                            //  15.46%
+        dist.prob_above(k);                        //  37.88%
+        dist.normalized().prob_between(0.9, 1.1);  //  69.24%
+        dist.quantile(0.50);                       //  99.56
     }
+
     Ok(())
 }
 ```
 
-Run it from the repository with `cargo run --example quickstart`. For a multi-expiry JSON input, see the `input` field in [`fixtures/syn_american_discrete_div.json`](fixtures/syn_american_discrete_div.json).
+Run [the example](crates/unfold-core/examples/quickstart.rs) with `cargo run --example quickstart` to print the results. For multiple expiries, see the `input` field in [`syn_american_discrete_div.json`](fixtures/syn_american_discrete_div.json).
 
 ## Supported contracts
 

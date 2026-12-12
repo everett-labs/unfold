@@ -13,37 +13,59 @@
 // limitations under the License.
 
 use unfold_core::ContractSpec;
-use unfold_core::ExerciseStyle;
+use unfold_core::ExerciseStyle::European;
 use unfold_core::ExpiryQuotes;
 use unfold_core::OptionChain;
+use unfold_core::OptionKind::Call;
+use unfold_core::OptionKind::Put;
 use unfold_core::Quote;
 use unfold_core::unfold;
 
 fn main() -> unfold_core::Result<()> {
+    #[rustfmt::skip]
     let quotes = vec![
-        Quote::call(90.0, 10.55, 10.65),
-        Quote::put(90.0, 0.65, 0.75),
-        Quote::call(95.0, 6.77, 6.87),
-        Quote::put(95.0, 1.82, 1.92),
-        Quote::call(100.0, 3.90, 4.00),
-        Quote::put(100.0, 3.90, 4.00),
-        Quote::call(105.0, 1.99, 2.09),
-        Quote::put(105.0, 6.94, 7.04),
-        Quote::call(110.0, 0.89, 0.99),
-        Quote::put(110.0, 10.79, 10.89),
+        Quote::call( 90.0, 10.55, 10.65),  Quote::put( 90.0,  0.65,  0.75),
+        Quote::call( 95.0,  6.77,  6.87),  Quote::put( 95.0,  1.82,  1.92),
+        Quote::call(100.0,  3.90,  4.00),  Quote::put(100.0,  3.90,  4.00),
+        Quote::call(105.0,  1.99,  2.09),  Quote::put(105.0,  6.94,  7.04),
+        Quote::call(110.0,  0.89,  0.99),  Quote::put(110.0, 10.79, 10.89),
     ];
 
-    let spec = ContractSpec::linear_spot(ExerciseStyle::European);
-    let tick_size = 0.01;
+    let spec = ContractSpec::linear_spot(European);
     let expiry = ExpiryQuotes::new(0.25, quotes);
-    let chain = OptionChain::new(spec, tick_size, vec![expiry]);
-    let out = unfold(&chain)?;
+    let chain = OptionChain::new(spec, 0.01, vec![expiry]);
+    let fit = unfold(&chain)?;
 
-    for expiry in out.surface.expiries() {
+    for expiry in fit.surface.expiries() {
         let f = expiry.forward();
-        let iv = expiry.atm_iv();
-        let density = expiry.distribution().density(f);
-        println!("forward={f:.2}, iv={iv:.4?}, density={density:.4}");
+        println!("Forward = {f:.2}");
+        if let Some(rate) = expiry.zero_rate() {
+            println!("Zero rate = {:.2}%", 100.0 * rate);
+        }
+        if let Some(iv) = expiry.atm_iv() {
+            println!("ATM IV = {:.2}%", 100.0 * iv);
+        }
+
+        let k = 102.5;
+        let prices = expiry.prices(&[(Call, k), (Put, k)])?;
+        println!("Call and put at {k} = {prices:.2?}");
+        if let Some(iv) = expiry.iv(k)? {
+            println!("IV at {k} = {:.2}%", 100.0 * iv);
+        }
+        if let Some(variance) = expiry.total_variance(k)? {
+            println!("Total variance at {k} = {variance:.5}");
+        }
+
+        let dist = expiry.distribution();
+        println!("Density at the forward = {:.4}", dist.density(f));
+        println!("P(S_T <= 90) = {:.2}%", 100.0 * dist.cdf(90.0));
+        println!("P(S_T > {k}) = {:.2}%", 100.0 * dist.prob_above(k));
+        let central = dist.normalized().prob_between(0.9, 1.1);
+        println!("P(0.9 F < S_T <= 1.1 F) = {:.2}%", 100.0 * central);
+        if let Some(median) = dist.quantile(0.50) {
+            println!("Median = {median:.2}");
+        }
     }
+
     Ok(())
 }
