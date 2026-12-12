@@ -265,8 +265,27 @@ impl Engine {
         Self::fit_validated(chain, &self.config, None)
     }
 
-    /// Fit with a penalty on changes in normalized call prices at equal moneyness
-    /// and time to expiry. Maturities outside the anchor's range use its nearest endpoint.
+    /// Fit the next snapshot using the previous surface as a reference.
+    /// Start with [`Self::fit`] and pass the previous fit's surface on each update.
+    /// The engine keeps no history.
+    ///
+    /// ```
+    /// use unfold_core::Engine;
+    /// use unfold_core::FitConfig;
+    /// # use unfold_core::{Fit, OptionChain, Result};
+    /// # fn update(first: OptionChain, next: OptionChain) -> Result<Fit> {
+    /// let mut config = FitConfig::default();
+    /// config.spline.time_anchor = 1.0; // Same penalty weight as the default prior.
+    /// let engine = Engine::new(config)?;
+    ///
+    /// let previous = engine.fit(&first)?;
+    /// let current = engine.fit_anchored(&next, &previous.surface)?;
+    /// # Ok(current)
+    /// # }
+    /// ```
+    ///
+    /// The penalty compares normalized call prices at equal moneyness and time to expiry.
+    /// Maturities outside the previous surface's range use its nearest endpoint.
     ///
     /// Requires a positive [`SplineConfig::time_anchor`] and matching [`ContractSpec`].
     /// The caller must supply a surface for the same underlying. Labels are for display only.

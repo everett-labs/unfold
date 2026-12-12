@@ -60,8 +60,11 @@ pub struct SplineConfig {
     pub tenor_smooth: f64,
     pub density_smooth: f64,
     pub density_curv: f64,
-    /// Weight on the previous surface in [`crate::Engine::fit_anchored`].
-    /// Defaults to zero. Independent fits ignore this weight.
+    /// Penalty weight for moving away from the previous fitted surface.
+    /// Larger values favor the previous surface. The scale matches [`Self::prior_weight`].
+    ///
+    /// Defaults to `0.0`. Set a positive weight and pass the previous surface to
+    /// [`crate::Engine::fit_anchored`]. [`crate::Engine::fit`] ignores this weight.
     pub time_anchor: f64,
     pub vega_floor_ratio: f64,
     pub solver_tol: f64,
