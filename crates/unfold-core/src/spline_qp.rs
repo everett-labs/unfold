@@ -184,7 +184,7 @@ pub(crate) fn build_common_x_grid(
     carry: &CarryCurve,
     prior: &WingPrior,
     n_grid: usize,
-) -> Vec<f64> {
+) -> Result<Vec<f64>> {
     let mut ks_all = Vec::with_capacity(chain.rows.len());
     let mut ks_two = Vec::with_capacity(chain.rows.len());
     for row in &chain.rows {
@@ -202,8 +202,11 @@ pub(crate) fn build_common_x_grid(
     ks_all.sort_by(|a, b| a.total_cmp(b));
     ks_two.sort_by(|a, b| a.total_cmp(b));
 
-    let k_min_listed = ks_all[0];
-    let k_max_listed = *ks_all.last().unwrap();
+    let (Some(&k_min_listed), Some(&k_max_listed)) = (ks_all.first(), ks_all.last()) else {
+        bail!(UnfoldError::insufficient_quotes(
+            "no finite log-moneyness for the spline grid"
+        ));
+    };
     let min_s = prior
         .theta
         .iter()
@@ -249,24 +252,32 @@ pub(crate) fn build_common_x_grid(
 
     let min_gap =
         (1.5e-3_f64.max(0.25 * min_s)).min(0.35 * (k_max - k_min) / (n_grid.max(48) as f64));
-    let mut kept = vec![k_all[0]];
-    for &kv in &k_all[1..] {
-        if kv - *kept.last().unwrap() >= min_gap {
-            kept.push(kv);
+    // Keep the first knot in each cluster, then restore the outermost right boundary.
+    let end = k_all.last().copied();
+    k_all.dedup_by(|next, prev| *next - *prev < min_gap);
+    if let (Some(end), Some(tail)) = (end, k_all.last_mut()) {
+        if end - *tail > 1e-6 {
+            *tail = end;
         }
     }
-    let last_all = *k_all.last().unwrap();
-    if last_all - *kept.last().unwrap() > 1e-6 {
-        *kept.last_mut().unwrap() = last_all;
-    }
-    kept.into_iter().map(f64::exp).collect()
+    Ok(k_all.into_iter().map(f64::exp).collect())
+}
+
+/// Normalized spline nodes and boundary conditions returned by the QP.
+pub(crate) struct SplineSolution {
+    x_grid: Vec<f64>,
+    c_nodes: Vec<f64>,
+    f_nodes: Vec<f64>,
+    left_tail_alpha: f64,
+    right_tail_lambda: f64,
 }
 
 /// Arbitrage-free C2 cubic spline volatility & risk-neutral density surface with exact Robin tails.
 #[derive(Debug, Clone)]
 pub struct Surface {
     carry: CarryCurve,
-    pub(crate) min_tree_steps: usize,
+    // Preserve the fit's pricing convention when the surface outlives its engine.
+    pub(crate) default_min_tree_steps: usize,
     x_grid: Vec<f64>,
     h: Vec<f64>,
     /// Row-major `n_expiries x n_grid` normalized call values `c_j(x_m)`.
@@ -291,19 +302,21 @@ pub struct Surface {
 }
 
 impl Surface {
-    #[expect(clippy::too_many_arguments)]
     pub(crate) fn new(
+        spline: SplineSolution,
         carry: CarryCurve,
-        min_tree_steps: usize,
-        x_grid: Vec<f64>,
-        c_nodes: Vec<f64>,
-        mut f_nodes: Vec<f64>,
         prior: WingPrior,
         spec: ContractSpec,
         quote_selection: ResolvedQuoteSelection,
-        left_tail_alpha: f64,
-        right_tail_lambda: f64,
+        default_min_tree_steps: usize,
     ) -> Self {
+        let SplineSolution {
+            x_grid,
+            c_nodes,
+            mut f_nodes,
+            left_tail_alpha,
+            right_tail_lambda,
+        } = spline;
         let n = carry.maturities().len();
         let m = x_grid.len();
         assert!(m >= 2, "spline grid requires at least 2 knots");
@@ -332,7 +345,7 @@ impl Surface {
 
         let mut surf = Self {
             carry,
-            min_tree_steps,
+            default_min_tree_steps,
             x_grid,
             h,
             c_nodes,
@@ -654,9 +667,9 @@ impl Surface {
     /// Arbitrage-free normalized call price at arbitrary `x > 0` and `T in [T_0, T_{N-1}]`.
     pub fn normalized_call(&self, x: f64, t: f64) -> f64 {
         let n = self.n_expiries();
-        if n == 1 {
+        let Some(clock) = &self.theta_clock else {
             return self.normalized_call_slice_scalar(0, x);
-        }
+        };
         let times = self.times();
         let t_clamped = t.clamp(times[0], times[n - 1]);
         let mut nearest = 0usize;
@@ -673,7 +686,7 @@ impl Surface {
         }
         let hi = times.partition_point(|&v| v < t_clamped).clamp(1, n - 1);
         let lo = hi - 1;
-        let th_t = self.theta_clock.as_ref().unwrap().eval(t_clamped);
+        let th_t = clock.eval(t_clamped);
         let alpha = ((th_t - self.theta_atm[lo]) / (self.theta_atm[hi] - self.theta_atm[lo]))
             .clamp(0.0, 1.0);
         (1.0 - alpha) * self.normalized_call_slice_scalar(lo, x)
@@ -791,17 +804,15 @@ pub fn find_subinterval_calendar_violations(
 }
 
 /// Solve the joint multi-maturity Sparse C2 Cubic Spline Convex QP via Clarabel.
-#[expect(clippy::too_many_arguments)]
 pub(crate) fn solve_spline_qp(
     chain: &PreparedChain,
     carry: &CarryCurve,
     prior: &WingPrior,
     cfg: &SplineConfig,
-    min_tree_steps: usize,
     quote_selection: ResolvedQuoteSelection,
     premiums: Option<&[f64]>,
     anchor: Option<&Surface>,
-) -> Result<(Surface, String)> {
+) -> Result<(SplineSolution, String)> {
     let spec = chain.spec;
     let is_inverse = spec.is_inverse();
     let is_otm_only = quote_selection == ResolvedQuoteSelection::OtmOnly;
@@ -823,10 +834,10 @@ pub(crate) fn solve_spline_qp(
             .copied()
             .filter(|v| v.is_finite())
             .collect();
-        if !finite_c.is_empty() {
-            finite_c.sort_by(|a, b| a.total_cmp(b));
+        finite_c.sort_by(|a, b| a.total_cmp(b));
+        if let Some(&maximum) = finite_c.last() {
             par_conf = if finite_c.len() <= 8 {
-                *finite_c.last().unwrap()
+                maximum
             } else {
                 percentile_sorted(&finite_c, 85.0)
             };
@@ -850,7 +861,7 @@ pub(crate) fn solve_spline_qp(
     let eff_density_smooth = (1.0 - alpha_c) * cfg.density_smooth + alpha_c * 60.0;
     let eff_density_curv = (1.0 - alpha_c) * cfg.density_curv + alpha_c * 55.0;
 
-    let x_grid = build_common_x_grid(chain, carry, prior, cfg.n_grid);
+    let x_grid = build_common_x_grid(chain, carry, prior, cfg.n_grid)?;
     let m = x_grid.len();
     let h: Vec<f64> = (0..(m - 1)).map(|i| x_grid[i + 1] - x_grid[i]).collect();
     let k_grid: Vec<f64> = x_grid.iter().map(|&x| x.ln()).collect();
@@ -895,8 +906,8 @@ pub(crate) fn solve_spline_qp(
     let mut parity_conflict_norm: HashMap<(usize, u64), f64> = HashMap::new();
     if !is_otm_only {
         for &(j, call, put) in &chain.pairs {
-            let (cbid, cask) = chain.rows[call].bid_ask().unwrap();
-            let (pbid, pask) = chain.rows[put].bid_ask().unwrap();
+            let (cbid, cask) = chain.paired_bid_ask(call);
+            let (pbid, pask) = chain.paired_bid_ask(put);
             let ec = premiums.map_or(0.0, |v| v[call]);
             let ep = premiums.map_or(0.0, |v| v[put]);
             let cb = (cbid - ec).max(0.0);
@@ -1524,7 +1535,7 @@ pub(crate) fn solve_spline_qp(
             .tol_gap_rel(cfg.solver_tol)
             .tol_feas(cfg.solver_tol)
             .build()
-            .unwrap();
+            .or_raise(|| UnfoldError::solver_failure("invalid spline QP settings"))?;
 
         let mut solver = DefaultSolver::new(&p_csc, &q_vec, &a_csc, &b_vec, &cones, settings)
             .or_raise(|| UnfoldError::solver_failure("spline QP solver initialization failed"))?;
@@ -1555,17 +1566,12 @@ pub(crate) fn solve_spline_qp(
         extra_cuts.extend(new_cuts);
     }
 
-    let surface = Surface::new(
-        carry.clone(),
-        min_tree_steps,
+    let spline = SplineSolution {
         x_grid,
         c_nodes,
         f_nodes,
-        prior.clone(),
-        spec,
-        quote_selection,
-        a_l,
-        lam_r,
-    );
-    Ok((surface, status_str))
+        left_tail_alpha: a_l,
+        right_tail_lambda: lam_r,
+    };
+    Ok((spline, status_str))
 }

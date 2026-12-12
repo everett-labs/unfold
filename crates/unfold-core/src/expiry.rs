@@ -131,18 +131,7 @@ impl<'a> Expiry<'a> {
 
     /// Price assuming European exercise, even for an American contract.
     pub fn european_price(&self, kind: OptionKind, strike: f64) -> f64 {
-        let x = strike / self.forward();
-        let call = self.surface.normalized_call_slice_scalar(self.index, x);
-        let normalized = match kind {
-            OptionKind::Call => call,
-            OptionKind::Put => call + x - 1.0,
-        };
-        let scale = if self.surface.spec().is_inverse() {
-            1.0
-        } else {
-            self.surface.carry().a[self.index]
-        };
-        scale * normalized
+        self.pricer().european_price(kind, strike)
     }
 
     /// Contract price minus [`Self::european_price`]. Zero for European contracts.

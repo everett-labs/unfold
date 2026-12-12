@@ -15,6 +15,7 @@
 //! Contract pricing at one fitted expiry.
 
 use std::fmt;
+use std::sync::OnceLock;
 
 use super::Expiry;
 use crate::american::CarryScheduleRef;
@@ -25,7 +26,7 @@ use crate::chain::OptionKind;
 use crate::error::Result;
 
 /// A reusable pricer for one [`Expiry`]. Spot dividend and carry schedules are
-/// prepared once and shared by all strikes priced through this instance.
+/// prepared on the first American price request and reused across strikes.
 ///
 /// ```
 /// # fn example(expiry: unfold_core::Expiry<'_>) -> unfold_core::Result<()> {
@@ -41,7 +42,7 @@ use crate::error::Result;
 pub struct Pricer<'a> {
     expiry: Expiry<'a>,
     min_tree_steps: usize,
-    spot: Option<SpotTree<'a>>,
+    spot: OnceLock<SpotTree<'a>>,
 }
 
 struct SpotTree<'a> {
@@ -52,21 +53,23 @@ struct SpotTree<'a> {
 
 impl<'a> Pricer<'a> {
     pub(super) fn new(expiry: Expiry<'a>) -> Self {
-        let surface = expiry.surface;
-        let spec = surface.spec();
-        let spot = (spec.is_american() && !spec.is_futures()).then(|| {
-            let (yield_rate, dividends) = surface.carry().tree_dividends(expiry.index);
+        Self {
+            expiry,
+            min_tree_steps: expiry.surface.default_min_tree_steps,
+            spot: OnceLock::new(),
+        }
+    }
+
+    fn spot_tree(&self) -> &SpotTree<'a> {
+        self.spot.get_or_init(|| {
+            let surface = self.expiry.surface;
+            let (yield_rate, dividends) = surface.carry().tree_dividends(self.expiry.index);
             SpotTree {
                 yield_rate,
                 dividends,
                 carry: surface.carry().tree_schedule(&surface.t_knots_all),
             }
-        });
-        Self {
-            expiry,
-            min_tree_steps: surface.min_tree_steps,
-            spot,
-        }
+        })
     }
 
     /// Override the minimum tree size for this pricer only. The minimum is two.
@@ -92,7 +95,21 @@ impl<'a> Pricer<'a> {
 
     /// Price assuming European exercise, independent of the tree size.
     pub fn european_price(&self, kind: OptionKind, strike: f64) -> f64 {
-        self.expiry.european_price(kind, strike)
+        let x = strike / self.expiry.forward();
+        let call = self
+            .expiry
+            .surface
+            .normalized_call_slice_scalar(self.expiry.index, x);
+        let normalized = match kind {
+            OptionKind::Call => call,
+            OptionKind::Put => call + x - 1.0,
+        };
+        let scale = if self.expiry.surface.spec().is_inverse() {
+            1.0
+        } else {
+            self.expiry.surface.carry().a[self.expiry.index]
+        };
+        scale * normalized
     }
 
     /// The contract price less its European equivalent, including any intrinsic-value floor.
@@ -122,17 +139,20 @@ impl<'a> Pricer<'a> {
         let rate = surface.carry().r[j];
         let is_call = kind == OptionKind::Call;
         let sigma = surface.iv_for_eep_scalar(j, strike);
-        let (underlying, yield_rate, steps, dividends, carry, variance) = match &self.spot {
-            Some(spot) => (
-                surface.carry().s0,
-                spot.yield_rate,
-                spot_tree_steps(steps, t),
-                spot.dividends.as_slice(),
-                Some(&spot.carry),
-                (j > 0).then(|| surface.atm_var_schedule(j)),
-            ),
-            None => (forward, rate, steps, &[][..], None, None),
-        };
+        let (underlying, yield_rate, steps, dividends, carry, variance) =
+            if surface.spec().is_futures() {
+                (forward, rate, steps, &[][..], None, None)
+            } else {
+                let spot = self.spot_tree();
+                (
+                    surface.carry().s0,
+                    spot.yield_rate,
+                    spot_tree_steps(steps, t),
+                    spot.dividends.as_slice(),
+                    Some(&spot.carry),
+                    (j > 0).then(|| surface.atm_var_schedule(j)),
+                )
+            };
         let (_, _, premium) = american_eep_single(
             underlying,
             strike,

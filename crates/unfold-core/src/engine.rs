@@ -184,7 +184,10 @@ pub fn evaluate_quote_fit(
             continue;
         };
         let rows = &expiry.quotes;
-        let fitted = surface.expiry(j).unwrap();
+        // SAFETY: the binary search returned an index in this surface's own maturity list.
+        let fitted = surface
+            .expiry(j)
+            .expect("each fitted maturity has an expiry");
         let contracts: Vec<_> = rows.iter().map(|r| (r.kind, r.strike)).collect();
         let model_px = fitted.prices(&contracts);
         let fj = fitted.forward();
@@ -355,7 +358,6 @@ impl Engine {
                 } else {
                     let (q_use, divs) = carry_cur.tree_dividends(j);
                     let eff_steps = spot_tree_steps(cfg.american.min_tree_steps, t_j);
-                    let cs = cs_opt.as_ref().unwrap();
                     let var_sched = (j > 0).then(|| ref_surf.atm_var_schedule(j));
                     for i in rows {
                         let r = &chain.rows[i];
@@ -371,7 +373,7 @@ impl Engine {
                             eff_steps,
                             &divs,
                             Some(carry_cur.f[j]),
-                            Some(cs),
+                            cs_opt.as_ref(),
                             var_sched,
                         );
                         result[i] = eep;
@@ -424,31 +426,40 @@ impl Engine {
             }
 
             let t0 = Instant::now();
-            let (surf, st) = solve_spline_qp(
+            let (spline, st) = solve_spline_qp(
                 chain,
                 &carry,
                 &prior,
                 &spline_cfg,
-                cfg.american.min_tree_steps,
                 selection,
                 premiums.as_deref(),
                 anchor,
             )
             .with_context(|| format!("spline QP solve failed for `{}` (pass {it})", name))?;
+            let surface = Surface::new(
+                spline,
+                carry,
+                prior,
+                spec,
+                selection,
+                cfg.american.min_tree_steps,
+            );
             qp_ms += t0.elapsed().as_secs_f64() * 1000.0;
             status_str = st;
-            surface_opt = Some(surf);
 
             if is_amer_style && it == 0 && n_passes > 1 {
                 let t1 = Instant::now();
-                premiums = Some(compute_eep_for_carry(&carry, surface_opt.as_ref().unwrap()));
+                premiums = Some(compute_eep_for_carry(surface.carry(), &surface));
                 eep_ms += t1.elapsed().as_secs_f64() * 1000.0;
-            } else if is_final_pass {
+            }
+            surface_opt = Some(surface);
+            if is_final_pass {
                 break;
             }
         }
 
-        let surface = surface_opt.expect("at least one pass executed");
+        // SAFETY: both exercise styles run an initial pass or return a fit error.
+        let surface = surface_opt.expect("the initial pass produced a surface");
 
         let t0 = Instant::now();
         let audit = if cfg.run_audit {

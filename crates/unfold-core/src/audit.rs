@@ -163,7 +163,6 @@ pub fn audit_surface(
     let eff_amer_tol = american_tol.max(2e-5 * s0_ref).max(tick_tol);
 
     if let Some(ch) = chain.filter(|_| is_spot_amer && n > 1) {
-        let labels = surface.carry().labels();
         let mut strikes_by_exp: Vec<BTreeSet<u64>> = vec![BTreeSet::new(); n];
         for e in &ch.expiries {
             if let Ok(j) = surface
@@ -173,7 +172,8 @@ pub fn audit_surface(
                 strikes_by_exp[j].extend(e.quotes.iter().map(|q| q.strike.to_bits()));
             }
         }
-        for j in 0..(n - 1) {
+        let adjacent = surface.expiries().zip(surface.expiries().skip(1));
+        for (j, (earlier, later)) in adjacent.enumerate() {
             let common: Vec<f64> = strikes_by_exp[j]
                 .intersection(&strikes_by_exp[j + 1])
                 .map(|&b| f64::from_bits(b))
@@ -182,8 +182,8 @@ pub fn audit_surface(
                 continue;
             }
             // Keep the audit independent of the fit's tree discretization.
-            let lo = surface.expiry(j).unwrap().pricer();
-            let hi = surface.expiry(j + 1).unwrap().pricer();
+            let lo = earlier.pricer();
+            let hi = later.pricer();
             for kind in [OptionKind::Call, OptionKind::Put] {
                 for &k in &common {
                     let mut lo_v = lo.price_with_steps(kind, k, 75);
@@ -206,8 +206,8 @@ pub fn audit_surface(
                         amer_worst = Some(AmericanCalendarWorst {
                             expiry_lo_index: j,
                             expiry_hi_index: j + 1,
-                            expiry_lo: labels[j].clone(),
-                            expiry_hi: labels[j + 1].clone(),
+                            expiry_lo: earlier.label().map(str::to_owned),
+                            expiry_hi: later.label().map(str::to_owned),
                             strike: k,
                             kind,
                             price_lo: lo_v,

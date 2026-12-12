@@ -483,6 +483,16 @@ pub(crate) struct PreparedChain<'a> {
     pub spot_ref: Option<f64>,
 }
 
+impl PreparedChain<'_> {
+    /// Bid and ask for a row selected from `pairs`.
+    pub(crate) fn paired_bid_ask(&self, row: usize) -> (f64, f64) {
+        // SAFETY: prepare only inserts rows with both bid and ask into the strike pairs.
+        self.rows[row]
+            .bid_ask()
+            .expect("paired quote has both prices")
+    }
+}
+
 pub(crate) struct Row {
     pub expiry: usize,
     pub k: f64,

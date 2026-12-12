@@ -366,7 +366,7 @@ fn minimax_parity_conflict(
         .tol_gap_rel(1e-10)
         .tol_feas(1e-10)
         .build()
-        .unwrap();
+        .or_raise(|| UnfoldError::solver_failure("invalid parity conflict LP settings"))?;
 
     let mut solver = DefaultSolver::new(&p, &q, &a, &b, &cones, settings)
         .or_raise(|| UnfoldError::solver_failure("parity conflict LP initialization failed"))?;
@@ -408,8 +408,8 @@ fn solve_inverse_carry(
             if f_vec[j].is_finite() {
                 continue;
             }
-            let (cbid, cask) = chain.rows[call].bid_ask().unwrap();
-            let (pbid, pask) = chain.rows[put].bid_ask().unwrap();
+            let (cbid, cask) = chain.paired_bid_ask(call);
+            let (pbid, pask) = chain.paired_bid_ask(put);
             let k = chain.rows[call].k;
             let lo = cbid - pask;
             let hi = cask - pbid;
@@ -587,8 +587,8 @@ pub(crate) fn estimate_carry(
             let mut best_diff = f64::INFINITY;
             let mut best_f = f64::NAN;
             for &(k, call, put) in &raw_by_exp[j] {
-                let (cbid, cask) = chain.rows[call].bid_ask().unwrap();
-                let (pbid, pask) = chain.rows[put].bid_ask().unwrap();
+                let (cbid, cask) = chain.paired_bid_ask(call);
+                let (pbid, pask) = chain.paired_bid_ask(put);
                 let md = 0.5 * (cbid + cask) - 0.5 * (pbid + pask);
                 if md.abs() < best_diff {
                     best_diff = md.abs();
@@ -638,8 +638,8 @@ pub(crate) fn estimate_carry(
                 let d_approx = (-0.02 * times[j]).exp();
                 let mut viols = Vec::new();
                 for &(k, call, put) in &raw_by_exp[j] {
-                    let (cbid, cask) = chain.rows[call].bid_ask().unwrap();
-                    let (pbid, pask) = chain.rows[put].bid_ask().unwrap();
+                    let (cbid, cask) = chain.paired_bid_ask(call);
+                    let (pbid, pask) = chain.paired_bid_ask(put);
                     if (k.max(1e-8) / rough_f[j].max(1e-8)).ln().abs() > 0.12 {
                         continue;
                     }
@@ -680,8 +680,8 @@ pub(crate) fn estimate_carry(
         };
 
         for &(k, call, put) in &raw_by_exp[j] {
-            let (cbid, cask) = chain.rows[call].bid_ask().unwrap();
-            let (pbid, pask) = chain.rows[put].bid_ask().unwrap();
+            let (cbid, cask) = chain.paired_bid_ask(call);
+            let (pbid, pask) = chain.paired_bid_ask(put);
             let cm = 0.5 * (cbid + cask);
             let pm = 0.5 * (pbid + pask);
 
@@ -749,8 +749,8 @@ pub(crate) fn estimate_carry(
             let mut ranked = raw_by_exp[j].clone();
             ranked.sort_by(|a, b| (a.0 - fj_ref).abs().total_cmp(&(b.0 - fj_ref).abs()));
             for &(k, call, put) in ranked.iter().take(5) {
-                let (cbid, cask) = chain.rows[call].bid_ask().unwrap();
-                let (pbid, pask) = chain.rows[put].bid_ask().unwrap();
+                let (cbid, cask) = chain.paired_bid_ask(call);
+                let (pbid, pask) = chain.paired_bid_ask(put);
                 let ec = premiums.map_or(0.0, |v| v[call]);
                 let ep = premiums.map_or(0.0, |v| v[put]);
                 let cb = (cbid - ec).max(0.0);
@@ -768,11 +768,10 @@ pub(crate) fn estimate_carry(
 
     let mut atm_ests = Vec::new();
     for j in 0..n {
-        if !pairs_by_exp[j].is_empty() {
-            let best = pairs_by_exp[j]
-                .iter()
-                .min_by(|a, b| a.4.abs().total_cmp(&b.4.abs()))
-                .unwrap();
+        if let Some(best) = pairs_by_exp[j]
+            .iter()
+            .min_by(|a, b| a.4.abs().total_cmp(&b.4.abs()))
+        {
             let cand = best.0 + best.4;
             if cand.is_finite() && cand > 0.0 {
                 rough_f[j] = cand;
@@ -1067,7 +1066,7 @@ pub(crate) fn estimate_carry(
             .tol_gap_rel(1e-10)
             .tol_feas(1e-10)
             .build()
-            .unwrap();
+            .or_raise(|| UnfoldError::solver_failure("invalid carry QP settings"))?;
         let mut solver = DefaultSolver::new(&p_csc, &q_cur, &a_csc, &b_vec, &cones, settings)
             .or_raise(|| UnfoldError::solver_failure("carry QP solver initialization failed"))?;
         solver.solve();
@@ -1206,7 +1205,10 @@ pub(crate) fn detect_otm_static_outliers(
         let mut min_ask = f64::INFINITY;
         for i in rlist {
             let r = &chain.rows[i];
-            let (bid, ask) = r.bid_ask().unwrap();
+            // SAFETY: by_exp_side only receives rows that passed the bid_ask check above.
+            let (bid, ask) = r
+                .bid_ask()
+                .expect("an OTM outlier candidate has both prices");
             let vt = (bid - min_ask) / r.tick.max(1e-12);
             max_mono_ticks = max_mono_ticks.max(vt);
             if vt > 1.0 {

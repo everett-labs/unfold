@@ -39,10 +39,11 @@ fn main() -> unfold_core::Result<()> {
     let chain = OptionChain::new(spec, tick_size, vec![expiry]);
     let out = unfold(&chain)?;
 
-    let expiry = out.surface.expiry(0).unwrap();
-    let f = expiry.forward();
-    let iv = expiry.atm_iv();
-    let density = out.surface.density_at_strike_scalar(0, f);
-    println!("forward={f:.2}, iv={iv:.4?}, density={density:.4}");
+    for (i, expiry) in out.surface.expiries().enumerate() {
+        let f = expiry.forward();
+        let iv = expiry.atm_iv();
+        let density = out.surface.density_at_strike_scalar(i, f);
+        println!("forward={f:.2}, iv={iv:.4?}, density={density:.4}");
+    }
     Ok(())
 }

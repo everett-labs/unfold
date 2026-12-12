@@ -81,7 +81,8 @@ impl CooBuilder {
                 }
                 iter.next();
                 if rowval.len() > *col_start && rowval.last() == Some(&r) {
-                    *nzval.last_mut().unwrap() += v;
+                    // SAFETY: rowval and nzval grow together and the current column has an entry.
+                    *nzval.last_mut().expect("duplicate row has a stored value") += v;
                     continue;
                 }
                 rowval.push(r);

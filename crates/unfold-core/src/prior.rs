@@ -135,8 +135,9 @@ fn isotonic_increasing(y: &[f64], w: &[f64]) -> Vec<f64> {
             let avg_prev = blocks[l - 2].0 / blocks[l - 2].1;
             let avg_cur = blocks[l - 1].0 / blocks[l - 1].1;
             if avg_prev > avg_cur {
-                let b2 = blocks.pop().unwrap();
-                let b1 = blocks.last_mut().unwrap();
+                // SAFETY: the loop requires two blocks, so popping one leaves its predecessor.
+                let b2 = blocks.pop().expect("current block exists");
+                let b1 = blocks.last_mut().expect("previous block exists");
                 b1.0 += b2.0;
                 b1.1 += b2.1;
                 b1.2 += b2.2;
@@ -318,10 +319,11 @@ pub(crate) fn fit_wing_prior(
             }
         }
         if !theta_raw[j].is_finite() {
+            // SAFETY: empty observation sets were skipped at the start of this iteration.
             let nearest = obs
                 .iter()
                 .min_by(|a, b| a.0.abs().total_cmp(&b.0.abs()))
-                .unwrap();
+                .expect("this expiry has observations");
             theta_raw[j] = nearest.2 * nearest.2;
             theta_wt[j] = 1.0;
         }
