@@ -14,10 +14,13 @@
 
 //! Fit a single chain with [`unfold`] or [`unfold_with`], or reuse an [`Engine`].
 
+mod calibration;
 mod diagnostics;
 
 use std::time::Instant;
 
+use calibration::Calibrated;
+use calibration::Calibration;
 pub use diagnostics::Diagnostics;
 pub use diagnostics::QuoteFitMetrics;
 pub use diagnostics::SolverStatus;
@@ -25,25 +28,18 @@ pub use diagnostics::Timing;
 use exn::bail;
 
 use crate::american::AmericanConfig;
-use crate::american::american_eep_single;
-use crate::american::spot_tree_steps;
 use crate::audit::AuditReport;
 use crate::audit::audit_validated;
 use crate::carry::CarryConfig;
-use crate::carry::CarryCurve;
-use crate::carry::estimate_carry;
 use crate::chain::ContractSpec;
 use crate::chain::OptionChain;
 use crate::chain::OptionKind;
 use crate::error::Result;
 use crate::error::ResultContextExt;
 use crate::error::UnfoldError;
-use crate::market::CalibrationQuotes;
 use crate::prior::PriorConfig;
-use crate::prior::fit_wing_prior;
 use crate::spline_qp::SplineConfig;
 use crate::spline_qp::Surface;
-use crate::spline_qp::solve_spline_qp;
 use crate::validation::non_negative;
 
 /// Which quotes to use for surface calibration and quote-fit metrics.
@@ -202,9 +198,7 @@ fn evaluate_validated(
     tol_ticks: f64,
 ) -> Result<QuoteFitMetrics> {
     let selection = surface.resolved_quote_selection();
-    let mut vt2: Vec<f64> = Vec::new();
-    let mut vp2: Vec<f64> = Vec::new();
-
+    let mut errors = SpreadErrors::default();
     for (i, expiry) in chain.expiries.iter().enumerate() {
         let Some(fitted) = surface
             .expiries()
@@ -213,45 +207,62 @@ fn evaluate_validated(
             continue;
         };
         let pricer = fitted.pricer();
-        let fj = fitted.forward();
-        for (q, r) in expiry.quotes.iter().enumerate() {
-            if !selection.includes(r.kind, r.strike / fj) {
+        for (q, quote) in expiry.quotes.iter().enumerate() {
+            if !selection.includes(quote.kind, quote.strike / fitted.forward()) {
                 continue;
             }
-            let (Some(bid), Some(ask)) = (r.bid, r.ask) else {
+            let (Some(bid), Some(ask)) = (quote.bid, quote.ask) else {
                 continue;
             };
-            let px = pricer
-                .price(r.kind, r.strike)
+            let price = pricer
+                .price(quote.kind, quote.strike)
                 .with_context(|| format!("pricing expiries[{i}].quotes[{q}]"))?;
-            let err = (bid - px).max(px - ask).max(0.0);
-            vt2.push(err / r.tick.unwrap_or(chain.tick));
-            vp2.push(err);
+            let outside = (bid - price).max(price - ask).max(0.0);
+            errors.record(outside, quote.tick.unwrap_or(chain.tick), tol_ticks);
         }
     }
+    errors.metrics()
+}
 
-    if vt2.is_empty() {
-        bail!(UnfoldError::insufficient_quotes(
-            "no matching bid/ask spreads to score"
-        ));
+#[derive(Default)]
+struct SpreadErrors {
+    count: usize,
+    inside: usize,
+    within_one_tick: usize,
+    total_ticks: f64,
+    max_ticks: f64,
+    max_price: f64,
+}
+
+impl SpreadErrors {
+    fn record(&mut self, outside: f64, tick: f64, tolerance: f64) {
+        let ticks = outside / tick;
+        self.count += 1;
+        self.inside += usize::from(ticks <= tolerance);
+        self.within_one_tick += usize::from(ticks <= 1.0 + tolerance);
+        self.total_ticks += ticks;
+        self.max_ticks = self.max_ticks.max(ticks);
+        self.max_price = self.max_price.max(outside);
     }
 
-    let n = vt2.len() as f64;
-    let inside_cnt = vt2.iter().filter(|&&v| v <= tol_ticks).count() as f64;
-    let w1t_cnt = vt2.iter().filter(|&&v| v <= 1.0 + tol_ticks).count() as f64;
-    let mean_t = vt2.iter().sum::<f64>() / n;
-    non_negative("mean quote error in ticks", mean_t)?;
-    let max_t = vt2.iter().copied().fold(0.0_f64, f64::max);
-    let max_p = vp2.iter().copied().fold(0.0_f64, f64::max);
-
-    Ok(QuoteFitMetrics {
-        n_evaluated_quotes: vt2.len(),
-        inside_spread_pct: 100.0 * inside_cnt / n,
-        within_one_tick_pct: 100.0 * w1t_cnt / n,
-        mean_outside_ticks: mean_t,
-        max_outside_ticks: max_t,
-        max_outside_price: max_p,
-    })
+    fn metrics(self) -> Result<QuoteFitMetrics> {
+        if self.count == 0 {
+            bail!(UnfoldError::insufficient_quotes(
+                "no matching bid/ask spreads to score"
+            ));
+        }
+        let n = self.count as f64;
+        let mean_outside_ticks = self.total_ticks / n;
+        non_negative("mean quote error in ticks", mean_outside_ticks)?;
+        Ok(QuoteFitMetrics {
+            n_evaluated_quotes: self.count,
+            inside_spread_pct: 100.0 * self.inside as f64 / n,
+            within_one_tick_pct: 100.0 * self.within_one_tick as f64 / n,
+            mean_outside_ticks,
+            max_outside_ticks: self.max_ticks,
+            max_outside_price: self.max_price,
+        })
+    }
 }
 
 /// Fit multiple chains with one validated [`FitConfig`].
@@ -326,144 +337,25 @@ impl Engine {
         let start = Instant::now();
         let chain = &input.prepare()?;
         let name = input.label.as_deref().unwrap_or("option chain");
-        let spec = chain.spec;
-        let selection = cfg.quote_selection.resolve(spec)?;
+        let selection = cfg.quote_selection.resolve(chain.spec)?;
         let mut timing = Timing {
             prepare: start.elapsed(),
             ..Timing::default()
         };
 
-        // All fitting stages index premiums by the same maturity-sorted row, before filtering.
-        let mut premiums: Option<Vec<f64>> = None;
-
-        let max_iterations = if spec.is_american() {
-            cfg.american.max_iterations
-        } else {
-            0
-        };
-
-        let compute_eep_for_carry = |carry_cur: &CarryCurve, ref_surf: &Surface| {
-            let mut result = vec![0.0; chain.rows.len()];
-
-            let cs_opt =
-                (!spec.is_futures()).then(|| carry_cur.tree_schedule(&ref_surf.t_knots_all));
-
-            let mut start = 0;
-            for (j, expiry) in chain.expiries.iter().enumerate() {
-                let end = start + expiry.quotes.len();
-                let rows = start..end;
-                start = end;
-                let t_j = carry_cur.times[j];
-                if spec.is_futures() {
-                    let f_j = carry_cur.f[j];
-                    let r_j = carry_cur.r[j];
-                    for i in rows {
-                        let r = &chain.rows[i];
-                        let sig = ref_surf.iv_for_eep_scalar(j, r.strike);
-                        let (_, _, eep) = american_eep_single(
-                            f_j,
-                            r.strike,
-                            t_j,
-                            r_j,
-                            r_j,
-                            sig,
-                            r.kind == OptionKind::Call,
-                            cfg.american.min_tree_steps,
-                            &[],
-                            Some(f_j),
-                            None,
-                            None,
-                        );
-                        result[i] = eep;
-                    }
-                } else {
-                    let (q_use, divs) = carry_cur.tree_dividends(j);
-                    let eff_steps = spot_tree_steps(cfg.american.min_tree_steps, t_j);
-                    let var_sched = (j > 0).then(|| ref_surf.atm_var_schedule(j));
-                    for i in rows {
-                        let r = &chain.rows[i];
-                        let sig = ref_surf.iv_for_eep_scalar(j, r.strike);
-                        let (_, _, eep) = american_eep_single(
-                            carry_cur.s0,
-                            r.strike,
-                            t_j,
-                            carry_cur.r[j],
-                            q_use,
-                            sig,
-                            r.kind == OptionKind::Call,
-                            eff_steps,
-                            &divs,
-                            Some(carry_cur.f[j]),
-                            cs_opt.as_ref(),
-                            var_sched,
-                        );
-                        result[i] = eep;
-                    }
-                }
-            }
-            result
-        };
-
-        let mut previous = None;
-        let mut it = 0;
-        let (surface, solver_status) = loop {
-            let t0 = Instant::now();
-            let carry = estimate_carry(chain, premiums.as_deref(), &cfg.carry)
-                .with_context(|| format!("carry estimation failed for `{}` (pass {it})", name))?;
-            timing.carry += t0.elapsed();
-
-            let max_delta = if let (Some(old), Some(ps)) = (&mut premiums, &previous) {
-                let t1 = Instant::now();
-                let updated = compute_eep_for_carry(&carry, ps);
-                let delta = updated
-                    .iter()
-                    .zip(old.iter())
-                    .map(|(a, b)| (a - b).abs())
-                    .fold(0.0_f64, f64::max);
-                *old = updated;
-                timing.early_exercise += t1.elapsed();
-                delta
-            } else {
-                f64::INFINITY
-            };
-
-            let t0 = Instant::now();
-            let quotes = CalibrationQuotes::new(chain, &carry, premiums.as_deref());
-            let prior = fit_wing_prior(&quotes, &cfg.prior).with_context(|| {
-                format!("wing prior calibration failed for `{}` (pass {it})", name)
-            })?;
-            timing.prior += t0.elapsed();
-
-            let is_final_pass =
-                it == max_iterations || (it >= 2 && max_delta < cfg.american.premium_tolerance);
-            let mut spline_cfg = cfg.spline.clone();
-            if !is_final_pass {
-                spline_cfg.max_cal_refinements = 0;
-            }
-
-            let t0 = Instant::now();
-            let (spline, status) = solve_spline_qp(&quotes, &prior, &spline_cfg, selection, anchor)
-                .with_context(|| format!("spline QP solve failed for `{}` (pass {it})", name))?;
-            let surface = Surface::new(
-                spline,
-                carry,
-                prior,
-                spec,
-                selection,
-                cfg.american.min_tree_steps,
-            );
-            timing.spline += t0.elapsed();
-            if is_final_pass {
-                break (surface, status);
-            }
-            if it == 0 {
-                let t1 = Instant::now();
-                premiums = Some(compute_eep_for_carry(surface.carry(), &surface));
-                timing.early_exercise += t1.elapsed();
-            }
-            previous = Some(surface);
-            it += 1;
-        };
+        let Calibrated {
+            surface,
+            solver_status,
+            american_iterations,
+        } = Calibration {
+            chain,
+            name,
+            config: cfg,
+            selection,
+            anchor,
+            timing: &mut timing,
+        }
+        .run()?;
 
         // prepare() validated this chain before fitting. Only standalone queries
         // need to validate a separate snapshot.
@@ -486,7 +378,7 @@ impl Engine {
             quote_fit,
             timing,
             solver_status,
-            american_iterations: it,
+            american_iterations,
         };
 
         Ok(Fit {
