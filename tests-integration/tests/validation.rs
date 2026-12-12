@@ -27,6 +27,7 @@ use unfold_core::QuoteRow;
 use unfold_core::QuoteSide;
 use unfold_core::SettlementKind;
 use unfold_core::UnderlyingKind;
+use unfold_core::evaluate_quote_fit;
 use unfold_core::unfold;
 
 #[derive(Deserialize)]
@@ -43,6 +44,119 @@ fn load_fixture(name: &str) -> OptionChain {
     let raw = fs::read_to_string(&p).unwrap_or_else(|e| panic!("read {p:?}: {e}"));
     let fx: FixtureInputOnly = serde_json::from_str(&raw).expect("parse fixture");
     fx.input
+}
+
+#[test]
+fn test_fixture_quote_sides_survive_import() {
+    let mut total = 0;
+    let mut ask_only = 0;
+    for (name, rows, missing_bids) in [
+        ("ext_5min_0dte", 174, 5),
+        ("ext_bimodal_event", 148, 3),
+        ("ext_crash_250iv", 193, 64),
+        ("ext_limit_up_fut", 138, 0),
+        ("ext_short_squeeze", 181, 7),
+        ("ext_ultra_low_vol", 173, 15),
+        ("syn_american_discrete_div", 227, 5),
+        ("syn_crypto_inverse_pure", 122, 0),
+        ("syn_dirty_parity_and_poison", 34, 7),
+        ("syn_futures_style_margin", 125, 2),
+    ] {
+        let chain = load_fixture(name);
+        assert_eq!(chain.rows.len(), rows, "{name}");
+        assert!(chain.rows.iter().all(QuoteRow::has_ask), "{name}");
+        let missing = chain.rows.iter().filter(|r| !r.has_bid()).count();
+        assert_eq!(missing, missing_bids, "{name}");
+        total += chain.rows.len();
+        ask_only += missing;
+    }
+    println!("Imported {total} quotes, {ask_only} ask-only");
+}
+
+#[test]
+fn test_reversed_expiries_preserve_forwards_and_prices() {
+    let mut chain = load_fixture("SYN_AMERICAN_DISCRETE_DIV");
+    let base = unfold(&chain, None).unwrap().surface;
+    chain.rows.sort_by(|a, b| b.t.total_cmp(&a.t));
+    let reversed = unfold(&chain, None).unwrap().surface;
+    assert!(reversed.times().windows(2).all(|t| t[0] < t[1]));
+    assert_eq!(base.times(), reversed.times());
+    assert_eq!(base.expiries(), reversed.expiries());
+    let mut max_diff = 0.0_f64;
+    for (j, &f) in base.carry().f.iter().enumerate() {
+        assert!((f - reversed.carry().f[j]).abs() < 1e-6, "expiry {j}");
+        for k in [0.9 * f, f, 1.1 * f] {
+            let diff = (base.european_price_slice_scalar(j, k, true)
+                - reversed.european_price_slice_scalar(j, k, true))
+            .abs();
+            assert!(diff < 0.01 * chain.tick, "expiry {j}, K={k}, diff={diff}");
+            max_diff = max_diff.max(diff);
+        }
+    }
+    println!("Reversed expiries, max price change = {max_diff:.3e}");
+}
+
+#[test]
+fn test_mixed_ticks_in_quote_fit() {
+    let mut chain = load_fixture("EXT_BIMODAL_EVENT");
+    let surface = unfold(&chain, None).unwrap().surface;
+    // Both model prices miss the bid by 0.02, or 2 ticks and 0.4 ticks respectively.
+    chain.rows.truncate(2);
+    for (row, tick) in chain.rows.iter_mut().zip([0.01, 0.05]) {
+        assert_eq!(row.expiry, surface.expiries()[0]);
+        row.tick = tick;
+        row.bid = surface.european_price_slice_scalar(0, row.k, row.is_call) + 0.02;
+        row.ask = row.bid + tick;
+    }
+    let metrics = evaluate_quote_fit(&surface, &chain, 0.0, 75);
+    assert_eq!(metrics.n_two_sided, 2);
+    assert_eq!(metrics.within_one_tick_pct, 50.0);
+    assert!((metrics.mean_outside_ticks - 1.2).abs() < 1e-10);
+    assert!((metrics.max_outside_ticks - 2.0).abs() < 1e-10);
+}
+
+#[test]
+fn test_american_batch_preserves_order_and_repeated_contracts() {
+    let chain = load_fixture("SYN_AMERICAN_DISCRETE_DIV");
+    let surface = unfold(&chain, None).unwrap().surface;
+    let contracts = [(105.0, false), (90.0, true), (105.0, true), (105.0, false)];
+    for j in 0..surface.n_expiries() {
+        let prices = surface.american_price_slice_batch(j, &contracts, 75);
+        assert_eq!(prices.len(), contracts.len());
+        for ((k, call), price) in contracts.into_iter().zip(prices) {
+            let scalar = surface.american_price_slice_scalar(j, k, call, 75);
+            assert!((price - scalar).abs() < 1e-10, "expiry {j}, K={k}");
+            assert!(price >= surface.european_price_slice_scalar(j, k, call));
+        }
+    }
+}
+
+#[test]
+fn test_inverse_parity_and_strike_density_moments() {
+    let chain = load_fixture("SYN_CRYPTO_INVERSE_PURE");
+    let surface = unfold(&chain, None).unwrap().surface;
+    for (j, &f) in surface.carry().f.iter().enumerate() {
+        for k in [0.8 * f, f, 1.2 * f] {
+            let call = surface.european_price_slice_scalar(j, k, true);
+            let put = surface.european_price_slice_scalar(j, k, false);
+            assert!((call - put - (1.0 - k / f)).abs() < 1e-12);
+        }
+        // Integrate the public strike density independently on a log-strike grid.
+        // Under the quote-currency forward measure, E[K / F] = 1.
+        let mut mass = 0.0;
+        let mut mean = 0.0;
+        let step = 0.0001;
+        for i in -80_000..80_000 {
+            let k = f * ((f64::from(i) + 0.5) * step).exp();
+            let weight = surface.density_at_strike_scalar(j, k) * k * step;
+            assert!(weight >= 0.0);
+            mass += weight;
+            mean += weight * k / f;
+        }
+        println!("Inverse expiry {j}, mass={mass:.8}, mean/F={mean:.8}");
+        assert!((mass - 1.0).abs() < 1e-5);
+        assert!((mean - 1.0).abs() < 1e-5);
+    }
 }
 
 #[test]
