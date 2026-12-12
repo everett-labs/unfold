@@ -12,19 +12,55 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//! **Everett Unfold (`unfold-core`)**
+//! Fit a price surface to option bids and asks, then query each expiry's implied
+//! volatility and risk-neutral distribution.
 //!
-//! Unfold strictly arbitrage-free risk-neutral probability distributions, forward and dividend
-//! term structures, and smooth implied volatility manifolds directly from raw option `bid/ask`
-//! quotes.
+//! # Query a fit
+//!
+//! Start with an [`OptionChain`] of calls and puts grouped by expiry.
+//! The [complete example](unfold#example) builds one from six quotes.
+//!
+//! ```
+//! # fn example(chain: unfold_core::OptionChain) -> unfold_core::Result<()> {
+//! use unfold_core::OptionKind::Call;
+//! use unfold_core::unfold;
+//!
+//! let fit = unfold(&chain)?;
+//! for e in fit.surface.expiries() {
+//!     let f = e.forward();
+//!     let call = e.price(Call, f);
+//!     let iv = e.atm_iv();
+//!     let dist = e.distribution();
+//!     let tail = dist.cdf(0.9 * f);
+//! }
+//! # Ok(())
+//! # }
+//! ```
+//!
+//! For the example [`Expiry`], the forward is 100. A call struck at 100 costs
+//! about 3.91, with 19.8% implied volatility. The risk-neutral probability
+//! of finishing at or below 90 (`tail`) is about 14.7%.
+//!
+//! # API guide
+//!
+//! | Task | Entry points |
+//! | --- | --- |
+//! | Build a chain | [`ContractSpec`], [`Quote`], [`ExpiryQuotes`], [`OptionChain`] |
+//! | Fit with defaults | [`unfold`], [`Fit`], [`Surface::expiries`] |
+//! | Change fit settings | [`unfold_with`], [`FitConfig`], [`QuoteSelection`], [`config`] |
+//! | Fit successive snapshots | [`Engine::fit`], [`Engine::fit_anchored`] |
+//! | Price options and read IV | [`Expiry::prices`], [`Expiry::iv`], [`Pricer`] |
+//! | Query probabilities and quantiles | [`Expiry::distribution`], [`Distribution`] |
+//! | Compare forwards and rates | [`Surface::carry`], [`CarryCurve`] |
+//! | Check fit quality | [`Diagnostics::quote_fit`], [`AuditReport`] |
 
 mod american;
-pub mod audit;
+mod audit;
 mod black;
-pub mod carry;
-pub mod chain;
-pub mod engine;
-pub mod error;
+mod carry;
+mod chain;
+mod engine;
+mod error;
 mod expiry;
 pub(crate) mod pchip;
 mod prior;
@@ -32,7 +68,32 @@ pub(crate) mod sparse;
 mod spline_qp;
 mod validation;
 
-pub use american::AmericanConfig;
+/// Settings for individual stages of a fit.
+///
+/// To change a single setting, start with [`FitConfig::default()`](crate::FitConfig)
+/// and edit the field directly. Import a type from this module when you want
+/// to build or reuse a group of settings.
+///
+/// ```
+/// use unfold_core::FitConfig;
+/// use unfold_core::config::AmericanConfig;
+///
+/// let config = FitConfig {
+///     american: AmericanConfig {
+///         min_tree_steps: 300,
+///         ..Default::default()
+///     },
+///     ..Default::default()
+/// };
+/// # assert!(config.validate().is_ok());
+/// ```
+pub mod config {
+    pub use crate::american::AmericanConfig;
+    pub use crate::carry::CarryConfig;
+    pub use crate::prior::PriorConfig;
+    pub use crate::spline_qp::SplineConfig;
+}
+
 pub use audit::AmericanCalendarAudit;
 pub use audit::AmericanCalendarWorst;
 pub use audit::AuditReport;
@@ -40,7 +101,6 @@ pub use audit::CalendarAudit;
 pub use audit::DistributionAudit;
 pub use audit::ShapeAudit;
 pub use audit::audit_surface;
-pub use carry::CarryConfig;
 pub use carry::CarryCurve;
 pub use carry::CarrySource;
 pub use carry::DividendSchedule;
@@ -72,6 +132,4 @@ pub use error::UnfoldError;
 pub use expiry::Distribution;
 pub use expiry::Expiry;
 pub use expiry::Pricer;
-pub use prior::PriorConfig;
-pub use spline_qp::SplineConfig;
 pub use spline_qp::Surface;

@@ -27,15 +27,31 @@ use crate::pchip::Pchip;
 use crate::validation::non_negative;
 use crate::validation::positive;
 
-/// Settings for the volatility smile used to regularize the fit and smooth the wings.
+/// Controls the smile used by the spline fit and [smoothed IV](crate::Expiry::iv_smoothed).
+///
+/// Each expiry has a reference IV estimated near the forward. The smile models
+/// IV as a multiple of that reference. It measures log-moneyness `ln(K/F)` in
+/// units of `reference IV × sqrt(T)` and centers it on the estimated smile vertex.
+/// All parameters must be finite and non-negative.
 #[derive(Debug, Clone)]
 pub struct PriorConfig {
+    /// Positive soft limit on standardized distance from the vertex (default `8`).
     pub z_cut: f64,
+    /// Positive exponent controlling how sharply the distance approaches [its limit](Self::z_cut)
+    /// (default `4`). Larger values give a sharper transition.
     pub clamp_power: f64,
+    /// Width of the rounded vertex in standardized units (default `0.85`).
+    /// Zero gives the symmetric wing term a sharp corner.
     pub kappa: f64,
+    /// Penalty on differences in shape coefficients between adjacent expiries (default `12`).
+    /// Zero disables pooling of these coefficients.
     pub tenor_pool: f64,
+    /// Penalty pulling the slope coefficient toward zero and the symmetric wing coefficient
+    /// toward `0.15` (default weight `0.05`).
     pub ridge_shape: f64,
+    /// Penalty pulling the wing asymmetry coefficient toward zero (default `0.15`).
     pub ridge_asym: f64,
+    /// Smooth floor on prior IV as a fraction of reference IV (default `0.35`).
     pub min_iv_ratio: f64,
 }
 

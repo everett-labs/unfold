@@ -12,7 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//! Independent full-domain continuous arbitrage & density auditor.
+//! Shape, distribution and calendar checks on the fitted surface.
 
 use std::collections::BTreeSet;
 
@@ -24,26 +24,30 @@ use crate::chain::OptionKind;
 use crate::spline_qp::Surface;
 use crate::spline_qp::find_subinterval_calendar_violations;
 
-/// Independent checks of the fitted surface. Coverage is separate from the verdict.
+/// Shape, distribution and calendar checks returned in [`Fit::audit`](crate::Fit::audit).
 ///
-/// A passing report can have partial American calendar coverage. Inspect
-/// [`AmericanCalendarAudit::checked_pairs`] and [`AmericanCalendarAudit::total_pairs`]
-/// before relying on a fixed-strike comparison across all adjacent expiries.
+/// A report can pass even if no adjacent expiries share a listed strike.
+/// Compare [`AmericanCalendarAudit::checked_pairs`] with [`AmericanCalendarAudit::total_pairs`]
+/// to assess fixed-strike coverage.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct AuditReport {
     /// True when every check that ran passed its tolerance.
     pub passed: bool,
+    /// Finiteness, slope bounds and convexity of the fitted calls.
     pub shape: ShapeAudit,
+    /// Probability mass and first moment across all expiries.
     pub distribution: DistributionAudit,
     /// Normalized calls at fixed `K / F`. Absent for a single expiry.
     pub calendar: Option<CalendarAudit>,
-    /// Fixed-strike comparison, applicable only to American spot options with multiple expiries.
+    /// Present only for American spot options with multiple expiries.
+    /// The inner verdict is `None` if no strikes could be compared.
     pub american_calendar: Option<AmericanCalendarAudit>,
 }
 
 /// Monotonicity and convexity of the normalized European-equivalent call curve.
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 pub struct ShapeAudit {
+    /// True if nodes and boundary slopes are finite and shape violations are within tolerance.
     pub passed: bool,
     /// Allowed deviation from nonnegative curvature and the slope bounds `[-1, 0]`.
     pub tolerance: f64,
@@ -53,13 +57,17 @@ pub struct ShapeAudit {
     pub min_slope: f64,
     /// Largest right boundary slope across expiries.
     pub max_slope: f64,
-    /// Magnitude of the most negative fitted curvature, or zero.
+    /// Magnitude of the most negative node density after clipping, or zero.
+    /// Negative values removed during fitting are invisible to this check.
     pub max_butterfly_violation: f64,
 }
 
-/// Density of the forward ratio, before any probability normalization.
+/// Probability mass and first moment of the terminal price ratio `S_T / F`.
+///
+/// Both integrals include the tails and use the density before probability normalization.
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 pub struct DistributionAudit {
+    /// True if both errors are within tolerance at every expiry.
     pub passed: bool,
     /// Absolute tolerance for both moment errors.
     pub tolerance: f64,
@@ -72,8 +80,11 @@ pub struct DistributionAudit {
 }
 
 /// Ordering of normalized European-equivalent calls at fixed `K / F`.
+///
+/// Each adjacent pair is checked at spline knots, interior extrema and samples in both tails.
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 pub struct CalendarAudit {
+    /// True if the largest observed decrease is within tolerance.
     pub passed: bool,
     /// Allowed decrease in normalized call value.
     pub tolerance: f64,
@@ -83,13 +94,16 @@ pub struct CalendarAudit {
     pub checked_pairs: usize,
 }
 
-/// American spot prices at strikes listed for both members of each adjacent expiry pair.
+/// Fixed-strike calendar check for American spot options.
+///
+/// For each adjacent pair, the audit reprices calls and puts at every shared strike.
 ///
 /// | Comparisons | `passed` | `max_violation` |
 /// | --- | --- | --- |
 /// | No chain or no common strikes | `None` | `None` |
 /// | Prices ordered | `Some(true)` | `Some(0.0)` |
-/// | Positive inversion | Within tolerance? | `Some(inversion)` |
+/// | Largest inversion within tolerance | `Some(true)` | `Some(inversion)` |
+/// | Largest inversion above tolerance | `Some(false)` | `Some(inversion)` |
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct AmericanCalendarAudit {
     /// Verdict for the comparisons actually made. Absent when none were possible.
@@ -105,29 +119,41 @@ pub struct AmericanCalendarAudit {
     /// One comparison per pair, common strike and option kind. Tree refinements do not count
     /// twice.
     pub comparisons: usize,
-    /// Largest positive inversion, even if it falls within tolerance.
+    /// Largest positive inversion, even within tolerance. `None` if no inversion was observed.
     pub worst: Option<AmericanCalendarWorst>,
 }
 
-/// Worst fixed-strike American calendar inversion observed during audit.
+/// The largest observed drop in American premium from one expiry to the next.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct AmericanCalendarWorst {
+    /// Zero-based index of the earlier expiry on the fitted surface.
     pub expiry_lo_index: usize,
+    /// Zero-based index of the later expiry on the fitted surface.
     pub expiry_hi_index: usize,
+    /// Earlier expiry label, if supplied.
     pub expiry_lo: Option<String>,
+    /// Later expiry label, if supplied.
     pub expiry_hi: Option<String>,
+    /// Strike common to both expiries.
     pub strike: f64,
+    /// Call or put used for both prices.
     pub kind: OptionKind,
+    /// Audited American premium at the earlier expiry.
     pub price_lo: f64,
+    /// Audited American premium at the later expiry.
     pub price_hi: f64,
+    /// Positive difference `price_lo - price_hi` in premium units.
     pub inversion: f64,
 }
 
-/// Check the fitted surface independently of the fit diagnostics.
+/// Check a fitted surface for shape, distribution and calendar violations.
 ///
-/// `tol` applies to shape and normalized calendar checks. `american_tol` is a
-/// minimum in premium units. The optional chain supplies listed strikes and
-/// the tick size for the American check. Without it, that check has no verdict.
+/// `tol` applies to shape and normalized calendar checks. The mass and first
+/// moment each have a fixed absolute tolerance of `1e-4`.
+///
+/// For American spot options, `american_tol` sets a minimum tolerance in premium
+/// units. The chain supplies the tick size and listed strikes at matching
+/// maturities. Without a chain, the fixed-strike check has no verdict.
 pub fn audit_surface(
     surface: &Surface,
     chain: Option<&OptionChain>,

@@ -23,7 +23,7 @@ use core::fmt;
 
 pub use exn::Exn;
 
-/// Result alias used throughout `unfold-core`.
+/// A value or an [`UnfoldError`] with its chain of causes.
 pub type Result<T> = exn::Result<T, UnfoldError>;
 
 /// Machine-readable classification of an [`UnfoldError`].
@@ -49,10 +49,10 @@ impl fmt::Display for ErrorKind {
     }
 }
 
-/// Flat, context-bearing error exposed at the `unfold-core` public boundary.
+/// A fitting or validation error with a category and a message.
 ///
-/// Wrapped inside [`Exn<UnfoldError>`] so callers can inspect [`UnfoldError::kind`] directly via
-/// deref while retaining the full causal error tree and call-site locations.
+/// Use [`Self::kind`] to decide how to handle an error. Format the enclosing
+/// [`Exn`] with `{:?}` to include causes and source locations.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct UnfoldError {
     kind: ErrorKind,

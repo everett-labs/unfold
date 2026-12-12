@@ -12,7 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//! Sparse C2 Arbitrage-Free Cubic Spline Convex QP Volatility Surface with exact Robin tails.
+//! Joint fit of cubic call price splines with analytic tails.
 
 use std::alloc::Layout;
 use std::collections::BTreeMap;
@@ -46,19 +46,32 @@ use crate::sparse::CooBuilder;
 use crate::validation::non_negative;
 use crate::validation::positive;
 
-/// Configuration for Stage-2 Sparse C2 Cubic Spline Convex QP.
+/// Controls how closely the fitted surface follows quotes and how smoothly it varies.
+///
+/// All numeric settings must be finite and penalty weights must be non-negative.
+/// The fit measures quote errors relative to the spread and tick size. It divides
+/// price differences from the [prior](crate::config::PriorConfig) by vega to
+/// approximate IV adjustments.
 #[derive(Debug, Clone)]
 pub struct SplineConfig {
-    /// Target number of spline knots. Adaptive spacing can change the final count.
+    /// Target number of knots on the shared adaptive grid (default `76`, minimum `5`).
     pub n_grid: usize,
-    /// Non-negative base penalty. Log interpolation floors this weight at 1e-6.
+    /// Quadratic penalty for prices below bid or above ask (default `200`, floored at `1e-6`).
     pub quote_l2: f64,
+    /// Linear penalty for prices below bid or above ask (default `160`).
     pub quote_l1: f64,
+    /// Quadratic penalty for missing the midpoint of eligible OTM quotes (default `0.25`).
     pub quote_mid_l2: f64,
+    /// Penalty for moving away from the prior's call prices (default `1`).
     pub prior_weight: f64,
+    /// Penalty on the slope and curvature of IV adjustments across log-moneyness (default `12`).
     pub iv_smooth: f64,
+    /// Penalty on differences in IV adjustments between adjacent expiries (default `2`).
     pub tenor_smooth: f64,
+    /// Penalty on the slope of the difference between fitted and prior densities (default `32`).
     pub density_smooth: f64,
+    /// Penalty on the curvature of the difference between fitted and prior densities (default
+    /// `2`).
     pub density_curv: f64,
     /// Penalty weight for moving away from the previous fitted surface.
     /// Larger values favor the previous surface. The scale matches [`Self::prior_weight`].
@@ -66,14 +79,28 @@ pub struct SplineConfig {
     /// Defaults to `0.0`. Set a positive weight and pass the previous surface to
     /// [`crate::Engine::fit_anchored`]. [`crate::Engine::fit`] ignores this weight.
     pub anchor_weight: f64,
+    /// Positive floor for vega as a fraction of each expiry's ATM vega (default `0.002`).
     pub vega_floor_ratio: f64,
+    /// Positive tolerance for feasibility and the duality gap (absolute and relative).
+    /// Defaults to `1e-10`.
     pub solver_tol: f64,
+    /// Maximum extra solves for calendar violations between knots (default `6`).
+    /// Zero skips refinement but keeps calendar constraints at the knots.
     pub max_cal_refinements: usize,
+    /// Exponent greater than one for the left put tail `(K/F)^alpha`.
+    /// The default `None` estimates it from the longest expiry's prior.
     pub left_tail_alpha: Option<f64>,
+    /// Positive decay rate for the right call tail `exp(-lambda * K/F)`.
+    /// The default `None` estimates it from the longest expiry's prior.
     pub right_tail_lambda: Option<f64>,
+    /// Non-negative multiplier on put–call parity errors when scaling quote errors (default `1`).
+    /// Larger values reduce the influence of conflicting pairs. Zero disables this adjustment.
     pub parity_conflict_inflate: f64,
-    /// Limiting weight multiplier for deep ITM quotes, in [0, 1].
+    /// Limiting weight multiplier for deep ITM quotes in `[0, 1]` (default `0.35`).
+    /// One disables tapering.
     pub itm_taper: f64,
+    /// Filter OTM outliers and adapt quote, IV and density penalties when quotes conflict
+    /// (enabled by default).
     pub auto_conflict_robust: bool,
 }
 
@@ -275,7 +302,14 @@ pub(crate) struct SplineSolution {
     right_tail_lambda: f64,
 }
 
-/// Arbitrage-free C2 cubic spline volatility & risk-neutral density surface with exact Robin tails.
+/// Fitted option prices and risk-neutral distributions across maturities.
+///
+/// Use [`Self::expiries`] to visit each maturity, [`Self::expiry_by_label`] to
+/// find a named one, or [`Self::carry`] for the full forward curve.
+///
+/// Each expiry uses a cubic spline for normalized European call prices. At
+/// either end the tail matches the price and slope. The fit penalizes any
+/// jump in density at the join.
 #[derive(Debug, Clone)]
 pub struct Surface {
     carry: CarryCurve,
@@ -514,6 +548,7 @@ impl Surface {
         surf
     }
 
+    /// Number of distinct fitted maturities.
     #[inline]
     pub fn n_expiries(&self) -> usize {
         self.times().len()
@@ -530,6 +565,7 @@ impl Surface {
         self.carry.maturities()
     }
 
+    /// Forward prices, rates and dividends in the same expiry order as [`Self::times`].
     #[inline]
     pub fn carry(&self) -> &CarryCurve {
         &self.carry
@@ -565,6 +601,7 @@ impl Surface {
         &self.right_slopes
     }
 
+    /// Contract conventions used to fit and reprice the chain.
     #[inline]
     pub fn spec(&self) -> ContractSpec {
         self.spec

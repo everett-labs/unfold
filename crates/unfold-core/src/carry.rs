@@ -36,13 +36,14 @@ use crate::error::UnfoldError;
 use crate::sparse::CooBuilder;
 use crate::validation::positive;
 
-/// Rate constraints for carry estimation.
+/// Bounds on fitted zero rates for linear contracts with upfront premiums.
 #[derive(Debug, Clone)]
 pub struct CarryConfig {
-    /// Allow negative rates and relax the corresponding carry constraints.
+    /// Allow rates down to −5% and discount factors that rise with maturity.
+    /// Defaults to `false`, which requires nonnegative rates.
     pub allow_negative_rates: bool,
-    /// Upper bound on the annualized continuously compounded rate (0.15 means 15%).
-    /// Futures with a published forward may use a tighter bound.
+    /// Annualized, continuously compounded rate cap. Defaults to `0.15` (15%).
+    /// For futures with a published forward, the fit uses the lower of this cap and 6%.
     pub max_rate: f64,
 }
 
@@ -56,7 +57,7 @@ impl Default for CarryConfig {
 }
 
 impl CarryConfig {
-    /// Check the rate cap used in carry estimation.
+    /// Check that [`Self::max_rate`] is finite and strictly positive.
     pub fn validate(&self) -> Result<()> {
         positive("carry.max_rate", self.max_rate)
     }
@@ -155,10 +156,12 @@ impl DividendSchedule {
     }
 }
 
-/// Fitted carry in ascending maturity order. All columns share the same indices.
+/// Forward prices, discount factors and yields across fitted expiries.
 ///
-/// An unavailable column means the contract does not identify that quantity.
-/// See [`Self::sources`] for the evidence used at individual maturities.
+/// [`Surface::carry`](crate::Surface::carry) returns columns in ascending order
+/// of [`maturities`](Self::maturities). For example, `forwards()[i]` and `sources()[i]`
+/// describe the same expiry. A column is `None` when the contract cannot identify it.
+/// For one maturity, use [`Surface::expiry`](crate::Surface::expiry).
 #[derive(Debug, Clone)]
 pub struct CarryCurve {
     spec: ContractSpec,
@@ -227,7 +230,8 @@ impl CarryCurve {
         self.dividends.as_ref()
     }
 
-    /// Estimated parity conflict in ticks for each maturity.
+    /// Estimated widening per option needed to satisfy put-call parity, in
+    /// [chain ticks](crate::OptionChain::tick). Zero also covers expiries with no pairs to check.
     pub fn parity_conflict_ticks(&self) -> &[f64] {
         &self.parity_conflict_ticks
     }

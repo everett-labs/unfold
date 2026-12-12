@@ -27,25 +27,27 @@ use crate::error::UnfoldError;
 /// Maximum number of distinct expiries accepted in a single option chain.
 const MAX_EXPIRIES: usize = 256;
 
-/// Option exercise style.
+/// When the holder may exercise an option.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ExerciseStyle {
+    /// Only at expiry.
     European,
+    /// At or before expiry.
     American,
 }
 
-/// Underlying forward structure.
+/// Whether the chain shares a spot price or uses separate futures prices.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum UnderlyingKind {
-    /// Shared spot S0 with smooth carry + discrete ex-dividends across expiries.
+    /// All expiries share a single spot price.
     Spot,
-    /// Independent futures price F_j per delivery month / expiry (CME, DCE, VIX, etc.).
+    /// Each expiry has its own futures price.
     Futures,
 }
 
-/// Option payoff & premium settlement currency convention.
+/// Units for option premiums and payoffs.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum SettlementKind {
@@ -55,17 +57,17 @@ pub enum SettlementKind {
     Inverse,
 }
 
-/// Option premium payment / margining convention.
+/// How premiums are paid and discounted.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum PremiumStyle {
     /// Standard upfront premium discounted by D(T) = exp(-r T).
     Upfront,
-    /// Futures-style daily mark-to-market margining (ICE / Eurex: D(T) = 1 identically).
+    /// Daily mark-to-market margining with a discount factor of one.
     FuturesStyle,
 }
 
-/// A supported combination of exercise, underlying, settlement and premium conventions.
+/// Exercise, underlying, settlement and premium conventions shared by an entire chain.
 ///
 /// Choose [`Self::linear_spot`], [`Self::linear_futures`] or [`Self::inverse_spot`].
 /// Use [`Self::try_new`] when all four conventions come from input data.
@@ -149,10 +151,11 @@ impl ContractSpec {
         }
     }
 
-    /// Build a custom specification. Futures-style margining requires a futures
-    /// underlying. Inverse settlement requires European exercise on spot.
+    /// Build a specification from four conventions.
     ///
-    /// Supported [`PremiumStyle`] values by contract type
+    /// # Errors
+    ///
+    /// Returns an error for any combination marked **No** below.
     ///
     /// | Exercise   | Underlying | Settlement | `Upfront` | `FuturesStyle` |
     /// |------------|------------|------------|:---------:|:--------------:|
@@ -192,37 +195,45 @@ impl ContractSpec {
         exn::bail!(UnfoldError::invalid_input(reason))
     }
 
+    /// When the holder may exercise.
     pub fn exercise(self) -> ExerciseStyle {
         self.exercise
     }
 
+    /// Whether options are written on spot or futures.
     pub fn underlying(self) -> UnderlyingKind {
         self.underlying
     }
 
+    /// Units for premiums and payoffs.
     pub fn settlement(self) -> SettlementKind {
         self.settlement
     }
 
+    /// Whether premiums are paid upfront or margined daily.
     pub fn premium_style(self) -> PremiumStyle {
         self.premium_style
     }
 
+    /// Whether the holder can exercise early.
     #[inline]
     pub fn is_american(self) -> bool {
         self.exercise == ExerciseStyle::American
     }
 
+    /// Whether the option is written on a futures contract, regardless of [`Self::premium_style`].
     #[inline]
     pub fn is_futures(self) -> bool {
         self.underlying == UnderlyingKind::Futures
     }
 
+    /// Whether the premium is quoted in units of the underlying.
     #[inline]
     pub fn is_inverse(self) -> bool {
         self.settlement == SettlementKind::Inverse
     }
 
+    /// Whether daily margining fixes the discount factor at one.
     #[inline]
     pub fn is_futures_style_margin(self) -> bool {
         self.premium_style == PremiumStyle::FuturesStyle
@@ -233,20 +244,28 @@ impl ContractSpec {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum OptionKind {
+    /// Right to buy at the strike.
     Call,
+    /// Right to sell at the strike.
     Put,
 }
 
-/// Prices for one contract. Use `None` for a missing bid or ask. Supplied prices must
-/// be finite and positive, with bid at or below ask.
+/// Bid and ask premiums for one call or put at a single strike.
+///
+/// Supply at least one price. All prices must be finite and positive, with
+/// bid at or below ask. [`SettlementKind`] determines the premium units.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Quote {
+    /// Positive, finite strike in the same units as the forward.
     pub strike: f64,
+    /// Call or put at this strike.
     pub kind: OptionKind,
+    /// Bid premium, or `None` for an ask-only quote.
     pub bid: Option<f64>,
+    /// Ask premium, or `None` for a bid-only quote.
     pub ask: Option<f64>,
-    /// Override the chain tick for this quote.
+    /// Positive, finite premium increment overriding [`OptionChain::tick`].
     #[serde(skip_serializing_if = "Option::is_none")]
     pub tick: Option<f64>,
     /// Optional display identifier. Repeated labels are fine.
@@ -266,18 +285,22 @@ impl Quote {
         }
     }
 
+    /// Quote both bid and ask for a call.
     pub fn call(strike: f64, bid: f64, ask: f64) -> Self {
         Self::new(strike, OptionKind::Call, Some(bid), Some(ask))
     }
 
+    /// Quote both bid and ask for a put.
     pub fn put(strike: f64, bid: f64, ask: f64) -> Self {
         Self::new(strike, OptionKind::Put, Some(bid), Some(ask))
     }
 
+    /// Quote a bid when the ask is unavailable.
     pub fn bid_only(strike: f64, kind: OptionKind, bid: f64) -> Self {
         Self::new(strike, kind, Some(bid), None)
     }
 
+    /// Quote an ask when the bid is unavailable.
     pub fn ask_only(strike: f64, kind: OptionKind, ask: f64) -> Self {
         Self::new(strike, kind, None, Some(ask))
     }
@@ -288,21 +311,26 @@ impl Quote {
     }
 }
 
-/// All contracts expiring together. Labels are optional and unique within a chain.
+/// Call and put quotes sharing one time to expiry.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ExpiryQuotes {
-    /// Time to expiration in years.
+    /// Positive, finite time to expiry in years, e.g. `0.25` for three months.
     pub maturity: f64,
+    /// Optional key for [`Surface::expiry_by_label`](crate::Surface::expiry_by_label).
+    /// Must be nonblank and unique within the chain.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub label: Option<String>,
-    /// Published forward for futures or inverse contracts.
+    /// Positive, finite forward in strike units. Used directly for inverse
+    /// contracts and as a weighted input for futures. Leave unset for linear spot.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub public_forward: Option<f64>,
+    /// At least one quote, with at most one call and one put per strike.
     pub quotes: Vec<Quote>,
 }
 
 impl ExpiryQuotes {
+    /// Collect quotes for one maturity in years, leaving the label and forward unset.
     pub fn new(maturity: f64, quotes: Vec<Quote>) -> Self {
         Self {
             maturity,
@@ -313,19 +341,25 @@ impl ExpiryQuotes {
     }
 }
 
-/// A snapshot of option quotes. Expiries may arrive in any order. Fitted surfaces
-/// use ascending maturity indices. Validation reports indices in the original input.
+/// A snapshot of option quotes grouped by expiry for [`unfold`](crate::unfold).
+///
+/// Supply expiries in any order. Validation reports indices in input order.
+/// The fitted [`Surface`](crate::Surface) orders expiries by increasing maturity.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct OptionChain {
+    /// Contract conventions shared by every quote.
     pub spec: ContractSpec,
-    /// Default price increment, in premium units.
+    /// Positive, finite premium increment used when [`Quote::tick`] is absent.
     pub tick: f64,
+    /// Optional positive, finite spot in strike units. Guides carry estimation
+    /// and serves as a fallback when no forward can be inferred.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub spot_ref: Option<f64>,
     /// Instrument name for diagnostics.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub label: Option<String>,
+    /// One to 256 expiries with distinct maturities, separated by more than `1e-12` years.
     pub expiries: Vec<ExpiryQuotes>,
 }
 
@@ -334,6 +368,7 @@ fn positive(x: f64) -> bool {
 }
 
 impl OptionChain {
+    /// Assemble a snapshot. [`unfold`](crate::unfold) validates it before fitting.
     pub fn new(spec: ContractSpec, tick: f64, expiries: Vec<ExpiryQuotes>) -> Self {
         Self {
             spec,

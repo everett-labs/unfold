@@ -24,28 +24,35 @@ use serde::Serialize;
 use crate::error::Result;
 use crate::error::UnfoldError;
 
-/// Summary of a successful fit.
+/// Quote errors, timings and solver status for a completed [`Fit`](crate::Fit).
+///
+/// A completed fit can still fail the checks in [`Fit::audit`](crate::Fit::audit).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Diagnostics {
     /// Number of fitted maturities.
     pub n_expiries: usize,
     /// Input quotes before quote selection, including rows without both prices.
     pub n_quotes: usize,
-    /// Fit against the selected bid/ask intervals, with a tolerance of 0.0001 ticks.
+    /// Repricing errors against selected spreads. Percentages allow `1e-4` ticks of slack.
     pub quote_fit: QuoteFitMetrics,
+    /// Elapsed time by stage, summed across fitting passes.
     pub timing: Timing,
     /// Status of the last spline solve on the final pass.
     pub solver_status: SolverStatus,
-    /// Early exercise updates after the initial fit. Zero for European exercise.
+    /// Additional fitting passes after the initial fit. Zero for European exercise.
     pub american_iterations: usize,
 }
 
-/// Quote-fit errors measure the distance to the nearest edge of the spread,
-/// counting prices inside the spread as zero. Percentages range from 0 to 100.
+/// Distances from fitted prices to the selected bid/ask intervals.
+///
+/// Each error is zero inside the spread and the distance to the nearest edge
+/// outside it. Tick errors use the quote's tick size or the chain default.
+/// The tolerance affects only the percentages, which range from 0 to 100.
 /// All metrics are zero when no quotes qualify.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Serialize, Deserialize)]
 pub struct QuoteFitMetrics {
-    /// Selected quotes with both a bid and an ask at a fitted maturity.
+    /// Quotes with both bid and ask at a fitted maturity that pass the surface's
+    /// [`QuoteSelection`](crate::QuoteSelection).
     pub n_evaluated_quotes: usize,
     /// Percentage inside the spread, allowing the evaluation tolerance.
     pub inside_spread_pct: f64,
@@ -59,7 +66,9 @@ pub struct QuoteFitMetrics {
     pub max_outside_price: f64,
 }
 
-/// A successful solver termination. Other outcomes return a fit error.
+/// Convergence status of the final spline solve.
+///
+/// Both variants require a finite solution. Other outcomes return a fit error.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[non_exhaustive]
 pub enum SolverStatus {
@@ -89,8 +98,10 @@ impl SolverStatus {
     }
 }
 
-/// Wall-clock durations accumulated across all fitting passes.
-/// Serialized as fractional milliseconds with an `_ms` suffix, e.g. `total_ms`.
+/// Wall-clock time by stage across all fitting passes.
+///
+/// Rust fields use [`Duration`]. Serde encodes fractional milliseconds under
+/// field names ending in `_ms`, such as `total_ms`.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Timing {
     /// From input preparation through quote evaluation, including overhead between stages.

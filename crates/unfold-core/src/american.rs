@@ -33,14 +33,20 @@ use crate::error::UnfoldError;
 use crate::validation::non_negative;
 
 /// Early exercise premium estimation for American contracts.
+///
+/// [`Expiry::price`](crate::Expiry::price) uses the same minimum tree size as
+/// the fit. To reprice with a different minimum, use
+/// [`Pricer::with_min_tree_steps`](crate::Pricer::with_min_tree_steps).
 #[derive(Debug, Clone)]
 pub struct AmericanConfig {
-    /// Maximum number of premium updates after the initial fit.
+    /// Maximum additional fitting passes after the initial fit (default `3`, minimum `1`).
     pub max_iterations: usize,
-    /// Stop when the largest absolute premium change falls below this value
-    /// in price units. Zero disables early stopping.
+    /// From the second additional pass, stop when the largest absolute premium
+    /// change falls below this value in price units (default `0.001`).
+    /// Zero disables early stopping.
     pub premium_tolerance: f64,
-    /// Minimum binomial tree size. Long-dated spot contracts may use more steps.
+    /// Minimum binomial tree size (default `75`, minimum `2`).
+    /// Long-dated spot contracts may use more steps.
     pub min_tree_steps: usize,
 }
 

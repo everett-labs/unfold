@@ -45,6 +45,7 @@ use crate::spline_qp::Surface;
 use crate::spline_qp::solve_spline_qp;
 
 /// Which quotes to use for surface calibration and quote-fit metrics.
+///
 /// Carry estimation still uses available call/put pairs. For American options,
 /// the fitted surface affects early exercise premiums used in later carry estimates.
 ///
@@ -92,15 +93,39 @@ impl ResolvedQuoteSelection {
     }
 }
 
-/// Configuration for [`unfold_with`] and [`Engine`].
+/// Settings shared by [`unfold_with`] and [`Engine`].
+///
+/// To use at least 300 tree steps for every American option in a chain,
+/// change one field on the default configuration.
+///
+/// ```
+/// # fn example(chain: unfold_core::OptionChain) -> unfold_core::Result<()> {
+/// use unfold_core::FitConfig;
+/// use unfold_core::unfold_with;
+///
+/// let mut config = FitConfig::default();
+/// config.american.min_tree_steps = 300;
+/// let fit = unfold_with(&chain, &config)?;
+/// # Ok(())
+/// # }
+/// ```
+///
+/// To change the tree size only when repricing, use
+/// [`Pricer::with_min_tree_steps`](crate::Pricer::with_min_tree_steps).
 #[derive(Debug, Clone)]
 pub struct FitConfig {
-    /// Defaults to [`QuoteSelection::ContractDefault`].
+    /// Quotes used for fitting and scoring. Defaults to [`QuoteSelection::ContractDefault`].
     pub quote_selection: QuoteSelection,
+    /// Interest rate bounds for estimating forwards and discount factors.
     pub carry: CarryConfig,
+    /// Tree size and stopping criteria for early exercise premium updates.
     pub american: AmericanConfig,
+    /// Reference volatility smile used where quotes are sparse.
     pub prior: PriorConfig,
+    /// Quote penalties, surface smoothness and the weight of a previous fit.
     pub spline: SplineConfig,
+    /// Run [`audit_surface`] after fitting. Defaults to `true`. Quote errors are
+    /// measured even when the audit is disabled.
     pub run_audit: bool,
 }
 
@@ -118,7 +143,8 @@ impl Default for FitConfig {
 }
 
 impl FitConfig {
-    /// Validate configuration parameters before running the fitting pipeline.
+    /// Check all four stages. Compatibility with the chain's [`ContractSpec`]
+    /// is checked when fitting.
     pub fn validate(&self) -> Result<()> {
         self.american.validate()?;
         self.carry.validate()?;
@@ -127,16 +153,30 @@ impl FitConfig {
     }
 }
 
-/// Complete output of unfolding an option chain.
+/// The fitted surface, quote diagnostics and optional audit.
+///
+/// A successful fit can still fail an audit. Check [`AuditReport::passed`] for
+/// shape, distribution and calendar violations, and [`Diagnostics::quote_fit`]
+/// for distance to observed spreads.
 #[derive(Debug, Clone)]
 pub struct Fit {
+    /// Query prices, implied volatility and distributions via [`Surface::expiries`].
     pub surface: Surface,
-    /// Arbitrage and density audit report, or `None` when `FitConfig::run_audit` is `false`.
+    /// Checks on the fitted surface. `None` when [`FitConfig::run_audit`] is `false`.
     pub audit: Option<AuditReport>,
+    /// Quote errors, solver status, iteration counts and elapsed times.
     pub diagnostics: Diagnostics,
 }
 
-/// Evaluate bid/ask interval fit using the surface’s fitted pricing settings.
+/// Measure how far fitted prices fall outside quoted spreads.
+///
+/// Use [`Diagnostics::quote_fit`] for the original fit. Call this function to
+/// score another snapshot of the same contracts or change the tolerance.
+/// Only exact maturity matches with both a bid and an ask count, subject to
+/// [`Surface::quote_selection`]. Each quote uses its own tick or the chain default.
+///
+/// `tol_ticks` adds slack to the two percentages only. The fit uses `1e-4`.
+/// Check [`QuoteFitMetrics::n_evaluated_quotes`] before interpreting zero errors.
 pub fn evaluate_quote_fit(
     surface: &Surface,
     chain: &OptionChain,
@@ -195,8 +235,10 @@ pub fn evaluate_quote_fit(
     }
 }
 
-/// Reusable fit configuration. Each fit is independent unless the caller supplies
-/// a previous surface to [`Self::fit_anchored`].
+/// Fit multiple chains with one validated [`FitConfig`].
+///
+/// Each [`fit`](Self::fit) is independent. To use an earlier snapshot as a
+/// reference, pass its surface explicitly to [`Self::fit_anchored`].
 #[derive(Debug, Clone, Default)]
 pub struct Engine {
     config: FitConfig,
@@ -440,13 +482,65 @@ impl Engine {
     }
 }
 
-/// Fit an option chain with the default [`FitConfig`].
+/// Fit one option chain with the default settings and run the audit.
+///
+/// # Example
+///
+/// The chain below has one expiry in three months and a tick size of 0.01.
+///
+/// ```
+/// use unfold_core::ContractSpec;
+/// use unfold_core::ExerciseStyle;
+/// use unfold_core::ExpiryQuotes;
+/// use unfold_core::OptionChain;
+/// use unfold_core::Quote;
+/// use unfold_core::unfold;
+///
+/// let spec = ContractSpec::linear_spot(ExerciseStyle::European);
+/// let quotes = vec![
+///     Quote::call(95.0, 6.77, 6.87),
+///     Quote::put(95.0, 1.82, 1.92),
+///     Quote::call(100.0, 3.90, 4.00),
+///     Quote::put(100.0, 3.90, 4.00),
+///     Quote::call(105.0, 1.99, 2.09),
+///     Quote::put(105.0, 6.94, 7.04),
+/// ];
+/// let expiry = ExpiryQuotes::new(0.25, quotes);
+/// let chain = OptionChain::new(spec, 0.01, vec![expiry]);
+/// let fit = unfold(&chain)?;
+///
+/// for expiry in fit.surface.expiries() {
+///     let f = expiry.forward();
+///     let iv = expiry.atm_iv();
+///     println!("forward={f:.2} iv={iv:.4?}");
+/// #   // Keep the rounded values in the crate overview in sync with this example.
+/// #   assert!((f - 100.0).abs() < 0.01);
+/// #   assert!((expiry.price(unfold_core::OptionKind::Call, f) - 3.91).abs() < 0.005);
+/// #   assert!(iv.is_some_and(|v| (v - 0.198).abs() < 0.0005));
+/// #   assert!((expiry.distribution().cdf(0.9 * f) - 0.147).abs() < 0.0005);
+/// }
+/// # assert_eq!(fit.diagnostics.quote_fit.n_evaluated_quotes, 6);
+/// # unfold_core::Result::Ok(())
+/// ```
+///
+/// # Errors
+///
+/// Returns an error for invalid inputs, insufficient quotes or a solver failure.
+/// Inspect [`UnfoldError::kind`] to distinguish them. A failed audit is reported
+/// in [`Fit::audit`].
 pub fn unfold(chain: &OptionChain) -> Result<Fit> {
     Engine::default().fit(chain)
 }
 
-/// Fit one chain with a borrowed configuration. For repeated fits, [`Engine::new`]
-/// validates the configuration once.
+/// Fit one chain with custom settings.
+///
+/// See [`FitConfig`] for an example. For repeated fits with the same settings,
+/// [`Engine::new`] validates the configuration once.
+///
+/// # Errors
+///
+/// In addition to the [errors from `unfold`](unfold#errors), returns an error
+/// for invalid settings or a [`QuoteSelection`] incompatible with the contract.
 pub fn unfold_with(chain: &OptionChain, config: &FitConfig) -> Result<Fit> {
     config.validate()?;
     Engine::fit_validated(chain, config, None)
