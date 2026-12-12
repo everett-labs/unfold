@@ -18,6 +18,8 @@ use std::fs;
 use std::path::Path;
 
 use serde::Deserialize;
+use unfold_core::AmericanConfig;
+use unfold_core::CarryConfig;
 use unfold_core::ContractSpec;
 use unfold_core::ErrorKind;
 use unfold_core::ExerciseStyle::American;
@@ -32,6 +34,7 @@ use unfold_core::Quote;
 use unfold_core::QuoteSelection;
 use unfold_core::SettlementKind::Inverse;
 use unfold_core::SettlementKind::Linear;
+use unfold_core::SplineConfig;
 use unfold_core::UnderlyingKind::Futures;
 use unfold_core::UnderlyingKind::Spot;
 use unfold_core::UnfoldEngine;
@@ -175,22 +178,20 @@ fn test_inverse_parity_and_strike_density_moments() {
 fn test_validation_rejects_malformed_inputs_and_configs() {
     let base = load_fixture("SYN_AMERICAN_DISCRETE_DIV");
 
-    // 1. eep_tree_steps = 0 must return InvalidInput instead of panicking
-    let cfg = FitConfig {
-        eep_tree_steps: 0,
-        ..FitConfig::default()
-    };
+    // A zero tree size must return InvalidInput instead of panicking.
+    let mut cfg = FitConfig::default();
+    cfg.american.min_tree_steps = 0;
     let err = unfold(&base, Some(cfg)).unwrap_err();
     assert_eq!(err.kind(), ErrorKind::InvalidInput);
 
-    // 2. Non-positive tail parameters must return InvalidInput
+    // Non-positive tail parameters must return InvalidInput
     let mut cfg = FitConfig::default();
-    cfg.qp.right_tail_lambda = Some(0.0);
+    cfg.spline.right_tail_lambda = Some(0.0);
     let err = unfold(&base, Some(cfg)).unwrap_err();
     assert_eq!(err.kind(), ErrorKind::InvalidInput);
 
     let mut cfg = FitConfig::default();
-    cfg.qp.left_tail_alpha = Some(1.0);
+    cfg.spline.left_tail_alpha = Some(1.0);
     let err = unfold(&base, Some(cfg)).unwrap_err();
     assert_eq!(err.kind(), ErrorKind::InvalidInput);
 }
@@ -227,87 +228,143 @@ fn test_config_prior() {
 }
 
 #[test]
-fn test_config_qp() {
-    check_float("qp.quote_l2", |c| &mut c.qp.quote_l2, true);
-    check_float("qp.quote_l1", |c| &mut c.qp.quote_l1, true);
-    check_float("qp.quote_mid_l2", |c| &mut c.qp.quote_mid_l2, true);
-    check_float("qp.prior_weight", |c| &mut c.qp.prior_weight, true);
-    check_float("qp.iv_smooth", |c| &mut c.qp.iv_smooth, true);
-    check_float("qp.tenor_smooth", |c| &mut c.qp.tenor_smooth, true);
-    check_float("qp.density_smooth", |c| &mut c.qp.density_smooth, true);
-    check_float("qp.density_curv", |c| &mut c.qp.density_curv, true);
-    check_float("qp.time_anchor", |c| &mut c.qp.time_anchor, true);
+fn test_config_spline() {
+    check_float("spline.quote_l2", |c| &mut c.spline.quote_l2, true);
+    check_float("spline.quote_l1", |c| &mut c.spline.quote_l1, true);
+    check_float("spline.quote_mid_l2", |c| &mut c.spline.quote_mid_l2, true);
+    check_float("spline.prior_weight", |c| &mut c.spline.prior_weight, true);
+    check_float("spline.iv_smooth", |c| &mut c.spline.iv_smooth, true);
+    check_float("spline.tenor_smooth", |c| &mut c.spline.tenor_smooth, true);
     check_float(
-        "qp.parity_conflict_inflate",
-        |c| &mut c.qp.parity_conflict_inflate,
+        "spline.density_smooth",
+        |c| &mut c.spline.density_smooth,
         true,
     );
-    check_float("qp.vega_floor_ratio", |c| &mut c.qp.vega_floor_ratio, false);
-    check_float("qp.solver_tol", |c| &mut c.qp.solver_tol, false);
-    check_float("qp.itm_taper", |c| &mut c.qp.itm_taper, true);
+    check_float("spline.density_curv", |c| &mut c.spline.density_curv, true);
+    check_float("spline.time_anchor", |c| &mut c.spline.time_anchor, true);
+    check_float(
+        "spline.parity_conflict_inflate",
+        |c| &mut c.spline.parity_conflict_inflate,
+        true,
+    );
+    check_float(
+        "spline.vega_floor_ratio",
+        |c| &mut c.spline.vega_floor_ratio,
+        false,
+    );
+    check_float("spline.solver_tol", |c| &mut c.spline.solver_tol, false);
+    check_float("spline.itm_taper", |c| &mut c.spline.itm_taper, true);
 
     let mut cfg = FitConfig::default();
-    cfg.qp.itm_taper = 1.0 + f64::EPSILON;
-    assert_invalid_config(&cfg, "qp.itm_taper");
-    cfg.qp.itm_taper = 1.0;
-    cfg.qp.left_tail_alpha = Some(1.0 + f64::EPSILON);
-    cfg.qp.right_tail_lambda = Some(0.5);
-    cfg.qp.max_cal_refinements = 0;
+    cfg.spline.itm_taper = 1.0 + f64::EPSILON;
+    assert_invalid_config(&cfg, "spline.itm_taper");
+    cfg.spline.itm_taper = 1.0;
+    cfg.spline.left_tail_alpha = Some(1.0 + f64::EPSILON);
+    cfg.spline.right_tail_lambda = Some(0.5);
+    cfg.spline.max_cal_refinements = 0;
     cfg.validate().unwrap();
     for value in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
-        cfg.qp.left_tail_alpha = Some(value);
-        assert_invalid_config(&cfg, "qp.left_tail_alpha");
-        cfg.qp.left_tail_alpha = None;
-        cfg.qp.right_tail_lambda = Some(value);
-        assert_invalid_config(&cfg, "qp.right_tail_lambda");
-        cfg.qp.right_tail_lambda = None;
+        cfg.spline.left_tail_alpha = Some(value);
+        assert_invalid_config(&cfg, "spline.left_tail_alpha");
+        cfg.spline.left_tail_alpha = None;
+        cfg.spline.right_tail_lambda = Some(value);
+        assert_invalid_config(&cfg, "spline.right_tail_lambda");
+        cfg.spline.right_tail_lambda = None;
     }
 }
 
 #[test]
 fn test_config_errors_reach_the_caller() {
     let chain = load_fixture("SYN_AMERICAN_DISCRETE_DIV");
-    let mut cfg = FitConfig::default();
-    cfg.prior.z_cut = 0.0;
-    let prior_err = cfg.prior.validate().unwrap_err();
-    let err = unfold(&chain, Some(cfg)).unwrap_err();
-    assert_eq!(err.kind(), ErrorKind::InvalidInput);
-    assert_eq!(err.message(), prior_err.message());
-    println!("{err}");
+    let check = |cfg: &FitConfig, nested: unfold_core::Result<()>| {
+        let err = unfold(&chain, Some(cfg.clone())).unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::InvalidInput);
+        assert_eq!(err.message(), nested.unwrap_err().message());
+        println!("{err}");
+    };
 
     let mut cfg = FitConfig::default();
-    cfg.qp.prior_weight = -1.0;
-    let qp_err = cfg.qp.validate().unwrap_err();
-    let err = unfold(&chain, Some(cfg)).unwrap_err();
-    assert_eq!(err.kind(), ErrorKind::InvalidInput);
-    assert_eq!(err.message(), qp_err.message());
-    println!("{err}");
+    cfg.carry.max_rate = 0.0;
+    check(&cfg, cfg.carry.validate());
+
+    let mut cfg = FitConfig::default();
+    cfg.american.max_iterations = 0;
+    check(&cfg, cfg.american.validate());
+
+    let mut cfg = FitConfig::default();
+    cfg.prior.z_cut = 0.0;
+    check(&cfg, cfg.prior.validate());
+
+    let mut cfg = FitConfig::default();
+    cfg.spline.prior_weight = -1.0;
+    check(&cfg, cfg.spline.validate());
+}
+
+#[test]
+fn test_config_defaults() {
+    let cfg = FitConfig::default();
+    cfg.validate().unwrap();
+    assert!(!cfg.carry.allow_negative_rates);
+    assert_eq!(cfg.carry.max_rate, 0.15);
+    assert_eq!(cfg.american.max_iterations, 3);
+    assert_eq!(cfg.american.premium_tolerance, 1e-3);
+    assert_eq!(cfg.american.min_tree_steps, 75);
+    assert_eq!(cfg.spline.n_grid, 76);
+    assert!(cfg.run_audit);
+}
+
+#[test]
+fn test_config_overrides_reach_the_fit() {
+    let chain = load_fixture("SYN_AMERICAN_DISCRETE_DIV");
+    let cfg = FitConfig {
+        carry: CarryConfig {
+            allow_negative_rates: true,
+            max_rate: 0.025,
+        },
+        american: AmericanConfig {
+            max_iterations: 2,
+            premium_tolerance: 0.0,
+            min_tree_steps: 110,
+        },
+        spline: SplineConfig {
+            prior_weight: 1.5,
+            ..SplineConfig::default()
+        },
+        ..FitConfig::default()
+    };
+    let fit = unfold(&chain, Some(cfg)).unwrap();
+    assert_eq!(fit.diagnostics.eep_iterations, 2);
+    let rates = &fit.surface.carry().r;
+    assert!(rates.iter().any(|&r| r < 0.0));
+    assert!(rates.iter().all(|&r| r <= 0.025 + 1e-8));
 }
 
 #[test]
 fn test_config_counts_and_tolerances() {
-    check_float("eep_tol", |c| &mut c.eep_tol, true);
-    check_float("max_rate", |c| &mut c.max_rate, false);
-    let mut cfg = FitConfig {
-        eep_iterations: 1,
-        eep_tree_steps: 2,
-        ..FitConfig::default()
-    };
-    cfg.qp.n_grid = 5;
+    check_float(
+        "american.premium_tolerance",
+        |c| &mut c.american.premium_tolerance,
+        true,
+    );
+    check_float("carry.max_rate", |c| &mut c.carry.max_rate, false);
+    let mut cfg = FitConfig::default();
+    cfg.american.max_iterations = 1;
+    cfg.american.min_tree_steps = 2;
+    cfg.spline.n_grid = 5;
     cfg.validate().unwrap();
     for n in [0, usize::MAX] {
-        cfg.eep_iterations = n;
-        assert_invalid_config(&cfg, "eep_iterations");
+        cfg.american.max_iterations = n;
+        assert_invalid_config(&cfg, "american.max_iterations");
     }
-    cfg.eep_iterations = 1;
+    cfg.american.max_iterations = 1;
     for n in [1, usize::MAX] {
-        cfg.eep_tree_steps = n;
-        assert_invalid_config(&cfg, "eep_tree_steps");
+        cfg.american.min_tree_steps = n;
+        assert_invalid_config(&cfg, "american.min_tree_steps");
     }
-    cfg.eep_tree_steps = 2;
+    cfg.american.min_tree_steps = 2;
     for n in [4, usize::MAX] {
-        cfg.qp.n_grid = n;
-        assert_invalid_config(&cfg, "qp.n_grid");
+        cfg.spline.n_grid = n;
+        assert_invalid_config(&cfg, "spline.n_grid");
     }
 }
 

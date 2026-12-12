@@ -28,6 +28,7 @@ use exn::bail;
 
 use crate::american::CarryScheduleRef;
 use crate::american::american_eep_single;
+use crate::american::spot_tree_steps;
 use crate::black::implied_vol_from_normalized_call;
 use crate::black::normalized_call_from_w;
 use crate::black::normalized_vega_sigma;
@@ -48,7 +49,7 @@ use crate::validation::positive;
 
 /// Configuration for Stage-2 Sparse C2 Cubic Spline Convex QP.
 #[derive(Debug, Clone)]
-pub struct SplineQPConfig {
+pub struct SplineConfig {
     pub n_grid: usize,
     /// Non-negative base penalty. Log interpolation floors this weight at 1e-6.
     pub quote_l2: f64,
@@ -71,7 +72,7 @@ pub struct SplineQPConfig {
     pub auto_conflict_robust: bool,
 }
 
-impl Default for SplineQPConfig {
+impl Default for SplineConfig {
     fn default() -> Self {
         Self {
             n_grid: 76,
@@ -96,47 +97,50 @@ impl Default for SplineQPConfig {
     }
 }
 
-impl SplineQPConfig {
+impl SplineConfig {
     /// Check grid dimensions, penalty weights, scaling, solver tolerance and tail parameters.
     pub fn validate(&self) -> Result<()> {
         if self.n_grid < 5 {
             bail!(UnfoldError::invalid_input(format!(
-                "qp.n_grid must be at least 5, got {}",
+                "spline.n_grid must be at least 5, got {}",
                 self.n_grid
             )));
         }
         // Each grid point contributes a call value and a density to the solver vector.
         if Layout::array::<[f64; 2]>(self.n_grid).is_err() {
             bail!(UnfoldError::invalid_input(format!(
-                "qp.n_grid is too large for the solver vector, got {}",
+                "spline.n_grid is too large for the solver vector, got {}",
                 self.n_grid
             )));
         }
-        non_negative("qp.quote_l2", self.quote_l2)?;
-        non_negative("qp.quote_l1", self.quote_l1)?;
-        non_negative("qp.quote_mid_l2", self.quote_mid_l2)?;
-        non_negative("qp.prior_weight", self.prior_weight)?;
-        non_negative("qp.iv_smooth", self.iv_smooth)?;
-        non_negative("qp.tenor_smooth", self.tenor_smooth)?;
-        non_negative("qp.density_smooth", self.density_smooth)?;
-        non_negative("qp.density_curv", self.density_curv)?;
-        non_negative("qp.time_anchor", self.time_anchor)?;
-        positive("qp.vega_floor_ratio", self.vega_floor_ratio)?;
-        positive("qp.solver_tol", self.solver_tol)?;
+        non_negative("spline.quote_l2", self.quote_l2)?;
+        non_negative("spline.quote_l1", self.quote_l1)?;
+        non_negative("spline.quote_mid_l2", self.quote_mid_l2)?;
+        non_negative("spline.prior_weight", self.prior_weight)?;
+        non_negative("spline.iv_smooth", self.iv_smooth)?;
+        non_negative("spline.tenor_smooth", self.tenor_smooth)?;
+        non_negative("spline.density_smooth", self.density_smooth)?;
+        non_negative("spline.density_curv", self.density_curv)?;
+        non_negative("spline.time_anchor", self.time_anchor)?;
+        positive("spline.vega_floor_ratio", self.vega_floor_ratio)?;
+        positive("spline.solver_tol", self.solver_tol)?;
         if let Some(alpha) = self.left_tail_alpha {
             if !alpha.is_finite() || alpha <= 1.0 {
                 bail!(UnfoldError::invalid_input(format!(
-                    "qp.left_tail_alpha must be finite and > 1.0, got {alpha}"
+                    "spline.left_tail_alpha must be finite and > 1.0, got {alpha}"
                 )));
             }
         }
         if let Some(lambda) = self.right_tail_lambda {
-            positive("qp.right_tail_lambda", lambda)?;
+            positive("spline.right_tail_lambda", lambda)?;
         }
-        non_negative("qp.parity_conflict_inflate", self.parity_conflict_inflate)?;
+        non_negative(
+            "spline.parity_conflict_inflate",
+            self.parity_conflict_inflate,
+        )?;
         if !(0.0..=1.0).contains(&self.itm_taper) {
             bail!(UnfoldError::invalid_input(format!(
-                "qp.itm_taper must be in [0, 1], got {}",
+                "spline.itm_taper must be in [0, 1], got {}",
                 self.itm_taper
             )));
         }
@@ -802,11 +806,7 @@ impl SplineSurface {
         } else {
             self.carry.q[j]
         };
-        let eff_steps = if t_j > 1.0 {
-            n_steps.max((75.0 * t_j).round().min(150.0) as usize)
-        } else {
-            n_steps
-        };
+        let eff_steps = spot_tree_steps(n_steps, t_j);
         let (tk, dk, atk) = self.carry.term_schedule();
         let cs = CarryScheduleRef::new(&tk, &dk, &atk);
         let var_sched = (j > 0).then(|| self.atm_var_schedule(j));
@@ -884,11 +884,7 @@ impl SplineSurface {
         } else {
             self.carry.q[j]
         };
-        let eff_steps = if t_j > 1.0 {
-            n_steps.max((75.0 * t_j).round().min(150.0) as usize)
-        } else {
-            n_steps
-        };
+        let eff_steps = spot_tree_steps(n_steps, t_j);
         let (tk, dk, atk) = self.carry.term_schedule();
         let cs = CarryScheduleRef::new(&tk, &dk, &atk);
 
@@ -985,7 +981,7 @@ pub(crate) fn solve_spline_qp(
     chain: &PreparedChain,
     carry: &CarryCurve,
     prior: &WingPrior,
-    cfg: &SplineQPConfig,
+    cfg: &SplineConfig,
     quote_selection: ResolvedQuoteSelection,
     premiums: Option<&[f64]>,
     prev_surface: Option<&SplineSurface>,

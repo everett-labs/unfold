@@ -14,17 +14,19 @@
 
 //! Unified end-to-end `UnfoldEngine` supporting orthogonal `ContractSpec` dimensions.
 
-use std::alloc::Layout;
 use std::time::Instant;
 
 use exn::bail;
 use serde::Deserialize;
 use serde::Serialize;
 
+use crate::american::AmericanConfig;
 use crate::american::CarryScheduleRef;
 use crate::american::american_eep_single;
+use crate::american::spot_tree_steps;
 use crate::audit::AuditReport;
 use crate::audit::audit_surface;
+use crate::carry::CarryConfig;
 use crate::carry::CarryCurve;
 use crate::carry::estimate_carry;
 use crate::chain::ContractSpec;
@@ -35,11 +37,9 @@ use crate::error::ResultContextExt;
 use crate::error::UnfoldError;
 use crate::prior::PriorConfig;
 use crate::prior::fit_wing_prior;
-use crate::spline_qp::SplineQPConfig;
+use crate::spline_qp::SplineConfig;
 use crate::spline_qp::SplineSurface;
 use crate::spline_qp::solve_spline_qp;
-use crate::validation::non_negative;
-use crate::validation::positive;
 
 /// Which quotes to use for surface calibration and quote-fit metrics.
 /// Carry estimation still uses available call/put pairs. For American options,
@@ -94,13 +94,10 @@ impl ResolvedQuoteSelection {
 pub struct FitConfig {
     /// Defaults to [`QuoteSelection::ContractDefault`].
     pub quote_selection: QuoteSelection,
+    pub carry: CarryConfig,
+    pub american: AmericanConfig,
     pub prior: PriorConfig,
-    pub qp: SplineQPConfig,
-    pub eep_iterations: usize,
-    pub eep_tol: f64,
-    pub eep_tree_steps: usize,
-    pub allow_negative_rates: bool,
-    pub max_rate: f64,
+    pub spline: SplineConfig,
     pub run_audit: bool,
 }
 
@@ -108,13 +105,10 @@ impl Default for FitConfig {
     fn default() -> Self {
         Self {
             quote_selection: QuoteSelection::default(),
+            carry: CarryConfig::default(),
+            american: AmericanConfig::default(),
             prior: PriorConfig::default(),
-            qp: SplineQPConfig::default(),
-            eep_iterations: 3,
-            eep_tol: 1e-3,
-            eep_tree_steps: 75,
-            allow_negative_rates: false,
-            max_rate: 0.15,
+            spline: SplineConfig::default(),
             run_audit: true,
         }
     }
@@ -123,33 +117,10 @@ impl Default for FitConfig {
 impl FitConfig {
     /// Validate configuration parameters before running the fitting pipeline.
     pub fn validate(&self) -> Result<()> {
-        if self.eep_iterations == 0 {
-            bail!(UnfoldError::invalid_input(
-                "eep_iterations must be at least 1",
-            ));
-        }
-        if self.eep_iterations == usize::MAX {
-            bail!(UnfoldError::invalid_input(format!(
-                "eep_iterations must leave room for the initial fit, got {}",
-                self.eep_iterations
-            )));
-        }
-        if self.eep_tree_steps < 2 {
-            bail!(UnfoldError::invalid_input(format!(
-                "eep_tree_steps must be at least 2, got {}",
-                self.eep_tree_steps
-            )));
-        }
-        if Layout::array::<f64>(self.eep_tree_steps.saturating_add(1)).is_err() {
-            bail!(UnfoldError::invalid_input(format!(
-                "eep_tree_steps is too large for the time grid, got {}",
-                self.eep_tree_steps
-            )));
-        }
-        non_negative("eep_tol", self.eep_tol)?;
-        positive("max_rate", self.max_rate)?;
+        self.american.validate()?;
+        self.carry.validate()?;
         self.prior.validate()?;
-        self.qp.validate()
+        self.spline.validate()
     }
 }
 
@@ -201,7 +172,7 @@ pub fn evaluate_quote_fit(
     surface: &SplineSurface,
     chain: &OptionChain,
     tol_ticks: f64,
-    eep_tree_steps: usize,
+    min_tree_steps: usize,
 ) -> QuoteFitMetrics {
     let selection = surface.resolved_quote_selection();
     let mut vt2: Vec<f64> = Vec::new();
@@ -220,7 +191,7 @@ pub fn evaluate_quote_fit(
             .map(|r| (r.strike, r.kind == OptionKind::Call))
             .collect();
         let model_px = if surface.spec().is_american() {
-            surface.american_price_slice_batch(j, &contracts, eep_tree_steps)
+            surface.american_price_slice_batch(j, &contracts, min_tree_steps)
         } else {
             contracts
                 .iter()
@@ -315,7 +286,7 @@ impl UnfoldEngine {
 
         let is_amer_style = spec.is_american();
         let n_passes = if is_amer_style {
-            cfg.eep_iterations + 1
+            cfg.american.max_iterations + 1
         } else {
             1
         };
@@ -346,7 +317,7 @@ impl UnfoldEngine {
                             r_j,
                             sig,
                             r.is_call,
-                            cfg.eep_tree_steps,
+                            cfg.american.min_tree_steps,
                             &[],
                             Some(f_j),
                             None,
@@ -361,12 +332,7 @@ impl UnfoldEngine {
                     } else {
                         carry_cur.q[j]
                     };
-                    let eff_steps = if t_j > 1.0 {
-                        cfg.eep_tree_steps
-                            .max((75.0 * t_j).round().min(150.0) as usize)
-                    } else {
-                        cfg.eep_tree_steps
-                    };
+                    let eff_steps = spot_tree_steps(cfg.american.min_tree_steps, t_j);
                     let cs = cs_opt.as_ref().unwrap();
                     let var_sched = (j > 0).then(|| ref_surf.atm_var_schedule(j));
                     for i in rows {
@@ -402,14 +368,8 @@ impl UnfoldEngine {
                 executed_eep_iters = it;
             }
             let t0 = Instant::now();
-            let carry = estimate_carry(
-                chain,
-                premiums.as_deref(),
-                cfg.allow_negative_rates,
-                cfg.max_rate,
-                true,
-            )
-            .with_context(|| format!("carry estimation failed for `{}` (pass {it})", name))?;
+            let carry = estimate_carry(chain, premiums.as_deref(), &cfg.carry, true)
+                .with_context(|| format!("carry estimation failed for `{}` (pass {it})", name))?;
             carry_ms += t0.elapsed().as_secs_f64() * 1000.0;
 
             let max_delta = if let (Some(old), Some(ps)) = (&mut premiums, &surface_opt) {
@@ -434,11 +394,11 @@ impl UnfoldEngine {
                 })?;
             prior_ms += t0.elapsed().as_secs_f64() * 1000.0;
 
-            let is_final_pass =
-                (it == n_passes - 1) || (is_amer_style && it >= 2 && max_delta < cfg.eep_tol);
-            let mut qp_cfg_pass = cfg.qp.clone();
+            let is_final_pass = (it == n_passes - 1)
+                || (is_amer_style && it >= 2 && max_delta < cfg.american.premium_tolerance);
+            let mut spline_cfg = cfg.spline.clone();
             if !is_final_pass {
-                qp_cfg_pass.max_cal_refinements = 0;
+                spline_cfg.max_cal_refinements = 0;
             }
 
             let t0 = Instant::now();
@@ -446,7 +406,7 @@ impl UnfoldEngine {
                 chain,
                 &carry,
                 &prior,
-                &qp_cfg_pass,
+                &spline_cfg,
                 selection,
                 premiums.as_deref(),
                 prev_surface,
@@ -475,7 +435,7 @@ impl UnfoldEngine {
         };
         let audit_ms = t0.elapsed().as_secs_f64() * 1000.0;
 
-        let qfit = evaluate_quote_fit(&surface, input, 1e-4, cfg.eep_tree_steps);
+        let qfit = evaluate_quote_fit(&surface, input, 1e-4, cfg.american.min_tree_steps);
         let total_ms = t_start.elapsed().as_secs_f64() * 1000.0;
 
         let diagnostics = SurfaceDiagnostics {

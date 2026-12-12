@@ -21,9 +21,76 @@
 //! - Strike-specific variance clock `W_k(K)` guaranteeing Bellman optimality across maturities
 //! - C^inf smoothly blended control variate (zero discontinuity at immediate-exercise boundary)
 
+use std::alloc::Layout;
+
+use exn::bail;
+
 use crate::black::black_price;
 use crate::black::interp_clamped;
 use crate::black::norm_cdf;
+use crate::error::Result;
+use crate::error::UnfoldError;
+use crate::validation::non_negative;
+
+/// Early exercise premium estimation for American contracts.
+#[derive(Debug, Clone)]
+pub struct AmericanConfig {
+    /// Maximum number of premium updates after the initial fit.
+    pub max_iterations: usize,
+    /// Stop when the largest absolute premium change falls below this value
+    /// in price units. Zero disables early stopping.
+    pub premium_tolerance: f64,
+    /// Minimum binomial tree size. Long-dated spot contracts may use more steps.
+    pub min_tree_steps: usize,
+}
+
+impl Default for AmericanConfig {
+    fn default() -> Self {
+        Self {
+            max_iterations: 3,
+            premium_tolerance: 1e-3,
+            min_tree_steps: 75,
+        }
+    }
+}
+
+impl AmericanConfig {
+    /// Check the iteration limit, premium tolerance and tree size.
+    pub fn validate(&self) -> Result<()> {
+        if self.max_iterations == 0 {
+            bail!(UnfoldError::invalid_input(
+                "american.max_iterations must be at least 1",
+            ));
+        }
+        if self.max_iterations == usize::MAX {
+            bail!(UnfoldError::invalid_input(format!(
+                "american.max_iterations must leave room for the initial fit, got {}",
+                self.max_iterations
+            )));
+        }
+        if self.min_tree_steps < 2 {
+            bail!(UnfoldError::invalid_input(format!(
+                "american.min_tree_steps must be at least 2, got {}",
+                self.min_tree_steps
+            )));
+        }
+        if Layout::array::<f64>(self.min_tree_steps.saturating_add(1)).is_err() {
+            bail!(UnfoldError::invalid_input(format!(
+                "american.min_tree_steps is too large for the time grid, got {}",
+                self.min_tree_steps
+            )));
+        }
+        non_negative("american.premium_tolerance", self.premium_tolerance)
+    }
+}
+
+pub(crate) fn spot_tree_steps(min_steps: usize, maturity: f64) -> usize {
+    if maturity > 1.0 {
+        min_steps.max((75.0 * maturity).round().min(150.0) as usize)
+    } else {
+        min_steps
+    }
+}
 
 #[inline]
 fn bs_step(s: f64, k: f64, dt: f64, r: f64, q: f64, sig: f64, is_call: bool) -> f64 {

@@ -31,9 +31,11 @@ pub(crate) mod sparse;
 pub mod spline_qp;
 mod validation;
 
+pub use american::AmericanConfig;
 pub use audit::AmericanCalendarWorst;
 pub use audit::AuditReport;
 pub use audit::audit_surface;
+pub use carry::CarryConfig;
 pub use carry::CarryCurve;
 pub use chain::ContractSpec;
 pub use chain::ExerciseStyle;
@@ -58,5 +60,5 @@ pub use error::Result;
 pub use error::UnfoldError;
 pub use prior::PriorConfig;
 pub use prior::WingPrior;
-pub use spline_qp::SplineQPConfig;
+pub use spline_qp::SplineConfig;
 pub use spline_qp::SplineSurface;

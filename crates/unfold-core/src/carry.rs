@@ -34,6 +34,33 @@ use crate::chain::PreparedChain;
 use crate::error::Result;
 use crate::error::UnfoldError;
 use crate::sparse::CooBuilder;
+use crate::validation::positive;
+
+/// Rate constraints for carry estimation.
+#[derive(Debug, Clone)]
+pub struct CarryConfig {
+    /// Allow negative rates and relax the corresponding carry constraints.
+    pub allow_negative_rates: bool,
+    /// Upper bound on the annualized continuously compounded rate (0.15 means 15%).
+    /// Futures with a published forward may use a tighter bound.
+    pub max_rate: f64,
+}
+
+impl Default for CarryConfig {
+    fn default() -> Self {
+        Self {
+            allow_negative_rates: false,
+            max_rate: 0.15,
+        }
+    }
+}
+
+impl CarryConfig {
+    /// Check the rate cap used in carry estimation.
+    pub fn validate(&self) -> Result<()> {
+        positive("carry.max_rate", self.max_rate)
+    }
+}
 
 pub(crate) fn ensure_solver_ok(
     stage: &str,
@@ -391,8 +418,7 @@ fn solve_inverse_carry(
 pub(crate) fn estimate_carry(
     chain: &PreparedChain,
     premiums: Option<&[f64]>,
-    allow_negative_rates: bool,
-    max_rate: f64,
+    cfg: &CarryConfig,
     atm_focus: bool,
 ) -> Result<CarryCurve> {
     let expiries: Vec<_> = chain.expiries.iter().map(|e| e.label.clone()).collect();
@@ -653,11 +679,11 @@ pub(crate) fn estimate_carry(
             let d_min = if spec.is_futures_style_margin() {
                 1.0
             } else {
-                (-max_rate * times[j]).exp()
+                (-cfg.max_rate * times[j]).exp()
             };
             let d_max = if spec.is_futures_style_margin() {
                 1.0
-            } else if allow_negative_rates {
+            } else if cfg.allow_negative_rates {
                 1.02
             } else {
                 1.0
@@ -850,12 +876,12 @@ pub(crate) fn estimate_carry(
             (1.0, 1.0)
         } else {
             let eff_max_r = if is_futures && pub_f[j].is_finite() {
-                max_rate.min(0.06)
+                cfg.max_rate.min(0.06)
             } else {
-                max_rate
+                cfg.max_rate
             };
             let lo = (-eff_max_r * times[j]).exp();
-            let hi = if allow_negative_rates {
+            let hi = if cfg.allow_negative_rates {
                 (0.05 * times[j]).exp()
             } else {
                 1.0
@@ -872,7 +898,7 @@ pub(crate) fn estimate_carry(
         }
         let div_cap = (0.05 + 0.20 * times[j]).min(0.25);
         add_ineq(&[(idx_cd(j), 1.0), (idx_s0, -div_cap)], 0.0);
-        if !allow_negative_rates {
+        if !cfg.allow_negative_rates {
             if j > 0 {
                 add_ineq(&[(idx_d(j), 1.0), (idx_d(j - 1), -1.0)], 0.0);
             }
