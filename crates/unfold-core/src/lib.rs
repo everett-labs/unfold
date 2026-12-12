@@ -63,6 +63,7 @@ pub use error::ErrorKind;
 pub use error::Exn;
 pub use error::Result;
 pub use error::UnfoldError;
+pub use expiry::Distribution;
 pub use expiry::Expiry;
 pub use expiry::Pricer;
 pub use prior::PriorConfig;

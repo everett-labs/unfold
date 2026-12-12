@@ -18,6 +18,7 @@ use std::alloc::Layout;
 use std::collections::BTreeMap;
 use std::collections::BTreeSet;
 use std::collections::HashMap;
+use std::sync::OnceLock;
 
 use clarabel::solver::DefaultSettingsBuilder;
 use clarabel::solver::DefaultSolver;
@@ -38,6 +39,7 @@ use crate::engine::QuoteSelection;
 use crate::engine::ResolvedQuoteSelection;
 use crate::error::Result;
 use crate::error::UnfoldError;
+use crate::expiry::Cumulative;
 use crate::pchip::Pchip;
 use crate::prior::WingPrior;
 use crate::sparse::CooBuilder;
@@ -285,6 +287,7 @@ pub struct Surface {
     /// Row-major `n_expiries x n_grid` non-negative risk-neutral density `f_j(x_m) = c_j''(x_m) >=
     /// 0`.
     f_nodes: Vec<f64>,
+    pub(crate) cumulative: Vec<OnceLock<Cumulative>>,
     s0: Vec<f64>,
     s_end: Vec<f64>,
     prior: WingPrior,
@@ -350,6 +353,7 @@ impl Surface {
             h,
             c_nodes,
             f_nodes,
+            cumulative: vec![OnceLock::new(); n],
             s0,
             s_end,
             prior,
@@ -626,7 +630,7 @@ impl Surface {
 
     /// Evaluate exact continuous risk-neutral density `f_j(x) = c_j''(x) >= 0` for ANY `x > 0`.
     #[inline]
-    pub fn density_slice_scalar(&self, j: usize, x: f64) -> f64 {
+    pub(crate) fn normalized_density(&self, j: usize, x: f64) -> f64 {
         if x <= 0.0 {
             return 0.0;
         }
@@ -652,16 +656,6 @@ impl Surface {
             .min(m - 2);
         let t = (x - self.x_grid[idx]) / self.h[idx];
         (1.0 - t) * self.f_nodes[row + idx] + t * self.f_nodes[row + idx + 1]
-    }
-
-    /// Evaluate strike-space risk-neutral density `p_j(K) = f_j(K / F_j) / F_j` for `K > 0`.
-    #[inline]
-    pub fn density_at_strike_scalar(&self, j: usize, k: f64) -> f64 {
-        let fj = self.carry.f[j];
-        if k <= 0.0 || !fj.is_finite() || fj <= 0.0 {
-            return 0.0;
-        }
-        self.density_slice_scalar(j, k / fj) / fj
     }
 
     /// Arbitrage-free normalized call price at arbitrary `x > 0` and `T in [T_0, T_{N-1}]`.

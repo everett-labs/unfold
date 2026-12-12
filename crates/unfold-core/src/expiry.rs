@@ -14,10 +14,13 @@
 
 //! Borrowed views of fitted expiries.
 
+mod distribution;
 mod pricer;
 
 use std::fmt;
 
+pub(crate) use distribution::Cumulative;
+pub use distribution::Distribution;
 pub use pricer::Pricer;
 
 use crate::carry::CarrySource;
@@ -112,6 +115,11 @@ impl<'a> Expiry<'a> {
     /// How the forward at this maturity was obtained.
     pub fn carry_source(&self) -> CarrySource {
         self.surface.carry().sources()[self.index]
+    }
+
+    /// Risk-neutral distribution of the terminal price at this expiry.
+    pub fn distribution(&self) -> Distribution<'a> {
+        Distribution::new(*self)
     }
 
     /// Create a reusable pricer with the fit's minimum tree size.

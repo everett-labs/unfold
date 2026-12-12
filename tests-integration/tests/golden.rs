@@ -264,11 +264,16 @@ fn verify_fixture(path: &Path) -> Result<(), String> {
     let mut max_am_t = 0.0_f64;
     for (j, sl) in exp.slices.iter().enumerate() {
         let dens_scale = sl.density.iter().copied().fold(1.0_f64, f64::max);
-        let tj = out.surface.times()[j];
+        let expiry = out
+            .surface
+            .expiry(j)
+            .ok_or_else(|| format!("missing fitted expiry {j}"))?;
+        let dist = expiry.distribution().normalized();
+        let tj = expiry.maturity();
         for (i, (&k, &x)) in sl.k.iter().zip(&sl.x).enumerate() {
             let c_got = out.surface.normalized_call_slice_scalar(j, x);
-            let d_got = out.surface.density_slice_scalar(j, x);
-            let iv_got = out.surface.expiry(j).unwrap().iv(k).unwrap_or(f64::NAN);
+            let d_got = dist.density(x);
+            let iv_got = expiry.iv(k).unwrap_or(f64::NAN);
             if iv_got.is_finite() {
                 let x_actual = k / forwards[j];
                 let c_actual = out.surface.normalized_call_slice_scalar(j, x_actual);
@@ -305,7 +310,7 @@ fn verify_fixture(path: &Path) -> Result<(), String> {
                     .zip(is_c)
                     .map(|(&k, &is_call)| (if is_call { Call } else { Put }, k))
                     .collect();
-            let am_got = out.surface.expiry(j).unwrap().prices(&contracts);
+            let am_got = expiry.prices(&contracts);
             for i in 0..contracts.len() {
                 let err_t = (am_got[i] - am_exp[i]).abs() / fx.input.tick;
                 update_max_checked(&mut max_am_t, err_t, "American price err", &mut errs);

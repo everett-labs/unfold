@@ -238,13 +238,129 @@ fn american_futures_use_the_forward_for_immediate_exercise() {
 }
 
 #[test]
+fn distribution_coordinates_preserve_events_and_transform_density() {
+    let surface = unfold(&load_fixture("syn_american_discrete_div"))
+        .expect("fit")
+        .surface;
+    for expiry in surface.expiries() {
+        let price = expiry.distribution();
+        let norm = price.normalized();
+        let log = norm.log_returns();
+        let f = expiry.forward();
+        for x in [0.8_f64, 0.98, 1.0, 1.05, 1.25] {
+            let k = x * f;
+            let r = x.ln();
+            assert_eq!(norm.cdf(x), price.moneyness().cdf(x));
+            assert_eq!(norm.cdf(x), log.normalized().cdf(x));
+            assert!((price.cdf(k) - norm.cdf(x)).abs() < 1e-12);
+            assert!((price.prob_above(k) - log.prob_above(r)).abs() < 1e-12);
+            assert!((price.density(k) * f - norm.density(x)).abs() < 1e-10);
+            assert!((price.density(k) * k - log.density(r)).abs() < 1e-10);
+        }
+        for p in [0.1, 0.5, 0.9] {
+            let x = norm.quantile(p).expect("interior probability");
+            assert_eq!(price.quantile(p), Some(x * f));
+            assert_eq!(log.quantile(p), Some(x.ln()));
+        }
+    }
+}
+
+#[test]
+fn distribution_matches_call_slopes_and_inverts_both_wings() {
+    for name in [
+        "ext_crash_250iv",
+        "ext_bimodal_event",
+        "ext_5min_0dte",
+        "syn_crypto_inverse_pure",
+    ] {
+        let surface = unfold(&load_fixture(name)).expect("fit").surface;
+        for (j, expiry) in surface.expiries().enumerate() {
+            let dist = expiry.distribution().normalized();
+            let mut prev = 0.0;
+            for pair in surface.x_grid().windows(2) {
+                // The central difference of a cubic at half and quarter widths
+                // gives its exact midpoint slope by Richardson extrapolation.
+                let x = 0.5 * (pair[0] + pair[1]);
+                let call = |z| surface.normalized_call_slice_scalar(j, z);
+                let slope = |h| (call(x + h) - call(x - h)) / (2.0 * h);
+                let h = (pair[1] - pair[0]) * 0.5;
+                let derivative = (4.0 * slope(h * 0.5) - slope(h)) / 3.0;
+                let cdf = dist.cdf(x);
+                assert!((derivative + dist.prob_above(x)).abs() < 1e-7);
+                assert!((cdf + dist.prob_above(x) - 1.0).abs() < 1e-13);
+                assert!(cdf >= prev && cdf <= 1.0);
+                prev = cdf;
+            }
+            let mut previous = 0.0;
+            for p in [
+                1e-12,
+                1e-6,
+                0.01,
+                0.1,
+                0.5,
+                0.9,
+                0.99,
+                1.0 - 1e-6,
+                1.0 - 1e-12,
+            ] {
+                let x = dist.quantile(p).expect("interior probability");
+                assert!(x > previous);
+                assert!((dist.cdf(x) - p).abs() < 1e-11);
+                previous = x;
+            }
+            let lo = dist.quantile(0.1).expect("tenth percentile");
+            let hi = dist.quantile(0.9).expect("ninetieth percentile");
+            assert!((dist.prob_between(lo, hi) - 0.8).abs() < 1e-11);
+        }
+    }
+}
+
+#[test]
+fn distribution_endpoints_and_small_upper_tail() {
+    let surface = unfold(&load_fixture("ext_crash_250iv"))
+        .expect("fit")
+        .surface;
+    let dist = surface
+        .expiries()
+        .next_back()
+        .expect("listed expiry")
+        .distribution()
+        .normalized();
+    for p in [-1.0, 0.0, 1.0, 2.0, f64::NAN, f64::INFINITY] {
+        assert_eq!(dist.quantile(p), None);
+    }
+    assert!(dist.cdf(f64::NAN).is_nan());
+    assert!(dist.density(f64::NAN).is_nan());
+    assert!(dist.prob_between(0.2, f64::NAN).is_nan());
+    assert_eq!(dist.prob_between(1.2, 0.8), 0.0);
+    assert_eq!(dist.prob_between(0.8, 0.8), 0.0);
+    assert_eq!(dist.prob_between(0.0, f64::INFINITY), 1.0);
+    assert_eq!(dist.density(-1.0), 0.0);
+    assert_eq!(dist.cdf(0.0), 0.0);
+    assert_eq!(dist.log_returns().cdf(0.0), dist.cdf(1.0));
+    assert_eq!(dist.log_returns().density(1000.0), 0.0);
+
+    let end = surface.x_grid()[surface.n_grid() - 1];
+    let width = 1.0 / surface.right_tail_lambda();
+    let lo = end + 45.0 * width;
+    let hi = lo + width;
+    assert_eq!(dist.cdf(lo), 1.0);
+    assert!(dist.prob_above(lo) > 0.0);
+    assert!(
+        (dist.prob_between(lo, hi) / dist.prob_above(lo) - (1.0 - (-1.0_f64).exp())).abs() < 1e-12
+    );
+}
+
+#[test]
 fn test_inverse_parity_and_strike_density_moments() {
     let chain = load_fixture("SYN_CRYPTO_INVERSE_PURE");
     let surface = unfold(&chain).unwrap().surface;
-    for (j, &f) in surface.carry().forwards().iter().enumerate() {
+    for (j, expiry) in surface.expiries().enumerate() {
+        let f = expiry.forward();
+        let dist = expiry.distribution();
         for k in [0.8 * f, f, 1.2 * f] {
-            let call = surface.expiry(j).unwrap().european_price(Call, k);
-            let put = surface.expiry(j).unwrap().european_price(Put, k);
+            let call = expiry.european_price(Call, k);
+            let put = expiry.european_price(Put, k);
             assert!((call - put - (1.0 - k / f)).abs() < 1e-12);
         }
         // Integrate the public strike density independently on a log-strike grid.
@@ -254,7 +370,7 @@ fn test_inverse_parity_and_strike_density_moments() {
         let step = 0.0001;
         for i in -80_000..80_000 {
             let k = f * ((f64::from(i) + 0.5) * step).exp();
-            let weight = surface.density_at_strike_scalar(j, k) * k * step;
+            let weight = dist.density(k) * k * step;
             assert!(weight >= 0.0);
             mass += weight;
             mean += weight * k / f;
