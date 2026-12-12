@@ -15,6 +15,8 @@
 //! Robust constrained carry estimation (D(T), A(T), F(T), discrete dividends) & OTM static outlier
 //! filter.
 
+mod inverse;
+
 use clarabel::algebra::CscMatrix;
 use clarabel::solver::DefaultSettingsBuilder;
 use clarabel::solver::DefaultSolver;
@@ -360,172 +362,6 @@ fn minimax_parity_conflict(
     Ok((eps_sc * k_scale) / tick.max(1e-12))
 }
 
-fn solve_inverse_carry(
-    chain: &PreparedChain,
-    expiries: Vec<Option<String>>,
-    times: Vec<f64>,
-) -> Result<CarryCurve> {
-    let n = expiries.len();
-
-    let mut f_vec = vec![f64::NAN; n];
-    let mut conflicts = vec![0.0; n];
-
-    let mut sources = vec![CarrySource::SpotReference; n];
-    for (j, e) in chain.expiries.iter().enumerate() {
-        if let Some(f) = e.public_forward {
-            f_vec[j] = f;
-            sources[j] = CarrySource::PublicForward;
-        }
-    }
-
-    if f_vec.iter().any(|f| !f.is_finite()) {
-        // Estimate missing expiries per-expiry from two-sided C/P pairs
-        // (K, th_lo, th_hi, th_mid, w)
-        type InverseBound = (f64, f64, f64, f64, f64);
-        let mut by_exp_bounds: Vec<Vec<InverseBound>> = vec![Vec::new(); n];
-        for &(j, call, put) in &chain.pairs {
-            if f_vec[j].is_finite() {
-                continue;
-            }
-            let (cbid, cask) = chain.paired_bid_ask(call);
-            let (pbid, pask) = chain.paired_bid_ask(put);
-            let k = chain.rows[call].strike;
-            let lo = cbid - pask;
-            let hi = cask - pbid;
-            let th_lo = ((1.0 - hi) / k).max(1e-12);
-            let th_hi = (1.0 - lo) / k;
-            if th_hi <= 0.0 {
-                continue;
-            }
-            let th_mid = 0.5 * (th_lo + th_hi);
-            let spread = (hi - lo).max(2.0 * chain.tick);
-            let mid_diff = (0.5 * (cbid + cask) - 0.5 * (pbid + pask)).abs();
-            let atm_w = (-4.0 * mid_diff * mid_diff).exp();
-            let w = atm_w / spread;
-            by_exp_bounds[j].push((k, th_lo, th_hi, th_mid, w));
-        }
-
-        for j in 0..n {
-            if f_vec[j].is_finite() {
-                continue;
-            }
-            let bnds = &by_exp_bounds[j];
-            if bnds.is_empty() {
-                continue;
-            }
-            let mut mids: Vec<f64> = bnds.iter().map(|b| b.3).collect();
-            let th_rough = median(&mut mids);
-            let f_rough = 1.0 / th_rough.max(1e-12);
-
-            let near: Vec<(f64, f64, f64, f64, f64)> = bnds
-                .iter()
-                .copied()
-                .filter(|b| (b.0 / f_rough).ln().abs() <= 0.45)
-                .collect();
-            let arr = if near.len() >= 2 { &near } else { bnds };
-
-            let mut ws_tmp: Vec<f64> = arr.iter().map(|b| b.4).collect();
-            let w_cap = (median(&mut ws_tmp) * 1.5).max(1e-12);
-            let w_rob: Vec<f64> = arr.iter().map(|b| b.4.min(w_cap)).collect();
-
-            let lo_max = arr.iter().map(|b| b.1).fold(f64::NEG_INFINITY, f64::max);
-            let hi_min = arr.iter().map(|b| b.2).fold(f64::INFINITY, f64::min);
-
-            let th_star = if lo_max <= hi_min {
-                let w_sum: f64 = w_rob.iter().sum();
-                let th_pref: f64 =
-                    arr.iter().zip(&w_rob).map(|(b, &w)| b.3 * w).sum::<f64>() / w_sum.max(1e-12);
-                conflicts[j] = 0.0;
-                th_pref.clamp(lo_max, hi_min)
-            } else {
-                let mut cands: Vec<f64> = Vec::with_capacity(arr.len() * 3);
-                for b in arr {
-                    cands.push(b.1);
-                    cands.push(b.2);
-                    cands.push(b.3);
-                }
-                cands.sort_by(|a, b| a.total_cmp(b));
-                cands.dedup();
-                let mut best_th = th_rough;
-                let mut best_loss = f64::INFINITY;
-                for &th in &cands {
-                    let mut loss = 0.0;
-                    for (b, &w) in arr.iter().zip(&w_rob) {
-                        let viol = (b.1 - th).max(th - b.2).max(0.0);
-                        let mid_dev = (b.3 - th).abs();
-                        loss += w * b.0 * (viol + 0.15 * mid_dev);
-                    }
-                    if loss < best_loss {
-                        best_loss = loss;
-                        best_th = th;
-                    }
-                }
-                let max_price_viol = arr
-                    .iter()
-                    .map(|b| b.0 * (b.1 - best_th).max(best_th - b.2).max(0.0))
-                    .fold(0.0_f64, f64::max);
-                conflicts[j] = max_price_viol / (2.0 * chain.tick).max(1e-12);
-                best_th
-            };
-            f_vec[j] = 1.0 / th_star.max(1e-12);
-            sources[j] = CarrySource::InverseParity;
-        }
-    }
-
-    let spot_ref = chain.spot_ref.unwrap_or(0.0);
-    let valid_idx: Vec<usize> = (0..n)
-        .filter(|&j| f_vec[j].is_finite() && f_vec[j] > 0.0)
-        .collect();
-    if valid_idx.is_empty() {
-        if spot_ref > 0.0 {
-            f_vec.fill(spot_ref);
-        } else {
-            bail!(UnfoldError::insufficient_quotes(
-                "no two-sided C/P pairs or public_forward available for inverse carry",
-            ));
-        }
-    } else if valid_idx.len() < n {
-        let vt: Vec<f64> = valid_idx.iter().map(|&i| times[i]).collect();
-        let vlf: Vec<f64> = valid_idx.iter().map(|&i| f_vec[i].ln()).collect();
-        for j in 0..n {
-            if !f_vec[j].is_finite() {
-                f_vec[j] = interp_clamped(times[j], &vt, &vlf).exp();
-                sources[j] = if times[j] < vt[0] || times[j] > vt[vt.len() - 1] {
-                    CarrySource::FlatExtrapolation
-                } else {
-                    CarrySource::Interpolated
-                };
-            }
-        }
-    }
-
-    let d = vec![1.0; n];
-    let a = f_vec.clone();
-    let s0 = chain.spot_ref.unwrap_or(f_vec[0]);
-    let r = vec![0.0; n];
-    let q: Vec<f64> = (0..n)
-        .map(|j| -((f_vec[j] / s0).max(1e-12)).ln() / times[j].max(1e-8))
-        .collect();
-    let q_cont = q.clone();
-
-    Ok(CarryCurve {
-        expiries,
-        times,
-        d,
-        a,
-        f: f_vec,
-        r,
-        q,
-        s0,
-        parity_conflict_ticks: conflicts,
-        dividends: None,
-        q_cont,
-        spec: chain.spec,
-        spot: chain.spot_ref,
-        sources,
-    })
-}
-
 /// Estimate per-expiry D(T), A(T), F(T), and sparse discrete ex-dividends purely from bid/ask
 /// quotes.
 pub(crate) fn estimate_carry(
@@ -539,7 +375,7 @@ pub(crate) fn estimate_carry(
     let n = expiries.len();
     let spec = chain.spec;
     if spec.is_inverse() {
-        return solve_inverse_carry(chain, expiries, times);
+        return inverse::estimate(chain, expiries, times);
     }
 
     let is_futures = spec.is_futures();
@@ -555,10 +391,11 @@ pub(crate) fn estimate_carry(
         }
     }
 
-    let mut raw_by_exp = vec![Vec::new(); n];
-    for &(j, call, put) in &chain.pairs {
-        raw_by_exp[j].push((chain.rows[call].strike, call, put));
-    }
+    let raw_by_exp: Vec<Vec<_>> = chain
+        .pairs
+        .iter()
+        .map(|pairs| pairs.iter().map(|p| (p.strike, p.call, p.put)).collect())
+        .collect();
 
     let mut rough_f = vec![f64::NAN; n];
     for j in 0..n {

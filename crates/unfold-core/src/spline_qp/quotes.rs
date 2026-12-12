@@ -87,16 +87,19 @@ fn parity_errors(market: &CalibrationQuotes<'_>) -> Vec<f64> {
         let premium = market.premium(index);
         ((bid - premium).max(0.0), (ask - premium).max(0.0))
     };
-    for &(j, call, put) in &chain.pairs {
-        let (call_bid, call_ask) = spread(call);
-        let (put_bid, put_ask) = spread(put);
-        let parity = carry.a[j] - carry.d[j] * chain.rows[call].strike;
-        let lower = call_bid - put_ask;
-        let upper = call_ask - put_bid;
-        let error = (lower - parity).max(parity - upper).max(0.0);
-        if error > 0.0 {
-            errors[call] = error / carry.a[j];
-            errors[put] = errors[call];
+    for (j, pairs) in chain.pairs.iter().enumerate() {
+        for pair in pairs {
+            let (call, put) = (pair.call, pair.put);
+            let (call_bid, call_ask) = spread(call);
+            let (put_bid, put_ask) = spread(put);
+            let parity = carry.a[j] - carry.d[j] * pair.strike;
+            let lower = call_bid - put_ask;
+            let upper = call_ask - put_bid;
+            let error = (lower - parity).max(parity - upper).max(0.0);
+            if error > 0.0 {
+                errors[call] = error / carry.a[j];
+                errors[put] = errors[call];
+            }
         }
     }
     errors

@@ -561,10 +561,17 @@ impl OptionChain {
                     tick: q.tick.unwrap_or(self.tick),
                 });
             }
-            pairs.extend(
+            pairs.push(
                 by_strike
-                    .into_values()
-                    .filter_map(|(c, p)| Some((j, c?, p?))),
+                    .into_iter()
+                    .filter_map(|(strike, (call, put))| {
+                        Some(StrikePair {
+                            strike: f64::from_bits(strike),
+                            call: call?,
+                            put: put?,
+                        })
+                    })
+                    .collect(),
             );
         }
         Ok(PreparedChain {
@@ -582,8 +589,8 @@ impl OptionChain {
 pub(crate) struct PreparedChain<'a> {
     pub expiries: Vec<&'a ExpiryQuotes>,
     pub rows: Vec<Row>,
-    /// (expiry, call row, put row) for each paired two-sided strike.
-    pub pairs: Vec<(usize, usize, usize)>,
+    /// Two-sided call/put pairs in strike order within each expiry.
+    pub pairs: Vec<Vec<StrikePair>>,
     pub spec: ContractSpec,
     pub tick: f64,
     pub spot_ref: Option<f64>,
@@ -600,12 +607,37 @@ impl PreparedChain<'_> {
         })
     }
 
+    pub(crate) fn spread(&self, row: usize) -> Spread {
+        let (bid, ask) = self.paired_bid_ask(row);
+        Spread { bid, ask }
+    }
+
     /// Bid and ask for a row selected from `pairs`.
     pub(crate) fn paired_bid_ask(&self, row: usize) -> (f64, f64) {
         // SAFETY: prepare only inserts rows with both bid and ask into the strike pairs.
         self.rows[row]
             .bid_ask()
             .expect("paired quote has both prices")
+    }
+}
+
+/// Indices into the unfiltered row and exercise-premium arrays.
+#[derive(Clone, Copy)]
+pub(crate) struct StrikePair {
+    pub strike: f64,
+    pub call: usize,
+    pub put: usize,
+}
+
+#[derive(Clone, Copy)]
+pub(crate) struct Spread {
+    pub bid: f64,
+    pub ask: f64,
+}
+
+impl Spread {
+    pub fn midpoint(self) -> f64 {
+        0.5 * (self.bid + self.ask)
     }
 }
 
