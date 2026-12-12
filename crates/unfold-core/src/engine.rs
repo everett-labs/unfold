@@ -12,7 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//! Unified end-to-end `UnfoldEngine` supporting orthogonal `ContractSpec` dimensions.
+//! Fit a single chain with [`unfold`] or [`unfold_with`], or reuse an [`UnfoldEngine`].
 
 use std::time::Instant;
 
@@ -89,7 +89,7 @@ impl ResolvedQuoteSelection {
     }
 }
 
-/// Full configuration for `UnfoldEngine`.
+/// Configuration for [`unfold_with`] and [`UnfoldEngine`].
 #[derive(Debug, Clone)]
 pub struct FitConfig {
     /// Defaults to [`QuoteSelection::ContractDefault`].
@@ -241,38 +241,62 @@ pub fn evaluate_quote_fit(
     }
 }
 
-/// Stateless arbitrage-free option distribution & surface unfolding engine.
-#[derive(Debug, Clone)]
+/// Reusable fit configuration. Each fit is independent unless the caller supplies
+/// a previous surface to [`Self::fit_anchored`].
+#[derive(Debug, Clone, Default)]
 pub struct UnfoldEngine {
-    pub config: FitConfig,
-}
-
-impl Default for UnfoldEngine {
-    fn default() -> Self {
-        Self::new(FitConfig::default())
-    }
+    config: FitConfig,
 }
 
 impl UnfoldEngine {
-    pub fn new(config: FitConfig) -> Self {
-        Self { config }
+    /// Validate the configuration once. Contract-specific checks run on each fit.
+    pub fn new(config: FitConfig) -> Result<Self> {
+        config.validate()?;
+        Ok(Self { config })
     }
 
-    /// Unfold an `OptionChain` into a strictly arbitrage-free `SplineSurface`, `AuditReport`,
-    /// and `SurfaceDiagnostics`. Optionally accepts a stateless `prev_surface` anchor for
-    /// downstream streaming layers.
-    pub fn fit(
+    /// Borrow the engine's read-only configuration.
+    pub fn config(&self) -> &FitConfig {
+        &self.config
+    }
+
+    /// Fit independently, including the first snapshot of an anchored series.
+    pub fn fit(&self, chain: &OptionChain) -> Result<UnfoldOutput> {
+        Self::fit_validated(chain, &self.config, None)
+    }
+
+    /// Fit with a penalty on changes in normalized call prices at equal moneyness
+    /// and time to expiry. Maturities outside the anchor's range use its nearest endpoint.
+    ///
+    /// Requires a positive [`SplineConfig::time_anchor`] and matching [`ContractSpec`].
+    /// The caller must supply a surface for the same underlying. Labels are for display only.
+    pub fn fit_anchored(
         &self,
         chain: &OptionChain,
-        prev_surface: Option<&SplineSurface>,
+        anchor: &SplineSurface,
     ) -> Result<UnfoldOutput> {
-        let input = chain;
+        if self.config.spline.time_anchor == 0.0 {
+            bail!(UnfoldError::invalid_input(
+                "fit_anchored requires a positive spline.time_anchor"
+            ));
+        }
+        if chain.spec != anchor.spec() {
+            bail!(UnfoldError::invalid_input(
+                "the chain and anchor must have the same ContractSpec"
+            ));
+        }
+        Self::fit_validated(chain, &self.config, Some(anchor))
+    }
+
+    fn fit_validated(
+        input: &OptionChain,
+        cfg: &FitConfig,
+        anchor: Option<&SplineSurface>,
+    ) -> Result<UnfoldOutput> {
         let chain = &input.prepare()?;
         let name = input.label.as_deref().unwrap_or("option chain");
-        self.config.validate()?;
 
         let t_start = Instant::now();
-        let cfg = &self.config;
         let spec = chain.spec;
         let selection = cfg.quote_selection.resolve(spec)?;
 
@@ -409,7 +433,7 @@ impl UnfoldEngine {
                 &spline_cfg,
                 selection,
                 premiums.as_deref(),
-                prev_surface,
+                anchor,
             )
             .with_context(|| format!("spline QP solve failed for `{}` (pass {it})", name))?;
             qp_ms += t0.elapsed().as_secs_f64() * 1000.0;
@@ -465,8 +489,14 @@ impl UnfoldEngine {
     }
 }
 
-/// Minimal one-call entry point: unfold an arbitrage-free probability surface from raw bid/ask
-/// quotes.
-pub fn unfold(chain: &OptionChain, config: Option<FitConfig>) -> Result<UnfoldOutput> {
-    UnfoldEngine::new(config.unwrap_or_default()).fit(chain, None)
+/// Fit an option chain with the default [`FitConfig`].
+pub fn unfold(chain: &OptionChain) -> Result<UnfoldOutput> {
+    UnfoldEngine::default().fit(chain)
+}
+
+/// Fit one chain with a borrowed configuration. For repeated fits, [`UnfoldEngine::new`]
+/// validates the configuration once.
+pub fn unfold_with(chain: &OptionChain, config: &FitConfig) -> Result<UnfoldOutput> {
+    config.validate()?;
+    UnfoldEngine::fit_validated(chain, config, None)
 }

@@ -37,7 +37,7 @@ fn main() -> unfold_core::Result<()> {
     let tick_size = 0.01;
     let expiry = ExpiryQuotes::new(0.25, quotes);
     let chain = OptionChain::new(spec, tick_size, vec![expiry]);
-    let out = unfold(&chain, None)?;
+    let out = unfold(&chain)?;
 
     let f = out.surface.carry().f[0];
     let iv = out.surface.iv_slice_scalar(0, f);

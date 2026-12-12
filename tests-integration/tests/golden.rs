@@ -154,7 +154,7 @@ fn verify_fixture(path: &Path) -> Result<(), String> {
     let raw = fs::read_to_string(path).unwrap_or_else(|e| panic!("read {path:?}: {e}"));
     let fx: FixtureFile =
         serde_json::from_str(&raw).unwrap_or_else(|e| panic!("parse {path:?}: {e}"));
-    let out = unfold(&fx.input, None).unwrap_or_else(|e| panic!("unfold {}: {e:?}", fx.name));
+    let out = unfold(&fx.input).unwrap_or_else(|e| panic!("unfold {}: {e:?}", fx.name));
 
     let exp = &fx.expected;
     let tol = &exp.tolerances;

@@ -60,6 +60,8 @@ pub struct SplineConfig {
     pub tenor_smooth: f64,
     pub density_smooth: f64,
     pub density_curv: f64,
+    /// Weight on the previous surface in [`crate::UnfoldEngine::fit_anchored`].
+    /// Defaults to zero. Independent fits ignore this weight.
     pub time_anchor: f64,
     pub vega_floor_ratio: f64,
     pub solver_tol: f64,
@@ -984,7 +986,7 @@ pub(crate) fn solve_spline_qp(
     cfg: &SplineConfig,
     quote_selection: ResolvedQuoteSelection,
     premiums: Option<&[f64]>,
-    prev_surface: Option<&SplineSurface>,
+    anchor: Option<&SplineSurface>,
 ) -> Result<(SplineSurface, String)> {
     let spec = chain.spec;
     let is_inverse = spec.is_inverse();
@@ -1065,18 +1067,15 @@ pub(crate) fn solve_spline_qp(
         f_prior[row + m - 1] = f_prior[row + m - 2];
     }
 
-    let c_prev: Option<Vec<f64>> = if let (Some(ps), true) = (prev_surface, cfg.time_anchor > 0.0) {
+    let c_prev = anchor.map(|previous| {
         let mut cp = vec![0.0_f64; n * m];
         for j in 0..n {
-            let tj = carry.times[j].clamp(ps.times[0], *ps.times.last().unwrap());
             for i in 0..m {
-                cp[j * m + i] = ps.normalized_call(x_grid[i], tj);
+                cp[j * m + i] = previous.normalized_call(x_grid[i], carry.times[j]);
             }
         }
-        Some(cp)
-    } else {
-        None
-    };
+        cp
+    });
 
     // Per-(expiry, K) raw C/P parity residual for conflict-aware noise inflation
     let mut parity_conflict_norm: HashMap<(usize, u64), f64> = HashMap::new();

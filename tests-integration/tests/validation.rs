@@ -40,6 +40,7 @@ use unfold_core::UnderlyingKind::Spot;
 use unfold_core::UnfoldEngine;
 use unfold_core::evaluate_quote_fit;
 use unfold_core::unfold;
+use unfold_core::unfold_with;
 
 #[derive(Deserialize)]
 struct FixtureInputOnly {
@@ -88,9 +89,9 @@ fn test_fixture_bid_ask_prices_survive_import() {
 #[test]
 fn test_reversed_expiries_preserve_forwards_and_prices() {
     let mut chain = load_fixture("SYN_AMERICAN_DISCRETE_DIV");
-    let base = unfold(&chain, None).unwrap().surface;
+    let base = unfold(&chain).unwrap().surface;
     chain.expiries.reverse();
-    let reversed = unfold(&chain, None).unwrap().surface;
+    let reversed = unfold(&chain).unwrap().surface;
     assert!(reversed.times().windows(2).all(|t| t[0] < t[1]));
     assert_eq!(base.times(), reversed.times());
     assert_eq!(base.expiries(), reversed.expiries());
@@ -112,7 +113,7 @@ fn test_reversed_expiries_preserve_forwards_and_prices() {
 #[test]
 fn test_mixed_ticks_in_quote_fit() {
     let mut chain = load_fixture("EXT_BIMODAL_EVENT");
-    let surface = unfold(&chain, None).unwrap().surface;
+    let surface = unfold(&chain).unwrap().surface;
     // Both model prices miss the bid by 0.02, or 2 ticks and 0.4 ticks respectively.
     chain.expiries.truncate(1);
     chain.expiries[0].quotes.truncate(2);
@@ -133,7 +134,7 @@ fn test_mixed_ticks_in_quote_fit() {
 #[test]
 fn test_american_batch_preserves_order_and_repeated_contracts() {
     let chain = load_fixture("SYN_AMERICAN_DISCRETE_DIV");
-    let surface = unfold(&chain, None).unwrap().surface;
+    let surface = unfold(&chain).unwrap().surface;
     let contracts = [(105.0, false), (90.0, true), (105.0, true), (105.0, false)];
     for j in 0..surface.n_expiries() {
         let prices = surface.american_price_slice_batch(j, &contracts, 75);
@@ -149,7 +150,7 @@ fn test_american_batch_preserves_order_and_repeated_contracts() {
 #[test]
 fn test_inverse_parity_and_strike_density_moments() {
     let chain = load_fixture("SYN_CRYPTO_INVERSE_PURE");
-    let surface = unfold(&chain, None).unwrap().surface;
+    let surface = unfold(&chain).unwrap().surface;
     for (j, &f) in surface.carry().f.iter().enumerate() {
         for k in [0.8 * f, f, 1.2 * f] {
             let call = surface.european_price_slice_scalar(j, k, true);
@@ -181,18 +182,18 @@ fn test_validation_rejects_malformed_inputs_and_configs() {
     // A zero tree size must return InvalidInput instead of panicking.
     let mut cfg = FitConfig::default();
     cfg.american.min_tree_steps = 0;
-    let err = unfold(&base, Some(cfg)).unwrap_err();
+    let err = unfold_with(&base, &cfg).unwrap_err();
     assert_eq!(err.kind(), ErrorKind::InvalidInput);
 
     // Non-positive tail parameters must return InvalidInput
     let mut cfg = FitConfig::default();
     cfg.spline.right_tail_lambda = Some(0.0);
-    let err = unfold(&base, Some(cfg)).unwrap_err();
+    let err = unfold_with(&base, &cfg).unwrap_err();
     assert_eq!(err.kind(), ErrorKind::InvalidInput);
 
     let mut cfg = FitConfig::default();
     cfg.spline.left_tail_alpha = Some(1.0);
-    let err = unfold(&base, Some(cfg)).unwrap_err();
+    let err = unfold_with(&base, &cfg).unwrap_err();
     assert_eq!(err.kind(), ErrorKind::InvalidInput);
 }
 
@@ -277,10 +278,15 @@ fn test_config_spline() {
 fn test_config_errors_reach_the_caller() {
     let chain = load_fixture("SYN_AMERICAN_DISCRETE_DIV");
     let check = |cfg: &FitConfig, nested: unfold_core::Result<()>| {
-        let err = unfold(&chain, Some(cfg.clone())).unwrap_err();
-        assert_eq!(err.kind(), ErrorKind::InvalidInput);
-        assert_eq!(err.message(), nested.unwrap_err().message());
-        println!("{err}");
+        let expected = nested.unwrap_err();
+        for err in [
+            UnfoldEngine::new(cfg.clone()).unwrap_err(),
+            unfold_with(&chain, cfg).unwrap_err(),
+        ] {
+            assert_eq!(err.kind(), ErrorKind::InvalidInput);
+            assert_eq!(err.message(), expected.message());
+        }
+        println!("{expected}");
     };
 
     let mut cfg = FitConfig::default();
@@ -332,7 +338,7 @@ fn test_config_overrides_reach_the_fit() {
         },
         ..FitConfig::default()
     };
-    let fit = unfold(&chain, Some(cfg)).unwrap();
+    let fit = unfold_with(&chain, &cfg).unwrap();
     assert_eq!(fit.diagnostics.eep_iterations, 2);
     let rates = &fit.surface.carry().r;
     assert!(rates.iter().any(|&r| r < 0.0));
@@ -384,7 +390,7 @@ fn test_reject_invalid_quotes_at_original_input_location() {
         let q = &mut chain.expiries[1].quotes[2];
         q.bid = bid;
         q.ask = ask;
-        let err = unfold(&chain, None).unwrap_err();
+        let err = unfold(&chain).unwrap_err();
         assert_eq!(err.kind(), ErrorKind::InvalidInput);
         assert!(err.message().contains("expiries[1].quotes[2]"));
     }
@@ -470,9 +476,81 @@ fn test_unlabelled_expiries_and_inherited_ticks_preserve_fit() {
         }
     }
     assert_same_fit_when_relabelled(&base, &c);
-    let out = unfold(&c, None).unwrap();
+    let out = unfold(&c).unwrap();
     assert!(out.surface.expiries().iter().all(Option::is_none));
     assert!(out.audit.unwrap().passed);
+}
+
+#[test]
+fn test_engine_matches_one_shot_fits() {
+    let chain = load_fixture("EXT_BIMODAL_EVENT");
+    let default = unfold(&chain).unwrap();
+    let mut cfg = FitConfig::default();
+    let explicit = unfold_with(&chain, &cfg).unwrap();
+    assert_eq!(default.surface.c_nodes(), explicit.surface.c_nodes());
+    assert_eq!(default.surface.f_nodes(), explicit.surface.f_nodes());
+
+    cfg.carry.max_rate = 0.005;
+    cfg.run_audit = false;
+    let custom = unfold_with(&chain, &cfg).unwrap();
+    let engine = UnfoldEngine::new(cfg).unwrap();
+    assert_eq!(engine.config().carry.max_rate, 0.005);
+    let reused = engine.fit(&chain).unwrap();
+    assert!(reused.audit.is_none());
+    assert_ne!(custom.surface.carry().d, default.surface.carry().d);
+    assert_eq!(reused.surface.carry().d, custom.surface.carry().d);
+    assert_eq!(reused.surface.c_nodes(), custom.surface.c_nodes());
+    assert_eq!(reused.surface.f_nodes(), custom.surface.f_nodes());
+}
+
+#[test]
+fn test_engine_rejects_inactive_and_incompatible_anchors() {
+    let chain = load_fixture("EXT_BIMODAL_EVENT");
+    let anchor = unfold(&chain).unwrap().surface;
+    let err = UnfoldEngine::default()
+        .fit_anchored(&chain, &anchor)
+        .unwrap_err();
+    assert_eq!(err.kind(), ErrorKind::InvalidInput);
+    assert!(err.message().contains("spline.time_anchor"));
+
+    let mut cfg = FitConfig::default();
+    cfg.spline.time_anchor = 1.0;
+    let engine = UnfoldEngine::new(cfg).unwrap();
+    let futures = load_fixture("SYN_FUTURES_STYLE_MARGIN");
+    let err = engine.fit_anchored(&futures, &anchor).unwrap_err();
+    assert_eq!(err.kind(), ErrorKind::InvalidInput);
+    assert!(err.message().contains("ContractSpec"));
+}
+
+#[test]
+fn test_engine_anchors_only_the_requested_fit() {
+    let mut chain = load_fixture("EXT_BIMODAL_EVENT");
+    let mut cfg = FitConfig::default();
+    cfg.spline.time_anchor = 1e4;
+    let engine = UnfoldEngine::new(cfg).unwrap();
+    let previous = engine.fit(&chain).unwrap().surface;
+
+    // Roll forward one day and lift call and put quotes equally around ATM.
+    for expiry in &mut chain.expiries {
+        expiry.maturity -= 1.0 / 365.0;
+        for q in &mut expiry.quotes {
+            let shift = 0.15 * (-((q.strike - 100.0) / 10.0).powi(2)).exp();
+            q.bid = q.bid.map(|p| p + shift);
+            q.ask = q.ask.map(|p| p + shift);
+        }
+    }
+    let plain = engine.fit(&chain).unwrap().surface;
+    let anchored = engine.fit_anchored(&chain, &previous).unwrap().surface;
+    let again = engine.fit(&chain).unwrap().surface;
+    assert_eq!(plain.c_nodes(), again.c_nodes());
+    assert_eq!(plain.f_nodes(), again.f_nodes());
+    let target = previous.normalized_call_slice_scalar(0, 1.0);
+    let fresh = plain.normalized_call_slice_scalar(0, 1.0);
+    let adjusted = anchored.normalized_call_slice_scalar(0, 1.0);
+    assert!((adjusted - target).abs() < (fresh - target).abs());
+    println!(
+        "ATM normalized call, previous={target:.10}, plain={fresh:.10}, anchored={adjusted:.10}"
+    );
 }
 
 #[test]
@@ -482,19 +560,19 @@ fn test_skipped_audit_returns_none() {
         run_audit: false,
         ..FitConfig::default()
     };
-    let out = unfold(&base, Some(cfg)).expect("fit with run_audit=false");
+    let out = unfold_with(&base, &cfg).expect("fit with run_audit=false");
     assert!(out.audit.is_none());
 }
 
 #[test]
 fn test_inverse_partial_public_forward_uses_parity_for_missing_expiries() {
     let mut chain = load_fixture("SYN_CRYPTO_INVERSE_PURE");
-    let base_out = unfold(&chain, None).expect("baseline inverse fit");
+    let base_out = unfold(&chain).expect("baseline inverse fit");
     let f_base = base_out.surface.carry().f.clone();
 
     // Supply public_forward ONLY on expiry 0
     chain.expiries[0].public_forward = Some(f_base[0]);
-    let mixed_out = unfold(&chain, None).expect("mixed inverse fit");
+    let mixed_out = unfold(&chain).expect("mixed inverse fit");
     let f_mixed = &mixed_out.surface.carry().f;
 
     // Later expiries must still match parity forwards (NOT flat-extrapolated to f_base[0])
@@ -512,7 +590,7 @@ fn test_inverse_partial_public_forward_uses_parity_for_missing_expiries() {
 #[test]
 fn test_discrete_dividend_cash_is_expiry_invariant() {
     let chain = load_fixture("SYN_AMERICAN_DISCRETE_DIV");
-    let out = unfold(&chain, None).expect("american discrete div fit");
+    let out = unfold(&chain).expect("american discrete div fit");
     let carry = out.surface.carry();
     let n = out.surface.n_expiries();
     assert!(n >= 2);
@@ -532,7 +610,7 @@ fn test_discrete_dividend_cash_is_expiry_invariant() {
 #[test]
 fn test_iv_slice_scalar_strict_inversion() {
     let chain = load_fixture("EXT_BIMODAL_EVENT");
-    let out = unfold(&chain, None).expect("bimodal fit");
+    let out = unfold(&chain).expect("bimodal fit");
     let surf = &out.surface;
     let f0 = surf.carry().f[0];
     let t0 = surf.times()[0];
@@ -623,7 +701,7 @@ fn test_american_deep_itm_put_no_calendar_ratchet() {
     let mut chain = OptionChain::new(ContractSpec::linear_spot(American), tick, groups);
     chain.spot_ref = Some(s0);
 
-    let out = unfold(&chain, None).expect("american LEAP fit");
+    let out = unfold(&chain).expect("american LEAP fit");
     let audit = out.audit.as_ref().expect("audit report");
     assert!(audit.passed, "audit failed: {audit:?}");
 
@@ -714,7 +792,7 @@ fn test_american_long_itm_put_immune_to_short_wing_skew() {
     let mut chain = OptionChain::new(ContractSpec::linear_spot(American), tick, groups);
     chain.spot_ref = Some(s0);
 
-    let out = unfold(&chain, None).expect("american skew fit");
+    let out = unfold(&chain).expect("american skew fit");
     let audit = out.audit.as_ref().expect("audit report");
     assert!(audit.passed, "audit failed: {audit:?}");
 
@@ -739,8 +817,8 @@ fn test_american_long_itm_put_immune_to_short_wing_skew() {
 }
 
 fn assert_same_fit_when_relabelled(chain: &OptionChain, relabelled: &OptionChain) {
-    let base = unfold(chain, None).expect("original fit");
-    let other = unfold(relabelled, None).expect("relabelled fit");
+    let base = unfold(chain).expect("original fit");
+    let other = unfold(relabelled).expect("relabelled fit");
     println!(
         "{} inside bid/ask: {:.6}% -> {:.6}%",
         chain.label.as_deref().unwrap_or("chain"),
@@ -812,7 +890,7 @@ fn test_one_sided_quotes_do_not_create_parity_pairs() {
     );
     chain.validate().unwrap();
     assert_eq!(
-        unfold(&chain, None).unwrap_err().kind(),
+        unfold(&chain).unwrap_err().kind(),
         ErrorKind::InsufficientQuotes
     );
 }
@@ -859,7 +937,7 @@ fn test_bid_and_ask_presence_is_independent_of_option_kind() {
 fn test_quote_selection_contract_default_resolves_per_chain() {
     let cfg = FitConfig::default();
     assert_eq!(cfg.quote_selection, QuoteSelection::ContractDefault);
-    let engine = UnfoldEngine::new(cfg);
+    let engine = UnfoldEngine::new(cfg).unwrap();
     for (name, expected) in [
         ("EXT_BIMODAL_EVENT", QuoteSelection::All),
         ("SYN_FUTURES_STYLE_MARGIN", QuoteSelection::OtmOnly),
@@ -868,14 +946,14 @@ fn test_quote_selection_contract_default_resolves_per_chain() {
         ("SYN_CRYPTO_INVERSE_PURE", QuoteSelection::OtmOnly),
     ] {
         let chain = load_fixture(name);
-        let base = engine.fit(&chain, None).unwrap();
+        let base = engine.fit(&chain).unwrap();
         assert_eq!(base.surface.quote_selection(), expected, "{name}");
-        let explicit = unfold(
+        let explicit = unfold_with(
             &chain,
-            Some(FitConfig {
+            &FitConfig {
                 quote_selection: expected,
                 ..FitConfig::default()
-            }),
+            },
         )
         .unwrap();
         assert_eq!(base.surface.carry().f, explicit.surface.carry().f, "{name}");
@@ -898,7 +976,7 @@ fn test_quote_selection_rejects_all_for_inverse() {
         quote_selection: QuoteSelection::All,
         ..FitConfig::default()
     };
-    let err = unfold(&chain, Some(cfg)).unwrap_err();
+    let err = unfold_with(&chain, &cfg).unwrap_err();
     assert_eq!(err.kind(), ErrorKind::InvalidInput);
     assert!(err.message().contains("OtmOnly"));
     println!("{err}");
@@ -909,12 +987,12 @@ fn test_quote_selection_preserves_european_carry_and_drives_evaluation() {
     for name in ["EXT_BIMODAL_EVENT", "SYN_FUTURES_STYLE_MARGIN"] {
         let chain = load_fixture(name);
         let fit = |quote_selection| {
-            unfold(
+            unfold_with(
                 &chain,
-                Some(FitConfig {
+                &FitConfig {
                     quote_selection,
                     ..FitConfig::default()
-                }),
+                },
             )
             .unwrap()
         };

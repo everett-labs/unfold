@@ -54,6 +54,7 @@ pub use engine::UnfoldEngine;
 pub use engine::UnfoldOutput;
 pub use engine::evaluate_quote_fit;
 pub use engine::unfold;
+pub use engine::unfold_with;
 pub use error::ErrorKind;
 pub use error::Exn;
 pub use error::Result;

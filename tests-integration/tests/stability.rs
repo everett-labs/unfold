@@ -133,7 +133,7 @@ fn test_conflict_ramp_smoothness() {
             vec![ExpiryQuotes::new(t, rows)],
         );
         chain.spot_ref = Some(s0);
-        let out = unfold(&chain, None).expect("ramp unfold");
+        let out = unfold(&chain).expect("ramp unfold");
         assert!(
             out.audit.as_ref().is_some_and(|a| a.passed),
             "audit failed at lv={lv}: {:?}",
@@ -164,7 +164,7 @@ fn test_conflict_ramp_smoothness() {
 fn test_poison_quote_resilience() {
     for fx_name in ["SYN_CRYPTO_INVERSE_PURE", "SYN_AMERICAN_DISCRETE_DIV"] {
         let base_chain = load_fixture(fx_name);
-        let base_out = unfold(&base_chain, None).expect("base unfold");
+        let base_out = unfold(&base_chain).expect("base unfold");
         assert!(base_out.audit.as_ref().is_some_and(|a| a.passed));
 
         let j = 1.min(base_out.surface.n_expiries() - 1);
@@ -215,7 +215,7 @@ fn test_poison_quote_resilience() {
             r.bid = Some((bad_mid - tick).max(tick));
             r.ask = Some(bad_mid + tick);
         }
-        let p_out = unfold(&poison_chain, None).expect("poison unfold");
+        let p_out = unfold(&poison_chain).expect("poison unfold");
         assert!(
             p_out.audit.as_ref().is_some_and(|a| a.passed),
             "{fx_name} poison audit failed: {:?}",
@@ -240,7 +240,7 @@ fn test_poison_quote_resilience() {
 #[test]
 fn test_jitter_lipschitz_stability() {
     let base_chain = load_fixture("SYN_AMERICAN_DISCRETE_DIV");
-    let base_out = unfold(&base_chain, None).expect("base unfold");
+    let base_out = unfold(&base_chain).expect("base unfold");
     let j = 1.min(base_out.surface.n_expiries() - 1);
     let base_iv = active_iv_grid(&base_out.surface, j);
 
@@ -268,7 +268,7 @@ fn test_jitter_lipschitz_stability() {
                 .ask
                 .map(|a| (a + da).max(r.bid.unwrap_or(0.0) + 0.5 * tick));
         }
-        let out = unfold(&jittered, None).expect("jitter unfold");
+        let out = unfold(&jittered).expect("jitter unfold");
         assert!(out.audit.as_ref().is_some_and(|a| a.passed));
         let iv = active_iv_grid(&out.surface, j);
         let diffs: Vec<f64> = base_iv
