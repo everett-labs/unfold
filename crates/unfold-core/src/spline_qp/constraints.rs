@@ -249,14 +249,9 @@ impl Constraints {
         }
     }
 
-    pub(super) fn quote_spreads(
-        &mut self,
-        grid: SplineGrid<'_>,
-        quotes: &[SplineQuote],
-        first_slack: usize,
-    ) {
+    pub(super) fn quote_spreads(&mut self, grid: SplineGrid<'_>, quotes: &[SplineQuote]) {
         // c - slack ≤ ask, -c - slack ≤ -bid. Each side has its own slack ≥ 0.
-        for (slack, bound) in quote_slacks(first_slack, quotes) {
+        for (slack, bound) in quote_slacks(grid.first_slack(), quotes) {
             let quote = bound.quote;
             let terms = grid
                 .call_terms(quote.expiry, quote.basis)
@@ -328,7 +323,7 @@ mod tests {
         let quotes = [quote(0.5, Some(0.75), None), quote(1.5, None, Some(0.0625))];
         let mut rows = Constraints::new(GRID, TAILS, 2);
         let start = rows.rhs.len();
-        rows.quote_spreads(GRID, &quotes, 8);
+        rows.quote_spreads(GRID, &quotes);
         // Despite the input order, the ask slack comes first. Both slacks exactly
         // cover the distance from the fitted call to their respective bounds.
         let solution = [0.625, 0.125, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0625, 0.125];

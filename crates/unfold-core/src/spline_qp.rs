@@ -15,6 +15,7 @@
 //! Joint fit of cubic call price splines with analytic tails.
 
 mod constraints;
+mod objective;
 mod quotes;
 
 use std::alloc::Layout;
@@ -22,12 +23,12 @@ use std::sync::OnceLock;
 
 use constraints::Constraints;
 use exn::bail;
+use objective::Objective;
+use objective::SampledPrior;
 use quotes::SplineQuote;
 use quotes::quote_slacks;
 
 use crate::black::implied_vol_from_normalized_call;
-use crate::black::normalized_call_from_w;
-use crate::black::normalized_vega_sigma;
 use crate::carry::CarryCurve;
 use crate::chain::ContractSpec;
 use crate::chain::PreparedChain;
@@ -40,7 +41,6 @@ use crate::expiry::Cumulative;
 use crate::market::CalibrationQuotes;
 use crate::pchip::Pchip;
 use crate::prior::WingPrior;
-use crate::sparse::CooBuilder;
 use crate::validation::non_negative;
 use crate::validation::positive;
 
@@ -855,6 +855,10 @@ impl SplineGrid<'_> {
         self.call(expiry, knot) + self.x.len()
     }
 
+    fn first_slack(self) -> usize {
+        2 * self.n_expiries * self.x.len()
+    }
+
     fn contains(self, x: f64) -> bool {
         x >= self.x[0] && x <= self.x[self.x.len() - 1]
     }
@@ -894,26 +898,6 @@ struct TailParameters {
     lambda: f64,
 }
 
-impl TailParameters {
-    /// Match the longest-maturity prior's endpoint slopes to p(x) ∝ x^α and c(x) ∝ exp(-λx).
-    fn from_prior(cfg: &SplineConfig, grid: SplineGrid<'_>, calls: &[f64]) -> Self {
-        let x0 = grid.x[0];
-        let last = calls.len() - 1;
-        let alpha = cfg.left_tail_alpha.unwrap_or_else(|| {
-            let put = (calls[0] - (1.0 - x0)).max(1e-12);
-            let call_slope = (calls[1] - calls[0]) / grid.h[0];
-            let put_slope = (1.0 + call_slope).max(1e-12);
-            (x0 * put_slope / put).clamp(2.0, 35.0)
-        });
-        let lambda = cfg.right_tail_lambda.unwrap_or_else(|| {
-            let call = calls[last].max(1e-12);
-            let slope = (calls[last] - calls[last - 1]) / grid.h[last - 1];
-            (-slope / call).clamp(2.0, 35.0)
-        });
-        Self { alpha, lambda }
-    }
-}
-
 /// Fit all expiries jointly on a common grid of normalized strikes x = K/F.
 pub(crate) fn solve_spline_qp(
     market: &CalibrationQuotes<'_>,
@@ -937,265 +921,25 @@ pub(crate) fn solve_spline_qp(
         h: &h,
         n_expiries: n,
     };
-    let k_grid: Vec<f64> = x_grid.iter().map(|&x| x.ln()).collect();
-    let dk: Vec<f64> = (0..(m - 1)).map(|i| k_grid[i + 1] - k_grid[i]).collect();
 
-    // Prior call prices, prior densities, and Vega scales on (n, m)
-    let mut c_prior = vec![0.0_f64; n * m];
-    let mut f_prior = vec![0.0_f64; n * m];
-    let mut vega_eff = vec![0.0_f64; n * m];
-    for j in 0..n {
-        let row = j * m;
-        let tj = carry.times[j];
-        let v_atm = normalized_vega_sigma(1.0, prior.reference_total_variances[j], tj).max(1e-6);
-        let v_floor = cfg.vega_floor_ratio * v_atm;
-        for i in 0..m {
-            let w_ji = prior.total_variance(j, k_grid[i]);
-            c_prior[row + i] = normalized_call_from_w(x_grid[i], w_ji);
-            vega_eff[row + i] = normalized_vega_sigma(x_grid[i], w_ji, tj).max(v_floor);
-        }
-        let mut dc_dx = vec![0.0_f64; m - 1];
-        for i in 0..(m - 1) {
-            dc_dx[i] = (c_prior[row + i + 1] - c_prior[row + i]) / h[i];
-        }
-        for i in 1..(m - 1) {
-            f_prior[row + i] = ((dc_dx[i] - dc_dx[i - 1]) / (0.5 * (h[i - 1] + h[i]))).max(0.0);
-        }
-        f_prior[row] = f_prior[row + 1];
-        f_prior[row + m - 1] = f_prior[row + m - 2];
-    }
-
-    let c_prev = anchor.map(|previous| {
-        let mut cp = vec![0.0_f64; n * m];
-        for j in 0..n {
-            for i in 0..m {
-                cp[j * m + i] = previous.normalized_call_clamped(x_grid[i], carry.times[j]);
-            }
-        }
-        cp
-    });
-
+    let sampled = SampledPrior::new(grid, carry.maturities(), prior, cfg.vega_floor_ratio);
+    let tails = sampled.tails(grid, cfg);
     let quotes = quotes::collect_quotes(market, grid, cfg, quote_selection);
-    let first_slack = 2 * n * m;
-    let n_slacks = quote_slacks(first_slack, &quotes).count();
-    let n_var = first_slack + n_slacks;
+    let n_slacks = quote_slacks(grid.first_slack(), &quotes).count();
 
-    // --- OBJECTIVE P (upper tri), q ---
-    let mut p_coo = CooBuilder::with_capacity(n_var, n_var, 20 * n * m + 12 * quotes.len());
-    let mut q_vec = vec![0.0_f64; n_var];
-
-    // (A) Quote slacks
-    for (col, bound) in quote_slacks(first_slack, &quotes) {
-        let quote = bound.quote;
-        p_coo.push(
-            col,
-            col,
-            cfg.quote_l2 * quote.weight / (quote.scale * quote.scale),
-        );
-        q_vec[col] += cfg.quote_l1 * quote.weight / quote.scale;
-    }
-
-    // (A2) Gentle spread-normalized OTM mid-quote centering
-    if cfg.quote_mid_l2 > 0.0 {
-        for quote in &quotes {
-            let Some(midpoint) = quote.midpoint else {
-                continue;
-            };
-            let scale = (0.5 * cfg.quote_mid_l2 * quote.weight).sqrt() / quote.scale;
-            let terms = grid
-                .call_terms(quote.expiry, quote.basis)
-                .map(|(col, w)| (col, scale * w));
-            p_coo.add_quad(&terms, 1.0);
-            let rhs_scale = -2.0 * scale * midpoint;
-            for &(col, coef) in &terms {
-                q_vec[col] += coef * rhs_scale;
-            }
-        }
-    }
-
-    // (B) Vega-normalized prior fidelity (+ optional temporal anchor)
-    let grid_norm = 1.0 / m as f64;
-    for j in 0..n {
-        for i in 0..m {
-            let idx = j * m + i;
-            let inv_v = 1.0 / vega_eff[idx];
-            let wp = cfg.prior_weight * grid_norm * inv_v * inv_v;
-            let col = grid.call(j, i);
-            p_coo.push(col, col, 2.0 * wp);
-            q_vec[col] += -2.0 * wp * c_prior[idx];
-            if let Some(cp) = &c_prev {
-                let wt = cfg.anchor_weight * grid_norm * inv_v * inv_v;
-                p_coo.push(col, col, 2.0 * wt);
-                q_vec[col] += -2.0 * wt * cp[idx];
-            }
-        }
-    }
-
-    // (C) IV adjustment smoothness: H1 slope damping D1(u) + H2 curvature D2(u) in k
-    if cfg.iv_smooth > 0.0 && m >= 3 {
-        // Gentle H1 slope damping prevents linear extrapolation of u(k) into unquoted wings
-        for j in 0..n {
-            for i in 0..(m - 1) {
-                let d0 = dk[i];
-                let s1 = (0.12 * cfg.iv_smooth * 1e-2 / d0).sqrt();
-                let a0 = -s1 / vega_eff[j * m + i];
-                let a1 = s1 / vega_eff[j * m + i + 1];
-                let rhs = -(a0 * c_prior[j * m + i] + a1 * c_prior[j * m + i + 1]);
-                let terms = [(grid.call(j, i), a0), (grid.call(j, i + 1), a1)];
-                p_coo.add_quad(&terms, 1.0);
-                q_vec[grid.call(j, i)] += 2.0 * a0 * rhs;
-                q_vec[grid.call(j, i + 1)] += 2.0 * a1 * rhs;
-            }
-        }
-        for j in 0..n {
-            for i in 0..(m - 2) {
-                let d0 = dk[i];
-                let d1 = dk[i + 1];
-                let dm = 0.5 * (d0 + d1);
-                let s_wt = (cfg.iv_smooth * dm * 1e-2).sqrt();
-                let c0 = (s_wt / (d0 * dm)) / vega_eff[j * m + i];
-                let c1 = (-s_wt * (1.0 / d0 + 1.0 / d1) / dm) / vega_eff[j * m + i + 1];
-                let c2 = (s_wt / (d1 * dm)) / vega_eff[j * m + i + 2];
-                let rhs = -(c0 * c_prior[j * m + i]
-                    + c1 * c_prior[j * m + i + 1]
-                    + c2 * c_prior[j * m + i + 2]);
-                let terms = [
-                    (grid.call(j, i), c0),
-                    (grid.call(j, i + 1), c1),
-                    (grid.call(j, i + 2), c2),
-                ];
-                p_coo.add_quad(&terms, 1.0);
-                for &(col, coef) in &terms {
-                    q_vec[col] += 2.0 * coef * rhs;
-                }
-            }
-        }
-    }
-
-    // (D) Cross-tenor smoothness of IV adjustment
-    if cfg.tenor_smooth > 0.0 && n > 1 {
-        for j in 0..(n - 1) {
-            let dlogt = (carry.times[j + 1] / carry.times[j]).ln().abs().max(0.15);
-            let s_cal = (cfg.tenor_smooth * grid_norm / dlogt).sqrt();
-            for i in 0..m {
-                let a0 = -s_cal / vega_eff[j * m + i];
-                let a1 = s_cal / vega_eff[(j + 1) * m + i];
-                let rhs = -(a0 * c_prior[j * m + i] + a1 * c_prior[(j + 1) * m + i]);
-                let terms = [(grid.call(j, i), a0), (grid.call(j + 1, i), a1)];
-                p_coo.add_quad(&terms, 1.0);
-                q_vec[grid.call(j, i)] += 2.0 * a0 * rhs;
-                q_vec[grid.call(j + 1, i)] += 2.0 * a1 * rhs;
-            }
-        }
-    }
-
-    // (E) Scale-invariant H1 density smoothness
-    if cfg.density_smooth > 0.0 {
-        for j in 0..n {
-            let th32 = prior.reference_total_variances[j].max(1e-8).powf(1.5);
-            for i in 0..(m - 1) {
-                let sf = (cfg.density_smooth * th32 / h[i]).sqrt();
-                let df_pr = f_prior[j * m + i + 1] - f_prior[j * m + i];
-                let rhs = -sf * df_pr;
-                let terms = [(grid.density(j, i), -sf), (grid.density(j, i + 1), sf)];
-                p_coo.add_quad(&terms, 1.0);
-                q_vec[grid.density(j, i)] += 2.0 * (-sf) * rhs;
-                q_vec[grid.density(j, i + 1)] += 2.0 * sf * rhs;
-            }
-        }
-    }
-
-    // (E2) Scale-invariant H2 density curvature smoothness
-    if cfg.density_curv > 0.0 && m >= 3 {
-        for j in 0..n {
-            let th52 = prior.reference_total_variances[j].max(1e-8).powf(2.5);
-            for i in 0..(m - 2) {
-                let h0_d = h[i];
-                let h1_d = h[i + 1];
-                let hm_d = 0.5 * (h0_d + h1_d);
-                let s_d2 = (cfg.density_curv * th52 * hm_d).sqrt();
-                let c0 = s_d2 / (h0_d * hm_d);
-                let c1 = -s_d2 * (1.0 / h0_d + 1.0 / h1_d) / hm_d;
-                let c2 = s_d2 / (h1_d * hm_d);
-                let rhs = -(c0 * f_prior[j * m + i]
-                    + c1 * f_prior[j * m + i + 1]
-                    + c2 * f_prior[j * m + i + 2]);
-                let terms = [
-                    (grid.density(j, i), c0),
-                    (grid.density(j, i + 1), c1),
-                    (grid.density(j, i + 2), c2),
-                ];
-                p_coo.add_quad(&terms, 1.0);
-                for &(col, coef) in &terms {
-                    q_vec[col] += 2.0 * coef * rhs;
-                }
-            }
-        }
-    }
-
-    // (E3) Gentle L2 density anchor to f_prior (prevents unquoted far-wing Gibbs lobes)
-    for j in 0..n {
-        let th32 = prior.reference_total_variances[j].max(1e-8).powf(1.5);
-        for i in 0..m {
-            let hm = if i == 0 {
-                0.5 * h[0]
-            } else if i == m - 1 {
-                0.5 * h[m - 2]
-            } else {
-                0.5 * (h[i - 1] + h[i])
-            };
-            let wf = 4.0 * th32 * hm;
-            let col = grid.density(j, i);
-            p_coo.push(col, col, 2.0 * wf);
-            q_vec[col] += -2.0 * wf * f_prior[j * m + i];
-        }
-    }
-
-    for j in 0..n {
-        for i in 0..m {
-            p_coo.push(grid.density(j, i), grid.density(j, i), 2e-8);
-        }
-    }
-
-    // (F) Penalize density jumps where the spline meets the analytic tails.
-    let tails = TailParameters::from_prior(cfg, grid, &c_prior[(n - 1) * m..]);
-    let x0 = x_grid[0];
-    let kl_coef = tails.alpha * (tails.alpha - 1.0) / (x0 * x0);
-    let kr_coef = tails.lambda * tails.lambda;
-    for j in 0..n {
-        let th32 = prior.reference_total_variances[j].max(1e-8).powf(1.5);
-        let w_end = (60.0 * th32).sqrt();
-        // Left: f_0 - kl_coef * (c_0 - (1 - x0)) = 0
-        let rhs_l = w_end * kl_coef * (1.0 - x0);
-        let terms_l = [
-            (grid.density(j, 0), w_end),
-            (grid.call(j, 0), -w_end * kl_coef),
-        ];
-        p_coo.add_quad(&terms_l, 1.0);
-        q_vec[grid.density(j, 0)] += 2.0 * w_end * rhs_l;
-        q_vec[grid.call(j, 0)] += 2.0 * (-w_end * kl_coef) * rhs_l;
-        // Right: f_{m-1} - kr_coef * c_{m-1} = 0
-        let terms_r = [
-            (grid.density(j, m - 1), w_end),
-            (grid.call(j, m - 1), -w_end * kr_coef),
-        ];
-        p_coo.add_quad(&terms_r, 1.0);
-    }
-
-    let p_csc = p_coo.into_csc();
-
+    let (p, q) = Objective::build(grid, &sampled, &quotes, n_slacks, cfg, anchor, tails);
     let mut constraints = Constraints::new(grid, tails, n_slacks);
     if let Some(premiums) = premiums.filter(|_| spec.is_american() && !spec.is_futures() && n > 1) {
         constraints.american_calendars(grid, chain, carry, premiums);
     }
-    constraints.quote_spreads(grid, &quotes, first_slack);
+    constraints.quote_spreads(grid, &quotes);
 
     // Refine only the calendar inequalities. The objective and all earlier rows stay fixed.
     let mut c_nodes = vec![0.0_f64; n * m];
     let mut f_nodes = vec![0.0_f64; n * m];
     let mut refinements = 0;
     let final_status = loop {
-        let (solution, status) = constraints.solve(&p_csc, &q_vec, cfg.solver_tol)?;
+        let (solution, status) = constraints.solve(&p, &q, cfg.solver_tol)?;
         for j in 0..n {
             for i in 0..m {
                 c_nodes[j * m + i] = solution[grid.call(j, i)];
