@@ -15,20 +15,21 @@
 //! Joint fit of cubic call price splines with analytic tails.
 
 mod constraints;
+mod quotes;
 
 use std::alloc::Layout;
-use std::collections::HashMap;
 use std::sync::OnceLock;
 
 use constraints::Constraints;
 use exn::bail;
+use quotes::SplineQuote;
+use quotes::quote_slacks;
 
 use crate::black::implied_vol_from_normalized_call;
 use crate::black::normalized_call_from_w;
 use crate::black::normalized_vega_sigma;
 use crate::carry::CarryCurve;
 use crate::chain::ContractSpec;
-use crate::chain::OptionKind;
 use crate::chain::PreparedChain;
 use crate::engine::QuoteSelection;
 use crate::engine::ResolvedQuoteSelection;
@@ -913,45 +914,6 @@ impl TailParameters {
     }
 }
 
-/// Bid and ask are European-equivalent prices in normalized call units.
-struct SplineQuote {
-    expiry: usize,
-    basis: CallBasis,
-    bid: Option<f64>,
-    ask: Option<f64>,
-    scale: f64,
-    weight: f64,
-    midpoint: Option<f64>,
-}
-
-struct QuoteBound<'a> {
-    quote: &'a SplineQuote,
-    sign: f64,
-    price: f64,
-}
-
-/// One nonnegative slack per quoted side, ordered asks then bids in both P and A.
-fn quote_slacks(
-    first: usize,
-    quotes: &[SplineQuote],
-) -> impl Iterator<Item = (usize, QuoteBound<'_>)> {
-    let asks = quotes.iter().filter_map(|quote| {
-        Some(QuoteBound {
-            quote,
-            sign: 1.0,
-            price: quote.ask?,
-        })
-    });
-    let bids = quotes.iter().filter_map(|quote| {
-        Some(QuoteBound {
-            quote,
-            sign: -1.0,
-            price: quote.bid?,
-        })
-    });
-    (first..).zip(asks.chain(bids))
-}
-
 /// Fit all expiries jointly on a common grid of normalized strikes x = K/F.
 pub(crate) fn solve_spline_qp(
     market: &CalibrationQuotes<'_>,
@@ -964,47 +926,8 @@ pub(crate) fn solve_spline_qp(
     let carry = market.carry;
     let premiums = market.premiums;
     let spec = chain.spec;
-    let is_inverse = spec.is_inverse();
-    let is_otm_only = quote_selection == ResolvedQuoteSelection::OtmOnly;
     let n = carry.maturities().len();
-    let max_mono_viol_ticks = market.outliers.max_violation_ticks;
-    let otm_outlier_frac = market.outliers.fraction;
-
-    // Smooth C1 conflict-severity ramp in ticks (ZERO hard-threshold cliff!)
-    let mut par_conf = 0.0_f64;
-    if !is_otm_only && !carry.parity_conflict_ticks.is_empty() {
-        let mut finite_c: Vec<f64> = carry
-            .parity_conflict_ticks
-            .iter()
-            .copied()
-            .filter(|v| v.is_finite())
-            .collect();
-        finite_c.sort_by(|a, b| a.total_cmp(b));
-        if let Some(&maximum) = finite_c.last() {
-            par_conf = if finite_c.len() <= 8 {
-                maximum
-            } else {
-                percentile_sorted(&finite_c, 85.0)
-            };
-        }
-    }
-    let u_frac = ((otm_outlier_frac - 0.007) / (0.011 - 0.007)).clamp(0.0, 1.0);
-    let mono_conf_global = max_mono_viol_ticks * (u_frac * u_frac * (3.0 - 2.0 * u_frac));
-    let conf_raw = if cfg.auto_conflict_robust {
-        par_conf.max(mono_conf_global)
-    } else {
-        0.0
-    };
-    let u_c = ((conf_raw - 0.35) / (1.80 - 0.35)).clamp(0.0, 1.0);
-    let alpha_c = u_c * u_c * (3.0 - 2.0 * u_c);
-
-    let eff_quote_l2 =
-        ((1.0 - alpha_c) * cfg.quote_l2.max(1e-6).ln() + alpha_c * 2.0_f64.ln()).exp();
-    let eff_quote_l1 = (1.0 - alpha_c) * cfg.quote_l1 + alpha_c * 15.0;
-    let eff_quote_mid_l2 = (1.0 - alpha_c) * cfg.quote_mid_l2;
-    let eff_iv_smooth = (1.0 - alpha_c) * cfg.iv_smooth + alpha_c * 20.0;
-    let eff_density_smooth = (1.0 - alpha_c) * cfg.density_smooth + alpha_c * 60.0;
-    let eff_density_curv = (1.0 - alpha_c) * cfg.density_curv + alpha_c * 55.0;
+    let cfg = &quotes::effective_penalties(cfg, market, quote_selection);
 
     let x_grid = build_common_x_grid(chain, carry, prior, cfg.n_grid)?;
     let m = x_grid.len();
@@ -1052,109 +975,7 @@ pub(crate) fn solve_spline_qp(
         cp
     });
 
-    // Per-(expiry, K) raw C/P parity residual for conflict-aware noise inflation
-    let mut parity_conflict_norm: HashMap<(usize, u64), f64> = HashMap::new();
-    if !is_otm_only {
-        for &(j, call, put) in &chain.pairs {
-            let (cbid, cask) = chain.paired_bid_ask(call);
-            let (pbid, pask) = chain.paired_bid_ask(put);
-            let ec = premiums.map_or(0.0, |v| v[call]);
-            let ep = premiums.map_or(0.0, |v| v[put]);
-            let cb = (cbid - ec).max(0.0);
-            let ca = (cask - ec).max(0.0);
-            let pb = (pbid - ep).max(0.0);
-            let pa = (pask - ep).max(0.0);
-            let par_val = carry.a[j] - carry.d[j] * chain.rows[call].strike;
-            let lo_par = cb - pa;
-            let hi_par = ca - pb;
-            let err = (lo_par - par_val).max(par_val - hi_par).max(0.0);
-            if err > 0.0 {
-                parity_conflict_norm
-                    .insert((j, chain.rows[call].strike.to_bits()), err / carry.a[j]);
-            }
-        }
-    }
-
-    let mut quotes = Vec::with_capacity(chain.rows.len());
-    for (i, row) in chain.rows.iter().enumerate() {
-        let j = row.expiry;
-        let fj = carry.f[j];
-        let aj = carry.premium_scale(j);
-        let x = row.strike / fj;
-        if !grid.contains(x) {
-            continue;
-        }
-        if cfg.auto_conflict_robust && market.outliers.rows.contains(&i) {
-            continue;
-        }
-        if !quote_selection.includes(row.kind, x) {
-            continue;
-        }
-        if !is_otm_only && spec.is_american() {
-            if row.kind == OptionKind::Call && x < 0.97 {
-                continue;
-            }
-            if row.kind == OptionKind::Put && x > 1.03 {
-                continue;
-            }
-        }
-
-        let eep = premiums.map_or(0.0, |v| v[i]);
-        let bid_e = row.bid.map_or(0.0, |v| (v - eep).max(0.0));
-        let ask_e = row.ask.map_or(0.0, |v| (v - eep).max(bid_e));
-
-        let [b_call, a_call] = [bid_e, ask_e].map(|p| row.kind.normalized_call(p, aj, x));
-
-        let tick_norm = row.tick / aj;
-        let (scale, weight) = if let Some((bid, ask)) = row.bid_ask() {
-            let base_scale = (0.5 * (a_call - b_call).max(tick_norm)).max(tick_norm);
-            let par_err = parity_conflict_norm
-                .get(&(j, row.strike.to_bits()))
-                .copied()
-                .unwrap_or(0.0);
-            let sc = base_scale.hypot(cfg.parity_conflict_inflate * par_err);
-            let mut w = 1.0;
-            let is_itm = if !is_otm_only {
-                let itm = (row.kind == OptionKind::Call && x < 0.98)
-                    || (row.kind == OptionKind::Put && x > 1.02);
-                if itm {
-                    let lk = x.ln();
-                    w *= cfg.itm_taper + (1.0 - cfg.itm_taper) * (-2.5 * lk * lk).exp();
-                }
-                itm
-            } else {
-                false
-            };
-            // Only downweight genuinely wide/noisy low-priced quotes; keep tight 1-2 tick
-            // liquid spreads (e.g. 0DTE 1-tick/2-tick spreads) at full weight.
-            let spread_ticks = (ask - bid) / row.tick.max(1e-12);
-            if !is_inverse && !is_itm && bid <= row.tick + 1e-12 && ask >= 5.0 * row.tick {
-                w *= 0.20;
-            } else if !is_inverse && ask > 2.5 * bid + 10.0 * row.tick && spread_ticks > 20.0 {
-                w *= 0.35;
-            }
-            (sc, w)
-        } else {
-            (tick_norm.max(1e-5), 0.45)
-        };
-
-        let mid_ok = row.kind.is_otm(x)
-            && row.bid_ask().is_some_and(|(bid, ask)| {
-                (bid >= row.tick - 1e-12 && (ask - bid) <= 2.5 * row.tick)
-                    || (bid >= 2.0 * row.tick - 1e-12 && ask <= 4.0 * bid + 4.0 * row.tick)
-            });
-
-        quotes.push(SplineQuote {
-            expiry: j,
-            basis: grid.basis(x),
-            bid: row.bid.map(|_| b_call),
-            ask: row.ask.map(|_| a_call),
-            scale,
-            weight,
-            midpoint: mid_ok.then_some(0.5 * (b_call + a_call)),
-        });
-    }
-
+    let quotes = quotes::collect_quotes(market, grid, cfg, quote_selection);
     let first_slack = 2 * n * m;
     let n_slacks = quote_slacks(first_slack, &quotes).count();
     let n_var = first_slack + n_slacks;
@@ -1169,18 +990,18 @@ pub(crate) fn solve_spline_qp(
         p_coo.push(
             col,
             col,
-            eff_quote_l2 * quote.weight / (quote.scale * quote.scale),
+            cfg.quote_l2 * quote.weight / (quote.scale * quote.scale),
         );
-        q_vec[col] += eff_quote_l1 * quote.weight / quote.scale;
+        q_vec[col] += cfg.quote_l1 * quote.weight / quote.scale;
     }
 
     // (A2) Gentle spread-normalized OTM mid-quote centering
-    if eff_quote_mid_l2 > 0.0 {
+    if cfg.quote_mid_l2 > 0.0 {
         for quote in &quotes {
             let Some(midpoint) = quote.midpoint else {
                 continue;
             };
-            let scale = (0.5 * eff_quote_mid_l2 * quote.weight).sqrt() / quote.scale;
+            let scale = (0.5 * cfg.quote_mid_l2 * quote.weight).sqrt() / quote.scale;
             let terms = grid
                 .call_terms(quote.expiry, quote.basis)
                 .map(|(col, w)| (col, scale * w));
@@ -1211,12 +1032,12 @@ pub(crate) fn solve_spline_qp(
     }
 
     // (C) IV adjustment smoothness: H1 slope damping D1(u) + H2 curvature D2(u) in k
-    if eff_iv_smooth > 0.0 && m >= 3 {
+    if cfg.iv_smooth > 0.0 && m >= 3 {
         // Gentle H1 slope damping prevents linear extrapolation of u(k) into unquoted wings
         for j in 0..n {
             for i in 0..(m - 1) {
                 let d0 = dk[i];
-                let s1 = (0.12 * eff_iv_smooth * 1e-2 / d0).sqrt();
+                let s1 = (0.12 * cfg.iv_smooth * 1e-2 / d0).sqrt();
                 let a0 = -s1 / vega_eff[j * m + i];
                 let a1 = s1 / vega_eff[j * m + i + 1];
                 let rhs = -(a0 * c_prior[j * m + i] + a1 * c_prior[j * m + i + 1]);
@@ -1231,7 +1052,7 @@ pub(crate) fn solve_spline_qp(
                 let d0 = dk[i];
                 let d1 = dk[i + 1];
                 let dm = 0.5 * (d0 + d1);
-                let s_wt = (eff_iv_smooth * dm * 1e-2).sqrt();
+                let s_wt = (cfg.iv_smooth * dm * 1e-2).sqrt();
                 let c0 = (s_wt / (d0 * dm)) / vega_eff[j * m + i];
                 let c1 = (-s_wt * (1.0 / d0 + 1.0 / d1) / dm) / vega_eff[j * m + i + 1];
                 let c2 = (s_wt / (d1 * dm)) / vega_eff[j * m + i + 2];
@@ -1269,11 +1090,11 @@ pub(crate) fn solve_spline_qp(
     }
 
     // (E) Scale-invariant H1 density smoothness
-    if eff_density_smooth > 0.0 {
+    if cfg.density_smooth > 0.0 {
         for j in 0..n {
             let th32 = prior.reference_total_variances[j].max(1e-8).powf(1.5);
             for i in 0..(m - 1) {
-                let sf = (eff_density_smooth * th32 / h[i]).sqrt();
+                let sf = (cfg.density_smooth * th32 / h[i]).sqrt();
                 let df_pr = f_prior[j * m + i + 1] - f_prior[j * m + i];
                 let rhs = -sf * df_pr;
                 let terms = [(grid.density(j, i), -sf), (grid.density(j, i + 1), sf)];
@@ -1285,14 +1106,14 @@ pub(crate) fn solve_spline_qp(
     }
 
     // (E2) Scale-invariant H2 density curvature smoothness
-    if eff_density_curv > 0.0 && m >= 3 {
+    if cfg.density_curv > 0.0 && m >= 3 {
         for j in 0..n {
             let th52 = prior.reference_total_variances[j].max(1e-8).powf(2.5);
             for i in 0..(m - 2) {
                 let h0_d = h[i];
                 let h1_d = h[i + 1];
                 let hm_d = 0.5 * (h0_d + h1_d);
-                let s_d2 = (eff_density_curv * th52 * hm_d).sqrt();
+                let s_d2 = (cfg.density_curv * th52 * hm_d).sqrt();
                 let c0 = s_d2 / (h0_d * hm_d);
                 let c1 = -s_d2 * (1.0 / h0_d + 1.0 / h1_d) / hm_d;
                 let c2 = s_d2 / (h1_d * hm_d);

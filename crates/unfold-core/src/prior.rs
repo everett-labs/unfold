@@ -18,7 +18,6 @@ use exn::bail;
 
 use crate::black::implied_s_from_normalized_call;
 use crate::black::interp_clamped;
-use crate::chain::OptionKind;
 use crate::error::Result;
 use crate::error::UnfoldError;
 use crate::market::CalibrationQuotes;
@@ -244,10 +243,7 @@ pub(crate) fn fit_wing_prior(
         }
         let j = row.expiry;
         let x = row.strike / carry.f[j];
-        if row.kind == OptionKind::Call && x < 0.98 {
-            continue;
-        }
-        if row.kind == OptionKind::Put && x > 1.02 {
+        if row.kind.is_itm_beyond(x, 0.02) {
             continue;
         }
         let scale = carry.premium_scale(j);

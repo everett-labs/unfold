@@ -261,6 +261,14 @@ impl OptionKind {
         }
     }
 
+    /// ITM by more than a fraction of the forward, measured in x = K/F.
+    pub(crate) fn is_itm_beyond(self, x: f64, margin: f64) -> bool {
+        match self {
+            Self::Call => x < 1.0 - margin,
+            Self::Put => x > 1.0 + margin,
+        }
+    }
+
     /// Convert a European premium to c(x) with put-call parity c - p = 1 - x.
     pub(crate) fn normalized_call(self, premium: f64, scale: f64, x: f64) -> f64 {
         match self {
