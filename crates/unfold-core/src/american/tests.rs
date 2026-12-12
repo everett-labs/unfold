@@ -14,6 +14,7 @@
 
 //! Synthetic chains generated from the same tree used to estimate exercise premiums.
 
+use super::AmericanConfig;
 use super::american_eep_single;
 use crate::ContractSpec;
 use crate::ExerciseStyle::American;
@@ -22,6 +23,28 @@ use crate::OptionChain;
 use crate::OptionKind;
 use crate::Quote;
 use crate::unfold;
+
+#[test]
+fn american_work_limits_are_inclusive() -> crate::Result<()> {
+    let mut cfg = AmericanConfig {
+        max_iterations: 64,
+        min_tree_steps: 4096,
+        ..Default::default()
+    };
+    cfg.validate()?;
+    for passes in [0, 65, 1_000_000_000, usize::MAX] {
+        cfg.max_iterations = passes;
+        assert!(cfg.validate().is_err());
+    }
+    cfg.max_iterations = 1;
+    cfg.min_tree_steps = 2;
+    cfg.validate()?;
+    for steps in [1, 4097, 1_000_000_000, usize::MAX] {
+        cfg.min_tree_steps = steps;
+        assert!(cfg.validate().is_err());
+    }
+    Ok(())
+}
 
 #[test]
 fn test_american_deep_itm_put_no_calendar_ratchet() -> crate::Result<()> {

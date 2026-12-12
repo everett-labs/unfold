@@ -21,15 +21,11 @@
 //! - Optional ATM variance clock shared across strikes for a given expiry
 //! - C^inf smoothly blended control variate (zero discontinuity at immediate-exercise boundary)
 
-use std::alloc::Layout;
-
-use exn::bail;
-
 use crate::black::black_price;
 use crate::black::interp_clamped;
 use crate::black::norm_cdf;
 use crate::error::Result;
-use crate::error::UnfoldError;
+use crate::validation::count;
 use crate::validation::non_negative;
 
 /// Early exercise premium estimation for American contracts.
@@ -39,13 +35,14 @@ use crate::validation::non_negative;
 /// [`Pricer::with_min_tree_steps`](crate::Pricer::with_min_tree_steps).
 #[derive(Debug, Clone)]
 pub struct AmericanConfig {
-    /// Maximum additional fitting passes after the initial fit (default `3`, minimum `1`).
+    /// Maximum additional fitting passes after the initial fit (default `3`, range `1..=64`).
     pub max_iterations: usize,
     /// From the second additional pass, stop when the largest absolute premium
     /// change falls below this value in price units (default `0.001`).
     /// Zero disables early stopping.
     pub premium_tolerance: f64,
-    /// Minimum binomial tree size (default `75`, minimum `2`).
+    /// Minimum binomial tree size (default `75`, range `2..=4096`).
+    /// The number of nodes visited per price grows quadratically with the step count.
     /// Long-dated spot contracts may use more steps.
     pub min_tree_steps: usize,
 }
@@ -63,34 +60,14 @@ impl Default for AmericanConfig {
 impl AmericanConfig {
     /// Check the iteration limit, premium tolerance and tree size.
     pub fn validate(&self) -> Result<()> {
-        if self.max_iterations == 0 {
-            bail!(UnfoldError::invalid_input(
-                "american.max_iterations must be at least 1",
-            ));
-        }
-        if self.max_iterations == usize::MAX {
-            bail!(UnfoldError::invalid_input(format!(
-                "american.max_iterations must leave room for the initial fit, got {}",
-                self.max_iterations
-            )));
-        }
+        count("american.max_iterations", self.max_iterations, 1..=64)?;
         validate_tree_steps(self.min_tree_steps)?;
         non_negative("american.premium_tolerance", self.premium_tolerance)
     }
 }
 
 pub(crate) fn validate_tree_steps(steps: usize) -> Result<()> {
-    if steps < 2 {
-        bail!(UnfoldError::invalid_input(format!(
-            "american.min_tree_steps must be at least 2, got {steps}"
-        )));
-    }
-    if Layout::array::<f64>(steps.saturating_add(1)).is_err() {
-        bail!(UnfoldError::invalid_input(format!(
-            "american.min_tree_steps is too large for the time grid, got {steps}"
-        )));
-    }
-    Ok(())
+    count("american.min_tree_steps", steps, 2..=4096)
 }
 
 pub(crate) fn spot_tree_steps(min_steps: usize, maturity: f64) -> usize {

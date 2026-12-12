@@ -122,7 +122,7 @@ impl<'a> Pricer<'a> {
         })
     }
 
-    /// Override the minimum tree size for this pricer only. The minimum is two.
+    /// Override the minimum tree size for this pricer only. Accepts 2 to 4096 steps.
     /// Long-dated American spot options may use more steps. European prices are unaffected.
     pub fn with_min_tree_steps(mut self, steps: usize) -> Result<Self> {
         validate_tree_steps(steps)?;

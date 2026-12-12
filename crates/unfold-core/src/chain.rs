@@ -20,12 +20,17 @@ use std::collections::HashSet;
 use serde::Deserialize;
 use serde::Deserializer;
 use serde::Serialize;
+use serde::Serializer;
+use serde::ser::Error;
 
 use crate::error::Result;
 use crate::error::UnfoldError;
 
 /// Maximum number of distinct expiries accepted in a single option chain.
 const MAX_EXPIRIES: usize = 256;
+
+/// Shared by chain validation and comparisons with a fitted surface, in years.
+const MATURITY_TOLERANCE: f64 = 1e-12;
 
 /// When the holder may exercise an option.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -250,6 +255,21 @@ pub enum OptionKind {
     Put,
 }
 
+// JSON encoders can turn non-finite floats into null, which means "missing"
+// for an optional price. Keep each field's original f64 or Option<f64> encoding.
+fn serialize_finite<T, S>(value: &T, serializer: S) -> std::result::Result<S::Ok, S::Error>
+where
+    T: Copy + Into<Option<f64>> + Serialize,
+    S: Serializer,
+{
+    if let Some(x) = (*value).into().filter(|x| !x.is_finite()) {
+        return Err(S::Error::custom(format_args!(
+            "cannot serialize non-finite option chain value {x}"
+        )));
+    }
+    value.serialize(serializer)
+}
+
 /// Bid and ask premiums for one call or put at a single strike.
 ///
 /// Supply at least one price. All prices must be finite and positive, with
@@ -258,15 +278,21 @@ pub enum OptionKind {
 #[serde(deny_unknown_fields)]
 pub struct Quote {
     /// Positive, finite strike in the same units as the forward.
+    #[serde(serialize_with = "serialize_finite")]
     pub strike: f64,
     /// Call or put at this strike.
     pub kind: OptionKind,
     /// Bid premium, or `None` for an ask-only quote.
+    #[serde(serialize_with = "serialize_finite")]
     pub bid: Option<f64>,
     /// Ask premium, or `None` for a bid-only quote.
+    #[serde(serialize_with = "serialize_finite")]
     pub ask: Option<f64>,
     /// Positive, finite premium increment overriding [`OptionChain::tick`].
-    #[serde(skip_serializing_if = "Option::is_none")]
+    #[serde(
+        skip_serializing_if = "Option::is_none",
+        serialize_with = "serialize_finite"
+    )]
     pub tick: Option<f64>,
     /// Optional display identifier. Repeated labels are fine.
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -316,6 +342,7 @@ impl Quote {
 #[serde(deny_unknown_fields)]
 pub struct ExpiryQuotes {
     /// Positive, finite time to expiry in years, e.g. `0.25` for three months.
+    #[serde(serialize_with = "serialize_finite")]
     pub maturity: f64,
     /// Optional key for [`Surface::expiry_by_label`](crate::Surface::expiry_by_label).
     /// Must be nonblank and unique within the chain.
@@ -323,7 +350,10 @@ pub struct ExpiryQuotes {
     pub label: Option<String>,
     /// Positive, finite forward in strike units. Used directly for inverse
     /// contracts and as a weighted input for futures. Leave unset for linear spot.
-    #[serde(skip_serializing_if = "Option::is_none")]
+    #[serde(
+        skip_serializing_if = "Option::is_none",
+        serialize_with = "serialize_finite"
+    )]
     pub public_forward: Option<f64>,
     /// At least one quote, with at most one call and one put per strike.
     pub quotes: Vec<Quote>,
@@ -345,16 +375,22 @@ impl ExpiryQuotes {
 ///
 /// Supply expiries in any order. Validation reports indices in input order.
 /// The fitted [`Surface`](crate::Surface) orders expiries by increasing maturity.
+/// Serialization rejects non-finite numbers so they cannot become missing
+/// values in JSON. Use [`Self::validate`] to check the full snapshot.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct OptionChain {
     /// Contract conventions shared by every quote.
     pub spec: ContractSpec,
     /// Positive, finite premium increment used when [`Quote::tick`] is absent.
+    #[serde(serialize_with = "serialize_finite")]
     pub tick: f64,
     /// Optional positive, finite spot in strike units. Guides carry estimation
     /// and serves as a fallback when no forward can be inferred.
-    #[serde(skip_serializing_if = "Option::is_none")]
+    #[serde(
+        skip_serializing_if = "Option::is_none",
+        serialize_with = "serialize_finite"
+    )]
     pub spot_ref: Option<f64>,
     /// Instrument name for diagnostics.
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -467,13 +503,39 @@ impl OptionChain {
         for pair in sorted.windows(2) {
             let (i, a) = pair[0];
             let (j, b) = pair[1];
-            if b.maturity - a.maturity <= 1e-12 {
+            if b.maturity - a.maturity <= MATURITY_TOLERANCE {
                 exn::bail!(UnfoldError::invalid_input(format!(
                     "expiries[{i}] and expiries[{j}] have indistinguishable maturities"
                 )));
             }
         }
         Ok(sorted.into_iter().map(|(_, e)| e).collect())
+    }
+
+    /// Pair input indices with indices into sorted fitted maturities. Both
+    /// lists are individually distinct, but their tolerance bands can overlap.
+    pub(crate) fn match_expiries(&self, times: &[f64]) -> Result<Vec<(usize, usize)>> {
+        let mut matches = Vec::with_capacity(self.expiries.len());
+        let mut used = vec![false; times.len()];
+        for (i, expiry) in self.expiries.iter().enumerate() {
+            let t = expiry.maturity;
+            let j = times.partition_point(|&s| t - s > MATURITY_TOLERANCE);
+            if j == times.len() || times[j] - t > MATURITY_TOLERANCE {
+                continue;
+            }
+            if times
+                .get(j + 1)
+                .is_some_and(|&s| s - t <= MATURITY_TOLERANCE)
+                || used[j]
+            {
+                exn::bail!(UnfoldError::invalid_input(format!(
+                    "expiries[{i}]: ambiguous maturity match at {t} years"
+                )));
+            }
+            used[j] = true;
+            matches.push((i, j));
+        }
+        Ok(matches)
     }
 
     pub(crate) fn prepare(&self) -> Result<PreparedChain<'_>> {
@@ -550,5 +612,83 @@ pub(crate) struct Row {
 impl Row {
     pub fn bid_ask(&self) -> Option<(f64, f64)> {
         Some((self.bid?, self.ask?))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn maturity_matching_requires_one_to_one_correspondence() -> Result<()> {
+        let chain = |times: &[f64]| {
+            let expiries = times
+                .iter()
+                .map(|&t| ExpiryQuotes::new(t, vec![Quote::call(100.0, 1.0, 1.1)]))
+                .collect();
+            OptionChain::new(ContractSpec::default(), 0.01, expiries)
+        };
+        let t = 0.25;
+        let close = [t - 0.75e-12, t + 0.75e-12];
+        chain(&close).validate()?;
+        assert!(chain(&[t]).match_expiries(&close).is_err());
+        assert!(chain(&close).match_expiries(&[t]).is_err());
+        let input = chain(&[0.5, t + 2e-12, 0.1]);
+        assert_eq!(input.match_expiries(&[0.1, t, 0.5])?, [(0, 2), (2, 0)]);
+        Ok(())
+    }
+
+    #[test]
+    fn serialization_rejects_non_finite_chain_fields() {
+        fn reject(value: &impl Serialize) {
+            let error = serde_json::to_string(value).expect_err("non-finite number");
+            assert!(error.to_string().contains("non-finite"), "{error}");
+            assert!(serde_json::to_value(value).is_err());
+        }
+
+        for x in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+            reject(&Quote::call(x, 1.0, 1.1));
+            reject(&Quote::call(100.0, x, 1.1));
+            reject(&Quote::put(100.0, 1.0, x));
+            let mut quote = Quote::call(100.0, 1.0, 1.1);
+            quote.tick = Some(x);
+            reject(&quote);
+
+            let mut expiry = ExpiryQuotes::new(0.25, vec![Quote::put(100.0, 1.0, 1.1)]);
+            reject(&ExpiryQuotes::new(x, expiry.quotes.clone()));
+            expiry.public_forward = Some(x);
+            reject(&expiry);
+
+            let mut chain = OptionChain::new(ContractSpec::default(), 0.01, vec![expiry]);
+            reject(&chain);
+            chain.expiries[0].public_forward = None;
+            chain.spot_ref = Some(x);
+            reject(&chain);
+            chain.spot_ref = None;
+            chain.tick = x;
+            reject(&chain);
+        }
+    }
+
+    #[test]
+    fn json_preserves_explicit_null_and_omitted_optional_fields() -> serde_json::Result<()> {
+        let chain = OptionChain::new(
+            ContractSpec::default(),
+            0.01,
+            vec![ExpiryQuotes::new(
+                0.25,
+                vec![Quote::ask_only(100.0, OptionKind::Call, 1.1)],
+            )],
+        );
+        let json = serde_json::to_value(&chain)?;
+        let expiry = &json["expiries"][0];
+        let quote = &expiry["quotes"][0];
+        assert_eq!(quote.get("bid"), Some(&serde_json::Value::Null));
+        assert!(quote.get("tick").is_none());
+        assert!(expiry.get("public_forward").is_none());
+        assert!(json.get("spot_ref").is_none());
+        let restored: OptionChain = serde_json::from_value(json)?;
+        assert_eq!(restored.expiries, chain.expiries);
+        Ok(())
     }
 }

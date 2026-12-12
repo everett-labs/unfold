@@ -30,8 +30,7 @@ pub type Result<T> = exn::Result<T, UnfoldError>;
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 #[non_exhaustive]
 pub enum ErrorKind {
-    /// Option chain lacks enough valid two-sided quotes or anchors to identify carry, prior, or
-    /// surface parameters.
+    /// Too few quotes or anchors for a fit, or no qualifying bid/ask spreads to score.
     InsufficientQuotes,
     /// Invalid chain, contract specification, configuration or query argument.
     InvalidInput,

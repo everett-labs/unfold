@@ -154,14 +154,16 @@ pub struct AmericanCalendarWorst {
 /// moment each have a fixed absolute tolerance of `1e-4`.
 ///
 /// For American spot options, `american_tol` sets a minimum tolerance in premium
-/// units. The chain supplies the tick size and listed strikes at matching
-/// maturities. Without a chain, the fixed-strike check has no verdict.
+/// units. The chain supplies the tick size and listed strikes. Maturities must use
+/// the surface's valuation time and match within `1e-12` years. Without shared
+/// strikes at adjacent fitted maturities, the fixed-strike check has no verdict.
 ///
 /// # Errors
 ///
 /// Rejects invalid chains, contract conventions that differ from the surface,
-/// negative or non-finite tolerances and failed price queries. A completed
-/// check that finds a violation returns a report with [`AuditReport::passed`] set to `false`.
+/// ambiguous maturity matches, negative or non-finite tolerances and failed price queries. A
+/// completed check that finds a violation returns a report with [`AuditReport::passed`] set to
+/// `false`.
 pub fn audit_surface(
     surface: &Surface,
     chain: Option<&OptionChain>,
@@ -357,13 +359,8 @@ fn audit_american_calendar(
 
     if let Some(ch) = chain {
         let mut strikes_by_exp: Vec<BTreeSet<u64>> = vec![BTreeSet::new(); n];
-        for e in &ch.expiries {
-            if let Ok(j) = surface
-                .times()
-                .binary_search_by(|t| t.total_cmp(&e.maturity))
-            {
-                strikes_by_exp[j].extend(e.quotes.iter().map(|q| q.strike.to_bits()));
-            }
+        for (i, j) in ch.match_expiries(surface.times())? {
+            strikes_by_exp[j].extend(ch.expiries[i].quotes.iter().map(|q| q.strike.to_bits()));
         }
         let adjacent = surface.expiries().zip(surface.expiries().skip(1));
         for (j, (earlier, later)) in adjacent.enumerate() {

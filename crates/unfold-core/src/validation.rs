@@ -14,10 +14,22 @@
 
 //! Scalar checks shared by the fitting stages.
 
+use std::ops::RangeInclusive;
+
 use exn::bail;
 
 use crate::error::Result;
 use crate::error::UnfoldError;
+
+#[track_caller]
+pub(crate) fn count(field: &str, value: usize, range: RangeInclusive<usize>) -> Result<()> {
+    if !range.contains(&value) {
+        bail!(UnfoldError::invalid_input(format!(
+            "{field} must be in {range:?}, got {value}"
+        )));
+    }
+    Ok(())
+}
 
 #[track_caller]
 pub(crate) fn positive(field: &str, value: f64) -> Result<()> {
