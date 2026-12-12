@@ -27,6 +27,7 @@ use std::path::PathBuf;
 
 use serde::Deserialize;
 use unfold_core::ContractSpec;
+use unfold_core::ExerciseStyle;
 use unfold_core::ExpiryQuotes;
 use unfold_core::OptionChain;
 use unfold_core::OptionKind;
@@ -127,7 +128,7 @@ fn test_conflict_ramp_smoothness() {
             });
         }
         let mut chain = OptionChain::new(
-            ContractSpec::eu_index(),
+            ContractSpec::linear_spot(ExerciseStyle::European),
             tick,
             vec![ExpiryQuotes::new(t, rows)],
         );

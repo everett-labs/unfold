@@ -273,7 +273,7 @@ fn test_explicit_bid_ask_prices_and_json_round_trip() {
     let mut q = Quote::call(100.0, 1.0, 1.0);
     q.tick = Some(0.005);
     let c = OptionChain::new(
-        ContractSpec::eu_index(),
+        ContractSpec::linear_spot(European),
         0.01,
         vec![ExpiryQuotes::new(
             0.5,
@@ -457,7 +457,7 @@ fn test_american_deep_itm_put_no_calendar_ratchet() {
         expiry.label = Some(exp.into());
         groups.push(expiry);
     }
-    let mut chain = OptionChain::new(ContractSpec::us_equity(), tick, groups);
+    let mut chain = OptionChain::new(ContractSpec::linear_spot(American), tick, groups);
     chain.spot_ref = Some(s0);
 
     let out = unfold(&chain, None).expect("american LEAP fit");
@@ -548,7 +548,7 @@ fn test_american_long_itm_put_immune_to_short_wing_skew() {
         expiry.label = Some(exp.into());
         groups.push(expiry);
     }
-    let mut chain = OptionChain::new(ContractSpec::us_equity(), tick, groups);
+    let mut chain = OptionChain::new(ContractSpec::linear_spot(American), tick, groups);
     chain.spot_ref = Some(s0);
 
     let out = unfold(&chain, None).expect("american skew fit");
@@ -637,7 +637,7 @@ fn test_missing_labels_keep_outliers_local_to_the_quote() {
 #[test]
 fn test_one_sided_quotes_do_not_create_parity_pairs() {
     let chain = OptionChain::new(
-        ContractSpec::eu_index(),
+        ContractSpec::linear_spot(European),
         0.01,
         vec![ExpiryQuotes::new(
             0.25,
@@ -791,41 +791,30 @@ fn test_contract_spec_all_combinations() {
 }
 
 #[test]
-fn test_contract_spec_presets() {
-    let custom = |exercise, underlying, settlement, premium| {
-        ContractSpec::try_new(exercise, underlying, settlement, premium).unwrap()
-    };
-    let eu_spot = custom(European, Spot, Linear, Upfront);
-    let eu_futures = custom(European, Futures, Linear, Upfront);
+fn test_contract_spec_constructors() {
+    for exercise in [European, American] {
+        assert_eq!(
+            ContractSpec::linear_spot(exercise),
+            ContractSpec::try_new(exercise, Spot, Linear, Upfront).unwrap()
+        );
+        for premium in [Upfront, FuturesStyle] {
+            assert_eq!(
+                ContractSpec::linear_futures(exercise, premium),
+                ContractSpec::try_new(exercise, Futures, Linear, premium).unwrap()
+            );
+        }
+    }
     assert_eq!(
-        ContractSpec::us_equity(),
-        custom(American, Spot, Linear, Upfront)
+        ContractSpec::inverse_spot(),
+        ContractSpec::try_new(European, Spot, Inverse, Upfront).unwrap()
     );
-    assert_eq!(ContractSpec::eu_index(), eu_spot);
-    assert_eq!(ContractSpec::cn_etf(), eu_spot);
-    assert_eq!(ContractSpec::cn_index(), eu_futures);
-    assert_eq!(ContractSpec::vol_index(), eu_futures);
-    assert_eq!(
-        ContractSpec::crypto_inverse(),
-        custom(European, Spot, Inverse, Upfront)
-    );
-    assert_eq!(ContractSpec::crypto_linear(), eu_futures);
-    assert_eq!(
-        ContractSpec::futures_american(),
-        custom(American, Futures, Linear, Upfront)
-    );
-    assert_eq!(ContractSpec::futures_european(), eu_futures);
-    assert_eq!(
-        ContractSpec::futures_style_margin(),
-        custom(European, Futures, Linear, FuturesStyle)
-    );
-    assert_eq!(ContractSpec::default(), ContractSpec::eu_index());
+    assert_eq!(ContractSpec::default(), ContractSpec::linear_spot(European));
 }
 
 #[test]
 fn test_contract_spec_checked_when_reading_a_chain() {
     let mut chain = serde_json::to_value(OptionChain::new(
-        ContractSpec::crypto_inverse(),
+        ContractSpec::inverse_spot(),
         0.01,
         vec![ExpiryQuotes::new(0.25, vec![Quote::call(100.0, 0.1, 0.2)])],
     ))
@@ -840,7 +829,7 @@ fn test_contract_spec_checked_when_reading_a_chain() {
 
 #[test]
 fn test_contract_spec_rejects_obsolete_quote_policy() {
-    let mut spec = serde_json::to_value(ContractSpec::eu_index()).unwrap();
+    let mut spec = serde_json::to_value(ContractSpec::linear_spot(European)).unwrap();
     assert!(spec.get("quote_side").is_none());
     spec["quote_side"] = "otm".into();
     assert!(serde_json::from_value::<ContractSpec>(spec).is_err());

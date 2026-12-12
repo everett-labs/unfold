@@ -52,14 +52,15 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 Each strike can have one call and one put per expiry. Use `Quote::bid_only` or `Quote::ask_only` for a missing bid or ask. The following excerpt illustrates one expiry. Fitting requires enough paired quotes to infer carry and volatility.
 
 ```rust
-use unfold_core::{ContractSpec, ExpiryQuotes, OptionChain, OptionKind, Quote};
+use unfold_core::{ContractSpec, ExerciseStyle, ExpiryQuotes, OptionChain, OptionKind, Quote};
 
 let expiry = ExpiryQuotes::new(0.25, vec![
     Quote::call(100.0, 4.10, 4.20),
     Quote::put(100.0, 3.70, 3.80),
     Quote::ask_only(120.0, OptionKind::Call, 0.05),
 ]);
-let chain = OptionChain::new(ContractSpec::eu_index(), 0.01, vec![expiry]);
+let spec = ContractSpec::linear_spot(ExerciseStyle::European);
+let chain = OptionChain::new(spec, 0.01, vec![expiry]);
 chain.validate()?;
 ```
 
@@ -73,19 +74,21 @@ Expiries can arrive in any order. Outputs follow increasing maturity. Expiry lab
 
 ## Supported contracts
 
-Choose a preset or call `ContractSpec::try_new(exercise, underlying, settlement, premium_style)` for a custom combination. The constructor and JSON deserializer enforce the same rules. Futures-style margining requires a futures underlying. Inverse settlement requires European exercise on spot. An omitted JSON `premium_style` defaults to `"upfront"`.
+Choose a constructor by settlement and underlying. Each returns a `ContractSpec` directly. The examples use `ExerciseStyle::{American, European}` and `PremiumStyle::{Upfront, FuturesStyle}`.
+
+| Example | `ContractSpec` constructor |
+| --- | --- |
+| US equity options | `ContractSpec::linear_spot(American)` |
+| European-style spot index options and Chinese ETF options | `ContractSpec::linear_spot(European)` |
+| European futures options, Chinese index options, VIX options and linear crypto options | `ContractSpec::linear_futures(European, Upfront)` |
+| American futures options with upfront premiums | `ContractSpec::linear_futures(American, Upfront)` |
+| European futures options with daily margining | `ContractSpec::linear_futures(European, FuturesStyle)` |
+| American futures options with daily margining | `ContractSpec::linear_futures(American, FuturesStyle)` |
+| Inverse crypto options with European exercise | `ContractSpec::inverse_spot()` |
+
+When all four conventions come from input data, use `ContractSpec::try_new(exercise, underlying, settlement, premium_style)`. It checks the same combinations as JSON deserialization. An omitted JSON `premium_style` defaults to `"upfront"`.
 
 Use `exercise()`, `underlying()`, `settlement()` and `premium_style()` to read the conventions. To change them, assign a new specification to `chain.spec`.
-
-| Market | `ContractSpec` presets | Convention |
-| --- | --- | --- |
-| US equity | `us_equity()` | American, spot, linear |
-| Spot index and ETF | `eu_index()`, `cn_etf()` | European, spot, linear |
-| European futures options | `futures_european()`, `cn_index()`, `vol_index()` | European, futures, linear |
-| American futures options | `futures_american()` | American, futures, linear |
-| Linear crypto | `crypto_linear()` | European, futures, linear |
-| Inverse crypto | `crypto_inverse()` | European, spot, inverse, out-of-the-money quotes |
-| Futures-style margining | `futures_style_margin()` | European, futures, linear, daily mark-to-market |
 
 ## How it works
 

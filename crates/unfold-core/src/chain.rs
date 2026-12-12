@@ -67,13 +67,14 @@ pub enum PremiumStyle {
 
 /// A supported combination of exercise, underlying, settlement and premium conventions.
 ///
-/// Use a preset or [`Self::try_new`]. Deserialization checks the same rules.
-/// To change conventions, replace the whole specification.
+/// Choose [`Self::linear_spot`], [`Self::linear_futures`] or [`Self::inverse_spot`].
+/// Use [`Self::try_new`] when all four conventions come from input data.
+/// Deserialization checks the same rules.
 ///
 /// ```compile_fail,E0616
 /// use unfold_core::{ContractSpec, ExerciseStyle};
 ///
-/// let mut spec = ContractSpec::crypto_inverse();
+/// let mut spec = ContractSpec::inverse_spot();
 /// spec.exercise = ExerciseStyle::American;
 /// ```
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
@@ -113,11 +114,41 @@ impl<'de> Deserialize<'de> for ContractSpec {
 
 impl Default for ContractSpec {
     fn default() -> Self {
-        Self::eu_index()
+        Self::linear_spot(ExerciseStyle::European)
     }
 }
 
 impl ContractSpec {
+    /// Linear settlement on spot with the premium paid upfront.
+    pub const fn linear_spot(exercise: ExerciseStyle) -> Self {
+        Self {
+            exercise,
+            underlying: UnderlyingKind::Spot,
+            settlement: SettlementKind::Linear,
+            premium_style: PremiumStyle::Upfront,
+        }
+    }
+
+    /// Linear settlement on futures with upfront or daily-margined premiums.
+    pub const fn linear_futures(exercise: ExerciseStyle, premium_style: PremiumStyle) -> Self {
+        Self {
+            exercise,
+            underlying: UnderlyingKind::Futures,
+            settlement: SettlementKind::Linear,
+            premium_style,
+        }
+    }
+
+    /// Inverse settlement on spot with European exercise and the premium paid upfront.
+    pub const fn inverse_spot() -> Self {
+        Self {
+            exercise: ExerciseStyle::European,
+            underlying: UnderlyingKind::Spot,
+            settlement: SettlementKind::Inverse,
+            premium_style: PremiumStyle::Upfront,
+        }
+    }
+
     /// Build a custom specification. Futures-style margining requires a futures
     /// underlying. Inverse settlement requires European exercise on spot.
     ///
@@ -139,27 +170,26 @@ impl ContractSpec {
         settlement: SettlementKind,
         premium_style: PremiumStyle,
     ) -> Result<Self> {
-        if premium_style == PremiumStyle::FuturesStyle && underlying != UnderlyingKind::Futures {
-            exn::bail!(UnfoldError::invalid_input(
-                "futures-style margining requires futures"
-            ));
-        }
-        if settlement == SettlementKind::Inverse && underlying != UnderlyingKind::Spot {
-            exn::bail!(UnfoldError::invalid_input(
-                "inverse settlement requires a spot underlying"
-            ));
-        }
-        if settlement == SettlementKind::Inverse && exercise == ExerciseStyle::American {
-            exn::bail!(UnfoldError::invalid_input(
-                "inverse settlement with American exercise is not supported",
-            ));
-        }
-        Ok(Self {
-            exercise,
-            underlying,
-            settlement,
-            premium_style,
-        })
+        use ExerciseStyle::American;
+        use ExerciseStyle::European;
+        use PremiumStyle::FuturesStyle;
+        use PremiumStyle::Upfront;
+        use SettlementKind::Inverse;
+        use SettlementKind::Linear;
+        use UnderlyingKind::Futures;
+        use UnderlyingKind::Spot;
+
+        let reason = match (exercise, underlying, settlement, premium_style) {
+            (_, Spot, Linear, Upfront) => return Ok(Self::linear_spot(exercise)),
+            (_, Futures, Linear, _) => return Ok(Self::linear_futures(exercise, premium_style)),
+            (European, Spot, Inverse, Upfront) => return Ok(Self::inverse_spot()),
+            (_, Spot, _, FuturesStyle) => "futures-style margining requires futures",
+            (_, Futures, Inverse, _) => "inverse settlement requires a spot underlying",
+            (American, Spot, Inverse, Upfront) => {
+                "inverse settlement with American exercise is not supported"
+            }
+        };
+        exn::bail!(UnfoldError::invalid_input(reason))
     }
 
     pub fn exercise(self) -> ExerciseStyle {
@@ -196,76 +226,6 @@ impl ContractSpec {
     #[inline]
     pub fn is_futures_style_margin(self) -> bool {
         self.premium_style == PremiumStyle::FuturesStyle
-    }
-
-    pub fn us_equity() -> Self {
-        Self {
-            exercise: ExerciseStyle::American,
-            underlying: UnderlyingKind::Spot,
-            settlement: SettlementKind::Linear,
-            premium_style: PremiumStyle::Upfront,
-        }
-    }
-
-    pub fn eu_index() -> Self {
-        Self {
-            exercise: ExerciseStyle::European,
-            underlying: UnderlyingKind::Spot,
-            settlement: SettlementKind::Linear,
-            premium_style: PremiumStyle::Upfront,
-        }
-    }
-
-    pub fn cn_etf() -> Self {
-        Self::eu_index()
-    }
-
-    pub fn cn_index() -> Self {
-        Self::futures_european()
-    }
-
-    pub fn vol_index() -> Self {
-        Self::futures_european()
-    }
-
-    pub fn crypto_inverse() -> Self {
-        Self {
-            exercise: ExerciseStyle::European,
-            underlying: UnderlyingKind::Spot,
-            settlement: SettlementKind::Inverse,
-            premium_style: PremiumStyle::Upfront,
-        }
-    }
-
-    pub fn crypto_linear() -> Self {
-        Self::futures_european()
-    }
-
-    pub fn futures_american() -> Self {
-        Self {
-            exercise: ExerciseStyle::American,
-            underlying: UnderlyingKind::Futures,
-            settlement: SettlementKind::Linear,
-            premium_style: PremiumStyle::Upfront,
-        }
-    }
-
-    pub fn futures_european() -> Self {
-        Self {
-            exercise: ExerciseStyle::European,
-            underlying: UnderlyingKind::Futures,
-            settlement: SettlementKind::Linear,
-            premium_style: PremiumStyle::Upfront,
-        }
-    }
-
-    pub fn futures_style_margin() -> Self {
-        Self {
-            exercise: ExerciseStyle::European,
-            underlying: UnderlyingKind::Futures,
-            settlement: SettlementKind::Linear,
-            premium_style: PremiumStyle::FuturesStyle,
-        }
     }
 }
 
