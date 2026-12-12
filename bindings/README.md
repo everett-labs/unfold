@@ -26,14 +26,14 @@ staged npm package drops `private`. CI never publishes.
 
 1. Set the release versions in `python/Cargo.toml` and `wasm/package.json` and update
    their lockfiles. Run **Actions → CI → Run workflow** on that revision.
-2. After **Required** passes, extract the `bindings` artifact into an empty directory.
-   Verify the versions, five wheels, one sdist and one npm archive.
-3. Check the archives before uploading them from that directory.
-
-| Registry | Check | Publish |
-| --- | --- | --- |
-| PyPI | `python -m twine check --strict python/*` | `python -m twine upload python/*` |
-| npm | `npm publish ./npm/*.tgz --access public --dry-run` | `npm publish ./npm/*.tgz --access public` |
+2. After **Required** passes, review the `bindings` artifact and merge the tested revision.
+3. For PyPI, run [Publish](../.github/workflows/publish.yml) on `main` with the numeric
+   artifact ID at the end of the `bindings` download link.
+   Compare the five wheel checksums and the sdist checksum with the reviewed files.
+   Repeat with the same ID and **Upload unfold-py to PyPI** checked to publish via
+   the `pypi` environment using OIDC.
+4. For npm, extract `bindings` into an empty directory and run
+   `npm publish ./npm/*.tgz --access public --dry-run`. Remove `--dry-run` to publish.
 
 To stage the sources locally with Python 3.11+, run
 `python3 bindings/prepare_release.py target/release-src` from the repository root.
