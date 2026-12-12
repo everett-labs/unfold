@@ -22,6 +22,8 @@ use serde::Serialize;
 use crate::chain::OptionChain;
 use crate::chain::OptionKind;
 use crate::error::Result;
+use crate::expiry::Expiry;
+use crate::expiry::Pricer;
 use crate::spline_qp::Surface;
 use crate::spline_qp::find_subinterval_calendar_violations;
 use crate::validation::non_negative;
@@ -243,43 +245,39 @@ fn audit_shape(surface: &Surface, min_density: f64, tolerance: f64) -> ShapeAudi
 }
 
 fn audit_distribution(surface: &Surface) -> DistributionAudit {
-    let n = surface.n_expiries();
-    let m = surface.n_grid();
-    let x_grid = surface.x_grid();
-    let h = surface.h();
-    let c_nodes = surface.c_nodes();
-    let f_nodes = surface.f_nodes();
-    let min_density = f_nodes.iter().copied().fold(f64::INFINITY, f64::min);
-
-    // Integrate the linear density and both analytic tails over (0, infinity).
-    let x0 = x_grid[0];
-    let x_end = x_grid[m - 1];
+    let grid = surface.x_grid();
+    let last = grid.len() - 1;
+    let min_density = surface
+        .f_nodes()
+        .iter()
+        .copied()
+        .fold(f64::INFINITY, f64::min);
     let mut max_mass_error = 0.0_f64;
     let mut max_mean_error = 0.0_f64;
-    for j in 0..n {
-        let row = j * m;
-        let mut mass_int = 0.0;
-        let mut mean_int = 0.0;
-        for i in 0..(m - 1) {
-            let f0 = f_nodes[row + i];
-            let f1 = f_nodes[row + i + 1];
-            let hi = h[i];
-            let xm = x_grid[i];
-            let xp = x_grid[i + 1];
-            mass_int += 0.5 * hi * (f0 + f1);
-            mean_int += (hi / 6.0) * ((2.0 * xm + xp) * f0 + (xm + 2.0 * xp) * f1);
+    for j in 0..surface.n_expiries() {
+        // Audit raw moments before the CDF normalizes away small mass errors.
+        let mut interior_mass = 0.0;
+        let mut interior_mean = 0.0;
+        for (i, knots) in grid.windows(2).enumerate() {
+            let segment = surface.segment(j, i);
+            interior_mass += segment.mass();
+            interior_mean += segment.first_moment(knots[0], knots[1]);
         }
+
+        // On the right, P(X > x) = −c′(x) and E[X 1{X > x}] = c(x) − x c′(x).
+        // The left tail follows by complement since X = S_T/F has unit mean.
+        let calls = surface.calls_at(j);
         let left_slope = surface.left_slopes()[j];
         let right_slope = surface.right_slopes()[j];
-        let mass_left = (1.0 + left_slope).max(0.0);
-        let mean_left = (1.0 - c_nodes[row] + x0 * left_slope).max(0.0);
-        let mass_right = (-right_slope).max(0.0);
-        let mean_right = (c_nodes[row + m - 1] - x_end * right_slope).max(0.0);
+        let left_mass = (1.0 + left_slope).max(0.0);
+        let left_mean = (1.0 - calls[0] + grid[0] * left_slope).max(0.0);
+        let right_mass = (-right_slope).max(0.0);
+        let right_mean = (calls[last] - grid[last] * right_slope).max(0.0);
 
-        let tot_mass = mass_left + mass_int + mass_right;
-        let tot_mean = mean_left + mean_int + mean_right;
-        max_mass_error = max_mass_error.max((tot_mass - 1.0).abs());
-        max_mean_error = max_mean_error.max((tot_mean - 1.0).abs());
+        let mass = left_mass + interior_mass + right_mass;
+        let mean = left_mean + interior_mean + right_mean;
+        max_mass_error = max_mass_error.max((mass - 1.0).abs());
+        max_mean_error = max_mean_error.max((mean - 1.0).abs());
     }
 
     let tolerance = 1e-4;
@@ -292,46 +290,34 @@ fn audit_distribution(surface: &Surface) -> DistributionAudit {
     }
 }
 
+/// Compare normalized calls at fixed x = K/F. A positive near − far gap
+/// is a calendar inversion. Inside each interval it can peak only at a
+/// stationary point or at one of the two knots.
 fn audit_calendar(surface: &Surface, tolerance: f64) -> CalendarAudit {
     let n = surface.n_expiries();
-    let m = surface.n_grid();
-    let x_grid = surface.x_grid();
-    let c_nodes = surface.c_nodes();
-    let f_nodes = surface.f_nodes();
-
-    // Evaluate knots, analytic subinterval extrema and samples in both tails.
+    let grid = surface.x_grid();
     let mut max_violation = 0.0_f64;
-    for j in 0..(n - 1) {
-        for i in 0..m {
-            let d = c_nodes[(j + 1) * m + i] - c_nodes[j * m + i];
-            if -d > max_violation {
-                max_violation = -d;
-            }
+    for j in 0..n - 1 {
+        for (&near, &far) in surface.calls_at(j).iter().zip(surface.calls_at(j + 1)) {
+            max_violation = max_violation.max(near - far);
         }
     }
-    let cuts = find_subinterval_calendar_violations(x_grid, c_nodes, f_nodes, n, 0.0);
-    for (j, x_star) in cuts {
-        let val = surface.normalized_call_at_expiry(j + 1, x_star)
-            - surface.normalized_call_at_expiry(j, x_star);
-        if -val > max_violation {
-            max_violation = -val;
-        }
+
+    let inversion = |j: usize, x| {
+        surface.normalized_call_at_expiry(j, x) - surface.normalized_call_at_expiry(j + 1, x)
+    };
+    let extrema =
+        find_subinterval_calendar_violations(grid, surface.c_nodes(), surface.f_nodes(), n, 0.0);
+    for (j, x) in extrema {
+        max_violation = max_violation.max(inversion(j, x));
     }
-    let mut tail_x = Vec::with_capacity(15);
-    for k in 0..10 {
-        let u = 0.05 + 0.90 * (k as f64) / 9.0;
-        tail_x.push(u * x_grid[0]);
-    }
-    for &mult in &[1.05, 1.25, 1.5, 2.0, 3.0] {
-        tail_x.push(x_grid[m - 1] * mult);
-    }
-    for j in 0..(n - 1) {
-        for &xt in &tail_x {
-            let d = surface.normalized_call_at_expiry(j + 1, xt)
-                - surface.normalized_call_at_expiry(j, xt);
-            if -d > max_violation {
-                max_violation = -d;
-            }
+
+    // The tails are non-polynomial. Sample ten points on the left and five on the right.
+    let left = (0..10).map(|k| (0.05 + 0.90 * k as f64 / 9.0) * grid[0]);
+    let right = [1.05, 1.25, 1.5, 2.0, 3.0].map(|multiple| grid[grid.len() - 1] * multiple);
+    for j in 0..n - 1 {
+        for x in left.clone().chain(right) {
+            max_violation = max_violation.max(inversion(j, x));
         }
     }
     CalendarAudit {
@@ -342,89 +328,119 @@ fn audit_calendar(surface: &Surface, tolerance: f64) -> CalendarAudit {
     }
 }
 
+/// Each resolution has its own lazy tree. Reprice the candidates that could
+/// set the maximum on adjacent even and odd grids to reduce lattice oscillation.
+struct CalendarPricers<'a> {
+    coarse: Pricer<'a>,
+    even: Pricer<'a>,
+    odd: Pricer<'a>,
+}
+
+impl<'a> CalendarPricers<'a> {
+    fn new(expiry: Expiry<'a>) -> Result<Self> {
+        Ok(Self {
+            coarse: expiry.pricer().with_min_tree_steps(75)?,
+            even: expiry.pricer().with_min_tree_steps(200)?,
+            odd: expiry.pricer().with_min_tree_steps(201)?,
+        })
+    }
+
+    fn refined(&self, kind: OptionKind, strike: f64) -> Result<f64> {
+        Ok(self
+            .even
+            .price(kind, strike)?
+            .midpoint(self.odd.price(kind, strike)?))
+    }
+}
+
+/// Compare American prices at fixed listed strikes, in contract units.
 fn audit_american_calendar(
     surface: &Surface,
     chain: Option<&OptionChain>,
     american_tol: f64,
 ) -> Result<AmericanCalendarAudit> {
-    let n = surface.n_expiries();
-    let mut checked_pairs = 0;
-    let mut comparisons = 0;
-    let mut max_inversion = 0.0_f64;
-    let mut worst = None;
-    let s0_ref = surface.carry().s0;
-    let tick_tol = chain.map_or(0.0, |ch| (0.75 * ch.tick).min(1e-4 * s0_ref));
-    let tolerance = american_tol.max(2e-5 * s0_ref).max(tick_tol);
+    let spot = surface.carry().s0;
+    let tick_tol = chain.map_or(0.0, |input| (0.75 * input.tick).min(1e-4 * spot));
+    let mut report = AmericanCalendarAudit {
+        passed: None,
+        tolerance: american_tol.max(2e-5 * spot).max(tick_tol),
+        max_violation: None,
+        checked_pairs: 0,
+        total_pairs: surface.n_expiries() - 1,
+        comparisons: 0,
+        worst: None,
+    };
+    let Some(chain) = chain else {
+        return Ok(report);
+    };
 
-    if let Some(ch) = chain {
-        let mut strikes_by_exp: Vec<BTreeSet<u64>> = vec![BTreeSet::new(); n];
-        for e in &ch.expiries {
-            if let Some(j) = surface
-                .maturities()
-                .iter()
-                .position(|&t| e.matches_maturity(t))
-            {
-                strikes_by_exp[j].extend(e.quotes.iter().map(|q| q.strike.to_bits()));
-            }
+    // Match maturity, never the optional display label. Positive finite
+    // strikes have the same ordering as their unsigned bit patterns.
+    let mut listed = vec![BTreeSet::new(); surface.n_expiries()];
+    for expiry in &chain.expiries {
+        if let Some(j) = surface
+            .maturities()
+            .iter()
+            .position(|&t| expiry.matches_maturity(t))
+        {
+            listed[j].extend(expiry.quotes.iter().map(|q| q.strike.to_bits()));
         }
-        let adjacent = surface.expiries().zip(surface.expiries().skip(1));
-        for (j, (earlier, later)) in adjacent.enumerate() {
-            let common: Vec<f64> = strikes_by_exp[j]
-                .intersection(&strikes_by_exp[j + 1])
-                .map(|&b| f64::from_bits(b))
-                .collect();
-            if common.is_empty() {
-                continue;
-            }
-            checked_pairs += 1;
-            // Keep the audit independent of the fit's tree discretization.
-            let lo = earlier.pricer();
-            let hi = later.pricer();
-            for kind in [OptionKind::Call, OptionKind::Put] {
-                for &k in &common {
-                    comparisons += 1;
-                    let mut lo_v = lo.price_with_steps(kind, k, 75)?;
-                    let mut hi_v = hi.price_with_steps(kind, k, 75)?;
-                    let mut inv = lo_v - hi_v;
-                    // Re-check any candidate inversion above the noise floor that could set the
-                    // reported maximum using even/odd averaged 200/201-step trees, eliminating
-                    // O(1/N) binomial sawtooth discretization artifacts.
-                    if inv > max_inversion.max(0.1 * tolerance) {
-                        lo_v = lo
-                            .price_with_steps(kind, k, 200)?
-                            .midpoint(lo.price_with_steps(kind, k, 201)?);
-                        hi_v = hi
-                            .price_with_steps(kind, k, 200)?
-                            .midpoint(hi.price_with_steps(kind, k, 201)?);
-                        inv = lo_v - hi_v;
-                    }
-                    if inv > max_inversion {
-                        max_inversion = inv;
-                        worst = Some(AmericanCalendarWorst {
-                            expiry_lo_index: j,
-                            expiry_hi_index: j + 1,
-                            expiry_lo: earlier.label().map(str::to_owned),
-                            expiry_hi: later.label().map(str::to_owned),
-                            strike: k,
-                            kind,
-                            price_lo: lo_v,
-                            price_hi: hi_v,
-                            inversion: inv,
-                        });
-                    }
+    }
+    let adjacent = surface.expiries().zip(surface.expiries().skip(1));
+    for (j, (earlier, later)) in adjacent.enumerate() {
+        let common: Vec<_> = listed[j]
+            .intersection(&listed[j + 1])
+            .map(|&bits| f64::from_bits(bits))
+            .collect();
+        if !common.is_empty() {
+            report.check_pair(j, earlier, later, &common)?;
+        }
+    }
+    report.passed = report
+        .max_violation
+        .map(|violation| violation <= report.tolerance);
+    Ok(report)
+}
+
+impl AmericanCalendarAudit {
+    fn check_pair(
+        &mut self,
+        j: usize,
+        earlier: Expiry<'_>,
+        later: Expiry<'_>,
+        strikes: &[f64],
+    ) -> Result<()> {
+        let near = CalendarPricers::new(earlier)?;
+        let far = CalendarPricers::new(later)?;
+        self.checked_pairs += 1;
+        let maximum = self.max_violation.get_or_insert(0.0);
+        for kind in [OptionKind::Call, OptionKind::Put] {
+            for &strike in strikes {
+                self.comparisons += 1;
+                let mut price_lo = near.coarse.price(kind, strike)?;
+                let mut price_hi = far.coarse.price(kind, strike)?;
+                if price_lo - price_hi > maximum.max(0.1 * self.tolerance) {
+                    price_lo = near.refined(kind, strike)?;
+                    price_hi = far.refined(kind, strike)?;
+                }
+
+                let inversion = price_lo - price_hi;
+                if inversion > *maximum {
+                    *maximum = inversion;
+                    self.worst = Some(AmericanCalendarWorst {
+                        expiry_lo_index: j,
+                        expiry_hi_index: j + 1,
+                        expiry_lo: earlier.label().map(str::to_owned),
+                        expiry_hi: later.label().map(str::to_owned),
+                        strike,
+                        kind,
+                        price_lo,
+                        price_hi,
+                        inversion,
+                    });
                 }
             }
         }
+        Ok(())
     }
-
-    let max_violation = (comparisons > 0).then_some(max_inversion);
-    Ok(AmericanCalendarAudit {
-        passed: max_violation.map(|v| v <= tolerance),
-        tolerance,
-        max_violation,
-        checked_pairs,
-        total_pairs: n - 1,
-        comparisons,
-        worst,
-    })
 }

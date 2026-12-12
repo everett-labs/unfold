@@ -252,6 +252,40 @@ pub enum OptionKind {
     Put,
 }
 
+impl OptionKind {
+    #[inline]
+    pub(crate) fn intrinsic(self, underlying: f64, strike: f64) -> f64 {
+        match self {
+            Self::Call => (underlying - strike).max(0.0),
+            Self::Put => (strike - underlying).max(0.0),
+        }
+    }
+
+    // At the forward, use the call. Keep the same tolerance for fitting and scoring.
+    pub(crate) fn is_otm(self, x: f64) -> bool {
+        match self {
+            Self::Call => x >= 1.0 - 1e-12,
+            Self::Put => x < 1.0 - 1e-12,
+        }
+    }
+
+    /// ITM by more than a fraction of the forward, measured in x = K/F.
+    pub(crate) fn is_itm_beyond(self, x: f64, margin: f64) -> bool {
+        match self {
+            Self::Call => x < 1.0 - margin,
+            Self::Put => x > 1.0 + margin,
+        }
+    }
+
+    /// Convert a European premium to c(x) with put-call parity c - p = 1 - x.
+    pub(crate) fn normalized_call(self, premium: f64, scale: f64, x: f64) -> f64 {
+        match self {
+            Self::Call => premium / scale,
+            Self::Put => premium / scale + (1.0 - x),
+        }
+    }
+}
+
 // serde_json would encode NaN and infinity as null, indistinguishable from a missing quote.
 fn serialize_finite<T, S>(value: &T, serializer: S) -> std::result::Result<S::Ok, S::Error>
 where
@@ -364,6 +398,53 @@ impl ExpiryQuotes {
         }
     }
 
+    fn validate_terms(&self, j: usize, spec: ContractSpec) -> Result<()> {
+        if !positive(self.maturity) || self.public_forward.is_some_and(|v| !positive(v)) {
+            exn::bail!(UnfoldError::invalid_input(format!(
+                "expiries[{j}]: maturity and any supplied forward must be finite and positive"
+            )));
+        }
+        if self.public_forward.is_some() && !(spec.is_futures() || spec.is_inverse()) {
+            exn::bail!(UnfoldError::invalid_input(format!(
+                "expiries[{j}]: public_forward requires futures or inverse settlement"
+            )));
+        }
+        Ok(())
+    }
+
+    fn validate_quotes(&self, j: usize) -> Result<()> {
+        if self.quotes.is_empty() {
+            exn::bail!(UnfoldError::invalid_input(format!(
+                "expiries[{j}]: no quotes"
+            )));
+        }
+        let mut contracts = HashSet::with_capacity(self.quotes.len());
+        for (i, quote) in self.quotes.iter().enumerate() {
+            let invalid = |reason: &str| {
+                UnfoldError::invalid_input(format!(
+                    "expiries[{j}].quotes[{i}] ({:?}, strike {}): {reason}",
+                    quote.kind, quote.strike
+                ))
+            };
+            if !positive(quote.strike) || quote.tick.is_some_and(|v| !positive(v)) {
+                exn::bail!(invalid("strike and tick must be finite and positive"));
+            }
+            if quote.bid.is_none() && quote.ask.is_none() {
+                exn::bail!(invalid("missing both bid and ask"));
+            }
+            if quote.bid.is_some_and(|v| !positive(v)) || quote.ask.is_some_and(|v| !positive(v)) {
+                exn::bail!(invalid("supplied bid and ask must be finite and positive"));
+            }
+            if matches!((quote.bid, quote.ask), (Some(bid), Some(ask)) if bid > ask) {
+                exn::bail!(invalid("bid exceeds ask"));
+            }
+            if !contracts.insert((quote.strike.to_bits(), quote.kind)) {
+                exn::bail!(invalid("duplicate contract"));
+            }
+        }
+        Ok(())
+    }
+
     // Use the same tolerance for duplicate detection and scoring a separate snapshot.
     pub(crate) fn matches_maturity(&self, years: f64) -> bool {
         (self.maturity - years).abs() <= 1e-12
@@ -445,21 +526,12 @@ impl OptionChain {
             ));
         }
 
+        // Validate in input order. Carry the original indices through sorting
+        // so even duplicate maturities point back to the caller's snapshot.
         let mut labels = HashSet::new();
         let mut sorted = Vec::with_capacity(self.expiries.len());
         for (j, expiry) in self.expiries.iter().enumerate() {
-            if !positive(expiry.maturity) || expiry.public_forward.is_some_and(|v| !positive(v)) {
-                exn::bail!(UnfoldError::invalid_input(format!(
-                    "expiries[{j}]: maturity and any supplied forward must be finite and positive"
-                )));
-            }
-            if expiry.public_forward.is_some()
-                && !(self.spec.is_futures() || self.spec.is_inverse())
-            {
-                exn::bail!(UnfoldError::invalid_input(format!(
-                    "expiries[{j}]: public_forward requires futures or inverse settlement"
-                )));
-            }
+            expiry.validate_terms(j, self.spec)?;
             if let Some(label) = &expiry.label {
                 if label.trim().is_empty() || !labels.insert(label) {
                     exn::bail!(UnfoldError::invalid_input(format!(
@@ -467,38 +539,10 @@ impl OptionChain {
                     )));
                 }
             }
-            if expiry.quotes.is_empty() {
-                exn::bail!(UnfoldError::invalid_input(format!(
-                    "expiries[{j}]: no quotes"
-                )));
-            }
-            let mut contracts = HashSet::with_capacity(expiry.quotes.len());
-            for (i, q) in expiry.quotes.iter().enumerate() {
-                let invalid = |reason: &str| {
-                    UnfoldError::invalid_input(format!(
-                        "expiries[{j}].quotes[{i}] ({:?}, strike {}): {reason}",
-                        q.kind, q.strike
-                    ))
-                };
-                if !positive(q.strike) || q.tick.is_some_and(|v| !positive(v)) {
-                    exn::bail!(invalid("strike and tick must be finite and positive"));
-                }
-                if q.bid.is_none() && q.ask.is_none() {
-                    exn::bail!(invalid("missing both bid and ask"));
-                }
-                if q.bid.is_some_and(|v| !positive(v)) || q.ask.is_some_and(|v| !positive(v)) {
-                    exn::bail!(invalid("supplied bid and ask must be finite and positive"));
-                }
-                if matches!((q.bid, q.ask), (Some(b), Some(a)) if b > a) {
-                    exn::bail!(invalid("bid exceeds ask"));
-                }
-                if !contracts.insert((q.strike.to_bits(), q.kind)) {
-                    exn::bail!(invalid("duplicate contract"));
-                }
-            }
+            expiry.validate_quotes(j)?;
             sorted.push((j, expiry));
         }
-        sorted.sort_by(|a, b| a.1.maturity.total_cmp(&b.1.maturity));
+        sorted.sort_by(|(_, a), (_, b)| a.maturity.total_cmp(&b.maturity));
         for pair in sorted.windows(2) {
             let (i, a) = pair[0];
             let (j, b) = pair[1];
@@ -514,32 +558,37 @@ impl OptionChain {
     pub(crate) fn prepare(&self) -> Result<PreparedChain<'_>> {
         let expiries = self.validated_expiries()?;
         let mut rows = Vec::with_capacity(expiries.iter().map(|e| e.quotes.len()).sum());
-        let mut pairs = Vec::new();
-        for (j, e) in expiries.iter().enumerate() {
+        let mut pairs = Vec::with_capacity(expiries.len());
+        for (j, expiry) in expiries.iter().enumerate() {
             // Positive finite strikes sort in the same order as their unsigned bits.
             let mut by_strike = BTreeMap::new();
-            for q in &e.quotes {
-                if q.has_bid_and_ask() {
-                    let pair = by_strike.entry(q.strike.to_bits()).or_insert((None, None));
-                    match q.kind {
-                        OptionKind::Call => pair.0 = Some(rows.len()),
-                        OptionKind::Put => pair.1 = Some(rows.len()),
+            for quote in &expiry.quotes {
+                if quote.has_bid_and_ask() {
+                    let (call, put) = by_strike
+                        .entry(quote.strike.to_bits())
+                        .or_insert((None, None));
+                    match quote.kind {
+                        OptionKind::Call => *call = Some(rows.len()),
+                        OptionKind::Put => *put = Some(rows.len()),
                     }
                 }
                 rows.push(Row {
                     expiry: j,
-                    k: q.strike,
-                    is_call: q.kind == OptionKind::Call,
-                    bid: q.bid,
-                    ask: q.ask,
-                    tick: q.tick.unwrap_or(self.tick),
+                    strike: quote.strike,
+                    kind: quote.kind,
+                    bid: quote.bid,
+                    ask: quote.ask,
+                    tick: quote.tick.unwrap_or(self.tick),
                 });
             }
-            pairs.extend(
-                by_strike
-                    .into_values()
-                    .filter_map(|(c, p)| Some((j, c?, p?))),
-            );
+            let complete = by_strike.into_iter().filter_map(|(strike, (call, put))| {
+                Some(StrikePair {
+                    strike: f64::from_bits(strike),
+                    call: call?,
+                    put: put?,
+                })
+            });
+            pairs.push(complete.collect());
         }
         Ok(PreparedChain {
             expiries,
@@ -556,34 +605,89 @@ impl OptionChain {
 pub(crate) struct PreparedChain<'a> {
     pub expiries: Vec<&'a ExpiryQuotes>,
     pub rows: Vec<Row>,
-    /// (expiry, call row, put row) for each paired two-sided strike.
-    pub pairs: Vec<(usize, usize, usize)>,
+    /// Two-sided call/put pairs in strike order within each expiry.
+    pub pairs: Vec<Vec<StrikePair>>,
     pub spec: ContractSpec,
     pub tick: f64,
     pub spot_ref: Option<f64>,
 }
 
 impl PreparedChain<'_> {
-    /// Bid and ask for a row selected from `pairs`.
-    pub(crate) fn paired_bid_ask(&self, row: usize) -> (f64, f64) {
-        // SAFETY: prepare only inserts rows with both bid and ask into the strike pairs.
+    /// Contiguous row ranges in maturity order, before any stage filters quotes.
+    pub(crate) fn expiry_rows(&self) -> impl Iterator<Item = std::ops::Range<usize>> + '_ {
+        self.expiries.iter().scan(0, |start, expiry| {
+            let end = *start + expiry.quotes.len();
+            let rows = *start..end;
+            *start = end;
+            Some(rows)
+        })
+    }
+
+    /// Only rows with a two-sided quote can appear in a StrikePair.
+    pub(crate) fn spread(&self, row: usize) -> Spread {
         self.rows[row]
-            .bid_ask()
+            .spread()
             .expect("paired quote has both prices")
+    }
+
+    pub(crate) fn european_spread(&self, row: usize, premiums: Option<&[f64]>) -> Spread {
+        let premium = premiums.map_or(0.0, |values| values[row]);
+        self.spread(row).without_premium(premium)
+    }
+}
+
+/// Indices into the unfiltered row and exercise-premium arrays.
+#[derive(Clone, Copy)]
+pub(crate) struct StrikePair {
+    pub strike: f64,
+    pub call: usize,
+    pub put: usize,
+}
+
+#[derive(Clone, Copy)]
+pub(crate) struct Spread {
+    pub bid: f64,
+    pub ask: f64,
+}
+
+impl Spread {
+    pub fn without_premium(self, premium: f64) -> Self {
+        let bid = (self.bid - premium).max(0.0);
+        let ask = (self.ask - premium).max(bid);
+        Self { bid, ask }
+    }
+
+    pub fn width(self) -> f64 {
+        self.ask - self.bid
+    }
+
+    /// All feasible differences between a price in each spread.
+    pub fn minus(self, other: Self) -> Self {
+        Self {
+            bid: self.bid - other.ask,
+            ask: self.ask - other.bid,
+        }
+    }
+
+    pub fn midpoint(self) -> f64 {
+        0.5 * (self.bid + self.ask)
     }
 }
 
 pub(crate) struct Row {
     pub expiry: usize,
-    pub k: f64,
-    pub is_call: bool,
+    pub strike: f64,
+    pub kind: OptionKind,
     pub bid: Option<f64>,
     pub ask: Option<f64>,
     pub tick: f64,
 }
 
 impl Row {
-    pub fn bid_ask(&self) -> Option<(f64, f64)> {
-        Some((self.bid?, self.ask?))
+    pub fn spread(&self) -> Option<Spread> {
+        Some(Spread {
+            bid: self.bid?,
+            ask: self.ask?,
+        })
     }
 }

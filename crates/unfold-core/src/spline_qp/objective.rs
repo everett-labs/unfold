@@ -1,0 +1,390 @@
+// Copyright 2026 Everett Labs Developers
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+//! Least-squares terms for the joint call and density fit.
+//!
+//! Write x = K/F, k = ln x and f = d²c/dx². We smooth the IV adjustment
+//! u ≈ (c - c_prior) / vega in k, but smooth f - f_prior in x. Interchanging
+//! these grids would give the wrong widths in the wings.
+
+use clarabel::algebra::CscMatrix;
+
+use super::SplineConfig;
+use super::SplineGrid;
+use super::SplineQuote;
+use super::Surface;
+use super::TailParameters;
+use super::quote_slacks;
+use crate::black::normalized_call_from_w;
+use crate::black::normalized_vega_sigma;
+use crate::prior::WingPrior;
+use crate::sparse::CooBuilder;
+
+#[derive(Clone, Copy)]
+struct Node {
+    call: f64,
+    density: f64,
+    vega: f64,
+}
+
+struct PriorSlice {
+    maturity: f64,
+    variance: f64,
+    nodes: Vec<Node>,
+}
+
+pub(super) struct SampledPrior {
+    slices: Vec<PriorSlice>,
+    dk: Vec<f64>,
+}
+
+impl SampledPrior {
+    pub(super) fn new(
+        grid: SplineGrid<'_>,
+        times: &[f64],
+        prior: &WingPrior,
+        vega_floor_ratio: f64,
+    ) -> Self {
+        let k: Vec<_> = grid.x.iter().map(|x| x.ln()).collect();
+        let dk = k.windows(2).map(|pair| pair[1] - pair[0]).collect();
+        let mut slices = Vec::with_capacity(times.len());
+        for (j, &maturity) in times.iter().enumerate() {
+            let variance = prior.reference_total_variances[j];
+            let atm_vega = normalized_vega_sigma(1.0, variance, maturity).max(1e-6);
+            let floor = vega_floor_ratio * atm_vega;
+            let mut nodes = Vec::with_capacity(k.len());
+            for (&x, &log_x) in grid.x.iter().zip(&k) {
+                let w = prior.total_variance(j, log_x);
+                nodes.push(Node {
+                    call: normalized_call_from_w(x, w),
+                    vega: normalized_vega_sigma(x, w, maturity).max(floor),
+                    density: 0.0,
+                });
+            }
+
+            // Estimate c'' by differencing adjacent secant slopes. At each
+            // endpoint extend the nearest interior density.
+            let last = nodes.len() - 1;
+            let mut slope = (nodes[1].call - nodes[0].call) / grid.h[0];
+            for i in 1..last {
+                let next = (nodes[i + 1].call - nodes[i].call) / grid.h[i];
+                let width = 0.5 * (grid.h[i - 1] + grid.h[i]);
+                nodes[i].density = ((next - slope) / width).max(0.0);
+                slope = next;
+            }
+            nodes[0].density = nodes[1].density;
+            nodes[last].density = nodes[last - 1].density;
+            slices.push(PriorSlice {
+                maturity,
+                variance,
+                nodes,
+            });
+        }
+        Self { slices, dk }
+    }
+
+    /// Match the longest-maturity prior's endpoint slopes to p(x) ∝ x^α and c(x) ∝ exp(-λx).
+    pub(super) fn tails(&self, grid: SplineGrid<'_>, cfg: &SplineConfig) -> TailParameters {
+        let nodes = &self.slices[grid.n_expiries - 1].nodes;
+        let x0 = grid.x[0];
+        let last = nodes.len() - 1;
+        let alpha = cfg.left_tail_alpha.unwrap_or_else(|| {
+            let put = (nodes[0].call - (1.0 - x0)).max(1e-12);
+            let call_slope = (nodes[1].call - nodes[0].call) / grid.h[0];
+            let put_slope = (1.0 + call_slope).max(1e-12);
+            (x0 * put_slope / put).clamp(2.0, 35.0)
+        });
+        let lambda = cfg.right_tail_lambda.unwrap_or_else(|| {
+            let call = nodes[last].call.max(1e-12);
+            let slope = (nodes[last].call - nodes[last - 1].call) / grid.h[last - 1];
+            (-slope / call).clamp(2.0, 35.0)
+        });
+        TailParameters { alpha, lambda }
+    }
+}
+
+/// Coefficients of the second difference on a nonuniform grid, including the
+/// square root of the penalty weight.
+fn curvature(left: f64, right: f64, scale: f64) -> [f64; 3] {
+    let width = 0.5 * (left + right);
+    [
+        scale / (left * width),
+        -scale * (1.0 / left + 1.0 / right) / width,
+        scale / (right * width),
+    ]
+}
+
+/// Clarabel minimizes ½ zᵀPz + qᵀz. Only store the upper triangle of P.
+pub(super) struct Objective<'a> {
+    grid: SplineGrid<'a>,
+    p: CooBuilder,
+    q: Vec<f64>,
+}
+
+impl<'a> Objective<'a> {
+    pub(super) fn build(
+        grid: SplineGrid<'a>,
+        prior: &SampledPrior,
+        quotes: &[SplineQuote],
+        n_slacks: usize,
+        cfg: &SplineConfig,
+        anchor: Option<&Surface>,
+        tails: TailParameters,
+    ) -> (CscMatrix<f64>, Vec<f64>) {
+        let n_vars = grid.first_slack() + n_slacks;
+        let capacity = 20 * grid.n_expiries * grid.x.len() + 12 * quotes.len();
+        let mut loss = Self {
+            grid,
+            p: CooBuilder::with_capacity(n_vars, n_vars, capacity),
+            q: vec![0.0; n_vars],
+        };
+        loss.quote_errors(quotes, cfg);
+        loss.call_targets(prior, anchor, cfg);
+        loss.iv_by_strike(prior, cfg.iv_smooth);
+        loss.iv_by_expiry(prior, cfg.tenor_smooth);
+        loss.density_smoothness(prior, cfg);
+        loss.density_targets(prior);
+        loss.tail_joins(prior, tails);
+        (loss.p.into_csc(), loss.q)
+    }
+
+    /// (Σ aᵢ zᵢ - target)², omitting the constant term.
+    fn residual(&mut self, terms: &[(usize, f64)], target: f64) {
+        self.p.add_quad(terms, 1.0);
+        for &(col, a) in terms {
+            self.q[col] += -2.0 * a * target;
+        }
+    }
+
+    fn weighted_target(&mut self, col: usize, weight: f64, target: f64) {
+        self.p.push(col, col, 2.0 * weight);
+        self.q[col] += -2.0 * weight * target;
+    }
+
+    fn quote_errors(&mut self, quotes: &[SplineQuote], cfg: &SplineConfig) {
+        for (col, bound) in quote_slacks(self.grid.first_slack(), quotes) {
+            let quote = bound.quote;
+            self.p.push(
+                col,
+                col,
+                cfg.quote_l2 * quote.weight / (quote.scale * quote.scale),
+            );
+            self.q[col] += cfg.quote_l1 * quote.weight / quote.scale;
+        }
+        if cfg.quote_mid_l2 == 0.0 {
+            return;
+        }
+        for quote in quotes {
+            let Some(midpoint) = quote.midpoint else {
+                continue;
+            };
+            let scale = (0.5 * cfg.quote_mid_l2 * quote.weight).sqrt() / quote.scale;
+            let terms = self
+                .grid
+                .call_terms(quote.expiry, quote.basis)
+                .map(|(col, w)| (col, scale * w));
+            self.p.add_quad(&terms, 1.0);
+            let linear = -2.0 * scale * midpoint;
+            for (col, coefficient) in terms {
+                self.q[col] += coefficient * linear;
+            }
+        }
+    }
+
+    fn call_targets(&mut self, prior: &SampledPrior, anchor: Option<&Surface>, cfg: &SplineConfig) {
+        let grid = self.grid;
+        let grid_weight = 1.0 / grid.x.len() as f64;
+        for (j, slice) in prior.slices.iter().enumerate() {
+            for (i, node) in slice.nodes.iter().enumerate() {
+                let col = grid.call(j, i);
+                let inv_vega = 1.0 / node.vega;
+                let weight = |w: f64| w * grid_weight * inv_vega * inv_vega;
+                self.weighted_target(col, weight(cfg.prior_weight), node.call);
+                if let Some(previous) = anchor {
+                    let call = previous.normalized_call_clamped(grid.x[i], slice.maturity);
+                    self.weighted_target(col, weight(cfg.anchor_weight), call);
+                }
+            }
+        }
+    }
+
+    fn iv_by_strike(&mut self, prior: &SampledPrior, weight: f64) {
+        if weight == 0.0 {
+            return;
+        }
+        let grid = self.grid;
+        // The first difference also penalizes a linear drift into unquoted wings.
+        for (j, slice) in prior.slices.iter().enumerate() {
+            for (i, &dk) in prior.dk.iter().enumerate() {
+                let scale = (0.12 * weight * 1e-2 / dk).sqrt();
+                let left = slice.nodes[i];
+                let right = slice.nodes[i + 1];
+                let a = -scale / left.vega;
+                let b = scale / right.vega;
+                self.residual(
+                    &[(grid.call(j, i), a), (grid.call(j, i + 1), b)],
+                    a * left.call + b * right.call,
+                );
+            }
+        }
+        for (j, slice) in prior.slices.iter().enumerate() {
+            for (i, gaps) in prior.dk.windows(2).enumerate() {
+                let width = 0.5 * (gaps[0] + gaps[1]);
+                let scale = (weight * width * 1e-2).sqrt();
+                let [a, b, c] = curvature(gaps[0], gaps[1], scale);
+                let nodes = &slice.nodes[i..];
+                let a = a / nodes[0].vega;
+                let b = b / nodes[1].vega;
+                let c = c / nodes[2].vega;
+                let target = a * nodes[0].call + b * nodes[1].call + c * nodes[2].call;
+                self.residual(
+                    &[
+                        (grid.call(j, i), a),
+                        (grid.call(j, i + 1), b),
+                        (grid.call(j, i + 2), c),
+                    ],
+                    target,
+                );
+            }
+        }
+    }
+
+    fn iv_by_expiry(&mut self, prior: &SampledPrior, weight: f64) {
+        if weight == 0.0 {
+            return;
+        }
+        let grid = self.grid;
+        let grid_weight = 1.0 / grid.x.len() as f64;
+        for (j, pair) in prior.slices.windows(2).enumerate() {
+            let dlog_t = (pair[1].maturity / pair[0].maturity).ln().abs().max(0.15);
+            let scale = (weight * grid_weight / dlog_t).sqrt();
+            for (i, (near, far)) in pair[0].nodes.iter().zip(&pair[1].nodes).enumerate() {
+                let a = -scale / near.vega;
+                let b = scale / far.vega;
+                self.residual(
+                    &[(grid.call(j, i), a), (grid.call(j + 1, i), b)],
+                    a * near.call + b * far.call,
+                );
+            }
+        }
+    }
+
+    // θ = reference total variance. The powers of θ compensate for the
+    // change in density scale as the distribution widens with maturity.
+    fn density_smoothness(&mut self, prior: &SampledPrior, cfg: &SplineConfig) {
+        let grid = self.grid;
+        if cfg.density_smooth > 0.0 {
+            for (j, slice) in prior.slices.iter().enumerate() {
+                let theta_3_2 = slice.variance.max(1e-8).powf(1.5);
+                for (i, &dx) in grid.h.iter().enumerate() {
+                    let scale = (cfg.density_smooth * theta_3_2 / dx).sqrt();
+                    let change = slice.nodes[i + 1].density - slice.nodes[i].density;
+                    self.residual(
+                        &[
+                            (grid.density(j, i), -scale),
+                            (grid.density(j, i + 1), scale),
+                        ],
+                        scale * change,
+                    );
+                }
+            }
+        }
+        if cfg.density_curv > 0.0 {
+            for (j, slice) in prior.slices.iter().enumerate() {
+                let theta_5_2 = slice.variance.max(1e-8).powf(2.5);
+                for (i, gaps) in grid.h.windows(2).enumerate() {
+                    let width = 0.5 * (gaps[0] + gaps[1]);
+                    let scale = (cfg.density_curv * theta_5_2 * width).sqrt();
+                    let [a, b, c] = curvature(gaps[0], gaps[1], scale);
+                    let nodes = &slice.nodes[i..];
+                    let target = a * nodes[0].density + b * nodes[1].density + c * nodes[2].density;
+                    self.residual(
+                        &[
+                            (grid.density(j, i), a),
+                            (grid.density(j, i + 1), b),
+                            (grid.density(j, i + 2), c),
+                        ],
+                        target,
+                    );
+                }
+            }
+        }
+    }
+
+    fn density_targets(&mut self, prior: &SampledPrior) {
+        let grid = self.grid;
+        let last = grid.x.len() - 1;
+        for (j, slice) in prior.slices.iter().enumerate() {
+            let theta_3_2 = slice.variance.max(1e-8).powf(1.5);
+            for (i, node) in slice.nodes.iter().enumerate() {
+                let width = if i == 0 {
+                    0.5 * grid.h[0]
+                } else if i == last {
+                    0.5 * grid.h[last - 1]
+                } else {
+                    0.5 * (grid.h[i - 1] + grid.h[i])
+                };
+                self.weighted_target(grid.density(j, i), 4.0 * theta_3_2 * width, node.density);
+            }
+        }
+        for j in 0..grid.n_expiries {
+            for i in 0..grid.x.len() {
+                let col = grid.density(j, i);
+                self.p.push(col, col, 2e-8);
+            }
+        }
+    }
+
+    // The constraints match tail values and slopes. Here we penalize jumps in
+    // density, using p'' = α(α-1) p/x² on the left and c'' = λ² c on the right.
+    fn tail_joins(&mut self, prior: &SampledPrior, tails: TailParameters) {
+        let grid = self.grid;
+        let x0 = grid.x[0];
+        let last = grid.x.len() - 1;
+        let left = tails.alpha * (tails.alpha - 1.0) / (x0 * x0);
+        let right = tails.lambda * tails.lambda;
+        for (j, slice) in prior.slices.iter().enumerate() {
+            let theta_3_2 = slice.variance.max(1e-8).powf(1.5);
+            let scale = (60.0 * theta_3_2).sqrt();
+            self.residual(
+                &[
+                    (grid.density(j, 0), scale),
+                    (grid.call(j, 0), -scale * left),
+                ],
+                -scale * left * (1.0 - x0),
+            );
+            self.p.add_quad(
+                &[
+                    (grid.density(j, last), scale),
+                    (grid.call(j, last), -scale * right),
+                ],
+                1.0,
+            );
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::curvature;
+
+    #[test]
+    fn second_difference_recovers_curvature_on_unequal_intervals() {
+        // f(x) = 2 + 3x + 5x² has f'' = 10 everywhere.
+        let x = [0.75, 1.0, 1.5];
+        let [a, b, c] = curvature(x[1] - x[0], x[2] - x[1], 1.0);
+        let [left, mid, right] = x.map(|x| 2.0 + 3.0 * x + 5.0 * x * x);
+        assert!((a * left + b * mid + c * right - 10.0).abs() < 1e-12);
+    }
+}

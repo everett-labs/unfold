@@ -15,6 +15,7 @@
 //! Regression checks that depend on the exact fitted spline nodes and tail parameters.
 
 use super::SplineSolution;
+use super::TailParameters;
 use super::golden::load_fixture;
 use crate::ContractSpec;
 use crate::Engine;
@@ -22,6 +23,7 @@ use crate::ExpiryQuotes;
 use crate::FitConfig;
 use crate::OptionChain;
 use crate::OptionKind::Call;
+use crate::OptionKind::Put;
 use crate::Quote;
 use crate::QuoteSelection;
 use crate::Surface;
@@ -203,8 +205,8 @@ fn anchor_interpolates_between_expiries_and_clamps_outside() -> crate::Result<()
     let expiry = |t| {
         let mut quotes = Vec::new();
         for k in [90.0, 95.0, 100.0, 105.0, 110.0] {
-            let call = black_price(100.0, k, t, 0.2, 0.99, true);
-            let put = black_price(100.0, k, t, 0.2, 0.99, false);
+            let call = black_price(Call, 100.0, k, t, 0.2, 0.99);
+            let put = black_price(Put, 100.0, k, t, 0.2, 0.99);
             quotes.push(Quote::call(k, call - 0.05, call + 0.05));
             quotes.push(Quote::put(k, put - 0.05, put + 0.05));
         }
@@ -251,10 +253,13 @@ fn atm_total_variance_ignores_interpolation_adjustments() -> crate::Result<()> {
     let surface = Surface::new(
         SplineSolution {
             x_grid: fit.x_grid,
+            h: fit.h,
             c_nodes: calls,
             f_nodes: fit.f_nodes[..m].repeat(2),
-            left_tail_alpha: fit.left_tail_alpha,
-            right_tail_lambda: fit.right_tail_lambda,
+            tails: TailParameters {
+                alpha: fit.left_tail_alpha,
+                lambda: fit.right_tail_lambda,
+            },
         },
         fit.carry,
         fit.prior,
@@ -269,5 +274,38 @@ fn atm_total_variance_ignores_interpolation_adjustments() -> crate::Result<()> {
     assert_eq!(w, iv * iv * last.maturity());
     assert!(w < first.atm_total_variance().expect("ATM variance"));
     assert!(surface.adjusted_atm_variances[1] > surface.adjusted_atm_variances[0]);
+    Ok(())
+}
+
+#[test]
+fn changing_steps_after_pricing_discards_the_previous_tree() -> crate::Result<()> {
+    let chain = load_fixture("syn_american_discrete_div");
+    let fit = unfold(&chain)?;
+    let expiry = fit
+        .surface
+        .expiry_by_label("2027-01-29")
+        .expect("listed expiry");
+    let pricer = expiry.pricer().with_min_tree_steps(19)?;
+    let first = pricer.price(Call, 95.0)?;
+    let changed = pricer.with_min_tree_steps(121)?.price(Call, 95.0)?;
+    let fresh = expiry
+        .pricer()
+        .with_min_tree_steps(121)?
+        .price(Call, 95.0)?;
+    assert!((changed - first).abs() > 1e-6);
+    assert_eq!(changed, fresh);
+    Ok(())
+}
+
+#[test]
+fn premium_convergence_starts_on_the_second_additional_pass() -> crate::Result<()> {
+    let chain = load_fixture("syn_american_discrete_div");
+    let mut cfg = FitConfig::default();
+    cfg.american.premium_tolerance = f64::MAX;
+    let fit = unfold_with(&chain, &cfg)?;
+    assert_eq!(fit.diagnostics.american_iterations, 2);
+    cfg.american.max_iterations = 1;
+    let fit = unfold_with(&chain, &cfg)?;
+    assert_eq!(fit.diagnostics.american_iterations, 1);
     Ok(())
 }

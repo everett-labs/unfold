@@ -13,36 +13,41 @@
 // limitations under the License.
 
 //! Joint fit of cubic call price splines with analytic tails.
+//!
+//! Follow `solve_spline_qp` from the common x = K/F grid to quote targets,
+//! quadratic loss and linear constraints. The unknowns at each knot are the
+//! normalized call c and its density f = c″. Both the solver and the audit
+//! check the extrema of adjacent expiry differences between knots.
+
+mod constraints;
+mod grid;
+mod objective;
+mod quotes;
+mod surface;
 
 use std::alloc::Layout;
-use std::collections::BTreeMap;
-use std::collections::BTreeSet;
-use std::collections::HashMap;
 use std::sync::OnceLock;
 
-use clarabel::solver::DefaultSettingsBuilder;
-use clarabel::solver::DefaultSolver;
-use clarabel::solver::IPSolver;
-use clarabel::solver::SupportedConeT;
-use exn::ResultExt;
+use constraints::Constraints;
 use exn::bail;
+use grid::build_common_x_grid;
+pub(crate) use grid::find_subinterval_calendar_violations;
+use objective::Objective;
+use objective::SampledPrior;
+use quotes::SplineQuote;
+use quotes::quote_slacks;
 
-use crate::black::implied_vol_from_normalized_call;
-use crate::black::normalized_call_from_w;
-use crate::black::normalized_vega_sigma;
 use crate::carry::CarryCurve;
-use crate::carry::detect_otm_static_outliers;
 use crate::chain::ContractSpec;
-use crate::chain::PreparedChain;
 use crate::engine::QuoteSelection;
 use crate::engine::ResolvedQuoteSelection;
 use crate::engine::SolverStatus;
 use crate::error::Result;
 use crate::error::UnfoldError;
 use crate::expiry::Cumulative;
-use crate::pchip::Pchip;
+use crate::interpolation::Pchip;
+use crate::market::CalibrationQuotes;
 use crate::prior::WingPrior;
-use crate::sparse::CooBuilder;
 use crate::validation::non_negative;
 use crate::validation::positive;
 
@@ -180,126 +185,13 @@ impl SplineConfig {
     }
 }
 
-fn percentile_sorted(sorted: &[f64], p: f64) -> f64 {
-    let n = sorted.len();
-    if n == 0 {
-        return f64::NAN;
-    }
-    if n == 1 {
-        return sorted[0];
-    }
-    let pos = (p / 100.0) * (n - 1) as f64;
-    let lo = pos.floor() as usize;
-    let hi = (lo + 1).min(n - 1);
-    let frac = pos - lo as f64;
-    sorted[lo] * (1.0 - frac) + sorted[hi] * frac
-}
-
-fn linspace(start: f64, end: f64, n: usize, endpoint: bool) -> Vec<f64> {
-    if n == 0 {
-        return Vec::new();
-    }
-    if n == 1 {
-        return vec![start];
-    }
-    let denom = if endpoint { (n - 1) as f64 } else { n as f64 };
-    (0..n)
-        .map(|i| start + (end - start) * (i as f64) / denom)
-        .collect()
-}
-
-/// Build adaptive common normalized strike grid covering active quotes + 0DTE ATM cluster.
-pub(crate) fn build_common_x_grid(
-    chain: &PreparedChain,
-    carry: &CarryCurve,
-    prior: &WingPrior,
-    n_grid: usize,
-) -> Result<Vec<f64>> {
-    let mut ks_all = Vec::with_capacity(chain.rows.len());
-    let mut ks_two = Vec::with_capacity(chain.rows.len());
-    for row in &chain.rows {
-        let lk = (row.k / carry.f[row.expiry]).ln();
-        if lk.is_finite() {
-            ks_all.push(lk);
-            if row.bid_ask().is_some() {
-                ks_two.push(lk);
-            }
-        }
-    }
-    if ks_two.is_empty() {
-        ks_two = ks_all.clone();
-    }
-    ks_all.sort_by(|a, b| a.total_cmp(b));
-    ks_two.sort_by(|a, b| a.total_cmp(b));
-
-    let (Some(&k_min_listed), Some(&k_max_listed)) = (ks_all.first(), ks_all.last()) else {
-        bail!(UnfoldError::insufficient_quotes(
-            "no finite log-moneyness for the spline grid"
-        ));
-    };
-    let min_s = prior
-        .reference_total_variances
-        .iter()
-        .copied()
-        .fold(f64::INFINITY, f64::min)
-        .max(1e-12)
-        .sqrt();
-    let max_s = prior
-        .reference_total_variances
-        .iter()
-        .copied()
-        .fold(0.0_f64, f64::max)
-        .max(1e-12)
-        .sqrt();
-
-    let k_min = (k_min_listed - 0.12).min(-0.45).min(-2.5 * max_s).max(-4.6);
-    let k_max_cap = 2.0_f64.max((k_max_listed + 0.15).min(2.8));
-    let k_max = (k_max_listed + 0.14)
-        .max(0.45)
-        .max(2.2 * max_s)
-        .min(k_max_cap);
-
-    let s0_band = (6.0 * min_s).clamp(0.012, 0.16);
-    let k_atm = linspace(-s0_band, s0_band, 21, true);
-
-    let k_lo_act = (k_min + 0.04).max((-0.32_f64).min(percentile_sorted(&ks_two, 2.0) - 0.05));
-    let k_hi_act = (k_max - 0.04).min(0.32_f64.max(percentile_sorted(&ks_two, 98.0) + 0.08));
-
-    let n_rem = n_grid.saturating_sub(12).max(44);
-    let n_act = ((0.76 * n_rem as f64) as usize).max(32);
-    let span_l = (k_lo_act - k_min).max(1e-3);
-    let span_r = (k_max - k_hi_act).max(1e-3);
-    let n_wings = n_rem.saturating_sub(n_act).max(8);
-    let n_left = (((n_wings as f64) * span_l / (span_l + span_r)).round() as usize).max(4);
-    let n_right = n_wings.saturating_sub(n_left).max(4);
-
-    let mut k_all = Vec::with_capacity(n_left + n_act + k_atm.len() + n_right + 1);
-    k_all.extend(linspace(k_min, k_lo_act, n_left, false));
-    k_all.extend(linspace(k_lo_act, k_hi_act, n_act, false));
-    k_all.extend(k_atm);
-    k_all.extend(linspace(k_hi_act, k_max, n_right + 1, true));
-    k_all.sort_by(|a, b| a.total_cmp(b));
-
-    let min_gap =
-        (1.5e-3_f64.max(0.25 * min_s)).min(0.35 * (k_max - k_min) / (n_grid.max(48) as f64));
-    // Keep the first knot in each cluster, then restore the outermost right boundary.
-    let end = k_all.last().copied();
-    k_all.dedup_by(|next, prev| *next - *prev < min_gap);
-    if let (Some(end), Some(tail)) = (end, k_all.last_mut()) {
-        if end - *tail > 1e-6 {
-            *tail = end;
-        }
-    }
-    Ok(k_all.into_iter().map(f64::exp).collect())
-}
-
 /// Normalized spline nodes and boundary conditions returned by the QP.
 pub(crate) struct SplineSolution {
     x_grid: Vec<f64>,
+    h: Vec<f64>,
     c_nodes: Vec<f64>,
     f_nodes: Vec<f64>,
-    left_tail_alpha: f64,
-    right_tail_lambda: f64,
+    tails: TailParameters,
 }
 
 /// Fitted option prices and risk-neutral distributions across maturities.
@@ -319,8 +211,7 @@ pub struct Surface {
     h: Vec<f64>,
     /// Row-major `n_expiries x n_grid` normalized call values `c_j(x_m)`.
     c_nodes: Vec<f64>,
-    /// Row-major `n_expiries x n_grid` non-negative risk-neutral density `f_j(x_m) = c_j''(x_m) >=
-    /// 0`.
+    /// Row-major densities f = c'' on the same grid as the calls.
     f_nodes: Vec<f64>,
     pub(crate) cumulative: Vec<OnceLock<Cumulative>>,
     left_slopes: Vec<f64>,
@@ -341,213 +232,6 @@ pub struct Surface {
 }
 
 impl Surface {
-    pub(crate) fn new(
-        spline: SplineSolution,
-        carry: CarryCurve,
-        prior: WingPrior,
-        spec: ContractSpec,
-        quote_selection: ResolvedQuoteSelection,
-        default_min_tree_steps: usize,
-    ) -> Self {
-        let SplineSolution {
-            x_grid,
-            c_nodes,
-            mut f_nodes,
-            left_tail_alpha,
-            right_tail_lambda,
-        } = spline;
-        let n = carry.maturities().len();
-        let m = x_grid.len();
-        assert!(m >= 2, "spline grid requires at least 2 knots");
-        assert_eq!(c_nodes.len(), n * m);
-        assert_eq!(f_nodes.len(), n * m);
-        for v in &mut f_nodes {
-            if *v < 0.0 {
-                *v = 0.0;
-            }
-        }
-        let h: Vec<f64> = (0..(m - 1)).map(|i| x_grid[i + 1] - x_grid[i]).collect();
-        let h0 = h[0];
-        let h_end = h[m - 2];
-
-        let mut left_slopes = vec![0.0; n];
-        let mut right_slopes = vec![0.0; n];
-        for j in 0..n {
-            let row = j * m;
-            left_slopes[j] = (c_nodes[row + 1] - c_nodes[row]) / h0
-                - (h0 / 3.0) * f_nodes[row]
-                - (h0 / 6.0) * f_nodes[row + 1];
-            right_slopes[j] = (c_nodes[row + m - 1] - c_nodes[row + m - 2]) / h_end
-                + (h_end / 6.0) * f_nodes[row + m - 2]
-                + (h_end / 3.0) * f_nodes[row + m - 1];
-        }
-
-        let mut surf = Self {
-            carry,
-            default_min_tree_steps,
-            x_grid,
-            h,
-            c_nodes,
-            f_nodes,
-            cumulative: vec![OnceLock::new(); n],
-            left_slopes,
-            right_slopes,
-            prior,
-            spec,
-            quote_selection,
-            left_tail_alpha,
-            right_tail_lambda,
-            adjusted_atm_variances: vec![0.0; n],
-            atm_variance_clock: None,
-            tail_delta_l: vec![0.0; n],
-            tail_delta_r: vec![0.0; n],
-            tree_variances: vec![0.0; n + 1],
-            t_knots_all: Vec::with_capacity(n + 1),
-        };
-
-        // The interpolation clock must increase even when the ATM inversion fails
-        // or consecutive expiries have the same total variance. Public queries
-        // derive variance directly from the strict IV at each expiry.
-        for j in 0..n {
-            let c_atm = surf.normalized_call_at_expiry(j, 1.0);
-            let iv_atm = implied_vol_from_normalized_call(1.0, c_atm, surf.maturities()[j]);
-            let variance = if iv_atm.is_finite() {
-                iv_atm * iv_atm * surf.maturities()[j]
-            } else {
-                surf.prior.reference_total_variances[j]
-            };
-            surf.adjusted_atm_variances[j] = variance;
-        }
-        for j in 1..n {
-            if surf.adjusted_atm_variances[j] <= surf.adjusted_atm_variances[j - 1] {
-                surf.adjusted_atm_variances[j] = surf.adjusted_atm_variances[j - 1] + 1e-9;
-            }
-        }
-        if n >= 2 {
-            surf.atm_variance_clock = Some(Pchip::new(
-                surf.maturities().to_vec(),
-                surf.adjusted_atm_variances.clone(),
-            ));
-        }
-
-        // Precompute level-matched deep-tail IV anchor offsets (delta_L, delta_R)
-        let tv_anchor = 5.0e-5;
-        for j in 0..n {
-            let row = j * m;
-            let fmax_j = surf.f_nodes[row..(row + m)]
-                .iter()
-                .copied()
-                .fold(0.0_f64, f64::max)
-                .max(1e-12);
-
-            // Right tail anchor (x >= 1)
-            let mut idx_r_opt: Option<usize> = None;
-            for i in 0..m {
-                let x = surf.x_grid[i];
-                let otm = if x >= 1.0 {
-                    surf.c_nodes[row + i]
-                } else {
-                    surf.c_nodes[row + i] - (1.0 - x)
-                };
-                if x >= 1.0 && otm >= tv_anchor && surf.f_nodes[row + i] >= 1e-5 * fmax_j {
-                    idx_r_opt = Some(i);
-                }
-            }
-            if let Some(idx_r) = idx_r_opt {
-                let x_r = if idx_r < m - 1 && surf.c_nodes[row + idx_r + 1] < tv_anchor {
-                    let mut lo_x = surf.x_grid[idx_r];
-                    let mut hi_x = surf.x_grid[idx_r + 1];
-                    for _ in 0..8 {
-                        let mid_x = 0.5 * (lo_x + hi_x);
-                        if surf.normalized_call_at_expiry(j, mid_x) >= tv_anchor {
-                            lo_x = mid_x;
-                        } else {
-                            hi_x = mid_x;
-                        }
-                    }
-                    0.5 * (lo_x + hi_x)
-                } else {
-                    surf.x_grid[idx_r]
-                };
-                let c_r = surf.normalized_call_at_expiry(j, x_r);
-                let iv_r = implied_vol_from_normalized_call(x_r, c_r, surf.maturities()[j]);
-                let pr_r = surf.prior.iv(j, x_r.ln());
-                if iv_r.is_finite() && pr_r.is_finite() {
-                    surf.tail_delta_r[j] = (iv_r - pr_r).clamp(-0.50, 0.50);
-                }
-            }
-
-            // Left tail anchor (x <= 1)
-            let mut idx_l_opt: Option<usize> = None;
-            for i in 0..m {
-                let x = surf.x_grid[i];
-                let otm = if x >= 1.0 {
-                    surf.c_nodes[row + i]
-                } else {
-                    surf.c_nodes[row + i] - (1.0 - x)
-                };
-                if x <= 1.0 && otm >= tv_anchor && surf.f_nodes[row + i] >= 1e-5 * fmax_j {
-                    idx_l_opt = Some(i);
-                    break;
-                }
-            }
-            if let Some(idx_l) = idx_l_opt {
-                let x_l = if idx_l > 0
-                    && (surf.c_nodes[row + idx_l - 1] - (1.0 - surf.x_grid[idx_l - 1])) < tv_anchor
-                {
-                    let mut lo_x = surf.x_grid[idx_l - 1];
-                    let mut hi_x = surf.x_grid[idx_l];
-                    for _ in 0..8 {
-                        let mid_x = 0.5 * (lo_x + hi_x);
-                        let p_mid = surf.normalized_call_at_expiry(j, mid_x) - (1.0 - mid_x);
-                        if p_mid >= tv_anchor {
-                            hi_x = mid_x;
-                        } else {
-                            lo_x = mid_x;
-                        }
-                    }
-                    0.5 * (lo_x + hi_x)
-                } else {
-                    surf.x_grid[idx_l]
-                };
-                let c_l = surf.normalized_call_at_expiry(j, x_l);
-                let iv_l = implied_vol_from_normalized_call(x_l, c_l, surf.maturities()[j]);
-                let pr_l = surf.prior.iv(j, x_l.ln());
-                if iv_l.is_finite() && pr_l.is_finite() {
-                    surf.tail_delta_l[j] = (iv_l - pr_l).clamp(-0.50, 0.50);
-                }
-            }
-        }
-
-        // Precompute expiry-independent monotone ATM variance clock W_atm: length (n + 1).
-        // Using the ATM total-variance curve avoids poisoning short-to-long American tree
-        // steps with short-dated far-wing skew when evaluating long-dated ITM strikes.
-        surf.t_knots_all.push(0.0);
-        surf.t_knots_all.extend_from_slice(surf.carry.maturities());
-        let mut v_samples: Vec<f64> = (0..n)
-            .map(|j| surf.adjusted_atm_variances[j] / surf.maturities()[j].max(1e-8))
-            .collect();
-        v_samples.sort_by(|a, b| a.total_cmp(b));
-        let v_ref = if v_samples.len() % 2 == 1 {
-            v_samples[v_samples.len() / 2]
-        } else {
-            0.5 * (v_samples[v_samples.len() / 2 - 1] + v_samples[v_samples.len() / 2])
-        }
-        .max(1e-4);
-
-        for j in 0..n {
-            let dt_j = (surf.t_knots_all[j + 1] - surf.t_knots_all[j]).max(1e-9);
-            let dw_min = 0.25 * v_ref * dt_j;
-            let dw_max = 3.50 * v_ref * dt_j;
-            let w_raw = surf.adjusted_atm_variances[j];
-            let prev = surf.tree_variances[j];
-            let dw = (w_raw - prev).clamp(dw_min, dw_max);
-            surf.tree_variances[j + 1] = prev + dw;
-        }
-
-        surf
-    }
-
     /// Number of distinct fitted maturities.
     #[inline]
     pub fn n_expiries(&self) -> usize {
@@ -575,11 +259,6 @@ impl Surface {
     #[inline]
     pub(crate) fn x_grid(&self) -> &[f64] {
         &self.x_grid
-    }
-
-    #[inline]
-    pub(crate) fn h(&self) -> &[f64] {
-        &self.h
     }
 
     #[inline]
@@ -630,977 +309,150 @@ impl Surface {
     pub(crate) fn right_tail_lambda(&self) -> f64 {
         self.right_tail_lambda
     }
+}
 
-    /// Evaluate exact C2 normalized call price `c_j(x)` for ANY `x > 0` (including Robin tails).
-    #[inline]
-    pub(crate) fn normalized_call_at_expiry(&self, j: usize, x: f64) -> f64 {
-        let m = self.x_grid.len();
-        let row = j * m;
-        let x0 = self.x_grid[0];
-        let x_end = self.x_grid[m - 1];
+/// QP columns for each expiry are [c at every knot, f at every knot], where f = c''.
+/// Quote slacks follow the last expiry. The prior and output use separate row-major arrays.
+#[derive(Clone, Copy)]
+struct SplineGrid<'a> {
+    x: &'a [f64],
+    h: &'a [f64],
+    n_expiries: usize,
+}
 
-        if x < x0 {
-            let xl = x.max(0.0);
-            let p0 = (self.c_nodes[row] - (1.0 - x0)).max(0.0);
-            return (1.0 - xl) + p0 * (xl / x0).powf(self.left_tail_alpha);
-        }
-        if x > x_end {
-            let c_end = self.c_nodes[row + m - 1].max(0.0);
-            return c_end * (-self.right_tail_lambda * (x - x_end)).exp();
-        }
-        let idx = self
-            .x_grid
-            .partition_point(|&v| v <= x)
-            .saturating_sub(1)
-            .min(m - 2);
-        let hm = self.h[idx];
-        let t = (x - self.x_grid[idx]) / hm;
-        let omt = 1.0 - t;
-        omt * self.c_nodes[row + idx]
-            + t * self.c_nodes[row + idx + 1]
-            + (hm * hm / 6.0)
-                * ((omt * omt * omt - omt) * self.f_nodes[row + idx]
-                    + (t * t * t - t) * self.f_nodes[row + idx + 1])
+#[derive(Clone, Copy)]
+struct CallBasis {
+    left: usize,
+    weights: [f64; 4],
+}
+
+impl SplineGrid<'_> {
+    fn call(self, expiry: usize, knot: usize) -> usize {
+        2 * expiry * self.x.len() + knot
     }
 
-    /// Evaluate exact continuous risk-neutral density `f_j(x) = c_j''(x) >= 0` for ANY `x > 0`.
-    #[inline]
-    pub(crate) fn normalized_density(&self, j: usize, x: f64) -> f64 {
-        if x <= 0.0 {
-            return 0.0;
-        }
-        let m = self.x_grid.len();
-        let row = j * m;
-        let x0 = self.x_grid[0];
-        let x_end = self.x_grid[m - 1];
-
-        if x < x0 {
-            let p0 = (self.c_nodes[row] - (1.0 - x0)).max(0.0);
-            let a = self.left_tail_alpha;
-            return p0 * a * (a - 1.0) * (x / x0).powf(a - 2.0) / (x0 * x0);
-        }
-        if x > x_end {
-            let c_end = self.c_nodes[row + m - 1].max(0.0);
-            let lam = self.right_tail_lambda;
-            return c_end * lam * lam * (-lam * (x - x_end)).exp();
-        }
-        let idx = self
-            .x_grid
-            .partition_point(|&v| v <= x)
-            .saturating_sub(1)
-            .min(m - 2);
-        let t = (x - self.x_grid[idx]) / self.h[idx];
-        (1.0 - t) * self.f_nodes[row + idx] + t * self.f_nodes[row + idx + 1]
+    fn density(self, expiry: usize, knot: usize) -> usize {
+        self.call(expiry, knot) + self.x.len()
     }
 
-    /// Interpolate the anchor at fixed `x = K / F` on its ATM variance clock.
-    /// Rolling past a boundary uses the nearest fitted expiry. A single expiry
-    /// supplies the anchor for every requested maturity.
-    fn normalized_call_clamped(&self, x: f64, t: f64) -> f64 {
-        let n = self.n_expiries();
-        let Some(clock) = &self.atm_variance_clock else {
-            return self.normalized_call_at_expiry(0, x);
-        };
-        let times = self.maturities();
-        let t_clamped = t.clamp(times[0], times[n - 1]);
-        let mut nearest = 0usize;
-        let mut best_d = (times[0] - t_clamped).abs();
-        for (j, &tj) in times.iter().enumerate().skip(1) {
-            let d = (tj - t_clamped).abs();
-            if d < best_d {
-                best_d = d;
-                nearest = j;
+    fn first_slack(self) -> usize {
+        2 * self.n_expiries * self.x.len()
+    }
+
+    /// Each expiry occupies one block of calls followed by densities. Ignore
+    /// the trailing quote slacks and clip small negative density residuals
+    /// before checking the calendar or integrating probability.
+    fn unpack_nodes(self, solution: &[f64], calls: &mut [f64], densities: &mut [f64]) {
+        let m = self.x.len();
+        let blocks = solution[..self.first_slack()].chunks_exact(2 * m);
+        let rows = calls.chunks_exact_mut(m).zip(densities.chunks_exact_mut(m));
+        for (block, (call_row, density_row)) in blocks.zip(rows) {
+            let (c, f) = block.split_at(m);
+            call_row.copy_from_slice(c);
+            for (density, &value) in density_row.iter_mut().zip(f) {
+                *density = value.max(0.0);
             }
         }
-        if best_d < 1e-12 {
-            return self.normalized_call_at_expiry(nearest, x);
+    }
+
+    fn contains(self, x: f64) -> bool {
+        x >= self.x[0] && x <= self.x[self.x.len() - 1]
+    }
+
+    /// Cubic interpolation at x = K/F. The right endpoint belongs to the last interval.
+    fn basis(self, x: f64) -> CallBasis {
+        let left = grid::interval(self.x, x);
+        let h = self.h[left];
+        let t = (x - self.x[left]) / h;
+        let u = 1.0 - t;
+        let scale = h * h / 6.0;
+        CallBasis {
+            left,
+            weights: [u, t, scale * (u * u * u - u), scale * (t * t * t - t)],
         }
-        let hi = times.partition_point(|&v| v < t_clamped).clamp(1, n - 1);
-        let lo = hi - 1;
-        let variances = &self.adjusted_atm_variances;
-        let alpha = ((clock.eval(t_clamped) - variances[lo]) / (variances[hi] - variances[lo]))
-            .clamp(0.0, 1.0);
-        (1.0 - alpha) * self.normalized_call_at_expiry(lo, x)
-            + alpha * self.normalized_call_at_expiry(hi, x)
     }
 
-    #[inline]
-    pub(crate) fn iv_at_ratio(&self, j: usize, x: f64) -> Option<f64> {
-        let c = self.normalized_call_at_expiry(j, x);
-        let iv_sp = implied_vol_from_normalized_call(x, c, self.maturities()[j]);
-        (iv_sp.is_finite() && iv_sp > 1e-4).then_some(iv_sp)
-    }
-
-    /// Internal exact IV with prior fallback used only as the volatility input to the American EEP
-    /// tree.
-    #[inline]
-    pub(crate) fn iv_for_eep_scalar(&self, j: usize, k: f64) -> f64 {
-        let x = k / self.carry.f[j];
-        self.iv_at_ratio(j, x)
-            .unwrap_or_else(|| self.prior.iv(j, x.max(1e-12).ln()))
-    }
-
-    /// Tail-smoothed European implied volatility at expiry `j` and ratio `K / F`.
-    ///
-    /// Smoothly blends the spline-implied volatility into the shifted Stage-1 wing prior when
-    /// normalized OTM time value falls below `6e-5`, guaranteeing a finite, smooth far-wing IV
-    /// curve at the cost of diverging from [`crate::Expiry::european_price`] in the far wings.
-    #[inline]
-    pub(crate) fn smoothed_iv_at_ratio(&self, j: usize, x: f64) -> f64 {
-        let c = self.normalized_call_at_expiry(j, x);
-        let otm_tv = if x >= 1.0 { c } else { c - (1.0 - x) };
-        let iv_sp = implied_vol_from_normalized_call(x, c, self.maturities()[j]);
-        let iv_pr = self.prior.iv(j, x.ln());
-        let delta = if x >= 1.0 {
-            self.tail_delta_r[j]
-        } else {
-            self.tail_delta_l[j]
-        };
-        let iv_tail = (iv_pr + delta).max(1e-4);
-
-        let log_lo = 1.8e-5_f64.ln();
-        let log_hi = 6.0e-5_f64.ln();
-        let u = ((otm_tv.max(1e-16).ln() - log_lo) / (log_hi - log_lo)).clamp(0.0, 1.0);
-        let blend = u * u * (3.0 - 2.0 * u);
-        let iv_sp_safe = if iv_sp.is_finite() { iv_sp } else { iv_tail };
-        blend * iv_sp_safe + (1.0 - blend) * iv_tail
-    }
-
-    /// Expiry-consistent ATM variance clock `(T[0..=j+1], W_atm[0..=j+1])` up to expiry `j`.
-    #[inline]
-    pub(crate) fn atm_var_schedule(&self, j: usize) -> (&[f64], &[f64]) {
-        (
-            &self.t_knots_all[..(j + 2)],
-            &self.tree_variances[..(j + 2)],
-        )
+    fn call_terms(self, expiry: usize, basis: CallBasis) -> [(usize, f64); 4] {
+        let i = basis.left;
+        let [c0, c1, f0, f1] = basis.weights;
+        [
+            (self.call(expiry, i), c0),
+            (self.call(expiry, i + 1), c1),
+            (self.density(expiry, i), f0),
+            (self.density(expiry, i + 1), f1),
+        ]
     }
 }
 
-/// Exact analytic check of cubic polynomial `d(t) = c_{j+1}(x) - c_j(x)` on every grid interval.
-pub(crate) fn find_subinterval_calendar_violations(
-    x_grid: &[f64],
-    c_nodes: &[f64],
-    f_nodes: &[f64],
-    n: usize,
-    tol: f64,
-) -> Vec<(usize, f64)> {
-    let m = x_grid.len();
-    let mut cuts = Vec::new();
-    for j in 0..n.saturating_sub(1) {
-        let r0 = j * m;
-        let r1 = (j + 1) * m;
-        for i in 0..(m - 1) {
-            let hi = x_grid[i + 1] - x_grid[i];
-            let hh6 = hi * hi / 6.0;
-            let dc0 = c_nodes[r1 + i] - c_nodes[r0 + i];
-            let dc1 = c_nodes[r1 + i + 1] - c_nodes[r0 + i + 1];
-            let df0 = f_nodes[r1 + i] - f_nodes[r0 + i];
-            let df1 = f_nodes[r1 + i + 1] - f_nodes[r0 + i + 1];
-
-            let a2 = hh6 * 3.0 * (df1 - df0);
-            let a1 = hh6 * 6.0 * df0;
-            let a0 = (dc1 - dc0) + hh6 * (-2.0 * df0 - df1);
-            let disc = a1 * a1 - 4.0 * a2 * a0;
-            if disc < 0.0 {
-                continue;
-            }
-            let mut roots = [f64::NAN; 2];
-            let mut n_roots = 0;
-            if a2.abs() < 1e-14 {
-                if a1.abs() > 1e-14 {
-                    roots[0] = -a0 / a1;
-                    n_roots = 1;
-                }
-            } else {
-                let sq = disc.sqrt();
-                roots[0] = (-a1 - sq) / (2.0 * a2);
-                roots[1] = (-a1 + sq) / (2.0 * a2);
-                n_roots = 2;
-            }
-            for &t in &roots[..n_roots] {
-                if t > 1e-6 && t < 1.0 - 1e-6 {
-                    let omt = 1.0 - t;
-                    let val = omt * dc0
-                        + t * dc1
-                        + hh6 * ((omt * omt * omt - omt) * df0 + (t * t * t - t) * df1);
-                    if val < -tol {
-                        cuts.push((j, x_grid[i] + t * hi));
-                    }
-                }
-            }
-        }
-    }
-    cuts
+#[derive(Clone, Copy)]
+struct TailParameters {
+    alpha: f64,
+    lambda: f64,
 }
 
-/// Solve the joint multi-maturity Sparse C2 Cubic Spline Convex QP via Clarabel.
+/// Fit all expiries jointly on a common grid of normalized strikes x = K/F.
 pub(crate) fn solve_spline_qp(
-    chain: &PreparedChain,
-    carry: &CarryCurve,
+    market: &CalibrationQuotes<'_>,
     prior: &WingPrior,
     cfg: &SplineConfig,
     quote_selection: ResolvedQuoteSelection,
-    premiums: Option<&[f64]>,
     anchor: Option<&Surface>,
 ) -> Result<(SplineSolution, SolverStatus)> {
+    let chain = market.chain;
+    let carry = market.carry;
+    let premiums = market.premiums;
     let spec = chain.spec;
-    let is_inverse = spec.is_inverse();
-    let is_otm_only = quote_selection == ResolvedQuoteSelection::OtmOnly;
-
     let n = carry.maturities().len();
-
-    let (otm_outliers, max_mono_viol_ticks, otm_outlier_frac) = if cfg.auto_conflict_robust {
-        detect_otm_static_outliers(chain, carry)
-    } else {
-        (Default::default(), 0.0, 0.0)
-    };
-
-    // Smooth C1 conflict-severity ramp in ticks (ZERO hard-threshold cliff!)
-    let mut par_conf = 0.0_f64;
-    if !is_otm_only && !carry.parity_conflict_ticks.is_empty() {
-        let mut finite_c: Vec<f64> = carry
-            .parity_conflict_ticks
-            .iter()
-            .copied()
-            .filter(|v| v.is_finite())
-            .collect();
-        finite_c.sort_by(|a, b| a.total_cmp(b));
-        if let Some(&maximum) = finite_c.last() {
-            par_conf = if finite_c.len() <= 8 {
-                maximum
-            } else {
-                percentile_sorted(&finite_c, 85.0)
-            };
-        }
-    }
-    let u_frac = ((otm_outlier_frac - 0.007) / (0.011 - 0.007)).clamp(0.0, 1.0);
-    let mono_conf_global = max_mono_viol_ticks * (u_frac * u_frac * (3.0 - 2.0 * u_frac));
-    let conf_raw = if cfg.auto_conflict_robust {
-        par_conf.max(mono_conf_global)
-    } else {
-        0.0
-    };
-    let u_c = ((conf_raw - 0.35) / (1.80 - 0.35)).clamp(0.0, 1.0);
-    let alpha_c = u_c * u_c * (3.0 - 2.0 * u_c);
-
-    let eff_quote_l2 =
-        ((1.0 - alpha_c) * cfg.quote_l2.max(1e-6).ln() + alpha_c * 2.0_f64.ln()).exp();
-    let eff_quote_l1 = (1.0 - alpha_c) * cfg.quote_l1 + alpha_c * 15.0;
-    let eff_quote_mid_l2 = (1.0 - alpha_c) * cfg.quote_mid_l2;
-    let eff_iv_smooth = (1.0 - alpha_c) * cfg.iv_smooth + alpha_c * 20.0;
-    let eff_density_smooth = (1.0 - alpha_c) * cfg.density_smooth + alpha_c * 60.0;
-    let eff_density_curv = (1.0 - alpha_c) * cfg.density_curv + alpha_c * 55.0;
+    let cfg = &quotes::effective_penalties(cfg, market, quote_selection);
 
     let x_grid = build_common_x_grid(chain, carry, prior, cfg.n_grid)?;
     let m = x_grid.len();
-    let h: Vec<f64> = (0..(m - 1)).map(|i| x_grid[i + 1] - x_grid[i]).collect();
-    let k_grid: Vec<f64> = x_grid.iter().map(|&x| x.ln()).collect();
-    let dk: Vec<f64> = (0..(m - 1)).map(|i| k_grid[i + 1] - k_grid[i]).collect();
+    let h: Vec<_> = x_grid.windows(2).map(|pair| pair[1] - pair[0]).collect();
+    let grid = SplineGrid {
+        x: &x_grid,
+        h: &h,
+        n_expiries: n,
+    };
 
-    // Prior call prices, prior densities, and Vega scales on (n, m)
-    let mut c_prior = vec![0.0_f64; n * m];
-    let mut f_prior = vec![0.0_f64; n * m];
-    let mut vega_eff = vec![0.0_f64; n * m];
-    for j in 0..n {
-        let row = j * m;
-        let tj = carry.times[j];
-        let v_atm = normalized_vega_sigma(1.0, prior.reference_total_variances[j], tj).max(1e-6);
-        let v_floor = cfg.vega_floor_ratio * v_atm;
-        for i in 0..m {
-            let w_ji = prior.total_variance(j, k_grid[i]);
-            c_prior[row + i] = normalized_call_from_w(x_grid[i], w_ji);
-            vega_eff[row + i] = normalized_vega_sigma(x_grid[i], w_ji, tj).max(v_floor);
-        }
-        let mut dc_dx = vec![0.0_f64; m - 1];
-        for i in 0..(m - 1) {
-            dc_dx[i] = (c_prior[row + i + 1] - c_prior[row + i]) / h[i];
-        }
-        for i in 1..(m - 1) {
-            f_prior[row + i] = ((dc_dx[i] - dc_dx[i - 1]) / (0.5 * (h[i - 1] + h[i]))).max(0.0);
-        }
-        f_prior[row] = f_prior[row + 1];
-        f_prior[row + m - 1] = f_prior[row + m - 2];
+    let sampled = SampledPrior::new(grid, carry.maturities(), prior, cfg.vega_floor_ratio);
+    let tails = sampled.tails(grid, cfg);
+    let quotes = quotes::collect_quotes(market, grid, cfg, quote_selection);
+    let n_slacks = quote_slacks(grid.first_slack(), &quotes).count();
+
+    let (p, q) = Objective::build(grid, &sampled, &quotes, n_slacks, cfg, anchor, tails);
+    let mut constraints = Constraints::new(grid, tails, n_slacks);
+    if let Some(premiums) = premiums.filter(|_| spec.is_american() && !spec.is_futures() && n > 1) {
+        constraints.american_calendars(grid, chain, carry, premiums);
     }
+    constraints.quote_spreads(grid, &quotes);
 
-    let c_prev = anchor.map(|previous| {
-        let mut cp = vec![0.0_f64; n * m];
-        for j in 0..n {
-            for i in 0..m {
-                cp[j * m + i] = previous.normalized_call_clamped(x_grid[i], carry.times[j]);
-            }
-        }
-        cp
-    });
-
-    // Per-(expiry, K) raw C/P parity residual for conflict-aware noise inflation
-    let mut parity_conflict_norm: HashMap<(usize, u64), f64> = HashMap::new();
-    if !is_otm_only {
-        for &(j, call, put) in &chain.pairs {
-            let (cbid, cask) = chain.paired_bid_ask(call);
-            let (pbid, pask) = chain.paired_bid_ask(put);
-            let ec = premiums.map_or(0.0, |v| v[call]);
-            let ep = premiums.map_or(0.0, |v| v[put]);
-            let cb = (cbid - ec).max(0.0);
-            let ca = (cask - ec).max(0.0);
-            let pb = (pbid - ep).max(0.0);
-            let pa = (pask - ep).max(0.0);
-            let par_val = carry.a[j] - carry.d[j] * chain.rows[call].k;
-            let lo_par = cb - pa;
-            let hi_par = ca - pb;
-            let err = (lo_par - par_val).max(par_val - hi_par).max(0.0);
-            if err > 0.0 {
-                parity_conflict_norm.insert((j, chain.rows[call].k.to_bits()), err / carry.a[j]);
-            }
-        }
-    }
-
-    // Collect quote rows for QP
-    struct QItem {
-        j: usize,
-        seg: usize,
-        w0: f64,
-        w1: f64,
-        w2: f64,
-        w3: f64,
-        has_bid: bool,
-        b_call: f64,
-        has_ask: bool,
-        a_call: f64,
-        scale: f64,
-        wt: f64,
-        mid_ok: bool,
-    }
-
-    let mut q_items: Vec<QItem> = Vec::with_capacity(chain.rows.len());
-    for (i, row) in chain.rows.iter().enumerate() {
-        let j = row.expiry;
-        let fj = carry.f[j];
-        let aj = if is_inverse { 1.0 } else { carry.a[j] };
-        let x = row.k / fj;
-        if x < x_grid[0] || x > x_grid[m - 1] {
-            continue;
-        }
-        if otm_outliers.contains(&i) {
-            continue;
-        }
-        if !quote_selection.includes(row.is_call, x) {
-            continue;
-        }
-        if !is_otm_only && spec.is_american() {
-            if row.is_call && x < 0.97 {
-                continue;
-            }
-            if !row.is_call && x > 1.03 {
-                continue;
-            }
-        }
-
-        let eep = premiums.map_or(0.0, |v| v[i]);
-        let bid_e = row.bid.map_or(0.0, |v| (v - eep).max(0.0));
-        let ask_e = row.ask.map_or(0.0, |v| (v - eep).max(bid_e));
-
-        let seg = x_grid
-            .partition_point(|&v| v <= x)
-            .saturating_sub(1)
-            .min(m - 2);
-        let hs = h[seg];
-        let t = (x - x_grid[seg]) / hs;
-        let omt = 1.0 - t;
-        let hh6 = hs * hs / 6.0;
-
-        let (b_call, a_call) = if row.is_call {
-            (bid_e / aj, ask_e / aj)
-        } else {
-            let shift = 1.0 - x;
-            (bid_e / aj + shift, ask_e / aj + shift)
-        };
-
-        let tick_norm = row.tick / aj;
-        let (q_scale, wt) = if let Some((bid, ask)) = row.bid_ask() {
-            let base_scale = (0.5 * (a_call - b_call).max(tick_norm)).max(tick_norm);
-            let par_err = parity_conflict_norm
-                .get(&(j, row.k.to_bits()))
-                .copied()
-                .unwrap_or(0.0);
-            let sc = base_scale.hypot(cfg.parity_conflict_inflate * par_err);
-            let mut w = 1.0;
-            let is_itm = if !is_otm_only {
-                let itm = (row.is_call && x < 0.98) || (!row.is_call && x > 1.02);
-                if itm {
-                    let lk = x.ln();
-                    w *= cfg.itm_taper + (1.0 - cfg.itm_taper) * (-2.5 * lk * lk).exp();
-                }
-                itm
-            } else {
-                false
-            };
-            // Only downweight genuinely wide/noisy low-priced quotes; keep tight 1-2 tick
-            // liquid spreads (e.g. 0DTE 1-tick/2-tick spreads) at full weight.
-            let spread_ticks = (ask - bid) / row.tick.max(1e-12);
-            if !is_inverse && !is_itm && bid <= row.tick + 1e-12 && ask >= 5.0 * row.tick {
-                w *= 0.20;
-            } else if !is_inverse && ask > 2.5 * bid + 10.0 * row.tick && spread_ticks > 20.0 {
-                w *= 0.35;
-            }
-            (sc, w)
-        } else {
-            (tick_norm.max(1e-5), 0.45)
-        };
-
-        let is_otm_row = (row.is_call && x >= 1.0 - 1e-12) || (!row.is_call && x < 1.0 - 1e-12);
-        let mid_ok = is_otm_row
-            && row.bid_ask().is_some_and(|(bid, ask)| {
-                (bid >= row.tick - 1e-12 && (ask - bid) <= 2.5 * row.tick)
-                    || (bid >= 2.0 * row.tick - 1e-12 && ask <= 4.0 * bid + 4.0 * row.tick)
-            });
-
-        q_items.push(QItem {
-            j,
-            seg,
-            w0: omt,
-            w1: t,
-            w2: hh6 * (omt * omt * omt - omt),
-            w3: hh6 * (t * t * t - t),
-            has_bid: row.bid.is_some(),
-            b_call,
-            has_ask: row.ask.is_some(),
-            a_call,
-            scale: q_scale,
-            wt,
-            mid_ok,
-        });
-    }
-
-    let n_spline = 2 * n * m;
-    let ask_idx: Vec<usize> = q_items
-        .iter()
-        .enumerate()
-        .filter_map(|(i, q)| q.has_ask.then_some(i))
-        .collect();
-    let bid_idx: Vec<usize> = q_items
-        .iter()
-        .enumerate()
-        .filter_map(|(i, q)| q.has_bid.then_some(i))
-        .collect();
-    let n_ask = ask_idx.len();
-    let n_bid = bid_idx.len();
-    let n_var = n_spline + n_ask + n_bid;
-
-    let ic = |j: usize, k: usize| 2 * j * m + k;
-    let if_ = |j: usize, k: usize| 2 * j * m + m + k;
-
-    // --- OBJECTIVE P (upper tri), q ---
-    let mut p_coo = CooBuilder::with_capacity(n_var, n_var, 20 * n * m + 12 * q_items.len());
-    let mut q_vec = vec![0.0_f64; n_var];
-
-    // (A) Quote slacks
-    for (ai, &qi) in ask_idx.iter().enumerate() {
-        let col = n_spline + ai;
-        let it = &q_items[qi];
-        p_coo.push(col, col, eff_quote_l2 * it.wt / (it.scale * it.scale));
-        q_vec[col] += eff_quote_l1 * it.wt / it.scale;
-    }
-    for (bi, &qi) in bid_idx.iter().enumerate() {
-        let col = n_spline + n_ask + bi;
-        let it = &q_items[qi];
-        p_coo.push(col, col, eff_quote_l2 * it.wt / (it.scale * it.scale));
-        q_vec[col] += eff_quote_l1 * it.wt / it.scale;
-    }
-
-    // (A2) Gentle spread-normalized OTM mid-quote centering
-    if eff_quote_mid_l2 > 0.0 {
-        for it in &q_items {
-            if !it.mid_ok {
-                continue;
-            }
-            let s_mid = (0.5 * eff_quote_mid_l2 * it.wt).sqrt() / it.scale;
-            let c_mid_tgt = 0.5 * (it.b_call + it.a_call);
-            let terms = [
-                (ic(it.j, it.seg), s_mid * it.w0),
-                (ic(it.j, it.seg + 1), s_mid * it.w1),
-                (if_(it.j, it.seg), s_mid * it.w2),
-                (if_(it.j, it.seg + 1), s_mid * it.w3),
-            ];
-            p_coo.add_quad(&terms, 1.0);
-            let rhs_scale = -2.0 * s_mid * c_mid_tgt;
-            for &(col, coef) in &terms {
-                q_vec[col] += coef * rhs_scale;
-            }
-        }
-    }
-
-    // (B) Vega-normalized prior fidelity (+ optional temporal anchor)
-    let grid_norm = 1.0 / m as f64;
-    for j in 0..n {
-        for i in 0..m {
-            let idx = j * m + i;
-            let inv_v = 1.0 / vega_eff[idx];
-            let wp = cfg.prior_weight * grid_norm * inv_v * inv_v;
-            let col = ic(j, i);
-            p_coo.push(col, col, 2.0 * wp);
-            q_vec[col] += -2.0 * wp * c_prior[idx];
-            if let Some(cp) = &c_prev {
-                let wt = cfg.anchor_weight * grid_norm * inv_v * inv_v;
-                p_coo.push(col, col, 2.0 * wt);
-                q_vec[col] += -2.0 * wt * cp[idx];
-            }
-        }
-    }
-
-    // (C) IV adjustment smoothness: H1 slope damping D1(u) + H2 curvature D2(u) in k
-    if eff_iv_smooth > 0.0 && m >= 3 {
-        // Gentle H1 slope damping prevents linear extrapolation of u(k) into unquoted wings
-        for j in 0..n {
-            for i in 0..(m - 1) {
-                let d0 = dk[i];
-                let s1 = (0.12 * eff_iv_smooth * 1e-2 / d0).sqrt();
-                let a0 = -s1 / vega_eff[j * m + i];
-                let a1 = s1 / vega_eff[j * m + i + 1];
-                let rhs = -(a0 * c_prior[j * m + i] + a1 * c_prior[j * m + i + 1]);
-                let terms = [(ic(j, i), a0), (ic(j, i + 1), a1)];
-                p_coo.add_quad(&terms, 1.0);
-                q_vec[ic(j, i)] += 2.0 * a0 * rhs;
-                q_vec[ic(j, i + 1)] += 2.0 * a1 * rhs;
-            }
-        }
-        for j in 0..n {
-            for i in 0..(m - 2) {
-                let d0 = dk[i];
-                let d1 = dk[i + 1];
-                let dm = 0.5 * (d0 + d1);
-                let s_wt = (eff_iv_smooth * dm * 1e-2).sqrt();
-                let c0 = (s_wt / (d0 * dm)) / vega_eff[j * m + i];
-                let c1 = (-s_wt * (1.0 / d0 + 1.0 / d1) / dm) / vega_eff[j * m + i + 1];
-                let c2 = (s_wt / (d1 * dm)) / vega_eff[j * m + i + 2];
-                let rhs = -(c0 * c_prior[j * m + i]
-                    + c1 * c_prior[j * m + i + 1]
-                    + c2 * c_prior[j * m + i + 2]);
-                let terms = [(ic(j, i), c0), (ic(j, i + 1), c1), (ic(j, i + 2), c2)];
-                p_coo.add_quad(&terms, 1.0);
-                for &(col, coef) in &terms {
-                    q_vec[col] += 2.0 * coef * rhs;
-                }
-            }
-        }
-    }
-
-    // (D) Cross-tenor smoothness of IV adjustment
-    if cfg.tenor_smooth > 0.0 && n > 1 {
-        for j in 0..(n - 1) {
-            let dlogt = (carry.times[j + 1] / carry.times[j]).ln().abs().max(0.15);
-            let s_cal = (cfg.tenor_smooth * grid_norm / dlogt).sqrt();
-            for i in 0..m {
-                let a0 = -s_cal / vega_eff[j * m + i];
-                let a1 = s_cal / vega_eff[(j + 1) * m + i];
-                let rhs = -(a0 * c_prior[j * m + i] + a1 * c_prior[(j + 1) * m + i]);
-                let terms = [(ic(j, i), a0), (ic(j + 1, i), a1)];
-                p_coo.add_quad(&terms, 1.0);
-                q_vec[ic(j, i)] += 2.0 * a0 * rhs;
-                q_vec[ic(j + 1, i)] += 2.0 * a1 * rhs;
-            }
-        }
-    }
-
-    // (E) Scale-invariant H1 density smoothness
-    if eff_density_smooth > 0.0 {
-        for j in 0..n {
-            let th32 = prior.reference_total_variances[j].max(1e-8).powf(1.5);
-            for i in 0..(m - 1) {
-                let sf = (eff_density_smooth * th32 / h[i]).sqrt();
-                let df_pr = f_prior[j * m + i + 1] - f_prior[j * m + i];
-                let rhs = -sf * df_pr;
-                let terms = [(if_(j, i), -sf), (if_(j, i + 1), sf)];
-                p_coo.add_quad(&terms, 1.0);
-                q_vec[if_(j, i)] += 2.0 * (-sf) * rhs;
-                q_vec[if_(j, i + 1)] += 2.0 * sf * rhs;
-            }
-        }
-    }
-
-    // (E2) Scale-invariant H2 density curvature smoothness
-    if eff_density_curv > 0.0 && m >= 3 {
-        for j in 0..n {
-            let th52 = prior.reference_total_variances[j].max(1e-8).powf(2.5);
-            for i in 0..(m - 2) {
-                let h0_d = h[i];
-                let h1_d = h[i + 1];
-                let hm_d = 0.5 * (h0_d + h1_d);
-                let s_d2 = (eff_density_curv * th52 * hm_d).sqrt();
-                let c0 = s_d2 / (h0_d * hm_d);
-                let c1 = -s_d2 * (1.0 / h0_d + 1.0 / h1_d) / hm_d;
-                let c2 = s_d2 / (h1_d * hm_d);
-                let rhs = -(c0 * f_prior[j * m + i]
-                    + c1 * f_prior[j * m + i + 1]
-                    + c2 * f_prior[j * m + i + 2]);
-                let terms = [(if_(j, i), c0), (if_(j, i + 1), c1), (if_(j, i + 2), c2)];
-                p_coo.add_quad(&terms, 1.0);
-                for &(col, coef) in &terms {
-                    q_vec[col] += 2.0 * coef * rhs;
-                }
-            }
-        }
-    }
-
-    // (E3) Gentle L2 density anchor to f_prior (prevents unquoted far-wing Gibbs lobes)
-    for j in 0..n {
-        let th32 = prior.reference_total_variances[j].max(1e-8).powf(1.5);
-        for i in 0..m {
-            let hm = if i == 0 {
-                0.5 * h[0]
-            } else if i == m - 1 {
-                0.5 * h[m - 2]
-            } else {
-                0.5 * (h[i - 1] + h[i])
-            };
-            let wf = 4.0 * th32 * hm;
-            let col = if_(j, i);
-            p_coo.push(col, col, 2.0 * wf);
-            q_vec[col] += -2.0 * wf * f_prior[j * m + i];
-        }
-    }
-
-    for j in 0..n {
-        for i in 0..m {
-            p_coo.push(if_(j, i), if_(j, i), 2e-8);
-        }
-    }
-
-    // (F) Soft C2 continuity at left/right Robin boundaries (suppresses endpoint IV hooks)
-    let x0_b = x_grid[0];
-    let h0_b = h[0];
-    let h_end_b = h[m - 2];
-    let last_row_b = (n - 1) * m;
-    let a_l_est = cfg.left_tail_alpha.unwrap_or_else(|| {
-        let p0_pr = (c_prior[last_row_b] - (1.0 - x0_b)).max(1e-12);
-        let s0_pr = (c_prior[last_row_b + 1] - c_prior[last_row_b]) / h0_b;
-        let dp0_pr = (1.0 + s0_pr).max(1e-12);
-        (x0_b * dp0_pr / p0_pr).clamp(2.0, 35.0)
-    });
-    let lam_r_est = cfg.right_tail_lambda.unwrap_or_else(|| {
-        let c_end_pr = c_prior[last_row_b + m - 1].max(1e-12);
-        let s_end_pr = (c_prior[last_row_b + m - 1] - c_prior[last_row_b + m - 2]) / h_end_b;
-        (-s_end_pr / c_end_pr).clamp(2.0, 35.0)
-    });
-    let kl_coef = a_l_est * (a_l_est - 1.0) / (x0_b * x0_b);
-    let kr_coef = lam_r_est * lam_r_est;
-    for j in 0..n {
-        let th32 = prior.reference_total_variances[j].max(1e-8).powf(1.5);
-        let w_end = (60.0 * th32).sqrt();
-        // Left: f_0 - kl_coef * (c_0 - (1 - x0)) = 0
-        let rhs_l = w_end * kl_coef * (1.0 - x0_b);
-        let terms_l = [(if_(j, 0), w_end), (ic(j, 0), -w_end * kl_coef)];
-        p_coo.add_quad(&terms_l, 1.0);
-        q_vec[if_(j, 0)] += 2.0 * w_end * rhs_l;
-        q_vec[ic(j, 0)] += 2.0 * (-w_end * kl_coef) * rhs_l;
-        // Right: f_{m-1} - kr_coef * c_{m-1} = 0
-        let terms_r = [(if_(j, m - 1), w_end), (ic(j, m - 1), -w_end * kr_coef)];
-        p_coo.add_quad(&terms_r, 1.0);
-    }
-
-    let p_csc = p_coo.into_csc();
-
-    // --- EQUALITY CONSTRAINTS ---
-    let mut eq_triplets: Vec<(usize, usize, f64)> = Vec::with_capacity(6 * n * m + 8 * n);
-    let mut eq_b: Vec<f64> = Vec::with_capacity(n * m);
-    let mut n_eq = 0usize;
-
-    // 1. C2 cubic spline continuity
-    for j in 0..n {
-        for i in 0..(m - 2) {
-            let h0_i = h[i];
-            let h1_i = h[i + 1];
-            let sc = (h0_i * h1_i).sqrt();
-            eq_triplets.push((n_eq, ic(j, i), sc / h0_i));
-            eq_triplets.push((n_eq, ic(j, i + 1), -sc * (1.0 / h0_i + 1.0 / h1_i)));
-            eq_triplets.push((n_eq, ic(j, i + 2), sc / h1_i));
-            eq_triplets.push((n_eq, if_(j, i), -sc * h0_i / 6.0));
-            eq_triplets.push((n_eq, if_(j, i + 1), -sc * (h0_i + h1_i) / 3.0));
-            eq_triplets.push((n_eq, if_(j, i + 2), -sc * h1_i / 6.0));
-            eq_b.push(0.0);
-            n_eq += 1;
-        }
-    }
-
-    // Auto-calibrate Robin tail exponents from longest-maturity prior
-    let x0 = x_grid[0];
-    let x_end = x_grid[m - 1];
-    let h0 = h[0];
-    let h_end = h[m - 2];
-    let last_row = (n - 1) * m;
-
-    let a_l = cfg.left_tail_alpha.unwrap_or_else(|| {
-        let p0_pr = (c_prior[last_row] - (1.0 - x0)).max(1e-12);
-        let s0_pr = (c_prior[last_row + 1] - c_prior[last_row]) / h0;
-        let dp0_pr = (1.0 + s0_pr).max(1e-12);
-        (x0 * dp0_pr / p0_pr).clamp(2.0, 35.0)
-    });
-
-    let lam_r = cfg.right_tail_lambda.unwrap_or_else(|| {
-        let c_end_pr = c_prior[last_row + m - 1].max(1e-12);
-        let s_end_pr = (c_prior[last_row + m - 1] - c_prior[last_row + m - 2]) / h_end;
-        (-s_end_pr / c_end_pr).clamp(2.0, 35.0)
-    });
-
-    // 2. Left & Right Robin boundary equalities
-    for j in 0..n {
-        eq_triplets.push((n_eq, ic(j, 0), a_l + x0 / h0));
-        eq_triplets.push((n_eq, ic(j, 1), -x0 / h0));
-        eq_triplets.push((n_eq, if_(j, 0), x0 * h0 / 3.0));
-        eq_triplets.push((n_eq, if_(j, 1), x0 * h0 / 6.0));
-        eq_b.push(a_l * (1.0 - x0) + x0);
-        n_eq += 1;
-    }
-    for j in 0..n {
-        eq_triplets.push((n_eq, ic(j, m - 2), -1.0 / h_end));
-        eq_triplets.push((n_eq, ic(j, m - 1), 1.0 / h_end + lam_r));
-        eq_triplets.push((n_eq, if_(j, m - 2), h_end / 6.0));
-        eq_triplets.push((n_eq, if_(j, m - 1), h_end / 3.0));
-        eq_b.push(0.0);
-        n_eq += 1;
-    }
-
-    // --- BASE INEQUALITY CONSTRAINTS (A_in x <= b_in) ---
-    let mut in_triplets: Vec<(usize, usize, f64)> =
-        Vec::with_capacity(4 * n * m + 6 * (n_ask + n_bid));
-    let mut in_b: Vec<f64> = Vec::with_capacity(2 * n * m + 2 * (n_ask + n_bid));
-    let mut n_in_base = 0usize;
-
-    // (1) Butterfly: -f_{j,k} <= 0
-    for j in 0..n {
-        for i in 0..m {
-            in_triplets.push((n_in_base, if_(j, i), -1.0));
-            in_b.push(0.0);
-            n_in_base += 1;
-        }
-    }
-
-    // (2) Robin endpoint bounds
-    for j in 0..n {
-        in_triplets.push((n_in_base, ic(j, 0), -1.0));
-        in_b.push(x0 - 1.0);
-        n_in_base += 1;
-    }
-    for j in 0..n {
-        in_triplets.push((n_in_base, ic(j, 0), 1.0));
-        in_b.push((1.0 - x0) + x0 / a_l);
-        n_in_base += 1;
-    }
-    for j in 0..n {
-        in_triplets.push((n_in_base, ic(j, m - 1), -1.0));
-        in_b.push(0.0);
-        n_in_base += 1;
-    }
-
-    // (3) Nodal calendar: c_{j,k} - c_{j+1,k} <= 0
-    for j in 0..n.saturating_sub(1) {
-        for i in 0..m {
-            in_triplets.push((n_in_base, ic(j, i), 1.0));
-            in_triplets.push((n_in_base, ic(j + 1, i), -1.0));
-            in_b.push(0.0);
-            n_in_base += 1;
-        }
-    }
-
-    // (3b) Exact linear American fixed-K calendar constraints across all common listed strikes
-    if let Some(eep) = premiums.filter(|_| spec.is_american() && !spec.is_futures() && n > 1) {
-        let mut by_exp_kt: BTreeMap<(usize, u64, bool), usize> = BTreeMap::new();
-        let mut keys_by_exp: Vec<BTreeSet<(u64, bool)>> = vec![BTreeSet::new(); n];
-        for (i, row) in chain.rows.iter().enumerate() {
-            let j = row.expiry;
-            let kb = row.k.to_bits();
-            by_exp_kt.insert((j, kb, row.is_call), i);
-            keys_by_exp[j].insert((kb, row.is_call));
-        }
-        for j in 0..(n - 1) {
-            let aj = carry.a[j];
-            let aj1 = carry.a[j + 1];
-            let fj = carry.f[j];
-            let fj1 = carry.f[j + 1];
-            let inv_a = 1.0 / aj;
-            for &(kb, is_c) in keys_by_exp[j].intersection(&keys_by_exp[j + 1]) {
-                let k_val = f64::from_bits(kb);
-                let xj = k_val / fj;
-                let xj1 = k_val / fj1;
-                if !(xj >= x0 && xj <= x_end && xj1 >= x0 && xj1 <= x_end) {
-                    continue;
-                }
-                // Deep-ITM American puts are exercised near-immediately (dEEP/dP_eu ≈ -1),
-                // so freezing EEP from the previous iteration creates a spurious one-way upward
-                // ratchet on the paired OTM call C_{j+1}(K). Mirror the q_items ITM exclusion.
-                if !is_c && xj1 > 1.03 {
-                    continue;
-                }
-                let ej = eep[by_exp_kt[&(j, kb, is_c)]];
-                let ej1 = eep[by_exp_kt[&(j + 1, kb, is_c)]];
-
-                let s0_i = x_grid
-                    .partition_point(|&v| v <= xj)
-                    .saturating_sub(1)
-                    .min(m - 2);
-                let hs0 = h[s0_i];
-                let t0 = (xj - x_grid[s0_i]) / hs0;
-                let omt0 = 1.0 - t0;
-                let u2 = (hs0 * hs0 / 6.0) * (omt0 * omt0 * omt0 - omt0);
-                let u3 = (hs0 * hs0 / 6.0) * (t0 * t0 * t0 - t0);
-
-                let s1_i = x_grid
-                    .partition_point(|&v| v <= xj1)
-                    .saturating_sub(1)
-                    .min(m - 2);
-                let hs1 = h[s1_i];
-                let t1 = (xj1 - x_grid[s1_i]) / hs1;
-                let omt1 = 1.0 - t1;
-                let v2 = (hs1 * hs1 / 6.0) * (omt1 * omt1 * omt1 - omt1);
-                let v3 = (hs1 * hs1 / 6.0) * (t1 * t1 * t1 - t1);
-
-                let rhs = (ej1 - ej)
-                    + if is_c {
-                        0.0
-                    } else {
-                        aj1 * (xj1 - 1.0) - aj * (xj - 1.0)
-                    };
-                let ratio = aj1 * inv_a;
-                in_triplets.push((n_in_base, ic(j, s0_i), omt0));
-                in_triplets.push((n_in_base, ic(j, s0_i + 1), t0));
-                in_triplets.push((n_in_base, if_(j, s0_i), u2));
-                in_triplets.push((n_in_base, if_(j, s0_i + 1), u3));
-                in_triplets.push((n_in_base, ic(j + 1, s1_i), -ratio * omt1));
-                in_triplets.push((n_in_base, ic(j + 1, s1_i + 1), -ratio * t1));
-                in_triplets.push((n_in_base, if_(j + 1, s1_i), -ratio * v2));
-                in_triplets.push((n_in_base, if_(j + 1, s1_i + 1), -ratio * v3));
-                in_b.push(rhs * inv_a);
-                n_in_base += 1;
-            }
-        }
-    }
-
-    // (4) Quote ask & bid constraints + slack >= 0
-    for (ai, &qi) in ask_idx.iter().enumerate() {
-        let it = &q_items[qi];
-        let col_p = n_spline + ai;
-        in_triplets.push((n_in_base, ic(it.j, it.seg), it.w0));
-        in_triplets.push((n_in_base, ic(it.j, it.seg + 1), it.w1));
-        in_triplets.push((n_in_base, if_(it.j, it.seg), it.w2));
-        in_triplets.push((n_in_base, if_(it.j, it.seg + 1), it.w3));
-        in_triplets.push((n_in_base, col_p, -1.0));
-        in_b.push(it.a_call);
-        n_in_base += 1;
-
-        in_triplets.push((n_in_base, col_p, -1.0));
-        in_b.push(0.0);
-        n_in_base += 1;
-    }
-
-    for (bi, &qi) in bid_idx.iter().enumerate() {
-        let it = &q_items[qi];
-        let col_n = n_spline + n_ask + bi;
-        in_triplets.push((n_in_base, ic(it.j, it.seg), -it.w0));
-        in_triplets.push((n_in_base, ic(it.j, it.seg + 1), -it.w1));
-        in_triplets.push((n_in_base, if_(it.j, it.seg), -it.w2));
-        in_triplets.push((n_in_base, if_(it.j, it.seg + 1), -it.w3));
-        in_triplets.push((n_in_base, col_n, -1.0));
-        in_b.push(-it.b_call);
-        n_in_base += 1;
-
-        in_triplets.push((n_in_base, col_n, -1.0));
-        in_b.push(0.0);
-        n_in_base += 1;
-    }
-
-    // Analytic sub-interval calendar cutting loop
-    let mut extra_cuts: Vec<(usize, f64)> = Vec::new();
+    // Refine only the calendar inequalities. The objective and all earlier rows stay fixed.
     let mut c_nodes = vec![0.0_f64; n * m];
     let mut f_nodes = vec![0.0_f64; n * m];
-    let mut ref_it = 0;
+    let mut refinements = 0;
     let final_status = loop {
-        let n_in = n_in_base + extra_cuts.len();
-        let n_rows_tot = n_eq + n_in;
+        let (solution, status) = constraints.solve(&p, &q, cfg.solver_tol)?;
+        grid.unpack_nodes(&solution, &mut c_nodes, &mut f_nodes);
 
-        let mut a_coo = CooBuilder::with_capacity(
-            n_rows_tot,
-            n_var,
-            eq_triplets.len() + in_triplets.len() + 8 * extra_cuts.len(),
-        );
-        for &(r, c, v) in &eq_triplets {
-            a_coo.push(r, c, v);
-        }
-        for &(r, c, v) in &in_triplets {
-            a_coo.push(r + n_eq, c, v);
-        }
-        let mut b_vec = Vec::with_capacity(n_rows_tot);
-        b_vec.extend_from_slice(&eq_b);
-        b_vec.extend_from_slice(&in_b);
-
-        for (ci, &(j, x_cut)) in extra_cuts.iter().enumerate() {
-            let row = n_eq + n_in_base + ci;
-            let seg = x_grid
-                .partition_point(|&v| v <= x_cut)
-                .saturating_sub(1)
-                .min(m - 2);
-            let hs = h[seg];
-            let t = (x_cut - x_grid[seg]) / hs;
-            let omt = 1.0 - t;
-            let w2 = (hs * hs / 6.0) * (omt * omt * omt - omt);
-            let w3 = (hs * hs / 6.0) * (t * t * t - t);
-            a_coo.push(row, ic(j, seg), omt);
-            a_coo.push(row, ic(j, seg + 1), t);
-            a_coo.push(row, if_(j, seg), w2);
-            a_coo.push(row, if_(j, seg + 1), w3);
-            a_coo.push(row, ic(j + 1, seg), -omt);
-            a_coo.push(row, ic(j + 1, seg + 1), -t);
-            a_coo.push(row, if_(j + 1, seg), -w2);
-            a_coo.push(row, if_(j + 1, seg + 1), -w3);
-            b_vec.push(0.0);
-        }
-
-        let a_csc = a_coo.into_csc();
-        let cones = [
-            SupportedConeT::ZeroConeT(n_eq),
-            SupportedConeT::NonnegativeConeT(n_in),
-        ];
-        let settings = DefaultSettingsBuilder::default()
-            .verbose(false)
-            .tol_gap_abs(cfg.solver_tol)
-            .tol_gap_rel(cfg.solver_tol)
-            .tol_feas(cfg.solver_tol)
-            .build()
-            .or_raise(|| UnfoldError::solver_failure("invalid spline QP settings"))?;
-
-        let mut solver = DefaultSolver::new(&p_csc, &q_vec, &a_csc, &b_vec, &cones, settings)
-            .or_raise(|| UnfoldError::solver_failure("spline QP solver initialization failed"))?;
-        solver.solve();
-        let status = SolverStatus::checked(
-            "spline QP",
-            solver.solution.status,
-            solver.solution.iterations,
-            &solver.solution.x,
-        )?;
-        let x_sol = &solver.solution.x;
-
-        for j in 0..n {
-            for i in 0..m {
-                c_nodes[j * m + i] = x_sol[ic(j, i)];
-                f_nodes[j * m + i] = x_sol[if_(j, i)].max(0.0);
-            }
-        }
-
-        if ref_it == cfg.max_cal_refinements {
+        if refinements == cfg.max_cal_refinements {
             break status;
         }
         let new_cuts = find_subinterval_calendar_violations(&x_grid, &c_nodes, &f_nodes, n, 1e-7);
         if new_cuts.is_empty() {
             break status;
         }
-        extra_cuts.extend(new_cuts);
-        ref_it += 1;
+        for (j, x) in new_cuts {
+            constraints.calendar_cut(grid, j, x);
+        }
+        refinements += 1;
     };
 
     let spline = SplineSolution {
         x_grid,
+        h,
         c_nodes,
         f_nodes,
-        left_tail_alpha: a_l,
-        right_tail_lambda: lam_r,
+        tails,
     };
     Ok((spline, final_status))
 }
