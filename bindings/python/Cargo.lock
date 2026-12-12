@@ -498,7 +498,7 @@ dependencies = [
 
 [[package]]
 name = "unfold-python"
-version = "0.1.0-dev.0"
+version = "0.1.0"
 dependencies = [
  "pyo3",
  "pythonize",

@@ -5,6 +5,10 @@ risk-neutral distributions. No third-party Python runtime dependencies.
 
 ## Quick start
 
+```sh
+python -m pip install unfold-py
+```
+
 ```python
 from unfold_py import call, put, unfold
 

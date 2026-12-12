@@ -1,8 +1,12 @@
 # Unfold for JavaScript and TypeScript
 
-Fit option quotes with [unfold-core 0.1.0](../../crates/unfold-core). Node.js and browsers use the same Wasm binary.
+Fit option quotes with [unfold-core 0.1.0](https://crates.io/crates/unfold-core/0.1.0). Node.js and browsers use the same Wasm binary.
 
 ## Quick start
+
+```sh
+npm install @everett-labs/unfold-js
+```
 
 ```ts
 import { call, init, put, unfold } from "@everett-labs/unfold-js";
@@ -38,7 +42,7 @@ In browsers, serve `dist/index.js` beside `dist/unfold.wasm` and import from `./
 Call `init()` once. `fit.free()` releases all views. Copied results remain usable.
 
 Maturities are in years. IV and rates are decimals. Missing values are `null`.
-See [carry.ts](examples/carry.ts) for implied dividends, early exercise and normalized prices.
+See [carry.ts](https://github.com/everett-labs/unfold/blob/main/bindings/wasm/examples/carry.ts) for implied dividends, early exercise and normalized prices.
 Rust errors expose `kind`, `message` and `causes` on `UnfoldError`.
 
 ## Run locally
@@ -57,4 +61,4 @@ npm start
 
 [Explorer](http://127.0.0.1:4173/) compares the five quote pairs with native Rust.
 Run `npm test` for Node and package checks, `npm run test:browser` for Chrome,
-or `npm run test:bindings` with [Python](../README.md#check-both-implementations).
+or `npm run test:bindings` with [Python](https://github.com/everett-labs/unfold/tree/main/bindings#check-both-implementations).
