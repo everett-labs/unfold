@@ -2,7 +2,7 @@
 
 Unfold turns raw option bids and asks into an arbitrage-free price surface and a price distribution for each expiry. With paired calls and puts, it needs no external forward curve or quoted volatilities.
 
-[![CI][ci-badge]][ci-url] [![Rust 1.85 or later][msrv-badge]][msrv-url] [![Apache-2.0 license][license-badge]][license-url]
+[![CI][ci-badge]][ci-url] [![crates.io][crates-badge]][crates-url] [![docs.rs][docs-badge]][docs-url] [![Rust 1.85 or later][msrv-badge]][msrv-url] [![Apache-2.0 license][license-badge]][license-url]
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="docs/images/option-chain-dark.png">
@@ -98,6 +98,10 @@ Licensed under the [Apache License, Version 2.0](LICENSE).
 
 [ci-badge]: https://img.shields.io/github/actions/workflow/status/everett-labs/unfold/ci.yml?branch=main&style=flat-square&label=CI
 [ci-url]: https://github.com/everett-labs/unfold/actions/workflows/ci.yml
+[crates-badge]: https://img.shields.io/crates/v/unfold-core?style=flat-square&label=crates.io
+[crates-url]: https://crates.io/crates/unfold-core
+[docs-badge]: https://img.shields.io/docsrs/unfold-core?style=flat-square&label=docs.rs
+[docs-url]: https://docs.rs/unfold-core/
 [msrv-badge]: https://img.shields.io/badge/Rust-1.85%2B-586474?style=flat-square&logo=rust&logoColor=white
 [msrv-url]: Cargo.toml
 [license-badge]: https://img.shields.io/badge/License-Apache--2.0-586474?style=flat-square
