@@ -120,6 +120,19 @@ impl Default for ContractSpec {
 impl ContractSpec {
     /// Build a custom specification. Futures-style margining requires a futures
     /// underlying. Inverse settlement requires European exercise on spot.
+    ///
+    /// Supported [`PremiumStyle`] values by contract type
+    ///
+    /// | Exercise   | Underlying | Settlement | `Upfront` | `FuturesStyle` |
+    /// |------------|------------|------------|:---------:|:--------------:|
+    /// | `European` | `Spot`     | `Linear`   |    Yes    |       No       |
+    /// | `American` | `Spot`     | `Linear`   |    Yes    |       No       |
+    /// | `European` | `Spot`     | `Inverse`  |    Yes    |       No       |
+    /// | `American` | `Spot`     | `Inverse`  |    No     |       No       |
+    /// | `European` | `Futures`  | `Linear`   |    Yes    |      Yes       |
+    /// | `American` | `Futures`  | `Linear`   |    Yes    |      Yes       |
+    /// | `European` | `Futures`  | `Inverse`  |    No     |       No       |
+    /// | `American` | `Futures`  | `Inverse`  |    No     |       No       |
     pub fn try_new(
         exercise: ExerciseStyle,
         underlying: UnderlyingKind,
