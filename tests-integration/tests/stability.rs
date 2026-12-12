@@ -53,7 +53,7 @@ fn load_fixture(name: &str) -> OptionChain {
 
 fn active_iv_grid(surf: &unfold_core::Surface, j: usize) -> Vec<f64> {
     let s_atm = surf.prior().theta[j].max(1e-8).sqrt();
-    let fj = surf.carry().f[j];
+    let fj = surf.carry().forwards()[j];
     (0..31)
         .map(|i| {
             let k = -1.5 * s_atm + (3.0 * s_atm) * (i as f64 / 30.0);
@@ -173,7 +173,7 @@ fn test_poison_quote_resilience() {
             .iter()
             .position(|e| e.maturity == base_out.surface.times()[j])
             .unwrap();
-        let fj = base_out.surface.carry().f[j];
+        let fj = base_out.surface.carry().forwards()[j];
         let base_iv = active_iv_grid(&base_out.surface, j);
 
         let cands: Vec<usize> = base_chain.expiries[exp]

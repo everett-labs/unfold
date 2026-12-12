@@ -174,12 +174,31 @@ fn verify_fixture(path: &Path) -> Result<(), String> {
 
     let carry = out.surface.carry();
     let prior = out.surface.prior();
+    let forwards = carry.forwards();
+    // Golden fixtures store the pricing convention D = 1 even when rates are unavailable.
+    // Recover the actual pricing scale from C(0) in that case.
+    let discounts: Vec<_> = forwards
+        .iter()
+        .enumerate()
+        .map(|(j, &f)| {
+            if let Some(d) = carry.discount_factors() {
+                d[j]
+            } else {
+                let scale = out.surface.european_price_slice_scalar(j, 0.0, true);
+                if fx.input.spec.is_inverse() {
+                    scale
+                } else {
+                    scale / f
+                }
+            }
+        })
+        .collect();
 
-    if carry.f.len() != exp.carry.f.len() || carry.d.len() != exp.carry.d.len() {
+    if forwards.len() != exp.carry.f.len() || discounts.len() != exp.carry.d.len() {
         errs.push(format!(
             "carry length mismatch: got F={} D={}, exp F={} D={}",
-            carry.f.len(),
-            carry.d.len(),
+            forwards.len(),
+            discounts.len(),
             exp.carry.f.len(),
             exp.carry.d.len()
         ));
@@ -189,13 +208,15 @@ fn verify_fixture(path: &Path) -> Result<(), String> {
     // Stage 1: Carry curve (F, D, S0)
     let mut max_f_rel = 0.0_f64;
     let mut max_d_abs = 0.0_f64;
-    let s0_rel = (carry.s0 - exp.carry.s0).abs() / exp.carry.s0.max(1e-8);
+    // The legacy internal schedule starts at F[0] when there is no spot.
+    let s0 = carry.spot().unwrap_or(forwards[0]);
+    let s0_rel = (s0 - exp.carry.s0).abs() / exp.carry.s0.max(1e-8);
     if !s0_rel.is_finite() || s0_rel > tol.carry_rel {
         errs.push(format!("S0 rel err {s0_rel:.2e} > {}", tol.carry_rel));
     }
     for j in 0..exp.carry.f.len() {
-        let f_rel = (carry.f[j] - exp.carry.f[j]).abs() / exp.carry.f[j].max(1e-8);
-        let d_abs = (carry.d[j] - exp.carry.d[j]).abs();
+        let f_rel = (forwards[j] - exp.carry.f[j]).abs() / exp.carry.f[j].max(1e-8);
+        let d_abs = (discounts[j] - exp.carry.d[j]).abs();
         update_max_checked(&mut max_f_rel, f_rel, "F rel err", &mut errs);
         update_max_checked(&mut max_d_abs, d_abs, "D abs err", &mut errs);
     }
@@ -247,7 +268,7 @@ fn verify_fixture(path: &Path) -> Result<(), String> {
             let d_got = out.surface.density_slice_scalar(j, x);
             let iv_got = out.surface.iv_slice_scalar(j, k).unwrap_or(f64::NAN);
             if iv_got.is_finite() {
-                let x_actual = k / carry.f[j];
+                let x_actual = k / forwards[j];
                 let c_actual = out.surface.normalized_call_slice_scalar(j, x_actual);
                 let c_rt = normalized_call_from_w(x_actual, iv_got * iv_got * tj);
                 let rt_err = (c_rt - c_actual).abs();
@@ -319,8 +340,7 @@ fn verify_fixture(path: &Path) -> Result<(), String> {
         ));
     }
     if extra.require_d_eq_1 {
-        let max_d1 = carry
-            .d
+        let max_d1 = discounts
             .iter()
             .map(|&d| (d - 1.0).abs())
             .fold(0.0_f64, f64::max);
@@ -331,18 +351,23 @@ fn verify_fixture(path: &Path) -> Result<(), String> {
         }
     }
     if extra.expect_div_detected {
-        let max_div = carry.div_pv_steps.iter().copied().fold(0.0_f64, f64::max);
-        if max_div <= 1e-3 * carry.s0 {
+        let max_div = carry
+            .dividend_pv_steps()
+            .unwrap()
+            .iter()
+            .copied()
+            .fold(0.0_f64, f64::max);
+        if max_div <= 1e-3 * s0 {
             errs.push(format!("expected discrete dividend, max_div={max_div:.4}"));
         }
     }
     if let Some(exp_f0) = extra.expected_f0 {
         let f_tol = extra.f0_tol_rel.or(extra.f_tol_rel).unwrap_or(0.01);
-        let rel = (carry.f[0] - exp_f0).abs() / exp_f0;
+        let rel = (forwards[0] - exp_f0).abs() / exp_f0;
         if rel > f_tol {
             errs.push(format!(
                 "F0={} deviates from expected {exp_f0} (rel={rel:.4} > {f_tol})",
-                carry.f[0]
+                forwards[0]
             ));
         }
     }
@@ -363,7 +388,7 @@ fn verify_fixture(path: &Path) -> Result<(), String> {
         }
     }
     if extra.require_right_skew {
-        let f0 = carry.f[0];
+        let f0 = forwards[0];
         let iv_lo = out
             .surface
             .iv_slice_scalar(0, 0.90 * f0)

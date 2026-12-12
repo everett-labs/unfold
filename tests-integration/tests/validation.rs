@@ -20,6 +20,7 @@ use std::path::Path;
 use serde::Deserialize;
 use unfold_core::AmericanConfig;
 use unfold_core::CarryConfig;
+use unfold_core::CarrySource;
 use unfold_core::ContractSpec;
 use unfold_core::Engine;
 use unfold_core::ErrorKind;
@@ -96,8 +97,11 @@ fn test_reversed_expiries_preserve_forwards_and_prices() {
     assert_eq!(base.times(), reversed.times());
     assert_eq!(base.expiries(), reversed.expiries());
     let mut max_diff = 0.0_f64;
-    for (j, &f) in base.carry().f.iter().enumerate() {
-        assert!((f - reversed.carry().f[j]).abs() < 1e-6, "expiry {j}");
+    for (j, &f) in base.carry().forwards().iter().enumerate() {
+        assert!(
+            (f - reversed.carry().forwards()[j]).abs() < 1e-6,
+            "expiry {j}"
+        );
         for k in [0.9 * f, f, 1.1 * f] {
             let diff = (base.european_price_slice_scalar(j, k, true)
                 - reversed.european_price_slice_scalar(j, k, true))
@@ -151,7 +155,7 @@ fn test_american_batch_preserves_order_and_repeated_contracts() {
 fn test_inverse_parity_and_strike_density_moments() {
     let chain = load_fixture("SYN_CRYPTO_INVERSE_PURE");
     let surface = unfold(&chain).unwrap().surface;
-    for (j, &f) in surface.carry().f.iter().enumerate() {
+    for (j, &f) in surface.carry().forwards().iter().enumerate() {
         for k in [0.8 * f, f, 1.2 * f] {
             let call = surface.european_price_slice_scalar(j, k, true);
             let put = surface.european_price_slice_scalar(j, k, false);
@@ -344,7 +348,7 @@ fn test_config_overrides_reach_the_fit() {
     };
     let fit = unfold_with(&chain, &cfg).unwrap();
     assert_eq!(fit.diagnostics.eep_iterations, 2);
-    let rates = &fit.surface.carry().r;
+    let rates = fit.surface.carry().zero_rates().unwrap();
     assert!(rates.iter().any(|&r| r < 0.0));
     assert!(rates.iter().all(|&r| r <= 0.025 + 1e-8));
 }
@@ -501,8 +505,14 @@ fn test_engine_matches_one_shot_fits() {
     assert_eq!(engine.config().carry.max_rate, 0.005);
     let reused = engine.fit(&chain).unwrap();
     assert!(reused.audit.is_none());
-    assert_ne!(custom.surface.carry().d, default.surface.carry().d);
-    assert_eq!(reused.surface.carry().d, custom.surface.carry().d);
+    assert_ne!(
+        custom.surface.carry().discount_factors(),
+        default.surface.carry().discount_factors()
+    );
+    assert_eq!(
+        reused.surface.carry().discount_factors(),
+        custom.surface.carry().discount_factors()
+    );
     assert_eq!(reused.surface.c_nodes(), custom.surface.c_nodes());
     assert_eq!(reused.surface.f_nodes(), custom.surface.f_nodes());
 }
@@ -567,15 +577,127 @@ fn test_skipped_audit_returns_none() {
 }
 
 #[test]
+fn carry_columns_follow_contract_and_maturity_order() {
+    for (name, has_discount, has_yield, has_spot) in [
+        ("EXT_BIMODAL_EVENT", true, true, true),
+        ("EXT_LIMIT_UP_FUT", true, false, false),
+        ("SYN_FUTURES_STYLE_MARGIN", false, false, false),
+        ("SYN_CRYPTO_INVERSE_PURE", false, false, true),
+    ] {
+        let mut chain = load_fixture(name);
+        chain.expiries.reverse();
+        let fit = unfold(&chain).unwrap();
+        let curve = fit.surface.carry();
+        let n = chain.expiries.len();
+        assert_eq!(curve.maturities(), fit.surface.times());
+        assert_eq!(curve.labels(), fit.surface.expiries());
+        assert_eq!(curve.forwards().len(), n);
+        assert_eq!(curve.sources().len(), n);
+        assert_eq!(curve.parity_conflict_ticks().len(), n);
+        assert_eq!(curve.spot().is_some(), has_spot);
+        assert_eq!(curve.discount_factors().is_some(), has_discount);
+        assert_eq!(curve.prepaid_forwards().is_some(), has_discount);
+        assert_eq!(curve.zero_rates().is_some(), has_discount);
+        assert_eq!(curve.implied_yields().is_some(), has_yield);
+        assert_eq!(curve.dividend_pv_steps().is_some(), has_yield);
+        for (j, e) in chain.expiries.iter().rev().enumerate() {
+            assert_eq!(curve.labels()[j], e.label);
+            assert_eq!(curve.maturities()[j], e.maturity);
+            if let Some(d) = curve.discount_factors() {
+                let a = curve.prepaid_forwards().unwrap()[j];
+                assert_eq!(curve.forwards()[j], a / d[j]);
+                assert_eq!(curve.zero_rates().unwrap()[j], -d[j].ln() / e.maturity);
+                if let Some(q) = curve.implied_yields() {
+                    assert_eq!(q[j], -(a / curve.spot().unwrap()).ln() / e.maturity);
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn futures_sources_distinguish_active_and_disabled_anchors() {
+    let mut chain = load_fixture("SYN_FUTURES_STYLE_MARGIN");
+    chain.expiries[1].public_forward = None;
+    chain.expiries[2].public_forward = Some(120.0);
+    let fit = unfold(&chain).unwrap();
+    for (j, source) in fit.surface.carry().sources().iter().enumerate() {
+        let CarrySource::JointFit {
+            parity_pairs,
+            public_forward_weight,
+        } = *source
+        else {
+            panic!("expected joint fit for futures");
+        };
+        assert!(parity_pairs > 0);
+        match j {
+            0 => assert!(public_forward_weight.unwrap() > 0.0),
+            1 => assert_eq!(public_forward_weight, None),
+            _ => assert_eq!(public_forward_weight, Some(0.0)),
+        }
+    }
+}
+
+#[test]
+fn inverse_sources_distinguish_missing_data_fallbacks() {
+    let mut chain = load_fixture("SYN_CRYPTO_INVERSE_PURE");
+    for e in &mut chain.expiries {
+        e.quotes.retain(|q| q.kind == OptionKind::Call);
+    }
+    let fit = unfold(&chain).unwrap();
+    let curve = fit.surface.carry();
+    assert_eq!(curve.spot(), chain.spot_ref);
+    assert_eq!(curve.forwards(), &[chain.spot_ref.unwrap(); 3]);
+    assert_eq!(curve.sources(), &[CarrySource::SpotReference; 3]);
+
+    chain.spot_ref = None;
+    chain.expiries[0].public_forward = Some(50_000.0);
+    chain.expiries[2].public_forward = Some(51_000.0);
+    let fit = unfold(&chain).unwrap();
+    let curve = fit.surface.carry();
+    assert_eq!(curve.spot(), None);
+    assert_eq!(
+        curve.sources(),
+        &[
+            CarrySource::PublicForward,
+            CarrySource::Interpolated,
+            CarrySource::PublicForward
+        ]
+    );
+    let t = curve.maturities();
+    let w = (t[1] - t[0]) / (t[2] - t[0]);
+    assert!((curve.forwards()[1] - 50_000.0 * 1.02_f64.powf(w)).abs() < 1e-8);
+
+    chain.expiries[0].public_forward = None;
+    let fit = unfold(&chain).unwrap();
+    assert_eq!(
+        fit.surface.carry().sources(),
+        &[
+            CarrySource::FlatExtrapolation,
+            CarrySource::FlatExtrapolation,
+            CarrySource::PublicForward
+        ]
+    );
+}
+
+#[test]
 fn test_inverse_partial_public_forward_uses_parity_for_missing_expiries() {
     let mut chain = load_fixture("SYN_CRYPTO_INVERSE_PURE");
     let base_out = unfold(&chain).expect("baseline inverse fit");
-    let f_base = base_out.surface.carry().f.clone();
+    let f_base = base_out.surface.carry().forwards();
 
     // Supply public_forward ONLY on expiry 0
     chain.expiries[0].public_forward = Some(f_base[0]);
     let mixed_out = unfold(&chain).expect("mixed inverse fit");
-    let f_mixed = &mixed_out.surface.carry().f;
+    let f_mixed = mixed_out.surface.carry().forwards();
+    assert_eq!(
+        mixed_out.surface.carry().sources(),
+        &[
+            CarrySource::PublicForward,
+            CarrySource::InverseParity,
+            CarrySource::InverseParity
+        ]
+    );
 
     // Later expiries must still match parity forwards (NOT flat-extrapolated to f_base[0])
     for j in 0..f_base.len() {
@@ -614,7 +736,7 @@ fn test_iv_slice_scalar_strict_inversion() {
     let chain = load_fixture("EXT_BIMODAL_EVENT");
     let out = unfold(&chain).expect("bimodal fit");
     let surf = &out.surface;
-    let f0 = surf.carry().f[0];
+    let f0 = surf.carry().forwards()[0];
     let t0 = surf.times()[0];
 
     // Non-positive or non-finite strike returns None
@@ -827,8 +949,14 @@ fn assert_same_fit_when_relabelled(chain: &OptionChain, relabelled: &OptionChain
         base.diagnostics.inside_pct,
         other.diagnostics.inside_pct
     );
-    assert_eq!(base.surface.carry().f, other.surface.carry().f);
-    assert_eq!(base.surface.carry().d, other.surface.carry().d);
+    assert_eq!(
+        base.surface.carry().forwards(),
+        other.surface.carry().forwards()
+    );
+    assert_eq!(
+        base.surface.carry().discount_factors(),
+        other.surface.carry().discount_factors()
+    );
     assert_eq!(base.diagnostics.inside_pct, other.diagnostics.inside_pct);
     for (j, expiry) in chain.expiries.iter().enumerate() {
         let contracts: Vec<_> = expiry
@@ -958,8 +1086,16 @@ fn test_quote_selection_contract_default_resolves_per_chain() {
             },
         )
         .unwrap();
-        assert_eq!(base.surface.carry().f, explicit.surface.carry().f, "{name}");
-        assert_eq!(base.surface.carry().d, explicit.surface.carry().d, "{name}");
+        assert_eq!(
+            base.surface.carry().forwards(),
+            explicit.surface.carry().forwards(),
+            "{name}"
+        );
+        assert_eq!(
+            base.surface.carry().discount_factors(),
+            explicit.surface.carry().discount_factors(),
+            "{name}"
+        );
         assert_eq!(base.surface.x_grid(), explicit.surface.x_grid(), "{name}");
         assert_eq!(base.surface.c_nodes(), explicit.surface.c_nodes(), "{name}");
         assert_eq!(base.surface.f_nodes(), explicit.surface.f_nodes(), "{name}");
@@ -1002,11 +1138,17 @@ fn test_quote_selection_preserves_european_carry_and_drives_evaluation() {
         let otm = fit(QuoteSelection::OtmOnly);
         assert_eq!(all.surface.quote_selection(), QuoteSelection::All);
         assert_eq!(otm.surface.quote_selection(), QuoteSelection::OtmOnly);
-        assert_eq!(all.surface.carry().f, otm.surface.carry().f);
-        assert_eq!(all.surface.carry().d, otm.surface.carry().d);
+        assert_eq!(
+            all.surface.carry().forwards(),
+            otm.surface.carry().forwards()
+        );
+        assert_eq!(
+            all.surface.carry().discount_factors(),
+            otm.surface.carry().discount_factors()
+        );
         let mut n_all = 0;
         let mut n_otm = 0;
-        for (e, &f) in chain.expiries.iter().zip(&all.surface.carry().f) {
+        for (e, &f) in chain.expiries.iter().zip(all.surface.carry().forwards()) {
             for q in e.quotes.iter().filter(|q| q.has_bid_and_ask()) {
                 n_all += 1;
                 if (q.kind == OptionKind::Call) == (q.strike / f >= 1.0 - 1e-12) {

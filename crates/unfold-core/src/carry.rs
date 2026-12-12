@@ -26,10 +26,9 @@ use clarabel::solver::SolverStatus;
 use clarabel::solver::SupportedConeT;
 use exn::ResultExt;
 use exn::bail;
-use serde::Deserialize;
-use serde::Serialize;
 
 use crate::black::interp_clamped;
+use crate::chain::ContractSpec;
 use crate::chain::PreparedChain;
 use crate::error::Result;
 use crate::error::UnfoldError;
@@ -77,25 +76,111 @@ pub(crate) fn ensure_solver_ok(
     Ok(())
 }
 
-/// Implied discount factor D(T), prepaid forward A(T), forward F(T) = A(T)/D(T), and discrete
-/// dividends.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+/// How a forward at one fitted maturity was obtained.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum CarrySource {
+    /// Joint fit across maturities for linear contracts.
+    JointFit {
+        /// Number of call/put pairs used at this maturity, possibly zero.
+        parity_pairs: usize,
+        /// Penalty weight on the published futures price. Zero disables the penalty.
+        /// Absent when no futures price was supplied.
+        public_forward_weight: Option<f64>,
+    },
+    /// Published forward used directly for an inverse contract.
+    PublicForward,
+    /// Inverse call/put parity, C - P = 1 - K/F.
+    InverseParity,
+    /// Missing inverse forward filled by log-linear interpolation.
+    Interpolated,
+    /// Missing inverse forward filled from the nearest endpoint.
+    FlatExtrapolation,
+    /// No usable inverse forwards or pairs at any maturity.
+    SpotReference,
+}
+
+/// Fitted carry in ascending maturity order. All columns share the same indices.
+///
+/// An unavailable column means the contract does not identify that quantity.
+/// See [`Self::sources`] for the evidence used at individual maturities.
+#[derive(Debug, Clone)]
 pub struct CarryCurve {
-    pub expiries: Vec<Option<String>>,
-    pub times: Vec<f64>,
-    pub d: Vec<f64>,
-    pub a: Vec<f64>,
-    pub f: Vec<f64>,
-    pub r: Vec<f64>,
-    pub q: Vec<f64>,
-    pub s0: f64,
-    pub parity_conflict_ticks: Vec<f64>,
-    pub div_pv_steps: Vec<f64>,
-    pub q_cont: Vec<f64>,
-    pub source: String,
+    spec: ContractSpec,
+    pub(crate) expiries: Vec<Option<String>>,
+    pub(crate) times: Vec<f64>,
+    pub(crate) d: Vec<f64>,
+    pub(crate) a: Vec<f64>,
+    pub(crate) f: Vec<f64>,
+    pub(crate) r: Vec<f64>,
+    pub(crate) q: Vec<f64>,
+    // Pricing schedules need a numeric starting value even when spot is unavailable.
+    pub(crate) s0: f64,
+    spot: Option<f64>,
+    pub(crate) parity_conflict_ticks: Vec<f64>,
+    div_pv_steps: Vec<f64>,
+    pub(crate) q_cont: Vec<f64>,
+    sources: Vec<CarrySource>,
 }
 
 impl CarryCurve {
+    /// Expiry labels supplied with the quotes, ordered by maturity.
+    pub fn labels(&self) -> &[Option<String>] {
+        &self.expiries
+    }
+
+    /// Times to expiry in years.
+    pub fn maturities(&self) -> &[f64] {
+        &self.times
+    }
+
+    /// Fitted spot for linear spot options, the supplied spot reference for
+    /// inverse options, and `None` for futures.
+    pub fn spot(&self) -> Option<f64> {
+        self.spot
+    }
+
+    /// Forward prices F(T).
+    pub fn forwards(&self) -> &[f64] {
+        &self.f
+    }
+
+    /// Discount factors D(T) for upfront linear contracts.
+    pub fn discount_factors(&self) -> Option<&[f64]> {
+        (!self.spec.is_inverse() && !self.spec.is_futures_style_margin()).then_some(&self.d)
+    }
+
+    /// Prepaid forwards A(T) = D(T) F(T) for upfront linear contracts.
+    pub fn prepaid_forwards(&self) -> Option<&[f64]> {
+        self.discount_factors().map(|_| self.a.as_slice())
+    }
+
+    /// Continuously compounded zero rates -ln(D(T)) / T for upfront linear contracts.
+    pub fn zero_rates(&self) -> Option<&[f64]> {
+        self.discount_factors().map(|_| self.r.as_slice())
+    }
+
+    /// Total implied yields -ln(A(T) / S₀) / T, including discrete dividends.
+    /// Only available for linear spot options.
+    pub fn implied_yields(&self) -> Option<&[f64]> {
+        (!self.spec.is_inverse() && !self.spec.is_futures()).then_some(&self.q)
+    }
+
+    /// Present value of discrete dividends between consecutive maturities,
+    /// starting at time zero. Only available for linear spot options.
+    pub fn dividend_pv_steps(&self) -> Option<&[f64]> {
+        self.implied_yields().map(|_| self.div_pv_steps.as_slice())
+    }
+
+    /// Estimated parity conflict in ticks for each maturity.
+    pub fn parity_conflict_ticks(&self) -> &[f64] {
+        &self.parity_conflict_ticks
+    }
+
+    /// Origin of each forward, including any missing-data fallback.
+    pub fn sources(&self) -> &[CarrySource] {
+        &self.sources
+    }
+
     /// Return `(tau_k, cash_div_k)` discrete ex-dividends occurring strictly before expiry `j`.
     ///
     /// Each discrete dividend event has a single expiry-independent ex-date `tau_k` and cash
@@ -124,7 +209,7 @@ impl CarryCurve {
     }
 
     /// Return time-consistent `(t_knots, D_knots, A_tilde_knots)` starting at `t = 0`.
-    pub fn term_schedule(&self) -> (Vec<f64>, Vec<f64>, Vec<f64>) {
+    pub(crate) fn term_schedule(&self) -> (Vec<f64>, Vec<f64>, Vec<f64>) {
         let n = self.times.len();
         let mut t_k = Vec::with_capacity(n + 1);
         let mut d_k = Vec::with_capacity(n + 1);
@@ -249,16 +334,15 @@ fn solve_inverse_carry(
     let mut f_vec = vec![f64::NAN; n];
     let mut conflicts = vec![0.0; n];
 
-    let mut pub_count = 0usize;
+    let mut sources = vec![CarrySource::SpotReference; n];
     for (j, e) in chain.expiries.iter().enumerate() {
         if let Some(f) = e.public_forward {
             f_vec[j] = f;
-            pub_count += 1;
+            sources[j] = CarrySource::PublicForward;
         }
     }
 
-    let mut parity_count = 0usize;
-    if pub_count < n {
+    if f_vec.iter().any(|f| !f.is_finite()) {
         // Estimate missing expiries per-expiry from two-sided C/P pairs
         // (K, th_lo, th_hi, th_mid, w)
         type InverseBound = (f64, f64, f64, f64, f64);
@@ -348,7 +432,7 @@ fn solve_inverse_carry(
                 best_th
             };
             f_vec[j] = 1.0 / th_star.max(1e-12);
-            parity_count += 1;
+            sources[j] = CarrySource::InverseParity;
         }
     }
 
@@ -370,26 +454,18 @@ fn solve_inverse_carry(
         for j in 0..n {
             if !f_vec[j].is_finite() {
                 f_vec[j] = interp_clamped(times[j], &vt, &vlf).exp();
+                sources[j] = if times[j] < vt[0] || times[j] > vt[vt.len() - 1] {
+                    CarrySource::FlatExtrapolation
+                } else {
+                    CarrySource::Interpolated
+                };
             }
         }
     }
 
-    let source = if pub_count == n {
-        "public_forward".to_string()
-    } else if pub_count == 0 {
-        "inverse_quote_parity".to_string()
-    } else if parity_count > 0 {
-        "hybrid_inverse_forward".to_string()
-    } else {
-        "public_forward".to_string()
-    };
-
     let d = vec![1.0; n];
     let a = f_vec.clone();
-    let s0 = chain
-        .spot_ref
-        .filter(|&v| v.is_finite() && v > 0.0)
-        .unwrap_or(f_vec[0]);
+    let s0 = chain.spot_ref.unwrap_or(f_vec[0]);
     let r = vec![0.0; n];
     let q: Vec<f64> = (0..n)
         .map(|j| -((f_vec[j] / s0).max(1e-12)).ln() / times[j].max(1e-8))
@@ -409,7 +485,9 @@ fn solve_inverse_carry(
         parity_conflict_ticks: conflicts,
         div_pv_steps,
         q_cont,
-        source,
+        spec: chain.spec,
+        spot: chain.spot_ref,
+        sources,
     })
 }
 
@@ -1010,7 +1088,14 @@ pub(crate) fn estimate_carry(
         parity_conflict_ticks: conflicts,
         div_pv_steps: div_steps,
         q_cont: q_cont_est,
-        source: "quote_lp".to_string(),
+        spec,
+        spot: (!is_futures).then_some(s0_est),
+        sources: (0..n)
+            .map(|j| CarrySource::JointFit {
+                parity_pairs: pairs_by_exp[j].len(),
+                public_forward_weight: pub_f[j].is_finite().then_some(fut_anchor_w[j]),
+            })
+            .collect(),
     })
 }
 
