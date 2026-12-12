@@ -193,10 +193,10 @@ fn median_vec(mut v: Vec<f64>) -> f64 {
 }
 
 /// Fit pooled 4-parameter dimensionless IV-Wing prior purely from bid/ask quotes.
-pub fn fit_wing_prior(
+pub(crate) fn fit_wing_prior(
     chain: &OptionChain,
     carry: &CarryCurve,
-    eep_by_id: Option<&HashMap<String, f64>>,
+    premiums: Option<&[f64]>,
     cfg: &PriorConfig,
 ) -> Result<WingPrior> {
     let n = carry.expiries.len();
@@ -216,8 +216,8 @@ pub fn fit_wing_prior(
     let mut by_exp: Vec<Vec<PriorObs>> = vec![Vec::new(); n];
     let mut total_obs = 0usize;
 
-    for row in &chain.rows {
-        if !row.is_two_sided() || static_outliers.contains(&row.contract_id) {
+    for (i, row) in chain.rows.iter().enumerate() {
+        if !row.is_two_sided() || static_outliers.contains(&i) {
             continue;
         }
         let Some(&j) = exp_to_idx.get(row.expiry.as_str()) else {
@@ -231,9 +231,7 @@ pub fn fit_wing_prior(
             continue;
         }
         let aj = if is_inverse { 1.0 } else { carry.a[j] };
-        let eep = eep_by_id
-            .and_then(|m| m.get(&row.contract_id).copied())
-            .unwrap_or(0.0);
+        let eep = premiums.map_or(0.0, |v| v[i]);
         let bid_e = (row.bid - eep).max(0.0);
         let ask_e = (row.ask - eep).max(bid_e);
         let mid_e = 0.5 * (bid_e + ask_e);

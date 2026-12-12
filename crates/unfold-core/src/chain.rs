@@ -234,6 +234,7 @@ impl ContractSpec {
 /// Single option contract bid/ask quote.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct QuoteRow {
+    /// Display identifier for diagnostics. May be empty or repeated across quotes.
     #[serde(alias = "id")]
     pub contract_id: String,
     pub expiry: String,
@@ -382,6 +383,29 @@ impl OptionChain {
         }
 
         Ok(())
+    }
+
+    /// Pair two-sided calls and puts by expiry and strike. Keep original row indices
+    /// through grouping so each leg retains its own early-exercise premium.
+    pub(crate) fn paired_rows(
+        &self,
+        exp_to_idx: &HashMap<&str, usize>,
+    ) -> impl Iterator<Item = (usize, usize, usize)> {
+        let mut pairs = BTreeMap::new();
+        for (i, row) in self.rows.iter().enumerate() {
+            if row.is_two_sided() {
+                let j = exp_to_idx[row.expiry.as_str()];
+                let pair = pairs.entry((j, row.k.to_bits())).or_insert((None, None));
+                if row.is_call {
+                    pair.0 = Some(i);
+                } else {
+                    pair.1 = Some(i);
+                }
+            }
+        }
+        pairs
+            .into_iter()
+            .filter_map(|((j, _), (call, put))| Some((j, call?, put?)))
     }
 
     /// Return sorted unique `(expiry_label, T)` pairs ordered by ascending maturity `T`.

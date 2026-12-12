@@ -421,10 +421,9 @@ fn solve_inverse_carry(
 
 /// Estimate per-expiry D(T), A(T), F(T), and sparse discrete ex-dividends purely from bid/ask
 /// quotes.
-pub fn estimate_carry(
+pub(crate) fn estimate_carry(
     chain: &OptionChain,
-    eep_c: Option<&HashMap<String, f64>>,
-    eep_p: Option<&HashMap<String, f64>>,
+    premiums: Option<&[f64]>,
     allow_negative_rates: bool,
     max_rate: f64,
     atm_focus: bool,
@@ -449,7 +448,7 @@ pub fn estimate_carry(
 
     let is_futures = spec.is_futures();
     let is_amer_spot = spec.is_american() && !is_futures;
-    let is_pass0 = eep_c.is_none() && eep_p.is_none();
+    let is_pass0 = premiums.is_none();
 
     let mut pub_f = vec![f64::NAN; n];
     if is_futures {
@@ -466,29 +465,9 @@ pub fn estimate_carry(
         }
     }
 
-    // Group two-sided C/P pairs per expiry and strike
-    type QuotePairMap<'a> = BTreeMap<(usize, u64), (Option<&'a QuoteRow>, Option<&'a QuoteRow>)>;
-    let mut grouped: QuotePairMap<'_> = BTreeMap::new();
-    for row in &chain.rows {
-        let j = exp_to_idx[row.expiry.as_str()];
-        let entry = grouped.entry((j, row.k.to_bits())).or_insert((None, None));
-        if row.is_call {
-            entry.0 = Some(row);
-        } else {
-            entry.1 = Some(row);
-        }
-    }
-
-    let mut raw_by_exp: Vec<Vec<(f64, &QuoteRow, &QuoteRow)>> = vec![Vec::new(); n];
-    for ((j, _), (c_opt, p_opt)) in grouped {
-        if let (Some(cr), Some(pr)) = (c_opt, p_opt) {
-            if cr.is_two_sided() && pr.is_two_sided() {
-                raw_by_exp[j].push((cr.k, cr, pr));
-            }
-        }
-    }
-    for list in &mut raw_by_exp {
-        list.sort_by(|a, b| a.0.total_cmp(&b.0));
+    let mut raw_by_exp = vec![Vec::new(); n];
+    for (j, call, put) in chain.paired_rows(&exp_to_idx) {
+        raw_by_exp[j].push((chain.rows[call].k, call, put));
     }
 
     let mut rough_f = vec![f64::NAN; n];
@@ -496,7 +475,8 @@ pub fn estimate_carry(
         if !raw_by_exp[j].is_empty() {
             let mut best_diff = f64::INFINITY;
             let mut best_f = f64::NAN;
-            for &(k, cr, pr) in &raw_by_exp[j] {
+            for &(k, call, put) in &raw_by_exp[j] {
+                let (cr, pr) = (&chain.rows[call], &chain.rows[put]);
                 let md = 0.5 * (cr.bid + cr.ask) - 0.5 * (pr.bid + pr.ask);
                 if md.abs() < best_diff {
                     best_diff = md.abs();
@@ -545,7 +525,8 @@ pub fn estimate_carry(
                 let pf = pub_f[j];
                 let d_approx = (-0.02 * times[j]).exp();
                 let mut viols = Vec::new();
-                for &(k, cr, pr) in &raw_by_exp[j] {
+                for &(k, call, put) in &raw_by_exp[j] {
+                    let (cr, pr) = (&chain.rows[call], &chain.rows[put]);
                     if (k.max(1e-8) / rough_f[j].max(1e-8)).ln().abs() > 0.12 {
                         continue;
                     }
@@ -585,7 +566,8 @@ pub fn estimate_carry(
             rough_f[j]
         };
 
-        for &(k, c_row, p_row) in &raw_by_exp[j] {
+        for &(k, call, put) in &raw_by_exp[j] {
+            let (c_row, p_row) = (&chain.rows[call], &chain.rows[put]);
             let cm = 0.5 * (c_row.bid + c_row.ask);
             let pm = 0.5 * (p_row.bid + p_row.ask);
 
@@ -631,12 +613,8 @@ pub fn estimate_carry(
                 }
             }
 
-            let ec = eep_c
-                .and_then(|m| m.get(&c_row.contract_id).copied())
-                .unwrap_or(0.0);
-            let ep = eep_p
-                .and_then(|m| m.get(&p_row.contract_id).copied())
-                .unwrap_or(0.0);
+            let ec = premiums.map_or(0.0, |v| v[call]);
+            let ep = premiums.map_or(0.0, |v| v[put]);
 
             if is_amer_spot && !is_pass0 && k > s_ref_global * 1.05 {
                 let put_tv = (pm - (k - s_ref_global).max(0.0)).max(0.0);
@@ -660,13 +638,10 @@ pub fn estimate_carry(
         if pairs_by_exp[j].is_empty() && !raw_by_exp[j].is_empty() {
             let mut ranked = raw_by_exp[j].clone();
             ranked.sort_by(|a, b| (a.0 - fj_ref).abs().total_cmp(&(b.0 - fj_ref).abs()));
-            for &(k, c_row, p_row) in ranked.iter().take(5) {
-                let ec = eep_c
-                    .and_then(|m| m.get(&c_row.contract_id).copied())
-                    .unwrap_or(0.0);
-                let ep = eep_p
-                    .and_then(|m| m.get(&p_row.contract_id).copied())
-                    .unwrap_or(0.0);
+            for &(k, call, put) in ranked.iter().take(5) {
+                let (c_row, p_row) = (&chain.rows[call], &chain.rows[put]);
+                let ec = premiums.map_or(0.0, |v| v[call]);
+                let ep = premiums.map_or(0.0, |v| v[put]);
                 let cb = (c_row.bid - ec).max(0.0);
                 let ca = (c_row.ask - ec).max(cb);
                 let pb = (p_row.bid - ep).max(0.0);
@@ -1066,10 +1041,10 @@ pub fn estimate_carry(
 /// convexity).
 ///
 /// Returns `(outlier_ids, max_mono_ticks, outlier_frac)`.
-pub fn detect_otm_static_outliers(
+pub(crate) fn detect_otm_static_outliers(
     chain: &OptionChain,
     carry: &CarryCurve,
-) -> (HashSet<String>, f64, f64) {
+) -> (HashSet<usize>, f64, f64) {
     let exp_to_idx: HashMap<&str, usize> = carry
         .expiries
         .iter()
@@ -1078,13 +1053,13 @@ pub fn detect_otm_static_outliers(
         .collect();
     let is_inv = chain.spec.is_inverse();
 
-    let mut by_exp_side: BTreeMap<(usize, bool), Vec<&QuoteRow>> = BTreeMap::new();
-    // (x, c_bid, c_ask, tick_norm, contract_id)
-    type UnifiedOtmRow<'a> = (f64, f64, f64, f64, &'a str);
-    let mut by_exp_unified: BTreeMap<usize, Vec<UnifiedOtmRow<'_>>> = BTreeMap::new();
+    let mut by_exp_side: BTreeMap<(usize, bool), Vec<usize>> = BTreeMap::new();
+    // (x, c_bid, c_ask, tick_norm, row index)
+    type UnifiedOtmRow = (f64, f64, f64, f64, usize);
+    let mut by_exp_unified: BTreeMap<usize, Vec<UnifiedOtmRow>> = BTreeMap::new();
     let mut n_otm_2s = 0usize;
 
-    for row in &chain.rows {
+    for (i, row) in chain.rows.iter().enumerate() {
         if !row.is_two_sided() {
             continue;
         }
@@ -1096,56 +1071,37 @@ pub fn detect_otm_static_outliers(
         if !is_otm {
             continue;
         }
-        by_exp_side.entry((j, row.is_call)).or_default().push(row);
+        by_exp_side.entry((j, row.is_call)).or_default().push(i);
         let aj = if is_inv { 1.0 } else { carry.a[j] };
         let (cb, ca) = if row.is_call {
             (row.bid / aj, row.ask / aj)
         } else {
             (row.bid / aj + (1.0 - x), row.ask / aj + (1.0 - x))
         };
-        by_exp_unified.entry(j).or_default().push((
-            x,
-            cb,
-            ca,
-            row.tick / aj,
-            row.contract_id.as_str(),
-        ));
+        by_exp_unified
+            .entry(j)
+            .or_default()
+            .push((x, cb, ca, row.tick / aj, i));
         n_otm_2s += 1;
     }
 
-    let mut outlier_ids: HashSet<String> = HashSet::new();
+    let mut outlier_ids: HashSet<usize> = HashSet::new();
     let mut max_mono_ticks = 0.0_f64;
 
     for ((_j, is_c), mut rlist) in by_exp_side {
-        rlist.sort_by(|a, b| a.k.total_cmp(&b.k));
-        if is_c {
-            let mut min_ask = f64::INFINITY;
-            for r in rlist {
-                let vt = (r.bid - min_ask) / r.tick.max(1e-12);
-                if vt > 0.0 {
-                    max_mono_ticks = max_mono_ticks.max(vt);
-                }
-                if vt > 1.0 {
-                    outlier_ids.insert(r.contract_id.clone());
-                }
-                if r.ask < min_ask {
-                    min_ask = r.ask;
-                }
+        rlist.sort_by(|&a, &b| chain.rows[a].k.total_cmp(&chain.rows[b].k));
+        if !is_c {
+            rlist.reverse();
+        }
+        let mut min_ask = f64::INFINITY;
+        for i in rlist {
+            let r = &chain.rows[i];
+            let vt = (r.bid - min_ask) / r.tick.max(1e-12);
+            max_mono_ticks = max_mono_ticks.max(vt);
+            if vt > 1.0 {
+                outlier_ids.insert(i);
             }
-        } else {
-            let mut min_ask = f64::INFINITY;
-            for r in rlist.into_iter().rev() {
-                let vt = (r.bid - min_ask) / r.tick.max(1e-12);
-                if vt > 0.0 {
-                    max_mono_ticks = max_mono_ticks.max(vt);
-                }
-                if vt > 1.0 {
-                    outlier_ids.insert(r.contract_id.clone());
-                }
-                if r.ask < min_ask {
-                    min_ask = r.ask;
-                }
-            }
+            min_ask = min_ask.min(r.ask);
         }
     }
 
@@ -1157,7 +1113,7 @@ pub fn detect_otm_static_outliers(
         if m_u < 3 {
             continue;
         }
-        let mut up_flagged: HashSet<&str> = HashSet::new();
+        let mut up_flagged: HashSet<usize> = HashSet::new();
         for i in 1..(m_u - 1) {
             let (xl, _cbl, cal, _tl, _idl) = ulist[i - 1];
             let (xm, cbm, _cam, tm, idm) = ulist[i];
@@ -1175,7 +1131,7 @@ pub fn detect_otm_static_outliers(
                 max_mono_ticks = max_mono_ticks.max(viol_up);
             }
             if viol_up > 1.0 {
-                outlier_ids.insert(idm.to_string());
+                outlier_ids.insert(idm);
                 up_flagged.insert(idm);
             }
         }
@@ -1183,26 +1139,26 @@ pub fn detect_otm_static_outliers(
             let (xl, cbl, _cal, _tl, idl) = ulist[i - 1];
             let (xm, _cbm, cam, tm, idm) = ulist[i];
             let (xr, cbr, _car, _tr, idr) = ulist[i + 1];
-            if up_flagged.contains(idm) {
+            if up_flagged.contains(&idm) {
                 continue;
             }
             if i >= 2 {
                 let (xll, _cbll, call, _tll, idll) = ulist[i - 2];
-                if !up_flagged.contains(idl) && !up_flagged.contains(idll) && xl > xll + 1e-12 {
+                if !up_flagged.contains(&idl) && !up_flagged.contains(&idll) && xl > xll + 1e-12 {
                     let lb = cbl + ((xm - xl) / (xl - xll)) * (cbl - call);
                     let viol_dn = (lb - cam) / tm.max(1e-12);
                     if viol_dn > 1.0 {
-                        outlier_ids.insert(idm.to_string());
+                        outlier_ids.insert(idm);
                     }
                 }
             }
             if i + 2 < m_u {
                 let (xrr, _cbrr, carr, _trr, idrr) = ulist[i + 2];
-                if !up_flagged.contains(idr) && !up_flagged.contains(idrr) && xrr > xr + 1e-12 {
+                if !up_flagged.contains(&idr) && !up_flagged.contains(&idrr) && xrr > xr + 1e-12 {
                     let lb = cbr + ((xr - xm) / (xrr - xr)) * (cbr - carr);
                     let viol_dn = (lb - cam) / tm.max(1e-12);
                     if viol_dn > 1.0 {
-                        outlier_ids.insert(idm.to_string());
+                        outlier_ids.insert(idm);
                     }
                 }
             }

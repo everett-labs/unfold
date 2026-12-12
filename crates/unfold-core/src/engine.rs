@@ -295,9 +295,8 @@ impl UnfoldEngine {
         let mut qp_ms = 0.0;
         let mut eep_ms = 0.0;
 
-        let mut eep_by_id: HashMap<String, f64> = HashMap::new();
-        let mut eep_c: HashMap<String, f64> = HashMap::new();
-        let mut eep_p: HashMap<String, f64> = HashMap::new();
+        // All fitting stages index premiums by the original input row, before filtering.
+        let mut premiums: Option<Vec<f64>> = None;
 
         let is_amer_style = spec.is_american();
         let n_passes = if is_amer_style {
@@ -313,15 +312,11 @@ impl UnfoldEngine {
                 .enumerate()
                 .map(|(i, e)| (e.as_str(), i))
                 .collect();
-            let mut by_exp: Vec<Vec<&QuoteRow>> = vec![Vec::new(); carry_cur.expiries.len()];
-            for r in &chain.rows {
-                if let Some(&j) = exp_to_idx.get(r.expiry.as_str()) {
-                    by_exp[j].push(r);
-                }
+            let mut by_exp = vec![Vec::new(); carry_cur.expiries.len()];
+            for (i, row) in chain.rows.iter().enumerate() {
+                by_exp[exp_to_idx[row.expiry.as_str()]].push(i);
             }
-            let mut out_all = HashMap::with_capacity(chain.rows.len());
-            let mut out_c = HashMap::with_capacity(chain.rows.len() / 2);
-            let mut out_p = HashMap::with_capacity(chain.rows.len() / 2);
+            let mut result = vec![0.0; chain.rows.len()];
 
             let (tk, dk, atk) = carry_cur.term_schedule();
             let cs_opt = (!spec.is_futures()).then(|| CarryScheduleRef::new(&tk, &dk, &atk));
@@ -334,7 +329,8 @@ impl UnfoldEngine {
                 if spec.is_futures() {
                     let f_j = carry_cur.f[j];
                     let r_j = carry_cur.r[j];
-                    for r in rows {
+                    for &i in rows {
+                        let r = &chain.rows[i];
                         let sig = ref_surf.iv_for_eep_scalar(j, r.k);
                         let (_, _, eep) = american_eep_single(
                             f_j,
@@ -350,12 +346,7 @@ impl UnfoldEngine {
                             None,
                             None,
                         );
-                        out_all.insert(r.contract_id.clone(), eep);
-                        if r.is_call {
-                            out_c.insert(r.contract_id.clone(), eep);
-                        } else {
-                            out_p.insert(r.contract_id.clone(), eep);
-                        }
+                        result[i] = eep;
                     }
                 } else {
                     let divs = carry_cur.discrete_dividends_up_to(j, 2e-4);
@@ -372,7 +363,8 @@ impl UnfoldEngine {
                     };
                     let cs = cs_opt.as_ref().unwrap();
                     let var_sched = (j > 0).then(|| ref_surf.atm_var_schedule(j));
-                    for r in rows {
+                    for &i in rows {
+                        let r = &chain.rows[i];
                         let sig = ref_surf.iv_for_eep_scalar(j, r.k);
                         let (_, _, eep) = american_eep_single(
                             carry_cur.s0,
@@ -388,16 +380,11 @@ impl UnfoldEngine {
                             Some(cs),
                             var_sched,
                         );
-                        out_all.insert(r.contract_id.clone(), eep);
-                        if r.is_call {
-                            out_c.insert(r.contract_id.clone(), eep);
-                        } else {
-                            out_p.insert(r.contract_id.clone(), eep);
-                        }
+                        result[i] = eep;
                     }
                 }
             }
-            (out_all, out_c, out_p)
+            result
         };
 
         let mut surface_opt: Option<SplineSurface> = None;
@@ -411,8 +398,7 @@ impl UnfoldEngine {
             let t0 = Instant::now();
             let carry = estimate_carry(
                 chain,
-                if it > 0 { Some(&eep_c) } else { None },
-                if it > 0 { Some(&eep_p) } else { None },
+                premiums.as_deref(),
                 cfg.allow_negative_rates,
                 cfg.max_rate,
                 true,
@@ -425,40 +411,29 @@ impl UnfoldEngine {
             })?;
             carry_ms += t0.elapsed().as_secs_f64() * 1000.0;
 
-            let max_delta = if is_amer_style && it > 0 {
-                if let Some(ref ps) = surface_opt {
-                    let t1 = Instant::now();
-                    let (new_all, new_c, new_p) = compute_eep_for_carry(&carry, ps);
-                    let mut md = 0.0_f64;
-                    for (k, &v) in &new_all {
-                        let old = eep_by_id.get(k).copied().unwrap_or(0.0);
-                        md = md.max((v - old).abs());
-                    }
-                    eep_by_id = new_all;
-                    eep_c = new_c;
-                    eep_p = new_p;
-                    eep_ms += t1.elapsed().as_secs_f64() * 1000.0;
-                    md
-                } else {
-                    f64::INFINITY
-                }
+            let max_delta = if let (Some(old), Some(ps)) = (&mut premiums, &surface_opt) {
+                let t1 = Instant::now();
+                let updated = compute_eep_for_carry(&carry, ps);
+                let delta = updated
+                    .iter()
+                    .zip(old.iter())
+                    .map(|(a, b)| (a - b).abs())
+                    .fold(0.0_f64, f64::max);
+                *old = updated;
+                eep_ms += t1.elapsed().as_secs_f64() * 1000.0;
+                delta
             } else {
                 f64::INFINITY
             };
 
             let t0 = Instant::now();
-            let prior = fit_wing_prior(
-                chain,
-                &carry,
-                if it > 0 { Some(&eep_by_id) } else { None },
-                &cfg.prior,
-            )
-            .with_context(|| {
-                format!(
-                    "wing prior calibration failed for `{}` (pass {it})",
-                    chain.underlying
-                )
-            })?;
+            let prior = fit_wing_prior(chain, &carry, premiums.as_deref(), &cfg.prior)
+                .with_context(|| {
+                    format!(
+                        "wing prior calibration failed for `{}` (pass {it})",
+                        chain.underlying
+                    )
+                })?;
             prior_ms += t0.elapsed().as_secs_f64() * 1000.0;
 
             let is_final_pass =
@@ -474,7 +449,7 @@ impl UnfoldEngine {
                 &carry,
                 &prior,
                 &qp_cfg_pass,
-                if it > 0 { Some(&eep_by_id) } else { None },
+                premiums.as_deref(),
                 prev_surface,
             )
             .with_context(|| {
@@ -489,11 +464,7 @@ impl UnfoldEngine {
 
             if is_amer_style && it == 0 && n_passes > 1 {
                 let t1 = Instant::now();
-                let (new_all, new_c, new_p) =
-                    compute_eep_for_carry(&carry, surface_opt.as_ref().unwrap());
-                eep_by_id = new_all;
-                eep_c = new_c;
-                eep_p = new_p;
+                premiums = Some(compute_eep_for_carry(&carry, surface_opt.as_ref().unwrap()));
                 eep_ms += t1.elapsed().as_secs_f64() * 1000.0;
             } else if is_final_pass {
                 break;

@@ -34,7 +34,6 @@ use crate::carry::detect_otm_static_outliers;
 use crate::carry::ensure_solver_ok;
 use crate::chain::ContractSpec;
 use crate::chain::OptionChain;
-use crate::chain::QuoteRow;
 use crate::error::Result;
 use crate::error::UnfoldError;
 use crate::pchip::Pchip;
@@ -918,12 +917,12 @@ pub fn find_subinterval_calendar_violations(
 }
 
 /// Solve the joint multi-maturity Sparse C2 Cubic Spline Convex QP via Clarabel.
-pub fn solve_spline_qp(
+pub(crate) fn solve_spline_qp(
     chain: &OptionChain,
     carry: &CarryCurve,
     prior: &WingPrior,
     cfg: &SplineQPConfig,
-    eep_by_id: Option<&HashMap<String, f64>>,
+    premiums: Option<&[f64]>,
     prev_surface: Option<&SplineSurface>,
 ) -> Result<(SplineSurface, String)> {
     let spec = chain.spec;
@@ -1027,39 +1026,20 @@ pub fn solve_spline_qp(
     // Per-(expiry, K) raw C/P parity residual for conflict-aware noise inflation
     let mut parity_conflict_norm: HashMap<(usize, u64), f64> = HashMap::new();
     if !is_otm_only {
-        type QuotePairMap<'a> = HashMap<(usize, u64), (Option<&'a QuoteRow>, Option<&'a QuoteRow>)>;
-        let mut cp_pairs: QuotePairMap<'_> = HashMap::new();
-        for row in &chain.rows {
-            if row.is_two_sided() {
-                if let Some(&j) = exp_to_idx.get(row.expiry.as_str()) {
-                    let e = cp_pairs.entry((j, row.k.to_bits())).or_insert((None, None));
-                    if row.is_call {
-                        e.0 = Some(row);
-                    } else {
-                        e.1 = Some(row);
-                    }
-                }
-            }
-        }
-        for ((j, k_bits), (c_opt, p_opt)) in cp_pairs {
-            if let (Some(cr), Some(pr)) = (c_opt, p_opt) {
-                let ec = eep_by_id
-                    .and_then(|map| map.get(&cr.contract_id).copied())
-                    .unwrap_or(0.0);
-                let ep = eep_by_id
-                    .and_then(|map| map.get(&pr.contract_id).copied())
-                    .unwrap_or(0.0);
-                let cb = (cr.bid - ec).max(0.0);
-                let ca = (cr.ask - ec).max(0.0);
-                let pb = (pr.bid - ep).max(0.0);
-                let pa = (pr.ask - ep).max(0.0);
-                let par_val = carry.a[j] - carry.d[j] * cr.k;
-                let lo_par = cb - pa;
-                let hi_par = ca - pb;
-                let err = (lo_par - par_val).max(par_val - hi_par).max(0.0);
-                if err > 0.0 {
-                    parity_conflict_norm.insert((j, k_bits), err / carry.a[j]);
-                }
+        for (j, call, put) in chain.paired_rows(&exp_to_idx) {
+            let (cr, pr) = (&chain.rows[call], &chain.rows[put]);
+            let ec = premiums.map_or(0.0, |v| v[call]);
+            let ep = premiums.map_or(0.0, |v| v[put]);
+            let cb = (cr.bid - ec).max(0.0);
+            let ca = (cr.ask - ec).max(0.0);
+            let pb = (pr.bid - ep).max(0.0);
+            let pa = (pr.ask - ep).max(0.0);
+            let par_val = carry.a[j] - carry.d[j] * cr.k;
+            let lo_par = cb - pa;
+            let hi_par = ca - pb;
+            let err = (lo_par - par_val).max(par_val - hi_par).max(0.0);
+            if err > 0.0 {
+                parity_conflict_norm.insert((j, cr.k.to_bits()), err / carry.a[j]);
             }
         }
     }
@@ -1082,7 +1062,7 @@ pub fn solve_spline_qp(
     }
 
     let mut q_items: Vec<QItem> = Vec::with_capacity(chain.rows.len());
-    for row in &chain.rows {
+    for (i, row) in chain.rows.iter().enumerate() {
         if !(row.has_bid() || row.has_ask()) {
             continue;
         }
@@ -1095,7 +1075,7 @@ pub fn solve_spline_qp(
         if x < x_grid[0] || x > x_grid[m - 1] {
             continue;
         }
-        if otm_outliers.contains(&row.contract_id) {
+        if otm_outliers.contains(&i) {
             continue;
         }
         if is_otm_only {
@@ -1114,9 +1094,7 @@ pub fn solve_spline_qp(
             }
         }
 
-        let eep = eep_by_id
-            .and_then(|map| map.get(&row.contract_id).copied())
-            .unwrap_or(0.0);
+        let eep = premiums.map_or(0.0, |v| v[i]);
         let bid_e = if row.has_bid() {
             (row.bid - eep).max(0.0)
         } else {
@@ -1535,13 +1513,13 @@ pub fn solve_spline_qp(
     }
 
     // (3b) Exact linear American fixed-K calendar constraints across all common listed strikes
-    if let Some(eep_map) = eep_by_id.filter(|_| spec.is_american() && !spec.is_futures() && n > 1) {
-        let mut by_exp_kt: BTreeMap<(usize, u64, bool), &str> = BTreeMap::new();
+    if let Some(eep) = premiums.filter(|_| spec.is_american() && !spec.is_futures() && n > 1) {
+        let mut by_exp_kt: BTreeMap<(usize, u64, bool), usize> = BTreeMap::new();
         let mut keys_by_exp: Vec<BTreeSet<(u64, bool)>> = vec![BTreeSet::new(); n];
-        for row in &chain.rows {
+        for (i, row) in chain.rows.iter().enumerate() {
             if let Some(&j) = exp_to_idx.get(row.expiry.as_str()) {
                 let kb = row.k.to_bits();
-                by_exp_kt.insert((j, kb, row.is_call), row.contract_id.as_str());
+                by_exp_kt.insert((j, kb, row.is_call), i);
                 keys_by_exp[j].insert((kb, row.is_call));
             }
         }
@@ -1564,14 +1542,8 @@ pub fn solve_spline_qp(
                 if !is_c && xj1 > 1.03 {
                     continue;
                 }
-                let ej = eep_map
-                    .get(by_exp_kt[&(j, kb, is_c)])
-                    .copied()
-                    .unwrap_or(0.0);
-                let ej1 = eep_map
-                    .get(by_exp_kt[&(j + 1, kb, is_c)])
-                    .copied()
-                    .unwrap_or(0.0);
+                let ej = eep[by_exp_kt[&(j, kb, is_c)]];
+                let ej1 = eep[by_exp_kt[&(j + 1, kb, is_c)]];
 
                 let s0_i = x_grid
                     .partition_point(|&v| v <= xj)

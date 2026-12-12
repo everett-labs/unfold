@@ -553,3 +553,58 @@ fn test_american_long_itm_put_immune_to_short_wing_skew() {
         );
     }
 }
+
+fn assert_same_fit_when_relabelled(chain: &OptionChain, relabelled: &OptionChain) {
+    let base = unfold(chain, None).expect("original fit");
+    let other = unfold(relabelled, None).expect("relabelled fit");
+    println!(
+        "{} inside bid/ask: {:.6}% -> {:.6}%",
+        chain.underlying, base.diagnostics.inside_pct, other.diagnostics.inside_pct
+    );
+    assert_eq!(base.surface.carry().f, other.surface.carry().f);
+    assert_eq!(base.surface.carry().d, other.surface.carry().d);
+    assert_eq!(base.diagnostics.inside_pct, other.diagnostics.inside_pct);
+    for j in 0..base.surface.n_expiries() {
+        let contracts: Vec<_> = chain
+            .rows
+            .iter()
+            .filter(|r| r.expiry == base.surface.expiries()[j])
+            .map(|r| (r.k, r.is_call))
+            .collect();
+        assert_eq!(
+            base.surface.american_price_slice_batch(j, &contracts, 75),
+            other.surface.american_price_slice_batch(j, &contracts, 75)
+        );
+    }
+}
+
+#[test]
+fn test_duplicate_ids_across_expiries_preserve_american_premiums() {
+    let chain = load_fixture("SYN_AMERICAN_DISCRETE_DIV");
+    let mut changed = chain.clone();
+    let short = changed
+        .rows
+        .iter_mut()
+        .find(|r| r.contract_id == "AMDIV-2026-12-24-101.8-P")
+        .unwrap();
+    short.contract_id = "AMDIV-2028-06-16-150.3-P".into();
+    assert_eq!(
+        changed
+            .rows
+            .iter()
+            .filter(|r| r.contract_id == "AMDIV-2028-06-16-150.3-P")
+            .count(),
+        2
+    );
+    assert_same_fit_when_relabelled(&chain, &changed);
+}
+
+#[test]
+fn test_empty_ids_keep_outliers_local_to_the_quote() {
+    let chain = load_fixture("SYN_DIRTY_PARITY_AND_POISON");
+    let mut changed = chain.clone();
+    for row in &mut changed.rows {
+        row.contract_id.clear();
+    }
+    assert_same_fit_when_relabelled(&chain, &changed);
+}
