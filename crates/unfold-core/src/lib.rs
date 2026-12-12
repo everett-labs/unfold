@@ -67,6 +67,7 @@ pub(crate) mod pchip;
 mod prior;
 pub(crate) mod sparse;
 mod spline_qp;
+mod statistics;
 mod validation;
 
 /// Settings for individual stages of a fit.

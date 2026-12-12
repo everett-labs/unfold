@@ -18,10 +18,10 @@
 use super::CallBasis;
 use super::SplineConfig;
 use super::SplineGrid;
-use super::grid::percentile_sorted;
 use crate::chain::Row;
 use crate::engine::ResolvedQuoteSelection;
 use crate::market::CalibrationQuotes;
+use crate::statistics::percentile_sorted;
 
 /// Smooth transition with zero slope at both ends.
 fn smoothstep(value: f64, low: f64, high: f64) -> f64 {

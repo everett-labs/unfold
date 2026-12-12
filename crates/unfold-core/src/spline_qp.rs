@@ -18,13 +18,13 @@ mod constraints;
 mod grid;
 mod objective;
 mod quotes;
+mod surface;
 
 use std::alloc::Layout;
 use std::sync::OnceLock;
 
 use constraints::Constraints;
 use exn::bail;
-use grid::Cubic;
 use grid::build_common_x_grid;
 pub(crate) use grid::find_subinterval_calendar_violations;
 use objective::Objective;
@@ -32,7 +32,6 @@ use objective::SampledPrior;
 use quotes::SplineQuote;
 use quotes::quote_slacks;
 
-use crate::black::implied_vol_from_normalized_call;
 use crate::carry::CarryCurve;
 use crate::chain::ContractSpec;
 use crate::engine::QuoteSelection;
@@ -207,8 +206,7 @@ pub struct Surface {
     h: Vec<f64>,
     /// Row-major `n_expiries x n_grid` normalized call values `c_j(x_m)`.
     c_nodes: Vec<f64>,
-    /// Row-major `n_expiries x n_grid` non-negative risk-neutral density `f_j(x_m) = c_j''(x_m) >=
-    /// 0`.
+    /// Row-major densities f = c'' on the same grid as the calls.
     f_nodes: Vec<f64>,
     pub(crate) cumulative: Vec<OnceLock<Cumulative>>,
     left_slopes: Vec<f64>,
@@ -229,213 +227,6 @@ pub struct Surface {
 }
 
 impl Surface {
-    pub(crate) fn new(
-        spline: SplineSolution,
-        carry: CarryCurve,
-        prior: WingPrior,
-        spec: ContractSpec,
-        quote_selection: ResolvedQuoteSelection,
-        default_min_tree_steps: usize,
-    ) -> Self {
-        let SplineSolution {
-            x_grid,
-            c_nodes,
-            mut f_nodes,
-            left_tail_alpha,
-            right_tail_lambda,
-        } = spline;
-        let n = carry.maturities().len();
-        let m = x_grid.len();
-        assert!(m >= 2, "spline grid requires at least 2 knots");
-        assert_eq!(c_nodes.len(), n * m);
-        assert_eq!(f_nodes.len(), n * m);
-        for v in &mut f_nodes {
-            if *v < 0.0 {
-                *v = 0.0;
-            }
-        }
-        let h: Vec<f64> = (0..(m - 1)).map(|i| x_grid[i + 1] - x_grid[i]).collect();
-        let h0 = h[0];
-        let h_end = h[m - 2];
-
-        let mut left_slopes = vec![0.0; n];
-        let mut right_slopes = vec![0.0; n];
-        for j in 0..n {
-            let row = j * m;
-            left_slopes[j] = (c_nodes[row + 1] - c_nodes[row]) / h0
-                - (h0 / 3.0) * f_nodes[row]
-                - (h0 / 6.0) * f_nodes[row + 1];
-            right_slopes[j] = (c_nodes[row + m - 1] - c_nodes[row + m - 2]) / h_end
-                + (h_end / 6.0) * f_nodes[row + m - 2]
-                + (h_end / 3.0) * f_nodes[row + m - 1];
-        }
-
-        let mut surf = Self {
-            carry,
-            default_min_tree_steps,
-            x_grid,
-            h,
-            c_nodes,
-            f_nodes,
-            cumulative: vec![OnceLock::new(); n],
-            left_slopes,
-            right_slopes,
-            prior,
-            spec,
-            quote_selection,
-            left_tail_alpha,
-            right_tail_lambda,
-            adjusted_atm_variances: vec![0.0; n],
-            atm_variance_clock: None,
-            tail_delta_l: vec![0.0; n],
-            tail_delta_r: vec![0.0; n],
-            tree_variances: vec![0.0; n + 1],
-            t_knots_all: Vec::with_capacity(n + 1),
-        };
-
-        // The interpolation clock must increase even when the ATM inversion fails
-        // or consecutive expiries have the same total variance. Public queries
-        // derive variance directly from the strict IV at each expiry.
-        for j in 0..n {
-            let c_atm = surf.normalized_call_at_expiry(j, 1.0);
-            let iv_atm = implied_vol_from_normalized_call(1.0, c_atm, surf.maturities()[j]);
-            let variance = if iv_atm.is_finite() {
-                iv_atm * iv_atm * surf.maturities()[j]
-            } else {
-                surf.prior.reference_total_variances[j]
-            };
-            surf.adjusted_atm_variances[j] = variance;
-        }
-        for j in 1..n {
-            if surf.adjusted_atm_variances[j] <= surf.adjusted_atm_variances[j - 1] {
-                surf.adjusted_atm_variances[j] = surf.adjusted_atm_variances[j - 1] + 1e-9;
-            }
-        }
-        if n >= 2 {
-            surf.atm_variance_clock = Some(Pchip::new(
-                surf.maturities().to_vec(),
-                surf.adjusted_atm_variances.clone(),
-            ));
-        }
-
-        // Precompute level-matched deep-tail IV anchor offsets (delta_L, delta_R)
-        let tv_anchor = 5.0e-5;
-        for j in 0..n {
-            let row = j * m;
-            let fmax_j = surf.f_nodes[row..(row + m)]
-                .iter()
-                .copied()
-                .fold(0.0_f64, f64::max)
-                .max(1e-12);
-
-            // Right tail anchor (x >= 1)
-            let mut idx_r_opt: Option<usize> = None;
-            for i in 0..m {
-                let x = surf.x_grid[i];
-                let otm = if x >= 1.0 {
-                    surf.c_nodes[row + i]
-                } else {
-                    surf.c_nodes[row + i] - (1.0 - x)
-                };
-                if x >= 1.0 && otm >= tv_anchor && surf.f_nodes[row + i] >= 1e-5 * fmax_j {
-                    idx_r_opt = Some(i);
-                }
-            }
-            if let Some(idx_r) = idx_r_opt {
-                let x_r = if idx_r < m - 1 && surf.c_nodes[row + idx_r + 1] < tv_anchor {
-                    let mut lo_x = surf.x_grid[idx_r];
-                    let mut hi_x = surf.x_grid[idx_r + 1];
-                    for _ in 0..8 {
-                        let mid_x = 0.5 * (lo_x + hi_x);
-                        if surf.normalized_call_at_expiry(j, mid_x) >= tv_anchor {
-                            lo_x = mid_x;
-                        } else {
-                            hi_x = mid_x;
-                        }
-                    }
-                    0.5 * (lo_x + hi_x)
-                } else {
-                    surf.x_grid[idx_r]
-                };
-                let c_r = surf.normalized_call_at_expiry(j, x_r);
-                let iv_r = implied_vol_from_normalized_call(x_r, c_r, surf.maturities()[j]);
-                let pr_r = surf.prior.iv(j, x_r.ln());
-                if iv_r.is_finite() && pr_r.is_finite() {
-                    surf.tail_delta_r[j] = (iv_r - pr_r).clamp(-0.50, 0.50);
-                }
-            }
-
-            // Left tail anchor (x <= 1)
-            let mut idx_l_opt: Option<usize> = None;
-            for i in 0..m {
-                let x = surf.x_grid[i];
-                let otm = if x >= 1.0 {
-                    surf.c_nodes[row + i]
-                } else {
-                    surf.c_nodes[row + i] - (1.0 - x)
-                };
-                if x <= 1.0 && otm >= tv_anchor && surf.f_nodes[row + i] >= 1e-5 * fmax_j {
-                    idx_l_opt = Some(i);
-                    break;
-                }
-            }
-            if let Some(idx_l) = idx_l_opt {
-                let x_l = if idx_l > 0
-                    && (surf.c_nodes[row + idx_l - 1] - (1.0 - surf.x_grid[idx_l - 1])) < tv_anchor
-                {
-                    let mut lo_x = surf.x_grid[idx_l - 1];
-                    let mut hi_x = surf.x_grid[idx_l];
-                    for _ in 0..8 {
-                        let mid_x = 0.5 * (lo_x + hi_x);
-                        let p_mid = surf.normalized_call_at_expiry(j, mid_x) - (1.0 - mid_x);
-                        if p_mid >= tv_anchor {
-                            hi_x = mid_x;
-                        } else {
-                            lo_x = mid_x;
-                        }
-                    }
-                    0.5 * (lo_x + hi_x)
-                } else {
-                    surf.x_grid[idx_l]
-                };
-                let c_l = surf.normalized_call_at_expiry(j, x_l);
-                let iv_l = implied_vol_from_normalized_call(x_l, c_l, surf.maturities()[j]);
-                let pr_l = surf.prior.iv(j, x_l.ln());
-                if iv_l.is_finite() && pr_l.is_finite() {
-                    surf.tail_delta_l[j] = (iv_l - pr_l).clamp(-0.50, 0.50);
-                }
-            }
-        }
-
-        // Precompute expiry-independent monotone ATM variance clock W_atm: length (n + 1).
-        // Using the ATM total-variance curve avoids poisoning short-to-long American tree
-        // steps with short-dated far-wing skew when evaluating long-dated ITM strikes.
-        surf.t_knots_all.push(0.0);
-        surf.t_knots_all.extend_from_slice(surf.carry.maturities());
-        let mut v_samples: Vec<f64> = (0..n)
-            .map(|j| surf.adjusted_atm_variances[j] / surf.maturities()[j].max(1e-8))
-            .collect();
-        v_samples.sort_by(|a, b| a.total_cmp(b));
-        let v_ref = if v_samples.len() % 2 == 1 {
-            v_samples[v_samples.len() / 2]
-        } else {
-            0.5 * (v_samples[v_samples.len() / 2 - 1] + v_samples[v_samples.len() / 2])
-        }
-        .max(1e-4);
-
-        for j in 0..n {
-            let dt_j = (surf.t_knots_all[j + 1] - surf.t_knots_all[j]).max(1e-9);
-            let dw_min = 0.25 * v_ref * dt_j;
-            let dw_max = 3.50 * v_ref * dt_j;
-            let w_raw = surf.adjusted_atm_variances[j];
-            let prev = surf.tree_variances[j];
-            let dw = (w_raw - prev).clamp(dw_min, dw_max);
-            surf.tree_variances[j + 1] = prev + dw;
-        }
-
-        surf
-    }
-
     /// Number of distinct fitted maturities.
     #[inline]
     pub fn n_expiries(&self) -> usize {
@@ -517,142 +308,6 @@ impl Surface {
     #[inline]
     pub(crate) fn right_tail_lambda(&self) -> f64 {
         self.right_tail_lambda
-    }
-
-    /// Normalized European call c(x), extended by analytic tails beyond the grid.
-    #[inline]
-    pub(crate) fn normalized_call_at_expiry(&self, j: usize, x: f64) -> f64 {
-        let m = self.x_grid.len();
-        let row = j * m;
-        let x0 = self.x_grid[0];
-        let x_end = self.x_grid[m - 1];
-
-        if x < x0 {
-            let xl = x.max(0.0);
-            let p0 = (self.c_nodes[row] - (1.0 - x0)).max(0.0);
-            return (1.0 - xl) + p0 * (xl / x0).powf(self.left_tail_alpha);
-        }
-        if x > x_end {
-            let c_end = self.c_nodes[row + m - 1].max(0.0);
-            return c_end * (-self.right_tail_lambda * (x - x_end)).exp();
-        }
-        let i = grid::interval(&self.x_grid, x);
-        let segment = Cubic {
-            c0: self.c_nodes[row + i],
-            c1: self.c_nodes[row + i + 1],
-            f0: self.f_nodes[row + i],
-            f1: self.f_nodes[row + i + 1],
-            h: self.h[i],
-        };
-        segment.value((x - self.x_grid[i]) / segment.h)
-    }
-
-    /// Normalized density f = c'' is linear within each grid interval.
-    #[inline]
-    pub(crate) fn normalized_density(&self, j: usize, x: f64) -> f64 {
-        if x <= 0.0 {
-            return 0.0;
-        }
-        let m = self.x_grid.len();
-        let row = j * m;
-        let x0 = self.x_grid[0];
-        let x_end = self.x_grid[m - 1];
-
-        if x < x0 {
-            let p0 = (self.c_nodes[row] - (1.0 - x0)).max(0.0);
-            let a = self.left_tail_alpha;
-            return p0 * a * (a - 1.0) * (x / x0).powf(a - 2.0) / (x0 * x0);
-        }
-        if x > x_end {
-            let c_end = self.c_nodes[row + m - 1].max(0.0);
-            let lam = self.right_tail_lambda;
-            return c_end * lam * lam * (-lam * (x - x_end)).exp();
-        }
-        let idx = grid::interval(&self.x_grid, x);
-        let t = (x - self.x_grid[idx]) / self.h[idx];
-        (1.0 - t) * self.f_nodes[row + idx] + t * self.f_nodes[row + idx + 1]
-    }
-
-    /// Interpolate the anchor at fixed `x = K / F` on its ATM variance clock.
-    /// Rolling past a boundary uses the nearest fitted expiry. A single expiry
-    /// supplies the anchor for every requested maturity.
-    fn normalized_call_clamped(&self, x: f64, t: f64) -> f64 {
-        let n = self.n_expiries();
-        let Some(clock) = &self.atm_variance_clock else {
-            return self.normalized_call_at_expiry(0, x);
-        };
-        let times = self.maturities();
-        let t_clamped = t.clamp(times[0], times[n - 1]);
-        let mut nearest = 0usize;
-        let mut best_d = (times[0] - t_clamped).abs();
-        for (j, &tj) in times.iter().enumerate().skip(1) {
-            let d = (tj - t_clamped).abs();
-            if d < best_d {
-                best_d = d;
-                nearest = j;
-            }
-        }
-        if best_d < 1e-12 {
-            return self.normalized_call_at_expiry(nearest, x);
-        }
-        let hi = times.partition_point(|&v| v < t_clamped).clamp(1, n - 1);
-        let lo = hi - 1;
-        let variances = &self.adjusted_atm_variances;
-        let alpha = ((clock.eval(t_clamped) - variances[lo]) / (variances[hi] - variances[lo]))
-            .clamp(0.0, 1.0);
-        (1.0 - alpha) * self.normalized_call_at_expiry(lo, x)
-            + alpha * self.normalized_call_at_expiry(hi, x)
-    }
-
-    #[inline]
-    pub(crate) fn iv_at_ratio(&self, j: usize, x: f64) -> Option<f64> {
-        let c = self.normalized_call_at_expiry(j, x);
-        let iv_sp = implied_vol_from_normalized_call(x, c, self.maturities()[j]);
-        (iv_sp.is_finite() && iv_sp > 1e-4).then_some(iv_sp)
-    }
-
-    /// Internal exact IV with prior fallback used only as the volatility input to the American EEP
-    /// tree.
-    #[inline]
-    pub(crate) fn iv_for_eep_scalar(&self, j: usize, k: f64) -> f64 {
-        let x = k / self.carry.f[j];
-        self.iv_at_ratio(j, x)
-            .unwrap_or_else(|| self.prior.iv(j, x.max(1e-12).ln()))
-    }
-
-    /// Tail-smoothed European implied volatility at expiry `j` and ratio `K / F`.
-    ///
-    /// Smoothly blends the spline-implied volatility into the shifted Stage-1 wing prior when
-    /// normalized OTM time value falls below `6e-5`, guaranteeing a finite, smooth far-wing IV
-    /// curve at the cost of diverging from [`crate::Expiry::european_price`] in the far wings.
-    #[inline]
-    pub(crate) fn smoothed_iv_at_ratio(&self, j: usize, x: f64) -> f64 {
-        let c = self.normalized_call_at_expiry(j, x);
-        let otm_tv = if x >= 1.0 { c } else { c - (1.0 - x) };
-        let iv_sp = implied_vol_from_normalized_call(x, c, self.maturities()[j]);
-        let iv_pr = self.prior.iv(j, x.ln());
-        let delta = if x >= 1.0 {
-            self.tail_delta_r[j]
-        } else {
-            self.tail_delta_l[j]
-        };
-        let iv_tail = (iv_pr + delta).max(1e-4);
-
-        let log_lo = 1.8e-5_f64.ln();
-        let log_hi = 6.0e-5_f64.ln();
-        let u = ((otm_tv.max(1e-16).ln() - log_lo) / (log_hi - log_lo)).clamp(0.0, 1.0);
-        let blend = u * u * (3.0 - 2.0 * u);
-        let iv_sp_safe = if iv_sp.is_finite() { iv_sp } else { iv_tail };
-        blend * iv_sp_safe + (1.0 - blend) * iv_tail
-    }
-
-    /// Expiry-consistent ATM variance clock `(T[0..=j+1], W_atm[0..=j+1])` up to expiry `j`.
-    #[inline]
-    pub(crate) fn atm_var_schedule(&self, j: usize) -> (&[f64], &[f64]) {
-        (
-            &self.t_knots_all[..(j + 2)],
-            &self.tree_variances[..(j + 2)],
-        )
     }
 }
 
@@ -736,7 +391,7 @@ pub(crate) fn solve_spline_qp(
 
     let x_grid = build_common_x_grid(chain, carry, prior, cfg.n_grid)?;
     let m = x_grid.len();
-    let h: Vec<f64> = (0..(m - 1)).map(|i| x_grid[i + 1] - x_grid[i]).collect();
+    let h: Vec<_> = x_grid.windows(2).map(|pair| pair[1] - pair[0]).collect();
     let grid = SplineGrid {
         x: &x_grid,
         h: &h,

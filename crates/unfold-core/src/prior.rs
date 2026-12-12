@@ -22,6 +22,7 @@ use crate::error::Result;
 use crate::error::UnfoldError;
 use crate::market::CalibrationQuotes;
 use crate::pchip::Pchip;
+use crate::statistics::median;
 use crate::validation::non_negative;
 use crate::validation::positive;
 
@@ -207,19 +208,6 @@ fn solve_spd_cholesky(h: &[f64], g: &[f64], n: usize) -> Vec<f64> {
     x
 }
 
-fn median_vec(mut v: Vec<f64>) -> f64 {
-    v.sort_by(|a, b| a.total_cmp(b));
-    let n = v.len();
-    if n == 0 {
-        return f64::NAN;
-    }
-    if n % 2 == 1 {
-        v[n / 2]
-    } else {
-        0.5 * (v[n / 2 - 1] + v[n / 2])
-    }
-}
-
 /// Fit pooled 4-parameter dimensionless IV-Wing prior purely from bid/ask quotes.
 pub(crate) fn fit_wing_prior(
     quotes: &CalibrationQuotes<'_>,
@@ -291,7 +279,7 @@ pub(crate) fn fit_wing_prior(
         if obs.is_empty() {
             continue;
         }
-        let k_scale = (median_vec(obs.iter().map(|o| o.2).collect()) * 1.2).max(0.04);
+        let k_scale = (median(&mut obs.iter().map(|o| o.2).collect::<Vec<_>>()) * 1.2).max(0.04);
         let mut sw = 0.0;
         let mut sx = 0.0;
         let mut sy = 0.0;
@@ -436,7 +424,7 @@ pub(crate) fn fit_wing_prior(
             continue;
         }
         let s_atm = reference_total_variances[j].sqrt();
-        let w_med = median_vec(obs.iter().map(|o| o.5).collect()).max(1.0);
+        let w_med = median(&mut obs.iter().map(|o| o.5).collect::<Vec<_>>()).max(1.0);
         for &(k, slo, smid, shi, _, wt) in obs {
             let b = eval_basis(k / s_atm, z_shift[j]);
             design[j].push((b, smid / s_atm, slo / s_atm, shi / s_atm, wt / w_med));

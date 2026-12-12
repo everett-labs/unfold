@@ -31,6 +31,7 @@ use crate::engine::SolverStatus;
 use crate::error::Result;
 use crate::error::UnfoldError;
 use crate::sparse::CooBuilder;
+use crate::statistics::median;
 use crate::validation::positive;
 
 /// Bounds on fitted zero rates for linear contracts with upfront premiums.
@@ -278,19 +279,6 @@ impl CarryCurve {
     }
 }
 
-fn median_sorted(vals: &mut [f64]) -> f64 {
-    vals.sort_by(|a, b| a.total_cmp(b));
-    let n = vals.len();
-    if n == 0 {
-        return f64::NAN;
-    }
-    if n % 2 == 1 {
-        vals[n / 2]
-    } else {
-        0.5 * (vals[n / 2 - 1] + vals[n / 2])
-    }
-}
-
 /// Exact 3-variable LP lower bound on minimax single-leg parity relaxation (in ticks) via Clarabel.
 /// Variables: [A >= 0, D in [d_min, d_max], eps >= 0] minimizing eps subject to:
 ///   A - K_i * D - 2*eps <= hi_i
@@ -309,7 +297,7 @@ fn minimax_parity_conflict(
     }
     // Scale K by median K for tight LP conditioning
     let mut k_tmp = ks.to_vec();
-    let k_scale = median_sorted(&mut k_tmp).max(1e-8);
+    let k_scale = median(&mut k_tmp).max(1e-8);
 
     // 3 vars: a_sc = A/k_scale, d = D, eps_sc = eps/k_scale
     // Constraints: 2*m pair rows + 4 box rows (a_sc >= 0, d >= d_min, d <= d_max, eps_sc >= 0)
@@ -426,7 +414,7 @@ fn solve_inverse_carry(
                 continue;
             }
             let mut mids: Vec<f64> = bnds.iter().map(|b| b.3).collect();
-            let th_rough = median_sorted(&mut mids);
+            let th_rough = median(&mut mids);
             let f_rough = 1.0 / th_rough.max(1e-12);
 
             let near: Vec<(f64, f64, f64, f64, f64)> = bnds
@@ -437,7 +425,7 @@ fn solve_inverse_carry(
             let arr = if near.len() >= 2 { &near } else { bnds };
 
             let mut ws_tmp: Vec<f64> = arr.iter().map(|b| b.4).collect();
-            let w_cap = (median_sorted(&mut ws_tmp) * 1.5).max(1e-12);
+            let w_cap = (median(&mut ws_tmp) * 1.5).max(1e-12);
             let w_rob: Vec<f64> = arr.iter().map(|b| b.4.min(w_cap)).collect();
 
             let lo_max = arr.iter().map(|b| b.1).fold(f64::NEG_INFINITY, f64::max);
@@ -610,7 +598,7 @@ pub(crate) fn estimate_carry(
             ));
         }
     } else {
-        let med_rf = median_sorted(&mut valid_rf);
+        let med_rf = median(&mut valid_rf);
         let sr = if spot_ref > 0.0 { spot_ref } else { med_rf };
         for j in 0..n {
             if !rough_f[j].is_finite() {
@@ -641,7 +629,7 @@ pub(crate) fn estimate_carry(
                     viols.push(v_out / pf.max(1e-8));
                 }
                 if viols.len() >= 2 {
-                    let med_viol = median_sorted(&mut viols);
+                    let med_viol = median(&mut viols);
                     if med_viol <= 0.012 {
                         fut_anchor_w[j] = 5000.0;
                     } else if med_viol >= 0.030 {
@@ -781,7 +769,7 @@ pub(crate) fn estimate_carry(
             "no valid positive forward anchor available to estimate carry",
         ));
     }
-    let s_scale = median_sorted(&mut atm_ests);
+    let s_scale = median(&mut atm_ests);
     if !s_scale.is_finite() || s_scale <= 0.0 {
         bail!(UnfoldError::insufficient_quotes(
             "carry scale estimate is non-positive or non-finite",
