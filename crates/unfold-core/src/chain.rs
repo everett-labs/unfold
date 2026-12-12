@@ -607,17 +607,20 @@ impl PreparedChain<'_> {
         })
     }
 
+    /// Only rows with a two-sided quote can appear in a StrikePair.
     pub(crate) fn spread(&self, row: usize) -> Spread {
-        let (bid, ask) = self.paired_bid_ask(row);
+        let (bid, ask) = self.rows[row]
+            .bid_ask()
+            .expect("paired quote has both prices");
         Spread { bid, ask }
     }
 
-    /// Bid and ask for a row selected from `pairs`.
-    pub(crate) fn paired_bid_ask(&self, row: usize) -> (f64, f64) {
-        // SAFETY: prepare only inserts rows with both bid and ask into the strike pairs.
-        self.rows[row]
-            .bid_ask()
-            .expect("paired quote has both prices")
+    pub(crate) fn european_spread(&self, row: usize, premiums: Option<&[f64]>) -> Spread {
+        let prices = self.spread(row);
+        let premium = premiums.map_or(0.0, |values| values[row]);
+        let bid = (prices.bid - premium).max(0.0);
+        let ask = (prices.ask - premium).max(bid);
+        Spread { bid, ask }
     }
 }
 
@@ -636,6 +639,18 @@ pub(crate) struct Spread {
 }
 
 impl Spread {
+    pub fn width(self) -> f64 {
+        self.ask - self.bid
+    }
+
+    /// All feasible differences between a price in each spread.
+    pub fn minus(self, other: Self) -> Self {
+        Self {
+            bid: self.bid - other.ask,
+            ask: self.ask - other.bid,
+        }
+    }
+
     pub fn midpoint(self) -> f64 {
         0.5 * (self.bid + self.ask)
     }

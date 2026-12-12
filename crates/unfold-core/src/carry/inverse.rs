@@ -94,15 +94,14 @@ impl Bound {
     fn from_pair(chain: &PreparedChain<'_>, pair: StrikePair) -> Option<Self> {
         let call = chain.spread(pair.call);
         let put = chain.spread(pair.put);
-        let low_price = call.bid - put.ask;
-        let high_price = call.ask - put.bid;
-        let lower = ((1.0 - high_price) / pair.strike).max(1e-12);
-        let upper = (1.0 - low_price) / pair.strike;
+        let difference = call.minus(put);
+        let lower = ((1.0 - difference.ask) / pair.strike).max(1e-12);
+        let upper = (1.0 - difference.bid) / pair.strike;
         if upper <= 0.0 {
             return None;
         }
 
-        let width = (high_price - low_price).max(2.0 * chain.tick);
+        let width = difference.width().max(2.0 * chain.tick);
         let gap = (call.midpoint() - put.midpoint()).abs();
         Some(Self {
             strike: pair.strike,

@@ -16,6 +16,7 @@
 //! filter.
 
 mod inverse;
+mod parity;
 
 use clarabel::algebra::CscMatrix;
 use clarabel::solver::DefaultSettingsBuilder;
@@ -23,7 +24,6 @@ use clarabel::solver::DefaultSolver;
 use clarabel::solver::IPSolver;
 use clarabel::solver::SupportedConeT;
 use exn::ResultExt;
-use exn::bail;
 
 use crate::american::CarryScheduleRef;
 use crate::black::interp_clamped;
@@ -286,19 +286,17 @@ impl CarryCurve {
 ///   A - K_i * D - 2*eps <= hi_i
 ///  -A + K_i * D - 2*eps <= -lo_i
 fn minimax_parity_conflict(
-    ks: &[f64],
-    los: &[f64],
-    his: &[f64],
+    pairs: &[parity::Interval],
     tick: f64,
     d_min: f64,
     d_max: f64,
 ) -> Result<f64> {
-    let m = ks.len();
+    let m = pairs.len();
     if m == 0 {
         return Ok(0.0);
     }
     // Scale K by median K for tight LP conditioning
-    let mut k_tmp = ks.to_vec();
+    let mut k_tmp: Vec<_> = pairs.iter().map(|p| p.strike).collect();
     let k_scale = median(&mut k_tmp).max(1e-8);
 
     // 3 vars: a_sc = A/k_scale, d = D, eps_sc = eps/k_scale
@@ -307,18 +305,18 @@ fn minimax_parity_conflict(
     let mut a_coo = CooBuilder::with_capacity(n_rows, 3, 6 * m + 4);
     let mut b = Vec::with_capacity(n_rows);
     let mut r = 0usize;
-    for i in 0..m {
-        let k_sc = ks[i] / k_scale;
+    for pair in pairs {
+        let k_sc = pair.strike / k_scale;
         a_coo.push(r, 0, 1.0);
         a_coo.push(r, 1, -k_sc);
         a_coo.push(r, 2, -2.0);
-        b.push(his[i] / k_scale);
+        b.push(pair.upper / k_scale);
         r += 1;
 
         a_coo.push(r, 0, -1.0);
         a_coo.push(r, 1, k_sc);
         a_coo.push(r, 2, -2.0);
-        b.push(-los[i] / k_scale);
+        b.push(-pair.lower / k_scale);
         r += 1;
     }
     // -a_sc <= 0
@@ -368,7 +366,6 @@ pub(crate) fn estimate_carry(
     chain: &PreparedChain,
     premiums: Option<&[f64]>,
     cfg: &CarryConfig,
-    atm_focus: bool,
 ) -> Result<CarryCurve> {
     let expiries: Vec<_> = chain.expiries.iter().map(|e| e.label.clone()).collect();
     let times: Vec<_> = chain.expiries.iter().map(|e| e.maturity).collect();
@@ -379,252 +376,14 @@ pub(crate) fn estimate_carry(
     }
 
     let is_futures = spec.is_futures();
-    let is_amer_spot = spec.is_american() && !is_futures;
-    let is_pass0 = premiums.is_none();
-
-    let mut pub_f = vec![f64::NAN; n];
-    if is_futures {
-        for (j, e) in chain.expiries.iter().enumerate() {
-            if let Some(f) = e.public_forward {
-                pub_f[j] = f;
-            }
-        }
-    }
-
-    let raw_by_exp: Vec<Vec<_>> = chain
-        .pairs
-        .iter()
-        .map(|pairs| pairs.iter().map(|p| (p.strike, p.call, p.put)).collect())
-        .collect();
-
-    let mut rough_f = vec![f64::NAN; n];
-    for j in 0..n {
-        if !raw_by_exp[j].is_empty() {
-            let mut best_diff = f64::INFINITY;
-            let mut best_f = f64::NAN;
-            for &(k, call, put) in &raw_by_exp[j] {
-                let (cbid, cask) = chain.paired_bid_ask(call);
-                let (pbid, pask) = chain.paired_bid_ask(put);
-                let md = 0.5 * (cbid + cask) - 0.5 * (pbid + pask);
-                if md.abs() < best_diff {
-                    best_diff = md.abs();
-                    best_f = k + md;
-                }
-            }
-            if best_f.is_finite() && best_f > 0.0 {
-                rough_f[j] = best_f;
-            }
-        } else if pub_f[j].is_finite() {
-            rough_f[j] = pub_f[j];
-        }
-    }
-
-    let spot_ref = chain.spot_ref.unwrap_or(0.0);
-    let mut valid_rf: Vec<f64> = rough_f
-        .iter()
-        .copied()
-        .filter(|&v| v.is_finite() && v > 0.0)
-        .collect();
-    let s_ref_global = if valid_rf.is_empty() {
-        if spot_ref > 0.0 {
-            rough_f.fill(spot_ref);
-            spot_ref
-        } else {
-            bail!(UnfoldError::insufficient_quotes(
-                "no two-sided C/P pairs or public_forward available to estimate carry",
-            ));
-        }
-    } else {
-        let med_rf = median(&mut valid_rf);
-        let sr = if spot_ref > 0.0 { spot_ref } else { med_rf };
-        for j in 0..n {
-            if !rough_f[j].is_finite() {
-                rough_f[j] = if pub_f[j].is_finite() { pub_f[j] } else { sr };
-            }
-        }
-        sr
-    };
-
-    // Detect futures limit-up / limit-down divergence between pub_F and near-ATM parity intervals
-    let mut fut_anchor_w = vec![0.0; n];
-    if is_futures {
-        for j in 0..n {
-            if pub_f[j].is_finite() {
-                let pf = pub_f[j];
-                let d_approx = (-0.02 * times[j]).exp();
-                let mut viols = Vec::new();
-                for &(k, call, put) in &raw_by_exp[j] {
-                    let (cbid, cask) = chain.paired_bid_ask(call);
-                    let (pbid, pask) = chain.paired_bid_ask(put);
-                    if (k.max(1e-8) / rough_f[j].max(1e-8)).ln().abs() > 0.12 {
-                        continue;
-                    }
-                    let lo = cbid - pask;
-                    let hi = cask - pbid;
-                    let par_pf = d_approx * (pf - k);
-                    let v_out = (lo - par_pf).max(par_pf - hi).max(0.0);
-                    viols.push(v_out / pf.max(1e-8));
-                }
-                if viols.len() >= 2 {
-                    let med_viol = median(&mut viols);
-                    if med_viol <= 0.012 {
-                        fut_anchor_w[j] = 5000.0;
-                    } else if med_viol >= 0.030 {
-                        fut_anchor_w[j] = 0.0;
-                    } else {
-                        let u = (med_viol - 0.012) / (0.030 - 0.012);
-                        fut_anchor_w[j] = 5000.0 * (1.0 - u).powi(3);
-                    }
-                } else {
-                    fut_anchor_w[j] = 5000.0;
-                }
-            }
-        }
-    }
-
-    // Filter C/P pairs per market physics: (K, lo, hi, spread, mid_diff)
-    type ParityPair = (f64, f64, f64, f64, f64);
-    let mut pairs_by_exp: Vec<Vec<ParityPair>> = vec![Vec::new(); n];
-    for j in 0..n {
-        let tj = times[j];
-        let fj_ref = if is_futures && fut_anchor_w[j] < 100.0 {
-            rough_f[j]
-        } else if is_futures && pub_f[j].is_finite() {
-            pub_f[j]
-        } else {
-            rough_f[j]
-        };
-
-        for &(k, call, put) in &raw_by_exp[j] {
-            let (cbid, cask) = chain.paired_bid_ask(call);
-            let (pbid, pask) = chain.paired_bid_ask(put);
-            let cm = 0.5 * (cbid + cask);
-            let pm = 0.5 * (pbid + pask);
-
-            if is_futures && pub_f[j].is_finite() {
-                if (k.max(1e-8) / fj_ref).ln().abs() > 0.08 {
-                    continue;
-                }
-                if cask < (fj_ref - k).max(0.0) - 2.0 * chain.tick {
-                    continue;
-                }
-                if pask < (k - fj_ref).max(0.0) - 2.0 * chain.tick {
-                    continue;
-                }
-                if (cask - cbid) > 0.04 * fj_ref || (pask - pbid) > 0.04 * fj_ref {
-                    continue;
-                }
-            }
-
-            if is_amer_spot {
-                let lk = (k.max(1e-8) / s_ref_global).ln();
-                if lk < -0.75 || lk > (if is_pass0 { 0.30 } else { 0.45 }) {
-                    continue;
-                }
-                let tv_floor = (0.012 * s_ref_global * tj.min(1.0)).max(2.0 * chain.tick);
-                if k > s_ref_global * 1.02 {
-                    let put_tv = pm - (k - s_ref_global);
-                    if put_tv < tv_floor {
-                        continue;
-                    }
-                }
-                if k < s_ref_global * 0.98 {
-                    let call_tv = cm - (s_ref_global - k);
-                    if call_tv < tv_floor {
-                        continue;
-                    }
-                }
-                if (cask - cbid) > 0.12 * s_ref_global || (pask - pbid) > 0.12 * s_ref_global {
-                    continue;
-                }
-            }
-
-            let ec = premiums.map_or(0.0, |v| v[call]);
-            let ep = premiums.map_or(0.0, |v| v[put]);
-
-            if is_amer_spot && !is_pass0 && k > s_ref_global * 1.05 {
-                let put_tv = (pm - (k - s_ref_global).max(0.0)).max(0.0);
-                if ep > 0.65 * put_tv.max(chain.tick) && ep > 5.0 * chain.tick {
-                    continue;
-                }
-            }
-
-            let cb = (cbid - ec).max(0.0);
-            let ca = (cask - ec).max(cb);
-            let pb = (pbid - ep).max(0.0);
-            let pa = (pask - ep).max(pb);
-            let lo = cb - pa;
-            let hi = ca - pb;
-            let spread = (hi - lo).max(2.0 * chain.tick);
-            let mid_diff = 0.5 * (cb + ca) - 0.5 * (pb + pa);
-            pairs_by_exp[j].push((k, lo, hi, spread, mid_diff));
-        }
-
-        // Safety fallback if strict filter removed every pair
-        if pairs_by_exp[j].is_empty() && !raw_by_exp[j].is_empty() {
-            let mut ranked = raw_by_exp[j].clone();
-            ranked.sort_by(|a, b| (a.0 - fj_ref).abs().total_cmp(&(b.0 - fj_ref).abs()));
-            for &(k, call, put) in ranked.iter().take(5) {
-                let (cbid, cask) = chain.paired_bid_ask(call);
-                let (pbid, pask) = chain.paired_bid_ask(put);
-                let ec = premiums.map_or(0.0, |v| v[call]);
-                let ep = premiums.map_or(0.0, |v| v[put]);
-                let cb = (cbid - ec).max(0.0);
-                let ca = (cask - ec).max(cb);
-                let pb = (pbid - ep).max(0.0);
-                let pa = (pask - ep).max(pb);
-                let lo = cb - pa;
-                let hi = ca - pb;
-                let spread = (hi - lo).max(2.0 * chain.tick);
-                let mid_diff = 0.5 * (cb + ca) - 0.5 * (pb + pa);
-                pairs_by_exp[j].push((k, lo, hi, spread, mid_diff));
-            }
-        }
-    }
-
-    let mut atm_ests = Vec::new();
-    for j in 0..n {
-        if let Some(best) = pairs_by_exp[j]
-            .iter()
-            .min_by(|a, b| a.4.abs().total_cmp(&b.4.abs()))
-        {
-            let cand = best.0 + best.4;
-            if cand.is_finite() && cand > 0.0 {
-                rough_f[j] = cand;
-                atm_ests.push(cand);
-            } else if pub_f[j].is_finite() && pub_f[j] > 0.0 {
-                rough_f[j] = pub_f[j];
-                atm_ests.push(pub_f[j]);
-            }
-        } else if pub_f[j].is_finite() && pub_f[j] > 0.0 {
-            rough_f[j] = pub_f[j];
-            atm_ests.push(pub_f[j]);
-        }
-    }
-    if atm_ests.is_empty() {
-        bail!(UnfoldError::insufficient_quotes(
-            "no valid positive forward anchor available to estimate carry",
-        ));
-    }
-    let s_scale = median(&mut atm_ests);
-    if !s_scale.is_finite() || s_scale <= 0.0 {
-        bail!(UnfoldError::insufficient_quotes(
-            "carry scale estimate is non-positive or non-finite",
-        ));
-    }
-    for f in &mut rough_f {
-        if !f.is_finite() {
-            *f = s_scale;
-        }
-    }
+    let data = parity::collect(chain, premiums)?;
+    let s_scale = data.price_scale;
 
     // Exact minimax parity conflict per expiry
     let mut conflicts = vec![0.0; n];
     for j in 0..n {
-        if !pairs_by_exp[j].is_empty() {
-            let ks: Vec<f64> = pairs_by_exp[j].iter().map(|p| p.0).collect();
-            let los: Vec<f64> = pairs_by_exp[j].iter().map(|p| p.1).collect();
-            let his: Vec<f64> = pairs_by_exp[j].iter().map(|p| p.2).collect();
+        let pairs = &data.slices[j].pairs;
+        if !pairs.is_empty() {
             let d_min = if spec.is_futures_style_margin() {
                 1.0
             } else {
@@ -637,28 +396,28 @@ pub(crate) fn estimate_carry(
             } else {
                 1.0
             };
-            conflicts[j] = minimax_parity_conflict(&ks, &los, &his, chain.tick, d_min, d_max)?;
+            conflicts[j] = minimax_parity_conflict(pairs, chain.tick, d_min, d_max)?;
         }
     }
 
     // Flatten normalized pairs: (j, k_sc, lo_sc, hi_sc, eff_scale, atm_w)
     let mut all_pairs: Vec<(usize, f64, f64, f64, f64, f64)> = Vec::new();
-    for j in 0..n {
-        let mj = pairs_by_exp[j].len();
-        if mj == 0 {
-            continue;
-        }
-        let exp_norm = (12.0 / mj as f64).min(1.0);
-        for &(k, lo, hi, spread, _md) in &pairs_by_exp[j] {
-            let rel_dist = (k.max(1e-8) / rough_f[j]).ln().abs();
-            let atm_w = if atm_focus {
-                (-0.5 * rel_dist * rel_dist).exp() * exp_norm
-            } else {
-                exp_norm
-            };
+    for (j, slice) in data.slices.iter().enumerate() {
+        let exp_norm = (12.0 / slice.pairs.len().max(1) as f64).min(1.0);
+        for pair in &slice.pairs {
+            let rel_dist = (pair.strike.max(1e-8) / slice.reference_forward).ln().abs();
+            let atm_w = (-0.5 * rel_dist * rel_dist).exp() * exp_norm;
+            let spread = pair.upper - pair.lower;
             let eff_scale =
                 (spread.max(2.0 * chain.tick) / s_scale).max(2.0 * chain.tick / s_scale);
-            all_pairs.push((j, k / s_scale, lo / s_scale, hi / s_scale, eff_scale, atm_w));
+            all_pairs.push((
+                j,
+                pair.strike / s_scale,
+                pair.lower / s_scale,
+                pair.upper / s_scale,
+                eff_scale,
+                atm_w,
+            ));
         }
     }
 
@@ -710,9 +469,9 @@ pub(crate) fn estimate_carry(
     for j in 0..n {
         let tj = times[j].max(1.0 / 365.0);
         if is_futures {
-            if pub_f[j].is_finite() && fut_anchor_w[j] > 0.0 {
-                let f_sc = pub_f[j] / s_scale;
-                p_coo.add_quad(&[(idx_a(j), 1.0), (idx_d(j), -f_sc)], fut_anchor_w[j]);
+            if let Some(anchor) = data.slices[j].published.filter(|a| a.weight > 0.0) {
+                let f_sc = anchor.price / s_scale;
+                p_coo.add_quad(&[(idx_a(j), 1.0), (idx_d(j), -f_sc)], anchor.weight);
             } else {
                 p_coo.add_quad(&[(idx_a(j), 1.0), (idx_s0, -1.0)], 1e-3);
             }
@@ -824,7 +583,7 @@ pub(crate) fn estimate_carry(
         let (d_lo, d_hi) = if spec.is_futures_style_margin() {
             (1.0, 1.0)
         } else {
-            let eff_max_r = if is_futures && pub_f[j].is_finite() {
+            let eff_max_r = if data.slices[j].published.is_some() {
                 cfg.max_rate.min(0.06)
             } else {
                 cfg.max_rate
@@ -963,8 +722,8 @@ pub(crate) fn estimate_carry(
         spot: (!is_futures).then_some(s0_est),
         sources: (0..n)
             .map(|j| CarrySource::JointFit {
-                parity_pairs: pairs_by_exp[j].len(),
-                public_forward_weight: pub_f[j].is_finite().then_some(fut_anchor_w[j]),
+                parity_pairs: data.slices[j].pairs.len(),
+                public_forward_weight: data.slices[j].published.map(|a| a.weight),
             })
             .collect(),
     })

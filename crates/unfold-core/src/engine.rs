@@ -408,7 +408,7 @@ impl Engine {
         let mut it = 0;
         let (surface, solver_status) = loop {
             let t0 = Instant::now();
-            let carry = estimate_carry(chain, premiums.as_deref(), &cfg.carry, true)
+            let carry = estimate_carry(chain, premiums.as_deref(), &cfg.carry)
                 .with_context(|| format!("carry estimation failed for `{}` (pass {it})", name))?;
             timing.carry += t0.elapsed();
 
