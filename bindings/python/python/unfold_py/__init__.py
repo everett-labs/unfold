@@ -1,0 +1,127 @@
+"""Fit option bid/ask spreads and query the resulting surface."""
+
+from __future__ import annotations
+
+from collections.abc import Iterable
+from dataclasses import dataclass
+from typing import Literal, Optional, Union, final
+
+from . import _native, _reports
+from ._native import Distribution, Expiry, Pricer, Surface
+from ._reports import (
+    AmericanCalendarAudit,
+    AmericanCalendarWorst,
+    AuditReport,
+    CalendarAudit,
+    CarryCurve,
+    CarrySource,
+    Diagnostics,
+    DistributionAudit,
+    ImpliedDividend,
+    QuoteFitMetrics,
+    ShapeAudit,
+    Timing,
+)
+from ._types import (
+    ContractSpec,
+    DefaultSample,
+    ExpiryQuotes,
+    OptionChain,
+    OptionKind,
+    Quote,
+    Sample,
+    SampleField,
+    SelectedSample,
+    call,
+    put,
+)
+
+__all__ = [
+    "AmericanCalendarAudit",
+    "AmericanCalendarWorst",
+    "AuditReport",
+    "CalendarAudit",
+    "CarryCurve",
+    "CarrySource",
+    "ContractSpec",
+    "DefaultSample",
+    "Diagnostics",
+    "Distribution",
+    "DistributionAudit",
+    "ErrorKind",
+    "Expiry",
+    "ExpiryQuotes",
+    "Fit",
+    "ImpliedDividend",
+    "InsufficientQuotesError",
+    "InvalidInputError",
+    "OptionChain",
+    "OptionKind",
+    "Pricer",
+    "Quote",
+    "QuoteFitMetrics",
+    "Sample",
+    "SampleField",
+    "SelectedSample",
+    "ShapeAudit",
+    "SolverError",
+    "Surface",
+    "Timing",
+    "UnfoldError",
+    "call",
+    "put",
+    "unfold",
+]
+
+# Keep the runtime alias a union, matching mypy's representation in stubtest.
+ErrorKind = Union[Literal["InvalidInput"], Literal["InsufficientQuotes"], Literal["SolverFailure"]]  # noqa: PYI030
+
+
+class UnfoldError(Exception):
+    """A failure with the core's category, outer message and ordered causes."""
+
+    kind: ErrorKind
+
+    def __init__(self, message: str, causes: Iterable[str] = ()) -> None:
+        self.message = message
+        self.causes = tuple(causes)
+        super().__init__(message, self.causes)
+
+    def __str__(self) -> str:
+        return ": ".join((self.message, *self.causes))
+
+
+class InvalidInputError(UnfoldError, ValueError):
+    kind: ErrorKind = "InvalidInput"
+
+
+class InsufficientQuotesError(UnfoldError, ValueError):
+    kind: ErrorKind = "InsufficientQuotes"
+
+
+class SolverError(UnfoldError, RuntimeError):
+    kind: ErrorKind = "SolverFailure"
+
+
+@final
+@dataclass(frozen=True)
+class Fit:
+    """The fitted surface and the reports from this fit."""
+
+    surface: Surface
+    diagnostics: Diagnostics
+    audit: Optional[AuditReport]
+
+
+def unfold(chain: OptionChain) -> Fit:
+    """Fit a complete option chain with unfold-core's default settings.
+
+    Use years for maturity and premium units for tick. The input is left
+    untouched. Read fit.diagnostics and fit.audit separately from fit.surface.
+    """
+    surface, diagnostics, audit = _native.unfold(chain)
+    return Fit(
+        surface,
+        _reports.diagnostics(diagnostics),
+        _reports.audit_report(audit) if audit is not None else None,
+    )

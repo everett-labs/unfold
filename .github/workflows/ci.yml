@@ -14,10 +14,17 @@
 
 name: CI
 on:
+  workflow_dispatch:
   pull_request:
     branches: [ main ]
   push:
     branches: [ main ]
+
+permissions:
+  contents: read
+
+env:
+  BINDINGS: ${{ github.event_name == 'workflow_dispatch' && 'release/bindings' || 'bindings' }}
 
 concurrency:
   group: ${{ github.workflow }}-${{ github.event_name }}-${{ github.event.number || github.run_id }}
@@ -38,6 +45,13 @@ jobs:
         with:
           tool: typos-cli,taplo-cli,hawkeye
       - run: cargo x lint
+      - name: Check the binding crates
+        run: |
+          for crate in bindings/{shared,python,wasm}; do
+            cargo fmt --manifest-path "$crate/Cargo.toml" --check
+            cargo clippy --manifest-path "$crate/Cargo.toml" --all-targets -- -D warnings
+          done
+          cargo test --manifest-path bindings/shared/Cargo.toml
 
   test:
     name: Run tests
@@ -66,6 +80,122 @@ jobs:
         run: cargo x test --release --no-capture
         shell: bash
 
+  sdist:
+    name: Python source distribution
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v6
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.14"
+      - if: github.event_name == 'workflow_dispatch'
+        run: python bindings/prepare_release.py release
+      - working-directory: ${{ env.BINDINGS }}/python
+        run: |
+          python -m pip install 'maturin>=1.16,<2' twine
+          python scripts/notices.py --check
+          maturin sdist --out dist
+          twine check --strict dist/*.tar.gz
+      - uses: actions/upload-artifact@v7
+        with:
+          name: python-sdist
+          path: ${{ env.BINDINGS }}/python/dist/*.tar.gz
+          if-no-files-found: error
+
+  wheel:
+    name: Python wheel
+    needs: sdist
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ ubuntu-24.04, ubuntu-24.04-arm, macos-15, macos-15-intel, windows-2022 ]
+    runs-on: ${{ matrix.os }}
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v6
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.14"
+      - uses: actions/download-artifact@v8
+        with:
+          name: python-sdist
+      - name: Unpack sources and normalize Rust paths in the wheel
+        run: |
+          mkdir source
+          tar -xzf unfold_py-*.tar.gz -C source --strip-components=1
+          # The manylinux container builds as root. Other runners use the host toolchain.
+          build_home="${USERPROFILE:-$HOME}"
+          if [[ $RUNNER_OS == Linux ]]; then build_home=/root; fi
+          echo "RUSTFLAGS=--remap-path-prefix=$build_home=/build --remap-path-prefix=$GITHUB_WORKSPACE=/unfold" >> "$GITHUB_ENV"
+      - uses: PyO3/maturin-action@v1
+        with:
+          working-directory: source
+          manylinux: "2014"
+          args: --release --locked --out dist
+      - name: Install and test the wheel
+        working-directory: bindings/python
+        run: |
+          python -m pip install --no-index --no-deps ../../source/dist/*-cp39-abi3-*.whl
+          python -m unittest discover -s tests
+      - uses: actions/upload-artifact@v7
+        with:
+          name: python-${{ matrix.os }}
+          path: source/dist/*.whl
+          if-no-files-found: error
+
+  wasm:
+    name: Wasm and binding parity
+    needs: wheel
+    runs-on: ubuntu-24.04
+    defaults:
+      run:
+        working-directory: ${{ env.BINDINGS }}/wasm
+    steps:
+      - uses: actions/checkout@v6
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: wasm32-wasip1
+      - if: github.event_name == 'workflow_dispatch'
+        working-directory: .
+        run: python3 bindings/prepare_release.py release
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: ${{ env.BINDINGS }}/wasm
+      - uses: actions/setup-node@v6
+        with:
+          node-version: 24
+      - if: github.event_name == 'workflow_dispatch'
+        run: npm pkg delete private
+      - run: npm ci
+      - run: npm run build
+      - name: Pack and test the npm archive
+        run: |
+          out="$GITHUB_WORKSPACE/packages/npm"
+          mkdir -p "$out"
+          npm pack --pack-destination "$out"
+          UNFOLD_TARBALL="$(realpath "$out"/*.tgz)" npm test
+      - run: npm run test:browser
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.9"
+      - uses: actions/download-artifact@v8
+        with:
+          pattern: python-*
+          merge-multiple: true
+          path: packages/python
+      - name: Compare the installed abi3 wheel, Wasm and native Rust
+        run: |
+          python -m pip install --no-index --no-deps "$GITHUB_WORKSPACE"/packages/python/*-manylinux*x86_64.whl
+          PYTHON=python npm run test:bindings
+      - uses: actions/upload-artifact@v7
+        if: github.event_name == 'workflow_dispatch'
+        with:
+          name: bindings
+          path: packages/
+          if-no-files-found: error
+
   required:
     name: Required
     runs-on: ubuntu-24.04
@@ -73,12 +203,18 @@ jobs:
     needs:
       - check
       - test
+      - sdist
+      - wheel
+      - wasm
     steps:
       - name: Guardian
         run: |
           if [[ ! ( \
                  "${{ needs.check.result }}" == "success" \
               && "${{ needs.test.result }}" == "success" \
+              && "${{ needs.sdist.result }}" == "success" \
+              && "${{ needs.wheel.result }}" == "success" \
+              && "${{ needs.wasm.result }}" == "success" \
               ) ]]; then
             echo "Required jobs haven't been completed successfully."
             exit 1

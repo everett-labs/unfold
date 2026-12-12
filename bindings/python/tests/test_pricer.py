@@ -1,0 +1,123 @@
+"""Exercise the same contracts in price, K / F and ln(K / F) coordinates."""
+
+import gc
+import json
+import math
+import sys
+import unittest
+from concurrent.futures import ThreadPoolExecutor
+
+from unfold_py import InvalidInputError, Pricer, unfold
+
+from examples.carry import DEFAULT_FIXTURE
+from examples.quickstart import chain
+
+
+class PricerTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.european = unfold(chain).surface.expiry(0)
+        cls.american_chain = json.loads(DEFAULT_FIXTURE.read_text(encoding="utf-8"))["input"]
+        cls.american = unfold(cls.american_chain).surface.expiry(0)
+
+    def test_european_and_smoothed_iv(self):
+        e = self.european
+        self.assertIsNone(e.iv(1))
+        self.assertIsNone(e.total_variance(1))
+        # This strike is well outside the quoted range. Use the same
+        # cross-platform wing tolerance as the Wasm quick start.
+        self.assertAlmostEqual(e.iv_smoothed(1), 0.284860479092357, delta=1e-6)
+        self.assertAlmostEqual(e.atm_total_variance, 0.00984611539367643)
+        for strike in (0, -0.0, -1, math.inf, math.nan, math.ulp(0.0)):
+            with self.assertRaises(InvalidInputError) as strict:
+                e.iv(strike)
+            with self.assertRaises(InvalidInputError) as smooth:
+                e.iv_smoothed(strike)
+            self.assertEqual(smooth.exception.args, strict.exception.args)
+        for view in (e, e.pricer(), e.pricer(min_tree_steps=300)):
+            self.assertEqual(view.european_price("call", 102.5), e.price("call", 102.5))
+            self.assertEqual(view.early_exercise_premium("put", 102.5), 0)
+            with self.assertRaises(InvalidInputError):
+                view.early_exercise_premium("put", -1)
+
+    def test_american_put_and_independent_tree_settings(self):
+        e = self.american
+        k = e.forward
+        default = e.price("put", k)
+        self.assertAlmostEqual(default, 2.037363517445412)
+        self.assertAlmostEqual(e.european_price("put", k), 2.035955979481902)
+        self.assertAlmostEqual(e.early_exercise_premium("put", k), 0.0014075379635096752)
+        p = e.pricer(min_tree_steps=300)
+        self.assertIsInstance(p, Pricer)
+        self.assertAlmostEqual(p.price("put", k), 2.0373017901094603)
+        self.assertEqual(p.european_price("put", k), e.european_price("put", k))
+        self.assertEqual(
+            p.early_exercise_premium("put", k), p.price("put", k) - p.european_price("put", k)
+        )
+        self.assertEqual(e.pricer(min_tree_steps=None).price("put", k), default)
+        self.assertEqual(e.price("put", k), default)
+
+    def test_new_views_retain_tree_settings_and_premium_units(self):
+        e = self.american
+        p = e.pricer(min_tree_steps=300)
+        ratio = p.normalized()
+        log = ratio.log_moneyness()
+        for x in (0.95, 1, 1.05):
+            for method in ("price", "european_price", "early_exercise_premium"):
+                expected = getattr(p, method)("put", x * e.forward) / e.prepaid_forward
+                self.assertAlmostEqual(getattr(ratio, method)("put", x), expected, places=12)
+                self.assertAlmostEqual(
+                    getattr(log, method)("put", math.log(x)), expected, places=12
+                )
+        self.assertEqual(log.normalized().price("put", 1), ratio.price("put", 1))
+        self.assertEqual(log.price("put", 0), ratio.price("put", 1))
+        self.assertEqual(ratio.price("put", -0.0), 0)
+        self.assertAlmostEqual(p.price("put", e.forward), 2.0373017901094603)
+
+    def test_view_owns_surface_and_supports_concurrent_first_use(self):
+        e = unfold(self.american_chain).surface.expiries[-1]
+        view = e.pricer(min_tree_steps=300).normalized().log_moneyness()
+        expected = e.pricer(min_tree_steps=300).normalized().price("put", 1)
+        del e
+        gc.collect()
+        with ThreadPoolExecutor(max_workers=4) as pool:
+            values = list(pool.map(lambda _: view.price("put", 0), range(12)))
+        self.assertEqual(values, [expected] * len(values))
+
+    def test_iterables_repeats_and_first_error(self):
+        p = self.american.pricer().normalized()
+        contracts = [("call", 1), ("put", 0), ("call", 1)]
+        self.assertEqual(p.prices(iter(contracts)), [p.price(*c) for c in contracts])
+        self.assertEqual(p.prices([]), [])
+        for later in [("call", False), ("other", 1), ("put",)]:
+            with self.assertRaises(InvalidInputError) as caught:
+                p.prices([("put", 1), ("call", -0.2), later])
+            err = caught.exception
+            self.assertEqual(err.message, "contracts[1] (Call, strike -0.2)")
+            self.assertEqual(
+                err.causes, ("invalid input: K / F must be finite and non-negative, got -0.2",)
+            )
+        log = p.log_moneyness()
+        for x in (-1000, 1000, math.inf, math.nan):
+            with self.assertRaisesRegex(InvalidInputError, r"contracts\[1\].*exp\(log_moneyness\)"):
+                log.prices([("call", -0.1), ("put", x)])
+
+    def test_minimum_steps_checks_conversion_and_core_validation(self):
+        e = self.european
+        with self.assertRaises(TypeError):
+            e.pricer(300)
+        for value in (True, False, "300", 300.0, 2.5):
+            with self.assertRaises(TypeError):
+                e.pricer(min_tree_steps=value)
+        for value in (-1, 2 * sys.maxsize + 2):
+            with self.assertRaises(OverflowError):
+                e.pricer(min_tree_steps=value)
+        for value in (0, 1):
+            with self.assertRaises(InvalidInputError) as caught:
+                e.pricer(min_tree_steps=value)
+            self.assertEqual(
+                caught.exception.message, f"american.min_tree_steps must be at least 2, got {value}"
+            )
+        with self.assertRaisesRegex(InvalidInputError, "too large for the time grid"):
+            e.pricer(min_tree_steps=2 * sys.maxsize + 1)
+        self.assertEqual(e.pricer(min_tree_steps=2).price("put", 100), e.price("put", 100))

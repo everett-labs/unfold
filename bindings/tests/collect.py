@@ -1,0 +1,185 @@
+"""Python side of the local binding check. Read only finite fixture inputs via stdin."""
+
+import json
+import math
+import platform
+import sys
+from copy import deepcopy
+from dataclasses import asdict
+
+from unfold_py import UnfoldError, call, put, unfold
+
+
+def target():
+    # Report the interpreter's active slice, including under Rosetta.
+    machine = platform.machine().lower()
+    arch = {"arm64": "aarch64", "amd64": "x86_64", "i686": "x86"}.get(machine, machine)
+    system = {"darwin": "macos", "win32": "windows"}.get(sys.platform, sys.platform)
+    return f"{arch}-{system}"
+
+
+def values(e, k):
+    c, p = e.prices([("call", k), ("put", k)])
+    d = e.distribution
+    return {
+        "forward": e.forward, "zeroRate": e.zero_rate, "atmIv": e.atm_iv,
+        "call": c, "put": p, "iv": e.iv(k), "totalVariance": e.total_variance(k),
+        "density": d.density(e.forward), "cdf90": d.cdf(90), "probAbove": d.prob_above(k),
+        "central": d.normalized().prob_between(0.9, 1.1), "median": d.quantile(0.5),
+    }
+
+
+def summary(fit):
+    return {
+        "spec": fit.surface.spec, "quote_selection": fit.surface.quote_selection,
+        "status": fit.diagnostics.solver_status, "passed": fit.audit.passed,
+        "quotes": fit.diagnostics.n_quotes, "evaluated": fit.diagnostics.quote_fit.n_evaluated_quotes,
+    }
+
+
+def queries(e, point):
+    def premiums(view, k):
+        prices = view.prices([("call", k), ("put", k), ("call", k)])
+        if prices != [view.price("call", k), view.price("put", k), prices[0]]:
+            raise AssertionError("Batch prices differ from scalar queries")
+        return {
+            "prices": prices,
+            "european": [view.european_price("call", k), view.european_price("put", k)],
+            "premium": [view.early_exercise_premium("call", k), view.early_exercise_premium("put", k)],
+        }
+
+    k = point["strike"]
+    p = e.pricer(min_tree_steps=300)
+    ratio = p.normalized()
+    tree = premiums(p, k)
+    normalized = premiums(ratio, point["ratio"])
+    log = premiums(ratio.log_moneyness(), point["log"])
+    original = premiums(e, k)
+    if (p.price("put", k) != tree["prices"][1]
+            or ratio.log_moneyness().normalized().price("call", point["ratio"]) != normalized["prices"][0]
+            or e.pricer().price("put", k) != original["prices"][1]):
+        raise AssertionError("Changing pricing views changed a previous result")
+    return {
+        "point": point, "default": original, "tree": tree, "normalized": normalized, "log": log,
+        "discountFactor": e.discount_factor, "prepaidForward": e.prepaid_forward,
+        "impliedYield": e.implied_yield, "carrySource": asdict(e.carry_source),
+        "atmTotalVariance": e.atm_total_variance, "ivSmoothed": e.iv_smoothed(k),
+    }
+
+
+def fixture(data):
+    fit = unfold(data["input"])
+    return {
+        **summary(fit), "carry": asdict(fit.surface.carry),
+        "expiries": [
+            {
+                "label": e.label, "maturity": e.maturity, "values": values(e, data["strikes"][i]),
+                "pricing": queries(e, data["points"][i]),
+            }
+            for i, e in enumerate(fit.surface.expiries)
+        ],
+    }
+
+
+def plot(e):
+    points = [75 + i / 8 for i in range(401)]
+    table = e.sample(points)
+    smile = e.sample(points, fields=["iv", "density"])
+    if list(table) != ["strike", "call", "put", "iv", "density"] or table["strike"] != points:
+        raise AssertionError("Default grid shape or order changed")
+    if list(smile) != ["strike", "iv", "density"] or any(smile[k] != table[k] for k in smile):
+        raise AssertionError("Selected columns differ from default grid")
+    return list(zip(table["call"], table["put"], table["iv"], table["density"]))
+
+
+def error(fn):
+    try:
+        fn()
+    except UnfoldError as err:
+        return dict(kind=err.kind, message=err.message, causes=err.causes)
+    raise AssertionError("Expected UnfoldError")
+
+
+def collect(data):
+    chain, k = data["input"], data["strike"]
+    fit = unfold(chain)
+    e = fit.surface.expiry(0)
+    if fit.surface.expiry_by_label(None) is not None:
+        raise AssertionError("Unlabelled expiry matched a null label")
+    changed = deepcopy(chain)
+    changed["expiries"][0]["quotes"][4] = call(100, 4.30, 4.40)
+    edited = unfold(changed)
+    updated = edited.surface.expiry(0)
+
+    def fail(change):
+        c = deepcopy(chain)
+        change(c, c["expiries"][0]["quotes"])
+        return error(lambda: unfold(c))
+
+    # Construct non-finite inputs and signed zero inside each runtime.
+    normalized = e.pricer().normalized()
+    log = e.pricer().log_moneyness()
+    errors = {
+        "zeroSteps": error(lambda: e.pricer(min_tree_steps=0)),
+        "oneStep": error(lambda: e.pricer(min_tree_steps=1)),
+        "zeroSmoothed": error(lambda: e.iv_smoothed(0)),
+        "tinySmoothed": error(lambda: e.iv_smoothed(math.ulp(0.0))),
+        "badEuropean": error(lambda: e.european_price("call", -1)),
+        "badPremium": error(lambda: e.early_exercise_premium("put", math.nan)),
+        "negativeRatio": error(lambda: normalized.price("call", -0.2)),
+        "ratioBatch": error(lambda: normalized.prices([("put", 1), ("call", -0.2), ("put", -5)])),
+        "logOverflow": error(lambda: log.european_price("call", 1000)),
+        "logUnderflow": error(lambda: log.early_exercise_premium("put", -1000)),
+        "logBatch": error(lambda: log.prices([("call", -0.1), ("put", math.inf)])),
+        "empty": fail(lambda c, q: c.update(expiries=[])),
+        "emptyExpiry": fail(lambda c, q: q.clear()),
+        "noPairs": fail(lambda c, q: c["expiries"][0].update(quotes=[x for x in q if x["kind"] == "call"])),
+        "badTick": fail(lambda c, q: c.update(tick=0)),
+        "crossed": fail(lambda c, q: q[4].update(bid=4.01)),
+        "missing": fail(lambda c, q: q[2].update(bid=None, ask=None)),
+        "nonfinite": fail(lambda c, q: q[6].update(ask=math.nan)),
+        "duplicate": fail(lambda c, q: q.append(q[0])),
+        "sameMaturity": fail(lambda c, q: c["expiries"].append(c["expiries"][0])),
+        "badSpec": fail(lambda c, q: c["spec"].update(exercise="american", settlement="inverse")),
+        "solver": fail(lambda c, q: q[0].update(bid=1e8, ask=1e8)),
+        "negativeStrike": error(lambda: e.price("put", -1)),
+        "infiniteStrike": error(lambda: e.price("call", math.inf)),
+        "badBatch": error(lambda: e.prices([("call", 100), ("put", -2), ("call", -3)])),
+        "zeroIv": error(lambda: e.iv(0)),
+        "negativeZeroIv": error(lambda: e.iv(-0.0)),
+        "nanIv": error(lambda: e.iv(math.nan)),
+        "badVariance": error(lambda: e.total_variance(-1)),
+        "tinyStrike": error(lambda: e.iv(math.ulp(0.0))),
+    }
+    boundary = {
+        "badPricerKind": error(lambda: log.prices([("call", 0), ("other", 0.4)])),
+        "mixedRatioBatch": error(lambda: normalized.prices([("put", 1), ("call", -0.2), ("put", False)])),
+        "badKind": error(lambda: e.prices([("put", 95), ("other", 100)])),
+        "mixedBatch": error(lambda: e.prices([("call", 100), ("put", -2), ("other", 95)])),
+        "mixedGrid": error(lambda: e.sample([100, 0, False])),
+        "unknownColumn": error(lambda: e.sample([100], fields=["iv", "calls"])),
+        "duplicateColumn": error(lambda: e.sample([], fields=["iv", "iv"])),
+        "strikeColumn": error(lambda: e.sample([], fields=["strike"])),
+        "badSelectedPoint": error(lambda: e.sample([100, 0], fields=["call"])),
+        "tinySelectedPoint": error(lambda: e.sample([100, math.ulp(0.0)], fields=["density"])),
+        "emptyFieldsBadPoint": error(lambda: e.sample([100, 0], fields=[])),
+    }
+    return {
+        "python": sys.version.split()[0], "target": target(), **summary(fit),
+        "editedSummary": summary(edited),
+        "carry": asdict(fit.surface.carry), "pricing": queries(e, data["point"]),
+        "sparse": [asdict(unfold(chain).surface.carry) for chain in data["sparse"]],
+        "smoothedWing": e.iv_smoothed(1),
+        "ratioZeroPrices": normalized.prices([("call", 0), ("put", 0)]),
+        "logAtForward": log.price("put", 0),
+        "values": values(e, k), "edited": values(updated, k), "plots": [plot(e), plot(updated)],
+        "edges": e.sample([1, k, 400, k], fields=["prob_above", "total_variance", "cdf", "iv"]),
+        "oneSided": [call(90, 10.55), put(90, None, 0.75, label="90P", tick=0.01)],
+        "errors": errors, "boundary": boundary,
+        "rejected": [error(lambda: unfold(dict(chain, spec=spec))) for spec in data["rejected"]],
+        "fixtures": [fixture(item) for item in data["fixtures"]],
+    }
+
+
+if __name__ == "__main__":
+    json.dump(collect(json.load(sys.stdin)), sys.stdout, allow_nan=False)

@@ -1,0 +1,111 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Unfold · Wasm Explorer</title>
+  <link rel="icon" href="data:,">
+  <link rel="stylesheet" href="./style.css">
+  <script type="importmap">{"imports":{"@everett-labs/unfold-js":"./index.js"}}</script>
+  <script type="module" src="./app.js"></script>
+</head>
+<body>
+  <header>
+    <div class="wrap mast">
+      <div class="brand"><span class="mark">U</span><h1>Unfold</h1><span class="name">Wasm Explorer</span></div>
+      <div class="meta">
+        <span class="mono" id="engine">Loading Wasm…</span>
+        <span class="badge" id="audit" hidden></span>
+        <button class="link" id="jump" hidden>Rust comparison <span aria-hidden="true">↓</span></button>
+      </div>
+    </div>
+  </header>
+  <main class="wrap">
+    <noscript>Enable JavaScript to load the local Wasm solver.</noscript>
+    <div id="fatal" role="alert" hidden></div>
+    <div class="workspace">
+      <form id="chain" class="card" novalidate>
+        <div class="bar">
+          <h2>Option chain</h2>
+          <button id="reset" class="link" type="button" disabled>
+            <svg width="14" height="14" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" aria-hidden="true"><path d="M2 2v5h5M2.2 6.8a6 6 0 1 1 1 4.8"/></svg>Reset
+          </button>
+        </div>
+        <p class="sub">European spot <span>·</span> 3 months <span>·</span> Tick 0.01</p>
+        <table id="quotes">
+          <thead>
+            <tr><th colspan="2" class="blue">Calls</th><th rowspan="2">Strike</th><th colspan="2" class="mint">Puts</th></tr>
+            <tr><th>Bid</th><th>Ask</th><th>Bid</th><th>Ask</th></tr>
+          </thead>
+          <tbody></tbody>
+        </table>
+        <div id="feedback" role="status" aria-live="polite"></div>
+        <button class="primary" id="fit" disabled>
+          <svg width="17" height="17" viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" aria-hidden="true"><path d="M2 16C5 16 6 4 10 4s5 12 8 12M2 17h16"/></svg>
+          Fit quotes
+        </button>
+      </form>
+      <div class="outputs">
+        <section class="card strip" aria-label="Strike inspector">
+          <div>
+            <label for="strike">Strike K</label>
+            <div class="stepper">
+              <button type="button" id="minus" aria-label="Decrease strike by 0.5">−</button>
+              <input type="number" step="0.01" min="75" max="125" value="102.50" id="strike" aria-label="Strike K" title="Strike from 75 to 125">
+              <button type="button" id="plus" aria-label="Increase strike by 0.5">+</button>
+            </div>
+          </div>
+          <div><span>Call</span><output id="call" class="blue">—</output></div>
+          <div><span>Put</span><output id="put" class="mint">—</output></div>
+          <div><span>Implied vol.</span><output id="iv">—</output></div>
+          <div><span>P(S<sub>T</sub> &gt; K)</span><output id="above">—</output></div>
+        </section>
+        <section class="card plot price">
+          <div class="bar">
+            <h2>Fitted premiums</h2>
+            <div class="legend"><span><i class="blue"></i>Call</span><span><i class="mint"></i>Put</span><span><b></b>Bid–ask</span></div>
+          </div>
+          <svg id="premiums" role="img" aria-label="Fitted call and put prices with quoted spreads by strike"></svg>
+          <div class="bar chart-note">
+            <span id="carry" class="mono"></span>
+            <span id="quote-note"></span>
+          </div>
+        </section>
+      </div>
+    </div>
+    <div class="pair">
+      <section class="card plot">
+        <div class="bar">
+          <h2>Implied volatility smile</h2>
+          <span class="stat mono" id="atm"></span>
+        </div>
+        <svg id="smile" role="img" aria-label="Annualized implied volatility by strike"></svg>
+        <div class="bar chart-note"><span>Strike K</span><span id="variance" class="mono"></span></div>
+      </section>
+      <section class="card plot">
+        <div class="bar">
+          <h2>Risk-neutral density</h2>
+          <span class="stat mono" id="median"></span>
+        </div>
+        <svg id="density" role="img" aria-label="Terminal density with the probability above the selected strike shaded"></svg>
+        <div class="bar chart-note"><span>Terminal price S<sub>T</sub></span><span id="tail" class="mono"></span></div>
+      </section>
+    </div>
+    <details class="card" id="parity">
+      <summary>
+        <span class="bar-title"><span class="arrow" aria-hidden="true">›</span>Native Rust comparison <span class="badge" id="verdict"></span></span>
+        <span class="mono" id="difference"></span>
+      </summary>
+      <div id="report">
+        <p>Original five pairs at K = 102.5. Values use decimal units. Each absolute difference must be at most 1 × 10⁻⁷.</p>
+        <div class="scroll"><table id="comparison">
+          <thead><tr><th>Query</th><th>Native Rust</th><th>Browser Wasm</th><th>Absolute Δ</th></tr></thead>
+          <tbody></tbody>
+        </table></div>
+      </div>
+      <p id="unavailable" hidden>Reset the quotes to compare the original chain with the native Rust example.</p>
+    </details>
+    <footer><span>unfold-core 0.1.0 · Computed locally in your browser</span><span id="diagnostics" class="mono"></span></footer>
+  </main>
+</body>
+</html>

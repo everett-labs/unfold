@@ -1,0 +1,126 @@
+import { Decoder, Encoder } from "@msgpack/msgpack";
+
+export type ErrorKind = "InsufficientQuotes" | "InvalidInput" | "SolverFailure";
+
+interface Failure {
+  kind: ErrorKind;
+  message: string;
+  causes: string[];
+}
+
+/** Rust's outer error and its causes, in depth-first order, without source paths. */
+export class UnfoldError extends Error {
+  readonly kind: ErrorKind;
+  readonly causes: readonly string[];
+
+  constructor({ kind, message, causes }: Failure) {
+    super(message);
+    this.name = "UnfoldError";
+    this.kind = kind;
+    this.causes = causes;
+  }
+}
+
+/** @internal */
+export interface Query {
+  check(): void;
+  ask<T>(operation: object): T;
+}
+
+type Exports = WebAssembly.Exports & {
+  memory: WebAssembly.Memory;
+  _initialize?(): void;
+  unfold_reserve(length: number): number;
+  unfold_execute(id: number, index: number): number;
+  unfold_reply(): number;
+};
+
+// WASI Preview 1 reactor. The solver only needs a monotonic clock and Rust's
+// HashSet needs random seeds. The guest has no files, network or environment.
+function instantiate(module: WebAssembly.Module): Exports {
+  const view = () => new DataView(wasm.memory.buffer);
+  const wasi = {
+    clock_time_get(clock: number, _precision: bigint, out: number) {
+      if (clock !== 0 && clock !== 1) return 28; // EINVAL
+      const ns = clock === 1
+        ? BigInt(Math.floor(performance.now() * 1e6))
+        : BigInt(Date.now()) * 1_000_000n;
+      view().setBigUint64(out, ns, true);
+      return 0;
+    },
+    random_get(ptr: number, length: number) {
+      const bytes = new Uint8Array(wasm.memory.buffer, ptr, length);
+      for (let pos = 0; pos < length; pos += 65536) {
+        crypto.getRandomValues(bytes.subarray(pos, pos + 65536));
+      }
+      return 0;
+    },
+    environ_sizes_get(count: number, size: number) {
+      view().setUint32(count, 0, true);
+      view().setUint32(size, 0, true);
+      return 0;
+    },
+    environ_get: () => 0,
+    fd_close: () => 8, // EBADF
+    fd_write(fd: number, iov: number, count: number, out: number) {
+      if (fd !== 1 && fd !== 2) return 8;
+      const memory = view();
+      let written = 0;
+      let text = "";
+      for (let i = 0; i < count; i++) {
+        const addr = memory.getUint32(iov + 8 * i, true);
+        const size = memory.getUint32(iov + 8 * i + 4, true);
+        text += new TextDecoder().decode(new Uint8Array(memory.buffer, addr, size));
+        written += size;
+      }
+      memory.setUint32(out, written, true);
+      (fd === 2 ? console.error : console.log)(text);
+      return 0;
+    },
+    proc_exit(code: number) {
+      throw new Error(`Unfold Wasm exited with status ${code}`);
+    },
+  };
+  const wasm = new WebAssembly.Instance(module, { wasi_snapshot_preview1: wasi }).exports as Exports;
+  if (!(wasm.memory instanceof WebAssembly.Memory) || typeof wasm.unfold_reserve !== "function" ||
+      typeof wasm.unfold_execute !== "function" || typeof wasm.unfold_reply !== "function") {
+    throw new Error("Incompatible Unfold Wasm exports");
+  }
+  // A Rust 1.85 cdylib has no reactor initializer. Call it once when exported.
+  wasm._initialize?.();
+  return wasm;
+}
+
+let wasm: Exports | undefined;
+let pending: Promise<void> | undefined;
+
+/** @internal */
+export function initialize(load: () => Promise<WebAssembly.Module>): Promise<void> {
+  return pending ??= load().then(module => {
+    wasm = instantiate(module);
+  }).catch(error => {
+    pending = undefined;
+    throw error;
+  });
+}
+
+const encoder = new Encoder({ ignoreUndefined: true, forceIntegerToFloat: true });
+const decoder = new Decoder();
+
+/** @internal */
+export function invoke<T>(request: unknown, id = 0, index = 0): T {
+  if (!wasm) throw new Error("Call await init() before unfold()");
+  let bytes;
+  try {
+    bytes = encoder.encodeSharedRef(request);
+  } catch (error) {
+    throw new UnfoldError({ kind: "InvalidInput", message: String(error), causes: [] });
+  }
+  // Both reserve and execute can grow memory, detaching earlier JS views.
+  const input = wasm.unfold_reserve(bytes.length) >>> 0;
+  new Uint8Array(wasm.memory.buffer, input, bytes.length).set(bytes);
+  const length = wasm.unfold_execute(id, index);
+  const data = decoder.decode(new Uint8Array(wasm.memory.buffer, wasm.unfold_reply() >>> 0, Math.abs(length)));
+  if (length < 0) throw new UnfoldError(data as Failure);
+  return data as T;
+}

@@ -1,0 +1,241 @@
+// Copyright 2026 Everett Labs Developers
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+//! Convert named Python records to the core types. Never pass numbers through
+//! JSON: None, NaN and signed zero have distinct meanings.
+
+use pyo3::exceptions::PyTypeError;
+use pyo3::exceptions::PyValueError;
+use pyo3::prelude::*;
+use pyo3::types::PyBool;
+use pyo3::types::PyByteArray;
+use pyo3::types::PyBytes;
+use pyo3::types::PyDict;
+use pyo3::types::PyFloat;
+use pyo3::types::PyInt;
+use pyo3::types::PyIterator;
+use pyo3::types::PyMapping;
+use pyo3::types::PyString;
+use unfold_core::ExpiryQuotes;
+use unfold_core::OptionChain;
+use unfold_core::OptionKind;
+use unfold_core::Quote;
+
+use crate::error::invalid;
+
+/// Exclude booleans and arrays before using Python's float or index protocol.
+pub(crate) struct Number<T = f64>(pub(crate) T);
+
+impl<'a, 'py, T: FromPyObject<'a, 'py>> FromPyObject<'a, 'py> for Number<T> {
+    type Error = PyErr;
+
+    fn extract(value: Borrowed<'a, 'py, PyAny>) -> PyResult<Self> {
+        check_scalar(&value)?;
+        T::extract(value).map(Self).map_err(Into::into)
+    }
+}
+
+fn check_scalar(value: &Bound<'_, PyAny>) -> PyResult<()> {
+    if value.is_instance_of::<PyBool>() {
+        return Err(PyTypeError::new_err("expected a number, got bool"));
+    }
+    // Array libraries may silently convert booleans, complex scalars or
+    // one-element vectors to f64. Check their scalar metadata without
+    // importing an optional array package.
+    if !value.is_instance_of::<PyInt>() && !value.is_instance_of::<PyFloat>() {
+        if let Some(ndim) = value.getattr_opt("ndim")? {
+            if !ndim.eq(0)? {
+                return Err(PyTypeError::new_err("expected a scalar, got an array"));
+            }
+        }
+        if let Some(dtype) = value.getattr_opt("dtype")? {
+            if let Some(kind) = dtype.getattr_opt("kind")? {
+                if !matches!(kind.extract::<String>()?.as_str(), "i" | "u" | "f") {
+                    return Err(PyTypeError::new_err("expected a real numeric scalar"));
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+pub(crate) fn rows<'py>(input: &Bound<'py, PyAny>, name: &str) -> PyResult<Bound<'py, PyIterator>> {
+    // In particular, empty strings and mappings must not look like empty lists.
+    if input.is_instance_of::<PyString>()
+        || input.is_instance_of::<PyBytes>()
+        || input.is_instance_of::<PyByteArray>()
+        || input.is_instance_of::<PyMapping>()
+    {
+        return Err(PyTypeError::new_err(format!(
+            "{name} must be an iterable, not a string, byte string or mapping"
+        )));
+    }
+    input
+        .try_iter()
+        .map_err(|err| context(input.py(), err, format!("{name} must be iterable")))
+}
+
+// Retain Python's own errors on overflow or user-defined failures.
+fn context(py: Python<'_>, err: PyErr, detail: String) -> PyErr {
+    if !err.is_instance_of::<PyTypeError>(py) && !err.is_instance_of::<PyValueError>(py) {
+        return err;
+    }
+    let wrapper = PyTypeError::new_err(detail);
+    wrapper.set_cause(py, Some(err));
+    wrapper
+}
+
+pub(crate) fn number(value: &Bound<'_, PyAny>, path: &str) -> PyResult<f64> {
+    value
+        .extract::<Number>()
+        .map(|n| n.0)
+        .map_err(|err| context(value.py(), err, format!("{path} must be a number")))
+}
+
+pub(crate) fn kind(value: &str, path: &str) -> PyResult<OptionKind> {
+    match value {
+        "call" => Ok(OptionKind::Call),
+        "put" => Ok(OptionKind::Put),
+        _ => Err(invalid(format!("{path} must be 'call' or 'put'"))),
+    }
+}
+
+pub(crate) fn contract(row: &Bound<'_, PyAny>, i: usize) -> PyResult<(OptionKind, f64)> {
+    let (name, Number(strike)) = row.extract::<(String, Number)>().map_err(|err| {
+        context(
+            row.py(),
+            err,
+            format!("contracts[{i}] must be a (kind, strike) tuple"),
+        )
+    })?;
+    Ok((kind(&name, &format!("contracts[{i}] kind"))?, strike))
+}
+
+struct Record<'a, 'py> {
+    data: &'a Bound<'py, PyDict>,
+    path: &'a str,
+}
+
+impl<'a, 'py> Record<'a, 'py> {
+    fn new(record: &'a Bound<'py, PyAny>, path: &'a str, keys: &[&str]) -> PyResult<Self> {
+        let data = record
+            .cast::<PyDict>()
+            .map_err(|_| PyTypeError::new_err(format!("{path} must be a dictionary")))?;
+        for key in data.keys() {
+            let key = key.extract::<String>()?;
+            if !keys.contains(&key.as_str()) {
+                return Err(invalid(format!("{path}: unknown field `{key}`")));
+            }
+        }
+        Ok(Self { data, path })
+    }
+
+    fn required(&self, key: &str) -> PyResult<Bound<'py, PyAny>> {
+        self.data
+            .get_item(key)?
+            .ok_or_else(|| PyTypeError::new_err(format!("{}.{} is required", self.path, key)))
+    }
+
+    fn number(&self, key: &str) -> PyResult<f64> {
+        number(&self.required(key)?, &format!("{}.{}", self.path, key))
+    }
+
+    fn optional_number(&self, key: &str) -> PyResult<Option<f64>> {
+        self.data
+            .get_item(key)?
+            .filter(|v| !v.is_none())
+            .map(|v| number(&v, &format!("{}.{}", self.path, key)))
+            .transpose()
+    }
+
+    fn label(&self) -> PyResult<Option<String>> {
+        self.data
+            .get_item("label")?
+            .filter(|v| !v.is_none())
+            .map(|v| {
+                v.extract().map_err(|err| {
+                    context(v.py(), err, format!("{}.label must be a string", self.path))
+                })
+            })
+            .transpose()
+    }
+}
+
+fn quote(value: &Bound<'_, PyAny>, path: &str) -> PyResult<Quote> {
+    let q = Record::new(
+        value,
+        path,
+        &["kind", "strike", "bid", "ask", "tick", "label"],
+    )?;
+    let name = q
+        .required("kind")?
+        .extract::<String>()
+        .map_err(|err| context(value.py(), err, format!("{path}.kind must be a string")))?;
+    Ok(Quote {
+        kind: kind(&name, &format!("{path}.kind"))?,
+        strike: q.number("strike")?,
+        bid: q.optional_number("bid")?,
+        ask: q.optional_number("ask")?,
+        tick: q.optional_number("tick")?,
+        label: q.label()?,
+    })
+}
+
+fn expiry(value: &Bound<'_, PyAny>, i: usize) -> PyResult<ExpiryQuotes> {
+    let path = format!("expiries[{i}]");
+    let e = Record::new(
+        value,
+        &path,
+        &["maturity", "public_forward", "label", "quotes"],
+    )?;
+    Ok(ExpiryQuotes {
+        maturity: e.number("maturity")?,
+        public_forward: e.optional_number("public_forward")?,
+        label: e.label()?,
+        quotes: rows(&e.required("quotes")?, &format!("{path}.quotes"))?
+            .enumerate()
+            .map(|(j, row)| quote(&row?, &format!("{path}.quotes[{j}]")))
+            .collect::<PyResult<_>>()?,
+    })
+}
+
+pub(crate) fn chain(input: &Bound<'_, PyAny>) -> PyResult<OptionChain> {
+    let c = Record::new(
+        input,
+        "chain",
+        &["spec", "tick", "spot_ref", "label", "expiries"],
+    )?;
+    let spec = c.required("spec")?;
+    let fields = spec
+        .cast::<PyDict>()
+        .map_err(|_| PyTypeError::new_err("spec must be a dictionary"))?;
+    // Serde also accepts externally tagged enum maps. Only expose string names.
+    for (key, value) in fields.iter() {
+        if !value.is_instance_of::<PyString>() {
+            return Err(PyTypeError::new_err(format!("spec.{key} must be a string")));
+        }
+    }
+    Ok(OptionChain {
+        // Let ContractSpec deserialize the enums, apply the default premium
+        // style and reject unsupported combinations exactly as in Rust.
+        spec: pythonize::depythonize(&spec).map_err(|err| invalid(err.to_string()))?,
+        tick: c.number("tick")?,
+        spot_ref: c.optional_number("spot_ref")?,
+        label: c.label()?,
+        expiries: rows(&c.required("expiries")?, "expiries")?
+            .enumerate()
+            .map(|(i, row)| expiry(&row?, i))
+            .collect::<PyResult<_>>()?,
+    })
+}
