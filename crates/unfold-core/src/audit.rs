@@ -163,7 +163,7 @@ pub fn audit_surface(
     let eff_amer_tol = american_tol.max(2e-5 * s0_ref).max(tick_tol);
 
     if let Some(ch) = chain.filter(|_| is_spot_amer && n > 1) {
-        let expiries = surface.expiries();
+        let labels = surface.carry().labels();
         let mut strikes_by_exp: Vec<BTreeSet<u64>> = vec![BTreeSet::new(); n];
         for e in &ch.expiries {
             if let Ok(j) = surface
@@ -207,8 +207,8 @@ pub fn audit_surface(
                         amer_worst = Some(AmericanCalendarWorst {
                             expiry_lo_index: j,
                             expiry_hi_index: j + 1,
-                            expiry_lo: expiries[j].clone(),
-                            expiry_hi: expiries[j + 1].clone(),
+                            expiry_lo: labels[j].clone(),
+                            expiry_hi: labels[j + 1].clone(),
                             strike: common[i],
                             kind: if is_call {
                                 OptionKind::Call

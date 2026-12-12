@@ -268,8 +268,6 @@ pub(crate) fn build_common_x_grid(
 /// Arbitrage-free C2 cubic spline volatility & risk-neutral density surface with exact Robin tails.
 #[derive(Debug, Clone)]
 pub struct Surface {
-    expiries: Vec<Option<String>>,
-    times: Vec<f64>,
     carry: CarryCurve,
     x_grid: Vec<f64>,
     h: Vec<f64>,
@@ -297,8 +295,6 @@ pub struct Surface {
 impl Surface {
     #[expect(clippy::too_many_arguments)]
     pub(crate) fn new(
-        expiries: Vec<Option<String>>,
-        times: Vec<f64>,
         carry: CarryCurve,
         x_grid: Vec<f64>,
         c_nodes: Vec<f64>,
@@ -309,7 +305,7 @@ impl Surface {
         left_tail_alpha: f64,
         right_tail_lambda: f64,
     ) -> Self {
-        let n = expiries.len();
+        let n = carry.maturities().len();
         let m = x_grid.len();
         assert!(m >= 2, "spline grid requires at least 2 knots");
         assert_eq!(c_nodes.len(), n * m);
@@ -336,8 +332,6 @@ impl Surface {
         }
 
         let mut surf = Self {
-            expiries,
-            times: times.clone(),
             carry,
             x_grid,
             h,
@@ -361,9 +355,9 @@ impl Surface {
         // Precompute ATM total variance clock
         for j in 0..n {
             let c_atm = surf.normalized_call_slice_scalar(j, 1.0);
-            let iv_atm = implied_vol_from_normalized_call(1.0, c_atm, surf.times[j]);
+            let iv_atm = implied_vol_from_normalized_call(1.0, c_atm, surf.times()[j]);
             let th = if iv_atm.is_finite() {
-                iv_atm * iv_atm * surf.times[j]
+                iv_atm * iv_atm * surf.times()[j]
             } else {
                 surf.prior.theta[j]
             };
@@ -375,7 +369,7 @@ impl Surface {
             }
         }
         if n >= 2 {
-            surf.theta_clock = Some(Pchip::new(surf.times.clone(), surf.theta_atm.clone()));
+            surf.theta_clock = Some(Pchip::new(surf.times().to_vec(), surf.theta_atm.clone()));
         }
 
         // Precompute level-matched deep-tail IV anchor offsets (delta_L, delta_R)
@@ -418,7 +412,7 @@ impl Surface {
                     surf.x_grid[idx_r]
                 };
                 let c_r = surf.normalized_call_slice_scalar(j, x_r);
-                let iv_r = implied_vol_from_normalized_call(x_r, c_r, surf.times[j]);
+                let iv_r = implied_vol_from_normalized_call(x_r, c_r, surf.times()[j]);
                 let pr_r = surf.prior.iv(j, x_r.ln());
                 if iv_r.is_finite() && pr_r.is_finite() {
                     surf.tail_delta_r[j] = (iv_r - pr_r).clamp(-0.50, 0.50);
@@ -459,7 +453,7 @@ impl Surface {
                     surf.x_grid[idx_l]
                 };
                 let c_l = surf.normalized_call_slice_scalar(j, x_l);
-                let iv_l = implied_vol_from_normalized_call(x_l, c_l, surf.times[j]);
+                let iv_l = implied_vol_from_normalized_call(x_l, c_l, surf.times()[j]);
                 let pr_l = surf.prior.iv(j, x_l.ln());
                 if iv_l.is_finite() && pr_l.is_finite() {
                     surf.tail_delta_l[j] = (iv_l - pr_l).clamp(-0.50, 0.50);
@@ -471,9 +465,9 @@ impl Surface {
         // Using the ATM total-variance curve avoids poisoning short-to-long American tree
         // steps with short-dated far-wing skew when evaluating long-dated ITM strikes.
         surf.t_knots_all.push(0.0);
-        surf.t_knots_all.extend_from_slice(&surf.times);
+        surf.t_knots_all.extend_from_slice(surf.carry.maturities());
         let mut v_samples: Vec<f64> = (0..n)
-            .map(|j| surf.theta_atm[j] / surf.times[j].max(1e-8))
+            .map(|j| surf.theta_atm[j] / surf.times()[j].max(1e-8))
             .collect();
         v_samples.sort_by(|a, b| a.total_cmp(b));
         let v_ref = if v_samples.len() % 2 == 1 {
@@ -498,7 +492,7 @@ impl Surface {
 
     #[inline]
     pub fn n_expiries(&self) -> usize {
-        self.expiries.len()
+        self.times().len()
     }
 
     #[inline]
@@ -506,15 +500,10 @@ impl Surface {
         self.x_grid.len()
     }
 
-    #[inline]
-    /// Display labels in ascending maturity order. An unlabelled expiry has `None`.
-    pub fn expiries(&self) -> &[Option<String>] {
-        &self.expiries
-    }
-
+    /// Times to expiry in years, in the same order as [`Self::expiries`].
     #[inline]
     pub fn times(&self) -> &[f64] {
-        &self.times
+        self.carry.maturities()
     }
 
     #[inline]
@@ -668,10 +657,11 @@ impl Surface {
         if n == 1 {
             return self.normalized_call_slice_scalar(0, x);
         }
-        let t_clamped = t.clamp(self.times[0], self.times[n - 1]);
+        let times = self.times();
+        let t_clamped = t.clamp(times[0], times[n - 1]);
         let mut nearest = 0usize;
-        let mut best_d = (self.times[0] - t_clamped).abs();
-        for (j, &tj) in self.times.iter().enumerate().skip(1) {
+        let mut best_d = (times[0] - t_clamped).abs();
+        for (j, &tj) in times.iter().enumerate().skip(1) {
             let d = (tj - t_clamped).abs();
             if d < best_d {
                 best_d = d;
@@ -681,10 +671,7 @@ impl Surface {
         if best_d < 1e-12 {
             return self.normalized_call_slice_scalar(nearest, x);
         }
-        let hi = self
-            .times
-            .partition_point(|&v| v < t_clamped)
-            .clamp(1, n - 1);
+        let hi = times.partition_point(|&v| v < t_clamped).clamp(1, n - 1);
         let lo = hi - 1;
         let th_t = self.theta_clock.as_ref().unwrap().eval(t_clamped);
         let alpha = ((th_t - self.theta_atm[lo]) / (self.theta_atm[hi] - self.theta_atm[lo]))
@@ -707,7 +694,7 @@ impl Surface {
         }
         let x = k / self.carry.f[j];
         let c = self.normalized_call_slice_scalar(j, x);
-        let iv_sp = implied_vol_from_normalized_call(x, c, self.times[j]);
+        let iv_sp = implied_vol_from_normalized_call(x, c, self.times()[j]);
         (iv_sp.is_finite() && iv_sp > 1e-4).then_some(iv_sp)
     }
 
@@ -729,7 +716,7 @@ impl Surface {
         let x = k / self.carry.f[j];
         let c = self.normalized_call_slice_scalar(j, x);
         let otm_tv = if x >= 1.0 { c } else { c - (1.0 - x) };
-        let iv_sp = implied_vol_from_normalized_call(x, c, self.times[j]);
+        let iv_sp = implied_vol_from_normalized_call(x, c, self.times()[j]);
         let iv_pr = self.prior.iv(j, x.ln());
         let delta = if x >= 1.0 {
             self.tail_delta_r[j]
@@ -779,7 +766,7 @@ impl Surface {
             return v_euro;
         }
         let sigma = self.iv_for_eep_scalar(j, k);
-        let t_j = self.times[j];
+        let t_j = self.times()[j];
         if self.spec.is_futures() {
             let f_j = self.carry.f[j];
             let r_j = self.carry.r[j];
@@ -845,7 +832,7 @@ impl Surface {
                 .map(|&(k, ic)| self.european_price_slice_scalar(j, k, ic))
                 .collect();
         }
-        let t_j = self.times[j];
+        let t_j = self.times()[j];
         if self.spec.is_futures() {
             let f_j = self.carry.f[j];
             let r_j = self.carry.r[j];
@@ -985,7 +972,7 @@ pub(crate) fn solve_spline_qp(
     let is_inverse = spec.is_inverse();
     let is_otm_only = quote_selection == ResolvedQuoteSelection::OtmOnly;
 
-    let n = carry.expiries.len();
+    let n = carry.maturities().len();
 
     let (otm_outliers, max_mono_viol_ticks, otm_outlier_frac) = if cfg.auto_conflict_robust {
         detect_otm_static_outliers(chain, carry)
@@ -1735,8 +1722,6 @@ pub(crate) fn solve_spline_qp(
     }
 
     let surface = Surface::new(
-        carry.expiries.clone(),
-        carry.times.clone(),
         carry.clone(),
         x_grid,
         c_nodes,

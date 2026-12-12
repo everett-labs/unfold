@@ -26,6 +26,7 @@ use unfold_core::Engine;
 use unfold_core::ErrorKind;
 use unfold_core::ExerciseStyle::American;
 use unfold_core::ExerciseStyle::European;
+use unfold_core::Expiry;
 use unfold_core::ExpiryQuotes;
 use unfold_core::FitConfig;
 use unfold_core::OptionChain;
@@ -95,7 +96,7 @@ fn test_reversed_expiries_preserve_forwards_and_prices() {
     let reversed = unfold(&chain).unwrap().surface;
     assert!(reversed.times().windows(2).all(|t| t[0] < t[1]));
     assert_eq!(base.times(), reversed.times());
-    assert_eq!(base.expiries(), reversed.expiries());
+    assert_eq!(base.carry().labels(), reversed.carry().labels());
     let mut max_diff = 0.0_f64;
     for (j, &f) in base.carry().forwards().iter().enumerate() {
         assert!(
@@ -485,7 +486,7 @@ fn test_unlabelled_expiries_and_inherited_ticks_preserve_fit() {
     }
     assert_same_fit_when_relabelled(&base, &c);
     let out = unfold(&c).unwrap();
-    assert!(out.surface.expiries().iter().all(Option::is_none));
+    assert!(out.surface.expiries().all(|e| e.label().is_none()));
     assert!(out.audit.unwrap().passed);
 }
 
@@ -577,6 +578,37 @@ fn test_skipped_audit_returns_none() {
 }
 
 #[test]
+fn expiry_access_uses_fitted_order_and_exact_labels() {
+    let mut chain = load_fixture("SYN_CRYPTO_INVERSE_PURE");
+    chain.expiries[0].label = Some("Z".into());
+    chain.expiries[1].label = None;
+    chain.expiries[2].label = Some("A".into());
+    chain.expiries.reverse();
+    let surface = unfold(&chain).unwrap().surface;
+
+    let mut expiries = surface.expiries();
+    assert_eq!(expiries.len(), 3);
+    let first: Expiry<'_> = expiries.next().unwrap();
+    assert_eq!(first.label(), Some("Z"));
+    assert_eq!(first.maturity(), chain.expiries[2].maturity);
+    assert_eq!(expiries.next_back().unwrap().label(), Some("A"));
+    assert_eq!(expiries.len(), 1);
+    assert_eq!(expiries.next().unwrap().label(), None);
+    assert!(expiries.next().is_none());
+
+    assert_eq!(surface.expiry(0).unwrap().forward(), first.forward());
+    assert_eq!(surface.expiry(1).unwrap().label(), None);
+    let last = surface.expiry_by_label("A").unwrap();
+    assert_eq!(last.maturity(), chain.expiries[0].maturity);
+    assert_eq!(last.forward(), surface.expiry(2).unwrap().forward());
+    assert!(surface.expiry(3).is_none());
+    assert!(surface.expiry(usize::MAX).is_none());
+    for label in ["", "a", " A", "missing"] {
+        assert!(surface.expiry_by_label(label).is_none());
+    }
+}
+
+#[test]
 fn carry_columns_follow_contract_and_maturity_order() {
     for (name, has_discount, has_yield, has_spot) in [
         ("EXT_BIMODAL_EVENT", true, true, true),
@@ -590,7 +622,7 @@ fn carry_columns_follow_contract_and_maturity_order() {
         let curve = fit.surface.carry();
         let n = chain.expiries.len();
         assert_eq!(curve.maturities(), fit.surface.times());
-        assert_eq!(curve.labels(), fit.surface.expiries());
+        assert_eq!(fit.surface.expiries().len(), n);
         assert_eq!(curve.forwards().len(), n);
         assert_eq!(curve.sources().len(), n);
         assert_eq!(curve.parity_conflict_ticks().len(), n);
@@ -601,8 +633,21 @@ fn carry_columns_follow_contract_and_maturity_order() {
         assert_eq!(curve.implied_yields().is_some(), has_yield);
         assert_eq!(curve.dividends().is_some(), has_yield);
         for (j, e) in chain.expiries.iter().rev().enumerate() {
-            assert_eq!(curve.labels()[j], e.label);
-            assert_eq!(curve.maturities()[j], e.maturity);
+            let expiry = fit.surface.expiry(j).unwrap();
+            assert_eq!(expiry.label(), e.label.as_deref());
+            assert_eq!(expiry.maturity(), e.maturity);
+            assert_eq!(expiry.forward(), curve.forwards()[j]);
+            assert_eq!(
+                expiry.discount_factor(),
+                curve.discount_factors().map(|d| d[j])
+            );
+            assert_eq!(
+                expiry.prepaid_forward(),
+                curve.prepaid_forwards().map(|a| a[j])
+            );
+            assert_eq!(expiry.zero_rate(), curve.zero_rates().map(|r| r[j]));
+            assert_eq!(expiry.implied_yield(), curve.implied_yields().map(|q| q[j]));
+            assert_eq!(expiry.carry_source(), curve.sources()[j]);
             if let Some(d) = curve.discount_factors() {
                 let a = curve.prepaid_forwards().unwrap()[j];
                 assert_eq!(curve.forwards()[j], a / d[j]);
