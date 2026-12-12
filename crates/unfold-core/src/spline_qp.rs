@@ -14,6 +14,7 @@
 
 //! Sparse C2 Arbitrage-Free Cubic Spline Convex QP Volatility Surface with exact Robin tails.
 
+use std::alloc::Layout;
 use std::collections::BTreeMap;
 use std::collections::BTreeSet;
 use std::collections::HashMap;
@@ -23,6 +24,7 @@ use clarabel::solver::DefaultSolver;
 use clarabel::solver::IPSolver;
 use clarabel::solver::SupportedConeT;
 use exn::ResultExt;
+use exn::bail;
 
 use crate::american::CarryScheduleRef;
 use crate::american::american_eep_single;
@@ -40,11 +42,14 @@ use crate::error::UnfoldError;
 use crate::pchip::Pchip;
 use crate::prior::WingPrior;
 use crate::sparse::CooBuilder;
+use crate::validation::non_negative;
+use crate::validation::positive;
 
 /// Configuration for Stage-2 Sparse C2 Cubic Spline Convex QP.
 #[derive(Debug, Clone)]
 pub struct SplineQPConfig {
     pub n_grid: usize,
+    /// Non-negative base penalty. Log interpolation floors this weight at 1e-6.
     pub quote_l2: f64,
     pub quote_l1: f64,
     pub quote_mid_l2: f64,
@@ -60,6 +65,7 @@ pub struct SplineQPConfig {
     pub left_tail_alpha: Option<f64>,
     pub right_tail_lambda: Option<f64>,
     pub parity_conflict_inflate: f64,
+    /// Limiting weight multiplier for deep ITM quotes, in [0, 1].
     pub itm_taper: f64,
     pub auto_conflict_robust: bool,
 }
@@ -86,6 +92,54 @@ impl Default for SplineQPConfig {
             itm_taper: 0.35,
             auto_conflict_robust: true,
         }
+    }
+}
+
+impl SplineQPConfig {
+    /// Check grid dimensions, penalty weights, scaling, solver tolerance and tail parameters.
+    pub fn validate(&self) -> Result<()> {
+        if self.n_grid < 5 {
+            bail!(UnfoldError::invalid_input(format!(
+                "qp.n_grid must be at least 5, got {}",
+                self.n_grid
+            )));
+        }
+        // Each grid point contributes a call value and a density to the solver vector.
+        if Layout::array::<[f64; 2]>(self.n_grid).is_err() {
+            bail!(UnfoldError::invalid_input(format!(
+                "qp.n_grid is too large for the solver vector, got {}",
+                self.n_grid
+            )));
+        }
+        non_negative("qp.quote_l2", self.quote_l2)?;
+        non_negative("qp.quote_l1", self.quote_l1)?;
+        non_negative("qp.quote_mid_l2", self.quote_mid_l2)?;
+        non_negative("qp.prior_weight", self.prior_weight)?;
+        non_negative("qp.iv_smooth", self.iv_smooth)?;
+        non_negative("qp.tenor_smooth", self.tenor_smooth)?;
+        non_negative("qp.density_smooth", self.density_smooth)?;
+        non_negative("qp.density_curv", self.density_curv)?;
+        non_negative("qp.time_anchor", self.time_anchor)?;
+        positive("qp.vega_floor_ratio", self.vega_floor_ratio)?;
+        positive("qp.solver_tol", self.solver_tol)?;
+        if let Some(alpha) = self.left_tail_alpha {
+            if !alpha.is_finite() || alpha <= 1.0 {
+                bail!(UnfoldError::invalid_input(format!(
+                    "qp.left_tail_alpha must be finite and > 1.0, got {alpha}"
+                )));
+            }
+        }
+        if let Some(lambda) = self.right_tail_lambda {
+            positive("qp.right_tail_lambda", lambda)?;
+        }
+        non_negative("qp.parity_conflict_inflate", self.parity_conflict_inflate)?;
+        if !(0.0..=1.0).contains(&self.itm_taper) {
+            bail!(UnfoldError::invalid_input(format!(
+                "qp.itm_taper must be in [0, 1], got {}",
+                self.itm_taper
+            )));
+        }
+        Ok(())
     }
 }
 

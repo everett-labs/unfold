@@ -14,6 +14,7 @@
 
 //! Unified end-to-end `UnfoldEngine` supporting orthogonal `ContractSpec` dimensions.
 
+use std::alloc::Layout;
 use std::time::Instant;
 
 use exn::bail;
@@ -37,6 +38,8 @@ use crate::prior::fit_wing_prior;
 use crate::spline_qp::SplineQPConfig;
 use crate::spline_qp::SplineSurface;
 use crate::spline_qp::solve_spline_qp;
+use crate::validation::non_negative;
+use crate::validation::positive;
 
 /// Which strikes to use for surface calibration and quote-fit metrics.
 /// Carry estimation always uses available call/put pairs.
@@ -102,57 +105,28 @@ impl FitConfig {
                 "eep_iterations must be at least 1",
             ));
         }
+        if self.eep_iterations == usize::MAX {
+            bail!(UnfoldError::invalid_input(format!(
+                "eep_iterations must leave room for the initial fit, got {}",
+                self.eep_iterations
+            )));
+        }
         if self.eep_tree_steps < 2 {
             bail!(UnfoldError::invalid_input(format!(
                 "eep_tree_steps must be at least 2, got {}",
                 self.eep_tree_steps
             )));
         }
-        if !self.eep_tol.is_finite() || self.eep_tol < 0.0 {
+        if Layout::array::<f64>(self.eep_tree_steps.saturating_add(1)).is_err() {
             bail!(UnfoldError::invalid_input(format!(
-                "eep_tol must be finite and non-negative, got {}",
-                self.eep_tol
+                "eep_tree_steps is too large for the time grid, got {}",
+                self.eep_tree_steps
             )));
         }
-        if !self.max_rate.is_finite() || self.max_rate <= 0.0 {
-            bail!(UnfoldError::invalid_input(format!(
-                "max_rate must be finite and positive, got {}",
-                self.max_rate
-            )));
-        }
-        if self.qp.n_grid < 5 {
-            bail!(UnfoldError::invalid_input(format!(
-                "qp.n_grid must be at least 5, got {}",
-                self.qp.n_grid
-            )));
-        }
-        if !self.qp.solver_tol.is_finite() || self.qp.solver_tol <= 0.0 {
-            bail!(UnfoldError::invalid_input(format!(
-                "qp.solver_tol must be finite and positive, got {}",
-                self.qp.solver_tol
-            )));
-        }
-        if self
-            .qp
-            .left_tail_alpha
-            .is_some_and(|a| !a.is_finite() || a <= 1.0)
-        {
-            bail!(UnfoldError::invalid_input(format!(
-                "qp.left_tail_alpha must be finite and > 1.0, got {:?}",
-                self.qp.left_tail_alpha
-            )));
-        }
-        if self
-            .qp
-            .right_tail_lambda
-            .is_some_and(|l| !l.is_finite() || l <= 0.0)
-        {
-            bail!(UnfoldError::invalid_input(format!(
-                "qp.right_tail_lambda must be finite and > 0.0, got {:?}",
-                self.qp.right_tail_lambda
-            )));
-        }
-        Ok(())
+        non_negative("eep_tol", self.eep_tol)?;
+        positive("max_rate", self.max_rate)?;
+        self.prior.validate()?;
+        self.qp.validate()
     }
 }
 

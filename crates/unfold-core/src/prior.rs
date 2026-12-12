@@ -24,6 +24,8 @@ use crate::chain::PreparedChain;
 use crate::error::Result;
 use crate::error::UnfoldError;
 use crate::pchip::Pchip;
+use crate::validation::non_negative;
+use crate::validation::positive;
 
 /// Configuration for Stage-1 WingPrior.
 #[derive(Debug, Clone)]
@@ -48,6 +50,19 @@ impl Default for PriorConfig {
             ridge_asym: 0.15,
             min_iv_ratio: 0.35,
         }
+    }
+}
+
+impl PriorConfig {
+    /// Check the clamp parameters, wing shape, pooling and regularization weights.
+    pub fn validate(&self) -> Result<()> {
+        positive("prior.z_cut", self.z_cut)?;
+        positive("prior.clamp_power", self.clamp_power)?;
+        non_negative("prior.kappa", self.kappa)?;
+        non_negative("prior.tenor_pool", self.tenor_pool)?;
+        non_negative("prior.ridge_shape", self.ridge_shape)?;
+        non_negative("prior.ridge_asym", self.ridge_asym)?;
+        non_negative("prior.min_iv_ratio", self.min_iv_ratio)
     }
 }
 

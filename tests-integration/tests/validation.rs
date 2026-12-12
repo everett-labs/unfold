@@ -205,6 +205,122 @@ fn test_validation_rejects_malformed_inputs_and_configs() {
     );
 }
 
+fn assert_invalid_config(cfg: &FitConfig, field: &str) {
+    let err = cfg.validate().expect_err(field);
+    assert_eq!(err.kind(), ErrorKind::InvalidInput);
+    assert!(err.message().starts_with(field), "{field}: {err}");
+}
+
+fn check_float(field: &str, get: fn(&mut FitConfig) -> &mut f64, zero_allowed: bool) {
+    let mut cfg = FitConfig::default();
+    for value in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY, -1.0] {
+        *get(&mut cfg) = value;
+        assert_invalid_config(&cfg, field);
+    }
+    *get(&mut cfg) = 0.0;
+    if zero_allowed {
+        cfg.validate().expect(field);
+    } else {
+        assert_invalid_config(&cfg, field);
+    }
+}
+
+#[test]
+fn test_config_prior() {
+    check_float("prior.z_cut", |c| &mut c.prior.z_cut, false);
+    check_float("prior.clamp_power", |c| &mut c.prior.clamp_power, false);
+    check_float("prior.kappa", |c| &mut c.prior.kappa, true);
+    check_float("prior.tenor_pool", |c| &mut c.prior.tenor_pool, true);
+    check_float("prior.ridge_shape", |c| &mut c.prior.ridge_shape, true);
+    check_float("prior.ridge_asym", |c| &mut c.prior.ridge_asym, true);
+    check_float("prior.min_iv_ratio", |c| &mut c.prior.min_iv_ratio, true);
+}
+
+#[test]
+fn test_config_qp() {
+    check_float("qp.quote_l2", |c| &mut c.qp.quote_l2, true);
+    check_float("qp.quote_l1", |c| &mut c.qp.quote_l1, true);
+    check_float("qp.quote_mid_l2", |c| &mut c.qp.quote_mid_l2, true);
+    check_float("qp.prior_weight", |c| &mut c.qp.prior_weight, true);
+    check_float("qp.iv_smooth", |c| &mut c.qp.iv_smooth, true);
+    check_float("qp.tenor_smooth", |c| &mut c.qp.tenor_smooth, true);
+    check_float("qp.density_smooth", |c| &mut c.qp.density_smooth, true);
+    check_float("qp.density_curv", |c| &mut c.qp.density_curv, true);
+    check_float("qp.time_anchor", |c| &mut c.qp.time_anchor, true);
+    check_float(
+        "qp.parity_conflict_inflate",
+        |c| &mut c.qp.parity_conflict_inflate,
+        true,
+    );
+    check_float("qp.vega_floor_ratio", |c| &mut c.qp.vega_floor_ratio, false);
+    check_float("qp.solver_tol", |c| &mut c.qp.solver_tol, false);
+    check_float("qp.itm_taper", |c| &mut c.qp.itm_taper, true);
+
+    let mut cfg = FitConfig::default();
+    cfg.qp.itm_taper = 1.0 + f64::EPSILON;
+    assert_invalid_config(&cfg, "qp.itm_taper");
+    cfg.qp.itm_taper = 1.0;
+    cfg.qp.left_tail_alpha = Some(1.0 + f64::EPSILON);
+    cfg.qp.right_tail_lambda = Some(0.5);
+    cfg.qp.max_cal_refinements = 0;
+    cfg.validate().unwrap();
+    for value in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+        cfg.qp.left_tail_alpha = Some(value);
+        assert_invalid_config(&cfg, "qp.left_tail_alpha");
+        cfg.qp.left_tail_alpha = None;
+        cfg.qp.right_tail_lambda = Some(value);
+        assert_invalid_config(&cfg, "qp.right_tail_lambda");
+        cfg.qp.right_tail_lambda = None;
+    }
+}
+
+#[test]
+fn test_config_errors_reach_the_caller() {
+    let chain = load_fixture("SYN_AMERICAN_DISCRETE_DIV");
+    let mut cfg = FitConfig::default();
+    cfg.prior.z_cut = 0.0;
+    let prior_err = cfg.prior.validate().unwrap_err();
+    let err = unfold(&chain, Some(cfg)).unwrap_err();
+    assert_eq!(err.kind(), ErrorKind::InvalidInput);
+    assert_eq!(err.message(), prior_err.message());
+    println!("{err}");
+
+    let mut cfg = FitConfig::default();
+    cfg.qp.prior_weight = -1.0;
+    let qp_err = cfg.qp.validate().unwrap_err();
+    let err = unfold(&chain, Some(cfg)).unwrap_err();
+    assert_eq!(err.kind(), ErrorKind::InvalidInput);
+    assert_eq!(err.message(), qp_err.message());
+    println!("{err}");
+}
+
+#[test]
+fn test_config_counts_and_tolerances() {
+    check_float("eep_tol", |c| &mut c.eep_tol, true);
+    check_float("max_rate", |c| &mut c.max_rate, false);
+    let mut cfg = FitConfig {
+        eep_iterations: 1,
+        eep_tree_steps: 2,
+        ..FitConfig::default()
+    };
+    cfg.qp.n_grid = 5;
+    cfg.validate().unwrap();
+    for n in [0, usize::MAX] {
+        cfg.eep_iterations = n;
+        assert_invalid_config(&cfg, "eep_iterations");
+    }
+    cfg.eep_iterations = 1;
+    for n in [1, usize::MAX] {
+        cfg.eep_tree_steps = n;
+        assert_invalid_config(&cfg, "eep_tree_steps");
+    }
+    cfg.eep_tree_steps = 2;
+    for n in [4, usize::MAX] {
+        cfg.qp.n_grid = n;
+        assert_invalid_config(&cfg, "qp.n_grid");
+    }
+}
+
 #[test]
 fn test_reject_invalid_quotes_at_original_input_location() {
     let mut chain = load_fixture("SYN_AMERICAN_DISCRETE_DIV");

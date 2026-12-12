@@ -29,6 +29,7 @@ pub(crate) mod pchip;
 pub mod prior;
 pub(crate) mod sparse;
 pub mod spline_qp;
+mod validation;
 
 pub use audit::AmericanCalendarWorst;
 pub use audit::AuditReport;
