@@ -34,6 +34,7 @@ use unfold_core::SettlementKind::Inverse;
 use unfold_core::SettlementKind::Linear;
 use unfold_core::UnderlyingKind::Futures;
 use unfold_core::UnderlyingKind::Spot;
+use unfold_core::UnfoldEngine;
 use unfold_core::evaluate_quote_fit;
 use unfold_core::unfold;
 
@@ -192,17 +193,6 @@ fn test_validation_rejects_malformed_inputs_and_configs() {
     cfg.qp.left_tail_alpha = Some(1.0);
     let err = unfold(&base, Some(cfg)).unwrap_err();
     assert_eq!(err.kind(), ErrorKind::InvalidInput);
-
-    // 3. Quote selection must be compatible with the contract.
-    let inverse = load_fixture("SYN_CRYPTO_INVERSE_PURE");
-    let all = FitConfig {
-        quote_selection: Some(QuoteSelection::All),
-        ..FitConfig::default()
-    };
-    assert_eq!(
-        unfold(&inverse, Some(all)).unwrap_err().kind(),
-        ErrorKind::InvalidInput
-    );
 }
 
 fn assert_invalid_config(cfg: &FitConfig, field: &str) {
@@ -809,11 +799,57 @@ fn test_bid_and_ask_presence_is_independent_of_option_kind() {
 }
 
 #[test]
-fn test_quote_selection_preserves_parity_pairs_and_drives_evaluation() {
-    for (name, default) in [
+fn test_quote_selection_contract_default_resolves_per_chain() {
+    let cfg = FitConfig::default();
+    assert_eq!(cfg.quote_selection, QuoteSelection::ContractDefault);
+    let engine = UnfoldEngine::new(cfg);
+    for (name, expected) in [
         ("EXT_BIMODAL_EVENT", QuoteSelection::All),
         ("SYN_FUTURES_STYLE_MARGIN", QuoteSelection::OtmOnly),
+        ("SYN_AMERICAN_DISCRETE_DIV", QuoteSelection::All),
+        ("EXT_LIMIT_UP_FUT", QuoteSelection::OtmOnly),
+        ("SYN_CRYPTO_INVERSE_PURE", QuoteSelection::OtmOnly),
     ] {
+        let chain = load_fixture(name);
+        let base = engine.fit(&chain, None).unwrap();
+        assert_eq!(base.surface.quote_selection(), expected, "{name}");
+        let explicit = unfold(
+            &chain,
+            Some(FitConfig {
+                quote_selection: expected,
+                ..FitConfig::default()
+            }),
+        )
+        .unwrap();
+        assert_eq!(base.surface.carry().f, explicit.surface.carry().f, "{name}");
+        assert_eq!(base.surface.carry().d, explicit.surface.carry().d, "{name}");
+        assert_eq!(base.surface.x_grid(), explicit.surface.x_grid(), "{name}");
+        assert_eq!(base.surface.c_nodes(), explicit.surface.c_nodes(), "{name}");
+        assert_eq!(base.surface.f_nodes(), explicit.surface.f_nodes(), "{name}");
+        assert_eq!(
+            base.diagnostics.n_evaluated_quotes,
+            explicit.diagnostics.n_evaluated_quotes
+        );
+        println!("{name} ContractDefault -> {expected:?}, prices and densities match");
+    }
+}
+
+#[test]
+fn test_quote_selection_rejects_all_for_inverse() {
+    let chain = load_fixture("SYN_CRYPTO_INVERSE_PURE");
+    let cfg = FitConfig {
+        quote_selection: QuoteSelection::All,
+        ..FitConfig::default()
+    };
+    let err = unfold(&chain, Some(cfg)).unwrap_err();
+    assert_eq!(err.kind(), ErrorKind::InvalidInput);
+    assert!(err.message().contains("OtmOnly"));
+    println!("{err}");
+}
+
+#[test]
+fn test_quote_selection_preserves_european_carry_and_drives_evaluation() {
+    for name in ["EXT_BIMODAL_EVENT", "SYN_FUTURES_STYLE_MARGIN"] {
         let chain = load_fixture(name);
         let fit = |quote_selection| {
             unfold(
@@ -825,10 +861,10 @@ fn test_quote_selection_preserves_parity_pairs_and_drives_evaluation() {
             )
             .unwrap()
         };
-        let base = fit(None);
-        assert_eq!(base.surface.quote_selection(), default);
-        let all = fit(Some(QuoteSelection::All));
-        let otm = fit(Some(QuoteSelection::OtmOnly));
+        let all = fit(QuoteSelection::All);
+        let otm = fit(QuoteSelection::OtmOnly);
+        assert_eq!(all.surface.quote_selection(), QuoteSelection::All);
+        assert_eq!(otm.surface.quote_selection(), QuoteSelection::OtmOnly);
         assert_eq!(all.surface.carry().f, otm.surface.carry().f);
         assert_eq!(all.surface.carry().d, otm.surface.carry().d);
         let mut n_all = 0;

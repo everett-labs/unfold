@@ -37,6 +37,7 @@ use crate::carry::ensure_solver_ok;
 use crate::chain::ContractSpec;
 use crate::chain::PreparedChain;
 use crate::engine::QuoteSelection;
+use crate::engine::ResolvedQuoteSelection;
 use crate::error::Result;
 use crate::error::UnfoldError;
 use crate::pchip::Pchip;
@@ -272,7 +273,7 @@ pub struct SplineSurface {
     s_end: Vec<f64>,
     prior: WingPrior,
     spec: ContractSpec,
-    quote_selection: QuoteSelection,
+    quote_selection: ResolvedQuoteSelection,
     left_tail_alpha: f64,
     right_tail_lambda: f64,
     theta_atm: Vec<f64>,
@@ -295,7 +296,7 @@ impl SplineSurface {
         mut f_nodes: Vec<f64>,
         prior: WingPrior,
         spec: ContractSpec,
-        quote_selection: QuoteSelection,
+        quote_selection: ResolvedQuoteSelection,
         left_tail_alpha: f64,
         right_tail_lambda: f64,
     ) -> Self {
@@ -552,8 +553,16 @@ impl SplineSurface {
         self.spec
     }
 
-    /// Effective quote selection used for this fit and subsequent quote evaluation.
+    /// The [`QuoteSelection::All`] or [`QuoteSelection::OtmOnly`] used for this fit
+    /// and subsequent quote evaluation.
     pub fn quote_selection(&self) -> QuoteSelection {
+        match self.quote_selection {
+            ResolvedQuoteSelection::All => QuoteSelection::All,
+            ResolvedQuoteSelection::OtmOnly => QuoteSelection::OtmOnly,
+        }
+    }
+
+    pub(crate) fn resolved_quote_selection(&self) -> ResolvedQuoteSelection {
         self.quote_selection
     }
 
@@ -977,13 +986,13 @@ pub(crate) fn solve_spline_qp(
     carry: &CarryCurve,
     prior: &WingPrior,
     cfg: &SplineQPConfig,
-    quote_selection: QuoteSelection,
+    quote_selection: ResolvedQuoteSelection,
     premiums: Option<&[f64]>,
     prev_surface: Option<&SplineSurface>,
 ) -> Result<(SplineSurface, String)> {
     let spec = chain.spec;
     let is_inverse = spec.is_inverse();
-    let is_otm_only = quote_selection == QuoteSelection::OtmOnly;
+    let is_otm_only = quote_selection == ResolvedQuoteSelection::OtmOnly;
 
     let n = carry.expiries.len();
 

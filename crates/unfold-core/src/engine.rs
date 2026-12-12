@@ -41,10 +41,20 @@ use crate::spline_qp::solve_spline_qp;
 use crate::validation::non_negative;
 use crate::validation::positive;
 
-/// Which strikes to use for surface calibration and quote-fit metrics.
-/// Carry estimation always uses available call/put pairs.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+/// Which quotes to use for surface calibration and quote-fit metrics.
+/// Carry estimation still uses available call/put pairs. For American options,
+/// the fitted surface affects early exercise premiums used in later carry estimates.
+///
+/// | Contract | `ContractDefault` | `All` | `OtmOnly` |
+/// | --- | --- | --- | --- |
+/// | Linear spot | `All` | Allowed | Allowed |
+/// | Linear futures | `OtmOnly` | Allowed | Allowed |
+/// | Inverse spot | `OtmOnly` | Rejected | Allowed |
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub enum QuoteSelection {
+    /// Choose from the chain's [`ContractSpec`] on each fit.
+    #[default]
+    ContractDefault,
     /// Consider both ITM and OTM quotes, subject to the usual quality filters.
     All,
     /// Use calls at or above the forward and puts below the forward.
@@ -52,14 +62,28 @@ pub enum QuoteSelection {
 }
 
 impl QuoteSelection {
-    fn default_for(spec: ContractSpec) -> Self {
-        if spec.is_futures() || spec.is_inverse() {
-            Self::OtmOnly
-        } else {
-            Self::All
-        }
+    fn resolve(self, spec: ContractSpec) -> Result<ResolvedQuoteSelection> {
+        Ok(match self {
+            Self::ContractDefault if spec.is_futures() || spec.is_inverse() => {
+                ResolvedQuoteSelection::OtmOnly
+            }
+            Self::All if spec.is_inverse() => bail!(UnfoldError::invalid_input(
+                "QuoteSelection::All is invalid for inverse settlement. Use ContractDefault or OtmOnly."
+            )),
+            Self::ContractDefault | Self::All => ResolvedQuoteSelection::All,
+            Self::OtmOnly => ResolvedQuoteSelection::OtmOnly,
+        })
     }
+}
 
+/// Only concrete selections reach the solver and the fitted surface.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ResolvedQuoteSelection {
+    All,
+    OtmOnly,
+}
+
+impl ResolvedQuoteSelection {
     pub(crate) fn includes(self, is_call: bool, moneyness: f64) -> bool {
         self == Self::All || is_call == (moneyness >= 1.0 - 1e-12)
     }
@@ -68,9 +92,8 @@ impl QuoteSelection {
 /// Full configuration for `UnfoldEngine`.
 #[derive(Debug, Clone)]
 pub struct FitConfig {
-    /// Defaults to [`QuoteSelection::OtmOnly`] for futures and inverse contracts,
-    /// and [`QuoteSelection::All`] for other contracts. Inverse requires OTM only.
-    pub quote_selection: Option<QuoteSelection>,
+    /// Defaults to [`QuoteSelection::ContractDefault`].
+    pub quote_selection: QuoteSelection,
     pub prior: PriorConfig,
     pub qp: SplineQPConfig,
     pub eep_iterations: usize,
@@ -84,7 +107,7 @@ pub struct FitConfig {
 impl Default for FitConfig {
     fn default() -> Self {
         Self {
-            quote_selection: None,
+            quote_selection: QuoteSelection::default(),
             prior: PriorConfig::default(),
             qp: SplineQPConfig::default(),
             eep_iterations: 3,
@@ -180,7 +203,7 @@ pub fn evaluate_quote_fit(
     tol_ticks: f64,
     eep_tree_steps: usize,
 ) -> QuoteFitMetrics {
-    let selection = surface.quote_selection();
+    let selection = surface.resolved_quote_selection();
     let mut vt2: Vec<f64> = Vec::new();
     let mut vp2: Vec<f64> = Vec::new();
 
@@ -280,14 +303,7 @@ impl UnfoldEngine {
         let t_start = Instant::now();
         let cfg = &self.config;
         let spec = chain.spec;
-        let selection = cfg
-            .quote_selection
-            .unwrap_or_else(|| QuoteSelection::default_for(spec));
-        if spec.is_inverse() && selection == QuoteSelection::All {
-            bail!(UnfoldError::invalid_input(
-                "inverse settlement requires QuoteSelection::OtmOnly"
-            ));
-        }
+        let selection = cfg.quote_selection.resolve(spec)?;
 
         let mut carry_ms = 0.0;
         let mut prior_ms = 0.0;
