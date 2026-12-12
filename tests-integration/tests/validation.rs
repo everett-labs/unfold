@@ -21,6 +21,7 @@ use serde::Deserialize;
 use unfold_core::AmericanConfig;
 use unfold_core::CarryConfig;
 use unfold_core::ContractSpec;
+use unfold_core::Engine;
 use unfold_core::ErrorKind;
 use unfold_core::ExerciseStyle::American;
 use unfold_core::ExerciseStyle::European;
@@ -37,7 +38,6 @@ use unfold_core::SettlementKind::Linear;
 use unfold_core::SplineConfig;
 use unfold_core::UnderlyingKind::Futures;
 use unfold_core::UnderlyingKind::Spot;
-use unfold_core::UnfoldEngine;
 use unfold_core::evaluate_quote_fit;
 use unfold_core::unfold;
 use unfold_core::unfold_with;
@@ -280,7 +280,7 @@ fn test_config_errors_reach_the_caller() {
     let check = |cfg: &FitConfig, nested: unfold_core::Result<()>| {
         let expected = nested.unwrap_err();
         for err in [
-            UnfoldEngine::new(cfg.clone()).unwrap_err(),
+            Engine::new(cfg.clone()).unwrap_err(),
             unfold_with(&chain, cfg).unwrap_err(),
         ] {
             assert_eq!(err.kind(), ErrorKind::InvalidInput);
@@ -493,7 +493,7 @@ fn test_engine_matches_one_shot_fits() {
     cfg.carry.max_rate = 0.005;
     cfg.run_audit = false;
     let custom = unfold_with(&chain, &cfg).unwrap();
-    let engine = UnfoldEngine::new(cfg).unwrap();
+    let engine = Engine::new(cfg).unwrap();
     assert_eq!(engine.config().carry.max_rate, 0.005);
     let reused = engine.fit(&chain).unwrap();
     assert!(reused.audit.is_none());
@@ -507,15 +507,13 @@ fn test_engine_matches_one_shot_fits() {
 fn test_engine_rejects_inactive_and_incompatible_anchors() {
     let chain = load_fixture("EXT_BIMODAL_EVENT");
     let anchor = unfold(&chain).unwrap().surface;
-    let err = UnfoldEngine::default()
-        .fit_anchored(&chain, &anchor)
-        .unwrap_err();
+    let err = Engine::default().fit_anchored(&chain, &anchor).unwrap_err();
     assert_eq!(err.kind(), ErrorKind::InvalidInput);
     assert!(err.message().contains("spline.time_anchor"));
 
     let mut cfg = FitConfig::default();
     cfg.spline.time_anchor = 1.0;
-    let engine = UnfoldEngine::new(cfg).unwrap();
+    let engine = Engine::new(cfg).unwrap();
     let futures = load_fixture("SYN_FUTURES_STYLE_MARGIN");
     let err = engine.fit_anchored(&futures, &anchor).unwrap_err();
     assert_eq!(err.kind(), ErrorKind::InvalidInput);
@@ -527,7 +525,7 @@ fn test_engine_anchors_only_the_requested_fit() {
     let mut chain = load_fixture("EXT_BIMODAL_EVENT");
     let mut cfg = FitConfig::default();
     cfg.spline.time_anchor = 1e4;
-    let engine = UnfoldEngine::new(cfg).unwrap();
+    let engine = Engine::new(cfg).unwrap();
     let previous = engine.fit(&chain).unwrap().surface;
 
     // Roll forward one day and lift call and put quotes equally around ATM.
@@ -937,7 +935,7 @@ fn test_bid_and_ask_presence_is_independent_of_option_kind() {
 fn test_quote_selection_contract_default_resolves_per_chain() {
     let cfg = FitConfig::default();
     assert_eq!(cfg.quote_selection, QuoteSelection::ContractDefault);
-    let engine = UnfoldEngine::new(cfg).unwrap();
+    let engine = Engine::new(cfg).unwrap();
     for (name, expected) in [
         ("EXT_BIMODAL_EVENT", QuoteSelection::All),
         ("SYN_FUTURES_STYLE_MARGIN", QuoteSelection::OtmOnly),

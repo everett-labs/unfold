@@ -12,7 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//! Fit a single chain with [`unfold`] or [`unfold_with`], or reuse an [`UnfoldEngine`].
+//! Fit a single chain with [`unfold`] or [`unfold_with`], or reuse an [`Engine`].
 
 use std::time::Instant;
 
@@ -38,7 +38,7 @@ use crate::error::UnfoldError;
 use crate::prior::PriorConfig;
 use crate::prior::fit_wing_prior;
 use crate::spline_qp::SplineConfig;
-use crate::spline_qp::SplineSurface;
+use crate::spline_qp::Surface;
 use crate::spline_qp::solve_spline_qp;
 
 /// Which quotes to use for surface calibration and quote-fit metrics.
@@ -89,7 +89,7 @@ impl ResolvedQuoteSelection {
     }
 }
 
-/// Configuration for [`unfold_with`] and [`UnfoldEngine`].
+/// Configuration for [`unfold_with`] and [`Engine`].
 #[derive(Debug, Clone)]
 pub struct FitConfig {
     /// Defaults to [`QuoteSelection::ContractDefault`].
@@ -126,16 +126,16 @@ impl FitConfig {
 
 /// Complete output of unfolding an option chain.
 #[derive(Debug, Clone)]
-pub struct UnfoldOutput {
-    pub surface: SplineSurface,
+pub struct Fit {
+    pub surface: Surface,
     /// Arbitrage and density audit report, or `None` when `FitConfig::run_audit` is `false`.
     pub audit: Option<AuditReport>,
-    pub diagnostics: SurfaceDiagnostics,
+    pub diagnostics: Diagnostics,
 }
 
 /// Runtime and quote-fit diagnostics.
 #[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct SurfaceDiagnostics {
+pub struct Diagnostics {
     pub total_ms: f64,
     pub carry_ms: f64,
     pub prior_ms: f64,
@@ -169,7 +169,7 @@ pub struct QuoteFitMetrics {
 
 /// Evaluate bid/ask interval fit against market quotes.
 pub fn evaluate_quote_fit(
-    surface: &SplineSurface,
+    surface: &Surface,
     chain: &OptionChain,
     tol_ticks: f64,
     min_tree_steps: usize,
@@ -244,11 +244,11 @@ pub fn evaluate_quote_fit(
 /// Reusable fit configuration. Each fit is independent unless the caller supplies
 /// a previous surface to [`Self::fit_anchored`].
 #[derive(Debug, Clone, Default)]
-pub struct UnfoldEngine {
+pub struct Engine {
     config: FitConfig,
 }
 
-impl UnfoldEngine {
+impl Engine {
     /// Validate the configuration once. Contract-specific checks run on each fit.
     pub fn new(config: FitConfig) -> Result<Self> {
         config.validate()?;
@@ -261,7 +261,7 @@ impl UnfoldEngine {
     }
 
     /// Fit independently, including the first snapshot of an anchored series.
-    pub fn fit(&self, chain: &OptionChain) -> Result<UnfoldOutput> {
+    pub fn fit(&self, chain: &OptionChain) -> Result<Fit> {
         Self::fit_validated(chain, &self.config, None)
     }
 
@@ -270,11 +270,7 @@ impl UnfoldEngine {
     ///
     /// Requires a positive [`SplineConfig::time_anchor`] and matching [`ContractSpec`].
     /// The caller must supply a surface for the same underlying. Labels are for display only.
-    pub fn fit_anchored(
-        &self,
-        chain: &OptionChain,
-        anchor: &SplineSurface,
-    ) -> Result<UnfoldOutput> {
+    pub fn fit_anchored(&self, chain: &OptionChain, anchor: &Surface) -> Result<Fit> {
         if self.config.spline.time_anchor == 0.0 {
             bail!(UnfoldError::invalid_input(
                 "fit_anchored requires a positive spline.time_anchor"
@@ -291,8 +287,8 @@ impl UnfoldEngine {
     fn fit_validated(
         input: &OptionChain,
         cfg: &FitConfig,
-        anchor: Option<&SplineSurface>,
-    ) -> Result<UnfoldOutput> {
+        anchor: Option<&Surface>,
+    ) -> Result<Fit> {
         let chain = &input.prepare()?;
         let name = input.label.as_deref().unwrap_or("option chain");
 
@@ -315,7 +311,7 @@ impl UnfoldEngine {
             1
         };
 
-        let compute_eep_for_carry = |carry_cur: &CarryCurve, ref_surf: &SplineSurface| {
+        let compute_eep_for_carry = |carry_cur: &CarryCurve, ref_surf: &Surface| {
             let mut result = vec![0.0; chain.rows.len()];
 
             let (tk, dk, atk) = carry_cur.term_schedule();
@@ -383,7 +379,7 @@ impl UnfoldEngine {
             result
         };
 
-        let mut surface_opt: Option<SplineSurface> = None;
+        let mut surface_opt: Option<Surface> = None;
         let mut status_str = String::new();
         let mut executed_eep_iters = 0usize;
 
@@ -462,7 +458,7 @@ impl UnfoldEngine {
         let qfit = evaluate_quote_fit(&surface, input, 1e-4, cfg.american.min_tree_steps);
         let total_ms = t_start.elapsed().as_secs_f64() * 1000.0;
 
-        let diagnostics = SurfaceDiagnostics {
+        let diagnostics = Diagnostics {
             total_ms,
             carry_ms,
             prior_ms,
@@ -481,7 +477,7 @@ impl UnfoldEngine {
             eep_iterations: executed_eep_iters,
         };
 
-        Ok(UnfoldOutput {
+        Ok(Fit {
             surface,
             audit,
             diagnostics,
@@ -490,13 +486,13 @@ impl UnfoldEngine {
 }
 
 /// Fit an option chain with the default [`FitConfig`].
-pub fn unfold(chain: &OptionChain) -> Result<UnfoldOutput> {
-    UnfoldEngine::default().fit(chain)
+pub fn unfold(chain: &OptionChain) -> Result<Fit> {
+    Engine::default().fit(chain)
 }
 
-/// Fit one chain with a borrowed configuration. For repeated fits, [`UnfoldEngine::new`]
+/// Fit one chain with a borrowed configuration. For repeated fits, [`Engine::new`]
 /// validates the configuration once.
-pub fn unfold_with(chain: &OptionChain, config: &FitConfig) -> Result<UnfoldOutput> {
+pub fn unfold_with(chain: &OptionChain, config: &FitConfig) -> Result<Fit> {
     config.validate()?;
-    UnfoldEngine::fit_validated(chain, config, None)
+    Engine::fit_validated(chain, config, None)
 }

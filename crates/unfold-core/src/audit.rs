@@ -21,7 +21,7 @@ use serde::Serialize;
 
 use crate::chain::OptionChain;
 use crate::chain::OptionKind;
-use crate::spline_qp::SplineSurface;
+use crate::spline_qp::Surface;
 use crate::spline_qp::find_subinterval_calendar_violations;
 
 /// Independent full-domain continuous arbitrage & density audit report.
@@ -56,7 +56,7 @@ pub struct AmericanCalendarWorst {
 /// Independently verify continuous static no-arbitrage, unit density mass/mean, and American
 /// calendar.
 pub fn audit_surface(
-    surface: &SplineSurface,
+    surface: &Surface,
     chain: Option<&OptionChain>,
     tol: f64,
     american_tol: f64,

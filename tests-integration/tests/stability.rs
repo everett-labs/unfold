@@ -51,7 +51,7 @@ fn load_fixture(name: &str) -> OptionChain {
     fx.input
 }
 
-fn active_iv_grid(surf: &unfold_core::SplineSurface, j: usize) -> Vec<f64> {
+fn active_iv_grid(surf: &unfold_core::Surface, j: usize) -> Vec<f64> {
     let s_atm = surf.prior().theta[j].max(1e-8).sqrt();
     let fj = surf.carry().f[j];
     (0..31)

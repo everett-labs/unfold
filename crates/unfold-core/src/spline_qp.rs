@@ -60,7 +60,7 @@ pub struct SplineConfig {
     pub tenor_smooth: f64,
     pub density_smooth: f64,
     pub density_curv: f64,
-    /// Weight on the previous surface in [`crate::UnfoldEngine::fit_anchored`].
+    /// Weight on the previous surface in [`crate::Engine::fit_anchored`].
     /// Defaults to zero. Independent fits ignore this weight.
     pub time_anchor: f64,
     pub vega_floor_ratio: f64,
@@ -264,7 +264,7 @@ pub(crate) fn build_common_x_grid(
 
 /// Arbitrage-free C2 cubic spline volatility & risk-neutral density surface with exact Robin tails.
 #[derive(Debug, Clone)]
-pub struct SplineSurface {
+pub struct Surface {
     expiries: Vec<Option<String>>,
     times: Vec<f64>,
     carry: CarryCurve,
@@ -291,7 +291,7 @@ pub struct SplineSurface {
     t_knots_all: Vec<f64>,
 }
 
-impl SplineSurface {
+impl Surface {
     #[expect(clippy::too_many_arguments)]
     pub(crate) fn new(
         expiries: Vec<Option<String>>,
@@ -986,8 +986,8 @@ pub(crate) fn solve_spline_qp(
     cfg: &SplineConfig,
     quote_selection: ResolvedQuoteSelection,
     premiums: Option<&[f64]>,
-    anchor: Option<&SplineSurface>,
-) -> Result<(SplineSurface, String)> {
+    anchor: Option<&Surface>,
+) -> Result<(Surface, String)> {
     let spec = chain.spec;
     let is_inverse = spec.is_inverse();
     let is_otm_only = quote_selection == ResolvedQuoteSelection::OtmOnly;
@@ -1741,7 +1741,7 @@ pub(crate) fn solve_spline_qp(
         extra_cuts.extend(new_cuts);
     }
 
-    let surface = SplineSurface::new(
+    let surface = Surface::new(
         carry.expiries.clone(),
         carry.times.clone(),
         carry.clone(),
