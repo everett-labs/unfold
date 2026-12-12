@@ -172,12 +172,7 @@ impl<'a> Pricer<'a> {
     }
 
     fn premium_scale(&self) -> f64 {
-        let surface = self.expiry.surface;
-        if surface.spec().is_inverse() {
-            1.0
-        } else {
-            surface.carry().a[self.expiry.index]
-        }
+        self.expiry.surface.carry().premium_scale(self.expiry.index)
     }
 
     /// Price assuming European exercise, independent of the tree size.

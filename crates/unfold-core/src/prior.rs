@@ -18,11 +18,10 @@ use exn::bail;
 
 use crate::black::implied_s_from_normalized_call;
 use crate::black::interp_clamped;
-use crate::carry::CarryCurve;
-use crate::carry::detect_otm_static_outliers;
-use crate::chain::PreparedChain;
+use crate::chain::OptionKind;
 use crate::error::Result;
 use crate::error::UnfoldError;
+use crate::market::CalibrationQuotes;
 use crate::pchip::Pchip;
 use crate::validation::non_negative;
 use crate::validation::positive;
@@ -224,16 +223,12 @@ fn median_vec(mut v: Vec<f64>) -> f64 {
 
 /// Fit pooled 4-parameter dimensionless IV-Wing prior purely from bid/ask quotes.
 pub(crate) fn fit_wing_prior(
-    chain: &PreparedChain,
-    carry: &CarryCurve,
-    premiums: Option<&[f64]>,
+    quotes: &CalibrationQuotes<'_>,
     cfg: &PriorConfig,
 ) -> Result<WingPrior> {
+    let chain = quotes.chain;
+    let carry = quotes.carry;
     let n = carry.expiries.len();
-    let is_inverse = chain.spec.is_inverse();
-
-    // Exclude model-free static OTM arbitrage outliers (fat-finger / stale inverted quotes)
-    let (static_outliers, _, _) = detect_otm_static_outliers(chain, carry);
 
     // Per-expiry observations: (k_log, s_lo, s_mid, s_hi, rel_spread, wt)
     type PriorObs = (f64, f64, f64, f64, f64, f64);
@@ -244,29 +239,24 @@ pub(crate) fn fit_wing_prior(
         let Some((bid, ask)) = row.bid_ask() else {
             continue;
         };
-        if static_outliers.contains(&i) {
+        if quotes.outliers.rows.contains(&i) {
             continue;
         }
         let j = row.expiry;
-        let x = row.k / carry.f[j];
-        if row.is_call && x < 0.98 {
+        let x = row.strike / carry.f[j];
+        if row.kind == OptionKind::Call && x < 0.98 {
             continue;
         }
-        if !row.is_call && x > 1.02 {
+        if row.kind == OptionKind::Put && x > 1.02 {
             continue;
         }
-        let aj = if is_inverse { 1.0 } else { carry.a[j] };
-        let eep = premiums.map_or(0.0, |v| v[i]);
+        let scale = carry.premium_scale(j);
+        let eep = quotes.premium(i);
         let bid_e = (bid - eep).max(0.0);
         let ask_e = (ask - eep).max(bid_e);
         let mid_e = 0.5 * (bid_e + ask_e);
 
-        let (cb, cm, ca) = if row.is_call {
-            (bid_e / aj, mid_e / aj, ask_e / aj)
-        } else {
-            let shift = 1.0 - x;
-            (bid_e / aj + shift, mid_e / aj + shift, ask_e / aj + shift)
-        };
+        let [cb, cm, ca] = [bid_e, mid_e, ask_e].map(|p| row.kind.normalized_call(p, scale, x));
 
         let s_mid = implied_s_from_normalized_call(x, cm);
         if !(s_mid.is_finite() && s_mid > 1e-6) {

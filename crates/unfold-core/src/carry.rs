@@ -15,9 +15,6 @@
 //! Robust constrained carry estimation (D(T), A(T), F(T), discrete dividends) & OTM static outlier
 //! filter.
 
-use std::collections::BTreeMap;
-use std::collections::HashSet;
-
 use clarabel::algebra::CscMatrix;
 use clarabel::solver::DefaultSettingsBuilder;
 use clarabel::solver::DefaultSolver;
@@ -236,6 +233,16 @@ impl CarryCurve {
         &self.sources
     }
 
+    /// Divide a linear price by its prepaid forward D F. Inverse quotes are
+    /// already expressed in normalized units.
+    pub(crate) fn premium_scale(&self, expiry: usize) -> f64 {
+        if self.spec.is_inverse() {
+            1.0
+        } else {
+            self.a[expiry]
+        }
+    }
+
     /// Yield and cash flows for the American tree. Once a discrete payment is
     /// included, use only the residual continuous yield to avoid double counting.
     pub(crate) fn tree_dividends(&self, j: usize) -> (f64, Vec<(f64, f64)>) {
@@ -394,7 +401,7 @@ fn solve_inverse_carry(
             }
             let (cbid, cask) = chain.paired_bid_ask(call);
             let (pbid, pask) = chain.paired_bid_ask(put);
-            let k = chain.rows[call].k;
+            let k = chain.rows[call].strike;
             let lo = cbid - pask;
             let hi = cask - pbid;
             let th_lo = ((1.0 - hi) / k).max(1e-12);
@@ -562,7 +569,7 @@ pub(crate) fn estimate_carry(
 
     let mut raw_by_exp = vec![Vec::new(); n];
     for &(j, call, put) in &chain.pairs {
-        raw_by_exp[j].push((chain.rows[call].k, call, put));
+        raw_by_exp[j].push((chain.rows[call].strike, call, put));
     }
 
     let mut rough_f = vec![f64::NAN; n];
@@ -1136,134 +1143,6 @@ pub(crate) fn estimate_carry(
             })
             .collect(),
     })
-}
-
-/// Exact model-free OTM static-arbitrage outlier detector (monotonicity + 2-pass unified 3-point
-/// convexity).
-///
-/// Returns `(outlier_ids, max_mono_ticks, outlier_frac)`.
-pub(crate) fn detect_otm_static_outliers(
-    chain: &PreparedChain,
-    carry: &CarryCurve,
-) -> (HashSet<usize>, f64, f64) {
-    let is_inv = chain.spec.is_inverse();
-
-    let mut by_exp_side: BTreeMap<(usize, bool), Vec<usize>> = BTreeMap::new();
-    // (x, c_bid, c_ask, tick_norm, row index)
-    type UnifiedOtmRow = (f64, f64, f64, f64, usize);
-    let mut by_exp_unified: BTreeMap<usize, Vec<UnifiedOtmRow>> = BTreeMap::new();
-    let mut n_otm_2s = 0usize;
-
-    for (i, row) in chain.rows.iter().enumerate() {
-        let Some((bid, ask)) = row.bid_ask() else {
-            continue;
-        };
-        let j = row.expiry;
-        let x = row.k / carry.f[j];
-        let is_otm = (row.is_call && x >= 1.0 - 1e-12) || (!row.is_call && x < 1.0 - 1e-12);
-        if !is_otm {
-            continue;
-        }
-        by_exp_side.entry((j, row.is_call)).or_default().push(i);
-        let aj = if is_inv { 1.0 } else { carry.a[j] };
-        let (cb, ca) = if row.is_call {
-            (bid / aj, ask / aj)
-        } else {
-            (bid / aj + (1.0 - x), ask / aj + (1.0 - x))
-        };
-        by_exp_unified
-            .entry(j)
-            .or_default()
-            .push((x, cb, ca, row.tick / aj, i));
-        n_otm_2s += 1;
-    }
-
-    let mut outlier_ids: HashSet<usize> = HashSet::new();
-    let mut max_mono_ticks = 0.0_f64;
-
-    for ((_j, is_c), mut rlist) in by_exp_side {
-        rlist.sort_by(|&a, &b| chain.rows[a].k.total_cmp(&chain.rows[b].k));
-        if !is_c {
-            rlist.reverse();
-        }
-        let mut min_ask = f64::INFINITY;
-        for i in rlist {
-            let r = &chain.rows[i];
-            // SAFETY: by_exp_side only receives rows that passed the bid_ask check above.
-            let (bid, ask) = r
-                .bid_ask()
-                .expect("an OTM outlier candidate has both prices");
-            let vt = (bid - min_ask) / r.tick.max(1e-12);
-            max_mono_ticks = max_mono_ticks.max(vt);
-            if vt > 1.0 {
-                outlier_ids.insert(i);
-            }
-            min_ask = min_ask.min(ask);
-        }
-    }
-
-    // Unified 2-pass 3-point butterfly convexity across ALL OTM quotes (seamless across Put/Call
-    // ATM seam)
-    for (_j, mut ulist) in by_exp_unified {
-        ulist.sort_by(|a, b| a.0.total_cmp(&b.0));
-        let m_u = ulist.len();
-        if m_u < 3 {
-            continue;
-        }
-        let mut up_flagged: HashSet<usize> = HashSet::new();
-        for i in 1..(m_u - 1) {
-            let (xl, _cbl, cal, _tl, _idl) = ulist[i - 1];
-            let (xm, cbm, _cam, tm, idm) = ulist[i];
-            let (xr, _cbr, car, _tr, _idr) = ulist[i + 1];
-            let dx = xr - xl;
-            if dx <= 1e-12 {
-                continue;
-            }
-            let w_r = (xm - xl) / dx;
-            let w_l = 1.0 - w_r;
-            let chord_hi = w_l * cal + w_r * car;
-            let viol_up = (cbm - chord_hi) / tm.max(1e-12);
-            let same_side = (xr < 1.0 - 1e-12) || (xl >= 1.0 - 1e-12);
-            if same_side && viol_up > 0.0 {
-                max_mono_ticks = max_mono_ticks.max(viol_up);
-            }
-            if viol_up > 1.0 {
-                outlier_ids.insert(idm);
-                up_flagged.insert(idm);
-            }
-        }
-        for i in 1..(m_u - 1) {
-            let (xl, cbl, _cal, _tl, idl) = ulist[i - 1];
-            let (xm, _cbm, cam, tm, idm) = ulist[i];
-            let (xr, cbr, _car, _tr, idr) = ulist[i + 1];
-            if up_flagged.contains(&idm) {
-                continue;
-            }
-            if i >= 2 {
-                let (xll, _cbll, call, _tll, idll) = ulist[i - 2];
-                if !up_flagged.contains(&idl) && !up_flagged.contains(&idll) && xl > xll + 1e-12 {
-                    let lb = cbl + ((xm - xl) / (xl - xll)) * (cbl - call);
-                    let viol_dn = (lb - cam) / tm.max(1e-12);
-                    if viol_dn > 1.0 {
-                        outlier_ids.insert(idm);
-                    }
-                }
-            }
-            if i + 2 < m_u {
-                let (xrr, _cbrr, carr, _trr, idrr) = ulist[i + 2];
-                if !up_flagged.contains(&idr) && !up_flagged.contains(&idrr) && xrr > xr + 1e-12 {
-                    let lb = cbr + ((xr - xm) / (xrr - xr)) * (cbr - carr);
-                    let viol_dn = (lb - cam) / tm.max(1e-12);
-                    if viol_dn > 1.0 {
-                        outlier_ids.insert(idm);
-                    }
-                }
-            }
-        }
-    }
-
-    let outlier_frac = outlier_ids.len() as f64 / n_otm_2s.max(1) as f64;
-    (outlier_ids, max_mono_ticks, outlier_frac)
 }
 
 #[cfg(test)]

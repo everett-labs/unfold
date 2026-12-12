@@ -252,6 +252,24 @@ pub enum OptionKind {
     Put,
 }
 
+impl OptionKind {
+    // At the forward, use the call. Keep the same tolerance for fitting and scoring.
+    pub(crate) fn is_otm(self, x: f64) -> bool {
+        match self {
+            Self::Call => x >= 1.0 - 1e-12,
+            Self::Put => x < 1.0 - 1e-12,
+        }
+    }
+
+    /// Convert a European premium to c(x) with put-call parity c - p = 1 - x.
+    pub(crate) fn normalized_call(self, premium: f64, scale: f64, x: f64) -> f64 {
+        match self {
+            Self::Call => premium / scale,
+            Self::Put => premium / scale + (1.0 - x),
+        }
+    }
+}
+
 // serde_json would encode NaN and infinity as null, indistinguishable from a missing quote.
 fn serialize_finite<T, S>(value: &T, serializer: S) -> std::result::Result<S::Ok, S::Error>
 where
@@ -528,8 +546,8 @@ impl OptionChain {
                 }
                 rows.push(Row {
                     expiry: j,
-                    k: q.strike,
-                    is_call: q.kind == OptionKind::Call,
+                    strike: q.strike,
+                    kind: q.kind,
                     bid: q.bid,
                     ask: q.ask,
                     tick: q.tick.unwrap_or(self.tick),
@@ -564,6 +582,16 @@ pub(crate) struct PreparedChain<'a> {
 }
 
 impl PreparedChain<'_> {
+    /// Contiguous row ranges in maturity order, before any stage filters quotes.
+    pub(crate) fn expiry_rows(&self) -> impl Iterator<Item = std::ops::Range<usize>> + '_ {
+        self.expiries.iter().scan(0, |start, expiry| {
+            let end = *start + expiry.quotes.len();
+            let rows = *start..end;
+            *start = end;
+            Some(rows)
+        })
+    }
+
     /// Bid and ask for a row selected from `pairs`.
     pub(crate) fn paired_bid_ask(&self, row: usize) -> (f64, f64) {
         // SAFETY: prepare only inserts rows with both bid and ask into the strike pairs.
@@ -575,8 +603,8 @@ impl PreparedChain<'_> {
 
 pub(crate) struct Row {
     pub expiry: usize,
-    pub k: f64,
-    pub is_call: bool,
+    pub strike: f64,
+    pub kind: OptionKind,
     pub bid: Option<f64>,
     pub ask: Option<f64>,
     pub tick: f64,

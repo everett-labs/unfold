@@ -29,6 +29,7 @@ use super::SplineQuote;
 use super::TailParameters;
 use super::quote_slacks;
 use crate::carry::CarryCurve;
+use crate::chain::OptionKind;
 use crate::chain::PreparedChain;
 use crate::engine::SolverStatus;
 use crate::error::Result;
@@ -204,7 +205,10 @@ impl Constraints {
     ) {
         let mut by_expiry = vec![BTreeMap::new(); grid.n_expiries];
         for (row, &premium) in chain.rows.iter().zip(premiums) {
-            by_expiry[row.expiry].insert((row.k.to_bits(), row.is_call), premium);
+            by_expiry[row.expiry].insert(
+                (row.strike.to_bits(), row.kind == OptionKind::Call),
+                premium,
+            );
         }
 
         for (j, pair) in by_expiry.windows(2).enumerate() {

@@ -38,6 +38,7 @@ use crate::chain::OptionKind;
 use crate::error::Result;
 use crate::error::ResultContextExt;
 use crate::error::UnfoldError;
+use crate::market::CalibrationQuotes;
 use crate::prior::PriorConfig;
 use crate::prior::fit_wing_prior;
 use crate::spline_qp::SplineConfig;
@@ -89,8 +90,8 @@ pub(crate) enum ResolvedQuoteSelection {
 }
 
 impl ResolvedQuoteSelection {
-    pub(crate) fn includes(self, is_call: bool, moneyness: f64) -> bool {
-        self == Self::All || is_call == (moneyness >= 1.0 - 1e-12)
+    pub(crate) fn includes(self, kind: OptionKind, moneyness: f64) -> bool {
+        self == Self::All || kind.is_otm(moneyness)
     }
 }
 
@@ -214,7 +215,7 @@ fn evaluate_validated(
         let pricer = fitted.pricer();
         let fj = fitted.forward();
         for (q, r) in expiry.quotes.iter().enumerate() {
-            if !selection.includes(r.kind == OptionKind::Call, r.strike / fj) {
+            if !selection.includes(r.kind, r.strike / fj) {
                 continue;
             }
             let (Some(bid), Some(ask)) = (r.bid, r.ask) else {
@@ -358,15 +359,15 @@ impl Engine {
                     let r_j = carry_cur.r[j];
                     for i in rows {
                         let r = &chain.rows[i];
-                        let sig = ref_surf.iv_for_eep_scalar(j, r.k);
+                        let sig = ref_surf.iv_for_eep_scalar(j, r.strike);
                         let (_, _, eep) = american_eep_single(
                             f_j,
-                            r.k,
+                            r.strike,
                             t_j,
                             r_j,
                             r_j,
                             sig,
-                            r.is_call,
+                            r.kind == OptionKind::Call,
                             cfg.american.min_tree_steps,
                             &[],
                             Some(f_j),
@@ -381,15 +382,15 @@ impl Engine {
                     let var_sched = (j > 0).then(|| ref_surf.atm_var_schedule(j));
                     for i in rows {
                         let r = &chain.rows[i];
-                        let sig = ref_surf.iv_for_eep_scalar(j, r.k);
+                        let sig = ref_surf.iv_for_eep_scalar(j, r.strike);
                         let (_, _, eep) = american_eep_single(
                             carry_cur.s0,
-                            r.k,
+                            r.strike,
                             t_j,
                             carry_cur.r[j],
                             q_use,
                             sig,
-                            r.is_call,
+                            r.kind == OptionKind::Call,
                             eff_steps,
                             &divs,
                             Some(carry_cur.f[j]),
@@ -427,10 +428,10 @@ impl Engine {
             };
 
             let t0 = Instant::now();
-            let prior = fit_wing_prior(chain, &carry, premiums.as_deref(), &cfg.prior)
-                .with_context(|| {
-                    format!("wing prior calibration failed for `{}` (pass {it})", name)
-                })?;
+            let quotes = CalibrationQuotes::new(chain, &carry, premiums.as_deref());
+            let prior = fit_wing_prior(&quotes, &cfg.prior).with_context(|| {
+                format!("wing prior calibration failed for `{}` (pass {it})", name)
+            })?;
             timing.prior += t0.elapsed();
 
             let is_final_pass =
@@ -441,16 +442,8 @@ impl Engine {
             }
 
             let t0 = Instant::now();
-            let (spline, status) = solve_spline_qp(
-                chain,
-                &carry,
-                &prior,
-                &spline_cfg,
-                selection,
-                premiums.as_deref(),
-                anchor,
-            )
-            .with_context(|| format!("spline QP solve failed for `{}` (pass {it})", name))?;
+            let (spline, status) = solve_spline_qp(&quotes, &prior, &spline_cfg, selection, anchor)
+                .with_context(|| format!("spline QP solve failed for `{}` (pass {it})", name))?;
             let surface = Surface::new(
                 spline,
                 carry,

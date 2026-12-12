@@ -27,8 +27,8 @@ use crate::black::implied_vol_from_normalized_call;
 use crate::black::normalized_call_from_w;
 use crate::black::normalized_vega_sigma;
 use crate::carry::CarryCurve;
-use crate::carry::detect_otm_static_outliers;
 use crate::chain::ContractSpec;
+use crate::chain::OptionKind;
 use crate::chain::PreparedChain;
 use crate::engine::QuoteSelection;
 use crate::engine::ResolvedQuoteSelection;
@@ -36,6 +36,7 @@ use crate::engine::SolverStatus;
 use crate::error::Result;
 use crate::error::UnfoldError;
 use crate::expiry::Cumulative;
+use crate::market::CalibrationQuotes;
 use crate::pchip::Pchip;
 use crate::prior::WingPrior;
 use crate::sparse::CooBuilder;
@@ -214,7 +215,7 @@ pub(crate) fn build_common_x_grid(
     let mut ks_all = Vec::with_capacity(chain.rows.len());
     let mut ks_two = Vec::with_capacity(chain.rows.len());
     for row in &chain.rows {
-        let lk = (row.k / carry.f[row.expiry]).ln();
+        let lk = (row.strike / carry.f[row.expiry]).ln();
         if lk.is_finite() {
             ks_all.push(lk);
             if row.bid_ask().is_some() {
@@ -953,25 +954,21 @@ fn quote_slacks(
 
 /// Fit all expiries jointly on a common grid of normalized strikes x = K/F.
 pub(crate) fn solve_spline_qp(
-    chain: &PreparedChain,
-    carry: &CarryCurve,
+    market: &CalibrationQuotes<'_>,
     prior: &WingPrior,
     cfg: &SplineConfig,
     quote_selection: ResolvedQuoteSelection,
-    premiums: Option<&[f64]>,
     anchor: Option<&Surface>,
 ) -> Result<(SplineSolution, SolverStatus)> {
+    let chain = market.chain;
+    let carry = market.carry;
+    let premiums = market.premiums;
     let spec = chain.spec;
     let is_inverse = spec.is_inverse();
     let is_otm_only = quote_selection == ResolvedQuoteSelection::OtmOnly;
-
     let n = carry.maturities().len();
-
-    let (otm_outliers, max_mono_viol_ticks, otm_outlier_frac) = if cfg.auto_conflict_robust {
-        detect_otm_static_outliers(chain, carry)
-    } else {
-        (Default::default(), 0.0, 0.0)
-    };
+    let max_mono_viol_ticks = market.outliers.max_violation_ticks;
+    let otm_outlier_frac = market.outliers.fraction;
 
     // Smooth C1 conflict-severity ramp in ticks (ZERO hard-threshold cliff!)
     let mut par_conf = 0.0_f64;
@@ -1067,12 +1064,13 @@ pub(crate) fn solve_spline_qp(
             let ca = (cask - ec).max(0.0);
             let pb = (pbid - ep).max(0.0);
             let pa = (pask - ep).max(0.0);
-            let par_val = carry.a[j] - carry.d[j] * chain.rows[call].k;
+            let par_val = carry.a[j] - carry.d[j] * chain.rows[call].strike;
             let lo_par = cb - pa;
             let hi_par = ca - pb;
             let err = (lo_par - par_val).max(par_val - hi_par).max(0.0);
             if err > 0.0 {
-                parity_conflict_norm.insert((j, chain.rows[call].k.to_bits()), err / carry.a[j]);
+                parity_conflict_norm
+                    .insert((j, chain.rows[call].strike.to_bits()), err / carry.a[j]);
             }
         }
     }
@@ -1081,22 +1079,22 @@ pub(crate) fn solve_spline_qp(
     for (i, row) in chain.rows.iter().enumerate() {
         let j = row.expiry;
         let fj = carry.f[j];
-        let aj = if is_inverse { 1.0 } else { carry.a[j] };
-        let x = row.k / fj;
+        let aj = carry.premium_scale(j);
+        let x = row.strike / fj;
         if !grid.contains(x) {
             continue;
         }
-        if otm_outliers.contains(&i) {
+        if cfg.auto_conflict_robust && market.outliers.rows.contains(&i) {
             continue;
         }
-        if !quote_selection.includes(row.is_call, x) {
+        if !quote_selection.includes(row.kind, x) {
             continue;
         }
         if !is_otm_only && spec.is_american() {
-            if row.is_call && x < 0.97 {
+            if row.kind == OptionKind::Call && x < 0.97 {
                 continue;
             }
-            if !row.is_call && x > 1.03 {
+            if row.kind == OptionKind::Put && x > 1.03 {
                 continue;
             }
         }
@@ -1105,24 +1103,20 @@ pub(crate) fn solve_spline_qp(
         let bid_e = row.bid.map_or(0.0, |v| (v - eep).max(0.0));
         let ask_e = row.ask.map_or(0.0, |v| (v - eep).max(bid_e));
 
-        let (b_call, a_call) = if row.is_call {
-            (bid_e / aj, ask_e / aj)
-        } else {
-            let shift = 1.0 - x;
-            (bid_e / aj + shift, ask_e / aj + shift)
-        };
+        let [b_call, a_call] = [bid_e, ask_e].map(|p| row.kind.normalized_call(p, aj, x));
 
         let tick_norm = row.tick / aj;
         let (scale, weight) = if let Some((bid, ask)) = row.bid_ask() {
             let base_scale = (0.5 * (a_call - b_call).max(tick_norm)).max(tick_norm);
             let par_err = parity_conflict_norm
-                .get(&(j, row.k.to_bits()))
+                .get(&(j, row.strike.to_bits()))
                 .copied()
                 .unwrap_or(0.0);
             let sc = base_scale.hypot(cfg.parity_conflict_inflate * par_err);
             let mut w = 1.0;
             let is_itm = if !is_otm_only {
-                let itm = (row.is_call && x < 0.98) || (!row.is_call && x > 1.02);
+                let itm = (row.kind == OptionKind::Call && x < 0.98)
+                    || (row.kind == OptionKind::Put && x > 1.02);
                 if itm {
                     let lk = x.ln();
                     w *= cfg.itm_taper + (1.0 - cfg.itm_taper) * (-2.5 * lk * lk).exp();
@@ -1144,8 +1138,7 @@ pub(crate) fn solve_spline_qp(
             (tick_norm.max(1e-5), 0.45)
         };
 
-        let is_otm_row = (row.is_call && x >= 1.0 - 1e-12) || (!row.is_call && x < 1.0 - 1e-12);
-        let mid_ok = is_otm_row
+        let mid_ok = row.kind.is_otm(x)
             && row.bid_ask().is_some_and(|(bid, ask)| {
                 (bid >= row.tick - 1e-12 && (ask - bid) <= 2.5 * row.tick)
                     || (bid >= 2.0 * row.tick - 1e-12 && ask <= 4.0 * bid + 4.0 * row.tick)

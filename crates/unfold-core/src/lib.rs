@@ -62,6 +62,7 @@ mod chain;
 mod engine;
 mod error;
 mod expiry;
+mod market;
 pub(crate) mod pchip;
 mod prior;
 pub(crate) mod sparse;
