@@ -52,13 +52,13 @@ jobs:
               and .conclusion == "success" and .head_repository.full_name == env.GITHUB_REPOSITORY)
             | .head_sha')
 
-          # A release branch may have been squash-merged. Only the publishing
-          # workflow and its instructions may differ from the tested revision.
+          # A release branch may have been squash-merged. Allow changes to the
+          # publishing workflow and the two READMEs outside the packages.
           if [[ $sha != "$GITHUB_SHA" ]]; then
             git init -q
             git fetch -q --no-tags --depth=1 "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY.git" "$sha" "$GITHUB_SHA"
             git diff --exit-code --name-only "$sha" "$GITHUB_SHA" -- . \
-              ':!bindings/README.md' ':!.github/workflows/publish.yml'
+              ':!README.md' ':!bindings/README.md' ':!.github/workflows/publish.yml'
           fi
 
           echo "run_id=$run_id" >> "$GITHUB_OUTPUT"
