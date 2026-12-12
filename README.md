@@ -55,7 +55,7 @@ fn main() -> unfold_core::Result<()> {
 }
 ```
 
-Run it from the repository with `cargo run --example quickstart`. For a multi-expiry American equity chain with discrete dividends, see [`fixtures/syn_american_discrete_div.json`](fixtures/syn_american_discrete_div.json).
+Run it from the repository with `cargo run --example quickstart`. For a multi-expiry JSON input, see the `input` field in [`fixtures/syn_american_discrete_div.json`](fixtures/syn_american_discrete_div.json).
 
 ## Supported contracts
 
