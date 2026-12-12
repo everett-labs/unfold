@@ -19,11 +19,11 @@ use exn::bail;
 
 use super::CarryCurve;
 use super::CarrySource;
-use crate::black::interp_clamped;
 use crate::chain::PreparedChain;
 use crate::chain::StrikePair;
 use crate::error::Result;
 use crate::error::UnfoldError;
+use crate::interpolation::interp_clamped;
 use crate::statistics::median;
 
 pub(super) fn estimate(

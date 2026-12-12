@@ -253,6 +253,14 @@ pub enum OptionKind {
 }
 
 impl OptionKind {
+    #[inline]
+    pub(crate) fn intrinsic(self, underlying: f64, strike: f64) -> f64 {
+        match self {
+            Self::Call => (underlying - strike).max(0.0),
+            Self::Put => (strike - underlying).max(0.0),
+        }
+    }
+
     // At the forward, use the call. Keep the same tolerance for fitting and scoring.
     pub(crate) fn is_otm(self, x: f64) -> bool {
         match self {

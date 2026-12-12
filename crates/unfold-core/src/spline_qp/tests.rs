@@ -22,6 +22,7 @@ use crate::ExpiryQuotes;
 use crate::FitConfig;
 use crate::OptionChain;
 use crate::OptionKind::Call;
+use crate::OptionKind::Put;
 use crate::Quote;
 use crate::QuoteSelection;
 use crate::Surface;
@@ -203,8 +204,8 @@ fn anchor_interpolates_between_expiries_and_clamps_outside() -> crate::Result<()
     let expiry = |t| {
         let mut quotes = Vec::new();
         for k in [90.0, 95.0, 100.0, 105.0, 110.0] {
-            let call = black_price(100.0, k, t, 0.2, 0.99, true);
-            let put = black_price(100.0, k, t, 0.2, 0.99, false);
+            let call = black_price(Call, 100.0, k, t, 0.2, 0.99);
+            let put = black_price(Put, 100.0, k, t, 0.2, 0.99);
             quotes.push(Quote::call(k, call - 0.05, call + 0.05));
             quotes.push(Quote::put(k, put - 0.05, put + 0.05));
         }

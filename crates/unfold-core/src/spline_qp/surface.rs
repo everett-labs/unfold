@@ -27,7 +27,7 @@ use crate::carry::CarryCurve;
 use crate::chain::ContractSpec;
 use crate::chain::OptionKind;
 use crate::engine::ResolvedQuoteSelection;
-use crate::pchip::Pchip;
+use crate::interpolation::Pchip;
 use crate::prior::WingPrior;
 use crate::statistics::median;
 

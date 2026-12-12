@@ -21,10 +21,10 @@ mod parity;
 mod solver;
 
 use crate::american::CarryScheduleRef;
-use crate::black::interp_clamped;
 use crate::chain::ContractSpec;
 use crate::chain::PreparedChain;
 use crate::error::Result;
+use crate::interpolation::interp_clamped;
 use crate::validation::positive;
 
 /// Bounds on fitted zero rates for linear contracts with upfront premiums.

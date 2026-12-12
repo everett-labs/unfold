@@ -26,10 +26,11 @@ use std::alloc::Layout;
 use exn::bail;
 
 use crate::black::black_price;
-use crate::black::interp_clamped;
 use crate::black::norm_cdf;
+use crate::chain::OptionKind;
 use crate::error::Result;
 use crate::error::UnfoldError;
+use crate::interpolation::interp_clamped;
 use crate::validation::non_negative;
 
 /// Early exercise premium estimation for American contracts.
@@ -197,7 +198,12 @@ pub(crate) fn american_eep_single(
         (Vec::new(), 0.0, s0, f_v, q)
     };
 
-    let v_euro_bs = black_price(f_fwd, k, t, sigma, d_disc, is_call);
+    let kind = if is_call {
+        OptionKind::Call
+    } else {
+        OptionKind::Put
+    };
+    let v_euro_bs = black_price(kind, f_fwd, k, t, sigma, d_disc);
     let intr_now = if is_call {
         (s0 - k).max(0.0)
     } else {

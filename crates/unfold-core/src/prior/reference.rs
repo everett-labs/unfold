@@ -15,8 +15,8 @@
 //! Estimate the scale and location of each smile before pooling wing shapes.
 
 use super::Observation;
-use crate::black::interp_clamped;
-use crate::pchip::Pchip;
+use crate::interpolation::Pchip;
+use crate::interpolation::interp_clamped;
 use crate::statistics::median;
 
 /// Fit w₀(T) on observed expiries, then fill gaps on the full maturity grid.
