@@ -42,7 +42,7 @@ fn main() -> unfold_core::Result<()> {
     for expiry in out.surface.expiries() {
         let f = expiry.forward();
         let iv = expiry.atm_iv();
-        let density = expiry.distribution().density(f)?;
+        let density = expiry.distribution().density(f);
         println!("forward={f:.2}, iv={iv:.4?}, density={density:.4}");
     }
     Ok(())

@@ -183,8 +183,8 @@ pub struct Fit {
 /// # Errors
 ///
 /// Returns [`InsufficientQuotes`](crate::ErrorKind::InsufficientQuotes) if no spreads
-/// qualify. Rejects invalid chains, mismatched contract conventions, ambiguous
-/// maturity matches, negative or non-finite tolerances and pricing errors.
+/// qualify. Rejects invalid chains, mismatched contract conventions, negative or
+/// non-finite tolerances and pricing errors.
 pub fn evaluate_quote_fit(
     surface: &Surface,
     chain: &OptionChain,
@@ -204,18 +204,13 @@ fn evaluate_validated(
     let mut vt2: Vec<f64> = Vec::new();
     let mut vp2: Vec<f64> = Vec::new();
 
-    let matches = chain.match_expiries(surface.times())?;
-    if matches.is_empty() {
-        bail!(UnfoldError::insufficient_quotes(
-            "no input maturity matches the fitted surface within 1e-12 years"
-        ));
-    }
-    for (i, j) in matches {
-        let expiry = &chain.expiries[i];
-        // SAFETY: match_expiries returned an index into this surface's own maturities.
-        let fitted = surface
-            .expiry(j)
-            .expect("each fitted maturity has an expiry");
+    for (i, expiry) in chain.expiries.iter().enumerate() {
+        let Some(fitted) = surface
+            .expiries()
+            .find(|e| expiry.matches_maturity(e.maturity()))
+        else {
+            continue;
+        };
         let pricer = fitted.pricer();
         let fj = fitted.forward();
         for (q, r) in expiry.quotes.iter().enumerate() {
@@ -236,7 +231,7 @@ fn evaluate_validated(
 
     if vt2.is_empty() {
         bail!(UnfoldError::insufficient_quotes(
-            "no selected quote at a matched maturity has both a bid and an ask"
+            "no matching bid/ask spreads to score"
         ));
     }
 
@@ -329,7 +324,6 @@ impl Engine {
     ) -> Result<Fit> {
         let start = Instant::now();
         let chain = &input.prepare()?;
-        cfg.spline.validate_grid_budget(input.expiries.len())?;
         let name = input.label.as_deref().unwrap_or("option chain");
         let spec = chain.spec;
         let selection = cfg.quote_selection.resolve(spec)?;
@@ -545,7 +539,7 @@ impl Engine {
 /// #   assert!((f - 100.0).abs() < 0.01);
 /// #   assert!((expiry.price(unfold_core::OptionKind::Call, f)? - 3.91).abs() < 0.005);
 /// #   assert!(iv.is_some_and(|v| (v - 0.198).abs() < 0.0005));
-/// #   assert!((expiry.distribution().cdf(0.9 * f)? - 0.147).abs() < 0.0005);
+/// #   assert!((expiry.distribution().cdf(0.9 * f) - 0.147).abs() < 0.0005);
 /// }
 /// # assert_eq!(fit.diagnostics.quote_fit.n_evaluated_quotes, 6);
 /// # unfold_core::Result::Ok(())

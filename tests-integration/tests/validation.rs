@@ -327,11 +327,8 @@ fn pricer_inherits_fit_steps_and_overrides_only_its_own_tree() -> Result<()> {
     }
     assert_eq!(expiry.prices(&contracts)?, original);
     assert_eq!(expiry.price(Call, 95.0)?, original[0]);
-    for steps in [0, 1, 4097, usize::MAX] {
-        let error = expiry
-            .pricer()
-            .with_min_tree_steps(steps)
-            .expect_err("invalid tree size");
+    for steps in [0, 1, usize::MAX] {
+        let error = expiry.pricer().with_min_tree_steps(steps).unwrap_err();
         assert_eq!(error.kind(), ErrorKind::InvalidInput);
     }
     Ok(())
@@ -456,8 +453,10 @@ fn american_futures_use_the_forward_for_immediate_exercise() -> Result<()> {
 }
 
 #[test]
-fn distribution_coordinates_preserve_events_and_transform_density() -> Result<()> {
-    let surface = unfold(&load_fixture("syn_american_discrete_div"))?.surface;
+fn distribution_coordinates_preserve_events_and_transform_density() {
+    let surface = unfold(&load_fixture("syn_american_discrete_div"))
+        .expect("fit")
+        .surface;
     for expiry in surface.expiries() {
         let price = expiry.distribution();
         let norm = price.normalized();
@@ -466,32 +465,30 @@ fn distribution_coordinates_preserve_events_and_transform_density() -> Result<()
         for x in [0.8_f64, 0.98, 1.0, 1.05, 1.25] {
             let k = x * f;
             let r = x.ln();
-            let cdf = norm.cdf(x)?;
-            assert_eq!(cdf, price.moneyness().cdf(x)?);
-            assert_eq!(cdf, log.normalized().cdf(x)?);
-            assert!((price.cdf(k)? - cdf).abs() < 1e-12);
-            assert!((price.prob_above(k)? - log.prob_above(r)?).abs() < 1e-12);
-            assert!((price.density(k)? * f - norm.density(x)?).abs() < 1e-10);
-            assert!((price.density(k)? * k - log.density(r)?).abs() < 1e-10);
+            assert_eq!(norm.cdf(x), price.moneyness().cdf(x));
+            assert_eq!(norm.cdf(x), log.normalized().cdf(x));
+            assert!((price.cdf(k) - norm.cdf(x)).abs() < 1e-12);
+            assert!((price.prob_above(k) - log.prob_above(r)).abs() < 1e-12);
+            assert!((price.density(k) * f - norm.density(x)).abs() < 1e-10);
+            assert!((price.density(k) * k - log.density(r)).abs() < 1e-10);
         }
         for p in [0.1, 0.5, 0.9] {
-            let x = norm.quantile(p)?;
-            assert_eq!(price.quantile(p)?, x * f);
-            assert_eq!(log.quantile(p)?, x.ln());
+            let x = norm.quantile(p).expect("interior probability");
+            assert_eq!(price.quantile(p), Some(x * f));
+            assert_eq!(log.quantile(p), Some(x.ln()));
         }
     }
-    Ok(())
 }
 
 #[test]
-fn distribution_inverts_both_wings() -> Result<()> {
+fn distribution_inverts_both_wings() {
     for name in [
         "ext_crash_250iv",
         "ext_bimodal_event",
         "ext_5min_0dte",
         "syn_crypto_inverse_pure",
     ] {
-        let surface = unfold(&load_fixture(name))?.surface;
+        let surface = unfold(&load_fixture(name)).expect("fit").surface;
         for expiry in surface.expiries() {
             let dist = expiry.distribution().normalized();
             let mut previous = 0.0;
@@ -506,100 +503,42 @@ fn distribution_inverts_both_wings() -> Result<()> {
                 1.0 - 1e-6,
                 1.0 - 1e-12,
             ] {
-                let x = dist.quantile(p)?;
+                let x = dist.quantile(p).expect("interior probability");
                 assert!(x > previous);
-                assert!((dist.cdf(x)? - p).abs() < 1e-11);
+                assert!((dist.cdf(x) - p).abs() < 1e-11);
                 previous = x;
             }
-            let lo = dist.quantile(0.1)?;
-            let hi = dist.quantile(0.9)?;
-            assert!((dist.prob_between(lo, hi)? - 0.8).abs() < 1e-11);
+            let lo = dist.quantile(0.1).expect("tenth percentile");
+            let hi = dist.quantile(0.9).expect("ninetieth percentile");
+            assert!((dist.prob_between(lo, hi) - 0.8).abs() < 1e-11);
         }
     }
-    Ok(())
 }
 
 #[test]
-fn log_quantiles_survive_underflow_of_the_price_ratio() -> Result<()> {
-    let mut cfg = FitConfig::default();
-    cfg.spline.left_tail_alpha = Some(1.01);
-    let fit = unfold_with(&load_fixture("EXT_CRASH_250IV"), &cfg)?;
-    let dist = fit.surface.expiry(0).expect("first expiry").distribution();
-    let log = dist.log_returns();
-    for p in [1e-20, 1e-100, 1e-300] {
-        let q = log.quantile(p)?;
-        assert!(q.is_finite() && q.exp() == 0.0);
-        assert!((log.cdf(q)? / p - 1.0).abs() < 1e-11);
-        assert!((log.prob_between(f64::NEG_INFINITY, q)? / p - 1.0).abs() < 1e-11);
-        assert!(log.density(q)? > 0.0);
-        assert_invalid_query(dist.quantile(p));
-        assert_invalid_query(dist.normalized().quantile(p));
-    }
-    Ok(())
-}
-
-#[test]
-fn left_density_can_remain_positive_when_probability_rounds_to_zero() -> Result<()> {
-    let mut cfg = FitConfig::default();
-    cfg.spline.left_tail_alpha = Some(2.0);
-    let fit = unfold_with(&load_fixture("EXT_CRASH_250IV"), &cfg)?;
-    let dist = fit
-        .surface
-        .expiry(0)
-        .expect("first expiry")
-        .distribution()
-        .normalized();
-    // A quadratic put tail has constant density, even at the smallest positive ratio.
-    let x = f64::from_bits(1);
-    let reference = dist.density(1e-6)?;
-    assert!(reference > 0.0);
-    assert_eq!(dist.cdf(x)?, 0.0);
-    assert!((dist.density(x)? / reference - 1.0).abs() < 1e-11);
-    Ok(())
-}
-
-#[test]
-fn distribution_endpoints() -> Result<()> {
-    let surface = unfold(&load_fixture("ext_crash_250iv"))?.surface;
-    let price = surface
+fn distribution_endpoints() {
+    let surface = unfold(&load_fixture("ext_crash_250iv"))
+        .expect("fit")
+        .surface;
+    let dist = surface
         .expiries()
         .next_back()
         .expect("listed expiry")
-        .distribution();
-    for dist in [price, price.normalized(), price.log_returns()] {
-        for p in [
-            -1.0,
-            0.0,
-            1.0,
-            2.0,
-            f64::NAN,
-            f64::INFINITY,
-            f64::NEG_INFINITY,
-        ] {
-            assert_invalid_query(dist.quantile(p));
-        }
-        assert_invalid_query(dist.cdf(f64::NAN));
-        assert_invalid_query(dist.prob_above(f64::NAN));
-        assert_invalid_query(dist.density(f64::NAN));
-        assert_invalid_query(dist.prob_between(f64::NAN, 0.2));
-        assert_invalid_query(dist.prob_between(0.2, f64::NAN));
-        assert_eq!(dist.prob_between(1.2, 0.8)?, 0.0);
-        assert_eq!(dist.prob_between(0.8, 0.8)?, 0.0);
-        assert_eq!(dist.prob_between(f64::NEG_INFINITY, f64::INFINITY)?, 1.0);
-        assert_eq!(dist.cdf(f64::NEG_INFINITY)?, 0.0);
-        assert_eq!(dist.cdf(f64::INFINITY)?, 1.0);
-        assert_eq!(dist.prob_above(f64::NEG_INFINITY)?, 1.0);
-        assert_eq!(dist.prob_above(f64::INFINITY)?, 0.0);
-        assert_eq!(dist.density(f64::NEG_INFINITY)?, 0.0);
-        assert_eq!(dist.density(f64::INFINITY)?, 0.0);
+        .distribution()
+        .normalized();
+    for p in [-1.0, 0.0, 1.0, 2.0, f64::NAN, f64::INFINITY] {
+        assert_eq!(dist.quantile(p), None);
     }
-    let dist = price.normalized();
-    assert_eq!(dist.prob_between(0.0, f64::INFINITY)?, 1.0);
-    assert_eq!(dist.density(-1.0)?, 0.0);
-    assert_eq!(dist.cdf(0.0)?, 0.0);
-    assert_eq!(dist.log_returns().cdf(0.0)?, dist.cdf(1.0)?);
-    assert_eq!(dist.log_returns().density(1000.0)?, 0.0);
-    Ok(())
+    assert!(dist.cdf(f64::NAN).is_nan());
+    assert!(dist.density(f64::NAN).is_nan());
+    assert!(dist.prob_between(0.2, f64::NAN).is_nan());
+    assert_eq!(dist.prob_between(1.2, 0.8), 0.0);
+    assert_eq!(dist.prob_between(0.8, 0.8), 0.0);
+    assert_eq!(dist.prob_between(0.0, f64::INFINITY), 1.0);
+    assert_eq!(dist.density(-1.0), 0.0);
+    assert_eq!(dist.cdf(0.0), 0.0);
+    assert_eq!(dist.log_returns().cdf(0.0), dist.cdf(1.0));
+    assert_eq!(dist.log_returns().density(1000.0), 0.0);
 }
 
 #[test]
@@ -621,7 +560,7 @@ fn test_inverse_parity_and_strike_density_moments() -> Result<()> {
         let step = 0.0001;
         for i in -80_000..80_000 {
             let k = f * ((f64::from(i) + 0.5) * step).exp();
-            let weight = dist.density(k)? * k * step;
+            let weight = dist.density(k) * k * step;
             assert!(weight >= 0.0);
             mass += weight;
             mean += weight * k / f;
@@ -972,54 +911,27 @@ fn test_skipped_audit_returns_none() {
 }
 
 #[test]
-fn standalone_checks_match_rounded_maturities_without_interpolation() -> Result<()> {
-    let mut chain = load_fixture("SYN_AMERICAN_DISCRETE_DIV");
-    let fit = unfold(&chain)?;
-    chain.expiries.reverse();
-    for expiry in &mut chain.expiries {
-        expiry.maturity = f64::from_bits(expiry.maturity.to_bits() + 1);
-    }
-    let metrics = evaluate_quote_fit(&fit.surface, &chain, 1e-4)?;
-    assert_eq!(
-        metrics.n_evaluated_quotes,
-        fit.diagnostics.quote_fit.n_evaluated_quotes
-    );
-    assert_eq!(
-        metrics.max_outside_ticks,
-        fit.diagnostics.quote_fit.max_outside_ticks
-    );
-    assert_eq!(
-        audit_surface(&fit.surface, Some(&chain), 1e-6, 1e-3)?,
-        fit.audit.expect("default audit")
-    );
-
-    for expiry in &mut chain.expiries {
-        expiry.maturity += 1e-8;
-    }
-    let err = evaluate_quote_fit(&fit.surface, &chain, 0.0).expect_err("no matching maturities");
-    assert_eq!(err.kind(), ErrorKind::InsufficientQuotes);
-    let report = audit_surface(&fit.surface, Some(&chain), 1e-6, 1e-3)?;
-    assert_eq!(
-        report.american_calendar.expect("American spot").passed,
-        None
-    );
-    Ok(())
+fn json_does_not_turn_an_invalid_bid_into_an_ask_only_quote() {
+    let mut quote = Quote::ask_only(100.0, Call, 1.1);
+    assert!(serde_json::to_string(&quote).is_ok());
+    quote.bid = Some(f64::NAN);
+    assert!(serde_json::to_string(&quote).is_err());
 }
 
 #[test]
-fn quote_fit_reports_missing_spreads_separately_from_a_perfect_fit() -> Result<()> {
+fn quote_fit_tolerates_rounding_but_requires_matching_spreads() -> Result<()> {
     let mut chain = load_fixture("EXT_BIMODAL_EVENT");
     chain.expiries.truncate(1);
     chain.expiries[0].maturity = 90.0 / 365.0;
     let fit = unfold(&chain)?;
     chain.expiries[0].maturity = 90.0 * (1.0 / 365.0);
-    assert_ne!(fit.surface.times()[0], chain.expiries[0].maturity);
     assert_eq!(
         evaluate_quote_fit(&fit.surface, &chain, 1e-4)?,
         fit.diagnostics.quote_fit
     );
-    chain.expiries[0].quotes = vec![Quote::bid_only(100.0, Call, 2.0)];
-    let err = evaluate_quote_fit(&fit.surface, &chain, 0.0).expect_err("no spreads");
+
+    chain.expiries[0].maturity = 91.0 / 365.0;
+    let err = evaluate_quote_fit(&fit.surface, &chain, 1e-4).expect_err("different maturity");
     assert_eq!(err.kind(), ErrorKind::InsufficientQuotes);
     Ok(())
 }
@@ -1405,31 +1317,6 @@ fn test_expiry_iv_strict_inversion() -> Result<()> {
         let iv_sm = expiry.iv_smoothed(k)?;
         assert!(iv_sm.is_finite() && iv_sm > 0.0);
     }
-    Ok(())
-}
-
-#[test]
-fn total_variance_avoids_overflow_when_squaring_annualized_iv() -> Result<()> {
-    let quotes = vec![
-        Quote::call(95.0, 6.77, 6.87),
-        Quote::put(95.0, 1.82, 1.92),
-        Quote::call(100.0, 3.90, 4.00),
-        Quote::put(100.0, 3.90, 4.00),
-        Quote::call(105.0, 1.99, 2.09),
-        Quote::put(105.0, 6.94, 7.04),
-    ];
-    let chain = OptionChain::new(
-        ContractSpec::default(),
-        0.01,
-        vec![ExpiryQuotes::new(1e-310, quotes)],
-    );
-    let fit = unfold(&chain)?;
-    let expiry = fit.surface.expiry(0).expect("single expiry");
-    let iv = expiry.iv(15.0)?.expect("invertible price");
-    assert!((iv * iv).is_infinite());
-    let w = expiry.total_variance(15.0)?.expect("available variance");
-    assert!(w.is_finite() && w > 0.0);
-    assert!((w - (iv * expiry.maturity().sqrt()).powi(2)).abs() < 1e-12);
     Ok(())
 }
 

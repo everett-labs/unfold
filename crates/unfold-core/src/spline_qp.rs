@@ -14,6 +14,7 @@
 
 //! Joint fit of cubic call price splines with analytic tails.
 
+use std::alloc::Layout;
 use std::collections::BTreeMap;
 use std::collections::BTreeSet;
 use std::collections::HashMap;
@@ -42,7 +43,6 @@ use crate::expiry::Cumulative;
 use crate::pchip::Pchip;
 use crate::prior::WingPrior;
 use crate::sparse::CooBuilder;
-use crate::validation::count;
 use crate::validation::non_negative;
 use crate::validation::positive;
 
@@ -54,9 +54,7 @@ use crate::validation::positive;
 /// approximate IV adjustments.
 #[derive(Debug, Clone)]
 pub struct SplineConfig {
-    /// Target number of knots on the shared adaptive grid (default `76`, range `5..=4096`).
-    /// At fit time, the number of expiries times this target must not exceed `65_536`.
-    /// The actual knot count can differ after grid adaptation.
+    /// Target number of knots on the shared adaptive grid (default `76`, minimum `5`).
     pub n_grid: usize,
     /// Quadratic penalty for prices below bid or above ask (default `200`, floored at `1e-6`).
     pub quote_l2: f64,
@@ -86,7 +84,7 @@ pub struct SplineConfig {
     /// Positive tolerance for feasibility and the duality gap (absolute and relative).
     /// Defaults to `1e-10`.
     pub solver_tol: f64,
-    /// Maximum extra solves for calendar violations between knots (default `6`, range `0..=64`).
+    /// Maximum extra solves for calendar violations between knots (default `6`).
     /// Zero skips refinement but keeps calendar constraints at the knots.
     pub max_cal_refinements: usize,
     /// Exponent greater than one for the left put tail `(K/F)^alpha`.
@@ -134,12 +132,19 @@ impl Default for SplineConfig {
 impl SplineConfig {
     /// Check grid dimensions, penalty weights, scaling, solver tolerance and tail parameters.
     pub fn validate(&self) -> Result<()> {
-        count("spline.n_grid", self.n_grid, 5..=4096)?;
-        count(
-            "spline.max_cal_refinements",
-            self.max_cal_refinements,
-            0..=64,
-        )?;
+        if self.n_grid < 5 {
+            bail!(UnfoldError::invalid_input(format!(
+                "spline.n_grid must be at least 5, got {}",
+                self.n_grid
+            )));
+        }
+        // Each grid point contributes a call value and a density to the solver vector.
+        if Layout::array::<[f64; 2]>(self.n_grid).is_err() {
+            bail!(UnfoldError::invalid_input(format!(
+                "spline.n_grid is too large for the solver vector, got {}",
+                self.n_grid
+            )));
+        }
         non_negative("spline.quote_l2", self.quote_l2)?;
         non_negative("spline.quote_l1", self.quote_l1)?;
         non_negative("spline.quote_mid_l2", self.quote_mid_l2)?;
@@ -169,23 +174,6 @@ impl SplineConfig {
             bail!(UnfoldError::invalid_input(format!(
                 "spline.itm_taper must be in [0, 1], got {}",
                 self.itm_taper
-            )));
-        }
-        Ok(())
-    }
-
-    pub(crate) fn validate_grid_budget(&self, expiries: usize) -> Result<()> {
-        // The QP reserves 20 objective triplets per knot and expiry before adding
-        // any quote terms. At the target limit those alone take 30 MiB on 64-bit.
-        const MAX_TARGET_NODES: usize = 65_536;
-        if self
-            .n_grid
-            .checked_mul(expiries)
-            .is_none_or(|n| n > MAX_TARGET_NODES)
-        {
-            bail!(UnfoldError::invalid_input(format!(
-                "spline.n_grid ({}) times the number of expiries ({expiries}) must not exceed {MAX_TARGET_NODES}",
-                self.n_grid
             )));
         }
         Ok(())

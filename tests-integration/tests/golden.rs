@@ -223,7 +223,7 @@ fn verify_fixture(path: &Path) -> Result<(), String> {
         let tj = expiry.maturity();
         for (i, (&k, &x)) in sl.k.iter().zip(&sl.x).enumerate() {
             let c_got = pricer.european_price(Call, x).expect("fixture moneyness");
-            let d_got = dist.density(x).expect("fixture moneyness");
+            let d_got = dist.density(x);
             let iv_got = expiry.iv(k).expect("fixture strike").unwrap_or(f64::NAN);
             if iv_got.is_finite() {
                 let x_actual = k / forwards[j];

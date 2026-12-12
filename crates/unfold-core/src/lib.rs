@@ -31,7 +31,7 @@
 //!     let call = e.price(Call, f)?;
 //!     let iv = e.atm_iv();
 //!     let dist = e.distribution();
-//!     let tail = dist.cdf(0.9 * f)?;
+//!     let tail = dist.cdf(0.9 * f);
 //! }
 //! # Ok(())
 //! # }

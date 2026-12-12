@@ -161,9 +161,8 @@ pub struct AmericanCalendarWorst {
 /// # Errors
 ///
 /// Rejects invalid chains, contract conventions that differ from the surface,
-/// ambiguous maturity matches, negative or non-finite tolerances and failed price queries. A
-/// completed check that finds a violation returns a report with [`AuditReport::passed`] set to
-/// `false`.
+/// negative or non-finite tolerances and failed price queries. A completed
+/// check that finds a violation returns a report with [`AuditReport::passed`] set to `false`.
 pub fn audit_surface(
     surface: &Surface,
     chain: Option<&OptionChain>,
@@ -359,8 +358,10 @@ fn audit_american_calendar(
 
     if let Some(ch) = chain {
         let mut strikes_by_exp: Vec<BTreeSet<u64>> = vec![BTreeSet::new(); n];
-        for (i, j) in ch.match_expiries(surface.times())? {
-            strikes_by_exp[j].extend(ch.expiries[i].quotes.iter().map(|q| q.strike.to_bits()));
+        for e in &ch.expiries {
+            if let Some(j) = surface.times().iter().position(|&t| e.matches_maturity(t)) {
+                strikes_by_exp[j].extend(e.quotes.iter().map(|q| q.strike.to_bits()));
+            }
         }
         let adjacent = surface.expiries().zip(surface.expiries().skip(1));
         for (j, (earlier, later)) in adjacent.enumerate() {

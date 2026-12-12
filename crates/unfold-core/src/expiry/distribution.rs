@@ -14,13 +14,8 @@
 
 //! Distribution queries for one fitted expiry.
 
-use exn::bail;
-
 use super::Coordinate;
 use super::Expiry;
-use crate::error::Result;
-use crate::error::UnfoldError;
-use crate::validation::non_negative;
 
 /// Risk-neutral distribution of the terminal underlying price for one expiry.
 ///
@@ -34,16 +29,12 @@ use crate::validation::non_negative;
 /// that density analytically, correcting for small deviations from unit mass due
 /// to solver tolerances. The first such query caches both tails at each knot.
 ///
-/// Thresholds may be negative or infinite. A NaN threshold returns
-/// [`InvalidInput`](crate::ErrorKind::InvalidInput) in every view.
-///
 /// ```
-/// # fn example(expiry: unfold_core::Expiry<'_>) -> unfold_core::Result<()> {
+/// # fn example(expiry: unfold_core::Expiry<'_>) {
 /// let dist = expiry.distribution();
-/// let lower = dist.quantile(0.10)?;
-/// let upper = dist.quantile(0.90)?;
-/// let within_10_pct = dist.normalized().prob_between(0.9, 1.1)?;
-/// # Ok(())
+/// let lower = dist.quantile(0.10);
+/// let upper = dist.quantile(0.90);
+/// let within_10_pct = dist.normalized().prob_between(0.9, 1.1);
 /// # }
 /// ```
 #[derive(Clone, Copy, Debug)]
@@ -81,79 +72,56 @@ impl<'a> Distribution<'a> {
         }
     }
 
-    fn ratio(&self, value: f64) -> Result<f64> {
-        if value.is_nan() {
-            bail!(UnfoldError::invalid_input(
-                "distribution threshold cannot be NaN"
-            ));
-        }
-        Ok(self.coordinate.ratio(value, self.expiry.forward()))
+    fn ratio(&self, value: f64) -> f64 {
+        self.coordinate.ratio(value, self.expiry.forward())
     }
 
     /// Fitted probability density per unit of the active coordinate.
-    pub fn density(&self, value: f64) -> Result<f64> {
-        let x = self.ratio(value)?;
-        let surface = self.expiry.surface;
-        let density = if let Some(log_mass) = self.extreme_left_log_mass(value, x) {
-            // dP/d(ln x) = (alpha - 1) P. Apply the Jacobian and undo the
-            // CDF normalization before exponentiating, since P can round to zero.
-            let log_slope =
-                (surface.left_tail_alpha() - 1.0).ln() + log_mass + self.cumulative().total.ln();
-            match self.coordinate {
-                Coordinate::LogMoneyness => log_slope.exp(),
-                _ => (log_slope - value.ln()).exp(),
-            }
-        } else if x <= 0.0 || x.is_infinite() {
-            return Ok(0.0);
-        } else {
-            let density = surface.normalized_density(self.expiry.index, x);
-            match self.coordinate {
-                Coordinate::Price => density / self.expiry.forward(),
-                Coordinate::Normalized => density,
-                Coordinate::LogMoneyness => density * x,
-            }
-        };
-        non_negative("density", density)?;
-        Ok(density)
+    pub fn density(&self, value: f64) -> f64 {
+        let x = self.ratio(value);
+        if x <= 0.0 || x.is_infinite() {
+            return 0.0;
+        }
+        let density = self.expiry.surface.normalized_density(self.expiry.index, x);
+        match self.coordinate {
+            Coordinate::Price => density / self.expiry.forward(),
+            Coordinate::Normalized => density,
+            Coordinate::LogMoneyness => density * x,
+        }
     }
 
     /// Probability of finishing at or below `value` in the active coordinate.
-    pub fn cdf(&self, value: f64) -> Result<f64> {
-        Ok(self.tails(value, self.ratio(value)?).below)
+    pub fn cdf(&self, value: f64) -> f64 {
+        self.tails(self.ratio(value)).below
     }
 
     /// Probability of finishing above `value`, retaining precision in the right tail.
-    pub fn prob_above(&self, value: f64) -> Result<f64> {
-        Ok(self.tails(value, self.ratio(value)?).above)
+    pub fn prob_above(&self, value: f64) -> f64 {
+        self.tails(self.ratio(value)).above
     }
 
     /// Probability of finishing in `(lo, hi]`. Empty or reversed intervals have zero mass.
-    pub fn prob_between(&self, lo: f64, hi: f64) -> Result<f64> {
-        let x_lo = self.ratio(lo)?;
-        let x_hi = self.ratio(hi)?;
-        if lo >= hi {
-            return Ok(0.0);
+    pub fn prob_between(&self, lo: f64, hi: f64) -> f64 {
+        if lo.is_nan() || hi.is_nan() {
+            return f64::NAN;
         }
-        let left = self.tails(lo, x_lo);
-        let right = self.tails(hi, x_hi);
-        Ok(if left.below > right.above {
+        if lo >= hi {
+            return 0.0;
+        }
+        let left = self.tails(self.ratio(lo));
+        let right = self.tails(self.ratio(hi));
+        if left.below > right.above {
             (left.above - right.above).max(0.0)
         } else {
             (right.below - left.below).max(0.0)
-        })
+        }
     }
 
     /// Smallest value whose CDF reaches `p`, in the active coordinate.
-    ///
-    /// # Errors
-    ///
-    /// Requires `0 < p < 1` and a representable result in the active view.
-    /// Use [`Self::log_returns`] for prices too small to represent directly.
-    pub fn quantile(&self, p: f64) -> Result<f64> {
+    /// Returns `None` unless `0 < p < 1`.
+    pub fn quantile(&self, p: f64) -> Option<f64> {
         if !(0.0 < p && p < 1.0) {
-            bail!(UnfoldError::invalid_input(format!(
-                "quantile probability must be strictly between 0 and 1, got {p}"
-            )));
+            return None;
         }
         let surface = self.expiry.surface;
         let grid = surface.x_grid();
@@ -169,19 +137,7 @@ impl<'a> Distribution<'a> {
         });
         let last = grid.len() - 1;
         let x = if i == 0 {
-            let power = surface.left_tail_alpha() - 1.0;
-            let x = grid[0] * (p / mass.nodes[0].below).powf(1.0 / power);
-            if x < f64::MIN_POSITIVE {
-                let log_x = grid[0].ln() + (p.ln() - mass.nodes[0].below.ln()) / power;
-                match self.coordinate {
-                    Coordinate::LogMoneyness => return Ok(log_x),
-                    Coordinate::Price => {
-                        return checked_quantile((log_x + self.expiry.forward().ln()).exp());
-                    }
-                    Coordinate::Normalized => return checked_quantile(log_x.exp()),
-                }
-            }
-            x
+            grid[0] * (p / mass.nodes[0].below).powf(1.0 / (surface.left_tail_alpha() - 1.0))
         } else if i > last {
             grid[last] + (mass.nodes[last].above / (1.0 - p)).ln() / surface.right_tail_lambda()
         } else {
@@ -200,11 +156,11 @@ impl<'a> Distribution<'a> {
             let t = fraction * (f0 + f1) / (f0 + root);
             grid[i - 1] + t * surface.h()[i - 1]
         };
-        match self.coordinate {
-            Coordinate::Price => checked_quantile(x * self.expiry.forward()),
-            Coordinate::Normalized => checked_quantile(x),
-            Coordinate::LogMoneyness => Ok(checked_quantile(x)?.ln()),
-        }
+        Some(match self.coordinate {
+            Coordinate::Price => x * self.expiry.forward(),
+            Coordinate::Normalized => x,
+            Coordinate::LogMoneyness => x.ln(),
+        })
     }
 
     fn cumulative(&self) -> &Cumulative {
@@ -212,36 +168,15 @@ impl<'a> Distribution<'a> {
             .get_or_init(|| Cumulative::new(self.expiry))
     }
 
-    // A finite log return can have a representable probability even when
-    // its forward ratio rounds to zero. Evaluate the power law in log space.
-    fn extreme_left_log_mass(&self, value: f64, x: f64) -> Option<f64> {
-        if x >= f64::MIN_POSITIVE {
-            return None;
-        }
-        let log_x = match self.coordinate {
-            Coordinate::LogMoneyness if value.is_finite() => value,
-            Coordinate::Price if value > 0.0 => value.ln() - self.expiry.forward().ln(),
-            Coordinate::Normalized if value > 0.0 => value.ln(),
-            _ => return None,
-        };
-        let surface = self.expiry.surface;
-        let power = surface.left_tail_alpha() - 1.0;
-        Some(self.cumulative().nodes[0].below.ln() + power * (log_x - surface.x_grid()[0].ln()))
-    }
-
-    fn tails(&self, value: f64, x: f64) -> Tails {
-        if let Some(log_mass) = self.extreme_left_log_mass(value, x) {
-            let below = log_mass.exp();
-            return Tails {
-                below,
-                above: 1.0 - below,
-            };
-        }
+    fn tails(&self, x: f64) -> Tails {
         if x <= 0.0 {
             return Tails {
                 below: 0.0,
                 above: 1.0,
             };
+        }
+        if x.is_nan() {
+            return Tails { below: x, above: x };
         }
         let surface = self.expiry.surface;
         let grid = surface.x_grid();
@@ -278,15 +213,6 @@ impl<'a> Distribution<'a> {
             above: (mass.nodes[i].above + 0.5 * dy * (f + f1) / mass.total).min(1.0),
         }
     }
-}
-
-fn checked_quantile(value: f64) -> Result<f64> {
-    if !value.is_finite() || value <= 0.0 {
-        bail!(UnfoldError::invalid_input(
-            "quantile outside the representable range, try log_returns()"
-        ));
-    }
-    Ok(value)
 }
 
 #[derive(Clone, Copy, Debug, Default)]

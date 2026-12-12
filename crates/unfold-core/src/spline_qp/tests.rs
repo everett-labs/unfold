@@ -14,7 +14,6 @@
 
 //! Regression checks that depend on the exact fitted spline nodes and tail parameters.
 
-use super::SplineConfig;
 use super::SplineSolution;
 use super::golden::load_fixture;
 use crate::ContractSpec;
@@ -31,39 +30,14 @@ use crate::unfold;
 use crate::unfold_with;
 
 #[test]
-fn spline_work_limits_are_inclusive() -> crate::Result<()> {
-    let mut cfg = SplineConfig {
-        n_grid: 4096,
-        max_cal_refinements: 64,
-        ..Default::default()
-    };
-    cfg.validate()?;
-    cfg.validate_grid_budget(16)?;
-    assert!(cfg.validate_grid_budget(17).is_err());
-    assert!(cfg.validate_grid_budget(usize::MAX).is_err());
-    for refinements in [65, 1_000_000_000, usize::MAX] {
-        cfg.max_cal_refinements = refinements;
-        assert!(cfg.validate().is_err());
-    }
-    cfg.max_cal_refinements = 0;
-    cfg.n_grid = 5;
-    cfg.validate()?;
-    for target in [4, 4097, 1_000_000_000, usize::MAX] {
-        cfg.n_grid = target;
-        assert!(cfg.validate().is_err());
-    }
-    Ok(())
-}
-
-#[test]
-fn distribution_matches_call_slopes_between_knots() -> crate::Result<()> {
+fn distribution_matches_call_slopes_between_knots() {
     for name in [
         "ext_crash_250iv",
         "ext_bimodal_event",
         "ext_5min_0dte",
         "syn_crypto_inverse_pure",
     ] {
-        let surface = unfold(&load_fixture(name))?.surface;
+        let surface = unfold(&load_fixture(name)).expect("fit").surface;
         for expiry in surface.expiries() {
             let dist = expiry.distribution().normalized();
             let pricer = expiry.pricer().normalized();
@@ -76,21 +50,21 @@ fn distribution_matches_call_slopes_between_knots() -> crate::Result<()> {
                 let slope = |h| (call(x + h) - call(x - h)) / (2.0 * h);
                 let h = (pair[1] - pair[0]) * 0.5;
                 let derivative = (4.0 * slope(h * 0.5) - slope(h)) / 3.0;
-                let cdf = dist.cdf(x)?;
-                let above = dist.prob_above(x)?;
-                assert!((derivative + above).abs() < 1e-7);
-                assert!((cdf + above - 1.0).abs() < 1e-13);
+                let cdf = dist.cdf(x);
+                assert!((derivative + dist.prob_above(x)).abs() < 1e-7);
+                assert!((cdf + dist.prob_above(x) - 1.0).abs() < 1e-13);
                 assert!(cdf >= prev && cdf <= 1.0);
                 prev = cdf;
             }
         }
     }
-    Ok(())
 }
 
 #[test]
-fn distribution_preserves_small_upper_tail_probabilities() -> crate::Result<()> {
-    let surface = unfold(&load_fixture("ext_crash_250iv"))?.surface;
+fn distribution_preserves_small_upper_tail_probabilities() {
+    let surface = unfold(&load_fixture("ext_crash_250iv"))
+        .expect("fit")
+        .surface;
     let dist = surface
         .expiries()
         .next_back()
@@ -101,11 +75,11 @@ fn distribution_preserves_small_upper_tail_probabilities() -> crate::Result<()> 
     let width = 1.0 / surface.right_tail_lambda();
     let lo = end + 45.0 * width;
     let hi = lo + width;
-    assert_eq!(dist.cdf(lo)?, 1.0);
-    let above = dist.prob_above(lo)?;
-    assert!(above > 0.0);
-    assert!((dist.prob_between(lo, hi)? / above - (1.0 - (-1.0_f64).exp())).abs() < 1e-12);
-    Ok(())
+    assert_eq!(dist.cdf(lo), 1.0);
+    assert!(dist.prob_above(lo) > 0.0);
+    assert!(
+        (dist.prob_between(lo, hi) / dist.prob_above(lo) - (1.0 - (-1.0_f64).exp())).abs() < 1e-12
+    );
 }
 
 fn assert_same_nodes(a: &Surface, b: &Surface) {

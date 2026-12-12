@@ -218,23 +218,13 @@ impl<'a> Expiry<'a> {
     /// Uses the strict European-equivalent [IV](Self::iv), including for American
     /// options. Preserves both the errors and the `Ok(None)` result of [`Self::iv`].
     pub fn total_variance(&self, strike: f64) -> Result<Option<f64>> {
-        Ok(self.iv(strike)?.map(|iv| self.variance_from_iv(iv)))
+        Ok(self.iv(strike)?.map(|iv| iv * iv * self.maturity()))
     }
 
     /// [Total implied variance](Self::total_variance) at the forward strike.
     /// Uses the fitted IV without the adjustments applied for maturity interpolation.
     pub fn atm_total_variance(&self) -> Option<f64> {
-        self.atm_iv().map(|iv| self.variance_from_iv(iv))
-    }
-
-    fn variance_from_iv(&self, iv: f64) -> f64 {
-        let annual = iv * iv;
-        if annual.is_finite() {
-            annual * self.maturity()
-        } else {
-            // Annualization can overflow the square at very short maturities.
-            (iv * self.maturity().sqrt()).powi(2)
-        }
+        self.atm_iv().map(|iv| iv * iv * self.maturity())
     }
 
     /// European-equivalent IV for a positive strike, blending into the wing prior
