@@ -14,15 +14,13 @@
 
 //! Fast, well-identified Stage-1 dimensionless z-space IV-Wing prior with smile-vertex shift.
 
-use std::collections::HashMap;
-
 use exn::bail;
 
 use crate::black::implied_s_from_normalized_call;
 use crate::black::interp_clamped;
 use crate::carry::CarryCurve;
 use crate::carry::detect_otm_static_outliers;
-use crate::chain::OptionChain;
+use crate::chain::PreparedChain;
 use crate::error::Result;
 use crate::error::UnfoldError;
 use crate::pchip::Pchip;
@@ -66,7 +64,7 @@ fn smooth_clamp(z: f64, z_cut: f64, p: f64) -> f64 {
 /// Fitted Stage-1 dimensionless wing prior across all expiries.
 #[derive(Debug, Clone)]
 pub struct WingPrior {
-    pub expiries: Vec<String>,
+    pub expiries: Vec<Option<String>>,
     pub times: Vec<f64>,
     pub theta: Vec<f64>,
     pub coeffs: Vec<[f64; 4]>,
@@ -194,18 +192,12 @@ fn median_vec(mut v: Vec<f64>) -> f64 {
 
 /// Fit pooled 4-parameter dimensionless IV-Wing prior purely from bid/ask quotes.
 pub(crate) fn fit_wing_prior(
-    chain: &OptionChain,
+    chain: &PreparedChain,
     carry: &CarryCurve,
     premiums: Option<&[f64]>,
     cfg: &PriorConfig,
 ) -> Result<WingPrior> {
     let n = carry.expiries.len();
-    let exp_to_idx: HashMap<&str, usize> = carry
-        .expiries
-        .iter()
-        .enumerate()
-        .map(|(i, e)| (e.as_str(), i))
-        .collect();
     let is_inverse = chain.spec.is_inverse();
 
     // Exclude model-free static OTM arbitrage outliers (fat-finger / stale inverted quotes)
@@ -217,12 +209,13 @@ pub(crate) fn fit_wing_prior(
     let mut total_obs = 0usize;
 
     for (i, row) in chain.rows.iter().enumerate() {
-        if !row.is_two_sided() || static_outliers.contains(&i) {
-            continue;
-        }
-        let Some(&j) = exp_to_idx.get(row.expiry.as_str()) else {
+        let Some((bid, ask)) = row.two_sided() else {
             continue;
         };
+        if static_outliers.contains(&i) {
+            continue;
+        }
+        let j = row.expiry;
         let x = row.k / carry.f[j];
         if row.is_call && x < 0.98 {
             continue;
@@ -232,8 +225,8 @@ pub(crate) fn fit_wing_prior(
         }
         let aj = if is_inverse { 1.0 } else { carry.a[j] };
         let eep = premiums.map_or(0.0, |v| v[i]);
-        let bid_e = (row.bid - eep).max(0.0);
-        let ask_e = (row.ask - eep).max(bid_e);
+        let bid_e = (bid - eep).max(0.0);
+        let ask_e = (ask - eep).max(bid_e);
         let mid_e = 0.5 * (bid_e + ask_e);
 
         let (cb, cm, ca) = if row.is_call {

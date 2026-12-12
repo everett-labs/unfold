@@ -15,12 +15,12 @@
 //! Independent full-domain continuous arbitrage & density auditor.
 
 use std::collections::BTreeSet;
-use std::collections::HashMap;
 
 use serde::Deserialize;
 use serde::Serialize;
 
 use crate::chain::OptionChain;
+use crate::chain::OptionSide;
 use crate::spline_qp::SplineSurface;
 use crate::spline_qp::find_subinterval_calendar_violations;
 
@@ -42,10 +42,12 @@ pub struct AuditReport {
 /// Worst fixed-strike American calendar inversion observed during audit.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AmericanCalendarWorst {
-    pub expiry_lo: String,
-    pub expiry_hi: String,
+    pub expiry_lo_index: usize,
+    pub expiry_hi_index: usize,
+    pub expiry_lo: Option<String>,
+    pub expiry_hi: Option<String>,
     pub strike: f64,
-    pub is_call: bool,
+    pub side: OptionSide,
     pub price_lo: f64,
     pub price_hi: f64,
     pub inversion: f64,
@@ -162,15 +164,13 @@ pub fn audit_surface(
 
     if let Some(ch) = chain.filter(|_| is_spot_amer && n > 1) {
         let expiries = surface.expiries();
-        let exp_to_idx: HashMap<&str, usize> = expiries
-            .iter()
-            .enumerate()
-            .map(|(i, e)| (e.as_str(), i))
-            .collect();
         let mut strikes_by_exp: Vec<BTreeSet<u64>> = vec![BTreeSet::new(); n];
-        for row in &ch.rows {
-            if let Some(&j) = exp_to_idx.get(row.expiry.as_str()) {
-                strikes_by_exp[j].insert(row.k.to_bits());
+        for e in &ch.expiries {
+            if let Ok(j) = surface
+                .times()
+                .binary_search_by(|t| t.total_cmp(&e.maturity))
+            {
+                strikes_by_exp[j].extend(e.quotes.iter().map(|q| q.strike.to_bits()));
             }
         }
         for j in 0..(n - 1) {
@@ -205,10 +205,16 @@ pub fn audit_surface(
                     if inv > max_amer_cal_viol {
                         max_amer_cal_viol = inv;
                         amer_worst = Some(AmericanCalendarWorst {
+                            expiry_lo_index: j,
+                            expiry_hi_index: j + 1,
                             expiry_lo: expiries[j].clone(),
                             expiry_hi: expiries[j + 1].clone(),
                             strike: common[i],
-                            is_call,
+                            side: if is_call {
+                                OptionSide::Call
+                            } else {
+                                OptionSide::Put
+                            },
                             price_lo: lo_v,
                             price_hi: hi_v,
                             inversion: inv,

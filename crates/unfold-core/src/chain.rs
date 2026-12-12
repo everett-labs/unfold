@@ -15,7 +15,7 @@
 //! Option chain snapshots, contract specifications, and bid/ask quote rows.
 
 use std::collections::BTreeMap;
-use std::collections::HashMap;
+use std::collections::HashSet;
 
 use serde::Deserialize;
 use serde::Serialize;
@@ -123,6 +123,16 @@ impl ContractSpec {
 
     /// Validate that the combination of contract dimensions is supported.
     pub fn validate(self) -> Result<()> {
+        if self.is_futures_style_margin() && !self.is_futures() {
+            exn::bail!(UnfoldError::invalid_input(
+                "futures-style margining requires futures"
+            ));
+        }
+        if self.is_inverse() && self.is_futures() {
+            exn::bail!(UnfoldError::invalid_input(
+                "inverse settlement requires a spot underlying"
+            ));
+        }
         if self.is_inverse() && self.is_american() {
             exn::bail!(UnfoldError::invalid_input(
                 "inverse settlement with American exercise is not supported",
@@ -231,191 +241,271 @@ impl ContractSpec {
     }
 }
 
-/// Single option contract bid/ask quote.
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct QuoteRow {
-    /// Display identifier for diagnostics. May be empty or repeated across quotes.
-    #[serde(alias = "id")]
-    pub contract_id: String,
-    pub expiry: String,
-    #[serde(rename = "T")]
-    pub t: f64,
-    #[serde(rename = "K")]
-    pub k: f64,
-    pub is_call: bool,
-    pub bid: f64,
-    pub ask: f64,
-    pub tick: f64,
-    #[serde(default)]
-    pub bid_size: f64,
-    #[serde(default)]
-    pub ask_size: f64,
-    #[serde(default)]
-    pub public_forward: Option<f64>,
+/// Direction of the option payoff.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum OptionSide {
+    Call,
+    Put,
 }
 
-impl QuoteRow {
-    #[inline]
-    pub fn has_bid(&self) -> bool {
-        self.bid.is_finite() && self.bid > 0.0
+/// Prices for one contract. Use `None` for a missing side. Supplied prices must
+/// be finite and positive, with bid at or below ask.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Quote {
+    pub strike: f64,
+    pub side: OptionSide,
+    pub bid: Option<f64>,
+    pub ask: Option<f64>,
+    /// Override the chain tick for this quote.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub tick: Option<f64>,
+    /// Optional display identifier. Repeated labels are fine.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub label: Option<String>,
+}
+
+impl Quote {
+    fn new(strike: f64, side: OptionSide, bid: Option<f64>, ask: Option<f64>) -> Self {
+        Self {
+            strike,
+            side,
+            bid,
+            ask,
+            tick: None,
+            label: None,
+        }
     }
 
-    #[inline]
-    pub fn has_ask(&self) -> bool {
-        self.ask.is_finite() && self.ask > 0.0
+    pub fn call(strike: f64, bid: f64, ask: f64) -> Self {
+        Self::new(strike, OptionSide::Call, Some(bid), Some(ask))
     }
 
-    #[inline]
+    pub fn put(strike: f64, bid: f64, ask: f64) -> Self {
+        Self::new(strike, OptionSide::Put, Some(bid), Some(ask))
+    }
+
+    pub fn bid_only(strike: f64, side: OptionSide, bid: f64) -> Self {
+        Self::new(strike, side, Some(bid), None)
+    }
+
+    pub fn ask_only(strike: f64, side: OptionSide, ask: f64) -> Self {
+        Self::new(strike, side, None, Some(ask))
+    }
+
     pub fn is_two_sided(&self) -> bool {
-        self.has_bid() && self.has_ask() && self.ask >= self.bid
+        self.bid.is_some() && self.ask.is_some()
     }
 }
 
-/// Complete option chain snapshot across all listed expiries and strikes.
+/// All contracts expiring together. Labels are optional and unique within a chain.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ExpiryQuotes {
+    /// Time to expiration in years.
+    pub maturity: f64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub label: Option<String>,
+    /// Published forward for futures or inverse contracts.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub public_forward: Option<f64>,
+    pub quotes: Vec<Quote>,
+}
+
+impl ExpiryQuotes {
+    pub fn new(maturity: f64, quotes: Vec<Quote>) -> Self {
+        Self {
+            maturity,
+            label: None,
+            public_forward: None,
+            quotes,
+        }
+    }
+}
+
+/// A snapshot of option quotes. Expiries may arrive in any order. Fitted surfaces
+/// use ascending maturity indices. Validation reports indices in the original input.
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct OptionChain {
-    pub underlying: String,
-    pub snapshot_utc: String,
-    pub currency: String,
-    pub tick: f64,
     pub spec: ContractSpec,
-    #[serde(default)]
+    /// Default price increment, in premium units.
+    pub tick: f64,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub spot_ref: Option<f64>,
-    #[serde(alias = "quotes")]
-    pub rows: Vec<QuoteRow>,
+    /// Instrument name for diagnostics.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub label: Option<String>,
+    pub expiries: Vec<ExpiryQuotes>,
+}
+
+fn positive(x: f64) -> bool {
+    x.is_finite() && x > 0.0
 }
 
 impl OptionChain {
-    /// Validate chain metadata, quote finiteness, expiry uniqueness, and contract specification.
-    pub fn validate(&self) -> Result<()> {
-        self.spec.validate()?;
+    pub fn new(spec: ContractSpec, tick: f64, expiries: Vec<ExpiryQuotes>) -> Self {
+        Self {
+            spec,
+            tick,
+            spot_ref: None,
+            label: None,
+            expiries,
+        }
+    }
 
-        if self.rows.is_empty() {
+    /// Check structure, contract uniqueness and quote validity. A valid snapshot
+    /// may still lack enough two-sided quotes for a fit.
+    pub fn validate(&self) -> Result<()> {
+        self.validated_expiries().map(|_| ())
+    }
+
+    fn validated_expiries(&self) -> Result<Vec<&ExpiryQuotes>> {
+        self.spec.validate()?;
+        if self.expiries.is_empty() {
             exn::bail!(UnfoldError::insufficient_quotes("empty option chain"));
         }
-        if !self.tick.is_finite() || self.tick <= 0.0 {
+        if self.expiries.len() > MAX_EXPIRIES {
             exn::bail!(UnfoldError::invalid_input(format!(
-                "chain tick must be finite and positive, got {}",
-                self.tick
+                "too many expiries (maximum {MAX_EXPIRIES})"
             )));
         }
-        if self.spot_ref.is_some_and(|s| !s.is_finite() || s <= 0.0) {
-            exn::bail!(UnfoldError::invalid_input(format!(
-                "spot_ref must be finite and positive, got {:?}",
-                self.spot_ref
-            )));
+        if !positive(self.tick) || self.spot_ref.is_some_and(|v| !positive(v)) {
+            exn::bail!(UnfoldError::invalid_input(
+                "tick and any supplied spot_ref must be finite and positive"
+            ));
         }
 
-        let mut exp_time: BTreeMap<&str, f64> = BTreeMap::new();
-        let mut seen_contracts: HashMap<(&str, u64, bool), &str> =
-            HashMap::with_capacity(self.rows.len());
-        for (idx, row) in self.rows.iter().enumerate() {
-            if !row.t.is_finite() || row.t <= 0.0 {
+        let mut labels = HashSet::new();
+        let mut sorted = Vec::with_capacity(self.expiries.len());
+        for (j, expiry) in self.expiries.iter().enumerate() {
+            if !positive(expiry.maturity) || expiry.public_forward.is_some_and(|v| !positive(v)) {
                 exn::bail!(UnfoldError::invalid_input(format!(
-                    "row {idx} (`{}`) has non-positive or non-finite maturity T={}",
-                    row.contract_id, row.t
+                    "expiries[{j}]: maturity and any supplied forward must be finite and positive"
                 )));
             }
-            if !row.k.is_finite() || row.k <= 0.0 {
-                exn::bail!(UnfoldError::invalid_input(format!(
-                    "row {idx} (`{}`) has non-positive or non-finite strike K={}",
-                    row.contract_id, row.k
-                )));
-            }
-            if !row.tick.is_finite() || row.tick <= 0.0 {
-                exn::bail!(UnfoldError::invalid_input(format!(
-                    "row {idx} (`{}`) has non-positive or non-finite tick={}",
-                    row.contract_id, row.tick
-                )));
-            }
-            if row.bid.is_infinite() || row.ask.is_infinite() {
-                exn::bail!(UnfoldError::invalid_input(format!(
-                    "row {idx} (`{}`) has infinite bid/ask",
-                    row.contract_id
-                )));
-            }
-            if row
-                .public_forward
-                .is_some_and(|pf| !pf.is_finite() || pf <= 0.0)
+            if expiry.public_forward.is_some()
+                && !(self.spec.is_futures() || self.spec.is_inverse())
             {
                 exn::bail!(UnfoldError::invalid_input(format!(
-                    "row {idx} (`{}`) has non-positive or non-finite public_forward={:?}",
-                    row.contract_id, row.public_forward
+                    "expiries[{j}]: public_forward requires futures or inverse settlement"
                 )));
             }
-            if let Some(&prev_t) = exp_time.get(row.expiry.as_str()) {
-                if (prev_t - row.t).abs() > 1e-12 {
+            if let Some(label) = &expiry.label {
+                if label.trim().is_empty() || !labels.insert(label) {
                     exn::bail!(UnfoldError::invalid_input(format!(
-                        "expiry `{}` has conflicting maturities ({prev_t} vs {})",
-                        row.expiry, row.t
+                        "expiries[{j}]: empty or repeated expiry label {label:?}"
                     )));
                 }
-            } else {
-                exp_time.insert(row.expiry.as_str(), row.t);
             }
-            let key = (row.expiry.as_str(), row.k.to_bits(), row.is_call);
-            if let Some(&prev_id) = seen_contracts.get(&key) {
-                let side = if row.is_call { "call" } else { "put" };
+            if expiry.quotes.is_empty() {
                 exn::bail!(UnfoldError::invalid_input(format!(
-                    "duplicate {side} contract at expiry `{}` K={}: `{}` collides with `{prev_id}`",
-                    row.expiry, row.k, row.contract_id
+                    "expiries[{j}]: no quotes"
                 )));
             }
-            seen_contracts.insert(key, row.contract_id.as_str());
-        }
-
-        if exp_time.len() > MAX_EXPIRIES {
-            exn::bail!(UnfoldError::invalid_input(format!(
-                "too many expiries ({} > {MAX_EXPIRIES})",
-                exp_time.len()
-            )));
-        }
-
-        let mut by_t: Vec<(&str, f64)> = exp_time.into_iter().collect();
-        by_t.sort_by(|a, b| a.1.total_cmp(&b.1).then_with(|| a.0.cmp(b.0)));
-        for w in by_t.windows(2) {
-            if (w[1].1 - w[0].1).abs() <= 1e-12 {
-                exn::bail!(UnfoldError::invalid_input(format!(
-                    "distinct expiries `{}` and `{}` share identical maturity T={}",
-                    w[0].0, w[1].0, w[0].1
-                )));
-            }
-        }
-
-        Ok(())
-    }
-
-    /// Pair two-sided calls and puts by expiry and strike. Keep original row indices
-    /// through grouping so each leg retains its own early-exercise premium.
-    pub(crate) fn paired_rows(
-        &self,
-        exp_to_idx: &HashMap<&str, usize>,
-    ) -> impl Iterator<Item = (usize, usize, usize)> {
-        let mut pairs = BTreeMap::new();
-        for (i, row) in self.rows.iter().enumerate() {
-            if row.is_two_sided() {
-                let j = exp_to_idx[row.expiry.as_str()];
-                let pair = pairs.entry((j, row.k.to_bits())).or_insert((None, None));
-                if row.is_call {
-                    pair.0 = Some(i);
-                } else {
-                    pair.1 = Some(i);
+            let mut contracts = HashSet::with_capacity(expiry.quotes.len());
+            for (i, q) in expiry.quotes.iter().enumerate() {
+                let invalid = |reason: &str| {
+                    UnfoldError::invalid_input(format!(
+                        "expiries[{j}].quotes[{i}] ({:?}, strike {}): {reason}",
+                        q.side, q.strike
+                    ))
+                };
+                if !positive(q.strike) || q.tick.is_some_and(|v| !positive(v)) {
+                    exn::bail!(invalid("strike and tick must be finite and positive"));
+                }
+                if q.bid.is_none() && q.ask.is_none() {
+                    exn::bail!(invalid("missing both bid and ask"));
+                }
+                if q.bid.is_some_and(|v| !positive(v)) || q.ask.is_some_and(|v| !positive(v)) {
+                    exn::bail!(invalid("supplied bid and ask must be finite and positive"));
+                }
+                if matches!((q.bid, q.ask), (Some(b), Some(a)) if b > a) {
+                    exn::bail!(invalid("bid exceeds ask"));
+                }
+                if !contracts.insert((q.strike.to_bits(), q.side)) {
+                    exn::bail!(invalid("duplicate contract"));
                 }
             }
+            sorted.push((j, expiry));
         }
-        pairs
-            .into_iter()
-            .filter_map(|((j, _), (call, put))| Some((j, call?, put?)))
+        sorted.sort_by(|a, b| a.1.maturity.total_cmp(&b.1.maturity));
+        for pair in sorted.windows(2) {
+            let (i, a) = pair[0];
+            let (j, b) = pair[1];
+            if b.maturity - a.maturity <= 1e-12 {
+                exn::bail!(UnfoldError::invalid_input(format!(
+                    "expiries[{i}] and expiries[{j}] have indistinguishable maturities"
+                )));
+            }
+        }
+        Ok(sorted.into_iter().map(|(_, e)| e).collect())
     }
 
-    /// Return sorted unique `(expiry_label, T)` pairs ordered by ascending maturity `T`.
-    pub fn sorted_expiries(&self) -> Vec<(String, f64)> {
-        let mut seen: BTreeMap<String, f64> = BTreeMap::new();
-        for r in &self.rows {
-            seen.insert(r.expiry.clone(), r.t);
+    pub(crate) fn prepare(&self) -> Result<PreparedChain<'_>> {
+        let expiries = self.validated_expiries()?;
+        let mut rows = Vec::with_capacity(expiries.iter().map(|e| e.quotes.len()).sum());
+        let mut pairs = Vec::new();
+        for (j, e) in expiries.iter().enumerate() {
+            // Positive finite strikes sort in the same order as their unsigned bits.
+            let mut by_strike = BTreeMap::new();
+            for q in &e.quotes {
+                if q.is_two_sided() {
+                    let pair = by_strike.entry(q.strike.to_bits()).or_insert((None, None));
+                    match q.side {
+                        OptionSide::Call => pair.0 = Some(rows.len()),
+                        OptionSide::Put => pair.1 = Some(rows.len()),
+                    }
+                }
+                rows.push(Row {
+                    expiry: j,
+                    k: q.strike,
+                    is_call: q.side == OptionSide::Call,
+                    bid: q.bid,
+                    ask: q.ask,
+                    tick: q.tick.unwrap_or(self.tick),
+                });
+            }
+            pairs.extend(
+                by_strike
+                    .into_values()
+                    .filter_map(|(c, p)| Some((j, c?, p?))),
+            );
         }
-        let mut out: Vec<(String, f64)> = seen.into_iter().collect();
-        out.sort_by(|a, b| a.1.total_cmp(&b.1).then_with(|| a.0.cmp(&b.0)));
-        out
+        Ok(PreparedChain {
+            expiries,
+            rows,
+            pairs,
+            spec: self.spec,
+            tick: self.tick,
+            spot_ref: self.spot_ref,
+        })
+    }
+}
+
+/// Dense numerical inputs shared by all calibration passes. Labels never index rows.
+pub(crate) struct PreparedChain<'a> {
+    pub expiries: Vec<&'a ExpiryQuotes>,
+    pub rows: Vec<Row>,
+    /// (expiry, call row, put row) for each paired two-sided strike.
+    pub pairs: Vec<(usize, usize, usize)>,
+    pub spec: ContractSpec,
+    pub tick: f64,
+    pub spot_ref: Option<f64>,
+}
+
+pub(crate) struct Row {
+    pub expiry: usize,
+    pub k: f64,
+    pub is_call: bool,
+    pub bid: Option<f64>,
+    pub ask: Option<f64>,
+    pub tick: f64,
+}
+
+impl Row {
+    pub fn two_sided(&self) -> Option<(f64, f64)> {
+        Some((self.bid?, self.ask?))
     }
 }

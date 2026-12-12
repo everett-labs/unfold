@@ -21,9 +21,11 @@ use serde::Deserialize;
 use unfold_core::ContractSpec;
 use unfold_core::ErrorKind;
 use unfold_core::ExerciseStyle;
+use unfold_core::ExpiryQuotes;
 use unfold_core::FitConfig;
 use unfold_core::OptionChain;
-use unfold_core::QuoteRow;
+use unfold_core::OptionSide;
+use unfold_core::Quote;
 use unfold_core::QuoteSide;
 use unfold_core::SettlementKind;
 use unfold_core::UnderlyingKind;
@@ -63,11 +65,12 @@ fn test_fixture_quote_sides_survive_import() {
         ("syn_futures_style_margin", 125, 2),
     ] {
         let chain = load_fixture(name);
-        assert_eq!(chain.rows.len(), rows, "{name}");
-        assert!(chain.rows.iter().all(QuoteRow::has_ask), "{name}");
-        let missing = chain.rows.iter().filter(|r| !r.has_bid()).count();
+        let quotes: Vec<_> = chain.expiries.iter().flat_map(|e| &e.quotes).collect();
+        assert_eq!(quotes.len(), rows, "{name}");
+        assert!(quotes.iter().all(|q| q.ask.is_some()), "{name}");
+        let missing = quotes.iter().filter(|r| r.bid.is_none()).count();
         assert_eq!(missing, missing_bids, "{name}");
-        total += chain.rows.len();
+        total += quotes.len();
         ask_only += missing;
     }
     println!("Imported {total} quotes, {ask_only} ask-only");
@@ -77,7 +80,7 @@ fn test_fixture_quote_sides_survive_import() {
 fn test_reversed_expiries_preserve_forwards_and_prices() {
     let mut chain = load_fixture("SYN_AMERICAN_DISCRETE_DIV");
     let base = unfold(&chain, None).unwrap().surface;
-    chain.rows.sort_by(|a, b| b.t.total_cmp(&a.t));
+    chain.expiries.reverse();
     let reversed = unfold(&chain, None).unwrap().surface;
     assert!(reversed.times().windows(2).all(|t| t[0] < t[1]));
     assert_eq!(base.times(), reversed.times());
@@ -93,6 +96,7 @@ fn test_reversed_expiries_preserve_forwards_and_prices() {
             max_diff = max_diff.max(diff);
         }
     }
+    assert_eq!(max_diff, 0.0);
     println!("Reversed expiries, max price change = {max_diff:.3e}");
 }
 
@@ -101,12 +105,14 @@ fn test_mixed_ticks_in_quote_fit() {
     let mut chain = load_fixture("EXT_BIMODAL_EVENT");
     let surface = unfold(&chain, None).unwrap().surface;
     // Both model prices miss the bid by 0.02, or 2 ticks and 0.4 ticks respectively.
-    chain.rows.truncate(2);
-    for (row, tick) in chain.rows.iter_mut().zip([0.01, 0.05]) {
-        assert_eq!(row.expiry, surface.expiries()[0]);
-        row.tick = tick;
-        row.bid = surface.european_price_slice_scalar(0, row.k, row.is_call) + 0.02;
-        row.ask = row.bid + tick;
+    chain.expiries.truncate(1);
+    chain.expiries[0].quotes.truncate(2);
+    for (row, tick) in chain.expiries[0].quotes.iter_mut().zip([0.01, 0.05]) {
+        row.tick = Some(tick);
+        let bid =
+            surface.european_price_slice_scalar(0, row.strike, row.side == OptionSide::Call) + 0.02;
+        row.bid = Some(bid);
+        row.ask = Some(bid + tick);
     }
     let metrics = evaluate_quote_fit(&surface, &chain, 0.0, 75);
     assert_eq!(metrics.n_two_sided, 2);
@@ -206,59 +212,119 @@ fn test_validation_rejects_malformed_inputs_and_configs() {
         ErrorKind::InvalidInput
     );
 
-    // 4. Zero tick must return InvalidInput
-    let mut zero_tick = base.clone();
-    zero_tick.rows[0].tick = 0.0;
+    let mut bad_margin = base.clone();
+    bad_margin.spec.premium_style = unfold_core::PremiumStyle::FuturesStyle;
     assert_eq!(
-        unfold(&zero_tick, None).unwrap_err().kind(),
+        bad_margin.validate().unwrap_err().kind(),
         ErrorKind::InvalidInput
     );
+}
 
-    // 5. Conflicting T for same expiry label must return InvalidInput
-    let mut conflict_t = base.clone();
-    let exp0 = conflict_t.rows[0].expiry.clone();
-    for r in &mut conflict_t.rows {
-        if r.expiry == exp0 {
-            r.t += 0.01;
-            break;
+#[test]
+fn test_reject_invalid_quotes_at_original_input_location() {
+    let mut chain = load_fixture("SYN_AMERICAN_DISCRETE_DIV");
+    chain.expiries.reverse();
+    for (bid, ask) in [
+        (None, None),
+        (Some(f64::NAN), Some(1.0)),
+        (Some(1.0), Some(f64::INFINITY)),
+        (Some(-1.0), None),
+        (Some(0.0), Some(1.0)),
+        (None, Some(0.0)),
+        (Some(1.1), Some(1.0)),
+    ] {
+        let q = &mut chain.expiries[1].quotes[2];
+        q.bid = bid;
+        q.ask = ask;
+        let err = unfold(&chain, None).unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::InvalidInput);
+        assert!(err.message().contains("expiries[1].quotes[2]"));
+    }
+    for bad in [f64::NAN, f64::INFINITY, -1.0, 0.0] {
+        let mut c = load_fixture("EXT_BIMODAL_EVENT");
+        c.expiries[0].quotes[0].tick = Some(bad);
+        assert_eq!(c.validate().unwrap_err().kind(), ErrorKind::InvalidInput);
+        c.expiries[0].quotes[0].tick = None;
+        c.expiries[0].quotes[0].strike = bad;
+        assert_eq!(c.validate().unwrap_err().kind(), ErrorKind::InvalidInput);
+    }
+}
+
+#[test]
+fn test_expiry_and_contract_uniqueness() {
+    let base = load_fixture("SYN_CRYPTO_INVERSE_PURE");
+    let reject =
+        |c: OptionChain| assert_eq!(c.validate().unwrap_err().kind(), ErrorKind::InvalidInput);
+    for t in [
+        0.0,
+        f64::NAN,
+        base.expiries[0].maturity,
+        base.expiries[0].maturity + 5e-13,
+    ] {
+        let mut c = base.clone();
+        c.expiries[1].maturity = t;
+        reject(c);
+    }
+    for label in [Some(" ".into()), base.expiries[0].label.clone()] {
+        let mut c = base.clone();
+        c.expiries[1].label = label;
+        reject(c);
+    }
+    let mut c = base.clone();
+    c.expiries[1].public_forward = Some(f64::NAN);
+    reject(c);
+    let mut c = base.clone();
+    c.expiries[1].quotes.clear();
+    reject(c);
+    let mut c = base;
+    let mut quote = c.expiries[0].quotes[0].clone();
+    quote.label = Some("different label".into());
+    c.expiries[0].quotes.push(quote);
+    reject(c);
+}
+
+#[test]
+fn test_explicit_quote_sides_and_json_round_trip() {
+    let mut q = Quote::call(100.0, 1.0, 1.0);
+    q.tick = Some(0.005);
+    let c = OptionChain::new(
+        ContractSpec::eu_index(),
+        0.01,
+        vec![ExpiryQuotes::new(
+            0.5,
+            vec![
+                q,
+                Quote::put(100.0, 1.0, 1.1),
+                Quote::bid_only(105.0, OptionSide::Put, 5.0),
+                Quote::ask_only(105.0, OptionSide::Call, 0.2),
+            ],
+        )],
+    );
+    c.validate().unwrap();
+    let json = serde_json::to_value(&c).unwrap();
+    let quotes = &json["expiries"][0]["quotes"];
+    assert_eq!(quotes[0]["side"], "call");
+    assert_eq!(quotes[1]["side"], "put");
+    assert!(quotes[2]["ask"].is_null());
+    assert!(quotes[3]["bid"].is_null());
+    let restored: OptionChain = serde_json::from_value(json).unwrap();
+    assert_eq!(restored.expiries, c.expiries);
+}
+
+#[test]
+fn test_unlabelled_expiries_and_inherited_ticks_preserve_fit() {
+    let base = load_fixture("SYN_AMERICAN_DISCRETE_DIV");
+    let mut c = base.clone();
+    for e in &mut c.expiries {
+        e.label = None;
+        for q in &mut e.quotes {
+            q.tick = Some(c.tick);
         }
     }
-    assert_eq!(
-        unfold(&conflict_t, None).unwrap_err().kind(),
-        ErrorKind::InvalidInput
-    );
-
-    // 6. Distinct expiry labels sharing identical T must return InvalidInput
-    let mut dup_t = base.clone();
-    let t0 = dup_t.rows[0].t;
-    dup_t.rows.push(QuoteRow {
-        contract_id: "DUP-T-C".into(),
-        expiry: "DUP-EXPIRY".into(),
-        t: t0,
-        k: 100.0,
-        is_call: true,
-        bid: 1.0,
-        ask: 1.1,
-        tick: 0.01,
-        bid_size: 1.0,
-        ask_size: 1.0,
-        public_forward: None,
-    });
-    assert_eq!(
-        unfold(&dup_t, None).unwrap_err().kind(),
-        ErrorKind::InvalidInput
-    );
-
-    // 7. Duplicate (expiry, K, is_call) rows (e.g. AM/PM or adjusted series collision) must return
-    //    InvalidInput
-    let mut dup_contract = base.clone();
-    let mut cloned = dup_contract.rows[0].clone();
-    cloned.contract_id = format!("{}-COLLISION", cloned.contract_id);
-    dup_contract.rows.push(cloned);
-    assert_eq!(
-        unfold(&dup_contract, None).unwrap_err().kind(),
-        ErrorKind::InvalidInput
-    );
+    assert_same_fit_when_relabelled(&base, &c);
+    let out = unfold(&c, None).unwrap();
+    assert!(out.surface.expiries().iter().all(Option::is_none));
+    assert!(out.audit.unwrap().passed);
 }
 
 #[test]
@@ -279,12 +345,7 @@ fn test_inverse_partial_public_forward_uses_parity_for_missing_expiries() {
     let f_base = base_out.surface.carry().f.clone();
 
     // Supply public_forward ONLY on expiry 0
-    let exp0 = base_out.surface.expiries()[0].clone();
-    for r in &mut chain.rows {
-        if r.expiry == exp0 {
-            r.public_forward = Some(f_base[0]);
-        }
-    }
+    chain.expiries[0].public_forward = Some(f_base[0]);
     let mixed_out = unfold(&chain, None).expect("mixed inverse fit");
     let f_mixed = &mixed_out.surface.carry().f;
 
@@ -353,7 +414,6 @@ fn test_iv_slice_scalar_strict_inversion() {
 #[test]
 fn test_american_deep_itm_put_no_calendar_ratchet() {
     use unfold_core::ContractSpec;
-    use unfold_core::QuoteRow;
     use unfold_core::american::american_eep_single;
 
     let s0 = 100.0_f64;
@@ -368,8 +428,9 @@ fn test_american_deep_itm_put_no_calendar_ratchet() {
         ("2027-09-30", 0.80_f64, 0.16_f64),
         ("2029-01-19", 2.10_f64, 0.18_f64),
     ];
-    let mut rows = Vec::new();
+    let mut groups = Vec::new();
     for (exp, t, atm_vol) in expiries {
+        let mut quotes = Vec::new();
         let f = s0 * ((r - q) * t).exp();
         for ki in 75..=145 {
             if ki % 5 != 0 {
@@ -400,32 +461,19 @@ fn test_american_deep_itm_put_no_calendar_ratchet() {
                 };
                 let bid = (v_am - hs).max(tick);
                 let ask = v_am + hs;
-                rows.push(QuoteRow {
-                    contract_id: format!("SYN_{exp}_{}_{ki}", if is_call { "C" } else { "P" }),
-                    expiry: exp.to_string(),
-                    t,
-                    k,
-                    is_call,
-                    bid,
-                    ask,
-                    bid_size: 10.0,
-                    ask_size: 10.0,
-                    tick,
-                    public_forward: None,
+                quotes.push(if is_call {
+                    Quote::call(k, bid, ask)
+                } else {
+                    Quote::put(k, bid, ask)
                 });
             }
         }
+        let mut expiry = ExpiryQuotes::new(t, quotes);
+        expiry.label = Some(exp.into());
+        groups.push(expiry);
     }
-
-    let chain = OptionChain {
-        underlying: "SYN_AMER_LEAP".to_string(),
-        snapshot_utc: "2026-12-10T16:00:00Z".to_string(),
-        currency: "USD".to_string(),
-        tick,
-        spec: ContractSpec::us_equity(),
-        spot_ref: Some(s0),
-        rows,
-    };
+    let mut chain = OptionChain::new(ContractSpec::us_equity(), tick, groups);
+    chain.spot_ref = Some(s0);
 
     let out = unfold(&chain, None).expect("american LEAP fit");
     let audit = out.audit.as_ref().expect("audit report");
@@ -434,20 +482,20 @@ fn test_american_deep_itm_put_no_calendar_ratchet() {
     // Far-expiry OTM calls at K=120..140 must not be ratcheted above their market asks.
     let surf = &out.surface;
     let j = 1usize;
-    let far_calls: Vec<&QuoteRow> = chain
-        .rows
+    let far_calls: Vec<&Quote> = chain.expiries[j]
+        .quotes
         .iter()
-        .filter(|row| row.expiry == "2029-01-19" && row.is_call && row.k >= 120.0 && row.k <= 140.0)
+        .filter(|row| row.side == OptionSide::Call && row.strike >= 120.0 && row.strike <= 140.0)
         .collect();
-    let contracts: Vec<(f64, bool)> = far_calls.iter().map(|row| (row.k, true)).collect();
+    let contracts: Vec<(f64, bool)> = far_calls.iter().map(|row| (row.strike, true)).collect();
     let model_px = surf.american_price_slice_batch(j, &contracts, 75);
     for (row, px) in far_calls.iter().zip(model_px) {
-        let overshoot = (px - row.ask).max(0.0);
+        let overshoot = (px - row.ask.unwrap()).max(0.0);
         assert!(
             overshoot <= 0.05,
             "K={} call ratcheted above ask: model={px:.3} > ask={:.3} (overshoot={overshoot:.3})",
-            row.k,
-            row.ask
+            row.strike,
+            row.ask.unwrap()
         );
     }
 }
@@ -471,8 +519,9 @@ fn test_american_long_itm_put_immune_to_short_wing_skew() {
         ("2027-06-18", 0.52_f64, 0.25_f64, 0.20_f64),
         ("2029-01-19", 2.10_f64, 0.25_f64, 0.03_f64),
     ];
-    let mut rows = Vec::new();
+    let mut groups = Vec::new();
     for (exp, t, atm_vol, right_skew) in expiries {
+        let mut quotes = Vec::new();
         let f = s0 * ((r - q) * t).exp();
         for ki in 280..=490 {
             if ki % 10 != 0 {
@@ -503,32 +552,19 @@ fn test_american_long_itm_put_immune_to_short_wing_skew() {
                 };
                 let bid = (v_am - hs).max(tick);
                 let ask = v_am + hs;
-                rows.push(QuoteRow {
-                    contract_id: format!("SYN_SKEW_{exp}_{}_{ki}", if is_call { "C" } else { "P" }),
-                    expiry: exp.to_string(),
-                    t,
-                    k,
-                    is_call,
-                    bid,
-                    ask,
-                    bid_size: 10.0,
-                    ask_size: 10.0,
-                    tick,
-                    public_forward: None,
+                quotes.push(if is_call {
+                    Quote::call(k, bid, ask)
+                } else {
+                    Quote::put(k, bid, ask)
                 });
             }
         }
+        let mut expiry = ExpiryQuotes::new(t, quotes);
+        expiry.label = Some(exp.into());
+        groups.push(expiry);
     }
-
-    let chain = OptionChain {
-        underlying: "SYN_AMER_SKEW".to_string(),
-        snapshot_utc: "2026-12-10T16:00:00Z".to_string(),
-        currency: "USD".to_string(),
-        tick,
-        spec: ContractSpec::us_equity(),
-        spot_ref: Some(s0),
-        rows,
-    };
+    let mut chain = OptionChain::new(ContractSpec::us_equity(), tick, groups);
+    chain.spot_ref = Some(s0);
 
     let out = unfold(&chain, None).expect("american skew fit");
     let audit = out.audit.as_ref().expect("audit report");
@@ -536,20 +572,20 @@ fn test_american_long_itm_put_immune_to_short_wing_skew() {
 
     let surf = &out.surface;
     let j = expiries.len() - 1;
-    let deep_puts: Vec<&QuoteRow> = chain
-        .rows
+    let deep_puts: Vec<&Quote> = chain.expiries[j]
+        .quotes
         .iter()
-        .filter(|row| row.expiry == "2029-01-19" && !row.is_call && row.k >= 440.0)
+        .filter(|row| row.side == OptionSide::Put && row.strike >= 440.0)
         .collect();
-    let contracts: Vec<(f64, bool)> = deep_puts.iter().map(|row| (row.k, false)).collect();
+    let contracts: Vec<(f64, bool)> = deep_puts.iter().map(|row| (row.strike, false)).collect();
     let model_px = surf.american_price_slice_batch(j, &contracts, 150);
     for (row, px) in deep_puts.iter().zip(model_px) {
-        let overshoot = (px - row.ask).max(0.0);
+        let overshoot = (px - row.ask.unwrap()).max(0.0);
         assert!(
             overshoot <= 0.15,
             "K={} deep-ITM put inflated above ask: model={px:.3} > ask={:.3} (overshoot={overshoot:.3})",
-            row.k,
-            row.ask
+            row.strike,
+            row.ask.unwrap()
         );
     }
 }
@@ -559,17 +595,18 @@ fn assert_same_fit_when_relabelled(chain: &OptionChain, relabelled: &OptionChain
     let other = unfold(relabelled, None).expect("relabelled fit");
     println!(
         "{} inside bid/ask: {:.6}% -> {:.6}%",
-        chain.underlying, base.diagnostics.inside_pct, other.diagnostics.inside_pct
+        chain.label.as_deref().unwrap_or("chain"),
+        base.diagnostics.inside_pct,
+        other.diagnostics.inside_pct
     );
     assert_eq!(base.surface.carry().f, other.surface.carry().f);
     assert_eq!(base.surface.carry().d, other.surface.carry().d);
     assert_eq!(base.diagnostics.inside_pct, other.diagnostics.inside_pct);
-    for j in 0..base.surface.n_expiries() {
-        let contracts: Vec<_> = chain
-            .rows
+    for (j, expiry) in chain.expiries.iter().enumerate() {
+        let contracts: Vec<_> = expiry
+            .quotes
             .iter()
-            .filter(|r| r.expiry == base.surface.expiries()[j])
-            .map(|r| (r.k, r.is_call))
+            .map(|r| (r.strike, r.side == OptionSide::Call))
             .collect();
         assert_eq!(
             base.surface.american_price_slice_batch(j, &contracts, 75),
@@ -579,20 +616,23 @@ fn assert_same_fit_when_relabelled(chain: &OptionChain, relabelled: &OptionChain
 }
 
 #[test]
-fn test_duplicate_ids_across_expiries_preserve_american_premiums() {
+fn test_duplicate_labels_across_expiries_preserve_american_premiums() {
     let chain = load_fixture("SYN_AMERICAN_DISCRETE_DIV");
     let mut changed = chain.clone();
+    let label = "AMDIV-2028-06-16-150.3-P";
     let short = changed
-        .rows
+        .expiries
         .iter_mut()
-        .find(|r| r.contract_id == "AMDIV-2026-12-24-101.8-P")
+        .flat_map(|e| &mut e.quotes)
+        .find(|q| q.label.as_deref() == Some("AMDIV-2026-12-24-101.8-P"))
         .unwrap();
-    short.contract_id = "AMDIV-2028-06-16-150.3-P".into();
+    short.label = Some(label.into());
     assert_eq!(
         changed
-            .rows
+            .expiries
             .iter()
-            .filter(|r| r.contract_id == "AMDIV-2028-06-16-150.3-P")
+            .flat_map(|e| &e.quotes)
+            .filter(|q| q.label.as_deref() == Some(label))
             .count(),
         2
     );
@@ -600,11 +640,64 @@ fn test_duplicate_ids_across_expiries_preserve_american_premiums() {
 }
 
 #[test]
-fn test_empty_ids_keep_outliers_local_to_the_quote() {
+fn test_missing_labels_keep_outliers_local_to_the_quote() {
     let chain = load_fixture("SYN_DIRTY_PARITY_AND_POISON");
     let mut changed = chain.clone();
-    for row in &mut changed.rows {
-        row.contract_id.clear();
+    for row in changed.expiries.iter_mut().flat_map(|e| &mut e.quotes) {
+        row.label = None;
     }
     assert_same_fit_when_relabelled(&chain, &changed);
+}
+
+#[test]
+fn test_one_sided_quotes_do_not_create_parity_pairs() {
+    let chain = OptionChain::new(
+        ContractSpec::eu_index(),
+        0.01,
+        vec![ExpiryQuotes::new(
+            0.25,
+            vec![
+                Quote::ask_only(100.0, OptionSide::Call, 2.5),
+                Quote::bid_only(100.0, OptionSide::Put, 2.0),
+            ],
+        )],
+    );
+    chain.validate().unwrap();
+    assert_eq!(
+        unfold(&chain, None).unwrap_err().kind(),
+        ErrorKind::InsufficientQuotes
+    );
+}
+
+#[test]
+fn test_invalid_published_forward_and_spec() {
+    let mut chain = load_fixture("EXT_BIMODAL_EVENT");
+    chain.expiries[0].public_forward = Some(100.0);
+    assert_eq!(
+        chain.validate().unwrap_err().kind(),
+        ErrorKind::InvalidInput
+    );
+    chain.spec = ContractSpec::crypto_inverse();
+    chain.spec.underlying = UnderlyingKind::Futures;
+    assert_eq!(
+        chain.validate().unwrap_err().kind(),
+        ErrorKind::InvalidInput
+    );
+}
+
+#[test]
+fn test_minimal_json_without_optional_fields() {
+    let json = r#"{
+        "spec": {"exercise":"european","underlying":"spot","settlement":"linear","quote_side":"both"},
+        "tick":0.01,
+        "expiries":[{"maturity":0.25,"quotes":[{"strike":100,"side":"put","ask":2.0}]}]
+    }"#;
+    let chain: OptionChain = serde_json::from_str(json).unwrap();
+    chain.validate().unwrap();
+    assert_eq!(
+        chain.expiries[0].quotes[0],
+        Quote::ask_only(100.0, OptionSide::Put, 2.0)
+    );
+    let typo = json.replace("ask", "asks");
+    assert!(serde_json::from_str::<OptionChain>(&typo).is_err());
 }

@@ -33,7 +33,7 @@ use crate::carry::CarryCurve;
 use crate::carry::detect_otm_static_outliers;
 use crate::carry::ensure_solver_ok;
 use crate::chain::ContractSpec;
-use crate::chain::OptionChain;
+use crate::chain::PreparedChain;
 use crate::error::Result;
 use crate::error::UnfoldError;
 use crate::pchip::Pchip;
@@ -117,29 +117,20 @@ fn linspace(start: f64, end: f64, n: usize, endpoint: bool) -> Vec<f64> {
 }
 
 /// Build adaptive common normalized strike grid covering active quotes + 0DTE ATM cluster.
-pub fn build_common_x_grid(
-    chain: &OptionChain,
+pub(crate) fn build_common_x_grid(
+    chain: &PreparedChain,
     carry: &CarryCurve,
     prior: &WingPrior,
     n_grid: usize,
 ) -> Vec<f64> {
-    let exp_to_idx: HashMap<&str, usize> = carry
-        .expiries
-        .iter()
-        .enumerate()
-        .map(|(i, e)| (e.as_str(), i))
-        .collect();
-
     let mut ks_all = Vec::with_capacity(chain.rows.len());
     let mut ks_two = Vec::with_capacity(chain.rows.len());
     for row in &chain.rows {
-        if let Some(&j) = exp_to_idx.get(row.expiry.as_str()) {
-            let lk = (row.k / carry.f[j]).ln();
-            if lk.is_finite() {
-                ks_all.push(lk);
-                if row.is_two_sided() {
-                    ks_two.push(lk);
-                }
+        let lk = (row.k / carry.f[row.expiry]).ln();
+        if lk.is_finite() {
+            ks_all.push(lk);
+            if row.two_sided().is_some() {
+                ks_two.push(lk);
             }
         }
     }
@@ -212,7 +203,7 @@ pub fn build_common_x_grid(
 /// Arbitrage-free C2 cubic spline volatility & risk-neutral density surface with exact Robin tails.
 #[derive(Debug, Clone)]
 pub struct SplineSurface {
-    expiries: Vec<String>,
+    expiries: Vec<Option<String>>,
     times: Vec<f64>,
     carry: CarryCurve,
     x_grid: Vec<f64>,
@@ -240,7 +231,7 @@ pub struct SplineSurface {
 impl SplineSurface {
     #[expect(clippy::too_many_arguments)]
     pub(crate) fn new(
-        expiries: Vec<String>,
+        expiries: Vec<Option<String>>,
         times: Vec<f64>,
         carry: CarryCurve,
         x_grid: Vec<f64>,
@@ -448,7 +439,8 @@ impl SplineSurface {
     }
 
     #[inline]
-    pub fn expiries(&self) -> &[String] {
+    /// Display labels in ascending maturity order. An unlabelled expiry has `None`.
+    pub fn expiries(&self) -> &[Option<String>] {
         &self.expiries
     }
 
@@ -918,7 +910,7 @@ pub fn find_subinterval_calendar_violations(
 
 /// Solve the joint multi-maturity Sparse C2 Cubic Spline Convex QP via Clarabel.
 pub(crate) fn solve_spline_qp(
-    chain: &OptionChain,
+    chain: &PreparedChain,
     carry: &CarryCurve,
     prior: &WingPrior,
     cfg: &SplineQPConfig,
@@ -930,12 +922,6 @@ pub(crate) fn solve_spline_qp(
     let is_otm_only = spec.is_otm_only();
 
     let n = carry.expiries.len();
-    let exp_to_idx: HashMap<&str, usize> = carry
-        .expiries
-        .iter()
-        .enumerate()
-        .map(|(i, e)| (e.as_str(), i))
-        .collect();
 
     let (otm_outliers, max_mono_viol_ticks, otm_outlier_frac) = if cfg.auto_conflict_robust {
         detect_otm_static_outliers(chain, carry)
@@ -1026,20 +1012,21 @@ pub(crate) fn solve_spline_qp(
     // Per-(expiry, K) raw C/P parity residual for conflict-aware noise inflation
     let mut parity_conflict_norm: HashMap<(usize, u64), f64> = HashMap::new();
     if !is_otm_only {
-        for (j, call, put) in chain.paired_rows(&exp_to_idx) {
-            let (cr, pr) = (&chain.rows[call], &chain.rows[put]);
+        for &(j, call, put) in &chain.pairs {
+            let (cbid, cask) = chain.rows[call].two_sided().unwrap();
+            let (pbid, pask) = chain.rows[put].two_sided().unwrap();
             let ec = premiums.map_or(0.0, |v| v[call]);
             let ep = premiums.map_or(0.0, |v| v[put]);
-            let cb = (cr.bid - ec).max(0.0);
-            let ca = (cr.ask - ec).max(0.0);
-            let pb = (pr.bid - ep).max(0.0);
-            let pa = (pr.ask - ep).max(0.0);
-            let par_val = carry.a[j] - carry.d[j] * cr.k;
+            let cb = (cbid - ec).max(0.0);
+            let ca = (cask - ec).max(0.0);
+            let pb = (pbid - ep).max(0.0);
+            let pa = (pask - ep).max(0.0);
+            let par_val = carry.a[j] - carry.d[j] * chain.rows[call].k;
             let lo_par = cb - pa;
             let hi_par = ca - pb;
             let err = (lo_par - par_val).max(par_val - hi_par).max(0.0);
             if err > 0.0 {
-                parity_conflict_norm.insert((j, cr.k.to_bits()), err / carry.a[j]);
+                parity_conflict_norm.insert((j, chain.rows[call].k.to_bits()), err / carry.a[j]);
             }
         }
     }
@@ -1063,12 +1050,7 @@ pub(crate) fn solve_spline_qp(
 
     let mut q_items: Vec<QItem> = Vec::with_capacity(chain.rows.len());
     for (i, row) in chain.rows.iter().enumerate() {
-        if !(row.has_bid() || row.has_ask()) {
-            continue;
-        }
-        let Some(&j) = exp_to_idx.get(row.expiry.as_str()) else {
-            continue;
-        };
+        let j = row.expiry;
         let fj = carry.f[j];
         let aj = if is_inverse { 1.0 } else { carry.a[j] };
         let x = row.k / fj;
@@ -1095,16 +1077,8 @@ pub(crate) fn solve_spline_qp(
         }
 
         let eep = premiums.map_or(0.0, |v| v[i]);
-        let bid_e = if row.has_bid() {
-            (row.bid - eep).max(0.0)
-        } else {
-            0.0
-        };
-        let ask_e = if row.has_ask() {
-            (row.ask - eep).max(bid_e)
-        } else {
-            0.0
-        };
+        let bid_e = row.bid.map_or(0.0, |v| (v - eep).max(0.0));
+        let ask_e = row.ask.map_or(0.0, |v| (v - eep).max(bid_e));
 
         let seg = x_grid
             .partition_point(|&v| v <= x)
@@ -1123,7 +1097,7 @@ pub(crate) fn solve_spline_qp(
         };
 
         let tick_norm = row.tick / aj;
-        let (q_scale, mut wt) = if row.is_two_sided() {
+        let (q_scale, wt) = if let Some((bid, ask)) = row.two_sided() {
             let base_scale = (0.5 * (a_call - b_call).max(tick_norm)).max(tick_norm);
             let par_err = parity_conflict_norm
                 .get(&(j, row.k.to_bits()))
@@ -1143,27 +1117,23 @@ pub(crate) fn solve_spline_qp(
             };
             // Only downweight genuinely wide/noisy low-priced quotes; keep tight 1-2 tick
             // liquid spreads (e.g. 0DTE 1-tick/2-tick spreads) at full weight.
-            let spread_ticks = (row.ask - row.bid) / row.tick.max(1e-12);
-            if !is_inverse && !is_itm && row.bid <= row.tick + 1e-12 && row.ask >= 5.0 * row.tick {
+            let spread_ticks = (ask - bid) / row.tick.max(1e-12);
+            if !is_inverse && !is_itm && bid <= row.tick + 1e-12 && ask >= 5.0 * row.tick {
                 w *= 0.20;
-            } else if !is_inverse
-                && row.ask > 2.5 * row.bid + 10.0 * row.tick
-                && spread_ticks > 20.0
-            {
+            } else if !is_inverse && ask > 2.5 * bid + 10.0 * row.tick && spread_ticks > 20.0 {
                 w *= 0.35;
             }
             (sc, w)
         } else {
             (tick_norm.max(1e-5), 0.45)
         };
-        let _ = &mut wt;
 
         let is_otm_row = (row.is_call && x >= 1.0 - 1e-12) || (!row.is_call && x < 1.0 - 1e-12);
-        let mid_ok = row.is_two_sided()
-            && is_otm_row
-            && ((row.bid >= row.tick - 1e-12 && (row.ask - row.bid) <= 2.5 * row.tick)
-                || (row.bid >= 2.0 * row.tick - 1e-12
-                    && row.ask <= 4.0 * row.bid + 4.0 * row.tick));
+        let mid_ok = is_otm_row
+            && row.two_sided().is_some_and(|(bid, ask)| {
+                (bid >= row.tick - 1e-12 && (ask - bid) <= 2.5 * row.tick)
+                    || (bid >= 2.0 * row.tick - 1e-12 && ask <= 4.0 * bid + 4.0 * row.tick)
+            });
 
         q_items.push(QItem {
             j,
@@ -1172,9 +1142,9 @@ pub(crate) fn solve_spline_qp(
             w1: t,
             w2: hh6 * (omt * omt * omt - omt),
             w3: hh6 * (t * t * t - t),
-            has_bid: row.has_bid(),
+            has_bid: row.bid.is_some(),
             b_call,
-            has_ask: row.has_ask(),
+            has_ask: row.ask.is_some(),
             a_call,
             scale: q_scale,
             wt,
@@ -1517,11 +1487,10 @@ pub(crate) fn solve_spline_qp(
         let mut by_exp_kt: BTreeMap<(usize, u64, bool), usize> = BTreeMap::new();
         let mut keys_by_exp: Vec<BTreeSet<(u64, bool)>> = vec![BTreeSet::new(); n];
         for (i, row) in chain.rows.iter().enumerate() {
-            if let Some(&j) = exp_to_idx.get(row.expiry.as_str()) {
-                let kb = row.k.to_bits();
-                by_exp_kt.insert((j, kb, row.is_call), i);
-                keys_by_exp[j].insert((kb, row.is_call));
-            }
+            let j = row.expiry;
+            let kb = row.k.to_bits();
+            by_exp_kt.insert((j, kb, row.is_call), i);
+            keys_by_exp[j].insert((kb, row.is_call));
         }
         for j in 0..(n - 1) {
             let aj = carry.a[j];

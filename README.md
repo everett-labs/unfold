@@ -22,7 +22,7 @@ A single fit recovers implied volatility, interest rates, and discrete cash divi
 
 ## Quick start
 
-The stateless `unfold` call takes an `OptionChain`. This example reads one as JSON from standard input.
+Group quotes by expiry. Each `ExpiryQuotes` holds a maturity in years and the contracts that expire together. This example reads an `OptionChain` from standard input. For a complete input, extract the `input` field from [a sample chain](fixtures/ext_bimodal_event.json) with `jq '.input' fixtures/ext_bimodal_event.json`.
 
 ```rust
 use unfold_core::{OptionChain, unfold};
@@ -46,6 +46,26 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     Ok(())
 }
 ```
+
+## Building a chain
+
+Each strike can have one call and one put per expiry. Use `Quote::bid_only` or `Quote::ask_only` for a missing side. The following excerpt illustrates one expiry. Fitting requires enough paired quotes to infer carry and volatility.
+
+```rust
+use unfold_core::{ContractSpec, ExpiryQuotes, OptionChain, OptionSide, Quote};
+
+let expiry = ExpiryQuotes::new(0.25, vec![
+    Quote::call(100.0, 4.10, 4.20),
+    Quote::put(100.0, 3.70, 3.80),
+    Quote::ask_only(120.0, OptionSide::Call, 0.05),
+]);
+let chain = OptionChain::new(ContractSpec::eu_index(), 0.01, vec![expiry]);
+chain.validate()?;
+```
+
+In JSON, use `"side": "call"` or `"side": "put"` and omit the missing price or set it to `null`. Supplied prices must be positive and finite. Locked quotes are valid. A quote inherits the chain tick unless it supplies its own.
+
+Expiries can arrive in any order. Outputs follow increasing maturity. Expiry labels are optional and must be unique when present. Quote labels can repeat. For futures and inverse contracts, set an optional `public_forward` once per expiry.
 
 ## Supported contracts
 

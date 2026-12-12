@@ -14,7 +14,6 @@
 
 //! Unified end-to-end `UnfoldEngine` supporting orthogonal `ContractSpec` dimensions.
 
-use std::collections::HashMap;
 use std::time::Instant;
 
 use exn::bail;
@@ -28,7 +27,7 @@ use crate::audit::audit_surface;
 use crate::carry::CarryCurve;
 use crate::carry::estimate_carry;
 use crate::chain::OptionChain;
-use crate::chain::QuoteRow;
+use crate::chain::OptionSide;
 use crate::error::Result;
 use crate::error::ResultContextExt;
 use crate::error::UnfoldError;
@@ -176,29 +175,22 @@ pub fn evaluate_quote_fit(
     tol_ticks: f64,
     eep_tree_steps: usize,
 ) -> QuoteFitMetrics {
-    let exp_to_idx: HashMap<&str, usize> = surface
-        .expiries()
-        .iter()
-        .enumerate()
-        .map(|(i, e)| (e.as_str(), i))
-        .collect();
-
-    let mut by_exp: Vec<Vec<&QuoteRow>> = vec![Vec::new(); surface.n_expiries()];
-    for r in &chain.rows {
-        if let Some(&j) = exp_to_idx.get(r.expiry.as_str()) {
-            by_exp[j].push(r);
-        }
-    }
-
     let is_otm_only = chain.spec.is_otm_only();
     let mut vt2: Vec<f64> = Vec::new();
     let mut vp2: Vec<f64> = Vec::new();
 
-    for (j, rows) in by_exp.iter().enumerate() {
-        if rows.is_empty() {
+    for expiry in &chain.expiries {
+        let Ok(j) = surface
+            .times()
+            .binary_search_by(|t| t.total_cmp(&expiry.maturity))
+        else {
             continue;
-        }
-        let contracts: Vec<(f64, bool)> = rows.iter().map(|r| (r.k, r.is_call)).collect();
+        };
+        let rows = &expiry.quotes;
+        let contracts: Vec<_> = rows
+            .iter()
+            .map(|r| (r.strike, r.side == OptionSide::Call))
+            .collect();
         let model_px = if surface.spec().is_american() {
             surface.american_price_slice_batch(j, &contracts, eep_tree_steps)
         } else {
@@ -211,21 +203,19 @@ pub fn evaluate_quote_fit(
         let fj = surface.carry().f[j];
         for (r, px) in rows.iter().zip(model_px) {
             if is_otm_only {
-                let x = r.k / fj;
-                if r.is_call && x < 1.0 - 1e-12 {
+                let x = r.strike / fj;
+                if r.side == OptionSide::Call && x < 1.0 - 1e-12 {
                     continue;
                 }
-                if !r.is_call && x >= 1.0 - 1e-12 {
+                if r.side == OptionSide::Put && x >= 1.0 - 1e-12 {
                     continue;
                 }
             }
-            if !r.is_two_sided() {
+            let (Some(bid), Some(ask)) = (r.bid, r.ask) else {
                 continue;
-            }
-            let err_lo = (r.bid - px).max(0.0);
-            let err_hi = (px - r.ask).max(0.0);
-            let err = err_lo.max(err_hi);
-            vt2.push(err / r.tick);
+            };
+            let err = (bid - px).max(px - ask).max(0.0);
+            vt2.push(err / r.tick.unwrap_or(chain.tick));
             vp2.push(err);
         }
     }
@@ -283,7 +273,9 @@ impl UnfoldEngine {
         chain: &OptionChain,
         prev_surface: Option<&SplineSurface>,
     ) -> Result<UnfoldOutput> {
-        chain.validate()?;
+        let input = chain;
+        let chain = &input.prepare()?;
+        let name = input.label.as_deref().unwrap_or("option chain");
         self.config.validate()?;
 
         let t_start = Instant::now();
@@ -295,7 +287,7 @@ impl UnfoldEngine {
         let mut qp_ms = 0.0;
         let mut eep_ms = 0.0;
 
-        // All fitting stages index premiums by the original input row, before filtering.
+        // All fitting stages index premiums by the same maturity-sorted row, before filtering.
         let mut premiums: Option<Vec<f64>> = None;
 
         let is_amer_style = spec.is_american();
@@ -306,30 +298,21 @@ impl UnfoldEngine {
         };
 
         let compute_eep_for_carry = |carry_cur: &CarryCurve, ref_surf: &SplineSurface| {
-            let exp_to_idx: HashMap<&str, usize> = carry_cur
-                .expiries
-                .iter()
-                .enumerate()
-                .map(|(i, e)| (e.as_str(), i))
-                .collect();
-            let mut by_exp = vec![Vec::new(); carry_cur.expiries.len()];
-            for (i, row) in chain.rows.iter().enumerate() {
-                by_exp[exp_to_idx[row.expiry.as_str()]].push(i);
-            }
             let mut result = vec![0.0; chain.rows.len()];
 
             let (tk, dk, atk) = carry_cur.term_schedule();
             let cs_opt = (!spec.is_futures()).then(|| CarryScheduleRef::new(&tk, &dk, &atk));
 
-            for (j, rows) in by_exp.iter().enumerate() {
-                if rows.is_empty() {
-                    continue;
-                }
+            let mut start = 0;
+            for (j, expiry) in chain.expiries.iter().enumerate() {
+                let end = start + expiry.quotes.len();
+                let rows = start..end;
+                start = end;
                 let t_j = carry_cur.times[j];
                 if spec.is_futures() {
                     let f_j = carry_cur.f[j];
                     let r_j = carry_cur.r[j];
-                    for &i in rows {
+                    for i in rows {
                         let r = &chain.rows[i];
                         let sig = ref_surf.iv_for_eep_scalar(j, r.k);
                         let (_, _, eep) = american_eep_single(
@@ -363,7 +346,7 @@ impl UnfoldEngine {
                     };
                     let cs = cs_opt.as_ref().unwrap();
                     let var_sched = (j > 0).then(|| ref_surf.atm_var_schedule(j));
-                    for &i in rows {
+                    for i in rows {
                         let r = &chain.rows[i];
                         let sig = ref_surf.iv_for_eep_scalar(j, r.k);
                         let (_, _, eep) = american_eep_single(
@@ -403,12 +386,7 @@ impl UnfoldEngine {
                 cfg.max_rate,
                 true,
             )
-            .with_context(|| {
-                format!(
-                    "carry estimation failed for `{}` (pass {it})",
-                    chain.underlying
-                )
-            })?;
+            .with_context(|| format!("carry estimation failed for `{}` (pass {it})", name))?;
             carry_ms += t0.elapsed().as_secs_f64() * 1000.0;
 
             let max_delta = if let (Some(old), Some(ps)) = (&mut premiums, &surface_opt) {
@@ -429,10 +407,7 @@ impl UnfoldEngine {
             let t0 = Instant::now();
             let prior = fit_wing_prior(chain, &carry, premiums.as_deref(), &cfg.prior)
                 .with_context(|| {
-                    format!(
-                        "wing prior calibration failed for `{}` (pass {it})",
-                        chain.underlying
-                    )
+                    format!("wing prior calibration failed for `{}` (pass {it})", name)
                 })?;
             prior_ms += t0.elapsed().as_secs_f64() * 1000.0;
 
@@ -452,12 +427,7 @@ impl UnfoldEngine {
                 premiums.as_deref(),
                 prev_surface,
             )
-            .with_context(|| {
-                format!(
-                    "spline QP solve failed for `{}` (pass {it})",
-                    chain.underlying
-                )
-            })?;
+            .with_context(|| format!("spline QP solve failed for `{}` (pass {it})", name))?;
             qp_ms += t0.elapsed().as_secs_f64() * 1000.0;
             status_str = st;
             surface_opt = Some(surf);
@@ -475,13 +445,13 @@ impl UnfoldEngine {
 
         let t0 = Instant::now();
         let audit = if cfg.run_audit {
-            Some(audit_surface(&surface, Some(chain), 1e-6, 1e-3))
+            Some(audit_surface(&surface, Some(input), 1e-6, 1e-3))
         } else {
             None
         };
         let audit_ms = t0.elapsed().as_secs_f64() * 1000.0;
 
-        let qfit = evaluate_quote_fit(&surface, chain, 1e-4, cfg.eep_tree_steps);
+        let qfit = evaluate_quote_fit(&surface, input, 1e-4, cfg.eep_tree_steps);
         let total_ms = t_start.elapsed().as_secs_f64() * 1000.0;
 
         let diagnostics = SurfaceDiagnostics {

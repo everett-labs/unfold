@@ -16,7 +16,6 @@
 //! filter.
 
 use std::collections::BTreeMap;
-use std::collections::HashMap;
 use std::collections::HashSet;
 
 use clarabel::algebra::CscMatrix;
@@ -31,8 +30,7 @@ use serde::Deserialize;
 use serde::Serialize;
 
 use crate::black::interp_clamped;
-use crate::chain::OptionChain;
-use crate::chain::QuoteRow;
+use crate::chain::PreparedChain;
 use crate::error::Result;
 use crate::error::UnfoldError;
 use crate::sparse::CooBuilder;
@@ -56,7 +54,7 @@ pub(crate) fn ensure_solver_ok(
 /// dividends.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct CarryCurve {
-    pub expiries: Vec<String>,
+    pub expiries: Vec<Option<String>>,
     pub times: Vec<f64>,
     pub d: Vec<f64>,
     pub a: Vec<f64>,
@@ -215,30 +213,19 @@ fn minimax_parity_conflict(
 }
 
 fn solve_inverse_carry(
-    chain: &OptionChain,
-    expiries: Vec<String>,
+    chain: &PreparedChain,
+    expiries: Vec<Option<String>>,
     times: Vec<f64>,
 ) -> Result<CarryCurve> {
     let n = expiries.len();
-    let exp_to_idx: HashMap<&str, usize> = expiries
-        .iter()
-        .enumerate()
-        .map(|(i, e)| (e.as_str(), i))
-        .collect();
 
     let mut f_vec = vec![f64::NAN; n];
     let mut conflicts = vec![0.0; n];
 
     let mut pub_count = 0usize;
-    for (j, exp) in expiries.iter().enumerate() {
-        let mut fwds: Vec<f64> = chain
-            .rows
-            .iter()
-            .filter(|r| r.expiry == *exp)
-            .filter_map(|r| r.public_forward.filter(|&v| v.is_finite() && v > 0.0))
-            .collect();
-        if !fwds.is_empty() {
-            f_vec[j] = median_sorted(&mut fwds);
+    for (j, e) in chain.expiries.iter().enumerate() {
+        if let Some(f) = e.public_forward {
+            f_vec[j] = f;
             pub_count += 1;
         }
     }
@@ -246,38 +233,18 @@ fn solve_inverse_carry(
     let mut parity_count = 0usize;
     if pub_count < n {
         // Estimate missing expiries per-expiry from two-sided C/P pairs
-        type QuotePairMap<'a> =
-            BTreeMap<(usize, u64), (Option<&'a QuoteRow>, Option<&'a QuoteRow>)>;
-        let mut grouped: QuotePairMap<'_> = BTreeMap::new();
-        for row in &chain.rows {
-            if !row.is_two_sided() {
-                continue;
-            }
-            let j = exp_to_idx[row.expiry.as_str()];
-            if f_vec[j].is_finite() {
-                continue;
-            }
-            let entry = grouped.entry((j, row.k.to_bits())).or_insert((None, None));
-            if row.is_call {
-                entry.0 = Some(row);
-            } else {
-                entry.1 = Some(row);
-            }
-        }
-
         // (K, th_lo, th_hi, th_mid, w)
         type InverseBound = (f64, f64, f64, f64, f64);
         let mut by_exp_bounds: Vec<Vec<InverseBound>> = vec![Vec::new(); n];
-        for ((j, _), (c_opt, p_opt)) in grouped {
-            let (Some(cr), Some(pr)) = (c_opt, p_opt) else {
-                continue;
-            };
-            let k = cr.k;
-            if k <= 0.0 {
+        for &(j, call, put) in &chain.pairs {
+            if f_vec[j].is_finite() {
                 continue;
             }
-            let lo = cr.bid - pr.ask;
-            let hi = cr.ask - pr.bid;
+            let (cbid, cask) = chain.rows[call].two_sided().unwrap();
+            let (pbid, pask) = chain.rows[put].two_sided().unwrap();
+            let k = chain.rows[call].k;
+            let lo = cbid - pask;
+            let hi = cask - pbid;
             let th_lo = ((1.0 - hi) / k).max(1e-12);
             let th_hi = (1.0 - lo) / k;
             if th_hi <= 0.0 {
@@ -285,7 +252,7 @@ fn solve_inverse_carry(
             }
             let th_mid = 0.5 * (th_lo + th_hi);
             let spread = (hi - lo).max(2.0 * chain.tick);
-            let mid_diff = (0.5 * (cr.bid + cr.ask) - 0.5 * (pr.bid + pr.ask)).abs();
+            let mid_diff = (0.5 * (cbid + cask) - 0.5 * (pbid + pask)).abs();
             let atm_w = (-4.0 * mid_diff * mid_diff).exp();
             let w = atm_w / spread;
             by_exp_bounds[j].push((k, th_lo, th_hi, th_mid, w));
@@ -422,25 +389,15 @@ fn solve_inverse_carry(
 /// Estimate per-expiry D(T), A(T), F(T), and sparse discrete ex-dividends purely from bid/ask
 /// quotes.
 pub(crate) fn estimate_carry(
-    chain: &OptionChain,
+    chain: &PreparedChain,
     premiums: Option<&[f64]>,
     allow_negative_rates: bool,
     max_rate: f64,
     atm_focus: bool,
 ) -> Result<CarryCurve> {
-    let sorted_exp = chain.sorted_expiries();
-    if sorted_exp.is_empty() {
-        bail!(UnfoldError::insufficient_quotes("empty option chain"));
-    }
-    let expiries: Vec<String> = sorted_exp.iter().map(|(e, _)| e.clone()).collect();
-    let times: Vec<f64> = sorted_exp.iter().map(|(_, t)| *t).collect();
+    let expiries: Vec<_> = chain.expiries.iter().map(|e| e.label.clone()).collect();
+    let times: Vec<_> = chain.expiries.iter().map(|e| e.maturity).collect();
     let n = expiries.len();
-    let exp_to_idx: HashMap<&str, usize> = expiries
-        .iter()
-        .enumerate()
-        .map(|(i, e)| (e.as_str(), i))
-        .collect();
-
     let spec = chain.spec;
     if spec.is_inverse() {
         return solve_inverse_carry(chain, expiries, times);
@@ -452,21 +409,15 @@ pub(crate) fn estimate_carry(
 
     let mut pub_f = vec![f64::NAN; n];
     if is_futures {
-        for (j, exp) in expiries.iter().enumerate() {
-            let mut fwds: Vec<f64> = chain
-                .rows
-                .iter()
-                .filter(|r| r.expiry == *exp)
-                .filter_map(|r| r.public_forward.filter(|&v| v.is_finite() && v > 0.0))
-                .collect();
-            if !fwds.is_empty() {
-                pub_f[j] = median_sorted(&mut fwds);
+        for (j, e) in chain.expiries.iter().enumerate() {
+            if let Some(f) = e.public_forward {
+                pub_f[j] = f;
             }
         }
     }
 
     let mut raw_by_exp = vec![Vec::new(); n];
-    for (j, call, put) in chain.paired_rows(&exp_to_idx) {
+    for &(j, call, put) in &chain.pairs {
         raw_by_exp[j].push((chain.rows[call].k, call, put));
     }
 
@@ -476,8 +427,9 @@ pub(crate) fn estimate_carry(
             let mut best_diff = f64::INFINITY;
             let mut best_f = f64::NAN;
             for &(k, call, put) in &raw_by_exp[j] {
-                let (cr, pr) = (&chain.rows[call], &chain.rows[put]);
-                let md = 0.5 * (cr.bid + cr.ask) - 0.5 * (pr.bid + pr.ask);
+                let (cbid, cask) = chain.rows[call].two_sided().unwrap();
+                let (pbid, pask) = chain.rows[put].two_sided().unwrap();
+                let md = 0.5 * (cbid + cask) - 0.5 * (pbid + pask);
                 if md.abs() < best_diff {
                     best_diff = md.abs();
                     best_f = k + md;
@@ -526,12 +478,13 @@ pub(crate) fn estimate_carry(
                 let d_approx = (-0.02 * times[j]).exp();
                 let mut viols = Vec::new();
                 for &(k, call, put) in &raw_by_exp[j] {
-                    let (cr, pr) = (&chain.rows[call], &chain.rows[put]);
+                    let (cbid, cask) = chain.rows[call].two_sided().unwrap();
+                    let (pbid, pask) = chain.rows[put].two_sided().unwrap();
                     if (k.max(1e-8) / rough_f[j].max(1e-8)).ln().abs() > 0.12 {
                         continue;
                     }
-                    let lo = cr.bid - pr.ask;
-                    let hi = cr.ask - pr.bid;
+                    let lo = cbid - pask;
+                    let hi = cask - pbid;
                     let par_pf = d_approx * (pf - k);
                     let v_out = (lo - par_pf).max(par_pf - hi).max(0.0);
                     viols.push(v_out / pf.max(1e-8));
@@ -567,23 +520,22 @@ pub(crate) fn estimate_carry(
         };
 
         for &(k, call, put) in &raw_by_exp[j] {
-            let (c_row, p_row) = (&chain.rows[call], &chain.rows[put]);
-            let cm = 0.5 * (c_row.bid + c_row.ask);
-            let pm = 0.5 * (p_row.bid + p_row.ask);
+            let (cbid, cask) = chain.rows[call].two_sided().unwrap();
+            let (pbid, pask) = chain.rows[put].two_sided().unwrap();
+            let cm = 0.5 * (cbid + cask);
+            let pm = 0.5 * (pbid + pask);
 
             if is_futures && pub_f[j].is_finite() {
                 if (k.max(1e-8) / fj_ref).ln().abs() > 0.08 {
                     continue;
                 }
-                if c_row.ask < (fj_ref - k).max(0.0) - 2.0 * chain.tick {
+                if cask < (fj_ref - k).max(0.0) - 2.0 * chain.tick {
                     continue;
                 }
-                if p_row.ask < (k - fj_ref).max(0.0) - 2.0 * chain.tick {
+                if pask < (k - fj_ref).max(0.0) - 2.0 * chain.tick {
                     continue;
                 }
-                if (c_row.ask - c_row.bid) > 0.04 * fj_ref
-                    || (p_row.ask - p_row.bid) > 0.04 * fj_ref
-                {
+                if (cask - cbid) > 0.04 * fj_ref || (pask - pbid) > 0.04 * fj_ref {
                     continue;
                 }
             }
@@ -606,9 +558,7 @@ pub(crate) fn estimate_carry(
                         continue;
                     }
                 }
-                if (c_row.ask - c_row.bid) > 0.12 * s_ref_global
-                    || (p_row.ask - p_row.bid) > 0.12 * s_ref_global
-                {
+                if (cask - cbid) > 0.12 * s_ref_global || (pask - pbid) > 0.12 * s_ref_global {
                     continue;
                 }
             }
@@ -623,10 +573,10 @@ pub(crate) fn estimate_carry(
                 }
             }
 
-            let cb = (c_row.bid - ec).max(0.0);
-            let ca = (c_row.ask - ec).max(cb);
-            let pb = (p_row.bid - ep).max(0.0);
-            let pa = (p_row.ask - ep).max(pb);
+            let cb = (cbid - ec).max(0.0);
+            let ca = (cask - ec).max(cb);
+            let pb = (pbid - ep).max(0.0);
+            let pa = (pask - ep).max(pb);
             let lo = cb - pa;
             let hi = ca - pb;
             let spread = (hi - lo).max(2.0 * chain.tick);
@@ -639,13 +589,14 @@ pub(crate) fn estimate_carry(
             let mut ranked = raw_by_exp[j].clone();
             ranked.sort_by(|a, b| (a.0 - fj_ref).abs().total_cmp(&(b.0 - fj_ref).abs()));
             for &(k, call, put) in ranked.iter().take(5) {
-                let (c_row, p_row) = (&chain.rows[call], &chain.rows[put]);
+                let (cbid, cask) = chain.rows[call].two_sided().unwrap();
+                let (pbid, pask) = chain.rows[put].two_sided().unwrap();
                 let ec = premiums.map_or(0.0, |v| v[call]);
                 let ep = premiums.map_or(0.0, |v| v[put]);
-                let cb = (c_row.bid - ec).max(0.0);
-                let ca = (c_row.ask - ec).max(cb);
-                let pb = (p_row.bid - ep).max(0.0);
-                let pa = (p_row.ask - ep).max(pb);
+                let cb = (cbid - ec).max(0.0);
+                let ca = (cask - ec).max(cb);
+                let pb = (pbid - ep).max(0.0);
+                let pa = (pask - ep).max(pb);
                 let lo = cb - pa;
                 let hi = ca - pb;
                 let spread = (hi - lo).max(2.0 * chain.tick);
@@ -1042,15 +993,9 @@ pub(crate) fn estimate_carry(
 ///
 /// Returns `(outlier_ids, max_mono_ticks, outlier_frac)`.
 pub(crate) fn detect_otm_static_outliers(
-    chain: &OptionChain,
+    chain: &PreparedChain,
     carry: &CarryCurve,
 ) -> (HashSet<usize>, f64, f64) {
-    let exp_to_idx: HashMap<&str, usize> = carry
-        .expiries
-        .iter()
-        .enumerate()
-        .map(|(i, e)| (e.as_str(), i))
-        .collect();
     let is_inv = chain.spec.is_inverse();
 
     let mut by_exp_side: BTreeMap<(usize, bool), Vec<usize>> = BTreeMap::new();
@@ -1060,12 +1005,10 @@ pub(crate) fn detect_otm_static_outliers(
     let mut n_otm_2s = 0usize;
 
     for (i, row) in chain.rows.iter().enumerate() {
-        if !row.is_two_sided() {
-            continue;
-        }
-        let Some(&j) = exp_to_idx.get(row.expiry.as_str()) else {
+        let Some((bid, ask)) = row.two_sided() else {
             continue;
         };
+        let j = row.expiry;
         let x = row.k / carry.f[j];
         let is_otm = (row.is_call && x >= 1.0 - 1e-12) || (!row.is_call && x < 1.0 - 1e-12);
         if !is_otm {
@@ -1074,9 +1017,9 @@ pub(crate) fn detect_otm_static_outliers(
         by_exp_side.entry((j, row.is_call)).or_default().push(i);
         let aj = if is_inv { 1.0 } else { carry.a[j] };
         let (cb, ca) = if row.is_call {
-            (row.bid / aj, row.ask / aj)
+            (bid / aj, ask / aj)
         } else {
-            (row.bid / aj + (1.0 - x), row.ask / aj + (1.0 - x))
+            (bid / aj + (1.0 - x), ask / aj + (1.0 - x))
         };
         by_exp_unified
             .entry(j)
@@ -1096,12 +1039,13 @@ pub(crate) fn detect_otm_static_outliers(
         let mut min_ask = f64::INFINITY;
         for i in rlist {
             let r = &chain.rows[i];
-            let vt = (r.bid - min_ask) / r.tick.max(1e-12);
+            let (bid, ask) = r.two_sided().unwrap();
+            let vt = (bid - min_ask) / r.tick.max(1e-12);
             max_mono_ticks = max_mono_ticks.max(vt);
             if vt > 1.0 {
                 outlier_ids.insert(i);
             }
-            min_ask = min_ask.min(r.ask);
+            min_ask = min_ask.min(ask);
         }
     }
 

@@ -27,8 +27,10 @@ use std::path::PathBuf;
 
 use serde::Deserialize;
 use unfold_core::ContractSpec;
+use unfold_core::ExpiryQuotes;
 use unfold_core::OptionChain;
-use unfold_core::QuoteRow;
+use unfold_core::OptionSide;
+use unfold_core::Quote;
 use unfold_core::black::normalized_call_from_w;
 use unfold_core::unfold;
 
@@ -113,42 +115,23 @@ fn test_conflict_ramp_smoothness() {
             let ca = c + hs + half_shift;
             let pb = (p - hs - half_shift).max(0.0);
             let pa = (p + hs - half_shift).max(tick);
-            rows.push(QuoteRow {
-                contract_id: format!("R-{k}-C"),
-                expiry: "2027-01-09".into(),
-                t,
-                k,
-                is_call: true,
-                bid: cb,
-                ask: ca,
-                tick,
-                bid_size: 0.0,
-                ask_size: 0.0,
-                public_forward: None,
+            rows.push(if cb > 0.0 {
+                Quote::call(k, cb, ca)
+            } else {
+                Quote::ask_only(k, OptionSide::Call, ca)
             });
-            rows.push(QuoteRow {
-                contract_id: format!("R-{k}-P"),
-                expiry: "2027-01-09".into(),
-                t,
-                k,
-                is_call: false,
-                bid: pb,
-                ask: pa,
-                tick,
-                bid_size: 0.0,
-                ask_size: 0.0,
-                public_forward: None,
+            rows.push(if pb > 0.0 {
+                Quote::put(k, pb, pa)
+            } else {
+                Quote::ask_only(k, OptionSide::Put, pa)
             });
         }
-        let chain = OptionChain {
-            underlying: "RAMP".into(),
-            spec: ContractSpec::eu_index(),
-            snapshot_utc: "2026-12-10T00:00:00Z".into(),
-            currency: "USD".into(),
+        let mut chain = OptionChain::new(
+            ContractSpec::eu_index(),
             tick,
-            rows,
-            spot_ref: Some(s0),
-        };
+            vec![ExpiryQuotes::new(t, rows)],
+        );
+        chain.spot_ref = Some(s0);
         let out = unfold(&chain, None).expect("ramp unfold");
         assert!(
             out.audit.as_ref().is_some_and(|a| a.passed),
@@ -184,21 +167,24 @@ fn test_poison_quote_resilience() {
         assert!(base_out.audit.as_ref().is_some_and(|a| a.passed));
 
         let j = 1.min(base_out.surface.n_expiries() - 1);
-        let exp = base_out.surface.expiries()[j].clone();
+        let exp = base_chain
+            .expiries
+            .iter()
+            .position(|e| e.maturity == base_out.surface.times()[j])
+            .unwrap();
         let fj = base_out.surface.carry().f[j];
         let base_iv = active_iv_grid(&base_out.surface, j);
 
-        let cands: Vec<usize> = base_chain
-            .rows
+        let cands: Vec<usize> = base_chain.expiries[exp]
+            .quotes
             .iter()
             .enumerate()
             .filter_map(|(idx, r)| {
-                let is_otm = (r.is_call && r.k >= fj) || (!r.is_call && r.k < fj);
-                if r.expiry == exp
-                    && r.is_two_sided()
-                    && r.bid >= 2.0 * r.tick
-                    && r.k >= 0.85 * fj
-                    && r.k <= 1.15 * fj
+                let is_otm = (r.side == OptionSide::Call) == (r.strike >= fj);
+                if r.is_two_sided()
+                    && r.bid.unwrap() >= 2.0 * r.tick.unwrap_or(base_chain.tick)
+                    && r.strike >= 0.85 * fj
+                    && r.strike <= 1.15 * fj
                     && is_otm
                 {
                     Some(idx)
@@ -221,11 +207,12 @@ fn test_poison_quote_resilience() {
 
         let mut poison_chain = base_chain.clone();
         for idx in picks {
-            let r = &mut poison_chain.rows[idx];
-            let mid = 0.5 * (r.bid + r.ask);
-            let bad_mid = mid * 1.45 + 3.0 * r.tick;
-            r.bid = (bad_mid - r.tick).max(r.tick);
-            r.ask = bad_mid + r.tick;
+            let r = &mut poison_chain.expiries[exp].quotes[idx];
+            let tick = r.tick.unwrap_or(poison_chain.tick);
+            let mid = 0.5 * (r.bid.unwrap() + r.ask.unwrap());
+            let bad_mid = mid * 1.45 + 3.0 * tick;
+            r.bid = Some((bad_mid - tick).max(tick));
+            r.ask = Some(bad_mid + tick);
         }
         let p_out = unfold(&poison_chain, None).expect("poison unfold");
         assert!(
@@ -271,15 +258,14 @@ fn test_jitter_lipschitz_stability() {
             (frac - 0.5) * 0.5 // [-0.25, +0.25]
         };
         let mut jittered = base_chain.clone();
-        for r in &mut jittered.rows {
-            let db = next_u() * r.tick;
-            let da = next_u() * r.tick;
-            if r.has_bid() {
-                r.bid = (r.bid + db).max(0.0);
-            }
-            if r.has_ask() {
-                r.ask = (r.ask + da).max(r.bid + 0.5 * r.tick);
-            }
+        for r in jittered.expiries.iter_mut().flat_map(|e| &mut e.quotes) {
+            let tick = r.tick.unwrap_or(jittered.tick);
+            let db = next_u() * tick;
+            let da = next_u() * tick;
+            r.bid = r.bid.map(|b| b + db).filter(|b| *b > 0.0);
+            r.ask = r
+                .ask
+                .map(|a| (a + da).max(r.bid.unwrap_or(0.0) + 0.5 * tick));
         }
         let out = unfold(&jittered, None).expect("jitter unfold");
         assert!(out.audit.as_ref().is_some_and(|a| a.passed));
