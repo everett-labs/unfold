@@ -20,15 +20,20 @@ use std::path::Path;
 use serde::Deserialize;
 use unfold_core::ContractSpec;
 use unfold_core::ErrorKind;
-use unfold_core::ExerciseStyle;
+use unfold_core::ExerciseStyle::American;
+use unfold_core::ExerciseStyle::European;
 use unfold_core::ExpiryQuotes;
 use unfold_core::FitConfig;
 use unfold_core::OptionChain;
 use unfold_core::OptionKind;
+use unfold_core::PremiumStyle::FuturesStyle;
+use unfold_core::PremiumStyle::Upfront;
 use unfold_core::Quote;
 use unfold_core::QuoteSelection;
-use unfold_core::SettlementKind;
-use unfold_core::UnderlyingKind;
+use unfold_core::SettlementKind::Inverse;
+use unfold_core::SettlementKind::Linear;
+use unfold_core::UnderlyingKind::Futures;
+use unfold_core::UnderlyingKind::Spot;
 use unfold_core::evaluate_quote_fit;
 use unfold_core::unfold;
 
@@ -188,19 +193,7 @@ fn test_validation_rejects_malformed_inputs_and_configs() {
     let err = unfold(&base, Some(cfg)).unwrap_err();
     assert_eq!(err.kind(), ErrorKind::InvalidInput);
 
-    // 3. Unsupported inverse combinations must return InvalidInput
-    let mut bad_inv_am = base.clone();
-    bad_inv_am.spec = ContractSpec {
-        exercise: ExerciseStyle::American,
-        underlying: UnderlyingKind::Spot,
-        settlement: SettlementKind::Inverse,
-        ..ContractSpec::crypto_inverse()
-    };
-    assert_eq!(
-        unfold(&bad_inv_am, None).unwrap_err().kind(),
-        ErrorKind::InvalidInput
-    );
-
+    // 3. Quote selection must be compatible with the contract.
     let inverse = load_fixture("SYN_CRYPTO_INVERSE_PURE");
     let all = FitConfig {
         quote_selection: Some(QuoteSelection::All),
@@ -208,13 +201,6 @@ fn test_validation_rejects_malformed_inputs_and_configs() {
     };
     assert_eq!(
         unfold(&inverse, Some(all)).unwrap_err().kind(),
-        ErrorKind::InvalidInput
-    );
-
-    let mut bad_margin = base.clone();
-    bad_margin.spec.premium_style = unfold_core::PremiumStyle::FuturesStyle;
-    assert_eq!(
-        bad_margin.validate().unwrap_err().kind(),
         ErrorKind::InvalidInput
     );
 }
@@ -669,15 +655,9 @@ fn test_one_sided_quotes_do_not_create_parity_pairs() {
 }
 
 #[test]
-fn test_invalid_published_forward_and_spec() {
+fn test_reject_published_forward_on_linear_spot() {
     let mut chain = load_fixture("EXT_BIMODAL_EVENT");
     chain.expiries[0].public_forward = Some(100.0);
-    assert_eq!(
-        chain.validate().unwrap_err().kind(),
-        ErrorKind::InvalidInput
-    );
-    chain.spec = ContractSpec::crypto_inverse();
-    chain.spec.underlying = UnderlyingKind::Futures;
     assert_eq!(
         chain.validate().unwrap_err().kind(),
         ErrorKind::InvalidInput
@@ -693,6 +673,7 @@ fn test_minimal_json_without_optional_fields() {
     }"#;
     let chain: OptionChain = serde_json::from_str(json).unwrap();
     chain.validate().unwrap();
+    assert_eq!(chain.spec.premium_style(), Upfront);
     assert_eq!(
         chain.expiries[0].quotes[0],
         Quote::ask_only(100.0, OptionKind::Put, 2.0)
@@ -755,6 +736,106 @@ fn test_quote_selection_preserves_parity_pairs_and_drives_evaluation() {
             "{name} evaluated quotes: All={n_all}, OtmOnly={n_otm}, forwards and discounts unchanged"
         );
     }
+}
+
+#[test]
+fn test_contract_spec_all_combinations() {
+    let check = |exercise, underlying, settlement, premium_style| {
+        let terms = (exercise, underlying, settlement, premium_style);
+        let supported = matches!(
+            terms,
+            (_, Spot, Linear, Upfront)
+                | (European, Spot, Inverse, Upfront)
+                | (_, Futures, Linear, _)
+        );
+        let json = serde_json::json!({
+            "exercise": exercise,
+            "underlying": underlying,
+            "settlement": settlement,
+            "premium_style": premium_style,
+        });
+        let built = ContractSpec::try_new(exercise, underlying, settlement, premium_style);
+        let parsed = serde_json::from_value::<ContractSpec>(json.clone());
+        assert_eq!(built.is_ok(), supported, "{terms:?}");
+        assert_eq!(parsed.is_ok(), supported, "{terms:?}");
+        if supported {
+            let spec = built.unwrap();
+            assert_eq!(spec, parsed.unwrap());
+            assert_eq!(serde_json::to_value(spec).unwrap(), json);
+            assert_eq!(
+                (
+                    spec.exercise(),
+                    spec.underlying(),
+                    spec.settlement(),
+                    spec.premium_style()
+                ),
+                terms
+            );
+        } else {
+            let err = built.unwrap_err();
+            assert_eq!(err.kind(), ErrorKind::InvalidInput);
+            assert!(parsed.unwrap_err().to_string().contains(err.message()));
+        }
+        println!("{terms:?} supported={supported}");
+    };
+
+    for exercise in [European, American] {
+        for underlying in [Spot, Futures] {
+            for settlement in [Linear, Inverse] {
+                for premium_style in [Upfront, FuturesStyle] {
+                    check(exercise, underlying, settlement, premium_style);
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn test_contract_spec_presets() {
+    let custom = |exercise, underlying, settlement, premium| {
+        ContractSpec::try_new(exercise, underlying, settlement, premium).unwrap()
+    };
+    let eu_spot = custom(European, Spot, Linear, Upfront);
+    let eu_futures = custom(European, Futures, Linear, Upfront);
+    assert_eq!(
+        ContractSpec::us_equity(),
+        custom(American, Spot, Linear, Upfront)
+    );
+    assert_eq!(ContractSpec::eu_index(), eu_spot);
+    assert_eq!(ContractSpec::cn_etf(), eu_spot);
+    assert_eq!(ContractSpec::cn_index(), eu_futures);
+    assert_eq!(ContractSpec::vol_index(), eu_futures);
+    assert_eq!(
+        ContractSpec::crypto_inverse(),
+        custom(European, Spot, Inverse, Upfront)
+    );
+    assert_eq!(ContractSpec::crypto_linear(), eu_futures);
+    assert_eq!(
+        ContractSpec::futures_american(),
+        custom(American, Futures, Linear, Upfront)
+    );
+    assert_eq!(ContractSpec::futures_european(), eu_futures);
+    assert_eq!(
+        ContractSpec::futures_style_margin(),
+        custom(European, Futures, Linear, FuturesStyle)
+    );
+    assert_eq!(ContractSpec::default(), ContractSpec::eu_index());
+}
+
+#[test]
+fn test_contract_spec_checked_when_reading_a_chain() {
+    let mut chain = serde_json::to_value(OptionChain::new(
+        ContractSpec::crypto_inverse(),
+        0.01,
+        vec![ExpiryQuotes::new(0.25, vec![Quote::call(100.0, 0.1, 0.2)])],
+    ))
+    .unwrap();
+    chain["spec"]["exercise"] = "american".into();
+    let err = serde_json::from_value::<OptionChain>(chain).unwrap_err();
+    assert!(
+        err.to_string()
+            .contains("inverse settlement with American exercise")
+    );
 }
 
 #[test]

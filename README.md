@@ -73,7 +73,9 @@ Expiries can arrive in any order. Outputs follow increasing maturity. Expiry lab
 
 ## Supported contracts
 
-The presets cover common market conventions. Set the fields on `ContractSpec` to describe other supported combinations.
+Choose a preset or call `ContractSpec::try_new(exercise, underlying, settlement, premium_style)` for a custom combination. The constructor and JSON deserializer enforce the same rules. Futures-style margining requires a futures underlying. Inverse settlement requires European exercise on spot. An omitted JSON `premium_style` defaults to `"upfront"`.
+
+Use `exercise()`, `underlying()`, `settlement()` and `premium_style()` to read the conventions. To change them, assign a new specification to `chain.spec`.
 
 | Market | `ContractSpec` presets | Convention |
 | --- | --- | --- |

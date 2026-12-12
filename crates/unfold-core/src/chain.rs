@@ -18,6 +18,7 @@ use std::collections::BTreeMap;
 use std::collections::HashSet;
 
 use serde::Deserialize;
+use serde::Deserializer;
 use serde::Serialize;
 
 use crate::error::Result;
@@ -64,19 +65,50 @@ pub enum PremiumStyle {
     FuturesStyle,
 }
 
-/// Exercise, underlying, settlement and premium conventions.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
+/// A supported combination of exercise, underlying, settlement and premium conventions.
+///
+/// Use a preset or [`Self::try_new`]. Deserialization checks the same rules.
+/// To change conventions, replace the whole specification.
+///
+/// ```compile_fail,E0616
+/// use unfold_core::{ContractSpec, ExerciseStyle};
+///
+/// let mut spec = ContractSpec::crypto_inverse();
+/// spec.exercise = ExerciseStyle::American;
+/// ```
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 pub struct ContractSpec {
-    pub exercise: ExerciseStyle,
-    pub underlying: UnderlyingKind,
-    pub settlement: SettlementKind,
-    #[serde(default = "default_premium_style")]
-    pub premium_style: PremiumStyle,
+    exercise: ExerciseStyle,
+    underlying: UnderlyingKind,
+    settlement: SettlementKind,
+    premium_style: PremiumStyle,
 }
 
-fn default_premium_style() -> PremiumStyle {
-    PremiumStyle::Upfront
+impl<'de> Deserialize<'de> for ContractSpec {
+    fn deserialize<D: Deserializer<'de>>(d: D) -> std::result::Result<Self, D::Error> {
+        #[derive(Deserialize)]
+        #[serde(rename = "ContractSpec", deny_unknown_fields)]
+        struct Fields {
+            exercise: ExerciseStyle,
+            underlying: UnderlyingKind,
+            settlement: SettlementKind,
+            #[serde(default = "default_premium_style")]
+            premium_style: PremiumStyle,
+        }
+
+        fn default_premium_style() -> PremiumStyle {
+            PremiumStyle::Upfront
+        }
+
+        let fields = Fields::deserialize(d)?;
+        Self::try_new(
+            fields.exercise,
+            fields.underlying,
+            fields.settlement,
+            fields.premium_style,
+        )
+        .map_err(|err| serde::de::Error::custom(err.message()))
+    }
 }
 
 impl Default for ContractSpec {
@@ -86,6 +118,53 @@ impl Default for ContractSpec {
 }
 
 impl ContractSpec {
+    /// Build a custom specification. Futures-style margining requires a futures
+    /// underlying. Inverse settlement requires European exercise on spot.
+    pub fn try_new(
+        exercise: ExerciseStyle,
+        underlying: UnderlyingKind,
+        settlement: SettlementKind,
+        premium_style: PremiumStyle,
+    ) -> Result<Self> {
+        if premium_style == PremiumStyle::FuturesStyle && underlying != UnderlyingKind::Futures {
+            exn::bail!(UnfoldError::invalid_input(
+                "futures-style margining requires futures"
+            ));
+        }
+        if settlement == SettlementKind::Inverse && underlying != UnderlyingKind::Spot {
+            exn::bail!(UnfoldError::invalid_input(
+                "inverse settlement requires a spot underlying"
+            ));
+        }
+        if settlement == SettlementKind::Inverse && exercise == ExerciseStyle::American {
+            exn::bail!(UnfoldError::invalid_input(
+                "inverse settlement with American exercise is not supported",
+            ));
+        }
+        Ok(Self {
+            exercise,
+            underlying,
+            settlement,
+            premium_style,
+        })
+    }
+
+    pub fn exercise(self) -> ExerciseStyle {
+        self.exercise
+    }
+
+    pub fn underlying(self) -> UnderlyingKind {
+        self.underlying
+    }
+
+    pub fn settlement(self) -> SettlementKind {
+        self.settlement
+    }
+
+    pub fn premium_style(self) -> PremiumStyle {
+        self.premium_style
+    }
+
     #[inline]
     pub fn is_american(self) -> bool {
         self.exercise == ExerciseStyle::American
@@ -104,26 +183,6 @@ impl ContractSpec {
     #[inline]
     pub fn is_futures_style_margin(self) -> bool {
         self.premium_style == PremiumStyle::FuturesStyle
-    }
-
-    /// Validate that the combination of contract dimensions is supported.
-    pub fn validate(self) -> Result<()> {
-        if self.is_futures_style_margin() && !self.is_futures() {
-            exn::bail!(UnfoldError::invalid_input(
-                "futures-style margining requires futures"
-            ));
-        }
-        if self.is_inverse() && self.is_futures() {
-            exn::bail!(UnfoldError::invalid_input(
-                "inverse settlement requires a spot underlying"
-            ));
-        }
-        if self.is_inverse() && self.is_american() {
-            exn::bail!(UnfoldError::invalid_input(
-                "inverse settlement with American exercise is not supported",
-            ));
-        }
-        Ok(())
     }
 
     pub fn us_equity() -> Self {
@@ -319,7 +378,6 @@ impl OptionChain {
     }
 
     fn validated_expiries(&self) -> Result<Vec<&ExpiryQuotes>> {
-        self.spec.validate()?;
         if self.expiries.is_empty() {
             exn::bail!(UnfoldError::insufficient_quotes("empty option chain"));
         }
