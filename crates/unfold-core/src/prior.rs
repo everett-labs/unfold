@@ -108,7 +108,7 @@ fn smooth_clamp(z: f64, z_cut: f64, p: f64) -> f64 {
     }
 }
 
-/// Fitted Stage-1 dimensionless wing prior across all expiries.
+/// Reference variances, standardized vertices and fitted smile coefficients.
 #[derive(Debug, Clone)]
 pub(crate) struct WingPrior {
     times: Vec<f64>,

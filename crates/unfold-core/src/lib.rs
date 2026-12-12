@@ -41,6 +41,23 @@
 //! about 3.91, with 19.8% implied volatility. The risk-neutral probability
 //! of finishing at or below 90 (`tail`) is about 14.7%.
 //!
+//! # From quotes to a distribution
+//!
+//! 1. Infer forwards `F` and, where identifiable, discounts `D` from call and put spreads. Linear
+//!    contracts use `C − P = D(F − K)`. Inverse contracts use `C − P = 1 − K/F` in underlying
+//!    units.
+//! 2. Fit a reference smile to implied standard deviations `σ√T`. This [prior](config::PriorConfig)
+//!    guides the curve where quotes are sparse.
+//! 3. Fit European-equivalent calls on a common strike ratio `x = K/F`. For linear contracts `c(x)
+//!    = C/(D F)`. Inverse premiums already use normalized units. The slope gives the upper tail
+//!    `P(S_T/F > x) = −c′(x)` and the curvature `c″(x)` gives its density.
+//! 4. For American contracts, estimate exercise premiums on a tree and repeat the fit after
+//!    stripping them. [Repricing](Pricer::price) adds the premium back to the European-equivalent
+//!    value.
+//!
+//! Check [quote errors](Diagnostics::quote_fit) and [surface invariants](AuditReport)
+//! separately. A smooth, arbitrage-free fit can still miss an observed spread.
+//!
 //! # API guide
 //!
 //! | Task | Entry points |
@@ -65,7 +82,7 @@ mod expiry;
 mod interpolation;
 mod market;
 mod prior;
-pub(crate) mod sparse;
+mod sparse;
 mod spline_qp;
 mod statistics;
 mod validation;
