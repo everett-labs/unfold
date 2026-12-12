@@ -102,8 +102,8 @@ Licensed under the [Apache License, Version 2.0](LICENSE).
 [crates-url]: https://crates.io/crates/unfold-core
 [npm-badge]: https://img.shields.io/npm/v/@everett-labs/unfold-js?style=flat-square&label=npm
 [npm-url]: https://www.npmjs.com/package/@everett-labs/unfold-js
-[pypi-badge]: https://img.shields.io/badge/PyPI-pending-586474?style=flat-square
-[pypi-url]: bindings/python/
+[pypi-badge]: https://img.shields.io/pypi/v/unfold-py?style=flat-square&label=PyPI
+[pypi-url]: https://pypi.org/project/unfold-py/
 [docs-badge]: https://img.shields.io/docsrs/unfold-core?style=flat-square&label=docs.rs
 [docs-url]: https://docs.rs/unfold-core/
 [msrv-badge]: https://img.shields.io/badge/Rust-1.85%2B-586474?style=flat-square&logo=rust&logoColor=white
