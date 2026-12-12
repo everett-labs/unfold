@@ -275,7 +275,7 @@ impl Engine {
     /// # use unfold_core::{Fit, OptionChain, Result};
     /// # fn update(first: OptionChain, next: OptionChain) -> Result<Fit> {
     /// let mut config = FitConfig::default();
-    /// config.spline.time_anchor = 1.0; // Same penalty weight as the default prior.
+    /// config.spline.anchor_weight = 1.0; // Same penalty weight as the default prior.
     /// let engine = Engine::new(config)?;
     ///
     /// let previous = engine.fit(&first)?;
@@ -287,12 +287,12 @@ impl Engine {
     /// The penalty compares normalized call prices at equal moneyness and time to expiry.
     /// Maturities outside the previous surface's range use its nearest endpoint.
     ///
-    /// Requires a positive [`SplineConfig::time_anchor`] and matching [`ContractSpec`].
+    /// Requires a positive [`SplineConfig::anchor_weight`] and matching [`ContractSpec`].
     /// The caller must supply a surface for the same underlying. Labels are for display only.
     pub fn fit_anchored(&self, chain: &OptionChain, anchor: &Surface) -> Result<Fit> {
-        if self.config.spline.time_anchor == 0.0 {
+        if self.config.spline.anchor_weight == 0.0 {
             bail!(UnfoldError::invalid_input(
-                "fit_anchored requires a positive spline.time_anchor"
+                "fit_anchored requires a positive spline.anchor_weight"
             ));
         }
         if chain.spec != anchor.spec() {

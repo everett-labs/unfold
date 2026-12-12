@@ -242,7 +242,11 @@ fn test_config_spline() {
         true,
     );
     check_float("spline.density_curv", |c| &mut c.spline.density_curv, true);
-    check_float("spline.time_anchor", |c| &mut c.spline.time_anchor, true);
+    check_float(
+        "spline.anchor_weight",
+        |c| &mut c.spline.anchor_weight,
+        true,
+    );
     check_float(
         "spline.parity_conflict_inflate",
         |c| &mut c.spline.parity_conflict_inflate,
@@ -509,10 +513,10 @@ fn test_engine_rejects_inactive_and_incompatible_anchors() {
     let anchor = unfold(&chain).unwrap().surface;
     let err = Engine::default().fit_anchored(&chain, &anchor).unwrap_err();
     assert_eq!(err.kind(), ErrorKind::InvalidInput);
-    assert!(err.message().contains("spline.time_anchor"));
+    assert!(err.message().contains("spline.anchor_weight"));
 
     let mut cfg = FitConfig::default();
-    cfg.spline.time_anchor = 1.0;
+    cfg.spline.anchor_weight = 1.0;
     let engine = Engine::new(cfg).unwrap();
     let futures = load_fixture("SYN_FUTURES_STYLE_MARGIN");
     let err = engine.fit_anchored(&futures, &anchor).unwrap_err();
@@ -524,7 +528,7 @@ fn test_engine_rejects_inactive_and_incompatible_anchors() {
 fn test_engine_anchors_only_the_requested_fit() {
     let mut chain = load_fixture("EXT_BIMODAL_EVENT");
     let mut cfg = FitConfig::default();
-    cfg.spline.time_anchor = 1e4;
+    cfg.spline.anchor_weight = 1e4;
     let engine = Engine::new(cfg).unwrap();
     let previous = engine.fit(&chain).unwrap().surface;
 

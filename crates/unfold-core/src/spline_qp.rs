@@ -65,7 +65,7 @@ pub struct SplineConfig {
     ///
     /// Defaults to `0.0`. Set a positive weight and pass the previous surface to
     /// [`crate::Engine::fit_anchored`]. [`crate::Engine::fit`] ignores this weight.
-    pub time_anchor: f64,
+    pub anchor_weight: f64,
     pub vega_floor_ratio: f64,
     pub solver_tol: f64,
     pub max_cal_refinements: usize,
@@ -89,7 +89,7 @@ impl Default for SplineConfig {
             tenor_smooth: 2.0,
             density_smooth: 32.0,
             density_curv: 2.0,
-            time_anchor: 0.0,
+            anchor_weight: 0.0,
             vega_floor_ratio: 2e-3,
             solver_tol: 1e-10,
             max_cal_refinements: 6,
@@ -126,7 +126,7 @@ impl SplineConfig {
         non_negative("spline.tenor_smooth", self.tenor_smooth)?;
         non_negative("spline.density_smooth", self.density_smooth)?;
         non_negative("spline.density_curv", self.density_curv)?;
-        non_negative("spline.time_anchor", self.time_anchor)?;
+        non_negative("spline.anchor_weight", self.anchor_weight)?;
         positive("spline.vega_floor_ratio", self.vega_floor_ratio)?;
         positive("spline.solver_tol", self.solver_tol)?;
         if let Some(alpha) = self.left_tail_alpha {
@@ -1288,7 +1288,7 @@ pub(crate) fn solve_spline_qp(
             p_coo.push(col, col, 2.0 * wp);
             q_vec[col] += -2.0 * wp * c_prior[idx];
             if let Some(cp) = &c_prev {
-                let wt = cfg.time_anchor * grid_norm * inv_v * inv_v;
+                let wt = cfg.anchor_weight * grid_norm * inv_v * inv_v;
                 p_coo.push(col, col, 2.0 * wt);
                 q_vec[col] += -2.0 * wt * cp[idx];
             }
