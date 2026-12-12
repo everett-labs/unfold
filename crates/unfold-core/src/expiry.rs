@@ -25,7 +25,9 @@ pub use pricer::Pricer;
 
 use crate::carry::CarrySource;
 use crate::chain::OptionKind;
+use crate::error::Result;
 use crate::spline_qp::Surface;
+use crate::validation::positive;
 
 /// Input coordinate shared by the pricer and the terminal distribution.
 #[derive(Clone, Copy, Debug)]
@@ -146,54 +148,93 @@ impl<'a> Expiry<'a> {
     }
 
     /// Price with the contract's exercise style and the fit's pricing settings.
-    pub fn price(&self, kind: OptionKind, strike: f64) -> f64 {
+    /// Accepts finite, nonnegative strikes, including the zero-strike limit.
+    pub fn price(&self, kind: OptionKind, strike: f64) -> Result<f64> {
         self.pricer().price(kind, strike)
     }
 
     /// Price (kind, strike) pairs in input order, sharing the tree schedules.
-    pub fn prices(&self, contracts: &[(OptionKind, f64)]) -> Vec<f64> {
+    /// On failure the error identifies the first invalid pair by its zero-based index.
+    pub fn prices(&self, contracts: &[(OptionKind, f64)]) -> Result<Vec<f64>> {
         self.pricer().prices(contracts)
     }
 
     /// Price assuming European exercise, even for an American contract.
-    pub fn european_price(&self, kind: OptionKind, strike: f64) -> f64 {
+    /// Accepts the same strikes as [`Self::price`].
+    pub fn european_price(&self, kind: OptionKind, strike: f64) -> Result<f64> {
         self.pricer().european_price(kind, strike)
     }
 
     /// Contract price minus [`Self::european_price`]. Zero for European contracts.
-    pub fn early_exercise_premium(&self, kind: OptionKind, strike: f64) -> f64 {
+    /// Accepts the same strikes as [`Self::price`].
+    pub fn early_exercise_premium(&self, kind: OptionKind, strike: f64) -> Result<f64> {
         self.pricer().early_exercise_premium(kind, strike)
     }
 
+    fn positive_strike_ratio(&self, strike: f64) -> Result<f64> {
+        positive("strike", strike)?;
+        let x = strike / self.forward();
+        positive("K / F", x)?;
+        Ok(x)
+    }
+
     /// Annualized Black-76 IV implied by [`Self::european_price`], including for
-    /// American contracts. Returns `None` for invalid strikes, negligible time value
-    /// or failed inversion. No wing prior is substituted.
-    pub fn iv(&self, strike: f64) -> Option<f64> {
-        self.surface.iv_slice_scalar(self.index, strike)
+    /// American contracts.
+    ///
+    /// | Result | Meaning |
+    /// | --- | --- |
+    /// | `Ok(Some(iv))` | The price implies an annualized volatility. |
+    /// | `Ok(None)` | Time value is negligible or inversion failed. |
+    /// | `Err(...)` | The strike or its ratio to the forward is outside the valid range. |
+    ///
+    /// Use [`Self::iv_smoothed`] to blend in the wing prior. To skip unavailable
+    /// values while propagating input errors, use `?` before matching the option.
+    ///
+    /// ```
+    /// # fn smile(expiry: unfold_core::Expiry<'_>, strikes: &[f64]) -> unfold_core::Result<()> {
+    /// for &k in strikes {
+    ///     let Some(iv) = expiry.iv(k)? else { continue };
+    ///     println!("{k} {iv}");
+    /// }
+    /// # Ok(())
+    /// # }
+    /// ```
+    ///
+    /// # Errors
+    ///
+    /// Returns [`InvalidInput`](crate::ErrorKind::InvalidInput) unless both the
+    /// strike and its ratio to the forward are finite and strictly positive.
+    pub fn iv(&self, strike: f64) -> Result<Option<f64>> {
+        let x = self.positive_strike_ratio(strike)?;
+        Ok(self.surface.iv_at_ratio(self.index, x))
     }
 
     /// Strict implied volatility at the forward strike.
     pub fn atm_iv(&self) -> Option<f64> {
-        self.iv(self.forward())
+        self.surface.iv_at_ratio(self.index, 1.0)
     }
 
     /// Total implied variance to expiry, `iv(strike)² × maturity`.
     /// Uses the strict European-equivalent [IV](Self::iv), including for American
-    /// options. Returns `None` whenever the IV is unavailable.
-    pub fn total_variance(&self, strike: f64) -> Option<f64> {
-        self.iv(strike).map(|iv| iv * iv * self.maturity())
+    /// options. Preserves both the errors and the `Ok(None)` result of [`Self::iv`].
+    pub fn total_variance(&self, strike: f64) -> Result<Option<f64>> {
+        Ok(self.iv(strike)?.map(|iv| iv * iv * self.maturity()))
     }
 
     /// [Total implied variance](Self::total_variance) at the forward strike.
     /// Uses the fitted IV without the adjustments applied for maturity interpolation.
     pub fn atm_total_variance(&self) -> Option<f64> {
-        self.total_variance(self.forward())
+        self.atm_iv().map(|iv| iv * iv * self.maturity())
     }
 
     /// European-equivalent IV for a positive strike, blending into the wing prior
     /// at low time value. Far-wing values may diverge from [`Self::iv`].
-    pub fn iv_smoothed(&self, strike: f64) -> f64 {
-        self.surface.iv_smoothed_slice_scalar(self.index, strike)
+    /// Rejects invalid strikes just like [`Self::iv`].
+    pub fn iv_smoothed(&self, strike: f64) -> Result<f64> {
+        let x = self.positive_strike_ratio(strike)?;
+        let iv = self.surface.smoothed_iv_at_ratio(self.index, x);
+        positive("smoothed IV", iv)?;
+        Ok(iv)
     }
 }
 

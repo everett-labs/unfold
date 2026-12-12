@@ -28,7 +28,7 @@ use crate::american::AmericanConfig;
 use crate::american::american_eep_single;
 use crate::american::spot_tree_steps;
 use crate::audit::AuditReport;
-use crate::audit::audit_surface;
+use crate::audit::audit_validated;
 use crate::carry::CarryConfig;
 use crate::carry::CarryCurve;
 use crate::carry::estimate_carry;
@@ -43,6 +43,7 @@ use crate::prior::fit_wing_prior;
 use crate::spline_qp::SplineConfig;
 use crate::spline_qp::Surface;
 use crate::spline_qp::solve_spline_qp;
+use crate::validation::non_negative;
 
 /// Which quotes to use for surface calibration and quote-fit metrics.
 ///
@@ -124,7 +125,7 @@ pub struct FitConfig {
     pub prior: PriorConfig,
     /// Quote penalties, surface smoothness and the weight of a previous fit.
     pub spline: SplineConfig,
-    /// Run [`audit_surface`] after fitting. Defaults to `true`. Quote errors are
+    /// Run [`audit_surface`](crate::audit_surface) after fitting. Defaults to `true`. Quote errors are
     /// measured even when the audit is disabled.
     pub run_audit: bool,
 }
@@ -177,37 +178,53 @@ pub struct Fit {
 ///
 /// `tol_ticks` adds slack to the two percentages only. The fit uses `1e-4`.
 /// Check [`QuoteFitMetrics::n_evaluated_quotes`] before interpreting zero errors.
+///
+/// # Errors
+///
+/// Rejects invalid chains, mismatched [`ContractSpec`]s, negative or non-finite
+/// tolerances and pricing errors. A failed query never counts as a match.
 pub fn evaluate_quote_fit(
     surface: &Surface,
     chain: &OptionChain,
     tol_ticks: f64,
-) -> QuoteFitMetrics {
+) -> Result<QuoteFitMetrics> {
+    non_negative("tol_ticks", tol_ticks)?;
+    chain.validate_for(surface.spec())?;
+    evaluate_validated(surface, chain, tol_ticks)
+}
+
+fn evaluate_validated(
+    surface: &Surface,
+    chain: &OptionChain,
+    tol_ticks: f64,
+) -> Result<QuoteFitMetrics> {
     let selection = surface.resolved_quote_selection();
     let mut vt2: Vec<f64> = Vec::new();
     let mut vp2: Vec<f64> = Vec::new();
 
-    for expiry in &chain.expiries {
+    for (i, expiry) in chain.expiries.iter().enumerate() {
         let Ok(j) = surface
             .times()
             .binary_search_by(|t| t.total_cmp(&expiry.maturity))
         else {
             continue;
         };
-        let rows = &expiry.quotes;
         // SAFETY: the binary search returned an index in this surface's own maturity list.
         let fitted = surface
             .expiry(j)
             .expect("each fitted maturity has an expiry");
-        let contracts: Vec<_> = rows.iter().map(|r| (r.kind, r.strike)).collect();
-        let model_px = fitted.prices(&contracts);
+        let pricer = fitted.pricer();
         let fj = fitted.forward();
-        for (r, px) in rows.iter().zip(model_px) {
+        for (q, r) in expiry.quotes.iter().enumerate() {
             if !selection.includes(r.kind == OptionKind::Call, r.strike / fj) {
                 continue;
             }
             let (Some(bid), Some(ask)) = (r.bid, r.ask) else {
                 continue;
             };
+            let px = pricer
+                .price(r.kind, r.strike)
+                .with_context(|| format!("pricing expiries[{i}].quotes[{q}]"))?;
             let err = (bid - px).max(px - ask).max(0.0);
             vt2.push(err / r.tick.unwrap_or(chain.tick));
             vp2.push(err);
@@ -215,24 +232,25 @@ pub fn evaluate_quote_fit(
     }
 
     if vt2.is_empty() {
-        return QuoteFitMetrics::default();
+        return Ok(QuoteFitMetrics::default());
     }
 
     let n = vt2.len() as f64;
     let inside_cnt = vt2.iter().filter(|&&v| v <= tol_ticks).count() as f64;
     let w1t_cnt = vt2.iter().filter(|&&v| v <= 1.0 + tol_ticks).count() as f64;
     let mean_t = vt2.iter().sum::<f64>() / n;
+    non_negative("mean quote error in ticks", mean_t)?;
     let max_t = vt2.iter().copied().fold(0.0_f64, f64::max);
     let max_p = vp2.iter().copied().fold(0.0_f64, f64::max);
 
-    QuoteFitMetrics {
+    Ok(QuoteFitMetrics {
         n_evaluated_quotes: vt2.len(),
         inside_spread_pct: 100.0 * inside_cnt / n,
         within_one_tick_pct: 100.0 * w1t_cnt / n,
         mean_outside_ticks: mean_t,
         max_outside_ticks: max_t,
         max_outside_price: max_p,
-    }
+    })
 }
 
 /// Fit multiple chains with one validated [`FitConfig`].
@@ -454,14 +472,18 @@ impl Engine {
             it += 1;
         };
 
-        let audit = cfg.run_audit.then(|| {
+        // prepare() validated this chain before fitting. Only standalone queries
+        // need to validate a separate snapshot.
+        let audit = if cfg.run_audit {
             let t0 = Instant::now();
-            let report = audit_surface(&surface, Some(input), 1e-6, 1e-3);
+            let report = audit_validated(&surface, Some(input), 1e-6, 1e-3)?;
             timing.audit = t0.elapsed();
-            report
-        });
+            Some(report)
+        } else {
+            None
+        };
         let t0 = Instant::now();
-        let quote_fit = evaluate_quote_fit(&surface, input, 1e-4);
+        let quote_fit = evaluate_validated(&surface, input, 1e-4)?;
         timing.quote_fit = t0.elapsed();
         timing.total = start.elapsed();
 
@@ -515,7 +537,7 @@ impl Engine {
 ///     println!("forward={f:.2} iv={iv:.4?}");
 /// #   // Keep the rounded values in the crate overview in sync with this example.
 /// #   assert!((f - 100.0).abs() < 0.01);
-/// #   assert!((expiry.price(unfold_core::OptionKind::Call, f) - 3.91).abs() < 0.005);
+/// #   assert!((expiry.price(unfold_core::OptionKind::Call, f)? - 3.91).abs() < 0.005);
 /// #   assert!(iv.is_some_and(|v| (v - 0.198).abs() < 0.0005));
 /// #   assert!((expiry.distribution().cdf(0.9 * f) - 0.147).abs() < 0.0005);
 /// }

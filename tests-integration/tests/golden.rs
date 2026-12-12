@@ -159,7 +159,12 @@ fn verify_fixture(path: &Path) -> Result<(), String> {
             if let Some(d) = carry.discount_factors() {
                 d[j]
             } else {
-                let scale = out.surface.expiry(j).unwrap().european_price(Call, 0.0);
+                let scale = out
+                    .surface
+                    .expiry(j)
+                    .expect("each fitted forward has an expiry")
+                    .european_price(Call, 0.0)
+                    .expect("zero strike is valid for pricing");
                 if fx.input.spec.is_inverse() {
                     scale
                 } else {
@@ -217,12 +222,14 @@ fn verify_fixture(path: &Path) -> Result<(), String> {
         let dist = expiry.distribution().normalized();
         let tj = expiry.maturity();
         for (i, (&k, &x)) in sl.k.iter().zip(&sl.x).enumerate() {
-            let c_got = pricer.european_price(Call, x);
+            let c_got = pricer.european_price(Call, x).expect("fixture moneyness");
             let d_got = dist.density(x);
-            let iv_got = expiry.iv(k).unwrap_or(f64::NAN);
+            let iv_got = expiry.iv(k).expect("fixture strike").unwrap_or(f64::NAN);
             if iv_got.is_finite() {
                 let x_actual = k / forwards[j];
-                let c_actual = pricer.european_price(Call, x_actual);
+                let c_actual = pricer
+                    .european_price(Call, x_actual)
+                    .expect("round-trip moneyness");
                 let c_rt = reference_call(x_actual, iv_got * iv_got * tj);
                 let rt_err = (c_rt - c_actual).abs();
                 if !rt_err.is_finite() || rt_err > 1e-8 {
@@ -256,7 +263,7 @@ fn verify_fixture(path: &Path) -> Result<(), String> {
                     .zip(is_c)
                     .map(|(&k, &is_call)| (if is_call { Call } else { Put }, k))
                     .collect();
-            let am_got = expiry.prices(&contracts);
+            let am_got = expiry.prices(&contracts).expect("fixture contracts");
             for i in 0..contracts.len() {
                 let err_t = (am_got[i] - am_exp[i]).abs() / fx.input.tick;
                 update_max_checked(&mut max_am_t, err_t, "American price err", &mut errs);
@@ -331,10 +338,16 @@ fn verify_fixture(path: &Path) -> Result<(), String> {
         }
     }
     if extra.require_right_skew {
-        let expiry = out.surface.expiry(0).unwrap();
+        let expiry = out.surface.expiry(0).expect("first expiry for skew check");
         let f0 = expiry.forward();
-        let iv_lo = expiry.iv(0.90 * f0).unwrap_or(f64::NAN);
-        let iv_hi = expiry.iv(1.15 * f0).unwrap_or(f64::NAN);
+        let iv_lo = expiry
+            .iv(0.90 * f0)
+            .expect("lower strike")
+            .unwrap_or(f64::NAN);
+        let iv_hi = expiry
+            .iv(1.15 * f0)
+            .expect("upper strike")
+            .unwrap_or(f64::NAN);
         if !iv_hi.is_finite() || !iv_lo.is_finite() || iv_hi <= iv_lo {
             errs.push(format!(
                 "expected right skew (iv_hi={iv_hi:.4} <= iv_lo={iv_lo:.4})"

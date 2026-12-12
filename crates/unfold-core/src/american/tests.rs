@@ -24,7 +24,7 @@ use crate::Quote;
 use crate::unfold;
 
 #[test]
-fn test_american_deep_itm_put_no_calendar_ratchet() {
+fn test_american_deep_itm_put_no_calendar_ratchet() -> crate::Result<()> {
     let s0 = 100.0_f64;
     let r = 0.05_f64;
     let q = 0.008_f64;
@@ -81,7 +81,7 @@ fn test_american_deep_itm_put_no_calendar_ratchet() {
     let mut chain = OptionChain::new(ContractSpec::linear_spot(American), tick, groups);
     chain.spot_ref = Some(s0);
 
-    let out = unfold(&chain).expect("american LEAP fit");
+    let out = unfold(&chain)?;
     let audit = out.audit.as_ref().expect("audit report");
     assert!(audit.passed, "audit failed: {audit:?}");
     let calendar = audit.american_calendar.as_ref().expect("American calendar");
@@ -101,7 +101,7 @@ fn test_american_deep_itm_put_no_calendar_ratchet() {
     let model_px = surf
         .expiry(j)
         .expect("second fitted expiry")
-        .prices(&contracts);
+        .prices(&contracts)?;
     for (row, px) in far_calls.iter().zip(model_px) {
         let ask = row
             .ask
@@ -113,10 +113,11 @@ fn test_american_deep_itm_put_no_calendar_ratchet() {
             row.strike
         );
     }
+    Ok(())
 }
 
 #[test]
-fn test_american_long_itm_put_immune_to_short_wing_skew() {
+fn test_american_long_itm_put_immune_to_short_wing_skew() -> crate::Result<()> {
     let s0 = 350.0_f64;
     let r = 0.05_f64;
     let q = 0.003_f64;
@@ -176,7 +177,7 @@ fn test_american_long_itm_put_immune_to_short_wing_skew() {
     let mut chain = OptionChain::new(ContractSpec::linear_spot(American), tick, groups);
     chain.spot_ref = Some(s0);
 
-    let out = unfold(&chain).expect("american skew fit");
+    let out = unfold(&chain)?;
     let audit = out.audit.as_ref().expect("audit report");
     assert!(audit.passed, "audit failed: {audit:?}");
 
@@ -192,9 +193,8 @@ fn test_american_long_itm_put_immune_to_short_wing_skew() {
         .expiry(j)
         .expect("last fitted expiry")
         .pricer()
-        .with_min_tree_steps(150)
-        .expect("valid minimum tree size")
-        .prices(&contracts);
+        .with_min_tree_steps(150)?
+        .prices(&contracts)?;
     for (row, px) in deep_puts.iter().zip(model_px) {
         let ask = row
             .ask
@@ -206,4 +206,5 @@ fn test_american_long_itm_put_immune_to_short_wing_skew() {
             row.strike
         );
     }
+    Ok(())
 }

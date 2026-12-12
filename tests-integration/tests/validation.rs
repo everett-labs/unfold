@@ -39,6 +39,7 @@ use unfold_core::PremiumStyle::FuturesStyle;
 use unfold_core::PremiumStyle::Upfront;
 use unfold_core::Quote;
 use unfold_core::QuoteSelection;
+use unfold_core::Result;
 use unfold_core::SettlementKind::Inverse;
 use unfold_core::SettlementKind::Linear;
 use unfold_core::SolverStatus;
@@ -98,42 +99,39 @@ fn test_fixture_bid_ask_prices_survive_import() {
 }
 
 #[test]
-fn test_reversed_expiries_preserve_forwards_and_prices() {
+fn test_reversed_expiries_preserve_forwards_and_prices() -> Result<()> {
     let mut chain = load_fixture("SYN_AMERICAN_DISCRETE_DIV");
-    let base = unfold(&chain).unwrap().surface;
+    let base = unfold(&chain)?.surface;
     chain.expiries.reverse();
-    let reversed = unfold(&chain).unwrap().surface;
+    let reversed = unfold(&chain)?.surface;
     assert!(reversed.times().windows(2).all(|t| t[0] < t[1]));
     assert_eq!(base.times(), reversed.times());
     assert_eq!(base.carry().labels(), reversed.carry().labels());
     let mut max_diff = 0.0_f64;
-    for (j, &f) in base.carry().forwards().iter().enumerate() {
-        assert!(
-            (f - reversed.carry().forwards()[j]).abs() < 1e-6,
-            "expiry {j}"
-        );
+    for (j, (a, b)) in base.expiries().zip(reversed.expiries()).enumerate() {
+        let f = a.forward();
+        assert!((f - b.forward()).abs() < 1e-6, "expiry {j}");
         for k in [0.9 * f, f, 1.1 * f] {
-            let diff = (base.expiry(j).unwrap().european_price(Call, k)
-                - reversed.expiry(j).unwrap().european_price(Call, k))
-            .abs();
+            let diff = (a.european_price(Call, k)? - b.european_price(Call, k)?).abs();
             assert!(diff < 0.01 * chain.tick, "expiry {j}, K={k}, diff={diff}");
             max_diff = max_diff.max(diff);
         }
     }
     assert_eq!(max_diff, 0.0);
     println!("Reversed expiries, max price change = {max_diff:.3e}");
+    Ok(())
 }
 
 #[test]
-fn diagnostics_match_quote_evaluation_and_skip_unused_stages() {
+fn diagnostics_match_quote_evaluation_and_skip_unused_stages() -> Result<()> {
     let chain = load_fixture("ext_bimodal_event");
     let cfg = FitConfig {
         run_audit: false,
         ..FitConfig::default()
     };
-    let fit = unfold_with(&chain, &cfg).expect("fit European options");
+    let fit = unfold_with(&chain, &cfg)?;
     let d = &fit.diagnostics;
-    assert_eq!(d.quote_fit, evaluate_quote_fit(&fit.surface, &chain, 1e-4));
+    assert_eq!(d.quote_fit, evaluate_quote_fit(&fit.surface, &chain, 1e-4)?);
     assert_eq!(d.american_iterations, 0);
     let t = d.timing;
     assert_eq!(t.early_exercise, Duration::ZERO);
@@ -150,6 +148,7 @@ fn diagnostics_match_quote_evaluation_and_skip_unused_stages() {
     assert!(json.get("inside_pct").is_none());
     let decoded: Diagnostics = serde_json::from_value(json).expect("deserialize diagnostics");
     assert_eq!(&decoded, d);
+    Ok(())
 }
 
 #[test]
@@ -199,67 +198,125 @@ fn solver_status_preserves_json_names() {
 }
 
 #[test]
-fn test_mixed_ticks_in_quote_fit() {
+fn test_mixed_ticks_in_quote_fit() -> Result<()> {
     let mut chain = load_fixture("EXT_BIMODAL_EVENT");
-    let surface = unfold(&chain).unwrap().surface;
+    let surface = unfold(&chain)?.surface;
     // Both model prices miss the bid by 0.02, or 2 ticks and 0.4 ticks respectively.
     chain.expiries.truncate(1);
     chain.expiries[0].quotes.truncate(2);
-    let expiry = surface.expiry(0).unwrap();
+    let expiry = surface.expiry(0).expect("first fitted expiry");
     for (row, tick) in chain.expiries[0].quotes.iter_mut().zip([0.01, 0.05]) {
         row.tick = Some(tick);
-        let bid = expiry.european_price(row.kind, row.strike) + 0.02;
+        let bid = expiry.european_price(row.kind, row.strike)? + 0.02;
         row.bid = Some(bid);
         row.ask = Some(bid + tick);
     }
-    let metrics = evaluate_quote_fit(&surface, &chain, 0.0);
+    let metrics = evaluate_quote_fit(&surface, &chain, 0.0)?;
     assert_eq!(metrics.n_evaluated_quotes, 2);
     assert_eq!(metrics.within_one_tick_pct, 50.0);
     assert!((metrics.mean_outside_ticks - 1.2).abs() < 1e-10);
     assert!((metrics.max_outside_ticks - 2.0).abs() < 1e-10);
+    Ok(())
 }
 
 #[test]
-fn test_american_batch_preserves_order_and_repeated_contracts() {
+fn test_american_batch_preserves_order_and_repeated_contracts() -> Result<()> {
     let chain = load_fixture("SYN_AMERICAN_DISCRETE_DIV");
-    let surface = unfold(&chain).unwrap().surface;
+    let surface = unfold(&chain)?.surface;
     let contracts = [(Put, 105.0), (Call, 90.0), (Call, 105.0), (Put, 105.0)];
     for expiry in surface.expiries() {
-        let prices = expiry.prices(&contracts);
+        let prices = expiry.prices(&contracts)?;
         assert_eq!(prices.len(), contracts.len());
-        assert!(expiry.prices(&[]).is_empty());
+        assert!(expiry.prices(&[])?.is_empty());
         for ((kind, k), price) in contracts.into_iter().zip(prices) {
-            assert_eq!(price, expiry.price(kind, k));
-            let european = expiry.european_price(kind, k);
+            assert_eq!(price, expiry.price(kind, k)?);
+            let european = expiry.european_price(kind, k)?;
             assert!(price >= european);
-            assert_eq!(price - european, expiry.early_exercise_premium(kind, k));
+            assert_eq!(price - european, expiry.early_exercise_premium(kind, k)?);
         }
     }
+    Ok(())
 }
 
 #[test]
-fn pricer_inherits_fit_steps_and_overrides_only_its_own_tree() {
+fn price_queries_validate_strikes_before_exercise_adjustments() -> Result<()> {
+    for name in ["EXT_BIMODAL_EVENT", "SYN_AMERICAN_DISCRETE_DIV"] {
+        let fit = unfold(&load_fixture(name))?;
+        let expiry = fit.surface.expiry(0).expect("first fitted expiry");
+        for k in [-1.0, f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+            assert_invalid_query(expiry.price(Put, k));
+            assert_invalid_query(expiry.european_price(Call, k));
+            assert_invalid_query(expiry.early_exercise_premium(Put, k));
+        }
+
+        let scale = expiry.prepaid_forward().expect("upfront linear contract");
+        assert_eq!(expiry.european_price(Call, 0.0)?, scale);
+        assert_eq!(expiry.price(Put, 0.0)?, 0.0);
+
+        let batch = [(Call, expiry.forward()), (Put, -1.0), (Call, f64::NAN)];
+        let err = expiry.prices(&batch).expect_err("invalid strikes");
+        assert_eq!(err.kind(), ErrorKind::InvalidInput);
+        assert!(err.message().contains("contracts[1]"), "{err}");
+    }
+    Ok(())
+}
+
+#[track_caller]
+fn assert_invalid_query<T: std::fmt::Debug>(query: Result<T>) {
+    let err = query.expect_err("invalid query input");
+    assert_eq!(err.kind(), ErrorKind::InvalidInput, "{err}");
+}
+
+#[test]
+fn pricer_validates_the_active_strike_coordinate() -> Result<()> {
+    let fit = unfold(&load_fixture("SYN_AMERICAN_DISCRETE_DIV"))?;
+    let expiry = fit.surface.expiry(0).expect("first fitted expiry");
+    let p = expiry.pricer();
+    let norm = p.normalized();
+    let log = p.log_moneyness();
+
+    assert_eq!(norm.european_price(Call, 0.0)?, 1.0);
+    assert_invalid_query(norm.price(Put, -1.0));
+    assert_invalid_query(norm.early_exercise_premium(Call, f64::NAN));
+    assert_eq!(log.price(Call, 0.0)?, norm.price(Call, 1.0)?);
+    assert_eq!(log.price(Put, -1.0)?, norm.price(Put, (-1.0_f64).exp())?);
+    // The ratio is finite, but converting it to a strike for the tree overflows.
+    assert_invalid_query(norm.price(Put, f64::MAX));
+    assert_invalid_query(log.early_exercise_premium(Call, 709.0));
+    // Both finite endpoints map outside the representable positive range of K/F.
+    for x in [-750.0, 710.0, f64::INFINITY, f64::NEG_INFINITY, f64::NAN] {
+        assert_invalid_query(log.european_price(Call, x));
+        assert_invalid_query(log.prices(&[(Call, -1.0), (Put, x)]));
+    }
+    Ok(())
+}
+
+#[test]
+fn pricer_inherits_fit_steps_and_overrides_only_its_own_tree() -> Result<()> {
     let chain = load_fixture("SYN_AMERICAN_DISCRETE_DIV");
     let mut cfg = FitConfig::default();
     cfg.american.min_tree_steps = 121;
-    let fit = unfold_with(&chain, &cfg).unwrap();
-    let expiry = fit.surface.expiry_by_label("2027-01-29").unwrap();
+    let fit = unfold_with(&chain, &cfg)?;
+    let expiry = fit
+        .surface
+        .expiry_by_label("2027-01-29")
+        .expect("listed expiry");
     let contracts = [(Call, 95.0), (Put, 105.0), (Call, 95.0)];
-    let original = expiry.prices(&contracts);
-    let inherited = expiry.pricer().with_min_tree_steps(121).unwrap();
-    assert_eq!(original, inherited.prices(&contracts));
+    let original = expiry.prices(&contracts)?;
+    let inherited = expiry.pricer().with_min_tree_steps(121)?;
+    assert_eq!(original, inherited.prices(&contracts)?);
 
-    let pricer = expiry.pricer().with_min_tree_steps(300).unwrap();
-    let repriced = pricer.prices(&contracts);
+    let pricer = expiry.pricer().with_min_tree_steps(300)?;
+    let repriced = pricer.prices(&contracts)?;
     assert!((original[0] - repriced[0]).abs() > 1e-6);
     for ((kind, k), price) in contracts.into_iter().zip(repriced) {
-        let european = expiry.european_price(kind, k);
-        assert_eq!(pricer.european_price(kind, k), european);
-        assert_eq!(pricer.price(kind, k), price);
-        assert_eq!(pricer.early_exercise_premium(kind, k), price - european);
+        let european = expiry.european_price(kind, k)?;
+        assert_eq!(pricer.european_price(kind, k)?, european);
+        assert_eq!(pricer.price(kind, k)?, price);
+        assert_eq!(pricer.early_exercise_premium(kind, k)?, price - european);
         assert!(price > european);
         let x = k / expiry.forward();
-        let iv = expiry.iv(k).expect("active strike has a strict IV");
+        let iv = expiry.iv(k)?.expect("active strike has a strict IV");
         let call = reference_call(x, iv * iv * expiry.maturity());
         let normalized = match kind {
             Call => call,
@@ -268,16 +325,17 @@ fn pricer_inherits_fit_steps_and_overrides_only_its_own_tree() {
         let black = expiry.prepaid_forward().expect("upfront spot contract") * normalized;
         assert!((black - european).abs() < 1e-8);
     }
-    assert_eq!(expiry.prices(&contracts), original);
-    assert_eq!(expiry.price(Call, 95.0), original[0]);
+    assert_eq!(expiry.prices(&contracts)?, original);
+    assert_eq!(expiry.price(Call, 95.0)?, original[0]);
     for steps in [0, 1, usize::MAX] {
         let error = expiry.pricer().with_min_tree_steps(steps).unwrap_err();
         assert_eq!(error.kind(), ErrorKind::InvalidInput);
     }
+    Ok(())
 }
 
 #[test]
-fn normalized_pricing_uses_contract_specific_premium_units() {
+fn normalized_pricing_uses_contract_specific_premium_units() -> Result<()> {
     for name in [
         "ext_bimodal_event",
         "syn_american_discrete_div",
@@ -286,7 +344,7 @@ fn normalized_pricing_uses_contract_specific_premium_units() {
         "syn_crypto_inverse_pure",
     ] {
         let chain = load_fixture(name);
-        let fit = unfold(&chain).expect("fit pricing fixture");
+        let fit = unfold(&chain)?;
         for expiry in fit.surface.expiries() {
             let f = expiry.forward();
             let scale = if chain.spec.is_inverse() {
@@ -303,24 +361,25 @@ fn normalized_pricing_uses_contract_specific_premium_units() {
             let switched = log.normalized();
             for (kind, x) in [(Call, 0.9_f64), (Call, 1.0), (Put, 1.05)] {
                 let k = x * f;
-                let price = p.price(kind, k) / scale;
-                let european = p.european_price(kind, k) / scale;
-                let premium = p.early_exercise_premium(kind, k) / scale;
-                assert_eq!(alias.price(kind, x), norm.price(kind, x));
-                assert_eq!(switched.price(kind, x), norm.price(kind, x));
+                let price = p.price(kind, k)? / scale;
+                let european = p.european_price(kind, k)? / scale;
+                let premium = p.early_exercise_premium(kind, k)? / scale;
+                assert_eq!(alias.price(kind, x)?, norm.price(kind, x)?);
+                assert_eq!(switched.price(kind, x)?, norm.price(kind, x)?);
                 for (view, value) in [(&norm, x), (&log, x.ln())] {
-                    assert!((view.price(kind, value) - price).abs() < 1e-10, "{name}");
-                    assert!((view.european_price(kind, value) - european).abs() < 1e-10);
-                    assert!((view.early_exercise_premium(kind, value) - premium).abs() < 1e-10);
+                    assert!((view.price(kind, value)? - price).abs() < 1e-10, "{name}");
+                    assert!((view.european_price(kind, value)? - european).abs() < 1e-10);
+                    assert!((view.early_exercise_premium(kind, value)? - premium).abs() < 1e-10);
                 }
             }
         }
     }
+    Ok(())
 }
 
 #[test]
-fn normalized_batches_preserve_tree_overrides_and_contract_order() {
-    let fit = unfold(&load_fixture("syn_american_discrete_div")).expect("American fit");
+fn normalized_batches_preserve_tree_overrides_and_contract_order() -> Result<()> {
+    let fit = unfold(&load_fixture("syn_american_discrete_div"))?;
     let expiry = fit
         .surface
         .expiry_by_label("2027-01-29")
@@ -329,72 +388,68 @@ fn normalized_batches_preserve_tree_overrides_and_contract_order() {
     let contracts = [(Put, 105.0), (Call, 95.0), (Put, 105.0)];
     let ratios = contracts.map(|(kind, k)| (kind, k / expiry.forward()));
     let logs = ratios.map(|(kind, x)| (kind, x.ln()));
-    let p = expiry
-        .pricer()
-        .with_min_tree_steps(300)
-        .expect("valid steps");
+    let p = expiry.pricer().with_min_tree_steps(300)?;
     let norm = p.normalized();
-    let log = expiry
-        .pricer()
-        .log_moneyness()
-        .with_min_tree_steps(300)
-        .expect("valid steps");
-    let expected = p.prices(&contracts);
-    assert!((expected[1] - expiry.price(Call, 95.0)).abs() > 1e-6);
-    let premium = p.early_exercise_premium(Put, 105.0) / scale;
+    let log = expiry.pricer().log_moneyness().with_min_tree_steps(300)?;
+    let expected = p.prices(&contracts)?;
+    assert!((expected[1] - expiry.price(Call, 95.0)?).abs() > 1e-6);
+    let premium = p.early_exercise_premium(Put, 105.0)? / scale;
     assert!(premium > 0.0);
-    assert!((log.early_exercise_premium(Put, logs[0].1) - premium).abs() < 1e-11);
-    for prices in [norm.prices(&ratios), log.prices(&logs)] {
+    assert!((log.early_exercise_premium(Put, logs[0].1)? - premium).abs() < 1e-11);
+    for prices in [norm.prices(&ratios)?, log.prices(&logs)?] {
         assert_eq!(prices.len(), expected.len());
         for (price, raw) in prices.iter().zip(&expected) {
             assert!((price - raw / scale).abs() < 1e-11);
         }
     }
+    Ok(())
 }
 
 #[test]
-fn european_contracts_have_zero_exercise_premium() {
+fn european_contracts_have_zero_exercise_premium() -> Result<()> {
     for name in [
         "EXT_BIMODAL_EVENT",
         "SYN_CRYPTO_INVERSE_PURE",
         "SYN_FUTURES_STYLE_MARGIN",
     ] {
-        let fit = unfold(&load_fixture(name)).unwrap();
+        let fit = unfold(&load_fixture(name))?;
         for expiry in fit.surface.expiries() {
             let k = expiry.forward();
             let contracts = [(Call, k), (Put, k)];
-            let pricer = expiry.pricer().with_min_tree_steps(300).unwrap();
-            assert_eq!(pricer.prices(&contracts), expiry.prices(&contracts));
+            let pricer = expiry.pricer().with_min_tree_steps(300)?;
+            assert_eq!(pricer.prices(&contracts)?, expiry.prices(&contracts)?);
             for (kind, k) in contracts {
-                assert_eq!(expiry.price(kind, k), expiry.european_price(kind, k));
-                assert_eq!(expiry.early_exercise_premium(kind, k), 0.0);
+                assert_eq!(expiry.price(kind, k)?, expiry.european_price(kind, k)?);
+                assert_eq!(expiry.early_exercise_premium(kind, k)?, 0.0);
             }
         }
     }
+    Ok(())
 }
 
 #[test]
-fn american_futures_use_the_forward_for_immediate_exercise() {
+fn american_futures_use_the_forward_for_immediate_exercise() -> Result<()> {
     let mut chain = load_fixture("SYN_FUTURES_STYLE_MARGIN");
     for premium_style in [Upfront, FuturesStyle] {
         chain.spec = ContractSpec::linear_futures(American, premium_style);
-        let fit = unfold(&chain).unwrap();
+        let fit = unfold(&chain)?;
         for expiry in fit.surface.expiries() {
             let f = expiry.forward();
             let scale = expiry.prepaid_forward().unwrap_or(f);
             let normalized = expiry.pricer().normalized();
             let contracts = [(Call, 0.9 * f), (Put, 1.1 * f)];
-            for ((kind, k), price) in contracts.into_iter().zip(expiry.prices(&contracts)) {
+            for ((kind, k), price) in contracts.into_iter().zip(expiry.prices(&contracts)?) {
                 assert!(price >= (f - k).abs());
-                assert_eq!(price, expiry.price(kind, k));
-                assert!((normalized.price(kind, k / f) - price / scale).abs() < 1e-10);
+                assert_eq!(price, expiry.price(kind, k)?);
+                assert!((normalized.price(kind, k / f)? - price / scale).abs() < 1e-10);
                 assert_eq!(
-                    price - expiry.european_price(kind, k),
-                    expiry.early_exercise_premium(kind, k)
+                    price - expiry.european_price(kind, k)?,
+                    expiry.early_exercise_premium(kind, k)?
                 );
             }
         }
     }
+    Ok(())
 }
 
 #[test]
@@ -487,15 +542,15 @@ fn distribution_endpoints() {
 }
 
 #[test]
-fn test_inverse_parity_and_strike_density_moments() {
+fn test_inverse_parity_and_strike_density_moments() -> Result<()> {
     let chain = load_fixture("SYN_CRYPTO_INVERSE_PURE");
-    let surface = unfold(&chain).unwrap().surface;
+    let surface = unfold(&chain)?.surface;
     for (j, expiry) in surface.expiries().enumerate() {
         let f = expiry.forward();
         let dist = expiry.distribution();
         for k in [0.8 * f, f, 1.2 * f] {
-            let call = expiry.european_price(Call, k);
-            let put = expiry.european_price(Put, k);
+            let call = expiry.european_price(Call, k)?;
+            let put = expiry.european_price(Put, k)?;
             assert!((call - put - (1.0 - k / f)).abs() < 1e-12);
         }
         // Integrate the public strike density independently on a log-strike grid.
@@ -514,6 +569,7 @@ fn test_inverse_parity_and_strike_density_moments() {
         assert!((mass - 1.0).abs() < 1e-5);
         assert!((mean - 1.0).abs() < 1e-5);
     }
+    Ok(())
 }
 
 #[test]
@@ -855,10 +911,54 @@ fn test_skipped_audit_returns_none() {
 }
 
 #[test]
-fn audit_reports_the_tolerance_used_by_each_check() {
-    let fit = unfold(&load_fixture("ext_bimodal_event")).expect("fit");
+fn standalone_checks_reject_bad_quotes_before_scoring_or_counting_pairs() -> Result<()> {
+    for name in ["EXT_BIMODAL_EVENT", "SYN_AMERICAN_DISCRETE_DIV"] {
+        let mut chain = load_fixture(name);
+        let fit = unfold(&chain)?;
+        assert_eq!(
+            evaluate_quote_fit(&fit.surface, &chain, 1e-4)?,
+            fit.diagnostics.quote_fit
+        );
+        assert_eq!(
+            audit_surface(&fit.surface, Some(&chain), 1e-6, 1e-3)?,
+            fit.audit.expect("audit enabled by default")
+        );
+
+        // Identical NaN bits across expiries used to count as a shared strike.
+        for expiry in &mut chain.expiries {
+            expiry.quotes = vec![Quote::put(f64::NAN, 1000.0, 1001.0)];
+        }
+        for err in [
+            evaluate_quote_fit(&fit.surface, &chain, 0.0).expect_err("invalid strike"),
+            audit_surface(&fit.surface, Some(&chain), 1e-6, 1e-3).expect_err("invalid strike"),
+        ] {
+            assert_eq!(err.kind(), ErrorKind::InvalidInput);
+            assert!(err.message().contains("expiries[0].quotes[0]"), "{err}");
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn standalone_checks_validate_tolerances_and_contract_conventions() -> Result<()> {
+    let mut chain = load_fixture("EXT_BIMODAL_EVENT");
+    let surface = unfold(&chain)?.surface;
+    for tol in [-1.0, f64::NAN, f64::INFINITY] {
+        assert_invalid_query(evaluate_quote_fit(&surface, &chain, tol));
+        assert_invalid_query(audit_surface(&surface, None, tol, 0.0));
+        assert_invalid_query(audit_surface(&surface, None, 0.0, tol));
+    }
+    chain.spec = ContractSpec::linear_spot(American);
+    assert_invalid_query(evaluate_quote_fit(&surface, &chain, 0.0));
+    assert_invalid_query(audit_surface(&surface, Some(&chain), 0.0, 0.0));
+    Ok(())
+}
+
+#[test]
+fn audit_reports_the_tolerance_used_by_each_check() -> Result<()> {
+    let fit = unfold(&load_fixture("ext_bimodal_event"))?;
     let tol = 2e-7;
-    let report = audit_surface(&fit.surface, None, tol, 0.05);
+    let report = audit_surface(&fit.surface, None, tol, 0.05)?;
     let shape = report.shape;
     let dist = report.distribution;
     let calendar = report.calendar.expect("two expiries");
@@ -872,6 +972,7 @@ fn audit_reports_the_tolerance_used_by_each_check() {
     assert!(dist.max_mass_error <= dist.tolerance && dist.max_mean_error <= dist.tolerance);
     assert_eq!(calendar.tolerance, tol);
     assert!(calendar.max_violation <= tol);
+    Ok(())
 }
 
 #[test]
@@ -898,9 +999,9 @@ fn calendar_checks_follow_expiry_count_and_contract_spec() {
 }
 
 #[test]
-fn american_calendar_distinguishes_partial_coverage_from_no_comparisons() {
+fn american_calendar_distinguishes_partial_coverage_from_no_comparisons() -> Result<()> {
     let mut chain = load_fixture("syn_american_discrete_div");
-    let fit = unfold(&chain).expect("American spot fit");
+    let fit = unfold(&chain)?;
     let report = fit.audit.expect("audit");
     assert_eq!(
         report.calendar.expect("normalized calendar").checked_pairs,
@@ -919,7 +1020,7 @@ fn american_calendar_distinguishes_partial_coverage_from_no_comparisons() {
         expiry.quotes.retain(|q| q.strike != 77.2);
     }
     for input in [None, Some(&chain)] {
-        let report = audit_surface(&fit.surface, input, 1e-6, 0.05);
+        let report = audit_surface(&fit.surface, input, 1e-6, 0.05)?;
         let calendar = report.american_calendar.as_ref().expect("applicable check");
         assert_eq!((calendar.checked_pairs, calendar.total_pairs), (0, 4));
         assert_eq!(calendar.comparisons, 0);
@@ -939,6 +1040,7 @@ fn american_calendar_distinguishes_partial_coverage_from_no_comparisons() {
             report
         );
     }
+    Ok(())
 }
 
 #[test]
@@ -1165,25 +1267,20 @@ fn empty_dividend_schedule_is_distinct_from_an_inapplicable_one() {
 }
 
 #[test]
-fn test_expiry_iv_strict_inversion() {
+fn test_expiry_iv_strict_inversion() -> Result<()> {
     let chain = load_fixture("EXT_BIMODAL_EVENT");
-    let out = unfold(&chain).expect("bimodal fit");
+    let out = unfold(&chain)?;
     let expiry = out.surface.expiry(0).expect("first fitted expiry");
     let pricer = expiry.pricer().normalized();
     let f0 = expiry.forward();
     let t0 = expiry.maturity();
-    assert_eq!(expiry.atm_iv(), expiry.iv(f0));
-
-    // Non-positive or non-finite strike returns None
-    assert!(expiry.iv(0.0).is_none());
-    assert!(expiry.iv(-10.0).is_none());
-    assert!(expiry.iv(f64::NAN).is_none());
+    assert_eq!(expiry.atm_iv(), expiry.iv(f0)?);
 
     // Whenever iv returns Some(iv), re-pricing with Black-76 matches spline price
     for mult in [0.75, 0.85, 0.95, 1.0, 1.05, 1.15, 1.30] {
         let k = f0 * mult;
-        let c_surf = pricer.european_price(Call, mult);
-        if let Some(iv) = expiry.iv(k) {
+        let c_surf = pricer.european_price(Call, mult)?;
+        if let Some(iv) = expiry.iv(k)? {
             let c_rt = reference_call(mult, iv * iv * t0);
             assert!(
                 (c_rt - c_surf).abs() < 1e-9,
@@ -1191,55 +1288,59 @@ fn test_expiry_iv_strict_inversion() {
             );
         }
         // Smoothed IV always remains finite and positive
-        let iv_sm = expiry.iv_smoothed(k);
+        let iv_sm = expiry.iv_smoothed(k)?;
         assert!(iv_sm.is_finite() && iv_sm > 0.0);
     }
+    Ok(())
 }
 
 #[test]
-fn total_variance_reprices_european_equivalents_across_expiries() {
+fn total_variance_reprices_european_equivalents_across_expiries() -> Result<()> {
     for name in [
         "EXT_BIMODAL_EVENT",
         "SYN_AMERICAN_DISCRETE_DIV",
         "SYN_CRYPTO_INVERSE_PURE",
     ] {
-        let surface = unfold(&load_fixture(name))
-            .expect("fit variance fixture")
-            .surface;
+        let surface = unfold(&load_fixture(name))?.surface;
         for expiry in surface.expiries() {
             let f = expiry.forward();
             let pricer = expiry.pricer().normalized();
-            assert_eq!(expiry.atm_total_variance(), expiry.total_variance(f));
+            assert_eq!(expiry.atm_total_variance(), expiry.total_variance(f)?);
             for x in [0.95, 1.0, 1.05] {
                 let k = f * x;
-                let iv = expiry.iv(k).expect("active strike IV");
-                let w = expiry.total_variance(k).expect("active strike variance");
+                let iv = expiry.iv(k)?.expect("active strike IV");
+                let w = expiry.total_variance(k)?.expect("active strike variance");
                 assert_eq!(w, iv * iv * expiry.maturity());
                 let price = reference_call(x, w);
                 assert!(
-                    (price - pricer.european_price(Call, x)).abs() < 1e-9,
+                    (price - pricer.european_price(Call, x)?).abs() < 1e-9,
                     "{name}, K={k}"
                 );
             }
         }
     }
+    Ok(())
 }
 
 #[test]
-fn total_variance_requires_strict_iv() {
-    let fit = unfold(&load_fixture("SYN_AMERICAN_DISCRETE_DIV")).expect("American fit");
+fn volatility_queries_distinguish_invalid_strikes_from_unavailable_iv() -> Result<()> {
+    let fit = unfold(&load_fixture("SYN_AMERICAN_DISCRETE_DIV"))?;
     let expiry = fit
         .surface
         .expiry_by_label("2027-01-29")
         .expect("listed expiry");
     for strike in [0.0, -1.0, f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
-        assert_eq!(expiry.total_variance(strike), None);
+        assert_invalid_query(expiry.iv(strike));
+        assert_invalid_query(expiry.iv_smoothed(strike));
+        assert_invalid_query(expiry.total_variance(strike));
     }
+
     // The remote wing has zero time value but still admits a smoothed IV.
     let far = expiry.forward() * 1e6;
-    assert!(expiry.iv_smoothed(far).is_finite());
-    assert_eq!(expiry.iv(far), None);
-    assert_eq!(expiry.total_variance(far), None);
+    assert!(expiry.iv_smoothed(far)?.is_finite());
+    assert_eq!(expiry.iv(far)?, None);
+    assert_eq!(expiry.total_variance(far)?, None);
+    Ok(())
 }
 
 fn assert_same_fit_when_relabelled(chain: &OptionChain, relabelled: &OptionChain) {
@@ -1263,11 +1364,13 @@ fn assert_same_fit_when_relabelled(chain: &OptionChain, relabelled: &OptionChain
         base.diagnostics.quote_fit.inside_spread_pct,
         other.diagnostics.quote_fit.inside_spread_pct
     );
-    for (j, expiry) in chain.expiries.iter().enumerate() {
+    let pairs = base.surface.expiries().zip(other.surface.expiries());
+    assert_eq!(pairs.len(), chain.expiries.len());
+    for (expiry, (a, b)) in chain.expiries.iter().zip(pairs) {
         let contracts: Vec<_> = expiry.quotes.iter().map(|r| (r.kind, r.strike)).collect();
         assert_eq!(
-            base.surface.expiry(j).unwrap().prices(&contracts),
-            other.surface.expiry(j).unwrap().prices(&contracts)
+            a.prices(&contracts).expect("original prices"),
+            b.prices(&contracts).expect("relabelled prices")
         );
     }
 }
@@ -1378,7 +1481,7 @@ fn test_quote_selection_rejects_all_for_inverse() {
 }
 
 #[test]
-fn test_quote_selection_preserves_european_carry_and_drives_evaluation() {
+fn test_quote_selection_preserves_european_carry_and_drives_evaluation() -> Result<()> {
     for name in ["EXT_BIMODAL_EVENT", "SYN_FUTURES_STYLE_MARGIN"] {
         let chain = load_fixture(name);
         let fit = |quote_selection| {
@@ -1389,10 +1492,9 @@ fn test_quote_selection_preserves_european_carry_and_drives_evaluation() {
                     ..FitConfig::default()
                 },
             )
-            .unwrap()
         };
-        let all = fit(QuoteSelection::All);
-        let otm = fit(QuoteSelection::OtmOnly);
+        let all = fit(QuoteSelection::All)?;
+        let otm = fit(QuoteSelection::OtmOnly)?;
         assert_eq!(all.surface.quote_selection(), QuoteSelection::All);
         assert_eq!(otm.surface.quote_selection(), QuoteSelection::OtmOnly);
         assert_eq!(
@@ -1417,13 +1519,14 @@ fn test_quote_selection_preserves_european_carry_and_drives_evaluation() {
         assert_eq!(all.diagnostics.quote_fit.n_evaluated_quotes, n_all);
         assert_eq!(otm.diagnostics.quote_fit.n_evaluated_quotes, n_otm);
         assert_eq!(
-            evaluate_quote_fit(&otm.surface, &chain, 0.0).n_evaluated_quotes,
+            evaluate_quote_fit(&otm.surface, &chain, 0.0)?.n_evaluated_quotes,
             n_otm
         );
         println!(
             "{name} evaluated quotes: All={n_all}, OtmOnly={n_otm}, forwards and discounts unchanged"
         );
     }
+    Ok(())
 }
 
 #[test]

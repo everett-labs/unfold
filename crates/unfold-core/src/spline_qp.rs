@@ -724,11 +724,7 @@ impl Surface {
     }
 
     #[inline]
-    pub(crate) fn iv_slice_scalar(&self, j: usize, k: f64) -> Option<f64> {
-        if !k.is_finite() || k <= 0.0 {
-            return None;
-        }
-        let x = k / self.carry.f[j];
+    pub(crate) fn iv_at_ratio(&self, j: usize, x: f64) -> Option<f64> {
         let c = self.normalized_call_at_expiry(j, x);
         let iv_sp = implied_vol_from_normalized_call(x, c, self.times()[j]);
         (iv_sp.is_finite() && iv_sp > 1e-4).then_some(iv_sp)
@@ -738,18 +734,18 @@ impl Surface {
     /// tree.
     #[inline]
     pub(crate) fn iv_for_eep_scalar(&self, j: usize, k: f64) -> f64 {
-        self.iv_slice_scalar(j, k)
-            .unwrap_or_else(|| self.prior.iv(j, (k / self.carry.f[j]).max(1e-12).ln()))
+        let x = k / self.carry.f[j];
+        self.iv_at_ratio(j, x)
+            .unwrap_or_else(|| self.prior.iv(j, x.max(1e-12).ln()))
     }
 
-    /// C1 tail-smoothed European implied volatility at expiry `j` and strike `K`.
+    /// Tail-smoothed European implied volatility at expiry `j` and ratio `K / F`.
     ///
     /// Smoothly blends the spline-implied volatility into the shifted Stage-1 wing prior when
     /// normalized OTM time value falls below `6e-5`, guaranteeing a finite, smooth far-wing IV
     /// curve at the cost of diverging from [`crate::Expiry::european_price`] in the far wings.
     #[inline]
-    pub(crate) fn iv_smoothed_slice_scalar(&self, j: usize, k: f64) -> f64 {
-        let x = k / self.carry.f[j];
+    pub(crate) fn smoothed_iv_at_ratio(&self, j: usize, x: f64) -> f64 {
         let c = self.normalized_call_at_expiry(j, x);
         let otm_tv = if x >= 1.0 { c } else { c - (1.0 - x) };
         let iv_sp = implied_vol_from_normalized_call(x, c, self.times()[j]);

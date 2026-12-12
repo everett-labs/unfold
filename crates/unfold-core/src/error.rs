@@ -33,7 +33,7 @@ pub enum ErrorKind {
     /// Option chain lacks enough valid two-sided quotes or anchors to identify carry, prior, or
     /// surface parameters.
     InsufficientQuotes,
-    /// Input chain, contract specification, or configuration contains invalid values.
+    /// Invalid chain, contract specification, configuration or query argument.
     InvalidInput,
     /// Underlying conic QP / LP solver failed to initialize or converge.
     SolverFailure,
@@ -49,7 +49,7 @@ impl fmt::Display for ErrorKind {
     }
 }
 
-/// A fitting or validation error with a category and a message.
+/// A fitting, validation or query error with a category and a message.
 ///
 /// Use [`Self::kind`] to decide how to handle an error. Format the enclosing
 /// [`Exn`] with `{:?}` to include causes and source locations.

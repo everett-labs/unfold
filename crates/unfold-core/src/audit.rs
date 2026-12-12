@@ -21,8 +21,10 @@ use serde::Serialize;
 
 use crate::chain::OptionChain;
 use crate::chain::OptionKind;
+use crate::error::Result;
 use crate::spline_qp::Surface;
 use crate::spline_qp::find_subinterval_calendar_violations;
+use crate::validation::non_negative;
 
 /// Shape, distribution and calendar checks returned in [`Fit::audit`](crate::Fit::audit).
 ///
@@ -154,32 +156,53 @@ pub struct AmericanCalendarWorst {
 /// For American spot options, `american_tol` sets a minimum tolerance in premium
 /// units. The chain supplies the tick size and listed strikes at matching
 /// maturities. Without a chain, the fixed-strike check has no verdict.
+///
+/// # Errors
+///
+/// Rejects invalid chains, contract conventions that differ from the surface,
+/// negative or non-finite tolerances and failed price queries. A completed
+/// check that finds a violation returns a report with [`AuditReport::passed`] set to `false`.
 pub fn audit_surface(
     surface: &Surface,
     chain: Option<&OptionChain>,
     tol: f64,
     american_tol: f64,
-) -> AuditReport {
+) -> Result<AuditReport> {
+    non_negative("tol", tol)?;
+    non_negative("american_tol", american_tol)?;
+    if let Some(input) = chain {
+        input.validate_for(surface.spec())?;
+    }
+    audit_validated(surface, chain, tol, american_tol)
+}
+
+pub(crate) fn audit_validated(
+    surface: &Surface,
+    chain: Option<&OptionChain>,
+    tol: f64,
+    american_tol: f64,
+) -> Result<AuditReport> {
     let distribution = audit_distribution(surface);
     let shape = audit_shape(surface, distribution.min_density, tol);
     let multiple = surface.n_expiries() > 1;
     let calendar = multiple.then(|| audit_calendar(surface, tol));
     let spec = surface.spec();
     let american_calendar = (multiple && spec.is_american() && !spec.is_futures())
-        .then(|| audit_american_calendar(surface, chain, american_tol));
+        .then(|| audit_american_calendar(surface, chain, american_tol))
+        .transpose()?;
 
     let passed = shape.passed
         && distribution.passed
         && calendar.is_none_or(|c| c.passed)
         && american_calendar.as_ref().and_then(|c| c.passed) != Some(false);
 
-    AuditReport {
+    Ok(AuditReport {
         passed,
         shape,
         distribution,
         calendar,
         american_calendar,
-    }
+    })
 }
 
 fn audit_shape(surface: &Surface, min_density: f64, tolerance: f64) -> ShapeAudit {
@@ -322,7 +345,7 @@ fn audit_american_calendar(
     surface: &Surface,
     chain: Option<&OptionChain>,
     american_tol: f64,
-) -> AmericanCalendarAudit {
+) -> Result<AmericanCalendarAudit> {
     let n = surface.n_expiries();
     let mut checked_pairs = 0;
     let mut comparisons = 0;
@@ -358,19 +381,19 @@ fn audit_american_calendar(
             for kind in [OptionKind::Call, OptionKind::Put] {
                 for &k in &common {
                     comparisons += 1;
-                    let mut lo_v = lo.price_with_steps(kind, k, 75);
-                    let mut hi_v = hi.price_with_steps(kind, k, 75);
+                    let mut lo_v = lo.price_with_steps(kind, k, 75)?;
+                    let mut hi_v = hi.price_with_steps(kind, k, 75)?;
                     let mut inv = lo_v - hi_v;
                     // Re-check any candidate inversion above the noise floor that could set the
                     // reported maximum using even/odd averaged 200/201-step trees, eliminating
                     // O(1/N) binomial sawtooth discretization artifacts.
                     if inv > max_inversion.max(0.1 * tolerance) {
-                        lo_v = 0.5
-                            * (lo.price_with_steps(kind, k, 200)
-                                + lo.price_with_steps(kind, k, 201));
-                        hi_v = 0.5
-                            * (hi.price_with_steps(kind, k, 200)
-                                + hi.price_with_steps(kind, k, 201));
+                        lo_v = lo
+                            .price_with_steps(kind, k, 200)?
+                            .midpoint(lo.price_with_steps(kind, k, 201)?);
+                        hi_v = hi
+                            .price_with_steps(kind, k, 200)?
+                            .midpoint(hi.price_with_steps(kind, k, 201)?);
                         inv = lo_v - hi_v;
                     }
                     if inv > max_inversion {
@@ -393,7 +416,7 @@ fn audit_american_calendar(
     }
 
     let max_violation = (comparisons > 0).then_some(max_inversion);
-    AmericanCalendarAudit {
+    Ok(AmericanCalendarAudit {
         passed: max_violation.map(|v| v <= tolerance),
         tolerance,
         max_violation,
@@ -401,5 +424,5 @@ fn audit_american_calendar(
         total_pairs: n - 1,
         comparisons,
         worst,
-    }
+    })
 }

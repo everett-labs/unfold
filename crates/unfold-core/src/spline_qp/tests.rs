@@ -46,7 +46,7 @@ fn distribution_matches_call_slopes_between_knots() {
                 // The central difference of a cubic at half and quarter widths
                 // gives its exact midpoint slope by Richardson extrapolation.
                 let x = 0.5 * (pair[0] + pair[1]);
-                let call = |z| pricer.european_price(Call, z);
+                let call = |z| pricer.european_price(Call, z).expect("in-grid moneyness");
                 let slope = |h| (call(x + h) - call(x - h)) / (2.0 * h);
                 let h = (pair[1] - pair[0]) * 0.5;
                 let derivative = (4.0 * slope(h * 0.5) - slope(h)) / 3.0;
@@ -137,7 +137,7 @@ fn test_engine_anchors_only_the_requested_fit() -> crate::Result<()> {
     let anchored = engine.fit_anchored(&chain, &previous)?.surface;
     let again = engine.fit(&chain)?.surface;
     assert_same_nodes(&plain, &again);
-    let [target, fresh, adjusted] = [&previous, &plain, &anchored].map(|surface| {
+    let atm_call = |surface: &Surface| {
         surface
             .expiries()
             .next()
@@ -145,7 +145,10 @@ fn test_engine_anchors_only_the_requested_fit() -> crate::Result<()> {
             .pricer()
             .normalized()
             .european_price(Call, 1.0)
-    });
+    };
+    let target = atm_call(&previous)?;
+    let fresh = atm_call(&plain)?;
+    let adjusted = atm_call(&anchored)?;
     assert!((adjusted - target).abs() < (fresh - target).abs());
     println!(
         "ATM normalized call, previous={target:.10}, plain={fresh:.10}, anchored={adjusted:.10}"

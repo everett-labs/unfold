@@ -385,6 +385,16 @@ impl OptionChain {
         self.validated_expiries().map(|_| ())
     }
 
+    /// Validate a separate snapshot before comparing it to a fitted surface.
+    pub(crate) fn validate_for(&self, spec: ContractSpec) -> Result<()> {
+        if self.spec != spec {
+            exn::bail!(UnfoldError::invalid_input(
+                "the chain and surface must have the same ContractSpec"
+            ));
+        }
+        self.validate()
+    }
+
     fn validated_expiries(&self) -> Result<Vec<&ExpiryQuotes>> {
         if self.expiries.is_empty() {
             exn::bail!(UnfoldError::insufficient_quotes("empty option chain"));
