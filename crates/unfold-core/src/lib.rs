@@ -64,6 +64,7 @@ pub use error::Exn;
 pub use error::Result;
 pub use error::UnfoldError;
 pub use expiry::Expiry;
+pub use expiry::Pricer;
 pub use prior::PriorConfig;
 pub use prior::WingPrior;
 pub use spline_qp::SplineConfig;

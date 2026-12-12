@@ -26,6 +26,8 @@ use std::path::PathBuf;
 
 use serde::Deserialize;
 use unfold_core::OptionChain;
+use unfold_core::OptionKind::Call;
+use unfold_core::OptionKind::Put;
 use unfold_core::black::normalized_call_from_w;
 use unfold_core::unfold;
 
@@ -184,7 +186,7 @@ fn verify_fixture(path: &Path) -> Result<(), String> {
             if let Some(d) = carry.discount_factors() {
                 d[j]
             } else {
-                let scale = out.surface.european_price_slice_scalar(j, 0.0, true);
+                let scale = out.surface.expiry(j).unwrap().european_price(Call, 0.0);
                 if fx.input.spec.is_inverse() {
                     scale
                 } else {
@@ -266,7 +268,7 @@ fn verify_fixture(path: &Path) -> Result<(), String> {
         for (i, (&k, &x)) in sl.k.iter().zip(&sl.x).enumerate() {
             let c_got = out.surface.normalized_call_slice_scalar(j, x);
             let d_got = out.surface.density_slice_scalar(j, x);
-            let iv_got = out.surface.iv_slice_scalar(j, k).unwrap_or(f64::NAN);
+            let iv_got = out.surface.expiry(j).unwrap().iv(k).unwrap_or(f64::NAN);
             if iv_got.is_finite() {
                 let x_actual = k / forwards[j];
                 let c_actual = out.surface.normalized_call_slice_scalar(j, x_actual);
@@ -298,9 +300,12 @@ fn verify_fixture(path: &Path) -> Result<(), String> {
             );
         }
         if let (Some(is_c), Some(am_exp)) = (&sl.otm_is_call, &sl.american_price_otm) {
-            let contracts: Vec<(f64, bool)> =
-                sl.k.iter().copied().zip(is_c.iter().copied()).collect();
-            let am_got = out.surface.american_price_slice_batch(j, &contracts, 75);
+            let contracts: Vec<_> =
+                sl.k.iter()
+                    .zip(is_c)
+                    .map(|(&k, &is_call)| (if is_call { Call } else { Put }, k))
+                    .collect();
+            let am_got = out.surface.expiry(j).unwrap().prices(&contracts);
             for i in 0..contracts.len() {
                 let err_t = (am_got[i] - am_exp[i]).abs() / fx.input.tick;
                 update_max_checked(&mut max_am_t, err_t, "American price err", &mut errs);
@@ -389,15 +394,10 @@ fn verify_fixture(path: &Path) -> Result<(), String> {
         }
     }
     if extra.require_right_skew {
-        let f0 = forwards[0];
-        let iv_lo = out
-            .surface
-            .iv_slice_scalar(0, 0.90 * f0)
-            .unwrap_or(f64::NAN);
-        let iv_hi = out
-            .surface
-            .iv_slice_scalar(0, 1.15 * f0)
-            .unwrap_or(f64::NAN);
+        let expiry = out.surface.expiry(0).unwrap();
+        let f0 = expiry.forward();
+        let iv_lo = expiry.iv(0.90 * f0).unwrap_or(f64::NAN);
+        let iv_hi = expiry.iv(1.15 * f0).unwrap_or(f64::NAN);
         if !iv_hi.is_finite() || !iv_lo.is_finite() || iv_hi <= iv_lo {
             errs.push(format!(
                 "expected right skew (iv_hi={iv_hi:.4} <= iv_lo={iv_lo:.4})"

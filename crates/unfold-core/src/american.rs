@@ -68,20 +68,23 @@ impl AmericanConfig {
                 self.max_iterations
             )));
         }
-        if self.min_tree_steps < 2 {
-            bail!(UnfoldError::invalid_input(format!(
-                "american.min_tree_steps must be at least 2, got {}",
-                self.min_tree_steps
-            )));
-        }
-        if Layout::array::<f64>(self.min_tree_steps.saturating_add(1)).is_err() {
-            bail!(UnfoldError::invalid_input(format!(
-                "american.min_tree_steps is too large for the time grid, got {}",
-                self.min_tree_steps
-            )));
-        }
+        validate_tree_steps(self.min_tree_steps)?;
         non_negative("american.premium_tolerance", self.premium_tolerance)
     }
+}
+
+pub(crate) fn validate_tree_steps(steps: usize) -> Result<()> {
+    if steps < 2 {
+        bail!(UnfoldError::invalid_input(format!(
+            "american.min_tree_steps must be at least 2, got {steps}"
+        )));
+    }
+    if Layout::array::<f64>(steps.saturating_add(1)).is_err() {
+        bail!(UnfoldError::invalid_input(format!(
+            "american.min_tree_steps is too large for the time grid, got {steps}"
+        )));
+    }
+    Ok(())
 }
 
 pub(crate) fn spot_tree_steps(min_steps: usize, maturity: f64) -> usize {

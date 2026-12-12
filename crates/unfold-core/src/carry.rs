@@ -27,6 +27,7 @@ use clarabel::solver::SupportedConeT;
 use exn::ResultExt;
 use exn::bail;
 
+use crate::american::CarryScheduleRef;
 use crate::black::interp_clamped;
 use crate::chain::ContractSpec;
 use crate::chain::PreparedChain;
@@ -266,25 +267,23 @@ impl CarryCurve {
         (yield_rate, cash_flows)
     }
 
-    /// Return time-consistent `(t_knots, D_knots, A_tilde_knots)` starting at `t = 0`.
-    pub(crate) fn term_schedule(&self) -> (Vec<f64>, Vec<f64>, Vec<f64>) {
+    /// The tree grid starts at zero and contains each fitted maturity.
+    pub(crate) fn tree_schedule<'a>(&self, times: &'a [f64]) -> CarryScheduleRef<'a> {
+        debug_assert_eq!(&times[1..], self.maturities());
         let n = self.times.len();
-        let mut t_k = Vec::with_capacity(n + 1);
         let mut d_k = Vec::with_capacity(n + 1);
         let mut at_k = Vec::with_capacity(n + 1);
-        t_k.push(0.0);
         d_k.push(1.0);
         at_k.push(self.s0);
         let mut cum_div = 0.0;
         for j in 0..n {
-            t_k.push(self.times[j]);
             d_k.push(self.d[j]);
             if let Some(schedule) = self.dividends() {
                 cum_div += schedule.pv_steps[j];
             }
             at_k.push(self.a[j] + cum_div);
         }
-        (t_k, d_k, at_k)
+        CarryScheduleRef::new(times, &d_k, &at_k)
     }
 }
 

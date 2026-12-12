@@ -181,25 +181,24 @@ pub fn audit_surface(
             if common.is_empty() {
                 continue;
             }
-            for &is_call in &[true, false] {
-                let contracts: Vec<(f64, bool)> = common.iter().map(|&k| (k, is_call)).collect();
-                let p_lo = surface.american_price_slice_batch(j, &contracts, 75);
-                let p_hi = surface.american_price_slice_batch(j + 1, &contracts, 75);
-                for i in 0..common.len() {
-                    let mut lo_v = p_lo[i];
-                    let mut hi_v = p_hi[i];
+            // Keep the audit independent of the fit's tree discretization.
+            let lo = surface.expiry(j).unwrap().pricer();
+            let hi = surface.expiry(j + 1).unwrap().pricer();
+            for kind in [OptionKind::Call, OptionKind::Put] {
+                for &k in &common {
+                    let mut lo_v = lo.price_with_steps(kind, k, 75);
+                    let mut hi_v = hi.price_with_steps(kind, k, 75);
                     let mut inv = lo_v - hi_v;
                     // Re-check any candidate inversion above the noise floor that could set the
                     // reported maximum using even/odd averaged 200/201-step trees, eliminating
                     // O(1/N) binomial sawtooth discretization artifacts.
                     if inv > max_amer_cal_viol.max(0.1 * eff_amer_tol) {
-                        let k = common[i];
                         lo_v = 0.5
-                            * (surface.american_price_slice_scalar(j, k, is_call, 200)
-                                + surface.american_price_slice_scalar(j, k, is_call, 201));
+                            * (lo.price_with_steps(kind, k, 200)
+                                + lo.price_with_steps(kind, k, 201));
                         hi_v = 0.5
-                            * (surface.american_price_slice_scalar(j + 1, k, is_call, 200)
-                                + surface.american_price_slice_scalar(j + 1, k, is_call, 201));
+                            * (hi.price_with_steps(kind, k, 200)
+                                + hi.price_with_steps(kind, k, 201));
                         inv = lo_v - hi_v;
                     }
                     if inv > max_amer_cal_viol {
@@ -209,12 +208,8 @@ pub fn audit_surface(
                             expiry_hi_index: j + 1,
                             expiry_lo: labels[j].clone(),
                             expiry_hi: labels[j + 1].clone(),
-                            strike: common[i],
-                            kind: if is_call {
-                                OptionKind::Call
-                            } else {
-                                OptionKind::Put
-                            },
+                            strike: k,
+                            kind,
                             price_lo: lo_v,
                             price_hi: hi_v,
                             inversion: inv,

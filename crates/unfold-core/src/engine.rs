@@ -21,7 +21,6 @@ use serde::Deserialize;
 use serde::Serialize;
 
 use crate::american::AmericanConfig;
-use crate::american::CarryScheduleRef;
 use crate::american::american_eep_single;
 use crate::american::spot_tree_steps;
 use crate::audit::AuditReport;
@@ -167,12 +166,11 @@ pub struct QuoteFitMetrics {
     pub max_outside_price: f64,
 }
 
-/// Evaluate bid/ask interval fit against market quotes.
+/// Evaluate bid/ask interval fit using the surface’s fitted pricing settings.
 pub fn evaluate_quote_fit(
     surface: &Surface,
     chain: &OptionChain,
     tol_ticks: f64,
-    min_tree_steps: usize,
 ) -> QuoteFitMetrics {
     let selection = surface.resolved_quote_selection();
     let mut vt2: Vec<f64> = Vec::new();
@@ -186,20 +184,10 @@ pub fn evaluate_quote_fit(
             continue;
         };
         let rows = &expiry.quotes;
-        let contracts: Vec<_> = rows
-            .iter()
-            .map(|r| (r.strike, r.kind == OptionKind::Call))
-            .collect();
-        let model_px = if surface.spec().is_american() {
-            surface.american_price_slice_batch(j, &contracts, min_tree_steps)
-        } else {
-            contracts
-                .iter()
-                .map(|&(k, ic)| surface.european_price_slice_scalar(j, k, ic))
-                .collect()
-        };
-
-        let fj = surface.carry().f[j];
+        let fitted = surface.expiry(j).unwrap();
+        let contracts: Vec<_> = rows.iter().map(|r| (r.kind, r.strike)).collect();
+        let model_px = fitted.prices(&contracts);
+        let fj = fitted.forward();
         for (r, px) in rows.iter().zip(model_px) {
             if !selection.includes(r.kind == OptionKind::Call, r.strike / fj) {
                 continue;
@@ -333,8 +321,8 @@ impl Engine {
         let compute_eep_for_carry = |carry_cur: &CarryCurve, ref_surf: &Surface| {
             let mut result = vec![0.0; chain.rows.len()];
 
-            let (tk, dk, atk) = carry_cur.term_schedule();
-            let cs_opt = (!spec.is_futures()).then(|| CarryScheduleRef::new(&tk, &dk, &atk));
+            let cs_opt =
+                (!spec.is_futures()).then(|| carry_cur.tree_schedule(&ref_surf.t_knots_all));
 
             let mut start = 0;
             for (j, expiry) in chain.expiries.iter().enumerate() {
@@ -441,6 +429,7 @@ impl Engine {
                 &carry,
                 &prior,
                 &spline_cfg,
+                cfg.american.min_tree_steps,
                 selection,
                 premiums.as_deref(),
                 anchor,
@@ -469,7 +458,7 @@ impl Engine {
         };
         let audit_ms = t0.elapsed().as_secs_f64() * 1000.0;
 
-        let qfit = evaluate_quote_fit(&surface, input, 1e-4, cfg.american.min_tree_steps);
+        let qfit = evaluate_quote_fit(&surface, input, 1e-4);
         let total_ms = t_start.elapsed().as_secs_f64() * 1000.0;
 
         let diagnostics = Diagnostics {

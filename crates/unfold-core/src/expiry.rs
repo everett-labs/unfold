@@ -14,9 +14,14 @@
 
 //! Borrowed views of fitted expiries.
 
+mod pricer;
+
 use std::fmt;
 
+pub use pricer::Pricer;
+
 use crate::carry::CarrySource;
+use crate::chain::OptionKind;
 use crate::spline_qp::Surface;
 
 /// One fitted expiry, borrowed from a [`Surface`].
@@ -107,6 +112,60 @@ impl<'a> Expiry<'a> {
     /// How the forward at this maturity was obtained.
     pub fn carry_source(&self) -> CarrySource {
         self.surface.carry().sources()[self.index]
+    }
+
+    /// Create a reusable pricer with the fit's minimum tree size.
+    pub fn pricer(&self) -> Pricer<'a> {
+        Pricer::new(*self)
+    }
+
+    /// Price with the contract's exercise style and the fit's pricing settings.
+    pub fn price(&self, kind: OptionKind, strike: f64) -> f64 {
+        self.pricer().price(kind, strike)
+    }
+
+    /// Price (kind, strike) pairs in input order, sharing the tree schedules.
+    pub fn prices(&self, contracts: &[(OptionKind, f64)]) -> Vec<f64> {
+        self.pricer().prices(contracts)
+    }
+
+    /// Price assuming European exercise, even for an American contract.
+    pub fn european_price(&self, kind: OptionKind, strike: f64) -> f64 {
+        let x = strike / self.forward();
+        let call = self.surface.normalized_call_slice_scalar(self.index, x);
+        let normalized = match kind {
+            OptionKind::Call => call,
+            OptionKind::Put => call + x - 1.0,
+        };
+        let scale = if self.surface.spec().is_inverse() {
+            1.0
+        } else {
+            self.surface.carry().a[self.index]
+        };
+        scale * normalized
+    }
+
+    /// Contract price minus [`Self::european_price`]. Zero for European contracts.
+    pub fn early_exercise_premium(&self, kind: OptionKind, strike: f64) -> f64 {
+        self.pricer().early_exercise_premium(kind, strike)
+    }
+
+    /// Annualized Black-76 IV implied by [`Self::european_price`], including for
+    /// American contracts. Returns `None` for invalid strikes, negligible time value
+    /// or failed inversion. No wing prior is substituted.
+    pub fn iv(&self, strike: f64) -> Option<f64> {
+        self.surface.iv_slice_scalar(self.index, strike)
+    }
+
+    /// Strict implied volatility at the forward strike.
+    pub fn atm_iv(&self) -> Option<f64> {
+        self.iv(self.forward())
+    }
+
+    /// European-equivalent IV for a positive strike, blending into the wing prior
+    /// at low time value. Far-wing values may diverge from [`Self::iv`].
+    pub fn iv_smoothed(&self, strike: f64) -> f64 {
+        self.surface.iv_smoothed_slice_scalar(self.index, strike)
     }
 }
 

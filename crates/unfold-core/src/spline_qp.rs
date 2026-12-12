@@ -26,9 +26,6 @@ use clarabel::solver::SupportedConeT;
 use exn::ResultExt;
 use exn::bail;
 
-use crate::american::CarryScheduleRef;
-use crate::american::american_eep_single;
-use crate::american::spot_tree_steps;
 use crate::black::implied_vol_from_normalized_call;
 use crate::black::normalized_call_from_w;
 use crate::black::normalized_vega_sigma;
@@ -269,6 +266,7 @@ pub(crate) fn build_common_x_grid(
 #[derive(Debug, Clone)]
 pub struct Surface {
     carry: CarryCurve,
+    pub(crate) min_tree_steps: usize,
     x_grid: Vec<f64>,
     h: Vec<f64>,
     /// Row-major `n_expiries x n_grid` normalized call values `c_j(x_m)`.
@@ -289,13 +287,14 @@ pub struct Surface {
     tail_delta_r: Vec<f64>,
     /// Precomputed expiry-independent ATM variance clock `W_atm` of length `n_expiries + 1`.
     w_atm: Vec<f64>,
-    t_knots_all: Vec<f64>,
+    pub(crate) t_knots_all: Vec<f64>,
 }
 
 impl Surface {
     #[expect(clippy::too_many_arguments)]
     pub(crate) fn new(
         carry: CarryCurve,
+        min_tree_steps: usize,
         x_grid: Vec<f64>,
         c_nodes: Vec<f64>,
         mut f_nodes: Vec<f64>,
@@ -333,6 +332,7 @@ impl Surface {
 
         let mut surf = Self {
             carry,
+            min_tree_steps,
             x_grid,
             h,
             c_nodes,
@@ -680,15 +680,8 @@ impl Surface {
             + alpha * self.normalized_call_slice_scalar(hi, x)
     }
 
-    /// Strict European implied volatility inverted directly from the fitted spline price
-    /// `c_j(K/F)`.
-    ///
-    /// Returns `None` if `K <= 0`, the spline has negligible/zero time value in the extreme wings,
-    /// or Black-76 inversion fails. Unlike [`Self::iv_smoothed_slice_scalar`], this never blends
-    /// with or silently falls back to the Stage-1 wing prior, so `Some(iv)` is always consistent
-    /// with [`Self::european_price_slice_scalar`].
     #[inline]
-    pub fn iv_slice_scalar(&self, j: usize, k: f64) -> Option<f64> {
+    pub(crate) fn iv_slice_scalar(&self, j: usize, k: f64) -> Option<f64> {
         if !k.is_finite() || k <= 0.0 {
             return None;
         }
@@ -710,9 +703,9 @@ impl Surface {
     ///
     /// Smoothly blends the spline-implied volatility into the shifted Stage-1 wing prior when
     /// normalized OTM time value falls below `6e-5`, guaranteeing a finite, smooth far-wing IV
-    /// curve at the cost of diverging from [`Self::european_price_slice_scalar`] in the far wings.
+    /// curve at the cost of diverging from [`crate::Expiry::european_price`] in the far wings.
     #[inline]
-    pub fn iv_smoothed_slice_scalar(&self, j: usize, k: f64) -> f64 {
+    pub(crate) fn iv_smoothed_slice_scalar(&self, j: usize, k: f64) -> f64 {
         let x = k / self.carry.f[j];
         let c = self.normalized_call_slice_scalar(j, x);
         let otm_tv = if x >= 1.0 { c } else { c - (1.0 - x) };
@@ -733,171 +726,10 @@ impl Surface {
         blend * iv_sp_safe + (1.0 - blend) * iv_tail
     }
 
-    /// European option price at expiry `j`, strike `K`, call/put flag.
-    #[inline]
-    pub fn european_price_slice_scalar(&self, j: usize, k: f64, is_call: bool) -> f64 {
-        let x = k / self.carry.f[j];
-        let c = self.normalized_call_slice_scalar(j, x);
-        let norm = if is_call { c } else { c + x - 1.0 };
-        let scale = if self.spec.is_inverse() {
-            1.0
-        } else {
-            self.carry.a[j]
-        };
-        scale * norm
-    }
-
     /// Expiry-consistent ATM variance clock `(T[0..=j+1], W_atm[0..=j+1])` up to expiry `j`.
     #[inline]
     pub fn atm_var_schedule(&self, j: usize) -> (&[f64], &[f64]) {
         (&self.t_knots_all[..(j + 2)], &self.w_atm[..(j + 2)])
-    }
-
-    /// American option price at expiry `j`, strike `K` (falls back to European for European specs).
-    pub fn american_price_slice_scalar(
-        &self,
-        j: usize,
-        k: f64,
-        is_call: bool,
-        n_steps: usize,
-    ) -> f64 {
-        let v_euro = self.european_price_slice_scalar(j, k, is_call);
-        if !self.spec.is_american() {
-            return v_euro;
-        }
-        let sigma = self.iv_for_eep_scalar(j, k);
-        let t_j = self.times()[j];
-        if self.spec.is_futures() {
-            let f_j = self.carry.f[j];
-            let r_j = self.carry.r[j];
-            let (_, _, eep) = american_eep_single(
-                f_j,
-                k,
-                t_j,
-                r_j,
-                r_j,
-                sigma,
-                is_call,
-                n_steps,
-                &[],
-                Some(f_j),
-                None,
-                None,
-            );
-            let intr = if is_call {
-                (f_j - k).max(0.0)
-            } else {
-                (k - f_j).max(0.0)
-            };
-            return (v_euro + eep).max(intr);
-        }
-
-        let (q_use, divs) = self.carry.tree_dividends(j);
-        let eff_steps = spot_tree_steps(n_steps, t_j);
-        let (tk, dk, atk) = self.carry.term_schedule();
-        let cs = CarryScheduleRef::new(&tk, &dk, &atk);
-        let var_sched = (j > 0).then(|| self.atm_var_schedule(j));
-        let (_, _, eep) = american_eep_single(
-            self.carry.s0,
-            k,
-            t_j,
-            self.carry.r[j],
-            q_use,
-            sigma,
-            is_call,
-            eff_steps,
-            &divs,
-            Some(self.carry.f[j]),
-            Some(&cs),
-            var_sched,
-        );
-        let intr = if is_call {
-            (self.carry.s0 - k).max(0.0)
-        } else {
-            (k - self.carry.s0).max(0.0)
-        };
-        (v_euro + eep).max(intr)
-    }
-
-    /// Batch helper for pricing `(strike, is_call)` pairs at expiry `j` (shares CarryScheduleRef).
-    pub fn american_price_slice_batch(
-        &self,
-        j: usize,
-        contracts: &[(f64, bool)],
-        n_steps: usize,
-    ) -> Vec<f64> {
-        if !self.spec.is_american() {
-            return contracts
-                .iter()
-                .map(|&(k, ic)| self.european_price_slice_scalar(j, k, ic))
-                .collect();
-        }
-        let t_j = self.times()[j];
-        if self.spec.is_futures() {
-            let f_j = self.carry.f[j];
-            let r_j = self.carry.r[j];
-            return contracts
-                .iter()
-                .map(|&(k, ic)| {
-                    let v_euro = self.european_price_slice_scalar(j, k, ic);
-                    let sig = self.iv_for_eep_scalar(j, k);
-                    let (_, _, eep) = american_eep_single(
-                        f_j,
-                        k,
-                        t_j,
-                        r_j,
-                        r_j,
-                        sig,
-                        ic,
-                        n_steps,
-                        &[],
-                        Some(f_j),
-                        None,
-                        None,
-                    );
-                    let intr = if ic {
-                        (f_j - k).max(0.0)
-                    } else {
-                        (k - f_j).max(0.0)
-                    };
-                    (v_euro + eep).max(intr)
-                })
-                .collect();
-        }
-
-        let (q_use, divs) = self.carry.tree_dividends(j);
-        let eff_steps = spot_tree_steps(n_steps, t_j);
-        let (tk, dk, atk) = self.carry.term_schedule();
-        let cs = CarryScheduleRef::new(&tk, &dk, &atk);
-
-        let var_sched = (j > 0).then(|| self.atm_var_schedule(j));
-        contracts
-            .iter()
-            .map(|&(k, ic)| {
-                let v_euro = self.european_price_slice_scalar(j, k, ic);
-                let sig = self.iv_for_eep_scalar(j, k);
-                let (_, _, eep) = american_eep_single(
-                    self.carry.s0,
-                    k,
-                    t_j,
-                    self.carry.r[j],
-                    q_use,
-                    sig,
-                    ic,
-                    eff_steps,
-                    &divs,
-                    Some(self.carry.f[j]),
-                    Some(&cs),
-                    var_sched,
-                );
-                let intr = if ic {
-                    (self.carry.s0 - k).max(0.0)
-                } else {
-                    (k - self.carry.s0).max(0.0)
-                };
-                (v_euro + eep).max(intr)
-            })
-            .collect()
     }
 }
 
@@ -959,11 +791,13 @@ pub fn find_subinterval_calendar_violations(
 }
 
 /// Solve the joint multi-maturity Sparse C2 Cubic Spline Convex QP via Clarabel.
+#[expect(clippy::too_many_arguments)]
 pub(crate) fn solve_spline_qp(
     chain: &PreparedChain,
     carry: &CarryCurve,
     prior: &WingPrior,
     cfg: &SplineConfig,
+    min_tree_steps: usize,
     quote_selection: ResolvedQuoteSelection,
     premiums: Option<&[f64]>,
     anchor: Option<&Surface>,
@@ -1723,6 +1557,7 @@ pub(crate) fn solve_spline_qp(
 
     let surface = Surface::new(
         carry.clone(),
+        min_tree_steps,
         x_grid,
         c_nodes,
         f_nodes,

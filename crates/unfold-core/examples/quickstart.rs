@@ -39,8 +39,9 @@ fn main() -> unfold_core::Result<()> {
     let chain = OptionChain::new(spec, tick_size, vec![expiry]);
     let out = unfold(&chain)?;
 
-    let f = out.surface.carry().forwards()[0];
-    let iv = out.surface.iv_slice_scalar(0, f);
+    let expiry = out.surface.expiry(0).unwrap();
+    let f = expiry.forward();
+    let iv = expiry.atm_iv();
     let density = out.surface.density_at_strike_scalar(0, f);
     println!("forward={f:.2}, iv={iv:.4?}, density={density:.4}");
     Ok(())

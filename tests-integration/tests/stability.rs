@@ -53,13 +53,12 @@ fn load_fixture(name: &str) -> OptionChain {
 
 fn active_iv_grid(surf: &unfold_core::Surface, j: usize) -> Vec<f64> {
     let s_atm = surf.prior().theta[j].max(1e-8).sqrt();
-    let fj = surf.carry().forwards()[j];
+    let expiry = surf.expiry(j).unwrap();
+    let fj = expiry.forward();
     (0..31)
         .map(|i| {
             let k = -1.5 * s_atm + (3.0 * s_atm) * (i as f64 / 30.0);
-            surf.iv_slice_scalar(j, fj * k.exp())
-                .expect("active-band IV must invert")
-                * 100.0
+            expiry.iv(fj * k.exp()).expect("active-band IV must invert") * 100.0
         })
         .collect()
 }
