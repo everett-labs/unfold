@@ -398,6 +398,53 @@ impl ExpiryQuotes {
         }
     }
 
+    fn validate_terms(&self, j: usize, spec: ContractSpec) -> Result<()> {
+        if !positive(self.maturity) || self.public_forward.is_some_and(|v| !positive(v)) {
+            exn::bail!(UnfoldError::invalid_input(format!(
+                "expiries[{j}]: maturity and any supplied forward must be finite and positive"
+            )));
+        }
+        if self.public_forward.is_some() && !(spec.is_futures() || spec.is_inverse()) {
+            exn::bail!(UnfoldError::invalid_input(format!(
+                "expiries[{j}]: public_forward requires futures or inverse settlement"
+            )));
+        }
+        Ok(())
+    }
+
+    fn validate_quotes(&self, j: usize) -> Result<()> {
+        if self.quotes.is_empty() {
+            exn::bail!(UnfoldError::invalid_input(format!(
+                "expiries[{j}]: no quotes"
+            )));
+        }
+        let mut contracts = HashSet::with_capacity(self.quotes.len());
+        for (i, quote) in self.quotes.iter().enumerate() {
+            let invalid = |reason: &str| {
+                UnfoldError::invalid_input(format!(
+                    "expiries[{j}].quotes[{i}] ({:?}, strike {}): {reason}",
+                    quote.kind, quote.strike
+                ))
+            };
+            if !positive(quote.strike) || quote.tick.is_some_and(|v| !positive(v)) {
+                exn::bail!(invalid("strike and tick must be finite and positive"));
+            }
+            if quote.bid.is_none() && quote.ask.is_none() {
+                exn::bail!(invalid("missing both bid and ask"));
+            }
+            if quote.bid.is_some_and(|v| !positive(v)) || quote.ask.is_some_and(|v| !positive(v)) {
+                exn::bail!(invalid("supplied bid and ask must be finite and positive"));
+            }
+            if matches!((quote.bid, quote.ask), (Some(bid), Some(ask)) if bid > ask) {
+                exn::bail!(invalid("bid exceeds ask"));
+            }
+            if !contracts.insert((quote.strike.to_bits(), quote.kind)) {
+                exn::bail!(invalid("duplicate contract"));
+            }
+        }
+        Ok(())
+    }
+
     // Use the same tolerance for duplicate detection and scoring a separate snapshot.
     pub(crate) fn matches_maturity(&self, years: f64) -> bool {
         (self.maturity - years).abs() <= 1e-12
@@ -479,21 +526,12 @@ impl OptionChain {
             ));
         }
 
+        // Validate in input order. Carry the original indices through sorting
+        // so even duplicate maturities point back to the caller's snapshot.
         let mut labels = HashSet::new();
         let mut sorted = Vec::with_capacity(self.expiries.len());
         for (j, expiry) in self.expiries.iter().enumerate() {
-            if !positive(expiry.maturity) || expiry.public_forward.is_some_and(|v| !positive(v)) {
-                exn::bail!(UnfoldError::invalid_input(format!(
-                    "expiries[{j}]: maturity and any supplied forward must be finite and positive"
-                )));
-            }
-            if expiry.public_forward.is_some()
-                && !(self.spec.is_futures() || self.spec.is_inverse())
-            {
-                exn::bail!(UnfoldError::invalid_input(format!(
-                    "expiries[{j}]: public_forward requires futures or inverse settlement"
-                )));
-            }
+            expiry.validate_terms(j, self.spec)?;
             if let Some(label) = &expiry.label {
                 if label.trim().is_empty() || !labels.insert(label) {
                     exn::bail!(UnfoldError::invalid_input(format!(
@@ -501,38 +539,10 @@ impl OptionChain {
                     )));
                 }
             }
-            if expiry.quotes.is_empty() {
-                exn::bail!(UnfoldError::invalid_input(format!(
-                    "expiries[{j}]: no quotes"
-                )));
-            }
-            let mut contracts = HashSet::with_capacity(expiry.quotes.len());
-            for (i, q) in expiry.quotes.iter().enumerate() {
-                let invalid = |reason: &str| {
-                    UnfoldError::invalid_input(format!(
-                        "expiries[{j}].quotes[{i}] ({:?}, strike {}): {reason}",
-                        q.kind, q.strike
-                    ))
-                };
-                if !positive(q.strike) || q.tick.is_some_and(|v| !positive(v)) {
-                    exn::bail!(invalid("strike and tick must be finite and positive"));
-                }
-                if q.bid.is_none() && q.ask.is_none() {
-                    exn::bail!(invalid("missing both bid and ask"));
-                }
-                if q.bid.is_some_and(|v| !positive(v)) || q.ask.is_some_and(|v| !positive(v)) {
-                    exn::bail!(invalid("supplied bid and ask must be finite and positive"));
-                }
-                if matches!((q.bid, q.ask), (Some(b), Some(a)) if b > a) {
-                    exn::bail!(invalid("bid exceeds ask"));
-                }
-                if !contracts.insert((q.strike.to_bits(), q.kind)) {
-                    exn::bail!(invalid("duplicate contract"));
-                }
-            }
+            expiry.validate_quotes(j)?;
             sorted.push((j, expiry));
         }
-        sorted.sort_by(|a, b| a.1.maturity.total_cmp(&b.1.maturity));
+        sorted.sort_by(|(_, a), (_, b)| a.maturity.total_cmp(&b.maturity));
         for pair in sorted.windows(2) {
             let (i, a) = pair[0];
             let (j, b) = pair[1];
@@ -548,39 +558,37 @@ impl OptionChain {
     pub(crate) fn prepare(&self) -> Result<PreparedChain<'_>> {
         let expiries = self.validated_expiries()?;
         let mut rows = Vec::with_capacity(expiries.iter().map(|e| e.quotes.len()).sum());
-        let mut pairs = Vec::new();
-        for (j, e) in expiries.iter().enumerate() {
+        let mut pairs = Vec::with_capacity(expiries.len());
+        for (j, expiry) in expiries.iter().enumerate() {
             // Positive finite strikes sort in the same order as their unsigned bits.
             let mut by_strike = BTreeMap::new();
-            for q in &e.quotes {
-                if q.has_bid_and_ask() {
-                    let pair = by_strike.entry(q.strike.to_bits()).or_insert((None, None));
-                    match q.kind {
-                        OptionKind::Call => pair.0 = Some(rows.len()),
-                        OptionKind::Put => pair.1 = Some(rows.len()),
+            for quote in &expiry.quotes {
+                if quote.has_bid_and_ask() {
+                    let (call, put) = by_strike
+                        .entry(quote.strike.to_bits())
+                        .or_insert((None, None));
+                    match quote.kind {
+                        OptionKind::Call => *call = Some(rows.len()),
+                        OptionKind::Put => *put = Some(rows.len()),
                     }
                 }
                 rows.push(Row {
                     expiry: j,
-                    strike: q.strike,
-                    kind: q.kind,
-                    bid: q.bid,
-                    ask: q.ask,
-                    tick: q.tick.unwrap_or(self.tick),
+                    strike: quote.strike,
+                    kind: quote.kind,
+                    bid: quote.bid,
+                    ask: quote.ask,
+                    tick: quote.tick.unwrap_or(self.tick),
                 });
             }
-            pairs.push(
-                by_strike
-                    .into_iter()
-                    .filter_map(|(strike, (call, put))| {
-                        Some(StrikePair {
-                            strike: f64::from_bits(strike),
-                            call: call?,
-                            put: put?,
-                        })
-                    })
-                    .collect(),
-            );
+            let complete = by_strike.into_iter().filter_map(|(strike, (call, put))| {
+                Some(StrikePair {
+                    strike: f64::from_bits(strike),
+                    call: call?,
+                    put: put?,
+                })
+            });
+            pairs.push(complete.collect());
         }
         Ok(PreparedChain {
             expiries,
