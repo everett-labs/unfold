@@ -99,6 +99,76 @@ pub enum CarrySource {
     SpotReference,
 }
 
+/// Discrete dividends inferred between successive expiry dates.
+///
+/// A window can aggregate several payments. Times are in years from the snapshot.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ImpliedDividend {
+    /// Previous maturity, or zero for the first window.
+    pub earliest: f64,
+    /// Maturity ending the window.
+    pub latest: f64,
+    /// Midpoint of the window. The exact ex-dividend date is unknown.
+    pub estimated_time: f64,
+    /// Fitted present value of all discrete dividends in this window.
+    pub present_value: f64,
+    /// Present value divided by the linearly interpolated discount factor at the midpoint.
+    pub estimated_cash: f64,
+}
+
+/// Discrete dividends inferred from a linear spot option chain.
+#[derive(Debug, Clone)]
+pub struct DividendSchedule {
+    pv_steps: Vec<f64>,
+    events: Vec<ImpliedDividend>,
+}
+
+impl DividendSchedule {
+    fn new(times: &[f64], discounts: &[f64], pv_steps: Vec<f64>) -> Self {
+        let mut events = Vec::new();
+        for (j, &present_value) in pv_steps.iter().enumerate() {
+            if present_value == 0.0 {
+                continue;
+            }
+            let (earliest, d_start) = if j == 0 {
+                (0.0, 1.0)
+            } else {
+                (times[j - 1], discounts[j - 1])
+            };
+            let latest = times[j];
+            let estimated_time = 0.5 * (earliest + latest);
+            let discount = interp_clamped(
+                estimated_time,
+                &[earliest, latest],
+                &[d_start, discounts[j]],
+            );
+            events.push(ImpliedDividend {
+                earliest,
+                latest,
+                estimated_time,
+                present_value,
+                estimated_cash: present_value / discount.max(1e-12),
+            });
+        }
+        Self { pv_steps, events }
+    }
+
+    /// Events in chronological order. Windows without dividends are omitted,
+    /// so event indices do not correspond to [`CarryCurve::maturities`].
+    pub fn events(&self) -> &[ImpliedDividend] {
+        &self.events
+    }
+
+    fn cash_flows_before(&self, maturity: f64) -> Vec<(f64, f64)> {
+        self.events
+            .iter()
+            .take_while(|e| e.estimated_time < maturity)
+            .filter(|e| e.estimated_time > 1e-9)
+            .map(|e| (e.estimated_time, e.estimated_cash))
+            .collect()
+    }
+}
+
 /// Fitted carry in ascending maturity order. All columns share the same indices.
 ///
 /// An unavailable column means the contract does not identify that quantity.
@@ -112,13 +182,13 @@ pub struct CarryCurve {
     pub(crate) a: Vec<f64>,
     pub(crate) f: Vec<f64>,
     pub(crate) r: Vec<f64>,
-    pub(crate) q: Vec<f64>,
+    q: Vec<f64>,
     // Pricing schedules need a numeric starting value even when spot is unavailable.
     pub(crate) s0: f64,
     spot: Option<f64>,
     pub(crate) parity_conflict_ticks: Vec<f64>,
-    div_pv_steps: Vec<f64>,
-    pub(crate) q_cont: Vec<f64>,
+    dividends: Option<DividendSchedule>,
+    q_cont: Vec<f64>,
     sources: Vec<CarrySource>,
 }
 
@@ -165,10 +235,10 @@ impl CarryCurve {
         (!self.spec.is_inverse() && !self.spec.is_futures()).then_some(&self.q)
     }
 
-    /// Present value of discrete dividends between consecutive maturities,
-    /// starting at time zero. Only available for linear spot options.
-    pub fn dividend_pv_steps(&self) -> Option<&[f64]> {
-        self.implied_yields().map(|_| self.div_pv_steps.as_slice())
+    /// Implied discrete dividends for linear spot options. An empty schedule means
+    /// no dividends were detected. Futures and inverse options return `None`.
+    pub fn dividends(&self) -> Option<&DividendSchedule> {
+        self.dividends.as_ref()
     }
 
     /// Estimated parity conflict in ticks for each maturity.
@@ -181,31 +251,19 @@ impl CarryCurve {
         &self.sources
     }
 
-    /// Return `(tau_k, cash_div_k)` discrete ex-dividends occurring strictly before expiry `j`.
-    ///
-    /// Each discrete dividend event has a single expiry-independent ex-date `tau_k` and cash
-    /// amount converted from its present value via `D(tau_k)`.
-    pub fn discrete_dividends_up_to(&self, j: usize, min_rel: f64) -> Vec<(f64, f64)> {
-        if self.div_pv_steps.len() <= j {
-            return Vec::new();
-        }
-        let (t_knots, d_knots, _) = self.term_schedule();
-        let mut out = Vec::new();
-        for k in 0..=j {
-            let pv_k = self.div_pv_steps[k];
-            if pv_k < min_rel * self.s0 {
-                continue;
-            }
-            let t_prev = if k == 0 { 0.0 } else { self.times[k - 1] };
-            let t_cur = self.times[k];
-            let tau_k = 0.5 * (t_prev + t_cur);
-            if tau_k > 1e-9 && tau_k < self.times[j] {
-                let d_tau = interp_clamped(tau_k, &t_knots, &d_knots).max(1e-12);
-                let cash_k = pv_k / d_tau;
-                out.push((tau_k, cash_k));
-            }
-        }
-        out
+    /// Yield and cash flows for the American tree. Once a discrete payment is
+    /// included, use only the residual continuous yield to avoid double counting.
+    pub(crate) fn tree_dividends(&self, j: usize) -> (f64, Vec<(f64, f64)>) {
+        let Some(schedule) = self.dividends() else {
+            return (self.q[j], Vec::new());
+        };
+        let cash_flows = schedule.cash_flows_before(self.times[j]);
+        let yield_rate = if cash_flows.is_empty() {
+            self.q[j]
+        } else {
+            self.q_cont[j]
+        };
+        (yield_rate, cash_flows)
     }
 
     /// Return time-consistent `(t_knots, D_knots, A_tilde_knots)` starting at `t = 0`.
@@ -221,8 +279,8 @@ impl CarryCurve {
         for j in 0..n {
             t_k.push(self.times[j]);
             d_k.push(self.d[j]);
-            if j < self.div_pv_steps.len() {
-                cum_div += self.div_pv_steps[j];
+            if let Some(schedule) = self.dividends() {
+                cum_div += schedule.pv_steps[j];
             }
             at_k.push(self.a[j] + cum_div);
         }
@@ -471,7 +529,6 @@ fn solve_inverse_carry(
         .map(|j| -((f_vec[j] / s0).max(1e-12)).ln() / times[j].max(1e-8))
         .collect();
     let q_cont = q.clone();
-    let div_pv_steps = vec![0.0; n];
 
     Ok(CarryCurve {
         expiries,
@@ -483,7 +540,7 @@ fn solve_inverse_carry(
         q,
         s0,
         parity_conflict_ticks: conflicts,
-        div_pv_steps,
+        dividends: None,
         q_cont,
         spec: chain.spec,
         spot: chain.spot_ref,
@@ -1061,7 +1118,6 @@ pub(crate) fn estimate_carry(
 
     let (q_est, q_cont_est) = if is_futures {
         s0_est = f_est[0];
-        div_steps.fill(0.0);
         (r_est.clone(), r_est.clone())
     } else {
         let mut cum = 0.0;
@@ -1076,6 +1132,7 @@ pub(crate) fn estimate_carry(
         (q_e, qc_e)
     };
 
+    let dividends = (!is_futures).then(|| DividendSchedule::new(&times, &d_est, div_steps));
     Ok(CarryCurve {
         expiries,
         times,
@@ -1086,7 +1143,7 @@ pub(crate) fn estimate_carry(
         q: q_est,
         s0: s0_est,
         parity_conflict_ticks: conflicts,
-        div_pv_steps: div_steps,
+        dividends,
         q_cont: q_cont_est,
         spec,
         spot: (!is_futures).then_some(s0_est),
@@ -1222,4 +1279,32 @@ pub(crate) fn detect_otm_static_outliers(
 
     let outlier_frac = outlier_ids.len() as f64 / n_otm_2s.max(1) as f64;
     (outlier_ids, max_mono_ticks, outlier_frac)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::DividendSchedule;
+
+    #[test]
+    fn dividend_windows_skip_gaps_and_reuse_cash_amounts_across_expiries() {
+        let schedule = DividendSchedule::new(
+            &[0.25, 0.50, 0.75, 1.0],
+            &[0.98, 0.96, 0.94, 0.92],
+            vec![0.99, 0.0, 1.90, 0.0],
+        );
+        let [first, second] = schedule.events() else {
+            panic!("expected two events");
+        };
+        assert_eq!((first.earliest, first.latest), (0.0, 0.25));
+        assert_eq!((second.earliest, second.latest), (0.50, 0.75));
+        assert_eq!(first.estimated_time, 0.125);
+        assert_eq!(second.estimated_time, 0.625);
+        assert!((first.estimated_cash - 1.0).abs() < 1e-12);
+        assert!((second.estimated_cash - 2.0).abs() < 1e-12);
+        let all = schedule.cash_flows_before(1.0);
+        assert_eq!(all.len(), 2);
+        assert_eq!(schedule.cash_flows_before(0.25), all[..1]);
+        assert_eq!(schedule.cash_flows_before(0.50), all[..1]);
+        assert_eq!(schedule.cash_flows_before(0.75), all);
+    }
 }

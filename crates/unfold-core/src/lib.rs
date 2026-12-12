@@ -38,6 +38,8 @@ pub use audit::audit_surface;
 pub use carry::CarryConfig;
 pub use carry::CarryCurve;
 pub use carry::CarrySource;
+pub use carry::DividendSchedule;
+pub use carry::ImpliedDividend;
 pub use chain::ContractSpec;
 pub use chain::ExerciseStyle;
 pub use chain::ExpiryQuotes;

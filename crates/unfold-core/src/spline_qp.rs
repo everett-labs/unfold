@@ -805,12 +805,7 @@ impl Surface {
             return (v_euro + eep).max(intr);
         }
 
-        let divs = self.carry.discrete_dividends_up_to(j, 2e-4);
-        let q_use = if !divs.is_empty() && self.carry.q_cont.len() > j {
-            self.carry.q_cont[j]
-        } else {
-            self.carry.q[j]
-        };
+        let (q_use, divs) = self.carry.tree_dividends(j);
         let eff_steps = spot_tree_steps(n_steps, t_j);
         let (tk, dk, atk) = self.carry.term_schedule();
         let cs = CarryScheduleRef::new(&tk, &dk, &atk);
@@ -883,12 +878,7 @@ impl Surface {
                 .collect();
         }
 
-        let divs = self.carry.discrete_dividends_up_to(j, 2e-4);
-        let q_use = if !divs.is_empty() && self.carry.q_cont.len() > j {
-            self.carry.q_cont[j]
-        } else {
-            self.carry.q[j]
-        };
+        let (q_use, divs) = self.carry.tree_dividends(j);
         let eff_steps = spot_tree_steps(n_steps, t_j);
         let (tk, dk, atk) = self.carry.term_schedule();
         let cs = CarryScheduleRef::new(&tk, &dk, &atk);

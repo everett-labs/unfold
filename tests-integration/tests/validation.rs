@@ -599,7 +599,7 @@ fn carry_columns_follow_contract_and_maturity_order() {
         assert_eq!(curve.prepaid_forwards().is_some(), has_discount);
         assert_eq!(curve.zero_rates().is_some(), has_discount);
         assert_eq!(curve.implied_yields().is_some(), has_yield);
-        assert_eq!(curve.dividend_pv_steps().is_some(), has_yield);
+        assert_eq!(curve.dividends().is_some(), has_yield);
         for (j, e) in chain.expiries.iter().rev().enumerate() {
             assert_eq!(curve.labels()[j], e.label);
             assert_eq!(curve.maturities()[j], e.maturity);
@@ -712,22 +712,46 @@ fn test_inverse_partial_public_forward_uses_parity_for_missing_expiries() {
 }
 
 #[test]
-fn test_discrete_dividend_cash_is_expiry_invariant() {
-    let chain = load_fixture("SYN_AMERICAN_DISCRETE_DIV");
-    let out = unfold(&chain).expect("american discrete div fit");
-    let carry = out.surface.carry();
-    let n = out.surface.n_expiries();
-    assert!(n >= 2);
+fn implied_dividends_are_events_within_maturity_windows() {
+    let fit = unfold(&load_fixture("SYN_AMERICAN_DISCRETE_DIV")).unwrap();
+    let carry = fit.surface.carry();
+    assert_eq!(carry.maturities().len(), 5);
+    let [event] = carry.dividends().unwrap().events() else {
+        panic!("expected one discrete dividend");
+    };
+    assert_eq!(event.earliest, carry.maturities()[0]);
+    assert_eq!(event.latest, carry.maturities()[1]);
+    assert!((event.estimated_time * 365.0 - 32.0).abs() < 1e-6);
+    assert!((event.present_value - 0.38709219).abs() < 1e-5);
+    let d = carry.discount_factors().unwrap();
+    let midpoint_discount = 0.5 * (d[0] + d[1]);
+    assert!((event.estimated_cash * midpoint_discount - event.present_value).abs() < 1e-12);
+}
 
-    // Every later expiry must see the exact same (tau_k, cash_k) prefix for earlier events
-    let full_divs = carry.discrete_dividends_up_to(n - 1, 2e-4);
-    assert!(!full_divs.is_empty(), "expected at least one dividend");
-    for j in 0..(n - 1) {
-        let sub_divs = carry.discrete_dividends_up_to(j, 2e-4);
-        for (i, &(tau, cash)) in sub_divs.iter().enumerate() {
-            assert_eq!(tau, full_divs[i].0);
-            assert!((cash - full_divs[i].1).abs() < 1e-12);
-        }
+#[test]
+fn empty_dividend_schedule_is_distinct_from_an_inapplicable_one() {
+    let spot = unfold(&load_fixture("EXT_BIMODAL_EVENT")).unwrap();
+    assert!(
+        spot.surface
+            .carry()
+            .dividends()
+            .unwrap()
+            .events()
+            .is_empty()
+    );
+    for name in [
+        "EXT_LIMIT_UP_FUT",
+        "SYN_FUTURES_STYLE_MARGIN",
+        "SYN_CRYPTO_INVERSE_PURE",
+    ] {
+        assert!(
+            unfold(&load_fixture(name))
+                .unwrap()
+                .surface
+                .carry()
+                .dividends()
+                .is_none()
+        );
     }
 }
 

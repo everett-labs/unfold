@@ -352,10 +352,11 @@ fn verify_fixture(path: &Path) -> Result<(), String> {
     }
     if extra.expect_div_detected {
         let max_div = carry
-            .dividend_pv_steps()
+            .dividends()
             .unwrap()
+            .events()
             .iter()
-            .copied()
+            .map(|event| event.present_value)
             .fold(0.0_f64, f64::max);
         if max_div <= 1e-3 * s0 {
             errs.push(format!("expected discrete dividend, max_div={max_div:.4}"));

@@ -365,12 +365,7 @@ impl Engine {
                         result[i] = eep;
                     }
                 } else {
-                    let divs = carry_cur.discrete_dividends_up_to(j, 2e-4);
-                    let q_use = if !divs.is_empty() && carry_cur.q_cont.len() > j {
-                        carry_cur.q_cont[j]
-                    } else {
-                        carry_cur.q[j]
-                    };
+                    let (q_use, divs) = carry_cur.tree_dividends(j);
                     let eff_steps = spot_tree_steps(cfg.american.min_tree_steps, t_j);
                     let cs = cs_opt.as_ref().unwrap();
                     let var_sched = (j > 0).then(|| ref_surf.atm_var_schedule(j));
