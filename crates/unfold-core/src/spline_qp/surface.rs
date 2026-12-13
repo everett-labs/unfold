@@ -46,6 +46,7 @@ impl Surface {
             h,
             c_nodes,
             f_nodes,
+            raw_min_density,
             tails,
         } = spline;
         let n = carry.maturities().len();
@@ -73,6 +74,7 @@ impl Surface {
             h,
             c_nodes,
             f_nodes,
+            raw_min_density,
             cumulative: vec![OnceLock::new(); n],
             left_slopes,
             right_slopes,
