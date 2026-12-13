@@ -24,6 +24,10 @@ use crate::chain::PreparedChain;
 use crate::chain::Row;
 use crate::chain::Spread;
 
+/// A 1-ULP rounding change in normalized call arithmetic must not turn an
+/// exact decimal one-tick excess into an exclusion or increase conflict severity.
+const VIOLATION_THRESHOLD_TICKS: f64 = 1.0 + 1e-9;
+
 /// Carry and premiums change between American passes. Row indices always refer
 /// to the unfiltered chain, including single-sided quotes.
 pub(crate) struct CalibrationQuotes<'a> {
@@ -141,7 +145,9 @@ impl Outliers {
             for &j in group {
                 let (n, ticks) = checks.check_expiry(chain, carry, premiums, j, ranges[j].clone());
                 count += n;
-                max_violation_ticks = max_violation_ticks.max(ticks);
+                if ticks > VIOLATION_THRESHOLD_TICKS {
+                    max_violation_ticks = max_violation_ticks.max(ticks);
+                }
             }
             checks.groups.push(ConflictStats {
                 max_violation_ticks,
@@ -215,7 +221,7 @@ impl Outliers {
             };
             let excess_ticks = (bid - lowest_ask) / rows[i].tick.max(1e-12);
             max_ticks = max_ticks.max(excess_ticks);
-            if excess_ticks > 1.0 {
+            if excess_ticks > VIOLATION_THRESHOLD_TICKS {
                 self.rows.insert(i);
             }
             lowest_ask = lowest_ask.min(ask);
@@ -246,7 +252,7 @@ impl Outliers {
             if same_kind {
                 max_ticks = max_ticks.max(excess_ticks);
             }
-            if excess_ticks > 1.0 {
+            if excess_ticks > VIOLATION_THRESHOLD_TICKS {
                 self.rows.insert(mid.row);
                 high_bids.insert(mid.row);
             }
@@ -276,7 +282,7 @@ impl Outliers {
                 let distance = (mid.x - near.x).abs();
                 let bid = near.bounds_for(mid.kind).bid;
                 let lower = bid + (distance / gap) * (bid - far.bounds_for(mid.kind).ask);
-                (lower - mid.prices.ask) / mid.tick.max(1e-12) > 1.0
+                (lower - mid.prices.ask) / mid.tick.max(1e-12) > VIOLATION_THRESHOLD_TICKS
             };
             if (i >= 2 && too_low(spreads[i - 1], spreads[i - 2]))
                 || (i + 2 < spreads.len() && too_low(spreads[i + 1], spreads[i + 2]))
@@ -337,6 +343,48 @@ mod tests {
 
         quotes[1] = Quote::call(100.0, 3.29, 3.31);
         assert_eq!(screen(American, &quotes, adjusted).rows, [1].into());
+    }
+
+    #[test]
+    fn one_tick_lower_bound_is_stable_across_one_ulp() {
+        // The first call keeps the tested ask interior. The last two imply 0.8.
+        let mut quotes = [
+            Quote::call(100.0, 1.0, 1.2),
+            Quote::call(101.0, 0.4, 0.6),
+            Quote::call(102.0, 0.6, 0.8),
+            Quote::call(103.0, 0.2, 0.4),
+        ];
+        for quote in &mut quotes {
+            quote.tick = Some(0.2);
+        }
+        let bits = 0.6_f64.to_bits();
+        for ask in [bits - 1, bits, bits + 1] {
+            quotes[1].ask = Some(f64::from_bits(ask));
+            assert!(screen(European, &quotes, None).rows.is_empty());
+        }
+        quotes[1].ask = Some(0.5);
+        assert_eq!(screen(European, &quotes, None).rows, [1].into());
+    }
+
+    #[test]
+    fn one_tick_chord_excess_neither_excludes_nor_increases_severity() {
+        // The chord at 102 is 0.0250. Normalization rounds the one-tick excess up.
+        let mut quotes = [
+            Quote::call(101.0, 0.0299, 0.0300),
+            Quote::call(102.0, 0.0251, 0.0253),
+            Quote::call(104.0, 0.0149, 0.0150),
+        ];
+        quotes[1].tick = Some(0.0001);
+        for bid in [0.02505, 0.0251] {
+            quotes[1].bid = Some(bid);
+            let checks = screen(European, &quotes, None);
+            assert!(checks.rows.is_empty());
+            assert_eq!(checks.groups[0].max_violation_ticks, 0.0);
+        }
+        quotes[1].bid = Some(0.0252);
+        let checks = screen(European, &quotes, None);
+        assert_eq!(checks.rows, [1].into());
+        assert!((checks.groups[0].max_violation_ticks - 2.0).abs() < 1e-9);
     }
 
     #[test]
