@@ -146,6 +146,39 @@ fn density_peaks(dist: Distribution<'_>, xs: &[f64]) -> usize {
         .count()
 }
 
+// In strike order, count a peak only after both the rise and the fall exceed one IV basis point.
+fn iv_reversals(ivs: impl IntoIterator<Item = f64>) -> usize {
+    const THRESHOLD: f64 = 1e-4;
+    let mut trough = f64::INFINITY;
+    let mut peak = None;
+    let mut count = 0;
+    for iv in ivs {
+        match peak {
+            Some(high) if high > iv + THRESHOLD => {
+                count += 1;
+                trough = iv;
+                peak = None;
+            }
+            Some(high) => peak = Some(iv.max(high)),
+            None if iv > trough + THRESHOLD => peak = Some(iv),
+            None => trough = trough.min(iv),
+        }
+    }
+    count
+}
+
+#[test]
+fn iv_reversals_count_significant_humps_across_flat_and_gradual_slopes() {
+    assert_eq!(iv_reversals([0.0581, 0.0575, 0.0581]), 0);
+    assert_eq!(iv_reversals([0.0575, 0.0581, 0.0575]), 1);
+    assert_eq!(iv_reversals([0.0575, 0.0581, 0.0581, 0.0575]), 1);
+    assert_eq!(iv_reversals([0.0575, 0.05756, 0.05762, 0.05756, 0.0575]), 1);
+    assert_eq!(iv_reversals([0.0575, 0.05759, 0.0575]), 0);
+    assert_eq!(iv_reversals([1e-4, 2e-4, 0.5e-4]), 0);
+    assert_eq!(iv_reversals([0.5e-4, 2e-4, 1e-4]), 0);
+    assert_eq!(iv_reversals([1e-4, 2.01e-4, 1e-4, 2.01e-4, 1e-4]), 2);
+}
+
 fn verify_fixture(path: &Path) -> Result<(), String> {
     let raw = fs::read_to_string(path).unwrap_or_else(|e| panic!("read {path:?}: {e}"));
     let fx: FixtureFile =
@@ -241,6 +274,24 @@ fn verify_fixture(path: &Path) -> Result<(), String> {
         fx.name
     );
     for (j, sl) in exp.slices.iter().enumerate() {
+        assert!(!sl.k.is_empty(), "{} slice {j}: empty K", fx.name);
+        let n = sl.k.len();
+        assert_eq!(sl.x.len(), n, "{} slice {j}: x", fx.name);
+        assert_eq!(sl.c_norm.len(), n, "{} slice {j}: c_norm", fx.name);
+        assert_eq!(sl.density.len(), n, "{} slice {j}: density", fx.name);
+        assert_eq!(sl.iv.len(), n, "{} slice {j}: iv", fx.name);
+        let american = match (&sl.otm_is_call, &sl.american_price_otm) {
+            (None, None) => None,
+            (Some(flags), Some(prices)) => {
+                assert_eq!(flags.len(), n, "{} slice {j}: otm_is_call", fx.name);
+                assert_eq!(prices.len(), n, "{} slice {j}: american_price_otm", fx.name);
+                Some((flags, prices))
+            }
+            _ => panic!(
+                "{} slice {j}: otm_is_call and american_price_otm must appear together",
+                fx.name
+            ),
+        };
         let dens_scale = sl.density.iter().copied().fold(1.0_f64, f64::max);
         let expiry = out
             .surface
@@ -301,11 +352,7 @@ fn verify_fixture(path: &Path) -> Result<(), String> {
         }
         if let Some(limit) = extra.max_rev {
             iv_samples.sort_by(|a, b| a.0.total_cmp(&b.0));
-            // Count interior IV peaks more than one volatility basis point above both neighbors.
-            let reversals = iv_samples
-                .windows(3)
-                .filter(|w| w[1].1 - w[0].1 > 1e-4 && w[1].1 - w[2].1 > 1e-4)
-                .count();
+            let reversals = iv_reversals(iv_samples.iter().map(|&(_, iv)| iv));
             if iv_samples.len() < 3 {
                 errs.push(format!(
                     "slice {j}: max_rev needs at least three finite IV samples"
@@ -316,7 +363,7 @@ fn verify_fixture(path: &Path) -> Result<(), String> {
                 ));
             }
         }
-        if let (Some(is_c), Some(am_exp)) = (&sl.otm_is_call, &sl.american_price_otm) {
+        if let Some((is_c, am_exp)) = american {
             let contracts: Vec<_> =
                 sl.k.iter()
                     .zip(is_c)

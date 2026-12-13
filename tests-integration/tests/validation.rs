@@ -460,10 +460,16 @@ fn american_futures_use_the_forward_for_immediate_exercise() -> Result<()> {
         let fit = unfold(&chain)?;
         assert_eq!(fit.surface.expiries().len(), chain.expiries.len());
         for expiry in fit.surface.expiries() {
+            let f = expiry.forward();
             if premium_style == Upfront {
                 assert!(expiry.zero_rate().expect("upfront rate") > 0.0);
+                // At zero strike the discounted European call falls below immediate exercise.
+                let k = 0.0;
+                let floor = (f - k).abs();
+                assert!(expiry.european_price(Call, k)? < floor);
+                assert!(expiry.price(Call, k)? >= floor);
+                assert!(expiry.early_exercise_premium(Call, k)? > 0.0);
             }
-            let f = expiry.forward();
             let scale = expiry.prepaid_forward().unwrap_or(f);
             let normalized = expiry.pricer().normalized();
             let contracts = [(Call, 0.9 * f), (Put, 1.1 * f)];
@@ -1512,6 +1518,7 @@ fn test_expiry_iv_strict_inversion() -> Result<()> {
             assert!(iv.is_some(), "missing IV at active strike K={k}");
         }
         if let Some(iv) = iv {
+            assert!(iv.is_finite() && iv > 0.0, "invalid IV {iv} at K={k}");
             let c_rt = reference_call(mult, iv * iv * t0);
             assert!(
                 (c_rt - c_surf).abs() < 1e-9,
