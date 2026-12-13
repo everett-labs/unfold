@@ -12,18 +12,155 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//! Synthetic chains generated from the same tree used to estimate exercise premiums.
+//! American screening and pricing checks on fixture and tree-generated chains.
+
+use std::fs;
+use std::path::Path;
 
 use super::ExerciseTree;
 use super::TreeInputs;
+use super::TreeMarket;
 use crate::ContractSpec;
 use crate::ExerciseStyle::American;
 use crate::ExpiryQuotes;
+use crate::FitConfig;
 use crate::OptionChain;
 use crate::OptionKind;
+use crate::PremiumStyle::Upfront;
 use crate::Quote;
 use crate::carry::CashDividend;
+use crate::market::CalibrationQuotes;
 use crate::unfold;
+use crate::unfold_with;
+
+/// Reconstruct the actual screen for each of the last two passes. The tree
+/// uses the new carry with the previous (unrefined) surface's volatility.
+fn check_screen(input: &OptionChain, kind: OptionKind, strike: f64) -> crate::Result<()> {
+    let chain = input.prepare()?;
+    let j = chain.expiries.len() - 1;
+    let target = chain
+        .expiry_rows()
+        .nth(j)
+        .unwrap()
+        .find(|&i| {
+            let row = &chain.rows[i];
+            row.kind == kind && row.strike == strike
+        })
+        .unwrap();
+    let mut config = FitConfig::default();
+    config.spline.max_cal_refinements = 0;
+    config.american.max_iterations = 1;
+    let mut previous = unfold_with(input, &config)?.surface;
+    for pass in 2..=3 {
+        config.american.max_iterations = pass;
+        let fit = unfold_with(input, &config)?;
+        assert_eq!(fit.diagnostics.american_iterations, pass);
+        assert!(fit.audit.unwrap().passed);
+        let carry = fit.surface.carry();
+        let market = TreeMarket::new(carry, &previous);
+        let mut premiums = Vec::new();
+        for (expiry, rows) in chain.expiry_rows().enumerate() {
+            let tree = market.for_expiry(expiry, config.american.min_tree_steps);
+            for i in rows {
+                let row = &chain.rows[i];
+                let iv = previous.exercise_iv(expiry, row.strike);
+                premiums.push(tree.price(row.kind, row.strike, iv).premium());
+            }
+        }
+        let quotes = CalibrationQuotes::new(&chain, carry, Some(&premiums));
+        assert!(kind.is_otm(strike / carry.f[j]));
+        assert!(
+            !quotes.outliers.rows.contains(&target),
+            "pass {pass}: {kind:?} {strike}"
+        );
+        previous = fit.surface;
+    }
+    Ok(())
+}
+
+#[test]
+fn dividend_put_survives_both_adjusted_screens() -> crate::Result<()> {
+    #[derive(serde::Deserialize)]
+    struct Fixture {
+        input: OptionChain,
+    }
+    let path = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../fixtures")
+        .join("syn_american_discrete_div.json");
+    let data = fs::read(&path).unwrap_or_else(|e| panic!("read {path:?}: {e}"));
+    let fixture: Fixture =
+        serde_json::from_slice(&data).unwrap_or_else(|e| panic!("parse {path:?}: {e}"));
+    check_screen(&fixture.input, OptionKind::Put, 104.1)
+}
+
+#[test]
+fn american_calls_survive_mixed_chords_with_fitted_carry() -> crate::Result<()> {
+    for (spec, q, start, step, tick, target) in [
+        (
+            ContractSpec::linear_futures(American, Upfront),
+            0.05,
+            95.0,
+            0.25,
+            0.0005,
+            100.0,
+        ),
+        // The estimated spot forward is about 104.32 instead of 105.13.
+        // C104 supports C105 even though the parity conversion of P104 does not.
+        (
+            ContractSpec::linear_spot(American),
+            0.0,
+            80.0,
+            1.0,
+            0.01,
+            105.0,
+        ),
+    ] {
+        let tree = TreeInputs {
+            underlying: 100.0,
+            forward: 100.0 * (0.05_f64 - q).exp(),
+            maturity: 1.0,
+            rate: 0.05,
+            yield_rate: q,
+            dividends: Vec::new(),
+            schedule: None,
+            variance_clock: None,
+            steps: 600,
+        }
+        .prepare();
+        let mut quotes = Vec::new();
+        for i in 0..=40 {
+            let k = start + step * f64::from(i);
+            let bid = |kind| (tree.price(kind, k, 0.2).american / tick).floor() * tick;
+            let call = bid(OptionKind::Call);
+            let put = bid(OptionKind::Put);
+            quotes.push(Quote::call(k, call, call + tick));
+            quotes.push(Quote::put(k, put, put + tick));
+        }
+        let mut expiry = ExpiryQuotes::new(1.0, quotes);
+        expiry.public_forward = spec.is_futures().then_some(100.0);
+        let mut chain = OptionChain::new(spec, tick, vec![expiry]);
+        chain.spot_ref = (!spec.is_futures()).then_some(100.0);
+        check_screen(&chain, OptionKind::Call, target)?;
+
+        if !spec.is_futures() {
+            // Widen C104 until it overlaps parity-converted P104. Its unchanged
+            // ask must still support C105 on both premium-adjusted passes.
+            let c104 = chain.expiries[0]
+                .quotes
+                .iter()
+                .position(|q| q.kind == OptionKind::Call && q.strike == 104.0)
+                .unwrap();
+            *chain.expiries[0].quotes[c104].bid.as_mut().unwrap() -= 0.10;
+            check_screen(&chain, OptionKind::Call, target)?;
+
+            // Losing the bid removes C104 from carry pairs but leaves its ask intact.
+            chain.expiries[0].quotes[c104].bid = None;
+            assert_eq!(chain.expiries[0].quotes[c104].ask, Some(8.48));
+            check_screen(&chain, OptionKind::Call, target)?;
+        }
+    }
+    Ok(())
+}
 
 /// Generate the same strike on both sides, widening the in-the-money leg.
 fn quoted_pair(
