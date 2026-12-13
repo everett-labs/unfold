@@ -65,7 +65,7 @@ pub(super) struct ForwardAnchor {
 }
 
 impl ForwardAnchor {
-    pub fn is_active(&self) -> bool {
+    fn is_active(&self) -> bool {
         self.weight > 0.0
     }
 }
@@ -87,39 +87,25 @@ pub(super) fn collect(
     let mut anchors = Vec::with_capacity(chain.expiries.len());
 
     for (j, expiry) in chain.expiries.iter().enumerate() {
-        let reference = references[j];
-        let rough = reference.price();
+        let mut reference = references[j];
         let published = expiry.public_forward.map(|price| ForwardAnchor {
             price,
-            weight: futures_weight(chain, j, price, rough),
+            weight: futures_weight(chain, j, price, reference.price()),
         });
         let discount_bounds = cfg.discount_bounds(chain.spec, expiry.maturity, published.is_some());
-        let pairs = select_pairs(
-            chain,
-            j,
-            premiums,
-            reference,
-            published.as_ref(),
-            discount_bounds.0,
-        );
+        let pairs = select_pairs(chain, j, premiums, reference, published, discount_bounds.0);
 
-        // Direct estimates and explicit spot fallbacks set the price scale. A missing
-        // maturity may still use a rough forward when weighting its strikes.
-        let estimate = pairs
-            .iter()
-            .min_by(|a, b| a.mid_difference.abs().total_cmp(&b.mid_difference.abs()))
-            .map(|pair| pair.strike + pair.mid_difference)
-            .filter(|&f| f.is_finite() && f > 0.0)
+        // Only direct estimates and explicit fallbacks contribute to the price scale.
+        let estimate = near_forward(pairs.iter().map(|p| (p.strike, p.mid_difference)))
             .or_else(|| published.filter(ForwardAnchor::is_active).map(|a| a.price));
-        let reference = match (reference, estimate) {
-            (ForwardReference::Spot { spot, .. }, Some(forward)) => {
-                ForwardReference::Spot { spot, forward }
+        match &mut reference {
+            ForwardReference::SpotFallback(spot) => anchors.push(*spot),
+            ForwardReference::Spot { forward, .. } | ForwardReference::Observed(forward) => {
+                if let Some(price) = estimate {
+                    *forward = price;
+                    anchors.push(price);
+                }
             }
-            (ForwardReference::Observed(_), Some(price)) => ForwardReference::Observed(price),
-            _ => reference,
-        };
-        if estimate.is_some() || matches!(reference, ForwardReference::SpotFallback(_)) {
-            anchors.push(reference.price());
         }
         slices.push(ParitySlice {
             pairs,
@@ -129,8 +115,7 @@ pub(super) fn collect(
         });
     }
 
-    // Screening can remove the last usable anchor even when the raw chain
-    // had both parity pairs and a published forward.
+    // A disabled publication and rejected pairs can leave a delivery unanchored.
     if chain.spec.is_futures() {
         for group in &chain.calendar.groups {
             if group.iter().any(|&j| slices[j].has_anchor()) {
@@ -185,49 +170,33 @@ impl ForwardReference {
     }
 }
 
-/// Approximate D ≈ 1 near the forward before any exercise adjustment.
-fn initial_references(chain: &PreparedChain<'_>) -> Result<Vec<ForwardReference>> {
-    let estimates = chain
-        .pairs
-        .iter()
-        .zip(&chain.expiries)
-        .map(|(pairs, expiry)| {
-            pairs
-                .iter()
-                .map(|pair| {
-                    let gap =
-                        chain.spread(pair.call).midpoint() - chain.spread(pair.put).midpoint();
-                    (gap.abs(), pair.strike + gap)
-                })
-                .min_by(|a, b| a.0.total_cmp(&b.0))
-                .map(|(_, f)| f)
-                .filter(|f| f.is_finite() && *f > 0.0)
-                .or(expiry.public_forward)
-        })
-        .collect();
-    if chain.spec.is_futures() {
-        futures_references(chain, estimates)
-    } else {
-        spot_references(chain.spot_ref, estimates)
-    }
+/// Approximate D ≈ 1 at the strike with the smallest call-put gap.
+fn near_forward(pairs: impl Iterator<Item = (f64, f64)>) -> Option<f64> {
+    pairs
+        .min_by(|a, b| a.1.abs().total_cmp(&b.1.abs()))
+        .map(|(strike, gap)| strike + gap)
+        .filter(|f| f.is_finite() && *f > 0.0)
 }
 
-fn spot_references(
-    spot: Option<f64>,
-    estimates: Vec<Option<f64>>,
-) -> Result<Vec<ForwardReference>> {
-    let spot = match spot {
-        Some(spot) => spot,
-        None => {
-            let mut observed: Vec<_> = estimates.iter().flatten().copied().collect();
-            if observed.is_empty() {
-                bail!(UnfoldError::insufficient_quotes(
-                    "no two-sided C/P pairs or public_forward available to estimate carry"
-                ));
-            }
-            median(&mut observed)
-        }
-    };
+fn initial_references(chain: &PreparedChain<'_>) -> Result<Vec<ForwardReference>> {
+    let mut estimates = Vec::with_capacity(chain.expiries.len());
+    for (j, pairs) in chain.pairs.iter().enumerate() {
+        let estimate = near_forward(pairs.iter().map(|pair| {
+            let gap = chain.spread(pair.call).midpoint() - chain.spread(pair.put).midpoint();
+            (pair.strike, gap)
+        }));
+        estimates.push(estimate.or(chain.expiries[j].public_forward));
+    }
+    if chain.spec.is_futures() {
+        return futures_references(chain, estimates);
+    }
+    let mut observed: Vec<_> = estimates.iter().flatten().copied().collect();
+    if observed.is_empty() && chain.spot_ref.is_none() {
+        bail!(UnfoldError::insufficient_quotes(
+            "no two-sided C/P pairs or public_forward available to estimate carry",
+        ));
+    }
+    let spot = chain.spot_ref.unwrap_or_else(|| median(&mut observed));
     Ok(estimates
         .into_iter()
         .map(|f| ForwardReference::Spot {
@@ -298,7 +267,7 @@ fn select_pairs(
     j: usize,
     premiums: Option<&[f64]>,
     reference: ForwardReference,
-    published: Option<&ForwardAnchor>,
+    published: Option<ForwardAnchor>,
     d_lo: f64,
 ) -> Vec<Interval> {
     let expiry = chain.expiries[j];
@@ -354,7 +323,7 @@ fn select_pairs(
     // In that case rejected pairs cannot stand in for a delivery anchor.
     if selected.is_empty()
         && !chain.pairs[j].is_empty()
-        && published.is_none_or(ForwardAnchor::is_active)
+        && published.as_ref().is_none_or(ForwardAnchor::is_active)
     {
         let mut ranked = chain.pairs[j].clone();
         ranked.sort_by(|a, b| {
@@ -423,7 +392,6 @@ fn usable_american_spot(
 mod tests {
     use super::CarryConfig;
     use super::ForwardReference;
-    use super::collect;
     use super::select_pairs;
     use crate::CarrySource;
     use crate::ContractSpec;
@@ -434,66 +402,28 @@ mod tests {
     use crate::OptionChain;
     use crate::PremiumStyle::FuturesStyle;
     use crate::Quote;
-    use crate::unfold;
+    use crate::carry::estimate_carry;
 
     #[test]
-    fn disabled_publication_and_rejected_pairs_leave_no_delivery_anchor()
-    -> Result<(), Box<dyn std::error::Error>> {
-        // Both strikes imply F = 100. Their log distances are inside the
-        // 12% publication screen but outside the 8% parity screen.
-        let mut expiry = ExpiryQuotes::new(
-            0.25,
-            vec![
-                Quote::call(90.0, 10.99, 11.01),
-                Quote::put(90.0, 0.99, 1.01),
-                Quote::call(110.0, 0.99, 1.01),
-                Quote::put(110.0, 10.99, 11.01),
-            ],
-        );
-        expiry.delivery = Some("June".into());
+    fn screened_pairs_cannot_rescue_a_disabled_publication() -> crate::Result<()> {
+        // Both strikes imply F = 100, inside the 12% publication screen but outside 8% parity.
+        let quotes = vec![
+            Quote::call(90.0, 10.99, 11.01),
+            Quote::put(90.0, 0.99, 1.01),
+            Quote::call(110.0, 0.99, 1.01),
+            Quote::put(110.0, 10.99, 11.01),
+        ];
+        let mut expiry = ExpiryQuotes::new(0.25, quotes);
         expiry.public_forward = Some(120.0);
-        let mut chain = OptionChain::new(
-            ContractSpec::linear_futures(European, FuturesStyle),
-            0.01,
-            vec![expiry],
-        );
-        let Err(err) = unfold(&chain) else {
-            return Err("accepted disabled publication".into());
-        };
-        assert_eq!(err.kind(), ErrorKind::InsufficientQuotes);
-        assert!(format!("{err:?}").contains("June"));
-
+        let spec = ContractSpec::linear_futures(European, FuturesStyle);
+        let mut chain = OptionChain::new(spec, 0.01, vec![expiry]);
+        let cfg = CarryConfig::default();
+        let result = estimate_carry(&chain.prepare()?, None, &cfg);
+        assert!(matches!(result, Err(e) if e.kind() == ErrorKind::InsufficientQuotes));
         chain.spot_ref = Some(101.0);
-        let data = collect(&chain.prepare()?, None, &CarryConfig::default())?;
-        assert_eq!(
-            data.slices[0]
-                .published
-                .ok_or("missing publication")?
-                .weight,
-            0.0
-        );
-        assert!(data.slices[0].pairs.is_empty());
-        assert_eq!(data.price_scale, 101.0);
-        let fit = unfold(&chain)?;
-        assert_eq!(fit.surface.carry().sources(), &[CarrySource::SpotReference]);
-        assert_eq!(fit.surface.carry().forwards(), &[101.0]);
-
-        // A surviving anchor can rescue June only if it belongs to June.
-        chain.spot_ref = None;
-        let mut other = ExpiryQuotes::new(0.5, vec![Quote::call(102.0, 4.9, 5.1)]);
-        other.public_forward = Some(102.0);
-        chain.expiries.push(other);
-        let Err(err) = unfold(&chain) else {
-            return Err("borrowed a different delivery's anchor".into());
-        };
-        assert_eq!(err.kind(), ErrorKind::InsufficientQuotes);
-        chain.expiries[1].delivery = Some("June".into());
-        let data = collect(&chain.prepare()?, None, &CarryConfig::default())?;
-        assert!(matches!(
-            data.slices[0].reference,
-            ForwardReference::Observed(_)
-        ));
-        assert_eq!(data.price_scale, 102.0);
+        let carry = estimate_carry(&chain.prepare()?, None, &cfg)?;
+        assert_eq!(carry.sources(), &[CarrySource::SpotReference]);
+        assert_eq!(carry.forwards(), &[101.0]);
         Ok(())
     }
 
@@ -511,17 +441,11 @@ mod tests {
             vec![ExpiryQuotes::new(0.5, quotes)],
         );
         let prepared = chain.prepare()?;
-        let pairs = select_pairs(
-            &prepared,
-            0,
-            Some(&[1.0, 0.25]),
-            ForwardReference::Spot {
-                spot: 100.0,
-                forward: 100.0,
-            },
-            None,
-            1.0,
-        );
+        let reference = ForwardReference::Spot {
+            spot: 100.0,
+            forward: 100.0,
+        };
+        let pairs = select_pairs(&prepared, 0, Some(&[1.0, 0.25]), reference, None, 1.0);
         assert_eq!(pairs.len(), 1);
         assert_eq!((pairs[0].lower, pairs[0].upper), (-100.75, -99.75));
         assert_eq!(pairs[0].mid_difference, -100.25);

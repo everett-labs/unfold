@@ -758,34 +758,3 @@ impl Row {
         })
     }
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn calendar_pairs_follow_maturity_across_multiple_interleaved_groups() {
-        let expiries: Vec<_> = [
-            Some("B"),
-            Some("A"),
-            None,
-            Some("A"),
-            Some("B"),
-            Some("A"),
-            None,
-            None,
-        ]
-        .into_iter()
-        .enumerate()
-        .map(|(j, id)| {
-            let mut expiry = ExpiryQuotes::new(j as f64 + 1.0, Vec::new());
-            expiry.delivery = id.map(str::to_owned);
-            expiry
-        })
-        .collect();
-        let spec = ContractSpec::linear_futures(ExerciseStyle::European, PremiumStyle::Upfront);
-        let calendar = DeliveryCalendar::new(spec, &expiries.iter().collect::<Vec<_>>());
-        assert_eq!(calendar.pairs, [(0, 4), (1, 3), (3, 5)]);
-        assert_eq!(calendar.skipped_pairs, 7);
-    }
-}

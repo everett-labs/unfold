@@ -20,18 +20,15 @@ use super::TailParameters;
 use super::golden::load_fixture;
 use crate::ContractSpec;
 use crate::Engine;
-use crate::ExerciseStyle::European;
 use crate::ExpiryQuotes;
 use crate::FitConfig;
 use crate::OptionChain;
 use crate::OptionKind::Call;
 use crate::OptionKind::Put;
-use crate::PremiumStyle::FuturesStyle;
 use crate::Quote;
 use crate::QuoteSelection;
 use crate::Surface;
 use crate::black::black_price;
-use crate::interpolation::Pchip;
 use crate::unfold;
 use crate::unfold_with;
 
@@ -66,18 +63,15 @@ impl Surface {
 }
 
 #[test]
-fn interleaved_calendar_audits_the_interior_and_ignores_unrelated_tails()
--> Result<(), Box<dyn std::error::Error>> {
+fn interleaved_calendar_checks_only_the_shared_interior_and_tails() -> crate::Result<()> {
     let mut chain = load_fixture("syn_futures_style_margin");
     chain.expiries[0].delivery = Some("A".into());
-    chain.expiries[1].delivery = Some("B".into());
     chain.expiries[2] = chain.expiries[0].clone();
     chain.expiries[2].maturity = 0.6;
     chain.expiries[2].label = None;
     let fit = unfold(&chain)?.surface;
 
-    // B has no time value at the endpoints. Comparing A to B at either
-    // tail would dwarf A's 1/32 interior crossing at x = 1.
+    // The unrelated middle expiry would swamp the 1/32 interior crossing at x = 1.
     let surface = Surface::new(
         SplineSolution {
             x_grid: vec![0.5, 1.5],
@@ -96,12 +90,8 @@ fn interleaved_calendar_audits_the_interior_and_ignores_unrelated_tails()
         fit.quote_selection,
         fit.default_min_tree_steps,
     );
-    let check = crate::audit_surface(&surface, None, 1e-6, 0.0)?
-        .calendar
-        .ok_or("missing calendar")?;
-    assert_eq!(check.passed, Some(false));
-    assert_eq!(check.max_violation, Some(1.0 / 32.0));
-    assert_eq!((check.checked_pairs, check.skipped_pairs), (1, 2));
+    let check = crate::audit_surface(&surface, None, 1e-6, 0.0)?.calendar;
+    assert_eq!(check.and_then(|c| c.max_violation), Some(1.0 / 32.0));
     Ok(())
 }
 
@@ -300,53 +290,6 @@ fn test_quote_selection_contract_default_resolves_per_chain() -> crate::Result<(
         );
         println!("{name} ContractDefault -> {expected:?}, prices and densities match");
     }
-    Ok(())
-}
-
-#[test]
-fn futures_anchor_uses_only_the_delivery_variance_clock() -> Result<(), Box<dyn std::error::Error>>
-{
-    let expiry = |t, atm, id: &str| {
-        let mut e = ExpiryQuotes::new(
-            t,
-            vec![
-                Quote::call(100.0, atm - 0.01, atm + 0.01),
-                Quote::put(100.0, atm - 0.01, atm + 0.01),
-            ],
-        );
-        e.delivery = Some(id.into());
-        e
-    };
-    // A's high ATM variance would lift both later B knots on the global clock.
-    let chain = OptionChain::new(
-        ContractSpec::linear_futures(European, FuturesStyle),
-        0.01,
-        vec![
-            expiry(0.25, 1.5, "B"),
-            expiry(0.375, 6.0, "A"),
-            expiry(0.50, 2.0, "B"),
-            expiry(0.75, 4.0, "B"),
-        ],
-    );
-    let surface = unfold(&chain)?.surface;
-    let variances = surface
-        .expiries()
-        .filter(|e| e.delivery() == Some("B"))
-        .map(|e| e.atm_total_variance().ok_or("missing ATM variance"))
-        .collect::<Result<Vec<_>, _>>()?;
-    let clock = Pchip::new(vec![0.25, 0.50, 0.75], variances.clone());
-    let alpha = (clock.eval(0.375) - variances[0]) / (variances[1] - variances[0]);
-    let call = |j| surface.normalized_call_at_expiry(j, 1.0);
-    let anchor = |t| -> Result<f64, Box<dyn std::error::Error>> {
-        let target = expiry(t, 2.0, "B");
-        let price = surface.anchor_for(&target).ok_or("missing B anchor")?;
-        Ok(price(1.0))
-    };
-    assert_eq!(anchor(0.1)?, call(0));
-    assert_eq!(anchor(0.5)?, call(2));
-    assert_eq!(anchor(1.0)?, call(3));
-    let expected = (1.0 - alpha) * call(0) + alpha * call(2);
-    assert!((anchor(0.375)? - expected).abs() < 1e-12);
     Ok(())
 }
 

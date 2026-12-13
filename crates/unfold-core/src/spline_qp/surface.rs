@@ -301,13 +301,11 @@ impl Surface {
         let t = expiry.maturity;
         let target = if !self.spec.is_futures() {
             Anchor::Spot(t)
-        } else if let Some(id) = expiry.delivery.as_deref() {
-            let group = self
-                .carry
-                .calendar
-                .groups
+        } else if expiry.delivery.is_some() {
+            let groups = &self.carry.calendar.groups;
+            let group = groups
                 .iter()
-                .find(|group| self.carry.deliveries()[group[0]].as_deref() == Some(id))?;
+                .find(|g| self.carry.deliveries()[g[0]] == expiry.delivery)?;
             self.delivery_anchor(group, t)
         } else {
             Anchor::Expiry(self.unnamed_expiry(expiry)?)
@@ -325,43 +323,36 @@ impl Surface {
     fn unnamed_expiry(&self, expiry: &ExpiryQuotes) -> Option<usize> {
         let mut candidates =
             (0..self.n_expiries()).filter(|&j| self.carry.deliveries()[j].is_none());
-        let by_label = expiry.label.as_ref().and_then(|label| {
-            candidates
-                .clone()
-                .find(|&j| self.carry.labels()[j].as_ref() == Some(label))
-        });
+        let by_label = candidates
+            .clone()
+            .find(|&j| expiry.label.is_some() && self.carry.labels()[j] == expiry.label);
         by_label.or_else(|| candidates.find(|&j| expiry.matches_maturity(self.maturities()[j])))
     }
 
     fn delivery_anchor(&self, group: &[usize], t: f64) -> Anchor {
         let times = self.maturities();
         let hi = group.partition_point(|&j| times[j] < t);
-        if hi == 0 {
-            return Anchor::Expiry(group[0]);
-        }
-        if hi == group.len() {
-            return Anchor::Expiry(group[hi - 1]);
-        }
-        let lo = hi - 1;
-        let nearest = if t - times[group[lo]] <= times[group[hi]] - t {
-            lo
+        let lo = hi.saturating_sub(1);
+        let hi = hi.min(group.len() - 1);
+        let (left, right) = (group[lo], group[hi]);
+        let nearest = if t - times[left] <= times[right] - t {
+            left
         } else {
-            hi
+            right
         };
-        if (times[group[nearest]] - t).abs() <= 1e-12 {
-            return Anchor::Expiry(group[nearest]);
+        if lo == hi || (times[nearest] - t).abs() <= 1e-12 {
+            return Anchor::Expiry(nearest);
         }
 
-        // Rebuild from raw ATM calls. The global monotonicity adjustment may
-        // have lifted a knot because of an unrelated delivery.
+        // Rebuild the clock so another delivery cannot lift these ATM variances.
         let variances = self.increasing_atm_variances(group.iter().copied());
         let start = variances[lo];
         let span = variances[hi] - start;
         let clock = Pchip::new(group.iter().map(|&j| times[j]).collect(), variances);
         let alpha = ((clock.eval(t) - start) / span).clamp(0.0, 1.0);
         Anchor::Blend {
-            lo: group[lo],
-            hi: group[hi],
+            lo: left,
+            hi: right,
             alpha,
         }
     }

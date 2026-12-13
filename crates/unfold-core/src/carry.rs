@@ -384,25 +384,26 @@ pub(crate) fn estimate_carry(
 
     // For futures there is no common spot. Starting at F₀ with q = r
     // keeps the tree's expected futures price constant.
-    let (initial, yields, continuous_yields, dividends, spot) = if spec.is_futures() {
-        // Remove solver roundoff so every expiry exposes exactly the same delivery price.
+    let (initial, yields, continuous_yields) = if spec.is_futures() {
+        // Preserve the first fitted prepaid value: D * (A / D) can shift A by one ULP.
         for group in &chain.calendar.groups {
             let first = group[0];
-            let f = match data.slices[first].reference {
-                ForwardReference::SpotFallback(price) => price,
-                _ => forwards[first],
+            let (f, sync) = match data.slices[first].reference {
+                ForwardReference::SpotFallback(price) => (price, group.as_slice()),
+                _ => (forwards[first], &group[1..]),
             };
-            for &j in group {
+            for &j in sync {
                 forwards[j] = f;
                 prepaid[j] = discounts[j] * f;
             }
         }
-        (forwards[0], rates.clone(), rates.clone(), None, None)
+        (forwards[0], rates.clone(), rates.clone())
     } else {
         let (total, continuous) = implied_yields(&times, &prepaid, &dividend_steps, spot);
-        let schedule = DividendSchedule::new(&times, &discounts, dividend_steps);
-        (spot, total, continuous, Some(schedule), Some(spot))
+        (spot, total, continuous)
     };
+    let dividends =
+        (!spec.is_futures()).then(|| DividendSchedule::new(&times, &discounts, dividend_steps));
     Ok(CarryCurve {
         deliveries: chain.expiries.iter().map(|e| e.delivery.clone()).collect(),
         calendar: chain.calendar.clone(),
@@ -418,7 +419,7 @@ pub(crate) fn estimate_carry(
         dividends,
         q_cont: continuous_yields,
         spec,
-        spot,
+        spot: (!spec.is_futures()).then_some(spot),
         sources,
     })
 }

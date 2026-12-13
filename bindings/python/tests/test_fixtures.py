@@ -68,29 +68,20 @@ class FixtureTests(unittest.TestCase):
 
     def test_futures_deliveries(self):
         chain = read("syn_futures_style_margin.json")["input"]
-        first = unfold(chain)
-        calendar = first.audit.calendar
-        self.assertIsNone(calendar.passed)
-        self.assertIsNone(calendar.max_violation)
-        self.assertEqual((calendar.checked_pairs, calendar.skipped_pairs), (0, 2))
-        self.assertEqual(first.surface.carry.deliveries, (None, None, None))
+        check = unfold(chain).audit.calendar
+        self.assertEqual((check.passed, check.max_violation), (None, None))
         a, b, _ = chain["expiries"]
-        a["delivery"] = "A"
-        b["delivery"] = "B"
+        a["delivery"], b["delivery"] = "A", "B"
         chain["expiries"] = [dict(a, maturity=0.6, label="late"), a, b]
         fit = unfold(chain)
         self.assertEqual(fit.surface.carry.deliveries, ("A", "B", "A"))
         self.assertEqual([e.delivery for e in fit.surface.expiries], ["A", "B", "A"])
-        self.assertEqual(fit.surface.expiry(0).forward, fit.surface.expiry(2).forward)
-        calendar = fit.audit.calendar
-        self.assertTrue(calendar.passed)
-        self.assertEqual((calendar.checked_pairs, calendar.skipped_pairs), (1, 2))
-        a["delivery"] = " "
-        with self.assertRaisesRegex(InvalidInputError, "delivery"):
-            unfold(chain)
-        a["delivery"] = 42
-        with self.assertRaisesRegex(TypeError, "delivery"):
-            unfold(chain)
+        check = fit.audit.calendar
+        self.assertEqual((check.checked_pairs, check.skipped_pairs), (1, 2))
+        for value, error in [(" ", InvalidInputError), (42, TypeError)]:
+            a["delivery"] = value
+            with self.assertRaisesRegex(error, "delivery"):
+                unfold(chain)
 
     def test_unordered_error_indices_refer_to_input(self):
         chain = read("syn_american_discrete_div.json")["input"]

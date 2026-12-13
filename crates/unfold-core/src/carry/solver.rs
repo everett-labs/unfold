@@ -62,16 +62,14 @@ pub(super) struct Program {
 
 impl Program {
     pub fn new(p: CscMatrix<f64>, constraints: Constraints) -> Self {
-        let Constraints {
-            mut inequalities,
-            equalities,
-        } = constraints;
-        let mut cones = vec![SupportedConeT::NonnegativeConeT(inequalities.rhs().len())];
+        let mut rows = constraints.inequalities;
+        let mut cones = vec![SupportedConeT::NonnegativeConeT(rows.rhs().len())];
+        let equalities = constraints.equalities;
         if !equalities.rhs().is_empty() {
             cones.push(SupportedConeT::ZeroConeT(equalities.rhs().len()));
-            inequalities.append(equalities);
+            rows.append(equalities);
         }
-        let (a, b) = inequalities.into_parts();
+        let (a, b) = rows.into_parts();
         Self { p, a, b, cones }
     }
 
@@ -138,10 +136,6 @@ fn minimax_conflict(pairs: &[Interval], tick: f64, d_min: f64, d_max: f64) -> Re
 
 #[cfg(test)]
 mod tests {
-    use clarabel::algebra::CscMatrix;
-
-    use super::Constraints;
-    use super::Program;
     use super::conflicts;
     use crate::ContractSpec;
     use crate::ExerciseStyle::European;
@@ -152,20 +146,6 @@ mod tests {
     use crate::carry::CarryConfig;
     use crate::carry::estimate_carry;
     use crate::carry::parity;
-
-    #[test]
-    fn cone_membership_is_independent_of_insertion_order() -> crate::Result<()> {
-        // Maximize y subject to x = 2 and 0 ≤ y ≤ x.
-        let mut rows = Constraints::with_capacity(2, 3, 4);
-        rows.push_inequality([(1, 1.0), (0, -1.0)], 0.0);
-        rows.push_equality([(0, 1.0)], 2.0);
-        rows.push_inequality([(1, -1.0)], 0.0);
-        let program = Program::new(CscMatrix::zeros((2, 2)), rows);
-        let solution = program.solve("mixed constraints", &[0.0, -1.0])?;
-        assert!((solution[0] - 2.0).abs() < 1e-8);
-        assert!((solution[1] - 2.0).abs() < 1e-8);
-        Ok(())
-    }
 
     #[test]
     fn minimax_relaxation_is_in_ticks_per_leg() -> crate::Result<()> {

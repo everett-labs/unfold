@@ -18,7 +18,6 @@
 
 use super::CarryConfig;
 use super::futures_discount_prior;
-use super::parity::ForwardReference;
 use super::parity::ParityData;
 use super::solver::Constraints;
 use super::solver::Program;
@@ -70,12 +69,10 @@ fn solve_shared_forwards(
     times: &[f64],
     chain: &PreparedChain<'_>,
 ) -> Result<Vec<f64>> {
-    let columns = objective.columns;
+    let cols = objective.columns;
     let p = objective.p.into_csc();
-    // F = A/D is nonlinear for upfront premiums. Linearize around one F₀
-    // per delivery and the current discounts D₀. The increments
-    // (A - F₀ D) / D₀ must agree. For daily margining D = 1 is fixed,
-    // so the first solve already enforces equality.
+    // Equate linearized increments (A - F₀ D) / D₀ within each delivery.
+    // Daily margining fixes D = 1, making the first solve exact.
     let mut discounts: Vec<_> = times
         .iter()
         .map(|&t| futures_discount_prior(chain.spec, t))
@@ -93,21 +90,21 @@ fn solve_shared_forwards(
                 let ratio = discounts[j] / discounts[k];
                 rows.push_equality(
                     [
-                        (columns.prepaid(j), 1.0),
-                        (columns.discount(j), -f),
-                        (columns.prepaid(k), -ratio),
-                        (columns.discount(k), ratio * f),
+                        (cols.prepaid(j), 1.0),
+                        (cols.discount(j), -f),
+                        (cols.prepaid(k), -ratio),
+                        (cols.discount(k), ratio * f),
                     ],
                     0.0,
                 );
             }
         }
         let qp = Program::new(p.clone(), rows);
-        let solution = fit_dividends(&qp, objective.q.clone(), columns, 100.0)?;
+        let solution = fit_dividends(&qp, objective.q.clone(), cols, 100.0)?;
         for (j, d) in discounts.iter_mut().enumerate() {
-            *d = solution[columns.discount(j)];
+            *d = solution[cols.discount(j)];
         }
-        let forward = |j: usize| solution[columns.prepaid(j)] / discounts[j];
+        let forward = |j: usize| solution[cols.prepaid(j)] / discounts[j];
         let mut converged = true;
         for (group, f) in groups.iter().zip(&mut forwards) {
             *f = forward(group[0]);
@@ -275,26 +272,21 @@ impl Objective {
             let t = time.max(1.0 / 365.0);
             let a = cols.prepaid(j);
             let d = cols.discount(j);
-            let slice = &data.slices[j];
-            let (discount, weight) = match slice.reference {
-                ForwardReference::Spot { .. } => {
-                    // With no residual continuous yield, A + H = S₀.
-                    self.p.add_quad(
-                        &[(a, 1.0), (cols.dividends(j), 1.0), (spot, -1.0)],
-                        1.0 / t.max(0.05),
-                    );
-                    ((-0.03 * t).exp(), 1e-3)
+            let (discount, weight) = if spec.is_futures() {
+                if let Some(anchor) = data.slices[j].forward_anchor() {
+                    // Penalize (A - D F) / F independently of the common solver scale.
+                    let forward = anchor.price / data.price_scale;
+                    let weight = anchor.weight * (data.price_scale / anchor.price).powi(2);
+                    self.p.add_quad(&[(a, 1.0), (d, -forward)], weight);
                 }
-                ForwardReference::Observed(_) | ForwardReference::SpotFallback(_) => {
-                    if let Some(anchor) = slice.forward_anchor() {
-                        // Penalize (A - D F) / F in contract units. The common
-                        // solver scale must not change the weight relative to parity.
-                        let forward = anchor.price / data.price_scale;
-                        let weight = anchor.weight * (data.price_scale / anchor.price).powi(2);
-                        self.p.add_quad(&[(a, 1.0), (d, -forward)], weight);
-                    }
-                    (futures_discount_prior(spec, t), 5.0)
-                }
+                (futures_discount_prior(spec, t), 5.0)
+            } else {
+                // With no residual continuous yield, A + H = S₀.
+                self.p.add_quad(
+                    &[(a, 1.0), (cols.dividends(j), 1.0), (spot, -1.0)],
+                    1.0 / t.max(0.05),
+                );
+                ((-0.03 * t).exp(), 1e-3)
             };
             self.p.add_quad(&[(d, 1.0)], weight);
             self.q[d] += -2.0 * weight * discount;

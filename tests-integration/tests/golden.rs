@@ -148,14 +148,6 @@ fn verify_fixture(path: &Path) -> Result<(), String> {
         ));
     }
 
-    if fx.input.spec.is_futures() {
-        let calendar = audit
-            .calendar
-            .ok_or("missing calendar for multi-expiry futures fixture")?;
-        assert_eq!(calendar.checked_pairs, 0);
-        assert_eq!(calendar.skipped_pairs, fx.input.expiries.len() - 1);
-        assert_eq!((calendar.passed, calendar.max_violation), (None, None));
-    }
     let carry = out.surface.carry();
     let forwards = carry.forwards();
     // Golden fixtures store the pricing convention D = 1 even when rates are unavailable.

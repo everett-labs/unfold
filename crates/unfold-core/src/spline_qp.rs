@@ -423,11 +423,12 @@ pub(crate) fn solve_spline_qp(
         calendar_pairs: &carry.calendar.pairs,
     };
 
-    let sampled = SampledPrior::new(grid, &chain.expiries, prior, cfg.vega_floor_ratio);
+    let sampled = SampledPrior::new(grid, carry.maturities(), prior, cfg.vega_floor_ratio);
     let tails = sampled.tails(grid, cfg)?;
     let quotes = quotes::collect_quotes(market, grid, cfg, quote_selection);
     let n_slacks = quote_slacks(grid.first_slack(), &quotes).count();
 
+    let anchor = anchor.map(|previous| (previous, chain.expiries.as_slice()));
     let (p, q) = Objective::build(grid, &sampled, &quotes, n_slacks, cfg, anchor, tails);
     let mut constraints = Constraints::new(grid, tails, n_slacks);
     if let Some(premiums) = premiums.filter(|_| spec.is_american() && !spec.is_futures() && n > 1) {
