@@ -515,7 +515,7 @@ mod tests {
         assert_eq!(report.shape.max_butterfly_violation, violation);
         assert!(!report.shape.passed && !report.passed);
         assert!(report.distribution.passed);
-        assert!(report.distribution.min_density >= 0.0);
+        assert_eq!(report.distribution.min_density, 0.0);
 
         for (tol, passed) in [
             (violation * 0.99, false),

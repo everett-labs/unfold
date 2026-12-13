@@ -1048,8 +1048,19 @@ fn butterfly_audit_passes_after_calendar_refinement() -> Result<()> {
     };
     std::mem::swap(&mut near.quotes, &mut far.quotes);
     let mut cfg = FitConfig::default();
+    // Audit both fits at the threshold used to add between-knot calendar cuts.
+    let tol = 1e-7;
+    cfg.spline.max_cal_refinements = 0;
+    let unrefined = unfold_with(&chain, &cfg)?;
+    let calendar = audit_surface(&unrefined.surface, Some(&chain), tol, 0.0)?
+        .calendar
+        .expect("calendar");
+    assert_eq!(calendar.passed, Some(false));
+    assert!(calendar.max_violation.expect("maximum violation") > 0.0);
+
     cfg.spline.max_cal_refinements = 2;
-    let report = unfold_with(&chain, &cfg)?.audit.expect("audit");
+    let refined = unfold_with(&chain, &cfg)?;
+    let report = audit_surface(&refined.surface, Some(&chain), tol, 0.0)?;
     assert!(report.shape.passed);
     assert_eq!(report.calendar.expect("calendar").passed, Some(true));
     Ok(())
