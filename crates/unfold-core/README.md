@@ -1,0 +1,85 @@
+# unfold-core
+
+[![CI](https://img.shields.io/github/actions/workflow/status/everett-labs/unfold/ci.yml?branch=main&style=flat-square&label=CI)][ci-url] [![crates.io](https://img.shields.io/crates/v/unfold-core?style=flat-square&label=crates.io)][crates-url] [![docs.rs](https://img.shields.io/docsrs/unfold-core?style=flat-square&label=docs.rs)][docs-url] [![MSRV 1.85](https://img.shields.io/badge/Rust-1.85%2B-586474?style=flat-square&logo=rust&logoColor=white)][msrv-url] [![Apache-2.0 license](https://img.shields.io/badge/License-Apache--2.0-586474?style=flat-square)][license-url]
+
+`unfold-core` fits an arbitrage-free option price surface to raw bids and asks. Use it to price unquoted strikes, read implied volatility, and query the risk-neutral distribution at each expiry.
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="https://raw.githubusercontent.com/everett-labs/unfold/main/docs/images/option-chain-dark.png">
+  <source media="(prefers-color-scheme: light)" srcset="https://raw.githubusercontent.com/everett-labs/unfold/main/docs/images/option-chain.png">
+  <img alt="Call and put spreads imply a 120-day forward of 98.59 and a 25.8% risk-neutral probability of finishing below 90." src="https://raw.githubusercontent.com/everett-labs/unfold/main/docs/images/option-chain.png">
+</picture>
+
+## Installation
+
+```sh
+cargo add unfold-core
+```
+
+Or add the dependency to `Cargo.toml`.
+
+```toml
+[dependencies]
+unfold-core = "0.1"
+```
+
+## Quick start
+
+```rust
+use unfold_core::ExerciseStyle::European;
+use unfold_core::OptionKind::{Call, Put};
+use unfold_core::{ContractSpec, ExpiryQuotes, OptionChain, Quote, unfold};
+
+fn main() -> unfold_core::Result<()> {
+    let quotes = vec![
+        Quote::call( 90.0, 10.55, 10.65),  Quote::put( 90.0,  0.65,  0.75),
+        Quote::call( 95.0,  6.77,  6.87),  Quote::put( 95.0,  1.82,  1.92),
+        Quote::call(100.0,  3.90,  4.00),  Quote::put(100.0,  3.90,  4.00),
+        Quote::call(105.0,  1.99,  2.09),  Quote::put(105.0,  6.94,  7.04),
+        Quote::call(110.0,  0.89,  0.99),  Quote::put(110.0, 10.79, 10.89),
+    ];
+
+    let spec   = ContractSpec::linear_spot(European);
+    let expiry = ExpiryQuotes::new(90.0 / 365.0, quotes);
+    let chain  = OptionChain::new(spec, 0.01, vec![expiry]);
+    let fit    = unfold(&chain)?;
+
+    for expiry in fit.surface.expiries() {
+        let f = expiry.forward();                  // 100.00
+        expiry.zero_rate();                        // 4.08%
+        expiry.atm_iv();                           // 19.98%
+
+        let k = 102.5;
+        expiry.prices(&[(Call, k), (Put, k)])?;    // [2.85, 5.33]
+        expiry.iv(k)?;                             // 20.00%
+        expiry.total_variance(k)?;                 // 0.00986
+
+        let dist = expiry.distribution();
+        dist.density(f);                           // 0.0423
+        dist.cdf(90.0);                            // 15.46%
+        dist.prob_above(k);                        // 37.88%
+        dist.normalized().prob_between(0.9, 1.1);  // 69.25%
+        dist.quantile(0.50);                       // 99.56
+    }
+
+    Ok(())
+}
+```
+
+Run [the example](https://github.com/everett-labs/unfold/blob/main/crates/unfold-core/examples/quickstart.rs) with `cargo run --example quickstart` to print the results.
+
+## Documentation
+
+- [API reference on docs.rs][docs-url] — `ContractSpec`, `FitConfig`, `Engine::fit_anchored`, `Surface::carry`, `AuditReport`, and `Diagnostics`.
+- [Project overview on GitHub](https://github.com/everett-labs/unfold) — supported contracts, carry and dividends across expiries, and how Unfold works.
+- Other languages — [`unfold-py`](https://pypi.org/project/unfold-py/) (Python) and [`@everett-labs/unfold-js`](https://www.npmjs.com/package/@everett-labs/unfold-js) (JavaScript / TypeScript).
+
+## License
+
+Licensed under the [Apache License, Version 2.0][license-url].
+
+[ci-url]: https://github.com/everett-labs/unfold/actions/workflows/ci.yml
+[crates-url]: https://crates.io/crates/unfold-core
+[docs-url]: https://docs.rs/unfold-core
+[msrv-url]: https://github.com/everett-labs/unfold/blob/main/Cargo.toml
+[license-url]: https://github.com/everett-labs/unfold/blob/main/LICENSE

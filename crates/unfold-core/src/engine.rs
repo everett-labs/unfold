@@ -393,40 +393,59 @@ impl Engine {
 ///
 /// # Example
 ///
-/// The chain below has one expiry in 90 days and a tick size of 0.01.
+/// Fit five call–put pairs with 90 days to expiry and a tick size of 0.01.
+/// The fitted surface lets you price both options at 102.5, between quoted strikes.
 ///
 /// ```
 /// use unfold_core::ContractSpec;
-/// use unfold_core::ExerciseStyle;
+/// use unfold_core::ExerciseStyle::European;
 /// use unfold_core::ExpiryQuotes;
 /// use unfold_core::OptionChain;
+/// use unfold_core::OptionKind::Call;
+/// use unfold_core::OptionKind::Put;
 /// use unfold_core::Quote;
 /// use unfold_core::unfold;
 ///
-/// let spec = ContractSpec::linear_spot(ExerciseStyle::European);
 /// let quotes = vec![
+///     Quote::call(90.0, 10.55, 10.65),
+///     Quote::put(90.0, 0.65, 0.75),
 ///     Quote::call(95.0, 6.77, 6.87),
 ///     Quote::put(95.0, 1.82, 1.92),
 ///     Quote::call(100.0, 3.90, 4.00),
 ///     Quote::put(100.0, 3.90, 4.00),
 ///     Quote::call(105.0, 1.99, 2.09),
 ///     Quote::put(105.0, 6.94, 7.04),
+///     Quote::call(110.0, 0.89, 0.99),
+///     Quote::put(110.0, 10.79, 10.89),
 /// ];
+/// let spec = ContractSpec::linear_spot(European);
 /// let expiry = ExpiryQuotes::new(90.0 / 365.0, quotes);
 /// let chain = OptionChain::new(spec, 0.01, vec![expiry]);
 /// let fit = unfold(&chain)?;
 ///
+/// assert!(fit.audit.as_ref().is_some_and(|audit| audit.passed));
+/// let metrics = &fit.diagnostics.quote_fit;
+/// assert_eq!(metrics.n_evaluated_quotes, 10);
+/// assert_eq!(metrics.inside_spread_pct, 100.0);
+///
+/// # assert_eq!(fit.surface.n_expiries(), 1);
 /// for expiry in fit.surface.expiries() {
-///     let f = expiry.forward();
-///     let iv = expiry.atm_iv();
-///     println!("forward={f:.2} iv={iv:.4?}");
-/// #   // Keep the rounded values in the crate overview in sync with this example.
-/// #   assert!((f - 100.0).abs() < 0.01);
-/// #   assert!((expiry.price(unfold_core::OptionKind::Call, f)? - 3.91).abs() < 0.005);
-/// #   assert!(iv.is_some_and(|v| (v - 0.199).abs() < 0.0005));
-/// #   assert!((expiry.distribution().cdf(0.9 * f) - 0.147).abs() < 0.0005);
+///     println!("Forward = {:.2}", expiry.forward());
+///     if let Some(iv) = expiry.atm_iv() {
+///         println!("ATM IV = {:.2}%", 100.0 * iv);
+///     }
+///     let k = 102.5;
+///     let prices = expiry.prices(&[(Call, k), (Put, k)])?;
+///     println!("Call and put at {k} = {prices:.2?}");
+///     let tail = expiry.distribution().cdf(90.0);
+///     println!("P(S_T <= 90) = {:.2}%", 100.0 * tail);
+/// #   // Check the rounded values in the crate overview and README.
+/// #   assert!((expiry.forward() - 100.0).abs() < 0.005);
+/// #   assert!(expiry.atm_iv().is_some_and(|iv| (iv - 0.1998).abs() < 0.00005));
+/// #   assert!((prices[0] - 2.85).abs() < 0.005);
+/// #   assert!((prices[1] - 5.33).abs() < 0.005);
+/// #   assert!((tail - 0.1546).abs() < 0.00005);
 /// }
-/// # assert_eq!(fit.diagnostics.quote_fit.n_evaluated_quotes, 6);
 /// # unfold_core::Result::Ok(())
 /// ```
 ///
