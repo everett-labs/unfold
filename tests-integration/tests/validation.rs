@@ -1152,6 +1152,98 @@ fn carry_columns_follow_contract_and_maturity_order() {
 }
 
 #[test]
+fn upfront_european_futures_keep_and_reprice_discounted_itm_pairs() -> Result<()> {
+    let mut quotes = Vec::new();
+    for k in [95.0, 100.0, 105.0] {
+        let call = 95.0 * reference_call(k / 100.0, 0.03_f64.powi(2));
+        let put = call - 0.95 * (100.0 - k);
+        quotes.push(Quote::call(k, call - 0.005, call + 0.005));
+        quotes.push(Quote::put(k, put - 0.005, put + 0.005));
+    }
+    let mut expiry = ExpiryQuotes::new(1.0, quotes);
+    expiry.public_forward = Some(100.0);
+    let mut chain = OptionChain::new(
+        ContractSpec::linear_futures(European, Upfront),
+        0.01,
+        vec![expiry],
+    );
+    let fit = unfold(&chain)?;
+    let fitted = fit.surface.expiry(0).unwrap();
+    assert_eq!(
+        fit.surface.carry().sources(),
+        &[CarrySource::JointFit {
+            parity_pairs: 3,
+            public_forward_weight: Some(5000.0),
+        }]
+    );
+    assert!((fitted.discount_factor().unwrap() - 0.95).abs() < 0.002);
+    for quote in &chain.expiries[0].quotes {
+        let (bid, ask) = (quote.bid.unwrap(), quote.ask.unwrap());
+        if (quote.kind, quote.strike) == (Call, 95.0) || (quote.kind, quote.strike) == (Put, 105.0)
+        {
+            assert!(ask < 5.0 - 2.0 * chain.tick);
+        }
+        let price = fitted.price(quote.kind, quote.strike)?;
+        assert!(
+            (bid - chain.tick..=ask + chain.tick).contains(&price),
+            "{quote:?}: {price}"
+        );
+    }
+
+    // Tightening the rate cap, immediate exercise or D = 1 raises the floor
+    // above both ITM asks. The ATM pair prevents the all-rejected fallback.
+    for (exercise, style, max_rate) in [
+        (European, Upfront, 0.01),
+        (American, Upfront, 0.15),
+        (European, FuturesStyle, 0.15),
+    ] {
+        chain.spec = ContractSpec::linear_futures(exercise, style);
+        let mut cfg = FitConfig::default();
+        cfg.carry.max_rate = max_rate;
+        let fit = unfold_with(&chain, &cfg)?;
+        assert!(matches!(
+            fit.surface.carry().sources(),
+            [CarrySource::JointFit {
+                parity_pairs: 1,
+                ..
+            }]
+        ));
+    }
+    Ok(())
+}
+
+#[test]
+fn futures_style_parity_keeps_full_public_forward_weight_at_long_tenors() -> Result<()> {
+    let mut expiries = Vec::new();
+    for t in [1.0, 10.0, 30.0] {
+        let mut quotes = Vec::new();
+        for k in [92.5, 93.0, 107.0, 107.5] {
+            let call = 100.0 * reference_call(k / 100.0, 0.04 * t);
+            let put = call - (100.0 - k);
+            quotes.push(Quote::call(k, call - 0.005, call + 0.005));
+            quotes.push(Quote::put(k, put - 0.005, put + 0.005));
+        }
+        let mut expiry = ExpiryQuotes::new(t, quotes);
+        expiry.public_forward = Some(100.0);
+        expiries.push(expiry);
+    }
+    let chain = OptionChain::new(
+        ContractSpec::linear_futures(European, FuturesStyle),
+        0.01,
+        expiries,
+    );
+    let fit = unfold(&chain)?;
+    assert_eq!(
+        fit.surface.carry().sources(),
+        &[CarrySource::JointFit {
+            parity_pairs: 4,
+            public_forward_weight: Some(5000.0),
+        }; 3]
+    );
+    Ok(())
+}
+
+#[test]
 fn futures_sources_distinguish_active_and_disabled_anchors() {
     let mut chain = load_fixture("SYN_FUTURES_STYLE_MARGIN");
     chain.expiries[1].public_forward = None;

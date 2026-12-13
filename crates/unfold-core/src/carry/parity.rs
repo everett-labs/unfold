@@ -18,6 +18,8 @@
 
 use exn::bail;
 
+use super::CarryConfig;
+use super::futures_discount_prior;
 use crate::chain::PreparedChain;
 use crate::chain::Spread;
 use crate::chain::StrikePair;
@@ -32,6 +34,7 @@ pub(super) struct ParityData {
 
 pub(super) struct ParitySlice {
     pub pairs: Vec<Interval>,
+    pub discount_bounds: (f64, f64),
     pub reference_forward: f64,
     pub published: Option<ForwardAnchor>,
 }
@@ -49,7 +52,11 @@ pub(super) struct Interval {
     mid_difference: f64,
 }
 
-pub(super) fn collect(chain: &PreparedChain<'_>, premiums: Option<&[f64]>) -> Result<ParityData> {
+pub(super) fn collect(
+    chain: &PreparedChain<'_>,
+    premiums: Option<&[f64]>,
+    cfg: &CarryConfig,
+) -> Result<ParityData> {
     let (spot, rough_forwards) = initial_references(chain)?;
     let mut slices = Vec::with_capacity(chain.expiries.len());
     let mut anchors = Vec::with_capacity(chain.expiries.len());
@@ -64,7 +71,8 @@ pub(super) fn collect(chain: &PreparedChain<'_>, premiums: Option<&[f64]>) -> Re
             Some(anchor) if anchor.weight >= 100.0 => anchor.price,
             _ => rough,
         };
-        let pairs = select_pairs(chain, j, premiums, spot, filter_forward);
+        let discount_bounds = cfg.discount_bounds(chain.spec, expiry.maturity, published.is_some());
+        let pairs = select_pairs(chain, j, premiums, spot, filter_forward, discount_bounds.0);
 
         // Only direct estimates contribute to the price scale. A missing
         // maturity may still use a rough forward when weighting its strikes.
@@ -79,6 +87,7 @@ pub(super) fn collect(chain: &PreparedChain<'_>, premiums: Option<&[f64]>) -> Re
         }
         slices.push(ParitySlice {
             pairs,
+            discount_bounds,
             reference_forward: estimate.unwrap_or(rough),
             published,
         });
@@ -148,7 +157,7 @@ fn initial_references(chain: &PreparedChain<'_>) -> Result<(f64, Vec<f64>)> {
 /// parity. Taper its influence as the median relative discrepancy grows.
 fn futures_weight(chain: &PreparedChain<'_>, j: usize, published: f64, rough: f64) -> f64 {
     const FULL: f64 = 5000.0;
-    let discount = (-0.02 * chain.expiries[j].maturity).exp();
+    let discount = futures_discount_prior(chain.spec, chain.expiries[j].maturity);
     let mut errors = Vec::new();
     for pair in &chain.pairs[j] {
         if (pair.strike.max(1e-8) / rough.max(1e-8)).ln().abs() > 0.12 {
@@ -179,8 +188,12 @@ fn select_pairs(
     premiums: Option<&[f64]>,
     spot: f64,
     forward: f64,
+    d_lo: f64,
 ) -> Vec<Interval> {
     let expiry = chain.expiries[j];
+    // Raw American asks must cover immediate exercise. European futures
+    // need only cover discounted intrinsic at the lowest feasible discount.
+    let floor_factor = if chain.spec.is_american() { 1.0 } else { d_lo };
     let american_spot = chain.spec.is_american() && !chain.spec.is_futures();
     let interval = |pair: StrikePair| {
         let call = chain.european_spread(pair.call, premiums);
@@ -199,7 +212,7 @@ fn select_pairs(
         let call = chain.spread(pair.call);
         let put = chain.spread(pair.put);
         if expiry.public_forward.is_some()
-            && !usable_future(pair.strike, call, put, forward, chain.tick)
+            && !usable_future(pair.strike, call, put, forward, chain.tick, floor_factor)
         {
             continue;
         }
@@ -233,10 +246,17 @@ fn select_pairs(
     selected
 }
 
-fn usable_future(strike: f64, call: Spread, put: Spread, forward: f64, tick: f64) -> bool {
+fn usable_future(
+    strike: f64,
+    call: Spread,
+    put: Spread,
+    forward: f64,
+    tick: f64,
+    floor_factor: f64,
+) -> bool {
     (strike.max(1e-8) / forward).ln().abs() <= 0.08
-        && call.ask >= (forward - strike).max(0.0) - 2.0 * tick
-        && put.ask >= (strike - forward).max(0.0) - 2.0 * tick
+        && call.ask >= floor_factor * (forward - strike).max(0.0) - 2.0 * tick
+        && put.ask >= floor_factor * (strike - forward).max(0.0) - 2.0 * tick
         && call.width() <= 0.04 * forward
         && put.width() <= 0.04 * forward
 }
@@ -301,7 +321,7 @@ mod tests {
             vec![ExpiryQuotes::new(0.5, quotes)],
         );
         let prepared = chain.prepare()?;
-        let pairs = select_pairs(&prepared, 0, Some(&[1.0, 0.25]), 100.0, 100.0);
+        let pairs = select_pairs(&prepared, 0, Some(&[1.0, 0.25]), 100.0, 100.0, 1.0);
         assert_eq!(pairs.len(), 1);
         assert_eq!((pairs[0].lower, pairs[0].upper), (-100.75, -99.75));
         assert_eq!(pairs[0].mid_difference, -100.25);
