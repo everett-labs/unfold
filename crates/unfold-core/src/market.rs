@@ -186,7 +186,11 @@ impl Outliers {
             let paired = by_contract.get(&(row.strike.to_bits(), opposite)).copied();
             spreads.push(CallSpread::new(chain, i, x, scale, premiums, paired));
         }
-        spreads.sort_by(|a, b| a.x.total_cmp(&b.x));
+        spreads.sort_by(|a, b| {
+            chain.rows[a.row]
+                .strike
+                .total_cmp(&chain.rows[b.row].strike)
+        });
         let count = spreads.len();
         let (excluded, ticks) = Screen {
             chain,
@@ -206,18 +210,52 @@ struct Screen<'a> {
     skip_mixed: bool,
 }
 
-#[derive(Default)]
-struct ChordCheck {
-    left_low: f64,
-    mid_high: f64,
-    right_low: f64,
-    curvature: f64,
+fn exceeds_one_tick(ticks: f64) -> bool {
+    ticks > 1.0
 }
 
-#[derive(Default)]
-struct WindowConflicts {
-    total: i32,
-    bid_witnesses: i32,
+// A bid is tested against one ask for monotonicity or two for convexity.
+// Each shortfall is expressed in the corresponding quote's own ticks.
+#[derive(Clone, Copy)]
+struct Check<const N: usize> {
+    bid: usize,
+    bid_ticks: f64,
+    asks: [(usize, f64); N],
+}
+
+impl<const N: usize> Check<N> {
+    fn violated(self) -> bool {
+        exceeds_one_tick(self.bid_ticks) || self.asks.iter().any(|&(_, t)| exceeds_one_tick(t))
+    }
+
+    fn record(self, witnesses: &mut [Witnesses]) {
+        witnesses[self.bid].bids += 1;
+        for (i, _) in self.asks {
+            witnesses[i].asks += 1;
+        }
+    }
+
+    fn culprit(self, evidence: &[Evidence]) -> Option<usize> {
+        // Extrapolation can magnify an acceptable bid discrepancy. Only
+        // independent evidence can single out an ask, never its position.
+        let stronger = |i: usize, j: usize| evidence[i].compare(&evidence[j]).is_gt();
+        let unique_ask = self.asks.into_iter().find(|&(i, ticks)| {
+            ticks > 0.0
+                && stronger(i, self.bid)
+                && self
+                    .asks
+                    .iter()
+                    .all(|&(j, t)| j == i || t <= 0.0 || stronger(i, j))
+        });
+        let (index, ticks) = unique_ask.unwrap_or((self.bid, self.bid_ticks));
+        exceeds_one_tick(ticks).then_some(index)
+    }
+}
+
+#[derive(Clone, Copy, Default)]
+struct Witnesses {
+    bids: i32,
+    asks: i32,
     curvature: f64,
 }
 
@@ -250,84 +288,88 @@ impl Screen<'_> {
     }
 
     fn inspect(&self) -> (f64, Option<usize>) {
-        let mut suspects = Vec::new();
+        let mut before = vec![Witnesses::default(); self.quotes.len()];
+        let mut crossings = Vec::new();
+        let mut chords = Vec::new();
         let mut max_ticks = 0.0_f64;
-        let seam = self.quotes.partition_point(|s| s.kind == OptionKind::Put);
-        let puts = self.outward_pairs((0..seam).rev());
-        let calls = self.outward_pairs(seam..self.quotes.len());
-        for (inner, outer) in puts.chain(calls) {
-            let [low, high] = self.crossing(inner, outer);
-            max_ticks = max_ticks.max(high);
-            suspects.extend(self.culprit(outer, [(inner, low), (outer, high)]));
+        for pair in self.outward_pairs() {
+            max_ticks = max_ticks.max(pair.bid_ticks);
+            if pair.violated() {
+                pair.record(&mut before);
+                crossings.push(pair);
+            }
         }
         for i in 1..self.quotes.len().saturating_sub(1) {
-            let chord = self.chord(i - 1, i, i + 1);
-            // A mixed chord can exclude a row but never raises the delivery penalty.
+            let (chord, curvature) = self.chord(i - 1, i, i + 1);
+            // Mixed chords can exclude a row but never raise the delivery penalty.
             if self.quotes[i - 1].kind == self.quotes[i + 1].kind {
-                max_ticks = max_ticks.max(chord.mid_high);
+                max_ticks = max_ticks.max(chord.bid_ticks);
             }
-            let candidates = [
-                (i - 1, chord.left_low),
-                (i, chord.mid_high),
-                (i + 1, chord.right_low),
-            ];
-            suspects.extend(self.culprit(i, candidates));
+            for row in &mut before[i - 1..=i + 1] {
+                row.curvature += curvature;
+            }
+            if chord.violated() {
+                chord.record(&mut before);
+                chords.push(chord);
+            }
         }
-        let worst = suspects.into_iter().max_by(|a, b| a.1.compare(&b.1));
-        (max_ticks, worst.map(|(i, _)| i))
+
+        if crossings.is_empty() && chords.is_empty() {
+            return (max_ticks, None);
+        }
+        let evidence: Vec<_> = before
+            .into_iter()
+            .enumerate()
+            .map(|(i, witnesses)| self.evidence(i, witnesses))
+            .collect();
+        let pairs = crossings.into_iter().filter_map(|p| p.culprit(&evidence));
+        let triples = chords.into_iter().filter_map(|c| c.culprit(&evidence));
+        // Break global ties by raw strike only after each conflict has
+        // independently identified a suspect.
+        let worst = pairs
+            .chain(triples)
+            .max_by(|&i, &j| evidence[i].compare(&evidence[j]).then(i.cmp(&j)));
+        (max_ticks, worst)
     }
 
-    // Moving away from the forward, a bid cannot exceed any earlier ask.
-    fn outward_pairs(
-        &self,
-        order: impl Iterator<Item = usize>,
-    ) -> impl Iterator<Item = (usize, usize)> {
-        let mut lowest = None;
-        order.filter_map(move |i| {
-            let previous = lowest;
-            if previous.is_none_or(|j| self.raw(i).ask < self.raw(j).ask) {
-                lowest = Some(i);
+    // An earlier ask need not be the lowest to cross in its own tick.
+    fn outward_pairs(&self) -> impl Iterator<Item = Check<1>> {
+        let seam = self.quotes.partition_point(|s| s.kind == OptionKind::Put);
+        let puts = (0..seam).flat_map(|inner| (0..inner).map(move |outer| (inner, outer)));
+        let calls = (seam..self.quotes.len())
+            .flat_map(move |outer| (seam..outer).map(move |inner| (inner, outer)));
+        puts.chain(calls).map(|(inner, outer)| {
+            let row = |i: usize| self.quotes[i].row;
+            let excess = self.chain.spread(row(outer)).bid - self.chain.spread(row(inner)).ask;
+            let ticks = |i| excess / self.chain.rows[row(i)].tick.max(1e-12);
+            Check {
+                bid: outer,
+                bid_ticks: ticks(outer),
+                asks: [(inner, ticks(inner))],
             }
-            previous.map(|j| (j, i))
         })
-    }
-
-    fn raw(&self, i: usize) -> Spread {
-        self.chain.spread(self.quotes[i].row)
-    }
-
-    fn crossing(&self, inner: usize, outer: usize) -> [f64; 2] {
-        let excess = self.raw(outer).bid - self.raw(inner).ask;
-        [inner, outer].map(|i| excess / self.chain.rows[self.quotes[i].row].tick.max(1e-12))
     }
 
     // The same inequality can mean a high middle bid or a low ask at either
     // end. Solve for each price in its own tick and parity bounds.
-    fn chord(&self, left_index: usize, mid_index: usize, right_index: usize) -> ChordCheck {
-        let [left, mid, right] = [left_index, mid_index, right_index].map(|i| self.quotes[i]);
+    fn chord(&self, l: usize, m: usize, r: usize) -> (Check<2>, f64) {
+        let [left, mid, right] = [l, m, r].map(|i| self.quotes[i]);
+        let check = |left_low, mid_high, right_low| Check {
+            bid: m,
+            bid_ticks: mid_high,
+            asks: [(l, left_low), (r, right_low)],
+        };
         let span = right.x - left.x;
         if span <= 1e-12 || (self.skip_mixed && left.kind != right.kind) {
-            return ChordCheck::default();
+            return (check(0.0, 0.0, 0.0), 0.0);
         }
         let left_bounds = left.bounds_for(mid.kind);
         let right_bounds = right.bounds_for(mid.kind);
         let weight = (mid.x - left.x) / span;
         let interpolated_ask = (1.0 - weight) * left_bounds.ask + weight * right_bounds.ask;
         let mid_high = (mid.prices.bid - interpolated_ask) / mid.tick.max(1e-12);
-        let endpoint_low = |i: usize, far: CallSpread| {
-            let end = self.quotes[i];
-            let gap = (mid.x - far.x).abs();
-            // Parity alone cannot disqualify the only quote of its kind.
-            let edge = i == 0 || i + 1 == self.quotes.len();
-            if gap <= 1e-12 || (edge && end.kind != mid.kind) {
-                return 0.0;
-            }
-            let bid = mid.bounds_for(end.kind).bid;
-            let lower = bid + (mid.x - end.x).abs() / gap * (bid - far.bounds_for(end.kind).ask);
-            (lower - end.prices.ask) / end.tick.max(1e-12)
-        };
-        let left_low = endpoint_low(left_index, right);
-        let right_low = endpoint_low(right_index, left);
+        let left_low = self.ask_shortfall(l, mid, right);
+        let right_low = self.ask_shortfall(r, mid, left);
 
         // The minimum change of slope consistent with the spreads is zero
         // whenever a straight line passes through all three intervals.
@@ -341,103 +383,39 @@ impl Screen<'_> {
             let down = -bend(left_bounds.ask, mid.prices.bid, right_bounds.ask);
             up.max(down).max(0.0).powi(2) / span
         };
-        ChordCheck {
-            left_low,
-            mid_high,
-            right_low,
-            curvature,
-        }
+        (check(left_low, mid_high, right_low), curvature)
     }
 
-    // Attribute before applying the tested quote's tick. A bid less than one
-    // tick above the chord can look like a two-tick shortfall at an endpoint.
-    fn culprit<const N: usize>(
-        &self,
-        bid_index: usize,
-        candidates: [(usize, f64); N],
-    ) -> Option<(usize, Evidence)> {
-        struct Candidate {
-            index: usize,
-            evidence: Evidence,
-            over_tick: bool,
-            direct_bid: bool,
+    fn ask_shortfall(&self, i: usize, mid: CallSpread, far: CallSpread) -> f64 {
+        let end = self.quotes[i];
+        let gap = (mid.x - far.x).abs();
+        // Parity alone cannot disqualify the only quote of its kind.
+        let edge = i == 0 || i + 1 == self.quotes.len();
+        if gap <= 1e-12 || (edge && end.kind != mid.kind) {
+            return 0.0;
         }
-
-        if !candidates.iter().any(|&(_, ticks)| ticks > 1.0) {
-            return None;
-        }
-        let best = candidates
-            .into_iter()
-            .filter(|&(_, ticks)| ticks > 0.0)
-            .map(|(index, ticks)| Candidate {
-                index,
-                evidence: self.evidence(index),
-                over_tick: ticks > 1.0,
-                direct_bid: index == bid_index,
-            })
-            .max_by(|left, right| {
-                // With equal evidence and tick status, prefer the direct bid,
-                // then the right endpoint over the left.
-                left.evidence
-                    .compare(&right.evidence)
-                    .then(left.over_tick.cmp(&right.over_tick))
-                    .then(left.direct_bid.cmp(&right.direct_bid))
-                    .then(left.index.cmp(&right.index))
-            })?;
-        best.over_tick.then_some((best.index, best.evidence))
+        let bid = mid.bounds_for(end.kind).bid;
+        let lower = bid + (mid.x - end.x).abs() / gap * (bid - far.bounds_for(end.kind).ask);
+        (lower - end.prices.ask) / end.tick.max(1e-12)
     }
 
-    // Only the two nearest strikes on either side can enter a changed chord.
-    // Prefer the deletion resolving more conflicts, then the most witnesses
-    // pointing in one direction. A clean neighbour can be accused of being
-    // both high and low. Use the drop in squared curvature to break ties.
-    fn evidence(&self, i: usize) -> Evidence {
-        let start = i.saturating_sub(2);
-        let end = (i + 3).min(self.quotes.len());
-        let mut window: Vec<_> = (start..end).collect();
-        let before = self.cost(i, &window);
-        window.remove(i - start);
-        let after = self.cost(i, &window);
-        let ask_witnesses = before.total - before.bid_witnesses;
+    // Deleting i removes every incident crossing and chord. No pair is
+    // created, and only the two chords bridging the gap can be new.
+    fn evidence(&self, i: usize, before: Witnesses) -> Evidence {
+        let mut resolved_conflicts = before.bids + before.asks;
+        let mut curvature_drop = before.curvature;
+        let n = self.quotes.len();
+        let left = (i >= 2 && i + 1 < n).then(|| self.chord(i - 2, i - 1, i + 1));
+        let right = (i >= 1 && i + 2 < n).then(|| self.chord(i - 1, i + 1, i + 2));
+        for (chord, curvature) in [left, right].into_iter().flatten() {
+            resolved_conflicts -= i32::from(chord.violated());
+            curvature_drop -= curvature;
+        }
         Evidence {
-            resolved_conflicts: before.total - after.total,
-            directional_witnesses: before.bid_witnesses.max(ask_witnesses),
-            curvature_drop: before.curvature - after.curvature,
+            resolved_conflicts,
+            directional_witnesses: before.bids.max(before.asks),
+            curvature_drop,
         }
-    }
-
-    fn cost(&self, i: usize, window: &[usize]) -> WindowConflicts {
-        let mut conflicts = WindowConflicts::default();
-        let has_candidate = window.contains(&i);
-        let mut record = |bid: usize| {
-            conflicts.total += 1;
-            if has_candidate && bid == i {
-                conflicts.bid_witnesses += 1;
-            }
-        };
-        for pair in window.windows(2) {
-            let (left, right) = (pair[0], pair[1]);
-            // Only pairs touching i disappear. The only new pair bridges the gap.
-            if right < i || left > i {
-                continue;
-            }
-            let (inner, outer) = match (self.quotes[left].kind, self.quotes[right].kind) {
-                (OptionKind::Call, OptionKind::Call) => (left, right),
-                (OptionKind::Put, OptionKind::Put) => (right, left),
-                _ => continue,
-            };
-            if self.crossing(inner, outer).iter().any(|&t| t > 1.0) {
-                record(outer);
-            }
-        }
-        for triple in window.windows(3) {
-            let chord = self.chord(triple[0], triple[1], triple[2]);
-            conflicts.curvature += chord.curvature;
-            if chord.left_low > 1.0 || chord.mid_high > 1.0 || chord.right_low > 1.0 {
-                record(triple[1]);
-            }
-        }
-        conflicts
     }
 }
 
@@ -531,13 +509,17 @@ mod tests {
     #[test]
     fn innermost_put_keeps_its_same_kind_lower_bound_on_pass_zero() {
         let mut quotes = [
+            Quote::put(96.0, 1.06, 1.07),
             Quote::put(97.0, 1.59, 1.60),
             Quote::put(98.0, 2.10, 2.11),
             Quote::put(99.0, 2.58, 2.59),
             Quote::call(100.0, 3.09, 3.10),
         ];
-        quotes[2].tick = Some(0.005);
-        assert_eq!(screen(American, &quotes, None).rows, [2].into());
+        quotes[3].tick = Some(0.005);
+        // Without P96 the only same-kind chord is ambiguous. With P96
+        // removing either P97 or P98 still leaves a violated put chord.
+        assert!(screen(American, &quotes[1..], None).rows.is_empty());
+        assert_eq!(screen(American, &quotes, None).rows, [3].into());
     }
 
     #[test]
@@ -585,6 +567,36 @@ mod tests {
     }
 
     #[test]
+    fn a_higher_ask_can_cross_in_its_own_finer_tick() {
+        let mut quotes = [
+            Quote::call(100.0, 1.95, 2.00),
+            Quote::call(101.0, 2.00, 2.01),
+            Quote::call(102.0, 2.03, 2.08),
+            Quote::call(103.0, 2.03, 2.08),
+        ];
+        for i in [0, 2, 3] {
+            quotes[i].tick = Some(0.05);
+        }
+        // One crossing alone cannot distinguish the fine ask from a bid
+        // within its own tick. The second outer bid corroborates the ask.
+        assert!(screen(European, &quotes[..3], None).rows.is_empty());
+        assert_eq!(screen(European, &quotes, None).rows, [1].into());
+        quotes.reverse();
+        assert_eq!(screen(European, &quotes, None).rows, [2].into());
+    }
+
+    #[test]
+    fn strike_order_survives_rounding_to_the_same_moneyness() {
+        let k = 104.0_f64;
+        let next = f64::from_bits(k.to_bits() + 1);
+        assert_eq!(k / 100.0, next / 100.0);
+        let mut quotes = [Quote::call(k, 2.00, 2.01), Quote::call(next, 2.03, 2.04)];
+        assert_eq!(screen(European, &quotes, None).rows, [1].into());
+        quotes.reverse();
+        assert_eq!(screen(European, &quotes, None).rows, [0].into());
+    }
+
+    #[test]
     fn raw_crossings_identify_either_side_without_using_adjusted_prices() {
         // All European equivalents coincide. Only the raw quotes can expose
         // the crossed market, including at the ends of a one-sided chain.
@@ -624,10 +636,12 @@ mod tests {
 
     #[test]
     fn convexity_applies_the_tick_to_the_offending_quote_on_either_side_of_the_seam() {
-        // One spread of slack for interpolation, two for extrapolation.
+        // One spread of slack for interpolation, two for extrapolation,
+        // then the target's half-cent tick in both directions.
         for target in [2, 4, 5, 8] {
-            for (inside, outside) in [(0.019, 0.021), (-0.029, -0.031)] {
+            for (inside, outside) in [(0.014, 0.016), (-0.024, -0.026)] {
                 let mut quotes = line();
+                quotes[target].tick = Some(0.005);
                 shift(&mut quotes[target], inside);
                 assert!(screen(European, &quotes, None).rows.is_empty());
                 shift(&mut quotes[target], outside - inside);
@@ -672,6 +686,7 @@ mod tests {
         ];
         let checks = screen(European, &quotes, None);
         assert_eq!(checks.rows, [1].into());
-        assert!(checks.groups[0].max_violation_ticks > 20.0);
+        let at_110 = (9.0 - (10.1 + 3.1) / 2.0) / 0.01;
+        assert!((checks.groups[0].max_violation_ticks - at_110).abs() < 1e-10);
     }
 }

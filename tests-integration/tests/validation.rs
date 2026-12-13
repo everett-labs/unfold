@@ -442,6 +442,7 @@ fn low_inverse_call_does_not_displace_clean_neighbours() -> Result<()> {
     target.ask = Some(low + tick);
 
     let fit = unfold(&poisoned)?;
+    assert!(fit.audit.as_ref().is_some_and(|a| a.passed));
     let expiry = fit.surface.expiry(1).unwrap();
     for quote in &clean.expiries[1].quotes {
         let price = expiry.price(quote.kind, quote.strike)?;
@@ -452,6 +453,59 @@ fn low_inverse_call_does_not_displace_clean_neighbours() -> Result<()> {
             "{quote:?}: {price} outside {range:?}"
         );
     }
+    Ok(())
+}
+
+fn european_futures_chain(forward: f64, tick: f64, quotes: Vec<Quote>) -> OptionChain {
+    let mut expiry = ExpiryQuotes::new(1.0, quotes);
+    expiry.public_forward = Some(forward);
+    let spec = ContractSpec::linear_futures(European, FuturesStyle);
+    OptionChain::new(spec, tick, vec![expiry])
+}
+
+#[test]
+fn wide_spread_does_not_hide_a_low_inner_ask() -> Result<()> {
+    for (kind, step) in [(Call, 1.0), (Put, -1.0)] {
+        let quote = match kind {
+            Call => Quote::call,
+            Put => Quote::put,
+        };
+        let quotes = vec![
+            quote(100.0, 1.90, 1.91),
+            quote(100.0 + step, 1.90, 2.05),
+            quote(100.0 + 2.0 * step, 2.00, 2.01),
+            quote(100.0 + 3.0 * step, 2.00, 2.01),
+            quote(100.0 + 4.0 * step, 2.00, 2.01),
+        ];
+        // A convex put through zero cannot stay flat from 96 to 98.
+        // A sixteenth allows that slope but still catches the 0.09 crossing.
+        let chain = european_futures_chain(100.0 - 2.0 * step, 1.0 / 16.0, quotes);
+        let fit = unfold(&chain)?;
+        assert!(fit.audit.as_ref().is_some_and(|a| a.passed));
+        let expiry = fit.surface.expiry(0).unwrap();
+        assert!(expiry.price(kind, 100.0)? > 1.91, "{kind:?}");
+        for q in &chain.expiries[0].quotes[1..] {
+            let price = expiry.price(kind, q.strike)?;
+            let range = q.bid.unwrap() - chain.tick..=q.ask.unwrap() + chain.tick;
+            assert!(range.contains(&price), "{q:?}: {price} outside {range:?}");
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn uneven_strikes_do_not_amplify_a_sub_tick_bid_into_an_outlier() -> Result<()> {
+    // The middle bid is 0.8 ticks above the chord, but extrapolating to 105
+    // makes the same discrepancy look like a two-tick shortfall.
+    let quotes = vec![
+        Quote::call(100.0, 10.00, 10.01),
+        Quote::call(102.0, 9.03, 9.04),
+        Quote::call(105.0, 7.53, 7.54),
+    ];
+    let fit = unfold(&european_futures_chain(100.0, 0.01, quotes))?;
+    assert!(fit.audit.as_ref().is_some_and(|a| a.passed));
+    assert_eq!(fit.diagnostics.quote_fit.n_evaluated_quotes, 3);
+    assert_eq!(fit.diagnostics.quote_fit.within_one_tick_pct, 100.0);
     Ok(())
 }
 
