@@ -190,17 +190,20 @@ fn assert_same_prices_and_densities(
 ) -> crate::Result<()> {
     assert_eq!(a.n_expiries(), chain.expiries.len());
     assert_eq!(a.maturities(), b.maturities());
-    for (input, (left, right)) in chain.expiries.iter().zip(a.expiries().zip(b.expiries())) {
+    for (index, input) in chain.expiries.iter().enumerate() {
+        let left = a.expiry(index).expect("left fitted expiry");
+        let right = b.expiry(index).expect("right fitted expiry");
         assert_eq!(input.maturity, left.maturity());
-        let (p, q) = (left.pricer(), right.pricer());
+        let (left_pricer, right_pricer) = (left.pricer(), right.pricer());
+        let (left_dist, right_dist) = (left.distribution(), right.distribution());
         for quote in &input.quotes {
             let (kind, k) = (quote.kind, quote.strike);
-            assert_eq!(p.price(kind, k)?, q.price(kind, k)?, "{quote:?}");
             assert_eq!(
-                left.distribution().density(k),
-                right.distribution().density(k),
+                left_pricer.price(kind, k)?,
+                right_pricer.price(kind, k)?,
                 "{quote:?}"
             );
+            assert_eq!(left_dist.density(k), right_dist.density(k), "{quote:?}");
         }
     }
     Ok(())

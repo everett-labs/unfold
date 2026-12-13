@@ -43,6 +43,7 @@ use unfold_core::Result;
 use unfold_core::SettlementKind::Inverse;
 use unfold_core::SettlementKind::Linear;
 use unfold_core::SolverStatus;
+use unfold_core::Surface;
 use unfold_core::Timing;
 use unfold_core::UnderlyingKind::Futures;
 use unfold_core::UnderlyingKind::Spot;
@@ -1732,45 +1733,8 @@ fn test_quote_selection_preserves_european_carry_and_drives_evaluation() -> Resu
         "EXT_LIMIT_UP_FUT",
     ] {
         let chain = load_fixture(name);
-        let check = |quote_selection| -> Result<_> {
-            let cfg = FitConfig {
-                quote_selection,
-                ..FitConfig::default()
-            };
-            let fit = unfold_with(&chain, &cfg)?;
-            let surface = &fit.surface;
-            assert_eq!(surface.quote_selection(), quote_selection, "{name}");
-            assert_eq!(surface.n_expiries(), chain.expiries.len());
-            let mut expected = 0;
-            for (input, expiry) in chain.expiries.iter().zip(surface.expiries()) {
-                assert_eq!(input.maturity, expiry.maturity());
-                let cutoff = expiry.forward() * (1.0 - 1e-12);
-                expected += input
-                    .quotes
-                    .iter()
-                    .filter(|q| q.bid.is_some() && q.ask.is_some())
-                    .filter(|q| {
-                        quote_selection == QuoteSelection::All
-                            || match q.kind {
-                                Call => q.strike >= cutoff,
-                                Put => q.strike < cutoff,
-                            }
-                    })
-                    .count();
-            }
-            assert_eq!(
-                fit.diagnostics.quote_fit.n_evaluated_quotes, expected,
-                "{name} {quote_selection:?}"
-            );
-            assert_eq!(
-                evaluate_quote_fit(surface, &chain, 0.0)?.n_evaluated_quotes,
-                expected,
-                "{name} {quote_selection:?}"
-            );
-            Ok((fit.surface, expected))
-        };
-        let (all, n_all) = check(QuoteSelection::All)?;
-        let (otm, n_otm) = check(QuoteSelection::OtmOnly)?;
+        let (all, n_all) = check_quote_selection(name, &chain, QuoteSelection::All)?;
+        let (otm, n_otm) = check_quote_selection(name, &chain, QuoteSelection::OtmOnly)?;
         assert!(n_otm > 0 && n_otm < n_all, "{name}");
         // Only American contracts feed the fitted exercise premiums back into carry.
         if chain.spec.exercise() == European {
@@ -1784,6 +1748,56 @@ fn test_quote_selection_preserves_european_carry_and_drives_evaluation() -> Resu
         println!("{name} evaluated quotes: All={n_all}, OtmOnly={n_otm}");
     }
     Ok(())
+}
+
+fn check_quote_selection(
+    name: &str,
+    chain: &OptionChain,
+    quote_selection: QuoteSelection,
+) -> Result<(Surface, usize)> {
+    let cfg = FitConfig {
+        quote_selection,
+        ..FitConfig::default()
+    };
+    let fit = unfold_with(chain, &cfg)?;
+    let surface = &fit.surface;
+    assert_eq!(surface.quote_selection(), quote_selection, "{name}");
+    assert_eq!(surface.n_expiries(), chain.expiries.len());
+
+    let expected = chain
+        .expiries
+        .iter()
+        .zip(surface.expiries())
+        .map(|(input, expiry)| {
+            assert_eq!(input.maturity, expiry.maturity());
+            count_qualifying_quotes(&input.quotes, expiry.forward(), quote_selection)
+        })
+        .sum();
+    assert_eq!(
+        fit.diagnostics.quote_fit.n_evaluated_quotes, expected,
+        "{name} {quote_selection:?}"
+    );
+    assert_eq!(
+        evaluate_quote_fit(surface, chain, 0.0)?.n_evaluated_quotes,
+        expected,
+        "{name} {quote_selection:?}"
+    );
+    Ok((fit.surface, expected))
+}
+
+fn count_qualifying_quotes(quotes: &[Quote], forward: f64, selection: QuoteSelection) -> usize {
+    let cutoff = forward * (1.0 - 1e-12);
+    quotes
+        .iter()
+        .filter(|q| q.bid.is_some() && q.ask.is_some())
+        .filter(|q| {
+            selection == QuoteSelection::All
+                || match q.kind {
+                    Call => q.strike >= cutoff,
+                    Put => q.strike < cutoff,
+                }
+        })
+        .count()
 }
 
 #[test]
