@@ -37,7 +37,7 @@ use crate::validation::non_negative;
 pub struct AuditReport {
     /// True when every check that ran passed its tolerance.
     pub passed: bool,
-    /// Finiteness, slope bounds and convexity of the fitted calls.
+    /// Finiteness, slope bounds, convexity and slope continuity at the tail joins.
     pub shape: ShapeAudit,
     /// Probability mass and first moment across all expiries.
     pub distribution: DistributionAudit,
@@ -53,7 +53,8 @@ pub struct AuditReport {
 pub struct ShapeAudit {
     /// True if nodes and boundary slopes are finite and shape violations are within tolerance.
     pub passed: bool,
-    /// Allowed deviation from nonnegative curvature and the slope bounds `[-1, 0]`.
+    /// Allowed deviation from nonnegative curvature and the slope bounds `[-1, 0]`,
+    /// and the largest allowed absolute slope jump at either analytic tail.
     pub tolerance: f64,
     /// Whether all fitted price and density nodes are finite.
     pub all_finite: bool,
@@ -68,7 +69,8 @@ pub struct ShapeAudit {
 
 /// Probability mass and first moment of the terminal price ratio `S_T / F`.
 ///
-/// Both integrals include the tails and use the density before probability normalization.
+/// Both integrals use the spline density and its analytic tails before probability
+/// normalization. Slope jumps at the joins are checked separately by [`ShapeAudit`].
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 pub struct DistributionAudit {
     /// True if both errors are within tolerance at every expiry.
@@ -153,8 +155,8 @@ pub struct AmericanCalendarWorst {
 
 /// Check a fitted surface for shape, distribution and calendar violations.
 ///
-/// `tol` applies to shape and normalized calendar checks. The mass and first
-/// moment each have a fixed absolute tolerance of `1e-4`.
+/// `tol` applies to shape (including slope jumps at the tail joins) and normalized
+/// calendar checks. The mass and first moment each have a fixed absolute tolerance of `1e-4`.
 ///
 /// For American spot options, `american_tol` sets a minimum tolerance in premium
 /// units. The chain supplies the tick size and listed strikes. Maturities must use
@@ -209,6 +211,33 @@ pub(crate) fn audit_validated(
     })
 }
 
+struct TailMoments {
+    left_mass: f64,
+    left_mean: f64,
+    right_mass: f64,
+    right_mean: f64,
+}
+
+// Integrate the power-law put and exponential call densities evaluated by
+// Surface::normalized_density. The masses also give the Robin slope targets.
+fn tail_moments(surface: &Surface, j: usize) -> TailMoments {
+    let grid = surface.x_grid();
+    let last = grid.len() - 1;
+    let calls = surface.calls_at(j);
+    let alpha = surface.left_tail_alpha();
+    let lambda = surface.right_tail_lambda();
+    // Clip negative time value as in Cumulative::new, but preserve invalid inputs.
+    let clip = |v: f64| if v.is_finite() { v.max(0.0) } else { v };
+    let p0 = clip(calls[0] - (1.0 - grid[0]));
+    let c_end = clip(calls[last]);
+    TailMoments {
+        left_mass: alpha * p0 / grid[0],
+        left_mean: p0 * (alpha - 1.0),
+        right_mass: lambda * c_end,
+        right_mean: c_end * (1.0 + lambda * grid[last]),
+    }
+}
+
 fn audit_shape(surface: &Surface, tolerance: f64) -> ShapeAudit {
     let all_finite = surface
         .c_nodes()
@@ -228,7 +257,15 @@ fn audit_shape(surface: &Surface, tolerance: f64) -> ShapeAudit {
         .iter()
         .copied()
         .fold(f64::NEG_INFINITY, f64::max);
+    let tails_match = (0..surface.n_expiries()).all(|j| {
+        let tails = tail_moments(surface, j);
+        let left_jump = (1.0 + surface.left_slopes()[j]) - tails.left_mass;
+        let right_jump = -surface.right_slopes()[j] - tails.right_mass;
+        left_jump.abs() <= tolerance && right_jump.abs() <= tolerance
+    });
     let passed = all_finite
+        && tails_match
+        && surface.raw_min_density.is_finite()
         && max_butterfly_violation <= tolerance
         && min_slope.is_finite()
         && max_slope.is_finite()
@@ -247,7 +284,6 @@ fn audit_shape(surface: &Surface, tolerance: f64) -> ShapeAudit {
 
 fn audit_distribution(surface: &Surface) -> DistributionAudit {
     let grid = surface.x_grid();
-    let last = grid.len() - 1;
     let min_density = surface
         .f_nodes()
         .iter()
@@ -255,6 +291,14 @@ fn audit_distribution(surface: &Surface) -> DistributionAudit {
         .fold(f64::INFINITY, f64::min);
     let mut max_mass_error = 0.0_f64;
     let mut max_mean_error = 0.0_f64;
+    // f64::max would otherwise discard NaN and hide a failed integration.
+    let error = |value: f64| {
+        if value.is_finite() {
+            (value - 1.0).abs()
+        } else {
+            f64::INFINITY
+        }
+    };
     for j in 0..surface.n_expiries() {
         // Audit raw moments before the CDF normalizes away small mass errors.
         let mut interior_mass = 0.0;
@@ -265,20 +309,11 @@ fn audit_distribution(surface: &Surface) -> DistributionAudit {
             interior_mean += segment.first_moment(knots[0], knots[1]);
         }
 
-        // On the right, P(X > x) = −c′(x) and E[X 1{X > x}] = c(x) − x c′(x).
-        // The left tail follows by complement since X = S_T/F has unit mean.
-        let calls = surface.calls_at(j);
-        let left_slope = surface.left_slopes()[j];
-        let right_slope = surface.right_slopes()[j];
-        let left_mass = (1.0 + left_slope).max(0.0);
-        let left_mean = (1.0 - calls[0] + grid[0] * left_slope).max(0.0);
-        let right_mass = (-right_slope).max(0.0);
-        let right_mean = (calls[last] - grid[last] * right_slope).max(0.0);
-
-        let mass = left_mass + interior_mass + right_mass;
-        let mean = left_mean + interior_mean + right_mean;
-        max_mass_error = max_mass_error.max((mass - 1.0).abs());
-        max_mean_error = max_mean_error.max((mean - 1.0).abs());
+        let tails = tail_moments(surface, j);
+        let mass = tails.left_mass + interior_mass + tails.right_mass;
+        let mean = tails.left_mean + interior_mean + tails.right_mean;
+        max_mass_error = max_mass_error.max(error(mass));
+        max_mean_error = max_mean_error.max(error(mean));
     }
 
     let tolerance = 1e-4;
@@ -441,6 +476,88 @@ impl AmericanCalendarAudit {
                     });
                 }
             }
+        }
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::audit_surface;
+    use crate::Surface;
+
+    // On [0.5, 1.5] the second expiry has slopes -7/8 and -1/8,
+    // and time value 1/32 at each end. Both joins match at α = 2, λ = 4.
+    fn robin_surface(alpha: f64, lambda: f64) -> Surface {
+        Surface::two_knot_for_test([0.53125, 0.03125], 0.75, alpha, lambda)
+    }
+
+    #[test]
+    fn robin_kinks_change_raw_mass_and_first_moment() -> crate::Result<()> {
+        // Inferring tails from the interior slopes would give unit mass and mean
+        // in both cases. Change just one analytic tail at a time.
+        for (alpha, lambda, mass, mean) in [
+            (3.0, 4.0, 1.0 + 1.0 / 16.0, 1.0 + 1.0 / 32.0),
+            (2.0, 2.0, 1.0 - 1.0 / 16.0, 1.0 - 3.0 / 32.0),
+        ] {
+            let surface = robin_surface(alpha, lambda);
+            assert_eq!(surface.left_slopes()[1], -0.875);
+            assert_eq!(surface.right_slopes()[1], -0.125);
+            let report = audit_surface(&surface, None, 1e-6, 0.0)?;
+            let dist = report.distribution;
+            assert_eq!(dist.min_density, 0.75);
+            assert!(!report.shape.passed && !dist.passed && !report.passed);
+            assert_eq!(dist.max_mass_error, (mass - 1.0_f64).abs());
+            assert_eq!(dist.max_mean_error, (mean - 1.0_f64).abs());
+
+            let expiry = surface.expiry(1).expect("second expiry");
+            let cdf = expiry.distribution().normalized();
+            assert_eq!(cdf.cdf(0.5), (alpha / 16.0) / mass);
+            assert_eq!(cdf.prob_above(1.5), (lambda / 32.0) / mass);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn robin_jump_tolerance_is_inclusive_on_reaudit() -> crate::Result<()> {
+        let jump = 1.0 / 65536.0;
+        for surface in [
+            robin_surface(2.0 + 16.0 * jump, 4.0),
+            robin_surface(2.0, 4.0 + 32.0 * jump),
+        ] {
+            let strict = audit_surface(&surface, None, jump * 0.99, 0.0)?;
+            let exact = audit_surface(&surface, None, jump, 0.0)?;
+            assert!(!strict.shape.passed && !strict.passed);
+            assert!(exact.shape.passed && exact.passed);
+            assert!(strict.distribution.passed);
+            assert_eq!(strict.distribution, exact.distribution);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn robin_zero_and_clipped_time_values_contribute_nothing() -> crate::Result<()> {
+        for calls in [[0.5, 0.0], [0.49, -0.01]] {
+            let surface = Surface::two_knot_for_test(calls, 1.0, 2.0, 4.0);
+            let report = audit_surface(&surface, None, 1e-12, 0.0)?;
+            assert!(report.shape.passed && report.distribution.passed);
+            assert_eq!(report.distribution.max_mass_error, 0.0);
+            assert_eq!(report.distribution.max_mean_error, 0.0);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn robin_nonfinite_inputs_cannot_disappear_in_maxima() -> crate::Result<()> {
+        for surface in [
+            Surface::two_knot_for_test([f64::NAN, 0.0], 1.0, 2.0, 4.0),
+            Surface::two_knot_for_test([0.5, f64::NEG_INFINITY], 1.0, 2.0, 4.0),
+            Surface::two_knot_for_test([0.5, 0.0], f64::NAN, 2.0, 4.0),
+            robin_surface(f64::NAN, 4.0),
+            robin_surface(2.0, f64::INFINITY),
+        ] {
+            let report = audit_surface(&surface, None, 1e-6, 0.0)?;
+            assert!(!report.shape.passed && !report.distribution.passed);
         }
         Ok(())
     }

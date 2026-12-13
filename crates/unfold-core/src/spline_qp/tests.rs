@@ -32,6 +32,36 @@ use crate::black::black_price;
 use crate::unfold;
 use crate::unfold_with;
 
+impl Surface {
+    /// A uniform first expiry with zero tails, then a constant-density spline
+    /// with the supplied endpoint calls. Only carry and prior need a real fit.
+    pub(crate) fn two_knot_for_test(
+        calls: [f64; 2],
+        density: f64,
+        alpha: f64,
+        lambda: f64,
+    ) -> Self {
+        let fit = unfold(&load_fixture("ext_bimodal_event"))
+            .expect("fit")
+            .surface;
+        Self::new(
+            SplineSolution {
+                x_grid: vec![0.5, 1.5],
+                h: vec![1.0],
+                c_nodes: vec![0.5, 0.0, calls[0], calls[1]],
+                f_nodes: vec![1.0, 1.0, density, density],
+                raw_min_density: density.min(1.0),
+                tails: TailParameters { alpha, lambda },
+            },
+            fit.carry,
+            fit.prior,
+            fit.spec,
+            fit.quote_selection,
+            fit.default_min_tree_steps,
+        )
+    }
+}
+
 #[test]
 fn raw_minimum_only_uses_density_columns_of_the_current_solve() {
     let grid = SplineGrid {
