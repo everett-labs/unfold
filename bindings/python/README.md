@@ -1,13 +1,23 @@
 # Unfold for Python
 
-`unfold-py` fits option quotes and computes prices, implied volatility and
-risk-neutral distributions. No third-party Python runtime dependencies.
+[![PyPI](https://img.shields.io/pypi/v/unfold-py?style=flat-square&label=PyPI)](https://pypi.org/project/unfold-py/)
+[![Python 3.9+](https://img.shields.io/badge/Python-3.9%2B-blue?style=flat-square)](https://www.python.org/downloads/)
+[![License Apache-2.0](https://img.shields.io/badge/License-Apache--2.0-586474?style=flat-square)](https://github.com/everett-labs/unfold/blob/main/LICENSE)
+[![CI](https://img.shields.io/github/actions/workflow/status/everett-labs/unfold/ci.yml?branch=main&style=flat-square&label=CI)](https://github.com/everett-labs/unfold/actions/workflows/ci.yml)
 
-## Quick start
+`unfold-py` turns option bids and asks into an arbitrage-free price surface and a risk-neutral distribution for each expiry. It runs on [unfold-core](https://docs.rs/unfold-core) with no third-party Python runtime dependencies.
+
+![Call and put spreads imply a 120-day forward of 98.59 and a 25.8% risk-neutral probability of finishing below 90.](https://raw.githubusercontent.com/everett-labs/unfold/main/docs/images/option-chain.png)
+
+## Installation
 
 ```sh
-python -m pip install unfold-py
+pip install unfold-py
 ```
+
+Prebuilt wheels support CPython 3.9+ on Linux, macOS, and Windows. Import as `unfold_py`.
+
+## Quick start
 
 ```python
 from unfold_py import call, put, unfold
@@ -28,27 +38,58 @@ fit = unfold({
 })
 
 e = fit.surface.expiries[0]
-e.price("call", 102.5)             # 2.853987
-e.iv(102.5)                        # 0.199986
-e.distribution.prob_above(102.5)   # 0.378786
-e.sample([95, 100, 105], fields=["iv", "density"])
+e.forward                                    # 100.00
+e.zero_rate                                  # 0.040759
+e.atm_iv                                     # 0.199825
+
+k = 102.5
+e.prices([("call", k), ("put", k)])          # [2.853987, 5.328987]
+e.iv(k)                                      # 0.199986
+e.total_variance(k)                          # 0.009862
+
+d = e.distribution
+d.density(e.forward)                         # 0.042308
+d.cdf(90)                                    # 0.154608
+d.prob_above(k)                              # 0.378786
+d.normalized().prob_between(0.9, 1.1)        # 0.692457
+d.quantile(0.50)                             # 99.56
+
+grid = e.sample([95, 100, 105], fields=["iv", "density"])
+grid["iv"]                                   # [0.2013, 0.1998, 0.2008]
+grid["density"]                              # [0.0373, 0.0423, 0.0336]
+
+fit.audit.passed                             # True
+fit.diagnostics.quote_fit.inside_spread_pct  # 100.0
 ```
 
-Maturities are in years. IV and rates are decimals. Missing values are `None`.
-For American options, inspect `fit.surface.carry.dividends` and use
-`e.early_exercise_premium("put", e.forward)` to isolate the exercise premium.
+Run [quickstart.py](https://github.com/everett-labs/unfold/blob/main/bindings/python/examples/quickstart.py).
 
-## Run locally
+## Python conventions
 
-From the repository root with CPython 3.9+ and Rust 1.85+ installed, run
+- **Contracts & inputs** — Use plain dicts. Write `ContractSpec` values from the [supported contracts table](https://github.com/everett-labs/unfold#supported-contracts) as `snake_case` strings.
+  `premium_style` defaults to `"upfront"`. Maturities are in years, rates and IVs are decimals, and unavailable values are `None`.
+  One-sided quotes such as `call(90, bid=10.55)` are supported.
+- **Carry & American options** — See [carry.py](https://github.com/everett-labs/unfold/blob/main/bindings/python/examples/carry.py) for `surface.carry.dividends`, `early_exercise_premium`, and `pricer(min_tree_steps=...)`.
+- **Types & API docs** — The package ships `py.typed` and fully documented stubs and dataclasses.
+  Hover over `Fit`, `Surface`, `Expiry`, `Pricer`, `Distribution`, `CarryCurve`, `AuditReport`, or `Diagnostics` in your IDE to see their docstrings.
+  Fits use `unfold-core` defaults. See [docs.rs](https://docs.rs/unfold-core) for `FitConfig`, anchored fits, and model details.
+- **Errors** — `UnfoldError` exposes `kind`, `message`, and `causes`. Its subclasses are
+  `InvalidInputError` (`ValueError`), `InsufficientQuotesError` (`ValueError`), and `SolverError` (`RuntimeError`).
+
+## Building from source
+
+With CPython 3.9+ and Rust 1.85+, run these commands from the root of [everett-labs/unfold](https://github.com/everett-labs/unfold).
 
 ```sh
 cd bindings/python
 python3 -m venv .venv
-source .venv/bin/activate
+. .venv/bin/activate
 python -m pip install 'maturin>=1.16,<2'
 maturin develop --release
-python examples/quickstart.py
-python examples/carry.py
-python -m unittest discover -s tests
 ```
+
+See the [bindings guide](https://github.com/everett-labs/unfold/blob/main/bindings/README.md) for cross-language checks and releases.
+
+## License
+
+Unfold is licensed under the [Apache License, Version 2.0](https://github.com/everett-labs/unfold/blob/main/LICENSE).

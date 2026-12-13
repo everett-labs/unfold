@@ -17,6 +17,13 @@ class _Spec(TypedDict):
 
 
 class ContractSpec(_Spec, total=False):
+    """Contract conventions shared by every expiry.
+
+    Specify exercise, underlying and settlement. The premium style defaults to
+    "upfront". Only futures support "futures_style" daily margining, and inverse
+    settlement requires European exercise on spot.
+    """
+
     premium_style: Literal["upfront", "futures_style"]
 
 
@@ -26,6 +33,12 @@ class _Contract(TypedDict):
 
 
 class Quote(_Contract, total=False):
+    """A call or put at a positive strike with a bid, an ask or both.
+
+    Supply positive premiums with bid at or below ask. An optional tick overrides
+    the chain's premium increment for this quote. The label is for display.
+    """
+
     bid: Optional[float]
     ask: Optional[float]
     tick: Optional[float]
@@ -38,6 +51,12 @@ class _ExpiryInput(TypedDict):
 
 
 class ExpiryQuotes(_ExpiryInput, total=False):
+    """Quotes at one maturity in years, with at most one call and one put per strike.
+
+    An optional nonblank label identifies this expiry uniquely within the chain.
+    Only futures and inverse contracts accept a public_forward in strike units.
+    """
+
     label: Optional[str]
     public_forward: Optional[float]
 
@@ -49,6 +68,12 @@ class _Chain(TypedDict):
 
 
 class OptionChain(_Chain, total=False):
+    """A snapshot with a shared contract spec, default premium tick and distinct maturities.
+
+    Supply expiries in any order. The optional spot_ref guides carry estimation
+    in strike units, and label identifies the instrument.
+    """
+
     spot_ref: Optional[float]
     label: Optional[str]
 
@@ -98,6 +123,8 @@ class _Grid(TypedDict):
 
 
 class DefaultSample(_Grid):
+    """Strike, call, put, IV and density lists in input order, with None for unavailable IV."""
+
     call: list[float]
     put: list[float]
     iv: list[Optional[float]]
@@ -105,6 +132,11 @@ class DefaultSample(_Grid):
 
 
 class SelectedSample(_Grid, total=False):
+    """The strike list and one aligned list per field requested from Expiry.sample.
+
+    Unavailable IV and total variance entries are None.
+    """
+
     call: list[float]
     put: list[float]
     iv: list[Optional[float]]

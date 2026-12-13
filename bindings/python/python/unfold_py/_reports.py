@@ -26,7 +26,11 @@ class CarrySource:
 
 @dataclass(frozen=True)
 class ImpliedDividend:
-    """A cash estimate over a window in years, possibly aggregating payments."""
+    """Discrete dividends inferred over a window measured in years from the snapshot.
+
+    The window can contain multiple payments. Divide present_value by the discount
+    factor at the midpoint (estimated_time) to obtain estimated_cash.
+    """
 
     earliest: float
     latest: float
@@ -76,6 +80,12 @@ def carry_curve(data: dict[str, Any]) -> CarryCurve:
 
 @dataclass(frozen=True)
 class Diagnostics:
+    """Fit counts, final solver status, quote errors and elapsed times.
+
+    The quote count includes all input rows before selection. The number of extra
+    fitting passes (american_iterations) is zero for European options.
+    """
+
     n_expiries: int
     n_quotes: int
     solver_status: Literal["Solved", "AlmostSolved"]
@@ -86,6 +96,11 @@ class Diagnostics:
 
 @dataclass(frozen=True)
 class Timing:
+    """Wall-clock milliseconds by stage across all fitting passes.
+
+    The total includes overhead between stages, from preparation through quote evaluation.
+    """
+
     total_ms: float
     prepare_ms: float
     carry_ms: float
@@ -98,6 +113,12 @@ class Timing:
 
 @dataclass(frozen=True)
 class QuoteFitMetrics:
+    """Distances from fitted premiums to selected two-sided spreads.
+
+    Errors are zero inside the spread and measured from the nearest edge outside it.
+    Percentages range from 0 to 100 and allow a tolerance of 0.0001 ticks.
+    """
+
     n_evaluated_quotes: int
     inside_spread_pct: float
     within_one_tick_pct: float
@@ -108,6 +129,12 @@ class QuoteFitMetrics:
 
 @dataclass(frozen=True)
 class AuditReport:
+    """Independent checks of the fitted surface.
+
+    The overall verdict covers only checks that ran. Calendar checks require
+    multiple expiries, and the fixed-strike check applies only to American spot options.
+    """
+
     passed: bool
     shape: ShapeAudit
     distribution: DistributionAudit
@@ -117,6 +144,12 @@ class AuditReport:
 
 @dataclass(frozen=True)
 class ShapeAudit:
+    """Shape checks for normalized European-equivalent call prices.
+
+    The curve must have finite values, slopes between -1 and 0, nonnegative
+    curvature and continuous slopes where it meets the tails.
+    """
+
     passed: bool
     tolerance: float
     all_finite: bool
@@ -127,6 +160,12 @@ class ShapeAudit:
 
 @dataclass(frozen=True)
 class DistributionAudit:
+    """Checks the distribution of terminal price divided by the forward.
+
+    Before normalization, both total probability and the mean of this ratio
+    must equal one within tolerance at every expiry.
+    """
+
     passed: bool
     tolerance: float
     min_density: float
@@ -136,6 +175,11 @@ class DistributionAudit:
 
 @dataclass(frozen=True)
 class CalendarAudit:
+    """Compares normalized European-equivalent calls across adjacent expiries.
+
+    At a fixed strike-to-forward ratio, the price should not decrease with maturity.
+    """
+
     passed: bool
     tolerance: float
     max_violation: float
@@ -144,6 +188,12 @@ class CalendarAudit:
 
 @dataclass(frozen=True)
 class AmericanCalendarAudit:
+    """Compares American spot calls and puts at strikes shared by adjacent expiries.
+
+    If no pairs share a strike, passed and max_violation are None. The worst
+    inversion is recorded even when it falls within tolerance.
+    """
+
     passed: Optional[bool]
     tolerance: float
     max_violation: Optional[float]
@@ -155,6 +205,12 @@ class AmericanCalendarAudit:
 
 @dataclass(frozen=True)
 class AmericanCalendarWorst:
+    """The largest positive drop in American premium between adjacent expiries.
+
+    Indices are zero-based in maturity order. The inversion is price_lo minus
+    price_hi for the same option kind and strike.
+    """
+
     expiry_lo_index: int
     expiry_hi_index: int
     expiry_lo: Optional[str]
