@@ -1725,49 +1725,63 @@ fn test_quote_selection_rejects_all_for_inverse() {
 
 #[test]
 fn test_quote_selection_preserves_european_carry_and_drives_evaluation() -> Result<()> {
-    for name in ["EXT_BIMODAL_EVENT", "SYN_FUTURES_STYLE_MARGIN"] {
+    for name in [
+        "EXT_BIMODAL_EVENT",
+        "SYN_FUTURES_STYLE_MARGIN",
+        "SYN_AMERICAN_DISCRETE_DIV",
+        "EXT_LIMIT_UP_FUT",
+    ] {
         let chain = load_fixture(name);
-        let fit = |quote_selection| {
-            unfold_with(
-                &chain,
-                &FitConfig {
-                    quote_selection,
-                    ..FitConfig::default()
-                },
-            )
-        };
-        let all = fit(QuoteSelection::All)?;
-        let otm = fit(QuoteSelection::OtmOnly)?;
-        assert_eq!(all.surface.quote_selection(), QuoteSelection::All);
-        assert_eq!(otm.surface.quote_selection(), QuoteSelection::OtmOnly);
-        assert_eq!(
-            all.surface.carry().forwards(),
-            otm.surface.carry().forwards()
-        );
-        assert_eq!(
-            all.surface.carry().discount_factors(),
-            otm.surface.carry().discount_factors()
-        );
-        let mut n_all = 0;
-        let mut n_otm = 0;
-        for (e, &f) in chain.expiries.iter().zip(all.surface.carry().forwards()) {
-            for q in e.quotes.iter().filter(|q| q.has_bid_and_ask()) {
-                n_all += 1;
-                if (q.kind == OptionKind::Call) == (q.strike / f >= 1.0 - 1e-12) {
-                    n_otm += 1;
-                }
+        let check = |quote_selection| -> Result<_> {
+            let cfg = FitConfig {
+                quote_selection,
+                ..FitConfig::default()
+            };
+            let fit = unfold_with(&chain, &cfg)?;
+            let surface = &fit.surface;
+            assert_eq!(surface.quote_selection(), quote_selection, "{name}");
+            assert_eq!(surface.n_expiries(), chain.expiries.len());
+            let mut expected = 0;
+            for (input, expiry) in chain.expiries.iter().zip(surface.expiries()) {
+                assert_eq!(input.maturity, expiry.maturity());
+                let cutoff = expiry.forward() * (1.0 - 1e-12);
+                expected += input
+                    .quotes
+                    .iter()
+                    .filter(|q| q.bid.is_some() && q.ask.is_some())
+                    .filter(|q| {
+                        quote_selection == QuoteSelection::All
+                            || match q.kind {
+                                Call => q.strike >= cutoff,
+                                Put => q.strike < cutoff,
+                            }
+                    })
+                    .count();
             }
+            assert_eq!(
+                fit.diagnostics.quote_fit.n_evaluated_quotes, expected,
+                "{name} {quote_selection:?}"
+            );
+            assert_eq!(
+                evaluate_quote_fit(surface, &chain, 0.0)?.n_evaluated_quotes,
+                expected,
+                "{name} {quote_selection:?}"
+            );
+            Ok((fit.surface, expected))
+        };
+        let (all, n_all) = check(QuoteSelection::All)?;
+        let (otm, n_otm) = check(QuoteSelection::OtmOnly)?;
+        assert!(n_otm > 0 && n_otm < n_all, "{name}");
+        // Only American contracts feed the fitted exercise premiums back into carry.
+        if chain.spec.exercise() == European {
+            assert_eq!(all.carry().forwards(), otm.carry().forwards(), "{name}");
+            assert_eq!(
+                all.carry().discount_factors(),
+                otm.carry().discount_factors(),
+                "{name}"
+            );
         }
-        assert!(n_otm > 0 && n_otm < n_all);
-        assert_eq!(all.diagnostics.quote_fit.n_evaluated_quotes, n_all);
-        assert_eq!(otm.diagnostics.quote_fit.n_evaluated_quotes, n_otm);
-        assert_eq!(
-            evaluate_quote_fit(&otm.surface, &chain, 0.0)?.n_evaluated_quotes,
-            n_otm
-        );
-        println!(
-            "{name} evaluated quotes: All={n_all}, OtmOnly={n_otm}, forwards and discounts unchanged"
-        );
+        println!("{name} evaluated quotes: All={n_all}, OtmOnly={n_otm}");
     }
     Ok(())
 }

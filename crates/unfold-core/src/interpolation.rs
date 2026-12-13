@@ -147,10 +147,11 @@ mod tests {
     #[test]
     fn pchip_preserves_shape_and_joins_smoothly() {
         let x = [0.0, 0.25, 2.0, 3.0];
-        // Interior slopes stay between the secants or vanish at a turning point.
-        for (y, slopes) in [
-            ([0.0, 2.0, 2.5, 5.0], 0.5 / 1.75..=2.0 / 0.25),
-            ([0.0, 2.0, -1.0, 1.0], -1e-4..=1e-4),
+        for y in [
+            [0.0, 2.0, 2.5, 5.0],
+            [0.0, 2.0, -1.0, 1.0],
+            // A steep middle segment must not bend the flat start or overshoot the end.
+            [0.0, 0.0, 4.0, 3.75],
         ] {
             let curve = Pchip::new(x.to_vec(), y.to_vec());
             for i in 0..3 {
@@ -164,11 +165,17 @@ mod tests {
                 assert_eq!(prev, end);
             }
             let h = 1e-6;
+            let secant = |i: usize| (y[i + 1] - y[i]) / (x[i + 1] - x[i]);
             for i in 1..3 {
                 let left = (y[i] - curve.eval(x[i] - h)) / h;
                 let right = (curve.eval(x[i] + h) - y[i]) / h;
                 assert!((left - right).abs() < 1e-4);
-                assert!(slopes.contains(&left));
+                let (a, b) = (secant(i - 1), secant(i));
+                if a * b <= 0.0 {
+                    assert!(left.abs() < 1e-4);
+                } else {
+                    assert!((a.min(b)..=a.max(b)).contains(&left));
+                }
             }
         }
     }

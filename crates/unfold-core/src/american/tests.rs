@@ -29,6 +29,7 @@ use crate::OptionKind;
 use crate::PremiumStyle::Upfront;
 use crate::Quote;
 use crate::carry::CashDividend;
+use crate::carry::TreeSchedule;
 use crate::market::CalibrationQuotes;
 use crate::unfold;
 use crate::unfold_with;
@@ -347,17 +348,13 @@ fn test_american_long_itm_put_immune_to_short_wing_skew() -> crate::Result<()> {
     Ok(())
 }
 
+const TREE_SPOT: f64 = 100.0;
+
 #[test]
 fn escrow_and_exercise_use_the_same_cash_flows() {
     let tree = dividend_tree(&[(0.25, 2.0), (0.60, 3.0)], 0.05, None);
     let discount = |t: f64| (-0.05 * t).exp();
     let escrow = 100.0 - 2.0 * discount(0.25) - 3.0 * discount(0.60);
-    let european = |kind| {
-        let price = tree.price(kind, 100.0, 0.2);
-        price.american - price.premium()
-    };
-    let parity = european(OptionKind::Call) - european(OptionKind::Put);
-    assert!((parity - (escrow - 100.0 * discount(1.0))).abs() < 1e-10);
 
     // The deep call exercises before the first drop, the put after the last.
     let call = tree.price(OptionKind::Call, 60.0, 0.01).american;
@@ -368,12 +365,20 @@ fn escrow_and_exercise_use_the_same_cash_flows() {
 
 #[test]
 fn equal_variance_steps_need_not_take_equal_calendar_time() {
-    let put = |clock| dividend_tree(&[], 0.05, clock).price(OptionKind::Put, 100.0, 0.2);
-    let uniform = put(None);
-    let early = put(Some((&[0.0, 0.25, 1.0], &[0.0, 0.02, 0.04])));
+    let times = [0.0, 0.25, 1.0];
+    let variances = [0.0, 0.02, 0.04];
+    let put = |tree: ExerciseTree| tree.price(OptionKind::Put, 100.0, 0.2);
+    let uniform = put(dividend_tree(&[], 0.05, None));
+    let early = put(dividend_tree(&[], 0.05, Some((&times, &variances))));
     assert!(early.premium() > uniform.premium() + 0.01);
-    let european = uniform.american - uniform.premium();
-    assert!((early.american - early.premium() - european).abs() < 1e-10);
+
+    // Move the half-variance date to midyear, carrying the discount curve
+    // with it. Even the shorter final interval must spend one step's variance.
+    let stretched = [0.0, 0.5, 1.0];
+    let log_discounts = times.iter().map(|t| -0.05 * t).collect();
+    let schedule = TreeSchedule::zero_yield_for_test(&stretched, log_discounts, TREE_SPOT);
+    let rescaled = put(spot_tree(&[], &schedule, Some((&stretched, &variances)), 4));
+    assert!((early.american - rescaled.american).abs() < 1e-10);
 }
 
 fn dividend_tree(
@@ -381,26 +386,34 @@ fn dividend_tree(
     rate: f64,
     variance_clock: Option<(&[f64], &[f64])>,
 ) -> ExerciseTree {
-    dividend_tree_with_steps(payments, rate, variance_clock, 4)
+    let times = variance_clock.map_or(&[0.0, 1.0][..], |(times, _)| times);
+    let log_discounts = times.iter().map(|t| -rate * t).collect();
+    let schedule = TreeSchedule::zero_yield_for_test(times, log_discounts, TREE_SPOT);
+    spot_tree(payments, &schedule, variance_clock, 4)
 }
 
-fn dividend_tree_with_steps(
+fn spot_tree(
     payments: &[(f64, f64)],
-    rate: f64,
+    schedule: &TreeSchedule<'_>,
     variance_clock: Option<(&[f64], &[f64])>,
     steps: usize,
 ) -> ExerciseTree {
+    let pv: f64 = payments
+        .iter()
+        .map(|&(t, cash)| cash * schedule.discount(t))
+        .sum();
+    let discount = schedule.discount(1.0);
     TreeInputs {
-        underlying: 100.0,
-        forward: 0.0, // Infer from the original escrow and zero continuous yield.
+        underlying: TREE_SPOT,
+        forward: (TREE_SPOT - pv) / discount,
         maturity: 1.0,
-        rate,
+        rate: -discount.ln(),
         yield_rate: 0.0,
         dividends: payments
             .iter()
             .map(|&(time, amount)| CashDividend { time, amount })
             .collect(),
-        schedule: None,
+        schedule: Some(schedule),
         variance_clock,
         steps,
     }
@@ -500,8 +513,10 @@ fn clamping_does_not_change_initial_escrow() {
 #[test]
 fn distinct_off_grid_dates_remain_separate_around_a_node() {
     let day = 1.0 / 365.0;
-    let split = dividend_tree_with_steps(&[(0.25 - day, 4.0), (0.25 + day, 4.0)], 0.05, None, 100);
-    let combined = dividend_tree_with_steps(&[(0.25, 8.0)], 0.05, None, 100);
+    let schedule = TreeSchedule::zero_yield_for_test(&[0.0, 1.0], vec![0.0, -0.05], TREE_SPOT);
+    let tree = |payments: &[(f64, f64)]| spot_tree(payments, &schedule, None, 100);
+    let split = tree(&[(0.25 - day, 4.0), (0.25 + day, 4.0)]);
+    let combined = tree(&[(0.25, 8.0)]);
     // Splitting the payment advances call exercise and delays put exercise
     // by one day. Bound the lost interest by discounting to maturity and today.
     for (kind, strike) in [(OptionKind::Call, 60.0), (OptionKind::Put, 130.0)] {

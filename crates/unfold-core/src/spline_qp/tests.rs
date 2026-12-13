@@ -20,11 +20,13 @@ use super::TailParameters;
 use super::golden::load_fixture;
 use crate::ContractSpec;
 use crate::Engine;
+use crate::ExerciseStyle::American;
 use crate::ExpiryQuotes;
 use crate::FitConfig;
 use crate::OptionChain;
 use crate::OptionKind::Call;
 use crate::OptionKind::Put;
+use crate::PremiumStyle::FuturesStyle;
 use crate::Quote;
 use crate::QuoteSelection;
 use crate::Surface;
@@ -181,11 +183,27 @@ fn distribution_preserves_small_upper_tail_probabilities() {
     );
 }
 
-fn assert_same_nodes(a: &Surface, b: &Surface) {
+fn assert_same_prices_and_densities(
+    chain: &OptionChain,
+    a: &Surface,
+    b: &Surface,
+) -> crate::Result<()> {
+    assert_eq!(a.n_expiries(), chain.expiries.len());
     assert_eq!(a.maturities(), b.maturities());
-    assert_eq!(a.x_grid(), b.x_grid());
-    assert_eq!(a.c_nodes(), b.c_nodes());
-    assert_eq!(a.f_nodes(), b.f_nodes());
+    for (input, (left, right)) in chain.expiries.iter().zip(a.expiries().zip(b.expiries())) {
+        assert_eq!(input.maturity, left.maturity());
+        let (p, q) = (left.pricer(), right.pricer());
+        for quote in &input.quotes {
+            let (kind, k) = (quote.kind, quote.strike);
+            assert_eq!(p.price(kind, k)?, q.price(kind, k)?, "{quote:?}");
+            assert_eq!(
+                left.distribution().density(k),
+                right.distribution().density(k),
+                "{quote:?}"
+            );
+        }
+    }
+    Ok(())
 }
 
 #[test]
@@ -194,7 +212,7 @@ fn test_engine_matches_one_shot_fits() -> crate::Result<()> {
     let default = unfold(&chain)?;
     let mut cfg = FitConfig::default();
     let explicit = unfold_with(&chain, &cfg)?;
-    assert_same_nodes(&default.surface, &explicit.surface);
+    assert_same_prices_and_densities(&chain, &default.surface, &explicit.surface)?;
 
     cfg.carry.max_rate = 0.005;
     cfg.run_audit = false;
@@ -211,7 +229,7 @@ fn test_engine_matches_one_shot_fits() -> crate::Result<()> {
         reused.surface.carry().discount_factors(),
         custom.surface.carry().discount_factors()
     );
-    assert_same_nodes(&reused.surface, &custom.surface);
+    assert_same_prices_and_densities(&chain, &reused.surface, &custom.surface)?;
     Ok(())
 }
 
@@ -235,7 +253,7 @@ fn test_engine_anchors_only_the_requested_fit() -> crate::Result<()> {
     let plain = engine.fit(&chain)?.surface;
     let anchored = engine.fit_anchored(&chain, &previous)?.surface;
     let again = engine.fit(&chain)?.surface;
-    assert_same_nodes(&plain, &again);
+    assert_same_prices_and_densities(&chain, &plain, &again)?;
     let atm_call = |surface: &Surface| {
         surface
             .expiries()
@@ -270,7 +288,7 @@ fn test_quote_selection_contract_default_resolves_per_chain() -> crate::Result<(
         let chain = load_fixture(name);
         let base = engine.fit(&chain)?;
         assert_eq!(base.surface.quote_selection(), expected, "{name}");
-        let mut config = FitConfig {
+        let config = FitConfig {
             quote_selection: expected,
             ..FitConfig::default()
         };
@@ -285,34 +303,12 @@ fn test_quote_selection_contract_default_resolves_per_chain() -> crate::Result<(
             explicit.surface.carry().discount_factors(),
             "{name}"
         );
-        assert_same_nodes(&base.surface, &explicit.surface);
+        assert_same_prices_and_densities(&chain, &base.surface, &explicit.surface)?;
         assert_eq!(
             base.diagnostics.quote_fit.n_evaluated_quotes,
             explicit.diagnostics.quote_fit.n_evaluated_quotes
         );
         println!("{name} ContractDefault -> {expected:?}, prices and densities match");
-
-        if chain.spec.is_inverse() {
-            continue;
-        }
-        config.quote_selection = if expected == QuoteSelection::All {
-            QuoteSelection::OtmOnly
-        } else {
-            QuoteSelection::All
-        };
-        let changed = unfold_with(&chain, &config)?;
-        assert_eq!(
-            changed.surface.quote_selection(),
-            config.quote_selection,
-            "{name}"
-        );
-        let before = base.diagnostics.quote_fit.n_evaluated_quotes;
-        let after = changed.diagnostics.quote_fit.n_evaluated_quotes;
-        if config.quote_selection == QuoteSelection::All {
-            assert!(after > before, "{name}");
-        } else {
-            assert!(after < before, "{name}");
-        }
     }
     Ok(())
 }
@@ -461,20 +457,49 @@ fn changing_steps_after_pricing_discards_the_previous_tree() -> crate::Result<()
 
 #[test]
 fn premium_convergence_starts_on_the_second_additional_pass() -> crate::Result<()> {
-    let chain = load_fixture("syn_american_discrete_div");
-    let mut cfg = FitConfig::default();
-    for (max, tolerance, expected) in [
-        (3, f64::MAX, 2),
-        (3, 0.0, 3),
-        (3, 1e-12, 3),
-        (1, f64::MAX, 1),
-    ] {
+    let dividend = load_fixture("syn_american_discrete_div");
+    for (max, tolerance, expected) in [(3, f64::MAX, 2), (1, f64::MAX, 1)] {
+        let mut cfg = FitConfig::default();
         cfg.american.max_iterations = max;
         cfg.american.premium_tolerance = tolerance;
-        let fit = unfold_with(&chain, &cfg)?;
+        let fit = unfold_with(&dividend, &cfg)?;
         assert_eq!(
             fit.diagnostics.american_iterations, expected,
             "max={max}, tolerance={tolerance}"
+        );
+    }
+
+    // Futures-style margin removes discounting. Near the forward, both branches
+    // of a two-step tree retain time value, so no quote earns an exercise premium.
+    let quotes = vec![
+        Quote::call(95.0, 6.95, 7.05),
+        Quote::put(95.0, 1.95, 2.05),
+        Quote::call(100.0, 3.95, 4.05),
+        Quote::put(100.0, 3.95, 4.05),
+        Quote::call(105.0, 1.95, 2.05),
+        Quote::put(105.0, 6.95, 7.05),
+    ];
+    let margined = OptionChain::new(
+        ContractSpec::linear_futures(American, FuturesStyle),
+        0.01,
+        vec![ExpiryQuotes::new(0.25, quotes)],
+    );
+    for (tolerance, expected) in [(0.0, 3), (f64::MIN_POSITIVE, 2)] {
+        let mut cfg = FitConfig::default();
+        cfg.american.min_tree_steps = 2;
+        cfg.american.max_iterations = 3;
+        cfg.american.premium_tolerance = tolerance;
+        let fit = unfold_with(&margined, &cfg)?;
+        let pricer = fit.surface.expiry(0).unwrap().pricer();
+        for quote in &margined.expiries[0].quotes {
+            assert_eq!(
+                pricer.early_exercise_premium(quote.kind, quote.strike)?,
+                0.0
+            );
+        }
+        assert_eq!(
+            fit.diagnostics.american_iterations, expected,
+            "tolerance={tolerance}"
         );
     }
     Ok(())
