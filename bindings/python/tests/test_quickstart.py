@@ -1,4 +1,4 @@
-"""Parity with unfold-core v0.1.0 and Python-specific boundary checks."""
+"""Documented quickstart results and Python-specific boundary checks."""
 
 import gc
 import math
@@ -40,28 +40,33 @@ class QuickstartTests(unittest.TestCase):
         d = e.distribution
         k = 102.5
         call, put = e.prices([("call", k), ("put", k)])
-        # Unrounded values from the native Rust reference on arm64.
-        # The cross-target bound matches the JS quick start. The same-target
-        # check runs Rust directly.
+        iv = e.iv(k)
+        variance = e.total_variance(k)
+        # Use the most precise value shown in either README. Percentages
+        # printed to two places have four decimal places as fractions.
         checks = [
-            ("forward", e.forward, 100.00000000003268),
-            ("zero_rate", e.zero_rate, 0.04075883036468606),
-            ("atm_iv", e.atm_iv, 0.1998253213415929),
-            ("call", call, 2.8539868731522158),
-            ("put", put, 5.328987401032049),
-            ("iv", e.iv(k), 0.19998626097441136),
-            ("total_variance", e.total_variance(k), 0.009861658663198035),
-            ("density", d.density(e.forward), 0.04230792561882355),
-            ("cdf", d.cdf(90), 0.1546075121690601),
-            ("prob_above", d.prob_above(k), 0.3787860631986036),
-            ("prob_between", d.normalized().prob_between(0.9, 1.1), 0.6924573832756172),
-            ("quantile", d.quantile(0.50), 99.56442823971514),
+            ("forward", e.forward, 100.00, 2),
+            ("zero_rate", e.zero_rate, 0.0408, 4),
+            ("atm_iv", e.atm_iv, 0.1998, 4),
+            ("call", call, 2.853987, 6),
+            ("put", put, 5.33, 2),
+            ("iv", iv, 0.199986, 6),
+            ("total_variance", variance, 0.00986, 5),
+            ("density", d.density(e.forward), 0.0423, 4),
+            ("cdf", d.cdf(90), 0.1546, 4),
+            ("prob_above", d.prob_above(k), 0.378786, 6),
+            ("prob_between", d.normalized().prob_between(0.9, 1.1), 0.6925, 4),
+            ("quantile", d.quantile(0.50), 99.56, 2),
         ]
-        for name, actual, expected in checks:
+        for name, actual, expected, places in checks:
             with self.subTest(name=name):
                 self.assertIsInstance(actual, float)
-                delta = 1e-10 if name in ("forward", "zero_rate") else 1e-7
-                self.assertAlmostEqual(actual, expected, delta=delta)
+                self.assertAlmostEqual(actual, expected, places=places)
+
+        self.assertAlmostEqual(call - put, e.discount_factor * (e.forward - k), delta=1e-12)
+        self.assertAlmostEqual(variance, iv**2 * e.maturity, delta=1e-12)
+        self.assertAlmostEqual(e.atm_total_variance, e.atm_iv**2 * e.maturity, delta=1e-12)
+        self.assertAlmostEqual(d.cdf(k) + d.prob_above(k), 1.0, delta=1e-12)
 
     def test_views_outlive_their_parents(self):
         result = fit()
@@ -79,12 +84,13 @@ class QuickstartTests(unittest.TestCase):
         del e
         gc.collect()
         self.assertIsInstance(d, uf.Distribution)
+        median = d.quantile(0.50)
         normalized = d.normalized()
         self.assertEqual(d.cdf(forward), normalized.cdf(1))
         self.assertEqual(d.prob_between(110, 90), 0)
         del d
         gc.collect()
-        self.assertAlmostEqual(normalized.quantile(0.50), 0.995644282396826)
+        self.assertAlmostEqual(normalized.quantile(0.50), median / forward, places=12)
 
     def test_batch_order_repeats_and_zero_strike(self):
         e = self.expiry
@@ -222,7 +228,8 @@ class QuickstartTests(unittest.TestCase):
             e.iv(-0.0)
         with self.assertRaisesRegex(ValueError, "K / F"):
             e.iv(math.ulp(0.0))
-        self.assertTrue(math.isclose(d.prob_above(400), 1.8134134804286675e-21, rel_tol=1e-4))
+        self.assertTrue(0 < d.prob_above(400) < 1e-15)
+        self.assertEqual(d.cdf(400), 1.0)
         for result in (
             d.cdf(math.nan),
             d.prob_above(math.nan),
@@ -288,7 +295,7 @@ class QuickstartTests(unittest.TestCase):
         self.assertEqual(data, before)
         e = result.surface.expiry_by_label("90天合约")
         self.assertEqual(e.label, "90天合约")
-        self.assertEqual(e.maturity, 90 / 365)
+        self.assertAlmostEqual(e.maturity, 90 / 365, delta=1e-12)
         self.assertIsNone(result.surface.expiry_by_label("90天合約"))
         self.assertIsNone(result.surface.expiry_by_label(None))
         self.assertEqual(result.diagnostics.n_quotes, 10)

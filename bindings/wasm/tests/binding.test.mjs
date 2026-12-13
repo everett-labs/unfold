@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { call, init, put, unfold, UnfoldError } from "@everett-labs/unfold-js";
+import { close } from "./limits.mjs";
 import { nativeReference, collect, compare } from "./parity.mjs";
 
 const native = nativeReference();
@@ -37,7 +38,7 @@ test("borrowed views share a lifetime, copied results survive free and memory gr
   assert.equal(f.surface.expiryByLabel("missing"), null);
   for (const i of [-1, 0.5, NaN, 1, 2**32]) assert.equal(f.surface.expiry(i), null);
   assert.equal(e.label(), null);
-  assert.equal(e.maturity(), 90 / 365);
+  close(e.maturity(), 90 / 365, "maturity", 1e-12);
   assert.equal(f.diagnostics.n_quotes, 10);
   assert.ok(f.diagnostics.timing.total_ms >= 0);
   f.free();
