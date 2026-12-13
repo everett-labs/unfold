@@ -22,10 +22,6 @@ All three packages use the same Rust engine. The JavaScript package runs in Node
 
 ## Quick start
 
-The [Rust](crates/unfold-core/examples/quickstart.rs), [Python](bindings/python/examples/quickstart.py), and [TypeScript](bindings/wasm/examples/quickstart.ts) examples fit the same five call–put pairs for a 90-day expiry. At the unquoted strike of 102.5, the fitted call costs **2.85** and the put costs **5.33**. The risk-neutral probability of finishing above that strike is **37.88%**.
-
-In Rust, pass the strike, bid, and ask to each quote constructor. The maturity is in years and the tick size here is 0.01.
-
 ```rust
 use unfold_core::ExerciseStyle::European;
 use unfold_core::OptionKind::{Call, Put};
@@ -40,59 +36,38 @@ fn main() -> unfold_core::Result<()> {
         Quote::call(110.0,  0.89,  0.99),  Quote::put(110.0, 10.79, 10.89),
     ];
 
-    let spec = ContractSpec::linear_spot(European);
+    let spec   = ContractSpec::linear_spot(European);
     let expiry = ExpiryQuotes::new(90.0 / 365.0, quotes);
-    let chain = OptionChain::new(spec, 0.01, vec![expiry]);
-    let fit = unfold(&chain)?;
-
-    if let Some(audit) = &fit.audit {
-        println!("Arbitrage audit passed = {}", audit.passed);
-    }
-    let quality = &fit.diagnostics.quote_fit;
-    println!("Inside the spread = {:.2}%", quality.inside_spread_pct);
+    let chain  = OptionChain::new(spec, 0.01, vec![expiry]);
+    let fit    = unfold(&chain)?;
 
     for expiry in fit.surface.expiries() {
-        let forward = expiry.forward();
-        println!("Forward = {forward:.2}");               // 100.00
-        if let Some(rate) = expiry.zero_rate() {
-            println!("Zero rate = {rate:.4}");            // 0.0408
-        }
-        if let Some(iv) = expiry.atm_iv() {
-            println!("ATM IV = {iv:.4}");                 // 0.1998
-        }
+        let f = expiry.forward();                  // 100.00
+        expiry.zero_rate();                        // 4.08%
+        expiry.atm_iv();                           // 19.98%
 
         let k = 102.5;
-        let prices = expiry.prices(&[(Call, k), (Put, k)])?;
-        println!("Call and put at {k} = {prices:.2?}");   // [2.85, 5.33]
-        if let Some(iv) = expiry.iv(k)? {
-            println!("IV at {k} = {iv:.4}");              // 0.2000
-        }
-        if let Some(variance) = expiry.total_variance(k)? {
-            println!("Total variance = {variance:.5}");   // 0.00986
-        }
+        expiry.prices(&[(Call, k), (Put, k)])?;    // [2.85, 5.33]
+        expiry.iv(k)?;                             // 20.00%
+        expiry.total_variance(k)?;                 // 0.00986
 
         let dist = expiry.distribution();
-        println!("Density at F = {:.4}", dist.density(forward)); // 0.0423
-        println!("P(S_T <= 90) = {:.4}", dist.cdf(90.0));       // 0.1546
-        println!("P(S_T > {k}) = {:.4}", dist.prob_above(k));   // 0.3788
-        let central = dist.normalized().prob_between(0.9, 1.1);
-        println!("P(0.9 F < S_T <= 1.1 F) = {central:.4}");     // 0.6925
-        if let Some(median) = dist.quantile(0.50) {
-            println!("Median = {median:.2}");                    // 99.56
-        }
+        dist.density(f);                           // 0.0423
+        dist.cdf(90.0);                            // 15.46%
+        dist.prob_above(k);                        // 37.88%
+        dist.normalized().prob_between(0.9, 1.1);  // 69.25%
+        dist.quantile(0.50);                       // 99.56
     }
 
     Ok(())
 }
 ```
 
-Unfold returns rates, implied volatilities, and probabilities as decimals. Queries such as `zero_rate()` and `atm_iv()` return `Option<f64>`, so the example prints them only when available. Run `cargo run --example quickstart` from the repository root to see the rates, volatilities, and probabilities formatted as percentages.
-
-Check the arbitrage audit and quote fit separately. A surface can pass the checks in `fit.audit` and still miss some bid–ask spreads. `fit.diagnostics.quote_fit` reports the percentage of fitted prices inside the evaluated spreads and the largest miss in ticks.
+Run the example in [Rust](crates/unfold-core/examples/quickstart.rs) (`cargo run --example quickstart`), [Python](bindings/python/examples/quickstart.py), or [TypeScript](bindings/wasm/examples/quickstart.ts).
 
 ## Across expiries
 
-A single fit lets you compare volatility smiles, trace the forward curve, and see how the distribution of terminal prices changes with maturity. In the chart below, the implied interest rate holds steady while the forward drops between the 60-day and 120-day expiries. That drop reveals an implied cash dividend.
+A single fit recovers volatility smiles, interest rates, and discrete cash dividends from quoted spreads.
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="docs/images/volatility-carry-dark.png">
@@ -100,7 +75,7 @@ A single fit lets you compare volatility smiles, trace the forward curve, and se
   <img alt="The smile crosses the displayed bid/ask bars. An implied $2.36 dividend falls between 60d and 120d. The 50% and 80% price ranges widen with expiry. At 365d, log returns below −20% and above +20% from the forward have probabilities of 28.8% and 23.4%." src="docs/images/volatility-carry.png">
 </picture>
 
-The [Python](bindings/python/examples/carry.py) and [TypeScript](bindings/wasm/examples/carry.ts) carry examples read the `input` field of the same [multi-expiry American option chain](fixtures/syn_american_discrete_div.json). Both print the implied dividend schedule and separate an American put’s price into its European value and early exercise premium.
+The [Python](bindings/python/examples/carry.py) and [TypeScript](bindings/wasm/examples/carry.ts) carry examples use the same [American dividend fixture](fixtures/syn_american_discrete_div.json).
 
 ## Supported contracts
 
