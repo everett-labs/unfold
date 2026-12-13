@@ -13,75 +13,178 @@ from ._types import (
 
 __all__ = ["Distribution", "Expiry", "Pricer", "Surface", "unfold"]
 
-def unfold(chain: OptionChain) -> tuple[Surface, dict[str, Any], dict[str, Any] | None]: ...
+def unfold(chain: OptionChain) -> tuple[Surface, dict[str, Any], dict[str, Any] | None]:
+    """Fit with core defaults and return the surface, diagnostics dict and optional audit dict."""
 
 @final
 class Surface:
+    """A read-only fit with expiries ordered by increasing maturity."""
+
     @property
-    def carry(self) -> CarryCurve: ...
+    def carry(self) -> CarryCurve:
+        """An immutable snapshot of the carry curve and any inferred dividends."""
+
     @property
-    def expiries(self) -> list[Expiry]: ...
-    def expiry(self, index: int) -> Expiry | None: ...
-    def expiry_by_label(self, label: str | None) -> Expiry | None: ...
+    def expiries(self) -> list[Expiry]:
+        """A fresh list of fitted expiries in increasing maturity order."""
+
+    def expiry(self, index: int) -> Expiry | None:
+        """Return the expiry at a zero-based index, or None for negative or out-of-range indices."""
+
+    def expiry_by_label(self, label: str | None) -> Expiry | None:
+        """Return the exact, case-sensitive match, or None for a missing or unknown label."""
+
     @property
-    def spec(self) -> ContractSpec: ...
+    def spec(self) -> ContractSpec:
+        """The resolved contract conventions, including the premium style."""
+
     @property
-    def quote_selection(self) -> Literal["all", "otm_only"]: ...
+    def quote_selection(self) -> Literal["all", "otm_only"]:
+        """The rule used to select quotes for fitting and repricing."""
 
 @final
 class Expiry:
+    """Prices, implied volatility and the terminal distribution at one fitted maturity."""
+
     @property
-    def label(self) -> str | None: ...
+    def label(self) -> str | None:
+        """The input label for this expiry, or None if no label was supplied."""
+
     @property
-    def maturity(self) -> float: ...
+    def maturity(self) -> float:
+        """Time to expiry in years from the chain snapshot."""
+
     @property
-    def forward(self) -> float: ...
+    def forward(self) -> float:
+        """The forward price in strike units."""
+
     @property
-    def discount_factor(self) -> float | None: ...
+    def discount_factor(self) -> float | None:
+        """The discount factor for upfront linear contracts, otherwise None."""
+
     @property
-    def prepaid_forward(self) -> float | None: ...
+    def prepaid_forward(self) -> float | None:
+        """The forward times the discount factor for upfront linear contracts, otherwise None."""
+
     @property
-    def implied_yield(self) -> float | None: ...
+    def implied_yield(self) -> float | None:
+        """The total yield including discrete dividends for linear spot options, otherwise None."""
+
     @property
-    def carry_source(self) -> CarrySource: ...
+    def carry_source(self) -> CarrySource:
+        """How the forward was obtained for this maturity."""
+
     @property
-    def zero_rate(self) -> float | None: ...
+    def zero_rate(self) -> float | None:
+        """The continuously compounded zero rate as a decimal, or None if unavailable."""
+
     @property
-    def atm_iv(self) -> float | None: ...
+    def atm_iv(self) -> float | None:
+        """Annualized Black-76 volatility at the forward as a decimal, or None if unavailable."""
+
     @property
-    def atm_total_variance(self) -> float | None: ...
+    def atm_total_variance(self) -> float | None:
+        """Squared at-the-money IV times maturity, or None if atm_iv is unavailable."""
+
     @property
-    def distribution(self) -> Distribution: ...
-    def price(self, kind: OptionKind, strike: float) -> float: ...
-    def prices(self, contracts: Iterable[tuple[OptionKind, float]]) -> list[float]: ...
-    def european_price(self, kind: OptionKind, strike: float) -> float: ...
-    def early_exercise_premium(self, kind: OptionKind, strike: float) -> float: ...
-    def pricer(self, *, min_tree_steps: int | None = None) -> Pricer: ...
-    def iv(self, strike: float) -> float | None: ...
-    def iv_smoothed(self, strike: float) -> float: ...
-    def total_variance(self, strike: float) -> float | None: ...
+    def distribution(self) -> Distribution:
+        """The risk-neutral distribution of the terminal price in strike units."""
+
+    def price(self, kind: OptionKind, strike: float) -> float:
+        """Price a call or put in contract units using the fitted exercise style."""
+
+    def prices(self, contracts: Iterable[tuple[OptionKind, float]]) -> list[float]:
+        """Price (kind, strike) tuples in input order, preserving repeated contracts."""
+
+    def european_price(self, kind: OptionKind, strike: float) -> float:
+        """Return the premium assuming European exercise, even for an American contract."""
+
+    def early_exercise_premium(self, kind: OptionKind, strike: float) -> float:
+        """Return price minus european_price, including any intrinsic value floor."""
+
+    def pricer(self, *, min_tree_steps: int | None = None) -> Pricer:
+        """Create a reusable pricer in contract units without changing this expiry.
+
+        Set min_tree_steps to at least two to override the fitted American tree minimum.
+        European prices are independent of the tree size.
+        """
+
+    def iv(self, strike: float) -> float | None:
+        """Return annualized Black-76 IV as a decimal for a positive strike.
+
+        Uses the European-equivalent premium. Returns None if time value is negligible
+        or the price cannot be inverted.
+        """
+
+    def iv_smoothed(self, strike: float) -> float:
+        """Return IV for a positive strike, blending in the wing prior when time value is low."""
+
+    def total_variance(self, strike: float) -> float | None:
+        """Return iv(strike) squared times maturity, or None if IV is unavailable."""
+
     @overload
-    def sample(self, strikes: Iterable[float], *, fields: None = None) -> DefaultSample: ...
+    def sample(self, strikes: Iterable[float], *, fields: None = None) -> DefaultSample:
+        """Sample positive strikes in input order and return strike, call, put, iv and density."""
+
     @overload
     def sample(
         self, strikes: Iterable[float], *, fields: Sequence[SampleField]
-    ) -> SelectedSample: ...
+    ) -> SelectedSample:
+        """Return strike and the requested columns in input order for positive strikes.
+
+        Select each field at most once. The strike column is always included.
+        """
 
 @final
 class Pricer:
-    def normalized(self) -> Pricer: ...
-    def log_moneyness(self) -> Pricer: ...
-    def price(self, kind: OptionKind, strike: float) -> float: ...
-    def prices(self, contracts: Iterable[tuple[OptionKind, float]]) -> list[float]: ...
-    def european_price(self, kind: OptionKind, strike: float) -> float: ...
-    def early_exercise_premium(self, kind: OptionKind, strike: float) -> float: ...
+    """A reusable view of one expiry that shares an exercise grid across American prices.
+
+    Changing coordinates returns a new view with the same tree settings.
+    """
+
+    def normalized(self) -> Pricer:
+        """Accept K / F and return normalized premiums.
+
+        Linear premiums are divided by the discounted forward, with a discount factor
+        of one for futures-style margining. Inverse premiums are already normalized.
+        """
+
+    def log_moneyness(self) -> Pricer:
+        """Accept ln(K / F) and return normalized premiums. Zero denotes the forward strike."""
+
+    def price(self, kind: OptionKind, strike: float) -> float:
+        """Price a call or put under the fitted exercise style in this view's units."""
+
+    def prices(self, contracts: Iterable[tuple[OptionKind, float]]) -> list[float]:
+        """Price (kind, strike) tuples in this view's units, preserving order and repeats."""
+
+    def european_price(self, kind: OptionKind, strike: float) -> float:
+        """Return the European-equivalent premium in this view's units."""
+
+    def early_exercise_premium(self, kind: OptionKind, strike: float) -> float:
+        """Return price minus european_price in this view's units, zero for European exercise."""
 
 @final
 class Distribution:
-    def normalized(self) -> Distribution: ...
-    def log_returns(self) -> Distribution: ...
-    def density(self, value: float) -> float: ...
-    def cdf(self, value: float) -> float: ...
-    def prob_above(self, value: float) -> float: ...
-    def prob_between(self, lo: float, hi: float) -> float: ...
-    def quantile(self, p: float) -> float | None: ...
+    """The risk-neutral distribution of terminal price, price relative to forward or log return."""
+
+    def normalized(self) -> Distribution:
+        """Return a new view of terminal price divided by the forward."""
+
+    def log_returns(self) -> Distribution:
+        """Return a new view of ln(terminal price / forward)."""
+
+    def density(self, value: float) -> float:
+        """Return the probability density per unit of this view's coordinate."""
+
+    def cdf(self, value: float) -> float:
+        """Return the probability of finishing at or below value."""
+
+    def prob_above(self, value: float) -> float:
+        """Return the probability of finishing strictly above value."""
+
+    def prob_between(self, lo: float, hi: float) -> float:
+        """Return the probability of finishing in (lo, hi], or zero when lo >= hi."""
+
+    def quantile(self, p: float) -> float | None:
+        """Return the quantile in this view's units, or None unless 0 < p < 1."""

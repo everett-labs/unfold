@@ -130,6 +130,7 @@ impl Expiry {
 
 #[pymethods]
 impl Expiry {
+    /// The input label for this expiry, or None if no label was supplied.
     #[getter]
     fn label(&self) -> Option<&str> {
         self.view().label()
