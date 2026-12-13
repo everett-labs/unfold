@@ -15,13 +15,12 @@
 [package]
 authors.workspace = true
 categories.workspace = true
-description = "Unfold arbitrage-free probability distributions, forwards, and pricing manifolds from raw option bid/ask quotes."
+description = "Fit arbitrage-free option price surfaces, carry curves, and risk-neutral distributions from raw bid/ask quotes."
 edition.workspace = true
-homepage.workspace = true
 keywords.workspace = true
 license.workspace = true
 name = "unfold-core"
-readme.workspace = true
+readme = "README.md"
 repository.workspace = true
 rust-version.workspace = true
 version.workspace = true

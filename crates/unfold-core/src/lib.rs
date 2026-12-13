@@ -18,28 +18,46 @@
 //! # Query a fit
 //!
 //! Start with an [`OptionChain`] of calls and puts grouped by expiry.
-//! The [complete example](unfold#example) builds one from six quotes.
+//! The [complete example](unfold#example) pairs calls and puts at five strikes
+//! for a single 90-day expiry.
 //!
 //! ```
 //! # fn example(chain: unfold_core::OptionChain) -> unfold_core::Result<()> {
 //! use unfold_core::OptionKind::Call;
+//! use unfold_core::OptionKind::Put;
 //! use unfold_core::unfold;
 //!
 //! let fit = unfold(&chain)?;
-//! for e in fit.surface.expiries() {
-//!     let f = e.forward();
-//!     let call = e.price(Call, f)?;
-//!     let iv = e.atm_iv();
-//!     let dist = e.distribution();
-//!     let tail = dist.cdf(0.9 * f);
+//! for expiry in fit.surface.expiries() {
+//!     println!("Forward = {:.2}", expiry.forward());
+//!     if let Some(iv) = expiry.atm_iv() {
+//!         println!("ATM IV = {:.2}%", 100.0 * iv);
+//!     }
+//!     let k = 102.5;
+//!     let prices = expiry.prices(&[(Call, k), (Put, k)])?;
+//!     println!("Call and put at {k} = {prices:.2?}");
+//!     let tail = expiry.distribution().cdf(90.0);
+//!     println!("P(S_T <= 90) = {:.2}%", 100.0 * tail);
 //! }
 //! # Ok(())
 //! # }
 //! ```
 //!
-//! For the 90-day [`Expiry`] in the example, the forward is 100. A call
-//! struck at 100 costs about 3.91, with 19.9% implied volatility. The
-//! risk-neutral probability of finishing at or below 90 (`tail`) is about 14.7%.
+//! The fitted forward is 100.00 and the at-the-money implied volatility is 19.98%.
+//! At the unquoted strike of 102.5, the call costs 2.85 and the put costs 5.33.
+//! The risk-neutral probability of finishing at or below 90 is 15.46%.
+//!
+//! # Supported contracts
+//!
+//! | Contract | Constructor | Conventions |
+//! | --- | --- | --- |
+//! | Linear spot | [`ContractSpec::linear_spot`] | European or American exercise, upfront premium |
+//! | Linear futures | [`ContractSpec::linear_futures`] | European or American exercise, upfront premium or daily margining |
+//! | Inverse spot | [`ContractSpec::inverse_spot`] | European exercise, upfront premium in underlying units |
+//!
+//! Choose [`ExerciseStyle`] for linear contracts and [`PremiumStyle`] for futures.
+//! For futures and inverse contracts, you can supply a published forward per
+//! expiry via [`ExpiryQuotes::public_forward`].
 //!
 //! # From quotes to a distribution
 //!
