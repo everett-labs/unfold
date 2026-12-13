@@ -23,6 +23,7 @@ use std::path::PathBuf;
 
 use serde::Deserialize;
 use tests_integration::reference_call;
+use unfold_core::Distribution;
 use unfold_core::OptionChain;
 use unfold_core::OptionKind::Call;
 use unfold_core::OptionKind::Put;
@@ -94,20 +95,22 @@ struct Tolerances {
 }
 
 #[derive(Default, Deserialize)]
+#[serde(default, deny_unknown_fields)]
 struct ExtraAssertions {
-    #[serde(default)]
     min_w1t: Option<f64>,
-    #[serde(default)]
+    max_rev: Option<usize>,
+    require_unimodal: bool,
+    require_bimodal_slice0: bool,
+    require_audit_passed: bool,
     require_right_skew: bool,
-    #[serde(default)]
     expect_div_detected: bool,
-    #[serde(default, rename = "require_D_eq_1")]
+    #[serde(rename = "require_D_eq_1")]
     require_d_eq_1: bool,
-    #[serde(default, rename = "expected_F0")]
+    #[serde(rename = "expected_F0")]
     expected_f0: Option<f64>,
-    #[serde(default, rename = "F0_tol_rel")]
+    #[serde(rename = "F0_tol_rel")]
     f0_tol_rel: Option<f64>,
-    #[serde(default, rename = "F_tol_rel")]
+    #[serde(rename = "F_tol_rel")]
     f_tol_rel: Option<f64>,
 }
 
@@ -126,6 +129,23 @@ fn update_max_checked(acc: &mut f64, val: f64, label: &str, errs: &mut Vec<Strin
     }
 }
 
+fn density_peaks(dist: Distribution<'_>, xs: &[f64]) -> usize {
+    // Sample between the fixture strikes so a second peak cannot hide between them.
+    let lo = xs.first().expect("lower moneyness").ln();
+    let hi = xs.last().expect("upper moneyness").ln();
+    assert!(lo < hi);
+    let density: Vec<_> = (0..=512)
+        .map(|i| dist.density((lo + (hi - lo) * f64::from(i) / 512.0).exp()))
+        .collect();
+    assert!(density.iter().all(|d| d.is_finite()));
+    // Use the same relative cutoff as the core fixture checks for small tail ripples.
+    let threshold = 0.05 * density.iter().copied().fold(0.0_f64, f64::max);
+    density
+        .windows(3)
+        .filter(|w| w[1] > w[0] && w[1] >= w[2] && w[1] > threshold)
+        .count()
+}
+
 fn verify_fixture(path: &Path) -> Result<(), String> {
     let raw = fs::read_to_string(path).unwrap_or_else(|e| panic!("read {path:?}: {e}"));
     let fx: FixtureFile =
@@ -141,7 +161,9 @@ fn verify_fixture(path: &Path) -> Result<(), String> {
         .audit
         .as_ref()
         .ok_or("default FitConfig must run audit")?;
-    if !audit.passed || !exp.invariants.audit_passed {
+    if extra.require_audit_passed && !audit.passed {
+        errs.push(format!("require_audit_passed failed: {audit:?}"));
+    } else if !audit.passed || !exp.invariants.audit_passed {
         errs.push(format!(
             "audit failed: got={} exp={} report={:?}",
             audit.passed, exp.invariants.audit_passed, audit
@@ -212,6 +234,12 @@ fn verify_fixture(path: &Path) -> Result<(), String> {
     let mut max_dens_err = 0.0_f64;
     let mut max_iv_vp = 0.0_f64;
     let mut max_am_t = 0.0_f64;
+    assert_eq!(
+        exp.slices.len(),
+        out.surface.expiries().len(),
+        "{}",
+        fx.name
+    );
     for (j, sl) in exp.slices.iter().enumerate() {
         let dens_scale = sl.density.iter().copied().fold(1.0_f64, f64::max);
         let expiry = out
@@ -220,12 +248,26 @@ fn verify_fixture(path: &Path) -> Result<(), String> {
             .ok_or_else(|| format!("missing fitted expiry {j}"))?;
         let pricer = expiry.pricer().normalized();
         let dist = expiry.distribution().normalized();
+        let bimodal = j == 0 && extra.require_bimodal_slice0;
+        if extra.require_unimodal || bimodal {
+            let peaks = density_peaks(dist, &sl.x);
+            if extra.require_unimodal && peaks != 1 {
+                errs.push(format!("slice {j}: expected one density peak, got {peaks}"));
+            }
+            if bimodal && peaks < 2 {
+                errs.push(format!(
+                    "slice 0: expected at least two density peaks, got {peaks}"
+                ));
+            }
+        }
         let tj = expiry.maturity();
+        let mut iv_samples = Vec::new();
         for (i, (&k, &x)) in sl.k.iter().zip(&sl.x).enumerate() {
             let c_got = pricer.european_price(Call, x).expect("fixture moneyness");
             let d_got = dist.density(x);
             let iv_got = expiry.iv(k).expect("fixture strike").unwrap_or(f64::NAN);
             if iv_got.is_finite() {
+                iv_samples.push((k, iv_got));
                 let x_actual = k / forwards[j];
                 let c_actual = pricer
                     .european_price(Call, x_actual)
@@ -256,6 +298,23 @@ fn verify_fixture(path: &Path) -> Result<(), String> {
                 "IV err",
                 &mut errs,
             );
+        }
+        if let Some(limit) = extra.max_rev {
+            iv_samples.sort_by(|a, b| a.0.total_cmp(&b.0));
+            // Count interior IV peaks more than one volatility basis point above both neighbors.
+            let reversals = iv_samples
+                .windows(3)
+                .filter(|w| w[1].1 - w[0].1 > 1e-4 && w[1].1 - w[2].1 > 1e-4)
+                .count();
+            if iv_samples.len() < 3 {
+                errs.push(format!(
+                    "slice {j}: max_rev needs at least three finite IV samples"
+                ));
+            } else if reversals > limit {
+                errs.push(format!(
+                    "slice {j}: {reversals} IV reversals exceed max_rev={limit}"
+                ));
+            }
         }
         if let (Some(is_c), Some(am_exp)) = (&sl.otm_is_call, &sl.american_price_otm) {
             let contracts: Vec<_> =

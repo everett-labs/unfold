@@ -203,14 +203,57 @@ mod tests {
     #[test]
     fn implied_deviation_round_trips_resolvable_time_values() {
         for &x in &[0.35, 0.7, 0.99, 1.0, 1.01, 1.5, 2.5, 5.0] {
+            let mut checked = 0;
             for &s in &[0.01, 0.05, 0.25, 0.8, 2.2] {
                 let c = normalized_call_from_w(x, s * s);
                 let tv = if x >= 1.0 { c } else { c - (1.0 - x) };
                 if tv > 1e-13 {
                     let s_inv = implied_s_from_normalized_call(x, c);
                     assert!((s_inv - s).abs() < 1e-9, "x={x} s={s} c={c} s_inv={s_inv}");
+                    checked += 1;
                 }
             }
+            // Even at the widest strikes, all three deviations >= 0.25 are resolvable.
+            assert!(checked >= 3, "x={x}: only {checked} round trips");
+        }
+    }
+
+    #[test]
+    fn black_prices_inversion_and_vega_match_the_direct_call_formula() {
+        let (forward, discount, t, sigma) = (100.0, 0.97, 0.5_f64, 0.3);
+        let s = sigma * t.sqrt();
+        for x in [0.8_f64, 1.0, 1.2] {
+            // Evaluate the call directly on both wings, independently of BlackTerms.
+            let cdf = |z: f64| 0.5 * (1.0 + libm::erf(z / std::f64::consts::SQRT_2));
+            let reference = |vol: f64| {
+                let deviation = vol * t.sqrt();
+                let z = (1.0 / x).ln() / deviation;
+                cdf(z + deviation / 2.0) - x * cdf(z - deviation / 2.0)
+            };
+            let call = reference(sigma);
+            assert!(
+                (normalized_call_from_w(x, s * s) - call).abs() < 1e-12,
+                "x={x}"
+            );
+            assert!(
+                (implied_s_from_normalized_call(x, call) - s).abs() < 1e-9,
+                "x={x}"
+            );
+
+            let strike = forward * x;
+            let price = |kind| black_price(kind, forward, strike, t, sigma, discount);
+            let spread = price(OptionKind::Call) - price(OptionKind::Put);
+            assert!(
+                (spread - discount * (forward - strike)).abs() < 1e-10,
+                "x={x}"
+            );
+
+            let h = 1e-5;
+            let slope = (reference(sigma + h) - reference(sigma - h)) / (2.0 * h);
+            assert!(
+                (normalized_vega_sigma(x, s * s, t) - slope).abs() < 1e-8,
+                "x={x}"
+            );
         }
     }
 }
