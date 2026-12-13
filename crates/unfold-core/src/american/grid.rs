@@ -20,6 +20,8 @@ use super::TreeInputs;
 use crate::carry::TreeSchedule;
 use crate::interpolation::interp_clamped;
 
+const EX_DATE_TOL: f64 = 1e-12;
+
 pub(super) struct Lattice {
     pub escrowed_spot: f64,
     pub variance_dt: f64,
@@ -34,7 +36,10 @@ pub(super) struct Lattice {
 pub(super) struct Step {
     pub discount: f64,
     pub growth: f64,
+    /// Cash still escrowed immediately after this node.
     pub remaining_pv: f64,
+    /// Cash paid at this node, available only before the drop.
+    pub node_dividend: f64,
     pub events: Vec<ExDividend>,
 }
 
@@ -127,6 +132,7 @@ impl TreeInputs<'_> {
                 discount,
                 growth,
                 remaining_pv: 0.0,
+                node_dividend: 0.0,
                 events: Vec::new(),
             });
         }
@@ -219,7 +225,7 @@ impl TreeInputs<'_> {
     fn remaining_pv(&self, time: f64, discount: f64) -> f64 {
         self.dividends
             .iter()
-            .filter(|d| d.time > time + 1e-12)
+            .filter(|d| d.time > time)
             .map(|d| match self.schedule {
                 Some(curve) => d.amount * curve.discount(d.time) / discount.max(1e-12),
                 None => d.amount * (-self.rate * (d.time - time)).exp(),
@@ -228,22 +234,40 @@ impl TreeInputs<'_> {
     }
 
     fn add_dividends(&mut self, levels: &[Level], steps: &mut [Step], pv: f64) {
-        // The analytic last interval cannot contain a cash jump. Move late
-        // events just before its start, without changing the initial escrow.
-        let last = self.steps - 1;
-        let cutoff = levels[last].time;
+        // Escrow was computed at the original dates. Only the exercise
+        // schedule moves jumps out of the analytic last interval.
+        let nodes = &levels[..self.steps];
+        let cutoff = nodes[self.steps - 1].time;
         for d in &mut self.dividends {
-            d.time = d.time.min((cutoff - 1e-9).max(0.5 * cutoff));
+            if d.time > cutoff + EX_DATE_TOL {
+                d.time = (cutoff - 1e-9).max(0.5 * cutoff);
+            }
+            // Snap from either side using the actual calendar grid. This
+            // also preserves exercise at the start of analytic continuation.
+            let i = nodes.partition_point(|p| p.time <= d.time + EX_DATE_TOL) - 1;
+            if d.time <= nodes[i].time + EX_DATE_TOL {
+                d.time = nodes[i].time;
+            }
         }
-        for (step, point) in steps.iter_mut().zip(levels) {
+        // All payments at one effective date form a single jump. Group
+        // before valuing remaining cash so neither side sees a partial drop.
+        self.dividends.sort_by(|a, b| a.time.total_cmp(&b.time));
+        self.dividends.dedup_by(|next, first| {
+            if next.time > first.time + EX_DATE_TOL {
+                return false;
+            }
+            first.amount += next.amount;
+            true
+        });
+
+        for (step, point) in steps.iter_mut().zip(nodes) {
             step.remaining_pv = self.remaining_pv(point.time, point.discount);
         }
         for d in &self.dividends {
-            let i = levels[..last]
-                .partition_point(|p| p.time <= d.time)
-                .saturating_sub(1);
-            let start = &levels[i];
-            if d.time <= start.time + 1e-12 {
+            let i = nodes.partition_point(|p| p.time <= d.time) - 1;
+            let start = &nodes[i];
+            if d.time == start.time {
+                steps[i].node_dividend = d.amount;
                 continue;
             }
             let at_event = self.discount(d.time).max(1e-12);
