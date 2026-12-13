@@ -428,6 +428,34 @@ fn european_contracts_have_zero_exercise_premium() -> Result<()> {
 }
 
 #[test]
+fn low_inverse_call_does_not_displace_clean_neighbours() -> Result<()> {
+    let clean = load_fixture("SYN_CRYPTO_INVERSE_PURE");
+    let mut poisoned = clean.clone();
+    let target = poisoned.expiries[1]
+        .quotes
+        .iter_mut()
+        .find(|q| q.kind == Call && q.strike == 51_000.0)
+        .unwrap();
+    let tick = target.tick.unwrap_or(clean.tick);
+    let low = 0.55 * (target.bid.unwrap() + target.ask.unwrap()) / 2.0;
+    target.bid = Some(low - tick);
+    target.ask = Some(low + tick);
+
+    let fit = unfold(&poisoned)?;
+    let expiry = fit.surface.expiry(1).unwrap();
+    for quote in &clean.expiries[1].quotes {
+        let price = expiry.price(quote.kind, quote.strike)?;
+        let tick = quote.tick.unwrap_or(clean.tick);
+        let range = quote.bid.unwrap() - tick..=quote.ask.unwrap() + tick;
+        assert!(
+            range.contains(&price),
+            "{quote:?}: {price} outside {range:?}"
+        );
+    }
+    Ok(())
+}
+
+#[test]
 fn american_dividend_put_remains_in_the_fit() -> Result<()> {
     let chain = load_fixture("syn_american_discrete_div");
     // OTM-only selection isolates the outlier filter from the separate
