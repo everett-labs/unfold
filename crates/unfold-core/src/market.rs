@@ -206,18 +206,33 @@ struct Screen<'a> {
     skip_mixed: bool,
 }
 
-struct Evidence {
-    resolved: i32,
-    support: i32,
+#[derive(Default)]
+struct ChordCheck {
+    left_low: f64,
+    mid_high: f64,
+    right_low: f64,
     curvature: f64,
+}
+
+#[derive(Default)]
+struct WindowConflicts {
+    total: i32,
+    bid_witnesses: i32,
+    curvature: f64,
+}
+
+struct Evidence {
+    resolved_conflicts: i32,
+    directional_witnesses: i32,
+    curvature_drop: f64,
 }
 
 impl Evidence {
     fn compare(&self, other: &Self) -> std::cmp::Ordering {
-        self.resolved
-            .cmp(&other.resolved)
-            .then(self.support.cmp(&other.support))
-            .then(self.curvature.total_cmp(&other.curvature))
+        self.resolved_conflicts
+            .cmp(&other.resolved_conflicts)
+            .then(self.directional_witnesses.cmp(&other.directional_witnesses))
+            .then(self.curvature_drop.total_cmp(&other.curvature_drop))
     }
 }
 
@@ -243,15 +258,20 @@ impl Screen<'_> {
         for (inner, outer) in puts.chain(calls) {
             let [low, high] = self.crossing(inner, outer);
             max_ticks = max_ticks.max(high);
-            suspects.extend(self.culprit([(inner, low), (outer, high)]));
+            suspects.extend(self.culprit(outer, [(inner, low), (outer, high)]));
         }
         for i in 1..self.quotes.len().saturating_sub(1) {
-            let ([left, high, right], _) = self.chord(i - 1, i, i + 1);
+            let chord = self.chord(i - 1, i, i + 1);
             // A mixed chord can exclude a row but never raises the delivery penalty.
             if self.quotes[i - 1].kind == self.quotes[i + 1].kind {
-                max_ticks = max_ticks.max(high);
+                max_ticks = max_ticks.max(chord.mid_high);
             }
-            suspects.extend(self.culprit([(i - 1, left), (i + 1, right), (i, high)]));
+            let candidates = [
+                (i - 1, chord.left_low),
+                (i, chord.mid_high),
+                (i + 1, chord.right_low),
+            ];
+            suspects.extend(self.culprit(i, candidates));
         }
         let worst = suspects.into_iter().max_by(|a, b| a.1.compare(&b.1));
         (max_ticks, worst.map(|(i, _)| i))
@@ -283,17 +303,18 @@ impl Screen<'_> {
 
     // The same inequality can mean a high middle bid or a low ask at either
     // end. Solve for each price in its own tick and parity bounds.
-    fn chord(&self, l: usize, m: usize, r: usize) -> ([f64; 3], f64) {
-        let [left, mid, right] = [l, m, r].map(|i| self.quotes[i]);
+    fn chord(&self, left_index: usize, mid_index: usize, right_index: usize) -> ChordCheck {
+        let [left, mid, right] = [left_index, mid_index, right_index].map(|i| self.quotes[i]);
         let span = right.x - left.x;
         if span <= 1e-12 || (self.skip_mixed && left.kind != right.kind) {
-            return ([0.0; 3], 0.0);
+            return ChordCheck::default();
         }
-        let a = left.bounds_for(mid.kind);
-        let b = right.bounds_for(mid.kind);
-        let t = (mid.x - left.x) / span;
-        let high = (mid.prices.bid - ((1.0 - t) * a.ask + t * b.ask)) / mid.tick.max(1e-12);
-        let low = |i: usize, far: CallSpread| {
+        let left_bounds = left.bounds_for(mid.kind);
+        let right_bounds = right.bounds_for(mid.kind);
+        let weight = (mid.x - left.x) / span;
+        let interpolated_ask = (1.0 - weight) * left_bounds.ask + weight * right_bounds.ask;
+        let mid_high = (mid.prices.bid - interpolated_ask) / mid.tick.max(1e-12);
+        let endpoint_low = |i: usize, far: CallSpread| {
             let end = self.quotes[i];
             let gap = (mid.x - far.x).abs();
             // Parity alone cannot disqualify the only quote of its kind.
@@ -305,34 +326,65 @@ impl Screen<'_> {
             let lower = bid + (mid.x - end.x).abs() / gap * (bid - far.bounds_for(end.kind).ask);
             (lower - end.prices.ask) / end.tick.max(1e-12)
         };
-        let ticks = [low(l, right), high, low(r, left)];
+        let left_low = endpoint_low(left_index, right);
+        let right_low = endpoint_low(right_index, left);
 
         // The minimum change of slope consistent with the spreads is zero
         // whenever a straight line passes through all three intervals.
-        let bend = |lo: f64, centre: f64, hi: f64| {
-            (hi - centre) / (right.x - mid.x) - (centre - lo) / (mid.x - left.x)
+        let curvature = if mid.x - left.x <= 1e-12 || right.x - mid.x <= 1e-12 {
+            0.0
+        } else {
+            let bend = |lo: f64, centre: f64, hi: f64| {
+                (hi - centre) / (right.x - mid.x) - (centre - lo) / (mid.x - left.x)
+            };
+            let up = bend(left_bounds.bid, mid.prices.ask, right_bounds.bid);
+            let down = -bend(left_bounds.ask, mid.prices.bid, right_bounds.ask);
+            up.max(down).max(0.0).powi(2) / span
         };
-        if mid.x - left.x <= 1e-12 || right.x - mid.x <= 1e-12 {
-            return (ticks, 0.0);
+        ChordCheck {
+            left_low,
+            mid_high,
+            right_low,
+            curvature,
         }
-        let up = bend(a.bid, mid.prices.ask, b.bid);
-        let down = -bend(a.ask, mid.prices.bid, b.ask);
-        (ticks, up.max(down).max(0.0).powi(2) / span)
     }
 
     // Attribute before applying the tested quote's tick. A bid less than one
     // tick above the chord can look like a two-tick shortfall at an endpoint.
-    // With no independent evidence, retain the direct bid test (listed last).
-    fn culprit<const N: usize>(&self, candidates: [(usize, f64); N]) -> Option<(usize, Evidence)> {
+    fn culprit<const N: usize>(
+        &self,
+        bid_index: usize,
+        candidates: [(usize, f64); N],
+    ) -> Option<(usize, Evidence)> {
+        struct Candidate {
+            index: usize,
+            evidence: Evidence,
+            over_tick: bool,
+            direct_bid: bool,
+        }
+
         if !candidates.iter().any(|&(_, ticks)| ticks > 1.0) {
             return None;
         }
-        let (i, ticks, evidence) = candidates
+        let best = candidates
             .into_iter()
             .filter(|&(_, ticks)| ticks > 0.0)
-            .map(|(i, ticks)| (i, ticks, self.evidence(i)))
-            .max_by(|(_, a, x), (_, b, y)| x.compare(y).then((*a > 1.0).cmp(&(*b > 1.0))))?;
-        (ticks > 1.0).then_some((i, evidence))
+            .map(|(index, ticks)| Candidate {
+                index,
+                evidence: self.evidence(index),
+                over_tick: ticks > 1.0,
+                direct_bid: index == bid_index,
+            })
+            .max_by(|left, right| {
+                // With equal evidence and tick status, prefer the direct bid,
+                // then the right endpoint over the left.
+                left.evidence
+                    .compare(&right.evidence)
+                    .then(left.over_tick.cmp(&right.over_tick))
+                    .then(left.direct_bid.cmp(&right.direct_bid))
+                    .then(left.index.cmp(&right.index))
+            })?;
+        best.over_tick.then_some((best.index, best.evidence))
     }
 
     // Only the two nearest strikes on either side can enter a changed chord.
@@ -340,42 +392,52 @@ impl Screen<'_> {
     // pointing in one direction. A clean neighbour can be accused of being
     // both high and low. Use the drop in squared curvature to break ties.
     fn evidence(&self, i: usize) -> Evidence {
-        let window = i.saturating_sub(2)..(i + 3).min(self.quotes.len());
-        let (count, support, original) = self.cost(i, window.clone());
-        let (remaining, _, revised) = self.cost(i, window.filter(|&j| j != i));
+        let start = i.saturating_sub(2);
+        let end = (i + 3).min(self.quotes.len());
+        let mut window: Vec<_> = (start..end).collect();
+        let before = self.cost(i, &window);
+        window.remove(i - start);
+        let after = self.cost(i, &window);
+        let ask_witnesses = before.total - before.bid_witnesses;
         Evidence {
-            resolved: count - remaining,
-            support,
-            curvature: original - revised,
+            resolved_conflicts: before.total - after.total,
+            directional_witnesses: before.bid_witnesses.max(ask_witnesses),
+            curvature_drop: before.curvature - after.curvature,
         }
     }
 
-    fn cost(&self, i: usize, window: impl Iterator<Item = usize> + Clone) -> (i32, i32, f64) {
-        let mut bids = 0;
-        let mut asks = 0;
+    fn cost(&self, i: usize, window: &[usize]) -> WindowConflicts {
+        let mut conflicts = WindowConflicts::default();
+        let has_candidate = window.contains(&i);
         let mut record = |bid: usize| {
-            if bid == i { bids += 1 } else { asks += 1 }
+            conflicts.total += 1;
+            if has_candidate && bid == i {
+                conflicts.bid_witnesses += 1;
+            }
         };
-        let mut curvature = 0.0;
-        let pairs = window.clone().zip(window.clone().skip(1));
-        for (l, r) in pairs.clone().filter(|&(l, r)| (l..=r).contains(&i)) {
-            let (inner, outer) = match (self.quotes[l].kind, self.quotes[r].kind) {
-                (OptionKind::Call, OptionKind::Call) => (l, r),
-                (OptionKind::Put, OptionKind::Put) => (r, l),
+        for pair in window.windows(2) {
+            let (left, right) = (pair[0], pair[1]);
+            // Only pairs touching i disappear. The only new pair bridges the gap.
+            if right < i || left > i {
+                continue;
+            }
+            let (inner, outer) = match (self.quotes[left].kind, self.quotes[right].kind) {
+                (OptionKind::Call, OptionKind::Call) => (left, right),
+                (OptionKind::Put, OptionKind::Put) => (right, left),
                 _ => continue,
             };
             if self.crossing(inner, outer).iter().any(|&t| t > 1.0) {
                 record(outer);
             }
         }
-        for ((l, m), r) in pairs.zip(window.skip(2)) {
-            let (ticks, bend) = self.chord(l, m, r);
-            curvature += bend;
-            if ticks.iter().any(|&t| t > 1.0) {
-                record(m);
+        for triple in window.windows(3) {
+            let chord = self.chord(triple[0], triple[1], triple[2]);
+            conflicts.curvature += chord.curvature;
+            if chord.left_low > 1.0 || chord.mid_high > 1.0 || chord.right_low > 1.0 {
+                record(triple[1]);
             }
         }
-        (bids + asks, bids.max(asks), curvature)
+        conflicts
     }
 }
 
