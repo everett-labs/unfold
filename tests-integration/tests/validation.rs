@@ -428,6 +428,28 @@ fn european_contracts_have_zero_exercise_premium() -> Result<()> {
 }
 
 #[test]
+fn american_dividend_put_remains_in_the_fit() -> Result<()> {
+    let chain = load_fixture("syn_american_discrete_div");
+    // OTM-only selection isolates the outlier filter from the separate
+    // parity penalty. A clean chain should fit identically with it disabled.
+    let mut config = FitConfig {
+        quote_selection: QuoteSelection::OtmOnly,
+        ..Default::default()
+    };
+    let price = |config: &FitConfig| {
+        unfold_with(&chain, config)?
+            .surface
+            .expiry_by_label("2028-06-16")
+            .unwrap()
+            .price(Put, 104.1)
+    };
+    let screened = price(&config)?;
+    config.spline.auto_conflict_robust = false;
+    assert_eq!(screened, price(&config)?);
+    Ok(())
+}
+
+#[test]
 fn american_futures_use_the_forward_for_immediate_exercise() -> Result<()> {
     let mut chain = load_fixture("SYN_FUTURES_STYLE_MARGIN");
     for premium_style in [Upfront, FuturesStyle] {
