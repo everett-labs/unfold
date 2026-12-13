@@ -20,7 +20,7 @@ use crate::interpolation::interp_clamped;
 use crate::statistics::median;
 
 /// Fit w₀(T) on observed expiries, then fill gaps on the full maturity grid.
-pub(super) fn variances(times: &[f64], slices: &[Vec<Observation>]) -> Vec<f64> {
+pub(super) fn variances(times: &[f64], slices: &[&[Observation]]) -> Vec<f64> {
     let mut knots = vec![0.0];
     let mut values = vec![0.0];
     let mut weights = Vec::new();
@@ -130,7 +130,7 @@ fn separate_ties(values: &mut [f64]) {
 
 /// Interpolate the standardized vertex in log time and smooth the interior.
 /// Keep the endpoints fixed and use the previous pass for both neighbors.
-pub(super) fn vertices(times: &[f64], slices: &[Vec<Observation>], variances: &[f64]) -> Vec<f64> {
+pub(super) fn vertices(times: &[f64], slices: &[&[Observation]], variances: &[f64]) -> Vec<f64> {
     let mut log_times = Vec::new();
     let mut shifts = Vec::new();
     for (j, quotes) in slices.iter().enumerate() {
@@ -199,7 +199,7 @@ mod tests {
             relative_spread: 0.08,
             weight: 1.0,
         };
-        let slices = [vec![], vec![quote], vec![]];
+        let slices: [&[Observation]; 3] = [&[], &[quote], &[]];
         let times = [0.25, 1.0, 2.0];
         let w = variances(&times, &slices);
         assert_eq!(w, [0.015625, 0.0625, 0.125]);

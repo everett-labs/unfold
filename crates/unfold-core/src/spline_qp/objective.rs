@@ -28,6 +28,9 @@ use super::TailParameters;
 use super::quote_slacks;
 use crate::black::normalized_call_from_w;
 use crate::black::normalized_vega_sigma;
+use crate::chain::ExpiryQuotes;
+use crate::error::Result;
+use crate::error::UnfoldError;
 use crate::prior::WingPrior;
 use crate::sparse::CooBuilder;
 
@@ -38,28 +41,29 @@ struct Node {
     vega: f64,
 }
 
-struct PriorSlice {
-    maturity: f64,
+struct PriorSlice<'a> {
+    expiry: &'a ExpiryQuotes,
     variance: f64,
     nodes: Vec<Node>,
 }
 
-pub(super) struct SampledPrior {
-    slices: Vec<PriorSlice>,
+pub(super) struct SampledPrior<'a> {
+    slices: Vec<PriorSlice<'a>>,
     dk: Vec<f64>,
 }
 
-impl SampledPrior {
+impl<'a> SampledPrior<'a> {
     pub(super) fn new(
         grid: SplineGrid<'_>,
-        times: &[f64],
+        expiries: &[&'a ExpiryQuotes],
         prior: &WingPrior,
         vega_floor_ratio: f64,
     ) -> Self {
         let k: Vec<_> = grid.x.iter().map(|x| x.ln()).collect();
         let dk = k.windows(2).map(|pair| pair[1] - pair[0]).collect();
-        let mut slices = Vec::with_capacity(times.len());
-        for (j, &maturity) in times.iter().enumerate() {
+        let mut slices = Vec::with_capacity(expiries.len());
+        for (j, &expiry) in expiries.iter().enumerate() {
+            let maturity = expiry.maturity;
             let variance = prior.reference_total_variances[j];
             let atm_vega = normalized_vega_sigma(1.0, variance, maturity).max(1e-6);
             let floor = vega_floor_ratio * atm_vega;
@@ -86,7 +90,7 @@ impl SampledPrior {
             nodes[0].density = nodes[1].density;
             nodes[last].density = nodes[last - 1].density;
             slices.push(PriorSlice {
-                maturity,
+                expiry,
                 variance,
                 nodes,
             });
@@ -95,12 +99,12 @@ impl SampledPrior {
     }
 
     /// Match the widest prior's endpoint slopes to p(x) ∝ x^α and c(x) ∝ exp(-λx).
-    pub(super) fn tails(&self, grid: SplineGrid<'_>, cfg: &SplineConfig) -> TailParameters {
+    pub(super) fn tails(&self, grid: SplineGrid<'_>, cfg: &SplineConfig) -> Result<TailParameters> {
         let nodes = &self
             .slices
             .iter()
             .max_by(|a, b| a.variance.total_cmp(&b.variance))
-            .expect("at least one expiry")
+            .ok_or_else(|| UnfoldError::insufficient_quotes("no prior slices for spline tails"))?
             .nodes;
         let x0 = grid.x[0];
         let last = nodes.len() - 1;
@@ -115,7 +119,7 @@ impl SampledPrior {
             let slope = (nodes[last].call - nodes[last - 1].call) / grid.h[last - 1];
             (-slope / call).clamp(2.0, 35.0)
         });
-        TailParameters { alpha, lambda }
+        Ok(TailParameters { alpha, lambda })
     }
 }
 
@@ -140,7 +144,7 @@ pub(super) struct Objective<'a> {
 impl<'a> Objective<'a> {
     pub(super) fn build(
         grid: SplineGrid<'a>,
-        prior: &SampledPrior,
+        prior: &SampledPrior<'_>,
         quotes: &[SplineQuote],
         n_slacks: usize,
         cfg: &SplineConfig,
@@ -207,24 +211,29 @@ impl<'a> Objective<'a> {
         }
     }
 
-    fn call_targets(&mut self, prior: &SampledPrior, anchor: Option<&Surface>, cfg: &SplineConfig) {
+    fn call_targets(
+        &mut self,
+        prior: &SampledPrior<'_>,
+        anchor: Option<&Surface>,
+        cfg: &SplineConfig,
+    ) {
         let grid = self.grid;
         let grid_weight = 1.0 / grid.x.len() as f64;
         for (j, slice) in prior.slices.iter().enumerate() {
+            let target = anchor.and_then(|previous| previous.anchor_for(slice.expiry));
             for (i, node) in slice.nodes.iter().enumerate() {
                 let col = grid.call(j, i);
                 let inv_vega = 1.0 / node.vega;
                 let weight = |w: f64| w * grid_weight * inv_vega * inv_vega;
                 self.weighted_target(col, weight(cfg.prior_weight), node.call);
-                if let Some(previous) = anchor {
-                    let call = previous.normalized_call_clamped(grid.x[i], slice.maturity);
-                    self.weighted_target(col, weight(cfg.anchor_weight), call);
+                if let Some(call) = &target {
+                    self.weighted_target(col, weight(cfg.anchor_weight), call(grid.x[i]));
                 }
             }
         }
     }
 
-    fn iv_by_strike(&mut self, prior: &SampledPrior, weight: f64) {
+    fn iv_by_strike(&mut self, prior: &SampledPrior<'_>, weight: f64) {
         if weight == 0.0 {
             return;
         }
@@ -265,7 +274,7 @@ impl<'a> Objective<'a> {
         }
     }
 
-    fn iv_by_expiry(&mut self, prior: &SampledPrior, weight: f64) {
+    fn iv_by_expiry(&mut self, prior: &SampledPrior<'_>, weight: f64) {
         if weight == 0.0 {
             return;
         }
@@ -273,7 +282,10 @@ impl<'a> Objective<'a> {
         let grid_weight = 1.0 / grid.x.len() as f64;
         for &(j, k) in grid.calendar_pairs {
             let (left, right) = (&prior.slices[j], &prior.slices[k]);
-            let dlog_t = (right.maturity / left.maturity).ln().abs().max(0.15);
+            let dlog_t = (right.expiry.maturity / left.expiry.maturity)
+                .ln()
+                .abs()
+                .max(0.15);
             let scale = (weight * grid_weight / dlog_t).sqrt();
             for (i, (near, far)) in left.nodes.iter().zip(&right.nodes).enumerate() {
                 let a = -scale / near.vega;
@@ -288,7 +300,7 @@ impl<'a> Objective<'a> {
 
     // θ = reference total variance. The powers of θ compensate for the
     // change in density scale as the distribution widens with maturity.
-    fn density_smoothness(&mut self, prior: &SampledPrior, cfg: &SplineConfig) {
+    fn density_smoothness(&mut self, prior: &SampledPrior<'_>, cfg: &SplineConfig) {
         let grid = self.grid;
         if cfg.density_smooth > 0.0 {
             for (j, slice) in prior.slices.iter().enumerate() {
@@ -328,7 +340,7 @@ impl<'a> Objective<'a> {
         }
     }
 
-    fn density_targets(&mut self, prior: &SampledPrior) {
+    fn density_targets(&mut self, prior: &SampledPrior<'_>) {
         let grid = self.grid;
         let last = grid.x.len() - 1;
         for (j, slice) in prior.slices.iter().enumerate() {
@@ -354,7 +366,7 @@ impl<'a> Objective<'a> {
 
     // The constraints match tail values and slopes. Here we penalize jumps in
     // density, using p'' = α(α-1) p/x² on the left and c'' = λ² c on the right.
-    fn tail_joins(&mut self, prior: &SampledPrior, tails: TailParameters) {
+    fn tail_joins(&mut self, prior: &SampledPrior<'_>, tails: TailParameters) {
         let grid = self.grid;
         let x0 = grid.x[0];
         let last = grid.x.len() - 1;

@@ -172,6 +172,7 @@ pub struct Fit {
 /// score another snapshot of the same contracts or change the tolerance.
 /// Measure both snapshots' maturities from the same valuation time. A tolerance
 /// of `1e-12` years absorbs rounding. Other maturities are skipped without interpolation.
+/// Futures also require matching delivery IDs, including when both are unset.
 /// Only quotes with both a bid and an ask count, subject to [`Surface::quote_selection`].
 /// Each quote uses its own tick or the chain default.
 ///
@@ -200,10 +201,10 @@ fn evaluate_validated(
     let selection = surface.resolved_quote_selection();
     let mut errors = SpreadErrors::default();
     for (i, expiry) in chain.expiries.iter().enumerate() {
-        let Some(fitted) = surface
-            .expiries()
-            .find(|e| expiry.matches_maturity(e.maturity()))
-        else {
+        let Some(fitted) = surface.expiries().find(|e| {
+            expiry.matches_maturity(e.maturity())
+                && (!surface.spec().is_futures() || e.delivery() == expiry.delivery.as_deref())
+        }) else {
             continue;
         };
         let pricer = fitted.pricer();
@@ -311,10 +312,13 @@ impl Engine {
     /// ```
     ///
     /// The penalty compares normalized call prices at equal moneyness and time to expiry.
-    /// Maturities outside the previous surface's range use its nearest endpoint.
+    /// Named futures interpolate only within their delivery. Outside the matching
+    /// maturity range the nearest endpoint applies. Futures without a delivery
+    /// match only other unnamed futures by expiry label or, failing that, maturity
+    /// within `1e-12` years. Unmatched futures receive no anchor penalty.
     ///
     /// Requires a positive [`SplineConfig::anchor_weight`] and matching [`ContractSpec`].
-    /// The caller must supply a surface for the same underlying. Labels are for display only.
+    /// The caller must supply a surface for the same underlying.
     pub fn fit_anchored(&self, chain: &OptionChain, anchor: &Surface) -> Result<Fit> {
         if self.config.spline.anchor_weight == 0.0 {
             bail!(UnfoldError::invalid_input(

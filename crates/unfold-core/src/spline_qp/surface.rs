@@ -25,12 +25,19 @@ use super::grid::Cubic;
 use crate::black::implied_vol_from_normalized_call;
 use crate::carry::CarryCurve;
 use crate::chain::ContractSpec;
+use crate::chain::ExpiryQuotes;
 use crate::chain::OptionKind;
 use crate::engine::ResolvedQuoteSelection;
 use crate::interpolation::Pchip;
 use crate::interpolation::smoothstep;
 use crate::prior::WingPrior;
 use crate::statistics::median;
+
+enum Anchor {
+    Spot(f64),
+    Expiry(usize),
+    Blend { lo: usize, hi: usize, alpha: f64 },
+}
 
 impl Surface {
     pub(crate) fn new(
@@ -83,7 +90,7 @@ impl Surface {
             quote_selection,
             left_tail_alpha: tails.alpha,
             right_tail_lambda: tails.lambda,
-            adjusted_atm_variances: vec![0.0; n],
+            adjusted_atm_variances: Vec::new(),
             atm_variance_clock: None,
             tail_delta_l: vec![0.0; n],
             tail_delta_r: vec![0.0; n],
@@ -98,8 +105,9 @@ impl Surface {
 
     /// The anchor interpolates in increasing ATM variance. A failed inversion
     /// falls back to the prior. This adjustment never enters public IV queries.
-    fn prepare_variance_clocks(&mut self) {
-        for j in 0..self.n_expiries() {
+    fn increasing_atm_variances(&self, indices: impl Iterator<Item = usize>) -> Vec<f64> {
+        let mut variances = Vec::with_capacity(indices.size_hint().0);
+        for j in indices {
             let t = self.maturities()[j];
             let call = self.normalized_call_at_expiry(j, 1.0);
             let iv = implied_vol_from_normalized_call(1.0, call, t);
@@ -108,13 +116,16 @@ impl Surface {
             } else {
                 self.prior.reference_total_variances[j]
             };
-            self.adjusted_atm_variances[j] =
-                if j > 0 && variance <= self.adjusted_atm_variances[j - 1] {
-                    self.adjusted_atm_variances[j - 1] + 1e-9
-                } else {
-                    variance
-                };
+            variances.push(match variances.last() {
+                Some(&last) if variance <= last => last + 1e-9,
+                _ => variance,
+            });
         }
+        variances
+    }
+
+    fn prepare_variance_clocks(&mut self) {
+        self.adjusted_atm_variances = self.increasing_atm_variances(0..self.n_expiries());
         if self.n_expiries() >= 2 {
             self.atm_variance_clock = Some(Pchip::new(
                 self.maturities().to_vec(),
@@ -283,6 +294,76 @@ impl Surface {
         let i = grid::interval(&self.x_grid, x);
         let segment = self.segment(j, i);
         segment.density((x - self.x_grid[i]) / segment.h)
+    }
+
+    /// Resolve the previous expiry or interpolation weights once for the whole strike grid.
+    pub(super) fn anchor_for(&self, expiry: &ExpiryQuotes) -> Option<impl Fn(f64) -> f64 + '_> {
+        let t = expiry.maturity;
+        let target = if !self.spec.is_futures() {
+            Anchor::Spot(t)
+        } else if let Some(id) = expiry.delivery.as_deref() {
+            let group = self
+                .carry
+                .calendar
+                .groups
+                .iter()
+                .find(|group| self.carry.deliveries()[group[0]].as_deref() == Some(id))?;
+            self.delivery_anchor(group, t)
+        } else {
+            Anchor::Expiry(self.unnamed_expiry(expiry)?)
+        };
+        Some(move |x| match target {
+            Anchor::Spot(t) => self.normalized_call_clamped(x, t),
+            Anchor::Expiry(j) => self.normalized_call_at_expiry(j, x),
+            Anchor::Blend { lo, hi, alpha } => {
+                (1.0 - alpha) * self.normalized_call_at_expiry(lo, x)
+                    + alpha * self.normalized_call_at_expiry(hi, x)
+            }
+        })
+    }
+
+    fn unnamed_expiry(&self, expiry: &ExpiryQuotes) -> Option<usize> {
+        let mut candidates =
+            (0..self.n_expiries()).filter(|&j| self.carry.deliveries()[j].is_none());
+        let by_label = expiry.label.as_ref().and_then(|label| {
+            candidates
+                .clone()
+                .find(|&j| self.carry.labels()[j].as_ref() == Some(label))
+        });
+        by_label.or_else(|| candidates.find(|&j| expiry.matches_maturity(self.maturities()[j])))
+    }
+
+    fn delivery_anchor(&self, group: &[usize], t: f64) -> Anchor {
+        let times = self.maturities();
+        let hi = group.partition_point(|&j| times[j] < t);
+        if hi == 0 {
+            return Anchor::Expiry(group[0]);
+        }
+        if hi == group.len() {
+            return Anchor::Expiry(group[hi - 1]);
+        }
+        let lo = hi - 1;
+        let nearest = if t - times[group[lo]] <= times[group[hi]] - t {
+            lo
+        } else {
+            hi
+        };
+        if (times[group[nearest]] - t).abs() <= 1e-12 {
+            return Anchor::Expiry(group[nearest]);
+        }
+
+        // Rebuild from raw ATM calls. The global monotonicity adjustment may
+        // have lifted a knot because of an unrelated delivery.
+        let variances = self.increasing_atm_variances(group.iter().copied());
+        let start = variances[lo];
+        let span = variances[hi] - start;
+        let clock = Pchip::new(group.iter().map(|&j| times[j]).collect(), variances);
+        let alpha = ((clock.eval(t) - start) / span).clamp(0.0, 1.0);
+        Anchor::Blend {
+            lo: group[lo],
+            hi: group[hi],
+            alpha,
+        }
     }
 
     /// Interpolate the anchor at fixed `x = K / F` on its ATM variance clock.

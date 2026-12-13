@@ -140,7 +140,7 @@ fn verify_fixture(path: &Path) -> Result<(), String> {
     let audit = out
         .audit
         .as_ref()
-        .expect("default FitConfig must run audit");
+        .ok_or("default FitConfig must run audit")?;
     if !audit.passed || !exp.invariants.audit_passed {
         errs.push(format!(
             "audit failed: got={} exp={} report={:?}",
@@ -149,7 +149,9 @@ fn verify_fixture(path: &Path) -> Result<(), String> {
     }
 
     if fx.input.spec.is_futures() {
-        let calendar = audit.calendar.expect("multi-expiry futures fixture");
+        let calendar = audit
+            .calendar
+            .ok_or("missing calendar for multi-expiry futures fixture")?;
         assert_eq!(calendar.checked_pairs, 0);
         assert_eq!(calendar.skipped_pairs, fx.input.expiries.len() - 1);
         assert_eq!((calendar.passed, calendar.max_violation), (None, None));

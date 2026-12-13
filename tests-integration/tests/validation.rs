@@ -1047,13 +1047,14 @@ fn butterfly_audit_uses_only_the_last_american_pass() -> Result<()> {
 }
 
 #[test]
-fn audit_reports_the_tolerance_used_by_each_check() -> Result<()> {
+fn audit_reports_the_tolerance_used_by_each_check()
+-> std::result::Result<(), Box<dyn std::error::Error>> {
     let fit = unfold(&load_fixture("ext_bimodal_event"))?;
     let tol = 2e-7;
     let report = audit_surface(&fit.surface, None, tol, 0.05)?;
     let shape = report.shape;
     let dist = report.distribution;
-    let calendar = report.calendar.expect("two expiries");
+    let calendar = report.calendar.ok_or("missing calendar")?;
 
     assert!(shape.passed && dist.passed && calendar.passed == Some(true));
     assert!(shape.all_finite);
@@ -1064,30 +1065,25 @@ fn audit_reports_the_tolerance_used_by_each_check() -> Result<()> {
     assert_eq!(dist.tolerance, 1e-4);
     assert!(dist.max_mass_error <= dist.tolerance && dist.max_mean_error <= dist.tolerance);
     assert_eq!(calendar.tolerance, tol);
-    assert!(calendar.max_violation.unwrap() <= tol);
+    assert!(calendar.max_violation.ok_or("missing maximum violation")? <= tol);
     assert_eq!(calendar.skipped_pairs, 0);
     Ok(())
 }
 
 #[test]
-fn calendar_checks_follow_expiry_count_and_contract_spec() {
+fn calendar_checks_follow_expiry_count_and_contract_spec()
+-> std::result::Result<(), Box<dyn std::error::Error>> {
     let mut single = load_fixture("syn_american_discrete_div");
     single.expiries.truncate(1);
-    let report = unfold(&single)
-        .expect("single expiry fit")
-        .audit
-        .expect("audit");
+    let report = unfold(&single)?.audit.ok_or("missing audit")?;
     assert!(report.calendar.is_none());
     assert!(report.american_calendar.is_none());
 
     let mut futures = load_fixture("syn_futures_style_margin");
     futures.spec = ContractSpec::linear_futures(American, FuturesStyle);
     for chain in [load_fixture("ext_bimodal_event"), futures] {
-        let report = unfold(&chain)
-            .expect("multi-expiry fit")
-            .audit
-            .expect("audit");
-        let check = report.calendar.expect("normalized calendar");
+        let report = unfold(&chain)?.audit.ok_or("missing audit")?;
+        let check = report.calendar.ok_or("missing calendar")?;
         if chain.spec.is_futures() {
             assert_eq!((check.passed, check.max_violation), (None, None));
             assert_eq!((check.checked_pairs, check.skipped_pairs), (0, 2));
@@ -1097,6 +1093,7 @@ fn calendar_checks_follow_expiry_count_and_contract_spec() {
         }
         assert!(report.american_calendar.is_none());
     }
+    Ok(())
 }
 
 #[test]

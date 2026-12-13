@@ -20,6 +20,8 @@ mod joint;
 mod parity;
 mod solver;
 
+use parity::ForwardReference;
+
 use crate::chain::ContractSpec;
 use crate::chain::DeliveryCalendar;
 use crate::chain::PreparedChain;
@@ -359,15 +361,12 @@ pub(crate) fn estimate_carry(
     let sources = data
         .slices
         .iter()
-        .map(|slice| {
-            if slice.spot_fallback {
-                CarrySource::SpotReference
-            } else {
-                CarrySource::JointFit {
-                    parity_pairs: slice.pairs.len(),
-                    public_forward_weight: slice.published.map(|anchor| anchor.weight),
-                }
-            }
+        .map(|slice| match slice.reference {
+            ForwardReference::SpotFallback(_) => CarrySource::SpotReference,
+            _ => CarrySource::JointFit {
+                parity_pairs: slice.pairs.len(),
+                public_forward_weight: slice.published.map(|anchor| anchor.weight),
+            },
         })
         .collect();
     let joint::Estimates {
@@ -377,21 +376,6 @@ pub(crate) fn estimate_carry(
         dividend_steps,
     } = estimates;
     let mut forwards: Vec<_> = prepaid.iter().zip(&discounts).map(|(a, d)| a / d).collect();
-    if spec.is_futures() {
-        // Remove solver roundoff so every expiry exposes exactly the same delivery price.
-        for group in &chain.calendar.groups {
-            let first = group[0];
-            let f = if data.slices[first].spot_fallback {
-                data.slices[first].reference_forward
-            } else {
-                forwards[first]
-            };
-            for &j in group {
-                forwards[j] = f;
-                prepaid[j] = discounts[j] * f;
-            }
-        }
-    }
     let rates: Vec<_> = discounts
         .iter()
         .zip(&times)
@@ -400,14 +384,25 @@ pub(crate) fn estimate_carry(
 
     // For futures there is no common spot. Starting at F₀ with q = r
     // keeps the tree's expected futures price constant.
-    let (initial, yields, continuous_yields) = if spec.is_futures() {
-        (forwards[0], rates.clone(), rates.clone())
+    let (initial, yields, continuous_yields, dividends, spot) = if spec.is_futures() {
+        // Remove solver roundoff so every expiry exposes exactly the same delivery price.
+        for group in &chain.calendar.groups {
+            let first = group[0];
+            let f = match data.slices[first].reference {
+                ForwardReference::SpotFallback(price) => price,
+                _ => forwards[first],
+            };
+            for &j in group {
+                forwards[j] = f;
+                prepaid[j] = discounts[j] * f;
+            }
+        }
+        (forwards[0], rates.clone(), rates.clone(), None, None)
     } else {
         let (total, continuous) = implied_yields(&times, &prepaid, &dividend_steps, spot);
-        (spot, total, continuous)
+        let schedule = DividendSchedule::new(&times, &discounts, dividend_steps);
+        (spot, total, continuous, Some(schedule), Some(spot))
     };
-    let dividends =
-        (!spec.is_futures()).then(|| DividendSchedule::new(&times, &discounts, dividend_steps));
     Ok(CarryCurve {
         deliveries: chain.expiries.iter().map(|e| e.delivery.clone()).collect(),
         calendar: chain.calendar.clone(),
@@ -423,7 +418,7 @@ pub(crate) fn estimate_carry(
         dividends,
         q_cont: continuous_yields,
         spec,
-        spot: (!spec.is_futures()).then_some(spot),
+        spot,
         sources,
     })
 }

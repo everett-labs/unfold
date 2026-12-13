@@ -24,7 +24,7 @@ const INITIAL: [f64; 4] = [1.0, 0.0, 0.15, 0.0];
 
 pub(super) fn fit(
     times: &[f64],
-    slices: &[Vec<Observation>],
+    slices: &[&[Observation]],
     variances: &[f64],
     vertices: &[f64],
     cfg: &PriorConfig,

@@ -423,8 +423,8 @@ pub(crate) fn solve_spline_qp(
         calendar_pairs: &carry.calendar.pairs,
     };
 
-    let sampled = SampledPrior::new(grid, carry.maturities(), prior, cfg.vega_floor_ratio);
-    let tails = sampled.tails(grid, cfg);
+    let sampled = SampledPrior::new(grid, &chain.expiries, prior, cfg.vega_floor_ratio);
+    let tails = sampled.tails(grid, cfg)?;
     let quotes = quotes::collect_quotes(market, grid, cfg, quote_selection);
     let n_slacks = quote_slacks(grid.first_slack(), &quotes).count();
 
