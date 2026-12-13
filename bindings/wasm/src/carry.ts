@@ -32,6 +32,8 @@ export interface ImpliedDividend {
 export interface CarryCurve {
   /** Each unlabeled expiry has a `null` entry. */
   readonly labels: readonly (string | null)[];
+  /** Futures identifiers in maturity order. Each null futures entry is independent. */
+  readonly deliveries: readonly (string | null)[];
   /** Times to expiry in years. */
   readonly maturities: readonly number[];
   /** Fitted linear spot, supplied inverse spot reference, or `null` when unavailable. */

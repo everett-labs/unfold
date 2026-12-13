@@ -30,7 +30,8 @@ use crate::validation::non_negative;
 
 /// Shape, distribution and calendar checks returned in [`Fit::audit`](crate::Fit::audit).
 ///
-/// A report can pass even if no adjacent expiries share a listed strike.
+/// Missing calendar verdicts do not fail the report. See [`CalendarAudit::checked_pairs`]
+/// and [`CalendarAudit::skipped_pairs`] for coverage across futures deliveries.
 /// Compare [`AmericanCalendarAudit::checked_pairs`] with [`AmericanCalendarAudit::total_pairs`]
 /// to assess fixed-strike coverage.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -88,17 +89,22 @@ pub struct DistributionAudit {
 
 /// Ordering of normalized European-equivalent calls at fixed `K / F`.
 ///
-/// Each adjacent pair is checked at spline knots, interior extrema and samples in both tails.
+/// Check knots, interior extrema and samples in both tails for consecutive maturities
+/// on the same underlying. Futures comparisons require the same explicit delivery
+/// and may span other deliveries. With no comparable pairs both results are `None`.
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 pub struct CalendarAudit {
-    /// True if the largest observed decrease is within tolerance.
-    pub passed: bool,
+    /// Whether the largest observed decrease is within tolerance, if checked.
+    pub passed: Option<bool>,
     /// Allowed decrease in normalized call value.
     pub tolerance: f64,
-    /// Largest decrease from an earlier to a later expiry, or zero.
-    pub max_violation: f64,
-    /// All adjacent expiry pairs on the fitted surface.
+    /// Largest decrease, floored at zero, if any comparisons ran.
+    pub max_violation: Option<f64>,
+    /// Comparable pairs, including nonadjacent expiries on one delivery.
     pub checked_pairs: usize,
+    /// Adjacent maturity transitions between independent deliveries.
+    /// For A-B-A this is two, while `checked_pairs` is one.
+    pub skipped_pairs: usize,
 }
 
 /// Fixed-strike calendar check for American spot options.
@@ -199,7 +205,7 @@ pub(crate) fn audit_validated(
 
     let passed = shape.passed
         && distribution.passed
-        && calendar.is_none_or(|c| c.passed)
+        && calendar.and_then(|c| c.passed) != Some(false)
         && american_calendar.as_ref().and_then(|c| c.passed) != Some(false);
 
     Ok(AuditReport {
@@ -330,37 +336,44 @@ fn audit_distribution(surface: &Surface) -> DistributionAudit {
 /// is a calendar inversion. Inside each interval it can peak only at a
 /// stationary point or at one of the two knots.
 fn audit_calendar(surface: &Surface, tolerance: f64) -> CalendarAudit {
-    let n = surface.n_expiries();
+    let calendar = &surface.carry().calendar;
     let grid = surface.x_grid();
     let mut max_violation = 0.0_f64;
-    for j in 0..n - 1 {
-        for (&near, &far) in surface.calls_at(j).iter().zip(surface.calls_at(j + 1)) {
+    for &(j, k) in &calendar.pairs {
+        for (&near, &far) in surface.calls_at(j).iter().zip(surface.calls_at(k)) {
             max_violation = max_violation.max(near - far);
         }
     }
 
-    let inversion = |j: usize, x| {
-        surface.normalized_call_at_expiry(j, x) - surface.normalized_call_at_expiry(j + 1, x)
+    let inversion = |j: usize, k: usize, x| {
+        surface.normalized_call_at_expiry(j, x) - surface.normalized_call_at_expiry(k, x)
     };
-    let extrema =
-        find_subinterval_calendar_violations(grid, surface.c_nodes(), surface.f_nodes(), n, 0.0);
-    for (j, x) in extrema {
-        max_violation = max_violation.max(inversion(j, x));
+    let extrema = find_subinterval_calendar_violations(
+        grid,
+        surface.c_nodes(),
+        surface.f_nodes(),
+        &calendar.pairs,
+        0.0,
+    );
+    for (j, k, x) in extrema {
+        max_violation = max_violation.max(inversion(j, k, x));
     }
 
     // The tails are non-polynomial. Sample ten points on the left and five on the right.
     let left = (0..10).map(|k| (0.05 + 0.90 * k as f64 / 9.0) * grid[0]);
     let right = [1.05, 1.25, 1.5, 2.0, 3.0].map(|multiple| grid[grid.len() - 1] * multiple);
-    for j in 0..n - 1 {
+    for &(j, k) in &calendar.pairs {
         for x in left.clone().chain(right) {
-            max_violation = max_violation.max(inversion(j, x));
+            max_violation = max_violation.max(inversion(j, k, x));
         }
     }
+    let max_violation = (!calendar.pairs.is_empty()).then_some(max_violation);
     CalendarAudit {
-        passed: max_violation <= tolerance,
+        passed: max_violation.map(|v| v <= tolerance),
         tolerance,
         max_violation,
-        checked_pairs: n - 1,
+        checked_pairs: calendar.pairs.len(),
+        skipped_pairs: calendar.skipped_pairs,
     }
 }
 

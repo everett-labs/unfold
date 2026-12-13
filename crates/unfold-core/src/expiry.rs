@@ -50,6 +50,7 @@ impl Coordinate {
 /// One fitted expiry, borrowed from a [`Surface`].
 ///
 /// Use [`Surface::expiries`] to visit fitted expiries in ascending maturity order.
+/// [`Self::delivery`] identifies the underlying futures contract when supplied.
 /// For a single column across all maturities, use [`Surface::carry`].
 #[derive(Clone, Copy)]
 pub struct Expiry<'a> {
@@ -94,6 +95,11 @@ impl<'a> Expiry<'a> {
     /// Label supplied with the quotes, if any.
     pub fn label(&self) -> Option<&'a str> {
         self.surface.carry().labels()[self.index].as_deref()
+    }
+
+    /// Supplied futures delivery, or `None` for independent futures and spot options.
+    pub fn delivery(&self) -> Option<&'a str> {
+        self.surface.carry().deliveries()[self.index].as_deref()
     }
 
     /// Time to expiry in years.
@@ -242,6 +248,7 @@ impl fmt::Debug for Expiry<'_> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("Expiry")
             .field("label", &self.label())
+            .field("delivery", &self.delivery())
             .field("maturity", &self.maturity())
             .field("forward", &self.forward())
             .finish_non_exhaustive()

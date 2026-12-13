@@ -8,7 +8,7 @@ import { type Sample, type SampleField, type StrikeGrid, sampleGrid } from "./sa
 export type { CarryCurve, CarrySource, ImpliedDividend } from "./carry.js";
 export { call, put, type ContractSpec, type ExpiryQuotes, type OptionChain, type OptionKind, type Quote } from "./chain.js";
 export type { Pricer, PricerOptions } from "./pricer.js";
-export type { AuditReport, Diagnostics } from "./reports.js";
+export type { AuditReport, CalendarAudit, Diagnostics } from "./reports.js";
 export { UnfoldError, type ErrorKind } from "./runtime.js";
 export type { Sample, SampleField } from "./sample.js";
 
@@ -47,6 +47,8 @@ export interface Surface {
 export interface Expiry extends Pricing {
   /** Return the supplied expiry label, or `null` if omitted. */
   label(): string | null;
+  /** Return the futures delivery identifier, or `null` if omitted. */
+  delivery(): string | null;
   /** Return the time to expiry in years. */
   maturity(): number;
   /** Return the forward price in strike units. */
@@ -167,6 +169,7 @@ export function unfold(chain: OptionChain): Fit {
     }
     return {
       label() { check(); return curve.labels[index]; },
+      delivery() { check(); return curve.deliveries[index]; },
       maturity() { check(); return curve.maturities[index]; },
       forward() { check(); return curve.forwards[index]; },
       carrySource() { check(); return curve.sources[index]; },

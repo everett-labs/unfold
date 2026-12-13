@@ -12,7 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//! Linear carry programs have only inequality constraints. The per-expiry
+//! Carry programs can end with shared-forward equalities. The per-expiry
 //! conflict check uses P = 0. The joint fit reuses P, A and b when changing q.
 
 use clarabel::algebra::CscMatrix;
@@ -34,16 +34,33 @@ pub(super) struct Program {
     p: CscMatrix<f64>,
     a: CscMatrix<f64>,
     b: Vec<f64>,
+    equalities: usize,
 }
 
 impl Program {
     pub fn new(p: CscMatrix<f64>, constraints: ConstraintRows) -> Self {
         let (a, b) = constraints.into_parts();
-        Self { p, a, b }
+        Self {
+            p,
+            a,
+            b,
+            equalities: 0,
+        }
+    }
+
+    /// The last `count` rows must be equalities.
+    pub fn with_equalities(mut self, count: usize) -> Self {
+        self.equalities = count;
+        self
     }
 
     pub fn solve(&self, stage: &str, q: &[f64]) -> Result<Vec<f64>> {
-        let cones = [SupportedConeT::NonnegativeConeT(self.b.len())];
+        let mut cones = vec![SupportedConeT::NonnegativeConeT(
+            self.b.len() - self.equalities,
+        )];
+        if self.equalities > 0 {
+            cones.push(SupportedConeT::ZeroConeT(self.equalities));
+        }
         let settings = DefaultSettingsBuilder::default()
             .verbose(false)
             .tol_gap_abs(1e-10)

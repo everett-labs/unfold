@@ -21,6 +21,7 @@ mod parity;
 mod solver;
 
 use crate::chain::ContractSpec;
+use crate::chain::DeliveryCalendar;
 use crate::chain::PreparedChain;
 use crate::error::Result;
 use crate::interpolation::interp_clamped;
@@ -100,7 +101,7 @@ pub enum CarrySource {
     Interpolated,
     /// Missing inverse forward filled from the nearest endpoint.
     FlatExtrapolation,
-    /// No usable inverse forwards or pairs at any maturity.
+    /// Supplied spot reference used when a delivery or inverse chain lacks direct anchors.
     SpotReference,
 }
 
@@ -182,11 +183,15 @@ impl DividendSchedule {
 /// [`Surface::carry`](crate::Surface::carry) returns columns in ascending order
 /// of [`maturities`](Self::maturities). For example, `forwards()[i]` and `sources()[i]`
 /// describe the same expiry. A column is `None` when the contract cannot identify it.
+/// Expiries on the same futures delivery share a forward. All deliveries
+/// share the currency discount curve.
 /// For one maturity, use [`Surface::expiry`](crate::Surface::expiry).
 #[derive(Debug, Clone)]
 pub struct CarryCurve {
     spec: ContractSpec,
     pub(crate) expiries: Vec<Option<String>>,
+    deliveries: Vec<Option<String>>,
+    pub(crate) calendar: DeliveryCalendar,
     pub(crate) times: Vec<f64>,
     pub(crate) d: Vec<f64>,
     pub(crate) a: Vec<f64>,
@@ -207,6 +212,12 @@ impl CarryCurve {
     /// Expiry labels supplied with the quotes, ordered by maturity.
     pub fn labels(&self) -> &[Option<String>] {
         &self.expiries
+    }
+
+    /// Futures delivery identifiers in maturity order. Each missing identifier
+    /// denotes an independent expiry for futures. Spot entries are all `None`.
+    pub fn deliveries(&self) -> &[Option<String>] {
+        &self.deliveries
     }
 
     /// Times to expiry in years.
@@ -344,22 +355,43 @@ pub(crate) fn estimate_carry(
 
     let data = parity::collect(chain, premiums, cfg)?;
     let conflicts = solver::conflicts(&data, chain.tick)?;
-    let estimates = joint::fit(&data, &times, chain.tick, spec, cfg)?;
+    let estimates = joint::fit(&data, &times, chain, cfg)?;
     let sources = data
         .slices
         .iter()
-        .map(|slice| CarrySource::JointFit {
-            parity_pairs: slice.pairs.len(),
-            public_forward_weight: slice.published.map(|anchor| anchor.weight),
+        .map(|slice| {
+            if slice.spot_fallback {
+                CarrySource::SpotReference
+            } else {
+                CarrySource::JointFit {
+                    parity_pairs: slice.pairs.len(),
+                    public_forward_weight: slice.published.map(|anchor| anchor.weight),
+                }
+            }
         })
         .collect();
     let joint::Estimates {
-        prepaid,
+        mut prepaid,
         spot,
         discounts,
         dividend_steps,
     } = estimates;
-    let forwards: Vec<_> = prepaid.iter().zip(&discounts).map(|(a, d)| a / d).collect();
+    let mut forwards: Vec<_> = prepaid.iter().zip(&discounts).map(|(a, d)| a / d).collect();
+    if spec.is_futures() {
+        // Remove solver roundoff so every expiry exposes exactly the same delivery price.
+        for group in &chain.calendar.groups {
+            let first = group[0];
+            let f = if data.slices[first].spot_fallback {
+                data.slices[first].reference_forward
+            } else {
+                forwards[first]
+            };
+            for &j in group {
+                forwards[j] = f;
+                prepaid[j] = discounts[j] * f;
+            }
+        }
+    }
     let rates: Vec<_> = discounts
         .iter()
         .zip(&times)
@@ -377,6 +409,8 @@ pub(crate) fn estimate_carry(
     let dividends =
         (!spec.is_futures()).then(|| DividendSchedule::new(&times, &discounts, dividend_steps));
     Ok(CarryCurve {
+        deliveries: chain.expiries.iter().map(|e| e.delivery.clone()).collect(),
+        calendar: chain.calendar.clone(),
         expiries,
         times,
         d: discounts,

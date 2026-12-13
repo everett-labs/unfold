@@ -169,19 +169,19 @@ impl Constraints {
     }
 
     fn calendar_at_knots(&mut self, grid: SplineGrid<'_>) {
-        for j in 0..grid.n_expiries - 1 {
+        for &(near, far) in grid.calendar_pairs {
             for i in 0..grid.x.len() {
                 self.rows
-                    .push([(grid.call(j, i), 1.0), (grid.call(j + 1, i), -1.0)], 0.0);
+                    .push([(grid.call(near, i), 1.0), (grid.call(far, i), -1.0)], 0.0);
             }
         }
     }
 
-    /// Enforce c_j(x) ≤ c_{j+1}(x) at the same K/F between knots.
-    pub(super) fn calendar_cut(&mut self, grid: SplineGrid<'_>, j: usize, x: f64) {
+    /// Enforce c_near(x) ≤ c_far(x) at the same K/F between knots.
+    pub(super) fn calendar_cut(&mut self, grid: SplineGrid<'_>, near: usize, far: usize, x: f64) {
         let basis = grid.basis(x);
-        let near = grid.call_terms(j, basis);
-        let far = grid.call_terms(j + 1, basis).map(|(col, w)| (col, -w));
+        let near = grid.call_terms(near, basis);
+        let far = grid.call_terms(far, basis).map(|(col, w)| (col, -w));
         self.rows.push(near.into_iter().chain(far), 0.0);
     }
 
@@ -267,6 +267,7 @@ mod tests {
         x: &[0.5, 1.5],
         h: &[1.0],
         n_expiries: 2,
+        calendar_pairs: &[(0, 1)],
     };
     const TAILS: TailParameters = TailParameters {
         alpha: 3.0,
@@ -277,15 +278,28 @@ mod tests {
     fn calendar_cut_catches_a_crossing_between_ordered_knots() {
         // The far call starts 1/32 above the near call at both knots, but its
         // curvature lowers the midpoint by 1/16 relative to the chord.
-        let calls = [0.625, 0.125, 0.65625, 0.15625];
-        let densities = [0.0, 0.0, 0.5, 0.5];
-        let cuts = find_subinterval_calendar_violations(GRID.x, &calls, &densities, 2, 1e-7);
-        assert_eq!(cuts, [(0, 1.0)]);
+        let grid = SplineGrid {
+            n_expiries: 3,
+            calendar_pairs: &[(0, 2)],
+            ..GRID
+        };
+        let calls = [0.625, 0.125, 0.5, 0.0, 0.65625, 0.15625];
+        let densities = [0.0, 0.0, 0.0, 0.0, 0.5, 0.5];
+        let cuts = find_subinterval_calendar_violations(
+            grid.x,
+            &calls,
+            &densities,
+            grid.calendar_pairs,
+            1e-7,
+        );
+        assert_eq!(cuts, [(0, 2, 1.0)]);
 
-        let mut constraints = Constraints::new(GRID, TAILS, 0);
-        let (j, x) = cuts[0];
-        constraints.calendar_cut(GRID, j, x);
-        let solution = [0.625, 0.125, 0.0, 0.0, 0.65625, 0.15625, 0.5, 0.5];
+        let mut constraints = Constraints::new(grid, TAILS, 0);
+        let (near, far, x) = cuts[0];
+        constraints.calendar_cut(grid, near, far, x);
+        let solution = [
+            0.625, 0.125, 0.0, 0.0, 0.5, 0.0, 0.0, 0.0, 0.65625, 0.15625, 0.5, 0.5,
+        ];
         let values = constraints.rows.residuals(&solution);
         assert_eq!(values.last(), Some(&(1.0 / 32.0)));
     }

@@ -18,10 +18,13 @@
 
 use super::CarryConfig;
 use super::futures_discount_prior;
+use super::parity::ForwardAnchor;
 use super::parity::ParityData;
 use super::solver::Program;
 use crate::chain::ContractSpec;
+use crate::chain::PreparedChain;
 use crate::error::Result;
+use crate::error::UnfoldError;
 use crate::sparse::ConstraintRows;
 use crate::sparse::CooBuilder;
 
@@ -36,11 +39,11 @@ pub(super) struct Estimates {
 pub(super) fn fit(
     data: &ParityData,
     times: &[f64],
-    tick: f64,
-    spec: ContractSpec,
+    chain: &PreparedChain,
     cfg: &CarryConfig,
 ) -> Result<Estimates> {
-    let pairs = scaled_pairs(data, tick);
+    let spec = chain.spec;
+    let pairs = scaled_pairs(data, chain.tick);
     let columns = Columns {
         expiries: times.len(),
         pairs: pairs.len(),
@@ -49,12 +52,65 @@ pub(super) fn fit(
     objective.parity_loss(&pairs);
     objective.curve_anchors(data, times, spec);
     objective.curvature(times, spec);
-    let constraints = constraints(columns, &pairs, data, times, spec, cfg);
-    let qp = Program::new(objective.p.into_csc(), constraints);
+    let p = objective.p.into_csc();
+    let base = || constraints(columns, &pairs, data, times, spec, cfg);
+    if !spec.is_futures() || chain.calendar.pairs.is_empty() {
+        let qp = Program::new(p, base());
+        let penalty = if spec.is_futures() { 100.0 } else { 0.25 };
+        let solution = fit_dividends(&qp, objective.q, columns, penalty)?;
+        return Ok(columns.estimates(&solution, data.price_scale));
+    }
 
-    let dividend_penalty = if spec.is_futures() { 100.0 } else { 0.25 };
-    let solution = fit_dividends(&qp, objective.q, columns, dividend_penalty)?;
-    Ok(columns.estimates(&solution, data.price_scale))
+    // F = A/D is nonlinear for upfront premiums. Linearize around one F₀
+    // per delivery and the current discounts D₀. The increments
+    // (A - F₀ D) / D₀ must agree. For daily margining D = 1 is fixed,
+    // so the first solve already enforces equality.
+    let mut discounts: Vec<_> = times
+        .iter()
+        .map(|&t| futures_discount_prior(spec, t))
+        .collect();
+    let groups = &chain.calendar.groups;
+    let mut forwards: Vec<_> = groups
+        .iter()
+        .map(|group| data.slices[group[0]].reference_forward / data.price_scale)
+        .collect();
+    for _ in 0..10 {
+        let mut rows = base();
+        for (group, &f) in groups.iter().zip(&forwards) {
+            let j = group[0];
+            for &k in &group[1..] {
+                let ratio = discounts[j] / discounts[k];
+                rows.push(
+                    [
+                        (columns.prepaid(j), 1.0),
+                        (columns.discount(j), -f),
+                        (columns.prepaid(k), -ratio),
+                        (columns.discount(k), ratio * f),
+                    ],
+                    0.0,
+                );
+            }
+        }
+        let qp = Program::new(p.clone(), rows).with_equalities(chain.calendar.pairs.len());
+        let solution = fit_dividends(&qp, objective.q.clone(), columns, 100.0)?;
+        for (j, d) in discounts.iter_mut().enumerate() {
+            *d = solution[columns.discount(j)];
+        }
+        let forward = |j: usize| solution[columns.prepaid(j)] / discounts[j];
+        let mut converged = true;
+        for (group, f) in groups.iter().zip(&mut forwards) {
+            *f = forward(group[0]);
+            converged &= group[1..]
+                .iter()
+                .all(|&j| (forward(j) - *f).abs() <= 1e-9 * *f);
+        }
+        if converged {
+            return Ok(columns.estimates(&solution, data.price_scale));
+        }
+    }
+    exn::bail!(UnfoldError::solver_failure(
+        "shared futures forwards did not converge"
+    ))
 }
 
 struct ScaledPair {
@@ -209,11 +265,12 @@ impl Objective {
             let a = cols.prepaid(j);
             let d = cols.discount(j);
             let (discount, weight) = if spec.is_futures() {
-                if let Some(anchor) = data.slices[j].published.filter(|a| a.weight > 0.0) {
+                if let Some(anchor) = data.slices[j].published.filter(ForwardAnchor::is_active) {
                     let forward = anchor.price / data.price_scale;
                     self.p.add_quad(&[(a, 1.0), (d, -forward)], anchor.weight);
-                } else {
-                    self.p.add_quad(&[(a, 1.0), (spot, -1.0)], 1e-3);
+                } else if data.slices[j].spot_fallback {
+                    let forward = data.slices[j].reference_forward / data.price_scale;
+                    self.p.add_quad(&[(a, 1.0), (d, -forward)], 5000.0);
                 }
                 (futures_discount_prior(spec, t), 5.0)
             } else {
@@ -321,7 +378,13 @@ fn constraints(
         let (lower, upper) = data.slices[j].discount_bounds;
         rows.push([(d, -1.0)], -lower);
         rows.push([(d, 1.0)], upper);
-        rows.push([(a, -1.0)], -0.1);
+        // A cheaper delivery must not inherit a floor from the global price scale.
+        let floor = if spec.is_futures() {
+            0.1 * data.slices[j].reference_forward / data.price_scale
+        } else {
+            0.1
+        };
+        rows.push([(a, -1.0)], -floor);
 
         // H starts at zero and cannot decrease or exceed the dividend cap.
         if j == 0 {

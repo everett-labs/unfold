@@ -63,11 +63,51 @@ impl Surface {
 }
 
 #[test]
+fn interleaved_calendar_audits_the_interior_and_ignores_unrelated_tails() -> crate::Result<()> {
+    let mut chain = load_fixture("syn_futures_style_margin");
+    chain.expiries[0].delivery = Some("A".into());
+    chain.expiries[1].delivery = Some("B".into());
+    chain.expiries[2] = chain.expiries[0].clone();
+    chain.expiries[2].maturity = 0.6;
+    chain.expiries[2].label = None;
+    let fit = unfold(&chain)?.surface;
+
+    // B has no time value at the endpoints. Comparing A to B at either
+    // tail would dwarf A's 1/32 interior crossing at x = 1.
+    let surface = Surface::new(
+        SplineSolution {
+            x_grid: vec![0.5, 1.5],
+            h: vec![1.0],
+            c_nodes: vec![0.625, 0.125, 0.5, 0.0, 0.65625, 0.15625],
+            f_nodes: vec![0.0, 0.0, 0.0, 0.0, 0.5, 0.5],
+            raw_min_density: 0.0,
+            tails: TailParameters {
+                alpha: 3.0,
+                lambda: 4.0,
+            },
+        },
+        fit.carry,
+        fit.prior,
+        fit.spec,
+        fit.quote_selection,
+        fit.default_min_tree_steps,
+    );
+    let check = crate::audit_surface(&surface, None, 1e-6, 0.0)?
+        .calendar
+        .unwrap();
+    assert_eq!(check.passed, Some(false));
+    assert_eq!(check.max_violation, Some(1.0 / 32.0));
+    assert_eq!((check.checked_pairs, check.skipped_pairs), (1, 2));
+    Ok(())
+}
+
+#[test]
 fn raw_minimum_only_uses_density_columns_of_the_current_solve() {
     let grid = SplineGrid {
         x: &[0.8, 1.2],
         h: &[0.4],
         n_expiries: 2,
+        calendar_pairs: &[(0, 1)],
     };
     let mut calls = [0.0; 4];
     let mut densities = [0.0; 4];

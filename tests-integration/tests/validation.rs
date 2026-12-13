@@ -1055,7 +1055,7 @@ fn audit_reports_the_tolerance_used_by_each_check() -> Result<()> {
     let dist = report.distribution;
     let calendar = report.calendar.expect("two expiries");
 
-    assert!(shape.passed && dist.passed && calendar.passed);
+    assert!(shape.passed && dist.passed && calendar.passed == Some(true));
     assert!(shape.all_finite);
     assert_eq!(shape.tolerance, tol);
     assert!(shape.min_slope >= -1.0 - tol && shape.max_slope <= tol);
@@ -1064,7 +1064,8 @@ fn audit_reports_the_tolerance_used_by_each_check() -> Result<()> {
     assert_eq!(dist.tolerance, 1e-4);
     assert!(dist.max_mass_error <= dist.tolerance && dist.max_mean_error <= dist.tolerance);
     assert_eq!(calendar.tolerance, tol);
-    assert!(calendar.max_violation <= tol);
+    assert!(calendar.max_violation.unwrap() <= tol);
+    assert_eq!(calendar.skipped_pairs, 0);
     Ok(())
 }
 
@@ -1086,7 +1087,14 @@ fn calendar_checks_follow_expiry_count_and_contract_spec() {
             .expect("multi-expiry fit")
             .audit
             .expect("audit");
-        assert!(report.calendar.expect("normalized calendar").passed);
+        let check = report.calendar.expect("normalized calendar");
+        if chain.spec.is_futures() {
+            assert_eq!((check.passed, check.max_violation), (None, None));
+            assert_eq!((check.checked_pairs, check.skipped_pairs), (0, 2));
+        } else {
+            assert_eq!(check.passed, Some(true));
+            assert_eq!((check.checked_pairs, check.skipped_pairs), (1, 0));
+        }
         assert!(report.american_calendar.is_none());
     }
 }

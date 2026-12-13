@@ -47,6 +47,10 @@ class Expiry:
     """Prices, implied volatility and the terminal distribution at one fitted maturity."""
 
     @property
+    def delivery(self) -> str | None:
+        """The futures delivery identifier, or None if omitted."""
+
+    @property
     def label(self) -> str | None:
         """The input label for this expiry, or None if no label was supplied."""
 

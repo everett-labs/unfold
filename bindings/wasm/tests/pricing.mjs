@@ -13,7 +13,7 @@ export function comparePricing(actual, native, { python = false } = {}) {
     const amount = (x, y, field) => check(x, y, name + "." + field, 1e-8);
     for (const [field, values] of Object.entries(expected)) {
       const col = curve[field];
-      if (values === null || ["sources", "labels", "maturities"].includes(field)) {
+      if (values === null || ["sources", "labels", "deliveries", "maturities"].includes(field)) {
         assert.deepEqual(col, values, name + "." + field);
       } else if (field === "spot") {
         amount(col, values, field);

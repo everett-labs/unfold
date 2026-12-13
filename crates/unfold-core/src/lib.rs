@@ -59,6 +59,12 @@
 //! For futures and inverse contracts, you can supply a published forward per
 //! expiry via [`ExpiryQuotes::public_forward`].
 //!
+//! Futures expiries are independent unless they share an [`ExpiryQuotes::delivery`].
+//! Each delivery needs a call/put pair or published forward (or a chain spot reference)
+//! and at least one usable quoted IV. Its expiries share a forward and smile prior.
+//! Calendar constraints and [checks](CalendarAudit) compare consecutive expiries within
+//! each delivery. Spot and inverse chains compare all consecutive maturities.
+//!
 //! # From quotes to a distribution
 //!
 //! 1. Infer forwards `F` and, where identifiable, discounts `D` from call and put spreads. Linear

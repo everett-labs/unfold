@@ -44,7 +44,7 @@ pub struct PriorConfig {
     /// Width of the rounded vertex in standardized units (default `0.85`).
     /// Zero gives the symmetric wing term a sharp corner.
     pub kappa: f64,
-    /// Penalty on differences in shape coefficients between adjacent expiries (default `12`).
+    /// Penalty on shape differences between comparable consecutive expiries (default `12`).
     /// Zero disables pooling of these coefficients.
     pub tenor_pool: f64,
     /// Penalty pulling the slope coefficient toward zero and the symmetric wing coefficient
@@ -154,16 +154,39 @@ pub(crate) fn fit_wing_prior(
     cfg: &PriorConfig,
 ) -> Result<WingPrior> {
     let times = &quotes.carry.times;
-    let observations = observations_by_expiry(quotes)?;
-    let reference_total_variances = reference::variances(times, &observations);
-    let z_shift = reference::vertices(times, &observations, &reference_total_variances);
-    let coeffs = regression::fit(
-        times,
-        &observations,
-        &reference_total_variances,
-        &z_shift,
-        cfg,
-    );
+    let mut observations: Vec<Vec<_>> = quotes
+        .chain
+        .expiry_rows()
+        .map(|rows| rows.filter_map(|i| observation(quotes, i)).collect())
+        .collect();
+    let mut reference_total_variances = vec![0.0; times.len()];
+    let mut z_shift = vec![0.0; times.len()];
+    let mut coeffs = vec![[0.0; 4]; times.len()];
+    for group in &quotes.chain.calendar.groups {
+        let maturities: Vec<_> = group.iter().map(|&j| times[j]).collect();
+        let slices: Vec<_> = group
+            .iter()
+            .map(|&j| std::mem::take(&mut observations[j]))
+            .collect();
+        if slices.iter().all(Vec::is_empty) {
+            let message = "no valid quoted implied volatilities available to construct prior";
+            if quotes.chain.spec.is_futures() {
+                bail!(UnfoldError::insufficient_quotes(format!(
+                    "{}: {message}",
+                    quotes.chain.group_name(group[0])
+                )));
+            }
+            bail!(UnfoldError::insufficient_quotes(message));
+        }
+        let variances = reference::variances(&maturities, &slices);
+        let vertices = reference::vertices(&maturities, &slices, &variances);
+        let fitted = regression::fit(&maturities, &slices, &variances, &vertices, cfg);
+        for (i, &j) in group.iter().enumerate() {
+            reference_total_variances[j] = variances[i];
+            z_shift[j] = vertices[i];
+            coeffs[j] = fitted[i];
+        }
+    }
     Ok(WingPrior {
         times: times.clone(),
         reference_total_variances,
@@ -182,20 +205,6 @@ struct Observation {
     s_ask: f64,
     relative_spread: f64,
     weight: f64,
-}
-
-fn observations_by_expiry(quotes: &CalibrationQuotes<'_>) -> Result<Vec<Vec<Observation>>> {
-    let observations: Vec<Vec<_>> = quotes
-        .chain
-        .expiry_rows()
-        .map(|rows| rows.filter_map(|i| observation(quotes, i)).collect())
-        .collect();
-    if observations.iter().all(Vec::is_empty) {
-        bail!(UnfoldError::insufficient_quotes(
-            "no valid quoted implied volatilities available to construct prior",
-        ));
-    }
-    Ok(observations)
 }
 
 fn observation(quotes: &CalibrationQuotes<'_>, i: usize) -> Option<Observation> {

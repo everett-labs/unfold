@@ -50,6 +50,37 @@ test("borrowed views share a lifetime, copied results survive free and memory gr
   assert.ok(Math.abs(sample.call[2] - native.values.call) < 1e-7);
 });
 
+test("futures calendars compare only expiries on the same delivery", async () => {
+  await init();
+  const spec = { ...input.spec, underlying: "futures", premium_style: "futures_style" };
+  const expiry = maturity => ({ ...input.expiries[0], maturity, public_forward: 100 });
+  const chain = { ...input, spec, expiries: [expiry(0.5), expiry(0.75), expiry(0.25)] };
+  const independent = unfold(chain);
+  assert.deepEqual(independent.surface.carry().deliveries, [null, null, null]);
+  assert.equal(independent.audit.passed, true);
+  const check = independent.audit.calendar;
+  assert.equal(check.passed, null);
+  assert.equal(check.max_violation, null);
+  assert.deepEqual([check.checked_pairs, check.skipped_pairs], [0, 2]);
+  independent.free();
+
+  chain.expiries.forEach((e, i) => { e.delivery = i === 0 ? "B" : "A"; });
+  const fit = unfold(chain);
+  const views = fit.surface.expiries();
+  assert.deepEqual(views.map(e => e.delivery()), ["A", "B", "A"]);
+  assert.deepEqual(fit.surface.carry().deliveries, ["A", "B", "A"]);
+  assert.equal(views[0].forward(), views[2].forward());
+  const calendar = fit.audit.calendar;
+  assert.equal(calendar.passed, true);
+  assert.deepEqual([calendar.checked_pairs, calendar.skipped_pairs], [1, 2]);
+  fit.free();
+  assert.throws(() => views[0].delivery(), ReferenceError);
+  for (const delivery of [" ", 42]) {
+    chain.expiries[0].delivery = delivery;
+    assert.throws(() => unfold(chain), /delivery/);
+  }
+});
+
 test("typed helpers, one-sided quotes, labels, missing fields and unknown variants", async () => {
   await init();
   const c = structuredClone(input);

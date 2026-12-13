@@ -94,9 +94,14 @@ impl SampledPrior {
         Self { slices, dk }
     }
 
-    /// Match the longest-maturity prior's endpoint slopes to p(x) ∝ x^α and c(x) ∝ exp(-λx).
+    /// Match the widest prior's endpoint slopes to p(x) ∝ x^α and c(x) ∝ exp(-λx).
     pub(super) fn tails(&self, grid: SplineGrid<'_>, cfg: &SplineConfig) -> TailParameters {
-        let nodes = &self.slices[grid.n_expiries - 1].nodes;
+        let nodes = &self
+            .slices
+            .iter()
+            .max_by(|a, b| a.variance.total_cmp(&b.variance))
+            .expect("at least one expiry")
+            .nodes;
         let x0 = grid.x[0];
         let last = nodes.len() - 1;
         let alpha = cfg.left_tail_alpha.unwrap_or_else(|| {
@@ -266,14 +271,15 @@ impl<'a> Objective<'a> {
         }
         let grid = self.grid;
         let grid_weight = 1.0 / grid.x.len() as f64;
-        for (j, pair) in prior.slices.windows(2).enumerate() {
-            let dlog_t = (pair[1].maturity / pair[0].maturity).ln().abs().max(0.15);
+        for &(j, k) in grid.calendar_pairs {
+            let (left, right) = (&prior.slices[j], &prior.slices[k]);
+            let dlog_t = (right.maturity / left.maturity).ln().abs().max(0.15);
             let scale = (weight * grid_weight / dlog_t).sqrt();
-            for (i, (near, far)) in pair[0].nodes.iter().zip(&pair[1].nodes).enumerate() {
+            for (i, (near, far)) in left.nodes.iter().zip(&right.nodes).enumerate() {
                 let a = -scale / near.vega;
                 let b = scale / far.vega;
                 self.residual(
-                    &[(grid.call(j, i), a), (grid.call(j + 1, i), b)],
+                    &[(grid.call(j, i), a), (grid.call(k, i), b)],
                     a * near.call + b * far.call,
                 );
             }

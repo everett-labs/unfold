@@ -33,6 +33,18 @@ export interface Diagnostics {
     "early_exercise_ms" | "audit_ms" | "quote_fit_ms", number>;
 }
 
+/** Normalized calls at fixed K/F, compared within each delivery. */
+export interface CalendarAudit {
+  /** Both the verdict and maximum are null when no pairs can be compared. */
+  passed: boolean | null;
+  tolerance: number;
+  max_violation: number | null;
+  /** Consecutive comparable pairs, which can span other deliveries. */
+  checked_pairs: number;
+  /** Adjacent maturity transitions between independent deliveries. */
+  skipped_pairs: number;
+}
+
 /** Independent checks of the fitted surface against numerical tolerances. */
 export interface AuditReport {
   /** True when every check that ran passed. */
@@ -50,8 +62,8 @@ export interface AuditReport {
     passed: boolean; tolerance: number; min_density: number;
     max_mass_error: number; max_mean_error: number;
   };
-  /** Checks normalized calls at fixed `K / F` across adjacent expiries. Null for one expiry. */
-  calendar: { passed: boolean; tolerance: number; max_violation: number; checked_pairs: number } | null;
+  /** Null for a single expiry. */
+  calendar: CalendarAudit | null;
   /**
    * Compares American spot premiums at shared strikes across adjacent expiries.
    * The report requires multiple expiries. Its verdict is `null` if no strikes overlap.
