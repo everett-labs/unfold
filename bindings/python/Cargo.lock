@@ -488,7 +488,7 @@ dependencies = [
 
 [[package]]
 name = "unfold-core"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "clarabel",
  "exn",
@@ -498,7 +498,7 @@ dependencies = [
 
 [[package]]
 name = "unfold-python"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "pyo3",
  "pythonize",
