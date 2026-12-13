@@ -54,6 +54,11 @@ impl<'a> CalibrationQuotes<'a> {
 #[derive(Default)]
 pub(crate) struct Outliers {
     pub rows: HashSet<usize>,
+    /// In the same order as the delivery calendar's groups.
+    pub groups: Vec<ConflictStats>,
+}
+
+pub(crate) struct ConflictStats {
     pub max_violation_ticks: f64,
     pub fraction: f64,
 }
@@ -72,60 +77,86 @@ struct CallSpread {
 impl Outliers {
     fn detect(chain: &PreparedChain<'_>, carry: &CarryCurve) -> Self {
         let mut checks = Self::default();
-        let mut count = 0;
-        for (j, rows) in chain.expiry_rows().enumerate() {
-            let mut calls = Vec::new();
-            let mut puts = Vec::new();
-            let mut spreads = Vec::new();
-            let scale = carry.premium_scale(j);
-            for i in rows {
-                let row = &chain.rows[i];
-                let Some(Spread { bid, ask }) = row.spread() else {
-                    continue;
-                };
-                let x = row.strike / carry.f[j];
-                if !row.kind.is_otm(x) {
-                    continue;
-                }
-                match row.kind {
-                    OptionKind::Call => calls.push(i),
-                    OptionKind::Put => puts.push(i),
-                }
-                spreads.push(CallSpread {
-                    row: i,
-                    x,
-                    bid: row.kind.normalized_call(bid, scale, x),
-                    ask: row.kind.normalized_call(ask, scale, x),
-                    tick: row.tick / scale,
-                });
+        let ranges: Vec<_> = chain.expiry_rows().collect();
+        for group in &chain.calendar.groups {
+            let before = checks.rows.len();
+            let mut count = 0;
+            let mut max_violation_ticks = 0.0_f64;
+            for &j in group {
+                let (n, ticks) = checks.check_expiry(chain, carry, j, ranges[j].clone());
+                count += n;
+                max_violation_ticks = max_violation_ticks.max(ticks);
             }
-            count += spreads.len();
-            calls.sort_by(|&a, &b| chain.rows[a].strike.total_cmp(&chain.rows[b].strike));
-            puts.sort_by(|&a, &b| chain.rows[b].strike.total_cmp(&chain.rows[a].strike));
-            checks.monotonicity(&chain.rows, &calls);
-            checks.monotonicity(&chain.rows, &puts);
-            spreads.sort_by(|a, b| a.x.total_cmp(&b.x));
-            checks.convexity(&spreads);
+            checks.groups.push(ConflictStats {
+                max_violation_ticks,
+                fraction: (checks.rows.len() - before) as f64 / count.max(1) as f64,
+            });
         }
-        checks.fraction = checks.rows.len() as f64 / count.max(1) as f64;
         checks
     }
 
+    fn check_expiry(
+        &mut self,
+        chain: &PreparedChain<'_>,
+        carry: &CarryCurve,
+        j: usize,
+        rows: std::ops::Range<usize>,
+    ) -> (usize, f64) {
+        let mut calls = Vec::new();
+        let mut puts = Vec::new();
+        let mut spreads = Vec::new();
+        let scale = carry.premium_scale(j);
+        for i in rows {
+            let row = &chain.rows[i];
+            let Some(Spread { bid, ask }) = row.spread() else {
+                continue;
+            };
+            let x = row.strike / carry.f[j];
+            if !row.kind.is_otm(x) {
+                continue;
+            }
+            match row.kind {
+                OptionKind::Call => calls.push(i),
+                OptionKind::Put => puts.push(i),
+            }
+            spreads.push(CallSpread {
+                row: i,
+                x,
+                bid: row.kind.normalized_call(bid, scale, x),
+                ask: row.kind.normalized_call(ask, scale, x),
+                tick: row.tick / scale,
+            });
+        }
+        calls.sort_by(|&a, &b| chain.rows[a].strike.total_cmp(&chain.rows[b].strike));
+        puts.sort_by(|&a, &b| chain.rows[b].strike.total_cmp(&chain.rows[a].strike));
+        spreads.sort_by(|a, b| a.x.total_cmp(&b.x));
+        let ticks = self
+            .monotonicity(&chain.rows, &calls)
+            .max(self.monotonicity(&chain.rows, &puts))
+            .max(self.convexity(&spreads));
+        (spreads.len(), ticks)
+    }
+
     // Moving away from the forward, a bid cannot exceed any earlier ask.
-    fn monotonicity(&mut self, rows: &[Row], outward: &[usize]) {
+    fn monotonicity(&mut self, rows: &[Row], outward: &[usize]) -> f64 {
+        let mut max_ticks = 0.0_f64;
         let mut lowest_ask = f64::INFINITY;
         for &i in outward {
-            let Spread { bid, ask } = rows[i].spread().expect("two-sided OTM quote");
+            let Some(Spread { bid, ask }) = rows[i].spread() else {
+                continue;
+            };
             let excess_ticks = (bid - lowest_ask) / rows[i].tick.max(1e-12);
-            self.max_violation_ticks = self.max_violation_ticks.max(excess_ticks);
+            max_ticks = max_ticks.max(excess_ticks);
             if excess_ticks > 1.0 {
                 self.rows.insert(i);
             }
             lowest_ask = lowest_ask.min(ask);
         }
+        max_ticks
     }
 
-    fn convexity(&mut self, spreads: &[CallSpread]) {
+    fn convexity(&mut self, spreads: &[CallSpread]) -> f64 {
+        let mut max_ticks = 0.0_f64;
         // A convex call lies below the chord through its neighbours' asks.
         let mut high_bids = HashSet::new();
         for triple in spreads.windows(3) {
@@ -138,9 +169,9 @@ impl Outliers {
             let chord = (1.0 - t) * left.ask + t * right.ask;
             let excess_ticks = (mid.bid - chord) / mid.tick.max(1e-12);
             // A chord across the put/call seam can flag a quote but does not
-            // increase the global smoothness penalty.
+            // increase the delivery's smoothness penalty.
             if OptionKind::Put.is_otm(right.x) || OptionKind::Call.is_otm(left.x) {
-                self.max_violation_ticks = self.max_violation_ticks.max(excess_ticks);
+                max_ticks = max_ticks.max(excess_ticks);
             }
             if excess_ticks > 1.0 {
                 self.rows.insert(mid.row);
@@ -175,6 +206,7 @@ impl Outliers {
                 self.rows.insert(mid.row);
             }
         }
+        max_ticks
     }
 }
 
@@ -196,25 +228,25 @@ mod tests {
     #[test]
     fn a_chord_across_the_forward_flags_only_the_quote() {
         let mut checks = Outliers::default();
-        checks.convexity(&[
+        let max_ticks = checks.convexity(&[
             spread(5, 0.9, 0.100, 0.110),
             spread(1, 1.0, 0.080, 0.090),
             spread(4, 1.1, 0.009, 0.010),
         ]);
         assert_eq!(checks.rows, [1].into());
-        assert_eq!(checks.max_violation_ticks, 0.0);
+        assert_eq!(max_ticks, 0.0);
     }
 
     #[test]
     fn a_bad_bid_must_not_invalidate_an_adjacent_ask() {
         let mut checks = Outliers::default();
-        checks.convexity(&[
+        let max_ticks = checks.convexity(&[
             spread(0, 1.0, 0.100, 0.101),
             spread(1, 1.1, 0.090, 0.091),
             spread(2, 1.2, 0.030, 0.031),
             spread(3, 1.3, 0.015, 0.016),
         ]);
         assert_eq!(checks.rows, [1].into());
-        assert!(checks.max_violation_ticks > 20.0);
+        assert!(max_ticks > 20.0);
     }
 }

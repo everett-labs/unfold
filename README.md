@@ -89,6 +89,8 @@ The [Python](bindings/python/examples/carry.py) and [TypeScript](bindings/wasm/e
 | American futures options with daily margining | `ContractSpec::linear_futures(ExerciseStyle::American, PremiumStyle::FuturesStyle)` |
 | European inverse crypto options | `ContractSpec::inverse_spot()` |
 
+For futures, set `ExpiryQuotes::delivery` to the same nonblank identifier on option expiries written on one futures contract. They share a forward, a smile prior and calendar comparisons. Each omitted identifier denotes an independent delivery. All deliveries share the currency discount curve.
+
 ## How it works
 
 1. **Infer carry.** Unfold uses put–call parity to estimate forwards and, where possible, discount factors from paired call and put spreads. For linear spot options, it also infers discrete cash dividends between expiries.

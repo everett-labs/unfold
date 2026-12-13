@@ -64,6 +64,8 @@ pub(super) fn estimate(
         .map(|(&forward, &t)| -(forward / s0).max(1e-12).ln() / t.max(1e-8))
         .collect();
     Ok(CarryCurve {
+        deliveries: vec![None; n],
+        calendar: chain.calendar.clone(),
         expiries,
         times,
         d: vec![1.0; n],

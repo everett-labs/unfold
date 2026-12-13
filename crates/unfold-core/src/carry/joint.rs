@@ -16,13 +16,17 @@
 //! present values are divided by one common price scale. Discounts are unitless.
 //! A = D F is the prepaid forward and H is cumulative dividend PV.
 
+use clarabel::algebra::CscMatrix;
+
 use super::CarryConfig;
 use super::futures_discount_prior;
 use super::parity::ParityData;
+use super::solver::Constraints;
 use super::solver::Program;
 use crate::chain::ContractSpec;
+use crate::chain::PreparedChain;
 use crate::error::Result;
-use crate::sparse::ConstraintRows;
+use crate::error::UnfoldError;
 use crate::sparse::CooBuilder;
 
 /// Fitted quantities in contract units, before deriving forwards and yields.
@@ -36,25 +40,116 @@ pub(super) struct Estimates {
 pub(super) fn fit(
     data: &ParityData,
     times: &[f64],
-    tick: f64,
-    spec: ContractSpec,
+    chain: &PreparedChain,
     cfg: &CarryConfig,
 ) -> Result<Estimates> {
-    let pairs = scaled_pairs(data, tick);
-    let columns = Columns {
-        expiries: times.len(),
-        pairs: pairs.len(),
+    let spec = chain.spec;
+    let pairs = scaled_pairs(data, chain.tick);
+    let objective = Objective::build(&pairs, data, times, spec);
+    let columns = objective.columns;
+    let base = || constraints(columns, &pairs, data, times, spec, cfg);
+    let solution = if spec.is_futures() && !chain.calendar.pairs.is_empty() {
+        solve_shared_forwards(objective, base, data, times, chain)?
+    } else {
+        let qp = Program::new(objective.p.into_csc(), base());
+        let penalty = if spec.is_futures() { 100.0 } else { 0.25 };
+        fit_dividends(&qp, objective.q, columns, penalty)?
     };
-    let mut objective = Objective::new(columns);
-    objective.parity_loss(&pairs);
-    objective.curve_anchors(data, times, spec);
-    objective.curvature(times, spec);
-    let constraints = constraints(columns, &pairs, data, times, spec, cfg);
-    let qp = Program::new(objective.p.into_csc(), constraints);
-
-    let dividend_penalty = if spec.is_futures() { 100.0 } else { 0.25 };
-    let solution = fit_dividends(&qp, objective.q, columns, dividend_penalty)?;
     Ok(columns.estimates(&solution, data.price_scale))
+}
+
+fn solve_shared_forwards(
+    objective: Objective,
+    base: impl Fn() -> Constraints,
+    data: &ParityData,
+    times: &[f64],
+    chain: &PreparedChain<'_>,
+) -> Result<Vec<f64>> {
+    let cols = objective.columns;
+    let p = objective.p.into_csc();
+    let mut state = SharedForwardState::new(data, times, chain);
+    for _ in 0..10 {
+        let solution = state.solve_step(cols, &p, &objective.q, base())?;
+        // Daily margining fixes D = 1, making the first solve exact.
+        if chain.spec.is_futures_style_margin() || state.update(cols, &solution) {
+            return Ok(solution);
+        }
+    }
+    exn::bail!(UnfoldError::solver_failure(
+        "shared futures forwards did not converge"
+    ))
+}
+
+struct SharedForwardState<'a> {
+    groups: &'a [Vec<usize>],
+    forwards: Vec<f64>,
+    discounts: Vec<f64>,
+}
+
+impl<'a> SharedForwardState<'a> {
+    fn new(data: &ParityData, times: &[f64], chain: &'a PreparedChain<'_>) -> Self {
+        let groups = &chain.calendar.groups;
+        Self {
+            groups,
+            forwards: groups
+                .iter()
+                .map(|group| data.slices[group[0]].reference.price() / data.price_scale)
+                .collect(),
+            discounts: times
+                .iter()
+                .map(|&t| futures_discount_prior(chain.spec, t))
+                .collect(),
+        }
+    }
+
+    /// Equate linearized increments (A - F₀ D) / D₀ within each delivery.
+    fn solve_step(
+        &self,
+        cols: Columns,
+        p: &CscMatrix<f64>,
+        q: &[f64],
+        mut rows: Constraints,
+    ) -> Result<Vec<f64>> {
+        for (group, &f) in self.groups.iter().zip(&self.forwards) {
+            let j = group[0];
+            for &k in &group[1..] {
+                let ratio = self.discounts[j] / self.discounts[k];
+                rows.push_equality(
+                    [
+                        (cols.prepaid(j), 1.0),
+                        (cols.discount(j), -f),
+                        (cols.prepaid(k), -ratio),
+                        (cols.discount(k), ratio * f),
+                    ],
+                    0.0,
+                );
+            }
+        }
+        fit_dividends(&Program::new(p.clone(), rows), q.to_vec(), cols, 100.0)
+    }
+
+    /// Equal forwards alone do not imply a stationary linearization.
+    fn update(&mut self, cols: Columns, solution: &[f64]) -> bool {
+        let forward = |j: usize| solution[cols.prepaid(j)] / solution[cols.discount(j)];
+        let mut converged = true;
+        for (group, f) in self.groups.iter().zip(&mut self.forwards) {
+            if group.len() == 1 {
+                continue;
+            }
+            let new_f = forward(group[0]);
+            converged &= (new_f - *f).abs() <= 1e-7 * new_f;
+            *f = new_f;
+            for &j in group {
+                let new_d = solution[cols.discount(j)];
+                converged &= (forward(j) - new_f).abs() <= 1e-9 * new_f;
+                // Clarabel's 1e-10 gap tolerance with quadratic weight 5000
+                // leaves about 1e-8 of discount jitter.
+                converged &= (new_d - self.discounts[j]).abs() <= 1e-6;
+                self.discounts[j] = new_d;
+            }
+        }
+        converged
+    }
 }
 
 struct ScaledPair {
@@ -73,7 +168,7 @@ fn scaled_pairs(data: &ParityData, tick: f64) -> Vec<ScaledPair> {
         // Cap the aggregate weight of a densely quoted expiry at 12 pairs.
         let expiry_weight = (12.0 / slice.pairs.len().max(1) as f64).min(1.0);
         for pair in &slice.pairs {
-            let distance = (pair.strike.max(1e-8) / slice.reference_forward).ln().abs();
+            let distance = (pair.strike.max(1e-8) / slice.reference.price()).ln().abs();
             let spread = pair.upper - pair.lower;
             pairs.push(ScaledPair {
                 expiry: j,
@@ -164,13 +259,21 @@ struct Objective {
 }
 
 impl Objective {
-    fn new(columns: Columns) -> Self {
+    fn build(pairs: &[ScaledPair], data: &ParityData, times: &[f64], spec: ContractSpec) -> Self {
+        let columns = Columns {
+            expiries: times.len(),
+            pairs: pairs.len(),
+        };
         let n = columns.count();
-        Self {
+        let mut objective = Self {
             columns,
             p: CooBuilder::with_capacity(n, n, 8 * columns.pairs + 40 * columns.expiries),
             q: vec![0.0; n],
-        }
+        };
+        objective.parity_loss(pairs);
+        objective.curve_anchors(data, times, spec);
+        objective.curvature(times, spec);
+        objective
     }
 
     /// L1 and L2 loss outside each spread and a weak pull to its midpoint.
@@ -209,11 +312,11 @@ impl Objective {
             let a = cols.prepaid(j);
             let d = cols.discount(j);
             let (discount, weight) = if spec.is_futures() {
-                if let Some(anchor) = data.slices[j].published.filter(|a| a.weight > 0.0) {
+                if let Some(anchor) = data.slices[j].forward_anchor() {
+                    // Penalize (A - D F) / F independently of the common solver scale.
                     let forward = anchor.price / data.price_scale;
-                    self.p.add_quad(&[(a, 1.0), (d, -forward)], anchor.weight);
-                } else {
-                    self.p.add_quad(&[(a, 1.0), (spot, -1.0)], 1e-3);
+                    let weight = anchor.weight * (data.price_scale / anchor.price).powi(2);
+                    self.p.add_quad(&[(a, 1.0), (d, -forward)], weight);
                 }
                 (futures_discount_prior(spec, t), 5.0)
             } else {
@@ -297,20 +400,20 @@ fn constraints(
     times: &[f64],
     spec: ContractSpec,
     cfg: &CarryConfig,
-) -> ConstraintRows {
+) -> Constraints {
     let n = times.len();
     let m = pairs.len();
-    let mut rows = ConstraintRows::with_capacity(cols.count(), 4 * m + 7 * n + 2, 8 * m + 16 * n);
+    let mut rows = Constraints::with_capacity(cols.count(), 4 * m + 7 * n + 2, 8 * m + 16 * n);
     for (i, pair) in pairs.iter().enumerate() {
         let a = cols.prepaid(pair.expiry);
         let d = cols.discount(pair.expiry);
         let above = cols.above(i);
         let below = cols.below(i);
         // lower - below ≤ A - K D ≤ upper + above
-        rows.push([(a, 1.0), (d, -pair.strike), (above, -1.0)], pair.upper);
-        rows.push([(a, -1.0), (d, pair.strike), (below, -1.0)], -pair.lower);
-        rows.push([(above, -1.0)], 0.0);
-        rows.push([(below, -1.0)], 0.0);
+        rows.push_inequality([(a, 1.0), (d, -pair.strike), (above, -1.0)], pair.upper);
+        rows.push_inequality([(a, -1.0), (d, pair.strike), (below, -1.0)], -pair.lower);
+        rows.push_inequality([(above, -1.0)], 0.0);
+        rows.push_inequality([(below, -1.0)], 0.0);
     }
 
     let spot = cols.spot();
@@ -319,28 +422,34 @@ fn constraints(
         let d = cols.discount(j);
         let h = cols.dividends(j);
         let (lower, upper) = data.slices[j].discount_bounds;
-        rows.push([(d, -1.0)], -lower);
-        rows.push([(d, 1.0)], upper);
-        rows.push([(a, -1.0)], -0.1);
+        rows.push_inequality([(d, -1.0)], -lower);
+        rows.push_inequality([(d, 1.0)], upper);
+        // A cheaper delivery must not inherit a floor from the global price scale.
+        let floor = if spec.is_futures() {
+            0.1 * data.slices[j].reference.price() / data.price_scale
+        } else {
+            0.1
+        };
+        rows.push_inequality([(a, -1.0)], -floor);
 
         // H starts at zero and cannot decrease or exceed the dividend cap.
         if j == 0 {
-            rows.push([(h, -1.0)], 0.0);
+            rows.push_inequality([(h, -1.0)], 0.0);
         } else {
-            rows.push([(cols.dividends(j - 1), 1.0), (h, -1.0)], 0.0);
+            rows.push_inequality([(cols.dividends(j - 1), 1.0), (h, -1.0)], 0.0);
         }
         let cap = (0.05 + 0.20 * t).min(0.25);
-        rows.push([(h, 1.0), (spot, -cap)], 0.0);
+        rows.push_inequality([(h, 1.0), (spot, -cap)], 0.0);
         if !cfg.allow_negative_rates {
             if j > 0 {
-                rows.push([(d, 1.0), (cols.discount(j - 1), -1.0)], 0.0);
+                rows.push_inequality([(d, 1.0), (cols.discount(j - 1), -1.0)], 0.0);
             }
             if !spec.is_futures() {
-                rows.push([(a, 1.0), (spot, -(0.02 * t).exp())], 0.0);
+                rows.push_inequality([(a, 1.0), (spot, -(0.02 * t).exp())], 0.0);
             }
         }
     }
-    rows.push([(spot, -1.0)], -0.1);
+    rows.push_inequality([(spot, -1.0)], -0.1);
     rows
 }
 
@@ -363,4 +472,51 @@ fn fit_dividends(qp: &Program, mut q: Vec<f64>, cols: Columns, penalty: f64) -> 
     }
     q[last] = weight(steps[cols.expiries - 1]);
     qp.solve("carry QP", &q)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::ExerciseStyle::European;
+    use crate::ExpiryQuotes;
+    use crate::OptionChain;
+    use crate::PremiumStyle::Upfront;
+    use crate::Quote;
+    use crate::carry::parity;
+
+    #[test]
+    fn shared_upfront_forward_is_stationary() -> crate::Result<()> {
+        let expiry = |t, call| {
+            let quotes = vec![Quote::call(100.0, call, call), Quote::put(100.0, 1.0, 1.0)];
+            let mut e = ExpiryQuotes::new(t, quotes);
+            e.delivery = Some("A".into());
+            e
+        };
+        let spec = ContractSpec::linear_futures(European, Upfront);
+        let input = OptionChain::new(spec, 0.01, vec![expiry(0.02, 1.0), expiry(0.04, 1.2)]);
+        let chain = input.prepare()?;
+        let cfg = CarryConfig::default();
+        let data = parity::collect(&chain, None, &cfg)?;
+        let times = &[0.02, 0.04];
+        let fitted = fit(&data, times, &chain, &cfg)?;
+
+        // Solve once more with the equality linearized at the fitted F and D.
+        let pairs = scaled_pairs(&data, chain.tick);
+        let objective = Objective::build(&pairs, &data, times, spec);
+        let cols = objective.columns;
+        let rows = constraints(cols, &pairs, &data, times, spec, &cfg);
+        let state = SharedForwardState {
+            groups: &chain.calendar.groups,
+            forwards: vec![fitted.prepaid[0] / fitted.discounts[0] / data.price_scale],
+            discounts: fitted.discounts,
+        };
+        let next = state.solve_step(cols, &objective.p.into_csc(), &objective.q, rows)?;
+        for (j, &discount) in state.discounts.iter().enumerate() {
+            let new_d = next[cols.discount(j)];
+            let new_f = next[cols.prepaid(j)] * data.price_scale / new_d;
+            assert!((new_f - fitted.prepaid[j] / discount).abs() <= 1e-8);
+            assert!((new_d - discount).abs() <= 1e-8);
+        }
+        Ok(())
+    }
 }

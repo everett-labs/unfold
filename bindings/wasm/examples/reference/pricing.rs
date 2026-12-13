@@ -51,7 +51,7 @@ pub(super) fn carry(c: &CarryCurve) -> Value {
         })).collect::<Vec<_>>()
         });
     json!({
-        "labels": c.labels(), "maturities": c.maturities(), "spot": c.spot(),
+        "labels": c.labels(), "deliveries": c.deliveries(), "maturities": c.maturities(), "spot": c.spot(),
         "forwards": c.forwards(), "discount_factors": c.discount_factors(),
         "prepaid_forwards": c.prepaid_forwards(), "zero_rates": c.zero_rates(),
         "implied_yields": c.implied_yields(), "dividends": dividends,

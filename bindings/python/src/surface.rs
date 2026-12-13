@@ -130,6 +130,12 @@ impl Expiry {
 
 #[pymethods]
 impl Expiry {
+    /// The futures delivery identifier, or None if omitted.
+    #[getter]
+    fn delivery(&self) -> Option<&str> {
+        self.view().delivery()
+    }
+
     /// The input label for this expiry, or None if no label was supplied.
     #[getter]
     fn label(&self) -> Option<&str> {

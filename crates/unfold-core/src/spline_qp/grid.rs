@@ -201,20 +201,20 @@ impl Cubic {
     }
 }
 
-/// Compare adjacent expiries at the interior extrema of c_far(x) - c_near(x).
+/// Compare calendar pairs at the interior extrema of c_far(x) - c_near(x).
 /// The solver and the audit both check the knots separately.
 pub(crate) fn find_subinterval_calendar_violations(
     x_grid: &[f64],
     calls: &[f64],
     densities: &[f64],
-    n_expiries: usize,
+    pairs: &[(usize, usize)],
     tolerance: f64,
-) -> Vec<(usize, f64)> {
+) -> Vec<(usize, usize, f64)> {
     let m = x_grid.len();
     let mut cuts = Vec::new();
-    for j in 0..n_expiries.saturating_sub(1) {
+    for &(j, k) in pairs {
         let near = j * m;
-        let far = near + m;
+        let far = k * m;
         for (i, knots) in x_grid.windows(2).enumerate() {
             let difference = Cubic {
                 c0: calls[far + i] - calls[near + i],
@@ -225,7 +225,7 @@ pub(crate) fn find_subinterval_calendar_violations(
             };
             for t in difference.stationary_points().into_iter().flatten() {
                 if t > 1e-6 && t < 1.0 - 1e-6 && difference.value(t) < -tolerance {
-                    cuts.push((j, knots[0] + t * difference.h));
+                    cuts.push((j, k, knots[0] + t * difference.h));
                 }
             }
         }

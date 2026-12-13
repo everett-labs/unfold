@@ -127,6 +127,21 @@ impl ConstraintRows {
         self.matrix.clone().into_csc()
     }
 
+    /// Stack another block of constraints below these rows before converting to CSC.
+    pub fn append(&mut self, other: Self) {
+        debug_assert_eq!(self.matrix.ncols, other.matrix.ncols);
+        let offset = self.matrix.nrows;
+        self.matrix.nrows += other.matrix.nrows;
+        self.matrix.triplets.extend(
+            other
+                .matrix
+                .triplets
+                .into_iter()
+                .map(|(row, col, value)| (offset + row, col, value)),
+        );
+        self.rhs.extend(other.rhs);
+    }
+
     pub fn into_parts(self) -> (CscMatrix<f64>, Vec<f64>) {
         (self.matrix.into_csc(), self.rhs)
     }

@@ -66,6 +66,23 @@ class FixtureTests(unittest.TestCase):
                         [data["put"][0], data["call"][0]],
                     )
 
+    def test_futures_deliveries(self):
+        chain = read("syn_futures_style_margin.json")["input"]
+        check = unfold(chain).audit.calendar
+        self.assertEqual((check.passed, check.max_violation), (None, None))
+        a, b, _ = chain["expiries"]
+        a["delivery"], b["delivery"] = "A", "B"
+        chain["expiries"] = [dict(a, maturity=0.6, label="late"), a, b]
+        fit = unfold(chain)
+        self.assertEqual(fit.surface.carry.deliveries, ("A", "B", "A"))
+        self.assertEqual([e.delivery for e in fit.surface.expiries], ["A", "B", "A"])
+        check = fit.audit.calendar
+        self.assertEqual((check.checked_pairs, check.skipped_pairs), (1, 2))
+        for value, error in [(" ", InvalidInputError), (42, TypeError)]:
+            a["delivery"] = value
+            with self.assertRaisesRegex(error, "delivery"):
+                unfold(chain)
+
     def test_unordered_error_indices_refer_to_input(self):
         chain = read("syn_american_discrete_div.json")["input"]
         chain["expiries"].reverse()

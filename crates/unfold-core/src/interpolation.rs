@@ -95,6 +95,10 @@ impl Pchip {
         Self { x, y, d }
     }
 
+    pub(crate) fn values(&self) -> &[f64] {
+        &self.y
+    }
+
     /// Beyond the knot range, continue the first or last cubic segment.
     pub fn eval(&self, xq: f64) -> f64 {
         let i = self

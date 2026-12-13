@@ -117,7 +117,9 @@ def unfold(chain: OptionChain) -> Fit:
     """Fit a complete option chain with unfold-core's default settings.
 
     Use years for maturity and premium units for tick. The input is left
-    untouched. Read fit.diagnostics and fit.audit separately from fit.surface.
+    untouched. Futures expiries share a forward and calendar comparisons only
+    when they have the same explicit delivery. Read fit.diagnostics and
+    fit.audit separately from fit.surface.
     """
     surface, diagnostics, audit = _native.unfold(chain)
     return Fit(

@@ -48,6 +48,7 @@ class CarryCurve:
     """
 
     labels: tuple[Optional[str], ...]
+    deliveries: tuple[Optional[str], ...]
     maturities: tuple[float, ...]
     spot: Optional[float]
     forwards: tuple[float, ...]
@@ -63,6 +64,7 @@ def carry_curve(data: dict[str, Any]) -> CarryCurve:
     """Freeze the shared binding snapshot without computing any new values."""
     for name in (
         "labels",
+        "deliveries",
         "maturities",
         "forwards",
         "discount_factors",
@@ -175,15 +177,18 @@ class DistributionAudit:
 
 @dataclass(frozen=True)
 class CalendarAudit:
-    """Compares normalized European-equivalent calls across adjacent expiries.
+    """Checks normalized calls at fixed K/F across consecutive comparable expiries.
 
-    At a fixed strike-to-forward ratio, the price should not decrease with maturity.
+    Futures comparisons stay within a named delivery and may span other deliveries.
+    skipped_pairs counts adjacent transitions between independent deliveries.
+    With no comparisons, passed and max_violation are None.
     """
 
-    passed: bool
+    passed: Optional[bool]
     tolerance: float
-    max_violation: float
+    max_violation: Optional[float]
     checked_pairs: int
+    skipped_pairs: int
 
 
 @dataclass(frozen=True)

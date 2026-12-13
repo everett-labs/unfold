@@ -54,10 +54,13 @@ class ExpiryQuotes(_ExpiryInput, total=False):
     """Quotes at one maturity in years, with at most one call and one put per strike.
 
     An optional nonblank label identifies this expiry uniquely within the chain.
+    For futures, repeat a nonblank delivery to group expiries on one contract.
+    An omitted delivery makes that futures expiry independent.
     Only futures and inverse contracts accept a public_forward in strike units.
     """
 
     label: Optional[str]
+    delivery: Optional[str]
     public_forward: Optional[float]
 
 

@@ -23,11 +23,13 @@ use clarabel::algebra::CscMatrix;
 use super::SplineConfig;
 use super::SplineGrid;
 use super::SplineQuote;
-use super::Surface;
 use super::TailParameters;
 use super::quote_slacks;
+use super::surface::AnchorTarget;
 use crate::black::normalized_call_from_w;
 use crate::black::normalized_vega_sigma;
+use crate::error::Result;
+use crate::error::UnfoldError;
 use crate::prior::WingPrior;
 use crate::sparse::CooBuilder;
 
@@ -94,9 +96,14 @@ impl SampledPrior {
         Self { slices, dk }
     }
 
-    /// Match the longest-maturity prior's endpoint slopes to p(x) ∝ x^α and c(x) ∝ exp(-λx).
-    pub(super) fn tails(&self, grid: SplineGrid<'_>, cfg: &SplineConfig) -> TailParameters {
-        let nodes = &self.slices[grid.n_expiries - 1].nodes;
+    /// Match the widest prior's endpoint slopes to p(x) ∝ x^α and c(x) ∝ exp(-λx).
+    pub(super) fn tails(&self, grid: SplineGrid<'_>, cfg: &SplineConfig) -> Result<TailParameters> {
+        let nodes = &self
+            .slices
+            .iter()
+            .max_by(|a, b| a.variance.total_cmp(&b.variance))
+            .ok_or_else(|| UnfoldError::insufficient_quotes("no prior slices for spline tails"))?
+            .nodes;
         let x0 = grid.x[0];
         let last = nodes.len() - 1;
         let alpha = cfg.left_tail_alpha.unwrap_or_else(|| {
@@ -110,7 +117,7 @@ impl SampledPrior {
             let slope = (nodes[last].call - nodes[last - 1].call) / grid.h[last - 1];
             (-slope / call).clamp(2.0, 35.0)
         });
-        TailParameters { alpha, lambda }
+        Ok(TailParameters { alpha, lambda })
     }
 }
 
@@ -128,6 +135,7 @@ fn curvature(left: f64, right: f64, scale: f64) -> [f64; 3] {
 /// Clarabel minimizes ½ zᵀPz + qᵀz. Only store the upper triangle of P.
 pub(super) struct Objective<'a> {
     grid: SplineGrid<'a>,
+    penalties: &'a [SplineConfig],
     p: CooBuilder,
     q: Vec<f64>,
 }
@@ -138,22 +146,23 @@ impl<'a> Objective<'a> {
         prior: &SampledPrior,
         quotes: &[SplineQuote],
         n_slacks: usize,
-        cfg: &SplineConfig,
-        anchor: Option<&Surface>,
+        penalties: &'a [SplineConfig],
+        targets: &[Option<AnchorTarget<'_>>],
         tails: TailParameters,
     ) -> (CscMatrix<f64>, Vec<f64>) {
         let n_vars = grid.first_slack() + n_slacks;
         let capacity = 20 * grid.n_expiries * grid.x.len() + 12 * quotes.len();
         let mut loss = Self {
             grid,
+            penalties,
             p: CooBuilder::with_capacity(n_vars, n_vars, capacity),
             q: vec![0.0; n_vars],
         };
-        loss.quote_errors(quotes, cfg);
-        loss.call_targets(prior, anchor, cfg);
-        loss.iv_by_strike(prior, cfg.iv_smooth);
-        loss.iv_by_expiry(prior, cfg.tenor_smooth);
-        loss.density_smoothness(prior, cfg);
+        loss.quote_errors(quotes);
+        loss.call_targets(prior, targets);
+        loss.iv_by_strike(prior);
+        loss.iv_by_expiry(prior);
+        loss.density_smoothness(prior);
         loss.density_targets(prior);
         loss.tail_joins(prior, tails);
         (loss.p.into_csc(), loss.q)
@@ -172,9 +181,10 @@ impl<'a> Objective<'a> {
         self.q[col] += -2.0 * weight * target;
     }
 
-    fn quote_errors(&mut self, quotes: &[SplineQuote], cfg: &SplineConfig) {
+    fn quote_errors(&mut self, quotes: &[SplineQuote]) {
         for (col, bound) in quote_slacks(self.grid.first_slack(), quotes) {
             let quote = bound.quote;
+            let cfg = &self.penalties[quote.expiry];
             self.p.push(
                 col,
                 col,
@@ -182,10 +192,11 @@ impl<'a> Objective<'a> {
             );
             self.q[col] += cfg.quote_l1 * quote.weight / quote.scale;
         }
-        if cfg.quote_mid_l2 == 0.0 {
-            return;
-        }
         for quote in quotes {
+            let cfg = &self.penalties[quote.expiry];
+            if cfg.quote_mid_l2 == 0.0 {
+                continue;
+            }
             let Some(midpoint) = quote.midpoint else {
                 continue;
             };
@@ -202,30 +213,36 @@ impl<'a> Objective<'a> {
         }
     }
 
-    fn call_targets(&mut self, prior: &SampledPrior, anchor: Option<&Surface>, cfg: &SplineConfig) {
+    fn call_targets(&mut self, prior: &SampledPrior, targets: &[Option<AnchorTarget<'_>>]) {
         let grid = self.grid;
         let grid_weight = 1.0 / grid.x.len() as f64;
         for (j, slice) in prior.slices.iter().enumerate() {
+            let cfg = &self.penalties[j];
             for (i, node) in slice.nodes.iter().enumerate() {
                 let col = grid.call(j, i);
                 let inv_vega = 1.0 / node.vega;
                 let weight = |w: f64| w * grid_weight * inv_vega * inv_vega;
                 self.weighted_target(col, weight(cfg.prior_weight), node.call);
-                if let Some(previous) = anchor {
-                    let call = previous.normalized_call_clamped(grid.x[i], slice.maturity);
-                    self.weighted_target(col, weight(cfg.anchor_weight), call);
+                if let Some(target) = targets[j] {
+                    self.weighted_target(col, weight(cfg.anchor_weight), target.call(grid.x[i]));
                 }
             }
         }
     }
 
-    fn iv_by_strike(&mut self, prior: &SampledPrior, weight: f64) {
-        if weight == 0.0 {
-            return;
-        }
+    fn iv_by_strike(&mut self, prior: &SampledPrior) {
         let grid = self.grid;
+        // Keep first and second differences in separate passes here and for density.
+        // Changing triplet order can change rounding when duplicate entries are summed.
+        let penalties = self.penalties;
+        let active = prior
+            .slices
+            .iter()
+            .enumerate()
+            .filter(|(j, _)| penalties[*j].iv_smooth > 0.0);
         // The first difference also penalizes a linear drift into unquoted wings.
-        for (j, slice) in prior.slices.iter().enumerate() {
+        for (j, slice) in active.clone() {
+            let weight = penalties[j].iv_smooth;
             for (i, &dk) in prior.dk.iter().enumerate() {
                 let scale = (0.12 * weight * 1e-2 / dk).sqrt();
                 let left = slice.nodes[i];
@@ -238,7 +255,8 @@ impl<'a> Objective<'a> {
                 );
             }
         }
-        for (j, slice) in prior.slices.iter().enumerate() {
+        for (j, slice) in active {
+            let weight = penalties[j].iv_smooth;
             for (i, gaps) in prior.dk.windows(2).enumerate() {
                 let width = 0.5 * (gaps[0] + gaps[1]);
                 let scale = (weight * width * 1e-2).sqrt();
@@ -260,20 +278,22 @@ impl<'a> Objective<'a> {
         }
     }
 
-    fn iv_by_expiry(&mut self, prior: &SampledPrior, weight: f64) {
-        if weight == 0.0 {
-            return;
-        }
+    fn iv_by_expiry(&mut self, prior: &SampledPrior) {
         let grid = self.grid;
         let grid_weight = 1.0 / grid.x.len() as f64;
-        for (j, pair) in prior.slices.windows(2).enumerate() {
-            let dlog_t = (pair[1].maturity / pair[0].maturity).ln().abs().max(0.15);
+        for &(j, k) in grid.calendar_pairs {
+            let weight = self.penalties[j].tenor_smooth;
+            if weight == 0.0 {
+                continue;
+            }
+            let (left, right) = (&prior.slices[j], &prior.slices[k]);
+            let dlog_t = (right.maturity / left.maturity).ln().abs().max(0.15);
             let scale = (weight * grid_weight / dlog_t).sqrt();
-            for (i, (near, far)) in pair[0].nodes.iter().zip(&pair[1].nodes).enumerate() {
+            for (i, (near, far)) in left.nodes.iter().zip(&right.nodes).enumerate() {
                 let a = -scale / near.vega;
                 let b = scale / far.vega;
                 self.residual(
-                    &[(grid.call(j, i), a), (grid.call(j + 1, i), b)],
+                    &[(grid.call(j, i), a), (grid.call(k, i), b)],
                     a * near.call + b * far.call,
                 );
             }
@@ -282,10 +302,11 @@ impl<'a> Objective<'a> {
 
     // θ = reference total variance. The powers of θ compensate for the
     // change in density scale as the distribution widens with maturity.
-    fn density_smoothness(&mut self, prior: &SampledPrior, cfg: &SplineConfig) {
+    fn density_smoothness(&mut self, prior: &SampledPrior) {
         let grid = self.grid;
-        if cfg.density_smooth > 0.0 {
-            for (j, slice) in prior.slices.iter().enumerate() {
+        for (j, slice) in prior.slices.iter().enumerate() {
+            let cfg = &self.penalties[j];
+            if cfg.density_smooth > 0.0 {
                 let theta_3_2 = slice.variance.max(1e-8).powf(1.5);
                 for (i, &dx) in grid.h.iter().enumerate() {
                     let scale = (cfg.density_smooth * theta_3_2 / dx).sqrt();
@@ -300,8 +321,9 @@ impl<'a> Objective<'a> {
                 }
             }
         }
-        if cfg.density_curv > 0.0 {
-            for (j, slice) in prior.slices.iter().enumerate() {
+        for (j, slice) in prior.slices.iter().enumerate() {
+            let cfg = &self.penalties[j];
+            if cfg.density_curv > 0.0 {
                 let theta_5_2 = slice.variance.max(1e-8).powf(2.5);
                 for (i, gaps) in grid.h.windows(2).enumerate() {
                     let width = 0.5 * (gaps[0] + gaps[1]);

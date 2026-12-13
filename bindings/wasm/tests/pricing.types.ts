@@ -1,11 +1,17 @@
 import type {
-  CarryCurve, CarrySource, ImpliedDividend, Pricer, PricerOptions, Surface,
+  CalendarAudit, CarryCurve, CarrySource, ImpliedDividend, Pricer, PricerOptions, Surface,
 } from "@everett-labs/unfold-js";
 
 declare const surface: Surface;
 const curve: CarryCurve = surface.carry();
 const event: ImpliedDividend | undefined = curve.dividends?.[0];
 const e = surface.expiry(0)!;
+const delivery: string | null = e.delivery();
+const deliveries: readonly (string | null)[] = curve.deliveries;
+declare const calendar: CalendarAudit;
+const verdict: boolean | null = calendar.passed;
+const violation: number | null = calendar.max_violation;
+const skipped: number = calendar.skipped_pairs;
 const discount: number | null = e.discountFactor();
 const prepaid: number | null = e.prepaidForward();
 const yieldRate: number | null = e.impliedYield();

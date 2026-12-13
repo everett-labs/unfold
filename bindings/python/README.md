@@ -69,6 +69,8 @@ Run [quickstart.py](https://github.com/everett-labs/unfold/blob/main/bindings/py
 - **Contracts & inputs** — Use plain dicts. Write `ContractSpec` values from the [supported contracts table](https://github.com/everett-labs/unfold#supported-contracts) as `snake_case` strings.
   `premium_style` defaults to `"upfront"`. Maturities are in years, rates and IVs are decimals, and unavailable values are `None`.
   One-sided quotes such as `call(90, bid=10.55)` are supported.
+- **Futures deliveries** — Set `delivery` to the same nonblank string on expiries for the same futures contract. Each omitted or `None` delivery is independent. Read `e.delivery` or `surface.carry.deliveries` in maturity order.
+  For multiple expiries, `fit.audit.calendar.checked_pairs` counts comparisons within deliveries and `skipped_pairs` counts adjacent transitions between them. With no comparisons, `passed` and `max_violation` are `None`.
 - **Carry & American options** — See [carry.py](https://github.com/everett-labs/unfold/blob/main/bindings/python/examples/carry.py) for `surface.carry.dividends`, `early_exercise_premium`, and `pricer(min_tree_steps=...)`.
 - **Types & API docs** — The package ships `py.typed` and fully documented stubs and dataclasses.
   Hover over `Fit`, `Surface`, `Expiry`, `Pricer`, `Distribution`, `CarryCurve`, `AuditReport`, or `Diagnostics` in your IDE to see their docstrings.

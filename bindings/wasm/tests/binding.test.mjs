@@ -50,6 +50,29 @@ test("borrowed views share a lifetime, copied results survive free and memory gr
   assert.ok(Math.abs(sample.call[2] - native.values.call) < 1e-7);
 });
 
+test("futures calendars compare only expiries on the same delivery", async () => {
+  await init();
+  const spec = { ...input.spec, underlying: "futures", premium_style: "futures_style" };
+  const expiries = [0.5, 0.75, 0.25].map(maturity => ({ ...input.expiries[0], maturity }));
+  const chain = { ...input, spec, expiries };
+  const independent = unfold(chain);
+  const { passed, max_violation } = independent.audit.calendar;
+  assert.deepEqual([passed, max_violation], [null, null]);
+  independent.free();
+
+  expiries.forEach((e, i) => { e.delivery = i === 0 ? "B" : "A"; });
+  const fit = unfold(chain);
+  assert.deepEqual(fit.surface.expiries().map(e => e.delivery()), ["A", "B", "A"]);
+  assert.deepEqual(fit.surface.carry().deliveries, ["A", "B", "A"]);
+  const { checked_pairs, skipped_pairs } = fit.audit.calendar;
+  assert.deepEqual([checked_pairs, skipped_pairs], [1, 2]);
+  fit.free();
+  for (const delivery of [" ", 42]) {
+    chain.expiries[0].delivery = delivery;
+    assert.throws(() => unfold(chain), /delivery/);
+  }
+});
+
 test("typed helpers, one-sided quotes, labels, missing fields and unknown variants", async () => {
   await init();
   const c = structuredClone(input);

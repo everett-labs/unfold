@@ -20,6 +20,7 @@ use serde::Serialize;
 #[derive(Debug, Serialize)]
 pub struct CarryCurve<'a> {
     pub labels: &'a [Option<String>],
+    pub deliveries: &'a [Option<String>],
     pub maturities: &'a [f64],
     pub spot: Option<f64>,
     pub forwards: &'a [f64],
@@ -35,6 +36,7 @@ impl<'a> From<&'a unfold_core::CarryCurve> for CarryCurve<'a> {
     fn from(c: &'a unfold_core::CarryCurve) -> Self {
         Self {
             labels: c.labels(),
+            deliveries: c.deliveries(),
             maturities: c.maturities(),
             spot: c.spot(),
             forwards: c.forwards(),

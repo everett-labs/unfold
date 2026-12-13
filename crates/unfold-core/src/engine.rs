@@ -172,6 +172,8 @@ pub struct Fit {
 /// score another snapshot of the same contracts or change the tolerance.
 /// Measure both snapshots' maturities from the same valuation time. A tolerance
 /// of `1e-12` years absorbs rounding. Other maturities are skipped without interpolation.
+/// Futures require matching delivery IDs. If both IDs are unset, the expiry
+/// labels must also match, including when both labels are unset.
 /// Only quotes with both a bid and an ask count, subject to [`Surface::quote_selection`].
 /// Each quote uses its own tick or the chain default.
 ///
@@ -200,10 +202,10 @@ fn evaluate_validated(
     let selection = surface.resolved_quote_selection();
     let mut errors = SpreadErrors::default();
     for (i, expiry) in chain.expiries.iter().enumerate() {
-        let Some(fitted) = surface
-            .expiries()
-            .find(|e| expiry.matches_maturity(e.maturity()))
-        else {
+        let Some(fitted) = surface.expiries().find(|e| {
+            expiry.matches_maturity(e.maturity())
+                && expiry.matches_contract(surface.spec(), e.delivery(), e.label())
+        }) else {
             continue;
         };
         let pricer = fitted.pricer();
@@ -310,11 +312,17 @@ impl Engine {
     /// # }
     /// ```
     ///
-    /// The penalty compares normalized call prices at equal moneyness and time to expiry.
-    /// Maturities outside the previous surface's range use its nearest endpoint.
+    /// The penalty compares normalized call prices at equal moneyness. Spot contracts
+    /// and named futures interpolate in time, clamping to the nearest endpoint.
+    /// Named futures use only the matching delivery.
+    ///
+    /// Futures without a delivery match only other unnamed futures. A supplied label
+    /// requires an exact label match, regardless of maturity. Maturity matching
+    /// (within `1e-12` years) applies only when both labels are absent. Unmatched
+    /// futures receive no anchor penalty.
     ///
     /// Requires a positive [`SplineConfig::anchor_weight`] and matching [`ContractSpec`].
-    /// The caller must supply a surface for the same underlying. Labels are for display only.
+    /// The caller must supply a surface for the same underlying.
     pub fn fit_anchored(&self, chain: &OptionChain, anchor: &Surface) -> Result<Fit> {
         if self.config.spline.anchor_weight == 0.0 {
             bail!(UnfoldError::invalid_input(

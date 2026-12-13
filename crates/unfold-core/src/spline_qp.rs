@@ -17,7 +17,7 @@
 //! Follow `solve_spline_qp` from the common x = K/F grid to quote targets,
 //! quadratic loss and linear constraints. The unknowns at each knot are the
 //! normalized call c and its density f = c″. Both the solver and the audit
-//! check the extrema of adjacent expiry differences between knots.
+//! check the extrema of comparable expiry differences between knots.
 
 mod constraints;
 mod grid;
@@ -71,7 +71,7 @@ pub struct SplineConfig {
     pub prior_weight: f64,
     /// Penalty on the slope and curvature of IV adjustments across log-moneyness (default `12`).
     pub iv_smooth: f64,
-    /// Penalty on differences in IV adjustments between adjacent expiries (default `2`).
+    /// Penalty on differences in IV adjustments between comparable expiries (default `2`).
     pub tenor_smooth: f64,
     /// Penalty on the slope of the difference between fitted and prior densities (default `32`).
     pub density_smooth: f64,
@@ -93,10 +93,10 @@ pub struct SplineConfig {
     /// Zero skips refinement but keeps calendar constraints at the knots.
     pub max_cal_refinements: usize,
     /// Exponent greater than one for the left put tail `(K/F)^alpha`.
-    /// The default `None` estimates it from the longest expiry's prior.
+    /// The default `None` estimates it from the prior with the largest reference variance.
     pub left_tail_alpha: Option<f64>,
     /// Positive decay rate for the right call tail `exp(-lambda * K/F)`.
-    /// The default `None` estimates it from the longest expiry's prior.
+    /// The default `None` estimates it from the prior with the largest reference variance.
     pub right_tail_lambda: Option<f64>,
     /// Non-negative multiplier on put–call parity errors when scaling quote errors (default `1`).
     /// Larger values reduce the influence of conflicting pairs. Zero disables this adjustment.
@@ -226,7 +226,8 @@ pub struct Surface {
     right_tail_lambda: f64,
     /// Strictly increasing ATM variance knots for interpolation, with prior fallback.
     adjusted_atm_variances: Vec<f64>,
-    atm_variance_clock: Option<Pchip>,
+    /// Built on the first interior anchor query for each calendar group.
+    anchor_clocks: Vec<OnceLock<Pchip>>,
     tail_delta_l: Vec<f64>,
     tail_delta_r: Vec<f64>,
     /// Cumulative variances used by the American tree, including zero at time zero.
@@ -321,6 +322,7 @@ struct SplineGrid<'a> {
     x: &'a [f64],
     h: &'a [f64],
     n_expiries: usize,
+    calendar_pairs: &'a [(usize, usize)],
 }
 
 #[derive(Clone, Copy)]
@@ -410,7 +412,7 @@ pub(crate) fn solve_spline_qp(
     let premiums = market.premiums;
     let spec = chain.spec;
     let n = carry.maturities().len();
-    let cfg = &quotes::effective_penalties(cfg, market, quote_selection);
+    let penalties = quotes::effective_penalties(cfg, market, quote_selection);
 
     let x_grid = build_common_x_grid(chain, carry, prior, cfg.n_grid)?;
     let m = x_grid.len();
@@ -419,14 +421,18 @@ pub(crate) fn solve_spline_qp(
         x: &x_grid,
         h: &h,
         n_expiries: n,
+        calendar_pairs: &carry.calendar.pairs,
     };
 
     let sampled = SampledPrior::new(grid, carry.maturities(), prior, cfg.vega_floor_ratio);
-    let tails = sampled.tails(grid, cfg);
-    let quotes = quotes::collect_quotes(market, grid, cfg, quote_selection);
+    let tails = sampled.tails(grid, cfg)?;
+    let quotes = quotes::collect_quotes(market, grid, &penalties, quote_selection);
     let n_slacks = quote_slacks(grid.first_slack(), &quotes).count();
 
-    let (p, q) = Objective::build(grid, &sampled, &quotes, n_slacks, cfg, anchor, tails);
+    let targets = surface::AnchorTarget::resolve(anchor, chain);
+    let (p, q) = Objective::build(
+        grid, &sampled, &quotes, n_slacks, &penalties, &targets, tails,
+    );
     let mut constraints = Constraints::new(grid, tails, n_slacks);
     if let Some(premiums) = premiums.filter(|_| spec.is_american() && !spec.is_futures() && n > 1) {
         constraints.american_calendars(grid, chain, carry, premiums);
@@ -444,12 +450,18 @@ pub(crate) fn solve_spline_qp(
         if refinements == cfg.max_cal_refinements {
             break (status, raw_min);
         }
-        let new_cuts = find_subinterval_calendar_violations(&x_grid, &c_nodes, &f_nodes, n, 1e-7);
+        let new_cuts = find_subinterval_calendar_violations(
+            &x_grid,
+            &c_nodes,
+            &f_nodes,
+            grid.calendar_pairs,
+            1e-7,
+        );
         if new_cuts.is_empty() {
             break (status, raw_min);
         }
-        for (j, x) in new_cuts {
-            constraints.calendar_cut(grid, j, x);
+        for (near, far, x) in new_cuts {
+            constraints.calendar_cut(grid, near, far, x);
         }
         refinements += 1;
     };

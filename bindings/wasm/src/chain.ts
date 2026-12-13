@@ -42,6 +42,8 @@ export interface ExpiryQuotes {
   maturity: number;
   /** An optional nonblank, unique key for `surface.expiryByLabel()`. */
   label?: string | null;
+  /** Nonblank futures identifier. Repeat to share a contract. Omit for independent expiries. */
+  delivery?: string | null;
   /** Used directly for inverse options and weighted for futures. Omit for linear spot. */
   public_forward?: number | null;
   /** Supply at least one quote and at most one call and one put per strike. */
@@ -87,14 +89,14 @@ export function put(strike: number, bid: number | null = null, ask: number | nul
   return quote("put", strike, bid, ask, options);
 }
 
-function checkLabel(value: unknown, path: string) {
+function checkOptionalString(value: unknown, path: string) {
   if (value != null && typeof value !== "string") invalid(`${path} must be a string`);
 }
 
 /** @internal */
 export function checkShape(chain: OptionChain) {
   record(chain, "chain");
-  checkLabel(chain.label, "label");
+  checkOptionalString(chain.label, "label");
   record(chain.spec, "spec");
   // Serde can also read enum variants from maps or encoded bytes.
   for (const key of ["exercise", "underlying", "settlement", "premium_style"] as const) {
@@ -105,12 +107,13 @@ export function checkShape(chain: OptionChain) {
   for (const [i, expiry] of chain.expiries.entries()) {
     const path = `expiries[${i}]`;
     record(expiry, path);
-    checkLabel(expiry.label, `${path}.label`);
+    checkOptionalString(expiry.label, `${path}.label`);
+    checkOptionalString(expiry.delivery, `${path}.delivery`);
     if (!Array.isArray(expiry.quotes)) invalid(`${path}.quotes must be an array`);
     for (const [j, quote] of expiry.quotes.entries()) {
       const row = `${path}.quotes[${j}]`;
       record(quote, row);
-      checkLabel(quote.label, `${row}.label`);
+      checkOptionalString(quote.label, `${row}.label`);
       if (quote.kind !== "call" && quote.kind !== "put") invalid(`${row}.kind must be 'call' or 'put'`);
       if (typeof quote.strike !== "number") invalid(`${row}.strike must be a number`);
       for (const key of ["bid", "ask", "tick"] as const) {

@@ -1,0 +1,254 @@
+// Copyright 2026 Everett Labs Developers
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+//! Delivery-level carry, smile and calendar regressions.
+
+use tests_integration::reference_call;
+use unfold_core::ContractSpec;
+use unfold_core::Engine;
+use unfold_core::ErrorKind;
+use unfold_core::ExerciseStyle::European;
+use unfold_core::ExpiryQuotes;
+use unfold_core::FitConfig;
+use unfold_core::OptionChain;
+use unfold_core::OptionKind::Call;
+use unfold_core::PremiumStyle::FuturesStyle;
+use unfold_core::PremiumStyle::Upfront;
+use unfold_core::Quote;
+use unfold_core::Surface;
+use unfold_core::evaluate_quote_fit;
+use unfold_core::unfold;
+
+type TestResult<T = ()> = Result<T, Box<dyn std::error::Error>>;
+
+fn expiry(t: f64, atm: f64, delivery: Option<&str>) -> ExpiryQuotes {
+    let mut e = ExpiryQuotes::new(t, Vec::new());
+    e.delivery = delivery.map(str::to_owned);
+    let variance = std::f64::consts::TAU * (atm / 100.0).powi(2);
+    for k in [94.0, 96.0, 98.0, 100.0, 102.0, 104.0, 106.0] {
+        let call = 100.0 * reference_call(k / 100.0, variance);
+        let put = call + k - 100.0;
+        e.quotes.push(Quote::call(k, call - 0.01, call + 0.01));
+        e.quotes.push(Quote::put(k, put - 0.01, put + 0.01));
+    }
+    e
+}
+
+fn pair(t: f64, k: f64, bid: f64, ask: f64) -> ExpiryQuotes {
+    ExpiryQuotes::new(t, vec![Quote::call(k, bid, ask), Quote::put(k, bid, ask)])
+}
+
+fn chain(expiries: Vec<ExpiryQuotes>) -> OptionChain {
+    let spec = ContractSpec::linear_futures(European, FuturesStyle);
+    OptionChain::new(spec, 0.01, expiries)
+}
+
+fn atm(s: &Surface, j: usize) -> TestResult<f64> {
+    let e = s.expiry(j).ok_or("missing expiry")?;
+    Ok(100.0 * e.pricer().normalized().european_price(Call, 1.0)?)
+}
+
+#[test]
+fn independent_expiries_allow_decreasing_calls_and_fit_separate_priors() -> TestResult {
+    let mut input = chain(vec![expiry(0.25, 3.0, None), expiry(0.5, 1.5, None)]);
+    let s = unfold(&input)?.surface;
+    assert!(atm(&s, 0)? > atm(&s, 1)? + 1.0);
+
+    input.expiries[1].quotes.retain(|q| q.strike != 100.0);
+    let joint = atm(&unfold(&input)?.surface, 1)?;
+    input.expiries.remove(0);
+    let single = atm(&unfold(&input)?.surface, 0)?;
+    assert!((joint - single).abs() < input.tick, "{joint} vs {single}");
+    Ok(())
+}
+
+#[test]
+fn interleaved_expiries_share_only_their_delivery_forward_and_calendar() -> TestResult {
+    let mut input = chain(vec![
+        expiry(0.25, 3.0, Some("A")),
+        expiry(0.5, 1.5, Some("A")),
+    ]);
+    input.spec = ContractSpec::linear_futures(European, Upfront);
+    input.expiries[1].quotes.retain(|q| q.kind == Call);
+    input.expiries.push(expiry(0.375, 1.5, Some("B")));
+    let fit = unfold(&input)?;
+    let s = &fit.surface;
+    let check = fit.audit.and_then(|a| a.calendar).ok_or("no calendar")?;
+    assert_eq!((check.checked_pairs, check.skipped_pairs), (1, 2));
+    assert_eq!(check.passed, Some(true));
+    let f = s.carry().forwards();
+    assert_eq!(f[0], f[2]);
+    assert!(atm(s, 0)? > atm(s, 1)? + 0.5);
+    assert!(atm(s, 0)? <= atm(s, 2)? + 100.0 * check.tolerance);
+    Ok(())
+}
+
+#[test]
+fn unrelated_price_levels_do_not_reweight_published_forwards() -> TestResult {
+    let forward = |other| -> TestResult<f64> {
+        let mut a = pair(0.25, 100.0, 2.985, 3.015);
+        a.public_forward = Some(100.06);
+        let fit = unfold(&chain(vec![a, pair(0.5, other, 2.985, 3.015)]))?;
+        Ok(fit.surface.carry().forwards()[0])
+    };
+    let low = forward(50.0)?;
+    let high = forward(200.0)?;
+    assert!((low - high).abs() < 1e-5 && low > 100.0, "{low} vs {high}");
+    Ok(())
+}
+
+#[test]
+fn anchoring_and_scoring_respect_delivery_ids() -> TestResult {
+    let mut cfg = FitConfig::default();
+    cfg.spline.anchor_weight = 100.0;
+    let engine = Engine::new(cfg)?;
+    let mut rolled = pair(0.375, 100.0, 1.0, 5.0);
+    rolled.delivery = Some("B".into());
+    let mut next = chain(vec![rolled]);
+    let price = |other| -> TestResult<f64> {
+        let old = chain(vec![
+            expiry(0.25, 1.5, Some("B")),
+            expiry(0.375, other, Some("A")),
+            expiry(0.5, 2.0, Some("B")),
+            expiry(0.75, 4.0, Some("B")),
+        ]);
+        let previous = engine.fit(&old)?.surface;
+        atm(&engine.fit_anchored(&next, &previous)?.surface, 0)
+    };
+    let s = engine.fit(&next)?.surface;
+    let anchored = price(1.5)?;
+    assert!((anchored - atm(&s, 0)?).abs() > next.tick);
+    assert!((anchored - price(6.0)?).abs() < next.tick);
+    evaluate_quote_fit(&s, &next, 0.0)?;
+    next.expiries[0].delivery = Some("C".into());
+    let score = evaluate_quote_fit(&s, &next, 0.0);
+    assert!(matches!(score, Err(e) if e.kind() == ErrorKind::InsufficientQuotes));
+    Ok(())
+}
+
+#[test]
+fn delivery_requires_an_anchor_and_a_valid_futures_id() -> TestResult {
+    let mut input = chain(vec![expiry(0.25, 3.0, None), expiry(0.5, 1.5, Some("far"))]);
+    input.expiries[1].quotes.retain(|q| q.kind == Call);
+    let err = unfold(&input).err().ok_or("borrowed another forward")?;
+    assert_eq!(err.kind(), ErrorKind::InsufficientQuotes);
+    assert!(format!("{err:?}").contains("far"));
+    for (spec, id) in [
+        (input.spec, " "),
+        (ContractSpec::linear_spot(European), "A"),
+        (ContractSpec::inverse_spot(), "A"),
+    ] {
+        input.spec = spec;
+        input.expiries[1].delivery = Some(id.into());
+        let err = input.validate().err().ok_or("accepted invalid delivery")?;
+        assert_eq!(err.kind(), ErrorKind::InvalidInput);
+        assert!(format!("{err:?}").contains("delivery"));
+    }
+    Ok(())
+}
+
+#[test]
+fn weekly_upfront_futures_fit_with_or_without_a_published_forward() -> TestResult {
+    let weekly = |days: f64, published| {
+        let t = days / 365.0;
+        let d = (-0.02 * t).exp();
+        let mut e = ExpiryQuotes::new(t, Vec::new());
+        e.delivery = Some("A".into());
+        e.public_forward = published;
+        let bid = |price: f64| (price * 100.0).floor() * 0.01;
+        for k in [99.75, 100.0, 100.25] {
+            let call = d * 100.0 * reference_call(k / 100.0, 0.2 * 0.2 * t);
+            let put = call + d * (k - 100.0);
+            e.quotes.push(Quote::call(k, bid(call), bid(call) + 0.01));
+            e.quotes.push(Quote::put(k, bid(put), bid(put) + 0.01));
+        }
+        e
+    };
+    let spec = ContractSpec::linear_futures(European, Upfront);
+    for published in [None, Some(100.0)] {
+        let expiries = vec![weekly(7.0, published), weekly(14.0, published)];
+        let input = OptionChain::new(spec, 0.01, expiries);
+        let fit = unfold(&input)?;
+        for &f in fit.surface.carry().forwards() {
+            assert!((f - 100.0).abs() < input.tick);
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn a_broken_wing_does_not_change_another_delivery_atm() -> TestResult {
+    let slice = |t, id: &str, call| {
+        let mut e = ExpiryQuotes::new(
+            t,
+            vec![
+                Quote::put(95.0, 0.99, 1.01),
+                call,
+                Quote::call(105.0, 0.99, 1.01),
+                Quote::call(110.0, 0.19, 0.21),
+            ],
+        );
+        e.delivery = Some(id.into());
+        e.public_forward = Some(100.0);
+        e
+    };
+    let mut input = chain(vec![
+        slice(0.25, "A", Quote::call(100.0, 3.25, 3.35)),
+        slice(0.50, "B", Quote::call(100.0, 2.49, 2.51)),
+    ]);
+    let clean = atm(&unfold(&input)?.surface, 0)?;
+    input.expiries[1].quotes[3] = Quote::call(110.0, 1.09, 1.11);
+    let broken = atm(&unfold(&input)?.surface, 0)?;
+    assert!(
+        (3.25..=3.35).contains(&clean) && (3.25..=3.35).contains(&broken),
+        "{clean} vs {broken}"
+    );
+    assert!((clean - broken).abs() < 1e-5, "{clean} vs {broken}");
+    Ok(())
+}
+
+#[test]
+fn unnamed_futures_roll_by_label_without_reusing_a_maturity() -> TestResult {
+    let mut cfg = FitConfig::default();
+    cfg.spline.anchor_weight = 100.0;
+    let engine = Engine::new(cfg)?;
+    let labeled = |mut e: ExpiryQuotes, label: &str| {
+        e.label = Some(label.into());
+        e
+    };
+    let next = chain(vec![
+        labeled(pair(0.25, 100.0, 1.0, 5.0), "B"),
+        labeled(pair(0.50, 100.0, 1.0, 5.0), "C"),
+    ]);
+    let roll = |old_b| -> TestResult<_> {
+        let old = chain(vec![
+            labeled(expiry(0.25, 3.0, None), "A"),
+            labeled(expiry(0.50, old_b, None), "B"),
+        ]);
+        let previous = engine.fit(&old)?.surface;
+        let surface = engine.fit_anchored(&next, &previous)?.surface;
+        Ok((atm(&surface, 0)?, atm(&surface, 1)?))
+    };
+    let (low_b, low_c) = roll(1.5)?;
+    let (high_b, high_c) = roll(4.0)?;
+    let unanchored = atm(&engine.fit(&next)?.surface, 1)?;
+    assert!(high_b - low_b > next.tick);
+    for c in [low_c, high_c] {
+        assert!(
+            (c - unanchored).abs() < 0.25 * next.tick,
+            "{c} vs {unanchored}"
+        );
+    }
+    Ok(())
+}

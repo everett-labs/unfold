@@ -44,7 +44,7 @@ pub struct PriorConfig {
     /// Width of the rounded vertex in standardized units (default `0.85`).
     /// Zero gives the symmetric wing term a sharp corner.
     pub kappa: f64,
-    /// Penalty on differences in shape coefficients between adjacent expiries (default `12`).
+    /// Penalty on shape differences between comparable consecutive expiries (default `12`).
     /// Zero disables pooling of these coefficients.
     pub tenor_pool: f64,
     /// Penalty pulling the slope coefficient toward zero and the symmetric wing coefficient
@@ -153,24 +153,36 @@ pub(crate) fn fit_wing_prior(
     quotes: &CalibrationQuotes<'_>,
     cfg: &PriorConfig,
 ) -> Result<WingPrior> {
-    let times = &quotes.carry.times;
     let observations = observations_by_expiry(quotes)?;
-    let reference_total_variances = reference::variances(times, &observations);
-    let z_shift = reference::vertices(times, &observations, &reference_total_variances);
-    let coeffs = regression::fit(
-        times,
-        &observations,
-        &reference_total_variances,
-        &z_shift,
-        cfg,
-    );
-    Ok(WingPrior {
-        times: times.clone(),
-        reference_total_variances,
-        coeffs,
-        z_shift,
+    let n = observations.len();
+    let mut prior = WingPrior {
+        times: quotes.carry.times.clone(),
+        reference_total_variances: vec![0.0; n],
+        coeffs: vec![[0.0; 4]; n],
+        z_shift: vec![0.0; n],
         config: cfg.clone(),
-    })
+    };
+    for group in &quotes.chain.calendar.groups {
+        prior.fit_group(group, &observations);
+    }
+    Ok(prior)
+}
+
+impl WingPrior {
+    /// Fit in delivery order, then scatter back to the chain's maturity order.
+    fn fit_group(&mut self, group: &[usize], observations: &[Vec<Observation>]) {
+        let times: Vec<_> = group.iter().map(|&j| self.times[j]).collect();
+        let slices: Vec<_> = group.iter().map(|&j| observations[j].as_slice()).collect();
+        let variances = reference::variances(&times, &slices);
+        let vertices = reference::vertices(&times, &slices, &variances);
+        let coeffs = regression::fit(&times, &slices, &variances, &vertices, &self.config);
+
+        for (i, &j) in group.iter().enumerate() {
+            self.reference_total_variances[j] = variances[i];
+            self.z_shift[j] = vertices[i];
+            self.coeffs[j] = coeffs[i];
+        }
+    }
 }
 
 /// All three s values are implied standard deviations. Invert the price
@@ -190,10 +202,17 @@ fn observations_by_expiry(quotes: &CalibrationQuotes<'_>) -> Result<Vec<Vec<Obse
         .expiry_rows()
         .map(|rows| rows.filter_map(|i| observation(quotes, i)).collect())
         .collect();
-    if observations.iter().all(Vec::is_empty) {
-        bail!(UnfoldError::insufficient_quotes(
-            "no valid quoted implied volatilities available to construct prior",
-        ));
+    for group in &quotes.chain.calendar.groups {
+        if group.iter().all(|&j| observations[j].is_empty()) {
+            let message = "no valid quoted implied volatilities available to construct prior";
+            if quotes.chain.spec.is_futures() {
+                bail!(UnfoldError::insufficient_quotes(format!(
+                    "{}: {message}",
+                    quotes.chain.group_name(group[0])
+                )));
+            }
+            bail!(UnfoldError::insufficient_quotes(message));
+        }
     }
     Ok(observations)
 }

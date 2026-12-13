@@ -12,7 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//! Linear carry programs have only inequality constraints. The per-expiry
+//! Carry programs can end with shared-forward equalities. The per-expiry
 //! conflict check uses P = 0. The joint fit reuses P, A and b when changing q.
 
 use clarabel::algebra::CscMatrix;
@@ -30,20 +30,50 @@ use crate::error::UnfoldError;
 use crate::sparse::ConstraintRows;
 use crate::statistics::median;
 
+/// Collect each cone's rows independently so callers can add constraints in any order.
+pub(super) struct Constraints {
+    inequalities: ConstraintRows,
+    equalities: ConstraintRows,
+}
+
+impl Constraints {
+    pub fn with_capacity(columns: usize, rows: usize, entries: usize) -> Self {
+        Self {
+            inequalities: ConstraintRows::with_capacity(columns, rows, entries),
+            equalities: ConstraintRows::with_capacity(columns, 0, 0),
+        }
+    }
+
+    pub fn push_inequality(&mut self, terms: impl IntoIterator<Item = (usize, f64)>, rhs: f64) {
+        self.inequalities.push(terms, rhs);
+    }
+
+    pub fn push_equality(&mut self, terms: impl IntoIterator<Item = (usize, f64)>, rhs: f64) {
+        self.equalities.push(terms, rhs);
+    }
+}
+
 pub(super) struct Program {
     p: CscMatrix<f64>,
     a: CscMatrix<f64>,
     b: Vec<f64>,
+    cones: Vec<SupportedConeT<f64>>,
 }
 
 impl Program {
-    pub fn new(p: CscMatrix<f64>, constraints: ConstraintRows) -> Self {
-        let (a, b) = constraints.into_parts();
-        Self { p, a, b }
+    pub fn new(p: CscMatrix<f64>, constraints: Constraints) -> Self {
+        let mut rows = constraints.inequalities;
+        let mut cones = vec![SupportedConeT::NonnegativeConeT(rows.rhs().len())];
+        let equalities = constraints.equalities;
+        if !equalities.rhs().is_empty() {
+            cones.push(SupportedConeT::ZeroConeT(equalities.rhs().len()));
+            rows.append(equalities);
+        }
+        let (a, b) = rows.into_parts();
+        Self { p, a, b, cones }
     }
 
     pub fn solve(&self, stage: &str, q: &[f64]) -> Result<Vec<f64>> {
-        let cones = [SupportedConeT::NonnegativeConeT(self.b.len())];
         let settings = DefaultSettingsBuilder::default()
             .verbose(false)
             .tol_gap_abs(1e-10)
@@ -51,7 +81,7 @@ impl Program {
             .tol_feas(1e-10)
             .build()
             .or_raise(|| UnfoldError::solver_failure(format!("invalid {stage} settings")))?;
-        let mut solver = DefaultSolver::new(&self.p, q, &self.a, &self.b, &cones, settings)
+        let mut solver = DefaultSolver::new(&self.p, q, &self.a, &self.b, &self.cones, settings)
             .or_raise(|| UnfoldError::solver_failure(format!("{stage} initialization failed")))?;
         solver.solve();
         let solution = solver.solution;
@@ -82,23 +112,22 @@ fn minimax_conflict(pairs: &[Interval], tick: f64, d_min: f64, d_max: f64) -> Re
 
     let mut strikes: Vec<_> = pairs.iter().map(|p| p.strike).collect();
     let scale = median(&mut strikes).max(1e-8);
-    let mut constraints =
-        ConstraintRows::with_capacity(3, 2 * pairs.len() + 4, 6 * pairs.len() + 4);
+    let mut constraints = Constraints::with_capacity(3, 2 * pairs.len() + 4, 6 * pairs.len() + 4);
     for pair in pairs {
         let k = pair.strike / scale;
-        constraints.push(
+        constraints.push_inequality(
             [(PREPAID, 1.0), (DISCOUNT, -k), (EPSILON, -2.0)],
             pair.upper / scale,
         );
-        constraints.push(
+        constraints.push_inequality(
             [(PREPAID, -1.0), (DISCOUNT, k), (EPSILON, -2.0)],
             -pair.lower / scale,
         );
     }
-    constraints.push([(PREPAID, -1.0)], 0.0);
-    constraints.push([(DISCOUNT, -1.0)], -d_min);
-    constraints.push([(DISCOUNT, 1.0)], d_max);
-    constraints.push([(EPSILON, -1.0)], 0.0);
+    constraints.push_inequality([(PREPAID, -1.0)], 0.0);
+    constraints.push_inequality([(DISCOUNT, -1.0)], -d_min);
+    constraints.push_inequality([(DISCOUNT, 1.0)], d_max);
+    constraints.push_inequality([(EPSILON, -1.0)], 0.0);
 
     let lp = Program::new(CscMatrix::zeros((3, 3)), constraints);
     let solution = lp.solve("parity conflict LP", &[0.0, 0.0, 1.0])?;

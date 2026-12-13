@@ -140,7 +140,7 @@ fn verify_fixture(path: &Path) -> Result<(), String> {
     let audit = out
         .audit
         .as_ref()
-        .expect("default FitConfig must run audit");
+        .ok_or("default FitConfig must run audit")?;
     if !audit.passed || !exp.invariants.audit_passed {
         errs.push(format!(
             "audit failed: got={} exp={} report={:?}",

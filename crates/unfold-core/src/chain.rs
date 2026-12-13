@@ -45,7 +45,7 @@ pub enum ExerciseStyle {
 pub enum UnderlyingKind {
     /// All expiries share a single spot price.
     Spot,
-    /// Each expiry has its own futures price.
+    /// Each delivery has its own futures price.
     Futures,
 }
 
@@ -366,6 +366,9 @@ impl Quote {
 }
 
 /// Call and put quotes sharing one time to expiry.
+///
+/// Futures expiries are independent by default. Set the same [delivery](Self::delivery)
+/// on expiries written on the same futures contract, even if other deliveries intervene.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ExpiryQuotes {
@@ -376,6 +379,10 @@ pub struct ExpiryQuotes {
     /// Must be nonblank and unique within the chain.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub label: Option<String>,
+    /// Nonblank, case-sensitive futures contract identifier. Leave unset for spot
+    /// and inverse contracts. Unlike a label, a delivery may repeat.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub delivery: Option<String>,
     /// Positive, finite forward in strike units. Used directly for inverse
     /// contracts and as a weighted input for futures. Leave unset for linear spot.
     #[serde(
@@ -388,11 +395,12 @@ pub struct ExpiryQuotes {
 }
 
 impl ExpiryQuotes {
-    /// Collect quotes for one maturity in years, leaving the label and forward unset.
+    /// Collect quotes for one maturity in years, leaving the label, delivery and forward unset.
     pub fn new(maturity: f64, quotes: Vec<Quote>) -> Self {
         Self {
             maturity,
             label: None,
+            delivery: None,
             public_forward: None,
             quotes,
         }
@@ -403,6 +411,13 @@ impl ExpiryQuotes {
             exn::bail!(UnfoldError::invalid_input(format!(
                 "expiries[{j}]: maturity and any supplied forward must be finite and positive"
             )));
+        }
+        if let Some(id) = &self.delivery {
+            if !spec.is_futures() || id.trim().is_empty() {
+                exn::bail!(UnfoldError::invalid_input(format!(
+                    "expiries[{j}]: delivery requires a futures contract and a nonblank identifier"
+                )));
+            }
         }
         if self.public_forward.is_some() && !(spec.is_futures() || spec.is_inverse()) {
             exn::bail!(UnfoldError::invalid_input(format!(
@@ -443,6 +458,22 @@ impl ExpiryQuotes {
             }
         }
         Ok(())
+    }
+
+    /// Contract identity is independent of how a caller matches time.
+    pub(crate) fn matches_contract(
+        &self,
+        spec: ContractSpec,
+        delivery: Option<&str>,
+        label: Option<&str>,
+    ) -> bool {
+        if !spec.is_futures() {
+            return true;
+        }
+        match self.delivery.as_deref() {
+            Some(id) => delivery == Some(id),
+            None => delivery.is_none() && self.label.as_deref() == label,
+        }
     }
 
     // Use the same tolerance for duplicate detection and scoring a separate snapshot.
@@ -591,6 +622,7 @@ impl OptionChain {
             pairs.push(complete.collect());
         }
         Ok(PreparedChain {
+            calendar: DeliveryCalendar::new(self.spec, &expiries),
             expiries,
             rows,
             pairs,
@@ -601,8 +633,50 @@ impl OptionChain {
     }
 }
 
+/// Partition the maturity-sorted chain once for carry, prior, spline and audit.
+#[derive(Debug, Clone)]
+pub(crate) struct DeliveryCalendar {
+    pub groups: Vec<Vec<usize>>,
+    pub pairs: Vec<(usize, usize)>,
+    pub skipped_pairs: usize,
+}
+
+impl DeliveryCalendar {
+    fn new(spec: ContractSpec, expiries: &[&ExpiryQuotes]) -> Self {
+        let mut groups: Vec<Vec<usize>> = Vec::new();
+        let mut named = BTreeMap::new();
+        for (j, expiry) in expiries.iter().enumerate() {
+            let index = if !spec.is_futures() {
+                0
+            } else if let Some(id) = expiry.delivery.as_deref() {
+                *named.entry(id).or_insert(groups.len())
+            } else {
+                groups.len()
+            };
+            if index == groups.len() {
+                groups.push(Vec::new());
+            }
+            groups[index].push(j);
+        }
+        let mut pairs: Vec<_> = groups
+            .iter()
+            .flat_map(|group| group.windows(2).map(|p| (p[0], p[1])))
+            .collect();
+        pairs.sort_unstable();
+        // A comparison spanning another delivery does not cover either adjacent transition.
+        let adjacent = pairs.iter().filter(|&&(j, k)| k == j + 1).count();
+        let skipped_pairs = expiries.len() - 1 - adjacent;
+        Self {
+            groups,
+            pairs,
+            skipped_pairs,
+        }
+    }
+}
+
 /// Dense numerical inputs shared by all calibration passes. Labels never index rows.
 pub(crate) struct PreparedChain<'a> {
+    pub calendar: DeliveryCalendar,
     pub expiries: Vec<&'a ExpiryQuotes>,
     pub rows: Vec<Row>,
     /// Two-sided call/put pairs in strike order within each expiry.
@@ -613,6 +687,15 @@ pub(crate) struct PreparedChain<'a> {
 }
 
 impl PreparedChain<'_> {
+    /// Identify a group by its first expiry in maturity order.
+    pub(crate) fn group_name(&self, j: usize) -> String {
+        let expiry = self.expiries[j];
+        match &expiry.delivery {
+            Some(id) => format!("delivery {id:?}"),
+            None => format!("expiry {j} (maturity {})", expiry.maturity),
+        }
+    }
+
     /// Contiguous row ranges in maturity order, before any stage filters quotes.
     pub(crate) fn expiry_rows(&self) -> impl Iterator<Item = std::ops::Range<usize>> + '_ {
         self.expiries.iter().scan(0, |start, expiry| {

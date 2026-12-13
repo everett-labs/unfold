@@ -25,12 +25,52 @@ use super::grid::Cubic;
 use crate::black::implied_vol_from_normalized_call;
 use crate::carry::CarryCurve;
 use crate::chain::ContractSpec;
+use crate::chain::ExpiryQuotes;
 use crate::chain::OptionKind;
+use crate::chain::PreparedChain;
 use crate::engine::ResolvedQuoteSelection;
 use crate::interpolation::Pchip;
 use crate::interpolation::smoothstep;
 use crate::prior::WingPrior;
 use crate::statistics::median;
+
+/// A fixed pair of previous slices and their ATM variance interpolation weight.
+#[derive(Clone, Copy)]
+pub(super) struct AnchorTarget<'a> {
+    surface: &'a Surface,
+    lo: usize,
+    hi: usize,
+    alpha: f64,
+}
+
+impl<'a> AnchorTarget<'a> {
+    pub(super) fn resolve(
+        previous: Option<&'a Surface>,
+        chain: &PreparedChain<'_>,
+    ) -> Vec<Option<Self>> {
+        let mut targets = vec![None; chain.expiries.len()];
+        let Some(surface) = previous else {
+            return targets;
+        };
+        for group in &chain.calendar.groups {
+            let Some(index) = surface.matching_group(chain.expiries[group[0]]) else {
+                continue;
+            };
+            for &j in group {
+                targets[j] = Some(surface.group_anchor(index, chain.expiries[j].maturity));
+            }
+        }
+        targets
+    }
+
+    pub(super) fn call(self, x: f64) -> f64 {
+        let left = self.surface.normalized_call_at_expiry(self.lo, x);
+        if self.lo == self.hi {
+            return left;
+        }
+        (1.0 - self.alpha) * left + self.alpha * self.surface.normalized_call_at_expiry(self.hi, x)
+    }
+}
 
 impl Surface {
     pub(crate) fn new(
@@ -68,6 +108,7 @@ impl Surface {
         }
 
         let mut surface = Self {
+            anchor_clocks: vec![OnceLock::new(); carry.calendar.groups.len()],
             carry,
             default_min_tree_steps,
             x_grid,
@@ -83,8 +124,7 @@ impl Surface {
             quote_selection,
             left_tail_alpha: tails.alpha,
             right_tail_lambda: tails.lambda,
-            adjusted_atm_variances: vec![0.0; n],
-            atm_variance_clock: None,
+            adjusted_atm_variances: Vec::new(),
             tail_delta_l: vec![0.0; n],
             tail_delta_r: vec![0.0; n],
             tree_variances: vec![0.0; n + 1],
@@ -98,8 +138,9 @@ impl Surface {
 
     /// The anchor interpolates in increasing ATM variance. A failed inversion
     /// falls back to the prior. This adjustment never enters public IV queries.
-    fn prepare_variance_clocks(&mut self) {
-        for j in 0..self.n_expiries() {
+    fn increasing_atm_variances(&self, indices: impl Iterator<Item = usize>) -> Vec<f64> {
+        let mut variances = Vec::with_capacity(indices.size_hint().0);
+        for j in indices {
             let t = self.maturities()[j];
             let call = self.normalized_call_at_expiry(j, 1.0);
             let iv = implied_vol_from_normalized_call(1.0, call, t);
@@ -108,19 +149,16 @@ impl Surface {
             } else {
                 self.prior.reference_total_variances[j]
             };
-            self.adjusted_atm_variances[j] =
-                if j > 0 && variance <= self.adjusted_atm_variances[j - 1] {
-                    self.adjusted_atm_variances[j - 1] + 1e-9
-                } else {
-                    variance
-                };
+            variances.push(match variances.last() {
+                Some(&last) if variance <= last => last + 1e-9,
+                _ => variance,
+            });
         }
-        if self.n_expiries() >= 2 {
-            self.atm_variance_clock = Some(Pchip::new(
-                self.maturities().to_vec(),
-                self.adjusted_atm_variances.clone(),
-            ));
-        }
+        variances
+    }
+
+    fn prepare_variance_clocks(&mut self) {
+        self.adjusted_atm_variances = self.increasing_atm_variances(0..self.n_expiries());
 
         // Use one ATM clock for every strike in an American tree. Bound each
         // interval's variance rate relative to the median annualized variance.
@@ -285,31 +323,62 @@ impl Surface {
         segment.density((x - self.x_grid[i]) / segment.h)
     }
 
-    /// Interpolate the anchor at fixed `x = K / F` on its ATM variance clock.
-    /// Rolling past a boundary uses the nearest fitted expiry. A single expiry
-    /// supplies the anchor for every requested maturity.
-    pub(super) fn normalized_call_clamped(&self, x: f64, t: f64) -> f64 {
-        let n = self.n_expiries();
-        let Some(clock) = &self.atm_variance_clock else {
-            return self.normalized_call_at_expiry(0, x);
-        };
+    fn matching_group(&self, expiry: &ExpiryQuotes) -> Option<usize> {
+        let by_time = self.spec.is_futures() && expiry.delivery.is_none() && expiry.label.is_none();
+        self.carry.calendar.groups.iter().position(|group| {
+            let j = group[0];
+            expiry.matches_contract(
+                self.spec,
+                self.carry.deliveries()[j].as_deref(),
+                self.carry.labels()[j].as_deref(),
+            ) && (!by_time || expiry.matches_maturity(self.maturities()[j]))
+        })
+    }
+
+    /// Clamp to the matching group's endpoints and interpolate only in its own ATM variance.
+    pub(super) fn group_anchor(&self, index: usize, t: f64) -> AnchorTarget<'_> {
+        let group = &self.carry.calendar.groups[index];
         let times = self.maturities();
-        let t_clamped = t.clamp(times[0], times[n - 1]);
-        let hi = times.partition_point(|&v| v < t_clamped).clamp(1, n - 1);
-        let lo = hi - 1;
-        let nearest = if t_clamped - times[lo] <= times[hi] - t_clamped {
-            lo
+        let hi = group.partition_point(|&j| times[j] < t);
+        let lo = hi.saturating_sub(1);
+        let hi = hi.min(group.len() - 1);
+        let (left, right) = (group[lo], group[hi]);
+        let nearest = if t - times[left] <= times[right] - t {
+            left
         } else {
-            hi
+            right
         };
-        if (times[nearest] - t_clamped).abs() < 1e-12 {
-            return self.normalized_call_at_expiry(nearest, x);
+        let distance = (times[nearest] - t).abs();
+        let exact = if self.spec.is_futures() {
+            distance <= 1e-12
+        } else {
+            distance < 1e-12
+        };
+        if lo == hi || exact {
+            return AnchorTarget {
+                surface: self,
+                lo: nearest,
+                hi: nearest,
+                alpha: 0.0,
+            };
         }
-        let variances = &self.adjusted_atm_variances;
-        let alpha = ((clock.eval(t_clamped) - variances[lo]) / (variances[hi] - variances[lo]))
-            .clamp(0.0, 1.0);
-        (1.0 - alpha) * self.normalized_call_at_expiry(lo, x)
-            + alpha * self.normalized_call_at_expiry(hi, x)
+
+        let clock = self.anchor_clocks[index].get_or_init(|| {
+            let variances = if self.carry.calendar.groups.len() == 1 {
+                self.adjusted_atm_variances.clone()
+            } else {
+                self.increasing_atm_variances(group.iter().copied())
+            };
+            Pchip::new(group.iter().map(|&j| times[j]).collect(), variances)
+        });
+        let start = clock.values()[lo];
+        let span = clock.values()[hi] - start;
+        AnchorTarget {
+            surface: self,
+            lo: left,
+            hi: right,
+            alpha: ((clock.eval(t) - start) / span).clamp(0.0, 1.0),
+        }
     }
 
     #[inline]

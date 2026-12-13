@@ -63,11 +63,45 @@ impl Surface {
 }
 
 #[test]
+fn interleaved_calendar_checks_only_the_shared_interior() -> crate::Result<()> {
+    let mut chain = load_fixture("syn_futures_style_margin");
+    chain.expiries[0].delivery = Some("A".into());
+    chain.expiries[2] = chain.expiries[0].clone();
+    chain.expiries[2].maturity = 0.6;
+    chain.expiries[2].label = None;
+    let fit = unfold(&chain)?.surface;
+
+    // The unrelated middle expiry would swamp the 1/32 interior crossing at x = 1.
+    let surface = Surface::new(
+        SplineSolution {
+            x_grid: vec![0.5, 1.5],
+            h: vec![1.0],
+            c_nodes: vec![0.625, 0.125, 0.5, 0.0, 0.65625, 0.15625],
+            f_nodes: vec![0.0, 0.0, 0.0, 0.0, 0.5, 0.5],
+            raw_min_density: 0.0,
+            tails: TailParameters {
+                alpha: 3.0,
+                lambda: 4.0,
+            },
+        },
+        fit.carry,
+        fit.prior,
+        fit.spec,
+        fit.quote_selection,
+        fit.default_min_tree_steps,
+    );
+    let check = crate::audit_surface(&surface, None, 1e-6, 0.0)?.calendar;
+    assert_eq!(check.and_then(|c| c.max_violation), Some(1.0 / 32.0));
+    Ok(())
+}
+
+#[test]
 fn raw_minimum_only_uses_density_columns_of_the_current_solve() {
     let grid = SplineGrid {
         x: &[0.8, 1.2],
         h: &[0.4],
         n_expiries: 2,
+        calendar_pairs: &[(0, 1)],
     };
     let mut calls = [0.0; 4];
     let mut densities = [0.0; 4];
@@ -280,20 +314,22 @@ fn anchor_interpolates_between_expiries_and_clamps_outside() -> crate::Result<()
     let x = 1.05;
     let first = surface.normalized_call_at_expiry(0, x);
     let last = surface.normalized_call_at_expiry(1, x);
-    let anchor = |t| surface.normalized_call_clamped(x, t);
+    let anchor = |t| surface.group_anchor(0, t).call(x);
     assert!(first < last);
     assert_eq!(anchor(0.1), first);
     assert_eq!(anchor(0.25), first);
     assert_eq!(anchor(0.75), last);
     assert_eq!(anchor(1.0), last);
+    assert!(surface.anchor_clocks[0].get().is_none());
     // With two expiries the ATM variance clock is linear in maturity.
     assert!((anchor(0.5) - 0.5 * (first + last)).abs() < 1e-12);
+    assert!(surface.anchor_clocks[0].get().is_some());
 
     chain.expiries.truncate(1);
     let single = unfold(&chain)?.surface;
     let only = single.normalized_call_at_expiry(0, x);
     for t in [0.1, 0.25, 1.0] {
-        assert_eq!(single.normalized_call_clamped(x, t), only);
+        assert_eq!(single.group_anchor(0, t).call(x), only);
     }
     Ok(())
 }

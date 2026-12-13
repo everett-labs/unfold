@@ -159,13 +159,13 @@ impl<'a, 'py> Record<'a, 'py> {
             .transpose()
     }
 
-    fn label(&self) -> PyResult<Option<String>> {
+    fn optional_string(&self, key: &str) -> PyResult<Option<String>> {
         self.data
-            .get_item("label")?
+            .get_item(key)?
             .filter(|v| !v.is_none())
             .map(|v| {
                 v.extract().map_err(|err| {
-                    context(v.py(), err, format!("{}.label must be a string", self.path))
+                    context(v.py(), err, format!("{}.{key} must be a string", self.path))
                 })
             })
             .transpose()
@@ -188,7 +188,7 @@ fn quote(value: &Bound<'_, PyAny>, path: &str) -> PyResult<Quote> {
         bid: q.optional_number("bid")?,
         ask: q.optional_number("ask")?,
         tick: q.optional_number("tick")?,
-        label: q.label()?,
+        label: q.optional_string("label")?,
     })
 }
 
@@ -197,12 +197,13 @@ fn expiry(value: &Bound<'_, PyAny>, i: usize) -> PyResult<ExpiryQuotes> {
     let e = Record::new(
         value,
         &path,
-        &["maturity", "public_forward", "label", "quotes"],
+        &["maturity", "public_forward", "label", "delivery", "quotes"],
     )?;
     Ok(ExpiryQuotes {
         maturity: e.number("maturity")?,
+        delivery: e.optional_string("delivery")?,
         public_forward: e.optional_number("public_forward")?,
-        label: e.label()?,
+        label: e.optional_string("label")?,
         quotes: rows(&e.required("quotes")?, &format!("{path}.quotes"))?
             .enumerate()
             .map(|(j, row)| quote(&row?, &format!("{path}.quotes[{j}]")))
@@ -232,7 +233,7 @@ pub(crate) fn chain(input: &Bound<'_, PyAny>) -> PyResult<OptionChain> {
         spec: pythonize::depythonize(&spec).map_err(|err| invalid(err.to_string()))?,
         tick: c.number("tick")?,
         spot_ref: c.optional_number("spot_ref")?,
-        label: c.label()?,
+        label: c.optional_string("label")?,
         expiries: rows(&c.required("expiries")?, "expiries")?
             .enumerate()
             .map(|(i, row)| expiry(&row?, i))
