@@ -195,10 +195,13 @@ impl Constraints {
     ) {
         let mut by_expiry = vec![BTreeMap::new(); grid.n_expiries];
         for (row, &premium) in chain.rows.iter().zip(premiums) {
-            by_expiry[row.expiry].insert(
-                (row.strike.to_bits(), row.kind == OptionKind::Call),
-                premium,
-            );
+            let (call, put) = by_expiry[row.expiry]
+                .entry(row.strike.to_bits())
+                .or_insert((None, None));
+            match row.kind {
+                OptionKind::Call => *call = Some(premium),
+                OptionKind::Put => *put = Some(premium),
+            }
         }
 
         for (j, pair) in by_expiry.windows(2).enumerate() {
@@ -206,8 +209,8 @@ impl Constraints {
             let far_prepaid = carry.a[j + 1];
             let inv_near = 1.0 / near_prepaid;
             let ratio = far_prepaid * inv_near;
-            for (&(strike_bits, is_call), &near_premium) in &pair[0] {
-                let Some(&far_premium) = pair[1].get(&(strike_bits, is_call)) else {
+            for (&strike_bits, &(near_call, near_put)) in &pair[0] {
+                let Some(&(far_call, far_put)) = pair[1].get(&strike_bits) else {
                     continue;
                 };
                 let strike = f64::from_bits(strike_bits);
@@ -216,20 +219,22 @@ impl Constraints {
                 if !grid.contains(near_x) || !grid.contains(far_x) {
                     continue;
                 }
+
+                // Put parity changes only the bound, so the tighter side implies both rows.
+                let call = near_call.zip(far_call).map(|(near, far)| far - near);
                 // A frozen exercise premium on a deep ITM put can force its paired OTM call
                 // higher on every pass when immediate exercise is optimal.
-                if !is_call && far_x > 1.03 {
+                let put = near_put
+                    .zip(far_put)
+                    .filter(|_| far_x <= 1.03)
+                    .map(|(near, far)| {
+                        let parity_shift =
+                            far_prepaid * (far_x - 1.0) - near_prepaid * (near_x - 1.0);
+                        (far - near) + parity_shift
+                    });
+                let Some(rhs) = call.into_iter().chain(put).reduce(f64::min) else {
                     continue;
-                }
-
-                // Price = A * c(x) + exercise premium, plus A * (x - 1) for puts.
-                // Divide both sides by the near expiry's prepaid forward A.
-                let parity_shift = if is_call {
-                    0.0
-                } else {
-                    far_prepaid * (far_x - 1.0) - near_prepaid * (near_x - 1.0)
                 };
-                let rhs = (far_premium - near_premium) + parity_shift;
                 let near = grid.call_terms(j, grid.basis(near_x));
                 let far = grid
                     .call_terms(j + 1, grid.basis(far_x))
@@ -261,6 +266,12 @@ mod tests {
     use super::SplineGrid;
     use super::SplineQuote;
     use super::TailParameters;
+    use crate::ContractSpec;
+    use crate::ExerciseStyle::American;
+    use crate::ExpiryQuotes;
+    use crate::OptionChain;
+    use crate::Quote;
+    use crate::carry::estimate_carry;
     use crate::spline_qp::find_subinterval_calendar_violations;
 
     const GRID: SplineGrid<'static> = SplineGrid {
@@ -273,6 +284,43 @@ mod tests {
         alpha: 3.0,
         lambda: 4.0,
     };
+
+    #[test]
+    fn american_calendar_keeps_the_tightest_eligible_bound_in_strike_order() -> crate::Result<()> {
+        let quotes = vec![
+            Quote::call(104.0, 1.0, 2.0),
+            Quote::put(104.0, 5.0, 6.0),
+            Quote::put(75.0, 1.0, 2.0),
+            Quote::call(103.0, 2.0, 3.0),
+            Quote::put(103.0, 5.0, 6.0),
+            Quote::call(100.0, 4.0, 5.0),
+            Quote::put(100.0, 4.0, 5.0),
+            Quote::call(40.0, 60.0, 61.0),
+        ];
+        let input = OptionChain::new(
+            ContractSpec::linear_spot(American),
+            0.01,
+            vec![
+                ExpiryQuotes::new(0.5, quotes.clone()),
+                ExpiryQuotes::new(1.0, quotes),
+            ],
+        );
+        let chain = input.prepare()?;
+        let mut carry = estimate_carry(&chain, None, &Default::default())?;
+        carry.f = vec![100.0, 100.0];
+        carry.a = vec![64.0, 32.0];
+        let near = [1.0; 8];
+        let far = [4.0, 0.0, 2.0, 2.0, 2.0, 0.5, 1.0, 0.0];
+        let mut constraints = Constraints::new(GRID, TAILS, 0);
+        let start = constraints.rows.rhs().len();
+        constraints.american_calendars(GRID, &chain, &carry, &[near, far].concat());
+
+        // 75 has only a put, 100 binds on the call, 103 on the put after parity.
+        // At 104 the tighter put is excluded. 40 is outside the spline grid.
+        let bounds = [1.0 + 8.0, -0.5, 1.0 - 32.0 * (1.03 - 1.0), 3.0];
+        assert_eq!(&constraints.rows.rhs()[start..], &bounds.map(|b| b / 64.0));
+        Ok(())
+    }
 
     #[test]
     fn calendar_cut_catches_a_crossing_between_ordered_knots() {

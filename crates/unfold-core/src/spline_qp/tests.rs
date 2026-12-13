@@ -28,7 +28,11 @@ use crate::OptionKind::Put;
 use crate::Quote;
 use crate::QuoteSelection;
 use crate::Surface;
+use crate::american::TERMINAL_HITS;
+use crate::american::TerminalPrices;
+use crate::audit_surface;
 use crate::black::black_price;
+use crate::evaluate_quote_fit;
 use crate::unfold;
 use crate::unfold_with;
 
@@ -373,6 +377,45 @@ fn atm_total_variance_ignores_interpolation_adjustments() -> crate::Result<()> {
     assert_eq!(w, iv * iv * last.maturity());
     assert!(w < first.atm_total_variance().expect("ATM variance"));
     assert!(surface.adjusted_atm_variances[1] > surface.adjusted_atm_variances[0]);
+    Ok(())
+}
+
+#[test]
+fn terminal_prices_match_standalone_audit_and_scoring() -> crate::Result<()> {
+    let chain = load_fixture("syn_american_discrete_div");
+    for (steps, expected_hits) in [(75, 4), (200, 0)] {
+        let mut config = FitConfig::default();
+        config.american.min_tree_steps = steps;
+        TERMINAL_HITS.set(0);
+        let fit = Engine::new(config)?.fit(&chain)?;
+        // Only the last two expiries share a strike (77.2), with both calls and puts.
+        assert_eq!(TERMINAL_HITS.get(), expected_hits);
+        let audit = audit_surface(&fit.surface, Some(&chain), 1e-6, 1e-3)?;
+        let metrics = evaluate_quote_fit(&fit.surface, &chain, 1e-4)?;
+        assert_eq!(TERMINAL_HITS.get(), expected_hits);
+        // Round-trippable float encodings distinguish even the sign of zero.
+        assert_eq!(
+            serde_json::to_string(&fit.audit.expect("audit")).unwrap(),
+            serde_json::to_string(&audit).unwrap()
+        );
+        assert_eq!(
+            serde_json::to_string(&fit.diagnostics.quote_fit).unwrap(),
+            serde_json::to_string(&metrics).unwrap()
+        );
+
+        // An in-spread price can change without affecting the aggregate metrics.
+        let mut cache = TerminalPrices::new(&fit.surface);
+        for expiry in fit.surface.expiries().skip(3) {
+            let coarse = expiry.pricer().with_min_tree_steps(75)?;
+            let scoring = expiry.pricer();
+            for kind in [Call, Put] {
+                let cached = coarse.audit_price(kind, 77.2, Some(&mut cache))?;
+                assert_eq!(cached.to_bits(), coarse.price(kind, 77.2)?.to_bits());
+                let scored = scoring.scoring_price(kind, 77.2, Some(&cache))?;
+                assert_eq!(scored.to_bits(), scoring.price(kind, 77.2)?.to_bits());
+            }
+        }
+    }
     Ok(())
 }
 

@@ -20,12 +20,14 @@ mod grid;
 mod rollback;
 
 use std::alloc::Layout;
+use std::collections::BTreeMap;
 
 use exn::bail;
 
 use crate::carry::CarryCurve;
 use crate::carry::CashDividend;
 use crate::carry::TreeSchedule;
+use crate::chain::OptionKind;
 use crate::error::Result;
 use crate::error::UnfoldError;
 use crate::spline_qp::Surface;
@@ -152,6 +154,62 @@ impl<'a> TreeMarket<'a> {
             }
         };
         inputs.prepare()
+    }
+}
+
+#[cfg(test)]
+thread_local! {
+    pub(crate) static TERMINAL_HITS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// Contract-unit baseline prices on one final surface. Refinement pricers
+/// stay independent even if the configured minimum happens to be 200 or 201.
+pub(crate) struct TerminalPrices<'a> {
+    market: TreeMarket<'a>,
+    trees: BTreeMap<(usize, usize), TerminalTree>,
+}
+
+impl<'a> TerminalPrices<'a> {
+    pub fn new(surface: &'a Surface) -> Self {
+        Self {
+            market: TreeMarket::new(surface.carry(), surface),
+            trees: BTreeMap::new(),
+        }
+    }
+
+    pub fn for_audit(&mut self, j: usize, min_steps: usize) -> &mut TerminalTree {
+        self.trees
+            .entry((j, min_steps))
+            .or_insert_with(|| TerminalTree {
+                tree: self.market.for_expiry(j, min_steps),
+                prices: BTreeMap::new(),
+            })
+    }
+
+    // Each validated quote occurs once. No need to retain scoring-only trees or prices.
+    pub fn for_scoring(&self, j: usize, min_steps: usize) -> Option<&TerminalTree> {
+        self.trees.get(&(j, min_steps))
+    }
+}
+
+pub(crate) struct TerminalTree {
+    pub tree: ExerciseTree,
+    prices: BTreeMap<(u64, bool), f64>,
+}
+
+impl TerminalTree {
+    pub fn get(&self, kind: OptionKind, strike: f64) -> Option<f64> {
+        let price = *self
+            .prices
+            .get(&(strike.to_bits(), kind == OptionKind::Call))?;
+        #[cfg(test)]
+        TERMINAL_HITS.set(TERMINAL_HITS.get() + 1);
+        Some(price)
+    }
+
+    pub fn insert(&mut self, kind: OptionKind, strike: f64, price: f64) {
+        self.prices
+            .insert((strike.to_bits(), kind == OptionKind::Call), price);
     }
 }
 
