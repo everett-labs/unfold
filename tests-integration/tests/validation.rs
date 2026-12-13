@@ -43,6 +43,7 @@ use unfold_core::Result;
 use unfold_core::SettlementKind::Inverse;
 use unfold_core::SettlementKind::Linear;
 use unfold_core::SolverStatus;
+use unfold_core::Surface;
 use unfold_core::Timing;
 use unfold_core::UnderlyingKind::Futures;
 use unfold_core::UnderlyingKind::Spot;
@@ -1724,52 +1725,118 @@ fn test_quote_selection_rejects_all_for_inverse() {
 }
 
 #[test]
-fn test_quote_selection_preserves_european_carry_and_drives_evaluation() -> Result<()> {
-    for name in ["EXT_BIMODAL_EVENT", "SYN_FUTURES_STYLE_MARGIN"] {
-        let chain = load_fixture(name);
-        let fit = |quote_selection| {
-            unfold_with(
-                &chain,
-                &FitConfig {
-                    quote_selection,
-                    ..FitConfig::default()
-                },
-            )
+fn test_quote_selection_controls_whether_an_itm_call_moves_the_fit() -> Result<()> {
+    // The pairs anchor the forward at 100. The 95 call has no put to affect carry.
+    let chain = |shift| {
+        let quotes = vec![
+            Quote::call(90.0, 10.99, 11.01),
+            Quote::put(90.0, 0.99, 1.01),
+            Quote::call(95.0, 6.99 + shift, 7.01 + shift),
+            Quote::call(100.0, 3.99, 4.01),
+            Quote::put(100.0, 3.99, 4.01),
+            Quote::call(110.0, 0.99, 1.01),
+            Quote::put(110.0, 10.99, 11.01),
+        ];
+        OptionChain::new(
+            ContractSpec::linear_spot(European),
+            0.01,
+            vec![ExpiryQuotes::new(0.25, quotes)],
+        )
+    };
+    let shift = 0.25;
+    let price_change = |quote_selection| -> Result<f64> {
+        let cfg = FitConfig {
+            quote_selection,
+            ..FitConfig::default()
         };
-        let all = fit(QuoteSelection::All)?;
-        let otm = fit(QuoteSelection::OtmOnly)?;
-        assert_eq!(all.surface.quote_selection(), QuoteSelection::All);
-        assert_eq!(otm.surface.quote_selection(), QuoteSelection::OtmOnly);
-        assert_eq!(
-            all.surface.carry().forwards(),
-            otm.surface.carry().forwards()
-        );
-        assert_eq!(
-            all.surface.carry().discount_factors(),
-            otm.surface.carry().discount_factors()
-        );
-        let mut n_all = 0;
-        let mut n_otm = 0;
-        for (e, &f) in chain.expiries.iter().zip(all.surface.carry().forwards()) {
-            for q in e.quotes.iter().filter(|q| q.has_bid_and_ask()) {
-                n_all += 1;
-                if (q.kind == OptionKind::Call) == (q.strike / f >= 1.0 - 1e-12) {
-                    n_otm += 1;
-                }
-            }
+        let before = unfold_with(&chain(0.0), &cfg)?.surface;
+        let after = unfold_with(&chain(shift), &cfg)?.surface;
+        let a = before.expiry(0).unwrap();
+        let b = after.expiry(0).unwrap();
+        assert!(a.forward() > 95.0);
+        assert_eq!(a.forward(), b.forward());
+        assert_eq!(a.discount_factor().unwrap(), b.discount_factor().unwrap());
+        Ok(b.european_price(Call, 95.0)? - a.european_price(Call, 95.0)?)
+    };
+    assert_eq!(price_change(QuoteSelection::OtmOnly)?, 0.0);
+    assert!(price_change(QuoteSelection::All)? > shift / 2.0);
+    Ok(())
+}
+
+#[test]
+fn test_quote_selection_preserves_european_carry_and_drives_evaluation() -> Result<()> {
+    for name in [
+        "EXT_BIMODAL_EVENT",
+        "SYN_FUTURES_STYLE_MARGIN",
+        "SYN_AMERICAN_DISCRETE_DIV",
+        "EXT_LIMIT_UP_FUT",
+    ] {
+        let chain = load_fixture(name);
+        let (all, n_all) = check_quote_selection(name, &chain, QuoteSelection::All)?;
+        let (otm, n_otm) = check_quote_selection(name, &chain, QuoteSelection::OtmOnly)?;
+        assert!(n_otm > 0 && n_otm < n_all, "{name}");
+        // Only American contracts feed the fitted exercise premiums back into carry.
+        if chain.spec.exercise() == European {
+            assert_eq!(all.carry().forwards(), otm.carry().forwards(), "{name}");
+            assert_eq!(
+                all.carry().discount_factors(),
+                otm.carry().discount_factors(),
+                "{name}"
+            );
         }
-        assert!(n_otm > 0 && n_otm < n_all);
-        assert_eq!(all.diagnostics.quote_fit.n_evaluated_quotes, n_all);
-        assert_eq!(otm.diagnostics.quote_fit.n_evaluated_quotes, n_otm);
-        assert_eq!(
-            evaluate_quote_fit(&otm.surface, &chain, 0.0)?.n_evaluated_quotes,
-            n_otm
-        );
-        println!(
-            "{name} evaluated quotes: All={n_all}, OtmOnly={n_otm}, forwards and discounts unchanged"
-        );
+        println!("{name} evaluated quotes: All={n_all}, OtmOnly={n_otm}");
     }
     Ok(())
+}
+
+fn check_quote_selection(
+    name: &str,
+    chain: &OptionChain,
+    quote_selection: QuoteSelection,
+) -> Result<(Surface, usize)> {
+    let cfg = FitConfig {
+        quote_selection,
+        ..FitConfig::default()
+    };
+    let fit = unfold_with(chain, &cfg)?;
+    let surface = &fit.surface;
+    assert_eq!(surface.quote_selection(), quote_selection, "{name}");
+    assert_eq!(surface.n_expiries(), chain.expiries.len());
+
+    let expected = chain
+        .expiries
+        .iter()
+        .zip(surface.expiries())
+        .map(|(input, expiry)| {
+            assert_eq!(input.maturity, expiry.maturity());
+            count_qualifying_quotes(&input.quotes, expiry.forward(), quote_selection)
+        })
+        .sum();
+    assert_eq!(
+        fit.diagnostics.quote_fit.n_evaluated_quotes, expected,
+        "{name} {quote_selection:?}"
+    );
+    assert_eq!(
+        evaluate_quote_fit(surface, chain, 0.0)?.n_evaluated_quotes,
+        expected,
+        "{name} {quote_selection:?}"
+    );
+    Ok((fit.surface, expected))
+}
+
+fn count_qualifying_quotes(quotes: &[Quote], forward: f64, selection: QuoteSelection) -> usize {
+    let cutoff = forward * (1.0 - 1e-12);
+    quotes
+        .iter()
+        .filter(|q| q.bid.is_some() && q.ask.is_some())
+        .filter(|q| {
+            selection == QuoteSelection::All
+                || match q.kind {
+                    Call => q.strike >= cutoff,
+                    Put => q.strike < cutoff,
+                }
+        })
+        .count()
 }
 
 #[test]

@@ -159,14 +159,25 @@ mod tests {
 
     #[test]
     fn solver_status_requires_convergence_and_finite_values() {
-        let checked = |status, x| SolverStatus::checked("test", status, 1, &[x]);
+        let checked =
+            |status, x: &[f64]| SolverStatus::checked("test", status, 1, x).map_err(|e| e.kind());
+        let failure = Err(crate::ErrorKind::SolverFailure);
         for (status, expected) in [
             (ClarabelStatus::Solved, SolverStatus::Solved),
             (ClarabelStatus::AlmostSolved, SolverStatus::AlmostSolved),
         ] {
-            assert_eq!(checked(status, 0.0).expect("accepted status"), expected);
-            assert!(checked(status, f64::NAN).is_err());
+            assert_eq!(checked(status, &[0.0, -1.0, 2.0]), Ok(expected));
+            for bad in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+                assert_eq!(checked(status, &[bad]), failure);
+                assert_eq!(checked(status, &[0.0, bad, 2.0]), failure);
+            }
         }
-        assert!(checked(ClarabelStatus::MaxIterations, 0.0).is_err());
+        for status in [
+            ClarabelStatus::MaxIterations,
+            ClarabelStatus::PrimalInfeasible,
+            ClarabelStatus::NumericalError,
+        ] {
+            assert_eq!(checked(status, &[0.0]), failure);
+        }
     }
 }

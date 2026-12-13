@@ -447,6 +447,21 @@ fn implied_yields(
 #[cfg(test)]
 mod tests {
     use super::DividendSchedule;
+    use super::TreeSchedule;
+
+    impl<'a> TreeSchedule<'a> {
+        pub(crate) fn zero_yield_for_test(
+            times: &'a [f64],
+            log_discounts: Vec<f64>,
+            spot: f64,
+        ) -> Self {
+            Self {
+                times,
+                log_discounts,
+                log_prepaid: vec![spot.ln(); times.len()],
+            }
+        }
+    }
 
     #[test]
     fn dividend_windows_skip_gaps_and_reuse_cash_amounts_across_expiries() {
