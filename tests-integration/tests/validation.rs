@@ -1725,6 +1725,45 @@ fn test_quote_selection_rejects_all_for_inverse() {
 }
 
 #[test]
+fn test_quote_selection_controls_whether_an_itm_call_moves_the_fit() -> Result<()> {
+    // The pairs anchor the forward at 100. The 95 call has no put to affect carry.
+    let chain = |shift| {
+        let quotes = vec![
+            Quote::call(90.0, 10.99, 11.01),
+            Quote::put(90.0, 0.99, 1.01),
+            Quote::call(95.0, 6.99 + shift, 7.01 + shift),
+            Quote::call(100.0, 3.99, 4.01),
+            Quote::put(100.0, 3.99, 4.01),
+            Quote::call(110.0, 0.99, 1.01),
+            Quote::put(110.0, 10.99, 11.01),
+        ];
+        OptionChain::new(
+            ContractSpec::linear_spot(European),
+            0.01,
+            vec![ExpiryQuotes::new(0.25, quotes)],
+        )
+    };
+    let shift = 0.25;
+    let price_change = |quote_selection| -> Result<f64> {
+        let cfg = FitConfig {
+            quote_selection,
+            ..FitConfig::default()
+        };
+        let before = unfold_with(&chain(0.0), &cfg)?.surface;
+        let after = unfold_with(&chain(shift), &cfg)?.surface;
+        let a = before.expiry(0).unwrap();
+        let b = after.expiry(0).unwrap();
+        assert!(a.forward() > 95.0);
+        assert_eq!(a.forward(), b.forward());
+        assert_eq!(a.discount_factor().unwrap(), b.discount_factor().unwrap());
+        Ok(b.european_price(Call, 95.0)? - a.european_price(Call, 95.0)?)
+    };
+    assert_eq!(price_change(QuoteSelection::OtmOnly)?, 0.0);
+    assert!(price_change(QuoteSelection::All)? > shift / 2.0);
+    Ok(())
+}
+
+#[test]
 fn test_quote_selection_preserves_european_carry_and_drives_evaluation() -> Result<()> {
     for name in [
         "EXT_BIMODAL_EVENT",
