@@ -47,6 +47,16 @@ impl Surface {
         alpha: f64,
         lambda: f64,
     ) -> Self {
+        Self::two_knot_with_raw_min_for_test(calls, density, alpha, lambda, density.min(1.0))
+    }
+
+    pub(crate) fn two_knot_with_raw_min_for_test(
+        calls: [f64; 2],
+        density: f64,
+        alpha: f64,
+        lambda: f64,
+        raw_min_density: f64,
+    ) -> Self {
         let fit = unfold(&load_fixture("ext_bimodal_event"))
             .expect("fit")
             .surface;
@@ -56,7 +66,7 @@ impl Surface {
                 h: vec![1.0],
                 c_nodes: vec![0.5, 0.0, calls[0], calls[1]],
                 f_nodes: vec![1.0, 1.0, density, density],
-                raw_min_density: density.min(1.0),
+                raw_min_density,
                 tails: TailParameters { alpha, lambda },
             },
             fit.carry,

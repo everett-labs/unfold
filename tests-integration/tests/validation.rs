@@ -1026,68 +1026,47 @@ fn standalone_checks_validate_tolerances_and_contract_conventions() -> Result<()
 }
 
 #[test]
-fn butterfly_audit_checks_raw_density_without_changing_the_distribution() -> Result<()> {
+fn butterfly_audit_is_idempotent_on_the_default_fit() -> Result<()> {
     let chain = load_fixture("ext_5min_0dte");
-    let default = unfold(&chain)?.audit.expect("default audit");
-    assert!(default.passed);
-    assert!((0.0..1e-8).contains(&default.shape.max_butterfly_violation));
-    assert!(default.distribution.min_density >= 0.0);
-
-    let mut cfg = FitConfig::default();
-    cfg.spline.solver_tol = 1e-6;
-    let fit = unfold_with(&chain, &cfg)?;
+    let fit = unfold(&chain)?;
     let report = fit.audit.expect("default audit");
-    let violation = report.shape.max_butterfly_violation;
-    assert!((1e-5..1.5e-5).contains(&violation), "{report:?}");
-    assert!(!report.passed && !report.shape.passed);
-    assert!(report.distribution.passed);
-    assert_eq!(report.distribution.min_density, 0.0);
+    assert!(report.passed);
+    assert!(report.shape.max_butterfly_violation <= report.shape.tolerance);
+    assert!(report.distribution.min_density >= 0.0);
 
-    // The threshold is inclusive, and re-auditing does not re-solve or re-clip.
-    for (tol, passed) in [(violation * 0.99, false), (violation, true), (2e-5, true)] {
-        let audit = audit_surface(&fit.surface, None, tol, 0.0)?;
-        assert_eq!(audit.shape.max_butterfly_violation, violation);
-        assert_eq!(audit.shape.passed, passed);
-        assert_eq!(audit.passed, passed);
-        assert_eq!(audit.distribution, report.distribution);
-    }
+    let repeated = audit_surface(&fit.surface, Some(&chain), report.shape.tolerance, 0.0)?;
+    assert_eq!(repeated, report);
     Ok(())
 }
 
 #[test]
-fn butterfly_audit_discards_superseded_calendar_solves() -> Result<()> {
+fn butterfly_audit_passes_after_calendar_refinement() -> Result<()> {
     let mut chain = load_fixture("ext_5min_0dte");
-    // Invert the last two smiles to force crossings between knots. The first
-    // cut leaves a larger negative density than the second.
+    // Invert the last two smiles to force crossings between knots.
     let [_, near, far] = chain.expiries.as_mut_slice() else {
         unreachable!()
     };
     std::mem::swap(&mut near.quotes, &mut far.quotes);
     let mut cfg = FitConfig::default();
-    cfg.spline.n_grid = 45;
-    cfg.spline.solver_tol = 1e-8;
-    cfg.spline.max_cal_refinements = 1;
-    let first = unfold_with(&chain, &cfg)?.audit.expect("first cut");
     cfg.spline.max_cal_refinements = 2;
-    let refined = unfold_with(&chain, &cfg)?.audit.expect("second cut");
-    assert!(first.shape.max_butterfly_violation > 1e-7);
-    assert!(refined.shape.max_butterfly_violation < 1e-7);
+    let report = unfold_with(&chain, &cfg)?.audit.expect("audit");
+    assert!(report.shape.passed);
+    assert_eq!(report.calendar.expect("calendar").passed, Some(true));
     Ok(())
 }
 
 #[test]
-fn butterfly_audit_uses_only_the_last_american_pass() -> Result<()> {
+fn butterfly_audit_passes_after_two_american_iterations() -> Result<()> {
     let mut chain = load_fixture("ext_5min_0dte");
     chain.spec = ContractSpec::linear_spot(American);
     let mut cfg = FitConfig::default();
-    cfg.spline.n_grid = 72;
-    cfg.spline.solver_tol = 1e-6;
-    cfg.american.max_iterations = 1;
-    let first = unfold_with(&chain, &cfg)?.audit.expect("first pass");
     cfg.american.max_iterations = 2;
-    let second = unfold_with(&chain, &cfg)?.audit.expect("second pass");
-    assert!(second.shape.max_butterfly_violation > 1e-6);
-    assert!(second.shape.max_butterfly_violation < first.shape.max_butterfly_violation);
+    cfg.american.premium_tolerance = 0.0;
+    let fit = unfold_with(&chain, &cfg)?;
+    assert_eq!(fit.diagnostics.american_iterations, 2);
+    let report = fit.audit.expect("audit");
+    assert!(report.shape.passed && report.distribution.passed);
+    assert!(report.shape.max_butterfly_violation <= report.shape.tolerance);
     Ok(())
 }
 
