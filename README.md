@@ -1,6 +1,6 @@
 # Unfold
 
-Unfold turns raw option bids and asks into an arbitrage-free price surface and a price distribution for each expiry. With paired calls and puts, it needs no external forward curve or quoted volatilities.
+Unfold turns raw option bids and asks into an arbitrage-free price surface and a risk-neutral price distribution for each expiry. With paired calls and puts, it needs no external forward curve or quoted volatilities.
 
 [![CI][ci-badge]][ci-url] [![crates.io][crates-badge]][crates-url] [![npm][npm-badge]][npm-url] [![PyPI][pypi-badge]][pypi-url] [![docs.rs][docs-badge]][docs-url] [![Rust 1.85 or later][msrv-badge]][msrv-url] [![Apache-2.0 license][license-badge]][license-url]
 
@@ -10,19 +10,17 @@ Unfold turns raw option bids and asks into an arbitrage-free price surface and a
   <img alt="Call and put bids and asks imply a 120-day forward of $98.59 and a 25.8% risk-neutral probability of finishing below $90." src="docs/images/option-chain.png">
 </picture>
 
-## What you can recover
+## Packages
 
-A single fit recovers implied volatility, interest rates, and discrete cash dividends across expiries from the quoted spreads. Each expiry’s distribution shows the central price range and how the probability of a large drop compares with that of a large rise.
+All three packages use the same Rust engine. The JavaScript package runs in Node.js and browsers through WebAssembly.
 
-<picture>
-  <source media="(prefers-color-scheme: dark)" srcset="docs/images/volatility-carry-dark.png">
-  <source media="(prefers-color-scheme: light)" srcset="docs/images/volatility-carry.png">
-  <img alt="The smile crosses the displayed bid/ask bars. An implied $2.36 dividend falls between 60d and 120d. The 50% and 80% price ranges widen with expiry. At 365d, log returns below −20% and above +20% from the forward have probabilities of 28.8% and 23.4%." src="docs/images/volatility-carry.png">
-</picture>
+| Language | Package | Install | Documentation |
+| --- | --- | --- | --- |
+| Rust | [`unfold-core`][crates-url] | `cargo add unfold-core` | [docs.rs][docs-url] · [Source](crates/unfold-core) |
+| Python | [`unfold-py`][pypi-url] | `pip install unfold-py` | [Python guide](bindings/python/README.md) |
+| JavaScript / TypeScript | [`@everett-labs/unfold-js`][npm-url] | `npm install @everett-labs/unfold-js` | [JS/TS guide](bindings/wasm/README.md) |
 
 ## Quick start
-
-Fit five call–put pairs, price the unquoted strike of 102.5, and query the 90-day distribution.
 
 ```rust
 use unfold_core::ExerciseStyle::European;
@@ -65,32 +63,52 @@ fn main() -> unfold_core::Result<()> {
 }
 ```
 
-Run [the example](crates/unfold-core/examples/quickstart.rs) with `cargo run --example quickstart` to print the results. For multiple expiries, see the `input` field in [`syn_american_discrete_div.json`](fixtures/syn_american_discrete_div.json).
+Run the example in [Rust](crates/unfold-core/examples/quickstart.rs) (`cargo run --example quickstart`), [Python](bindings/python/examples/quickstart.py), or [TypeScript](bindings/wasm/examples/quickstart.ts).
+
+## Across expiries
+
+A single fit recovers volatility smiles, interest rates, and discrete cash dividends from quoted spreads.
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/images/volatility-carry-dark.png">
+  <source media="(prefers-color-scheme: light)" srcset="docs/images/volatility-carry.png">
+  <img alt="The smile crosses the displayed bid/ask bars. An implied $2.36 dividend falls between 60d and 120d. The 50% and 80% price ranges widen with expiry. At 365d, log returns below −20% and above +20% from the forward have probabilities of 28.8% and 23.4%." src="docs/images/volatility-carry.png">
+</picture>
+
+The [Python](bindings/python/examples/carry.py) and [TypeScript](bindings/wasm/examples/carry.ts) carry examples use the same [American dividend fixture](fixtures/syn_american_discrete_div.json).
 
 ## Supported contracts
 
-| Example | `ContractSpec` constructor |
+| Contract | Rust constructor |
 | --- | --- |
-| US equities | `ContractSpec::linear_spot(American)` |
-| SPX, ETF options on SSE and SZSE | `ContractSpec::linear_spot(European)` |
-| VIX, CFFEX index options, linear crypto | `ContractSpec::linear_futures(European, Upfront)` |
-| American futures options | `ContractSpec::linear_futures(American, Upfront)` |
-| European futures options with daily margining | `ContractSpec::linear_futures(European, FuturesStyle)` |
-| American futures options with daily margining | `ContractSpec::linear_futures(American, FuturesStyle)` |
-| Inverse crypto | `ContractSpec::inverse_spot()` |
+| US equity options | `ContractSpec::linear_spot(ExerciseStyle::American)` |
+| SPX options and ETF options on SSE and SZSE | `ContractSpec::linear_spot(ExerciseStyle::European)` |
+| VIX options, CFFEX index options, and linear crypto options | `ContractSpec::linear_futures(ExerciseStyle::European, PremiumStyle::Upfront)` |
+| American futures options with upfront premiums | `ContractSpec::linear_futures(ExerciseStyle::American, PremiumStyle::Upfront)` |
+| European futures options with daily margining | `ContractSpec::linear_futures(ExerciseStyle::European, PremiumStyle::FuturesStyle)` |
+| American futures options with daily margining | `ContractSpec::linear_futures(ExerciseStyle::American, PremiumStyle::FuturesStyle)` |
+| European inverse crypto options | `ContractSpec::inverse_spot()` |
 
 ## How it works
 
-1. **Infer carry.** Paired call and put spreads bound forwards and discount factors through put–call parity. Unfold solves for both across expiries, together with discrete cash dividend steps on spot chains. An L1 penalty limits the influence of conflicting quotes.
-2. **Fit the surface.** One sparse convex quadratic program fits $C^2$ cubic call-price splines across expiries. It penalizes prices outside the quoted spreads and enforces butterfly convexity across strikes and calendar monotonicity at fixed forward moneyness. For American options, a binomial tree estimates the early-exercise premium. The engine removes that premium and refits until the estimates stabilize or the iteration limit is reached.
-3. **Recover density and audit.** The spline curvature and analytic tails give a continuous risk-neutral density with total probability one and mean equal to the forward. An independent audit checks these moments, strike monotonicity and convexity, and calendar ordering between expiries.
+1. **Infer carry.** Unfold uses put–call parity to estimate forwards and, where possible, discount factors from paired call and put spreads. For linear spot options, it also infers discrete cash dividends between expiries.
+
+2. **Fit an arbitrage-free surface.** A sparse convex quadratic program (QP) fits C² cubic call-price splines across all expiries. It enforces convexity across strikes and calendar ordering at fixed strike-to-forward ratios. The fit penalizes prices below the bid or above the ask, uses the available side of one-sided quotes, and gives less weight to noisy quotes.
+
+   For American options, a binomial tree estimates early exercise premiums. Unfold subtracts those premiums from the quotes and repeats the fit until the estimates stabilize or it reaches the iteration limit.
+
+3. **Recover the density and audit the fit.** The curvature of each spline and its analytic tails give the risk-neutral density. An independent audit checks that total probability is one and the mean equals the forward. It also checks monotonicity and convexity across strikes and calendar ordering across expiries.
 
 ## Development
+
+Run the Rust workspace tests and lint checks from the repository root.
 
 ```bash
 cargo x test --release
 cargo x lint
 ```
+
+Follow the [Python](bindings/python/README.md) and [Wasm](bindings/wasm/README.md) build instructions, then run the [cross-language parity checks](bindings/README.md) to compare both bindings with native Rust.
 
 ## License
 
