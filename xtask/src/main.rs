@@ -12,6 +12,8 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+mod docs;
+
 use std::process::Command as StdCommand;
 
 use clap::Parser;
@@ -27,6 +29,7 @@ impl Command {
     fn run(self) {
         match self.sub {
             SubCommand::Build(cmd) => cmd.run(),
+            SubCommand::CheckDocs => docs::check(),
             SubCommand::Lint(cmd) => cmd.run(),
             SubCommand::Test(cmd) => cmd.run(),
         }
@@ -37,7 +40,9 @@ impl Command {
 enum SubCommand {
     #[clap(about = "Compile workspace packages.")]
     Build(CommandBuild),
-    #[clap(about = "Run format, clippy, TOML, spellcheck, license, and rustdoc checks.")]
+    #[clap(about = "Check README links and registry compatibility.")]
+    CheckDocs,
+    #[clap(about = "Run format, clippy, TOML, spellcheck, license, README, and rustdoc checks.")]
     Lint(CommandLint),
     #[clap(about = "Run workspace tests.")]
     Test(CommandTest),
@@ -78,6 +83,7 @@ struct CommandLint {
 
 impl CommandLint {
     fn run(self) {
+        docs::check();
         run_command(make_clippy_cmd(self.fix));
         run_command(make_format_cmd(self.fix));
         run_command(make_taplo_cmd(self.fix));
