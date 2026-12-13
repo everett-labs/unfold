@@ -14,12 +14,15 @@
 
 //! Synthetic stability and robustness tests for `unfold-core`.
 //!
-//! Verifies:
-//!   1. Conflict Ramp (0.0 -> 2.0 ticks): smooth C1 response, zero cliff across 0.45t -> 0.55t.
-//!   2. Poison Quote Resilience: injecting 3 fat-finger quotes (+45% tight spread) shifts
-//!      active-zone IV by <= 0.35 vp median / <= 1.25 vp max with strict audit PASS.
-//!   3. Bid/Ask Micro-Jitter Lipschitz Stability: +-0.25 tick perturbations shift active-zone IV by
-//!      <= 0.20 vp median / <= 1.00 vp max with strict audit PASS.
+//! Each clean baseline must fit at least 95% of scored quotes within one tick.
+//! Perturbed fits must pass the audit and meet these limits:
+//!   1. Conflict ramp (0 to 2 ticks): IV jumps below 0.35 vp per step and below 0.10 vp from 0.45
+//!      to 0.55 ticks.
+//!   2. Poison quotes (3 low-vol, 2 American, 1 inverse): fitted prices stay below every inflated
+//!      bid and the remaining quotes retain 95% one-tick coverage. Active-zone IV shifts by at most
+//!      0.35 vp median and 1.25 vp maximum.
+//!   3. Bid/ask jitter (±0.25 tick): at least 90% one-tick coverage per seed, with mean median IV
+//!      shift at most 0.20 vp and maximum shift at most 1.00 vp.
 
 use std::fs;
 use std::path::Path;
@@ -33,6 +36,7 @@ use unfold_core::ExpiryQuotes;
 use unfold_core::OptionChain;
 use unfold_core::OptionKind;
 use unfold_core::Quote;
+use unfold_core::evaluate_quote_fit;
 use unfold_core::unfold;
 
 #[derive(Deserialize)]
@@ -141,6 +145,10 @@ fn test_conflict_ramp_smoothness() {
         );
         chain.spot_ref = Some(s0);
         let out = unfold(&chain).expect("ramp unfold");
+        if lv == 0.0 {
+            let pct = out.diagnostics.quote_fit.within_one_tick_pct;
+            assert!(pct >= 95.0, "clean ramp: {pct:.2}% within one tick");
+        }
         assert!(
             out.audit.as_ref().is_some_and(|a| a.passed),
             "audit failed at lv={lv}: {:?}",
@@ -169,10 +177,16 @@ fn test_conflict_ramp_smoothness() {
 
 #[test]
 fn test_poison_quote_resilience() {
-    for fx_name in ["SYN_CRYPTO_INVERSE_PURE", "SYN_AMERICAN_DISCRETE_DIV"] {
+    for (fx_name, expected_picks) in [
+        ("EXT_ULTRA_LOW_VOL", 3),
+        ("SYN_AMERICAN_DISCRETE_DIV", 2),
+        ("SYN_CRYPTO_INVERSE_PURE", 1),
+    ] {
         let base_chain = load_fixture(fx_name);
         let base_out = unfold(&base_chain).expect("base unfold");
         assert!(base_out.audit.as_ref().is_some_and(|a| a.passed));
+        let pct = base_out.diagnostics.quote_fit.within_one_tick_pct;
+        assert!(pct >= 95.0, "{fx_name} clean: {pct:.2}% within one tick");
 
         let j = 1.min(base_out.surface.n_expiries() - 1);
         let exp = base_chain
@@ -183,8 +197,8 @@ fn test_poison_quote_resilience() {
         let fj = base_out.surface.carry().forwards()[j];
         let base_iv = active_iv_grid(&base_out.surface, j);
 
-        let cands: Vec<usize> = base_chain.expiries[exp]
-            .quotes
+        let quotes = &base_chain.expiries[exp].quotes;
+        let mut cands: Vec<usize> = quotes
             .iter()
             .enumerate()
             .filter_map(|(idx, r)| {
@@ -201,20 +215,26 @@ fn test_poison_quote_resilience() {
                 }
             })
             .collect();
-        // Pick up to 3 non-adjacent interior OTM quotes (at most ~15% of near-ATM quotes)
-        let picks = if cands.len() >= 15 {
-            vec![cands[2], cands[cands.len() / 2], cands[cands.len() - 3]]
-        } else if cands.len() >= 9 {
-            vec![cands[2], cands[cands.len() - 3]]
-        } else if cands.len() >= 3 {
-            vec![cands[cands.len() / 2]]
-        } else {
-            cands
-        };
-        assert!(!picks.is_empty());
+        cands.sort_by(|&a, &b| quotes[a].strike.total_cmp(&quotes[b].strike));
+        cands.dedup_by_key(|idx| quotes[*idx].strike);
+        // One interior strike per group leaves clean neighbours on both sides.
+        let mut picks = Vec::new();
+        for i in 0..expected_picks {
+            let group =
+                &cands[i * cands.len() / expected_picks..(i + 1) * cands.len() / expected_picks];
+            if group.len() >= 3 {
+                picks.push(group[group.len() / 2]);
+            }
+        }
+        assert_eq!(
+            picks.len(),
+            expected_picks,
+            "{fx_name}: {} eligible strikes",
+            cands.len()
+        );
 
         let mut poison_chain = base_chain.clone();
-        for idx in picks {
+        for &idx in &picks {
             let r = &mut poison_chain.expiries[exp].quotes[idx];
             let tick = r.tick.unwrap_or(poison_chain.tick);
             let mid = 0.5 * (r.bid.unwrap() + r.ask.unwrap());
@@ -227,6 +247,29 @@ fn test_poison_quote_resilience() {
             p_out.audit.as_ref().is_some_and(|a| a.passed),
             "{fx_name} poison audit failed: {:?}",
             p_out.audit
+        );
+        let fitted = p_out.surface.expiry(j).expect("poisoned expiry");
+        // Remove in descending input order so each index still identifies its quote.
+        picks.sort_unstable();
+        for &idx in picks.iter().rev() {
+            let r = poison_chain.expiries[exp].quotes.remove(idx);
+            let price = fitted
+                .price(r.kind, r.strike)
+                .expect("price poisoned quote");
+            let bid = r.bid.unwrap();
+            assert!(
+                price < bid,
+                "{fx_name} {:?} at {}: fitted {price} reached poisoned bid {bid}",
+                r.kind,
+                r.strike
+            );
+        }
+        let pct = evaluate_quote_fit(&p_out.surface, &poison_chain, 0.0)
+            .expect("score unpoisoned quotes")
+            .within_one_tick_pct;
+        assert!(
+            pct >= 95.0,
+            "{fx_name} unpoisoned: {pct:.2}% within one tick"
         );
         let p_iv = active_iv_grid(&p_out.surface, j);
         let diffs: Vec<f64> = base_iv
@@ -248,6 +291,11 @@ fn test_poison_quote_resilience() {
 fn test_jitter_lipschitz_stability() {
     let base_chain = load_fixture("SYN_AMERICAN_DISCRETE_DIV");
     let base_out = unfold(&base_chain).expect("base unfold");
+    let pct = base_out.diagnostics.quote_fit.within_one_tick_pct;
+    assert!(
+        pct >= 95.0,
+        "clean jitter baseline: {pct:.2}% within one tick"
+    );
     let j = 1.min(base_out.surface.n_expiries() - 1);
     let base_iv = active_iv_grid(&base_out.surface, j);
 
@@ -277,6 +325,8 @@ fn test_jitter_lipschitz_stability() {
         }
         let out = unfold(&jittered).expect("jitter unfold");
         assert!(out.audit.as_ref().is_some_and(|a| a.passed));
+        let pct = out.diagnostics.quote_fit.within_one_tick_pct;
+        assert!(pct >= 90.0, "jitter seed {seed}: {pct:.2}% within one tick");
         let iv = active_iv_grid(&out.surface, j);
         let diffs: Vec<f64> = base_iv
             .iter()
