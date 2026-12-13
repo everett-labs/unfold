@@ -1,12 +1,22 @@
 # Unfold for JavaScript and TypeScript
 
-Fit option quotes with [unfold-core 0.1.0](https://crates.io/crates/unfold-core/0.1.0). Node.js and browsers use the same Wasm binary.
+[![npm version](https://img.shields.io/npm/v/@everett-labs/unfold-js?style=flat-square&label=npm)](https://www.npmjs.com/package/@everett-labs/unfold-js)
+[![Apache-2.0 license](https://img.shields.io/badge/License-Apache--2.0-586474?style=flat-square)](https://github.com/everett-labs/unfold/blob/main/LICENSE)
+[![CI](https://img.shields.io/github/actions/workflow/status/everett-labs/unfold/ci.yml?branch=main&style=flat-square&label=CI)](https://github.com/everett-labs/unfold/actions/workflows/ci.yml)
 
-## Quick start
+Unfold turns option bids and asks into an arbitrage-free price surface and a risk-neutral distribution for each expiry. Node.js and browsers share one Wasm binary powered by [unfold-core](https://crates.io/crates/unfold-core).
+
+<img src="https://raw.githubusercontent.com/everett-labs/unfold/main/docs/images/option-chain.png" alt="Call and put spreads imply a 120-day forward of 98.59 and a 25.8% risk-neutral probability of finishing below 90.">
+
+## Installation
 
 ```sh
 npm install @everett-labs/unfold-js
 ```
+
+The ESM-only package bundles TypeScript types and `unfold.wasm`. No native addons are required.
+
+## Quick start
 
 ```ts
 import { call, init, put, unfold } from "@everett-labs/unfold-js";
@@ -27,38 +37,68 @@ const fit = unfold({
     ],
   }],
 });
+
 try {
-  const e = fit.surface.expiries()[0];
-  console.log(e.price("call", 102.5));             // ≈ 2.853987
-  console.log(e.iv(102.5));                        // ≈ 0.199986
-  console.log(e.distribution().probAbove(102.5));  // ≈ 0.378786
-  console.log(e.sample([95, 100, 105], { fields: ["iv", "density"] }));
+  const [e] = fit.surface.expiries();
+  const f = e.forward();                 // 100.00
+  e.zeroRate();                          // 0.0408
+  e.atmIv();                             // 0.1998
+
+  const k = 102.5;
+  e.prices([["call", k], ["put", k]]);   // [2.85, 5.33]
+  e.iv(k);                               // 0.2000
+  e.totalVariance(k);                    // 0.00986
+  e.sample([95, 100, 105]).iv;           // [0.2013, 0.1998, 0.2008]
+
+  const d = e.distribution();
+  d.density(f);                          // 0.0423
+  d.cdf(90);                             // 0.1546
+  d.probAbove(k);                        // 0.3788
+  d.normalized().probBetween(0.9, 1.1);  // 0.6925
+  d.quantile(0.50);                      // 99.56
 } finally {
   fit.free();
 }
 ```
 
-In browsers, serve `dist/index.js` beside `dist/unfold.wasm` and import from `./index.js`.
-Call `init()` once. `fit.free()` releases all views. Copied results remain usable.
+See [quickstart.ts](https://github.com/everett-labs/unfold/blob/main/bindings/wasm/examples/quickstart.ts).
 
-Maturities are in years. IV and rates are decimals. Missing values are `null`.
-See [carry.ts](https://github.com/everett-labs/unfold/blob/main/bindings/wasm/examples/carry.ts) for implied dividends, early exercise and normalized prices.
-Rust errors expose `kind`, `message` and `causes` on `UnfoldError`.
+## Runtime and memory
 
-## Run locally
+Call `await init()` once before fitting in Node.js 20+ or a modern browser.
 
-From the repository root with Node.js 24 and Rust 1.85+ installed, run
+- **Node.js** uses conditional exports to select `dist/node.js`, which loads the adjacent `dist/unfold.wasm`.
+- On **static sites**, serve `dist/index.js` beside `dist/unfold.wasm` with MIME type `application/wasm` for the binary.
+- Configure **Vite, esbuild or Webpack** to emit `unfold.wasm` beside the bundle.
+
+Call `fit.free()` in `finally`. The call is idempotent, and `FinalizationRegistry` is only a fallback.
+
+- **Borrowed views** (`fit.surface`, `Expiry`, `Pricer`, `Distribution`) throw `ReferenceError` on method calls after `free()`.
+- **Snapshots** (`fit.diagnostics`, `fit.audit` and copied results from `surface.carry()`, `surface.spec()` and `sample()`) remain usable.
+
+## JavaScript and TypeScript notes
+
+- **Contracts** are plain `ContractSpec` objects. Use `snake_case` strings for the combinations in the [supported contracts table](https://github.com/everett-labs/unfold#supported-contracts). `premium_style` defaults to `"upfront"`.
+- **Inputs** use years for maturities and decimals for rates and IVs. Unavailable values are `null`. One-sided quotes such as `put(95, null, 1.92)` are valid.
+- **Carry and American options** are covered in [carry.ts](https://github.com/everett-labs/unfold/blob/main/bindings/wasm/examples/carry.ts), including `surface.carry().dividends`, `earlyExercisePremium` and `pricer({ min_tree_steps })`.
+- **Types and errors** are documented in the bundled TypeScript declarations and TSDoc. Catch `UnfoldError` and inspect `kind` (`"InvalidInput" | "InsufficientQuotes" | "SolverFailure"`), `message` and `causes`.
+
+Fits use `unfold-core` defaults. See [docs.rs](https://docs.rs/unfold-core) for `FitConfig`, anchored fits and model details.
+
+## Building from source
+
+Use Rust 1.85+ with `wasm32-wasip1` and Node.js 24 for the TypeScript examples. Start at the repository root.
 
 ```sh
 cd bindings/wasm
 rustup target add wasm32-wasip1
-npm ci
-npm run build
-npm run quickstart
-npm run carry
+npm ci && npm run build
+npm run quickstart && npm run carry
 npm start
 ```
 
-[Explorer](http://127.0.0.1:4173/) compares the five quote pairs with native Rust.
-Run `npm test` for Node and package checks, `npm run test:browser` for Chrome,
-or `npm run test:bindings` with [Python](https://github.com/everett-labs/unfold/tree/main/bindings#check-both-implementations).
+`npm start` serves the Explorer at `http://127.0.0.1:4173/`. See the [bindings guide](https://github.com/everett-labs/unfold/tree/main/bindings) for tests.
+
+## License
+
+Licensed under the [Apache License, Version 2.0](https://github.com/everett-labs/unfold/blob/main/LICENSE).

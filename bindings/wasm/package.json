@@ -1,14 +1,30 @@
 {
   "name": "@everett-labs/unfold-js",
   "version": "0.1.0",
-  "description": "Fit option bid/ask quotes and query prices, volatility and risk-neutral distributions in Node.js and browsers.",
+  "description": "Fit arbitrage-free option price surfaces from bids and asks. Query implied volatility, carry, dividends and risk-neutral distributions in Node.js and browsers with WebAssembly.",
+  "homepage": "https://github.com/everett-labs/unfold/tree/main/bindings/wasm#readme",
+  "bugs": "https://github.com/everett-labs/unfold/issues",
   "repository": {
     "type": "git",
     "url": "git+https://github.com/everett-labs/unfold.git",
     "directory": "bindings/wasm"
   },
-  "keywords": ["options", "volatility", "pricing", "probability", "webassembly"],
+  "keywords": [
+    "options",
+    "volatility",
+    "implied-volatility",
+    "pricing",
+    "probability",
+    "finance",
+    "arbitrage-free",
+    "webassembly",
+    "wasm",
+    "typescript"
+  ],
   "private": true,
+  "engines": {
+    "node": ">=20"
+  },
   "type": "module",
   "types": "./dist/index.d.ts",
   "license": "Apache-2.0",

@@ -2,25 +2,32 @@ import type { OptionKind } from "./chain.js";
 import type { Query } from "./runtime.js";
 import { batch, invalid, record } from "./validation.js";
 
+/** Settings for one pricing view. These do not change the fitted surface. */
 export interface PricerOptions {
-  /** Minimum of 2. Omit or pass null to inherit the fitted minimum. */
+  /** Set an American tree minimum of at least 2 steps. Omit or pass `null` to inherit the fit's minimum. */
   min_tree_steps?: number | null;
 }
 
-/** Premiums use the current view's units, including exercise premiums. */
+/** Pricing operations shared by an expiry and its pricers. All premiums use the view's units. */
 export interface Pricing {
+  /** Price one contract using its exercise style and the current strike coordinate. */
   price(kind: OptionKind, strike: number): number;
-  /** Preserves order and repeats. Errors identify the first invalid contract. */
+  /** Price pairs in order, including repeats. Errors identify the first invalid pair by index. */
   prices(contracts: readonly (readonly [OptionKind, number])[]): number[];
+  /** Price as if exercise were allowed only at expiry, regardless of tree settings. */
   europeanPrice(kind: OptionKind, strike: number): number;
-  /** Contract price less its European equivalent, including any intrinsic floor. */
+  /** Subtract the European equivalent from the contract price. European contracts return zero. */
   earlyExercisePremium(kind: OptionKind, strike: number): number;
 }
 
+/** A borrowed pricing view. Changing coordinates preserves the tree settings. */
 export interface Pricer extends Pricing {
-  /** Accept K / F and return normalized premiums. Keeps this view's tree settings. */
+  /**
+   * Accept `K / F` and normalize linear premiums by the discounted forward
+   * (discount factor one for daily margining). Inverse premiums are already normalized.
+   */
   normalized(): Pricer;
-  /** Accept ln(K / F) and return normalized premiums. Zero is at the forward. */
+  /** Accept `ln(K / F)` and return normalized premiums. Zero is at the forward. */
   logMoneyness(): Pricer;
 }
 

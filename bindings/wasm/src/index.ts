@@ -1,7 +1,11 @@
 import { initialize } from "./runtime.js";
 export * from "./api.js";
 
-/** Load the adjacent Wasm module once. Failed loads can be retried. */
+/**
+ * Await once before calling `unfold()`. Node.js reads the adjacent `unfold.wasm`
+ * from disk, while browsers fetch it relative to the module URL.
+ * Concurrent calls share a promise. You can retry a failed load.
+ */
 export function init(): Promise<void> {
   return initialize(async () => {
     const response = await fetch(new URL("./unfold.wasm", import.meta.url));

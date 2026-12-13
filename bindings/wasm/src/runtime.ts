@@ -1,5 +1,6 @@
 import { Decoder, Encoder } from "@msgpack/msgpack";
 
+/** Classifies failures so callers can handle them without parsing the message. */
 export type ErrorKind = "InsufficientQuotes" | "InvalidInput" | "SolverFailure";
 
 interface Failure {
@@ -8,9 +9,11 @@ interface Failure {
   causes: string[];
 }
 
-/** Rust's outer error and its causes, in depth-first order, without source paths. */
+/** A validation, fitting or query error. The inherited `message` describes the failure. */
 export class UnfoldError extends Error {
+  /** Distinguishes malformed input, insufficient market data and solver failures. */
   readonly kind: ErrorKind;
+  /** Nested messages in depth-first order, or an empty array if there are none. */
   readonly causes: readonly string[];
 
   constructor({ kind, message, causes }: Failure) {
