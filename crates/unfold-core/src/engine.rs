@@ -28,6 +28,7 @@ pub use diagnostics::Timing;
 use exn::bail;
 
 use crate::american::AmericanConfig;
+use crate::american::TerminalPrices;
 use crate::audit::AuditReport;
 use crate::audit::audit_validated;
 use crate::carry::CarryConfig;
@@ -191,13 +192,14 @@ pub fn evaluate_quote_fit(
 ) -> Result<QuoteFitMetrics> {
     non_negative("tol_ticks", tol_ticks)?;
     chain.validate_for(surface.spec())?;
-    evaluate_validated(surface, chain, tol_ticks)
+    evaluate_validated(surface, chain, tol_ticks, None)
 }
 
 fn evaluate_validated(
     surface: &Surface,
     chain: &OptionChain,
     tol_ticks: f64,
+    cache: Option<&TerminalPrices<'_>>,
 ) -> Result<QuoteFitMetrics> {
     let selection = surface.resolved_quote_selection();
     let mut errors = SpreadErrors::default();
@@ -217,7 +219,7 @@ fn evaluate_validated(
                 continue;
             };
             let price = pricer
-                .price(quote.kind, quote.strike)
+                .scoring_price(quote.kind, quote.strike, cache)
                 .with_context(|| format!("pricing expiries[{i}].quotes[{q}]"))?;
             let outside = (bid - price).max(price - ask).max(0.0);
             errors.record(outside, quote.tick.unwrap_or(chain.tick), tol_ticks);
@@ -367,16 +369,21 @@ impl Engine {
 
         // prepare() validated this chain before fitting. Only standalone queries
         // need to validate a separate snapshot.
+        let mut cache = (cfg.run_audit
+            && chain.spec.is_american()
+            && !chain.spec.is_futures()
+            && surface.n_expiries() > 1)
+            .then(|| TerminalPrices::new(&surface));
         let audit = if cfg.run_audit {
             let t0 = Instant::now();
-            let report = audit_validated(&surface, Some(input), 1e-6, 1e-3)?;
+            let report = audit_validated(&surface, Some(input), 1e-6, 1e-3, cache.as_mut())?;
             timing.audit = t0.elapsed();
             Some(report)
         } else {
             None
         };
         let t0 = Instant::now();
-        let quote_fit = evaluate_validated(&surface, input, 1e-4)?;
+        let quote_fit = evaluate_validated(&surface, input, 1e-4, cache.as_ref())?;
         timing.quote_fit = t0.elapsed();
         timing.total = start.elapsed();
 

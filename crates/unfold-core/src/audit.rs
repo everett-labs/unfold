@@ -19,6 +19,7 @@ use std::collections::BTreeSet;
 use serde::Deserialize;
 use serde::Serialize;
 
+use crate::american::TerminalPrices;
 use crate::chain::OptionChain;
 use crate::chain::OptionKind;
 use crate::error::Result;
@@ -185,7 +186,7 @@ pub fn audit_surface(
     if let Some(input) = chain {
         input.validate_for(surface.spec())?;
     }
-    audit_validated(surface, chain, tol, american_tol)
+    audit_validated(surface, chain, tol, american_tol, None)
 }
 
 pub(crate) fn audit_validated(
@@ -193,6 +194,7 @@ pub(crate) fn audit_validated(
     chain: Option<&OptionChain>,
     tol: f64,
     american_tol: f64,
+    cache: Option<&mut TerminalPrices<'_>>,
 ) -> Result<AuditReport> {
     let distribution = audit_distribution(surface);
     let shape = audit_shape(surface, tol);
@@ -200,7 +202,7 @@ pub(crate) fn audit_validated(
     let calendar = multiple.then(|| audit_calendar(surface, tol));
     let spec = surface.spec();
     let american_calendar = (multiple && spec.is_american() && !spec.is_futures())
-        .then(|| audit_american_calendar(surface, chain, american_tol))
+        .then(|| audit_american_calendar(surface, chain, american_tol, cache))
         .transpose()?;
 
     let passed = shape.passed
@@ -407,6 +409,7 @@ fn audit_american_calendar(
     surface: &Surface,
     chain: Option<&OptionChain>,
     american_tol: f64,
+    mut cache: Option<&mut TerminalPrices<'_>>,
 ) -> Result<AmericanCalendarAudit> {
     let spot = surface.carry().s0;
     let tick_tol = chain.map_or(0.0, |input| (0.75 * input.tick).min(1e-4 * spot));
@@ -442,7 +445,7 @@ fn audit_american_calendar(
             .map(|&bits| f64::from_bits(bits))
             .collect();
         if !common.is_empty() {
-            report.check_pair(j, earlier, later, &common)?;
+            report.check_pair(j, earlier, later, &common, cache.as_deref_mut())?;
         }
     }
     report.passed = report
@@ -458,6 +461,7 @@ impl AmericanCalendarAudit {
         earlier: Expiry<'_>,
         later: Expiry<'_>,
         strikes: &[f64],
+        mut cache: Option<&mut TerminalPrices<'_>>,
     ) -> Result<()> {
         let near = CalendarPricers::new(earlier)?;
         let far = CalendarPricers::new(later)?;
@@ -466,8 +470,10 @@ impl AmericanCalendarAudit {
         for kind in [OptionKind::Call, OptionKind::Put] {
             for &strike in strikes {
                 self.comparisons += 1;
-                let mut price_lo = near.coarse.price(kind, strike)?;
-                let mut price_hi = far.coarse.price(kind, strike)?;
+                let mut price_lo = near
+                    .coarse
+                    .audit_price(kind, strike, cache.as_deref_mut())?;
+                let mut price_hi = far.coarse.audit_price(kind, strike, cache.as_deref_mut())?;
                 if price_lo - price_hi > maximum.max(0.1 * self.tolerance) {
                     price_lo = near.refined(kind, strike)?;
                     price_hi = far.refined(kind, strike)?;

@@ -20,6 +20,7 @@ use std::sync::OnceLock;
 use super::Coordinate;
 use super::Expiry;
 use crate::american::ExerciseTree;
+use crate::american::TerminalPrices;
 use crate::american::TreeMarket;
 use crate::american::validate_tree_steps;
 use crate::chain::OptionKind;
@@ -129,10 +130,53 @@ impl<'a> Pricer<'a> {
     /// Returns [`InvalidInput`](crate::ErrorKind::InvalidInput) for an invalid
     /// strike in the current view or an unrepresentable conversion or price.
     pub fn price(&self, kind: OptionKind, strike: f64) -> Result<f64> {
+        self.price_with_tree(kind, strike, None)
+    }
+
+    pub(crate) fn audit_price(
+        &self,
+        kind: OptionKind,
+        strike: f64,
+        cache: Option<&mut TerminalPrices<'_>>,
+    ) -> Result<f64> {
+        let Some(cache) = cache else {
+            return self.price(kind, strike);
+        };
+        let entry = cache.for_audit(self.expiry.index, self.min_tree_steps);
+        if let Some(price) = entry.get(kind, strike) {
+            return Ok(price);
+        }
+        let price = self.price_with_tree(kind, strike, Some(&entry.tree))?;
+        entry.insert(kind, strike, price);
+        Ok(price)
+    }
+
+    pub(crate) fn scoring_price(
+        &self,
+        kind: OptionKind,
+        strike: f64,
+        cache: Option<&TerminalPrices<'_>>,
+    ) -> Result<f64> {
+        let Some(entry) = cache.and_then(|c| c.for_scoring(self.expiry.index, self.min_tree_steps))
+        else {
+            return self.price(kind, strike);
+        };
+        if let Some(price) = entry.get(kind, strike) {
+            return Ok(price);
+        }
+        self.price_with_tree(kind, strike, Some(&entry.tree))
+    }
+
+    fn price_with_tree(
+        &self,
+        kind: OptionKind,
+        strike: f64,
+        tree: Option<&ExerciseTree>,
+    ) -> Result<f64> {
         let x = self.strike_ratio(strike)?;
         let european = self.european_at_ratio(kind, x)?;
         if self.expiry.surface.spec().is_american() {
-            self.american_price(kind, strike, x, european)
+            self.american_price(kind, strike, x, european, tree)
         } else {
             Ok(european)
         }
@@ -204,10 +248,17 @@ impl<'a> Pricer<'a> {
             return Ok(0.0);
         }
         let european = self.european_at_ratio(kind, x)?;
-        Ok(self.american_price(kind, strike, x, european)? - european)
+        Ok(self.american_price(kind, strike, x, european, None)? - european)
     }
 
-    fn american_price(&self, kind: OptionKind, strike: f64, x: f64, european: f64) -> Result<f64> {
+    fn american_price(
+        &self,
+        kind: OptionKind,
+        strike: f64,
+        x: f64,
+        european: f64,
+        tree: Option<&ExerciseTree>,
+    ) -> Result<f64> {
         let surface = self.expiry.surface;
         let j = self.expiry.index;
         let forward = self.expiry.forward();
@@ -222,7 +273,7 @@ impl<'a> Pricer<'a> {
                 (k, self.premium_scale())
             }
         };
-        let tree = self.exercise_tree();
+        let tree = tree.unwrap_or_else(|| self.exercise_tree());
         let sigma = surface.exercise_iv(j, strike);
         let premium = tree.price(kind, strike, sigma).premium();
         let intrinsic = kind.intrinsic(tree.underlying, strike);
