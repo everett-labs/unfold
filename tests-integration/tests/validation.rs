@@ -451,23 +451,45 @@ fn american_dividend_put_remains_in_the_fit() -> Result<()> {
 
 #[test]
 fn american_futures_use_the_forward_for_immediate_exercise() -> Result<()> {
-    let mut chain = load_fixture("SYN_FUTURES_STYLE_MARGIN");
-    for premium_style in [Upfront, FuturesStyle] {
+    for (name, premium_style) in [
+        ("SYN_FUTURES_STYLE_MARGIN", FuturesStyle),
+        ("EXT_LIMIT_UP_FUT", Upfront),
+    ] {
+        let mut chain = load_fixture(name);
         chain.spec = ContractSpec::linear_futures(American, premium_style);
         let fit = unfold(&chain)?;
+        assert_eq!(fit.surface.expiries().len(), chain.expiries.len());
         for expiry in fit.surface.expiries() {
             let f = expiry.forward();
+            if premium_style == Upfront {
+                assert!(expiry.zero_rate().expect("upfront rate") > 0.0);
+                // At zero strike the discounted European call falls below immediate exercise.
+                let k = 0.0;
+                let floor = (f - k).abs();
+                assert!(expiry.european_price(Call, k)? < floor);
+                assert!(expiry.price(Call, k)? >= floor);
+                assert!(expiry.early_exercise_premium(Call, k)? > 0.0);
+            }
             let scale = expiry.prepaid_forward().unwrap_or(f);
             let normalized = expiry.pricer().normalized();
             let contracts = [(Call, 0.9 * f), (Put, 1.1 * f)];
-            for ((kind, k), price) in contracts.into_iter().zip(expiry.prices(&contracts)?) {
+            let prices = expiry.prices(&contracts)?;
+            assert_eq!(prices.len(), contracts.len());
+            for ((kind, k), price) in contracts.into_iter().zip(prices) {
                 assert!(price >= (f - k).abs());
                 assert_eq!(price, expiry.price(kind, k)?);
                 assert!((normalized.price(kind, k / f)? - price / scale).abs() < 1e-10);
-                assert_eq!(
-                    price - expiry.european_price(kind, k)?,
-                    expiry.early_exercise_premium(kind, k)?
-                );
+                let european = expiry.european_price(kind, k)?;
+                let premium = expiry.early_exercise_premium(kind, k)?;
+                assert_eq!(price - european, premium);
+                if premium_style == Upfront {
+                    assert!(price > european && premium > 0.0, "{kind:?} K={k}");
+                } else {
+                    assert!(
+                        premium.abs() < 1e-10 * f,
+                        "{kind:?} K={k}: premium={premium}"
+                    );
+                }
             }
         }
     }
@@ -1487,21 +1509,31 @@ fn test_expiry_iv_strict_inversion() -> Result<()> {
     let t0 = expiry.maturity();
     assert_eq!(expiry.atm_iv(), expiry.iv(f0)?);
 
-    // Whenever iv returns Some(iv), re-pricing with Black-76 matches spline price
+    let mut round_trips = 0;
     for mult in [0.75, 0.85, 0.95, 1.0, 1.05, 1.15, 1.30] {
         let k = f0 * mult;
         let c_surf = pricer.european_price(Call, mult)?;
-        if let Some(iv) = expiry.iv(k)? {
+        let iv = expiry.iv(k)?;
+        if (0.85..=1.15).contains(&mult) {
+            assert!(iv.is_some(), "missing IV at active strike K={k}");
+        }
+        if let Some(iv) = iv {
+            assert!(iv.is_finite() && iv > 0.0, "invalid IV {iv} at K={k}");
             let c_rt = reference_call(mult, iv * iv * t0);
             assert!(
                 (c_rt - c_surf).abs() < 1e-9,
                 "mult={mult}: round-trip mismatch c_rt={c_rt} vs c_surf={c_surf}"
             );
+            round_trips += 1;
         }
         // Smoothed IV always remains finite and positive
         let iv_sm = expiry.iv_smoothed(k)?;
         assert!(iv_sm.is_finite() && iv_sm > 0.0);
     }
+    assert!(
+        round_trips >= 5,
+        "expected at least five Black-76 round trips, got {round_trips}"
+    );
     Ok(())
 }
 

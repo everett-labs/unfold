@@ -192,6 +192,13 @@ pub(crate) fn implied_vol_from_normalized_call(x: f64, c: f64, t: f64) -> f64 {
 mod tests {
     use super::*;
 
+    // Evaluate the call directly on both wings, independently of BlackTerms.
+    fn reference_call(x: f64, s: f64) -> f64 {
+        let cdf = |z: f64| 0.5 * (1.0 + libm::erf(z / std::f64::consts::SQRT_2));
+        let z = (1.0 / x).ln() / s;
+        cdf(z + s / 2.0) - x * cdf(z - s / 2.0)
+    }
+
     #[test]
     fn inversion_distinguishes_intrinsic_from_invalid_quotes() {
         assert_eq!(implied_s_from_normalized_call(0.5, 0.5 - 1e-15), 0.0);
@@ -202,15 +209,63 @@ mod tests {
 
     #[test]
     fn implied_deviation_round_trips_resolvable_time_values() {
+        let deviations = [0.01, 0.05, 0.25, 0.8, 2.2];
         for &x in &[0.35, 0.7, 0.99, 1.0, 1.01, 1.5, 2.5, 5.0] {
-            for &s in &[0.01, 0.05, 0.25, 0.8, 2.2] {
-                let c = normalized_call_from_w(x, s * s);
-                let tv = if x >= 1.0 { c } else { c - (1.0 - x) };
+            let mut checked = 0;
+            for s in deviations {
+                let tv = reference_call(x, s) - (1.0 - x).max(0.0);
                 if tv > 1e-13 {
+                    let c = normalized_call_from_w(x, s * s);
                     let s_inv = implied_s_from_normalized_call(x, c);
                     assert!((s_inv - s).abs() < 1e-9, "x={x} s={s} c={c} s_inv={s_inv}");
+                    checked += 1;
                 }
             }
+            // Near the forward even the two smallest deviations are resolvable.
+            let expected = if (0.99..=1.01).contains(&x) {
+                deviations.len()
+            } else {
+                3
+            };
+            assert_eq!(checked, expected, "x={x}");
+        }
+    }
+
+    #[test]
+    fn black_prices_inversion_and_vega_match_the_direct_call_formula() {
+        let (forward, discount, t, sigma) = (100.0, 0.97, 0.5_f64, 0.3);
+        let s = sigma * t.sqrt();
+        for x in [0.8_f64, 1.0, 1.2] {
+            let reference = |vol: f64| reference_call(x, vol * t.sqrt());
+            let call = reference(sigma);
+            assert!(
+                (normalized_call_from_w(x, s * s) - call).abs() < 1e-12,
+                "x={x}"
+            );
+            assert!(
+                (implied_s_from_normalized_call(x, call) - s).abs() < 1e-9,
+                "x={x}"
+            );
+
+            let strike = forward * x;
+            let price = |kind| black_price(kind, forward, strike, t, sigma, discount);
+            let call_price = price(OptionKind::Call);
+            assert!(
+                (call_price - discount * forward * call).abs() < 1e-10,
+                "x={x}"
+            );
+            let spread = call_price - price(OptionKind::Put);
+            assert!(
+                (spread - discount * (forward - strike)).abs() < 1e-10,
+                "x={x}"
+            );
+
+            let h = 1e-5;
+            let slope = (reference(sigma + h) - reference(sigma - h)) / (2.0 * h);
+            assert!(
+                (normalized_vega_sigma(x, s * s, t) - slope).abs() < 1e-8,
+                "x={x}"
+            );
         }
     }
 }
