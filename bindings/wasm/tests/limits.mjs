@@ -6,6 +6,19 @@ export function close(actual, expected, label, tolerance = 1e-7) {
     `${label}: got ${actual}, expected ${expected} ± ${tolerance}`);
 }
 
+// Underlying amounts range from FX to BTC. Rates, factors and variance
+// have an absolute error budget regardless of the underlying's scale.
+export function wasmAmountTolerance(expected) {
+  return 1e-7 * Math.max(1, Math.abs(expected));
+}
+
+export const WASM_FACTOR_TOLERANCE = 1e-8;
+const carryAmounts = new Set(["spot", "forwards", "prepaid_forwards", "present_value", "estimated_cash"]);
+
+export function wasmCarryTolerance(field, expected) {
+  return carryAmounts.has(field) ? wasmAmountTolerance(expected) : WASM_FACTOR_TOLERANCE;
+}
+
 // The Python wheel and native reference must run on the same target.
 export function checkNative(actual, expected, label) {
   if (typeof expected === "number") {

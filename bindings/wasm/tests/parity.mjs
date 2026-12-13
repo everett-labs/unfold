@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
 import { readFileSync } from "node:fs";
 import { fileURLToPath } from "node:url";
-import { checkSummary, close, wasmLimits } from "./limits.mjs";
+import { checkSummary, close, wasmAmountTolerance, WASM_FACTOR_TOLERANCE, wasmLimits } from "./limits.mjs";
 import { comparePricing } from "./pricing.mjs";
 
 export function nativeReference() {
@@ -294,7 +294,7 @@ export function compare(actual, native) {
     const result = actual.checks.edges[name];
     if (Array.isArray(expected)) {
       assert.equal(result.length, expected.length);
-      expected.forEach((x, i) => close(result[i], x, `${name}[${i}]`, 1e-7 * Math.max(1, Math.abs(x))));
+      expected.forEach((x, i) => close(result[i], x, `${name}[${i}]`, wasmAmountTolerance(x)));
     } else close(result, expected, name, name === "smoothedWing" ? 1e-6 : 1e-7);
   }
   // The analytic right tail remains positive even when 1 - cdf rounds to zero.
@@ -310,10 +310,18 @@ export function compare(actual, native) {
       close(value, expected, `plot ${scenario} strike ${k} column ${j}`, tolerance);
     }));
   }
+  function valueLimits(values) {
+    return {
+      median: wasmAmountTolerance(values.median),
+      forward: wasmAmountTolerance(values.forward),
+      zeroRate: WASM_FACTOR_TOLERANCE,
+    };
+  }
+  const quickstart = valueLimits(native.values);
+  const edited = valueLimits(native.checks.edited);
   for (const [name, rust] of Object.entries(native.values)) {
-    const wasm = actual.values[name];
-    close(wasm, rust, name);
-    close(actual.checks.edited[name], native.checks.edited[name], `edited ${name}`);
+    close(actual.values[name], rust, name, quickstart[name]);
+    close(actual.checks.edited[name], native.checks.edited[name], `edited ${name}`, edited[name]);
   }
   assert.equal(actual.fixtures.length, native.fixtures.length);
   comparePricing(actual, native);
@@ -335,11 +343,10 @@ export function compare(actual, native) {
       // decimal volatility for IV, and relative bounds for scale-dependent units.
       const limits = wasmLimits(result, expected, j);
       const tolerance = {
+        ...valueLimits(values),
         call: input.tick / 100, put: input.tick / 100,
         atmIv: limits.iv, iv: limits.iv, density: limits.density * Math.max(1, values.density),
         cdf90: 1e-6, probAbove: limits.probAbove, central: 1e-6,
-        median: 1e-7 * Math.max(1, values.median),
-        forward: 1e-7 * Math.max(1, values.forward),
       };
       for (const [key, value] of Object.entries(values)) {
         close(e.values[key], value, `${file}[${j}].${key}`, tolerance[key]);
