@@ -251,6 +251,19 @@ mod tests {
             (theta - 1.0).max(1.25 - theta) / (2.0 * tick)
         );
 
-        assert_eq!(fit_reciprocal(vec![low, low, high], tick), (1.0, 2.0));
+        // The initial median is 1.125. Weight alone favors low, but the
+        // strike-weighted loss has a unique minimum at high (1.25 > 0.75 * 1.25).
+        let low = Bound {
+            strike: 0.75,
+            weight: 1.25,
+            ..low
+        };
+        let high = Bound {
+            strike: 1.25,
+            ..high
+        };
+        let (theta, conflict_ticks) = fit_reciprocal(vec![low, high], tick);
+        assert_eq!(theta, 1.25);
+        assert_eq!(conflict_ticks, 0.75 * (1.25 - 1.0) / (2.0 * tick));
     }
 }
