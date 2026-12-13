@@ -22,7 +22,7 @@ A single fit recovers implied volatility, interest rates, and discrete cash divi
 
 ## Quick start
 
-Fit five call–put pairs, price the unquoted strike of 102.5, and query the three-month distribution.
+Fit five call–put pairs, price the unquoted strike of 102.5, and query the 90-day distribution.
 
 ```rust
 use unfold_core::ExerciseStyle::European;
@@ -39,25 +39,25 @@ fn main() -> unfold_core::Result<()> {
     ];
 
     let spec   = ContractSpec::linear_spot(European);
-    let expiry = ExpiryQuotes::new(0.25, quotes);
+    let expiry = ExpiryQuotes::new(90.0 / 365.0, quotes);
     let chain  = OptionChain::new(spec, 0.01, vec![expiry]);
     let fit    = unfold(&chain)?;
 
     for expiry in fit.surface.expiries() {
         let f = expiry.forward();                  // 100.00
-        expiry.zero_rate();                        // 4.02%
-        expiry.atm_iv();                           // 19.85%
+        expiry.zero_rate();                        // 4.08%
+        expiry.atm_iv();                           // 19.98%
 
         let k = 102.5;
         expiry.prices(&[(Call, k), (Put, k)])?;    // [2.85, 5.33]
-        expiry.iv(k)?;                             // 19.86%
+        expiry.iv(k)?;                             // 20.00%
         expiry.total_variance(k)?;                 // 0.00986
 
         let dist = expiry.distribution();
         dist.density(f);                           // 0.0423
         dist.cdf(90.0);                            // 15.46%
         dist.prob_above(k);                        // 37.88%
-        dist.normalized().prob_between(0.9, 1.1);  // 69.24%
+        dist.normalized().prob_between(0.9, 1.1);  // 69.25%
         dist.quantile(0.50);                       // 99.56
     }
 

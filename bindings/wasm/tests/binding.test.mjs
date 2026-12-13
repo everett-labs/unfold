@@ -37,7 +37,7 @@ test("borrowed views share a lifetime, copied results survive free and memory gr
   assert.equal(f.surface.expiryByLabel("missing"), null);
   for (const i of [-1, 0.5, NaN, 1, 2**32]) assert.equal(f.surface.expiry(i), null);
   assert.equal(e.label(), null);
-  assert.equal(e.maturity(), 0.25);
+  assert.equal(e.maturity(), 90 / 365);
   assert.equal(f.diagnostics.n_quotes, 10);
   assert.ok(f.diagnostics.timing.total_ms >= 0);
   f.free();
@@ -53,7 +53,7 @@ test("typed helpers, one-sided quotes, labels, missing fields and unknown varian
   await init();
   const c = structuredClone(input);
   delete c.spec.premium_style;
-  c.expiries[0].label = "三个月";
+  c.expiries[0].label = "90天合约";
   c.expiries[0].quotes[0] = call(90, 10.55);
   c.expiries[0].quotes[1] = put(90, null, 0.75, { tick: 0.01, label: "90P" });
   assert.deepEqual(c.expiries[0].quotes[1], {
@@ -65,9 +65,9 @@ test("typed helpers, one-sided quotes, labels, missing fields and unknown varian
   spec.exercise = "american";
   assert.equal(fit.surface.spec().exercise, "european");
   assert.equal(fit.surface.quoteSelection(), "all");
-  const e = fit.surface.expiryByLabel("三个月");
-  assert.equal(e.label(), "三个月");
-  assert.equal(fit.surface.expiryByLabel("三個月"), null);
+  const e = fit.surface.expiryByLabel("90天合约");
+  assert.equal(e.label(), "90天合约");
+  assert.equal(fit.surface.expiryByLabel("90天合約"), null);
   const invalid = err => err instanceof UnfoldError && err.kind === "InvalidInput";
   assert.throws(() => call(90, 1, 2, { kind: "put" }), invalid);
   assert.throws(() => unfold({ ...c, extra: 0 }), invalid);

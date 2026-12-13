@@ -6,7 +6,7 @@ const chain: OptionChain = {
   spec: { exercise: "european", underlying: "spot", settlement: "linear" },
   tick: 0.01,
   expiries: [{
-    maturity: 0.25,
+    maturity: 90 / 365,
     quotes: [
       call( 90, 10.55, 10.65), put( 90,  0.65,  0.75),
       call( 95,  6.77,  6.87), put( 95,  1.82,  1.92),

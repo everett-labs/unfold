@@ -37,9 +37,9 @@
 //! # }
 //! ```
 //!
-//! For the example [`Expiry`], the forward is 100. A call struck at 100 costs
-//! about 3.91, with 19.8% implied volatility. The risk-neutral probability
-//! of finishing at or below 90 (`tail`) is about 14.7%.
+//! For the 90-day [`Expiry`] in the example, the forward is 100. A call
+//! struck at 100 costs about 3.91, with 19.9% implied volatility. The
+//! risk-neutral probability of finishing at or below 90 (`tail`) is about 14.7%.
 //!
 //! # From quotes to a distribution
 //!

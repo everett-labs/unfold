@@ -96,9 +96,9 @@ class CarryTests(unittest.TestCase):
         self.assertEqual(curve.labels, (None,))
         self.assertEqual(curve.dividends, ())
         self.assertEqual(curve.sources, (CarrySource("joint_fit", 5, None),))
-        self.assertAlmostEqual(curve.spot, 99.00002088637665)
-        self.assertAlmostEqual(curve.prepaid_forwards[0], 99.00002029749707)
-        self.assertAlmostEqual(curve.implied_yields[0], 2.379310888726954e-08, places=10)
+        self.assertAlmostEqual(curve.spot, 99.00002171335076)
+        self.assertAlmostEqual(curve.prepaid_forwards[0], 99.00002111651932)
+        self.assertAlmostEqual(curve.implied_yields[0], 2.444931850154385e-08, places=10)
         with self.assertRaises(FrozenInstanceError):
             curve.spot = 1
         with self.assertRaises(TypeError):

@@ -15,7 +15,7 @@ import unfold_py as uf
 from examples.quickstart import chain
 
 
-def fit(rows=None, *, maturity=0.25, tick=0.01):
+def fit(rows=None, *, maturity=90 / 365, tick=0.01):
     expiry = dict(chain["expiries"][0], maturity=maturity)
     if rows is not None:
         expiry["quotes"] = rows
@@ -40,21 +40,22 @@ class QuickstartTests(unittest.TestCase):
         d = e.distribution
         k = 102.5
         call, put = e.prices([("call", k), ("put", k)])
-        # Unrounded Rust values on arm64 at d1576f6. The cross-target bound
-        # matches the JS quick start. The same-target check runs Rust directly.
+        # Unrounded values from the native Rust reference on arm64.
+        # The cross-target bound matches the JS quick start. The same-target
+        # check runs Rust directly.
         checks = [
-            ("forward", e.forward, 100.00000000001637),
-            ("zero_rate", e.zero_rate, 0.04020052331385254),
-            ("atm_iv", e.atm_iv, 0.1984551878251252),
-            ("call", call, 2.8540435196191947),
-            ("put", put, 5.329044027040009),
-            ("iv", e.iv(k), 0.1986146957658928),
-            ("total_variance", e.total_variance(k), 0.009861949343544538),
-            ("density", d.density(e.forward), 0.0423035573063813),
-            ("cdf", d.cdf(90), 0.15463053453797884),
-            ("prob_above", d.prob_above(k), 0.37879521471139904),
-            ("prob_between", d.normalized().prob_between(0.9, 1.1), 0.6923909096034917),
-            ("quantile", d.quantile(0.50), 99.56431834863169),
+            ("forward", e.forward, 100.00000000003268),
+            ("zero_rate", e.zero_rate, 0.04075883036468606),
+            ("atm_iv", e.atm_iv, 0.1998253213415929),
+            ("call", call, 2.8539868731522158),
+            ("put", put, 5.328987401032049),
+            ("iv", e.iv(k), 0.19998626097441136),
+            ("total_variance", e.total_variance(k), 0.009861658663198035),
+            ("density", d.density(e.forward), 0.04230792561882355),
+            ("cdf", d.cdf(90), 0.1546075121690601),
+            ("prob_above", d.prob_above(k), 0.3787860631986036),
+            ("prob_between", d.normalized().prob_between(0.9, 1.1), 0.6924573832756172),
+            ("quantile", d.quantile(0.50), 99.56442823971514),
         ]
         for name, actual, expected in checks:
             with self.subTest(name=name):
@@ -83,7 +84,7 @@ class QuickstartTests(unittest.TestCase):
         self.assertEqual(d.prob_between(110, 90), 0)
         del d
         gc.collect()
-        self.assertAlmostEqual(normalized.quantile(0.50), 0.9956431834863169)
+        self.assertAlmostEqual(normalized.quantile(0.50), 0.995644282396826)
 
     def test_batch_order_repeats_and_zero_strike(self):
         e = self.expiry
@@ -148,7 +149,7 @@ class QuickstartTests(unittest.TestCase):
             self.assertEqual(exc.exception.kind, "InvalidInput")
             self.assertEqual(exc.exception.causes, ())
         with self.assertRaisesRegex(ValueError, "maturity"):
-            fit(maturity=-0.25)
+            fit(maturity=-90 / 365)
         with self.assertRaisesRegex(ValueError, "tick"):
             fit(tick=0)
 
@@ -221,7 +222,7 @@ class QuickstartTests(unittest.TestCase):
             e.iv(-0.0)
         with self.assertRaisesRegex(ValueError, "K / F"):
             e.iv(math.ulp(0.0))
-        self.assertTrue(math.isclose(d.prob_above(400), 1.763186089173667e-21, rel_tol=1e-4))
+        self.assertTrue(math.isclose(d.prob_above(400), 1.8134134804286675e-21, rel_tol=1e-4))
         for result in (
             d.cdf(math.nan),
             d.prob_above(math.nan),
@@ -278,17 +279,17 @@ class QuickstartTests(unittest.TestCase):
     def test_one_sided_quotes_and_expiry_labels(self):
         data = deepcopy(chain)
         expiry = data["expiries"][0]
-        expiry["label"] = "三个月"
+        expiry["label"] = "90天合约"
         expiry["quotes"][0] = uf.call(90, bid=10.55, label="90C")
         expiry["quotes"][1] = uf.put(90, ask=0.75, tick=0.01)
         del expiry["quotes"][1]["bid"]
         before = deepcopy(data)
         result = uf.unfold(data)
         self.assertEqual(data, before)
-        e = result.surface.expiry_by_label("三个月")
-        self.assertEqual(e.label, "三个月")
-        self.assertEqual(e.maturity, 0.25)
-        self.assertIsNone(result.surface.expiry_by_label("三個月"))
+        e = result.surface.expiry_by_label("90天合约")
+        self.assertEqual(e.label, "90天合约")
+        self.assertEqual(e.maturity, 90 / 365)
+        self.assertIsNone(result.surface.expiry_by_label("90天合約"))
         self.assertIsNone(result.surface.expiry_by_label(None))
         self.assertEqual(result.diagnostics.n_quotes, 10)
         self.assertEqual(result.diagnostics.quote_fit.n_evaluated_quotes, 8)

@@ -48,8 +48,8 @@ test("install the archive offline, check public types and run both Node examples
     "--module", "nodenext", "--noEmit", "quickstart.ts",
   ], { cwd: dir });
   const output = execFileSync(process.execPath, ["quickstart.ts"], { cwd: dir, encoding: "utf8" });
-  assert.match(output, /call: 2\.8540/);
-  assert.match(output, /iv: 0\.19861/);
+  assert.match(output, /call: 2\.8539/);
+  assert.match(output, /iv: 0\.19998/);
   const carry = execFileSync(process.execPath, [
     "carry.ts", resolve("../../fixtures/syn_american_discrete_div.json"),
   ], { cwd: dir, encoding: "utf8" });

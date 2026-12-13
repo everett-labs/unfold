@@ -17,7 +17,7 @@ const fit = unfold({
   spec: { exercise: "european", underlying: "spot", settlement: "linear" },
   tick: 0.01,
   expiries: [{
-    maturity: 0.25,
+    maturity: 90 / 365,
     quotes: [
       call( 90, 10.55, 10.65), put( 90,  0.65,  0.75),
       call( 95,  6.77,  6.87), put( 95,  1.82,  1.92),
@@ -29,9 +29,9 @@ const fit = unfold({
 });
 try {
   const e = fit.surface.expiries()[0];
-  console.log(e.price("call", 102.5));             // ≈ 2.854044
-  console.log(e.iv(102.5));                        // ≈ 0.198615
-  console.log(e.distribution().probAbove(102.5));  // ≈ 0.378795
+  console.log(e.price("call", 102.5));             // ≈ 2.853987
+  console.log(e.iv(102.5));                        // ≈ 0.199986
+  console.log(e.distribution().probAbove(102.5));  // ≈ 0.378786
   console.log(e.sample([95, 100, 105], { fields: ["iv", "density"] }));
 } finally {
   fit.free();

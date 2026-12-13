@@ -393,7 +393,7 @@ impl Engine {
 ///
 /// # Example
 ///
-/// The chain below has one expiry in three months and a tick size of 0.01.
+/// The chain below has one expiry in 90 days and a tick size of 0.01.
 ///
 /// ```
 /// use unfold_core::ContractSpec;
@@ -412,7 +412,7 @@ impl Engine {
 ///     Quote::call(105.0, 1.99, 2.09),
 ///     Quote::put(105.0, 6.94, 7.04),
 /// ];
-/// let expiry = ExpiryQuotes::new(0.25, quotes);
+/// let expiry = ExpiryQuotes::new(90.0 / 365.0, quotes);
 /// let chain = OptionChain::new(spec, 0.01, vec![expiry]);
 /// let fit = unfold(&chain)?;
 ///
@@ -423,7 +423,7 @@ impl Engine {
 /// #   // Keep the rounded values in the crate overview in sync with this example.
 /// #   assert!((f - 100.0).abs() < 0.01);
 /// #   assert!((expiry.price(unfold_core::OptionKind::Call, f)? - 3.91).abs() < 0.005);
-/// #   assert!(iv.is_some_and(|v| (v - 0.198).abs() < 0.0005));
+/// #   assert!(iv.is_some_and(|v| (v - 0.199).abs() < 0.0005));
 /// #   assert!((expiry.distribution().cdf(0.9 * f) - 0.147).abs() < 0.0005);
 /// }
 /// # assert_eq!(fit.diagnostics.quote_fit.n_evaluated_quotes, 6);

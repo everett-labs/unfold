@@ -26,8 +26,8 @@ class PricerTests(unittest.TestCase):
         self.assertIsNone(e.total_variance(1))
         # This strike is well outside the quoted range. Use the same
         # cross-platform wing tolerance as the Wasm quick start.
-        self.assertAlmostEqual(e.iv_smoothed(1), 0.284860479092357, delta=1e-6)
-        self.assertAlmostEqual(e.atm_total_variance, 0.00984611539367643)
+        self.assertAlmostEqual(e.iv_smoothed(1), 0.2869436548311527, delta=1e-6)
+        self.assertAlmostEqual(e.atm_total_variance, 0.009845792642285965)
         for strike in (0, -0.0, -1, math.inf, math.nan, math.ulp(0.0)):
             with self.assertRaises(InvalidInputError) as strict:
                 e.iv(strike)

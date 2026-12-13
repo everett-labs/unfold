@@ -369,7 +369,7 @@ impl Quote {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ExpiryQuotes {
-    /// Positive, finite time to expiry in years, e.g. `0.25` for three months.
+    /// Positive, finite time to expiry in years, e.g. `90.0 / 365.0` for 90 days.
     #[serde(serialize_with = "serialize_finite")]
     pub maturity: f64,
     /// Optional key for [`Surface::expiry_by_label`](crate::Surface::expiry_by_label).

@@ -32,7 +32,7 @@ fn main() -> unfold_core::Result<()> {
     ];
 
     let spec = ContractSpec::linear_spot(European);
-    let expiry = ExpiryQuotes::new(0.25, quotes);
+    let expiry = ExpiryQuotes::new(90.0 / 365.0, quotes);
     let chain = OptionChain::new(spec, 0.01, vec![expiry]);
     let fit = unfold(&chain)?;
 
