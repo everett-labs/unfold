@@ -89,10 +89,6 @@ The [Python](bindings/python/examples/carry.py) and [TypeScript](bindings/wasm/e
 | American futures options with daily margining | `ContractSpec::linear_futures(ExerciseStyle::American, PremiumStyle::FuturesStyle)` |
 | European inverse crypto options | `ContractSpec::inverse_spot()` |
 
-The [Python](bindings/python/README.md) and [JavaScript / TypeScript](bindings/wasm/README.md) bindings accept the equivalent `snake_case` strings. Set `exercise` to `"european"` or `"american"`. For futures, set `premium_style` to `"upfront"` or `"futures_style"`.
-
-If you have a published forward, set `public_forward` on each applicable expiry. Unfold uses it directly for inverse contracts and as a weighted input for futures. Leave it unset for linear spot options. A chain-level `spot_ref` provides a fallback when Unfold cannot infer a forward.
-
 ## How it works
 
 1. **Infer carry.** Unfold uses put–call parity to estimate forwards and, where possible, discount factors from paired call and put spreads. For linear spot options, it also infers discrete cash dividends between expiries.
