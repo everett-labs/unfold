@@ -143,4 +143,40 @@ mod tests {
         assert_eq!(interp_clamped(1.5, &times, &levels), 3.0);
         assert_eq!(cubic.eval(1.5), 4.0);
     }
+
+    #[test]
+    fn pchip_preserves_shape_and_joins_smoothly() {
+        let x = [0.0, 0.25, 2.0, 3.0];
+        // Interior slopes stay between the secants or vanish at a turning point.
+        for (y, slopes) in [
+            ([0.0, 2.0, 2.5, 5.0], 0.5 / 1.75..=2.0 / 0.25),
+            ([0.0, 2.0, -1.0, 1.0], -1e-4..=1e-4),
+        ] {
+            let curve = Pchip::new(x.to_vec(), y.to_vec());
+            for i in 0..3 {
+                let mut prev = y[i];
+                let end = y[i + 1];
+                for j in 1..=32 {
+                    let value = curve.eval(x[i] + (x[i + 1] - x[i]) * f64::from(j) / 32.0);
+                    assert!((prev.min(end)..=prev.max(end)).contains(&value));
+                    prev = value;
+                }
+                assert_eq!(prev, end);
+            }
+            let h = 1e-6;
+            for i in 1..3 {
+                let left = (y[i] - curve.eval(x[i] - h)) / h;
+                let right = (curve.eval(x[i] + h) - y[i]) / h;
+                assert!((left - right).abs() < 1e-4);
+                assert!(slopes.contains(&left));
+            }
+        }
+    }
+
+    #[test]
+    fn two_knots_define_a_straight_line() {
+        let line = Pchip::new(vec![1.0, 3.0], vec![5.0, 1.0]);
+        assert_eq!(line.eval(1.5), 4.0);
+        assert_eq!(line.eval(4.0), -1.0);
+    }
 }

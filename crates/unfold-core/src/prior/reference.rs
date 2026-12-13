@@ -205,4 +205,47 @@ mod tests {
         assert_eq!(w, [0.015625, 0.0625, 0.125]);
         assert_eq!(vertices(&times, &slices, &w), [0.0; 3]);
     }
+
+    // The three lowest quotes average to the requested shift, even though
+    // the cheapest quote alone is off center. The ATM scale is 0.25.
+    fn smile(shift: f64) -> [Observation; 5] {
+        [-0.5, -0.25, 0.0625, 0.1875, 0.5].map(|offset: f64| {
+            let s_mid = 0.25 + offset.abs() * 0.04;
+            Observation {
+                k: (shift + offset) * 0.25,
+                s_bid: s_mid - 0.01,
+                s_mid,
+                s_ask: s_mid + 0.01,
+                relative_spread: 0.08,
+                weight: 1.0,
+            }
+        })
+    }
+
+    #[test]
+    fn only_liquid_smiles_set_the_vertex() {
+        let sparse = smile(-0.5);
+        let mut liquid = smile(1.75);
+        liquid[0].relative_spread = 0.25;
+        liquid[1].relative_spread = 0.249;
+        let mut wide = smile(0.5);
+        wide[1].relative_spread = 0.25;
+        wide[2].relative_spread = 0.25;
+        let slices: [&[Observation]; 3] = [&sparse[..4], &liquid, &wide];
+        assert_eq!(
+            vertices(&[0.25, 0.5, 1.0], &slices, &[0.25_f64.powi(2); 3]),
+            [1.75; 3]
+        );
+    }
+
+    #[test]
+    fn vertices_smooth_in_log_time_between_clamped_endpoints() {
+        let slices: [&[Observation]; 3] = [&smile(-2.0), &[], &smile(2.0)];
+        let z = vertices(&[1.0, 2.0, 8.0], &slices, &[0.25_f64.powi(2); 3]);
+        assert_eq!((z[0], z[2]), (-1.0, 1.8));
+        // One third of the way in log time. Each pass halves the distance
+        // from the endpoint average.
+        let initial = -1.0 + 2.8 / 3.0;
+        assert!((z[1] - (0.4 + (initial - 0.4) / 16.0)).abs() < 1e-12);
+    }
 }

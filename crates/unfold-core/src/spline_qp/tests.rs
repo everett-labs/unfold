@@ -270,13 +270,11 @@ fn test_quote_selection_contract_default_resolves_per_chain() -> crate::Result<(
         let chain = load_fixture(name);
         let base = engine.fit(&chain)?;
         assert_eq!(base.surface.quote_selection(), expected, "{name}");
-        let explicit = unfold_with(
-            &chain,
-            &FitConfig {
-                quote_selection: expected,
-                ..FitConfig::default()
-            },
-        )?;
+        let mut config = FitConfig {
+            quote_selection: expected,
+            ..FitConfig::default()
+        };
+        let explicit = unfold_with(&chain, &config)?;
         assert_eq!(
             base.surface.carry().forwards(),
             explicit.surface.carry().forwards(),
@@ -293,6 +291,28 @@ fn test_quote_selection_contract_default_resolves_per_chain() -> crate::Result<(
             explicit.diagnostics.quote_fit.n_evaluated_quotes
         );
         println!("{name} ContractDefault -> {expected:?}, prices and densities match");
+
+        if chain.spec.is_inverse() {
+            continue;
+        }
+        config.quote_selection = if expected == QuoteSelection::All {
+            QuoteSelection::OtmOnly
+        } else {
+            QuoteSelection::All
+        };
+        let changed = unfold_with(&chain, &config)?;
+        assert_eq!(
+            changed.surface.quote_selection(),
+            config.quote_selection,
+            "{name}"
+        );
+        let before = base.diagnostics.quote_fit.n_evaluated_quotes;
+        let after = changed.diagnostics.quote_fit.n_evaluated_quotes;
+        if config.quote_selection == QuoteSelection::All {
+            assert!(after > before, "{name}");
+        } else {
+            assert!(after < before, "{name}");
+        }
     }
     Ok(())
 }
@@ -443,11 +463,19 @@ fn changing_steps_after_pricing_discards_the_previous_tree() -> crate::Result<()
 fn premium_convergence_starts_on_the_second_additional_pass() -> crate::Result<()> {
     let chain = load_fixture("syn_american_discrete_div");
     let mut cfg = FitConfig::default();
-    cfg.american.premium_tolerance = f64::MAX;
-    let fit = unfold_with(&chain, &cfg)?;
-    assert_eq!(fit.diagnostics.american_iterations, 2);
-    cfg.american.max_iterations = 1;
-    let fit = unfold_with(&chain, &cfg)?;
-    assert_eq!(fit.diagnostics.american_iterations, 1);
+    for (max, tolerance, expected) in [
+        (3, f64::MAX, 2),
+        (3, 0.0, 3),
+        (3, 1e-12, 3),
+        (1, f64::MAX, 1),
+    ] {
+        cfg.american.max_iterations = max;
+        cfg.american.premium_tolerance = tolerance;
+        let fit = unfold_with(&chain, &cfg)?;
+        assert_eq!(
+            fit.diagnostics.american_iterations, expected,
+            "max={max}, tolerance={tolerance}"
+        );
+    }
     Ok(())
 }
