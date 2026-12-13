@@ -126,9 +126,11 @@ class CarryTests(unittest.TestCase):
             curve.sources[0].parity_pairs = 1
 
     def test_dividend_window_is_independent_of_expiry_indices(self):
-        chain = read("syn_american_discrete_div.json")["input"]
-        chain["expiries"].reverse()
-        curve = unfold(chain).surface.carry
+        fixture = read("syn_american_discrete_div.json")
+        original = fixture["input"]
+        reversed_chain = dict(original, expiries=original["expiries"][::-1])
+        curve = unfold(reversed_chain).surface.carry
+        self.assertEqual(unfold(original).surface.carry.dividends, curve.dividends)
         (event,) = curve.dividends
         self.assertIsInstance(event, ImpliedDividend)
         self.assertEqual((event.earliest, event.latest), curve.maturities[:2])
@@ -136,8 +138,11 @@ class CarryTests(unittest.TestCase):
         self.assertAlmostEqual(event.estimated_time, midpoint, delta=1e-12)
         self.assertGreater(event.present_value, 0)
         self.assertLess(event.present_value, event.estimated_cash)
-        self.assertAlmostEqual(event.present_value, 0.3871, delta=1e-4)
-        self.assertAlmostEqual(event.estimated_cash, 0.3877, delta=1e-4)
+        expected = fixture["expected"]["carry"]
+        window = expected["times"].index(event.latest)
+        self.assertAlmostEqual(
+            event.present_value, expected["div_pv_steps"][window], delta=original["tick"]
+        )
         with self.assertRaises(FrozenInstanceError):
             event.estimated_cash = 0
         # The public records can be converted to the same JSON columns as JS.

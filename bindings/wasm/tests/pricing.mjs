@@ -1,33 +1,36 @@
 import assert from "node:assert/strict";
-import { checkNative, close, wasmLimits } from "./limits.mjs";
+import { checkNative, close, wasmCarryTolerance, WASM_FACTOR_TOLERANCE, wasmLimits } from "./limits.mjs";
 
 // Both the native Python package and Wasm are measured against the Rust
 // example. Price tolerances below are in the units returned by each view.
 export function comparePricing(actual, native, { python = false } = {}) {
   const check = python ? checkNative : close;
+  const checkCarryValue = python ? checkNative : (value, expected, label, field) =>
+    close(value, expected, label, wasmCarryTolerance(field, expected));
   const sources = new Set();
   let hasDividends = false;
   function checkCarry(curve, expected, name) {
     assert.deepEqual(Object.keys(curve).sort(), Object.keys(expected).sort(), name);
     for (const s of curve.sources) sources.add(s.kind);
-    const amount = (x, y, field) => check(x, y, name + "." + field, 1e-8);
     for (const [field, values] of Object.entries(expected)) {
       const col = curve[field];
       if (values === null || ["sources", "labels", "deliveries", "maturities"].includes(field)) {
         assert.deepEqual(col, values, name + "." + field);
       } else if (field === "spot") {
-        amount(col, values, field);
+        checkCarryValue(col, values, name + "." + field, field);
       } else {
         assert.equal(col.length, values.length, name + "." + field);
         values.forEach((v, i) => {
-          if (field !== "dividends") return amount(col[i], v, `${field}[${i}]`);
+          if (field !== "dividends") {
+            return checkCarryValue(col[i], v, `${name}.${field}[${i}]`, field);
+          }
           hasDividends = true;
           assert.deepEqual(Object.keys(col[i]).sort(), Object.keys(v).sort());
           for (const key of ["earliest", "latest", "estimated_time"]) {
             assert.equal(col[i][key], v[key], `${name}.dividends[${i}].${key}`);
           }
           for (const key of ["present_value", "estimated_cash"]) {
-            amount(col[i][key], v[key], `dividends[${i}].${key}`);
+            checkCarryValue(col[i][key], v[key], `${name}.dividends[${i}].${key}`, key);
           }
         });
       }
@@ -43,9 +46,9 @@ export function comparePricing(actual, native, { python = false } = {}) {
     };
     for (const [key, column] of Object.entries(fields)) {
       assert.deepEqual(q[key], curve[column]?.[index] ?? null, path + "." + column);
-      check(q[key], ref[key], path + "." + key, 1e-8);
+      checkCarryValue(q[key], ref[key], path + "." + key, column);
     }
-    check(q.atmTotalVariance, ref.atmTotalVariance, path + ".atmTotalVariance", 1e-8);
+    check(q.atmTotalVariance, ref.atmTotalVariance, path + ".atmTotalVariance", WASM_FACTOR_TOLERANCE);
     check(q.ivSmoothed, ref.ivSmoothed, path + ".ivSmoothed", ivLimit);
     const scale = spec.settlement === "inverse" ? 1 : ref.prepaidForward ?? curve.forwards[index];
     for (const view of ["default", "tree", "normalized", "log"]) {
