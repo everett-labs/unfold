@@ -17,6 +17,7 @@
 
 use super::ExerciseTree;
 use super::grid::Lattice;
+use super::grid::Step;
 use crate::black::black_price;
 use crate::black::norm_cdf;
 use crate::chain::OptionKind;
@@ -67,6 +68,15 @@ impl ExerciseTree {
     }
 }
 
+impl Step {
+    fn exercise_cash(&self, kind: OptionKind) -> f64 {
+        match kind {
+            OptionKind::Call => self.remaining_pv + self.node_dividend,
+            OptionKind::Put => self.remaining_pv,
+        }
+    }
+}
+
 impl Lattice {
     fn rollback(&self, kind: OptionKind, strike: f64, sigma: f64) -> TreePrices {
         let log_up = (sigma * self.variance_dt.sqrt()).max(self.min_log_jump);
@@ -81,10 +91,11 @@ impl Lattice {
 
         // At N−1 there are N nodes. j counts upward moves, so the spot
         // excluding escrow is S*₀ uʲ d^(N−1−j) with d = 1/u.
+        let cash = self.steps[last].exercise_cash(kind);
         for j in 0..n {
             let spot = self.escrowed_spot * ((2.0 * j as f64 - last as f64) * log_up).exp();
             let continuation = self.last_continuation(kind, strike, spot, last_vol);
-            let exercise = kind.intrinsic(spot + self.steps[last].remaining_pv, strike);
+            let exercise = kind.intrinsic(spot + cash, strike);
             spots[j] = spot;
             european[j] = continuation;
             american[j] = continuation.max(exercise);
@@ -96,12 +107,13 @@ impl Lattice {
             let p = ((step.growth - down) / (up - down)).clamp(1e-6, 1.0 - 1e-6);
             let discounted_up = step.discount * p;
             let discounted_down = step.discount * (1.0 - p);
+            let cash = step.exercise_cash(kind);
             for j in 0..=i {
                 let spot = spots[j + 1] * down;
                 spots[j] = spot;
                 european[j] = discounted_up * european[j + 1] + discounted_down * european[j];
                 let mut value = discounted_up * american[j + 1] + discounted_down * american[j];
-                let exercise = kind.intrinsic(spot + step.remaining_pv, strike);
+                let exercise = kind.intrinsic(spot + cash, strike);
                 if exercise > value {
                     value = exercise;
                 }
