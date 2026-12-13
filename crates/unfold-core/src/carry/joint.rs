@@ -101,16 +101,25 @@ fn solve_shared_forwards(
         }
         let qp = Program::new(p.clone(), rows);
         let solution = fit_dividends(&qp, objective.q.clone(), cols, 100.0)?;
-        for (j, d) in discounts.iter_mut().enumerate() {
-            *d = solution[cols.discount(j)];
+        if chain.spec.is_futures_style_margin() {
+            return Ok(solution);
         }
-        let forward = |j: usize| solution[cols.prepaid(j)] / discounts[j];
+        // Equal forwards alone do not imply a stationary linearization.
+        let forward = |j: usize| solution[cols.prepaid(j)] / solution[cols.discount(j)];
         let mut converged = true;
         for (group, f) in groups.iter().zip(&mut forwards) {
-            *f = forward(group[0]);
-            converged &= group[1..]
-                .iter()
-                .all(|&j| (forward(j) - *f).abs() <= 1e-9 * *f);
+            if group.len() == 1 {
+                continue;
+            }
+            let new_f = forward(group[0]);
+            converged &= (new_f - *f).abs() <= 1e-9 * new_f;
+            *f = new_f;
+            for &j in group {
+                let new_d = solution[cols.discount(j)];
+                converged &= (forward(j) - new_f).abs() <= 1e-9 * new_f;
+                converged &= (new_d - discounts[j]).abs() <= 1e-9;
+                discounts[j] = new_d;
+            }
         }
         if converged {
             return Ok(solution);
@@ -433,4 +442,65 @@ fn fit_dividends(qp: &Program, mut q: Vec<f64>, cols: Columns, penalty: f64) -> 
     }
     q[last] = weight(steps[cols.expiries - 1]);
     qp.solve("carry QP", &q)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::ExerciseStyle::European;
+    use crate::ExpiryQuotes;
+    use crate::OptionChain;
+    use crate::PremiumStyle::Upfront;
+    use crate::Quote;
+    use crate::carry::parity;
+
+    #[test]
+    fn shared_upfront_forward_is_stationary() -> crate::Result<()> {
+        let expiry = |t, call| {
+            let quotes = vec![Quote::call(100.0, call, call), Quote::put(100.0, 1.0, 1.0)];
+            let mut e = ExpiryQuotes::new(t, quotes);
+            e.delivery = Some("A".into());
+            e
+        };
+        let spec = ContractSpec::linear_futures(European, Upfront);
+        let input = OptionChain::new(spec, 0.01, vec![expiry(0.02, 1.0), expiry(0.04, 1.2)]);
+        let chain = input.prepare()?;
+        let cfg = CarryConfig::default();
+        let data = parity::collect(&chain, None, &cfg)?;
+        let times = &[0.02, 0.04];
+        let fitted = fit(&data, times, &chain, &cfg)?;
+
+        // Solve once more with the equality linearized at the fitted F and D.
+        let pairs = scaled_pairs(&data, chain.tick);
+        let cols = Columns {
+            expiries: 2,
+            pairs: 2,
+        };
+        let mut objective = Objective::new(cols);
+        objective.parity_loss(&pairs);
+        objective.curve_anchors(&data, times, spec);
+        objective.curvature(times, spec);
+        let mut rows = constraints(cols, &pairs, &data, times, spec, &cfg);
+        let d = &fitted.discounts;
+        let f = fitted.prepaid[0] / d[0] / data.price_scale;
+        let ratio = d[0] / d[1];
+        rows.push_equality(
+            [
+                (cols.prepaid(0), 1.0),
+                (cols.discount(0), -f),
+                (cols.prepaid(1), -ratio),
+                (cols.discount(1), ratio * f),
+            ],
+            0.0,
+        );
+        let qp = Program::new(objective.p.into_csc(), rows);
+        let next = fit_dividends(&qp, objective.q, cols, 100.0)?;
+        for (j, &discount) in d.iter().enumerate() {
+            let new_d = next[cols.discount(j)];
+            let new_f = next[cols.prepaid(j)] * data.price_scale / new_d;
+            assert!((new_f - fitted.prepaid[j] / discount).abs() <= 1e-8);
+            assert!((new_d - discount).abs() <= 1e-8);
+        }
+        Ok(())
+    }
 }

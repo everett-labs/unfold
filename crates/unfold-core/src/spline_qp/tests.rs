@@ -63,7 +63,7 @@ impl Surface {
 }
 
 #[test]
-fn interleaved_calendar_checks_only_the_shared_interior_and_tails() -> crate::Result<()> {
+fn interleaved_calendar_checks_only_the_shared_interior() -> crate::Result<()> {
     let mut chain = load_fixture("syn_futures_style_margin");
     chain.expiries[0].delivery = Some("A".into());
     chain.expiries[2] = chain.expiries[0].clone();

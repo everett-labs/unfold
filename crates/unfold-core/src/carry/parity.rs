@@ -40,8 +40,8 @@ pub(super) struct ParitySlice {
 }
 
 impl ParitySlice {
-    fn has_anchor(&self) -> bool {
-        !self.pairs.is_empty() || self.forward_anchor().is_some()
+    fn has_observation(&self) -> bool {
+        !self.pairs.is_empty() || self.published.is_some_and(|a| a.is_active())
     }
 
     pub fn forward_anchor(&self) -> Option<ForwardAnchor> {
@@ -99,7 +99,7 @@ pub(super) fn collect(
         let estimate = near_forward(pairs.iter().map(|p| (p.strike, p.mid_difference)))
             .or_else(|| published.filter(ForwardAnchor::is_active).map(|a| a.price));
         match &mut reference {
-            ForwardReference::SpotFallback(spot) => anchors.push(*spot),
+            ForwardReference::SpotFallback(_) => {}
             ForwardReference::Spot { forward, .. } | ForwardReference::Observed(forward) => {
                 if let Some(price) = estimate {
                     *forward = price;
@@ -115,10 +115,12 @@ pub(super) fn collect(
         });
     }
 
-    // A disabled publication and rejected pairs can leave a delivery unanchored.
+    // Decide fallback for the whole delivery only after screening.
     if chain.spec.is_futures() {
         for group in &chain.calendar.groups {
-            if group.iter().any(|&j| slices[j].has_anchor()) {
+            let observed = group.iter().any(|&j| slices[j].has_observation());
+            let initial = slices[group[0]].reference;
+            if observed && matches!(initial, ForwardReference::Observed(_)) {
                 continue;
             }
             let Some(spot) = chain.spot_ref else {
@@ -127,8 +129,14 @@ pub(super) fn collect(
                     chain.group_name(group[0])
                 )));
             };
+            // When D > 1, valid pairs can have K + C - P ≤ 0. Use spot only for scale.
+            let reference = if observed {
+                ForwardReference::Observed(spot)
+            } else {
+                ForwardReference::SpotFallback(spot)
+            };
             for &j in group {
-                slices[j].reference = ForwardReference::SpotFallback(spot);
+                slices[j].reference = reference;
                 anchors.push(spot);
             }
         }
@@ -173,9 +181,10 @@ impl ForwardReference {
 /// Approximate D ≈ 1 at the strike with the smallest call-put gap.
 fn near_forward(pairs: impl Iterator<Item = (f64, f64)>) -> Option<f64> {
     pairs
+        .map(|(strike, gap)| (strike + gap, gap))
+        .filter(|&(f, _)| f.is_finite() && f > 0.0)
         .min_by(|a, b| a.1.abs().total_cmp(&b.1.abs()))
-        .map(|(strike, gap)| strike + gap)
-        .filter(|f| f.is_finite() && *f > 0.0)
+        .map(|(f, _)| f)
 }
 
 fn initial_references(chain: &PreparedChain<'_>) -> Result<Vec<ForwardReference>> {
@@ -392,6 +401,7 @@ fn usable_american_spot(
 mod tests {
     use super::CarryConfig;
     use super::ForwardReference;
+    use super::near_forward;
     use super::select_pairs;
     use crate::CarrySource;
     use crate::ContractSpec;
@@ -401,8 +411,40 @@ mod tests {
     use crate::ExpiryQuotes;
     use crate::OptionChain;
     use crate::PremiumStyle::FuturesStyle;
+    use crate::PremiumStyle::Upfront;
     use crate::Quote;
     use crate::carry::estimate_carry;
+
+    #[test]
+    fn nonpositive_rough_forwards_do_not_hide_parity() -> crate::Result<()> {
+        let pairs = [(10.0, -10.0), (120.0, -20.0)];
+        assert_eq!(near_forward(pairs.into_iter()), Some(100.0));
+
+        // D = 1.5 makes both K + C - P estimates negative despite F = 100.
+        let quotes = vec![
+            Quote::call(350.0, 1.0, 1.0),
+            Quote::put(350.0, 376.0, 376.0),
+            Quote::call(400.0, 1.0, 1.0),
+            Quote::put(400.0, 451.0, 451.0),
+        ];
+        let spec = ContractSpec::linear_futures(European, Upfront);
+        let mut early = ExpiryQuotes::new(5.0, vec![Quote::call(100.0, 1.0, 1.0)]);
+        let mut late = ExpiryQuotes::new(10.0, quotes);
+        early.delivery = Some("A".into());
+        late.delivery = early.delivery.clone();
+        let mut chain = OptionChain::new(spec, 0.01, vec![early, late]);
+        chain.spot_ref = Some(105.0);
+        let cfg = CarryConfig {
+            allow_negative_rates: true,
+            ..CarryConfig::default()
+        };
+        let carry = estimate_carry(&chain.prepare()?, None, &cfg)?;
+        for (&f, source) in carry.forwards().iter().zip(carry.sources()) {
+            assert!((f - 100.0).abs() < 1e-6, "{carry:?}");
+            assert!(matches!(source, CarrySource::JointFit { .. }));
+        }
+        Ok(())
+    }
 
     #[test]
     fn screened_pairs_cannot_rescue_a_disabled_publication() -> crate::Result<()> {
