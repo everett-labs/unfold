@@ -379,6 +379,12 @@ enum Recovery {
     Plausible,
 }
 
+struct PoisonCase {
+    poisoned: OptionChain,
+    shocks: Vec<Shock>,
+    recovery: Recovery,
+}
+
 struct PoisonBaseline<'a> {
     name: &'a str,
     chain: &'a OptionChain,
@@ -388,6 +394,23 @@ struct PoisonBaseline<'a> {
 }
 
 impl PoisonBaseline<'_> {
+    fn run_case(&self, case: PoisonCase) -> Vec<String> {
+        match self.scored_rows(case.poisoned, &case.shocks, case.recovery) {
+            Ok(rows) => rows,
+            Err(e) => case
+                .shocks
+                .iter()
+                .map(|shock| {
+                    let q = &self.chain.expiries[1].quotes[shock.index];
+                    format!(
+                        "{} {} {:?} {:?}  {e}",
+                        self.name, q.strike, q.kind, shock.direction
+                    )
+                })
+                .collect(),
+        }
+    }
+
     fn scored_rows(
         &self,
         poisoned: OptionChain,
@@ -459,6 +482,118 @@ impl PoisonBaseline<'_> {
     }
 }
 
+fn apply_shocks(chain: &OptionChain, shocks: &[Shock]) -> OptionChain {
+    let mut poisoned = chain.clone();
+    for shock in shocks {
+        let q = &mut poisoned.expiries[1].quotes[shock.index];
+        q.bid = Some(shock.bid);
+        q.ask = Some(shock.ask);
+    }
+    poisoned
+}
+
+fn poison_cases(
+    name: &str,
+    chain: &OptionChain,
+    expiry: Expiry<'_>,
+    mode: PoisonMode,
+) -> TestResult<(Vec<PoisonCase>, Vec<String>)> {
+    let mut rows = Vec::new();
+    let f = expiry.forward();
+    let quotes = &chain.expiries[1].quotes;
+    let mut cands: Vec<_> = quotes
+        .iter()
+        .enumerate()
+        .filter_map(|(i, q)| {
+            let otm = (q.kind == OptionKind::Call) == (q.strike >= f);
+            (otm && q.has_bid_and_ask()
+                && q.bid? >= 2.0 * q.tick.unwrap_or(chain.tick)
+                && (0.85 * f..=1.15 * f).contains(&q.strike))
+            .then_some(i)
+        })
+        .collect();
+    cands.sort_by(|&a, &b| quotes[a].strike.total_cmp(&quotes[b].strike));
+    let cases = match mode {
+        PoisonMode::Simultaneous(expected_picks) => {
+            if cands.len() < 3 * expected_picks {
+                return Err(format!(
+                    "{} eligible strikes for {expected_picks} groups",
+                    cands.len()
+                )
+                .into());
+            }
+            let shocks: Vec<_> = (0..expected_picks)
+                .map(|i| {
+                    let group = &cands
+                        [i * cands.len() / expected_picks..(i + 1) * cands.len() / expected_picks];
+                    Shock::new(chain, group[group.len() / 2], PoisonDirection::Up).unwrap()
+                })
+                .collect();
+            vec![PoisonCase {
+                poisoned: apply_shocks(chain, &shocks),
+                shocks,
+                recovery: Recovery::Required,
+            }]
+        }
+        PoisonMode::Sweep {
+            interior,
+            valid,
+            inconsistent,
+        } => {
+            if statically_inconsistent(chain, expiry) {
+                rows.push(format!("{name} clean quotes inconsistent at clean carry"));
+            }
+            if cands.len() != interior + 2 {
+                return Err(format!(
+                    "{} eligible strikes, expected {}",
+                    cands.len(),
+                    interior + 2
+                )
+                .into());
+            }
+            let cases: Vec<_> = cands[1..cands.len() - 1]
+                .iter()
+                .flat_map(|&index| {
+                    [PoisonDirection::Up, PoisonDirection::Down]
+                        .into_iter()
+                        .filter_map(move |direction| Shock::new(chain, index, direction))
+                })
+                .map(|shock| {
+                    let shocks = vec![shock];
+                    let poisoned = apply_shocks(chain, &shocks);
+                    let recovery = if statically_inconsistent(&poisoned, expiry) {
+                        Recovery::Required
+                    } else {
+                        Recovery::Plausible
+                    };
+                    PoisonCase {
+                        poisoned,
+                        shocks,
+                        recovery,
+                    }
+                })
+                .collect();
+            if cases.len() != valid {
+                rows.push(format!(
+                    "{name} {} valid shocks, expected {valid}",
+                    cases.len()
+                ));
+            }
+            let proofs = cases
+                .iter()
+                .filter(|case| matches!(case.recovery, Recovery::Required))
+                .count();
+            if proofs != inconsistent {
+                rows.push(format!(
+                    "{name} {proofs} inconsistent shocks, expected {inconsistent}"
+                ));
+            }
+            cases
+        }
+    };
+    Ok((cases, rows))
+}
+
 fn poison_fixture(name: &str, mode: PoisonMode) -> TestResult<Vec<String>> {
     let chain = load_fixture(name)?;
     let fit = unfold(&chain)?;
@@ -475,106 +610,10 @@ fn poison_fixture(name: &str, mode: PoisonMode) -> TestResult<Vec<String>> {
         iv: sample_iv(expiry, &strikes)?,
     };
     let mut rows = baseline_failures(name, &fit);
-    let f = expiry.forward();
-    let quotes = &chain.expiries[1].quotes;
-    let mut cands: Vec<_> = quotes
-        .iter()
-        .enumerate()
-        .filter_map(|(i, q)| {
-            let otm = (q.kind == OptionKind::Call) == (q.strike >= f);
-            (otm && q.has_bid_and_ask()
-                && q.bid? >= 2.0 * q.tick.unwrap_or(chain.tick)
-                && (0.85 * f..=1.15 * f).contains(&q.strike))
-            .then_some(i)
-        })
-        .collect();
-    cands.sort_by(|&a, &b| quotes[a].strike.total_cmp(&quotes[b].strike));
-    let cases: Vec<Vec<Shock>> = match mode {
-        PoisonMode::Simultaneous(expected_picks) => {
-            if cands.len() < 3 * expected_picks {
-                return Err(format!(
-                    "{} eligible strikes for {expected_picks} groups",
-                    cands.len()
-                )
-                .into());
-            }
-            let picks: Vec<_> = (0..expected_picks)
-                .map(|i| {
-                    let group = &cands
-                        [i * cands.len() / expected_picks..(i + 1) * cands.len() / expected_picks];
-                    Shock::new(&chain, group[group.len() / 2], PoisonDirection::Up).unwrap()
-                })
-                .collect();
-            assert_eq!(picks.len(), expected_picks);
-            vec![picks]
-        }
-        PoisonMode::Sweep {
-            interior, valid, ..
-        } => {
-            if statically_inconsistent(&chain, expiry) {
-                rows.push(format!("{name} clean quotes inconsistent at clean carry"));
-            }
-            if cands.len() != interior + 2 {
-                return Err(format!(
-                    "{} eligible strikes, expected {}",
-                    cands.len(),
-                    interior + 2
-                )
-                .into());
-            }
-            let cases: Vec<_> = cands[1..cands.len() - 1]
-                .iter()
-                .flat_map(|&index| {
-                    [PoisonDirection::Up, PoisonDirection::Down]
-                        .into_iter()
-                        .filter_map(move |direction| Shock::new(baseline.chain, index, direction))
-                        .map(|shock| vec![shock])
-                })
-                .collect();
-            if cases.len() != valid {
-                rows.push(format!(
-                    "{name} {} valid shocks, expected {valid}",
-                    cases.len()
-                ));
-            }
-            cases
-        }
-    };
-    let mut proofs = 0;
-    for shocks in cases {
-        let mut poisoned = chain.clone();
-        for shock in &shocks {
-            let q = &mut poisoned.expiries[1].quotes[shock.index];
-            q.bid = Some(shock.bid);
-            q.ask = Some(shock.ask);
-        }
-        let recovery = match mode {
-            PoisonMode::Simultaneous(_) => Recovery::Required,
-            PoisonMode::Sweep { .. } if statically_inconsistent(&poisoned, expiry) => {
-                proofs += 1;
-                Recovery::Required
-            }
-            PoisonMode::Sweep { .. } => Recovery::Plausible,
-        };
-        match baseline.scored_rows(poisoned, &shocks, recovery) {
-            Ok(failed) => rows.extend(failed),
-            Err(e) => {
-                for shock in &shocks {
-                    let q = &quotes[shock.index];
-                    rows.push(format!(
-                        "{name} {} {:?} {:?}  {e}",
-                        q.strike, q.kind, shock.direction
-                    ));
-                }
-            }
-        }
-    }
-    if let PoisonMode::Sweep { inconsistent, .. } = mode {
-        if proofs != inconsistent {
-            rows.push(format!(
-                "{name} {proofs} inconsistent shocks, expected {inconsistent}"
-            ));
-        }
+    let (cases, failures) = poison_cases(name, &chain, expiry, mode)?;
+    rows.extend(failures);
+    for case in cases {
+        rows.extend(baseline.run_case(case));
     }
     Ok(rows)
 }
