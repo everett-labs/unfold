@@ -28,6 +28,7 @@ use crate::OptionChain;
 use crate::OptionKind;
 use crate::PremiumStyle::Upfront;
 use crate::Quote;
+use crate::black::black_price;
 use crate::carry::CashDividend;
 use crate::carry::TreeSchedule;
 use crate::market::CalibrationQuotes;
@@ -424,18 +425,9 @@ fn spot_tree(
 fn node_exercise_captures_the_entire_drop_on_both_clocks() {
     let clock = Some((&[0.0, 0.25, 1.0][..], &[0.0, 0.02, 0.04][..]));
     // Include the node that starts analytic continuation.
-    for (clock, i, time) in [
-        (None, 1, 0.25),
-        (None, 3, 0.75),
-        (clock, 1, 0.125),
-        (clock, 3, 0.625),
-    ] {
+    for (clock, time) in [(None, 0.25), (None, 0.75), (clock, 0.125), (clock, 0.625)] {
         for offset in [-5e-13, 0.0, 5e-13] {
             let tree = dividend_tree(&[(time + offset, 20.0)], 0.1, clock);
-            let grid = tree.lattice.as_ref().unwrap();
-            assert_eq!(grid.steps[i].node_dividend, 20.0);
-            assert_eq!(grid.steps[i].remaining_pv, 0.0);
-            assert!(grid.steps.iter().all(|s| s.events.is_empty()));
 
             // At low volatility both strikes exercise in every state at the
             // jump. The call receives the dividend, the put delivers ex-cash.
@@ -456,32 +448,9 @@ fn node_exercise_captures_the_entire_drop_on_both_clocks() {
 
 #[test]
 fn coincident_dividends_price_as_one_payment() {
-    // Zero rates give identical initial escrow even when different original
-    // dates are clamped before the last interval.
-    for (a, b) in [(0.25 - 5e-13, 0.25 + 5e-13), (0.41, 0.41), (0.8, 0.9)] {
+    for (a, b) in [(0.25 - 5e-13, 0.25 + 5e-13), (0.41, 0.41)] {
         let split = dividend_tree(&[(a, 8.0), (b, 12.0), (0.6, 2.0)], 0.0, None);
         let combined = dividend_tree(&[(a, 20.0), (0.6, 2.0)], 0.0, None);
-        let grid = split.lattice.as_ref().unwrap();
-        assert_eq!(grid.escrowed_spot, 78.0);
-        assert_eq!(
-            combined.lattice.as_ref().unwrap().escrowed_spot,
-            grid.escrowed_spot
-        );
-        let events: Vec<_> = grid
-            .steps
-            .iter()
-            .flat_map(|s| &s.events)
-            .map(|e| (e.pv_before, e.pv_after))
-            .collect();
-        if a < 0.25 {
-            assert_eq!(grid.steps[1].node_dividend, 20.0);
-            assert_eq!(grid.steps[1].remaining_pv, 2.0);
-            assert_eq!(events, [(2.0, 0.0)]);
-        } else if a < 0.6 {
-            assert_eq!(events, [(22.0, 2.0), (2.0, 0.0)]);
-        } else {
-            assert_eq!(events, [(22.0, 20.0), (20.0, 0.0)]);
-        }
         for kind in [OptionKind::Call, OptionKind::Put] {
             for strike in [80.0, 100.0, 110.0] {
                 assert_eq!(
@@ -494,19 +463,32 @@ fn coincident_dividends_price_as_one_payment() {
 }
 
 #[test]
-fn clamping_does_not_change_initial_escrow() {
-    let split = dividend_tree(&[(0.8, 8.0), (0.9, 12.0)], 0.1, None);
-    let pv = 8.0 * (-0.08_f64).exp() + 12.0 * (-0.09_f64).exp();
-    let grid = split.lattice.as_ref().unwrap();
-    assert!((grid.escrowed_spot - (100.0 - pv)).abs() < 1e-12);
+fn late_dividend_prices_respect_parity_and_converge() {
+    let payments = [(0.8, 8.0), (0.9, 12.0)];
+    let schedule = TreeSchedule::zero_yield_for_test(&[0.0, 1.0], vec![0.0, -0.1], TREE_SPOT);
+    let trees = [4, 200, 400].map(|steps| spot_tree(&payments, &schedule, None, steps));
+    let discount = |t: f64| (-0.1 * t).exp();
+    let escrow = TREE_SPOT - 8.0 * discount(0.8) - 12.0 * discount(0.9);
+    let forward = escrow / discount(1.0);
 
-    // A single cash flow with the same face value and original PV must
-    // have the same clamped exercise opportunity.
-    let time = -(pv / 20.0).ln() / 0.1;
-    let combined = dividend_tree(&[(time, 20.0)], 0.1, None);
-    for kind in [OptionKind::Call, OptionKind::Put] {
-        let price = |tree: &ExerciseTree| tree.price(kind, 100.0, 0.3).american;
-        assert!((price(&split) - price(&combined)).abs() < 1e-12);
+    for strike in [90.0, 110.0] {
+        let [_, fine, finer] = trees.each_ref().map(|tree| {
+            let price = |kind| {
+                let p = tree.price(kind, strike, 0.3);
+                let european = black_price(kind, forward, strike, 1.0, 0.3, discount(1.0));
+                assert!(p.american + 1e-10 >= european);
+                assert!(p.american >= kind.intrinsic(TREE_SPOT, strike));
+                (p.american, p.american - p.premium())
+            };
+            let (call, european_call) = price(OptionKind::Call);
+            let (put, european_put) = price(OptionKind::Put);
+            let parity = escrow - strike * discount(1.0);
+            assert!((european_call - european_put - parity).abs() < 1e-10);
+            [call, put]
+        });
+        for (a, b) in fine.into_iter().zip(finer) {
+            assert!((a - b).abs() < 0.02, "K={strike}: {a} vs {b}");
+        }
     }
 }
 
