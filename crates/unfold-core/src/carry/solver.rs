@@ -22,10 +22,8 @@ use clarabel::solver::IPSolver;
 use clarabel::solver::SupportedConeT;
 use exn::ResultExt;
 
-use super::CarryConfig;
 use super::parity::Interval;
 use super::parity::ParityData;
-use crate::chain::ContractSpec;
 use crate::engine::SolverStatus;
 use crate::error::Result;
 use crate::error::UnfoldError;
@@ -62,28 +60,14 @@ impl Program {
     }
 }
 
-pub(super) fn conflicts(
-    data: &ParityData,
-    times: &[f64],
-    tick: f64,
-    spec: ContractSpec,
-    cfg: &CarryConfig,
-) -> Result<Vec<f64>> {
-    let mut conflicts = Vec::with_capacity(times.len());
-    for (slice, &t) in data.slices.iter().zip(times) {
-        // This diagnostic uses a fixed cap of 1.02 when negative rates are
-        // allowed. The joint fit has separate maturity-dependent bounds.
-        let (d_min, d_max) = if spec.is_futures_style_margin() {
-            (1.0, 1.0)
-        } else {
-            (
-                (-cfg.max_rate * t).exp(),
-                if cfg.allow_negative_rates { 1.02 } else { 1.0 },
-            )
-        };
-        conflicts.push(minimax_conflict(&slice.pairs, tick, d_min, d_max)?);
-    }
-    Ok(conflicts)
+pub(super) fn conflicts(data: &ParityData, tick: f64) -> Result<Vec<f64>> {
+    data.slices
+        .iter()
+        .map(|slice| {
+            let (d_lo, d_hi) = slice.discount_bounds;
+            minimax_conflict(&slice.pairs, tick, d_lo, d_hi)
+        })
+        .collect()
 }
 
 /// Minimize ε ≥ 0 such that lower - 2ε ≤ A - K D ≤ upper + 2ε for every
@@ -131,6 +115,7 @@ mod tests {
     use crate::PremiumStyle;
     use crate::Quote;
     use crate::carry::CarryConfig;
+    use crate::carry::estimate_carry;
     use crate::carry::parity;
 
     #[test]
@@ -145,9 +130,51 @@ mod tests {
         ];
         let spec = ContractSpec::linear_futures(European, PremiumStyle::FuturesStyle);
         let input = OptionChain::new(spec, 0.25, vec![ExpiryQuotes::new(1.0, quotes)]);
-        let data = parity::collect(&input.prepare()?, None)?;
-        let ticks = conflicts(&data, &[1.0], 0.25, spec, &CarryConfig::default())?;
+        let data = parity::collect(&input.prepare()?, None, &CarryConfig::default())?;
+        let ticks = conflicts(&data, 0.25)?;
         assert!((ticks[0] - 2.0).abs() < 1e-6);
+        Ok(())
+    }
+
+    #[test]
+    fn conflict_and_joint_fit_use_the_same_discount_interval() -> crate::Result<()> {
+        let spot = ContractSpec::linear_spot(European);
+        let future = ContractSpec::linear_futures(European, PremiumStyle::Upfront);
+        let margined = ContractSpec::linear_futures(European, PremiumStyle::FuturesStyle);
+        let published = Some(100.0);
+        // Discount implied by two exact pairs and its nearest feasible value.
+        for (spec, forward, t, max_rate, implied, feasible) in [
+            (spot, None, 1.0, 0.15, 1.04, 1.04),
+            (spot, None, 0.1, 0.15, 1.015, 0.005_f64.exp()),
+            (future, published, 1.0, 0.15, 0.90, (-0.06_f64).exp()),
+            (future, None, 1.0, 0.15, 0.90, 0.90),
+            (future, published, 1.0, 0.03, 0.95, (-0.03_f64).exp()),
+            (margined, published, 1.0, 0.15, 1.04, 1.0),
+        ] {
+            let itm = 2.0 + 5.0 * implied;
+            let quotes = vec![
+                Quote::call(95.0, itm, itm),
+                Quote::put(95.0, 2.0, 2.0),
+                Quote::call(105.0, 2.0, 2.0),
+                Quote::put(105.0, itm, itm),
+            ];
+            let mut expiry = ExpiryQuotes::new(t, quotes);
+            expiry.public_forward = forward;
+            let tick = 0.01;
+            let chain = OptionChain::new(spec, tick, vec![expiry]);
+            let cfg = CarryConfig {
+                allow_negative_rates: true,
+                max_rate,
+            };
+            let carry = estimate_carry(&chain.prepare()?, None, &cfg)?;
+            // Split the slope mismatch equally over two strikes and two legs.
+            let ticks = 10.0 * (implied - feasible).abs() / (4.0 * tick);
+            assert!(
+                (carry.parity_conflict_ticks[0] - ticks).abs() < 1e-5,
+                "{carry:?}"
+            );
+            assert!((carry.d[0] - feasible).abs() < 1e-5, "{carry:?}");
+        }
         Ok(())
     }
 }

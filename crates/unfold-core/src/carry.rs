@@ -51,6 +51,34 @@ impl CarryConfig {
     pub fn validate(&self) -> Result<()> {
         positive("carry.max_rate", self.max_rate)
     }
+
+    /// Use one discount interval for the raw quote screen and both carry programs.
+    fn discount_bounds(&self, spec: ContractSpec, t: f64, published: bool) -> (f64, f64) {
+        if spec.is_futures_style_margin() {
+            return (1.0, 1.0);
+        }
+        let max_rate = if spec.is_futures() && published {
+            self.max_rate.min(0.06)
+        } else {
+            self.max_rate
+        };
+        let d_lo = (-max_rate * t).exp();
+        let d_hi = if self.allow_negative_rates {
+            (0.05 * t).exp()
+        } else {
+            1.0
+        };
+        (d_lo, d_hi)
+    }
+}
+
+/// Reference discount for the published forward screen and the futures QP prior.
+fn futures_discount_prior(spec: ContractSpec, t: f64) -> f64 {
+    if spec.is_futures_style_margin() {
+        1.0
+    } else {
+        (-0.02 * t).exp()
+    }
 }
 
 /// How a forward at one fitted maturity was obtained.
@@ -314,8 +342,8 @@ pub(crate) fn estimate_carry(
         return inverse::estimate(chain, expiries, times);
     }
 
-    let data = parity::collect(chain, premiums)?;
-    let conflicts = solver::conflicts(&data, &times, chain.tick, spec, cfg)?;
+    let data = parity::collect(chain, premiums, cfg)?;
+    let conflicts = solver::conflicts(&data, chain.tick)?;
     let estimates = joint::fit(&data, &times, chain.tick, spec, cfg)?;
     let sources = data
         .slices

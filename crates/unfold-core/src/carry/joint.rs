@@ -17,6 +17,7 @@
 //! A = D F is the prepaid forward and H is cumulative dividend PV.
 
 use super::CarryConfig;
+use super::futures_discount_prior;
 use super::parity::ParityData;
 use super::solver::Program;
 use crate::chain::ContractSpec;
@@ -214,12 +215,7 @@ impl Objective {
                 } else {
                     self.p.add_quad(&[(a, 1.0), (spot, -1.0)], 1e-3);
                 }
-                let discount = if spec.is_futures_style_margin() {
-                    1.0
-                } else {
-                    (-0.02 * t).exp()
-                };
-                (discount, 5.0)
+                (futures_discount_prior(spec, t), 5.0)
             } else {
                 // With no residual continuous yield, A + H = S₀.
                 self.p.add_quad(
@@ -322,8 +318,7 @@ fn constraints(
         let a = cols.prepaid(j);
         let d = cols.discount(j);
         let h = cols.dividends(j);
-        let published = data.slices[j].published.is_some();
-        let (lower, upper) = discount_bounds(t, published, spec, cfg);
+        let (lower, upper) = data.slices[j].discount_bounds;
         rows.push([(d, -1.0)], -lower);
         rows.push([(d, 1.0)], upper);
         rows.push([(a, -1.0)], -0.1);
@@ -347,24 +342,6 @@ fn constraints(
     }
     rows.push([(spot, -1.0)], -0.1);
     rows
-}
-
-fn discount_bounds(t: f64, published: bool, spec: ContractSpec, cfg: &CarryConfig) -> (f64, f64) {
-    if spec.is_futures_style_margin() {
-        return (1.0, 1.0);
-    }
-    let max_rate = if published {
-        cfg.max_rate.min(0.06)
-    } else {
-        cfg.max_rate
-    };
-    let lower = (-max_rate * t).exp();
-    let upper = if cfg.allow_negative_rates {
-        (0.05 * t).exp()
-    } else {
-        1.0
-    };
-    (lower, upper)
 }
 
 fn fit_dividends(qp: &Program, mut q: Vec<f64>, cols: Columns, penalty: f64) -> Result<Vec<f64>> {
