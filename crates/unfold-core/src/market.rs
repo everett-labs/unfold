@@ -13,7 +13,7 @@
 // limitations under the License.
 
 //! Quote checks shared by the wing prior and the spline in one fitting pass.
-//! Check monotonicity on observed prices and convexity on European equivalents.
+//! Check raw prices within each kind and European-equivalent chords across the forward.
 
 use std::collections::HashMap;
 use std::collections::HashSet;
@@ -23,6 +23,9 @@ use crate::chain::OptionKind;
 use crate::chain::PreparedChain;
 use crate::chain::Row;
 use crate::chain::Spread;
+
+// Allow for roundoff when an interpolated chord misses by exactly one tick.
+const HULL_VIOLATION_TICKS: f64 = 1.0 + 1e-9;
 
 /// Carry and premiums change between American passes. Row indices always refer
 /// to the unfiltered chain, including single-sided quotes.
@@ -130,6 +133,56 @@ impl CallSpread {
     }
 }
 
+// Andrew's lower chain in increasing strike order. Raw calls and puts are
+// each convex in strike, including before any American premium adjustment.
+fn lower_ask_hull(rows: &[Row], sorted: &[usize]) -> Vec<(f64, f64)> {
+    // Chain validation rejects duplicate contracts within an expiry.
+    debug_assert!(sorted.is_sorted_by(|&i, &j| rows[i].strike < rows[j].strike));
+    let mut hull = Vec::new();
+    for &i in sorted {
+        let Some(ask) = rows[i].ask else { continue };
+        let strike = rows[i].strike;
+        // Keep only strictly increasing slopes.
+        while let [.., (x0, y0), (x1, y1)] = hull[..] {
+            if (y1 - y0) * (strike - x1) < (ask - y1) * (x1 - x0) {
+                break;
+            }
+            hull.pop();
+        }
+        hull.push((strike, ask));
+    }
+    hull
+}
+
+fn check_ask_hull(rows: &[Row], sorted: &[usize], high_bids: &mut HashSet<usize>) -> f64 {
+    let hull = lower_ask_hull(rows, sorted);
+    let [(first, _), .., (last, _)] = hull[..] else {
+        return 0.0;
+    };
+    let mut max_ticks = 0.0_f64;
+    let mut right = 1;
+    for &i in sorted {
+        let row = &rows[i];
+        let Some(bid) = row.bid else { continue };
+        if row.strike <= first || row.strike >= last {
+            continue;
+        }
+        while hull[right].0 < row.strike {
+            right += 1;
+        }
+        let (x0, y0) = hull[right - 1];
+        let (x1, y1) = hull[right];
+        let t = (row.strike - x0) / (x1 - x0);
+        let envelope = (1.0 - t) * y0 + t * y1;
+        let excess_ticks = (bid - envelope) / row.tick.max(1e-12);
+        max_ticks = max_ticks.max(excess_ticks);
+        if excess_ticks > HULL_VIOLATION_TICKS {
+            high_bids.insert(i);
+        }
+    }
+    max_ticks
+}
+
 impl Outliers {
     fn detect(chain: &PreparedChain<'_>, carry: &CarryCurve, premiums: Option<&[f64]>) -> Self {
         let mut checks = Self::default();
@@ -162,6 +215,7 @@ impl Outliers {
         let mut calls = Vec::new();
         let mut puts = Vec::new();
         let mut spreads = Vec::new();
+        let mut bid_count = 0;
         let scale = carry.premium_scale(j);
         // Rows retain input order. Unlike carry pairs, mixed bounds can use
         // either side of an opposite-kind quote at the same strike.
@@ -175,9 +229,6 @@ impl Outliers {
         }
         for i in rows {
             let row = &chain.rows[i];
-            if row.spread().is_none() {
-                continue;
-            }
             let x = row.strike / carry.f[j];
             if !row.kind.is_otm(x) {
                 continue;
@@ -186,6 +237,11 @@ impl Outliers {
                 OptionKind::Call => calls.push(i),
                 OptionKind::Put => puts.push(i),
             }
+            // Bid-only rows can now be flagged. Ask-only rows supply bounds.
+            bid_count += usize::from(row.bid.is_some());
+            if row.spread().is_none() {
+                continue;
+            }
             let opposite = match row.kind {
                 OptionKind::Call => OptionKind::Put,
                 OptionKind::Put => OptionKind::Call,
@@ -193,16 +249,21 @@ impl Outliers {
             let paired = by_contract.get(&(row.strike.to_bits(), opposite)).copied();
             spreads.push(CallSpread::new(chain, i, x, scale, premiums, paired));
         }
-        calls.sort_by(|&a, &b| chain.rows[a].strike.total_cmp(&chain.rows[b].strike));
-        puts.sort_by(|&a, &b| chain.rows[b].strike.total_cmp(&chain.rows[a].strike));
+        let mut high_bids = HashSet::new();
+        let mut ticks = 0.0_f64;
+        for side in [&mut calls, &mut puts] {
+            side.sort_by(|&a, &b| chain.rows[a].strike.total_cmp(&chain.rows[b].strike));
+            ticks = ticks.max(check_ask_hull(&chain.rows, side, &mut high_bids));
+        }
+        puts.reverse();
         spreads.sort_by(|a, b| a.x.total_cmp(&b.x));
         // Put-call parity cannot connect raw American quotes on the initial pass.
         let skip_mixed = chain.spec.is_american() && premiums.is_none();
-        let ticks = self
-            .monotonicity(&chain.rows, &calls)
+        ticks = ticks
+            .max(self.monotonicity(&chain.rows, &calls))
             .max(self.monotonicity(&chain.rows, &puts))
-            .max(self.convexity(&spreads, skip_mixed));
-        (spreads.len(), ticks)
+            .max(self.convexity(&spreads, skip_mixed, high_bids));
+        (bid_count, ticks)
     }
 
     // Moving away from the forward, a bid cannot exceed any earlier ask.
@@ -223,10 +284,14 @@ impl Outliers {
         max_ticks
     }
 
-    fn convexity(&mut self, spreads: &[CallSpread], skip_mixed: bool) -> f64 {
+    fn convexity(
+        &mut self,
+        spreads: &[CallSpread],
+        skip_mixed: bool,
+        mut high_bids: HashSet<usize>,
+    ) -> f64 {
         let mut max_ticks = 0.0_f64;
         // A convex call lies below the chord through its neighbours' asks.
-        let mut high_bids = HashSet::new();
         for triple in spreads.windows(3) {
             let (left, mid, right) = (triple[0], triple[1], triple[2]);
             let same_kind = left.kind == mid.kind && mid.kind == right.kind;
@@ -247,10 +312,10 @@ impl Outliers {
                 max_ticks = max_ticks.max(excess_ticks);
             }
             if excess_ticks > 1.0 {
-                self.rows.insert(mid.row);
                 high_bids.insert(mid.row);
             }
         }
+        self.rows.extend(&high_bids);
 
         // Extrapolate the two nearest reliable points on either side to get
         // lower bounds. Keep the full ordering so the innermost put and call
@@ -290,6 +355,8 @@ impl Outliers {
 
 #[cfg(test)]
 mod tests {
+    use std::collections::HashSet;
+
     use super::CalibrationQuotes;
     use super::CallSpread;
     use super::Outliers;
@@ -324,19 +391,20 @@ mod tests {
     fn mixed_chord_uses_each_rows_exercise_premium() {
         let mut quotes = [
             Quote::put(99.0, 2.59, 2.61),
+            Quote::ask_only(Call, 100.5, 3.00),
             Quote::call(100.0, 3.19, 3.21),
             Quote::call(101.0, 2.59, 2.61),
         ];
-        let zero = Some([0.0; 3].as_slice());
-        let adjusted = Some([0.0, 0.20, 0.20].as_slice());
-        assert_eq!(screen(European, &quotes, None).rows, [1].into());
-        assert_eq!(screen(European, &quotes, zero).rows, [1].into());
-        assert_eq!(screen(American, &quotes, zero).rows, [1].into());
+        let zero = Some([0.0; 4].as_slice());
+        let adjusted = Some([0.0, 0.0, 0.20, 0.20].as_slice());
+        assert_eq!(screen(European, &quotes, None).rows, [2].into());
+        assert_eq!(screen(European, &quotes, zero).rows, [2].into());
+        assert_eq!(screen(American, &quotes, zero).rows, [2].into());
         assert!(screen(American, &quotes, None).rows.is_empty());
         assert!(screen(American, &quotes, adjusted).rows.is_empty());
 
-        quotes[1] = Quote::call(100.0, 3.29, 3.31);
-        assert_eq!(screen(American, &quotes, adjusted).rows, [1].into());
+        quotes[2] = Quote::call(100.0, 3.29, 3.31);
+        assert_eq!(screen(American, &quotes, adjusted).rows, [2].into());
     }
 
     #[test]
@@ -399,20 +467,83 @@ mod tests {
         ];
         let checks = screen(American, &quotes, Some(&[0.0, 0.40, 0.0, 0.0]));
         assert_eq!(checks.rows, [1].into());
-        assert_eq!(checks.groups[0].fraction, 0.5);
+    }
+
+    // Single-kind OTM quotes. Try every pair of asks that brackets each bid.
+    fn all_ask_chords(quotes: &[Quote]) -> (HashSet<usize>, f64) {
+        let asks = quotes.iter().filter_map(|q| Some((q.strike, q.ask?)));
+        let mut rows = HashSet::new();
+        let mut max_ticks = 0.0_f64;
+        for (i, mid) in quotes.iter().enumerate() {
+            let Some(bid) = mid.bid else { continue };
+            for (x, a) in asks.clone().filter(|&(x, _)| x < mid.strike) {
+                for (y, b) in asks.clone().filter(|&(y, _)| mid.strike < y) {
+                    let chord = a + (b - a) * (mid.strike - x) / (y - x);
+                    let ticks = (bid - chord) / mid.tick.unwrap_or(0.01);
+                    max_ticks = max_ticks.max(ticks);
+                    if ticks > 1.0 + 1e-9 {
+                        rows.insert(i);
+                    }
+                }
+            }
+        }
+        (rows, max_ticks)
     }
 
     #[test]
-    fn same_kind_convexity_uses_unfiltered_premium_indices() {
-        let quotes = [
-            Quote::call(102.0, 2.59, 2.61),
-            Quote::ask_only(Call, 100.5, 3.40),
-            Quote::call(101.0, 3.19, 3.21),
-            Quote::call(100.0, 3.59, 3.61),
+    fn ask_hull_matches_all_chords_in_any_row_order() {
+        // Both outer bids exceed the extrapolated lines. Only the 102–105 chord
+        // catches 103, whose bid would wrongly reject 104 if used as an anchor.
+        let mut calls = [
+            Quote::bid_only(Call, 101.0, 5.10),
+            Quote::call(102.0, 4.24, 4.25),
+            Quote::call(103.0, 3.60, 3.65),
+            Quote::call(104.0, 2.74, 2.90),
+            Quote::call(105.0, 1.99, 2.00),
+            Quote::bid_only(Call, 106.0, 1.55),
+            Quote::ask_only(Call, 107.0, 1.00),
+            Quote::bid_only(Call, 108.0, 0.95),
+            Quote::ask_only(Call, 109.0, 0.75),
+            Quote::bid_only(Call, 110.0, 0.60),
+            Quote::ask_only(Call, 111.0, 0.50),
+            Quote::bid_only(Call, 112.0, 0.45),
         ];
-        assert_eq!(screen(American, &quotes, None).rows, [2].into());
-        let adjusted = screen(American, &quotes, Some(&[0.0, 0.0, 0.10, 0.0]));
-        assert!(adjusted.rows.is_empty());
+        calls[2].tick = Some(0.04);
+        let mut puts = calls.clone();
+        puts.reverse();
+        for q in &mut puts {
+            q.kind = Put;
+            q.strike = 200.0 - q.strike;
+        }
+        let original = std::array::from_fn(|i| i);
+        let shuffled = [5, 0, 9, 3, 11, 7, 2, 10, 4, 8, 1, 6];
+        for quotes in [calls, puts] {
+            let (rows, max_ticks) = all_ask_chords(&quotes);
+            for order in [original, shuffled] {
+                let input = order.map(|i| quotes[i].clone());
+                let checks = screen(American, &input, None);
+                // Map both runs back to the original contracts for comparison.
+                let flagged: HashSet<_> = checks.rows.iter().map(|&i| order[i]).collect();
+                assert_eq!(flagged, rows);
+                assert!((checks.groups[0].max_violation_ticks - max_ticks).abs() < 1e-9);
+            }
+        }
+    }
+
+    #[test]
+    fn spanning_chord_allows_exactly_one_tick_of_raw_bid_excess() {
+        // The 101–105 chord is 3.50 at 102. In f64, 3.54 - 3.50 rounds above 0.04.
+        let mut quotes = [
+            Quote::call(101.0, 3.99, 4.00),
+            Quote::call(102.0, 3.54, 3.60),
+            Quote::ask_only(Call, 103.0, 3.25),
+            Quote::ask_only(Call, 105.0, 2.00),
+        ];
+        quotes[1].tick = Some(0.04);
+        let premiums = Some([0.0, 0.20, 0.0, 0.0].as_slice());
+        assert!(screen(American, &quotes, premiums).rows.is_empty());
+        quotes[1].bid = Some(3.54 + 1e-8);
+        assert_eq!(screen(American, &quotes, premiums).rows, [1].into());
     }
 
     #[test]
@@ -455,6 +586,7 @@ mod tests {
                 spread(4, 1.1, 0.009, 0.010),
             ],
             false,
+            Default::default(),
         );
         assert_eq!(checks.rows, [1].into());
         assert_eq!(max_ticks, 0.0);
@@ -471,6 +603,7 @@ mod tests {
                 spread(3, 1.3, 0.015, 0.016),
             ],
             false,
+            Default::default(),
         );
         assert_eq!(checks.rows, [1].into());
         assert!(max_ticks > 20.0);

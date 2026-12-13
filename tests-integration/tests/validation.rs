@@ -1836,3 +1836,183 @@ fn test_contract_spec_rejects_obsolete_quote_policy() {
     spec["quote_side"] = "otm".into();
     assert!(serde_json::from_value::<ContractSpec>(spec).is_err());
 }
+
+mod ask_hull {
+    use unfold_core::ExerciseStyle;
+    use unfold_core::Fit;
+
+    use super::*;
+
+    const TICK: f64 = 0.01;
+    const PRICE_TOL: f64 = 0.05 * TICK;
+    const FORWARD: f64 = 100.0;
+
+    fn call(k: f64) -> f64 {
+        FORWARD * reference_call(k / FORWARD, 0.20_f64.powi(2))
+    }
+
+    fn futures_chain(exercise: ExerciseStyle) -> OptionChain {
+        let (style, discount) = match exercise {
+            European => (FuturesStyle, 1.0),
+            American => (Upfront, 0.95),
+        };
+        // Only the American case needs parity pairs to anchor a positive rate.
+        // Keep both pairs away from the quotes we change.
+        let mut quotes = Vec::new();
+        for k in (80..=122).step_by(2).map(f64::from) {
+            let c = discount * call(k);
+            let p = c + discount * (k - FORWARD);
+            if k >= 106.0 || (exercise == American && k == 94.0) {
+                quotes.push(Quote::call(k, c - TICK, c + TICK));
+            }
+            if k <= 94.0 || (exercise == American && k == 106.0) {
+                quotes.push(Quote::put(k, p - TICK, p + TICK));
+            }
+        }
+        let mut expiry = ExpiryQuotes::new(1.0, quotes);
+        expiry.public_forward = Some(FORWARD);
+        OptionChain::new(
+            ContractSpec::linear_futures(exercise, style),
+            TICK,
+            vec![expiry],
+        )
+    }
+
+    fn fit(chain: &OptionChain, screen: bool) -> Result<Fit> {
+        let mut config = FitConfig {
+            quote_selection: QuoteSelection::OtmOnly,
+            ..Default::default()
+        };
+        config.spline.auto_conflict_robust = screen;
+        unfold_with(chain, &config)
+    }
+
+    fn quote(chain: &mut OptionChain, kind: OptionKind, k: f64) -> &mut Quote {
+        chain.expiries[0]
+            .quotes
+            .iter_mut()
+            .find(|q| q.kind == kind && q.strike == k)
+            .unwrap()
+    }
+
+    fn check_poison(
+        chain: &OptionChain,
+        clean: &Fit,
+        kind: OptionKind,
+        k: f64,
+        chord: f64,
+    ) -> Result<Fit> {
+        let screened = fit(chain, true)?;
+        assert!(screened.audit.as_ref().unwrap().passed);
+        let price = |fit: &Fit| fit.surface.expiry(0).unwrap().price(kind, k);
+        let baseline = price(clean)?;
+        let actual = price(&screened)?;
+        let unscreened = price(&fit(chain, false)?)?;
+        assert!(
+            actual < chord && (actual - baseline).abs() < 2.0 * TICK,
+            "{kind:?} {k}: {actual}, clean {baseline}, chord {chord}"
+        );
+        assert!(
+            unscreened > actual + 5.0 * TICK,
+            "{kind:?} {k}: unscreened {unscreened}, screened {actual}"
+        );
+        Ok(screened)
+    }
+
+    #[test]
+    fn spanning_call_asks_reject_only_the_high_bid() -> Result<()> {
+        let mut chain = futures_chain(European);
+        // Make the neighbor's bid binding so losing this quote is observable.
+        let floor = call(112.0) + TICK;
+        *quote(&mut chain, Call, 112.0) = Quote::call(112.0, floor, floor + 2.0 * TICK);
+        let clean = fit(&chain, true)?;
+        let left = quote(&mut chain, Call, 108.0).ask.unwrap();
+        let right = quote(&mut chain, Call, 114.0).ask.unwrap();
+        let chord = (2.0 * left + right) / 3.0;
+        let bid = chord + 8.0 * TICK;
+        // The adjacent chord misses by only 3/4 tick. Extrapolating the bad
+        // bid back onto 112 would wrongly flag its ask by 1.5 ticks.
+        let wide_ask = 2.0 * (bid - 0.75 * TICK) - left;
+        quote(&mut chain, Call, 112.0).ask = Some(wide_ask);
+        *quote(&mut chain, Call, 110.0) = Quote::call(110.0, bid, bid + 2.0 * TICK);
+        let screened = check_poison(&chain, &clean, Call, 110.0, chord)?;
+        let neighbor = screened.surface.expiry(0).unwrap().price(Call, 112.0)?;
+        assert!(
+            (floor - PRICE_TOL..=wide_ask + PRICE_TOL).contains(&neighbor),
+            "neighbor {neighbor}, bid {floor}"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn ask_only_calls_bound_interior_bids_without_extrapolating() -> Result<()> {
+        let mut chain = futures_chain(European);
+        let quotes = &mut chain.expiries[0].quotes;
+        quotes.retain(|q| q.kind == Put);
+        let left = call(108.0) + TICK;
+        let right = call(112.0) + TICK;
+        quotes.push(Quote::ask_only(Call, 108.0, left));
+        quotes.push(Quote::ask_only(Call, 112.0, right));
+        let no_floors = fit(&chain, true)?;
+
+        // Both floors lift the clean fit and would breach an extrapolated chord.
+        let floors = [102.0, 120.0].map(|k| (k, call(k) + 3.0 * TICK));
+        for (k, bid) in floors {
+            let extrapolated = left + (k - 108.0) / 4.0 * (right - left);
+            assert!(bid > extrapolated + TICK);
+            assert!(no_floors.surface.expiry(0).unwrap().price(Call, k)? < bid - PRICE_TOL);
+            chain.expiries[0].quotes.push(Quote::bid_only(Call, k, bid));
+        }
+        let clean = fit(&chain, true)?;
+        let unscreened = fit(&chain, false)?;
+
+        let chord = 0.5 * (left + right);
+        chain.expiries[0]
+            .quotes
+            .push(Quote::bid_only(Call, 110.0, chord + 15.0 * TICK));
+        let screened = check_poison(&chain, &clean, Call, 110.0, chord)?;
+        for (k, bid) in floors {
+            let price = clean.surface.expiry(0).unwrap().price(Call, k)?;
+            let control = unscreened.surface.expiry(0).unwrap().price(Call, k)?;
+            let with_poison = screened.surface.expiry(0).unwrap().price(Call, k)?;
+            assert!(
+                (price - control).abs() < PRICE_TOL,
+                "call {k}: {price}, control {control}"
+            );
+            assert!(
+                price >= bid - PRICE_TOL && with_poison >= bid - PRICE_TOL,
+                "call {k}: clean {price}, with poison {with_poison}, bid {bid}"
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn american_put_bid_breaches_the_raw_spanning_chord() -> Result<()> {
+        let mut chain = futures_chain(American);
+        let clean = fit(&chain, true)?;
+        let left = quote(&mut chain, Put, 86.0).ask.unwrap();
+        let right = quote(&mut chain, Put, 92.0).ask.unwrap();
+        let chord = (left + 2.0 * right) / 3.0;
+        let bid = chord + 2.0 * TICK;
+        let premium = clean
+            .surface
+            .expiry(0)
+            .unwrap()
+            .early_exercise_premium(Put, 90.0)?;
+        assert!(
+            premium > bid - chord,
+            "premium {premium}, excess {}",
+            bid - chord
+        );
+
+        // The immediate neighbors alone cannot flag the high bid.
+        let neighbor = quote(&mut chain, Put, 88.0);
+        let wide_ask = neighbor.ask.unwrap() + 0.50;
+        assert!(bid < 0.5 * (wide_ask + right));
+        neighbor.ask = Some(wide_ask);
+        *quote(&mut chain, Put, 90.0) = Quote::put(90.0, bid, bid + 2.0 * TICK);
+        check_poison(&chain, &clean, Put, 90.0, chord)?;
+        Ok(())
+    }
+}
