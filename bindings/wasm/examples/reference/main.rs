@@ -46,7 +46,7 @@ fn quickstart() -> OptionChain {
     OptionChain::new(
         ContractSpec::linear_spot(European),
         0.01,
-        vec![ExpiryQuotes::new(0.25, quotes)],
+        vec![ExpiryQuotes::new(90.0 / 365.0, quotes)],
     )
 }
 
@@ -238,7 +238,7 @@ fn american_futures() -> unfold_core::Result<Vec<Value>> {
         let mut chain = quickstart();
         chain.spec = ContractSpec::linear_futures(American, style);
         chain.expiries[0].public_forward = Some(100.0);
-        chain.expiries[0].label = Some("三个月".into());
+        chain.expiries[0].label = Some("90天合约".into());
         let mut case = scenario(name, &chain)?;
         case["input"] = json!(chain);
         case["generated"] = json!(true);

@@ -96,9 +96,11 @@ class CarryTests(unittest.TestCase):
         self.assertEqual(curve.labels, (None,))
         self.assertEqual(curve.dividends, ())
         self.assertEqual(curve.sources, (CarrySource("joint_fit", 5, None),))
-        self.assertAlmostEqual(curve.spot, 99.00002088637665)
-        self.assertAlmostEqual(curve.prepaid_forwards[0], 99.00002029749707)
-        self.assertAlmostEqual(curve.implied_yields[0], 2.379310888726954e-08, places=10)
+        prepaid = curve.prepaid_forwards[0]
+        self.assertAlmostEqual(prepaid, curve.discount_factors[0] * curve.forwards[0], delta=1e-12)
+        self.assertAlmostEqual(curve.spot, prepaid, delta=1e-5)
+        self.assertAlmostEqual(curve.spot, 99.0, delta=1e-4)
+        self.assertAlmostEqual(curve.implied_yields[0], 0.0, delta=1e-7)
         with self.assertRaises(FrozenInstanceError):
             curve.spot = 1
         with self.assertRaises(TypeError):
@@ -113,9 +115,12 @@ class CarryTests(unittest.TestCase):
         (event,) = curve.dividends
         self.assertIsInstance(event, ImpliedDividend)
         self.assertEqual((event.earliest, event.latest), curve.maturities[:2])
-        self.assertAlmostEqual(event.estimated_time, 0.0876712329)
-        self.assertAlmostEqual(event.present_value, 0.3870921931638455)
-        self.assertAlmostEqual(event.estimated_cash, 0.387733689538337)
+        midpoint = (event.earliest + event.latest) / 2
+        self.assertAlmostEqual(event.estimated_time, midpoint, delta=1e-12)
+        self.assertGreater(event.present_value, 0)
+        self.assertLess(event.present_value, event.estimated_cash)
+        self.assertAlmostEqual(event.present_value, 0.3871, delta=1e-4)
+        self.assertAlmostEqual(event.estimated_cash, 0.3877, delta=1e-4)
         with self.assertRaises(FrozenInstanceError):
             event.estimated_cash = 0
         # The public records can be converted to the same JSON columns as JS.

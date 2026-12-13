@@ -138,7 +138,7 @@ export async function collect({ input, strike, fixtures, rejected, sparse, prici
     booleanStrike: attempt(() => e.iv(true)),
     mapKind: attempt(() => e.price({ call: null }, 100)),
     mapExercise: fail(c => c.spec.exercise = { european: null }),
-    binaryLabel: fail(c => c.expiries[0].label = new TextEncoder().encode("3M")),
+    binaryLabel: fail(c => c.expiries[0].label = new TextEncoder().encode("90D")),
     unknownField: fail((_, q) => q[0].bid_price = 10.55),
     mixedBatch: attempt(() => e.prices([["call", 100], ["put", -2], ["other", 95]])),
     mixedGrid: attempt(() => e.sample([100, 0, false])),

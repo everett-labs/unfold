@@ -4,6 +4,16 @@ import { copyFileSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "
 import { homedir, tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { test } from "node:test";
+import { close } from "./limits.mjs";
+
+function printedNumber(output, label) {
+  const start = output.indexOf(label);
+  assert.notEqual(start, -1, `Missing ${label} in example output`);
+  const [token] = output.slice(start + label.length).trimStart().split(/[\s,}]/, 1);
+  const value = Number(token);
+  assert.ok(token && Number.isFinite(value), `Expected a number after ${label}, got "${token}"`);
+  return value;
+}
 
 // A self-import inside the repo can succeed even when npm omitted dist/.
 test("install the archive offline, check public types and run both Node examples", t => {
@@ -48,12 +58,15 @@ test("install the archive offline, check public types and run both Node examples
     "--module", "nodenext", "--noEmit", "quickstart.ts",
   ], { cwd: dir });
   const output = execFileSync(process.execPath, ["quickstart.ts"], { cwd: dir, encoding: "utf8" });
-  assert.match(output, /call: 2\.8540/);
-  assert.match(output, /iv: 0\.19861/);
+  close(printedNumber(output, "call:"), 2.853987, "call", 1e-5);
+  close(printedNumber(output, "iv:"), 0.199986, "iv", 1e-5);
   const carry = execFileSync(process.execPath, [
     "carry.ts", resolve("../../fixtures/syn_american_discrete_div.json"),
   ], { cwd: dir, encoding: "utf8" });
-  assert.match(carry, /estimated cash 0\.387734/);
-  assert.match(carry, /Early exercise premium = 0\.001408/);
-  assert.equal(carry.match(/0\.020354993/g)?.length, 2);
+  close(printedNumber(carry, "estimated cash"), 0.387734, "estimated cash", 1e-5);
+  close(printedNumber(carry, "Early exercise premium ="), 0.001408, "early exercise premium", 1e-5);
+  const ratio = printedNumber(carry, "Normalized at K/F = 1");
+  const log = printedNumber(carry, "Normalized at ln(K/F) = 0");
+  close(ratio, 0.020355, "normalized put", 1e-6);
+  close(log, ratio, "normalized put at log moneyness zero", 1e-9);
 });

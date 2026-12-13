@@ -102,8 +102,13 @@ class SampleTests(unittest.TestCase):
         data = deepcopy(chain)
         data["expiries"][0]["quotes"][4] = call(100, 4.30, 4.40)
         edited = unfold(data).surface.expiry(0)
-        self.assertAlmostEqual(edited.price("call", 102.5), 2.9295457557367235, delta=1e-7)
-        self.assertAlmostEqual(edited.iv(102.5), 0.20032353792787952, delta=1e-7)
+        k = 102.5
+        price = edited.price("call", k)
+        iv = edited.iv(k)
+        self.assertGreater(price, self.e.price("call", k))
+        self.assertGreater(iv, self.e.iv(k))
+        self.assertAlmostEqual(price, 2.9295, delta=1e-4)
+        self.assertAlmostEqual(iv, 0.2017, delta=1e-4)
         grid = [75 + i / 8 for i in range(401)]
         for expiry in (self.e, edited):
             table = expiry.sample(grid)

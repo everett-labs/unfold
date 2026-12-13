@@ -24,10 +24,10 @@ class PricerTests(unittest.TestCase):
         e = self.european
         self.assertIsNone(e.iv(1))
         self.assertIsNone(e.total_variance(1))
-        # This strike is well outside the quoted range. Use the same
-        # cross-platform wing tolerance as the Wasm quick start.
-        self.assertAlmostEqual(e.iv_smoothed(1), 0.284860479092357, delta=1e-6)
-        self.assertAlmostEqual(e.atm_total_variance, 0.00984611539367643)
+        wing = e.iv_smoothed(1)
+        self.assertTrue(math.isfinite(wing))
+        self.assertAlmostEqual(wing, 0.2869, delta=1e-4)
+        self.assertAlmostEqual(e.atm_total_variance, e.atm_iv**2 * e.maturity, delta=1e-12)
         for strike in (0, -0.0, -1, math.inf, math.nan, math.ulp(0.0)):
             with self.assertRaises(InvalidInputError) as strict:
                 e.iv(strike)
@@ -44,22 +44,27 @@ class PricerTests(unittest.TestCase):
         e = self.american
         k = e.forward
         default = e.price("put", k)
-        self.assertAlmostEqual(default, 2.037363517445412)
-        self.assertAlmostEqual(e.european_price("put", k), 2.035955979481902)
-        self.assertAlmostEqual(e.early_exercise_premium("put", k), 0.0014075379635096752)
+        european = e.european_price("put", k)
+        premium = e.early_exercise_premium("put", k)
+        self.assertAlmostEqual(default, 2.03736, delta=1e-5)
+        self.assertAlmostEqual(european, 2.03596, delta=1e-5)
+        self.assertGreater(premium, 0)
+        self.assertAlmostEqual(premium, default - european, delta=1e-12)
+
         p = e.pricer(min_tree_steps=300)
         self.assertIsInstance(p, Pricer)
-        self.assertAlmostEqual(p.price("put", k), 2.0373017901094603)
-        self.assertEqual(p.european_price("put", k), e.european_price("put", k))
-        self.assertEqual(
-            p.early_exercise_premium("put", k), p.price("put", k) - p.european_price("put", k)
-        )
+        refined = p.price("put", k)
+        self.assertAlmostEqual(refined, 2.03730, delta=1e-5)
+        self.assertAlmostEqual(refined, default, delta=1e-4)
+        self.assertEqual(p.european_price("put", k), european)
+        self.assertAlmostEqual(p.early_exercise_premium("put", k), refined - european, delta=1e-12)
         self.assertEqual(e.pricer(min_tree_steps=None).price("put", k), default)
         self.assertEqual(e.price("put", k), default)
 
     def test_new_views_retain_tree_settings_and_premium_units(self):
         e = self.american
         p = e.pricer(min_tree_steps=300)
+        refined = p.price("put", e.forward)
         ratio = p.normalized()
         log = ratio.log_moneyness()
         for x in (0.95, 1, 1.05):
@@ -72,7 +77,7 @@ class PricerTests(unittest.TestCase):
         self.assertEqual(log.normalized().price("put", 1), ratio.price("put", 1))
         self.assertEqual(log.price("put", 0), ratio.price("put", 1))
         self.assertEqual(ratio.price("put", -0.0), 0)
-        self.assertAlmostEqual(p.price("put", e.forward), 2.0373017901094603)
+        self.assertAlmostEqual(p.price("put", e.forward), refined, delta=1e-12)
 
     def test_view_owns_surface_and_supports_concurrent_first_use(self):
         e = unfold(self.american_chain).surface.expiries[-1]

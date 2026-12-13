@@ -124,7 +124,7 @@ mod tests {
             Quote::call(105., 1.99, 2.09),
             Quote::put(105., 6.94, 7.04),
         ];
-        let chain = OptionChain::new(spec, 0.01, vec![ExpiryQuotes::new(0.25, quotes)]);
+        let chain = OptionChain::new(spec, 0.01, vec![ExpiryQuotes::new(90.0 / 365.0, quotes)]);
         let fit = unfold(&chain).unwrap();
         let e = fit.surface.expiry(0).unwrap();
         let data = sample(e, &[102.5, 1., 102.5], &["iv", "call"]).unwrap();
