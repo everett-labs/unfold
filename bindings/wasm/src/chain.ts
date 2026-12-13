@@ -1,34 +1,63 @@
 import { invalid, record } from "./validation.js";
 
+/** Selects the right to buy (call) or sell (put) at the strike. */
 export type OptionKind = "call" | "put";
+
+/**
+ * Conventions shared by all contracts in a chain. Inverse settlement requires
+ * European spot options. Only linear futures support daily margining.
+ */
 export interface ContractSpec {
+  /** American options allow early exercise. European options exercise only at expiry. */
   exercise: "european" | "american";
+  /** Spot expiries share an underlying price. Futures can differ by expiry. */
   underlying: "spot" | "futures";
+  /** Linear premiums use quote currency. Inverse premiums use underlying units. */
   settlement: "linear" | "inverse";
+  /** Defaults to `"upfront"`. Use `"futures_style"` for daily margining. */
   premium_style?: "upfront" | "futures_style";
 }
 
+/**
+ * One call or put. Supply at least one finite, positive premium.
+ * When both sides are present, the bid must be at or below the ask.
+ */
 export interface Quote {
   kind: OptionKind;
+  /** A positive, finite strike in the same units as the forward. */
   strike: number;
+  /** Use `null` or omit for an ask-only quote. */
   bid?: number | null;
+  /** Use `null` or omit for a bid-only quote. */
   ask?: number | null;
+  /** Overrides the chain's premium increment for this quote. */
   tick?: number | null;
+  /** An optional display name. Quote labels may repeat. */
   label?: string | null;
 }
 
+/** Groups all quotes that expire at the same time. */
 export interface ExpiryQuotes {
+  /** Positive time to expiry in years, such as `90 / 365`. */
   maturity: number;
+  /** An optional nonblank, unique key for `surface.expiryByLabel()`. */
   label?: string | null;
+  /** Used directly for inverse options and weighted for futures. Omit for linear spot. */
   public_forward?: number | null;
+  /** Supply at least one quote and at most one call and one put per strike. */
   quotes: readonly Quote[];
 }
 
+/** A snapshot of one instrument's option market, ready for `unfold()`. */
 export interface OptionChain {
   spec: ContractSpec;
+  /** The default premium increment must be finite and positive. */
   tick: number;
+  /** A positive spot reference in strike units to guide carry estimation. */
   spot_ref?: number | null;
+  /** Identifies the instrument in diagnostics. */
   label?: string | null;
+  /** Supply 1 to 256 distinct maturities in any order. */
   expiries: readonly ExpiryQuotes[];
 }
 
@@ -46,11 +75,13 @@ function quote(kind: OptionKind, strike: number, bid: number | null, ask: number
   return row;
 }
 
+/** Create a call quote with an optional tick and label. Pass `null` for a missing side. */
 export function call(strike: number, bid: number | null = null, ask: number | null = null,
                      options: QuoteOptions = {}): Quote {
   return quote("call", strike, bid, ask, options);
 }
 
+/** Create a put quote with an optional tick and label. Pass `null` for a missing side. */
 export function put(strike: number, bid: number | null = null, ask: number | null = null,
                     options: QuoteOptions = {}): Quote {
   return quote("put", strike, bid, ask, options);

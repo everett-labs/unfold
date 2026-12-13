@@ -12,58 +12,94 @@ export type { AuditReport, Diagnostics } from "./reports.js";
 export { UnfoldError, type ErrorKind } from "./runtime.js";
 export type { Sample, SampleField } from "./sample.js";
 
+/** Owns a fitted surface in Wasm. Release it in a `finally` block. */
 export interface Fit {
+  /** Borrow this view for as long as the fit is live. */
   readonly surface: Surface;
+  /** A copy of the solver status, timings and quote errors. */
   readonly diagnostics: Diagnostics;
+  /** A copy of the surface checks, or `null` if no audit ran. */
   readonly audit: AuditReport | null;
-  /** Idempotent. Invalidates all views, leaving copied data intact. */
+  /**
+   * Release this fit's Wasm memory. Repeated calls are safe.
+   * Borrowed views now throw `ReferenceError`, but copied data remains usable.
+   */
   free(): void;
 }
 
+/** A borrowed view of all fitted expiries, ordered by increasing maturity. */
 export interface Surface {
-  /** A copy of the resolved contract conventions, including premium_style. */
+  /** Copy the resolved contract conventions, including `premium_style`. */
   spec(): Required<ContractSpec>;
+  /** Return the quote selection used for calibration and quote-fit metrics. */
   quoteSelection(): "all" | "otm_only";
-  /** A read-only snapshot that remains usable after free(). */
+  /** Return a read-only snapshot that remains usable after `fit.free()`. */
   carry(): CarryCurve;
-  /** Zero-based, in increasing maturity order. */
+  /** Look up a zero-based maturity index, returning `null` for an invalid index. */
   expiry(index: number): Expiry | null;
+  /** Find an exact, case-sensitive label, returning `null` if there is no match. */
   expiryByLabel(label: string): Expiry | null;
+  /** Return all borrowed expiry views, including those without labels. */
   expiries(): readonly Expiry[];
 }
 
+/** Price contracts and query the fitted curve for one maturity in strike units. */
 export interface Expiry extends Pricing {
+  /** Return the supplied expiry label, or `null` if omitted. */
   label(): string | null;
+  /** Return the time to expiry in years. */
   maturity(): number;
+  /** Return the forward price in strike units. */
   forward(): number;
+  /** Describe how the forward was obtained. */
   carrySource(): CarrySource;
+  /** Return the discount factor for upfront linear contracts, otherwise `null`. */
   discountFactor(): number | null;
+  /** Return the discounted forward for upfront linear contracts, otherwise `null`. */
   prepaidForward(): number | null;
+  /** Return the continuously compounded annual zero rate for upfront linear contracts, otherwise `null`. */
   zeroRate(): number | null;
+  /** Return the total implied yield including dividends for linear spot, otherwise `null`. */
   impliedYield(): number | null;
+  /** Evaluate `iv()` at the forward strike. */
   atmIv(): number | null;
+  /** Evaluate `totalVariance()` at the forward strike. */
   atmTotalVariance(): number | null;
-  /** A strike-price view. Changing coordinates leaves this expiry unchanged. */
+  /** Create a strike-based pricer with its own tree settings, leaving the fit unchanged. */
   pricer(options?: PricerOptions): Pricer;
-  /** Annualized, in decimal units. Null if strict inversion is unavailable. */
+  /**
+   * Return annualized Black-76 IV as a decimal for a positive strike.
+   * Uses the European-equivalent price and returns `null` when inversion fails
+   * or the time value is negligible.
+   */
   iv(strike: number): number | null;
-  /** European-equivalent IV blended into the wing prior at low time value. */
+  /** Blend European-equivalent IV into the wing prior at low time value. */
   ivSmoothed(strike: number): number;
+  /** Return `iv(strike) ** 2 * maturity()`, or `null` when IV is unavailable. */
   totalVariance(strike: number): number | null;
+  /** Query the risk-neutral terminal distribution in price units. */
   distribution(): Distribution;
-  /** A single batch in input order. Every result includes a copy of the positive strikes. */
+  /** Copy positive strikes and their call, put, IV and density columns in input order. */
   sample(strikes: StrikeGrid): Sample;
+  /** Copy positive strikes and only the requested columns. List each field at most once. */
   sample<const F extends readonly SampleField[]>(strikes: StrikeGrid, options: { fields: F }): Sample<F>;
 }
 
+/** A borrowed risk-neutral distribution derived from the European-equivalent curve. */
 export interface Distribution {
+  /** Return the probability density per unit of the current coordinate. */
   density(value: number): number;
+  /** Return the probability of finishing at or below `value`. */
   cdf(value: number): number;
+  /** Return the probability of finishing strictly above `value`. */
   probAbove(value: number): number;
-  /** Probability of (lo, hi]. */
+  /** Return the probability of `(lo, hi]`, or zero for an empty or reversed interval. */
   probBetween(lo: number, hi: number): number;
+  /** Return the smallest value whose CDF reaches `p`, or `null` unless `0 < p < 1`. */
   quantile(p: number): number | null;
+  /** Express terminal prices as ratios to the forward. */
   normalized(): Distribution;
+  /** Express terminal prices as natural log returns relative to the forward. */
   logReturns(): Distribution;
 }
 
@@ -98,7 +134,12 @@ function distribution(query: Query, coordinate = "price"): Distribution {
 
 const cleanup = new FinalizationRegistry<number>(id => invoke("free", id));
 
-/** Fit with unfold-core defaults. The surface stays in Wasm until free(). */
+/**
+ * Fit an option chain synchronously with the defaults from `unfold-core`.
+ * Await `init()` first and call `fit.free()` when finished with the surface.
+ *
+ * @throws {@link UnfoldError} if validation or fitting fails.
+ */
 export function unfold(chain: OptionChain): Fit {
   checkShape(chain);
   const { id, diagnostics, audit, expiries, spec, quote_selection, carry } = invoke<Summary>({ fit: chain });

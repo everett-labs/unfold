@@ -1,6 +1,7 @@
 import type { Query } from "./runtime.js";
 import { batch, invalid, record } from "./validation.js";
 
+/** Positive, finite strikes to sample in input order, including duplicates. */
 export type StrikeGrid = readonly number[] | Float64Array;
 interface SampleColumns {
   call: Float64Array;
@@ -12,10 +13,15 @@ interface SampleColumns {
   total_variance: (number | null)[];
 }
 
+/** A selectable `sample()` column. The result always includes `strike` separately. */
 export type SampleField = keyof SampleColumns;
 const defaultFields = ["call", "put", "iv", "density"] as const;
 
-/** Literal field lists infer exact columns. A dynamic list may omit any of its members. */
+/**
+ * Copied columns that outlive the fit. Each column is a `Float64Array` except
+ * `iv` and `total_variance`, whose arrays can contain `null` values.
+ * Literal field lists infer exact columns. Dynamic selections have optional columns.
+ */
 export type Sample<F extends readonly SampleField[] = typeof defaultFields> =
   { strike: Float64Array } & (number extends F["length"]
     ? Partial<Pick<SampleColumns, F[number]>>
