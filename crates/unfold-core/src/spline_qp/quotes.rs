@@ -25,12 +25,8 @@ use crate::interpolation::smoothstep;
 use crate::market::CalibrationQuotes;
 use crate::statistics::percentile_sorted;
 
-fn parity_severity_ticks(conflicts: &[f64]) -> f64 {
-    let mut ticks: Vec<_> = conflicts
-        .iter()
-        .copied()
-        .filter(|v| v.is_finite())
-        .collect();
+fn parity_severity_ticks(conflicts: impl Iterator<Item = f64>) -> f64 {
+    let mut ticks: Vec<_> = conflicts.filter(|v| v.is_finite()).collect();
     ticks.sort_by(f64::total_cmp);
     if ticks.len() <= 8 {
         ticks.last().copied().unwrap_or(0.0)
@@ -43,21 +39,31 @@ pub(super) fn effective_penalties(
     cfg: &SplineConfig,
     market: &CalibrationQuotes<'_>,
     selection: ResolvedQuoteSelection,
-) -> SplineConfig {
-    let severity = if cfg.auto_conflict_robust {
-        let parity = match selection {
-            ResolvedQuoteSelection::All => {
-                parity_severity_ticks(&market.carry.parity_conflict_ticks)
-            }
-            ResolvedQuoteSelection::OtmOnly => 0.0,
+) -> Vec<SplineConfig> {
+    let mut penalties = vec![cfg.clone(); market.chain.expiries.len()];
+    let groups = &market.chain.calendar.groups;
+    for (group, stats) in groups.iter().zip(&market.outliers.groups) {
+        let severity = if cfg.auto_conflict_robust {
+            let parity = match selection {
+                ResolvedQuoteSelection::All => parity_severity_ticks(
+                    group.iter().map(|&j| market.carry.parity_conflict_ticks[j]),
+                ),
+                ResolvedQuoteSelection::OtmOnly => 0.0,
+            };
+            let prevalence = smoothstep(stats.fraction, 0.007, 0.011);
+            parity.max(stats.max_violation_ticks * prevalence)
+        } else {
+            0.0
         };
-        let outliers = &market.outliers;
-        let prevalence = smoothstep(outliers.fraction, 0.007, 0.011);
-        parity.max(outliers.max_violation_ticks * prevalence)
-    } else {
-        0.0
-    };
+        let resolved = blend_penalties(cfg, severity);
+        for &j in group {
+            penalties[j] = resolved.clone();
+        }
+    }
+    penalties
+}
 
+fn blend_penalties(cfg: &SplineConfig, severity: f64) -> SplineConfig {
     let alpha = smoothstep(severity, 0.35, 1.80);
     let blend = |normal: f64, robust: f64| (1.0 - alpha) * normal + alpha * robust;
     SplineConfig {
@@ -110,7 +116,7 @@ pub(super) struct SplineQuote {
 pub(super) fn collect_quotes(
     market: &CalibrationQuotes<'_>,
     grid: SplineGrid<'_>,
-    cfg: &SplineConfig,
+    penalties: &[SplineConfig],
     selection: ResolvedQuoteSelection,
 ) -> Vec<SplineQuote> {
     let spec = market.chain.spec;
@@ -121,6 +127,7 @@ pub(super) fn collect_quotes(
         if !grid.contains(x) || !selection.includes(row.kind, x) {
             continue;
         }
+        let cfg = &penalties[row.expiry];
         if cfg.auto_conflict_robust && market.outliers.rows.contains(&i) {
             continue;
         }

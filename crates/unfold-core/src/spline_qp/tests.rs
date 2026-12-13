@@ -314,20 +314,22 @@ fn anchor_interpolates_between_expiries_and_clamps_outside() -> crate::Result<()
     let x = 1.05;
     let first = surface.normalized_call_at_expiry(0, x);
     let last = surface.normalized_call_at_expiry(1, x);
-    let anchor = |t| surface.normalized_call_clamped(x, t);
+    let anchor = |t| surface.group_anchor(0, t).call(x);
     assert!(first < last);
     assert_eq!(anchor(0.1), first);
     assert_eq!(anchor(0.25), first);
     assert_eq!(anchor(0.75), last);
     assert_eq!(anchor(1.0), last);
+    assert!(surface.anchor_clocks[0].get().is_none());
     // With two expiries the ATM variance clock is linear in maturity.
     assert!((anchor(0.5) - 0.5 * (first + last)).abs() < 1e-12);
+    assert!(surface.anchor_clocks[0].get().is_some());
 
     chain.expiries.truncate(1);
     let single = unfold(&chain)?.surface;
     let only = single.normalized_call_at_expiry(0, x);
     for t in [0.1, 0.25, 1.0] {
-        assert_eq!(single.normalized_call_clamped(x, t), only);
+        assert_eq!(single.group_anchor(0, t).call(x), only);
     }
     Ok(())
 }

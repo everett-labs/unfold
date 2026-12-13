@@ -157,3 +157,98 @@ fn delivery_requires_an_anchor_and_a_valid_futures_id() -> TestResult {
     }
     Ok(())
 }
+
+#[test]
+fn weekly_upfront_futures_fit_with_or_without_a_published_forward() -> TestResult {
+    let weekly = |days: f64, published| {
+        let t = days / 365.0;
+        let d = (-0.02 * t).exp();
+        let mut e = ExpiryQuotes::new(t, Vec::new());
+        e.delivery = Some("A".into());
+        e.public_forward = published;
+        let bid = |price: f64| (price * 100.0).floor() * 0.01;
+        for k in [99.75, 100.0, 100.25] {
+            let call = d * 100.0 * reference_call(k / 100.0, 0.2 * 0.2 * t);
+            let put = call + d * (k - 100.0);
+            e.quotes.push(Quote::call(k, bid(call), bid(call) + 0.01));
+            e.quotes.push(Quote::put(k, bid(put), bid(put) + 0.01));
+        }
+        e
+    };
+    let spec = ContractSpec::linear_futures(European, Upfront);
+    for published in [None, Some(100.0)] {
+        let expiries = vec![weekly(7.0, published), weekly(14.0, published)];
+        let input = OptionChain::new(spec, 0.01, expiries);
+        let fit = unfold(&input)?;
+        for &f in fit.surface.carry().forwards() {
+            assert!((f - 100.0).abs() < input.tick);
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn a_broken_wing_does_not_change_another_delivery_atm() -> TestResult {
+    let slice = |t, id: &str, call| {
+        let mut e = ExpiryQuotes::new(
+            t,
+            vec![
+                Quote::put(95.0, 0.99, 1.01),
+                call,
+                Quote::call(105.0, 0.99, 1.01),
+                Quote::call(110.0, 0.19, 0.21),
+            ],
+        );
+        e.delivery = Some(id.into());
+        e.public_forward = Some(100.0);
+        e
+    };
+    let mut input = chain(vec![
+        slice(0.25, "A", Quote::call(100.0, 3.25, 3.35)),
+        slice(0.50, "B", Quote::call(100.0, 2.49, 2.51)),
+    ]);
+    let clean = atm(&unfold(&input)?.surface, 0)?;
+    input.expiries[1].quotes[3] = Quote::call(110.0, 1.09, 1.11);
+    let broken = atm(&unfold(&input)?.surface, 0)?;
+    assert!(
+        (3.25..=3.35).contains(&clean) && (3.25..=3.35).contains(&broken),
+        "{clean} vs {broken}"
+    );
+    assert!((clean - broken).abs() < 1e-5, "{clean} vs {broken}");
+    Ok(())
+}
+
+#[test]
+fn unnamed_futures_roll_by_label_without_reusing_a_maturity() -> TestResult {
+    let mut cfg = FitConfig::default();
+    cfg.spline.anchor_weight = 100.0;
+    let engine = Engine::new(cfg)?;
+    let labeled = |mut e: ExpiryQuotes, label: &str| {
+        e.label = Some(label.into());
+        e
+    };
+    let next = chain(vec![
+        labeled(pair(0.25, 100.0, 1.0, 5.0), "B"),
+        labeled(pair(0.50, 100.0, 1.0, 5.0), "C"),
+    ]);
+    let roll = |old_b| -> TestResult<_> {
+        let old = chain(vec![
+            labeled(expiry(0.25, 3.0, None), "A"),
+            labeled(expiry(0.50, old_b, None), "B"),
+        ]);
+        let previous = engine.fit(&old)?.surface;
+        let surface = engine.fit_anchored(&next, &previous)?.surface;
+        Ok((atm(&surface, 0)?, atm(&surface, 1)?))
+    };
+    let (low_b, low_c) = roll(1.5)?;
+    let (high_b, high_c) = roll(4.0)?;
+    let unanchored = atm(&engine.fit(&next)?.surface, 1)?;
+    assert!(high_b - low_b > next.tick);
+    for c in [low_c, high_c] {
+        assert!(
+            (c - unanchored).abs() < 0.25 * next.tick,
+            "{c} vs {unanchored}"
+        );
+    }
+    Ok(())
+}

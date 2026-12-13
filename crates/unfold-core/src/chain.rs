@@ -460,6 +460,22 @@ impl ExpiryQuotes {
         Ok(())
     }
 
+    /// Contract identity is independent of how a caller matches time.
+    pub(crate) fn matches_contract(
+        &self,
+        spec: ContractSpec,
+        delivery: Option<&str>,
+        label: Option<&str>,
+    ) -> bool {
+        if !spec.is_futures() {
+            return true;
+        }
+        match self.delivery.as_deref() {
+            Some(id) => delivery == Some(id),
+            None => delivery.is_none() && self.label.as_deref() == label,
+        }
+    }
+
     // Use the same tolerance for duplicate detection and scoring a separate snapshot.
     pub(crate) fn matches_maturity(&self, years: f64) -> bool {
         (self.maturity - years).abs() <= 1e-12

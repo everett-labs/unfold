@@ -226,7 +226,8 @@ pub struct Surface {
     right_tail_lambda: f64,
     /// Strictly increasing ATM variance knots for interpolation, with prior fallback.
     adjusted_atm_variances: Vec<f64>,
-    atm_variance_clock: Option<Pchip>,
+    /// Built on the first interior anchor query for each calendar group.
+    anchor_clocks: Vec<OnceLock<Pchip>>,
     tail_delta_l: Vec<f64>,
     tail_delta_r: Vec<f64>,
     /// Cumulative variances used by the American tree, including zero at time zero.
@@ -411,7 +412,7 @@ pub(crate) fn solve_spline_qp(
     let premiums = market.premiums;
     let spec = chain.spec;
     let n = carry.maturities().len();
-    let cfg = &quotes::effective_penalties(cfg, market, quote_selection);
+    let penalties = quotes::effective_penalties(cfg, market, quote_selection);
 
     let x_grid = build_common_x_grid(chain, carry, prior, cfg.n_grid)?;
     let m = x_grid.len();
@@ -425,11 +426,13 @@ pub(crate) fn solve_spline_qp(
 
     let sampled = SampledPrior::new(grid, carry.maturities(), prior, cfg.vega_floor_ratio);
     let tails = sampled.tails(grid, cfg)?;
-    let quotes = quotes::collect_quotes(market, grid, cfg, quote_selection);
+    let quotes = quotes::collect_quotes(market, grid, &penalties, quote_selection);
     let n_slacks = quote_slacks(grid.first_slack(), &quotes).count();
 
-    let anchor = anchor.map(|previous| (previous, chain.expiries.as_slice()));
-    let (p, q) = Objective::build(grid, &sampled, &quotes, n_slacks, cfg, anchor, tails);
+    let targets = surface::AnchorTarget::resolve(anchor, chain);
+    let (p, q) = Objective::build(
+        grid, &sampled, &quotes, n_slacks, &penalties, &targets, tails,
+    );
     let mut constraints = Constraints::new(grid, tails, n_slacks);
     if let Some(premiums) = premiums.filter(|_| spec.is_american() && !spec.is_futures() && n > 1) {
         constraints.american_calendars(grid, chain, carry, premiums);
