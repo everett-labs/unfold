@@ -446,7 +446,7 @@ fn changing_steps_after_pricing_discards_the_previous_tree() -> crate::Result<()
         .surface
         .expiry_by_label("2027-01-29")
         .expect("listed expiry");
-    let pricer = expiry.pricer().with_min_tree_steps(19)?;
+    let pricer = expiry.pricer().with_min_tree_steps(2)?;
     let first = pricer.price(Call, 95.0)?;
     let changed = pricer.with_min_tree_steps(121)?.price(Call, 95.0)?;
     let fresh = expiry

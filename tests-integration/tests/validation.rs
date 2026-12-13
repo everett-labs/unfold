@@ -307,10 +307,13 @@ fn pricer_inherits_fit_steps_and_overrides_only_its_own_tree() -> Result<()> {
     let inherited = expiry.pricer().with_min_tree_steps(121)?;
     assert_eq!(original, inherited.prices(&contracts)?);
 
+    let coarse = expiry.pricer().with_min_tree_steps(2)?.price(Call, 95.0)?;
     let pricer = expiry.pricer().with_min_tree_steps(300)?;
     let repriced = pricer.prices(&contracts)?;
-    assert!((original[0] - repriced[0]).abs() > 1e-6);
-    for ((kind, k), price) in contracts.into_iter().zip(repriced) {
+    assert!((coarse - repriced[0]).abs() > 1e-6);
+    for (i, (kind, k)) in contracts.into_iter().enumerate() {
+        let price = repriced[i];
+        assert!((price - original[i]).abs() < 1e-2);
         let european = expiry.european_price(kind, k)?;
         assert_eq!(pricer.european_price(kind, k)?, european);
         assert_eq!(pricer.price(kind, k)?, price);
@@ -393,7 +396,8 @@ fn normalized_batches_preserve_tree_overrides_and_contract_order() -> Result<()>
     let norm = p.normalized();
     let log = expiry.pricer().log_moneyness().with_min_tree_steps(300)?;
     let expected = p.prices(&contracts)?;
-    assert!((expected[1] - expiry.price(Call, 95.0)?).abs() > 1e-6);
+    let coarse = expiry.pricer().with_min_tree_steps(2)?.price(Call, 95.0)?;
+    assert!((expected[1] - coarse).abs() > 1e-6);
     let premium = p.early_exercise_premium(Put, 105.0)? / scale;
     assert!(premium > 0.0);
     assert!((log.early_exercise_premium(Put, logs[0].1)? - premium).abs() < 1e-11);
