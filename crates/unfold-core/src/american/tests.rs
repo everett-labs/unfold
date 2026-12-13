@@ -453,10 +453,8 @@ fn coincident_dividends_price_as_one_payment() {
         let combined = dividend_tree(&[(a, 20.0), (0.6, 2.0)], 0.0, None);
         for kind in [OptionKind::Call, OptionKind::Put] {
             for strike in [80.0, 100.0, 110.0] {
-                assert_eq!(
-                    split.price(kind, strike, 0.3).american,
-                    combined.price(kind, strike, 0.3).american
-                );
+                let price = |tree: &ExerciseTree| tree.price(kind, strike, 0.3).american;
+                assert!((price(&split) - price(&combined)).abs() < 1e-10);
             }
         }
     }
@@ -471,8 +469,35 @@ fn late_dividend_prices_respect_parity_and_converge() {
     let escrow = TREE_SPOT - 8.0 * discount(0.8) - 12.0 * discount(0.9);
     let forward = escrow / discount(1.0);
 
+    // At low volatility the deep call captures both dividends and the put
+    // exercises after the last drop. Escrow uses the original payment dates.
+    let expected_call = TREE_SPOT - 60.0 * discount(0.8);
+    let expected_put = 130.0 * discount(0.9) - escrow;
+    let [(call, put), fine, finer] = trees.each_ref().map(|tree| {
+        let call = tree.price(OptionKind::Call, 60.0, 0.01).american;
+        let put = tree.price(OptionKind::Put, 130.0, 0.01).american;
+        (call, put)
+    });
+    for (call, put) in [fine, finer] {
+        assert!((call - expected_call).abs() < 1e-8);
+        assert!((put - expected_put).abs() < 1e-8);
+    }
+
+    // Four steps can bring exercise forward to the start of the last quarter.
+    // Allow the corresponding loss of strike interest for calls, gain for puts.
+    let call_floor = TREE_SPOT - 60.0 * discount(0.75);
+    let put_cap = 130.0 * discount(0.75) - escrow;
+    assert!(
+        (call_floor - 1e-6..=expected_call + 1e-6).contains(&call),
+        "{call}"
+    );
+    assert!(
+        (expected_put - 1e-6..=put_cap + 1e-6).contains(&put),
+        "{put}"
+    );
+
     for strike in [90.0, 110.0] {
-        let [_, fine, finer] = trees.each_ref().map(|tree| {
+        let [coarse, fine, finer] = trees.each_ref().map(|tree| {
             let price = |kind| {
                 let p = tree.price(kind, strike, 0.3);
                 let european = black_price(kind, forward, strike, 1.0, 0.3, discount(1.0));
@@ -486,8 +511,11 @@ fn late_dividend_prices_respect_parity_and_converge() {
             assert!((european_call - european_put - parity).abs() < 1e-10);
             [call, put]
         });
-        for (a, b) in fine.into_iter().zip(finer) {
-            assert!((a - b).abs() < 0.02, "K={strike}: {a} vs {b}");
+        // Budget the coarse error on the scale of interest over the shifted dates.
+        let tolerance = strike * 0.1 * (0.9 - 0.75);
+        for ((a, b), c) in coarse.into_iter().zip(fine).zip(finer) {
+            assert!((a - b).abs() < tolerance, "K={strike}: {a} vs {b}");
+            assert!((b - c).abs() < 0.02, "K={strike}: {b} vs {c}");
         }
     }
 }
