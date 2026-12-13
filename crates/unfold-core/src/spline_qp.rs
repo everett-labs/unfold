@@ -191,6 +191,7 @@ pub(crate) struct SplineSolution {
     h: Vec<f64>,
     c_nodes: Vec<f64>,
     f_nodes: Vec<f64>,
+    raw_min_density: f64,
     tails: TailParameters,
 }
 
@@ -213,6 +214,8 @@ pub struct Surface {
     c_nodes: Vec<f64>,
     /// Row-major densities f = c'' on the same grid as the calls.
     f_nodes: Vec<f64>,
+    /// Minimum density of the accepted solve before clipping for pricing.
+    pub(crate) raw_min_density: f64,
     pub(crate) cumulative: Vec<OnceLock<Cumulative>>,
     left_slopes: Vec<f64>,
     right_slopes: Vec<f64>,
@@ -342,7 +345,9 @@ impl SplineGrid<'_> {
     /// Each expiry occupies one block of calls followed by densities. Ignore
     /// the trailing quote slacks and clip small negative density residuals
     /// before checking the calendar or integrating probability.
-    fn unpack_nodes(self, solution: &[f64], calls: &mut [f64], densities: &mut [f64]) {
+    /// Return the minimum density before clipping for this solve alone.
+    fn unpack_nodes(self, solution: &[f64], calls: &mut [f64], densities: &mut [f64]) -> f64 {
+        let mut raw_min = f64::INFINITY;
         let m = self.x.len();
         let blocks = solution[..self.first_slack()].chunks_exact(2 * m);
         let rows = calls.chunks_exact_mut(m).zip(densities.chunks_exact_mut(m));
@@ -350,9 +355,11 @@ impl SplineGrid<'_> {
             let (c, f) = block.split_at(m);
             call_row.copy_from_slice(c);
             for (density, &value) in density_row.iter_mut().zip(f) {
+                raw_min = raw_min.min(value);
                 *density = value.max(0.0);
             }
         }
+        raw_min
     }
 
     fn contains(self, x: f64) -> bool {
@@ -430,16 +437,16 @@ pub(crate) fn solve_spline_qp(
     let mut c_nodes = vec![0.0_f64; n * m];
     let mut f_nodes = vec![0.0_f64; n * m];
     let mut refinements = 0;
-    let final_status = loop {
+    let (final_status, raw_min_density) = loop {
         let (solution, status) = constraints.solve(&p, &q, cfg.solver_tol)?;
-        grid.unpack_nodes(&solution, &mut c_nodes, &mut f_nodes);
+        let raw_min = grid.unpack_nodes(&solution, &mut c_nodes, &mut f_nodes);
 
         if refinements == cfg.max_cal_refinements {
-            break status;
+            break (status, raw_min);
         }
         let new_cuts = find_subinterval_calendar_violations(&x_grid, &c_nodes, &f_nodes, n, 1e-7);
         if new_cuts.is_empty() {
-            break status;
+            break (status, raw_min);
         }
         for (j, x) in new_cuts {
             constraints.calendar_cut(grid, j, x);
@@ -452,6 +459,7 @@ pub(crate) fn solve_spline_qp(
         h,
         c_nodes,
         f_nodes,
+        raw_min_density,
         tails,
     };
     Ok((spline, final_status))

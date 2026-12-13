@@ -61,8 +61,8 @@ pub struct ShapeAudit {
     pub min_slope: f64,
     /// Largest right boundary slope across expiries.
     pub max_slope: f64,
-    /// Magnitude of the most negative node density after clipping, or zero.
-    /// Negative values removed during fitting are invisible to this check.
+    /// Magnitude of the most negative density node in the final solve before
+    /// clipping, or zero if all nodes were nonnegative. Compared with [`Self::tolerance`].
     pub max_butterfly_violation: f64,
 }
 
@@ -75,7 +75,8 @@ pub struct DistributionAudit {
     pub passed: bool,
     /// Absolute tolerance for both moment errors.
     pub tolerance: f64,
-    /// Minimum fitted node density after clipping. Its sign is checked in [`ShapeAudit`].
+    /// Minimum density node after clipping, as used for integration. See
+    /// [`ShapeAudit::max_butterfly_violation`] for the pre-clipping check.
     pub min_density: f64,
     /// Largest absolute deviation of integrated probability from one.
     pub max_mass_error: f64,
@@ -186,7 +187,7 @@ pub(crate) fn audit_validated(
     american_tol: f64,
 ) -> Result<AuditReport> {
     let distribution = audit_distribution(surface);
-    let shape = audit_shape(surface, distribution.min_density, tol);
+    let shape = audit_shape(surface, tol);
     let multiple = surface.n_expiries() > 1;
     let calendar = multiple.then(|| audit_calendar(surface, tol));
     let spec = surface.spec();
@@ -208,7 +209,7 @@ pub(crate) fn audit_validated(
     })
 }
 
-fn audit_shape(surface: &Surface, min_density: f64, tolerance: f64) -> ShapeAudit {
+fn audit_shape(surface: &Surface, tolerance: f64) -> ShapeAudit {
     let all_finite = surface
         .c_nodes()
         .iter()
@@ -216,7 +217,7 @@ fn audit_shape(surface: &Surface, min_density: f64, tolerance: f64) -> ShapeAudi
         .all(|v| v.is_finite());
     // Curvature is linear between knots. For a convex call curve the extreme
     // slopes occur at the left and right boundaries.
-    let max_butterfly_violation = (-min_density).max(0.0);
+    let max_butterfly_violation = (-surface.raw_min_density).max(0.0);
     let min_slope = surface
         .left_slopes()
         .iter()

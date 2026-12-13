@@ -14,6 +14,7 @@
 
 //! Regression checks that depend on the exact fitted spline nodes and tail parameters.
 
+use super::SplineGrid;
 use super::SplineSolution;
 use super::TailParameters;
 use super::golden::load_fixture;
@@ -30,6 +31,34 @@ use crate::Surface;
 use crate::black::black_price;
 use crate::unfold;
 use crate::unfold_with;
+
+#[test]
+fn raw_minimum_only_uses_density_columns_of_the_current_solve() {
+    let grid = SplineGrid {
+        x: &[0.8, 1.2],
+        h: &[0.4],
+        n_expiries: 2,
+    };
+    let mut calls = [0.0; 4];
+    let mut densities = [0.0; 4];
+    // Two blocks of calls and densities, then a quote slack.
+    let mut solution = [0.2, 0.0, -0.01, 0.4, 0.3, 0.1, 0.2, -1e-5, -0.5];
+    assert_eq!(
+        grid.unpack_nodes(&solution, &mut calls, &mut densities),
+        -0.01
+    );
+    solution[2] = 0.1;
+    assert_eq!(
+        grid.unpack_nodes(&solution, &mut calls, &mut densities),
+        -1e-5
+    );
+    assert_eq!(densities, [0.1, 0.4, 0.2, 0.0]);
+    solution[7] = 0.3;
+    assert_eq!(
+        grid.unpack_nodes(&solution, &mut calls, &mut densities),
+        0.1
+    );
+}
 
 #[test]
 fn distribution_matches_call_slopes_between_knots() {
@@ -256,6 +285,10 @@ fn atm_total_variance_ignores_interpolation_adjustments() -> crate::Result<()> {
             h: fit.h,
             c_nodes: calls,
             f_nodes: fit.f_nodes[..m].repeat(2),
+            raw_min_density: fit.f_nodes[..m]
+                .iter()
+                .copied()
+                .fold(f64::INFINITY, f64::min),
             tails: TailParameters {
                 alpha: fit.left_tail_alpha,
                 lambda: fit.right_tail_lambda,
