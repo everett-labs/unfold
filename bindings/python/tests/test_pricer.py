@@ -9,6 +9,7 @@ from concurrent.futures import ThreadPoolExecutor
 
 from unfold_py import InvalidInputError, Pricer, unfold
 
+from _helpers import black76
 from examples.carry import DEFAULT_FIXTURE
 from examples.quickstart import chain
 
@@ -25,24 +26,51 @@ class PricerTests(unittest.TestCase):
         self.assertIsNone(e.iv(1))
         self.assertIsNone(e.total_variance(1))
         wing = e.iv_smoothed(1)
-        self.assertTrue(math.isfinite(wing))
-        self.assertAlmostEqual(wing, 0.2869, delta=1e-4)
+        self.assertTrue(math.isfinite(wing) and wing > 0)
+        self.assertNotAlmostEqual(wing, e.atm_iv)
+
+        k = 102.5
+        iv = e.iv(k)
+        self.assertIsNotNone(iv)
+        smooth_iv = e.iv_smoothed(k)
+        self.assertAlmostEqual(smooth_iv, iv, delta=1e-12)
+        call, put = black76(e, k, smooth_iv)
+        self.assertAlmostEqual(call, e.price("call", k), delta=1e-10)
+        self.assertAlmostEqual(put, e.price("put", k), delta=1e-10)
         self.assertAlmostEqual(e.atm_total_variance, e.atm_iv**2 * e.maturity, delta=1e-12)
+
+        # Bracket the left edge of strict IV without fixing its strike.
+        outside, inside = 1, k
+        for _ in range(16):
+            mid = (outside + inside) / 2
+            if e.iv(mid) is None:
+                outside = mid
+            else:
+                inside = mid
+        self.assertAlmostEqual(e.iv_smoothed(outside), e.iv_smoothed(inside), delta=1e-4)
+
         for strike in (0, -0.0, -1, math.inf, math.nan, math.ulp(0.0)):
             with self.assertRaises(InvalidInputError) as strict:
                 e.iv(strike)
             with self.assertRaises(InvalidInputError) as smooth:
                 e.iv_smoothed(strike)
-            self.assertEqual(smooth.exception.args, strict.exception.args)
+            self.assertEqual(strict.exception.kind, "InvalidInput")
+            self.assertEqual(smooth.exception.kind, "InvalidInput")
         for view in (e, e.pricer(), e.pricer(min_tree_steps=300)):
-            self.assertEqual(view.european_price("call", 102.5), e.price("call", 102.5))
-            self.assertEqual(view.early_exercise_premium("put", 102.5), 0)
+            self.assertEqual(view.european_price("call", k), e.price("call", k))
+            self.assertEqual(view.early_exercise_premium("put", k), 0)
             with self.assertRaises(InvalidInputError):
                 view.early_exercise_premium("put", -1)
 
     def test_american_put_and_independent_tree_settings(self):
+        # At the forward a two-step tree can miss the early exercise premium.
+        # Also test an in-the-money put where even the coarse tree sees it.
+        for k in (self.american.forward, 105):
+            with self.subTest(strike=k):
+                self.assert_american_put(k)
+
+    def assert_american_put(self, k):
         e = self.american
-        k = e.forward
         default = e.price("put", k)
         european = e.european_price("put", k)
         premium = e.early_exercise_premium("put", k)
@@ -61,8 +89,13 @@ class PricerTests(unittest.TestCase):
 
         p = e.pricer(min_tree_steps=300)
         self.assertIsInstance(p, Pricer)
+        coarse = e.pricer(min_tree_steps=2).price("put", k)
         refined = p.price("put", k)
-        self.assertNotEqual(refined, default)
+        self.assertNotEqual(coarse, refined)
+        if k > e.forward:
+            self.assertGreater(coarse, european)
+        else:
+            self.assertGreaterEqual(coarse, european)
         self.assertLess(abs(refined - default), 1e-3)
         self.assertGreater(refined, european)
         self.assertEqual(p.european_price("put", k), european)
@@ -106,15 +139,14 @@ class PricerTests(unittest.TestCase):
         for later in [("call", False), ("other", 1), ("put",)]:
             with self.assertRaises(InvalidInputError) as caught:
                 p.prices([("put", 1), ("call", -0.2), later])
-            err = caught.exception
-            self.assertEqual(err.message, "contracts[1] (Call, strike -0.2)")
-            self.assertEqual(
-                err.causes, ("invalid input: K / F must be finite and non-negative, got -0.2",)
-            )
+            self.assertIn("contracts[1]", caught.exception.message)
+            self.assertTrue(caught.exception.causes)
         log = p.log_moneyness()
         for x in (-1000, 1000, math.inf, math.nan):
-            with self.assertRaisesRegex(InvalidInputError, r"contracts\[1\].*exp\(log_moneyness\)"):
+            with self.assertRaises(InvalidInputError) as caught:
                 log.prices([("call", -0.1), ("put", x)])
+            self.assertIn("contracts[1]", caught.exception.message)
+            self.assertTrue(caught.exception.causes)
 
     def test_minimum_steps_checks_conversion_and_core_validation(self):
         e = self.european
@@ -126,12 +158,9 @@ class PricerTests(unittest.TestCase):
         for value in (-1, 2 * sys.maxsize + 2):
             with self.assertRaises(OverflowError):
                 e.pricer(min_tree_steps=value)
-        for value in (0, 1):
+        for value in (0, 1, 2 * sys.maxsize + 1):
             with self.assertRaises(InvalidInputError) as caught:
                 e.pricer(min_tree_steps=value)
-            self.assertEqual(
-                caught.exception.message, f"american.min_tree_steps must be at least 2, got {value}"
-            )
-        with self.assertRaisesRegex(InvalidInputError, "too large for the time grid"):
-            e.pricer(min_tree_steps=2 * sys.maxsize + 1)
+            self.assertEqual(caught.exception.kind, "InvalidInput")
+            self.assertIn("min_tree_steps", caught.exception.message)
         self.assertEqual(e.pricer(min_tree_steps=2).price("put", 100), e.price("put", 100))

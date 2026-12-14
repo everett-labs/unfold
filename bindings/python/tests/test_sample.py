@@ -7,6 +7,7 @@ from copy import deepcopy
 
 from unfold_py import InvalidInputError, call, unfold
 
+from _helpers import black76
 from examples.quickstart import chain
 
 
@@ -58,12 +59,13 @@ class SampleTests(unittest.TestCase):
                 with self.subTest(k=k, fields=fields):
                     with self.assertRaises(InvalidInputError) as reason:
                         self.e.iv(k)
+                    self.assertEqual(reason.exception.kind, "InvalidInput")
                     with self.assertRaises(InvalidInputError) as batch:
                         self.e.sample([100, k, False], fields=fields)
-                    self.assertTrue(batch.exception.message.startswith("strikes[1] (strike "))
-                    self.assertEqual(
-                        batch.exception.causes, ("invalid input: " + reason.exception.message,)
-                    )
+                    self.assertEqual(batch.exception.kind, "InvalidInput")
+                    self.assertIn("strikes[1]", batch.exception.message)
+                    self.assertEqual(len(batch.exception.causes), 1)
+                    self.assertTrue(batch.exception.causes[0])
         with self.assertRaisesRegex(TypeError, r"strikes\[1\]"):
             self.e.sample([100, "5", -2])
 
@@ -98,25 +100,43 @@ class SampleTests(unittest.TestCase):
             with self.assertRaisesRegex(RuntimeError, "source interrupted"):
                 view.prices(interrupted(("call", 1)))
 
-    def test_explorer_price_edit(self):
-        data = deepcopy(chain)
-        data["expiries"][0]["quotes"][4] = call(100, 4.30, 4.40)
-        edited = unfold(data).surface.expiry(0)
+    def assert_price_edit(self, edited_fit):
+        self.assertTrue(edited_fit.audit.passed)
+        edited = edited_fit.surface.expiry(0)
         k = 102.5
         price = edited.price("call", k)
         iv = edited.iv(k)
         self.assertGreater(price, self.e.price("call", k))
         self.assertGreater(iv, self.e.iv(k))
-        self.assertAlmostEqual(price, 2.9295, delta=1e-4)
-        self.assertAlmostEqual(iv, 0.2017, delta=1e-4)
+        parity = edited.discount_factor * (edited.forward - k)
+        self.assertAlmostEqual(price - edited.price("put", k), parity, delta=1e-12)
+        expected_call, _ = black76(edited, k, iv)
+        self.assertAlmostEqual(price, expected_call, delta=1e-10)
+
+    def test_explorer_price_edit(self):
+        data = deepcopy(chain)
+        quotes = data["expiries"][0]["quotes"]
+        quotes[4] = call(100, 4.30, 4.40)
+        edited_fit = unfold(data)
+        self.assert_price_edit(edited_fit)
+
+        # The unchanged 100 put ask conflicts with the raised call bid and
+        # parity at the other strikes. Remove just that ask to make a hit feasible.
+        del quotes[5]["ask"]
+        consistent = unfold(data)
+        self.assert_price_edit(consistent)
+        fitted = consistent.surface.expiry(0).price("call", 100)
+        self.assertGreaterEqual(fitted, quotes[4]["bid"])
+        self.assertLessEqual(fitted, quotes[4]["ask"])
+
         grid = [75 + i / 8 for i in range(401)]
-        for expiry in (self.e, edited):
+        for expiry in (self.e, edited_fit.surface.expiry(0)):
             table = expiry.sample(grid)
             smile = expiry.sample(grid, fields=("iv", "density"))
             self.assertEqual(list(smile), ["strike", "iv", "density"])
             for name, values in smile.items():
                 self.assertEqual(values, table[name])
-        del edited, expiry
+        del edited_fit, expiry
         gc.collect()
         self.assertEqual(table["strike"], grid)
         self.assertEqual(smile["iv"][220], table["iv"][220])

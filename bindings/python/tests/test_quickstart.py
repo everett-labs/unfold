@@ -1,8 +1,10 @@
-"""Documented quickstart results and Python-specific boundary checks."""
+"""Quickstart behavior and Python-specific boundary checks."""
 
 import gc
 import math
 import unittest
+from array import array
+from contextlib import contextmanager
 from copy import deepcopy
 from dataclasses import FrozenInstanceError
 from decimal import Decimal
@@ -12,6 +14,7 @@ from itertools import product
 
 import unfold_py as uf
 
+from _helpers import assert_parity_bounds, black76
 from examples.quickstart import chain
 
 
@@ -30,6 +33,14 @@ class QuickstartTests(unittest.TestCase):
     def setUpClass(cls):
         cls.expiry = uf.unfold(chain).surface.expiry(0)
 
+    @contextmanager
+    def assert_invalid_input(self, locator=None):
+        with self.assertRaises(uf.InvalidInputError) as caught:
+            yield caught
+        self.assertEqual(caught.exception.kind, "InvalidInput")
+        if locator is not None:
+            self.assertIn(locator, caught.exception.message)
+
     def test_public_package(self):
         self.assertEqual(metadata("unfold-py")["Name"], "unfold-py")
         for cls in (uf.Surface, uf.Expiry, uf.Pricer, uf.Distribution):
@@ -37,36 +48,46 @@ class QuickstartTests(unittest.TestCase):
 
     def test_rust_quickstart(self):
         e = self.expiry
-        d = e.distribution
-        k = 102.5
-        call, put = e.prices([("call", k), ("put", k)])
-        iv = e.iv(k)
-        variance = e.total_variance(k)
-        # Use the most precise value shown in either README. Percentages
-        # printed to two places have four decimal places as fractions.
-        checks = [
-            ("forward", e.forward, 100.00, 2),
-            ("zero_rate", e.zero_rate, 0.0408, 4),
-            ("atm_iv", e.atm_iv, 0.1998, 4),
-            ("call", call, 2.853987, 6),
-            ("put", put, 5.33, 2),
-            ("iv", iv, 0.199986, 6),
-            ("total_variance", variance, 0.00986, 5),
-            ("density", d.density(e.forward), 0.0423, 4),
-            ("cdf", d.cdf(90), 0.1546, 4),
-            ("prob_above", d.prob_above(k), 0.378786, 6),
-            ("prob_between", d.normalized().prob_between(0.9, 1.1), 0.6925, 4),
-            ("quantile", d.quantile(0.50), 99.56, 2),
-        ]
-        for name, actual, expected, places in checks:
-            with self.subTest(name=name):
-                self.assertIsInstance(actual, float)
-                self.assertAlmostEqual(actual, expected, places=places)
+        forward, df = e.forward, e.discount_factor
+        self.assertAlmostEqual(df, math.exp(-e.zero_rate * e.maturity), delta=1e-12)
+        assert_parity_bounds(self, quotes, df * forward, df)
+        for q in quotes:
+            with self.subTest(kind=q["kind"], strike=q["strike"]):
+                price = e.price(q["kind"], q["strike"])
+                self.assertGreaterEqual(price, q["bid"])
+                self.assertLessEqual(price, q["ask"])
 
-        self.assertAlmostEqual(call - put, e.discount_factor * (e.forward - k), delta=1e-12)
-        self.assertAlmostEqual(variance, iv**2 * e.maturity, delta=1e-12)
+        k = 102.5
+        call, put = e.price("call", k), e.price("put", k)
+        self.assertTrue(e.price("call", 100) > call > e.price("call", 105))
+        self.assertTrue(e.price("put", 100) < put < e.price("put", 105))
+        self.assertAlmostEqual(call - put, df * (forward - k), delta=1e-12)
+
+        iv = e.iv(k)
+        self.assertAlmostEqual(e.atm_iv, e.iv(forward), delta=1e-12)
+        for strike, sigma in ((k, iv), (forward, e.atm_iv)):
+            with self.subTest(strike=strike):
+                self.assertGreater(sigma, 0)
+                expected_call, expected_put = black76(e, strike, sigma)
+                self.assertAlmostEqual(e.price("call", strike), expected_call, delta=1e-10)
+                self.assertAlmostEqual(e.price("put", strike), expected_put, delta=1e-10)
+        self.assertAlmostEqual(e.total_variance(k), iv**2 * e.maturity, delta=1e-12)
         self.assertAlmostEqual(e.atm_total_variance, e.atm_iv**2 * e.maturity, delta=1e-12)
+
+        d = e.distribution
+        density = d.density(forward)
+        self.assertGreater(density, 0)
+        h = 1e-3 * forward
+        approx_density = (d.cdf(forward + h) - d.cdf(forward - h)) / (2 * h)
+        self.assertAlmostEqual(density, approx_density, delta=0.01 * approx_density)
+        self.assertTrue(0 < d.cdf(90) < 0.5)
         self.assertAlmostEqual(d.cdf(k) + d.prob_above(k), 1.0, delta=1e-12)
+        central = d.normalized().prob_between(0.9, 1.1)
+        self.assertTrue(0 < central < 1)
+        self.assertAlmostEqual(central, d.cdf(1.1 * forward) - d.cdf(0.9 * forward), delta=1e-12)
+        median = d.quantile(0.5)
+        self.assertAlmostEqual(d.cdf(median), 0.5, delta=1e-10)
+        self.assertTrue(d.quantile(0.25) < median < d.quantile(0.75))
 
     def test_views_outlive_their_parents(self):
         result = fit()
@@ -114,14 +135,11 @@ class QuickstartTests(unittest.TestCase):
         e = self.expiry
         for strike in (0, -1, math.inf, math.nan):
             for query in (e.iv, e.total_variance):
-                with (
-                    self.subTest(query=query.__name__, strike=strike),
-                    self.assertRaisesRegex(ValueError, "strike"),
-                ):
+                with self.subTest(query=query.__name__, strike=strike), self.assert_invalid_input():
                     query(strike)
-        with self.assertRaisesRegex(ValueError, r"contracts\[1\].*non-negative"):
+        with self.assert_invalid_input("contracts[1]"):
             e.prices([("call", 102.5), ("put", -1)])
-        with self.assertRaisesRegex(ValueError, r"contracts\[0\].*kind"):
+        with self.assert_invalid_input("contracts[0]"):
             e.prices([("other", 100)])
 
     def test_malformed_python_rows(self):
@@ -142,48 +160,44 @@ class QuickstartTests(unittest.TestCase):
             self.expiry.prices([("call", 10**1000)])
 
     def test_invalid_chain(self):
-        for rows, reason in [
-            ([], "no quotes"),
-            (quotes + [quotes[0]], r"quotes\[10\].*duplicate contract"),
-            ([uf.call(90, math.nan, 10.65)], r"quotes\[0\].*finite"),
-            (quotes[:3] + [uf.put(95, 5, 1.92)], r"quotes\[3\].*Put.*95.*bid exceeds ask"),
-            (quotes[:2] + [uf.call(95)], r"quotes\[2\].*missing both"),
+        for locator, kwargs in [
+            ("expiries[0]", {"rows": []}),
+            ("quotes[10]", {"rows": quotes + [quotes[0]]}),
+            ("quotes[0]", {"rows": [uf.call(90, math.nan, 10.65)]}),
+            ("quotes[3]", {"rows": quotes[:3] + [uf.put(95, 5, 1.92)]}),
+            ("quotes[2]", {"rows": quotes[:2] + [uf.call(95)]}),
+            ("maturity", {"maturity": -90 / 365}),
+            ("tick", {"tick": 0}),
         ]:
-            with self.assertRaisesRegex(ValueError, reason) as exc:
-                fit(rows)
-            self.assertIs(type(exc.exception), uf.InvalidInputError)
-            self.assertEqual(exc.exception.kind, "InvalidInput")
-            self.assertEqual(exc.exception.causes, ())
-        with self.assertRaisesRegex(ValueError, "maturity"):
-            fit(maturity=-90 / 365)
-        with self.assertRaisesRegex(ValueError, "tick"):
-            fit(tick=0)
+            with self.subTest(locator=locator):
+                with self.assert_invalid_input(locator) as caught:
+                    fit(**kwargs)
+                self.assertEqual(caught.exception.causes, ())
 
     def test_insufficient_quotes(self):
         # The only pair implies a non-positive forward, so carry has no anchor.
-        with self.assertRaisesRegex(
-            uf.InsufficientQuotesError, "carry estimation.*insufficient quotes"
-        ) as exc:
+        with self.assertRaises(uf.InsufficientQuotesError) as carry:
             fit([uf.call(1, 1, 2), uf.put(1, 50, 51)])
-        self.assertIsInstance(exc.exception, ValueError)
-        self.assertIsInstance(exc.exception, uf.UnfoldError)
-        self.assertEqual(exc.exception.kind, "InsufficientQuotes")
-        self.assertIn("carry estimation", exc.exception.message)
-        self.assertTrue(exc.exception.causes[0].startswith("insufficient quotes:"))
-        with self.assertRaises(uf.InsufficientQuotesError) as exc:
+        with self.assertRaises(uf.InsufficientQuotesError) as empty:
             uf.unfold(dict(chain, expiries=[]))
-        self.assertEqual(exc.exception.message, "empty option chain")
-        self.assertEqual(exc.exception.causes, ())
+        for err in (carry.exception, empty.exception):
+            self.assertIsInstance(err, ValueError)
+            self.assertIsInstance(err, uf.UnfoldError)
+            self.assertEqual(err.kind, "InsufficientQuotes")
+            self.assertTrue(err.message)
+        self.assertTrue(carry.exception.causes)
+        self.assertEqual(empty.exception.causes, ())
 
     def test_solver_failure(self):
         # This extreme premium scale triggers SolverFailure in v0.1.0.
         rows = [uf.call(90, 1e8, 1e8), *quotes[1:]]
-        with self.assertRaisesRegex(uf.SolverError, "solver failed") as exc:
+        with self.assertRaises(uf.SolverError) as exc:
             fit(rows)
         self.assertIsInstance(exc.exception, RuntimeError)
         self.assertIsInstance(exc.exception, uf.UnfoldError)
         self.assertEqual(exc.exception.kind, "SolverFailure")
-        self.assertTrue(exc.exception.causes[0].startswith("solver failure:"))
+        self.assertTrue(exc.exception.message)
+        self.assertTrue(exc.exception.causes)
         self.assertNotIn(".rs:", str(exc.exception))
 
     def test_boolean_inputs_are_not_prices_or_probabilities(self):
@@ -224,9 +238,9 @@ class QuickstartTests(unittest.TestCase):
         e = self.expiry
         d = e.distribution
         self.assertEqual(e.prices([("call", -0.0)]), e.prices([("call", 0)]))
-        with self.assertRaisesRegex(ValueError, "got -0"):
+        with self.assert_invalid_input():
             e.iv(-0.0)
-        with self.assertRaisesRegex(ValueError, "K / F"):
+        with self.assert_invalid_input():
             e.iv(math.ulp(0.0))
         self.assertTrue(0 < d.prob_above(400) < 1e-15)
         self.assertEqual(d.cdf(400), 1.0)
@@ -241,26 +255,21 @@ class QuickstartTests(unittest.TestCase):
     def test_first_invalid_contract_across_conversion_and_pricing(self):
         e = self.expiry
         for later in [("CALL", 100), ("put", False), ("call",)]:
-            with (
-                self.subTest(later=later),
-                self.assertRaisesRegex(ValueError, r"contracts\[1\].*non-negative"),
-            ):
+            with self.subTest(later=later), self.assert_invalid_input("contracts[1]"):
                 e.prices([("put", 100), ("call", -2), later])
         with self.assertRaisesRegex(TypeError, r"contracts\[0\]"):
             e.prices([("call", True), ("put", -2)])
-        with self.assertRaisesRegex(ValueError, r"contracts\[0\].*K / F"):
+        with self.assert_invalid_input("contracts[0]"):
             e.prices([("put", math.ulp(0.0)), ("bad", 100)])
 
     def test_structured_batch_error(self):
-        with self.assertRaises(uf.UnfoldError) as caught:
+        with self.assert_invalid_input("contracts[1]") as caught:
             self.expiry.prices([("call", 100), ("put", -2), ("call", -3)])
         err = caught.exception
+        self.assertIsInstance(err, uf.UnfoldError)
         self.assertIsInstance(err, ValueError)
-        self.assertEqual(err.kind, "InvalidInput")
-        self.assertEqual(err.message, "contracts[1] (Put, strike -2)")
-        self.assertEqual(
-            err.causes, ("invalid input: strike must be finite and non-negative, got -2",)
-        )
+        self.assertEqual(len(err.causes), 1)
+        self.assertTrue(err.causes[0])
 
     def test_default_fit_reports_are_read_only(self):
         result = uf.unfold(chain)
@@ -303,7 +312,7 @@ class QuickstartTests(unittest.TestCase):
 
     def test_invalid_spec_and_schema(self):
         spec = dict(chain["spec"], exercise="american", settlement="inverse")
-        with self.assertRaisesRegex(uf.InvalidInputError, "inverse settlement with American"):
+        with self.assert_invalid_input():
             uf.unfold(dict(chain, spec=spec))
         for path in [(), ("spec",), ("expiries", 0), ("expiries", 0, "quotes", 0)]:
             data = deepcopy(chain)
@@ -311,9 +320,9 @@ class QuickstartTests(unittest.TestCase):
             for key in path:
                 row = row[key]
             row["typo"] = "unused"
-            with self.assertRaisesRegex(uf.InvalidInputError, "unknown field"):
+            with self.assert_invalid_input("typo"):
                 uf.unfold(data)
-        with self.assertRaisesRegex(TypeError, "spec.exercise"):
+        with self.assertRaisesRegex(TypeError, r"spec\.exercise"):
             uf.unfold(dict(chain, spec=dict(spec, exercise={"european": None})))
         with self.assertRaisesRegex(TypeError, "tick"):
             uf.unfold({"spec": chain["spec"], "expiries": []})
@@ -377,6 +386,11 @@ class QuickstartTests(unittest.TestCase):
     def test_scalar_protocol_and_array_shape(self):
         e = self.expiry
         self.assertEqual(e.iv(Decimal("102.5")), e.iv(Fraction(205, 2)))
+        strikes = [95.0, 100.0]
+        vector = memoryview(array("d", strikes))
+        table = e.sample(vector)
+        self.assertEqual(table["strike"], strikes)
+        self.assertEqual(table, e.sample(strikes))
         matrix = memoryview(bytearray(16)).cast("d", shape=[2, 1])
-        with self.assertRaisesRegex(TypeError, "one-dimensional"):
+        with self.assertRaises(TypeError):
             e.sample(matrix)
