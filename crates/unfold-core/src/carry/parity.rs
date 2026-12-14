@@ -399,6 +399,8 @@ fn usable_american_spot(
 
 #[cfg(test)]
 mod tests {
+    use approx::abs_diff_eq;
+
     use super::CarryConfig;
     use super::ForwardReference;
     use super::near_forward;
@@ -440,7 +442,7 @@ mod tests {
         };
         let carry = estimate_carry(&chain.prepare()?, None, &cfg)?;
         for (&f, source) in carry.forwards().iter().zip(carry.sources()) {
-            assert!((f - 100.0).abs() < 1e-6, "{carry:?}");
+            assert!(abs_diff_eq!(f, 100.0, epsilon = 1e-6), "{carry:?}");
             assert!(matches!(source, CarrySource::JointFit { .. }));
         }
         Ok(())

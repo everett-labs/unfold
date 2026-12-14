@@ -17,6 +17,7 @@
 use std::fs;
 use std::path::Path;
 
+use approx::abs_diff_eq;
 use serde::Deserialize;
 use serde::de::DeserializeOwned;
 
@@ -105,11 +106,11 @@ fn golden_wing_prior_and_density_knots() {
             );
         }
         if let Some(shifts) = expected.prior.z_shift {
-            assert_eq!(prior.z_shift.len(), shifts.len(), "{file}: z_shift length");
-            for (j, (&got, target)) in prior.z_shift.iter().zip(shifts).enumerate() {
-                let error = (got - target).abs();
-                assert!(error <= 0.05, "{file}: z_shift[{j}] error {error:.3e}");
-            }
+            assert!(
+                abs_diff_eq!(prior.z_shift, shifts, epsilon = 0.05),
+                "{file}: z_shift={:?}, expected {shifts:?}",
+                prior.z_shift
+            );
         }
         let checks = expected.extra_assertions;
         if checks.require_bimodal_slice0 {

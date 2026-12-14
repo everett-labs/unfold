@@ -136,6 +136,9 @@ fn minimax_conflict(pairs: &[Interval], tick: f64, d_min: f64, d_max: f64) -> Re
 
 #[cfg(test)]
 mod tests {
+    use approx::abs_diff_eq;
+    use approx::assert_abs_diff_eq;
+
     use super::conflicts;
     use crate::ContractSpec;
     use crate::ExerciseStyle::European;
@@ -161,7 +164,7 @@ mod tests {
         let input = OptionChain::new(spec, 0.25, vec![ExpiryQuotes::new(1.0, quotes)]);
         let data = parity::collect(&input.prepare()?, None, &CarryConfig::default())?;
         let ticks = conflicts(&data, 0.25)?;
-        assert!((ticks[0] - 2.0).abs() < 1e-6);
+        assert_abs_diff_eq!(ticks[0], 2.0, epsilon = 1e-6);
         Ok(())
     }
 
@@ -199,10 +202,13 @@ mod tests {
             // Split the slope mismatch equally over two strikes and two legs.
             let ticks = 10.0 * (implied - feasible).abs() / (4.0 * tick);
             assert!(
-                (carry.parity_conflict_ticks[0] - ticks).abs() < 1e-5,
+                abs_diff_eq!(carry.parity_conflict_ticks[0], ticks, epsilon = 1e-5),
                 "{carry:?}"
             );
-            assert!((carry.d[0] - feasible).abs() < 1e-5, "{carry:?}");
+            assert!(
+                abs_diff_eq!(carry.d[0], feasible, epsilon = 1e-5),
+                "{carry:?}"
+            );
         }
         Ok(())
     }
