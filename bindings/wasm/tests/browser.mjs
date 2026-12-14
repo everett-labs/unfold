@@ -51,7 +51,10 @@ try {
   assert.equal(await value("#quote-note"), "Call 3.90 / 4.00 · Put 3.90 / 4.00");
   await click("#plus");
   assert.equal(await find("#strike").inputValue(), "100.50");
+  assert.deepEqual(await indicator(), ["100.50", "100.50", "100.50"]);
   await click("#minus");
+  assert.equal(await find("#strike").inputValue(), "100.00");
+  assert.deepEqual(await indicator(), ["100.00", "100.00", "100.00"]);
   await find("#strike").fill("102.5");
   await find("#strike").press("Enter");
   assert.deepEqual(await indicator(), before);
@@ -61,11 +64,15 @@ try {
   await bid.fill("4.30");
   assert.ok(await find("#verdict").isHidden());
   await click("#fit");
-  assert.match(await value("#feedback"), /InvalidInput.*quotes\[4\].*bid exceeds ask/);
+  assert.equal(await find("#feedback").getAttribute("data-state"), "error");
+  assert.match(await value("#feedback"), /InvalidInput.*quotes\[4\]/);
   assert.equal(await value("#call"), native.values.call.toFixed(4));
   assert.equal(await bid.getAttribute("aria-invalid"), "true");
+  assert.notEqual(await page.getByLabel("95 call bid").getAttribute("aria-invalid"), "true");
   await ask.fill("4.40");
   await ask.press("Enter");
+  assert.equal(await find("#feedback").getAttribute("data-state"), "ok");
+  assert.notEqual(await bid.getAttribute("aria-invalid"), "true");
   assert.equal(await value("#call"), native.checks.edited.call.toFixed(4));
   assert.equal(await value("#iv"), (native.checks.edited.iv * 100).toFixed(2) + "%");
   assert.equal(await value("#above"), (native.checks.edited.probAbove * 100).toFixed(2) + "%");

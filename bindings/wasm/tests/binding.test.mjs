@@ -6,9 +6,10 @@ import { nativeReference, collect, compare } from "./parity.mjs";
 
 const native = nativeReference();
 const { input } = native;
+const invalidInput = err => err instanceof UnfoldError && err.kind === "InvalidInput";
 
 test("explicit initialization, native Rust parity and recovery from errors", async () => {
-  assert.throws(() => unfold(input), /await init/);
+  assert.throws(() => unfold(input), err => err.constructor === Error && /init/.test(err.message));
   const actual = await collect(native);
   compare(actual, native);
 });
@@ -69,7 +70,7 @@ test("futures calendars compare only expiries on the same delivery", async () =>
   fit.free();
   for (const delivery of [" ", 42]) {
     chain.expiries[0].delivery = delivery;
-    assert.throws(() => unfold(chain), /delivery/);
+    assert.throws(() => unfold(chain), err => invalidInput(err) && /delivery/.test(err.message));
   }
 });
 
@@ -92,15 +93,14 @@ test("typed helpers, one-sided quotes, labels, missing fields and unknown varian
   const e = fit.surface.expiryByLabel("90天合约");
   assert.equal(e.label(), "90天合约");
   assert.equal(fit.surface.expiryByLabel("90天合約"), null);
-  const invalid = err => err instanceof UnfoldError && err.kind === "InvalidInput";
-  assert.throws(() => call(90, 1, 2, { kind: "put" }), invalid);
-  assert.throws(() => unfold({ ...c, extra: 0 }), invalid);
-  assert.throws(() => unfold({ ...c, tick: "0.01" }), invalid);
-  assert.throws(() => unfold({ ...c, tick: undefined }), invalid);
-  assert.throws(() => e.iv("100"), invalid);
-  assert.throws(() => e.price(0, 100), invalid);
-  assert.throws(() => e.price("CALL", 100), invalid);
-  assert.throws(() => e.sample([100, 0]), invalid);
+  assert.throws(() => call(90, 1, 2, { kind: "put" }), invalidInput);
+  assert.throws(() => unfold({ ...c, extra: 0 }), invalidInput);
+  assert.throws(() => unfold({ ...c, tick: "0.01" }), invalidInput);
+  assert.throws(() => unfold({ ...c, tick: undefined }), invalidInput);
+  assert.throws(() => e.iv("100"), invalidInput);
+  assert.throws(() => e.price(0, 100), invalidInput);
+  assert.throws(() => e.price("CALL", 100), invalidInput);
+  assert.throws(() => e.sample([100, 0]), invalidInput);
   fit.free();
 });
 
@@ -111,10 +111,13 @@ test("immutable carry snapshots outlive the fit, borrowed views share its lifeti
   const e = fit.surface.expiry(2);
   const carry = fit.surface.carry();
   const source = e.carrySource();
+  const before = structuredClone(carry);
+  const k = 105;
+  const defaultPremium = e.earlyExercisePremium("put", k);
+  const coarse = e.pricer({ min_tree_steps: 2 });
   const p = e.pricer({ min_tree_steps: 300 });
   const log = p.logMoneyness();
   const dist = e.distribution();
-  const before = structuredClone(carry);
   assert.ok(carry.dividends.length > 0);
   assert.equal(source, carry.sources[2]);
   assert.throws(() => { carry.forwards[2] = 0; }, TypeError);
@@ -122,10 +125,14 @@ test("immutable carry snapshots outlive the fit, borrowed views share its lifeti
   assert.throws(() => { source.kind = "public_forward"; }, TypeError);
   assert.throws(() => { carry.spot = 0; }, TypeError);
   assert.throws(() => carry.labels.pop(), TypeError);
-  const k = 105;
+  const coarsePremium = coarse.earlyExercisePremium("put", k);
   const premium = p.earlyExercisePremium("put", k);
+  assert.ok(coarsePremium > 0);
   assert.ok(premium > 0);
-  assert.notEqual(premium, e.earlyExercisePremium("put", k));
+  assert.notEqual(coarsePremium, defaultPremium);
+  assert.notEqual(coarsePremium, premium);
+  assert.equal(e.earlyExercisePremium("put", k), defaultPremium);
+  assert.equal(e.pricer().earlyExercisePremium("put", k), defaultPremium);
   const another = unfold(input);
   try {
     fit.free();
@@ -133,11 +140,13 @@ test("immutable carry snapshots outlive the fit, borrowed views share its lifeti
     for (const query of [
       () => fit.surface.carry(), () => e.carrySource(), () => e.discountFactor(), () => e.impliedYield(),
       () => e.prepaidForward(), () => e.atmTotalVariance(), () => e.ivSmoothed(k), () => e.pricer(),
+      () => coarse.earlyExercisePremium("put", k),
       () => p.normalized(), () => log.logMoneyness(), () => p.price("put", k), () => p.prices([]),
       () => log.europeanPrice("call", 0), () => p.earlyExercisePremium("put", k), () => dist.normalized(),
     ]) assert.throws(query, ReferenceError);
     const other = another.surface.expiry(2).pricer({ min_tree_steps: 300 });
     assert.equal(other.earlyExercisePremium("put", k), premium);
+    assert.deepEqual(another.surface.carry(), before);
     assert.deepEqual(carry, before);
   } finally {
     another.free();
@@ -151,21 +160,21 @@ test("tree validation happens at construction and never truncates or changes a l
     const e = f.surface.expiry(0);
     const p = e.pricer({ min_tree_steps: 2 });
     for (const n of [true, false, "300", -1, 2.5, NaN, Infinity, 2**32, 2n, [], {}]) {
-      assert.throws(() => e.pricer({ min_tree_steps: n }), UnfoldError);
+      assert.throws(() => e.pricer({ min_tree_steps: n }), invalidInput);
     }
     for (const options of [300, null, [], new Map([["min_tree_steps", 1]]), { minTreeSteps: 2 }]) {
-      assert.throws(() => e.pricer(options), UnfoldError);
+      assert.throws(() => e.pricer(options), invalidInput);
     }
     // Layout::array::<f64>(n + 1) on wasm32. Validate only, never price a huge tree.
     assert.doesNotThrow(() => e.pricer({ min_tree_steps: 2**28 - 2 }));
-    assert.throws(() => e.pricer({ min_tree_steps: 2**28 - 1 }), /too large for the time grid/);
+    assert.throws(() => e.pricer({ min_tree_steps: 2**28 - 1 }), invalidInput);
     for (const options of [undefined, {}, { min_tree_steps: null }]) {
       assert.equal(e.pricer(options).price("call", 100), p.price("call", 100));
     }
     assert.deepEqual(p.prices([]), []);
-    assert.throws(() => p.europeanPrice("put", false), UnfoldError);
-    assert.throws(() => p.earlyExercisePremium("CALL", 100), UnfoldError);
-    assert.throws(() => e.ivSmoothed(true), UnfoldError);
+    assert.throws(() => p.europeanPrice("put", false), invalidInput);
+    assert.throws(() => p.earlyExercisePremium("CALL", 100), invalidInput);
+    assert.throws(() => e.ivSmoothed(true), invalidInput);
     assert.equal(p.earlyExercisePremium("call", 100), 0);
   } finally {
     f.free();
