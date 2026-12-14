@@ -76,6 +76,7 @@ pub(super) fn estimate(
         q_cont: yields,
         s0,
         parity_conflict_ticks: conflicts,
+        parity_reliability: Vec::new(),
         dividends: None,
         spec: chain.spec,
         spot: chain.spot_ref,

@@ -23,6 +23,7 @@ use super::SolverStatus;
 use super::Timing;
 use crate::american::TreeMarket;
 use crate::carry::CarryCurve;
+use crate::carry::ExerciseAdjustment;
 use crate::carry::estimate_carry;
 use crate::chain::PreparedChain;
 use crate::error::Result;
@@ -65,7 +66,11 @@ impl Calibration<'_> {
         for pass in 1..=config.max_iterations {
             // Estimate new carry from the last premiums. The volatility smile
             // and variance clock still come from the previous surface.
-            let carry = self.carry(pass, Some(&premiums))?;
+            let adjustment = ExerciseAdjustment {
+                premiums: &premiums,
+                dividends: fit.surface.carry().dividends(),
+            };
+            let carry = self.carry(pass, Some(adjustment))?;
             let change = self.update_premiums(&carry, &fit.surface, &mut premiums);
             let converged = pass >= 2 && change < config.premium_tolerance;
             let final_pass = converged || pass == config.max_iterations;
@@ -77,10 +82,14 @@ impl Calibration<'_> {
         Ok(fit)
     }
 
-    fn carry(&mut self, pass: usize, premiums: Option<&[f64]>) -> Result<CarryCurve> {
+    fn carry(
+        &mut self,
+        pass: usize,
+        adjustment: Option<ExerciseAdjustment<'_>>,
+    ) -> Result<CarryCurve> {
         let start = Instant::now();
         let carry =
-            estimate_carry(self.chain, premiums, &self.config.carry).with_context(|| {
+            estimate_carry(self.chain, adjustment, &self.config.carry).with_context(|| {
                 format!("carry estimation failed for `{}` (pass {pass})", self.name)
             })?;
         self.timing.carry += start.elapsed();

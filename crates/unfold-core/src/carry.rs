@@ -21,6 +21,8 @@ mod parity;
 mod solver;
 
 use parity::ForwardReference;
+pub(crate) use parity::informative_time_value;
+pub(crate) use parity::usable_american_range;
 
 use crate::chain::ContractSpec;
 use crate::chain::DeliveryCalendar;
@@ -203,8 +205,10 @@ pub struct CarryCurve {
     // Pricing schedules need a numeric starting value even when spot is unavailable.
     pub(crate) s0: f64,
     spot: Option<f64>,
-    // Estimated spread widening in chain ticks. Zero also covers skipped parity checks.
+    // Effective spread widening for smoothing, measured in chain ticks.
     pub(crate) parity_conflict_ticks: Vec<f64>,
+    // Indexed by the original call row. None means unexamined, Some(0) rejected.
+    pub(crate) parity_reliability: Vec<Option<f64>>,
     dividends: Option<DividendSchedule>,
     q_cont: Vec<f64>,
     sources: Vec<CarrySource>,
@@ -341,11 +345,18 @@ impl TreeSchedule<'_> {
     }
 }
 
+/// American premiums and the dividend schedule used to compute them.
+#[derive(Clone, Copy)]
+pub(crate) struct ExerciseAdjustment<'a> {
+    pub premiums: &'a [f64],
+    pub dividends: Option<&'a DividendSchedule>,
+}
+
 /// Fit the carry curve for one pass. The initial pass uses raw quoted
 /// premiums. Later passes strip the most recent American exercise premium.
 pub(crate) fn estimate_carry(
     chain: &PreparedChain<'_>,
-    premiums: Option<&[f64]>,
+    adjustment: Option<ExerciseAdjustment<'_>>,
     cfg: &CarryConfig,
 ) -> Result<CarryCurve> {
     let expiries: Vec<_> = chain.expiries.iter().map(|e| e.label.clone()).collect();
@@ -355,16 +366,24 @@ pub(crate) fn estimate_carry(
         return inverse::estimate(chain, expiries, times);
     }
 
+    let premiums = adjustment.map(|a| a.premiums);
+    let dividends = adjustment.and_then(|a| a.dividends);
     let data = parity::collect(chain, premiums, cfg)?;
     let conflicts = solver::conflicts(&data, chain.tick)?;
-    let estimates = joint::fit(&data, &times, chain, cfg)?;
+    let estimates = joint::fit(&data, &times, chain, cfg, &conflicts, dividends)?;
+    let mut parity_reliability = vec![None; chain.rows.len()];
+    for slice in &data.slices {
+        for pair in &slice.pairs {
+            parity_reliability[pair.call] = Some(pair.reliability);
+        }
+    }
     let sources = data
         .slices
         .iter()
         .map(|slice| match slice.reference {
             ForwardReference::SpotFallback(_) => CarrySource::SpotReference,
             _ => CarrySource::JointFit {
-                parity_pairs: slice.pairs.len(),
+                parity_pairs: slice.pairs.iter().filter(|p| p.reliability > 0.0).count(),
                 public_forward_weight: slice.published.map(|anchor| anchor.weight),
             },
         })
@@ -416,6 +435,7 @@ pub(crate) fn estimate_carry(
         q: yields,
         s0: initial,
         parity_conflict_ticks: conflicts,
+        parity_reliability,
         dividends,
         q_cont: continuous_yields,
         spec,

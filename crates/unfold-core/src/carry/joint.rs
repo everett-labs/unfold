@@ -16,9 +16,8 @@
 //! present values are divided by one common price scale. Discounts are unitless.
 //! A = D F is the prepaid forward and H is cumulative dividend PV.
 
-use clarabel::algebra::CscMatrix;
-
 use super::CarryConfig;
+use super::DividendSchedule;
 use super::futures_discount_prior;
 use super::parity::ParityData;
 use super::solver::Constraints;
@@ -27,6 +26,7 @@ use crate::chain::ContractSpec;
 use crate::chain::PreparedChain;
 use crate::error::Result;
 use crate::error::UnfoldError;
+use crate::interpolation::smoothstep;
 use crate::sparse::CooBuilder;
 
 /// Fitted quantities in contract units, before deriving forwards and yields.
@@ -42,37 +42,28 @@ pub(super) fn fit(
     times: &[f64],
     chain: &PreparedChain,
     cfg: &CarryConfig,
+    conflicts: &[f64],
+    dividends: Option<&DividendSchedule>,
 ) -> Result<Estimates> {
     let spec = chain.spec;
-    let pairs = scaled_pairs(data, chain.tick);
-    let objective = Objective::build(&pairs, data, times, spec);
-    let columns = objective.columns;
-    let base = || constraints(columns, &pairs, data, times, spec, cfg);
-    let solution = if spec.is_futures() && !chain.calendar.pairs.is_empty() {
-        solve_shared_forwards(objective, base, data, times, chain)?
-    } else {
-        let qp = Program::new(objective.p.into_csc(), base());
-        let penalty = if spec.is_futures() { 100.0 } else { 0.25 };
-        fit_dividends(&qp, objective.q, columns, penalty)?
+    let problem = Problem {
+        pairs: scaled_pairs(data, chain.tick, conflicts, dividends),
+        data,
+        times,
+        spec,
+        cfg,
     };
-    Ok(columns.estimates(&solution, data.price_scale))
-}
-
-fn solve_shared_forwards(
-    objective: Objective,
-    base: impl Fn() -> Constraints,
-    data: &ParityData,
-    times: &[f64],
-    chain: &PreparedChain<'_>,
-) -> Result<Vec<f64>> {
-    let cols = objective.columns;
-    let p = objective.p.into_csc();
+    let cols = problem.columns();
+    if !spec.is_futures() || chain.calendar.pairs.is_empty() {
+        let solution = problem.solve_step(None)?;
+        return Ok(cols.estimates(&solution, data.price_scale));
+    }
     let mut state = SharedForwardState::new(data, times, chain);
     for _ in 0..10 {
-        let solution = state.solve_step(cols, &p, &objective.q, base())?;
+        let solution = problem.solve_step(Some(&state))?;
         // Daily margining fixes D = 1, making the first solve exact.
         if chain.spec.is_futures_style_margin() || state.update(cols, &solution) {
-            return Ok(solution);
+            return Ok(cols.estimates(&solution, data.price_scale));
         }
     }
     exn::bail!(UnfoldError::solver_failure(
@@ -103,13 +94,7 @@ impl<'a> SharedForwardState<'a> {
     }
 
     /// Equate linearized increments (A - F₀ D) / D₀ within each delivery.
-    fn solve_step(
-        &self,
-        cols: Columns,
-        p: &CscMatrix<f64>,
-        q: &[f64],
-        mut rows: Constraints,
-    ) -> Result<Vec<f64>> {
+    fn constrain(&self, cols: Columns, rows: &mut Constraints) {
         for (group, &f) in self.groups.iter().zip(&self.forwards) {
             let j = group[0];
             for &k in &group[1..] {
@@ -125,7 +110,6 @@ impl<'a> SharedForwardState<'a> {
                 );
             }
         }
-        fit_dividends(&Program::new(p.clone(), rows), q.to_vec(), cols, 100.0)
     }
 
     /// Equal forwards alone do not imply a stationary linearization.
@@ -158,32 +142,57 @@ struct ScaledPair {
     lower: f64,
     upper: f64,
     width: f64,
+    adjustment: f64,
     weight: f64,
 }
 
-fn scaled_pairs(data: &ParityData, tick: f64) -> Vec<ScaledPair> {
+fn scaled_pairs(
+    data: &ParityData,
+    tick: f64,
+    conflicts: &[f64],
+    dividends: Option<&DividendSchedule>,
+) -> Vec<ScaledPair> {
     let scale = data.price_scale;
     let mut pairs = Vec::with_capacity(data.slices.iter().map(|s| s.pairs.len()).sum());
     for (j, slice) in data.slices.iter().enumerate() {
-        // Cap the aggregate weight of a densely quoted expiry at 12 pairs.
-        let expiry_weight = (12.0 / slice.pairs.len().max(1) as f64).min(1.0);
+        // Keep the two-tick resolution for mutually compatible quotes.
+        // Phase in the precision cap over one tick of widening per leg.
+        let width_floor =
+            2.0 * tick + smoothstep(conflicts[j], 0.0, 1.0) * (slice.width_floor - 2.0 * tick);
+        let dividend = dividends.map_or(0.0, |schedule| schedule.pv_steps[j]);
+        // A discarded pair must not dilute the others under the 12-pair cap.
+        let support: f64 = slice.pairs.iter().map(|p| p.reliability).sum();
+        let expiry_weight = 12.0 / support.max(12.0);
         for pair in &slice.pairs {
+            let reliability = pair.reliability;
+            if reliability == 0.0 {
+                continue;
+            }
             let distance = (pair.strike.max(1e-8) / slice.reference.price()).ln().abs();
             let spread = pair.upper - pair.lower;
+            let width = spread.max(width_floor);
             pairs.push(ScaledPair {
                 expiry: j,
                 strike: pair.strike / scale,
                 lower: pair.lower / scale,
                 upper: pair.upper / scale,
-                width: (spread.max(2.0 * tick) / scale).max(2.0 * tick / scale),
-                weight: (-0.5 * distance * distance).exp() * expiry_weight,
+                width: width / scale,
+                adjustment: smoothstep(dividend, 0.0, 0.5 * width),
+                weight: (-0.5 * distance * distance).exp() * expiry_weight * reliability,
             });
         }
     }
     pairs
 }
 
-/// Solver vector [A₀…Aₙ₋₁, S₀, D₀…Dₙ₋₁, H₀…Hₙ₋₁, upper slacks, lower slacks].
+#[derive(Clone, Copy)]
+enum Form {
+    Spread,
+    Huber,
+}
+
+/// Solver vector [A₀…Aₙ₋₁, S₀, D₀…Dₙ₋₁, H₀…Hₙ₋₁] followed by per-pair slacks.
+/// The first two blocks hold above/below or residual/violation respectively.
 #[derive(Clone, Copy)]
 struct Columns {
     expiries: usize,
@@ -207,16 +216,9 @@ impl Columns {
         2 * self.expiries + 1 + j
     }
 
-    fn above(self, pair: usize) -> usize {
-        3 * self.expiries + 1 + pair
-    }
-
-    fn below(self, pair: usize) -> usize {
-        self.above(pair) + self.pairs
-    }
-
-    fn count(self) -> usize {
-        3 * self.expiries + 1 + 2 * self.pairs
+    fn slacks(self, pair: usize) -> [usize; 3] {
+        let first = 3 * self.expiries + 1 + pair;
+        [first, first + self.pairs, first + 2 * self.pairs]
     }
 
     /// Convert cumulative H to nonnegative steps after rescaling. The L1
@@ -252,6 +254,78 @@ impl Columns {
     }
 }
 
+struct Problem<'a> {
+    pairs: Vec<ScaledPair>,
+    data: &'a ParityData,
+    times: &'a [f64],
+    spec: ContractSpec,
+    cfg: &'a CarryConfig,
+}
+
+impl Problem<'_> {
+    fn columns(&self) -> Columns {
+        Columns {
+            expiries: self.times.len(),
+            pairs: self.pairs.len(),
+        }
+    }
+
+    fn solve_step(&self, shared: Option<&SharedForwardState<'_>>) -> Result<Vec<f64>> {
+        let cols = self.columns();
+        let (qp, q) = self.program(Form::Spread, shared);
+        let mut tail_program = None;
+        let penalty = if self.spec.is_futures() { 100.0 } else { 0.25 };
+        fit_dividends(q, cols, penalty, |q| {
+            // The spread pilot certifies the Huber optimum inside one width,
+            // where the slopes agree. If it stalls or leaves that region,
+            // require the full Huber solve, including for dividend weights.
+            if let Ok(solution) = qp.solve("carry QP", q) {
+                if self.pairs.iter().all(|pair| {
+                    let value = solution[cols.prepaid(pair.expiry)]
+                        - pair.strike * solution[cols.discount(pair.expiry)];
+                    (pair.lower - value).max(value - pair.upper) <= pair.width
+                }) {
+                    return Ok(solution);
+                }
+            }
+            let (huber, cost) =
+                tail_program.get_or_insert_with(|| self.program(Form::Huber, shared));
+            let dividends = cols.dividends(0)..cols.dividends(cols.expiries);
+            cost[dividends.clone()].copy_from_slice(&q[dividends]);
+            huber.solve("carry QP", cost)
+        })
+    }
+
+    fn program(&self, form: Form, shared: Option<&SharedForwardState<'_>>) -> (Program, Vec<f64>) {
+        let columns = self.columns();
+        let (blocks, terms, bounds, entries) = match form {
+            Form::Spread => (2, 5, 4, 8),
+            Form::Huber => (3, 2, 5, 13),
+        };
+        let n = 3 * columns.expiries + 1 + blocks * columns.pairs;
+        let mut objective = Objective {
+            columns,
+            p: CooBuilder::with_capacity(n, n, terms * columns.pairs + 40 * columns.expiries),
+            q: vec![0.0; n],
+        };
+        let mut rows = Constraints::with_capacity(
+            n,
+            bounds * columns.pairs + 7 * columns.expiries + 2,
+            entries * columns.pairs + 16 * columns.expiries,
+        );
+        objective.parity_loss(&self.pairs, form, &mut rows);
+        curve_constraints(
+            &mut rows, columns, self.data, self.times, self.spec, self.cfg,
+        );
+        objective.curve_anchors(self.data, self.times, self.spec);
+        objective.curvature(self.times, self.spec);
+        if let Some(state) = shared {
+            state.constrain(columns, &mut rows);
+        }
+        (Program::new(objective.p.into_csc(), rows), objective.q)
+    }
+}
+
 struct Objective {
     columns: Columns,
     p: CooBuilder,
@@ -259,40 +333,58 @@ struct Objective {
 }
 
 impl Objective {
-    fn build(pairs: &[ScaledPair], data: &ParityData, times: &[f64], spec: ContractSpec) -> Self {
-        let columns = Columns {
-            expiries: times.len(),
-            pairs: pairs.len(),
-        };
-        let n = columns.count();
-        let mut objective = Self {
-            columns,
-            p: CooBuilder::with_capacity(n, n, 8 * columns.pairs + 40 * columns.expiries),
-            q: vec![0.0; n],
-        };
-        objective.parity_loss(pairs);
-        objective.curve_anchors(data, times, spec);
-        objective.curvature(times, spec);
-        objective
-    }
-
-    /// L1 and L2 loss outside each spread and a weak pull to its midpoint.
-    fn parity_loss(&mut self, pairs: &[ScaledPair]) {
+    fn parity_loss(&mut self, pairs: &[ScaledPair], form: Form, rows: &mut Constraints) {
         let cols = self.columns;
         for (i, pair) in pairs.iter().enumerate() {
-            let l1 = pair.weight / pair.width;
-            let l2 = 0.25 * pair.weight / (pair.width * pair.width);
-            for slack in [cols.above(i), cols.below(i)] {
-                self.q[slack] += l1;
-                self.p.add_quad(&[(slack, 1.0)], l2);
-            }
             let a = cols.prepaid(pair.expiry);
             let d = cols.discount(pair.expiry);
-            let midpoint = 0.5 * (pair.lower + pair.upper);
-            let weight = 2e-3 * pair.weight / (pair.width * pair.width);
-            self.p.add_quad(&[(a, 1.0), (d, -pair.strike)], weight);
-            self.q[a] += -2.0 * weight * midpoint;
-            self.q[d] += 2.0 * weight * pair.strike * midpoint;
+            // Only soften the window where a dividend was inferred. Otherwise
+            // a spread endpoint can pin the same payment used to strip the
+            // exercise premium. At a half-spread, share the error equally:
+            // min(x² + y² | x + y = e) = e² / 2.
+            let width2 = pair.width * pair.width;
+            let l1 = (1.0 - pair.adjustment) * (pair.weight / pair.width);
+            let l2 = 0.25 * pair.weight / (width2 * (1.0 + pair.adjustment));
+            let weak = 2e-3 * pair.weight / width2;
+            let mid = 0.5 * (pair.lower + pair.upper);
+            match form {
+                Form::Spread => {
+                    let [above, below, _] = cols.slacks(i);
+                    rows.push_inequality([(a, 1.0), (d, -pair.strike), (above, -1.0)], pair.upper);
+                    rows.push_inequality([(a, -1.0), (d, pair.strike), (below, -1.0)], -pair.lower);
+                    for slack in [above, below] {
+                        rows.push_inequality([(slack, -1.0)], 0.0);
+                        self.q[slack] = l1;
+                        self.p.add_quad(&[(slack, 1.0)], l2);
+                    }
+                    self.p.add_quad(&[(a, 1.0), (d, -pair.strike)], weak);
+                    self.q[a] -= 2.0 * weak * mid;
+                    self.q[d] += 2.0 * weak * pair.strike * mid;
+                }
+                Form::Huber => {
+                    let [residual, violation, tail] = cols.slacks(i);
+                    let half = 0.5 * (pair.upper - pair.lower);
+                    // |A - K D - mid - residual| <= tail and |residual| <= half + violation.
+                    for sign in [-1.0, 1.0] {
+                        rows.push_inequality(
+                            [
+                                (a, sign),
+                                (d, -sign * pair.strike),
+                                (residual, -sign),
+                                (tail, -1.0),
+                            ],
+                            sign * mid,
+                        );
+                        rows.push_inequality([(residual, sign), (violation, -1.0)], half);
+                    }
+                    rows.push_inequality([(violation, -1.0)], 0.0);
+                    self.q[violation] = l1;
+                    self.p.add_quad(&[(violation, 1.0)], l2);
+                    self.p.add_quad(&[(residual, 1.0)], weak);
+                    // Cap the entire marginal loss, including the midpoint pull.
+                    self.q[tail] = l1 + 2.0 * (l2 * pair.width + weak * (half + pair.width));
+                }
+            }
         }
     }
 
@@ -318,7 +410,8 @@ impl Objective {
                     let weight = anchor.weight * (data.price_scale / anchor.price).powi(2);
                     self.p.add_quad(&[(a, 1.0), (d, -forward)], weight);
                 }
-                (futures_discount_prior(spec, t), 5.0)
+                let prior = data.slices[j].discount_prior(futures_discount_prior(spec, t));
+                (prior, 5.0)
             } else {
                 // With no residual continuous yield, A + H = S₀.
                 self.p.add_quad(
@@ -393,29 +486,14 @@ impl Objective {
     }
 }
 
-fn constraints(
+fn curve_constraints(
+    rows: &mut Constraints,
     cols: Columns,
-    pairs: &[ScaledPair],
     data: &ParityData,
     times: &[f64],
     spec: ContractSpec,
     cfg: &CarryConfig,
-) -> Constraints {
-    let n = times.len();
-    let m = pairs.len();
-    let mut rows = Constraints::with_capacity(cols.count(), 4 * m + 7 * n + 2, 8 * m + 16 * n);
-    for (i, pair) in pairs.iter().enumerate() {
-        let a = cols.prepaid(pair.expiry);
-        let d = cols.discount(pair.expiry);
-        let above = cols.above(i);
-        let below = cols.below(i);
-        // lower - below ≤ A - K D ≤ upper + above
-        rows.push_inequality([(a, 1.0), (d, -pair.strike), (above, -1.0)], pair.upper);
-        rows.push_inequality([(a, -1.0), (d, pair.strike), (below, -1.0)], -pair.lower);
-        rows.push_inequality([(above, -1.0)], 0.0);
-        rows.push_inequality([(below, -1.0)], 0.0);
-    }
-
+) {
     let spot = cols.spot();
     for (j, &t) in times.iter().enumerate() {
         let a = cols.prepaid(j);
@@ -450,14 +528,18 @@ fn constraints(
         }
     }
     rows.push_inequality([(spot, -1.0)], -0.1);
-    rows
 }
 
-fn fit_dividends(qp: &Program, mut q: Vec<f64>, cols: Columns, penalty: f64) -> Result<Vec<f64>> {
+fn fit_dividends(
+    mut q: Vec<f64>,
+    cols: Columns,
+    penalty: f64,
+    mut solve: impl FnMut(&[f64]) -> Result<Vec<f64>>,
+) -> Result<Vec<f64>> {
     // With equal weights, Σ wⱼ (Hⱼ - Hⱼ₋₁) telescopes to w H_last.
     let last = cols.dividends(cols.expiries - 1);
     q[last] += penalty;
-    let first = qp.solve("carry QP", &q)?;
+    let first = solve(&q)?;
     let steps = cols.steps(&first, 1.0);
     if steps.iter().copied().fold(0.0_f64, f64::max) < 2e-4 {
         return Ok(first);
@@ -471,7 +553,7 @@ fn fit_dividends(qp: &Program, mut q: Vec<f64>, cols: Columns, penalty: f64) -> 
         q[cols.dividends(j)] = weight(pair[0]) - weight(pair[1]);
     }
     q[last] = weight(steps[cols.expiries - 1]);
-    qp.solve("carry QP", &q)
+    solve(&q)
 }
 
 #[cfg(test)]
@@ -485,6 +567,60 @@ mod tests {
     use crate::PremiumStyle::Upfront;
     use crate::Quote;
     use crate::carry::parity;
+    use crate::carry::solver::conflicts;
+
+    #[test]
+    fn spread_shortcut_matches_huber_through_dividend_reweighting() -> crate::Result<()> {
+        let times = [0.25, 0.50, 0.75];
+        let spec = ContractSpec::linear_spot(European);
+        let cfg = CarryConfig::default();
+        for shift in [0.0, 0.50] {
+            let expiries = times.map(|t| {
+                let prepaid = if t < 0.50 { 100.0 } else { 98.0 };
+                let mut quotes = Vec::new();
+                for k in [95.0, 100.0, 105.0] {
+                    let bump = if t == 0.50 && k == 100.0 { shift } else { 0.0 };
+                    let call = prepaid - k + 10.0 + bump;
+                    quotes.push(Quote::call(k, call - 0.01, call + 0.01));
+                    quotes.push(Quote::put(k, 9.99, 10.01));
+                }
+                ExpiryQuotes::new(t, quotes)
+            });
+            let input = OptionChain::new(spec, 0.01, expiries.into());
+            let chain = input.prepare()?;
+            let data = parity::collect(&chain, None, &cfg)?;
+            let conflicts = conflicts(&data, chain.tick)?;
+            let problem = Problem {
+                pairs: scaled_pairs(&data, chain.tick, &conflicts, None),
+                data: &data,
+                times: &times,
+                spec,
+                cfg: &cfg,
+            };
+            let cols = problem.columns();
+            let (huber, q) = problem.program(Form::Huber, None);
+            let solution =
+                fit_dividends(q, cols, 0.25, |cost| huber.solve("Huber reference", cost))?;
+            let reference = cols.estimates(&solution, data.price_scale);
+            let fitted = fit(&data, &times, &chain, &cfg, &conflicts, None)?;
+            // The dividend must be large enough for a second solve. The
+            // shifted middle pair must actually reach the linear tail.
+            assert!(reference.dividend_steps[1] > 1.0);
+            let value = reference.prepaid[1] - 100.0 * reference.discounts[1];
+            assert_eq!((value + 2.0 - shift).abs() > 0.02 + 0.04, shift != 0.0);
+            assert_abs_diff_eq!(fitted.spot, reference.spot, epsilon = 1e-3);
+            for j in 0..times.len() {
+                assert_abs_diff_eq!(fitted.prepaid[j], reference.prepaid[j], epsilon = 1e-3);
+                assert_abs_diff_eq!(fitted.discounts[j], reference.discounts[j], epsilon = 1e-5);
+                assert_abs_diff_eq!(
+                    fitted.dividend_steps[j],
+                    reference.dividend_steps[j],
+                    epsilon = 1e-3
+                );
+            }
+        }
+        Ok(())
+    }
 
     #[test]
     fn shared_upfront_forward_is_stationary() -> crate::Result<()> {
@@ -500,19 +636,24 @@ mod tests {
         let cfg = CarryConfig::default();
         let data = parity::collect(&chain, None, &cfg)?;
         let times = &[0.02, 0.04];
-        let fitted = fit(&data, times, &chain, &cfg)?;
+        let conflicts = crate::carry::solver::conflicts(&data, chain.tick)?;
+        let fitted = fit(&data, times, &chain, &cfg, &conflicts, None)?;
 
         // Solve once more with the equality linearized at the fitted F and D.
-        let pairs = scaled_pairs(&data, chain.tick);
-        let objective = Objective::build(&pairs, &data, times, spec);
-        let cols = objective.columns;
-        let rows = constraints(cols, &pairs, &data, times, spec, &cfg);
+        let problem = Problem {
+            pairs: scaled_pairs(&data, chain.tick, &conflicts, None),
+            data: &data,
+            times,
+            spec,
+            cfg: &cfg,
+        };
+        let cols = problem.columns();
         let state = SharedForwardState {
             groups: &chain.calendar.groups,
             forwards: vec![fitted.prepaid[0] / fitted.discounts[0] / data.price_scale],
             discounts: fitted.discounts,
         };
-        let next = state.solve_step(cols, &objective.p.into_csc(), &objective.q, rows)?;
+        let next = problem.solve_step(Some(&state))?;
         for (j, &discount) in state.discounts.iter().enumerate() {
             let new_d = next[cols.discount(j)];
             let new_f = next[cols.prepaid(j)] * data.price_scale / new_d;
