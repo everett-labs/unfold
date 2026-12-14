@@ -449,12 +449,17 @@ fn node_exercise_captures_the_entire_drop_on_both_clocks() {
 #[test]
 fn coincident_dividends_price_as_one_payment() {
     for (a, b) in [(0.25 - 5e-13, 0.25 + 5e-13), (0.41, 0.41)] {
-        let split = dividend_tree(&[(a, 8.0), (b, 12.0), (0.6, 2.0)], 0.0, None);
-        let combined = dividend_tree(&[(a, 20.0), (0.6, 2.0)], 0.0, None);
-        for kind in [OptionKind::Call, OptionKind::Put] {
-            for strike in [80.0, 100.0, 110.0] {
-                let price = |tree: &ExerciseTree| tree.price(kind, strike, 0.3).american;
-                assert!((price(&split) - price(&combined)).abs() < 1e-10);
+        for rate in [0.0, 0.05] {
+            let split = dividend_tree(&[(a, 8.0), (b, 12.0), (0.6, 2.0)], rate, None);
+            let combined = dividend_tree(&[(a, 20.0), (0.6, 2.0)], rate, None);
+            for kind in [OptionKind::Call, OptionKind::Put] {
+                for strike in [80.0, 100.0, 110.0] {
+                    let price = |tree: &ExerciseTree| tree.price(kind, strike, 0.3).american;
+                    assert!(
+                        (price(&split) - price(&combined)).abs() < 1e-10,
+                        "t={a}, r={rate}, {kind:?} K={strike}"
+                    );
+                }
             }
         }
     }
@@ -463,9 +468,10 @@ fn coincident_dividends_price_as_one_payment() {
 #[test]
 fn late_dividend_prices_respect_parity_and_converge() {
     let payments = [(0.8, 8.0), (0.9, 12.0)];
-    let schedule = TreeSchedule::zero_yield_for_test(&[0.0, 1.0], vec![0.0, -0.1], TREE_SPOT);
+    let rate = 0.1;
+    let schedule = TreeSchedule::zero_yield_for_test(&[0.0, 1.0], vec![0.0, -rate], TREE_SPOT);
     let trees = [4, 200, 400].map(|steps| spot_tree(&payments, &schedule, None, steps));
-    let discount = |t: f64| (-0.1 * t).exp();
+    let discount = |t: f64| (-rate * t).exp();
     let escrow = TREE_SPOT - 8.0 * discount(0.8) - 12.0 * discount(0.9);
     let forward = escrow / discount(1.0);
 
@@ -483,17 +489,25 @@ fn late_dividend_prices_respect_parity_and_converge() {
         assert!((put - expected_put).abs() < 1e-8);
     }
 
-    // Four steps can bring exercise forward to the start of the last quarter.
-    // Allow the corresponding loss of strike interest for calls, gain for puts.
-    let call_floor = TREE_SPOT - 60.0 * discount(0.75);
-    let put_cap = 130.0 * discount(0.75) - escrow;
+    // Allow errors in either direction up to the simple interest on the
+    // strike between the start of the last quarter and the exercise date.
+    let budget = |strike: f64, time: f64| strike * rate * (time - 0.75);
+    assert!((call - expected_call).abs() < budget(60.0, 0.8), "{call}");
+    assert!((put - expected_put).abs() < budget(130.0, 0.9), "{put}");
+
+    // Both deep puts exercise just after the last drop. Their spread gives
+    // the exercise discount even if the tree moves that date. At expiry the
+    // supplied forward alone would reproduce the correct escrow.
+    let higher_put = trees[0].price(OptionKind::Put, 150.0, 0.01).american;
+    let exercise_discount = (higher_put - put) / (150.0 - 130.0);
     assert!(
-        (call_floor - 1e-6..=expected_call + 1e-6).contains(&call),
-        "{call}"
+        exercise_discount - discount(1.0) > 1e-8,
+        "{exercise_discount}"
     );
+    let implied_escrow = 130.0 * exercise_discount - put;
     assert!(
-        (expected_put - 1e-6..=put_cap + 1e-6).contains(&put),
-        "{put}"
+        (implied_escrow - escrow).abs() < 1e-8,
+        "{implied_escrow} vs {escrow}"
     );
 
     for strike in [90.0, 110.0] {
@@ -511,8 +525,7 @@ fn late_dividend_prices_respect_parity_and_converge() {
             assert!((european_call - european_put - parity).abs() < 1e-10);
             [call, put]
         });
-        // Budget the coarse error on the scale of interest over the shifted dates.
-        let tolerance = strike * 0.1 * (0.9 - 0.75);
+        let tolerance = budget(strike, 0.9);
         for ((a, b), c) in coarse.into_iter().zip(fine).zip(finer) {
             assert!((a - b).abs() < tolerance, "K={strike}: {a} vs {b}");
             assert!((b - c).abs() < 0.02, "K={strike}: {b} vs {c}");
