@@ -180,6 +180,8 @@ fn vertex(quotes: &[Observation], s_atm: f64) -> Option<f64> {
 
 #[cfg(test)]
 mod tests {
+    use approx::assert_abs_diff_eq;
+
     use super::*;
 
     #[test]
@@ -252,7 +254,7 @@ mod tests {
         // smoothing moves both points inward by the same amount.
         let quarter = (z[3] - z[0]) / 4.0;
         assert!(z[0] + quarter < z[1] && z[1] < z[2] && z[2] < z[3] - quarter);
-        assert!((z[1] + z[2] - (z[0] + z[3])).abs() < 1e-12);
+        assert_abs_diff_eq!(z[1] + z[2], z[0] + z[3], epsilon = 1e-12);
 
         let shifted = vertices(&[1.0, 4.0, 8.0, 16.0], &slices, &[0.25_f64.powi(2); 4]);
         assert!(shifted[1] > z[1]);

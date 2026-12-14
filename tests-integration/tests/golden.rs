@@ -21,6 +21,7 @@ use std::fs;
 use std::path::Path;
 use std::path::PathBuf;
 
+use approx::abs_diff_ne;
 use serde::Deserialize;
 use tests_integration::reference_call;
 use unfold_core::Distribution;
@@ -324,8 +325,8 @@ fn verify_fixture(path: &Path) -> Result<(), String> {
                     .european_price(Call, x_actual)
                     .expect("round-trip moneyness");
                 let c_rt = reference_call(x_actual, iv_got * iv_got * tj);
-                let rt_err = (c_rt - c_actual).abs();
-                if !rt_err.is_finite() || rt_err > 1e-8 {
+                if abs_diff_ne!(c_rt, c_actual, epsilon = 1e-8) {
+                    let rt_err = (c_rt - c_actual).abs();
                     errs.push(format!(
                         "slice {j} K={k}: exact IV round-trip err {rt_err:.2e} > 1e-8"
                     ));

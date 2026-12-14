@@ -430,6 +430,8 @@ impl Screen<'_> {
 
 #[cfg(test)]
 mod tests {
+    use approx::assert_abs_diff_eq;
+
     use super::CalibrationQuotes;
     use super::Outliers;
     use crate::ContractSpec;
@@ -707,6 +709,10 @@ mod tests {
         let checks = screen(European, &quotes, None);
         assert_eq!(checks.rows, [1].into());
         let at_110 = (9.0 - (10.1 + 3.1) / 2.0) / 0.01;
-        assert!((checks.groups[0].max_violation_ticks - at_110).abs() < 1e-10);
+        assert_abs_diff_eq!(
+            checks.groups[0].max_violation_ticks,
+            at_110,
+            epsilon = 1e-10
+        );
     }
 }

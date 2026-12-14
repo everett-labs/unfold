@@ -203,6 +203,8 @@ impl NormalEquations {
 
 #[cfg(test)]
 mod tests {
+    use approx::assert_abs_diff_eq;
+
     use super::DesignRow;
 
     #[test]
@@ -218,6 +220,6 @@ mod tests {
         assert_eq!(row.reweight(0.94), (0.95, 4.0));
         let (target, weight) = row.reweight(1.21);
         assert_eq!(target, 1.05);
-        assert!((weight - 2.0).abs() < 1e-12);
+        assert_abs_diff_eq!(weight, 2.0, epsilon = 1e-12);
     }
 }

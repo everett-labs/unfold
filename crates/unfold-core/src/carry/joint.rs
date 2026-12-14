@@ -476,6 +476,8 @@ fn fit_dividends(qp: &Program, mut q: Vec<f64>, cols: Columns, penalty: f64) -> 
 
 #[cfg(test)]
 mod tests {
+    use approx::assert_abs_diff_eq;
+
     use super::*;
     use crate::ExerciseStyle::European;
     use crate::ExpiryQuotes;
@@ -514,8 +516,8 @@ mod tests {
         for (j, &discount) in state.discounts.iter().enumerate() {
             let new_d = next[cols.discount(j)];
             let new_f = next[cols.prepaid(j)] * data.price_scale / new_d;
-            assert!((new_f - fitted.prepaid[j] / discount).abs() <= 1e-8);
-            assert!((new_d - discount).abs() <= 1e-8);
+            assert_abs_diff_eq!(new_f, fitted.prepaid[j] / discount, epsilon = 1e-8);
+            assert_abs_diff_eq!(new_d, discount, epsilon = 1e-8);
         }
         Ok(())
     }

@@ -14,6 +14,8 @@
 
 //! Regression checks that depend on the exact fitted spline nodes and tail parameters.
 
+use approx::assert_abs_diff_eq;
+
 use super::SplineGrid;
 use super::SplineSolution;
 use super::TailParameters;
@@ -167,8 +169,8 @@ fn distribution_matches_call_slopes_between_knots() {
                 let h = (pair[1] - pair[0]) * 0.5;
                 let derivative = (4.0 * slope(h * 0.5) - slope(h)) / 3.0;
                 let cdf = dist.cdf(x);
-                assert!((derivative + dist.prob_above(x)).abs() < 1e-7);
-                assert!((cdf + dist.prob_above(x) - 1.0).abs() < 1e-13);
+                assert_abs_diff_eq!(derivative, -dist.prob_above(x), epsilon = 1e-7);
+                assert_abs_diff_eq!(cdf + dist.prob_above(x), 1.0, epsilon = 1e-13);
                 assert!(cdf >= prev && cdf <= 1.0);
                 prev = cdf;
             }
@@ -193,8 +195,10 @@ fn distribution_preserves_small_upper_tail_probabilities() {
     let hi = lo + width;
     assert_eq!(dist.cdf(lo), 1.0);
     assert!(dist.prob_above(lo) > 0.0);
-    assert!(
-        (dist.prob_between(lo, hi) / dist.prob_above(lo) - (1.0 - (-1.0_f64).exp())).abs() < 1e-12
+    assert_abs_diff_eq!(
+        dist.prob_between(lo, hi) / dist.prob_above(lo),
+        1.0 - (-1.0_f64).exp(),
+        epsilon = 1e-12
     );
 }
 
@@ -360,7 +364,7 @@ fn anchor_interpolates_between_expiries_and_clamps_outside() -> crate::Result<()
     assert_eq!(anchor(1.0), last);
     assert!(surface.anchor_clocks[0].get().is_none());
     // With two expiries the ATM variance clock is linear in maturity.
-    assert!((anchor(0.5) - 0.5 * (first + last)).abs() < 1e-12);
+    assert_abs_diff_eq!(anchor(0.5), 0.5 * (first + last), epsilon = 1e-12);
     assert!(surface.anchor_clocks[0].get().is_some());
 
     chain.expiries.truncate(1);

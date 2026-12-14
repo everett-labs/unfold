@@ -14,6 +14,8 @@
 
 //! Delivery-level carry, smile and calendar regressions.
 
+use approx::assert_abs_diff_eq;
+use approx::assert_abs_diff_ne;
 use tests_integration::reference_call;
 use unfold_core::ContractSpec;
 use unfold_core::Engine;
@@ -69,7 +71,7 @@ fn independent_expiries_allow_decreasing_calls_and_fit_separate_priors() -> Test
     let joint = atm(&unfold(&input)?.surface, 1)?;
     input.expiries.remove(0);
     let single = atm(&unfold(&input)?.surface, 0)?;
-    assert!((joint - single).abs() < input.tick, "{joint} vs {single}");
+    assert_abs_diff_eq!(joint, single, epsilon = input.tick);
     Ok(())
 }
 
@@ -104,7 +106,8 @@ fn unrelated_price_levels_do_not_reweight_published_forwards() -> TestResult {
     };
     let low = forward(50.0)?;
     let high = forward(200.0)?;
-    assert!((low - high).abs() < 1e-5 && low > 100.0, "{low} vs {high}");
+    assert_abs_diff_eq!(low, high, epsilon = 1e-5);
+    assert!(low > 100.0, "{low}");
     Ok(())
 }
 
@@ -128,8 +131,10 @@ fn anchoring_and_scoring_respect_delivery_ids() -> TestResult {
     };
     let s = engine.fit(&next)?.surface;
     let anchored = price(1.5)?;
-    assert!((anchored - atm(&s, 0)?).abs() > next.tick);
-    assert!((anchored - price(6.0)?).abs() < next.tick);
+    let unanchored = atm(&s, 0)?;
+    assert!(anchored.is_finite() && unanchored.is_finite());
+    assert_abs_diff_ne!(anchored, unanchored, epsilon = next.tick);
+    assert_abs_diff_eq!(anchored, price(6.0)?, epsilon = next.tick);
     evaluate_quote_fit(&s, &next, 0.0)?;
     next.expiries[0].delivery = Some("C".into());
     let score = evaluate_quote_fit(&s, &next, 0.0);
@@ -181,7 +186,7 @@ fn weekly_upfront_futures_fit_with_or_without_a_published_forward() -> TestResul
         let input = OptionChain::new(spec, 0.01, expiries);
         let fit = unfold(&input)?;
         for &f in fit.surface.carry().forwards() {
-            assert!((f - 100.0).abs() < input.tick);
+            assert_abs_diff_eq!(f, 100.0, epsilon = input.tick);
         }
     }
     Ok(())
@@ -214,7 +219,7 @@ fn a_broken_wing_does_not_change_another_delivery_atm() -> TestResult {
         (3.25..=3.35).contains(&clean) && (3.25..=3.35).contains(&broken),
         "{clean} vs {broken}"
     );
-    assert!((clean - broken).abs() < 1e-5, "{clean} vs {broken}");
+    assert_abs_diff_eq!(clean, broken, epsilon = 1e-5);
     Ok(())
 }
 
@@ -244,11 +249,6 @@ fn unnamed_futures_roll_by_label_without_reusing_a_maturity() -> TestResult {
     let (high_b, high_c) = roll(4.0)?;
     let unanchored = atm(&engine.fit(&next)?.surface, 1)?;
     assert!(high_b - low_b > next.tick);
-    for c in [low_c, high_c] {
-        assert!(
-            (c - unanchored).abs() < 0.25 * next.tick,
-            "{c} vs {unanchored}"
-        );
-    }
+    assert_abs_diff_eq!([low_c, high_c], [unanchored; 2], epsilon = 0.25 * next.tick);
     Ok(())
 }

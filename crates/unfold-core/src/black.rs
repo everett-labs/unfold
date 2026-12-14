@@ -190,6 +190,8 @@ pub(crate) fn implied_vol_from_normalized_call(x: f64, c: f64, t: f64) -> f64 {
 
 #[cfg(test)]
 mod tests {
+    use approx::abs_diff_eq;
+
     use super::*;
 
     // Evaluate the call directly on both wings, independently of BlackTerms.
@@ -217,7 +219,10 @@ mod tests {
                 if tv > 1e-13 {
                     let c = normalized_call_from_w(x, s * s);
                     let s_inv = implied_s_from_normalized_call(x, c);
-                    assert!((s_inv - s).abs() < 1e-9, "x={x} s={s} c={c} s_inv={s_inv}");
+                    assert!(
+                        abs_diff_eq!(s_inv, s, epsilon = 1e-9),
+                        "x={x} s={s} c={c} s_inv={s_inv}"
+                    );
                     checked += 1;
                 }
             }
@@ -239,11 +244,11 @@ mod tests {
             let reference = |vol: f64| reference_call(x, vol * t.sqrt());
             let call = reference(sigma);
             assert!(
-                (normalized_call_from_w(x, s * s) - call).abs() < 1e-12,
+                abs_diff_eq!(normalized_call_from_w(x, s * s), call, epsilon = 1e-12),
                 "x={x}"
             );
             assert!(
-                (implied_s_from_normalized_call(x, call) - s).abs() < 1e-9,
+                abs_diff_eq!(implied_s_from_normalized_call(x, call), s, epsilon = 1e-9),
                 "x={x}"
             );
 
@@ -251,19 +256,19 @@ mod tests {
             let price = |kind| black_price(kind, forward, strike, t, sigma, discount);
             let call_price = price(OptionKind::Call);
             assert!(
-                (call_price - discount * forward * call).abs() < 1e-10,
+                abs_diff_eq!(call_price, discount * forward * call, epsilon = 1e-10),
                 "x={x}"
             );
             let spread = call_price - price(OptionKind::Put);
             assert!(
-                (spread - discount * (forward - strike)).abs() < 1e-10,
+                abs_diff_eq!(spread, discount * (forward - strike), epsilon = 1e-10),
                 "x={x}"
             );
 
             let h = 1e-5;
             let slope = (reference(sigma + h) - reference(sigma - h)) / (2.0 * h);
             assert!(
-                (normalized_vega_sigma(x, s * s, t) - slope).abs() < 1e-8,
+                abs_diff_eq!(normalized_vega_sigma(x, s * s, t), slope, epsilon = 1e-8),
                 "x={x}"
             );
         }

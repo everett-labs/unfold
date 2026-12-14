@@ -131,6 +131,8 @@ fn edge_slope(h0: f64, h1: f64, m0: f64, m1: f64) -> f64 {
 
 #[cfg(test)]
 mod tests {
+    use approx::assert_abs_diff_eq;
+
     use super::*;
 
     #[test]
@@ -169,10 +171,10 @@ mod tests {
             for i in 1..3 {
                 let left = (y[i] - curve.eval(x[i] - h)) / h;
                 let right = (curve.eval(x[i] + h) - y[i]) / h;
-                assert!((left - right).abs() < 1e-4);
+                assert_abs_diff_eq!(left, right, epsilon = 1e-4);
                 let (a, b) = (secant(i - 1), secant(i));
                 if a * b <= 0.0 {
-                    assert!(left.abs() < 1e-4);
+                    assert_abs_diff_eq!(left, 0.0, epsilon = 1e-4);
                 } else {
                     assert!((a.min(b)..=a.max(b)).contains(&left));
                 }

@@ -18,6 +18,7 @@ use std::fs;
 use std::path::Path;
 use std::time::Duration;
 
+use approx::abs_diff_eq;
 use approx::assert_abs_diff_eq;
 use approx::assert_abs_diff_ne;
 use serde::Deserialize;
@@ -113,11 +114,15 @@ fn test_reversed_expiries_preserve_forwards_and_prices() -> Result<()> {
     let mut max_diff = 0.0_f64;
     for (j, (a, b)) in base.expiries().zip(reversed.expiries()).enumerate() {
         let f = a.forward();
-        assert!((f - b.forward()).abs() < 1e-6, "expiry {j}");
+        assert!(abs_diff_eq!(f, b.forward(), epsilon = 1e-6), "expiry {j}");
         for k in [0.9 * f, f, 1.1 * f] {
-            let diff = (a.european_price(Call, k)? - b.european_price(Call, k)?).abs();
-            assert!(diff < 0.01 * chain.tick, "expiry {j}, K={k}, diff={diff}");
-            max_diff = max_diff.max(diff);
+            let original = a.european_price(Call, k)?;
+            let reordered = b.european_price(Call, k)?;
+            assert!(
+                abs_diff_eq!(original, reordered, epsilon = 0.01 * chain.tick),
+                "expiry {j}, K={k}, original={original}, reordered={reordered}"
+            );
+            max_diff = max_diff.max((original - reordered).abs());
         }
     }
     assert_eq!(max_diff, 0.0);
@@ -217,8 +222,8 @@ fn test_mixed_ticks_in_quote_fit() -> Result<()> {
     let metrics = evaluate_quote_fit(&surface, &chain, 0.0)?;
     assert_eq!(metrics.n_evaluated_quotes, 2);
     assert_eq!(metrics.within_one_tick_pct, 50.0);
-    assert!((metrics.mean_outside_ticks - 1.2).abs() < 1e-10);
-    assert!((metrics.max_outside_ticks - 2.0).abs() < 1e-10);
+    assert_abs_diff_eq!(metrics.mean_outside_ticks, 1.2, epsilon = 1e-10);
+    assert_abs_diff_eq!(metrics.max_outside_ticks, 2.0, epsilon = 1e-10);
     Ok(())
 }
 
@@ -413,9 +418,20 @@ fn normalized_pricing_uses_contract_specific_premium_units() -> Result<()> {
                 assert_eq!(alias.price(kind, x)?, norm.price(kind, x)?);
                 assert_eq!(switched.price(kind, x)?, norm.price(kind, x)?);
                 for (view, value) in [(&norm, x), (&log, x.ln())] {
-                    assert!((view.price(kind, value)? - price).abs() < 1e-10, "{name}");
-                    assert!((view.european_price(kind, value)? - european).abs() < 1e-10);
-                    assert!((view.early_exercise_premium(kind, value)? - premium).abs() < 1e-10);
+                    assert!(
+                        abs_diff_eq!(view.price(kind, value)?, price, epsilon = 1e-10),
+                        "{name}"
+                    );
+                    assert_abs_diff_eq!(
+                        view.european_price(kind, value)?,
+                        european,
+                        epsilon = 1e-10
+                    );
+                    assert_abs_diff_eq!(
+                        view.early_exercise_premium(kind, value)?,
+                        premium,
+                        epsilon = 1e-10
+                    );
                 }
             }
         }
@@ -444,7 +460,9 @@ fn normalized_batches_preserve_tree_overrides_and_contract_order() -> Result<()>
         .map(|price| price / scale)
         .collect();
     // The call must distinguish the trees at the precision used for the views.
-    assert_abs_diff_ne!(expected[1], original[1] / scale, epsilon = VIEW_TOL);
+    let original_call = original[1] / scale;
+    assert!(expected[1].is_finite() && original_call.is_finite());
+    assert_abs_diff_ne!(expected[1], original_call, epsilon = VIEW_TOL);
     assert_abs_diff_eq!(
         coarse.normalized().prices(&ratios)?,
         expected,
@@ -663,7 +681,11 @@ fn american_futures_use_the_forward_for_immediate_exercise() -> Result<()> {
             for ((kind, k), price) in contracts.into_iter().zip(prices) {
                 assert!(price >= (f - k).abs());
                 assert_eq!(price, expiry.price(kind, k)?);
-                assert!((normalized.price(kind, k / f)? - price / scale).abs() < 1e-10);
+                assert_abs_diff_eq!(
+                    normalized.price(kind, k / f)?,
+                    price / scale,
+                    epsilon = 1e-10
+                );
                 let european = expiry.european_price(kind, k)?;
                 let premium = expiry.early_exercise_premium(kind, k)?;
                 assert_eq!(price - european, premium);
@@ -671,7 +693,7 @@ fn american_futures_use_the_forward_for_immediate_exercise() -> Result<()> {
                     assert!(price > european && premium > 0.0, "{kind:?} K={k}");
                 } else {
                     assert!(
-                        premium.abs() < 1e-10 * f,
+                        abs_diff_eq!(premium, 0.0, epsilon = 1e-10 * f),
                         "{kind:?} K={k}: premium={premium}"
                     );
                 }
@@ -696,10 +718,10 @@ fn distribution_coordinates_preserve_events_and_transform_density() {
             let r = x.ln();
             assert_eq!(norm.cdf(x), price.moneyness().cdf(x));
             assert_eq!(norm.cdf(x), log.normalized().cdf(x));
-            assert!((price.cdf(k) - norm.cdf(x)).abs() < 1e-12);
-            assert!((price.prob_above(k) - log.prob_above(r)).abs() < 1e-12);
-            assert!((price.density(k) * f - norm.density(x)).abs() < 1e-10);
-            assert!((price.density(k) * k - log.density(r)).abs() < 1e-10);
+            assert_abs_diff_eq!(price.cdf(k), norm.cdf(x), epsilon = 1e-12);
+            assert_abs_diff_eq!(price.prob_above(k), log.prob_above(r), epsilon = 1e-12);
+            assert_abs_diff_eq!(price.density(k) * f, norm.density(x), epsilon = 1e-10);
+            assert_abs_diff_eq!(price.density(k) * k, log.density(r), epsilon = 1e-10);
         }
         for p in [0.1, 0.5, 0.9] {
             let x = norm.quantile(p).expect("interior probability");
@@ -734,12 +756,12 @@ fn distribution_inverts_both_wings() {
             ] {
                 let x = dist.quantile(p).expect("interior probability");
                 assert!(x > previous);
-                assert!((dist.cdf(x) - p).abs() < 1e-11);
+                assert_abs_diff_eq!(dist.cdf(x), p, epsilon = 1e-11);
                 previous = x;
             }
             let lo = dist.quantile(0.1).expect("tenth percentile");
             let hi = dist.quantile(0.9).expect("ninetieth percentile");
-            assert!((dist.prob_between(lo, hi) - 0.8).abs() < 1e-11);
+            assert_abs_diff_eq!(dist.prob_between(lo, hi), 0.8, epsilon = 1e-11);
         }
     }
 }
@@ -780,7 +802,7 @@ fn test_inverse_parity_and_strike_density_moments() -> Result<()> {
         for k in [0.8 * f, f, 1.2 * f] {
             let call = expiry.european_price(Call, k)?;
             let put = expiry.european_price(Put, k)?;
-            assert!((call - put - (1.0 - k / f)).abs() < 1e-12);
+            assert_abs_diff_eq!(call - put, 1.0 - k / f, epsilon = 1e-12);
         }
         // Integrate the public strike density independently on a log-strike grid.
         // Under the quote-currency forward measure, E[K / F] = 1.
@@ -795,8 +817,8 @@ fn test_inverse_parity_and_strike_density_moments() -> Result<()> {
             mean += weight * k / f;
         }
         println!("Inverse expiry {j}, mass={mass:.8}, mean/F={mean:.8}");
-        assert!((mass - 1.0).abs() < 1e-5);
-        assert!((mean - 1.0).abs() < 1e-5);
+        assert_abs_diff_eq!(mass, 1.0, epsilon = 1e-5);
+        assert_abs_diff_eq!(mean, 1.0, epsilon = 1e-5);
     }
     Ok(())
 }
@@ -1472,7 +1494,7 @@ fn upfront_european_futures_keep_and_reprice_discounted_itm_pairs() -> Result<()
             public_forward_weight: Some(5000.0),
         }]
     );
-    assert!((fitted.discount_factor().unwrap() - 0.95).abs() < 0.002);
+    assert_abs_diff_eq!(fitted.discount_factor().unwrap(), 0.95, epsilon = 0.002);
     for quote in &chain.expiries[0].quotes {
         let (bid, ask) = (quote.bid.unwrap(), quote.ask.unwrap());
         if (quote.kind, quote.strike) == (Call, 95.0) || (quote.kind, quote.strike) == (Put, 105.0)
@@ -1590,7 +1612,11 @@ fn inverse_sources_distinguish_missing_data_fallbacks() {
     );
     let t = curve.maturities();
     let w = (t[1] - t[0]) / (t[2] - t[0]);
-    assert!((curve.forwards()[1] - 50_000.0 * 1.02_f64.powf(w)).abs() < 1e-8);
+    assert_abs_diff_eq!(
+        curve.forwards()[1],
+        50_000.0 * 1.02_f64.powf(w),
+        epsilon = 1e-8
+    );
 
     chain.expiries[0].public_forward = None;
     let fit = unfold(&chain).unwrap();
@@ -1645,11 +1671,15 @@ fn implied_dividends_are_events_within_maturity_windows() {
     };
     assert_eq!(event.earliest, carry.maturities()[0]);
     assert_eq!(event.latest, carry.maturities()[1]);
-    assert!((event.estimated_time * 365.0 - 32.0).abs() < 1e-6);
-    assert!((event.present_value - 0.38709219).abs() < 1e-5);
+    assert_abs_diff_eq!(event.estimated_time * 365.0, 32.0, epsilon = 1e-6);
+    assert_abs_diff_eq!(event.present_value, 0.38709219, epsilon = 1e-5);
     let d = carry.discount_factors().unwrap();
     let midpoint_discount = 0.5 * (d[0] + d[1]);
-    assert!((event.estimated_cash * midpoint_discount - event.present_value).abs() < 1e-12);
+    assert_abs_diff_eq!(
+        event.estimated_cash * midpoint_discount,
+        event.present_value,
+        epsilon = 1e-12
+    );
 }
 
 #[test]
@@ -1701,7 +1731,7 @@ fn test_expiry_iv_strict_inversion() -> Result<()> {
             assert!(iv.is_finite() && iv > 0.0, "invalid IV {iv} at K={k}");
             let c_rt = reference_call(mult, iv * iv * t0);
             assert!(
-                (c_rt - c_surf).abs() < 1e-9,
+                abs_diff_eq!(c_rt, c_surf, epsilon = 1e-9),
                 "mult={mult}: round-trip mismatch c_rt={c_rt} vs c_surf={c_surf}"
             );
             round_trips += 1;
@@ -1736,7 +1766,7 @@ fn total_variance_reprices_european_equivalents_across_expiries() -> Result<()> 
                 assert_eq!(w, iv * iv * expiry.maturity());
                 let price = reference_call(x, w);
                 assert!(
-                    (price - pricer.european_price(Call, x)?).abs() < 1e-9,
+                    abs_diff_eq!(price, pricer.european_price(Call, x)?, epsilon = 1e-9),
                     "{name}, K={k}"
                 );
             }

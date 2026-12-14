@@ -446,6 +446,8 @@ fn implied_yields(
 
 #[cfg(test)]
 mod tests {
+    use approx::assert_abs_diff_eq;
+
     use super::DividendSchedule;
     use super::TreeSchedule;
 
@@ -477,8 +479,8 @@ mod tests {
         assert_eq!((second.earliest, second.latest), (0.50, 0.75));
         assert_eq!(first.estimated_time, 0.125);
         assert_eq!(second.estimated_time, 0.625);
-        assert!((first.estimated_cash - 1.0).abs() < 1e-12);
-        assert!((second.estimated_cash - 2.0).abs() < 1e-12);
+        assert_abs_diff_eq!(first.estimated_cash, 1.0, epsilon = 1e-12);
+        assert_abs_diff_eq!(second.estimated_cash, 2.0, epsilon = 1e-12);
         let all = schedule.cash_flows_before(1.0);
         assert_eq!(all.len(), 2);
         assert_eq!(schedule.cash_flows_before(0.25), all[..1]);

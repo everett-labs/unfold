@@ -399,6 +399,8 @@ impl<'a> Objective<'a> {
 
 #[cfg(test)]
 mod tests {
+    use approx::assert_abs_diff_eq;
+
     use super::curvature;
 
     #[test]
@@ -407,6 +409,6 @@ mod tests {
         let x = [0.75, 1.0, 1.5];
         let [a, b, c] = curvature(x[1] - x[0], x[2] - x[1], 1.0);
         let [left, mid, right] = x.map(|x| 2.0 + 3.0 * x + 5.0 * x * x);
-        assert!((a * left + b * mid + c * right - 10.0).abs() < 1e-12);
+        assert_abs_diff_eq!(a * left + b * mid + c * right, 10.0, epsilon = 1e-12);
     }
 }
