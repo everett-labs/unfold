@@ -236,9 +236,14 @@ impl<const N: usize> Check<N> {
     }
 
     fn culprit(self, evidence: &[Evidence]) -> Option<usize> {
-        // Extrapolation can magnify an acceptable bid discrepancy. Only
-        // independent evidence can single out an ask, never its position.
-        let stronger = |i: usize, j: usize| evidence[i].compare(&evidence[j]).is_gt();
+        // With a bid inside one tick, extrapolation can magnify the same
+        // discrepancy. A smoother curve alone cannot implicate an ask.
+        let compare = if exceeds_one_tick(self.bid_ticks) {
+            Evidence::compare
+        } else {
+            Evidence::compare_counts
+        };
+        let stronger = |i: usize, j: usize| compare(&evidence[i], &evidence[j]).is_gt();
         let unique_ask = self.asks.into_iter().find(|&(i, ticks)| {
             ticks > 0.0
                 && stronger(i, self.bid)
@@ -248,7 +253,7 @@ impl<const N: usize> Check<N> {
                     .all(|&(j, t)| j == i || t <= 0.0 || stronger(i, j))
         });
         let (index, ticks) = unique_ask.unwrap_or((self.bid, self.bid_ticks));
-        exceeds_one_tick(ticks).then_some(index)
+        (exceeds_one_tick(ticks) && evidence[index].resolved_conflicts > 0).then_some(index)
     }
 }
 
@@ -266,10 +271,14 @@ struct Evidence {
 }
 
 impl Evidence {
-    fn compare(&self, other: &Self) -> std::cmp::Ordering {
+    fn compare_counts(&self, other: &Self) -> std::cmp::Ordering {
         self.resolved_conflicts
             .cmp(&other.resolved_conflicts)
             .then(self.directional_witnesses.cmp(&other.directional_witnesses))
+    }
+
+    fn compare(&self, other: &Self) -> std::cmp::Ordering {
+        self.compare_counts(other)
             .then(self.curvature_drop.total_cmp(&other.curvature_drop))
     }
 }
@@ -471,16 +480,20 @@ mod tests {
     #[test]
     fn mixed_lower_bound_waits_for_premiums_and_uses_the_tested_tick() {
         let mut quotes = [
+            Quote::put(97.0, 1.72, 1.73),
             Quote::put(98.0, 2.16, 2.18),
             Quote::put(99.0, 2.60, 2.61),
-            Quote::call(100.0, 2.99, 3.01),
+            Quote::call(100.0, 2.99, 3.012),
             Quote::call(101.0, 2.59, 2.60),
         ];
-        quotes[2].tick = Some(0.005);
+        assert!(screen(European, &quotes, None).rows.is_empty());
+        quotes[3].tick = Some(0.005);
+        // Without P97 all three suspects resolve the same single conflict.
+        assert!(screen(European, &quotes[1..], None).rows.is_empty());
         assert!(screen(American, &quotes, None).rows.is_empty());
-        assert_eq!(screen(European, &quotes, None).rows, [2].into());
-        assert_eq!(screen(American, &quotes, Some(&[0.0; 4])).rows, [2].into());
-        let adjusted = screen(American, &quotes, Some(&[0.0, 0.10, 0.0, 0.0]));
+        assert_eq!(screen(European, &quotes, None).rows, [3].into());
+        assert_eq!(screen(American, &quotes, Some(&[0.0; 5])).rows, [3].into());
+        let adjusted = screen(American, &quotes, Some(&[0.0, 0.0, 0.01, 0.0, 0.0]));
         assert!(adjusted.rows.is_empty());
     }
 
@@ -488,21 +501,28 @@ mod tests {
     fn mixed_lower_bound_from_higher_strikes_also_waits_for_premiums() {
         let mut quotes = vec![
             Quote::put(98.0, 2.09, 2.10),
-            Quote::put(99.0, 2.49, 2.51),
+            Quote::put(99.0, 2.49, 2.512),
             Quote::call(100.0, 3.10, 3.11),
             Quote::call(101.0, 2.66, 2.68),
+            Quote::call(102.0, 2.22, 2.23),
         ];
+        assert!(screen(European, &quotes, None).rows.is_empty());
         quotes[1].tick = Some(0.005);
+        assert!(
+            screen(American, &quotes[..4], Some(&[0.0; 4]))
+                .rows
+                .is_empty()
+        );
         assert!(screen(American, &quotes, None).rows.is_empty());
-        assert_eq!(screen(American, &quotes, Some(&[0.0; 4])).rows, [1].into());
-        let adjusted = screen(American, &quotes, Some(&[0.0, 0.0, 0.10, 0.0]));
+        assert_eq!(screen(American, &quotes, Some(&[0.0; 5])).rows, [1].into());
+        let adjusted = screen(American, &quotes, Some(&[0.0, 0.0, 0.01, 0.0, 0.0]));
         assert!(adjusted.rows.is_empty());
 
         // A bid-only P100 can also relax the lower bound on P99, but only
         // after subtracting P100's own premium.
         quotes.push(Quote::bid_only(Put, 100.0, 3.10));
-        assert_eq!(screen(American, &quotes, Some(&[0.0; 5])).rows, [1].into());
-        let adjusted = screen(American, &quotes, Some(&[0.0, 0.0, 0.0, 0.0, 0.10]));
+        assert_eq!(screen(American, &quotes, Some(&[0.0; 6])).rows, [1].into());
+        let adjusted = screen(American, &quotes, Some(&[0.0, 0.0, 0.0, 0.0, 0.0, 0.10]));
         assert!(adjusted.rows.is_empty());
     }
 
