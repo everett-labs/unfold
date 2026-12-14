@@ -1091,7 +1091,7 @@ fn sparse_parity_needs_corroboration_before_dismissing_a_pair() -> Result<()> {
             let (_, jump) = iv_shifts(base, before, after)?;
             let movement = (after.forward() - before.forward()).abs();
             if step - last > 1 && (jump >= 0.35 || movement > tick) {
-                pending.extend([step, i32::midpoint(last, step)]);
+                pending.extend([step, (last + step) / 2]);
                 continue;
             }
             assert!(jump < 0.35, "{quote_selection:?} shift {amount}: {jump} vp");
