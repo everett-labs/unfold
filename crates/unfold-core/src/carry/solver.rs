@@ -24,6 +24,8 @@ use exn::ResultExt;
 
 use super::parity::Interval;
 use super::parity::ParityData;
+use super::parity::active_pairs;
+use super::parity::slice_tick;
 use crate::engine::SolverStatus;
 use crate::error::Result;
 use crate::error::UnfoldError;
@@ -90,7 +92,7 @@ impl Program {
     }
 }
 
-pub(super) fn conflicts(data: &ParityData, tick: f64) -> Result<Vec<f64>> {
+pub(super) fn conflicts(data: &ParityData) -> Result<Vec<f64>> {
     data.slices
         .iter()
         .map(|slice| {
@@ -98,36 +100,37 @@ pub(super) fn conflicts(data: &ParityData, tick: f64) -> Result<Vec<f64>> {
             if slice.has_overlap() {
                 Ok(0.0)
             } else {
-                minimax_conflict(&slice.pairs, tick, slice.discount_bounds)
+                minimax_conflict(&slice.pairs, slice.discount_bounds)
             }
         })
         .collect()
 }
 
 /// Minimize the largest reliability-weighted interval violation. Widening
-/// both legs by ε widens their difference by 2ε at full reliability.
-fn minimax_conflict(pairs: &[Interval], tick: f64, (d_min, d_max): (f64, f64)) -> Result<f64> {
+/// both legs by one tick widens their difference by the sum of their ticks.
+fn minimax_conflict(pairs: &[Interval], (d_min, d_max): (f64, f64)) -> Result<f64> {
     const PREPAID: usize = 0;
     const DISCOUNT: usize = 1;
     const EPSILON: usize = 2;
 
+    // Express epsilon in price units at a typical strike to keep the
+    // coefficients near two even for contracts with very small ticks.
+    let tick = slice_tick(pairs).max(1e-12);
     let mut strikes: Vec<_> = pairs.iter().map(|p| p.strike).collect();
     let scale = median(&mut strikes).max(1e-8);
     let mut constraints = Constraints::with_capacity(3, 2 * pairs.len() + 4, 6 * pairs.len() + 4);
-    for pair in pairs {
+    for pair in active_pairs(pairs) {
         // The joint fit weights squared residuals by reliability. This LP
         // measures absolute distances in ticks, so use the square root.
         let w = pair.reliability.sqrt();
-        if w == 0.0 {
-            continue;
-        }
+        let widening = pair.pair_tick / tick;
         let k = w * pair.strike / scale;
         constraints.push_inequality(
-            [(PREPAID, w), (DISCOUNT, -k), (EPSILON, -2.0)],
+            [(PREPAID, w), (DISCOUNT, -k), (EPSILON, -widening)],
             w * pair.upper / scale,
         );
         constraints.push_inequality(
-            [(PREPAID, -w), (DISCOUNT, k), (EPSILON, -2.0)],
+            [(PREPAID, -w), (DISCOUNT, k), (EPSILON, -widening)],
             -w * pair.lower / scale,
         );
     }
@@ -138,7 +141,7 @@ fn minimax_conflict(pairs: &[Interval], tick: f64, (d_min, d_max): (f64, f64)) -
 
     let lp = Program::new(CscMatrix::zeros((3, 3)), constraints);
     let solution = lp.solve("parity conflict LP", &[0.0, 0.0, 1.0])?;
-    Ok((solution[EPSILON].max(0.0) * scale) / tick.max(1e-12))
+    Ok((solution[EPSILON].max(0.0) * scale) / tick)
 }
 
 #[cfg(test)]
@@ -179,7 +182,7 @@ mod tests {
                 let chain = input.prepare()?;
                 let cfg = CarryConfig::default();
                 let data = parity::collect(&chain, None, &cfg)?;
-                assert_abs_diff_eq!(conflicts(&data, input.tick)?[0], conflict, epsilon = 1e-6);
+                assert_abs_diff_eq!(conflicts(&data)?[0], conflict, epsilon = 1e-6);
                 let carry = estimate_carry(&chain, None, &cfg)?;
                 let forward = carry.forwards()[0];
                 if count == 6 {
@@ -220,10 +223,14 @@ mod tests {
             expiry.public_forward = Some(100.0);
             let input = OptionChain::new(spec, 0.01, vec![expiry]);
             let data = parity::collect(&input.prepare()?, None, &CarryConfig::default())?;
-            let actual = conflicts(&data, input.tick)?[0];
+            let actual = conflicts(&data)?[0];
+            // With no pairs only the overlap shortcut is meaningful.
+            if shift.is_none() {
+                return Ok(actual);
+            }
             let slice = &data.slices[0];
             let reversed: Vec<_> = slice.pairs.iter().rev().copied().collect();
-            let lp = minimax_conflict(&reversed, input.tick, slice.discount_bounds)?;
+            let lp = minimax_conflict(&reversed, slice.discount_bounds)?;
             assert_abs_diff_eq!(actual, lp, epsilon = 1e-6);
             Ok(actual)
         };
@@ -246,12 +253,41 @@ mod tests {
             Quote::put(100.0, 5.0, 5.0),
             Quote::call(110.0, 2.0, 2.0),
             Quote::put(110.0, 10.0, 10.0),
+            // This wide pair leaves the optimum free and keeps the median
+            // tick fixed when the put at K=110 changes.
+            Quote::call(105.0, 1.0, 5.0),
+            Quote::put(105.0, 5.0, 7.0),
         ];
         let spec = ContractSpec::linear_futures(European, PremiumStyle::FuturesStyle);
-        let input = OptionChain::new(spec, 0.25, vec![ExpiryQuotes::new(1.0, quotes)]);
-        let data = parity::collect(&input.prepare()?, None, &CarryConfig::default())?;
-        let ticks = conflicts(&data, 0.25)?;
-        assert_abs_diff_eq!(ticks[0], 2.0, epsilon = 1e-6);
+        let mut input = OptionChain::new(spec, 0.25, vec![ExpiryQuotes::new(1.0, quotes)]);
+        // Changing only the K=110 put makes one tick per leg close the
+        // entire gap: 0.25 + 0.25 at K=100 and 0.25 + 1.25 at K=110.
+        for (put_tick, expected) in [(None, 2.0), (Some(1.25), 1.0)] {
+            input.expiries[0].quotes[3].tick = put_tick;
+            let data = parity::collect(&input.prepare()?, None, &CarryConfig::default())?;
+            assert_abs_diff_eq!(conflicts(&data)?[0], expected, epsilon = 1e-6);
+        }
+
+        // One tick per leg closes the 4.2e-12 gap between the first two
+        // strikes. The wide pair changes the median tick but not the gap.
+        let k = 1e-8;
+        let mut quotes = [
+            Quote::call(k, 1e-10, 1e-10),
+            Quote::put(k, 1e-10, 1e-10),
+            Quote::call(k + 4.2e-12, 1e-10, 1e-10),
+            Quote::put(k + 4.2e-12, 1e-10, 1e-10),
+            Quote::call(k + 2.1e-12, 1e-10, 2e-10),
+            Quote::put(k + 2.1e-12, 1e-10, 2e-10),
+        ];
+        for q in &mut quotes[2..4] {
+            q.tick = Some(2e-12);
+        }
+        for count in [4, 6] {
+            let expiry = ExpiryQuotes::new(1.0, quotes[..count].to_vec());
+            let input = OptionChain::new(spec, 1e-13, vec![expiry]);
+            let data = parity::collect(&input.prepare()?, None, &CarryConfig::default())?;
+            assert_abs_diff_eq!(conflicts(&data)?[0], 1.0, epsilon = 1e-6);
+        }
 
         // Each pair permits A > 0 alone. Together they imply D = 0.5 and
         // A = 0 or -2. In the latter case the best feasible line (A = 0,
@@ -266,7 +302,7 @@ mod tests {
             ];
             let input = OptionChain::new(spec, 0.25, vec![ExpiryQuotes::new(10.0, quotes)]);
             let data = parity::collect(&input.prepare()?, None, &CarryConfig::default())?;
-            assert_abs_diff_eq!(conflicts(&data, input.tick)?[0], ticks, epsilon = 1e-6);
+            assert_abs_diff_eq!(conflicts(&data)?[0], ticks, epsilon = 1e-6);
         }
         Ok(())
     }

@@ -38,7 +38,8 @@ pub(super) struct ParityData {
 
 pub(super) struct ParitySlice {
     pub pairs: Vec<Interval>,
-    pub width_floor: f64,
+    precision_cap: f64,
+    cap_support: f64,
     pub discount_bounds: (f64, f64),
     overlap_discount: f64,
     pub reference: ForwardReference,
@@ -46,6 +47,11 @@ pub(super) struct ParitySlice {
 }
 
 impl ParitySlice {
+    /// Limit a finer pair’s precision only to the extent other strikes agree.
+    pub fn width_floor(&self, pair_tick: f64) -> f64 {
+        pair_tick + self.cap_support * (self.precision_cap - pair_tick).max(0.0)
+    }
+
     pub fn has_overlap(&self) -> bool {
         let (lower, upper) = prepaid_bounds(&self.pairs, self.overlap_discount);
         lower <= upper
@@ -70,7 +76,7 @@ impl ParitySlice {
                     ask: p.upper,
                 },
                 self.discount_bounds,
-                self.width_floor,
+                self.width_floor(p.pair_tick),
                 p.reliability,
             );
             lower = lower.max(a);
@@ -129,6 +135,7 @@ impl ForwardAnchor {
 #[derive(Clone, Copy)]
 pub(super) struct Interval {
     pub call: usize,
+    pub pair_tick: f64,
     pub strike: f64,
     pub lower: f64,
     pub upper: f64,
@@ -148,6 +155,11 @@ impl Interval {
 
 pub(super) fn active_pairs(pairs: &[Interval]) -> impl Iterator<Item = &Interval> + Clone {
     pairs.iter().filter(|p| p.is_active())
+}
+
+/// Representative per-leg tick for comparisons across active strikes.
+pub(super) fn slice_tick(pairs: &[Interval]) -> f64 {
+    sample_median(active_pairs(pairs).map(|p| 0.5 * p.pair_tick))
 }
 
 /// At a fixed discount all active intervals must share some A >= 0.
@@ -369,13 +381,14 @@ fn overlap_gaps(
 impl ParitySlice {
     /// A dividend shifts all prepaid prices together. Only disagreement
     /// within the same expiry can reduce a pair's influence.
-    fn screen(mut self, tick: f64, uncertainty: f64) -> (Self, Option<f64>) {
+    fn screen(mut self, uncertainty: f64) -> (Self, Option<f64>) {
         let pairs = &self.pairs;
         let n = pairs.len();
         // Any two of three points can define a line and accuse the third.
         if n <= 3 {
             return (self, None);
         }
+        let tick = slice_tick(pairs);
         let discount = self.overlap_discount;
         let (lower, upper) = prepaid_bounds(pairs, discount);
         let (separation, gaps, support) = if lower <= upper {
@@ -404,8 +417,8 @@ impl ParitySlice {
         let prepaid = a.midpoint(b);
         let mut widths: Vec<_> = pairs.iter().map(|p| p.upper - p.lower).collect();
         let typical = median(&mut widths).max(2.0 * tick);
-        let cap = (0.5 * percentile_sorted(&widths, 25.0)).max(2.0 * tick);
-        self.width_floor += support * (cap - self.width_floor);
+        self.precision_cap = (0.5 * percentile_sorted(&widths, 25.0)).max(2.0 * tick);
+        self.cap_support = support;
 
         let (distances, resolution) =
             self.screening_distances(gaps, discount, prepaid, typical, tick);
@@ -547,13 +560,14 @@ pub(super) fn collect(
         });
         let (slice, forward) = ParitySlice {
             pairs: select_pairs(chain, j, premiums, reference, published, screen),
-            width_floor: 2.0 * chain.tick,
+            precision_cap: 0.0,
+            cap_support: 0.0,
             discount_bounds: screen.bounds,
             overlap_discount: screen.discount,
             reference,
             published,
         }
-        .screen(chain.tick, screen.uncertainty);
+        .screen(screen.uncertainty);
         let active = active_pairs(&slice.pairs);
         let near = |d| near_forward(active.clone().map(|p| (p.strike, p.mid_difference / d)));
         let alternate =
@@ -818,13 +832,13 @@ fn futures_weight(
             continue;
         }
         let interval = chain.spread(pair.call).minus(chain.spread(pair.put));
-        pairs.push((published - pair.strike, interval));
+        pairs.push((published - pair.strike, interval, chain.pair_tick(*pair)));
     }
     if pairs.len() < 2 {
         return FULL_WEIGHT;
     }
     let discrepancy_at = |discount: f64| {
-        let errors = pairs.iter().map(|&(distance, interval)| {
+        let errors = pairs.iter().map(|&(distance, interval, _)| {
             let value = discount * distance;
             (interval.bid - value).max(value - interval.ask).max(0.0)
         });
@@ -834,9 +848,8 @@ fn futures_weight(
     // A bad endpoint can tilt the preliminary slope. Give each pair one
     // vote over the legal range and check all pairs at one common discount.
     if discrepancy > 0.012 && screen.bounds.0 != screen.bounds.1 {
-        let votes = pairs.iter().map(|&(distance, interval)| {
-            let (lo, hi) =
-                implied_discounts(distance, interval, screen.bounds, 2.0 * chain.tick, 1.0);
+        let votes = pairs.iter().map(|&(distance, interval, pair_tick)| {
+            let (lo, hi) = implied_discounts(distance, interval, screen.bounds, pair_tick, 1.0);
             project_discount(screen.discount, lo, hi)
         });
         discrepancy = discrepancy.min(discrepancy_at(sample_median(votes)));
@@ -881,6 +894,7 @@ fn select_pairs(
         let difference = call.minus(put);
         Interval {
             call: pair.call,
+            pair_tick: chain.pair_tick(pair),
             strike: pair.strike,
             lower: difference.bid,
             upper: difference.ask,
@@ -891,20 +905,14 @@ fn select_pairs(
 
     let mut selected = Vec::with_capacity(screen.pairs.len());
     for &pair in screen.pairs.iter() {
-        let call = chain.spread(pair.call);
-        let put = chain.spread(pair.put);
-        if published.is_some()
-            && !usable_future(pair.strike, call, put, forward, chain.tick, floor_factor)
-        {
+        if published.is_some() && !usable_future(chain, pair, forward, floor_factor) {
             continue;
         }
         if american_spot.is_some_and(|spot| {
             !usable_american_spot(
-                pair.strike,
-                call,
-                put,
+                chain,
+                pair,
                 spot,
-                chain.tick,
                 expiry.maturity,
                 premiums.map(|v| v[pair.put]),
             )
@@ -933,40 +941,47 @@ fn select_pairs(
 }
 
 fn usable_future(
-    strike: f64,
-    call: Spread,
-    put: Spread,
+    chain: &PreparedChain<'_>,
+    pair: StrikePair,
     forward: f64,
-    tick: f64,
     floor_factor: f64,
 ) -> bool {
-    (strike.max(1e-8) / forward).ln().abs() <= 0.08
-        && call.ask >= floor_factor * (forward - strike).max(0.0) - 2.0 * tick
-        && put.ask >= floor_factor * (strike - forward).max(0.0) - 2.0 * tick
-        && call.width() <= 0.04 * forward
-        && put.width() <= 0.04 * forward
+    let usable = |row, intrinsic: f64| {
+        let spread = chain.spread(row);
+        spread.ask >= floor_factor * intrinsic.max(0.0) - 2.0 * chain.rows[row].tick
+            && spread.width() <= 0.04 * forward
+    };
+    (pair.strike.max(1e-8) / forward).ln().abs() <= 0.08
+        && usable(pair.call, forward - pair.strike)
+        && usable(pair.put, pair.strike - forward)
 }
 
 fn usable_american_spot(
-    strike: f64,
-    call: Spread,
-    put: Spread,
+    chain: &PreparedChain<'_>,
+    pair: StrikePair,
     spot: f64,
-    tick: f64,
     maturity: f64,
     put_premium: Option<f64>,
 ) -> bool {
+    let strike = pair.strike;
+    let call = chain.spread(pair.call);
+    let put = chain.spread(pair.put);
     let width = call.width().max(put.width());
     if !usable_american_range(strike, spot, width, put_premium.is_some()) {
         return false;
     }
-    let (time_value, premium) = if strike > spot * 1.02 {
+    let (time_value, premium, tick) = if strike > spot * 1.02 {
         (
             put.midpoint() - (strike - spot),
             put_premium.filter(|_| strike > spot * 1.05),
+            chain.rows[pair.put].tick,
         )
     } else if strike < spot * 0.98 {
-        (call.midpoint() - (spot - strike), None)
+        (
+            call.midpoint() - (spot - strike),
+            None,
+            chain.rows[pair.call].tick,
+        )
     } else {
         return true;
     };

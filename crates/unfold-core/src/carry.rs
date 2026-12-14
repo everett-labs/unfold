@@ -205,7 +205,7 @@ pub struct CarryCurve {
     // Pricing schedules need a numeric starting value even when spot is unavailable.
     pub(crate) s0: f64,
     spot: Option<f64>,
-    // Effective spread widening for smoothing, measured in chain ticks.
+    // Effective spread widening for smoothing, measured in ticks per leg.
     pub(crate) parity_conflict_ticks: Vec<f64>,
     // Indexed by the original call row. None means unexamined, Some(0) rejected.
     pub(crate) parity_reliability: Vec<Option<f64>>,
@@ -369,7 +369,7 @@ pub(crate) fn estimate_carry(
     let premiums = adjustment.map(|a| a.premiums);
     let dividends = adjustment.and_then(|a| a.dividends);
     let data = parity::collect(chain, premiums, cfg)?;
-    let conflicts = solver::conflicts(&data, chain.tick)?;
+    let conflicts = solver::conflicts(&data)?;
     let estimates = joint::fit(&data, &times, chain, cfg, &conflicts, dividends)?;
     let mut parity_reliability = vec![None; chain.rows.len()];
     for slice in &data.slices {

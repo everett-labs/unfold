@@ -33,6 +33,7 @@ use unfold_core::ExerciseStyle::American;
 use unfold_core::ExerciseStyle::European;
 use unfold_core::Expiry;
 use unfold_core::ExpiryQuotes;
+use unfold_core::Fit;
 use unfold_core::FitConfig;
 use unfold_core::OptionChain;
 use unfold_core::OptionKind;
@@ -1944,13 +1945,142 @@ fn test_unlabelled_expiries_and_inherited_ticks_preserve_fit() {
     for e in &mut c.expiries {
         e.label = None;
         for q in &mut e.quotes {
-            q.tick = Some(c.tick);
+            q.tick = Some(base.tick);
         }
     }
-    assert_same_fit_when_relabelled(&base, &c);
-    let out = unfold(&c).unwrap();
+    c.tick = 10.0 * base.tick;
+    let (orig, out) = assert_same_fit(&base, &c);
+    assert_eq!(orig.audit, out.audit);
     assert!(out.surface.expiries().all(|e| e.label().is_none()));
     assert!(out.audit.unwrap().passed);
+
+    // Even an unmatched expiry contributes to the chain-wide tick floor,
+    // while a smaller unused default does not until a quote inherits it.
+    let refined_tick = 0.5 * base.tick;
+    let smaller_default = 0.4 * base.tick;
+    c.tick = smaller_default;
+    c.expiries[1].maturity *= 0.5;
+    c.expiries[1].quotes.last_mut().unwrap().tick = Some(refined_tick);
+    let calendar_tol = |input: &OptionChain| {
+        audit_surface(&out.surface, Some(input), 1e-6, 0.0)
+            .unwrap()
+            .american_calendar
+            .unwrap()
+    };
+    let calendar = calendar_tol(&c);
+    assert!(calendar.checked_pairs > 0);
+    assert!(0.75 * smaller_default > 2e-5 * out.surface.carry().spot().unwrap());
+    assert_eq!(calendar.tolerance, 0.75 * refined_tick);
+
+    c.expiries[1].quotes.last_mut().unwrap().tick = None;
+    assert_eq!(calendar_tol(&c).tolerance, 0.75 * smaller_default);
+}
+
+fn assert_unused_default(mut chain: OptionChain, new_tick: f64) -> Fit {
+    for q in chain.expiries.iter_mut().flat_map(|e| &mut e.quotes) {
+        q.tick.get_or_insert(chain.tick);
+    }
+    let mut changed = chain.clone();
+    changed.tick = new_tick;
+    let (base, other) = assert_same_fit(&chain, &changed);
+    assert_eq!(base.audit, other.audit);
+    base
+}
+
+#[test]
+fn explicit_ticks_override_default_in_linear_parity() {
+    let quotes = vec![
+        Quote::call(100.0, 2.98, 3.02),
+        Quote::put(100.0, 2.98, 3.02),
+        Quote::call(105.0, 1.00, 1.10),
+        Quote::put(105.0, 5.90, 6.00),
+    ];
+    let spec = ContractSpec::linear_futures(European, FuturesStyle);
+    let chain = OptionChain::new(spec, 0.01, vec![ExpiryQuotes::new(0.25, quotes)]);
+    assert_unused_default(chain, 0.10);
+
+    // Neither group has a majority. Coarsening a shifted pair or refining
+    // a clean one should pull the fit toward 100, even with three coarse pairs.
+    for (shift, tick, strike, replacement) in [(0.24, 0.01, 105.0, 0.10), (0.60, 0.10, 95.0, 0.01)]
+    {
+        let distance_to_100 = |override_tick| {
+            let mut split = parity_chain(&[95.0, 98.0, 102.0, 105.0], |k| {
+                (0.01, if k > 100.0 { shift } else { 0.0 })
+            });
+            for q in &mut split.expiries[0].quotes {
+                q.tick = Some(if q.strike == strike {
+                    override_tick
+                } else {
+                    tick
+                });
+            }
+            let fit = assert_unused_default(split, 0.10);
+            (fit.surface.carry().forwards()[0] - 100.0).abs()
+        };
+        assert!(distance_to_100(replacement) + 0.01 < distance_to_100(tick));
+    }
+}
+
+#[test]
+fn parity_screens_use_the_tick_of_the_in_the_money_leg() -> Result<()> {
+    let retained = |spec: ContractSpec, price, itm, otm| -> Result<usize> {
+        let mut expiry = paired_expiry(
+            0.05,
+            &[
+                (95.0, [price; 2], [0.125; 2]),
+                (100.0, [1.5; 2], [1.5; 2]),
+                (105.0, [0.125; 2], [price; 2]),
+            ],
+        );
+        expiry.public_forward = spec.is_futures().then_some(100.0);
+        let ticks = [itm, otm, 0.01, 0.01, otm, itm];
+        for (q, tick) in expiry.quotes.iter_mut().zip(ticks) {
+            q.tick = Some(tick);
+        }
+        let fit = unfold(&OptionChain::new(spec, 0.01, vec![expiry]))?;
+        Ok(retained_pairs(fit.surface.expiry(0).unwrap()))
+    };
+    // Both wings miss intrinsic by exactly two coarse ticks. The ATM pair always stays.
+    let future = ContractSpec::linear_futures(European, FuturesStyle);
+    let (fine, coarse) = (0.0625, 0.125);
+    assert_eq!(retained(future, 4.75, coarse, fine)?, 3);
+    assert_eq!(retained(future, 4.75, fine, coarse)?, 1);
+
+    // American wings instead need at least two ticks of time value.
+    let spot = ContractSpec::linear_spot(American);
+    assert_eq!(retained(spot, 5.125, fine, coarse)?, 3);
+    assert_eq!(retained(spot, 5.125, coarse, fine)?, 1);
+    Ok(())
+}
+
+#[test]
+fn explicit_ticks_override_default_in_inverse_parity() {
+    let fit = |shift, call_tick, put_tick| {
+        let mut quotes = vec![
+            Quote::call(100.0, 0.02995, 0.03005),
+            Quote::put(100.0, 0.02995, 0.03005),
+            Quote::call(105.0, 0.0098, 0.0102),
+            Quote::put(105.0, 0.05975 + shift, 0.06015 + shift),
+        ];
+        quotes[0].tick = Some(call_tick);
+        quotes[1].tick = Some(put_tick);
+        let expiry = ExpiryQuotes::new(0.25, quotes);
+        let chain = OptionChain::new(ContractSpec::inverse_spot(), 0.0001, vec![expiry]);
+        assert_unused_default(chain, 0.0005)
+    };
+    let (fine, coarse) = (0.0001, 0.0009);
+    // The wider pair first overlaps the ATM pair, then contradicts it.
+    fit(0.0, fine, fine);
+    let uniform = fit(0.001, fine, fine);
+    let put = fit(0.001, fine, coarse);
+    let call = fit(0.001, coarse, fine);
+    // A coarser ATM pair gives K=105 more weight. Only parity uses the
+    // sum of the two ticks, while repricing can depend on the individual leg.
+    assert!(put.surface.carry().forwards()[0] < uniform.surface.carry().forwards()[0]);
+    assert_eq!(
+        put.surface.carry().forwards(),
+        call.surface.carry().forwards()
+    );
 }
 
 #[test]
@@ -2909,36 +3039,31 @@ fn volatility_queries_distinguish_invalid_strikes_from_unavailable_iv() -> Resul
     Ok(())
 }
 
-fn assert_same_fit_when_relabelled(chain: &OptionChain, relabelled: &OptionChain) {
+fn assert_same_fit(chain: &OptionChain, changed: &OptionChain) -> (Fit, Fit) {
     let base = unfold(chain).expect("original fit");
-    let other = unfold(relabelled).expect("relabelled fit");
-    println!(
-        "{} inside bid/ask: {:.6}% -> {:.6}%",
-        chain.label.as_deref().unwrap_or("chain"),
-        base.diagnostics.quote_fit.inside_spread_pct,
-        other.diagnostics.quote_fit.inside_spread_pct
-    );
+    let other = unfold(changed).expect("modified fit");
+    let (a, b) = (base.surface.carry(), other.surface.carry());
+    assert_eq!(a.forwards(), b.forwards());
+    assert_eq!(a.discount_factors(), b.discount_factors());
+    assert_eq!(a.spot(), b.spot());
+    assert_eq!(a.sources(), b.sources());
     assert_eq!(
-        base.surface.carry().forwards(),
-        other.surface.carry().forwards()
+        a.dividends().map(|d| d.events()),
+        b.dividends().map(|d| d.events())
     );
-    assert_eq!(
-        base.surface.carry().discount_factors(),
-        other.surface.carry().discount_factors()
-    );
-    assert_eq!(
-        base.diagnostics.quote_fit.inside_spread_pct,
-        other.diagnostics.quote_fit.inside_spread_pct
-    );
+    assert_eq!(base.diagnostics.quote_fit, other.diagnostics.quote_fit);
     let pairs = base.surface.expiries().zip(other.surface.expiries());
     assert_eq!(pairs.len(), chain.expiries.len());
-    for (expiry, (a, b)) in chain.expiries.iter().zip(pairs) {
+    let mut expiries: Vec<_> = chain.expiries.iter().collect();
+    expiries.sort_by(|a, b| a.maturity.total_cmp(&b.maturity));
+    for (expiry, (a, b)) in expiries.into_iter().zip(pairs) {
         let contracts: Vec<_> = expiry.quotes.iter().map(|r| (r.kind, r.strike)).collect();
         assert_eq!(
             a.prices(&contracts).expect("original prices"),
-            b.prices(&contracts).expect("relabelled prices")
+            b.prices(&contracts).expect("modified prices")
         );
     }
+    (base, other)
 }
 
 #[test]
@@ -2962,7 +3087,7 @@ fn test_duplicate_labels_across_expiries_preserve_american_premiums() {
             .count(),
         2
     );
-    assert_same_fit_when_relabelled(&chain, &changed);
+    assert_same_fit(&chain, &changed);
 }
 
 #[test]
@@ -2972,7 +3097,7 @@ fn test_missing_labels_keep_outliers_local_to_the_quote() {
     for row in changed.expiries.iter_mut().flat_map(|e| &mut e.quotes) {
         row.label = None;
     }
-    assert_same_fit_when_relabelled(&chain, &changed);
+    assert_same_fit(&chain, &changed);
 }
 
 #[test]

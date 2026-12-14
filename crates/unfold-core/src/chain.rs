@@ -627,7 +627,6 @@ impl OptionChain {
             rows,
             pairs,
             spec: self.spec,
-            tick: self.tick,
             spot_ref: self.spot_ref,
         })
     }
@@ -682,7 +681,6 @@ pub(crate) struct PreparedChain<'a> {
     /// Two-sided call/put pairs in strike order within each expiry.
     pub pairs: Vec<Vec<StrikePair>>,
     pub spec: ContractSpec,
-    pub tick: f64,
     pub spot_ref: Option<f64>,
 }
 
@@ -704,6 +702,11 @@ impl PreparedChain<'_> {
             *start = end;
             Some(rows)
         })
+    }
+
+    /// Widening both legs by one tick widens their difference by this amount.
+    pub(crate) fn pair_tick(&self, pair: StrikePair) -> f64 {
+        self.rows[pair.call].tick + self.rows[pair.put].tick
     }
 
     /// Only rows with a two-sided quote can appear in a StrikePair.

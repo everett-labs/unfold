@@ -166,9 +166,10 @@ pub struct AmericanCalendarWorst {
 /// calendar checks. The mass and first moment each have a fixed absolute tolerance of `1e-4`.
 ///
 /// For American spot options, `american_tol` sets a minimum tolerance in premium
-/// units. The chain supplies the tick size and listed strikes. Maturities must use
-/// the surface's valuation time and match within `1e-12` years. Without shared
-/// strikes at adjacent fitted maturities, the fixed-strike check has no verdict.
+/// units. The tick floor uses the smallest quote tick across the input chain.
+/// Quotes without a tick inherit the chain default. Maturities must use the
+/// surface's valuation time and match within `1e-12` years. Without shared
+/// listed strikes at adjacent maturities, the fixed-strike check has no verdict.
 ///
 /// # Errors
 ///
@@ -412,7 +413,16 @@ fn audit_american_calendar(
     mut cache: Option<&mut TerminalPrices<'_>>,
 ) -> Result<AmericanCalendarAudit> {
     let spot = surface.carry().s0;
-    let tick_tol = chain.map_or(0.0, |input| (0.75 * input.tick).min(1e-4 * spot));
+    let tick_tol = chain.map_or(0.0, |input| {
+        let tick = input
+            .expiries
+            .iter()
+            .flat_map(|e| &e.quotes)
+            .map(|q| q.tick.unwrap_or(input.tick))
+            .reduce(f64::min)
+            .expect("validated chain has at least one quote");
+        (0.75 * tick).min(1e-4 * spot)
+    });
     let mut report = AmericanCalendarAudit {
         passed: None,
         tolerance: american_tol.max(2e-5 * spot).max(tick_tol),
