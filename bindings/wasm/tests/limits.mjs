@@ -12,6 +12,7 @@ export function wasmAmountTolerance(expected) {
   return 1e-7 * Math.max(1, Math.abs(expected));
 }
 
+export const WASM_IV_TOLERANCE = 1e-4;
 export const WASM_FACTOR_TOLERANCE = 1e-8;
 const carryAmounts = new Set(["spot", "forwards", "prepaid_forwards", "present_value", "estimated_cash"]);
 
@@ -32,28 +33,8 @@ export function checkNative(actual, expected, label) {
   }
 }
 
-// The five-minute chain can reach the relaxed convergence threshold on
-// native x86_64 while Wasm reaches the requested one. Keep the raw statuses.
-// The reverse transition, audit failures and other fixtures remain errors.
-function fiveMinuteSolve(actual, expected) {
-  return expected.file === "ext_5min_0dte.json" &&
-    expected.status === "AlmostSolved" && actual.status === "Solved" &&
-    expected.passed === true && actual.passed === true &&
-    expected.expiries[0]?.label === "2026-12-10-5M";
-}
-
-export function checkSummary(actual, expected, name, { wasm = false } = {}) {
-  for (const key of ["passed", "spec", "quote_selection", "quotes", "evaluated"]) {
+export function checkSummary(actual, expected, name) {
+  for (const key of ["status", "passed", "spec", "quote_selection", "quotes", "evaluated"]) {
     assert.deepEqual(actual[key], expected[key], `${name}.${key}`);
   }
-  if (!wasm || !fiveMinuteSolve(actual, expected)) {
-    assert.equal(actual.status, expected.status, `${name}.status`);
-  }
-}
-
-// Give each of the two solver termination levels one ordinary error budget
-// only for the sensitive first expiry. Price and variance bounds stay fixed.
-export function wasmLimits(actual, expected, index) {
-  const factor = index === 0 && fiveMinuteSolve(actual, expected) ? 2 : 1;
-  return { iv: factor * 1e-4, density: factor * 1e-5, probAbove: factor * 1e-6 };
 }

@@ -245,7 +245,7 @@ impl<'a> Probe<'a> {
             .iter()
             .enumerate()
             .map(|(j, pilot)| {
-                let basis = Basis::around(&mut qp, pilot, carry.premium_scale(j) / self.ticks[j]);
+                let basis = Basis::around(&mut qp, pilot, self.ticks[j] / carry.premium_scale(j));
                 let (weights, roughness) = weights(
                     &obs[j],
                     &probe[j],

@@ -125,21 +125,17 @@ impl Qp {
         self.linear.push(0.);
         Row::var(self.linear.len() - 1)
     }
-    // Translate only. No penalty or bound is placed on the displacement.
-    pub fn var_at(&mut self, center: f64) -> Row {
-        self.var() + Row::constant(center)
-    }
     pub fn le(&mut self, l: Row, r: Row) {
         self.inequalities.push((l - r).canonical());
     }
     // A fine-tick quote can dwarf both wing prices and curvature on
     // wide intervals. Give each shape row at least the sensitivity of
     // one price in ticks, preserving stronger narrow-interval rows.
-    pub fn nonnegative(&mut self, row: Row, ticks_per_unit: f64) {
+    pub fn nonnegative(&mut self, row: Row, min_norm: f64) {
         let row = row.canonical();
         let norm = row.terms.iter().map(|(_, v)| v.abs()).fold(0., f64::max);
-        let scale = if norm > 0. && norm < ticks_per_unit {
-            ticks_per_unit / norm
+        let scale = if norm > 0. && norm < min_norm {
+            min_norm / norm
         } else {
             1.
         };

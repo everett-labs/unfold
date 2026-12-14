@@ -74,19 +74,19 @@ pub struct Basis {
 
 impl Basis {
     pub fn new(qp: &mut Qp, knots: Vec<f64>, power: f64, rate: f64) -> Self {
-        Self::build(qp, knots, power, rate, None, 0.)
+        Self::build(qp, knots, power, rate, None)
     }
 
-    // Solve for deviations about the stiff pilot, so the QP's relative
-    // stopping criterion cannot be dominated by a large constant premium.
-    pub(crate) fn around(qp: &mut Qp, pilot: &Curve, ticks_per_unit: f64) -> Self {
+    // Express deviations from the pilot in ticks. This removes the large
+    // constant premium and keeps quote sensitivities near one even when
+    // a tick is a tiny fraction of the forward.
+    pub(crate) fn around(qp: &mut Qp, pilot: &Curve, tick: f64) -> Self {
         Self::build(
             qp,
             pilot.breaks().to_vec(),
             pilot.axis.power,
             pilot.axis.rate,
-            Some(pilot),
-            ticks_per_unit,
+            Some((pilot, tick)),
         )
     }
 
@@ -95,8 +95,7 @@ impl Basis {
         knots: Vec<f64>,
         power: f64,
         rate: f64,
-        pilot: Option<&Curve>,
-        ticks_per_unit: f64,
+        reference: Option<(&Curve, f64)>,
     ) -> Self {
         let n = knots.len();
         assert!(n >= 5 && knots[0] > 0. && knots.windows(2).all(|p| p[0] < p[1]));
@@ -104,10 +103,18 @@ impl Basis {
         let (l, r) = (knots[0], knots[n - 1]);
         let axis = Axis::new(&knots, power, rate);
 
+        // The probe stays in normalized prices with unscaled shape rows.
+        // In tick coordinates a unit row already moves by one tick.
+        let (pilot, unit, min_norm) = match reference {
+            None => (None, 1., 0.),
+            Some((curve, tick)) => (Some(curve), tick, 1.),
+        };
+        let mut control = |center| qp.var() * unit + Row::constant(center);
+
         // At a clamped end the first three controls encode value, slope
         // and density. Solve for them analytically in terms of the tail
         // premium. Allocate from left to right to preserve the band.
-        let put = qp.var_at(pilot.map_or(0., |p| p.put));
+        let put = control(pilot.map_or(0., |p| p.put));
         let hl = knots[1] - l;
         let dl = put.clone() * (power / l) - Row::constant(1.);
         let fl = put.clone() * (power * (power - 1.) / (l * l));
@@ -118,9 +125,9 @@ impl Basis {
         // Greville abscissae reproduce the affine intrinsic wing exactly.
         calls.extend((3..n - 1).map(|i| {
             let x = axis.t[i + 1..=i + 3].iter().sum::<f64>() / 3.;
-            qp.var_at(pilot.map_or((1. - x).max(0.), |p| p.controls[i]))
+            control(pilot.map_or((1. - x).max(0.), |p| p.controls[i]))
         }));
-        let call = qp.var_at(pilot.map_or(0., |p| p.right));
+        let call = control(pilot.map_or(0., |p| p.right));
         let hr = r - knots[n - 2];
         let dr = call.clone() * -rate;
         let fr = call.clone() * (rate * rate);
@@ -140,11 +147,11 @@ impl Basis {
         densities.push(fr);
         // Endpoint densities are positive multiples of the wing prices.
         // The upper bound on the put also enforces the left call slope.
-        qp.nonnegative(put.clone(), ticks_per_unit);
+        qp.nonnegative(put.clone(), min_norm);
         qp.le(put.clone(), Row::constant(l / power));
-        qp.nonnegative(calls.last().unwrap().clone(), ticks_per_unit);
+        qp.nonnegative(calls.last().unwrap().clone(), min_norm);
         for f in &densities[1..n - 1] {
-            qp.nonnegative(f.clone(), ticks_per_unit);
+            qp.nonnegative(f.clone(), min_norm);
         }
         Self {
             axis,
