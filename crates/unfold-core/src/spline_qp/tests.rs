@@ -441,19 +441,19 @@ fn terminal_prices_match_standalone_audit_and_scoring() -> crate::Result<()> {
 #[test]
 fn changing_steps_after_pricing_discards_the_previous_tree() -> crate::Result<()> {
     let chain = load_fixture("syn_american_discrete_div");
-    let fit = unfold(&chain)?;
+    let cfg = FitConfig::default();
+    let fit = unfold_with(&chain, &cfg)?;
     let expiry = fit
         .surface
         .expiry_by_label("2027-01-29")
         .expect("listed expiry");
-    let pricer = expiry.pricer().with_min_tree_steps(19)?;
+    let fresh = expiry.price(Call, 95.0)?;
+    let pricer = expiry.pricer().with_min_tree_steps(2)?;
     let first = pricer.price(Call, 95.0)?;
-    let changed = pricer.with_min_tree_steps(121)?.price(Call, 95.0)?;
-    let fresh = expiry
-        .pricer()
-        .with_min_tree_steps(121)?
+    assert_ne!(first, fresh);
+    let changed = pricer
+        .with_min_tree_steps(cfg.american.min_tree_steps)?
         .price(Call, 95.0)?;
-    assert!((changed - first).abs() > 1e-6);
     assert_eq!(changed, fresh);
     Ok(())
 }

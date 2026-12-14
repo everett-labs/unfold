@@ -25,6 +25,7 @@ release = false
 libm = { workspace = true }
 
 [dev-dependencies]
+approx = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
 unfold-core = { path = "../crates/unfold-core" }
