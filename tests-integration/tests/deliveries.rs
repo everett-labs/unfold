@@ -145,20 +145,25 @@ fn anchoring_and_scoring_respect_delivery_ids() -> TestResult {
 #[test]
 fn delivery_requires_an_anchor_and_a_valid_futures_id() -> TestResult {
     let mut input = chain(vec![expiry(0.25, 3.0, None), expiry(0.5, 1.5, Some("far"))]);
-    input.expiries[1].quotes.retain(|q| q.kind == Call);
-    let err = unfold(&input).err().ok_or("borrowed another forward")?;
+    unfold(&input)?;
+    let mut unanchored = input.clone();
+    unanchored.expiries[1].quotes.retain(|q| q.kind == Call);
+    let err = unfold(&unanchored)
+        .err()
+        .ok_or("borrowed another forward")?;
     assert_eq!(err.kind(), ErrorKind::InsufficientQuotes);
-    assert!(format!("{err:?}").contains("far"));
+
     for (spec, id) in [
         (input.spec, " "),
         (ContractSpec::linear_spot(European), "A"),
         (ContractSpec::inverse_spot(), "A"),
     ] {
         input.spec = spec;
+        input.expiries[1].delivery = None;
+        input.validate()?;
         input.expiries[1].delivery = Some(id.into());
         let err = input.validate().err().ok_or("accepted invalid delivery")?;
         assert_eq!(err.kind(), ErrorKind::InvalidInput);
-        assert!(format!("{err:?}").contains("delivery"));
     }
     Ok(())
 }

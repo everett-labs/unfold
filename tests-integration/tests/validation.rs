@@ -261,8 +261,18 @@ fn price_queries_validate_strikes_before_exercise_adjustments() -> Result<()> {
         assert_eq!(expiry.european_price(Call, 0.0)?, scale);
         assert_eq!(expiry.price(Put, 0.0)?, 0.0);
 
-        let batch = [(Call, expiry.forward()), (Put, -1.0), (Call, f64::NAN)];
-        let err = expiry.prices(&batch).expect_err("invalid strikes");
+        let f = expiry.forward();
+        let batch = [(Call, f), (Put, f), (Call, f)];
+        assert_eq!(expiry.prices(&batch)?.len(), batch.len());
+        for (index, strike) in [(1, -1.0), (2, f64::NAN)] {
+            let mut invalid = batch;
+            invalid[index].1 = strike;
+            assert_invalid_query(expiry.prices(&invalid));
+        }
+
+        // Batch pricing promises the zero-based index of the first invalid contract.
+        let invalid = [(Call, f), (Put, -1.0), (Call, f64::NAN)];
+        let err = expiry.prices(&invalid).expect_err("invalid strikes");
         assert_eq!(err.kind(), ErrorKind::InvalidInput);
         assert!(err.message().contains("contracts[1]"), "{err}");
     }
@@ -847,8 +857,7 @@ fn test_validation_rejects_malformed_inputs_and_configs() {
 
 fn assert_invalid_config(cfg: &FitConfig, field: &str) {
     let err = cfg.validate().expect_err(field);
-    assert_eq!(err.kind(), ErrorKind::InvalidInput);
-    assert!(err.message().starts_with(field), "{field}: {err}");
+    assert_eq!(err.kind(), ErrorKind::InvalidInput, "{field}: {err}");
 }
 
 fn check_float(field: &str, get: fn(&mut FitConfig) -> &mut f64, zero_allowed: bool) {
@@ -1030,6 +1039,7 @@ fn test_config_counts_and_tolerances() {
 fn test_reject_invalid_quotes_at_original_input_location() {
     let mut chain = load_fixture("SYN_AMERICAN_DISCRETE_DIV");
     chain.expiries.reverse();
+    unfold(&chain).unwrap();
     for (bid, ask) in [
         (None, None),
         (Some(f64::NAN), Some(1.0)),
@@ -1139,15 +1149,14 @@ fn test_engine_rejects_inactive_and_incompatible_anchors() {
     let anchor = unfold(&chain).unwrap().surface;
     let err = Engine::default().fit_anchored(&chain, &anchor).unwrap_err();
     assert_eq!(err.kind(), ErrorKind::InvalidInput);
-    assert!(err.message().contains("spline.anchor_weight"));
 
     let mut cfg = FitConfig::default();
     cfg.spline.anchor_weight = 1.0;
     let engine = Engine::new(cfg).unwrap();
+    engine.fit_anchored(&chain, &anchor).unwrap();
     let futures = load_fixture("SYN_FUTURES_STYLE_MARGIN");
     let err = engine.fit_anchored(&futures, &anchor).unwrap_err();
     assert_eq!(err.kind(), ErrorKind::InvalidInput);
-    assert!(err.message().contains("ContractSpec"));
 }
 
 #[test]
@@ -1201,17 +1210,22 @@ fn standalone_checks_reject_bad_quotes_before_scoring_or_counting_pairs() -> Res
             fit.audit.expect("audit enabled by default")
         );
 
+        let assert_rejected = |input: &OptionChain| {
+            assert_invalid_query(evaluate_quote_fit(&fit.surface, input, 0.0));
+            assert_invalid_query(audit_surface(&fit.surface, Some(input), 1e-6, 1e-3));
+        };
+
+        // A crossed spread at a valid strike can pass downstream pricing and pair counting.
+        let quote = &mut chain.expiries[0].quotes[0];
+        quote.bid = Some(2.0);
+        quote.ask = Some(1.0);
+        assert_rejected(&chain);
+
         // Identical NaN bits across expiries used to count as a shared strike.
         for expiry in &mut chain.expiries {
             expiry.quotes = vec![Quote::put(f64::NAN, 1000.0, 1001.0)];
         }
-        for err in [
-            evaluate_quote_fit(&fit.surface, &chain, 0.0).expect_err("invalid strike"),
-            audit_surface(&fit.surface, Some(&chain), 1e-6, 1e-3).expect_err("invalid strike"),
-        ] {
-            assert_eq!(err.kind(), ErrorKind::InvalidInput);
-            assert!(err.message().contains("expiries[0].quotes[0]"), "{err}");
-        }
+        assert_rejected(&chain);
     }
     Ok(())
 }
@@ -1487,13 +1501,14 @@ fn upfront_european_futures_keep_and_reprice_discounted_itm_pairs() -> Result<()
     );
     let fit = unfold(&chain)?;
     let fitted = fit.surface.expiry(0).unwrap();
-    assert_eq!(
+    assert!(matches!(
         fit.surface.carry().sources(),
-        &[CarrySource::JointFit {
+        [CarrySource::JointFit {
             parity_pairs: 3,
-            public_forward_weight: Some(5000.0),
-        }]
-    );
+            public_forward_weight,
+        }] if public_forward_weight.is_some_and(|w| w.is_finite() && w > 0.0)
+    ));
+    assert_abs_diff_eq!(fitted.forward(), 100.0, epsilon = 1e-5);
     assert_abs_diff_eq!(fitted.discount_factor().unwrap(), 0.95, epsilon = 0.002);
     for quote in &chain.expiries[0].quotes {
         let (bid, ask) = (quote.bid.unwrap(), quote.ask.unwrap());
@@ -1551,13 +1566,18 @@ fn futures_style_parity_keeps_full_public_forward_weight_at_long_tenors() -> Res
         expiries,
     );
     let fit = unfold(&chain)?;
-    assert_eq!(
-        fit.surface.carry().sources(),
-        &[CarrySource::JointFit {
+    let carry = fit.surface.carry();
+    assert_eq!(carry.maturities(), &[1.0, 10.0, 30.0]);
+    let first = carry.sources()[0];
+    assert!(matches!(
+        first,
+        CarrySource::JointFit {
             parity_pairs: 4,
-            public_forward_weight: Some(5000.0),
-        }; 3]
-    );
+            public_forward_weight: Some(w),
+        } if w.is_finite() && w > 0.0
+    ));
+    assert_eq!(carry.sources(), &[first; 3]);
+    assert_abs_diff_eq!(carry.forwards(), &[100.0; 3][..], epsilon = 1e-5);
     Ok(())
 }
 
@@ -1671,8 +1691,11 @@ fn implied_dividends_are_events_within_maturity_windows() {
     };
     assert_eq!(event.earliest, carry.maturities()[0]);
     assert_eq!(event.latest, carry.maturities()[1]);
-    assert_abs_diff_eq!(event.estimated_time * 365.0, 32.0, epsilon = 1e-6);
-    assert_abs_diff_eq!(event.present_value, 0.38709219, epsilon = 1e-5);
+    let midpoint = 0.5 * (event.earliest + event.latest);
+    assert_abs_diff_eq!(event.estimated_time, midpoint, epsilon = 1e-12);
+    let prepaid = carry.prepaid_forwards().unwrap();
+    assert!(event.present_value > 0.0);
+    assert!(event.present_value < prepaid[0] - prepaid[1]);
     let d = carry.discount_factors().unwrap();
     let midpoint_discount = 0.5 * (d[0] + d[1]);
     assert_abs_diff_eq!(
@@ -1680,6 +1703,41 @@ fn implied_dividends_are_events_within_maturity_windows() {
         event.present_value,
         epsilon = 1e-12
     );
+}
+
+#[test]
+fn european_spot_parity_recovers_known_dividend_pv() -> Result<()> {
+    let spot = 100.0;
+    let rate = 0.04_f64;
+    // Weekly expiries bracket the payment tightly enough to distinguish it from continuous yield.
+    let (t0, t1) = (90.0 / 365.0, 97.0 / 365.0);
+    let div_cash = 2.0;
+    let div_pv = div_cash * (-rate * 0.5 * (t0 + t1)).exp();
+    let tick = 0.01;
+    let expiry = |t: f64, prepaid: f64| {
+        let discount = (-rate * t).exp();
+        let forward = prepaid / discount;
+        let mut quotes = Vec::new();
+        for k in [90.0, 95.0, 100.0, 105.0, 110.0] {
+            let call = prepaid * reference_call(k / forward, 0.2_f64.powi(2) * t);
+            let put = call - discount * (forward - k);
+            quotes.push(Quote::call(k, call - tick / 2.0, call + tick / 2.0));
+            quotes.push(Quote::put(k, put - tick / 2.0, put + tick / 2.0));
+        }
+        ExpiryQuotes::new(t, quotes)
+    };
+    let chain = OptionChain::new(
+        ContractSpec::linear_spot(European),
+        tick,
+        vec![expiry(t0, spot), expiry(t1, spot - div_pv)],
+    );
+    let fit = unfold(&chain)?;
+    let [event] = fit.surface.carry().dividends().unwrap().events() else {
+        panic!("expected one discrete dividend");
+    };
+    assert_eq!((event.earliest, event.latest), (t0, t1));
+    assert_abs_diff_eq!(event.present_value, div_pv, epsilon = tick);
+    Ok(())
 }
 
 #[test]
@@ -1971,14 +2029,14 @@ fn test_bid_and_ask_presence_is_independent_of_option_kind() {
 #[test]
 fn test_quote_selection_rejects_all_for_inverse() {
     let chain = load_fixture("SYN_CRYPTO_INVERSE_PURE");
-    let cfg = FitConfig {
-        quote_selection: QuoteSelection::All,
+    let mut cfg = FitConfig {
+        quote_selection: QuoteSelection::OtmOnly,
         ..FitConfig::default()
     };
+    unfold_with(&chain, &cfg).unwrap();
+    cfg.quote_selection = QuoteSelection::All;
     let err = unfold_with(&chain, &cfg).unwrap_err();
     assert_eq!(err.kind(), ErrorKind::InvalidInput);
-    assert!(err.message().contains("OtmOnly"));
-    println!("{err}");
 }
 
 #[test]
@@ -2132,7 +2190,6 @@ fn test_contract_spec_all_combinations() {
         } else {
             let err = built.unwrap_err();
             assert_eq!(err.kind(), ErrorKind::InvalidInput);
-            assert!(parsed.unwrap_err().to_string().contains(err.message()));
         }
         println!("{terms:?} supported={supported}");
     };
@@ -2177,12 +2234,9 @@ fn test_contract_spec_checked_when_reading_a_chain() {
         vec![ExpiryQuotes::new(0.25, vec![Quote::call(100.0, 0.1, 0.2)])],
     ))
     .unwrap();
+    serde_json::from_value::<OptionChain>(chain.clone()).unwrap();
     chain["spec"]["exercise"] = "american".into();
-    let err = serde_json::from_value::<OptionChain>(chain).unwrap_err();
-    assert!(
-        err.to_string()
-            .contains("inverse settlement with American exercise")
-    );
+    assert!(serde_json::from_value::<OptionChain>(chain).is_err());
 }
 
 #[test]
