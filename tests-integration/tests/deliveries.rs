@@ -97,6 +97,56 @@ fn interleaved_expiries_share_only_their_delivery_forward_and_calendar() -> Test
 }
 
 #[test]
+fn interleaved_deliveries_survive_expiry_and_quote_permutations() -> TestResult {
+    let mut input = chain(vec![
+        expiry(0.25, 2.0, Some("A")),
+        expiry(0.375, 1.5, Some("B")),
+        expiry(0.50, 3.0, Some("A")),
+        expiry(0.625, 2.5, Some("B")),
+    ]);
+    // Shift B's strikes and forward together. Each delivery must supply
+    // the missing forward at the opposite end of its calendar.
+    for j in [1, 3] {
+        for quote in &mut input.expiries[j].quotes {
+            quote.strike += 10.0;
+        }
+    }
+    for j in [0, 3] {
+        input.expiries[j].quotes.retain(|q| q.kind == Call);
+    }
+    let original = unfold(&input)?.surface;
+    input.expiries.reverse();
+    for e in &mut input.expiries {
+        e.quotes.reverse();
+    }
+    let fit = unfold(&input)?;
+    let check = fit.audit.and_then(|a| a.calendar).ok_or("no calendar")?;
+    assert_eq!((check.checked_pairs, check.skipped_pairs), (2, 3));
+    assert_eq!(check.passed, Some(true));
+    let expected = [
+        (0.25, Some("A"), 100.0),
+        (0.375, Some("B"), 110.0),
+        (0.50, Some("A"), 100.0),
+        (0.625, Some("B"), 110.0),
+    ];
+    for (j, (maturity, delivery, forward)) in expected.into_iter().enumerate() {
+        let before = original.expiry(j).ok_or("missing original expiry")?;
+        let after = fit.surface.expiry(j).ok_or("missing reordered expiry")?;
+        for e in [before, after] {
+            assert_eq!((e.maturity(), e.delivery()), (maturity, delivery));
+            assert_abs_diff_eq!(e.forward(), forward, epsilon = input.tick);
+        }
+        let strikes = [-3.0, 0.0, 3.0].map(|offset| (Call, forward + offset));
+        assert_abs_diff_eq!(
+            before.prices(&strikes)?,
+            after.prices(&strikes)?,
+            epsilon = 1e-7
+        );
+    }
+    Ok(())
+}
+
+#[test]
 fn unrelated_price_levels_do_not_reweight_published_forwards() -> TestResult {
     let forward = |other| -> TestResult<f64> {
         let mut a = pair(0.25, 100.0, 2.985, 3.015);
@@ -225,6 +275,39 @@ fn a_broken_wing_does_not_change_another_delivery_atm() -> TestResult {
         "{clean} vs {broken}"
     );
     assert_abs_diff_eq!(clean, broken, epsilon = 1e-5);
+    Ok(())
+}
+
+#[test]
+fn unlabeled_futures_anchor_only_within_maturity_tolerance() -> TestResult {
+    let mut cfg = FitConfig::default();
+    cfg.spline.anchor_weight = 100.0;
+    let engine = Engine::new(cfg)?;
+    let old = chain(vec![expiry(0.25, 1.5, None)]);
+    let previous = engine.fit(&old)?.surface;
+    let compare = |offset| -> TestResult<_> {
+        let next = chain(vec![
+            pair(0.25 + offset, 100.0, 1.0, 5.0),
+            pair(0.50, 100.0, 1.0, 5.0),
+        ]);
+        let plain = engine.fit(&next)?.surface;
+        let anchored = engine.fit_anchored(&next, &previous)?.surface;
+        assert_abs_diff_eq!(
+            atm(&anchored, 1)?,
+            atm(&plain, 1)?,
+            epsilon = 0.25 * next.tick
+        );
+        Ok((atm(&anchored, 0)?, atm(&plain, 0)?))
+    };
+    for offset in [0.0, 5e-13] {
+        let (anchored, plain) = compare(offset)?;
+        assert!(
+            plain - anchored > old.tick,
+            "offset {offset}: {plain} vs {anchored}"
+        );
+    }
+    let (anchored, plain) = compare(5e-12)?;
+    assert_abs_diff_eq!(anchored, plain, epsilon = 1e-6);
     Ok(())
 }
 

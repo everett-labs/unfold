@@ -23,11 +23,13 @@ use exn::bail;
 use super::CarryConfig;
 use super::futures_discount_prior;
 use crate::chain::PreparedChain;
-use crate::chain::Spread;
 use crate::chain::StrikePair;
 use crate::error::Result;
 use crate::error::UnfoldError;
 use crate::interpolation::smoothstep;
+use crate::prices::ExercisePremium;
+use crate::prices::ExercisePremiums;
+use crate::prices::PriceDifference;
 use crate::statistics::median;
 use crate::statistics::percentile_sorted;
 
@@ -71,7 +73,7 @@ impl ParitySlice {
         for p in active_pairs(&self.pairs) {
             let (a, b) = implied_discounts(
                 anchor.price - p.strike,
-                Spread {
+                PriceDifference {
                     bid: p.lower,
                     ask: p.upper,
                 },
@@ -105,7 +107,7 @@ const FULL_WEIGHT: f64 = 5000.0;
 /// resolution of the pair, including for point quotes near the money.
 fn implied_discounts(
     distance: f64,
-    spread: Spread,
+    spread: PriceDifference,
     (lo, hi): (f64, f64),
     width_floor: f64,
     reliability: f64,
@@ -534,7 +536,7 @@ fn group_support(
 
 pub(super) fn collect(
     chain: &PreparedChain<'_>,
-    premiums: Option<&[f64]>,
+    premiums: ExercisePremiums<'_>,
     cfg: &CarryConfig,
 ) -> Result<ParityData> {
     let screens: Vec<_> = chain
@@ -595,7 +597,7 @@ pub(super) fn collect(
                 if slice.has_observation() || all_impossible {
                     bail!(UnfoldError::insufficient_quotes(format!(
                         "{}: no active pair supports a positive forward",
-                        chain.group_name(j)
+                        chain.calendar.group_of(j).display_name()
                     )));
                 }
                 anchors.push(spot);
@@ -682,12 +684,12 @@ impl<'a> DiscountScreen<'a> {
     fn new(
         chain: &'a PreparedChain<'_>,
         j: usize,
-        premiums: Option<&[f64]>,
+        premiums: ExercisePremiums<'_>,
         bounds: (f64, f64),
     ) -> Self {
         // Raw American puts may exercise immediately at face value. Until
         // premiums are removed, allow the full range for extrapolation.
-        let (max_discount, uncertainty) = if chain.spec.is_american() && premiums.is_none() {
+        let (max_discount, uncertainty) = if chain.spec.is_american() && !premiums.is_stripped() {
             (bounds.1.max(1.0), bounds.1 - bounds.0)
         } else {
             (bounds.1, 0.0)
@@ -699,8 +701,8 @@ impl<'a> DiscountScreen<'a> {
             let put = chain.european_spread(pair.put, premiums);
             // Compare prices before cancellation. Decimal quotes on the
             // zero boundary can still round a representable step apart.
-            let cap = max_discount.mul_add(pair.strike, call.ask);
-            cap - put.bid > f64::EPSILON * put.bid
+            let cap = max_discount.mul_add(pair.strike, call.ask.value());
+            cap - put.bid.value() > f64::EPSILON * put.bid.value()
         };
         let mut pairs = Cow::Borrowed(chain.pairs[j].as_slice());
         if !pairs.iter().all(feasible) {
@@ -732,7 +734,9 @@ fn screening_discount(
     if pairs.len() < 2 {
         return futures_discount_prior(chain.spec, chain.expiries[j].maturity).clamp(lo, hi);
     }
-    let gap = |p: &StrikePair| chain.spread(p.call).midpoint() - chain.spread(p.put).midpoint();
+    let gap = |p: &StrikePair| {
+        chain.raw_spread(p.call).midpoint().value() - chain.raw_spread(p.put).midpoint().value()
+    };
     let slopes = pairs
         .iter()
         .zip(&pairs[pairs.len().div_ceil(2)..])
@@ -749,10 +753,13 @@ fn initial_references(
         let raw = screen
             .pairs
             .iter()
-            .map(|p| (p.strike, chain.spread(p.call), chain.spread(p.put)));
-        let observed = raw
-            .clone()
-            .map(|(k, call, put)| (k, (call.midpoint() - put.midpoint()) / screen.discount));
+            .map(|p| (p.strike, chain.raw_spread(p.call), chain.raw_spread(p.put)));
+        let observed = raw.clone().map(|(k, call, put)| {
+            (
+                k,
+                (call.midpoint().value() - put.midpoint().value()) / screen.discount,
+            )
+        });
         // Do not let a fabricated zero gap choose the screen's centre.
         let estimate = if screen.pairs.len() > 3 {
             let price = sample_median(observed.clone().map(|(k, gap)| k + gap));
@@ -795,11 +802,15 @@ fn futures_references(
     mut estimates: Vec<Option<f64>>,
 ) -> Result<Vec<ForwardReference>> {
     // Fill gaps from the same delivery before considering the supplied spot.
-    for group in &chain.calendar.groups {
-        let mut observed: Vec<_> = group.iter().filter_map(|&j| estimates[j]).collect();
+    for group in chain.calendar.groups() {
+        let mut observed: Vec<_> = group
+            .expiries()
+            .iter()
+            .filter_map(|&j| estimates[j])
+            .collect();
         if !observed.is_empty() {
             let price = median(&mut observed);
-            for &j in group {
+            for &j in group.expiries() {
                 estimates[j].get_or_insert(price);
             }
         }
@@ -812,7 +823,7 @@ fn futures_references(
             (None, Some(spot)) => Ok(ForwardReference::SpotFallback(spot)),
             (None, None) => bail!(UnfoldError::insufficient_quotes(format!(
                 "{}: need a positive parity forward, public_forward or spot_ref",
-                chain.group_name(j)
+                chain.calendar.group_of(j).display_name()
             ))),
         })
         .collect()
@@ -831,7 +842,9 @@ fn futures_weight(
         if (pair.strike.max(1e-8) / rough.max(1e-8)).ln().abs() > 0.12 {
             continue;
         }
-        let interval = chain.spread(pair.call).minus(chain.spread(pair.put));
+        let interval = chain
+            .raw_spread(pair.call)
+            .minus(chain.raw_spread(pair.put));
         pairs.push((published - pair.strike, interval, chain.pair_tick(*pair)));
     }
     if pairs.len() < 2 {
@@ -867,7 +880,7 @@ fn futures_weight(
 fn select_pairs(
     chain: &PreparedChain<'_>,
     j: usize,
-    premiums: Option<&[f64]>,
+    premiums: ExercisePremiums<'_>,
     reference: ForwardReference,
     published: Option<ForwardAnchor>,
     screen: &DiscountScreen<'_>,
@@ -898,7 +911,7 @@ fn select_pairs(
             strike: pair.strike,
             lower: difference.bid,
             upper: difference.ask,
-            mid_difference: call.midpoint() - put.midpoint(),
+            mid_difference: call.midpoint().value() - put.midpoint().value(),
             reliability: 1.0,
         }
     };
@@ -914,7 +927,7 @@ fn select_pairs(
                 pair,
                 spot,
                 expiry.maturity,
-                premiums.map(|v| v[pair.put]),
+                premiums.is_stripped().then(|| premiums.at(pair.put)),
             )
         }) {
             continue;
@@ -947,8 +960,8 @@ fn usable_future(
     floor_factor: f64,
 ) -> bool {
     let usable = |row, intrinsic: f64| {
-        let spread = chain.spread(row);
-        spread.ask >= floor_factor * intrinsic.max(0.0) - 2.0 * chain.rows[row].tick
+        let spread = chain.raw_spread(row);
+        spread.ask.value() >= floor_factor * intrinsic.max(0.0) - 2.0 * chain.rows[row].tick
             && spread.width() <= 0.04 * forward
     };
     (pair.strike.max(1e-8) / forward).ln().abs() <= 0.08
@@ -961,24 +974,24 @@ fn usable_american_spot(
     pair: StrikePair,
     spot: f64,
     maturity: f64,
-    put_premium: Option<f64>,
+    put_premium: Option<ExercisePremium>,
 ) -> bool {
     let strike = pair.strike;
-    let call = chain.spread(pair.call);
-    let put = chain.spread(pair.put);
+    let call = chain.raw_spread(pair.call);
+    let put = chain.raw_spread(pair.put);
     let width = call.width().max(put.width());
     if !usable_american_range(strike, spot, width, put_premium.is_some()) {
         return false;
     }
     let (time_value, premium, tick) = if strike > spot * 1.02 {
         (
-            put.midpoint() - (strike - spot),
+            put.midpoint().value() - (strike - spot),
             put_premium.filter(|_| strike > spot * 1.05),
             chain.rows[pair.put].tick,
         )
     } else if strike < spot * 0.98 {
         (
-            call.midpoint() - (spot - strike),
+            call.midpoint().value() - (spot - strike),
             None,
             chain.rows[pair.call].tick,
         )
@@ -998,13 +1011,14 @@ pub(crate) fn usable_american_range(strike: f64, spot: f64, width: f64, adjusted
 // Exercise-dominated prices convey little information about European value.
 pub(crate) fn informative_time_value(
     time_value: f64,
-    premium: Option<f64>,
+    premium: Option<ExercisePremium>,
     spot: f64,
     tick: f64,
     maturity: f64,
 ) -> bool {
     let floor = (0.012 * spot * maturity.min(1.0)).max(2.0 * tick);
-    time_value >= floor && premium.is_none_or(|p| p <= 0.65 * time_value || p <= 5.0 * tick)
+    time_value >= floor
+        && premium.is_none_or(|p| p.value() <= 0.65 * time_value || p.value() <= 5.0 * tick)
 }
 
 #[cfg(test)]
@@ -1027,6 +1041,8 @@ mod tests {
     use crate::PremiumStyle::Upfront;
     use crate::Quote;
     use crate::carry::estimate_carry;
+    use crate::prices::ExercisePremium;
+    use crate::prices::ExercisePremiums;
 
     #[test]
     fn nonpositive_rough_forwards_do_not_hide_parity() -> crate::Result<()> {
@@ -1100,7 +1116,8 @@ mod tests {
             spot: 100.0,
             forward: 100.0,
         };
-        let premiums = Some([1.0, 0.25].as_slice());
+        let values = [1.0, 0.25].map(ExercisePremium::new);
+        let premiums = ExercisePremiums::Stripped(&values);
         let screen = DiscountScreen::new(&prepared, 0, premiums, (1.0, 1.0));
         let pairs = select_pairs(&prepared, 0, premiums, reference, None, &screen);
         assert_eq!(pairs.len(), 1);

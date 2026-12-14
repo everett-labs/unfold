@@ -22,9 +22,11 @@ mod regression;
 use exn::bail;
 
 use crate::black::implied_s_from_normalized_call;
+use crate::chain::DeliveryGroup;
 use crate::error::Result;
 use crate::error::UnfoldError;
 use crate::market::CalibrationQuotes;
+use crate::prices::EuropeanPrice;
 use crate::validation::non_negative;
 use crate::validation::positive;
 
@@ -162,7 +164,7 @@ pub(crate) fn fit_wing_prior(
         z_shift: vec![0.0; n],
         config: cfg.clone(),
     };
-    for group in &quotes.chain.calendar.groups {
+    for group in quotes.chain.calendar.groups() {
         prior.fit_group(group, &observations);
     }
     Ok(prior)
@@ -170,14 +172,18 @@ pub(crate) fn fit_wing_prior(
 
 impl WingPrior {
     /// Fit in delivery order, then scatter back to the chain's maturity order.
-    fn fit_group(&mut self, group: &[usize], observations: &[Vec<Observation>]) {
-        let times: Vec<_> = group.iter().map(|&j| self.times[j]).collect();
-        let slices: Vec<_> = group.iter().map(|&j| observations[j].as_slice()).collect();
+    fn fit_group(&mut self, group: &DeliveryGroup, observations: &[Vec<Observation>]) {
+        let expiries = group.expiries();
+        let times: Vec<_> = expiries.iter().map(|&j| self.times[j]).collect();
+        let slices: Vec<_> = expiries
+            .iter()
+            .map(|&j| observations[j].as_slice())
+            .collect();
         let variances = reference::variances(&times, &slices);
         let vertices = reference::vertices(&times, &slices, &variances);
         let coeffs = regression::fit(&times, &slices, &variances, &vertices, &self.config);
 
-        for (i, &j) in group.iter().enumerate() {
+        for (i, &j) in expiries.iter().enumerate() {
             self.reference_total_variances[j] = variances[i];
             self.z_shift[j] = vertices[i];
             self.coeffs[j] = coeffs[i];
@@ -202,13 +208,13 @@ fn observations_by_expiry(quotes: &CalibrationQuotes<'_>) -> Result<Vec<Vec<Obse
         .expiry_rows()
         .map(|rows| rows.filter_map(|i| observation(quotes, i)).collect())
         .collect();
-    for group in &quotes.chain.calendar.groups {
-        if group.iter().all(|&j| observations[j].is_empty()) {
+    for group in quotes.chain.calendar.groups() {
+        if group.expiries().iter().all(|&j| observations[j].is_empty()) {
             let message = "no valid quoted implied volatilities available to construct prior";
             if quotes.chain.spec.is_futures() {
                 bail!(UnfoldError::insufficient_quotes(format!(
                     "{}: {message}",
-                    quotes.chain.group_name(group[0])
+                    group.display_name()
                 )));
             }
             bail!(UnfoldError::insufficient_quotes(message));
@@ -219,15 +225,16 @@ fn observations_by_expiry(quotes: &CalibrationQuotes<'_>) -> Result<Vec<Vec<Obse
 
 fn observation(quotes: &CalibrationQuotes<'_>, i: usize) -> Option<Observation> {
     let row = &quotes.chain.rows[i];
-    let spread = row.spread()?;
+    let spread = row.raw_spread()?;
     let x = row.strike / quotes.carry.f[row.expiry];
     if quotes.outliers.rows.contains(&i) || row.kind.is_itm_beyond(x, 0.02) {
         return None;
     }
-    let prices = spread.without_premium(quotes.premium(i));
+    let prices = spread.strip_exercise(quotes.premiums.at(i));
     let scale = quotes.carry.premium_scale(row.expiry);
-    let implied_s =
-        |price| implied_s_from_normalized_call(x, row.kind.normalized_call(price, scale, x));
+    let implied_s = |price: EuropeanPrice| {
+        implied_s_from_normalized_call(x, price.to_normalized_call(row.kind, scale, x).value())
+    };
 
     let s_mid = implied_s(prices.midpoint());
     if !s_mid.is_finite() || s_mid <= 1e-6 {

@@ -24,6 +24,7 @@ use super::parity::active_pairs;
 use super::solver::Constraints;
 use super::solver::Program;
 use crate::chain::ContractSpec;
+use crate::chain::DeliveryGroup;
 use crate::chain::PreparedChain;
 use crate::error::Result;
 use crate::error::UnfoldError;
@@ -55,7 +56,7 @@ pub(super) fn fit(
         cfg,
     };
     let cols = problem.columns();
-    if !spec.is_futures() || chain.calendar.pairs.is_empty() {
+    if !spec.is_futures() || chain.calendar.pairs().is_empty() {
         let solution = problem.solve_step(None)?;
         return Ok(cols.estimates(&solution, data.price_scale));
     }
@@ -73,19 +74,19 @@ pub(super) fn fit(
 }
 
 struct SharedForwardState<'a> {
-    groups: &'a [Vec<usize>],
+    groups: &'a [DeliveryGroup],
     forwards: Vec<f64>,
     discounts: Vec<f64>,
 }
 
 impl<'a> SharedForwardState<'a> {
     fn new(data: &ParityData, times: &[f64], chain: &'a PreparedChain<'_>) -> Self {
-        let groups = &chain.calendar.groups;
+        let groups = chain.calendar.groups();
         Self {
             groups,
             forwards: groups
                 .iter()
-                .map(|group| data.slices[group[0]].reference.price() / data.price_scale)
+                .map(|group| data.slices[group.first_expiry()].reference.price() / data.price_scale)
                 .collect(),
             discounts: times
                 .iter()
@@ -97,8 +98,8 @@ impl<'a> SharedForwardState<'a> {
     /// Equate linearized increments (A - F₀ D) / D₀ within each delivery.
     fn constrain(&self, cols: Columns, rows: &mut Constraints) {
         for (group, &f) in self.groups.iter().zip(&self.forwards) {
-            let j = group[0];
-            for &k in &group[1..] {
+            let j = group.first_expiry();
+            for &k in group.tail_expiries() {
                 let ratio = self.discounts[j] / self.discounts[k];
                 rows.push_equality(
                     [
@@ -118,15 +119,15 @@ impl<'a> SharedForwardState<'a> {
         let forward = |j: usize| solution[cols.prepaid(j)] / solution[cols.discount(j)];
         let mut converged = true;
         for (group, f) in self.groups.iter().zip(&mut self.forwards) {
-            if group.len() == 1 {
+            if group.tail_expiries().is_empty() {
                 continue;
             }
-            let new_f = forward(group[0]);
+            let new_f = forward(group.first_expiry());
             // Near the price floor, relative tolerances alone can demand
             // more precision than the solver provides.
             converged &= (new_f - *f).abs() <= (1e-7 * new_f).max(1e-10);
             *f = new_f;
-            for &j in group {
+            for &j in group.expiries() {
                 let new_d = solution[cols.discount(j)];
                 converged &= (forward(j) - new_f).abs() <= (1e-9 * new_f).max(1e-12);
                 // Clarabel's 1e-10 gap tolerance with quadratic weight 5000
@@ -650,6 +651,7 @@ mod tests {
     use crate::Quote;
     use crate::carry::parity;
     use crate::carry::solver::conflicts;
+    use crate::prices::ExercisePremiums;
 
     #[test]
     fn spread_shortcut_matches_huber_through_dividend_reweighting() -> crate::Result<()> {
@@ -670,7 +672,7 @@ mod tests {
             });
             let input = OptionChain::new(spec, 0.01, expiries.into());
             let chain = input.prepare()?;
-            let data = parity::collect(&chain, None, &cfg)?;
+            let data = parity::collect(&chain, ExercisePremiums::Unstripped, &cfg)?;
             let conflicts = conflicts(&data)?;
             let problem = Problem {
                 pairs: scaled_pairs(&data, &conflicts, None),
@@ -716,7 +718,7 @@ mod tests {
         let input = OptionChain::new(spec, 0.01, vec![expiry(0.02, 1.0), expiry(0.04, 1.2)]);
         let chain = input.prepare()?;
         let cfg = CarryConfig::default();
-        let data = parity::collect(&chain, None, &cfg)?;
+        let data = parity::collect(&chain, ExercisePremiums::Unstripped, &cfg)?;
         let times = &[0.02, 0.04];
         let conflicts = crate::carry::solver::conflicts(&data)?;
         let fitted = fit(&data, times, &chain, &cfg, &conflicts, None)?;
@@ -731,7 +733,7 @@ mod tests {
         };
         let cols = problem.columns();
         let state = SharedForwardState {
-            groups: &chain.calendar.groups,
+            groups: chain.calendar.groups(),
             forwards: vec![fitted.prepaid[0] / fitted.discounts[0] / data.price_scale],
             discounts: fitted.discounts,
         };

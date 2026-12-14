@@ -45,8 +45,8 @@ use crate::engine::SolverStatus;
 use crate::error::Result;
 use crate::error::UnfoldError;
 use crate::expiry::Cumulative;
-use crate::interpolation::Pchip;
 use crate::market::CalibrationQuotes;
+use crate::prices::ExercisePremiums;
 use crate::prior::WingPrior;
 use crate::validation::non_negative;
 use crate::validation::positive;
@@ -226,8 +226,7 @@ pub struct Surface {
     right_tail_lambda: f64,
     /// Strictly increasing ATM variance knots for interpolation, with prior fallback.
     adjusted_atm_variances: Vec<f64>,
-    /// Built on the first interior anchor query for each calendar group.
-    anchor_clocks: Vec<OnceLock<Pchip>>,
+    deliveries: Vec<surface::SurfaceDelivery>,
     tail_delta_l: Vec<f64>,
     tail_delta_r: Vec<f64>,
     /// Cumulative variances used by the American tree, including zero at time zero.
@@ -409,7 +408,6 @@ pub(crate) fn solve_spline_qp(
 ) -> Result<(SplineSolution, SolverStatus)> {
     let chain = market.chain;
     let carry = market.carry;
-    let premiums = market.premiums;
     let spec = chain.spec;
     let n = carry.maturities().len();
     let penalties = quotes::effective_penalties(cfg, market, quote_selection);
@@ -421,7 +419,7 @@ pub(crate) fn solve_spline_qp(
         x: &x_grid,
         h: &h,
         n_expiries: n,
-        calendar_pairs: &carry.calendar.pairs,
+        calendar_pairs: carry.calendar.pairs(),
     };
 
     let sampled = SampledPrior::new(grid, carry.maturities(), prior, cfg.vega_floor_ratio);
@@ -434,8 +432,10 @@ pub(crate) fn solve_spline_qp(
         grid, &sampled, &quotes, n_slacks, &penalties, &targets, tails,
     );
     let mut constraints = Constraints::new(grid, tails, n_slacks);
-    if let Some(premiums) = premiums.filter(|_| spec.is_american() && !spec.is_futures() && n > 1) {
-        constraints.american_calendars(grid, chain, carry, premiums);
+    if let ExercisePremiums::Stripped(premiums) = market.premiums {
+        if spec.is_american() && !spec.is_futures() && n > 1 {
+            constraints.american_calendars(grid, chain, carry, premiums);
+        }
     }
     constraints.quote_spreads(grid, &quotes);
 

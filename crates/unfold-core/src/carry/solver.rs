@@ -160,6 +160,7 @@ mod tests {
     use crate::carry::CarryConfig;
     use crate::carry::estimate_carry;
     use crate::carry::parity;
+    use crate::prices::ExercisePremiums::Unstripped;
 
     #[test]
     fn a_shifted_block_needs_a_majority_to_identify_it() -> crate::Result<()> {
@@ -181,7 +182,7 @@ mod tests {
                 let input = OptionChain::new(spec, 0.01, vec![expiry]);
                 let chain = input.prepare()?;
                 let cfg = CarryConfig::default();
-                let data = parity::collect(&chain, None, &cfg)?;
+                let data = parity::collect(&chain, Unstripped, &cfg)?;
                 assert_abs_diff_eq!(conflicts(&data)?[0], conflict, epsilon = 1e-6);
                 let carry = estimate_carry(&chain, None, &cfg)?;
                 let forward = carry.forwards()[0];
@@ -222,7 +223,7 @@ mod tests {
             let mut expiry = ExpiryQuotes::new(1.0, quotes);
             expiry.public_forward = Some(100.0);
             let input = OptionChain::new(spec, 0.01, vec![expiry]);
-            let data = parity::collect(&input.prepare()?, None, &CarryConfig::default())?;
+            let data = parity::collect(&input.prepare()?, Unstripped, &CarryConfig::default())?;
             let actual = conflicts(&data)?[0];
             // With no pairs only the overlap shortcut is meaningful.
             if shift.is_none() {
@@ -264,7 +265,7 @@ mod tests {
         // entire gap: 0.25 + 0.25 at K=100 and 0.25 + 1.25 at K=110.
         for (put_tick, expected) in [(None, 2.0), (Some(1.25), 1.0)] {
             input.expiries[0].quotes[3].tick = put_tick;
-            let data = parity::collect(&input.prepare()?, None, &CarryConfig::default())?;
+            let data = parity::collect(&input.prepare()?, Unstripped, &CarryConfig::default())?;
             assert_abs_diff_eq!(conflicts(&data)?[0], expected, epsilon = 1e-6);
         }
 
@@ -285,7 +286,7 @@ mod tests {
         for count in [4, 6] {
             let expiry = ExpiryQuotes::new(1.0, quotes[..count].to_vec());
             let input = OptionChain::new(spec, 1e-13, vec![expiry]);
-            let data = parity::collect(&input.prepare()?, None, &CarryConfig::default())?;
+            let data = parity::collect(&input.prepare()?, Unstripped, &CarryConfig::default())?;
             assert_abs_diff_eq!(conflicts(&data)?[0], 1.0, epsilon = 1e-6);
         }
 
@@ -301,7 +302,7 @@ mod tests {
                 Quote::put(30.0, high, high),
             ];
             let input = OptionChain::new(spec, 0.25, vec![ExpiryQuotes::new(10.0, quotes)]);
-            let data = parity::collect(&input.prepare()?, None, &CarryConfig::default())?;
+            let data = parity::collect(&input.prepare()?, Unstripped, &CarryConfig::default())?;
             assert_abs_diff_eq!(conflicts(&data)?[0], ticks, epsilon = 1e-6);
         }
         Ok(())

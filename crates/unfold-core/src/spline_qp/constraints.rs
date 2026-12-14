@@ -34,6 +34,7 @@ use crate::chain::PreparedChain;
 use crate::engine::SolverStatus;
 use crate::error::Result;
 use crate::error::UnfoldError;
+use crate::prices::ExercisePremium;
 use crate::sparse::ConstraintRows;
 
 pub(super) struct Constraints {
@@ -191,7 +192,7 @@ impl Constraints {
         grid: SplineGrid<'_>,
         chain: &PreparedChain,
         carry: &CarryCurve,
-        premiums: &[f64],
+        premiums: &[ExercisePremium],
     ) {
         let mut by_expiry = vec![BTreeMap::new(); grid.n_expiries];
         for (row, &premium) in chain.rows.iter().zip(premiums) {
@@ -221,7 +222,9 @@ impl Constraints {
                 }
 
                 // Put parity changes only the bound, so the tighter side implies both rows.
-                let call = near_call.zip(far_call).map(|(near, far)| far - near);
+                let call = near_call
+                    .zip(far_call)
+                    .map(|(near, far)| far.value() - near.value());
                 // A frozen exercise premium on a deep ITM put can force its paired OTM call
                 // higher on every pass when immediate exercise is optimal.
                 let put = near_put
@@ -230,7 +233,7 @@ impl Constraints {
                     .map(|(near, far)| {
                         let parity_shift =
                             far_prepaid * (far_x - 1.0) - near_prepaid * (near_x - 1.0);
-                        (far - near) + parity_shift
+                        (far.value() - near.value()) + parity_shift
                     });
                 let Some(rhs) = call.into_iter().chain(put).reduce(f64::min) else {
                     continue;
@@ -253,7 +256,7 @@ impl Constraints {
                 .map(|(col, w)| (col, bound.sign * w));
             self.rows.push(
                 terms.into_iter().chain([(slack, -1.0)]),
-                bound.sign * bound.price,
+                bound.sign * bound.price.value(),
             );
             self.rows.push([(slack, -1.0)], 0.0);
         }

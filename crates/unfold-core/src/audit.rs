@@ -340,9 +340,10 @@ fn audit_distribution(surface: &Surface) -> DistributionAudit {
 /// stationary point or at one of the two knots.
 fn audit_calendar(surface: &Surface, tolerance: f64) -> CalendarAudit {
     let calendar = &surface.carry().calendar;
+    let pairs = calendar.pairs();
     let grid = surface.x_grid();
     let mut max_violation = 0.0_f64;
-    for &(j, k) in &calendar.pairs {
+    for &(j, k) in pairs {
         for (&near, &far) in surface.calls_at(j).iter().zip(surface.calls_at(k)) {
             max_violation = max_violation.max(near - far);
         }
@@ -355,7 +356,7 @@ fn audit_calendar(surface: &Surface, tolerance: f64) -> CalendarAudit {
         grid,
         surface.c_nodes(),
         surface.f_nodes(),
-        &calendar.pairs,
+        pairs,
         0.0,
     );
     for (j, k, x) in extrema {
@@ -365,18 +366,18 @@ fn audit_calendar(surface: &Surface, tolerance: f64) -> CalendarAudit {
     // The tails are non-polynomial. Sample ten points on the left and five on the right.
     let left = (0..10).map(|k| (0.05 + 0.90 * k as f64 / 9.0) * grid[0]);
     let right = [1.05, 1.25, 1.5, 2.0, 3.0].map(|multiple| grid[grid.len() - 1] * multiple);
-    for &(j, k) in &calendar.pairs {
+    for &(j, k) in pairs {
         for x in left.clone().chain(right) {
             max_violation = max_violation.max(inversion(j, k, x));
         }
     }
-    let max_violation = (!calendar.pairs.is_empty()).then_some(max_violation);
+    let max_violation = (!pairs.is_empty()).then_some(max_violation);
     CalendarAudit {
         passed: max_violation.map(|v| v <= tolerance),
         tolerance,
         max_violation,
-        checked_pairs: calendar.pairs.len(),
-        skipped_pairs: calendar.skipped_pairs,
+        checked_pairs: pairs.len(),
+        skipped_pairs: calendar.skipped_pairs(),
     }
 }
 

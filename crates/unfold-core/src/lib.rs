@@ -105,6 +105,7 @@ mod error;
 mod expiry;
 mod interpolation;
 mod market;
+mod prices;
 mod prior;
 mod sparse;
 mod spline_qp;

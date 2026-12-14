@@ -206,7 +206,7 @@ impl<'a> Objective<'a> {
                 .call_terms(quote.expiry, quote.basis)
                 .map(|(col, w)| (col, scale * w));
             self.p.add_quad(&terms, 1.0);
-            let linear = -2.0 * scale * midpoint;
+            let linear = -2.0 * scale * midpoint.value();
             for (col, coefficient) in terms {
                 self.q[col] += coefficient * linear;
             }

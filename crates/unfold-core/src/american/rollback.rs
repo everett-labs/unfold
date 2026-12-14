@@ -21,6 +21,7 @@ use super::grid::Step;
 use crate::black::black_price;
 use crate::black::norm_cdf;
 use crate::chain::OptionKind;
+use crate::prices::ExercisePremium;
 
 pub(crate) struct TreePrices {
     pub american: f64,
@@ -28,15 +29,15 @@ pub(crate) struct TreePrices {
 }
 
 impl TreePrices {
-    pub fn premium(&self) -> f64 {
-        (self.american - self.european).max(0.0)
+    pub fn premium(&self) -> ExercisePremium {
+        ExercisePremium::new((self.american - self.european).max(0.0))
     }
 
     /// Correct the lattice's European pricing error. Taper the correction
     /// as immediate exercise becomes optimal.
     fn corrected(&self, black: f64, intrinsic: f64) -> f64 {
         let continuation_excess = (self.american - intrinsic).max(0.0);
-        let sum = continuation_excess + self.premium();
+        let sum = continuation_excess + self.premium().value();
         let weight = if sum > 1e-14 {
             continuation_excess / sum
         } else {
