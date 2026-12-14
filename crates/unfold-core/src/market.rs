@@ -201,8 +201,27 @@ struct Screen<'a> {
     skip_mixed: bool,
 }
 
+// Resolve the boundary in price units before division magnifies roundoff.
+// Keep the original tick count for genuine violations and their penalties.
+fn shortfall_ticks(shortfall: f64, tick: f64, roundoff: f64) -> f64 {
+    let tick = tick.max(1e-12);
+    if shortfall > tick && shortfall <= tick + roundoff {
+        1.0
+    } else {
+        shortfall / tick
+    }
+}
+
 fn exceeds_one_tick(ticks: f64) -> bool {
     ticks > 1.0
+}
+
+// Strike errors enter with the same weights as prices, scaled by the
+// slope. Extrapolation gives the far quote a negative weight.
+fn line_roundoff(x: f64, (xa, a): (f64, f64), (xb, b): (f64, f64), weight: f64) -> f64 {
+    let slope = ((b - a) / (xb - xa)).abs();
+    let scale = |x: f64, price: f64| 1.0 + x + price.abs() + slope * x;
+    f64::EPSILON * ((1.0 - weight) * scale(xa, a) + weight.abs() * scale(xb, b) + slope * x)
 }
 
 // Parity uses 1 - x. Even when the converted quote is tiny, roundoff
@@ -265,9 +284,7 @@ impl<const N: usize> Check<N> {
         }
     }
 
-    // An extrapolated ask weights the two prices by 1 + r and -r. Strike
-    // errors enter with the same weights times the slope, plus the error
-    // at the target strike. A positive shortfall implies a nonzero gap.
+    // A positive shortfall implies a nonzero gap.
     fn extrapolation_roundoff(&self, quotes: &[CallSpread], i: usize) -> f64 {
         let Some(&(j, _)) = self.asks.iter().find(|&&(j, _)| j != i) else {
             return 0.0; // A monotonicity check has no extrapolation.
@@ -277,9 +294,7 @@ impl<const N: usize> Check<N> {
         let r = (mid.x - end.x).abs() / gap;
         let bid = mid.bounds_for(end.kind).bid;
         let ask = far.bounds_for(end.kind).ask;
-        let slope = (bid - ask).abs() / gap;
-        let scale = |price: f64, x: f64| 1.0 + x + price.abs() + slope * x;
-        f64::EPSILON * ((1.0 + r) * scale(bid, mid.x) + r * scale(ask, far.x) + slope * end.x)
+        line_roundoff(end.x, (mid.x, bid), (far.x, ask), -r)
     }
 
     fn nomination(&self, evidence: &[Evidence], quotes: &[CallSpread]) -> Option<(usize, f64)> {
@@ -444,8 +459,10 @@ impl Screen<'_> {
             .flat_map(move |outer| (seam..outer).map(move |inner| (inner, outer)));
         puts.chain(calls).map(|(inner, outer)| {
             let row = |i: usize| self.quotes[i].row;
-            let excess = self.chain.spread(row(outer)).bid - self.chain.spread(row(inner)).ask;
-            let ticks = |i| excess / self.chain.rows[row(i)].tick.max(1e-12);
+            let bid = self.chain.spread(row(outer)).bid;
+            let ask = self.chain.spread(row(inner)).ask;
+            let roundoff = f64::EPSILON * (bid.abs() + ask.abs());
+            let ticks = |i| shortfall_ticks(bid - ask, self.chain.rows[row(i)].tick, roundoff);
             Check {
                 bid: outer,
                 bid_ticks: ticks(outer),
@@ -471,7 +488,13 @@ impl Screen<'_> {
         let right_bounds = right.bounds_for(mid.kind);
         let weight = (mid.x - left.x) / span;
         let interpolated_ask = (1.0 - weight) * left_bounds.ask + weight * right_bounds.ask;
-        let mid_high = (mid.prices.bid - interpolated_ask) / mid.tick.max(1e-12);
+        let roundoff = line_roundoff(
+            mid.x,
+            (left.x, left_bounds.ask),
+            (right.x, right_bounds.ask),
+            weight,
+        );
+        let mid_high = shortfall_ticks(mid.prices.bid - interpolated_ask, mid.tick, roundoff);
         let left_low = self.ask_shortfall(l, mid, right);
         let right_low = self.ask_shortfall(r, mid, left);
 
@@ -499,8 +522,11 @@ impl Screen<'_> {
             return 0.0;
         }
         let bid = mid.bounds_for(end.kind).bid;
-        let lower = bid + (mid.x - end.x).abs() / gap * (bid - far.bounds_for(end.kind).ask);
-        (lower - end.prices.ask) / end.tick.max(1e-12)
+        let ask = far.bounds_for(end.kind).ask;
+        let r = (mid.x - end.x).abs() / gap;
+        let lower = bid + r * (bid - ask);
+        let roundoff = line_roundoff(end.x, (mid.x, bid), (far.x, ask), -r);
+        shortfall_ticks(lower - end.prices.ask, end.tick, roundoff)
     }
 
     // Deleting i removes every incident crossing and chord. No pair is
@@ -720,6 +746,26 @@ mod tests {
         // The opposite ask at the suspect bid must also clear its own tick.
         quotes[5] = Quote::ask_only(Put, 102.0, 4.34);
         assert!(screen(American, &quotes, adjusted).rows.is_empty());
+    }
+
+    #[test]
+    fn confirming_asks_require_a_bid_more_than_one_tick_above_the_chord() {
+        let mut quotes = [
+            Quote::call(101.0, 3.00, 3.05),
+            Quote::call(102.0, 2.66, 2.68),
+            Quote::call(103.0, 2.20, 2.25),
+            Quote::call(104.0, 2.11, 2.13),
+            Quote::ask_only(Put, 101.0, 4.00),
+            Quote::ask_only(Put, 102.0, 4.62),
+            Quote::ask_only(Put, 103.0, 5.20),
+        ];
+        quotes[0].tick = Some(0.05);
+        quotes[2].tick = Some(0.05);
+        let adjusted = Some([0.0; 7].as_slice());
+        // The ask chord is 2.65. Both endpoints stay within their coarser ticks.
+        assert!(screen(American, &quotes, adjusted).rows.is_empty());
+        quotes[1].bid = Some(2.67);
+        assert_eq!(screen(American, &quotes, adjusted).rows, [1].into());
     }
 
     #[test]
