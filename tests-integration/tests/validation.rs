@@ -1055,6 +1055,7 @@ fn butterfly_audit_passes_after_calendar_refinement() -> Result<()> {
     let unrefined = audit_surface(&fit.surface, Some(&chain), tol, 0.0)?;
     assert!(!unrefined.passed);
     assert!(unrefined.shape.passed);
+    assert!(unrefined.distribution.passed);
     let calendar = unrefined.calendar.expect("unrefined calendar");
     assert_eq!(calendar.passed, Some(false));
     assert!(calendar.max_violation.expect("maximum violation") > tol);
