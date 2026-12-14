@@ -326,11 +326,14 @@ fn pricer_inherits_fit_steps_and_overrides_only_its_own_tree() -> Result<()> {
         .expect("fine fit")
         .prices(&contracts)?;
     let pricer = expiry.pricer().with_min_tree_steps(300)?;
-    let repriced = pricer.prices(&contracts)?;
-    let scale = expiry.prepaid_forward().expect("upfront futures contract");
     let norm = pricer.normalized();
     let log = pricer.log_moneyness();
     let refined_log = expiry.pricer().log_moneyness().with_min_tree_steps(300)?;
+    let (kind, k) = contracts[0];
+    let x = k / expiry.forward();
+    assert!((norm.price(kind, x)? - log.price(kind, x.ln())?).abs() < 1e-11);
+    let repriced = pricer.prices(&contracts)?;
+    let scale = expiry.prepaid_forward().expect("upfront futures contract");
     for (i, (kind, k)) in contracts.into_iter().enumerate() {
         let price = repriced[i];
         // Refitting also adjusts the spline, so allow a tenth of a tick.
