@@ -729,7 +729,7 @@ fn widespread_exclusions_still_require_smoothing_on_a_consistent_remainder() -> 
         let bid = 10.0 - 0.45 * x + 0.015 * x * x + shift;
         Quote::call(100.0 + x, bid, bid + 0.04)
     };
-    let compare = |shifts: &[usize]| {
+    let chains = |shifts: &[usize]| {
         let mut input =
             european_futures_chain(100.0, 0.01, (0..13).map(|i| quote(i, 0.0)).collect());
         let mut retained = input.clone();
@@ -737,6 +737,10 @@ fn widespread_exclusions_still_require_smoothing_on_a_consistent_remainder() -> 
             input.expiries[0].quotes[i] = quote(i, [0.0, 0.70, -0.70][i % 3]);
             retained.expiries[0].quotes.remove(i);
         }
+        (input, retained)
+    };
+    let compare = |shifts: &[usize]| {
+        let (input, retained) = chains(shifts);
         smoothing_response(&input, &retained, 0)
     };
     for i in [7, 8] {
@@ -747,13 +751,62 @@ fn widespread_exclusions_still_require_smoothing_on_a_consistent_remainder() -> 
         );
     }
     let (pair_gap, pair_ratio) = compare(&[7, 8])?;
-    let (gap, ratio) = compare(&[1, 2, 4, 5, 7, 8, 10, 11])?;
+    let (mut input, mut retained) = chains(&[1, 2, 4, 5, 7, 8, 10, 11]);
+    let (gap, ratio) = smoothing_response(&input, &retained, 0)?;
     assert!(gap > 2.0 && ratio < 0.1, "{gap}, {ratio}");
     // A second exclusion should start smoothing while preserving midpoint attraction.
     assert!(
         pair_gap > 0.01 && pair_gap < gap && pair_ratio > 0.1,
         "{pair_gap}, {pair_ratio}"
     );
+
+    // The longer expiry shares delivery but has full support and calendar slack.
+    for chain in [&mut input, &mut retained] {
+        let clean = (0..13).map(|i| quote(i, 4.0)).collect();
+        chain.expiries.push(ExpiryQuotes::new(2.0, clean));
+        for expiry in &mut chain.expiries {
+            expiry.delivery = Some("same-future".into());
+            expiry.public_forward = Some(100.0);
+        }
+    }
+    let (gap, ratio) = smoothing_response(&input, &retained, 0)?;
+    assert!(gap > 2.0 && ratio < 0.1, "short: {gap}, {ratio}");
+    let (gap, ratio) = smoothing_response(&input, &retained, 1)?;
+    assert!(
+        gap < 0.5 && (0.9..1.1).contains(&ratio),
+        "long: {gap}, {ratio}"
+    );
+    Ok(())
+}
+
+#[test]
+fn excluded_low_asks_trigger_smoothing_in_their_own_ticks() -> Result<()> {
+    // Curve only the asks for a measurable midpoint response. Every crossing
+    // against the flat bids stays at four ask ticks but only 0.8 bid ticks.
+    let calls = (102..=106)
+        .zip([2.090, 2.074, 2.062, 2.054, 2.050])
+        .map(|(k, ask)| Quote::call(f64::from(k), 2.00, ask))
+        .collect();
+    let retained = european_futures_chain(100.0, 0.05, calls);
+    let compare = |strikes: &[f64]| {
+        let mut input = retained.clone();
+        for &k in strikes.iter().rev() {
+            let mut low = Quote::call(k, 1.95, 1.96);
+            low.tick = Some(0.01);
+            input.expiries[0].quotes.insert(0, low);
+        }
+        let fit = unfold(&input)?;
+        assert!(fit.audit.unwrap().passed);
+        let expiry = fit.surface.expiry(0).unwrap();
+        for &k in strikes {
+            assert!(expiry.price(Call, k)? > 1.96, "K={k}");
+        }
+        smoothing_response(&input, &retained, 0)
+    };
+    let (gap, ratio) = compare(&[101.0])?;
+    assert!(gap < 0.5 && (0.9..1.1).contains(&ratio), "{gap}, {ratio}");
+    let (gap, ratio) = compare(&[100.0, 101.0])?;
+    assert!(gap > 0.01 && ratio < 0.9, "{gap}, {ratio}");
     Ok(())
 }
 
