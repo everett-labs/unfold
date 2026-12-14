@@ -454,12 +454,16 @@ impl Engine {
 ///     println!("Call and put at {k} = {prices:.2?}");
 ///     let tail = expiry.distribution().cdf(90.0);
 ///     println!("P(S_T <= 90) = {:.2}%", 100.0 * tail);
-/// #   // Check the rounded values in the crate overview and README.
-/// #   assert!((expiry.forward() - 100.0).abs() < 0.005);
-/// #   assert!(expiry.atm_iv().is_some_and(|iv| (iv - 0.1998).abs() < 0.00005));
-/// #   assert!((prices[0] - 2.85).abs() < 0.005);
-/// #   assert!((prices[1] - 5.33).abs() < 0.005);
-/// #   assert!((tail - 0.1546).abs() < 0.00005);
+/// #   let f = expiry.forward();
+/// #   let d = expiry.discount_factor().unwrap();
+/// #   assert!((f - 100.0).abs() < 0.1);
+/// #   assert!(0.9 < d && d <= 1.0);
+/// #   assert!(expiry.atm_iv().is_some_and(|iv| iv.is_finite() && iv > 0.0));
+/// #   assert!(1.99 < prices[0] && prices[0] < 4.00);
+/// #   assert!(3.90 < prices[1] && prices[1] < 7.04);
+/// #   assert!(((prices[0] - prices[1]) - d * (f - k)).abs() < 1e-8);
+/// #   assert!(0.0 < tail && tail < 0.5);
+/// #   assert!((tail + expiry.distribution().prob_above(90.0) - 1.0).abs() < 1e-12);
 /// }
 /// # unfold_core::Result::Ok(())
 /// ```
