@@ -237,7 +237,8 @@ impl Expiry {
         self.view().iv(strike.0).map_err(python_error)
     }
 
-    /// European-equivalent IV blended into a flat wing IV matched to the fitted smile at low time value.
+    /// European-equivalent IV blended into a flat wing IV matched to the fitted smile at low time
+    /// value.
     fn iv_smoothed(&self, strike: Number) -> PyResult<f64> {
         self.view().iv_smoothed(strike.0).map_err(python_error)
     }
