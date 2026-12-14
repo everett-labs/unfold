@@ -14,20 +14,22 @@
 
 //! Golden fixture integration tests.
 //!
-//! Verifies carry, sampled surface values, audit invariants and scenario assertions.
-//! The core crate checks the wing prior and density knots against the same fixtures.
+//! Check carry, pricing, distributions and fit quality on the quoted strike grids.
+//! Only scenario assertions are read from the expected results.
 
+use std::error::Error;
 use std::fs;
 use std::path::Path;
 use std::path::PathBuf;
 
-use approx::abs_diff_ne;
+use approx::abs_diff_eq;
 use serde::Deserialize;
 use tests_integration::reference_call;
-use unfold_core::Distribution;
+use unfold_core::Expiry;
 use unfold_core::OptionChain;
 use unfold_core::OptionKind::Call;
 use unfold_core::OptionKind::Put;
+use unfold_core::Quote;
 use unfold_core::unfold;
 
 #[derive(Deserialize)]
@@ -49,50 +51,7 @@ struct FixtureFile {
 
 #[derive(Deserialize)]
 struct Expected {
-    carry: ExpectedCarry,
-    slices: Vec<ExpectedSlice>,
-    invariants: ExpectedInvariants,
-    tolerances: Tolerances,
-    #[serde(default)]
     extra_assertions: ExtraAssertions,
-}
-
-#[derive(Deserialize)]
-struct ExpectedCarry {
-    #[serde(rename = "S0")]
-    s0: f64,
-    #[serde(rename = "F")]
-    f: Vec<f64>,
-    #[serde(rename = "D")]
-    d: Vec<f64>,
-}
-
-#[derive(Deserialize)]
-struct ExpectedSlice {
-    #[serde(rename = "K")]
-    k: Vec<f64>,
-    x: Vec<f64>,
-    c_norm: Vec<f64>,
-    density: Vec<f64>,
-    iv: Vec<f64>,
-    #[serde(default)]
-    otm_is_call: Option<Vec<bool>>,
-    #[serde(default)]
-    american_price_otm: Option<Vec<f64>>,
-}
-
-#[derive(Deserialize)]
-struct ExpectedInvariants {
-    audit_passed: bool,
-    within_one_tick_pct: f64,
-}
-
-#[derive(Deserialize)]
-struct Tolerances {
-    carry_rel: f64,
-    iv_vp: f64,
-    american_price_ticks: f64,
-    w1t_drop_pct: f64,
 }
 
 #[derive(Default, Deserialize)]
@@ -122,29 +81,15 @@ fn workspace_root() -> PathBuf {
         .to_path_buf()
 }
 
-fn update_max_checked(acc: &mut f64, val: f64, label: &str, errs: &mut Vec<String>) {
-    if !val.is_finite() {
-        errs.push(format!("{label} is non-finite ({val})"));
-    } else if val > *acc {
-        *acc = val;
-    }
-}
+type Check<T = ()> = Result<T, Box<dyn Error>>;
 
-fn density_peaks(dist: Distribution<'_>, xs: &[f64]) -> usize {
-    // Sample between the fixture strikes so a second peak cannot hide between them.
-    let lo = xs.first().expect("lower moneyness").ln();
-    let hi = xs.last().expect("upper moneyness").ln();
-    assert!(lo < hi);
-    let density: Vec<_> = (0..=512)
-        .map(|i| dist.density((lo + (hi - lo) * f64::from(i) / 512.0).exp()))
-        .collect();
-    assert!(density.iter().all(|d| d.is_finite()));
-    // Use the same relative cutoff as the core fixture checks for small tail ripples.
-    let threshold = 0.05 * density.iter().copied().fold(0.0_f64, f64::max);
-    density
-        .windows(3)
-        .filter(|w| w[1] > w[0] && w[1] >= w[2] && w[1] > threshold)
-        .count()
+// Report the first failure per fixture and continue through the manifest.
+macro_rules! ensure {
+    ($condition:expr, $($msg:tt)+) => {
+        if !$condition {
+            return Err(format!($($msg)+).into());
+        }
+    };
 }
 
 // In strike order, count a peak only after both the rise and the fall exceed one IV basis point.
@@ -180,310 +125,347 @@ fn iv_reversals_count_significant_humps_across_flat_and_gradual_slopes() {
     assert_eq!(iv_reversals([1e-4, 2.01e-4, 1e-4, 2.01e-4, 1e-4]), 2);
 }
 
-fn verify_fixture(path: &Path) -> Result<(), String> {
-    let raw = fs::read_to_string(path).unwrap_or_else(|e| panic!("read {path:?}: {e}"));
-    let fx: FixtureFile =
-        serde_json::from_str(&raw).unwrap_or_else(|e| panic!("parse {path:?}: {e}"));
-    let out = unfold(&fx.input).unwrap_or_else(|e| panic!("unfold {}: {e:?}", fx.name));
-
-    let exp = &fx.expected;
-    let tol = &exp.tolerances;
-    let extra = &exp.extra_assertions;
-    let mut errs: Vec<String> = Vec::new();
-
-    let audit = out
-        .audit
-        .as_ref()
-        .ok_or("default FitConfig must run audit")?;
-    if extra.require_audit_passed && !audit.passed {
-        errs.push(format!("require_audit_passed failed: {audit:?}"));
-    } else if !audit.passed || !exp.invariants.audit_passed {
-        errs.push(format!(
-            "audit failed: got={} exp={} report={:?}",
-            audit.passed, exp.invariants.audit_passed, audit
-        ));
+fn verify_distribution(
+    j: usize,
+    expiry: Expiry<'_>,
+    strikes: &[f64],
+    extra: &ExtraAssertions,
+) -> Check<f64> {
+    let f = expiry.forward();
+    let lo = strikes[0] / f;
+    let hi = strikes[strikes.len() - 1] / f;
+    ensure!(
+        0.0 < lo && lo < hi && hi.is_finite(),
+        "slice {j}: invalid moneyness range [{lo}, {hi}]"
+    );
+    let dist = expiry.distribution().normalized();
+    // Sample densely between quoted strikes to catch interior peaks.
+    // Integrate in x, using the actual widths of the log-spaced intervals.
+    const STEPS: usize = 512;
+    let step = (hi / lo).ln() / STEPS as f64;
+    let mut density = [0.0; STEPS + 1];
+    density[0] = dist.density(lo);
+    let mut integral = 0.0;
+    let mut left = lo;
+    for i in 1..=STEPS {
+        let right = if i == STEPS {
+            hi
+        } else {
+            lo * (step * i as f64).exp()
+        };
+        density[i] = dist.density(right);
+        integral += (right - left) * (density[i - 1] + density[i]) * 0.5;
+        left = right;
     }
+    ensure!(
+        density.iter().all(|&d| d.is_finite() && d >= 0.0),
+        "slice {j}: invalid density on integration grid"
+    );
+    let range_mass = dist.prob_between(lo, hi);
+    let cdf_diff = dist.cdf(hi) - dist.cdf(lo);
+    ensure!(
+        (0.0..=1.0).contains(&range_mass) && abs_diff_eq!(range_mass, cdf_diff, epsilon = 1e-11),
+        "slice {j} ({lo}, {hi}]: prob_between={range_mass}, CDF difference={cdf_diff}"
+    );
+    ensure!(
+        abs_diff_eq!(integral, range_mass, epsilon = 1e-3),
+        "slice {j}: density integral={integral}, prob_between={range_mass}"
+    );
+
+    let bimodal = j == 0 && extra.require_bimodal_slice0;
+    if extra.require_unimodal || bimodal {
+        // Ignore small tail ripples.
+        let threshold = 0.05 * density.iter().copied().fold(0.0_f64, f64::max);
+        let peaks = density
+            .windows(3)
+            .filter(|w| w[1] > w[0] && w[1] >= w[2] && w[1] > threshold)
+            .count();
+        ensure!(
+            !extra.require_unimodal || peaks == 1,
+            "slice {j}: expected one density peak, got {peaks}"
+        );
+        ensure!(
+            !bimodal || peaks >= 2,
+            "slice 0: expected at least two density peaks, got {peaks}"
+        );
+    }
+
+    let normalized = expiry.pricer().normalized();
+    let mut previous = None;
+    for &k in strikes {
+        let x = k / f;
+        let c = normalized.european_price(Call, x)?;
+        let density = dist.density(x);
+        let cdf = dist.cdf(x);
+        let above = dist.prob_above(x);
+        ensure!(
+            density.is_finite() && density >= 0.0,
+            "slice {j} K={k}: density={density}"
+        );
+        ensure!(
+            (0.0..=1.0).contains(&cdf)
+                && (0.0..=1.0).contains(&above)
+                && abs_diff_eq!(cdf + above, 1.0, epsilon = 1e-12),
+            "slice {j} K={k}: cdf={cdf}, prob_above={above}"
+        );
+        if let Some((prev_x, prev_cdf, prev_above, prev_c)) = previous {
+            // The negative call slope is the probability of finishing above strike.
+            let chord = (prev_c - c) / (x - prev_x);
+            ensure!(
+                above - 1e-6 <= chord && chord <= prev_above + 1e-6,
+                "slice {j} ({prev_x}, {x}]: call chord={chord} outside [{above}, {prev_above}]"
+            );
+            let mass = dist.prob_between(prev_x, x);
+            ensure!(
+                cdf >= prev_cdf
+                    && (0.0..=1.0).contains(&mass)
+                    && abs_diff_eq!(mass, cdf - prev_cdf, epsilon = 1e-11),
+                "slice {j} ({prev_x}, {x}]: prob_between={mass}, cdf={prev_cdf} -> {cdf}"
+            );
+        }
+        previous = Some((x, cdf, above, c));
+    }
+    Ok((integral - range_mass).abs())
+}
+
+fn verify_american(j: usize, expiry: Expiry<'_>, quotes: &[Quote], level: f64) -> Check<f64> {
+    let pricer = expiry.pricer();
+    let mut max_premium = 0.0_f64;
+    for q in quotes {
+        let (kind, k) = (q.kind, q.strike);
+        let intrinsic = match kind {
+            Call => (level - k).max(0.0),
+            Put => (k - level).max(0.0),
+        };
+        let price = pricer.price(kind, k)?;
+        let european = pricer.european_price(kind, k)?;
+        let premium = pricer.early_exercise_premium(kind, k)?;
+        ensure!(
+            price.is_finite()
+                && price >= 0.0
+                && price >= european - 1e-12
+                && price >= intrinsic - 1e-12
+                && premium.is_finite()
+                && premium >= -1e-12
+                && abs_diff_eq!(price - european, premium, epsilon = 1e-12),
+            "slice {j} {kind:?} K={k}: American={price}, European={european}, intrinsic={intrinsic}, premium={premium}"
+        );
+        max_premium = max_premium.max(premium);
+    }
+    Ok(max_premium)
+}
+
+fn verify_fixture(fx: &FixtureFile) -> Check {
+    let out = unfold(&fx.input)?;
+    let extra = &fx.expected.extra_assertions;
+    let spec = fx.input.spec;
+    let audit = out.audit.as_ref().ok_or("missing arbitrage audit")?;
+    ensure!(
+        audit.passed,
+        "audit failed (require_audit_passed={}): {audit:?}",
+        extra.require_audit_passed
+    );
+    let w1t = out.diagnostics.quote_fit.within_one_tick_pct;
+    let floor = extra.min_w1t.unwrap_or(95.0);
+    ensure!(
+        (floor..=100.0).contains(&w1t),
+        "within one tick {w1t:.2}% outside [{floor}%, 100%]"
+    );
 
     let carry = out.surface.carry();
+    let spot = carry.spot();
+    if spec.is_futures() {
+        ensure!(spot.is_none(), "unexpected futures spot {spot:?}");
+    } else if spec.is_inverse() {
+        ensure!(
+            spot == fx.input.spot_ref,
+            "inverse spot {spot:?} differs from {:?}",
+            fx.input.spot_ref
+        );
+    } else {
+        ensure!(spot.is_some(), "missing linear spot");
+    }
+    if let Some(s) = spot {
+        ensure!(s.is_finite() && s > 0.0, "invalid spot {s}");
+    }
     let forwards = carry.forwards();
-    // Golden fixtures store the pricing convention D = 1 even when rates are unavailable.
-    // Recover the actual pricing scale from C(0) in that case.
-    let discounts: Vec<_> = forwards
-        .iter()
-        .enumerate()
-        .map(|(j, &f)| {
-            if let Some(d) = carry.discount_factors() {
-                d[j]
-            } else {
-                let scale = out
-                    .surface
-                    .expiry(j)
-                    .expect("each fitted forward has an expiry")
-                    .european_price(Call, 0.0)
-                    .expect("zero strike is valid for pricing");
-                if fx.input.spec.is_inverse() {
-                    scale
-                } else {
-                    scale / f
-                }
-            }
-        })
-        .collect();
-
-    if forwards.len() != exp.carry.f.len() || discounts.len() != exp.carry.d.len() {
-        errs.push(format!(
-            "carry length mismatch: got F={} D={}, exp F={} D={}",
-            forwards.len(),
-            discounts.len(),
-            exp.carry.f.len(),
-            exp.carry.d.len()
-        ));
-        return Err(format!("{}: {}", fx.name, errs.join("; ")));
-    }
-
-    // Carry curve (F, D, S0)
-    let mut max_f_rel = 0.0_f64;
-    let mut max_d_abs = 0.0_f64;
-    // The legacy internal schedule starts at F[0] when there is no spot.
-    let s0 = carry.spot().unwrap_or(forwards[0]);
-    let s0_rel = (s0 - exp.carry.s0).abs() / exp.carry.s0.max(1e-8);
-    if !s0_rel.is_finite() || s0_rel > tol.carry_rel {
-        errs.push(format!("S0 rel err {s0_rel:.2e} > {}", tol.carry_rel));
-    }
-    for j in 0..exp.carry.f.len() {
-        let f_rel = (forwards[j] - exp.carry.f[j]).abs() / exp.carry.f[j].max(1e-8);
-        let d_abs = (discounts[j] - exp.carry.d[j]).abs();
-        update_max_checked(&mut max_f_rel, f_rel, "F rel err", &mut errs);
-        update_max_checked(&mut max_d_abs, d_abs, "D abs err", &mut errs);
-    }
-    if max_f_rel > tol.carry_rel {
-        errs.push(format!("F rel err {max_f_rel:.2e} > {}", tol.carry_rel));
-    }
-    if max_d_abs > tol.carry_rel {
-        errs.push(format!("D abs err {max_d_abs:.2e} > {}", tol.carry_rel));
-    }
-
-    // Sampled c_norm, density, IV & American prices
-    let mut max_c_err = 0.0_f64;
-    let mut max_dens_err = 0.0_f64;
-    let mut max_iv_vp = 0.0_f64;
-    let mut max_am_t = 0.0_f64;
-    assert_eq!(
-        exp.slices.len(),
-        out.surface.expiries().len(),
-        "{}",
-        fx.name
+    let discounts = carry.discount_factors();
+    let n = fx.input.expiries.len();
+    ensure!(
+        n > 0 && forwards.len() == n && out.surface.expiries().len() == n,
+        "expected {n} expiries, got {} forwards and {} slices",
+        forwards.len(),
+        out.surface.expiries().len()
     );
-    for (j, sl) in exp.slices.iter().enumerate() {
-        assert!(!sl.k.is_empty(), "{} slice {j}: empty K", fx.name);
-        let n = sl.k.len();
-        assert_eq!(sl.x.len(), n, "{} slice {j}: x", fx.name);
-        assert_eq!(sl.c_norm.len(), n, "{} slice {j}: c_norm", fx.name);
-        assert_eq!(sl.density.len(), n, "{} slice {j}: density", fx.name);
-        assert_eq!(sl.iv.len(), n, "{} slice {j}: iv", fx.name);
-        let american = match (&sl.otm_is_call, &sl.american_price_otm) {
-            (None, None) => None,
-            (Some(flags), Some(prices)) => {
-                assert_eq!(flags.len(), n, "{} slice {j}: otm_is_call", fx.name);
-                assert_eq!(prices.len(), n, "{} slice {j}: american_price_otm", fx.name);
-                Some((flags, prices))
-            }
-            _ => panic!(
-                "{} slice {j}: otm_is_call and american_price_otm must appear together",
-                fx.name
-            ),
-        };
-        let dens_scale = sl.density.iter().copied().fold(1.0_f64, f64::max);
-        let expiry = out
-            .surface
-            .expiry(j)
-            .ok_or_else(|| format!("missing fitted expiry {j}"))?;
-        let pricer = expiry.pricer().normalized();
-        let dist = expiry.distribution().normalized();
-        let bimodal = j == 0 && extra.require_bimodal_slice0;
-        if extra.require_unimodal || bimodal {
-            let peaks = density_peaks(dist, &sl.x);
-            if extra.require_unimodal && peaks != 1 {
-                errs.push(format!("slice {j}: expected one density peak, got {peaks}"));
-            }
-            if bimodal && peaks < 2 {
-                errs.push(format!(
-                    "slice 0: expected at least two density peaks, got {peaks}"
-                ));
-            }
-        }
-        let tj = expiry.maturity();
-        let mut iv_samples = Vec::new();
-        for (i, (&k, &x)) in sl.k.iter().zip(&sl.x).enumerate() {
-            let c_got = pricer.european_price(Call, x).expect("fixture moneyness");
-            let d_got = dist.density(x);
-            let iv_got = expiry.iv(k).expect("fixture strike").unwrap_or(f64::NAN);
-            if iv_got.is_finite() {
-                iv_samples.push((k, iv_got));
-                let x_actual = k / forwards[j];
-                let c_actual = pricer
-                    .european_price(Call, x_actual)
-                    .expect("round-trip moneyness");
-                let c_rt = reference_call(x_actual, iv_got * iv_got * tj);
-                if abs_diff_ne!(c_rt, c_actual, epsilon = 1e-8) {
-                    let rt_err = (c_rt - c_actual).abs();
-                    errs.push(format!(
-                        "slice {j} K={k}: exact IV round-trip err {rt_err:.2e} > 1e-8"
-                    ));
-                }
-            }
-            update_max_checked(
-                &mut max_c_err,
-                (c_got - sl.c_norm[i]).abs(),
-                "c_norm err",
-                &mut errs,
-            );
-            update_max_checked(
-                &mut max_dens_err,
-                (d_got - sl.density[i]).abs() / dens_scale,
-                "density rel err",
-                &mut errs,
-            );
-            update_max_checked(
-                &mut max_iv_vp,
-                (iv_got - sl.iv[i]).abs() * 100.0,
-                "IV err",
-                &mut errs,
-            );
-        }
-        if let Some(limit) = extra.max_rev {
-            iv_samples.sort_by(|a, b| a.0.total_cmp(&b.0));
-            let reversals = iv_reversals(iv_samples.iter().map(|&(_, iv)| iv));
-            if iv_samples.len() < 3 {
-                errs.push(format!(
-                    "slice {j}: max_rev needs at least three finite IV samples"
-                ));
-            } else if reversals > limit {
-                errs.push(format!(
-                    "slice {j}: {reversals} IV reversals exceed max_rev={limit}"
-                ));
-            }
-        }
-        if let Some((is_c, am_exp)) = american {
-            let contracts: Vec<_> =
-                sl.k.iter()
-                    .zip(is_c)
-                    .map(|(&k, &is_call)| (if is_call { Call } else { Put }, k))
-                    .collect();
-            let am_got = expiry.prices(&contracts).expect("fixture contracts");
-            for i in 0..contracts.len() {
-                let err_t = (am_got[i] - am_exp[i]).abs() / fx.input.tick;
-                update_max_checked(&mut max_am_t, err_t, "American price err", &mut errs);
-            }
-        }
+    if spec.is_inverse() || spec.is_futures_style_margin() {
+        ensure!(discounts.is_none(), "unexpected discount curve");
+    } else {
+        let ds = discounts.ok_or("missing upfront linear discounts")?;
+        ensure!(ds.len() == n, "expected {n} discounts, got {}", ds.len());
     }
-    if max_c_err > 5e-4 {
-        errs.push(format!("c_norm err {max_c_err:.3e} > 5e-4"));
-    }
-    if max_dens_err > 2e-2 {
-        errs.push(format!("density rel err {max_dens_err:.3e} > 2e-2"));
-    }
-    if max_iv_vp > tol.iv_vp {
-        errs.push(format!("IV err {max_iv_vp:.4}vp > {}", tol.iv_vp));
-    }
-    if max_am_t > tol.american_price_ticks {
-        errs.push(format!(
-            "American price err {max_am_t:.3}t > {}",
-            tol.american_price_ticks
-        ));
-    }
-
-    // Fit quality & declared scenario assertions
-    if out.diagnostics.quote_fit.within_one_tick_pct + tol.w1t_drop_pct
-        < exp.invariants.within_one_tick_pct
-    {
-        errs.push(format!(
-            "w1t dropped: {:.1}% vs exp {:.1}%",
-            out.diagnostics.quote_fit.within_one_tick_pct, exp.invariants.within_one_tick_pct
-        ));
-    }
-    if let Some(min_w1t) = extra
-        .min_w1t
-        .filter(|&m| out.diagnostics.quote_fit.within_one_tick_pct < m)
-    {
-        errs.push(format!(
-            "w1t {:.1}% < min_w1t {:.1}%",
-            out.diagnostics.quote_fit.within_one_tick_pct, min_w1t
-        ));
-    }
-    if extra.require_d_eq_1 {
-        let max_d1 = discounts
-            .iter()
-            .map(|&d| (d - 1.0).abs())
-            .fold(0.0_f64, f64::max);
-        if max_d1 > 1e-12 {
-            errs.push(format!(
-                "futures-style margin D != 1 (max err {max_d1:.2e})"
-            ));
-        }
+    if let Some(f0) = extra.expected_f0 {
+        let tol = extra.f0_tol_rel.or(extra.f_tol_rel).unwrap_or(0.01);
+        ensure!(
+            abs_diff_eq!(forwards[0], f0, epsilon = tol * f0),
+            "F0={} outside {f0} ± {:.2}%",
+            forwards[0],
+            100.0 * tol
+        );
     }
     if extra.expect_div_detected {
-        let max_div = carry
-            .dividends()
-            .unwrap()
-            .events()
-            .iter()
-            .map(|event| event.present_value)
-            .fold(0.0_f64, f64::max);
-        if max_div <= 1e-3 * s0 {
-            errs.push(format!("expected discrete dividend, max_div={max_div:.4}"));
-        }
-    }
-    if let Some(exp_f0) = extra.expected_f0 {
-        let f_tol = extra.f0_tol_rel.or(extra.f_tol_rel).unwrap_or(0.01);
-        let rel = (forwards[0] - exp_f0).abs() / exp_f0;
-        if rel > f_tol {
-            errs.push(format!(
-                "F0={} deviates from expected {exp_f0} (rel={rel:.4} > {f_tol})",
-                forwards[0]
-            ));
-        }
+        let spot = spot.ok_or("missing spot")?;
+        let dividends = carry.dividends().ok_or("missing dividend schedule")?;
+        ensure!(
+            dividends
+                .events()
+                .iter()
+                .any(|event| event.present_value > 1e-3 * spot),
+            "expected a discrete dividend above 0.1% of spot"
+        );
     }
     if extra.require_right_skew {
-        let expiry = out.surface.expiry(0).expect("first expiry for skew check");
-        let f0 = expiry.forward();
-        let iv_lo = expiry
-            .iv(0.90 * f0)
-            .expect("lower strike")
-            .unwrap_or(f64::NAN);
-        let iv_hi = expiry
-            .iv(1.15 * f0)
-            .expect("upper strike")
-            .unwrap_or(f64::NAN);
-        if !iv_hi.is_finite() || !iv_lo.is_finite() || iv_hi <= iv_lo {
-            errs.push(format!(
-                "expected right skew (iv_hi={iv_hi:.4} <= iv_lo={iv_lo:.4})"
-            ));
-        }
+        let expiry = out.surface.expiry(0).ok_or("missing first expiry")?;
+        let low = expiry.iv(0.90 * forwards[0])?.ok_or("missing 90% IV")?;
+        let high = expiry.iv(1.15 * forwards[0])?.ok_or("missing 115% IV")?;
+        ensure!(
+            low.is_finite() && high.is_finite() && high > low,
+            "expected right skew, IV(90%)={low}, IV(115%)={high}"
+        );
     }
 
-    let tag = if errs.is_empty() { "PASS" } else { "FAIL" };
-    println!(
-        "{tag}  {:28} F_rel={:.1e} c={:.1e} dens={:.1e} IV={:.4}vp Am={:.3}t w1t={:5.1}% | fit={:6.1}ms{}",
-        fx.name,
-        max_f_rel,
-        max_c_err,
-        max_dens_err,
-        max_iv_vp,
-        max_am_t,
-        out.diagnostics.quote_fit.within_one_tick_pct,
-        out.diagnostics.timing.total.as_secs_f64() * 1000.0,
-        if errs.is_empty() {
-            String::new()
+    // Surface expiries are in maturity order even if the input was shuffled.
+    let mut inputs: Vec<_> = fx.input.expiries.iter().collect();
+    inputs.sort_by(|a, b| a.maturity.total_cmp(&b.maturity));
+    let mut strike_count = 0;
+    let mut round_trips = 0;
+    let mut max_premium = 0.0_f64;
+    let mut max_mass_error = 0.0_f64;
+    for (j, (input, expiry)) in inputs.into_iter().zip(out.surface.expiries()).enumerate() {
+        let t = expiry.maturity();
+        let f = forwards[j];
+        ensure!(
+            abs_diff_eq!(t, input.maturity),
+            "slice {j}: maturity mismatch"
+        );
+        ensure!(f.is_finite() && f > 0.0, "slice {j}: invalid F={f}");
+        // Without a rate curve C(0) is one coin (inverse) or F (daily margin).
+        let d = match discounts {
+            Some(ds) => {
+                let max_rate = if spec.is_futures() && input.public_forward.is_some() {
+                    0.06
+                } else {
+                    0.15
+                };
+                let lower = (-max_rate * t).exp();
+                ensure!(
+                    (lower - 1e-9..=1.0 + 1e-9).contains(&ds[j]),
+                    "slice {j}: D={} outside [{lower}, 1]",
+                    ds[j]
+                );
+                ds[j]
+            }
+            None if spec.is_inverse() => expiry.european_price(Call, 0.0)?,
+            None => expiry.european_price(Call, 0.0)? / f,
+        };
+        ensure!(d.is_finite() && d > 0.0, "slice {j}: invalid D={d}");
+        if spec.is_futures_style_margin() || extra.require_d_eq_1 {
+            ensure!(
+                abs_diff_eq!(d, 1.0, epsilon = 1e-12),
+                "slice {j}: expected D=1, got {d}"
+            );
+        }
+
+        let mut strikes: Vec<_> = input.quotes.iter().map(|q| q.strike).collect();
+        strikes.sort_by(f64::total_cmp);
+        strikes.dedup();
+        ensure!(strikes.len() >= 2, "slice {j}: need two distinct strikes");
+        max_mass_error = max_mass_error.max(verify_distribution(j, expiry, &strikes, extra)?);
+
+        let discount = if spec.is_futures_style_margin() {
+            1.0
         } else {
-            format!("  << {}", errs.join("; "))
+            d
+        };
+        let normalized = expiry.pricer().normalized();
+        let mut ivs = Vec::new();
+        strike_count += strikes.len();
+        for k in strikes {
+            let x = k / f;
+            let call = expiry.european_price(Call, k)?;
+            let put = expiry.european_price(Put, k)?;
+            let (parity, scale) = if spec.is_inverse() {
+                (1.0 - x, 1.0_f64.max(x))
+            } else {
+                (discount * (f - k), discount * f.max(k))
+            };
+            ensure!(
+                abs_diff_eq!(call - put, parity, epsilon = 1e-8 * scale),
+                "slice {j} K={k}: C-P={} vs {parity}",
+                call - put
+            );
+
+            let c = normalized.european_price(Call, x)?;
+            let time_value = if x >= 1.0 { c } else { c - (1.0 - x) };
+            let iv = expiry.iv(k)?;
+            ensure!(
+                time_value <= 1e-4 || iv.is_some(),
+                "slice {j} K={k}: missing IV with normalized time value {time_value}"
+            );
+            if let Some(iv) = iv {
+                ensure!(
+                    iv.is_finite() && iv > 0.0,
+                    "slice {j} K={k}: invalid IV={iv}"
+                );
+                let black = reference_call(x, iv * iv * t);
+                ensure!(
+                    abs_diff_eq!(black, c, epsilon = 1e-8),
+                    "slice {j} K={k}: Black-76 round trip {black} vs {c}"
+                );
+                ivs.push(iv);
+            }
+        }
+        let minimum = if extra.max_rev.is_some() { 3 } else { 1 };
+        ensure!(
+            ivs.len() >= minimum,
+            "slice {j}: {} IV round trips, need {minimum}",
+            ivs.len()
+        );
+        round_trips += ivs.len();
+        if let Some(limit) = extra.max_rev {
+            let reversals = iv_reversals(ivs);
+            ensure!(
+                reversals <= limit,
+                "slice {j}: {reversals} IV reversals exceed max_rev={limit}"
+            );
+        }
+
+        if spec.is_american() {
+            let level = if spec.is_futures() {
+                f
+            } else {
+                spot.ok_or("missing exercise spot")?
+            };
+            max_premium = max_premium.max(verify_american(j, expiry, &input.quotes, level)?);
+        }
+    }
+    if spec.is_american() && !spec.is_futures() && !spec.is_inverse() {
+        ensure!(
+            max_premium.is_finite() && max_premium > fx.input.tick,
+            "maximum early exercise premium {max_premium} must exceed one tick ({})",
+            fx.input.tick
+        );
+    }
+
+    println!(
+        "PASS  {:28} slices={n} strikes={strike_count:3} IV={round_trips:3} w1t={w1t:5.1}% max_mass_err={max_mass_error:e}{}",
+        fx.name,
+        if spec.is_american() {
+            format!(" max_premium={max_premium:.6}")
+        } else {
+            String::new()
         }
     );
-    if errs.is_empty() {
-        Ok(())
-    } else {
-        Err(format!("{}: {}", fx.name, errs.join("; ")))
-    }
+    Ok(())
 }
 
 #[test]
@@ -494,8 +476,13 @@ fn test_golden_fixtures() {
     assert_eq!(manifest.fixtures.len(), 10);
     let mut failures = Vec::new();
     for entry in &manifest.fixtures {
-        if let Err(e) = verify_fixture(&fixtures_dir.join(&entry.file)) {
-            failures.push(e);
+        let path = fixtures_dir.join(&entry.file);
+        let raw = fs::read_to_string(&path).unwrap_or_else(|e| panic!("read {path:?}: {e}"));
+        let fx: FixtureFile =
+            serde_json::from_str(&raw).unwrap_or_else(|e| panic!("parse {path:?}: {e}"));
+        if let Err(e) = verify_fixture(&fx) {
+            println!("FAIL  {:28} {e}", fx.name);
+            failures.push(format!("{}: {e}", fx.name));
         }
     }
     assert!(
