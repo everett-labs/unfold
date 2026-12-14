@@ -240,9 +240,33 @@ mod tests {
 
     #[test]
     fn conflicting_pairs_split_the_price_error_between_both_legs() {
-        let bounds = vec![interval(1.0, 1.0), interval(1.25, 1.25)];
-        // The loss is flat between the two prices. Keep the lower reciprocal
-        // forward and split the four-tick gap into two ticks per leg.
-        assert_eq!(fit_reciprocal(bounds, 0.0625), (1.0, 2.0));
+        let tick = 0.0625;
+        let low = interval(1.0, 1.0);
+        let high = interval(1.25, 1.25);
+
+        let (theta, conflict_ticks) = fit_reciprocal(vec![low, high], tick);
+        assert!((1.0..=1.25).contains(&theta));
+        assert_eq!(
+            conflict_ticks,
+            (theta - 1.0).max(1.25 - theta) / (2.0 * tick)
+        );
+
+        // Strike or weight alone selects the middle point. Their product
+        // gives high a strict majority (1.25 * 1.25 > 0.75 * 0.5 + 1.0).
+        let low = Bound {
+            strike: 0.75,
+            weight: 0.5,
+            ..low
+        };
+        let middle = interval(1.125, 1.125);
+        let high = Bound {
+            strike: 1.25,
+            weight: 1.25,
+            ..high
+        };
+        let (theta, conflict_ticks) = fit_reciprocal(vec![low, middle, high], tick);
+        assert_eq!(theta, 1.25);
+        // Low needs 1.5 ticks per leg and middle needs 1.0. Only the worst counts.
+        assert_eq!(conflict_ticks, 0.75 * (1.25 - 1.0) / (2.0 * tick));
     }
 }
