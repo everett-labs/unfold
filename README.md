@@ -67,7 +67,7 @@ Run the example in [Rust](crates/unfold-core/examples/quickstart.rs) (`cargo run
 
 ## Across expiries
 
-A single fit recovers volatility smiles, interest rates, and discrete cash dividends from quoted spreads.
+One fit recovers volatility smiles, interest rates, and discrete cash dividends from quoted spreads.
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="docs/images/volatility-carry-dark.png">
@@ -75,31 +75,23 @@ A single fit recovers volatility smiles, interest rates, and discrete cash divid
   <img alt="The smile crosses the displayed bid/ask bars. An implied $2.36 dividend falls between 60d and 120d. The 50% and 80% price ranges widen with expiry. At 365d, log returns below −20% and above +20% from the forward have probabilities of 28.8% and 23.4%." src="docs/images/volatility-carry.png">
 </picture>
 
-The [Python](bindings/python/examples/carry.py) and [TypeScript](bindings/wasm/examples/carry.ts) carry examples use the same [American dividend fixture](fixtures/syn_american_discrete_div.json).
+Carry examples · [Python](bindings/python/examples/carry.py) · [TypeScript](bindings/wasm/examples/carry.ts) · [American option chain](fixtures/syn_american_discrete_div.json)
 
 ## Supported contracts
 
-| Contract | Rust constructor |
-| --- | --- |
-| US equity options | `ContractSpec::linear_spot(ExerciseStyle::American)` |
-| SPX options and ETF options on SSE and SZSE | `ContractSpec::linear_spot(ExerciseStyle::European)` |
-| VIX options, CFFEX index options, and linear crypto options | `ContractSpec::linear_futures(ExerciseStyle::European, PremiumStyle::Upfront)` |
-| American futures options with upfront premiums | `ContractSpec::linear_futures(ExerciseStyle::American, PremiumStyle::Upfront)` |
-| European futures options with daily margining | `ContractSpec::linear_futures(ExerciseStyle::European, PremiumStyle::FuturesStyle)` |
-| American futures options with daily margining | `ContractSpec::linear_futures(ExerciseStyle::American, PremiumStyle::FuturesStyle)` |
-| European inverse crypto options | `ContractSpec::inverse_spot()` |
+| Contract | Exercise | Premium |
+| --- | --- | --- |
+| Linear spot | European / American | Upfront |
+| Linear futures | European / American | Upfront / Futures-style (daily margining) |
+| Inverse spot | European | Upfront (underlying units) |
 
-For futures, set `ExpiryQuotes::delivery` to the same nonblank identifier on option expiries written on one futures contract. They share a forward, a smile prior and calendar comparisons. Each omitted identifier denotes an independent delivery. All deliveries share the currency discount curve.
+For futures, only expiries with matching `delivery` IDs share a forward and are compared for calendar arbitrage.
 
 ## How it works
 
-1. **Infer carry.** Unfold uses put–call parity to estimate forwards and, where possible, discount factors from paired call and put spreads. For linear spot options, it also infers discrete cash dividends between expiries.
-
-2. **Fit an arbitrage-free surface.** A sparse convex quadratic program (QP) fits C² cubic call-price splines across all expiries. It enforces convexity across strikes and calendar ordering at fixed strike-to-forward ratios. The fit penalizes prices below the bid or above the ask, uses the available side of one-sided quotes, and gives less weight to noisy quotes.
-
-   For American options, a binomial tree estimates early exercise premiums. Unfold subtracts those premiums from the quotes and repeats the fit until the estimates stabilize or it reaches the iteration limit.
-
-3. **Recover the density and audit the fit.** The curvature of each spline and its analytic tails give the risk-neutral density. An independent audit checks that total probability is one and the mean equals the forward. It also checks monotonicity and convexity across strikes and calendar ordering across expiries.
+1. **Carry.** Put–call parity yields forwards and, where possible, discount factors. Linear spot fits infer dividends.
+2. **Surface.** A sparse convex QP fits C² cubic call-price splines under convexity and calendar constraints. Each bid or ask sets a soft bound weighted by quote quality. For American options, a binomial tree updates early exercise premiums between fits.
+3. **Distribution.** Spline curvature and analytic tails give the density. An independent no-arbitrage audit checks shape, calendar ordering, total probability, and mean.
 
 ## Development
 
