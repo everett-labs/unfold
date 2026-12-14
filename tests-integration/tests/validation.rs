@@ -1883,6 +1883,54 @@ fn test_one_sided_quotes_do_not_create_parity_pairs() {
 }
 
 #[test]
+fn test_one_sided_quotes_act_as_price_bounds_and_skip_scoring() -> Result<()> {
+    let strike = 102.5;
+    let mut quotes = Vec::new();
+    for k in [90.0, 95.0, 100.0, 105.0, 110.0] {
+        let call = 100.0 * reference_call(k / 100.0, 0.01);
+        let put = call - (100.0 - k);
+        quotes.push(Quote::call(k, call - 0.05, call + 0.05));
+        quotes.push(Quote::put(k, put - 0.05, put + 0.05));
+    }
+    let two_sided = quotes.len();
+    let chain = OptionChain::new(
+        ContractSpec::linear_spot(European),
+        0.01,
+        vec![ExpiryQuotes::new(0.25, quotes)],
+    );
+    let price = |extra: Option<Quote>| -> Result<f64> {
+        let mut input = chain.clone();
+        input.expiries[0].quotes.extend(extra);
+        let fit = unfold(&input)?;
+        assert!(fit.audit.expect("audit").passed);
+        assert_eq!(fit.diagnostics.quote_fit.n_evaluated_quotes, two_sided);
+        let expiry = fit.surface.expiry(0).expect("fitted expiry");
+        let call = expiry.european_price(Call, strike)?;
+        assert!(call.is_finite());
+        Ok(call)
+    };
+
+    let baseline = price(None)?;
+    let high = baseline + 5.0 * chain.tick;
+    let low = baseline - 5.0 * chain.tick;
+    let bid = price(Some(Quote::bid_only(Call, strike, high)))?;
+    let ask = price(Some(Quote::ask_only(Call, strike, low)))?;
+    assert_abs_diff_ne!(bid, baseline, epsilon = chain.tick);
+    assert_abs_diff_ne!(ask, baseline, epsilon = chain.tick);
+    assert_abs_diff_eq!(bid, high, epsilon = chain.tick);
+    assert_abs_diff_eq!(ask, low, epsilon = chain.tick);
+
+    // Nonbinding quotes should leave the fit within a fraction of a tick.
+    for quote in [
+        Quote::bid_only(Call, strike, low),
+        Quote::ask_only(Call, strike, high),
+    ] {
+        assert_abs_diff_eq!(price(Some(quote))?, baseline, epsilon = 0.25 * chain.tick);
+    }
+    Ok(())
+}
+
+#[test]
 fn test_reject_published_forward_on_linear_spot() {
     let mut chain = load_fixture("EXT_BIMODAL_EVENT");
     chain.expiries[0].public_forward = Some(100.0);
