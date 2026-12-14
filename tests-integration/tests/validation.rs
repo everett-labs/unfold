@@ -294,46 +294,71 @@ fn pricer_validates_the_active_strike_coordinate() -> Result<()> {
 
 #[test]
 fn pricer_inherits_fit_steps_and_overrides_only_its_own_tree() -> Result<()> {
-    let chain = load_fixture("SYN_AMERICAN_DISCRETE_DIV");
+    // A published forward and unpaired OTM quotes keep carry independent of
+    // the tree. Reprice the ITM side, where early exercise matters more.
+    let quotes = vec![
+        Quote::put(90.0, 0.70, 0.72),
+        Quote::put(95.0, 1.88, 1.90),
+        Quote::call(105.0, 2.05, 2.07),
+        Quote::call(110.0, 0.94, 0.96),
+    ];
+    let mut slice = ExpiryQuotes::new(0.05, quotes);
+    slice.public_forward = Some(100.0);
+    let chain = OptionChain::new(
+        ContractSpec::linear_futures(American, Upfront),
+        0.01,
+        vec![slice],
+    );
     let mut cfg = FitConfig::default();
-    cfg.american.min_tree_steps = 121;
+    cfg.american.min_tree_steps = 2;
     let fit = unfold_with(&chain, &cfg)?;
-    let expiry = fit
-        .surface
-        .expiry_by_label("2027-01-29")
-        .expect("listed expiry");
-    let contracts = [(Call, 95.0), (Put, 105.0), (Call, 95.0)];
+    let expiry = fit.surface.expiry(0).expect("coarse fit");
+    let contracts = [(Call, 90.0), (Put, 110.0)];
     let original = expiry.prices(&contracts)?;
-    let inherited = expiry.pricer().with_min_tree_steps(121)?;
+    let inherited = expiry.pricer().with_min_tree_steps(2)?;
     assert_eq!(original, inherited.prices(&contracts)?);
 
-    let coarse = expiry.pricer().with_min_tree_steps(2)?.price(Call, 95.0)?;
-    assert!((coarse - original[0]).abs() > 1e-5);
-    assert_eq!(expiry.prices(&contracts)?, original);
-
+    cfg.american.min_tree_steps = 300;
+    let fine = unfold_with(&chain, &cfg)?;
+    let reference = fine
+        .surface
+        .expiry(0)
+        .expect("fine fit")
+        .prices(&contracts)?;
     let pricer = expiry.pricer().with_min_tree_steps(300)?;
     let repriced = pricer.prices(&contracts)?;
-    assert!((coarse - repriced[0]).abs() > 1e-6);
+    let scale = expiry.prepaid_forward().expect("upfront futures contract");
+    let norm = pricer.normalized();
+    let log = pricer.log_moneyness();
+    let refined_log = expiry.pricer().log_moneyness().with_min_tree_steps(300)?;
     for (i, (kind, k)) in contracts.into_iter().enumerate() {
         let price = repriced[i];
-        assert!((price - original[i]).abs() < 1e-2);
+        // Refitting also adjusts the spline, so allow a tenth of a tick.
+        let error = (price - reference[i]).abs();
+        assert!(error < chain.tick / 10.0, "{kind:?} K={k}, error={error}");
+        assert!(error < (original[i] - reference[i]).abs(), "{kind:?} K={k}");
+        let x = k / expiry.forward();
+        assert!((norm.price(kind, x)? - price / scale).abs() < 1e-11);
+        assert!((log.price(kind, x.ln())? - price / scale).abs() < 1e-11);
         let european = expiry.european_price(kind, k)?;
         assert_eq!(pricer.european_price(kind, k)?, european);
         assert_eq!(pricer.price(kind, k)?, price);
-        assert_eq!(pricer.early_exercise_premium(kind, k)?, price - european);
-        assert!(price > european);
-        let x = k / expiry.forward();
+        let premium = pricer.early_exercise_premium(kind, k)?;
+        assert_eq!(premium, price - european);
+        assert!(premium > 0.0);
+        assert!(
+            (refined_log.early_exercise_premium(kind, x.ln())? - premium / scale).abs() < 1e-11
+        );
         let iv = expiry.iv(k)?.expect("active strike has a strict IV");
         let call = reference_call(x, iv * iv * expiry.maturity());
         let normalized = match kind {
             Call => call,
             Put => call + x - 1.0,
         };
-        let black = expiry.prepaid_forward().expect("upfront spot contract") * normalized;
+        let black = scale * normalized;
         assert!((black - european).abs() < 1e-8);
     }
     assert_eq!(expiry.prices(&contracts)?, original);
-    assert_eq!(expiry.price(Call, 95.0)?, original[0]);
     for steps in [0, 1, usize::MAX] {
         let error = expiry.pricer().with_min_tree_steps(steps).unwrap_err();
         assert_eq!(error.kind(), ErrorKind::InvalidInput);
@@ -395,31 +420,21 @@ fn normalized_batches_preserve_tree_overrides_and_contract_order() -> Result<()>
     let contracts = [(Put, 105.0), (Call, 95.0), (Put, 105.0)];
     let ratios = contracts.map(|(kind, k)| (kind, k / expiry.forward()));
     let logs = ratios.map(|(kind, x)| (kind, x.ln()));
-    let default_call = expiry.price(Call, 95.0)? / scale;
+    let original = expiry.prices(&contracts)?;
     let coarse = expiry.pricer().with_min_tree_steps(2)?;
-    let coarse_call = coarse.price(Call, 95.0)?;
-    for price in [
-        coarse.normalized().prices(&ratios)?[1],
-        coarse.log_moneyness().prices(&logs)?[1],
+    let expected = coarse.prices(&contracts)?;
+    // The call must distinguish the trees at the precision used for the views.
+    assert!(((expected[1] - original[1]) / scale).abs() > 1e-11);
+    for prices in [
+        coarse.normalized().prices(&ratios)?,
+        coarse.log_moneyness().prices(&logs)?,
     ] {
-        assert!((price - coarse_call / scale).abs() < 1e-11);
-        assert!((price - default_call).abs() > 1e-5);
-    }
-
-    let p = expiry.pricer().with_min_tree_steps(300)?;
-    let norm = p.normalized();
-    let log = expiry.pricer().log_moneyness().with_min_tree_steps(300)?;
-    let expected = p.prices(&contracts)?;
-    assert!((expected[1] - coarse_call).abs() > 1e-6);
-    let premium = p.early_exercise_premium(Put, 105.0)? / scale;
-    assert!(premium > 0.0);
-    assert!((log.early_exercise_premium(Put, logs[0].1)? - premium).abs() < 1e-11);
-    for prices in [norm.prices(&ratios)?, log.prices(&logs)?] {
         assert_eq!(prices.len(), expected.len());
         for (price, raw) in prices.iter().zip(&expected) {
             assert!((price - raw / scale).abs() < 1e-11);
         }
     }
+    assert_eq!(expiry.prices(&contracts)?, original);
     Ok(())
 }
 
