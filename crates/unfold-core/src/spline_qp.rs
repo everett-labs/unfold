@@ -12,470 +12,447 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//! Joint fit of cubic call price splines with analytic tails.
-//!
-//! Follow `solve_spline_qp` from the common x = K/F grid to quote targets,
-//! quadratic loss and linear constraints. The unknowns at each knot are the
-//! normalized call c and its density f = c″. Both the solver and the audit
-//! check the extrema of comparable expiry differences between knots.
+//! Fit a stiff single-expiry distribution, then jointly estimate smooth
+//! densities with continuous calendar constraints on each delivery.
 
-mod constraints;
 mod grid;
-mod objective;
+mod qp;
 mod quotes;
+mod spline;
 mod surface;
 
-use std::alloc::Layout;
-use std::sync::OnceLock;
+use std::collections::BTreeSet;
 
-use constraints::Constraints;
 use exn::bail;
-use grid::build_common_x_grid;
-pub(crate) use grid::find_subinterval_calendar_violations;
-use objective::Objective;
-use objective::SampledPrior;
-use quotes::SplineQuote;
-use quotes::quote_slacks;
+use qp::Qp;
+use qp::Row;
+use quotes::Observation;
+use quotes::expand_outside;
+use quotes::weights;
+use spline::Basis;
+pub(crate) use spline::Curve;
+pub(crate) use spline::stationary;
+pub(crate) use spline::violations;
+pub use surface::Surface;
 
+use crate::american::TerminalPrices;
+use crate::black::normalized_call_from_w;
+use crate::black::normalized_vega_sigma;
 use crate::carry::CarryCurve;
-use crate::chain::ContractSpec;
-use crate::engine::QuoteSelection;
+use crate::chain::OptionKind;
+use crate::chain::PreparedChain;
 use crate::engine::ResolvedQuoteSelection;
 use crate::engine::SolverStatus;
 use crate::error::Result;
+use crate::error::ResultContextExt;
 use crate::error::UnfoldError;
-use crate::expiry::Cumulative;
-use crate::market::CalibrationQuotes;
+use crate::expiry::CalendarPricers;
 use crate::prices::ExercisePremiums;
-use crate::prior::WingPrior;
 use crate::validation::non_negative;
 use crate::validation::positive;
 
-/// Controls how closely the fitted surface follows quotes and how smoothly it varies.
-///
-/// All numeric settings must be finite and penalty weights must be non-negative.
-/// The fit measures quote errors relative to the spread and tick size. It divides
-/// price differences from the [prior](crate::config::PriorConfig) by vega to
-/// approximate IV adjustments.
+const GAP: f64 = 1e-8;
+const LOGNORMAL: f64 = 0.002;
+
+/// Controls resolution, density smoothing and the treatment of noisy quotes.
 #[derive(Debug, Clone)]
 pub struct SplineConfig {
-    /// Target number of knots on the shared adaptive grid (default `76`, minimum `5`).
-    pub n_grid: usize,
-    /// Quadratic penalty for prices below bid or above ask (default `200`, floored at `1e-6`).
-    pub quote_l2: f64,
-    /// Linear penalty for prices below bid or above ask (default `160`).
-    pub quote_l1: f64,
-    /// Quadratic penalty for missing the midpoint of eligible OTM quotes (default `0.25`).
-    pub quote_mid_l2: f64,
-    /// Penalty for moving away from the prior's call prices (default `1`).
-    pub prior_weight: f64,
-    /// Penalty on the slope and curvature of IV adjustments across log-moneyness (default `12`).
-    pub iv_smooth: f64,
-    /// Penalty on differences in IV adjustments between comparable expiries (default `2`).
-    pub tenor_smooth: f64,
-    /// Penalty on the slope of the difference between fitted and prior densities (default `32`).
+    /// Maximum intervals per expiry (default 48, minimum 8).
+    pub max_intervals: usize,
+    /// Base penalty for density slope and curvature (default 0.2).
     pub density_smooth: f64,
-    /// Penalty on the curvature of the difference between fitted and prior densities (default
-    /// `2`).
-    pub density_curv: f64,
-    /// Penalty weight for moving away from the previous fitted surface.
-    /// Larger values favor the previous surface. The scale matches [`Self::prior_weight`].
-    ///
-    /// Defaults to `0.0`. Set a positive weight and pass the previous surface to
-    /// [`crate::Engine::fit_anchored`]. [`crate::Engine::fit`] ignores this weight.
+    /// Weight for matching deviations from Black across related expiries (default 2500).
+    pub tenor_smooth: f64,
+    /// Quote uncertainty in volatility points, added in quadrature with
+    /// the tick and half spread (default 0.05, or 0.0005 in volatility).
+    pub noise_floor_vp: f64,
+    /// Weight on normalized prices from a previous surface (default 0).
+    /// Set a positive weight to use [anchoring](crate::Engine::fit_anchored).
     pub anchor_weight: f64,
-    /// Positive floor for vega as a fraction of each expiry's ATM vega (default `0.002`).
-    pub vega_floor_ratio: f64,
-    /// Positive tolerance for feasibility and the duality gap (absolute and relative).
-    /// Defaults to `1e-10`.
+    /// Positive feasibility tolerance (default 1e-10). Gap tolerances
+    /// are the larger of this value and 1e-9.
     pub solver_tol: f64,
-    /// Maximum extra solves for calendar violations between knots (default `6`).
-    /// Zero skips refinement but keeps calendar constraints at the knots.
+    /// Maximum additional solves to certify quote losses and calendars (default 16).
+    /// Zero expands all quote losses up front and skips calendar refinement.
     pub max_cal_refinements: usize,
-    /// Exponent greater than one for the left put tail `(K/F)^alpha`.
-    /// The default `None` estimates it from the prior with the largest reference variance.
+    /// Left put power greater than one. By default, estimate per delivery.
     pub left_tail_alpha: Option<f64>,
-    /// Positive decay rate for the right call tail `exp(-lambda * K/F)`.
-    /// The default `None` estimates it from the prior with the largest reference variance.
+    /// Positive right call decay rate. By default, estimate per delivery.
     pub right_tail_lambda: Option<f64>,
-    /// Non-negative multiplier on put–call parity errors when scaling quote errors (default `1`).
-    /// Larger values reduce the influence of conflicting pairs. Zero disables this adjustment.
-    pub parity_conflict_inflate: f64,
-    /// Limiting weight multiplier for deep ITM quotes in `[0, 1]` (default `0.35`).
-    /// One disables tapering.
-    pub itm_taper: f64,
-    /// Filter OTM outliers and adapt quote, IV and density penalties when quotes conflict
-    /// (enabled by default).
-    pub auto_conflict_robust: bool,
 }
 
 impl Default for SplineConfig {
     fn default() -> Self {
         Self {
-            n_grid: 76,
-            quote_l2: 200.0,
-            quote_l1: 160.0,
-            quote_mid_l2: 0.25,
-            prior_weight: 1.0,
-            iv_smooth: 12.0,
-            tenor_smooth: 2.0,
-            density_smooth: 32.0,
-            density_curv: 2.0,
-            anchor_weight: 0.0,
-            vega_floor_ratio: 2e-3,
+            max_intervals: 48,
+            density_smooth: 0.2,
+            tenor_smooth: 2500.,
+            noise_floor_vp: 0.05,
+            anchor_weight: 0.,
             solver_tol: 1e-10,
-            max_cal_refinements: 6,
+            max_cal_refinements: 16,
             left_tail_alpha: None,
             right_tail_lambda: None,
-            parity_conflict_inflate: 1.0,
-            itm_taper: 0.35,
-            auto_conflict_robust: true,
         }
     }
 }
 
 impl SplineConfig {
-    /// Check grid dimensions, penalty weights, scaling, solver tolerance and tail parameters.
+    /// Check grid resolution, penalty weights, solver tolerance and tail parameters.
     pub fn validate(&self) -> Result<()> {
-        if self.n_grid < 5 {
-            bail!(UnfoldError::invalid_input(format!(
-                "spline.n_grid must be at least 5, got {}",
-                self.n_grid
-            )));
+        if self.max_intervals < 8
+            || std::alloc::Layout::array::<[f64; 4]>(self.max_intervals).is_err()
+        {
+            bail!(UnfoldError::invalid_input(
+                "spline.max_intervals must be at least 8 and fit in memory"
+            ));
         }
-        // Each grid point contributes a call value and a density to the solver vector.
-        if Layout::array::<[f64; 2]>(self.n_grid).is_err() {
-            bail!(UnfoldError::invalid_input(format!(
-                "spline.n_grid is too large for the solver vector, got {}",
-                self.n_grid
-            )));
-        }
-        non_negative("spline.quote_l2", self.quote_l2)?;
-        non_negative("spline.quote_l1", self.quote_l1)?;
-        non_negative("spline.quote_mid_l2", self.quote_mid_l2)?;
-        non_negative("spline.prior_weight", self.prior_weight)?;
-        non_negative("spline.iv_smooth", self.iv_smooth)?;
-        non_negative("spline.tenor_smooth", self.tenor_smooth)?;
         non_negative("spline.density_smooth", self.density_smooth)?;
-        non_negative("spline.density_curv", self.density_curv)?;
+        non_negative("spline.tenor_smooth", self.tenor_smooth)?;
+        non_negative("spline.noise_floor_vp", self.noise_floor_vp)?;
         non_negative("spline.anchor_weight", self.anchor_weight)?;
-        positive("spline.vega_floor_ratio", self.vega_floor_ratio)?;
         positive("spline.solver_tol", self.solver_tol)?;
-        if let Some(alpha) = self.left_tail_alpha {
-            if !alpha.is_finite() || alpha <= 1.0 {
-                bail!(UnfoldError::invalid_input(format!(
-                    "spline.left_tail_alpha must be finite and > 1.0, got {alpha}"
-                )));
-            }
+        if self
+            .left_tail_alpha
+            .is_some_and(|p| !p.is_finite() || p <= 1.)
+        {
+            bail!(UnfoldError::invalid_input(
+                "spline.left_tail_alpha must be finite and greater than one"
+            ));
         }
-        if let Some(lambda) = self.right_tail_lambda {
-            positive("spline.right_tail_lambda", lambda)?;
-        }
-        non_negative(
-            "spline.parity_conflict_inflate",
-            self.parity_conflict_inflate,
-        )?;
-        if !(0.0..=1.0).contains(&self.itm_taper) {
-            bail!(UnfoldError::invalid_input(format!(
-                "spline.itm_taper must be in [0, 1], got {}",
-                self.itm_taper
-            )));
+        if let Some(rate) = self.right_tail_lambda {
+            positive("spline.right_tail_lambda", rate)?;
         }
         Ok(())
     }
 }
 
-/// Normalized spline nodes and boundary conditions returned by the QP.
 pub(crate) struct SplineSolution {
-    x_grid: Vec<f64>,
-    h: Vec<f64>,
-    c_nodes: Vec<f64>,
-    f_nodes: Vec<f64>,
-    raw_min_density: f64,
-    tails: TailParameters,
+    curves: Vec<Curve>,
+    widths: Vec<f64>,
 }
 
-/// Fitted option prices and risk-neutral distributions across maturities.
-///
-/// Use [`Self::expiries`] to visit each maturity, [`Self::expiry_by_label`] to
-/// find a named one, or [`Self::carry`] for the full forward curve.
-///
-/// Each expiry uses a cubic spline for normalized European call prices. At
-/// either end the tail matches the price and slope. The fit penalizes any
-/// jump in density at the join.
-#[derive(Debug, Clone)]
-pub struct Surface {
-    carry: CarryCurve,
-    // Preserve the fit's pricing convention when the surface outlives its engine.
-    pub(crate) default_min_tree_steps: usize,
-    x_grid: Vec<f64>,
-    h: Vec<f64>,
-    /// Row-major `n_expiries x n_grid` normalized call values `c_j(x_m)`.
-    c_nodes: Vec<f64>,
-    /// Row-major densities f = c'' on the same grid as the calls.
-    f_nodes: Vec<f64>,
-    /// Minimum density of the accepted solve before clipping for pricing.
-    pub(crate) raw_min_density: f64,
-    pub(crate) cumulative: Vec<OnceLock<Cumulative>>,
-    left_slopes: Vec<f64>,
-    right_slopes: Vec<f64>,
-    prior: WingPrior,
-    spec: ContractSpec,
-    quote_selection: ResolvedQuoteSelection,
-    left_tail_alpha: f64,
-    right_tail_lambda: f64,
-    /// Strictly increasing ATM variance knots for interpolation, with prior fallback.
-    adjusted_atm_variances: Vec<f64>,
-    deliveries: Vec<surface::SurfaceDelivery>,
-    tail_delta_l: Vec<f64>,
-    tail_delta_r: Vec<f64>,
-    /// Cumulative variances used by the American tree, including zero at time zero.
-    tree_variances: Vec<f64>,
-    pub(crate) t_knots_all: Vec<f64>,
+pub(crate) struct Probe<'a> {
+    chain: &'a PreparedChain<'a>,
+    carry: &'a CarryCurve,
+    ticks: Vec<f64>,
+    cfg: &'a SplineConfig,
+    widths: Vec<f64>,
+    observations: Vec<Vec<Observation>>,
+    curves: Vec<Curve>,
 }
 
-impl Surface {
-    /// Number of distinct fitted maturities.
-    #[inline]
-    pub fn n_expiries(&self) -> usize {
-        self.maturities().len()
-    }
-
-    #[inline]
-    pub(crate) fn n_grid(&self) -> usize {
-        self.x_grid.len()
-    }
-
-    /// Times to expiry in years, in the same order as [`Self::expiries`].
-    /// Returns the same slice as [`CarryCurve::maturities`].
-    #[inline]
-    pub fn maturities(&self) -> &[f64] {
-        self.carry.maturities()
-    }
-
-    /// Forward prices, rates and dividends in the same expiry order as [`Self::maturities`].
-    #[inline]
-    pub fn carry(&self) -> &CarryCurve {
-        &self.carry
-    }
-
-    #[inline]
-    pub(crate) fn x_grid(&self) -> &[f64] {
-        &self.x_grid
-    }
-
-    #[inline]
-    pub(crate) fn c_nodes(&self) -> &[f64] {
-        &self.c_nodes
-    }
-
-    #[inline]
-    pub(crate) fn f_nodes(&self) -> &[f64] {
-        &self.f_nodes
-    }
-
-    #[inline]
-    pub(crate) fn left_slopes(&self) -> &[f64] {
-        &self.left_slopes
-    }
-
-    #[inline]
-    pub(crate) fn right_slopes(&self) -> &[f64] {
-        &self.right_slopes
-    }
-
-    /// Contract conventions used to fit and reprice the chain.
-    #[inline]
-    pub fn spec(&self) -> ContractSpec {
-        self.spec
-    }
-
-    /// The [`QuoteSelection::All`] or [`QuoteSelection::OtmOnly`] used for this fit
-    /// and subsequent quote evaluation.
-    pub fn quote_selection(&self) -> QuoteSelection {
-        match self.quote_selection {
-            ResolvedQuoteSelection::All => QuoteSelection::All,
-            ResolvedQuoteSelection::OtmOnly => QuoteSelection::OtmOnly,
-        }
-    }
-
-    pub(crate) fn resolved_quote_selection(&self) -> ResolvedQuoteSelection {
-        self.quote_selection
-    }
-
-    #[inline]
-    pub(crate) fn left_tail_alpha(&self) -> f64 {
-        self.left_tail_alpha
-    }
-
-    #[inline]
-    pub(crate) fn right_tail_lambda(&self) -> f64 {
-        self.right_tail_lambda
-    }
-}
-
-/// QP columns for each expiry are [c at every knot, f at every knot], where f = c''.
-/// Quote slacks follow the last expiry. The prior and output use separate row-major arrays.
-#[derive(Clone, Copy)]
-struct SplineGrid<'a> {
-    x: &'a [f64],
-    h: &'a [f64],
-    n_expiries: usize,
-    calendar_pairs: &'a [(usize, usize)],
-}
-
-#[derive(Clone, Copy)]
-struct CallBasis {
-    left: usize,
-    weights: [f64; 4],
-}
-
-impl SplineGrid<'_> {
-    fn call(self, expiry: usize, knot: usize) -> usize {
-        2 * expiry * self.x.len() + knot
-    }
-
-    fn density(self, expiry: usize, knot: usize) -> usize {
-        self.call(expiry, knot) + self.x.len()
-    }
-
-    fn first_slack(self) -> usize {
-        2 * self.n_expiries * self.x.len()
-    }
-
-    /// Each expiry occupies one block of calls followed by densities. Ignore
-    /// the trailing quote slacks and clip small negative density residuals
-    /// before checking the calendar or integrating probability.
-    /// Return the minimum density before clipping for this solve alone.
-    fn unpack_nodes(self, solution: &[f64], calls: &mut [f64], densities: &mut [f64]) -> f64 {
-        let mut raw_min = f64::INFINITY;
-        let m = self.x.len();
-        let blocks = solution[..self.first_slack()].chunks_exact(2 * m);
-        let rows = calls.chunks_exact_mut(m).zip(densities.chunks_exact_mut(m));
-        for (block, (call_row, density_row)) in blocks.zip(rows) {
-            let (c, f) = block.split_at(m);
-            call_row.copy_from_slice(c);
-            for (density, &value) in density_row.iter_mut().zip(f) {
-                raw_min = raw_min.min(value);
-                *density = value.max(0.0);
+impl<'a> Probe<'a> {
+    pub(crate) fn fit(
+        chain: &'a PreparedChain<'a>,
+        carry: &'a CarryCurve,
+        premiums: ExercisePremiums<'a>,
+        cfg: &'a SplineConfig,
+        selection: ResolvedQuoteSelection,
+    ) -> Result<Self> {
+        let (obs, widths) = quotes::observations(chain, carry, premiums, selection, cfg)?;
+        let grids = grid::grids(chain, &obs, &widths, cfg)?;
+        let curves = grids
+            .into_iter()
+            .enumerate()
+            .map(|(j, grid)| {
+                let mut qp = Qp::default();
+                let basis = Basis::new(&mut qp, grid.knots, grid.power, grid.rate);
+                basis.regularize(&mut qp, widths[j], 1., LOGNORMAL);
+                let mut loss = vec![];
+                for o in &obs[j] {
+                    let noise = o.probe_noise();
+                    let price = basis.call(o.x) * (carry.premium_scale(j) / noise);
+                    if let Some(b) = o.bid {
+                        loss.push((Row::constant(b / noise) - price.clone(), 1.));
+                    }
+                    if let Some(a) = o.ask {
+                        loss.push((price.clone() - Row::constant(a / noise), 1.));
+                    }
+                    if let Some((m, strength)) = o.midpoint {
+                        let r = price - Row::constant(m / noise);
+                        loss.push((r.clone(), strength * 0.5));
+                        loss.push((r * -1., strength * 0.5));
+                    }
+                }
+                let x = qp
+                    .probe(loss)
+                    .with_context(|| format!("distribution probe failed at expiry {j}"))?;
+                Ok(basis.solve(&x))
+            })
+            .collect::<Result<_>>()?;
+        let mut ticks = obs
+            .iter()
+            .map(|rows| rows.iter().map(|o| o.tick).fold(f64::INFINITY, f64::min))
+            .collect::<Vec<_>>();
+        // Width estimation guarantees a usable midpoint in every delivery.
+        // Empty maturities borrow only their own delivery's finest tick.
+        for delivery in chain.calendar.groups() {
+            let group = delivery.expiries();
+            let finest = group
+                .iter()
+                .map(|&j| ticks[j])
+                .fold(f64::INFINITY, f64::min);
+            for &j in group {
+                if obs[j].is_empty() {
+                    ticks[j] = finest;
+                }
             }
         }
-        raw_min
+        Ok(Self {
+            chain,
+            carry,
+            ticks,
+            cfg,
+            widths,
+            observations: obs,
+            curves,
+        })
     }
 
-    fn contains(self, x: f64) -> bool {
-        x >= self.x[0] && x <= self.x[self.x.len() - 1]
-    }
-
-    /// Cubic interpolation at x = K/F. The right endpoint belongs to the last interval.
-    fn basis(self, x: f64) -> CallBasis {
-        let left = grid::interval(self.x, x);
-        let h = self.h[left];
-        let t = (x - self.x[left]) / h;
-        let u = 1.0 - t;
-        let scale = h * h / 6.0;
-        CallBasis {
-            left,
-            weights: [u, t, scale * (u * u * u - u), scale * (t * t * t - t)],
+    pub(crate) fn into_solution(self) -> SplineSolution {
+        SplineSolution {
+            curves: self.curves,
+            widths: self.widths,
         }
     }
 
-    fn call_terms(self, expiry: usize, basis: CallBasis) -> [(usize, f64); 4] {
-        let i = basis.left;
-        let [c0, c1, f0, f1] = basis.weights;
-        [
-            (self.call(expiry, i), c0),
-            (self.call(expiry, i + 1), c1),
-            (self.density(expiry, i), f0),
-            (self.density(expiry, i + 1), f1),
-        ]
+    pub(crate) fn solve(
+        self,
+        anchor: Option<&Surface>,
+        surface: impl Fn(SplineSolution, CarryCurve) -> Surface,
+    ) -> Result<(Surface, SolverStatus)> {
+        let probe = &self.curves;
+        let obs = &self.observations;
+        let carry = self.carry;
+        let cfg = self.cfg;
+        let targets = surface::AnchorTarget::resolve(anchor, self.chain);
+        let mut qp = Qp::default();
+        let mut pending = vec![];
+        // One-sided bounds constrain price but do not establish two-sided
+        // smile support. Use the same range for density and tenor smoothing.
+        let quoted = obs
+            .iter()
+            .map(|rows| {
+                // Include the forward even if only one wing is quoted.
+                rows.iter()
+                    .filter(|o| o.bid.is_some() && o.ask.is_some())
+                    .map(|o| o.x.ln())
+                    .fold((0_f64, 0_f64), |(lo, hi), x| (lo.min(x), hi.max(x)))
+            })
+            .collect::<Vec<_>>();
+        let bases = probe
+            .iter()
+            .enumerate()
+            .map(|(j, pilot)| {
+                let basis = Basis::around(&mut qp, pilot, carry.premium_scale(j) / self.ticks[j]);
+                let (weights, roughness) = weights(
+                    &obs[j],
+                    &probe[j],
+                    carry.premium_scale(j),
+                    self.widths[j],
+                    cfg.density_smooth,
+                );
+                basis.regularize(&mut qp, self.widths[j], roughness, LOGNORMAL);
+                basis.density_smooth(&mut qp, self.widths[j], roughness, quoted[j]);
+                if let Some(target) = targets[j] {
+                    let weight = cfg.anchor_weight / pilot.breaks().len() as f64;
+                    let variance = self.widths[j].powi(2);
+                    let floor = 0.002 * normalized_vega_sigma(1., variance, carry.times[j]);
+                    for &x in pilot.breaks() {
+                        let scale = normalized_vega_sigma(x, variance, carry.times[j]).max(floor);
+                        qp.penalty(
+                            basis.call(x) - Row::constant(target.call(x)),
+                            weight / scale.powi(2),
+                        );
+                    }
+                }
+                for (o, weight) in obs[j].iter().zip(weights) {
+                    o.loss(
+                        &mut qp,
+                        &mut pending,
+                        basis.call(o.x) * carry.premium_scale(j),
+                        probe[j].call(o.x) * carry.premium_scale(j),
+                        weight,
+                    );
+                }
+                basis
+            })
+            .collect::<Vec<_>>();
+        let pairs = carry.calendar.pairs();
+        let compare = |qp: &mut Qp, i: usize, j: usize, x| {
+            let scale = carry.premium_scale(i) / self.ticks[i];
+            qp.le(bases[i].call(x) * scale, bases[j].call(x) * scale);
+        };
+        for &(i, j) in pairs {
+            // Compare time value *adjustments* at matching distances from
+            // each forward. A flat smile at the reference has zero cost.
+            let adjustment = |j: usize, z: f64| {
+                let w = self.widths[j];
+                let x = (z * w).exp();
+                let reference = normalized_call_from_w(x, w * w);
+                (bases[j].call(x) - Row::constant(reference)) * (1. / w)
+            };
+            let proximity = carry.times[i] / carry.times[j];
+            for step in -4..=4 {
+                let z = step as f64 / 2.;
+                let a = adjustment(i, z);
+                let b = adjustment(j, z);
+                let gap = |j: usize| {
+                    let (lo, hi) = quoted[j];
+                    (lo / self.widths[j] - z)
+                        .max(z - hi / self.widths[j])
+                        .max(0.)
+                };
+                // When neither expiry observes this part of the smile,
+                // remove the common free displacement from the reference.
+                let distance = gap(i).min(gap(j));
+                let weight = 0.5 * cfg.tenor_smooth * proximity;
+                let shared = if self.chain.spec.is_american() {
+                    1. / (1. + distance.powi(2))
+                } else {
+                    1.
+                };
+                qp.penalty(a.clone() - b.clone(), weight * shared);
+                if shared < 1. {
+                    qp.penalty(a, weight * (1. - shared));
+                    qp.penalty(b, weight * (1. - shared));
+                }
+            }
+            // Seed with the pilot's active cuts only. Each solve below
+            // rechecks every knot, tail join and interior extremum.
+            for (x, gap) in violations(&probe[i], &probe[j], GAP) {
+                if !gap.is_finite() {
+                    bail!(UnfoldError::solver_failure(
+                        "nonfinite pilot calendar extremum"
+                    ));
+                }
+                compare(&mut qp, i, j, x);
+            }
+        }
+
+        if cfg.max_cal_refinements == 0 {
+            // No later active-set pass is available to expand these rows.
+            for loss in pending.drain(..) {
+                loss.expand(&mut qp);
+            }
+        }
+        for round in 0..=cfg.max_cal_refinements {
+            let (solution, status) = qp
+                .solve(cfg.solver_tol)
+                .with_context(|| format!("joint distribution solve {round}"))?;
+            let curves = bases.iter().map(|b| b.solve(&solution)).collect::<Vec<_>>();
+            let mut cuts = expand_outside(&mut qp, &mut pending, &solution);
+            for &(i, j) in pairs {
+                for (x, gap) in violations(&curves[i], &curves[j], GAP) {
+                    if !gap.is_finite() {
+                        bail!(UnfoldError::solver_failure("nonfinite calendar extremum"));
+                    }
+                    compare(&mut qp, i, j, x);
+                    cuts += 1;
+                }
+            }
+            if cuts > 0 && cfg.max_cal_refinements > 0 {
+                continue;
+            }
+            let candidate = surface(
+                SplineSolution {
+                    curves,
+                    widths: self.widths.clone(),
+                },
+                carry.clone(),
+            );
+            // Exercise depends on the final smile and ATM variance clock.
+            // Reprice only after the quote and continuous-calendar cuts settle.
+            if cfg.max_cal_refinements == 0
+                || !self.chain.spec.is_american()
+                || self.chain.spec.is_futures()
+                || self.chain.expiries.len() == 1
+                || self.fixed_strike_cuts(&mut qp, &bases, &candidate)? == 0
+            {
+                return Ok((candidate, status));
+            }
+        }
+        bail!(UnfoldError::solver_failure(
+            "distribution certification limit reached"
+        ))
     }
-}
 
-#[derive(Clone, Copy)]
-struct TailParameters {
-    alpha: f64,
-    lambda: f64,
-}
-
-/// Fit all expiries jointly on a common grid of normalized strikes x = K/F.
-pub(crate) fn solve_spline_qp(
-    market: &CalibrationQuotes<'_>,
-    prior: &WingPrior,
-    cfg: &SplineConfig,
-    quote_selection: ResolvedQuoteSelection,
-    anchor: Option<&Surface>,
-) -> Result<(SplineSolution, SolverStatus)> {
-    let chain = market.chain;
-    let carry = market.carry;
-    let spec = chain.spec;
-    let n = carry.maturities().len();
-    let penalties = quotes::effective_penalties(cfg, market, quote_selection);
-
-    let x_grid = build_common_x_grid(chain, carry, prior, cfg.n_grid)?;
-    let m = x_grid.len();
-    let h: Vec<_> = x_grid.windows(2).map(|pair| pair[1] - pair[0]).collect();
-    let grid = SplineGrid {
-        x: &x_grid,
-        h: &h,
-        n_expiries: n,
-        calendar_pairs: carry.calendar.pairs(),
-    };
-
-    let sampled = SampledPrior::new(grid, carry.maturities(), prior, cfg.vega_floor_ratio);
-    let tails = sampled.tails(grid, cfg)?;
-    let quotes = quotes::collect_quotes(market, grid, &penalties, quote_selection);
-    let n_slacks = quote_slacks(grid.first_slack(), &quotes).count();
-
-    let targets = surface::AnchorTarget::resolve(anchor, chain);
-    let (p, q) = Objective::build(
-        grid, &sampled, &quotes, n_slacks, &penalties, &targets, tails,
-    );
-    let mut constraints = Constraints::new(grid, tails, n_slacks);
-    if let ExercisePremiums::Stripped(premiums) = market.premiums {
-        if spec.is_american() && !spec.is_futures() && n > 1 {
-            constraints.american_calendars(grid, chain, carry, premiums);
+    fn fixed_strike_cuts(
+        &self,
+        qp: &mut Qp,
+        bases: &[Basis],
+        candidate: &Surface,
+    ) -> Result<usize> {
+        let carry = self.carry;
+        // Match the audit, which covers every listed contract on both rights.
+        let tick = self
+            .chain
+            .rows
+            .iter()
+            .map(|r| r.tick)
+            .fold(f64::INFINITY, f64::min);
+        let tolerance =
+            CalendarPricers::tolerance(carry.s0, tick, CalendarPricers::DEFAULT_TOLERANCE);
+        let mut cache = TerminalPrices::new(candidate);
+        let pricers = candidate
+            .expiries()
+            .map(CalendarPricers::new)
+            .collect::<Result<Vec<_>>>()?;
+        let listed = self
+            .chain
+            .expiries
+            .iter()
+            .map(|expiry| {
+                expiry
+                    .quotes
+                    .iter()
+                    .map(|q| q.strike.to_bits())
+                    .collect::<BTreeSet<_>>()
+            })
+            .collect::<Vec<_>>();
+        let mut cuts = 0;
+        for (i, pair) in listed.windows(2).enumerate() {
+            let j = i + 1;
+            let tick = self.ticks[i].min(self.ticks[j]);
+            // Both rights are comparable even if only one was quoted.
+            for &bits in pair[0].intersection(&pair[1]) {
+                let k = f64::from_bits(bits);
+                for kind in [OptionKind::Call, OptionKind::Put] {
+                    let (near, far) = pricers[i].compare(
+                        &pricers[j],
+                        kind,
+                        k,
+                        tolerance,
+                        0.,
+                        Some(&mut cache),
+                    )?;
+                    let gap = near - far;
+                    if gap <= tolerance {
+                        continue;
+                    }
+                    // A change in the European price also changes the exercise
+                    // premium. Estimate that response over the gap to close.
+                    let a = pricers[i].slope(kind, k, near, gap)?;
+                    let b = pricers[j].slope(kind, k, far, gap)?;
+                    if a == 0. && b == 0. {
+                        bail!(UnfoldError::solver_failure(
+                            "fixed-strike prices are insensitive to the fitted curves"
+                        ));
+                    }
+                    let movement = |j: usize, slope: f64| {
+                        let x = k / carry.f[j];
+                        (bases[j].call(x) - Row::constant(candidate.curve(j).call(x)))
+                            * (carry.a[j] * slope / tick)
+                    };
+                    qp.le(movement(i, a) + Row::constant(gap / tick), movement(j, b));
+                    cuts += 1;
+                }
+            }
         }
+        Ok(cuts)
     }
-    constraints.quote_spreads(grid, &quotes);
-
-    // Refine only the calendar inequalities. The objective and all earlier rows stay fixed.
-    let mut c_nodes = vec![0.0_f64; n * m];
-    let mut f_nodes = vec![0.0_f64; n * m];
-    let mut refinements = 0;
-    let (final_status, raw_min_density) = loop {
-        let (solution, status) = constraints.solve(&p, &q, cfg.solver_tol)?;
-        let raw_min = grid.unpack_nodes(&solution, &mut c_nodes, &mut f_nodes);
-
-        if refinements == cfg.max_cal_refinements {
-            break (status, raw_min);
-        }
-        let new_cuts = find_subinterval_calendar_violations(
-            &x_grid,
-            &c_nodes,
-            &f_nodes,
-            grid.calendar_pairs,
-            1e-7,
-        );
-        if new_cuts.is_empty() {
-            break (status, raw_min);
-        }
-        for (near, far, x) in new_cuts {
-            constraints.calendar_cut(grid, near, far, x);
-        }
-        refinements += 1;
-    };
-
-    let spline = SplineSolution {
-        x_grid,
-        h,
-        c_nodes,
-        f_nodes,
-        raw_min_density,
-        tails,
-    };
-    Ok((spline, final_status))
 }
 
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;

@@ -30,7 +30,6 @@ use serde::ser::Error;
 
 use crate::error::Result;
 use crate::error::UnfoldError;
-use crate::prices::EuropeanPrice;
 use crate::prices::EuropeanSpread;
 use crate::prices::ExercisePremiums;
 use crate::prices::RawPrice;
@@ -576,7 +575,7 @@ impl OptionChain {
         let expiries = self.validated_expiries()?;
         let mut rows = Vec::with_capacity(expiries.iter().map(|e| e.quotes.len()).sum());
         let mut pairs = Vec::with_capacity(expiries.len());
-        for (j, expiry) in expiries.iter().enumerate() {
+        for expiry in &expiries {
             // Positive finite strikes sort in the same order as their unsigned bits.
             let mut by_strike = BTreeMap::new();
             for quote in &expiry.quotes {
@@ -590,7 +589,6 @@ impl OptionChain {
                     }
                 }
                 rows.push(Row {
-                    expiry: j,
                     strike: quote.strike,
                     kind: quote.kind,
                     bid: quote.bid.map(RawPrice::new),
@@ -659,22 +657,6 @@ impl PreparedChain<'_> {
     ) -> EuropeanSpread {
         self.raw_spread(row).strip_exercise(premiums.at(row))
     }
-
-    pub(crate) fn european_bid(
-        &self,
-        row: usize,
-        premiums: ExercisePremiums<'_>,
-    ) -> Option<EuropeanPrice> {
-        Some(self.rows[row].bid?.strip_exercise(premiums.at(row)))
-    }
-
-    pub(crate) fn european_ask(
-        &self,
-        row: usize,
-        premiums: ExercisePremiums<'_>,
-    ) -> Option<EuropeanPrice> {
-        Some(self.rows[row].ask?.strip_exercise(premiums.at(row)))
-    }
 }
 
 /// Indices into the unfiltered row and exercise-premium arrays.
@@ -686,7 +668,6 @@ pub(crate) struct StrikePair {
 }
 
 pub(crate) struct Row {
-    pub expiry: usize,
     pub strike: f64,
     pub kind: OptionKind,
     pub bid: Option<RawPrice>,

@@ -121,7 +121,7 @@ class Expiry:
         """
 
     def iv_smoothed(self, strike: float) -> float:
-        """Return IV for a positive strike, blending in the wing prior when time value is low."""
+        """Return IV for a positive strike, blending in a flat wing IV matched to the fitted smile when time value is low."""
 
     def total_variance(self, strike: float) -> float | None:
         """Return iv(strike) squared times maturity, or None if IV is unavailable."""

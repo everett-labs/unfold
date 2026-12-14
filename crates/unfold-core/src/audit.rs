@@ -23,11 +23,15 @@ use crate::american::TerminalPrices;
 use crate::chain::OptionChain;
 use crate::chain::OptionKind;
 use crate::error::Result;
+use crate::expiry::CalendarPricers;
 use crate::expiry::Expiry;
-use crate::expiry::Pricer;
+use crate::expiry::resolve_density;
 use crate::spline_qp::Surface;
-use crate::spline_qp::find_subinterval_calendar_violations;
+use crate::spline_qp::stationary;
+use crate::spline_qp::violations;
 use crate::validation::non_negative;
+
+pub(crate) const DEFAULT_SHAPE_TOLERANCE: f64 = 1e-6;
 
 /// Shape, distribution and calendar checks returned in [`Fit::audit`](crate::Fit::audit).
 ///
@@ -39,7 +43,7 @@ use crate::validation::non_negative;
 pub struct AuditReport {
     /// True when every check that ran passed its tolerance.
     pub passed: bool,
-    /// Finiteness, slope bounds, convexity and slope continuity at the tail joins.
+    /// Finiteness, nonnegative prices, slope bounds, convexity and continuity at both joins.
     pub shape: ShapeAudit,
     /// Probability mass and first moment across all expiries.
     pub distribution: DistributionAudit,
@@ -53,34 +57,38 @@ pub struct AuditReport {
 /// Monotonicity and convexity of the normalized European-equivalent call curve.
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 pub struct ShapeAudit {
-    /// True if nodes and boundary slopes are finite and shape violations are within tolerance.
+    /// True if each curve is finite at positive strikes, its density is bounded
+    /// below and shape violations are within tolerance. Negative premiums
+    /// or densities outside the query roundoff bounds always fail, even
+    /// when the requested audit tolerance is looser.
     pub passed: bool,
     /// Allowed deviation from nonnegative curvature and the slope bounds `[-1, 0]`,
-    /// and the largest allowed absolute slope jump at either analytic tail.
+    /// and in the price, slope and density at each analytic tail join.
     pub tolerance: f64,
-    /// Whether all fitted price and density nodes are finite.
+    /// Whether fitted prices, slopes and densities are finite.
     pub all_finite: bool,
-    /// Smallest left boundary slope across expiries.
+    /// Smallest slope across all expiries and strikes, including tail limits.
     pub min_slope: f64,
-    /// Largest right boundary slope across expiries.
+    /// Largest slope across all expiries and strikes, including tail limits.
     pub max_slope: f64,
-    /// Magnitude of the most negative density node in the final solve before
-    /// clipping, or zero if all nodes were nonnegative. Compared with [`Self::tolerance`].
+    /// Magnitude of the most negative raw density at knots and tail joins,
+    /// or zero if all are nonnegative. An unbounded negative density as strike
+    /// approaches zero fails [`Self::passed`] independently of this finite measure.
     pub max_butterfly_violation: f64,
 }
 
 /// Probability mass and first moment of the terminal price ratio `S_T / F`.
 ///
-/// Both integrals use the spline density and its analytic tails before probability
-/// normalization. Slope jumps at the joins are checked separately by [`ShapeAudit`].
+/// Both integrals use the raw density, including analytic tails, before treatment of
+/// solver residuals or normalization. [`ShapeAudit`] checks both joins separately.
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 pub struct DistributionAudit {
     /// True if both errors are within tolerance at every expiry.
     pub passed: bool,
     /// Absolute tolerance for both moment errors.
     pub tolerance: f64,
-    /// Minimum density node after clipping, as used for integration. See
-    /// [`ShapeAudit::max_butterfly_violation`] for the pre-clipping check.
+    /// Minimum knot density after resolving solver residuals at zero, as in
+    /// [`crate::Distribution`]. [`ShapeAudit::max_butterfly_violation`] uses the raw values.
     pub min_density: f64,
     /// Largest absolute deviation of integrated probability from one.
     pub max_mass_error: f64,
@@ -90,7 +98,7 @@ pub struct DistributionAudit {
 
 /// Ordering of normalized European-equivalent calls at fixed `K / F`.
 ///
-/// Check knots, interior extrema and samples in both tails for consecutive maturities
+/// Check all knots, interior extrema and both analytic tails for consecutive maturities
 /// on the same underlying. Futures comparisons require the same explicit delivery
 /// and may span other deliveries. With no comparable pairs both results are `None`.
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
@@ -162,7 +170,7 @@ pub struct AmericanCalendarWorst {
 
 /// Check a fitted surface for shape, distribution and calendar violations.
 ///
-/// `tol` applies to shape (including slope jumps at the tail joins) and normalized
+/// `tol` applies to shape (including price, slope and density at the joins) and normalized
 /// calendar checks. The mass and first moment each have a fixed absolute tolerance of `1e-4`.
 ///
 /// For American spot options, `american_tol` sets a minimum tolerance in premium
@@ -197,8 +205,7 @@ pub(crate) fn audit_validated(
     american_tol: f64,
     cache: Option<&mut TerminalPrices<'_>>,
 ) -> Result<AuditReport> {
-    let distribution = audit_distribution(surface);
-    let shape = audit_shape(surface, tol);
+    let (shape, distribution) = audit_curves(surface, tol);
     let multiple = surface.n_expiries() > 1;
     let calendar = multiple.then(|| audit_calendar(surface, tol));
     let spec = surface.spec();
@@ -220,155 +227,138 @@ pub(crate) fn audit_validated(
     })
 }
 
-struct TailMoments {
-    left_mass: f64,
-    left_mean: f64,
-    right_mass: f64,
-    right_mean: f64,
-}
+/// Differentiate the actual price polynomials and integrate the raw
+/// density. Using the query CDF here would hide mass and convexity errors.
+fn audit_curves(surface: &Surface, tolerance: f64) -> (ShapeAudit, DistributionAudit) {
+    let mut all_finite = true;
+    let mut tails_valid = true;
+    let mut min_premium = 0.0_f64;
+    let mut min_slope = -1.0_f64;
+    let mut max_slope = 0.0_f64;
+    let mut min_density = f64::INFINITY;
+    let mut max_mass_error = 0.0_f64;
+    let mut max_mean_error = 0.0_f64;
 
-// Integrate the power-law put and exponential call densities evaluated by
-// Surface::normalized_density. The masses also give the Robin slope targets.
-fn tail_moments(surface: &Surface, j: usize) -> TailMoments {
-    let grid = surface.x_grid();
-    let last = grid.len() - 1;
-    let calls = surface.calls_at(j);
-    let alpha = surface.left_tail_alpha();
-    let lambda = surface.right_tail_lambda();
-    // Clip negative time value as in Cumulative::new, but preserve invalid inputs.
-    let clip = |v: f64| if v.is_finite() { v.max(0.0) } else { v };
-    let p0 = clip(calls[0] - (1.0 - grid[0]));
-    let c_end = clip(calls[last]);
-    TailMoments {
-        left_mass: alpha * p0 / grid[0],
-        left_mean: p0 * (alpha - 1.0),
-        right_mass: lambda * c_end,
-        right_mean: c_end * (1.0 + lambda * grid[last]),
+    for j in 0..surface.n_expiries() {
+        let curve = surface.curve(j);
+        let grid = curve.breaks();
+        let (l, r) = (grid[0], grid[grid.len() - 1]);
+        let (power, rate) = curve.tails();
+        let left = power * curve.put / l;
+        let right = rate * curve.right;
+        let mut mass = left + right;
+        let mut mean = (power - 1.0) * curve.put + curve.right * (1.0 + rate * r);
+
+        // The power-law put and exponential call have monotone derivatives
+        // outside the joins, so their extrema are at the joins or limits.
+        // For power below two, x^(power - 2) diverges at zero. Even a
+        // negative put within solver tolerance makes density unbounded below.
+        tails_valid &= power >= 2.0 || curve.put >= 0.0;
+        // The grid straddles the forward. The smallest tail premiums
+        // are therefore attained at the joins or at the zero limits.
+        min_premium = min_premium.min(curve.put).min(curve.right);
+        let tails = [
+            (l, 1.0 - l + curve.put, left - 1.0, left * (power - 1.0) / l),
+            (r, curve.right, -right, rate * right),
+        ];
+        for (x, call, slope, density) in tails {
+            all_finite &= [call, slope, density].into_iter().all(f64::is_finite);
+            tails_valid &= (curve.call(x) - call).abs() <= tolerance
+                && (curve.slope(x) - slope).abs() <= tolerance
+                && (curve.density(x) - density).abs() <= tolerance;
+            min_slope = min_slope.min(slope);
+            max_slope = max_slope.max(slope);
+            min_density = min_density.min(density);
+        }
+
+        for (knots, &[a, b, c, d]) in grid.windows(2).zip(&curve.pieces) {
+            let h = knots[1] - knots[0];
+            let f0 = 2.0 * c / (h * h);
+            let f1 = (2.0 * c + 6.0 * d) / (h * h);
+            all_finite &= f0.is_finite() && f1.is_finite();
+            // Slopes within tolerance can still let time value dip below
+            // zero between knots. Check extrema of call and parity put.
+            for u in [0.0, 1.0].into_iter().chain(
+                [b, b + h]
+                    .into_iter()
+                    .flat_map(|s| stationary(3.0 * d, 2.0 * c, s))
+                    .filter(|&u| u > 0.0 && u < 1.0),
+            ) {
+                let call = ((d * u + c) * u + b) * u + a;
+                let put = call - (1.0 - (knots[0] + h * u));
+                all_finite &= call.is_finite() && put.is_finite();
+                min_premium = min_premium.min(call).min(put);
+            }
+            min_density = min_density.min(f0).min(f1);
+            // A quadratic slope can turn only at a zero of the linear density.
+            let turn = if d == 0.0 {
+                None
+            } else {
+                let u = -c / (3.0 * d);
+                (u > 0.0 && u < 1.0).then_some(u)
+            };
+            for u in [0.0, 1.0].into_iter().chain(turn) {
+                let slope = (b + (2.0 * c + 3.0 * d * u) * u) / h;
+                all_finite &= slope.is_finite();
+                min_slope = min_slope.min(slope);
+                max_slope = max_slope.max(slope);
+            }
+            let area = h * (f0 + f1) / 2.0;
+            mass += area;
+            mean += knots[0] * area + h * h * (f0 + 2.0 * f1) / 6.0;
+        }
+        // f64::max discards NaNs, so fail explicitly on an invalid integral.
+        let error = |v: f64| {
+            if v.is_finite() {
+                (v - 1.0).abs()
+            } else {
+                f64::INFINITY
+            }
+        };
+        max_mass_error = max_mass_error.max(error(mass));
+        max_mean_error = max_mean_error.max(error(mean));
     }
-}
-
-fn audit_shape(surface: &Surface, tolerance: f64) -> ShapeAudit {
-    let all_finite = surface
-        .c_nodes()
-        .iter()
-        .chain(surface.f_nodes())
-        .all(|v| v.is_finite());
-    // Curvature is linear between knots. For a convex call curve the extreme
-    // slopes occur at the left and right boundaries.
-    let max_butterfly_violation = (-surface.raw_min_density).max(0.0);
-    let min_slope = surface
-        .left_slopes()
-        .iter()
-        .copied()
-        .fold(f64::INFINITY, f64::min);
-    let max_slope = surface
-        .right_slopes()
-        .iter()
-        .copied()
-        .fold(f64::NEG_INFINITY, f64::max);
-    let tails_match = (0..surface.n_expiries()).all(|j| {
-        let tails = tail_moments(surface, j);
-        let left_jump = (1.0 + surface.left_slopes()[j]) - tails.left_mass;
-        let right_jump = -surface.right_slopes()[j] - tails.right_mass;
-        left_jump.abs() <= tolerance && right_jump.abs() <= tolerance
-    });
-    let passed = all_finite
-        && tails_match
-        && surface.raw_min_density.is_finite()
-        && max_butterfly_violation <= tolerance
-        && min_slope.is_finite()
-        && max_slope.is_finite()
-        && min_slope >= -1.0 - tolerance
-        && max_slope <= tolerance;
-
-    ShapeAudit {
-        passed,
+    let max_butterfly_violation = (-min_density).max(0.0);
+    let resolved_min_density = resolve_density(min_density);
+    let shape = ShapeAudit {
+        passed: all_finite
+            && tails_valid
+            && min_premium >= -tolerance
+            && surface.resolve_zero(min_premium) >= 0.0
+            && resolved_min_density >= 0.0
+            && max_butterfly_violation <= tolerance
+            && min_slope >= -1.0 - tolerance
+            && max_slope <= tolerance,
         tolerance,
         all_finite,
         min_slope,
         max_slope,
         max_butterfly_violation,
-    }
-}
-
-fn audit_distribution(surface: &Surface) -> DistributionAudit {
-    let grid = surface.x_grid();
-    let min_density = surface
-        .f_nodes()
-        .iter()
-        .copied()
-        .fold(f64::INFINITY, f64::min);
-    let mut max_mass_error = 0.0_f64;
-    let mut max_mean_error = 0.0_f64;
-    // f64::max would otherwise discard NaN and hide a failed integration.
-    let error = |value: f64| {
-        if value.is_finite() {
-            (value - 1.0).abs()
-        } else {
-            f64::INFINITY
-        }
     };
-    for j in 0..surface.n_expiries() {
-        // Audit raw moments before the CDF normalizes away small mass errors.
-        let mut interior_mass = 0.0;
-        let mut interior_mean = 0.0;
-        for (i, knots) in grid.windows(2).enumerate() {
-            let segment = surface.segment(j, i);
-            interior_mass += segment.mass();
-            interior_mean += segment.first_moment(knots[0], knots[1]);
-        }
-
-        let tails = tail_moments(surface, j);
-        let mass = tails.left_mass + interior_mass + tails.right_mass;
-        let mean = tails.left_mean + interior_mean + tails.right_mean;
-        max_mass_error = max_mass_error.max(error(mass));
-        max_mean_error = max_mean_error.max(error(mean));
-    }
-
     let tolerance = 1e-4;
-    DistributionAudit {
+    let distribution = DistributionAudit {
         passed: max_mass_error <= tolerance && max_mean_error <= tolerance,
         tolerance,
-        min_density,
+        min_density: resolved_min_density,
         max_mass_error,
         max_mean_error,
-    }
+    };
+    (shape, distribution)
 }
 
-/// Compare normalized calls at fixed x = K/F. A positive near − far gap
-/// is a calendar inversion. Inside each interval it can peak only at a
-/// stationary point or at one of the two knots.
+/// Compare only consecutive expiries in a delivery. Use zero as the
+/// reporting threshold so a later audit can apply a stricter tolerance.
 fn audit_calendar(surface: &Surface, tolerance: f64) -> CalendarAudit {
     let calendar = &surface.carry().calendar;
     let pairs = calendar.pairs();
-    let grid = surface.x_grid();
     let mut max_violation = 0.0_f64;
     for &(j, k) in pairs {
-        for (&near, &far) in surface.calls_at(j).iter().zip(surface.calls_at(k)) {
-            max_violation = max_violation.max(near - far);
-        }
-    }
-
-    let inversion = |j: usize, k: usize, x| {
-        surface.normalized_call_at_expiry(j, x) - surface.normalized_call_at_expiry(k, x)
-    };
-    let extrema = find_subinterval_calendar_violations(
-        grid,
-        surface.c_nodes(),
-        surface.f_nodes(),
-        pairs,
-        0.0,
-    );
-    for (j, k, x) in extrema {
-        max_violation = max_violation.max(inversion(j, k, x));
-    }
-
-    // The tails are non-polynomial. Sample ten points on the left and five on the right.
-    let left = (0..10).map(|k| (0.05 + 0.90 * k as f64 / 9.0) * grid[0]);
-    let right = [1.05, 1.25, 1.5, 2.0, 3.0].map(|multiple| grid[grid.len() - 1] * multiple);
-    for &(j, k) in pairs {
-        for x in left.clone().chain(right) {
-            max_violation = max_violation.max(inversion(j, k, x));
+        for (_, gap) in violations(surface.curve(j), surface.curve(k), 0.0) {
+            max_violation = if gap.is_finite() {
+                max_violation.max(gap)
+            } else {
+                f64::INFINITY
+            };
         }
     }
     let max_violation = (!pairs.is_empty()).then_some(max_violation);
@@ -381,31 +371,6 @@ fn audit_calendar(surface: &Surface, tolerance: f64) -> CalendarAudit {
     }
 }
 
-/// Each resolution has its own lazy tree. Reprice the candidates that could
-/// set the maximum on adjacent even and odd grids to reduce lattice oscillation.
-struct CalendarPricers<'a> {
-    coarse: Pricer<'a>,
-    even: Pricer<'a>,
-    odd: Pricer<'a>,
-}
-
-impl<'a> CalendarPricers<'a> {
-    fn new(expiry: Expiry<'a>) -> Result<Self> {
-        Ok(Self {
-            coarse: expiry.pricer().with_min_tree_steps(75)?,
-            even: expiry.pricer().with_min_tree_steps(200)?,
-            odd: expiry.pricer().with_min_tree_steps(201)?,
-        })
-    }
-
-    fn refined(&self, kind: OptionKind, strike: f64) -> Result<f64> {
-        Ok(self
-            .even
-            .price(kind, strike)?
-            .midpoint(self.odd.price(kind, strike)?))
-    }
-}
-
 /// Compare American prices at fixed listed strikes, in contract units.
 fn audit_american_calendar(
     surface: &Surface,
@@ -414,19 +379,18 @@ fn audit_american_calendar(
     mut cache: Option<&mut TerminalPrices<'_>>,
 ) -> Result<AmericanCalendarAudit> {
     let spot = surface.carry().s0;
-    let tick_tol = chain.map_or(0.0, |input| {
-        let tick = input
+    let tick = chain.map_or(0.0, |input| {
+        input
             .expiries
             .iter()
             .flat_map(|e| &e.quotes)
             .map(|q| q.tick.unwrap_or(input.tick))
             .reduce(f64::min)
-            .expect("validated chain has at least one quote");
-        (0.75 * tick).min(1e-4 * spot)
+            .expect("validated chain has at least one quote")
     });
     let mut report = AmericanCalendarAudit {
         passed: None,
-        tolerance: american_tol.max(2e-5 * spot).max(tick_tol),
+        tolerance: CalendarPricers::tolerance(spot, tick, american_tol),
         max_violation: None,
         checked_pairs: 0,
         total_pairs: surface.n_expiries() - 1,
@@ -481,15 +445,14 @@ impl AmericanCalendarAudit {
         for kind in [OptionKind::Call, OptionKind::Put] {
             for &strike in strikes {
                 self.comparisons += 1;
-                let mut price_lo = near
-                    .coarse
-                    .audit_price(kind, strike, cache.as_deref_mut())?;
-                let mut price_hi = far.coarse.audit_price(kind, strike, cache.as_deref_mut())?;
-                if price_lo - price_hi > maximum.max(0.1 * self.tolerance) {
-                    price_lo = near.refined(kind, strike)?;
-                    price_hi = far.refined(kind, strike)?;
-                }
-
+                let (price_lo, price_hi) = near.compare(
+                    &far,
+                    kind,
+                    strike,
+                    self.tolerance,
+                    *maximum,
+                    cache.as_deref_mut(),
+                )?;
                 let inversion = price_lo - price_hi;
                 if inversion > *maximum {
                     *maximum = inversion;
@@ -513,108 +476,349 @@ impl AmericanCalendarAudit {
 
 #[cfg(test)]
 mod tests {
+    use approx::assert_abs_diff_eq;
+
     use super::audit_surface;
+    use crate::FitConfig;
+    use crate::OptionKind::Call;
+    use crate::OptionKind::Put;
     use crate::Surface;
+    use crate::spline_qp::Curve;
+    use crate::spline_qp::tests::load_fixture;
+    use crate::unfold;
+    use crate::unfold_with;
 
-    #[test]
-    fn butterfly_audit_checks_raw_density_without_changing_the_distribution() -> crate::Result<()> {
-        let violation = 1e-5;
-        // The second expiry has zero clipped density and half its mass in each tail.
-        let surface = Surface::two_knot_for_test([0.625, 0.125], -violation, 2.0, 4.0);
-        let report = audit_surface(&surface, None, 1e-6, 0.0)?;
-        assert_eq!(report.shape.max_butterfly_violation, violation);
-        assert!(!report.shape.passed && !report.passed);
-        assert!(report.distribution.passed);
-        assert_eq!(report.distribution.min_density, 0.0);
+    const SOLVER_TOL: f64 = 1.0 / (1 << 30) as f64;
 
-        for (tol, passed) in [
-            (violation * 0.99, false),
-            (violation, true),
-            (2.0 * violation, true),
-        ] {
-            let audit = audit_surface(&surface, None, tol, 0.0)?;
-            assert_eq!(audit.shape.max_butterfly_violation, violation);
-            assert_eq!(audit.shape.passed, passed);
-            assert_eq!(audit.passed, passed);
-            assert_eq!(audit.distribution, report.distribution);
-        }
-        Ok(())
+    fn single(curve: Curve) -> Surface {
+        let mut chain = load_fixture("ext_bimodal_event");
+        chain.expiries.truncate(1);
+        Surface::from_test_curves(&chain, vec![curve], SOLVER_TOL)
     }
 
-    // On [0.5, 1.5] the second expiry has slopes -7/8 and -1/8,
-    // and time value 1/32 at each end. Both joins match at α = 2, λ = 4.
-    fn robin_surface(alpha: f64, lambda: f64) -> Surface {
-        Surface::two_knot_for_test([0.53125, 0.03125], 0.75, alpha, lambda)
+    // Triangular probability density on [1/2, 3/2] with peak 2 at the forward.
+    // Both wings meet zero time value, zero time-value slope and zero density.
+    fn triangle() -> Curve {
+        triangle_with_put(2.0, 0.0)
+    }
+
+    fn triangle_with_put(power: f64, put: f64) -> Curve {
+        Curve::from_pieces(
+            vec![0.5, 1.0, 1.5],
+            vec![
+                [0.5, -0.5, 0.0, 1.0 / 12.0],
+                [1.0 / 12.0, -0.25, 0.25, -1.0 / 12.0],
+            ],
+            put,
+            0.0,
+            power,
+            4.0,
+        )
     }
 
     #[test]
-    fn robin_kinks_change_raw_mass_and_first_moment() -> crate::Result<()> {
-        // Inferring tails from the interior slopes would give unit mass and mean
-        // in both cases. Change just one analytic tail at a time.
-        for (alpha, lambda, mass, mean) in [
-            (3.0, 4.0, 1.0 + 1.0 / 16.0, 1.0 + 1.0 / 32.0),
-            (2.0, 2.0, 1.0 - 1.0 / 16.0, 1.0 - 3.0 / 32.0),
+    fn a_negative_singular_put_tail_fails_even_when_the_join_passes() -> crate::Result<()> {
+        // With power 3/2 the density grows like 1/sqrt(x) toward zero.
+        // Every join discrepancy here is smaller than the audit tolerance.
+        for (power, put, valid) in [
+            (1.5, SOLVER_TOL, true),
+            (1.5, 0.0, true),
+            (1.5, -SOLVER_TOL, false),
+            (1.5, -2.0 * SOLVER_TOL, false),
+            (2.0 - f64::EPSILON, -SOLVER_TOL, false),
+            (2.0, -SOLVER_TOL, true),
         ] {
-            let surface = robin_surface(alpha, lambda);
-            assert_eq!(surface.left_slopes()[1], -0.875);
-            assert_eq!(surface.right_slopes()[1], -0.125);
+            let surface = single(triangle_with_put(power, put));
             let report = audit_surface(&surface, None, 1e-6, 0.0)?;
-            let dist = report.distribution;
-            assert_eq!(dist.min_density, 0.75);
-            assert_eq!(report.shape.max_butterfly_violation, 0.0);
-            assert!(!report.shape.passed && !dist.passed && !report.passed);
-            assert_eq!(dist.max_mass_error, (mass - 1.0_f64).abs());
-            assert_eq!(dist.max_mean_error, (mean - 1.0_f64).abs());
+            assert!(report.shape.max_butterfly_violation <= report.shape.tolerance);
+            assert!(report.distribution.passed);
+            assert_eq!(report.shape.passed, valid, "power={power}, put={put}");
+            assert_eq!(report.passed, valid);
 
-            let expiry = surface.expiry(1).expect("second expiry");
-            let cdf = expiry.distribution().normalized();
-            assert_eq!(cdf.cdf(0.5), (alpha / 16.0) / mass);
-            assert_eq!(cdf.prob_above(1.5), (lambda / 32.0) / mass);
+            let expiry = surface.expiry(0).unwrap();
+            let price = expiry.pricer().normalized().european_price(Put, 0.5);
+            if put < -SOLVER_TOL {
+                assert!(price.is_err());
+                assert!(expiry.distribution().normalized().density(5e-11) < -1e-6);
+            } else {
+                assert_eq!(price?, put.max(0.0));
+            }
         }
         Ok(())
     }
 
     #[test]
-    fn robin_jump_tolerance_is_inclusive_on_reaudit() -> crate::Result<()> {
-        let jump = 1.0 / 65536.0;
-        for surface in [
-            robin_surface(2.0 + 16.0 * jump, 4.0),
-            robin_surface(2.0, 4.0 + 32.0 * jump),
+    fn fitted_density_meets_both_analytic_tail_limits() -> crate::Result<()> {
+        let mut cfg = FitConfig::default();
+        let (alpha, lambda) = (1.5, 8.0);
+        cfg.spline.left_tail_alpha = Some(alpha);
+        cfg.spline.right_tail_lambda = Some(lambda);
+        let fit = unfold_with(&load_fixture("ext_crash_250iv"), &cfg)?;
+        assert!(fit.audit.unwrap().passed);
+        let j = fit.surface.n_expiries() - 1;
+        let expiry = fit.surface.expiry(j).unwrap();
+        let dist = expiry.distribution().normalized();
+        let pricer = expiry.pricer().normalized();
+        let grid = fit.surface.curve(j).breaks();
+        let last = grid.len() - 1;
+        let (left, right) = (grid[0], grid[last]);
+        let put = pricer.european_price(Put, left)?;
+        let call = pricer.european_price(Call, right)?;
+        for (x, neighbor, limit) in [
+            (left, grid[1], alpha * (alpha - 1.0) * put / (left * left)),
+            (right, grid[last - 1], lambda * lambda * call),
         ] {
+            // Extrapolate from within the actual first and last intervals.
+            let h = (neighbor - x) / 4.0;
+            let inside = 2.0 * dist.density(x + h) - dist.density(x + 2.0 * h);
+            assert!(
+                limit > 1e-8 && (inside - limit).abs() < 1e-9,
+                "x={x}: {inside} vs {limit}"
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn a_negative_price_between_nonnegative_knots_fails_shape() -> crate::Result<()> {
+        // Extend the triangular distribution with a shallow quadratic dip
+        // on either wing. Both endpoint prices and the other wing are valid.
+        let bend = 16.0 * SOLVER_TOL;
+        for kind in [Call, Put] {
+            for minimum in [-SOLVER_TOL, -2.0 * SOLVER_TOL] {
+                let end = minimum + bend / 4.0;
+                let mut pieces = triangle().pieces;
+                let mut grid = vec![0.5, 1.0, 1.5];
+                let x = match kind {
+                    Call => {
+                        grid.push(1.75);
+                        pieces.push([end, -bend, bend, 0.0]);
+                        1.625
+                    }
+                    Put => {
+                        grid.insert(0, 0.25);
+                        pieces.insert(0, [0.75 + end, -0.25 - bend, bend, 0.0]);
+                        0.375
+                    }
+                };
+                let surface = single(Curve::from_pieces(grid, pieces, 0.0, 0.0, 2.0, 4.0));
+                let report = audit_surface(&surface, None, 1e-6, 0.0)?;
+                let pricer = surface.expiry(0).unwrap().pricer().normalized();
+                assert_eq!(report.shape.passed, minimum >= -SOLVER_TOL);
+                assert_eq!(pricer.european_price(kind, x).is_ok(), report.shape.passed);
+                assert!(pricer.european_price(kind, 1.0)? > 0.0);
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn both_density_joins_are_audited_at_the_requested_tolerance() -> crate::Result<()> {
+        let jump = 1.0 / 65536.0;
+        for i in [0, 1] {
+            let mut curve = triangle();
+            // Adding jump*x²/2 locally changes the join density by jump,
+            // while every price and slope discrepancy is at most jump/2.
+            curve.pieces[i][2] += jump / 8.0;
+            let surface = single(curve);
             let strict = audit_surface(&surface, None, jump * 0.99, 0.0)?;
             let exact = audit_surface(&surface, None, jump, 0.0)?;
             assert!(!strict.shape.passed && !strict.passed);
             assert!(exact.shape.passed && exact.passed);
-            assert!(strict.distribution.passed);
+            assert_eq!(strict.shape.max_butterfly_violation, 0.0);
             assert_eq!(strict.distribution, exact.distribution);
         }
         Ok(())
     }
 
     #[test]
-    fn robin_zero_and_clipped_time_values_contribute_nothing() -> crate::Result<()> {
-        for calls in [[0.5, 0.0], [0.49, -0.01]] {
-            let surface = Surface::two_knot_for_test(calls, 1.0, 2.0, 4.0);
-            let report = audit_surface(&surface, None, 1e-12, 0.0)?;
-            assert!(report.shape.passed && report.distribution.passed);
-            assert_eq!(report.distribution.max_mass_error, 0.0);
-            assert_eq!(report.distribution.max_mean_error, 0.0);
+    fn audit_retains_raw_density_when_queries_resolve_roundoff() -> crate::Result<()> {
+        // The second derivative can exceed the price residual budget.
+        let residual = 2.0 * SOLVER_TOL;
+        let mut curve = triangle();
+        curve.pieces[0][2] = -residual / 8.0;
+        let surface = single(curve);
+        let dist = surface.expiry(0).unwrap().distribution().normalized();
+        assert_eq!(dist.density(0.5), 0.0);
+        // Just inside the join, integrating the raw negative endpoint
+        // would give negative probability even though the audit passes.
+        assert!(dist.cdf(0.5 + residual / 8.0) >= 0.0);
+        assert_abs_diff_eq!(dist.cdf(1.0), 0.5, epsilon = SOLVER_TOL);
+        let strict = audit_surface(&surface, None, 0.99 * residual, 0.0)?;
+        let exact = audit_surface(&surface, None, residual, 0.0)?;
+        assert_eq!(strict.shape.max_butterfly_violation, residual);
+        assert!(!strict.passed && exact.passed);
+        assert_eq!(strict.distribution.min_density, 0.0);
+        assert_eq!(strict.distribution, exact.distribution);
+        assert_abs_diff_eq!(
+            strict.distribution.max_mass_error,
+            residual / 2.0,
+            epsilon = f64::EPSILON
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn zero_wing_premiums_allow_roundoff_but_reject_negative_prices() -> crate::Result<()> {
+        for premium in [0.0, -SOLVER_TOL, -4.0 * SOLVER_TOL, -0.01] {
+            let mut curve = triangle();
+            curve.put = premium;
+            curve.right = premium;
+            let surface = single(curve);
+            let expiry = surface.expiry(0).unwrap();
+            let pricer = expiry.pricer().normalized();
+            // At the right join the density is rate² times the premium.
+            let report = audit_surface(&surface, None, 16.0 * SOLVER_TOL, 0.0)?;
+            assert_eq!(report.passed, premium >= -SOLVER_TOL);
+            for (kind, x) in [(Put, 0.5), (Call, 1.75)] {
+                let price = pricer.european_price(kind, x);
+                if premium < -SOLVER_TOL {
+                    assert!(price.is_err());
+                } else {
+                    assert_eq!(price?, 0.0);
+                    let dist = expiry.distribution().normalized();
+                    assert_eq!(dist.density(x), 0.0);
+                    assert_eq!(dist.prob_between(1.5, 2.0), 0.0);
+                }
+            }
+            assert_abs_diff_eq!(pricer.european_price(Call, 1.0)?, 1.0 / 12.0);
         }
         Ok(())
     }
 
     #[test]
-    fn robin_nonfinite_inputs_cannot_disappear_in_maxima() -> crate::Result<()> {
-        for surface in [
-            Surface::two_knot_for_test([f64::NAN, 0.0], 1.0, 2.0, 4.0),
-            Surface::two_knot_for_test([0.5, f64::NEG_INFINITY], 1.0, 2.0, 4.0),
-            Surface::two_knot_for_test([0.5, 0.0], f64::NAN, 2.0, 4.0),
-            robin_surface(f64::NAN, 4.0),
-            robin_surface(2.0, f64::INFINITY),
+    fn analytic_tails_contribute_to_both_raw_moments_before_normalization() -> crate::Result<()> {
+        // A uniform interior contains 3/4 of the probability. Adjust only
+        // one tail at a time, leaving both polynomial slopes unchanged.
+        for (power, rate, mass, mean) in [
+            (3.0, 4.0, 1.0 + 1.0 / 16.0, 1.0 + 1.0 / 32.0),
+            (2.0, 2.0, 1.0 - 1.0 / 16.0, 1.0 - 3.0 / 32.0),
         ] {
+            let surface = single(Curve::from_pieces(
+                vec![0.5, 1.5],
+                vec![[0.53125, -0.875, 0.375, 0.0]],
+                1.0 / 32.0,
+                1.0 / 32.0,
+                power,
+                rate,
+            ));
             let report = audit_surface(&surface, None, 1e-6, 0.0)?;
-            assert!(!report.shape.passed && !report.distribution.passed);
+            let dist = report.distribution;
+            assert!(!report.shape.passed && !dist.passed && !report.passed);
+            assert_eq!(dist.max_mass_error, (mass - 1.0_f64).abs());
+            assert_eq!(dist.max_mean_error, (mean - 1.0_f64).abs());
+            let cdf = surface.expiry(0).unwrap().distribution().normalized();
+            assert_eq!(cdf.cdf(0.5), (power / 16.0) / mass);
+            assert_eq!(cdf.prob_above(1.5), (rate / 32.0) / mass);
         }
         Ok(())
+    }
+
+    #[test]
+    fn nonfinite_inputs_cannot_disappear_in_maxima() -> crate::Result<()> {
+        for i in 0..3 {
+            let mut curve = triangle();
+            match i {
+                0 => curve.put = f64::NAN,
+                1 => curve.right = f64::NEG_INFINITY,
+                _ => curve.pieces[0][2] = f64::NAN,
+            }
+            let report = audit_surface(&single(curve), None, 1e-6, 0.0)?;
+            assert!(
+                !report.shape.all_finite && !report.shape.passed && !report.distribution.passed
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn interleaved_calendar_checks_only_the_shared_interior() -> crate::Result<()> {
+        let mut chain = load_fixture("syn_futures_style_margin");
+        chain.expiries[0].delivery = Some("A".into());
+        chain.expiries[2] = chain.expiries[0].clone();
+        chain.expiries[2].maturity = 0.6;
+        chain.expiries[2].label = None;
+
+        // The unrelated middle expiry would swamp the 1/32 interior crossing
+        // at x = 1. Neither related expiry has a knot there.
+        let near = Curve::from_pieces(
+            vec![0.5, 0.75, 1.5],
+            vec![[0.625, -0.125, 0.0, 0.0], [0.5, -0.375, 0.0, 0.0]],
+            0.125,
+            0.125,
+            3.0,
+            4.0,
+        );
+        let far = Curve::from_pieces(
+            vec![0.5, 1.5],
+            vec![[0.65625, -0.75, 0.25, 0.0]],
+            0.15625,
+            0.15625,
+            3.0,
+            4.0,
+        );
+        let surface = Surface::from_test_curves(&chain, vec![near, triangle(), far], SOLVER_TOL);
+        for (tol, passed) in [(1.0 / 64.0, false), (1.0 / 32.0, true)] {
+            let check = audit_surface(&surface, None, tol, 0.0)?.calendar.unwrap();
+            assert_eq!(check.max_violation, Some(1.0 / 32.0));
+            assert_eq!(check.passed, Some(passed));
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn distribution_matches_call_slopes_between_knots() {
+        for name in [
+            "ext_crash_250iv",
+            "ext_bimodal_event",
+            "ext_5min_0dte",
+            "syn_crypto_inverse_pure",
+        ] {
+            let surface = unfold(&load_fixture(name)).expect("fit").surface;
+            for (j, expiry) in surface.expiries().enumerate() {
+                let dist = expiry.distribution().normalized();
+                let pricer = expiry.pricer().normalized();
+                let mut prev = 0.0;
+                for pair in surface.curve(j).breaks().windows(2) {
+                    // The central difference of a cubic at half and quarter widths
+                    // gives its exact midpoint slope by Richardson extrapolation.
+                    let x = 0.5 * (pair[0] + pair[1]);
+                    let call = |z| pricer.european_price(Call, z).expect("in-grid moneyness");
+                    let slope = |h| (call(x + h) - call(x - h)) / (2.0 * h);
+                    let h = (pair[1] - pair[0]) * 0.5;
+                    let derivative = (4.0 * slope(h * 0.5) - slope(h)) / 3.0;
+                    let cdf = dist.cdf(x);
+                    assert_abs_diff_eq!(derivative, -dist.prob_above(x), epsilon = 1e-7);
+                    assert_abs_diff_eq!(cdf + dist.prob_above(x), 1.0, epsilon = 1e-13);
+                    assert!(cdf >= prev && cdf <= 1.0);
+                    prev = cdf;
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn distribution_preserves_small_upper_tail_probabilities() {
+        let surface = unfold(&load_fixture("ext_crash_250iv"))
+            .expect("fit")
+            .surface;
+        let dist = surface
+            .expiries()
+            .next_back()
+            .expect("listed expiry")
+            .distribution()
+            .normalized();
+        let curve = surface.curve(surface.n_expiries() - 1);
+        let end = *curve.breaks().last().unwrap();
+        let width = 1.0 / curve.tails().1;
+        let lo = end + 45.0 * width;
+        let hi = lo + width;
+        assert_eq!(dist.cdf(lo), 1.0);
+        assert!(dist.prob_above(lo) > 0.0);
+        assert_abs_diff_eq!(
+            dist.prob_between(lo, hi) / dist.prob_above(lo),
+            1.0 - (-1.0_f64).exp(),
+            epsilon = 1e-12
+        );
     }
 }

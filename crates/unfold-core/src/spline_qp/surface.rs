@@ -12,32 +12,52 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//! Turn fitted nodes into a queryable surface. Prices and densities use the
+//! Turn fitted curves into a queryable surface. Prices and densities use the
 //! spline directly. Anchors, the American tree and smoothed IV each need a
 //! different continuation where observed time value vanishes.
 
 use std::sync::OnceLock;
 
+use super::Curve;
 use super::SplineSolution;
-use super::Surface;
-use super::grid;
-use super::grid::Cubic;
 use crate::black::implied_vol_from_normalized_call;
 use crate::carry::CarryCurve;
 use crate::chain::ContractSpec;
 use crate::chain::DeliveryGroupId;
 use crate::chain::OptionKind;
 use crate::chain::PreparedChain;
+use crate::engine::QuoteSelection;
 use crate::engine::ResolvedQuoteSelection;
+use crate::expiry::Cumulative;
 use crate::interpolation::Pchip;
 use crate::interpolation::smoothstep;
-use crate::prior::WingPrior;
 use crate::statistics::median;
 
-/// Interpolation state for a single delivery, initialized on its first interior query.
-#[derive(Debug, Clone, Default)]
-pub(super) struct SurfaceDelivery {
-    anchor_clock: OnceLock<Pchip>,
+/// Fitted option prices and risk-neutral distributions across maturities.
+///
+/// Use [`Self::expiries`] to visit each maturity, [`Self::expiry_by_label`] to
+/// find a named one, or [`Self::carry`] for the full forward curve.
+///
+/// Each expiry has its own cubic call spline. At each boundary the analytic
+/// tail matches the price, slope and density. Comparable expiries share
+/// their tail parameters and joins, but may have different interior knots.
+#[derive(Debug, Clone)]
+pub struct Surface {
+    carry: CarryCurve,
+    spec: ContractSpec,
+    quote_selection: ResolvedQuoteSelection,
+    pub(crate) default_min_tree_steps: usize,
+    curves: Vec<Curve>,
+    widths: Vec<f64>,
+    solver_tol: f64,
+    pub(crate) cumulative: Vec<OnceLock<Cumulative>>,
+    /// Interpolate each delivery on its own ATM variance clock.
+    anchor_clocks: Vec<OnceLock<Pchip>>,
+    tail_delta_l: Vec<f64>,
+    tail_delta_r: Vec<f64>,
+    /// Cumulative variances for the spot exercise tree, starting at zero.
+    tree_variances: Vec<f64>,
+    pub(crate) t_knots_all: Vec<f64>,
 }
 
 /// A fixed pair of previous slices and their ATM variance interpolation weight.
@@ -72,11 +92,11 @@ impl<'a> AnchorTarget<'a> {
     }
 
     pub(super) fn call(self, x: f64) -> f64 {
-        let left = self.surface.normalized_call_at_expiry(self.lo, x);
+        let left = self.surface.curve(self.lo).call(x);
         if self.lo == self.hi {
             return left;
         }
-        (1.0 - self.alpha) * left + self.alpha * self.surface.normalized_call_at_expiry(self.hi, x)
+        (1.0 - self.alpha) * left + self.alpha * self.surface.curve(self.hi).call(x)
     }
 }
 
@@ -84,78 +104,102 @@ impl Surface {
     pub(crate) fn new(
         spline: SplineSolution,
         carry: CarryCurve,
-        prior: WingPrior,
         spec: ContractSpec,
         quote_selection: ResolvedQuoteSelection,
         default_min_tree_steps: usize,
+        solver_tol: f64,
     ) -> Self {
-        let SplineSolution {
-            x_grid,
-            h,
-            c_nodes,
-            f_nodes,
-            raw_min_density,
-            tails,
-        } = spline;
+        let SplineSolution { curves, widths } = spline;
         let n = carry.maturities().len();
-        let m = x_grid.len();
-        assert!(m >= 2, "spline grid requires at least 2 knots");
-        assert_eq!(h.len(), m - 1);
-        assert_eq!(c_nodes.len(), n * m);
-        assert_eq!(f_nodes.len(), n * m);
-        let h0 = h[0];
-        let h_end = h[m - 2];
-
-        let mut left_slopes = Vec::with_capacity(n);
-        let mut right_slopes = Vec::with_capacity(n);
-        for (c, f) in c_nodes.chunks_exact(m).zip(f_nodes.chunks_exact(m)) {
-            left_slopes.push((c[1] - c[0]) / h0 - (h0 / 3.0) * f[0] - (h0 / 6.0) * f[1]);
-            right_slopes.push(
-                (c[m - 1] - c[m - 2]) / h_end + (h_end / 6.0) * f[m - 2] + (h_end / 3.0) * f[m - 1],
-            );
-        }
-
+        assert_eq!(curves.len(), n);
+        assert_eq!(widths.len(), n);
         let mut surface = Self {
-            deliveries: vec![SurfaceDelivery::default(); carry.calendar.groups().len()],
+            anchor_clocks: vec![OnceLock::new(); carry.calendar.groups().len()],
             carry,
-            default_min_tree_steps,
-            x_grid,
-            h,
-            c_nodes,
-            f_nodes,
-            raw_min_density,
-            cumulative: vec![OnceLock::new(); n],
-            left_slopes,
-            right_slopes,
-            prior,
             spec,
             quote_selection,
-            left_tail_alpha: tails.alpha,
-            right_tail_lambda: tails.lambda,
-            adjusted_atm_variances: Vec::new(),
+            default_min_tree_steps,
+            curves,
+            widths,
+            solver_tol,
+            cumulative: vec![OnceLock::new(); n],
             tail_delta_l: vec![0.0; n],
             tail_delta_r: vec![0.0; n],
             tree_variances: vec![0.0; n + 1],
             t_knots_all: Vec::with_capacity(n + 1),
         };
 
-        surface.prepare_variance_clocks();
+        if spec.is_american() && !spec.is_futures() {
+            surface.prepare_tree_clock();
+        }
         surface.match_tail_volatility();
         surface
     }
 
-    /// The anchor interpolates in increasing ATM variance. A failed inversion
-    /// falls back to the prior. This adjustment never enters public IV queries.
+    /// Number of distinct fitted maturities.
+    pub fn n_expiries(&self) -> usize {
+        self.curves.len()
+    }
+
+    /// Times to expiry in years, in the same order as [`Self::expiries`].
+    /// Returns the same slice as [`CarryCurve::maturities`].
+    pub fn maturities(&self) -> &[f64] {
+        self.carry.maturities()
+    }
+
+    /// Forward prices, rates and dividends in the same expiry order as [`Self::maturities`].
+    pub fn carry(&self) -> &CarryCurve {
+        &self.carry
+    }
+
+    /// Contract conventions used to fit and reprice the chain.
+    pub fn spec(&self) -> ContractSpec {
+        self.spec
+    }
+
+    /// The [`QuoteSelection::All`] or [`QuoteSelection::OtmOnly`] used for this fit
+    /// and subsequent quote evaluation.
+    pub fn quote_selection(&self) -> QuoteSelection {
+        match self.quote_selection {
+            ResolvedQuoteSelection::All => QuoteSelection::All,
+            ResolvedQuoteSelection::OtmOnly => QuoteSelection::OtmOnly,
+        }
+    }
+
+    pub(crate) fn resolved_quote_selection(&self) -> ResolvedQuoteSelection {
+        self.quote_selection
+    }
+
+    pub(crate) fn curve(&self, j: usize) -> &Curve {
+        &self.curves[j]
+    }
+
+    /// Resolve normalized prices before premium scaling or tail integration.
+    /// The shape audit rejects any minimum still negative after this step.
+    pub(crate) fn resolve_zero(&self, value: f64) -> f64 {
+        if (-self.solver_tol..0.0).contains(&value) {
+            0.0
+        } else {
+            value
+        }
+    }
+
+    fn reference_iv(&self, j: usize) -> f64 {
+        self.widths[j] / self.maturities()[j].sqrt()
+    }
+
+    /// The anchor interpolates in increasing ATM variance. If inversion
+    /// fails, use the reference width. This never enters strict IV queries.
     fn increasing_atm_variances(&self, indices: impl Iterator<Item = usize>) -> Vec<f64> {
         let mut variances = Vec::with_capacity(indices.size_hint().0);
         for j in indices {
             let t = self.maturities()[j];
-            let call = self.normalized_call_at_expiry(j, 1.0);
+            let call = self.curve(j).call(1.0);
             let iv = implied_vol_from_normalized_call(1.0, call, t);
             let variance = if iv.is_finite() {
                 iv * iv * t
             } else {
-                self.prior.reference_total_variances[j]
+                self.widths[j].powi(2)
             };
             variances.push(match variances.last() {
                 Some(&last) if variance <= last => last + 1e-9,
@@ -165,15 +209,14 @@ impl Surface {
         variances
     }
 
-    fn prepare_variance_clocks(&mut self) {
-        self.adjusted_atm_variances = self.increasing_atm_variances(0..self.n_expiries());
+    fn prepare_tree_clock(&mut self) {
+        let variances = self.increasing_atm_variances(0..self.n_expiries());
 
         // Use one ATM clock for every strike in an American tree. Bound each
         // interval's variance rate relative to the median annualized variance.
         self.t_knots_all.push(0.0);
         self.t_knots_all.extend_from_slice(self.carry.maturities());
-        let mut rates: Vec<_> = self
-            .adjusted_atm_variances
+        let mut rates: Vec<_> = variances
             .iter()
             .zip(self.maturities())
             .map(|(&variance, &t)| variance / t.max(1e-8))
@@ -182,7 +225,7 @@ impl Surface {
         for (j, times) in self.t_knots_all.windows(2).enumerate() {
             let dt = (times[1] - times[0]).max(1e-9);
             let previous = self.tree_variances[j];
-            let increment = self.adjusted_atm_variances[j] - previous;
+            let increment = variances[j] - previous;
             self.tree_variances[j + 1] =
                 previous + increment.clamp(0.25 * reference * dt, 3.50 * reference * dt);
         }
@@ -190,37 +233,37 @@ impl Surface {
 
     fn match_tail_volatility(&mut self) {
         for j in 0..self.n_expiries() {
-            let peak = self
-                .densities_at(j)
+            let curve = self.curve(j);
+            let peak = curve
+                .breaks()
                 .iter()
-                .copied()
-                .fold(0.0_f64, f64::max)
-                .max(1e-12);
+                .map(|&x| curve.density(x))
+                .fold(0.0_f64, f64::max);
             let density_floor = 1e-5 * peak;
             self.tail_delta_l[j] = self.tail_offset(j, OptionKind::Put, density_floor);
             self.tail_delta_r[j] = self.tail_offset(j, OptionKind::Call, density_floor);
         }
     }
 
-    /// Match the prior to the spline at the outermost reliable time value.
+    /// Match the reference IV to the spline at the outermost reliable time value.
     /// A put measures time value on the left wing, a call on the right.
     fn tail_offset(&self, j: usize, wing: OptionKind, density_floor: f64) -> f64 {
         const TARGET: f64 = 5e-5;
-        let calls = self.calls_at(j);
-        let densities = self.densities_at(j);
+        let curve = self.curve(j);
+        let grid = curve.breaks();
         let time_value = |x: f64, call: f64| match wing {
             OptionKind::Put => call - (1.0 - x),
             OptionKind::Call => call,
         };
         let reliable = |&i: &usize| {
-            let x = self.x_grid[i];
+            let x = grid[i];
             let on_wing = match wing {
                 OptionKind::Put => x <= 1.0,
                 OptionKind::Call => x >= 1.0,
             };
-            on_wing && time_value(x, calls[i]) >= TARGET && densities[i] >= density_floor
+            on_wing && time_value(x, curve.call(x)) >= TARGET && curve.density(x) >= density_floor
         };
-        let mut knots = 0..self.n_grid();
+        let mut knots = 0..grid.len();
         let inner = match wing {
             OptionKind::Put => knots.find(reliable),
             OptionKind::Call => knots.rfind(reliable),
@@ -230,18 +273,18 @@ impl Surface {
         };
         let outer = match wing {
             OptionKind::Put => i.checked_sub(1),
-            OptionKind::Call => (i + 1 < self.n_grid()).then_some(i + 1),
+            OptionKind::Call => (i + 1 < grid.len()).then_some(i + 1),
         };
 
-        let mut x = self.x_grid[i];
-        if let Some(next) = outer.filter(|&k| time_value(self.x_grid[k], calls[k]) < TARGET) {
+        let mut x = grid[i];
+        if let Some(next) = outer.filter(|&k| time_value(grid[k], curve.call(grid[k])) < TARGET) {
             // Inside and outside refer to distance from the forward, so this
             // bisection works in either direction.
             let mut inside = x;
-            let mut outside = self.x_grid[next];
+            let mut outside = grid[next];
             for _ in 0..8 {
                 let mid = 0.5 * (inside + outside);
-                if time_value(mid, self.normalized_call_at_expiry(j, mid)) >= TARGET {
+                if time_value(mid, curve.call(mid)) >= TARGET {
                     inside = mid;
                 } else {
                     outside = mid;
@@ -249,86 +292,14 @@ impl Surface {
             }
             x = 0.5 * (inside + outside);
         }
-        let call = self.normalized_call_at_expiry(j, x);
+        let call = curve.call(x);
         let iv = implied_vol_from_normalized_call(x, call, self.maturities()[j]);
-        let reference = self.prior.iv(j, x.ln());
+        let reference = self.reference_iv(j);
         if iv.is_finite() && reference.is_finite() {
             (iv - reference).clamp(-0.50, 0.50)
         } else {
             0.0
         }
-    }
-
-    pub(crate) fn calls_at(&self, j: usize) -> &[f64] {
-        let m = self.n_grid();
-        &self.c_nodes[j * m..(j + 1) * m]
-    }
-
-    pub(crate) fn densities_at(&self, j: usize) -> &[f64] {
-        let m = self.n_grid();
-        &self.f_nodes[j * m..(j + 1) * m]
-    }
-
-    /// Interval i joins knots i and i+1 within a single expiry.
-    #[inline]
-    pub(crate) fn segment(&self, expiry: usize, i: usize) -> Cubic {
-        let calls = self.calls_at(expiry);
-        let densities = self.densities_at(expiry);
-        Cubic {
-            c0: calls[i],
-            c1: calls[i + 1],
-            f0: densities[i],
-            f1: densities[i + 1],
-            h: self.h[i],
-        }
-    }
-
-    /// Normalized European call c(x), extended by analytic tails beyond the grid.
-    #[inline]
-    pub(crate) fn normalized_call_at_expiry(&self, j: usize, x: f64) -> f64 {
-        let m = self.x_grid.len();
-        let calls = self.calls_at(j);
-        let x0 = self.x_grid[0];
-        let x_end = self.x_grid[m - 1];
-
-        if x < x0 {
-            let xl = x.max(0.0);
-            let p0 = (calls[0] - (1.0 - x0)).max(0.0);
-            return (1.0 - xl) + p0 * (xl / x0).powf(self.left_tail_alpha);
-        }
-        if x > x_end {
-            let c_end = calls[m - 1].max(0.0);
-            return c_end * (-self.right_tail_lambda * (x - x_end)).exp();
-        }
-        let i = grid::interval(&self.x_grid, x);
-        let segment = self.segment(j, i);
-        segment.value((x - self.x_grid[i]) / segment.h)
-    }
-
-    /// Normalized density f = c'' is linear within each grid interval.
-    #[inline]
-    pub(crate) fn normalized_density(&self, j: usize, x: f64) -> f64 {
-        if x <= 0.0 {
-            return 0.0;
-        }
-        let m = self.x_grid.len();
-        let calls = self.calls_at(j);
-        let x0 = self.x_grid[0];
-        let x_end = self.x_grid[m - 1];
-
-        if x < x0 {
-            let p0 = (calls[0] - (1.0 - x0)).max(0.0);
-            let a = self.left_tail_alpha;
-            return p0 * a * (a - 1.0) * (x / x0).powf(a - 2.0) / (x0 * x0);
-        }
-        if x > x_end {
-            let c_end = calls[m - 1].max(0.0);
-            let lam = self.right_tail_lambda;
-            return c_end * lam * lam * (-lam * (x - x_end)).exp();
-        }
-        let i = grid::interval(&self.x_grid, x);
-        let segment = self.segment(j, i);
-        segment.density((x - self.x_grid[i]) / segment.h)
     }
 
     /// Clamp to the matching group's endpoints and interpolate only in its own ATM variance.
@@ -359,12 +330,8 @@ impl Surface {
             };
         }
 
-        let clock = self.deliveries[id.index()].anchor_clock.get_or_init(|| {
-            let variances = if self.carry.calendar.groups().len() == 1 {
-                self.adjusted_atm_variances.clone()
-            } else {
-                self.increasing_atm_variances(group.iter().copied())
-            };
+        let clock = self.anchor_clocks[id.index()].get_or_init(|| {
+            let variances = self.increasing_atm_variances(group.iter().copied());
             Pchip::new(group.iter().map(|&j| times[j]).collect(), variances)
         });
         let start = clock.values()[lo];
@@ -379,37 +346,41 @@ impl Surface {
 
     #[inline]
     pub(crate) fn iv_at_ratio(&self, j: usize, x: f64) -> Option<f64> {
-        let c = self.normalized_call_at_expiry(j, x);
-        let strict_iv = implied_vol_from_normalized_call(x, c, self.maturities()[j]);
+        Self::usable_iv(x, self.curve(j).call(x), self.maturities()[j])
+    }
+
+    #[inline]
+    pub(crate) fn usable_iv(x: f64, call: f64, maturity: f64) -> Option<f64> {
+        let strict_iv = implied_vol_from_normalized_call(x, call, maturity);
         (strict_iv.is_finite() && strict_iv > 1e-4).then_some(strict_iv)
     }
 
-    /// Use fitted IV for the exercise tree, falling back to the prior
+    /// Use fitted IV for the exercise tree, falling back to the reference IV
     /// where the spline price has no usable Black inverse.
     #[inline]
     pub(crate) fn exercise_iv(&self, j: usize, strike: f64) -> f64 {
         let x = strike / self.carry.f[j];
         self.iv_at_ratio(j, x)
-            .unwrap_or_else(|| self.prior.iv(j, x.max(1e-12).ln()))
+            .unwrap_or_else(|| self.reference_iv(j))
     }
 
     /// Tail-smoothed European implied volatility at expiry `j` and ratio `K / F`.
     ///
     /// As normalized time value falls from 6e−5 to 1.8e−5, move from the
-    /// Black inverse to the shifted prior. Wing IV may then diverge from
+    /// Black inverse to the shifted reference IV. Wing IV may then diverge from
     /// the implied volatility of [`crate::Expiry::european_price`].
     #[inline]
     pub(crate) fn smoothed_iv_at_ratio(&self, j: usize, x: f64) -> f64 {
-        let c = self.normalized_call_at_expiry(j, x);
+        let c = self.curve(j).call(x);
         let time_value = if x >= 1.0 { c } else { c - (1.0 - x) };
         let strict_iv = implied_vol_from_normalized_call(x, c, self.maturities()[j]);
-        let prior_iv = self.prior.iv(j, x.ln());
+        let reference_iv = self.reference_iv(j);
         let delta = if x >= 1.0 {
             self.tail_delta_r[j]
         } else {
             self.tail_delta_l[j]
         };
-        let iv_tail = (prior_iv + delta).max(1e-4);
+        let iv_tail = (reference_iv + delta).max(1e-4);
 
         let log_lo = 1.8e-5_f64.ln();
         let log_hi = 6.0e-5_f64.ln();
@@ -428,6 +399,29 @@ impl Surface {
         (
             &self.t_knots_all[..(j + 2)],
             &self.tree_variances[..(j + 2)],
+        )
+    }
+}
+
+#[cfg(test)]
+impl Surface {
+    /// Use a real carry curve and delivery calendar with controlled spline
+    /// coefficients, including violations the constrained fit would exclude.
+    pub(crate) fn from_test_curves(
+        chain: &crate::OptionChain,
+        curves: Vec<Curve>,
+        solver_tol: f64,
+    ) -> Self {
+        let input = chain.prepare().unwrap();
+        let carry = crate::carry::estimate_carry(&input, None, &Default::default()).unwrap();
+        let widths = vec![0.2; curves.len()];
+        Self::new(
+            SplineSolution { curves, widths },
+            carry,
+            chain.spec,
+            ResolvedQuoteSelection::All,
+            75,
+            solver_tol,
         )
     }
 }

@@ -41,7 +41,8 @@ test("borrowed views share a lifetime, copied results survive free and memory gr
   assert.equal(e.label(), null);
   close(e.maturity(), 90 / 365, "maturity", 1e-12);
   assert.equal(f.diagnostics.n_quotes, 10);
-  assert.ok(f.diagnostics.timing.total_ms >= 0);
+  const { probe_ms, total_ms } = f.diagnostics.timing;
+  assert.ok(probe_ms >= 0 && probe_ms <= total_ms);
   f.free();
   f.free();
   assert.throws(() => f.surface.expiry(0), ReferenceError);

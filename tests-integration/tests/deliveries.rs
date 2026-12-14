@@ -62,7 +62,7 @@ fn atm(s: &Surface, j: usize) -> TestResult<f64> {
 }
 
 #[test]
-fn independent_expiries_allow_decreasing_calls_and_fit_separate_priors() -> TestResult {
+fn independent_expiries_allow_decreasing_calls_and_fit_separate_smiles() -> TestResult {
     let mut input = chain(vec![expiry(0.25, 3.0, None), expiry(0.5, 1.5, None)]);
     let s = unfold(&input)?.surface;
     assert!(atm(&s, 0)? > atm(&s, 1)? + 1.0);
@@ -93,6 +93,56 @@ fn interleaved_expiries_share_only_their_delivery_forward_and_calendar() -> Test
     assert_eq!(f[0], f[2]);
     assert!(atm(s, 0)? > atm(s, 1)? + 0.5);
     assert!(atm(s, 0)? <= atm(s, 2)? + 100.0 * check.tolerance);
+    Ok(())
+}
+
+#[test]
+fn sparse_smiles_stay_with_their_delivery() -> TestResult {
+    let observed = |k, variance| {
+        let mid = 100.0 * reference_call(k / 100.0, variance);
+        Quote::call(k, mid - 0.01, mid + 0.01)
+    };
+    let slice = |t, id: &str, quote| {
+        let mut e = ExpiryQuotes::new(t, vec![quote]);
+        e.delivery = Some(id.into());
+        e.public_forward = Some(100.0);
+        e
+    };
+    let fit = |other| -> TestResult<Surface> {
+        let missing = |t| slice(t, "A", Quote::ask_only(Call, 100.0, 20.0));
+        // A's total variance falls, but the earlier wing and later ATM can coexist.
+        let input = chain(vec![
+            missing(0.1),
+            slice(0.2, "A", observed(115.0, 0.04)),
+            slice(0.3, "B", observed(100.0, other)),
+            missing(0.4),
+            slice(0.5, "A", observed(100.0, 0.03)),
+            missing(0.6),
+        ]);
+        let fit = unfold(&input)?;
+        assert!(fit.audit.unwrap().passed);
+        for j in [1, 2, 4] {
+            let q = &input.expiries[j].quotes[0];
+            let mid = (q.bid.unwrap() + q.ask.unwrap()) / 2.0;
+            let price = fit.surface.expiry(j).unwrap().price(Call, q.strike)?;
+            assert_abs_diff_eq!(price, mid, epsilon = input.tick);
+        }
+        Ok(fit.surface)
+    };
+    let low = fit(0.01)?;
+    let high = fit(0.16)?;
+    for j in [0, 1, 3, 4, 5] {
+        let a = low.expiry(j).unwrap();
+        let b = high.expiry(j).unwrap();
+        for k in [85.0, 100.0, 115.0] {
+            assert_abs_diff_eq!(a.price(Call, k)?, b.price(Call, k)?, epsilon = 1e-4);
+            assert_abs_diff_eq!(
+                a.distribution().density(k),
+                b.distribution().density(k),
+                epsilon = 1e-4
+            );
+        }
+    }
     Ok(())
 }
 

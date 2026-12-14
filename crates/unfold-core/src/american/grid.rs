@@ -95,6 +95,7 @@ impl TreeInputs<'_> {
                 self.rate - (self.forward / escrowed_spot).max(1e-12).ln() / t.max(1e-8);
         }
         ExerciseTree {
+            earlier: Vec::new(),
             underlying: self.underlying,
             forward: self.forward,
             maturity: t,

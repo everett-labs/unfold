@@ -17,6 +17,8 @@
 use std::fmt;
 use std::sync::OnceLock;
 
+use exn::bail;
+
 use super::Coordinate;
 use super::Expiry;
 use crate::american::ExerciseTree;
@@ -26,6 +28,8 @@ use crate::american::validate_tree_steps;
 use crate::chain::OptionKind;
 use crate::error::Result;
 use crate::error::ResultContextExt;
+use crate::error::UnfoldError;
+use crate::spline_qp::Surface;
 use crate::validation::non_negative;
 use crate::validation::positive;
 
@@ -224,14 +228,17 @@ impl<'a> Pricer<'a> {
     }
 
     fn european_at_ratio(&self, kind: OptionKind, x: f64) -> Result<f64> {
-        let call = self
-            .expiry
-            .surface
-            .normalized_call_at_expiry(self.expiry.index, x);
+        let surface = self.expiry.surface;
+        let curve = surface.curve(self.expiry.index);
+        let left = curve.breaks()[0];
         let normalized = match kind {
-            OptionKind::Call => call,
-            OptionKind::Put => call + x - 1.0,
+            OptionKind::Call => curve.call(x),
+            // Avoid losing a tiny put by subtracting intrinsic from a full call.
+            OptionKind::Put if x <= left => curve.put * (x / left).powf(curve.tails().0),
+            OptionKind::Put => curve.call(x) - (1.0 - x),
         };
+        // Resolve the zero boundary in solver units, before premium scaling.
+        let normalized = surface.resolve_zero(normalized);
         let price = match self.coordinate {
             Coordinate::Price => self.premium_scale() * normalized,
             _ => normalized,
@@ -275,13 +282,25 @@ impl<'a> Pricer<'a> {
         };
         let tree = tree.unwrap_or_else(|| self.exercise_tree());
         let sigma = surface.exercise_iv(j, strike);
+        Self::exercise_price(tree, kind, strike, sigma, european, scale)
+    }
+
+    fn exercise_price(
+        tree: &ExerciseTree,
+        kind: OptionKind,
+        strike: f64,
+        sigma: f64,
+        european: f64,
+        scale: f64,
+    ) -> Result<f64> {
         let premium = tree.price(kind, strike, sigma).premium();
-        let intrinsic = kind.intrinsic(tree.underlying, strike);
         // Scale only the tree outputs. A zero premium must leave the spline value unchanged.
         let price = european + premium.value() / scale;
         // f64::max would otherwise replace a NaN price with the exercise value.
         non_negative("American price", price)?;
-        let floor = intrinsic / scale;
+        // In the tails the tree can use a reference volatility, so replacing
+        // its European leg with the fitted price must preserve exercise rights.
+        let floor = tree.exercise_floor(kind, strike) / scale;
         non_negative("exercise value", floor)?;
         Ok(price.max(floor))
     }
@@ -294,5 +313,146 @@ impl fmt::Debug for Pricer<'_> {
             .field("coordinate", &self.coordinate)
             .field("min_tree_steps", &self.min_tree_steps)
             .finish_non_exhaustive()
+    }
+}
+
+/// Each resolution has its own lazy tree. Reprice the candidates that could
+/// set the maximum on adjacent even and odd grids to reduce lattice oscillation.
+pub(crate) struct CalendarPricers<'a> {
+    coarse: Pricer<'a>,
+    even: Pricer<'a>,
+    odd: Pricer<'a>,
+}
+
+impl<'a> CalendarPricers<'a> {
+    pub(crate) fn new(expiry: Expiry<'a>) -> Result<Self> {
+        Ok(Self {
+            coarse: expiry.pricer().with_min_tree_steps(75)?,
+            even: expiry.pricer().with_min_tree_steps(200)?,
+            odd: expiry.pricer().with_min_tree_steps(201)?,
+        })
+    }
+
+    fn refined(
+        &self,
+        kind: OptionKind,
+        strike: f64,
+        mut cache: Option<&mut TerminalPrices<'_>>,
+    ) -> Result<f64> {
+        let even = self.even.audit_price(kind, strike, cache.as_deref_mut())?;
+        let odd = self.odd.audit_price(kind, strike, cache)?;
+        Ok(even.midpoint(odd))
+    }
+
+    pub(crate) const DEFAULT_TOLERANCE: f64 = 1e-3;
+
+    pub(crate) fn tolerance(spot: f64, tick: f64, minimum: f64) -> f64 {
+        minimum.max(2e-5 * spot).max((0.75 * tick).min(1e-4 * spot))
+    }
+
+    pub(crate) fn compare(
+        &self,
+        later: &Self,
+        kind: OptionKind,
+        strike: f64,
+        tolerance: f64,
+        maximum: f64,
+        mut cache: Option<&mut TerminalPrices<'_>>,
+    ) -> Result<(f64, f64)> {
+        let near = self
+            .coarse
+            .audit_price(kind, strike, cache.as_deref_mut())?;
+        let far = later
+            .coarse
+            .audit_price(kind, strike, cache.as_deref_mut())?;
+        // A coarse tree can reverse the sign of a small inversion. Allow
+        // one tolerance of lattice error on each leg before screening out
+        // a pair that could cross the limit or beat an existing violation.
+        if near - far >= maximum.max(tolerance) - 2. * tolerance {
+            return Ok((
+                self.refined(kind, strike, cache.as_deref_mut())?,
+                later.refined(kind, strike, cache)?,
+            ));
+        }
+        Ok((near, far))
+    }
+
+    /// Reprice over the observed inversion, using the actual change in
+    /// contract units when the Black price bounds require a shorter step.
+    pub(crate) fn slope(&self, kind: OptionKind, strike: f64, price: f64, gap: f64) -> Result<f64> {
+        let expiry = self.even.expiry;
+        let scale = self.even.premium_scale();
+        let call = self.even.european_price(OptionKind::Call, strike)?;
+        let european = self.even.european_price(kind, strike)?;
+        let x = strike / expiry.forward();
+        let Some((step, sigma)) = calendar_step(call, scale, x, expiry.maturity(), gap) else {
+            bail!(UnfoldError::solver_failure(
+                "invalid calendar price sensitivity"
+            ));
+        };
+        let bumped = |p: &Pricer<'_>| {
+            Pricer::exercise_price(p.exercise_tree(), kind, strike, sigma, european + step, 1.)
+        };
+        let moved = bumped(&self.even)?.midpoint(bumped(&self.odd)?);
+        let slope = (moved - price) / step;
+        if !slope.is_finite() {
+            bail!(UnfoldError::solver_failure(
+                "nonfinite calendar price sensitivity"
+            ));
+        }
+        Ok(slope)
+    }
+}
+
+// A deep ITM call has a narrow price interval even when its premium is
+// large. If neither full step is invertible, move halfway to the farther
+// bound. The Black inverse also rejects prices indistinguishable from a bound.
+fn calendar_step(call: f64, scale: f64, x: f64, maturity: f64, gap: f64) -> Option<(f64, f64)> {
+    let lower = scale * OptionKind::Call.intrinsic(1., x);
+    let farther = if scale - call >= call - lower {
+        scale
+    } else {
+        lower
+    };
+    [call + gap, call - gap, call.midpoint(farther)]
+        .into_iter()
+        .find_map(|trial| {
+            if !(lower < trial && trial < scale) || trial == call {
+                return None;
+            }
+            let sigma = Surface::usable_iv(x, trial / scale, maturity)?;
+            Some((trial - call, sigma))
+        })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::calendar_step;
+    use crate::black::black_price;
+    use crate::chain::OptionKind::Call;
+
+    #[test]
+    fn calendar_step_skips_prices_below_the_exercise_trees_iv_floor() {
+        // With F=K=100 and one year left, a one-basis-point IV gives
+        // about 0.004 of time value. Only the larger bump is usable as is.
+        for gap in [0.003, 0.005] {
+            let (step, sigma) = calendar_step(0., 100., 1., 1., gap).expect("usable step");
+            assert!(sigma > 1e-4);
+            assert_eq!(step == gap, gap == 0.005);
+        }
+    }
+
+    #[test]
+    fn calendar_step_stays_inside_both_call_bounds_in_contract_units() {
+        // F=100, K=10 and D=1 put the call between 90 and 100. From 95
+        // a six-unit inversion crosses both bounds. Either side alone
+        // still has room for a full step from 93 or 97.
+        for (call, full_step) in [(93., true), (95., false), (97., true)] {
+            let (step, sigma) = calendar_step(call, 100., 0.1, 1., 6.).expect("interior price");
+            let trial = black_price(Call, 100., 10., 1., sigma, 1.);
+            assert!(trial > 90. && trial < 100. && trial != call);
+            assert!((trial - call - step).abs() < 1e-9);
+            assert_eq!(step.abs() == 6., full_step);
+        }
     }
 }

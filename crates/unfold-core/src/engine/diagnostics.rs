@@ -113,9 +113,9 @@ pub struct Timing {
     /// Estimating forwards, discounts and dividends.
     #[serde(rename = "carry_ms", with = "milliseconds")]
     pub carry: Duration,
-    /// Calibrating the wing prior.
-    #[serde(rename = "prior_ms", with = "milliseconds")]
-    pub prior: Duration,
+    /// Estimating reference widths, building the grids and fitting a smooth probe.
+    #[serde(rename = "probe_ms", with = "milliseconds")]
+    pub probe: Duration,
     /// Solving the spline and building the surface.
     #[serde(rename = "spline_ms", with = "milliseconds")]
     pub spline: Duration,

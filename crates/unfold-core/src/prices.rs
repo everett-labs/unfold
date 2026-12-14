@@ -133,13 +133,6 @@ impl EuropeanSpread {
             ask: self.ask.value() - other.bid.value(),
         }
     }
-
-    pub fn to_normalized_call(self, kind: OptionKind, scale: f64, x: f64) -> NormalizedCallSpread {
-        NormalizedCallSpread {
-            bid: self.bid.to_normalized_call(kind, scale, x),
-            ask: self.ask.to_normalized_call(kind, scale, x),
-        }
-    }
 }
 
 /// All feasible differences between two same-stage spreads, in contract units.
@@ -161,21 +154,5 @@ pub(crate) struct NormalizedCall(f64);
 impl NormalizedCall {
     pub fn value(self) -> f64 {
         self.0
-    }
-}
-
-#[derive(Clone, Copy)]
-pub(crate) struct NormalizedCallSpread {
-    pub bid: NormalizedCall,
-    pub ask: NormalizedCall,
-}
-
-impl NormalizedCallSpread {
-    pub fn width(self) -> f64 {
-        self.ask.value() - self.bid.value()
-    }
-
-    pub fn midpoint(self) -> NormalizedCall {
-        NormalizedCall(0.5 * (self.bid.value() + self.ask.value()))
     }
 }

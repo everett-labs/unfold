@@ -145,7 +145,7 @@ fn diagnostics_match_quote_evaluation_and_skip_unused_stages() -> Result<()> {
     let t = d.timing;
     assert_eq!(t.early_exercise, Duration::ZERO);
     assert_eq!(t.audit, Duration::ZERO);
-    assert!(t.total >= t.prepare + t.carry + t.prior + t.spline + t.quote_fit);
+    assert!(t.total >= t.prepare + t.carry + t.probe + t.spline + t.quote_fit);
     let json = serde_json::to_value(d).expect("serialize diagnostics");
     assert_eq!(
         json["quote_fit"]["inside_spread_pct"],
@@ -166,7 +166,7 @@ fn timing_json_uses_fractional_milliseconds() {
         total: Duration::from_nanos(1_234_567_890),
         prepare: Duration::from_nanos(1),
         carry: Duration::from_micros(2),
-        prior: Duration::from_micros(3),
+        probe: Duration::from_micros(3),
         spline: Duration::from_micros(4),
         early_exercise: Duration::from_micros(5),
         audit: Duration::from_micros(6),
@@ -176,7 +176,7 @@ fn timing_json_uses_fractional_milliseconds() {
         "total_ms": 1234.56789,
         "prepare_ms": 0.000001,
         "carry_ms": 0.002,
-        "prior_ms": 0.003,
+        "probe_ms": 0.003,
         "spline_ms": 0.004,
         "early_exercise_ms": 0.005,
         "audit_ms": 0.006,
@@ -772,15 +772,55 @@ fn adjacent_high_american_calls_cannot_displace_their_neighbours() -> Result<()>
 }
 
 #[test]
+fn upfront_american_fit_ignores_only_deep_itm_prices() -> Result<()> {
+    // No call/put pairs: changing a price cannot move the published
+    // forward through parity. Keep the strikes fixed across each edit.
+    let tick = 0.01;
+    let atm = 3.99;
+    let response = |style, kind, k| -> Result<f64> {
+        let price = |shift| {
+            let bid = 5.65 + shift;
+            let quote = if kind == Call {
+                Quote::call
+            } else {
+                Quote::put
+            };
+            let quotes = vec![
+                Quote::put(90., 0.69, 0.71),
+                Quote::call(100., atm - tick, atm + tick),
+                Quote::call(110., 0.94, 0.96),
+                quote(k, bid, bid + tick),
+            ];
+            let mut expiry = ExpiryQuotes::new(0.25, quotes);
+            expiry.public_forward = Some(100.);
+            let spec = ContractSpec::linear_futures(American, style);
+            let input = OptionChain::new(spec, tick, vec![expiry]);
+            let config = FitConfig {
+                quote_selection: QuoteSelection::All,
+                ..Default::default()
+            };
+            let fit = unfold_with(&input, &config)?;
+            assert!(fit.audit.unwrap().passed);
+            let fitted = fit.surface.expiry(0).unwrap();
+            assert_abs_diff_eq!(fitted.price(Call, 100.)?, atm, epsilon = 2. * tick);
+            fitted.price(kind, k)
+        };
+        Ok(price(0.10)? - price(0.)?)
+    };
+    for (kind, near, deep) in [(Call, 97.01, 96.99), (Put, 102.99, 103.01)] {
+        assert_eq!(response(Upfront, kind, deep)?, 0.);
+        assert!(response(Upfront, kind, near)? > tick);
+        assert!(response(FuturesStyle, kind, deep)? > tick);
+    }
+    Ok(())
+}
+
+#[test]
 fn lone_american_substitutes_must_respect_surviving_otm_quotes() -> Result<()> {
     let spec = ContractSpec::linear_futures(American, FuturesStyle);
-    let price = |kind, bid, auto_conflict_robust| -> Result<f64> {
+    let price = |kind, bid| -> Result<f64> {
         let cfg = FitConfig {
             quote_selection: QuoteSelection::All,
-            spline: SplineConfig {
-                auto_conflict_robust,
-                ..Default::default()
-            },
             ..Default::default()
         };
         let quotes = match kind {
@@ -812,12 +852,11 @@ fn lone_american_substitutes_must_respect_surviving_otm_quotes() -> Result<()> {
         pricer.price(kind, target)
     };
     // At zero rates the ITM side is worth its OTM opposite plus ten.
-    for robust in [true, false] {
-        for (kind, high) in [(Put, 13.50), (Call, 14.00)] {
-            assert!(price(kind, 10.60, robust)? > 10.61);
-            assert!(price(kind, high, robust)? < high);
-            assert_abs_diff_eq!(price(kind, 11.50, robust)?, 11.505, epsilon = 0.015);
-        }
+    for (kind, high) in [(Put, 13.50), (Call, 14.00)] {
+        assert!(price(kind, 10.60)? > 10.61);
+        assert!(price(kind, high)? < high);
+        assert_abs_diff_eq!(price(kind, 11.50)?, 11.505, epsilon = 0.015);
+        assert_abs_diff_eq!(price(kind, 11.75)?, 11.755, epsilon = 0.015);
     }
     Ok(())
 }
@@ -902,6 +941,25 @@ fn two_displaced_puts_on_opposite_sides_cannot_overrule_the_majority() -> Result
     let clean = &[80.0, 85.0, 95.0, 105.0, 115.0];
     let chain = displaced_put_chain(clean, &[90.0, 110.0]);
     check_clean_pairs(&chain, clean)?;
+    let surface = audited_surface(&chain)?;
+    let expiry = surface.expiry(0).unwrap();
+    assert_abs_diff_eq!(expiry.forward(), 100.0, epsilon = chain.tick);
+    assert_eq!(retained_pairs(expiry), clean.len());
+    // OTM-only sees the shifted put at 90 without its opposite call.
+    // Supply both legs to the fit to check recovery from the disagreement.
+    let cfg = FitConfig {
+        quote_selection: QuoteSelection::All,
+        ..Default::default()
+    };
+    let fit = unfold_with(&chain, &cfg)?;
+    assert!(fit.audit.unwrap().passed);
+    let mut unaffected = chain.clone();
+    unaffected.expiries[0]
+        .quotes
+        .retain(|q| q.kind == Call || clean.contains(&q.strike));
+    let score = evaluate_quote_fit(&fit.surface, &unaffected, 0.0)?;
+    assert_eq!(score.n_evaluated_quotes, 2 * clean.len() + 2);
+    assert_eq!(score.within_one_tick_pct, 100.0);
     Ok(())
 }
 
@@ -1162,7 +1220,7 @@ fn max_price_gap(actual: &[f64], reference: &[f64]) -> f64 {
 }
 
 #[test]
-fn a_mixed_chord_does_not_inherit_the_severity_of_a_put_crossing() -> Result<()> {
+fn a_coarser_tick_limits_the_influence_of_a_conflicting_put() -> Result<()> {
     let mut input = european_futures_chain(
         100.0,
         0.01,
@@ -1181,178 +1239,51 @@ fn a_mixed_chord_does_not_inherit_the_severity_of_a_put_crossing() -> Result<()>
             .unwrap()
             .prices(&[(Put, 98.0), (Call, 100.0)])
     };
-    // After P99.5 leaves, the crossing implicates P98 and the mixed chord
-    // implicates P99. Changing P99's tick must not change the surviving prices.
-    let original = prices(&input)?;
+    // All four quotes conflict. A coarse P99 should pull its neighbours
+    // materially less than a tight P99, measured against removing only P99.
+    let tight = prices(&input)?;
     input.expiries[0].quotes[1].tick = Some(0.25);
     let coarse = prices(&input)?;
-    input.expiries[0].quotes.drain(1..3);
-    let retained = prices(&input)?;
-    assert_eq!(retained.len(), 2);
-    for actual in [original, coarse] {
-        let gap = max_price_gap(&actual, &retained) / input.tick;
-        assert_abs_diff_eq!(gap, 0.0, epsilon = 0.01);
-    }
+    input.expiries[0].quotes.remove(1);
+    let without = prices(&input)?;
+    let pull = max_price_gap(&tight, &without);
+    assert!(pull > input.tick);
+    assert!(max_price_gap(&coarse, &without) < 0.1 * pull);
     Ok(())
 }
 
-// Relative to a normal fit of the independently selected survivors,
-// measure the maximum price gap in ticks and the ratio of midpoint responses.
-fn smoothing_response(input: &OptionChain, retained: &OptionChain, j: usize) -> Result<(f64, f64)> {
-    let contracts: Vec<_> = retained.expiries[j]
-        .quotes
-        .iter()
-        .map(|q| (q.kind, q.strike))
-        .collect();
-    let prices = |chain: &OptionChain, spline| -> Result<Vec<f64>> {
-        let cfg = FitConfig {
-            spline,
-            ..Default::default()
-        };
-        let fit = unfold_with(chain, &cfg)?;
-        let audit = fit.audit.unwrap();
-        assert!(audit.passed);
-        assert_eq!(
-            audit.calendar.map_or(0, |c| c.checked_pairs),
-            chain.expiries.len() - 1
-        );
-        fit.surface.expiry(j).unwrap().prices(&contracts)
-    };
-    let automatic = SplineConfig::default();
-    let normal = SplineConfig {
-        auto_conflict_robust: false,
-        ..Default::default()
-    };
-    // Give midpoint misses the same quadratic weight as spread violations.
-    let stronger = |cfg: SplineConfig| SplineConfig {
-        quote_mid_l2: cfg.quote_l2,
-        ..cfg
-    };
-    let actual = prices(input, automatic.clone())?;
-    let reference = prices(retained, normal.clone())?;
-    let departure = max_price_gap(&actual, &reference) / input.tick;
-    let response = max_price_gap(&actual, &prices(input, stronger(automatic))?) / input.tick;
-    let control = max_price_gap(&reference, &prices(retained, stronger(normal))?) / input.tick;
-    assert!(control > 0.001, "normal midpoint response: {control} ticks");
-    Ok((departure, response / control))
-}
-
 #[test]
-fn widespread_exclusions_still_require_smoothing_on_a_consistent_remainder() -> Result<()> {
-    // The undisturbed calls form a decreasing convex curve. Raise or lower
-    // one spread in isolation, then repeat both shocks every three strikes.
-    let quote = |i: usize, shift: f64| {
-        let x = i as f64;
-        let bid = 10.0 - 0.45 * x + 0.015 * x * x + shift;
-        Quote::call(100.0 + x, bid, bid + 0.04)
+fn widespread_conflicts_do_not_displace_a_clean_later_expiry() -> Result<()> {
+    // Two thirds of the short calls disagree. The longer expiry shares the
+    // delivery but has calendar slack and a consistent decreasing convex book.
+    let expiry = |maturity, variance, shifts: [f64; 3]| {
+        let calls = (0..13)
+            .map(|i| {
+                let x = i as f64;
+                let bid = 100.0 * reference_call(1.0 + x / 100.0, variance) - 0.02 + shifts[i % 3];
+                Quote::call(100.0 + x, bid, bid + 0.04)
+            })
+            .collect();
+        let mut e = ExpiryQuotes::new(maturity, calls);
+        e.delivery = Some("same-future".into());
+        e.public_forward = Some(100.0);
+        e
     };
-    let chains = |shifts: &[usize]| {
-        let mut input =
-            european_futures_chain(100.0, 0.01, (0..13).map(|i| quote(i, 0.0)).collect());
-        let mut retained = input.clone();
-        for &i in shifts.iter().rev() {
-            input.expiries[0].quotes[i] = quote(i, [0.0, 0.70, -0.70][i % 3]);
-            retained.expiries[0].quotes.remove(i);
-        }
-        (input, retained)
-    };
-    let compare = |shifts: &[usize]| {
-        let (input, retained) = chains(shifts);
-        smoothing_response(&input, &retained, 0)
-    };
-    for i in [7, 8] {
-        let (gap, ratio) = compare(&[i])?;
+    let spec = ContractSpec::linear_futures(European, FuturesStyle);
+    let near = expiry(1.0, 0.04, [0.0, 0.70, -0.70]);
+    let far = expiry(2.0, 0.08, [0.0; 3]);
+    let input = OptionChain::new(spec, 0.01, vec![near, far]);
+    let fit = unfold(&input)?;
+    let audit = fit.audit.unwrap();
+    assert!(audit.passed && audit.calendar.unwrap().checked_pairs == 1);
+    let later = fit.surface.expiry(1).unwrap();
+    for q in &input.expiries[1].quotes {
+        let price = later.price(Call, q.strike)?;
         assert!(
-            gap < 0.5 && (0.9..1.1).contains(&ratio),
-            "i={i}: {gap}, {ratio}"
+            (q.bid.unwrap() - input.tick..=q.ask.unwrap() + input.tick).contains(&price),
+            "{q:?} moved to {price}"
         );
     }
-    let (pair_gap, pair_ratio) = compare(&[7, 8])?;
-    let (mut input, mut retained) = chains(&[1, 2, 4, 5, 7, 8, 10, 11]);
-    let (gap, ratio) = smoothing_response(&input, &retained, 0)?;
-    assert!(gap > 2.0 && ratio < 0.1, "{gap}, {ratio}");
-    // A second exclusion should start smoothing while preserving midpoint attraction.
-    assert!(
-        pair_gap > 0.01 && pair_gap < gap && pair_ratio > 0.1,
-        "{pair_gap}, {pair_ratio}"
-    );
-
-    // The longer expiry shares delivery but has full support and calendar slack.
-    for chain in [&mut input, &mut retained] {
-        let clean = (0..13).map(|i| quote(i, 4.0)).collect();
-        chain.expiries.push(ExpiryQuotes::new(2.0, clean));
-        for expiry in &mut chain.expiries {
-            expiry.delivery = Some("same-future".into());
-            expiry.public_forward = Some(100.0);
-        }
-    }
-    let (gap, ratio) = smoothing_response(&input, &retained, 0)?;
-    assert!(gap > 2.0 && ratio < 0.1, "short: {gap}, {ratio}");
-    let (gap, ratio) = smoothing_response(&input, &retained, 1)?;
-    assert!(
-        gap < 0.5 && (0.9..1.1).contains(&ratio),
-        "long: {gap}, {ratio}"
-    );
-    Ok(())
-}
-
-#[test]
-fn excluded_low_asks_trigger_smoothing_in_their_own_ticks() -> Result<()> {
-    // Curve only the asks for a measurable midpoint response. Every crossing
-    // against the flat bids stays at four ask ticks but only 0.8 bid ticks.
-    let calls = (102..=106)
-        .zip([2.090, 2.074, 2.062, 2.054, 2.050])
-        .map(|(k, ask)| Quote::call(f64::from(k), 2.00, ask))
-        .collect();
-    let retained = european_futures_chain(100.0, 0.05, calls);
-    let compare = |strikes: &[f64]| {
-        let mut input = retained.clone();
-        for &k in strikes.iter().rev() {
-            let mut low = Quote::call(k, 1.95, 1.96);
-            low.tick = Some(0.01);
-            input.expiries[0].quotes.insert(0, low);
-        }
-        let fit = unfold(&input)?;
-        assert!(fit.audit.unwrap().passed);
-        let expiry = fit.surface.expiry(0).unwrap();
-        for &k in strikes {
-            assert!(expiry.price(Call, k)? > 1.96, "K={k}");
-        }
-        smoothing_response(&input, &retained, 0)
-    };
-    let (gap, ratio) = compare(&[101.0])?;
-    assert!(gap < 0.5 && (0.9..1.1).contains(&ratio), "{gap}, {ratio}");
-    let (gap, ratio) = compare(&[100.0, 101.0])?;
-    assert!(gap > 0.01 && ratio < 0.9, "{gap}, {ratio}");
-    Ok(())
-}
-
-#[test]
-fn unresolved_conflict_only_smooths_the_affected_expiry_of_a_delivery() -> Result<()> {
-    let calls = |bids: [f64; 5]| {
-        bids.into_iter()
-            .enumerate()
-            .map(|(i, bid)| Quote::call(100.0 + i as f64, bid, bid + 0.01))
-            .collect()
-    };
-    // The bid at 102 is only 0.9 ticks above the adjacent asks' chord.
-    let marginal = european_futures_chain(100.0, 0.01, calls([10.00, 9.60, 9.20, 8.762, 8.324]));
-    let (gap, ratio) = smoothing_response(&marginal, &marginal, 0)?;
-    assert!(gap < 0.5 && (0.9..1.1).contains(&ratio), "{gap}, {ratio}");
-
-    // Now the gap is 22 ticks and removing any suspect creates a new violation.
-    // The longer expiry has room above the short one and strictly convex bids.
-    let mut severe = european_futures_chain(100.0, 0.01, calls([10.00, 9.60, 9.20, 8.34, 7.48]));
-    let clean = calls([14.00, 13.40, 12.85, 12.35, 11.90]);
-    severe.expiries.push(ExpiryQuotes::new(2.0, clean));
-    for expiry in &mut severe.expiries {
-        expiry.delivery = Some("same-future".into());
-        expiry.public_forward = Some(100.0);
-    }
-    let (gap, ratio) = smoothing_response(&severe, &severe, 0)?;
-    assert!(gap > 2.0 && ratio < 0.1, "{gap}, {ratio}");
-    let (gap, ratio) = smoothing_response(&severe, &severe, 1)?;
-    assert!(gap < 0.5 && (0.9..1.1).contains(&ratio), "{gap}, {ratio}");
     Ok(())
 }
 
@@ -1363,20 +1294,27 @@ fn wide_spread_does_not_hide_a_low_inner_ask() -> Result<()> {
             Call => Quote::call,
             Put => Quote::put,
         };
-        let quotes = vec![
-            quote(100.0, 1.90, 1.91),
-            quote(100.0 + step, 1.90, 2.05),
-            quote(100.0 + 2.0 * step, 2.00, 2.01),
-            quote(100.0 + 3.0 * step, 2.00, 2.01),
-            quote(100.0 + 4.0 * step, 2.00, 2.01),
+        // The first ask crosses the next tight bid. A wide spread sits
+        // between them. The unaffected outer quotes follow a single smile.
+        let forward = 100.0 - 2.0 * step;
+        let mid = |k: f64| {
+            let c = forward * reference_call(k / forward, 0.01);
+            if kind == Call { c } else { c + k - forward }
+        };
+        let low = mid(100.0 + 2.0 * step) - 0.10;
+        let mut quotes = vec![
+            quote(100.0, low - 0.01, low),
+            quote(100.0 + step, low - 0.01, mid(100.0 + step) + 0.10),
         ];
-        // A convex put through zero cannot stay flat from 96 to 98.
-        // A sixteenth allows that slope but still catches the 0.09 crossing.
-        let chain = european_futures_chain(100.0 - 2.0 * step, 1.0 / 16.0, quotes);
+        for i in 2..=6 {
+            let k = 100.0 + f64::from(i) * step;
+            quotes.push(quote(k, mid(k) - 0.005, mid(k) + 0.005));
+        }
+        let chain = european_futures_chain(forward, 1.0 / 16.0, quotes);
         let fit = unfold(&chain)?;
         assert!(fit.audit.as_ref().is_some_and(|a| a.passed));
         let expiry = fit.surface.expiry(0).unwrap();
-        assert!(expiry.price(kind, 100.0)? > 1.91, "{kind:?}");
+        assert!(expiry.price(kind, 100.0)? > low, "{kind:?}");
         for q in &chain.expiries[0].quotes[1..] {
             let price = expiry.price(kind, q.strike)?;
             let range = q.bid.unwrap() - chain.tick..=q.ask.unwrap() + chain.tick;
@@ -1410,7 +1348,6 @@ fn uneven_strikes_do_not_amplify_a_sub_tick_bid_into_an_outlier() -> Result<()> 
     // Isolate screening from the cost of fitting the sharp bend at 105.
     let mut cfg = FitConfig::default();
     cfg.spline.density_smooth = 0.0;
-    cfg.spline.density_curv = 0.0;
     let fit = unfold_with(&chain, &cfg)?;
     assert!(fit.audit.as_ref().is_some_and(|a| a.passed));
     assert_eq!(fit.diagnostics.quote_fit.n_evaluated_quotes, 4);
@@ -1436,7 +1373,12 @@ fn a_lone_low_quote_does_not_displace_the_opposite_side() -> Result<()> {
             quote(100.0 + 3.0 * step, 8.50, 8.51),
         ];
         let chain = european_futures_chain(100.0, 0.01, quotes);
-        let fit = unfold(&chain)?;
+        // Include the ATM put as well as the ATM call in this symmetric test.
+        let config = FitConfig {
+            quote_selection: QuoteSelection::All,
+            ..FitConfig::default()
+        };
+        let fit = unfold_with(&chain, &config)?;
         assert!(fit.audit.as_ref().is_some_and(|a| a.passed));
         let expiry = fit.surface.expiry(0).unwrap();
         // Fitting the lone quote 20 ticks below the line forces a compromise
@@ -1454,22 +1396,39 @@ fn a_lone_low_quote_does_not_displace_the_opposite_side() -> Result<()> {
 #[test]
 fn american_dividend_put_remains_in_the_fit() -> Result<()> {
     let chain = load_fixture("syn_american_discrete_div");
-    // OTM-only selection isolates the outlier filter from the separate
-    // parity penalty. A clean chain should fit identically with it disabled.
     let mut config = FitConfig {
         quote_selection: QuoteSelection::OtmOnly,
         ..Default::default()
     };
-    let price = |config: &FitConfig| {
-        unfold_with(&chain, config)?
-            .surface
-            .expiry_by_label("2028-06-16")
-            .unwrap()
-            .price(Put, 104.1)
-    };
-    let screened = price(&config)?;
-    config.spline.auto_conflict_robust = false;
-    assert_eq!(screened, price(&config)?);
+    let mut raised = chain.clone();
+    let put = raised
+        .expiries
+        .last_mut()
+        .unwrap()
+        .quotes
+        .iter_mut()
+        .find(|q| q.kind == Put && q.strike == 104.1)
+        .unwrap();
+    *put.bid.as_mut().unwrap() += 0.10;
+    *put.ask.as_mut().unwrap() += 0.10;
+    for pass in [2, 3] {
+        config.american.max_iterations = pass;
+        config.american.premium_tolerance = 0.0;
+        let price = |input: &OptionChain| {
+            let fit = unfold_with(input, &config)?;
+            assert_eq!(fit.diagnostics.american_iterations, pass);
+            assert!(fit.audit.unwrap().passed);
+            let expiry = fit.surface.expiry_by_label("2028-06-16").unwrap();
+            assert!(104.1 < expiry.forward());
+            expiry.price(Put, 104.1)
+        };
+        // A dropped quote cannot transmit an upward edit to the surface.
+        let response = price(&raised)? - price(&chain)?;
+        assert!(
+            response > 0.1 * chain.tick && response < 0.10,
+            "pass {pass}: {response}"
+        );
+    }
     Ok(())
 }
 
@@ -1686,52 +1645,26 @@ fn check_float(field: &str, get: fn(&mut FitConfig) -> &mut f64, zero_allowed: b
 }
 
 #[test]
-fn test_config_prior() {
-    check_float("prior.z_cut", |c| &mut c.prior.z_cut, false);
-    check_float("prior.clamp_power", |c| &mut c.prior.clamp_power, false);
-    check_float("prior.kappa", |c| &mut c.prior.kappa, true);
-    check_float("prior.tenor_pool", |c| &mut c.prior.tenor_pool, true);
-    check_float("prior.ridge_shape", |c| &mut c.prior.ridge_shape, true);
-    check_float("prior.ridge_asym", |c| &mut c.prior.ridge_asym, true);
-    check_float("prior.min_iv_ratio", |c| &mut c.prior.min_iv_ratio, true);
-}
-
-#[test]
 fn test_config_spline() {
-    check_float("spline.quote_l2", |c| &mut c.spline.quote_l2, true);
-    check_float("spline.quote_l1", |c| &mut c.spline.quote_l1, true);
-    check_float("spline.quote_mid_l2", |c| &mut c.spline.quote_mid_l2, true);
-    check_float("spline.prior_weight", |c| &mut c.spline.prior_weight, true);
-    check_float("spline.iv_smooth", |c| &mut c.spline.iv_smooth, true);
+    check_float(
+        "spline.noise_floor_vp",
+        |c| &mut c.spline.noise_floor_vp,
+        true,
+    );
     check_float("spline.tenor_smooth", |c| &mut c.spline.tenor_smooth, true);
     check_float(
         "spline.density_smooth",
         |c| &mut c.spline.density_smooth,
         true,
     );
-    check_float("spline.density_curv", |c| &mut c.spline.density_curv, true);
     check_float(
         "spline.anchor_weight",
         |c| &mut c.spline.anchor_weight,
         true,
     );
-    check_float(
-        "spline.parity_conflict_inflate",
-        |c| &mut c.spline.parity_conflict_inflate,
-        true,
-    );
-    check_float(
-        "spline.vega_floor_ratio",
-        |c| &mut c.spline.vega_floor_ratio,
-        false,
-    );
     check_float("spline.solver_tol", |c| &mut c.spline.solver_tol, false);
-    check_float("spline.itm_taper", |c| &mut c.spline.itm_taper, true);
 
     let mut cfg = FitConfig::default();
-    cfg.spline.itm_taper = 1.0 + f64::EPSILON;
-    assert_invalid_config(&cfg, "spline.itm_taper");
-    cfg.spline.itm_taper = 1.0;
     cfg.spline.left_tail_alpha = Some(1.0 + f64::EPSILON);
     cfg.spline.right_tail_lambda = Some(0.5);
     cfg.spline.max_cal_refinements = 0;
@@ -1770,11 +1703,7 @@ fn test_config_errors_reach_the_caller() {
     check(&cfg, cfg.american.validate());
 
     let mut cfg = FitConfig::default();
-    cfg.prior.z_cut = 0.0;
-    check(&cfg, cfg.prior.validate());
-
-    let mut cfg = FitConfig::default();
-    cfg.spline.prior_weight = -1.0;
+    cfg.spline.noise_floor_vp = -1.0;
     check(&cfg, cfg.spline.validate());
 }
 
@@ -1787,12 +1716,12 @@ fn test_config_defaults() {
     assert_eq!(cfg.american.max_iterations, 3);
     assert_eq!(cfg.american.premium_tolerance, 1e-3);
     assert_eq!(cfg.american.min_tree_steps, 75);
-    assert_eq!(cfg.spline.n_grid, 76);
+    assert_eq!(cfg.spline.max_intervals, 48);
     assert!(cfg.run_audit);
 }
 
 #[test]
-fn test_config_overrides_reach_the_fit() {
+fn test_config_overrides_reach_the_fit() -> Result<()> {
     let chain = load_fixture("SYN_AMERICAN_DISCRETE_DIV");
     let cfg = FitConfig {
         carry: CarryConfig {
@@ -1804,17 +1733,39 @@ fn test_config_overrides_reach_the_fit() {
             premium_tolerance: 0.0,
             min_tree_steps: 110,
         },
-        spline: SplineConfig {
-            prior_weight: 1.5,
-            ..SplineConfig::default()
-        },
         ..FitConfig::default()
     };
-    let fit = unfold_with(&chain, &cfg).unwrap();
+    let fit = unfold_with(&chain, &cfg)?;
     assert_eq!(fit.diagnostics.american_iterations, 2);
     let rates = fit.surface.carry().zero_rates().unwrap();
     assert!(rates.iter().any(|&r| r < 0.0));
     assert!(rates.iter().all(|&r| r <= 0.025 + 1e-8));
+
+    // A higher noise floor should soften a small bump in a tight book.
+    let tick = 0.001;
+    let quotes = (0..=12)
+        .map(|i| {
+            let k = 100.0 + 5.0 * f64::from(i);
+            let bump = if k == 110.0 { 0.04 } else { 0.0 };
+            let mid = 100.0 * reference_call(k / 100.0, 0.04) + bump;
+            Quote::call(k, mid - tick, mid + tick)
+        })
+        .collect();
+    let tight = european_futures_chain(100.0, tick, quotes);
+    let price = |noise_floor_vp| -> Result<f64> {
+        let cfg = FitConfig {
+            spline: SplineConfig {
+                noise_floor_vp,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let fit = unfold_with(&tight, &cfg)?;
+        assert!(fit.audit.unwrap().passed);
+        fit.surface.expiry(0).unwrap().price(Call, 110.0)
+    };
+    assert!(price(0.0)? > price(0.1)? + tick);
+    Ok(())
 }
 
 #[test]
@@ -1828,7 +1779,7 @@ fn test_config_counts_and_tolerances() {
     let mut cfg = FitConfig::default();
     cfg.american.max_iterations = 1;
     cfg.american.min_tree_steps = 2;
-    cfg.spline.n_grid = 5;
+    cfg.spline.max_intervals = 8;
     cfg.validate().unwrap();
     for n in [0, usize::MAX] {
         cfg.american.max_iterations = n;
@@ -1840,9 +1791,9 @@ fn test_config_counts_and_tolerances() {
         assert_invalid_config(&cfg, "american.min_tree_steps");
     }
     cfg.american.min_tree_steps = 2;
-    for n in [4, usize::MAX] {
-        cfg.spline.n_grid = n;
-        assert_invalid_config(&cfg, "spline.n_grid");
+    for n in [7, usize::MAX] {
+        cfg.spline.max_intervals = n;
+        assert_invalid_config(&cfg, "spline.max_intervals");
     }
 }
 
@@ -2208,7 +2159,7 @@ fn butterfly_audit_passes_after_calendar_refinement() -> Result<()> {
     };
     std::mem::swap(&mut near.quotes, &mut far.quotes);
     let mut cfg = FitConfig::default();
-    // Audit both fits at the threshold used to add between-knot calendar cuts.
+    // Compare the unrefined surface to the default certified fit.
     let tol = 1e-7;
     cfg.spline.max_cal_refinements = 0;
     let fit = unfold_with(&chain, &cfg)?;
@@ -2220,8 +2171,7 @@ fn butterfly_audit_passes_after_calendar_refinement() -> Result<()> {
     assert_eq!(calendar.passed, Some(false));
     assert!(calendar.max_violation.expect("maximum violation") > tol);
 
-    cfg.spline.max_cal_refinements = 2;
-    let fit = unfold_with(&chain, &cfg)?;
+    let fit = unfold(&chain)?;
     let refined = audit_surface(&fit.surface, Some(&chain), tol, 0.0)?;
     assert!(refined.passed);
     assert!(refined.shape.passed);
@@ -2292,6 +2242,104 @@ fn calendar_checks_follow_expiry_count_and_contract_spec()
             assert_eq!((check.checked_pairs, check.skipped_pairs), (1, 0));
         }
         assert!(report.american_calendar.is_none());
+    }
+    Ok(())
+}
+
+fn disjoint_american_chain(early_forward: f64, later_forward: f64) -> OptionChain {
+    // With the same total variance, increasing the forward pushes the
+    // later put below the earlier one. The grids start disjoint.
+    let tick = 0.01;
+    let expiry = |time, forward: f64, start: i32| {
+        let mut quotes = Vec::new();
+        for index in 0..=10 {
+            let k = f64::from(start + 4 * index);
+            let call = 100. * reference_call(k / forward, 0.15_f64.powi(2));
+            let put = call - 100. * (1. - k / forward);
+            quotes.push(Quote::call(k, call - tick, call + tick));
+            quotes.push(Quote::put(k, put - tick, put + tick));
+        }
+        ExpiryQuotes::new(time, quotes)
+    };
+    let mut chain = OptionChain::new(
+        ContractSpec::linear_spot(American),
+        tick,
+        vec![
+            expiry(0.25, early_forward, 80),
+            expiry(0.5, later_forward, 81),
+        ],
+    );
+    chain.spot_ref = Some(100.);
+    chain
+}
+
+#[test]
+fn american_calendar_refines_nearly_tied_prices_before_passing() -> Result<()> {
+    let mut chain = disjoint_american_chain(100., 104.);
+    let separate = unfold(&chain)?.surface;
+    let strike = 99.;
+    let gap = |surface: &Surface| -> Result<f64> {
+        let refined = |index| -> Result<f64> {
+            let expiry = surface.expiry(index).unwrap();
+            let price = |steps| {
+                expiry
+                    .pricer()
+                    .with_min_tree_steps(steps)?
+                    .price(Put, strike)
+            };
+            Ok(price(200)?.midpoint(price(201)?))
+        };
+        Ok(refined(0)? - refined(1)?)
+    };
+    for expiry in &mut chain.expiries {
+        expiry.quotes.push(Quote::ask_only(Call, strike, 100.));
+    }
+    let tolerance = 0.75 * chain.tick;
+    assert!(gap(&separate)? > tolerance);
+    let before = audit_surface(&separate, Some(&chain), 1e-6, 1e-3)?
+        .american_calendar
+        .expect("spot calendar");
+    assert_eq!(before.passed, Some(false));
+    assert_eq!(before.worst.unwrap().kind, Put);
+    let fit = unfold(&chain)?;
+    assert!(gap(&fit.surface)? <= tolerance);
+    assert_eq!(
+        fit.audit.unwrap().american_calendar.unwrap().passed,
+        Some(true)
+    );
+    Ok(())
+}
+
+#[test]
+fn american_calendar_reprices_the_unquoted_right_on_the_final_surface() -> Result<()> {
+    let mut chain = disjoint_american_chain(100., 103.);
+    let separate = unfold(&chain)?.surface;
+
+    // A nonbinding call ask creates a shared strike. The put is still
+    // unquoted, but it must now pass the same fixed-strike check.
+    for expiry in &mut chain.expiries {
+        expiry.quotes.push(Quote::ask_only(Call, 110., 100.));
+    }
+    let before = audit_surface(&separate, Some(&chain), 1e-6, 1e-3)?
+        .american_calendar
+        .expect("spot calendar");
+    assert_eq!(before.passed, Some(false));
+    assert_eq!(before.worst.expect("inverted put").kind, Put);
+
+    let fit = unfold(&chain)?;
+    let after = fit
+        .audit
+        .expect("audit")
+        .american_calendar
+        .expect("spot calendar");
+    assert_eq!(after.passed, Some(true));
+    let config = FitConfig {
+        run_audit: false,
+        ..Default::default()
+    };
+    let unchecked = unfold_with(&chain, &config)?;
+    for (a, b) in fit.surface.expiries().zip(unchecked.surface.expiries()) {
+        assert_eq!(a.price(Put, 110.)?, b.price(Put, 110.)?);
     }
     Ok(())
 }
@@ -3428,50 +3476,111 @@ fn test_contract_spec_rejects_obsolete_quote_policy() {
 }
 
 #[test]
-fn only_screened_parity_conflicts_can_favour_the_otm_leg() -> Result<()> {
-    // Point quotes pin F so the two strikes just below it straddle the
-    // 1e-12 ATM tolerance. The put is OTM only below that band.
-    let shift = 0.16;
-    for (target, screened_shift) in [
-        (100.0 * (1.0 - 2e-12), shift),
-        (100.0 * (1.0 - 0.5e-12), 0.0),
-        (109.0, shift / 2.0), // Outside the publication screen.
+fn otm_selection_changes_legs_at_the_atm_tolerance() -> Result<()> {
+    let chain = parity_chain(&[95.0, 100.0, 105.0], |_| (0.01, 0.0));
+    let surface = audited_surface(&chain)?;
+    let forward = surface.expiry(0).unwrap().forward();
+    for (distance, selected) in [(2e-12, Put), (0.5e-12, Call)] {
+        let k = forward * (1.0 - distance);
+        let mut snapshot = chain.clone();
+        // The selected side and the unaffected call are in spread. The
+        // opposite side is deliberately far from the fitted price.
+        let (c, p) = if selected == Call {
+            (1.0, 99.0)
+        } else {
+            (99.0, 1.0)
+        };
+        snapshot.expiries[0].quotes = vec![
+            Quote::call(k, c, c + 10.0),
+            Quote::put(k, p, p + 10.0),
+            Quote::call(105.0, 1.0, 10.0),
+        ];
+        let score = evaluate_quote_fit(&surface, &snapshot, 0.0)?;
+        assert_eq!(score.n_evaluated_quotes, 2);
+        assert_eq!(score.inside_spread_pct, 100.0);
+    }
+    Ok(())
+}
+
+#[test]
+fn excluded_put_cannot_move_the_otm_grid() -> Result<()> {
+    let mut slice = ExpiryQuotes::new(0.25, vec![Quote::call(100., 3.95, 4.05)]);
+    slice.public_forward = Some(100.);
+    let mut chain = OptionChain::new(
+        ContractSpec::linear_futures(European, FuturesStyle),
+        0.01,
+        vec![slice],
+    );
+    let price = |chain: &OptionChain| -> Result<f64> {
+        let surface = unfold(chain)?.surface;
+        surface.expiry(0).unwrap().price(Call, 115.)
+    };
+    let reference = price(&chain)?;
+    for quote in [
+        Quote::ask_only(Put, 120., 20.10),
+        Quote::put(120., 20., 20.10),
+        // Reach past the original right join even without a bid.
+        Quote::ask_only(Put, 200., 100.10),
     ] {
-        let strikes = [93.0, 95.0, target, 105.0, 107.0, 115.0];
-        let mut chain = parity_chain(&strikes, |k| {
-            if k == target {
-                (0.01, shift)
-            } else {
-                (0.0, 0.0)
-            }
-        });
-        chain.expiries[0].public_forward = Some(100.0);
-        // With equal weights and no shape penalties the two legs split the disagreement.
-        for (robust, expected) in [(false, shift / 2.0), (true, screened_shift)] {
-            let cfg = FitConfig {
-                quote_selection: QuoteSelection::All,
-                spline: SplineConfig {
-                    auto_conflict_robust: robust,
-                    itm_taper: 1.0,
-                    quote_mid_l2: 0.0,
-                    prior_weight: 0.0,
-                    iv_smooth: 0.0,
-                    density_smooth: 0.0,
-                    density_curv: 0.0,
-                    ..Default::default()
-                },
-                ..Default::default()
-            };
-            let fit = unfold_with(&chain, &cfg)?;
-            let pricer = fit.surface.expiry(0).unwrap().pricer();
-            let residual = |k| {
-                pricer
-                    .price(Call, k)
-                    .map(|p| p - 100.0 * reference_call(k / 100.0, 0.04))
-            };
-            assert_abs_diff_eq!(residual(target)?, expected, epsilon = 2.0 * chain.tick);
-            assert_abs_diff_eq!(residual(105.0)?, 0.0, epsilon = 2.0 * chain.tick);
+        chain.expiries[0].quotes.push(quote);
+        assert_eq!(price(&chain)?, reference);
+        chain.expiries[0].quotes.pop();
+    }
+    Ok(())
+}
+
+#[test]
+fn a_maturity_with_only_excluded_quotes_uses_the_same_delivery() -> Result<()> {
+    let fit = |strike: f64, tick| -> Result<Surface> {
+        let mut put = Quote::ask_only(Put, strike, strike - 100. + 0.1);
+        put.tick = Some(tick);
+        let mut expiries = vec![
+            ExpiryQuotes::new(0.25, vec![Quote::call(100., 3.95, 4.05)]),
+            ExpiryQuotes::new(0.5, vec![put]),
+        ];
+        for e in &mut expiries {
+            e.public_forward = Some(100.);
+            e.delivery = Some("A".into());
         }
+        let chain = OptionChain::new(
+            ContractSpec::linear_futures(European, FuturesStyle),
+            0.01,
+            expiries,
+        );
+        Ok(unfold(&chain)?.surface)
+    };
+    let a = fit(120., 0.01)?;
+    let b = fit(200., 0.001)?;
+    for j in 0..2 {
+        let price = |s: &Surface| s.expiry(j).unwrap().price(Call, 115.);
+        assert_eq!(price(&a)?, price(&b)?);
+    }
+    Ok(())
+}
+
+#[test]
+fn american_put_keeps_earlier_exercise_dates_between_tree_nodes() -> Result<()> {
+    let surface = unfold(&disjoint_american_chain(99., 104.))?.surface;
+    let near = surface.expiry(0).unwrap();
+    let far = surface.expiry(1).unwrap();
+    let strike = 200.;
+    let earlier = near.discount_factor().unwrap() * (strike - near.forward());
+    // A put already benefits from exercising at the earlier maturity,
+    // even using only its forward and no optionality.
+    assert!(earlier > strike - surface.carry().spot().unwrap());
+    for steps in [75, 200, 201] {
+        let pricer = far.pricer().with_min_tree_steps(steps)?;
+        let price = pricer.price(Put, strike)?;
+        let normalized = pricer.normalized().price(Put, strike / far.forward())?;
+        assert_abs_diff_eq!(
+            normalized * far.prepaid_forward().unwrap(),
+            price,
+            epsilon = 1e-10
+        );
+        assert!(
+            price + 1e-10 >= earlier,
+            "{steps} steps: {price} < {earlier}"
+        );
     }
     Ok(())
 }

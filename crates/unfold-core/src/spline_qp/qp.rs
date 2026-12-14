@@ -1,0 +1,442 @@
+// Copyright 2026 Everett Labs Developers
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+//! Affine rows are expressed in the caller's physical coordinates. Only this
+//! boundary knows Clarabel's sign convention and upper triangular Hessian.
+use std::ops::Add;
+use std::ops::Mul;
+use std::ops::Sub;
+
+use clarabel::algebra::CscMatrix;
+use clarabel::solver::DefaultSettings;
+use clarabel::solver::DefaultSolver;
+use clarabel::solver::IPSolver;
+use clarabel::solver::NonnegativeConeT;
+use exn::ResultExt;
+use exn::bail;
+
+use crate::engine::SolverStatus;
+use crate::error::Result;
+use crate::error::UnfoldError;
+
+#[derive(Clone, Debug, Default)]
+pub struct Row {
+    const_term: f64,
+    terms: Vec<(usize, f64)>,
+}
+impl Row {
+    pub fn constant(value: f64) -> Self {
+        Self {
+            const_term: value,
+            terms: vec![],
+        }
+    }
+    pub fn var(index: usize) -> Self {
+        Self {
+            const_term: 0.,
+            terms: vec![(index, 1.)],
+        }
+    }
+    // Derivatives and put parity reuse variables. Combine like terms
+    // before the outer product so a cancelled term leaves no matrix entry.
+    fn canonical(mut self) -> Self {
+        self.terms.sort_by_key(|&(j, _)| j);
+        self.terms.dedup_by(|next, prev| {
+            if next.0 != prev.0 {
+                return false;
+            }
+            prev.1 += next.1;
+            true
+        });
+        self.terms.retain(|&(_, v)| v != 0.);
+        self
+    }
+    pub fn eval(&self, x: &[f64]) -> f64 {
+        self.terms
+            .iter()
+            .fold(self.const_term, |sum, &(j, v)| sum + v * x[j])
+    }
+}
+
+impl Add for Row {
+    type Output = Self;
+    fn add(mut self, other: Self) -> Self {
+        self.const_term += other.const_term;
+        self.terms.extend(other.terms);
+        self
+    }
+}
+impl Sub for Row {
+    type Output = Self;
+    fn sub(self, other: Self) -> Self {
+        self + other * -1.
+    }
+}
+impl Mul<f64> for Row {
+    type Output = Self;
+    fn mul(mut self, x: f64) -> Self {
+        self.const_term *= x;
+        for (_, v) in &mut self.terms {
+            *v *= x;
+        }
+        self
+    }
+}
+
+#[derive(Default)]
+struct Entries {
+    rows: Vec<usize>,
+    cols: Vec<usize>,
+    values: Vec<f64>,
+}
+impl Entries {
+    fn push(&mut self, i: usize, j: usize, v: f64) {
+        if v != 0. {
+            self.rows.push(i);
+            self.cols.push(j);
+            self.values.push(v);
+        }
+    }
+    fn matrix(self, m: usize, n: usize) -> CscMatrix<f64> {
+        CscMatrix::new_from_triplets(m, n, self.rows, self.cols, self.values)
+    }
+}
+
+#[derive(Default)]
+pub struct Qp {
+    linear: Vec<f64>,
+    hessian: Entries,
+    inequalities: Vec<Row>,
+}
+
+impl Qp {
+    pub fn var(&mut self) -> Row {
+        self.linear.push(0.);
+        Row::var(self.linear.len() - 1)
+    }
+    // Translate only. No penalty or bound is placed on the displacement.
+    pub fn var_at(&mut self, center: f64) -> Row {
+        self.var() + Row::constant(center)
+    }
+    pub fn le(&mut self, l: Row, r: Row) {
+        self.inequalities.push((l - r).canonical());
+    }
+    // A fine-tick quote can dwarf both wing prices and curvature on
+    // wide intervals. Give each shape row at least the sensitivity of
+    // one price in ticks, preserving stronger narrow-interval rows.
+    pub fn nonnegative(&mut self, row: Row, ticks_per_unit: f64) {
+        let row = row.canonical();
+        let norm = row.terms.iter().map(|(_, v)| v.abs()).fold(0., f64::max);
+        let scale = if norm > 0. && norm < ticks_per_unit {
+            ticks_per_unit / norm
+        } else {
+            1.
+        };
+        self.inequalities.push(row * -scale);
+    }
+    pub fn cost(&mut self, row: &Row, w: f64) {
+        for &(j, v) in &row.terms {
+            self.linear[j] += v * w;
+        }
+    }
+    pub fn penalty(&mut self, row: Row, w: f64) {
+        let row = row.canonical();
+        self.cost(&row, 2. * w * row.const_term);
+        for (start, &(i, a)) in row.terms.iter().enumerate() {
+            for &(j, b) in &row.terms[start..] {
+                self.hessian.push(i, j, 2. * w * a * b);
+            }
+        }
+    }
+    // Extend an existing w*r²/2 to min_t w*((r-t)²/2 + |t|).
+    // The r² block already exists. New variables have higher indices.
+    pub fn expand(&mut self, r: &Row, w: f64) {
+        let index = self.linear.len();
+        let t = self.var();
+        let v = self.var();
+        self.cost(&t, -w * r.const_term);
+        self.hessian.push(index, index, w);
+        for &(i, a) in &r.terms {
+            self.hessian.push(i, index, -w * a);
+        }
+        self.le(t.clone(), v.clone());
+        self.le(t * -1., v.clone());
+        self.cost(&v, w);
+    }
+    pub fn hinge(&mut self, r: Row, w: f64) {
+        let u = self.var();
+        let v = self.var();
+        self.le(r - u.clone(), v.clone());
+        self.le(Row::default(), v.clone());
+        self.penalty(u, w / 2.);
+        self.cost(&v, w);
+    }
+
+    pub fn solve(&self, tol: f64) -> Result<(Vec<f64>, SolverStatus)> {
+        let n = self.linear.len();
+        let mut a = Entries::default();
+        let mut rhs = Vec::new();
+        for row in &self.inequalities {
+            // Scale by RHS magnitude so relative feasibility on a large
+            // premium does not relax absolute shape constraints.
+            let scale = 1. / row.const_term.abs().max(1.);
+            for &(j, v) in &row.terms {
+                a.push(rhs.len(), j, v * scale);
+            }
+            rhs.push(-row.const_term * scale);
+        }
+        if self
+            .hessian
+            .values
+            .iter()
+            .chain(&a.values)
+            .chain(&self.linear)
+            .chain(&rhs)
+            .any(|v| !v.is_finite())
+        {
+            bail!(UnfoldError::solver_failure("non-finite spline QP data"));
+        }
+        let p = CscMatrix::new_from_triplets(
+            n,
+            n,
+            self.hessian.rows.clone(),
+            self.hessian.cols.clone(),
+            self.hessian.values.clone(),
+        );
+        let constraints = a.matrix(rhs.len(), n);
+        let cones = [NonnegativeConeT(self.inequalities.len())];
+        let settings = DefaultSettings {
+            verbose: false,
+            tol_feas: tol,
+            tol_gap_abs: tol.max(1e-9),
+            tol_gap_rel: tol.max(1e-9),
+            ..Default::default()
+        };
+        let mut solver = DefaultSolver::new(&p, &self.linear, &constraints, &rhs, &cones, settings)
+            .or_raise(|| UnfoldError::solver_failure("spline QP initialization failed"))?;
+        solver.solve();
+        let s = solver.solution;
+        let status = SolverStatus::checked("spline QP", s.status, s.iterations, &s.x)?;
+        Ok((s.x, status))
+    }
+}
+
+// Probe-only primal-dual solver. For a standardized one-sided error r,
+// Huber(r+) = max_{0<=z<=1} z*r - z²/2. A hard constraint r<=0 has
+// the same form without an upper bound or quadratic term. Eliminate these
+// independent scalar multipliers before factorization. Only the five-point
+// spline stencil remains, regardless of the number of quotes.
+const BAND: usize = 5;
+type Band = Vec<[f64; BAND]>;
+
+struct Dual {
+    row: Row,
+    curvature: f64,
+    z: f64,
+    lower: f64,
+    other: f64,
+    upper: f64,
+    step: [f64; 3],
+    offset: f64,
+    scale: f64,
+}
+
+impl Dual {
+    fn new(row: Row, cap: Option<f64>) -> Self {
+        let z = cap.map_or(1., |v| v / 2.);
+        Self {
+            row,
+            curvature: cap.map_or(0., |v| 1. / v),
+            z,
+            lower: 1.,
+            other: cap.map_or(f64::INFINITY, |_| z),
+            upper: if cap.is_some() { 1. } else { 0. },
+            step: [0.; 3],
+            offset: 0.,
+            scale: 0.,
+        }
+    }
+    fn gap(&self) -> f64 {
+        self.lower * self.z
+            + if self.curvature > 0. {
+                self.upper * self.other
+            } else {
+                0.
+            }
+    }
+}
+
+fn factor(matrix: &mut Band) -> Result<()> {
+    for i in 0..matrix.len() {
+        let root = matrix[i][0].sqrt();
+        if !(root.is_finite() && root > 0.) {
+            bail!(UnfoldError::solver_failure(format!("singular band at {i}")));
+        }
+        matrix[i][0] = root;
+        let end = (matrix.len() - i).min(BAND);
+        for value in &mut matrix[i][1..end] {
+            *value /= root;
+        }
+        for j in 1..end {
+            for k in j..end {
+                matrix[i + j][k - j] -= matrix[i][j] * matrix[i][k];
+            }
+        }
+    }
+    Ok(())
+}
+fn backsolve(matrix: &Band, mut x: Vec<f64>) -> Vec<f64> {
+    for i in 0..x.len() {
+        x[i] /= matrix[i][0];
+        for j in 1..(x.len() - i).min(BAND) {
+            x[i + j] -= x[i] * matrix[i][j];
+        }
+    }
+    for i in (0..x.len()).rev() {
+        for j in 1..(x.len() - i).min(BAND) {
+            x[i] -= x[i + j] * matrix[i][j];
+        }
+        x[i] /= matrix[i][0];
+    }
+    x
+}
+
+impl Qp {
+    pub fn probe(self, huber: Vec<(Row, f64)>) -> Result<Vec<f64>> {
+        let n = self.linear.len();
+        let mut base = vec![[0.; BAND]; n];
+        for ((i, j), v) in self
+            .hessian
+            .rows
+            .into_iter()
+            .zip(self.hessian.cols)
+            .zip(self.hessian.values)
+        {
+            base[i][j - i] += v;
+        }
+        let count = (self.inequalities.len() + 2 * huber.len()) as f64;
+        let mut dual = self
+            .inequalities
+            .into_iter()
+            .map(|r| Dual::new(r, None))
+            .chain(
+                huber
+                    .into_iter()
+                    .map(|(r, w)| Dual::new(r.canonical(), Some(w))),
+            )
+            .collect::<Vec<_>>();
+        let mut x = vec![0.; n];
+        for _ in 0..128 {
+            let mut matrix = base.clone();
+            let mut rhs = self.linear.iter().map(|v| -v).collect::<Vec<_>>();
+            let mut norm = self.linear.iter().map(|v| 1. + v.abs()).collect::<Vec<_>>();
+            for i in 0..n {
+                rhs[i] -= base[i][0] * x[i];
+                norm[i] += (base[i][0] * x[i]).abs();
+                for j in 1..(n - i).min(BAND) {
+                    rhs[i] -= base[i][j] * x[i + j];
+                    rhs[i + j] -= base[i][j] * x[i];
+                    norm[i] += (base[i][j] * x[i + j]).abs();
+                    norm[i + j] += (base[i][j] * x[i]).abs();
+                }
+            }
+            let mu = dual.iter().map(Dual::gap).sum::<f64>() / count;
+            let mut feasibility = 0f64;
+            for d in &mut dual {
+                d.step = [0.; 3];
+                d.offset = d.row.eval(&x) - d.curvature * d.z;
+                feasibility = feasibility.max((d.offset + d.lower - d.upper).abs());
+                d.scale = 1. / (d.curvature + d.lower / d.z + d.upper / d.other);
+                for (m, &(i, a)) in d.row.terms.iter().enumerate() {
+                    rhs[i] -= d.z * a;
+                    norm[i] += (d.z * a).abs();
+                    for &(j, b) in &d.row.terms[m..] {
+                        matrix[i][j - i] += d.scale * a * b;
+                    }
+                }
+            }
+            let stationary = rhs.iter().zip(norm).all(|(v, n)| v.abs() < 1e-6 * n);
+            let feasible = stationary && feasibility < 1e-6;
+            if mu < 1e-7 && feasible && x.iter().all(|v| v.is_finite()) {
+                return Ok(x);
+            }
+            factor(&mut matrix)?;
+            // Mehrotra predictor and centering/corrector reuse the factor.
+            // Once feasible use a short centering step. A second-order
+            // predictor at a box corner can overshoot on alternating faces.
+            let mut target = if feasible { 0.1 * mu } else { 0. };
+            for predictor in [true, false].into_iter().skip(usize::from(feasible)) {
+                let mut b = rhs.clone();
+                for d in &mut dual {
+                    let [z, l, u] = d.step;
+                    let lo = (target - z * l) / d.z;
+                    let hi = (target + z * u) / d.other;
+                    let dz = d.scale * (d.offset + lo - hi);
+                    d.step = [dz, lo - d.lower, hi - d.upper];
+                    for &(i, a) in &d.row.terms {
+                        b[i] -= a * dz;
+                    }
+                }
+                let dx = backsolve(&matrix, b);
+                let mut step = 1f64;
+                for d in &mut dual {
+                    let dr = d.row.terms.iter().map(|&(i, v)| dx[i] * v).sum::<f64>();
+                    d.step[0] += d.scale * dr;
+                    let z = d.step[0];
+                    d.step[1] -= d.lower / d.z * z;
+                    d.step[2] += d.upper / d.other * z;
+                    for (value, dir) in [
+                        (d.z, z),
+                        (d.other, -z),
+                        (d.lower, d.step[1]),
+                        (d.upper, d.step[2]),
+                    ] {
+                        if dir < 0. {
+                            step = step.min(-value / dir);
+                        }
+                    }
+                }
+                if predictor {
+                    let gap = dual
+                        .iter()
+                        .map(|d| {
+                            let [z, l, u] = d.step;
+                            let lower = (d.z + step * z) * (d.lower + step * l);
+                            if d.curvature > 0. {
+                                lower + (d.other - step * z) * (d.upper + step * u)
+                            } else {
+                                lower
+                            }
+                        })
+                        .sum::<f64>()
+                        / count;
+                    target = mu * (gap / mu).powi(3);
+                } else {
+                    step *= 0.995;
+                    for (v, h) in x.iter_mut().zip(dx) {
+                        *v += step * h;
+                    }
+                    for d in &mut dual {
+                        let [z, l, u] = d.step;
+                        d.z += step * z;
+                        d.other -= step * z;
+                        d.lower += step * l;
+                        d.upper += step * u;
+                    }
+                }
+            }
+        }
+        bail!(UnfoldError::solver_failure("Huber probe did not converge"))
+    }
+}

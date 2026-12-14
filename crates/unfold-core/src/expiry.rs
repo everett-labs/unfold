@@ -21,6 +21,8 @@ use std::fmt;
 
 pub(crate) use distribution::Cumulative;
 pub use distribution::Distribution;
+pub(crate) use distribution::resolve_density;
+pub(crate) use pricer::CalendarPricers;
 pub use pricer::Pricer;
 
 use crate::carry::CarrySource;
@@ -193,7 +195,7 @@ impl<'a> Expiry<'a> {
     /// | `Ok(None)` | Time value is negligible or inversion failed. |
     /// | `Err(...)` | The strike or its ratio to the forward is outside the valid range. |
     ///
-    /// Use [`Self::iv_smoothed`] to blend in the wing prior. To skip unavailable
+    /// Use [`Self::iv_smoothed`] to blend in a flat wing IV. To skip unavailable
     /// values while propagating input errors, use `?` before matching the option.
     ///
     /// ```
@@ -233,7 +235,7 @@ impl<'a> Expiry<'a> {
         self.atm_iv().map(|iv| iv * iv * self.maturity())
     }
 
-    /// European-equivalent IV for a positive strike, blending into the wing prior
+    /// European-equivalent IV for a positive strike, blending into a flat reference IV
     /// at low time value. Far-wing values may diverge from [`Self::iv`].
     /// Rejects invalid strikes just like [`Self::iv`].
     pub fn iv_smoothed(&self, strike: f64) -> Result<f64> {

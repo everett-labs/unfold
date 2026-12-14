@@ -1,0 +1,313 @@
+// Copyright 2026 Everett Labs Developers
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+//! Distribution shape, sparse quote influence and strike order.
+
+use serde::Deserialize;
+use tests_integration::reference_call;
+use unfold_core::ContractSpec;
+use unfold_core::ExerciseStyle::European;
+use unfold_core::Expiry;
+use unfold_core::ExpiryQuotes;
+use unfold_core::OptionChain;
+use unfold_core::OptionKind::Call;
+use unfold_core::OptionKind::Put;
+use unfold_core::PremiumStyle::FuturesStyle;
+use unfold_core::Quote;
+use unfold_core::Result;
+use unfold_core::Surface;
+use unfold_core::evaluate_quote_fit;
+use unfold_core::unfold;
+
+#[derive(Deserialize)]
+struct Fixture {
+    input: OptionChain,
+}
+
+fn book(quotes: Vec<Quote>, tick: f64) -> OptionChain {
+    let mut expiry = ExpiryQuotes::new(0.25, quotes);
+    expiry.public_forward = Some(100.0);
+    let spec = ContractSpec::linear_futures(European, FuturesStyle);
+    OptionChain::new(spec, tick, vec![expiry])
+}
+
+fn fit(chain: &OptionChain) -> Result<Surface> {
+    let fit = unfold(chain)?;
+    assert!(fit.audit.unwrap().passed);
+    Ok(fit.surface)
+}
+
+// Count substantial peaks over the quoted region, including between strikes.
+fn modes(expiry: Expiry<'_>) -> usize {
+    let density = expiry.distribution();
+    let samples = (0..=480)
+        .map(|i| density.density(76.0 + 0.1 * f64::from(i)))
+        .collect::<Vec<_>>();
+    let peak = samples.iter().copied().fold(0.0_f64, f64::max);
+    samples
+        .windows(3)
+        .filter(|w| w[0] < w[1] && w[1] >= w[2] && w[1] > 0.05 * peak)
+        .count()
+}
+
+#[test]
+fn put_wing_alone_leaves_room_for_the_peak_below_the_forward() -> Result<()> {
+    // These puts come from a single lognormal distribution. Its mode
+    // lies between the highest quoted strike and the forward, where a
+    // rule requiring the density to decay away from 100 would erase it.
+    let tick = 0.01;
+    let variance = 0.60 * 0.60 * 0.25;
+    let quotes = (50..=75)
+        .step_by(5)
+        .map(|i| {
+            let k = f64::from(i);
+            let put = 100.0 * reference_call(k / 100.0, variance) + k - 100.0;
+            Quote::put(k, put - tick, put + tick)
+        })
+        .collect();
+    let fit = unfold(&book(quotes, tick))?;
+    assert!(fit.audit.unwrap().passed);
+    assert_eq!(fit.diagnostics.quote_fit.within_one_tick_pct, 100.0);
+    let dist = fit.surface.expiry(0).unwrap().distribution();
+    let mode = 100.0 * (-1.5 * variance).exp();
+    assert!(dist.density(mode) > dist.density(75.0));
+    assert!(dist.density(mode) > dist.density(100.0));
+    Ok(())
+}
+
+#[test]
+fn a_fine_tick_kink_does_not_split_a_single_peak() -> Result<()> {
+    // A 0.115 volatility point bump costs five ticks at 110. The midpoints
+    // still admit a decreasing convex call curve across the entire grid.
+    let tick = 0.003;
+    let mut calls = Vec::new();
+    let quotes = (-16..=16)
+        .map(|i| {
+            let k = 100.0 + 1.25 * f64::from(i);
+            let iv: f64 = if k == 110.0 { 0.20115 } else { 0.20 };
+            let c = 100.0 * reference_call(k / 100.0, iv * iv * 0.25);
+            calls.push(c);
+            let mid = c - (100.0 - k).max(0.0);
+            let quote = if k < 100.0 { Quote::put } else { Quote::call };
+            quote(k, mid - tick / 2.0, mid + tick / 2.0)
+        })
+        .collect();
+    assert!(
+        calls
+            .windows(3)
+            .all(|w| w[0] > w[1] && w[0] + w[2] > 2.0 * w[1])
+    );
+    let surface = fit(&book(quotes, tick))?;
+    let expiry = surface.expiry(0).unwrap();
+    assert_eq!(modes(expiry), 1);
+    for k in [100.0, 108.75, 110.0, 111.25] {
+        let iv = expiry.iv(k)?.unwrap();
+        assert!((iv - 0.20).abs() < 0.001, "K={k}: IV {iv}");
+    }
+    Ok(())
+}
+
+#[test]
+fn a_stale_quote_inside_the_convex_bounds_does_not_create_an_event() -> Result<()> {
+    // A convex curve can still sit inside every spread. Set all clean
+    // prices to their asks and take the stale bid at the unpaired strike.
+    let t = 90.0 / 365.0;
+    let half = 0.25;
+    let mut quotes = Vec::new();
+    let mut witness = Vec::new();
+    for i in 0..10 {
+        let k = 82.0 + 4.0 * f64::from(i);
+        let call = 100.0 * reference_call(k / 100.0, 0.25 * 0.25 * t);
+        quotes.push(Quote::call(k, call - half, call + half));
+        if k == 102.0 {
+            witness.push(call + 0.70 - half);
+        } else {
+            let put = call + k - 100.0;
+            quotes.push(Quote::put(k, put - half, put + half));
+            witness.push(call + half);
+        }
+    }
+    assert!(
+        witness
+            .windows(3)
+            .all(|w| w[0] > w[1] && w[0] + w[2] >= 2.0 * w[1])
+    );
+    let spec = ContractSpec::linear_spot(European);
+    let mut chain = OptionChain::new(spec, 0.01, vec![ExpiryQuotes::new(t, quotes)]);
+    chain.spot_ref = Some(100.0);
+    let clean = fit(&chain)?;
+    let call = chain.expiries[0]
+        .quotes
+        .iter_mut()
+        .find(|q| q.strike == 102.0)
+        .unwrap();
+    *call.bid.as_mut().unwrap() += 0.70;
+    *call.ask.as_mut().unwrap() += 0.70;
+    let stale_bid = call.bid.unwrap();
+    let stressed = fit(&chain)?;
+    let before = clean.expiry(0).unwrap();
+    let after = stressed.expiry(0).unwrap();
+    assert_eq!(modes(before), 1);
+    assert_eq!(modes(after), 1);
+    assert!(after.european_price(Call, 102.0)? < stale_bid);
+    let shift = (after.atm_iv().unwrap() - before.atm_iv().unwrap()).abs();
+    assert!(shift < 0.01, "ATM IV moved by {} points", shift * 100.0);
+    chain.expiries[0].quotes.retain(|q| q.strike != 102.0);
+    let score = evaluate_quote_fit(&stressed, &chain, 0.0)?;
+    assert_eq!(score.n_evaluated_quotes, 18);
+    assert_eq!(score.within_one_tick_pct, 100.0);
+    Ok(())
+}
+
+#[test]
+fn event_quotes_keep_both_peaks_even_on_a_sparse_grid() -> Result<()> {
+    let Fixture { mut input } =
+        serde_json::from_str(include_str!("../../fixtures/ext_bimodal_event.json")).unwrap();
+    for sparse in [false, true] {
+        if sparse {
+            let quotes = &mut input.expiries[0].quotes;
+            quotes.retain(|q| (q.strike - 72.0) % 6.0 == 0.0);
+            let mut strikes = quotes.iter().map(|q| q.strike).collect::<Vec<_>>();
+            strikes.sort_by(f64::total_cmp);
+            strikes.dedup();
+            assert_eq!(strikes.len(), 10);
+        }
+        let fit = unfold(&input)?;
+        assert!(fit.audit.unwrap().passed);
+        let expiry = fit.surface.expiry(0).unwrap();
+        let dist = expiry.distribution();
+        assert_eq!(modes(expiry), 2, "sparse={sparse}");
+        for k in [86.0, 114.0] {
+            assert!(
+                dist.density(k) > 2.0 * dist.density(100.0),
+                "K={k}, sparse={sparse}"
+            );
+        }
+        for slice in &input.expiries {
+            let one = OptionChain::new(input.spec, input.tick, vec![slice.clone()]);
+            let score = evaluate_quote_fit(&fit.surface, &one, 1e-4)?;
+            assert!(
+                score.within_one_tick_pct >= 95.0,
+                "sparse={sparse}: {score:?}"
+            );
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn swapping_adjacent_quotes_preserves_all_short_dated_prices() -> Result<()> {
+    let Fixture { mut input } =
+        serde_json::from_str(include_str!("../../fixtures/ext_5min_0dte.json")).unwrap();
+    let original = fit(&input)?;
+    input.expiries[0].quotes.swap(17, 18);
+    let reordered = fit(&input)?;
+    for (j, slice) in input.expiries.iter().enumerate() {
+        let a = original.expiry(j).unwrap().pricer();
+        let b = reordered.expiry(j).unwrap().pricer();
+        for q in &slice.quotes {
+            let before = a.european_price(q.kind, q.strike)?;
+            let after = b.european_price(q.kind, q.strike)?;
+            assert!(
+                (before - after).abs() < 0.01 * q.tick.unwrap_or(input.tick),
+                "{q:?}: {before} -> {after}"
+            );
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn short_dated_wings_can_price_at_zero_without_losing_nearby_time_value() -> Result<()> {
+    let Fixture { input } =
+        serde_json::from_str(include_str!("../../fixtures/ext_5min_0dte.json")).unwrap();
+    let surface = fit(&input)?;
+    let expiry = surface.expiry(0).unwrap();
+    let pricer = expiry.pricer();
+    let normalized = pricer.normalized();
+    for (kind, sign) in [(Put, -1.0), (Call, 1.0)] {
+        let near = pricer.european_price(kind, expiry.forward() * (1.0 + sign * 0.005))?;
+        assert!(near > input.tick);
+        // Exercise the spline and both analytic tails. Subtracting intrinsic
+        // from a deep ITM call can lose the last bit of a nearly worthless put.
+        for i in 1..=500 {
+            let x = 1.0 + sign * f64::from(i) / 1000.0;
+            let price = pricer.european_price(kind, x * expiry.forward())?;
+            let ratio = normalized.european_price(kind, x)?;
+            assert!(price >= 0.0 && ratio >= 0.0, "{kind:?} at {x}");
+        }
+        let far = expiry.forward() * (1.0 + sign * 0.5);
+        assert!(pricer.european_price(kind, far)? < input.tick);
+    }
+    Ok(())
+}
+
+#[test]
+fn fine_ticks_on_a_large_spot_leave_both_wings_nonnegative() -> Result<()> {
+    let quotes = vec![
+        Quote::call(98_000.0, 1999.99, 2000.0),
+        Quote::call(99_000.0, 1000.0, 1000.01),
+        Quote::call(100_000.0, 104.40, 104.41),
+        Quote::put(100_000.0, 104.40, 104.41),
+        Quote::put(101_000.0, 1000.0, 1000.01),
+        Quote::put(102_000.0, 1999.99, 2000.0),
+    ];
+    let expiry = ExpiryQuotes::new(1.0 / 365.0, quotes);
+    let mut chain = OptionChain::new(ContractSpec::linear_spot(European), 0.01, vec![expiry]);
+    chain.spot_ref = Some(100_000.0);
+    let fit = unfold(&chain)?;
+    let audit = fit.audit.unwrap();
+    assert!(audit.passed && audit.distribution.min_density >= 0.0);
+    let expiry = fit.surface.expiry(0).unwrap();
+    let dist = expiry.distribution();
+    let pricer = expiry.pricer();
+    assert!((104.39..=104.42).contains(&pricer.price(Call, 100_000.0)?));
+    for i in 50..=200 {
+        let strike = 1000.0 * f64::from(i);
+        assert!(pricer.price(Call, strike)? >= 0.0);
+        assert!(pricer.price(Put, strike)? >= 0.0);
+        assert!(dist.density(strike) >= 0.0);
+        assert!((0.0..=1.0).contains(&dist.cdf(strike)));
+        assert!((0.0..=1.0).contains(&dist.prob_above(strike)));
+    }
+    Ok(())
+}
+
+#[test]
+fn a_wide_wing_interval_keeps_time_value_nonnegative_between_quotes_and_tail() -> Result<()> {
+    // The analytic tail can be within price tolerance while a small
+    // negative curvature on the approach to it pushes calls below zero.
+    let forward = 100.1;
+    let tick = 0.005;
+    let near = forward / 100.0;
+    let far = forward / 50.0;
+    let atm = 104.40 * forward / 100_000.0;
+    let quotes = vec![
+        Quote::call(forward - far, far - tick, far),
+        Quote::call(forward - near, near, near + tick),
+        Quote::call(forward, atm, atm + tick),
+        Quote::put(forward, atm, atm + tick),
+        Quote::put(forward + near, near, near + tick),
+        Quote::put(forward + far, far - tick, far),
+    ];
+    let expiry = ExpiryQuotes::new(0.25 / 365.0, quotes);
+    let mut chain = OptionChain::new(ContractSpec::linear_spot(European), tick, vec![expiry]);
+    chain.spot_ref = Some(100.0);
+    let surface = fit(&chain)?;
+    let pricer = surface.expiry(0).unwrap().pricer();
+    let at_last_quote = pricer.price(Call, forward + far)?;
+    let beyond = pricer.price(Call, forward + far + near)?;
+    assert!(at_last_quote >= beyond && beyond >= 0.0);
+    Ok(())
+}

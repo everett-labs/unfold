@@ -38,7 +38,7 @@ use crate::chain::OptionKind;
 use crate::error::Result;
 use crate::error::ResultContextExt;
 use crate::error::UnfoldError;
-use crate::prior::PriorConfig;
+use crate::expiry::CalendarPricers;
 use crate::spline_qp::SplineConfig;
 use crate::spline_qp::Surface;
 use crate::validation::non_negative;
@@ -119,8 +119,6 @@ pub struct FitConfig {
     pub carry: CarryConfig,
     /// Tree size and stopping criteria for early exercise premium updates.
     pub american: AmericanConfig,
-    /// Reference volatility smile used where quotes are sparse.
-    pub prior: PriorConfig,
     /// Quote penalties, surface smoothness and the weight of a previous fit.
     pub spline: SplineConfig,
     /// Run [`audit_surface`](crate::audit_surface) after fitting. Defaults to `true`. Quote errors are
@@ -134,7 +132,6 @@ impl Default for FitConfig {
             quote_selection: QuoteSelection::default(),
             carry: CarryConfig::default(),
             american: AmericanConfig::default(),
-            prior: PriorConfig::default(),
             spline: SplineConfig::default(),
             run_audit: true,
         }
@@ -142,12 +139,11 @@ impl Default for FitConfig {
 }
 
 impl FitConfig {
-    /// Check all four stages. Compatibility with the chain's [`ContractSpec`]
-    /// is checked when fitting.
+    /// Check the carry, exercise and spline settings. Compatibility with the chain's
+    /// [`ContractSpec`] is checked when fitting.
     pub fn validate(&self) -> Result<()> {
         self.american.validate()?;
         self.carry.validate()?;
-        self.prior.validate()?;
         self.spline.validate()
     }
 }
@@ -309,7 +305,7 @@ impl Engine {
     /// # use unfold_core::{Fit, OptionChain, Result};
     /// # fn update(first: OptionChain, next: OptionChain) -> Result<Fit> {
     /// let mut config = FitConfig::default();
-    /// config.spline.anchor_weight = 1.0; // Same penalty weight as the default prior.
+    /// config.spline.anchor_weight = 1.0;
     /// let engine = Engine::new(config)?;
     ///
     /// let previous = engine.fit(&first)?;
@@ -380,7 +376,13 @@ impl Engine {
             .then(|| TerminalPrices::new(&surface));
         let audit = if cfg.run_audit {
             let t0 = Instant::now();
-            let report = audit_validated(&surface, Some(input), 1e-6, 1e-3, cache.as_mut())?;
+            let report = audit_validated(
+                &surface,
+                Some(input),
+                crate::audit::DEFAULT_SHAPE_TOLERANCE,
+                CalendarPricers::DEFAULT_TOLERANCE,
+                cache.as_mut(),
+            )?;
             timing.audit = t0.elapsed();
             Some(report)
         } else {

@@ -153,17 +153,23 @@ impl<'a> TreeMarket<'a> {
                 steps: min_steps,
             }
         };
-        inputs.prepare()
+        let earlier = if self.spot_schedule.is_some() {
+            carry.f[..j]
+                .iter()
+                .copied()
+                .zip(carry.d[..j].iter().copied())
+                .collect()
+        } else {
+            Vec::new()
+        };
+        ExerciseTree {
+            earlier,
+            ..inputs.prepare()
+        }
     }
 }
 
-#[cfg(test)]
-thread_local! {
-    pub(crate) static TERMINAL_HITS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
-}
-
-/// Contract-unit baseline prices on one final surface. Refinement pricers
-/// stay independent even if the configured minimum happens to be 200 or 201.
+/// Contract-unit prices on one surface, keyed by expiry and tree resolution.
 pub(crate) struct TerminalPrices<'a> {
     market: TreeMarket<'a>,
     trees: BTreeMap<(usize, usize), TerminalTree>,
@@ -199,12 +205,9 @@ pub(crate) struct TerminalTree {
 
 impl TerminalTree {
     pub fn get(&self, kind: OptionKind, strike: f64) -> Option<f64> {
-        let price = *self
-            .prices
-            .get(&(strike.to_bits(), kind == OptionKind::Call))?;
-        #[cfg(test)]
-        TERMINAL_HITS.set(TERMINAL_HITS.get() + 1);
-        Some(price)
+        self.prices
+            .get(&(strike.to_bits(), kind == OptionKind::Call))
+            .copied()
     }
 
     pub fn insert(&mut self, kind: OptionKind, strike: f64, price: f64) {
@@ -232,6 +235,7 @@ pub(crate) struct ExerciseTree {
     maturity: f64,
     discount: f64,
     lattice: Option<grid::Lattice>,
+    earlier: Vec<(f64, f64)>,
 }
 
 #[cfg(test)]
