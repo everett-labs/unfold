@@ -48,7 +48,7 @@ pub(super) fn fit(
 ) -> Result<Estimates> {
     let spec = chain.spec;
     let problem = Problem {
-        pairs: scaled_pairs(data, chain.tick, conflicts, dividends),
+        pairs: scaled_pairs(data, conflicts, dividends),
         data,
         times,
         spec,
@@ -151,17 +151,14 @@ struct ScaledPair {
 
 fn scaled_pairs(
     data: &ParityData,
-    tick: f64,
     conflicts: &[f64],
     dividends: Option<&DividendSchedule>,
 ) -> Vec<ScaledPair> {
     let scale = data.price_scale;
     let mut pairs = Vec::with_capacity(data.slices.iter().map(|s| s.pairs.len()).sum());
     for (j, slice) in data.slices.iter().enumerate() {
-        // Keep the two-tick resolution for mutually compatible quotes.
         // Phase in the precision cap over one tick of widening per leg.
-        let width_floor =
-            2.0 * tick + smoothstep(conflicts[j], 0.0, 1.0) * (slice.width_floor - 2.0 * tick);
+        let blend = smoothstep(conflicts[j], 0.0, 1.0);
         let dividend = dividends.map_or(0.0, |schedule| schedule.pv_steps[j]);
         // A discarded pair must not dilute the others under the 12-pair cap.
         let active = active_pairs(&slice.pairs);
@@ -170,6 +167,8 @@ fn scaled_pairs(
         for pair in active {
             let distance = (pair.strike.max(1e-8) / slice.reference.price()).ln().abs();
             let spread = pair.upper - pair.lower;
+            let cap = slice.width_floor(pair.pair_tick);
+            let width_floor = pair.pair_tick + blend * (cap - pair.pair_tick);
             let width = spread.max(width_floor);
             pairs.push(ScaledPair {
                 expiry: j,
@@ -672,9 +671,9 @@ mod tests {
             let input = OptionChain::new(spec, 0.01, expiries.into());
             let chain = input.prepare()?;
             let data = parity::collect(&chain, None, &cfg)?;
-            let conflicts = conflicts(&data, chain.tick)?;
+            let conflicts = conflicts(&data)?;
             let problem = Problem {
-                pairs: scaled_pairs(&data, chain.tick, &conflicts, None),
+                pairs: scaled_pairs(&data, &conflicts, None),
                 data: &data,
                 times: &times,
                 spec,
@@ -719,12 +718,12 @@ mod tests {
         let cfg = CarryConfig::default();
         let data = parity::collect(&chain, None, &cfg)?;
         let times = &[0.02, 0.04];
-        let conflicts = crate::carry::solver::conflicts(&data, chain.tick)?;
+        let conflicts = crate::carry::solver::conflicts(&data)?;
         let fitted = fit(&data, times, &chain, &cfg, &conflicts, None)?;
 
         // Solve once more with the equality linearized at the fitted F and D.
         let problem = Problem {
-            pairs: scaled_pairs(&data, chain.tick, &conflicts, None),
+            pairs: scaled_pairs(&data, &conflicts, None),
             data: &data,
             times,
             spec,
