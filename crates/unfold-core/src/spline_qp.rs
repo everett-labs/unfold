@@ -478,6 +478,4 @@ pub(crate) fn solve_spline_qp(
 }
 
 #[cfg(test)]
-mod golden;
-#[cfg(test)]
 mod tests;

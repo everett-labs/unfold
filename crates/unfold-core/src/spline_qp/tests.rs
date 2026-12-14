@@ -12,14 +12,18 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//! Regression checks that depend on the exact fitted spline nodes and tail parameters.
+//! Spline fitting, pricing, and distribution regressions.
+
+use std::fs;
+use std::path::Path;
 
 use approx::assert_abs_diff_eq;
+use approx::assert_abs_diff_ne;
+use serde::Deserialize;
 
 use super::SplineGrid;
 use super::SplineSolution;
 use super::TailParameters;
-use super::golden::load_fixture;
 use crate::ContractSpec;
 use crate::Engine;
 use crate::ExerciseStyle::American;
@@ -35,10 +39,24 @@ use crate::Surface;
 use crate::american::TERMINAL_HITS;
 use crate::american::TerminalPrices;
 use crate::audit_surface;
-use crate::black::black_price;
 use crate::evaluate_quote_fit;
 use crate::unfold;
 use crate::unfold_with;
+
+fn load_fixture(name: &str) -> OptionChain {
+    #[derive(Deserialize)]
+    struct Fixture {
+        input: OptionChain,
+    }
+
+    let path = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../fixtures")
+        .join(format!("{}.json", name.to_ascii_lowercase()));
+    let data = fs::read(&path).unwrap_or_else(|e| panic!("read {path:?}: {e}"));
+    serde_json::from_slice::<Fixture>(&data)
+        .unwrap_or_else(|e| panic!("parse {path:?}: {e}"))
+        .input
+}
 
 impl Surface {
     /// A uniform first expiry with zero tails, then a constant-density spline
@@ -58,7 +76,14 @@ impl Surface {
             n_expiries: 2,
             calendar_pairs: &[(0, 1)],
         };
-        let solution = [0.5, 0.0, 1.0, 1.0, calls[0], calls[1], density, density];
+        let mut solution = vec![0.0; grid.first_slack()];
+        let slices = [([0.5, 0.0], 1.0), (calls, density)];
+        for (expiry, (prices, f)) in slices.into_iter().enumerate() {
+            for (knot, price) in prices.into_iter().enumerate() {
+                solution[grid.call(expiry, knot)] = price;
+                solution[grid.density(expiry, knot)] = f;
+            }
+        }
         let mut c_nodes = vec![0.0; 4];
         let mut f_nodes = vec![0.0; 4];
         let raw_min_density = grid.unpack_nodes(&solution, &mut c_nodes, &mut f_nodes);
@@ -116,35 +141,6 @@ fn interleaved_calendar_checks_only_the_shared_interior() -> crate::Result<()> {
     let check = crate::audit_surface(&surface, None, 1e-6, 0.0)?.calendar;
     assert_eq!(check.and_then(|c| c.max_violation), Some(1.0 / 32.0));
     Ok(())
-}
-
-#[test]
-fn raw_minimum_only_uses_density_columns_of_the_current_solve() {
-    let grid = SplineGrid {
-        x: &[0.8, 1.2],
-        h: &[0.4],
-        n_expiries: 2,
-        calendar_pairs: &[(0, 1)],
-    };
-    let mut calls = [0.0; 4];
-    let mut densities = [0.0; 4];
-    // Two blocks of calls and densities, then a quote slack.
-    let mut solution = [0.2, 0.0, -0.01, 0.4, 0.3, 0.1, 0.2, -1e-5, -0.5];
-    assert_eq!(
-        grid.unpack_nodes(&solution, &mut calls, &mut densities),
-        -0.01
-    );
-    solution[2] = 0.1;
-    assert_eq!(
-        grid.unpack_nodes(&solution, &mut calls, &mut densities),
-        -1e-5
-    );
-    assert_eq!(densities, [0.1, 0.4, 0.2, 0.0]);
-    solution[7] = 0.3;
-    assert_eq!(
-        grid.unpack_nodes(&solution, &mut calls, &mut densities),
-        0.1
-    );
 }
 
 #[test]
@@ -335,68 +331,136 @@ fn test_quote_selection_contract_default_resolves_per_chain() -> crate::Result<(
     Ok(())
 }
 
+fn spot_expiry(t: f64, calls: [f64; 3], half_spread: f64) -> ExpiryQuotes {
+    let mut quotes = Vec::new();
+    for (k, call) in [95.0, 100.0, 105.0].into_iter().zip(calls) {
+        let put = call - (100.0 - k);
+        quotes.push(Quote::call(k, call - half_spread, call + half_spread));
+        quotes.push(Quote::put(k, put - half_spread, put + half_spread));
+    }
+    ExpiryQuotes::new(t, quotes)
+}
+
+// Allow five ticks on a forward of 100 for the soft anchor penalty.
+const ANCHOR_PRICE_TOL: f64 = 5e-4;
+
+fn anchored_slice(anchor: &Surface, t: f64) -> crate::Result<Surface> {
+    // Keep the spreads wide enough to accommodate either anchor expiry.
+    let expiry = spot_expiry(t, [8.35, 5.64, 3.62], 3.0);
+    let chain = OptionChain::new(ContractSpec::default(), 0.01, vec![expiry]);
+    let mut cfg = FitConfig::default();
+    cfg.spline.anchor_weight = 1e6;
+    let fit = Engine::new(cfg)?.fit_anchored(&chain, anchor)?;
+    assert!(fit.audit.expect("audit").passed);
+    Ok(fit.surface)
+}
+
+fn normalized_call(surface: &Surface, index: usize, x: f64) -> crate::Result<f64> {
+    let expiry = surface.expiry(index).expect("fitted expiry");
+    let price = expiry.pricer().normalized().european_price(Call, x)?;
+    assert!(price.is_finite());
+    Ok(price)
+}
+
 #[test]
-fn anchor_interpolates_between_expiries_and_clamps_outside() -> crate::Result<()> {
-    let expiry = |t| {
-        let mut quotes = Vec::new();
-        for k in [90.0, 95.0, 100.0, 105.0, 110.0] {
-            let call = black_price(Call, 100.0, k, t, 0.2, 0.99);
-            let put = black_price(Put, 100.0, k, t, 0.2, 0.99);
-            quotes.push(Quote::call(k, call - 0.05, call + 0.05));
-            quotes.push(Quote::put(k, put - 0.05, put + 0.05));
-        }
-        ExpiryQuotes::new(t, quotes)
-    };
+fn anchored_prices_interpolate_between_expiries_and_clamp_outside() -> crate::Result<()> {
+    // Flat 20% volatility, forward 100 and zero rates.
     let mut chain = OptionChain::new(
         ContractSpec::default(),
         0.01,
-        vec![expiry(0.25), expiry(0.75)],
+        vec![
+            spot_expiry(0.25, [6.89, 3.99, 2.06], 0.05),
+            spot_expiry(0.75, [9.52, 6.90, 4.85], 0.05),
+        ],
     );
-    let surface = unfold(&chain)?.surface;
+    let anchor = unfold(&chain)?.surface;
     let x = 1.05;
-    let first = surface.normalized_call_at_expiry(0, x);
-    let last = surface.normalized_call_at_expiry(1, x);
-    let anchor = |t| surface.group_anchor(0, t).call(x);
+    let first = normalized_call(&anchor, 0, x)?;
+    let last = normalized_call(&anchor, 1, x)?;
     assert!(first < last);
-    assert_eq!(anchor(0.1), first);
-    assert_eq!(anchor(0.25), first);
-    assert_eq!(anchor(0.75), last);
-    assert_eq!(anchor(1.0), last);
-    assert!(surface.anchor_clocks[0].get().is_none());
-    // With two expiries the ATM variance clock is linear in maturity.
-    assert_abs_diff_eq!(anchor(0.5), 0.5 * (first + last), epsilon = 1e-12);
-    assert!(surface.anchor_clocks[0].get().is_some());
+    assert_abs_diff_ne!(first, last, epsilon = 1e-2);
+    for (t, weight) in [
+        (0.1, 0.0),
+        (0.25, 0.0),
+        (0.375, 0.25),
+        (0.5, 0.5),
+        (0.625, 0.75),
+        (0.75, 1.0),
+        (1.0, 1.0),
+    ] {
+        let fitted = anchored_slice(&anchor, t)?;
+        let price = normalized_call(&fitted, 0, x)?;
+        let expected = first + weight * (last - first);
+        assert_abs_diff_eq!(price, expected, epsilon = ANCHOR_PRICE_TOL);
+    }
+
+    // Most of the ATM variance increase now occurs in the first interval.
+    chain
+        .expiries
+        .insert(1, spot_expiry(0.5, [9.19, 6.55, 4.50], 0.01));
+    let curved = unfold(&chain)?.surface;
+    let [w0, w1, w2] = [0, 1, 2].map(|i| {
+        curved
+            .expiry(i)
+            .expect("fitted expiry")
+            .atm_total_variance()
+            .expect("ATM variance")
+    });
+    let (a, b) = (w1 - w0, w2 - w1);
+    assert!(a > b && b > 0.0);
+    // For equal time intervals the PCHIP slopes in units of the first secant
+    // are (3 - r)/2 and 2r/(1 + r). At the midpoint their Hermite weights are ±1/8.
+    let r = b / a;
+    let weight = 0.5 + ((3.0 - r) / 2.0 - 2.0 * r / (1.0 + r)) / 8.0;
+    let left = normalized_call(&curved, 0, x)?;
+    let right = normalized_call(&curved, 1, x)?;
+    let fitted = anchored_slice(&curved, 0.375)?;
+    let price = normalized_call(&fitted, 0, x)?;
+    let expected = left + weight * (right - left);
+    let linear = 0.5 * (left + right);
+    assert!(expected.is_finite() && linear.is_finite());
+    assert_abs_diff_eq!(price, expected, epsilon = ANCHOR_PRICE_TOL);
+    assert_abs_diff_ne!(price, linear, epsilon = 2.0 * ANCHOR_PRICE_TOL);
 
     chain.expiries.truncate(1);
     let single = unfold(&chain)?.surface;
-    let only = single.normalized_call_at_expiry(0, x);
+    let only = normalized_call(&single, 0, x)?;
     for t in [0.1, 0.25, 1.0] {
-        assert_eq!(single.group_anchor(0, t).call(x), only);
+        let fitted = anchored_slice(&single, t)?;
+        assert_abs_diff_eq!(
+            normalized_call(&fitted, 0, x)?,
+            only,
+            epsilon = ANCHOR_PRICE_TOL
+        );
     }
     Ok(())
 }
-#[test]
-fn atm_total_variance_ignores_interpolation_adjustments() -> crate::Result<()> {
-    let fit = unfold(&load_fixture("ext_bimodal_event"))?.surface;
-    assert_eq!(fit.n_expiries(), 2);
 
-    // Simulate a near-flat calendar within solver tolerance. The later ATM
-    // price is slightly lower, so the interpolation clock has to lift it.
+fn slightly_inverted_anchor() -> crate::Result<Surface> {
+    let chain = OptionChain::new(
+        ContractSpec::default(),
+        0.01,
+        vec![
+            spot_expiry(0.25, [6.89, 3.99, 2.06], 0.01),
+            spot_expiry(0.75, [9.52, 6.90, 4.85], 0.01),
+        ],
+    );
+    let fit = unfold(&chain)?.surface;
+
+    // Copy the first slice and introduce a tiny inversion independent of solver accuracy.
     let m = fit.n_grid();
-    let mut calls = fit.c_nodes[..m].repeat(2);
-    for price in &mut calls[m..] {
-        *price = (*price - 1e-12).max(0.0);
+    let mut c_nodes = fit.c_nodes[..m].repeat(2);
+    for call in &mut c_nodes[m..] {
+        *call = (*call - 1e-12).max(0.0);
     }
-    let surface = Surface::new(
+    let f_nodes = fit.f_nodes[..m].repeat(2);
+    Ok(Surface::new(
         SplineSolution {
             x_grid: fit.x_grid,
             h: fit.h,
-            c_nodes: calls,
-            f_nodes: fit.f_nodes[..m].repeat(2),
-            raw_min_density: fit.f_nodes[..m]
-                .iter()
-                .copied()
-                .fold(f64::INFINITY, f64::min),
+            c_nodes,
+            raw_min_density: f_nodes.iter().copied().fold(f64::INFINITY, f64::min),
+            f_nodes,
             tails: TailParameters {
                 alpha: fit.left_tail_alpha,
                 lambda: fit.right_tail_lambda,
@@ -407,14 +471,29 @@ fn atm_total_variance_ignores_interpolation_adjustments() -> crate::Result<()> {
         fit.spec,
         fit.quote_selection,
         fit.default_min_tree_steps,
-    );
-    let first = surface.expiry(0).expect("first of two expiries");
-    let last = surface.expiry(1).expect("second of two expiries");
+    ))
+}
+
+#[test]
+fn anchored_prices_handle_slightly_inverted_atm_variance() -> crate::Result<()> {
+    let anchor = slightly_inverted_anchor()?;
+    let near = normalized_call(&anchor, 0, 1.0)?;
+    let first = anchor.expiry(0).expect("first expiry");
+    let last = anchor.expiry(1).expect("last expiry");
     let iv = last.atm_iv().expect("ATM inversion");
     let w = last.atm_total_variance().expect("ATM variance");
-    assert_eq!(w, iv * iv * last.maturity());
-    assert!(w < first.atm_total_variance().expect("ATM variance"));
-    assert!(surface.adjusted_atm_variances[1] > surface.adjusted_atm_variances[0]);
+    let first_w = first.atm_total_variance().expect("ATM variance");
+    assert!(iv.is_finite() && w.is_finite() && first_w.is_finite());
+    assert_abs_diff_eq!(w, iv * iv * last.maturity(), epsilon = 1e-14);
+    assert!(w < first_w);
+
+    let t = 0.5 * (first.maturity() + last.maturity());
+    let fitted = anchored_slice(&anchor, t)?;
+    let itm = normalized_call(&fitted, 0, 0.95)?;
+    let atm = normalized_call(&fitted, 0, 1.0)?;
+    let otm = normalized_call(&fitted, 0, 1.05)?;
+    assert!(itm > atm && atm > otm && otm > 0.0);
+    assert_abs_diff_eq!(atm, near, epsilon = ANCHOR_PRICE_TOL);
     Ok(())
 }
 

@@ -145,13 +145,4 @@ impl ConstraintRows {
     pub fn into_parts(self) -> (CscMatrix<f64>, Vec<f64>) {
         (self.matrix.into_csc(), self.rhs)
     }
-
-    #[cfg(test)]
-    pub fn residuals(&self, solution: &[f64]) -> Vec<f64> {
-        let mut values: Vec<_> = self.rhs.iter().map(|b| -b).collect();
-        for &(row, col, coefficient) in &self.matrix.triplets {
-            values[row] += coefficient * solution[col];
-        }
-        values
-    }
 }
