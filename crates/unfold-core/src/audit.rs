@@ -505,6 +505,31 @@ mod tests {
     use super::audit_surface;
     use crate::Surface;
 
+    #[test]
+    fn butterfly_audit_checks_raw_density_without_changing_the_distribution() -> crate::Result<()> {
+        let violation = 1e-5;
+        // The second expiry has zero clipped density and half its mass in each tail.
+        let surface = Surface::two_knot_for_test([0.625, 0.125], -violation, 2.0, 4.0);
+        let report = audit_surface(&surface, None, 1e-6, 0.0)?;
+        assert_eq!(report.shape.max_butterfly_violation, violation);
+        assert!(!report.shape.passed && !report.passed);
+        assert!(report.distribution.passed);
+        assert_eq!(report.distribution.min_density, 0.0);
+
+        for (tol, passed) in [
+            (violation * 0.99, false),
+            (violation, true),
+            (2.0 * violation, true),
+        ] {
+            let audit = audit_surface(&surface, None, tol, 0.0)?;
+            assert_eq!(audit.shape.max_butterfly_violation, violation);
+            assert_eq!(audit.shape.passed, passed);
+            assert_eq!(audit.passed, passed);
+            assert_eq!(audit.distribution, report.distribution);
+        }
+        Ok(())
+    }
+
     // On [0.5, 1.5] the second expiry has slopes -7/8 and -1/8,
     // and time value 1/32 at each end. Both joins match at α = 2, λ = 4.
     fn robin_surface(alpha: f64, lambda: f64) -> Surface {
@@ -525,6 +550,7 @@ mod tests {
             let report = audit_surface(&surface, None, 1e-6, 0.0)?;
             let dist = report.distribution;
             assert_eq!(dist.min_density, 0.75);
+            assert_eq!(report.shape.max_butterfly_violation, 0.0);
             assert!(!report.shape.passed && !dist.passed && !report.passed);
             assert_eq!(dist.max_mass_error, (mass - 1.0_f64).abs());
             assert_eq!(dist.max_mean_error, (mean - 1.0_f64).abs());
