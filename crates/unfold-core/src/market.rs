@@ -21,7 +21,6 @@ use std::collections::HashSet;
 use crate::carry::CarryCurve;
 use crate::chain::OptionKind;
 use crate::chain::PreparedChain;
-use crate::chain::Row;
 use crate::chain::Spread;
 
 /// Carry and premiums change between American passes. Row indices always refer
@@ -159,8 +158,6 @@ impl Outliers {
         j: usize,
         rows: std::ops::Range<usize>,
     ) -> (usize, f64) {
-        let mut calls = Vec::new();
-        let mut puts = Vec::new();
         let mut spreads = Vec::new();
         let scale = carry.premium_scale(j);
         // Rows retain input order. Unlike carry pairs, mixed bounds can use
@@ -182,10 +179,6 @@ impl Outliers {
             if !row.kind.is_otm(x) {
                 continue;
             }
-            match row.kind {
-                OptionKind::Call => calls.push(i),
-                OptionKind::Put => puts.push(i),
-            }
             let opposite = match row.kind {
                 OptionKind::Call => OptionKind::Put,
                 OptionKind::Put => OptionKind::Call,
@@ -193,105 +186,251 @@ impl Outliers {
             let paired = by_contract.get(&(row.strike.to_bits(), opposite)).copied();
             spreads.push(CallSpread::new(chain, i, x, scale, premiums, paired));
         }
-        calls.sort_by(|&a, &b| chain.rows[a].strike.total_cmp(&chain.rows[b].strike));
-        puts.sort_by(|&a, &b| chain.rows[b].strike.total_cmp(&chain.rows[a].strike));
-        spreads.sort_by(|a, b| a.x.total_cmp(&b.x));
-        // Put-call parity cannot connect raw American quotes on the initial pass.
-        let skip_mixed = chain.spec.is_american() && premiums.is_none();
-        let ticks = self
-            .monotonicity(&chain.rows, &calls)
-            .max(self.monotonicity(&chain.rows, &puts))
-            .max(self.convexity(&spreads, skip_mixed));
-        (spreads.len(), ticks)
+        spreads.sort_by(|a, b| {
+            chain.rows[a.row]
+                .strike
+                .total_cmp(&chain.rows[b.row].strike)
+        });
+        let count = spreads.len();
+        let (excluded, ticks) = Screen {
+            chain,
+            quotes: spreads,
+            // Parity cannot connect raw American quotes on the initial pass.
+            skip_mixed: chain.spec.is_american() && premiums.is_none(),
+        }
+        .exclusions();
+        self.rows.extend(excluded);
+        (count, ticks)
+    }
+}
+
+struct Screen<'a> {
+    chain: &'a PreparedChain<'a>,
+    quotes: Vec<CallSpread>,
+    skip_mixed: bool,
+}
+
+fn exceeds_one_tick(ticks: f64) -> bool {
+    ticks > 1.0
+}
+
+// A bid is tested against one ask for monotonicity or two for convexity.
+// Each shortfall is expressed in the corresponding quote's own ticks.
+#[derive(Clone, Copy)]
+struct Check<const N: usize> {
+    bid: usize,
+    bid_ticks: f64,
+    asks: [(usize, f64); N],
+}
+
+impl<const N: usize> Check<N> {
+    fn violated(self) -> bool {
+        exceeds_one_tick(self.bid_ticks) || self.asks.iter().any(|&(_, t)| exceeds_one_tick(t))
     }
 
-    // Moving away from the forward, a bid cannot exceed any earlier ask.
-    fn monotonicity(&mut self, rows: &[Row], outward: &[usize]) -> f64 {
-        let mut max_ticks = 0.0_f64;
-        let mut lowest_ask = f64::INFINITY;
-        for &i in outward {
-            let Some(Spread { bid, ask }) = rows[i].spread() else {
-                continue;
-            };
-            let excess_ticks = (bid - lowest_ask) / rows[i].tick.max(1e-12);
-            max_ticks = max_ticks.max(excess_ticks);
-            if excess_ticks > 1.0 {
-                self.rows.insert(i);
-            }
-            lowest_ask = lowest_ask.min(ask);
+    fn record(self, witnesses: &mut [Witnesses]) {
+        witnesses[self.bid].bids += 1;
+        for (i, _) in self.asks {
+            witnesses[i].asks += 1;
         }
-        max_ticks
     }
 
-    fn convexity(&mut self, spreads: &[CallSpread], skip_mixed: bool) -> f64 {
+    fn culprit(self, evidence: &[Evidence]) -> Option<usize> {
+        // With a bid inside one tick, extrapolation can magnify the same
+        // discrepancy. A smoother curve alone cannot implicate an ask.
+        let compare = if exceeds_one_tick(self.bid_ticks) {
+            Evidence::compare
+        } else {
+            Evidence::compare_counts
+        };
+        let stronger = |i: usize, j: usize| compare(&evidence[i], &evidence[j]).is_gt();
+        let unique_ask = self.asks.into_iter().find(|&(i, ticks)| {
+            ticks > 0.0
+                && stronger(i, self.bid)
+                && self
+                    .asks
+                    .iter()
+                    .all(|&(j, t)| j == i || t <= 0.0 || stronger(i, j))
+        });
+        let (index, ticks) = unique_ask.unwrap_or((self.bid, self.bid_ticks));
+        (exceeds_one_tick(ticks) && evidence[index].resolved_conflicts > 0).then_some(index)
+    }
+}
+
+#[derive(Clone, Copy, Default)]
+struct Witnesses {
+    bids: i32,
+    asks: i32,
+    curvature: f64,
+}
+
+struct Evidence {
+    resolved_conflicts: i32,
+    directional_witnesses: i32,
+    curvature_drop: f64,
+}
+
+impl Evidence {
+    fn compare_counts(&self, other: &Self) -> std::cmp::Ordering {
+        self.resolved_conflicts
+            .cmp(&other.resolved_conflicts)
+            .then(self.directional_witnesses.cmp(&other.directional_witnesses))
+    }
+
+    fn compare(&self, other: &Self) -> std::cmp::Ordering {
+        self.compare_counts(other)
+            .then(self.curvature_drop.total_cmp(&other.curvature_drop))
+    }
+}
+
+impl Screen<'_> {
+    // Measure severity once on the observed grid. Reassess overlapping
+    // conflicts after each exclusion, without treating a suspect as evidence.
+    fn exclusions(mut self) -> (Vec<usize>, f64) {
+        let mut excluded = Vec::new();
+        let (ticks, mut suspect) = self.inspect();
+        while let Some(i) = suspect {
+            excluded.push(self.quotes.remove(i).row);
+            suspect = self.inspect().1;
+        }
+        (excluded, ticks)
+    }
+
+    fn inspect(&self) -> (f64, Option<usize>) {
+        let mut before = vec![Witnesses::default(); self.quotes.len()];
+        let mut crossings = Vec::new();
+        let mut chords = Vec::new();
         let mut max_ticks = 0.0_f64;
-        // A convex call lies below the chord through its neighbours' asks.
-        let mut high_bids = HashSet::new();
-        for triple in spreads.windows(3) {
-            let (left, mid, right) = (triple[0], triple[1], triple[2]);
-            let same_kind = left.kind == mid.kind && mid.kind == right.kind;
-            if skip_mixed && !same_kind {
-                continue;
+        for pair in self.outward_pairs() {
+            max_ticks = max_ticks.max(pair.bid_ticks);
+            if pair.violated() {
+                pair.record(&mut before);
+                crossings.push(pair);
             }
-            let span = right.x - left.x;
-            if span <= 1e-12 {
-                continue;
+        }
+        for i in 1..self.quotes.len().saturating_sub(1) {
+            let (chord, curvature) = self.chord(i - 1, i, i + 1);
+            // Mixed chords can exclude a row but never raise the delivery penalty.
+            if self.quotes[i - 1].kind == self.quotes[i + 1].kind {
+                max_ticks = max_ticks.max(chord.bid_ticks);
             }
-            let t = (mid.x - left.x) / span;
-            let chord =
-                (1.0 - t) * left.bounds_for(mid.kind).ask + t * right.bounds_for(mid.kind).ask;
-            let excess_ticks = (mid.prices.bid - chord) / mid.tick.max(1e-12);
-            // A chord across the put/call seam can flag a quote but does not
-            // increase the delivery's smoothness penalty.
-            if same_kind {
-                max_ticks = max_ticks.max(excess_ticks);
+            for row in &mut before[i - 1..=i + 1] {
+                row.curvature += curvature;
             }
-            if excess_ticks > 1.0 {
-                self.rows.insert(mid.row);
-                high_bids.insert(mid.row);
+            if chord.violated() {
+                chord.record(&mut before);
+                chords.push(chord);
             }
         }
 
-        // Extrapolate the two nearest reliable points on either side to get
-        // lower bounds. Keep the full ordering so the innermost put and call
-        // can still be tested against two neighbours of their own kind.
-        for i in 1..spreads.len().saturating_sub(1) {
-            let mid = spreads[i];
-            if high_bids.contains(&mid.row) {
-                continue;
-            }
-            let too_low = |near: CallSpread, far: CallSpread| {
-                if skip_mixed && (mid.kind != near.kind || near.kind != far.kind) {
-                    return false;
-                }
-                if high_bids.contains(&near.row) || high_bids.contains(&far.row) {
-                    return false;
-                }
-                let lo = near.x.min(far.x);
-                let hi = near.x.max(far.x);
-                if hi <= lo + 1e-12 {
-                    return false;
-                }
-                let gap = hi - lo;
-                let distance = (mid.x - near.x).abs();
-                let bid = near.bounds_for(mid.kind).bid;
-                let lower = bid + (distance / gap) * (bid - far.bounds_for(mid.kind).ask);
-                (lower - mid.prices.ask) / mid.tick.max(1e-12) > 1.0
-            };
-            if (i >= 2 && too_low(spreads[i - 1], spreads[i - 2]))
-                || (i + 2 < spreads.len() && too_low(spreads[i + 1], spreads[i + 2]))
-            {
-                self.rows.insert(mid.row);
-            }
+        if crossings.is_empty() && chords.is_empty() {
+            return (max_ticks, None);
         }
-        max_ticks
+        let evidence: Vec<_> = before
+            .into_iter()
+            .enumerate()
+            .map(|(i, witnesses)| self.evidence(i, witnesses))
+            .collect();
+        let pairs = crossings.into_iter().filter_map(|p| p.culprit(&evidence));
+        let triples = chords.into_iter().filter_map(|c| c.culprit(&evidence));
+        // Break global ties by raw strike only after each conflict has
+        // independently identified a suspect.
+        let worst = pairs
+            .chain(triples)
+            .max_by(|&i, &j| evidence[i].compare(&evidence[j]).then(i.cmp(&j)));
+        (max_ticks, worst)
+    }
+
+    // An earlier ask need not be the lowest to cross in its own tick.
+    fn outward_pairs(&self) -> impl Iterator<Item = Check<1>> {
+        let seam = self.quotes.partition_point(|s| s.kind == OptionKind::Put);
+        let puts = (0..seam).flat_map(|inner| (0..inner).map(move |outer| (inner, outer)));
+        let calls = (seam..self.quotes.len())
+            .flat_map(move |outer| (seam..outer).map(move |inner| (inner, outer)));
+        puts.chain(calls).map(|(inner, outer)| {
+            let row = |i: usize| self.quotes[i].row;
+            let excess = self.chain.spread(row(outer)).bid - self.chain.spread(row(inner)).ask;
+            let ticks = |i| excess / self.chain.rows[row(i)].tick.max(1e-12);
+            Check {
+                bid: outer,
+                bid_ticks: ticks(outer),
+                asks: [(inner, ticks(inner))],
+            }
+        })
+    }
+
+    // The same inequality can mean a high middle bid or a low ask at either
+    // end. Solve for each price in its own tick and parity bounds.
+    fn chord(&self, l: usize, m: usize, r: usize) -> (Check<2>, f64) {
+        let [left, mid, right] = [l, m, r].map(|i| self.quotes[i]);
+        let check = |left_low, mid_high, right_low| Check {
+            bid: m,
+            bid_ticks: mid_high,
+            asks: [(l, left_low), (r, right_low)],
+        };
+        let span = right.x - left.x;
+        if span <= 1e-12 || (self.skip_mixed && left.kind != right.kind) {
+            return (check(0.0, 0.0, 0.0), 0.0);
+        }
+        let left_bounds = left.bounds_for(mid.kind);
+        let right_bounds = right.bounds_for(mid.kind);
+        let weight = (mid.x - left.x) / span;
+        let interpolated_ask = (1.0 - weight) * left_bounds.ask + weight * right_bounds.ask;
+        let mid_high = (mid.prices.bid - interpolated_ask) / mid.tick.max(1e-12);
+        let left_low = self.ask_shortfall(l, mid, right);
+        let right_low = self.ask_shortfall(r, mid, left);
+
+        // The minimum change of slope consistent with the spreads is zero
+        // whenever a straight line passes through all three intervals.
+        let curvature = if mid.x - left.x <= 1e-12 || right.x - mid.x <= 1e-12 {
+            0.0
+        } else {
+            let bend = |lo: f64, centre: f64, hi: f64| {
+                (hi - centre) / (right.x - mid.x) - (centre - lo) / (mid.x - left.x)
+            };
+            let up = bend(left_bounds.bid, mid.prices.ask, right_bounds.bid);
+            let down = -bend(left_bounds.ask, mid.prices.bid, right_bounds.ask);
+            up.max(down).max(0.0).powi(2) / span
+        };
+        (check(left_low, mid_high, right_low), curvature)
+    }
+
+    fn ask_shortfall(&self, i: usize, mid: CallSpread, far: CallSpread) -> f64 {
+        let end = self.quotes[i];
+        let gap = (mid.x - far.x).abs();
+        // Parity alone cannot disqualify the only quote of its kind.
+        let edge = i == 0 || i + 1 == self.quotes.len();
+        if gap <= 1e-12 || (edge && end.kind != mid.kind) {
+            return 0.0;
+        }
+        let bid = mid.bounds_for(end.kind).bid;
+        let lower = bid + (mid.x - end.x).abs() / gap * (bid - far.bounds_for(end.kind).ask);
+        (lower - end.prices.ask) / end.tick.max(1e-12)
+    }
+
+    // Deleting i removes every incident crossing and chord. No pair is
+    // created, and only the two chords bridging the gap can be new.
+    fn evidence(&self, i: usize, before: Witnesses) -> Evidence {
+        let mut resolved_conflicts = before.bids + before.asks;
+        let mut curvature_drop = before.curvature;
+        let n = self.quotes.len();
+        let left = (i >= 2 && i + 1 < n).then(|| self.chord(i - 2, i - 1, i + 1));
+        let right = (i >= 1 && i + 2 < n).then(|| self.chord(i - 1, i + 1, i + 2));
+        for (chord, curvature) in [left, right].into_iter().flatten() {
+            resolved_conflicts -= i32::from(chord.violated());
+            curvature_drop -= curvature;
+        }
+        Evidence {
+            resolved_conflicts,
+            directional_witnesses: before.bids.max(before.asks),
+            curvature_drop,
+        }
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::CalibrationQuotes;
-    use super::CallSpread;
     use super::Outliers;
     use crate::ContractSpec;
     use crate::ExerciseStyle;
@@ -304,7 +443,6 @@ mod tests {
     use crate::PremiumStyle::FuturesStyle;
     use crate::Quote;
     use crate::carry::estimate_carry;
-    use crate::chain::Spread;
 
     fn screen(exercise: ExerciseStyle, quotes: &[Quote], premiums: Option<&[f64]>) -> Outliers {
         let mut expiry = ExpiryQuotes::new(1.0, quotes.to_vec());
@@ -342,16 +480,20 @@ mod tests {
     #[test]
     fn mixed_lower_bound_waits_for_premiums_and_uses_the_tested_tick() {
         let mut quotes = [
+            Quote::put(97.0, 1.72, 1.73),
             Quote::put(98.0, 2.16, 2.18),
             Quote::put(99.0, 2.60, 2.61),
-            Quote::call(100.0, 2.99, 3.01),
+            Quote::call(100.0, 2.99, 3.012),
             Quote::call(101.0, 2.59, 2.60),
         ];
-        quotes[2].tick = Some(0.005);
+        assert!(screen(European, &quotes, None).rows.is_empty());
+        quotes[3].tick = Some(0.005);
+        // Without P97 all three suspects resolve the same single conflict.
+        assert!(screen(European, &quotes[1..], None).rows.is_empty());
         assert!(screen(American, &quotes, None).rows.is_empty());
-        assert_eq!(screen(European, &quotes, None).rows, [2].into());
-        assert_eq!(screen(American, &quotes, Some(&[0.0; 4])).rows, [2].into());
-        let adjusted = screen(American, &quotes, Some(&[0.0, 0.10, 0.0, 0.0]));
+        assert_eq!(screen(European, &quotes, None).rows, [3].into());
+        assert_eq!(screen(American, &quotes, Some(&[0.0; 5])).rows, [3].into());
+        let adjusted = screen(American, &quotes, Some(&[0.0, 0.0, 0.01, 0.0, 0.0]));
         assert!(adjusted.rows.is_empty());
     }
 
@@ -359,34 +501,45 @@ mod tests {
     fn mixed_lower_bound_from_higher_strikes_also_waits_for_premiums() {
         let mut quotes = vec![
             Quote::put(98.0, 2.09, 2.10),
-            Quote::put(99.0, 2.49, 2.51),
+            Quote::put(99.0, 2.49, 2.512),
             Quote::call(100.0, 3.10, 3.11),
             Quote::call(101.0, 2.66, 2.68),
+            Quote::call(102.0, 2.22, 2.23),
         ];
+        assert!(screen(European, &quotes, None).rows.is_empty());
         quotes[1].tick = Some(0.005);
+        assert!(
+            screen(American, &quotes[..4], Some(&[0.0; 4]))
+                .rows
+                .is_empty()
+        );
         assert!(screen(American, &quotes, None).rows.is_empty());
-        assert_eq!(screen(American, &quotes, Some(&[0.0; 4])).rows, [1].into());
-        let adjusted = screen(American, &quotes, Some(&[0.0, 0.0, 0.10, 0.0]));
+        assert_eq!(screen(American, &quotes, Some(&[0.0; 5])).rows, [1].into());
+        let adjusted = screen(American, &quotes, Some(&[0.0, 0.0, 0.01, 0.0, 0.0]));
         assert!(adjusted.rows.is_empty());
 
         // A bid-only P100 can also relax the lower bound on P99, but only
         // after subtracting P100's own premium.
         quotes.push(Quote::bid_only(Put, 100.0, 3.10));
-        assert_eq!(screen(American, &quotes, Some(&[0.0; 5])).rows, [1].into());
-        let adjusted = screen(American, &quotes, Some(&[0.0, 0.0, 0.0, 0.0, 0.10]));
+        assert_eq!(screen(American, &quotes, Some(&[0.0; 6])).rows, [1].into());
+        let adjusted = screen(American, &quotes, Some(&[0.0, 0.0, 0.0, 0.0, 0.0, 0.10]));
         assert!(adjusted.rows.is_empty());
     }
 
     #[test]
     fn innermost_put_keeps_its_same_kind_lower_bound_on_pass_zero() {
         let mut quotes = [
+            Quote::put(96.0, 1.06, 1.07),
             Quote::put(97.0, 1.59, 1.60),
             Quote::put(98.0, 2.10, 2.11),
             Quote::put(99.0, 2.58, 2.59),
             Quote::call(100.0, 3.09, 3.10),
         ];
-        quotes[2].tick = Some(0.005);
-        assert_eq!(screen(American, &quotes, None).rows, [2].into());
+        quotes[3].tick = Some(0.005);
+        // Without P96 the only same-kind chord is ambiguous. With P96
+        // removing either P97 or P98 still leaves a violated put chord.
+        assert!(screen(American, &quotes[1..], None).rows.is_empty());
+        assert_eq!(screen(American, &quotes, None).rows, [3].into());
     }
 
     #[test]
@@ -433,46 +586,127 @@ mod tests {
         assert_eq!(screen(American, &quotes, premiums).rows, [2].into());
     }
 
-    fn spread(row: usize, x: f64, bid: f64, ask: f64) -> CallSpread {
-        CallSpread {
-            row,
-            kind: if x < 1.0 { Put } else { Call },
-            x,
-            prices: Spread { bid, ask },
-            paired_bid: None,
-            paired_ask: None,
-            tick: 0.001,
+    #[test]
+    fn a_higher_ask_can_cross_in_its_own_finer_tick() {
+        let mut quotes = [
+            Quote::call(100.0, 1.95, 2.00),
+            Quote::call(101.0, 2.00, 2.01),
+            Quote::call(102.0, 2.03, 2.08),
+            Quote::call(103.0, 2.03, 2.08),
+        ];
+        for i in [0, 2, 3] {
+            quotes[i].tick = Some(0.05);
+        }
+        // One crossing alone cannot distinguish the fine ask from a bid
+        // within its own tick. The second outer bid corroborates the ask.
+        assert!(screen(European, &quotes[..3], None).rows.is_empty());
+        assert_eq!(screen(European, &quotes, None).rows, [1].into());
+        quotes.reverse();
+        assert_eq!(screen(European, &quotes, None).rows, [2].into());
+    }
+
+    #[test]
+    fn strike_order_survives_rounding_to_the_same_moneyness() {
+        let k = 104.0_f64;
+        let next = f64::from_bits(k.to_bits() + 1);
+        assert_eq!(k / 100.0, next / 100.0);
+        let mut quotes = [Quote::call(k, 2.00, 2.01), Quote::call(next, 2.03, 2.04)];
+        assert_eq!(screen(European, &quotes, None).rows, [1].into());
+        quotes.reverse();
+        assert_eq!(screen(European, &quotes, None).rows, [0].into());
+    }
+
+    #[test]
+    fn raw_crossings_identify_either_side_without_using_adjusted_prices() {
+        // All European equivalents coincide. Only the raw quotes can expose
+        // the crossed market, including at the ends of a one-sided chain.
+        for (target, direction) in [(0, -1.0), (2, -1.0), (2, 1.0), (4, 1.0)] {
+            for shift in [0.019, 0.021] {
+                let mut prices = [2.0; 5];
+                prices[target] += direction * shift;
+                let premiums = prices.map(|p| p - 1.0);
+                let quotes = std::array::from_fn::<_, 5, _>(|i| {
+                    Quote::call(100.0 + i as f64, prices[i], prices[i] + 0.01)
+                });
+                let checks = screen(American, &quotes, Some(&premiums));
+                let expected = (shift > 0.020).then_some(target);
+                assert_eq!(checks.rows, expected.into_iter().collect(), "{prices:?}");
+            }
+        }
+    }
+
+    // The normalized call midpoints form a straight line through the seam.
+    fn line() -> [Quote; 11] {
+        std::array::from_fn(|i| {
+            let offset = i as f64 - 5.0;
+            let bid = 10.0 - 0.5 * offset.abs();
+            let quote = if offset < 0.0 {
+                Quote::put
+            } else {
+                Quote::call
+            };
+            quote(100.0 + offset, bid, bid + 0.01)
+        })
+    }
+
+    fn shift(quote: &mut Quote, amount: f64) {
+        quote.bid = quote.bid.map(|p| p + amount);
+        quote.ask = quote.ask.map(|p| p + amount);
+    }
+
+    #[test]
+    fn convexity_applies_the_tick_to_the_offending_quote_on_either_side_of_the_seam() {
+        // One spread of slack for interpolation, two for extrapolation,
+        // then the target's half-cent tick in both directions.
+        for target in [2, 4, 5, 8] {
+            for (inside, outside) in [(0.014, 0.016), (-0.024, -0.026)] {
+                let mut quotes = line();
+                quotes[target].tick = Some(0.005);
+                shift(&mut quotes[target], inside);
+                assert!(screen(European, &quotes, None).rows.is_empty());
+                shift(&mut quotes[target], outside - inside);
+                assert_eq!(screen(European, &quotes, None).rows, [target].into());
+            }
+        }
+    }
+
+    #[test]
+    fn separated_outliers_cannot_frame_their_shared_neighbour() {
+        for changes in [[0.2, 0.2], [-0.2, 0.2], [0.2, -0.2], [-0.2, -0.2]] {
+            let mut quotes = line();
+            shift(&mut quotes[3], changes[0]);
+            shift(&mut quotes[5], changes[1]);
+            assert_eq!(
+                screen(European, &quotes, None).rows,
+                [3, 5].into(),
+                "{changes:?}"
+            );
         }
     }
 
     #[test]
     fn a_chord_across_the_forward_flags_only_the_quote() {
-        let mut checks = Outliers::default();
-        let max_ticks = checks.convexity(
-            &[
-                spread(5, 0.9, 0.100, 0.110),
-                spread(1, 1.0, 0.080, 0.090),
-                spread(4, 1.1, 0.009, 0.010),
-            ],
-            false,
-        );
+        let quotes = [
+            Quote::put(90.0, 0.5, 1.0),
+            Quote::call(100.0, 8.0, 9.0),
+            Quote::call(110.0, 0.9, 1.0),
+        ];
+        let checks = screen(European, &quotes, None);
         assert_eq!(checks.rows, [1].into());
-        assert_eq!(max_ticks, 0.0);
+        assert_eq!(checks.groups[0].max_violation_ticks, 0.0);
     }
 
     #[test]
     fn a_bad_bid_must_not_invalidate_an_adjacent_ask() {
-        let mut checks = Outliers::default();
-        let max_ticks = checks.convexity(
-            &[
-                spread(0, 1.0, 0.100, 0.101),
-                spread(1, 1.1, 0.090, 0.091),
-                spread(2, 1.2, 0.030, 0.031),
-                spread(3, 1.3, 0.015, 0.016),
-            ],
-            false,
-        );
+        let quotes = [
+            Quote::call(100.0, 10.0, 10.1),
+            Quote::call(110.0, 9.0, 9.1),
+            Quote::call(120.0, 3.0, 3.1),
+            Quote::call(130.0, 1.5, 1.6),
+        ];
+        let checks = screen(European, &quotes, None);
         assert_eq!(checks.rows, [1].into());
-        assert!(max_ticks > 20.0);
+        let at_110 = (9.0 - (10.1 + 3.1) / 2.0) / 0.01;
+        assert!((checks.groups[0].max_violation_ticks - at_110).abs() < 1e-10);
     }
 }

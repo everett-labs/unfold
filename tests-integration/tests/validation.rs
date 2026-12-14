@@ -429,6 +429,137 @@ fn european_contracts_have_zero_exercise_premium() -> Result<()> {
 }
 
 #[test]
+fn low_inverse_call_does_not_displace_clean_neighbours() -> Result<()> {
+    let clean = load_fixture("SYN_CRYPTO_INVERSE_PURE");
+    let mut poisoned = clean.clone();
+    let target = poisoned.expiries[1]
+        .quotes
+        .iter_mut()
+        .find(|q| q.kind == Call && q.strike == 51_000.0)
+        .unwrap();
+    let tick = target.tick.unwrap_or(clean.tick);
+    let low = 0.55 * (target.bid.unwrap() + target.ask.unwrap()) / 2.0;
+    target.bid = Some(low - tick);
+    target.ask = Some(low + tick);
+
+    let fit = unfold(&poisoned)?;
+    assert!(fit.audit.as_ref().is_some_and(|a| a.passed));
+    let expiry = fit.surface.expiry(1).unwrap();
+    for quote in &clean.expiries[1].quotes {
+        let price = expiry.price(quote.kind, quote.strike)?;
+        let tick = quote.tick.unwrap_or(clean.tick);
+        let range = quote.bid.unwrap() - tick..=quote.ask.unwrap() + tick;
+        assert!(
+            range.contains(&price),
+            "{quote:?}: {price} outside {range:?}"
+        );
+    }
+    Ok(())
+}
+
+fn european_futures_chain(forward: f64, tick: f64, quotes: Vec<Quote>) -> OptionChain {
+    let mut expiry = ExpiryQuotes::new(1.0, quotes);
+    expiry.public_forward = Some(forward);
+    let spec = ContractSpec::linear_futures(European, FuturesStyle);
+    OptionChain::new(spec, tick, vec![expiry])
+}
+
+#[test]
+fn wide_spread_does_not_hide_a_low_inner_ask() -> Result<()> {
+    for (kind, step) in [(Call, 1.0), (Put, -1.0)] {
+        let quote = match kind {
+            Call => Quote::call,
+            Put => Quote::put,
+        };
+        let quotes = vec![
+            quote(100.0, 1.90, 1.91),
+            quote(100.0 + step, 1.90, 2.05),
+            quote(100.0 + 2.0 * step, 2.00, 2.01),
+            quote(100.0 + 3.0 * step, 2.00, 2.01),
+            quote(100.0 + 4.0 * step, 2.00, 2.01),
+        ];
+        // A convex put through zero cannot stay flat from 96 to 98.
+        // A sixteenth allows that slope but still catches the 0.09 crossing.
+        let chain = european_futures_chain(100.0 - 2.0 * step, 1.0 / 16.0, quotes);
+        let fit = unfold(&chain)?;
+        assert!(fit.audit.as_ref().is_some_and(|a| a.passed));
+        let expiry = fit.surface.expiry(0).unwrap();
+        assert!(expiry.price(kind, 100.0)? > 1.91, "{kind:?}");
+        for q in &chain.expiries[0].quotes[1..] {
+            let price = expiry.price(kind, q.strike)?;
+            let range = q.bid.unwrap() - chain.tick..=q.ask.unwrap() + chain.tick;
+            assert!(range.contains(&price), "{q:?}: {price} outside {range:?}");
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn uneven_strikes_do_not_amplify_a_sub_tick_bid_into_an_outlier() -> Result<()> {
+    // The middle bid is 0.8 ticks above the chord, but extrapolating to 105
+    // makes the same discrepancy look like a two-tick shortfall.
+    let quotes = [
+        Quote::call(100.0, 10.00, 10.01),
+        Quote::call(102.0, 9.03, 9.04),
+        Quote::call(105.0, 7.53, 7.54),
+        Quote::call(106.0, 7.10, 7.11),
+    ];
+    let fit = unfold(&european_futures_chain(100.0, 0.01, quotes[..3].to_vec()))?;
+    assert!(fit.audit.as_ref().is_some_and(|a| a.passed));
+    assert_eq!(fit.diagnostics.quote_fit.n_evaluated_quotes, 3);
+    assert_eq!(fit.diagnostics.quote_fit.within_one_tick_pct, 100.0);
+
+    let chain = european_futures_chain(100.0, 0.01, quotes.into());
+    let fit = unfold(&chain)?;
+    assert!(fit.audit.as_ref().is_some_and(|a| a.passed));
+    assert_eq!(fit.diagnostics.quote_fit.n_evaluated_quotes, 4);
+    assert!(fit.diagnostics.quote_fit.max_outside_ticks <= 2.0);
+
+    // Isolate screening from the cost of fitting the sharp bend at 105.
+    let mut cfg = FitConfig::default();
+    cfg.spline.density_smooth = 0.0;
+    cfg.spline.density_curv = 0.0;
+    let fit = unfold_with(&chain, &cfg)?;
+    assert!(fit.audit.as_ref().is_some_and(|a| a.passed));
+    assert_eq!(fit.diagnostics.quote_fit.n_evaluated_quotes, 4);
+    assert_eq!(fit.diagnostics.quote_fit.within_one_tick_pct, 100.0);
+    Ok(())
+}
+
+#[test]
+fn a_lone_low_quote_does_not_displace_the_opposite_side() -> Result<()> {
+    for (lone, step) in [
+        (Quote::put(99.0, 9.30, 9.31), 1.0),
+        (Quote::call(101.0, 9.30, 9.31), -1.0),
+    ] {
+        let quote = match lone.kind {
+            Put => Quote::call,
+            Call => Quote::put,
+        };
+        let quotes = vec![
+            lone,
+            quote(100.0, 10.00, 10.01),
+            quote(100.0 + step, 9.50, 9.51),
+            quote(100.0 + 2.0 * step, 9.00, 9.01),
+            quote(100.0 + 3.0 * step, 8.50, 8.51),
+        ];
+        let chain = european_futures_chain(100.0, 0.01, quotes);
+        let fit = unfold(&chain)?;
+        assert!(fit.audit.as_ref().is_some_and(|a| a.passed));
+        let expiry = fit.surface.expiry(0).unwrap();
+        // Fitting the lone quote 20 ticks below the line forces a compromise
+        // at the forward. Limit how far it can pull the rest of the curve.
+        for q in &chain.expiries[0].quotes[1..] {
+            let price = expiry.price(q.kind, q.strike)?;
+            let tolerance = if q.strike == 100.0 { 12.0 } else { 6.0 } * chain.tick;
+            let range = q.bid.unwrap() - tolerance..=q.ask.unwrap() + tolerance;
+            assert!(range.contains(&price), "{q:?}: {price} outside {range:?}");
+        }
+    }
+    Ok(())
+}
+
+#[test]
 fn american_dividend_put_remains_in_the_fit() -> Result<()> {
     let chain = load_fixture("syn_american_discrete_div");
     // OTM-only selection isolates the outlier filter from the separate
