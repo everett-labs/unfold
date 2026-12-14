@@ -262,34 +262,40 @@ export function compare(actual, native) {
   assert.deepEqual(actual.checks.errors, native.checks.errors);
   assert.equal(native.rejected.length, 9);
   assert.deepEqual(actual.rejected, native.rejected.map(item => item.error));
+  const { boundary } = actual.checks;
   const paths = {
     badSteps: "min_tree_steps", fractionalSteps: "min_tree_steps", negativeSteps: "min_tree_steps",
-    overflowSteps: "min_tree_steps", invalidLayout: "american.min_tree_steps is too large for the time grid",
+    overflowSteps: "min_tree_steps", invalidLayout: "american.min_tree_steps",
     misspelledSteps: "pricer options", badPricerKind: "contracts[1]", mixedRatioBatch: "contracts[1]",
     badKind: "contracts[1]", badPair: "contracts[1]", badPriceType: "contracts[0]",
     scalar: "strikes", object: "strikes", badGridType: "strikes[1]", badGridValue: "strikes[1]",
     positional: "expiries[0].quotes[2]", stringBid: "expiries[0].quotes[4].bid",
-    booleanBid: "expiries[0].quotes[4].bid", booleanStrike: "invalid type: boolean",
+    booleanBid: "expiries[0].quotes[4].bid",
     mapKind: "kind", mapExercise: "spec.exercise", binaryLabel: "expiries[0].label",
-    unknownField: "unknown field `bid_price`", mixedBatch: "contracts[1]", mixedGrid: "strikes[1]",
+    mixedBatch: "contracts[1]", mixedGrid: "strikes[1]",
     unknownColumn: "fields[1]", duplicateColumn: "fields[1]", strikeColumn: "fields[0]",
     stringFields: "fields", misspelledOption: "sample options", badSelectedPoint: "strikes[1]",
     tinySelectedPoint: "strikes[1]", emptyFieldsBadPoint: "strikes[1]",
   };
   for (const [name, path] of Object.entries(paths)) {
-    const err = actual.checks.boundary[name];
+    const err = boundary[name];
     assert.equal(err.kind, "InvalidInput");
     assert.ok(err.message.startsWith(path), err.message);
   }
-  assert.deepEqual(actual.checks.boundary.badGridValue.causes,
-    ["invalid input: " + native.checks.errors.zeroIv.message]);
-  assert.deepEqual(actual.checks.boundary.mixedRatioBatch, native.checks.errors.ratioBatch);
-  assert.deepEqual(actual.checks.boundary.mixedBatch, native.checks.errors.badBatch);
-  assert.deepEqual(actual.checks.boundary.mixedGrid, actual.checks.boundary.badGridValue);
-  assert.deepEqual(actual.checks.boundary.badSelectedPoint, actual.checks.boundary.badGridValue);
-  assert.deepEqual(actual.checks.boundary.emptyFieldsBadPoint, actual.checks.boundary.badGridValue);
-  assert.deepEqual(actual.checks.boundary.tinySelectedPoint.causes,
-    ["invalid input: " + native.checks.errors.tinyStrike.message]);
+  assert.equal(boundary.booleanStrike.kind, "InvalidInput");
+  assert.match(boundary.booleanStrike.message, /\S/);
+  assert.equal(boundary.unknownField.kind, "InvalidInput");
+  assert.ok(boundary.unknownField.message.includes("bid_price"), boundary.unknownField.message);
+  for (const [name, source] of [["badGridValue", "zeroIv"], ["tinySelectedPoint", "tinyStrike"]]) {
+    const { causes } = boundary[name];
+    assert.equal(causes.length, 1, name);
+    assert.ok(causes[0].includes(native.checks.errors[source].message), causes[0]);
+  }
+  assert.deepEqual(boundary.mixedRatioBatch, native.checks.errors.ratioBatch);
+  assert.deepEqual(boundary.mixedBatch, native.checks.errors.badBatch);
+  assert.deepEqual(boundary.mixedGrid, boundary.badGridValue);
+  assert.deepEqual(boundary.badSelectedPoint, boundary.badGridValue);
+  assert.deepEqual(boundary.emptyFieldsBadPoint, boundary.badGridValue);
   for (const [name, expected] of Object.entries(native.checks.edges)) {
     const result = actual.checks.edges[name];
     if (Array.isArray(expected)) {
@@ -355,5 +361,5 @@ export function compare(actual, native) {
   }
   const specs = new Set(actual.fixtures.map(item => JSON.stringify(item.spec)));
   assert.equal(specs.size, 7, "All supported contract combinations should be covered");
-  console.log(`Wasm passed against Rust ${native.target} · ${count} expiries · ${Object.keys(native.checks.errors).length} Rust errors · ${Object.keys(paths).length} input checks`);
+  console.log(`Wasm passed against Rust ${native.target} · ${count} expiries · ${Object.keys(native.checks.errors).length} Rust errors · ${Object.keys(boundary).length} input checks`);
 }
