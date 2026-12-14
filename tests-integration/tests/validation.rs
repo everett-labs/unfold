@@ -1051,18 +1051,22 @@ fn butterfly_audit_passes_after_calendar_refinement() -> Result<()> {
     // Audit both fits at the threshold used to add between-knot calendar cuts.
     let tol = 1e-7;
     cfg.spline.max_cal_refinements = 0;
-    let unrefined = unfold_with(&chain, &cfg)?;
-    let calendar = audit_surface(&unrefined.surface, Some(&chain), tol, 0.0)?
-        .calendar
-        .expect("calendar");
+    let fit = unfold_with(&chain, &cfg)?;
+    let unrefined = audit_surface(&fit.surface, Some(&chain), tol, 0.0)?;
+    assert!(!unrefined.passed);
+    assert!(unrefined.shape.passed);
+    let calendar = unrefined.calendar.expect("unrefined calendar");
     assert_eq!(calendar.passed, Some(false));
-    assert!(calendar.max_violation.expect("maximum violation") > 0.0);
+    assert!(calendar.max_violation.expect("maximum violation") > tol);
 
     cfg.spline.max_cal_refinements = 2;
-    let refined = unfold_with(&chain, &cfg)?;
-    let report = audit_surface(&refined.surface, Some(&chain), tol, 0.0)?;
-    assert!(report.shape.passed);
-    assert_eq!(report.calendar.expect("calendar").passed, Some(true));
+    let fit = unfold_with(&chain, &cfg)?;
+    let refined = audit_surface(&fit.surface, Some(&chain), tol, 0.0)?;
+    assert!(refined.passed);
+    assert!(refined.shape.passed);
+    let calendar = refined.calendar.expect("refined calendar");
+    assert_eq!(calendar.passed, Some(true));
+    assert!(calendar.max_violation.expect("maximum violation") <= tol);
     Ok(())
 }
 

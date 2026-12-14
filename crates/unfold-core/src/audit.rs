@@ -509,8 +509,7 @@ mod tests {
     fn butterfly_audit_checks_raw_density_without_changing_the_distribution() -> crate::Result<()> {
         let violation = 1e-5;
         // The second expiry has zero clipped density and half its mass in each tail.
-        let surface =
-            Surface::two_knot_with_raw_min_for_test([0.625, 0.125], 0.0, 2.0, 4.0, -violation);
+        let surface = Surface::two_knot_for_test([0.625, 0.125], -violation, 2.0, 4.0);
         let report = audit_surface(&surface, None, 1e-6, 0.0)?;
         assert_eq!(report.shape.max_butterfly_violation, violation);
         assert!(!report.shape.passed && !report.passed);
@@ -551,6 +550,7 @@ mod tests {
             let report = audit_surface(&surface, None, 1e-6, 0.0)?;
             let dist = report.distribution;
             assert_eq!(dist.min_density, 0.75);
+            assert_eq!(report.shape.max_butterfly_violation, 0.0);
             assert!(!report.shape.passed && !dist.passed && !report.passed);
             assert_eq!(dist.max_mass_error, (mass - 1.0_f64).abs());
             assert_eq!(dist.max_mean_error, (mean - 1.0_f64).abs());

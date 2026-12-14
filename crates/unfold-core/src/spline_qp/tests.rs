@@ -47,25 +47,30 @@ impl Surface {
         alpha: f64,
         lambda: f64,
     ) -> Self {
-        Self::two_knot_with_raw_min_for_test(calls, density, alpha, lambda, density.min(1.0))
-    }
-
-    pub(crate) fn two_knot_with_raw_min_for_test(
-        calls: [f64; 2],
-        density: f64,
-        alpha: f64,
-        lambda: f64,
-        raw_min_density: f64,
-    ) -> Self {
         let fit = unfold(&load_fixture("ext_bimodal_event"))
             .expect("fit")
             .surface;
+        let grid = SplineGrid {
+            x: &[0.5, 1.5],
+            h: &[1.0],
+            n_expiries: 2,
+            calendar_pairs: &[(0, 1)],
+        };
+        let solution = [0.5, 0.0, 1.0, 1.0, calls[0], calls[1], density, density];
+        let mut c_nodes = vec![0.0; 4];
+        let mut f_nodes = vec![0.0; 4];
+        let raw_min_density = grid.unpack_nodes(&solution, &mut c_nodes, &mut f_nodes);
+        // A malformed surface bypasses the solver's finite-value check. Clipping
+        // with f64::max would otherwise erase the NaN used by the audit test.
+        if density.is_nan() {
+            f_nodes[2..].fill(density);
+        }
         Self::new(
             SplineSolution {
-                x_grid: vec![0.5, 1.5],
-                h: vec![1.0],
-                c_nodes: vec![0.5, 0.0, calls[0], calls[1]],
-                f_nodes: vec![1.0, 1.0, density, density],
+                x_grid: grid.x.to_vec(),
+                h: grid.h.to_vec(),
+                c_nodes,
+                f_nodes,
                 raw_min_density,
                 tails: TailParameters { alpha, lambda },
             },
