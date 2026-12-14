@@ -35,6 +35,7 @@ use crate::black::black_price;
 use crate::carry::CashDividend;
 use crate::carry::TreeSchedule;
 use crate::market::CalibrationQuotes;
+use crate::prices::ExercisePremiums;
 use crate::unfold;
 use crate::unfold_with;
 
@@ -72,7 +73,7 @@ fn check_screen(input: &OptionChain, kind: OptionKind, strike: f64) -> crate::Re
                 premiums.push(tree.price(row.kind, row.strike, iv).premium());
             }
         }
-        let quotes = CalibrationQuotes::new(&chain, carry, Some(&premiums));
+        let quotes = CalibrationQuotes::new(&chain, carry, ExercisePremiums::Stripped(&premiums));
         assert!(kind.is_otm(strike / carry.f[j]));
         assert!(
             !quotes.outliers.rows.contains(&target),
@@ -374,7 +375,7 @@ fn equal_variance_steps_need_not_take_equal_calendar_time() {
     let put = |tree: ExerciseTree| tree.price(OptionKind::Put, 100.0, 0.2);
     let uniform = put(dividend_tree(&[], 0.05, None));
     let early = put(dividend_tree(&[], 0.05, Some((&times, &variances))));
-    assert!(early.premium() > uniform.premium() + 0.01);
+    assert!(early.premium().value() > uniform.premium().value() + 0.01);
 
     // Move the half-variance date to midyear, carrying the discount curve
     // with it. Even the shorter final interval must spend one step's variance.
@@ -517,7 +518,7 @@ fn late_dividend_prices_respect_parity_and_converge() {
                 let european = black_price(kind, forward, strike, 1.0, 0.3, discount(1.0));
                 assert!(p.american + 1e-10 >= european);
                 assert!(p.american >= kind.intrinsic(TREE_SPOT, strike));
-                (p.american, p.american - p.premium())
+                (p.american, p.american - p.premium().value())
             };
             let (call, european_call) = price(OptionKind::Call);
             let (put, european_put) = price(OptionKind::Put);
@@ -564,5 +565,5 @@ fn ordinary_off_grid_exercise_uses_partial_step_carry() {
     assert_abs_diff_eq!(put, 150.0 * discount - 100.0, epsilon = 1e-8);
 
     let plain = dividend_tree(&[], 0.1, None);
-    assert!(plain.price(OptionKind::Call, 100.0, 0.2).premium() < 1e-10);
+    assert!(plain.price(OptionKind::Call, 100.0, 0.2).premium().value() < 1e-10);
 }

@@ -21,14 +21,15 @@ use std::collections::HashSet;
 use crate::carry::CarryCurve;
 use crate::chain::OptionKind;
 use crate::chain::PreparedChain;
-use crate::chain::Spread;
+use crate::prices::EuropeanPrice;
+use crate::prices::ExercisePremiums;
 
 /// Carry and premiums change between American passes. Row indices always refer
 /// to the unfiltered chain, including single-sided quotes.
 pub(crate) struct CalibrationQuotes<'a> {
     pub chain: &'a PreparedChain<'a>,
     pub carry: &'a CarryCurve,
-    pub premiums: Option<&'a [f64]>,
+    pub premiums: ExercisePremiums<'a>,
     pub outliers: Outliers,
 }
 
@@ -36,7 +37,7 @@ impl<'a> CalibrationQuotes<'a> {
     pub fn new(
         chain: &'a PreparedChain<'a>,
         carry: &'a CarryCurve,
-        premiums: Option<&'a [f64]>,
+        premiums: ExercisePremiums<'a>,
     ) -> Self {
         Self {
             chain,
@@ -44,10 +45,6 @@ impl<'a> CalibrationQuotes<'a> {
             premiums,
             outliers: Outliers::detect(chain, carry, premiums),
         }
-    }
-
-    pub fn premium(&self, row: usize) -> f64 {
-        self.premiums.map_or(0.0, |values| values[row])
     }
 }
 
@@ -68,6 +65,13 @@ pub(crate) struct ExpiryConflicts {
     pub retained_quotes: usize,
 }
 
+/// Screening bounds may combine several quotes or have an unbounded side.
+#[derive(Clone, Copy)]
+pub(crate) struct NormalizedBounds {
+    pub bid: f64,
+    pub ask: f64,
+}
+
 /// On each side, check monotonicity in contract units. Across the forward,
 /// compare puts and calls as normalized calls so one chord can span both sides.
 #[derive(Clone, Copy)]
@@ -75,7 +79,7 @@ struct CallSpread {
     row: usize,
     kind: OptionKind,
     x: f64,
-    prices: Spread,
+    prices: NormalizedBounds,
     paired_bid: Option<f64>,
     paired_ask: Option<f64>,
     tick: f64,
@@ -87,29 +91,31 @@ impl CallSpread {
         i: usize,
         x: f64,
         scale: f64,
-        premiums: Option<&[f64]>,
+        premiums: ExercisePremiums<'_>,
         paired: Option<usize>,
     ) -> Self {
         let row = &chain.rows[i];
         let spread = chain.european_spread(i, premiums);
-        let (paired_bid, paired_ask) = if let (Some(other), Some(premiums)) = (paired, premiums) {
-            let quote = &chain.rows[other];
-            let normalize = |price: f64| {
-                quote
-                    .kind
-                    .normalized_call((price - premiums[other]).max(0.0), scale, x)
-            };
-            (quote.bid.map(normalize), quote.ask.map(normalize))
+        let (paired_bid, paired_ask) = if let (Some(other), ExercisePremiums::Stripped(_)) =
+            (paired, premiums)
+        {
+            let kind = chain.rows[other].kind;
+            let normalize = |price: EuropeanPrice| price.to_normalized_call(kind, scale, x).value();
+            (
+                chain.european_bid(other, premiums).map(normalize),
+                chain.european_ask(other, premiums).map(normalize),
+            )
         } else {
             (None, None)
         };
+        let call = spread.to_normalized_call(row.kind, scale, x);
         Self {
             row: i,
             kind: row.kind,
             x,
-            prices: Spread {
-                bid: row.kind.normalized_call(spread.bid, scale, x),
-                ask: row.kind.normalized_call(spread.ask, scale, x),
+            prices: NormalizedBounds {
+                bid: call.bid.value(),
+                ask: call.ask.value(),
             },
             paired_bid,
             paired_ask,
@@ -120,7 +126,7 @@ impl CallSpread {
     // A shifted forward can move the parity conversion away from the observed
     // quote of the kind being tested. Widen each bound independently so a
     // missing bid cannot discard a supporting ask, or vice versa.
-    fn bounds_for(self, kind: OptionKind) -> Spread {
+    fn bounds_for(self, kind: OptionKind) -> NormalizedBounds {
         let mut prices = self.prices;
         if kind != self.kind {
             if let Some(bid) = self.paired_bid {
@@ -135,7 +141,11 @@ impl CallSpread {
 }
 
 impl Outliers {
-    fn detect(chain: &PreparedChain<'_>, carry: &CarryCurve, premiums: Option<&[f64]>) -> Self {
+    fn detect(
+        chain: &PreparedChain<'_>,
+        carry: &CarryCurve,
+        premiums: ExercisePremiums<'_>,
+    ) -> Self {
         let mut checks = Self::default();
         for (j, rows) in chain.expiry_rows().enumerate() {
             let (excluded, stats) = Self::check_expiry(chain, carry, premiums, j, rows);
@@ -148,7 +158,7 @@ impl Outliers {
     fn check_expiry(
         chain: &PreparedChain<'_>,
         carry: &CarryCurve,
-        premiums: Option<&[f64]>,
+        premiums: ExercisePremiums<'_>,
         j: usize,
         rows: std::ops::Range<usize>,
     ) -> (Vec<usize>, ExpiryConflicts) {
@@ -157,7 +167,7 @@ impl Outliers {
         // Rows retain input order. Unlike carry pairs, mixed bounds can use
         // either side of an opposite-kind quote at the same strike.
         let mut by_contract = HashMap::new();
-        if chain.spec.is_american() && premiums.is_some() {
+        if chain.spec.is_american() && premiums.is_stripped() {
             by_contract.reserve(rows.len());
             for i in rows.clone() {
                 let row = &chain.rows[i];
@@ -166,7 +176,7 @@ impl Outliers {
         }
         for i in rows {
             let row = &chain.rows[i];
-            if row.spread().is_none() {
+            if row.raw_spread().is_none() {
                 continue;
             }
             let x = row.strike / carry.f[j];
@@ -189,7 +199,7 @@ impl Outliers {
             chain,
             quotes: spreads,
             // Parity cannot connect raw American quotes on the initial pass.
-            skip_mixed: chain.spec.is_american() && premiums.is_none(),
+            skip_mixed: chain.spec.is_american() && !premiums.is_stripped(),
         }
         .exclusions()
     }
@@ -459,8 +469,8 @@ impl Screen<'_> {
             .flat_map(move |outer| (seam..outer).map(move |inner| (inner, outer)));
         puts.chain(calls).map(|(inner, outer)| {
             let row = |i: usize| self.quotes[i].row;
-            let bid = self.chain.spread(row(outer)).bid;
-            let ask = self.chain.spread(row(inner)).ask;
+            let bid = self.chain.raw_spread(row(outer)).bid.value();
+            let ask = self.chain.raw_spread(row(inner)).ask.value();
             let roundoff = f64::EPSILON * (bid.abs() + ask.abs());
             let ticks = |i| shortfall_ticks(bid - ask, self.chain.rows[row(i)].tick, roundoff);
             Check {
@@ -566,8 +576,18 @@ mod tests {
     use crate::PremiumStyle::FuturesStyle;
     use crate::Quote;
     use crate::carry::estimate_carry;
+    use crate::prices::ExercisePremium;
+    use crate::prices::ExercisePremiums;
+    use crate::prices::ExercisePremiums::Stripped;
+    use crate::prices::ExercisePremiums::Unstripped;
 
-    fn screen(exercise: ExerciseStyle, quotes: &[Quote], premiums: Option<&[f64]>) -> Outliers {
+    const ZERO: ExercisePremium = ExercisePremium::ZERO;
+
+    fn screen(
+        exercise: ExerciseStyle,
+        quotes: &[Quote],
+        premiums: ExercisePremiums<'_>,
+    ) -> Outliers {
         let mut expiry = ExpiryQuotes::new(1.0, quotes.to_vec());
         expiry.public_forward = Some(100.0);
         let spec = ContractSpec::linear_futures(exercise, FuturesStyle);
@@ -588,12 +608,13 @@ mod tests {
             Quote::call(100.0, 3.19, 3.21),
             Quote::call(101.0, 2.59, 2.61),
         ];
-        let zero = Some([0.0; 3].as_slice());
-        let adjusted = Some([0.0, 0.20, 0.20].as_slice());
-        assert_eq!(screen(European, &quotes, None).rows, [1].into());
+        let zero = Stripped(&[ZERO; 3]);
+        let values = [0.0, 0.20, 0.20].map(ExercisePremium::new);
+        let adjusted = Stripped(&values);
+        assert_eq!(screen(European, &quotes, Unstripped).rows, [1].into());
         assert_eq!(screen(European, &quotes, zero).rows, [1].into());
         assert_eq!(screen(American, &quotes, zero).rows, [1].into());
-        assert!(screen(American, &quotes, None).rows.is_empty());
+        assert!(screen(American, &quotes, Unstripped).rows.is_empty());
         assert!(screen(American, &quotes, adjusted).rows.is_empty());
 
         quotes[1] = Quote::call(100.0, 3.29, 3.31);
@@ -609,14 +630,18 @@ mod tests {
             Quote::call(100.0, 2.99, 3.012),
             Quote::call(101.0, 2.59, 2.60),
         ];
-        assert!(screen(European, &quotes, None).rows.is_empty());
+        assert!(screen(European, &quotes, Unstripped).rows.is_empty());
         quotes[3].tick = Some(0.005);
         // Without P97 all three suspects resolve the same single conflict.
-        assert!(screen(European, &quotes[1..], None).rows.is_empty());
-        assert!(screen(American, &quotes, None).rows.is_empty());
-        assert_eq!(screen(European, &quotes, None).rows, [3].into());
-        assert_eq!(screen(American, &quotes, Some(&[0.0; 5])).rows, [3].into());
-        let adjusted = screen(American, &quotes, Some(&[0.0, 0.0, 0.01, 0.0, 0.0]));
+        assert!(screen(European, &quotes[1..], Unstripped).rows.is_empty());
+        assert!(screen(American, &quotes, Unstripped).rows.is_empty());
+        assert_eq!(screen(European, &quotes, Unstripped).rows, [3].into());
+        assert_eq!(
+            screen(American, &quotes, Stripped(&[ZERO; 5])).rows,
+            [3].into()
+        );
+        let premiums = [0.0, 0.0, 0.01, 0.0, 0.0].map(ExercisePremium::new);
+        let adjusted = screen(American, &quotes, Stripped(&premiums));
         assert!(adjusted.rows.is_empty());
     }
 
@@ -629,23 +654,31 @@ mod tests {
             Quote::call(101.0, 2.66, 2.68),
             Quote::call(102.0, 2.22, 2.23),
         ];
-        assert!(screen(European, &quotes, None).rows.is_empty());
+        assert!(screen(European, &quotes, Unstripped).rows.is_empty());
         quotes[1].tick = Some(0.005);
         assert!(
-            screen(American, &quotes[..4], Some(&[0.0; 4]))
+            screen(American, &quotes[..4], Stripped(&[ZERO; 4]))
                 .rows
                 .is_empty()
         );
-        assert!(screen(American, &quotes, None).rows.is_empty());
-        assert_eq!(screen(American, &quotes, Some(&[0.0; 5])).rows, [1].into());
-        let adjusted = screen(American, &quotes, Some(&[0.0, 0.0, 0.01, 0.0, 0.0]));
+        assert!(screen(American, &quotes, Unstripped).rows.is_empty());
+        assert_eq!(
+            screen(American, &quotes, Stripped(&[ZERO; 5])).rows,
+            [1].into()
+        );
+        let premiums = [0.0, 0.0, 0.01, 0.0, 0.0].map(ExercisePremium::new);
+        let adjusted = screen(American, &quotes, Stripped(&premiums));
         assert!(adjusted.rows.is_empty());
 
         // A bid-only P100 can also relax the lower bound on P99, but only
         // after subtracting P100's own premium.
         quotes.push(Quote::bid_only(Put, 100.0, 3.10));
-        assert_eq!(screen(American, &quotes, Some(&[0.0; 6])).rows, [1].into());
-        let adjusted = screen(American, &quotes, Some(&[0.0, 0.0, 0.0, 0.0, 0.0, 0.10]));
+        assert_eq!(
+            screen(American, &quotes, Stripped(&[ZERO; 6])).rows,
+            [1].into()
+        );
+        let premiums = [0.0, 0.0, 0.0, 0.0, 0.0, 0.10].map(ExercisePremium::new);
+        let adjusted = screen(American, &quotes, Stripped(&premiums));
         assert!(adjusted.rows.is_empty());
     }
 
@@ -661,8 +694,8 @@ mod tests {
         quotes[3].tick = Some(0.005);
         // Without P96 the only same-kind chord is ambiguous. With P96
         // removing either P97 or P98 still leaves a violated put chord.
-        assert!(screen(American, &quotes[1..], None).rows.is_empty());
-        assert_eq!(screen(American, &quotes, None).rows, [3].into());
+        assert!(screen(American, &quotes[1..], Unstripped).rows.is_empty());
+        assert_eq!(screen(American, &quotes, Unstripped).rows, [3].into());
     }
 
     #[test]
@@ -673,7 +706,8 @@ mod tests {
             Quote::bid_only(Call, 100.5, 2.95),
             Quote::call(100.0, 2.99, 3.01),
         ];
-        let checks = screen(American, &quotes, Some(&[0.0, 0.40, 0.0, 0.0]));
+        let premiums = [0.0, 0.40, 0.0, 0.0].map(ExercisePremium::new);
+        let checks = screen(American, &quotes, Stripped(&premiums));
         assert_eq!(checks.rows, [1].into());
         // Neither one-sided row contributes support after the exclusion.
         let stats = &checks.expiries[0];
@@ -691,8 +725,9 @@ mod tests {
             Quote::call(101.0, 3.19, 3.21),
             Quote::call(100.0, 3.59, 3.61),
         ];
-        assert_eq!(screen(American, &quotes, None).rows, [2].into());
-        let adjusted = screen(American, &quotes, Some(&[0.0, 0.0, 0.10, 0.0]));
+        assert_eq!(screen(American, &quotes, Unstripped).rows, [2].into());
+        let premiums = [0.0, 0.0, 0.10, 0.0].map(ExercisePremium::new);
+        let adjusted = screen(American, &quotes, Stripped(&premiums));
         assert!(adjusted.rows.is_empty());
     }
 
@@ -708,11 +743,17 @@ mod tests {
             Quote::bid_only(Put, 103.0, 6.24),
         ];
         // Removing C102 merely moves the violated chord to C103.
-        assert_eq!(screen(American, &quotes, Some(&[0.0; 7])).rows, [0].into());
+        assert_eq!(
+            screen(American, &quotes, Stripped(&[ZERO; 7])).rows,
+            [0].into()
+        );
         // Even two opposite asks corroborating the endpoints cannot change that.
         quotes[4] = Quote::put(101.0, 4.65, 4.71);
         quotes[6] = Quote::put(103.0, 6.24, 6.26);
-        assert_eq!(screen(American, &quotes, Some(&[0.0; 7])).rows, [0].into());
+        assert_eq!(
+            screen(American, &quotes, Stripped(&[ZERO; 7])).rows,
+            [0].into()
+        );
     }
 
     #[test]
@@ -728,7 +769,7 @@ mod tests {
         ];
         // Removing either C102 or C103 restores convexity. Bid-only puts
         // cannot confirm the competing asks, but tight put spreads can.
-        let adjusted = Some([0.0; 7].as_slice());
+        let adjusted = Stripped(&[ZERO; 7]);
         assert_eq!(screen(American, &quotes, adjusted).rows, [2].into());
         quotes[4] = Quote::put(101.0, 3.52, 3.54);
         quotes[6] = Quote::put(103.0, 5.09, 5.11);
@@ -761,7 +802,7 @@ mod tests {
         ];
         quotes[0].tick = Some(0.05);
         quotes[2].tick = Some(0.05);
-        let adjusted = Some([0.0; 7].as_slice());
+        let adjusted = Stripped(&[ZERO; 7]);
         // The ask chord is 2.65. Both endpoints stay within their coarser ticks.
         assert!(screen(American, &quotes, adjusted).rows.is_empty());
         quotes[1].bid = Some(2.67);
@@ -796,7 +837,7 @@ mod tests {
                 Quote::ask_only(Put, r, ask),
             ];
             quotes[2].tick = Some(tick);
-            let adjusted = Some([0.0; 7].as_slice());
+            let adjusted = Stripped(&[ZERO; 7]);
             assert!(screen(American, &quotes, adjusted).rows.is_empty());
             quotes[6] = Quote::ask_only(Put, r, ask - 0.01);
             assert_eq!(screen(American, &quotes, adjusted).rows, [1].into());
@@ -811,7 +852,8 @@ mod tests {
             Quote::call(100.0, 3.19, 3.21),
             Quote::call(101.0, 2.59, 2.61),
         ];
-        let premiums = Some([0.20, 0.0, 0.0, 0.0].as_slice());
+        let values = [0.20, 0.0, 0.0, 0.0].map(ExercisePremium::new);
+        let premiums = Stripped(&values);
         assert_eq!(screen(American, &quotes, premiums).rows, [2].into());
         quotes[1] = Quote::ask_only(Call, 99.0, 3.81);
         assert!(screen(American, &quotes, premiums).rows.is_empty());
@@ -834,10 +876,10 @@ mod tests {
         }
         // One crossing alone cannot distinguish the fine ask from a bid
         // within its own tick. The second outer bid corroborates the ask.
-        assert!(screen(European, &quotes[..3], None).rows.is_empty());
-        assert_eq!(screen(European, &quotes, None).rows, [1].into());
+        assert!(screen(European, &quotes[..3], Unstripped).rows.is_empty());
+        assert_eq!(screen(European, &quotes, Unstripped).rows, [1].into());
         quotes.reverse();
-        assert_eq!(screen(European, &quotes, None).rows, [2].into());
+        assert_eq!(screen(European, &quotes, Unstripped).rows, [2].into());
     }
 
     #[test]
@@ -846,9 +888,9 @@ mod tests {
         let next = f64::from_bits(k.to_bits() + 1);
         assert_eq!(k / 100.0, next / 100.0);
         let mut quotes = [Quote::call(k, 2.00, 2.01), Quote::call(next, 2.03, 2.04)];
-        assert_eq!(screen(European, &quotes, None).rows, [1].into());
+        assert_eq!(screen(European, &quotes, Unstripped).rows, [1].into());
         quotes.reverse();
-        assert_eq!(screen(European, &quotes, None).rows, [0].into());
+        assert_eq!(screen(European, &quotes, Unstripped).rows, [0].into());
     }
 
     #[test]
@@ -859,11 +901,11 @@ mod tests {
             for shift in [0.019, 0.021] {
                 let mut prices = [2.0; 5];
                 prices[target] += direction * shift;
-                let premiums = prices.map(|p| p - 1.0);
+                let premiums = prices.map(|p| ExercisePremium::new(p - 1.0));
                 let quotes = std::array::from_fn::<_, 5, _>(|i| {
                     Quote::call(100.0 + i as f64, prices[i], prices[i] + 0.01)
                 });
-                let checks = screen(American, &quotes, Some(&premiums));
+                let checks = screen(American, &quotes, Stripped(&premiums));
                 let expected = (shift > 0.020).then_some(target);
                 assert_eq!(checks.rows, expected.into_iter().collect(), "{prices:?}");
             }
@@ -898,9 +940,9 @@ mod tests {
                 let mut quotes = line();
                 quotes[target].tick = Some(0.005);
                 shift(&mut quotes[target], inside);
-                assert!(screen(European, &quotes, None).rows.is_empty());
+                assert!(screen(European, &quotes, Unstripped).rows.is_empty());
                 shift(&mut quotes[target], outside - inside);
-                assert_eq!(screen(European, &quotes, None).rows, [target].into());
+                assert_eq!(screen(European, &quotes, Unstripped).rows, [target].into());
             }
         }
     }
@@ -912,7 +954,7 @@ mod tests {
             shift(&mut quotes[3], changes[0]);
             shift(&mut quotes[5], changes[1]);
             assert_eq!(
-                screen(European, &quotes, None).rows,
+                screen(European, &quotes, Unstripped).rows,
                 [3, 5].into(),
                 "{changes:?}"
             );
@@ -926,7 +968,7 @@ mod tests {
             Quote::call(100.0, 8.0, 9.0),
             Quote::call(110.0, 0.9, 1.0),
         ];
-        let checks = screen(European, &quotes, None);
+        let checks = screen(European, &quotes, Unstripped);
         assert_eq!(checks.rows, [1].into());
         let stats = &checks.expiries[0];
         assert_eq!(stats.excluded_excess_ticks, [0.0]);
@@ -941,7 +983,7 @@ mod tests {
             Quote::call(120.0, 3.0, 3.1),
             Quote::call(130.0, 1.5, 1.6),
         ];
-        let checks = screen(European, &quotes, None);
+        let checks = screen(European, &quotes, Unstripped);
         assert_eq!(checks.rows, [1].into());
         let stats = &checks.expiries[0];
         let excess_at_110 = (9.0 - (10.1 + 3.1) / 2.0) / 0.01 - 1.0;

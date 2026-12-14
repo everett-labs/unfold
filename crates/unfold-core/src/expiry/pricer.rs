@@ -278,7 +278,7 @@ impl<'a> Pricer<'a> {
         let premium = tree.price(kind, strike, sigma).premium();
         let intrinsic = kind.intrinsic(tree.underlying, strike);
         // Scale only the tree outputs. A zero premium must leave the spline value unchanged.
-        let price = european + premium / scale;
+        let price = european + premium.value() / scale;
         // f64::max would otherwise replace a NaN price with the exercise value.
         non_negative("American price", price)?;
         let floor = intrinsic / scale;

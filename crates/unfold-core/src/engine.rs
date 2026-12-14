@@ -203,10 +203,14 @@ fn evaluate_validated(
 ) -> Result<QuoteFitMetrics> {
     let selection = surface.resolved_quote_selection();
     let mut errors = SpreadErrors::default();
+    let calendar = &surface.carry().calendar;
     for (i, expiry) in chain.expiries.iter().enumerate() {
-        let Some(fitted) = surface.expiries().find(|e| {
+        let Some((_, fitted)) = surface.expiries().enumerate().find(|(j, e)| {
             expiry.matches_maturity(e.maturity())
-                && expiry.matches_contract(surface.spec(), e.delivery(), e.label())
+                && calendar
+                    .group_of(*j)
+                    .key()
+                    .matches_contract(surface.spec(), expiry)
         }) else {
             continue;
         };

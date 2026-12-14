@@ -14,9 +14,14 @@
 
 //! Option chain snapshots, contract specifications, and bid/ask quote rows.
 
+mod delivery;
+
 use std::collections::BTreeMap;
 use std::collections::HashSet;
 
+pub(crate) use delivery::DeliveryCalendar;
+pub(crate) use delivery::DeliveryGroup;
+pub(crate) use delivery::DeliveryGroupId;
 use serde::Deserialize;
 use serde::Deserializer;
 use serde::Serialize;
@@ -25,6 +30,11 @@ use serde::ser::Error;
 
 use crate::error::Result;
 use crate::error::UnfoldError;
+use crate::prices::EuropeanPrice;
+use crate::prices::EuropeanSpread;
+use crate::prices::ExercisePremiums;
+use crate::prices::RawPrice;
+use crate::prices::RawSpread;
 
 /// Maximum number of distinct expiries accepted in a single option chain.
 const MAX_EXPIRIES: usize = 256;
@@ -276,14 +286,6 @@ impl OptionKind {
             Self::Put => x > 1.0 + margin,
         }
     }
-
-    /// Convert a European premium to c(x) with put-call parity c - p = 1 - x.
-    pub(crate) fn normalized_call(self, premium: f64, scale: f64, x: f64) -> f64 {
-        match self {
-            Self::Call => premium / scale,
-            Self::Put => premium / scale + (1.0 - x),
-        }
-    }
 }
 
 // serde_json would encode NaN and infinity as null, indistinguishable from a missing quote.
@@ -460,22 +462,6 @@ impl ExpiryQuotes {
         Ok(())
     }
 
-    /// Contract identity is independent of how a caller matches time.
-    pub(crate) fn matches_contract(
-        &self,
-        spec: ContractSpec,
-        delivery: Option<&str>,
-        label: Option<&str>,
-    ) -> bool {
-        if !spec.is_futures() {
-            return true;
-        }
-        match self.delivery.as_deref() {
-            Some(id) => delivery == Some(id),
-            None => delivery.is_none() && self.label.as_deref() == label,
-        }
-    }
-
     // Use the same tolerance for duplicate detection and scoring a separate snapshot.
     pub(crate) fn matches_maturity(&self, years: f64) -> bool {
         (self.maturity - years).abs() <= 1e-12
@@ -607,8 +593,8 @@ impl OptionChain {
                     expiry: j,
                     strike: quote.strike,
                     kind: quote.kind,
-                    bid: quote.bid,
-                    ask: quote.ask,
+                    bid: quote.bid.map(RawPrice::new),
+                    ask: quote.ask.map(RawPrice::new),
                     tick: quote.tick.unwrap_or(self.tick),
                 });
             }
@@ -632,47 +618,6 @@ impl OptionChain {
     }
 }
 
-/// Partition the maturity-sorted chain once for carry, prior, spline and audit.
-#[derive(Debug, Clone)]
-pub(crate) struct DeliveryCalendar {
-    pub groups: Vec<Vec<usize>>,
-    pub pairs: Vec<(usize, usize)>,
-    pub skipped_pairs: usize,
-}
-
-impl DeliveryCalendar {
-    fn new(spec: ContractSpec, expiries: &[&ExpiryQuotes]) -> Self {
-        let mut groups: Vec<Vec<usize>> = Vec::new();
-        let mut named = BTreeMap::new();
-        for (j, expiry) in expiries.iter().enumerate() {
-            let index = if !spec.is_futures() {
-                0
-            } else if let Some(id) = expiry.delivery.as_deref() {
-                *named.entry(id).or_insert(groups.len())
-            } else {
-                groups.len()
-            };
-            if index == groups.len() {
-                groups.push(Vec::new());
-            }
-            groups[index].push(j);
-        }
-        let mut pairs: Vec<_> = groups
-            .iter()
-            .flat_map(|group| group.windows(2).map(|p| (p[0], p[1])))
-            .collect();
-        pairs.sort_unstable();
-        // A comparison spanning another delivery does not cover either adjacent transition.
-        let adjacent = pairs.iter().filter(|&&(j, k)| k == j + 1).count();
-        let skipped_pairs = expiries.len() - 1 - adjacent;
-        Self {
-            groups,
-            pairs,
-            skipped_pairs,
-        }
-    }
-}
-
 /// Dense numerical inputs shared by all calibration passes. Labels never index rows.
 pub(crate) struct PreparedChain<'a> {
     pub calendar: DeliveryCalendar,
@@ -685,15 +630,6 @@ pub(crate) struct PreparedChain<'a> {
 }
 
 impl PreparedChain<'_> {
-    /// Identify a group by its first expiry in maturity order.
-    pub(crate) fn group_name(&self, j: usize) -> String {
-        let expiry = self.expiries[j];
-        match &expiry.delivery {
-            Some(id) => format!("delivery {id:?}"),
-            None => format!("expiry {j} (maturity {})", expiry.maturity),
-        }
-    }
-
     /// Contiguous row ranges in maturity order, before any stage filters quotes.
     pub(crate) fn expiry_rows(&self) -> impl Iterator<Item = std::ops::Range<usize>> + '_ {
         self.expiries.iter().scan(0, |start, expiry| {
@@ -710,15 +646,34 @@ impl PreparedChain<'_> {
     }
 
     /// Only rows with a two-sided quote can appear in a StrikePair.
-    pub(crate) fn spread(&self, row: usize) -> Spread {
+    pub(crate) fn raw_spread(&self, row: usize) -> RawSpread {
         self.rows[row]
-            .spread()
+            .raw_spread()
             .expect("paired quote has both prices")
     }
 
-    pub(crate) fn european_spread(&self, row: usize, premiums: Option<&[f64]>) -> Spread {
-        let premium = premiums.map_or(0.0, |values| values[row]);
-        self.spread(row).without_premium(premium)
+    pub(crate) fn european_spread(
+        &self,
+        row: usize,
+        premiums: ExercisePremiums<'_>,
+    ) -> EuropeanSpread {
+        self.raw_spread(row).strip_exercise(premiums.at(row))
+    }
+
+    pub(crate) fn european_bid(
+        &self,
+        row: usize,
+        premiums: ExercisePremiums<'_>,
+    ) -> Option<EuropeanPrice> {
+        Some(self.rows[row].bid?.strip_exercise(premiums.at(row)))
+    }
+
+    pub(crate) fn european_ask(
+        &self,
+        row: usize,
+        premiums: ExercisePremiums<'_>,
+    ) -> Option<EuropeanPrice> {
+        Some(self.rows[row].ask?.strip_exercise(premiums.at(row)))
     }
 }
 
@@ -730,48 +685,18 @@ pub(crate) struct StrikePair {
     pub put: usize,
 }
 
-#[derive(Clone, Copy)]
-pub(crate) struct Spread {
-    pub bid: f64,
-    pub ask: f64,
-}
-
-impl Spread {
-    pub fn without_premium(self, premium: f64) -> Self {
-        let bid = (self.bid - premium).max(0.0);
-        let ask = (self.ask - premium).max(bid);
-        Self { bid, ask }
-    }
-
-    pub fn width(self) -> f64 {
-        self.ask - self.bid
-    }
-
-    /// All feasible differences between a price in each spread.
-    pub fn minus(self, other: Self) -> Self {
-        Self {
-            bid: self.bid - other.ask,
-            ask: self.ask - other.bid,
-        }
-    }
-
-    pub fn midpoint(self) -> f64 {
-        0.5 * (self.bid + self.ask)
-    }
-}
-
 pub(crate) struct Row {
     pub expiry: usize,
     pub strike: f64,
     pub kind: OptionKind,
-    pub bid: Option<f64>,
-    pub ask: Option<f64>,
+    pub bid: Option<RawPrice>,
+    pub ask: Option<RawPrice>,
     pub tick: f64,
 }
 
 impl Row {
-    pub fn spread(&self) -> Option<Spread> {
-        Some(Spread {
+    pub fn raw_spread(&self) -> Option<RawSpread> {
+        Some(RawSpread {
             bid: self.bid?,
             ask: self.ask?,
         })

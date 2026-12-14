@@ -29,6 +29,8 @@ use crate::chain::DeliveryCalendar;
 use crate::chain::PreparedChain;
 use crate::error::Result;
 use crate::interpolation::interp_clamped;
+use crate::prices::ExercisePremium;
+use crate::prices::ExercisePremiums;
 use crate::validation::positive;
 
 /// Bounds on fitted zero rates for linear contracts with upfront premiums.
@@ -348,7 +350,7 @@ impl TreeSchedule<'_> {
 /// American premiums and the dividend schedule used to compute them.
 #[derive(Clone, Copy)]
 pub(crate) struct ExerciseAdjustment<'a> {
-    pub premiums: &'a [f64],
+    pub premiums: &'a [ExercisePremium],
     pub dividends: Option<&'a DividendSchedule>,
 }
 
@@ -366,7 +368,9 @@ pub(crate) fn estimate_carry(
         return inverse::estimate(chain, expiries, times);
     }
 
-    let premiums = adjustment.map(|a| a.premiums);
+    let premiums = adjustment.map_or(ExercisePremiums::Unstripped, |a| {
+        ExercisePremiums::Stripped(a.premiums)
+    });
     let dividends = adjustment.and_then(|a| a.dividends);
     let data = parity::collect(chain, premiums, cfg)?;
     let conflicts = solver::conflicts(&data)?;
@@ -405,11 +409,11 @@ pub(crate) fn estimate_carry(
     // keeps the tree's expected futures price constant.
     let (initial, yields, continuous_yields) = if spec.is_futures() {
         // Preserve the first fitted prepaid value: D * (A / D) can shift A by one ULP.
-        for group in &chain.calendar.groups {
-            let first = group[0];
+        for group in chain.calendar.groups() {
+            let first = group.first_expiry();
             let (f, sync) = match data.slices[first].reference {
-                ForwardReference::SpotFallback(price) => (price, group.as_slice()),
-                _ => (forwards[first], &group[1..]),
+                ForwardReference::SpotFallback(price) => (price, group.expiries()),
+                _ => (forwards[first], group.tail_expiries()),
             };
             for &j in sync {
                 forwards[j] = f;

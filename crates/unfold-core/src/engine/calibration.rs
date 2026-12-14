@@ -29,6 +29,8 @@ use crate::chain::PreparedChain;
 use crate::error::Result;
 use crate::error::ResultContextExt;
 use crate::market::CalibrationQuotes;
+use crate::prices::ExercisePremium;
+use crate::prices::ExercisePremiums;
 use crate::prior::fit_wing_prior;
 use crate::spline_qp::Surface;
 use crate::spline_qp::solve_spline_qp;
@@ -53,13 +55,13 @@ impl Calibration<'_> {
         // Pass zero treats the observed prices as European.
         let american = self.chain.spec.is_american();
         let carry = self.carry(0, None)?;
-        let mut fit = self.fit_surface(0, carry, None, !american)?;
+        let mut fit = self.fit_surface(0, carry, ExercisePremiums::Unstripped, !american)?;
         if !american {
             return Ok(fit);
         }
 
         // Index premiums by unfiltered rows, including one-sided quotes.
-        let mut premiums = vec![0.0; self.chain.rows.len()];
+        let mut premiums = vec![ExercisePremium::ZERO; self.chain.rows.len()];
         self.update_premiums(fit.surface.carry(), &fit.surface, &mut premiums);
 
         let config = &self.config.american;
@@ -74,7 +76,12 @@ impl Calibration<'_> {
             let change = self.update_premiums(&carry, &fit.surface, &mut premiums);
             let converged = pass >= 2 && change < config.premium_tolerance;
             let final_pass = converged || pass == config.max_iterations;
-            fit = self.fit_surface(pass, carry, Some(&premiums), final_pass)?;
+            fit = self.fit_surface(
+                pass,
+                carry,
+                ExercisePremiums::Stripped(&premiums),
+                final_pass,
+            )?;
             if final_pass {
                 break;
             }
@@ -100,7 +107,7 @@ impl Calibration<'_> {
         &mut self,
         pass: usize,
         carry: CarryCurve,
-        premiums: Option<&[f64]>,
+        premiums: ExercisePremiums<'_>,
         final_pass: bool,
     ) -> Result<Calibrated> {
         let start = Instant::now();
@@ -144,7 +151,7 @@ impl Calibration<'_> {
         &mut self,
         carry: &CarryCurve,
         previous: &Surface,
-        premiums: &mut [f64],
+        premiums: &mut [ExercisePremium],
     ) -> f64 {
         let start = Instant::now();
         let min_steps = self.config.american.min_tree_steps;
@@ -156,7 +163,7 @@ impl Calibration<'_> {
                 let row = &self.chain.rows[i];
                 let sigma = previous.exercise_iv(j, row.strike);
                 let premium = tree.price(row.kind, row.strike, sigma).premium();
-                max_change = max_change.max((premium - premiums[i]).abs());
+                max_change = max_change.max((premium.value() - premiums[i].value()).abs());
                 premiums[i] = premium;
             }
         }

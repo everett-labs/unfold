@@ -25,7 +25,7 @@ use super::grid::Cubic;
 use crate::black::implied_vol_from_normalized_call;
 use crate::carry::CarryCurve;
 use crate::chain::ContractSpec;
-use crate::chain::ExpiryQuotes;
+use crate::chain::DeliveryGroupId;
 use crate::chain::OptionKind;
 use crate::chain::PreparedChain;
 use crate::engine::ResolvedQuoteSelection;
@@ -33,6 +33,12 @@ use crate::interpolation::Pchip;
 use crate::interpolation::smoothstep;
 use crate::prior::WingPrior;
 use crate::statistics::median;
+
+/// Interpolation state for a single delivery, initialized on its first interior query.
+#[derive(Debug, Clone, Default)]
+pub(super) struct SurfaceDelivery {
+    anchor_clock: OnceLock<Pchip>,
+}
 
 /// A fixed pair of previous slices and their ATM variance interpolation weight.
 #[derive(Clone, Copy)]
@@ -52,12 +58,14 @@ impl<'a> AnchorTarget<'a> {
         let Some(surface) = previous else {
             return targets;
         };
-        for group in &chain.calendar.groups {
-            let Some(index) = surface.matching_group(chain.expiries[group[0]]) else {
+        let previous_calendar = &surface.carry.calendar;
+        for group in chain.calendar.groups() {
+            let first = chain.expiries[group.first_expiry()];
+            let Some(id) = previous_calendar.matching_group(surface.spec, first) else {
                 continue;
             };
-            for &j in group {
-                targets[j] = Some(surface.group_anchor(index, chain.expiries[j].maturity));
+            for &j in group.expiries() {
+                targets[j] = Some(surface.group_anchor(id, chain.expiries[j].maturity));
             }
         }
         targets
@@ -108,7 +116,7 @@ impl Surface {
         }
 
         let mut surface = Self {
-            anchor_clocks: vec![OnceLock::new(); carry.calendar.groups.len()],
+            deliveries: vec![SurfaceDelivery::default(); carry.calendar.groups().len()],
             carry,
             default_min_tree_steps,
             x_grid,
@@ -323,21 +331,9 @@ impl Surface {
         segment.density((x - self.x_grid[i]) / segment.h)
     }
 
-    fn matching_group(&self, expiry: &ExpiryQuotes) -> Option<usize> {
-        let by_time = self.spec.is_futures() && expiry.delivery.is_none() && expiry.label.is_none();
-        self.carry.calendar.groups.iter().position(|group| {
-            let j = group[0];
-            expiry.matches_contract(
-                self.spec,
-                self.carry.deliveries()[j].as_deref(),
-                self.carry.labels()[j].as_deref(),
-            ) && (!by_time || expiry.matches_maturity(self.maturities()[j]))
-        })
-    }
-
     /// Clamp to the matching group's endpoints and interpolate only in its own ATM variance.
-    pub(super) fn group_anchor(&self, index: usize, t: f64) -> AnchorTarget<'_> {
-        let group = &self.carry.calendar.groups[index];
+    fn group_anchor(&self, id: DeliveryGroupId, t: f64) -> AnchorTarget<'_> {
+        let group = self.carry.calendar.group(id).expiries();
         let times = self.maturities();
         let hi = group.partition_point(|&j| times[j] < t);
         let lo = hi.saturating_sub(1);
@@ -363,8 +359,8 @@ impl Surface {
             };
         }
 
-        let clock = self.anchor_clocks[index].get_or_init(|| {
-            let variances = if self.carry.calendar.groups.len() == 1 {
+        let clock = self.deliveries[id.index()].anchor_clock.get_or_init(|| {
+            let variances = if self.carry.calendar.groups().len() == 1 {
                 self.adjusted_atm_variances.clone()
             } else {
                 self.increasing_atm_variances(group.iter().copied())
