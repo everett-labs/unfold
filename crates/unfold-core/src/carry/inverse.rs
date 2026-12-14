@@ -251,19 +251,22 @@ mod tests {
             (theta - 1.0).max(1.25 - theta) / (2.0 * tick)
         );
 
-        // The initial median is 1.125. Weight alone favors low, but the
-        // strike-weighted loss has a unique minimum at high (1.25 > 0.75 * 1.25).
+        // Strike or weight alone selects the middle point. Their product
+        // gives high a strict majority (1.25 * 1.25 > 0.75 * 0.5 + 1.0).
         let low = Bound {
             strike: 0.75,
-            weight: 1.25,
+            weight: 0.5,
             ..low
         };
+        let middle = interval(1.125, 1.125);
         let high = Bound {
             strike: 1.25,
+            weight: 1.25,
             ..high
         };
-        let (theta, conflict_ticks) = fit_reciprocal(vec![low, high], tick);
+        let (theta, conflict_ticks) = fit_reciprocal(vec![low, middle, high], tick);
         assert_eq!(theta, 1.25);
+        // Low needs 1.5 ticks per leg and middle needs 1.0. Only the worst counts.
         assert_eq!(conflict_ticks, 0.75 * (1.25 - 1.0) / (2.0 * tick));
     }
 }
