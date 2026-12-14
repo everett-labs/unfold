@@ -54,13 +54,18 @@ impl<'a> CalibrationQuotes<'a> {
 #[derive(Default)]
 pub(crate) struct Outliers {
     pub rows: HashSet<usize>,
-    /// In the same order as the delivery calendar's groups.
-    pub groups: Vec<ConflictStats>,
+    /// In maturity order, independent of delivery groups.
+    pub expiries: Vec<ExpiryConflicts>,
 }
 
-pub(crate) struct ConflictStats {
-    pub max_violation_ticks: f64,
-    pub fraction: f64,
+/// Same-kind shortfalls beyond the one-tick allowance.
+pub(crate) struct ExpiryConflicts {
+    /// Largest bid excess on the final screened grid.
+    pub residual_excess_ticks: f64,
+    /// One entry per exclusion, measured in that quote's ticks at removal.
+    pub excluded_excess_ticks: Vec<f64>,
+    /// Two-sided OTM quotes remaining on the grid.
+    pub retained_quotes: usize,
 }
 
 /// On each side, check monotonicity in contract units. Across the forward,
@@ -132,32 +137,21 @@ impl CallSpread {
 impl Outliers {
     fn detect(chain: &PreparedChain<'_>, carry: &CarryCurve, premiums: Option<&[f64]>) -> Self {
         let mut checks = Self::default();
-        let ranges: Vec<_> = chain.expiry_rows().collect();
-        for group in &chain.calendar.groups {
-            let before = checks.rows.len();
-            let mut count = 0;
-            let mut max_violation_ticks = 0.0_f64;
-            for &j in group {
-                let (n, ticks) = checks.check_expiry(chain, carry, premiums, j, ranges[j].clone());
-                count += n;
-                max_violation_ticks = max_violation_ticks.max(ticks);
-            }
-            checks.groups.push(ConflictStats {
-                max_violation_ticks,
-                fraction: (checks.rows.len() - before) as f64 / count.max(1) as f64,
-            });
+        for (j, rows) in chain.expiry_rows().enumerate() {
+            let (excluded, stats) = Self::check_expiry(chain, carry, premiums, j, rows);
+            checks.rows.extend(excluded);
+            checks.expiries.push(stats);
         }
         checks
     }
 
     fn check_expiry(
-        &mut self,
         chain: &PreparedChain<'_>,
         carry: &CarryCurve,
         premiums: Option<&[f64]>,
         j: usize,
         rows: std::ops::Range<usize>,
-    ) -> (usize, f64) {
+    ) -> (Vec<usize>, ExpiryConflicts) {
         let mut spreads = Vec::new();
         let scale = carry.premium_scale(j);
         // Rows retain input order. Unlike carry pairs, mixed bounds can use
@@ -191,16 +185,13 @@ impl Outliers {
                 .strike
                 .total_cmp(&chain.rows[b.row].strike)
         });
-        let count = spreads.len();
-        let (excluded, ticks) = Screen {
+        Screen {
             chain,
             quotes: spreads,
             // Parity cannot connect raw American quotes on the initial pass.
             skip_mixed: chain.spec.is_american() && premiums.is_none(),
         }
-        .exclusions();
-        self.rows.extend(excluded);
-        (count, ticks)
+        .exclusions()
     }
 }
 
@@ -235,7 +226,7 @@ impl<const N: usize> Check<N> {
         }
     }
 
-    fn culprit(self, evidence: &[Evidence]) -> Option<usize> {
+    fn culprit(&self, evidence: &[Evidence]) -> Option<(usize, f64)> {
         // With a bid inside one tick, extrapolation can magnify the same
         // discrepancy. A smoother curve alone cannot implicate an ask.
         let compare = if exceeds_one_tick(self.bid_ticks) {
@@ -253,7 +244,23 @@ impl<const N: usize> Check<N> {
                     .all(|&(j, t)| j == i || t <= 0.0 || stronger(i, j))
         });
         let (index, ticks) = unique_ask.unwrap_or((self.bid, self.bid_ticks));
-        (exceeds_one_tick(ticks) && evidence[index].resolved_conflicts > 0).then_some(index)
+        (exceeds_one_tick(ticks) && evidence[index].resolved_conflicts > 0)
+            .then_some((index, ticks))
+    }
+
+    // Mixed chords can implicate a quote but never raise the penalty.
+    fn same_kind_excess(&self, quotes: &[CallSpread], ticks: f64) -> f64 {
+        let kind = quotes[self.bid].kind;
+        if self.asks.iter().all(|&(i, _)| quotes[i].kind == kind) {
+            (ticks - 1.0).max(0.0)
+        } else {
+            0.0
+        }
+    }
+
+    fn nomination(&self, evidence: &[Evidence], quotes: &[CallSpread]) -> Option<(usize, f64)> {
+        let (index, ticks) = self.culprit(evidence)?;
+        Some((index, self.same_kind_excess(quotes, ticks)))
     }
 }
 
@@ -283,26 +290,44 @@ impl Evidence {
     }
 }
 
+enum Inspection {
+    Exclude { index: usize, excess_ticks: f64 },
+    Done { residual_excess_ticks: f64 },
+}
+
 impl Screen<'_> {
-    // Measure severity once on the observed grid. Reassess overlapping
-    // conflicts after each exclusion, without treating a suspect as evidence.
-    fn exclusions(mut self) -> (Vec<usize>, f64) {
+    // Reassess overlapping conflicts after each exclusion. Only the final
+    // grid can tell us which conflicts survived screening.
+    fn exclusions(mut self) -> (Vec<usize>, ExpiryConflicts) {
         let mut excluded = Vec::new();
-        let (ticks, mut suspect) = self.inspect();
-        while let Some(i) = suspect {
-            excluded.push(self.quotes.remove(i).row);
-            suspect = self.inspect().1;
-        }
-        (excluded, ticks)
+        let mut excluded_excess_ticks = Vec::new();
+        let residual_excess_ticks = loop {
+            match self.inspect() {
+                Inspection::Exclude {
+                    index,
+                    excess_ticks,
+                } => {
+                    excluded.push(self.quotes.remove(index).row);
+                    excluded_excess_ticks.push(excess_ticks);
+                }
+                Inspection::Done {
+                    residual_excess_ticks,
+                } => break residual_excess_ticks,
+            }
+        };
+        let stats = ExpiryConflicts {
+            residual_excess_ticks,
+            excluded_excess_ticks,
+            retained_quotes: self.quotes.len(),
+        };
+        (excluded, stats)
     }
 
-    fn inspect(&self) -> (f64, Option<usize>) {
+    fn inspect(&self) -> Inspection {
         let mut before = vec![Witnesses::default(); self.quotes.len()];
         let mut crossings = Vec::new();
         let mut chords = Vec::new();
-        let mut max_ticks = 0.0_f64;
         for pair in self.outward_pairs() {
-            max_ticks = max_ticks.max(pair.bid_ticks);
             if pair.violated() {
                 pair.record(&mut before);
                 crossings.push(pair);
@@ -310,10 +335,6 @@ impl Screen<'_> {
         }
         for i in 1..self.quotes.len().saturating_sub(1) {
             let (chord, curvature) = self.chord(i - 1, i, i + 1);
-            // Mixed chords can exclude a row but never raise the delivery penalty.
-            if self.quotes[i - 1].kind == self.quotes[i + 1].kind {
-                max_ticks = max_ticks.max(chord.bid_ticks);
-            }
             for row in &mut before[i - 1..=i + 1] {
                 row.curvature += curvature;
             }
@@ -324,21 +345,48 @@ impl Screen<'_> {
         }
 
         if crossings.is_empty() && chords.is_empty() {
-            return (max_ticks, None);
+            return Inspection::Done {
+                residual_excess_ticks: 0.0,
+            };
         }
         let evidence: Vec<_> = before
             .into_iter()
             .enumerate()
             .map(|(i, witnesses)| self.evidence(i, witnesses))
             .collect();
-        let pairs = crossings.into_iter().filter_map(|p| p.culprit(&evidence));
-        let triples = chords.into_iter().filter_map(|c| c.culprit(&evidence));
+        let pairs = crossings
+            .iter()
+            .filter_map(|p| p.nomination(&evidence, &self.quotes));
+        let triples = chords
+            .iter()
+            .filter_map(|c| c.nomination(&evidence, &self.quotes));
+        let nominations: Vec<_> = pairs.chain(triples).collect();
         // Break global ties by raw strike only after each conflict has
         // independently identified a suspect.
-        let worst = pairs
-            .chain(triples)
+        let worst = nominations
+            .iter()
+            .map(|&(i, _)| i)
             .max_by(|&i, &j| evidence[i].compare(&evidence[j]).then(i.cmp(&j)));
-        (max_ticks, worst)
+        if let Some(index) = worst {
+            // Only checks that nominated this row can set its severity.
+            let excess_ticks = nominations
+                .into_iter()
+                .filter_map(|(i, excess)| (i == index).then_some(excess))
+                .fold(0.0, f64::max);
+            return Inspection::Exclude {
+                index,
+                excess_ticks,
+            };
+        }
+        let pairs = crossings
+            .iter()
+            .map(|p| p.same_kind_excess(&self.quotes, p.bid_ticks));
+        let triples = chords
+            .iter()
+            .map(|c| c.same_kind_excess(&self.quotes, c.bid_ticks));
+        Inspection::Done {
+            residual_excess_ticks: pairs.chain(triples).fold(0.0, f64::max),
+        }
     }
 
     // An earlier ask need not be the lowest to cross in its own tick.
@@ -554,7 +602,12 @@ mod tests {
         ];
         let checks = screen(American, &quotes, Some(&[0.0, 0.40, 0.0, 0.0]));
         assert_eq!(checks.rows, [1].into());
-        assert_eq!(checks.groups[0].fraction, 0.5);
+        // Neither one-sided row contributes support after the exclusion.
+        let stats = &checks.expiries[0];
+        assert_eq!(stats.retained_quotes, 1);
+        assert_eq!(stats.excluded_excess_ticks.len(), 1);
+        let raw_excess = (3.19 - 3.01) / 0.01 - 1.0;
+        assert_abs_diff_eq!(stats.excluded_excess_ticks[0], raw_excess, epsilon = 1e-10);
     }
 
     #[test]
@@ -695,7 +748,9 @@ mod tests {
         ];
         let checks = screen(European, &quotes, None);
         assert_eq!(checks.rows, [1].into());
-        assert_eq!(checks.groups[0].max_violation_ticks, 0.0);
+        let stats = &checks.expiries[0];
+        assert_eq!(stats.excluded_excess_ticks, [0.0]);
+        assert_eq!(stats.residual_excess_ticks, 0.0);
     }
 
     #[test]
@@ -708,11 +763,14 @@ mod tests {
         ];
         let checks = screen(European, &quotes, None);
         assert_eq!(checks.rows, [1].into());
-        let at_110 = (9.0 - (10.1 + 3.1) / 2.0) / 0.01;
+        let stats = &checks.expiries[0];
+        let excess_at_110 = (9.0 - (10.1 + 3.1) / 2.0) / 0.01 - 1.0;
+        assert_eq!(stats.excluded_excess_ticks.len(), 1);
         assert_abs_diff_eq!(
-            checks.groups[0].max_violation_ticks,
-            at_110,
+            stats.excluded_excess_ticks[0],
+            excess_at_110,
             epsilon = 1e-10
         );
+        assert_eq!(stats.residual_excess_ticks, 0.0);
     }
 }

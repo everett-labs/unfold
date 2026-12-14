@@ -23,6 +23,7 @@ use crate::chain::Spread;
 use crate::engine::ResolvedQuoteSelection;
 use crate::interpolation::smoothstep;
 use crate::market::CalibrationQuotes;
+use crate::market::ExpiryConflicts;
 use crate::statistics::percentile_sorted;
 
 fn parity_severity_ticks(conflicts: impl Iterator<Item = f64>) -> f64 {
@@ -40,31 +41,45 @@ pub(super) fn effective_penalties(
     market: &CalibrationQuotes<'_>,
     selection: ResolvedQuoteSelection,
 ) -> Vec<SplineConfig> {
+    if !cfg.auto_conflict_robust {
+        return vec![blend_penalties(cfg, 0.0); market.chain.expiries.len()];
+    }
     let mut penalties = vec![cfg.clone(); market.chain.expiries.len()];
-    let groups = &market.chain.calendar.groups;
-    for (group, stats) in groups.iter().zip(&market.outliers.groups) {
-        let severity = if cfg.auto_conflict_robust {
-            let parity = match selection {
-                ResolvedQuoteSelection::All => parity_severity_ticks(
-                    group.iter().map(|&j| market.carry.parity_conflict_ticks[j]),
-                ),
-                ResolvedQuoteSelection::OtmOnly => 0.0,
-            };
-            let prevalence = smoothstep(stats.fraction, 0.007, 0.011);
-            parity.max(stats.max_violation_ticks * prevalence)
-        } else {
-            0.0
+    for group in &market.chain.calendar.groups {
+        let parity = match selection {
+            ResolvedQuoteSelection::All => {
+                parity_severity_ticks(group.iter().map(|&j| market.carry.parity_conflict_ticks[j]))
+            }
+            ResolvedQuoteSelection::OtmOnly => 0.0,
         };
-        let resolved = blend_penalties(cfg, severity);
+        let parity_alpha = smoothstep(parity, 0.35, 1.80);
         for &j in group {
-            penalties[j] = resolved.clone();
+            let stats = &market.outliers.expiries[j];
+            let residual_alpha = smoothstep(stats.residual_excess_ticks, 0.0, 1.80);
+            let alpha = parity_alpha
+                .max(residual_alpha)
+                .max(lost_support_alpha(stats));
+            penalties[j] = blend_penalties(cfg, alpha);
         }
     }
     penalties
 }
 
-fn blend_penalties(cfg: &SplineConfig, severity: f64) -> SplineConfig {
-    let alpha = smoothstep(severity, 0.35, 1.80);
+// A single isolated exclusion is already handled by the screen. Measure
+// additional lost support against the quotes still anchoring this expiry.
+fn lost_support_alpha(stats: &ExpiryConflicts) -> f64 {
+    if stats.retained_quotes == 0 || stats.excluded_excess_ticks.len() <= 1 {
+        return 0.0;
+    }
+    let (total, largest) = stats
+        .excluded_excess_ticks
+        .iter()
+        .map(|&excess| smoothstep(excess, 0.0, 1.80))
+        .fold((0.0, 0.0_f64), |(sum, max), x| (sum + x, max.max(x)));
+    ((total - largest) / stats.retained_quotes as f64).min(1.0)
+}
+
+fn blend_penalties(cfg: &SplineConfig, alpha: f64) -> SplineConfig {
     let blend = |normal: f64, robust: f64| (1.0 - alpha) * normal + alpha * robust;
     SplineConfig {
         // The L2 penalty spans orders of magnitude, so interpolate in log space.
