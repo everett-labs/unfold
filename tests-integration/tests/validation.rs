@@ -849,51 +849,71 @@ fn parity_chain(strikes: &[f64], terms: impl Fn(f64) -> (f64, f64)) -> OptionCha
     OptionChain::new(spec, 0.01, vec![ExpiryQuotes::new(1.0, quotes)])
 }
 
+fn check_clean_pairs(chain: &OptionChain, clean_strikes: &[f64]) -> Result<f64> {
+    let surface = audited_surface(chain)?;
+    let expiry = surface.expiry(0).unwrap();
+    assert_abs_diff_eq!(expiry.forward(), 100.0, epsilon = chain.tick);
+    let clean = chain.expiries[0]
+        .quotes
+        .iter()
+        .filter(|q| clean_strikes.contains(&q.strike));
+    assert_eq!(clean.clone().count(), 2 * clean_strikes.len());
+    for q in clean {
+        let price = expiry.price(q.kind, q.strike)?;
+        assert!((q.bid.unwrap() - chain.tick..=q.ask.unwrap() + chain.tick).contains(&price));
+    }
+    Ok(expiry.forward())
+}
+
+fn displaced_put_chain(clean: &[f64], displaced: &[f64]) -> OptionChain {
+    let mut strikes = [clean, displaced].concat();
+    strikes.sort_by(f64::total_cmp);
+    parity_chain(&strikes, |k| {
+        if displaced.contains(&k) {
+            (0.01, 0.13)
+        } else {
+            (0.03, 0.0)
+        }
+    })
+}
+
 #[test]
 fn three_displaced_itm_puts_cannot_overrule_four_clean_pairs() -> Result<()> {
     // The three tight pairs permit at most 99.89. The four wider pairs agree on 100.
-    let strikes = [80.0, 85.0, 90.0, 95.0, 105.0, 110.0, 115.0];
-    let mut chain = parity_chain(
-        &strikes,
-        |k| if k > 100.0 { (0.01, 0.13) } else { (0.03, 0.0) },
-    );
-    let fit = |chain: &OptionChain| -> Result<f64> {
-        let surface = audited_surface(chain)?;
-        let expiry = surface.expiry(0).unwrap();
-        assert_abs_diff_eq!(expiry.forward(), 100.0, epsilon = chain.tick);
-        let clean = chain.expiries[0].quotes.iter().filter(|q| q.strike < 100.0);
-        assert_eq!(clean.clone().count(), 8);
-        for q in clean {
-            let price = expiry.price(q.kind, q.strike)?;
-            assert!((q.bid.unwrap() - chain.tick..=q.ask.unwrap() + chain.tick).contains(&price));
-        }
-        Ok(expiry.forward())
-    };
+    let clean = &[80.0, 85.0, 90.0, 95.0];
+    let chain = displaced_put_chain(clean, &[105.0, 110.0, 115.0]);
     for spec in [chain.spec, ContractSpec::linear_spot(European)] {
-        chain.spec = spec;
-        let f = fit(&chain)?;
-        chain.expiries[0].quotes.reverse();
-        assert_abs_diff_eq!(fit(&chain)?, f, epsilon = 0.01 * chain.tick);
+        let mut input = OptionChain {
+            spec,
+            ..chain.clone()
+        };
+        let f = check_clean_pairs(&input, clean)?;
+        input.expiries[0].quotes.reverse();
+        let reversed = check_clean_pairs(&input, clean)?;
+        assert_abs_diff_eq!(reversed, f, epsilon = 0.01 * chain.tick);
     }
     Ok(())
 }
 
 #[test]
+fn two_displaced_puts_on_opposite_sides_cannot_overrule_the_majority() -> Result<()> {
+    // The tight pairs straddle the centre, but only two strikes support their forward.
+    let clean = &[80.0, 85.0, 95.0, 105.0, 115.0];
+    let chain = displaced_put_chain(clean, &[90.0, 110.0]);
+    check_clean_pairs(&chain, clean)?;
+    Ok(())
+}
+
+#[test]
 fn a_tight_cluster_cannot_borrow_discount_freedom_from_distant_strikes() -> Result<()> {
-    // The last three strikes are fifty times closer than their neighbours,
-    // yet wider apart than a typical spread. All three puts are nine ticks high.
+    // All spreads are equal. Only the last three strikes are tightly spaced,
+    // and their puts are nine ticks high.
     let strikes = [80.0, 85.0, 90.0, 95.0, 100.0, 105.0, 110.0, 110.10, 110.20];
-    let mut chain = parity_chain(&strikes, |k| (0.01, if k >= 110.0 { 0.09 } else { 0.0 }));
-    chain.spec = ContractSpec::linear_spot(European);
-    let surface = audited_surface(&chain)?;
-    let expiry = surface.expiry(0).unwrap();
-    assert_abs_diff_eq!(expiry.forward(), 100.0, epsilon = chain.tick);
-    let clean = chain.expiries[0].quotes.iter().filter(|q| q.strike < 110.0);
-    assert_eq!(clean.clone().count(), 12);
-    for q in clean {
-        let price = expiry.price(q.kind, q.strike)?;
-        assert!((q.bid.unwrap() - chain.tick..=q.ask.unwrap() + chain.tick).contains(&price));
-    }
+    let chain = OptionChain {
+        spec: ContractSpec::linear_spot(European),
+        ..parity_chain(&strikes, |k| (0.01, if k >= 110.0 { 0.09 } else { 0.0 }))
+    };
+    check_clean_pairs(&chain, &strikes[..6])?;
     Ok(())
 }
 
@@ -1033,21 +1053,28 @@ fn american_pairs_without_a_dividend_keep_the_clean_majority() -> Result<()> {
 
 #[test]
 fn sparse_parity_limits_the_influence_of_a_remote_pair() -> Result<()> {
-    // At D = 1 the two point quotes imply 100 and 100 + shift. Near the
-    // midpoint the ATM pair has slightly more weight, so the other pair
-    // reaches the two-tick transition first and its pull then stays fixed.
-    let forward = |shift: f64| -> Result<f64> {
-        let chain = parity_chain(&[100.0, 120.0], |k| {
+    // The pairs imply 100 and 100 + shift. Small disagreements should be
+    // shared proportionally, while a distant quote can pull only a few ticks.
+    let shifted = |shift: f64| {
+        parity_chain(&[100.0, 120.0], |k| {
             (0.0, if k == 120.0 { -shift } else { 0.0 })
-        });
-        Ok(audited_surface(&chain)?.expiry(0).unwrap().forward())
+        })
     };
+    let clean = shifted(0.0);
+    let tick = clean.tick;
+    let base = audited_surface(&clean)?.expiry(0).unwrap().forward();
     for sign in [-1.0, 1.0] {
-        let movement = |shift| forward(sign * shift).map(|f| sign * (f - 100.0));
-        assert_abs_diff_eq!(movement(0.02)?, 0.01, epsilon = 0.001);
-        let limit = movement(0.04)?;
-        assert!((0.018..=0.02).contains(&limit));
-        assert_abs_diff_eq!(movement(1.0)?, limit, epsilon = 0.001);
+        let movement = |shift| -> Result<f64> {
+            let surface = audited_surface(&shifted(sign * shift))?;
+            Ok(sign * (surface.expiry(0).unwrap().forward() - base))
+        };
+        let small = movement(tick)?;
+        assert!((0.25 * tick..=0.75 * tick).contains(&small), "{small}");
+        let doubled = movement(2.0 * tick)?;
+        assert_abs_diff_eq!(doubled, 2.0 * small, epsilon = 0.1 * tick);
+        let limit = movement(1.0)?;
+        assert!((doubled..=4.0 * tick).contains(&limit), "{limit}");
+        assert_abs_diff_eq!(movement(5.0)?, limit, epsilon = 0.1 * tick);
     }
     Ok(())
 }

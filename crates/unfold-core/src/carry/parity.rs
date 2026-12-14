@@ -134,6 +134,12 @@ pub(super) struct Interval {
     pub reliability: f64,
 }
 
+impl Interval {
+    fn prepaid(&self, discount: f64) -> f64 {
+        self.mid_difference + discount * self.strike
+    }
+}
+
 /// At a fixed discount all active intervals must share some A >= 0.
 fn prepaid_bounds(pairs: &[Interval], discount: f64) -> (f64, f64) {
     let (mut lower, mut upper) = (0.0_f64, f64::INFINITY);
@@ -165,18 +171,18 @@ fn consensus_gaps(
         let Some(mut nearest) = sweep(tick) else {
             return (d, Vec::new(), 0.0);
         };
-        // Widening is monotone. Only a near miss needs this search.
-        let (mut lo, mut hi) = (0.0, tick);
-        for _ in 0..f64::MANTISSA_DIGITS {
+        // Bisect in ticks so the tolerance cannot underflow on a tiny tick.
+        let (mut lo, mut hi) = (0.0_f64, 1.0_f64);
+        while hi - lo > 1e-9 {
             let mid = hi.midpoint(lo);
-            if let Some(overlap) = sweep(mid) {
+            if let Some(overlap) = sweep(mid * tick) {
                 hi = mid;
                 nearest = overlap;
             } else {
                 lo = mid;
             }
         }
-        (hi, nearest)
+        (hi * tick, nearest)
     };
     let (discount, mut gaps, depth) = winner;
     // A tiny quote change can switch the winner between distant regions.
@@ -354,7 +360,7 @@ impl ParitySlice {
     /// A dividend shifts all prepaid prices together. Only disagreement
     /// within the same expiry can reduce a pair's influence.
     fn screen(mut self, tick: f64, uncertainty: f64) -> (Self, Option<f64>) {
-        let pairs = &mut self.pairs;
+        let pairs = &self.pairs;
         let n = pairs.len();
         // Any two of three points can define a line and accuse the third.
         if n <= 3 {
@@ -379,8 +385,7 @@ impl ParitySlice {
         if separation <= 0.0 && near.is_some() {
             return (self, near);
         }
-        let level = |p: &Interval| p.mid_difference + discount * p.strike;
-        let prepaid = sample_median(pairs.iter().map(level));
+        let prepaid = sample_median(pairs.iter().map(|p| p.prepaid(discount)));
         let price = prepaid / discount;
         let forward = (price.is_finite() && price > 0.0).then(|| {
             near.map_or(price, |local| {
@@ -395,47 +400,85 @@ impl ParitySlice {
         let cap = (0.5 * percentile_sorted(&widths, 25.0)).max(2.0 * tick);
         self.width_floor += support * (cap - self.width_floor);
 
-        // Broad wings can just touch at a distorted slope. Trust the
-        // screening line only to the extent it too has a strict majority.
+        let (distances, resolution) =
+            self.screening_distances(gaps, discount, prepaid, typical, tick);
+        let centre = 0.5 * (pairs[(n - 1) / 2].strike + pairs[n / 2].strike);
+        for (i, distance) in distances.into_iter().enumerate() {
+            let p = &self.pairs[i];
+            let distance = distance.min(separation);
+            let allowance = uncertainty * (p.strike - centre).abs();
+            // Only a potential outlier needs to consult other strikes.
+            if distance <= allowance {
+                continue;
+            }
+            let group = group_support(
+                &self.pairs,
+                p.prepaid(discount),
+                discount,
+                centre,
+                typical,
+                tick,
+            );
+            let excess = distance - group * 2.0 * typical - allowance;
+            self.pairs[i].reliability = 1.0 - support * smoothstep(excess, 0.0, resolution);
+        }
+        (self, forward)
+    }
+
+    /// A tilted line can just graze wide spreads. For those pairs, blend
+    /// in the distance to the median line if a strict majority supports it.
+    fn screening_distances(
+        &self,
+        mut gaps: Vec<f64>,
+        discount: f64,
+        prepaid: f64,
+        typical: f64,
+        tick: f64,
+    ) -> (Vec<f64>, f64) {
+        let pairs = &self.pairs;
+        let n = pairs.len();
         let margin = |p: &Interval| {
             let mid = prepaid - discount * p.strike;
             (mid - p.lower).min(p.upper - mid)
         };
         let mut margins: Vec<_> = pairs.iter().map(margin).collect();
         let (_, inside, _) = margins.select_nth_unstable_by((n - 1) / 2, f64::total_cmp);
-        // A slope change moves C-P across the grid by |ΔD| times the
-        // strike span. This caps the extra disagreement in price units.
-        // At fixed D a member of a winning overlap always keeps full weight.
+        let confidence = smoothstep(*inside, 0.0, 2.0 * tick);
+        let deviation = sample_median(pairs.iter().map(|p| (p.prepaid(discount) - prepaid).abs()));
+        let resolution = (0.5 * deviation).max(2.0 * tick);
+
+        // Limit extra disagreement to the slope change across the grid.
+        // At fixed D a member of the winning overlap keeps full weight.
         let tilt =
             (self.overlap_discount - discount).abs() * (pairs[n - 1].strike - pairs[0].strike);
-        let confidence = smoothstep(*inside, 0.0, 2.0 * tick);
-        let deviation = sample_median(pairs.iter().map(|p| (level(p) - prepaid).abs()));
-        let resolution = (0.5 * deviation).max(2.0 * tick);
-        let centre = 0.5 * (pairs[(n - 1) / 2].strike + pairs[n / 2].strike);
-        for (i, gap) in gaps.into_iter().enumerate() {
-            let p = &pairs[i];
+        for (gap, p) in gaps.iter_mut().zip(pairs) {
             let broad = smoothstep(p.upper - p.lower, 0.5 * typical, typical);
-            let central_gap = (-margin(p) - deviation).min(tilt.max(gap));
-            let distance = gap + confidence * broad * (central_gap - gap);
-            // A displaced group needs two independent witnesses as well
-            // as support on both sides of the centre. Two points alone
-            // can always propose a different line.
-            let (mut left, mut right, mut votes) = (0.0_f64, 0.0_f64, 0.0_f64);
-            for q in pairs.iter() {
-                let vote = 1.0 - smoothstep((level(p) - level(q)).abs(), 0.0, 2.0 * tick);
-                let x = discount * (q.strike - centre);
-                left = left.max(vote * smoothstep(-x, 0.0, typical));
-                right = right.max(vote * smoothstep(x, 0.0, typical));
-                votes += vote;
-            }
-            let corroborated = left.min(right).min(smoothstep(votes, 2.0, 3.0));
-            let excess = distance.min(separation)
-                - corroborated * 2.0 * typical
-                - uncertainty * (p.strike - centre).abs();
-            pairs[i].reliability = 1.0 - support * smoothstep(excess, 0.0, resolution);
+            let central_gap = (-margin(p) - deviation).min(tilt.max(*gap));
+            *gap += confidence * broad * (central_gap - *gap);
         }
-        (self, forward)
+        (gaps, resolution)
     }
+}
+
+/// Two strikes alone can define a spurious line. A common shift needs
+/// at least three agreeing strikes spanning both sides of the centre.
+fn group_support(
+    pairs: &[Interval],
+    prepaid: f64,
+    discount: f64,
+    centre: f64,
+    typical: f64,
+    tick: f64,
+) -> f64 {
+    let (mut left, mut right, mut votes) = (0.0_f64, 0.0_f64, 0.0_f64);
+    for p in pairs {
+        let vote = 1.0 - smoothstep((prepaid - p.prepaid(discount)).abs(), 0.0, 2.0 * tick);
+        let offset = discount * (p.strike - centre);
+        left = left.max(vote * smoothstep(-offset, 0.0, typical));
+        right = right.max(vote * smoothstep(offset, 0.0, typical));
+        votes += vote;
+    }
+    left.min(right).min(smoothstep(votes, 2.0, 3.0))
 }
 
 pub(super) fn collect(

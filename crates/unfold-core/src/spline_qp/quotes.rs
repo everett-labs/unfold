@@ -412,14 +412,16 @@ mod tests {
 
     #[test]
     fn a_lone_american_put_needs_time_value_independent_of_its_exercise_premium() {
-        // Pin the premium so the tree cannot move the boundary as bids change.
+        // Hold the exercise premium fixed independently of the tree.
         let bids = |bid, premium, paired| {
-            let mut quotes = vec![Quote::call(101.0, 3.0, 3.1), Quote::put(110.0, bid, 10.33)];
+            let mut quotes = vec![Quote::call(101.0, 3.0, 3.1), Quote::put(110.0, bid, 11.10)];
             if paired {
-                quotes.push(Quote::call(110.0, 0.15, 0.20));
+                quotes.push(Quote::call(110.0, 0.50, 0.60));
             }
-            let mut expiry = ExpiryQuotes::new(0.25, quotes);
-            expiry.public_forward = Some(100.0);
+            let expiry = ExpiryQuotes {
+                public_forward: Some(100.0),
+                ..ExpiryQuotes::new(0.25, quotes)
+            };
             let spec = ContractSpec::linear_futures(American, Upfront);
             let input = OptionChain::new(spec, 0.01, vec![expiry]);
             let chain = input.prepare().unwrap();
@@ -450,18 +452,19 @@ mod tests {
                 })
                 .collect::<Vec<_>>()
         };
-        // At 31 cents above exercise, a 20-cent premium is just usable.
-        // P110 contributes its European bid only in the absence of C110.
-        assert!(bids(10.29, 0.10, false).is_empty());
+        // A high ask cannot rescue a bid near intrinsic. A full dollar above
+        // intrinsic is useful only if exercise accounts for little of it.
+        assert!(bids(10.10, 0.0, false).is_empty());
+        assert!(bids(11.00, 0.90, false).is_empty());
         assert_abs_diff_eq!(
-            bids(10.31, 0.20, false).as_slice(),
-            &[10.11][..],
+            bids(11.00, 0.20, false).as_slice(),
+            &[10.80][..],
             epsilon = 0.01
         );
-        assert!(bids(10.31, 0.21, false).is_empty());
+        // With C110 available, keep its own bid and drop the substitute.
         assert_abs_diff_eq!(
-            bids(10.31, 0.20, true).as_slice(),
-            &[0.15][..],
+            bids(11.00, 0.20, true).as_slice(),
+            &[0.50][..],
             epsilon = 0.01
         );
     }
