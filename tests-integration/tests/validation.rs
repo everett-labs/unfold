@@ -538,11 +538,252 @@ fn low_inverse_call_does_not_displace_clean_neighbours() -> Result<()> {
     Ok(())
 }
 
+// Sample all three surfaces at the same 31 clean strikes, even when carry moves.
+fn median_iv_shifts(
+    clean: Expiry<'_>,
+    removed: Expiry<'_>,
+    poisoned: Expiry<'_>,
+) -> Result<(f64, f64)> {
+    let width = clean.atm_total_variance().unwrap().sqrt();
+    assert!(width.is_finite() && width > 0.0);
+    let mut vs_clean = [0.0; 31];
+    let mut vs_removed = [0.0; 31];
+    for (i, step) in (-15..=15).enumerate() {
+        let k = clean.forward() * (f64::from(step) * width / 10.0).exp();
+        let iv = poisoned.iv(k)?.unwrap();
+        vs_clean[i] = 100.0 * (iv - clean.iv(k)?.unwrap()).abs();
+        vs_removed[i] = 100.0 * (iv - removed.iv(k)?.unwrap()).abs();
+        assert!(vs_clean[i].is_finite() && vs_removed[i].is_finite());
+    }
+    vs_clean.sort_by(f64::total_cmp);
+    vs_removed.sort_by(f64::total_cmp);
+    Ok((vs_clean[15], vs_removed[15]))
+}
+
+#[test]
+fn an_isolated_high_inverse_quote_stays_local_across_expiries() -> Result<()> {
+    let input = load_fixture("SYN_CRYPTO_INVERSE_PURE");
+    let fit = |chain: &OptionChain| -> Result<Surface> {
+        let fit = unfold(chain)?;
+        assert!(fit.audit.as_ref().is_some_and(|a| a.passed));
+        Ok(fit.surface)
+    };
+    let base = fit(&input)?;
+    // Hold carry fixed in the second run to isolate the spline's response.
+    let mut pinned = input.clone();
+    assert_eq!(pinned.expiries.len(), base.carry().forwards().len());
+    for (slice, &f) in pinned.expiries.iter_mut().zip(base.carry().forwards()) {
+        slice.public_forward = Some(f);
+    }
+    for (chain, clean, fixed) in [(&input, base, false), (&pinned, fit(&pinned)?, true)] {
+        for (kind, strike) in [(Put, 46_000.0), (Call, 53_500.0)] {
+            let mut removed = chain.clone();
+            let quotes = &mut removed.expiries[1].quotes;
+            let i = quotes
+                .iter()
+                .position(|q| q.kind == kind && q.strike == strike)
+                .unwrap();
+            let q = quotes.remove(i);
+            let without = fit(&removed)?;
+            let tick = q.tick.unwrap_or(chain.tick);
+            let mid = 1.45 * (q.bid.unwrap() + q.ask.unwrap()) / 2.0 + 3.0 * tick;
+            let mut raised = chain.clone();
+            raised.expiries[1].quotes[i].bid = Some(mid - tick);
+            raised.expiries[1].quotes[i].ask = Some(mid + tick);
+            let poisoned = fit(&raised)?;
+            let price = poisoned.expiry(1).unwrap().price(kind, strike)?;
+            assert!(price < mid - tick);
+            assert!((q.bid.unwrap() - tick..=q.ask.unwrap() + tick).contains(&price));
+
+            // Score every untouched OTM contract, then just the affected expiry.
+            let global = evaluate_quote_fit(&poisoned, &removed, 0.0)?;
+            removed.expiries = vec![removed.expiries.swap_remove(1)];
+            let local = evaluate_quote_fit(&poisoned, &removed, 0.0)?;
+            assert_eq!(
+                (global.n_evaluated_quotes, local.n_evaluated_quotes),
+                (52, 22)
+            );
+            assert_eq!(global.within_one_tick_pct, 100.0);
+            assert_eq!(local.within_one_tick_pct, 100.0);
+
+            for j in 0..3 {
+                let (vs_clean, vs_removed) = median_iv_shifts(
+                    clean.expiry(j).unwrap(),
+                    without.expiry(j).unwrap(),
+                    poisoned.expiry(j).unwrap(),
+                )?;
+                let limit = if j == 1 { 0.05 } else { 0.01 };
+                let removal_limit = if fixed { 0.001 } else { limit };
+                assert!(
+                    abs_diff_eq!(vs_clean, 0.0, epsilon = limit)
+                        && abs_diff_eq!(vs_removed, 0.0, epsilon = removal_limit),
+                    "{kind:?} K={strike}, fixed={fixed}, expiry {j}: {vs_clean} vp vs clean, {vs_removed} vp vs removal"
+                );
+            }
+        }
+    }
+    Ok(())
+}
+
 fn european_futures_chain(forward: f64, tick: f64, quotes: Vec<Quote>) -> OptionChain {
     let mut expiry = ExpiryQuotes::new(1.0, quotes);
     expiry.public_forward = Some(forward);
     let spec = ContractSpec::linear_futures(European, FuturesStyle);
     OptionChain::new(spec, tick, vec![expiry])
+}
+
+fn max_price_gap(actual: &[f64], reference: &[f64]) -> f64 {
+    assert!(!actual.is_empty() && actual.len() == reference.len());
+    actual
+        .iter()
+        .zip(reference)
+        .map(|(&a, &b)| {
+            assert!(a.is_finite() && b.is_finite());
+            (a - b).abs()
+        })
+        .fold(0.0, f64::max)
+}
+
+#[test]
+fn a_mixed_chord_does_not_inherit_the_severity_of_a_put_crossing() -> Result<()> {
+    let mut input = european_futures_chain(
+        100.0,
+        0.01,
+        vec![
+            Quote::put(98.0, 3.21, 3.22),
+            Quote::put(99.0, 3.00, 3.01),
+            Quote::put(99.5, 2.80, 2.81),
+            Quote::call(100.0, 1.50, 1.51),
+        ],
+    );
+    let prices = |chain: &OptionChain| -> Result<Vec<f64>> {
+        let fit = unfold(chain)?;
+        assert!(fit.audit.unwrap().passed);
+        fit.surface
+            .expiry(0)
+            .unwrap()
+            .prices(&[(Put, 98.0), (Call, 100.0)])
+    };
+    // After P99.5 leaves, the crossing implicates P98 and the mixed chord
+    // implicates P99. Changing P99's tick must not change the surviving prices.
+    let original = prices(&input)?;
+    input.expiries[0].quotes[1].tick = Some(0.25);
+    let coarse = prices(&input)?;
+    input.expiries[0].quotes.drain(1..3);
+    let retained = prices(&input)?;
+    assert_eq!(retained.len(), 2);
+    for actual in [original, coarse] {
+        let gap = max_price_gap(&actual, &retained) / input.tick;
+        assert_abs_diff_eq!(gap, 0.0, epsilon = 0.01);
+    }
+    Ok(())
+}
+
+// Relative to a normal fit of the independently selected survivors,
+// measure the maximum price gap in ticks and the ratio of midpoint responses.
+fn smoothing_response(input: &OptionChain, retained: &OptionChain, j: usize) -> Result<(f64, f64)> {
+    let contracts: Vec<_> = retained.expiries[j]
+        .quotes
+        .iter()
+        .map(|q| (q.kind, q.strike))
+        .collect();
+    let prices = |chain: &OptionChain, spline| -> Result<Vec<f64>> {
+        let cfg = FitConfig {
+            spline,
+            ..Default::default()
+        };
+        let fit = unfold_with(chain, &cfg)?;
+        let audit = fit.audit.unwrap();
+        assert!(audit.passed);
+        assert_eq!(
+            audit.calendar.map_or(0, |c| c.checked_pairs),
+            chain.expiries.len() - 1
+        );
+        fit.surface.expiry(j).unwrap().prices(&contracts)
+    };
+    let automatic = SplineConfig::default();
+    let normal = SplineConfig {
+        auto_conflict_robust: false,
+        ..Default::default()
+    };
+    // Give midpoint misses the same quadratic weight as spread violations.
+    let stronger = |cfg: SplineConfig| SplineConfig {
+        quote_mid_l2: cfg.quote_l2,
+        ..cfg
+    };
+    let actual = prices(input, automatic.clone())?;
+    let reference = prices(retained, normal.clone())?;
+    let departure = max_price_gap(&actual, &reference) / input.tick;
+    let response = max_price_gap(&actual, &prices(input, stronger(automatic))?) / input.tick;
+    let control = max_price_gap(&reference, &prices(retained, stronger(normal))?) / input.tick;
+    assert!(control > 0.001, "normal midpoint response: {control} ticks");
+    Ok((departure, response / control))
+}
+
+#[test]
+fn widespread_exclusions_still_require_smoothing_on_a_consistent_remainder() -> Result<()> {
+    // The undisturbed calls form a decreasing convex curve. Raise or lower
+    // one spread in isolation, then repeat both shocks every three strikes.
+    let quote = |i: usize, shift: f64| {
+        let x = i as f64;
+        let bid = 10.0 - 0.45 * x + 0.015 * x * x + shift;
+        Quote::call(100.0 + x, bid, bid + 0.04)
+    };
+    let compare = |shifts: &[usize]| {
+        let mut input =
+            european_futures_chain(100.0, 0.01, (0..13).map(|i| quote(i, 0.0)).collect());
+        let mut retained = input.clone();
+        for &i in shifts.iter().rev() {
+            input.expiries[0].quotes[i] = quote(i, [0.0, 0.70, -0.70][i % 3]);
+            retained.expiries[0].quotes.remove(i);
+        }
+        smoothing_response(&input, &retained, 0)
+    };
+    for i in [7, 8] {
+        let (gap, ratio) = compare(&[i])?;
+        assert!(
+            gap < 0.5 && (0.9..1.1).contains(&ratio),
+            "i={i}: {gap}, {ratio}"
+        );
+    }
+    let (pair_gap, pair_ratio) = compare(&[7, 8])?;
+    let (gap, ratio) = compare(&[1, 2, 4, 5, 7, 8, 10, 11])?;
+    assert!(gap > 2.0 && ratio < 0.1, "{gap}, {ratio}");
+    // A second exclusion should start smoothing while preserving midpoint attraction.
+    assert!(
+        pair_gap > 0.01 && pair_gap < gap && pair_ratio > 0.1,
+        "{pair_gap}, {pair_ratio}"
+    );
+    Ok(())
+}
+
+#[test]
+fn unresolved_conflict_only_smooths_the_affected_expiry_of_a_delivery() -> Result<()> {
+    let calls = |bids: [f64; 5]| {
+        bids.into_iter()
+            .enumerate()
+            .map(|(i, bid)| Quote::call(100.0 + i as f64, bid, bid + 0.01))
+            .collect()
+    };
+    // The bid at 102 is only 0.9 ticks above the adjacent asks' chord.
+    let marginal = european_futures_chain(100.0, 0.01, calls([10.00, 9.60, 9.20, 8.762, 8.324]));
+    let (gap, ratio) = smoothing_response(&marginal, &marginal, 0)?;
+    assert!(gap < 0.5 && (0.9..1.1).contains(&ratio), "{gap}, {ratio}");
+
+    // Now the gap is 22 ticks and removing any suspect creates a new violation.
+    // The longer expiry has room above the short one and strictly convex bids.
+    let mut severe = european_futures_chain(100.0, 0.01, calls([10.00, 9.60, 9.20, 8.34, 7.48]));
+    let clean = calls([14.00, 13.40, 12.85, 12.35, 11.90]);
+    severe.expiries.push(ExpiryQuotes::new(2.0, clean));
+    for expiry in &mut severe.expiries {
+        expiry.delivery = Some("same-future".into());
+        expiry.public_forward = Some(100.0);
+    }
+    let (gap, ratio) = smoothing_response(&severe, &severe, 0)?;
+    assert!(gap > 2.0 && ratio < 0.1, "{gap}, {ratio}");
+    let (gap, ratio) = smoothing_response(&severe, &severe, 1)?;
+    assert!(gap < 0.5 && (0.9..1.1).contains(&ratio), "{gap}, {ratio}");
+    Ok(())
 }
 
 #[test]
