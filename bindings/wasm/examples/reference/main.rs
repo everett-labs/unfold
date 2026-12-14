@@ -136,7 +136,10 @@ fn checks(chain: &OptionChain, e: Expiry<'_>) -> unfold_core::Result<Value> {
         }),
         "sameMaturity": fail(|c| c.expiries.push(c.expiries[0].clone())),
         "badSpec": error(ContractSpec::try_new(American, UnderlyingKind::Spot, SettlementKind::Inverse, PremiumStyle::Upfront)),
-        "solver": fail(|c| c.expiries[0].quotes[0] = Quote::call(90.0, 1e8, 1e8)),
+        // At this strike, squaring the scaled spread underflows in the carry fit.
+        "solver": fail(|c| c.expiries[0].quotes = vec![
+            Quote::call(1e200, 1.0, 2.0), Quote::put(1e200, 1.0, 2.0),
+        ]),
         "negativeStrike": error(e.price(Put, -1.0)),
         "infiniteStrike": error(e.price(Call, f64::INFINITY)),
         "badBatch": error(e.prices(&[(Call, 100.), (Put, -2.), (Call, -3.)])),

@@ -201,8 +201,34 @@ struct Screen<'a> {
     skip_mixed: bool,
 }
 
+// Resolve the boundary in price units before division magnifies roundoff.
+// Keep the original tick count for genuine violations and their penalties.
+fn shortfall_ticks(shortfall: f64, tick: f64, roundoff: f64) -> f64 {
+    let tick = tick.max(1e-12);
+    if shortfall > tick && shortfall <= tick + roundoff {
+        1.0
+    } else {
+        shortfall / tick
+    }
+}
+
 fn exceeds_one_tick(ticks: f64) -> bool {
     ticks > 1.0
+}
+
+// Strike errors enter with the same weights as prices, scaled by the
+// slope. Extrapolation gives the far quote a negative weight.
+fn line_roundoff(x: f64, (xa, a): (f64, f64), (xb, b): (f64, f64), weight: f64) -> f64 {
+    let slope = ((b - a) / (xb - xa)).abs();
+    let scale = |x: f64, price: f64| 1.0 + x + price.abs() + slope * x;
+    f64::EPSILON * ((1.0 - weight) * scale(xa, a) + weight.abs() * scale(xb, b) + slope * x)
+}
+
+// Parity uses 1 - x. Even when the converted quote is tiny, roundoff
+// depends on the original normalized prices and strike.
+pub(crate) fn exceeds_normalized_tick(bid: f64, ask: f64, tick: f64, x: f64) -> bool {
+    let roundoff = f64::EPSILON * (1.0 + x + bid.abs() + ask.abs());
+    bid - ask > tick + roundoff
 }
 
 // A bid is tested against one ask for monotonicity or two for convexity.
@@ -258,8 +284,44 @@ impl<const N: usize> Check<N> {
         }
     }
 
+    // A positive shortfall implies a nonzero gap.
+    fn extrapolation_roundoff(&self, quotes: &[CallSpread], i: usize) -> f64 {
+        let Some(&(j, _)) = self.asks.iter().find(|&&(j, _)| j != i) else {
+            return 0.0; // A monotonicity check has no extrapolation.
+        };
+        let [end, mid, far] = [i, self.bid, j].map(|k| quotes[k]);
+        let gap = (mid.x - far.x).abs();
+        let r = (mid.x - end.x).abs() / gap;
+        let bid = mid.bounds_for(end.kind).bid;
+        let ask = far.bounds_for(end.kind).ask;
+        line_roundoff(end.x, (mid.x, bid), (far.x, ask), -r)
+    }
+
     fn nomination(&self, evidence: &[Evidence], quotes: &[CallSpread]) -> Option<(usize, f64)> {
-        let (index, ticks) = self.culprit(evidence)?;
+        // Removing a high bid can expose an adjacent bad bid, leaving the count
+        // unchanged. Break ties only if an opposite ask also falls short of
+        // the bound required to clear each competing ask's violation.
+        let q = quotes[self.bid];
+        let resolved = evidence[self.bid].resolved_conflicts;
+        let high = resolved >= 0
+            && exceeds_one_tick(self.bid_ticks)
+            && q.paired_ask
+                .is_some_and(|ask| exceeds_normalized_tick(q.prices.bid, ask, q.tick, q.x))
+            && self.asks.iter().all(|&(i, ticks)| {
+                let q = quotes[i];
+                let required = q.prices.ask + ticks * q.tick;
+                resolved >= evidence[i].resolved_conflicts
+                    && (ticks <= 0.0
+                        || q.paired_ask.is_some_and(|ask| {
+                            let lower = required - self.extrapolation_roundoff(quotes, i);
+                            exceeds_normalized_tick(lower, ask, q.tick, q.x)
+                        }))
+            });
+        let (index, ticks) = if high {
+            (self.bid, self.bid_ticks)
+        } else {
+            self.culprit(evidence)?
+        };
         Some((index, self.same_kind_excess(quotes, ticks)))
     }
 }
@@ -397,8 +459,10 @@ impl Screen<'_> {
             .flat_map(move |outer| (seam..outer).map(move |inner| (inner, outer)));
         puts.chain(calls).map(|(inner, outer)| {
             let row = |i: usize| self.quotes[i].row;
-            let excess = self.chain.spread(row(outer)).bid - self.chain.spread(row(inner)).ask;
-            let ticks = |i| excess / self.chain.rows[row(i)].tick.max(1e-12);
+            let bid = self.chain.spread(row(outer)).bid;
+            let ask = self.chain.spread(row(inner)).ask;
+            let roundoff = f64::EPSILON * (bid.abs() + ask.abs());
+            let ticks = |i| shortfall_ticks(bid - ask, self.chain.rows[row(i)].tick, roundoff);
             Check {
                 bid: outer,
                 bid_ticks: ticks(outer),
@@ -424,7 +488,13 @@ impl Screen<'_> {
         let right_bounds = right.bounds_for(mid.kind);
         let weight = (mid.x - left.x) / span;
         let interpolated_ask = (1.0 - weight) * left_bounds.ask + weight * right_bounds.ask;
-        let mid_high = (mid.prices.bid - interpolated_ask) / mid.tick.max(1e-12);
+        let roundoff = line_roundoff(
+            mid.x,
+            (left.x, left_bounds.ask),
+            (right.x, right_bounds.ask),
+            weight,
+        );
+        let mid_high = shortfall_ticks(mid.prices.bid - interpolated_ask, mid.tick, roundoff);
         let left_low = self.ask_shortfall(l, mid, right);
         let right_low = self.ask_shortfall(r, mid, left);
 
@@ -452,8 +522,11 @@ impl Screen<'_> {
             return 0.0;
         }
         let bid = mid.bounds_for(end.kind).bid;
-        let lower = bid + (mid.x - end.x).abs() / gap * (bid - far.bounds_for(end.kind).ask);
-        (lower - end.prices.ask) / end.tick.max(1e-12)
+        let ask = far.bounds_for(end.kind).ask;
+        let r = (mid.x - end.x).abs() / gap;
+        let lower = bid + r * (bid - ask);
+        let roundoff = line_roundoff(end.x, (mid.x, bid), (far.x, ask), -r);
+        shortfall_ticks(lower - end.prices.ask, end.tick, roundoff)
     }
 
     // Deleting i removes every incident crossing and chord. No pair is
@@ -621,6 +694,113 @@ mod tests {
         assert_eq!(screen(American, &quotes, None).rows, [2].into());
         let adjusted = screen(American, &quotes, Some(&[0.0, 0.0, 0.10, 0.0]));
         assert!(adjusted.rows.is_empty());
+    }
+
+    #[test]
+    fn a_stale_opposite_ask_cannot_overrule_the_only_removal_that_clears_the_grid() {
+        let mut quotes = [
+            Quote::call(101.0, 3.69, 3.71),
+            Quote::call(102.0, 3.59, 3.61),
+            Quote::call(103.0, 3.24, 3.26),
+            Quote::call(104.0, 2.94, 2.96),
+            Quote::bid_only(Put, 101.0, 4.65),
+            Quote::ask_only(Put, 102.0, 5.55),
+            Quote::bid_only(Put, 103.0, 6.24),
+        ];
+        // Removing C102 merely moves the violated chord to C103.
+        assert_eq!(screen(American, &quotes, Some(&[0.0; 7])).rows, [0].into());
+        // Even two opposite asks corroborating the endpoints cannot change that.
+        quotes[4] = Quote::put(101.0, 4.65, 4.71);
+        quotes[6] = Quote::put(103.0, 6.24, 6.26);
+        assert_eq!(screen(American, &quotes, Some(&[0.0; 7])).rows, [0].into());
+    }
+
+    #[test]
+    fn tied_removals_need_confirming_asks() {
+        let mut quotes = [
+            Quote::call(101.0, 2.52, 2.54),
+            Quote::call(102.0, 2.35, 2.37),
+            Quote::call(103.0, 2.09, 2.11),
+            Quote::call(104.0, 2.04, 2.06),
+            Quote::bid_only(Put, 101.0, 3.52),
+            Quote::ask_only(Put, 102.0, 4.30),
+            Quote::bid_only(Put, 103.0, 5.09),
+        ];
+        // Removing either C102 or C103 restores convexity. Bid-only puts
+        // cannot confirm the competing asks, but tight put spreads can.
+        let adjusted = Some([0.0; 7].as_slice());
+        assert_eq!(screen(American, &quotes, adjusted).rows, [2].into());
+        quotes[4] = Quote::put(101.0, 3.52, 3.54);
+        quotes[6] = Quote::put(103.0, 5.09, 5.11);
+        assert_eq!(screen(American, &quotes, adjusted).rows, [1].into());
+
+        // A coarse tick keeps C103 inside its allowance. To break the tie,
+        // the opposite ask must be more than a tick below the required 2.16.
+        quotes[2].tick = Some(0.10);
+        quotes[6] = Quote::bid_only(Put, 103.0, 5.09);
+        assert!(screen(American, &quotes, adjusted).rows.is_empty());
+        quotes[6] = Quote::ask_only(Put, 103.0, 5.06);
+        assert!(screen(American, &quotes, adjusted).rows.is_empty());
+        quotes[6] = Quote::ask_only(Put, 103.0, 5.05);
+        assert_eq!(screen(American, &quotes, adjusted).rows, [1].into());
+        // The opposite ask at the suspect bid must also clear its own tick.
+        quotes[5] = Quote::ask_only(Put, 102.0, 4.34);
+        assert!(screen(American, &quotes, adjusted).rows.is_empty());
+    }
+
+    #[test]
+    fn confirming_asks_require_a_bid_more_than_one_tick_above_the_chord() {
+        let mut quotes = [
+            Quote::call(101.0, 3.00, 3.05),
+            Quote::call(102.0, 2.66, 2.68),
+            Quote::call(103.0, 2.20, 2.25),
+            Quote::call(104.0, 2.11, 2.13),
+            Quote::ask_only(Put, 101.0, 4.00),
+            Quote::ask_only(Put, 102.0, 4.62),
+            Quote::ask_only(Put, 103.0, 5.20),
+        ];
+        quotes[0].tick = Some(0.05);
+        quotes[2].tick = Some(0.05);
+        let adjusted = Some([0.0; 7].as_slice());
+        // The ask chord is 2.65. Both endpoints stay within their coarser ticks.
+        assert!(screen(American, &quotes, adjusted).rows.is_empty());
+        quotes[1].bid = Some(2.67);
+        assert_eq!(screen(American, &quotes, adjusted).rows, [1].into());
+    }
+
+    #[test]
+    fn uneven_strike_spacing_preserves_the_confirming_ask_boundary() {
+        // A 0.20 drop extrapolated over four or ten steps requires 2.30
+        // or 1.10. Each opposite ask is exactly one coarse tick below that.
+        for ([l, m, r, outer], [low, last], [left, mid, ask], tick) in [
+            (
+                [101.50, 101.75, 102.75, 103.75],
+                [2.20, 2.15],
+                [4.80, 4.80, 4.95],
+                0.10,
+            ),
+            (
+                [101.44, 101.65, 103.75, 105.85],
+                [0.92, 0.87],
+                [4.74, 4.70, 4.65],
+                0.20,
+            ),
+        ] {
+            let mut quotes = [
+                Quote::call(l, 3.28, 3.30),
+                Quote::call(m, 3.10, 3.12),
+                Quote::call(r, low, low + 0.02),
+                Quote::call(outer, last, last + 0.02),
+                Quote::ask_only(Put, l, left),
+                Quote::ask_only(Put, m, mid),
+                Quote::ask_only(Put, r, ask),
+            ];
+            quotes[2].tick = Some(tick);
+            let adjusted = Some([0.0; 7].as_slice());
+            assert!(screen(American, &quotes, adjusted).rows.is_empty());
+            quotes[6] = Quote::ask_only(Put, r, ask - 0.01);
+            assert_eq!(screen(American, &quotes, adjusted).rows, [1].into());
+        }
     }
 
     #[test]

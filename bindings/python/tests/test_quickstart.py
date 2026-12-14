@@ -189,8 +189,8 @@ class QuickstartTests(unittest.TestCase):
         self.assertEqual(empty.exception.causes, ())
 
     def test_solver_failure(self):
-        # This extreme premium scale triggers SolverFailure in v0.1.0.
-        rows = [uf.call(90, 1e8, 1e8), *quotes[1:]]
+        # At this strike, squaring the scaled spread underflows in the carry fit.
+        rows = [uf.call(1e200, 1, 2), uf.put(1e200, 1, 2)]
         with self.assertRaises(uf.SolverError) as exc:
             fit(rows)
         self.assertIsInstance(exc.exception, RuntimeError)

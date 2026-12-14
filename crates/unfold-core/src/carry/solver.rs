@@ -94,18 +94,19 @@ pub(super) fn conflicts(data: &ParityData, tick: f64) -> Result<Vec<f64>> {
     data.slices
         .iter()
         .map(|slice| {
-            let (d_lo, d_hi) = slice.discount_bounds;
-            minimax_conflict(&slice.pairs, tick, d_lo, d_hi)
+            // The consensus discount already respects both rate bounds.
+            if slice.has_overlap() {
+                Ok(0.0)
+            } else {
+                minimax_conflict(&slice.pairs, tick, slice.discount_bounds)
+            }
         })
         .collect()
 }
 
-/// Minimize ε ≥ 0 such that lower - 2ε ≤ A - K D ≤ upper + 2ε for every
-/// strike. Widening both legs by ε widens their difference by 2ε.
-fn minimax_conflict(pairs: &[Interval], tick: f64, d_min: f64, d_max: f64) -> Result<f64> {
-    if pairs.is_empty() {
-        return Ok(0.0);
-    }
+/// Minimize the largest reliability-weighted interval violation. Widening
+/// both legs by ε widens their difference by 2ε at full reliability.
+fn minimax_conflict(pairs: &[Interval], tick: f64, (d_min, d_max): (f64, f64)) -> Result<f64> {
     const PREPAID: usize = 0;
     const DISCOUNT: usize = 1;
     const EPSILON: usize = 2;
@@ -114,14 +115,20 @@ fn minimax_conflict(pairs: &[Interval], tick: f64, d_min: f64, d_max: f64) -> Re
     let scale = median(&mut strikes).max(1e-8);
     let mut constraints = Constraints::with_capacity(3, 2 * pairs.len() + 4, 6 * pairs.len() + 4);
     for pair in pairs {
-        let k = pair.strike / scale;
+        // The joint fit weights squared residuals by reliability. This LP
+        // measures absolute distances in ticks, so use the square root.
+        let w = pair.reliability.sqrt();
+        if w == 0.0 {
+            continue;
+        }
+        let k = w * pair.strike / scale;
         constraints.push_inequality(
-            [(PREPAID, 1.0), (DISCOUNT, -k), (EPSILON, -2.0)],
-            pair.upper / scale,
+            [(PREPAID, w), (DISCOUNT, -k), (EPSILON, -2.0)],
+            w * pair.upper / scale,
         );
         constraints.push_inequality(
-            [(PREPAID, -1.0), (DISCOUNT, k), (EPSILON, -2.0)],
-            -pair.lower / scale,
+            [(PREPAID, -w), (DISCOUNT, k), (EPSILON, -2.0)],
+            -w * pair.lower / scale,
         );
     }
     constraints.push_inequality([(PREPAID, -1.0)], 0.0);
@@ -140,6 +147,7 @@ mod tests {
     use approx::assert_abs_diff_eq;
 
     use super::conflicts;
+    use super::minimax_conflict;
     use crate::ContractSpec;
     use crate::ExerciseStyle::European;
     use crate::ExpiryQuotes;
@@ -149,6 +157,85 @@ mod tests {
     use crate::carry::CarryConfig;
     use crate::carry::estimate_carry;
     use crate::carry::parity;
+
+    #[test]
+    fn a_shifted_block_needs_a_majority_to_identify_it() -> crate::Result<()> {
+        let spot = ContractSpec::linear_spot(European);
+        let margined = ContractSpec::linear_futures(European, PremiumStyle::FuturesStyle);
+        // Four clean strikes against three shifted ones split each clean
+        // strike's slope votes evenly. A three-against-three tie at fixed D
+        // instead needs the full (0.24 - 0.04) / 4 widening on each leg.
+        for (spec, count, conflict) in [(spot, 7, 0.0), (margined, 6, 5.0)] {
+            let mut quotes = Vec::new();
+            for i in 0..count {
+                let k = 100.0 + f64::from(i);
+                let call = 110.0 - k + if i >= count - 3 { 0.24 } else { 0.0 };
+                quotes.push(Quote::call(k, call - 0.01, call + 0.01));
+                quotes.push(Quote::put(k, 9.99, 10.01));
+            }
+            for _ in 0..2 {
+                let expiry = ExpiryQuotes::new(1.0, quotes.clone());
+                let input = OptionChain::new(spec, 0.01, vec![expiry]);
+                let chain = input.prepare()?;
+                let cfg = CarryConfig::default();
+                let data = parity::collect(&chain, None, &cfg)?;
+                assert_abs_diff_eq!(conflicts(&data, input.tick)?[0], conflict, epsilon = 1e-6);
+                let carry = estimate_carry(&chain, None, &cfg)?;
+                let forward = carry.forwards()[0];
+                if count == 6 {
+                    // The linear loss can be flat between the two groups.
+                    assert!((100.02..100.22).contains(&forward));
+                } else {
+                    assert_abs_diff_eq!(forward, 100.0, epsilon = input.tick);
+                    let discount = carry.discount_factors().map_or(1.0, |d| d[0]);
+                    for i in 0..count - 3 {
+                        let k = 100.0 + f64::from(i);
+                        let clean_call = 110.0 - k;
+                        let parity = discount * (forward - k);
+                        assert!(
+                            (clean_call - 0.01 - 10.01..=clean_call + 0.01 - 9.99)
+                                .contains(&parity)
+                        );
+                    }
+                }
+                quotes.reverse();
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn overlap_shortcut_matches_the_full_conflict_lp() -> crate::Result<()> {
+        let spec = ContractSpec::linear_futures(European, PremiumStyle::FuturesStyle);
+        let check = |shift| -> crate::Result<f64> {
+            let mut quotes = vec![Quote::call(95.0, 6.0, 6.01)];
+            if let Some(shift) = shift {
+                for k in [99.0, 100.0, 101.0, 102.0] {
+                    let call = 105.0 - k + if k == 102.0 { shift } else { 0.0 };
+                    quotes.push(Quote::call(k, call - 0.01, call + 0.01));
+                    quotes.push(Quote::put(k, 4.99, 5.01));
+                }
+            }
+            let mut expiry = ExpiryQuotes::new(1.0, quotes);
+            expiry.public_forward = Some(100.0);
+            let input = OptionChain::new(spec, 0.01, vec![expiry]);
+            let data = parity::collect(&input.prepare()?, None, &CarryConfig::default())?;
+            let actual = conflicts(&data, input.tick)?[0];
+            let slice = &data.slices[0];
+            let reversed: Vec<_> = slice.pairs.iter().rev().copied().collect();
+            let lp = minimax_conflict(&reversed, input.tick, slice.discount_bounds)?;
+            assert_abs_diff_eq!(actual, lp, epsilon = 1e-6);
+            Ok(actual)
+        };
+        // Four ticks just close the overlap. One more would cost a quarter
+        // tick per leg at full reliability. A larger outlier is rejected.
+        assert_abs_diff_eq!(check(None)?, 0.0, epsilon = 1e-6);
+        assert_abs_diff_eq!(check(Some(0.04))?, 0.0, epsilon = 1e-6);
+        let partial = check(Some(0.05))?;
+        assert!(partial > 0.0 && partial < 0.25);
+        assert_abs_diff_eq!(check(Some(0.07))?, 0.0, epsilon = 1e-6);
+        Ok(())
+    }
 
     #[test]
     fn minimax_relaxation_is_in_ticks_per_leg() -> crate::Result<()> {
@@ -165,6 +252,22 @@ mod tests {
         let data = parity::collect(&input.prepare()?, None, &CarryConfig::default())?;
         let ticks = conflicts(&data, 0.25)?;
         assert_abs_diff_eq!(ticks[0], 2.0, epsilon = 1e-6);
+
+        // Each pair permits A > 0 alone. Together they imply D = 0.5 and
+        // A = 0 or -2. In the latter case the best feasible line (A = 0,
+        // D = 0.6) misses each gap by one unit, or two ticks per leg.
+        let spec = ContractSpec::linear_spot(European);
+        for (low, high, ticks) in [(6.0, 16.0, 0.0), (8.0, 18.0, 2.0)] {
+            let quotes = vec![
+                Quote::call(10.0, 1.0, 1.0),
+                Quote::put(10.0, low, low),
+                Quote::call(30.0, 1.0, 1.0),
+                Quote::put(30.0, high, high),
+            ];
+            let input = OptionChain::new(spec, 0.25, vec![ExpiryQuotes::new(10.0, quotes)]);
+            let data = parity::collect(&input.prepare()?, None, &CarryConfig::default())?;
+            assert_abs_diff_eq!(conflicts(&data, input.tick)?[0], ticks, epsilon = 1e-6);
+        }
         Ok(())
     }
 

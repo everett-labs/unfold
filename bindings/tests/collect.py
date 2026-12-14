@@ -141,7 +141,7 @@ def collect(data):
         "duplicate": fail(lambda c, q: q.append(q[0])),
         "sameMaturity": fail(lambda c, q: c["expiries"].append(c["expiries"][0])),
         "badSpec": fail(lambda c, q: c["spec"].update(exercise="american", settlement="inverse")),
-        "solver": fail(lambda c, q: q[0].update(bid=1e8, ask=1e8)),
+        "solver": fail(lambda c, q: c["expiries"][0].update(quotes=[call(1e200, 1, 2), put(1e200, 1, 2)])),
         "negativeStrike": error(lambda: e.price("put", -1)),
         "infiniteStrike": error(lambda: e.price("call", math.inf)),
         "badBatch": error(lambda: e.prices([("call", 100), ("put", -2), ("call", -3)])),

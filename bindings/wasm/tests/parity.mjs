@@ -105,7 +105,7 @@ export async function collect({ input, strike, fixtures, rejected, sparse, prici
     duplicate: fail((_, q) => q.push(q[0])),
     sameMaturity: fail(c => c.expiries.push(c.expiries[0])),
     badSpec: fail(c => Object.assign(c.spec, { exercise: "american", settlement: "inverse" })),
-    solver: fail((_, q) => q[0] = call(90, 1e8, 1e8)),
+    solver: fail(c => c.expiries[0].quotes = [call(1e200, 1, 2), put(1e200, 1, 2)]),
     negativeStrike: attempt(() => e.price("put", -1)),
     infiniteStrike: attempt(() => e.price("call", Infinity)),
     badBatch: attempt(() => e.prices([["call", 100], ["put", -2], ["call", -3]])),
