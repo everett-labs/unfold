@@ -2355,6 +2355,162 @@ fn upfront_european_futures_keep_and_reprice_discounted_itm_pairs() -> Result<()
     Ok(())
 }
 
+fn paired_expiry(time: f64, pairs: &[(f64, [f64; 2], [f64; 2])]) -> ExpiryQuotes {
+    let mut quotes = Vec::new();
+    for &(k, [call_bid, call_ask], [put_bid, put_ask]) in pairs {
+        quotes.push(Quote::call(k, call_bid, call_ask));
+        quotes.push(Quote::put(k, put_bid, put_ask));
+    }
+    ExpiryQuotes::new(time, quotes)
+}
+
+fn retained_pairs(expiry: Expiry<'_>) -> usize {
+    match expiry.carry_source() {
+        CarrySource::JointFit { parity_pairs, .. } => parity_pairs,
+        other => panic!("expected joint fit, got {other:?}"),
+    }
+}
+
+fn check_spreads(chain: &OptionChain, clean: &[usize], noise: f64) -> Result<Surface> {
+    let surface = audited_surface(chain)?;
+    assert_eq!(clean.len(), chain.expiries.len());
+    let tolerance = noise + 0.01 * chain.tick;
+    for (i, &count) in clean.iter().enumerate() {
+        let expiry = surface.expiry(i).unwrap();
+        assert!(expiry.forward() > 0.0);
+        let discount = expiry.discount_factor().unwrap_or(1.0);
+        // Each fixture lists clean pairs first, followed by any outlier.
+        for pair in chain.expiries[i].quotes[..2 * count].chunks_exact(2) {
+            let (call, put) = (&pair[0], &pair[1]);
+            let gap = discount * (expiry.forward() - call.strike);
+            let lower = call.bid.unwrap() - put.ask.unwrap() - tolerance;
+            let upper = call.ask.unwrap() - put.bid.unwrap() + tolerance;
+            assert!((lower..=upper).contains(&gap), "{call:?} {put:?} gap={gap}");
+        }
+    }
+    Ok(surface)
+}
+
+#[test]
+fn long_dated_spreads_can_support_a_positive_forward_when_midpoints_do_not() -> Result<()> {
+    let spec = ContractSpec::linear_spot(European);
+    let long = |pairs: &[_]| paired_expiry(10.0, pairs);
+    let shallow = long(&[
+        (140.0, [9.70, 10.10], [45.90, 46.30]),
+        (140.5, [9.68, 10.08], [45.98, 46.38]),
+    ]);
+    // F = 10, D = 0.30 fits both spreads, even alongside a short expiry at F = 3.
+    let discounted =
+        |put100, put110| long(&[(100.0, [0.99, 1.01], put100), (110.0, [0.89, 0.91], put110)]);
+    let narrow = discounted([27.99, 28.01], [30.89, 30.91]);
+    let short = paired_expiry(1.0, &[(3.0, [0.50; 2], [0.50; 2])]);
+    let combined = vec![short, discounted([27.99, 28.81], [30.09, 30.91])];
+    // The same line just touches all three spreads here.
+    let touching = long(&[
+        (100.0, [0.95, 0.96], [27.96, 28.15]),
+        (101.0, [0.94, 0.95], [28.23, 28.24]),
+        (102.0, [0.91, 0.92], [28.52, 28.53]),
+    ]);
+    let chain = |expiries| OptionChain::new(spec, 0.01, expiries);
+    check_spreads(&chain(vec![shallow]), &[2], 0.0)?;
+    check_spreads(&chain(vec![narrow]), &[2], 0.0)?;
+    check_spreads(&chain(combined), &[1, 2], 0.0)?;
+    check_spreads(&chain(vec![touching]), &[3], 0.0)?;
+    Ok(())
+}
+
+#[test]
+fn long_dated_discount_cap_applies_across_independent_futures() -> Result<()> {
+    // The five-year pairs pin D = 0.5, capping the ten-year prepaid forward at 0.5 * 100 - 49 = 1.
+    let five = [(6.0, [1.00; 2], [1.00; 2]), (10.0, [0.50; 2], [2.50; 2])];
+    let ten = [
+        (100.0, [0.50; 2], [49.50; 2]),
+        (101.0, [0.49; 2], [49.99; 2]),
+        (102.0, [0.48; 2], [50.48, 50.88]),
+    ];
+    let mut short = paired_expiry(5.0, &five);
+    let mut long = paired_expiry(10.0, &ten);
+    short.delivery = Some("A".into());
+    long.delivery = Some("B".into());
+    let spec = ContractSpec::linear_futures(European, Upfront);
+    let chain = OptionChain::new(spec, 0.01, vec![short, long]);
+    let surface = check_spreads(&chain, &[2, 3], 0.0)?;
+    let long = surface.expiry(1).unwrap();
+    assert!(long.discount_factor().unwrap() <= 0.50 + 1e-4);
+    assert!(long.prepaid_forward().unwrap() <= 1.0 + chain.tick);
+    Ok(())
+}
+
+#[test]
+fn long_dated_parity_survives_a_bad_endpoint_call() -> Result<()> {
+    let raised = [
+        (140.0, 10.00, 46.00),
+        (141.0, 9.80, 46.70),
+        (142.0, 9.61, 47.41),
+        (143.0, 1.45 * 9.43 + 0.03, 48.13),
+    ];
+    let false_atm = |put110| {
+        [
+            (100.0, 1.00, 31.00),
+            (110.0, 0.90, put110),
+            (120.0, 0.81, 38.31),
+            (130.0, 42.00, 42.00),
+        ]
+    };
+    let spec = ContractSpec::linear_spot(European);
+    let tick = 0.01;
+    // For point quotes the middle put misses the clean line by one tick.
+    for (pairs, forward, discount, half_width, noise, retained) in [
+        (raised, 100.0, 0.90, tick, 0.0, 3..=3),
+        (false_atm(34.65), 20.0, 0.375, tick, 0.0, 3..=3),
+        (false_atm(34.66), 20.0, 0.375, 0.0, tick, 3..=4),
+    ] {
+        let spread = |p: f64| [p - half_width, p + half_width];
+        let quotes = pairs.map(|(k, c, p)| (k, spread(c), spread(p)));
+        let chain = OptionChain::new(spec, tick, vec![paired_expiry(10.0, &quotes)]);
+        let surface = check_spreads(&chain, &[3], noise)?;
+        let expiry = surface.expiry(0).unwrap();
+        assert!(retained.contains(&retained_pairs(expiry)));
+        let tolerance = tick.max(noise / discount);
+        assert_abs_diff_eq!(expiry.forward(), forward, epsilon = tolerance);
+        assert_abs_diff_eq!(expiry.discount_factor().unwrap(), discount, epsilon = 0.002);
+    }
+    Ok(())
+}
+
+#[test]
+fn impossible_parity_needs_an_anchor_on_the_same_delivery() -> Result<()> {
+    let futures = ContractSpec::linear_futures(European, FuturesStyle);
+    for spec in [ContractSpec::linear_spot(European), futures] {
+        for spot_ref in [None, Some(1.0)] {
+            let chain = |put| {
+                let expiry = paired_expiry(0.05, &[(1.0, [0.01; 2], [put; 2])]);
+                let mut input = OptionChain::new(spec, 0.01, vec![expiry]);
+                input.spot_ref = spot_ref;
+                input
+            };
+            // Even at D = 1 the first two puts imply F <= 0. The last permits F = 0.02.
+            for put in [1.01, 1.02] {
+                let err = unfold(&chain(put)).unwrap_err();
+                assert_eq!(err.kind(), ErrorKind::InsufficientQuotes);
+            }
+            check_spreads(&chain(0.99), &[1], 0.0)?;
+        }
+    }
+
+    // A rejected point pair must leave the wider anchor on the same future intact.
+    let mut short = paired_expiry(0.5, &[(100.0, [4.95, 5.05], [4.95, 5.05])]);
+    let mut long = paired_expiry(1.0, &[(150.0, [1.0; 2], [151.01; 2])]);
+    short.delivery = Some("A".into());
+    long.delivery = short.delivery.clone();
+    let shared = OptionChain::new(futures, 0.01, vec![short, long]);
+    let surface = check_spreads(&shared, &[1, 0], 0.0)?;
+    assert_eq!(retained_pairs(surface.expiry(1).unwrap()), 0);
+    let forwards = surface.carry().forwards();
+    assert_abs_diff_eq!(forwards, &[100.0; 2][..], epsilon = shared.tick);
+    Ok(())
+}
+
 #[test]
 fn distant_strikes_do_not_disable_a_clean_discounted_publication() -> Result<()> {
     let spec = ContractSpec::linear_futures(European, Upfront);

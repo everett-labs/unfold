@@ -253,13 +253,18 @@ mod tests {
         let ticks = conflicts(&data, 0.25)?;
         assert_abs_diff_eq!(ticks[0], 2.0, epsilon = 1e-6);
 
-        // A single pair always overlaps itself, but a negative prepaid
-        // forward is infeasible. Restoring A = 0 costs half the deficit per leg.
-        for (put, ticks) in [(101.0, 0.0), (102.0, 2.0)] {
-            let quotes = vec![Quote::call(100.0, 1.0, 1.0), Quote::put(100.0, put, put)];
-            let mut expiry = ExpiryQuotes::new(1.0, quotes);
-            expiry.public_forward = Some(100.0);
-            let input = OptionChain::new(spec, 0.25, vec![expiry]);
+        // Each pair permits A > 0 alone. Together they imply D = 0.5 and
+        // A = 0 or -2. In the latter case the best feasible line (A = 0,
+        // D = 0.6) misses each gap by one unit, or two ticks per leg.
+        let spec = ContractSpec::linear_spot(European);
+        for (low, high, ticks) in [(6.0, 16.0, 0.0), (8.0, 18.0, 2.0)] {
+            let quotes = vec![
+                Quote::call(10.0, 1.0, 1.0),
+                Quote::put(10.0, low, low),
+                Quote::call(30.0, 1.0, 1.0),
+                Quote::put(30.0, high, high),
+            ];
+            let input = OptionChain::new(spec, 0.25, vec![ExpiryQuotes::new(10.0, quotes)]);
             let data = parity::collect(&input.prepare()?, None, &CarryConfig::default())?;
             assert_abs_diff_eq!(conflicts(&data, input.tick)?[0], ticks, epsilon = 1e-6);
         }

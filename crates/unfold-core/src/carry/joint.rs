@@ -20,6 +20,7 @@ use super::CarryConfig;
 use super::DividendSchedule;
 use super::futures_discount_prior;
 use super::parity::ParityData;
+use super::parity::active_pairs;
 use super::solver::Constraints;
 use super::solver::Program;
 use crate::chain::ContractSpec;
@@ -121,11 +122,13 @@ impl<'a> SharedForwardState<'a> {
                 continue;
             }
             let new_f = forward(group[0]);
-            converged &= (new_f - *f).abs() <= 1e-7 * new_f;
+            // Near the price floor, relative tolerances alone can demand
+            // more precision than the solver provides.
+            converged &= (new_f - *f).abs() <= (1e-7 * new_f).max(1e-10);
             *f = new_f;
             for &j in group {
                 let new_d = solution[cols.discount(j)];
-                converged &= (forward(j) - new_f).abs() <= 1e-9 * new_f;
+                converged &= (forward(j) - new_f).abs() <= (1e-9 * new_f).max(1e-12);
                 // Clarabel's 1e-10 gap tolerance with quadratic weight 5000
                 // leaves about 1e-8 of discount jitter.
                 converged &= (new_d - self.discounts[j]).abs() <= 1e-6;
@@ -161,13 +164,10 @@ fn scaled_pairs(
             2.0 * tick + smoothstep(conflicts[j], 0.0, 1.0) * (slice.width_floor - 2.0 * tick);
         let dividend = dividends.map_or(0.0, |schedule| schedule.pv_steps[j]);
         // A discarded pair must not dilute the others under the 12-pair cap.
-        let support: f64 = slice.pairs.iter().map(|p| p.reliability).sum();
+        let active = active_pairs(&slice.pairs);
+        let support: f64 = active.clone().map(|p| p.reliability).sum();
         let expiry_weight = 12.0 / support.max(12.0);
-        for pair in &slice.pairs {
-            let reliability = pair.reliability;
-            if reliability == 0.0 {
-                continue;
-            }
+        for pair in active {
             let distance = (pair.strike.max(1e-8) / slice.reference.price()).ln().abs();
             let spread = pair.upper - pair.lower;
             let width = spread.max(width_floor);
@@ -178,7 +178,7 @@ fn scaled_pairs(
                 upper: pair.upper / scale,
                 width: width / scale,
                 adjustment: smoothstep(dividend, 0.0, 0.5 * width),
-                weight: (-0.5 * distance * distance).exp() * expiry_weight * reliability,
+                weight: (-0.5 * distance * distance).exp() * expiry_weight * pair.reliability,
             });
         }
     }
@@ -272,14 +272,14 @@ impl Problem<'_> {
 
     fn solve_step(&self, shared: Option<&SharedForwardState<'_>>) -> Result<Vec<f64>> {
         let cols = self.columns();
-        let (qp, q) = self.program(Form::Spread, shared);
+        let (mut spread, q) = self.bounded_program(Form::Spread, shared);
         let mut tail_program = None;
         let penalty = if self.spec.is_futures() { 100.0 } else { 0.25 };
         fit_dividends(q, cols, penalty, |q| {
             // The spread pilot certifies the Huber optimum inside one width,
             // where the slopes agree. If it stalls or leaves that region,
             // require the full Huber solve, including for dividend weights.
-            if let Ok(solution) = qp.solve("carry QP", q) {
+            if let Ok(solution) = spread.solve(q) {
                 if self.pairs.iter().all(|pair| {
                     let value = solution[cols.prepaid(pair.expiry)]
                         - pair.strike * solution[cols.discount(pair.expiry)];
@@ -289,14 +289,35 @@ impl Problem<'_> {
                 }
             }
             let (huber, cost) =
-                tail_program.get_or_insert_with(|| self.program(Form::Huber, shared));
+                tail_program.get_or_insert_with(|| self.bounded_program(Form::Huber, shared));
             let dividends = cols.dividends(0)..cols.dividends(cols.expiries);
             cost[dividends.clone()].copy_from_slice(&q[dividends]);
-            huber.solve("carry QP", cost)
+            huber.solve(cost)
         })
     }
 
-    fn program(&self, form: Form, shared: Option<&SharedForwardState<'_>>) -> (Program, Vec<f64>) {
+    fn bounded_program<'a>(
+        &'a self,
+        form: Form,
+        shared: Option<&'a SharedForwardState<'_>>,
+    ) -> (BoundedProgram<'a>, Vec<f64>) {
+        let (pilot, q) = self.program(form, shared, PriceBounds::Pilot);
+        let program = BoundedProgram {
+            problem: self,
+            form,
+            shared,
+            pilot,
+            full: None,
+        };
+        (program, q)
+    }
+
+    fn program(
+        &self,
+        form: Form,
+        shared: Option<&SharedForwardState<'_>>,
+        prices: PriceBounds,
+    ) -> (Program, Vec<f64>) {
         let columns = self.columns();
         let (blocks, terms, bounds, entries) = match form {
             Form::Spread => (2, 5, 4, 8),
@@ -315,7 +336,7 @@ impl Problem<'_> {
         );
         objective.parity_loss(&self.pairs, form, &mut rows);
         curve_constraints(
-            &mut rows, columns, self.data, self.times, self.spec, self.cfg,
+            &mut rows, columns, self.data, self.times, self.spec, self.cfg, prices,
         );
         objective.curve_anchors(self.data, self.times, self.spec);
         objective.curvature(self.times, self.spec);
@@ -323,6 +344,73 @@ impl Problem<'_> {
             state.constrain(columns, &mut rows);
         }
         (Program::new(objective.p.into_csc(), rows), objective.q)
+    }
+}
+
+// Leave headroom above the solver's 1e-10 feasibility tolerance.
+const POSITIVE_PRICE: f64 = 1e-6;
+
+#[derive(Clone, Copy)]
+enum PriceBounds {
+    Pilot,
+    Full,
+}
+
+impl PriceBounds {
+    // Price columns are [A₀ … Aₙ₋₁, S₀]. A cheaper futures delivery
+    // must not inherit the pilot floor from the global price scale.
+    fn floor(self, data: &ParityData, spec: ContractSpec, column: usize) -> f64 {
+        match self {
+            Self::Pilot if spec.is_futures() && column < data.slices.len() => {
+                0.1 * data.slices[column].reference.price() / data.price_scale
+            }
+            Self::Pilot => 0.1,
+            Self::Full => POSITIVE_PRICE,
+        }
+    }
+}
+
+struct BoundedProgram<'a> {
+    problem: &'a Problem<'a>,
+    form: Form,
+    shared: Option<&'a SharedForwardState<'a>>,
+    pilot: Program,
+    full: Option<Program>,
+}
+
+impl BoundedProgram<'_> {
+    fn solve(&mut self, cost: &[f64]) -> Result<Vec<f64>> {
+        let cols = self.problem.columns();
+        let checked = |qp: &Program| {
+            let x = qp.solve("carry QP", cost)?;
+            // AlmostSolved can exceed the positivity margin. Check [A, S₀, D]
+            // before computing any ratio or logarithm.
+            if x[..cols.dividends(0)].iter().any(|&v| v <= 0.0) {
+                exn::bail!(UnfoldError::solver_failure(
+                    "carry QP returned a nonpositive price or discount"
+                ));
+            }
+            Ok(x)
+        };
+
+        // An interior optimum of the convex pilot remains optimal when
+        // the bounds relax. Recheck after each change in dividend costs.
+        if let Ok(x) = checked(&self.pilot) {
+            let interior = (0..=cols.spot()).all(|i| {
+                let floor = PriceBounds::Pilot.floor(self.problem.data, self.problem.spec, i);
+                // Reserve the square root of the gap tolerance for slack.
+                x[i] > floor.max(POSITIVE_PRICE) + 1e-5
+            });
+            if interior {
+                return Ok(x);
+            }
+        }
+        let full = self.full.get_or_insert_with(|| {
+            self.problem
+                .program(self.form, self.shared, PriceBounds::Full)
+                .0
+        });
+        checked(full)
     }
 }
 
@@ -493,6 +581,7 @@ fn curve_constraints(
     times: &[f64],
     spec: ContractSpec,
     cfg: &CarryConfig,
+    prices: PriceBounds,
 ) {
     let spot = cols.spot();
     for (j, &t) in times.iter().enumerate() {
@@ -502,13 +591,7 @@ fn curve_constraints(
         let (lower, upper) = data.slices[j].discount_bounds;
         rows.push_inequality([(d, -1.0)], -lower);
         rows.push_inequality([(d, 1.0)], upper);
-        // A cheaper delivery must not inherit a floor from the global price scale.
-        let floor = if spec.is_futures() {
-            0.1 * data.slices[j].reference.price() / data.price_scale
-        } else {
-            0.1
-        };
-        rows.push_inequality([(a, -1.0)], -floor);
+        rows.push_inequality([(a, -1.0)], -prices.floor(data, spec, a));
 
         // H starts at zero and cannot decrease or exceed the dividend cap.
         if j == 0 {
@@ -527,7 +610,7 @@ fn curve_constraints(
             }
         }
     }
-    rows.push_inequality([(spot, -1.0)], -0.1);
+    rows.push_inequality([(spot, -1.0)], -prices.floor(data, spec, spot));
 }
 
 fn fit_dividends(
@@ -598,7 +681,7 @@ mod tests {
                 cfg: &cfg,
             };
             let cols = problem.columns();
-            let (huber, q) = problem.program(Form::Huber, None);
+            let (huber, q) = problem.program(Form::Huber, None, PriceBounds::Full);
             let solution =
                 fit_dividends(q, cols, 0.25, |cost| huber.solve("Huber reference", cost))?;
             let reference = cols.estimates(&solution, data.price_scale);
