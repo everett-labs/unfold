@@ -63,7 +63,7 @@ class FixtureTests(unittest.TestCase):
                     if e.label is not None:
                         self.assertEqual(surface.expiry_by_label(e.label).maturity, e.maturity)
                     k = e.forward
-                    data = e.sample([k])
+                    data = e.evaluate([k])
                     self.assertEqual(data["iv"], [e.atm_iv])
                     self.assertEqual(e.total_variance(k), e.atm_total_variance)
                     self.assertEqual(data["density"], [e.distribution.density(k)])

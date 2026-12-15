@@ -59,7 +59,7 @@ d.prob_above(k)                              # 0.3845
 d.normalized().prob_between(0.9, 1.1)        # 0.6851
 d.quantile(0.50)                             # 99.51
 
-grid = e.sample([95, 100, 105], fields=["iv", "density"])
+grid = e.evaluate([95, 100, 105], fields=["iv", "density"])
 grid["iv"]                                   # [0.2014, 0.2015, 0.2012]
 grid["density"]                              # [0.0375, 0.0396, 0.0330]
 

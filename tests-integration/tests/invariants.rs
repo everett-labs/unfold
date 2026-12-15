@@ -177,10 +177,7 @@ fn explicit_quote_ticks_make_the_chain_default_irrelevant() -> TestResult {
             assert_eq!(a.prepaid_forwards(), b.prepaid_forwards());
             assert_eq!(a.zero_rates(), b.zero_rates());
             assert_eq!(a.implied_yields(), b.implied_yields());
-            assert_eq!(
-                a.dividends().map(|d| d.events()),
-                b.dividends().map(|d| d.events())
-            );
+            assert_eq!(a.dividends(), b.dividends());
         }
     }
     Ok(())
@@ -280,12 +277,12 @@ fn compare_fit(base: &Fit, changed: &Fit, n: usize, check: Comparison) -> TestRe
         check.close(spot, b.spot().unwrap() / factor);
     }
     if let Some(schedule) = a.dividends() {
-        let events = b.dividends().unwrap().events();
+        let events = b.dividends().unwrap();
         if spec.is_american() {
             assert!(!events.is_empty());
         }
-        assert_eq!(schedule.events().len(), events.len());
-        for (left, right) in schedule.events().iter().zip(events) {
+        assert_eq!(schedule.len(), events.len());
+        for (left, right) in schedule.iter().zip(events) {
             assert_eq!(
                 (left.earliest, left.latest, left.estimated_time),
                 (right.earliest, right.latest, right.estimated_time)

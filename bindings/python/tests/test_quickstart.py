@@ -218,7 +218,7 @@ class QuickstartTests(unittest.TestCase):
             with self.assertRaises(TypeError):
                 e.price("put", flag)
             with self.assertRaisesRegex(TypeError, r"strikes\[1\]"):
-                e.sample([100, flag])
+                e.evaluate([100, flag])
             for column in ("strike", "bid", "ask", "tick"):
                 row = dict(quotes[0])
                 row[column] = flag
@@ -401,9 +401,9 @@ class QuickstartTests(unittest.TestCase):
         self.assertEqual(e.iv(Decimal("102.5")), e.iv(Fraction(205, 2)))
         strikes = [95.0, 100.0]
         vector = memoryview(array("d", strikes))
-        table = e.sample(vector)
+        table = e.evaluate(vector)
         self.assertEqual(table["strike"], strikes)
-        self.assertEqual(table, e.sample(strikes))
+        self.assertEqual(table, e.evaluate(strikes))
         matrix = memoryview(bytearray(16)).cast("d", shape=[2, 1])
         with self.assertRaises(TypeError):
-            e.sample(matrix)
+            e.evaluate(matrix)

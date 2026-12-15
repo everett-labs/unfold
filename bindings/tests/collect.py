@@ -83,8 +83,8 @@ def fixture(data):
 
 def plot(e):
     points = [75 + i / 8 for i in range(401)]
-    table = e.sample(points)
-    smile = e.sample(points, fields=["iv", "density"])
+    table = e.evaluate(points)
+    smile = e.evaluate(points, fields=["iv", "density"])
     if list(table) != ["strike", "call", "put", "iv", "density"] or table["strike"] != points:
         raise AssertionError("Default grid shape or order changed")
     if list(smile) != ["strike", "iv", "density"] or any(smile[k] != table[k] for k in smile):
@@ -156,13 +156,13 @@ def collect(data):
         "mixedRatioBatch": error(lambda: normalized.prices([("put", 1), ("call", -0.2), ("put", False)])),
         "badKind": error(lambda: e.prices([("put", 95), ("other", 100)])),
         "mixedBatch": error(lambda: e.prices([("call", 100), ("put", -2), ("other", 95)])),
-        "mixedGrid": error(lambda: e.sample([100, 0, False])),
-        "unknownColumn": error(lambda: e.sample([100], fields=["iv", "calls"])),
-        "duplicateColumn": error(lambda: e.sample([], fields=["iv", "iv"])),
-        "strikeColumn": error(lambda: e.sample([], fields=["strike"])),
-        "badSelectedPoint": error(lambda: e.sample([100, 0], fields=["call"])),
-        "tinySelectedPoint": error(lambda: e.sample([100, math.ulp(0.0)], fields=["density"])),
-        "emptyFieldsBadPoint": error(lambda: e.sample([100, 0], fields=[])),
+        "mixedGrid": error(lambda: e.evaluate([100, 0, False])),
+        "unknownColumn": error(lambda: e.evaluate([100], fields=["iv", "calls"])),
+        "duplicateColumn": error(lambda: e.evaluate([], fields=["iv", "iv"])),
+        "strikeColumn": error(lambda: e.evaluate([], fields=["strike"])),
+        "badSelectedPoint": error(lambda: e.evaluate([100, 0], fields=["call"])),
+        "tinySelectedPoint": error(lambda: e.evaluate([100, math.ulp(0.0)], fields=["density"])),
+        "emptyFieldsBadPoint": error(lambda: e.evaluate([100, 0], fields=[])),
     }
     return {
         "python": sys.version.split()[0], "target": target(), **summary(fit),
@@ -173,7 +173,7 @@ def collect(data):
         "ratioZeroPrices": normalized.prices([("call", 0), ("put", 0)]),
         "logAtForward": log.price("put", 0),
         "values": values(e, k), "edited": values(updated, k), "plots": [plot(e), plot(updated)],
-        "edges": e.sample([1, k, 400, k], fields=["prob_above", "total_variance", "cdf", "iv"]),
+        "edges": e.evaluate([1, k, 400, k], fields=["prob_above", "total_variance", "cdf", "iv"]),
         "oneSided": [call(90, 10.55), put(90, None, 0.75, label="90P", tick=0.01)],
         "errors": errors, "boundary": boundary,
         "rejected": [error(lambda: unfold(dict(chain, spec=spec))) for spec in data["rejected"]],

@@ -419,14 +419,12 @@ fn normalized_pricing_uses_contract_specific_premium_units() -> Result<()> {
             let p = expiry.pricer();
             let norm = p.normalized();
             let log = p.log_moneyness();
-            let alias = p.moneyness();
             let switched = log.normalized();
             for (kind, x) in [(Call, 0.9_f64), (Call, 1.0), (Put, 1.05)] {
                 let k = x * f;
                 let price = p.price(kind, k)? / scale;
                 let european = p.european_price(kind, k)? / scale;
                 let premium = p.early_exercise_premium(kind, k)? / scale;
-                assert_eq!(alias.price(kind, x)?, norm.price(kind, x)?);
                 assert_eq!(switched.price(kind, x)?, norm.price(kind, x)?);
                 for (view, value) in [(&norm, x), (&log, x.ln())] {
                     assert!(
@@ -669,7 +667,7 @@ fn check_carry(chain: &OptionChain, clean: &Surface, changed: &Surface) {
     );
     if chain.spec.is_american() {
         let dividend = |s: &Surface| {
-            let [event] = s.carry().dividends().unwrap().events() else {
+            let [event] = s.carry().dividends().unwrap() else {
                 panic!("expected a single dividend");
             };
             assert_eq!(
@@ -737,7 +735,7 @@ fn check_change(
 fn missing_american_calls_preserve_the_dividend_and_remaining_quotes() -> Result<()> {
     let chain = load_fixture("SYN_AMERICAN_DISCRETE_DIV");
     let clean = audited_surface(&chain)?;
-    let [dividend] = clean.carry().dividends().unwrap().events() else {
+    let [dividend] = clean.carry().dividends().unwrap() else {
         panic!("expected one discrete dividend");
     };
     // This approximate independent check replaces the unconverged 0.39 snapshot.
@@ -1136,7 +1134,7 @@ fn american_pairs_without_a_dividend_keep_the_clean_majority() -> Result<()> {
     chain.spec = ContractSpec::linear_spot(American);
     chain.spot_ref = Some(100.0);
     let surface = audited_surface(&chain)?;
-    assert!(surface.carry().dividends().unwrap().events().is_empty());
+    assert!(surface.carry().dividends().unwrap().is_empty());
     let f = surface.expiry(0).unwrap().forward();
     assert_abs_diff_eq!(f, 100.0, epsilon = 0.5 * chain.tick);
     Ok(())
@@ -1520,7 +1518,6 @@ fn distribution_coordinates_preserve_events_and_transform_density() {
         for x in [0.8_f64, 0.98, 1.0, 1.05, 1.25] {
             let k = x * f;
             let r = x.ln();
-            assert_eq!(norm.cdf(x), price.moneyness().cdf(x));
             assert_eq!(norm.cdf(x), log.normalized().cdf(x));
             assert_abs_diff_eq!(price.cdf(k), norm.cdf(x), epsilon = 1e-12);
             assert_abs_diff_eq!(price.prob_above(k), log.prob_above(r), epsilon = 1e-12);
@@ -2956,7 +2953,7 @@ fn implied_dividends_are_events_within_maturity_windows() {
     let fit = unfold(&load_fixture("SYN_AMERICAN_DISCRETE_DIV")).unwrap();
     let carry = fit.surface.carry();
     assert_eq!(carry.maturities().len(), 5);
-    let [event] = carry.dividends().unwrap().events() else {
+    let [event] = carry.dividends().unwrap() else {
         panic!("expected one discrete dividend");
     };
     assert_eq!(event.earliest, carry.maturities()[0]);
@@ -3004,12 +3001,12 @@ fn european_spot_parity_recovers_known_dividend_pv() -> Result<()> {
             audited_surface(&OptionChain::new(spec, tick, slices))
         };
         let with_dividend = fit(div_pv)?;
-        let [event] = with_dividend.carry().dividends().unwrap().events() else {
+        let [event] = with_dividend.carry().dividends().unwrap() else {
             panic!("expected one discrete dividend");
         };
         assert_eq!((event.earliest, event.latest), (t0, t1));
         assert_abs_diff_eq!(event.present_value, div_pv, epsilon = tick);
-        assert!(fit(0.0)?.carry().dividends().unwrap().events().is_empty());
+        assert!(fit(0.0)?.carry().dividends().unwrap().is_empty());
     }
     Ok(())
 }
@@ -3017,14 +3014,7 @@ fn european_spot_parity_recovers_known_dividend_pv() -> Result<()> {
 #[test]
 fn empty_dividend_schedule_is_distinct_from_an_inapplicable_one() {
     let spot = unfold(&load_fixture("EXT_BIMODAL_EVENT")).unwrap();
-    assert!(
-        spot.surface
-            .carry()
-            .dividends()
-            .unwrap()
-            .events()
-            .is_empty()
-    );
+    assert!(spot.surface.carry().dividends().unwrap().is_empty());
     for name in [
         "EXT_LIMIT_UP_FUT",
         "SYN_FUTURES_STYLE_MARGIN",
@@ -3136,10 +3126,7 @@ fn assert_same_fit(chain: &OptionChain, changed: &OptionChain) -> (Fit, Fit) {
     assert_eq!(a.discount_factors(), b.discount_factors());
     assert_eq!(a.spot(), b.spot());
     assert_eq!(a.sources(), b.sources());
-    assert_eq!(
-        a.dividends().map(|d| d.events()),
-        b.dividends().map(|d| d.events())
-    );
+    assert_eq!(a.dividends(), b.dividends());
     assert_eq!(base.diagnostics.quote_fit, other.diagnostics.quote_fit);
     let pairs = base.surface.expiries().zip(other.surface.expiries());
     assert_eq!(pairs.len(), chain.expiries.len());
@@ -4090,7 +4077,7 @@ fn stale_american_wing_quotes_need_support_from_adjacent_strikes() -> Result<()>
     let check = |input: &OptionChain| -> Result<Surface> {
         let fit = unfold(input)?;
         let carry = fit.surface.carry();
-        let events = carry.dividends().unwrap().events();
+        let events = carry.dividends().unwrap();
         assert_eq!(events.len(), 1);
         assert_eq!(events[0].estimated_time, 0.375);
         assert_abs_diff_eq!(events[0].estimated_cash, payment, epsilon = tick);
@@ -4143,7 +4130,7 @@ fn stale_american_wing_quotes_need_support_from_adjacent_strikes() -> Result<()>
                 check(&book)?
             } else {
                 let surface = unfold(&book)?.surface;
-                assert!(surface.carry().dividends().unwrap().events().is_empty());
+                assert!(surface.carry().dividends().unwrap().is_empty());
                 surface
             };
             assert_abs_diff_eq!(center(&surface)?, reference, epsilon = tick);
@@ -4158,7 +4145,7 @@ fn stale_american_wing_quotes_need_support_from_adjacent_strikes() -> Result<()>
 fn check_dividend_book(mut book: OptionChain, reference: &Surface) -> Result<()> {
     for _ in 0..2 {
         let surface = unfold(&book)?.surface;
-        let events = surface.carry().dividends().unwrap().events();
+        let events = surface.carry().dividends().unwrap();
         assert_eq!(events.len(), 1);
         assert_eq!(events[0].estimated_time, 0.375);
         assert_abs_diff_eq!(events[0].estimated_cash, 1.70, epsilon = book.tick);
@@ -4191,7 +4178,7 @@ fn missing_otm_offers_preserve_american_exercise_evidence() -> Result<()> {
             .quotes
             .retain(|q| q.kind == kind || q.strike == strike || (q.strike - 100.).abs() < 5.);
         let control = unfold(&book)?.surface;
-        assert_eq!(control.carry().dividends().unwrap().events().len(), 1);
+        assert_eq!(control.carry().dividends().unwrap().len(), 1);
         let other = book.expiries[2]
             .quotes
             .iter_mut()
@@ -4199,7 +4186,7 @@ fn missing_otm_offers_preserve_american_exercise_evidence() -> Result<()> {
             .unwrap();
         other.bid = Some(chain.tick);
         let blocked = unfold(&book)?.surface;
-        assert!(blocked.carry().dividends().unwrap().events().is_empty());
+        assert!(blocked.carry().dividends().unwrap().is_empty());
     }
     Ok(())
 }
@@ -4230,7 +4217,7 @@ fn exercise_onset_is_continuous_across_the_later_bid() -> Result<()> {
     let right = fit(bid + 1e-7)?;
     let (a, b) = (left.surface.carry(), right.surface.carry());
     let cash = |curve: &unfold_core::CarryCurve| {
-        let events = curve.dividends().unwrap().events();
+        let events = curve.dividends().unwrap();
         assert_eq!(events.len(), 1);
         events[0].estimated_cash
     };
@@ -4285,13 +4272,13 @@ fn one_sided_wing_subdivision_preserves_the_central_fit() -> Result<()> {
     };
     // With no rise in either outer price there is no payment signal.
     let flat = fit(1, 21.)?.surface;
-    assert!(flat.carry().dividends().unwrap().events().is_empty());
+    assert!(flat.carry().dividends().unwrap().is_empty());
     let sparse = fit(0, 20.5)?.surface;
-    let payments = sparse.carry().dividends().unwrap().events();
+    let payments = sparse.carry().dividends().unwrap();
     assert!(!payments.is_empty());
     for count in [1, 12, 19, 50] {
         let dense = fit(count, 20.5)?.surface;
-        let events = dense.carry().dividends().unwrap().events();
+        let events = dense.carry().dividends().unwrap();
         assert_eq!(events.len(), payments.len());
         for (a, b) in payments.iter().zip(events) {
             assert_eq!(a.estimated_time, b.estimated_time);
@@ -4327,7 +4314,7 @@ fn uninformative_outer_listings_preserve_the_dividend() -> Result<()> {
             epsilon = chain.tick
         );
         if bid == 23.30 {
-            assert!(surface.carry().dividends().unwrap().events().is_empty());
+            assert!(surface.carry().dividends().unwrap().is_empty());
         } else {
             check_dividend_book(book, &reference)?;
         }

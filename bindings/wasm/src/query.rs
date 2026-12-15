@@ -18,7 +18,7 @@
 use self_cell::self_cell;
 use serde::Deserialize;
 use unfold_bindings::Failure;
-use unfold_bindings::sample;
+use unfold_bindings::evaluate;
 use unfold_core::Expiry;
 use unfold_core::OptionKind;
 use unfold_core::Pricer;
@@ -39,7 +39,7 @@ enum Operation {
     IvSmoothed(f64),
     TotalVariance(f64),
     Distribution(Coordinate, Probability),
-    Sample {
+    Evaluate {
         strikes: Vec<f64>,
         fields: Vec<String>,
     },
@@ -164,7 +164,7 @@ impl CachedSurface {
                 Operation::Iv(k) => encode(e.iv(k)?),
                 Operation::IvSmoothed(k) => encode(e.iv_smoothed(k)?),
                 Operation::TotalVariance(k) => encode(e.total_variance(k)?),
-                Operation::Sample { strikes, fields } => encode(sample(e, &strikes, &fields)?),
+                Operation::Evaluate { strikes, fields } => encode(evaluate(e, &strikes, &fields)?),
                 Operation::Distribution(coordinate, op) => {
                     let d = e.distribution();
                     let d = match coordinate {

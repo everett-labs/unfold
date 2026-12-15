@@ -305,7 +305,7 @@ impl<'a> Calibration<'a> {
         self.timing.early_exercise += start.elapsed();
         let mut carry_ticks = 0_f64;
         for (j, range) in self.chain.expiry_rows().enumerate() {
-            let changes = match (trial.dividends(), old.dividends()) {
+            let changes = match (&trial.dividends, &old.dividends) {
                 (Some(a), Some(b)) => {
                     let [raw, published] = a.changes(b, j);
                     [trial.s0 - old.s0, raw, published]

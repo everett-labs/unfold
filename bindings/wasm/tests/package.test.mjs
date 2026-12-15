@@ -122,11 +122,11 @@ test("install the archive offline, check public types and run both Node examples
     assert.ok(notices.includes(dependency + " "), dependency);
   }
   for (const example of ["quickstart.ts", "carry.ts"]) copyFileSync("examples/" + example, join(dir, example));
-  for (const file of ["sample.types.ts", "pricing.types.ts"]) copyFileSync("tests/" + file, join(dir, file));
+  for (const file of ["evaluate.types.ts", "pricing.types.ts"]) copyFileSync("tests/" + file, join(dir, file));
   // The public types must also work without DOM or Node ambient declarations.
   execFileSync(process.execPath, [
     resolve("node_modules/typescript/bin/tsc"), "--strict", "--target", "es2022", "--lib", "es2022",
-    "--module", "nodenext", "--noEmit", "sample.types.ts", "pricing.types.ts",
+    "--module", "nodenext", "--noEmit", "evaluate.types.ts", "pricing.types.ts",
   ], { cwd: dir });
   execFileSync(process.execPath, [
     resolve("node_modules/typescript/bin/tsc"), "--strict", "--target", "es2022",

@@ -1,16 +1,16 @@
 import { type CarryCurve, type CarrySource, snapshot } from "./carry.js";
 import { type ContractSpec, type OptionChain, checkShape } from "./chain.js";
+import { type Evaluation, type EvaluationField, type StrikeGrid, evaluateGrid } from "./evaluate.js";
 import { type Pricer, type PricerOptions, type Pricing, pricer } from "./pricer.js";
 import type { AuditReport, Diagnostics } from "./reports.js";
 import { type Query, invoke } from "./runtime.js";
-import { type Sample, type SampleField, type StrikeGrid, sampleGrid } from "./sample.js";
 
 export type { CarryCurve, CarrySource, ImpliedDividend } from "./carry.js";
 export { call, put, type ContractSpec, type ExpiryQuotes, type OptionChain, type OptionKind, type Quote } from "./chain.js";
+export type { Evaluation, EvaluationField } from "./evaluate.js";
 export type { Pricer, PricerOptions } from "./pricer.js";
 export type { AuditReport, CalendarAudit, Diagnostics } from "./reports.js";
 export { UnfoldError, type ErrorKind } from "./runtime.js";
-export type { Sample, SampleField } from "./sample.js";
 
 /** Owns a fitted surface in Wasm. Release it in a `finally` block. */
 export interface Fit {
@@ -85,9 +85,9 @@ export interface Expiry extends Pricing {
   /** Query the risk-neutral terminal distribution in price units. */
   distribution(): Distribution;
   /** Copy positive strikes and their call, put, IV and density columns in input order. */
-  sample(strikes: StrikeGrid): Sample;
+  evaluate(strikes: StrikeGrid): Evaluation;
   /** Copy positive strikes and only the requested columns. List each field at most once. */
-  sample<const F extends readonly SampleField[]>(strikes: StrikeGrid, options: { fields: F }): Sample<F>;
+  evaluate<const F extends readonly EvaluationField[]>(strikes: StrikeGrid, options: { fields: F }): Evaluation<F>;
 }
 
 /** A borrowed risk-neutral distribution derived from the European-equivalent curve. */
@@ -165,10 +165,10 @@ export function unfold(chain: OptionChain): Fit {
       },
     };
     const base = pricer(query);
-    function sample(strikes: StrikeGrid): Sample;
-    function sample<const F extends readonly SampleField[]>(strikes: StrikeGrid, options: { fields: F }): Sample<F>;
-    function sample(strikes: StrikeGrid, options?: { fields: readonly SampleField[] }) {
-      return sampleGrid(query, strikes, options);
+    function evaluate(strikes: StrikeGrid): Evaluation;
+    function evaluate<const F extends readonly EvaluationField[]>(strikes: StrikeGrid, options: { fields: F }): Evaluation<F>;
+    function evaluate(strikes: StrikeGrid, options?: { fields: readonly EvaluationField[] }) {
+      return evaluateGrid(query, strikes, options);
     }
     return {
       label() { check(); return curve.labels[index]; },
@@ -191,7 +191,7 @@ export function unfold(chain: OptionChain): Fit {
       ivSmoothed: k => query.ask({ ivSmoothed: k }),
       totalVariance: k => query.ask({ totalVariance: k }),
       distribution: () => distribution(query),
-      sample,
+      evaluate,
     };
   }));
   return {

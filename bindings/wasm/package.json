@@ -33,7 +33,7 @@
     "dist/THIRD-PARTY-NOTICES",
     "dist/index.js",
     "dist/node.js",
-    "dist/{api,carry,chain,index,pricer,reports,runtime,sample}.d.ts",
+    "dist/{api,carry,chain,evaluate,index,pricer,reports,runtime}.d.ts",
     "dist/unfold.wasm"
   ],
   "exports": {

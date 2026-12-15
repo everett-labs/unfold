@@ -16,7 +16,7 @@
 resolver = "3"
 
 [package]
-description = "Carry snapshots, sampling and error conversion for the Unfold bindings"
+description = "Carry snapshots, grid evaluation and error conversion for the Unfold bindings"
 edition = "2024"
 license = "Apache-2.0"
 name = "unfold-bindings"

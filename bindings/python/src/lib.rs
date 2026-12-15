@@ -16,9 +16,9 @@
 
 mod distribution;
 mod error;
+mod evaluate;
 mod input;
 mod pricer;
-mod sample;
 mod surface;
 
 use pyo3::prelude::*;

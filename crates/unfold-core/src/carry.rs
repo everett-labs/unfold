@@ -129,7 +129,7 @@ pub struct ImpliedDividend {
 
 /// Discrete dividends inferred from a linear spot option chain.
 #[derive(Debug, Clone)]
-pub struct DividendSchedule {
+pub(crate) struct DividendSchedule {
     pv_steps: Vec<f64>,
     cumulative: Vec<f64>,
     published: Vec<f64>,
@@ -197,12 +197,6 @@ impl DividendSchedule {
         ]
     }
 
-    /// Events in chronological order. Windows without dividends are omitted,
-    /// so event indices do not correspond to [`CarryCurve::maturities`].
-    pub fn events(&self) -> &[ImpliedDividend] {
-        &self.events
-    }
-
     fn cash_flows_before(&self, maturity: f64) -> Vec<CashDividend> {
         self.events
             .iter()
@@ -239,7 +233,7 @@ pub struct CarryCurve {
     // Pricing schedules need a numeric starting value even when spot is unavailable.
     pub(crate) s0: f64,
     spot: Option<f64>,
-    dividends: Option<DividendSchedule>,
+    pub(crate) dividends: Option<DividendSchedule>,
     q_cont: Vec<f64>,
     sources: Vec<CarrySource>,
 }
@@ -333,10 +327,12 @@ impl CarryCurve {
         (!self.spec.is_inverse() && !self.spec.is_futures()).then_some(&self.q)
     }
 
-    /// Implied discrete dividends for linear spot options. An empty schedule means
-    /// no dividends were detected. Futures and inverse options return `None`.
-    pub fn dividends(&self) -> Option<&DividendSchedule> {
-        self.dividends.as_ref()
+    /// Implied discrete dividends in chronological order. Linear spot options
+    /// return an empty slice if no dividends were detected. Futures and inverse
+    /// options return `None`. Windows without dividends are omitted, so event
+    /// indices do not correspond to [`maturities()`](Self::maturities).
+    pub fn dividends(&self) -> Option<&[ImpliedDividend]> {
+        self.dividends.as_ref().map(|d| d.events.as_slice())
     }
 
     /// Origin of each forward, including any missing-data fallback.
@@ -357,7 +353,7 @@ impl CarryCurve {
     /// Yield and cash flows for the American tree. Once a discrete payment is
     /// included, use only the residual continuous yield to avoid double counting.
     pub(crate) fn tree_dividends(&self, j: usize) -> (f64, Vec<CashDividend>) {
-        let Some(schedule) = self.dividends() else {
+        let Some(schedule) = self.dividends.as_ref() else {
             return (self.q[j], Vec::new());
         };
         let cash_flows = schedule.cash_flows_before(self.times[j]);
@@ -379,7 +375,8 @@ impl CarryCurve {
         log_prepaid.push(self.s0.max(1e-12).ln());
         for j in 0..self.times.len() {
             let cumulative_pv = self
-                .dividends()
+                .dividends
+                .as_ref()
                 .map_or(0., |schedule| schedule.published[j]);
             log_discounts.push(self.d[j].max(1e-12).ln());
             log_prepaid.push((self.a[j] + cumulative_pv).max(1e-12).ln());
@@ -445,7 +442,7 @@ pub(crate) fn estimate_carry(
             carry: a.carry,
         }
     });
-    let dividends = adjustment.and_then(|a| a.carry.dividends());
+    let dividends = adjustment.and_then(|a| a.carry.dividends.as_ref());
     let data = parity::collect(chain, premiums, cfg)?;
     let estimates = joint::fit(&data, &times, chain, cfg, dividends)?;
     let sources = data
@@ -780,13 +777,13 @@ mod tests {
         let below = schedule(0.0499);
         let at = schedule(0.05);
         let above = schedule(0.0501);
-        let [first, second] = at.events() else {
+        let [first, second] = at.events.as_slice() else {
             panic!("the threshold payment must be published")
         };
         assert_eq!((first.estimated_time, first.present_value), (0.125, 0.05));
         assert_eq!((second.estimated_time, second.present_value), (0.375, 1.));
-        assert_eq!(below.events(), &[*second]);
-        assert_eq!(above.events()[1], *second);
+        assert_eq!(below.events, [*second]);
+        assert_eq!(above.events[1], *second);
         let [raw, effective] = above.changes(&below, 1);
         assert!(raw.abs() < 0.001 && effective > 0.05);
         assert!(
@@ -806,7 +803,7 @@ mod tests {
             vec![0.99, 0.0, 1.90, 0.0],
             100.,
         );
-        let [first, second] = schedule.events() else {
+        let [first, second] = schedule.events.as_slice() else {
             panic!("expected two events");
         };
         assert_eq!((first.earliest, first.latest), (0.0, 0.25));

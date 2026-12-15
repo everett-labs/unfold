@@ -125,7 +125,7 @@ function compare(f: Fit) {
 function draw(f: Fit, quotes: readonly Quote[]) {
   const e = f.surface.expiry(0)!;
   const d = e.distribution();
-  const s = e.sample(strikes);
+  const s = e.evaluate(strikes);
   prices.set({ series: [
     { values: s.call, color: "var(--blue)" },
     { values: s.put, color: "var(--mint)" },

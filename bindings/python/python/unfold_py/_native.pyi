@@ -4,11 +4,11 @@ from typing import Any, Literal, final, overload
 from ._reports import CarryCurve, CarrySource
 from ._types import (
     ContractSpec,
-    DefaultSample,
+    DefaultEvaluation,
+    EvaluationField,
     OptionChain,
     OptionKind,
-    SampleField,
-    SelectedSample,
+    SelectedEvaluation,
 )
 
 __all__ = ["Distribution", "Expiry", "Pricer", "Surface", "unfold"]
@@ -131,13 +131,13 @@ class Expiry:
         """Return iv(strike) squared times maturity, or None if IV is unavailable."""
 
     @overload
-    def sample(self, strikes: Iterable[float], *, fields: None = None) -> DefaultSample:
-        """Sample positive strikes in input order and return strike, call, put, iv and density."""
+    def evaluate(self, strikes: Iterable[float], *, fields: None = None) -> DefaultEvaluation:
+        """Evaluate positive strikes in input order and return strike, call, put, iv and density."""
 
     @overload
-    def sample(
-        self, strikes: Iterable[float], *, fields: Sequence[SampleField]
-    ) -> SelectedSample:
+    def evaluate(
+        self, strikes: Iterable[float], *, fields: Sequence[EvaluationField]
+    ) -> SelectedEvaluation:
         """Return strike and the requested columns in input order for positive strikes.
 
         Select each field at most once. The strike column is always included.

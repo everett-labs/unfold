@@ -44,13 +44,9 @@ impl<'a> From<&'a unfold_core::CarryCurve> for CarryCurve<'a> {
             prepaid_forwards: c.prepaid_forwards(),
             zero_rates: c.zero_rates(),
             implied_yields: c.implied_yields(),
-            dividends: c.dividends().map(|schedule| {
-                schedule
-                    .events()
-                    .iter()
-                    .map(ImpliedDividend::from)
-                    .collect()
-            }),
+            dividends: c
+                .dividends()
+                .map(|events| events.iter().map(ImpliedDividend::from).collect()),
             sources: c.sources().iter().copied().map(CarrySource::from).collect(),
         }
     }
