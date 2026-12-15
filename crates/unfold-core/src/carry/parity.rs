@@ -37,10 +37,20 @@ use crate::statistics::percentile_sorted;
 
 pub(super) struct ParityData {
     pub slices: Vec<ParitySlice>,
-    pub price_scale: f64,
+    pub spot_scale: f64,
     pub fixed_spot: Option<f64>,
     pub exercise_bounds: Vec<(f64, f64, f64)>,
     pub exercise_windows: Vec<ExerciseWindow>,
+}
+
+impl ParityData {
+    pub fn prepaid_scale(&self, j: usize) -> f64 {
+        match self.slices[j].reference {
+            ForwardReference::Spot { .. } => self.spot_scale,
+            ForwardReference::Observed { delivery_scale, .. } => delivery_scale,
+            ForwardReference::SpotAnchor(spot) | ForwardReference::SpotFallback(spot) => spot,
+        }
+    }
 }
 
 pub(super) struct ParitySlice {
@@ -94,7 +104,7 @@ impl ParitySlice {
     pub fn forward_anchor(&self) -> Option<ForwardAnchor> {
         match self.reference {
             ForwardReference::Spot { .. } => None,
-            ForwardReference::Observed(_) => self.published.filter(ForwardAnchor::is_active),
+            ForwardReference::Observed { .. } => self.published.filter(ForwardAnchor::is_active),
             ForwardReference::SpotAnchor(price) | ForwardReference::SpotFallback(price) => {
                 Some(ForwardAnchor {
                     price,
@@ -681,11 +691,9 @@ pub(super) fn collect(
         slices.push(slice);
     }
 
-    // Only direct estimates and explicit fallbacks contribute to the scale.
-    // Borrow missing references from the delivery again after screening:
-    // the raw seed may have come from a rejected quote.
-    let mut anchors: Vec<_> = estimates.iter().flatten().copied().collect();
-    if chain.spec.is_futures() {
+    let spot_scale = if chain.spec.is_futures() {
+        // Rebuild each delivery after screening. The raw seed may
+        // have come from a rejected quote.
         let mut references = futures_references(chain, &estimates)?;
         for group in chain.calendar.groups() {
             let ForwardReference::SpotFallback(spot) = references[group.first_expiry()] else {
@@ -696,14 +704,13 @@ pub(super) fn collect(
                 .iter()
                 .any(|&j| slices[j].has_observation())
             {
-                anchors.push(spot);
                 for &j in group.expiries() {
                     references[j] = ForwardReference::SpotAnchor(spot);
                 }
             }
         }
         for (j, (slice, reference)) in slices.iter_mut().zip(references).enumerate() {
-            if let ForwardReference::SpotFallback(spot) = reference {
+            if let ForwardReference::SpotFallback(_) = reference {
                 // An expiry with only impossible pairs needs a real anchor
                 // from its delivery, even though no pairs survived.
                 let all_impossible = screens[j].pairs.is_empty() && screens[j].impossible;
@@ -713,11 +720,14 @@ pub(super) fn collect(
                         chain.calendar.group_of(j).display_name()
                     )));
                 }
-                anchors.push(spot);
             }
             slice.reference = reference;
         }
+        // Futures have no spot or dividends. Leave those auxiliary
+        // columns in solver units.
+        1.0
     } else {
+        let mut anchors: Vec<_> = estimates.iter().flatten().copied().collect();
         if let Some(spot) = spot_prior.filter(|_| anchors.is_empty()) {
             for slice in slices.iter_mut().filter(|s| s.has_observation()) {
                 anchors.push(spot);
@@ -731,23 +741,13 @@ pub(super) fn collect(
                 *forward = price;
             }
         }
-    }
-    if anchors.is_empty() {
-        bail!(UnfoldError::insufficient_quotes(
-            "no valid positive forward anchor available to estimate carry",
-        ));
-    }
-    let price_scale = median(&mut anchors);
-    if !price_scale.is_finite() || price_scale <= 0.0 {
-        bail!(UnfoldError::insufficient_quotes(
-            "carry scale estimate is non-positive or non-finite",
-        ));
-    }
+        price_scale(&mut anchors)?
+    };
     Ok(ParityData {
         exercise_bounds: exercise_bounds(chain, &slices),
         exercise_windows: exercise_windows(chain, &slices),
         slices,
-        price_scale,
+        spot_scale,
         fixed_spot,
     })
 }
@@ -982,7 +982,10 @@ pub(super) enum ForwardReference {
         forward: f64,
     },
     /// Parity or a publication from this futures delivery.
-    Observed(f64),
+    Observed {
+        forward: f64,
+        delivery_scale: f64,
+    },
     /// A spot prior resolves the unbounded side of a one-sided book.
     SpotAnchor(f64),
     /// No usable observation anywhere in this delivery.
@@ -993,7 +996,7 @@ impl ForwardReference {
     pub fn price(self) -> f64 {
         match self {
             Self::Spot { forward, .. }
-            | Self::Observed(forward)
+            | Self::Observed { forward, .. }
             | Self::SpotAnchor(forward)
             | Self::SpotFallback(forward) => forward,
         }
@@ -1228,14 +1231,29 @@ fn futures_references(
         .collect())
 }
 
+fn price_scale(anchors: &mut [f64]) -> Result<f64> {
+    let scale = median(anchors);
+    if !scale.is_finite() || scale <= 0.0 {
+        bail!(UnfoldError::insufficient_quotes(
+            "no valid positive forward anchor available to estimate carry",
+        ));
+    }
+    Ok(scale)
+}
+
 /// Resolve gaps only from observations on this delivery, then from spot.
 fn delivery_references(
     members: DeliverySlice<'_, Option<f64>>,
     spot: Option<f64>,
 ) -> Result<impl Iterator<Item = (usize, ForwardReference)>> {
     let mut observed: Vec<_> = members.iter().filter_map(|(_, price)| *price).collect();
+    // Only direct observations vote for the unit, before filling any gaps.
     let fallback = if !observed.is_empty() {
-        ForwardReference::Observed(median(&mut observed))
+        let delivery_scale = price_scale(&mut observed)?;
+        ForwardReference::Observed {
+            forward: delivery_scale,
+            delivery_scale,
+        }
     } else if let Some(spot) = spot {
         ForwardReference::SpotFallback(spot)
     } else {
@@ -1244,9 +1262,13 @@ fn delivery_references(
             members.group().display_name()
         )));
     };
-    Ok(members
-        .iter()
-        .map(move |(j, price)| (j, price.map_or(fallback, ForwardReference::Observed))))
+    Ok(members.iter().map(move |(j, price)| {
+        let reference = price.map_or(fallback, |forward| ForwardReference::Observed {
+            forward,
+            delivery_scale: fallback.price(),
+        });
+        (j, reference)
+    }))
 }
 
 /// At a daily price limit a published future can diverge from near-ATM

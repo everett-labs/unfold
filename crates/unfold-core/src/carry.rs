@@ -559,22 +559,25 @@ impl CarryStep {
         trial: CarryCurve,
     ) -> Result<CarryCurve> {
         let mut delta = Vec::new();
-        if chain.spec.is_futures() {
-            for group in chain.calendar.groups() {
+        // Strike units stay fixed across passes. Spot has one group,
+        // while each futures delivery can use a different price unit.
+        for group in chain.calendar.groups() {
+            let unit = group
+                .slice(&chain.expiries)
+                .iter()
+                .flat_map(|(_, expiry)| &chain.rows[expiry.rows.clone()])
+                .map(|row| row.strike)
+                .fold(0., f64::max);
+            if chain.spec.is_futures() {
                 let j = group.first_expiry();
-                delta.push(trial.f[j] - old.f[j]);
+                delta.push((trial.f[j] - old.f[j]) / unit);
+            } else {
+                delta.push((trial.s0 - old.s0) / unit);
+                for &j in group.expiries() {
+                    delta.push((trial.a[j] - old.a[j]) / unit);
+                    delta.push((trial.cumulative_pv(j) - old.cumulative_pv(j)) / unit);
+                }
             }
-        } else {
-            delta.push(trial.s0 - old.s0);
-            for j in 0..trial.times.len() {
-                delta.push(trial.a[j] - old.a[j]);
-                delta.push(trial.cumulative_pv(j) - old.cumulative_pv(j));
-            }
-        }
-        // Compare dimensionless increments in one fixed price unit across passes.
-        let unit = chain.rows.iter().map(|r| r.strike).fold(0., f64::max);
-        for d in &mut delta {
-            *d /= unit;
         }
         delta.extend(trial.d.iter().zip(&old.d).map(|(new, old)| new - old));
         let fraction = secant_fraction(&self.previous, &delta, self.fraction)?;
@@ -687,6 +690,13 @@ mod tests {
 
     use super::DividendSchedule;
     use super::TreeSchedule;
+    use crate::ContractSpec;
+    use crate::ExerciseStyle::American;
+    use crate::ExpiryQuotes;
+    use crate::OptionChain;
+    use crate::PremiumStyle::Upfront;
+    use crate::Quote;
+    use crate::prices::ExercisePremium;
 
     impl<'a> TreeSchedule<'a> {
         pub(crate) fn zero_yield_for_test(
@@ -700,6 +710,53 @@ mod tests {
                 log_prepaid: vec![spot.ln(); times.len()],
             }
         }
+    }
+
+    #[test]
+    fn carry_reversal_is_independent_of_other_delivery_units() -> crate::Result<()> {
+        let run = |unit: f64| -> crate::Result<[f64; 2]> {
+            let book = |t, scale: f64| {
+                let mut quotes = Vec::new();
+                for (k, call, put) in [(95., 8.9, 4.), (105., 4., 8.9)] {
+                    for mut quote in [
+                        Quote::call(k * scale, (call - 0.01) * scale, (call + 0.01) * scale),
+                        Quote::put(k * scale, (put - 0.01) * scale, (put + 0.01) * scale),
+                    ] {
+                        quote.tick = Some(0.01 * scale);
+                        quotes.push(quote);
+                    }
+                }
+                let mut expiry = ExpiryQuotes::new(t, quotes);
+                expiry.delivery = Some(format!("{t}"));
+                expiry
+            };
+            let spec = ContractSpec::linear_futures(American, Upfront);
+            let input = OptionChain::new(spec, 0.01, vec![book(0.25, 1.), book(0.5, unit)]);
+            let chain = input.prepare()?;
+            let cfg = super::CarryConfig::default();
+            let mut step = super::CarryStep::default();
+            let seed = super::estimate_carry(&chain, None, &cfg)?;
+            let refit = |carry, a, b| {
+                let premiums = [0., a, 0., a, 0., b * unit, 0., b * unit].map(ExercisePremium::new);
+                let adjustment = super::ExerciseAdjustment {
+                    premiums: &premiums,
+                    carry,
+                };
+                super::estimate_carry(&chain, Some(adjustment), &cfg)
+            };
+            // The first delivery reverses as its put premiums fall. The other keeps rising.
+            let first = step.advance(&chain, &seed, refit(&seed, 0.4, 0.1)?)?;
+            let trial = refit(&first, 0.1, 0.2)?;
+            let lower = trial.forwards()[0];
+            let next = step.advance(&chain, &first, trial)?;
+            let a = next.forwards()[0];
+            assert!(lower < a && a < first.forwards()[0]);
+            Ok([a, next.forwards()[1] / unit])
+        };
+        for (a, b) in run(1.)?.into_iter().zip(run(10_000.)?) {
+            assert_abs_diff_eq!(a, b, epsilon = 1e-6);
+        }
+        Ok(())
     }
 
     #[test]

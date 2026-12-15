@@ -24,7 +24,7 @@ pub(crate) fn median(vals: &mut [f64]) -> f64 {
     if n % 2 == 1 {
         vals[n / 2]
     } else {
-        0.5 * (vals[n / 2 - 1] + vals[n / 2])
+        vals[n / 2 - 1].midpoint(vals[n / 2])
     }
 }
 
@@ -62,4 +62,14 @@ pub(crate) fn central_half(mut points: Vec<(f64, f64)>) -> Option<(f64, f64)> {
         sum = next;
     }
     Some((value / (0.5 * total), total))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::median;
+
+    #[test]
+    fn median_survives_overflow_of_the_middle_pair_sum() {
+        assert_eq!(median(&mut [1e308, 1e308]), 1e308);
+    }
 }

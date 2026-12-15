@@ -12,8 +12,9 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//! Fit all linear expiries jointly. Prices, strikes and cumulative dividend
-//! present values are divided by one common price scale. Discounts are unitless.
+//! Fit all linear expiries jointly. Each delivery shares a price unit for
+//! prepaid prices and parity quotes. Spot and dividends share the spot unit.
+//! Discounts are unitless.
 //! A = D F is the prepaid forward and H is cumulative dividend PV.
 
 use super::CarryConfig;
@@ -58,7 +59,7 @@ pub(super) fn fit(
     let cols = problem.columns();
     if !spec.is_futures() || chain.calendar.pairs().is_empty() {
         let solution = problem.solve_step(None)?;
-        let mut estimates = cols.estimates(&solution, data.price_scale);
+        let mut estimates = cols.estimates(&solution, data);
         // Use the exact equality target at exercise boundaries, where even
         // roundoff in spot can change whether a bid survives.
         if let Some(spot) = data.fixed_spot {
@@ -71,7 +72,7 @@ pub(super) fn fit(
         let solution = problem.solve_step(Some(&state))?;
         // Daily margining fixes D = 1, making the first solve exact.
         if chain.spec.is_futures_style_margin() || state.update(cols, &solution) {
-            return Ok(cols.estimates(&solution, data.price_scale));
+            return Ok(cols.estimates(&solution, data));
         }
     }
     exn::bail!(UnfoldError::solver_failure(
@@ -96,9 +97,12 @@ impl<'a> SharedForwardState<'a> {
                 .calendar
                 .groups()
                 .iter()
-                .map(|group| DeliveryForward {
-                    group,
-                    forward: data.slices[group.first_expiry()].reference.price() / data.price_scale,
+                .map(|group| {
+                    let j = group.first_expiry();
+                    DeliveryForward {
+                        group,
+                        forward: data.slices[j].reference.price() / data.prepaid_scale(j),
+                    }
                 })
                 .collect(),
             discounts: times
@@ -220,9 +224,9 @@ fn scaled_pairs(
     data: &ParityData,
     dividends: Option<&DividendSchedule>,
 ) -> Result<Vec<ScaledPair>> {
-    let scale = data.price_scale;
     let mut pairs = Vec::with_capacity(data.slices.iter().map(|s| s.pairs.len()).sum());
     for (j, slice) in data.slices.iter().enumerate() {
+        let scale = data.prepaid_scale(j);
         // Phase in the precision cap over one tick of widening per leg.
         let blend = smoothstep(slice.measure_conflict()?, 0.0, 1.0);
         let dividend = dividends.map_or(0.0, |schedule| schedule.pv_steps[j]);
@@ -322,12 +326,12 @@ impl Columns {
             .collect()
     }
 
-    fn estimates(self, solution: &[f64], scale: f64) -> Estimates {
-        let spot = solution[self.spot()] * scale;
-        let dividend_steps = self.steps(solution, scale);
+    fn estimates(self, solution: &[f64], data: &ParityData) -> Estimates {
+        let spot = solution[self.spot()] * data.spot_scale;
+        let dividend_steps = self.steps(solution, data.spot_scale);
         Estimates {
             prepaid: (0..self.expiries)
-                .map(|j| solution[self.prepaid(j)] * scale)
+                .map(|j| solution[self.prepaid(j)] * data.prepaid_scale(j))
                 .collect(),
             discounts: (0..self.expiries)
                 .map(|j| solution[self.discount(j)])
@@ -474,7 +478,7 @@ impl Problem<'_> {
             &mut rows, columns, self.data, self.times, self.spec, self.cfg, prices,
         );
         // The auxiliary variable measures distance outside each interval.
-        let scale = self.data.price_scale;
+        let scale = self.data.spot_scale;
         for (i, &(lo, hi, reliability)) in self.data.exercise_bounds.iter().enumerate() {
             let slack = first_bound + i;
             rows.push_inequality([(columns.spot(), -1.), (slack, -1.)], -lo / scale);
@@ -502,13 +506,8 @@ enum PriceBounds {
 }
 
 impl PriceBounds {
-    // Price columns are [A₀ … Aₙ₋₁, S₀]. A cheaper futures delivery
-    // must not inherit the pilot floor from the global price scale.
-    fn floor(self, data: &ParityData, spec: ContractSpec, column: usize) -> f64 {
+    fn floor(self) -> f64 {
         match self {
-            Self::Pilot if spec.is_futures() && column < data.slices.len() => {
-                0.1 * data.slices[column].reference.price() / data.price_scale
-            }
             Self::Pilot => 0.1,
             Self::Full => POSITIVE_PRICE,
         }
@@ -541,12 +540,9 @@ impl BoundedProgram<'_> {
         // An interior optimum of the convex pilot remains optimal when
         // the bounds relax. Recheck after each change in dividend costs.
         if let Ok(x) = checked(&self.pilot) {
-            let interior = (0..=cols.spot()).all(|i| {
-                let floor = PriceBounds::Pilot.floor(self.problem.data, self.problem.spec, i);
-                // Reserve the square root of the gap tolerance for slack.
-                x[i] > floor.max(POSITIVE_PRICE) + 1e-5
-            });
-            if interior {
+            // Reserve the square root of the gap tolerance for slack.
+            let threshold = PriceBounds::Pilot.floor() + 1e-5;
+            if x[..=cols.spot()].iter().all(|&price| price > threshold) {
                 return Ok(x);
             }
         }
@@ -664,7 +660,7 @@ impl Objective {
         // midpoint discount used to convert the event PV to cash.
         for event in &data.exercise_windows {
             let j = event.expiry;
-            let weight = event.confidence * (data.price_scale / event.noise).powi(2);
+            let weight = event.confidence * (data.spot_scale / event.noise).powi(2);
             for (terms, target) in [
                 (
                     [(cols.discount(j - 1), 0.5), (cols.discount(j), 0.5)],
@@ -672,7 +668,7 @@ impl Objective {
                 ),
                 (
                     [(cols.dividends(j), 1.), (cols.dividends(j - 1), -1.)],
-                    event.payment_pv / data.price_scale,
+                    event.payment_pv / data.spot_scale,
                 ),
             ] {
                 self.p.add_quad(&terms, weight);
@@ -694,9 +690,10 @@ impl Objective {
             let a = cols.prepaid(j);
             let d = cols.discount(j);
             if let Some(anchor) = data.slices[j].forward_anchor() {
-                // Penalize (A - D F) / F independently of the common solver scale.
-                let forward = anchor.price / data.price_scale;
-                let weight = anchor.weight * (data.price_scale / anchor.price).powi(2);
+                // Penalize (A - D F) / F independently of the delivery unit.
+                let scale = data.prepaid_scale(j);
+                let forward = anchor.price / scale;
+                let weight = anchor.weight * (scale / anchor.price).powi(2);
                 self.p.add_quad(&[(a, 1.0), (d, -forward)], weight);
             }
             let (discount, weight) = if spec.is_futures() {
@@ -812,7 +809,7 @@ fn curve_constraints(
 ) {
     let spot = cols.spot();
     if let Some(price) = data.fixed_spot {
-        rows.push_equality([(spot, 1.)], price / data.price_scale);
+        rows.push_equality([(spot, 1.)], price / data.spot_scale);
     }
     for (j, &t) in times.iter().enumerate() {
         let a = cols.prepaid(j);
@@ -821,7 +818,7 @@ fn curve_constraints(
         let (lower, upper) = data.slices[j].discount_bounds;
         rows.push_inequality([(d, -1.0)], -lower);
         rows.push_inequality([(d, 1.0)], upper);
-        rows.push_inequality([(a, -1.0)], -prices.floor(data, spec, a));
+        rows.push_inequality([(a, -1.0)], -prices.floor());
 
         // H starts at zero and cannot decrease or exceed the dividend cap.
         if j == 0 {
@@ -840,7 +837,7 @@ fn curve_constraints(
             }
         }
     }
-    rows.push_inequality([(spot, -1.0)], -prices.floor(data, spec, spot));
+    rows.push_inequality([(spot, -1.0)], -prices.floor());
 }
 
 fn fit_dividends(
@@ -1029,7 +1026,7 @@ mod tests {
                 let (huber, q) = problem.program(Form::Huber, None, PriceBounds::Full);
                 let solution =
                     fit_dividends(q, cols, spec, |cost| huber.solve("Huber reference", cost))?;
-                let reference = cols.estimates(&solution, data.price_scale);
+                let reference = cols.estimates(&solution, &data);
                 let fitted = fit(&data, &times, &chain, &cfg, None)?;
                 assert!(reference.dividend_steps[1] > 1.0);
                 let value = reference.prepaid[1] - 100. * reference.discounts[1];
@@ -1099,14 +1096,14 @@ mod tests {
         let state = SharedForwardState {
             deliveries: vec![DeliveryForward {
                 group: &chain.calendar.groups()[0],
-                forward: fitted.prepaid[0] / fitted.discounts[0] / data.price_scale,
+                forward: fitted.prepaid[0] / fitted.discounts[0] / data.prepaid_scale(0),
             }],
             discounts: fitted.discounts,
         };
         let next = problem.solve_step(Some(&state))?;
         for (j, &discount) in state.discounts.iter().enumerate() {
             let new_d = next[cols.discount(j)];
-            let new_f = next[cols.prepaid(j)] * data.price_scale / new_d;
+            let new_f = next[cols.prepaid(j)] * data.prepaid_scale(j) / new_d;
             assert_abs_diff_eq!(new_f, fitted.prepaid[j] / discount, epsilon = 1e-8);
             assert_abs_diff_eq!(new_d, discount, epsilon = 1e-8);
         }
