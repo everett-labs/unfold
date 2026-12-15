@@ -1,6 +1,6 @@
 {
   "name": "@everett-labs/unfold-js",
-  "version": "0.2.0",
+  "version": "0.2.1",
   "description": "Fit arbitrage-free option price surfaces from bids and asks. Query implied volatility, carry, dividends and risk-neutral distributions in Node.js and browsers with WebAssembly.",
   "homepage": "https://github.com/everett-labs/unfold/tree/main/bindings/wasm#readme",
   "bugs": "https://github.com/everett-labs/unfold/issues",
