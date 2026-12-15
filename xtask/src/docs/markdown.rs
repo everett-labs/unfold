@@ -23,25 +23,27 @@ pub(super) enum Item<'a> {
     Tag(&'a str),
 }
 
-// Keep the line numbers intact even when a fence contains shorter runs of its delimiter.
-fn unfenced(text: &str) -> impl Iterator<Item = &str> {
+// Select prose (None) or a fenced language, leaving blank lines for diagnostics.
+pub(super) fn lines<'a>(text: &'a str, language: Option<&str>) -> impl Iterator<Item = &'a str> {
     let mut fence = None;
     text.lines().map(move |line| {
         let trimmed = line.trim();
-        if let Some((mark, size)) = fence {
+        if let Some((mark, size, lang)) = fence {
             if trimmed.len() >= size && run(trimmed, mark) == trimmed.len() {
                 fence = None;
+                return "";
             }
-            return "";
+            return if language == Some(lang) { line } else { "" };
         }
         if let Some(mark @ ('`' | '~')) = trimmed.chars().next() {
             let size = run(trimmed, mark);
             if size >= 3 && (mark == '~' || !trimmed[size..].contains('`')) {
-                fence = Some((mark, size));
+                let lang = trimmed[size..].split_whitespace().next().unwrap_or("");
+                fence = Some((mark, size, lang));
                 return "";
             }
         }
-        line
+        if language.is_none() { line } else { "" }
     })
 }
 
@@ -67,7 +69,7 @@ fn span_end(text: &str, size: usize) -> Option<usize> {
 
 // Only hide a span if a matching run of backticks closes it. Keep newlines for diagnostics.
 pub(super) fn prose(text: &str) -> String {
-    let text = unfenced(text).collect::<Vec<_>>().join("\n");
+    let text = lines(text, None).collect::<Vec<_>>().join("\n");
     let mut result = String::new();
     let mut rest = text.as_str();
     while let Some((before, after)) = rest.split_once('`') {
@@ -264,7 +266,7 @@ fn html<'a>(tag: &'a str, mut emit: impl FnMut(Item<'a>)) {
 pub(super) fn headings(text: &str) -> HashSet<String> {
     let mut slugs = HashSet::new();
     let mut previous = "";
-    for line in unfenced(text) {
+    for line in lines(text, None) {
         let line = line.trim();
         let hashes = run(line, '#');
         let heading =

@@ -1,11 +1,16 @@
+<div align="center">
+  <img alt="" width="60" height="50" src="https://raw.githubusercontent.com/everett-labs/unfold/main/docs/images/logo.svg">
+
 # Unfold for Python
+
+`unfold-py` turns option bids and asks into an arbitrage-free price surface and a risk-neutral distribution for each expiry. It runs on [unfold-core](https://docs.rs/unfold-core) with no third-party Python runtime dependencies.
 
 [![PyPI](https://img.shields.io/pypi/v/unfold-py?style=flat-square&label=PyPI)](https://pypi.org/project/unfold-py/)
 [![Python 3.9+](https://img.shields.io/badge/Python-3.9%2B-blue?style=flat-square)](https://www.python.org/downloads/)
 [![License Apache-2.0](https://img.shields.io/badge/License-Apache--2.0-586474?style=flat-square)](https://github.com/everett-labs/unfold/blob/main/LICENSE)
 [![CI](https://img.shields.io/github/actions/workflow/status/everett-labs/unfold/ci.yml?branch=main&style=flat-square&label=CI)](https://github.com/everett-labs/unfold/actions/workflows/ci.yml)
 
-`unfold-py` turns option bids and asks into an arbitrage-free price surface and a risk-neutral distribution for each expiry. It runs on [unfold-core](https://docs.rs/unfold-core) with no third-party Python runtime dependencies.
+</div>
 
 ![Call and put bids and asks imply a 120-day forward of $98.59 and a 25.8% risk-neutral probability of finishing below $90.](https://raw.githubusercontent.com/everett-labs/unfold/main/docs/images/option-chain.png)
 
