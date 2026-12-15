@@ -462,7 +462,8 @@ impl Problem<'_> {
             Form::Huber => (3 * columns.pairs, 2, 5, 13),
         };
         let first_bound = 3 * columns.expiries + 1 + slacks;
-        let n = first_bound + self.data.exercise_bounds.len();
+        let first_window = first_bound + self.data.exercise_bounds.len();
+        let n = first_window + 2 * self.data.exercise_windows.len();
         let mut objective = Objective {
             columns,
             p: CooBuilder::with_capacity(n, n, terms * columns.pairs + 40 * columns.expiries),
@@ -487,7 +488,7 @@ impl Problem<'_> {
                 .p
                 .add_quad(&[(slack, 1.)], super::parity::FULL_WEIGHT * reliability);
         }
-        objective.curve_anchors(self.data, self.times, self.spec);
+        objective.curve_anchors(self.data, self.times, self.spec, &mut rows, first_window);
         objective.curvature(self.times, self.spec);
         if let Some(state) = shared {
             state.constrain(columns, &mut rows);
@@ -553,6 +554,13 @@ impl BoundedProgram<'_> {
         });
         checked(full)
     }
+}
+
+struct ExerciseAnchor<'a> {
+    wing: &'a super::parity::ExerciseWing,
+    discount: f64,
+    payment: f64,
+    spot: f64,
 }
 
 struct Objective {
@@ -653,27 +661,58 @@ impl Objective {
         }
     }
 
-    fn curve_anchors(&mut self, data: &ParityData, times: &[f64], spec: ContractSpec) {
+    fn curve_anchors(
+        &mut self,
+        data: &ParityData,
+        times: &[f64],
+        spec: ContractSpec,
+        rows: &mut Constraints,
+        first_window: usize,
+    ) {
         let cols = self.columns;
         let spot = cols.spot();
-        // Price the before/after exercise observations at the same
-        // midpoint discount used to convert the event PV to cash.
-        for event in &data.exercise_windows {
+        let scale = data.spot_scale;
+        for (i, event) in data.exercise_windows.iter().enumerate() {
             let j = event.expiry;
-            let weight = event.confidence * (data.spot_scale / event.noise).powi(2);
-            for (terms, target) in [
-                (
-                    [(cols.discount(j - 1), 0.5), (cols.discount(j), 0.5)],
-                    event.discount,
-                ),
-                (
-                    [(cols.dividends(j), 1.), (cols.dividends(j - 1), -1.)],
-                    event.payment_pv / data.spot_scale,
-                ),
-            ] {
+            let noise = event.call.noise.hypot(event.put.noise);
+            let weight = event.confidence * (scale / noise).powi(2);
+            // Price both rights at the midpoint discount used to convert PV to cash.
+            let call = ExerciseAnchor {
+                wing: &event.call,
+                discount: -event.call.strike,
+                payment: 0.,
+                spot: event.spot,
+            };
+            let put = ExerciseAnchor {
+                wing: &event.put,
+                discount: event.put.strike,
+                payment: 1.,
+                spot: -event.spot,
+            };
+            for (side, anchor) in [call, put].into_iter().enumerate() {
+                let wing = anchor.wing;
+                let slack = first_window + 2 * i + side;
+                let d = 0.5 * anchor.discount / scale;
+                let terms = [
+                    (cols.discount(j - 1), d),
+                    (cols.discount(j), d),
+                    (cols.dividends(j), anchor.payment),
+                    (cols.dividends(j - 1), -anchor.payment),
+                ];
+                for (limit, sign) in [(wing.interval.bid, -1.), (wing.interval.ask, 1.)] {
+                    rows.push_inequality(
+                        terms
+                            .map(|(k, w)| (k, sign * w))
+                            .into_iter()
+                            .chain([(slack, -1.)]),
+                        sign * (limit.value() - anchor.spot) / scale,
+                    );
+                }
+                // Crossing an executable edge costs ten times the midpoint pull.
+                self.p.add_quad(&[(slack, 1.)], 10. * weight);
                 self.p.add_quad(&terms, weight);
-                for (i, w) in terms {
-                    self.q[i] -= 2. * weight * w * target;
+                for (k, w) in terms {
+                    self.q[k] -= 2. * weight * w * (wing.mid.value() - anchor.spot) / scale;
                 }
             }
         }
