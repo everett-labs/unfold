@@ -47,19 +47,19 @@ fn main() -> unfold_core::Result<()> {
     for expiry in fit.surface.expiries() {
         let f = expiry.forward();                  // 100.00
         expiry.zero_rate();                        // 4.08%
-        expiry.atm_iv();                           // 19.98%
+        expiry.atm_iv();                           // 20.15%
 
         let k = 102.5;
-        expiry.prices(&[(Call, k), (Put, k)])?;    // [2.85, 5.33]
-        expiry.iv(k)?;                             // 20.00%
-        expiry.total_variance(k)?;                 // 0.00986
+        expiry.prices(&[(Call, k), (Put, k)])?;    // [2.88, 5.36]
+        expiry.iv(k)?;                             // 20.14%
+        expiry.total_variance(k)?;                 // 0.01000
 
         let dist = expiry.distribution();
-        dist.density(f);                           // 0.0423
-        dist.cdf(90.0);                            // 15.46%
-        dist.prob_above(k);                        // 37.88%
-        dist.normalized().prob_between(0.9, 1.1);  // 69.25%
-        dist.quantile(0.50);                       // 99.56
+        dist.density(f);                           // 0.0396
+        dist.cdf(90.0);                            // 15.82%
+        dist.prob_above(k);                        // 38.45%
+        dist.normalized().prob_between(0.9, 1.1);  // 68.51%
+        dist.quantile(0.50);                       // 99.51
     }
 
     Ok(())

@@ -39,27 +39,27 @@ fit = unfold({
 
 e = fit.surface.expiries[0]
 e.forward                                    # 100.00
-e.zero_rate                                  # 0.040759
-e.atm_iv                                     # 0.201498
+e.zero_rate                                  # 0.0408
+e.atm_iv                                     # 0.2015
 
 k = 102.5
-e.prices([("call", k), ("put", k)])          # [2.880546, 5.355547]
-e.iv(k)                                      # 0.201367
-e.total_variance(k)                          # 0.009998
+e.prices([("call", k), ("put", k)])          # [2.88, 5.36]
+e.iv(k)                                      # 0.2014
+e.total_variance(k)                          # 0.01000
 
 d = e.distribution
-d.density(e.forward)                         # 0.039551
-d.cdf(90)                                    # 0.159237
-d.prob_above(k)                              # 0.384542
-d.normalized().prob_between(0.9, 1.1)        # 0.684153
+d.density(e.forward)                         # 0.0396
+d.cdf(90)                                    # 0.1582
+d.prob_above(k)                              # 0.3845
+d.normalized().prob_between(0.9, 1.1)        # 0.6851
 d.quantile(0.50)                             # 99.51
 
 grid = e.sample([95, 100, 105], fields=["iv", "density"])
-grid["iv"]                                   # [0.2015, 0.2015, 0.2012]
-grid["density"]                              # [0.0375, 0.0396, 0.0331]
+grid["iv"]                                   # [0.2014, 0.2015, 0.2012]
+grid["density"]                              # [0.0375, 0.0396, 0.0330]
 
 fit.audit.passed                             # True
-fit.diagnostics.quote_fit.inside_spread_pct  # 100.0
+fit.diagnostics.quote_fit.inside_spread_pct  # 100.00
 ```
 
 Run [quickstart.py](https://github.com/everett-labs/unfold/blob/main/bindings/python/examples/quickstart.py).

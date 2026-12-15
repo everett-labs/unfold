@@ -62,9 +62,9 @@ fn main() -> unfold_core::Result<()> {
 
         let dist = expiry.distribution();
         dist.density(f);                           // 0.0396
-        dist.cdf(90.0);                            // 15.92%
+        dist.cdf(90.0);                            // 15.82%
         dist.prob_above(k);                        // 38.45%
-        dist.normalized().prob_between(0.9, 1.1);  // 68.42%
+        dist.normalized().prob_between(0.9, 1.1);  // 68.51%
         dist.quantile(0.50);                       // 99.51
     }
 

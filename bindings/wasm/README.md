@@ -48,13 +48,13 @@ try {
   e.prices([["call", k], ["put", k]]);   // [2.88, 5.36]
   e.iv(k);                               // 0.2014
   e.totalVariance(k);                    // 0.01000
-  e.sample([95, 100, 105]).iv;           // [0.2015, 0.2015, 0.2012]
+  e.sample([95, 100, 105]).iv;           // [0.2014, 0.2015, 0.2012]
 
   const d = e.distribution();
   d.density(f);                          // 0.0396
-  d.cdf(90);                             // 0.1592
+  d.cdf(90);                             // 0.1582
   d.probAbove(k);                        // 0.3845
-  d.normalized().probBetween(0.9, 1.1);  // 0.6842
+  d.normalized().probBetween(0.9, 1.1);  // 0.6851
   d.quantile(0.50);                      // 99.51
 } finally {
   fit.free();
