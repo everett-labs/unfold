@@ -141,6 +141,21 @@ impl SplineConfig {
 pub(crate) struct SplineSolution {
     curves: Vec<Curve>,
     widths: Vec<f64>,
+    quoted_strike_ranges: Vec<Option<(f64, f64)>>,
+}
+
+impl SplineSolution {
+    fn new(curves: Vec<Curve>, observations: &[ExpiryObservations]) -> Self {
+        let (widths, quoted_strike_ranges) = observations
+            .iter()
+            .map(|expiry| (expiry.width, expiry.quoted_strike_range))
+            .unzip();
+        Self {
+            curves,
+            widths,
+            quoted_strike_ranges,
+        }
+    }
 }
 
 pub(crate) struct CalendarCut {
@@ -229,25 +244,12 @@ impl<'a> Probe<'a> {
             .fold(0., f64::max)
     }
 
-    fn widths(&self) -> Vec<f64> {
-        self.observations
-            .iter()
-            .map(|expiry| expiry.width)
-            .collect()
-    }
-
     pub(crate) fn solution(&self) -> SplineSolution {
-        SplineSolution {
-            curves: self.curves.clone(),
-            widths: self.widths(),
-        }
+        SplineSolution::new(self.curves.clone(), &self.observations)
     }
 
     pub(crate) fn into_solution(self) -> SplineSolution {
-        SplineSolution {
-            widths: self.widths(),
-            curves: self.curves,
-        }
+        SplineSolution::new(self.curves, &self.observations)
     }
 
     pub(crate) fn solve(
@@ -411,13 +413,7 @@ impl<'a> Probe<'a> {
             if cuts > 0 && cfg.max_cal_refinements > 0 {
                 continue;
             }
-            let candidate = surface(
-                SplineSolution {
-                    curves,
-                    widths: self.widths(),
-                },
-                carry.clone(),
-            );
+            let candidate = surface(SplineSolution::new(curves, obs), carry.clone());
             // Exercise depends on the final smile and ATM variance clock.
             // Reprice only after the quote and continuous-calendar cuts settle.
             if cfg.max_cal_refinements == 0

@@ -143,6 +143,15 @@ impl<'a> Distribution<'a> {
         }
     }
 
+    /// Fitted probability inside [the selected strike span](Expiry::quoted_strike_range)
+    /// in any coordinate view. Coverage includes gaps between strikes and does
+    /// not measure market confidence or how well quotes identify the density.
+    /// Returns zero for a single strike and `None` without a two-sided quote.
+    pub fn quoted_mass(&self) -> Option<f64> {
+        let (lo, hi) = self.expiry.quoted_strike_range()?;
+        Some(self.expiry.distribution().prob_between(lo, hi))
+    }
+
     /// Smallest value whose CDF reaches `p`, in the active coordinate.
     /// Returns `None` unless `0 < p < 1`.
     pub fn quantile(&self, p: f64) -> Option<f64> {

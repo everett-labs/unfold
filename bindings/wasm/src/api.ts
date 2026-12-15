@@ -53,6 +53,8 @@ export interface Expiry extends Pricing {
   maturity(): number;
   /** Return the forward price in strike units. */
   forward(): number;
+  /** Copy the lowest and highest selected two-sided strikes, or return `null` if none qualify. */
+  quotedStrikeRange(): [number, number] | null;
   /** Describe how the forward was obtained. */
   carrySource(): CarrySource;
   /** Return the discount factor for upfront linear contracts, otherwise `null`. */
@@ -100,6 +102,11 @@ export interface Distribution {
   probAbove(value: number): number;
   /** Return the probability of `(lo, hi]`, or zero for an empty or reversed interval. */
   probBetween(lo: number, hi: number): number;
+  /**
+   * Return the fitted probability in `(lo, hi]` from `quotedStrikeRange()` in any coordinate.
+   * Return zero for a single strike and `null` if no strikes qualify.
+   */
+  quotedMass(): number | null;
   /** Return the smallest value whose CDF reaches `p`, or `null` unless `0 < p < 1`. */
   quantile(p: number): number | null;
   /** Express terminal prices as ratios to the forward. */
@@ -109,6 +116,7 @@ export interface Distribution {
 }
 
 interface ExpiryInfo {
+  quoted_strike_range: [number, number] | null;
   atm_iv: number | null;
   atm_total_variance: number | null;
 }
@@ -125,12 +133,13 @@ interface Summary {
 
 function distribution(query: Query, coordinate = "price"): Distribution {
   query.check();
-  const ask = <T>(op: object): T => query.ask({ distribution: [coordinate, op] });
+  const ask = <T>(op: object | "quotedMass"): T => query.ask({ distribution: [coordinate, op] });
   return {
     density: x => ask({ density: x }),
     cdf: x => ask({ cdf: x }),
     probAbove: x => ask({ probAbove: x }),
     probBetween: (lo, hi) => ask({ probBetween: [lo, hi] }),
+    quotedMass: () => ask("quotedMass"),
     quantile: p => ask({ quantile: p }),
     normalized: () => distribution(query, "normalized"),
     logReturns: () => distribution(query, "logReturns"),
@@ -175,6 +184,10 @@ export function unfold(chain: OptionChain): Fit {
       delivery() { check(); return curve.deliveries[index]; },
       maturity() { check(); return curve.maturities[index]; },
       forward() { check(); return curve.forwards[index]; },
+      quotedStrikeRange() {
+        check();
+        return info.quoted_strike_range === null ? null : [...info.quoted_strike_range];
+      },
       carrySource() { check(); return curve.sources[index]; },
       discountFactor() { check(); return curve.discount_factors?.[index] ?? null; },
       prepaidForward() { check(); return curve.prepaid_forwards?.[index] ?? null; },

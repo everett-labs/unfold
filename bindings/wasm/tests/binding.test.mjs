@@ -47,6 +47,8 @@ test("borrowed views share a lifetime, copied results survive free and memory gr
   f.free();
   assert.throws(() => f.surface.expiry(0), ReferenceError);
   assert.throws(() => e.forward(), ReferenceError);
+  assert.throws(() => e.quotedStrikeRange(), ReferenceError);
+  assert.throws(() => d.quotedMass(), ReferenceError);
   assert.throws(() => d.cdf(90), ReferenceError);
   assert.throws(() => e.evaluate([]), ReferenceError);
   assert.ok(Math.abs(grid.call[2] - native.values.call) < 1e-7);
@@ -55,7 +57,8 @@ test("borrowed views share a lifetime, copied results survive free and memory gr
 test("mixed American deliveries preserve the contract default", async () => {
   await init();
   const spec = { ...input.spec, exercise: "american", underlying: "futures", premium_style: "upfront" };
-  for (const [ids, expected] of [["ABAC", 3], ["ABDC", 4]]) {
+  // Sharing A with the 101 call excludes the first expiry's 99 call under OTM selection.
+  for (const [ids, expected, range, mass] of [["ABAC", 3, null, null], ["ABDC", 4, [99, 99], 0]]) {
     const expiries = [99, 99, 101, 99].map((k, i) => ({
       maturity: (i + 1) / 4, delivery: ids[i], public_forward: 100, quotes: [call(k, 4, 4.1)],
     }));
@@ -63,6 +66,9 @@ test("mixed American deliveries preserve the contract default", async () => {
       const fit = unfold({ spec, tick: 0.01, expiries: books });
       assert.equal(fit.surface.quoteSelection(), "contract_default");
       assert.equal(fit.diagnostics.quote_fit.n_evaluated_quotes, expected);
+      const first = fit.surface.expiry(0);
+      assert.deepEqual(first.quotedStrikeRange(), range);
+      assert.equal(first.distribution().quotedMass(), mass);
       fit.free();
     }
   }
@@ -108,6 +114,14 @@ test("typed helpers, one-sided quotes, labels, missing fields and unknown varian
   assert.equal(fit.surface.spec().exercise, "european");
   assert.equal(fit.surface.quoteSelection(), "all");
   const e = fit.surface.expiryByLabel("90天合约");
+  const range = e.quotedStrikeRange();
+  assert.deepEqual(range, [95, 110]);
+  range[0] = 90;
+  assert.deepEqual(e.quotedStrikeRange(), [95, 110]);
+  const d = e.distribution();
+  const mass = d.probBetween(95, 110);
+  assert.ok(mass > 0 && mass < 1);
+  for (const view of [d, d.normalized(), d.logReturns()]) close(view.quotedMass(), mass, 1e-12);
   assert.equal(e.label(), "90天合约");
   assert.equal(fit.surface.expiryByLabel("90天合約"), null);
   assert.throws(() => call(90, 1, 2, { kind: "put" }), invalidInput);

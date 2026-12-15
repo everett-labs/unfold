@@ -63,6 +63,10 @@ class Expiry:
         """The forward price in strike units."""
 
     @property
+    def quoted_strike_range(self) -> tuple[float, float] | None:
+        """Lowest and highest strikes with selected two-sided quotes, or None if absent."""
+
+    @property
     def discount_factor(self) -> float | None:
         """The discount factor for upfront linear contracts, otherwise None."""
 
@@ -181,6 +185,13 @@ class Distribution:
 
     def log_returns(self) -> Distribution:
         """Return a new view of ln(terminal price / forward)."""
+
+    @property
+    def quoted_mass(self) -> float | None:
+        """Fitted probability in the selected two-sided strike span, or None if absent.
+
+        A single strike gives zero. All coordinate views report the same coverage.
+        """
 
     def density(self, value: float) -> float:
         """Return the probability density per unit of this view's coordinate."""

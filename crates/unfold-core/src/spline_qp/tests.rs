@@ -317,6 +317,7 @@ fn slightly_inverted_anchor() -> crate::Result<Surface> {
         SplineSolution {
             curves: vec![first, second],
             widths: vec![0.1, 0.1],
+            quoted_strike_ranges: vec![None; 2],
         },
         fit.carry().clone(),
         fit.spec(),

@@ -55,6 +55,8 @@ fn values(e: Expiry<'_>, k: f64) -> unfold_core::Result<Value> {
     let d = e.distribution();
     Ok(json!({
         "forward": f,
+        "quotedStrikeRange": e.quoted_strike_range(),
+        "quotedMass": d.quoted_mass(),
         "zeroRate": e.zero_rate(),
         "atmIv": e.atm_iv(),
         "call": prices[0],

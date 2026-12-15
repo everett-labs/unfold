@@ -23,6 +23,7 @@ def values(e, k):
     d = e.distribution
     return {
         "forward": e.forward, "zeroRate": e.zero_rate, "atmIv": e.atm_iv,
+        "quotedStrikeRange": e.quoted_strike_range, "quotedMass": d.quoted_mass,
         "call": c, "put": p, "iv": e.iv(k), "totalVariance": e.total_variance(k),
         "density": d.density(e.forward), "cdf90": d.cdf(90), "probAbove": d.prob_above(k),
         "central": d.normalized().prob_between(0.9, 1.1), "median": d.quantile(0.5),

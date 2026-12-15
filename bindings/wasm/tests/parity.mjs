@@ -29,6 +29,7 @@ export async function collect({ input, strike, fixtures, rejected, sparse, prici
     const d = e.distribution();
     return {
       forward, zeroRate: e.zeroRate(), atmIv: e.atmIv(), call, put, iv: e.iv(k),
+      quotedStrikeRange: e.quotedStrikeRange(), quotedMass: d.quotedMass(),
       totalVariance: e.totalVariance(k), density: d.density(forward), cdf90: d.cdf(90),
       probAbove: d.probAbove(k), central: d.normalized().probBetween(0.9, 1.1),
       median: d.quantile(0.5),
@@ -348,7 +349,7 @@ export function compare(actual, native) {
         call: input.tick / 100, put: input.tick / 100,
         atmIv: WASM_IV_TOLERANCE, iv: WASM_IV_TOLERANCE,
         density: 1e-5 * Math.max(1, values.density),
-        cdf90: 1e-6, probAbove: 1e-6, central: 1e-6,
+        cdf90: 1e-6, probAbove: 1e-6, central: 1e-6, quotedMass: 1e-6,
       };
       for (const [key, value] of Object.entries(values)) {
         close(e.values[key], value, `${file}[${j}].${key}`, tolerance[key]);
