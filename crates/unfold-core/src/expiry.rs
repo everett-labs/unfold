@@ -235,8 +235,9 @@ impl<'a> Expiry<'a> {
         self.atm_iv().map(|iv| iv * iv * self.maturity())
     }
 
-    /// European-equivalent IV for a positive strike, blending into a flat reference IV
-    /// at low time value. Far-wing values may diverge from [`Self::iv`].
+    /// European-equivalent IV for a positive strike. At low time value, it blends
+    /// toward a flat wing IV adjusted to the fitted smile where possible.
+    /// Far-wing values may diverge from [`Self::iv`].
     /// Rejects invalid strikes just like [`Self::iv`].
     pub fn iv_smoothed(&self, strike: f64) -> Result<f64> {
         let x = self.positive_strike_ratio(strike)?;

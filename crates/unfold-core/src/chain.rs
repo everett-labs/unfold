@@ -482,15 +482,15 @@ pub struct OptionChain {
     /// Positive, finite premium increment used when [`Quote::tick`] is absent.
     #[serde(serialize_with = "serialize_finite")]
     pub tick: f64,
-    /// Optional positive, finite spot in strike units. Guides carry estimation
-    /// and serves as a fallback when no forward can be inferred. For a single
-    /// American spot expiry it fixes the spot used for immediate exercise.
+    /// Optional positive, finite spot in strike units. It guides carry estimation
+    /// and can provide a fallback forward for futures and inverse contracts. For a
+    /// single American spot expiry, it fixes the spot used for immediate exercise.
     #[serde(
         skip_serializing_if = "Option::is_none",
         serialize_with = "serialize_finite"
     )]
     pub spot_ref: Option<f64>,
-    /// Instrument name for diagnostics.
+    /// Identifies the instrument in error messages.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub label: Option<String>,
     /// One to 256 expiries with distinct maturities, separated by more than `1e-12` years.

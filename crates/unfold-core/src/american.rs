@@ -41,8 +41,8 @@ use crate::validation::positive;
 /// [`Pricer::with_min_tree_steps`](crate::Pricer::with_min_tree_steps).
 #[derive(Debug, Clone)]
 pub struct AmericanConfig {
-    /// Maximum probe and correction updates after the initial fit (default `40`).
-    /// Must be positive and less than `usize::MAX`. At least two updates are
+    /// Maximum early exercise adjustment passes after the initial fit (default `40`).
+    /// Must be positive and less than `usize::MAX`. At least two passes are
     /// needed for convergence. Exhaustion returns a solver failure.
     pub max_iterations: usize,
     /// Strictly positive tolerance in each quote's ticks (default `0.1`).

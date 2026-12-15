@@ -39,7 +39,7 @@ pub struct Diagnostics {
     pub timing: Timing,
     /// Status of the last spline solve on the final pass.
     pub solver_status: SolverStatus,
-    /// Probe and correction updates after the initial fit. Zero for European exercise.
+    /// Early exercise adjustment passes after the initial fit. Zero for European exercise.
     pub american_iterations: usize,
 }
 
@@ -113,7 +113,7 @@ pub struct Timing {
     /// Estimating forwards, discounts and dividends.
     #[serde(rename = "carry_ms", with = "milliseconds")]
     pub carry: Duration,
-    /// Estimating reference widths, building the grids and fitting a smooth probe.
+    /// Estimating reference widths, building grids and fitting preliminary curves.
     #[serde(rename = "probe_ms", with = "milliseconds")]
     pub probe: Duration,
     /// Solving the spline and building the surface.

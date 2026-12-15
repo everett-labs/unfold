@@ -56,14 +56,17 @@ use crate::validation::positive;
 const GAP: f64 = 1e-8;
 const LOGNORMAL: f64 = 0.002;
 
-/// Controls resolution, density smoothing and the treatment of noisy quotes.
+/// Controls grid resolution, smoothing, quote uncertainty, tail behavior,
+/// solver tolerances and anchoring to a previous fit.
 #[derive(Debug, Clone)]
 pub struct SplineConfig {
     /// Maximum intervals per expiry (default 48, minimum 8).
     pub max_intervals: usize,
     /// Base penalty for density slope and curvature (default 0.2).
     pub density_smooth: f64,
-    /// Weight for matching deviations from Black across related expiries (default 2500).
+    /// Weight for smoothing differences in smile shape across related expiries
+    /// relative to a flat-volatility Black-76 reference (default 2500).
+    /// For American options, it also pulls poorly quoted wings toward the reference.
     pub tenor_smooth: f64,
     /// Quote uncertainty in volatility points, added in quadrature with
     /// the tick and half spread (default 0.05, or 0.0005 in volatility).
@@ -74,12 +77,18 @@ pub struct SplineConfig {
     /// Positive feasibility tolerance (default 1e-10). Gap tolerances
     /// are the larger of this value and 1e-9.
     pub solver_tol: f64,
-    /// Maximum additional solves to certify quote losses and calendars (default 16).
-    /// Zero expands all quote losses up front and skips calendar refinement.
+    /// Maximum additional solves per joint fit to refine the quote fit and
+    /// enforce calendar constraints (default 16). Exhausting a positive limit
+    /// returns [`ErrorKind::SolverFailure`](crate::ErrorKind::SolverFailure).
+    /// Zero expands all quote penalties up front and skips iterative calendar
+    /// refinement, including fixed-strike checks during American spot fitting.
     pub max_cal_refinements: usize,
-    /// Left put power greater than one. By default, estimate per delivery.
+    /// Left-tail put exponent, greater than one. Larger values make put prices
+    /// decay faster as the strike approaches zero. `None` estimates the exponent
+    /// per delivery.
     pub left_tail_alpha: Option<f64>,
-    /// Positive right call decay rate. By default, estimate per delivery.
+    /// Positive right-tail call decay rate. Larger values make call prices
+    /// decay faster as the strike increases. `None` estimates the rate per delivery.
     pub right_tail_lambda: Option<f64>,
 }
 

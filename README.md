@@ -62,9 +62,9 @@ fn main() -> unfold_core::Result<()> {
 
         let dist = expiry.distribution();
         dist.density(f);                           // 0.0396
-        dist.cdf(90.0);                            // 15.92%
+        dist.cdf(90.0);                            // 15.82%
         dist.prob_above(k);                        // 38.45%
-        dist.normalized().prob_between(0.9, 1.1);  // 68.42%
+        dist.normalized().prob_between(0.9, 1.1);  // 68.51%
         dist.quantile(0.50);                       // 99.51
     }
 
@@ -98,9 +98,9 @@ For futures, only expiries with matching `delivery` IDs share a forward and are 
 
 ## How it works
 
-1. **Carry.** Put–call parity yields forwards and, where possible, discount factors. Linear spot fits infer dividends.
-2. **Surface.** A smooth preliminary fit measures quote discrepancies. A sparse convex QP then fits cubic B-splines to call prices under convexity and calendar constraints. It weights midpoints and one-sided bounds by quote quality. For American options, a binomial tree updates early exercise premiums between fits. The final fit must reproduce both premiums and carry within the configured tolerance (default 0.1 quote ticks). Exhausting the update budget (default 40) returns a solver failure.
-3. **Distribution.** Spline curvature gives the density, which joins continuously to analytic tails. An independent no-arbitrage audit checks shape, calendar ordering, total probability, and mean.
+1. **Carry.** Uses paired call and put quotes to estimate forwards and, where possible, discount factors. For linear spot chains, it also estimates discrete dividends.
+2. **Surface.** Fits smooth price curves under no-arbitrage constraints across strikes and comparable expiries. It uses both two-sided spreads and one-sided quotes, giving less weight to noisy prices. For American options, it adjusts for early exercise until the estimated premiums and carry stabilize.
+3. **Distribution.** Derives each expiry's risk-neutral price distribution with smooth tails. A separate audit checks the fitted curves and distributions for violations.
 
 ## Development
 

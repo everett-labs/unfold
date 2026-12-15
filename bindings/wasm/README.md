@@ -6,7 +6,7 @@
 
 Unfold turns option bids and asks into an arbitrage-free price surface and a risk-neutral distribution for each expiry. Node.js and browsers share one Wasm binary powered by [unfold-core](https://crates.io/crates/unfold-core).
 
-<img src="https://raw.githubusercontent.com/everett-labs/unfold/main/docs/images/option-chain.png" alt="Call and put spreads imply a 120-day forward of 98.59 and a 25.8% risk-neutral probability of finishing below 90.">
+<img src="https://raw.githubusercontent.com/everett-labs/unfold/main/docs/images/option-chain.png" alt="Call and put bids and asks imply a 120-day forward of $98.59 and a 25.8% risk-neutral probability of finishing below $90.">
 
 ## Installation
 
@@ -48,13 +48,13 @@ try {
   e.prices([["call", k], ["put", k]]);   // [2.88, 5.36]
   e.iv(k);                               // 0.2014
   e.totalVariance(k);                    // 0.01000
-  e.sample([95, 100, 105]).iv;           // [0.2015, 0.2015, 0.2012]
+  e.sample([95, 100, 105]).iv;           // [0.2014, 0.2015, 0.2012]
 
   const d = e.distribution();
   d.density(f);                          // 0.0396
-  d.cdf(90);                             // 0.1592
+  d.cdf(90);                             // 0.1582
   d.probAbove(k);                        // 0.3845
-  d.normalized().probBetween(0.9, 1.1);  // 0.6842
+  d.normalized().probBetween(0.9, 1.1);  // 0.6851
   d.quantile(0.50);                      // 99.51
 } finally {
   fit.free();
@@ -99,7 +99,7 @@ npm run quickstart && npm run carry
 npm start
 ```
 
-`npm start` serves the Explorer at `http://127.0.0.1:4173/`. See the [bindings guide](https://github.com/everett-labs/unfold/tree/main/bindings) for tests.
+`npm start` serves the Explorer at `http://127.0.0.1:4173/`. See the [bindings guide](https://github.com/everett-labs/unfold/blob/main/bindings/README.md) for cross-language checks.
 
 ## License
 

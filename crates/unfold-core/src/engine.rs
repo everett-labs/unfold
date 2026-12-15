@@ -124,7 +124,8 @@ pub struct FitConfig {
     pub carry: CarryConfig,
     /// Tree size and stopping criteria for early exercise premium updates.
     pub american: AmericanConfig,
-    /// Quote penalties, surface smoothness and the weight of a previous fit.
+    /// Grid resolution, quote penalties, smoothing, tail behavior, solver
+    /// tolerances and anchoring to a previous fit.
     pub spline: SplineConfig,
     /// Run [`audit_surface`](crate::audit_surface) after fitting. Defaults to `true`. Quote errors are
     /// measured even when the audit is disabled.

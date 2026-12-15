@@ -45,7 +45,7 @@
 //!
 //! The fitted forward is 100.00 and the at-the-money implied volatility is 20.15%.
 //! At the unquoted strike of 102.5, the call costs 2.88 and the put costs 5.36.
-//! The risk-neutral probability of finishing at or below 90 is 15.92%.
+//! The risk-neutral probability of finishing at or below 90 is 15.82%.
 //!
 //! # Supported contracts
 //!
@@ -59,28 +59,28 @@
 //! For futures and inverse contracts, you can supply a published forward per
 //! expiry via [`ExpiryQuotes::public_forward`].
 //!
-//! Futures expiries are independent unless they share an [`ExpiryQuotes::delivery`].
+//! Futures expiries share a forward and calendar checks only when they share an
+//! [`ExpiryQuotes::delivery`]. With upfront premiums, all deliveries share a discount curve.
 //! Each delivery needs a call/put pair or published forward (or a chain spot reference)
 //! to estimate its forward and at least one usable quote midpoint to estimate volatility.
-//! Expiries within the delivery share the forward.
 //! Calendar constraints and [checks](CalendarAudit) compare consecutive expiries within
 //! each delivery. Spot and inverse chains compare all consecutive maturities.
 //!
 //! # From quotes to a distribution
 //!
-//! 1. Infer forwards `F` and, where identifiable, discounts `D` from call and put spreads. Linear
-//!    contracts use `C − P = D(F − K)`. Inverse contracts use `C − P = 1 − K/F` in underlying
-//!    units.
-//! 2. Estimate a reference width for each expiry, place knots in strike ratio `x = K/F` and fit a
-//!    smooth probe to measure how far each quote lies from the rest of the market.
-//! 3. Fit European-equivalent calls with [cubic B-splines](config::SplineConfig). Linear calls use
-//!    `c(x) = C/(D F)`. Inverse premiums already use normalized units. The slope gives the upper
-//!    tail `P(S_T/F > x) = −c′(x)` and the curvature `c″(x)` gives its density. Both derivatives
-//!    match the analytic tails at the ends of each spline.
-//! 4. For American contracts, estimate exercise premiums on a tree and repeat the fit after
-//!    stripping them. Verify the certified surface by [repricing](Pricer::price) and refitting
-//!    carry within [the configured quote ticks](config::AmericanConfig::tolerance_ticks).
-//!    Exhausting the update budget returns [a solver failure](ErrorKind::SolverFailure).
+//! 1. Estimate forwards `F` and, where possible, discount factors `D` from paired call and put
+//!    quotes. For European-equivalent premiums, put–call parity gives `C − P = D(F − K)` for linear
+//!    contracts (`D = 1` for futures-style margining) and `C − P = 1 − K/F` in underlying units for
+//!    inverse contracts.
+//! 2. Fit [European-equivalent call prices](config::SplineConfig) at strike ratios `x = K/F`.
+//!    Linear calls use `c(x) = C/(D F)`. Inverse premiums are already normalized.
+//! 3. For American options, repeat the fit after adjusting for early exercise. Verify that
+//!    [repricing](Pricer::price) the options and refitting carry reproduce the exercise premiums
+//!    and carry within the [configured tolerance](config::AmericanConfig::tolerance_ticks).
+//!    Exhausting the update budget returns [`ErrorKind::SolverFailure`].
+//! 4. Derive the distribution of `S_T/F` from the final European-equivalent call curve. The slope
+//!    gives the upper tail `P(S_T/F > x) = −c′(x)` and the curvature `c″(x)` gives the density.
+//!    Both derivatives match the analytic tails at the ends of the spline.
 //!
 //! Check [quote errors](Diagnostics::quote_fit) and [surface invariants](AuditReport)
 //! separately. A smooth, arbitrage-free fit can still miss an observed spread.

@@ -55,10 +55,13 @@ export interface OptionChain {
   spec: ContractSpec;
   /** The default premium increment must be finite and positive. */
   tick: number;
-  /** A positive spot reference in strike units to guide carry estimation.
-   * For a single American spot expiry it fixes the spot used for immediate exercise. */
+  /**
+   * Optional positive, finite spot in strike units. It guides carry estimation
+   * and can provide a fallback forward for futures and inverse contracts. For a
+   * single American spot expiry, it fixes the spot used for immediate exercise.
+   */
   spot_ref?: number | null;
-  /** Identifies the instrument in diagnostics. */
+  /** Identifies the instrument in error messages. */
   label?: string | null;
   /** Supply 1 to 256 distinct maturities in any order. */
   expiries: readonly ExpiryQuotes[];

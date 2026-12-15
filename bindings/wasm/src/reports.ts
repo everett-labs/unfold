@@ -8,7 +8,7 @@ export interface Diagnostics {
   n_quotes: number;
   /** The final spline solve met the requested (`Solved`) or relaxed (`AlmostSolved`) tolerances. */
   solver_status: "Solved" | "AlmostSolved";
-  /** Additional fitting passes for early exercise, always zero for European options. */
+  /** Early exercise adjustment passes after the initial fit. Zero for European options. */
   american_iterations: number;
   /**
    * Distances to selected two-sided spreads. Prices inside the spread contribute
@@ -30,7 +30,7 @@ export interface Diagnostics {
   };
   /**
    * Elapsed milliseconds by stage across all fitting passes. The probe covers
-   * reference widths, grid construction and a smooth preliminary fit.
+   * estimating reference widths, building grids and fitting preliminary curves.
    */
   timing: Record<"total_ms" | "prepare_ms" | "carry_ms" | "probe_ms" | "spline_ms" |
     "early_exercise_ms" | "audit_ms" | "quote_fit_ms", number>;
