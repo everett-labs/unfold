@@ -28,8 +28,11 @@ export interface Diagnostics {
     /** Largest distance in premium units. */
     max_outside_price: number;
   };
-  /** Elapsed milliseconds by stage across all fitting passes. */
-  timing: Record<"total_ms" | "prepare_ms" | "carry_ms" | "prior_ms" | "spline_ms" |
+  /**
+   * Elapsed milliseconds by stage across all fitting passes. The probe covers
+   * reference widths, grid construction and a smooth preliminary fit.
+   */
+  timing: Record<"total_ms" | "prepare_ms" | "carry_ms" | "probe_ms" | "spline_ms" |
     "early_exercise_ms" | "audit_ms" | "quote_fit_ms", number>;
 }
 
@@ -51,7 +54,7 @@ export interface AuditReport {
   passed: boolean;
   /**
    * Checks European-equivalent call curves for finiteness, slope bounds,
-   * convexity and slope continuity at the tail boundaries.
+   * convexity and continuous price, slope and density at both tail joins.
    */
   shape: {
     passed: boolean; tolerance: number; all_finite: boolean;

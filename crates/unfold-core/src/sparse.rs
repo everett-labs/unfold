@@ -122,11 +122,6 @@ impl ConstraintRows {
         self.rhs.push(rhs);
     }
 
-    /// Calendar cuts can be appended after solving a snapshot of the current rows.
-    pub fn matrix(&self) -> CscMatrix<f64> {
-        self.matrix.clone().into_csc()
-    }
-
     /// Stack another block of constraints below these rows before converting to CSC.
     pub fn append(&mut self, other: Self) {
         debug_assert_eq!(self.matrix.ncols, other.matrix.ncols);

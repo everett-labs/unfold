@@ -21,8 +21,6 @@ mod parity;
 mod solver;
 
 use parity::ForwardReference;
-pub(crate) use parity::informative_time_value;
-pub(crate) use parity::usable_american_range;
 
 use crate::chain::ContractSpec;
 use crate::chain::DeliveryCalendar;
@@ -207,10 +205,6 @@ pub struct CarryCurve {
     // Pricing schedules need a numeric starting value even when spot is unavailable.
     pub(crate) s0: f64,
     spot: Option<f64>,
-    // Effective spread widening for smoothing, measured in ticks per leg.
-    pub(crate) parity_conflict_ticks: Vec<f64>,
-    // Indexed by the original call row. None means unexamined, Some(0) rejected.
-    pub(crate) parity_reliability: Vec<Option<f64>>,
     dividends: Option<DividendSchedule>,
     q_cont: Vec<f64>,
     sources: Vec<CarrySource>,
@@ -375,12 +369,6 @@ pub(crate) fn estimate_carry(
     let data = parity::collect(chain, premiums, cfg)?;
     let conflicts = solver::conflicts(&data)?;
     let estimates = joint::fit(&data, &times, chain, cfg, &conflicts, dividends)?;
-    let mut parity_reliability = vec![None; chain.rows.len()];
-    for slice in &data.slices {
-        for pair in &slice.pairs {
-            parity_reliability[pair.call] = Some(pair.reliability);
-        }
-    }
     let sources = data
         .slices
         .iter()
@@ -438,8 +426,6 @@ pub(crate) fn estimate_carry(
         r: rates,
         q: yields,
         s0: initial,
-        parity_conflict_ticks: conflicts,
-        parity_reliability,
         dividends,
         q_cont: continuous_yields,
         spec,

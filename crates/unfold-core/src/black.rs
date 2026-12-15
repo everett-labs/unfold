@@ -49,6 +49,11 @@ impl BlackTerms {
 
     #[inline]
     fn otm_price(&self, x: f64, side: OptionKind) -> f64 {
+        if x == 1. {
+            // CDF(d1) - CDF(-d1) loses the entire ATM premium when the
+            // standard deviation is smaller than machine precision.
+            return libm::erf(self.d1 * FRAC_1_SQRT_2);
+        }
         match side {
             OptionKind::Call => norm_cdf(self.d1) - x * norm_cdf(self.d2),
             OptionKind::Put => x * norm_cdf(-self.d2) - norm_cdf(-self.d1),
@@ -109,10 +114,16 @@ pub(crate) fn implied_s_from_normalized_call(x: f64, c: f64) -> f64 {
     if !(x.is_finite() && c.is_finite()) || x <= 0.0 {
         return f64::NAN;
     }
-    let (side, target, upper) = if x >= 1.0 {
-        (OptionKind::Call, c, 1.0)
+    implied_s_from_time_value(x, c - (1.0 - x).max(0.0))
+}
+
+/// Use the OTM price directly when the quote is available on that side.
+/// Converting a tiny put to a call and back can erase its entire time value.
+pub(crate) fn implied_s_from_time_value(x: f64, target: f64) -> f64 {
+    let (side, upper) = if x >= 1.0 {
+        (OptionKind::Call, 1.0)
     } else {
-        (OptionKind::Put, c - (1.0 - x), x)
+        (OptionKind::Put, x)
     };
     if (-1e-14..=0.0).contains(&target) {
         return 0.0;
@@ -123,7 +134,7 @@ pub(crate) fn implied_s_from_normalized_call(x: f64, c: f64) -> f64 {
 
     let k = x.ln();
     let inflection = (2.0 * k.abs()).sqrt();
-    let mut lo = 1e-10_f64;
+    let mut lo = 0.0_f64;
     let mut hi = (inflection + 4.0).max(8.0);
     for _ in 0..10 {
         if BlackTerms::new(k, hi).otm_price(x, side) >= target {
@@ -133,7 +144,7 @@ pub(crate) fn implied_s_from_normalized_call(x: f64, c: f64) -> f64 {
     }
 
     let near_atm = (2.0 * PI).sqrt() * target / x.sqrt();
-    let mut s = inflection.max(near_atm).clamp(lo * 1.1, hi * 0.9);
+    let mut s = inflection.max(near_atm).clamp(lo, hi * 0.9);
     for _ in 0..32 {
         let terms = BlackTerms::new(k, s);
         let price = terms.otm_price(x, side);
@@ -207,6 +218,24 @@ mod tests {
         assert!(implied_s_from_normalized_call(0.5, 0.49).is_nan());
         assert!(implied_s_from_normalized_call(1.2, 1.0).is_nan());
         assert!(implied_s_from_normalized_call(0.0, 1.0).is_nan());
+    }
+
+    #[test]
+    fn inversion_preserves_tiny_time_values_on_either_wing_and_at_the_forward() {
+        let price = 1e-30;
+        let atm = implied_s_from_time_value(1., price);
+        // The ATM expansion starts with s / sqrt(2 pi).
+        assert!((atm / price - (2. * PI).sqrt()).abs() < 1e-12);
+        for x in [0.5_f64, 2.] {
+            let s = implied_s_from_time_value(x, price);
+            let z = x.ln().abs() / s;
+            let tail = |d: f64| 0.5 * libm::erfc(d * FRAC_1_SQRT_2);
+            let expected = x.min(1.) * tail(z - s / 2.) - x.max(1.) * tail(z + s / 2.);
+            assert!(
+                (expected / price - 1.).abs() < 1e-8,
+                "x={x}, s={s}, price={expected}"
+            );
+        }
     }
 
     #[test]

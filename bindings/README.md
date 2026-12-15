@@ -46,15 +46,10 @@ distributions, carry, dividends, and errors against native Rust.
 
 The check uses `bindings/python/.venv/bin/python` by default. To use another
 interpreter with `unfold-py` installed, run
-`PYTHON=/path/to/python node bindings/tests/check.mjs`. Python must match the
-native Rust target and solver status.
-
-For the [five-minute 0DTE fixture](../fixtures/ext_5min_0dte.json), native Rust
-on x86-64 can reach only the relaxed convergence threshold (`AlmostSolved`)
-while Wasm reaches the requested threshold (`Solved`). When both audits pass
-and the statuses differ in this direction, the [Wasm tolerances](wasm/tests/limits.mjs)
-double for IV, density, and the probability of finishing above a strike at the
-first expiry only. Price tolerances stay the same.
+`PYTHON=/path/to/python node bindings/tests/check.mjs`. Python must run on the
+same target as native Rust. Both bindings must match the Rust solver status
+and audit result for every fit. The same [Wasm tolerances](wasm/tests/limits.mjs)
+apply across all fixtures and expiries.
 
 ## Releases
 

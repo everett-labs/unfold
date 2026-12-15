@@ -12,7 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//! Partition a validated, maturity-sorted chain for carry, prior, spline and audit.
+//! Partition a validated, maturity-sorted chain for carry, spline and audit.
 
 use std::collections::BTreeMap;
 

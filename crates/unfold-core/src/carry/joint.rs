@@ -19,8 +19,8 @@
 use super::CarryConfig;
 use super::DividendSchedule;
 use super::futures_discount_prior;
+use super::parity::Interval;
 use super::parity::ParityData;
-use super::parity::active_pairs;
 use super::solver::Constraints;
 use super::solver::Program;
 use crate::chain::ContractSpec;
@@ -30,6 +30,7 @@ use crate::error::Result;
 use crate::error::UnfoldError;
 use crate::interpolation::smoothstep;
 use crate::sparse::CooBuilder;
+use crate::statistics::median;
 
 /// Fitted quantities in contract units, before deriving forwards and yields.
 pub(super) struct Estimates {
@@ -150,6 +151,47 @@ struct ScaledPair {
     weight: f64,
 }
 
+// On a premium-adjusted spot chain, estimate the local slope of parity
+// against relative strike. A wider baseline gives proportionally more
+// precision in the slope, hence a squared factor in the least-squares loss.
+// Only bridge one missing listing on each side. A sparse wing must not
+// acquire the leverage of an arbitrarily long stretch of empty strikes.
+fn slope_weights(pairs: &[Interval]) -> Vec<f64> {
+    let n = pairs.len();
+    // Strike locations survive screening. Let only the unreliable fraction
+    // of a neighbour's spacing pass through to the next pair.
+    let gaps = pairs
+        .windows(2)
+        .map(|p| {
+            let (lo, hi) = (p[0].strike, p[1].strike);
+            // Subtracting their logarithms could erase a one-ULP gap.
+            if hi - lo <= lo {
+                ((hi - lo) / lo).ln_1p()
+            } else {
+                hi.ln() - lo.ln()
+            }
+        })
+        .collect::<Vec<_>>();
+    let typical = median(&mut gaps.clone());
+    let mut spans = vec![[0.0, 0.0]; n];
+    for i in 1..n {
+        spans[i][0] = gaps[i - 1] + (1.0 - pairs[i - 1].reliability) * spans[i - 1][0];
+    }
+    for i in (0..n - 1).rev() {
+        spans[i][1] = gaps[i] + (1.0 - pairs[i + 1].reliability) * spans[i + 1][1];
+    }
+    // Mirror the edge only for its own slope, never into its neighbour.
+    spans[0][0] = spans[0][1];
+    spans[n - 1][1] = spans[n - 1][0];
+    spans
+        .into_iter()
+        .map(|[left, right]| {
+            let span = (left / typical).min(2.0) + (right / typical).min(2.0);
+            (0.5 * span).powi(2)
+        })
+        .collect()
+}
+
 fn scaled_pairs(
     data: &ParityData,
     conflicts: &[f64],
@@ -162,10 +204,15 @@ fn scaled_pairs(
         let blend = smoothstep(conflicts[j], 0.0, 1.0);
         let dividend = dividends.map_or(0.0, |schedule| schedule.pv_steps[j]);
         // A discarded pair must not dilute the others under the 12-pair cap.
-        let active = active_pairs(&slice.pairs);
-        let support: f64 = active.clone().map(|p| p.reliability).sum();
+        let slope =
+            (dividends.is_some() && slice.pairs.len() > 2).then(|| slope_weights(&slice.pairs));
+        let active = slice.pairs.iter().enumerate().filter_map(|(i, p)| {
+            let weight = p.reliability * slope.as_ref().map_or(1.0, |w| w[i]);
+            (weight > 0.0).then_some((p, weight))
+        });
+        let support: f64 = active.clone().map(|(_, w)| w).sum();
         let expiry_weight = 12.0 / support.max(12.0);
-        for pair in active {
+        for (pair, weight) in active {
             let distance = (pair.strike.max(1e-8) / slice.reference.price()).ln().abs();
             let spread = pair.upper - pair.lower;
             let cap = slice.width_floor(pair.pair_tick);
@@ -178,7 +225,7 @@ fn scaled_pairs(
                 upper: pair.upper / scale,
                 width: width / scale,
                 adjustment: smoothstep(dividend, 0.0, 0.5 * width),
-                weight: (-0.5 * distance * distance).exp() * expiry_weight * pair.reliability,
+                weight: (-0.5 * distance * distance).exp() * expiry_weight * weight,
             });
         }
     }
@@ -652,6 +699,49 @@ mod tests {
     use crate::carry::parity;
     use crate::carry::solver::conflicts;
     use crate::prices::ExercisePremiums;
+
+    #[test]
+    fn a_fading_pair_cannot_reweight_the_remaining_strikes_at_zero() -> crate::Result<()> {
+        // Isolate the screen's zero-weight boundary on an uneven grid.
+        // The two near-ATM strikes are distinct but their logs round alike.
+        let tick = 0.01;
+        let next = f64::from_bits(100.0_f64.to_bits() + 1);
+        let mut quotes = Vec::new();
+        for (k, ticks) in [
+            (110.0, -4.0),
+            (100.0, 0.0),
+            (next, 0.0),
+            (101.0, 4.0),
+            (95.0, 0.0),
+        ] {
+            let call = 120.0 - k + ticks * tick;
+            quotes.push(Quote::call(k, call - tick, call + tick));
+            quotes.push(Quote::put(k, 20.0 - tick, 20.0 + tick));
+        }
+        let spec = ContractSpec::linear_spot(crate::ExerciseStyle::American);
+        let input = OptionChain::new(spec, tick, vec![ExpiryQuotes::new(0.25, quotes)]);
+        let chain = input.prepare()?;
+        let cfg = CarryConfig::default();
+        let premiums = vec![crate::prices::ExercisePremium::ZERO; chain.rows.len()];
+        let mut data = parity::collect(&chain, ExercisePremiums::Stripped(&premiums), &cfg)?;
+        let dividends = DividendSchedule::new(&[0.25], &[1.0], vec![0.0]);
+        let mut forward = |reliability| -> crate::Result<_> {
+            data.slices[0].pairs.last_mut().unwrap().reliability = reliability;
+            let estimates = fit(
+                &data,
+                &[0.25],
+                &chain,
+                &cfg,
+                &conflicts(&data)?,
+                Some(&dividends),
+            )?;
+            Ok(estimates.prepaid[0] / estimates.discounts[0])
+        };
+        let rejected = forward(0.0)?;
+        assert_abs_diff_eq!(forward(f64::EPSILON)?, rejected, epsilon = tick / 100.0);
+        assert!(forward(1.0)? < rejected - tick);
+        Ok(())
+    }
 
     #[test]
     fn spread_shortcut_matches_huber_through_dividend_reweighting() -> crate::Result<()> {

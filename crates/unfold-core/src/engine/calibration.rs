@@ -28,12 +28,10 @@ use crate::carry::estimate_carry;
 use crate::chain::PreparedChain;
 use crate::error::Result;
 use crate::error::ResultContextExt;
-use crate::market::CalibrationQuotes;
 use crate::prices::ExercisePremium;
 use crate::prices::ExercisePremiums;
-use crate::prior::fit_wing_prior;
+use crate::spline_qp::Probe;
 use crate::spline_qp::Surface;
-use crate::spline_qp::solve_spline_qp;
 
 pub(super) struct Calibration<'a> {
     pub chain: &'a PreparedChain<'a>,
@@ -50,19 +48,25 @@ pub(super) struct Calibrated {
     pub american_iterations: usize,
 }
 
+enum Pass {
+    Probe(Surface),
+    Final(Calibrated),
+}
+
 impl Calibration<'_> {
     pub fn run(mut self) -> Result<Calibrated> {
-        // Pass zero treats the observed prices as European.
-        let american = self.chain.spec.is_american();
+        // European prices need no premium updates, so pass zero is final.
+        let final_pass = !self.chain.spec.is_american();
         let carry = self.carry(0, None)?;
-        let mut fit = self.fit_surface(0, carry, ExercisePremiums::Unstripped, !american)?;
-        if !american {
-            return Ok(fit);
-        }
+        let mut previous =
+            match self.fit_surface(0, carry, ExercisePremiums::Unstripped, final_pass)? {
+                Pass::Probe(surface) => surface,
+                Pass::Final(fit) => return Ok(fit),
+            };
 
         // Index premiums by unfiltered rows, including one-sided quotes.
         let mut premiums = vec![ExercisePremium::ZERO; self.chain.rows.len()];
-        self.update_premiums(fit.surface.carry(), &fit.surface, &mut premiums);
+        self.update_premiums(previous.carry(), &previous, &mut premiums);
 
         let config = &self.config.american;
         for pass in 1..=config.max_iterations {
@@ -70,23 +74,23 @@ impl Calibration<'_> {
             // and variance clock still come from the previous surface.
             let adjustment = ExerciseAdjustment {
                 premiums: &premiums,
-                dividends: fit.surface.carry().dividends(),
+                dividends: previous.carry().dividends(),
             };
             let carry = self.carry(pass, Some(adjustment))?;
-            let change = self.update_premiums(&carry, &fit.surface, &mut premiums);
+            let change = self.update_premiums(&carry, &previous, &mut premiums);
             let converged = pass >= 2 && change < config.premium_tolerance;
             let final_pass = converged || pass == config.max_iterations;
-            fit = self.fit_surface(
+            previous = match self.fit_surface(
                 pass,
                 carry,
                 ExercisePremiums::Stripped(&premiums),
                 final_pass,
-            )?;
-            if final_pass {
-                break;
-            }
+            )? {
+                Pass::Probe(surface) => surface,
+                Pass::Final(fit) => return Ok(fit),
+            };
         }
-        Ok(fit)
+        unreachable!("the last American pass is always final")
     }
 
     fn carry(
@@ -109,41 +113,45 @@ impl Calibration<'_> {
         carry: CarryCurve,
         premiums: ExercisePremiums<'_>,
         final_pass: bool,
-    ) -> Result<Calibrated> {
+    ) -> Result<Pass> {
         let start = Instant::now();
-        let quotes = CalibrationQuotes::new(self.chain, &carry, premiums);
-        let prior = fit_wing_prior(&quotes, &self.config.prior).with_context(|| {
-            format!(
-                "wing prior calibration failed for `{}` (pass {pass})",
-                self.name
+        let spline = &self.config.spline;
+        let probe = Probe::fit(self.chain, &carry, premiums, spline, self.selection).with_context(
+            || {
+                format!(
+                    "distribution probe failed for `{}` (pass {pass})",
+                    self.name
+                )
+            },
+        )?;
+        // The exercise tree needs only a volatility estimate. Reserve the
+        // joint solve, anchor and calendar certification for the returned fit.
+        let surface = |solution, carry| {
+            Surface::new(
+                solution,
+                carry,
+                self.chain.spec,
+                self.selection,
+                self.config.american.min_tree_steps,
+                spline.solver_tol,
             )
-        })?;
-        self.timing.prior += start.elapsed();
-
-        // Only refine between-knot calendar constraints on the returned surface.
-        let mut spline = self.config.spline.clone();
+        };
         if !final_pass {
-            spline.max_cal_refinements = 0;
+            let estimate = surface(probe.into_solution(), carry);
+            self.timing.probe += start.elapsed();
+            return Ok(Pass::Probe(estimate));
         }
+        self.timing.probe += start.elapsed();
         let start = Instant::now();
-        let (solution, solver_status) =
-            solve_spline_qp(&quotes, &prior, &spline, self.selection, self.anchor).with_context(
-                || format!("spline QP solve failed for `{}` (pass {pass})", self.name),
-            )?;
-        let surface = Surface::new(
-            solution,
-            carry,
-            prior,
-            self.chain.spec,
-            self.selection,
-            self.config.american.min_tree_steps,
-        );
+        let (surface, solver_status) = probe
+            .solve(self.anchor, surface)
+            .with_context(|| format!("spline QP solve failed for `{}` (pass {pass})", self.name))?;
         self.timing.spline += start.elapsed();
-        Ok(Calibrated {
+        Ok(Pass::Final(Calibrated {
             surface,
             solver_status,
             american_iterations: pass,
-        })
+        }))
     }
 
     /// Overwrite premiums in contract units and return the largest absolute change.
@@ -159,10 +167,10 @@ impl Calibration<'_> {
         let mut max_change = 0.0_f64;
         for (j, rows) in self.chain.expiry_rows().enumerate() {
             let tree = market.for_expiry(j, min_steps);
+            let reprice = |kind, k| tree.price(kind, k, previous.exercise_iv(j, k)).premium();
             for i in rows {
                 let row = &self.chain.rows[i];
-                let sigma = previous.exercise_iv(j, row.strike);
-                let premium = tree.price(row.kind, row.strike, sigma).premium();
+                let premium = reprice(row.kind, row.strike);
                 max_change = max_change.max((premium.value() - premiums[i].value()).abs());
                 premiums[i] = premium;
             }

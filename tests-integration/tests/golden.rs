@@ -30,6 +30,7 @@ use unfold_core::OptionChain;
 use unfold_core::OptionKind::Call;
 use unfold_core::OptionKind::Put;
 use unfold_core::Quote;
+use unfold_core::SolverStatus;
 use unfold_core::unfold;
 
 #[derive(Deserialize)]
@@ -257,6 +258,10 @@ fn verify_american(j: usize, expiry: Expiry<'_>, quotes: &[Quote], level: f64) -
 
 fn verify_fixture(fx: &FixtureFile) -> Check {
     let out = unfold(&fx.input)?;
+    ensure!(
+        out.diagnostics.solver_status == SolverStatus::Solved,
+        "fit required reduced solver accuracy"
+    );
     let extra = &fx.expected.extra_assertions;
     let spec = fx.input.spec;
     let audit = out.audit.as_ref().ok_or("missing arbitrage audit")?;

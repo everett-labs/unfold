@@ -338,11 +338,13 @@ mod tests {
                 allow_negative_rates: true,
                 max_rate,
             };
-            let carry = estimate_carry(&chain.prepare()?, None, &cfg)?;
+            let prepared = chain.prepare()?;
+            let data = parity::collect(&prepared, Unstripped, &cfg)?;
+            let carry = estimate_carry(&prepared, None, &cfg)?;
             // Split the slope mismatch equally over two strikes and two legs.
             let ticks = 10.0 * (implied - feasible).abs() / (4.0 * tick);
             assert!(
-                abs_diff_eq!(carry.parity_conflict_ticks[0], ticks, epsilon = 1e-5),
+                abs_diff_eq!(conflicts(&data)?[0], ticks, epsilon = 1e-5),
                 "{carry:?}"
             );
             assert!(

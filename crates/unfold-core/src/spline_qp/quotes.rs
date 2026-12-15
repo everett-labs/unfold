@@ -12,498 +12,505 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//! Price targets and their scales. Local disagreement with put-call parity
-//! widens an individual error scale. Widespread conflicts also change the loss.
+//! Resolve quote selection, early exercise and price units before fitting.
+//! A single ordered set of observations drives both stages of the solve.
 
-use std::cell::LazyCell;
+use exn::bail;
 
-use super::CallBasis;
+use super::Curve;
 use super::SplineConfig;
-use super::SplineGrid;
-use crate::carry::informative_time_value;
-use crate::carry::usable_american_range;
-use crate::chain::DeliveryGroup;
+use super::qp::Qp;
+use super::qp::Row;
+use crate::black::implied_s_from_time_value;
+use crate::black::normalized_vega_sigma;
+use crate::carry::CarryCurve;
 use crate::chain::OptionKind;
-use crate::chain::Row;
+use crate::chain::PreparedChain;
 use crate::engine::ResolvedQuoteSelection;
-use crate::interpolation::smoothstep;
-use crate::market::CalibrationQuotes;
-use crate::market::ExpiryConflicts;
-use crate::market::NormalizedBounds;
-use crate::market::exceeds_normalized_tick;
-use crate::prices::EuropeanPrice;
+use crate::error::Result;
+use crate::error::UnfoldError;
 use crate::prices::ExercisePremiums;
-use crate::prices::NormalizedCall;
-use crate::prices::NormalizedCallSpread;
-use crate::prices::RawSpread;
-use crate::statistics::percentile_sorted;
+use crate::prices::RawPrice;
 
-fn parity_severity_ticks(conflicts: impl Iterator<Item = f64>) -> f64 {
-    let mut ticks: Vec<_> = conflicts.filter(|v| v.is_finite()).collect();
-    ticks.sort_by(f64::total_cmp);
-    if ticks.len() <= 8 {
-        ticks.last().copied().unwrap_or(0.0)
-    } else {
-        percentile_sorted(&ticks, 85.0)
-    }
+pub(super) struct Observation {
+    pub x: f64,
+    pub tick: f64,
+    pub otm_put: Option<f64>,
+    pub bid: Option<f64>,
+    pub ask: Option<f64>,
+    pub noise: f64,
+    conflict: f64,
+    pub midpoint: Option<(f64, f64)>,
 }
 
-pub(super) fn effective_penalties(
-    cfg: &SplineConfig,
-    market: &CalibrationQuotes<'_>,
+// Keep time value separate until inversion: adding intrinsic to a tiny
+// OTM put and subtracting it later can leave a false zero.
+struct Sample {
+    quote: Observation,
+    time_value: Option<f64>,
+}
+
+pub(super) fn observations(
+    chain: &PreparedChain<'_>,
+    carry: &CarryCurve,
+    premiums: ExercisePremiums<'_>,
     selection: ResolvedQuoteSelection,
-) -> Vec<SplineConfig> {
-    if !cfg.auto_conflict_robust {
-        return vec![blend_penalties(cfg, 0.0); market.chain.expiries.len()];
-    }
-    let mut penalties = vec![cfg.clone(); market.chain.expiries.len()];
-    for group in market.chain.calendar.groups() {
-        for (j, penalty) in delivery_penalties(group, cfg, market, selection) {
-            penalties[j] = penalty;
-        }
-    }
-    penalties
-}
-
-fn delivery_penalties(
-    group: &DeliveryGroup,
     cfg: &SplineConfig,
-    market: &CalibrationQuotes<'_>,
-    selection: ResolvedQuoteSelection,
-) -> impl Iterator<Item = (usize, SplineConfig)> {
-    let parity = match selection {
-        ResolvedQuoteSelection::All => parity_severity_ticks(
-            group
-                .expiries()
-                .iter()
-                .map(|&j| market.carry.parity_conflict_ticks[j]),
-        ),
-        ResolvedQuoteSelection::OtmOnly => 0.0,
-    };
-    let parity_alpha = smoothstep(parity, 0.35, 1.80);
-    group.expiries().iter().map(move |&j| {
-        let stats = &market.outliers.expiries[j];
-        let residual_alpha = smoothstep(stats.residual_excess_ticks, 0.0, 1.80);
-        let alpha = parity_alpha
-            .max(residual_alpha)
-            .max(lost_support_alpha(stats));
-        (j, blend_penalties(cfg, alpha))
-    })
-}
-
-// A single isolated exclusion is already handled by the screen. Measure
-// additional lost support against the quotes still anchoring this expiry.
-fn lost_support_alpha(stats: &ExpiryConflicts) -> f64 {
-    if stats.retained_quotes == 0 || stats.excluded_excess_ticks.len() <= 1 {
-        return 0.0;
-    }
-    let (total, largest) = stats
-        .excluded_excess_ticks
-        .iter()
-        .map(|&excess| smoothstep(excess, 0.0, 1.80))
-        .fold((0.0, 0.0_f64), |(sum, max), x| (sum + x, max.max(x)));
-    ((total - largest) / stats.retained_quotes as f64).min(1.0)
-}
-
-fn blend_penalties(cfg: &SplineConfig, alpha: f64) -> SplineConfig {
-    let blend = |normal: f64, robust: f64| (1.0 - alpha) * normal + alpha * robust;
-    SplineConfig {
-        // The L2 penalty spans orders of magnitude, so interpolate in log space.
-        quote_l2: blend(cfg.quote_l2.max(1e-6).ln(), 2.0_f64.ln()).exp(),
-        quote_l1: blend(cfg.quote_l1, 15.0),
-        quote_mid_l2: (1.0 - alpha) * cfg.quote_mid_l2,
-        iv_smooth: blend(cfg.iv_smooth, 20.0),
-        density_smooth: blend(cfg.density_smooth, 60.0),
-        density_curv: blend(cfg.density_curv, 55.0),
-        ..cfg.clone()
-    }
-}
-
-/// Distance from A - D K to the European-equivalent C - P spread, in units of A.
-/// None means that no two-sided opposite survives the screen.
-fn parity_errors(market: &CalibrationQuotes<'_>, penalties: &[SplineConfig]) -> Vec<Option<f64>> {
-    let chain = market.chain;
-    let carry = market.carry;
-    let mut errors = vec![None; chain.rows.len()];
-    for (j, pairs) in chain.pairs.iter().enumerate() {
-        let robust = penalties[j].auto_conflict_robust;
-        for pair in pairs {
-            if robust
-                && (market.outliers.rows.contains(&pair.call)
-                    || market.outliers.rows.contains(&pair.put))
-            {
-                continue;
-            }
-            let call = chain.european_spread(pair.call, market.premiums);
-            let put = chain.european_spread(pair.put, market.premiums);
-            let difference = call.minus(put);
-            let parity = carry.a[j] - carry.d[j] * pair.strike;
-            let error = (difference.bid - parity)
-                .max(parity - difference.ask)
-                .max(0.0)
-                / carry.a[j];
-            // Only a screened OTM quote can benefit from independent evidence
-            // against its opposite. Otherwise apply the same error to both legs.
-            let (otm, itm) = if OptionKind::Call.is_otm(pair.strike / carry.f[j]) {
-                (pair.call, pair.put)
+) -> Result<(Vec<Vec<Observation>>, Vec<f64>)> {
+    let upfront_american = chain.spec.is_american() && !chain.spec.is_futures_style_margin();
+    let stripped = chain.spec.is_american() && premiums.is_stripped();
+    let samples = chain
+        .expiry_rows()
+        .enumerate()
+        .map(|(j, range)| {
+            let scale = carry.premium_scale(j);
+            let spot = if chain.spec.is_futures() {
+                carry.f[j]
             } else {
-                (pair.put, pair.call)
+                carry.s0
             };
-            let reliability = carry.parity_reliability[pair.call].filter(|_| robust);
-            errors[itm] = Some(error);
-            errors[otm] = Some(error * reliability.unwrap_or(1.0));
-        }
-    }
-    errors
-}
-
-/// Bid and ask are European-equivalent prices in normalized call units.
-pub(super) struct SplineQuote {
-    pub expiry: usize,
-    pub basis: CallBasis,
-    pub bid: Option<NormalizedCall>,
-    pub ask: Option<NormalizedCall>,
-    pub scale: f64,
-    pub weight: f64,
-    pub midpoint: Option<NormalizedCall>,
-}
-
-/// Tightest monotonicity bounds from surviving OTM quotes. A substitute
-/// never vouches for another substitute. All prices are in units of A.
-struct OtmBounds {
-    x: f64,
-    call: NormalizedBounds,
-    put: NormalizedBounds,
-}
-
-impl OtmBounds {
-    fn collect(
-        market: &CalibrationQuotes<'_>,
-        grid: SplineGrid<'_>,
-        penalties: &[SplineConfig],
-    ) -> Vec<Vec<Self>> {
-        let mut bounds = Vec::with_capacity(market.chain.expiries.len());
-        for (j, rows) in market.chain.expiry_rows().enumerate() {
-            let mut sides = Vec::new();
-            let units = market.carry.premium_scale(j);
-            for i in rows {
-                let row = &market.chain.rows[i];
-                let x = row.strike / market.carry.f[j];
-                if !row.kind.is_otm(x)
-                    || !grid.contains(x)
-                    || (penalties[j].auto_conflict_robust && market.outliers.rows.contains(&i))
-                {
-                    continue;
-                }
-                let call =
-                    |price: EuropeanPrice| price.to_normalized_call(row.kind, units, x).value();
-                let bid = market
-                    .chain
-                    .european_bid(i, market.premiums)
-                    .map_or(f64::NEG_INFINITY, call);
-                let ask = market
-                    .chain
-                    .european_ask(i, market.premiums)
-                    .map_or(f64::INFINITY, call);
-                sides.push(Self {
-                    x,
-                    call: NormalizedBounds { bid, ask },
-                    put: NormalizedBounds {
-                        bid: bid - (1.0 - x),
-                        ask: ask - (1.0 - x),
-                    },
-                });
-            }
-            // Calls decrease and puts increase. A wide intervening spread
-            // must not hide a tighter bound farther from the target strike.
-            sides.sort_unstable_by(|a, b| a.x.total_cmp(&b.x));
-            for i in 1..sides.len() {
-                sides[i].call.ask = sides[i].call.ask.min(sides[i - 1].call.ask);
-                sides[i].put.bid = sides[i].put.bid.max(sides[i - 1].put.bid);
-            }
-            for i in (1..sides.len()).rev() {
-                sides[i - 1].call.bid = sides[i - 1].call.bid.max(sides[i].call.bid);
-                sides[i - 1].put.ask = sides[i - 1].put.ask.min(sides[i].put.ask);
-            }
-            bounds.push(sides);
-        }
-        bounds
-    }
-
-    fn permits(bounds: &[Self], x: f64, call: NormalizedCallSpread, tick: f64) -> bool {
-        let bid = call.bid.value();
-        let ask = call.ask.value();
-        let left = bounds.partition_point(|q| q.x <= x);
-        let right = bounds.partition_point(|q| q.x < x);
-        let parity = 1.0 - x;
-        let within_tick = |bid, ask| !exceeds_normalized_tick(bid, ask, tick, x);
-        bounds[..left]
-            .last()
-            .is_none_or(|q| within_tick(bid, q.call.ask) && within_tick(q.put.bid, ask - parity))
-            && bounds.get(right).is_none_or(|q| {
-                within_tick(q.call.bid, ask) && within_tick(bid - parity, q.put.ask)
-            })
-    }
-}
-
-// Outside the near-ATM band only replace missing OTM support. Unlike a
-// parity pair, a lone ITM quote must establish time value at its bid.
-fn usable_american_substitute(market: &CalibrationQuotes<'_>, i: usize) -> bool {
-    let row = &market.chain.rows[i];
-    let (ExercisePremiums::Stripped(premiums), Some(spread)) = (market.premiums, row.raw_spread())
-    else {
-        return false;
-    };
-    let j = row.expiry;
-    let f = market.carry.f[j];
-    let spot = market.carry.spot().unwrap_or(f);
-    let bid = spread.bid.value();
-    let time_value = bid - row.kind.intrinsic(spot, row.strike);
-    let floor = market.carry.d[j] * row.kind.intrinsic(f, row.strike);
-    let maturity = market.chain.expiries[j].maturity;
-    bid - premiums[i].value() > floor
-        && usable_american_range(row.strike, spot, spread.width(), true)
-        && informative_time_value(time_value, Some(premiums[i]), spot, row.tick, maturity)
-}
-
-pub(super) fn collect_quotes(
-    market: &CalibrationQuotes<'_>,
-    grid: SplineGrid<'_>,
-    penalties: &[SplineConfig],
-    selection: ResolvedQuoteSelection,
-) -> Vec<SplineQuote> {
-    let spec = market.chain.spec;
-    let errors =
-        (selection == ResolvedQuoteSelection::All).then(|| parity_errors(market, penalties));
-    let bounds = LazyCell::new(|| OtmBounds::collect(market, grid, penalties));
-    let mut quotes = Vec::with_capacity(market.chain.rows.len());
-    for (i, row) in market.chain.rows.iter().enumerate() {
-        let x = row.strike / market.carry.f[row.expiry];
-        if !grid.contains(x) || !selection.includes(row.kind, x) {
-            continue;
-        }
-        let cfg = &penalties[row.expiry];
-        if cfg.auto_conflict_robust && market.outliers.rows.contains(&i) {
-            continue;
-        }
-        let error = errors.as_ref().and_then(|v| v[i]);
-        let substitute = spec.is_american() && row.kind.is_itm_beyond(x, 0.03);
-        if substitute && (error.is_some() || !usable_american_substitute(market, i)) {
-            continue;
-        }
-
-        let units = market.carry.premium_scale(row.expiry);
-        let tick = row.tick / units;
-        let mut quote = SplineQuote {
-            expiry: row.expiry,
-            basis: grid.basis(x),
-            bid: None,
-            ask: None,
-            scale: tick.max(1e-5),
-            weight: 0.45,
-            midpoint: None,
-        };
-        if let Some(observed) = row.raw_spread() {
-            // Measure liquidity on the observed contract, but penalize errors
-            // in European-equivalent normalized call units.
-            let call = observed
-                .strip_exercise(market.premiums.at(i))
-                .to_normalized_call(row.kind, units, x);
-            if substitute && !OtmBounds::permits(&bounds[row.expiry], x, call, tick) {
-                continue;
-            }
-            quote.bid = Some(call.bid);
-            quote.ask = Some(call.ask);
-            let half_spread = 0.5 * call.width().max(tick);
-            quote.scale = half_spread
-                .max(tick)
-                .hypot(cfg.parity_conflict_inflate * error.unwrap_or(0.0));
-            quote.weight = spread_weight(row, observed, x, cfg.itm_taper, spec.is_inverse());
-            if row.kind.is_otm(x) && reliable_midpoint(observed, row.tick) {
-                quote.midpoint = Some(call.midpoint());
-            }
-        } else {
-            let normalize = |price: EuropeanPrice| price.to_normalized_call(row.kind, units, x);
-            quote.bid = market.chain.european_bid(i, market.premiums).map(normalize);
-            quote.ask = market.chain.european_ask(i, market.premiums).map(normalize);
-        }
-        quotes.push(quote);
-    }
-    quotes
-}
-
-fn spread_weight(row: &Row, observed: RawSpread, x: f64, itm_taper: f64, inverse: bool) -> f64 {
-    let bid = observed.bid.value();
-    let ask = observed.ask.value();
-    let itm = row.kind.is_itm_beyond(x, 0.02);
-    let mut weight = 1.0;
-    if itm {
-        let k = x.ln();
-        weight = itm_taper + (1.0 - itm_taper) * (-2.5 * k * k).exp();
-    }
-    // A one-tick bid can be liquid near expiry. Only taper it for a wide spread.
-    let tick = row.tick;
-    let spread_ticks = (ask - bid) / tick.max(1e-12);
-    if !inverse && !itm && bid <= tick + 1e-12 && ask >= 5.0 * tick {
-        weight *= 0.20;
-    } else if !inverse && ask > 2.5 * bid + 10.0 * tick && spread_ticks > 20.0 {
-        weight *= 0.35;
-    }
-    weight
-}
-
-fn reliable_midpoint(observed: RawSpread, tick: f64) -> bool {
-    let bid = observed.bid.value();
-    let ask = observed.ask.value();
-    (bid >= tick - 1e-12 && ask - bid <= 2.5 * tick)
-        || (bid >= 2.0 * tick - 1e-12 && ask <= 4.0 * bid + 4.0 * tick)
-}
-
-pub(super) struct QuoteBound<'a> {
-    pub quote: &'a SplineQuote,
-    pub sign: f64,
-    pub price: NormalizedCall,
-}
-
-/// One nonnegative slack per quoted side, ordered asks then bids in both P and A.
-pub(super) fn quote_slacks(
-    first: usize,
-    quotes: &[SplineQuote],
-) -> impl Iterator<Item = (usize, QuoteBound<'_>)> {
-    let asks = quotes.iter().filter_map(|quote| {
-        Some(QuoteBound {
-            quote,
-            sign: 1.0,
-            price: quote.ask?,
-        })
-    });
-    let bids = quotes.iter().filter_map(|quote| {
-        Some(QuoteBound {
-            quote,
-            sign: -1.0,
-            price: quote.bid?,
-        })
-    });
-    (first..).zip(asks.chain(bids))
-}
-
-#[cfg(test)]
-mod tests {
-    use approx::assert_abs_diff_eq;
-
-    use super::CalibrationQuotes;
-    use super::OtmBounds;
-    use super::ResolvedQuoteSelection;
-    use super::SplineGrid;
-    use super::collect_quotes;
-    use crate::ContractSpec;
-    use crate::ExerciseStyle::American;
-    use crate::ExpiryQuotes;
-    use crate::OptionChain;
-    use crate::OptionKind::Call;
-    use crate::OptionKind::Put;
-    use crate::PremiumStyle::Upfront;
-    use crate::Quote;
-    use crate::carry::estimate_carry;
-    use crate::market::NormalizedBounds;
-    use crate::prices::ExercisePremium;
-    use crate::prices::ExercisePremiums;
-    use crate::prices::RawPrice;
-    use crate::prices::RawSpread;
-
-    #[test]
-    fn a_lone_american_substitute_can_cross_an_otm_quote_by_exactly_one_tick() {
-        // With a forward of 100 and zero rates, the substitute costs ten
-        // more than its OTM equivalent. Keep the solver out of that boundary.
-        let spread = |bid| NormalizedBounds {
-            bid: bid / 100.0,
-            ask: (bid + 0.01) / 100.0,
-        };
-        let bound = |strike, call, put| OtmBounds {
-            x: strike / 100.0,
-            call: spread(call),
-            put: spread(put),
-        };
-        let calls = [bound(105.0, 3.0, 8.0), bound(115.0, 1.0, 16.0)];
-        let puts = [bound(85.0, 16.0, 1.0), bound(95.0, 8.0, 3.0)];
-        for (kind, strike, bounds) in [(Put, 110.0, calls), (Call, 90.0, puts)] {
-            let x = strike / 100.0;
-            let permits = |bid, ask| {
-                let call = RawSpread {
-                    bid: RawPrice::new(bid),
-                    ask: RawPrice::new(ask),
-                }
-                .strip_exercise(ExercisePremium::ZERO)
-                .to_normalized_call(kind, 100.0, x);
-                OtmBounds::permits(&bounds, x, call, 0.01 / 100.0)
-            };
-            assert!(permits(10.98, 10.99));
-            assert!(!permits(10.97, 10.98));
-            assert!(permits(13.02, 13.03));
-            assert!(!permits(13.03, 13.04));
-        }
-    }
-
-    #[test]
-    fn a_lone_american_put_needs_time_value_independent_of_its_exercise_premium() {
-        // Hold the exercise premium fixed independently of the tree.
-        let bids = |bid, premium, paired| {
-            let mut quotes = vec![Quote::call(101.0, 3.0, 3.1), Quote::put(110.0, bid, 11.10)];
-            if paired {
-                quotes.push(Quote::call(110.0, 0.50, 0.60));
-            }
-            let expiry = ExpiryQuotes {
-                public_forward: Some(100.0),
-                ..ExpiryQuotes::new(0.25, quotes)
-            };
-            let spec = ContractSpec::linear_futures(American, Upfront);
-            let input = OptionChain::new(spec, 0.01, vec![expiry]);
-            let chain = input.prepare().unwrap();
-            let premiums = [0.0, premium, 0.0].map(ExercisePremium::new);
-            let adjusted = ExercisePremiums::Stripped(&premiums[..chain.rows.len()]);
-            let carry = estimate_carry(&chain, None, &Default::default()).unwrap();
-            let market = CalibrationQuotes::new(&chain, &carry, adjusted);
-            let grid = SplineGrid {
-                x: &[0.8, 1.2],
-                h: &[0.4],
-                n_expiries: 1,
-                calendar_pairs: &[],
-            };
-            let selected = collect_quotes(
-                &market,
-                grid,
-                &[Default::default()],
-                ResolvedQuoteSelection::All,
-            );
-            let units = carry.prepaid_forwards().unwrap()[0];
-            assert_abs_diff_eq!(
-                selected[0].bid.unwrap().value() * units,
-                3.0,
-                epsilon = input.tick
-            );
-            let parity = carry.discount_factors().unwrap()[0] * (110.0 - carry.forwards()[0]);
-            selected[1..]
-                .iter()
-                .map(|q| {
-                    let call = q.bid.unwrap().value() * units;
-                    if paired { call } else { call + parity }
+            let mut samples = range
+                .filter_map(|i| {
+                    let row = &chain.rows[i];
+                    let x = row.strike / carry.f[j];
+                    if !selection.includes(row.kind, x) {
+                        return None;
+                    }
+                    // Stripping a premium cannot recover continuation from
+                    // an exercise-dominated price. Daily margin has no discount.
+                    if upfront_american && row.kind.is_itm_beyond(x, 0.03) {
+                        return None;
+                    }
+                    let floor = stripped.then(|| row.kind.intrinsic(spot, row.strike));
+                    let spread = row.raw_spread();
+                    let half = spread.map_or(0., |s| s.width() / 2.);
+                    let premium = premiums.at(i);
+                    let target = |price: RawPrice| {
+                        price
+                            .strip_exercise(premium)
+                            .to_normalized_call(row.kind, scale, x)
+                            .value()
+                            * scale
+                    };
+                    let bid = row
+                        .bid
+                        .filter(|b| floor.is_none_or(|f| b.value() > f))
+                        .map(target);
+                    let ask = row
+                        .ask
+                        .map(|a| target(floor.map_or(a, |f| RawPrice::new(a.value().max(f)))));
+                    if bid.is_none() && ask.is_none() {
+                        return None;
+                    }
+                    let mid = spread.map(|s| s.midpoint());
+                    let midpoint = mid.and_then(|m| {
+                        let confidence = floor.map_or(1., |f| {
+                            let signal = (m.value() - f).max(0.);
+                            (signal / signal.hypot(row.tick.max(half))).powi(2)
+                        });
+                        (confidence > 0.).then_some((target(m), confidence))
+                    });
+                    let time_value = mid.map(|m| {
+                        m.strip_exercise(premium).value() / scale - row.kind.intrinsic(1., x)
+                    });
+                    Some(Sample {
+                        quote: Observation {
+                            x,
+                            tick: row.tick,
+                            // Keep the put itself. Recovering a deep put from the
+                            // normalized call can erase its entire premium.
+                            otm_put: mid
+                                .filter(|_| row.kind == OptionKind::Put && x < 1. && bid.is_some())
+                                .map(|m| m.value()),
+                            bid,
+                            ask,
+                            midpoint,
+                            noise: row.tick.hypot(half),
+                            conflict: 0.,
+                        },
+                        time_value,
+                    })
                 })
-                .collect::<Vec<_>>()
-        };
-        // A high ask cannot rescue a bid near intrinsic. A full dollar above
-        // intrinsic is useful only if exercise accounts for little of it.
-        assert!(bids(10.10, 0.0, false).is_empty());
-        assert!(bids(11.00, 0.90, false).is_empty());
-        assert_abs_diff_eq!(
-            bids(11.00, 0.20, false).as_slice(),
-            &[10.80][..],
-            epsilon = 0.01
-        );
-        // With C110 available, keep its own bid and drop the substitute.
-        assert_abs_diff_eq!(
-            bids(11.00, 0.20, true).as_slice(),
-            &[0.50][..],
-            epsilon = 0.01
+                .collect::<Vec<_>>();
+            samples.sort_unstable_by(|a, b| {
+                let (a, b) = (&a.quote, &b.quote);
+                a.x.total_cmp(&b.x)
+                    .then_with(|| {
+                        a.bid
+                            .partial_cmp(&b.bid)
+                            .unwrap_or(std::cmp::Ordering::Equal)
+                    })
+                    .then_with(|| {
+                        a.ask
+                            .partial_cmp(&b.ask)
+                            .unwrap_or(std::cmp::Ordering::Equal)
+                    })
+                    .then_with(|| a.noise.total_cmp(&b.noise))
+                    .then_with(|| {
+                        a.midpoint
+                            .partial_cmp(&b.midpoint)
+                            .unwrap_or(std::cmp::Ordering::Equal)
+                    })
+            });
+            samples
+        })
+        .collect::<Vec<_>>();
+    let widths = widths(chain, carry, &samples)?;
+    let rows = samples
+        .into_iter()
+        .enumerate()
+        .map(|(j, samples)| {
+            let mut rows = samples
+                .into_iter()
+                .map(|s| {
+                    let mut q = s.quote;
+                    let vega = carry.premium_scale(j)
+                        * normalized_vega_sigma(q.x, widths[j].powi(2), carry.times[j]);
+                    q.noise = q.noise.hypot((cfg.noise_floor_vp / 100.) * vega);
+                    q
+                })
+                .collect::<Vec<_>>();
+            if stripped {
+                // Disjoint put and call intervals have no common European
+                // price. At least one leg must miss by half their gap.
+                // Account for this uncertainty only in the probe and its
+                // neighborhood evidence. Retain each quote's own precision
+                // when scoring the individual miss and fitting its price.
+                for pair in rows.chunk_by_mut(|a, b| a.x == b.x) {
+                    let [a, b] = pair else {
+                        continue;
+                    };
+                    let gap = |ask: Option<f64>, bid: Option<f64>| {
+                        ask.zip(bid).map_or(0., |(a, b)| (b - a).max(0.))
+                    };
+                    let half_gap = gap(a.ask, b.bid).max(gap(b.ask, a.bid)) / 2.;
+                    a.conflict = half_gap;
+                    b.conflict = half_gap;
+                }
+            }
+            rows
+        })
+        .collect();
+    Ok((rows, widths))
+}
+
+fn atm_width(samples: &[Sample]) -> Option<(f64, f64)> {
+    let mut near = samples
+        .iter()
+        .filter_map(|s| {
+            Some((
+                s.quote.x,
+                s.time_value?,
+                s.quote.midpoint.map_or(0., |(_, w)| w),
+            ))
+        })
+        .collect::<Vec<_>>();
+    near.sort_unstable_by(|a, b| {
+        a.0.ln()
+            .abs()
+            .total_cmp(&b.0.ln().abs())
+            .then_with(|| a.0.total_cmp(&b.0))
+            .then_with(|| a.1.total_cmp(&b.1))
+            .then_with(|| a.2.total_cmp(&b.2))
+    });
+    // Select eight distinct strikes before testing confidence. When a bid
+    // crosses exercise, its midpoint cannot bring a new strike into the
+    // sample. Search farther only if this whole neighborhood has no price.
+    let mut strikes = near.chunk_by(|a, b| a.0 == b.0);
+    let usable = |&(x, tv, weight): &(f64, f64, f64)| {
+        let w = implied_s_from_time_value(x, tv);
+        (weight > 0. && w.is_finite() && w > 0.).then_some((w, weight))
+    };
+    let mut points = strikes
+        .by_ref()
+        .take(8)
+        .flatten()
+        .filter_map(usable)
+        .collect::<Vec<_>>();
+    if points.is_empty() {
+        points = strikes
+            .map(|strike| strike.iter().filter_map(usable).collect::<Vec<_>>())
+            .find(|s| !s.is_empty())?;
+    }
+    // A single median order statistic can jump when the closest strikes
+    // change. Average the central half for both unit and fractional weights.
+    points.sort_unstable_by(|a, b| a.0.total_cmp(&b.0));
+    let total = points.iter().map(|p| p.1).sum::<f64>();
+    if total <= 0. {
+        return None;
+    }
+    let mut sum = 0.;
+    let mut value = 0.;
+    for (w, weight) in points {
+        let next = sum + weight;
+        let overlap = next.min(0.75 * total) - sum.max(0.25 * total);
+        if overlap > 0. {
+            value += w * overlap;
+        }
+        sum = next;
+    }
+    Some((value / (0.5 * total), total))
+}
+
+// Pool decreasing total variances independently for each delivery.
+// Interpolate missing maturities in variance and extend the closest
+// observed annualized volatility outside the observed range.
+fn widths(
+    chain: &PreparedChain<'_>,
+    carry: &CarryCurve,
+    samples: &[Vec<Sample>],
+) -> Result<Vec<f64>> {
+    let mut widths = vec![0.; carry.times.len()];
+    for delivery in chain.calendar.groups() {
+        let group = delivery.expiries();
+        let mut pools: Vec<(usize, f64, f64)> = Vec::new();
+        let mut observed = Vec::new();
+        for &j in group {
+            let Some((w, weight)) = atm_width(&samples[j]) else {
+                continue;
+            };
+            observed.push(j);
+            pools.push((1, weight * w * w, weight));
+            while pools.len() > 1 {
+                let n = pools.len();
+                let (a, av, aw) = pools[n - 2];
+                let (b, bv, bw) = pools[n - 1];
+                if av / aw <= bv / bw {
+                    break;
+                }
+                pools.truncate(n - 2);
+                pools.push((a + b, av + bv, aw + bw));
+            }
+        }
+        if observed.is_empty() {
+            bail!(UnfoldError::insufficient_quotes(format!(
+                "no usable midpoint for {}",
+                delivery.display_name()
+            )));
+        }
+        let mut known = observed.iter();
+        for (n, variance, weight) in pools {
+            for &j in known.by_ref().take(n) {
+                widths[j] = (variance / weight).sqrt();
+            }
+        }
+        for &j in group {
+            let (left, right) = observed.split_at(observed.partition_point(|&k| k < j));
+            let t = carry.times[j];
+            widths[j] = match (left.last(), right.first()) {
+                (_, Some(&b)) if b == j => widths[j],
+                (Some(&a), Some(&b)) => {
+                    let u = (t - carry.times[a]) / (carry.times[b] - carry.times[a]);
+                    ((1. - u) * widths[a].powi(2) + u * widths[b].powi(2)).sqrt()
+                }
+                (Some(&i), None) | (None, Some(&i)) => widths[i] * (t / carry.times[i]).sqrt(),
+                (None, None) => unreachable!("at least one observed maturity"),
+            };
+        }
+    }
+    if widths
+        .iter()
+        .any(|&w| !(w > 0. && (4. * w).exp().is_finite()))
+    {
+        bail!(UnfoldError::invalid_input("invalid spline width"));
+    }
+    Ok(widths)
+}
+
+impl Observation {
+    pub fn probe_noise(&self) -> f64 {
+        self.noise.hypot(self.conflict)
+    }
+
+    fn residual(&self, call: f64) -> f64 {
+        self.ask.map_or(0., |a| (call - a).max(0.)) - self.bid.map_or(0., |b| (b - call).max(0.))
+    }
+    pub(super) fn loss(
+        &self,
+        qp: &mut Qp,
+        pending: &mut Vec<PendingLoss>,
+        model: Row,
+        probe: f64,
+        weight: f64,
+    ) {
+        let error = |target: f64| (model.clone() - Row::constant(target)) * (1. / self.noise);
+        // As a midpoint loses information, transfer that share of its
+        // loss to the remaining executable bounds. In particular the
+        // ask's weight is independent of whether the bid crosses exercise.
+        let confidence = self.midpoint.map_or(0., |(_, w)| w);
+        if let Some((mid, strength)) = self.midpoint {
+            let row = error(mid);
+            let weight = weight * strength;
+            qp.penalty(row.clone(), weight / 2.);
+            if (probe - mid).abs() <= self.noise {
+                pending.push(PendingLoss::Quadratic { row, weight });
+            } else {
+                qp.expand(&row, weight);
+            }
+        }
+        if confidence == 1. {
+            return;
+        }
+        let weight = weight * (1. - confidence);
+        for (price, sign) in [(self.bid, -1.), (self.ask, 1.)] {
+            let Some(limit) = price else {
+                continue;
+            };
+            let row = error(limit) * sign;
+            if (probe - limit) * sign <= 0. {
+                pending.push(PendingLoss::Inactive { row, weight });
+            } else {
+                qp.hinge(row, weight);
+            }
+        }
+    }
+}
+
+// A Huber loss equals its quadratic extension in the central band.
+// An inactive one-sided loss is identically zero on the safe side. Add
+// the extra degrees of freedom only where a candidate actually leaves it.
+// If all remaining rows agree in value and gradient at the solution, the
+// convex first-order conditions also hold for the unrestricted problem.
+pub(super) enum PendingLoss {
+    Quadratic { row: Row, weight: f64 },
+    Inactive { row: Row, weight: f64 },
+}
+
+impl PendingLoss {
+    pub(super) fn expand(self, qp: &mut Qp) {
+        match self {
+            Self::Quadratic { row, weight } => qp.expand(&row, weight),
+            Self::Inactive { row, weight } => qp.hinge(row, weight),
+        }
+    }
+}
+
+pub(super) fn expand_outside(qp: &mut Qp, pending: &mut Vec<PendingLoss>, x: &[f64]) -> usize {
+    let before = pending.len();
+    pending.retain(|q| {
+        match q {
+            PendingLoss::Quadratic { row, weight } if row.eval(x).abs() > 1. => {
+                qp.expand(row, *weight)
+            }
+            PendingLoss::Inactive { row, weight } if row.eval(x) > 0. => {
+                qp.hinge(row.clone(), *weight)
+            }
+            _ => return true,
+        }
+        false
+    });
+    before - pending.len()
+}
+
+pub(super) fn weights(
+    rows: &[Observation],
+    probe: &Curve,
+    price_scale: f64,
+    w: f64,
+    density_smooth: f64,
+) -> (Vec<f64>, f64) {
+    if rows.is_empty() {
+        return (vec![], 0.0001 + density_smooth);
+    }
+    let residuals = rows
+        .iter()
+        .map(|o| o.residual(price_scale * probe.call(o.x)) / o.noise)
+        .collect::<Vec<_>>();
+    let mut groups = Vec::new();
+    let mut start = 0;
+    while start < rows.len() {
+        let x = rows[start].x;
+        let end = start + rows[start..].partition_point(|o| o.x == x);
+        let magnitude = residuals[start..end]
+            .iter()
+            .zip(&rows[start..end])
+            .map(|(e, o)| e.abs() * (o.noise / o.probe_noise()))
+            .sum::<f64>()
+            / (end - start) as f64;
+        groups.push((x, start..end, magnitude));
+        start = end;
+    }
+    let mut result = Vec::with_capacity(rows.len());
+
+    for (i, (x, range, _)) in groups.iter().enumerate() {
+        let lo = i.saturating_sub(4);
+        let hi = (i + 5).min(groups.len());
+        let mut nearby = groups[lo..hi]
+            .iter()
+            .filter(|(k, _, _)| k != x)
+            .collect::<Vec<_>>();
+        nearby.sort_unstable_by(|a, b| (a.0 - x).abs().total_cmp(&(b.0 - x).abs()));
+        nearby.truncate(4);
+        let mean = nearby.iter().map(|p| p.2).sum::<f64>() / nearby.len().max(1) as f64;
+
+        let scale = 2.5_f64.hypot(1.5 * mean);
+        result.extend(
+            residuals[range.clone()]
+                .iter()
+                .map(|e| 1. / (1. + (e / scale).powi(2))),
         );
     }
+    // Only same-direction misses at *distinct* adjacent strikes can
+    // support releasing curvature. Opposing parity errors cancel.
+    let signed = groups
+        .iter()
+        .map(|(_, r, _)| {
+            let v = residuals[r.clone()].iter().sum::<f64>() / r.len() as f64;
+            v / v.hypot(1.)
+        })
+        .collect::<Vec<_>>();
+    let coherent = signed
+        .windows(2)
+        .map(|p| (p[0] * p[1]).max(0.))
+        .sum::<f64>()
+        / groups.len() as f64;
+
+    // A run of pricing errors alone says nothing about multimodality.
+    // Require independent support from both shoulders of the stiff fit.
+    let shoulder = |sign: f64| {
+        probe
+            .breaks()
+            .iter()
+            .copied()
+            .filter(|x| (0. ..=1.5).contains(&(sign * x.ln() / w)))
+            .map(|x| probe.density(x))
+            .fold(0., f64::max)
+    };
+    let dip = w * (shoulder(-1.).min(shoulder(1.)) - probe.density(1.)).max(0.);
+    let evidence = 16. * coherent * dip / 0.25;
+    // Count each strike once, using the same reliability as its price loss.
+    // A rejected leg must not increase smoothing on the remaining quotes.
+    let signal = 0.005 * price_scale * w;
+    let mut support = 0.;
+    let mut liquid = 0.;
+    let mut central = 0.;
+    for (x, range, _) in &groups {
+        let mut trust = 0_f64;
+        let mut quality = 0_f64;
+        for i in range.clone() {
+            let o = &rows[i];
+            if o.bid.is_some() && o.ask.is_some() {
+                trust = trust.max(result[i]);
+                quality = quality.max(result[i] / (1. + (o.noise / signal).powi(2)));
+            }
+        }
+        let z = x.ln() / w;
+        let body = (-0.5 * (z / 2.).powi(2)).exp();
+        support += trust * body;
+        liquid += quality * body;
+        central += quality * (-0.5 * z.powi(2)).exp();
+    }
+    // Estimate strike spacing from the area of the two-width kernel.
+    // Resolving a feature one width wide needs two samples per width.
+    // Density curvature is the fourth price derivative, so its squared
+    // penalty scales with the eighth power of inverse spacing. Wide
+    // spreads provide less reason to relax that penalty on sparse books.
+    let resolution = if liquid > 0. {
+        let spacing = 2. * (2. * std::f64::consts::PI).sqrt() / support;
+        1. / (1. + (2. * spacing).powi(8) * (liquid / support))
+    } else {
+        1.
+    };
+    let roughness = 0.0001 + density_smooth * (1. + central / 3.) / (1. + evidence.powi(4));
+    (result, resolution * roughness)
 }

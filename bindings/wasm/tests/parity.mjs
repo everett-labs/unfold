@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
 import { readFileSync } from "node:fs";
 import { fileURLToPath } from "node:url";
-import { checkSummary, close, wasmAmountTolerance, WASM_FACTOR_TOLERANCE, wasmLimits } from "./limits.mjs";
+import { checkSummary, close, wasmAmountTolerance, WASM_FACTOR_TOLERANCE, WASM_IV_TOLERANCE } from "./limits.mjs";
 import { comparePricing } from "./pricing.mjs";
 
 export function nativeReference() {
@@ -334,11 +334,7 @@ export function compare(actual, native) {
   let count = 0;
   for (const [i, { file, expiries, input }] of native.fixtures.entries()) {
     const result = actual.fixtures[i];
-    const expected = native.fixtures[i];
-    checkSummary(result, expected, file, { wasm: true });
-    if (result.status !== expected.status) {
-      console.log(`${file}: Rust (${native.target}) ${expected.status}, Wasm ${result.status}. Both audits passed.`);
-    }
+    checkSummary(result, native.fixtures[i], file);
     assert.equal(result.expiries.length, expiries.length, file);
     for (const [j, { label, maturity, values }] of expiries.entries()) {
       count++;
@@ -347,12 +343,12 @@ export function compare(actual, native) {
       assert.equal(e.maturity, maturity, file);
       // Fixture scales range from FX to BTC. Use premium ticks for prices,
       // decimal volatility for IV, and relative bounds for scale-dependent units.
-      const limits = wasmLimits(result, expected, j);
       const tolerance = {
         ...valueLimits(values),
         call: input.tick / 100, put: input.tick / 100,
-        atmIv: limits.iv, iv: limits.iv, density: limits.density * Math.max(1, values.density),
-        cdf90: 1e-6, probAbove: limits.probAbove, central: 1e-6,
+        atmIv: WASM_IV_TOLERANCE, iv: WASM_IV_TOLERANCE,
+        density: 1e-5 * Math.max(1, values.density),
+        cdf90: 1e-6, probAbove: 1e-6, central: 1e-6,
       };
       for (const [key, value] of Object.entries(values)) {
         close(e.values[key], value, `${file}[${j}].${key}`, tolerance[key]);

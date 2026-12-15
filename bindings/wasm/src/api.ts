@@ -75,7 +75,7 @@ export interface Expiry extends Pricing {
    * or the time value is negligible.
    */
   iv(strike: number): number | null;
-  /** Blend European-equivalent IV into the wing prior at low time value. */
+  /** Blend European-equivalent IV into a flat wing IV matched to the fitted smile at low time value. */
   ivSmoothed(strike: number): number;
   /** Return `iv(strike) ** 2 * maturity()`, or `null` when IV is unavailable. */
   totalVariance(strike: number): number | null;

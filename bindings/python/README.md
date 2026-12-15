@@ -40,23 +40,23 @@ fit = unfold({
 e = fit.surface.expiries[0]
 e.forward                                    # 100.00
 e.zero_rate                                  # 0.040759
-e.atm_iv                                     # 0.199825
+e.atm_iv                                     # 0.201498
 
 k = 102.5
-e.prices([("call", k), ("put", k)])          # [2.853987, 5.328987]
-e.iv(k)                                      # 0.199986
-e.total_variance(k)                          # 0.009862
+e.prices([("call", k), ("put", k)])          # [2.880546, 5.355547]
+e.iv(k)                                      # 0.201367
+e.total_variance(k)                          # 0.009998
 
 d = e.distribution
-d.density(e.forward)                         # 0.042308
-d.cdf(90)                                    # 0.154608
-d.prob_above(k)                              # 0.378786
-d.normalized().prob_between(0.9, 1.1)        # 0.692457
-d.quantile(0.50)                             # 99.56
+d.density(e.forward)                         # 0.039551
+d.cdf(90)                                    # 0.159237
+d.prob_above(k)                              # 0.384542
+d.normalized().prob_between(0.9, 1.1)        # 0.684153
+d.quantile(0.50)                             # 99.51
 
 grid = e.sample([95, 100, 105], fields=["iv", "density"])
-grid["iv"]                                   # [0.2013, 0.1998, 0.2008]
-grid["density"]                              # [0.0373, 0.0423, 0.0336]
+grid["iv"]                                   # [0.2015, 0.2015, 0.2012]
+grid["density"]                              # [0.0375, 0.0396, 0.0331]
 
 fit.audit.passed                             # True
 fit.diagnostics.quote_fit.inside_spread_pct  # 100.0

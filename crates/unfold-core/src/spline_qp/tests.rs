@@ -21,9 +21,10 @@ use approx::assert_abs_diff_eq;
 use approx::assert_abs_diff_ne;
 use serde::Deserialize;
 
-use super::SplineGrid;
 use super::SplineSolution;
-use super::TailParameters;
+use super::qp::Qp;
+use super::qp::Row;
+use super::spline::Basis;
 use crate::ContractSpec;
 use crate::Engine;
 use crate::ExerciseStyle::American;
@@ -36,14 +37,13 @@ use crate::PremiumStyle::FuturesStyle;
 use crate::Quote;
 use crate::QuoteSelection;
 use crate::Surface;
-use crate::american::TERMINAL_HITS;
 use crate::american::TerminalPrices;
 use crate::audit_surface;
 use crate::evaluate_quote_fit;
 use crate::unfold;
 use crate::unfold_with;
 
-fn load_fixture(name: &str) -> OptionChain {
+pub(crate) fn load_fixture(name: &str) -> OptionChain {
     #[derive(Deserialize)]
     struct Fixture {
         input: OptionChain,
@@ -56,146 +56,6 @@ fn load_fixture(name: &str) -> OptionChain {
     serde_json::from_slice::<Fixture>(&data)
         .unwrap_or_else(|e| panic!("parse {path:?}: {e}"))
         .input
-}
-
-impl Surface {
-    /// A uniform first expiry with zero tails, then a constant-density spline
-    /// with the supplied endpoint calls. Only carry and prior need a real fit.
-    pub(crate) fn two_knot_for_test(
-        calls: [f64; 2],
-        density: f64,
-        alpha: f64,
-        lambda: f64,
-    ) -> Self {
-        let fit = unfold(&load_fixture("ext_bimodal_event"))
-            .expect("fit")
-            .surface;
-        let grid = SplineGrid {
-            x: &[0.5, 1.5],
-            h: &[1.0],
-            n_expiries: 2,
-            calendar_pairs: &[(0, 1)],
-        };
-        let mut solution = vec![0.0; grid.first_slack()];
-        let slices = [([0.5, 0.0], 1.0), (calls, density)];
-        for (expiry, (prices, f)) in slices.into_iter().enumerate() {
-            for (knot, price) in prices.into_iter().enumerate() {
-                solution[grid.call(expiry, knot)] = price;
-                solution[grid.density(expiry, knot)] = f;
-            }
-        }
-        let mut c_nodes = vec![0.0; 4];
-        let mut f_nodes = vec![0.0; 4];
-        let raw_min_density = grid.unpack_nodes(&solution, &mut c_nodes, &mut f_nodes);
-        // A malformed surface bypasses the solver's finite-value check. Clipping
-        // with f64::max would otherwise erase the NaN used by the audit test.
-        if density.is_nan() {
-            f_nodes[2..].fill(density);
-        }
-        Self::new(
-            SplineSolution {
-                x_grid: grid.x.to_vec(),
-                h: grid.h.to_vec(),
-                c_nodes,
-                f_nodes,
-                raw_min_density,
-                tails: TailParameters { alpha, lambda },
-            },
-            fit.carry,
-            fit.prior,
-            fit.spec,
-            fit.quote_selection,
-            fit.default_min_tree_steps,
-        )
-    }
-}
-
-#[test]
-fn interleaved_calendar_checks_only_the_shared_interior() -> crate::Result<()> {
-    let mut chain = load_fixture("syn_futures_style_margin");
-    chain.expiries[0].delivery = Some("A".into());
-    chain.expiries[2] = chain.expiries[0].clone();
-    chain.expiries[2].maturity = 0.6;
-    chain.expiries[2].label = None;
-    let fit = unfold(&chain)?.surface;
-
-    // The unrelated middle expiry would swamp the 1/32 interior crossing at x = 1.
-    let surface = Surface::new(
-        SplineSolution {
-            x_grid: vec![0.5, 1.5],
-            h: vec![1.0],
-            c_nodes: vec![0.625, 0.125, 0.5, 0.0, 0.65625, 0.15625],
-            f_nodes: vec![0.0, 0.0, 0.0, 0.0, 0.5, 0.5],
-            raw_min_density: 0.0,
-            tails: TailParameters {
-                alpha: 3.0,
-                lambda: 4.0,
-            },
-        },
-        fit.carry,
-        fit.prior,
-        fit.spec,
-        fit.quote_selection,
-        fit.default_min_tree_steps,
-    );
-    let check = crate::audit_surface(&surface, None, 1e-6, 0.0)?.calendar;
-    assert_eq!(check.and_then(|c| c.max_violation), Some(1.0 / 32.0));
-    Ok(())
-}
-
-#[test]
-fn distribution_matches_call_slopes_between_knots() {
-    for name in [
-        "ext_crash_250iv",
-        "ext_bimodal_event",
-        "ext_5min_0dte",
-        "syn_crypto_inverse_pure",
-    ] {
-        let surface = unfold(&load_fixture(name)).expect("fit").surface;
-        for expiry in surface.expiries() {
-            let dist = expiry.distribution().normalized();
-            let pricer = expiry.pricer().normalized();
-            let mut prev = 0.0;
-            for pair in surface.x_grid().windows(2) {
-                // The central difference of a cubic at half and quarter widths
-                // gives its exact midpoint slope by Richardson extrapolation.
-                let x = 0.5 * (pair[0] + pair[1]);
-                let call = |z| pricer.european_price(Call, z).expect("in-grid moneyness");
-                let slope = |h| (call(x + h) - call(x - h)) / (2.0 * h);
-                let h = (pair[1] - pair[0]) * 0.5;
-                let derivative = (4.0 * slope(h * 0.5) - slope(h)) / 3.0;
-                let cdf = dist.cdf(x);
-                assert_abs_diff_eq!(derivative, -dist.prob_above(x), epsilon = 1e-7);
-                assert_abs_diff_eq!(cdf + dist.prob_above(x), 1.0, epsilon = 1e-13);
-                assert!(cdf >= prev && cdf <= 1.0);
-                prev = cdf;
-            }
-        }
-    }
-}
-
-#[test]
-fn distribution_preserves_small_upper_tail_probabilities() {
-    let surface = unfold(&load_fixture("ext_crash_250iv"))
-        .expect("fit")
-        .surface;
-    let dist = surface
-        .expiries()
-        .next_back()
-        .expect("listed expiry")
-        .distribution()
-        .normalized();
-    let end = surface.x_grid()[surface.n_grid() - 1];
-    let width = 1.0 / surface.right_tail_lambda();
-    let lo = end + 45.0 * width;
-    let hi = lo + width;
-    assert_eq!(dist.cdf(lo), 1.0);
-    assert!(dist.prob_above(lo) > 0.0);
-    assert_abs_diff_eq!(
-        dist.prob_between(lo, hi) / dist.prob_above(lo),
-        1.0 - (-1.0_f64).exp(),
-        epsilon = 1e-12
-    );
 }
 
 fn assert_same_prices_and_densities(
@@ -448,29 +308,21 @@ fn slightly_inverted_anchor() -> crate::Result<Surface> {
     let fit = unfold(&chain)?.surface;
 
     // Copy the first slice and introduce a tiny inversion independent of solver accuracy.
-    let m = fit.n_grid();
-    let mut c_nodes = fit.c_nodes[..m].repeat(2);
-    for call in &mut c_nodes[m..] {
-        *call = (*call - 1e-12).max(0.0);
+    let first = fit.curve(0).clone();
+    let mut second = first.clone();
+    for piece in &mut second.pieces {
+        piece[0] -= 1e-12;
     }
-    let f_nodes = fit.f_nodes[..m].repeat(2);
     Ok(Surface::new(
         SplineSolution {
-            x_grid: fit.x_grid,
-            h: fit.h,
-            c_nodes,
-            raw_min_density: f_nodes.iter().copied().fold(f64::INFINITY, f64::min),
-            f_nodes,
-            tails: TailParameters {
-                alpha: fit.left_tail_alpha,
-                lambda: fit.right_tail_lambda,
-            },
+            curves: vec![first, second],
+            widths: vec![0.1, 0.1],
         },
-        fit.carry,
-        fit.prior,
-        fit.spec,
-        fit.quote_selection,
+        fit.carry().clone(),
+        fit.spec(),
+        fit.resolved_quote_selection(),
         fit.default_min_tree_steps,
+        1e-10,
     ))
 }
 
@@ -500,16 +352,12 @@ fn anchored_prices_handle_slightly_inverted_atm_variance() -> crate::Result<()> 
 #[test]
 fn terminal_prices_match_standalone_audit_and_scoring() -> crate::Result<()> {
     let chain = load_fixture("syn_american_discrete_div");
-    for (steps, expected_hits) in [(75, 4), (200, 0)] {
+    for steps in [75, 200, 201] {
         let mut config = FitConfig::default();
         config.american.min_tree_steps = steps;
-        TERMINAL_HITS.set(0);
         let fit = Engine::new(config)?.fit(&chain)?;
-        // Only the last two expiries share a strike (77.2), with both calls and puts.
-        assert_eq!(TERMINAL_HITS.get(), expected_hits);
         let audit = audit_surface(&fit.surface, Some(&chain), 1e-6, 1e-3)?;
         let metrics = evaluate_quote_fit(&fit.surface, &chain, 1e-4)?;
-        assert_eq!(TERMINAL_HITS.get(), expected_hits);
         // Round-trippable float encodings distinguish even the sign of zero.
         assert_eq!(
             serde_json::to_string(&fit.audit.expect("audit")).unwrap(),
@@ -523,11 +371,13 @@ fn terminal_prices_match_standalone_audit_and_scoring() -> crate::Result<()> {
         // An in-spread price can change without affecting the aggregate metrics.
         let mut cache = TerminalPrices::new(&fit.surface);
         for expiry in fit.surface.expiries().skip(3) {
-            let coarse = expiry.pricer().with_min_tree_steps(75)?;
             let scoring = expiry.pricer();
             for kind in [Call, Put] {
-                let cached = coarse.audit_price(kind, 77.2, Some(&mut cache))?;
-                assert_eq!(cached.to_bits(), coarse.price(kind, 77.2)?.to_bits());
+                for resolution in [75, 200, 201] {
+                    let pricer = expiry.pricer().with_min_tree_steps(resolution)?;
+                    let cached = pricer.audit_price(kind, 77.2, Some(&mut cache))?;
+                    assert_eq!(cached.to_bits(), pricer.price(kind, 77.2)?.to_bits());
+                }
                 let scored = scoring.scoring_price(kind, 77.2, Some(&cache))?;
                 assert_eq!(scored.to_bits(), scoring.price(kind, 77.2)?.to_bits());
             }
@@ -602,6 +452,243 @@ fn premium_convergence_starts_on_the_second_additional_pass() -> crate::Result<(
             fit.diagnostics.american_iterations, expected,
             "tolerance={tolerance}"
         );
+    }
+    Ok(())
+}
+
+// Propagate value and two analytic derivatives through each affine blend
+// of de Boor's triangle. This does not use the production basis recursion,
+// derivative controls, interval lookup or power-series conversion.
+fn de_boor(t: &[f64], prices: &[f64], span: usize, x: f64) -> [f64; 3] {
+    let mut d: [[f64; 3]; 4] = std::array::from_fn(|i| [prices[span + i], 0., 0.]);
+    for level in 1..=3 {
+        for i in (level..=3).rev() {
+            let left = t[span + i];
+            let h = t[span + i + 4 - level] - left;
+            let u = (x - left) / h;
+            let a = d[i - 1];
+            let b = d[i];
+            d[i] = std::array::from_fn(|k| {
+                let delta = if k == 0 {
+                    0.
+                } else {
+                    k as f64 * (b[k - 1] - a[k - 1]) / h
+                };
+                (1. - u) * a[k] + u * b[k] + delta
+            });
+        }
+    }
+    d[3]
+}
+
+#[test]
+fn local_polynomials_match_de_boor_and_both_analytic_wings() -> crate::Result<()> {
+    let knots = [0.47, 0.6, 0.73, 0.81, 0.95, 1.01, 1.08, 1.24, 1.35, 1.8];
+    let (power, rate) = (3.5, 4.);
+    let mut qp = Qp::default();
+    let basis = Basis::new(&mut qp, knots.to_vec(), power, rate);
+    basis.regularize(&mut qp, 0.35, 1., 1.);
+    let solution = qp.probe(vec![(Row::constant(0.13) - basis.call(1.), 1.)])?;
+    let curve = basis.solve(&solution);
+    let (l, r) = (knots[0], knots[knots.len() - 1]);
+    let t = [&[l; 3][..], &knots, &[r; 3]].concat();
+    let check = |x, expected: [f64; 3]| {
+        let [price, slope, density] = expected;
+        assert_abs_diff_eq!(basis.call(x).eval(&solution), price, epsilon = 1e-12);
+        assert_abs_diff_eq!(curve.call(x), price, epsilon = 1e-12);
+        assert_abs_diff_eq!(curve.slope(x), slope, epsilon = 1e-11);
+        assert_abs_diff_eq!(curve.density(x), density, epsilon = 1e-10);
+    };
+    for (i, p) in knots.windows(2).enumerate() {
+        // Check both representations at each shared knot.
+        for x in [p[0], 0.25 * p[0] + 0.75 * p[1], p[1]] {
+            check(x, de_boor(&t, curve.control_prices(), i, x));
+        }
+    }
+    let put = curve.call(l) - (1. - l);
+    let call = curve.call(r);
+    assert!(put > 0. && call > 0.);
+    for x in [0.5 * l, l] {
+        let value = put * (x / l).powf(power);
+        check(
+            x,
+            [
+                1. - x + value,
+                -1. + power * value / x,
+                power * (power - 1.) * value / (x * x),
+            ],
+        );
+    }
+    for x in [r, r + 0.5] {
+        let value = call * (-rate * (x - r)).exp();
+        check(x, [value, -rate * value, rate * rate * value]);
+    }
+    Ok(())
+}
+
+#[test]
+fn banded_probe_matches_explicit_huber_in_either_order() -> crate::Result<()> {
+    let problem = || {
+        let mut qp = Qp::default();
+        let knots = vec![0.55, 0.67, 0.8, 0.91, 0.95, 1., 1.06, 1.14, 1.32, 1.5, 1.85];
+        let basis = Basis::new(&mut qp, knots, 4., 5.);
+        // Curvature couples all five diagonals. Conflicting call and put
+        // prices at the forward force quadratic and saturated residuals.
+        basis.regularize(&mut qp, 0.25, 1., 0.002);
+        let mut losses = vec![];
+        for (x, bid, ask) in [
+            (0.82, 19., 21.),
+            (1., 11., 12.),
+            (1., 8., 9.),
+            (1.13, 35., 36.),
+            (1.26, 2., 3.),
+        ] {
+            let price = basis.call(x) * 100.;
+            losses.push((Row::constant(bid) - price.clone(), 1.));
+            losses.push((price.clone() - Row::constant(ask), 1.));
+            let mid = price - Row::constant((bid + ask) / 2.);
+            losses.push((mid.clone(), 0.5));
+            losses.push((mid * (-1.), 0.5));
+        }
+        (qp, basis, losses)
+    };
+    let (mut reference, basis, losses) = problem();
+    for (r, w) in losses {
+        // Independent primal epigraph: min_u w (u²/2 + max(r-u,0)).
+        let u = reference.var();
+        let v = reference.var();
+        reference.le(Row::default(), v.clone());
+        reference.le(r - u.clone(), v.clone());
+        reference.penalty(u, w / 2.);
+        reference.cost(&v, w);
+    }
+    let expected = basis.solve(&reference.solve(1e-10)?.0);
+    for reverse in [false, true] {
+        let (qp, basis, mut losses) = problem();
+        if reverse {
+            losses.reverse();
+        }
+        let actual = basis.solve(&qp.probe(losses)?);
+        for i in 0..=40 {
+            let x = 0.5 + f64::from(i) / 25.;
+            assert_abs_diff_eq!(actual.call(x), expected.call(x), epsilon = 1e-5);
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn exercise_covered_bid_cannot_hide_a_conflicting_ask() -> crate::Result<()> {
+    // A crossed parity interval remains crossed when the *other* bid
+    // disappears into exercise. Mirror the conflict so the estimated
+    // forward stays close to 100 and both bids cross the exercise floor.
+    let tick = 0.01;
+    let fit = |bid: f64| -> crate::Result<_> {
+        let mut quotes = vec![
+            Quote::call(95., bid, 5.02),
+            Quote::put(95., 1., 1.02),
+            Quote::put(105., bid, 5.02),
+            Quote::call(105., 1., 1.02),
+        ];
+        for k in [85., 90., 100., 110., 115.] {
+            let price = |side| crate::black::black_price(side, 100., k, 0.25, 0.2, 1.);
+            let call = price(Call);
+            let put = price(Put);
+            quotes.push(Quote::call(k, call - tick, call + tick));
+            quotes.push(Quote::put(k, put - tick, put + tick));
+        }
+        let mut expiry = ExpiryQuotes::new(0.25, quotes);
+        expiry.public_forward = Some(100.);
+        let chain = OptionChain::new(
+            ContractSpec::linear_futures(American, FuturesStyle),
+            tick,
+            vec![expiry],
+        );
+        let cfg = FitConfig {
+            quote_selection: QuoteSelection::All,
+            ..FitConfig::default()
+        };
+        let fit = unfold_with(&chain, &cfg)?;
+        let expiry = fit.surface.expiry(0).unwrap();
+        assert!((expiry.forward() - 100.).abs() < (bid - 5.).abs());
+        Ok([
+            expiry.price(Put, 95.)?,
+            expiry.price(Call, 100.)?,
+            expiry.price(Call, 105.)?,
+        ])
+    };
+    let left = fit(5. - tick / 5.)?;
+    let right = fit(5. + tick / 5.)?;
+    for (a, b) in left.into_iter().zip(right) {
+        assert_abs_diff_eq!(a, b, epsilon = tick);
+    }
+    Ok(())
+}
+
+fn selected_futures(
+    expiries: Vec<ExpiryQuotes>,
+) -> crate::Result<(Vec<Vec<super::Observation>>, Vec<f64>)> {
+    let chain = OptionChain::new(
+        ContractSpec::linear_futures(crate::ExerciseStyle::European, FuturesStyle),
+        0.04,
+        expiries,
+    );
+    let prepared = chain.prepare()?;
+    let cfg = FitConfig::default();
+    let carry = crate::carry::estimate_carry(&prepared, None, &cfg.carry)?;
+    super::quotes::observations(
+        &prepared,
+        &carry,
+        super::ExercisePremiums::Unstripped,
+        super::ResolvedQuoteSelection::OtmOnly,
+        &super::SplineConfig {
+            noise_floor_vp: 0.,
+            ..cfg.spline
+        },
+    )
+}
+
+#[test]
+fn deferred_midpoint_and_ask_losses_match_the_full_problem() -> crate::Result<()> {
+    let mut expiry = ExpiryQuotes::new(
+        0.25,
+        vec![
+            Quote::call(100., 3.97, 4.03),
+            Quote::ask_only(Call, 105., 4.10),
+        ],
+    );
+    expiry.public_forward = Some(100.);
+    let (quotes, _) = selected_futures(vec![expiry])?;
+    // Start on the midpoint and below the ask. A competing observation
+    // then pulls the common price through both loss boundaries.
+    // The quadratic pulls with slope 100. The saturated midpoint pushes
+    // back by 20 on either side, and the ask adds 25 only on the high side.
+    for (target, expected) in [(3., 3.2), (4., 4.), (5., 4.55)] {
+        let mut qp = Qp::default();
+        let price = qp.var();
+        qp.penalty(price.clone() - Row::constant(target), 50.);
+        let mut pending = vec![];
+        for quote in &quotes[0] {
+            quote.loss(&mut qp, &mut pending, price.clone(), 4., 1.);
+        }
+        let deferred = loop {
+            let (solution, _) = qp.solve(1e-10)?;
+            if super::expand_outside(&mut qp, &mut pending, &solution) == 0 {
+                break price.eval(&solution);
+            }
+        };
+        // Independent eager objective. Midpoint noise combines the 3-cent
+        // half-spread and 4-cent tick. The ask only has the tick.
+        let mut full = Qp::default();
+        let x = full.var();
+        full.penalty(x.clone() - Row::constant(target), 50.);
+        let residual = (x.clone() - Row::constant(4.)) * 20.;
+        full.penalty(residual.clone(), 0.5);
+        full.expand(&residual, 1.);
+        full.hinge((x.clone() - Row::constant(4.10)) * 25., 1.);
+        let (solution, _) = full.solve(1e-10)?;
+        assert_abs_diff_eq!(deferred, x.eval(&solution), epsilon = 1e-6);
+        assert_abs_diff_eq!(deferred, expected, epsilon = 1e-6);
     }
     Ok(())
 }

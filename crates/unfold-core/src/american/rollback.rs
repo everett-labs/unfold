@@ -65,7 +65,19 @@ impl ExerciseTree {
                 .corrected(european, intrinsic),
             None => european.max(intrinsic),
         };
+        let american = american.max(self.exercise_floor(kind, strike));
         TreePrices { american, european }
+    }
+
+    // A variance-spaced tree can skip an earlier maturity where carry
+    // changes direction. Exercising only on that date is admissible.
+    // Convexity bounds its discounted payoff from below even without
+    // knowing the distribution at that date.
+    pub(crate) fn exercise_floor(&self, kind: OptionKind, strike: f64) -> f64 {
+        self.earlier
+            .iter()
+            .map(|&(forward, discount)| discount * kind.intrinsic(forward, strike))
+            .fold(kind.intrinsic(self.underlying, strike), f64::max)
     }
 }
 

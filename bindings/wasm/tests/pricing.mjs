@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { checkNative, close, wasmCarryTolerance, WASM_FACTOR_TOLERANCE, wasmLimits } from "./limits.mjs";
+import { checkNative, close, wasmCarryTolerance, WASM_FACTOR_TOLERANCE, WASM_IV_TOLERANCE } from "./limits.mjs";
 
 // Both the native Python package and Wasm are measured against the Rust
 // example. Price tolerances below are in the units returned by each view.
@@ -36,7 +36,7 @@ export function comparePricing(actual, native, { python = false } = {}) {
       }
     }
   }
-  function expiry(q, ref, curve, index, { spec, tick }, name, ivLimit = 1e-4) {
+  function expiry(q, ref, curve, index, { spec, tick }, name) {
     const path = `${name}[${index}]`;
     assert.deepEqual(Object.keys(q).sort(), Object.keys(ref).sort(), path);
     assert.deepEqual(q.point, ref.point, path + ".point");
@@ -49,7 +49,7 @@ export function comparePricing(actual, native, { python = false } = {}) {
       checkCarryValue(q[key], ref[key], path + "." + key, column);
     }
     check(q.atmTotalVariance, ref.atmTotalVariance, path + ".atmTotalVariance", WASM_FACTOR_TOLERANCE);
-    check(q.ivSmoothed, ref.ivSmoothed, path + ".ivSmoothed", ivLimit);
+    check(q.ivSmoothed, ref.ivSmoothed, path + ".ivSmoothed", WASM_IV_TOLERANCE);
     const scale = spec.settlement === "inverse" ? 1 : ref.prepaidForward ?? curve.forwards[index];
     for (const view of ["default", "tree", "normalized", "log"]) {
       const unit = view === "normalized" || view === "log" ? scale : 1;
@@ -75,8 +75,7 @@ export function comparePricing(actual, native, { python = false } = {}) {
     const fit = actual.fixtures[i];
     checkCarry(fit.carry, carry, file);
     expiries.forEach(({ pricing }, j) => {
-      const ivLimit = python ? undefined : wasmLimits(fit, native.fixtures[i], j).iv;
-      expiry(fit.expiries[j].pricing, pricing, fit.carry, j, input, file, ivLimit);
+      expiry(fit.expiries[j].pricing, pricing, fit.carry, j, input, file);
     });
   });
   assert.ok(hasDividends, "Expected at least one inferred window");

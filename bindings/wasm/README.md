@@ -42,20 +42,20 @@ try {
   const [e] = fit.surface.expiries();
   const f = e.forward();                 // 100.00
   e.zeroRate();                          // 0.0408
-  e.atmIv();                             // 0.1998
+  e.atmIv();                             // 0.2015
 
   const k = 102.5;
-  e.prices([["call", k], ["put", k]]);   // [2.85, 5.33]
-  e.iv(k);                               // 0.2000
-  e.totalVariance(k);                    // 0.00986
-  e.sample([95, 100, 105]).iv;           // [0.2013, 0.1998, 0.2008]
+  e.prices([["call", k], ["put", k]]);   // [2.88, 5.36]
+  e.iv(k);                               // 0.2014
+  e.totalVariance(k);                    // 0.01000
+  e.sample([95, 100, 105]).iv;           // [0.2015, 0.2015, 0.2012]
 
   const d = e.distribution();
-  d.density(f);                          // 0.0423
-  d.cdf(90);                             // 0.1546
-  d.probAbove(k);                        // 0.3788
-  d.normalized().probBetween(0.9, 1.1);  // 0.6925
-  d.quantile(0.50);                      // 99.56
+  d.density(f);                          // 0.0396
+  d.cdf(90);                             // 0.1592
+  d.probAbove(k);                        // 0.3845
+  d.normalized().probBetween(0.9, 1.1);  // 0.6842
+  d.quantile(0.50);                      // 99.51
 } finally {
   fit.free();
 }

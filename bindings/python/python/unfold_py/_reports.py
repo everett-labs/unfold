@@ -101,12 +101,13 @@ class Timing:
     """Wall-clock milliseconds by stage across all fitting passes.
 
     The total includes overhead between stages, from preparation through quote evaluation.
+    The probe includes reference widths, grid construction and a smooth preliminary fit.
     """
 
     total_ms: float
     prepare_ms: float
     carry_ms: float
-    prior_ms: float
+    probe_ms: float
     spline_ms: float
     early_exercise_ms: float
     audit_ms: float
@@ -149,7 +150,7 @@ class ShapeAudit:
     """Shape checks for normalized European-equivalent call prices.
 
     The curve must have finite values, slopes between -1 and 0, nonnegative
-    curvature and continuous slopes where it meets the tails.
+    curvature and continuous price, slope and density at both tail joins.
     """
 
     passed: bool

@@ -136,7 +136,6 @@ impl ForwardAnchor {
 
 #[derive(Clone, Copy)]
 pub(super) struct Interval {
-    pub call: usize,
     pub pair_tick: f64,
     pub strike: f64,
     pub lower: f64,
@@ -906,7 +905,6 @@ fn select_pairs(
         let put = chain.european_spread(pair.put, premiums);
         let difference = call.minus(put);
         Interval {
-            call: pair.call,
             pair_tick: chain.pair_tick(pair),
             strike: pair.strike,
             lower: difference.bid,
@@ -1001,7 +999,7 @@ fn usable_american_spot(
     informative_time_value(time_value, premium, spot, tick, maturity)
 }
 
-pub(crate) fn usable_american_range(strike: f64, spot: f64, width: f64, adjusted: bool) -> bool {
+fn usable_american_range(strike: f64, spot: f64, width: f64, adjusted: bool) -> bool {
     // Until the first premium estimate, use a narrower upper strike range.
     let log_strike = (strike.max(1e-8) / spot).ln();
     let upper = if adjusted { 0.45 } else { 0.30 };
@@ -1009,7 +1007,7 @@ pub(crate) fn usable_american_range(strike: f64, spot: f64, width: f64, adjusted
 }
 
 // Exercise-dominated prices convey little information about European value.
-pub(crate) fn informative_time_value(
+fn informative_time_value(
     time_value: f64,
     premium: Option<ExercisePremium>,
     spot: f64,

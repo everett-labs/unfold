@@ -43,9 +43,9 @@
 //! # }
 //! ```
 //!
-//! The fitted forward is 100.00 and the at-the-money implied volatility is 19.98%.
-//! At the unquoted strike of 102.5, the call costs 2.85 and the put costs 5.33.
-//! The risk-neutral probability of finishing at or below 90 is 15.46%.
+//! The fitted forward is 100.00 and the at-the-money implied volatility is 20.15%.
+//! At the unquoted strike of 102.5, the call costs 2.88 and the put costs 5.36.
+//! The risk-neutral probability of finishing at or below 90 is 15.92%.
 //!
 //! # Supported contracts
 //!
@@ -61,7 +61,8 @@
 //!
 //! Futures expiries are independent unless they share an [`ExpiryQuotes::delivery`].
 //! Each delivery needs a call/put pair or published forward (or a chain spot reference)
-//! and at least one usable quoted IV. Its expiries share a forward and smile prior.
+//! to estimate its forward and at least one usable quote midpoint to estimate volatility.
+//! Expiries within the delivery share the forward.
 //! Calendar constraints and [checks](CalendarAudit) compare consecutive expiries within
 //! each delivery. Spot and inverse chains compare all consecutive maturities.
 //!
@@ -70,11 +71,12 @@
 //! 1. Infer forwards `F` and, where identifiable, discounts `D` from call and put spreads. Linear
 //!    contracts use `C − P = D(F − K)`. Inverse contracts use `C − P = 1 − K/F` in underlying
 //!    units.
-//! 2. Fit a reference smile to implied standard deviations `σ√T`. This [prior](config::PriorConfig)
-//!    guides the curve where quotes are sparse.
-//! 3. Fit European-equivalent calls on a common strike ratio `x = K/F`. For linear contracts `c(x)
-//!    = C/(D F)`. Inverse premiums already use normalized units. The slope gives the upper tail
-//!    `P(S_T/F > x) = −c′(x)` and the curvature `c″(x)` gives its density.
+//! 2. Estimate a reference width for each expiry, place knots in strike ratio `x = K/F` and fit a
+//!    smooth probe to measure how far each quote lies from the rest of the market.
+//! 3. Fit European-equivalent calls with [cubic B-splines](config::SplineConfig). Linear calls use
+//!    `c(x) = C/(D F)`. Inverse premiums already use normalized units. The slope gives the upper
+//!    tail `P(S_T/F > x) = −c′(x)` and the curvature `c″(x)` gives its density. Both derivatives
+//!    match the analytic tails at the ends of each spline.
 //! 4. For American contracts, estimate exercise premiums on a tree and repeat the fit after
 //!    stripping them. [Repricing](Pricer::price) adds the premium back to the European-equivalent
 //!    value.
@@ -104,9 +106,7 @@ mod engine;
 mod error;
 mod expiry;
 mod interpolation;
-mod market;
 mod prices;
-mod prior;
 mod sparse;
 mod spline_qp;
 mod statistics;
@@ -134,7 +134,6 @@ mod validation;
 pub mod config {
     pub use crate::american::AmericanConfig;
     pub use crate::carry::CarryConfig;
-    pub use crate::prior::PriorConfig;
     pub use crate::spline_qp::SplineConfig;
 }
 

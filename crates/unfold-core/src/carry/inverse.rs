@@ -33,7 +33,6 @@ pub(super) fn estimate(
 ) -> Result<CarryCurve> {
     let n = times.len();
     let mut forwards = vec![f64::NAN; n];
-    let mut conflicts = vec![0.0; n];
     let mut sources = vec![CarrySource::SpotReference; n];
 
     for (j, expiry) in chain.expiries.iter().enumerate() {
@@ -47,9 +46,8 @@ pub(super) fn estimate(
             .filter_map(|&pair| Bound::from_pair(chain, pair))
             .collect();
         if !bounds.is_empty() {
-            let (theta, conflict_ticks) = fit_reciprocal(bounds);
+            let theta = fit_reciprocal(bounds);
             forwards[j] = 1.0 / theta.max(1e-12);
-            conflicts[j] = conflict_ticks;
             sources[j] = CarrySource::InverseParity;
         }
     }
@@ -75,8 +73,6 @@ pub(super) fn estimate(
         q: yields.clone(),
         q_cont: yields,
         s0,
-        parity_conflict_ticks: conflicts,
-        parity_reliability: Vec::new(),
         dividends: None,
         spec: chain.spec,
         spot: chain.spot_ref,
@@ -87,7 +83,6 @@ pub(super) fn estimate(
 #[derive(Clone, Copy)]
 struct Bound {
     strike: f64,
-    pair_tick: f64,
     lower: f64,
     upper: f64,
     midpoint: f64,
@@ -110,7 +105,6 @@ impl Bound {
         let gap = (call.midpoint().value() - put.midpoint().value()).abs();
         Some(Self {
             strike: pair.strike,
-            pair_tick,
             lower,
             upper,
             midpoint: 0.5 * (lower + upper),
@@ -123,8 +117,7 @@ impl Bound {
     }
 }
 
-/// Return 1/F and the largest required relaxation per leg in ticks.
-fn fit_reciprocal(mut bounds: Vec<Bound>) -> (f64, f64) {
+fn fit_reciprocal(mut bounds: Vec<Bound>) -> f64 {
     let mut midpoints: Vec<_> = bounds.iter().map(|b| b.midpoint).collect();
     let initial = median(&mut midpoints);
     let forward = 1.0 / initial.max(1e-12);
@@ -146,15 +139,10 @@ fn fit_reciprocal(mut bounds: Vec<Bound>) -> (f64, f64) {
     if lower <= upper {
         let weight: f64 = bounds.iter().map(|b| b.weight).sum();
         let weighted_sum: f64 = bounds.iter().map(|b| b.midpoint * b.weight).sum();
-        return ((weighted_sum / weight.max(1e-12)).clamp(lower, upper), 0.0);
+        return (weighted_sum / weight.max(1e-12)).clamp(lower, upper);
     }
 
-    let theta = least_conflict(&bounds, initial);
-    let worst = bounds
-        .iter()
-        .map(|b| b.strike * b.distance(theta) / b.pair_tick.max(1e-12))
-        .fold(0.0_f64, f64::max);
-    (theta, worst)
+    least_conflict(&bounds, initial)
 }
 
 fn least_conflict(bounds: &[Bound], initial: f64) -> f64 {
@@ -229,7 +217,6 @@ mod tests {
     fn interval(lower: f64, upper: f64) -> Bound {
         Bound {
             strike: 1.0,
-            pair_tick: 0.125,
             lower,
             upper,
             midpoint: 0.5 * (lower + upper),
@@ -240,39 +227,27 @@ mod tests {
     #[test]
     fn overlapping_pairs_project_the_midpoint_into_the_intersection() {
         let bounds = vec![interval(0.5, 1.25), interval(1.125, 1.25)];
-        assert_eq!(fit_reciprocal(bounds), (1.125, 0.0));
+        assert_eq!(fit_reciprocal(bounds), 1.125);
     }
 
     #[test]
-    fn conflicting_pairs_split_the_price_error_between_both_legs() {
-        let low = interval(1.0, 1.0);
-        let high = interval(1.25, 1.25);
-
-        let (theta, conflict_ticks) = fit_reciprocal(vec![low, high]);
-        assert!((1.0..=1.25).contains(&theta));
-        assert_eq!(conflict_ticks, (theta - 1.0).max(1.25 - theta) / 0.125);
-
+    fn conflicting_pairs_weight_price_errors_by_strike_and_liquidity() {
         // Strike or weight alone selects the middle point. Their product
         // gives high a strict majority (1.25 * 1.25 > 0.75 * 0.5 + 1.125 * 1.0).
         let low = Bound {
             strike: 0.75,
             weight: 0.5,
-            ..low
+            ..interval(1.0, 1.0)
         };
         let middle = Bound {
             strike: 1.125,
-            pair_tick: 0.0625,
             ..interval(1.125, 1.125)
         };
         let high = Bound {
             strike: 1.25,
             weight: 1.25,
-            ..high
+            ..interval(1.25, 1.25)
         };
-        let (theta, conflict_ticks) = fit_reciprocal(vec![low, middle, high]);
-        assert_eq!(theta, 1.25);
-        // Low misses by more in price but needs only 1.5 ticks per leg.
-        // Middle needs 2.25, so it sets the conflict.
-        assert_eq!(conflict_ticks, 2.25);
+        assert_eq!(fit_reciprocal(vec![low, middle, high]), 1.25);
     }
 }

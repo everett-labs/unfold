@@ -44,19 +44,19 @@ fn main() -> unfold_core::Result<()> {
     for expiry in fit.surface.expiries() {
         let f = expiry.forward();                  // 100.00
         expiry.zero_rate();                        // 4.08%
-        expiry.atm_iv();                           // 19.98%
+        expiry.atm_iv();                           // 20.15%
 
         let k = 102.5;
-        expiry.prices(&[(Call, k), (Put, k)])?;    // [2.85, 5.33]
-        expiry.iv(k)?;                             // 20.00%
-        expiry.total_variance(k)?;                 // 0.00986
+        expiry.prices(&[(Call, k), (Put, k)])?;    // [2.88, 5.36]
+        expiry.iv(k)?;                             // 20.14%
+        expiry.total_variance(k)?;                 // 0.01000
 
         let dist = expiry.distribution();
-        dist.density(f);                           // 0.0423
-        dist.cdf(90.0);                            // 15.46%
-        dist.prob_above(k);                        // 37.88%
-        dist.normalized().prob_between(0.9, 1.1);  // 69.25%
-        dist.quantile(0.50);                       // 99.56
+        dist.density(f);                           // 0.0396
+        dist.cdf(90.0);                            // 15.92%
+        dist.prob_above(k);                        // 38.45%
+        dist.normalized().prob_between(0.9, 1.1);  // 68.42%
+        dist.quantile(0.50);                       // 99.51
     }
 
     Ok(())
@@ -90,8 +90,8 @@ For futures, only expiries with matching `delivery` IDs share a forward and are 
 ## How it works
 
 1. **Carry.** Put–call parity yields forwards and, where possible, discount factors. Linear spot fits infer dividends.
-2. **Surface.** A sparse convex QP fits C² cubic call-price splines under convexity and calendar constraints. Each bid or ask sets a soft bound weighted by quote quality. For American options, a binomial tree updates early exercise premiums between fits.
-3. **Distribution.** Spline curvature and analytic tails give the density. An independent no-arbitrage audit checks shape, calendar ordering, total probability, and mean.
+2. **Surface.** A smooth preliminary fit measures quote discrepancies. A sparse convex QP then fits cubic B-splines to call prices under convexity and calendar constraints. It weights midpoints and one-sided bounds by quote quality. For American options, a binomial tree updates early exercise premiums between fits.
+3. **Distribution.** Spline curvature gives the density, which joins continuously to analytic tails. An independent no-arbitrage audit checks shape, calendar ordering, total probability, and mean.
 
 ## Development
 
