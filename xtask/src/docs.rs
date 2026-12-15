@@ -21,19 +21,27 @@ use std::path::Path;
 use markdown::Item;
 
 const REPO: &[&str] = &["README.md", "bindings/README.md"];
+const CORE: &str = "crates/unfold-core/README.md";
 const PYPI: &str = "bindings/python/README.md";
-const REGISTRY: &[&str] = &[
-    "crates/unfold-core/README.md",
-    PYPI,
-    "bindings/wasm/README.md",
-];
+const REGISTRY: &[&str] = &[CORE, PYPI, "bindings/wasm/README.md"];
 
 pub fn check() {
     let mut errors = Vec::new();
     for &file in REPO.iter().chain(REGISTRY) {
         match fs::read_to_string(root().join(file)) {
-            Ok(text) => errors.extend(check_readme(file, &text)),
-            Err(e) if e.kind() == ErrorKind::NotFound && REGISTRY.contains(&file) => (),
+            Ok(text) => {
+                errors.extend(check_readme(file, &text));
+                errors.extend(check_dependency(
+                    file,
+                    &text,
+                    include_str!("../../Cargo.toml"),
+                ));
+            }
+            Err(e)
+                if e.kind() == ErrorKind::NotFound && file != CORE && REGISTRY.contains(&file) =>
+            {
+                continue;
+            }
             Err(e) => errors.push(format!("{file}: {e}")),
         }
     }
@@ -48,6 +56,50 @@ pub fn check() {
 
 fn root() -> &'static Path {
     Path::new(env!("CARGO_WORKSPACE_DIR"))
+}
+
+// The manifest and installation snippet both use simple quoted assignments.
+fn assignment<'a>(line: &'a str, key: &str) -> Option<&'a str> {
+    let (name, value) = line.split('#').next()?.split_once('=')?;
+    (name.trim() == key).then(|| value.trim())
+}
+
+fn check_dependency(file: &str, text: &str, manifest: &str) -> Vec<String> {
+    if file != CORE {
+        return Vec::new();
+    }
+    // Show major.minor even after 1.0. For 0.0.x each patch can break compatibility.
+    let expected = manifest
+        .lines()
+        .map(str::trim)
+        .skip_while(|&line| line != "[workspace.package]")
+        .skip(1)
+        .take_while(|line| !line.starts_with('['))
+        .find_map(|line| assignment(line, "version"))
+        .and_then(|value| {
+            let version = value.trim_matches(['"', '\'']);
+            let (series, _) = version.rsplit_once('.')?;
+            Some(if series == "0.0" { version } else { series })
+        });
+    let Some(expected) = expected else {
+        return vec!["Cargo.toml: missing or invalid workspace.package.version".into()];
+    };
+    let quoted = [format!("\"{expected}\""), format!("'{expected}'")];
+    let mut entries = markdown::lines(text, Some("toml"))
+        .enumerate()
+        .filter_map(|(i, line)| Some((i + 1, assignment(line, "unfold-core")?)))
+        .peekable();
+    if entries.peek().is_none() {
+        return vec![format!(
+            "{file}: missing unfold-core dependency in a TOML block"
+        )];
+    }
+    entries
+        .filter(|(_, value)| !quoted.iter().any(|valid| valid == value))
+        .map(|(line, value)| {
+            format!("{file}:{line}: expected unfold-core = \"{expected}\", found {value}")
+        })
+        .collect()
 }
 
 fn check_readme(file: &str, text: &str) -> Vec<String> {
@@ -164,6 +216,38 @@ mod tests {
     use super::*;
 
     const README: &str = "README.md";
+
+    #[test]
+    fn installation_tracks_the_workspace_release_series() {
+        for (version, valid, stale) in [
+            ("0.2.0", "0.2", "0.1"),
+            ("0.2.1", "0.2", "0.1"),
+            ("0.0.4", "0.0.4", "0.0.3"),
+            ("1.3.2", "1.3", "1.2"),
+        ] {
+            let manifest =
+                format!("[workspace.package]\nrust-version = \"1.85\"\nversion = \"{version}\"");
+            let snippet = |v| format!("~~~toml\n[dependencies]\nunfold-core = \"{v}\"\n~~~");
+            assert!(check_dependency(CORE, &snippet(valid), &manifest).is_empty());
+            let text = format!("{}\n{}", snippet(valid), snippet(stale));
+            let errors = check_dependency(CORE, &text, &manifest);
+            assert_eq!(errors.len(), 1);
+            assert!(errors[0].starts_with(&format!("{CORE}:7:")), "{errors:?}");
+            assert!(errors[0].contains(valid), "{errors:?}");
+        }
+    }
+
+    #[test]
+    fn only_the_core_readme_requires_a_fenced_toml_dependency() {
+        let manifest = "[workspace.package]\nversion = \"0.2.0\"";
+        let text = "unfold-core = \"0.2\"\n```md\nunfold-core = \"0.2\"\n```\n```toml\nother = \"0.2\"\n```";
+        assert_eq!(check_dependency(CORE, text, manifest).len(), 1);
+        assert!(check_dependency(PYPI, "```toml\nunfold-core = \"0.1\"\n```", manifest).is_empty());
+        for invalid in ["0.2", "\"0.2'"] {
+            let text = format!("```toml\nunfold-core = {invalid}\n```");
+            assert_eq!(check_dependency(CORE, &text, manifest).len(), 1);
+        }
+    }
 
     fn passes(file: &str, text: &str) {
         let errors = check_readme(file, text);

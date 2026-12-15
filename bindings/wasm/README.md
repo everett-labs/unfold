@@ -1,10 +1,19 @@
+<div align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="https://raw.githubusercontent.com/everett-labs/unfold/main/docs/images/logo-dark.svg">
+    <source media="(prefers-color-scheme: light)" srcset="https://raw.githubusercontent.com/everett-labs/unfold/main/docs/images/logo.svg">
+    <img alt="" width="60" height="50" src="https://raw.githubusercontent.com/everett-labs/unfold/main/docs/images/logo.svg">
+  </picture>
+
 # Unfold for JavaScript and TypeScript
+
+Unfold turns option bids and asks into an arbitrage-free price surface and a risk-neutral distribution for each expiry. Node.js and browsers share one Wasm binary powered by [unfold-core](https://crates.io/crates/unfold-core).
 
 [![npm version](https://img.shields.io/npm/v/@everett-labs/unfold-js?style=flat-square&label=npm)](https://www.npmjs.com/package/@everett-labs/unfold-js)
 [![Apache-2.0 license](https://img.shields.io/badge/License-Apache--2.0-586474?style=flat-square)](https://github.com/everett-labs/unfold/blob/main/LICENSE)
 [![CI](https://img.shields.io/github/actions/workflow/status/everett-labs/unfold/ci.yml?branch=main&style=flat-square&label=CI)](https://github.com/everett-labs/unfold/actions/workflows/ci.yml)
 
-Unfold turns option bids and asks into an arbitrage-free price surface and a risk-neutral distribution for each expiry. Node.js and browsers share one Wasm binary powered by [unfold-core](https://crates.io/crates/unfold-core).
+</div>
 
 <img src="https://raw.githubusercontent.com/everett-labs/unfold/main/docs/images/option-chain.png" alt="Call and put bids and asks imply a 120-day forward of $98.59 and a 25.8% risk-neutral probability of finishing below $90.">
 

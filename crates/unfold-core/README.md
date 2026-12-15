@@ -1,8 +1,17 @@
+<div align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="https://raw.githubusercontent.com/everett-labs/unfold/main/docs/images/logo-dark.svg">
+    <source media="(prefers-color-scheme: light)" srcset="https://raw.githubusercontent.com/everett-labs/unfold/main/docs/images/logo.svg">
+    <img alt="" width="60" height="50" src="https://raw.githubusercontent.com/everett-labs/unfold/main/docs/images/logo.svg">
+  </picture>
+
 # unfold-core
+
+`unfold-core` fits an arbitrage-free option price surface to raw bids and asks. Use it to price unquoted strikes, read implied volatility, and query the risk-neutral distribution at each expiry.
 
 [![CI](https://img.shields.io/github/actions/workflow/status/everett-labs/unfold/ci.yml?branch=main&style=flat-square&label=CI)][ci-url] [![crates.io](https://img.shields.io/crates/v/unfold-core?style=flat-square&label=crates.io)][crates-url] [![docs.rs](https://img.shields.io/docsrs/unfold-core?style=flat-square&label=docs.rs)][docs-url] [![MSRV 1.85](https://img.shields.io/badge/Rust-1.85%2B-586474?style=flat-square&logo=rust&logoColor=white)][msrv-url] [![Apache-2.0 license](https://img.shields.io/badge/License-Apache--2.0-586474?style=flat-square)][license-url]
 
-`unfold-core` fits an arbitrage-free option price surface to raw bids and asks. Use it to price unquoted strikes, read implied volatility, and query the risk-neutral distribution at each expiry.
+</div>
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="https://raw.githubusercontent.com/everett-labs/unfold/main/docs/images/option-chain-dark.png">
@@ -20,7 +29,7 @@ Or add the dependency to `Cargo.toml`.
 
 ```toml
 [dependencies]
-unfold-core = "0.1"
+unfold-core = "0.2"
 ```
 
 ## Quick start
