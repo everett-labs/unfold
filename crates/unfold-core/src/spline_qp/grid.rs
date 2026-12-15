@@ -26,16 +26,24 @@ use crate::statistics::median;
 pub(super) struct DeliveryGrid {
     left: f64,
     right: f64,
-    pub finest_tick: f64,
+    power: f64,
+    rate: f64,
+}
+
+#[derive(Clone)]
+pub(super) struct Grid {
+    pub knots: Vec<f64>,
     pub power: f64,
     pub rate: f64,
 }
 
 impl DeliveryGrid {
-    pub(super) fn new(
-        group: &DeliverySlice<'_, ExpiryObservations>,
+    pub(super) fn build<'a>(
+        group: DeliverySlice<'a, ExpiryObservations>,
+        ticks: DeliverySlice<'a, f64>,
         cfg: &SplineConfig,
-    ) -> Result<Self> {
+    ) -> Result<impl Iterator<Item = Result<(usize, Grid, f64)>> + use<'a>> {
+        assert!(std::ptr::eq(group.group(), ticks.group()));
         // The widest of the robust near-forward widths anchors both wings.
         // Retain the core's wing margins, but never truncate a selected strike.
         let w = group
@@ -44,10 +52,8 @@ impl DeliveryGrid {
             .fold(0., f64::max);
         let mut left = -(2.5 * w).clamp(0.45, 4.6);
         let mut right = (2.2 * w).clamp(0.45, 2.);
-        let mut finest_tick = f64::INFINITY;
         for (index, expiry) in group.iter() {
             for q in &expiry.rows {
-                finest_tick = finest_tick.min(q.tick);
                 let k = q.x.ln();
                 if !k.is_finite() {
                     bail!(UnfoldError::invalid_input(format!(
@@ -74,21 +80,39 @@ impl DeliveryGrid {
         if !power.is_finite() || !rate.is_finite() {
             bail!(UnfoldError::invalid_input("unresolved tail slopes"));
         }
-        Ok(Self {
+        let delivery = Self {
             left,
             right,
-            finest_tick,
             power,
             rate,
-        })
+        };
+        // Width estimation guarantees a usable midpoint in every delivery.
+        // Empty maturities borrow only their own delivery's finest tick.
+        let finest_tick = ticks
+            .iter()
+            .map(|(_, &tick)| tick)
+            .fold(f64::INFINITY, f64::min);
+        let max_intervals = cfg.max_intervals;
+        Ok(group
+            .iter()
+            .zip(ticks.iter())
+            .map(move |((index, expiry), (_, &tick))| {
+                let grid = delivery.grid(index, expiry, max_intervals)?;
+                let tick = if expiry.rows.is_empty() {
+                    finest_tick
+                } else {
+                    tick
+                };
+                Ok((index, grid, tick))
+            }))
     }
 
-    pub(super) fn knots(
+    fn grid(
         &self,
         index: usize,
         expiry: &ExpiryObservations,
         max_intervals: usize,
-    ) -> Result<Vec<f64>> {
+    ) -> Result<Grid> {
         let quotes = &expiry.rows;
         let paired = Observation::has_spread;
         let two_sided = quotes.iter().any(paired);
@@ -108,7 +132,11 @@ impl DeliveryGrid {
                 "unresolved spline intervals at expiry {index}"
             )));
         }
-        Ok(knots)
+        Ok(Grid {
+            knots,
+            power: self.power,
+            rate: self.rate,
+        })
     }
 }
 

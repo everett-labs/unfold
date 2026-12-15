@@ -676,15 +676,18 @@ fn check_spot_refit(chain: &OptionChain, surface: crate::Surface) -> crate::Resu
     // Rebuild the stripped book through the public prices, independently
     // of the probe, damping and the cache used to certify the result.
     let prepared = chain.prepare()?;
+    let mut books: Vec<_> = chain.expiries.iter().collect();
+    books.sort_by(|a, b| a.maturity.total_cmp(&b.maturity));
+    assert_eq!(surface.expiries().len(), books.len());
     let mut premiums = Vec::new();
-    for (expiry, range) in surface.expiries().zip(prepared.expiry_rows()) {
-        for i in range {
-            let row = &prepared.rows[i];
-            let price = expiry.price(row.kind, row.strike)?;
-            let european = expiry.pricer().european_price(row.kind, row.strike)?;
+    for (expiry, book) in surface.expiries().zip(&books) {
+        for q in &book.quotes {
+            let price = expiry.price(q.kind, q.strike)?;
+            let european = expiry.european_price(q.kind, q.strike)?;
             premiums.push(crate::prices::ExercisePremium::new(price - european));
         }
     }
+    assert_eq!(premiums.len(), prepared.rows.len());
     let carry = surface.carry();
     let config = FitConfig::default();
     let trial = crate::carry::estimate_carry(
@@ -696,7 +699,7 @@ fn check_spot_refit(chain: &OptionChain, surface: crate::Surface) -> crate::Resu
         &config.carry,
     )?;
     let spot = trial.spot().unwrap() - carry.spot().unwrap();
-    for (j, book) in prepared.expiries.iter().enumerate() {
+    for (j, book) in books.iter().enumerate() {
         let discount = trial.discount_factors().unwrap()[j] - carry.discount_factors().unwrap()[j];
         let prepaid = trial.prepaid_forwards().unwrap()[j] - carry.prepaid_forwards().unwrap()[j];
         let pv = trial.cumulative_pv(j) - carry.cumulative_pv(j);
@@ -711,8 +714,8 @@ fn check_spot_refit(chain: &OptionChain, surface: crate::Surface) -> crate::Resu
                 .sum::<f64>()
         };
         let published = payments(&trial) - payments(carry);
-        for q in &prepared.rows[book.rows.clone()] {
-            let tolerance = q.tick * config.american.tolerance_ticks;
+        for q in &book.quotes {
+            let tolerance = q.tick.unwrap_or(chain.tick) * config.american.tolerance_ticks;
             let parity = discount * q.strike - prepaid;
             assert!(
                 [spot, pv, published, parity]
@@ -722,17 +725,17 @@ fn check_spot_refit(chain: &OptionChain, surface: crate::Surface) -> crate::Resu
         }
     }
     let refit = surface.with_carry(trial);
-    for (j, range) in prepared.expiry_rows().enumerate() {
+    let mut premiums = premiums.into_iter();
+    for (j, book) in books.iter().enumerate() {
         let expiry = refit.expiry(j).unwrap();
-        for i in range {
-            let row = &prepared.rows[i];
-            let premium = expiry.price(row.kind, row.strike)?
-                - expiry.european_price(row.kind, row.strike)?;
-            let diff = (premium - premiums[i].value()).abs();
+        for q in &book.quotes {
+            let premium =
+                expiry.price(q.kind, q.strike)? - expiry.european_price(q.kind, q.strike)?;
+            let diff = (premium - premiums.next().unwrap().value()).abs();
             assert!(
-                diff < row.tick * config.american.tolerance_ticks,
+                diff < q.tick.unwrap_or(chain.tick) * config.american.tolerance_ticks,
                 "{} {diff}",
-                row.strike
+                q.strike
             );
         }
     }

@@ -159,28 +159,21 @@ impl<'a> Probe<'a> {
         let obs = quotes::observations(chain, carry, premiums, selection, cfg)?;
         // Validate every grid before probing, so a solver failure cannot
         // mask invalid intervals in a later delivery.
-        let mut knots = vec![Vec::new(); obs.len()];
-        let mut grids = Vec::with_capacity(chain.calendar.groups().len());
+        let ticks = obs
+            .iter()
+            .map(|expiry| expiry.rows.iter().fold(f64::INFINITY, |t, q| t.min(q.tick)))
+            .collect::<Vec<_>>();
+        let mut grids = vec![None; obs.len()];
         for delivery in chain.calendar.groups() {
-            let group = delivery.slice(&obs);
-            let grid = DeliveryGrid::new(&group, cfg)?;
-            for (j, expiry) in group.iter() {
-                knots[j] = grid.knots(j, expiry, cfg.max_intervals)?;
+            for member in DeliveryGrid::build(delivery.slice(&obs), delivery.slice(&ticks), cfg)? {
+                let (index, grid, tick) = member?;
+                grids[index] = Some((grid, tick));
             }
-            grids.push(grid);
         }
         let fitted = chain.map_expiries(|j| {
-            let grid = &grids[chain.calendar.group_of(j).id().index()];
-            // Width estimation guarantees a usable midpoint in every delivery.
-            // Empty maturities borrow only their own delivery's finest tick.
-            let tick = obs[j]
-                .rows
-                .iter()
-                .map(|q| q.tick)
-                .reduce(f64::min)
-                .unwrap_or(grid.finest_tick);
+            let (grid, tick) = grids[j].as_ref().expect("every expiry has a delivery");
             let mut qp = Qp::default();
-            let basis = Basis::new(&mut qp, knots[j].clone(), grid.power, grid.rate);
+            let basis = Basis::new(&mut qp, grid.knots.clone(), grid.power, grid.rate);
             basis.regularize(&mut qp, obs[j].width, 1., LOGNORMAL);
             let mut loss = vec![];
             for o in &obs[j].rows {
@@ -201,7 +194,7 @@ impl<'a> Probe<'a> {
             let x = qp
                 .probe(loss)
                 .with_context(|| format!("distribution probe failed at expiry {j}"))?;
-            Ok((basis.solve(&x), tick))
+            Ok((basis.solve(&x), *tick))
         })?;
         let (curves, ticks) = fitted.into_iter().unzip();
         Ok(Self {

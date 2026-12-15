@@ -391,8 +391,12 @@ fn terminal_prices_match_standalone_audit_and_scoring() -> crate::Result<()> {
                         pricer.price(kind, 77.2)?.to_bits()
                     );
                 }
-                // A fresh strike exercises both cache misses before audit stores it.
                 let expected = scoring.price(kind, 95.)?;
+                let uncached_score = scoring.log_moneyness().scoring_price(kind, 95., None)?;
+                let uncached_audit = scoring.normalized().audit_price(kind, 95., None)?;
+                assert_eq!(uncached_score.value(), expected);
+                assert_eq!(uncached_audit.value(), expected);
+                // A fresh strike exercises both cache misses before audit stores it.
                 let scored = scoring
                     .log_moneyness()
                     .scoring_price(kind, 95., Some(&cache))?;

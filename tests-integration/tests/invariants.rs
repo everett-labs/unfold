@@ -526,7 +526,10 @@ fn interleaved_deliveries_match_separate_fits() -> TestResult {
         assert_eq!((calendar.checked_pairs, calendar.skipped_pairs), (2, 3));
         assert_eq!(calendar.passed, Some(true));
         assert_eq!(joint.surface.expiries().len(), 4);
-        let mut premiums = Vec::new();
+        let mut premiums = [
+            (Call, 1. / PAIRED_RATIO, Vec::new()),
+            (Put, PAIRED_RATIO, Vec::new()),
+        ];
         for id in ["A", "B"] {
             let mut single = input.clone();
             single
@@ -549,25 +552,33 @@ fn interleaved_deliveries_match_separate_fits() -> TestResult {
                     .ok_or("missing joint expiry")?;
                 compare_curve(e, combined, spec, Comparison::Regroup)?;
                 if exercise == American && rate > 0. {
-                    let strike = PAIRED_RATIO * book.public_forward.ok_or("missing forward")?;
-                    let premium = e.early_exercise_premium(Put, strike)?;
-                    let joint_premium = combined.early_exercise_premium(Put, strike)?;
-                    Comparison::Regroup.close(premium, joint_premium);
-                    premiums.push(premium);
+                    let forward = book.public_forward.ok_or("missing forward")?;
+                    for &mut (kind, ratio, ref mut values) in &mut premiums {
+                        let strike = ratio * forward;
+                        let premium = e.early_exercise_premium(kind, strike)?;
+                        let joint_premium = combined.early_exercise_premium(kind, strike)?;
+                        Comparison::Regroup.close(premium, joint_premium);
+                        for (expiry, value) in [(e, premium), (combined, joint_premium)] {
+                            let price = expiry.price(kind, strike)?;
+                            assert_eq!(price - expiry.european_price(kind, strike)?, value);
+                        }
+                        values.push(premium);
+                    }
                 }
             }
         }
         if exercise == American && rate > 0. {
-            // The independent tree orders the listed put premiums by maturity.
             // Leave enough separation to expose a swapped or reused expiry tree.
-            let [a1, a2, b1, b2] = premiums[..] else {
-                panic!("missing exercise premiums: {premiums:?}");
-            };
-            let gap = 1e-3;
-            assert!(
-                a1 > gap && b1 > a1 + gap && a2 > b1 + gap && b2 > a2 + gap,
-                "{premiums:?}"
-            );
+            for (kind, _, values) in premiums {
+                let [a1, a2, b1, b2] = values[..] else {
+                    panic!("missing {kind:?} exercise premiums: {values:?}");
+                };
+                let gap = 1e-3;
+                assert!(
+                    a1 > gap && b1 > a1 + gap && a2 > b1 + gap && b2 > a2 + gap,
+                    "{kind:?} premiums: {values:?}"
+                );
+            }
         }
     }
     Ok(())
