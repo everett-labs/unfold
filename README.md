@@ -4,7 +4,8 @@
     <source media="(prefers-color-scheme: light)" srcset="docs/images/logo.svg">
     <img alt="" width="60" height="50" src="docs/images/logo.svg">
   </picture>
-  <h1>Unfold</h1>
+
+# Unfold
 
 Unfold turns raw option bids and asks into an arbitrage-free price surface and a risk-neutral price distribution for each expiry. With paired calls and puts, it needs no external forward curve or quoted volatilities.
 
