@@ -58,22 +58,24 @@ impl ExerciseTree {
             sigma,
             self.discount,
         );
-        let intrinsic = kind.intrinsic(self.underlying, strike);
+        let intrinsic = kind.intrinsic(self.floor.underlying, strike);
         let american = match &self.lattice {
             Some(lattice) => lattice
                 .rollback(kind, strike, sigma.clamp(1e-3, 5.0))
                 .corrected(european, intrinsic),
             None => european.max(intrinsic),
         };
-        let american = american.max(self.exercise_floor(kind, strike));
+        let american = american.max(self.floor.value(kind, strike));
         TreePrices { american, european }
     }
+}
 
+impl super::ExerciseFloor {
     // A variance-spaced tree can skip an earlier maturity where carry
     // changes direction. Exercising only on that date is admissible.
     // Convexity bounds its discounted payoff from below even without
     // knowing the distribution at that date.
-    pub(crate) fn exercise_floor(&self, kind: OptionKind, strike: f64) -> f64 {
+    pub(crate) fn value(&self, kind: OptionKind, strike: f64) -> f64 {
         self.earlier
             .iter()
             .map(|&(forward, discount)| discount * kind.intrinsic(forward, strike))
@@ -121,29 +123,28 @@ impl Lattice {
             let discounted_up = step.discount * p;
             let discounted_down = step.discount * (1.0 - p);
             let cash = step.exercise_cash(kind);
+            // Split the regular rollback from the sparse ex-date sweep.
+            // With no inner event iterator the sibling updates vectorize.
             for j in 0..=i {
                 let spot = spots[j + 1] * down;
                 spots[j] = spot;
                 european[j] = discounted_up * european[j + 1] + discounted_down * european[j];
-                let mut value = discounted_up * american[j + 1] + discounted_down * american[j];
+                let value = discounted_up * american[j + 1] + discounted_down * american[j];
                 let exercise = kind.intrinsic(spot + cash, strike);
-                if exercise > value {
-                    value = exercise;
-                }
-                for event in &step.events {
-                    // Calls can capture the payment just before the drop.
-                    // Puts can exercise just after it.
-                    let cash = match kind {
-                        OptionKind::Call => event.pv_before,
-                        OptionKind::Put => event.pv_after,
-                    };
-                    let at_event = spot * event.growth + cash;
+                american[j] = if exercise > value { exercise } else { value };
+            }
+            for event in &step.events {
+                let cash = match kind {
+                    OptionKind::Call => event.pv_before,
+                    OptionKind::Put => event.pv_after,
+                };
+                for j in 0..=i {
+                    let at_event = spots[j] * event.growth + cash;
                     let exercise = event.discount * kind.intrinsic(at_event, strike);
-                    if exercise > value {
-                        value = exercise;
+                    if exercise > american[j] {
+                        american[j] = exercise;
                     }
                 }
-                american[j] = value;
             }
         }
         TreePrices {

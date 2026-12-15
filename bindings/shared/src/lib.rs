@@ -26,3 +26,13 @@ pub use sample::DEFAULT_FIELDS;
 pub use sample::SAMPLE_FIELDS;
 pub use sample::sample;
 pub use sample::validate_fields;
+
+/// A mixed surface preserves the per-delivery contract default.
+pub fn quote_selection(surface: &unfold_core::Surface) -> &'static str {
+    use unfold_core::QuoteSelection;
+    match surface.quote_selection() {
+        QuoteSelection::All => "all",
+        QuoteSelection::OtmOnly => "otm_only",
+        QuoteSelection::ContractDefault => "contract_default",
+    }
+}

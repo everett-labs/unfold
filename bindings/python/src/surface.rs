@@ -24,7 +24,6 @@ use pyo3::types::PyDict;
 use pythonize::pythonize;
 use unfold_bindings::CarryCurve;
 use unfold_bindings::CarrySource;
-use unfold_core::QuoteSelection;
 
 use crate::distribution::Distribution;
 use crate::error::python_error;
@@ -103,11 +102,7 @@ impl Surface {
     /// Applied selection rule for repricing quotes on this surface.
     #[getter]
     fn quote_selection(&self) -> &'static str {
-        match self.0.quote_selection() {
-            QuoteSelection::All => "all",
-            QuoteSelection::OtmOnly => "otm_only",
-            QuoteSelection::ContractDefault => unreachable!("selection resolved when fitting"),
-        }
+        unfold_bindings::quote_selection(&self.0)
     }
 }
 

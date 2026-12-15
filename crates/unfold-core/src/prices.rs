@@ -15,7 +15,10 @@
 //! Calibration prices in order of conversion. Raw and European prices are in
 //! contract units. Only European prices can enter normalized call coordinates.
 
+use crate::american::ExerciseFloor;
+use crate::carry::CarryCurve;
 use crate::chain::OptionKind;
+use crate::chain::Row;
 
 #[derive(Clone, Copy)]
 pub(crate) struct ExercisePremium(f64);
@@ -37,18 +40,60 @@ impl ExercisePremium {
 #[derive(Clone, Copy)]
 pub(crate) enum ExercisePremiums<'a> {
     Unstripped,
-    Stripped(&'a [ExercisePremium]),
+    Adjusted {
+        premiums: &'a [ExercisePremium],
+        carry: &'a CarryCurve,
+    },
 }
 
 impl ExercisePremiums<'_> {
-    pub fn is_stripped(self) -> bool {
-        matches!(self, Self::Stripped(_))
+    pub fn floor(self, j: usize) -> Option<ExerciseFloor> {
+        match self {
+            Self::Unstripped => None,
+            Self::Adjusted { carry, .. } => Some(ExerciseFloor::new(carry, j)),
+        }
     }
-
     pub fn at(self, row: usize) -> ExercisePremium {
         match self {
             Self::Unstripped => ExercisePremium::ZERO,
-            Self::Stripped(values) => values[row],
+            Self::Adjusted { premiums, .. } => premiums[row],
+        }
+    }
+}
+
+/// A covered bid gives no lower bound on continuation. Keep the original
+/// spread for precision and let its midpoint fade independently of the bid.
+pub(crate) struct ContinuationEvidence {
+    pub raw_bid: bool,
+    pub bid: Option<RawPrice>,
+    pub ask: Option<RawPrice>,
+    pub spread: Option<RawSpread>,
+    pub midpoint: Option<(RawPrice, f64)>,
+    pub noise: f64,
+}
+
+impl ContinuationEvidence {
+    pub fn new(row: &Row, floor: Option<&ExerciseFloor>) -> Self {
+        let floor = floor.map(|f| f.value(row.kind, row.strike));
+        let spread = row.raw_spread();
+        let half = spread.map_or(0., |s| s.width() / 2.);
+        let midpoint = spread.and_then(|s| {
+            let mid = s.midpoint();
+            let confidence = floor.map_or(1., |f| {
+                let signal = (mid.value() - f).max(0.);
+                (signal / signal.hypot(row.tick.max(half))).powi(2)
+            });
+            (confidence.is_finite() && confidence > 0.).then_some((mid, confidence))
+        });
+        Self {
+            raw_bid: row.bid.is_some(),
+            bid: row.bid.filter(|b| floor.is_none_or(|f| b.value() > f)),
+            ask: row
+                .ask
+                .map(|a| floor.map_or(a, |f| RawPrice::new(a.value().max(f)))),
+            spread,
+            midpoint,
+            noise: row.tick.hypot(half),
         }
     }
 }
@@ -77,12 +122,6 @@ pub(crate) struct RawSpread {
 }
 
 impl RawSpread {
-    pub fn strip_exercise(self, premium: ExercisePremium) -> EuropeanSpread {
-        let bid = self.bid.strip_exercise(premium);
-        let ask = EuropeanPrice((self.ask.value() - premium.value()).max(bid.value()));
-        EuropeanSpread { bid, ask }
-    }
-
     pub fn width(self) -> f64 {
         self.ask.value() - self.bid.value()
     }
@@ -113,25 +152,6 @@ impl EuropeanPrice {
             OptionKind::Call => self.0 / scale,
             OptionKind::Put => self.0 / scale + (1.0 - x),
         })
-    }
-}
-
-#[derive(Clone, Copy)]
-pub(crate) struct EuropeanSpread {
-    pub bid: EuropeanPrice,
-    pub ask: EuropeanPrice,
-}
-
-impl EuropeanSpread {
-    pub fn midpoint(self) -> EuropeanPrice {
-        EuropeanPrice(0.5 * (self.bid.value() + self.ask.value()))
-    }
-
-    pub fn minus(self, other: Self) -> PriceDifference {
-        PriceDifference {
-            bid: self.bid.value() - other.ask.value(),
-            ask: self.ask.value() - other.bid.value(),
-        }
     }
 }
 

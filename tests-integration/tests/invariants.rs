@@ -26,7 +26,6 @@ use unfold_core::ExerciseStyle::European;
 use unfold_core::Expiry;
 use unfold_core::ExpiryQuotes;
 use unfold_core::Fit;
-use unfold_core::FitConfig;
 use unfold_core::OptionChain;
 use unfold_core::OptionKind::Call;
 use unfold_core::OptionKind::Put;
@@ -35,7 +34,6 @@ use unfold_core::PremiumStyle::FuturesStyle;
 use unfold_core::PremiumStyle::Upfront;
 use unfold_core::Quote;
 use unfold_core::unfold;
-use unfold_core::unfold_with;
 
 type TestResult<T = ()> = Result<T, Box<dyn std::error::Error>>;
 
@@ -118,10 +116,7 @@ fn changing_price_units_preserves_the_fit() -> TestResult {
         let chain = fixture(name, american_futures)?;
         let base = unfold(&chain)?;
         for factor in [10.0, 0.01] {
-            // The American early stopping threshold is also in price units.
-            let mut config = FitConfig::default();
-            config.american.premium_tolerance *= factor;
-            let changed = unfold_with(&scaled(chain.clone(), factor), &config)?;
+            let changed = unfold(&scaled(chain.clone(), factor))?;
             compare_fit(
                 &base,
                 &changed,

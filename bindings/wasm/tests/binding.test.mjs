@@ -52,6 +52,22 @@ test("borrowed views share a lifetime, copied results survive free and memory gr
   assert.ok(Math.abs(sample.call[2] - native.values.call) < 1e-7);
 });
 
+test("mixed American deliveries preserve the contract default", async () => {
+  await init();
+  const spec = { ...input.spec, exercise: "american", underlying: "futures", premium_style: "upfront" };
+  for (const [ids, expected] of [["ABAC", 3], ["ABDC", 4]]) {
+    const expiries = [99, 99, 101, 99].map((k, i) => ({
+      maturity: (i + 1) / 4, delivery: ids[i], public_forward: 100, quotes: [call(k, 4, 4.1)],
+    }));
+    for (const books of [expiries, [...expiries].reverse()]) {
+      const fit = unfold({ spec, tick: 0.01, expiries: books });
+      assert.equal(fit.surface.quoteSelection(), "contract_default");
+      assert.equal(fit.diagnostics.quote_fit.n_evaluated_quotes, expected);
+      fit.free();
+    }
+  }
+});
+
 test("futures calendars compare only expiries on the same delivery", async () => {
   await init();
   const spec = { ...input.spec, underlying: "futures", premium_style: "futures_style" };

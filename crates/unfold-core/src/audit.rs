@@ -203,7 +203,7 @@ pub(crate) fn audit_validated(
     chain: Option<&OptionChain>,
     tol: f64,
     american_tol: f64,
-    cache: Option<&mut TerminalPrices<'_>>,
+    cache: Option<&mut TerminalPrices>,
 ) -> Result<AuditReport> {
     let (shape, distribution) = audit_curves(surface, tol);
     let multiple = surface.n_expiries() > 1;
@@ -376,7 +376,7 @@ fn audit_american_calendar(
     surface: &Surface,
     chain: Option<&OptionChain>,
     american_tol: f64,
-    mut cache: Option<&mut TerminalPrices<'_>>,
+    mut cache: Option<&mut TerminalPrices>,
 ) -> Result<AmericanCalendarAudit> {
     let spot = surface.carry().s0;
     let tick = chain.map_or(0.0, |input| {
@@ -436,7 +436,7 @@ impl AmericanCalendarAudit {
         earlier: Expiry<'_>,
         later: Expiry<'_>,
         strikes: &[f64],
-        mut cache: Option<&mut TerminalPrices<'_>>,
+        mut cache: Option<&mut TerminalPrices>,
     ) -> Result<()> {
         let near = CalendarPricers::new(earlier)?;
         let far = CalendarPricers::new(later)?;

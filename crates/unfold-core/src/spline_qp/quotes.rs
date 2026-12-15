@@ -29,6 +29,7 @@ use crate::chain::PreparedChain;
 use crate::engine::ResolvedQuoteSelection;
 use crate::error::Result;
 use crate::error::UnfoldError;
+use crate::prices::ContinuationEvidence;
 use crate::prices::ExercisePremiums;
 use crate::prices::RawPrice;
 
@@ -36,6 +37,7 @@ pub(super) struct Observation {
     pub x: f64,
     pub tick: f64,
     pub otm_put: Option<f64>,
+    raw_bid: bool,
     pub bid: Option<f64>,
     pub ask: Option<f64>,
     pub noise: f64,
@@ -54,26 +56,22 @@ pub(super) fn observations(
     chain: &PreparedChain<'_>,
     carry: &CarryCurve,
     premiums: ExercisePremiums<'_>,
-    selection: ResolvedQuoteSelection,
+    selection: &[ResolvedQuoteSelection],
     cfg: &SplineConfig,
 ) -> Result<(Vec<Vec<Observation>>, Vec<f64>)> {
     let upfront_american = chain.spec.is_american() && !chain.spec.is_futures_style_margin();
-    let stripped = chain.spec.is_american() && premiums.is_stripped();
+    let stripped = matches!(premiums, ExercisePremiums::Adjusted { .. });
     let samples = chain
         .expiry_rows()
         .enumerate()
         .map(|(j, range)| {
             let scale = carry.premium_scale(j);
-            let spot = if chain.spec.is_futures() {
-                carry.f[j]
-            } else {
-                carry.s0
-            };
+            let floor = premiums.floor(j);
             let mut samples = range
                 .filter_map(|i| {
                     let row = &chain.rows[i];
                     let x = row.strike / carry.f[j];
-                    if !selection.includes(row.kind, x) {
+                    if !selection[j].includes(row.kind, x) {
                         return None;
                     }
                     // Stripping a premium cannot recover continuation from
@@ -81,9 +79,7 @@ pub(super) fn observations(
                     if upfront_american && row.kind.is_itm_beyond(x, 0.03) {
                         return None;
                     }
-                    let floor = stripped.then(|| row.kind.intrinsic(spot, row.strike));
-                    let spread = row.raw_spread();
-                    let half = spread.map_or(0., |s| s.width() / 2.);
+                    let evidence = ContinuationEvidence::new(row, floor.as_ref());
                     let premium = premiums.at(i);
                     let target = |price: RawPrice| {
                         price
@@ -92,24 +88,13 @@ pub(super) fn observations(
                             .value()
                             * scale
                     };
-                    let bid = row
-                        .bid
-                        .filter(|b| floor.is_none_or(|f| b.value() > f))
-                        .map(target);
-                    let ask = row
-                        .ask
-                        .map(|a| target(floor.map_or(a, |f| RawPrice::new(a.value().max(f)))));
+                    let bid = evidence.bid.map(target);
+                    let ask = evidence.ask.map(target);
                     if bid.is_none() && ask.is_none() {
                         return None;
                     }
-                    let mid = spread.map(|s| s.midpoint());
-                    let midpoint = mid.and_then(|m| {
-                        let confidence = floor.map_or(1., |f| {
-                            let signal = (m.value() - f).max(0.);
-                            (signal / signal.hypot(row.tick.max(half))).powi(2)
-                        });
-                        (confidence > 0.).then_some((target(m), confidence))
-                    });
+                    let mid = evidence.spread.map(|s| s.midpoint());
+                    let midpoint = evidence.midpoint.map(|(m, w)| (target(m), w));
                     let time_value = mid.map(|m| {
                         m.strip_exercise(premium).value() / scale - row.kind.intrinsic(1., x)
                     });
@@ -121,11 +106,12 @@ pub(super) fn observations(
                             // normalized call can erase its entire premium.
                             otm_put: mid
                                 .filter(|_| row.kind == OptionKind::Put && x < 1. && bid.is_some())
-                                .map(|m| m.value()),
+                                .map(|m| m.strip_exercise(premium).value()),
+                            raw_bid: evidence.raw_bid,
                             bid,
                             ask,
                             midpoint,
-                            noise: row.tick.hypot(half),
+                            noise: evidence.noise,
                             conflict: 0.,
                         },
                         time_value,
@@ -234,22 +220,7 @@ fn atm_width(samples: &[Sample]) -> Option<(f64, f64)> {
     }
     // A single median order statistic can jump when the closest strikes
     // change. Average the central half for both unit and fractional weights.
-    points.sort_unstable_by(|a, b| a.0.total_cmp(&b.0));
-    let total = points.iter().map(|p| p.1).sum::<f64>();
-    if total <= 0. {
-        return None;
-    }
-    let mut sum = 0.;
-    let mut value = 0.;
-    for (w, weight) in points {
-        let next = sum + weight;
-        let overlap = next.min(0.75 * total) - sum.max(0.25 * total);
-        if overlap > 0. {
-            value += w * overlap;
-        }
-        sum = next;
-    }
-    Some((value / (0.5 * total), total))
+    crate::statistics::central_half(points)
 }
 
 // Pool decreasing total variances independently for each delivery.
@@ -318,6 +289,11 @@ fn widths(
 }
 
 impl Observation {
+    // Exercise changes executable bounds, not the listed strike grid.
+    pub fn has_spread(&self) -> bool {
+        self.raw_bid && self.ask.is_some()
+    }
+
     pub fn probe_noise(&self) -> f64 {
         self.noise.hypot(self.conflict)
     }
@@ -489,7 +465,7 @@ pub(super) fn weights(
         let mut quality = 0_f64;
         for i in range.clone() {
             let o = &rows[i];
-            if o.bid.is_some() && o.ask.is_some() {
+            if o.has_spread() {
                 trust = trust.max(result[i]);
                 quality = quality.max(result[i] / (1. + (o.noise / signal).powi(2)));
             }

@@ -23,12 +23,14 @@ use super::Coordinate;
 use super::Expiry;
 use crate::american::ExerciseTree;
 use crate::american::TerminalPrices;
+use crate::american::TerminalTree;
 use crate::american::TreeMarket;
 use crate::american::validate_tree_steps;
 use crate::chain::OptionKind;
 use crate::error::Result;
 use crate::error::ResultContextExt;
 use crate::error::UnfoldError;
+use crate::prices::ExercisePremium;
 use crate::spline_qp::Surface;
 use crate::validation::non_negative;
 use crate::validation::positive;
@@ -137,16 +139,29 @@ impl<'a> Pricer<'a> {
         self.price_with_tree(kind, strike, None)
     }
 
+    pub(crate) fn effective_premium(
+        &self,
+        kind: OptionKind,
+        strike: f64,
+        entry: &mut TerminalTree,
+    ) -> Result<ExercisePremium> {
+        let x = self.strike_ratio(strike)?;
+        let european = self.european_at_ratio(kind, x)?;
+        let american = self.american_price(kind, strike, x, european, Some(&entry.tree))?;
+        entry.insert(kind, strike, american);
+        Ok(ExercisePremium::new(american - european))
+    }
+
     pub(crate) fn audit_price(
         &self,
         kind: OptionKind,
         strike: f64,
-        cache: Option<&mut TerminalPrices<'_>>,
+        cache: Option<&mut TerminalPrices>,
     ) -> Result<f64> {
         let Some(cache) = cache else {
             return self.price(kind, strike);
         };
-        let entry = cache.for_audit(self.expiry.index, self.min_tree_steps);
+        let entry = cache.for_audit(self.expiry.surface, self.expiry.index, self.min_tree_steps);
         if let Some(price) = entry.get(kind, strike) {
             return Ok(price);
         }
@@ -159,7 +174,7 @@ impl<'a> Pricer<'a> {
         &self,
         kind: OptionKind,
         strike: f64,
-        cache: Option<&TerminalPrices<'_>>,
+        cache: Option<&TerminalPrices>,
     ) -> Result<f64> {
         let Some(entry) = cache.and_then(|c| c.for_scoring(self.expiry.index, self.min_tree_steps))
         else {
@@ -300,7 +315,7 @@ impl<'a> Pricer<'a> {
         non_negative("American price", price)?;
         // In the tails the tree can use a reference volatility, so replacing
         // its European leg with the fitted price must preserve exercise rights.
-        let floor = tree.exercise_floor(kind, strike) / scale;
+        let floor = tree.floor.value(kind, strike) / scale;
         non_negative("exercise value", floor)?;
         Ok(price.max(floor))
     }
@@ -337,7 +352,7 @@ impl<'a> CalendarPricers<'a> {
         &self,
         kind: OptionKind,
         strike: f64,
-        mut cache: Option<&mut TerminalPrices<'_>>,
+        mut cache: Option<&mut TerminalPrices>,
     ) -> Result<f64> {
         let even = self.even.audit_price(kind, strike, cache.as_deref_mut())?;
         let odd = self.odd.audit_price(kind, strike, cache)?;
@@ -357,7 +372,7 @@ impl<'a> CalendarPricers<'a> {
         strike: f64,
         tolerance: f64,
         maximum: f64,
-        mut cache: Option<&mut TerminalPrices<'_>>,
+        mut cache: Option<&mut TerminalPrices>,
     ) -> Result<(f64, f64)> {
         let near = self
             .coarse

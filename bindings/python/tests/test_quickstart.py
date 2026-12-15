@@ -328,6 +328,18 @@ class QuickstartTests(unittest.TestCase):
         with self.assertRaisesRegex(TypeError, "tick"):
             uf.unfold({"spec": chain["spec"], "expiries": []})
 
+    def test_mixed_delivery_quote_selection(self):
+        spec = dict(chain["spec"], exercise="american", underlying="futures", premium_style="upfront")
+        for deliveries, expected in [("ABAC", 3), ("ABDC", 4)]:
+            expiries = [
+                dict(maturity=i / 4, delivery=d, public_forward=100, quotes=[uf.call(k, 4, 4.1)])
+                for i, (d, k) in enumerate(zip(deliveries, (99, 99, 101, 99)), 1)
+            ]
+            for books in (expiries, expiries[::-1]):
+                fit = uf.unfold(dict(spec=spec, tick=0.01, expiries=books))
+                self.assertEqual(fit.surface.quote_selection, "contract_default")
+                self.assertEqual(fit.diagnostics.quote_fit.n_evaluated_quotes, expected)
+
     def test_contract_spec_matrix(self):
         for style, underlying, settlement, premium in product(
             ("european", "american"),

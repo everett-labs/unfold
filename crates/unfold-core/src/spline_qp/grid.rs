@@ -72,7 +72,7 @@ pub(super) fn grids(
         }
         for &j in group {
             let quotes = &observations[j];
-            let paired = |q: &Observation| q.bid.is_some() && q.ask.is_some();
+            let paired = Observation::has_spread;
             let two_sided = quotes.iter().any(paired);
             let mut active: Vec<_> = quotes
                 .iter()
