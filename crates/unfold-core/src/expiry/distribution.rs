@@ -73,11 +73,6 @@ impl<'a> Distribution<'a> {
         }
     }
 
-    /// Alias for [`normalized()`](Self::normalized). Moneyness here means `K / F`.
-    pub fn moneyness(&self) -> Self {
-        self.normalized()
-    }
-
     /// Use `ln(K / F)` relative to the forward at this expiry, even from a normalized view.
     pub fn log_returns(&self) -> Self {
         Self {

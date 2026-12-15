@@ -574,7 +574,7 @@ fn low_volatility_dividend_wings_survive_wide_spreads() -> crate::Result<()> {
     chain.spot_ref = Some(100.);
     let fit = unfold(&chain)?;
     assert!(fit.audit.unwrap().passed);
-    let [event] = fit.surface.carry().dividends().unwrap().events() else {
+    let [event] = fit.surface.carry().dividends().unwrap() else {
         panic!("expected one dividend")
     };
     assert_eq!(event.estimated_time, ex_date);
@@ -587,7 +587,7 @@ fn low_volatility_dividend_wings_survive_wide_spreads() -> crate::Result<()> {
         Quote::ask_only(OptionKind::Put, 80., 0.1),
     ]);
     let extended = unfold(&extended)?;
-    let [same] = extended.surface.carry().dividends().unwrap().events() else {
+    let [same] = extended.surface.carry().dividends().unwrap() else {
         panic!("lost the payment window")
     };
     assert_eq!(same.estimated_time, ex_date);
@@ -707,7 +707,6 @@ fn check_spot_refit(chain: &OptionChain, surface: crate::Surface) -> crate::Resu
             curve
                 .dividends()
                 .unwrap()
-                .events()
                 .iter()
                 .filter(|e| e.latest <= book.maturity)
                 .map(|e| e.present_value)

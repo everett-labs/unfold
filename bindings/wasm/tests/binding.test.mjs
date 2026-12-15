@@ -20,21 +20,21 @@ test("borrowed views share a lifetime, copied results survive free and memory gr
   const e = f.surface.expiry(0);
   const d = e.distribution();
   const strikes = Float64Array.of(1, 100, 102.5, 100);
-  const sample = e.sample(strikes);
-  assert.deepEqual(Object.keys(sample), ["strike", "call", "put", "iv", "density"]);
-  assert.deepEqual(sample.strike, strikes);
-  assert.notEqual(sample.strike.buffer, strikes.buffer);
-  assert.ok(sample.call instanceof Float64Array);
-  assert.ok(sample.put instanceof Float64Array);
-  assert.ok(sample.density instanceof Float64Array);
-  assert.equal(sample.iv[0], null);
+  const grid = e.evaluate(strikes);
+  assert.deepEqual(Object.keys(grid), ["strike", "call", "put", "iv", "density"]);
+  assert.deepEqual(grid.strike, strikes);
+  assert.notEqual(grid.strike.buffer, strikes.buffer);
+  assert.ok(grid.call instanceof Float64Array);
+  assert.ok(grid.put instanceof Float64Array);
+  assert.ok(grid.density instanceof Float64Array);
+  assert.equal(grid.iv[0], null);
   for (const [i, k] of strikes.entries()) {
-    assert.equal(sample.call[i], e.price("call", k));
-    assert.equal(sample.put[i], e.price("put", k));
-    assert.equal(sample.iv[i], e.iv(k));
-    assert.equal(sample.density[i], d.density(k));
+    assert.equal(grid.call[i], e.price("call", k));
+    assert.equal(grid.put[i], e.price("put", k));
+    assert.equal(grid.iv[i], e.iv(k));
+    assert.equal(grid.density[i], d.density(k));
   }
-  assert.equal(e.sample(new Float64Array(32_768).fill(100)).iv.at(-1), sample.iv[1]);
+  assert.equal(e.evaluate(new Float64Array(32_768).fill(100)).iv.at(-1), grid.iv[1]);
   assert.deepEqual(e.prices([]), []);
   assert.equal(f.surface.expiryByLabel("missing"), null);
   for (const i of [-1, 0.5, NaN, 1, 2**32]) assert.equal(f.surface.expiry(i), null);
@@ -48,8 +48,8 @@ test("borrowed views share a lifetime, copied results survive free and memory gr
   assert.throws(() => f.surface.expiry(0), ReferenceError);
   assert.throws(() => e.forward(), ReferenceError);
   assert.throws(() => d.cdf(90), ReferenceError);
-  assert.throws(() => e.sample([]), ReferenceError);
-  assert.ok(Math.abs(sample.call[2] - native.values.call) < 1e-7);
+  assert.throws(() => e.evaluate([]), ReferenceError);
+  assert.ok(Math.abs(grid.call[2] - native.values.call) < 1e-7);
 });
 
 test("mixed American deliveries preserve the contract default", async () => {
@@ -117,7 +117,7 @@ test("typed helpers, one-sided quotes, labels, missing fields and unknown varian
   assert.throws(() => e.iv("100"), invalidInput);
   assert.throws(() => e.price(0, 100), invalidInput);
   assert.throws(() => e.price("CALL", 100), invalidInput);
-  assert.throws(() => e.sample([100, 0]), invalidInput);
+  assert.throws(() => e.evaluate([100, 0]), invalidInput);
   fit.free();
 });
 

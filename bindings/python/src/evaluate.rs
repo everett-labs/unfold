@@ -18,7 +18,7 @@ use pyo3::exceptions::PyTypeError;
 use pyo3::prelude::*;
 use pyo3::types::PyDict;
 use unfold_bindings::DEFAULT_FIELDS;
-use unfold_bindings::sample as columns;
+use unfold_bindings::evaluate as columns;
 use unfold_bindings::validate_fields;
 use unfold_core::Expiry;
 
@@ -41,7 +41,7 @@ fn select(fields: Option<&Bound<'_, PyAny>>) -> PyResult<Vec<String>> {
     Ok(selected)
 }
 
-pub(crate) fn sample<'py>(
+pub(crate) fn evaluate<'py>(
     e: Expiry<'_>,
     strikes: &Bound<'py, PyAny>,
     fields: Option<&Bound<'py, PyAny>>,

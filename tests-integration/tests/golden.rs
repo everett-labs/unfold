@@ -322,7 +322,6 @@ fn verify_fixture(fx: &FixtureFile) -> Check {
         let dividends = carry.dividends().ok_or("missing dividend schedule")?;
         ensure!(
             dividends
-                .events()
                 .iter()
                 .any(|event| event.present_value > 1e-3 * spot),
             "expected a discrete dividend above 0.1% of spot"

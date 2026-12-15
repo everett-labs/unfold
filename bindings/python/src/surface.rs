@@ -27,11 +27,11 @@ use unfold_bindings::CarrySource;
 
 use crate::distribution::Distribution;
 use crate::error::python_error;
+use crate::evaluate;
 use crate::input;
 use crate::input::Number;
 use crate::pricer;
 use crate::pricer::Pricer;
-use crate::sample;
 
 /// The fitted surface, with expiries in increasing maturity order.
 #[pyclass(frozen, module = "unfold_py")]
@@ -243,15 +243,15 @@ impl Expiry {
         self.view().total_variance(strike.0).map_err(python_error)
     }
 
-    /// Sample positive strikes in order. By default return strike, call, put,
+    /// Evaluate positive strikes in order. By default return strike, call, put,
     /// iv and density. Other selectable fields are cdf, prob_above and total_variance.
     #[pyo3(signature = (strikes, *, fields=None))]
-    fn sample<'py>(
+    fn evaluate<'py>(
         &self,
         strikes: &Bound<'py, PyAny>,
         fields: Option<&Bound<'py, PyAny>>,
     ) -> PyResult<Bound<'py, PyDict>> {
-        sample::sample(self.view(), strikes, fields)
+        evaluate::evaluate(self.view(), strikes, fields)
     }
 
     /// Risk-neutral distribution in terminal price units.

@@ -100,11 +100,6 @@ impl<'a> Pricer<'a> {
         self.with_coordinate(Coordinate::Normalized)
     }
 
-    /// Alias for [`normalized()`](Self::normalized), including its premium units.
-    pub fn moneyness(&self) -> Self {
-        self.normalized()
-    }
-
     /// Accept `ln(K / F)` and return the same normalized premiums as
     /// [`normalized()`](Self::normalized). The forward strike is at zero, as in
     /// [`Distribution::log_returns`](crate::Distribution::log_returns).

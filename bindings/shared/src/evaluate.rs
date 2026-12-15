@@ -18,7 +18,7 @@ use unfold_core::OptionKind;
 use unfold_core::UnfoldError;
 
 pub const DEFAULT_FIELDS: [&str; 4] = ["call", "put", "iv", "density"];
-pub const SAMPLE_FIELDS: [&str; 7] = [
+pub const EVALUATION_FIELDS: [&str; 7] = [
     "call",
     "put",
     "iv",
@@ -32,7 +32,7 @@ pub const SAMPLE_FIELDS: [&str; 7] = [
 pub fn validate_fields(fields: &[impl AsRef<str>]) -> unfold_core::Result<()> {
     for (i, field) in fields.iter().enumerate() {
         let name = field.as_ref();
-        let problem = if !SAMPLE_FIELDS.contains(&name) {
+        let problem = if !EVALUATION_FIELDS.contains(&name) {
             format!("fields[{i}] must name a selectable column")
         } else if fields[..i].iter().any(|f| f.as_ref() == name) {
             format!("fields[{i}] repeats '{name}'")
@@ -46,7 +46,7 @@ pub fn validate_fields(fields: &[impl AsRef<str>]) -> unfold_core::Result<()> {
 
 /// Return the selected columns in order. The caller owns the strike column.
 /// Visit rows first to preserve the index and cause of the earliest failure.
-pub fn sample(
+pub fn evaluate(
     e: Expiry<'_>,
     strikes: &[f64],
     fields: &[impl AsRef<str>],
@@ -78,7 +78,7 @@ pub fn sample(
                 "cdf" => Some(dist.cdf(k)),
                 "prob_above" => Some(dist.prob_above(k)),
                 "total_variance" => e.total_variance(k).map_err(at_strike)?,
-                _ => unreachable!("validated sample field"),
+                _ => unreachable!("validated evaluation field"),
             });
         }
     }
@@ -100,7 +100,7 @@ mod tests {
     #[test]
     fn field_errors_identify_the_first_invalid_selection() {
         validate_fields(&DEFAULT_FIELDS).unwrap();
-        validate_fields(&SAMPLE_FIELDS).unwrap();
+        validate_fields(&EVALUATION_FIELDS).unwrap();
         for (fields, reason) in [
             (["iv", "iv", "other"], "fields[1] repeats 'iv'"),
             (
@@ -127,7 +127,7 @@ mod tests {
         let chain = OptionChain::new(spec, 0.01, vec![ExpiryQuotes::new(90.0 / 365.0, quotes)]);
         let fit = unfold(&chain).unwrap();
         let e = fit.surface.expiry(0).unwrap();
-        let data = sample(e, &[102.5, 1., 102.5], &["iv", "call"]).unwrap();
+        let data = evaluate(e, &[102.5, 1., 102.5], &["iv", "call"]).unwrap();
         assert_eq!(
             data[0],
             [
@@ -139,7 +139,7 @@ mod tests {
         assert_eq!(data[1][0], Some(e.price(OptionKind::Call, 102.5).unwrap()));
         for fields in [&[][..], &["call"], &["density"], &DEFAULT_FIELDS] {
             for k in [-0., -1., f64::NAN, f64::INFINITY, f64::from_bits(1)] {
-                let err = sample(e, &[100., k, -2.], fields).unwrap_err();
+                let err = evaluate(e, &[100., k, -2.], fields).unwrap_err();
                 let scalar = e.iv(k).unwrap_err();
                 assert_eq!(err.kind(), scalar.kind());
                 assert_eq!(err.message(), format!("strikes[1] (strike {k})"));

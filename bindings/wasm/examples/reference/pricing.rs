@@ -44,8 +44,8 @@ fn source(s: CarrySource) -> Value {
 
 pub(super) fn carry(c: &CarryCurve) -> Value {
     let dividends =
-        c.dividends().map(|schedule| {
-            schedule.events().iter().map(|d| json!({
+        c.dividends().map(|events| {
+            events.iter().map(|d| json!({
             "earliest": d.earliest, "latest": d.latest, "estimated_time": d.estimated_time,
             "present_value": d.present_value, "estimated_cash": d.estimated_cash,
         })).collect::<Vec<_>>()

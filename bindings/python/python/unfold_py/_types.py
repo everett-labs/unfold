@@ -1,4 +1,4 @@
-"""Named chain inputs and the columns returned by Expiry.sample."""
+"""Named chain inputs and the columns returned by Expiry.evaluate."""
 
 from __future__ import annotations
 
@@ -7,7 +7,7 @@ from typing import Literal, Optional, TypedDict, Union
 
 # Keep the runtime alias a union, matching mypy's representation in stubtest.
 OptionKind = Union[Literal["call"], Literal["put"]]  # noqa: PYI030
-SampleField = Union[OptionKind, Literal["iv", "density", "cdf", "prob_above", "total_variance"]]
+EvaluationField = Union[OptionKind, Literal["iv", "density", "cdf", "prob_above", "total_variance"]]
 
 
 class _Spec(TypedDict):
@@ -128,7 +128,7 @@ class _Grid(TypedDict):
     strike: list[float]
 
 
-class DefaultSample(_Grid):
+class DefaultEvaluation(_Grid):
     """Strike, call, put, IV and density lists in input order, with None for unavailable IV."""
 
     call: list[float]
@@ -137,8 +137,8 @@ class DefaultSample(_Grid):
     density: list[float]
 
 
-class SelectedSample(_Grid, total=False):
-    """The strike list and one aligned list per field requested from Expiry.sample.
+class SelectedEvaluation(_Grid, total=False):
+    """The strike list and one aligned list per field requested from Expiry.evaluate.
 
     Unavailable IV and total variance entries are None.
     """
@@ -152,4 +152,4 @@ class SelectedSample(_Grid, total=False):
     total_variance: list[Optional[float]]
 
 
-Sample = Union[DefaultSample, SelectedSample]
+Evaluation = Union[DefaultEvaluation, SelectedEvaluation]

@@ -128,10 +128,10 @@ export async function collect({ input, strike, fixtures, rejected, sparse, prici
     badKind: attempt(() => e.prices([["put", 95], ["other", 100]])),
     badPair: attempt(() => e.prices([["call", 95], ["put"]])),
     badPriceType: attempt(() => e.prices([["call", "95"]])),
-    scalar: attempt(() => e.sample(100)),
-    object: attempt(() => e.sample({})),
-    badGridType: attempt(() => e.sample([100, "90"])),
-    badGridValue: attempt(() => e.sample(Float64Array.of(100, 0, -1))),
+    scalar: attempt(() => e.evaluate(100)),
+    object: attempt(() => e.evaluate({})),
+    badGridType: attempt(() => e.evaluate([100, "90"])),
+    badGridValue: attempt(() => e.evaluate(Float64Array.of(100, 0, -1))),
     positional: fail((_, q) => q[2] = [95, "call", 6.77, 6.87, null, null]),
     stringBid: fail((_, q) => q[4].bid = "3.90"),
     booleanBid: fail((_, q) => q[4].bid = true),
@@ -141,18 +141,18 @@ export async function collect({ input, strike, fixtures, rejected, sparse, prici
     binaryLabel: fail(c => c.expiries[0].label = new TextEncoder().encode("90D")),
     unknownField: fail((_, q) => q[0].bid_price = 10.55),
     mixedBatch: attempt(() => e.prices([["call", 100], ["put", -2], ["other", 95]])),
-    mixedGrid: attempt(() => e.sample([100, 0, false])),
-    unknownColumn: attempt(() => e.sample([100], { fields: ["iv", "calls"] })),
-    duplicateColumn: attempt(() => e.sample([], { fields: ["iv", "iv"] })),
-    strikeColumn: attempt(() => e.sample([], { fields: ["strike"] })),
-    stringFields: attempt(() => e.sample([], { fields: "iv" })),
-    misspelledOption: attempt(() => e.sample([], { field: ["iv"] })),
-    badSelectedPoint: attempt(() => e.sample([100, 0], { fields: ["call"] })),
-    tinySelectedPoint: attempt(() => e.sample([100, Number.MIN_VALUE], { fields: ["density"] })),
-    emptyFieldsBadPoint: attempt(() => e.sample([100, 0], { fields: [] })),
+    mixedGrid: attempt(() => e.evaluate([100, 0, false])),
+    unknownColumn: attempt(() => e.evaluate([100], { fields: ["iv", "calls"] })),
+    duplicateColumn: attempt(() => e.evaluate([], { fields: ["iv", "iv"] })),
+    strikeColumn: attempt(() => e.evaluate([], { fields: ["strike"] })),
+    stringFields: attempt(() => e.evaluate([], { fields: "iv" })),
+    misspelledOption: attempt(() => e.evaluate([], { field: ["iv"] })),
+    badSelectedPoint: attempt(() => e.evaluate([100, 0], { fields: ["call"] })),
+    tinySelectedPoint: attempt(() => e.evaluate([100, Number.MIN_VALUE], { fields: ["density"] })),
+    emptyFieldsBadPoint: attempt(() => e.evaluate([100, 0], { fields: [] })),
   };
   if (fit.surface.expiryByLabel(null) !== null) throw Error("Null label matched an unlabelled expiry");
-  if (e.sample([]).iv.length !== 0) throw Error("Empty sample must have empty columns");
+  if (e.evaluate([]).iv.length !== 0) throw Error("Empty evaluation must have empty columns");
   const edges = {
     smoothedWing: e.ivSmoothed(1),
     ratioZeroPrices: normalized.prices([["call", 0], ["put", 0]]),
@@ -169,22 +169,22 @@ export async function collect({ input, strike, fixtures, rejected, sparse, prici
   };
   function plot(expiry) {
     const strikes = Float64Array.from({ length: 401 }, (_, i) => 75 + i / 8);
-    const grid = expiry.sample(strikes);
-    const smile = expiry.sample(strikes, { fields: ["iv", "density"] });
+    const grid = expiry.evaluate(strikes);
+    const smile = expiry.evaluate(strikes, { fields: ["iv", "density"] });
     if (Object.keys(grid).join() !== "strike,call,put,iv,density" ||
-        Object.keys(smile).join() !== "strike,iv,density") throw Error("Unexpected sample columns");
+        Object.keys(smile).join() !== "strike,iv,density") throw Error("Unexpected evaluation columns");
     return Array.from(strikes, (k, i) => {
       if (grid.strike[i] !== k || smile.strike[i] !== k ||
           grid.iv[i] !== smile.iv[i] || grid.density[i] !== smile.density[i]) {
-        throw Error("Selected columns do not match the default sample");
+        throw Error("Selected columns do not match the default evaluation");
       }
       return [grid.call[i], grid.put[i], grid.iv[i], grid.density[i]];
     });
   }
   function checkFields(expiry, points) {
     const fields = ["prob_above", "total_variance", "cdf", "iv", "density", "put", "call"];
-    const table = expiry.sample(points, { fields });
-    if (Object.keys(table).join() !== ["strike", ...fields].join()) throw Error("Sample order changed");
+    const table = expiry.evaluate(points, { fields });
+    if (Object.keys(table).join() !== ["strike", ...fields].join()) throw Error("Column order changed");
     const dist = expiry.distribution();
     for (const [i, k] of points.entries()) {
       const expected = {
@@ -193,13 +193,13 @@ export async function collect({ input, strike, fixtures, rejected, sparse, prici
         total_variance: expiry.totalVariance(k),
       };
       for (const [field, value] of Object.entries(expected)) {
-        if (table[field][i] !== value) throw Error(`sample ${field}[${i}] differs from scalar query`);
+        if (table[field][i] !== value) throw Error(`evaluate ${field}[${i}] differs from scalar query`);
       }
     }
   }
   checkFields(e, [102.5, 1, 400, 102.5]);
   checkFields(e, []);
-  const onlyStrikes = e.sample([100, 101], { fields: [] });
+  const onlyStrikes = e.evaluate([100, 101], { fields: [] });
   if (Object.keys(onlyStrikes).join() !== "strike" || onlyStrikes.strike.join() !== "100,101") {
     throw Error("Empty field selection should preserve strikes");
   }
@@ -234,7 +234,7 @@ export async function collect({ input, strike, fixtures, rejected, sparse, prici
       f.free();
     }
   });
-  const selected = e.sample([1, strike, 400, strike], { fields: ["prob_above", "total_variance", "cdf", "iv"] });
+  const selected = e.evaluate([1, strike, 400, strike], { fields: ["prob_above", "total_variance", "cdf", "iv"] });
   const result = {
     carry: fit.surface.carry(), pricing: queries(e, pricing.point),
     sparse: sparse.map(({ input }) => {
@@ -274,7 +274,7 @@ export function compare(actual, native) {
     mapKind: "kind", mapExercise: "spec.exercise", binaryLabel: "expiries[0].label",
     mixedBatch: "contracts[1]", mixedGrid: "strikes[1]",
     unknownColumn: "fields[1]", duplicateColumn: "fields[1]", strikeColumn: "fields[0]",
-    stringFields: "fields", misspelledOption: "sample options", badSelectedPoint: "strikes[1]",
+    stringFields: "fields", misspelledOption: "evaluate options", badSelectedPoint: "strikes[1]",
     tinySelectedPoint: "strikes[1]", emptyFieldsBadPoint: "strikes[1]",
   };
   for (const [name, path] of Object.entries(paths)) {

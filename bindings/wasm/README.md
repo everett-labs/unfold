@@ -57,7 +57,7 @@ try {
   e.prices([["call", k], ["put", k]]);   // [2.88, 5.36]
   e.iv(k);                               // 0.2014
   e.totalVariance(k);                    // 0.01000
-  e.sample([95, 100, 105]).iv;           // [0.2014, 0.2015, 0.2012]
+  e.evaluate([95, 100, 105]).iv;         // [0.2014, 0.2015, 0.2012]
 
   const d = e.distribution();
   d.density(f);                          // 0.0396
@@ -83,7 +83,7 @@ Call `await init()` once before fitting in Node.js 20+ or a modern browser.
 Call `fit.free()` in `finally`. The call is idempotent, and `FinalizationRegistry` is only a fallback.
 
 - **Borrowed views** (`fit.surface`, `Expiry`, `Pricer`, `Distribution`) throw `ReferenceError` on method calls after `free()`.
-- **Snapshots** (`fit.diagnostics`, `fit.audit` and copied results from `surface.carry()`, `surface.spec()` and `sample()`) remain usable.
+- **Snapshots** (`fit.diagnostics`, `fit.audit` and copied results from `surface.carry()`, `surface.spec()` and `evaluate()`) remain usable.
 
 ## JavaScript and TypeScript notes
 

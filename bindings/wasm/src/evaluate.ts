@@ -1,9 +1,9 @@
 import type { Query } from "./runtime.js";
 import { batch, invalid, record } from "./validation.js";
 
-/** Positive, finite strikes to sample in input order, including duplicates. */
+/** Positive, finite strikes to evaluate in input order, including duplicates. */
 export type StrikeGrid = readonly number[] | Float64Array;
-interface SampleColumns {
+interface EvaluationColumns {
   call: Float64Array;
   put: Float64Array;
   iv: (number | null)[];
@@ -13,8 +13,8 @@ interface SampleColumns {
   total_variance: (number | null)[];
 }
 
-/** A selectable `sample()` column. The result always includes `strike` separately. */
-export type SampleField = keyof SampleColumns;
+/** A selectable `evaluate()` column. The result always includes `strike` separately. */
+export type EvaluationField = keyof EvaluationColumns;
 const defaultFields = ["call", "put", "iv", "density"] as const;
 
 /**
@@ -22,17 +22,17 @@ const defaultFields = ["call", "put", "iv", "density"] as const;
  * `iv` and `total_variance`, whose arrays can contain `null` values.
  * Literal field lists infer exact columns. Dynamic selections have optional columns.
  */
-export type Sample<F extends readonly SampleField[] = typeof defaultFields> =
+export type Evaluation<F extends readonly EvaluationField[] = typeof defaultFields> =
   { strike: Float64Array } & (number extends F["length"]
-    ? Partial<Pick<SampleColumns, F[number]>>
-    : Pick<SampleColumns, F[number]>);
+    ? Partial<Pick<EvaluationColumns, F[number]>>
+    : Pick<EvaluationColumns, F[number]>);
 
 /** @internal */
-export function sampleGrid(query: Query, strikes: StrikeGrid, options?: { fields: readonly SampleField[] }) {
+export function evaluateGrid(query: Query, strikes: StrikeGrid, options?: { fields: readonly EvaluationField[] }) {
   query.check();
   if (options !== undefined) {
-    record(options, "sample options");
-    if (Object.keys(options).some(key => key !== "fields")) invalid("sample options only accept fields");
+    record(options, "evaluate options");
+    if (Object.keys(options).some(key => key !== "fields")) invalid("evaluate options only accept fields");
   }
   const fields = options === undefined ? defaultFields : options.fields;
   if (!Array.isArray(strikes) && !(strikes instanceof Float64Array)) {
@@ -45,10 +45,10 @@ export function sampleGrid(query: Query, strikes: StrikeGrid, options?: { fields
   }
   const points = Array.from(strikes);
   const columns = batch("strikes", points, k => typeof k === "number" ? undefined : "must be a number",
-    rows => query.ask<(number | null)[][]>({ sample: { strikes: rows, fields } }));
-  const result: Sample<readonly SampleField[]> = { strike: Float64Array.from(points) };
+    rows => query.ask<(number | null)[][]>({ evaluate: { strikes: rows, fields } }));
+  const result: Evaluation<readonly EvaluationField[]> = { strike: Float64Array.from(points) };
   for (let i = 0; i < fields.length; i++) {
-    const field: SampleField = fields[i];
+    const field: EvaluationField = fields[i];
     if (field === "iv" || field === "total_variance") result[field] = columns[i];
     else result[field] = Float64Array.from(columns[i] as number[]);
   }
