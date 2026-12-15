@@ -23,7 +23,7 @@ use clarabel::solver::SupportedConeT;
 use exn::ResultExt;
 
 use super::parity::Interval;
-use super::parity::ParityData;
+use super::parity::ParitySlice;
 use super::parity::active_pairs;
 use super::parity::slice_tick;
 use crate::engine::SolverStatus;
@@ -92,18 +92,14 @@ impl Program {
     }
 }
 
-pub(super) fn conflicts(data: &ParityData) -> Result<Vec<f64>> {
-    data.slices
-        .iter()
-        .map(|slice| {
-            // The consensus discount already respects both rate bounds.
-            if slice.has_overlap() {
-                Ok(0.0)
-            } else {
-                minimax_conflict(&slice.pairs, slice.discount_bounds)
-            }
-        })
-        .collect()
+impl ParitySlice {
+    pub(super) fn measure_conflict(&self) -> Result<f64> {
+        // The consensus discount already respects both rate bounds.
+        if self.has_overlap() {
+            return Ok(0.0);
+        }
+        minimax_conflict(&self.pairs, self.discount_bounds)
+    }
 }
 
 /// Minimize the largest reliability-weighted interval violation. Widening
@@ -153,7 +149,6 @@ mod tests {
     use approx::abs_diff_eq;
     use approx::assert_abs_diff_eq;
 
-    use super::conflicts;
     use super::minimax_conflict;
     use crate::ContractSpec;
     use crate::ExerciseStyle::European;
@@ -187,7 +182,7 @@ mod tests {
                 let chain = input.prepare()?;
                 let cfg = CarryConfig::default();
                 let data = parity::collect(&chain, Unstripped, &cfg)?;
-                assert_abs_diff_eq!(conflicts(&data)?[0], conflict, epsilon = 1e-6);
+                assert_abs_diff_eq!(data.slices[0].measure_conflict()?, conflict, epsilon = 1e-6);
                 let carry = estimate_carry(&chain, None, &cfg)?;
                 let forward = carry.forwards()[0];
                 if count == 6 {
@@ -228,7 +223,7 @@ mod tests {
             expiry.public_forward = Some(100.0);
             let input = OptionChain::new(spec, 0.01, vec![expiry]);
             let data = parity::collect(&input.prepare()?, Unstripped, &CarryConfig::default())?;
-            let actual = conflicts(&data)?[0];
+            let actual = data.slices[0].measure_conflict()?;
             // With no pairs only the overlap shortcut is meaningful.
             if shift.is_none() {
                 return Ok(actual);
@@ -270,7 +265,7 @@ mod tests {
         for (put_tick, expected) in [(None, 2.0), (Some(1.25), 1.0)] {
             input.expiries[0].quotes[3].tick = put_tick;
             let data = parity::collect(&input.prepare()?, Unstripped, &CarryConfig::default())?;
-            assert_abs_diff_eq!(conflicts(&data)?[0], expected, epsilon = 1e-6);
+            assert_abs_diff_eq!(data.slices[0].measure_conflict()?, expected, epsilon = 1e-6);
         }
 
         // One tick per leg closes the 4.2e-12 gap between the first two
@@ -291,7 +286,7 @@ mod tests {
             let expiry = ExpiryQuotes::new(1.0, quotes[..count].to_vec());
             let input = OptionChain::new(spec, 1e-13, vec![expiry]);
             let data = parity::collect(&input.prepare()?, Unstripped, &CarryConfig::default())?;
-            assert_abs_diff_eq!(conflicts(&data)?[0], 1.0, epsilon = 1e-6);
+            assert_abs_diff_eq!(data.slices[0].measure_conflict()?, 1.0, epsilon = 1e-6);
         }
 
         // Each pair permits A > 0 alone. Together they imply D = 0.5 and
@@ -307,7 +302,7 @@ mod tests {
             ];
             let input = OptionChain::new(spec, 0.25, vec![ExpiryQuotes::new(10.0, quotes)]);
             let data = parity::collect(&input.prepare()?, Unstripped, &CarryConfig::default())?;
-            assert_abs_diff_eq!(conflicts(&data)?[0], ticks, epsilon = 1e-6);
+            assert_abs_diff_eq!(data.slices[0].measure_conflict()?, ticks, epsilon = 1e-6);
         }
         Ok(())
     }
@@ -348,7 +343,7 @@ mod tests {
             // Split the slope mismatch equally over two strikes and two legs.
             let ticks = 10.0 * (implied - feasible).abs() / (4.0 * tick);
             assert!(
-                abs_diff_eq!(conflicts(&data)?[0], ticks, epsilon = 1e-5),
+                abs_diff_eq!(data.slices[0].measure_conflict()?, ticks, epsilon = 1e-5),
                 "{carry:?}"
             );
             assert!(

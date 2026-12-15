@@ -30,6 +30,7 @@ use crate::carry::TreeSchedule;
 use crate::chain::OptionKind;
 use crate::error::Result;
 use crate::error::UnfoldError;
+use crate::prices::ContractPrice;
 use crate::spline_qp::Surface;
 use crate::validation::positive;
 
@@ -206,7 +207,7 @@ impl TerminalPrices {
 
 pub(crate) struct TerminalTree {
     pub tree: ExerciseTree,
-    prices: BTreeMap<(u64, bool), f64>,
+    prices: BTreeMap<(u64, bool), ContractPrice>,
 }
 
 impl TerminalTree {
@@ -217,13 +218,13 @@ impl TerminalTree {
         }
     }
 
-    pub fn get(&self, kind: OptionKind, strike: f64) -> Option<f64> {
+    pub fn get(&self, kind: OptionKind, strike: f64) -> Option<ContractPrice> {
         self.prices
             .get(&(strike.to_bits(), kind == OptionKind::Call))
             .copied()
     }
 
-    pub fn insert(&mut self, kind: OptionKind, strike: f64, price: f64) {
+    pub fn insert(&mut self, kind: OptionKind, strike: f64, price: ContractPrice) {
         self.prices
             .insert((strike.to_bits(), kind == OptionKind::Call), price);
     }

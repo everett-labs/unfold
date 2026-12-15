@@ -31,6 +31,7 @@ use crate::engine::ResolvedQuoteSelection;
 use crate::expiry::Cumulative;
 use crate::interpolation::Pchip;
 use crate::interpolation::smoothstep;
+use crate::prices::NormalizedCall;
 use crate::statistics::median;
 
 /// Fitted option prices and risk-neutral distributions across maturities.
@@ -80,7 +81,7 @@ impl<'a> AnchorTarget<'a> {
         };
         let previous_calendar = &surface.carry.calendar;
         for group in chain.calendar.groups() {
-            let first = chain.expiries[group.first_expiry()];
+            let first = &chain.expiries[group.first_expiry()];
             let Some(id) = previous_calendar.matching_group(surface.spec, first) else {
                 continue;
             };
@@ -198,7 +199,7 @@ impl Surface {
         let mut variances = Vec::with_capacity(indices.size_hint().0);
         for j in indices {
             let t = self.maturities()[j];
-            let call = self.curve(j).call(1.0);
+            let call = self.curve(j).normalized_call(1.0);
             let iv = implied_vol_from_normalized_call(1.0, call, t);
             let variance = if iv.is_finite() {
                 iv * iv * t
@@ -302,7 +303,7 @@ impl Surface {
             }
             x = 0.5 * (inside + outside);
         }
-        let call = curve.call(x);
+        let call = curve.normalized_call(x);
         let iv = implied_vol_from_normalized_call(x, call, self.maturities()[j]);
         let reference = self.reference_iv(j);
         if iv.is_finite() && reference.is_finite() {
@@ -356,11 +357,11 @@ impl Surface {
 
     #[inline]
     pub(crate) fn iv_at_ratio(&self, j: usize, x: f64) -> Option<f64> {
-        Self::usable_iv(x, self.curve(j).call(x), self.maturities()[j])
+        Self::usable_iv(x, self.curve(j).normalized_call(x), self.maturities()[j])
     }
 
     #[inline]
-    pub(crate) fn usable_iv(x: f64, call: f64, maturity: f64) -> Option<f64> {
+    pub(crate) fn usable_iv(x: f64, call: NormalizedCall, maturity: f64) -> Option<f64> {
         let strict_iv = implied_vol_from_normalized_call(x, call, maturity);
         (strict_iv.is_finite() && strict_iv > 1e-4).then_some(strict_iv)
     }
@@ -381,9 +382,10 @@ impl Surface {
     /// the implied volatility of [`crate::Expiry::european_price`].
     #[inline]
     pub(crate) fn smoothed_iv_at_ratio(&self, j: usize, x: f64) -> f64 {
-        let c = self.curve(j).call(x);
+        let call = self.curve(j).normalized_call(x);
+        let c = call.value();
         let time_value = if x >= 1.0 { c } else { c - (1.0 - x) };
-        let strict_iv = implied_vol_from_normalized_call(x, c, self.maturities()[j]);
+        let strict_iv = implied_vol_from_normalized_call(x, call, self.maturities()[j]);
         let reference_iv = self.reference_iv(j);
         let delta = if x >= 1.0 {
             self.tail_delta_r[j]

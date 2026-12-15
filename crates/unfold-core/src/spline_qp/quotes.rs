@@ -24,25 +24,28 @@ use super::qp::Row;
 use crate::black::implied_s_from_time_value;
 use crate::black::normalized_vega_sigma;
 use crate::carry::CarryCurve;
+use crate::chain::DeliverySlice;
 use crate::chain::OptionKind;
 use crate::chain::PreparedChain;
 use crate::engine::ResolvedQuoteSelection;
 use crate::error::Result;
 use crate::error::UnfoldError;
 use crate::prices::ContinuationEvidence;
+use crate::prices::EuropeanCall;
+use crate::prices::EuropeanPrice;
 use crate::prices::ExercisePremiums;
 use crate::prices::RawPrice;
 
 pub(super) struct Observation {
     pub x: f64,
     pub tick: f64,
-    pub otm_put: Option<f64>,
+    pub otm_put: Option<EuropeanPrice>,
     raw_bid: bool,
-    pub bid: Option<f64>,
-    pub ask: Option<f64>,
+    pub bid: Option<EuropeanCall>,
+    pub ask: Option<EuropeanCall>,
     pub noise: f64,
     conflict: f64,
-    pub midpoint: Option<(f64, f64)>,
+    pub midpoint: Option<(EuropeanCall, f64)>,
 }
 
 // Keep time value separate until inversion: adding intrinsic to a tiny
@@ -52,22 +55,35 @@ struct Sample {
     time_value: Option<f64>,
 }
 
+struct ExpirySamples {
+    time: f64,
+    rows: Vec<Sample>,
+}
+
+pub(super) struct ExpiryObservations {
+    pub width: f64,
+    pub rows: Vec<Observation>,
+}
+
 pub(super) fn observations(
     chain: &PreparedChain<'_>,
     carry: &CarryCurve,
     premiums: ExercisePremiums<'_>,
     selection: &[ResolvedQuoteSelection],
     cfg: &SplineConfig,
-) -> Result<(Vec<Vec<Observation>>, Vec<f64>)> {
+) -> Result<Vec<ExpiryObservations>> {
     let upfront_american = chain.spec.is_american() && !chain.spec.is_futures_style_margin();
     let stripped = matches!(premiums, ExercisePremiums::Adjusted { .. });
     let samples = chain
-        .expiry_rows()
+        .expiries
+        .iter()
         .enumerate()
-        .map(|(j, range)| {
+        .map(|(j, expiry)| {
             let scale = carry.premium_scale(j);
             let floor = premiums.floor(j);
-            let mut samples = range
+            let mut samples = expiry
+                .rows
+                .clone()
                 .filter_map(|i| {
                     let row = &chain.rows[i];
                     let x = row.strike / carry.f[j];
@@ -85,8 +101,7 @@ pub(super) fn observations(
                         price
                             .strip_exercise(premium)
                             .to_normalized_call(row.kind, scale, x)
-                            .value()
-                            * scale
+                            .to_contract_call(scale)
                     };
                     let bid = evidence.bid.map(target);
                     let ask = evidence.ask.map(target);
@@ -106,7 +121,7 @@ pub(super) fn observations(
                             // normalized call can erase its entire premium.
                             otm_put: mid
                                 .filter(|_| row.kind == OptionKind::Put && x < 1. && bid.is_some())
-                                .map(|m| m.strip_exercise(premium).value()),
+                                .map(|m| m.strip_exercise(premium)),
                             raw_bid: evidence.raw_bid,
                             bid,
                             ask,
@@ -138,20 +153,38 @@ pub(super) fn observations(
                             .unwrap_or(std::cmp::Ordering::Equal)
                     })
             });
-            samples
+            ExpirySamples {
+                time: carry.times[j],
+                rows: samples,
+            }
         })
         .collect::<Vec<_>>();
-    let widths = widths(chain, carry, &samples)?;
-    let rows = samples
+    let mut widths = vec![0.; samples.len()];
+    for delivery in chain.calendar.groups() {
+        let local = delivery.slice(&samples);
+        for ((j, _), width) in local.iter().zip(delivery_widths(&local)?) {
+            widths[j] = width;
+        }
+    }
+    // Report missing evidence in any delivery before checking extrapolation.
+    if widths
+        .iter()
+        .any(|&w| !(w > 0. && (4. * w).exp().is_finite()))
+    {
+        bail!(UnfoldError::invalid_input("invalid spline width"));
+    }
+    let observations = samples
         .into_iter()
+        .zip(widths)
         .enumerate()
-        .map(|(j, samples)| {
+        .map(|(j, (samples, width))| {
             let mut rows = samples
+                .rows
                 .into_iter()
                 .map(|s| {
                     let mut q = s.quote;
                     let vega = carry.premium_scale(j)
-                        * normalized_vega_sigma(q.x, widths[j].powi(2), carry.times[j]);
+                        * normalized_vega_sigma(q.x, width.powi(2), samples.time);
                     q.noise = q.noise.hypot((cfg.noise_floor_vp / 100.) * vega);
                     q
                 })
@@ -166,18 +199,19 @@ pub(super) fn observations(
                     let [a, b] = pair else {
                         continue;
                     };
-                    let gap = |ask: Option<f64>, bid: Option<f64>| {
-                        ask.zip(bid).map_or(0., |(a, b)| (b - a).max(0.))
+                    let gap = |ask: Option<EuropeanCall>, bid: Option<EuropeanCall>| {
+                        ask.zip(bid)
+                            .map_or(0., |(a, b)| (b.value() - a.value()).max(0.))
                     };
                     let half_gap = gap(a.ask, b.bid).max(gap(b.ask, a.bid)) / 2.;
                     a.conflict = half_gap;
                     b.conflict = half_gap;
                 }
             }
-            rows
+            ExpiryObservations { width, rows }
         })
         .collect();
-    Ok((rows, widths))
+    Ok(observations)
 }
 
 fn atm_width(samples: &[Sample]) -> Option<(f64, f64)> {
@@ -226,64 +260,52 @@ fn atm_width(samples: &[Sample]) -> Option<(f64, f64)> {
 // Pool decreasing total variances independently for each delivery.
 // Interpolate missing maturities in variance and extend the closest
 // observed annualized volatility outside the observed range.
-fn widths(
-    chain: &PreparedChain<'_>,
-    carry: &CarryCurve,
-    samples: &[Vec<Sample>],
-) -> Result<Vec<f64>> {
-    let mut widths = vec![0.; carry.times.len()];
-    for delivery in chain.calendar.groups() {
-        let group = delivery.expiries();
-        let mut pools: Vec<(usize, f64, f64)> = Vec::new();
-        let mut observed = Vec::new();
-        for &j in group {
-            let Some((w, weight)) = atm_width(&samples[j]) else {
-                continue;
-            };
-            observed.push(j);
-            pools.push((1, weight * w * w, weight));
-            while pools.len() > 1 {
-                let n = pools.len();
-                let (a, av, aw) = pools[n - 2];
-                let (b, bv, bw) = pools[n - 1];
-                if av / aw <= bv / bw {
-                    break;
-                }
-                pools.truncate(n - 2);
-                pools.push((a + b, av + bv, aw + bw));
+fn delivery_widths(local: &DeliverySlice<'_, ExpirySamples>) -> Result<Vec<f64>> {
+    let mut widths = vec![0.; local.len()];
+    let mut pools: Vec<(usize, f64, f64)> = Vec::new();
+    let mut observed = Vec::new();
+    for (j, (_, samples)) in local.iter().enumerate() {
+        let Some((w, weight)) = atm_width(&samples.rows) else {
+            continue;
+        };
+        observed.push(j);
+        pools.push((1, weight * w * w, weight));
+        while pools.len() > 1 {
+            let n = pools.len();
+            let (a, av, aw) = pools[n - 2];
+            let (b, bv, bw) = pools[n - 1];
+            if av / aw <= bv / bw {
+                break;
             }
-        }
-        if observed.is_empty() {
-            bail!(UnfoldError::insufficient_quotes(format!(
-                "no usable midpoint for {}",
-                delivery.display_name()
-            )));
-        }
-        let mut known = observed.iter();
-        for (n, variance, weight) in pools {
-            for &j in known.by_ref().take(n) {
-                widths[j] = (variance / weight).sqrt();
-            }
-        }
-        for &j in group {
-            let (left, right) = observed.split_at(observed.partition_point(|&k| k < j));
-            let t = carry.times[j];
-            widths[j] = match (left.last(), right.first()) {
-                (_, Some(&b)) if b == j => widths[j],
-                (Some(&a), Some(&b)) => {
-                    let u = (t - carry.times[a]) / (carry.times[b] - carry.times[a]);
-                    ((1. - u) * widths[a].powi(2) + u * widths[b].powi(2)).sqrt()
-                }
-                (Some(&i), None) | (None, Some(&i)) => widths[i] * (t / carry.times[i]).sqrt(),
-                (None, None) => unreachable!("at least one observed maturity"),
-            };
+            pools.truncate(n - 2);
+            pools.push((a + b, av + bv, aw + bw));
         }
     }
-    if widths
-        .iter()
-        .any(|&w| !(w > 0. && (4. * w).exp().is_finite()))
-    {
-        bail!(UnfoldError::invalid_input("invalid spline width"));
+    if observed.is_empty() {
+        bail!(UnfoldError::insufficient_quotes(format!(
+            "no usable midpoint for {}",
+            local.group().display_name()
+        )));
+    }
+    let mut known = observed.iter();
+    for (n, variance, weight) in pools {
+        for &j in known.by_ref().take(n) {
+            widths[j] = (variance / weight).sqrt();
+        }
+    }
+    let time = |i| local.get(i).1.time;
+    for (j, (_, samples)) in local.iter().enumerate() {
+        let t = samples.time;
+        let (left, right) = observed.split_at(observed.partition_point(|&k| k < j));
+        widths[j] = match (left.last(), right.first()) {
+            (_, Some(&b)) if b == j => widths[j],
+            (Some(&a), Some(&b)) => {
+                let u = (t - time(a)) / (time(b) - time(a));
+                ((1. - u) * widths[a].powi(2) + u * widths[b].powi(2)).sqrt()
+            }
+            (Some(&i), None) | (None, Some(&i)) => widths[i] * (t / time(i)).sqrt(),
+            (None, None) => unreachable!("at least one observed maturity"),
+        };
     }
     Ok(widths)
 }
@@ -298,18 +320,21 @@ impl Observation {
         self.noise.hypot(self.conflict)
     }
 
-    fn residual(&self, call: f64) -> f64 {
-        self.ask.map_or(0., |a| (call - a).max(0.)) - self.bid.map_or(0., |b| (b - call).max(0.))
+    fn residual(&self, call: EuropeanCall) -> f64 {
+        self.ask.map_or(0., |a| (call.value() - a.value()).max(0.))
+            - self.bid.map_or(0., |b| (b.value() - call.value()).max(0.))
     }
     pub(super) fn loss(
         &self,
         qp: &mut Qp,
         pending: &mut Vec<PendingLoss>,
         model: Row,
-        probe: f64,
+        probe: EuropeanCall,
         weight: f64,
     ) {
-        let error = |target: f64| (model.clone() - Row::constant(target)) * (1. / self.noise);
+        let error = |target: EuropeanCall| {
+            (model.clone() - Row::constant(target.value())) * (1. / self.noise)
+        };
         // As a midpoint loses information, transfer that share of its
         // loss to the remaining executable bounds. In particular the
         // ask's weight is independent of whether the bid crosses exercise.
@@ -318,7 +343,7 @@ impl Observation {
             let row = error(mid);
             let weight = weight * strength;
             qp.penalty(row.clone(), weight / 2.);
-            if (probe - mid).abs() <= self.noise {
+            if (probe.value() - mid.value()).abs() <= self.noise {
                 pending.push(PendingLoss::Quadratic { row, weight });
             } else {
                 qp.expand(&row, weight);
@@ -333,7 +358,7 @@ impl Observation {
                 continue;
             };
             let row = error(limit) * sign;
-            if (probe - limit) * sign <= 0. {
+            if (probe.value() - limit.value()) * sign <= 0. {
                 pending.push(PendingLoss::Inactive { row, weight });
             } else {
                 qp.hinge(row, weight);
@@ -390,7 +415,7 @@ pub(super) fn weights(
     }
     let residuals = rows
         .iter()
-        .map(|o| o.residual(price_scale * probe.call(o.x)) / o.noise)
+        .map(|o| o.residual(probe.normalized_call(o.x).to_contract_call(price_scale)) / o.noise)
         .collect::<Vec<_>>();
     let mut groups = Vec::new();
     let mut start = 0;

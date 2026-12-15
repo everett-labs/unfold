@@ -696,7 +696,7 @@ fn check_spot_refit(chain: &OptionChain, surface: crate::Surface) -> crate::Resu
         &config.carry,
     )?;
     let spot = trial.spot().unwrap() - carry.spot().unwrap();
-    for (j, book) in chain.expiries.iter().enumerate() {
+    for (j, book) in prepared.expiries.iter().enumerate() {
         let discount = trial.discount_factors().unwrap()[j] - carry.discount_factors().unwrap()[j];
         let prepaid = trial.prepaid_forwards().unwrap()[j] - carry.prepaid_forwards().unwrap()[j];
         let pv = trial.cumulative_pv(j) - carry.cumulative_pv(j);
@@ -711,8 +711,8 @@ fn check_spot_refit(chain: &OptionChain, surface: crate::Surface) -> crate::Resu
                 .sum::<f64>()
         };
         let published = payments(&trial) - payments(carry);
-        for q in &book.quotes {
-            let tolerance = q.tick.unwrap_or(chain.tick) * config.american.tolerance_ticks;
+        for q in &prepared.rows[book.rows.clone()] {
+            let tolerance = q.tick * config.american.tolerance_ticks;
             let parity = discount * q.strike - prepaid;
             assert!(
                 [spot, pv, published, parity]

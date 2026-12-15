@@ -379,17 +379,33 @@ fn terminal_prices_match_standalone_audit_and_scoring() -> crate::Result<()> {
                     let pricer = expiry.pricer().with_min_tree_steps(resolution)?;
                     for k in [1., 77.2, expiry.forward(), 500.] {
                         let entry = cache.for_audit(&fit.surface, j, resolution);
-                        let actual = pricer.effective_premium(kind, k, entry)?;
+                        let actual = pricer.normalized().effective_premium(kind, k, entry)?;
                         assert_eq!(
                             actual.value(),
                             pricer.price(kind, k)? - pricer.european_price(kind, k)?
                         );
                     }
                     let cached = pricer.audit_price(kind, 77.2, Some(&mut cache))?;
-                    assert_eq!(cached.to_bits(), pricer.price(kind, 77.2)?.to_bits());
+                    assert_eq!(
+                        cached.value().to_bits(),
+                        pricer.price(kind, 77.2)?.to_bits()
+                    );
                 }
+                // A fresh strike exercises both cache misses before audit stores it.
+                let expected = scoring.price(kind, 95.)?;
+                let scored = scoring
+                    .log_moneyness()
+                    .scoring_price(kind, 95., Some(&cache))?;
+                let audited = scoring
+                    .normalized()
+                    .audit_price(kind, 95., Some(&mut cache))?;
+                assert_eq!(scored.value(), expected);
+                assert_eq!(audited.value(), expected);
                 let scored = scoring.scoring_price(kind, 77.2, Some(&cache))?;
-                assert_eq!(scored.to_bits(), scoring.price(kind, 77.2)?.to_bits());
+                assert_eq!(
+                    scored.value().to_bits(),
+                    scoring.price(kind, 77.2)?.to_bits()
+                );
             }
         }
         assert!(checked > 0);
@@ -618,9 +634,7 @@ fn exercise_covered_bid_cannot_hide_a_conflicting_ask() -> crate::Result<()> {
     Ok(())
 }
 
-fn selected_futures(
-    expiries: Vec<ExpiryQuotes>,
-) -> crate::Result<(Vec<Vec<super::Observation>>, Vec<f64>)> {
+fn selected_futures(expiries: Vec<ExpiryQuotes>) -> crate::Result<Vec<super::ExpiryObservations>> {
     let chain = OptionChain::new(
         ContractSpec::linear_futures(crate::ExerciseStyle::European, FuturesStyle),
         0.04,
@@ -651,7 +665,8 @@ fn deferred_midpoint_and_ask_losses_match_the_full_problem() -> crate::Result<()
         ],
     );
     expiry.public_forward = Some(100.);
-    let (quotes, _) = selected_futures(vec![expiry])?;
+    let quotes = selected_futures(vec![expiry])?;
+    let probe = crate::prices::NormalizedCall::new(0.04).to_contract_call(100.);
     // Start on the midpoint and below the ask. A competing observation
     // then pulls the common price through both loss boundaries.
     // The quadratic pulls with slope 100. The saturated midpoint pushes
@@ -661,8 +676,8 @@ fn deferred_midpoint_and_ask_losses_match_the_full_problem() -> crate::Result<()
         let price = qp.var();
         qp.penalty(price.clone() - Row::constant(target), 50.);
         let mut pending = vec![];
-        for quote in &quotes[0] {
-            quote.loss(&mut qp, &mut pending, price.clone(), 4., 1.);
+        for quote in &quotes[0].rows {
+            quote.loss(&mut qp, &mut pending, price.clone(), probe, 1.);
         }
         let deferred = loop {
             let (solution, _) = qp.solve(1e-10)?;

@@ -22,6 +22,7 @@ use serde::Serialize;
 use crate::american::TerminalPrices;
 use crate::chain::OptionChain;
 use crate::chain::OptionKind;
+use crate::chain::PreparedChain;
 use crate::error::Result;
 use crate::expiry::CalendarPricers;
 use crate::expiry::Expiry;
@@ -192,15 +193,15 @@ pub fn audit_surface(
 ) -> Result<AuditReport> {
     non_negative("tol", tol)?;
     non_negative("american_tol", american_tol)?;
-    if let Some(input) = chain {
-        input.validate_for(surface.spec())?;
-    }
-    audit_validated(surface, chain, tol, american_tol, None)
+    let prepared = chain
+        .map(|input| input.prepare_for(surface.spec()))
+        .transpose()?;
+    audit_validated(surface, prepared.as_ref(), tol, american_tol, None)
 }
 
 pub(crate) fn audit_validated(
     surface: &Surface,
-    chain: Option<&OptionChain>,
+    chain: Option<&PreparedChain<'_>>,
     tol: f64,
     american_tol: f64,
     cache: Option<&mut TerminalPrices>,
@@ -352,8 +353,12 @@ fn audit_calendar(surface: &Surface, tolerance: f64) -> CalendarAudit {
     let calendar = &surface.carry().calendar;
     let pairs = calendar.pairs();
     let mut max_violation = 0.0_f64;
-    for &(j, k) in pairs {
-        for (_, gap) in violations(surface.curve(j), surface.curve(k), 0.0) {
+    for pair in pairs {
+        for (_, gap) in violations(
+            surface.curve(pair.earlier()),
+            surface.curve(pair.later()),
+            0.0,
+        ) {
             max_violation = if gap.is_finite() {
                 max_violation.max(gap)
             } else {
@@ -374,20 +379,12 @@ fn audit_calendar(surface: &Surface, tolerance: f64) -> CalendarAudit {
 /// Compare American prices at fixed listed strikes, in contract units.
 fn audit_american_calendar(
     surface: &Surface,
-    chain: Option<&OptionChain>,
+    chain: Option<&PreparedChain<'_>>,
     american_tol: f64,
     mut cache: Option<&mut TerminalPrices>,
 ) -> Result<AmericanCalendarAudit> {
     let spot = surface.carry().s0;
-    let tick = chain.map_or(0.0, |input| {
-        input
-            .expiries
-            .iter()
-            .flat_map(|e| &e.quotes)
-            .map(|q| q.tick.unwrap_or(input.tick))
-            .reduce(f64::min)
-            .expect("validated chain has at least one quote")
-    });
+    let tick = chain.map_or(0.0, PreparedChain::min_tick);
     let mut report = AmericanCalendarAudit {
         passed: None,
         tolerance: CalendarPricers::tolerance(spot, tick, american_tol),
@@ -410,7 +407,11 @@ fn audit_american_calendar(
             .iter()
             .position(|&t| expiry.matches_maturity(t))
         {
-            listed[j].extend(expiry.quotes.iter().map(|q| q.strike.to_bits()));
+            listed[j].extend(
+                chain.rows[expiry.rows.clone()]
+                    .iter()
+                    .map(|q| q.strike.to_bits()),
+            );
         }
     }
     let adjacent = surface.expiries().zip(surface.expiries().skip(1));
@@ -453,7 +454,7 @@ impl AmericanCalendarAudit {
                     *maximum,
                     cache.as_deref_mut(),
                 )?;
-                let inversion = price_lo - price_hi;
+                let inversion = price_lo.value() - price_hi.value();
                 if inversion > *maximum {
                     *maximum = inversion;
                     self.worst = Some(AmericanCalendarWorst {
@@ -463,8 +464,8 @@ impl AmericanCalendarAudit {
                         expiry_hi: later.label().map(str::to_owned),
                         strike,
                         kind,
-                        price_lo,
-                        price_hi,
+                        price_lo: price_lo.value(),
+                        price_hi: price_hi.value(),
                         inversion,
                     });
                 }

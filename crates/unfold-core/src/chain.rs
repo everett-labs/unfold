@@ -18,10 +18,13 @@ mod delivery;
 
 use std::collections::BTreeMap;
 use std::collections::HashSet;
+use std::ops::Range;
 
 pub(crate) use delivery::DeliveryCalendar;
 pub(crate) use delivery::DeliveryGroup;
 pub(crate) use delivery::DeliveryGroupId;
+pub(crate) use delivery::DeliveryPair;
+pub(crate) use delivery::DeliverySlice;
 use serde::Deserialize;
 use serde::Deserializer;
 use serde::Serialize;
@@ -458,11 +461,11 @@ impl ExpiryQuotes {
         }
         Ok(())
     }
+}
 
-    // Use the same tolerance for duplicate detection and scoring a separate snapshot.
-    pub(crate) fn matches_maturity(&self, years: f64) -> bool {
-        (self.maturity - years).abs() <= 1e-12
-    }
+// Duplicate detection and snapshot matching must use the same tolerance.
+fn same_maturity(a: f64, b: f64) -> bool {
+    (a - b).abs() <= 1e-12
 }
 
 /// A snapshot of option quotes grouped by expiry for [`unfold`](crate::unfold).
@@ -517,16 +520,16 @@ impl OptionChain {
     }
 
     /// Validate a separate snapshot before comparing it to a fitted surface.
-    pub(crate) fn validate_for(&self, spec: ContractSpec) -> Result<()> {
+    pub(crate) fn prepare_for(&self, spec: ContractSpec) -> Result<PreparedChain<'_>> {
         if self.spec != spec {
             exn::bail!(UnfoldError::invalid_input(
                 "the chain and surface must have the same ContractSpec"
             ));
         }
-        self.validate()
+        self.prepare()
     }
 
-    fn validated_expiries(&self) -> Result<Vec<&ExpiryQuotes>> {
+    fn validated_expiries(&self) -> Result<Vec<(usize, &ExpiryQuotes)>> {
         if self.expiries.is_empty() {
             exn::bail!(UnfoldError::insufficient_quotes("empty option chain"));
         }
@@ -561,20 +564,22 @@ impl OptionChain {
         for pair in sorted.windows(2) {
             let (i, a) = pair[0];
             let (j, b) = pair[1];
-            if a.matches_maturity(b.maturity) {
+            if same_maturity(a.maturity, b.maturity) {
                 exn::bail!(UnfoldError::invalid_input(format!(
                     "expiries[{i}] and expiries[{j}] have indistinguishable maturities"
                 )));
             }
         }
-        Ok(sorted.into_iter().map(|(_, e)| e).collect())
+        Ok(sorted)
     }
 
     pub(crate) fn prepare(&self) -> Result<PreparedChain<'_>> {
-        let expiries = self.validated_expiries()?;
-        let mut rows = Vec::with_capacity(expiries.iter().map(|e| e.quotes.len()).sum());
-        let mut pairs = Vec::with_capacity(expiries.len());
-        for expiry in &expiries {
+        let sorted = self.validated_expiries()?;
+        let mut rows = Vec::with_capacity(sorted.iter().map(|(_, e)| e.quotes.len()).sum());
+        let mut pairs = Vec::with_capacity(sorted.len());
+        let mut expiries = Vec::with_capacity(sorted.len());
+        for (input_index, expiry) in sorted {
+            let start = rows.len();
             // Positive finite strikes sort in the same order as their unsigned bits.
             let mut by_strike = BTreeMap::new();
             for quote in &expiry.quotes {
@@ -612,6 +617,14 @@ impl OptionChain {
                 })
             });
             pairs.push(complete.collect());
+            expiries.push(PreparedExpiry {
+                maturity: expiry.maturity,
+                label: expiry.label.as_deref(),
+                delivery: expiry.delivery.as_deref(),
+                public_forward: expiry.public_forward,
+                rows: start..rows.len(),
+                input_index,
+            });
         }
         Ok(PreparedChain {
             calendar: DeliveryCalendar::new(self.spec, &expiries),
@@ -624,10 +637,25 @@ impl OptionChain {
     }
 }
 
+pub(crate) struct PreparedExpiry<'a> {
+    pub maturity: f64,
+    pub label: Option<&'a str>,
+    pub delivery: Option<&'a str>,
+    pub public_forward: Option<f64>,
+    pub rows: Range<usize>,
+    pub input_index: usize,
+}
+
+impl PreparedExpiry<'_> {
+    pub(crate) fn matches_maturity(&self, years: f64) -> bool {
+        same_maturity(self.maturity, years)
+    }
+}
+
 /// Dense numerical inputs shared by all calibration passes. Labels never index rows.
 pub(crate) struct PreparedChain<'a> {
     pub calendar: DeliveryCalendar,
-    pub expiries: Vec<&'a ExpiryQuotes>,
+    pub expiries: Vec<PreparedExpiry<'a>>,
     pub rows: Vec<Row>,
     /// Matched call/put rows in strike order within each expiry.
     pub pairs: Vec<Vec<StrikePair>>,
@@ -685,13 +713,16 @@ impl PreparedChain<'_> {
     }
 
     /// Contiguous row ranges in maturity order, before any stage filters quotes.
-    pub(crate) fn expiry_rows(&self) -> impl Iterator<Item = std::ops::Range<usize>> + '_ {
-        self.expiries.iter().scan(0, |start, expiry| {
-            let end = *start + expiry.quotes.len();
-            let rows = *start..end;
-            *start = end;
-            Some(rows)
-        })
+    pub(crate) fn expiry_rows(&self) -> impl Iterator<Item = Range<usize>> + '_ {
+        self.expiries.iter().map(|expiry| expiry.rows.clone())
+    }
+
+    pub(crate) fn min_tick(&self) -> f64 {
+        self.rows
+            .iter()
+            .map(|row| row.tick)
+            .reduce(f64::min)
+            .expect("validated chain has at least one quote")
     }
 
     /// Widening both legs by one tick widens their difference by this amount.

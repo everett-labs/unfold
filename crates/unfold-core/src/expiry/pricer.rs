@@ -30,7 +30,9 @@ use crate::chain::OptionKind;
 use crate::error::Result;
 use crate::error::ResultContextExt;
 use crate::error::UnfoldError;
+use crate::prices::ContractPrice;
 use crate::prices::ExercisePremium;
+use crate::prices::NormalizedCall;
 use crate::spline_qp::Surface;
 use crate::validation::non_negative;
 use crate::validation::positive;
@@ -136,7 +138,7 @@ impl<'a> Pricer<'a> {
     /// Returns [`InvalidInput`](crate::ErrorKind::InvalidInput) for an invalid
     /// strike in the current view or an unrepresentable conversion or price.
     pub fn price(&self, kind: OptionKind, strike: f64) -> Result<f64> {
-        self.price_with_tree(kind, strike, None)
+        Ok(self.price_legs(kind, strike, self.coordinate, None)?.0)
     }
 
     pub(crate) fn effective_premium(
@@ -145,11 +147,9 @@ impl<'a> Pricer<'a> {
         strike: f64,
         entry: &mut TerminalTree,
     ) -> Result<ExercisePremium> {
-        let x = self.strike_ratio(strike)?;
-        let european = self.european_at_ratio(kind, x)?;
-        let american = self.american_price(kind, strike, x, european, Some(&entry.tree))?;
+        let (american, european) = self.contract_prices(kind, strike, Some(&entry.tree))?;
         entry.insert(kind, strike, american);
-        Ok(ExercisePremium::new(american - european))
+        Ok(ExercisePremium::new(american.value() - european))
     }
 
     pub(crate) fn audit_price(
@@ -157,15 +157,15 @@ impl<'a> Pricer<'a> {
         kind: OptionKind,
         strike: f64,
         cache: Option<&mut TerminalPrices>,
-    ) -> Result<f64> {
+    ) -> Result<ContractPrice> {
         let Some(cache) = cache else {
-            return self.price(kind, strike);
+            return Ok(self.contract_prices(kind, strike, None)?.0);
         };
         let entry = cache.for_audit(self.expiry.surface, self.expiry.index, self.min_tree_steps);
         if let Some(price) = entry.get(kind, strike) {
             return Ok(price);
         }
-        let price = self.price_with_tree(kind, strike, Some(&entry.tree))?;
+        let (price, _) = self.contract_prices(kind, strike, Some(&entry.tree))?;
         entry.insert(kind, strike, price);
         Ok(price)
     }
@@ -175,30 +175,26 @@ impl<'a> Pricer<'a> {
         kind: OptionKind,
         strike: f64,
         cache: Option<&TerminalPrices>,
-    ) -> Result<f64> {
+    ) -> Result<ContractPrice> {
         let Some(entry) = cache.and_then(|c| c.for_scoring(self.expiry.index, self.min_tree_steps))
         else {
-            return self.price(kind, strike);
+            return Ok(self.contract_prices(kind, strike, None)?.0);
         };
         if let Some(price) = entry.get(kind, strike) {
             return Ok(price);
         }
-        self.price_with_tree(kind, strike, Some(&entry.tree))
+        Ok(self.contract_prices(kind, strike, Some(&entry.tree))?.0)
     }
 
-    fn price_with_tree(
+    // Terminal prices are shared across views. Both legs always use contract units.
+    fn contract_prices(
         &self,
         kind: OptionKind,
         strike: f64,
         tree: Option<&ExerciseTree>,
-    ) -> Result<f64> {
-        let x = self.strike_ratio(strike)?;
-        let european = self.european_at_ratio(kind, x)?;
-        if self.expiry.surface.spec().is_american() {
-            self.american_price(kind, strike, x, european, tree)
-        } else {
-            Ok(european)
-        }
+    ) -> Result<(ContractPrice, f64)> {
+        let (price, european) = self.price_legs(kind, strike, Coordinate::Price, tree)?;
+        Ok((ContractPrice::new(price), european))
     }
 
     /// Price (kind, strike coordinate) pairs in input order, including repeats.
@@ -217,9 +213,9 @@ impl<'a> Pricer<'a> {
 
     // Only an explicit zero strike may map to zero. Distribution thresholds
     // use the same coordinate transform but allow values outside the support.
-    fn strike_ratio(&self, strike: f64) -> Result<f64> {
-        let x = self.coordinate.ratio(strike, self.expiry.forward());
-        match self.coordinate {
+    fn strike_ratio(&self, strike: f64, coordinate: Coordinate) -> Result<f64> {
+        let x = coordinate.ratio(strike, self.expiry.forward());
+        match coordinate {
             Coordinate::Price => {
                 non_negative("strike", strike)?;
                 if strike > 0.0 {
@@ -239,10 +235,11 @@ impl<'a> Pricer<'a> {
     /// Price assuming European exercise, independent of the tree size.
     /// Uses the same strike checks as [`Self::price`].
     pub fn european_price(&self, kind: OptionKind, strike: f64) -> Result<f64> {
-        self.european_at_ratio(kind, self.strike_ratio(strike)?)
+        let x = self.strike_ratio(strike, self.coordinate)?;
+        self.european_at_ratio(kind, x, self.coordinate)
     }
 
-    fn european_at_ratio(&self, kind: OptionKind, x: f64) -> Result<f64> {
+    fn european_at_ratio(&self, kind: OptionKind, x: f64, coordinate: Coordinate) -> Result<f64> {
         let surface = self.expiry.surface;
         let curve = surface.curve(self.expiry.index);
         let left = curve.breaks()[0];
@@ -254,7 +251,7 @@ impl<'a> Pricer<'a> {
         };
         // Resolve the zero boundary in solver units, before premium scaling.
         let normalized = surface.resolve_zero(normalized);
-        let price = match self.coordinate {
+        let price = match coordinate {
             Coordinate::Price => self.premium_scale() * normalized,
             _ => normalized,
         };
@@ -265,27 +262,31 @@ impl<'a> Pricer<'a> {
     /// The contract price less its European equivalent, including any intrinsic-value floor.
     /// Zero for European contracts after [strike validation](Self::price).
     pub fn early_exercise_premium(&self, kind: OptionKind, strike: f64) -> Result<f64> {
-        let x = self.strike_ratio(strike)?;
         if !self.expiry.surface.spec().is_american() {
+            self.strike_ratio(strike, self.coordinate)?;
             return Ok(0.0);
         }
-        let european = self.european_at_ratio(kind, x)?;
-        Ok(self.american_price(kind, strike, x, european, None)? - european)
+        let (price, european) = self.price_legs(kind, strike, self.coordinate, None)?;
+        Ok(price - european)
     }
 
-    fn american_price(
+    fn price_legs(
         &self,
         kind: OptionKind,
         strike: f64,
-        x: f64,
-        european: f64,
+        coordinate: Coordinate,
         tree: Option<&ExerciseTree>,
-    ) -> Result<f64> {
+    ) -> Result<(f64, f64)> {
+        let x = self.strike_ratio(strike, coordinate)?;
+        let european = self.european_at_ratio(kind, x, coordinate)?;
+        if !self.expiry.surface.spec().is_american() {
+            return Ok((european, european));
+        }
         let surface = self.expiry.surface;
         let j = self.expiry.index;
         let forward = self.expiry.forward();
         // The tree, dividends and intrinsic-value floor all use contract units.
-        let (strike, scale) = match self.coordinate {
+        let (strike, scale) = match coordinate {
             Coordinate::Price => (strike, 1.0),
             _ => {
                 let k = x * forward;
@@ -297,7 +298,8 @@ impl<'a> Pricer<'a> {
         };
         let tree = tree.unwrap_or_else(|| self.exercise_tree());
         let sigma = surface.exercise_iv(j, strike);
-        Self::exercise_price(tree, kind, strike, sigma, european, scale)
+        let price = Self::exercise_price(tree, kind, strike, sigma, european, scale)?;
+        Ok((price, european))
     }
 
     fn exercise_price(
@@ -353,10 +355,10 @@ impl<'a> CalendarPricers<'a> {
         kind: OptionKind,
         strike: f64,
         mut cache: Option<&mut TerminalPrices>,
-    ) -> Result<f64> {
+    ) -> Result<ContractPrice> {
         let even = self.even.audit_price(kind, strike, cache.as_deref_mut())?;
         let odd = self.odd.audit_price(kind, strike, cache)?;
-        Ok(even.midpoint(odd))
+        Ok(ContractPrice::new(even.value().midpoint(odd.value())))
     }
 
     pub(crate) const DEFAULT_TOLERANCE: f64 = 1e-3;
@@ -373,7 +375,7 @@ impl<'a> CalendarPricers<'a> {
         tolerance: f64,
         maximum: f64,
         mut cache: Option<&mut TerminalPrices>,
-    ) -> Result<(f64, f64)> {
+    ) -> Result<(ContractPrice, ContractPrice)> {
         let near = self
             .coarse
             .audit_price(kind, strike, cache.as_deref_mut())?;
@@ -383,7 +385,7 @@ impl<'a> CalendarPricers<'a> {
         // A coarse tree can reverse the sign of a small inversion. Allow
         // one tolerance of lattice error on each leg before screening out
         // a pair that could cross the limit or beat an existing violation.
-        if near - far >= maximum.max(tolerance) - 2. * tolerance {
+        if near.value() - far.value() >= maximum.max(tolerance) - 2. * tolerance {
             return Ok((
                 self.refined(kind, strike, cache.as_deref_mut())?,
                 later.refined(kind, strike, cache)?,
@@ -394,7 +396,13 @@ impl<'a> CalendarPricers<'a> {
 
     /// Reprice over the observed inversion, using the actual change in
     /// contract units when the Black price bounds require a shorter step.
-    pub(crate) fn slope(&self, kind: OptionKind, strike: f64, price: f64, gap: f64) -> Result<f64> {
+    pub(crate) fn slope(
+        &self,
+        kind: OptionKind,
+        strike: f64,
+        price: ContractPrice,
+        gap: f64,
+    ) -> Result<f64> {
         let expiry = self.even.expiry;
         let scale = self.even.premium_scale();
         let call = self.even.european_price(OptionKind::Call, strike)?;
@@ -409,7 +417,7 @@ impl<'a> CalendarPricers<'a> {
             Pricer::exercise_price(p.exercise_tree(), kind, strike, sigma, european + step, 1.)
         };
         let moved = bumped(&self.even)?.midpoint(bumped(&self.odd)?);
-        let slope = (moved - price) / step;
+        let slope = (moved - price.value()) / step;
         if !slope.is_finite() {
             bail!(UnfoldError::solver_failure(
                 "nonfinite calendar price sensitivity"
@@ -435,7 +443,7 @@ fn calendar_step(call: f64, scale: f64, x: f64, maturity: f64, gap: f64) -> Opti
             if !(lower < trial && trial < scale) || trial == call {
                 return None;
             }
-            let sigma = Surface::usable_iv(x, trial / scale, maturity)?;
+            let sigma = Surface::usable_iv(x, NormalizedCall::new(trial / scale), maturity)?;
             Some((trial - call, sigma))
         })
 }

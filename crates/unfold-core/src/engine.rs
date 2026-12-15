@@ -35,6 +35,7 @@ use crate::carry::CarryConfig;
 use crate::chain::ContractSpec;
 use crate::chain::OptionChain;
 use crate::chain::OptionKind;
+use crate::chain::PreparedChain;
 use crate::error::Result;
 use crate::error::ResultContextExt;
 use crate::error::UnfoldError;
@@ -191,20 +192,24 @@ pub fn evaluate_quote_fit(
     tol_ticks: f64,
 ) -> Result<QuoteFitMetrics> {
     non_negative("tol_ticks", tol_ticks)?;
-    chain.validate_for(surface.spec())?;
-    evaluate_validated(surface, chain, tol_ticks, None)
+    let prepared = chain.prepare_for(surface.spec())?;
+    evaluate_validated(surface, &prepared, tol_ticks, None)
 }
 
 fn evaluate_validated(
     surface: &Surface,
-    chain: &OptionChain,
+    chain: &PreparedChain<'_>,
     tol_ticks: f64,
     cache: Option<&TerminalPrices>,
 ) -> Result<QuoteFitMetrics> {
     let selection = surface.resolved_quote_selection();
     let mut errors = SpreadErrors::default();
     let calendar = &surface.carry().calendar;
-    for (i, expiry) in chain.expiries.iter().enumerate() {
+    // Accumulate errors and report the first failed quote in caller order.
+    let mut expiries: Vec<_> = chain.expiries.iter().collect();
+    expiries.sort_unstable_by_key(|expiry| expiry.input_index);
+    for expiry in expiries {
+        let i = expiry.input_index;
         let Some((j, fitted)) = surface.expiries().enumerate().find(|(j, e)| {
             expiry.matches_maturity(e.maturity())
                 && calendar
@@ -215,18 +220,21 @@ fn evaluate_validated(
             continue;
         };
         let pricer = fitted.pricer();
-        for (q, quote) in expiry.quotes.iter().enumerate() {
+        for (q, quote) in chain.rows[expiry.rows.clone()].iter().enumerate() {
             if !selection[j].includes(quote.kind, quote.strike / fitted.forward()) {
                 continue;
             }
-            let (Some(bid), Some(ask)) = (quote.bid, quote.ask) else {
+            let Some(spread) = quote.raw_spread() else {
                 continue;
             };
             let price = pricer
                 .scoring_price(quote.kind, quote.strike, cache)
-                .with_context(|| format!("pricing expiries[{i}].quotes[{q}]"))?;
-            let outside = (bid - price).max(price - ask).max(0.0);
-            errors.record(outside, quote.tick.unwrap_or(chain.tick), tol_ticks);
+                .with_context(|| format!("pricing expiries[{i}].quotes[{q}]"))?
+                .value();
+            let outside = (spread.bid.value() - price)
+                .max(price - spread.ask.value())
+                .max(0.0);
+            errors.record(outside, quote.tick, tol_ticks);
         }
     }
     errors.metrics()
@@ -379,7 +387,7 @@ impl Engine {
             let t0 = Instant::now();
             let report = audit_validated(
                 &surface,
-                Some(input),
+                Some(chain),
                 crate::audit::DEFAULT_SHAPE_TOLERANCE,
                 CalendarPricers::DEFAULT_TOLERANCE,
                 cache.as_mut(),
@@ -390,7 +398,7 @@ impl Engine {
             None
         };
         let t0 = Instant::now();
-        let quote_fit = evaluate_validated(&surface, input, 1e-4, cache.as_ref())?;
+        let quote_fit = evaluate_validated(&surface, chain, 1e-4, cache.as_ref())?;
         timing.quote_fit = t0.elapsed();
         timing.total = start.elapsed();
 
