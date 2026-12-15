@@ -20,6 +20,7 @@ use std::f64::consts::FRAC_1_SQRT_2;
 use std::f64::consts::PI;
 
 use crate::chain::OptionKind;
+use crate::prices::NormalizedCall;
 
 const INV_SQRT_2PI: f64 = 0.3989422804014327; // 1 / sqrt(2 * pi)
 
@@ -110,7 +111,7 @@ pub(crate) fn black_price(
 
 /// Invert a normalized call to s = σ√T. Allow rounding at intrinsic value.
 /// Return NaN outside the usable price range or too close to the upper bound.
-pub(crate) fn implied_s_from_normalized_call(x: f64, c: f64) -> f64 {
+fn implied_s_from_normalized_call(x: f64, c: f64) -> f64 {
     if !(x.is_finite() && c.is_finite()) || x <= 0.0 {
         return f64::NAN;
     }
@@ -192,11 +193,11 @@ impl BlackTerms {
 
 /// Invert normalized call price `c(x, sigma^2 T) -> annualized implied volatility sigma`.
 #[inline]
-pub(crate) fn implied_vol_from_normalized_call(x: f64, c: f64, t: f64) -> f64 {
+pub(crate) fn implied_vol_from_normalized_call(x: f64, c: NormalizedCall, t: f64) -> f64 {
     if t <= 0.0 {
         return f64::NAN;
     }
-    implied_s_from_normalized_call(x, c) / t.sqrt()
+    implied_s_from_normalized_call(x, c.value()) / t.sqrt()
 }
 
 #[cfg(test)]

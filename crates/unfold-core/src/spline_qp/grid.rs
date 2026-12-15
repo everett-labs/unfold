@@ -16,38 +16,48 @@
 use exn::bail;
 
 use super::SplineConfig;
+use super::quotes::ExpiryObservations;
 use super::quotes::Observation;
-use crate::chain::PreparedChain;
+use crate::chain::DeliverySlice;
 use crate::error::Result;
 use crate::error::UnfoldError;
 use crate::statistics::median;
 
-pub(super) struct Grid {
-    pub(super) knots: Vec<f64>,
-    pub(super) power: f64,
-    pub(super) rate: f64,
+pub(super) struct DeliveryGrid {
+    left: f64,
+    right: f64,
+    power: f64,
+    rate: f64,
 }
 
-pub(super) fn grids(
-    chain: &PreparedChain<'_>,
-    observations: &[Vec<Observation>],
-    widths: &[f64],
-    cfg: &SplineConfig,
-) -> Result<Vec<Grid>> {
-    let mut grids = Vec::with_capacity(widths.len());
-    for delivery in chain.calendar.groups() {
-        let group = delivery.expiries();
+#[derive(Clone)]
+pub(super) struct Grid {
+    pub knots: Vec<f64>,
+    pub power: f64,
+    pub rate: f64,
+}
+
+impl DeliveryGrid {
+    pub(super) fn build<'a>(
+        group: DeliverySlice<'a, ExpiryObservations>,
+        ticks: DeliverySlice<'a, f64>,
+        cfg: &SplineConfig,
+    ) -> Result<impl Iterator<Item = Result<(usize, Grid, f64)>> + use<'a>> {
+        assert!(std::ptr::eq(group.group(), ticks.group()));
         // The widest of the robust near-forward widths anchors both wings.
         // Retain the core's wing margins, but never truncate a selected strike.
-        let w = group.iter().map(|&j| widths[j]).fold(0., f64::max);
+        let w = group
+            .iter()
+            .map(|(_, expiry)| expiry.width)
+            .fold(0., f64::max);
         let mut left = -(2.5 * w).clamp(0.45, 4.6);
         let mut right = (2.2 * w).clamp(0.45, 2.);
-        for &j in group {
-            for q in &observations[j] {
+        for (index, expiry) in group.iter() {
+            for q in &expiry.rows {
                 let k = q.x.ln();
                 if !k.is_finite() {
                     bail!(UnfoldError::invalid_input(format!(
-                        "invalid log strike at expiry {j}"
+                        "invalid log strike at expiry {index}"
                     )));
                 }
                 left = left.min(k - 0.12);
@@ -58,9 +68,9 @@ pub(super) fn grids(
         // A fixed ATM volatility can make a deep put nearly worthless,
         // forcing its actual price into a density spike at the join.
         // For a common tail use the longest expiry of this delivery.
-        let last = *group.last().unwrap();
+        let (_, last) = group.last();
         let power = cfg.left_tail_alpha.unwrap_or_else(|| {
-            put_power(&observations[last])
+            put_power(&last.rows)
                 .unwrap_or_else(|| tail_elasticity(-left, w))
                 .clamp(2., 35.)
         });
@@ -70,31 +80,64 @@ pub(super) fn grids(
         if !power.is_finite() || !rate.is_finite() {
             bail!(UnfoldError::invalid_input("unresolved tail slopes"));
         }
-        for &j in group {
-            let quotes = &observations[j];
-            let paired = Observation::has_spread;
-            let two_sided = quotes.iter().any(paired);
-            let mut active: Vec<_> = quotes
-                .iter()
-                .filter(|q| !two_sided || paired(q))
-                .map(|q| q.x.ln())
-                .collect();
-            // Observations are already ordered by normalized strike.
-            active.dedup();
-            let knots = breakpoints(left, right, widths[j], &active, cfg.max_intervals);
-            if knots[0] <= 0.
-                || !knots.last().unwrap().is_finite()
-                || !knots.windows(2).all(|p| p[0] < p[1])
-            {
-                bail!(UnfoldError::invalid_input(format!(
-                    "unresolved spline intervals at expiry {j}"
-                )));
-            }
-            grids.push((j, Grid { knots, power, rate }));
-        }
+        let delivery = Self {
+            left,
+            right,
+            power,
+            rate,
+        };
+        // Width estimation guarantees a usable midpoint in every delivery.
+        // Empty maturities borrow only their own delivery's finest tick.
+        let finest_tick = ticks
+            .iter()
+            .map(|(_, &tick)| tick)
+            .fold(f64::INFINITY, f64::min);
+        let max_intervals = cfg.max_intervals;
+        Ok(group
+            .iter()
+            .zip(ticks.iter())
+            .map(move |((index, expiry), (_, &tick))| {
+                let grid = delivery.grid(index, expiry, max_intervals)?;
+                let tick = if expiry.rows.is_empty() {
+                    finest_tick
+                } else {
+                    tick
+                };
+                Ok((index, grid, tick))
+            }))
     }
-    grids.sort_unstable_by_key(|(j, _)| *j);
-    Ok(grids.into_iter().map(|(_, grid)| grid).collect())
+
+    fn grid(
+        &self,
+        index: usize,
+        expiry: &ExpiryObservations,
+        max_intervals: usize,
+    ) -> Result<Grid> {
+        let quotes = &expiry.rows;
+        let paired = Observation::has_spread;
+        let two_sided = quotes.iter().any(paired);
+        let mut active: Vec<_> = quotes
+            .iter()
+            .filter(|q| !two_sided || paired(q))
+            .map(|q| q.x.ln())
+            .collect();
+        // Observations are already ordered by normalized strike.
+        active.dedup();
+        let knots = breakpoints(self.left, self.right, expiry.width, &active, max_intervals);
+        if knots[0] <= 0.
+            || !knots.last().unwrap().is_finite()
+            || !knots.windows(2).all(|p| p[0] < p[1])
+        {
+            bail!(UnfoldError::invalid_input(format!(
+                "unresolved spline intervals at expiry {index}"
+            )));
+        }
+        Ok(Grid {
+            knots,
+            power: self.power,
+            rate: self.rate,
+        })
+    }
 }
 
 // Theil-Sen slope from at most eight outer two-sided puts. At least
@@ -103,7 +146,7 @@ pub(super) fn grids(
 fn put_power(quotes: &[Observation]) -> Option<f64> {
     let mut prices = quotes
         .iter()
-        .filter_map(|q| Some((q.x.ln(), q.otm_put?.ln())))
+        .filter_map(|q| Some((q.x.ln(), q.otm_put?.value().ln())))
         .filter(|(_, y)| y.is_finite())
         .collect::<Vec<_>>();
     prices.sort_unstable_by(|a, b| a.0.total_cmp(&b.0).then(a.1.total_cmp(&b.1)));

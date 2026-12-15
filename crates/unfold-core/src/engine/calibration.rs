@@ -40,6 +40,7 @@ use crate::error::ResultContextExt;
 use crate::error::UnfoldError;
 use crate::prices::ExercisePremium;
 use crate::prices::ExercisePremiums;
+use crate::spline_qp::CalendarCut;
 use crate::spline_qp::Probe;
 use crate::spline_qp::SplineSolution;
 use crate::spline_qp::Surface;
@@ -50,7 +51,7 @@ pub(super) struct Calibration<'a> {
     pub config: &'a FitConfig,
     pub selection: Vec<ResolvedQuoteSelection>,
     pub anchor: Option<&'a Surface>,
-    pub calendar_cuts: Vec<(usize, usize, f64)>,
+    pub calendar_cuts: Vec<CalendarCut>,
     pub timing: &'a mut Timing,
 }
 
@@ -100,13 +101,14 @@ impl<'a> Calibration<'a> {
             && self.chain.spec.is_futures()
             && !self.chain.spec.is_futures_style_margin()
         {
-            let ranges = self.chain.expiry_rows().collect::<Vec<_>>();
             for group in self.chain.calendar.groups() {
                 let has_otm = group.expiries().iter().any(|&j| {
-                    self.chain.rows[ranges[j].clone()].iter().any(|r| {
-                        r.raw_spread().is_some()
-                            && self.selection[j].includes(r.kind, r.strike / carry.f[j])
-                    })
+                    self.chain.rows[self.chain.expiries[j].rows.clone()]
+                        .iter()
+                        .any(|r| {
+                            r.raw_spread().is_some()
+                                && self.selection[j].includes(r.kind, r.strike / carry.f[j])
+                        })
                 });
                 if !has_otm {
                     for &j in group.expiries() {
@@ -414,12 +416,12 @@ impl<'a> Calibration<'a> {
         let start = Instant::now();
         let market = TreeMarket::new(surface.carry(), &surface);
         let steps = surface.default_min_tree_steps;
-        let ranges = self.chain.expiry_rows().collect::<Vec<_>>();
         let batches = self.chain.map_expiries(|j| {
             let pricer = surface.expiry(j).unwrap().pricer();
             let mut entry = TerminalTree::new(market.for_expiry(j, steps));
-            let mut premiums = Vec::with_capacity(ranges[j].len());
-            for row in &self.chain.rows[ranges[j].clone()] {
+            let rows = &self.chain.rows[self.chain.expiries[j].rows.clone()];
+            let mut premiums = Vec::with_capacity(rows.len());
+            for row in rows {
                 premiums.push(
                     pricer
                         .effective_premium(row.kind, row.strike, &mut entry)

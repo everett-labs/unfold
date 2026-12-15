@@ -17,7 +17,7 @@
 use std::collections::BTreeMap;
 
 use super::ContractSpec;
-use super::ExpiryQuotes;
+use super::PreparedExpiry;
 use super::UnderlyingKind;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -41,17 +41,19 @@ pub(crate) enum DeliveryKey {
 
 impl DeliveryKey {
     /// Scoring and anchoring identify the same contracts, but match time differently.
-    pub(crate) fn matches_contract(&self, spec: ContractSpec, expiry: &ExpiryQuotes) -> bool {
-        match (self, spec.underlying(), expiry.delivery.as_deref()) {
+    pub(crate) fn matches_contract(&self, spec: ContractSpec, expiry: &PreparedExpiry<'_>) -> bool {
+        match (self, spec.underlying(), expiry.delivery) {
             (Self::Spot, UnderlyingKind::Spot, _) => true,
             (Self::Named(id), UnderlyingKind::Futures, Some(other)) => id == other,
-            (Self::Unnamed { label, .. }, UnderlyingKind::Futures, None) => *label == expiry.label,
+            (Self::Unnamed { label, .. }, UnderlyingKind::Futures, None) => {
+                label.as_deref() == expiry.label
+            }
             _ => false,
         }
     }
 
     /// Only an independent future with no label needs its original maturity to roll.
-    fn matches_anchor(&self, spec: ContractSpec, expiry: &ExpiryQuotes) -> bool {
+    fn matches_anchor(&self, spec: ContractSpec, expiry: &PreparedExpiry<'_>) -> bool {
         self.matches_contract(spec, expiry)
             && match self {
                 Self::Unnamed {
@@ -60,6 +62,53 @@ impl DeliveryKey {
                 } => expiry.matches_maturity(*maturity),
                 _ => true,
             }
+    }
+}
+
+/// Consecutive expiries in one delivery, in maturity order.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub(crate) struct DeliveryPair {
+    earlier: usize,
+    later: usize,
+}
+
+impl DeliveryPair {
+    pub(crate) fn earlier(self) -> usize {
+        self.earlier
+    }
+
+    pub(crate) fn later(self) -> usize {
+        self.later
+    }
+}
+
+/// A nonempty view of expiry data in one delivery, retaining chain indices.
+pub(crate) struct DeliverySlice<'a, T> {
+    group: &'a DeliveryGroup,
+    all: &'a [T],
+}
+
+impl<'a, T> DeliverySlice<'a, T> {
+    pub(crate) fn group(&self) -> &'a DeliveryGroup {
+        self.group
+    }
+
+    pub(crate) fn len(&self) -> usize {
+        self.group.expiries.len()
+    }
+
+    pub(crate) fn get(&self, local: usize) -> (usize, &'a T) {
+        let index = self.group.expiries[local];
+        (index, &self.all[index])
+    }
+
+    pub(crate) fn last(&self) -> (usize, &'a T) {
+        self.get(self.len() - 1)
+    }
+
+    pub(crate) fn iter(&self) -> impl Iterator<Item = (usize, &'a T)> + 'a + use<'a, T> {
+        let all = self.all;
+        self.group.expiries.iter().map(move |&i| (i, &all[i]))
     }
 }
 
@@ -92,8 +141,15 @@ impl DeliveryGroup {
         &self.expiries[1..]
     }
 
-    pub(crate) fn calendar_pairs(&self) -> impl Iterator<Item = (usize, usize)> + '_ {
-        self.expiries.windows(2).map(|pair| (pair[0], pair[1]))
+    pub(crate) fn slice<'a, T>(&'a self, all: &'a [T]) -> DeliverySlice<'a, T> {
+        DeliverySlice { group: self, all }
+    }
+
+    pub(crate) fn calendar_pairs(&self) -> impl Iterator<Item = DeliveryPair> + '_ {
+        self.expiries.windows(2).map(|pair| DeliveryPair {
+            earlier: pair[0],
+            later: pair[1],
+        })
     }
 
     pub(crate) fn display_name(&self) -> String {
@@ -111,12 +167,12 @@ impl DeliveryGroup {
 pub(crate) struct DeliveryCalendar {
     groups: Vec<DeliveryGroup>,
     expiry_group: Vec<DeliveryGroupId>,
-    pairs: Vec<(usize, usize)>,
+    pairs: Vec<DeliveryPair>,
     skipped_pairs: usize,
 }
 
 impl DeliveryCalendar {
-    pub(super) fn new(spec: ContractSpec, expiries: &[&ExpiryQuotes]) -> Self {
+    pub(super) fn new(spec: ContractSpec, expiries: &[PreparedExpiry<'_>]) -> Self {
         let mut groups = Vec::new();
         let mut expiry_group = Vec::with_capacity(expiries.len());
         let mut spot = None;
@@ -131,7 +187,7 @@ impl DeliveryCalendar {
                 });
                 next
             };
-            let id = match (spec.underlying(), expiry.delivery.as_deref()) {
+            let id = match (spec.underlying(), expiry.delivery) {
                 (UnderlyingKind::Spot, _) => {
                     *spot.get_or_insert_with(|| create_group(DeliveryKey::Spot))
                 }
@@ -139,7 +195,7 @@ impl DeliveryCalendar {
                     .entry(name)
                     .or_insert_with(|| create_group(DeliveryKey::Named(name.to_owned()))),
                 (UnderlyingKind::Futures, None) => create_group(DeliveryKey::Unnamed {
-                    label: expiry.label.clone(),
+                    label: expiry.label.map(str::to_owned),
                     maturity: expiry.maturity,
                 }),
             };
@@ -154,7 +210,10 @@ impl DeliveryCalendar {
             .collect();
         pairs.sort_unstable();
         // A comparison spanning another delivery does not cover either adjacent transition.
-        let adjacent = pairs.iter().filter(|&&(j, k)| k == j + 1).count();
+        let adjacent = pairs
+            .iter()
+            .filter(|pair| pair.later == pair.earlier + 1)
+            .count();
         let skipped_pairs = expiries.len() - 1 - adjacent;
         Self {
             groups,
@@ -176,7 +235,7 @@ impl DeliveryCalendar {
         self.group(self.expiry_group[expiry])
     }
 
-    pub(crate) fn pairs(&self) -> &[(usize, usize)] {
+    pub(crate) fn pairs(&self) -> &[DeliveryPair] {
         &self.pairs
     }
 
@@ -187,7 +246,7 @@ impl DeliveryCalendar {
     pub(crate) fn matching_group(
         &self,
         spec: ContractSpec,
-        expiry: &ExpiryQuotes,
+        expiry: &PreparedExpiry<'_>,
     ) -> Option<DeliveryGroupId> {
         self.groups
             .iter()

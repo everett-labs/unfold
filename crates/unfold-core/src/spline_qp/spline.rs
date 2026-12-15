@@ -16,6 +16,7 @@
 //! knot values linearly, so a single inequality per knot covers all K.
 use super::qp::Qp;
 use super::qp::Row;
+use crate::prices::NormalizedCall;
 
 #[derive(Clone, Debug)]
 struct Axis {
@@ -351,6 +352,10 @@ impl Curve {
     }
     pub(crate) fn tails(&self) -> (f64, f64) {
         (self.axis.power, self.axis.rate)
+    }
+
+    pub(crate) fn normalized_call(&self, x: f64) -> NormalizedCall {
+        NormalizedCall::new(self.call(x))
     }
 
     pub fn call(&self, x: f64) -> f64 {

@@ -20,6 +20,7 @@ use exn::bail;
 
 use super::CarryConfig;
 use super::futures_discount_prior;
+use crate::chain::DeliverySlice;
 use crate::chain::OptionKind;
 use crate::chain::PreparedChain;
 use crate::chain::StrikePair;
@@ -685,7 +686,7 @@ pub(super) fn collect(
     // the raw seed may have come from a rejected quote.
     let mut anchors: Vec<_> = estimates.iter().flatten().copied().collect();
     if chain.spec.is_futures() {
-        let mut references = futures_references(chain, estimates)?;
+        let mut references = futures_references(chain, &estimates)?;
         for group in chain.calendar.groups() {
             let ForwardReference::SpotFallback(spot) = references[group.first_expiry()] else {
                 continue;
@@ -778,10 +779,10 @@ fn exercise_windows(chain: &PreparedChain<'_>, slices: &[ParitySlice]) -> Vec<Ex
         for call in calls {
             // Immediately before exercise C = S - D Kc. Immediately after
             // payment P = D Kp - S + PV. Check both verticals at this discount.
-            let discount = (spot - call.price) / call.strike;
+            let discount = (spot - call.price.value()) / call.strike;
             let support = call.support(discount);
             for put in &puts {
-                let payment_pv = put.price + spot - discount * put.strike;
+                let payment_pv = put.price.value() + spot - discount * put.strike;
                 let confidence = support * put.support(discount);
                 if discount > 0. && payment_pv > 0. && confidence > 0. {
                     windows.push(ExerciseWindow {
@@ -800,7 +801,7 @@ fn exercise_windows(chain: &PreparedChain<'_>, slices: &[ParitySlice]) -> Vec<Ex
 
 struct ExerciseWing {
     strike: f64,
-    price: f64,
+    price: RawPrice,
     noise: f64,
     plateau: f64,
     verticals: Vec<Vertical>,
@@ -880,12 +881,12 @@ fn exercise_wings(
         else {
             continue;
         };
-        let price = spread.midpoint().value();
+        let price = spread.midpoint();
         // A rise smaller than the combined quote uncertainty is weak evidence of onset.
         let uncertainty = (0.5 * before.width())
             .hypot(previous_tick)
             .hypot((0.5 * spread.width()).hypot(row.tick));
-        let onset = smoothstep(price - before.midpoint().value(), 0., uncertainty);
+        let onset = smoothstep(price.value() - before.midpoint().value(), 0., uncertainty);
         // A weak onset leaves room for the next match. An informative
         // contradiction consumes its share even when persistence or a vertical fails.
         let evidence = strength * onset;
@@ -1072,7 +1073,7 @@ impl DiscountScreen {
             .filter_map(|&pair| {
                 let leg = |i| {
                     let quote = ContinuationEvidence::new(&chain.rows[i], floor.as_ref());
-                    let strip = |v: RawPrice| v.strip_exercise(stage.at(i)).value();
+                    let strip = |v: RawPrice| v.strip_exercise(stage.at(i));
                     (
                         quote.bid.map(strip),
                         quote.ask.map(strip),
@@ -1083,20 +1084,19 @@ impl DiscountScreen {
                 let (cb, ca, cm, cw) = leg(pair.call);
                 let (pb, pa, pm, pw) = leg(pair.put);
                 let k = pair.strike;
-                let lower = cb.zip(pa).map(|(c, p)| c - p);
-                let upper = ca.zip(pb).map(|(c, p)| c - p);
+                let lower = cb.zip(pa).map(|(c, p)| c.value() - p.value());
+                let upper = ca.zip(pb).map(|(c, p)| c.value() - p.value());
                 // Compare before cancellation at the zero-forward boundary.
-                if ca
-                    .zip(pb)
-                    .is_some_and(|(c, p)| max_discount.mul_add(k, c) - p <= f64::EPSILON * p)
-                {
+                if ca.zip(pb).is_some_and(|(c, p)| {
+                    max_discount.mul_add(k, c.value()) - p.value() <= f64::EPSILON * p.value()
+                }) {
                     impossible = true;
                     return None;
                 }
                 let mid = cm.zip(pm);
                 let midpoint = mid.and_then(|((a, u), (b, v))| {
                     let weight = u * v;
-                    (weight.is_finite() && weight > 0.).then_some((a - b, weight))
+                    (weight.is_finite() && weight > 0.).then_some((a.value() - b.value(), weight))
                 });
                 if lower.is_none() && upper.is_none() && midpoint.is_none() {
                     return None;
@@ -1107,7 +1107,9 @@ impl DiscountScreen {
                 } else {
                     0.
                 };
-                let time_value = mid.map_or(0., |((a, u), (b, v))| a.min(b) * (u * v).sqrt());
+                let time_value = mid.map_or(0., |((a, u), (b, v))| {
+                    a.value().min(b.value()) * (u * v).sqrt()
+                });
                 Some((
                     pair,
                     Interval {
@@ -1193,7 +1195,7 @@ fn initial_references(
         estimates.push(estimate);
     }
     if chain.spec.is_futures() {
-        return futures_references(chain, estimates);
+        return futures_references(chain, &estimates);
     }
     let mut observed: Vec<_> = estimates.iter().flatten().copied().collect();
     if observed.is_empty() && chain.spot_ref.is_none() {
@@ -1212,34 +1214,39 @@ fn initial_references(
 
 fn futures_references(
     chain: &PreparedChain<'_>,
-    mut estimates: Vec<Option<f64>>,
+    estimates: &[Option<f64>],
 ) -> Result<Vec<ForwardReference>> {
-    // Fill gaps from the same delivery before considering the supplied spot.
+    let mut references = vec![None; estimates.len()];
     for group in chain.calendar.groups() {
-        let mut observed: Vec<_> = group
-            .expiries()
-            .iter()
-            .filter_map(|&j| estimates[j])
-            .collect();
-        if !observed.is_empty() {
-            let price = median(&mut observed);
-            for &j in group.expiries() {
-                estimates[j].get_or_insert(price);
-            }
+        for (j, reference) in delivery_references(group.slice(estimates), chain.spot_ref)? {
+            references[j] = Some(reference);
         }
     }
-    estimates
+    Ok(references
         .into_iter()
-        .enumerate()
-        .map(|(j, estimate)| match (estimate, chain.spot_ref) {
-            (Some(price), _) => Ok(ForwardReference::Observed(price)),
-            (None, Some(spot)) => Ok(ForwardReference::SpotFallback(spot)),
-            (None, None) => bail!(UnfoldError::insufficient_quotes(format!(
-                "{}: need a positive parity forward, public_forward or spot_ref",
-                chain.calendar.group_of(j).display_name()
-            ))),
-        })
-        .collect()
+        .map(|slot| slot.expect("each expiry belongs to a delivery"))
+        .collect())
+}
+
+/// Resolve gaps only from observations on this delivery, then from spot.
+fn delivery_references(
+    members: DeliverySlice<'_, Option<f64>>,
+    spot: Option<f64>,
+) -> Result<impl Iterator<Item = (usize, ForwardReference)>> {
+    let mut observed: Vec<_> = members.iter().filter_map(|(_, price)| *price).collect();
+    let fallback = if !observed.is_empty() {
+        ForwardReference::Observed(median(&mut observed))
+    } else if let Some(spot) = spot {
+        ForwardReference::SpotFallback(spot)
+    } else {
+        bail!(UnfoldError::insufficient_quotes(format!(
+            "{}: need a positive parity forward, public_forward or spot_ref",
+            members.group().display_name()
+        )));
+    };
+    Ok(members
+        .iter()
+        .map(move |(j, price)| (j, price.map_or(fallback, ForwardReference::Observed))))
 }
 
 /// At a daily price limit a published future can diverge from near-ATM
@@ -1346,15 +1353,14 @@ fn usable_future(
     forward: f64,
     floor_factor: f64,
 ) -> bool {
-    let usable = |i: usize, intrinsic: f64| {
+    let usable = |i: usize| {
         let row = &chain.rows[i];
+        let intrinsic = row.kind.intrinsic(forward, row.strike);
         row.ask
-            .is_none_or(|ask| ask.value() >= floor_factor * intrinsic.max(0.) - 2. * row.tick)
+            .is_none_or(|ask| ask.value() >= floor_factor * intrinsic - 2. * row.tick)
             && row.raw_spread().is_none_or(|s| s.width() <= 0.04 * forward)
     };
-    (pair.strike / forward).ln().abs() <= 0.08
-        && usable(pair.call, forward - pair.strike)
-        && usable(pair.put, pair.strike - forward)
+    (pair.strike / forward).ln().abs() <= 0.08 && usable(pair.call) && usable(pair.put)
 }
 
 #[cfg(test)]

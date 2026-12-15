@@ -45,12 +45,11 @@ pub(super) fn fit(
     times: &[f64],
     chain: &PreparedChain,
     cfg: &CarryConfig,
-    conflicts: &[f64],
     dividends: Option<&DividendSchedule>,
 ) -> Result<Estimates> {
     let spec = chain.spec;
     let problem = Problem {
-        pairs: scaled_pairs(data, conflicts, dividends),
+        pairs: scaled_pairs(data, dividends)?,
         data,
         times,
         spec,
@@ -80,20 +79,27 @@ pub(super) fn fit(
     ))
 }
 
+struct DeliveryForward<'a> {
+    group: &'a DeliveryGroup,
+    forward: f64,
+}
+
 struct SharedForwardState<'a> {
-    groups: &'a [DeliveryGroup],
-    forwards: Vec<f64>,
+    deliveries: Vec<DeliveryForward<'a>>,
     discounts: Vec<f64>,
 }
 
 impl<'a> SharedForwardState<'a> {
     fn new(data: &ParityData, times: &[f64], chain: &'a PreparedChain<'_>) -> Self {
-        let groups = chain.calendar.groups();
         Self {
-            groups,
-            forwards: groups
+            deliveries: chain
+                .calendar
+                .groups()
                 .iter()
-                .map(|group| data.slices[group.first_expiry()].reference.price() / data.price_scale)
+                .map(|group| DeliveryForward {
+                    group,
+                    forward: data.slices[group.first_expiry()].reference.price() / data.price_scale,
+                })
                 .collect(),
             discounts: times
                 .iter()
@@ -104,7 +110,7 @@ impl<'a> SharedForwardState<'a> {
 
     /// Equate linearized increments (A - F₀ D) / D₀ within each delivery.
     fn constrain(&self, cols: Columns, rows: &mut Constraints) {
-        for (group, &f) in self.groups.iter().zip(&self.forwards) {
+        for &DeliveryForward { group, forward: f } in &self.deliveries {
             let j = group.first_expiry();
             for &k in group.tail_expiries() {
                 let ratio = self.discounts[j] / self.discounts[k];
@@ -125,7 +131,7 @@ impl<'a> SharedForwardState<'a> {
     fn update(&mut self, cols: Columns, solution: &[f64]) -> bool {
         let forward = |j: usize| solution[cols.prepaid(j)] / solution[cols.discount(j)];
         let mut converged = true;
-        for (group, f) in self.groups.iter().zip(&mut self.forwards) {
+        for DeliveryForward { group, forward: f } in &mut self.deliveries {
             if group.tail_expiries().is_empty() {
                 continue;
             }
@@ -212,14 +218,13 @@ fn slope_weights(pairs: &[Interval]) -> Vec<f64> {
 
 fn scaled_pairs(
     data: &ParityData,
-    conflicts: &[f64],
     dividends: Option<&DividendSchedule>,
-) -> Vec<ScaledPair> {
+) -> Result<Vec<ScaledPair>> {
     let scale = data.price_scale;
     let mut pairs = Vec::with_capacity(data.slices.iter().map(|s| s.pairs.len()).sum());
     for (j, slice) in data.slices.iter().enumerate() {
         // Phase in the precision cap over one tick of widening per leg.
-        let blend = smoothstep(conflicts[j], 0.0, 1.0);
+        let blend = smoothstep(slice.measure_conflict()?, 0.0, 1.0);
         let dividend = dividends.map_or(0.0, |schedule| schedule.pv_steps[j]);
         // A discarded pair must not dilute the others under the 12-pair cap.
         let slope =
@@ -263,7 +268,7 @@ fn scaled_pairs(
             pair.weight *= expiry_weight;
         }
     }
-    pairs
+    Ok(pairs)
 }
 
 #[derive(Clone, Copy)]
@@ -883,7 +888,6 @@ mod tests {
     use crate::PremiumStyle::Upfront;
     use crate::Quote;
     use crate::carry::parity;
-    use crate::carry::solver::conflicts;
     use crate::prices::ExercisePremiums;
 
     #[test]
@@ -921,14 +925,7 @@ mod tests {
         let dividends = DividendSchedule::new(&[0.25], &[1.0], vec![0.0], 100.);
         let mut forward = |reliability| -> crate::Result<_> {
             data.slices[0].pairs.last_mut().unwrap().reliability = reliability;
-            let estimates = fit(
-                &data,
-                &[0.25],
-                &chain,
-                &cfg,
-                &conflicts(&data)?,
-                Some(&dividends),
-            )?;
+            let estimates = fit(&data, &[0.25], &chain, &cfg, Some(&dividends))?;
             Ok(estimates.prepaid[0] / estimates.discounts[0])
         };
         let rejected = forward(0.0)?;
@@ -1021,9 +1018,8 @@ mod tests {
             for _ in 0..2 {
                 let chain = input.prepare()?;
                 let data = parity::collect(&chain, ExercisePremiums::Unstripped, &cfg)?;
-                let conflicts = conflicts(&data)?;
                 let problem = Problem {
-                    pairs: scaled_pairs(&data, &conflicts, None),
+                    pairs: scaled_pairs(&data, None)?,
                     data: &data,
                     times: &times,
                     spec,
@@ -1034,7 +1030,7 @@ mod tests {
                 let solution =
                     fit_dividends(q, cols, spec, |cost| huber.solve("Huber reference", cost))?;
                 let reference = cols.estimates(&solution, data.price_scale);
-                let fitted = fit(&data, &times, &chain, &cfg, &conflicts, None)?;
+                let fitted = fit(&data, &times, &chain, &cfg, None)?;
                 assert!(reference.dividend_steps[1] > 1.0);
                 let value = reference.prepaid[1] - 100. * reference.discounts[1];
                 // Distance to the executable edge, signed towards the violated side.
@@ -1089,12 +1085,11 @@ mod tests {
         let cfg = CarryConfig::default();
         let data = parity::collect(&chain, ExercisePremiums::Unstripped, &cfg)?;
         let times = &[0.02, 0.04];
-        let conflicts = crate::carry::solver::conflicts(&data)?;
-        let fitted = fit(&data, times, &chain, &cfg, &conflicts, None)?;
+        let fitted = fit(&data, times, &chain, &cfg, None)?;
 
         // Solve once more with the equality linearized at the fitted F and D.
         let problem = Problem {
-            pairs: scaled_pairs(&data, &conflicts, None),
+            pairs: scaled_pairs(&data, None)?,
             data: &data,
             times,
             spec,
@@ -1102,8 +1097,10 @@ mod tests {
         };
         let cols = problem.columns();
         let state = SharedForwardState {
-            groups: chain.calendar.groups(),
-            forwards: vec![fitted.prepaid[0] / fitted.discounts[0] / data.price_scale],
+            deliveries: vec![DeliveryForward {
+                group: &chain.calendar.groups()[0],
+                forward: fitted.prepaid[0] / fitted.discounts[0] / data.price_scale,
+            }],
             discounts: fitted.discounts,
         };
         let next = problem.solve_step(Some(&state))?;

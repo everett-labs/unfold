@@ -172,6 +172,38 @@ impl PriceDifference {
 pub(crate) struct NormalizedCall(f64);
 
 impl NormalizedCall {
+    pub fn new(value: f64) -> Self {
+        Self(value)
+    }
+
+    pub fn to_contract_call(self, scale: f64) -> EuropeanCall {
+        EuropeanCall(self.0 * scale)
+    }
+
+    pub fn value(self) -> f64 {
+        self.0
+    }
+}
+
+/// European-equivalent call premium in contract units.
+#[derive(Clone, Copy, PartialEq, PartialOrd)]
+pub(crate) struct EuropeanCall(f64);
+
+impl EuropeanCall {
+    pub fn value(self) -> f64 {
+        self.0
+    }
+}
+
+/// Premium under the fitted exercise style, in the same units as the quote.
+#[derive(Clone, Copy)]
+pub(crate) struct ContractPrice(f64);
+
+impl ContractPrice {
+    pub fn new(value: f64) -> Self {
+        Self(value)
+    }
+
     pub fn value(self) -> f64 {
         self.0
     }

@@ -428,7 +428,11 @@ pub(crate) fn estimate_carry(
     adjustment: Option<ExerciseAdjustment<'_>>,
     cfg: &CarryConfig,
 ) -> Result<CarryCurve> {
-    let expiries: Vec<_> = chain.expiries.iter().map(|e| e.label.clone()).collect();
+    let expiries: Vec<_> = chain
+        .expiries
+        .iter()
+        .map(|e| e.label.map(str::to_owned))
+        .collect();
     let times: Vec<_> = chain.expiries.iter().map(|e| e.maturity).collect();
     let spec = chain.spec;
     if spec.is_inverse() {
@@ -443,8 +447,7 @@ pub(crate) fn estimate_carry(
     });
     let dividends = adjustment.and_then(|a| a.carry.dividends());
     let data = parity::collect(chain, premiums, cfg)?;
-    let conflicts = solver::conflicts(&data)?;
-    let estimates = joint::fit(&data, &times, chain, cfg, &conflicts, dividends)?;
+    let estimates = joint::fit(&data, &times, chain, cfg, dividends)?;
     let sources = data
         .slices
         .iter()
@@ -513,7 +516,11 @@ fn linear_curve(
         (forwards[0], rates.clone(), rates.clone())
     };
     CarryCurve {
-        deliveries: chain.expiries.iter().map(|e| e.delivery.clone()).collect(),
+        deliveries: chain
+            .expiries
+            .iter()
+            .map(|e| e.delivery.map(str::to_owned))
+            .collect(),
         calendar: chain.calendar.clone(),
         expiries,
         times,

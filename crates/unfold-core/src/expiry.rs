@@ -32,7 +32,7 @@ use crate::spline_qp::Surface;
 use crate::validation::positive;
 
 /// Input coordinate shared by the pricer and the terminal distribution.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Coordinate {
     Price,
     Normalized,
