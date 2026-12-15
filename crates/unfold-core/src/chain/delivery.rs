@@ -106,7 +106,7 @@ impl<'a, T> DeliverySlice<'a, T> {
         self.get(self.len() - 1)
     }
 
-    pub(crate) fn iter(&self) -> impl Iterator<Item = (usize, &'a T)> + 'a {
+    pub(crate) fn iter(&self) -> impl Iterator<Item = (usize, &'a T)> + 'a + use<'a, T> {
         let all = self.all;
         self.group.expiries.iter().map(move |&i| (i, &all[i]))
     }
