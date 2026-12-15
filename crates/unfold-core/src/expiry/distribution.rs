@@ -34,13 +34,14 @@ pub(crate) fn resolve_density(value: f64) -> f64 {
 /// Queries start in price units. Use [`normalized()`](Self::normalized) for
 /// forward ratios or [`log_returns()`](Self::log_returns) for their natural logs.
 /// Each view uses the same European-equivalent curve, including for American
-/// options. Inverse contracts use the quote-currency forward measure under
-/// the model's unit coin discount factor.
+/// options. For inverse contracts, premiums are in coins, but the distribution
+/// describes the price of one coin in the quote currency. Probabilities use the
+/// quote currency's forward measure, assuming no discounting in coins.
 ///
 /// Density follows the fitted spline, treating negative knot values within
 /// the default shape tolerance (1e-6 in forward ratios) as zero. Probability and quantile queries
 /// integrate that density analytically, correcting for small deviations from unit mass due
-/// to solver tolerances. The first such query caches both tails at each knot.
+/// to solver tolerances.
 ///
 /// ```
 /// # fn example(expiry: unfold_core::Expiry<'_>) {

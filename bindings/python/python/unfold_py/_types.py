@@ -73,9 +73,11 @@ class _Chain(TypedDict):
 class OptionChain(_Chain, total=False):
     """A snapshot with a shared contract spec, default premium tick and distinct maturities.
 
-    Supply expiries in any order. The optional spot_ref guides carry estimation
-    in strike units, and label identifies the instrument. For a single American
-    spot expiry, spot_ref fixes the spot used for immediate exercise.
+    Supply expiries in any order. The optional label identifies the instrument in error messages.
+    If supplied, spot_ref must be a positive, finite spot price in strike units.
+    It guides carry estimation and can provide a fallback forward for futures
+    and inverse contracts. For a single American spot expiry, it fixes the spot
+    used for immediate exercise.
     """
 
     spot_ref: Optional[float]

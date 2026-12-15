@@ -176,9 +176,10 @@ pub struct AmericanCalendarWorst {
 ///
 /// For American spot options, `american_tol` sets a minimum tolerance in premium
 /// units. The tick floor uses the smallest quote tick across the input chain.
-/// Quotes without a tick inherit the chain default. Maturities must use the
-/// surface's valuation time and match within `1e-12` years. Without shared
-/// listed strikes at adjacent maturities, the fixed-strike check has no verdict.
+/// Quotes without a tick inherit the chain default. Measure maturities from the same
+/// valuation time. The fixed-strike check skips maturities that do not match the
+/// surface within `1e-12` years. Without shared listed strikes at adjacent
+/// maturities, the fixed-strike check has no verdict.
 ///
 /// # Errors
 ///

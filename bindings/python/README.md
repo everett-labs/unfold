@@ -7,7 +7,7 @@
 
 `unfold-py` turns option bids and asks into an arbitrage-free price surface and a risk-neutral distribution for each expiry. It runs on [unfold-core](https://docs.rs/unfold-core) with no third-party Python runtime dependencies.
 
-![Call and put spreads imply a 120-day forward of 98.59 and a 25.8% risk-neutral probability of finishing below 90.](https://raw.githubusercontent.com/everett-labs/unfold/main/docs/images/option-chain.png)
+![Call and put bids and asks imply a 120-day forward of $98.59 and a 25.8% risk-neutral probability of finishing below $90.](https://raw.githubusercontent.com/everett-labs/unfold/main/docs/images/option-chain.png)
 
 ## Installation
 

@@ -7,7 +7,7 @@
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="https://raw.githubusercontent.com/everett-labs/unfold/main/docs/images/option-chain-dark.png">
   <source media="(prefers-color-scheme: light)" srcset="https://raw.githubusercontent.com/everett-labs/unfold/main/docs/images/option-chain.png">
-  <img alt="Call and put spreads imply a 120-day forward of 98.59 and a 25.8% risk-neutral probability of finishing below 90." src="https://raw.githubusercontent.com/everett-labs/unfold/main/docs/images/option-chain.png">
+  <img alt="Call and put bids and asks imply a 120-day forward of $98.59 and a 25.8% risk-neutral probability of finishing below $90." src="https://raw.githubusercontent.com/everett-labs/unfold/main/docs/images/option-chain.png">
 </picture>
 
 ## Installation

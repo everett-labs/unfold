@@ -99,7 +99,7 @@ impl Surface {
         Ok(pythonize(py, &self.0.spec())?)
     }
 
-    /// Applied selection rule for repricing quotes on this surface.
+    /// The fitting and scoring rule. ``contract_default`` means deliveries use different rules.
     #[getter]
     fn quote_selection(&self) -> &'static str {
         unfold_bindings::quote_selection(&self.0)
@@ -232,8 +232,8 @@ impl Expiry {
         self.view().iv(strike.0).map_err(python_error)
     }
 
-    /// European-equivalent IV blended into a flat wing IV matched to the fitted smile at low time
-    /// value.
+    /// European-equivalent IV for a positive strike. At low time value, it blends
+    /// toward a flat wing IV adjusted to the fitted smile where possible.
     fn iv_smoothed(&self, strike: Number) -> PyResult<f64> {
         self.view().iv_smoothed(strike.0).map_err(python_error)
     }

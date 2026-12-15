@@ -34,7 +34,8 @@ pub enum ErrorKind {
     InsufficientQuotes,
     /// Invalid chain, contract specification, configuration or query argument.
     InvalidInput,
-    /// Underlying conic QP / LP solver failed to initialize or converge.
+    /// An optimization or calibration failed, produced a non-finite result, or
+    /// exhausted its iteration or refinement budget before converging.
     SolverFailure,
 }
 

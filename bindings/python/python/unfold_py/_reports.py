@@ -84,8 +84,9 @@ def carry_curve(data: dict[str, Any]) -> CarryCurve:
 class Diagnostics:
     """Fit counts, final solver status, quote errors and elapsed times.
 
-    The quote count includes all input rows before selection. The number of extra
-    fitting passes (american_iterations) is zero for European options.
+    The quote count includes all input rows before selection.
+    american_iterations counts early exercise adjustment passes after the
+    initial fit and is zero for European options.
     """
 
     n_expiries: int
@@ -101,7 +102,7 @@ class Timing:
     """Wall-clock milliseconds by stage across all fitting passes.
 
     The total includes overhead between stages, from preparation through quote evaluation.
-    The probe includes reference widths, grid construction and a smooth preliminary fit.
+    The probe covers estimating reference widths, building grids and fitting preliminary curves.
     """
 
     total_ms: float
@@ -149,8 +150,9 @@ class AuditReport:
 class ShapeAudit:
     """Shape checks for normalized European-equivalent call prices.
 
-    The curve must have finite values, slopes between -1 and 0, nonnegative
-    curvature and continuous price, slope and density at both tail joins.
+    The curve must have finite values. Within tolerance, slopes must lie between
+    -1 and 0, curvature must be nonnegative, and price, slope and density must
+    be continuous at both tail joins.
     """
 
     passed: bool

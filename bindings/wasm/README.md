@@ -6,7 +6,7 @@
 
 Unfold turns option bids and asks into an arbitrage-free price surface and a risk-neutral distribution for each expiry. Node.js and browsers share one Wasm binary powered by [unfold-core](https://crates.io/crates/unfold-core).
 
-<img src="https://raw.githubusercontent.com/everett-labs/unfold/main/docs/images/option-chain.png" alt="Call and put spreads imply a 120-day forward of 98.59 and a 25.8% risk-neutral probability of finishing below 90.">
+<img src="https://raw.githubusercontent.com/everett-labs/unfold/main/docs/images/option-chain.png" alt="Call and put bids and asks imply a 120-day forward of $98.59 and a 25.8% risk-neutral probability of finishing below $90.">
 
 ## Installation
 
@@ -99,7 +99,7 @@ npm run quickstart && npm run carry
 npm start
 ```
 
-`npm start` serves the Explorer at `http://127.0.0.1:4173/`. See the [bindings guide](https://github.com/everett-labs/unfold/tree/main/bindings) for tests.
+`npm start` serves the Explorer at `http://127.0.0.1:4173/`. See the [bindings guide](https://github.com/everett-labs/unfold/blob/main/bindings/README.md) for cross-language checks.
 
 ## License
 
