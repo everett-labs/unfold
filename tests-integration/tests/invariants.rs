@@ -34,6 +34,7 @@ use unfold_core::PremiumStyle;
 use unfold_core::PremiumStyle::FuturesStyle;
 use unfold_core::PremiumStyle::Upfront;
 use unfold_core::Quote;
+use unfold_core::evaluate_quote_fit;
 use unfold_core::unfold;
 use unfold_core::unfold_with;
 
@@ -432,16 +433,12 @@ fn futures_expiry(
     t: f64,
     forward: f64,
     vol: f64,
+    tick: f64,
 ) -> ExpiryQuotes {
     // The upfront discount curve is shared and smoothed across maturities.
     // Use a straight line through 1 so interleaving preserves the discount slope.
     // At zero rates the American and European futures prices coincide.
     let discount = 1. - rate * t;
-    let tick = match delivery {
-        "A" => DELIVERY_TICK,
-        "B" => 2. * DELIVERY_TICK,
-        _ => panic!("unknown delivery {delivery}"),
-    };
     let half_spread = tick / 2.;
     let mut e = ExpiryQuotes::new(t, Vec::new());
     e.delivery = Some(delivery.into());
@@ -494,6 +491,72 @@ fn futures_expiry(
 }
 
 #[test]
+fn widely_separated_futures_prices_preserve_each_delivery() -> TestResult {
+    // Futures-style margin settles daily, so the pricing discount is always one.
+    for (exercise, style, rate, borrow_forward) in [
+        (European, FuturesStyle, 0., false),
+        (European, FuturesStyle, 0., true),
+        (American, FuturesStyle, 0., false),
+        (European, Upfront, 0.05, false),
+        (American, Upfront, 0.05, false),
+    ] {
+        let spec = ContractSpec::linear_futures(exercise, style);
+        // Both expiries of each delivery share a single forward.
+        let delivery = |id, forward, vol, maturities: [f64; 2]| {
+            let tick = DELIVERY_TICK * forward / 100.;
+            let books = maturities.map(|t| futures_expiry(rate, spec, id, t, forward, vol, tick));
+            OptionChain::new(spec, tick, books.into())
+        };
+        let mut small = delivery("A", 1., 0.32, [0.25, 0.55]);
+        let large = delivery("B", 10_000_000., 0.16, [0.35, 0.70]);
+        if borrow_forward {
+            // A-0.25 must borrow from A-0.55 despite the nearer B-0.35.
+            let first = &mut small.expiries[0];
+            first.public_forward = None;
+            first.quotes.retain(|quote| quote.kind == Call);
+        }
+        let mut input = small.clone();
+        input.expiries.extend_from_slice(&large.expiries);
+        let joint = unfold(&input)?;
+        assert!(joint.audit.as_ref().ok_or("missing audit")?.passed);
+        assert_eq!(joint.surface.expiries().len(), 4);
+        let mut count = 0;
+        for single in [small, large] {
+            let separate = unfold(&single)?;
+            assert!(separate.audit.as_ref().ok_or("missing audit")?.passed);
+            assert_eq!(separate.surface.expiries().len(), 2);
+            for expiry in separate.surface.expiries() {
+                let combined = joint
+                    .surface
+                    .expiry_by_label(expiry.label().ok_or("missing label")?)
+                    .ok_or("missing joint expiry")?;
+                compare_curve(expiry, combined, spec, Comparison::Regroup)?;
+            }
+            let a = separate.diagnostics.quote_fit;
+            let b = evaluate_quote_fit(&joint.surface, &single, 1e-4)?;
+            assert!(a.n_evaluated_quotes > 0);
+            count += a.n_evaluated_quotes;
+            assert_eq!(a.n_evaluated_quotes, b.n_evaluated_quotes);
+            assert_eq!(a.inside_spread_pct, b.inside_spread_pct);
+            assert_eq!(a.within_one_tick_pct, b.within_one_tick_pct);
+            // Compare errors to a hundredth of each delivery's own tick.
+            for (left, right) in [
+                (a.mean_outside_ticks, b.mean_outside_ticks),
+                (a.max_outside_ticks, b.max_outside_ticks),
+                (
+                    a.max_outside_price / single.tick,
+                    b.max_outside_price / single.tick,
+                ),
+            ] {
+                assert_relative_eq!(left, right, epsilon = 0.01);
+            }
+        }
+        assert_eq!(joint.diagnostics.quote_fit.n_evaluated_quotes, count);
+    }
+    Ok(())
+}
+
+#[test]
 fn interleaved_deliveries_match_separate_fits() -> TestResult {
     for (exercise, style, rate) in [
         (European, Upfront, 0.02),
@@ -507,10 +570,10 @@ fn interleaved_deliveries_match_separate_fits() -> TestResult {
             spec,
             DELIVERY_TICK,
             vec![
-                futures_expiry(rate, spec, "A", 0.25, 100.0, 0.32),
-                futures_expiry(rate, spec, "B", 0.35, 120.0, 0.16),
-                futures_expiry(rate, spec, "A", 0.55, 100.0, 0.32),
-                futures_expiry(rate, spec, "B", 0.70, 120.0, 0.16),
+                futures_expiry(rate, spec, "A", 0.25, 100.0, 0.32, DELIVERY_TICK),
+                futures_expiry(rate, spec, "B", 0.35, 120.0, 0.16, 2. * DELIVERY_TICK),
+                futures_expiry(rate, spec, "A", 0.55, 100.0, 0.32, DELIVERY_TICK),
+                futures_expiry(rate, spec, "B", 0.70, 120.0, 0.16, 2. * DELIVERY_TICK),
             ],
         );
         // Keep zero inside the admissible interval for the upfront American book.
