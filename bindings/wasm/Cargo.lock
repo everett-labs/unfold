@@ -416,7 +416,7 @@ dependencies = [
 
 [[package]]
 name = "unfold-core"
-version = "0.1.1"
+version = "0.2.0"
 dependencies = [
  "clarabel",
  "exn",
@@ -426,7 +426,7 @@ dependencies = [
 
 [[package]]
 name = "unfold-wasm"
-version = "0.1.1"
+version = "0.2.0"
 dependencies = [
  "rmp-serde",
  "self_cell",

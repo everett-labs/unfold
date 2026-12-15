@@ -23,7 +23,7 @@ name = "unfold-wasm"
 publish = false
 repository = "https://github.com/everett-labs/unfold"
 rust-version = "1.85"
-version = "0.1.1"
+version = "0.2.0"
 
 [lib]
 crate-type = ["cdylib"]
