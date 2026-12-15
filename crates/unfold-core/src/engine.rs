@@ -53,6 +53,10 @@ use crate::validation::non_negative;
 /// | Linear spot | `All` | Allowed | Allowed |
 /// | Linear futures | `OtmOnly` | Allowed | Allowed |
 /// | Inverse spot | `OtmOnly` | Rejected | Allowed |
+///
+/// For each upfront American futures delivery with no two-sided OTM quotes
+/// at its initial forward, the default admits near-ITM spreads via `All`.
+/// Explicit `OtmOnly` always excludes ITM quotes.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub enum QuoteSelection {
     /// Choose from the chain's [`ContractSpec`] on each fit.
@@ -195,13 +199,13 @@ fn evaluate_validated(
     surface: &Surface,
     chain: &OptionChain,
     tol_ticks: f64,
-    cache: Option<&TerminalPrices<'_>>,
+    cache: Option<&TerminalPrices>,
 ) -> Result<QuoteFitMetrics> {
     let selection = surface.resolved_quote_selection();
     let mut errors = SpreadErrors::default();
     let calendar = &surface.carry().calendar;
     for (i, expiry) in chain.expiries.iter().enumerate() {
-        let Some((_, fitted)) = surface.expiries().enumerate().find(|(j, e)| {
+        let Some((j, fitted)) = surface.expiries().enumerate().find(|(j, e)| {
             expiry.matches_maturity(e.maturity())
                 && calendar
                     .group_of(*j)
@@ -212,7 +216,7 @@ fn evaluate_validated(
         };
         let pricer = fitted.pricer();
         for (q, quote) in expiry.quotes.iter().enumerate() {
-            if !selection.includes(quote.kind, quote.strike / fitted.forward()) {
+            if !selection[j].includes(quote.kind, quote.strike / fitted.forward()) {
                 continue;
             }
             let (Some(bid), Some(ask)) = (quote.bid, quote.ask) else {
@@ -354,6 +358,7 @@ impl Engine {
         };
 
         let Calibrated {
+            mut cache,
             surface,
             solver_status,
             american_iterations,
@@ -361,19 +366,15 @@ impl Engine {
             chain,
             name,
             config: cfg,
-            selection,
+            selection: vec![selection; chain.expiries.len()],
             anchor,
+            calendar_cuts: Vec::new(),
             timing: &mut timing,
         }
         .run()?;
 
         // prepare() validated this chain before fitting. Only standalone queries
         // need to validate a separate snapshot.
-        let mut cache = (cfg.run_audit
-            && chain.spec.is_american()
-            && !chain.spec.is_futures()
-            && surface.n_expiries() > 1)
-            .then(|| TerminalPrices::new(&surface));
         let audit = if cfg.run_audit {
             let t0 = Instant::now();
             let report = audit_validated(

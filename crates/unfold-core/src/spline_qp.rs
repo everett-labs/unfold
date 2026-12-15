@@ -146,41 +146,38 @@ impl<'a> Probe<'a> {
     pub(crate) fn fit(
         chain: &'a PreparedChain<'a>,
         carry: &'a CarryCurve,
-        premiums: ExercisePremiums<'a>,
+        premiums: ExercisePremiums<'_>,
         cfg: &'a SplineConfig,
-        selection: ResolvedQuoteSelection,
+        selection: &[ResolvedQuoteSelection],
     ) -> Result<Self> {
         let (obs, widths) = quotes::observations(chain, carry, premiums, selection, cfg)?;
         let grids = grid::grids(chain, &obs, &widths, cfg)?;
-        let curves = grids
-            .into_iter()
-            .enumerate()
-            .map(|(j, grid)| {
-                let mut qp = Qp::default();
-                let basis = Basis::new(&mut qp, grid.knots, grid.power, grid.rate);
-                basis.regularize(&mut qp, widths[j], 1., LOGNORMAL);
-                let mut loss = vec![];
-                for o in &obs[j] {
-                    let noise = o.probe_noise();
-                    let price = basis.call(o.x) * (carry.premium_scale(j) / noise);
-                    if let Some(b) = o.bid {
-                        loss.push((Row::constant(b / noise) - price.clone(), 1.));
-                    }
-                    if let Some(a) = o.ask {
-                        loss.push((price.clone() - Row::constant(a / noise), 1.));
-                    }
-                    if let Some((m, strength)) = o.midpoint {
-                        let r = price - Row::constant(m / noise);
-                        loss.push((r.clone(), strength * 0.5));
-                        loss.push((r * -1., strength * 0.5));
-                    }
+        let curves = chain.map_expiries(|j| {
+            let grid = &grids[j];
+            let mut qp = Qp::default();
+            let basis = Basis::new(&mut qp, grid.knots.clone(), grid.power, grid.rate);
+            basis.regularize(&mut qp, widths[j], 1., LOGNORMAL);
+            let mut loss = vec![];
+            for o in &obs[j] {
+                let noise = o.probe_noise();
+                let price = basis.call(o.x) * (carry.premium_scale(j) / noise);
+                if let Some(b) = o.bid {
+                    loss.push((Row::constant(b / noise) - price.clone(), 1.));
                 }
-                let x = qp
-                    .probe(loss)
-                    .with_context(|| format!("distribution probe failed at expiry {j}"))?;
-                Ok(basis.solve(&x))
-            })
-            .collect::<Result<_>>()?;
+                if let Some(a) = o.ask {
+                    loss.push((price.clone() - Row::constant(a / noise), 1.));
+                }
+                if let Some((m, strength)) = o.midpoint {
+                    let r = price - Row::constant(m / noise);
+                    loss.push((r.clone(), strength * 0.5));
+                    loss.push((r * -1., strength * 0.5));
+                }
+            }
+            let x = qp
+                .probe(loss)
+                .with_context(|| format!("distribution probe failed at expiry {j}"))?;
+            Ok(basis.solve(&x))
+        })?;
         let mut ticks = obs
             .iter()
             .map(|rows| rows.iter().map(|o| o.tick).fold(f64::INFINITY, f64::min))
@@ -210,6 +207,25 @@ impl<'a> Probe<'a> {
         })
     }
 
+    pub(crate) fn atm_inversion_ticks(&self) -> f64 {
+        self.carry
+            .calendar
+            .pairs()
+            .iter()
+            .map(|&(i, j)| {
+                let gap = self.curves[i].call(1.) - self.curves[j].call(1.);
+                gap * self.carry.premium_scale(j) / self.ticks[j]
+            })
+            .fold(0., f64::max)
+    }
+
+    pub(crate) fn solution(&self) -> SplineSolution {
+        SplineSolution {
+            curves: self.curves.clone(),
+            widths: self.widths.clone(),
+        }
+    }
+
     pub(crate) fn into_solution(self) -> SplineSolution {
         SplineSolution {
             curves: self.curves,
@@ -220,8 +236,10 @@ impl<'a> Probe<'a> {
     pub(crate) fn solve(
         self,
         anchor: Option<&Surface>,
+        previous: Option<&Surface>,
+        calendar_cuts: &mut Vec<(usize, usize, f64)>,
         surface: impl Fn(SplineSolution, CarryCurve) -> Surface,
-    ) -> Result<(Surface, SolverStatus)> {
+    ) -> Result<(Surface, SolverStatus, TerminalPrices)> {
         let probe = &self.curves;
         let obs = &self.observations;
         let carry = self.carry;
@@ -236,7 +254,7 @@ impl<'a> Probe<'a> {
             .map(|rows| {
                 // Include the forward even if only one wing is quoted.
                 rows.iter()
-                    .filter(|o| o.bid.is_some() && o.ask.is_some())
+                    .filter(|o| o.has_spread())
                     .map(|o| o.x.ln())
                     .fold((0_f64, 0_f64), |(lo, hi), x| (lo.min(x), hi.max(x)))
             })
@@ -245,7 +263,16 @@ impl<'a> Probe<'a> {
             .iter()
             .enumerate()
             .map(|(j, pilot)| {
-                let basis = Basis::around(&mut qp, pilot, self.ticks[j] / carry.premium_scale(j));
+                let tick = self.ticks[j] / carry.premium_scale(j);
+                // The minimum put and call time values are at the two joins.
+                // Leave roundoff room in tick coordinates so the American
+                // repricer can invert even the outermost listed contracts.
+                let margin = if self.chain.spec.is_american() {
+                    f64::EPSILON.sqrt() * tick
+                } else {
+                    0.
+                };
+                let basis = Basis::around(&mut qp, pilot, tick, margin);
                 let (weights, roughness) = weights(
                     &obs[j],
                     &probe[j],
@@ -272,7 +299,8 @@ impl<'a> Probe<'a> {
                         &mut qp,
                         &mut pending,
                         basis.call(o.x) * carry.premium_scale(j),
-                        probe[j].call(o.x) * carry.premium_scale(j),
+                        previous.map_or(&probe[j], |s| s.curve(j)).call(o.x)
+                            * carry.premium_scale(j),
                         weight,
                     );
                 }
@@ -331,6 +359,11 @@ impl<'a> Probe<'a> {
             }
         }
 
+        // Each normalized strike is a valid constraint on every grid.
+        // Take only its coordinate, never coefficients or a prior verdict.
+        for &(i, j, x) in calendar_cuts.iter() {
+            compare(&mut qp, i, j, x);
+        }
         if cfg.max_cal_refinements == 0 {
             // No later active-set pass is available to expand these rows.
             for loss in pending.drain(..) {
@@ -349,6 +382,7 @@ impl<'a> Probe<'a> {
                         bail!(UnfoldError::solver_failure("nonfinite calendar extremum"));
                     }
                     compare(&mut qp, i, j, x);
+                    calendar_cuts.push((i, j, x));
                     cuts += 1;
                 }
             }
@@ -368,9 +402,12 @@ impl<'a> Probe<'a> {
                 || !self.chain.spec.is_american()
                 || self.chain.spec.is_futures()
                 || self.chain.expiries.len() == 1
-                || self.fixed_strike_cuts(&mut qp, &bases, &candidate)? == 0
             {
-                return Ok((candidate, status));
+                return Ok((candidate, status, TerminalPrices::default()));
+            }
+            let (cuts, cache) = self.fixed_strike_cuts(&mut qp, &bases, &candidate)?;
+            if cuts == 0 {
+                return Ok((candidate, status, cache));
             }
         }
         bail!(UnfoldError::solver_failure(
@@ -383,7 +420,7 @@ impl<'a> Probe<'a> {
         qp: &mut Qp,
         bases: &[Basis],
         candidate: &Surface,
-    ) -> Result<usize> {
+    ) -> Result<(usize, TerminalPrices)> {
         let carry = self.carry;
         // Match the audit, which covers every listed contract on both rights.
         let tick = self
@@ -394,7 +431,6 @@ impl<'a> Probe<'a> {
             .fold(f64::INFINITY, f64::min);
         let tolerance =
             CalendarPricers::tolerance(carry.s0, tick, CalendarPricers::DEFAULT_TOLERANCE);
-        let mut cache = TerminalPrices::new(candidate);
         let pricers = candidate
             .expiries()
             .map(CalendarPricers::new)
@@ -411,12 +447,14 @@ impl<'a> Probe<'a> {
                     .collect::<BTreeSet<_>>()
             })
             .collect::<Vec<_>>();
-        let mut cuts = 0;
-        for (i, pair) in listed.windows(2).enumerate() {
+        let checks = self.chain.map_expiries(|i| {
+            let mut cache = TerminalPrices::default();
+            let mut violations = Vec::new();
             let j = i + 1;
-            let tick = self.ticks[i].min(self.ticks[j]);
-            // Both rights are comparable even if only one was quoted.
-            for &bits in pair[0].intersection(&pair[1]) {
+            if j == listed.len() {
+                return Ok((violations, cache));
+            }
+            for &bits in listed[i].intersection(&listed[j]) {
                 let k = f64::from_bits(bits);
                 for kind in [OptionKind::Call, OptionKind::Put] {
                     let (near, far) = pricers[i].compare(
@@ -427,30 +465,44 @@ impl<'a> Probe<'a> {
                         0.,
                         Some(&mut cache),
                     )?;
-                    let gap = near - far;
-                    if gap <= tolerance {
-                        continue;
+                    if near - far > tolerance {
+                        violations.push((kind, k, near, far));
                     }
-                    // A change in the European price also changes the exercise
-                    // premium. Estimate that response over the gap to close.
-                    let a = pricers[i].slope(kind, k, near, gap)?;
-                    let b = pricers[j].slope(kind, k, far, gap)?;
-                    if a == 0. && b == 0. {
-                        bail!(UnfoldError::solver_failure(
-                            "fixed-strike prices are insensitive to the fitted curves"
-                        ));
-                    }
-                    let movement = |j: usize, slope: f64| {
-                        let x = k / carry.f[j];
-                        (bases[j].call(x) - Row::constant(candidate.curve(j).call(x)))
-                            * (carry.a[j] * slope / tick)
-                    };
-                    qp.le(movement(i, a) + Row::constant(gap / tick), movement(j, b));
-                    cuts += 1;
                 }
             }
+            Ok((violations, cache))
+        })?;
+        let mut cache = TerminalPrices::default();
+        let mut cuts = 0;
+        for (i, (violations, prices)) in checks.into_iter().enumerate() {
+            cache.merge(prices);
+            let j = i + 1;
+            if violations.is_empty() {
+                continue;
+            }
+
+            let tick = self.ticks[i].min(self.ticks[j]);
+            for (kind, k, near, far) in violations {
+                let gap = near - far;
+                // A change in the European price also changes the exercise
+                // premium. Estimate that response over the gap to close.
+                let a = pricers[i].slope(kind, k, near, gap)?;
+                let b = pricers[j].slope(kind, k, far, gap)?;
+                if a == 0. && b == 0. {
+                    bail!(UnfoldError::solver_failure(
+                        "fixed-strike prices are insensitive to the fitted curves"
+                    ));
+                }
+                let movement = |j: usize, slope: f64| {
+                    let x = k / carry.f[j];
+                    (bases[j].call(x) - Row::constant(candidate.curve(j).call(x)))
+                        * (carry.a[j] * slope / tick)
+                };
+                qp.le(movement(i, a) + Row::constant(gap / tick), movement(j, b));
+                cuts += 1;
+            }
         }
-        Ok(cuts)
+        Ok((cuts, cache))
     }
 }
 

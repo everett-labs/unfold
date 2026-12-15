@@ -30,8 +30,6 @@ use serde::ser::Error;
 
 use crate::error::Result;
 use crate::error::UnfoldError;
-use crate::prices::EuropeanSpread;
-use crate::prices::ExercisePremiums;
 use crate::prices::RawPrice;
 use crate::prices::RawSpread;
 
@@ -482,7 +480,8 @@ pub struct OptionChain {
     #[serde(serialize_with = "serialize_finite")]
     pub tick: f64,
     /// Optional positive, finite spot in strike units. Guides carry estimation
-    /// and serves as a fallback when no forward can be inferred.
+    /// and serves as a fallback when no forward can be inferred. For a single
+    /// American spot expiry it fixes the spot used for immediate exercise.
     #[serde(
         skip_serializing_if = "Option::is_none",
         serialize_with = "serialize_finite"
@@ -579,7 +578,7 @@ impl OptionChain {
             // Positive finite strikes sort in the same order as their unsigned bits.
             let mut by_strike = BTreeMap::new();
             for quote in &expiry.quotes {
-                if quote.has_bid_and_ask() {
+                if quote.has_bid_and_ask() || self.spec.is_american() {
                     let (call, put) = by_strike
                         .entry(quote.strike.to_bits())
                         .or_insert((None, None));
@@ -594,13 +593,22 @@ impl OptionChain {
                     bid: quote.bid.map(RawPrice::new),
                     ask: quote.ask.map(RawPrice::new),
                     tick: quote.tick.unwrap_or(self.tick),
+                    opposite: None,
                 });
             }
             let complete = by_strike.into_iter().filter_map(|(strike, (call, put))| {
+                let (call, put) = (call?, put?);
+                rows[call].opposite = Some(put);
+                rows[put].opposite = Some(call);
+                if self.spec.is_futures_style_margin()
+                    && (rows[call].raw_spread().is_none() || rows[put].raw_spread().is_none())
+                {
+                    return None;
+                }
                 Some(StrikePair {
                     strike: f64::from_bits(strike),
-                    call: call?,
-                    put: put?,
+                    call,
+                    put,
                 })
             });
             pairs.push(complete.collect());
@@ -621,13 +629,61 @@ pub(crate) struct PreparedChain<'a> {
     pub calendar: DeliveryCalendar,
     pub expiries: Vec<&'a ExpiryQuotes>,
     pub rows: Vec<Row>,
-    /// Two-sided call/put pairs in strike order within each expiry.
+    /// Matched call/put rows in strike order within each expiry.
     pub pairs: Vec<Vec<StrikePair>>,
     pub spec: ContractSpec,
     pub spot_ref: Option<f64>,
 }
 
 impl PreparedChain<'_> {
+    /// Expiries are independent until the joint solve. Schedule longer
+    /// maturities first and restore input order, including the first error.
+    pub(crate) fn map_expiries<T: Send>(
+        &self,
+        f: impl Fn(usize) -> Result<T> + Sync,
+    ) -> Result<Vec<T>> {
+        use std::sync::atomic::AtomicUsize;
+        use std::sync::atomic::Ordering;
+        use std::thread;
+
+        let n = self.expiries.len();
+        if n < 4 || !self.spec.is_american() || cfg!(target_family = "wasm") {
+            return (0..n).map(f).collect();
+        }
+        let workers = thread::available_parallelism()
+            .map_or(1, usize::from)
+            .min(n);
+        if workers == 1 {
+            return (0..n).map(f).collect();
+        }
+        let index = AtomicUsize::new(0);
+        let run = || {
+            let mut batch = Vec::new();
+            loop {
+                let i = index.fetch_add(1, Ordering::Relaxed);
+                if i >= n {
+                    return batch;
+                }
+                let j = n - 1 - i;
+                batch.push((j, f(j)));
+            }
+        };
+        let mut rows = thread::scope(|scope| {
+            // The caller drains the same queue even when the host limits
+            // thread creation. No work is skipped or reordered on output.
+            let handles = (1..workers)
+                .map_while(|_| thread::Builder::new().spawn_scoped(scope, run).ok())
+                .collect::<Vec<_>>();
+            let mut rows = run();
+            for h in handles {
+                rows.extend(h.join().unwrap());
+            }
+            rows
+        });
+        rows.sort_unstable_by_key(|r| r.0);
+        rows.into_iter().map(|(_, result)| result).collect()
+    }
+
     /// Contiguous row ranges in maturity order, before any stage filters quotes.
     pub(crate) fn expiry_rows(&self) -> impl Iterator<Item = std::ops::Range<usize>> + '_ {
         self.expiries.iter().scan(0, |start, expiry| {
@@ -643,19 +699,11 @@ impl PreparedChain<'_> {
         self.rows[pair.call].tick + self.rows[pair.put].tick
     }
 
-    /// Only rows with a two-sided quote can appear in a StrikePair.
+    /// Inverse parity matches only complete spreads.
     pub(crate) fn raw_spread(&self, row: usize) -> RawSpread {
         self.rows[row]
             .raw_spread()
             .expect("paired quote has both prices")
-    }
-
-    pub(crate) fn european_spread(
-        &self,
-        row: usize,
-        premiums: ExercisePremiums<'_>,
-    ) -> EuropeanSpread {
-        self.raw_spread(row).strip_exercise(premiums.at(row))
     }
 }
 
@@ -673,6 +721,8 @@ pub(crate) struct Row {
     pub bid: Option<RawPrice>,
     pub ask: Option<RawPrice>,
     pub tick: f64,
+    /// Other listed American right, including contracts with only one side.
+    pub opposite: Option<usize>,
 }
 
 impl Row {

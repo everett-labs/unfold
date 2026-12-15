@@ -320,7 +320,7 @@ fn slightly_inverted_anchor() -> crate::Result<Surface> {
         },
         fit.carry().clone(),
         fit.spec(),
-        fit.resolved_quote_selection(),
+        fit.resolved_quote_selection().to_vec(),
         fit.default_min_tree_steps,
         1e-10,
     ))
@@ -369,12 +369,22 @@ fn terminal_prices_match_standalone_audit_and_scoring() -> crate::Result<()> {
         );
 
         // An in-spread price can change without affecting the aggregate metrics.
-        let mut cache = TerminalPrices::new(&fit.surface);
-        for expiry in fit.surface.expiries().skip(3) {
+        let mut cache = TerminalPrices::default();
+        let mut checked = 0;
+        for (j, expiry) in fit.surface.expiries().enumerate().skip(3) {
+            checked += 1;
             let scoring = expiry.pricer();
             for kind in [Call, Put] {
                 for resolution in [75, 200, 201] {
                     let pricer = expiry.pricer().with_min_tree_steps(resolution)?;
+                    for k in [1., 77.2, expiry.forward(), 500.] {
+                        let entry = cache.for_audit(&fit.surface, j, resolution);
+                        let actual = pricer.effective_premium(kind, k, entry)?;
+                        assert_eq!(
+                            actual.value(),
+                            pricer.price(kind, k)? - pricer.european_price(kind, k)?
+                        );
+                    }
                     let cached = pricer.audit_price(kind, 77.2, Some(&mut cache))?;
                     assert_eq!(cached.to_bits(), pricer.price(kind, 77.2)?.to_bits());
                 }
@@ -382,6 +392,7 @@ fn terminal_prices_match_standalone_audit_and_scoring() -> crate::Result<()> {
                 assert_eq!(scored.to_bits(), scoring.price(kind, 77.2)?.to_bits());
             }
         }
+        assert!(checked > 0);
     }
     Ok(())
 }
@@ -407,19 +418,7 @@ fn changing_steps_after_pricing_discards_the_previous_tree() -> crate::Result<()
 }
 
 #[test]
-fn premium_convergence_starts_on_the_second_additional_pass() -> crate::Result<()> {
-    let dividend = load_fixture("syn_american_discrete_div");
-    for (max, tolerance, expected) in [(3, f64::MAX, 2), (1, f64::MAX, 1)] {
-        let mut cfg = FitConfig::default();
-        cfg.american.max_iterations = max;
-        cfg.american.premium_tolerance = tolerance;
-        let fit = unfold_with(&dividend, &cfg)?;
-        assert_eq!(
-            fit.diagnostics.american_iterations, expected,
-            "max={max}, tolerance={tolerance}"
-        );
-    }
-
+fn zero_premium_margined_futures_still_verify_on_the_second_update() -> crate::Result<()> {
     // Futures-style margin removes discounting. Near the forward, both branches
     // of a two-step tree retain time value, so no quote earns an exercise premium.
     let quotes = vec![
@@ -435,24 +434,18 @@ fn premium_convergence_starts_on_the_second_additional_pass() -> crate::Result<(
         0.01,
         vec![ExpiryQuotes::new(0.25, quotes)],
     );
-    for (tolerance, expected) in [(0.0, 3), (f64::MIN_POSITIVE, 2)] {
-        let mut cfg = FitConfig::default();
-        cfg.american.min_tree_steps = 2;
-        cfg.american.max_iterations = 3;
-        cfg.american.premium_tolerance = tolerance;
-        let fit = unfold_with(&margined, &cfg)?;
-        let pricer = fit.surface.expiry(0).unwrap().pricer();
-        for quote in &margined.expiries[0].quotes {
-            assert_eq!(
-                pricer.early_exercise_premium(quote.kind, quote.strike)?,
-                0.0
-            );
-        }
+    let mut cfg = FitConfig::default();
+    cfg.american.min_tree_steps = 2;
+    cfg.american.max_iterations = 2;
+    let fit = unfold_with(&margined, &cfg)?;
+    let pricer = fit.surface.expiry(0).unwrap().pricer();
+    for quote in &margined.expiries[0].quotes {
         assert_eq!(
-            fit.diagnostics.american_iterations, expected,
-            "tolerance={tolerance}"
+            pricer.early_exercise_premium(quote.kind, quote.strike)?,
+            0.0
         );
     }
+    assert_eq!(fit.diagnostics.american_iterations, 2);
     Ok(())
 }
 
@@ -640,7 +633,7 @@ fn selected_futures(
         &prepared,
         &carry,
         super::ExercisePremiums::Unstripped,
-        super::ResolvedQuoteSelection::OtmOnly,
+        &vec![super::ResolvedQuoteSelection::OtmOnly; prepared.expiries.len()],
         &super::SplineConfig {
             noise_floor_vp: 0.,
             ..cfg.spline

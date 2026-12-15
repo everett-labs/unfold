@@ -364,7 +364,15 @@ impl Qp {
             }
             let stationary = rhs.iter().zip(norm).all(|(v, n)| v.abs() < 1e-6 * n);
             let feasible = stationary && feasibility < 1e-6;
-            if mu < 1e-7 && feasible && x.iter().all(|v| v.is_finite()) {
+            // The two endpoint controls are the OTM tail premiums.
+            // Feasibility in density units alone can still leave a negative
+            // tail, which cannot be repriced on the next exercise pass.
+            if mu < 1e-7
+                && feasible
+                && x[0] >= 0.
+                && x[n - 1] >= 0.
+                && x.iter().all(|v| v.is_finite())
+            {
                 return Ok(x);
             }
             factor(&mut matrix)?;

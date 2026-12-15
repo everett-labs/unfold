@@ -32,7 +32,6 @@ use unfold_core::ContractSpec;
 use unfold_core::Diagnostics;
 use unfold_core::Expiry;
 use unfold_core::OptionChain;
-use unfold_core::QuoteSelection;
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -101,13 +100,7 @@ impl Runtime {
                 let response = encode(Summary {
                     id,
                     spec: fit.surface.spec(),
-                    quote_selection: match fit.surface.quote_selection() {
-                        QuoteSelection::All => "all",
-                        QuoteSelection::OtmOnly => "otm_only",
-                        QuoteSelection::ContractDefault => {
-                            unreachable!("surface resolves quote selection")
-                        }
-                    },
+                    quote_selection: unfold_bindings::quote_selection(&fit.surface),
                     diagnostics: &fit.diagnostics,
                     audit: &fit.audit,
                     carry: fit.surface.carry().into(),

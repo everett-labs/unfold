@@ -31,8 +31,8 @@ export interface Fit {
 export interface Surface {
   /** Copy the resolved contract conventions, including `premium_style`. */
   spec(): Required<ContractSpec>;
-  /** Return the quote selection used for calibration and quote-fit metrics. */
-  quoteSelection(): "all" | "otm_only";
+  /** The fitting and scoring rule. `contract_default` means deliveries use different rules. */
+  quoteSelection(): "all" | "otm_only" | "contract_default";
   /** Return a read-only snapshot that remains usable after `fit.free()`. */
   carry(): CarryCurve;
   /** Look up a zero-based maturity index, returning `null` for an invalid index. */
@@ -113,7 +113,7 @@ interface ExpiryInfo {
 interface Summary {
   id: number;
   spec: Required<ContractSpec>;
-  quote_selection: "all" | "otm_only";
+  quote_selection: "all" | "otm_only" | "contract_default";
   diagnostics: Diagnostics;
   audit: AuditReport | null;
   carry: CarryCurve;

@@ -20,6 +20,7 @@ use tests_integration::reference_call;
 use unfold_core::ContractSpec;
 use unfold_core::Engine;
 use unfold_core::ErrorKind;
+use unfold_core::ExerciseStyle::American;
 use unfold_core::ExerciseStyle::European;
 use unfold_core::ExpiryQuotes;
 use unfold_core::FitConfig;
@@ -28,9 +29,11 @@ use unfold_core::OptionKind::Call;
 use unfold_core::PremiumStyle::FuturesStyle;
 use unfold_core::PremiumStyle::Upfront;
 use unfold_core::Quote;
+use unfold_core::QuoteSelection;
 use unfold_core::Surface;
 use unfold_core::evaluate_quote_fit;
 use unfold_core::unfold;
+use unfold_core::unfold_with;
 
 type TestResult<T = ()> = Result<T, Box<dyn std::error::Error>>;
 
@@ -388,5 +391,135 @@ fn unnamed_futures_roll_by_label_without_reusing_a_maturity() -> TestResult {
     let unanchored = atm(&engine.fit(&next)?.surface, 1)?;
     assert!(high_b - low_b > next.tick);
     assert_abs_diff_eq!([low_c, high_c], [unanchored; 2], epsilon = 0.25 * next.tick);
+    Ok(())
+}
+
+#[test]
+fn american_deliveries_ignore_a_conflicting_publication() -> TestResult {
+    let mut a = expiry(0.25, 3., Some("A"));
+    a.public_forward = Some(120.);
+    let mut b = expiry(0.375, 4., Some("B"));
+    for q in &mut b.quotes {
+        q.strike *= 1.2;
+        q.bid = q.bid.map(|v| v * 1.2);
+        q.ask = q.ask.map(|v| v * 1.2);
+    }
+    let mut input = chain(vec![a, b, expiry(0.5, 5., Some("A"))]);
+    input.spec = ContractSpec::linear_futures(unfold_core::ExerciseStyle::American, Upfront);
+    for _ in 0..2 {
+        let fit = unfold(&input)?;
+        assert!(fit.audit.unwrap().passed);
+        let carry = fit.surface.carry();
+        let f = carry.forwards();
+        assert_eq!(f[0], f[2]);
+        assert_abs_diff_eq!(f[0], 100., epsilon = input.tick);
+        assert_abs_diff_eq!(f[1], 120., epsilon = input.tick);
+        assert!(matches!(
+            carry.sources()[0],
+            unfold_core::CarrySource::JointFit {
+                public_forward_weight: Some(0.),
+                ..
+            }
+        ));
+        input.expiries.reverse();
+    }
+    Ok(())
+}
+
+#[test]
+fn american_default_selects_and_scores_each_delivery_independently() -> TestResult {
+    let spec = ContractSpec::linear_futures(American, Upfront);
+    let input = |ids: &[usize]| {
+        let books = ids
+            .iter()
+            .map(|&id| {
+                let strike = if id % 2 == 0 { 99. } else { 101. };
+                let mut book =
+                    ExpiryQuotes::new((id + 1) as f64 / 4., vec![Quote::call(strike, 4., 4.1)]);
+                book.public_forward = Some(100.);
+                book.delivery = Some(id.to_string());
+                book
+            })
+            .collect();
+        OptionChain::new(spec, 0.01, books)
+    };
+    let otm = FitConfig {
+        quote_selection: QuoteSelection::OtmOnly,
+        ..FitConfig::default()
+    };
+    assert_eq!(
+        unfold_with(&input(&[0, 1]), &otm).unwrap_err().kind(),
+        ErrorKind::InsufficientQuotes
+    );
+    let single = (0..4)
+        .map(|j| unfold(&input(&[j])))
+        .collect::<Result<Vec<_>, _>>()?;
+    assert_eq!(single[0].surface.quote_selection(), QuoteSelection::All);
+    assert_eq!(single[1].surface.quote_selection(), QuoteSelection::OtmOnly);
+    for ids in [&[0, 1][..], &[1, 0], &[3, 0, 2, 1]] {
+        let mut chain = input(ids);
+        let fit = unfold(&chain)?;
+        assert_eq!(
+            fit.surface.quote_selection(),
+            QuoteSelection::ContractDefault
+        );
+        assert_eq!(fit.diagnostics.quote_fit.n_evaluated_quotes, ids.len());
+        for (j, alone) in single.iter().take(ids.len()).enumerate() {
+            let joint = fit.surface.expiry(j).unwrap();
+            let separate = alone.surface.expiry(0).unwrap();
+            assert_abs_diff_eq!(joint.forward(), separate.forward(), epsilon = 1e-6);
+            for k in [99., 100., 101.] {
+                assert_abs_diff_eq!(
+                    joint.price(Call, k)?,
+                    separate.price(Call, k)?,
+                    epsilon = chain.tick / 100.
+                );
+            }
+        }
+        // Additional ITM calls must be scored only by the deliveries using All.
+        let mut expected = ids.len();
+        for (i, &id) in ids.iter().enumerate() {
+            chain.expiries[i].quotes.push(Quote::call(98., 50., 51.));
+            if id % 2 == 0 {
+                expected += 1;
+            }
+            let scored = evaluate_quote_fit(&fit.surface, &chain, 0.)?;
+            assert_eq!(scored.n_evaluated_quotes, expected);
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn default_selection_is_shared_only_within_a_delivery() -> TestResult {
+    for (ids, expected) in [(["A", "B", "A", "C"], 3), (["A", "B", "D", "C"], 4)] {
+        let books = ids
+            .into_iter()
+            .zip([99., 99., 101., 99.])
+            .enumerate()
+            .map(|(j, (id, k))| {
+                let mut book =
+                    ExpiryQuotes::new((j + 1) as f64 / 4., vec![Quote::call(k, 4., 4.1)]);
+                book.delivery = Some(id.into());
+                book.public_forward = Some(100.);
+                book
+            })
+            .collect();
+        let mut chain =
+            OptionChain::new(ContractSpec::linear_futures(American, Upfront), 0.01, books);
+        for _ in 0..2 {
+            let fit = unfold(&chain)?;
+            assert_eq!(
+                fit.surface.quote_selection(),
+                QuoteSelection::ContractDefault
+            );
+            assert_eq!(fit.diagnostics.quote_fit.n_evaluated_quotes, expected);
+            assert_eq!(
+                evaluate_quote_fit(&fit.surface, &chain, 0.)?.n_evaluated_quotes,
+                expected
+            );
+            chain.expiries.reverse();
+        }
+    }
     Ok(())
 }

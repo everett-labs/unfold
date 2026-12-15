@@ -78,8 +78,9 @@
 //!    tail `P(S_T/F > x) = −c′(x)` and the curvature `c″(x)` gives its density. Both derivatives
 //!    match the analytic tails at the ends of each spline.
 //! 4. For American contracts, estimate exercise premiums on a tree and repeat the fit after
-//!    stripping them. [Repricing](Pricer::price) adds the premium back to the European-equivalent
-//!    value.
+//!    stripping them. Verify the certified surface by [repricing](Pricer::price) and refitting
+//!    carry within [the configured quote ticks](config::AmericanConfig::tolerance_ticks).
+//!    Exhausting the update budget returns [a solver failure](ErrorKind::SolverFailure).
 //!
 //! Check [quote errors](Diagnostics::quote_fit) and [surface invariants](AuditReport)
 //! separately. A smooth, arbitrage-free fit can still miss an observed spread.

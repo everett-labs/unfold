@@ -39,8 +39,8 @@ class Surface:
         """The resolved contract conventions, including the premium style."""
 
     @property
-    def quote_selection(self) -> Literal["all", "otm_only"]:
-        """The rule used to select quotes for fitting and repricing."""
+    def quote_selection(self) -> Literal["all", "otm_only", "contract_default"]:
+        """The fitting and scoring rule. ``contract_default`` means deliveries use different rules."""
 
 @final
 class Expiry:

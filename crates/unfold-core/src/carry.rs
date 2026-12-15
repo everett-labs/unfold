@@ -26,6 +26,7 @@ use crate::chain::ContractSpec;
 use crate::chain::DeliveryCalendar;
 use crate::chain::PreparedChain;
 use crate::error::Result;
+use crate::error::UnfoldError;
 use crate::interpolation::interp_clamped;
 use crate::prices::ExercisePremium;
 use crate::prices::ExercisePremiums;
@@ -130,11 +131,30 @@ pub struct ImpliedDividend {
 #[derive(Debug, Clone)]
 pub struct DividendSchedule {
     pv_steps: Vec<f64>,
+    cumulative: Vec<f64>,
+    published: Vec<f64>,
     events: Vec<ImpliedDividend>,
 }
 
 impl DividendSchedule {
-    fn new(times: &[f64], discounts: &[f64], pv_steps: Vec<f64>) -> Self {
+    fn new(times: &[f64], discounts: &[f64], mut pv_steps: Vec<f64>, spot: f64) -> Self {
+        // Preserve solver coordinates for damping. Apply the reporting
+        // threshold only to the schedule used for pricing and yields.
+        let cumulative = |steps: &[f64]| {
+            steps
+                .iter()
+                .scan(0., |sum, &v| {
+                    *sum += v;
+                    Some(*sum)
+                })
+                .collect::<Vec<_>>()
+        };
+        let raw = cumulative(&pv_steps);
+        for step in &mut pv_steps {
+            if *step < 5e-4 * spot {
+                *step = 0.;
+            }
+        }
         let mut events = Vec::new();
         for (j, &present_value) in pv_steps.iter().enumerate() {
             if present_value == 0.0 {
@@ -160,7 +180,21 @@ impl DividendSchedule {
                 estimated_cash: present_value / discount.max(1e-12),
             });
         }
-        Self { pv_steps, events }
+        Self {
+            cumulative: raw,
+            published: cumulative(&pv_steps),
+            pv_steps,
+            events,
+        }
+    }
+
+    // Damping uses the continuous solver coordinates. Verification must
+    // also catch whole events entering or leaving the pricing schedule.
+    pub(crate) fn changes(&self, old: &Self, j: usize) -> [f64; 2] {
+        [
+            self.cumulative[j] - old.cumulative[j],
+            self.published[j] - old.published[j],
+        ]
     }
 
     /// Events in chronological order. Windows without dividends are omitted,
@@ -211,6 +245,46 @@ pub struct CarryCurve {
 }
 
 impl CarryCurve {
+    // Only the spot and prepaid prices participate in the coupled smile step.
+    // Keep the refit's constrained discounts and raw dividend increments.
+    pub(crate) fn with_spot_prices(
+        &self,
+        chain: &PreparedChain<'_>,
+        spot: f64,
+        prepaid: &[f64],
+        cfg: &CarryConfig,
+    ) -> Option<Self> {
+        let schedule = self.dividends.as_ref()?;
+        let mut previous = 0.;
+        let mut steps = Vec::with_capacity(self.times.len());
+        for (j, &t) in self.times.iter().enumerate() {
+            let pv = schedule.cumulative[j];
+            if !(spot > 0. && prepaid[j] > 0.)
+                || pv > joint::dividend_cap(t) * spot
+                || (!cfg.allow_negative_rates && prepaid[j] > joint::prepaid_cap(t) * spot)
+            {
+                return None;
+            }
+            steps.push(pv - previous);
+            previous = pv;
+        }
+        let forwards = prepaid.iter().zip(&self.d).map(|(a, d)| a / d).collect();
+        let estimates = joint::Estimates {
+            spot,
+            prepaid: prepaid.to_vec(),
+            discounts: self.d.clone(),
+            dividend_steps: steps,
+        };
+        Some(linear_curve(
+            chain,
+            self.times.clone(),
+            self.expiries.clone(),
+            estimates,
+            forwards,
+            self.sources.clone(),
+        ))
+    }
+
     /// Expiry labels supplied with the quotes, ordered by maturity.
     pub fn labels(&self) -> &[Option<String>] {
         &self.expiries
@@ -303,11 +377,10 @@ impl CarryCurve {
         let mut log_prepaid = Vec::with_capacity(times.len());
         log_discounts.push(0.0);
         log_prepaid.push(self.s0.max(1e-12).ln());
-        let mut cumulative_pv = 0.0;
         for j in 0..self.times.len() {
-            if let Some(schedule) = self.dividends() {
-                cumulative_pv += schedule.pv_steps[j];
-            }
+            let cumulative_pv = self
+                .dividends()
+                .map_or(0., |schedule| schedule.published[j]);
             log_discounts.push(self.d[j].max(1e-12).ln());
             log_prepaid.push((self.a[j] + cumulative_pv).max(1e-12).ln());
         }
@@ -345,7 +418,7 @@ impl TreeSchedule<'_> {
 #[derive(Clone, Copy)]
 pub(crate) struct ExerciseAdjustment<'a> {
     pub premiums: &'a [ExercisePremium],
-    pub dividends: Option<&'a DividendSchedule>,
+    pub carry: &'a CarryCurve,
 }
 
 /// Fit the carry curve for one pass. The initial pass uses raw quoted
@@ -363,9 +436,12 @@ pub(crate) fn estimate_carry(
     }
 
     let premiums = adjustment.map_or(ExercisePremiums::Unstripped, |a| {
-        ExercisePremiums::Stripped(a.premiums)
+        ExercisePremiums::Adjusted {
+            premiums: a.premiums,
+            carry: a.carry,
+        }
     });
-    let dividends = adjustment.and_then(|a| a.dividends);
+    let dividends = adjustment.and_then(|a| a.carry.dividends());
     let data = parity::collect(chain, premiums, cfg)?;
     let conflicts = solver::conflicts(&data)?;
     let estimates = joint::fit(&data, &times, chain, cfg, &conflicts, dividends)?;
@@ -380,23 +456,14 @@ pub(crate) fn estimate_carry(
             },
         })
         .collect();
-    let joint::Estimates {
-        mut prepaid,
-        spot,
-        discounts,
-        dividend_steps,
-    } = estimates;
-    let mut forwards: Vec<_> = prepaid.iter().zip(&discounts).map(|(a, d)| a / d).collect();
-    let rates: Vec<_> = discounts
+    let mut forwards: Vec<_> = estimates
+        .prepaid
         .iter()
-        .zip(&times)
-        .map(|(&d, &t)| -d.max(1e-12).ln() / t.max(1e-8))
+        .zip(&estimates.discounts)
+        .map(|(a, d)| a / d)
         .collect();
-
-    // For futures there is no common spot. Starting at F₀ with q = r
-    // keeps the tree's expected futures price constant.
-    let (initial, yields, continuous_yields) = if spec.is_futures() {
-        // Preserve the first fitted prepaid value: D * (A / D) can shift A by one ULP.
+    let mut estimates = estimates;
+    if spec.is_futures() {
         for group in chain.calendar.groups() {
             let first = group.first_expiry();
             let (f, sync) = match data.slices[first].reference {
@@ -405,17 +472,47 @@ pub(crate) fn estimate_carry(
             };
             for &j in sync {
                 forwards[j] = f;
-                prepaid[j] = discounts[j] * f;
+                estimates.prepaid[j] = estimates.discounts[j] * f;
             }
         }
-        (forwards[0], rates.clone(), rates.clone())
-    } else {
-        let (total, continuous) = implied_yields(&times, &prepaid, &dividend_steps, spot);
+    }
+    Ok(linear_curve(
+        chain, times, expiries, estimates, forwards, sources,
+    ))
+}
+
+fn linear_curve(
+    chain: &PreparedChain<'_>,
+    times: Vec<f64>,
+    expiries: Vec<Option<String>>,
+    estimates: joint::Estimates,
+    forwards: Vec<f64>,
+    sources: Vec<CarrySource>,
+) -> CarryCurve {
+    let spec = chain.spec;
+    let joint::Estimates {
+        prepaid,
+        spot,
+        discounts,
+        dividend_steps,
+    } = estimates;
+    let dividends = (!spec.is_futures())
+        .then(|| DividendSchedule::new(&times, &discounts, dividend_steps, spot));
+    let rates: Vec<_> = discounts
+        .iter()
+        .zip(&times)
+        .map(|(&d, &t)| -d.max(1e-12).ln() / t.max(1e-8))
+        .collect();
+
+    // For futures there is no common spot. Starting at F₀ with q = r
+    // keeps the tree's expected futures price constant.
+    let (initial, yields, continuous_yields) = if let Some(schedule) = &dividends {
+        let (total, continuous) = implied_yields(&times, &prepaid, &schedule.pv_steps, spot);
         (spot, total, continuous)
+    } else {
+        (forwards[0], rates.clone(), rates.clone())
     };
-    let dividends =
-        (!spec.is_futures()).then(|| DividendSchedule::new(&times, &discounts, dividend_steps));
-    Ok(CarryCurve {
+    CarryCurve {
         deliveries: chain.expiries.iter().map(|e| e.delivery.clone()).collect(),
         calendar: chain.calendar.clone(),
         expiries,
@@ -431,7 +528,130 @@ pub(crate) fn estimate_carry(
         spec,
         spot: (!spec.is_futures()).then_some(spot),
         sources,
-    })
+    }
+}
+
+/// Use a common secant fraction so curve constraints survive interpolation.
+#[derive(Default)]
+pub(crate) struct CarryStep {
+    previous: Vec<f64>,
+    fraction: f64,
+}
+
+impl CarryCurve {
+    pub(crate) fn cumulative_pv(&self, j: usize) -> f64 {
+        self.dividends.as_ref().map_or(0., |d| d.cumulative[j])
+    }
+}
+
+impl CarryStep {
+    pub fn advance(
+        &mut self,
+        chain: &PreparedChain<'_>,
+        old: &CarryCurve,
+        trial: CarryCurve,
+    ) -> Result<CarryCurve> {
+        let mut delta = Vec::new();
+        if chain.spec.is_futures() {
+            for group in chain.calendar.groups() {
+                let j = group.first_expiry();
+                delta.push(trial.f[j] - old.f[j]);
+            }
+        } else {
+            delta.push(trial.s0 - old.s0);
+            for j in 0..trial.times.len() {
+                delta.push(trial.a[j] - old.a[j]);
+                delta.push(trial.cumulative_pv(j) - old.cumulative_pv(j));
+            }
+        }
+        // Compare dimensionless increments in one fixed price unit across passes.
+        let unit = chain.rows.iter().map(|r| r.strike).fold(0., f64::max);
+        for d in &mut delta {
+            *d /= unit;
+        }
+        delta.extend(trial.d.iter().zip(&old.d).map(|(new, old)| new - old));
+        let fraction = secant_fraction(&self.previous, &delta, self.fraction)?;
+        self.previous = delta;
+        self.fraction = fraction;
+        if fraction == 1. {
+            return Ok(trial);
+        }
+        let blend = |a: f64, b: f64| a + fraction * (b - a);
+        let n = trial.times.len();
+        let discounts = (0..n)
+            .map(|j| blend(old.d[j], trial.d[j]))
+            .collect::<Vec<_>>();
+        let (forwards, prepaid) = if chain.spec.is_futures() {
+            let f = (0..n)
+                .map(|j| blend(old.f[j], trial.f[j]))
+                .collect::<Vec<_>>();
+            let a = (0..n).map(|j| f[j] * discounts[j]).collect();
+            (f, a)
+        } else {
+            let a = (0..n)
+                .map(|j| blend(old.a[j], trial.a[j]))
+                .collect::<Vec<_>>();
+            let f = (0..n).map(|j| a[j] / discounts[j]).collect();
+            (f, a)
+        };
+        let dividend_steps = (0..n)
+            .scan(0., |previous, j| {
+                let value = blend(old.cumulative_pv(j), trial.cumulative_pv(j));
+                let step = value - *previous;
+                *previous = value;
+                Some(step)
+            })
+            .collect();
+        let estimates = joint::Estimates {
+            spot: blend(old.s0, trial.s0),
+            prepaid,
+            discounts,
+            dividend_steps,
+        };
+        Ok(linear_curve(
+            chain,
+            trial.times,
+            trial.expiries,
+            estimates,
+            forwards,
+            trial.sources,
+        ))
+    }
+}
+
+// Both increments need the same scale to preserve their relative lengths.
+fn secant_fraction(previous: &[f64], next: &[f64], accepted: f64) -> Result<f64> {
+    if !next.iter().all(|v| v.is_finite()) {
+        exn::bail!(UnfoldError::solver_failure("nonfinite carry increment"));
+    }
+    let scale = previous
+        .iter()
+        .chain(next)
+        .map(|x| x.abs())
+        .fold(0., f64::max);
+    if scale == 0. {
+        return Ok(1.);
+    }
+    let (mut dot, mut old_norm, mut new_norm) = (0., 0., 0.);
+    for (x, y) in previous.iter().zip(next) {
+        let (x, y) = (x / scale, y / scale);
+        dot += x * y;
+        old_norm += x * x;
+        new_norm += y * y;
+    }
+    if dot >= 0. {
+        return Ok(1.);
+    }
+    let ratio = (old_norm - dot) / (old_norm + new_norm - 2. * dot);
+    if !(ratio > 0. && ratio <= 1.) {
+        exn::bail!(UnfoldError::solver_failure("invalid carry secant ratio"));
+    }
+    // A reversal spans the last accepted displacement, including its damping.
+    let fraction = accepted * ratio;
+    if !(fraction > 0. && fraction <= 1.) {
+        exn::bail!(UnfoldError::solver_failure("invalid carry secant fraction"));
+    }
+    Ok(fraction)
 }
 
 /// The total yield uses A. Adding back cumulative dividend PV gives the
@@ -476,11 +696,51 @@ mod tests {
     }
 
     #[test]
+    fn carry_reversal_preserves_relative_step_lengths_at_extreme_scales() -> crate::Result<()> {
+        assert_eq!(super::secant_fraction(&[1.], &[-1e-18], 1.)?, 1.);
+        assert_eq!(super::secant_fraction(&[1.], &[-1e-18], 0.5)?, 0.5);
+        assert_eq!(super::secant_fraction(&[1.], &[0.5], 0.5)?, 1.);
+        for scale in [1e-200, 1., 1e200] {
+            assert_abs_diff_eq!(
+                super::secant_fraction(&[scale, 2. * scale], &[-2. * scale, -4. * scale], 1.)?,
+                1. / 3.,
+                epsilon = 1e-15
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn dividend_verification_tracks_both_sides_of_publication() {
+        let schedule = |pv| DividendSchedule::new(&[0.25, 0.5], &[0.99, 0.98], vec![pv, 1.], 100.);
+        let below = schedule(0.0499);
+        let at = schedule(0.05);
+        let above = schedule(0.0501);
+        let [first, second] = at.events() else {
+            panic!("the threshold payment must be published")
+        };
+        assert_eq!((first.estimated_time, first.present_value), (0.125, 0.05));
+        assert_eq!((second.estimated_time, second.present_value), (0.375, 1.));
+        assert_eq!(below.events(), &[*second]);
+        assert_eq!(above.events()[1], *second);
+        let [raw, effective] = above.changes(&below, 1);
+        assert!(raw.abs() < 0.001 && effective > 0.05);
+        assert!(
+            schedule(0.0502)
+                .changes(&above, 1)
+                .iter()
+                .all(|v| v.abs() < 0.001)
+        );
+        assert!(below.changes(&schedule(0.04), 0)[0] > 0.001);
+    }
+
+    #[test]
     fn dividend_windows_skip_gaps_and_reuse_cash_amounts_across_expiries() {
         let schedule = DividendSchedule::new(
             &[0.25, 0.50, 0.75, 1.0],
             &[0.98, 0.96, 0.94, 0.92],
             vec![0.99, 0.0, 1.90, 0.0],
+            100.,
         );
         let [first, second] = schedule.events() else {
             panic!("expected two events");

@@ -45,7 +45,7 @@ use crate::statistics::median;
 pub struct Surface {
     carry: CarryCurve,
     spec: ContractSpec,
-    quote_selection: ResolvedQuoteSelection,
+    quote_selection: Vec<ResolvedQuoteSelection>,
     pub(crate) default_min_tree_steps: usize,
     curves: Vec<Curve>,
     widths: Vec<f64>,
@@ -105,7 +105,7 @@ impl Surface {
         spline: SplineSolution,
         carry: CarryCurve,
         spec: ContractSpec,
-        quote_selection: ResolvedQuoteSelection,
+        quote_selection: Vec<ResolvedQuoteSelection>,
         default_min_tree_steps: usize,
         solver_tol: f64,
     ) -> Self {
@@ -157,17 +157,21 @@ impl Surface {
         self.spec
     }
 
-    /// The [`QuoteSelection::All`] or [`QuoteSelection::OtmOnly`] used for this fit
-    /// and subsequent quote evaluation.
+    /// The rule used for fitting and scoring. Returns [`QuoteSelection::ContractDefault`]
+    /// when the default selected different rules for different deliveries.
     pub fn quote_selection(&self) -> QuoteSelection {
-        match self.quote_selection {
+        let first = self.quote_selection[0];
+        if self.quote_selection.iter().any(|&rule| rule != first) {
+            return QuoteSelection::ContractDefault;
+        }
+        match first {
             ResolvedQuoteSelection::All => QuoteSelection::All,
             ResolvedQuoteSelection::OtmOnly => QuoteSelection::OtmOnly,
         }
     }
 
-    pub(crate) fn resolved_quote_selection(&self) -> ResolvedQuoteSelection {
-        self.quote_selection
+    pub(crate) fn resolved_quote_selection(&self) -> &[ResolvedQuoteSelection] {
+        &self.quote_selection
     }
 
     pub(crate) fn curve(&self, j: usize) -> &Curve {
@@ -207,6 +211,12 @@ impl Surface {
             });
         }
         variances
+    }
+
+    /// The normalized smile and clock depend only on the curves and maturities.
+    pub(crate) fn with_carry(self, carry: CarryCurve) -> Self {
+        debug_assert_eq!(self.maturities(), carry.maturities());
+        Self { carry, ..self }
     }
 
     fn prepare_tree_clock(&mut self) {
@@ -419,7 +429,7 @@ impl Surface {
             SplineSolution { curves, widths },
             carry,
             chain.spec,
-            ResolvedQuoteSelection::All,
+            vec![ResolvedQuoteSelection::All; input.expiries.len()],
             75,
             solver_tol,
         )

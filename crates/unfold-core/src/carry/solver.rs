@@ -125,14 +125,18 @@ fn minimax_conflict(pairs: &[Interval], (d_min, d_max): (f64, f64)) -> Result<f6
         let w = pair.reliability.sqrt();
         let widening = pair.pair_tick / tick;
         let k = w * pair.strike / scale;
-        constraints.push_inequality(
-            [(PREPAID, w), (DISCOUNT, -k), (EPSILON, -widening)],
-            w * pair.upper / scale,
-        );
-        constraints.push_inequality(
-            [(PREPAID, -w), (DISCOUNT, k), (EPSILON, -widening)],
-            -w * pair.lower / scale,
-        );
+        if let Some(limit) = pair.upper {
+            constraints.push_inequality(
+                [(PREPAID, w), (DISCOUNT, -k), (EPSILON, -widening)],
+                w * limit / scale,
+            );
+        }
+        if let Some(limit) = pair.lower {
+            constraints.push_inequality(
+                [(PREPAID, -w), (DISCOUNT, k), (EPSILON, -widening)],
+                -w * limit / scale,
+            );
+        }
     }
     constraints.push_inequality([(PREPAID, -1.0)], 0.0);
     constraints.push_inequality([(DISCOUNT, -1.0)], -d_min);

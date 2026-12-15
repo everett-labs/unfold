@@ -31,7 +31,7 @@ use crate::chain::OptionKind;
 use crate::error::Result;
 use crate::error::UnfoldError;
 use crate::spline_qp::Surface;
-use crate::validation::non_negative;
+use crate::validation::positive;
 
 /// Early exercise premium estimation for American contracts.
 ///
@@ -40,12 +40,13 @@ use crate::validation::non_negative;
 /// [`Pricer::with_min_tree_steps`](crate::Pricer::with_min_tree_steps).
 #[derive(Debug, Clone)]
 pub struct AmericanConfig {
-    /// Maximum additional fitting passes after the initial fit (default `3`, minimum `1`).
+    /// Maximum probe and correction updates after the initial fit (default `40`).
+    /// Must be positive and less than `usize::MAX`. At least two updates are
+    /// needed for convergence. Exhaustion returns a solver failure.
     pub max_iterations: usize,
-    /// From the second additional pass, stop when the largest absolute premium
-    /// change falls below this value in price units (default `0.001`).
-    /// Zero disables early stopping.
-    pub premium_tolerance: f64,
+    /// Strictly positive tolerance in each quote's ticks (default `0.1`).
+    /// Both premiums and carry must converge and pass a fresh check after certification.
+    pub tolerance_ticks: f64,
     /// Minimum binomial tree size (default `75`, minimum `2`).
     /// Long-dated spot contracts may use more steps.
     pub min_tree_steps: usize,
@@ -54,8 +55,8 @@ pub struct AmericanConfig {
 impl Default for AmericanConfig {
     fn default() -> Self {
         Self {
-            max_iterations: 3,
-            premium_tolerance: 1e-3,
+            max_iterations: 40,
+            tolerance_ticks: 0.1,
             min_tree_steps: 75,
         }
     }
@@ -76,7 +77,7 @@ impl AmericanConfig {
             )));
         }
         validate_tree_steps(self.min_tree_steps)?;
-        non_negative("american.premium_tolerance", self.premium_tolerance)
+        positive("american.tolerance_ticks", self.tolerance_ticks)
     }
 }
 
@@ -153,43 +154,48 @@ impl<'a> TreeMarket<'a> {
                 steps: min_steps,
             }
         };
-        let earlier = if self.spot_schedule.is_some() {
-            carry.f[..j]
-                .iter()
-                .copied()
-                .zip(carry.d[..j].iter().copied())
-                .collect()
-        } else {
-            Vec::new()
-        };
         ExerciseTree {
-            earlier,
+            floor: ExerciseFloor::new(carry, j),
             ..inputs.prepare()
         }
     }
 }
 
 /// Contract-unit prices on one surface, keyed by expiry and tree resolution.
-pub(crate) struct TerminalPrices<'a> {
-    market: TreeMarket<'a>,
+#[derive(Default)]
+pub(crate) struct TerminalPrices {
     trees: BTreeMap<(usize, usize), TerminalTree>,
 }
 
-impl<'a> TerminalPrices<'a> {
-    pub fn new(surface: &'a Surface) -> Self {
+impl TerminalPrices {
+    pub fn from_trees(steps: usize, trees: impl Iterator<Item = TerminalTree>) -> Self {
         Self {
-            market: TreeMarket::new(surface.carry(), surface),
-            trees: BTreeMap::new(),
+            trees: trees.enumerate().map(|(j, t)| ((j, steps), t)).collect(),
         }
     }
 
-    pub fn for_audit(&mut self, j: usize, min_steps: usize) -> &mut TerminalTree {
-        self.trees
-            .entry((j, min_steps))
-            .or_insert_with(|| TerminalTree {
-                tree: self.market.for_expiry(j, min_steps),
-                prices: BTreeMap::new(),
-            })
+    pub fn merge(&mut self, other: Self) {
+        for (key, tree) in other.trees {
+            match self.trees.entry(key) {
+                std::collections::btree_map::Entry::Vacant(v) => {
+                    v.insert(tree);
+                }
+                std::collections::btree_map::Entry::Occupied(mut e) => {
+                    e.get_mut().prices.extend(tree.prices)
+                }
+            }
+        }
+    }
+
+    pub fn for_audit(
+        &mut self,
+        surface: &Surface,
+        j: usize,
+        min_steps: usize,
+    ) -> &mut TerminalTree {
+        self.trees.entry((j, min_steps)).or_insert_with(|| {
+            TerminalTree::new(TreeMarket::new(surface.carry(), surface).for_expiry(j, min_steps))
+        })
     }
 
     // Each validated quote occurs once. No need to retain scoring-only trees or prices.
@@ -204,6 +210,13 @@ pub(crate) struct TerminalTree {
 }
 
 impl TerminalTree {
+    pub fn new(tree: ExerciseTree) -> Self {
+        Self {
+            tree,
+            prices: BTreeMap::new(),
+        }
+    }
+
     pub fn get(&self, kind: OptionKind, strike: f64) -> Option<f64> {
         self.prices
             .get(&(strike.to_bits(), kind == OptionKind::Call))
@@ -230,12 +243,39 @@ struct TreeInputs<'a> {
 
 /// Strike-independent data for one expiry and one choice of tree size.
 pub(crate) struct ExerciseTree {
-    pub underlying: f64,
+    pub floor: ExerciseFloor,
     forward: f64,
     maturity: f64,
     discount: f64,
     lattice: Option<grid::Lattice>,
+}
+
+/// Exercise today or at any earlier listed maturity, independent of volatility.
+pub(crate) struct ExerciseFloor {
+    underlying: f64,
     earlier: Vec<(f64, f64)>,
+}
+
+impl ExerciseFloor {
+    pub fn immediate(underlying: f64) -> Self {
+        Self {
+            underlying,
+            earlier: Vec::new(),
+        }
+    }
+    pub fn new(carry: &CarryCurve, j: usize) -> Self {
+        if carry.spot().is_none() {
+            return Self::immediate(carry.f[j]);
+        }
+        Self {
+            underlying: carry.s0,
+            earlier: carry.f[..j]
+                .iter()
+                .copied()
+                .zip(carry.d[..j].iter().copied())
+                .collect(),
+        }
+    }
 }
 
 #[cfg(test)]

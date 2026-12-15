@@ -43,3 +43,23 @@ pub(crate) fn percentile_sorted(sorted: &[f64], p: f64) -> f64 {
     let frac = pos - lo as f64;
     sorted[lo] * (1.0 - frac) + sorted[hi] * frac
 }
+
+/// Mean of the central half of the weight, splitting boundary observations.
+pub(crate) fn central_half(mut points: Vec<(f64, f64)>) -> Option<(f64, f64)> {
+    points.sort_unstable_by(|a, b| a.0.total_cmp(&b.0));
+    let total = points.iter().map(|p| p.1).sum::<f64>();
+    if total <= 0. {
+        return None;
+    }
+    let mut sum = 0.;
+    let mut value = 0.;
+    for (w, weight) in points {
+        let next = sum + weight;
+        let overlap = next.min(0.75 * total) - sum.max(0.25 * total);
+        if overlap > 0. {
+            value += w * overlap;
+        }
+        sum = next;
+    }
+    Some((value / (0.5 * total), total))
+}

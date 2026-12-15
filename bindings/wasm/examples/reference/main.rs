@@ -29,7 +29,6 @@ use unfold_core::OptionKind::Call;
 use unfold_core::OptionKind::Put;
 use unfold_core::PremiumStyle;
 use unfold_core::Quote;
-use unfold_core::QuoteSelection;
 use unfold_core::SettlementKind;
 use unfold_core::UnderlyingKind;
 use unfold_core::unfold;
@@ -101,11 +100,7 @@ fn plot(e: Expiry<'_>) -> unfold_core::Result<Vec<Value>> {
 }
 
 fn summary(fit: &Fit) -> Value {
-    let selection = match fit.surface.quote_selection() {
-        QuoteSelection::All => "all",
-        QuoteSelection::OtmOnly => "otm_only",
-        QuoteSelection::ContractDefault => unreachable!("expected a resolved quote selection"),
-    };
+    let selection = unfold_bindings::quote_selection(&fit.surface);
     json!({
         "status": fit.diagnostics.solver_status, "passed": fit.audit.as_ref().unwrap().passed,
         "spec": fit.surface.spec(), "quote_selection": selection,

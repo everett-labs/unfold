@@ -39,7 +39,7 @@ pub struct Diagnostics {
     pub timing: Timing,
     /// Status of the last spline solve on the final pass.
     pub solver_status: SolverStatus,
-    /// Additional fitting passes after the initial fit. Zero for European exercise.
+    /// Probe and correction updates after the initial fit. Zero for European exercise.
     pub american_iterations: usize,
 }
 
