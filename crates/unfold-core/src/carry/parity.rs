@@ -16,6 +16,8 @@
 //! C_bid - P_ask ≤ A - D K ≤ C_ask - P_bid. The joint fit scales these
 //! intervals only after filtering and estimating the reference forwards.
 
+use std::collections::HashMap;
+
 use exn::bail;
 
 use super::CarryConfig;
@@ -23,6 +25,7 @@ use super::futures_discount_prior;
 use crate::chain::DeliverySlice;
 use crate::chain::OptionKind;
 use crate::chain::PreparedChain;
+use crate::chain::Row;
 use crate::chain::StrikePair;
 use crate::error::Result;
 use crate::error::UnfoldError;
@@ -31,6 +34,7 @@ use crate::prices::ContinuationEvidence;
 use crate::prices::ExercisePremiums;
 use crate::prices::PriceDifference;
 use crate::prices::RawPrice;
+use crate::prices::RawSpread;
 use crate::statistics::central_half;
 use crate::statistics::median;
 use crate::statistics::percentile_sorted;
@@ -756,62 +760,70 @@ pub(super) fn collect(
 // just after it can both stop gaining value with maturity. When the
 // opposite rights have only offers, ordinary parity sees only one edge.
 pub(super) struct ExerciseWindow {
+    pub spot: f64,
     pub expiry: usize,
-    pub discount: f64,
-    pub payment_pv: f64,
+    pub call: ExerciseWing,
+    pub put: ExerciseWing,
     pub confidence: f64,
-    pub noise: f64,
 }
 
 fn exercise_windows(chain: &PreparedChain<'_>, slices: &[ParitySlice]) -> Vec<ExerciseWindow> {
-    let Some(spot) = chain
-        .spot_ref
-        .filter(|_| chain.spec.is_american() && !chain.spec.is_futures())
-    else {
+    if chain.expiries.len() < 3 || !chain.spec.is_american() || chain.spec.is_futures() {
+        return Vec::new();
+    }
+    let Some(spot) = chain.spot_ref else {
         return Vec::new();
     };
+    let books: Vec<_> = chain
+        .expiry_rows()
+        .map(|range| {
+            chain.rows[range]
+                .iter()
+                .filter(|r| r.kind.intrinsic(spot, r.strike) > 0. && r.raw_spread().is_some())
+                .map(|r| (r.strike.to_bits(), r))
+                .collect::<HashMap<_, _>>()
+        })
+        .collect();
     let mut windows = Vec::new();
-    for (i, books) in chain.pairs.windows(3).enumerate() {
+    for (i, books) in books.windows(3).enumerate() {
         let expiry = i + 1;
-        let wings = |kind| exercise_wings(chain, books, &slices[expiry], spot, kind);
-        let calls = wings(OptionKind::Call);
-        let puts = wings(OptionKind::Put);
-        for call in calls {
-            // Immediately before exercise C = S - D Kc. Immediately after
-            // payment P = D Kp - S + PV. Check both verticals at this discount.
-            let discount = (spot - call.price.value()) / call.strike;
-            let support = call.support(discount);
-            for put in &puts {
-                let payment_pv = put.price.value() + spot - discount * put.strike;
-                let confidence = support * put.support(discount);
-                if discount > 0. && payment_pv > 0. && confidence > 0. {
-                    windows.push(ExerciseWindow {
-                        expiry,
-                        discount,
-                        payment_pv,
-                        confidence,
-                        noise: call.noise.hypot(put.noise),
-                    });
-                }
-            }
+        let wing =
+            |kind, discount| exercise_wing(chain, books, &slices[expiry], spot, kind, discount);
+        // C = S - D Kc and P = D Kp - S + PV at the payment date.
+        let Some(call) = wing(OptionKind::Call, None) else {
+            continue;
+        };
+        let discount = (spot - call.mid.value()) / call.strike;
+        let Some(put) = wing(OptionKind::Put, Some(discount)) else {
+            continue;
+        };
+        let confidence = call.support * put.support;
+        if discount > 0. && put.mid.value() + spot > discount * put.strike && confidence > 0. {
+            windows.push(ExerciseWindow {
+                spot,
+                expiry,
+                call,
+                put,
+                confidence,
+            });
         }
     }
     windows
 }
 
-struct ExerciseWing {
-    strike: f64,
-    price: RawPrice,
-    noise: f64,
-    plateau: f64,
-    verticals: Vec<Vertical>,
+pub(super) struct ExerciseWing {
+    pub strike: f64,
+    pub interval: RawSpread,
+    pub mid: RawPrice,
+    pub noise: f64,
+    support: f64,
 }
 
-struct Vertical {
-    distance: f64,
-    gap: PriceDifference,
-    tick: f64,
-    weight: f64,
+struct WingQuote<'a> {
+    row: &'a Row,
+    spread: RawSpread,
+    depth: f64,
+    strength: f64,
 }
 
 // Overlapping spreads agree. Only a gap beyond the executable interval
@@ -821,115 +833,112 @@ fn agreement(gap: PriceDifference, expected: f64, tick: f64) -> f64 {
     1. - smoothstep(outside, 0., tick)
 }
 
-impl ExerciseWing {
-    fn support(&self, discount: f64) -> f64 {
-        self.plateau
-            * self
-                .verticals
-                .iter()
-                .map(|v| v.weight * agreement(v.gap, discount * v.distance, v.tick))
-                .sum::<f64>()
-    }
-}
-
-// Only the onset of a plateau locates a payment window. Match the
-// same strike across three books, skipping unrelated outer listings.
-fn exercise_wings(
+// Match the ITM right itself. Only a live opposite bid rules out exercise.
+fn exercise_wing(
     chain: &PreparedChain<'_>,
-    books: &[Vec<StrikePair>],
+    books: &[HashMap<u64, &Row>],
     slice: &ParitySlice,
     spot: f64,
     kind: OptionKind,
-) -> Vec<ExerciseWing> {
-    let rows = |pair: &StrikePair| {
-        let (itm, otm) = match kind {
-            OptionKind::Call => (pair.call, pair.put),
-            OptionKind::Put => (pair.put, pair.call),
-        };
-        (&chain.rows[itm], &chain.rows[otm])
-    };
-    let mut candidates = books[1]
-        .iter()
-        .filter_map(|pair| {
-            let (row, other) = rows(pair);
-            let intrinsic = kind.intrinsic(spot, pair.strike);
-            let spread = row.raw_spread()?;
-            if intrinsic <= 0. || other.bid.is_some() {
+    call_discount: Option<f64>,
+) -> Option<ExerciseWing> {
+    let eligible = |r: &Row| r.opposite.is_none_or(|i| chain.rows[i].bid.is_none());
+    let candidates = books[1]
+        .values()
+        .filter_map(|&row| {
+            if row.kind != kind || !eligible(row) {
                 return None;
             }
+            let spread = row.raw_spread()?;
+            let depth = kind.intrinsic(spot, row.strike);
             let uncertainty = (0.5 * spread.width()).hypot(row.tick);
-            let strength = smoothstep(spread.bid.value() - intrinsic, 0., uncertainty);
-            Some((row, spread, strength))
+            let strength = smoothstep(spread.bid.value() - depth, 0., uncertainty);
+            (strength > 0.).then_some(WingQuote {
+                row,
+                spread,
+                depth,
+                strength,
+            })
         })
         .collect::<Vec<_>>();
-    if kind == OptionKind::Put {
-        candidates.reverse();
-    }
-    let mut wings = Vec::new();
-    let mut available = 1.;
-    for (i, &(row, spread, strength)) in candidates.iter().enumerate() {
-        let strike = row.strike;
-        let matched = |book: &[StrikePair]| {
-            let index = book
-                .binary_search_by(|p| p.strike.total_cmp(&strike))
-                .ok()?;
-            let (itm, otm) = rows(&book[index]);
-            Some((itm.raw_spread()?, itm.tick, otm.bid.is_none()))
-        };
-        let (Some((before, previous_tick, _)), Some((later, tick, true))) =
-            (matched(&books[0]), matched(&books[2]))
-        else {
-            continue;
-        };
-        let price = spread.midpoint();
-        // A rise smaller than the combined quote uncertainty is weak evidence of onset.
-        let uncertainty = (0.5 * before.width())
-            .hypot(previous_tick)
-            .hypot((0.5 * spread.width()).hypot(row.tick));
-        let onset = smoothstep(price.value() - before.midpoint().value(), 0., uncertainty);
-        // A weak onset leaves room for the next match. An informative
-        // contradiction consumes its share even when persistence or a vertical fails.
-        let evidence = strength * onset;
-        let weight = available * evidence;
-        available *= 1. - evidence;
-        if weight == 0. {
-            continue;
+    let innermost = candidates.iter().map(|q| q.depth).reduce(f64::min)?;
+    let onsets = candidates.iter().filter_map(|q| {
+        let key = q.row.strike.to_bits();
+        let before = books[0].get(&key)?;
+        let later = books[2].get(&key)?;
+        if q.depth <= innermost || !eligible(later) {
+            return None;
         }
-        let Ok(index) = slice
-            .pairs
-            .binary_search_by(|p| p.strike.total_cmp(&strike))
-        else {
-            continue;
+        let previous = before.raw_spread()?;
+        let uncertainty = (0.5 * previous.width())
+            .hypot(before.tick)
+            .hypot((0.5 * q.spread.width()).hypot(q.row.tick));
+        let rise = q.spread.midpoint().value() - previous.midpoint().value();
+        let evidence = q.strength * smoothstep(rise, 0., uncertainty);
+        Some((q, later, evidence))
+    });
+    // Compare widths in ticks so roundoff cannot break ties between equally
+    // precise strikes. Prefer the deepest of those with an inner witness.
+    let score = |q: &WingQuote, evidence: f64| {
+        let ticks = (q.spread.width() / q.row.tick).round();
+        evidence / (ticks.hypot(1.) * q.row.tick)
+    };
+    let (selected, later, evidence) = onsets.clone().max_by(|&(a, _, x), &(b, _, y)| {
+        score(a, x)
+            .total_cmp(&score(b, y))
+            .then(a.depth.total_cmp(&b.depth))
+    })?;
+    let WingQuote {
+        row, spread, depth, ..
+    } = *selected;
+    let tick = later.tick.hypot(row.tick);
+    let later = later.raw_spread()?;
+    let persistence = agreement(spread.minus(later), 0., tick);
+    let bid = spread.bid.value().max(later.bid.value());
+    let ask = spread.ask.value().min(later.ask.value());
+    let midpoint = spread.midpoint();
+    let (interval, mid) = if bid <= ask {
+        let overlap = RawSpread {
+            bid: RawPrice::new(bid),
+            ask: RawPrice::new(ask),
         };
-        let persistence = agreement(spread.minus(later), 0., tick.hypot(row.tick));
-        // A weak bid passes the unused weight to the next inner strike.
-        // A fully supported contradiction vetoes more distant evidence.
-        let mut remaining = 1.;
-        let mut verticals = Vec::new();
-        for &(inner, quote, weight) in &candidates[i + 1..] {
-            verticals.push(Vertical {
-                distance: (inner.strike - strike).abs(),
-                gap: spread.minus(quote),
-                tick: row.tick.hypot(inner.tick),
-                weight: remaining * weight,
-            });
-            remaining *= 1. - weight;
-            if remaining == 0. {
-                break;
-            }
-        }
-        wings.push(ExerciseWing {
-            strike,
-            price,
-            noise: spread.width().hypot(row.tick),
-            plateau: weight * persistence * slice.pairs[index].reliability,
-            verticals,
-        });
-        if available == 0. {
-            break;
-        }
-    }
-    wings
+        (overlap, RawPrice::new(midpoint.value().clamp(bid, ask)))
+    } else {
+        (spread, midpoint)
+    };
+    let discount = call_discount.unwrap_or((spot - mid.value()) / row.strike);
+    let vertical = |q: &WingQuote| {
+        agreement(
+            spread.minus(q.spread),
+            discount * (depth - q.depth),
+            row.tick.hypot(q.row.tick),
+        )
+    };
+    let inner = candidates
+        .iter()
+        .filter(|q| q.depth < depth)
+        .max_by(|a, b| {
+            a.strength
+                .total_cmp(&b.strength)
+                .then(a.depth.total_cmp(&b.depth))
+        })?;
+    // A wide outer listing may be imprecise yet still exclude this vertical.
+    let outer = onsets
+        .filter(|(q, _, _)| q.depth > depth)
+        .map(|(q, _, weight)| 1. - weight * (1. - vertical(q)))
+        .fold(1., f64::min);
+    let reliability = slice
+        .pairs
+        .iter()
+        .find(|p| p.strike == row.strike)
+        .map_or(1., |p| p.reliability);
+    Some(ExerciseWing {
+        strike: row.strike,
+        interval,
+        mid,
+        noise: spread.width().hypot(row.tick),
+        support: evidence * persistence * reliability * inner.strength * vertical(inner) * outer,
+    })
 }
 
 // Without an adjacent expiry or a spot observation, prepaid alone
@@ -1272,7 +1281,7 @@ fn delivery_references(
 }
 
 /// At a daily price limit a published future can diverge from near-ATM
-/// parity. Taper its influence as the median relative discrepancy grows.
+/// parity. Check two-sided consensus and corroborated bounds separately.
 fn futures_weight(published: f64, rough: f64, screen: &DiscountScreen) -> f64 {
     let mut pairs = Vec::new();
     for (_, pair) in &screen.pairs {
@@ -1284,12 +1293,37 @@ fn futures_weight(published: f64, rough: f64, screen: &DiscountScreen) -> f64 {
     if pairs.len() < 2 {
         return FULL_WEIGHT;
     }
+    let two_sided = pairs
+        .iter()
+        .filter(|(_, p, _)| p.midpoint.is_some())
+        .count();
     let discrepancy_at = |discount: f64| {
-        let errors = pairs.iter().map(|&(distance, interval, _)| {
+        // A single outlier on either side cannot veto a publication.
+        let mut centres = Vec::with_capacity(two_sided);
+        let mut lower = [0_f64; 2];
+        let mut upper = [0_f64; 2];
+        for &(distance, p, _) in &pairs {
             let value = discount * distance;
-            (interval.lo() - value).max(value - interval.hi()).max(0.0)
-        });
-        sample_median(errors) / published
+            let lo = p.lo() - value;
+            let hi = value - p.hi();
+            if p.midpoint.is_some() {
+                centres.push(lo.max(hi).max(0.));
+                // Once a median is available, complete pairs vote only there.
+                if two_sided >= 2 {
+                    continue;
+                }
+            }
+            for (top, error) in [(&mut lower, lo), (&mut upper, hi)] {
+                top[1] = top[1].max(top[0].min(error));
+                top[0] = top[0].max(error);
+            }
+        }
+        let centre = if two_sided >= 2 {
+            median(&mut centres)
+        } else {
+            0.
+        };
+        centre.max(lower[1]).max(upper[1]) / published
     };
     let mut discrepancy = discrepancy_at(screen.discount);
     // A bad endpoint can tilt the preliminary slope. Give each pair one

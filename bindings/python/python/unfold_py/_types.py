@@ -74,7 +74,8 @@ class OptionChain(_Chain, total=False):
     """A snapshot with a shared contract spec, default premium tick and distinct maturities.
 
     Supply expiries in any order. The optional spot_ref guides carry estimation
-    in strike units, and label identifies the instrument.
+    in strike units, and label identifies the instrument. For a single American
+    spot expiry, spot_ref fixes the spot used for immediate exercise.
     """
 
     spot_ref: Optional[float]

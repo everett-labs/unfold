@@ -3838,6 +3838,100 @@ fn american_spot_uses_complementary_bounds_across_expiries() -> Result<()> {
 }
 
 #[test]
+fn american_publication_distinguishes_bounds_from_centres() -> Result<()> {
+    let fit_style = |style, mut quotes: Vec<Quote>, published| -> Result<(f64, f64)> {
+        let run = |quotes| -> Result<_> {
+            let mut book = ExpiryQuotes::new(0.25, quotes);
+            book.public_forward = Some(published);
+            let spec = ContractSpec::linear_futures(style, Upfront);
+            let surface = unfold(&OptionChain::new(spec, 0.01, vec![book]))?.surface;
+            let expiry = surface.expiry(0).unwrap();
+            let CarrySource::JointFit {
+                public_forward_weight: Some(weight),
+                ..
+            } = expiry.carry_source()
+            else {
+                panic!("missing publication");
+            };
+            Ok((weight, expiry.forward()))
+        };
+        let result = run(quotes.clone())?;
+        quotes.reverse();
+        let reversed = run(quotes)?;
+        assert_eq!(result.0, reversed.0);
+        assert_abs_diff_eq!(result.1, reversed.1, epsilon = 0.01);
+        Ok(result)
+    };
+    let fit = |quotes, published| fit_style(American, quotes, published);
+    let pair = |k: f64, forward: f64, half: f64| {
+        let call = 5. + 0.5 * (forward - k);
+        let put = call + k - forward;
+        [
+            Quote::call(k, call - half, call + half),
+            Quote::put(k, put - half, put + half),
+        ]
+    };
+    let lower = |k, f| {
+        [
+            Quote::bid_only(Call, k, 6. + f - k),
+            Quote::ask_only(Put, k, 6.),
+        ]
+    };
+    let clean = |k: i32| pair(k.into(), 100., 0.01);
+    let centres: Vec<_> = (98..=102).flat_map(clean).collect();
+    let (full, forward) = fit(centres.clone(), 100.)?;
+    assert!(full > 0.);
+    assert_abs_diff_eq!(forward, 100., epsilon = 0.01);
+    // Two stale centres at 104 cannot overrule seven clean pairs at 100.
+    let mut mixed: Vec<_> = (97..=103).flat_map(clean).collect();
+    mixed.extend([104., 105.].into_iter().flat_map(|k| pair(k, 104., 0.01)));
+    for style in [European, American] {
+        assert_eq!(fit_style(style, mixed.clone(), 100.)?.0, full);
+    }
+    for count in [0, 6, 12] {
+        let mut quotes = centres.clone();
+        quotes.extend((0..count).flat_map(|i| lower(92. + 0.5 * f64::from(i), 96.)));
+        let (weight, forward) = fit(quotes, 105.)?;
+        assert_eq!(weight, 0.);
+        assert_abs_diff_eq!(forward, 100., epsilon = 0.01);
+    }
+    // Broad centres admit 96.5, but independent lower bounds require 100.
+    let mut broad: Vec<_> = (98..=102)
+        .flat_map(|k| pair(k.into(), 100., 1.81))
+        .collect();
+    broad.extend((92..98).flat_map(|k| lower(k.into(), 100.)));
+    assert_eq!(fit(broad, 96.5)?.0, 0.);
+    // With fewer than two centres, both lower edges survive completion.
+    for (edge, complete) in [(lower(100., 100.), false), (clean(100), true)] {
+        let mut quotes = vec![Quote::call(103., 4., 4.1), Quote::put(97., 4., 4.1)];
+        quotes.extend(lower(99., 100.));
+        quotes.extend([
+            Quote::ask_only(Call, 101., 5.1),
+            Quote::bid_only(Put, 101., 6.),
+        ]);
+        quotes.extend(edge);
+        quotes.extend((90..94).flat_map(|k| lower(k.into(), 94.)));
+        assert_eq!(fit(quotes.clone(), 95.)?.0, 0.);
+        quotes.extend([Quote::call(95., 5., 5.1), Quote::put(95., 5., 5.1)]);
+        let weight = fit(quotes, 95.)?.0;
+        if complete {
+            // Two centres now split between 95 and 100.
+            assert!(weight > 0. && weight < full);
+        } else {
+            assert_eq!(weight, 0.);
+        }
+    }
+    let mut outliers = vec![Quote::call(100., 5., 5.1)];
+    outliers.extend(lower(99., 105.));
+    outliers.extend([
+        Quote::ask_only(Call, 101., 6.),
+        Quote::bid_only(Put, 101., 12.),
+    ]);
+    assert_eq!(fit(outliers, 100.)?.0, full);
+    Ok(())
+}
+
+#[test]
 fn american_lower_bound_constrains_futures_with_a_spot_reference() -> Result<()> {
     let mut input = OptionChain::new(
         ContractSpec::linear_futures(American, Upfront),
@@ -4061,14 +4155,63 @@ fn stale_american_wing_quotes_need_support_from_adjacent_strikes() -> Result<()>
     Ok(())
 }
 
+fn check_dividend_book(mut book: OptionChain, reference: &Surface) -> Result<()> {
+    for _ in 0..2 {
+        let surface = unfold(&book)?.surface;
+        let events = surface.carry().dividends().unwrap().events();
+        assert_eq!(events.len(), 1);
+        assert_eq!(events[0].estimated_time, 0.375);
+        assert_abs_diff_eq!(events[0].estimated_cash, 1.70, epsilon = book.tick);
+        for (a, b) in reference.expiries().zip(surface.expiries()) {
+            assert_abs_diff_eq!(a.forward(), b.forward(), epsilon = book.tick);
+        }
+        for expiry in &mut book.expiries {
+            expiry.quotes.reverse();
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn missing_otm_offers_preserve_american_exercise_evidence() -> Result<()> {
+    let chain = dividend_book(1.70);
+    let reference = unfold(&chain)?.surface;
+    for (kind, strikes) in [(Put, 80. ..=90.), (Call, 110. ..=120.)] {
+        for j in 0..3 {
+            let mut book = chain.clone();
+            let quotes = &mut book.expiries[j].quotes;
+            quotes.retain(|q| q.kind != kind || !strikes.contains(&q.strike) || q.bid.is_some());
+            assert!(quotes.len() < chain.expiries[j].quotes.len());
+            check_dividend_book(book, &reference)?;
+        }
+        // A live opposite bid precludes the plateau.
+        let mut book = chain.clone();
+        let strike = if kind == Put { 80. } else { 118. };
+        book.expiries[0]
+            .quotes
+            .retain(|q| q.kind == kind || q.strike == strike || (q.strike - 100.).abs() < 5.);
+        let control = unfold(&book)?.surface;
+        assert_eq!(control.carry().dividends().unwrap().events().len(), 1);
+        let other = book.expiries[2]
+            .quotes
+            .iter_mut()
+            .find(|q| q.kind == kind && q.strike == strike)
+            .unwrap();
+        other.bid = Some(chain.tick);
+        let blocked = unfold(&book)?.surface;
+        assert!(blocked.carry().dividends().unwrap().events().is_empty());
+    }
+    Ok(())
+}
+
 #[test]
 fn exercise_onset_is_continuous_across_the_later_bid() -> Result<()> {
     let mut chain = dividend_book(1.70);
-    // Only the outer call matches across all three books. An inner plateau
+    // Only the outer deep call remains in the first book. An inner plateau
     // would otherwise conceal a discontinuity at the outer strike.
     chain.expiries[0]
         .quotes
-        .retain(|q| q.kind != Put || q.strike == 80. || q.strike >= 96.);
+        .retain(|q| q.kind != Call || q.strike == 80. || q.strike >= 96.);
     let outer = |book: &ExpiryQuotes| {
         book.quotes
             .iter()
@@ -4166,23 +4309,29 @@ fn one_sided_wing_subdivision_preserves_the_central_fit() -> Result<()> {
 fn uninformative_outer_listings_preserve_the_dividend() -> Result<()> {
     let chain = dividend_book(1.70);
     let reference = unfold(&chain)?.surface;
-    let check = |mut book: OptionChain| -> Result<()> {
-        for _ in 0..2 {
-            let surface = unfold(&book)?.surface;
-            let events = surface.carry().dividends().unwrap().events();
-            assert_eq!(events.len(), 1);
-            assert_eq!(events[0].estimated_time, 0.375);
-            assert_abs_diff_eq!(events[0].estimated_cash, 1.70, epsilon = chain.tick);
-            for (a, b) in reference.expiries().zip(surface.expiries()) {
-                assert_abs_diff_eq!(a.forward(), b.forward(), epsilon = chain.tick);
-            }
-            for expiry in &mut book.expiries {
-                expiry.quotes.reverse();
-            }
+    check_dividend_book(chain.clone(), &reference)?;
+    let central = |s: &Surface| s.expiry(1).unwrap().price(Put, 98.);
+    for bid in [22.375, 22.70, 22.80, 22.90, 23.30] {
+        let mut book = chain.clone();
+        for (j, expiry) in book.expiries.iter_mut().enumerate() {
+            let lo = if j == 0 { 22.05 } else { bid };
+            expiry.quotes.extend([
+                Quote::call(78., lo, lo + 1.20),
+                Quote::ask_only(Put, 78., 0.10),
+            ]);
         }
-        Ok(())
-    };
-    check(chain.clone())?;
+        let surface = unfold(&book)?.surface;
+        assert_abs_diff_eq!(
+            central(&surface)?,
+            central(&reference)?,
+            epsilon = chain.tick
+        );
+        if bid == 23.30 {
+            assert!(surface.carry().dividends().unwrap().events().is_empty());
+        } else {
+            check_dividend_book(book, &reference)?;
+        }
+    }
     for (otm, strike) in [(Put, 78.), (Call, 122.)] {
         let itm = if otm == Put { Quote::call } else { Quote::put };
         // Completing the match, then nudging its bid above intrinsic,
@@ -4195,7 +4344,7 @@ fn uninformative_outer_listings_preserve_the_dividend() -> Result<()> {
                     .quotes
                     .extend([itm(strike, bid, 24.), Quote::ask_only(otm, strike, 0.10)]);
             }
-            check(book)?;
+            check_dividend_book(book, &reference)?;
         }
     }
     Ok(())
