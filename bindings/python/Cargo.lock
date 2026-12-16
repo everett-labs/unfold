@@ -344,6 +344,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "ricemath-quad"
+version = "0.1.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "d4d9598c4fe111ee8fe4df456a4d00003672889f33618a215af8b1204df9ce32"
+dependencies = [
+ "libm",
+]
+
+[[package]]
 name = "rustversion"
 version = "1.0.23"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -493,6 +502,7 @@ dependencies = [
  "clarabel",
  "exn",
  "libm",
+ "ricemath-quad",
  "serde",
 ]
 

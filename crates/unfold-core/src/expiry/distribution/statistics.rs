@@ -1,0 +1,295 @@
+// Copyright 2026 Everett Labs Developers
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+use exn::bail;
+use ricemath_quad::Options;
+use ricemath_quad::Pair;
+use ricemath_quad::Workspace;
+use ricemath_quad::qag;
+
+use super::Coordinate;
+use super::Distribution;
+use super::Piece;
+use super::Ratio;
+use super::Shape;
+use crate::Result;
+use crate::UnfoldError;
+
+/// Central statistics in the distribution's active units.
+#[derive(Clone, Copy, Debug, PartialEq, serde::Serialize)]
+pub struct Moments {
+    /// Expected value.
+    pub mean: f64,
+    /// Second central moment.
+    pub variance: f64,
+    /// Standardized third moment, undefined for a point mass.
+    pub skewness: Option<f64>,
+    /// Standardized fourth moment minus three, undefined for a point mass.
+    pub excess_kurtosis: Option<f64>,
+}
+
+impl Distribution<'_> {
+    /// Expected value in the current coordinate.
+    pub fn mean(&self) -> Result<f64> {
+        let (mean, ..) = self.first_pass()?;
+        Ok(mean * self.scale())
+    }
+
+    fn scale(&self) -> f64 {
+        if self.coordinate == Coordinate::Price {
+            self.expiry.forward()
+        } else {
+            1.
+        }
+    }
+
+    fn bounds(&self) -> (Ratio, Ratio) {
+        self.condition
+            .map_or((Ratio::ZERO, Ratio::INFINITY), |c| (c.low_x(), c.high_x()))
+    }
+
+    fn first_pass(&self) -> Result<(f64, Center, f64)> {
+        let (low, high) = self.bounds();
+        let mut center = Center {
+            axis: match self.coordinate {
+                Coordinate::Price | Coordinate::Normalized => Axis::Linear,
+                Coordinate::LogMoneyness => Axis::Log,
+            },
+            origin: Ratio::ZERO,
+            displacement: 0.,
+            unit: 1.,
+        };
+        // Normalize before multiplying by small offsets in remote wings.
+        let normalizer = self.condition.map_or(1., |c| c.mass);
+        let mut mass = 0.;
+        let mut sum = 0.;
+        for p in self.pieces(low, high) {
+            let weight = p.checked_mass()?;
+            if weight == 0. {
+                continue;
+            }
+            if mass == 0. {
+                center.origin = match center.axis {
+                    Axis::Log if p.a == Ratio::ZERO => Ratio(1.),
+                    _ => p.a,
+                };
+            }
+            mass += weight;
+            sum += (weight / normalizer) * p.centered(center, |x| x)?;
+        }
+        center.displacement = sum / (mass / normalizer);
+        let origin = match center.axis {
+            Axis::Linear => center.origin.0,
+            Axis::Log => center.origin.0.ln(),
+        };
+        let mean = origin + center.displacement;
+        if !(mean * self.scale()).is_finite() {
+            bail!(UnfoldError::solver_failure("non-finite distribution mean"));
+        }
+        Ok((mean, center, mass))
+    }
+
+    /// Integrate about the mean to avoid subtracting nearly equal raw moments.
+    pub fn moments(&self) -> Result<Moments> {
+        let (mean, mut center, total) = self.first_pass()?;
+        let (low, high) = self.bounds();
+        let expectation = |center, f: fn(f64) -> f64| -> Result<f64> {
+            let mut sum = 0.;
+            for p in self.pieces(low, high) {
+                let weight = p.mass() / total;
+                if weight > 0. {
+                    sum += weight * p.centered(center, f)?;
+                }
+            }
+            Ok(sum)
+        };
+        // Mean absolute deviation tracks the occupied scale even in tiny or unbounded wings.
+        center.unit = expectation(center, f64::abs)?;
+        if center.unit == 0. {
+            return Ok(Moments {
+                mean: mean * self.scale(),
+                variance: 0.,
+                skewness: None,
+                excess_kurtosis: None,
+            });
+        }
+        let second = expectation(center, |x| x * x)?;
+        let third = expectation(center, |x| x.powi(3))?;
+        let fourth = expectation(center, |x| x.powi(4))?;
+        let scale = self.scale();
+        let unit = center.unit * scale;
+        let variance = second * unit * unit;
+        let skewness = (second > 0.).then(|| third / (second * second.sqrt()));
+        let excess_kurtosis = (second > 0.).then(|| fourth / second.powi(2) - 3.);
+        if !variance.is_finite()
+            || variance < 0.
+            || skewness
+                .into_iter()
+                .chain(excess_kurtosis)
+                .any(|v| !v.is_finite())
+        {
+            bail!(UnfoldError::solver_failure(
+                "non-finite distribution moments"
+            ));
+        }
+        Ok(Moments {
+            mean: mean * scale,
+            variance,
+            skewness,
+            excess_kurtosis,
+        })
+    }
+}
+
+#[derive(Clone, Copy)]
+enum Axis {
+    Linear,
+    Log,
+}
+
+// Keep the displacement separate even when the rounded mean coincides
+// with an endpoint of a one-ULP interval.
+#[derive(Clone, Copy)]
+struct Center {
+    origin: Ratio,
+    displacement: f64,
+    axis: Axis,
+    unit: f64,
+}
+
+impl Center {
+    fn offset(self, Ratio(x): Ratio) -> f64 {
+        let delta = x - self.origin.0;
+        let relative = match self.axis {
+            Axis::Linear => delta,
+            Axis::Log if delta.abs() < 0.5 * self.origin.0 => (delta / self.origin.0).ln_1p(),
+            Axis::Log => x.ln() - self.origin.0.ln(),
+        };
+        relative - self.displacement
+    }
+}
+
+impl Piece {
+    // Integrate local distances so even a one-ULP interval has interior points.
+    fn centered(self, center: Center, f: impl Fn(f64) -> f64) -> Result<f64> {
+        let (a, b) = (self.a.0, self.b.0);
+        let moment = |x: f64| f(x / center.unit);
+        match self.shape {
+            Shape::Line(l, r) => {
+                let offset = center.offset(self.a);
+                integrate(|u| {
+                    let dx = u * (b - a);
+                    let delta = match center.axis {
+                        Axis::Linear => dx,
+                        Axis::Log => (dx / a).ln_1p(),
+                    };
+                    moment(offset + delta) * (l * (1. - u) + r * u) / ((l + r) / 2.)
+                })
+            }
+            Shape::Power(k, _) => {
+                let offset = center.offset(self.b);
+                let limit = -k * self.log_ratio();
+                match center.axis {
+                    Axis::Linear => exponential(limit, k, |t| {
+                        let z = -t / k;
+                        // Preserve small x far from b and small differences near b.
+                        moment(if t > k {
+                            center.offset(Ratio(b * z.exp()))
+                        } else {
+                            offset + b * z.exp_m1()
+                        })
+                    }),
+                    Axis::Log => exponential(limit, 1., |t| moment(offset - t / k)),
+                }
+            }
+            Shape::Exponential(k, _) => {
+                let offset = center.offset(self.a);
+                exponential(k * (b - a), 1., |t| {
+                    let delta = match center.axis {
+                        Axis::Linear => t / k,
+                        Axis::Log => (t / (a * k)).ln_1p(),
+                    };
+                    moment(offset + delta)
+                })
+            }
+        }
+    }
+}
+
+// Both t = k ln(b/x) and t = k(x-a) have unit exponential density.
+// Map [0, limit] to [0, end] via t/(1+t), including an infinite limit.
+fn exponential(limit: f64, scale: f64, f: impl Fn(f64) -> f64) -> Result<f64> {
+    let end = if limit.is_infinite() {
+        1.
+    } else {
+        limit / (1. + limit)
+    };
+    let mass = -(-limit).exp_m1();
+    let density = |v: f64| {
+        let t = v / (1. - v);
+        f(t) * (-t).exp() * (1. + t).powi(2)
+    };
+    // Log spacing resolves both the power wing's exp(-t/k) and the unit density.
+    if scale < end {
+        let span = (end / scale).ln_1p();
+        return integrate(|u| {
+            let v = scale * (u * span).exp_m1();
+            density(v) * ((scale + v) / mass) * span
+        });
+    }
+    integrate(|u| density(u * end) * (end / mass))
+}
+
+// Odd moments can cancel to zero. Sample the midpoint too because the
+// density can vanish at the left endpoint.
+fn integrate(f: impl Fn(f64) -> f64) -> Result<f64> {
+    let (left, mid) = (f(0.), f(0.5));
+    // f64::max ignores a single NaN.
+    if !left.is_finite() || !mid.is_finite() {
+        bail!(UnfoldError::solver_failure("non-finite moment integrand"));
+    }
+    let mut options = Options::default();
+    options.epsrel = 1e-13;
+    options.epsabs = options.epsrel * left.abs().max(mid.abs());
+    let mut work = Workspace::<f64, 128>::new();
+    let result = qag(f, 0., 1., Pair::Gk15, &options, &mut work)
+        .map_err(|e| UnfoldError::solver_failure(format!("moment integration: {e}")))?;
+    if !result.is_converged() || !result.value.is_finite() {
+        bail!(UnfoldError::solver_failure(format!(
+            "moment integration: {:?}",
+            result.status
+        )));
+    }
+    Ok(result.value)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::integrate;
+
+    #[test]
+    fn signed_integral_can_cancel_with_zero_left_density() {
+        let value = integrate(|x| x * (x - 2. / 3.)).unwrap();
+        assert!(value.abs() < 1e-15);
+    }
+
+    #[test]
+    fn rejects_nonfinite_interior_samples() {
+        for value in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+            assert!(integrate(|x| if x == 0. { value } else { 1. }).is_err());
+            assert!(integrate(|x| if x > 0. { value } else { 1. }).is_err());
+            assert!(integrate(|x| if x > 0.6 { value } else { 1. }).is_err());
+        }
+    }
+}

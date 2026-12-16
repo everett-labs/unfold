@@ -29,6 +29,7 @@ version.workspace = true
 clarabel = { workspace = true }
 exn = { workspace = true }
 libm = { workspace = true }
+ricemath-quad = { workspace = true }
 serde = { workspace = true }
 
 [dev-dependencies]

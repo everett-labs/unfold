@@ -14,6 +14,8 @@
 
 //! Distribution queries for one fitted expiry.
 
+mod statistics;
+
 use std::ops::Bound;
 use std::ops::Bound::Excluded;
 use std::ops::Bound::Included;
@@ -21,6 +23,7 @@ use std::ops::Bound::Unbounded;
 use std::ops::RangeBounds;
 
 use exn::bail;
+pub use statistics::Moments;
 
 use super::Coordinate;
 use super::Expiry;
