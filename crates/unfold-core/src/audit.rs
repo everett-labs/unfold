@@ -540,6 +540,113 @@ mod tests {
     }
 
     #[test]
+    fn contraction_changes_whether_the_power_wing_is_unbounded() -> crate::Result<()> {
+        use std::ops::Bound::Excluded;
+        use std::ops::Bound::Unbounded;
+        let surface = single(triangle_with_put(1.5, 0.01));
+        let short = |s: f64| surface.interpolate_expiry(surface.maturities()[0] * s * s);
+        let view = short(0.75)?;
+        let d = view.distribution().normalized();
+        // A pure power wing has conditional mean x*k/(k+s). The put
+        // here is too small to recover from a rounded ITM call.
+        let x = 1e-12;
+        let strike = x * view.forward();
+        let put = view.european_price(Put, strike)? / view.prepaid_forward().unwrap();
+        assert_abs_diff_eq!(put / (x * d.cdf(x)), 0.75 / (0.5 + 0.75), epsilon = 1e-13);
+        assert!(view.iv(strike)?.is_some());
+        assert_eq!(d.mode()?, None);
+        assert!(d.log_returns().mode()?.is_some());
+        assert!(short(0.25)?.distribution().mode()?.is_some());
+        let wing = d.condition(..0.25)?;
+        assert_eq!(wing.condition(0.1..)?.mode()?, Some(0.1));
+        assert_eq!(wing.condition((Excluded(0.1), Unbounded))?.mode()?, None);
+
+        for put in [0., 0.01] {
+            let surface = single(triangle_with_put(1.01, put));
+            let view = surface.interpolate_expiry(surface.maturities()[0] / 4.)?;
+            let d = view.distribution().normalized();
+            if put == 0. {
+                assert_eq!(d.density(1e-320), 0.);
+            }
+            assert!(d.log_returns().density(1e-320_f64.ln()).is_finite());
+        }
+
+        // alpha = 1.25 and s = 0.5 give a contracted exponent of 0.5.
+        let surface = single(triangle_with_put(1.25, 0.01));
+        let view = surface.interpolate_expiry(surface.maturities()[0] / 4.)?;
+        let d = view.distribution().normalized();
+        let p = 1e-200_f64;
+        for dist in [d, d.condition(..=0.25)?] {
+            let expected = 0.25_f64.ln() + (p / dist.cdf(0.25)).ln() / 0.5;
+            assert_abs_diff_eq!(
+                dist.log_returns().quantile(p).unwrap(),
+                expected,
+                epsilon = 2e-13
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn contracted_uniform_wing_survives_extreme_inverse_strikes() -> crate::Result<()> {
+        // Choose s = alpha - 1 so the transformed wing is uniform.
+        for alpha in [1.000001_f64, 1.01] {
+            let s = alpha - 1.;
+            let surface = single(triangle_with_put(alpha, 0.01));
+            let view = surface.interpolate_expiry(surface.maturities()[0] * s.powi(2))?;
+            let d = view.distribution().normalized();
+            // Integrate z^s against the unit-mass triangle and the added wing.
+            let triangle =
+                4. * (1.5_f64.powf(s + 2.) - 2. + 0.5_f64.powf(s + 2.)) / ((s + 1.) * (s + 2.));
+            let weight = alpha * 0.01 / 0.5;
+            let mean = (triangle + weight * 0.5_f64.powf(s) / 2.) / (1. + weight);
+            let end = 0.5_f64.powf(s) / mean;
+            let density = weight / (1. + weight) / end;
+            // The original strike underflows for the first case. In the
+            // second it is subnormal and the original density overflows.
+            let x = if alpha == 1.01 {
+                (-730. * s).exp() / mean
+            } else {
+                end / 2.
+            };
+            let p = density * x;
+            let strike = x * view.forward();
+            let put = view.european_price(Put, strike)? / view.prepaid_forward().unwrap();
+            assert_abs_diff_eq!(put / (x * p), 0.5, epsilon = 1e-13);
+            assert!(view.iv(strike)?.is_some_and(f64::is_finite));
+            assert_abs_diff_eq!(d.cdf(x) / p, 1., epsilon = 1e-13);
+            assert_abs_diff_eq!(d.prob_above(x), 1. - p, epsilon = 1e-14);
+            assert_abs_diff_eq!(d.density(x) / density, 1., epsilon = 1e-13);
+            assert_abs_diff_eq!(d.quantile(p).unwrap() / x, 1., epsilon = 1e-13);
+            assert_abs_diff_eq!(
+                d.log_returns().quantile(p).unwrap(),
+                x.ln(),
+                epsilon = 1e-13
+            );
+            let wing = d.condition(..=x)?;
+            for q in [0.25, 0.75] {
+                assert_abs_diff_eq!(wing.quantile(q).unwrap() / x, q, epsilon = 1e-13);
+                assert_abs_diff_eq!(
+                    wing.log_returns().quantile(q).unwrap(),
+                    (q * x).ln(),
+                    epsilon = 1e-13
+                );
+            }
+        }
+        let surface = single(triangle_with_put(1.5, 0.01));
+        let short = surface.interpolate_expiry(surface.maturities()[0] / 4.)?;
+        let wing = short.distribution().normalized().condition(..=1e-20)?;
+        let m = wing.moments()?;
+        assert_abs_diff_eq!(m.mean / 1e-20, 0.5, epsilon = 1e-13);
+        assert_abs_diff_eq!(m.variance / 1e-40, 1. / 12., epsilon = 1e-13);
+        assert_abs_diff_eq!(m.skewness.unwrap(), 0., epsilon = 1e-13);
+        assert_abs_diff_eq!(m.excess_kurtosis.unwrap(), -1.2, epsilon = 1e-12);
+        assert_eq!(wing.mode()?, None);
+        assert_eq!(wing.condition(1e-21..)?.mode()?, Some(1e-21));
+        Ok(())
+    }
+
+    #[test]
     fn flat_power_wing_has_no_leftmost_point_at_zero() -> crate::Result<()> {
         let surface = single(triangle_with_put(2., 0.01));
         let wing = surface
@@ -839,6 +946,8 @@ mod tests {
             curve.pieces[1][3] = 1. / 12.;
             let surface = single(curve);
             let d = surface.expiry(0).unwrap().distribution().normalized();
+            let short = surface.interpolate_expiry(surface.maturities()[0] / 2.);
+            assert_eq!(short.is_ok(), dip <= tolerance);
             assert_eq!(d.condition(0.75..1.5).is_ok(), dip <= tolerance);
             assert_eq!(d.mean().is_ok(), dip <= tolerance);
             assert_eq!(d.moments().is_ok(), dip <= tolerance);

@@ -28,7 +28,7 @@ pub use pricer::Pricer;
 
 use crate::CarryPoint;
 use crate::CarryQuery;
-use crate::UnfoldError;
+use crate::black::implied_s_from_time_value;
 use crate::carry::CarrySource;
 use crate::chain::OptionKind;
 use crate::error::Result;
@@ -42,6 +42,14 @@ use crate::validation::positive;
 struct Ratio(f64);
 
 impl Ratio {
+    fn min(self, other: Self) -> Self {
+        Self(self.0.min(other.0))
+    }
+
+    fn max(self, other: Self) -> Self {
+        Self(self.0.max(other.0))
+    }
+
     fn from_positive_strike(strike: f64, forward: f64) -> Result<Self> {
         positive("strike", strike)?;
         let x = strike / forward;
@@ -286,8 +294,19 @@ impl fmt::Debug for Expiry<'_> {
 }
 
 #[derive(Clone, Copy, Debug)]
+struct Contraction<'a> {
+    expiry: Expiry<'a>,
+    forward: f64,
+    s: f64,
+    log_mean: f64,
+    wing: distribution::PowerWing,
+    total: f64,
+}
+
+#[derive(Clone, Copy, Debug)]
 enum Source<'a> {
     Fitted(Expiry<'a>),
+    Contracted(Contraction<'a>),
     Blended {
         lo: Expiry<'a>,
         hi: Expiry<'a>,
@@ -300,13 +319,16 @@ impl<'a> Source<'a> {
     fn forward(self) -> f64 {
         match self {
             Self::Fitted(e) => e.forward(),
+            Self::Contracted(c) => c.forward,
             Self::Blended { forward, .. } => forward,
         }
     }
 
     fn components(self) -> impl Iterator<Item = (f64, Expiry<'a>)> {
         match self {
-            Self::Fitted(e) => [Some((1., e)), None],
+            Self::Fitted(e) | Self::Contracted(Contraction { expiry: e, .. }) => {
+                [Some((1., e)), None]
+            }
             Self::Blended { lo, hi, weight, .. } => [Some((1. - weight, lo)), Some((weight, hi))],
         }
         .into_iter()
@@ -318,8 +340,9 @@ impl<'a> Source<'a> {
     }
 }
 
-/// European-equivalent view at a listed maturity or between consecutive
-/// expiries of one delivery. No exercise tree is built for this view.
+/// European-equivalent view at a listed maturity, between expiries of one
+/// delivery, or before the first expiry when spot is supplied. No exercise tree is built for this
+/// view.
 #[derive(Clone, Copy, Debug)]
 pub struct InterpolatedExpiry<'a> {
     source: Source<'a>,
@@ -327,13 +350,16 @@ pub struct InterpolatedExpiry<'a> {
 }
 
 impl Surface {
-    /// Interpolate within the listed range with default carry settings.
+    /// Interpolate with default carry settings through the last listed expiry.
+    /// A supplied spot also permits positive maturities before the first expiry.
     pub fn interpolate_expiry(&self, maturity: f64) -> Result<InterpolatedExpiry<'_>> {
         self.interpolate_expiry_with(maturity, CarryQuery::default())
     }
 
     /// Blend at fixed strike-to-forward ratio using the delivery's ATM variance clock.
-    /// The requested maturity must lie within that delivery's listed range.
+    /// Before the first expiry, contract its log returns by the square root
+    /// of relative maturity and recenter to preserve the forward. This requires
+    /// a spot contract with supplied spot.
     pub fn interpolate_expiry_with(
         &self,
         maturity: f64,
@@ -341,26 +367,21 @@ impl Surface {
     ) -> Result<InterpolatedExpiry<'_>> {
         let (carry, group) = self.carry().interpolate_in_group(maturity, query)?;
         let indices = group.expiries();
-        if maturity < self.maturities()[indices[0]] {
-            exn::bail!(UnfoldError::invalid_input(
-                "maturity precedes the first listed expiry"
-            ));
-        }
         let expiry = |index| Expiry {
             surface: self,
             index,
         };
         let i = indices.partition_point(|&j| self.maturities()[j] < maturity);
         let hi = expiry(indices[i]);
-        let source = if hi.maturity() == maturity {
-            Source::Fitted(hi)
-        } else {
-            Source::Blended {
+        let source = match i {
+            _ if hi.maturity() == maturity => Source::Fitted(hi),
+            0 => Source::Contracted(Contraction::new(hi, maturity, carry.forward)?),
+            _ => Source::Blended {
                 lo: expiry(indices[i - 1]),
                 hi,
                 weight: self.variance_weight(group.id(), i - 1, i, maturity),
                 forward: carry.forward,
-            }
+            },
         };
         Ok(InterpolatedExpiry { source, carry })
     }
@@ -369,6 +390,7 @@ impl Surface {
 impl<'a> InterpolatedExpiry<'a> {
     fn representative(&self) -> Expiry<'a> {
         match self.source {
+            Source::Contracted(c) => c.expiry,
             Source::Fitted(e) | Source::Blended { lo: e, .. } => e,
         }
     }
@@ -425,7 +447,11 @@ impl<'a> InterpolatedExpiry<'a> {
         } else {
             self.prepaid_forward().unwrap_or(self.forward())
         };
-        let price = scale * self.source.blend(|e| e.normalized_price(kind, x));
+        let price = scale
+            * match self.source {
+                Source::Contracted(c) => kind.intrinsic(1., x.0) + c.time_value(x)?,
+                _ => self.source.blend(|e| e.normalized_price(kind, x)),
+            };
         non_negative("European price", price)?;
         Ok(price)
     }
@@ -433,6 +459,10 @@ impl<'a> InterpolatedExpiry<'a> {
     /// Annualized Black IV at a positive strike, if invertible.
     pub fn iv(&self, strike: f64) -> Result<Option<f64>> {
         let Ratio(x) = Ratio::from_positive_strike(strike, self.forward())?;
+        if let Source::Contracted(c) = self.source {
+            let iv = implied_s_from_time_value(x, c.time_value(Ratio(x))?) / self.maturity().sqrt();
+            return Ok(Surface::filter_iv(iv));
+        }
         let call = self.source.blend(|e| e.surface.curve(e.index).call(x));
         Ok(Surface::usable_iv(
             x,

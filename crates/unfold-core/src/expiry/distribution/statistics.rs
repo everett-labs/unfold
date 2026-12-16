@@ -12,6 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+use std::ops::Bound;
 use std::ops::RangeBounds;
 
 use exn::bail;
@@ -20,10 +21,14 @@ use ricemath_quad::Pair;
 use ricemath_quad::Workspace;
 use ricemath_quad::qag;
 
+use super::Condition;
+use super::Contraction;
 use super::Coordinate;
 use super::Distribution;
+use super::Domain;
 use super::Expiry;
 use super::Piece;
+use super::PowerWing;
 use super::Ratio;
 use super::Segment;
 use super::Shape;
@@ -44,11 +49,101 @@ pub struct Moments {
     pub excess_kurtosis: Option<f64>,
 }
 
+impl<'a> Contraction<'a> {
+    pub(in crate::expiry) fn new(expiry: Expiry<'a>, maturity: f64, forward: f64) -> Result<Self> {
+        let s = (maturity / expiry.maturity()).sqrt();
+        let mut total = 0.;
+        let mut moment = 0.;
+        for piece in expiry.pieces(Ratio::ZERO, Ratio::INFINITY) {
+            let mass = piece.checked_mass()?;
+            if mass > 0. {
+                let power_mean = match piece.shape {
+                    Shape::Power(k, _) => piece.b.0.powf(s) * (k / (k + s)),
+                    _ => Segment::displayed(piece)
+                        .centered(Center::log(Ratio(1.)), |y| (s * y).exp())?,
+                };
+                moment += mass * power_mean;
+            }
+            total += mass;
+        }
+        let mean = moment / total;
+        if !(s > 0. && total.is_finite() && total > 0. && mean.is_finite() && mean > 0.) {
+            bail!(UnfoldError::solver_failure(
+                "invalid contracted distribution"
+            ));
+        }
+        let log_mean = mean.ln();
+        let wing = expiry.wing();
+        Ok(Self {
+            wing: PowerWing {
+                end: Ratio((s * wing.end.0.ln() - log_mean).exp()),
+                k: wing.k / s,
+                weight: wing.weight,
+            },
+            expiry,
+            forward,
+            s,
+            total,
+            log_mean,
+        })
+    }
+
+    fn bounds(self, c: Condition) -> Condition {
+        Condition {
+            low: if c.low_x() < self.wing.end {
+                Bound::Unbounded
+            } else {
+                c.low.map(|x| self.spline_bound(x))
+            },
+            high: c.high.map(|x| self.spline_bound(x)),
+            mass: c.mass,
+        }
+    }
+
+    // Integrate only the OTM side. Relative to the inverse strike the
+    // absolute payoff is x |exp(s log(z / h(x))) - 1|.
+    pub(in crate::expiry) fn time_value(self, x: Ratio) -> Result<f64> {
+        if x <= self.wing.end {
+            let put = self.wing.below(x) / self.total * (x.0 / (self.wing.k + 1.));
+            return Ok(put - (x.0 - 1.).max(0.));
+        }
+        let strike = self.spline_bound(x);
+        if strike == Ratio::INFINITY {
+            return Ok(0.);
+        }
+        let (low, high) = if x.0 <= 1. {
+            (Ratio::ZERO, strike)
+        } else {
+            (strike, Ratio::INFINITY)
+        };
+        let mut premium = 0.;
+        for piece in self.expiry.pieces(low, high) {
+            let mass = piece.mass();
+            if mass > 0. {
+                premium += mass
+                    * Segment::displayed(piece)
+                        .centered(Center::log(strike), |y| (self.s * y).exp_m1().abs())?;
+            }
+        }
+        Ok(x.0 * (premium / self.total))
+    }
+}
+
 impl<'a> Distribution<'a> {
     /// Expected value in the current coordinate.
     pub fn mean(&self) -> Result<f64> {
+        if let Some(mean) = self.known_mean() {
+            return Ok(mean);
+        }
         let (mean, ..) = self.first_pass()?;
         Ok(mean * self.scale())
+    }
+
+    fn known_mean(&self) -> Option<f64> {
+        (matches!(self.source, Source::Contracted(_))
+            && self.condition.is_none()
+            && self.coordinate != Coordinate::LogMoneyness)
+            .then(|| self.output(Ratio(1.)))
     }
 
     fn scale(&self) -> f64 {
@@ -71,12 +166,18 @@ impl<'a> Distribution<'a> {
             .map_or((Ratio::ZERO, Ratio::INFINITY), |c| (c.low_x(), c.high_x()))
     }
 
-    fn for_each_segment(&self, mut visit: impl FnMut(f64, Segment) -> Result<()>) -> Result<()> {
+    fn for_each_segment(
+        &self,
+        mut visit: impl FnMut(f64, Segment<'a>) -> Result<()>,
+    ) -> Result<()> {
         let (low, high) = self.bounds();
-        self.source.components().try_for_each(|(w, e)| {
-            e.pieces(low, high)
-                .try_for_each(|p| visit(w, Segment::displayed(p)))
-        })
+        match self.source {
+            Source::Contracted(t) => t.segments(low, high).try_for_each(|s| visit(1., s)),
+            source => source.components().try_for_each(|(w, e)| {
+                e.pieces(low, high)
+                    .try_for_each(|p| visit(w, Segment::displayed(p)))
+            }),
+        }
     }
 
     fn first_pass(&self) -> Result<(f64, Center, f64)> {
@@ -117,7 +218,7 @@ impl<'a> Distribution<'a> {
     /// Integrate about the mean to avoid subtracting nearly equal raw moments.
     pub fn moments(&self) -> Result<Moments> {
         let (mean, mut center, total) = self.first_pass()?;
-        let mean = mean * self.scale();
+        let mean = self.known_mean().unwrap_or_else(|| mean * self.scale());
         let expectation = |center, f: fn(f64) -> f64| -> Result<f64> {
             let mut sum = 0.;
             self.for_each_segment(|w, p| {
@@ -173,14 +274,14 @@ impl<'a> Distribution<'a> {
             Source::Fitted(e) => {
                 self.mode_of(e.pieces(low, high).map(|p| Ok(Segment::displayed(p))))
             }
+            Source::Contracted(t) => self.mode_of(t.segments(low, high).map(Ok)),
             Source::Blended { lo, hi, weight, .. } => {
                 self.mode_of(merged_segments(lo, hi, weight, low, high))
             }
         }
     }
 
-    fn mode_of(&self, segments: impl Iterator<Item = Result<Segment>>) -> Result<Option<f64>> {
-        let axis = self.axis();
+    fn mode_of(&self, segments: impl Iterator<Item = Result<Segment<'a>>>) -> Result<Option<f64>> {
         let mut best = 0.;
         let mut peak = Peak::Unattained;
         for segment in segments {
@@ -188,46 +289,39 @@ impl<'a> Distribution<'a> {
             if segment.piece.checked_mass()? == 0. {
                 continue;
             }
+            let (s, factor, condition) = segment.projection(self);
             let Piece { a, b, shape } = segment.piece;
             // Visit candidates from left to right. An excluded peak still
             // sets the height that a later, attained peak must match.
             let mut consider = |x: Ratio, height: f64| {
+                let height = height * factor;
                 if height < best || (height == best && !matches!(peak, Peak::Unattained)) {
                     return;
                 }
                 best = height;
-                peak = segment.peak(self, axis, x);
+                peak = segment.peak(self, condition, s, x);
             };
-            match (axis, shape) {
-                (Axis::Linear, Shape::Line(l, r)) => {
-                    if l >= r {
-                        consider(a, l);
-                    } else {
-                        consider(b, r);
-                    }
-                }
-                (Axis::Log, Shape::Line(l, r)) => {
-                    // The Jacobian turns the line into a quadratic.
-                    consider(a, a.0 * l);
-                    if l > r {
+            let power = 1. - s;
+            match shape {
+                Shape::Line(l, r) => {
+                    consider(a, a.0.powf(power) * l);
+                    if l > r && power > 0. {
                         let width = b.0 - a.0;
-                        let x = Ratio(0.5 * (a.0 + width * l / (l - r)));
+                        let x = Ratio(power / (1. + power) * (a.0 + width * l / (l - r)));
                         if a < x && x < b {
                             let f = ((b.0 - x.0) * l + (x.0 - a.0) * r) / width;
-                            consider(x, x.0 * f);
+                            consider(x, x.0.powf(power) * f);
                         }
                     }
-                    consider(b, b.0 * r);
+                    consider(b, b.0.powf(power) * r);
                 }
-                (Axis::Linear, Shape::Power(k, w)) => {
-                    let x = if k > 1. { b } else { a };
-                    consider(x, w * k / b.0 * (x.0 / b.0).powf(k - 1.));
+                Shape::Power(k, w) => {
+                    let x = if k > s { b } else { a };
+                    consider(x, w * k / b.0.powf(s) * (x.0 / b.0).powf(k - s));
                 }
-                (Axis::Log, Shape::Power(k, w)) => consider(b, w * k),
-                (Axis::Linear, Shape::Exponential(k, w)) => consider(a, w * k),
-                (Axis::Log, Shape::Exponential(k, w)) => {
-                    let x = Ratio((1. / k).clamp(a.0, b.0));
-                    consider(x, x.0 * k * w * (-k * (x.0 - a.0)).exp());
+                Shape::Exponential(k, w) => {
+                    let x = Ratio((power / k).clamp(a.0, b.0));
+                    consider(x, x.0.powf(power) * k * w * (-k * (x.0 - a.0)).exp());
                 }
             }
         }
@@ -244,7 +338,7 @@ fn merged_segments<'a>(
     weight: f64,
     low: Ratio,
     high: Ratio,
-) -> impl Iterator<Item = Result<Segment>> {
+) -> impl Iterator<Item = Result<Segment<'a>>> {
     // The delivery grid fixes both wing joins and exponents.
     let mut left = lo.pieces(low, high).peekable();
     let mut right = hi.pieces(low, high).peekable();
@@ -267,24 +361,48 @@ enum Peak {
     OpenPlateau,
 }
 
-impl Segment {
+impl Segment<'_> {
     fn origin(self, axis: Axis) -> Ratio {
         let a = self.piece.a;
-        match axis {
-            Axis::Log if a == Ratio::ZERO => Ratio(1.),
-            _ => a,
+        match self.domain {
+            Domain::Displayed if a == Ratio::ZERO && matches!(axis, Axis::Log) => Ratio(1.),
+            Domain::Displayed => a,
+            Domain::Spline(t) => Ratio(t.log_ratio(a).exp()),
         }
     }
 
-    fn peak(self, view: &Distribution, axis: Axis, x: Ratio) -> Peak {
-        if x > Ratio::ZERO && view.condition.is_none_or(|c| (c.low, c.high).contains(&x)) {
-            return Peak::Attained(view.output(x));
+    fn projection(self, view: &Distribution) -> (f64, f64, Option<Condition>) {
+        match self.domain {
+            Domain::Displayed if matches!(view.axis(), Axis::Log) => (0., 1., view.condition),
+            Domain::Displayed => (1., 1., view.condition),
+            Domain::Spline(t) if matches!(view.axis(), Axis::Log) => {
+                (0., 1. / t.s, view.condition.map(|c| t.bounds(c)))
+            }
+            Domain::Spline(t) => (
+                t.s,
+                t.log_mean.exp() / t.s,
+                view.condition.map(|c| t.bounds(c)),
+            ),
         }
-        match (axis, self.piece.shape) {
-            (Axis::Linear, Shape::Line(l, r)) if l == r => Peak::OpenPlateau,
-            (Axis::Linear, Shape::Power(1., _)) => Peak::OpenPlateau,
-            _ => Peak::Unattained,
+    }
+
+    fn peak(self, view: &Distribution, condition: Option<Condition>, s: f64, x: Ratio) -> Peak {
+        if !(x > Ratio::ZERO && condition.is_none_or(|c| (c.low, c.high).contains(&x))) {
+            return match self.piece.shape {
+                Shape::Line(l, r) if s == 1. && l == r => Peak::OpenPlateau,
+                Shape::Power(k, _) if k == s => Peak::OpenPlateau,
+                _ => Peak::Unattained,
+            };
         }
+        let (low, high) = view.bounds();
+        Peak::Attained(match condition {
+            Some(c) if x == c.low_x() => view.output(low),
+            Some(c) if x == c.high_x() => view.output(high),
+            _ => self
+                .domain
+                .root(x)
+                .output(view.coordinate, view.source.forward()),
+        })
     }
 }
 
@@ -305,6 +423,15 @@ struct Center {
 }
 
 impl Center {
+    fn log(origin: Ratio) -> Self {
+        Self {
+            axis: Axis::Log,
+            origin,
+            displacement: 0.,
+            unit: 1.,
+        }
+    }
+
     fn offset(self, Ratio(x): Ratio) -> f64 {
         let delta = x - self.origin.0;
         let relative = match self.axis {
@@ -342,21 +469,17 @@ impl Piece {
     }
 }
 
-impl Segment {
+impl Segment<'_> {
     // Integrate local distances so even a one-ULP interval has interior points.
     fn centered(self, center: Center, f: impl Fn(f64) -> f64) -> Result<f64> {
         let (a, b) = (self.piece.a.0, self.piece.b.0);
         let moment = |x: f64| f(x / center.unit);
         match self.piece.shape {
             Shape::Line(l, r) => {
-                let offset = center.offset(self.piece.a);
+                let offset = self.domain.offset(center, self.piece.a);
                 integrate(|u| {
                     let dx = u * (b - a);
-                    let delta = match center.axis {
-                        Axis::Linear => dx,
-                        Axis::Log => (dx / a).ln_1p(),
-                    };
-                    moment(offset + delta) * (l * (1. - u) + r * u) / ((l + r) / 2.)
+                    moment(offset(dx)) * (l * (1. - u) + r * u) / ((l + r) / 2.)
                 })
             }
             Shape::Power(k, _) => {
@@ -376,14 +499,28 @@ impl Segment {
                 }
             }
             Shape::Exponential(k, _) => {
-                let offset = center.offset(self.piece.a);
-                exponential(k * (b - a), 1., |t| {
-                    let delta = match center.axis {
-                        Axis::Linear => t / k,
-                        Axis::Log => (t / (a * k)).ln_1p(),
-                    };
-                    moment(offset + delta)
-                })
+                let offset = self.domain.offset(center, self.piece.a);
+                exponential(k * (b - a), 1., |t| moment(offset(t / k)))
+            }
+        }
+    }
+}
+
+impl Domain<'_> {
+    // Transport local displacements without rounding the two endpoints.
+    fn offset(self, center: Center, a: Ratio) -> impl Fn(f64) -> f64 {
+        move |dx| match self {
+            Self::Displayed if matches!(center.axis, Axis::Log) => {
+                center.offset(a) + (dx / a.0).ln_1p()
+            }
+            Self::Displayed => center.offset(a) + dx,
+            Self::Spline(t) if matches!(center.axis, Axis::Log) => {
+                let offset = t.log_ratio(a) - center.origin.0.ln() - center.displacement;
+                offset + t.s * (dx / a.0).ln_1p()
+            }
+            Self::Spline(t) => {
+                let start = Ratio(t.log_ratio(a).exp());
+                center.offset(start) + start.0 * (t.s * (dx / a.0).ln_1p()).exp_m1()
             }
         }
     }
