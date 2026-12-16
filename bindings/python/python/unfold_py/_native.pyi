@@ -6,15 +6,23 @@ from ._types import (
     ContractSpec,
     DefaultEvaluation,
     EvaluationField,
+    FitConfig,
     OptionChain,
     OptionKind,
     SelectedEvaluation,
 )
 
-__all__ = ["Distribution", "Expiry", "Pricer", "Surface", "unfold"]
+SHAPE_TOL: float
+AMERICAN_TOL: float
+TOL_TICKS: float
 
-def unfold(chain: OptionChain) -> tuple[Surface, dict[str, Any], dict[str, Any] | None]:
-    """Fit with core defaults and return the surface, diagnostics dict and optional audit dict."""
+def unfold(
+    chain: OptionChain, config: FitConfig | None, anchor: Surface | None
+) -> tuple[Surface, dict[str, Any], dict[str, Any] | None]: ...
+def audit_surface(
+    surface: Surface, chain: OptionChain | None, tol: float, american_tol: float
+) -> dict[str, Any]: ...
+def score_quotes(surface: Surface, chain: OptionChain, tol_ticks: float) -> dict[str, Any]: ...
 
 @final
 class Surface:

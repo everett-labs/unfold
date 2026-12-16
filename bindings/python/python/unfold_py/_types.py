@@ -153,3 +153,34 @@ class SelectedEvaluation(_Grid, total=False):
 
 
 Evaluation = Union[DefaultEvaluation, SelectedEvaluation]
+
+
+class CarryConfig(TypedDict, total=False):
+    allow_negative_rates: bool
+    max_rate: float
+
+
+class AmericanConfig(TypedDict, total=False):
+    max_iterations: int
+    tolerance_ticks: float
+    min_tree_steps: int
+
+
+class SplineConfig(TypedDict, total=False):
+    max_intervals: int
+    density_smooth: float
+    tenor_smooth: float
+    noise_floor_vp: float
+    anchor_weight: float
+    solver_tol: float
+    max_cal_refinements: int
+    left_tail_alpha: Optional[float]
+    right_tail_lambda: Optional[float]
+
+
+class FitConfig(TypedDict, total=False):
+    quote_selection: Literal["contract_default", "all", "otm_only"]
+    carry: CarryConfig
+    american: AmericanConfig
+    spline: SplineConfig
+    run_audit: bool

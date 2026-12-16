@@ -240,3 +240,28 @@ pub(crate) fn chain(input: &Bound<'_, PyAny>) -> PyResult<OptionChain> {
             .collect::<PyResult<_>>()?,
     })
 }
+
+pub(crate) fn config(value: &Bound<'_, PyDict>) -> PyResult<unfold_bindings::Config> {
+    // Pythonize uses truthiness for bool and Python accepts bool as a number.
+    for (key, group) in value.iter() {
+        match key.extract::<String>()?.as_str() {
+            "run_audit" => {
+                group.cast::<PyBool>()?;
+            }
+            "quote_selection" => {
+                group.cast::<PyString>()?;
+            }
+            "carry" | "american" | "spline" => {
+                for (field, scalar) in group.cast::<PyDict>()?.iter() {
+                    if field.eq("allow_negative_rates")? {
+                        scalar.cast::<PyBool>()?;
+                    } else {
+                        check_scalar(&scalar)?;
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    pythonize::depythonize(value).map_err(|err| invalid(err.to_string()))
+}
