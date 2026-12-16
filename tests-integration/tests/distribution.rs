@@ -35,10 +35,14 @@ struct Fixture {
 const RATE: f64 = 32.;
 
 fn event() -> Result<Surface> {
+    event_with_rate(RATE)
+}
+
+fn event_with_rate(rate: f64) -> Result<Surface> {
     let fixture: Fixture =
         serde_json::from_str(include_str!("../../fixtures/ext_bimodal_event.json")).unwrap();
     let mut cfg = FitConfig::default();
-    cfg.spline.right_tail_lambda = Some(RATE);
+    cfg.spline.right_tail_lambda = Some(rate);
     Ok(unfold_with(&fixture.input, &cfg)?.surface)
 }
 
@@ -124,6 +128,12 @@ fn endpoint_membership_uses_the_active_coordinate() -> Result<()> {
         assert!(source.condition(..x)?.log_returns().density(-1e-17) > 0.);
         assert_eq!(source.condition(x..)?.log_returns().density(-1e-17), 0.);
     }
+    let tail = d.condition(3.0..)?.log_returns();
+    let z = 3.0_f64.ln();
+    assert!(tail.condition(z..z).is_err());
+    assert!(tail.condition(..z).is_err());
+    tail.condition(z..3.01_f64.ln())?;
+
     let log = 3.06_f64.ln();
     assert!(d.condition(..=3.06)?.log_returns().density(log) > 0.);
     let chained = d.condition(..3.06)?.condition(1.0..=3.06)?;
@@ -179,6 +189,45 @@ fn invalid_bounds_are_rejected() -> Result<()> {
 }
 
 #[test]
+fn only_attained_wing_peaks_are_modes() -> Result<()> {
+    let surface = event()?;
+    let e = surface.expiry(0).unwrap();
+    let price = e.distribution();
+    let d = price.normalized();
+    for (closed, open, x) in [
+        (
+            d.condition(3.0..)?,
+            d.condition((Excluded(3.), Unbounded))?,
+            3.,
+        ),
+        (d.condition(..=0.05)?, d.condition(..0.05)?, 0.05),
+    ] {
+        assert_eq!(closed.mode()?, Some(x));
+        assert!(closed.density(x) > 0.);
+        assert_eq!(open.density(x), 0.);
+        assert_eq!(open.mode()?, None);
+        let chained = open
+            .log_returns()
+            .condition((Included(x.ln().min(0.) - 1.), Unbounded))?
+            .normalized();
+        assert_eq!(chained.density(x), 0.);
+        assert_eq!(chained.mode()?, None);
+    }
+    let tail = d.condition(3.06..)?;
+    let priced = price.condition(3.06 * e.forward()..)?;
+    for view in [tail.log_returns(), priced, priced.normalized()] {
+        let m = view.mode()?.unwrap();
+        assert!(view.density(m) > 0.);
+        assert_eq!(view.cdf(m), 0.);
+    }
+    let open = tail
+        .log_returns()
+        .condition((Excluded(3.06f64.ln()), Unbounded))?;
+    assert_eq!(open.normalized().condition(3.06..)?.mode()?, None);
+    Ok(())
+}
+
+#[test]
 fn conditioned_moments_follow_the_original_forward() -> Result<()> {
     let surface = event()?;
     let e = surface.expiry(0).unwrap();
@@ -200,6 +249,43 @@ fn conditioned_moments_follow_the_original_forward() -> Result<()> {
         b.excess_kurtosis.unwrap(),
         epsilon = 1e-11
     );
+    let x = price.normalized();
+    for p in [0.03, 0.5, 0.94] {
+        let q = price.quantile(p).unwrap() / f;
+        assert_abs_diff_eq!(q, x.quantile(p).unwrap(), epsilon = 1e-12);
+        assert_abs_diff_eq!(q.ln(), log.quantile(p).unwrap(), epsilon = 1e-12);
+    }
+    Ok(())
+}
+
+#[test]
+fn batch_queries_preserve_order_and_invalid_inputs() -> Result<()> {
+    let surface = event()?;
+    let e = surface.expiry(0).unwrap();
+    let d = e.distribution();
+    let f = e.forward();
+    let price = d.condition(0.8 * f..1.1 * f)?;
+    let values = [0.9, -1., f64::NAN, 0.2, 0.9, 1., 1.1, f];
+    for view in [price, price.normalized(), price.log_returns(), d] {
+        assert!(view.densities(&[]).is_empty());
+        assert!(view.cdfs(&[]).is_empty());
+        assert!(view.probs_above(&[]).is_empty());
+        assert!(view.quantiles(&[]).is_empty());
+        for (batch, expected) in [
+            (view.densities(&values), values.map(|v| view.density(v))),
+            (view.cdfs(&values), values.map(|v| view.cdf(v))),
+            (
+                view.probs_above(&values),
+                values.map(|v| view.prob_above(v)),
+            ),
+        ] {
+            assert_eq!(batch.len(), expected.len());
+            for (actual, scalar) in batch.into_iter().zip(expected) {
+                assert!(actual == scalar || (actual.is_nan() && scalar.is_nan()));
+            }
+        }
+        assert_eq!(view.quantiles(&values), values.map(|p| view.quantile(p)));
+    }
     Ok(())
 }
 
@@ -258,5 +344,23 @@ fn moments_match_density_quadrature() -> Result<()> {
             );
         }
     }
+    Ok(())
+}
+
+#[test]
+fn log_density_can_peak_inside_the_exponential_wing() -> Result<()> {
+    let surface = event_with_rate(0.1)?;
+    let tail = surface
+        .expiry(0)
+        .unwrap()
+        .distribution()
+        .normalized()
+        .condition(3.0..)?;
+    assert_eq!(tail.mode()?, Some(3.));
+    assert_abs_diff_eq!(
+        tail.log_returns().mode()?.unwrap(),
+        10f64.ln(),
+        epsilon = 1e-12
+    );
     Ok(())
 }

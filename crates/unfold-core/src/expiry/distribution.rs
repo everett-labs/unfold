@@ -144,11 +144,18 @@ impl<'a> Distribution<'a> {
     /// density. Further restrictions intersect this one. Explicit bounds
     /// must be finite and the retained mass must be positive and normal.
     pub fn condition(&self, range: impl RangeBounds<f64>) -> Result<Self> {
+        let start = range.start_bound();
+        let end = range.end_bound();
+        if matches!((start, end), (Included(a) | Excluded(a), Included(b) | Excluded(b)) if a >= b)
+        {
+            bail!(UnfoldError::invalid_input("empty distribution interval"));
+        }
         let mut c = self.condition.unwrap_or(Condition {
             low: Unbounded,
             high: Unbounded,
             mass: 1.,
         });
+        let endpoints = [c.low_x(), c.high_x()];
         let intersect =
             |bound: Bound<&f64>, old, limit, tighter: fn(Ratio, Ratio) -> bool| -> Result<_> {
                 let (Included(&v) | Excluded(&v)) = bound else {
@@ -163,14 +170,20 @@ impl<'a> Distribution<'a> {
                         "unrepresentable distribution bound"
                     ));
                 }
+                // Reapplying a displayed endpoint must preserve its ratio and
+                // exclusion even when exp(ln(x)) or (x * forward) / forward drifts.
+                let x = endpoints
+                    .into_iter()
+                    .find(|&end| v == self.output(end))
+                    .unwrap_or(x);
                 if tighter(x, limit) || (x == limit && matches!(bound, Excluded(_))) {
                     Ok(bound.map(|_| x))
                 } else {
                     Ok(old)
                 }
             };
-        c.low = intersect(range.start_bound(), c.low, c.low_x(), |x, y| x > y)?;
-        c.high = intersect(range.end_bound(), c.high, c.high_x(), |x, y| x < y)?;
+        c.low = intersect(start, c.low, c.low_x(), |x, y| x > y)?;
+        c.high = intersect(end, c.high, c.high_x(), |x, y| x < y)?;
         if c.low_x() >= c.high_x() {
             bail!(UnfoldError::invalid_input("empty distribution interval"));
         }
@@ -203,7 +216,10 @@ impl<'a> Distribution<'a> {
             let a = Ratio(low.0.max(grid[i]));
             let b = Ratio(high.0.min(grid[i + 1]));
             let line = LinearDensity::new(self.expiry, i);
-            let at = |Ratio(x)| line.value(x - grid[i], grid[i + 1] - x);
+            let at = |Ratio(x)| {
+                let t = (x - grid[i]) / line.h;
+                line.f0 + (line.f1 - line.f0) * t
+            };
             let shape = Shape::Line(at(a), at(b));
             Piece { a, b, shape }
         });
@@ -220,6 +236,26 @@ impl<'a> Distribution<'a> {
             Piece { a, b: high, shape }
         });
         power.into_iter().chain(spans).chain(exponential)
+    }
+
+    /// Densities in input order.
+    pub fn densities(&self, values: &[f64]) -> Vec<f64> {
+        values.iter().map(|&x| self.density(x)).collect()
+    }
+
+    /// Cumulative probabilities in input order.
+    pub fn cdfs(&self, values: &[f64]) -> Vec<f64> {
+        values.iter().map(|&x| self.cdf(x)).collect()
+    }
+
+    /// Survival probabilities in input order.
+    pub fn probs_above(&self, values: &[f64]) -> Vec<f64> {
+        values.iter().map(|&x| self.prob_above(x)).collect()
+    }
+
+    /// Invert probabilities in input order, including uniform samples in (0, 1).
+    pub fn quantiles(&self, probs: &[f64]) -> Vec<Option<f64>> {
+        probs.iter().map(|&p| self.quantile(p)).collect()
     }
 
     /// Fitted probability density per unit of the active coordinate.
