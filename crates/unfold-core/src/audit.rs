@@ -898,6 +898,58 @@ mod tests {
     }
 
     #[test]
+    fn blended_quantile_stops_at_the_first_empty_span() -> crate::Result<()> {
+        // The two curves reach the same empty interval with different mass.
+        // Their quantiles bracket the gap, so inversion must find its left edge.
+        let curve = |mass: f64| {
+            let mut c = triangle();
+            c.pieces[0] = [0.5, -0.5, 0., mass / 6.];
+            c.pieces[1] = [0.125, -0.125, 0., 0.];
+            c.right = (1. - mass) / 4.;
+            c
+        };
+        let chain = load_fixture("ext_bimodal_event");
+        let surface = Surface::from_test_curves(&chain, vec![curve(0.5), curve(0.875)], SOLVER_TOL);
+        // At 0.0131 the survival probability rounds to 1 - next_up(CDF).
+        for t in [0.0131, 0.02, 0.04, 0.07] {
+            let d = surface.interpolate_expiry(t)?.distribution().normalized();
+            for view in [d, d.condition(..)?] {
+                let p = view.cdf(1.25);
+                assert_eq!(view.quantile(p), Some(1.));
+                assert!(view.condition(1.0..1.5).is_err());
+                let before = f64::from_bits(p.to_bits() - 1);
+                let after = f64::from_bits(p.to_bits() + 1);
+                assert!(view.quantile(before).unwrap() <= 1.);
+                assert!(view.quantile(after).unwrap() >= 1.5, "t={t}, p={p}");
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn conditioning_can_remove_one_component_of_a_blend() -> crate::Result<()> {
+        let chain = load_fixture("ext_bimodal_event");
+        let mut wing = triangle();
+        wing.right = 0.0625;
+        for curves in [vec![triangle(), wing.clone()], vec![wing, triangle()]] {
+            let surface = Surface::from_test_curves(&chain, curves, SOLVER_TOL);
+            let tail = surface
+                .interpolate_expiry(0.04)?
+                .distribution()
+                .normalized()
+                .condition(2.0..)?;
+            // Only the exponential wing with rate four reaches this interval.
+            assert_abs_diff_eq!(tail.mean()?, 2.25, epsilon = 1e-13);
+            assert_abs_diff_eq!(
+                tail.quantile(0.5).unwrap(),
+                2. + 2f64.ln() / 4.,
+                epsilon = 1e-13
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
     fn audit_retains_raw_density_when_queries_resolve_roundoff() -> crate::Result<()> {
         // The second derivative can exceed the price residual budget.
         let residual = 2.0 * SOLVER_TOL;

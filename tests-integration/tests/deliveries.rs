@@ -27,6 +27,7 @@ use unfold_core::ExpiryQuotes;
 use unfold_core::FitConfig;
 use unfold_core::OptionChain;
 use unfold_core::OptionKind::Call;
+use unfold_core::OptionKind::Put;
 use unfold_core::PremiumStyle::FuturesStyle;
 use unfold_core::PremiumStyle::Upfront;
 use unfold_core::Quote;
@@ -584,6 +585,13 @@ fn carry_interpolation_respects_delivery_ranges_and_shared_discounts() -> TestRe
         (0.25, Some("unknown")),
     ] {
         assert_eq!(
+            fit.surface
+                .interpolate_expiry_with(t, query(name))
+                .unwrap_err()
+                .kind(),
+            ErrorKind::InvalidInput
+        );
+        assert_eq!(
             curve.interpolate_with(t, query(name)).unwrap_err().kind(),
             ErrorKind::InvalidInput
         );
@@ -594,6 +602,24 @@ fn carry_interpolation_respects_delivery_ranges_and_shared_discounts() -> TestRe
     assert_abs_diff_ne!(d[0], d[1], epsilon = 0.001);
     for (t, discount) in [(0.375, d[1]), (0.3125, (d[0] * d[1]).sqrt())] {
         let point = curve.interpolate_with(t, a)?;
+        let view = fit.surface.interpolate_expiry_with(t, a)?;
+        assert_eq!(view.delivery(), Some("A"));
+        assert_eq!(view.carry(), point);
+        let call = |j| {
+            fit.surface
+                .expiry(j)
+                .unwrap()
+                .pricer()
+                .normalized()
+                .european_price(Call, 1.)
+                .unwrap()
+        };
+        let w = (t - 0.25) / 0.25;
+        assert_abs_diff_eq!(
+            view.european_price(Call, f)?,
+            f * discount * ((1. - w) * call(0) + w * call(2)),
+            epsilon = 1e-10
+        );
         assert_eq!(point.forward, f);
         assert_abs_diff_eq!(point.discount_factor.unwrap(), discount, epsilon = 1e-12);
         assert_abs_diff_eq!(
@@ -631,6 +657,26 @@ fn carry_interpolation_respects_delivery_ranges_and_shared_discounts() -> TestRe
     let fit = unfold(&input)?;
     let curve = fit.surface.carry();
     let point = curve.interpolate(0.375)?;
+    let mid = fit.surface.interpolate_expiry(0.375)?;
+    assert_eq!(mid.european_price(Call, 0.)?, point.forward);
+    for kind in [Call, Put] {
+        let strike = 1.02 * point.forward;
+        let lo = fit
+            .surface
+            .expiry(0)
+            .unwrap()
+            .european_price(kind, strike)?;
+        let hi = fit
+            .surface
+            .expiry(1)
+            .unwrap()
+            .european_price(kind, strike)?;
+        assert_abs_diff_eq!(
+            mid.european_price(kind, strike)?,
+            (lo + hi) / 2.,
+            epsilon = 1e-12
+        );
+    }
     assert_eq!(point.forward, curve.forwards()[0]);
     assert_eq!(
         [
