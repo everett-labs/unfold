@@ -12,6 +12,8 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+use std::ops::RangeBounds;
+
 use exn::bail;
 use ricemath_quad::Options;
 use ricemath_quad::Pair;
@@ -54,6 +56,13 @@ impl Distribution<'_> {
         }
     }
 
+    fn axis(&self) -> Axis {
+        match self.coordinate {
+            Coordinate::Price | Coordinate::Normalized => Axis::Linear,
+            Coordinate::LogMoneyness => Axis::Log,
+        }
+    }
+
     fn bounds(&self) -> (Ratio, Ratio) {
         self.condition
             .map_or((Ratio::ZERO, Ratio::INFINITY), |c| (c.low_x(), c.high_x()))
@@ -62,10 +71,7 @@ impl Distribution<'_> {
     fn first_pass(&self) -> Result<(f64, Center, f64)> {
         let (low, high) = self.bounds();
         let mut center = Center {
-            axis: match self.coordinate {
-                Coordinate::Price | Coordinate::Normalized => Axis::Linear,
-                Coordinate::LogMoneyness => Axis::Log,
-            },
+            axis: self.axis(),
             origin: Ratio::ZERO,
             displacement: 0.,
             unit: 1.,
@@ -148,6 +154,78 @@ impl Distribution<'_> {
             variance,
             skewness,
             excess_kurtosis,
+        })
+    }
+
+    /// Leftmost density maximum, or None if no leftmost maximizer exists.
+    pub fn mode(&self) -> Result<Option<f64>> {
+        enum Peak {
+            Unattained,
+            Attained(Ratio),
+            OpenPlateau,
+        }
+
+        let (low, high) = self.bounds();
+        let axis = self.axis();
+        let mut best = 0.;
+        let mut peak = Peak::Unattained;
+        for p in self.pieces(low, high) {
+            if p.checked_mass()? == 0. {
+                continue;
+            }
+            let Piece { a, b, shape } = p;
+            // Visit candidates from left to right. An excluded peak still
+            // sets the height that a later, attained peak must match.
+            let mut consider = |x: Ratio, height: f64| {
+                if height < best || (height == best && !matches!(peak, Peak::Unattained)) {
+                    return;
+                }
+                best = height;
+                let included =
+                    x > Ratio::ZERO && self.condition.is_none_or(|c| (c.low, c.high).contains(&x));
+                peak = match (axis, shape) {
+                    _ if included => Peak::Attained(x),
+                    (Axis::Linear, Shape::Line(l, r)) if l == r => Peak::OpenPlateau,
+                    (Axis::Linear, Shape::Power(1., _)) => Peak::OpenPlateau,
+                    _ => Peak::Unattained,
+                };
+            };
+            match (axis, shape) {
+                (Axis::Linear, Shape::Line(l, r)) => {
+                    if l >= r {
+                        consider(a, l);
+                    } else {
+                        consider(b, r);
+                    }
+                }
+                (Axis::Log, Shape::Line(l, r)) => {
+                    // The Jacobian turns the line into a quadratic.
+                    consider(a, a.0 * l);
+                    if l > r {
+                        let width = b.0 - a.0;
+                        let x = Ratio(0.5 * (a.0 + width * l / (l - r)));
+                        if a < x && x < b {
+                            let f = ((b.0 - x.0) * l + (x.0 - a.0) * r) / width;
+                            consider(x, x.0 * f);
+                        }
+                    }
+                    consider(b, b.0 * r);
+                }
+                (Axis::Linear, Shape::Power(k, w)) => {
+                    let x = if k > 1. { b } else { a };
+                    consider(x, w * k / b.0 * (x.0 / b.0).powf(k - 1.));
+                }
+                (Axis::Log, Shape::Power(k, w)) => consider(b, w * k),
+                (Axis::Linear, Shape::Exponential(k, w)) => consider(a, w * k),
+                (Axis::Log, Shape::Exponential(k, w)) => {
+                    let x = Ratio((1. / k).clamp(a.0, b.0));
+                    consider(x, x.0 * k * w * (-k * (x.0 - a.0)).exp());
+                }
+            }
+        }
+        Ok(match peak {
+            Peak::Attained(x) => Some(self.output(x)),
+            Peak::Unattained | Peak::OpenPlateau => None,
         })
     }
 }

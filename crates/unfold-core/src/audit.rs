@@ -540,6 +540,81 @@ mod tests {
     }
 
     #[test]
+    fn flat_power_wing_has_no_leftmost_point_at_zero() -> crate::Result<()> {
+        let surface = single(triangle_with_put(2., 0.01));
+        let wing = surface
+            .expiry(0)
+            .unwrap()
+            .distribution()
+            .normalized()
+            .condition(..0.4)?;
+        assert_eq!(wing.mode()?, None);
+        assert_eq!(wing.condition(0.1..)?.mode()?, Some(0.1));
+        assert!(wing.condition(0.4..).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn clipping_preserves_flat_density() -> crate::Result<()> {
+        use std::ops::Bound::Excluded;
+        use std::ops::Bound::Included;
+
+        let mut curve = triangle();
+        curve.pieces[0] = [0.5, -0.5, 1.3 / 8., 0.];
+        let surface = single(curve);
+        let d = surface.expiry(0).unwrap().distribution().normalized();
+        assert_eq!(d.condition((Excluded(0.505), Included(1.)))?.mode()?, None);
+        assert_eq!(d.condition(0.505..=1.)?.mode()?, Some(0.505));
+        Ok(())
+    }
+
+    #[test]
+    fn mode_ties_respect_open_endpoints_and_plateaus() -> crate::Result<()> {
+        use std::ops::Bound::Excluded;
+        use std::ops::Bound::Unbounded;
+
+        // Density is flat up to 1, falls to zero, then rises to the same height.
+        let surface = single(Curve::from_pieces(
+            vec![0.5, 1., 1.5, 2.],
+            vec![
+                [0., 0., 0.125, 0.],
+                [0., 0., 0.125, -1. / 24.],
+                [0., 0., 0., 1. / 24.],
+            ],
+            0.,
+            0.,
+            2.,
+            1.,
+        ));
+        let d = surface.expiry(0).unwrap().distribution().normalized();
+        assert_eq!(d.mode()?, Some(0.5));
+        assert_eq!(d.condition((Excluded(0.5), Unbounded))?.mode()?, None);
+        assert_eq!(d.condition(1.0..)?.mode()?, Some(1.));
+        assert_eq!(d.condition((Excluded(1.), Unbounded))?.mode()?, Some(2.));
+        Ok(())
+    }
+
+    #[test]
+    fn log_mode_is_the_vertex_between_knots() -> crate::Result<()> {
+        // On [1/2,3/2] the log density is proportional to x*(3/2-x).
+        let surface = single(Curve::from_pieces(
+            vec![0.5, 1.5],
+            vec![[0., 0., 0.5, -1. / 6.]],
+            0.,
+            0.,
+            2.,
+            1.,
+        ));
+        let view = surface.expiry(0).unwrap().distribution().log_returns();
+        let mode = view.mode()?.unwrap();
+        assert_abs_diff_eq!(mode, 0.75f64.ln(), epsilon = 1e-14);
+        for knot in [0.5f64, 1.5] {
+            assert!(view.density(mode) > view.density(knot.ln()));
+        }
+        Ok(())
+    }
+
+    #[test]
     fn power_wing_near_unit_alpha_resolves_all_moments() -> crate::Result<()> {
         let alpha = 1.000001;
         let surface = single(triangle_with_put(alpha, SOLVER_TOL));
@@ -641,6 +716,7 @@ mod tests {
                 assert!(expiry.distribution().condition(..).is_err());
                 assert!(expiry.distribution().mean().is_err());
                 assert!(expiry.distribution().moments().is_err());
+                assert!(expiry.distribution().mode().is_err());
             } else {
                 assert_eq!(price?, put.max(0.0));
                 expiry.distribution().condition(..)?;
@@ -661,6 +737,23 @@ mod tests {
         let j = fit.surface.n_expiries() - 1;
         let expiry = fit.surface.expiry(j).unwrap();
         let dist = expiry.distribution().normalized();
+        assert_eq!(dist.mode()?, None);
+        // A finite, excluded wing peak still dominates the interior maximum.
+        let low = 1e-20;
+        assert!(dist.density(low) > dist.density(1.));
+        assert_eq!(dist.condition(low..)?.mode()?, Some(low));
+        assert_eq!(
+            dist.condition((std::ops::Bound::Excluded(low), std::ops::Bound::Unbounded))?
+                .mode()?,
+            None
+        );
+        for view in [dist.log_returns(), dist.condition(0.01..)?] {
+            let peak = view.density(view.mode()?.unwrap());
+            assert!(peak > 0.);
+            for i in -500..=500 {
+                assert!(peak >= view.density(f64::from(i) / 100.));
+            }
+        }
         let pricer = expiry.pricer().normalized();
         let grid = fit.surface.curve(j).breaks();
         let last = grid.len() - 1;
@@ -749,7 +842,10 @@ mod tests {
             assert_eq!(d.condition(0.75..1.5).is_ok(), dip <= tolerance);
             assert_eq!(d.mean().is_ok(), dip <= tolerance);
             assert_eq!(d.moments().is_ok(), dip <= tolerance);
-            d.condition(1.25..1.5)?.moments()?;
+            assert_eq!(d.mode().is_ok(), dip <= tolerance);
+            let retained = d.condition(1.25..1.5)?;
+            retained.moments()?;
+            retained.mode()?;
         }
         Ok(())
     }
