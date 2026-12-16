@@ -18,7 +18,7 @@ use serde::Serialize;
 pub use unfold_core::DividendPolicy;
 
 /// Owned host arguments for both interpolation entry points.
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct OwnedCarryQuery {
     pub delivery: Option<String>,
     pub dividends: DividendPolicy,

@@ -1,5 +1,6 @@
 import type {
-  CalendarAudit, CarryCurve, CarrySource, ImpliedDividend, Pricer, PricerOptions, Surface,
+  CalendarAudit, CarryCurve, CarryPoint, CarrySource, DividendPolicy, ImpliedDividend,
+  InterpolatedExpiry, InterpolationOptions, Pricer, PricerOptions, Surface,
 } from "@everett-labs/unfold-js";
 
 declare const surface: Surface;
@@ -44,3 +45,20 @@ e.pricer({ min_tree_steps: true });
 p.price("Put", 0);
 // @ts-expect-error Distribution coordinates and pricing coordinates differ.
 p.logReturns();
+
+const dividends: DividendPolicy = "discrete_at_estimated_time";
+const interpolation: InterpolationOptions = { dividends, delivery: null };
+const point: CarryPoint = curve.interpolate(0.1, interpolation);
+const view: InterpolatedExpiry = surface.interpolateExpiry(0.1, interpolation);
+const price: number = view.europeanPrice("call", point.forward);
+const median: number | null = view.distribution().quantile(0.5);
+// @ts-expect-error Carry points are immutable.
+point.forward = 1;
+// @ts-expect-error Interpolation has no contract-style price.
+view.price("put", 100);
+// @ts-expect-error There is no American tree at a synthetic maturity.
+view.pricer();
+// @ts-expect-error Early exercise is unavailable.
+view.earlyExercisePremium("put", 100);
+// @ts-expect-error Interpolation has no quoted strikes.
+view.quotedStrikeRange();

@@ -20,7 +20,7 @@ export function nativeReference() {
 }
 
 // Self-contained so the exact same JS cases run in Node and a browser.
-export async function collect({ input, strike, fixtures, rejected, sparse, pricing }) {
+export async function collect({ input, strike, fixtures, rejected, sparse, pricing, interpolationInputs }) {
   const { init, unfold, auditSurface, scoreQuotes, call, put, UnfoldError } = await import("@everett-labs/unfold-js");
   await Promise.all([init(), init()]);
   function values(e, k) {
@@ -85,6 +85,9 @@ export async function collect({ input, strike, fixtures, rejected, sparse, prici
   const normalized = e.pricer().normalized();
   const log = e.pricer().logMoneyness();
   const errors = {
+    zeroMaturity: attempt(() => fit.surface.carry().interpolate(0)),
+    nanMaturity: attempt(() => fit.surface.interpolateExpiry(NaN)),
+    pastLast: attempt(() => fit.surface.interpolateExpiry(e.maturity() + 1)),
     zeroSteps: attempt(() => e.pricer({ min_tree_steps: 0 })),
     oneStep: attempt(() => e.pricer({ min_tree_steps: 1 })),
     zeroSmoothed: attempt(() => e.ivSmoothed(0)),
@@ -219,6 +222,49 @@ export async function collect({ input, strike, fixtures, rejected, sparse, prici
   const first = unfold(input, { config });
   const next = unfold(changed, { config, anchor: first.surface });
   first.free();
+  function interpolation({ spot, futures }) {
+    const spotFit = unfold(spot);
+    const futuresFit = unfold(futures);
+    try {
+      const curve = spotFit.surface.carry();
+      const [event] = curve.dividends;
+      const between = (event.earliest + event.estimated_time) / 2;
+      function sample(t, dividends) {
+        const carry = curve.interpolate(t, { dividends });
+        const view = spotFit.surface.interpolateExpiry(t, { dividends });
+        for (const [key, value] of Object.entries(carry)) {
+          if (view.carry()[key] !== value) throw Error("Interpolated carry mismatch: " + key);
+        }
+        const d = view.distribution();
+        const log = d.logReturns().condition({ low: -0.05, high: 0.1 });
+        return {
+          carry, call: view.europeanPrice("call", 100), put: view.europeanPrice("put", 100),
+          iv: view.iv(100), mean: d.mean(), moments: d.moments(), mode: d.mode(),
+          cdf: d.cdf(100), median: d.quantile(0.5), quotedMass: d.quotedMass(),
+          logMean: log.mean(), logCdf: log.cdf(0),
+        };
+      }
+      const t = futuresFit.surface.carry().maturities[1];
+      const options = { delivery: "A" };
+      const view = futuresFit.surface.interpolateExpiry(t, options);
+      const rejected = delivery => ({
+        carry: attempt(() => futuresFit.surface.carry().interpolate(t, { delivery })),
+        expiry: attempt(() => futuresFit.surface.interpolateExpiry(t, { delivery })),
+      });
+      return {
+        smooth: sample(between, "smooth"),
+        discrete: sample(between, "discrete_at_estimated_time"),
+        short: sample(curve.maturities[0] / 2),
+        futures: {
+          delivery: view.delivery(), carry: futuresFit.surface.carry().interpolate(t, options),
+          expiry: view.carry(), missing: rejected(), unknown: rejected("unknown"),
+        },
+      };
+    } finally {
+      spotFit.free();
+      futuresFit.free();
+    }
+  }
   function summary(f) {
     return {
       spec: f.surface.spec(), quote_selection: f.surface.quoteSelection(),
@@ -249,6 +295,7 @@ export async function collect({ input, strike, fixtures, rejected, sparse, prici
   });
   const selected = e.evaluate([1, strike, 400, strike], { fields: ["prob_above", "total_variance", "cdf", "iv"] });
   const result = {
+    interpolation: interpolation(interpolationInputs),
     carry: fit.surface.carry(), pricing: queries(e, pricing.point),
     sparse: sparse.map(({ input }) => {
       const f = unfold(input);
@@ -278,7 +325,27 @@ export async function collect({ input, strike, fixtures, rejected, sparse, prici
   return result;
 }
 
+function compareInterpolation(actual, expected, path = "interpolation") {
+  if (expected && typeof expected === "object") {
+    assert.deepEqual(Object.keys(actual).sort(), Object.keys(expected).sort(), path);
+    for (const [key, value] of Object.entries(expected)) {
+      compareInterpolation(actual[key], value, path + "." + key);
+    }
+  } else if (typeof expected !== "number" || /\.maturity$/.test(path)) {
+    assert.equal(actual, expected, path);
+  } else if (/\.iv$/.test(path)) {
+    close(actual, expected, path, WASM_IV_TOLERANCE);
+  } else if (/\.(discount_factor|zero_rate|implied_yield)$/.test(path)) {
+    close(actual, expected, path, WASM_FACTOR_TOLERANCE);
+  } else {
+    close(actual, expected, path, wasmAmountTolerance(expected));
+  }
+}
+
 export function compare(actual, native) {
+  compareInterpolation(actual.interpolation, native.interpolation);
+  assert.notEqual(actual.interpolation.smooth.carry.forward, actual.interpolation.discrete.carry.forward);
+  for (const key of ["smooth", "discrete", "short"]) assert.equal(actual.interpolation[key].quotedMass, null);
   checkSummary(actual, native.summary, "Quick start");
   checkSummary(actual.checks.editedSummary, native.checks.editedSummary, "Edited quotes");
   const overrides = actual.checks.overrides;

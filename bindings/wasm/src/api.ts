@@ -1,12 +1,12 @@
-import { type CarryCurve, type CarrySource, snapshot } from "./carry.js";
-import { type ContractSpec, type OptionChain, checkShape } from "./chain.js";
+import { type CarryCurve, type CarryPoint, type CarrySource, type InterpolationOptions, snapshot } from "./carry.js";
+import { type ContractSpec, type OptionChain, type OptionKind, checkShape } from "./chain.js";
 import { type Evaluation, type EvaluationField, type StrikeGrid, evaluateGrid } from "./evaluate.js";
 import { type Pricer, type PricerOptions, type Pricing, pricer } from "./pricer.js";
 import type { AuditReport, Diagnostics } from "./reports.js";
 import { invalid, record } from "./validation.js";
 import { type Query, invoke } from "./runtime.js";
 
-export type { CarryCurve, CarrySource, ImpliedDividend } from "./carry.js";
+export type { CarryCurve, CarryPoint, CarrySource, DividendPolicy, ImpliedDividend, InterpolationOptions } from "./carry.js";
 export { call, put, type ContractSpec, type ExpiryQuotes, type OptionChain, type OptionKind, type Quote } from "./chain.js";
 export type { Evaluation, EvaluationField } from "./evaluate.js";
 export type { Pricer, PricerOptions } from "./pricer.js";
@@ -34,8 +34,10 @@ export interface Surface {
   spec(): Required<ContractSpec>;
   /** The fitting and scoring rule. `contract_default` means deliveries use different rules. */
   quoteSelection(): "all" | "otm_only" | "contract_default";
-  /** Return a read-only snapshot that remains usable after `fit.free()`. */
+  /** The data columns survive `fit.free()`. Interpolation requires a live fit. */
   carry(): CarryCurve;
+  /** Borrow a European-only view at a maturity in years. */
+  interpolateExpiry(maturity: number, options?: InterpolationOptions): InterpolatedExpiry;
   /** Look up a zero-based maturity index, returning `null` for an invalid index. */
   expiry(index: number): Expiry | null;
   /** Find an exact, case-sensitive label, returning `null` if there is no match. */
@@ -93,6 +95,21 @@ export interface Expiry extends Pricing {
   evaluate<const F extends readonly EvaluationField[]>(strikes: StrikeGrid, options: { fields: F }): Evaluation<F>;
 }
 
+/** A borrowed European view. Its immutable carry point survives `fit.free()`. */
+export interface InterpolatedExpiry {
+  delivery(): string | null;
+  carry(): CarryPoint;
+  maturity(): number;
+  forward(): number;
+  discountFactor(): number | null;
+  prepaidForward(): number | null;
+  zeroRate(): number | null;
+  impliedYield(): number | null;
+  europeanPrice(kind: OptionKind, strike: number): number;
+  iv(strike: number): number | null;
+  distribution(): Distribution;
+}
+
 export interface Moments {
   mean: number;
   variance: number;
@@ -145,7 +162,7 @@ interface Summary {
   quote_selection: "all" | "otm_only" | "contract_default";
   diagnostics: Diagnostics;
   audit: AuditReport | null;
-  carry: CarryCurve;
+  carry: Omit<CarryCurve, "interpolate">;
   expiries: ExpiryInfo[];
 }
 
@@ -228,6 +245,59 @@ function only(options: object, keys: string[], path = "options") {
   }
 }
 
+function parseInterpolation(maturity: number, options: InterpolationOptions = {}) {
+  if (typeof maturity !== "number") invalid("maturity must be a number");
+  record(options, "interpolation options");
+  let delivery: InterpolationOptions["delivery"];
+  let dividends: InterpolationOptions["dividends"];
+  for (const key of Reflect.ownKeys(options)) {
+    if (key !== "delivery" && key !== "dividends") invalid("interpolation options only accept delivery and dividends");
+    // An earlier getter may have deleted this property, exposing a prototype value.
+    if (!Object.hasOwn(options, key)) continue;
+    if (key === "delivery") delivery = options.delivery;
+    else dividends = options.dividends;
+  }
+  if (delivery != null && typeof delivery !== "string") invalid("delivery must be a string or null");
+  if (dividends !== undefined && typeof dividends !== "string") invalid("dividends must be a string");
+  return { maturity, delivery, dividends };
+}
+
+function interpolatedExpiry(id: number, check: () => void, args: ReturnType<typeof parseInterpolation>): InterpolatedExpiry {
+  const { delivery, carry } = invoke<{ delivery: string | null; carry: CarryPoint }>(
+    { interpolated: { ...args, op: "summary" } }, id,
+  );
+  Object.freeze(carry);
+  const query: Query = {
+    check,
+    ask(op) {
+      check();
+      return invoke({ interpolated: { ...args, op } }, id);
+    },
+  };
+  return {
+    delivery() { check(); return delivery; },
+    carry() { check(); return carry; },
+    maturity() { check(); return carry.maturity; },
+    forward() { check(); return carry.forward; },
+    discountFactor() { check(); return carry.discount_factor; },
+    prepaidForward() { check(); return carry.prepaid_forward; },
+    zeroRate() { check(); return carry.zero_rate; },
+    impliedYield() { check(); return carry.implied_yield; },
+    europeanPrice(kind, strike) {
+      check();
+      if (kind !== "call" && kind !== "put") invalid("kind must be 'call' or 'put'");
+      if (typeof strike !== "number") invalid("strike must be a number");
+      return query.ask({ europeanPrice: [kind, strike] });
+    },
+    iv(strike) {
+      check();
+      if (typeof strike !== "number") invalid("strike must be a number");
+      return query.ask({ iv: strike });
+    },
+    distribution: () => distribution(query),
+  };
+}
+
 /** Include the chain to check quoted strikes in the American calendar audit. */
 export function auditSurface(surface: Surface, options: {
   chain?: OptionChain; tol?: number; american_tol?: number;
@@ -279,7 +349,6 @@ export function unfold(chain: OptionChain, options: { config?: FitConfig; anchor
   }
   const anchorId = anchor === undefined ? 0 : surfaceId(anchor);
   const { id, diagnostics, audit, expiries, spec, quote_selection, carry } = invoke<Summary>({ fit: { chain, config } }, anchorId);
-  const curve = snapshot(carry);
 
   // The token is held by all borrowed views, including standalone pricers and distributions.
   const token = { freed: false };
@@ -287,6 +356,12 @@ export function unfold(chain: OptionChain, options: { config?: FitConfig; anchor
   const check = () => {
     if (token.freed) throw new ReferenceError("Fit has been freed");
   };
+  const curve = snapshot(carry, (maturity, options) => {
+    check();
+    const interpolateCarry = parseInterpolation(maturity, options);
+    check();
+    return Object.freeze(invoke<CarryPoint>({ interpolateCarry }, id));
+  });
   const views = Object.freeze(expiries.map((info, index): Expiry => {
     const query: Query = {
       check,
@@ -333,6 +408,12 @@ export function unfold(chain: OptionChain, options: { config?: FitConfig; anchor
     spec() { check(); return { ...spec }; },
     quoteSelection() { check(); return quote_selection; },
     carry() { check(); return curve; },
+    interpolateExpiry(maturity, options) {
+      check();
+      const args = parseInterpolation(maturity, options);
+      check();
+      return interpolatedExpiry(id, check, args);
+    },
     expiry(index) {
       check();
       return Number.isInteger(index) ? views[index] ?? null : null;
