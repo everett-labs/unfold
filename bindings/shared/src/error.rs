@@ -22,6 +22,7 @@ pub struct Failure {
     pub kind: String,
     pub message: String,
     pub causes: Vec<String>,
+    pub expiry_indices: Vec<usize>,
 }
 
 impl From<Exn<UnfoldError>> for Failure {
@@ -36,13 +37,32 @@ impl From<Exn<UnfoldError>> for Failure {
             kind: format!("{:?}", err.kind()),
             message: err.message().into(),
             causes,
+            expiry_indices: err.expiry_indices().to_vec(),
         }
     }
 }
 
 #[cfg(test)]
 mod tests {
+    use unfold_core::ContractSpec;
+    use unfold_core::ExerciseStyle;
+    use unfold_core::ExpiryQuotes;
+    use unfold_core::OptionChain;
+    use unfold_core::Quote;
+
     use super::*;
+
+    #[test]
+    fn failure_preserves_input_expiry_indices() {
+        let expiry = |t| ExpiryQuotes::new(t, vec![Quote::call(100.0, 1.0, 2.0)]);
+        let chain = OptionChain::new(
+            ContractSpec::linear_spot(ExerciseStyle::European),
+            0.01,
+            vec![expiry(0.5), expiry(0.1), expiry(0.5)],
+        );
+        let failure = Failure::from(chain.validate().unwrap_err());
+        assert_eq!(failure.expiry_indices, [0, 2]);
+    }
 
     #[test]
     fn failure_preserves_siblings_and_nested_causes() {
@@ -53,6 +73,7 @@ mod tests {
         let failure = Failure::from(outer);
         assert_eq!(failure.kind, "SolverFailure");
         assert_eq!(failure.message, "outer");
+        assert!(failure.expiry_indices.is_empty());
         assert_eq!(
             failure.causes,
             [

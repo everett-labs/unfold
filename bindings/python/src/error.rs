@@ -31,7 +31,7 @@ pub(crate) fn invalid(message: String) -> PyErr {
 pub(crate) fn python_error(err: Exn<UnfoldError>) -> PyErr {
     let kind = err.kind();
     let failure = Failure::from(err);
-    let args = (failure.message, failure.causes);
+    let args = (failure.message, failure.causes, failure.expiry_indices);
     match kind {
         ErrorKind::InvalidInput => InvalidInputError::new_err(args),
         ErrorKind::InsufficientQuotes => InsufficientQuotesError::new_err(args),

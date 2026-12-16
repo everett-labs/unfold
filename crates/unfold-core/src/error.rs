@@ -20,6 +20,7 @@
 
 use core::error::Error;
 use core::fmt;
+use std::sync::OnceLock;
 
 pub use exn::Exn;
 
@@ -57,6 +58,9 @@ impl fmt::Display for ErrorKind {
 pub struct UnfoldError {
     kind: ErrorKind,
     message: String,
+    // Exn exposes its top frame by shared reference. Record attribution in place
+    // so adding indices never adds a duplicate cause or changes the error location.
+    expiry_indices: OnceLock<Box<[usize]>>,
 }
 
 impl UnfoldError {
@@ -65,6 +69,7 @@ impl UnfoldError {
         Self {
             kind,
             message: message.into(),
+            expiry_indices: OnceLock::new(),
         }
     }
 
@@ -88,6 +93,37 @@ impl UnfoldError {
         self.kind
     }
 
+    /// Zero-based positions in the caller's original expiry list, sorted and unique.
+    /// Empty for whole-chain errors, configuration errors and standalone queries.
+    pub fn expiry_indices(&self) -> &[usize] {
+        self.expiry_indices.get().map_or(&[], Box::as_ref)
+    }
+
+    pub(crate) fn with_expiry_indices(self, indices: impl IntoIterator<Item = usize>) -> Self {
+        self.attach_expiries(indices);
+        self
+    }
+
+    fn attach_expiries(&self, indices: impl IntoIterator<Item = usize>) {
+        let mut indices = indices.into_iter().peekable();
+        if indices.peek().is_some() {
+            self.expiry_indices.get_or_init(|| {
+                let mut indices: Vec<_> = indices.collect();
+                indices.sort_unstable();
+                indices.dedup();
+                indices.into_boxed_slice()
+            });
+        }
+    }
+
+    pub(crate) fn context(&self, kind: ErrorKind, message: impl Into<String>) -> Self {
+        Self {
+            kind,
+            message: message.into(),
+            expiry_indices: self.expiry_indices.clone(),
+        }
+    }
+
     /// Returns the human-readable detail message of this error.
     pub fn message(&self) -> &str {
         &self.message
@@ -103,9 +139,10 @@ impl fmt::Display for UnfoldError {
 impl Error for UnfoldError {}
 
 /// Internal helper to attach stage context to an [`Exn<UnfoldError>`] while preserving its
-/// [`ErrorKind`].
+/// [`ErrorKind`] and the most specific expiry attribution.
 pub(crate) trait ResultContextExt<T> {
     fn with_context(self, message: impl FnOnce() -> String) -> Result<T>;
+    fn at_expiries(self, indices: impl IntoIterator<Item = usize>) -> Result<T>;
 }
 
 impl<T> ResultContextExt<T> for Result<T> {
@@ -114,10 +151,14 @@ impl<T> ResultContextExt<T> for Result<T> {
         match self {
             Ok(v) => Ok(v),
             Err(err) => {
-                let kind = err.kind();
-                Err(err.raise(UnfoldError::new(kind, message())))
+                let context = err.context(err.kind(), message());
+                Err(err.raise(context))
             }
         }
+    }
+
+    fn at_expiries(self, indices: impl IntoIterator<Item = usize>) -> Result<T> {
+        self.inspect_err(|err| err.attach_expiries(indices))
     }
 }
 
@@ -134,12 +175,19 @@ mod tests {
     #[test]
     fn test_exn_preserves_kind_and_context_tree() {
         let err = inner()
+            .at_expiries([4, 1, 4])
             .with_context(|| "carry estimation failed".to_string())
+            .at_expiries([0, 1, 2, 3, 4])
             .unwrap_err();
+        assert_eq!(err.expiry_indices(), &[1, 4]);
         assert_eq!(err.kind(), ErrorKind::InsufficientQuotes);
         assert_eq!(err.message(), "carry estimation failed");
         let rendered = format!("{err:?}");
         assert!(rendered.contains("carry estimation failed"), "{rendered}");
-        assert!(rendered.contains("empty option chain"), "{rendered}");
+        assert_eq!(
+            rendered.matches("empty option chain").count(),
+            1,
+            "{rendered}"
+        );
     }
 }

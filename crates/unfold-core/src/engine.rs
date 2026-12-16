@@ -230,6 +230,7 @@ fn evaluate_validated(
             };
             let price = pricer
                 .scoring_price(quote.kind, quote.strike, cache)
+                .at_expiries([i])
                 .with_context(|| format!("pricing expiries[{i}].quotes[{q}]"))?
                 .value();
             let outside = (spread.bid.value() - price)

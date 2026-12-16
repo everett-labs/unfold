@@ -17,6 +17,7 @@
 use std::collections::BTreeMap;
 
 use super::ContractSpec;
+use super::PreparedChain;
 use super::PreparedExpiry;
 use super::UnderlyingKind;
 
@@ -34,6 +35,7 @@ pub(crate) enum DeliveryKey {
     Spot,
     Named(String),
     Unnamed {
+        input_index: usize,
         label: Option<String>,
         maturity: f64,
     },
@@ -59,6 +61,7 @@ impl DeliveryKey {
                 Self::Unnamed {
                     label: None,
                     maturity,
+                    ..
                 } => expiry.matches_maturity(*maturity),
                 _ => true,
             }
@@ -133,6 +136,15 @@ impl DeliveryGroup {
         &self.expiries
     }
 
+    /// Spot shares one chain-wide group, so it cannot isolate a delivery failure.
+    pub(crate) fn input_indices(&self, chain: &PreparedChain<'_>) -> impl Iterator<Item = usize> {
+        let members = match self.key {
+            DeliveryKey::Spot => &[][..],
+            _ => self.expiries(),
+        };
+        members.iter().map(|&j| chain.expiries[j].input_index)
+    }
+
     pub(crate) fn first_expiry(&self) -> usize {
         self.expiries[0]
     }
@@ -156,8 +168,12 @@ impl DeliveryGroup {
         match self.key() {
             DeliveryKey::Spot => "spot".to_owned(),
             DeliveryKey::Named(id) => format!("delivery {id:?}"),
-            DeliveryKey::Unnamed { maturity, .. } => {
-                format!("expiry {} (maturity {maturity})", self.first_expiry())
+            DeliveryKey::Unnamed {
+                input_index,
+                maturity,
+                ..
+            } => {
+                format!("expiry {input_index} (maturity {maturity})")
             }
         }
     }
@@ -195,6 +211,7 @@ impl DeliveryCalendar {
                     .entry(name)
                     .or_insert_with(|| create_group(DeliveryKey::Named(name.to_owned()))),
                 (UnderlyingKind::Futures, None) => create_group(DeliveryKey::Unnamed {
+                    input_index: expiry.input_index,
                     label: expiry.label.map(str::to_owned),
                     maturity: expiry.maturity,
                 }),

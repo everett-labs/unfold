@@ -73,7 +73,7 @@ export async function collect({ input, strike, fixtures, rejected, sparse, prici
       fn();
     } catch (err) {
       if (!(err instanceof UnfoldError)) throw err;
-      return { kind: err.kind, message: err.message, causes: err.causes };
+      return { kind: err.kind, message: err.message, causes: err.causes, expiry_indices: err.expiryIndices };
     }
     throw Error("Expected UnfoldError");
   };
@@ -104,7 +104,17 @@ export async function collect({ input, strike, fixtures, rejected, sparse, prici
     missing: fail((_, q) => q[2] = call(95, null, null)),
     nonfinite: fail((_, q) => q[6].ask = NaN),
     duplicate: fail((_, q) => q.push(q[0])),
-    sameMaturity: fail(c => c.expiries.push(c.expiries[0])),
+    sameMaturity: fail(c => c.expiries.push({ ...c.expiries[0], maturity: 0.1 }, c.expiries[0])),
+    missingDeliveryAnchor: fail((c, q) => {
+      c.spec.underlying = "futures";
+      const [expiry] = c.expiries;
+      const quotes = q.filter(x => x.kind === "call");
+      c.expiries = [
+        { ...expiry, maturity: 0.5, delivery: "A", quotes },
+        { ...expiry, maturity: 0.1, delivery: "B" },
+        { ...expiry, maturity: 0.75, delivery: "A", quotes },
+      ];
+    }),
     badSpec: fail(c => Object.assign(c.spec, { exercise: "american", settlement: "inverse" })),
     solver: fail(c => c.expiries[0].quotes = [call(1e200, 1, 2), put(1e200, 1, 2)]),
     negativeStrike: attempt(() => e.price("put", -1)),
@@ -292,6 +302,7 @@ export function compare(actual, native) {
     }
   }
   assert.deepEqual(actual.checks.errors, native.checks.errors);
+  assert.deepEqual(actual.checks.errors.missingDeliveryAnchor.expiry_indices, [0, 2]);
   assert.equal(native.rejected.length, 9);
   assert.deepEqual(actual.rejected, native.rejected.map(item => item.error));
   const { boundary } = actual.checks;

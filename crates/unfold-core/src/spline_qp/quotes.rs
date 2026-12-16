@@ -165,16 +165,20 @@ pub(super) fn observations(
     let mut widths = vec![0.; samples.len()];
     for delivery in chain.calendar.groups() {
         let local = delivery.slice(&samples);
-        for ((j, _), width) in local.iter().zip(delivery_widths(&local)?) {
+        for ((j, _), width) in local.iter().zip(delivery_widths(chain, &local)?) {
             widths[j] = width;
         }
     }
     // Report missing evidence in any delivery before checking extrapolation.
-    if widths
+    let invalid = widths
         .iter()
-        .any(|&w| !(w > 0. && (4. * w).exp().is_finite()))
-    {
-        bail!(UnfoldError::invalid_input("invalid spline width"));
+        .zip(&chain.expiries)
+        .filter_map(|(&w, expiry)| {
+            (!(w > 0. && (4. * w).exp().is_finite())).then_some(expiry.input_index)
+        })
+        .collect::<Vec<_>>();
+    if !invalid.is_empty() {
+        bail!(UnfoldError::invalid_input("invalid spline width").with_expiry_indices(invalid));
     }
     let observations = samples
         .into_iter()
@@ -274,7 +278,10 @@ fn atm_width(samples: &[Sample]) -> Option<(f64, f64)> {
 // Pool decreasing total variances independently for each delivery.
 // Interpolate missing maturities in variance and extend the closest
 // observed annualized volatility outside the observed range.
-fn delivery_widths(local: &DeliverySlice<'_, ExpirySamples>) -> Result<Vec<f64>> {
+fn delivery_widths(
+    chain: &PreparedChain<'_>,
+    local: &DeliverySlice<'_, ExpirySamples>,
+) -> Result<Vec<f64>> {
     let mut widths = vec![0.; local.len()];
     let mut pools: Vec<(usize, f64, f64)> = Vec::new();
     let mut observed = Vec::new();
@@ -296,10 +303,13 @@ fn delivery_widths(local: &DeliverySlice<'_, ExpirySamples>) -> Result<Vec<f64>>
         }
     }
     if observed.is_empty() {
-        bail!(UnfoldError::insufficient_quotes(format!(
-            "no usable midpoint for {}",
-            local.group().display_name()
-        )));
+        bail!(
+            UnfoldError::insufficient_quotes(format!(
+                "no usable midpoint for {}",
+                local.group().display_name()
+            ))
+            .with_expiry_indices(local.group().input_indices(chain))
+        );
     }
     let mut known = observed.iter();
     for (n, variance, weight) in pools {

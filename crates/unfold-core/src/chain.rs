@@ -17,6 +17,7 @@
 mod delivery;
 
 use std::collections::BTreeMap;
+use std::collections::HashMap;
 use std::collections::HashSet;
 use std::ops::Range;
 
@@ -32,6 +33,7 @@ use serde::Serializer;
 use serde::ser::Error;
 
 use crate::error::Result;
+use crate::error::ResultContextExt;
 use crate::error::UnfoldError;
 use crate::prices::RawPrice;
 use crate::prices::RawSpread;
@@ -546,18 +548,22 @@ impl OptionChain {
 
         // Validate in input order. Carry the original indices through sorting
         // so even duplicate maturities point back to the caller's snapshot.
-        let mut labels = HashSet::new();
+        let mut labels = HashMap::new();
         let mut sorted = Vec::with_capacity(self.expiries.len());
         for (j, expiry) in self.expiries.iter().enumerate() {
-            expiry.validate_terms(j, self.spec)?;
+            expiry.validate_terms(j, self.spec).at_expiries([j])?;
             if let Some(label) = &expiry.label {
-                if label.trim().is_empty() || !labels.insert(label) {
-                    exn::bail!(UnfoldError::invalid_input(format!(
-                        "expiries[{j}]: empty or repeated expiry label {label:?}"
-                    )));
+                let first = labels.insert(label, j);
+                if label.trim().is_empty() || first.is_some() {
+                    exn::bail!(
+                        UnfoldError::invalid_input(format!(
+                            "expiries[{j}]: empty or repeated expiry label {label:?}"
+                        ))
+                        .with_expiry_indices(first.into_iter().chain([j]))
+                    );
                 }
             }
-            expiry.validate_quotes(j)?;
+            expiry.validate_quotes(j).at_expiries([j])?;
             sorted.push((j, expiry));
         }
         sorted.sort_by(|(_, a), (_, b)| a.maturity.total_cmp(&b.maturity));
@@ -565,9 +571,12 @@ impl OptionChain {
             let (i, a) = pair[0];
             let (j, b) = pair[1];
             if same_maturity(a.maturity, b.maturity) {
-                exn::bail!(UnfoldError::invalid_input(format!(
-                    "expiries[{i}] and expiries[{j}] have indistinguishable maturities"
-                )));
+                exn::bail!(
+                    UnfoldError::invalid_input(format!(
+                        "expiries[{i}] and expiries[{j}] have indistinguishable maturities"
+                    ))
+                    .with_expiry_indices([i, j])
+                );
             }
         }
         Ok(sorted)

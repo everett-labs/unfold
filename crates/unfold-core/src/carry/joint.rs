@@ -28,6 +28,7 @@ use crate::chain::ContractSpec;
 use crate::chain::DeliveryGroup;
 use crate::chain::PreparedChain;
 use crate::error::Result;
+use crate::error::ResultContextExt;
 use crate::error::UnfoldError;
 use crate::interpolation::smoothstep;
 use crate::sparse::CooBuilder;
@@ -50,10 +51,10 @@ pub(super) fn fit(
 ) -> Result<Estimates> {
     let spec = chain.spec;
     let problem = Problem {
-        pairs: scaled_pairs(data, dividends)?,
+        pairs: scaled_pairs(data, chain, dividends)?,
         data,
         times,
-        spec,
+        chain,
         cfg,
     };
     let cols = problem.columns();
@@ -68,16 +69,25 @@ pub(super) fn fit(
         return Ok(estimates);
     }
     let mut state = SharedForwardState::new(data, times, chain);
+    let mut failed = Vec::new();
     for _ in 0..10 {
         let solution = problem.solve_step(Some(&state))?;
         // Daily margining fixes D = 1, making the first solve exact.
-        if chain.spec.is_futures_style_margin() || state.update(cols, &solution) {
+        if !chain.spec.is_futures_style_margin() {
+            failed = state.update(cols, &solution);
+        }
+        if failed.is_empty() {
             return Ok(cols.estimates(&solution, data));
         }
     }
-    exn::bail!(UnfoldError::solver_failure(
-        "shared futures forwards did not converge"
-    ))
+    exn::bail!(
+        UnfoldError::solver_failure("shared futures forwards did not converge")
+            .with_expiry_indices(
+                failed
+                    .into_iter()
+                    .flat_map(|group| group.input_indices(chain))
+            )
+    )
 }
 
 struct DeliveryForward<'a> {
@@ -132,9 +142,9 @@ impl<'a> SharedForwardState<'a> {
     }
 
     /// Equal forwards alone do not imply a stationary linearization.
-    fn update(&mut self, cols: Columns, solution: &[f64]) -> bool {
+    fn update(&mut self, cols: Columns, solution: &[f64]) -> Vec<&'a DeliveryGroup> {
         let forward = |j: usize| solution[cols.prepaid(j)] / solution[cols.discount(j)];
-        let mut converged = true;
+        let mut failed = Vec::new();
         for DeliveryForward { group, forward: f } in &mut self.deliveries {
             if group.tail_expiries().is_empty() {
                 continue;
@@ -142,7 +152,7 @@ impl<'a> SharedForwardState<'a> {
             let new_f = forward(group.first_expiry());
             // Near the price floor, relative tolerances alone can demand
             // more precision than the solver provides.
-            converged &= (new_f - *f).abs() <= (1e-7 * new_f).max(1e-10);
+            let mut converged = (new_f - *f).abs() <= (1e-7 * new_f).max(1e-10);
             *f = new_f;
             for &j in group.expiries() {
                 let new_d = solution[cols.discount(j)];
@@ -152,8 +162,11 @@ impl<'a> SharedForwardState<'a> {
                 converged &= (new_d - self.discounts[j]).abs() <= 1e-6;
                 self.discounts[j] = new_d;
             }
+            if !converged {
+                failed.push(*group);
+            }
         }
-        converged
+        failed
     }
 }
 
@@ -222,13 +235,17 @@ fn slope_weights(pairs: &[Interval]) -> Vec<f64> {
 
 fn scaled_pairs(
     data: &ParityData,
+    chain: &PreparedChain<'_>,
     dividends: Option<&DividendSchedule>,
 ) -> Result<Vec<ScaledPair>> {
     let mut pairs = Vec::with_capacity(data.slices.iter().map(|s| s.pairs.len()).sum());
     for (j, slice) in data.slices.iter().enumerate() {
         let scale = data.prepaid_scale(j);
         // Phase in the precision cap over one tick of widening per leg.
-        let blend = smoothstep(slice.measure_conflict()?, 0.0, 1.0);
+        let conflict = slice
+            .measure_conflict()
+            .at_expiries([chain.expiries[j].input_index])?;
+        let blend = smoothstep(conflict, 0.0, 1.0);
         let dividend = dividends.map_or(0.0, |schedule| schedule.pv_steps[j]);
         // A discarded pair must not dilute the others under the 12-pair cap.
         let slope =
@@ -346,7 +363,7 @@ struct Problem<'a> {
     pairs: Vec<ScaledPair>,
     data: &'a ParityData,
     times: &'a [f64],
-    spec: ContractSpec,
+    chain: &'a PreparedChain<'a>,
     cfg: &'a CarryConfig,
 }
 
@@ -360,13 +377,13 @@ impl Problem<'_> {
 
     fn solve_step(&self, shared: Option<&SharedForwardState<'_>>) -> Result<Vec<f64>> {
         let cols = self.columns();
-        if self.spec.is_american() {
+        if self.chain.spec.is_american() {
             return self.solve_active(shared);
         }
         let (mut spread, q) = self.bounded_program(Form::Spread, shared);
         let mut tail_program = None;
 
-        fit_dividends(q, cols, self.spec, |q| {
+        fit_dividends(q, cols, self.chain.spec, |q| {
             // The spread pilot certifies the Huber optimum inside one width,
             // where the slopes agree. If it stalls or leaves that region,
             // require the full Huber solve, including for dividend weights.
@@ -396,7 +413,7 @@ impl Problem<'_> {
         let cols = self.columns();
         let dividends = cols.dividends(0)..cols.dividends(cols.expiries);
         let mut active = vec![false; self.pairs.len()];
-        fit_dividends(vec![0.; dividends.end], cols, self.spec, |cost| {
+        fit_dividends(vec![0.; dividends.end], cols, self.chain.spec, |cost| {
             loop {
                 let (mut qp, mut q) = self.bounded_program(Form::Active(&active), shared);
                 for i in dividends.clone() {
@@ -476,7 +493,13 @@ impl Problem<'_> {
         );
         objective.parity_loss(&self.pairs, form, &mut rows);
         curve_constraints(
-            &mut rows, columns, self.data, self.times, self.spec, self.cfg, prices,
+            &mut rows,
+            columns,
+            self.data,
+            self.times,
+            self.chain.spec,
+            self.cfg,
+            prices,
         );
         // The auxiliary variable measures distance outside each interval.
         let scale = self.data.spot_scale;
@@ -488,8 +511,14 @@ impl Problem<'_> {
                 .p
                 .add_quad(&[(slack, 1.)], super::parity::FULL_WEIGHT * reliability);
         }
-        objective.curve_anchors(self.data, self.times, self.spec, &mut rows, first_window);
-        objective.curvature(self.times, self.spec);
+        objective.curve_anchors(
+            self.data,
+            self.times,
+            self.chain.spec,
+            &mut rows,
+            first_window,
+        );
+        objective.curvature(self.times, self.chain.spec);
         if let Some(state) = shared {
             state.constrain(columns, &mut rows);
         }
@@ -531,9 +560,15 @@ impl BoundedProgram<'_> {
             // AlmostSolved can exceed the positivity margin. Check [A, S₀, D]
             // before computing any ratio or logarithm.
             if x[..cols.dividends(0)].iter().any(|&v| v <= 0.0) {
-                exn::bail!(UnfoldError::solver_failure(
-                    "carry QP returned a nonpositive price or discount"
-                ));
+                let affected = (0..cols.expiries)
+                    .filter(|&j| x[cols.prepaid(j)] <= 0.0 || x[cols.discount(j)] <= 0.0)
+                    .map(|j| self.problem.chain.expiries[j].input_index);
+                exn::bail!(
+                    UnfoldError::solver_failure(
+                        "carry QP returned a nonpositive price or discount"
+                    )
+                    .with_expiry_indices(affected)
+                );
             }
             Ok(x)
         };
@@ -1055,10 +1090,10 @@ mod tests {
                 let chain = input.prepare()?;
                 let data = parity::collect(&chain, ExercisePremiums::Unstripped, &cfg)?;
                 let problem = Problem {
-                    pairs: scaled_pairs(&data, None)?,
+                    pairs: scaled_pairs(&data, &chain, None)?,
                     data: &data,
                     times: &times,
-                    spec,
+                    chain: &chain,
                     cfg: &cfg,
                 };
                 let cols = problem.columns();
@@ -1125,10 +1160,10 @@ mod tests {
 
         // Solve once more with the equality linearized at the fitted F and D.
         let problem = Problem {
-            pairs: scaled_pairs(&data, None)?,
+            pairs: scaled_pairs(&data, &chain, None)?,
             data: &data,
             times,
-            spec,
+            chain: &chain,
             cfg: &cfg,
         };
         let cols = problem.columns();

@@ -28,6 +28,7 @@ use crate::chain::PreparedChain;
 use crate::chain::Row;
 use crate::chain::StrikePair;
 use crate::error::Result;
+use crate::error::ResultContextExt;
 use crate::error::UnfoldError;
 use crate::interpolation::smoothstep;
 use crate::prices::ContinuationEvidence;
@@ -719,10 +720,14 @@ pub(super) fn collect(
                 // from its delivery, even though no pairs survived.
                 let all_impossible = screens[j].pairs.is_empty() && screens[j].impossible;
                 if all_impossible {
-                    bail!(UnfoldError::insufficient_quotes(format!(
-                        "{}: no active pair supports a positive forward",
-                        chain.calendar.group_of(j).display_name()
-                    )));
+                    let group = chain.calendar.group_of(j);
+                    bail!(
+                        UnfoldError::insufficient_quotes(format!(
+                            "{}: no active pair supports a positive forward",
+                            group.display_name()
+                        ))
+                        .with_expiry_indices([chain.expiries[j].input_index])
+                    );
                 }
             }
             slice.reference = reference;
@@ -1230,7 +1235,9 @@ fn futures_references(
 ) -> Result<Vec<ForwardReference>> {
     let mut references = vec![None; estimates.len()];
     for group in chain.calendar.groups() {
-        for (j, reference) in delivery_references(group.slice(estimates), chain.spot_ref)? {
+        for (j, reference) in delivery_references(group.slice(estimates), chain.spot_ref)
+            .at_expiries(group.input_indices(chain))?
+        {
             references[j] = Some(reference);
         }
     }

@@ -94,6 +94,9 @@ Call `fit.free()` in `finally`. The call is idempotent, and `FinalizationRegistr
   For multiple expiries, `fit.audit.calendar.checked_pairs` counts comparisons within deliveries and `skipped_pairs` counts adjacent transitions between them. With no comparisons, `passed` and `max_violation` are `null`.
 - **Carry and American options** are covered in [carry.ts](https://github.com/everett-labs/unfold/blob/main/bindings/wasm/examples/carry.ts), including `surface.carry().dividends`, `earlyExercisePremium` and `pricer({ min_tree_steps })`.
 - **Types and errors** are documented in the bundled TypeScript declarations and TSDoc. Catch `UnfoldError` and inspect `kind` (`"InvalidInput" | "InsufficientQuotes" | "SolverFailure"`), `message` and `causes`.
+  `expiryIndices` is a frozen array of the affected zero-based positions in the original
+  `chain.expiries`, sorted and deduplicated. The array is empty for whole-chain errors,
+  query errors, and input the JavaScript binding rejects before core validation.
 
 Fits use `unfold-core` defaults. See [docs.rs](https://docs.rs/unfold-core) for `FitConfig`, anchored fits and model details.
 

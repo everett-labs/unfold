@@ -189,7 +189,9 @@ impl<'a> Probe<'a> {
             .collect::<Vec<_>>();
         let mut grids = vec![None; obs.len()];
         for delivery in chain.calendar.groups() {
-            for member in DeliveryGrid::build(delivery.slice(&obs), delivery.slice(&ticks), cfg)? {
+            for member in
+                DeliveryGrid::build(chain, delivery.slice(&obs), delivery.slice(&ticks), cfg)?
+            {
                 let (index, grid, tick) = member?;
                 grids[index] = Some((grid, tick));
             }
@@ -215,9 +217,11 @@ impl<'a> Probe<'a> {
                     loss.push((r * -1., strength * 0.5));
                 }
             }
+            let input_index = chain.expiries[j].input_index;
             let x = qp
                 .probe(loss)
-                .with_context(|| format!("distribution probe failed at expiry {j}"))?;
+                .at_expiries([input_index])
+                .with_context(|| format!("distribution probe failed at expiry {input_index}"))?;
             Ok((basis.solve(&x), *tick))
         })?;
         let (curves, ticks) = fitted.into_iter().unzip();
@@ -229,6 +233,10 @@ impl<'a> Probe<'a> {
             observations: obs,
             curves,
         })
+    }
+
+    fn input_index(&self, j: usize) -> usize {
+        self.chain.expiries[j].input_index
     }
 
     pub(crate) fn atm_inversion_ticks(&self) -> f64 {
@@ -293,6 +301,7 @@ impl<'a> Probe<'a> {
                 } else {
                     0.
                 };
+                let start = qp.num_vars();
                 let basis = Basis::around(&mut qp, pilot, tick, margin);
                 let (weights, roughness) = weights(
                     &obs[j].rows,
@@ -303,6 +312,7 @@ impl<'a> Probe<'a> {
                 );
                 basis.regularize(&mut qp, obs[j].width, roughness, LOGNORMAL);
                 basis.density_smooth(&mut qp, obs[j].width, roughness, quoted[j]);
+                qp.tag_vars(start, self.input_index(j));
                 if let Some(target) = targets[j] {
                     let weight = cfg.anchor_weight / pilot.breaks().len() as f64;
                     let variance = obs[j].width.powi(2);
@@ -374,9 +384,10 @@ impl<'a> Probe<'a> {
             // rechecks every knot, tail join and interior extremum.
             for (x, gap) in violations(&probe[i], &probe[j], GAP) {
                 if !gap.is_finite() {
-                    bail!(UnfoldError::solver_failure(
-                        "nonfinite pilot calendar extremum"
-                    ));
+                    bail!(
+                        UnfoldError::solver_failure("nonfinite pilot calendar extremum")
+                            .with_expiry_indices([self.input_index(i), self.input_index(j)])
+                    );
                 }
                 compare(&mut qp, pair, x);
             }
@@ -403,7 +414,10 @@ impl<'a> Probe<'a> {
                 let (i, j) = (pair.earlier(), pair.later());
                 for (x, gap) in violations(&curves[i], &curves[j], GAP) {
                     if !gap.is_finite() {
-                        bail!(UnfoldError::solver_failure("nonfinite calendar extremum"));
+                        bail!(
+                            UnfoldError::solver_failure("nonfinite calendar extremum")
+                                .with_expiry_indices([self.input_index(i), self.input_index(j)])
+                        );
                     }
                     compare(&mut qp, pair, x);
                     calendar_cuts.push(CalendarCut { pair, x });
@@ -446,7 +460,8 @@ impl<'a> Probe<'a> {
             CalendarPricers::tolerance(carry.s0, tick, CalendarPricers::DEFAULT_TOLERANCE);
         let pricers = candidate
             .expiries()
-            .map(CalendarPricers::new)
+            .enumerate()
+            .map(|(j, expiry)| CalendarPricers::new(expiry).at_expiries([self.input_index(j)]))
             .collect::<Result<Vec<_>>>()?;
         let listed = self
             .chain
@@ -469,14 +484,9 @@ impl<'a> Probe<'a> {
             for &bits in listed[i].intersection(&listed[j]) {
                 let k = f64::from_bits(bits);
                 for kind in [OptionKind::Call, OptionKind::Put] {
-                    let (near, far) = pricers[i].compare(
-                        &pricers[j],
-                        kind,
-                        k,
-                        tolerance,
-                        0.,
-                        Some(&mut cache),
-                    )?;
+                    let (near, far) = pricers[i]
+                        .compare(&pricers[j], kind, k, tolerance, 0., Some(&mut cache))
+                        .at_expiries([self.input_index(i), self.input_index(j)])?;
                     if near.value() - far.value() > tolerance {
                         violations.push((kind, k, near, far));
                     }
@@ -498,12 +508,19 @@ impl<'a> Probe<'a> {
                 let gap = near.value() - far.value();
                 // A change in the European price also changes the exercise
                 // premium. Estimate that response over the gap to close.
-                let a = pricers[i].slope(kind, k, near, gap)?;
-                let b = pricers[j].slope(kind, k, far, gap)?;
+                let a = pricers[i]
+                    .slope(kind, k, near, gap)
+                    .at_expiries([self.input_index(i)])?;
+                let b = pricers[j]
+                    .slope(kind, k, far, gap)
+                    .at_expiries([self.input_index(j)])?;
                 if a == 0. && b == 0. {
-                    bail!(UnfoldError::solver_failure(
-                        "fixed-strike prices are insensitive to the fitted curves"
-                    ));
+                    bail!(
+                        UnfoldError::solver_failure(
+                            "fixed-strike prices are insensitive to the fitted curves"
+                        )
+                        .with_expiry_indices([self.input_index(i), self.input_index(j)])
+                    );
                 }
                 let movement = |j: usize, slope: f64| {
                     let x = k / carry.f[j];
