@@ -634,6 +634,71 @@ mod tests {
     }
 
     #[test]
+    fn condition_checks_density_only_on_retained_spans() -> crate::Result<()> {
+        let tolerance = super::DEFAULT_SHAPE_TOLERANCE;
+        let just_above = f64::from_bits(tolerance.to_bits() + 1);
+        for dip in [tolerance, just_above] {
+            let mut curve = triangle();
+            // On the second half-width span f(1) = 8c. Reverse its
+            // slope so the span still has positive area despite the dip.
+            curve.pieces[1][2] = -dip / 8.;
+            curve.pieces[1][3] = 1. / 12.;
+            let surface = single(curve);
+            let d = surface.expiry(0).unwrap().distribution().normalized();
+            assert_eq!(d.condition(0.75..1.5).is_ok(), dip <= tolerance);
+            d.condition(1.25..1.5)?;
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn conditional_quantiles_cross_both_wings() -> crate::Result<()> {
+        // Constant density 3/4 between joins, with 1/8 in each wing.
+        let surface = single(Curve::from_pieces(
+            vec![0.5, 1., 1.5],
+            vec![
+                [0.53125, -0.4375, 0.09375, 0.],
+                [0.1875, -0.25, 0.09375, 0.],
+            ],
+            0.125 * 0.5 / 3.,
+            0.125 / 4.,
+            3.,
+            4.,
+        ));
+        let d = surface.expiry(0).unwrap().distribution().normalized();
+        // Retain half of each wing, for total mass 7/8.
+        let view = d.condition(0.5 * 0.5_f64.sqrt()..1.5 + 2_f64.ln() / 4.)?;
+        for (area, x) in [
+            (1. / 32., 0.5 * 0.75_f64.sqrt()),
+            (0.25, 0.75),
+            (0.625, 1.25),
+            (27. / 32., 1.5 - 0.75_f64.ln() / 4.),
+        ] {
+            let p = area / 0.875;
+            assert_abs_diff_eq!(view.quantile(p).unwrap(), x, epsilon = 1e-14);
+            assert_abs_diff_eq!(view.cdf(x), p, epsilon = 1e-14);
+            assert_abs_diff_eq!(view.prob_above(x), 1. - p, epsilon = 1e-14);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn backward_quantile_returns_the_start_of_a_plateau() -> crate::Result<()> {
+        // Put 3/4 in the first span, nothing in the second and 1/4 in the right wing.
+        let mut curve = triangle();
+        curve.pieces[0] = [0.5625, -0.5, 0., 1. / 8.];
+        curve.pieces[1] = [0.1875, -0.125, 0., 0.];
+        curve.right = 0.25 / 4.;
+        let surface = single(curve);
+        let d = surface.expiry(0).unwrap().distribution().normalized();
+        let view = d.condition(..)?;
+        assert_eq!(view.cdf(1.5), 0.75);
+        assert_eq!(view.quantile(0.75), Some(1.));
+        assert!(d.condition(1.0..1.5).is_err());
+        Ok(())
+    }
+
+    #[test]
     fn audit_retains_raw_density_when_queries_resolve_roundoff() -> crate::Result<()> {
         // The second derivative can exceed the price residual budget.
         let residual = 2.0 * SOLVER_TOL;
