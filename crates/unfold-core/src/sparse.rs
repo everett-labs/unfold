@@ -22,7 +22,9 @@ use clarabel::algebra::CscMatrix;
 pub struct CooBuilder {
     nrows: usize,
     ncols: usize,
-    triplets: Vec<(usize, usize, f64)>,
+    rows: Vec<usize>,
+    cols: Vec<usize>,
+    values: Vec<f64>,
 }
 
 impl CooBuilder {
@@ -30,7 +32,9 @@ impl CooBuilder {
         Self {
             nrows,
             ncols,
-            triplets: Vec::with_capacity(cap),
+            rows: Vec::with_capacity(cap),
+            cols: Vec::with_capacity(cap),
+            values: Vec::with_capacity(cap),
         }
     }
 
@@ -38,7 +42,9 @@ impl CooBuilder {
     pub fn push(&mut self, row: usize, col: usize, val: f64) {
         if val != 0.0 {
             debug_assert!(row < self.nrows && col < self.ncols);
-            self.triplets.push((row, col, val));
+            self.rows.push(row);
+            self.cols.push(col);
+            self.values.push(val);
         }
     }
 
@@ -52,45 +58,25 @@ impl CooBuilder {
         for &(i, ci) in terms {
             for &(j, cj) in terms {
                 if i <= j {
-                    let v = w2 * ci * cj;
-                    if v != 0.0 {
-                        self.triplets.push((i, j, v));
-                    }
+                    self.push(i, j, w2 * ci * cj);
                 }
             }
         }
     }
 
-    /// Convert accumulated triplets into a valid Clarabel `CscMatrix<f64>` (sorted rows per col,
-    /// duplicate entries summed).
-    pub fn into_csc(mut self) -> CscMatrix<f64> {
-        // Sorting also fixes the order in which contributions to each entry are summed.
-        self.triplets
-            .sort_unstable_by(|a, b| a.1.cmp(&b.1).then_with(|| a.0.cmp(&b.0)));
+    fn append_rows(&mut self, other: Self) {
+        debug_assert_eq!(self.ncols, other.ncols);
+        let offset = self.nrows;
+        self.nrows += other.nrows;
+        self.rows
+            .extend(other.rows.into_iter().map(|row| offset + row));
+        self.cols.extend(other.cols);
+        self.values.extend(other.values);
+    }
 
-        let mut colptr = vec![0usize; self.ncols + 1];
-        let mut rowval: Vec<usize> = Vec::with_capacity(self.triplets.len());
-        let mut nzval: Vec<f64> = Vec::with_capacity(self.triplets.len());
-
-        let mut iter = self.triplets.into_iter().peekable();
-        for (c, col_start) in colptr.iter_mut().enumerate().take(self.ncols) {
-            *col_start = rowval.len();
-            while let Some(&(r, col, v)) = iter.peek() {
-                if col != c {
-                    break;
-                }
-                iter.next();
-                if rowval.len() > *col_start && rowval.last() == Some(&r) {
-                    *nzval.last_mut().expect("duplicate row has a stored value") += v;
-                    continue;
-                }
-                rowval.push(r);
-                nzval.push(v);
-            }
-        }
-        colptr[self.ncols] = rowval.len();
-
-        CscMatrix::new(self.nrows, self.ncols, colptr, rowval, nzval)
+    /// Sum duplicate entries, retaining explicit zeros from cancellation.
+    pub fn into_csc(self) -> CscMatrix<f64> {
+        CscMatrix::new_from_triplets(self.nrows, self.ncols, self.rows, self.cols, self.values)
     }
 }
 
@@ -124,20 +110,63 @@ impl ConstraintRows {
 
     /// Stack another block of constraints below these rows before converting to CSC.
     pub fn append(&mut self, other: Self) {
-        debug_assert_eq!(self.matrix.ncols, other.matrix.ncols);
-        let offset = self.matrix.nrows;
-        self.matrix.nrows += other.matrix.nrows;
-        self.matrix.triplets.extend(
-            other
-                .matrix
-                .triplets
-                .into_iter()
-                .map(|(row, col, value)| (offset + row, col, value)),
-        );
+        self.matrix.append_rows(other.matrix);
         self.rhs.extend(other.rhs);
     }
 
     pub fn into_parts(self) -> (CscMatrix<f64>, Vec<f64>) {
         (self.matrix.into_csc(), self.rhs)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn quadratic_contributions_merge_and_keep_cancelled_entries() {
+        let mut p = CooBuilder::with_capacity(2, 2, 0);
+        p.add_quad(&[(1, 2.0), (0, 1.0)], 1.0);
+        p.add_quad(&[(0, 1.0), (1, -2.0)], 1.0);
+        let p = p.into_csc();
+
+        assert_eq!(p.get_entry((0, 0)), Some(4.0));
+        assert_eq!(p.get_entry((1, 1)), Some(16.0));
+        assert_eq!(p.get_entry((0, 1)), Some(0.0));
+        assert_eq!(p.get_entry((1, 0)), None);
+    }
+
+    #[test]
+    fn unsorted_triplets_match_dense_sums_in_either_order() {
+        let entries = [(2, 3, 5.0), (1, 1, -2.0), (0, 3, 4.0), (2, 3, -1.0)];
+        let mut dense = [[0.0; 5]; 3];
+        for (row, col, value) in entries {
+            dense[row][col] += value;
+        }
+
+        let mut reversed = entries;
+        reversed.reverse();
+        for order in [entries, reversed] {
+            let mut matrix = CooBuilder::with_capacity(3, 5, entries.len());
+            for (row, col, value) in order {
+                matrix.push(row, col, value);
+            }
+            let matrix = matrix.into_csc();
+            matrix.check_format().unwrap();
+            for (row, values) in dense.iter().enumerate() {
+                for (col, &expected) in values.iter().enumerate() {
+                    assert_eq!(matrix.get_entry((row, col)).unwrap_or_default(), expected);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn empty_matrices_preserve_dimensions() {
+        for (m, n) in [(0, 0), (0, 3), (2, 0), (2, 3)] {
+            let matrix = CooBuilder::with_capacity(m, n, 0).into_csc();
+            assert_eq!((matrix.m, matrix.n), (m, n));
+            assert_eq!(matrix.colptr, vec![0; n + 1]);
+        }
     }
 }
