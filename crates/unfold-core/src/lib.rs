@@ -96,6 +96,7 @@
 //! | Price options and read IV | [`Expiry::prices`], [`Expiry::iv`], [`Pricer`] |
 //! | Query probabilities and quantiles | [`Expiry::distribution`], [`Distribution`] |
 //! | Compare forwards and rates | [`Surface::carry`], [`CarryCurve`] |
+//! | Save a surface | [`SurfaceSnapshot`], [`Surface::to_snapshot`] |
 //! | Check fit quality | [`Diagnostics::quote_fit`], [`AuditReport`] |
 
 mod american;
@@ -181,3 +182,4 @@ pub use expiry::InterpolatedExpiry;
 pub use expiry::Moments;
 pub use expiry::Pricer;
 pub use spline_qp::Surface;
+pub use spline_qp::SurfaceSnapshot;

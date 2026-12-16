@@ -519,7 +519,7 @@ fn local_polynomials_match_de_boor_and_both_analytic_wings() -> crate::Result<()
     for (i, p) in knots.windows(2).enumerate() {
         // Check both representations at each shared knot.
         for x in [p[0], 0.25 * p[0] + 0.75 * p[1], p[1]] {
-            check(x, de_boor(&t, curve.control_prices(), i, x));
+            check(x, de_boor(&t, curve.controls(), i, x));
         }
     }
     let put = curve.call(l) - (1. - l);

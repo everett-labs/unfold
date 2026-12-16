@@ -85,7 +85,8 @@ impl QuoteSelection {
 }
 
 /// Only concrete selections reach the solver and the fitted surface.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub(crate) enum ResolvedQuoteSelection {
     All,
     OtmOnly,

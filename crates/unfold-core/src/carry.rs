@@ -902,6 +902,12 @@ impl CarryInputs {
     }
 }
 
+impl CarryCurve {
+    pub(crate) fn dividend_pv_steps(&self) -> Option<&[f64]> {
+        self.dividends.as_ref().map(|s| s.pv_steps.as_slice())
+    }
+}
+
 /// Use a common secant fraction so curve constraints survive interpolation.
 #[derive(Default)]
 pub(crate) struct CarryStep {

@@ -284,6 +284,10 @@ pub struct Curve {
 }
 
 impl Curve {
+    pub(crate) fn controls(&self) -> &[f64] {
+        &self.controls
+    }
+
     fn build(axis: Axis, controls: Vec<f64>, put: f64) -> Self {
         let t = &axis.t;
         let slopes: Vec<_> = controls
@@ -324,11 +328,6 @@ impl Curve {
             right: *controls.last().unwrap(),
             controls,
         }
-    }
-
-    #[cfg(test)]
-    pub(super) fn control_prices(&self) -> &[f64] {
-        &self.controls
     }
 
     #[cfg(test)]
