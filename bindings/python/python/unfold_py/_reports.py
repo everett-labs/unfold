@@ -5,7 +5,8 @@ from __future__ import annotations
 from dataclasses import dataclass
 from typing import Any, Literal, Optional
 
-from ._types import OptionKind
+from ._native import Surface
+from ._types import DividendPolicy, OptionKind
 
 
 @dataclass(frozen=True)
@@ -40,6 +41,18 @@ class ImpliedDividend:
 
 
 @dataclass(frozen=True)
+class CarryPoint:
+    """Carry at a single maturity in years."""
+
+    maturity: float
+    forward: float
+    discount_factor: Optional[float]
+    prepaid_forward: Optional[float]
+    zero_rate: Optional[float]
+    implied_yield: Optional[float]
+
+
+@dataclass(frozen=True)
 class CarryCurve:
     """Columns follow maturity order. Dividends have their own event timeline.
 
@@ -59,8 +72,21 @@ class CarryCurve:
     dividends: Optional[tuple[ImpliedDividend, ...]]
     sources: tuple[CarrySource, ...]
 
+    def interpolate(
+        self,
+        maturity: float,
+        *,
+        delivery: Optional[str] = None,
+        dividends: DividendPolicy = "smooth",
+    ) -> CarryPoint:
+        """Interpolate carry in years, optionally stepping dividends at estimated times."""
+        surface: Optional[Surface] = getattr(self, "_surface", None)
+        if surface is None:
+            raise RuntimeError("Interpolation requires a carry curve obtained from Surface.carry")
+        return surface._interpolate_carry(maturity, delivery=delivery, dividends=dividends)
 
-def carry_curve(data: dict[str, Any]) -> CarryCurve:
+
+def carry_curve(data: dict[str, Any], surface: Optional[Surface] = None) -> CarryCurve:
     """Freeze the shared binding snapshot without computing any new values."""
     for name in (
         "labels",
@@ -77,7 +103,10 @@ def carry_curve(data: dict[str, Any]) -> CarryCurve:
     if data["dividends"] is not None:
         data["dividends"] = tuple(ImpliedDividend(**event) for event in data["dividends"])
     data["sources"] = tuple(CarrySource(**source) for source in data["sources"])
-    return CarryCurve(**data)
+    curve = CarryCurve(**data)
+    # Keep the native handle out of value comparisons and dataclass serialization.
+    object.__setattr__(curve, "_surface", surface)
+    return curve
 
 
 @dataclass(frozen=True)

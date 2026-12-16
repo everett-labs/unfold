@@ -4,11 +4,12 @@ import json
 import math
 import unittest
 from copy import deepcopy
-from dataclasses import FrozenInstanceError, asdict
+from dataclasses import FrozenInstanceError, asdict, replace
 from pathlib import Path
 
 from unfold_py import (
     CarryCurve,
+    CarryPoint,
     CarrySource,
     ImpliedDividend,
     InvalidInputError,
@@ -17,7 +18,7 @@ from unfold_py import (
     unfold,
 )
 
-from _helpers import assert_parity_bounds
+from _helpers import assert_parity_bounds, black76
 from examples.quickstart import chain as quickstart
 
 FIXTURES = Path(__file__).resolve().parents[3] / "fixtures"
@@ -237,3 +238,129 @@ class CarryTests(unittest.TestCase):
                 self.assertEqual(carry.sources, tuple(CarrySource(k, None, None) for k in kinds))
                 if not indices:
                     self.assertEqual(carry.forwards, (carry.spot,) * 3)
+
+
+class InterpolationTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.surface = unfold(read("syn_american_discrete_div.json")["input"]).surface
+
+    def test_listed_node_and_detached_snapshot(self):
+        curve = self.surface.carry
+        snapshot = replace(curve)
+        self.assertEqual(snapshot, curve)
+        self.assertEqual(repr(snapshot), repr(curve))
+        listed = self.surface.expiries[-1]
+        with self.assertRaises(RuntimeError):
+            snapshot.interpolate(listed.maturity)
+        point = curve.interpolate(listed.maturity)
+        view = self.surface.interpolate_expiry(listed.maturity)
+        self.assertEqual(point, view.carry)
+        self.assertEqual(CarryPoint(**json.loads(json.dumps(asdict(point)))), point)
+        for name, value in asdict(point).items():
+            self.assertEqual(value, getattr(listed, name))
+            self.assertEqual(getattr(view, name), value)
+        with self.assertRaises(FrozenInstanceError):
+            point.forward = 1
+        k = listed.forward
+        self.assertEqual(view.european_price("put", k), listed.european_price("put", k))
+        self.assertEqual(view.iv(k), listed.iv(k))
+        self.assertEqual(view.distribution().cdf(k), listed.distribution.cdf(k))
+
+    def test_dividend_step_and_smooth_midpoint(self):
+        curve = self.surface.carry
+        (event,) = curve.dividends
+        t = event.estimated_time
+        policy = "discrete_at_estimated_time"
+        before = curve.interpolate(math.nextafter(t, 0), dividends=policy)
+        after = curve.interpolate(t, dividends=policy)
+        self.assertAlmostEqual(before.prepaid_forward - after.prepaid_forward, event.present_value)
+        self.assertEqual(self.surface.interpolate_expiry(t, dividends=policy).carry, after)
+        a, b = curve.prepaid_forwards[:2]
+        self.assertAlmostEqual(curve.interpolate(t).prepaid_forward, math.sqrt(a * b))
+
+    def test_blended_prices_and_distribution(self):
+        lo, hi = self.surface.expiries[:2]
+        view = self.surface.interpolate_expiry((lo.maturity + hi.maturity) / 2)
+        f = view.forward
+        call = view.european_price("call", f)
+        self.assertAlmostEqual(call, black76(view, f, view.iv(f))[0])
+        d = view.distribution()
+        self.assertIsNone(d.quoted_mass)
+        self.assertAlmostEqual(d.mean(), f)
+        self.assertGreater(d.mode(), 0)
+        n = d.normalized()
+        variances = [e.distribution.normalized().moments().variance for e in (lo, hi)]
+        self.assertTrue(variances[0] < n.moments().variance < variances[1])
+        self.assertAlmostEqual(n.density(1), f * d.density(f))
+        self.assertAlmostEqual(d.log_returns().cdf(0), d.cdf(f))
+        self.assertAlmostEqual(d.cdf(d.quantile(0.4)), 0.4)
+        self.assertEqual(n.densities([1]), [n.density(1)])
+        self.assertEqual(n.quantiles([0.5]), [n.quantile(0.5)])
+        self.assertAlmostEqual(n.probs_above([1])[0], 1 - n.cdfs([1])[0])
+        upper = d.condition(low=f).log_returns().condition(high=math.log(1.2)).normalized()
+        self.assertAlmostEqual(upper.cdf(1.1), n.prob_between(1, 1.1) / n.prob_between(1, 1.2))
+        self.assertAlmostEqual(n.prob_above(1), 1 - d.cdf(f))
+        with self.assertRaises(AttributeError):
+            d.quoted_mass = 1
+
+    def test_short_end_contracts_toward_spot(self):
+        chain = read("syn_crypto_inverse_pure.json")["input"]
+        for surface in (self.surface, unfold(chain).surface):
+            first = surface.expiry(0)
+            t = first.maturity / 2
+            short = surface.interpolate_expiry(t)
+            self.assertEqual(short.carry, surface.carry.interpolate(t))
+            self.assertTrue(surface.carry.spot < short.forward < first.forward)
+            self.assertAlmostEqual(short.distribution().mean(), short.forward)
+            self.assertAlmostEqual(
+                short.distribution().log_returns().moments().variance,
+                first.distribution.log_returns().moments().variance / 2,
+            )
+        unanchored = unfold(dict(chain, spot_ref=None)).surface
+        for query in (unanchored.interpolate_expiry, unanchored.carry.interpolate):
+            with self.assertRaises(InvalidInputError):
+                query(unanchored.expiry(0).maturity / 2)
+
+    def test_delivery_selects_forward_but_shares_intervening_discount(self):
+        chain = read("syn_futures_style_margin.json")["input"]
+        chain["spec"]["premium_style"] = "upfront"
+        for expiry, delivery in zip(chain["expiries"], "ABA"):
+            expiry["delivery"] = delivery
+        surface = unfold(chain).surface
+        a, b, _ = surface.expiries
+        point = surface.carry.interpolate(b.maturity, delivery="A")
+        self.assertNotEqual(a.forward, b.forward)
+        self.assertEqual((point.forward, point.discount_factor), (a.forward, b.discount_factor))
+        view = surface.interpolate_expiry(b.maturity, delivery="A")
+        self.assertEqual((view.delivery, view.carry), ("A", point))
+        for query in (surface.interpolate_expiry, surface.carry.interpolate):
+            for delivery in (None, "unknown"):
+                with self.assertRaises(InvalidInputError):
+                    query(b.maturity, delivery=delivery)
+            with self.assertRaises(InvalidInputError):
+                query(a.maturity / 2, delivery="A")
+
+    def test_invalid_queries_fail_immediately(self):
+        t = self.surface.carry.maturities[-1]
+        for query in (self.surface.interpolate_expiry, self.surface.carry.interpolate):
+            for value in (0, math.nan, math.inf, math.nextafter(t, math.inf)):
+                with self.assertRaises(InvalidInputError):
+                    query(value)
+            for kwargs in ({"delivery": "A"}, {"dividends": "other"}):
+                with self.assertRaises(InvalidInputError):
+                    query(t, **kwargs)
+            for kwargs in ({"delivery": 1}, {"dividends": None}):
+                with self.assertRaises(TypeError):
+                    query(t, **kwargs)
+            with self.assertRaises(TypeError):
+                query(True)
+        view = self.surface.interpolate_expiry(t)
+        with self.assertRaises(InvalidInputError):
+            view.european_price("CALL", 100)
+        with self.assertRaises(TypeError):
+            view.european_price("call", True)
+        with self.assertRaises(TypeError):
+            view.iv(False)
+        with self.assertRaises(InvalidInputError):
+            view.iv(-1)

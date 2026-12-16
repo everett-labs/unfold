@@ -1,10 +1,11 @@
 from collections.abc import Iterable, Sequence
 from typing import Any, Literal, final, overload
 
-from ._reports import CarryCurve, CarrySource
+from ._reports import CarryCurve, CarryPoint, CarrySource
 from ._types import (
     ContractSpec,
     DefaultEvaluation,
+    DividendPolicy,
     EvaluationField,
     FitConfig,
     OptionChain,
@@ -28,6 +29,20 @@ def score_quotes(surface: Surface, chain: OptionChain, tol_ticks: float) -> dict
 class Surface:
     """A read-only fit with expiries ordered by increasing maturity."""
 
+    def _interpolate_carry(
+        self,
+        maturity: float,
+        *,
+        delivery: str | None = None,
+        dividends: DividendPolicy = "smooth",
+    ) -> CarryPoint: ...
+    def interpolate_expiry(
+        self,
+        maturity: float,
+        *,
+        delivery: str | None = None,
+        dividends: DividendPolicy = "smooth",
+    ) -> InterpolatedExpiry: ...
     @property
     def carry(self) -> CarryCurve:
         """An immutable snapshot of the carry curve and any inferred dividends."""
@@ -49,6 +64,28 @@ class Surface:
     @property
     def quote_selection(self) -> Literal["all", "otm_only", "contract_default"]:
         """The fitting and scoring rule. ``contract_default`` means deliveries use different rules."""
+
+@final
+class InterpolatedExpiry:
+    @property
+    def delivery(self) -> str | None: ...
+    @property
+    def carry(self) -> CarryPoint: ...
+    @property
+    def maturity(self) -> float: ...
+    @property
+    def forward(self) -> float: ...
+    @property
+    def discount_factor(self) -> float | None: ...
+    @property
+    def prepaid_forward(self) -> float | None: ...
+    @property
+    def zero_rate(self) -> float | None: ...
+    @property
+    def implied_yield(self) -> float | None: ...
+    def european_price(self, kind: OptionKind, strike: float) -> float: ...
+    def iv(self, strike: float) -> float | None: ...
+    def distribution(self) -> Distribution: ...
 
 @final
 class Expiry:

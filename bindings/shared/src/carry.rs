@@ -15,6 +15,58 @@
 //! Serializable carry data borrowed only while a host copies the result.
 
 use serde::Serialize;
+pub use unfold_core::DividendPolicy;
+
+/// Owned host arguments for both interpolation entry points.
+#[derive(Debug, Clone, Default)]
+pub struct OwnedCarryQuery {
+    pub delivery: Option<String>,
+    pub dividends: DividendPolicy,
+}
+
+impl OwnedCarryQuery {
+    pub fn new(delivery: Option<String>, dividends: &str) -> Result<Self, &'static str> {
+        let dividends = match dividends {
+            "smooth" => DividendPolicy::Smooth,
+            "discrete_at_estimated_time" => DividendPolicy::DiscreteAtEstimatedTime,
+            _ => return Err("dividends must be 'smooth' or 'discrete_at_estimated_time'"),
+        };
+        Ok(Self {
+            delivery,
+            dividends,
+        })
+    }
+
+    pub fn as_query(&self) -> unfold_core::CarryQuery<'_> {
+        unfold_core::CarryQuery {
+            delivery: self.delivery.as_deref(),
+            dividends: self.dividends,
+        }
+    }
+}
+
+#[derive(Debug, Serialize)]
+pub struct CarryPoint {
+    pub maturity: f64,
+    pub forward: f64,
+    pub discount_factor: Option<f64>,
+    pub prepaid_forward: Option<f64>,
+    pub zero_rate: Option<f64>,
+    pub implied_yield: Option<f64>,
+}
+
+impl From<unfold_core::CarryPoint> for CarryPoint {
+    fn from(point: unfold_core::CarryPoint) -> Self {
+        Self {
+            maturity: point.maturity,
+            forward: point.forward,
+            discount_factor: point.discount_factor,
+            prepaid_forward: point.prepaid_forward,
+            zero_rate: point.zero_rate,
+            implied_yield: point.implied_yield,
+        }
+    }
+}
 
 /// Columns share the core's maturity order. Dividend events have a separate timeline.
 #[derive(Debug, Serialize)]

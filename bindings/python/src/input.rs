@@ -27,6 +27,7 @@ use pyo3::types::PyInt;
 use pyo3::types::PyIterator;
 use pyo3::types::PyMapping;
 use pyo3::types::PyString;
+use unfold_bindings::OwnedCarryQuery;
 use unfold_core::ExpiryQuotes;
 use unfold_core::OptionChain;
 use unfold_core::OptionKind;
@@ -101,6 +102,10 @@ pub(crate) fn number(value: &Bound<'_, PyAny>, path: &str) -> PyResult<f64> {
         .extract::<Number>()
         .map(|n| n.0)
         .map_err(|err| context(value.py(), err, format!("{path} must be a number")))
+}
+
+pub(crate) fn carry_query(delivery: Option<String>, dividends: &str) -> PyResult<OwnedCarryQuery> {
+    OwnedCarryQuery::new(delivery, dividends).map_err(|msg| invalid(msg.into()))
 }
 
 pub(crate) fn kind(value: &str, path: &str) -> PyResult<OptionKind> {

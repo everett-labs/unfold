@@ -7,13 +7,14 @@ from dataclasses import dataclass
 from typing import Literal, Optional, Union, final
 
 from . import _native, _reports
-from ._native import Distribution, Expiry, Moments, Pricer, Surface
+from ._native import Distribution, Expiry, InterpolatedExpiry, Moments, Pricer, Surface
 from ._reports import (
     AmericanCalendarAudit,
     AmericanCalendarWorst,
     AuditReport,
     CalendarAudit,
     CarryCurve,
+    CarryPoint,
     CarrySource,
     Diagnostics,
     DistributionAudit,
@@ -27,6 +28,7 @@ from ._types import (
     CarryConfig,
     ContractSpec,
     DefaultEvaluation,
+    DividendPolicy,
     Evaluation,
     EvaluationField,
     ExpiryQuotes,
@@ -48,12 +50,14 @@ __all__ = [
     "CalendarAudit",
     "CarryConfig",
     "CarryCurve",
+    "CarryPoint",
     "CarrySource",
     "ContractSpec",
     "DefaultEvaluation",
     "Diagnostics",
     "Distribution",
     "DistributionAudit",
+    "DividendPolicy",
     "ErrorKind",
     "Evaluation",
     "EvaluationField",
@@ -63,6 +67,7 @@ __all__ = [
     "FitConfig",
     "ImpliedDividend",
     "InsufficientQuotesError",
+    "InterpolatedExpiry",
     "InvalidInputError",
     "Moments",
     "OptionChain",

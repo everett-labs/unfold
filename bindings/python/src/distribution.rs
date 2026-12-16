@@ -22,6 +22,7 @@ use crate::error::python_error;
 use crate::input;
 use crate::input::Number;
 use crate::surface::Expiry;
+use crate::surface::InterpolatedExpiry;
 
 #[pyclass(frozen, get_all, module = "unfold_py")]
 pub(crate) struct Moments {
@@ -45,26 +46,45 @@ fn grid(values: &Bound<'_, PyAny>, name: &str) -> PyResult<Vec<f64>> {
         .collect()
 }
 
+#[derive(Clone)]
+pub(crate) enum Source {
+    Fitted(Expiry),
+    Interpolated(InterpolatedExpiry),
+}
+
+impl Source {
+    fn base(&self) -> (unfold_core::Distribution<'_>, f64) {
+        match self {
+            Self::Fitted(e) => {
+                let view = e.view();
+                (view.distribution(), view.forward())
+            }
+            Self::Interpolated(e) => (e.view().distribution(), e.view().forward()),
+        }
+    }
+}
+
 /// Risk-neutral distribution in price, normalized or log-return coordinates.
 #[pyclass(frozen, module = "unfold_py")]
 pub(crate) struct Distribution {
-    expiry: Expiry,
+    source: Source,
     coordinate: Coordinate,
     bounds: Option<Restriction>,
 }
 
 impl Distribution {
-    pub(crate) fn new(expiry: Expiry) -> Self {
+    pub(crate) fn new(source: Source) -> Self {
         Self {
-            expiry,
+            source,
             coordinate: Coordinate::Price,
             bounds: None,
         }
     }
 
     fn view(&self) -> unfold_core::Distribution<'_> {
+        let (base, forward) = self.source.base();
         self.coordinate
-            .distribution(self.expiry.view(), self.bounds)
+            .distribution_of(base, forward, self.bounds)
             .expect("validated bounds on immutable expiry")
     }
 }
@@ -74,7 +94,7 @@ impl Distribution {
     /// Return a view in units of the forward, leaving this view unchanged.
     fn normalized(&self) -> Self {
         Self {
-            expiry: self.expiry.clone(),
+            source: self.source.clone(),
             bounds: self.bounds,
             coordinate: Coordinate::Normalized,
         }
@@ -83,7 +103,7 @@ impl Distribution {
     /// Return a view in natural log returns relative to the forward.
     fn log_returns(&self) -> Self {
         Self {
-            expiry: self.expiry.clone(),
+            source: self.source.clone(),
             bounds: self.bounds,
             coordinate: Coordinate::LogReturns,
         }
@@ -124,17 +144,19 @@ impl Distribution {
     /// Intersect the current support with bounds in this view's units.
     #[pyo3(signature = (low=None, high=None))]
     fn condition(&self, low: Option<Number>, high: Option<Number>) -> PyResult<Self> {
+        let (base, forward) = self.source.base();
         let bounds = self
             .coordinate
-            .condition(
-                self.expiry.view(),
+            .condition_of(
+                base,
+                forward,
                 self.bounds,
                 low.map(|v| v.0),
                 high.map(|v| v.0),
             )
             .map_err(python_error)?;
         Ok(Self {
-            expiry: self.expiry.clone(),
+            source: self.source.clone(),
             coordinate: self.coordinate,
             bounds: Some(bounds),
         })

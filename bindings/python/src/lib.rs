@@ -29,6 +29,7 @@ use crate::distribution::Distribution;
 use crate::error::python_error;
 use crate::pricer::Pricer;
 use crate::surface::Expiry;
+use crate::surface::InterpolatedExpiry;
 use crate::surface::Surface;
 
 #[pymodule]
@@ -41,6 +42,7 @@ fn _native(module: &Bound<'_, PyModule>) -> PyResult<()> {
     module.add("TOL_TICKS", unfold_bindings::TOL_TICKS)?;
     module.add_class::<Surface>()?;
     module.add_class::<Expiry>()?;
+    module.add_class::<InterpolatedExpiry>()?;
     module.add_class::<Pricer>()?;
     module.add_class::<Distribution>()?;
     module.add_class::<distribution::Moments>()?;
