@@ -27,6 +27,7 @@ pub use statistics::Moments;
 
 use super::Coordinate;
 use super::Expiry;
+use super::Ratio;
 use crate::Result;
 use crate::UnfoldError;
 use crate::audit::DEFAULT_SHAPE_TOLERANCE;
@@ -41,10 +42,6 @@ pub(crate) fn resolve_density(value: f64) -> f64 {
         value
     }
 }
-
-/// Terminal price divided by the forward, independent of the active coordinate.
-#[derive(Clone, Copy, Debug, PartialEq, PartialOrd)]
-struct Ratio(f64);
 
 impl Ratio {
     const ZERO: Self = Self(0.);
@@ -202,40 +199,8 @@ impl<'a> Distribution<'a> {
         })
     }
 
-    fn pieces(&self, low: Ratio, high: Ratio) -> impl DoubleEndedIterator<Item = Piece> + '_ {
-        let surface = self.expiry.surface;
-        let curve = surface.curve(self.expiry.index);
-        let grid = curve.breaks();
-        let (alpha, rate) = curve.tails();
-        let last = grid.len() - 1;
-        let left = grid[0];
-        let right = grid[last];
-        let start = grid[1..].partition_point(|&x| x <= low.0);
-        let end = grid[..last].partition_point(|&x| x < high.0);
-        let spans = (start..end).map(move |i| {
-            let a = Ratio(low.0.max(grid[i]));
-            let b = Ratio(high.0.min(grid[i + 1]));
-            let line = LinearDensity::new(self.expiry, i);
-            let at = |Ratio(x)| {
-                let t = (x - grid[i]) / line.h;
-                line.f0 + (line.f1 - line.f0) * t
-            };
-            let shape = Shape::Line(at(a), at(b));
-            Piece { a, b, shape }
-        });
-        let b = Ratio(high.0.min(left));
-        let a = Ratio(low.0.max(right));
-        let power = (low < b).then(|| {
-            let weight = alpha * surface.resolve_zero(curve.put) / left;
-            let shape = Shape::Power(alpha - 1., weight * (b.0 / left).powf(alpha - 1.));
-            Piece { a: low, b, shape }
-        });
-        let exponential = (a < high).then(|| {
-            let weight = rate * surface.resolve_zero(curve.right);
-            let shape = Shape::Exponential(rate, weight * (-rate * (a.0 - right)).exp());
-            Piece { a, b: high, shape }
-        });
-        power.into_iter().chain(spans).chain(exponential)
+    fn pieces(&self, low: Ratio, high: Ratio) -> impl DoubleEndedIterator<Item = Piece> + 'a {
+        self.expiry.pieces(low, high)
     }
 
     /// Densities in input order.
@@ -274,23 +239,7 @@ impl<'a> Distribution<'a> {
         if x <= 0. || !x.is_finite() {
             return 0.0;
         }
-        let surface = self.expiry.surface;
-        let curve = surface.curve(self.expiry.index);
-        let grid = curve.breaks();
-        let density = if x < grid[0] || x > grid[grid.len() - 1] {
-            // Resolve the same tail premium as the cumulative integral.
-            // A steep tail can amplify even a tiny residual in its density.
-            let premium = if x < grid[0] { curve.put } else { curve.right };
-            if surface.resolve_zero(premium) == 0.0 {
-                0.0
-            } else {
-                curve.density(x)
-            }
-        } else {
-            let i = grid[1..grid.len() - 1].partition_point(|&k| k <= x);
-            let span = LinearDensity::new(self.expiry, i);
-            span.value(x - grid[i], grid[i + 1] - x)
-        };
+        let density = self.expiry.density_at(Ratio(x));
         let density = density / self.condition.map_or(1., |c| c.mass);
         match self.coordinate {
             Coordinate::Price => density / self.expiry.forward(),
@@ -301,20 +250,26 @@ impl<'a> Distribution<'a> {
 
     /// Probability of finishing at or below `value` in the active coordinate.
     pub fn cdf(&self, value: f64) -> f64 {
-        let x = self.ratio(value);
+        self.below(self.ratio(value))
+    }
+
+    fn below(&self, x: Ratio) -> f64 {
         if self.condition.is_some() {
             return self.probability(Ratio::ZERO, x);
         }
-        self.tails(x).below
+        self.expiry.tails(x).below
     }
 
     /// Probability of finishing above `value`, retaining precision in the right tail.
     pub fn prob_above(&self, value: f64) -> f64 {
-        let x = self.ratio(value);
+        self.above(self.ratio(value))
+    }
+
+    fn above(&self, x: Ratio) -> f64 {
         if self.condition.is_some() {
             return self.probability(x, Ratio::INFINITY);
         }
-        self.tails(x).above
+        self.expiry.tails(x).above
     }
 
     /// Probability of finishing in `(lo, hi]`. Empty or reversed intervals have zero mass.
@@ -329,30 +284,7 @@ impl<'a> Distribution<'a> {
         if lo >= hi {
             return 0.;
         }
-        let (a, b, total) = if let Some(c) = self.condition {
-            (
-                Ratio(lo.0.max(c.low_x().0)),
-                Ratio(hi.0.min(c.high_x().0)),
-                c.mass,
-            )
-        } else {
-            let left = self.tails(lo);
-            let right = self.tails(hi);
-            let mass = if left.below > right.above {
-                left.above - right.above
-            } else {
-                right.below - left.below
-            };
-            // Only reintegrate when subtracting cached tails risks cancellation.
-            if mass >= 1e-6 {
-                return mass;
-            }
-            (Ratio(lo.0.max(0.)), hi, self.cumulative().total)
-        };
-        if a >= b {
-            return 0.;
-        }
-        self.pieces(a, b).map(Piece::mass).sum::<f64>() / total
+        self.expiry.interval_mass(lo, hi, self.condition) / self.condition.map_or(1., |c| c.mass)
     }
 
     /// Fitted probability inside [the selected strike span](Expiry::quoted_strike_range)
@@ -371,16 +303,104 @@ impl<'a> Distribution<'a> {
         if !(0.0 < p && p < 1.0) {
             return None;
         }
-        if let Some(c) = self.condition {
-            let pieces = self.pieces(c.low_x(), c.high_x());
-            let x = if p <= 0.5 {
-                invert(pieces, p * c.mass, Direction::Forward)
-            } else {
-                invert(pieces.rev(), (1. - p) * c.mass, Direction::Backward)
+        let x = self.expiry.quantile_at(p, self.condition);
+        Some(self.output(x))
+    }
+}
+
+impl<'a> Expiry<'a> {
+    fn pieces(self, low: Ratio, high: Ratio) -> impl DoubleEndedIterator<Item = Piece> + 'a {
+        let surface = self.surface;
+        let curve = surface.curve(self.index);
+        let grid = curve.breaks();
+        let (alpha, rate) = curve.tails();
+        let last = grid.len() - 1;
+        let left = grid[0];
+        let right = grid[last];
+        let start = grid[1..].partition_point(|&x| x <= low.0);
+        let end = grid[..last].partition_point(|&x| x < high.0);
+        let spans = (start..end).map(move |i| {
+            let a = Ratio(low.0.max(grid[i]));
+            let b = Ratio(high.0.min(grid[i + 1]));
+            let line = LinearDensity::new(self, i);
+            let at = |Ratio(x)| {
+                let t = (x - grid[i]) / line.h;
+                line.f0 + (line.f1 - line.f0) * t
             };
-            return Some(self.output(x));
+            let shape = Shape::Line(at(a), at(b));
+            Piece { a, b, shape }
+        });
+        let b = Ratio(high.0.min(left));
+        let a = Ratio(low.0.max(right));
+        let power = (low < b).then(|| {
+            let weight = alpha * surface.resolve_zero(curve.put) / left;
+            let shape = Shape::Power(alpha - 1., weight * (b.0 / left).powf(alpha - 1.));
+            Piece { a: low, b, shape }
+        });
+        let exponential = (a < high).then(|| {
+            let weight = rate * surface.resolve_zero(curve.right);
+            let shape = Shape::Exponential(rate, weight * (-rate * (a.0 - right)).exp());
+            Piece { a, b: high, shape }
+        });
+        power.into_iter().chain(spans).chain(exponential)
+    }
+
+    fn density_at(self, Ratio(x): Ratio) -> f64 {
+        let surface = self.surface;
+        let curve = surface.curve(self.index);
+        let grid = curve.breaks();
+        if x < grid[0] || x > grid[grid.len() - 1] {
+            // Resolve the same tail premium as the cumulative integral.
+            // A steep tail can amplify even a tiny residual in its density.
+            let premium = if x < grid[0] { curve.put } else { curve.right };
+            if surface.resolve_zero(premium) == 0.0 {
+                0.0
+            } else {
+                curve.density(x)
+            }
+        } else {
+            let i = grid[1..grid.len() - 1].partition_point(|&k| k <= x);
+            let span = LinearDensity::new(self, i);
+            span.value(x - grid[i], grid[i + 1] - x)
         }
-        let curve = self.expiry.surface.curve(self.expiry.index);
+    }
+
+    fn interval_mass(self, lo: Ratio, hi: Ratio, condition: Option<Condition>) -> f64 {
+        let (a, b, total) = if let Some(c) = condition {
+            (
+                Ratio(lo.0.max(c.low_x().0)),
+                Ratio(hi.0.min(c.high_x().0)),
+                1.,
+            )
+        } else {
+            let left = self.tails(lo);
+            let right = self.tails(hi);
+            let mass = if left.below > right.above {
+                left.above - right.above
+            } else {
+                right.below - left.below
+            };
+            if mass >= 1e-6 {
+                return mass;
+            }
+            (Ratio(lo.0.max(0.)), hi, self.cumulative().total)
+        };
+        if a >= b {
+            return 0.;
+        }
+        self.pieces(a, b).map(Piece::mass).sum::<f64>() / total
+    }
+
+    fn quantile_at(self, p: f64, condition: Option<Condition>) -> Ratio {
+        if let Some(c) = condition {
+            let pieces = self.pieces(c.low_x(), c.high_x());
+            return if p <= 0.5 {
+                invert(pieces, c.mass, p, Direction::Forward)
+            } else {
+                invert(pieces.rev(), c.mass, 1. - p, Direction::Backward)
+            };
+        }
+        let curve = self.surface.curve(self.index);
         let grid = curve.breaks();
         let (power, rate) = curve.tails();
         let mass = self.cumulative();
@@ -392,7 +412,7 @@ impl<'a> Distribution<'a> {
             mass.nodes.partition_point(|node| node.above > 1. - p)
         };
         let last = grid.len() - 1;
-        let x = if i == 0 {
+        if i == 0 {
             Ratio(grid[0] * (p / mass.nodes[0].below).powf(1.0 / (power - 1.0)))
         } else if i > last {
             Ratio(grid[last] + (mass.nodes[last].above / (1.0 - p)).ln() / rate)
@@ -404,18 +424,16 @@ impl<'a> Distribution<'a> {
             } else {
                 (p - left.below) / (right.below - left.below)
             };
-            let segment = LinearDensity::new(self.expiry, i - 1);
+            let segment = LinearDensity::new(self, i - 1);
             Ratio(grid[i - 1] + segment.h * linear_quantile(segment.f0, segment.f1, fraction))
-        };
-        Some(self.output(x))
+        }
     }
 
-    fn cumulative(&self) -> &Cumulative {
-        self.expiry.surface.cumulative[self.expiry.index]
-            .get_or_init(|| Cumulative::new(self.expiry))
+    fn cumulative(self) -> &'a Cumulative {
+        self.surface.cumulative[self.index].get_or_init(|| Cumulative::new(self))
     }
 
-    fn tails(&self, Ratio(x): Ratio) -> Tails {
+    fn tails(self, Ratio(x): Ratio) -> Tails {
         if x <= 0.0 {
             return Tails {
                 below: 0.0,
@@ -425,7 +443,7 @@ impl<'a> Distribution<'a> {
         if x.is_nan() {
             return Tails { below: x, above: x };
         }
-        let curve = self.expiry.surface.curve(self.expiry.index);
+        let curve = self.surface.curve(self.index);
         let grid = curve.breaks();
         let (power, rate) = curve.tails();
         let last = grid.len() - 1;
@@ -449,7 +467,7 @@ impl<'a> Distribution<'a> {
         if grid[i] == x {
             return mass.nodes[i];
         }
-        let segment = LinearDensity::new(self.expiry, i - 1);
+        let segment = LinearDensity::new(self, i - 1);
         let (left, right) = segment.split_mass(x - grid[i - 1], grid[i] - x);
         Tails {
             below: (mass.nodes[i - 1].below + left / mass.total).min(1.0),
@@ -511,13 +529,12 @@ pub(crate) struct Cumulative {
 
 impl Cumulative {
     fn new(expiry: Expiry<'_>) -> Self {
-        let dist = expiry.distribution();
         let len = expiry.surface.curve(expiry.index).breaks().len();
         let mut nodes = vec![Tails::default(); len];
         let mut total = 0.;
         for (node, piece) in nodes
             .iter_mut()
-            .zip(dist.pieces(Ratio::ZERO, Ratio::INFINITY))
+            .zip(expiry.pieces(Ratio::ZERO, Ratio::INFINITY))
         {
             total += piece.mass();
             node.below = total;
@@ -526,7 +543,7 @@ impl Cumulative {
         for (node, piece) in nodes
             .iter_mut()
             .rev()
-            .zip(dist.pieces(Ratio::ZERO, Ratio::INFINITY).rev())
+            .zip(expiry.pieces(Ratio::ZERO, Ratio::INFINITY).rev())
         {
             above += piece.mass();
             node.above = above;
@@ -594,7 +611,13 @@ enum Direction {
     Backward,
 }
 
-fn invert(pieces: impl Iterator<Item = Piece>, mut target: f64, direction: Direction) -> Ratio {
+fn invert(
+    pieces: impl Iterator<Item = Piece>,
+    total: f64,
+    mut target: f64,
+    direction: Direction,
+) -> Ratio {
+    target *= total;
     for piece in pieces {
         let mass = piece.mass();
         // On equality keep moving left across any plateau to the preceding positive piece.

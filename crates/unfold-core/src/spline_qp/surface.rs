@@ -348,18 +348,24 @@ impl Surface {
             };
         }
 
+        AnchorTarget {
+            surface: self,
+            lo: left,
+            hi: right,
+            alpha: self.variance_weight(id, lo, hi, t),
+        }
+    }
+
+    pub(crate) fn variance_weight(&self, id: DeliveryGroupId, lo: usize, hi: usize, t: f64) -> f64 {
+        let group = self.carry.calendar.group(id).expiries();
+        let times = self.maturities();
         let clock = self.anchor_clocks[id.index()].get_or_init(|| {
             let variances = self.increasing_atm_variances(group.iter().copied());
             Pchip::new(group.iter().map(|&j| times[j]).collect(), variances)
         });
         let start = clock.values()[lo];
         let span = clock.values()[hi] - start;
-        AnchorTarget {
-            surface: self,
-            lo: left,
-            hi: right,
-            alpha: ((clock.eval(t) - start) / span).clamp(0.0, 1.0),
-        }
+        ((clock.eval(t) - start) / span).clamp(0.0, 1.0)
     }
 
     #[inline]

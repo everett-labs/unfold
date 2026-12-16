@@ -32,6 +32,27 @@ use crate::error::Result;
 use crate::spline_qp::Surface;
 use crate::validation::positive;
 
+/// Terminal price divided by the forward, independent of the active coordinate.
+#[derive(Clone, Copy, Debug, PartialEq, PartialOrd)]
+struct Ratio(f64);
+
+impl Ratio {
+    fn from_positive_strike(strike: f64, forward: f64) -> Result<Self> {
+        positive("strike", strike)?;
+        let x = strike / forward;
+        positive("K / F", x)?;
+        Ok(Self(x))
+    }
+
+    // Only an explicit zero strike may map to zero when pricing.
+    fn from_strike(strike: f64, forward: f64) -> Result<Self> {
+        if strike == 0.0 {
+            return Ok(Self(0.0));
+        }
+        Self::from_positive_strike(strike, forward)
+    }
+}
+
 /// Input coordinate shared by the pricer and the terminal distribution.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Coordinate {
@@ -187,13 +208,6 @@ impl<'a> Expiry<'a> {
         self.pricer().early_exercise_premium(kind, strike)
     }
 
-    fn positive_strike_ratio(&self, strike: f64) -> Result<f64> {
-        positive("strike", strike)?;
-        let x = strike / self.forward();
-        positive("K / F", x)?;
-        Ok(x)
-    }
-
     /// Annualized Black-76 IV implied by [`Self::european_price`], including for
     /// American contracts.
     ///
@@ -221,7 +235,7 @@ impl<'a> Expiry<'a> {
     /// Returns [`InvalidInput`](crate::ErrorKind::InvalidInput) unless both the
     /// strike and its ratio to the forward are finite and strictly positive.
     pub fn iv(&self, strike: f64) -> Result<Option<f64>> {
-        let x = self.positive_strike_ratio(strike)?;
+        let Ratio(x) = Ratio::from_positive_strike(strike, self.forward())?;
         Ok(self.surface.iv_at_ratio(self.index, x))
     }
 
@@ -248,7 +262,7 @@ impl<'a> Expiry<'a> {
     /// Far-wing values may diverge from [`Self::iv`].
     /// Rejects invalid strikes just like [`Self::iv`].
     pub fn iv_smoothed(&self, strike: f64) -> Result<f64> {
-        let x = self.positive_strike_ratio(strike)?;
+        let Ratio(x) = Ratio::from_positive_strike(strike, self.forward())?;
         let iv = self.surface.smoothed_iv_at_ratio(self.index, x);
         positive("smoothed IV", iv)?;
         Ok(iv)
