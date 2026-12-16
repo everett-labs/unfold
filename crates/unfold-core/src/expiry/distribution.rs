@@ -550,6 +550,12 @@ impl<'a> Distribution<'a> {
 }
 
 impl<'a> Expiry<'a> {
+    pub(crate) fn checked_total_mass(self) -> Result<f64> {
+        self.pieces(Ratio::ZERO, Ratio::INFINITY)
+            .map(Piece::checked_mass)
+            .sum()
+    }
+
     fn pieces(self, low: Ratio, high: Ratio) -> impl DoubleEndedIterator<Item = Piece> + 'a {
         self.wing()
             .piece(low, high)

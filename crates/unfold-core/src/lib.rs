@@ -96,7 +96,7 @@
 //! | Price options and read IV | [`Expiry::prices`], [`Expiry::iv`], [`Pricer`] |
 //! | Query probabilities and quantiles | [`Expiry::distribution`], [`Distribution`] |
 //! | Compare forwards and rates | [`Surface::carry`], [`CarryCurve`] |
-//! | Save a surface | [`SurfaceSnapshot`], [`Surface::to_snapshot`] |
+//! | Save or restore a surface | [`SurfaceSnapshot`], [`Surface::to_snapshot`], [`Surface::from_snapshot`] |
 //! | Check fit quality | [`Diagnostics::quote_fit`], [`AuditReport`] |
 
 mod american;

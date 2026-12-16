@@ -288,6 +288,16 @@ impl Curve {
         &self.controls
     }
 
+    pub(crate) fn from_controls(
+        breakpoints: &[f64],
+        controls: Vec<f64>,
+        left_tail_put: f64,
+        power: f64,
+        rate: f64,
+    ) -> Self {
+        Self::build(Axis::new(breakpoints, power, rate), controls, left_tail_put)
+    }
+
     fn build(axis: Axis, controls: Vec<f64>, put: f64) -> Self {
         let t = &axis.t;
         let slopes: Vec<_> = controls

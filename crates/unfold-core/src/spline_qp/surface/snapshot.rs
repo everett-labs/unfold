@@ -16,16 +16,33 @@
 //! wire syntax and domain types such as [`ContractSpec`] without reconstructing
 //! or validating a [`Surface`].
 
+use std::alloc::Layout;
+use std::collections::BTreeSet;
+
+use exn::bail;
 use serde::Deserialize;
 use serde::Serialize;
 use serde::Serializer;
 use serde::ser::Error;
 
+use super::Curve;
+use super::SplineSolution;
 use super::Surface;
+use crate::CarryCurve;
 use crate::CarrySource;
 use crate::ContractSpec;
+use crate::Exn;
+use crate::Result;
+use crate::UnfoldError;
+use crate::american::validate_tree_steps;
+use crate::audit::measure_curve;
+use crate::chain::MAX_EXPIRIES;
+use crate::chain::same_maturity;
 use crate::chain::serialize_finite;
 use crate::engine::ResolvedQuoteSelection as SnapshotQuoteSelection;
+use crate::expiry::resolve_density;
+use crate::spline_qp::quotes::valid_width;
+use crate::validation::positive;
 
 /// Versioned fitted surface without derived values or query caches.
 /// Deserialization checks syntax and domain types such as [`ContractSpec`],
@@ -64,20 +81,20 @@ pub struct SurfaceSnapshot {
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-struct ExpirySnapshot {
+pub(crate) struct ExpirySnapshot {
     #[serde(serialize_with = "serialize_finite")]
-    maturity: f64,
-    label: Option<String>,
-    delivery: Option<String>,
-    quote_selection: SnapshotQuoteSelection,
+    pub(crate) maturity: f64,
+    pub(crate) label: Option<String>,
+    pub(crate) delivery: Option<String>,
+    pub(crate) quote_selection: SnapshotQuoteSelection,
     #[serde(serialize_with = "serialize_finite")]
-    forward: f64,
+    pub(crate) forward: f64,
     #[serde(serialize_with = "serialize_finite")]
-    prepaid_forward: Option<f64>,
+    pub(crate) prepaid_forward: Option<f64>,
     #[serde(serialize_with = "serialize_finite")]
-    discount_factor: Option<f64>,
+    pub(crate) discount_factor: Option<f64>,
     #[serde(serialize_with = "serialize_finite")]
-    dividend_pv_step: Option<f64>,
+    pub(crate) dividend_pv_step: Option<f64>,
     carry_source: SnapshotCarrySource,
     #[serde(serialize_with = "serialize_finite")]
     width: f64,
@@ -150,6 +167,71 @@ impl From<CarrySource> for SnapshotCarrySource {
     }
 }
 
+impl ExpirySnapshot {
+    pub(crate) fn source(&self, spec: ContractSpec, spot: Option<f64>) -> Result<CarrySource> {
+        use SnapshotCarrySource::*;
+        let inverse = spec.is_inverse();
+        let allow_spot = spec.is_futures() || (inverse && spot.is_some());
+        Ok(match self.carry_source {
+            JointFit {
+                parity_pairs,
+                public_forward_weight,
+            } if !inverse && (spec.is_futures() || public_forward_weight.is_none()) => {
+                if let Some(w) = public_forward_weight {
+                    crate::validation::non_negative("public_forward_weight", w)?;
+                }
+                let parity_pairs = usize::try_from(parity_pairs).map_err(|_| {
+                    UnfoldError::invalid_input("parity_pairs exceeds platform size")
+                })?;
+                CarrySource::JointFit {
+                    parity_pairs,
+                    public_forward_weight,
+                }
+            }
+            SpotReference {} if allow_spot => CarrySource::SpotReference,
+            PublicForward {} if inverse => CarrySource::PublicForward,
+            InverseParity {} if inverse => CarrySource::InverseParity,
+            Interpolated {} if inverse => CarrySource::Interpolated,
+            FlatExtrapolation {} if inverse => CarrySource::FlatExtrapolation,
+            _ => bail!(UnfoldError::invalid_input("invalid carry source")),
+        })
+    }
+
+    fn into_curve(self) -> Result<Curve> {
+        let invalid_range = |(lo, hi): (f64, f64)| !(lo > 0. && lo <= hi && hi.is_finite());
+        if !valid_width(self.width) || self.quoted_strike_range.is_some_and(invalid_range) {
+            bail!(UnfoldError::invalid_input("invalid width or range"));
+        }
+        let grid = &self.breakpoints;
+        if grid.len() < 5
+            || Layout::array::<[f64; 4]>(grid.len() - 1).is_err()
+            || !(grid[0] > 0. && grid[0] < 1. && grid[grid.len() - 1] > 1.)
+            || !grid.windows(2).all(|p| p[0] < p[1] && p[1].is_finite())
+        {
+            bail!(UnfoldError::invalid_input("invalid spline breakpoints"));
+        }
+        if self.controls.len() != grid.len() + 2
+            || !self.controls.iter().all(|v| v.is_finite())
+            || !self.left_tail_put.is_finite()
+            || !(self.left_tail_alpha > 1. && self.left_tail_alpha.is_finite())
+        {
+            bail!(UnfoldError::invalid_input("invalid controls or tail"));
+        }
+        positive("right_tail_lambda", self.right_tail_lambda)?;
+        let curve = Curve::from_controls(
+            grid,
+            self.controls,
+            self.left_tail_put,
+            self.left_tail_alpha,
+            self.right_tail_lambda,
+        );
+        if !curve.pieces.iter().flatten().all(|x| x.is_finite()) {
+            bail!(UnfoldError::invalid_input("non-finite spline coefficients"));
+        }
+        Ok(curve)
+    }
+}
+
 impl From<&Surface> for SurfaceSnapshot {
     fn from(surface: &Surface) -> Self {
         let carry = surface.carry();
@@ -200,12 +282,134 @@ impl SurfaceSnapshot {
     pub fn schema_version(&self) -> u32 {
         self.version
     }
+
+    fn validate_header(&self) -> Result<usize> {
+        if self.version != Self::SCHEMA_VERSION {
+            bail!(UnfoldError::invalid_input("unsupported version"));
+        }
+        if !(1..=MAX_EXPIRIES).contains(&self.expiries.len()) {
+            bail!(UnfoldError::invalid_input("invalid snapshot expiry count"));
+        }
+        let steps = usize::try_from(self.default_min_tree_steps).map_err(|_| {
+            UnfoldError::invalid_input("default_min_tree_steps exceeds platform size")
+        })?;
+        validate_tree_steps(steps)?;
+        positive("solver_tol", self.solver_tol)?;
+        let mut labels = BTreeSet::new();
+        for row in &self.expiries {
+            positive("maturity", row.maturity)?;
+            positive("forward", row.forward)?;
+            let label = row.label.as_deref();
+            if label.is_some_and(|s| s.trim().is_empty() || !labels.insert(s)) {
+                bail!(UnfoldError::invalid_input("invalid label"));
+            }
+            let invalid_delivery = |d: &str| !self.spec.is_futures() || d.trim().is_empty();
+            if row.delivery.as_deref().is_some_and(invalid_delivery) {
+                bail!(UnfoldError::invalid_input("invalid delivery"));
+            }
+        }
+        for pair in self.expiries.windows(2) {
+            let (a, b) = (pair[0].maturity, pair[1].maturity);
+            if a >= b || same_maturity(a, b) {
+                bail!(UnfoldError::invalid_input("invalid maturity order"));
+            }
+        }
+        Ok(steps)
+    }
+}
+
+impl TryFrom<SurfaceSnapshot> for Surface {
+    type Error = Exn<UnfoldError>;
+    fn try_from(snapshot: SurfaceSnapshot) -> Result<Self> {
+        let steps = snapshot.validate_header()?;
+        let spec = snapshot.spec;
+        let expiries = snapshot.expiries;
+        let carry = CarryCurve::from_snapshot(spec, snapshot.spot, &expiries)?;
+        let selection = expiries.iter().map(|e| e.quote_selection).collect();
+        let widths = expiries.iter().map(|e| e.width).collect();
+        let quoted_strike_ranges = expiries.iter().map(|e| e.quoted_strike_range).collect();
+        let curves = expiries.into_iter().map(ExpirySnapshot::into_curve);
+        let spline = SplineSolution {
+            curves: curves.collect::<Result<_>>()?,
+            widths,
+            quoted_strike_ranges,
+        };
+        let surface = Self::new(spline, carry, spec, selection, steps, snapshot.solver_tol);
+        surface.validate_curves()?;
+        surface.validate_delivery_clocks_and_tails()?;
+        Ok(surface)
+    }
 }
 
 impl Surface {
     /// Export fitted values without serializing caches.
     pub fn to_snapshot(&self) -> SurfaceSnapshot {
         self.into()
+    }
+
+    /// Restore a supported, consistent snapshot without refitting.
+    /// Returns [`InvalidInput`](crate::ErrorKind::InvalidInput) for unsupported
+    /// versions or inconsistent data. This does not run a calendar or American audit.
+    pub fn from_snapshot(snapshot: SurfaceSnapshot) -> Result<Self> {
+        snapshot.try_into()
+    }
+
+    fn validate_curves(&self) -> Result<()> {
+        // Reject disconnected or economically unusable curves, leaving tighter
+        // tolerances and cross-expiry comparisons to audit_surface.
+        // Each derivative divides by another knot spacing and amplifies rounding.
+        const PRICE_JOIN: f64 = 1e-6;
+        const SLOPE_JOIN: f64 = 1e-5;
+        const DENSITY_JOIN: f64 = 1e-4;
+        const SLOPE_SLACK: f64 = 1e-2;
+        for (j, expiry) in self.expiries().enumerate() {
+            let m = measure_curve(self.curve(j));
+            if !m.all_finite
+                || m.unbounded_negative_left_tail
+                || self.resolve_zero(m.min_premium) < 0.
+                || resolve_density(m.min_density) < 0.
+                || m.join_price_error > PRICE_JOIN
+                || m.join_slope_error > SLOPE_JOIN
+                || m.join_density_error > DENSITY_JOIN
+                || m.min_slope < -1. - SLOPE_SLACK
+                || m.max_slope > SLOPE_SLACK
+                || !(0.9..=1.1).contains(&m.mass)
+                || !(0.5..=1.5).contains(&m.mean)
+                || !expiry
+                    .checked_total_mass()
+                    .is_ok_and(|v| v.is_finite() && v > 0.)
+            {
+                bail!(UnfoldError::invalid_input("unsafe curve").with_expiry_indices(vec![j]));
+            }
+        }
+        Ok(())
+    }
+
+    fn validate_delivery_clocks_and_tails(&self) -> Result<()> {
+        let tails = |j| {
+            let curve = self.curve(j);
+            let grid = curve.breaks();
+            (grid[0], grid[grid.len() - 1], curve.tails())
+        };
+        for group in self.carry.calendar.groups() {
+            let signature = |j| (self.quote_selection[j], tails(j));
+            let first = signature(group.first_expiry());
+            if group.tail_expiries().iter().any(|&j| signature(j) != first) {
+                bail!(UnfoldError::invalid_input("inconsistent delivery"));
+            }
+            let indices = group.expiries();
+            let clock = self.increasing_atm_variances(indices.iter().copied());
+            if !clock.iter().all(|v| v.is_finite())
+                || !clock.windows(2).all(|p| p[0] < p[1])
+                || (indices.len() > 1 && !self.variance_clock(indices, clock).is_finite())
+            {
+                bail!(UnfoldError::invalid_input("invalid variance clock"));
+            }
+        }
+        if !self.tree_variances.iter().all(|v| v.is_finite()) {
+            bail!(UnfoldError::invalid_input("invalid tree variance clock"));
+        }
+        Ok(())
     }
 }
 

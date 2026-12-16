@@ -358,12 +358,18 @@ impl Surface {
         }
     }
 
+    fn variance_clock(&self, indices: &[usize], variances: Vec<f64>) -> Pchip {
+        Pchip::new(
+            indices.iter().map(|&j| self.maturities()[j]).collect(),
+            variances,
+        )
+    }
+
     pub(crate) fn variance_weight(&self, id: DeliveryGroupId, lo: usize, hi: usize, t: f64) -> f64 {
         let group = self.carry.calendar.group(id).expiries();
-        let times = self.maturities();
         let clock = self.anchor_clocks[id.index()].get_or_init(|| {
             let variances = self.increasing_atm_variances(group.iter().copied());
-            Pchip::new(group.iter().map(|&j| times[j]).collect(), variances)
+            self.variance_clock(group, variances)
         });
         let start = clock.values()[lo];
         let span = clock.values()[hi] - start;

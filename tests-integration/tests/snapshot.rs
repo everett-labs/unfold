@@ -15,6 +15,7 @@
 use serde_json::Value;
 use serde_json::json;
 use unfold_core::ExerciseStyle::*;
+use unfold_core::OptionKind::*;
 use unfold_core::PremiumStyle::*;
 use unfold_core::*;
 
@@ -90,6 +91,10 @@ fn source(value: CarrySource) -> Value {
 }
 
 fn round_trip(chain: OptionChain) -> Check<Value> {
+    check_round_trip(chain, &mut 0)
+}
+
+fn check_round_trip(chain: OptionChain, checked: &mut usize) -> Check<Value> {
     let config = FitConfig {
         run_audit: false,
         ..Default::default()
@@ -161,16 +166,91 @@ fn round_trip(chain: OptionChain) -> Check<Value> {
         }
     }
     assert_eq!(bytes, serde_json::to_vec(&SurfaceSnapshot::from(&surface))?);
+    let mut changed = chain.clone();
+    let quotes = &mut changed.expiries[0].quotes;
+    *quotes.iter_mut().find_map(|q| q.ask.as_mut()).unwrap() += chain.tick;
+    let mut anchored = config;
+    anchored.spline.anchor_weight = 1.;
+    let engine = Engine::new(anchored)?;
+    let reference = engine.fit_anchored(&changed, &surface)?;
+    let expected = reference.surface.to_snapshot();
+    assert_ne!(expected, engine.fit(&changed)?.surface.to_snapshot());
+    for restored in [
+        Surface::try_from(cold)?,
+        Surface::from_snapshot(serde_json::from_slice(&bytes)?)?,
+    ] {
+        assert_eq!(bytes, serde_json::to_vec(&restored.to_snapshot())?);
+        let actual = engine.fit_anchored(&changed, &restored)?.surface;
+        assert_eq!(expected, actual.to_snapshot());
+        *checked += compare(&surface, &restored, &chain)?;
+    }
     Ok(wire)
+}
+
+fn compare(a: &Surface, b: &Surface, chain: &OptionChain) -> Check<usize> {
+    macro_rules! same {
+        ($left:expr, $right:expr; |$x:ident| $($query:expr),+ $(,)?) => {
+            $(assert_eq!({ let $x = &$left; $query }, { let $x = &$right; $query }, stringify!($query));)+
+        };
+    }
+    same!(a, b; |s| s.spec(), s.quote_selection(), s.maturities());
+    same!(a.carry(), b.carry(); |c| c.spot(), c.forwards(), c.discount_factors(),
+        c.prepaid_forwards(), c.zero_rates(), c.implied_yields(), c.dividends(),
+        c.sources(), c.labels(), c.deliveries());
+    let mut previous = std::collections::HashMap::new();
+    if !a.spec().is_futures() && a.carry().spot().is_some() {
+        previous.insert(None, 0_f64);
+    }
+    for (e, r) in a.expiries().zip(b.expiries()) {
+        let k = e.forward();
+        let contracts = [(Call, k), (Put, 1.02 * k)];
+        same!(e, r; |x| x.price(Call, k)?, x.prices(&contracts)?, x.european_price(Put, k)?,
+            x.early_exercise_premium(Put, k)?, x.pricer().with_min_tree_steps(300)?.prices(&contracts)?,
+            x.iv(k)?, x.iv_smoothed(1.2 * k)?, x.total_variance(k)?, x.quoted_strike_range(), x.atm_iv());
+        same!(e.distribution(), r.distribution(); |d| d.density(k), d.cdf(k), d.prob_above(k),
+            d.prob_between(k, 1.1 * k), d.quantile(0.75), d.quoted_mass(), d.condition(..k)?.mean()?,
+            d.mean()?, d.moments()?, d.mode()?);
+        let delivery = e.delivery();
+        let prev = previous
+            .insert(delivery, e.maturity())
+            .filter(|_| delivery.is_some() || !a.spec().is_futures());
+        let query = CarryQuery {
+            delivery,
+            ..Default::default()
+        };
+        let midpoint = prev.map(|p| p.midpoint(e.maturity()));
+        for t in [e.maturity()].into_iter().chain(midpoint) {
+            same!(a, b; |s| s.carry().interpolate_with(t, query)?,
+                s.interpolate_expiry_with(t, query)?.european_price(Call, k)?,
+                s.interpolate_expiry_with(t, query)?.distribution().cdf(k));
+        }
+    }
+    let discrete = CarryQuery {
+        delivery: None,
+        dividends: DividendPolicy::DiscreteAtEstimatedTime,
+    };
+    let mut count = 0;
+    for event in a.carry().dividends().unwrap_or_default() {
+        count += 1;
+        let mid = event.estimated_time.to_bits();
+        for t in [mid - 1, mid, mid + 1].map(f64::from_bits) {
+            same!(a, b; |s| s.carry().interpolate_with(t, discrete)?,
+                s.interpolate_expiry_with(t, discrete)?.european_price(Call, a.carry().forwards()[0])?);
+        }
+    }
+    same!(a, b; |s| audit_surface(s, Some(chain), 1e-6, 1e-4)?, score_quotes(s, chain, 0.)?);
+    Ok(count)
 }
 
 #[test]
 fn every_fixture_survives_memory_and_json_round_trips() -> Check {
     let manifest: Value = serde_json::from_str(include_str!("../../fixtures/manifest.json"))?;
+    let mut checked = 0;
     for entry in manifest["fixtures"].as_array().unwrap() {
         let name = entry["file"].as_str().unwrap();
-        round_trip(fixture(name)).map_err(|err| format!("{name}: {err:?}"))?;
+        check_round_trip(fixture(name), &mut checked).map_err(|err| format!("{name}: {err:?}"))?;
     }
+    assert!(checked > 0, "no discrete dividend events checked");
     let mut inverse = fixture("syn_crypto_inverse_pure.json");
     inverse.spot_ref = None;
     round_trip(inverse)?;
@@ -220,5 +300,8 @@ fn native_counts_above_u32_round_trip() -> Check {
     let value = serde_json::to_value(&snapshot)?;
     assert_eq!(value["default_min_tree_steps"], json!(steps));
     assert_eq!(serde_json::from_value::<SurfaceSnapshot>(value)?, snapshot);
+    let restored = Surface::from_snapshot(snapshot)?;
+    let exported = serde_json::to_value(restored.to_snapshot())?;
+    assert_eq!(exported["default_min_tree_steps"], json!(steps));
     Ok(())
 }
