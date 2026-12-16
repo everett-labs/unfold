@@ -112,14 +112,33 @@ export function initialize(load: () => Promise<WebAssembly.Module>): Promise<voi
 }
 
 const encoder = new Encoder({ ignoreUndefined: true, forceIntegerToFloat: true });
-const decoder = new Decoder();
+// Snapshot counts must reach Serde as integers, including inside tagged carry sources.
+const snapshotEncoder = new Encoder({ ignoreUndefined: true });
+// MessagePack's default decoder strips a leading BOM from long strings.
+// Reply keys are fixed ASCII names and all byte values are UTF-8 strings.
+const decoder = new Decoder({ rawStrings: true });
+const utf8 = new TextDecoder("utf-8", { ignoreBOM: true });
+
+function decodeStrings(value: unknown): unknown {
+  if (value instanceof Uint8Array) return utf8.decode(value);
+  if (Array.isArray(value)) {
+    for (let i = 0; i < value.length; i++) {
+      if (typeof value[i] === "object") value[i] = decodeStrings(value[i]);
+    }
+  } else if (value !== null && typeof value === "object") {
+    const fields = value as Record<string, unknown>;
+    for (const key of Object.keys(fields)) fields[key] = decodeStrings(fields[key]);
+  }
+  return value;
+}
 
 /** @internal */
-export function invoke<T>(request: unknown, id = 0, index = 0): T {
+export function invoke<T>(request: object | string, id = 0, index = 0): T {
   if (!wasm) throw new Error("Call await init() before unfold()");
   let bytes;
   try {
-    bytes = encoder.encodeSharedRef(request);
+    const codec = typeof request === "object" && Object.hasOwn(request, "fromSnapshot") ? snapshotEncoder : encoder;
+    bytes = codec.encodeSharedRef(request);
   } catch (error) {
     throw new UnfoldError({ kind: "InvalidInput", message: String(error), causes: [] });
   }
@@ -127,7 +146,8 @@ export function invoke<T>(request: unknown, id = 0, index = 0): T {
   const input = wasm.unfold_reserve(bytes.length) >>> 0;
   new Uint8Array(wasm.memory.buffer, input, bytes.length).set(bytes);
   const length = wasm.unfold_execute(id, index);
-  const data = decoder.decode(new Uint8Array(wasm.memory.buffer, wasm.unfold_reply() >>> 0, Math.abs(length)));
+  const reply = new Uint8Array(wasm.memory.buffer, wasm.unfold_reply() >>> 0, Math.abs(length));
+  const data = decodeStrings(decoder.decode(reply));
   if (length < 0) throw new UnfoldError(data as Failure);
   return data as T;
 }

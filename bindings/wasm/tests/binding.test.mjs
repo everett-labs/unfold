@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { auditSurface, scoreQuotes, call, init, put, unfold, UnfoldError } from "@everett-labs/unfold-js";
+import { auditSurface, scoreQuotes, call, init, put, surfaceFromSnapshot, unfold, UnfoldError } from "@everett-labs/unfold-js";
 import { close } from "./limits.mjs";
 import { nativeReference, collect, compare } from "./parity.mjs";
 
@@ -443,5 +443,193 @@ test("conditional views validate bounds and preserve typed grid order", async ()
     assert.deepEqual(view.quantiles([...values]), Array.from(values, view.quantile));
   } finally {
     fit.free();
+  }
+});
+
+const fixture = file => native.fixtures.find(x => x.file === file).input;
+const margin = fixture("syn_futures_style_margin.json");
+const inverse = fixture("syn_crypto_inverse_pure.json");
+
+function snapshotOf(chain, options) {
+  const fit = unfold(chain, options);
+  try {
+    return fit.surface.toSnapshot();
+  } finally {
+    fit.free();
+  }
+}
+
+function snapshotQueries(surface, chain, perturbed) {
+  const config = { spline: { anchor_weight: 1 } };
+  return {
+    spec: surface.spec(), selection: surface.quoteSelection(), carry: surface.carry(),
+    audit: auditSurface(surface, { chain }), score: scoreQuotes(surface, chain),
+    anchored: snapshotOf(perturbed, { config, anchor: surface }),
+    expiries: surface.expiries().map(e => {
+      const k = e.forward() * 1.05;
+      const d = e.distribution();
+      return {
+        price: e.price("put", k), european: e.europeanPrice("put", k),
+        premium: e.earlyExercisePremium("put", k),
+        tree: e.pricer({ min_tree_steps: 300 }).price("put", k),
+        iv: e.iv(k), smoothed: e.ivSmoothed(k),
+        density: d.density(k), cdf: d.cdf(k), quantile: d.quantile(0.75),
+        conditional: d.condition({ low: k }).mean(),
+        mean: d.mean(), moments: d.moments(), mode: d.mode(),
+      };
+    }),
+  };
+}
+
+for (const [name, chain] of [
+  ["European spot", input],
+  ["American discrete dividends", fixture("syn_american_discrete_div.json")],
+  ["upfront futures", fixture("American futures, upfront")],
+  ["daily margin futures", margin],
+  ["inverse spot", inverse],
+]) {
+  test(`object and JSON snapshots preserve pricing, reports and anchors for ${name}`, async t => {
+    await init();
+    const fit = unfold(chain);
+    t.after(fit.free);
+    const perturbed = structuredClone(chain);
+    for (const q of perturbed.expiries[0].quotes) {
+      if (q.ask != null) q.ask += chain.tick;
+    }
+    const expected = snapshotQueries(fit.surface, chain, perturbed);
+    assert.notDeepEqual(expected.anchored, snapshotOf(perturbed));
+    const snapshot = fit.surface.toSnapshot();
+    fit.free();
+    for (const value of [snapshot, JSON.parse(JSON.stringify(snapshot))]) {
+      const restored = surfaceFromSnapshot(value);
+      t.after(restored.free);
+      assert.deepEqual(restored.toSnapshot(), snapshot);
+      assert.deepEqual(snapshotQueries(restored, chain, perturbed), expected);
+    }
+  });
+}
+
+test("restorations own independent handles and only borrowed views expire", async t => {
+  await init();
+  const snapshot = snapshotOf(input);
+  const owned = surfaceFromSnapshot(snapshot);
+  const other = surfaceFromSnapshot(snapshot);
+  t.after(other.free);
+  const e = owned.expiry(0);
+  const p = e.pricer();
+  const d = e.distribution();
+  const carry = owned.carry();
+  const copy = owned.toSnapshot();
+  const price = p.price("call", 100);
+  owned.free();
+  owned.free();
+  for (const query of [
+    e.forward, () => p.price("call", 100), d.mean, owned.toSnapshot,
+    () => auditSurface(owned), () => scoreQuotes(owned, input),
+    () => unfold(input, { anchor: owned, config: { spline: { anchor_weight: 1 } } }),
+  ]) assert.throws(query, ReferenceError);
+  assert.deepEqual(copy, snapshot);
+  assert.deepEqual(carry, other.carry());
+  assert.equal(other.expiry(0).price("call", 100), price);
+});
+
+test("snapshot restoration rejects positional structs, invalid counts and malformed curves", async () => {
+  await init();
+  const snap = snapshotOf(input);
+  const [e] = snap.expiries;
+  const row = fields => ({ ...snap, expiries: [{ ...e, ...fields }] });
+  const reject = value => assert.throws(() => surfaceFromSnapshot(value), invalidInput);
+  for (const value of [
+    null, 1, Object.values(snap), { ...snap, spec: Object.values(snap.spec) },
+    { ...snap, expiries: {} }, { ...snap, expiries: [Object.values(e)] },
+    row({ carry_source: Object.values(e.carry_source) }),
+    { ...snap, spec: { ...snap.spec, exercise: 0 } },
+    row({ quote_selection: 0 }), row({ label: new TextEncoder().encode("label") }),
+    row({ carry_source: { ...e.carry_source, kind: 0 } }),
+    { ...snap, extra: true }, row({ extra: true }),
+    { ...snap, solver_tol: NaN }, row({ forward: Infinity }),
+    row({ breakpoints: Uint8Array.of(1, 2) }), row({ controls: Uint8Array.of(1, 2) }),
+    row({ quoted_strike_range: Uint8Array.of(1, 2) }),
+    row({ quoted_strike_range: new Uint16Array([513]) }),
+    row({ breakpoints: [...e.breakpoints].reverse() }),
+    row({ controls: e.controls.map(() => -1) }),
+  ]) reject(value);
+  for (const version of [0, 2, 1.5]) reject({ ...snap, version });
+  for (const default_min_tree_steps of [-1, 1.5, 2 ** 32]) reject({ ...snap, default_min_tree_steps });
+  const pairs = parity_pairs => row({ carry_source: { ...e.carry_source, parity_pairs } });
+  for (const n of [-1, 2.5, 2 ** 32]) reject(pairs(n));
+  const max = surfaceFromSnapshot(pairs(2 ** 32 - 1));
+  assert.equal(max.expiry(0).carrySource().parity_pairs, 2 ** 32 - 1);
+  max.free();
+
+  const fieldless = snapshotOf(inverse);
+  fieldless.expiries[0].carry_source.extra = true;
+  reject(fieldless);
+});
+
+test("futures snapshots distinguish disabled and absent public forward weights", async () => {
+  await init();
+  const snap = snapshotOf(margin);
+  for (const weight of [0, null]) {
+    snap.expiries[0].carry_source.public_forward_weight = weight;
+    const restored = surfaceFromSnapshot(snap);
+    assert.equal(restored.expiry(0).carrySource().public_forward_weight, weight);
+    assert.equal(restored.toSnapshot().expiries[0].carry_source.public_forward_weight, weight);
+    restored.free();
+  }
+});
+
+test("only chains may omit premium style", async () => {
+  await init();
+  const snap = snapshotOf(margin);
+  delete snap.spec.premium_style;
+  assert.throws(() => surfaceFromSnapshot(snap), invalidInput);
+  const chain = structuredClone(input);
+  delete chain.spec.premium_style;
+  assert.equal(snapshotOf(chain).spec.premium_style, "upfront");
+});
+
+test("inherited fields and array elements cannot complete a snapshot", async () => {
+  await init();
+  for (const key of ["spec", "expiries", "carry_source"]) {
+    const snap = snapshotOf(input);
+    const parent = key === "carry_source" ? snap.expiries[0] : snap;
+    Object.defineProperty(Object.prototype, key, { value: parent[key], configurable: true, writable: true });
+    try {
+      delete parent[key];
+      assert.throws(() => surfaceFromSnapshot(snap), invalidInput);
+    } finally {
+      delete Object.prototype[key];
+    }
+  }
+  const original = snapshotOf(input);
+  for (const key of ["expiries", "breakpoints", "controls", "quoted_strike_range"]) {
+    const snap = structuredClone(original);
+    const parent = key === "expiries" ? snap : snap.expiries[0];
+    const values = parent[key];
+    Object.setPrototypeOf(values, { __proto__: Array.prototype, 0: values[0] });
+    delete values[0];
+    assert.throws(() => surfaceFromSnapshot(snap), invalidInput);
+    parent[key] = [...values];
+    const restored = surfaceFromSnapshot(snap);
+    assert.deepEqual(restored.toSnapshot(), original);
+    restored.free();
+  }
+});
+
+test("long expiry labels preserve leading BOMs in summaries and snapshots", async t => {
+  await init();
+  const chain = structuredClone(input);
+  const label = "\uFEFF" + "合约".repeat(40);
+  chain.expiries[0].label = label;
+  const fit = unfold(chain);
+  t.after(fit.free);
+  const snapshot = fit.surface.toSnapshot();
+  assert.equal(snapshot.expiries[0].label, label);
+  const restored = surfaceFromSnapshot(snapshot);
+  t.after(restored.free);
+  for (const surface of [fit.surface, restored]) {
+    assert.equal(surface.expiryByLabel(label).label(), label);
+    assert.equal(surface.toSnapshot().expiries[0].label, label);
   }
 });

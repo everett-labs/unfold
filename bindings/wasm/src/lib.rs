@@ -36,6 +36,8 @@ use unfold_core::ContractSpec;
 use unfold_core::Diagnostics;
 use unfold_core::Expiry;
 use unfold_core::OptionChain;
+use unfold_core::Surface;
+use unfold_core::SurfaceSnapshot;
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -44,6 +46,10 @@ enum Request {
         chain: OptionChain,
         #[serde(default)]
         config: Config,
+    },
+    ToSnapshot,
+    FromSnapshot {
+        snapshot: SurfaceSnapshot,
     },
     Audit {
         chain: Option<OptionChain>,
@@ -79,12 +85,17 @@ fn invalid(message: impl ToString) -> Failure {
 }
 
 #[derive(Serialize)]
-struct Summary<'a> {
+struct FitSummary<'a> {
+    surface: SurfaceSummary<'a>,
+    diagnostics: &'a Diagnostics,
+    audit: &'a Option<AuditReport>,
+}
+
+#[derive(Serialize)]
+struct SurfaceSummary<'a> {
     id: u32,
     spec: ContractSpec,
     quote_selection: &'static str,
-    diagnostics: &'a Diagnostics,
-    audit: &'a Option<AuditReport>,
     carry: CarryCurve<'a>,
     expiries: Vec<ExpiryInfo>,
 }
@@ -106,6 +117,10 @@ impl From<Expiry<'_>> for ExpiryInfo {
     }
 }
 
+fn try_encode(value: impl Serialize) -> Result<Vec<u8>, Failure> {
+    rmp_serde::to_vec_named(&value).map_err(invalid)
+}
+
 fn encode(value: impl Serialize) -> Vec<u8> {
     // All replies are fixed schemas of MessagePack primitives and collections.
     rmp_serde::to_vec_named(&value).expect("serializable binding response")
@@ -119,6 +134,27 @@ struct Runtime {
 }
 
 impl Runtime {
+    fn register(
+        &mut self,
+        surface: Surface,
+        reply: impl FnOnce(SurfaceSummary<'_>) -> Result<Vec<u8>, Failure>,
+    ) -> Result<Vec<u8>, Failure> {
+        let id = self
+            .last_id
+            .checked_add(1)
+            .ok_or_else(|| invalid("surface ID exhausted"))?;
+        let response = reply(SurfaceSummary {
+            id,
+            spec: surface.spec(),
+            quote_selection: unfold_bindings::quote_selection(&surface),
+            carry: surface.carry().into(),
+            expiries: surface.expiries().map(ExpiryInfo::from).collect(),
+        })?;
+        self.last_id = id;
+        self.surfaces.insert(id, surface.into());
+        Ok(response)
+    }
+
     fn cached_surface(&mut self, id: u32) -> Result<&mut CachedSurface, Failure> {
         self.surfaces
             .get_mut(&id)
@@ -141,24 +177,19 @@ impl Runtime {
             Request::Fit { chain, config } => {
                 let anchor = (id != 0).then(surface).transpose()?;
                 let fit = config.fit(&chain, anchor)?;
-                let id = self
-                    .last_id
-                    .checked_add(1)
-                    .ok_or_else(|| invalid("fit ID exhausted"))?;
-                let response = encode(Summary {
-                    id,
-                    spec: fit.surface.spec(),
-                    quote_selection: unfold_bindings::quote_selection(&fit.surface),
-                    diagnostics: &fit.diagnostics,
-                    audit: &fit.audit,
-                    carry: fit.surface.carry().into(),
-                    expiries: fit.surface.expiries().map(ExpiryInfo::from).collect(),
-                });
-                self.last_id = id;
-                // Reports have already been copied into the reply.
-                self.surfaces.insert(id, fit.surface.into());
-                Ok(response)
+                self.register(fit.surface, |surface| {
+                    try_encode(FitSummary {
+                        surface,
+                        diagnostics: &fit.diagnostics,
+                        audit: &fit.audit,
+                    })
+                })
             }
+            Request::ToSnapshot => try_encode(surface()?.to_snapshot()),
+            Request::FromSnapshot { snapshot } => self
+                .register(Surface::from_snapshot(snapshot)?, |summary| {
+                    try_encode(summary)
+                }),
             Request::Audit {
                 chain,
                 tol,
