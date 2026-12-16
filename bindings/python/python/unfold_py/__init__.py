@@ -38,6 +38,7 @@ from ._types import (
     Quote,
     SelectedEvaluation,
     SplineConfig,
+    SurfaceSnapshot,
     call,
     put,
 )
@@ -80,6 +81,7 @@ __all__ = [
     "SolverError",
     "SplineConfig",
     "Surface",
+    "SurfaceSnapshot",
     "Timing",
     "UnfoldError",
     "audit_surface",

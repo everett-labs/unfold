@@ -21,6 +21,7 @@ use pyo3::exceptions::PyTypeError;
 use pyo3::prelude::*;
 use pyo3::types::PyBool;
 use pyo3::types::PyDict;
+use pyo3::types::PyType;
 use pythonize::pythonize;
 use self_cell::self_cell;
 use unfold_bindings::CarryCurve;
@@ -57,6 +58,24 @@ impl Surface {
 
 #[pymethods]
 impl Surface {
+    /// Export an independent, JSON-compatible schema v1 dictionary without fit reports.
+    fn to_snapshot<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
+        Ok(pythonize(py, &self.0.to_snapshot())?)
+    }
+
+    /// Validate a snapshot dictionary and restore a new surface without refitting.
+    #[classmethod]
+    fn from_snapshot(
+        _cls: &Bound<'_, PyType>,
+        py: Python<'_>,
+        snapshot: &Bound<'_, PyAny>,
+    ) -> PyResult<Self> {
+        let snapshot = input::snapshot(snapshot)?;
+        py.detach(|| unfold_core::Surface::from_snapshot(snapshot))
+            .map(Self::new)
+            .map_err(python_error)
+    }
+
     /// Return the expiry at a zero-based index, or None if out of range.
     fn expiry(&self, index: &Bound<'_, PyAny>) -> PyResult<Option<Expiry>> {
         if index.is_instance_of::<PyBool>() {

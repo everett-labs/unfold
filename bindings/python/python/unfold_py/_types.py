@@ -185,3 +185,45 @@ class FitConfig(TypedDict, total=False):
     american: AmericanConfig
     spline: SplineConfig
     run_audit: bool
+
+
+class _JointFitSnapshot(TypedDict):
+    kind: Literal["joint_fit"]
+    parity_pairs: int
+    public_forward_weight: Optional[float]
+
+
+class _OtherSourceSnapshot(TypedDict):
+    kind: Literal[
+        "public_forward", "inverse_parity", "interpolated", "flat_extrapolation", "spot_reference"
+    ]
+
+
+class _ExpirySnapshot(TypedDict):
+    maturity: float
+    label: Optional[str]
+    delivery: Optional[str]
+    quote_selection: Literal["all", "otm_only"]
+    forward: float
+    prepaid_forward: Optional[float]
+    discount_factor: Optional[float]
+    dividend_pv_step: Optional[float]
+    carry_source: Union[_JointFitSnapshot, _OtherSourceSnapshot]
+    width: float
+    quoted_strike_range: Optional[Union[tuple[float, float], list[float]]]
+    breakpoints: list[float]
+    left_tail_alpha: float
+    right_tail_lambda: float
+    left_tail_put: float
+    controls: list[float]
+
+
+class SurfaceSnapshot(TypedDict):
+    """Schema v1 fitted surface data, independent of the fit reports and query caches."""
+
+    version: Literal[1]
+    spec: ContractSpec
+    spot: Optional[float]
+    default_min_tree_steps: int
+    solver_tol: float
+    expiries: list[_ExpirySnapshot]

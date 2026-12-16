@@ -11,6 +11,7 @@ from ._types import (
     OptionChain,
     OptionKind,
     SelectedEvaluation,
+    SurfaceSnapshot,
 )
 
 SHAPE_TOL: float
@@ -28,6 +29,13 @@ def score_quotes(surface: Surface, chain: OptionChain, tol_ticks: float) -> dict
 @final
 class Surface:
     """A read-only fit with expiries ordered by increasing maturity."""
+
+    def to_snapshot(self) -> SurfaceSnapshot:
+        """Export an independent, JSON-compatible schema v1 dictionary without fit reports."""
+
+    @classmethod
+    def from_snapshot(cls, snapshot: SurfaceSnapshot) -> Surface:
+        """Validate a snapshot dictionary and restore a new surface without refitting."""
 
     def _interpolate_carry(
         self,
