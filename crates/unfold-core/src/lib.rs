@@ -174,5 +174,6 @@ pub use error::Result;
 pub use error::UnfoldError;
 pub use expiry::Distribution;
 pub use expiry::Expiry;
+pub use expiry::Moments;
 pub use expiry::Pricer;
 pub use spline_qp::Surface;

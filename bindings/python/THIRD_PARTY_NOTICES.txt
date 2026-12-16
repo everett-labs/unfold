@@ -389,6 +389,55 @@ LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 
+ricemath-quad 0.1.2 (Apache-2.0)
+
+ricemath-quad
+Copyright (c) 2026 Kevin J. Rice
+Licensed under MIT OR Apache-2.0 (see LICENSE-MIT and LICENSE-APACHE).
+
+Third-party material used to design and check this crate. Notices are kept as the licences require.
+
+1. QUADPACK (Fortran 77 library) by Robert Piessens, Elise de Doncker-Kapenga,
+   Christoph W. Ueberhuber and David K. Kahaner, from netlib (https://netlib.org/quadpack/)
+   Licence:     public domain (the files carry no licence or copyright text)
+   Used for:    the algorithms of qag, qags, qagi and the epsilon algorithm, the rules dqk15
+                to dqk61 and dqk15i (the order of operations and the error estimate), and
+                the check of the generated node tables against the data statements.
+                No Fortran file is copied into this repository; the Rust code is written new.
+   Files read (downloaded 2026-11-29), sha256:
+     dqag.f      625267148a1282a43ae348282cd8ff2bc794103eef4ed02c6e6f296a097d6809
+     dqage.f     1a66c327d0f5614149561e682809aed23c0e047c60d25d598b2596ded8ab27bd
+     dqagi.f     b95b73b8e101efd13ff4f815538eb5ce22ccccdb9f5f9aa3781de8059949d85f
+     dqagie.f    7cf2ff5c185ddeb930eb106f91e4a19fd0f49fcee9c113da7af621f152be75b2
+     dqags.f     53642bc1c5a0d83a3d2f4ce4d05355ceb6198ea4ae86dab3ddb532a4c671490c
+     dqagse.f    6d1c3ae36964cfd904a5bc5282f4c87431ed2a1fa4531dc25be9ae8041aaecac
+     dqelg.f     1a0cdbaed8ab0b95c56e50e8359ee48282030b178330819b8907f021819923c4
+     dqk15.f     471664a145516508ce6147f1a425d7d3d7f3afe50fd9584ffff020749f534276
+     dqk15i.f    3998968b2c246fa2c5157121b274464969dcfb2b30d6000b8d5680297ab1a65d
+     dqk21.f     4f89799878f42504549e952bf999d5e80e5253096a77dfe074f6353a92cceed7
+     dqk31.f     72017e6f65cd3ee9b49ed067962fd0254d077fa735821929aa46cdba30b75e9d
+     dqk41.f     3cc35dfb473cd7ccd7525307a698bfab99f4e3c509f541fa7afe706e80e92489
+     dqk51.f     a0ff6ad1b7cf30a4454494ed9fc1eddfefdb8fa12e8f0d8c173444616b13b55c
+     dqk61.f     39decfe58e8892e38e58827335306b0ebbf04d6fb4d701f68edbac8857ee0f72
+     dqpsrt.f    5ca2446ce3cfedd1f222fed695c4985cfd034d0586f55da7da2d7342c7fcfcd4
+
+2. scipy (Python package), version 1.16.3, BSD-3-Clause
+   Used for:    computed values in the fixtures (route X: integrate.quad, integrate.tanhsinh,
+                integrate.trapezoid, integrate.simpson) and the even-n rule of
+                integrate.simpson (scipy/integrate/_quadrature.py, read for the formula).
+                No code of it is in this repository; the generator imports it.
+
+3. mpmath (Python package), version 1.3.0, BSD-3-Clause
+   Used only to compute the node tables and the oracle values of the fixtures (route O).
+   No code of it is in this repository; the generator imports it.
+
+4. numpy (Python package), version 2.3.5, BSD-3-Clause
+   Used only by the generator (float64 and float32 arithmetic). No code of it is in this
+   repository.
+
+5. libm (Rust crate), the only dependency, MIT OR Apache-2.0 (its own licence files ship with
+   the crate).
+
 self_cell 1.3.0 (Apache-2.0)
 
 serde 1.0.230 (Apache-2.0)
