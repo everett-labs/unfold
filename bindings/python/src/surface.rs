@@ -149,6 +149,12 @@ impl Expiry {
         self.view().forward()
     }
 
+    /// Lowest and highest strikes with selected two-sided quotes, or None if absent.
+    #[getter]
+    fn quoted_strike_range(&self) -> Option<(f64, f64)> {
+        self.view().quoted_strike_range()
+    }
+
     /// Discount factor for upfront linear contracts, otherwise None.
     #[getter]
     fn discount_factor(&self) -> Option<f64> {

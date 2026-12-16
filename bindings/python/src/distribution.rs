@@ -68,6 +68,13 @@ impl Distribution {
         }
     }
 
+    /// Fitted probability in the selected two-sided strike span, or None if absent.
+    /// A single strike gives zero. All coordinate views report the same coverage.
+    #[getter]
+    fn quoted_mass(&self) -> Option<f64> {
+        self.view().quoted_mass()
+    }
+
     /// Probability density per unit of the current coordinate.
     fn density(&self, value: Number) -> f64 {
         self.view().density(value.0)

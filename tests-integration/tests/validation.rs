@@ -1506,6 +1506,103 @@ fn american_futures_use_the_forward_for_immediate_exercise() -> Result<()> {
 }
 
 #[test]
+fn quoted_mass_uses_only_selected_spreads_in_every_coordinate() -> Result<()> {
+    // 115 / 100 * 100 rounds away from the listed strike.
+    let mut book = ExpiryQuotes::new(
+        0.25,
+        vec![
+            Quote::ask_only(Call, 150., 0.1),
+            Quote::call(115., 0.3, 0.4),
+            // Exercise covers the bid, but the listed quote is still two-sided.
+            Quote::call(98., 2., 5.1),
+            Quote::call(105., 1.9, 2.),
+        ],
+    );
+    book.public_forward = Some(100.);
+    let mut chain = OptionChain::new(
+        ContractSpec::linear_futures(American, Upfront),
+        0.01,
+        vec![book],
+    );
+    let check = |chain: &OptionChain, quote_selection, lo| -> Result<()> {
+        let cfg = FitConfig {
+            quote_selection,
+            ..FitConfig::default()
+        };
+        let fit = unfold_with(chain, &cfg)?;
+        let expiry = fit.surface.expiry(0).unwrap();
+        assert_eq!(expiry.quoted_strike_range(), Some((lo, 115.)));
+        let price = expiry.distribution();
+        let expected = price.cdf(115.) - price.cdf(lo);
+        assert!(expected > 0. && price.cdf(150.) > price.cdf(115.));
+        assert!(price.cdf(lo) > price.cdf(70.));
+        for dist in [price, price.normalized(), price.log_returns()] {
+            assert_abs_diff_eq!(dist.quoted_mass().unwrap(), expected, epsilon = 1e-12);
+        }
+        Ok(())
+    };
+    check(&chain, QuoteSelection::OtmOnly, 105.)?;
+    check(&chain, QuoteSelection::All, 98.)?;
+
+    chain.expiries[0]
+        .quotes
+        .extend([Quote::put(90., 0.7, 0.8), Quote::ask_only(Put, 70., 0.1)]);
+    check(&chain, QuoteSelection::OtmOnly, 90.)
+}
+
+#[test]
+fn american_quoted_mass_keeps_listed_strikes_when_carry_moves() -> Result<()> {
+    let (lo, hi) = (85., 115.);
+    let mut chain = parity_chain(&[lo, 95., 100., 105., hi], |_| (0.01, 0.));
+    chain.spec = ContractSpec::linear_futures(American, Upfront);
+    let published = 105.;
+    chain.expiries[0].public_forward = Some(published);
+
+    let fit = unfold(&chain)?;
+    let expiry = fit.surface.expiry(0).unwrap();
+    assert!(fit.diagnostics.american_iterations > 0);
+    assert!((expiry.forward() - published).abs() > chain.tick);
+    assert_eq!(expiry.quoted_strike_range(), Some((lo, hi)));
+    let price = expiry.distribution();
+    let expected = price.prob_between(lo, hi);
+    assert!(expected > 0. && expected < 1.);
+    assert_abs_diff_eq!(price.quoted_mass().unwrap(), expected, epsilon = 1e-12);
+    Ok(())
+}
+
+#[test]
+fn quoted_mass_distinguishes_a_single_strike_from_an_unquoted_span() -> Result<()> {
+    let book = |time, quotes| {
+        let mut expiry = ExpiryQuotes::new(time, quotes);
+        expiry.public_forward = Some(100.);
+        expiry.delivery = Some("shared".into());
+        expiry
+    };
+    let chain = OptionChain::new(
+        ContractSpec::linear_futures(European, FuturesStyle),
+        0.01,
+        vec![
+            book(0.25, vec![Quote::call(100., 3.9, 4.1)]),
+            book(
+                0.5,
+                vec![
+                    Quote::ask_only(Call, 110., 3.),
+                    Quote::bid_only(Put, 90., 1.),
+                ],
+            ),
+        ],
+    );
+    let fit = unfold(&chain)?;
+    let near = fit.surface.expiry(0).unwrap();
+    let far = fit.surface.expiry(1).unwrap();
+    assert_eq!(near.quoted_strike_range(), Some((100., 100.)));
+    assert_eq!(near.distribution().quoted_mass(), Some(0.));
+    assert_eq!(far.quoted_strike_range(), None);
+    assert_eq!(far.distribution().quoted_mass(), None);
+    Ok(())
+}
+
+#[test]
 fn distribution_coordinates_preserve_events_and_transform_density() {
     let surface = unfold(&load_fixture("syn_american_discrete_div"))
         .expect("fit")

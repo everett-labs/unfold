@@ -51,6 +51,7 @@ pub(super) struct Observation {
 // Keep time value separate until inversion: adding intrinsic to a tiny
 // OTM put and subtracting it later can leave a false zero.
 struct Sample {
+    strike: f64,
     quote: Observation,
     time_value: Option<f64>,
 }
@@ -61,6 +62,7 @@ struct ExpirySamples {
 }
 
 pub(super) struct ExpiryObservations {
+    pub quoted_strike_range: Option<(f64, f64)>,
     pub width: f64,
     pub rows: Vec<Observation>,
 }
@@ -114,6 +116,7 @@ pub(super) fn observations(
                         m.strip_exercise(premium).value() / scale - row.kind.intrinsic(1., x)
                     });
                     Some(Sample {
+                        strike: row.strike,
                         quote: Observation {
                             x,
                             tick: row.tick,
@@ -178,6 +181,13 @@ pub(super) fn observations(
         .zip(widths)
         .enumerate()
         .map(|(j, (samples, width))| {
+            // Keep listed strikes in price units even if the carry is updated later.
+            let quoted_strike_range = samples
+                .rows
+                .iter()
+                .filter(|s| s.quote.has_spread())
+                .map(|s| (s.strike, s.strike))
+                .reduce(|(lo, hi), (a, b)| (lo.min(a), hi.max(b)));
             let mut rows = samples
                 .rows
                 .into_iter()
@@ -208,7 +218,11 @@ pub(super) fn observations(
                     b.conflict = half_gap;
                 }
             }
-            ExpiryObservations { width, rows }
+            ExpiryObservations {
+                width,
+                rows,
+                quoted_strike_range,
+            }
         })
         .collect();
     Ok(observations)

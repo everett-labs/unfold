@@ -50,6 +50,7 @@ pub struct Surface {
     pub(crate) default_min_tree_steps: usize,
     curves: Vec<Curve>,
     widths: Vec<f64>,
+    pub(crate) quoted_strike_ranges: Vec<Option<(f64, f64)>>,
     solver_tol: f64,
     pub(crate) cumulative: Vec<OnceLock<Cumulative>>,
     /// Interpolate each delivery on its own ATM variance clock.
@@ -110,10 +111,15 @@ impl Surface {
         default_min_tree_steps: usize,
         solver_tol: f64,
     ) -> Self {
-        let SplineSolution { curves, widths } = spline;
+        let SplineSolution {
+            curves,
+            widths,
+            quoted_strike_ranges,
+        } = spline;
         let n = carry.maturities().len();
         assert_eq!(curves.len(), n);
         assert_eq!(widths.len(), n);
+        assert_eq!(quoted_strike_ranges.len(), n);
         let mut surface = Self {
             anchor_clocks: vec![OnceLock::new(); carry.calendar.groups().len()],
             carry,
@@ -122,6 +128,7 @@ impl Surface {
             default_min_tree_steps,
             curves,
             widths,
+            quoted_strike_ranges,
             solver_tol,
             cumulative: vec![OnceLock::new(); n],
             tail_delta_l: vec![0.0; n],
@@ -428,7 +435,11 @@ impl Surface {
         let carry = crate::carry::estimate_carry(&input, None, &Default::default()).unwrap();
         let widths = vec![0.2; curves.len()];
         Self::new(
-            SplineSolution { curves, widths },
+            SplineSolution {
+                quoted_strike_ranges: vec![None; curves.len()],
+                curves,
+                widths,
+            },
             carry,
             chain.spec,
             vec![ResolvedQuoteSelection::All; input.expiries.len()],

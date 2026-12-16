@@ -62,6 +62,7 @@ struct Summary<'a> {
 
 #[derive(Serialize)]
 struct ExpiryInfo {
+    quoted_strike_range: Option<(f64, f64)>,
     atm_iv: Option<f64>,
     atm_total_variance: Option<f64>,
 }
@@ -69,6 +70,7 @@ struct ExpiryInfo {
 impl From<Expiry<'_>> for ExpiryInfo {
     fn from(e: Expiry<'_>) -> Self {
         Self {
+            quoted_strike_range: e.quoted_strike_range(),
             atm_iv: e.atm_iv(),
             atm_total_variance: e.atm_total_variance(),
         }

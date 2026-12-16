@@ -310,6 +310,12 @@ class QuickstartTests(unittest.TestCase):
         self.assertIsNone(result.surface.expiry_by_label(None))
         self.assertEqual(result.diagnostics.n_quotes, 10)
         self.assertEqual(result.diagnostics.quote_fit.n_evaluated_quotes, 8)
+        self.assertEqual(e.quoted_strike_range, (95, 110))
+        d = e.distribution
+        expected = d.cdf(110) - d.cdf(95)
+        self.assertTrue(0 < expected < 1)
+        for view in (d, d.normalized(), d.log_returns()):
+            self.assertAlmostEqual(view.quoted_mass, expected, delta=1e-12)
 
     def test_invalid_spec_and_schema(self):
         spec = dict(chain["spec"], exercise="american", settlement="inverse")
@@ -330,7 +336,11 @@ class QuickstartTests(unittest.TestCase):
 
     def test_mixed_delivery_quote_selection(self):
         spec = dict(chain["spec"], exercise="american", underlying="futures", premium_style="upfront")
-        for deliveries, expected in [("ABAC", 3), ("ABDC", 4)]:
+        # The first ITM call is excluded only when A also has an OTM quote.
+        for deliveries, expected, first_range, first_mass in [
+            ("ABAC", 3, None, None),
+            ("ABDC", 4, (99, 99), 0.0),
+        ]:
             expiries = [
                 dict(maturity=i / 4, delivery=d, public_forward=100, quotes=[uf.call(k, 4, 4.1)])
                 for i, (d, k) in enumerate(zip(deliveries, (99, 99, 101, 99)), 1)
@@ -339,6 +349,9 @@ class QuickstartTests(unittest.TestCase):
                 fit = uf.unfold(dict(spec=spec, tick=0.01, expiries=books))
                 self.assertEqual(fit.surface.quote_selection, "contract_default")
                 self.assertEqual(fit.diagnostics.quote_fit.n_evaluated_quotes, expected)
+                first = fit.surface.expiry(0)
+                self.assertEqual(first.quoted_strike_range, first_range)
+                self.assertEqual(first.distribution.quoted_mass, first_mass)
 
     def test_contract_spec_matrix(self):
         for style, underlying, settlement, premium in product(

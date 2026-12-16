@@ -60,6 +60,7 @@ enum Probability {
     Cdf(f64),
     ProbAbove(f64),
     ProbBetween(f64, f64),
+    QuotedMass,
     Quantile(f64),
 }
 
@@ -177,6 +178,7 @@ impl CachedSurface {
                         Probability::Cdf(x) => encode(d.cdf(x)),
                         Probability::ProbAbove(x) => encode(d.prob_above(x)),
                         Probability::ProbBetween(lo, hi) => encode(d.prob_between(lo, hi)),
+                        Probability::QuotedMass => encode(d.quoted_mass()),
                         Probability::Quantile(p) => encode(d.quantile(p)),
                     }
                 }
