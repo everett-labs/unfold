@@ -458,16 +458,27 @@ impl CarryCurve {
     /// deliveries, specify a name unless querying an unnamed expiry exactly.
     /// Pass `curve.maturities()[j]` directly for an exact listed-node match.
     pub fn interpolate_with(&self, maturity: f64, query: CarryQuery<'_>) -> Result<CarryPoint> {
-        let interval = match self.resolve_target(maturity, query.delivery)? {
-            CarryTarget::Exact(j) => return Ok(self.point_at(j)),
+        self.interpolate_in_group(maturity, query)
+            .map(|(point, _)| point)
+    }
+
+    pub(crate) fn interpolate_in_group(
+        &self,
+        maturity: f64,
+        query: CarryQuery<'_>,
+    ) -> Result<(CarryPoint, &DeliveryGroup)> {
+        let (target, group) = self.resolve_target(maturity, query.delivery)?;
+        let interval = match target {
+            CarryTarget::Exact(j) => return Ok((self.point_at(j), group)),
             CarryTarget::Between(interval) => interval,
         };
-        Ok(match CarryStrategy::from(self.spec) {
+        let point = match CarryStrategy::from(self.spec) {
             CarryStrategy::LinearSpot => self.linear_spot(&interval, query.dividends),
             CarryStrategy::InverseSpot => self.inverse_spot(&interval),
             CarryStrategy::UpfrontFutures => self.upfront_futures(&interval),
             CarryStrategy::FuturesMargin => self.futures_margin(&interval),
-        })
+        };
+        Ok((point, group))
     }
 
     fn point_at(&self, j: usize) -> CarryPoint {
@@ -543,7 +554,11 @@ impl CarryCurve {
         (self.s0 * log_a.exp(), -log_a / interval.maturity)
     }
 
-    fn resolve_target(&self, maturity: f64, delivery: Option<&str>) -> Result<CarryTarget> {
+    fn resolve_target(
+        &self,
+        maturity: f64,
+        delivery: Option<&str>,
+    ) -> Result<(CarryTarget, &DeliveryGroup)> {
         positive("maturity", maturity)?;
         let hi = self.times.partition_point(|&t| t < maturity);
         let &end = self
@@ -562,18 +577,19 @@ impl CarryCurve {
             )));
         }
         if let Some(j) = listed.filter(|&j| self.calendar.group_of(j).id() == group.id()) {
-            return Ok(CarryTarget::Exact(j));
+            return Ok((CarryTarget::Exact(j), group));
         }
 
         let start = hi.checked_sub(1).map_or(0.0, |j| self.times[j]);
-        Ok(CarryTarget::Between(CarryInterval {
+        let interval = CarryInterval {
             first,
             hi,
             listed_discount_and_rate: listed.map(|j| (self.d[j], self.r[j])),
             maturity,
             midpoint: 0.5 * (start + end),
             weight: (maturity - start) / (end - start),
-        }))
+        };
+        Ok((CarryTarget::Between(interval), group))
     }
 
     fn query_group(&self, delivery: Option<&str>, listed: Option<usize>) -> Result<&DeliveryGroup> {

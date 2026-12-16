@@ -277,6 +277,9 @@ fn anchored_prices_interpolate_between_expiries_and_clamp_outside() -> crate::Re
     let fitted = anchored_slice(&curved, 0.375)?;
     let price = normalized_call(&fitted, 0, x)?;
     let expected = left + weight * (right - left);
+    let view = curved.interpolate_expiry(0.375)?;
+    let direct = view.european_price(Call, x * view.forward())? / view.prepaid_forward().unwrap();
+    assert_abs_diff_eq!(direct, expected, epsilon = 1e-12);
     let linear = 0.5 * (left + right);
     assert!(expected.is_finite() && linear.is_finite());
     assert_abs_diff_eq!(price, expected, epsilon = ANCHOR_PRICE_TOL);

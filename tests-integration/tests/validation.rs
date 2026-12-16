@@ -2584,6 +2584,40 @@ fn interpolation_preserves_listed_carry_columns() -> Result<()> {
                 zero_rate: curve.zero_rates().map(|r| r[j]),
                 implied_yield: curve.implied_yields().map(|q| q[j]),
             };
+            let listed = fit.surface.expiry(j).unwrap();
+            let view = fit.surface.interpolate_expiry_with(
+                maturity,
+                CarryQuery {
+                    delivery: listed.delivery(),
+                    ..Default::default()
+                },
+            )?;
+            assert_eq!(view.carry(), expected);
+            let actual = view.distribution();
+            let reference = listed.distribution();
+            for k in [
+                0.,
+                0.7 * listed.forward(),
+                listed.forward(),
+                1.2 * listed.forward(),
+            ] {
+                for kind in [Call, Put] {
+                    assert_eq!(
+                        view.european_price(kind, k)?,
+                        listed.european_price(kind, k)?
+                    );
+                }
+                if k > 0. {
+                    assert_eq!(view.iv(k)?, listed.iv(k)?);
+                }
+                assert_eq!(actual.density(k), reference.density(k));
+                assert_eq!(actual.cdf(k), reference.cdf(k));
+            }
+            assert_eq!(actual.quantile(0.8), reference.quantile(0.8));
+            assert_eq!(actual.mean()?, reference.mean()?);
+            assert_eq!(actual.moments()?, reference.moments()?);
+            assert_eq!(actual.mode()?, reference.mode()?);
+            assert_eq!(actual.quoted_mass(), reference.quoted_mass());
             for dividends in [
                 DividendPolicy::Smooth,
                 DividendPolicy::DiscreteAtEstimatedTime,
@@ -2595,6 +2629,42 @@ fn interpolation_preserves_listed_carry_columns() -> Result<()> {
                 assert_eq!(curve.interpolate_with(maturity, query)?, expected);
             }
         }
+    }
+    Ok(())
+}
+
+#[test]
+fn single_expiry_has_no_interpolation_interval() -> Result<()> {
+    let mut chain = load_fixture("SYN_CRYPTO_INVERSE_PURE");
+    chain.expiries.truncate(1);
+    let surface = unfold(&chain)?.surface;
+    let t = surface.maturities()[0];
+    surface.interpolate_expiry(t)?;
+    for other in [t - 1e-13, t + 1e-13] {
+        assert_eq!(
+            surface.interpolate_expiry(other).unwrap_err().kind(),
+            ErrorKind::InvalidInput
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn inverse_blend_keeps_coin_premiums_at_fixed_moneyness() -> Result<()> {
+    let mut chain = load_fixture("SYN_CRYPTO_INVERSE_PURE");
+    chain.expiries.truncate(2);
+    let surface = unfold(&chain)?.surface;
+    let lo = surface.expiry(0).unwrap();
+    let hi = surface.expiry(1).unwrap();
+    let mid = surface.interpolate_expiry((lo.maturity() + hi.maturity()) / 2.)?;
+    for kind in [Call, Put] {
+        let a = lo.european_price(kind, 0.97 * lo.forward())?;
+        let b = hi.european_price(kind, 0.97 * hi.forward())?;
+        assert_abs_diff_eq!(
+            mid.european_price(kind, 0.97 * mid.forward())?,
+            (a + b) / 2.,
+            epsilon = 1e-12
+        );
     }
     Ok(())
 }
@@ -2641,6 +2711,10 @@ fn spot_interpolation_anchors_at_spot_and_steps_only_at_the_dividend_midpoint() 
         0.0,
         last + 0.01,
     ] {
+        assert_eq!(
+            fit.surface.interpolate_expiry(t).unwrap_err().kind(),
+            ErrorKind::InvalidInput
+        );
         assert_eq!(
             curve.interpolate(t).unwrap_err().kind(),
             ErrorKind::InvalidInput
@@ -2700,6 +2774,20 @@ fn spot_interpolation_anchors_at_spot_and_steps_only_at_the_dividend_midpoint() 
             .prepaid_forward
             .unwrap()
     };
+    let stepped = fit.surface.interpolate_expiry_with(mid, query)?;
+    assert_eq!(stepped.carry(), curve.interpolate_with(mid, query)?);
+    assert_eq!(stepped.european_price(Call, 0.)?, discrete(mid));
+    assert_ne!(
+        stepped.forward(),
+        fit.surface.interpolate_expiry(mid)?.forward()
+    );
+    assert_eq!(
+        fit.surface
+            .interpolate_expiry(curve.maturities()[0] / 2.)
+            .unwrap_err()
+            .kind(),
+        ErrorKind::InvalidInput
+    );
     let before = discrete(mid - 1e-12);
     let after = discrete(mid);
     assert!(after > 0.0);

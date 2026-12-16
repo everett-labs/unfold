@@ -20,6 +20,7 @@ use std::ops::Bound::Unbounded;
 
 use approx::assert_abs_diff_eq;
 use serde::Deserialize;
+use unfold_core::Distribution;
 use unfold_core::FitConfig;
 use unfold_core::OptionChain;
 use unfold_core::Result;
@@ -74,12 +75,17 @@ fn narrow_interval_and_remote_tail() -> Result<()> {
     let median = 3. + 2_f64.ln() / RATE;
     assert_abs_diff_eq!(tail.quantile(0.5).unwrap(), median, epsilon = 1e-12);
     assert_abs_diff_eq!(tail.prob_above(median), 0.5, epsilon = 1e-12);
-    let low = 3. + (d.prob_above(3.).ln() - 1e-307_f64.ln()) / RATE;
-    assert_abs_diff_eq!(
-        d.condition(low..)?.mean()?,
-        low + 1. / RATE,
-        epsilon = 1e-12
-    );
+    let blend = surface
+        .interpolate_expiry(0.04)?
+        .distribution()
+        .normalized();
+    for view in [d, blend] {
+        let low = 3. + (view.prob_above(3.).ln() - 1e-307_f64.ln()) / RATE;
+        let remote = view.condition(low..)?;
+        assert_abs_diff_eq!(remote.mean()?, low + 1. / RATE, epsilon = 1e-12);
+        // The displacement is smaller than one ULP at this lower bound.
+        assert_eq!(remote.quantile(1e-18), Some(low));
+    }
     let far = 3. + (d.prob_above(3.).ln() - 1e-310_f64.ln()) / RATE;
     assert!(d.prob_above(far).is_subnormal());
     assert!(d.condition(far..).is_err());
@@ -291,6 +297,34 @@ fn batch_queries_preserve_order_and_invalid_inputs() -> Result<()> {
 
 // Midpoint integration in log price gives independent coverage of both
 // wings without dropping the region close to zero on a uniform price grid.
+fn density_grid(
+    view: Distribution<'_>,
+    mean: f64,
+    scale: Option<f64>,
+    lo: f64,
+    hi: f64,
+) -> ([f64; 5], f64) {
+    let count = 400_000;
+    let step = (hi - lo) / f64::from(count);
+    let mut sums = [0.; 5];
+    let mut peak = 0_f64;
+    for i in 0..count {
+        let t = lo + (f64::from(i) + 0.5) * step;
+        let (x, jac) = scale.map_or((t, 1.), |s| {
+            let x = s * t.exp();
+            (x, x)
+        });
+        let density = view.density(x);
+        peak = peak.max(density);
+        let mut term = density * jac * step;
+        for sum in &mut sums {
+            *sum += term;
+            term *= x - mean;
+        }
+    }
+    (sums, peak)
+}
+
 #[test]
 fn moments_match_density_quadrature() -> Result<()> {
     let input =
@@ -311,23 +345,13 @@ fn moments_match_density_quadrature() -> Result<()> {
         (d.condition(0.12 * f..4. * f)?, 0.12f64.ln(), 4f64.ln()),
         (d.condition(5. * f..)?, 5f64.ln(), 4.),
     ] {
-        for (view, scale) in [(dist, f), (dist.normalized(), 1.), (dist.log_returns(), 0.)] {
+        for (view, scale) in [
+            (dist, Some(f)),
+            (dist.normalized(), Some(1.)),
+            (dist.log_returns(), None),
+        ] {
             let m = view.moments()?;
-            let mut sums = [0.; 5];
-            let count = 200_000;
-            for i in 0..count {
-                let t = lo + (hi - lo) * (f64::from(i) + 0.5) / f64::from(count);
-                let (x, jac) = if scale == 0. {
-                    (t, 1.)
-                } else {
-                    (scale * t.exp(), scale * t.exp())
-                };
-                let mut term = view.density(x) * jac;
-                for s in &mut sums {
-                    *s += term;
-                    term *= x - m.mean;
-                }
-            }
+            let (sums, _) = density_grid(view, m.mean, scale, lo, hi);
             let v = sums[2] / sums[0];
             assert_abs_diff_eq!(view.mean()?, m.mean, epsilon = 1e-12);
             assert!((sums[1] / sums[0]).abs() < 1e-6 * v.sqrt());
@@ -362,5 +386,101 @@ fn log_density_can_peak_inside_the_exponential_wing() -> Result<()> {
         10f64.ln(),
         epsilon = 1e-12
     );
+    let blend = surface
+        .interpolate_expiry(0.04)?
+        .distribution()
+        .normalized();
+    assert_eq!(blend.condition((Excluded(3.), Unbounded))?.mode()?, None);
+    assert_abs_diff_eq!(
+        blend.condition(3.0..)?.log_returns().mode()?.unwrap(),
+        10f64.ln(),
+        epsilon = 1e-12
+    );
+    Ok(())
+}
+
+#[test]
+fn interpolated_smile_and_distribution_share_the_same_blend() -> Result<()> {
+    use unfold_core::OptionKind::Call;
+    let surface = event()?;
+    let lo = surface.expiry(0).unwrap();
+    let hi = surface.expiry(1).unwrap();
+    let mid = surface.interpolate_expiry((lo.maturity() + hi.maturity()) / 2.)?;
+    let f = mid.forward();
+    let d = mid.distribution();
+    let n = d.normalized();
+    assert_eq!(d.quoted_mass(), None);
+    assert_abs_diff_eq!(d.mean()? / f, 1., epsilon = 1e-6);
+    let mut calls = Vec::new();
+    for i in 70..=130 {
+        let x = f64::from(i) / 100.;
+        let a = lo.pricer().normalized().european_price(Call, x)?;
+        let b = hi.pricer().normalized().european_price(Call, x)?;
+        let c = mid.european_price(Call, x * f)? / mid.prepaid_forward().unwrap();
+        assert!(a <= c + 1e-8 && c <= b + 1e-8);
+        assert_abs_diff_eq!(c, (a + b) / 2., epsilon = 1e-12);
+        calls.push(c);
+    }
+    assert!(calls.windows(3).all(|p| p[0] + p[2] >= 2. * p[1] - 1e-10));
+    let a = lo.distribution().normalized();
+    let b = hi.distribution().normalized();
+    let xs = [1.04, 0.97, 1.];
+    let densities = n.densities(&xs);
+    let probs = n.cdfs(&xs);
+    let above = n.probs_above(&xs);
+    let quantiles = n.quantiles(&probs);
+    for (i, x) in xs.into_iter().enumerate() {
+        assert_abs_diff_eq!(
+            densities[i],
+            (a.density(x) + b.density(x)) / 2.,
+            epsilon = 1e-13
+        );
+        assert_abs_diff_eq!(probs[i], (a.cdf(x) + b.cdf(x)) / 2., epsilon = 1e-14);
+        assert_abs_diff_eq!(above[i], 1. - probs[i], epsilon = 1e-14);
+        assert_abs_diff_eq!(quantiles[i].unwrap(), x, epsilon = 1e-10);
+    }
+    let iv = mid.iv(f)?.unwrap();
+    assert_abs_diff_eq!(
+        tests_integration::reference_call(1., iv * iv * mid.maturity()),
+        mid.european_price(Call, f)? / mid.prepaid_forward().unwrap(),
+        epsilon = 1e-10
+    );
+    let restricted = d
+        .condition(0.8 * f..)?
+        .log_returns()
+        .condition(..=1.1f64.ln())?;
+    let mass = (a.prob_between(0.8, 1.1) + b.prob_between(0.8, 1.1)) / 2.;
+    assert_abs_diff_eq!(
+        restricted.normalized().cdf(1.),
+        n.prob_between(0.8, 1.) / mass,
+        epsilon = 1e-9
+    );
+    for (view, scale) in [
+        (n, Some(1.)),
+        (restricted.normalized(), Some(1.)),
+        (restricted, None),
+    ] {
+        let m = view.moments()?;
+        let (sums, peak) = density_grid(view, m.mean, scale, -2., 2.);
+        assert!(peak <= view.density(view.mode()?.unwrap()) + 1e-8);
+        assert_abs_diff_eq!(sums[0], 1., epsilon = 1e-4);
+        assert_abs_diff_eq!(sums[1], 0., epsilon = 1e-5);
+        assert_abs_diff_eq!(sums[2] / m.variance, 1., epsilon = 1e-4);
+        assert_abs_diff_eq!(
+            sums[3] / m.variance.powf(1.5),
+            m.skewness.unwrap(),
+            epsilon = 1e-4
+        );
+        assert_abs_diff_eq!(
+            sums[4] / m.variance.powi(2) - 3.,
+            m.excess_kurtosis.unwrap(),
+            epsilon = 1e-3
+        );
+        assert_abs_diff_eq!(
+            view.cdf(view.quantile(0.75).unwrap()),
+            0.75,
+            epsilon = 1e-12
+        );
+    }
     Ok(())
 }

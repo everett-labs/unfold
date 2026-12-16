@@ -25,6 +25,7 @@ use super::Distribution;
 use super::Piece;
 use super::Ratio;
 use super::Shape;
+use super::Source;
 use crate::Result;
 use crate::UnfoldError;
 
@@ -50,7 +51,7 @@ impl Distribution<'_> {
 
     fn scale(&self) -> f64 {
         if self.coordinate == Coordinate::Price {
-            self.expiry.forward()
+            self.source.forward()
         } else {
             1.
         }
@@ -80,8 +81,8 @@ impl Distribution<'_> {
         let normalizer = self.condition.map_or(1., |c| c.mass);
         let mut mass = 0.;
         let mut sum = 0.;
-        for p in self.pieces(low, high) {
-            let weight = p.checked_mass()?;
+        for (w, p) in self.weighted_pieces(low, high) {
+            let weight = w * p.checked_mass()?;
             if weight == 0. {
                 continue;
             }
@@ -112,8 +113,8 @@ impl Distribution<'_> {
         let (low, high) = self.bounds();
         let expectation = |center, f: fn(f64) -> f64| -> Result<f64> {
             let mut sum = 0.;
-            for p in self.pieces(low, high) {
-                let weight = p.mass() / total;
+            for (w, p) in self.weighted_pieces(low, high) {
+                let weight = w * p.mass() / total;
                 if weight > 0. {
                     sum += weight * p.centered(center, f)?;
                 }
@@ -157,6 +158,31 @@ impl Distribution<'_> {
         })
     }
 
+    // The delivery grid fixes both wing joins and exponents. Between
+    // joins the sum is linear on each intersection of the two grids.
+    fn mode_pieces(&self, low: Ratio, high: Ratio) -> impl Iterator<Item = Result<Piece>> + '_ {
+        let (lo, other) = match self.source {
+            Source::Fitted(e) => (e, None),
+            Source::Blended { lo, hi, weight, .. } => (lo, Some((hi, weight))),
+        };
+        let mut left = lo.pieces(low, high).peekable();
+        let mut right = other.map(|(hi, w)| (hi.pieces(low, high).peekable(), w));
+        std::iter::from_fn(move || {
+            let Some((right, w)) = &mut right else {
+                return left.next().map(Ok);
+            };
+            let l = *left.peek()?;
+            let r = *right.peek()?;
+            if l.b <= r.b {
+                left.next();
+            }
+            if r.b <= l.b {
+                right.next();
+            }
+            Some(l.merge(r, *w))
+        })
+    }
+
     /// Leftmost density maximum, or None if no leftmost maximizer exists.
     pub fn mode(&self) -> Result<Option<f64>> {
         enum Peak {
@@ -169,7 +195,8 @@ impl Distribution<'_> {
         let axis = self.axis();
         let mut best = 0.;
         let mut peak = Peak::Unattained;
-        for p in self.pieces(low, high) {
+        for p in self.mode_pieces(low, high) {
+            let p = p?;
             if p.checked_mass()? == 0. {
                 continue;
             }
@@ -259,6 +286,30 @@ impl Center {
 }
 
 impl Piece {
+    fn merge(self, other: Self, weight: f64) -> Result<Self> {
+        self.checked_mass()?;
+        other.checked_mass()?;
+        let a = if self.a > other.a { self.a } else { other.a };
+        let b = if self.b < other.b { self.b } else { other.b };
+        let blend = |l: f64, r: f64| (1. - weight) * l + weight * r;
+        let shape = match (self.shape, other.shape) {
+            (Shape::Power(k, l), Shape::Power(_, r)) => Shape::Power(k, blend(l, r)),
+            (Shape::Exponential(k, l), Shape::Exponential(_, r)) => {
+                Shape::Exponential(k, blend(l, r))
+            }
+            (Shape::Line(l0, l1), Shape::Line(r0, r1)) => {
+                let at = |x: Ratio| {
+                    let line =
+                        |p: Piece, l: f64, r: f64| l + (r - l) * ((x.0 - p.a.0) / (p.b.0 - p.a.0));
+                    blend(line(self, l0, l1), line(other, r0, r1))
+                };
+                Shape::Line(at(a), at(b))
+            }
+            _ => unreachable!("delivery curves share wing boundaries"),
+        };
+        Ok(Self { a, b, shape })
+    }
+
     // Integrate local distances so even a one-ULP interval has interior points.
     fn centered(self, center: Center, f: impl Fn(f64) -> f64) -> Result<f64> {
         let (a, b) = (self.a.0, self.b.0);
