@@ -21,6 +21,7 @@ use exn::bail;
 
 use super::Coordinate;
 use super::Expiry;
+use super::Ratio;
 use crate::american::ExerciseTree;
 use crate::american::TerminalPrices;
 use crate::american::TerminalTree;
@@ -72,6 +73,22 @@ pub struct Pricer<'a> {
     coordinate: Coordinate,
     min_tree_steps: usize,
     tree: OnceLock<ExerciseTree>,
+}
+
+impl Expiry<'_> {
+    pub(super) fn normalized_price(self, kind: OptionKind, Ratio(x): Ratio) -> f64 {
+        let surface = self.surface;
+        let curve = surface.curve(self.index);
+        let left = curve.breaks()[0];
+        let normalized = match kind {
+            OptionKind::Call => curve.call(x),
+            // Avoid losing a tiny put by subtracting intrinsic from a full call.
+            OptionKind::Put if x <= left => curve.put * (x / left).powf(curve.tails().0),
+            OptionKind::Put => curve.call(x) - (1.0 - x),
+        };
+        // Resolve the zero boundary in solver units, before premium scaling.
+        surface.resolve_zero(normalized)
+    }
 }
 
 impl<'a> Pricer<'a> {
@@ -206,21 +223,19 @@ impl<'a> Pricer<'a> {
             .collect()
     }
 
-    // Only an explicit zero strike may map to zero. Distribution thresholds
-    // use the same coordinate transform but allow values outside the support.
-    fn strike_ratio(&self, strike: f64, coordinate: Coordinate) -> Result<f64> {
-        let x = coordinate.ratio(strike, self.expiry.forward());
+    fn strike_ratio(&self, strike: f64, coordinate: Coordinate) -> Result<Ratio> {
         match coordinate {
-            Coordinate::Price => {
-                non_negative("strike", strike)?;
-                if strike > 0.0 {
-                    positive("K / F", x)?;
-                }
+            Coordinate::Price => Ratio::from_strike(strike, self.expiry.forward()),
+            Coordinate::Normalized => {
+                non_negative("K / F", strike)?;
+                Ok(Ratio(strike))
             }
-            Coordinate::Normalized => non_negative("K / F", x)?,
-            Coordinate::LogMoneyness => positive("exp(log_moneyness)", x)?,
+            Coordinate::LogMoneyness => {
+                let x = strike.exp();
+                positive("exp(log_moneyness)", x)?;
+                Ok(Ratio(x))
+            }
         }
-        Ok(x)
     }
 
     fn premium_scale(&self) -> f64 {
@@ -234,18 +249,8 @@ impl<'a> Pricer<'a> {
         self.european_at_ratio(kind, x, self.coordinate)
     }
 
-    fn european_at_ratio(&self, kind: OptionKind, x: f64, coordinate: Coordinate) -> Result<f64> {
-        let surface = self.expiry.surface;
-        let curve = surface.curve(self.expiry.index);
-        let left = curve.breaks()[0];
-        let normalized = match kind {
-            OptionKind::Call => curve.call(x),
-            // Avoid losing a tiny put by subtracting intrinsic from a full call.
-            OptionKind::Put if x <= left => curve.put * (x / left).powf(curve.tails().0),
-            OptionKind::Put => curve.call(x) - (1.0 - x),
-        };
-        // Resolve the zero boundary in solver units, before premium scaling.
-        let normalized = surface.resolve_zero(normalized);
+    fn european_at_ratio(&self, kind: OptionKind, x: Ratio, coordinate: Coordinate) -> Result<f64> {
+        let normalized = self.expiry.normalized_price(kind, x);
         let price = match coordinate {
             Coordinate::Price => self.premium_scale() * normalized,
             _ => normalized,
@@ -284,8 +289,8 @@ impl<'a> Pricer<'a> {
         let (strike, scale) = match coordinate {
             Coordinate::Price => (strike, 1.0),
             _ => {
-                let k = x * forward;
-                if x > 0.0 {
+                let k = x.0 * forward;
+                if x.0 > 0.0 {
                     positive("American tree strike", k)?;
                 }
                 (k, self.premium_scale())
