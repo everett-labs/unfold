@@ -93,20 +93,26 @@ export function put(strike: number, bid: number | null = null, ask: number | nul
   return quote("put", strike, bid, ask, options);
 }
 
-function checkOptionalString(value: unknown, path: string) {
+/** @internal */
+export function checkOptionalString(value: unknown, path: string) {
   if (value != null && typeof value !== "string") invalid(`${path} must be a string`);
+}
+
+/** @internal */
+export function checkSpec(spec: ContractSpec) {
+  record(spec, "spec");
+  // Serde can also read enum variants from maps or encoded bytes.
+  for (const key of ["exercise", "underlying", "settlement", "premium_style"] as const) {
+    if (key === "premium_style" && spec[key] === undefined) continue;
+    if (typeof spec[key] !== "string") invalid(`spec.${key} must be a string`);
+  }
 }
 
 /** @internal */
 export function checkShape(chain: OptionChain) {
   record(chain, "chain");
   checkOptionalString(chain.label, "label");
-  record(chain.spec, "spec");
-  // Serde can also read enum variants from maps or encoded bytes.
-  for (const key of ["exercise", "underlying", "settlement", "premium_style"] as const) {
-    if (key === "premium_style" && chain.spec[key] === undefined) continue;
-    if (typeof chain.spec[key] !== "string") invalid(`spec.${key} must be a string`);
-  }
+  checkSpec(chain.spec);
   if (!Array.isArray(chain.expiries)) invalid("expiries must be an array");
   for (const [i, expiry] of chain.expiries.entries()) {
     const path = `expiries[${i}]`;

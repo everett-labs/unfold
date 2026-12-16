@@ -1,5 +1,5 @@
 import { type CarryCurve, type CarryPoint, type CarrySource, type InterpolationOptions, snapshot } from "./carry.js";
-import { type ContractSpec, type OptionChain, type OptionKind, checkShape } from "./chain.js";
+import { type ContractSpec, type OptionChain, type OptionKind, checkOptionalString, checkShape, checkSpec } from "./chain.js";
 import { type Evaluation, type EvaluationField, type StrikeGrid, evaluateGrid } from "./evaluate.js";
 import { type Pricer, type PricerOptions, type Pricing, pricer } from "./pricer.js";
 import type { AuditReport, Diagnostics } from "./reports.js";
@@ -28,8 +28,46 @@ export interface Fit {
   free(): void;
 }
 
+/** A restored surface owns its Wasm allocation. */
+export interface OwnedSurface extends Surface {
+  /** Release once or repeatedly. Borrowed views then throw ReferenceError.
+   * Copied carry data and snapshots survive, but carry interpolation needs a live surface. */
+  free(): void;
+}
+
+/** Schema v1. Breakpoints use K / F and controls are normalized call prices. */
+export type SurfaceSnapshot = {
+  version: 1;
+  spec: Required<ContractSpec>;
+  spot: number | null;
+  default_min_tree_steps: number;
+  solver_tol: number;
+  expiries: {
+    maturity: number;
+    label: string | null;
+    delivery: string | null;
+    quote_selection: "all" | "otm_only";
+    forward: number;
+    prepaid_forward: number | null;
+    discount_factor: number | null;
+    dividend_pv_step: number | null;
+    carry_source:
+      | { kind: "joint_fit"; parity_pairs: number; public_forward_weight: number | null }
+      | { kind: Exclude<CarrySource["kind"], "joint_fit"> };
+    width: number;
+    quoted_strike_range: [number, number] | null;
+    breakpoints: number[];
+    left_tail_alpha: number;
+    right_tail_lambda: number;
+    left_tail_put: number;
+    controls: number[];
+  }[];
+};
+
 /** A borrowed view of all fitted expiries, ordered by increasing maturity. */
 export interface Surface {
+  /** Copy the fitted surface into a JSON-compatible value independent of Wasm. */
+  toSnapshot(): SurfaceSnapshot;
   /** Copy the resolved contract conventions, including `premium_style`. */
   spec(): Required<ContractSpec>;
   /** The fitting and scoring rule. `contract_default` means deliveries use different rules. */
@@ -156,12 +194,10 @@ interface ExpiryInfo {
   atm_total_variance: number | null;
 }
 
-interface Summary {
+interface SurfaceSummary {
   id: number;
   spec: Required<ContractSpec>;
   quote_selection: "all" | "otm_only" | "contract_default";
-  diagnostics: Diagnostics;
-  audit: AuditReport | null;
   carry: Omit<CarryCurve, "interpolate">;
   expiries: ExpiryInfo[];
 }
@@ -348,13 +384,66 @@ export function unfold(chain: OptionChain, options: { config?: FitConfig; anchor
     }
   }
   const anchorId = anchor === undefined ? 0 : surfaceId(anchor);
-  const { id, diagnostics, audit, expiries, spec, quote_selection, carry } = invoke<Summary>({ fit: { chain, config } }, anchorId);
+  const { surface, diagnostics, audit } = invoke<{
+    surface: SurfaceSummary; diagnostics: Diagnostics; audit: AuditReport | null;
+  }>({ fit: { chain, config } }, anchorId);
+  return { diagnostics, audit, ...createSurface(surface) };
+}
 
-  // The token is held by all borrowed views, including standalone pricers and distributions.
+// Copy each named record once so accessors cannot swap in positional arrays after validation.
+function snapshotRecord<T extends object>(value: T, path: string): T {
+  record(value, path);
+  const proto = Object.getPrototypeOf(value);
+  if (Array.isArray(value) || (proto !== null && Object.getPrototypeOf(proto) !== null)) {
+    invalid(`${path} must be a plain object`);
+  }
+  return Object.assign(Object.create(null), value);
+}
+
+function denseArray<T extends unknown[]>(value: T, path: string): T;
+function denseArray(value: unknown, path: string): unknown[] {
+  if (!Array.isArray(value)) invalid(`${path} must be an array`);
+  const copy = new Array<unknown>(value.length);
+  for (let i = 0; i < copy.length; i++) {
+    if (!Object.hasOwn(value, i)) invalid(`${path}[${i}] is missing`);
+    copy[i] = value[i];
+  }
+  return copy;
+}
+
+/** Validate and restore an independent surface without fitting or producing reports. */
+export function surfaceFromSnapshot(snapshot: SurfaceSnapshot): OwnedSurface {
+  const data = snapshotRecord(snapshot, "snapshot");
+  data.spec = snapshotRecord(data.spec, "snapshot.spec");
+  checkSpec(data.spec);
+  // Only input chains may default to upfront premiums.
+  if (typeof data.spec.premium_style !== "string") invalid("snapshot.spec.premium_style is required");
+  data.expiries = denseArray(data.expiries, "snapshot.expiries").map((row, i) => {
+    const path = `snapshot.expiries[${i}]`;
+    const expiry = snapshotRecord(row, path);
+    checkOptionalString(expiry.label, `${path}.label`);
+    checkOptionalString(expiry.delivery, `${path}.delivery`);
+    if (typeof expiry.quote_selection !== "string") invalid(`${path}.quote_selection must be a string`);
+    expiry.breakpoints = denseArray(expiry.breakpoints, `${path}.breakpoints`);
+    expiry.controls = denseArray(expiry.controls, `${path}.controls`);
+    if (expiry.quoted_strike_range != null) {
+      expiry.quoted_strike_range = denseArray(expiry.quoted_strike_range, `${path}.quoted_strike_range`);
+    }
+    expiry.carry_source = snapshotRecord(expiry.carry_source, `${path}.carry_source`);
+    if (typeof expiry.carry_source.kind !== "string") invalid(`${path}.carry_source.kind must be a string`);
+    return expiry;
+  });
+  const summary = invoke<SurfaceSummary>({ fromSnapshot: { snapshot: data } });
+  const { surface, free } = createSurface(summary);
+  return Object.assign(surface, { free });
+}
+
+function createSurface({ id, expiries, spec, quote_selection, carry }: SurfaceSummary) {
+  // All borrowed views, including standalone pricers and distributions, retain this token.
   const token = { freed: false };
   cleanup.register(token, id, token);
   const check = () => {
-    if (token.freed) throw new ReferenceError("Fit has been freed");
+    if (token.freed) throw new ReferenceError("Surface has been freed");
   };
   const curve = snapshot(carry, (maturity, options) => {
     check();
@@ -405,6 +494,7 @@ export function unfold(chain: OptionChain, options: { config?: FitConfig; anchor
     };
   }));
   const surface: Surface = {
+    toSnapshot() { check(); return invoke<SurfaceSnapshot>("toSnapshot", id); },
     spec() { check(); return { ...spec }; },
     quoteSelection() { check(); return quote_selection; },
     carry() { check(); return curve; },
@@ -427,8 +517,6 @@ export function unfold(chain: OptionChain, options: { config?: FitConfig; anchor
   };
   handles.set(surface, () => { check(); return id; });
   return {
-    diagnostics,
-    audit,
     surface,
     free() {
       if (token.freed) return;

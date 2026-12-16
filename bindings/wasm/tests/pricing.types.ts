@@ -1,6 +1,7 @@
+import { surfaceFromSnapshot } from "@everett-labs/unfold-js";
 import type {
   CalendarAudit, CarryCurve, CarryPoint, CarrySource, DividendPolicy, ImpliedDividend,
-  InterpolatedExpiry, InterpolationOptions, Pricer, PricerOptions, Surface,
+  InterpolatedExpiry, InterpolationOptions, OwnedSurface, Pricer, PricerOptions, Surface, SurfaceSnapshot,
 } from "@everett-labs/unfold-js";
 
 declare const surface: Surface;
@@ -62,3 +63,18 @@ view.pricer();
 view.earlyExercisePremium("put", 100);
 // @ts-expect-error Interpolation has no quoted strikes.
 view.quotedStrikeRange();
+
+const snapshot: SurfaceSnapshot = surface.toSnapshot();
+const restored: OwnedSurface = surfaceFromSnapshot(snapshot);
+const borrowed: Surface = restored;
+const version: 1 = borrowed.toSnapshot().version;
+const carrySource = snapshot.expiries[0].carry_source;
+if (carrySource.kind === "joint_fit") {
+  const pairs: number = carrySource.parity_pairs;
+} else {
+  // @ts-expect-error Fieldless snapshot variants omit pair counts.
+  carrySource.parity_pairs;
+}
+restored.free();
+// @ts-expect-error Only the owner can release a surface.
+borrowed.free();
