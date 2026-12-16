@@ -46,6 +46,7 @@ comparePricing(py, native, { python: true });
 
 const wasm = await collect(native);
 compare(wasm, native);
+checkNative(py.statistics, native.checks.edges.statistics, "conditional statistics");
 for (const [name, err] of Object.entries(py.boundary)) {
   assert.deepEqual(err, wasm.checks.boundary[name], name);
 }

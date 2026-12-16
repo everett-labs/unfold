@@ -93,8 +93,25 @@ export interface Expiry extends Pricing {
   evaluate<const F extends readonly EvaluationField[]>(strikes: StrikeGrid, options: { fields: F }): Evaluation<F>;
 }
 
+export interface Moments {
+  mean: number;
+  variance: number;
+  skewness: number | null;
+  excess_kurtosis: number | null;
+}
+
 /** A borrowed risk-neutral distribution derived from the European-equivalent curve. */
 export interface Distribution {
+  /** Intersect the current support with bounds in this view's units. */
+  condition(bounds?: { low?: number; high?: number }): Distribution;
+  mean(): number;
+  moments(): Moments;
+  /** Leftmost density maximum, or null for an unattained supremum. */
+  mode(): number | null;
+  densities(values: StrikeGrid): Float64Array;
+  cdfs(values: StrikeGrid): Float64Array;
+  probsAbove(values: StrikeGrid): Float64Array;
+  quantiles(probs: StrikeGrid): (number | null)[];
   /** Return the probability density per unit of the current coordinate. */
   density(value: number): number;
   /** Return the probability of finishing at or below `value`. */
@@ -132,18 +149,45 @@ interface Summary {
   expiries: ExpiryInfo[];
 }
 
-function distribution(query: Query, coordinate = "price"): Distribution {
+function points(values: StrikeGrid): number[] {
+  if (!Array.isArray(values) && !(values instanceof Float64Array)) invalid("expected an array or Float64Array");
+  const rows = Array.from(values);
+  if (rows.some(x => typeof x !== "number")) invalid("expected numbers");
+  return rows;
+}
+
+function distribution(query: Query, coordinate = "price", bounds: unknown = null): Distribution {
   query.check();
-  const ask = <T>(op: object | "quotedMass"): T => query.ask({ distribution: [coordinate, op] });
+  const ask = <T>(op: object | string): T => query.ask({ distribution: [coordinate, bounds, op] });
   return {
+    condition: (range = {}) => {
+      query.check();
+      record(range, "bounds");
+      const endpoints: (number | undefined)[] = [undefined, undefined];
+      for (const key of Reflect.ownKeys(range)) {
+        if (key !== "low" && key !== "high") invalid("bounds only accept low and high");
+        const value = range[key];
+        if (value !== undefined && !Number.isFinite(value)) invalid("bounds must be finite numbers");
+        endpoints[key === "low" ? 0 : 1] = value;
+      }
+      const next = query.ask({ condition: [coordinate, bounds, ...endpoints] });
+      return distribution(query, coordinate, next);
+    },
+    mean: () => ask("mean"),
+    moments: () => ask("moments"),
+    mode: () => ask("mode"),
+    densities: values => Float64Array.from(ask<number[]>({ densities: points(values) })),
+    cdfs: values => Float64Array.from(ask<number[]>({ cdfs: points(values) })),
+    probsAbove: values => Float64Array.from(ask<number[]>({ probsAbove: points(values) })),
+    quantiles: probs => ask({ quantiles: points(probs) }),
     density: x => ask({ density: x }),
     cdf: x => ask({ cdf: x }),
     probAbove: x => ask({ probAbove: x }),
     probBetween: (lo, hi) => ask({ probBetween: [lo, hi] }),
     quotedMass: () => ask("quotedMass"),
     quantile: p => ask({ quantile: p }),
-    normalized: () => distribution(query, "normalized"),
-    logReturns: () => distribution(query, "logReturns"),
+    normalized: () => distribution(query, "normalized", bounds),
+    logReturns: () => distribution(query, "logReturns", bounds),
   };
 }
 

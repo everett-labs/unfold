@@ -17,7 +17,9 @@
 
 use self_cell::self_cell;
 use serde::Deserialize;
+use unfold_bindings::Coordinate;
 use unfold_bindings::Failure;
+use unfold_bindings::Restriction;
 use unfold_bindings::evaluate;
 use unfold_core::Expiry;
 use unfold_core::OptionKind;
@@ -38,7 +40,8 @@ enum Operation {
     Iv(f64),
     IvSmoothed(f64),
     TotalVariance(f64),
-    Distribution(Coordinate, Probability),
+    Distribution(Coordinate, Option<Restriction>, Probability),
+    Condition(Coordinate, Option<Restriction>, Option<f64>, Option<f64>),
     Evaluate {
         strikes: Vec<f64>,
         fields: Vec<String>,
@@ -47,15 +50,14 @@ enum Operation {
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
-enum Coordinate {
-    Price,
-    Normalized,
-    LogReturns,
-}
-
-#[derive(Deserialize)]
-#[serde(rename_all = "camelCase")]
 enum Probability {
+    Mean,
+    Moments,
+    Mode,
+    Densities(Vec<f64>),
+    Cdfs(Vec<f64>),
+    ProbsAbove(Vec<f64>),
+    Quantiles(Vec<f64>),
     Density(f64),
     Cdf(f64),
     ProbAbove(f64),
@@ -166,14 +168,19 @@ impl CachedSurface {
                 Operation::IvSmoothed(k) => encode(e.iv_smoothed(k)?),
                 Operation::TotalVariance(k) => encode(e.total_variance(k)?),
                 Operation::Evaluate { strikes, fields } => encode(evaluate(e, &strikes, &fields)?),
-                Operation::Distribution(coordinate, op) => {
-                    let d = e.distribution();
-                    let d = match coordinate {
-                        Coordinate::Price => d,
-                        Coordinate::Normalized => d.normalized(),
-                        Coordinate::LogReturns => d.log_returns(),
-                    };
+                Operation::Condition(coordinate, bounds, low, high) => {
+                    encode(coordinate.condition(e, bounds, low, high)?)
+                }
+                Operation::Distribution(coordinate, bounds, op) => {
+                    let d = coordinate.distribution(e, bounds)?;
                     match op {
+                        Probability::Mean => encode(d.mean()?),
+                        Probability::Moments => encode(d.moments()?),
+                        Probability::Mode => encode(d.mode()?),
+                        Probability::Densities(v) => encode(d.densities(&v)),
+                        Probability::Cdfs(v) => encode(d.cdfs(&v)),
+                        Probability::ProbsAbove(v) => encode(d.probs_above(&v)),
+                        Probability::Quantiles(v) => encode(d.quantiles(&v)),
                         Probability::Density(x) => encode(d.density(x)),
                         Probability::Cdf(x) => encode(d.cdf(x)),
                         Probability::ProbAbove(x) => encode(d.prob_above(x)),

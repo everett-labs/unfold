@@ -287,3 +287,43 @@ test("tree validation happens at construction and never truncates or changes a l
     f.free();
   }
 });
+
+test("conditional views validate bounds and preserve typed grid order", async () => {
+  await init();
+  const fit = unfold(input);
+  try {
+    const d = fit.surface.expiry(0).distribution().normalized();
+    for (const bounds of [null, [], { lo: 1 }, { low: null }, { low: true }, { low: "1" },
+                          { typo: undefined }, { low: 1, high: 0.9 }]) {
+      assert.throws(() => d.condition(bounds), invalidInput);
+    }
+    for (const value of [NaN, Infinity, -Infinity]) {
+      assert.throws(() => d.condition({ low: value }), invalidInput);
+      assert.throws(() => d.condition({ high: value }), invalidInput);
+    }
+    for (const low of [-1, 0, undefined]) {
+      assert.equal(d.condition({ low, high: undefined }).cdf(1), d.condition().cdf(1));
+    }
+    const expiry = fit.surface.expiry(0);
+    const price = expiry.distribution().condition({ low: 0.9 * expiry.forward() });
+    const view = price.logReturns().condition({ low: Math.log(0.8), high: 0 });
+    const expected = d.probBetween(0.9, 0.95) / d.probBetween(0.9, 1);
+    close(view.normalized().cdf(0.95), expected, "intersected bounds", 1e-12);
+    assert.throws(() => view.condition({ low: 0 }), invalidInput);
+    assert.ok(view.mean() < 0);
+    assert.equal(view.normalized().cdf(1), 1);
+    const values = Float64Array.of(0.75, -0.05, NaN, -1, 0.75);
+    for (const [batch, scalar] of [[view.densities, view.density], [view.cdfs, view.cdf],
+                                    [view.probsAbove, view.probAbove]]) {
+      assert.deepEqual(batch(values), values.map(scalar));
+      assert.throws(() => batch([false]), invalidInput);
+    }
+    for (const batch of [view.densities, view.cdfs, view.probsAbove, view.quantiles]) {
+      assert.equal(batch([]).length, 0);
+      assert.throws(() => batch(0.5), invalidInput);
+    }
+    assert.deepEqual(view.quantiles([...values]), Array.from(values, view.quantile));
+  } finally {
+    fit.free();
+  }
+});

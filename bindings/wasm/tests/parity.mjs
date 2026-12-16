@@ -154,7 +154,12 @@ export async function collect({ input, strike, fixtures, rejected, sparse, prici
   };
   if (fit.surface.expiryByLabel(null) !== null) throw Error("Null label matched an unlabelled expiry");
   if (e.evaluate([]).iv.length !== 0) throw Error("Empty evaluation must have empty columns");
+  const view = d.normalized().condition({ low: 0.9, high: 1.1 }).logReturns();
+  const m = view.moments();
+  const grid = [0.05, -0.03, 0.05];
   const edges = {
+    statistics: [view.mean(), view.mode(), m.mean, m.variance, m.skewness, m.excess_kurtosis,
+      ...view.densities(grid), ...view.cdfs(grid), ...view.probsAbove(grid), ...view.quantiles(grid)],
     smoothedWing: e.ivSmoothed(1),
     ratioZeroPrices: normalized.prices([["call", 0], ["put", 0]]),
     logAtForward: log.price("put", 0),
