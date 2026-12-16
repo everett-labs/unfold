@@ -13,6 +13,7 @@ from unfold_py import (
     CarrySource,
     ImpliedDividend,
     InvalidInputError,
+    Surface,
     audit_surface,
     score_quotes,
     unfold,
@@ -364,3 +365,221 @@ class InterpolationTests(unittest.TestCase):
             view.iv(False)
         with self.assertRaises(InvalidInputError):
             view.iv(-1)
+
+
+def expiry_queries(expiry):
+    strike = expiry.forward * 1.05
+    dist = expiry.distribution
+    moments = dist.moments()
+    return (
+        expiry.price("put", strike),
+        expiry.european_price("put", strike),
+        expiry.early_exercise_premium("put", strike),
+        expiry.pricer(min_tree_steps=300).price("put", strike),
+        expiry.iv(strike),
+        expiry.iv_smoothed(strike),
+        dist.density(strike),
+        dist.cdf(strike),
+        dist.quantile(0.75),
+        dist.condition(high=expiry.forward).mean(),
+        dist.mean(),
+        moments.mean,
+        moments.variance,
+        moments.skewness,
+        moments.excess_kurtosis,
+        dist.mode(),
+    )
+
+
+class SnapshotTests(unittest.TestCase):
+    def test_round_trip(self):
+        for name in (
+            "syn_dirty_parity_and_poison",
+            "syn_american_discrete_div",
+            "ext_limit_up_fut",
+            "syn_futures_style_margin",
+            "syn_crypto_inverse_pure",
+        ):
+            with self.subTest(fixture=name):
+                chain = read(f"{name}.json")["input"]
+                original = unfold(chain).surface
+                snapshot = original.to_snapshot()
+                perturbed = deepcopy(chain)
+                quotes = perturbed["expiries"][0]["quotes"]
+                next(q for q in quotes if is_two_sided(q))["ask"] += chain["tick"]
+                config = {"spline": {"anchor_weight": 1}}
+                anchored = unfold(perturbed, config=config, anchor=original).surface.to_snapshot()
+                unanchored = unfold(perturbed, config=config).surface.to_snapshot()
+                self.assertNotEqual(anchored, unanchored)
+                for data in (snapshot, json.loads(json.dumps(snapshot, allow_nan=False))):
+                    restored = Surface.from_snapshot(data)
+                    self.assertEqual(restored.to_snapshot(), snapshot)
+                    self.assertEqual(restored.spec, original.spec)
+                    self.assertEqual(restored.quote_selection, original.quote_selection)
+                    self.assertEqual(restored.carry, original.carry)
+                    self.assertEqual(
+                        [expiry_queries(e) for e in restored.expiries],
+                        [expiry_queries(e) for e in original.expiries],
+                    )
+                    self.assertEqual(audit_surface(restored, chain), audit_surface(original, chain))
+                    self.assertEqual(score_quotes(restored, chain), score_quotes(original, chain))
+                    refit = unfold(perturbed, config=config, anchor=restored)
+                    self.assertEqual(refit.surface.to_snapshot(), anchored)
+
+    def test_independent_restorations(self):
+        snapshot = unfold(quickstart).surface.to_snapshot()
+        first = Surface.from_snapshot(snapshot)
+        second = Surface.from_snapshot(snapshot)
+        self.assertIsNot(first, second)
+        snapshot["expiries"][0]["controls"].clear()
+        price = first.expiry(0).price("call", 100)
+        del first
+        self.assertGreater(price, 0)
+        self.assertEqual(second.expiry(0).price("call", 100), price)
+
+    def assert_invalid(self, data, indices=()):
+        with self.assertRaises(InvalidInputError) as caught:
+            Surface.from_snapshot(data)
+        self.assertEqual(caught.exception.kind, "InvalidInput")
+        self.assertEqual(caught.exception.expiry_indices, indices)
+
+    def test_snapshot_records_and_numbers(self):
+        snapshot = unfold(quickstart).surface.to_snapshot()
+        row = snapshot["expiries"][0]
+        source = row["carry_source"]
+        for value in (None, "1", list(snapshot.values())):
+            with self.assertRaises(TypeError):
+                Surface.from_snapshot(value)
+        for value in (1.5, 0, 2, -1, 2**64, math.nan, math.inf, None):
+            with self.subTest(version=value):
+                self.assert_invalid(dict(snapshot, version=value))
+        for value in (True, -1, 2**64):
+            self.assert_invalid(dict(snapshot, default_min_tree_steps=value))
+        self.assert_invalid(dict(snapshot, extra=1))
+        self.assert_invalid(dict(snapshot, spec=list(snapshot["spec"].values())))
+        self.assert_invalid(dict(snapshot, expiries=[tuple(row.values())]))
+        for change in (
+            {"extra": 1},
+            {"forward": None},
+            {"forward": math.inf},
+            {"forward": math.nan},
+            {"carry_source": list(source.values())},
+            {"controls": [True, *row["controls"][1:]]},
+        ):
+            with self.subTest(change=change):
+                self.assert_invalid(dict(snapshot, expiries=[dict(row, **change)]))
+
+        row.update(forward=100, label=None, quoted_strike_range=None)
+        restored = Surface.from_snapshot(snapshot).expiry(0)
+        self.assertEqual(restored.forward, 100)
+        self.assertIsNone(restored.quoted_strike_range)
+
+    def test_snapshot_booleans_are_not_numbers(self):
+        futures = unfold(read("syn_futures_style_margin.json")["input"]).surface.to_snapshot()
+        inverse = unfold(read("syn_crypto_inverse_pure.json")["input"]).surface.to_snapshot()
+        row = futures["expiries"][0]
+        source = row["carry_source"]
+        row["quoted_strike_range"] = list(row["quoted_strike_range"])
+        for snapshot, record, key, number in (
+            (futures, futures, "version", 1),
+            (futures, source, "parity_pairs", 0),
+            (futures, source, "public_forward_weight", 1),
+            (futures, row, "width", 1),
+            (futures, row["quoted_strike_range"], 0, 1),
+            (inverse, inverse["expiries"][0], "forward", 1),
+        ):
+            with self.subTest(field=key):
+                original = record[key]
+                record[key] = number
+                Surface.from_snapshot(snapshot)
+                record[key] = bool(number)
+                self.assert_invalid(snapshot)
+                record[key] = original
+
+    def test_snapshot_rejects_scalar_subclasses_before_conversion(self):
+        snapshot = unfold(quickstart).surface.to_snapshot()
+        row = snapshot["expiries"][0]
+        strikes = row["quoted_strike_range"] = [90, 110]
+
+        class Sneaky(str):
+            def __index__(self):
+                strikes[0] = True
+                return 1
+
+        class SneakyInt(int):
+            def __float__(self):
+                return 100.0
+
+        class FloatSubclass(float):
+            pass
+
+        self.assert_invalid(dict(snapshot, version=Sneaky("1")))
+        self.assertEqual(strikes, [90, 110])
+        for value in (SneakyInt(100), FloatSubclass(row["forward"])):
+            self.assert_invalid(dict(snapshot, expiries=[dict(row, forward=value)]))
+
+    def test_snapshot_requires_builtin_containers_and_keys(self):
+        class SneakyDict(dict):
+            def values(self):
+                return dict(self, version=True).values()
+
+        class SneakyList(list):
+            def __iter__(self):
+                return iter([90, 110])
+
+        class TupleSubclass(tuple):
+            pass
+
+        class StringSubclass(str):
+            pass
+
+        snapshot = unfold(quickstart).surface.to_snapshot()
+        row = snapshot["expiries"][0]
+        with self.assertRaises(TypeError):
+            Surface.from_snapshot(SneakyDict(snapshot))
+        self.assert_invalid(dict(snapshot, spec=SneakyDict(snapshot["spec"])))
+        self.assert_invalid(dict(snapshot, expiries=[SneakyDict(row)]))
+        self.assert_invalid(dict(snapshot, expiries=TupleSubclass([row])))
+        self.assert_invalid({StringSubclass(k): v for k, v in snapshot.items()})
+        self.assert_invalid({**snapshot, "\ud800": 1})
+        for change in (
+            {"carry_source": SneakyDict(row["carry_source"])},
+            {"quoted_strike_range": SneakyList([True, 110])},
+            {"controls": TupleSubclass(row["controls"])},
+        ):
+            self.assert_invalid(dict(snapshot, expiries=[dict(row, **change)]))
+
+        snapshot["expiries"] = (row,)
+        self.assertEqual(Surface.from_snapshot(snapshot).spec, snapshot["spec"])
+
+    def test_cyclic_snapshot(self):
+        snapshot = unfold(quickstart).surface.to_snapshot()
+        snapshot["spec"] = snapshot
+        self.assert_invalid(snapshot)
+
+    def test_parity_pairs_preserves_full_u64_range(self):
+        snapshot = unfold(quickstart).surface.to_snapshot()
+        source = snapshot["expiries"][0]["carry_source"]
+        for count in (0, 2**64 - 1):
+            source["parity_pairs"] = count
+            restored = Surface.from_snapshot(json.loads(json.dumps(snapshot, allow_nan=False)))
+            self.assertEqual(restored.expiry(0).carry_source.parity_pairs, count)
+        for count in (-1, 2**64):
+            source["parity_pairs"] = count
+            self.assert_invalid(snapshot)
+
+    def test_fieldless_source_rejects_extra_fields(self):
+        chain = read("syn_futures_style_margin.json")["input"]
+        snapshot = unfold(chain).surface.to_snapshot()
+        row = snapshot["expiries"][0]
+        row["carry_source"] = {"kind": "spot_reference"}
+        Surface.from_snapshot(snapshot)
+        row["carry_source"]["parity_pairs"] = 1
+        self.assert_invalid(snapshot)
+
+    def test_unsafe_curve_reports_affected_expiry(self):
+        chain = read("syn_american_discrete_div.json")["input"]
+        snapshot = unfold(chain).surface.to_snapshot()
+        controls = snapshot["expiries"][1]["controls"]
+        controls[:] = [1.0] * len(controls)
+        self.assert_invalid(snapshot, (1,))

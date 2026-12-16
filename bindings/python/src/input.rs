@@ -25,8 +25,10 @@ use pyo3::types::PyDict;
 use pyo3::types::PyFloat;
 use pyo3::types::PyInt;
 use pyo3::types::PyIterator;
+use pyo3::types::PyList;
 use pyo3::types::PyMapping;
 use pyo3::types::PyString;
+use pyo3::types::PyTuple;
 use unfold_bindings::OwnedCarryQuery;
 use unfold_core::ExpiryQuotes;
 use unfold_core::OptionChain;
@@ -269,4 +271,66 @@ pub(crate) fn config(value: &Bound<'_, PyDict>) -> PyResult<unfold_bindings::Con
         }
     }
     pythonize::depythonize(value).map_err(|err| invalid(err.to_string()))
+}
+
+// Schema v1 has no booleans. Check every leaf before Python can coerce bool
+// to a number, and require named records even where serde accepts sequences.
+fn snapshot_scalar(value: &Bound<'_, PyAny>, field: &str) -> PyResult<()> {
+    if value.is_none()
+        || value.is_exact_instance_of::<PyString>()
+        || value.is_exact_instance_of::<PyFloat>()
+        || value.is_exact_instance_of::<PyInt>()
+    {
+        return Ok(());
+    }
+    Err(invalid(format!("invalid snapshot scalar in {field}")))
+}
+
+// Subclasses can expose different contents to iteration and deserialization.
+fn snapshot_array<'py>(value: &Bound<'py, PyAny>, field: &str) -> PyResult<Bound<'py, PyIterator>> {
+    if !value.is_exact_instance_of::<PyList>() && !value.is_exact_instance_of::<PyTuple>() {
+        return Err(invalid(format!("{field} must be a built-in list or tuple")));
+    }
+    value.try_iter()
+}
+
+fn snapshot_record(record: &Bound<'_, PyDict>, name: &str) -> PyResult<()> {
+    for (key, value) in record.iter() {
+        if !key.is_exact_instance_of::<PyString>() {
+            return Err(invalid(format!("{name} keys must be built-in strings")));
+        }
+        let key = key
+            .extract::<String>()
+            .map_err(|err| invalid(err.to_string()))?;
+        match (name, key.as_str()) {
+            ("snapshot", "spec") | ("expiry", "carry_source") => {
+                let nested = value
+                    .cast_exact::<PyDict>()
+                    .map_err(|_| invalid(format!("{key} must be a built-in dict")))?;
+                snapshot_record(nested, &key)?;
+            }
+            ("snapshot", "expiries") => {
+                for row in snapshot_array(&value, &key)? {
+                    let row = row?;
+                    let expiry = row
+                        .cast_exact::<PyDict>()
+                        .map_err(|_| invalid("expiry must be a built-in dict".into()))?;
+                    snapshot_record(expiry, "expiry")?;
+                }
+            }
+            ("expiry", "controls" | "breakpoints" | "quoted_strike_range") if !value.is_none() => {
+                for item in snapshot_array(&value, &key)? {
+                    snapshot_scalar(&item?, &key)?;
+                }
+            }
+            _ => snapshot_scalar(&value, &key)?,
+        }
+    }
+    Ok(())
+}
+
+pub(crate) fn snapshot(value: &Bound<'_, PyAny>) -> PyResult<unfold_core::SurfaceSnapshot> {
+    let record = value.cast_exact::<PyDict>()?;
+    snapshot_record(record, "snapshot")?;
+    pythonize::depythonize(record).map_err(|err| invalid(err.to_string()))
 }
