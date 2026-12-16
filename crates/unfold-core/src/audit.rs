@@ -565,19 +565,33 @@ mod tests {
             let surface = single(triangle_with_put(1.01, put));
             let view = surface.interpolate_expiry(surface.maturities()[0] / 4.)?;
             let d = view.distribution().normalized();
+            let density = d.log_returns().density(1e-320_f64.ln());
             if put == 0. {
                 assert_eq!(d.density(1e-320), 0.);
+                assert_eq!(density, 0.);
+            } else {
+                assert!(density > 0. && density.is_finite());
             }
-            assert!(d.log_returns().density(1e-320_f64.ln()).is_finite());
         }
 
         // alpha = 1.25 and s = 0.5 give a contracted exponent of 0.5.
-        let surface = single(triangle_with_put(1.25, 0.01));
-        let view = surface.interpolate_expiry(surface.maturities()[0] / 4.)?;
+        let (alpha, put, s) = (1.25, 0.01, 0.5);
+        let surface = single(triangle_with_put(alpha, put));
+        let view = surface.interpolate_expiry(surface.maturities()[0] * s * s)?;
         let d = view.distribution().normalized();
+        // The put slope at the join adds wing mass to the unit-mass triangle.
+        let weight = alpha * put / 0.5;
+        let mass = weight / (1. + weight);
+        let exponent = (alpha - 1.) / s;
+        // Integrate z^s over the triangle and wing to normalize the join.
+        let triangle =
+            4. * (1.5_f64.powf(s + 2.) - 2. + 0.5_f64.powf(s + 2.)) / ((s + 1.) * (s + 2.));
+        let join = 0.5_f64.powf(s);
+        let mean = (triangle + weight * join * exponent / (exponent + 1.)) / (1. + weight);
         let p = 1e-200_f64;
-        for dist in [d, d.condition(..=0.25)?] {
-            let expected = 0.25_f64.ln() + (p / dist.cdf(0.25)).ln() / 0.5;
+        for (dist, end, probability) in [(d, join / mean, mass), (d.condition(..=0.25)?, 0.25, 1.)]
+        {
+            let expected = end.ln() + (p / probability).ln() / exponent;
             assert_abs_diff_eq!(
                 dist.log_returns().quantile(p).unwrap(),
                 expected,

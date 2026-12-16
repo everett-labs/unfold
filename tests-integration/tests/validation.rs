@@ -2643,6 +2643,7 @@ fn single_inverse_expiry_contracts_only_with_supplied_spot() -> Result<()> {
     surface.interpolate_expiry(t - 1e-13)?;
     let short = surface.interpolate_expiry(t / 2.)?;
     let f = short.forward();
+    assert!(short.european_price(Call, f)? > 0.);
     assert_abs_diff_eq!(
         short.european_price(Call, 0.9 * f)? - short.european_price(Put, 0.9 * f)?,
         0.1,
@@ -2655,10 +2656,12 @@ fn single_inverse_expiry_contracts_only_with_supplied_spot() -> Result<()> {
     chain.spot_ref = None;
     let surface = unfold(&chain)?.surface;
     surface.interpolate_expiry(t)?;
-    assert_eq!(
-        surface.interpolate_expiry(t / 2.).unwrap_err().kind(),
-        ErrorKind::InvalidInput
-    );
+    for maturity in [t - 1e-13, t / 2.] {
+        assert_eq!(
+            surface.interpolate_expiry(maturity).unwrap_err().kind(),
+            ErrorKind::InvalidInput
+        );
+    }
     Ok(())
 }
 
