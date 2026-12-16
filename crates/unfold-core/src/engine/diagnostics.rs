@@ -48,7 +48,7 @@ pub struct Diagnostics {
 /// Each error is zero inside the spread and the distance to the nearest edge
 /// outside it. Tick errors use the quote's tick size or the chain default.
 /// The tolerance affects only the percentages, which range from 0 to 100.
-/// [`evaluate_quote_fit`](crate::evaluate_quote_fit) requires at least one qualifying spread.
+/// [`score_quotes`](crate::score_quotes) requires at least one qualifying spread.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Serialize, Deserialize)]
 pub struct QuoteFitMetrics {
     /// Quotes with both bid and ask at a fitted maturity that pass the surface's

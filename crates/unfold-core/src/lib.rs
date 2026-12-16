@@ -165,7 +165,7 @@ pub use engine::QuoteFitMetrics;
 pub use engine::QuoteSelection;
 pub use engine::SolverStatus;
 pub use engine::Timing;
-pub use engine::evaluate_quote_fit;
+pub use engine::score_quotes;
 pub use engine::unfold;
 pub use engine::unfold_with;
 pub use error::ErrorKind;

@@ -7,7 +7,15 @@ from copy import deepcopy
 from dataclasses import FrozenInstanceError, asdict
 from pathlib import Path
 
-from unfold_py import CarryCurve, CarrySource, ImpliedDividend, InvalidInputError, unfold
+from unfold_py import (
+    CarryCurve,
+    CarrySource,
+    ImpliedDividend,
+    InvalidInputError,
+    audit_surface,
+    score_quotes,
+    unfold,
+)
 
 from _helpers import assert_parity_bounds
 from examples.quickstart import chain as quickstart
@@ -108,6 +116,11 @@ class FixtureTests(unittest.TestCase):
         american_chain = read("syn_american_discrete_div.json")["input"]
         american = unfold(american_chain)
         self.assert_quote_counts(american_chain, american.diagnostics)
+        self.assertEqual(audit_surface(american.surface, american_chain), american.audit)
+        bare = audit_surface(american.surface, tol=0, american_tol=1)
+        self.assertEqual(bare.shape.tolerance, 0)
+        self.assertEqual(bare.american_calendar.tolerance, 1)
+        self.assertEqual(bare.american_calendar.comparisons, 0)
         check = american.audit.american_calendar
         self.assertTrue(check.passed)
         self.assertEqual((check.checked_pairs, check.total_pairs), (1, 4))
@@ -119,6 +132,9 @@ class FixtureTests(unittest.TestCase):
         # The 108 call bid exceeds the 106 call ask, so a decreasing call curve
         # cannot hit every spread even when the surface passes its audit.
         metric = dirty.diagnostics.quote_fit
+        self.assertEqual(score_quotes(dirty.surface, dirty_chain), metric)
+        relaxed = score_quotes(dirty.surface, dirty_chain, tol_ticks=metric.max_outside_ticks)
+        self.assertEqual(relaxed.inside_spread_pct, 100)
         self.assertGreaterEqual(metric.inside_spread_pct, 80.0)
         self.assertLess(metric.inside_spread_pct, 100.0)
 

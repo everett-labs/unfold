@@ -55,7 +55,7 @@ use unfold_core::audit_surface;
 use unfold_core::config::AmericanConfig;
 use unfold_core::config::CarryConfig;
 use unfold_core::config::SplineConfig;
-use unfold_core::evaluate_quote_fit;
+use unfold_core::score_quotes;
 use unfold_core::unfold;
 use unfold_core::unfold_with;
 
@@ -140,7 +140,7 @@ fn diagnostics_match_quote_evaluation_and_skip_unused_stages() -> Result<()> {
     };
     let fit = unfold_with(&chain, &cfg)?;
     let d = &fit.diagnostics;
-    assert_eq!(d.quote_fit, evaluate_quote_fit(&fit.surface, &chain, 1e-4)?);
+    assert_eq!(d.quote_fit, score_quotes(&fit.surface, &chain, 1e-4)?);
     assert_eq!(d.american_iterations, 0);
     let t = d.timing;
     assert_eq!(t.early_exercise, Duration::ZERO);
@@ -220,7 +220,7 @@ fn test_mixed_ticks_in_quote_fit() -> Result<()> {
         row.bid = Some(bid);
         row.ask = Some(bid + tick);
     }
-    let metrics = evaluate_quote_fit(&surface, &chain, 0.0)?;
+    let metrics = score_quotes(&surface, &chain, 0.0)?;
     assert_eq!(metrics.n_evaluated_quotes, 2);
     assert_eq!(metrics.within_one_tick_pct, 50.0);
     assert_abs_diff_eq!(metrics.mean_outside_ticks, 1.2, epsilon = 1e-10);
@@ -591,9 +591,9 @@ fn an_isolated_high_inverse_quote_stays_local_across_expiries() -> Result<()> {
             assert!((q.bid.unwrap() - tick..=q.ask.unwrap() + tick).contains(&price));
 
             // Score every untouched OTM contract, then just the affected expiry.
-            let global = evaluate_quote_fit(&poisoned, &removed, 0.0)?;
+            let global = score_quotes(&poisoned, &removed, 0.0)?;
             removed.expiries = vec![removed.expiries.swap_remove(1)];
-            let local = evaluate_quote_fit(&poisoned, &removed, 0.0)?;
+            let local = score_quotes(&poisoned, &removed, 0.0)?;
             assert_eq!(
                 (global.n_evaluated_quotes, local.n_evaluated_quotes),
                 (52, 22)
@@ -691,9 +691,9 @@ fn check_quote_recovery(
     input.expiries[1]
         .quotes
         .retain(|q| !legs.contains(&(q.kind, q.strike)));
-    let global = evaluate_quote_fit(&surface, &input, 1e-4)?;
+    let global = score_quotes(&surface, &input, 1e-4)?;
     input.expiries = vec![input.expiries.swap_remove(1)];
-    let local = evaluate_quote_fit(&surface, &input, 1e-4)?;
+    let local = score_quotes(&surface, &input, 1e-4)?;
     assert!(
         local.within_one_tick_pct >= 95.0 && global.within_one_tick_pct >= 95.0,
         "{change:?} {legs:?}: local {local:?}, global {global:?}"
@@ -704,7 +704,7 @@ fn check_quote_recovery(
     input.expiries[0]
         .quotes
         .retain(|q| legs.iter().any(|&(_, k)| q.strike == k));
-    let pairs = evaluate_quote_fit(&surface, &input, 1e-4)?;
+    let pairs = score_quotes(&surface, &input, 1e-4)?;
     assert_eq!(pairs.n_evaluated_quotes, 2 * legs.len());
     assert_eq!(
         pairs.within_one_tick_pct, 100.0,
@@ -987,7 +987,7 @@ fn two_displaced_puts_on_opposite_sides_cannot_overrule_the_majority() -> Result
     unaffected.expiries[0]
         .quotes
         .retain(|q| q.kind == Call || clean.contains(&q.strike));
-    let score = evaluate_quote_fit(&fit.surface, &unaffected, 0.0)?;
+    let score = score_quotes(&fit.surface, &unaffected, 0.0)?;
     assert_eq!(score.n_evaluated_quotes, 2 * clean.len() + 2);
     assert_eq!(score.within_one_tick_pct, 100.0);
     Ok(())
@@ -2207,12 +2207,12 @@ fn quote_fit_tolerates_rounding_but_requires_matching_spreads() -> Result<()> {
     let fit = unfold(&chain)?;
     chain.expiries[0].maturity = 90.0 * (1.0 / 365.0);
     assert_eq!(
-        evaluate_quote_fit(&fit.surface, &chain, 1e-4)?,
+        score_quotes(&fit.surface, &chain, 1e-4)?,
         fit.diagnostics.quote_fit
     );
 
     chain.expiries[0].maturity = 91.0 / 365.0;
-    let err = evaluate_quote_fit(&fit.surface, &chain, 1e-4).expect_err("different maturity");
+    let err = score_quotes(&fit.surface, &chain, 1e-4).expect_err("different maturity");
     assert_eq!(err.kind(), ErrorKind::InsufficientQuotes);
     Ok(())
 }
@@ -2223,7 +2223,7 @@ fn standalone_checks_reject_bad_quotes_before_scoring_or_counting_pairs() -> Res
         let mut chain = load_fixture(name);
         let fit = unfold(&chain)?;
         assert_eq!(
-            evaluate_quote_fit(&fit.surface, &chain, 1e-4)?,
+            score_quotes(&fit.surface, &chain, 1e-4)?,
             fit.diagnostics.quote_fit
         );
         assert_eq!(
@@ -2232,7 +2232,7 @@ fn standalone_checks_reject_bad_quotes_before_scoring_or_counting_pairs() -> Res
         );
 
         let assert_rejected = |input: &OptionChain| {
-            assert_invalid_query(evaluate_quote_fit(&fit.surface, input, 0.0));
+            assert_invalid_query(score_quotes(&fit.surface, input, 0.0));
             assert_invalid_query(audit_surface(&fit.surface, Some(input), 1e-6, 1e-3));
         };
 
@@ -2256,12 +2256,12 @@ fn standalone_checks_validate_tolerances_and_contract_conventions() -> Result<()
     let mut chain = load_fixture("EXT_BIMODAL_EVENT");
     let surface = unfold(&chain)?.surface;
     for tol in [-1.0, f64::NAN, f64::INFINITY] {
-        assert_invalid_query(evaluate_quote_fit(&surface, &chain, tol));
+        assert_invalid_query(score_quotes(&surface, &chain, tol));
         assert_invalid_query(audit_surface(&surface, None, tol, 0.0));
         assert_invalid_query(audit_surface(&surface, None, 0.0, tol));
     }
     chain.spec = ContractSpec::linear_spot(American);
-    assert_invalid_query(evaluate_quote_fit(&surface, &chain, 0.0));
+    assert_invalid_query(score_quotes(&surface, &chain, 0.0));
     assert_invalid_query(audit_surface(&surface, Some(&chain), 0.0, 0.0));
     Ok(())
 }
@@ -3485,7 +3485,7 @@ fn check_quote_selection(
         "{name} {quote_selection:?}"
     );
     assert_eq!(
-        evaluate_quote_fit(surface, chain, 0.0)?.n_evaluated_quotes,
+        score_quotes(surface, chain, 0.0)?.n_evaluated_quotes,
         expected,
         "{name} {quote_selection:?}"
     );
@@ -3620,7 +3620,7 @@ fn otm_selection_changes_legs_at_the_atm_tolerance() -> Result<()> {
             Quote::put(k, p, p + 10.0),
             Quote::call(105.0, 1.0, 10.0),
         ];
-        let score = evaluate_quote_fit(&surface, &snapshot, 0.0)?;
+        let score = score_quotes(&surface, &snapshot, 0.0)?;
         assert_eq!(score.n_evaluated_quotes, 2);
         assert_eq!(score.inside_spread_pct, 100.0);
     }
