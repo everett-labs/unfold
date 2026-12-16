@@ -519,6 +519,64 @@ mod tests {
     }
 
     #[test]
+    fn moments_ignore_empty_support_and_resolve_remote_power_tails() -> crate::Result<()> {
+        let surface = single(triangle());
+        let d = surface.expiry(0).unwrap().distribution().normalized();
+        let width = f64::EPSILON / 2.;
+        let hi = 0.5 + width;
+        let m = d.condition(..=hi)?.moments()?;
+        assert_eq!(m, d.condition(0.5..=hi)?.moments()?);
+
+        // Both the rising triangle and the alpha=3 wing scale to Beta(2, 1).
+        let surface = single(triangle_with_put(3., SOLVER_TOL));
+        let d = surface.expiry(0).unwrap().distribution().normalized();
+        let tail = d.condition(..=1e-90)?.moments()?;
+        for (m, span) in [(m, width), (tail, 1e-90)] {
+            assert_abs_diff_eq!(m.variance / span.powi(2), 1. / 18., epsilon = 1e-13);
+            assert_abs_diff_eq!(m.skewness.unwrap(), -8_f64.sqrt() / 5., epsilon = 1e-13);
+            assert_abs_diff_eq!(m.excess_kurtosis.unwrap(), -0.6, epsilon = 1e-12);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn log_wing_quadrature_resolves_extreme_decay_rates() -> crate::Result<()> {
+        // For tiny rates log(X)+log(rate) tends to log(Exp(1)).
+        // For large rates rate*(X-2) is Exp(1) and log is locally linear.
+        for rate in [1e-14, 1e14] {
+            let surface = single(Curve::from_pieces(
+                vec![0.5, 2.0],
+                vec![[0.; 4]],
+                0.,
+                0.1 / rate,
+                2.,
+                rate,
+            ));
+            let m = surface
+                .expiry(0)
+                .unwrap()
+                .distribution()
+                .normalized()
+                .condition(2.0..)?
+                .log_returns()
+                .moments()?;
+            if rate < 1. {
+                assert_abs_diff_eq!(m.mean + rate.ln(), -0.5772156649015329, epsilon = 1e-10);
+                assert_abs_diff_eq!(
+                    m.variance,
+                    std::f64::consts::PI.powi(2) / 6.,
+                    epsilon = 1e-9
+                );
+            } else {
+                assert_abs_diff_eq!(m.variance * (2. * rate).powi(2), 1., epsilon = 1e-11);
+                assert_abs_diff_eq!(m.skewness.unwrap(), 2., epsilon = 1e-11);
+                assert_abs_diff_eq!(m.excess_kurtosis.unwrap(), 6., epsilon = 1e-11);
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
     fn a_negative_singular_put_tail_fails_even_when_the_join_passes() -> crate::Result<()> {
         // With power 3/2 the density grows like 1/sqrt(x) toward zero.
         // Every join discrepancy here is smaller than the audit tolerance.
@@ -542,8 +600,13 @@ mod tests {
             if put < -SOLVER_TOL {
                 assert!(price.is_err());
                 assert!(expiry.distribution().normalized().density(5e-11) < -1e-6);
+                assert!(expiry.distribution().condition(..).is_err());
+                assert!(expiry.distribution().mean().is_err());
+                assert!(expiry.distribution().moments().is_err());
             } else {
                 assert_eq!(price?, put.max(0.0));
+                expiry.distribution().condition(..)?;
+                expiry.distribution().moments()?;
             }
         }
         Ok(())
@@ -646,7 +709,9 @@ mod tests {
             let surface = single(curve);
             let d = surface.expiry(0).unwrap().distribution().normalized();
             assert_eq!(d.condition(0.75..1.5).is_ok(), dip <= tolerance);
-            d.condition(1.25..1.5)?;
+            assert_eq!(d.mean().is_ok(), dip <= tolerance);
+            assert_eq!(d.moments().is_ok(), dip <= tolerance);
+            d.condition(1.25..1.5)?.moments()?;
         }
         Ok(())
     }

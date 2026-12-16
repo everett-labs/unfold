@@ -12,7 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//! Conditional probabilities.
+//! Conditional probabilities and distribution summaries.
 
 use std::ops::Bound::Excluded;
 use std::ops::Bound::Included;
@@ -24,6 +24,7 @@ use unfold_core::FitConfig;
 use unfold_core::OptionChain;
 use unfold_core::Result;
 use unfold_core::Surface;
+use unfold_core::unfold;
 use unfold_core::unfold_with;
 
 #[derive(Deserialize)]
@@ -51,15 +52,44 @@ fn narrow_interval_and_remote_tail() -> Result<()> {
     assert_abs_diff_eq!(narrow.quantile(0.5).unwrap(), mid, epsilon = 1e-15);
     let area = d.density(mid) * (hi - 1.);
     assert_abs_diff_eq!(d.prob_between(1., hi) / area, 1., epsilon = 1e-12);
+    assert_abs_diff_eq!(
+        narrow.moments()?.variance / (hi - 1.).powi(2),
+        1. / 12.,
+        epsilon = 1e-8
+    );
+    let ulp = d.condition(1.0..=1. + f64::EPSILON)?.moments()?;
+    assert_abs_diff_eq!(
+        ulp.variance / f64::EPSILON.powi(2),
+        1. / 12.,
+        epsilon = 1e-13
+    );
+    assert_abs_diff_eq!(ulp.skewness.unwrap(), 0., epsilon = 1e-13);
 
     assert!(d.prob_above(3.) < 1e-18);
     let tail = d.condition((Excluded(3.), Unbounded))?;
     let median = 3. + 2_f64.ln() / RATE;
     assert_abs_diff_eq!(tail.quantile(0.5).unwrap(), median, epsilon = 1e-12);
     assert_abs_diff_eq!(tail.prob_above(median), 0.5, epsilon = 1e-12);
+    let low = 3. + (d.prob_above(3.).ln() - 1e-307_f64.ln()) / RATE;
+    assert_abs_diff_eq!(
+        d.condition(low..)?.mean()?,
+        low + 1. / RATE,
+        epsilon = 1e-12
+    );
     let far = 3. + (d.prob_above(3.).ln() - 1e-310_f64.ln()) / RATE;
     assert!(d.prob_above(far).is_subnormal());
     assert!(d.condition(far..).is_err());
+
+    let exponent = (d.density(0.1) / d.density(0.05)).log2() + 1.;
+    let high = 0.05 * (1e-307 / d.cdf(0.05)).powf(1. / exponent);
+    for high in [0.05, high] {
+        let left = d.condition(..=high)?;
+        assert_abs_diff_eq!(
+            left.mean()? / high,
+            exponent / (exponent + 1.),
+            epsilon = 1e-12
+        );
+    }
     Ok(())
 }
 
@@ -130,6 +160,89 @@ fn invalid_bounds_are_rejected() -> Result<()> {
         (1., f64::INFINITY),
     ] {
         assert!(d.condition(a..b).is_err());
+    }
+    Ok(())
+}
+
+#[test]
+fn conditioned_moments_follow_the_original_forward() -> Result<()> {
+    let surface = event()?;
+    let e = surface.expiry(0).unwrap();
+    let f = e.forward();
+    let price = e.distribution().condition(0.8 * f..1.1 * f)?;
+    let log = e
+        .distribution()
+        .normalized()
+        .condition(0.8..)?
+        .log_returns()
+        .condition(..1.1f64.ln())?;
+    let a = price.moments()?;
+    let b = log.normalized().moments()?;
+    assert_abs_diff_eq!(a.mean / f, b.mean, epsilon = 1e-12);
+    assert_abs_diff_eq!(a.variance / f.powi(2), b.variance, epsilon = 1e-12);
+    assert_abs_diff_eq!(a.skewness.unwrap(), b.skewness.unwrap(), epsilon = 1e-11);
+    assert_abs_diff_eq!(
+        a.excess_kurtosis.unwrap(),
+        b.excess_kurtosis.unwrap(),
+        epsilon = 1e-11
+    );
+    Ok(())
+}
+
+// Midpoint integration in log price gives independent coverage of both
+// wings without dropping the region close to zero on a uniform price grid.
+#[test]
+fn moments_match_density_quadrature() -> Result<()> {
+    let input =
+        serde_json::from_str::<Fixture>(include_str!("../../fixtures/ext_crash_250iv.json"))
+            .unwrap()
+            .input;
+    let fit = unfold(&input)?;
+    let e = fit.surface.expiries().next_back().unwrap();
+    let d = e.distribution();
+    let f = e.forward();
+    for (dist, lo, hi) in [
+        (d, -24., 4.),
+        (
+            d.condition(0.02 * f..0.025 * f)?,
+            0.02f64.ln(),
+            0.025f64.ln(),
+        ),
+        (d.condition(0.12 * f..4. * f)?, 0.12f64.ln(), 4f64.ln()),
+        (d.condition(5. * f..)?, 5f64.ln(), 4.),
+    ] {
+        for (view, scale) in [(dist, f), (dist.normalized(), 1.), (dist.log_returns(), 0.)] {
+            let m = view.moments()?;
+            let mut sums = [0.; 5];
+            let count = 200_000;
+            for i in 0..count {
+                let t = lo + (hi - lo) * (f64::from(i) + 0.5) / f64::from(count);
+                let (x, jac) = if scale == 0. {
+                    (t, 1.)
+                } else {
+                    (scale * t.exp(), scale * t.exp())
+                };
+                let mut term = view.density(x) * jac;
+                for s in &mut sums {
+                    *s += term;
+                    term *= x - m.mean;
+                }
+            }
+            let v = sums[2] / sums[0];
+            assert_abs_diff_eq!(view.mean()?, m.mean, epsilon = 1e-12);
+            assert!((sums[1] / sums[0]).abs() < 1e-6 * v.sqrt());
+            assert_abs_diff_eq!(m.variance / v, 1., epsilon = 1e-6);
+            assert_abs_diff_eq!(
+                m.skewness.unwrap(),
+                sums[3] / sums[0] / v.powf(1.5),
+                epsilon = 1e-5
+            );
+            assert_abs_diff_eq!(
+                m.excess_kurtosis.unwrap(),
+                sums[4] / sums[0] / v.powi(2) - 3.,
+                epsilon = 1e-5
+            );
+        }
     }
     Ok(())
 }
