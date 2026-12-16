@@ -526,6 +526,36 @@ fn default_selection_is_shared_only_within_a_delivery() -> TestResult {
 }
 
 #[test]
+fn deliveries_share_the_listed_zero_rate_at_short_maturities() -> TestResult {
+    let t = 5e-9;
+    let mut b = expiry(t, 1.5, Some("B"));
+    for quote in &mut b.quotes {
+        quote.bid = quote.bid.map(|v| v * 0.96);
+        quote.ask = quote.ask.map(|v| v * 0.96);
+    }
+    let spec = ContractSpec::linear_futures(European, Upfront);
+    let books = vec![
+        expiry(2e-9, 2.0, Some("A")),
+        b,
+        expiry(0.25, 3.0, Some("A")),
+    ];
+    let fit = unfold(&OptionChain::new(spec, 0.01, books))?;
+    let query = |id| CarryQuery {
+        delivery: Some(id),
+        ..Default::default()
+    };
+    let curve = fit.surface.carry();
+    let a = curve.interpolate_with(t, query("A"))?;
+    let b = curve.interpolate_with(t, query("B"))?;
+    let discount = b.discount_factor.unwrap();
+    assert_ne!(discount, 1.0);
+    assert_eq!(a.discount_factor, b.discount_factor);
+    assert_eq!(a.zero_rate, b.zero_rate);
+    assert_eq!(b.zero_rate.unwrap(), -discount.ln() / t);
+    Ok(())
+}
+
+#[test]
 fn carry_interpolation_respects_delivery_ranges_and_shared_discounts() -> TestResult {
     let mut input = chain(vec![
         expiry(0.25, 2.0, Some("A")),

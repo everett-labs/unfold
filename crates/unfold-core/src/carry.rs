@@ -303,7 +303,7 @@ enum CarryTarget {
 struct CarryInterval {
     first: usize,
     hi: usize,
-    listed_discount: Option<f64>,
+    listed_discount_and_rate: Option<(f64, f64)>,
     maturity: f64,
     midpoint: f64,
     weight: f64,
@@ -518,11 +518,12 @@ impl CarryCurve {
     }
 
     fn discount_and_rate(&self, interval: &CarryInterval) -> (f64, f64) {
-        let left = interval.left(&self.d, 1.0);
-        // Keep logs for rates. At short maturities exp(log_d) can round to one.
-        let log_d = interval.blend(left.ln(), self.d[interval.hi].ln());
-        let discount = interval.listed_discount.unwrap_or_else(|| log_d.exp());
-        (discount, -log_d / interval.maturity)
+        interval.listed_discount_and_rate.unwrap_or_else(|| {
+            let left = interval.left(&self.d, 1.0);
+            // Keep logs for rates. At short maturities exp(log_d) can round to one.
+            let log_d = interval.blend(left.ln(), self.d[interval.hi].ln());
+            (log_d.exp(), -log_d / interval.maturity)
+        })
     }
 
     fn prepaid_and_yield(&self, interval: &CarryInterval, dividends: DividendPolicy) -> (f64, f64) {
@@ -568,8 +569,7 @@ impl CarryCurve {
         Ok(CarryTarget::Between(CarryInterval {
             first,
             hi,
-            // An intervening expiry of another delivery supplies only its discount.
-            listed_discount: listed.map(|j| self.d[j]),
+            listed_discount_and_rate: listed.map(|j| (self.d[j], self.r[j])),
             maturity,
             midpoint: 0.5 * (start + end),
             weight: (maturity - start) / (end - start),
@@ -765,7 +765,7 @@ fn linear_curve(
     let rates: Vec<_> = discounts
         .iter()
         .zip(&times)
-        .map(|(&d, &t)| -d.max(1e-12).ln() / t.max(1e-8))
+        .map(|(&d, &t)| -d.max(1e-12).ln() / t)
         .collect();
 
     // For futures there is no common spot. Starting at F₀ with q = r
@@ -938,7 +938,7 @@ fn implied_yields(
     let mut continuous = Vec::with_capacity(times.len());
     for (j, &time) in times.iter().enumerate() {
         cumulative += steps[j];
-        let yield_rate = |a: f64| -(a / spot).max(1e-12).ln() / time.max(1e-8);
+        let yield_rate = |a: f64| -(a / spot).max(1e-12).ln() / time;
         total.push(yield_rate(prepaid[j]));
         continuous.push(yield_rate(prepaid[j] + cumulative));
     }
