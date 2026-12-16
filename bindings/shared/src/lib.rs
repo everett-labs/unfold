@@ -41,3 +41,103 @@ pub fn quote_selection(surface: &unfold_core::Surface) -> &'static str {
         QuoteSelection::ContractDefault => "contract_default",
     }
 }
+
+/// Coordinate changes on a borrowed distribution survive across binding calls.
+#[derive(Clone, Copy, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum Coordinate {
+    Price,
+    Normalized,
+    LogReturns,
+}
+
+/// Price bounds stay in their original units until a ratio or log view
+/// tightens them. Log bounds are stored as ratios to avoid repeated exp/ln.
+#[derive(Clone, Copy, serde::Serialize, serde::Deserialize)]
+pub enum Restriction {
+    Price(Option<f64>, Option<f64>),
+    Normalized(Option<f64>, Option<f64>),
+}
+
+impl Restriction {
+    fn endpoints(self, coordinate: Coordinate, forward: f64) -> (Option<f64>, Option<f64>) {
+        match (self, coordinate) {
+            (Self::Price(a, b), Coordinate::Price) => (a, b),
+            (Self::Price(a, b), _) => (a.map(|x| x / forward), b.map(|x| x / forward)),
+            (Self::Normalized(a, b), Coordinate::Price) => {
+                (a.map(|x| x * forward), b.map(|x| x * forward))
+            }
+            (Self::Normalized(a, b), _) => (a, b),
+        }
+    }
+}
+
+impl Coordinate {
+    pub fn distribution(
+        self,
+        expiry: unfold_core::Expiry<'_>,
+        restriction: Option<Restriction>,
+    ) -> unfold_core::Result<unfold_core::Distribution<'_>> {
+        let price = expiry.distribution();
+        let base = match self {
+            Self::Price => price,
+            Self::Normalized | Self::LogReturns => price.normalized(),
+        };
+        let view = match restriction {
+            None => base,
+            Some(r) => {
+                let (lo, hi) = r.endpoints(self, expiry.forward());
+                base.condition(bounds(lo, hi))?
+            }
+        };
+        Ok(match self {
+            Self::LogReturns => view.log_returns(),
+            _ => view,
+        })
+    }
+
+    pub fn condition(
+        self,
+        expiry: unfold_core::Expiry<'_>,
+        previous: Option<Restriction>,
+        low: Option<f64>,
+        high: Option<f64>,
+    ) -> unfold_core::Result<Restriction> {
+        // Validate before intersection so a redundant bound cannot hide NaN,
+        // infinity, or an unrepresentable coordinate conversion.
+        self.distribution(expiry, previous)?
+            .condition(bounds(low, high))?;
+        let (start, end) = previous
+            .map(|r| r.endpoints(self, expiry.forward()))
+            .unwrap_or_default();
+        // Match core's exact endpoint projection before applying exp.
+        let endpoint = |value: f64| match self {
+            Self::LogReturns => [start, end]
+                .into_iter()
+                .flatten()
+                .find(|x| x.ln() == value)
+                .unwrap_or_else(|| value.exp()),
+            _ => value,
+        };
+        let lo = start
+            .into_iter()
+            .chain(low.map(endpoint))
+            .filter(|x| *x > 0.)
+            .reduce(f64::max);
+        let hi = end.into_iter().chain(high.map(endpoint)).reduce(f64::min);
+        Ok(match self {
+            Self::Price => Restriction::Price(lo, hi),
+            Self::Normalized | Self::LogReturns => Restriction::Normalized(lo, hi),
+        })
+    }
+}
+
+/// Binding endpoints are inclusive when supplied.
+fn bounds(low: Option<f64>, high: Option<f64>) -> (std::ops::Bound<f64>, std::ops::Bound<f64>) {
+    use std::ops::Bound::Included;
+    use std::ops::Bound::Unbounded;
+    (
+        low.map_or(Unbounded, Included),
+        high.map_or(Unbounded, Included),
+    )
+}
