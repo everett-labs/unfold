@@ -89,6 +89,45 @@ class QuickstartTests(unittest.TestCase):
         self.assertAlmostEqual(d.cdf(median), 0.5, delta=1e-10)
         self.assertTrue(d.quantile(0.25) < median < d.quantile(0.75))
 
+    def test_conditional_grids_and_bounds(self):
+        expiry = fit().surface.expiry(0)
+        d = expiry.distribution.normalized()
+        price = expiry.distribution.condition(low=0.9 * expiry.forward)
+        view = price.log_returns().condition(low=math.log(0.8), high=0)
+        expected = d.prob_between(0.9, 0.95) / d.prob_between(0.9, 1)
+        self.assertAlmostEqual(view.normalized().cdf(0.95), expected, places=12)
+        self.assertIsInstance(view.moments(), uf.Moments)
+        self.assertLess(view.mean(), 0)
+        self.assertEqual(view.normalized().cdf(1), 1)
+        for low in (-1, 0):
+            self.assertEqual(d.condition(low).cdf(1), d.condition().cdf(1))
+        for value in (-math.inf, math.inf, math.nan):
+            with self.assertRaises(uf.InvalidInputError):
+                d.condition(high=value)
+            with self.assertRaises(uf.InvalidInputError):
+                d.condition(low=value)
+        for low in (0, 1):
+            with self.assertRaises(uf.InvalidInputError):
+                view.condition(low)
+        with self.assertRaises(TypeError):
+            view.condition(True)
+        values = [0.75, -0.05, math.nan, -1, 0.75]
+        for batch, scalar in ((view.cdfs, view.cdf), (view.probs_above, view.prob_above),
+                              (view.densities, view.density), (view.quantiles, view.quantile)):
+            self.assertEqual(batch([]), [])
+            with self.assertRaises(TypeError):
+                batch(0.5)
+            actual = batch(iter(values))
+            self.assertEqual(len(actual), len(values))
+            for x, y in zip(values, actual):
+                expected = scalar(x)
+                if expected is not None and math.isnan(expected):
+                    self.assertTrue(math.isnan(y))
+                else:
+                    self.assertEqual(y, expected)
+            with self.assertRaises(TypeError):
+                batch([0.5, False])
+
     def test_views_outlive_their_parents(self):
         result = fit()
         self.assertIsInstance(result, uf.Fit)

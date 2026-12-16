@@ -37,6 +37,7 @@ fn _native(module: &Bound<'_, PyModule>) -> PyResult<()> {
     module.add_class::<Expiry>()?;
     module.add_class::<Pricer>()?;
     module.add_class::<Distribution>()?;
+    module.add_class::<distribution::Moments>()?;
     Ok(())
 }
 

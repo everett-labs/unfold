@@ -21,6 +21,7 @@ use std::fmt;
 
 pub(crate) use distribution::Cumulative;
 pub use distribution::Distribution;
+pub use distribution::Moments;
 pub(crate) use distribution::resolve_density;
 pub(crate) use pricer::CalendarPricers;
 pub use pricer::Pricer;

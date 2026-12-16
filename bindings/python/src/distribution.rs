@@ -15,14 +15,34 @@
 //! Coordinate views over an expiry's risk-neutral terminal distribution.
 
 use pyo3::prelude::*;
+use unfold_bindings::Coordinate;
+use unfold_bindings::Restriction;
 
+use crate::error::python_error;
+use crate::input;
 use crate::input::Number;
 use crate::surface::Expiry;
 
-enum Coordinate {
-    Price,
-    Normalized,
-    LogReturns,
+#[pyclass(frozen, get_all, module = "unfold_py")]
+pub(crate) struct Moments {
+    mean: f64,
+    variance: f64,
+    skewness: Option<f64>,
+    excess_kurtosis: Option<f64>,
+}
+
+fn grid(values: &Bound<'_, PyAny>, name: &str) -> PyResult<Vec<f64>> {
+    if let Some(ndim) = values.getattr_opt("ndim")? {
+        if !ndim.eq(1)? {
+            return Err(pyo3::exceptions::PyTypeError::new_err(format!(
+                "{name} must be one-dimensional"
+            )));
+        }
+    }
+    input::rows(values, name)?
+        .enumerate()
+        .map(|(i, row)| input::number(&row?, &format!("{name}[{i}]")))
+        .collect()
 }
 
 /// Risk-neutral distribution in price, normalized or log-return coordinates.
@@ -30,6 +50,7 @@ enum Coordinate {
 pub(crate) struct Distribution {
     expiry: Expiry,
     coordinate: Coordinate,
+    bounds: Option<Restriction>,
 }
 
 impl Distribution {
@@ -37,16 +58,14 @@ impl Distribution {
         Self {
             expiry,
             coordinate: Coordinate::Price,
+            bounds: None,
         }
     }
 
     fn view(&self) -> unfold_core::Distribution<'_> {
-        let d = self.expiry.view().distribution();
-        match self.coordinate {
-            Coordinate::Price => d,
-            Coordinate::Normalized => d.normalized(),
-            Coordinate::LogReturns => d.log_returns(),
-        }
+        self.coordinate
+            .distribution(self.expiry.view(), self.bounds)
+            .expect("validated bounds on immutable expiry")
     }
 }
 
@@ -56,6 +75,7 @@ impl Distribution {
     fn normalized(&self) -> Self {
         Self {
             expiry: self.expiry.clone(),
+            bounds: self.bounds,
             coordinate: Coordinate::Normalized,
         }
     }
@@ -64,6 +84,7 @@ impl Distribution {
     fn log_returns(&self) -> Self {
         Self {
             expiry: self.expiry.clone(),
+            bounds: self.bounds,
             coordinate: Coordinate::LogReturns,
         }
     }
@@ -98,5 +119,58 @@ impl Distribution {
     /// Quantile in the current coordinate, or None unless 0 < p < 1.
     fn quantile(&self, p: Number) -> Option<f64> {
         self.view().quantile(p.0)
+    }
+
+    /// Intersect the current support with bounds in this view's units.
+    #[pyo3(signature = (low=None, high=None))]
+    fn condition(&self, low: Option<Number>, high: Option<Number>) -> PyResult<Self> {
+        let bounds = self
+            .coordinate
+            .condition(
+                self.expiry.view(),
+                self.bounds,
+                low.map(|v| v.0),
+                high.map(|v| v.0),
+            )
+            .map_err(python_error)?;
+        Ok(Self {
+            expiry: self.expiry.clone(),
+            coordinate: self.coordinate,
+            bounds: Some(bounds),
+        })
+    }
+
+    fn mean(&self) -> PyResult<f64> {
+        self.view().mean().map_err(python_error)
+    }
+
+    fn mode(&self) -> PyResult<Option<f64>> {
+        self.view().mode().map_err(python_error)
+    }
+
+    fn moments(&self) -> PyResult<Moments> {
+        let m = self.view().moments().map_err(python_error)?;
+        Ok(Moments {
+            mean: m.mean,
+            variance: m.variance,
+            skewness: m.skewness,
+            excess_kurtosis: m.excess_kurtosis,
+        })
+    }
+
+    fn densities(&self, values: &Bound<'_, PyAny>) -> PyResult<Vec<f64>> {
+        Ok(self.view().densities(&grid(values, "values")?))
+    }
+
+    fn cdfs(&self, values: &Bound<'_, PyAny>) -> PyResult<Vec<f64>> {
+        Ok(self.view().cdfs(&grid(values, "values")?))
+    }
+
+    fn probs_above(&self, values: &Bound<'_, PyAny>) -> PyResult<Vec<f64>> {
+        Ok(self.view().probs_above(&grid(values, "values")?))
+    }
+
+    fn quantiles(&self, probs: &Bound<'_, PyAny>) -> PyResult<Vec<Option<f64>>> {
+        Ok(self.view().quantiles(&grid(probs, "probs")?))
     }
 }

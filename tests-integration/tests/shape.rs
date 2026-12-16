@@ -81,6 +81,7 @@ fn put_wing_alone_leaves_room_for_the_peak_below_the_forward() -> Result<()> {
     assert_eq!(fit.diagnostics.quote_fit.within_one_tick_pct, 100.0);
     let dist = fit.surface.expiry(0).unwrap().distribution();
     let mode = 100.0 * (-1.5 * variance).exp();
+    assert!(dist.density(dist.mode()?.unwrap()) >= dist.density(mode));
     assert!(dist.density(mode) > dist.density(75.0));
     assert!(dist.density(mode) > dist.density(100.0));
     Ok(())
@@ -188,6 +189,10 @@ fn event_quotes_keep_both_peaks_even_on_a_sparse_grid() -> Result<()> {
         let expiry = fit.surface.expiry(0).unwrap();
         let dist = expiry.distribution();
         assert_eq!(modes(expiry), 2, "sparse={sparse}");
+        let peak = dist.density(dist.mode()?.unwrap());
+        for i in 0..=480 {
+            assert!(peak >= dist.density(76. + 0.1 * f64::from(i)));
+        }
         for k in [86.0, 114.0] {
             assert!(
                 dist.density(k) > 2.0 * dist.density(100.0),

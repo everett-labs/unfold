@@ -519,6 +519,77 @@ mod tests {
     }
 
     #[test]
+    fn flat_power_wing_has_no_leftmost_point_at_zero() -> crate::Result<()> {
+        let surface = single(triangle_with_put(2., 0.01));
+        let wing = surface
+            .expiry(0)
+            .unwrap()
+            .distribution()
+            .normalized()
+            .condition(..0.4)?;
+        assert_eq!(wing.mode()?, None);
+        assert_eq!(wing.condition(0.1..)?.mode()?, Some(0.1));
+        assert!(wing.condition(0.4..).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn log_mode_is_the_vertex_between_knots() -> crate::Result<()> {
+        // On [1/2,3/2] the log density is proportional to x*(3/2-x).
+        let surface = single(Curve::from_pieces(
+            vec![0.5, 1.5],
+            vec![[0., 0., 0.5, -1. / 6.]],
+            0.,
+            0.,
+            2.,
+            1.,
+        ));
+        let view = surface.expiry(0).unwrap().distribution().log_returns();
+        let mode = view.mode()?.unwrap();
+        assert_abs_diff_eq!(mode, 0.75f64.ln(), epsilon = 1e-14);
+        for knot in [0.5f64, 1.5] {
+            assert!(view.density(mode) > view.density(knot.ln()));
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn log_wing_quadrature_resolves_extreme_decay_rates() -> crate::Result<()> {
+        // For tiny rates log(X)+log(rate) tends to log(Exp(1)).
+        // For large rates rate*(X-2) is Exp(1) and log is locally linear.
+        for rate in [1e-14, 1e14] {
+            let surface = single(Curve::from_pieces(
+                vec![0.5, 1.5],
+                vec![[0.; 4]],
+                0.,
+                0.01,
+                2.,
+                rate,
+            ));
+            let m = surface
+                .expiry(0)
+                .unwrap()
+                .distribution()
+                .normalized()
+                .condition(2.0..)?
+                .log_returns()
+                .moments()?;
+            if rate < 1. {
+                assert_abs_diff_eq!(m.mean + rate.ln(), -0.5772156649015329, epsilon = 1e-10);
+                assert_abs_diff_eq!(
+                    m.variance,
+                    std::f64::consts::PI.powi(2) / 6.,
+                    epsilon = 1e-9
+                );
+            } else {
+                assert_abs_diff_eq!(m.variance * (2. * rate).powi(2), 1., epsilon = 1e-11);
+                assert_abs_diff_eq!(m.skewness.unwrap(), 2., epsilon = 1e-11);
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
     fn a_negative_singular_put_tail_fails_even_when_the_join_passes() -> crate::Result<()> {
         // With power 3/2 the density grows like 1/sqrt(x) toward zero.
         // Every join discrepancy here is smaller than the audit tolerance.
@@ -542,8 +613,12 @@ mod tests {
             if put < -SOLVER_TOL {
                 assert!(price.is_err());
                 assert!(expiry.distribution().normalized().density(5e-11) < -1e-6);
+                assert!(expiry.distribution().condition(..).is_err());
+                assert!(expiry.distribution().moments().is_err());
             } else {
                 assert_eq!(price?, put.max(0.0));
+                expiry.distribution().condition(..)?;
+                expiry.distribution().moments()?;
             }
         }
         Ok(())
@@ -560,6 +635,23 @@ mod tests {
         let j = fit.surface.n_expiries() - 1;
         let expiry = fit.surface.expiry(j).unwrap();
         let dist = expiry.distribution().normalized();
+        assert_eq!(dist.mode()?, None);
+        // A finite, excluded wing peak still dominates the interior maximum.
+        let low = 1e-20;
+        assert!(dist.density(low) > dist.density(1.));
+        assert_eq!(dist.condition(low..)?.mode()?, Some(low));
+        assert_eq!(
+            dist.condition((std::ops::Bound::Excluded(low), std::ops::Bound::Unbounded))?
+                .mode()?,
+            None
+        );
+        for view in [dist.log_returns(), dist.condition(0.01..)?] {
+            let peak = view.density(view.mode()?.unwrap());
+            assert!(peak > 0.);
+            for i in -500..=500 {
+                assert!(peak >= view.density(f64::from(i) / 100.));
+            }
+        }
         let pricer = expiry.pricer().normalized();
         let grid = fit.surface.curve(j).breaks();
         let last = grid.len() - 1;
@@ -672,13 +764,16 @@ mod tests {
             // At the right join the density is rate² times the premium.
             let report = audit_surface(&surface, None, 16.0 * SOLVER_TOL, 0.0)?;
             assert_eq!(report.passed, premium >= -SOLVER_TOL);
+            let dist = expiry.distribution().normalized();
+            assert!(dist.condition(..0.5).is_err());
+            assert!(dist.condition(1.5..).is_err());
+            dist.condition(0.5..1.5)?;
             for (kind, x) in [(Put, 0.5), (Call, 1.75)] {
                 let price = pricer.european_price(kind, x);
                 if premium < -SOLVER_TOL {
                     assert!(price.is_err());
                 } else {
                     assert_eq!(price?, 0.0);
-                    let dist = expiry.distribution().normalized();
                     assert_eq!(dist.density(x), 0.0);
                     assert_eq!(dist.prob_between(1.5, 2.0), 0.0);
                 }

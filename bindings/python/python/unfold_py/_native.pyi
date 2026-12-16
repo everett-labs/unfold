@@ -11,7 +11,7 @@ from ._types import (
     SelectedEvaluation,
 )
 
-__all__ = ["Distribution", "Expiry", "Pricer", "Surface", "unfold"]
+__all__ = ["Distribution", "Expiry", "Moments", "Pricer", "Surface", "unfold"]
 
 def unfold(chain: OptionChain) -> tuple[Surface, dict[str, Any], dict[str, Any] | None]:
     """Fit with core defaults and return the surface, diagnostics dict and optional audit dict."""
@@ -177,6 +177,17 @@ class Pricer:
         """Return price minus european_price in this view's units, zero for European exercise."""
 
 @final
+class Moments:
+    @property
+    def mean(self) -> float: ...
+    @property
+    def variance(self) -> float: ...
+    @property
+    def skewness(self) -> float | None: ...
+    @property
+    def excess_kurtosis(self) -> float | None: ...
+
+@final
 class Distribution:
     """The risk-neutral distribution of terminal price, price relative to forward or log return."""
 
@@ -207,3 +218,12 @@ class Distribution:
 
     def quantile(self, p: float) -> float | None:
         """Return the quantile in this view's units, or None unless 0 < p < 1."""
+
+    def condition(self, low: float | None = None, high: float | None = None) -> Distribution: ...
+    def mean(self) -> float: ...
+    def moments(self) -> Moments: ...
+    def mode(self) -> float | None: ...
+    def densities(self, values: Iterable[float]) -> list[float]: ...
+    def cdfs(self, values: Iterable[float]) -> list[float]: ...
+    def probs_above(self, values: Iterable[float]) -> list[float]: ...
+    def quantiles(self, probs: Iterable[float]) -> list[float | None]: ...

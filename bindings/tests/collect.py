@@ -165,7 +165,12 @@ def collect(data):
         "tinySelectedPoint": error(lambda: e.evaluate([100, math.ulp(0.0)], fields=["density"])),
         "emptyFieldsBadPoint": error(lambda: e.evaluate([100, 0], fields=[])),
     }
+    view = e.distribution.normalized().condition(0.9, 1.1).log_returns()
+    m = view.moments()
+    grid = [0.05, -0.03, 0.05]
     return {
+        "statistics": [view.mean(), view.mode(), m.mean, m.variance, m.skewness, m.excess_kurtosis,
+                       *view.densities(grid), *view.cdfs(grid), *view.probs_above(grid), *view.quantiles(grid)],
         "python": sys.version.split()[0], "target": target(), **summary(fit),
         "editedSummary": summary(edited),
         "carry": asdict(fit.surface.carry), "pricing": queries(e, data["point"]),
