@@ -35,6 +35,7 @@ pub(crate) use spline::Curve;
 pub(crate) use spline::stationary;
 pub(crate) use spline::violations;
 pub use surface::Surface;
+pub use surface::snapshot::SurfaceSnapshot;
 
 use crate::american::TerminalPrices;
 use crate::black::normalized_call_from_w;

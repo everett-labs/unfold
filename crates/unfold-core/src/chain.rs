@@ -291,13 +291,16 @@ impl OptionKind {
 }
 
 // serde_json would encode NaN and infinity as null, indistinguishable from a missing quote.
-fn serialize_finite<T, S>(value: &T, serializer: S) -> std::result::Result<S::Ok, S::Error>
+pub(crate) fn serialize_finite<T, S>(
+    value: &T,
+    serializer: S,
+) -> std::result::Result<S::Ok, S::Error>
 where
     T: Copy + Into<Option<f64>> + Serialize,
     S: Serializer,
 {
     if (*value).into().is_some_and(|x| !x.is_finite()) {
-        return Err(S::Error::custom("non-finite option chain value"));
+        return Err(S::Error::custom("non-finite floating-point value"));
     }
     value.serialize(serializer)
 }

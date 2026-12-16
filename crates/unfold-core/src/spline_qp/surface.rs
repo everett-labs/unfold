@@ -16,6 +16,8 @@
 //! spline directly. Anchors, the American tree and smoothed IV each need a
 //! different continuation where observed time value vanishes.
 
+pub(crate) mod snapshot;
+
 use std::sync::OnceLock;
 
 use super::Curve;
