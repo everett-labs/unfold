@@ -53,31 +53,15 @@ pub(super) fn estimate(
     }
     fill_missing(&times, &mut forwards, &mut sources, chain.spot_ref)?;
 
-    // D = 1 is the pricing convention. The public curve leaves unidentifiable
-    // rates and discounts absent.
-    let s0 = chain.spot_ref.unwrap_or(forwards[0]);
-    let yields: Vec<_> = forwards
-        .iter()
-        .zip(&times)
-        .map(|(&forward, &t)| -(forward / s0).max(1e-12).ln() / t.max(1e-8))
-        .collect();
-    Ok(CarryCurve {
-        deliveries: vec![None; n],
+    Ok(super::CarryInputs {
+        spec: chain.spec,
         calendar: chain.calendar.clone(),
         expiries,
         times,
-        d: vec![1.0; n],
-        a: forwards.clone(),
-        f: forwards,
-        r: vec![0.0; n],
-        q: yields.clone(),
-        q_cont: yields,
-        s0,
-        dividends: None,
-        spec: chain.spec,
-        spot: chain.spot_ref,
+        forwards,
         sources,
-    })
+    }
+    .inverse(chain.spot_ref))
 }
 
 #[derive(Clone, Copy)]

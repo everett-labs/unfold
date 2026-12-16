@@ -144,21 +144,33 @@ impl DividendSchedule {
     fn new(times: &[f64], discounts: &[f64], mut pv_steps: Vec<f64>, spot: f64) -> Self {
         // Preserve solver coordinates for damping. Apply the reporting
         // threshold only to the schedule used for pricing and yields.
-        let cumulative = |steps: &[f64]| {
-            steps
-                .iter()
-                .scan(0., |sum, &v| {
-                    *sum += v;
-                    Some(*sum)
-                })
-                .collect::<Vec<_>>()
-        };
-        let raw = cumulative(&pv_steps);
+        let raw = Self::cumulative(&pv_steps);
         for step in &mut pv_steps {
             if *step < 5e-4 * spot {
                 *step = 0.;
             }
         }
+        let published = Self::cumulative(&pv_steps);
+        Self::build(times, discounts, pv_steps, raw, published)
+    }
+
+    fn cumulative(steps: &[f64]) -> Vec<f64> {
+        steps
+            .iter()
+            .scan(0., |sum, &v| {
+                *sum += v;
+                Some(*sum)
+            })
+            .collect::<Vec<_>>()
+    }
+
+    fn build(
+        times: &[f64],
+        discounts: &[f64],
+        pv_steps: Vec<f64>,
+        raw: Vec<f64>,
+        published: Vec<f64>,
+    ) -> Self {
         let mut events = Vec::new();
         for (j, &present_value) in pv_steps.iter().enumerate() {
             if present_value == 0.0 {
@@ -186,7 +198,7 @@ impl DividendSchedule {
         }
         Self {
             cumulative: raw,
-            published: cumulative(&pv_steps),
+            published,
             pv_steps,
             events,
         }
@@ -778,40 +790,115 @@ fn linear_curve(
     } = estimates;
     let dividends = (!spec.is_futures())
         .then(|| DividendSchedule::new(&times, &discounts, dividend_steps, spot));
-    let rates: Vec<_> = discounts
+    let deliveries = chain
+        .expiries
         .iter()
-        .zip(&times)
-        .map(|(&d, &t)| -d.max(1e-12).ln() / t)
+        .map(|e| e.delivery.map(str::to_owned))
         .collect();
-
-    // For futures there is no common spot. Starting at F₀ with q = r
-    // keeps the tree's expected futures price constant.
-    let (initial, yields, continuous_yields) = if let Some(schedule) = &dividends {
-        let (total, continuous) = implied_yields(&times, &prepaid, &schedule.pv_steps, spot);
-        (spot, total, continuous)
-    } else {
-        (forwards[0], rates.clone(), rates.clone())
-    };
-    CarryCurve {
-        deliveries: chain
-            .expiries
-            .iter()
-            .map(|e| e.delivery.map(str::to_owned))
-            .collect(),
+    CarryInputs {
+        spec,
         calendar: chain.calendar.clone(),
         expiries,
         times,
-        d: discounts,
-        a: prepaid,
-        f: forwards,
-        r: rates,
-        q: yields,
-        s0: initial,
-        dividends,
-        q_cont: continuous_yields,
-        spec,
-        spot: (!spec.is_futures()).then_some(spot),
+        forwards,
         sources,
+    }
+    .linear(deliveries, discounts, prepaid, spot, dividends)
+}
+
+struct CarryInputs {
+    spec: ContractSpec,
+    calendar: DeliveryCalendar,
+    expiries: Vec<Option<String>>,
+    times: Vec<f64>,
+    forwards: Vec<f64>,
+    sources: Vec<CarrySource>,
+}
+
+impl CarryInputs {
+    fn inverse(self, spot: Option<f64>) -> CarryCurve {
+        let Self {
+            expiries,
+            times,
+            forwards,
+            sources,
+            ..
+        } = self;
+        let n = times.len();
+        // D = 1 is the pricing convention. The public curve leaves unidentifiable
+        // rates and discounts absent.
+        let s0 = spot.unwrap_or(forwards[0]);
+        let yields: Vec<_> = forwards
+            .iter()
+            .zip(&times)
+            .map(|(&forward, &t)| -(forward / s0).max(1e-12).ln() / t.max(1e-8))
+            .collect();
+        CarryCurve {
+            deliveries: vec![None; n],
+            calendar: self.calendar,
+            expiries,
+            times,
+            d: vec![1.0; n],
+            a: forwards.clone(),
+            f: forwards,
+            r: vec![0.0; n],
+            q: yields.clone(),
+            q_cont: yields,
+            s0,
+            dividends: None,
+            spec: self.spec,
+            spot,
+            sources,
+        }
+    }
+
+    fn linear(
+        self,
+        deliveries: Vec<Option<String>>,
+        discounts: Vec<f64>,
+        prepaid: Vec<f64>,
+        spot: f64,
+        dividends: Option<DividendSchedule>,
+    ) -> CarryCurve {
+        let Self {
+            spec,
+            calendar,
+            expiries,
+            times,
+            forwards,
+            sources,
+        } = self;
+        let rates: Vec<_> = discounts
+            .iter()
+            .zip(&times)
+            .map(|(&d, &t)| -d.max(1e-12).ln() / t)
+            .collect();
+
+        // For futures there is no common spot. Starting at F₀ with q = r
+        // keeps the tree's expected futures price constant.
+        let (initial, yields, continuous_yields) = if let Some(schedule) = &dividends {
+            let (total, continuous) = implied_yields(&times, &prepaid, &schedule.pv_steps, spot);
+            (spot, total, continuous)
+        } else {
+            (forwards[0], rates.clone(), rates.clone())
+        };
+        CarryCurve {
+            deliveries,
+            calendar,
+            expiries,
+            times,
+            d: discounts,
+            a: prepaid,
+            f: forwards,
+            r: rates,
+            q: yields,
+            s0: initial,
+            dividends,
+            q_cont: continuous_yields,
+            spec,
+            spot: (!spec.is_futures()).then_some(spot),
+            sources,
+        }
     }
 }
 

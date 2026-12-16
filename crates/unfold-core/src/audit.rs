@@ -232,6 +232,120 @@ pub(crate) fn audit_validated(
 
 /// Differentiate the actual price polynomials and integrate the raw
 /// density. Using the query CDF here would hide mass and convexity errors.
+pub(crate) struct CurveMeasurement {
+    pub all_finite: bool,
+    pub unbounded_negative_left_tail: bool,
+    pub join_price_error: f64,
+    pub join_slope_error: f64,
+    pub join_density_error: f64,
+    pub min_premium: f64,
+    pub min_slope: f64,
+    pub max_slope: f64,
+    pub min_density: f64,
+    pub mass: f64,
+    pub mean: f64,
+}
+
+pub(crate) fn measure_curve(curve: &crate::spline_qp::Curve) -> CurveMeasurement {
+    let mut all_finite = true;
+    let mut join_price_error = 0.0_f64;
+    let mut join_slope_error = 0.0_f64;
+    let mut join_density_error = 0.0_f64;
+    let mut min_premium = 0.0_f64;
+    let mut min_slope = -1.0_f64;
+    let mut max_slope = 0.0_f64;
+    let mut min_density = f64::INFINITY;
+    let grid = curve.breaks();
+    let (l, r) = (grid[0], grid[grid.len() - 1]);
+    let (power, rate) = curve.tails();
+    let left = power * curve.put / l;
+    // Curve::eval multiplies the decayed premium by rate twice in this
+    // order. Finiteness at the join bounds both products everywhere to its right.
+    let right = rate * curve.right;
+    let mut mass = left + right;
+    let mut mean = (power - 1.0) * curve.put + curve.right * (1.0 + rate * r);
+
+    // The power-law put and exponential call have monotone derivatives
+    // outside the joins, so their extrema are at the joins or limits.
+    // For power below two, x^(power - 2) diverges at zero. Even a
+    // negative put within solver tolerance makes density unbounded below.
+    let unbounded_negative_left_tail = power < 2. && curve.put < 0.;
+    // The grid straddles the forward. The smallest tail premiums
+    // are therefore attained at the joins or at the zero limits.
+    min_premium = min_premium.min(curve.put).min(curve.right);
+    let tails = [
+        (l, 1.0 - l + curve.put, left - 1.0, left * (power - 1.0) / l),
+        (r, curve.right, -right, rate * right),
+    ];
+    for (x, call, slope, density) in tails {
+        all_finite &= [call, slope, density].into_iter().all(f64::is_finite);
+        let error = |a: f64, b: f64| {
+            let delta = (a - b).abs();
+            if delta.is_finite() {
+                delta
+            } else {
+                f64::INFINITY
+            }
+        };
+        join_price_error = join_price_error.max(error(curve.call(x), call));
+        join_slope_error = join_slope_error.max(error(curve.slope(x), slope));
+        join_density_error = join_density_error.max(error(curve.density(x), density));
+        min_slope = min_slope.min(slope);
+        max_slope = max_slope.max(slope);
+        min_density = min_density.min(density);
+    }
+
+    for (knots, &[a, b, c, d]) in grid.windows(2).zip(&curve.pieces) {
+        let h = knots[1] - knots[0];
+        let f0 = 2.0 * c / (h * h);
+        let f1 = (2.0 * c + 6.0 * d) / (h * h);
+        all_finite &= f0.is_finite() && f1.is_finite();
+        // Slopes within tolerance can still let time value dip below
+        // zero between knots. Check extrema of call and parity put.
+        for u in [0.0, 1.0].into_iter().chain(
+            [b, b + h]
+                .into_iter()
+                .flat_map(|s| stationary(3.0 * d, 2.0 * c, s))
+                .filter(|&u| u > 0.0 && u < 1.0),
+        ) {
+            let call = ((d * u + c) * u + b) * u + a;
+            let put = call - (1.0 - (knots[0] + h * u));
+            all_finite &= call.is_finite() && put.is_finite();
+            min_premium = min_premium.min(call).min(put);
+        }
+        min_density = min_density.min(f0).min(f1);
+        // A quadratic slope can turn only at a zero of the linear density.
+        let turn = if d == 0.0 {
+            None
+        } else {
+            let u = -c / (3.0 * d);
+            (u > 0.0 && u < 1.0).then_some(u)
+        };
+        for u in [0.0, 1.0].into_iter().chain(turn) {
+            let slope = (b + (2.0 * c + 3.0 * d * u) * u) / h;
+            all_finite &= slope.is_finite();
+            min_slope = min_slope.min(slope);
+            max_slope = max_slope.max(slope);
+        }
+        let area = h * (f0 + f1) / 2.0;
+        mass += area;
+        mean += knots[0] * area + h * h * (f0 + 2.0 * f1) / 6.0;
+    }
+    CurveMeasurement {
+        all_finite,
+        unbounded_negative_left_tail,
+        join_price_error,
+        join_slope_error,
+        join_density_error,
+        min_premium,
+        min_slope,
+        max_slope,
+        min_density,
+        mass,
+        mean,
+    }
+}
+
 fn audit_curves(surface: &Surface, tolerance: f64) -> (ShapeAudit, DistributionAudit) {
     let mut all_finite = true;
     let mut tails_valid = true;
@@ -244,72 +358,16 @@ fn audit_curves(surface: &Surface, tolerance: f64) -> (ShapeAudit, DistributionA
 
     for j in 0..surface.n_expiries() {
         let curve = surface.curve(j);
-        let grid = curve.breaks();
-        let (l, r) = (grid[0], grid[grid.len() - 1]);
-        let (power, rate) = curve.tails();
-        let left = power * curve.put / l;
-        let right = rate * curve.right;
-        let mut mass = left + right;
-        let mut mean = (power - 1.0) * curve.put + curve.right * (1.0 + rate * r);
-
-        // The power-law put and exponential call have monotone derivatives
-        // outside the joins, so their extrema are at the joins or limits.
-        // For power below two, x^(power - 2) diverges at zero. Even a
-        // negative put within solver tolerance makes density unbounded below.
-        tails_valid &= power >= 2.0 || curve.put >= 0.0;
-        // The grid straddles the forward. The smallest tail premiums
-        // are therefore attained at the joins or at the zero limits.
-        min_premium = min_premium.min(curve.put).min(curve.right);
-        let tails = [
-            (l, 1.0 - l + curve.put, left - 1.0, left * (power - 1.0) / l),
-            (r, curve.right, -right, rate * right),
-        ];
-        for (x, call, slope, density) in tails {
-            all_finite &= [call, slope, density].into_iter().all(f64::is_finite);
-            tails_valid &= (curve.call(x) - call).abs() <= tolerance
-                && (curve.slope(x) - slope).abs() <= tolerance
-                && (curve.density(x) - density).abs() <= tolerance;
-            min_slope = min_slope.min(slope);
-            max_slope = max_slope.max(slope);
-            min_density = min_density.min(density);
-        }
-
-        for (knots, &[a, b, c, d]) in grid.windows(2).zip(&curve.pieces) {
-            let h = knots[1] - knots[0];
-            let f0 = 2.0 * c / (h * h);
-            let f1 = (2.0 * c + 6.0 * d) / (h * h);
-            all_finite &= f0.is_finite() && f1.is_finite();
-            // Slopes within tolerance can still let time value dip below
-            // zero between knots. Check extrema of call and parity put.
-            for u in [0.0, 1.0].into_iter().chain(
-                [b, b + h]
-                    .into_iter()
-                    .flat_map(|s| stationary(3.0 * d, 2.0 * c, s))
-                    .filter(|&u| u > 0.0 && u < 1.0),
-            ) {
-                let call = ((d * u + c) * u + b) * u + a;
-                let put = call - (1.0 - (knots[0] + h * u));
-                all_finite &= call.is_finite() && put.is_finite();
-                min_premium = min_premium.min(call).min(put);
-            }
-            min_density = min_density.min(f0).min(f1);
-            // A quadratic slope can turn only at a zero of the linear density.
-            let turn = if d == 0.0 {
-                None
-            } else {
-                let u = -c / (3.0 * d);
-                (u > 0.0 && u < 1.0).then_some(u)
-            };
-            for u in [0.0, 1.0].into_iter().chain(turn) {
-                let slope = (b + (2.0 * c + 3.0 * d * u) * u) / h;
-                all_finite &= slope.is_finite();
-                min_slope = min_slope.min(slope);
-                max_slope = max_slope.max(slope);
-            }
-            let area = h * (f0 + f1) / 2.0;
-            mass += area;
-            mean += knots[0] * area + h * h * (f0 + 2.0 * f1) / 6.0;
-        }
+        let measured = measure_curve(curve);
+        all_finite &= measured.all_finite;
+        tails_valid &= !measured.unbounded_negative_left_tail
+            && measured.join_price_error <= tolerance
+            && measured.join_slope_error <= tolerance
+            && measured.join_density_error <= tolerance;
+        min_premium = min_premium.min(measured.min_premium);
+        min_density = min_density.min(measured.min_density);
+        min_slope = min_slope.min(measured.min_slope);
+        max_slope = max_slope.max(measured.max_slope);
         // f64::max discards NaNs, so fail explicitly on an invalid integral.
         let error = |v: f64| {
             if v.is_finite() {
@@ -318,8 +376,8 @@ fn audit_curves(surface: &Surface, tolerance: f64) -> (ShapeAudit, DistributionA
                 f64::INFINITY
             }
         };
-        max_mass_error = max_mass_error.max(error(mass));
-        max_mean_error = max_mean_error.max(error(mean));
+        max_mass_error = max_mass_error.max(error(measured.mass));
+        max_mean_error = max_mean_error.max(error(measured.mean));
     }
     let max_butterfly_violation = (-min_density).max(0.0);
     let resolved_min_density = resolve_density(min_density);
