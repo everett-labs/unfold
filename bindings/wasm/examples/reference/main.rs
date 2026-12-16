@@ -152,7 +152,27 @@ fn checks(chain: &OptionChain, original: &Fit) -> unfold_core::Result<Value> {
         .unwrap()
         .append(pricing::errors(e).as_object_mut().unwrap());
     let d = e.distribution();
+    let view = d.normalized().condition(0.9..1.1)?.log_returns();
+    let m = view.moments()?;
+    let grid = [0.05, -0.03, 0.05];
+    let mut statistics = vec![
+        Some(view.mean()?),
+        view.mode()?,
+        Some(m.mean),
+        Some(m.variance),
+        m.skewness,
+        m.excess_kurtosis,
+    ];
+    for batch in [
+        view.densities(&grid),
+        view.cdfs(&grid),
+        view.probs_above(&grid),
+    ] {
+        statistics.extend(batch.into_iter().map(Some));
+    }
+    statistics.extend(view.quantiles(&grid));
     let edges = json!({
+        "statistics":statistics,
         "smoothedWing": e.iv_smoothed(1.0)?,
         "ratioZeroPrices": e.pricer().normalized().prices(&[(Call, 0.), (Put, 0.)])?,
         "logAtForward": e.pricer().log_moneyness().price(Put, 0.)?,
