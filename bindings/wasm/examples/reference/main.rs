@@ -110,7 +110,8 @@ fn summary(fit: &Fit) -> Value {
     })
 }
 
-fn checks(chain: &OptionChain, e: Expiry<'_>) -> unfold_core::Result<Value> {
+fn checks(chain: &OptionChain, original: &Fit) -> unfold_core::Result<Value> {
+    let e = original.surface.expiry(0).unwrap();
     let fail = |change: fn(&mut OptionChain)| {
         let mut input = chain.clone();
         change(&mut input);
@@ -178,7 +179,25 @@ fn checks(chain: &OptionChain, e: Expiry<'_>) -> unfold_core::Result<Value> {
     edited.expiries[0].quotes[4] = Quote::call(100.0, 4.30, 4.40);
     let fit = unfold(&edited)?;
     let updated = fit.surface.expiry(0).unwrap();
+    let mut config = unfold_core::FitConfig {
+        quote_selection: unfold_core::QuoteSelection::OtmOnly,
+        run_audit: false,
+        ..Default::default()
+    };
+    config.spline.max_intervals = 16;
+    config.spline.anchor_weight = 2.0;
+    let engine = unfold_core::Engine::new(config)?;
+    let first = engine.fit(chain)?;
+    let next = engine.fit_anchored(&edited, &first.surface)?;
     Ok(json!({
+        "overrides": {
+            "audit": next.audit,
+            "standalone": unfold_core::audit_surface(&next.surface, None, 1e-6, 1e-3)?.shape,
+            "selected": next.diagnostics.quote_fit.n_evaluated_quotes,
+            "price": next.surface.expiry(0).unwrap().price(Call, 102.5)?,
+            "score": unfold_core::score_quotes(&original.surface, &edited, 1e-4)?,
+            "relaxed": unfold_core::score_quotes(&original.surface, &edited, 100.0)?,
+        },
         "errors": errors,
         "edges": edges, "selected": selected, "editedSummary": summary(&fit),
         "edited": values(updated, 102.5)?,
@@ -284,7 +303,7 @@ fn main() {
             std::env::consts::OS
         ));
         oracle["summary"] = summary(&fit);
-        oracle["checks"] = checks(&chain, e).unwrap();
+        oracle["checks"] = checks(&chain, &fit).unwrap();
         oracle["carry"] = pricing::carry(fit.surface.carry());
         oracle["pricing"] = pricing::queries(e, 102.5).unwrap();
         fixtures(&mut oracle).unwrap();

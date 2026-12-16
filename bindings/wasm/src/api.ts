@@ -3,6 +3,7 @@ import { type ContractSpec, type OptionChain, checkShape } from "./chain.js";
 import { type Evaluation, type EvaluationField, type StrikeGrid, evaluateGrid } from "./evaluate.js";
 import { type Pricer, type PricerOptions, type Pricing, pricer } from "./pricer.js";
 import type { AuditReport, Diagnostics } from "./reports.js";
+import { invalid, record } from "./validation.js";
 import { type Query, invoke } from "./runtime.js";
 
 export type { CarryCurve, CarrySource, ImpliedDividend } from "./carry.js";
@@ -148,15 +149,92 @@ function distribution(query: Query, coordinate = "price"): Distribution {
 
 const cleanup = new FinalizationRegistry<number>(id => invoke("free", id));
 
-/**
- * Fit an option chain synchronously with the defaults from `unfold-core`.
- * Await `init()` first and call `fit.free()` when finished with the surface.
- *
- * @throws {@link UnfoldError} if validation or fitting fails.
- */
-export function unfold(chain: OptionChain): Fit {
+export interface FitConfig {
+  quote_selection?: "all" | "otm_only" | "contract_default";
+  carry?: { allow_negative_rates?: boolean; max_rate?: number };
+  american?: { max_iterations?: number; tolerance_ticks?: number; min_tree_steps?: number };
+  spline?: {
+    max_intervals?: number;
+    density_smooth?: number;
+    tenor_smooth?: number;
+    noise_floor_vp?: number;
+    anchor_weight?: number;
+    solver_tol?: number;
+    max_cal_refinements?: number;
+    left_tail_alpha?: number | null;
+    right_tail_lambda?: number | null;
+  };
+  run_audit?: boolean;
+}
+
+export type QuoteFitMetrics = Diagnostics["quote_fit"];
+
+const handles = new WeakMap<Surface, () => number>();
+
+function surfaceId(surface: Surface): number {
+  const handle = handles.get(surface);
+  if (!handle) invalid("Expected a Surface from this module");
+  return handle();
+}
+
+function only(options: object, keys: string[], path = "options") {
+  record(options, path);
+  for (const key of Object.keys(options)) {
+    if (!keys.includes(key)) invalid(`Unknown field ${path}.${key}`);
+  }
+}
+
+/** Include the chain to check quoted strikes in the American calendar audit. */
+export function auditSurface(surface: Surface, options: {
+  chain?: OptionChain; tol?: number; american_tol?: number;
+} = {}): AuditReport {
+  only(options, ["chain", "tol", "american_tol"]);
+  const { chain, tol, american_tol } = options;
+  if (chain !== undefined) checkShape(chain);
+  if (tol !== undefined && typeof tol !== "number") invalid("tol must be a number");
+  if (american_tol !== undefined && typeof american_tol !== "number") invalid("american_tol must be a number");
+  return invoke({ audit: { chain, tol, american_tol } }, surfaceId(surface));
+}
+
+/** Score selected spreads with extra slack in ticks for the two percentages. */
+export function scoreQuotes(surface: Surface, chain: OptionChain, options: {
+  tol_ticks?: number;
+} = {}): QuoteFitMetrics {
+  only(options, ["tol_ticks"]);
   checkShape(chain);
-  const { id, diagnostics, audit, expiries, spec, quote_selection, carry } = invoke<Summary>({ fit: chain });
+  const { tol_ticks } = options;
+  if (tol_ticks !== undefined && typeof tol_ticks !== "number") invalid("tol_ticks must be a number");
+  return invoke({ scoreQuotes: { chain, tol_ticks } }, surfaceId(surface));
+}
+
+/**
+ * Fit synchronously. An anchor requires a positive spline.anchor_weight and matching specs.
+ * Await init() first and call fit.free() when finished.
+ */
+export function unfold(chain: OptionChain, options: { config?: FitConfig; anchor?: Surface } = {}): Fit {
+  only(options, ["config", "anchor"]);
+  checkShape(chain);
+  const { config, anchor } = options;
+  if (config !== undefined) {
+    // MessagePack omits undefined values, so check field names before encoding.
+    only(config, ["quote_selection", "carry", "american", "spline", "run_audit"], "config");
+    const { carry, american, spline } = config;
+    if (carry !== undefined) only(carry, ["allow_negative_rates", "max_rate"], "config.carry");
+    if (american !== undefined) {
+      only(american, ["max_iterations", "tolerance_ticks", "min_tree_steps"], "config.american");
+    }
+    if (spline !== undefined) {
+      only(spline, [
+        "max_intervals", "density_smooth", "tenor_smooth", "noise_floor_vp", "anchor_weight",
+        "solver_tol", "max_cal_refinements", "left_tail_alpha", "right_tail_lambda",
+      ], "config.spline");
+    }
+    if (config.quote_selection !== undefined && typeof config.quote_selection !== "string") {
+      invalid("config.quote_selection must be a string");
+    }
+  }
+  const anchorId = anchor === undefined ? 0 : surfaceId(anchor);
+  const { id, diagnostics, audit, expiries, spec, quote_selection, carry } = invoke<Summary>({ fit: { chain, config } }, anchorId);
   const curve = snapshot(carry);
 
   // The token is held by all borrowed views, including standalone pricers and distributions.
@@ -207,24 +285,26 @@ export function unfold(chain: OptionChain): Fit {
       evaluate,
     };
   }));
+  const surface: Surface = {
+    spec() { check(); return { ...spec }; },
+    quoteSelection() { check(); return quote_selection; },
+    carry() { check(); return curve; },
+    expiry(index) {
+      check();
+      return Number.isInteger(index) ? views[index] ?? null : null;
+    },
+    expiryByLabel(label) {
+      check();
+      if (typeof label !== "string") return null;
+      return views.find(e => e.label() === label) ?? null;
+    },
+    expiries() { check(); return views; },
+  };
+  handles.set(surface, () => { check(); return id; });
   return {
     diagnostics,
     audit,
-    surface: {
-      spec() { check(); return { ...spec }; },
-      quoteSelection() { check(); return quote_selection; },
-      carry() { check(); return curve; },
-      expiry(index) {
-        check();
-        return Number.isInteger(index) ? views[index] ?? null : null;
-      },
-      expiryByLabel(label) {
-        check();
-        if (typeof label !== "string") return null;
-        return views.find(e => e.label() === label) ?? null;
-      },
-      expiries() { check(); return views; },
-    },
+    surface,
     free() {
       if (token.freed) return;
       invoke("free", id);
