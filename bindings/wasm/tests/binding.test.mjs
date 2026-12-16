@@ -14,6 +14,26 @@ test("explicit initialization, native Rust parity and recovery from errors", asy
   compare(actual, native);
 });
 
+test("error indices are frozen input positions, empty for whole-chain and query errors", async () => {
+  await init();
+  const indices = expected => err => {
+    assert.ok(invalidInput(err));
+    assert.deepEqual(err.expiryIndices, expected);
+    assert.ok(Object.isFrozen(err.expiryIndices));
+    return true;
+  };
+  const [expiry] = input.expiries;
+  const expiries = [expiry, { ...expiry, maturity: 0.1 }, expiry];
+  assert.throws(() => unfold({ ...input, expiries }), indices([0, 2]));
+  assert.throws(() => unfold({ ...input, tick: 0 }), indices([]));
+  const fit = unfold(input);
+  try {
+    assert.throws(() => fit.surface.expiry(0).iv(-1), indices([]));
+  } finally {
+    fit.free();
+  }
+});
+
 test("borrowed views share a lifetime, copied results survive free and memory growth", async () => {
   await init();
   const f = unfold(input);

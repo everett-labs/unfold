@@ -19,7 +19,9 @@ use super::SplineConfig;
 use super::quotes::ExpiryObservations;
 use super::quotes::Observation;
 use crate::chain::DeliverySlice;
+use crate::chain::PreparedChain;
 use crate::error::Result;
+use crate::error::ResultContextExt;
 use crate::error::UnfoldError;
 use crate::statistics::median;
 
@@ -39,6 +41,7 @@ pub(super) struct Grid {
 
 impl DeliveryGrid {
     pub(super) fn build<'a>(
+        chain: &'a PreparedChain<'_>,
         group: DeliverySlice<'a, ExpiryObservations>,
         ticks: DeliverySlice<'a, f64>,
         cfg: &SplineConfig,
@@ -56,9 +59,13 @@ impl DeliveryGrid {
             for q in &expiry.rows {
                 let k = q.x.ln();
                 if !k.is_finite() {
-                    bail!(UnfoldError::invalid_input(format!(
-                        "invalid log strike at expiry {index}"
-                    )));
+                    let input_index = chain.expiries[index].input_index;
+                    bail!(
+                        UnfoldError::invalid_input(format!(
+                            "invalid log strike at expiry {input_index}"
+                        ))
+                        .with_expiry_indices([input_index])
+                    );
                 }
                 left = left.min(k - 0.12);
                 right = right.max(k + 0.14);
@@ -78,7 +85,10 @@ impl DeliveryGrid {
             .right_tail_lambda
             .unwrap_or_else(|| ((tail_elasticity(right, w) - 1.) / right.exp()).clamp(2., 35.));
         if !power.is_finite() || !rate.is_finite() {
-            bail!(UnfoldError::invalid_input("unresolved tail slopes"));
+            bail!(
+                UnfoldError::invalid_input("unresolved tail slopes")
+                    .with_expiry_indices(group.group().input_indices(chain))
+            );
         }
         let delivery = Self {
             left,
@@ -97,7 +107,10 @@ impl DeliveryGrid {
             .iter()
             .zip(ticks.iter())
             .map(move |((index, expiry), (_, &tick))| {
-                let grid = delivery.grid(index, expiry, max_intervals)?;
+                let input_index = chain.expiries[index].input_index;
+                let grid = delivery
+                    .grid(input_index, expiry, max_intervals)
+                    .at_expiries([input_index])?;
                 let tick = if expiry.rows.is_empty() {
                     finest_tick
                 } else {
@@ -109,7 +122,7 @@ impl DeliveryGrid {
 
     fn grid(
         &self,
-        index: usize,
+        input_index: usize,
         expiry: &ExpiryObservations,
         max_intervals: usize,
     ) -> Result<Grid> {
@@ -129,7 +142,7 @@ impl DeliveryGrid {
             || !knots.windows(2).all(|p| p[0] < p[1])
         {
             bail!(UnfoldError::invalid_input(format!(
-                "unresolved spline intervals at expiry {index}"
+                "unresolved spline intervals at expiry {input_index}"
             )));
         }
         Ok(Grid {

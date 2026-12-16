@@ -1,7 +1,7 @@
 import { UnfoldError } from "./runtime.js";
 
 export function invalid(message: string): never {
-  throw new UnfoldError({ kind: "InvalidInput", message, causes: [] });
+  throw new UnfoldError({ kind: "InvalidInput", message, causes: [], expiry_indices: [] });
 }
 
 // MessagePack can encode Rust structs as positional arrays. Only accept

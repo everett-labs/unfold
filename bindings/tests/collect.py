@@ -97,7 +97,7 @@ def error(fn):
     try:
         fn()
     except UnfoldError as err:
-        return dict(kind=err.kind, message=err.message, causes=err.causes)
+        return dict(kind=err.kind, message=err.message, causes=err.causes, expiry_indices=err.expiry_indices)
     raise AssertionError("Expected UnfoldError")
 
 
@@ -123,6 +123,20 @@ def collect(data):
         change(c, c["expiries"][0]["quotes"])
         return error(lambda: unfold(c))
 
+    def same_maturity(c, _):
+        expiry = c["expiries"][0]
+        c["expiries"] = [expiry, dict(expiry, maturity=0.1), expiry]
+
+    def missing_delivery_anchor(c, quotes):
+        c["spec"]["underlying"] = "futures"
+        expiry = c["expiries"][0]
+        calls = [q for q in quotes if q["kind"] == "call"]
+        c["expiries"] = [
+            dict(expiry, maturity=0.5, delivery="A", quotes=calls),
+            dict(expiry, maturity=0.1, delivery="B"),
+            dict(expiry, maturity=0.75, delivery="A", quotes=calls),
+        ]
+
     # Construct non-finite inputs and signed zero inside each runtime.
     normalized = e.pricer().normalized()
     log = e.pricer().log_moneyness()
@@ -146,7 +160,8 @@ def collect(data):
         "missing": fail(lambda c, q: q[2].update(bid=None, ask=None)),
         "nonfinite": fail(lambda c, q: q[6].update(ask=math.nan)),
         "duplicate": fail(lambda c, q: q.append(q[0])),
-        "sameMaturity": fail(lambda c, q: c["expiries"].append(c["expiries"][0])),
+        "sameMaturity": fail(same_maturity),
+        "missingDeliveryAnchor": fail(missing_delivery_anchor),
         "badSpec": fail(lambda c, q: c["spec"].update(exercise="american", settlement="inverse")),
         "solver": fail(lambda c, q: c["expiries"][0].update(quotes=[call(1e200, 1, 2), put(1e200, 1, 2)])),
         "negativeStrike": error(lambda: e.price("put", -1)),

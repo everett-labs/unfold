@@ -83,6 +83,9 @@ Run [quickstart.py](https://github.com/everett-labs/unfold/blob/main/bindings/py
   Fits use `unfold-core` defaults. See [docs.rs](https://docs.rs/unfold-core) for `FitConfig`, anchored fits, and model details.
 - **Errors** — `UnfoldError` exposes `kind`, `message`, and `causes`. Its subclasses are
   `InvalidInputError` (`ValueError`), `InsufficientQuotesError` (`ValueError`), and `SolverError` (`RuntimeError`).
+  `expiry_indices` is a tuple of the affected zero-based positions in the original
+  `chain["expiries"]`, sorted and deduplicated. The tuple is empty for whole-chain errors,
+  query errors, and input the Python binding rejects before core validation.
 
 ## Building from source
 

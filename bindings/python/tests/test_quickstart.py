@@ -262,6 +262,14 @@ class QuickstartTests(unittest.TestCase):
                     fit(**kwargs)
                 self.assertEqual(caught.exception.causes, ())
 
+    def test_error_indices_follow_input_order(self):
+        expiry = chain["expiries"][0]
+        with self.assert_invalid_input() as caught:
+            uf.unfold(dict(chain, expiries=[expiry, dict(expiry, maturity=0.1), expiry]))
+        indices = caught.exception.expiry_indices
+        self.assertEqual(indices, (0, 2))
+        self.assertTrue(all(type(i) is int for i in indices))
+
     def test_insufficient_quotes(self):
         # The only pair implies a non-positive forward, so carry has no anchor.
         with self.assertRaises(uf.InsufficientQuotesError) as carry:
@@ -273,6 +281,8 @@ class QuickstartTests(unittest.TestCase):
             self.assertIsInstance(err, uf.UnfoldError)
             self.assertEqual(err.kind, "InsufficientQuotes")
             self.assertTrue(err.message)
+        self.assertEqual(carry.exception.expiry_indices, ())
+        self.assertEqual(empty.exception.expiry_indices, ())
         self.assertTrue(carry.exception.causes)
         self.assertEqual(empty.exception.causes, ())
 
@@ -356,6 +366,7 @@ class QuickstartTests(unittest.TestCase):
         err = caught.exception
         self.assertIsInstance(err, uf.UnfoldError)
         self.assertIsInstance(err, ValueError)
+        self.assertEqual(err.expiry_indices, ())
         self.assertEqual(len(err.causes), 1)
         self.assertTrue(err.causes[0])
 

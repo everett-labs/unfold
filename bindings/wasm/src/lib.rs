@@ -60,6 +60,7 @@ fn invalid(message: impl ToString) -> Failure {
         kind: "InvalidInput".into(),
         message: message.to_string(),
         causes: vec![],
+        expiry_indices: vec![],
     }
 }
 

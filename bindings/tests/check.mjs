@@ -25,7 +25,7 @@ const py = JSON.parse(execFileSync(python, ["-I", "-B", fileURLToPath(new URL(".
 }));
 assert.equal(py.target, native.target,
   `Python (${py.target}) and Rust (${native.target}) must run on the same target. Check PYTHON and CARGO_BUILD_TARGET.`);
-assert.deepEqual(py.errors, native.checks.errors, "Python error kind, message and causes");
+assert.deepEqual(py.errors, native.checks.errors, "Python error kind, message, causes and expiry indices");
 assert.deepEqual(py.rejected, native.rejected.map(item => item.error), "Unsupported contract combinations");
 checkNative(py.overrides, native.checks.overrides, "Configured fit and score_quotes");
 checkSummary(py, native.summary, "Quick start");

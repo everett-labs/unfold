@@ -83,7 +83,10 @@ fn error<T>(result: unfold_core::Result<T>) -> Value {
             stack.pop();
         }
     }
-    json!({"kind":format!("{:?}", err.kind()), "message":err.message(), "causes":causes})
+    json!({
+        "kind": format!("{:?}", err.kind()), "message": err.message(),
+        "causes": causes, "expiry_indices": err.expiry_indices(),
+    })
 }
 
 fn plot(e: Expiry<'_>) -> unfold_core::Result<Vec<Value>> {
@@ -132,7 +135,22 @@ fn checks(chain: &OptionChain, original: &Fit) -> unfold_core::Result<Value> {
             let q = c.expiries[0].quotes[0].clone();
             c.expiries[0].quotes.push(q);
         }),
-        "sameMaturity": fail(|c| c.expiries.push(c.expiries[0].clone())),
+        "sameMaturity": fail(|c| {
+            c.expiries.resize(3, c.expiries[0].clone());
+            c.expiries[1].maturity = 0.1;
+        }),
+        "missingDeliveryAnchor": fail(|c| {
+            c.spec = ContractSpec::linear_futures(European, PremiumStyle::Upfront);
+            c.expiries.resize(3, c.expiries[0].clone());
+            c.expiries[0].maturity = 0.5;
+            c.expiries[1].maturity = 0.1;
+            c.expiries[2].maturity = 0.75;
+            for i in [0, 2] {
+                c.expiries[i].delivery = Some("A".into());
+                c.expiries[i].quotes.retain(|q| q.kind == Call);
+            }
+            c.expiries[1].delivery = Some("B".into());
+        }),
         "badSpec": error(ContractSpec::try_new(American, UnderlyingKind::Spot, SettlementKind::Inverse, PremiumStyle::Upfront)),
         // At this strike, squaring the scaled spread underflows in the carry fit.
         "solver": fail(|c| c.expiries[0].quotes = vec![

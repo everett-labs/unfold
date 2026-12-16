@@ -7,6 +7,7 @@ interface Failure {
   kind: ErrorKind;
   message: string;
   causes: string[];
+  expiry_indices?: number[];
 }
 
 /** A validation, fitting or query error. The inherited `message` describes the failure. */
@@ -15,12 +16,15 @@ export class UnfoldError extends Error {
   readonly kind: ErrorKind;
   /** Nested messages in depth-first order, or an empty array if there are none. */
   readonly causes: readonly string[];
+  /** Unique, ascending zero-based input expiry positions. Empty for whole-chain and query errors. */
+  readonly expiryIndices: readonly number[];
 
-  constructor({ kind, message, causes }: Failure) {
+  constructor({ kind, message, causes, expiry_indices = [] }: Failure) {
     super(message);
     this.name = "UnfoldError";
     this.kind = kind;
     this.causes = causes;
+    this.expiryIndices = Object.freeze([...expiry_indices]);
   }
 }
 

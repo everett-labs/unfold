@@ -24,6 +24,7 @@ use crate::chain::OptionChain;
 use crate::chain::OptionKind;
 use crate::chain::PreparedChain;
 use crate::error::Result;
+use crate::error::ResultContextExt;
 use crate::expiry::CalendarPricers;
 use crate::expiry::Expiry;
 use crate::expiry::resolve_density;
@@ -402,12 +403,14 @@ fn audit_american_calendar(
     // Match maturity, never the optional display label. Positive finite
     // strikes have the same ordering as their unsigned bit patterns.
     let mut listed = vec![BTreeSet::new(); surface.n_expiries()];
+    let mut inputs = vec![Vec::new(); surface.n_expiries()];
     for expiry in &chain.expiries {
         if let Some(j) = surface
             .maturities()
             .iter()
             .position(|&t| expiry.matches_maturity(t))
         {
+            inputs[j].push(expiry.input_index);
             listed[j].extend(
                 chain.rows[expiry.rows.clone()]
                     .iter()
@@ -422,7 +425,14 @@ fn audit_american_calendar(
             .map(|&bits| f64::from_bits(bits))
             .collect();
         if !common.is_empty() {
-            report.check_pair(j, earlier, later, &common, cache.as_deref_mut())?;
+            report.check_pair(
+                j,
+                earlier,
+                later,
+                [&inputs[j], &inputs[j + 1]],
+                &common,
+                cache.as_deref_mut(),
+            )?;
         }
     }
     report.passed = report
@@ -437,24 +447,27 @@ impl AmericanCalendarAudit {
         j: usize,
         earlier: Expiry<'_>,
         later: Expiry<'_>,
+        inputs: [&[usize]; 2],
         strikes: &[f64],
         mut cache: Option<&mut TerminalPrices>,
     ) -> Result<()> {
-        let near = CalendarPricers::new(earlier)?;
-        let far = CalendarPricers::new(later)?;
+        let near = CalendarPricers::new(earlier).at_expiries(inputs[0].iter().copied())?;
+        let far = CalendarPricers::new(later).at_expiries(inputs[1].iter().copied())?;
         self.checked_pairs += 1;
         let maximum = self.max_violation.get_or_insert(0.0);
         for kind in [OptionKind::Call, OptionKind::Put] {
             for &strike in strikes {
                 self.comparisons += 1;
-                let (price_lo, price_hi) = near.compare(
-                    &far,
-                    kind,
-                    strike,
-                    self.tolerance,
-                    *maximum,
-                    cache.as_deref_mut(),
-                )?;
+                let (price_lo, price_hi) = near
+                    .compare(
+                        &far,
+                        kind,
+                        strike,
+                        self.tolerance,
+                        *maximum,
+                        cache.as_deref_mut(),
+                    )
+                    .at_expiries(inputs.into_iter().flatten().copied())?;
                 let inversion = price_lo.value() - price_hi.value();
                 if inversion > *maximum {
                     *maximum = inversion;

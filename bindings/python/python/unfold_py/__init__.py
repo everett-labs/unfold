@@ -93,9 +93,12 @@ class UnfoldError(Exception):
 
     kind: ErrorKind
 
-    def __init__(self, message: str, causes: Iterable[str] = ()) -> None:
+    def __init__(
+        self, message: str, causes: Iterable[str] = (), expiry_indices: Iterable[int] = ()
+    ) -> None:
         self.message = message
         self.causes = tuple(causes)
+        self.expiry_indices: tuple[int, ...] = tuple(expiry_indices)
         super().__init__(message, self.causes)
 
     def __str__(self) -> str:

@@ -35,6 +35,7 @@ use crate::carry::ExerciseAdjustment;
 use crate::carry::estimate_carry;
 use crate::chain::OptionKind;
 use crate::chain::PreparedChain;
+use crate::error::ErrorKind;
 use crate::error::Result;
 use crate::error::ResultContextExt;
 use crate::error::UnfoldError;
@@ -305,6 +306,7 @@ impl<'a> Calibration<'a> {
         self.timing.early_exercise += start.elapsed();
         let mut carry_ticks = 0_f64;
         for (j, range) in self.chain.expiry_rows().enumerate() {
+            let index = self.chain.expiries[j].input_index;
             let changes = match (&trial.dividends, &old.dividends) {
                 (Some(a), Some(b)) => {
                     let [raw, published] = a.changes(b, j);
@@ -319,9 +321,10 @@ impl<'a> Calibration<'a> {
                 // so visiting every listed row also tests the finer tick.
                 let tick = row.tick;
                 let parity = |c: &CarryCurve| c.d[j] * row.strike - c.a[j];
-                carry_ticks = carry_ticks.max(ticks(parity(&trial) - parity(old), tick)?);
+                carry_ticks = carry_ticks
+                    .max(ticks(parity(&trial) - parity(old), tick).at_expiries([index])?);
                 for change in changes {
-                    carry_ticks = carry_ticks.max(ticks(change, tick)?);
+                    carry_ticks = carry_ticks.max(ticks(change, tick).at_expiries([index])?);
                 }
             }
         }
@@ -425,8 +428,11 @@ impl<'a> Calibration<'a> {
                 premiums.push(
                     pricer
                         .effective_premium(row.kind, row.strike, &mut entry)
+                        .at_expiries([self.chain.expiries[j].input_index])
                         .map_err(|e| {
-                            e.raise(UnfoldError::solver_failure("American repricing failed"))
+                            let context =
+                                e.context(ErrorKind::SolverFailure, "American repricing failed");
+                            e.raise(context)
                         })?,
                 );
             }
@@ -455,19 +461,21 @@ fn premium_residual(
 ) -> Result<f64> {
     let mut maximum = 0_f64;
     for (j, range) in chain.expiry_rows().enumerate() {
+        let index = chain.expiries[j].input_index;
         for i in range {
             let row = &chain.rows[i];
             let tick = row
                 .opposite
                 .map_or(row.tick, |other| row.tick.min(chain.rows[other].tick));
-            maximum = maximum.max(ticks(repriced[i].value() - stripped[i].value(), tick)?);
+            maximum = maximum
+                .max(ticks(repriced[i].value() - stripped[i].value(), tick).at_expiries([index])?);
             if row.opposite.is_none() {
                 let other = match row.kind {
                     OptionKind::Call => OptionKind::Put,
                     OptionKind::Put => OptionKind::Call,
                 };
-                if let Some(delta) = missing(j, other, row.strike)? {
-                    maximum = maximum.max(ticks(delta, tick)?);
+                if let Some(delta) = missing(j, other, row.strike).at_expiries([index])? {
+                    maximum = maximum.max(ticks(delta, tick).at_expiries([index])?);
                 }
             }
         }
