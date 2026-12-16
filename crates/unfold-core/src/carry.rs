@@ -24,7 +24,11 @@ use parity::ForwardReference;
 
 use crate::chain::ContractSpec;
 use crate::chain::DeliveryCalendar;
+use crate::chain::DeliveryGroup;
+use crate::chain::PremiumStyle;
 use crate::chain::PreparedChain;
+use crate::chain::SettlementKind;
+use crate::chain::UnderlyingKind;
 use crate::error::Result;
 use crate::error::UnfoldError;
 use crate::interpolation::interp_clamped;
@@ -210,6 +214,37 @@ impl DividendSchedule {
     }
 }
 
+/// Carry at one maturity in years. Optional values follow the columns of [`CarryCurve`].
+#[derive(Debug, Clone, Copy, PartialEq, serde::Serialize)]
+pub struct CarryPoint {
+    pub maturity: f64,
+    pub forward: f64,
+    pub discount_factor: Option<f64>,
+    pub prepaid_forward: Option<f64>,
+    pub zero_rate: Option<f64>,
+    pub implied_yield: Option<f64>,
+}
+
+/// Treatment of inferred dividends between listed spot expiries.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum DividendPolicy {
+    /// Spread inferred discrete dividends smoothly across enclosing intervals.
+    #[default]
+    Smooth,
+    /// Apply each inferred dividend at its estimated midpoint. The drop is
+    /// right-continuous and takes effect for `maturity >= estimated_time`.
+    DiscreteAtEstimatedTime,
+}
+
+/// Options for [`CarryCurve::interpolate_with`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct CarryQuery<'a> {
+    /// Exact futures delivery name. Leave unset for spot.
+    pub delivery: Option<&'a str>,
+    /// Only affects linear spot contracts.
+    pub dividends: DividendPolicy,
+}
+
 /// Forward prices, discount factors and yields across fitted expiries.
 ///
 /// [`Surface::carry`](crate::Surface::carry) returns columns in ascending order
@@ -236,6 +271,83 @@ pub struct CarryCurve {
     pub(crate) dividends: Option<DividendSchedule>,
     q_cont: Vec<f64>,
     sources: Vec<CarrySource>,
+}
+
+enum CarryStrategy {
+    LinearSpot,
+    InverseSpot,
+    UpfrontFutures,
+    FuturesMargin,
+}
+
+impl From<ContractSpec> for CarryStrategy {
+    fn from(spec: ContractSpec) -> Self {
+        use PremiumStyle::*;
+        use SettlementKind::*;
+        use UnderlyingKind::*;
+
+        match (spec.settlement(), spec.underlying(), spec.premium_style()) {
+            (Linear, Spot, Upfront) => Self::LinearSpot,
+            (Inverse, _, _) => Self::InverseSpot,
+            (Linear, Futures, Upfront) => Self::UpfrontFutures,
+            (Linear, _, FuturesStyle) => Self::FuturesMargin,
+        }
+    }
+}
+
+enum CarryTarget {
+    Exact(usize),
+    Between(CarryInterval),
+}
+
+struct CarryInterval {
+    first: usize,
+    hi: usize,
+    listed_discount_and_rate: Option<(f64, f64)>,
+    maturity: f64,
+    midpoint: f64,
+    weight: f64,
+}
+
+impl CarryInterval {
+    fn left(&self, values: &[f64], origin: f64) -> f64 {
+        self.hi.checked_sub(1).map_or(origin, |j| values[j])
+    }
+
+    fn blend(&self, left: f64, right: f64) -> f64 {
+        (1.0 - self.weight) * left + self.weight * right
+    }
+
+    fn log_dividend_adjustment(&self, left: f64, right: f64, pv: f64) -> f64 {
+        if pv == 0.0 {
+            return 0.0;
+        }
+        // With the same continuous yield on both halves, the pre- and post-step
+        // values have product A_lo * A_hi and difference PV. Solve for the
+        // positive pre-step value and use its ratio to the smooth midpoint.
+        let midpoint = left.sqrt() * right.sqrt();
+        let half_pv = 0.5 * pv;
+        let ratio = (half_pv.hypot(midpoint) + half_pv) / midpoint;
+        let exponent = if self.maturity < self.midpoint {
+            self.weight
+        } else {
+            self.weight - 1.0
+        };
+        2.0 * exponent * ratio.ln()
+    }
+}
+
+impl CarryPoint {
+    fn forward_only(maturity: f64, forward: f64) -> Self {
+        Self {
+            maturity,
+            forward,
+            discount_factor: None,
+            prepaid_forward: None,
+            zero_rate: None,
+            implied_yield: None,
+        }
+    }
 }
 
 impl CarryCurve {
@@ -333,6 +445,158 @@ impl CarryCurve {
     /// indices do not correspond to [`maturities()`](Self::maturities).
     pub fn dividends(&self) -> Option<&[ImpliedDividend]> {
         self.dividends.as_ref().map(|d| d.events.as_slice())
+    }
+
+    /// Interpolate with smooth dividends and no explicit delivery.
+    pub fn interpolate(&self, maturity: f64) -> Result<CarryPoint> {
+        self.interpolate_with(maturity, CarryQuery::default())
+    }
+
+    /// Interpolate log-linearly up to the last fitted maturity. Spot curves
+    /// extend back to time zero (exclusive) only when a spot price is available.
+    /// Futures queries stay within one delivery's listed range. With multiple
+    /// deliveries, specify a name unless querying an unnamed expiry exactly.
+    /// Pass `curve.maturities()[j]` directly for an exact listed-node match.
+    pub fn interpolate_with(&self, maturity: f64, query: CarryQuery<'_>) -> Result<CarryPoint> {
+        let interval = match self.resolve_target(maturity, query.delivery)? {
+            CarryTarget::Exact(j) => return Ok(self.point_at(j)),
+            CarryTarget::Between(interval) => interval,
+        };
+        Ok(match CarryStrategy::from(self.spec) {
+            CarryStrategy::LinearSpot => self.linear_spot(&interval, query.dividends),
+            CarryStrategy::InverseSpot => self.inverse_spot(&interval),
+            CarryStrategy::UpfrontFutures => self.upfront_futures(&interval),
+            CarryStrategy::FuturesMargin => self.futures_margin(&interval),
+        })
+    }
+
+    fn point_at(&self, j: usize) -> CarryPoint {
+        CarryPoint {
+            maturity: self.times[j],
+            forward: self.f[j],
+            discount_factor: self.discount_factors().map(|d| d[j]),
+            prepaid_forward: self.prepaid_forwards().map(|a| a[j]),
+            zero_rate: self.zero_rates().map(|r| r[j]),
+            implied_yield: self.implied_yields().map(|q| q[j]),
+        }
+    }
+
+    fn linear_spot(&self, interval: &CarryInterval, dividends: DividendPolicy) -> CarryPoint {
+        let (discount, rate) = self.discount_and_rate(interval);
+        let (prepaid, implied_yield) = self.prepaid_and_yield(interval, dividends);
+        CarryPoint {
+            maturity: interval.maturity,
+            forward: prepaid / discount,
+            discount_factor: Some(discount),
+            prepaid_forward: Some(prepaid),
+            zero_rate: Some(rate),
+            implied_yield: Some(implied_yield),
+        }
+    }
+
+    fn inverse_spot(&self, interval: &CarryInterval) -> CarryPoint {
+        let left = interval.left(&self.f, self.s0);
+        let forward = interval.blend(left.ln(), self.f[interval.hi].ln()).exp();
+        CarryPoint::forward_only(interval.maturity, forward)
+    }
+
+    fn upfront_futures(&self, interval: &CarryInterval) -> CarryPoint {
+        let forward = self.f[interval.first];
+        let (discount, rate) = self.discount_and_rate(interval);
+        CarryPoint {
+            maturity: interval.maturity,
+            forward,
+            discount_factor: Some(discount),
+            prepaid_forward: Some(discount * forward),
+            zero_rate: Some(rate),
+            implied_yield: None,
+        }
+    }
+
+    fn futures_margin(&self, interval: &CarryInterval) -> CarryPoint {
+        CarryPoint::forward_only(interval.maturity, self.f[interval.first])
+    }
+
+    fn discount_and_rate(&self, interval: &CarryInterval) -> (f64, f64) {
+        interval.listed_discount_and_rate.unwrap_or_else(|| {
+            let left = interval.left(&self.d, 1.0);
+            // Keep logs for rates. At short maturities exp(log_d) can round to one.
+            let log_d = interval.blend(left.ln(), self.d[interval.hi].ln());
+            (log_d.exp(), -log_d / interval.maturity)
+        })
+    }
+
+    fn prepaid_and_yield(&self, interval: &CarryInterval, dividends: DividendPolicy) -> (f64, f64) {
+        let left = interval.left(&self.a, self.s0);
+        let right = self.a[interval.hi];
+        let smooth = interval.blend((left / self.s0).ln(), (right / self.s0).ln());
+        let log_a = match dividends {
+            DividendPolicy::Smooth => smooth,
+            DividendPolicy::DiscreteAtEstimatedTime => {
+                let pv = self
+                    .dividends
+                    .as_ref()
+                    .map_or(0.0, |s| s.pv_steps[interval.hi]);
+                smooth + interval.log_dividend_adjustment(left, right, pv)
+            }
+        };
+        (self.s0 * log_a.exp(), -log_a / interval.maturity)
+    }
+
+    fn resolve_target(&self, maturity: f64, delivery: Option<&str>) -> Result<CarryTarget> {
+        positive("maturity", maturity)?;
+        let hi = self.times.partition_point(|&t| t < maturity);
+        let &end = self
+            .times
+            .get(hi)
+            .ok_or_else(|| UnfoldError::invalid_input("maturity exceeds the last expiry"))?;
+        let listed = (end == maturity).then_some(hi);
+        let group = self.query_group(delivery, listed)?;
+        let first = group.first_expiry();
+        let earliest = self.spot.map_or(self.times[first], |_| 0.0);
+        let (_, &last) = group.slice(&self.times).last();
+        if !(earliest..=last).contains(&maturity) {
+            exn::bail!(UnfoldError::invalid_input(format!(
+                "maturity outside fitted range for {}",
+                group.display_name()
+            )));
+        }
+        if let Some(j) = listed.filter(|&j| self.calendar.group_of(j).id() == group.id()) {
+            return Ok(CarryTarget::Exact(j));
+        }
+
+        let start = hi.checked_sub(1).map_or(0.0, |j| self.times[j]);
+        Ok(CarryTarget::Between(CarryInterval {
+            first,
+            hi,
+            listed_discount_and_rate: listed.map(|j| (self.d[j], self.r[j])),
+            maturity,
+            midpoint: 0.5 * (start + end),
+            weight: (maturity - start) / (end - start),
+        }))
+    }
+
+    fn query_group(&self, delivery: Option<&str>, listed: Option<usize>) -> Result<&DeliveryGroup> {
+        let groups = self.calendar.groups();
+        match (delivery, groups) {
+            (Some(_), _) if !self.spec.is_futures() => {
+                exn::bail!(UnfoldError::invalid_input(
+                    "spot contracts have no delivery"
+                ))
+            }
+            (Some(name), _) => Ok(groups
+                .iter()
+                .find(|g| self.deliveries[g.first_expiry()].as_deref() == Some(name))
+                .ok_or_else(|| UnfoldError::invalid_input(format!("unknown delivery {name:?}")))?),
+            (None, [only]) => Ok(only),
+            // Unnamed futures each form a singleton with no selectable name.
+            (None, _) => Ok(listed
+                .filter(|&j| self.deliveries[j].is_none())
+                .map(|j| self.calendar.group_of(j))
+                .ok_or_else(|| {
+                    UnfoldError::invalid_input("multiple futures deliveries, specify delivery")
+                })?),
+        }
     }
 
     /// Origin of each forward, including any missing-data fallback.
@@ -501,7 +765,7 @@ fn linear_curve(
     let rates: Vec<_> = discounts
         .iter()
         .zip(&times)
-        .map(|(&d, &t)| -d.max(1e-12).ln() / t.max(1e-8))
+        .map(|(&d, &t)| -d.max(1e-12).ln() / t)
         .collect();
 
     // For futures there is no common spot. Starting at F₀ with q = r
@@ -674,7 +938,7 @@ fn implied_yields(
     let mut continuous = Vec::with_capacity(times.len());
     for (j, &time) in times.iter().enumerate() {
         cumulative += steps[j];
-        let yield_rate = |a: f64| -(a / spot).max(1e-12).ln() / time.max(1e-8);
+        let yield_rate = |a: f64| -(a / spot).max(1e-12).ln() / time;
         total.push(yield_rate(prepaid[j]));
         continuous.push(yield_rate(prepaid[j] + cumulative));
     }

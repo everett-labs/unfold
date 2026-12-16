@@ -24,9 +24,12 @@ use approx::assert_abs_diff_ne;
 use serde::Deserialize;
 use tests_integration::reference_call;
 use unfold_core::AuditReport;
+use unfold_core::CarryPoint;
+use unfold_core::CarryQuery;
 use unfold_core::CarrySource;
 use unfold_core::ContractSpec;
 use unfold_core::Diagnostics;
+use unfold_core::DividendPolicy;
 use unfold_core::Engine;
 use unfold_core::ErrorKind;
 use unfold_core::ExerciseStyle::American;
@@ -2556,6 +2559,158 @@ fn expiry_access_uses_fitted_order_and_exact_labels() {
 }
 
 #[test]
+fn interpolation_preserves_listed_carry_columns() -> Result<()> {
+    let mut named = load_fixture("SYN_FUTURES_STYLE_MARGIN");
+    for (j, expiry) in named.expiries.iter_mut().enumerate() {
+        expiry.delivery = Some(format!("future-{j}"));
+    }
+    let mut without_spot = load_fixture("SYN_CRYPTO_INVERSE_PURE");
+    without_spot.spot_ref = None;
+    for chain in [
+        load_fixture("SYN_AMERICAN_DISCRETE_DIV"),
+        load_fixture("SYN_CRYPTO_INVERSE_PURE"),
+        without_spot,
+        load_fixture("EXT_LIMIT_UP_FUT"),
+        named,
+    ] {
+        let fit = unfold(&chain)?;
+        let curve = fit.surface.carry();
+        for (j, &maturity) in curve.maturities().iter().enumerate() {
+            let expected = CarryPoint {
+                maturity,
+                forward: curve.forwards()[j],
+                discount_factor: curve.discount_factors().map(|d| d[j]),
+                prepaid_forward: curve.prepaid_forwards().map(|a| a[j]),
+                zero_rate: curve.zero_rates().map(|r| r[j]),
+                implied_yield: curve.implied_yields().map(|q| q[j]),
+            };
+            for dividends in [
+                DividendPolicy::Smooth,
+                DividendPolicy::DiscreteAtEstimatedTime,
+            ] {
+                let query = CarryQuery {
+                    delivery: curve.deliveries()[j].as_deref(),
+                    dividends,
+                };
+                assert_eq!(curve.interpolate_with(maturity, query)?, expected);
+            }
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn inverse_interpolation_needs_spot_only_before_first_expiry() -> Result<()> {
+    let mut chain = load_fixture("SYN_CRYPTO_INVERSE_PURE");
+    let fit = unfold(&chain)?;
+    let curve = fit.surface.carry();
+    let t = curve.maturities()[0];
+    let first = curve.forwards()[0];
+    let short = curve.interpolate(t / 2.0)?;
+    assert_abs_diff_eq!(
+        short.forward,
+        (curve.spot().unwrap() * first).sqrt(),
+        epsilon = 1e-9
+    );
+    chain.spot_ref = None;
+    let fit = unfold(&chain)?;
+    let curve = fit.surface.carry();
+    assert_eq!(
+        curve.interpolate(t / 2.0).unwrap_err().kind(),
+        ErrorKind::InvalidInput
+    );
+    let mid = (t + curve.maturities()[1]) / 2.0;
+    assert_abs_diff_eq!(
+        curve.interpolate(mid)?.forward,
+        (curve.forwards()[0] * curve.forwards()[1]).sqrt(),
+        epsilon = 1e-9
+    );
+    Ok(())
+}
+
+#[test]
+fn spot_interpolation_anchors_at_spot_and_steps_only_at_the_dividend_midpoint() -> Result<()> {
+    let fit = unfold(&load_fixture("SYN_AMERICAN_DISCRETE_DIV"))?;
+    let curve = fit.surface.carry();
+    let last = *curve.maturities().last().unwrap();
+    for t in [
+        f64::NAN,
+        f64::INFINITY,
+        f64::NEG_INFINITY,
+        -1.0,
+        0.0,
+        last + 0.01,
+    ] {
+        assert_eq!(
+            curve.interpolate(t).unwrap_err().kind(),
+            ErrorKind::InvalidInput
+        );
+    }
+    let named = CarryQuery {
+        delivery: Some("A"),
+        ..Default::default()
+    };
+    assert_eq!(
+        curve.interpolate_with(last, named).unwrap_err().kind(),
+        ErrorKind::InvalidInput
+    );
+    let spot = curve.spot().unwrap();
+    let short = curve.interpolate(1e-18)?;
+    assert_abs_diff_eq!(
+        short.zero_rate.unwrap(),
+        curve.zero_rates().unwrap()[0],
+        epsilon = 1e-14
+    );
+    assert_abs_diff_eq!(
+        short.implied_yield.unwrap(),
+        curve.implied_yields().unwrap()[0],
+        epsilon = 1e-14
+    );
+    assert_abs_diff_eq!(short.forward, spot, epsilon = 1e-7);
+    assert_abs_diff_eq!(short.discount_factor.unwrap(), 1.0, epsilon = 1e-9);
+
+    let event = curve.dividends().unwrap()[0];
+    let mid = event.estimated_time;
+    let a = curve.prepaid_forwards().unwrap();
+    let d = curve.discount_factors().unwrap();
+    let smooth = curve.interpolate(mid)?;
+    let prepaid = (a[0] * a[1]).sqrt();
+    let discount = (d[0] * d[1]).sqrt();
+    assert_abs_diff_eq!(smooth.prepaid_forward.unwrap(), prepaid, epsilon = 1e-10);
+    assert_abs_diff_eq!(smooth.forward, prepaid / discount, epsilon = 1e-10);
+    assert_abs_diff_eq!(
+        smooth.zero_rate.unwrap(),
+        -discount.ln() / mid,
+        epsilon = 1e-12
+    );
+    assert_abs_diff_eq!(
+        smooth.implied_yield.unwrap(),
+        -(prepaid / spot).ln() / mid,
+        epsilon = 1e-12
+    );
+
+    let query = CarryQuery {
+        dividends: DividendPolicy::DiscreteAtEstimatedTime,
+        ..Default::default()
+    };
+    let discrete = |t| {
+        curve
+            .interpolate_with(t, query)
+            .unwrap()
+            .prepaid_forward
+            .unwrap()
+    };
+    let before = discrete(mid - 1e-12);
+    let after = discrete(mid);
+    assert!(after > 0.0);
+    assert_abs_diff_eq!(before - after, event.present_value, epsilon = 1e-8);
+    assert_abs_diff_eq!(before / a[0], a[1] / after, epsilon = 1e-10);
+    assert_abs_diff_eq!(discrete(event.earliest + 1e-12), a[0], epsilon = 1e-8);
+    assert_abs_diff_eq!(discrete(event.latest - 1e-12), a[1], epsilon = 1e-8);
+    Ok(())
+}
+
+#[test]
 fn carry_columns_follow_contract_and_maturity_order() {
     for (name, has_discount, has_yield, has_spot) in [
         ("EXT_BIMODAL_EVENT", true, true, true),
@@ -3069,6 +3224,82 @@ fn implied_dividends_are_events_within_maturity_windows() {
     );
 }
 
+fn dividend_expiry(t: f64, prepaid: f64, rate: f64, tick: f64, count: usize) -> ExpiryQuotes {
+    let discount = (-rate * t).exp();
+    let forward = prepaid / discount;
+    let mut quotes = Vec::new();
+    for &k in &[90.0, 95.0, 100.0, 105.0, 110.0][..count] {
+        let call = prepaid * reference_call(k / forward, 0.2_f64.powi(2) * t);
+        let put = call - discount * (forward - k);
+        quotes.push(Quote::call(k, call - tick / 2.0, call + tick / 2.0));
+        quotes.push(Quote::put(k, put - tick / 2.0, put + tick / 2.0));
+    }
+    ExpiryQuotes::new(t, quotes)
+}
+
+#[test]
+fn discrete_interpolation_tracks_first_and_separated_payments() -> Result<()> {
+    // A single American expiry anchors spot independently of the parity pair.
+    let expiry = ExpiryQuotes::new(
+        0.05,
+        vec![Quote::call(100., 2.99, 3.01), Quote::put(100., 5.99, 6.01)],
+    );
+    let mut single = OptionChain::new(ContractSpec::linear_spot(American), 0.01, vec![expiry]);
+    single.spot_ref = Some(100.);
+    let tick = 0.01;
+    let expiries = [(30., 100.), (37., 98.), (90., 98.), (97., 96.)]
+        .map(|(days, prepaid)| dividend_expiry(days / 365., prepaid, 0.04, tick, 5));
+    let separated = OptionChain::new(ContractSpec::linear_spot(European), tick, expiries.into());
+    let query = CarryQuery {
+        dividends: DividendPolicy::DiscreteAtEstimatedTime,
+        ..Default::default()
+    };
+    let fit = unfold(&separated)?;
+    let curve = fit.surface.carry();
+    let gap = (curve.maturities()[1] + curve.maturities()[2]) / 2.;
+    assert_eq!(curve.interpolate_with(gap, query)?, curve.interpolate(gap)?);
+
+    let first = unfold(&single)?;
+    for (curve, windows) in [(first.surface.carry(), &[0][..]), (curve, &[1, 3][..])] {
+        let events = curve.dividends().unwrap();
+        assert_eq!(events.len(), windows.len(), "{events:?}");
+        let discrete = |t| {
+            curve
+                .interpolate_with(t, query)
+                .unwrap()
+                .prepaid_forward
+                .unwrap()
+        };
+        let a = curve.prepaid_forwards().unwrap();
+        for (event, &hi) in events.iter().zip(windows) {
+            let start = event.earliest;
+            let end = curve.maturities()[hi];
+            assert_eq!(event.latest, end);
+            let left = if hi == 0 {
+                curve.spot().unwrap()
+            } else {
+                a[hi - 1]
+            };
+            let right = a[hi];
+            let mid = event.estimated_time;
+            let before = discrete(mid - 1e-12);
+            let after = discrete(mid);
+            assert_abs_diff_eq!(before - after, event.present_value, epsilon = 1e-8);
+            assert_abs_diff_eq!(
+                discrete((start + mid) / 2.),
+                (left * before).sqrt(),
+                epsilon = 1e-8
+            );
+            assert_abs_diff_eq!(
+                discrete((mid + end) / 2.),
+                (after * right).sqrt(),
+                epsilon = 1e-8
+            );
+        }
+    }
+    Ok(())
+}
+
 #[test]
 fn european_spot_parity_recovers_known_dividend_pv() -> Result<()> {
     let spot = 100.0;
@@ -3078,23 +3309,14 @@ fn european_spot_parity_recovers_known_dividend_pv() -> Result<()> {
     let div_cash = 2.0;
     let div_pv = div_cash * (-rate * 0.5 * (t0 + t1)).exp();
     let tick = 0.01;
-    let expiry = |t: f64, prepaid: f64, count| {
-        let discount = (-rate * t).exp();
-        let forward = prepaid / discount;
-        let mut quotes = Vec::new();
-        for &k in &[90.0, 95.0, 100.0, 105.0, 110.0][..count] {
-            let call = prepaid * reference_call(k / forward, 0.2_f64.powi(2) * t);
-            let put = call - discount * (forward - k);
-            quotes.push(Quote::call(k, call - tick / 2.0, call + tick / 2.0));
-            quotes.push(Quote::put(k, put - tick / 2.0, put + tick / 2.0));
-        }
-        ExpiryQuotes::new(t, quotes)
-    };
     // The same dividend must survive with only three pairs as well as five.
     for count in [3, 5] {
         let fit = |pv: f64| {
             let spec = ContractSpec::linear_spot(European);
-            let slices = vec![expiry(t0, spot, count), expiry(t1, spot - pv, count)];
+            let slices = vec![
+                dividend_expiry(t0, spot, rate, tick, count),
+                dividend_expiry(t1, spot - pv, rate, tick, count),
+            ];
             audited_surface(&OptionChain::new(spec, tick, slices))
         };
         let with_dividend = fit(div_pv)?;
