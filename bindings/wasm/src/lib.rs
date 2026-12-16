@@ -26,6 +26,7 @@ use query::Query;
 use serde::Deserialize;
 use serde::Serialize;
 use unfold_bindings::CarryCurve;
+use unfold_bindings::Config;
 use unfold_bindings::Failure;
 use unfold_core::AuditReport;
 use unfold_core::ContractSpec;
@@ -36,7 +37,20 @@ use unfold_core::OptionChain;
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 enum Request {
-    Fit(OptionChain),
+    Fit {
+        chain: OptionChain,
+        #[serde(default)]
+        config: Config,
+    },
+    Audit {
+        chain: Option<OptionChain>,
+        tol: Option<f64>,
+        american_tol: Option<f64>,
+    },
+    ScoreQuotes {
+        chain: OptionChain,
+        tol_ticks: Option<f64>,
+    },
     Query(Query),
     Free,
 }
@@ -92,9 +106,16 @@ struct Runtime {
 impl Runtime {
     fn dispatch(&mut self, id: u32, index: usize) -> Result<Vec<u8>, Failure> {
         let request = rmp_serde::from_slice(&self.buffer).map_err(invalid)?;
+        let surface = || {
+            self.surfaces
+                .get(&id)
+                .map(CachedSurface::borrow_owner)
+                .ok_or_else(|| invalid("invalid fit"))
+        };
         match request {
-            Request::Fit(chain) => {
-                let fit = unfold_core::unfold(&chain)?;
+            Request::Fit { chain, config } => {
+                let anchor = (id != 0).then(surface).transpose()?;
+                let fit = config.fit(&chain, anchor)?;
                 let id = self
                     .last_id
                     .checked_add(1)
@@ -113,6 +134,21 @@ impl Runtime {
                 self.surfaces.insert(id, fit.surface.into());
                 Ok(response)
             }
+            Request::Audit {
+                chain,
+                tol,
+                american_tol,
+            } => Ok(encode(unfold_core::audit_surface(
+                surface()?,
+                chain.as_ref(),
+                tol.unwrap_or(unfold_bindings::SHAPE_TOL),
+                american_tol.unwrap_or(unfold_bindings::AMERICAN_TOL),
+            )?)),
+            Request::ScoreQuotes { chain, tol_ticks } => Ok(encode(unfold_core::score_quotes(
+                surface()?,
+                &chain,
+                tol_ticks.unwrap_or(unfold_bindings::TOL_TICKS),
+            )?)),
             Request::Query(op) => self
                 .surfaces
                 .get_mut(&id)

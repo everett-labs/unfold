@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { call, init, put, unfold, UnfoldError } from "@everett-labs/unfold-js";
+import { auditSurface, scoreQuotes, call, init, put, unfold, UnfoldError } from "@everett-labs/unfold-js";
 import { close } from "./limits.mjs";
 import { nativeReference, collect, compare } from "./parity.mjs";
 
@@ -52,6 +52,82 @@ test("borrowed views share a lifetime, copied results survive free and memory gr
   assert.throws(() => d.cdf(90), ReferenceError);
   assert.throws(() => e.evaluate([]), ReferenceError);
   assert.ok(Math.abs(grid.call[2] - native.values.call) < 1e-7);
+});
+
+test("fit overrides reject unknown fields and lossy integer conversions", async () => {
+  await init();
+  for (const typo of [0, undefined]) {
+    const unknown = { typo };
+    for (const config of [unknown, { carry: unknown }, { american: unknown }, { spline: unknown }]) {
+      assert.throws(() => unfold(input, { config }), invalidInput);
+    }
+  }
+  unfold(input, { config: {
+    run_audit: undefined, carry: { max_rate: undefined },
+    american: { min_tree_steps: undefined }, spline: { solver_tol: undefined },
+  } }).free();
+  for (const max_cal_refinements of [NaN, Infinity, -1, 0.5, 2 ** 32, Number.MAX_SAFE_INTEGER, true]) {
+    assert.throws(() => unfold(input, { config: { spline: { max_cal_refinements } } }), invalidInput);
+  }
+  for (const max_cal_refinements of [0, -0, 2 ** 32 - 1]) {
+    unfold(input, { config: { spline: { max_cal_refinements } } }).free();
+  }
+});
+
+test("standalone reports accept zero and reject negative or nonfinite tolerances", async () => {
+  await init();
+  const fit = unfold(input);
+  try {
+    const { surface } = fit;
+    assert.equal(auditSurface(surface, { tol: 0, american_tol: 0 }).shape.tolerance, 0);
+    // Place the bid half the default slack above the fitted price.
+    const bid = surface.expiry(0).price("call", 100) + input.tick * 5e-5;
+    const probe = structuredClone(input);
+    probe.expiries[0].quotes = [call(100, bid, bid + input.tick)];
+    assert.equal(scoreQuotes(surface, probe).inside_spread_pct, 100);
+    assert.equal(scoreQuotes(surface, probe, { tol_ticks: 0 }).inside_spread_pct, 0);
+    for (const value of [-1, NaN, Infinity]) {
+      assert.throws(() => auditSurface(surface, { tol: value }), invalidInput);
+      assert.throws(() => auditSurface(surface, { american_tol: value }), invalidInput);
+      assert.throws(() => scoreQuotes(surface, input, { tol_ticks: value }), invalidInput);
+    }
+  } finally {
+    fit.free();
+  }
+});
+
+test("only live surfaces with matching specs and a positive weight can anchor fits", async () => {
+  await init();
+  const fit = unfold(input);
+  const config = { spline: { anchor_weight: 1 } };
+  const other = { ...input, spec: { ...input.spec, exercise: "american" } };
+  assert.throws(() => unfold(input, { anchor: fit.surface }), invalidInput);
+  assert.throws(() => unfold(other, { config, anchor: fit.surface }), invalidInput);
+  const operations = [
+    anchor => unfold(input, { config, anchor }),
+    surface => auditSurface(surface),
+    surface => scoreQuotes(surface, input),
+  ];
+  for (const run of operations) assert.throws(() => run({ ...fit.surface }), invalidInput);
+  fit.free();
+  for (const run of operations) assert.throws(() => run(fit.surface), ReferenceError);
+});
+
+test("the American audit needs the chain to compare quoted strikes", async () => {
+  await init();
+  const { input } = native.fixtures.find(x => x.file === "syn_american_discrete_div.json");
+  const fit = unfold(input);
+  try {
+    const report = auditSurface(fit.surface, { chain: input });
+    assert.deepEqual(report, fit.audit);
+    assert.ok(report.american_calendar.comparisons > 0);
+    const bare = auditSurface(fit.surface, { tol: 0, american_tol: 1 });
+    assert.equal(bare.american_calendar.comparisons, 0);
+    assert.equal(bare.american_calendar.tolerance, 1);
+    assert.equal(bare.shape.tolerance, 0);
+  } finally {
+    fit.free();
+  }
 });
 
 test("mixed American deliveries preserve the contract default", async () => {
