@@ -23,15 +23,19 @@ from ._reports import (
     Timing,
 )
 from ._types import (
+    AmericanConfig,
+    CarryConfig,
     ContractSpec,
     DefaultEvaluation,
     Evaluation,
     EvaluationField,
     ExpiryQuotes,
+    FitConfig,
     OptionChain,
     OptionKind,
     Quote,
     SelectedEvaluation,
+    SplineConfig,
     call,
     put,
 )
@@ -39,8 +43,10 @@ from ._types import (
 __all__ = [
     "AmericanCalendarAudit",
     "AmericanCalendarWorst",
+    "AmericanConfig",
     "AuditReport",
     "CalendarAudit",
+    "CarryConfig",
     "CarryCurve",
     "CarrySource",
     "ContractSpec",
@@ -54,6 +60,7 @@ __all__ = [
     "Expiry",
     "ExpiryQuotes",
     "Fit",
+    "FitConfig",
     "ImpliedDividend",
     "InsufficientQuotesError",
     "InvalidInputError",
@@ -65,10 +72,13 @@ __all__ = [
     "SelectedEvaluation",
     "ShapeAudit",
     "SolverError",
+    "SplineConfig",
     "Surface",
     "Timing",
     "UnfoldError",
+    "audit_surface",
     "call",
+    "evaluate_quote_fit",
     "put",
     "unfold",
 ]
@@ -113,17 +123,39 @@ class Fit:
     audit: Optional[AuditReport]
 
 
-def unfold(chain: OptionChain) -> Fit:
-    """Fit a complete option chain with unfold-core's default settings.
+def unfold(
+    chain: OptionChain, *, config: Optional[FitConfig] = None, anchor: Optional[Surface] = None
+) -> Fit:
+    """Fit a complete option chain with optional overrides.
+
+    Anchoring requires a positive spline.anchor_weight and matching contract specs.
 
     Use years for maturity and premium units for tick. The input is left
     untouched. Futures expiries share a forward and calendar comparisons only
     when they have the same explicit delivery. Read fit.diagnostics and
     fit.audit separately from fit.surface.
     """
-    surface, diagnostics, audit = _native.unfold(chain)
+    surface, diagnostics, audit = _native.unfold(chain, config, anchor)
     return Fit(
         surface,
         _reports.diagnostics(diagnostics),
         _reports.audit_report(audit) if audit is not None else None,
     )
+
+
+def audit_surface(
+    surface: Surface,
+    chain: Optional[OptionChain] = None,
+    *,
+    tol: float = _native.SHAPE_TOL,
+    american_tol: float = _native.AMERICAN_TOL,
+) -> AuditReport:
+    """Supply the original chain to include quoted strikes in American calendar checks."""
+    return _reports.audit_report(_native.audit_surface(surface, chain, tol, american_tol))
+
+
+def evaluate_quote_fit(
+    surface: Surface, chain: OptionChain, *, tol_ticks: float = _native.TOL_TICKS
+) -> QuoteFitMetrics:
+    """Score selected spreads with extra slack in ticks for the two percentages."""
+    return QuoteFitMetrics(**_native.evaluate_quote_fit(surface, chain, tol_ticks))

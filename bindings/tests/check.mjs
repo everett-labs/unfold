@@ -27,6 +27,7 @@ assert.equal(py.target, native.target,
   `Python (${py.target}) and Rust (${native.target}) must run on the same target. Check PYTHON and CARGO_BUILD_TARGET.`);
 assert.deepEqual(py.errors, native.checks.errors, "Python error kind, message and causes");
 assert.deepEqual(py.rejected, native.rejected.map(item => item.error), "Unsupported contract combinations");
+checkNative(py.overrides, native.checks.overrides, "Configured fit and scoring");
 checkSummary(py, native.summary, "Quick start");
 checkSummary(py.editedSummary, native.checks.editedSummary, "Edited quotes");
 assert.equal(py.fixtures.length, native.fixtures.length);

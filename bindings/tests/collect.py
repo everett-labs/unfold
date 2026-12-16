@@ -7,7 +7,7 @@ import sys
 from copy import deepcopy
 from dataclasses import asdict
 
-from unfold_py import UnfoldError, call, put, unfold
+from unfold_py import UnfoldError, audit_surface, call, evaluate_quote_fit, put, unfold
 
 
 def target():
@@ -110,6 +110,12 @@ def collect(data):
     changed = deepcopy(chain)
     changed["expiries"][0]["quotes"][4] = call(100, 4.30, 4.40)
     edited = unfold(changed)
+    config = {
+        "quote_selection": "otm_only", "run_audit": False,
+        "spline": {"max_intervals": 16, "anchor_weight": 2},
+    }
+    first = unfold(chain, config=config)
+    next_fit = unfold(changed, config=config, anchor=first.surface)
     updated = edited.surface.expiry(0)
 
     def fail(change):
@@ -167,6 +173,14 @@ def collect(data):
     }
     return {
         "python": sys.version.split()[0], "target": target(), **summary(fit),
+        "overrides": {
+            "audit": next_fit.audit,
+            "standalone": asdict(audit_surface(next_fit.surface).shape),
+            "selected": next_fit.diagnostics.quote_fit.n_evaluated_quotes,
+            "price": next_fit.surface.expiry(0).price("call", 102.5),
+            "score": asdict(evaluate_quote_fit(fit.surface, changed)),
+            "relaxed": asdict(evaluate_quote_fit(fit.surface, changed, tol_ticks=100)),
+        },
         "editedSummary": summary(edited),
         "carry": asdict(fit.surface.carry), "pricing": queries(e, data["point"]),
         "sparse": [asdict(unfold(chain).surface.carry) for chain in data["sparse"]],

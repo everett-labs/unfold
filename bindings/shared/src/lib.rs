@@ -15,12 +15,17 @@
 //! Shared conversions for the local bindings. No interpreter or Wasm runtime required.
 
 mod carry;
+mod config;
 mod error;
 mod evaluate;
 
 pub use carry::CarryCurve;
 pub use carry::CarrySource;
 pub use carry::ImpliedDividend;
+pub use config::AMERICAN_TOL;
+pub use config::Config;
+pub use config::SHAPE_TOL;
+pub use config::TOL_TICKS;
 pub use error::Failure;
 pub use evaluate::DEFAULT_FIELDS;
 pub use evaluate::EVALUATION_FIELDS;

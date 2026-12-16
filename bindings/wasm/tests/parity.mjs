@@ -21,7 +21,7 @@ export function nativeReference() {
 
 // Self-contained so the exact same JS cases run in Node and a browser.
 export async function collect({ input, strike, fixtures, rejected, sparse, pricing }) {
-  const { init, unfold, call, put, UnfoldError } = await import("@everett-labs/unfold-js");
+  const { init, unfold, auditSurface, evaluateQuoteFit, call, put, UnfoldError } = await import("@everett-labs/unfold-js");
   await Promise.all([init(), init()]);
   function values(e, k) {
     const forward = e.forward();
@@ -207,6 +207,13 @@ export async function collect({ input, strike, fixtures, rejected, sparse, prici
   const changed = structuredClone(input);
   changed.expiries[0].quotes[4] = call(100, 4.30, 4.40);
   const edited = unfold(changed);
+  const config = {
+    quote_selection: "otm_only", run_audit: false,
+    spline: { max_intervals: 16, anchor_weight: 2 },
+  };
+  const first = unfold(input, { config });
+  const next = unfold(changed, { config, anchor: first.surface });
+  first.free();
   function summary(f) {
     return {
       spec: f.surface.spec(), quote_selection: f.surface.quoteSelection(),
@@ -247,11 +254,20 @@ export async function collect({ input, strike, fixtures, rejected, sparse, prici
     oneSided: [call(90, 10.55), put(90, null, 0.75, { label: "90P", tick: 0.01 })],
     values: values(e, strike), ...summary(fit),
     checks: {
+      overrides: {
+        audit: next.audit,
+        standalone: auditSurface(next.surface).shape,
+        selected: next.diagnostics.quote_fit.n_evaluated_quotes,
+        price: next.surface.expiry(0).price("call", strike),
+        score: evaluateQuoteFit(fit.surface, changed),
+        relaxed: evaluateQuoteFit(fit.surface, changed, { tol_ticks: 100 }),
+      },
       errors, boundary, edges, edited: values(edited.surface.expiry(0), strike), editedSummary: summary(edited),
       plots: [plot(e), plot(edited.surface.expiry(0))],
     },
     fixtures: scenarioResults,
   };
+  next.free();
   edited.free();
   fit.free();
   return result;
@@ -260,6 +276,16 @@ export async function collect({ input, strike, fixtures, rejected, sparse, prici
 export function compare(actual, native) {
   checkSummary(actual, native.summary, "Quick start");
   checkSummary(actual.checks.editedSummary, native.checks.editedSummary, "Edited quotes");
+  const overrides = actual.checks.overrides;
+  const expected = native.checks.overrides;
+  assert.equal(overrides.audit, expected.audit);
+  assert.equal(overrides.selected, expected.selected);
+  close(overrides.price, expected.price, "Anchored call");
+  for (const name of ["standalone", "score", "relaxed"]) {
+    for (const [field, value] of Object.entries(expected[name])) {
+      close(overrides[name][field], value, name + "." + field, name === "standalone" ? WASM_FACTOR_TOLERANCE : wasmAmountTolerance(value));
+    }
+  }
   assert.deepEqual(actual.checks.errors, native.checks.errors);
   assert.equal(native.rejected.length, 9);
   assert.deepEqual(actual.rejected, native.rejected.map(item => item.error));

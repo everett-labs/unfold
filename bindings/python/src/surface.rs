@@ -36,7 +36,7 @@ use crate::pricer::Pricer;
 /// The fitted surface, with expiries in increasing maturity order.
 #[pyclass(frozen, module = "unfold_py")]
 #[derive(Clone)]
-pub(crate) struct Surface(Arc<unfold_core::Surface>);
+pub(crate) struct Surface(pub(crate) Arc<unfold_core::Surface>);
 
 impl Surface {
     pub(crate) fn new(surface: unfold_core::Surface) -> Self {

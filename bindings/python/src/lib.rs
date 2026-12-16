@@ -22,6 +22,7 @@ mod pricer;
 mod surface;
 
 use pyo3::prelude::*;
+use pyo3::types::PyDict;
 use pythonize::pythonize;
 
 use crate::distribution::Distribution;
@@ -33,6 +34,11 @@ use crate::surface::Surface;
 #[pymodule]
 fn _native(module: &Bound<'_, PyModule>) -> PyResult<()> {
     module.add_function(wrap_pyfunction!(unfold, module)?)?;
+    module.add_function(wrap_pyfunction!(audit_surface, module)?)?;
+    module.add_function(wrap_pyfunction!(evaluate_quote_fit, module)?)?;
+    module.add("SHAPE_TOL", unfold_bindings::SHAPE_TOL)?;
+    module.add("AMERICAN_TOL", unfold_bindings::AMERICAN_TOL)?;
+    module.add("TOL_TICKS", unfold_bindings::TOL_TICKS)?;
     module.add_class::<Surface>()?;
     module.add_class::<Expiry>()?;
     module.add_class::<Pricer>()?;
@@ -40,18 +46,50 @@ fn _native(module: &Bound<'_, PyModule>) -> PyResult<()> {
     Ok(())
 }
 
-#[pyfunction]
+#[pyfunction(signature = (chain, config, anchor))]
 fn unfold<'py>(
     py: Python<'py>,
     chain: &Bound<'py, PyAny>,
+    config: Option<&Bound<'py, PyDict>>,
+    anchor: Option<&Surface>,
 ) -> PyResult<(Surface, Bound<'py, PyAny>, Bound<'py, PyAny>)> {
     let chain = input::chain(chain)?;
+    let config = config.map(input::config).transpose()?.unwrap_or_default();
     let fit = py
-        .detach(|| unfold_core::unfold(&chain))
+        .detach(|| config.fit(&chain, anchor.map(|s| s.0.as_ref())))
         .map_err(python_error)?;
     Ok((
         Surface::new(fit.surface),
         pythonize(py, &fit.diagnostics)?,
         pythonize(py, &fit.audit)?,
     ))
+}
+
+#[pyfunction(signature = (surface, chain, tol, american_tol))]
+fn audit_surface<'py>(
+    py: Python<'py>,
+    surface: &Surface,
+    chain: Option<&Bound<'py, PyAny>>,
+    tol: input::Number,
+    american_tol: input::Number,
+) -> PyResult<Bound<'py, PyAny>> {
+    let chain = chain.map(input::chain).transpose()?;
+    let report = py
+        .detach(|| unfold_core::audit_surface(&surface.0, chain.as_ref(), tol.0, american_tol.0))
+        .map_err(python_error)?;
+    Ok(pythonize(py, &report)?)
+}
+
+#[pyfunction]
+fn evaluate_quote_fit<'py>(
+    py: Python<'py>,
+    surface: &Surface,
+    chain: &Bound<'py, PyAny>,
+    tol_ticks: input::Number,
+) -> PyResult<Bound<'py, PyAny>> {
+    let chain = input::chain(chain)?;
+    let metrics = py
+        .detach(|| unfold_core::evaluate_quote_fit(&surface.0, &chain, tol_ticks.0))
+        .map_err(python_error)?;
+    Ok(pythonize(py, &metrics)?)
 }

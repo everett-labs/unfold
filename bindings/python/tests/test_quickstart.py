@@ -41,6 +41,55 @@ class QuickstartTests(unittest.TestCase):
         if locator is not None:
             self.assertIn(locator, caught.exception.message)
 
+    def test_fit_overrides_and_anchor_contract(self):
+        first = uf.unfold(chain, config={"run_audit": False})
+        self.assertIsNone(first.audit)
+        config = {"spline": {"anchor_weight": 1, "max_intervals": 16}}
+        anchored = uf.unfold(chain, config=config, anchor=first.surface)
+        self.assertEqual(anchored.audit, uf.audit_surface(anchored.surface))
+        with self.assert_invalid_input():
+            uf.unfold(chain, anchor=first.surface)
+        other = dict(chain, spec=dict(chain["spec"], exercise="american"))
+        with self.assert_invalid_input():
+            uf.unfold(other, config=config, anchor=first.surface)
+
+    def test_invalid_overrides(self):
+        unknown = {"typo": 0}
+        for config in (unknown, {"carry": unknown}, {"american": unknown}, {"spline": unknown}):
+            with self.subTest(config=config), self.assert_invalid_input():
+                uf.unfold(chain, config=config)
+        for config in (
+            {"spline": {"max_cal_refinements": True}},
+            {"spline": {"density_smooth": False}},
+            {"carry": {"allow_negative_rates": 1}},
+            {"run_audit": "false"},
+        ):
+            with self.subTest(config=config), self.assertRaises(TypeError):
+                uf.unfold(chain, config=config)
+        with self.assert_invalid_input():
+            uf.unfold(chain, config={"spline": {"max_intervals": 16.5}})
+
+    def test_standalone_tolerances(self):
+        fit = uf.unfold(chain)
+        surface = fit.surface
+        report = uf.audit_surface(surface, tol=0, american_tol=0)
+        self.assertEqual(report.shape.tolerance, 0)
+        # Place the bid half the default slack above the fitted price.
+        bid = surface.expiry(0).price("call", 100) + chain["tick"] * 5e-5
+        probe = deepcopy(chain)
+        probe["expiries"][0]["quotes"] = [uf.call(100, bid, bid + chain["tick"])]
+        self.assertEqual(uf.evaluate_quote_fit(surface, probe).inside_spread_pct, 100)
+        self.assertEqual(uf.evaluate_quote_fit(surface, probe, tol_ticks=0).inside_spread_pct, 0)
+        for value in (-1, math.nan, math.inf, True):
+            error = TypeError if value is True else uf.InvalidInputError
+            with self.subTest(value=value):
+                with self.assertRaises(error):
+                    uf.audit_surface(surface, tol=value)
+                with self.assertRaises(error):
+                    uf.audit_surface(surface, american_tol=value)
+                with self.assertRaises(error):
+                    uf.evaluate_quote_fit(surface, chain, tol_ticks=value)
+
     def test_public_package(self):
         self.assertEqual(metadata("unfold-py")["Name"], "unfold-py")
         for cls in (uf.Surface, uf.Expiry, uf.Pricer, uf.Distribution):
