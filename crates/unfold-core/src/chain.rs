@@ -39,7 +39,7 @@ use crate::prices::RawPrice;
 use crate::prices::RawSpread;
 
 /// Maximum number of distinct expiries accepted in a single option chain.
-const MAX_EXPIRIES: usize = 256;
+pub(crate) const MAX_EXPIRIES: usize = 256;
 
 /// When the holder may exercise an option.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -469,7 +469,7 @@ impl ExpiryQuotes {
 }
 
 // Duplicate detection and snapshot matching must use the same tolerance.
-fn same_maturity(a: f64, b: f64) -> bool {
+pub(crate) fn same_maturity(a: f64, b: f64) -> bool {
     (a - b).abs() <= 1e-12
 }
 

@@ -95,6 +95,11 @@ impl Pchip {
         Self { x, y, d }
     }
 
+    pub(crate) fn is_finite(&self) -> bool {
+        let mut values = self.x.iter().chain(&self.y).chain(&self.d);
+        values.all(|v| v.is_finite())
+    }
+
     pub(crate) fn values(&self) -> &[f64] {
         &self.y
     }
