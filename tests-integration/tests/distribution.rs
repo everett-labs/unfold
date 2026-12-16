@@ -484,3 +484,132 @@ fn interpolated_smile_and_distribution_share_the_same_blend() -> Result<()> {
     }
     Ok(())
 }
+
+#[test]
+fn short_spot_prices_are_convex_and_ordered_up_to_the_first_smile() -> Result<()> {
+    use unfold_core::OptionKind::Call;
+    use unfold_core::OptionKind::Put;
+    let surface = event()?;
+    let first = surface.expiry(0).unwrap();
+    let mut previous = [0.; 61];
+    for fraction in [1e-6, 0.25, 0.64, 1. - 1e-10] {
+        let view = surface.interpolate_expiry(first.maturity() * fraction)?;
+        let f = view.forward();
+        let scale = view.prepaid_forward().unwrap();
+        let d = view.distribution().normalized();
+        assert!(d.moments()?.variance > 0.);
+        assert!(view.iv(f)?.unwrap().is_finite());
+        for x in [0.9999, 1.0001] {
+            assert!(view.iv(x * f)?.is_some_and(f64::is_finite));
+        }
+        let mut slope = -0.01;
+        let mut last = 0.;
+        for (i, earlier) in previous.iter_mut().enumerate() {
+            let x = (70 + i) as f64 / 100.;
+            let call = view.european_price(Call, x * f)? / scale;
+            let put = view.european_price(Put, x * f)? / scale;
+            assert_abs_diff_eq!(call - put, 1. - x, epsilon = 1e-14);
+            assert!(call >= *earlier - 1e-13);
+            *earlier = call;
+            if i > 0 {
+                assert!(call - last >= slope - 1e-13);
+                slope = call - last;
+            }
+            last = call;
+            if fraction == 1e-6 {
+                assert!((call - (1. - x).max(0.)).abs() < 1e-4);
+                assert!(d.density(x).is_finite());
+                assert_abs_diff_eq!(d.cdf(x) + d.prob_above(x), 1., epsilon = 1e-12);
+            }
+            if fraction > 0.99 {
+                let listed = first.european_price(Call, x * first.forward())?
+                    / first.prepaid_forward().unwrap();
+                assert_abs_diff_eq!(call, listed, epsilon = 1e-6);
+            }
+        }
+        assert_abs_diff_eq!(d.cdf(d.quantile(0.3).unwrap()), 0.3, epsilon = 1e-10);
+    }
+    Ok(())
+}
+
+#[test]
+fn short_spot_distribution_matches_density_in_each_coordinate() -> Result<()> {
+    use unfold_core::OptionKind::Call;
+    use unfold_core::OptionKind::Put;
+    let surface = event()?;
+    let view = surface.interpolate_expiry(surface.maturities()[0] / 4.)?;
+    let f = view.forward();
+    let d = view.distribution();
+    assert_eq!(d.quoted_mass(), None);
+    let restricted = d.condition(0.96 * f..=1.04 * f)?;
+    assert!(d.density(1.04 * f) > 0.);
+    assert_eq!(restricted.condition(..1.04 * f)?.density(1.04 * f), 0.);
+    assert!(restricted.density(0.96 * f) > 0.);
+    for (dist, lo, hi) in [(d, -1., 1.), (restricted, 0.96f64.ln(), 1.04f64.ln())] {
+        for (v, scale) in [
+            (dist, Some(f)),
+            (dist.normalized(), Some(1.)),
+            (dist.log_returns(), None),
+        ] {
+            let m = v.moments()?;
+            let (sums, peak) = density_grid(v, m.mean, scale, lo, hi);
+            assert_abs_diff_eq!(sums[0], 1., epsilon = 1e-6);
+            assert_abs_diff_eq!(sums[1] / m.variance.sqrt(), 0., epsilon = 1e-6);
+            assert_abs_diff_eq!(sums[2] / m.variance, 1., epsilon = 1e-6);
+            assert_abs_diff_eq!(
+                sums[3] / m.variance.powf(1.5),
+                m.skewness.unwrap(),
+                epsilon = 1e-5
+            );
+            assert_abs_diff_eq!(
+                sums[4] / m.variance.powi(2) - 3.,
+                m.excess_kurtosis.unwrap(),
+                epsilon = 1e-5
+            );
+            assert!(v.density(v.mode()?.unwrap()) >= peak * (1. - 1e-10));
+            let [a, b] = [0.1, 0.85].map(|p| v.quantile(p).unwrap());
+            assert_abs_diff_eq!(v.cdf(a), 0.1, epsilon = 1e-12);
+            assert_abs_diff_eq!(v.prob_above(b), 0.15, epsilon = 1e-12);
+            assert_abs_diff_eq!(v.prob_between(a, b), 0.75, epsilon = 1e-12);
+        }
+    }
+    for (kind, x, lo, hi) in [
+        (Put, 0.98_f64, -1., 0.98f64.ln()),
+        (Call, 1.02, 1.02f64.ln(), 1.),
+    ] {
+        let (sums, _) = density_grid(d.normalized(), x, Some(1.), lo, hi);
+        assert_abs_diff_eq!(
+            view.european_price(kind, x * f)? / view.prepaid_forward().unwrap(),
+            sums[1].abs(),
+            epsilon = 1e-8
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn short_spot_preserves_log_shape_and_handles_unrepresentable_inverse_strikes() -> Result<()> {
+    use unfold_core::OptionKind::Call;
+    use unfold_core::OptionKind::Put;
+    let surface = event()?;
+    let first = surface.expiry(0).unwrap();
+    let base = first.distribution().log_returns().moments()?;
+    let view = surface.interpolate_expiry(first.maturity() * 1e-6)?;
+    let d = view.distribution().normalized();
+    let m = d.log_returns().moments()?;
+    assert_abs_diff_eq!(m.variance / base.variance, 1e-6, epsilon = 1e-18);
+    assert_abs_diff_eq!(m.skewness.unwrap(), base.skewness.unwrap(), epsilon = 1e-10);
+    // Both tails of this fitted smile decay below floating-point range.
+    for (x, kind, cdf) in [(0.25, Put, 0.), (4., Call, 1.)] {
+        let strike = x * view.forward();
+        assert_eq!(view.european_price(kind, strike)?, 0.);
+        assert_eq!(view.iv(strike)?, None);
+        assert_eq!(d.density(x), 0.);
+        assert_eq!(d.cdf(x), cdf);
+        assert_eq!(d.prob_above(x), 1. - cdf);
+        assert!(d.condition(x..1.1 * x).is_err());
+    }
+    let interior = d.condition(0.25..4.)?.prob_between(0.99999, 1.00001);
+    assert!(interior > 0. && interior < 1.);
+    Ok(())
+}

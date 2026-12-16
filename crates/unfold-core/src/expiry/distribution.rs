@@ -25,8 +25,10 @@ use std::ops::RangeBounds;
 use exn::bail;
 pub use statistics::Moments;
 
+use super::Contraction;
 use super::Coordinate;
 use super::Expiry;
+use super::Mixture;
 use super::Ratio;
 use super::Source;
 use crate::Result;
@@ -73,7 +75,7 @@ impl Condition {
 }
 
 #[derive(Clone, Copy, Debug)]
-struct PowerWing {
+pub(super) struct PowerWing {
     end: Ratio,
     k: f64,
     weight: f64,
@@ -95,13 +97,122 @@ impl PowerWing {
 }
 
 #[derive(Clone, Copy)]
-struct Segment {
-    piece: Piece,
+enum Domain<'a> {
+    Displayed,
+    Spline(Contraction<'a>),
 }
 
-impl Segment {
+#[derive(Clone, Copy)]
+struct Segment<'a> {
+    piece: Piece,
+    domain: Domain<'a>,
+}
+
+impl Segment<'_> {
     fn displayed(piece: Piece) -> Self {
-        Self { piece }
+        Self {
+            piece,
+            domain: Domain::Displayed,
+        }
+    }
+}
+
+impl<'a> Contraction<'a> {
+    fn segments(self, low: Ratio, high: Ratio) -> impl DoubleEndedIterator<Item = Segment<'a>> {
+        let wing = self.wing.piece(low, high).map(Segment::displayed);
+        let spline = self
+            .expiry
+            .spline(self.spline_bound(low), self.spline_bound(high));
+        wing.into_iter().chain(spline.map(move |piece| Segment {
+            piece,
+            domain: Domain::Spline(self),
+        }))
+    }
+
+    fn interval_mass(self, lo: Ratio, hi: Ratio, condition: Option<Condition>) -> f64 {
+        let total = if let Some(c) = condition {
+            c.mass
+        } else if let Some(mass) = self.tails(lo).interval(self.tails(hi)) {
+            return mass;
+        } else {
+            self.expiry.cumulative().total
+        };
+        self.segments(lo, hi).map(|s| s.piece.mass()).sum::<f64>() / total
+    }
+
+    fn quantile(self, p: f64, condition: Option<Condition>, coordinate: Coordinate) -> f64 {
+        if let Some(c) = condition {
+            return invert(self.segments(c.low_x(), c.high_x()), c.mass, p)
+                .output(coordinate, self.forward);
+        }
+        let w = self.wing.weight / self.total;
+        let log_x = if p <= w {
+            self.wing.end.0.ln() + (p / w).ln() / self.wing.k
+        } else {
+            self.log_ratio(self.expiry.quantile_at(p, None))
+        };
+        Root::Log(log_x).output(coordinate, self.forward)
+    }
+
+    // Only the spline and right wing need original coordinates. Mapping
+    // the join exactly also prevents a spurious sliver of the original wing.
+    fn spline_bound(self, x: Ratio) -> Ratio {
+        let left = Ratio(self.expiry.surface.curve(self.expiry.index).breaks()[0]);
+        if x <= self.wing.end {
+            return left;
+        }
+        Ratio(((x.0.ln() + self.log_mean) / self.s).exp().max(left.0))
+    }
+
+    fn log_ratio(self, Ratio(z): Ratio) -> f64 {
+        self.s * z.ln() - self.log_mean
+    }
+
+    fn tails(self, x: Ratio) -> Tails {
+        if x.0.is_nan() {
+            return Tails {
+                below: x.0,
+                above: x.0,
+            };
+        }
+        if x <= self.wing.end {
+            let below = self.wing.below(Ratio(x.0.max(0.))) / self.total;
+            return Tails {
+                below,
+                above: 1. - below,
+            };
+        }
+        self.expiry.tails(self.spline_bound(x))
+    }
+
+    fn density(self, x: Ratio, coordinate: Coordinate, condition: Option<Condition>) -> f64 {
+        let density = self.density_at(x, coordinate) / condition.map_or(self.total, |c| c.mass);
+        match coordinate {
+            Coordinate::Price => density / self.forward,
+            _ => density,
+        }
+    }
+
+    fn density_at(self, x: Ratio, coordinate: Coordinate) -> f64 {
+        if x <= self.wing.end {
+            let PowerWing { end, k, weight } = self.wing;
+            if weight == 0. {
+                return 0.;
+            }
+            if coordinate == Coordinate::LogMoneyness {
+                return weight * k * (x.0 / end.0).powf(k);
+            }
+            return weight * (k / end.0) * (x.0 / end.0).powf(k - 1.);
+        }
+        let z = self.spline_bound(x);
+        if !z.0.is_finite() {
+            return 0.;
+        }
+        let density = self.expiry.density_at(z) * z.0 / self.s;
+        match coordinate {
+            Coordinate::LogMoneyness => density,
+            _ => density / x.0,
+        }
     }
 }
 
@@ -163,12 +274,8 @@ impl<'a> Distribution<'a> {
         Ratio(self.coordinate.ratio(value, self.source.forward()))
     }
 
-    fn output(&self, Ratio(x): Ratio) -> f64 {
-        match self.coordinate {
-            Coordinate::Price => x * self.source.forward(),
-            Coordinate::Normalized => x,
-            Coordinate::LogMoneyness => x.ln(),
-        }
+    fn output(&self, x: Ratio) -> f64 {
+        Root::Ratio(x).output(self.coordinate, self.source.forward())
     }
 
     /// Restrict this view in its current units. Open endpoints have zero
@@ -219,17 +326,23 @@ impl<'a> Distribution<'a> {
             bail!(UnfoldError::invalid_input("empty distribution interval"));
         }
         // Sum each component before weighting, in the same order as interval_mass.
-        c.mass = self
-            .source
-            .components()
-            .map(|(w, e)| {
-                let mass = e
-                    .pieces(c.low_x(), c.high_x())
-                    .map(Piece::checked_mass)
-                    .sum::<Result<f64>>()?;
-                Ok(w * mass)
-            })
-            .sum::<Result<f64>>()?;
+        let (low, high) = (c.low_x(), c.high_x());
+        c.mass = match self.source {
+            Source::Contracted(t) => t
+                .segments(low, high)
+                .map(|s| s.piece.checked_mass())
+                .sum::<Result<f64>>()?,
+            Source::Mixture(mix) => mix
+                .components()
+                .map(|(w, e)| {
+                    let mass = e
+                        .pieces(low, high)
+                        .map(Piece::checked_mass)
+                        .sum::<Result<f64>>()?;
+                    Ok(w * mass)
+                })
+                .sum::<Result<f64>>()?,
+        };
         if !c.mass.is_finite() || c.mass < f64::MIN_POSITIVE {
             bail!(UnfoldError::invalid_input(
                 "distribution mass is too small or nonfinite"
@@ -273,16 +386,23 @@ impl<'a> Distribution<'a> {
                 return 0.;
             }
         }
-        let Ratio(x) = self.ratio(value);
-        if x <= 0. || !x.is_finite() {
+        let x = self.ratio(value);
+        if x.0 <= 0. || !x.0.is_finite() {
             return 0.0;
         }
-        let density = self.source.blend(|e| e.density_at(Ratio(x)));
+        match self.source {
+            Source::Contracted(t) => t.density(x, self.coordinate, self.condition),
+            Source::Mixture(mix) => self.mixture_density(mix, x),
+        }
+    }
+
+    fn mixture_density(&self, mix: Mixture<'a>, x: Ratio) -> f64 {
+        let density = mix.blend(|e| e.density_at(x));
         let density = density / self.condition.map_or(1., |c| c.mass);
         match self.coordinate {
             Coordinate::Price => density / self.source.forward(),
             Coordinate::Normalized => density,
-            Coordinate::LogMoneyness => density * x,
+            Coordinate::LogMoneyness => density * x.0,
         }
     }
 
@@ -295,7 +415,10 @@ impl<'a> Distribution<'a> {
         if self.condition.is_some() {
             return self.probability(Ratio::ZERO, x);
         }
-        self.source.blend(|e| e.tails(x).below)
+        match self.source {
+            Source::Contracted(t) => t.tails(x).below,
+            Source::Mixture(mix) => mix.blend(|e| e.tails(x).below),
+        }
     }
 
     /// Probability of finishing above `value`, retaining precision in the right tail.
@@ -307,7 +430,10 @@ impl<'a> Distribution<'a> {
         if self.condition.is_some() {
             return self.probability(x, Ratio::INFINITY);
         }
-        self.source.blend(|e| e.tails(x).above)
+        match self.source {
+            Source::Contracted(t) => t.tails(x).above,
+            Source::Mixture(mix) => mix.blend(|e| e.tails(x).above),
+        }
     }
 
     /// Probability of finishing in `(lo, hi]`. Empty or reversed intervals have zero mass.
@@ -322,21 +448,30 @@ impl<'a> Distribution<'a> {
         if lo >= hi {
             return 0.;
         }
-        self.source
-            .blend(|e| e.interval_mass(lo, hi, self.condition))
-            / self.condition.map_or(1., |c| c.mass)
+        let (a, b) = self.condition.map_or((Ratio(lo.0.max(0.)), hi), |c| {
+            (Ratio(lo.0.max(c.low_x().0)), Ratio(hi.0.min(c.high_x().0)))
+        });
+        if a >= b {
+            return 0.;
+        }
+        match self.source {
+            Source::Contracted(t) => t.interval_mass(a, b, self.condition),
+            Source::Mixture(mix) => mix.blend(|e| e.interval_mass(a, b, self.condition)),
+        }
     }
 
     /// Fitted probability inside [the selected strike span](Expiry::quoted_strike_range)
     /// in any coordinate view. Coverage includes gaps between strikes and does
     /// not measure market confidence or how well quotes identify the density.
-    /// Returns zero for a single strike and `None` for blends or without a two-sided quote.
+    /// Returns zero for a single strike and `None` for blends, contractions or without a two-sided
+    /// quote.
     pub fn quoted_mass(&self) -> Option<f64> {
-        let Source::Fitted(expiry) = self.source else {
-            return None;
+        let expiry = match self.source {
+            Source::Mixture(Mixture::Fitted(e)) => e,
+            Source::Mixture(Mixture::Blended { .. }) | Source::Contracted(_) => return None,
         };
         let (lo, hi) = expiry.quoted_strike_range()?;
-        let forward = self.source.forward();
+        let forward = expiry.forward();
         Some(self.probability(Ratio(lo / forward), Ratio(hi / forward)))
     }
 
@@ -346,21 +481,22 @@ impl<'a> Distribution<'a> {
         if !(0.0 < p && p < 1.0) {
             return None;
         }
-        let x = match self.source {
-            Source::Fitted(e) => e.quantile_at(p, self.condition),
-            Source::Blended { .. } => {
-                let (low, high) = self.quantile_bracket(p)?;
-                self.blended_quantile(p, low, high)
+        match self.source {
+            Source::Mixture(Mixture::Fitted(e)) => {
+                Some(self.output(e.quantile_at(p, self.condition)))
             }
-        };
-        Some(self.output(x))
+            Source::Contracted(t) => Some(t.quantile(p, self.condition, self.coordinate)),
+            Source::Mixture(mix @ Mixture::Blended { .. }) => {
+                let (low, high) = self.quantile_bracket(mix, p)?;
+                Some(self.output(self.blended_quantile(mix, p, low, high)))
+            }
+        }
     }
 
-    fn quantile_bracket(&self, p: f64) -> Option<(Ratio, Ratio)> {
+    fn quantile_bracket(&self, mix: Mixture<'a>, p: f64) -> Option<(Ratio, Ratio)> {
         // Drop inactive components before inversion. Conditioning can also
         // leave just one component with support inside the retained interval.
-        let mut endpoints = self
-            .source
+        let mut endpoints = mix
             .components()
             .filter(|(w, _)| *w > 0.)
             .filter_map(|(_, e)| {
@@ -378,18 +514,18 @@ impl<'a> Distribution<'a> {
         Some(if a < b { (a, b) } else { (b, a) })
     }
 
-    fn blended_quantile(&self, p: f64, mut low: Ratio, mut high: Ratio) -> Ratio {
+    fn blended_quantile(&self, mix: Mixture<'a>, p: f64, mut low: Ratio, mut high: Ratio) -> Ratio {
         // Positive ratios have the same ordering as their bit patterns.
         // Bisect to adjacent floats even for brackets spanning many decades.
         while high.0.to_bits() - low.0.to_bits() > 1 {
             let mid = Ratio(f64::from_bits((low.0.to_bits() + high.0.to_bits()) / 2));
             // At zero density only the CDF defines the plateau boundary.
             // Independently accumulated survival can disagree by one ULP.
-            let empty = self.source.blend(|e| e.density_at(mid)) == 0.;
+            let empty = mix.blend(|e| e.density_at(mid)) == 0.;
             let before = if empty || p <= 0.5 {
                 let below = self.below(mid);
                 if empty && below == p {
-                    return self.plateau_start(low, mid);
+                    return Self::plateau_start(mix, low, mid);
                 }
                 below < p
             } else {
@@ -406,9 +542,8 @@ impl<'a> Distribution<'a> {
 
     // Stop at the last occupied span, even when the CDF rounds to the
     // plateau probability slightly before the exact boundary.
-    fn plateau_start(&self, low: Ratio, mid: Ratio) -> Ratio {
-        self.source
-            .components()
+    fn plateau_start(mix: Mixture<'a>, low: Ratio, mid: Ratio) -> Ratio {
+        mix.components()
             .filter_map(|(_, e)| e.pieces(low, mid).rev().find(|p| p.mass() > 0.))
             .fold(low, |start, p| if p.b > start { p.b } else { start })
     }
@@ -483,29 +618,14 @@ impl<'a> Expiry<'a> {
     }
 
     fn interval_mass(self, lo: Ratio, hi: Ratio, condition: Option<Condition>) -> f64 {
-        let (a, b, total) = if let Some(c) = condition {
-            (
-                Ratio(lo.0.max(c.low_x().0)),
-                Ratio(hi.0.min(c.high_x().0)),
-                1.,
-            )
+        let total = if let Some(c) = condition {
+            c.mass
+        } else if let Some(mass) = self.tails(lo).interval(self.tails(hi)) {
+            return mass;
         } else {
-            let left = self.tails(lo);
-            let right = self.tails(hi);
-            let mass = if left.below > right.above {
-                left.above - right.above
-            } else {
-                right.below - left.below
-            };
-            if mass >= 1e-6 {
-                return mass;
-            }
-            (Ratio(lo.0.max(0.)), hi, self.cumulative().total)
+            self.cumulative().total
         };
-        if a >= b {
-            return 0.;
-        }
-        self.pieces(a, b).map(Piece::mass).sum::<f64>() / total
+        self.pieces(lo, hi).map(Piece::mass).sum::<f64>() / total
     }
 
     fn quantile_at(self, p: f64, condition: Option<Condition>) -> Ratio {
@@ -513,33 +633,29 @@ impl<'a> Expiry<'a> {
             let pieces = self.pieces(c.low_x(), c.high_x()).map(Segment::displayed);
             return invert(pieces, c.mass, p).ratio();
         }
-        self.invert_tails(p, 1. - p)
-    }
-
-    fn invert_tails(self, below: f64, above: f64) -> Ratio {
         let curve = self.surface.curve(self.index);
         let grid = curve.breaks();
         let (power, rate) = curve.tails();
         let mass = self.cumulative();
         // Search the smaller tail so a tiny survival probability is never
         // reconstructed by subtracting a rounded CDF from one.
-        let i = if below <= above {
-            mass.nodes.partition_point(|node| node.below < below)
+        let i = if p <= 0.5 {
+            mass.nodes.partition_point(|node| node.below < p)
         } else {
-            mass.nodes.partition_point(|node| node.above > above)
+            mass.nodes.partition_point(|node| node.above > 1. - p)
         };
         let last = grid.len() - 1;
         if i == 0 {
-            Ratio(grid[0] * (below / mass.nodes[0].below).powf(1.0 / (power - 1.0)))
+            Ratio(grid[0] * (p / mass.nodes[0].below).powf(1.0 / (power - 1.0)))
         } else if i > last {
-            Ratio(grid[last] + (mass.nodes[last].above / above).ln() / rate)
+            Ratio(grid[last] + (mass.nodes[last].above / (1.0 - p)).ln() / rate)
         } else {
             let left = mass.nodes[i - 1];
             let right = mass.nodes[i];
-            let fraction = if above < below {
-                (left.above - above) / (left.above - right.above)
+            let fraction = if p > 0.5 {
+                (left.above - (1. - p)) / (left.above - right.above)
             } else {
-                (below - left.below) / (right.below - left.below)
+                (p - left.below) / (right.below - left.below)
             };
             let segment = LinearDensity::new(self, i - 1);
             Ratio(grid[i - 1] + segment.h * linear_quantile(segment.f0, segment.f1, fraction))
@@ -597,6 +713,18 @@ impl<'a> Expiry<'a> {
 struct Tails {
     below: f64,
     above: f64,
+}
+
+impl Tails {
+    // For small differences, integrate directly to avoid cancellation.
+    fn interval(self, right: Self) -> Option<f64> {
+        let mass = if self.below > right.above {
+            self.above - right.above
+        } else {
+            right.below - self.below
+        };
+        (mass >= 1e-6).then_some(mass)
+    }
 }
 
 /// On each cubic interval the second derivative interpolates its two
@@ -728,17 +856,45 @@ enum Direction {
     Backward,
 }
 
-struct Root(Ratio);
+// Keep the direct power root for linear views and its logarithm for underflow.
+enum Root {
+    Ratio(Ratio),
+    Power { ratio: Ratio, log: f64 },
+    Log(f64),
+}
 
 impl Root {
     fn ratio(self) -> Ratio {
-        self.0
+        match self {
+            Self::Ratio(x) | Self::Power { ratio: x, .. } => x,
+            Self::Log(log) => Ratio(log.exp()),
+        }
+    }
+
+    fn output(self, coordinate: Coordinate, forward: f64) -> f64 {
+        match coordinate {
+            Coordinate::Price => self.ratio().0 * forward,
+            Coordinate::Normalized => self.ratio().0,
+            Coordinate::LogMoneyness => match self {
+                Self::Ratio(x) => x.0.ln(),
+                Self::Power { log, .. } | Self::Log(log) => log,
+            },
+        }
+    }
+}
+
+impl Domain<'_> {
+    fn root(self, x: Ratio) -> Root {
+        match self {
+            Self::Displayed => Root::Ratio(x),
+            Self::Spline(t) => Root::Log(t.log_ratio(x)),
+        }
     }
 }
 
 // Work in conditional probabilities: target * total can underflow even
 // when the retained mass is normal and the quantile is finite.
-fn invert(pieces: impl DoubleEndedIterator<Item = Segment>, total: f64, p: f64) -> Root {
+fn invert<'a>(pieces: impl DoubleEndedIterator<Item = Segment<'a>>, total: f64, p: f64) -> Root {
     if p <= 0.5 {
         invert_from(pieces, total, p, Direction::Forward)
     } else {
@@ -746,13 +902,13 @@ fn invert(pieces: impl DoubleEndedIterator<Item = Segment>, total: f64, p: f64) 
     }
 }
 
-fn invert_from(
-    pieces: impl Iterator<Item = Segment>,
+fn invert_from<'a>(
+    pieces: impl Iterator<Item = Segment<'a>>,
     total: f64,
     mut target: f64,
     direction: Direction,
 ) -> Root {
-    for Segment { piece } in pieces {
+    for Segment { piece, domain } in pieces {
         let raw = piece.mass();
         let mass = raw / total;
         // On equality keep moving left across any plateau to the preceding positive piece.
@@ -761,7 +917,7 @@ fn invert_from(
             continue;
         }
         if target == 0. || target == mass {
-            return Root(piece.b);
+            return domain.root(piece.b);
         }
         let fraction = target / mass;
         let wing_fraction = |weight: f64| fraction * (raw / weight);
@@ -771,22 +927,30 @@ fn invert_from(
                 Direction::Forward => a + (b - a) * linear_quantile(l, r, fraction),
                 Direction::Backward => b - (b - a) * linear_quantile(r, l, fraction),
             },
-            Shape::Power(k, w) => match direction {
-                Direction::Forward => {
-                    let arg = (a / b).powf(k) + wing_fraction(w);
-                    b * arg.powf(1. / k)
-                }
-                Direction::Backward => {
-                    let offset = (-wing_fraction(w)).ln_1p() / k;
-                    b * offset.exp()
-                }
-            },
+            Shape::Power(k, w) => {
+                return match direction {
+                    Direction::Forward => {
+                        let arg = (a / b).powf(k) + wing_fraction(w);
+                        Root::Power {
+                            ratio: Ratio(b * arg.powf(1. / k)),
+                            log: b.ln() + arg.ln() / k,
+                        }
+                    }
+                    Direction::Backward => {
+                        let offset = (-wing_fraction(w)).ln_1p() / k;
+                        Root::Power {
+                            ratio: Ratio(b * offset.exp()),
+                            log: b.ln() + offset,
+                        }
+                    }
+                };
+            }
             Shape::Exponential(k, w) => match direction {
                 Direction::Forward => a - (-wing_fraction(w)).ln_1p() / k,
                 Direction::Backward => a - ((k * (a - b)).exp() + wing_fraction(w)).ln() / k,
             },
         };
-        return Root(Ratio(x));
+        return domain.root(Ratio(x));
     }
     unreachable!("positive mass covers the smaller tail")
 }

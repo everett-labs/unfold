@@ -2634,15 +2634,31 @@ fn interpolation_preserves_listed_carry_columns() -> Result<()> {
 }
 
 #[test]
-fn single_expiry_has_no_interpolation_interval() -> Result<()> {
+fn single_inverse_expiry_contracts_only_with_supplied_spot() -> Result<()> {
     let mut chain = load_fixture("SYN_CRYPTO_INVERSE_PURE");
     chain.expiries.truncate(1);
     let surface = unfold(&chain)?.surface;
     let t = surface.maturities()[0];
     surface.interpolate_expiry(t)?;
-    for other in [t - 1e-13, t + 1e-13] {
+    surface.interpolate_expiry(t - 1e-13)?;
+    let short = surface.interpolate_expiry(t / 2.)?;
+    let f = short.forward();
+    assert!(short.european_price(Call, f)? > 0.);
+    assert_abs_diff_eq!(
+        short.european_price(Call, 0.9 * f)? - short.european_price(Put, 0.9 * f)?,
+        0.1,
+        epsilon = 1e-14
+    );
+    assert_eq!(
+        surface.interpolate_expiry(t + 1e-13).unwrap_err().kind(),
+        ErrorKind::InvalidInput
+    );
+    chain.spot_ref = None;
+    let surface = unfold(&chain)?.surface;
+    surface.interpolate_expiry(t)?;
+    for maturity in [t - 1e-13, t / 2.] {
         assert_eq!(
-            surface.interpolate_expiry(other).unwrap_err().kind(),
+            surface.interpolate_expiry(maturity).unwrap_err().kind(),
             ErrorKind::InvalidInput
         );
     }
@@ -2781,12 +2797,10 @@ fn spot_interpolation_anchors_at_spot_and_steps_only_at_the_dividend_midpoint() 
         stepped.forward(),
         fit.surface.interpolate_expiry(mid)?.forward()
     );
+    let short = curve.maturities()[0] / 2.;
     assert_eq!(
-        fit.surface
-            .interpolate_expiry(curve.maturities()[0] / 2.)
-            .unwrap_err()
-            .kind(),
-        ErrorKind::InvalidInput
+        fit.surface.interpolate_expiry(short)?.carry(),
+        curve.interpolate(short)?
     );
     let before = discrete(mid - 1e-12);
     let after = discrete(mid);
