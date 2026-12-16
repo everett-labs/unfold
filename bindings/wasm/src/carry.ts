@@ -28,8 +28,26 @@ export interface ImpliedDividend {
   readonly estimated_cash: number;
 }
 
+export type DividendPolicy = "smooth" | "discrete_at_estimated_time";
+
+export interface InterpolationOptions {
+  readonly delivery?: string | null;
+  readonly dividends?: DividendPolicy;
+}
+
+export interface CarryPoint {
+  readonly maturity: number;
+  readonly forward: number;
+  readonly discount_factor: number | null;
+  readonly prepaid_forward: number | null;
+  readonly zero_rate: number | null;
+  readonly implied_yield: number | null;
+}
+
 /** An immutable snapshot. Expiry columns share the same index in increasing maturity order. */
 export interface CarryCurve {
+  /** Query the live fit at a maturity in years. Only the data columns are cloned. */
+  interpolate(maturity: number, options?: InterpolationOptions): CarryPoint;
   /** Each unlabeled expiry has a `null` entry. */
   readonly labels: readonly (string | null)[];
   /** Futures identifiers in maturity order. Each null futures entry is independent. */
@@ -55,7 +73,7 @@ export interface CarryCurve {
 }
 
 /** @internal */
-export function snapshot(curve: CarryCurve): CarryCurve {
+export function snapshot(curve: Omit<CarryCurve, "interpolate">, interpolate: CarryCurve["interpolate"]): CarryCurve {
   // The decoder already owns these ordinary arrays. Share them with expiry
   // getters without permitting edits that would disagree with Rust queries.
   for (const row of curve.sources) Object.freeze(row);
@@ -63,5 +81,6 @@ export function snapshot(curve: CarryCurve): CarryCurve {
   for (const column of Object.values(curve)) {
     if (Array.isArray(column)) Object.freeze(column);
   }
-  return Object.freeze(curve);
+  Object.defineProperty(curve, "interpolate", { value: interpolate, enumerable: false });
+  return Object.freeze(curve) as CarryCurve;
 }
