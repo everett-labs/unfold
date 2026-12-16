@@ -18,7 +18,9 @@ mod pricing;
 
 use serde_json::Value;
 use serde_json::json;
+use unfold_core::CarryQuery;
 use unfold_core::ContractSpec;
+use unfold_core::DividendPolicy;
 use unfold_core::ExerciseStyle::American;
 use unfold_core::ExerciseStyle::European;
 use unfold_core::Expiry;
@@ -30,6 +32,7 @@ use unfold_core::OptionKind::Put;
 use unfold_core::PremiumStyle;
 use unfold_core::Quote;
 use unfold_core::SettlementKind;
+use unfold_core::Surface;
 use unfold_core::UnderlyingKind;
 use unfold_core::unfold;
 
@@ -121,6 +124,9 @@ fn checks(chain: &OptionChain, original: &Fit) -> unfold_core::Result<Value> {
         error(unfold(&input))
     };
     let mut errors = json!({
+        "zeroMaturity": error(original.surface.carry().interpolate(0.0)),
+        "nanMaturity": error(original.surface.interpolate_expiry(f64::NAN)),
+        "pastLast": error(original.surface.interpolate_expiry(e.maturity() + 1.0)),
         "empty": fail(|c| c.expiries.clear()),
         "emptyExpiry": fail(|c| c.expiries[0].quotes.clear()),
         "noPairs": fail(|c| c.expiries[0].quotes.retain(|q| q.kind == Call)),
@@ -266,16 +272,80 @@ fn scenario(name: &str, chain: &OptionChain) -> unfold_core::Result<Value> {
     Ok(out)
 }
 
+fn interpolation(spot: &Surface, futures: &Surface) -> unfold_core::Result<Value> {
+    let event = &spot.carry().dividends().unwrap()[0];
+    let between = (event.earliest + event.estimated_time) / 2.0;
+    let sample = |t, dividends| -> unfold_core::Result<Value> {
+        let query = CarryQuery {
+            dividends,
+            ..Default::default()
+        };
+        let point = spot.carry().interpolate_with(t, query)?;
+        let e = spot.interpolate_expiry_with(t, query)?;
+        assert_eq!(point, e.carry());
+        let d = e.distribution();
+        let log = d.log_returns().condition(-0.05..0.1)?;
+        let k = 100.0;
+        Ok(json!({
+            "carry": point, "call": e.european_price(Call, k)?, "put": e.european_price(Put, k)?,
+            "iv": e.iv(k)?, "mean": d.mean()?, "moments": d.moments()?, "mode": d.mode()?,
+            "cdf": d.cdf(k), "median": d.quantile(0.5), "quotedMass": d.quoted_mass(),
+            "logMean": log.mean()?, "logCdf": log.cdf(0.0),
+        }))
+    };
+
+    // The middle listed expiry belongs to B. A must blend its own outer expiries.
+    let t = futures.carry().maturities()[1];
+    let query = CarryQuery {
+        delivery: Some("A"),
+        ..Default::default()
+    };
+    let e = futures.interpolate_expiry_with(t, query)?;
+    let rejected = |delivery| {
+        let query = CarryQuery {
+            delivery,
+            ..Default::default()
+        };
+        json!({
+            "carry": error(futures.carry().interpolate_with(t, query)),
+            "expiry": error(futures.interpolate_expiry_with(t, query)),
+        })
+    };
+    Ok(json!({
+        "smooth": sample(between, DividendPolicy::Smooth)?,
+        "discrete": sample(between, DividendPolicy::DiscreteAtEstimatedTime)?,
+        "short": sample(spot.carry().maturities()[0] / 2.0, DividendPolicy::Smooth)?,
+        "futures": {
+            "delivery": e.delivery(), "carry": futures.carry().interpolate_with(t, query)?,
+            "expiry": e.carry(), "missing": rejected(None), "unknown": rejected(Some("unknown")),
+        },
+    }))
+}
+
 fn fixtures(oracle: &mut Value) -> Result<(), Box<dyn std::error::Error>> {
     let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../fixtures");
     let read = |path| -> Result<Value, Box<dyn std::error::Error>> {
         Ok(serde_json::from_slice(&std::fs::read(path)?)?)
     };
+    let input = |name: &str| -> Result<OptionChain, Box<dyn std::error::Error>> {
+        Ok(serde_json::from_value(
+            read(dir.join(name))?["input"].take(),
+        )?)
+    };
+    let spot = input("syn_american_discrete_div.json")?;
+    let mut futures = input("syn_futures_style_margin.json")?;
+    futures.spec = ContractSpec::linear_futures(European, PremiumStyle::Upfront);
+    for (expiry, delivery) in futures.expiries.iter_mut().zip(["A", "B", "A"]) {
+        expiry.delivery = Some(delivery.into());
+    }
+    oracle["interpolation"] = interpolation(&unfold(&spot)?.surface, &unfold(&futures)?.surface)?;
+    oracle["interpolationInputs"] = json!({ "spot": spot, "futures": futures });
+
     let manifest = read(dir.join("manifest.json"))?;
     let mut cases = Vec::new();
     for entry in manifest["fixtures"].as_array().unwrap() {
         let file = entry["file"].as_str().unwrap();
-        let chain: OptionChain = serde_json::from_value(read(dir.join(file))?["input"].take())?;
+        let chain = input(file)?;
         cases.push(scenario(file, &chain).map_err(|e| format!("{file}: {e:?}"))?);
         if file == "syn_crypto_inverse_pure.json" {
             oracle["sparse"] = json!(pricing::sparse_forwards(chain)?);

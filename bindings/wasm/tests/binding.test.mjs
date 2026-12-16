@@ -231,6 +231,88 @@ test("typed helpers, one-sided quotes, labels, missing fields and unknown varian
   fit.free();
 });
 
+test("interpolation validates eagerly and keeps alternating dividend policies independent", async () => {
+  await init();
+  const fit = unfold(native.interpolationInputs.spot);
+  try {
+    const surface = fit.surface;
+    const curve = surface.carry();
+    const [{ estimated_time: t }] = curve.dividends;
+    const last = curve.maturities.at(-1);
+    for (const query of [curve.interpolate, surface.interpolateExpiry]) {
+      query(last, { delivery: null, dividends: "smooth" });
+      for (const maturity of ["0.1", 0, NaN, last + Number.EPSILON]) {
+        assert.throws(() => query(maturity), invalidInput);
+      }
+      for (const options of [
+        { typo: undefined }, { [Symbol("x")]: 1 }, Object.defineProperty({}, "hidden", { value: 1 }),
+        { delivery: 1 }, { dividends: null }, { dividends: "step" },
+      ]) {
+        assert.throws(() => query(t, options), invalidInput);
+      }
+    }
+
+    const inherited = Object.create({ dividends: "discrete_at_estimated_time" });
+    const smooth = surface.interpolateExpiry(t);
+    assert.equal(curve.interpolate(t, inherited).forward, curve.interpolate(t).forward);
+    assert.equal(surface.interpolateExpiry(t, inherited).forward(), smooth.forward());
+    const discrete = surface.interpolateExpiry(t, { dividends: "discrete_at_estimated_time" });
+    const d = smooth.distribution();
+    assert.ok(smooth.forward() > discrete.forward());
+    assert.ok(smooth.europeanPrice("call", 100) > discrete.europeanPrice("call", 100));
+    close(d.mean(), smooth.forward(), "smooth after discrete");
+    close(discrete.distribution().mean(), discrete.forward(), "discrete after smooth");
+    assert.throws(() => smooth.europeanPrice("CALL", 100), invalidInput);
+    assert.throws(() => smooth.europeanPrice("put", "100"), invalidInput);
+    assert.throws(() => smooth.iv("100"), invalidInput);
+    assert.ok(smooth.iv(100) > 0);
+
+    const short = surface.interpolateExpiry(curve.maturities[0] / 2);
+    assert.ok(short.distribution().moments().variance < d.moments().variance);
+    close(short.distribution().mean(), short.forward(), "short after smooth");
+  } finally {
+    fit.free();
+  }
+});
+
+test("interpolation rechecks the fit after reading options", async () => {
+  await init();
+  for (const select of [s => s.carry().interpolate, s => s.interpolateExpiry]) {
+    const fit = unfold(input);
+    try {
+      const query = select(fit.surface);
+      const options = { get delivery() { fit.free(); return null; } };
+      assert.throws(() => query(input.expiries[0].maturity, options), ReferenceError);
+    } finally {
+      fit.free();
+    }
+  }
+});
+
+test("switching deliveries at one maturity preserves the blended and listed views", async () => {
+  await init();
+  const fit = unfold(native.interpolationInputs.futures);
+  try {
+    const t = fit.surface.carry().maturities[1];
+    function sample(delivery) {
+      const view = fit.surface.interpolateExpiry(t, { delivery });
+      return {
+        forward: view.forward(), call: view.europeanPrice("call", 80),
+        mass: view.distribution().quotedMass(),
+      };
+    }
+    const a = sample("A");
+    const b = sample("B");
+    assert.notEqual(a.forward, b.forward);
+    assert.notEqual(a.call, b.call);
+    assert.equal(a.mass, null);
+    assert.ok(b.mass > 0);
+    assert.deepEqual(sample("A"), a);
+  } finally {
+    fit.free();
+  }
+});
+
 test("immutable carry snapshots outlive the fit, borrowed views share its lifetime", async () => {
   await init();
   const { input } = native.fixtures.find(x => x.file === "syn_american_discrete_div.json");
@@ -239,6 +321,14 @@ test("immutable carry snapshots outlive the fit, borrowed views share its lifeti
   const carry = fit.surface.carry();
   const source = e.carrySource();
   const before = structuredClone(carry);
+  const t = carry.maturities[0] / 2;
+  const point = carry.interpolate(t);
+  const interp = fit.surface.interpolateExpiry(t);
+  const copied = interp.carry();
+  const short = interp.distribution();
+  const conditioned = short.logReturns().condition({ low: 0 });
+  assert.throws(() => { point.forward = 0; }, TypeError);
+  assert.throws(() => { copied.forward = 0; }, TypeError);
   const k = 105;
   const defaultPremium = e.earlyExercisePremium("put", k);
   const coarse = e.pricer({ min_tree_steps: 2 });
@@ -265,6 +355,11 @@ test("immutable carry snapshots outlive the fit, borrowed views share its lifeti
     fit.free();
     fit.free();
     for (const query of [
+      () => carry.interpolate(t), () => fit.surface.interpolateExpiry(t),
+      interp.carry, interp.delivery, interp.maturity, interp.forward, interp.discountFactor,
+      interp.prepaidForward, interp.zeroRate, interp.impliedYield, interp.distribution,
+      () => interp.europeanPrice("put", k), () => interp.iv(k),
+      short.normalized, short.logReturns, () => short.condition({ low: k }), conditioned.mean,
       () => fit.surface.carry(), () => e.carrySource(), () => e.discountFactor(), () => e.impliedYield(),
       () => e.prepaidForward(), () => e.atmTotalVariance(), () => e.ivSmoothed(k), () => e.pricer(),
       () => coarse.earlyExercisePremium("put", k),
@@ -275,6 +370,9 @@ test("immutable carry snapshots outlive the fit, borrowed views share its lifeti
     assert.equal(other.earlyExercisePremium("put", k), premium);
     assert.deepEqual(another.surface.carry(), before);
     assert.deepEqual(carry, before);
+    assert.deepEqual(structuredClone(carry), before);
+    assert.deepEqual(copied, point);
+    assert.ok(before.spot < point.forward && point.forward < before.forwards[0]);
   } finally {
     another.free();
   }

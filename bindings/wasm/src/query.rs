@@ -17,11 +17,15 @@
 
 use self_cell::self_cell;
 use serde::Deserialize;
+use serde::Serialize;
+use unfold_bindings::CarryPoint;
 use unfold_bindings::Coordinate;
 use unfold_bindings::Failure;
+use unfold_bindings::OwnedCarryQuery;
 use unfold_bindings::Restriction;
 use unfold_bindings::evaluate;
 use unfold_core::Expiry;
+use unfold_core::InterpolatedExpiry;
 use unfold_core::OptionKind;
 use unfold_core::Pricer;
 use unfold_core::Surface;
@@ -50,7 +54,23 @@ enum Operation {
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
-enum Probability {
+pub(super) enum InterpolatedOperation {
+    Summary,
+    EuropeanPrice(OptionKind, f64),
+    Iv(f64),
+    Distribution(Coordinate, Option<Restriction>, Probability),
+    Condition(Coordinate, Option<Restriction>, Option<f64>, Option<f64>),
+}
+
+#[derive(Serialize)]
+struct InterpolatedSummary<'a> {
+    delivery: Option<&'a str>,
+    carry: CarryPoint,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(super) enum Probability {
     Mean,
     Moments,
     Mode,
@@ -121,10 +141,19 @@ impl Settings {
     }
 }
 
-type Cache<'a> = Vec<Option<(Settings, Pricer<'a>)>>;
+#[derive(PartialEq, Eq)]
+struct InterpolatedKey {
+    maturity_bits: u64,
+    query: OwnedCarryQuery,
+}
 
-// The surface and its borrowing pricers are released together,
-// even if JS created many short-lived views with different settings.
+struct Cache<'a> {
+    pricers: Vec<Option<(Settings, Pricer<'a>)>>,
+    interpolated: Option<(InterpolatedKey, InterpolatedExpiry<'a>)>,
+}
+
+// Keep only the last interpolation per surface so repeated queries share
+// the short-end contraction without retaining every maturity a slider visits.
 self_cell!(
     pub(super) struct CachedSurface {
         owner: Surface,
@@ -135,7 +164,10 @@ self_cell!(
 
 impl From<Surface> for CachedSurface {
     fn from(surface: Surface) -> Self {
-        Self::new(surface, |s| s.expiries().map(|_| None).collect())
+        Self::new(surface, |s| Cache {
+            pricers: s.expiries().map(|_| None).collect(),
+            interpolated: None,
+        })
     }
 }
 
@@ -147,7 +179,7 @@ impl CachedSurface {
                 .ok_or_else(|| invalid("invalid expiry"))?;
             Ok(match op {
                 Operation::Pricing(settings, op) => {
-                    let slot = &mut cache[index];
+                    let slot = &mut cache.pricers[index];
                     let pricer = match slot {
                         Some((active, p)) if *active == settings => p,
                         _ => &mut slot.insert((settings, settings.pricer(e)?)).1,
@@ -172,24 +204,79 @@ impl CachedSurface {
                     encode(coordinate.condition(e, bounds, low, high)?)
                 }
                 Operation::Distribution(coordinate, bounds, op) => {
-                    let d = coordinate.distribution(e, bounds)?;
-                    match op {
-                        Probability::Mean => encode(d.mean()?),
-                        Probability::Moments => encode(d.moments()?),
-                        Probability::Mode => encode(d.mode()?),
-                        Probability::Densities(v) => encode(d.densities(&v)),
-                        Probability::Cdfs(v) => encode(d.cdfs(&v)),
-                        Probability::ProbsAbove(v) => encode(d.probs_above(&v)),
-                        Probability::Quantiles(v) => encode(d.quantiles(&v)),
-                        Probability::Density(x) => encode(d.density(x)),
-                        Probability::Cdf(x) => encode(d.cdf(x)),
-                        Probability::ProbAbove(x) => encode(d.prob_above(x)),
-                        Probability::ProbBetween(lo, hi) => encode(d.prob_between(lo, hi)),
-                        Probability::QuotedMass => encode(d.quoted_mass()),
-                        Probability::Quantile(p) => encode(d.quantile(p)),
-                    }
+                    dispatch_distribution(coordinate.distribution(e, bounds)?, op)?
                 }
             })
         })
     }
+
+    pub(super) fn query_interpolated(
+        &mut self,
+        maturity: f64,
+        query: OwnedCarryQuery,
+        op: InterpolatedOperation,
+    ) -> Result<Vec<u8>, Failure> {
+        self.with_dependent_mut(|surface, cache| {
+            let key = InterpolatedKey {
+                maturity_bits: maturity.to_bits(),
+                query,
+            };
+            let slot = &mut cache.interpolated;
+            let interp = match slot {
+                Some((active, expiry)) if *active == key => expiry,
+                _ => {
+                    let expiry = surface.interpolate_expiry_with(maturity, key.query.as_query())?;
+                    &mut slot.insert((key, expiry)).1
+                }
+            };
+            Ok(match op {
+                InterpolatedOperation::Summary => encode(InterpolatedSummary {
+                    delivery: interp.delivery(),
+                    carry: interp.carry().into(),
+                }),
+                InterpolatedOperation::EuropeanPrice(kind, k) => {
+                    encode(interp.european_price(kind, k)?)
+                }
+                InterpolatedOperation::Iv(k) => encode(interp.iv(k)?),
+                InterpolatedOperation::Distribution(coordinate, bounds, op) => {
+                    let d = coordinate.distribution_of(
+                        interp.distribution(),
+                        interp.forward(),
+                        bounds,
+                    )?;
+                    dispatch_distribution(d, op)?
+                }
+                InterpolatedOperation::Condition(coordinate, bounds, low, high) => {
+                    encode(coordinate.condition_of(
+                        interp.distribution(),
+                        interp.forward(),
+                        bounds,
+                        low,
+                        high,
+                    )?)
+                }
+            })
+        })
+    }
+}
+
+fn dispatch_distribution(
+    d: unfold_core::Distribution<'_>,
+    op: Probability,
+) -> unfold_core::Result<Vec<u8>> {
+    Ok(match op {
+        Probability::Mean => encode(d.mean()?),
+        Probability::Moments => encode(d.moments()?),
+        Probability::Mode => encode(d.mode()?),
+        Probability::Densities(v) => encode(d.densities(&v)),
+        Probability::Cdfs(v) => encode(d.cdfs(&v)),
+        Probability::ProbsAbove(v) => encode(d.probs_above(&v)),
+        Probability::Quantiles(v) => encode(d.quantiles(&v)),
+        Probability::Density(x) => encode(d.density(x)),
+        Probability::Cdf(x) => encode(d.cdf(x)),
+        Probability::ProbAbove(x) => encode(d.prob_above(x)),
+        Probability::ProbBetween(lo, hi) => encode(d.prob_between(lo, hi)),
+        Probability::QuotedMass => encode(d.quoted_mass()),
+        Probability::Quantile(p) => encode(d.quantile(p)),
+    })
 }

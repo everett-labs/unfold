@@ -12,6 +12,7 @@ const native = nativeReference();
 // The Python process receives inputs and query coordinates only, never expected values.
 const input = {
   input: native.input,
+  interpolationInputs: native.interpolationInputs,
   strike: native.strike,
   point: native.pricing.point,
   sparse: native.sparse.map(item => item.input),
@@ -42,6 +43,7 @@ for (const [i, item] of native.fixtures.entries()) {
     checkNative(e.values, values, `${item.file}[${j}]`);
   });
 }
+checkNative(py.interpolation, native.interpolation, "interpolation");
 comparePricing(py, native, { python: true });
 
 const wasm = await collect(native);

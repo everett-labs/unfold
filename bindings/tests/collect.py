@@ -101,6 +101,47 @@ def error(fn):
     raise AssertionError("Expected UnfoldError")
 
 
+def interpolation(inputs):
+    spot = unfold(inputs["spot"]).surface
+    futures = unfold(inputs["futures"]).surface
+    event = spot.carry.dividends[0]
+    between = (event.earliest + event.estimated_time) / 2
+
+    def sample(t, dividends="smooth"):
+        point = spot.carry.interpolate(t, dividends=dividends)
+        view = spot.interpolate_expiry(t, dividends=dividends)
+        if point != view.carry:
+            raise AssertionError("Interpolated carry mismatch")
+        d = view.distribution()
+        log = d.log_returns().condition(-0.05, 0.1)
+        m = d.moments()
+        return {
+            "carry": asdict(point), "call": view.european_price("call", 100),
+            "put": view.european_price("put", 100), "iv": view.iv(100), "mean": d.mean(),
+            "moments": dict(mean=m.mean, variance=m.variance, skewness=m.skewness, excess_kurtosis=m.excess_kurtosis),
+            "mode": d.mode(), "cdf": d.cdf(100), "median": d.quantile(0.5), "quotedMass": d.quoted_mass,
+            "logMean": log.mean(), "logCdf": log.cdf(0),
+        }
+
+    t = futures.carry.maturities[1]
+    view = futures.interpolate_expiry(t, delivery="A")
+
+    def rejected(delivery):
+        return {
+            "carry": error(lambda: futures.carry.interpolate(t, delivery=delivery)),
+            "expiry": error(lambda: futures.interpolate_expiry(t, delivery=delivery)),
+        }
+
+    return {
+        "smooth": sample(between), "discrete": sample(between, "discrete_at_estimated_time"),
+        "short": sample(spot.carry.maturities[0] / 2),
+        "futures": {
+            "delivery": view.delivery, "carry": asdict(futures.carry.interpolate(t, delivery="A")),
+            "expiry": asdict(view.carry), "missing": rejected(None), "unknown": rejected("unknown"),
+        },
+    }
+
+
 def collect(data):
     chain, k = data["input"], data["strike"]
     fit = unfold(chain)
@@ -141,6 +182,9 @@ def collect(data):
     normalized = e.pricer().normalized()
     log = e.pricer().log_moneyness()
     errors = {
+        "zeroMaturity": error(lambda: fit.surface.carry.interpolate(0)),
+        "nanMaturity": error(lambda: fit.surface.interpolate_expiry(math.nan)),
+        "pastLast": error(lambda: fit.surface.interpolate_expiry(e.maturity + 1)),
         "zeroSteps": error(lambda: e.pricer(min_tree_steps=0)),
         "oneStep": error(lambda: e.pricer(min_tree_steps=1)),
         "zeroSmoothed": error(lambda: e.iv_smoothed(0)),
@@ -190,6 +234,7 @@ def collect(data):
     m = view.moments()
     grid = [0.05, -0.03, 0.05]
     return {
+        "interpolation": interpolation(data["interpolationInputs"]),
         "statistics": [view.mean(), view.mode(), m.mean, m.variance, m.skewness, m.excess_kurtosis,
                        *view.densities(grid), *view.cdfs(grid), *view.probs_above(grid), *view.quantiles(grid)],
         "python": sys.version.split()[0], "target": target(), **summary(fit),

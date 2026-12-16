@@ -22,10 +22,14 @@ use pyo3::prelude::*;
 use pyo3::types::PyBool;
 use pyo3::types::PyDict;
 use pythonize::pythonize;
+use self_cell::self_cell;
 use unfold_bindings::CarryCurve;
+use unfold_bindings::CarryPoint;
 use unfold_bindings::CarrySource;
+use unfold_core::InterpolatedExpiry as CoreExpiry;
 
 use crate::distribution::Distribution;
+use crate::distribution::Source;
 use crate::error::python_error;
 use crate::evaluate;
 use crate::input;
@@ -90,7 +94,42 @@ impl Surface {
     fn carry<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
         let curve = CarryCurve::from(self.0.carry());
         py.import("unfold_py._reports")?
-            .call_method1("carry_curve", (pythonize(py, &curve)?,))
+            .call_method1("carry_curve", (pythonize(py, &curve)?, self.clone()))
+    }
+
+    #[pyo3(signature = (maturity, *, delivery=None, dividends="smooth"))]
+    fn _interpolate_carry<'py>(
+        &self,
+        py: Python<'py>,
+        maturity: Number,
+        delivery: Option<String>,
+        dividends: &str,
+    ) -> PyResult<Bound<'py, PyAny>> {
+        let query = input::carry_query(delivery, dividends)?;
+        let point = self
+            .0
+            .carry()
+            .interpolate_with(maturity.0, query.as_query())
+            .map_err(python_error)?;
+        carry_point(py, point)
+    }
+
+    /// Interpolate a European view at a positive maturity in years.
+    #[pyo3(signature = (maturity, *, delivery=None, dividends="smooth"))]
+    fn interpolate_expiry(
+        &self,
+        maturity: Number,
+        delivery: Option<String>,
+        dividends: &str,
+    ) -> PyResult<InterpolatedExpiry> {
+        let query = input::carry_query(delivery, dividends)?;
+        let cell = ExpiryCell::try_new(self.clone(), |surface| {
+            surface
+                .0
+                .interpolate_expiry_with(maturity.0, query.as_query())
+        })
+        .map_err(python_error)?;
+        Ok(InterpolatedExpiry(Arc::new(cell)))
     }
 
     /// Resolved contract conventions, including premium style.
@@ -263,6 +302,89 @@ impl Expiry {
     /// Risk-neutral distribution in terminal price units.
     #[getter]
     fn distribution(&self) -> Distribution {
-        Distribution::new(self.clone())
+        Distribution::new(Source::Fitted(self.clone()))
+    }
+}
+
+fn carry_point(py: Python<'_>, point: unfold_core::CarryPoint) -> PyResult<Bound<'_, PyAny>> {
+    let fields = pythonize(py, &CarryPoint::from(point))?.cast_into::<PyDict>()?;
+    py.import("unfold_py._reports")?
+        .getattr("CarryPoint")?
+        .call((), Some(&fields))
+}
+
+self_cell!(
+    struct ExpiryCell {
+        owner: Surface,
+        #[covariant]
+        dependent: CoreExpiry,
+    }
+);
+
+/// An immutable European expiry with interpolated carry and distribution.
+#[pyclass(frozen, module = "unfold_py")]
+#[derive(Clone)]
+pub(crate) struct InterpolatedExpiry(Arc<ExpiryCell>);
+
+impl InterpolatedExpiry {
+    pub(crate) fn view(&self) -> &CoreExpiry<'_> {
+        self.0.borrow_dependent()
+    }
+}
+
+#[pymethods]
+impl InterpolatedExpiry {
+    #[getter]
+    fn carry<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyAny>> {
+        carry_point(py, self.view().carry())
+    }
+
+    #[getter]
+    fn delivery(&self) -> Option<&str> {
+        self.view().delivery()
+    }
+
+    #[getter]
+    fn maturity(&self) -> f64 {
+        self.view().maturity()
+    }
+
+    #[getter]
+    fn forward(&self) -> f64 {
+        self.view().forward()
+    }
+
+    #[getter]
+    fn discount_factor(&self) -> Option<f64> {
+        self.view().discount_factor()
+    }
+
+    #[getter]
+    fn prepaid_forward(&self) -> Option<f64> {
+        self.view().prepaid_forward()
+    }
+
+    #[getter]
+    fn zero_rate(&self) -> Option<f64> {
+        self.view().zero_rate()
+    }
+
+    #[getter]
+    fn implied_yield(&self) -> Option<f64> {
+        self.view().implied_yield()
+    }
+
+    fn european_price(&self, kind: &str, strike: Number) -> PyResult<f64> {
+        self.view()
+            .european_price(input::kind(kind, "kind")?, strike.0)
+            .map_err(python_error)
+    }
+
+    fn iv(&self, strike: Number) -> PyResult<Option<f64>> {
+        self.view().iv(strike.0).map_err(python_error)
+    }
+
+    fn distribution(&self) -> Distribution {
+        Distribution::new(Source::Interpolated(self.clone()))
     }
 }

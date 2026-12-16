@@ -20,8 +20,11 @@ mod error;
 mod evaluate;
 
 pub use carry::CarryCurve;
+pub use carry::CarryPoint;
 pub use carry::CarrySource;
+pub use carry::DividendPolicy;
 pub use carry::ImpliedDividend;
+pub use carry::OwnedCarryQuery;
 pub use config::AMERICAN_TOL;
 pub use config::Config;
 pub use config::SHAPE_TOL;
@@ -78,7 +81,15 @@ impl Coordinate {
         expiry: unfold_core::Expiry<'_>,
         restriction: Option<Restriction>,
     ) -> unfold_core::Result<unfold_core::Distribution<'_>> {
-        let price = expiry.distribution();
+        self.distribution_of(expiry.distribution(), expiry.forward(), restriction)
+    }
+
+    pub fn distribution_of(
+        self,
+        price: unfold_core::Distribution<'_>,
+        forward: f64,
+        restriction: Option<Restriction>,
+    ) -> unfold_core::Result<unfold_core::Distribution<'_>> {
         let base = match self {
             Self::Price => price,
             Self::Normalized | Self::LogReturns => price.normalized(),
@@ -86,7 +97,7 @@ impl Coordinate {
         let view = match restriction {
             None => base,
             Some(r) => {
-                let (lo, hi) = r.endpoints(self, expiry.forward());
+                let (lo, hi) = r.endpoints(self, forward);
                 base.condition(bounds(lo, hi))?
             }
         };
@@ -103,12 +114,23 @@ impl Coordinate {
         low: Option<f64>,
         high: Option<f64>,
     ) -> unfold_core::Result<Restriction> {
+        self.condition_of(expiry.distribution(), expiry.forward(), previous, low, high)
+    }
+
+    pub fn condition_of(
+        self,
+        price: unfold_core::Distribution<'_>,
+        forward: f64,
+        previous: Option<Restriction>,
+        low: Option<f64>,
+        high: Option<f64>,
+    ) -> unfold_core::Result<Restriction> {
         // Validate before intersection so a redundant bound cannot hide NaN,
         // infinity, or an unrepresentable coordinate conversion.
-        self.distribution(expiry, previous)?
+        self.distribution_of(price, forward, previous)?
             .condition(bounds(low, high))?;
         let (start, end) = previous
-            .map(|r| r.endpoints(self, expiry.forward()))
+            .map(|r| r.endpoints(self, forward))
             .unwrap_or_default();
         // Match core's exact endpoint projection before applying exp.
         let endpoint = |value: f64| match self {

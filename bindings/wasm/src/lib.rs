@@ -22,12 +22,15 @@ use std::cell::RefCell;
 use std::collections::BTreeMap;
 
 use query::CachedSurface;
+use query::InterpolatedOperation;
 use query::Query;
 use serde::Deserialize;
 use serde::Serialize;
 use unfold_bindings::CarryCurve;
+use unfold_bindings::CarryPoint;
 use unfold_bindings::Config;
 use unfold_bindings::Failure;
+use unfold_bindings::OwnedCarryQuery;
 use unfold_core::AuditReport;
 use unfold_core::ContractSpec;
 use unfold_core::Diagnostics;
@@ -50,6 +53,17 @@ enum Request {
     ScoreQuotes {
         chain: OptionChain,
         tol_ticks: Option<f64>,
+    },
+    InterpolateCarry {
+        maturity: f64,
+        delivery: Option<String>,
+        dividends: Option<String>,
+    },
+    Interpolated {
+        maturity: f64,
+        delivery: Option<String>,
+        dividends: Option<String>,
+        op: InterpolatedOperation,
     },
     Query(Query),
     Free,
@@ -105,6 +119,12 @@ struct Runtime {
 }
 
 impl Runtime {
+    fn cached_surface(&mut self, id: u32) -> Result<&mut CachedSurface, Failure> {
+        self.surfaces
+            .get_mut(&id)
+            .ok_or_else(|| invalid("invalid fit"))
+    }
+
     fn dispatch(&mut self, id: u32, index: usize) -> Result<Vec<u8>, Failure> {
         let request = rmp_serde::from_slice(&self.buffer).map_err(invalid)?;
         let surface = || {
@@ -112,6 +132,10 @@ impl Runtime {
                 .get(&id)
                 .map(CachedSurface::borrow_owner)
                 .ok_or_else(|| invalid("invalid fit"))
+        };
+        let carry_query = |delivery, dividends: Option<String>| {
+            OwnedCarryQuery::new(delivery, dividends.as_deref().unwrap_or("smooth"))
+                .map_err(invalid)
         };
         match request {
             Request::Fit { chain, config } => {
@@ -150,11 +174,28 @@ impl Runtime {
                 &chain,
                 tol_ticks.unwrap_or(unfold_bindings::TOL_TICKS),
             )?)),
-            Request::Query(op) => self
-                .surfaces
-                .get_mut(&id)
-                .ok_or_else(|| invalid("invalid fit"))?
-                .query(index, op),
+            Request::InterpolateCarry {
+                maturity,
+                delivery,
+                dividends,
+            } => {
+                let query = carry_query(delivery, dividends)?;
+                let point = surface()?
+                    .carry()
+                    .interpolate_with(maturity, query.as_query())?;
+                Ok(encode(CarryPoint::from(point)))
+            }
+            Request::Interpolated {
+                maturity,
+                delivery,
+                dividends,
+                op,
+            } => self.cached_surface(id)?.query_interpolated(
+                maturity,
+                carry_query(delivery, dividends)?,
+                op,
+            ),
+            Request::Query(op) => self.cached_surface(id)?.query(index, op),
             Request::Free => {
                 self.surfaces.remove(&id);
                 Ok(encode(()))
