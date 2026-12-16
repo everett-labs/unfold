@@ -101,6 +101,39 @@ fn missing_forward_and_missing_midpoints_identify_only_the_affected_delivery() {
 }
 
 #[test]
+fn impossible_pair_leaves_the_other_expiry_on_the_same_delivery_usable() {
+    let mut chain = futures();
+    chain.expiries.truncate(3);
+    chain.spot_ref = Some(100.);
+    for i in [0, 2] {
+        chain.expiries[i].public_forward = None;
+    }
+    // The put bid exceeds strike plus call ask. Only this expiry needs
+    // a better anchor; the other expiry on A can still use spot.
+    chain.expiries[0].quotes.push(Quote::put(100., 110., 111.));
+    check_recovery(
+        chain,
+        &FitConfig::default(),
+        ErrorKind::InsufficientQuotes,
+        &[0],
+    );
+}
+
+#[test]
+fn nonfinite_spline_program_data_follows_the_bad_quote_in_either_input_order() {
+    let mut chain = futures();
+    chain.expiries.drain(1..3);
+    for expiry in &mut chain.expiries {
+        expiry.delivery = None;
+    }
+    chain.expiries[0].quotes[0].tick = Some(1e-307);
+    let config = FitConfig::default();
+    check_recovery(chain.clone(), &config, ErrorKind::SolverFailure, &[0]);
+    chain.expiries.reverse();
+    check_recovery(chain, &config, ErrorKind::SolverFailure, &[1]);
+}
+
+#[test]
 fn unnamed_future_reports_the_same_input_position_in_the_cause_and_indices() {
     let mut chain = futures();
     chain.expiries.drain(1..3);

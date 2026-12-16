@@ -301,6 +301,7 @@ impl<'a> Probe<'a> {
                 } else {
                     0.
                 };
+                let start = qp.num_vars();
                 let basis = Basis::around(&mut qp, pilot, tick, margin);
                 let (weights, roughness) = weights(
                     &obs[j].rows,
@@ -311,6 +312,7 @@ impl<'a> Probe<'a> {
                 );
                 basis.regularize(&mut qp, obs[j].width, roughness, LOGNORMAL);
                 basis.density_smooth(&mut qp, obs[j].width, roughness, quoted[j]);
+                qp.tag_vars(start, self.input_index(j));
                 if let Some(target) = targets[j] {
                     let weight = cfg.anchor_weight / pilot.breaks().len() as f64;
                     let variance = obs[j].width.powi(2);

@@ -726,7 +726,7 @@ pub(super) fn collect(
                             "{}: no active pair supports a positive forward",
                             group.display_name()
                         ))
-                        .with_expiry_indices(group.input_indices(chain))
+                        .with_expiry_indices([chain.expiries[j].input_index])
                     );
                 }
             }

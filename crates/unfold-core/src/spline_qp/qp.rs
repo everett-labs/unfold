@@ -116,11 +116,36 @@ impl Entries {
 #[derive(Default)]
 pub struct Qp {
     linear: Vec<f64>,
+    var_expiry: Vec<Option<usize>>,
     hessian: Entries,
     inequalities: Vec<Row>,
 }
 
 impl Qp {
+    pub fn num_vars(&self) -> usize {
+        self.linear.len()
+    }
+    pub fn tag_vars(&mut self, start: usize, input_index: usize) {
+        self.var_expiry.resize(self.num_vars(), None);
+        self.var_expiry[start..].fill(Some(input_index));
+    }
+    fn owner(&self, j: usize) -> Option<usize> {
+        self.var_expiry.get(j).copied().flatten()
+    }
+    fn row_owner(&self, row: &Row) -> Option<usize> {
+        let mut owners = row.terms.iter().map(|&(j, _)| self.owner(j));
+        let first = owners.next()??;
+        owners.all(|owner| owner == Some(first)).then_some(first)
+    }
+    // Pending quote losses can be expanded after all expiry blocks are built.
+    fn loss_vars(&mut self, row: &Row) -> (Row, Row) {
+        let start = self.num_vars();
+        let vars = (self.var(), self.var());
+        if let Some(owner) = self.row_owner(row) {
+            self.tag_vars(start, owner);
+        }
+        vars
+    }
     pub fn var(&mut self) -> Row {
         self.linear.push(0.);
         Row::var(self.linear.len() - 1)
@@ -159,8 +184,7 @@ impl Qp {
     // The r² block already exists. New variables have higher indices.
     pub fn expand(&mut self, r: &Row, w: f64) {
         let index = self.linear.len();
-        let t = self.var();
-        let v = self.var();
+        let (t, v) = self.loss_vars(r);
         self.cost(&t, -w * r.const_term);
         self.hessian.push(index, index, w);
         for &(i, a) in &r.terms {
@@ -171,12 +195,29 @@ impl Qp {
         self.cost(&v, w);
     }
     pub fn hinge(&mut self, r: Row, w: f64) {
-        let u = self.var();
-        let v = self.var();
+        let (u, v) = self.loss_vars(&r);
         self.le(r - u.clone(), v.clone());
         self.le(Row::default(), v.clone());
         self.penalty(u, w / 2.);
         self.cost(&v, w);
+    }
+
+    #[cold]
+    fn nonfinite_error(&self, a: &Entries, rhs: &[f64]) -> UnfoldError {
+        fn invalid(values: &[f64]) -> impl Iterator<Item = usize> + '_ {
+            values
+                .iter()
+                .enumerate()
+                .filter_map(|(i, v)| (!v.is_finite()).then_some(i))
+        }
+        let h = &self.hessian;
+        let vars = invalid(&h.values)
+            .flat_map(|k| [h.rows[k], h.cols[k]])
+            .chain(invalid(&self.linear))
+            .chain(invalid(&a.values).map(|k| a.cols[k]))
+            .chain(invalid(rhs).flat_map(|i| self.inequalities[i].terms.iter().map(|&(j, _)| j)));
+        UnfoldError::solver_failure("non-finite spline QP data")
+            .with_expiry_indices(vars.filter_map(|j| self.owner(j)))
     }
 
     pub fn solve(&self, tol: f64) -> Result<(Vec<f64>, SolverStatus)> {
@@ -201,7 +242,7 @@ impl Qp {
             .chain(&rhs)
             .any(|v| !v.is_finite())
         {
-            bail!(UnfoldError::solver_failure("non-finite spline QP data"));
+            bail!(self.nonfinite_error(&a, &rhs));
         }
         let p = CscMatrix::new_from_triplets(
             n,
