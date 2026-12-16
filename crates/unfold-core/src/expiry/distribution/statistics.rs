@@ -22,8 +22,10 @@ use ricemath_quad::qag;
 
 use super::Coordinate;
 use super::Distribution;
+use super::Expiry;
 use super::Piece;
 use super::Ratio;
+use super::Segment;
 use super::Shape;
 use super::Source;
 use crate::Result;
@@ -42,7 +44,7 @@ pub struct Moments {
     pub excess_kurtosis: Option<f64>,
 }
 
-impl Distribution<'_> {
+impl<'a> Distribution<'a> {
     /// Expected value in the current coordinate.
     pub fn mean(&self) -> Result<f64> {
         let (mean, ..) = self.first_pass()?;
@@ -69,8 +71,15 @@ impl Distribution<'_> {
             .map_or((Ratio::ZERO, Ratio::INFINITY), |c| (c.low_x(), c.high_x()))
     }
 
-    fn first_pass(&self) -> Result<(f64, Center, f64)> {
+    fn for_each_segment(&self, mut visit: impl FnMut(f64, Segment) -> Result<()>) -> Result<()> {
         let (low, high) = self.bounds();
+        self.source.components().try_for_each(|(w, e)| {
+            e.pieces(low, high)
+                .try_for_each(|p| visit(w, Segment::displayed(p)))
+        })
+    }
+
+    fn first_pass(&self) -> Result<(f64, Center, f64)> {
         let mut center = Center {
             axis: self.axis(),
             origin: Ratio::ZERO,
@@ -81,20 +90,18 @@ impl Distribution<'_> {
         let normalizer = self.condition.map_or(1., |c| c.mass);
         let mut mass = 0.;
         let mut sum = 0.;
-        for (w, p) in self.weighted_pieces(low, high) {
-            let weight = w * p.checked_mass()?;
+        self.for_each_segment(|w, p| {
+            let weight = w * p.piece.checked_mass()?;
             if weight == 0. {
-                continue;
+                return Ok(());
             }
             if mass == 0. {
-                center.origin = match center.axis {
-                    Axis::Log if p.a == Ratio::ZERO => Ratio(1.),
-                    _ => p.a,
-                };
+                center.origin = p.origin(center.axis);
             }
             mass += weight;
             sum += (weight / normalizer) * p.centered(center, |x| x)?;
-        }
+            Ok(())
+        })?;
         center.displacement = sum / (mass / normalizer);
         let origin = match center.axis {
             Axis::Linear => center.origin.0,
@@ -110,22 +117,23 @@ impl Distribution<'_> {
     /// Integrate about the mean to avoid subtracting nearly equal raw moments.
     pub fn moments(&self) -> Result<Moments> {
         let (mean, mut center, total) = self.first_pass()?;
-        let (low, high) = self.bounds();
+        let mean = mean * self.scale();
         let expectation = |center, f: fn(f64) -> f64| -> Result<f64> {
             let mut sum = 0.;
-            for (w, p) in self.weighted_pieces(low, high) {
-                let weight = w * p.mass() / total;
+            self.for_each_segment(|w, p| {
+                let weight = w * p.piece.mass() / total;
                 if weight > 0. {
                     sum += weight * p.centered(center, f)?;
                 }
-            }
+                Ok(())
+            })?;
             Ok(sum)
         };
         // Mean absolute deviation tracks the occupied scale even in tiny or unbounded wings.
         center.unit = expectation(center, f64::abs)?;
         if center.unit == 0. {
             return Ok(Moments {
-                mean: mean * self.scale(),
+                mean,
                 variance: 0.,
                 skewness: None,
                 excess_kurtosis: None,
@@ -151,56 +159,36 @@ impl Distribution<'_> {
             ));
         }
         Ok(Moments {
-            mean: mean * scale,
+            mean,
             variance,
             skewness,
             excess_kurtosis,
         })
     }
 
-    // The delivery grid fixes both wing joins and exponents. Between
-    // joins the sum is linear on each intersection of the two grids.
-    fn mode_pieces(&self, low: Ratio, high: Ratio) -> impl Iterator<Item = Result<Piece>> + '_ {
-        let (lo, other) = match self.source {
-            Source::Fitted(e) => (e, None),
-            Source::Blended { lo, hi, weight, .. } => (lo, Some((hi, weight))),
-        };
-        let mut left = lo.pieces(low, high).peekable();
-        let mut right = other.map(|(hi, w)| (hi.pieces(low, high).peekable(), w));
-        std::iter::from_fn(move || {
-            let Some((right, w)) = &mut right else {
-                return left.next().map(Ok);
-            };
-            let l = *left.peek()?;
-            let r = *right.peek()?;
-            if l.b <= r.b {
-                left.next();
-            }
-            if r.b <= l.b {
-                right.next();
-            }
-            Some(l.merge(r, *w))
-        })
-    }
-
     /// Leftmost density maximum, or None if no leftmost maximizer exists.
     pub fn mode(&self) -> Result<Option<f64>> {
-        enum Peak {
-            Unattained,
-            Attained(Ratio),
-            OpenPlateau,
-        }
-
         let (low, high) = self.bounds();
+        match self.source {
+            Source::Fitted(e) => {
+                self.mode_of(e.pieces(low, high).map(|p| Ok(Segment::displayed(p))))
+            }
+            Source::Blended { lo, hi, weight, .. } => {
+                self.mode_of(merged_segments(lo, hi, weight, low, high))
+            }
+        }
+    }
+
+    fn mode_of(&self, segments: impl Iterator<Item = Result<Segment>>) -> Result<Option<f64>> {
         let axis = self.axis();
         let mut best = 0.;
         let mut peak = Peak::Unattained;
-        for p in self.mode_pieces(low, high) {
-            let p = p?;
-            if p.checked_mass()? == 0. {
+        for segment in segments {
+            let segment = segment?;
+            if segment.piece.checked_mass()? == 0. {
                 continue;
             }
-            let Piece { a, b, shape } = p;
+            let Piece { a, b, shape } = segment.piece;
             // Visit candidates from left to right. An excluded peak still
             // sets the height that a later, attained peak must match.
             let mut consider = |x: Ratio, height: f64| {
@@ -208,14 +196,7 @@ impl Distribution<'_> {
                     return;
                 }
                 best = height;
-                let included =
-                    x > Ratio::ZERO && self.condition.is_none_or(|c| (c.low, c.high).contains(&x));
-                peak = match (axis, shape) {
-                    _ if included => Peak::Attained(x),
-                    (Axis::Linear, Shape::Line(l, r)) if l == r => Peak::OpenPlateau,
-                    (Axis::Linear, Shape::Power(1., _)) => Peak::OpenPlateau,
-                    _ => Peak::Unattained,
-                };
+                peak = segment.peak(self, axis, x);
             };
             match (axis, shape) {
                 (Axis::Linear, Shape::Line(l, r)) => {
@@ -251,9 +232,59 @@ impl Distribution<'_> {
             }
         }
         Ok(match peak {
-            Peak::Attained(x) => Some(self.output(x)),
+            Peak::Attained(x) => Some(x),
             Peak::Unattained | Peak::OpenPlateau => None,
         })
+    }
+}
+
+fn merged_segments<'a>(
+    lo: Expiry<'a>,
+    hi: Expiry<'a>,
+    weight: f64,
+    low: Ratio,
+    high: Ratio,
+) -> impl Iterator<Item = Result<Segment>> {
+    // The delivery grid fixes both wing joins and exponents.
+    let mut left = lo.pieces(low, high).peekable();
+    let mut right = hi.pieces(low, high).peekable();
+    std::iter::from_fn(move || {
+        let l = *left.peek()?;
+        let r = *right.peek()?;
+        if l.b <= r.b {
+            left.next();
+        }
+        if r.b <= l.b {
+            right.next();
+        }
+        Some(l.merge(r, weight).map(Segment::displayed))
+    })
+}
+
+enum Peak {
+    Unattained,
+    Attained(f64),
+    OpenPlateau,
+}
+
+impl Segment {
+    fn origin(self, axis: Axis) -> Ratio {
+        let a = self.piece.a;
+        match axis {
+            Axis::Log if a == Ratio::ZERO => Ratio(1.),
+            _ => a,
+        }
+    }
+
+    fn peak(self, view: &Distribution, axis: Axis, x: Ratio) -> Peak {
+        if x > Ratio::ZERO && view.condition.is_none_or(|c| (c.low, c.high).contains(&x)) {
+            return Peak::Attained(view.output(x));
+        }
+        match (axis, self.piece.shape) {
+            (Axis::Linear, Shape::Line(l, r)) if l == r => Peak::OpenPlateau,
+            (Axis::Linear, Shape::Power(1., _)) => Peak::OpenPlateau,
+            _ => Peak::Unattained,
+        }
     }
 }
 
@@ -309,14 +340,16 @@ impl Piece {
         };
         Ok(Self { a, b, shape })
     }
+}
 
+impl Segment {
     // Integrate local distances so even a one-ULP interval has interior points.
     fn centered(self, center: Center, f: impl Fn(f64) -> f64) -> Result<f64> {
-        let (a, b) = (self.a.0, self.b.0);
+        let (a, b) = (self.piece.a.0, self.piece.b.0);
         let moment = |x: f64| f(x / center.unit);
-        match self.shape {
+        match self.piece.shape {
             Shape::Line(l, r) => {
-                let offset = center.offset(self.a);
+                let offset = center.offset(self.piece.a);
                 integrate(|u| {
                     let dx = u * (b - a);
                     let delta = match center.axis {
@@ -327,8 +360,8 @@ impl Piece {
                 })
             }
             Shape::Power(k, _) => {
-                let offset = center.offset(self.b);
-                let limit = -k * self.log_ratio();
+                let offset = center.offset(self.piece.b);
+                let limit = -k * self.piece.log_ratio();
                 match center.axis {
                     Axis::Linear => exponential(limit, k, |t| {
                         let z = -t / k;
@@ -343,7 +376,7 @@ impl Piece {
                 }
             }
             Shape::Exponential(k, _) => {
-                let offset = center.offset(self.a);
+                let offset = center.offset(self.piece.a);
                 exponential(k * (b - a), 1., |t| {
                     let delta = match center.axis {
                         Axis::Linear => t / k,
