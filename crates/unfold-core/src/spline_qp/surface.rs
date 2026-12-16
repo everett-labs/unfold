@@ -375,7 +375,10 @@ impl Surface {
 
     #[inline]
     pub(crate) fn usable_iv(x: f64, call: NormalizedCall, maturity: f64) -> Option<f64> {
-        let strict_iv = implied_vol_from_normalized_call(x, call, maturity);
+        Self::filter_iv(implied_vol_from_normalized_call(x, call, maturity))
+    }
+
+    pub(crate) fn filter_iv(strict_iv: f64) -> Option<f64> {
         (strict_iv.is_finite() && strict_iv > 1e-4).then_some(strict_iv)
     }
 

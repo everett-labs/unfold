@@ -72,6 +72,39 @@ impl Condition {
     }
 }
 
+#[derive(Clone, Copy, Debug)]
+struct PowerWing {
+    end: Ratio,
+    k: f64,
+    weight: f64,
+}
+
+impl PowerWing {
+    fn below(self, x: Ratio) -> f64 {
+        self.weight * (x.0 / self.end.0).powf(self.k)
+    }
+
+    fn piece(self, low: Ratio, high: Ratio) -> Option<Piece> {
+        let b = Ratio(high.0.min(self.end.0));
+        (low < b).then(|| Piece {
+            a: low,
+            b,
+            shape: Shape::Power(self.k, self.below(b)),
+        })
+    }
+}
+
+#[derive(Clone, Copy)]
+struct Segment {
+    piece: Piece,
+}
+
+impl Segment {
+    fn displayed(piece: Piece) -> Self {
+        Self { piece }
+    }
+}
+
 /// Risk-neutral distribution of the terminal underlying price for one expiry.
 ///
 /// Queries start in price units. Use [`normalized()`](Self::normalized) for
@@ -206,12 +239,6 @@ impl<'a> Distribution<'a> {
             condition: Some(c),
             ..*self
         })
-    }
-
-    fn weighted_pieces(&self, low: Ratio, high: Ratio) -> impl Iterator<Item = (f64, Piece)> + 'a {
-        self.source
-            .components()
-            .flat_map(move |(w, e)| e.pieces(low, high).map(move |p| (w, p)))
     }
 
     /// Densities in input order.
@@ -389,12 +416,29 @@ impl<'a> Distribution<'a> {
 
 impl<'a> Expiry<'a> {
     fn pieces(self, low: Ratio, high: Ratio) -> impl DoubleEndedIterator<Item = Piece> + 'a {
+        self.wing()
+            .piece(low, high)
+            .into_iter()
+            .chain(self.spline(low, high))
+    }
+
+    fn wing(self) -> PowerWing {
+        let curve = self.surface.curve(self.index);
+        let end = Ratio(curve.breaks()[0]);
+        let alpha = curve.tails().0;
+        PowerWing {
+            end,
+            k: alpha - 1.,
+            weight: alpha * self.surface.resolve_zero(curve.put) / end.0,
+        }
+    }
+
+    fn spline(self, low: Ratio, high: Ratio) -> impl DoubleEndedIterator<Item = Piece> + 'a {
         let surface = self.surface;
         let curve = surface.curve(self.index);
         let grid = curve.breaks();
-        let (alpha, rate) = curve.tails();
+        let rate = curve.tails().1;
         let last = grid.len() - 1;
-        let left = grid[0];
         let right = grid[last];
         let start = grid[1..].partition_point(|&x| x <= low.0);
         let end = grid[..last].partition_point(|&x| x < high.0);
@@ -409,19 +453,13 @@ impl<'a> Expiry<'a> {
             let shape = Shape::Line(at(a), at(b));
             Piece { a, b, shape }
         });
-        let b = Ratio(high.0.min(left));
         let a = Ratio(low.0.max(right));
-        let power = (low < b).then(|| {
-            let weight = alpha * surface.resolve_zero(curve.put) / left;
-            let shape = Shape::Power(alpha - 1., weight * (b.0 / left).powf(alpha - 1.));
-            Piece { a: low, b, shape }
-        });
         let exponential = (a < high).then(|| {
             let weight = rate * surface.resolve_zero(curve.right);
             let shape = Shape::Exponential(rate, weight * (-rate * (a.0 - right)).exp());
             Piece { a, b: high, shape }
         });
-        power.into_iter().chain(spans).chain(exponential)
+        spans.chain(exponential)
     }
 
     fn density_at(self, Ratio(x): Ratio) -> f64 {
@@ -472,36 +510,36 @@ impl<'a> Expiry<'a> {
 
     fn quantile_at(self, p: f64, condition: Option<Condition>) -> Ratio {
         if let Some(c) = condition {
-            let pieces = self.pieces(c.low_x(), c.high_x());
-            return if p <= 0.5 {
-                invert(pieces, c.mass, p, Direction::Forward)
-            } else {
-                invert(pieces.rev(), c.mass, 1. - p, Direction::Backward)
-            };
+            let pieces = self.pieces(c.low_x(), c.high_x()).map(Segment::displayed);
+            return invert(pieces, c.mass, p).ratio();
         }
+        self.invert_tails(p, 1. - p)
+    }
+
+    fn invert_tails(self, below: f64, above: f64) -> Ratio {
         let curve = self.surface.curve(self.index);
         let grid = curve.breaks();
         let (power, rate) = curve.tails();
         let mass = self.cumulative();
         // Search the smaller tail so a tiny survival probability is never
         // reconstructed by subtracting a rounded CDF from one.
-        let i = if p <= 0.5 {
-            mass.nodes.partition_point(|node| node.below < p)
+        let i = if below <= above {
+            mass.nodes.partition_point(|node| node.below < below)
         } else {
-            mass.nodes.partition_point(|node| node.above > 1. - p)
+            mass.nodes.partition_point(|node| node.above > above)
         };
         let last = grid.len() - 1;
         if i == 0 {
-            Ratio(grid[0] * (p / mass.nodes[0].below).powf(1.0 / (power - 1.0)))
+            Ratio(grid[0] * (below / mass.nodes[0].below).powf(1.0 / (power - 1.0)))
         } else if i > last {
-            Ratio(grid[last] + (mass.nodes[last].above / (1.0 - p)).ln() / rate)
+            Ratio(grid[last] + (mass.nodes[last].above / above).ln() / rate)
         } else {
             let left = mass.nodes[i - 1];
             let right = mass.nodes[i];
-            let fraction = if p > 0.5 {
-                (left.above - (1. - p)) / (left.above - right.above)
+            let fraction = if above < below {
+                (left.above - above) / (left.above - right.above)
             } else {
-                (p - left.below) / (right.below - left.below)
+                (below - left.below) / (right.below - left.below)
             };
             let segment = LinearDensity::new(self, i - 1);
             Ratio(grid[i - 1] + segment.h * linear_quantile(segment.f0, segment.f1, fraction))
@@ -690,15 +728,31 @@ enum Direction {
     Backward,
 }
 
+struct Root(Ratio);
+
+impl Root {
+    fn ratio(self) -> Ratio {
+        self.0
+    }
+}
+
 // Work in conditional probabilities: target * total can underflow even
 // when the retained mass is normal and the quantile is finite.
-fn invert(
-    pieces: impl Iterator<Item = Piece>,
+fn invert(pieces: impl DoubleEndedIterator<Item = Segment>, total: f64, p: f64) -> Root {
+    if p <= 0.5 {
+        invert_from(pieces, total, p, Direction::Forward)
+    } else {
+        invert_from(pieces.rev(), total, 1. - p, Direction::Backward)
+    }
+}
+
+fn invert_from(
+    pieces: impl Iterator<Item = Segment>,
     total: f64,
     mut target: f64,
     direction: Direction,
-) -> Ratio {
-    for piece in pieces {
+) -> Root {
+    for Segment { piece } in pieces {
         let raw = piece.mass();
         let mass = raw / total;
         // On equality keep moving left across any plateau to the preceding positive piece.
@@ -707,29 +761,32 @@ fn invert(
             continue;
         }
         if target == 0. || target == mass {
-            return piece.b;
+            return Root(piece.b);
         }
         let fraction = target / mass;
         let wing_fraction = |weight: f64| fraction * (raw / weight);
         let (a, b) = (piece.a.0, piece.b.0);
-        return Ratio(match (piece.shape, direction) {
-            (Shape::Line(l, r), Direction::Forward) => {
-                a + (b - a) * linear_quantile(l, r, fraction)
-            }
-            (Shape::Line(l, r), Direction::Backward) => {
-                b - (b - a) * linear_quantile(r, l, fraction)
-            }
-            (Shape::Power(k, w), Direction::Forward) => {
-                b * ((a / b).powf(k) + wing_fraction(w)).powf(1. / k)
-            }
-            (Shape::Power(k, w), Direction::Backward) => {
-                b * ((-wing_fraction(w)).ln_1p() / k).exp()
-            }
-            (Shape::Exponential(k, w), Direction::Forward) => a - (-wing_fraction(w)).ln_1p() / k,
-            (Shape::Exponential(k, w), Direction::Backward) => {
-                a - ((k * (a - b)).exp() + wing_fraction(w)).ln() / k
-            }
-        });
+        let x = match piece.shape {
+            Shape::Line(l, r) => match direction {
+                Direction::Forward => a + (b - a) * linear_quantile(l, r, fraction),
+                Direction::Backward => b - (b - a) * linear_quantile(r, l, fraction),
+            },
+            Shape::Power(k, w) => match direction {
+                Direction::Forward => {
+                    let arg = (a / b).powf(k) + wing_fraction(w);
+                    b * arg.powf(1. / k)
+                }
+                Direction::Backward => {
+                    let offset = (-wing_fraction(w)).ln_1p() / k;
+                    b * offset.exp()
+                }
+            },
+            Shape::Exponential(k, w) => match direction {
+                Direction::Forward => a - (-wing_fraction(w)).ln_1p() / k,
+                Direction::Backward => a - ((k * (a - b)).exp() + wing_fraction(w)).ln() / k,
+            },
+        };
+        return Root(Ratio(x));
     }
     unreachable!("positive mass covers the smaller tail")
 }
