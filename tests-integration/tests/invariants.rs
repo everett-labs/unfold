@@ -34,7 +34,7 @@ use unfold_core::PremiumStyle;
 use unfold_core::PremiumStyle::FuturesStyle;
 use unfold_core::PremiumStyle::Upfront;
 use unfold_core::Quote;
-use unfold_core::evaluate_quote_fit;
+use unfold_core::score_quotes;
 use unfold_core::unfold;
 use unfold_core::unfold_with;
 
@@ -530,7 +530,7 @@ fn widely_separated_futures_prices_preserve_each_delivery() -> TestResult {
                 compare_curve(expiry, combined, spec, Comparison::Regroup)?;
             }
             let a = separate.diagnostics.quote_fit;
-            let b = evaluate_quote_fit(&joint.surface, &single, 1e-4)?;
+            let b = score_quotes(&joint.surface, &single, 1e-4)?;
             assert!(a.n_evaluated_quotes > 0);
             count += a.n_evaluated_quotes;
             assert_eq!(a.n_evaluated_quotes, b.n_evaluated_quotes);

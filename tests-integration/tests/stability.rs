@@ -43,7 +43,7 @@ use unfold_core::OptionKind;
 use unfold_core::Pricer;
 use unfold_core::Quote;
 use unfold_core::config::CarryConfig;
-use unfold_core::evaluate_quote_fit;
+use unfold_core::score_quotes;
 use unfold_core::unfold;
 
 type TestResult<T = ()> = Result<T, Box<dyn Error>>;
@@ -457,7 +457,7 @@ fn untouched_coverage(
         chain.expiries[1].quotes.remove(index);
     }
     let score = |chain: &OptionChain| {
-        evaluate_quote_fit(&fit.surface, chain, SCORE_TOL_TICKS).map(|s| s.within_one_tick_pct)
+        score_quotes(&fit.surface, chain, SCORE_TOL_TICKS).map(|s| s.within_one_tick_pct)
     };
     let global = score(&chain)?;
     chain.expiries = vec![chain.expiries.swap_remove(1)];

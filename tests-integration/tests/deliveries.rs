@@ -31,7 +31,7 @@ use unfold_core::PremiumStyle::Upfront;
 use unfold_core::Quote;
 use unfold_core::QuoteSelection;
 use unfold_core::Surface;
-use unfold_core::evaluate_quote_fit;
+use unfold_core::score_quotes;
 use unfold_core::unfold;
 use unfold_core::unfold_with;
 
@@ -238,9 +238,9 @@ fn anchoring_and_scoring_respect_delivery_ids() -> TestResult {
     assert!(anchored.is_finite() && unanchored.is_finite());
     assert_abs_diff_ne!(anchored, unanchored, epsilon = next.tick);
     assert_abs_diff_eq!(anchored, price(6.0)?, epsilon = next.tick);
-    evaluate_quote_fit(&s, &next, 0.0)?;
+    score_quotes(&s, &next, 0.0)?;
     next.expiries[0].delivery = Some("C".into());
-    let score = evaluate_quote_fit(&s, &next, 0.0);
+    let score = score_quotes(&s, &next, 0.0);
     assert!(matches!(score, Err(e) if e.kind() == ErrorKind::InsufficientQuotes));
     Ok(())
 }
@@ -483,7 +483,7 @@ fn american_default_selects_and_scores_each_delivery_independently() -> TestResu
             if id % 2 == 0 {
                 expected += 1;
             }
-            let scored = evaluate_quote_fit(&fit.surface, &chain, 0.)?;
+            let scored = score_quotes(&fit.surface, &chain, 0.)?;
             assert_eq!(scored.n_evaluated_quotes, expected);
         }
     }
@@ -515,7 +515,7 @@ fn default_selection_is_shared_only_within_a_delivery() -> TestResult {
             );
             assert_eq!(fit.diagnostics.quote_fit.n_evaluated_quotes, expected);
             assert_eq!(
-                evaluate_quote_fit(&fit.surface, &chain, 0.)?.n_evaluated_quotes,
+                score_quotes(&fit.surface, &chain, 0.)?.n_evaluated_quotes,
                 expected
             );
             chain.expiries.reverse();

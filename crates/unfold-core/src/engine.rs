@@ -187,7 +187,7 @@ pub struct Fit {
 /// Returns [`InsufficientQuotes`](crate::ErrorKind::InsufficientQuotes) if no spreads
 /// qualify. Rejects invalid chains, mismatched contract conventions, negative or
 /// non-finite tolerances and pricing errors.
-pub fn evaluate_quote_fit(
+pub fn score_quotes(
     surface: &Surface,
     chain: &OptionChain,
     tol_ticks: f64,

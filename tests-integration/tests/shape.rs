@@ -27,7 +27,7 @@ use unfold_core::PremiumStyle::FuturesStyle;
 use unfold_core::Quote;
 use unfold_core::Result;
 use unfold_core::Surface;
-use unfold_core::evaluate_quote_fit;
+use unfold_core::score_quotes;
 use unfold_core::unfold;
 
 #[derive(Deserialize)]
@@ -164,7 +164,7 @@ fn a_stale_quote_inside_the_convex_bounds_does_not_create_an_event() -> Result<(
     let shift = (after.atm_iv().unwrap() - before.atm_iv().unwrap()).abs();
     assert!(shift < 0.01, "ATM IV moved by {} points", shift * 100.0);
     chain.expiries[0].quotes.retain(|q| q.strike != 102.0);
-    let score = evaluate_quote_fit(&stressed, &chain, 0.0)?;
+    let score = score_quotes(&stressed, &chain, 0.0)?;
     assert_eq!(score.n_evaluated_quotes, 18);
     assert_eq!(score.within_one_tick_pct, 100.0);
     Ok(())
@@ -196,7 +196,7 @@ fn event_quotes_keep_both_peaks_even_on_a_sparse_grid() -> Result<()> {
         }
         for slice in &input.expiries {
             let one = OptionChain::new(input.spec, input.tick, vec![slice.clone()]);
-            let score = evaluate_quote_fit(&fit.surface, &one, 1e-4)?;
+            let score = score_quotes(&fit.surface, &one, 1e-4)?;
             assert!(
                 score.within_one_tick_pct >= 95.0,
                 "sparse={sparse}: {score:?}"

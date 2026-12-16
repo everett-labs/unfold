@@ -39,7 +39,7 @@ use crate::QuoteSelection;
 use crate::Surface;
 use crate::american::TerminalPrices;
 use crate::audit_surface;
-use crate::evaluate_quote_fit;
+use crate::score_quotes;
 use crate::unfold;
 use crate::unfold_with;
 
@@ -358,7 +358,7 @@ fn terminal_prices_match_standalone_audit_and_scoring() -> crate::Result<()> {
         config.american.min_tree_steps = steps;
         let fit = Engine::new(config)?.fit(&chain)?;
         let audit = audit_surface(&fit.surface, Some(&chain), 1e-6, 1e-3)?;
-        let metrics = evaluate_quote_fit(&fit.surface, &chain, 1e-4)?;
+        let metrics = score_quotes(&fit.surface, &chain, 1e-4)?;
         // Round-trippable float encodings distinguish even the sign of zero.
         assert_eq!(
             serde_json::to_string(&fit.audit.expect("audit")).unwrap(),
