@@ -426,21 +426,36 @@ mod tests {
             parity_pairs: 1,
             public_forward_weight: Some(weight),
         };
-        snapshot.expiries[0].carry_source = joint(1.0);
-        assert!(serde_json::to_string(&snapshot).is_ok());
+        Surface::from_snapshot(snapshot.clone())?;
         let reject = |corrupt: &dyn Fn(&mut SurfaceSnapshot)| {
             let mut invalid = snapshot.clone();
             corrupt(&mut invalid);
             assert!(serde_json::to_string(&invalid).is_err());
+            assert_eq!(
+                Surface::from_snapshot(invalid).unwrap_err().kind(),
+                crate::ErrorKind::InvalidInput
+            );
         };
         reject(&|s| s.solver_tol = f64::NAN);
         reject(&|s| s.spot = Some(f64::INFINITY));
-        reject(&|s| s.expiries[0].carry_source = joint(f64::NAN));
+
         reject(&|s| s.expiries[0].breakpoints[0] = f64::INFINITY);
         reject(&|s| s.expiries[0].quoted_strike_range = Some((f64::NAN, 2.)));
         reject(&|s| s.expiries[0].controls[0] = f64::NAN);
         reject(&|s| s.expiries[0].left_tail_put = f64::NEG_INFINITY);
         reject(&|s| s.expiries[0].quoted_strike_range = Some((1., f64::INFINITY)));
+        snapshot = crate::unfold(&load_fixture("syn_futures_style_margin"))?
+            .surface
+            .to_snapshot();
+        snapshot.expiries[0].carry_source = joint(1.0);
+        assert!(serde_json::to_string(&snapshot).is_ok());
+        Surface::from_snapshot(snapshot.clone())?;
+        snapshot.expiries[0].carry_source = joint(f64::NAN);
+        assert!(serde_json::to_string(&snapshot).is_err());
+        assert_eq!(
+            Surface::from_snapshot(snapshot).unwrap_err().kind(),
+            crate::ErrorKind::InvalidInput
+        );
         Ok(())
     }
 }
