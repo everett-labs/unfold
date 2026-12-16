@@ -269,7 +269,23 @@ impl Basis {
         // Differentiate the actual price controls independently of the
         // constraints, including at the two polynomial/tail joins.
         let controls: Vec<_> = self.calls.iter().map(|r| r.eval(solution)).collect();
-        let t = &self.axis.t;
+        Curve::build(self.axis.clone(), controls, self.put.eval(solution))
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct Curve {
+    axis: Axis,
+    controls: Vec<f64>,
+    /// Local power series in u=(x-left)/interval_width.
+    pub(crate) pieces: Vec<[f64; 4]>,
+    pub(crate) put: f64,
+    pub(crate) right: f64,
+}
+
+impl Curve {
+    fn build(axis: Axis, controls: Vec<f64>, put: f64) -> Self {
+        let t = &axis.t;
         let slopes: Vec<_> = controls
             .windows(2)
             .enumerate()
@@ -280,15 +296,13 @@ impl Basis {
             .enumerate()
             .map(|(i, p)| 2. * (p[1] - p[0]) / (t[i + 4] - t[i + 2]))
             .collect();
-        let pieces = self
-            .axis
+        let pieces = axis
             .breaks()
             .windows(2)
             .enumerate()
             .map(|(i, p)| {
                 let value = |v: &[f64], degree| {
-                    self.axis
-                        .weights(i, p[0], degree)
+                    axis.weights(i, p[0], degree)
                         .iter()
                         .zip(&v[i..])
                         .map(|(w, c)| w * c)
@@ -304,26 +318,14 @@ impl Basis {
             })
             .collect();
         Curve {
-            axis: self.axis.clone(),
+            axis,
             pieces,
-            put: self.put.eval(solution),
+            put,
             right: *controls.last().unwrap(),
             controls,
         }
     }
-}
 
-#[derive(Clone, Debug)]
-pub struct Curve {
-    axis: Axis,
-    controls: Vec<f64>,
-    /// Local power series in u=(x-left)/interval_width.
-    pub(crate) pieces: Vec<[f64; 4]>,
-    pub(crate) put: f64,
-    pub(crate) right: f64,
-}
-
-impl Curve {
     #[cfg(test)]
     pub(super) fn control_prices(&self) -> &[f64] {
         &self.controls
@@ -379,9 +381,14 @@ impl Curve {
             };
         }
         if x > r {
-            return self.right
-                * (-self.axis.rate * (x - r)).exp()
-                * (-self.axis.rate).powi(k as i32);
+            // Scale the premium before the second multiplication: rate² can overflow.
+            let rate = self.axis.rate;
+            let v = self.right * (-rate * (x - r)).exp();
+            return match k {
+                0 => v,
+                1 => -rate * v,
+                _ => (rate * v) * rate,
+            };
         }
         let i = self.axis.span(x);
         let h = self.breaks()[i + 1] - self.breaks()[i];
@@ -478,4 +485,10 @@ pub fn violations(early: &Curve, late: &Curve, tol: f64) -> Vec<(f64, f64)> {
         }
     }
     cuts
+}
+
+#[test]
+fn tiny_right_premium_keeps_density_finite() {
+    let curve = Curve::from_pieces(vec![0.5, 1.5], vec![[0.; 4]], 0., 1e-320, 2., 1e155);
+    assert!(curve.density(2.).is_finite());
 }

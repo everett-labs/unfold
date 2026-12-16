@@ -173,9 +173,7 @@ pub(super) fn observations(
     let invalid = widths
         .iter()
         .zip(&chain.expiries)
-        .filter_map(|(&w, expiry)| {
-            (!(w > 0. && (4. * w).exp().is_finite())).then_some(expiry.input_index)
-        })
+        .filter_map(|(&w, expiry)| (!valid_width(w)).then_some(expiry.input_index))
         .collect::<Vec<_>>();
     if !invalid.is_empty() {
         bail!(UnfoldError::invalid_input("invalid spline width").with_expiry_indices(invalid));
@@ -230,6 +228,10 @@ pub(super) fn observations(
         })
         .collect();
     Ok(observations)
+}
+
+pub(super) fn valid_width(width: f64) -> bool {
+    width.is_finite() && width > 0. && (4. * width).exp().is_finite()
 }
 
 fn atm_width(samples: &[Sample]) -> Option<(f64, f64)> {

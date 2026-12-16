@@ -189,11 +189,23 @@ pub(crate) struct DeliveryCalendar {
 
 impl DeliveryCalendar {
     pub(super) fn new(spec: ContractSpec, expiries: &[PreparedExpiry<'_>]) -> Self {
+        Self::from_entries(
+            spec,
+            expiries
+                .iter()
+                .map(|e| (e.input_index, e.maturity, e.label, e.delivery)),
+        )
+    }
+
+    pub(crate) fn from_entries<'a>(
+        spec: ContractSpec,
+        entries: impl ExactSizeIterator<Item = (usize, f64, Option<&'a str>, Option<&'a str>)>,
+    ) -> Self {
         let mut groups = Vec::new();
-        let mut expiry_group = Vec::with_capacity(expiries.len());
+        let mut expiry_group = Vec::with_capacity(entries.len());
         let mut spot = None;
         let mut named = BTreeMap::new();
-        for (j, expiry) in expiries.iter().enumerate() {
+        for (j, (input_index, maturity, label, delivery)) in entries.enumerate() {
             let next = DeliveryGroupId(groups.len());
             let mut create_group = |key| {
                 groups.push(DeliveryGroup {
@@ -203,7 +215,7 @@ impl DeliveryCalendar {
                 });
                 next
             };
-            let id = match (spec.underlying(), expiry.delivery) {
+            let id = match (spec.underlying(), delivery) {
                 (UnderlyingKind::Spot, _) => {
                     *spot.get_or_insert_with(|| create_group(DeliveryKey::Spot))
                 }
@@ -211,9 +223,9 @@ impl DeliveryCalendar {
                     .entry(name)
                     .or_insert_with(|| create_group(DeliveryKey::Named(name.to_owned()))),
                 (UnderlyingKind::Futures, None) => create_group(DeliveryKey::Unnamed {
-                    input_index: expiry.input_index,
-                    label: expiry.label.map(str::to_owned),
-                    maturity: expiry.maturity,
+                    input_index,
+                    label: label.map(str::to_owned),
+                    maturity,
                 }),
             };
             if id != next {
@@ -231,7 +243,7 @@ impl DeliveryCalendar {
             .iter()
             .filter(|pair| pair.later == pair.earlier + 1)
             .count();
-        let skipped_pairs = expiries.len() - 1 - adjacent;
+        let skipped_pairs = expiry_group.len() - 1 - adjacent;
         Self {
             groups,
             expiry_group,
