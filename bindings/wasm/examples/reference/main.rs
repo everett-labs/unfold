@@ -249,6 +249,14 @@ fn checks(chain: &OptionChain, original: &Fit) -> unfold_core::Result<Value> {
     }))
 }
 
+fn snapshot_checks(surface: &Surface, chain: &OptionChain) -> unfold_core::Result<Value> {
+    Ok(json!({
+        "snapshot": surface.to_snapshot(),
+        "audit": unfold_core::audit_surface(surface, Some(chain), 1e-6, 1e-3)?,
+        "score": unfold_core::score_quotes(surface, chain, 1e-4)?,
+    }))
+}
+
 fn scenario(name: &str, chain: &OptionChain) -> unfold_core::Result<Value> {
     let fit = unfold(chain)?;
     let mut expiries = Vec::new();
@@ -266,6 +274,7 @@ fn scenario(name: &str, chain: &OptionChain) -> unfold_core::Result<Value> {
         }));
     }
     let mut out = summary(&fit);
+    out["restore"] = snapshot_checks(&fit.surface, chain)?;
     out["file"] = json!(name);
     out["carry"] = pricing::carry(fit.surface.carry());
     out["expiries"] = Value::Array(expiries);
@@ -410,6 +419,7 @@ fn main() {
             std::env::consts::ARCH,
             std::env::consts::OS
         ));
+        oracle["restore"] = snapshot_checks(&fit.surface, &chain).unwrap();
         oracle["summary"] = summary(&fit);
         oracle["checks"] = checks(&chain, &fit).unwrap();
         oracle["carry"] = pricing::carry(fit.surface.carry());

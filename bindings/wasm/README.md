@@ -83,10 +83,12 @@ Call `await init()` once before fitting in Node.js 20+ or a modern browser.
 Call `fit.free()` in `finally`. The call is idempotent, and `FinalizationRegistry` is only a fallback.
 
 - **Borrowed views** (`fit.surface`, `Expiry`, `Pricer`, `Distribution`) throw `ReferenceError` on method calls after `free()`.
-- **Snapshots** (`fit.diagnostics`, `fit.audit` and copied results from `surface.carry()`, `surface.spec()` and `evaluate()`) remain usable.
+- **Copied results** (`fit.diagnostics`, `fit.audit` and values from `surface.carry()`, `surface.spec()` and `evaluate()`) remain usable.
 
 ## JavaScript and TypeScript notes
 
+- **Snapshots** — Save `surface.toSnapshot()` as JSON and pass the parsed object to
+  `surfaceFromSnapshot(snapshot)` to restore without refitting. Fit reports are excluded. Call `restored.free()` in `finally`.
 - **Contracts** are plain `ContractSpec` objects. Use `snake_case` strings for the combinations in the [supported contracts table](https://github.com/everett-labs/unfold#supported-contracts). `premium_style` defaults to `"upfront"`.
 - **Inputs** use years for maturities and decimals for rates and IVs. Unavailable values are `null`. One-sided quotes such as `put(95, null, 1.92)` are valid.
 - **Quote coverage** — `e.quotedStrikeRange()` spans the strikes with selected two-sided quotes, and `d.quotedMass()` gives the fitted probability of finishing in that range.

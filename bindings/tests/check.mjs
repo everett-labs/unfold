@@ -4,13 +4,30 @@ import { execFileSync } from "node:child_process";
 import { fileURLToPath } from "node:url";
 import { checkSummary, checkNative } from "../wasm/tests/limits.mjs";
 import { comparePricing } from "../wasm/tests/pricing.mjs";
-import { collect, compare, nativeReference } from "../wasm/tests/parity.mjs";
+import { collect, compare, compareSnapshots, nativeReference, snapshotInputs } from "../wasm/tests/parity.mjs";
 
 const python = process.env.PYTHON || fileURLToPath(new URL("../python/.venv/bin/python", import.meta.url));
 const native = nativeReference();
 
 // The Python process receives inputs and query coordinates only, never expected values.
-const input = {
+function collectPython(input) {
+  const script = fileURLToPath(new URL("./collect.py", import.meta.url));
+  const py = JSON.parse(execFileSync(python, ["-I", "-B", script], {
+    input: JSON.stringify(input), encoding: "utf8", maxBuffer: 4 * 1024 * 1024,
+  }));
+  assert.equal(py.target, native.target,
+    `Python (${py.target}) and Rust (${native.target}) must run on the same target. Check PYTHON and CARGO_BUILD_TARGET.`);
+  return py;
+}
+
+const snapshots = snapshotInputs(native);
+const { restored } = collectPython({ snapshots });
+compareSnapshots(restored, native, "Rust → Python");
+compareSnapshots(await collect({ snapshots }), native, "Rust → Node");
+const exported = snapshots.map((item, i) => ({ ...item, snapshot: restored[i].snapshot }));
+compareSnapshots(await collect({ snapshots: exported }), native, "Python → Node");
+
+const py = collectPython({
   input: native.input,
   interpolationInputs: native.interpolationInputs,
   strike: native.strike,
@@ -20,12 +37,7 @@ const input = {
   fixtures: native.fixtures.map(({ input, expiries }) => ({
     input, strikes: expiries.map(e => e.values.forward), points: expiries.map(e => e.pricing.point),
   })),
-};
-const py = JSON.parse(execFileSync(python, ["-I", "-B", fileURLToPath(new URL("./collect.py", import.meta.url))], {
-  input: JSON.stringify(input), encoding: "utf8", maxBuffer: 4 * 1024 * 1024,
-}));
-assert.equal(py.target, native.target,
-  `Python (${py.target}) and Rust (${native.target}) must run on the same target. Check PYTHON and CARGO_BUILD_TARGET.`);
+});
 assert.deepEqual(py.errors, native.checks.errors, "Python error kind, message, causes and expiry indices");
 assert.deepEqual(py.rejected, native.rejected.map(item => item.error), "Unsupported contract combinations");
 checkNative(py.overrides, native.checks.overrides, "Configured fit and score_quotes");

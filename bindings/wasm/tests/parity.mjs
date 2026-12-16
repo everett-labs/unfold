@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
 import { readFileSync } from "node:fs";
 import { fileURLToPath } from "node:url";
-import { checkSummary, close, wasmAmountTolerance, WASM_FACTOR_TOLERANCE, WASM_IV_TOLERANCE } from "./limits.mjs";
+import { checkNative, checkSummary, close, wasmAmountTolerance, WASM_FACTOR_TOLERANCE, WASM_IV_TOLERANCE } from "./limits.mjs";
 import { comparePricing } from "./pricing.mjs";
 
 export function nativeReference() {
@@ -19,9 +19,37 @@ export function nativeReference() {
   return native;
 }
 
+function snapshotCases(native) {
+  const { input, pricing, values, strike, carry, restore } = native;
+  const expiries = [{ label: null, maturity: input.expiries[0].maturity, pricing, values }];
+  return [{ file: "Quick start", input, carry, restore, expiries, strike }, ...native.fixtures];
+}
+
+export function snapshotInputs(native) {
+  return snapshotCases(native).map(({ input, expiries, restore, strike }) => ({
+    input, snapshot: structuredClone(restore.snapshot),
+    strikes: expiries.map(e => strike ?? e.values.forward),
+    points: expiries.map(e => e.pricing.point),
+  }));
+}
+
+export function compareSnapshots(actual, native, runtime) {
+  const cases = snapshotCases(native);
+  assert.equal(actual.length, cases.length);
+  cases.forEach(({ file, carry, expiries, restore }, i) => {
+    const label = runtime + " " + file;
+    const { snapshot, ...queries } = actual[i];
+    assert.deepEqual(snapshot, restore.snapshot, label + " snapshot");
+    checkNative(queries, { carry, expiries, audit: restore.audit, score: restore.score }, label);
+  });
+  assert.ok(actual.some(({ audit }) => audit.american_calendar?.comparisons > 0),
+    runtime + " restored audits ran no American calendar comparisons");
+  console.log(runtime, cases.length, "snapshot checks passed");
+}
+
 // Self-contained so the exact same JS cases run in Node and a browser.
-export async function collect({ input, strike, fixtures, rejected, sparse, pricing, interpolationInputs }) {
-  const { init, unfold, auditSurface, scoreQuotes, call, put, UnfoldError } = await import("@everett-labs/unfold-js");
+export async function collect({ input, strike, fixtures, rejected, sparse, pricing, interpolationInputs, snapshots }) {
+  const { init, unfold, surfaceFromSnapshot, auditSurface, scoreQuotes, call, put, UnfoldError } = await import("@everett-labs/unfold-js");
   await Promise.all([init(), init()]);
   function values(e, k) {
     const forward = e.forward();
@@ -64,6 +92,28 @@ export async function collect({ input, strike, fixtures, rejected, sparse, prici
       impliedYield: expiry.impliedYield(), carrySource: expiry.carrySource(),
       atmTotalVariance: expiry.atmTotalVariance(), ivSmoothed: expiry.ivSmoothed(point.strike),
     };
+  }
+  function readSurface(surface, strikes, points) {
+    return {
+      carry: surface.carry(),
+      expiries: surface.expiries().map((expiry, i) => ({
+        label: expiry.label(), maturity: expiry.maturity(),
+        pricing: queries(expiry, points[i]), values: values(expiry, strikes[i]),
+      })),
+    };
+  }
+  if (snapshots) {
+    return snapshots.map(({ input, snapshot, strikes, points }) => {
+      const surface = surfaceFromSnapshot(snapshot);
+      try {
+        return {
+          ...readSurface(surface, strikes, points), snapshot: surface.toSnapshot(),
+          audit: auditSurface(surface, { chain: input }), score: scoreQuotes(surface, input),
+        };
+      } finally {
+        surface.free();
+      }
+    });
   }
   const fit = unfold(input);
   const e = fit.surface.expiry(0);
@@ -292,12 +342,8 @@ export async function collect({ input, strike, fixtures, rejected, sparse, prici
         }
       }
       return {
-        ...summary(f), carry: f.surface.carry(),
-        expiries: f.surface.expiries().map((expiry, i) => ({
-          label: expiry.label(), maturity: expiry.maturity(),
-          pricing: queries(expiry, expiries[i].pricing.point),
-          values: values(expiry, expiries[i].values.forward),
-        })),
+        ...summary(f),
+        ...readSurface(f.surface, expiries.map(e => e.values.forward), expiries.map(e => e.pricing.point)),
       };
     } finally {
       f.free();
