@@ -42,14 +42,6 @@ use crate::validation::positive;
 struct Ratio(f64);
 
 impl Ratio {
-    fn min(self, other: Self) -> Self {
-        Self(self.0.min(other.0))
-    }
-
-    fn max(self, other: Self) -> Self {
-        Self(self.0.max(other.0))
-    }
-
     fn from_positive_strike(strike: f64, forward: f64) -> Result<Self> {
         positive("strike", strike)?;
         let x = strike / forward;
@@ -189,7 +181,7 @@ impl<'a> Expiry<'a> {
 
     /// Risk-neutral distribution of the terminal price at this expiry.
     pub fn distribution(&self) -> Distribution<'a> {
-        Distribution::new(Source::Fitted(*self))
+        Distribution::new(Source::Mixture(Mixture::Fitted(*self)))
     }
 
     /// Create a reusable pricer with the fit's minimum tree size.
@@ -304,9 +296,8 @@ struct Contraction<'a> {
 }
 
 #[derive(Clone, Copy, Debug)]
-enum Source<'a> {
+enum Mixture<'a> {
     Fitted(Expiry<'a>),
-    Contracted(Contraction<'a>),
     Blended {
         lo: Expiry<'a>,
         hi: Expiry<'a>,
@@ -315,20 +306,26 @@ enum Source<'a> {
     },
 }
 
-impl<'a> Source<'a> {
+#[derive(Clone, Copy, Debug)]
+enum Source<'a> {
+    Mixture(Mixture<'a>),
+    Contracted(Contraction<'a>),
+}
+
+impl Source<'_> {
     fn forward(self) -> f64 {
         match self {
-            Self::Fitted(e) => e.forward(),
+            Self::Mixture(Mixture::Fitted(e)) => e.forward(),
+            Self::Mixture(Mixture::Blended { forward, .. }) => forward,
             Self::Contracted(c) => c.forward,
-            Self::Blended { forward, .. } => forward,
         }
     }
+}
 
+impl<'a> Mixture<'a> {
     fn components(self) -> impl Iterator<Item = (f64, Expiry<'a>)> {
         match self {
-            Self::Fitted(e) | Self::Contracted(Contraction { expiry: e, .. }) => {
-                [Some((1., e)), None]
-            }
+            Self::Fitted(e) => [Some((1., e)), None],
             Self::Blended { lo, hi, weight, .. } => [Some((1. - weight, lo)), Some((weight, hi))],
         }
         .into_iter()
@@ -374,14 +371,14 @@ impl Surface {
         let i = indices.partition_point(|&j| self.maturities()[j] < maturity);
         let hi = expiry(indices[i]);
         let source = match i {
-            _ if hi.maturity() == maturity => Source::Fitted(hi),
+            _ if hi.maturity() == maturity => Source::Mixture(Mixture::Fitted(hi)),
             0 => Source::Contracted(Contraction::new(hi, maturity, carry.forward)?),
-            _ => Source::Blended {
+            1.. => Source::Mixture(Mixture::Blended {
                 lo: expiry(indices[i - 1]),
                 hi,
                 weight: self.variance_weight(group.id(), i - 1, i, maturity),
                 forward: carry.forward,
-            },
+            }),
         };
         Ok(InterpolatedExpiry { source, carry })
     }
@@ -391,7 +388,7 @@ impl<'a> InterpolatedExpiry<'a> {
     fn representative(&self) -> Expiry<'a> {
         match self.source {
             Source::Contracted(c) => c.expiry,
-            Source::Fitted(e) | Source::Blended { lo: e, .. } => e,
+            Source::Mixture(Mixture::Fitted(e) | Mixture::Blended { lo: e, .. }) => e,
         }
     }
 
@@ -437,21 +434,25 @@ impl<'a> InterpolatedExpiry<'a> {
 
     /// European price in contract units, including the zero-strike limit.
     pub fn european_price(&self, kind: OptionKind, strike: f64) -> Result<f64> {
-        if let Source::Fitted(expiry) = self.source {
+        let ratio = || Ratio::from_strike(strike, self.forward());
+        let normalized = match self.source {
             // Use the stored solver scale, including its exact rounding.
-            return expiry.european_price(kind, strike);
-        }
-        let x = Ratio::from_strike(strike, self.forward())?;
+            Source::Mixture(Mixture::Fitted(e)) => return e.european_price(kind, strike),
+            Source::Mixture(mix @ Mixture::Blended { .. }) => {
+                let x = ratio()?;
+                mix.blend(|e| e.normalized_price(kind, x))
+            }
+            Source::Contracted(c) => {
+                let x = ratio()?;
+                kind.intrinsic(1., x.0) + c.time_value(x)?
+            }
+        };
         let scale = if self.representative().surface.spec().is_inverse() {
             1.
         } else {
             self.prepaid_forward().unwrap_or(self.forward())
         };
-        let price = scale
-            * match self.source {
-                Source::Contracted(c) => kind.intrinsic(1., x.0) + c.time_value(x)?,
-                _ => self.source.blend(|e| e.normalized_price(kind, x)),
-            };
+        let price = scale * normalized;
         non_negative("European price", price)?;
         Ok(price)
     }
@@ -459,16 +460,17 @@ impl<'a> InterpolatedExpiry<'a> {
     /// Annualized Black IV at a positive strike, if invertible.
     pub fn iv(&self, strike: f64) -> Result<Option<f64>> {
         let Ratio(x) = Ratio::from_positive_strike(strike, self.forward())?;
-        if let Source::Contracted(c) = self.source {
-            let iv = implied_s_from_time_value(x, c.time_value(Ratio(x))?) / self.maturity().sqrt();
-            return Ok(Surface::filter_iv(iv));
-        }
-        let call = self.source.blend(|e| e.surface.curve(e.index).call(x));
-        Ok(Surface::usable_iv(
-            x,
-            NormalizedCall::new(call),
-            self.maturity(),
-        ))
+        Ok(match self.source {
+            Source::Mixture(mix) => {
+                let call = mix.blend(|e| e.surface.curve(e.index).call(x));
+                Surface::usable_iv(x, NormalizedCall::new(call), self.maturity())
+            }
+            Source::Contracted(c) => {
+                let iv =
+                    implied_s_from_time_value(x, c.time_value(Ratio(x))?) / self.maturity().sqrt();
+                Surface::filter_iv(iv)
+            }
+        })
     }
 
     /// Terminal distribution in price units.

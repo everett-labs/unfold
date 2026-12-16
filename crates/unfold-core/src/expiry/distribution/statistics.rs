@@ -27,6 +27,7 @@ use super::Coordinate;
 use super::Distribution;
 use super::Domain;
 use super::Expiry;
+use super::Mixture;
 use super::Piece;
 use super::PowerWing;
 use super::Ratio;
@@ -140,10 +141,12 @@ impl<'a> Distribution<'a> {
     }
 
     fn known_mean(&self) -> Option<f64> {
-        (matches!(self.source, Source::Contracted(_))
-            && self.condition.is_none()
-            && self.coordinate != Coordinate::LogMoneyness)
-            .then(|| self.output(Ratio(1.)))
+        match self.source {
+            Source::Mixture(_) => None,
+            Source::Contracted(_) => (self.condition.is_none()
+                && self.coordinate != Coordinate::LogMoneyness)
+                .then(|| self.output(Ratio(1.))),
+        }
     }
 
     fn scale(&self) -> f64 {
@@ -173,7 +176,7 @@ impl<'a> Distribution<'a> {
         let (low, high) = self.bounds();
         match self.source {
             Source::Contracted(t) => t.segments(low, high).try_for_each(|s| visit(1., s)),
-            source => source.components().try_for_each(|(w, e)| {
+            Source::Mixture(mix) => mix.components().try_for_each(|(w, e)| {
                 e.pieces(low, high)
                     .try_for_each(|p| visit(w, Segment::displayed(p)))
             }),
@@ -271,11 +274,11 @@ impl<'a> Distribution<'a> {
     pub fn mode(&self) -> Result<Option<f64>> {
         let (low, high) = self.bounds();
         match self.source {
-            Source::Fitted(e) => {
+            Source::Mixture(Mixture::Fitted(e)) => {
                 self.mode_of(e.pieces(low, high).map(|p| Ok(Segment::displayed(p))))
             }
             Source::Contracted(t) => self.mode_of(t.segments(low, high).map(Ok)),
-            Source::Blended { lo, hi, weight, .. } => {
+            Source::Mixture(Mixture::Blended { lo, hi, weight, .. }) => {
                 self.mode_of(merged_segments(lo, hi, weight, low, high))
             }
         }

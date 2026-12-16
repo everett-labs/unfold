@@ -28,6 +28,7 @@ pub use statistics::Moments;
 use super::Contraction;
 use super::Coordinate;
 use super::Expiry;
+use super::Mixture;
 use super::Ratio;
 use super::Source;
 use crate::Result;
@@ -86,7 +87,7 @@ impl PowerWing {
     }
 
     fn piece(self, low: Ratio, high: Ratio) -> Option<Piece> {
-        let b = high.min(self.end);
+        let b = Ratio(high.0.min(self.end.0));
         (low < b).then(|| Piece {
             a: low,
             b,
@@ -160,7 +161,7 @@ impl<'a> Contraction<'a> {
         if x <= self.wing.end {
             return left;
         }
-        Ratio(((x.0.ln() + self.log_mean) / self.s).exp()).max(left)
+        Ratio(((x.0.ln() + self.log_mean) / self.s).exp().max(left.0))
     }
 
     fn log_ratio(self, Ratio(z): Ratio) -> f64 {
@@ -175,7 +176,7 @@ impl<'a> Contraction<'a> {
             };
         }
         if x <= self.wing.end {
-            let below = self.wing.below(x.max(Ratio::ZERO)) / self.total;
+            let below = self.wing.below(Ratio(x.0.max(0.))) / self.total;
             return Tails {
                 below,
                 above: 1. - below,
@@ -331,7 +332,7 @@ impl<'a> Distribution<'a> {
                 .segments(low, high)
                 .map(|s| s.piece.checked_mass())
                 .sum::<Result<f64>>()?,
-            source => source
+            Source::Mixture(mix) => mix
                 .components()
                 .map(|(w, e)| {
                     let mass = e
@@ -391,12 +392,12 @@ impl<'a> Distribution<'a> {
         }
         match self.source {
             Source::Contracted(t) => t.density(x, self.coordinate, self.condition),
-            _ => self.fitted_density(x),
+            Source::Mixture(mix) => self.mixture_density(mix, x),
         }
     }
 
-    fn fitted_density(&self, x: Ratio) -> f64 {
-        let density = self.source.blend(|e| e.density_at(x));
+    fn mixture_density(&self, mix: Mixture<'a>, x: Ratio) -> f64 {
+        let density = mix.blend(|e| e.density_at(x));
         let density = density / self.condition.map_or(1., |c| c.mass);
         match self.coordinate {
             Coordinate::Price => density / self.source.forward(),
@@ -416,7 +417,7 @@ impl<'a> Distribution<'a> {
         }
         match self.source {
             Source::Contracted(t) => t.tails(x).below,
-            _ => self.source.blend(|e| e.tails(x).below),
+            Source::Mixture(mix) => mix.blend(|e| e.tails(x).below),
         }
     }
 
@@ -431,7 +432,7 @@ impl<'a> Distribution<'a> {
         }
         match self.source {
             Source::Contracted(t) => t.tails(x).above,
-            _ => self.source.blend(|e| e.tails(x).above),
+            Source::Mixture(mix) => mix.blend(|e| e.tails(x).above),
         }
     }
 
@@ -447,15 +448,15 @@ impl<'a> Distribution<'a> {
         if lo >= hi {
             return 0.;
         }
-        let (a, b) = self.condition.map_or((lo.max(Ratio::ZERO), hi), |c| {
-            (lo.max(c.low_x()), hi.min(c.high_x()))
+        let (a, b) = self.condition.map_or((Ratio(lo.0.max(0.)), hi), |c| {
+            (Ratio(lo.0.max(c.low_x().0)), Ratio(hi.0.min(c.high_x().0)))
         });
         if a >= b {
             return 0.;
         }
         match self.source {
             Source::Contracted(t) => t.interval_mass(a, b, self.condition),
-            source => source.blend(|e| e.interval_mass(a, b, self.condition)),
+            Source::Mixture(mix) => mix.blend(|e| e.interval_mass(a, b, self.condition)),
         }
     }
 
@@ -465,11 +466,12 @@ impl<'a> Distribution<'a> {
     /// Returns zero for a single strike and `None` for blends, contractions or without a two-sided
     /// quote.
     pub fn quoted_mass(&self) -> Option<f64> {
-        let Source::Fitted(expiry) = self.source else {
-            return None;
+        let expiry = match self.source {
+            Source::Mixture(Mixture::Fitted(e)) => e,
+            Source::Mixture(Mixture::Blended { .. }) | Source::Contracted(_) => return None,
         };
         let (lo, hi) = expiry.quoted_strike_range()?;
-        let forward = self.source.forward();
+        let forward = expiry.forward();
         Some(self.probability(Ratio(lo / forward), Ratio(hi / forward)))
     }
 
@@ -480,20 +482,21 @@ impl<'a> Distribution<'a> {
             return None;
         }
         match self.source {
-            Source::Fitted(e) => Some(self.output(e.quantile_at(p, self.condition))),
+            Source::Mixture(Mixture::Fitted(e)) => {
+                Some(self.output(e.quantile_at(p, self.condition)))
+            }
             Source::Contracted(t) => Some(t.quantile(p, self.condition, self.coordinate)),
-            Source::Blended { .. } => {
-                let (low, high) = self.quantile_bracket(p)?;
-                Some(self.output(self.blended_quantile(p, low, high)))
+            Source::Mixture(mix @ Mixture::Blended { .. }) => {
+                let (low, high) = self.quantile_bracket(mix, p)?;
+                Some(self.output(self.blended_quantile(mix, p, low, high)))
             }
         }
     }
 
-    fn quantile_bracket(&self, p: f64) -> Option<(Ratio, Ratio)> {
+    fn quantile_bracket(&self, mix: Mixture<'a>, p: f64) -> Option<(Ratio, Ratio)> {
         // Drop inactive components before inversion. Conditioning can also
         // leave just one component with support inside the retained interval.
-        let mut endpoints = self
-            .source
+        let mut endpoints = mix
             .components()
             .filter(|(w, _)| *w > 0.)
             .filter_map(|(_, e)| {
@@ -511,18 +514,18 @@ impl<'a> Distribution<'a> {
         Some(if a < b { (a, b) } else { (b, a) })
     }
 
-    fn blended_quantile(&self, p: f64, mut low: Ratio, mut high: Ratio) -> Ratio {
+    fn blended_quantile(&self, mix: Mixture<'a>, p: f64, mut low: Ratio, mut high: Ratio) -> Ratio {
         // Positive ratios have the same ordering as their bit patterns.
         // Bisect to adjacent floats even for brackets spanning many decades.
         while high.0.to_bits() - low.0.to_bits() > 1 {
             let mid = Ratio(f64::from_bits((low.0.to_bits() + high.0.to_bits()) / 2));
             // At zero density only the CDF defines the plateau boundary.
             // Independently accumulated survival can disagree by one ULP.
-            let empty = self.source.blend(|e| e.density_at(mid)) == 0.;
+            let empty = mix.blend(|e| e.density_at(mid)) == 0.;
             let before = if empty || p <= 0.5 {
                 let below = self.below(mid);
                 if empty && below == p {
-                    return self.plateau_start(low, mid);
+                    return Self::plateau_start(mix, low, mid);
                 }
                 below < p
             } else {
@@ -539,9 +542,8 @@ impl<'a> Distribution<'a> {
 
     // Stop at the last occupied span, even when the CDF rounds to the
     // plateau probability slightly before the exact boundary.
-    fn plateau_start(&self, low: Ratio, mid: Ratio) -> Ratio {
-        self.source
-            .components()
+    fn plateau_start(mix: Mixture<'a>, low: Ratio, mid: Ratio) -> Ratio {
+        mix.components()
             .filter_map(|(_, e)| e.pieces(low, mid).rev().find(|p| p.mass() > 0.))
             .fold(low, |start, p| if p.b > start { p.b } else { start })
     }
