@@ -286,7 +286,8 @@ pub enum DividendPolicy {
     DiscreteAtEstimatedTime,
 }
 
-/// Options for [`CarryCurve::interpolate_with`].
+/// Options shared by [`CarryCurve::interpolate_with`] and
+/// [`Surface::interpolate_expiry_with`](crate::Surface::interpolate_expiry_with).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct CarryQuery<'a> {
     /// Exact futures delivery name. Leave unset for spot.
@@ -302,7 +303,7 @@ pub struct CarryQuery<'a> {
 /// describe the same expiry. A column is `None` when the contract cannot identify it.
 /// Expiries on the same futures delivery share a forward. All deliveries
 /// share the currency discount curve.
-/// For one maturity, use [`Surface::expiry`](crate::Surface::expiry).
+/// Use [`Self::interpolate`] for carry between listed maturities.
 #[derive(Debug, Clone)]
 pub struct CarryCurve {
     spec: ContractSpec,

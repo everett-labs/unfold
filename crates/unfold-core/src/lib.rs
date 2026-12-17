@@ -95,9 +95,14 @@
 //! | Fit successive snapshots | [`Engine::fit`], [`Engine::fit_anchored`] |
 //! | Price options and read IV | [`Expiry::prices`], [`Expiry::iv`], [`Pricer`] |
 //! | Query probabilities and quantiles | [`Expiry::distribution`], [`Distribution`] |
-//! | Compare forwards and rates | [`Surface::carry`], [`CarryCurve`] |
+//! | Summarize a tail | [`Distribution::condition`], [`Distribution::moments`], [`Moments`] |
+//! | Compare forwards and rates | [`Surface::carry`], [`CarryCurve::interpolate`] |
+//! | Choose a delivery or dividend treatment | [`CarryQuery`], [`DividendPolicy`] |
+//! | Price between expiries | [`Surface::interpolate_expiry`], [`InterpolatedExpiry`] |
 //! | Save or restore a surface | [`SurfaceSnapshot`], [`Surface::to_snapshot`], [`Surface::from_snapshot`] |
 //! | Check fit quality | [`Diagnostics::quote_fit`], [`AuditReport`] |
+//! | Recheck an existing surface | [`audit_surface`], [`score_quotes`] |
+//! | Locate affected inputs | [`UnfoldError::expiry_indices`] |
 
 mod american;
 mod audit;

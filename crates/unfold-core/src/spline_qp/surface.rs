@@ -40,6 +40,8 @@ use crate::statistics::median;
 ///
 /// Use [`Self::expiries`] to visit each maturity, [`Self::expiry_by_label`] to
 /// find a named one, or [`Self::carry`] for the full forward curve.
+/// Query other maturities with [`Self::interpolate_expiry`]. Save the fit
+/// with [`Self::to_snapshot`] and restore it with [`Self::from_snapshot`].
 ///
 /// Each expiry has its own cubic call spline. At each boundary the analytic
 /// tail matches the price, slope and density. Comparable expiries share

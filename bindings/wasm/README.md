@@ -65,6 +65,11 @@ try {
   d.probAbove(k);                        // 0.3845
   d.normalized().probBetween(0.9, 1.1);  // 0.6851
   d.quantile(0.50);                      // 99.51
+  d.mode();                              // 99.08
+  d.condition({ high: 90 }).mean();      // 85.53
+
+  const short = fit.surface.interpolateExpiry(45 / 365);
+  short.forward();                       // 99.50
 } finally {
   fit.free();
 }
@@ -82,25 +87,27 @@ Call `await init()` once before fitting in Node.js 20+ or a modern browser.
 
 Call `fit.free()` in `finally`. The call is idempotent, and `FinalizationRegistry` is only a fallback.
 
-- **Borrowed views** (`fit.surface`, `Expiry`, `Pricer`, `Distribution`) throw `ReferenceError` on method calls after `free()`.
-- **Copied results** (`fit.diagnostics`, `fit.audit` and values from `surface.carry()`, `surface.spec()` and `evaluate()`) remain usable.
+- **Borrowed views** (`fit.surface`, `Expiry`, `InterpolatedExpiry`, `Pricer`, `Distribution`) throw `ReferenceError` on method calls after their owner is freed.
+- **Copied data** survives release, including reports, `surface.spec()`, `evaluate()` results and the arrays in `carry = surface.carry()`. Calling `carry.interpolate(t)` after release throws `ReferenceError`.
+- **Restored surfaces** returned by `surfaceFromSnapshot()` own their memory. Call `restored.free()` independently in `finally`.
 
 ## JavaScript and TypeScript notes
 
 - **Snapshots** — Save `surface.toSnapshot()` as JSON and pass the parsed object to
-  `surfaceFromSnapshot(snapshot)` to restore without refitting. Fit reports are excluded. Call `restored.free()` in `finally`.
+  `surfaceFromSnapshot(snapshot)` to validate schema v1 and restore without refitting or running a full audit. Fit reports are excluded.
 - **Contracts** are plain `ContractSpec` objects. Use `snake_case` strings for the combinations in the [supported contracts table](https://github.com/everett-labs/unfold#supported-contracts). `premium_style` defaults to `"upfront"`.
 - **Inputs** use years for maturities and decimals for rates and IVs. Unavailable values are `null`. One-sided quotes such as `put(95, null, 1.92)` are valid.
 - **Quote coverage** — `e.quotedStrikeRange()` spans the strikes with selected two-sided quotes, and `d.quotedMass()` gives the fitted probability of finishing in that range.
 - **Futures deliveries** use the same nonblank `delivery` string for expiries on one futures contract. Each omitted or `null` delivery is independent. Read `e.delivery()` or `surface.carry().deliveries` in maturity order.
   For multiple expiries, `fit.audit.calendar.checked_pairs` counts comparisons within deliveries and `skipped_pairs` counts adjacent transitions between them. With no comparisons, `passed` and `max_violation` are `null`.
 - **Carry and American options** are covered in [carry.ts](https://github.com/everett-labs/unfold/blob/main/bindings/wasm/examples/carry.ts), including `surface.carry().dividends`, `earlyExercisePremium` and `pricer({ min_tree_steps })`.
+  Between expiries, use `surface.carry().interpolate(t)` for forwards and rates or `surface.interpolateExpiry(t)` for prices and `distribution()`.
+- **Fit config and checks** — In `unfold(chain, { config, anchor })`, `config` overrides defaults. A live `anchor` requires the same underlying, a matching contract spec, and a positive `spline.anchor_weight`.
+  Use `auditSurface(surface, { chain })` and `scoreQuotes(surface, chain)` to recheck any surface.
 - **Types and errors** are documented in the bundled TypeScript declarations and TSDoc. Catch `UnfoldError` and inspect `kind` (`"InvalidInput" | "InsufficientQuotes" | "SolverFailure"`), `message` and `causes`.
   `expiryIndices` is a frozen array of the affected zero-based positions in the original
   `chain.expiries`, sorted and deduplicated. The array is empty for whole-chain errors,
   query errors, and input the JavaScript binding rejects before core validation.
-
-Fits use `unfold-core` defaults. See [docs.rs](https://docs.rs/unfold-core) for `FitConfig`, anchored fits and model details.
 
 ## Building from source
 

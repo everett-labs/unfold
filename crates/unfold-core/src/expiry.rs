@@ -337,9 +337,9 @@ impl<'a> Mixture<'a> {
     }
 }
 
-/// European-equivalent view at a listed maturity, between expiries of one
-/// delivery, or before the first expiry when spot is supplied. No exercise tree is built for this
-/// view.
+/// European-equivalent prices and distribution from [`Surface::interpolate_expiry`].
+/// Before the first expiry, linear spot uses the fitted spot and inverse spot
+/// requires `spot_ref`. Futures cannot extrapolate there. No exercise tree is built.
 #[derive(Clone, Copy, Debug)]
 pub struct InterpolatedExpiry<'a> {
     source: Source<'a>,
@@ -348,7 +348,9 @@ pub struct InterpolatedExpiry<'a> {
 
 impl Surface {
     /// Interpolate with default carry settings through the last listed expiry.
-    /// A supplied spot also permits positive maturities before the first expiry.
+    /// Positive maturities before the first expiry require an available spot price:
+    /// linear spot uses the fitted spot, inverse spot requires `spot_ref`, and
+    /// futures do not support short-end extrapolation.
     pub fn interpolate_expiry(&self, maturity: f64) -> Result<InterpolatedExpiry<'_>> {
         self.interpolate_expiry_with(maturity, CarryQuery::default())
     }
@@ -356,7 +358,7 @@ impl Surface {
     /// Blend at fixed strike-to-forward ratio using the delivery's ATM variance clock.
     /// Before the first expiry, contract its log returns by the square root
     /// of relative maturity and recenter to preserve the forward. This requires
-    /// a spot contract with supplied spot.
+    /// an available spot price as in [`Self::interpolate_expiry`].
     pub fn interpolate_expiry_with(
         &self,
         maturity: f64,

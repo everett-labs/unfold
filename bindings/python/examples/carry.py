@@ -26,6 +26,12 @@ def main() -> None:
             f"PV {event.present_value:.6f}, estimated cash {event.estimated_cash:.6f}"
         )
 
+    if len(curve.maturities) >= 2 and surface.spec["underlying"] == "spot":
+        t = (curve.maturities[0] + curve.maturities[1]) / 2
+        forward = curve.interpolate(t).forward
+        median = surface.interpolate_expiry(t).distribution().quantile(0.5)
+        print(f"Between expiries at {t:.4f} years: forward {forward:.6f}, median {median}")
+
     e = surface.expiries[0]
     k = e.forward
     print(f"{e.label} forward = {k:.6f} ({e.carry_source.kind})")

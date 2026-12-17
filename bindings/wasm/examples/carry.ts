@@ -17,6 +17,13 @@ try {
     );
   }
 
+  if (curve.maturities.length >= 2 && fit.surface.spec().underlying === "spot") {
+    const t = (curve.maturities[0] + curve.maturities[1]) / 2;
+    const { forward } = curve.interpolate(t);
+    const median = fit.surface.interpolateExpiry(t).distribution().quantile(0.5);
+    console.log(`Between expiries at ${t.toFixed(4)} years: forward ${forward.toFixed(6)}, median ${median}`);
+  }
+
   const e = fit.surface.expiries()[0];
   const k = e.forward();
   const exercise = fit.surface.spec().exercise === "american" ? "American" : "European";

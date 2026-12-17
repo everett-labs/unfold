@@ -46,6 +46,20 @@ def main() -> None:
     print(f"P(0.9 F < S_T <= 1.1 F) = {central:.2%}")
     if (median := d.quantile(0.50)) is not None:
         print(f"Median = {median:.2f}")
+    if (mode := d.mode()) is not None:
+        print(f"Mode = {mode:.2f}")
+    print(f"Mean given S_T <= 90 = {d.condition(high=90).mean():.2f}")
+
+    short = fit.surface.interpolate_expiry(45 / 365)
+    print(f"45-day forward = {short.forward:.2f}")
+
+    grid = e.evaluate([95, 100, 105], fields=["iv", "density"])
+    for field, column in (("iv", grid["iv"]), ("density", grid["density"])):
+        values = ", ".join("None" if x is None else f"{x:.4f}" for x in column)
+        print(f"{field} at [95, 100, 105] = [{values}]")
+
+    print(f"Audit passed = {fit.audit.passed}")
+    print(f"Inside spread = {fit.diagnostics.quote_fit.inside_spread_pct:.2f}%")
 
 
 if __name__ == "__main__":
