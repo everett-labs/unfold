@@ -33,6 +33,7 @@ use crate::engine::ResolvedQuoteSelection;
 use crate::error::Result;
 use crate::error::UnfoldError;
 use crate::interpolation::interp_clamped;
+use crate::interpolation::interp_clamped_by;
 use crate::prices::ExercisePremium;
 use crate::prices::ExercisePremiums;
 use crate::spline_qp::ExpirySnapshot;
@@ -130,7 +131,7 @@ pub struct ImpliedDividend {
     pub estimated_time: f64,
     /// Fitted present value of all discrete dividends in this window.
     pub present_value: f64,
-    /// Present value divided by the linearly interpolated discount factor at the midpoint.
+    /// Present value divided by the log-linearly interpolated discount factor at the midpoint.
     pub estimated_cash: f64,
 }
 
@@ -143,8 +144,46 @@ pub(crate) struct DividendSchedule {
     events: Vec<ImpliedDividend>,
 }
 
+// Take logs before blending so tiny adjacent discounts never need to be multiplied.
+fn blend_log_discount(left_log: f64, right_log: f64, weight: f64) -> f64 {
+    // One rounded affine expression stays monotone even on nearly flat spans.
+    // The rounded slope can overshoot the far endpoint by one ulp.
+    if weight == 1. {
+        return right_log;
+    }
+    let value = weight.mul_add(right_log - left_log, left_log);
+    if left_log <= right_log {
+        value.min(right_log)
+    } else {
+        value.max(right_log)
+    }
+}
+
+fn log_discount_between(left: f64, right: f64, weight: f64) -> f64 {
+    blend_log_discount(left.ln(), right.ln(), weight)
+}
+
+struct DividendMidpoint {
+    time: f64,
+    weight: f64,
+    log_discount: f64,
+}
+
+fn dividend_midpoint(times: &[f64], discounts: &[f64], j: usize) -> DividendMidpoint {
+    let left = j.checked_sub(1);
+    let start = left.map_or(0., |i| times[i]);
+    let midpoint = start.midpoint(times[j]);
+    let weight = (midpoint - start) / (times[j] - start);
+    let log_d = log_discount_between(left.map_or(1., |i| discounts[i]), discounts[j], weight);
+    DividendMidpoint {
+        time: midpoint,
+        weight,
+        log_discount: log_d,
+    }
+}
+
 impl DividendSchedule {
-    fn new(times: &[f64], discounts: &[f64], mut pv_steps: Vec<f64>, spot: f64) -> Self {
+    fn new(times: &[f64], discounts: &[f64], mut pv_steps: Vec<f64>, spot: f64) -> Result<Self> {
         // Preserve solver coordinates for damping. Apply the reporting
         // threshold only to the schedule used for pricing and yields.
         let raw = Self::cumulative(&pv_steps);
@@ -157,7 +196,7 @@ impl DividendSchedule {
         Self::build(times, discounts, pv_steps, raw, published)
     }
 
-    fn from_published(times: &[f64], discounts: &[f64], pv_steps: Vec<f64>) -> Self {
+    fn from_published(times: &[f64], discounts: &[f64], pv_steps: Vec<f64>) -> Result<Self> {
         let published = Self::cumulative(&pv_steps);
         Self::build(times, discounts, pv_steps, published.clone(), published)
     }
@@ -178,38 +217,29 @@ impl DividendSchedule {
         pv_steps: Vec<f64>,
         raw: Vec<f64>,
         published: Vec<f64>,
-    ) -> Self {
+    ) -> Result<Self> {
         let mut events = Vec::new();
         for (j, &present_value) in pv_steps.iter().enumerate() {
             if present_value == 0.0 {
                 continue;
             }
-            let (earliest, d_start) = if j == 0 {
-                (0.0, 1.0)
-            } else {
-                (times[j - 1], discounts[j - 1])
-            };
-            let latest = times[j];
-            let estimated_time = 0.5 * (earliest + latest);
-            let discount = interp_clamped(
-                estimated_time,
-                &[earliest, latest],
-                &[d_start, discounts[j]],
-            );
+            let midpoint = dividend_midpoint(times, discounts, j);
+            let estimated_cash = present_value / midpoint.log_discount.exp();
+            positive("estimated_cash", estimated_cash)?;
             events.push(ImpliedDividend {
-                earliest,
-                latest,
-                estimated_time,
+                earliest: j.checked_sub(1).map_or(0., |i| times[i]),
+                latest: times[j],
+                estimated_time: midpoint.time,
                 present_value,
-                estimated_cash: present_value / discount.max(1e-12),
+                estimated_cash,
             });
         }
-        Self {
+        Ok(Self {
             cumulative: raw,
             published,
             pv_steps,
             events,
-        }
+        })
     }
 
     // Damping uses the continuous solver coordinates. Verification must
@@ -338,6 +368,10 @@ impl CarryInterval {
         (1.0 - self.weight) * left + self.weight * right
     }
 
+    fn smooth_log_ratio(left: f64, right: f64, spot: f64, weight: f64) -> f64 {
+        (1. - weight) * (left.ln() - spot.ln()) + weight * (right.ln() - spot.ln())
+    }
+
     fn dividend_ratio(left: f64, right: f64, pv: f64) -> f64 {
         // With the same continuous yield on both halves, the pre- and post-step
         // values have product A_lo * A_hi and difference PV. Solve for the
@@ -405,14 +439,16 @@ impl CarryCurve {
             discounts: self.d.clone(),
             dividend_steps: steps,
         };
-        Some(linear_curve(
+        // An unrepresentable schedule also disqualifies this trial step.
+        linear_curve(
             chain,
             self.times.clone(),
             self.expiries.clone(),
             estimates,
             forwards,
             self.sources.clone(),
-        ))
+        )
+        .ok()
     }
 
     /// Expiry labels supplied with the quotes, ordered by maturity.
@@ -574,13 +610,13 @@ impl CarryCurve {
 
     fn log_discount(&self, interval: &CarryInterval) -> f64 {
         let left = interval.left(&self.d, 1.0);
-        interval.blend(left.ln(), self.d[interval.hi].ln())
+        log_discount_between(left, self.d[interval.hi], interval.weight)
     }
 
     fn log_prepaid_ratio(&self, interval: &CarryInterval, dividends: DividendPolicy) -> f64 {
         let left = interval.left(&self.a, self.s0);
         let right = self.a[interval.hi];
-        let smooth = interval.blend(left.ln() - self.s0.ln(), right.ln() - self.s0.ln());
+        let smooth = CarryInterval::smooth_log_ratio(left, right, self.s0, interval.weight);
         match dividends {
             DividendPolicy::Smooth => smooth,
             DividendPolicy::DiscreteAtEstimatedTime => {
@@ -625,7 +661,7 @@ impl CarryCurve {
             hi,
             listed_discount_and_rate: listed.map(|j| (self.d[j], self.r[j])),
             maturity,
-            midpoint: 0.5 * (start + end),
+            midpoint: start.midpoint(end),
             weight: (maturity - start) / (end - start),
         };
         Ok((CarryTarget::Between(interval), group))
@@ -697,7 +733,7 @@ impl CarryCurve {
                 .dividends
                 .as_ref()
                 .map_or(0., |schedule| schedule.published[j]);
-            log_discounts.push(self.d[j].max(1e-12).ln());
+            log_discounts.push(self.d[j].ln());
             log_prepaid.push((self.a[j] + cumulative_pv).max(1e-12).ln());
         }
         TreeSchedule {
@@ -722,7 +758,7 @@ pub(crate) struct TreeSchedule<'a> {
 
 impl TreeSchedule<'_> {
     pub fn discount(&self, time: f64) -> f64 {
-        interp_clamped(time, self.times, &self.log_discounts).exp()
+        interp_clamped_by(time, self.times, &self.log_discounts, blend_log_discount).exp()
     }
 
     pub fn prepaid_with_dividends(&self, time: f64) -> f64 {
@@ -795,9 +831,7 @@ pub(crate) fn estimate_carry(
             }
         }
     }
-    Ok(linear_curve(
-        chain, times, expiries, estimates, forwards, sources,
-    ))
+    linear_curve(chain, times, expiries, estimates, forwards, sources)
 }
 
 fn linear_curve(
@@ -807,7 +841,7 @@ fn linear_curve(
     estimates: joint::Estimates,
     forwards: Vec<f64>,
     sources: Vec<CarrySource>,
-) -> CarryCurve {
+) -> Result<CarryCurve> {
     let spec = chain.spec;
     let joint::Estimates {
         prepaid,
@@ -816,13 +850,14 @@ fn linear_curve(
         dividend_steps,
     } = estimates;
     let dividends = (!spec.is_futures())
-        .then(|| DividendSchedule::new(&times, &discounts, dividend_steps, spot));
+        .then(|| DividendSchedule::new(&times, &discounts, dividend_steps, spot))
+        .transpose()?;
     let deliveries = chain
         .expiries
         .iter()
         .map(|e| e.delivery.map(str::to_owned))
         .collect();
-    CarryInputs {
+    Ok(CarryInputs {
         spec,
         calendar: chain.calendar.clone(),
         expiries,
@@ -830,7 +865,7 @@ fn linear_curve(
         forwards,
         sources,
     }
-    .linear(deliveries, discounts, prepaid, spot, dividends)
+    .linear(deliveries, discounts, prepaid, spot, dividends))
 }
 
 struct CarryInputs {
@@ -1013,32 +1048,39 @@ impl CarryInputs {
             non_negative("dividend_pv_step", pv)?;
             steps.push(pv);
         }
-        for (j, &pv) in steps.iter().enumerate().filter(|&(_, pv)| *pv > 0.) {
+        let schedule = DividendSchedule::from_published(&self.times, &discounts, steps)?;
+        for (j, &pv) in schedule
+            .pv_steps
+            .iter()
+            .enumerate()
+            .filter(|&(_, pv)| *pv > 0.)
+        {
             let left = j.checked_sub(1).map_or(spot, |i| prepaid[i]);
             let right = prepaid[j];
+            let DividendMidpoint {
+                time,
+                weight,
+                log_discount,
+            } = dividend_midpoint(&self.times, &discounts, j);
+            // Adjacent floats have no interior query. Listed times use exact nodes.
+            if weight == 0. || weight == 1. {
+                continue;
+            }
             let ratio = CarryInterval::dividend_ratio(left, right, pv);
             positive("dividend midpoint ratio", ratio)?;
-            let smooth = 0.5 * ((left.ln() - spot.ln()) + (right.ln() - spot.ln()));
-            let start = j.checked_sub(1).map_or(0., |i| self.times[i]);
-            let midpoint = 0.5 * (start + self.times[j]);
-            let d_left = j.checked_sub(1).map_or(1., |i| discounts[i]);
-            let log_d = 0.5 * (d_left.ln() + discounts[j].ln());
-            for sign in [-1., 1.] {
-                let log_a = smooth + sign * ratio.ln();
-                if !(-log_a / midpoint).is_finite() {
+            let smooth = CarryInterval::smooth_log_ratio(left, right, spot, weight);
+            for exponent in [weight - 1., weight] {
+                let log_a = smooth + 2. * exponent * ratio.ln();
+                if !(-log_a / time).is_finite() {
                     exn::bail!(UnfoldError::invalid_input("non-finite dividend yield"));
                 }
                 let a = (spot.ln() + log_a).exp();
                 positive("dividend prepaid forward", a)?;
-                positive("dividend forward", (spot.ln() + log_a - log_d).exp())?;
+                positive("dividend forward", (spot.ln() + log_a - log_discount).exp())?;
             }
         }
-        let schedule = DividendSchedule::from_published(&self.times, &discounts, steps);
         let mut totals = schedule.published.iter().zip(&prepaid);
-        let mut events = schedule.events.iter();
-        if totals.any(|(&pv, a)| pv >= spot || !(a + pv).is_finite())
-            || events.any(|e| !e.estimated_cash.is_finite() || !e.estimated_time.is_finite())
-        {
+        if totals.any(|(&pv, a)| pv >= spot || !(a + pv).is_finite()) {
             exn::bail!(UnfoldError::invalid_input("invalid dividend schedule"));
         }
         let names = vec![None; rows.len()];
@@ -1187,14 +1229,14 @@ impl CarryStep {
             discounts,
             dividend_steps,
         };
-        Ok(linear_curve(
+        linear_curve(
             chain,
             trial.times,
             trial.expiries,
             estimates,
             forwards,
             trial.sources,
-        ))
+        )
     }
 }
 
@@ -1345,7 +1387,8 @@ mod tests {
 
     #[test]
     fn dividend_verification_tracks_both_sides_of_publication() {
-        let schedule = |pv| DividendSchedule::new(&[0.25, 0.5], &[0.99, 0.98], vec![pv, 1.], 100.);
+        let schedule =
+            |pv| DividendSchedule::new(&[0.25, 0.5], &[0.99, 0.98], vec![pv, 1.], 100.).unwrap();
         let below = schedule(0.0499);
         let at = schedule(0.05);
         let above = schedule(0.0501);
@@ -1368,13 +1411,87 @@ mod tests {
     }
 
     #[test]
+    fn tree_discounts_stay_finite_and_nonincreasing_on_flat_and_falling_spans() {
+        let high = f64::MAX.ln();
+        let lower = f64::from_bits(high.to_bits() - 1);
+        let tree = TreeSchedule::zero_yield_for_test(
+            &[0., 1., 101., 1101.],
+            vec![0., high, high, lower],
+            1.,
+        );
+        let peak = tree.discount(1.);
+        assert!(peak.is_finite());
+        for time in 2..=101 {
+            assert_eq!(tree.discount(f64::from(time)), peak);
+        }
+        for time in 101..1101 {
+            let start = tree.discount(f64::from(time));
+            let end = tree.discount(f64::from(time + 1));
+            assert!(end > 0. && end / start <= 1.);
+        }
+        assert_eq!(tree.discount(1101.), lower.exp());
+    }
+
+    #[test]
+    fn tree_and_dividends_follow_the_same_exponential_curve_across_gaps() -> crate::Result<()> {
+        use approx::assert_relative_eq;
+        use serde_json::json;
+
+        let times = [0., 1., 3., 4.];
+        // The steep curve has two adjacent knots whose product underflows.
+        for base in [0.5_f64, 1e-70] {
+            let discount = |t| base.powf(t);
+            let rows = [(1., 90., 10.), (3., 90., 0.), (4., 85., 5.)].map(|(t, a, pv)| {
+                serde_json::from_value(json!({
+                    "maturity": t, "quote_selection": "all",
+                    "forward": a / discount(t), "prepaid_forward": a,
+                    "discount_factor": discount(t), "dividend_pv_step": pv,
+                    "carry_source": {"kind": "joint_fit", "parity_pairs": 2},
+                    "width": 0.2, "breakpoints": [0.25, 0.5, 1., 1.5, 1.75],
+                    "controls": [0.75, 2./3., 5./12., 0., 0., 0., 0.],
+                    "left_tail_alpha": 2., "right_tail_lambda": 4., "left_tail_put": 0.
+                }))
+                .unwrap()
+            });
+            let curve = super::CarryCurve::from_snapshot(
+                ContractSpec::linear_spot(American),
+                Some(100.),
+                &rows,
+            )?;
+            let tree = curve.tree_schedule(&times);
+            let events = curve.dividends().unwrap();
+            assert_eq!(events.len(), 2);
+            for (event, (time, pv)) in events.iter().zip([(0.5, 10.), (3.5, 5.)]) {
+                assert_eq!(event.estimated_time, time);
+                assert_relative_eq!(
+                    event.estimated_cash,
+                    pv / discount(time),
+                    max_relative = 1e-12
+                );
+            }
+            for t in [0.5, 1., 1.5, 3., 3.5, 4.] {
+                let d = curve.interpolate(t)?.discount_factor.unwrap();
+                assert_relative_eq!(d, discount(t), epsilon = 0., max_relative = 1e-12);
+                assert_relative_eq!(
+                    tree.discount(t),
+                    discount(t),
+                    epsilon = 0.,
+                    max_relative = 1e-12
+                );
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
     fn dividend_windows_skip_gaps_and_reuse_cash_amounts_across_expiries() {
         let schedule = DividendSchedule::new(
             &[0.25, 0.50, 0.75, 1.0],
             &[0.98, 0.96, 0.94, 0.92],
-            vec![0.99, 0.0, 1.90, 0.0],
+            vec![0.98_f64.sqrt(), 0.0, 2. * (0.96_f64 * 0.94).sqrt(), 0.0],
             100.,
-        );
+        )
+        .unwrap();
         let [first, second] = schedule.events.as_slice() else {
             panic!("expected two events");
         };

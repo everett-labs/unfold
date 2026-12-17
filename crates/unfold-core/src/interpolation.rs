@@ -23,6 +23,16 @@ pub(crate) fn smoothstep(value: f64, low: f64, high: f64) -> f64 {
 /// Linear interpolation on increasing knots, constant beyond either endpoint.
 #[inline]
 pub(crate) fn interp_clamped(x: f64, knots: &[f64], values: &[f64]) -> f64 {
+    interp_clamped_by(x, knots, values, |a, b, w| a + w * (b - a))
+}
+
+#[inline]
+pub(crate) fn interp_clamped_by(
+    x: f64,
+    knots: &[f64],
+    values: &[f64],
+    blend: impl FnOnce(f64, f64, f64) -> f64,
+) -> f64 {
     let n = knots.len();
     debug_assert_eq!(n, values.len());
     if n == 0 {
@@ -44,7 +54,7 @@ pub(crate) fn interp_clamped(x: f64, knots: &[f64], values: &[f64]) -> f64 {
         return values[idx];
     }
     let u = (x - knots[idx]) / dx;
-    values[idx] + u * (values[idx + 1] - values[idx])
+    blend(values[idx], values[idx + 1], u)
 }
 
 /// Piecewise cubic Hermite interpolant with a shared slope at each knot.

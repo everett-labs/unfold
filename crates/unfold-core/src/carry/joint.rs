@@ -711,7 +711,8 @@ impl Objective {
             let j = event.expiry;
             let noise = event.call.noise.hypot(event.put.noise);
             let weight = event.confidence * (scale / noise).powi(2);
-            // Price both rights at the midpoint discount used to convert PV to cash.
+            // Approximate the midpoint discount by the arithmetic mean to keep
+            // exercise constraints linear. Published cash uses log interpolation.
             let call = ExerciseAnchor {
                 wing: &event.call,
                 discount: -event.call.strike,
@@ -993,7 +994,7 @@ mod tests {
             },
             &cfg,
         )?;
-        let dividends = DividendSchedule::new(&[0.25], &[1.0], vec![0.0], 100.);
+        let dividends = DividendSchedule::new(&[0.25], &[1.0], vec![0.0], 100.).unwrap();
         let mut forward = |reliability| -> crate::Result<_> {
             data.slices[0].pairs.last_mut().unwrap().reliability = reliability;
             let estimates = fit(&data, &[0.25], &chain, &cfg, Some(&dividends))?;

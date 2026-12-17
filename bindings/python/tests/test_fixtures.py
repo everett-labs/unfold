@@ -186,7 +186,7 @@ class CarryTests(unittest.TestCase):
         self.assertAlmostEqual(event.estimated_time, midpoint, delta=1e-12)
         self.assertGreater(event.present_value, 0)
         self.assertLess(event.present_value, event.estimated_cash)
-        mid_df = sum(curve.discount_factors[:2]) / 2
+        mid_df = math.sqrt(math.prod(curve.discount_factors[:2]))
         self.assertAlmostEqual(event.present_value, event.estimated_cash * mid_df, delta=1e-12)
         # Continuous carry can also contribute to the prepaid-forward drop.
         drop = curve.prepaid_forwards[0] - curve.prepaid_forwards[1]
