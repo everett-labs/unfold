@@ -769,8 +769,33 @@ impl LinearDensity {
 
 /// Rationalize the quadratic root to retain precision on nearly flat segments.
 fn linear_quantile(l: f64, r: f64, p: f64) -> f64 {
-    let root = ((1. - p) * l * l + p * r * r).sqrt();
-    p * (l + r) / (l + root)
+    if p == 0. || p == 1. {
+        return p;
+    }
+    let square = (1. - p) * l * l + p * r * r;
+    let numerator = p * (l + r);
+    if square.is_normal() && numerator.is_normal() {
+        let x = numerator / (l + square.sqrt());
+        if x <= 1. {
+            return x;
+        }
+    }
+
+    // Zero-mass spans are skipped by the caller. A rising triangle
+    // needs no density arithmetic even when its height is subnormal.
+    if l == 0. {
+        return p.sqrt();
+    }
+    // Density scale cancels. Weight before squaring and multiply by the
+    // smaller probability last so even a subnormal target retains its bits.
+    let scale = l.max(r);
+    let (l, r) = (l / scale, r / scale);
+    let root = ((1. - p).sqrt() * l).hypot(p.sqrt() * r);
+    if p <= 0.5 {
+        p * ((l + r) / (l + root))
+    } else {
+        1. - (1. - p) * ((l + r) / (r + root))
+    }
 }
 
 /// Integrate from both wings once per expiry. Normalizing the accumulated
@@ -962,4 +987,27 @@ fn invert_from<'a>(
         return domain.root(Ratio(x));
     }
     unreachable!("positive mass covers the smaller tail")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::linear_quantile;
+
+    #[test]
+    fn linear_quantile_extreme_scales() {
+        let tiny = f64::from_bits(1);
+        for p in [tiny, 1e-320] {
+            let x = linear_quantile(0., 3e-13, p);
+            assert!(x > 0. && x * x == p);
+            assert_eq!(linear_quantile(1e-200, 1e-200, p), p);
+        }
+        // Integrating from 0 to 1/2 under a line rising from 1 to 3
+        // gives 3/8 of its area, regardless of density units.
+        for scale in [1e-200, 1., 1e200] {
+            let x = linear_quantile(scale, 3. * scale, 3. / 8.);
+            assert!((x - 0.5).abs() <= f64::EPSILON);
+            let y = linear_quantile(3. * scale, scale, 5. / 8.);
+            assert!((y - 0.5).abs() <= f64::EPSILON);
+        }
+    }
 }

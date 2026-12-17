@@ -686,6 +686,38 @@ fn triangle() -> Value {
 }
 
 #[test]
+fn tiny_rising_density_has_finite_tail_quantiles() -> Check {
+    let mut value = triangle();
+    // Lift the first flat span slightly, keeping its left density zero.
+    value["expiries"][0]["controls"][2] = json!(5. / 12. - 1e-15);
+    value["expiries"][0]["controls"][3] = json!(1.6e-14);
+    let surface = restore(&value)?;
+    let dist = surface.expiry(0).unwrap().distribution().normalized();
+    assert_eq!(dist.density(0.25), 0.);
+    let mass = dist.prob_between(0.25, 0.5);
+    assert!(0. < mass && mass < 1e-13);
+    let rising = dist.condition(0.25..=0.5)?;
+    for view in [dist, rising] {
+        let [a, b] = [f64::from_bits(1), 1e-320].map(|p| view.quantile(p).unwrap());
+        assert!(0.25 <= a && a <= b && b < 0.5);
+    }
+    assert_eq!(rising.quantile(0.25), Some(0.375));
+    Ok(())
+}
+
+#[test]
+fn reverse_quantiles_approach_a_zero_density_endpoint() -> Check {
+    let surface = restore(&triangle())?;
+    let dist = surface.expiry(0).unwrap().distribution().normalized();
+    let falling = dist.condition(1.0..=1.5)?;
+    assert_eq!(falling.density(1.5), 0.);
+    let [a, b] = [1. - f64::EPSILON, 1. - f64::EPSILON / 2.].map(|p| falling.quantile(p).unwrap());
+    assert!(1. < a && a < b && b < 1.5);
+    assert!((b - (1.5 - 0.5 * (f64::EPSILON / 2.).sqrt())).abs() <= f64::EPSILON);
+    Ok(())
+}
+
+#[test]
 fn each_join_limit_can_independently_reject_a_discontinuity() {
     // At the left join (1/4), a put increment p changes slope by 4αp
     // and density by 16α(α-1)p. Vary α so just one limit is crossed.
