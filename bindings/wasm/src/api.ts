@@ -74,7 +74,11 @@ export interface Surface {
   quoteSelection(): "all" | "otm_only" | "contract_default";
   /** The data columns survive `fit.free()`. Interpolation requires a live fit. */
   carry(): CarryCurve;
-  /** Borrow a European-only view at a maturity in years. */
+  /**
+   * Borrow a European-only view at a maturity in years.
+   * Before the first expiry, linear spot uses the fitted spot and inverse spot
+   * requires `spot_ref`. Futures queries stay within one delivery's range.
+   */
   interpolateExpiry(maturity: number, options?: InterpolationOptions): InterpolatedExpiry;
   /** Look up a zero-based maturity index, returning `null` for an invalid index. */
   expiry(index: number): Expiry | null;
@@ -135,7 +139,9 @@ export interface Expiry extends Pricing {
 
 /** A borrowed European view. Its immutable carry point survives `fit.free()`. */
 export interface InterpolatedExpiry {
+  /** Futures delivery name, or null for spot or an unnamed delivery. */
   delivery(): string | null;
+  /** Copy of the carry values that remains usable after release. */
   carry(): CarryPoint;
   maturity(): number;
   forward(): number;
@@ -143,11 +149,15 @@ export interface InterpolatedExpiry {
   prepaidForward(): number | null;
   zeroRate(): number | null;
   impliedYield(): number | null;
+  /** Price without an early exercise premium. */
   europeanPrice(kind: OptionKind, strike: number): number;
+  /** European implied volatility as a decimal, or null if unavailable. */
   iv(strike: number): number | null;
+  /** Borrow the terminal distribution for this maturity. */
   distribution(): Distribution;
 }
 
+/** Statistics in the active coordinate, after any conditioning. */
 export interface Moments {
   mean: number;
   variance: number;
@@ -159,13 +169,19 @@ export interface Moments {
 export interface Distribution {
   /** Intersect the current support with bounds in this view's units. */
   condition(bounds?: { low?: number; high?: number }): Distribution;
+  /** Return the expected value in the current units. */
   mean(): number;
+  /** Compute the mean, variance, skewness and excess kurtosis of this view. */
   moments(): Moments;
   /** Leftmost density maximum, or null for an unattained supremum. */
   mode(): number | null;
+  /** Evaluate density at each value in input order. */
   densities(values: StrikeGrid): Float64Array;
+  /** Return probabilities at or below each value in input order. */
   cdfs(values: StrikeGrid): Float64Array;
+  /** Return probabilities strictly above each value in input order. */
   probsAbove(values: StrikeGrid): Float64Array;
+  /** Return quantiles in input order, with null for probabilities outside (0, 1). */
   quantiles(probs: StrikeGrid): (number | null)[];
   /** Return the probability density per unit of the current coordinate. */
   density(value: number): number;
@@ -177,6 +193,7 @@ export interface Distribution {
   probBetween(lo: number, hi: number): number;
   /**
    * Return the fitted probability in `(lo, hi]` from `quotedStrikeRange()` in any coordinate.
+   * Exact listed maturities retain coverage. Blends and short-end interpolations return `null`.
    * Return zero for a single strike and `null` if no strikes qualify.
    */
   quotedMass(): number | null;
@@ -246,6 +263,7 @@ function distribution(query: Query, coordinate = "price", bounds: unknown = null
 
 const cleanup = new FinalizationRegistry<number>(id => invoke("free", id));
 
+/** Partial overrides. Omitted fields retain their defaults at every level. */
 export interface FitConfig {
   quote_selection?: "all" | "otm_only" | "contract_default";
   carry?: { allow_negative_rates?: boolean; max_rate?: number };
@@ -411,7 +429,7 @@ function denseArray(value: unknown, path: string): unknown[] {
   return copy;
 }
 
-/** Validate and restore an independent surface without fitting or producing reports. */
+/** Validate schema v1 and restore an owned surface without refitting or running a full audit. */
 export function surfaceFromSnapshot(snapshot: SurfaceSnapshot): OwnedSurface {
   const data = snapshotRecord(snapshot, "snapshot");
   data.spec = snapshotRecord(data.spec, "snapshot.spec");

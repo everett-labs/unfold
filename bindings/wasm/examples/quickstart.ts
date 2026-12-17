@@ -31,11 +31,15 @@ try {
     put: putPrice,
     iv: e.iv(k),
     totalVariance: e.totalVariance(k),
+    gridIv: e.evaluate([95, 100, 105]).iv,
     density: d.density(e.forward()),
     cdf90: d.cdf(90),
     probAbove: d.probAbove(k),
     central: d.normalized().probBetween(0.9, 1.1),
     median: d.quantile(0.50),
+    mode: d.mode(),
+    meanAtOrBelow90: d.condition({ high: 90 }).mean(),
+    forward45d: fit.surface.interpolateExpiry(45 / 365).forward(),
   });
 } finally {
   fit.free();

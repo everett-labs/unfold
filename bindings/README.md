@@ -34,7 +34,7 @@ rustup target add wasm32-wasip1
 ```
 
 See the [Python guide](python/README.md) and [Wasm guide](wasm/README.md)
-for package-specific examples and tests.
+for build instructions and runnable examples.
 
 <a name="check-both-implementations"></a>
 
@@ -42,7 +42,8 @@ for package-specific examples and tests.
 
 After building both packages, run `node bindings/tests/check.mjs` from the
 repository root. It compares Python and Wasm prices, implied volatility (IV),
-distributions, carry, dividends, and errors against native Rust.
+distributions, carry, dividends, and errors against native Rust. It also checks snapshot
+restoration from Rust to Python and Node.js, and from Python to Node.js.
 
 The check uses `bindings/python/.venv/bin/python` by default. To use another
 interpreter with `unfold-py` installed, run

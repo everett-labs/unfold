@@ -231,11 +231,14 @@ impl<'a> Contraction<'a> {
 /// to solver tolerances.
 ///
 /// ```
-/// # fn example(expiry: unfold_core::Expiry<'_>) {
+/// # fn example(expiry: unfold_core::Expiry<'_>) -> unfold_core::Result<()> {
 /// let dist = expiry.distribution();
 /// let lower = dist.quantile(0.10);
 /// let upper = dist.quantile(0.90);
 /// let within_10_pct = dist.normalized().prob_between(0.9, 1.1);
+/// let downside = dist.condition(..expiry.forward())?;
+/// let quartiles = downside.quantiles(&[0.25, 0.50, 0.75]);
+/// # Ok(())
 /// # }
 /// ```
 #[derive(Clone, Copy, Debug)]

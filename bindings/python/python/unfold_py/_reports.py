@@ -79,7 +79,11 @@ class CarryCurve:
         delivery: Optional[str] = None,
         dividends: DividendPolicy = "smooth",
     ) -> CarryPoint:
-        """Interpolate carry in years, optionally stepping dividends at estimated times."""
+        """Query carry at a maturity in years on a surface's carry curve.
+
+        Choose a delivery for futures. Linear spot dividends are smoothed
+        unless you request discrete steps at their estimated times.
+        """
         surface: Optional[Surface] = getattr(self, "_surface", None)
         if surface is None:
             raise RuntimeError("Interpolation requires a carry curve obtained from Surface.carry")
@@ -149,7 +153,7 @@ class QuoteFitMetrics:
     """Distances from fitted premiums to selected two-sided spreads.
 
     Errors are zero inside the spread and measured from the nearest edge outside it.
-    Percentages range from 0 to 100 and allow a tolerance of 0.0001 ticks.
+    Percentages range from 0 to 100 and allow a default tolerance of 0.0001 ticks.
     """
 
     n_evaluated_quotes: int

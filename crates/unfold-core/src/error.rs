@@ -94,6 +94,7 @@ impl UnfoldError {
     }
 
     /// Zero-based positions in the caller's original expiry list, sorted and unique.
+    /// Use these to index the input chain before sorting by maturity.
     /// Empty for whole-chain errors, configuration errors and standalone queries.
     pub fn expiry_indices(&self) -> &[usize] {
         self.expiry_indices.get().map_or(&[], Box::as_ref)

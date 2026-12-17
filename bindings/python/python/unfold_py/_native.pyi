@@ -50,7 +50,13 @@ class Surface:
         *,
         delivery: str | None = None,
         dividends: DividendPolicy = "smooth",
-    ) -> InterpolatedExpiry: ...
+    ) -> InterpolatedExpiry:
+        """Query European-equivalent prices at a maturity in years.
+
+        Before the first expiry, linear spot uses the fitted spot and inverse
+        spot requires spot_ref. Futures queries stay within one delivery's range.
+        """
+
     @property
     def carry(self) -> CarryCurve:
         """An immutable snapshot of the carry curve and any inferred dividends."""
@@ -75,6 +81,8 @@ class Surface:
 
 @final
 class InterpolatedExpiry:
+    """A European-equivalent view at a listed or interpolated maturity."""
+
     @property
     def delivery(self) -> str | None: ...
     @property
@@ -91,9 +99,14 @@ class InterpolatedExpiry:
     def zero_rate(self) -> float | None: ...
     @property
     def implied_yield(self) -> float | None: ...
-    def european_price(self, kind: OptionKind, strike: float) -> float: ...
-    def iv(self, strike: float) -> float | None: ...
-    def distribution(self) -> Distribution: ...
+    def european_price(self, kind: OptionKind, strike: float) -> float:
+        """Price without an early exercise premium."""
+
+    def iv(self, strike: float) -> float | None:
+        """Return European implied volatility as a decimal, or None if unavailable."""
+
+    def distribution(self) -> Distribution:
+        """Call this method for the terminal distribution. Expiry uses a property."""
 
 @final
 class Expiry:
@@ -231,8 +244,12 @@ class Pricer:
 
 @final
 class Moments:
+    """Distribution statistics in the current coordinate, after any conditioning."""
+
     @property
-    def mean(self) -> float: ...
+    def mean(self) -> float:
+        """Return the expected value in the current units."""
+
     @property
     def variance(self) -> float: ...
     @property
@@ -254,7 +271,9 @@ class Distribution:
     def quoted_mass(self) -> float | None:
         """Fitted probability in the selected two-sided strike span, or None if absent.
 
-        A single strike gives zero. All coordinate views report the same coverage.
+        Exact listed maturities retain coverage. Blends and short-end
+        interpolations return None. A single strike gives zero.
+        All coordinate views report the same coverage.
         """
 
     def density(self, value: float) -> float:
@@ -272,11 +291,26 @@ class Distribution:
     def quantile(self, p: float) -> float | None:
         """Return the quantile in this view's units, or None unless 0 < p < 1."""
 
-    def condition(self, low: float | None = None, high: float | None = None) -> Distribution: ...
-    def mean(self) -> float: ...
-    def moments(self) -> Moments: ...
-    def mode(self) -> float | None: ...
-    def densities(self, values: Iterable[float]) -> list[float]: ...
-    def cdfs(self, values: Iterable[float]) -> list[float]: ...
-    def probs_above(self, values: Iterable[float]) -> list[float]: ...
-    def quantiles(self, probs: Iterable[float]) -> list[float | None]: ...
+    def condition(self, low: float | None = None, high: float | None = None) -> Distribution:
+        """Restrict the current view to a positive-probability interval in its units."""
+
+    def mean(self) -> float:
+        """Return the expected value in the current units."""
+
+    def moments(self) -> Moments:
+        """Compute the mean, variance, skewness and excess kurtosis of this view."""
+
+    def mode(self) -> float | None:
+        """Return the leftmost density maximum, or None if the maximum is unattained."""
+
+    def densities(self, values: Iterable[float]) -> list[float]:
+        """Evaluate density at each value in input order."""
+
+    def cdfs(self, values: Iterable[float]) -> list[float]:
+        """Return probabilities at or below each value in input order."""
+
+    def probs_above(self, values: Iterable[float]) -> list[float]:
+        """Return probabilities strictly above each value in input order."""
+
+    def quantiles(self, probs: Iterable[float]) -> list[float | None]:
+        """Return quantiles in input order, with None for probabilities outside (0, 1)."""

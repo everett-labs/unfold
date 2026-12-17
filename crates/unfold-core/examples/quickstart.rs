@@ -65,7 +65,14 @@ fn main() -> unfold_core::Result<()> {
         if let Some(median) = dist.quantile(0.50) {
             println!("Median = {median:.2}");
         }
+        if let Some(mode) = dist.mode()? {
+            println!("Mode = {mode:.2}");
+        }
+        let downside = dist.condition(..=90.0)?.mean()?;
+        println!("Mean given S_T <= 90 = {downside:.2}");
     }
 
+    let short = fit.surface.interpolate_expiry(45.0 / 365.0)?;
+    println!("45-day forward = {:.2}", short.forward());
     Ok(())
 }

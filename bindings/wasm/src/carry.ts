@@ -28,13 +28,18 @@ export interface ImpliedDividend {
   readonly estimated_cash: number;
 }
 
+/** Smooth inferred dividends or apply each at its estimated midpoint. */
 export type DividendPolicy = "smooth" | "discrete_at_estimated_time";
 
+/** Shared by carry and European expiry queries. */
 export interface InterpolationOptions {
+  /** Select a futures delivery by exact name. Omit for spot. */
   readonly delivery?: string | null;
+  /** Applies only to linear spot. Defaults to `"smooth"`. */
   readonly dividends?: DividendPolicy;
 }
 
+/** Carry at one maturity in years. Unavailable fields are null. */
 export interface CarryPoint {
   readonly maturity: number;
   readonly forward: number;
@@ -46,7 +51,7 @@ export interface CarryPoint {
 
 /** An immutable snapshot. Expiry columns share the same index in increasing maturity order. */
 export interface CarryCurve {
-  /** Query the live fit at a maturity in years. Only the data columns are cloned. */
+  /** Query a maturity in years. Throws `ReferenceError` after the owner is freed. */
   interpolate(maturity: number, options?: InterpolationOptions): CarryPoint;
   /** Each unlabeled expiry has a `null` entry. */
   readonly labels: readonly (string | null)[];

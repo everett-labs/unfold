@@ -98,7 +98,11 @@ ErrorKind = Union[Literal["InvalidInput"], Literal["InsufficientQuotes"], Litera
 
 
 class UnfoldError(Exception):
-    """A failure with the core's category, outer message and ordered causes."""
+    """A failure with the core's category, outer message and ordered causes.
+
+    expiry_indices lists zero-based positions in the original input order,
+    sorted and deduplicated. It is an empty tuple for non-expiry-specific errors.
+    """
 
     kind: ErrorKind
 
@@ -141,7 +145,9 @@ def unfold(
 ) -> Fit:
     """Fit a complete option chain with optional overrides.
 
-    Anchoring requires a positive spline.anchor_weight and matching contract specs.
+    Supply only the config fields you want to change, even in nested dicts.
+    Omitted fields keep their defaults. To anchor to a previous surface, pass
+    it as anchor with a matching contract spec and positive spline.anchor_weight.
 
     Use years for maturity and premium units for tick. The input is left
     untouched. Futures expiries share a forward and calendar comparisons only
@@ -163,12 +169,18 @@ def audit_surface(
     tol: float = _native.SHAPE_TOL,
     american_tol: float = _native.AMERICAN_TOL,
 ) -> AuditReport:
-    """Supply the original chain to include quoted strikes in American calendar checks."""
+    """Audit a fitted or restored surface without refitting.
+
+    Supply the original chain to include quoted strikes in American calendar checks.
+    """
     return _reports.audit_report(_native.audit_surface(surface, chain, tol, american_tol))
 
 
 def score_quotes(
     surface: Surface, chain: OptionChain, *, tol_ticks: float = _native.TOL_TICKS
 ) -> QuoteFitMetrics:
-    """Score selected spreads with extra slack in ticks for the two percentages."""
+    """Compare an existing surface with the chain's selected two-sided spreads.
+
+    tol_ticks adds slack to the two percentages without changing the distances.
+    """
     return QuoteFitMetrics(**_native.score_quotes(surface, chain, tol_ticks))

@@ -58,6 +58,11 @@ d.cdf(90)                                    # 0.1582
 d.prob_above(k)                              # 0.3845
 d.normalized().prob_between(0.9, 1.1)        # 0.6851
 d.quantile(0.50)                             # 99.51
+d.mode()                                     # 99.08
+d.condition(high=90).mean()                  # 85.53
+
+short = fit.surface.interpolate_expiry(45 / 365)
+short.forward                                # 99.50
 
 grid = e.evaluate([95, 100, 105], fields=["iv", "density"])
 grid["iv"]                                   # [0.2014, 0.2015, 0.2012]
@@ -78,11 +83,12 @@ Run [quickstart.py](https://github.com/everett-labs/unfold/blob/main/bindings/py
 - **Futures deliveries** — Set `delivery` to the same nonblank string on expiries for the same futures contract. Each omitted or `None` delivery is independent. Read `e.delivery` or `surface.carry.deliveries` in maturity order.
   For multiple expiries, `fit.audit.calendar.checked_pairs` counts comparisons within deliveries and `skipped_pairs` counts adjacent transitions between them. With no comparisons, `passed` and `max_violation` are `None`.
 - **Carry & American options** — See [carry.py](https://github.com/everett-labs/unfold/blob/main/bindings/python/examples/carry.py) for `surface.carry.dividends`, `early_exercise_premium`, and `pricer(min_tree_steps=...)`.
+  Between expiries, use `surface.carry.interpolate(t)` for forwards and rates or `surface.interpolate_expiry(t)` for prices and the `InterpolatedExpiry.distribution()` method.
+- **Fit config & checks** — `config={...}` overrides defaults. `anchor=prev.surface` requires the same underlying, a matching contract spec, and a positive `spline.anchor_weight`.
+  Use `audit_surface(surface, chain)` and `score_quotes(surface, chain)` to recheck any surface.
 - **Snapshots** — Save `surface.to_snapshot()` as JSON and pass the decoded dict to
-  `Surface.from_snapshot(snapshot)` to restore the surface without refitting. Fit reports are excluded.
-- **Types & API docs** — The package ships `py.typed` and fully documented stubs and dataclasses.
-  Hover over `Fit`, `Surface`, `Expiry`, `Pricer`, `Distribution`, `CarryCurve`, `AuditReport`, or `Diagnostics` in your IDE to see their docstrings.
-  Fits use `unfold-core` defaults. See [docs.rs](https://docs.rs/unfold-core) for `FitConfig`, anchored fits, and model details.
+  `Surface.from_snapshot(snapshot)`. Restoration validates schema v1 without refitting or running a full audit. Fit reports are excluded.
+- **Types** — The package includes `py.typed`, type stubs and dataclass docstrings.
 - **Errors** — `UnfoldError` exposes `kind`, `message`, and `causes`. Its subclasses are
   `InvalidInputError` (`ValueError`), `InsufficientQuotesError` (`ValueError`), and `SolverError` (`RuntimeError`).
   `expiry_indices` is a tuple of the affected zero-based positions in the original

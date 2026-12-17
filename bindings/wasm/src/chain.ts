@@ -63,7 +63,7 @@ export interface OptionChain {
   spot_ref?: number | null;
   /** Identifies the instrument in error messages. */
   label?: string | null;
-  /** Supply 1 to 256 distinct maturities in any order. */
+  /** Supply 1–256 maturities, separated by more than 1e-12 years, in any order. */
   expiries: readonly ExpiryQuotes[];
 }
 

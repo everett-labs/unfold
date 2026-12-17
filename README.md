@@ -66,8 +66,12 @@ fn main() -> unfold_core::Result<()> {
         dist.prob_above(k);                        // 38.45%
         dist.normalized().prob_between(0.9, 1.1);  // 68.51%
         dist.quantile(0.50);                       // 99.51
+        dist.mode()?;                              // 99.08
+        dist.condition(..=90.0)?.mean()?;          // 85.53
     }
 
+    let short = fit.surface.interpolate_expiry(45.0 / 365.0)?;
+    short.forward();                               // 99.50
     Ok(())
 }
 ```
