@@ -156,7 +156,7 @@ fn least_conflict(bounds: &[Bound], initial: f64) -> f64 {
     best
 }
 
-fn fill_missing(
+pub(super) fn fill_missing(
     times: &[f64],
     forwards: &mut [f64],
     sources: &mut [CarrySource],
@@ -175,6 +175,7 @@ fn fill_missing(
             ));
         };
         forwards.fill(spot);
+        sources.fill(CarrySource::SpotReference);
         return Ok(());
     }
 

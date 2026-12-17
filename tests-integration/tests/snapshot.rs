@@ -453,6 +453,83 @@ fn published_dividends_survive_decimal_rounding() {
 }
 
 #[test]
+fn daily_margin_needs_explicit_style_and_uniform_selection() {
+    let mut value = wire(fixture("syn_futures_style_margin.json"));
+    reject_fields(&value, &[("/expiries/0/quote_selection", json!("all"))]);
+    value["spec"]
+        .as_object_mut()
+        .unwrap()
+        .remove("premium_style");
+    assert!(serde_json::from_value::<SurfaceSnapshot>(value).is_err());
+}
+
+#[test]
+fn inverse_fill_sources_follow_anchor_positions() {
+    let mut value = wire(fixture("syn_crypto_inverse_pure.json"));
+    let set = |v: &mut Value, rows: [(&str, f64); 3]| {
+        for (i, (kind, forward)) in rows.into_iter().enumerate() {
+            let row = &mut v["expiries"][i];
+            row["maturity"] = json!(i + 1);
+            row["forward"] = json!(forward);
+            row["carry_source"]["kind"] = json!(kind);
+        }
+    };
+    let flat = ("flat_extrapolation", 100.);
+    set(&mut value, [flat, ("inverse_parity", 100.), flat]);
+    restore(&value).unwrap();
+    reject_fields(
+        &value,
+        &[
+            ("/expiries/0/forward", json!(10.)),
+            ("/expiries/2/forward", json!(1000.)),
+            ("/expiries/0/carry_source/kind", json!("interpolated")),
+            ("/expiries/2/carry_source/kind", json!("interpolated")),
+            ("/expiries/1/carry_source/kind", json!("flat_extrapolation")),
+        ],
+    );
+    // The middle expiry is halfway in time, so its forward is the geometric mean.
+    set(
+        &mut value,
+        [
+            ("public_forward", 10.),
+            ("interpolated", 100.),
+            ("inverse_parity", 1000.),
+        ],
+    );
+    restore(&value).unwrap();
+    reject_fields(
+        &value,
+        &[
+            ("/expiries/1/carry_source/kind", json!("flat_extrapolation")),
+            ("/expiries/1/forward", json!(100.0000002)),
+        ],
+    );
+}
+
+#[test]
+fn futures_spot_fallback_is_per_delivery_and_uses_one_price() {
+    let source = json!({"kind":"spot_reference"});
+    let mut v = wire(interleaved());
+    v["expiries"][0]["carry_source"] = source.clone();
+    reject(&v);
+    v["expiries"][3]["carry_source"] = source.clone();
+    restore(&v).unwrap();
+
+    let mut v = wire(fixture("syn_futures_style_margin.json"));
+    for row in v["expiries"].as_array_mut().unwrap() {
+        row["carry_source"] = source.clone();
+    }
+    reject(&v);
+    for row in v["expiries"].as_array_mut().unwrap() {
+        linear(row, 80., 1.);
+    }
+    linear(&mut v["expiries"][2], 80. * (1. + 0.99e-9), 1.);
+    restore(&v).unwrap();
+    linear(&mut v["expiries"][2], 80. * (1. + 2e-9), 1.);
+    reject(&v);
+}
+
+#[test]
 fn contract_specific_fields_and_shared_delivery() {
     let inverse = wire(fixture("syn_crypto_inverse_pure.json"));
     reject_fields(
@@ -466,13 +543,25 @@ fn contract_specific_fields_and_shared_delivery() {
                 "/expiries/0/carry_source",
                 json!({"kind":"joint_fit","parity_pairs":0}),
             ),
-            ("/spot", json!(1e-320)),
         ],
     );
     let mut reference = inverse;
-    reference["expiries"][0]["carry_source"] = json!({"kind":"spot_reference"});
+    let spot = reference["spot"].as_f64().unwrap();
+    for row in reference["expiries"].as_array_mut().unwrap() {
+        row["carry_source"] = json!({"kind":"spot_reference"});
+        row["forward"] = json!(spot);
+    }
     restore(&reference).unwrap();
-    reject_fields(&reference, &[("/spot", Value::Null)]);
+    reject_fields(
+        &reference,
+        &[
+            ("/spot", Value::Null),
+            ("/expiries/0/forward", json!(spot * (1. + 2e-9))),
+            ("/expiries/1/carry_source/kind", json!("inverse_parity")),
+        ],
+    );
+    reference["expiries"][0]["forward"] = json!(spot * (1. + 0.99e-9));
+    restore(&reference).unwrap();
     let mut futures = wire(interleaved());
     assert_ne!(
         futures["expiries"][0]["quote_selection"],
@@ -517,12 +606,26 @@ fn contract_specific_fields_and_shared_delivery() {
 
 #[test]
 fn finite_inputs_must_also_produce_usable_interpolation() {
-    let mut spot = wire(fixture("ext_bimodal_event.json"));
-    spot["spot"] = json!(1e200);
-    linear(&mut spot["expiries"][0], 1e-200, 1.);
-    reject(&spot);
-    spot["spot"] = json!(100.);
-    restore(&spot).unwrap();
+    let mut chain = fixture("syn_crypto_inverse_pure.json");
+    chain.spot_ref = Some(1e-305);
+    let fit = unfold(&chain).unwrap();
+    assert!(fit.audit.unwrap().passed);
+    let snapshot = fit.surface.to_snapshot();
+    let restored = Surface::from_snapshot(snapshot.clone()).unwrap();
+    assert_eq!(restored.to_snapshot(), snapshot);
+
+    let mut v = triangle();
+    v["spot"] = json!(1e300);
+    let row = &mut v["expiries"][0];
+    row["maturity"] = json!(1.);
+    row["dividend_pv_step"] = json!(0.);
+    for f in [5.1e-24, 1e-200] {
+        linear(&mut v["expiries"][0], f, 1.);
+        let surface = restore(&v).unwrap();
+        let near = surface.carry().interpolate(1. - f64::EPSILON / 2.).unwrap();
+        assert!((near.forward / f - 1.).abs() < 1e-12);
+        assert_eq!(near.prepaid_forward, Some(near.forward));
+    }
 
     // Inverse carry has no discount rate that could independently overflow.
     let mut inverse = wire(fixture("syn_crypto_inverse_pure.json"));
@@ -682,6 +785,21 @@ fn tiny_right_premium_does_not_overflow_density() {
 }
 
 #[test]
+fn discrete_yield_must_fit_on_both_sides_of_the_jump() {
+    let mut v = triangle();
+    v["spot"] = json!(1.);
+    let row = &mut v["expiries"][0];
+    linear(row, 1e-6, 1.);
+    row["maturity"] = json!(1e-307);
+    row["dividend_pv_step"] = json!(0.);
+    restore(&v).unwrap();
+    v["expiries"][0]["dividend_pv_step"] = json!(0.9);
+    reject(&v);
+    v["expiries"][0]["maturity"] = json!(2e-307);
+    restore(&v).unwrap();
+}
+
+#[test]
 fn discrete_midpoint_must_retain_a_positive_forward() {
     let mut value = wire(fixture("ext_bimodal_event.json"));
     value["spot"] = json!(100.);
@@ -751,19 +869,55 @@ fn linear(row: &mut Value, forward: f64, discount: f64) {
 }
 
 #[test]
+fn physical_strikes_and_density_must_fit_in_f64() {
+    let mut v = triangle();
+    v["spot"] = json!(1.);
+    for forward in [f64::from_bits(1), 1e-308, 1.79e308] {
+        linear(&mut v["expiries"][0], forward, 1.);
+        reject(&v);
+    }
+    for forward in [2e-308, 1e308] {
+        linear(&mut v["expiries"][0], forward, 1.);
+        restore(&v).unwrap();
+    }
+}
+
+#[test]
+fn subnormal_discount_preserves_log_forward_and_listed_rates() {
+    let mut v = triangle();
+    v["spot"] = json!(1.);
+    let row = &mut v["expiries"][0];
+    row["maturity"] = json!(1.);
+    row["dividend_pv_step"] = json!(0.);
+    let forward = 1e307_f64;
+    let discount = f64::from_bits(1);
+    linear(row, forward, discount);
+    let surface = restore(&v).unwrap();
+    let carry = surface.carry();
+    let t = 0.9995;
+    let near = carry.interpolate(t).unwrap();
+    let listed = carry.interpolate(1.).unwrap();
+    assert!((near.forward / forward.powf(t) - 1.).abs() < 1e-12);
+    for point in [near, listed] {
+        assert!((point.zero_rate.unwrap() + discount.ln()).abs() < 1e-12);
+        assert!((point.implied_yield.unwrap() + (forward * discount).ln()).abs() < 1e-12);
+    }
+}
+
+#[test]
 fn pre_dividend_forward_must_stay_finite() {
     let mut v = wire(fixture("ext_bimodal_event.json"));
     v["spot"] = json!(1.);
     let with_discount = |mut v: Value, d: f64| {
         for (i, pv) in [0., 0.5].into_iter().enumerate() {
             let row = &mut v["expiries"][i];
-            linear(row, 1. / d, d);
+            linear(row, 1e307, d);
             row["dividend_pv_step"] = json!(pv);
         }
         v
     };
-    reject(&with_discount(v.clone(), 6e-309));
-    restore(&with_discount(v, 8e-309)).unwrap();
+    reject(&with_discount(v.clone(), 2e-309));
+    restore(&with_discount(v, 3e-309)).unwrap();
 }
 
 #[test]
@@ -772,10 +926,10 @@ fn interleaved_discount_must_keep_delivery_prepaid_finite() {
     let rows = v["expiries"].as_array_mut().unwrap();
     rows.truncate(4);
     for i in [0, 3] {
-        linear(&mut rows[i], 1e308, 1.);
+        linear(&mut rows[i], 1e307, 1.);
     }
-    linear(&mut rows[1], 1., 2.);
+    linear(&mut rows[1], 1., 20.);
     reject(&v);
-    linear(&mut v["expiries"][1], 1., 1.5);
+    linear(&mut v["expiries"][1], 1., 15.);
     restore(&v).unwrap();
 }

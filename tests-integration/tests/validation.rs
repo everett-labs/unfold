@@ -2856,7 +2856,8 @@ fn carry_columns_follow_contract_and_maturity_order() {
                 assert_eq!(curve.forwards()[j], a / d[j]);
                 assert_eq!(curve.zero_rates().unwrap()[j], -d[j].ln() / e.maturity);
                 if let Some(q) = curve.implied_yields() {
-                    assert_eq!(q[j], -(a / curve.spot().unwrap()).ln() / e.maturity);
+                    let ratio = (-q[j] * e.maturity).exp();
+                    assert_abs_diff_eq!(ratio, a / curve.spot().unwrap(), epsilon = 1e-14);
                 }
             }
         }

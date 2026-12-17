@@ -579,6 +579,50 @@ test("futures snapshots distinguish disabled and absent public forward weights",
   }
 });
 
+test("snapshot strings reject lone surrogates before UTF-8 encoding", async () => {
+  await init();
+  for (const key of ["label", "delivery"]) {
+    const snap = snapshotOf(margin);
+    const row = snap.expiries[0];
+    for (const prefix of ["", "a".repeat(100)]) {
+      for (const lone of ["\ud800", "\udfff"]) {
+        row[key] = prefix + lone;
+        assert.throws(() => surfaceFromSnapshot(snap), invalidInput);
+      }
+      row[key] = "\ufeff" + prefix + "\ud83d\ude80\0";
+      const restored = surfaceFromSnapshot(snap);
+      try {
+        assert.equal(restored.toSnapshot().expiries[0][key], row[key]);
+      } finally {
+        restored.free();
+      }
+    }
+  }
+});
+
+test("UTF-16 delivery names cannot alias a genuine replacement character", async () => {
+  await init();
+  const chain = structuredClone(native.interpolationInputs.futures);
+  const [first, middle, last] = chain.expiries;
+  const prefix = "a".repeat(100);
+  first.delivery = prefix + "\ud800";
+  last.delivery = prefix + "\udfff";
+  assert.throws(() => unfold(chain), invalidInput);
+
+  const delivery = prefix + "\ufffd";
+  first.delivery = last.delivery = delivery;
+  const restored = surfaceFromSnapshot(snapshotOf(chain));
+  try {
+    const t = middle.maturity;
+    assert.equal(restored.interpolateExpiry(t, { delivery }).delivery(), delivery);
+    for (const query of [restored.interpolateExpiry, restored.carry().interpolate]) {
+      assert.throws(() => query(t, { delivery: prefix + "\ud800" }), invalidInput);
+    }
+  } finally {
+    restored.free();
+  }
+});
+
 test("only chains may omit premium style", async () => {
   await init();
   const snap = snapshotOf(margin);

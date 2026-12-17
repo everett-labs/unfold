@@ -492,16 +492,28 @@ impl CarryCurve {
         query: CarryQuery<'_>,
     ) -> Result<(CarryPoint, &DeliveryGroup)> {
         let (target, group) = self.resolve_target(maturity, query.delivery)?;
-        let interval = match target {
-            CarryTarget::Exact(j) => return Ok((self.point_at(j), group)),
-            CarryTarget::Between(interval) => interval,
+        let point = match target {
+            CarryTarget::Exact(j) => self.point_at(j),
+            CarryTarget::Between(interval) => match CarryStrategy::from(self.spec) {
+                CarryStrategy::LinearSpot => self.linear_spot(&interval, query.dividends),
+                CarryStrategy::InverseSpot => self.inverse_spot(&interval),
+                CarryStrategy::UpfrontFutures => self.upfront_futures(&interval),
+                CarryStrategy::FuturesMargin => self.futures_margin(&interval),
+            },
         };
-        let point = match CarryStrategy::from(self.spec) {
-            CarryStrategy::LinearSpot => self.linear_spot(&interval, query.dividends),
-            CarryStrategy::InverseSpot => self.inverse_spot(&interval),
-            CarryStrategy::UpfrontFutures => self.upfront_futures(&interval),
-            CarryStrategy::FuturesMargin => self.futures_margin(&interval),
-        };
+        if !point.forward.is_finite()
+            || ![
+                point.discount_factor,
+                point.prepaid_forward,
+                point.zero_rate,
+                point.implied_yield,
+            ]
+            .into_iter()
+            .flatten()
+            .all(f64::is_finite)
+        {
+            exn::bail!(UnfoldError::invalid_input("non-finite carry point"));
+        }
         Ok((point, group))
     }
 
@@ -517,15 +529,16 @@ impl CarryCurve {
     }
 
     fn linear_spot(&self, interval: &CarryInterval, dividends: DividendPolicy) -> CarryPoint {
-        let (discount, rate) = self.discount_and_rate(interval);
-        let (prepaid, implied_yield) = self.prepaid_and_yield(interval, dividends);
+        let log_d = self.log_discount(interval);
+        let log_a = self.log_prepaid_ratio(interval, dividends);
         CarryPoint {
             maturity: interval.maturity,
-            forward: prepaid / discount,
-            discount_factor: Some(discount),
-            prepaid_forward: Some(prepaid),
-            zero_rate: Some(rate),
-            implied_yield: Some(implied_yield),
+            // Rounding a subnormal discount before division can overflow the forward.
+            forward: (self.s0.ln() + log_a - log_d).exp(),
+            discount_factor: Some(log_d.exp()),
+            prepaid_forward: Some((self.s0.ln() + log_a).exp()),
+            zero_rate: Some(-log_d / interval.maturity),
+            implied_yield: Some(-log_a / interval.maturity),
         }
     }
 
@@ -554,18 +567,21 @@ impl CarryCurve {
 
     fn discount_and_rate(&self, interval: &CarryInterval) -> (f64, f64) {
         interval.listed_discount_and_rate.unwrap_or_else(|| {
-            let left = interval.left(&self.d, 1.0);
-            // Keep logs for rates. At short maturities exp(log_d) can round to one.
-            let log_d = interval.blend(left.ln(), self.d[interval.hi].ln());
+            let log_d = self.log_discount(interval);
             (log_d.exp(), -log_d / interval.maturity)
         })
     }
 
-    fn prepaid_and_yield(&self, interval: &CarryInterval, dividends: DividendPolicy) -> (f64, f64) {
+    fn log_discount(&self, interval: &CarryInterval) -> f64 {
+        let left = interval.left(&self.d, 1.0);
+        interval.blend(left.ln(), self.d[interval.hi].ln())
+    }
+
+    fn log_prepaid_ratio(&self, interval: &CarryInterval, dividends: DividendPolicy) -> f64 {
         let left = interval.left(&self.a, self.s0);
         let right = self.a[interval.hi];
-        let smooth = interval.blend((left / self.s0).ln(), (right / self.s0).ln());
-        let log_a = match dividends {
+        let smooth = interval.blend(left.ln() - self.s0.ln(), right.ln() - self.s0.ln());
+        match dividends {
             DividendPolicy::Smooth => smooth,
             DividendPolicy::DiscreteAtEstimatedTime => {
                 let pv = self
@@ -574,8 +590,7 @@ impl CarryCurve {
                     .map_or(0.0, |s| s.pv_steps[interval.hi]);
                 smooth + interval.log_dividend_adjustment(left, right, pv)
             }
-        };
-        (self.s0 * log_a.exp(), -log_a / interval.maturity)
+        }
     }
 
     fn resolve_target(
@@ -843,7 +858,7 @@ impl CarryInputs {
         let yields: Vec<_> = forwards
             .iter()
             .zip(&times)
-            .map(|(&forward, &t)| -(forward / s0).max(1e-12).ln() / t.max(1e-8))
+            .map(|(&forward, &t)| (s0.ln() - forward.ln()) / t.max(1e-8))
             .collect();
         CarryCurve {
             deliveries: vec![None; n],
@@ -883,7 +898,7 @@ impl CarryInputs {
         let rates: Vec<_> = discounts
             .iter()
             .zip(&times)
-            .map(|(&d, &t)| -d.max(1e-12).ln() / t)
+            .map(|(&d, &t)| -d.ln() / t)
             .collect();
 
         // For futures there is no common spot. Starting at F₀ with q = r
@@ -956,13 +971,26 @@ impl CarryCurve {
 
 impl CarryInputs {
     fn restore_inverse(self, spot: Option<f64>, rows: &[ExpirySnapshot]) -> Result<CarryCurve> {
-        let origin = spot.unwrap_or(self.forwards[0]);
-        for row in rows {
-            if row.discount_factor.is_some()
+        // Replay the fit with only direct observations, ignoring all claimed fills.
+        let mut sources = self.sources.clone();
+        let mut expected = self.forwards.clone();
+        for (f, source) in expected.iter_mut().zip(&sources) {
+            if !matches!(
+                source,
+                CarrySource::PublicForward | CarrySource::InverseParity
+            ) {
+                *f = f64::NAN;
+            }
+        }
+        inverse::fill_missing(&self.times, &mut expected, &mut sources, spot)
+            .map_err(|_| UnfoldError::invalid_input("missing inverse anchor"))?;
+        for (j, row) in rows.iter().enumerate() {
+            if sources[j] != self.sources[j]
+                || !same_forward(row.forward, expected[j])
+                || row.discount_factor.is_some()
                 || row.prepaid_forward.is_some()
                 || row.dividend_pv_step.is_some()
                 || row.quote_selection != ResolvedQuoteSelection::OtmOnly
-                || !(row.forward / origin).ln().is_finite()
             {
                 exn::bail!(UnfoldError::invalid_input("invalid inverse carry"));
             }
@@ -974,8 +1002,11 @@ impl CarryInputs {
         let spot = spot.ok_or_else(|| UnfoldError::invalid_input("missing spot"))?;
         let (discounts, prepaid) = linear_columns(rows)?;
         let mut steps = Vec::with_capacity(rows.len());
-        for (row, a) in rows.iter().zip(&prepaid) {
-            positive("prepaid ratio", a / spot)?;
+        for ((row, a), d) in rows.iter().zip(&prepaid).zip(&discounts) {
+            // Smooth log forwards are affine between nodes. Discrete carry adds
+            // two more extrema candidates at the dividend jump below.
+            let log_forward = spot.ln() + (a.ln() - spot.ln()) - d.ln();
+            positive("smooth forward", log_forward.exp())?;
             let Some(pv) = row.dividend_pv_step else {
                 exn::bail!(UnfoldError::invalid_input("missing dividend step"));
             };
@@ -987,14 +1018,19 @@ impl CarryInputs {
             let right = prepaid[j];
             let ratio = CarryInterval::dividend_ratio(left, right, pv);
             positive("dividend midpoint ratio", ratio)?;
-            let smooth = 0.5 * ((left / spot).ln() + (right / spot).ln());
+            let smooth = 0.5 * ((left.ln() - spot.ln()) + (right.ln() - spot.ln()));
+            let start = j.checked_sub(1).map_or(0., |i| self.times[i]);
+            let midpoint = 0.5 * (start + self.times[j]);
             let d_left = j.checked_sub(1).map_or(1., |i| discounts[i]);
-            let d_mid = (0.5 * (d_left.ln() + discounts[j].ln())).exp();
+            let log_d = 0.5 * (d_left.ln() + discounts[j].ln());
             for sign in [-1., 1.] {
                 let log_a = smooth + sign * ratio.ln();
-                let a = spot * log_a.exp();
+                if !(-log_a / midpoint).is_finite() {
+                    exn::bail!(UnfoldError::invalid_input("non-finite dividend yield"));
+                }
+                let a = (spot.ln() + log_a).exp();
                 positive("dividend prepaid forward", a)?;
-                positive("dividend forward", a / d_mid)?;
+                positive("dividend forward", (spot.ln() + log_a - log_d).exp())?;
             }
         }
         let schedule = DividendSchedule::from_published(&self.times, &discounts, steps);
@@ -1014,13 +1050,27 @@ impl CarryInputs {
             exn::bail!(UnfoldError::invalid_input("unexpected spot or dividend"));
         }
         let (discounts, prepaid) = linear_columns(rows)?;
+        let fallback = |j: usize| self.sources[j] == CarrySource::SpotReference;
+        let mut references = (0..rows.len())
+            .filter(|&j| fallback(j))
+            .map(|j| self.forwards[j]);
+        if let Some(common) = references.next() {
+            if !references.all(|f| same_forward(f, common)) {
+                exn::bail!(UnfoldError::invalid_input(
+                    "inconsistent futures spot reference"
+                ));
+            }
+        }
         for group in self.calendar.groups() {
             let first = group.first_expiry();
             let last = *group.expiries().last().unwrap();
             let forward = self.forwards[first];
             let rest = group.tail_expiries();
-            if rest.iter().any(|&j| self.forwards[j] != forward) {
-                exn::bail!(UnfoldError::invalid_input("inconsistent delivery forwards"));
+            if rest
+                .iter()
+                .any(|&j| self.forwards[j] != forward || fallback(j) != fallback(first))
+            {
+                exn::bail!(UnfoldError::invalid_input("inconsistent delivery carry"));
             }
             for d in &discounts[first..=last] {
                 positive("delivery prepaid forward", d * forward)?;
@@ -1033,6 +1083,10 @@ impl CarryInputs {
         let deliveries = rows.iter().map(|e| e.delivery.clone()).collect();
         Ok(self.linear(deliveries, discounts, prepaid, rows[0].forward, None))
     }
+}
+
+fn same_forward(actual: f64, expected: f64) -> bool {
+    expected.is_finite() && (actual - expected).abs() <= 1e-9 * expected
 }
 
 fn linear_columns(rows: &[ExpirySnapshot]) -> Result<(Vec<f64>, Vec<f64>)> {
@@ -1192,7 +1246,7 @@ fn implied_yields(
     let mut continuous = Vec::with_capacity(times.len());
     for (j, &time) in times.iter().enumerate() {
         cumulative += steps[j];
-        let yield_rate = |a: f64| -(a / spot).max(1e-12).ln() / time;
+        let yield_rate = |a: f64| (spot.ln() - a.ln()) / time;
         total.push(yield_rate(prepaid[j]));
         continuous.push(yield_rate(prepaid[j] + cumulative));
     }

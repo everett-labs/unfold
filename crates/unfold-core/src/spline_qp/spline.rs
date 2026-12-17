@@ -386,7 +386,16 @@ impl Curve {
             return match k {
                 0 => 1. - x + self.put * (x / l).powf(p),
                 1 => -1. + self.put * p / l * (x / l).powf(p - 1.),
-                _ => self.put * p * (p - 1.) / (l * l) * (x / l).powf(p - 2.),
+                _ if self.put == 0. => 0.,
+                _ => {
+                    let scale = self.put.abs().ln() + p.ln() + (p - 1.).ln() - 2. * l.ln();
+                    let power = if p == 2. {
+                        0.
+                    } else {
+                        (p - 2.) * (x.ln() - l.ln())
+                    };
+                    (scale + power).exp().copysign(self.put)
+                }
             };
         }
         if x > r {
@@ -494,6 +503,16 @@ pub fn violations(early: &Curve, late: &Curve, tol: f64) -> Vec<(f64, f64)> {
         }
     }
     cuts
+}
+
+#[test]
+fn singular_left_power_scales_before_overflow() {
+    let curve = |put| Curve::from_pieces(vec![0.5, 1.5], vec![[0.; 4]], put, 0., 1.01, 4.);
+    let x = 5e-321;
+    assert_eq!(curve(0.).density(x), 0.);
+    // Split x^-0.99 into a bounded power and a ratio of similar small numbers.
+    let expected = 1.01 * 0.01 * (1e-320 / x) * (x / 0.5_f64).powf(0.01) / 0.5;
+    assert!((curve(1e-320).density(x) / expected - 1.).abs() < 1e-12);
 }
 
 #[test]

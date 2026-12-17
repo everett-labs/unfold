@@ -293,7 +293,7 @@ function parseInterpolation(maturity: number, options: InterpolationOptions = {}
     if (key === "delivery") delivery = options.delivery;
     else dividends = options.dividends;
   }
-  if (delivery != null && typeof delivery !== "string") invalid("delivery must be a string or null");
+  checkOptionalString(delivery, "delivery");
   if (dividends !== undefined && typeof dividends !== "string") invalid("dividends must be a string");
   return { maturity, delivery, dividends };
 }

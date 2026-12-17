@@ -443,6 +443,11 @@ class SnapshotTests(unittest.TestCase):
         self.assertEqual(caught.exception.kind, "InvalidInput")
         self.assertEqual(caught.exception.expiry_indices, indices)
 
+    def test_snapshot_requires_premium_style(self):
+        snapshot = unfold(read("syn_futures_style_margin.json")["input"]).surface.to_snapshot()
+        del snapshot["spec"]["premium_style"]
+        self.assert_invalid(snapshot)
+
     def test_snapshot_records_and_numbers(self):
         snapshot = unfold(quickstart).surface.to_snapshot()
         row = snapshot["expiries"][0]
