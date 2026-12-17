@@ -7,7 +7,7 @@ import sys
 from copy import deepcopy
 from dataclasses import asdict
 
-from unfold_py import UnfoldError, audit_surface, call, put, score_quotes, unfold
+from unfold_py import Surface, UnfoldError, audit_surface, call, put, score_quotes, unfold
 
 
 def target():
@@ -70,14 +70,28 @@ def queries(e, point):
 
 def fixture(data):
     fit = unfold(data["input"])
+    return {**summary(fit), **read_surface(fit.surface, data)}
+
+
+def restore(data):
+    surface = Surface.from_snapshot(data["snapshot"])
     return {
-        **summary(fit), "carry": asdict(fit.surface.carry),
+        **read_surface(surface, data),
+        "snapshot": surface.to_snapshot(),
+        "audit": asdict(audit_surface(surface, chain=data["input"])),
+        "score": asdict(score_quotes(surface, data["input"])),
+    }
+
+
+def read_surface(surface, data):
+    return {
+        "carry": asdict(surface.carry),
         "expiries": [
             {
                 "label": e.label, "maturity": e.maturity, "values": values(e, data["strikes"][i]),
                 "pricing": queries(e, data["points"][i]),
             }
-            for i, e in enumerate(fit.surface.expiries)
+            for i, e in enumerate(surface.expiries)
         ],
     }
 
@@ -143,6 +157,9 @@ def interpolation(inputs):
 
 
 def collect(data):
+    if "snapshots" in data:
+        return {"target": target(), "restored": [restore(item) for item in data["snapshots"]]}
+
     chain, k = data["input"], data["strike"]
     fit = unfold(chain)
     e = fit.surface.expiry(0)

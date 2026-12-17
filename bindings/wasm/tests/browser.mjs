@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { once } from "node:events";
 import { chromium } from "playwright-core";
 import { serve } from "../scripts/serve.mjs";
-import { collect, compare, nativeReference } from "./parity.mjs";
+import { collect, compare, compareSnapshots, nativeReference, snapshotInputs } from "./parity.mjs";
 import { checkWorker } from "./worker.mjs";
 
 const native = nativeReference();
@@ -30,6 +30,8 @@ try {
   assert.equal(await value("#verdict"), "12 / 12 match");
   assert.equal(await value("#audit"), "Audit passed");
   assert.equal(await value("#call"), native.values.call.toFixed(4));
+  const restored = await page.evaluate(collect, { snapshots: snapshotInputs(native) });
+  compareSnapshots(restored, native, "Rust → Chrome");
   const result = await page.evaluate(collect, native);
   compare(result, native);
   const node = await collect(native);
