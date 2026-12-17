@@ -24,7 +24,7 @@ keywords = ["finance", "options", "volatility", "density", "arbitrage-free"]
 license = "Apache-2.0"
 repository = "https://github.com/everett-labs/unfold"
 rust-version = "1.85.0"
-version = "0.2.1"
+version = "0.3.0"
 
 [workspace.dependencies]
 approx = { version = "0.7", default-features = false, features = [
