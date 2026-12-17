@@ -3319,7 +3319,7 @@ fn implied_dividends_are_events_within_maturity_windows() {
     assert!(event.present_value > 0.0);
     assert!(event.present_value < prepaid[0] - prepaid[1]);
     let d = carry.discount_factors().unwrap();
-    let midpoint_discount = 0.5 * (d[0] + d[1]);
+    let midpoint_discount = (d[0] * d[1]).sqrt();
     assert_abs_diff_eq!(
         event.estimated_cash * midpoint_discount,
         event.present_value,

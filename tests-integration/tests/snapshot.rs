@@ -815,6 +815,41 @@ fn discrete_midpoint_must_retain_a_positive_forward() {
 }
 
 #[test]
+fn dividend_validation_follows_the_representable_midpoint() {
+    let mut v = wire(fixture("ext_bimodal_event.json"));
+    v["spot"] = json!(100.);
+    let rows = v["expiries"].as_array_mut().unwrap();
+    rows.truncate(2);
+    // Here a single ulp exceeds the absolute maturity deduplication tolerance.
+    let start = 8192_f64;
+    let ulp = start * f64::EPSILON;
+    for (row, step) in rows.iter_mut().zip([0., 1.]) {
+        linear(row, 1e-180, 1.);
+        row["maturity"] = json!(start + step * ulp);
+        row["dividend_pv_step"] = json!(step);
+    }
+    let surface = restore(&v).unwrap();
+    let carry = surface.carry();
+    let time = carry.dividends().unwrap()[0].estimated_time;
+    assert_eq!(carry.interpolate(time).unwrap().forward, 1e-180);
+    // One more ulp makes the underflowing post-dividend query reachable.
+    v["expiries"][1]["maturity"] = json!(start + 2. * ulp);
+    reject(&v);
+    // Three ulps round the jump to two thirds, so the post-step forward fits.
+    v["expiries"][1]["maturity"] = json!(start + 3. * ulp);
+    let surface = restore(&v).unwrap();
+    let query = CarryQuery {
+        delivery: None,
+        dividends: DividendPolicy::DiscreteAtEstimatedTime,
+    };
+    let point = surface
+        .carry()
+        .interpolate_with(start + 2. * ulp, query)
+        .unwrap();
+    assert!((point.forward / 1e-300 - 1.).abs() < 1e-12);
+}
+
+#[test]
 fn finite_variances_can_still_overflow_cubic_slopes() {
     let mut value = wire(fixture("syn_crypto_inverse_pure.json"));
     for (i, t) in [1., 2., 1e100].into_iter().enumerate() {
@@ -902,6 +937,58 @@ fn subnormal_discount_preserves_log_forward_and_listed_rates() {
         assert!((point.zero_rate.unwrap() + discount.ln()).abs() < 1e-12);
         assert!((point.implied_yield.unwrap() + (forward * discount).ln()).abs() < 1e-12);
     }
+}
+
+#[test]
+fn dividend_cash_discounts_back_to_the_published_step() {
+    let mut v = triangle();
+    v["spot"] = json!(100.);
+    let row = &mut v["expiries"][0];
+    row["maturity"] = json!(1.);
+    linear(row, 180., 0.5);
+    row["dividend_pv_step"] = json!(10.);
+    let surface = restore(&v).unwrap();
+    let carry = surface.carry();
+    let [event] = carry.dividends().unwrap() else {
+        panic!("expected one dividend");
+    };
+    assert_eq!(event.estimated_time, 0.5);
+    let discount = carry.interpolate(0.5).unwrap().discount_factor.unwrap();
+    assert!((event.estimated_cash - 10. / 0.5_f64.sqrt()).abs() < 1e-12);
+    assert!((event.estimated_cash * discount - 10.).abs() < 1e-12);
+}
+
+#[test]
+fn published_dividend_cash_must_be_representable() {
+    let mut v = triangle();
+    v["spot"] = json!(1.);
+    let row = &mut v["expiries"][0];
+    row["maturity"] = json!(1.);
+    row["dividend_pv_step"] = json!(f64::from_bits(1));
+    linear(row, 1., 1.);
+    restore(&v).unwrap();
+    // A positive step must not round to zero cash.
+    linear(&mut v["expiries"][0], 1., 9.);
+    reject(&v);
+}
+
+#[test]
+fn dividend_cash_overflow_rejects_an_otherwise_finite_snapshot() {
+    let mut v = wire(fixture("ext_bimodal_event.json"));
+    v["spot"] = json!(1.);
+    let unit = f64::from_bits(1);
+    let rows = v["expiries"].as_array_mut().unwrap();
+    rows.truncate(2);
+    linear(&mut rows[0], 1e306, unit);
+    rows[0]["dividend_pv_step"] = json!(0.);
+    rows[1]["dividend_pv_step"] = json!(1e-15);
+    // The midpoint rounds to two units, so the cash fits.
+    linear(&mut rows[1], 1e306, 3. * unit);
+    restore(&v).unwrap();
+    // Now it rounds to one unit. The log-space forward still fits,
+    // but the cash needed to recover the step at that discount does not.
+    linear(&mut v["expiries"][1], 1e306, 2. * unit);
+    reject(&v);
 }
 
 #[test]
