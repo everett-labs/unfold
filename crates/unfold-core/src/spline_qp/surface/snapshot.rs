@@ -44,6 +44,28 @@ use crate::expiry::resolve_density;
 use crate::spline_qp::quotes::valid_width;
 use crate::validation::positive;
 
+// ContractSpec already serializes all four fields. Only chain inputs may omit a style.
+fn deserialize_spec<'de, D: serde::Deserializer<'de>>(
+    d: D,
+) -> std::result::Result<ContractSpec, D::Error> {
+    #[derive(Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct SnapshotContractSpec {
+        exercise: crate::ExerciseStyle,
+        underlying: crate::UnderlyingKind,
+        settlement: crate::SettlementKind,
+        premium_style: crate::PremiumStyle,
+    }
+    let spec = SnapshotContractSpec::deserialize(d)?;
+    ContractSpec::try_new(
+        spec.exercise,
+        spec.underlying,
+        spec.settlement,
+        spec.premium_style,
+    )
+    .map_err(|err| serde::de::Error::custom(err.message()))
+}
+
 /// Versioned fitted surface without derived values or query caches.
 /// Deserialization checks syntax and domain types such as [`ContractSpec`],
 /// without reconstructing or validating a [`Surface`].
@@ -66,10 +88,12 @@ use crate::validation::positive;
 /// Enable `serde_json`'s `float_roundtrip` feature for exact decimal round trips.
 /// Rust and Python support full `u64` counts. For JavaScript JSON numbers keep
 /// `default_min_tree_steps` and `parity_pairs` in `0..=2^53 - 1`.
+/// On 32-bit Wasm both counts must also fit in `u32::MAX`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct SurfaceSnapshot {
     version: u32,
+    #[serde(deserialize_with = "deserialize_spec")]
     spec: ContractSpec,
     #[serde(serialize_with = "serialize_finite")]
     spot: Option<f64>,
@@ -290,6 +314,16 @@ impl SurfaceSnapshot {
         if !(1..=MAX_EXPIRIES).contains(&self.expiries.len()) {
             bail!(UnfoldError::invalid_input("invalid snapshot expiry count"));
         }
+        if !crate::engine::allows_delivery_fallback(self.spec)
+            && self
+                .expiries
+                .iter()
+                .any(|e| e.quote_selection != self.expiries[0].quote_selection)
+        {
+            bail!(UnfoldError::invalid_input(
+                "inconsistent contract quote selection"
+            ));
+        }
         let steps = usize::try_from(self.default_min_tree_steps).map_err(|_| {
             UnfoldError::invalid_input("default_min_tree_steps exceeds platform size")
         })?;
@@ -348,6 +382,8 @@ impl Surface {
     }
 
     /// Restore a supported, consistent snapshot without refitting.
+    /// Restoration enforces a minimum curve safety standard. Surfaces that fail
+    /// shape audits may not be restorable.
     /// Returns [`InvalidInput`](crate::ErrorKind::InvalidInput) for unsupported
     /// versions or inconsistent data. This does not run a calendar or American audit.
     pub fn from_snapshot(snapshot: SurfaceSnapshot) -> Result<Self> {
@@ -363,7 +399,14 @@ impl Surface {
         const DENSITY_JOIN: f64 = 1e-4;
         const SLOPE_SLACK: f64 = 1e-2;
         for (j, expiry) in self.expiries().enumerate() {
-            let m = measure_curve(self.curve(j));
+            let curve = self.curve(j);
+            let m = measure_curve(curve);
+            let forward = expiry.forward();
+            let distribution = expiry.distribution();
+            let representable = |u: f64| {
+                let strike = u * forward;
+                strike > 0. && strike.is_finite() && (curve.density(u) / forward).is_finite()
+            };
             if !m.all_finite
                 || m.unbounded_negative_left_tail
                 || self.resolve_zero(m.min_premium) < 0.
@@ -375,9 +418,15 @@ impl Surface {
                 || m.max_slope > SLOPE_SLACK
                 || !(0.9..=1.1).contains(&m.mass)
                 || !(0.5..=1.5).contains(&m.mean)
+                || !forward.recip().is_finite()
+                || !representable(1.)
+                || !curve.breaks().iter().copied().all(representable)
                 || !expiry
                     .checked_total_mass()
                     .is_ok_and(|v| v.is_finite() && v > 0.)
+                || ![f64::from_bits(1), 1. - f64::EPSILON / 2.]
+                    .into_iter()
+                    .all(|p| distribution.quantile(p).is_some_and(f64::is_finite))
             {
                 bail!(UnfoldError::invalid_input("unsafe curve").with_expiry_indices(vec![j]));
             }

@@ -218,11 +218,17 @@ class _ExpirySnapshot(TypedDict):
     controls: list[float]
 
 
+class SnapshotContractSpec(_Spec):
+    """A snapshot records the premium convention explicitly."""
+
+    premium_style: Literal["upfront", "futures_style"]
+
+
 class SurfaceSnapshot(TypedDict):
     """Schema v1 fitted surface data, independent of the fit reports and query caches."""
 
     version: Literal[1]
-    spec: ContractSpec
+    spec: SnapshotContractSpec
     spot: Optional[float]
     default_min_tree_steps: int
     solver_tol: float

@@ -98,9 +98,7 @@ impl<'a> Calibration<'a> {
         // Freeze the default at each delivery's initial forward. Another
         // delivery's OTM quotes cannot supply this one's smile.
         if self.config.quote_selection == super::QuoteSelection::ContractDefault
-            && self.chain.spec.is_american()
-            && self.chain.spec.is_futures()
-            && !self.chain.spec.is_futures_style_margin()
+            && super::allows_delivery_fallback(self.chain.spec)
         {
             for group in self.chain.calendar.groups() {
                 let has_otm = group.expiries().iter().any(|&j| {

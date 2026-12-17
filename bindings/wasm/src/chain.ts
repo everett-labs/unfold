@@ -95,7 +95,10 @@ export function put(strike: number, bid: number | null = null, ask: number | nul
 
 /** @internal */
 export function checkOptionalString(value: unknown, path: string) {
-  if (value != null && typeof value !== "string") invalid(`${path} must be a string`);
+  if (value == null) return;
+  if (typeof value !== "string") invalid(`${path} must be a string`);
+  // Unicode mode consumes a valid pair as one code point outside this range.
+  if (/[\uD800-\uDFFF]/u.test(value)) invalid(`${path} contains an unpaired surrogate`);
 }
 
 /** @internal */

@@ -69,6 +69,10 @@ pub enum QuoteSelection {
     OtmOnly,
 }
 
+pub(crate) fn allows_delivery_fallback(spec: ContractSpec) -> bool {
+    spec.is_american() && spec.is_futures() && !spec.is_futures_style_margin()
+}
+
 impl QuoteSelection {
     fn resolve(self, spec: ContractSpec) -> Result<ResolvedQuoteSelection> {
         Ok(match self {
