@@ -150,12 +150,15 @@ fn only_five_or_more_outer_calls_with_falling_prices_relax_the_tail() -> Result<
     // Hold the ATM width and last strike fixed while changing only the wing.
     let tick = 0.01;
     let ratio = |outer: &[Quote]| -> Result<f64> {
-        let mut quotes = (85..=99)
+        // Body calls must neither count toward five nor invalidate the outer sample.
+        let mut quotes = (85..=105)
             .step_by(2)
             .map(|i| {
                 let k = f64::from(i);
-                let put = 100.0 * reference_call(k / 100.0, 0.3 * 0.3) + k - 100.0;
-                Quote::put(k, put - tick, put + tick)
+                let call = 100.0 * reference_call(k / 100.0, 0.3 * 0.3);
+                let mid = call - (100.0 - k).max(0.0);
+                let quote = if k < 100.0 { Quote::put } else { Quote::call };
+                quote(k, mid - tick, mid + tick)
             })
             .collect::<Vec<_>>();
         quotes.extend_from_slice(outer);

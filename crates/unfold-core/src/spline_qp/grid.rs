@@ -173,8 +173,8 @@ fn put_power(quotes: &[Observation]) -> Option<f64> {
 }
 
 fn call_elasticity(quotes: &[Observation], width: f64) -> Option<f64> {
-    // Rows are in ascending strike order. Require the entire outer sample
-    // to lie beyond the body so that ATM curvature cannot set the tail.
+    // Scan inward for up to OUTER_STRIKES distinct calls strictly beyond
+    // one width. median_log_slope requires at least five distinct strikes.
     let calls = quotes
         .iter()
         .rev()
@@ -183,7 +183,7 @@ fn call_elasticity(quotes: &[Observation], width: f64) -> Option<f64> {
     let mut prices = Vec::with_capacity(OUTER_STRIKES);
     for (x, y) in calls {
         if x <= width {
-            return None;
+            break;
         }
         if prices.last().is_none_or(|&(prev, _)| prev != x) {
             prices.push((x, y));
