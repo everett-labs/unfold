@@ -346,6 +346,150 @@ fn a_stale_quote_inside_the_convex_bounds_does_not_create_an_event() -> Result<(
 }
 
 #[test]
+fn standalone_curvature_needs_three_nearby_reliable_strikes() -> Result<()> {
+    let tick = 0.001;
+    let tight = |k, mid| Quote::call(k, mid - tick, mid + tick);
+    let left = Quote::put(98.0, 2.96 - tick, 2.96 + tick);
+    let atm = tight(100.0, 3.94);
+    let standalone = |quotes: Vec<Quote>| -> Result<Surface> {
+        let count = quotes.len();
+        let result = unfold(&book(quotes, tick))?;
+        assert!(result.audit.unwrap().passed);
+        assert_eq!(result.diagnostics.quote_fit.n_evaluated_quotes, count);
+        Ok(result.surface)
+    };
+    // The ATM premium implies a width near 10%. The gap to 123 exceeds two widths.
+    for quotes in [
+        vec![atm.clone()],
+        vec![left.clone(), atm.clone()],
+        vec![left.clone(), atm.clone(), tight(123.0, 0.078)],
+    ] {
+        let surface = standalone(quotes)?;
+        assert_eq!(modes(surface.expiry(0).unwrap()), 1);
+    }
+
+    // With a tight third quote the butterfly costs 0.24, against about 0.16
+    // for a lognormal with the same ATM premium. Preserve most of the excess.
+    let close = vec![left.clone(), atm.clone(), tight(102.0, 3.16)];
+    let surface = standalone(close)?;
+    let expiry = surface.expiry(0).unwrap();
+    let call = |k| expiry.european_price(Call, k);
+    let butterfly = call(98.0)? - 2.0 * call(100.0)? + call(102.0)?;
+    assert!(butterfly > 0.20, "butterfly={butterfly}");
+
+    // With a wide third quote the bid starts at the half-spread. Tick and
+    // vega add less than one tick to the noise, so raising the bid crosses it.
+    let wide = |bid| {
+        let right = Quote::call(102.0, bid, 4.74);
+        standalone(vec![left.clone(), atm.clone(), right])
+    };
+    let before = wide(1.58)?;
+    let after = wide(1.58 + tick)?;
+    let a = before.expiry(0).unwrap();
+    let b = after.expiry(0).unwrap();
+    assert_eq!(modes(a), 1);
+    assert_eq!(modes(b), 1);
+    for k in 76..=124 {
+        let shift = a.european_price(Call, k.into())? - b.european_price(Call, k.into())?;
+        assert!(shift.abs() <= tick, "K={k}, shift={shift}");
+    }
+    Ok(())
+}
+
+fn sparse_calendar() -> OptionChain {
+    let tick = 0.001;
+    let slice = |time: f64, strikes: &[f64], bump: f64| {
+        let quotes = strikes
+            .iter()
+            .enumerate()
+            .map(|(i, &k)| {
+                let call = 100.0 * reference_call(k / 100.0, 0.20 * 0.20 * time);
+                let noise = if i % 2 == 0 { bump } else { -bump };
+                let mid = call - (100.0 - k).max(0.0) + noise;
+                let quote = if k < 100.0 { Quote::put } else { Quote::call };
+                quote(k, mid - tick, mid + tick)
+            })
+            .collect();
+        let mut expiry = ExpiryQuotes::new(time, quotes);
+        expiry.delivery = Some("A".into());
+        expiry.public_forward = Some(100.0);
+        expiry
+    };
+    // Alternating marks on the middle expiry preserve convexity but imply very different
+    // prices for adjacent butterflies. Neither liquid neighbor has a second peak.
+    let dense = (80..=120).step_by(2).map(f64::from).collect::<Vec<_>>();
+    let expiries = vec![
+        slice(0.20, &dense, 0.0),
+        slice(0.25, &[97.0, 99.0, 101.0, 103.0], 0.008),
+        slice(0.30, &dense, 0.0),
+    ];
+    let spec = ContractSpec::linear_futures(European, FuturesStyle);
+    OptionChain::new(spec, tick, expiries)
+}
+
+#[test]
+fn sparse_quotes_between_liquid_expiries_do_not_split_the_density() -> Result<()> {
+    let surface = fit(&sparse_calendar())?;
+    for i in 0..3 {
+        assert_eq!(modes(surface.expiry(i).unwrap()), 1, "expiry={i}");
+    }
+    let expiry = surface.expiry(1).unwrap();
+    assert!((expiry.atm_iv().unwrap() - 0.20).abs() < 0.001);
+    Ok(())
+}
+
+#[test]
+fn wide_wing_quotes_do_not_split_a_sparse_density() -> Result<()> {
+    let mut chain = sparse_calendar();
+    // All seven wide spreads contain the reference price and add no detail near the forward.
+    let quotes = &mut chain.expiries[1].quotes;
+    for k in [72.0, 73.0, 74.0] {
+        quotes.push(Quote::put(k, chain.tick, 1.0));
+    }
+    for k in [134.0, 135.0, 136.0, 137.0] {
+        quotes.push(Quote::call(k, chain.tick, 1.0));
+    }
+    let surface = fit(&chain)?;
+    assert_eq!(modes(surface.expiry(1).unwrap()), 1);
+    Ok(())
+}
+
+#[test]
+fn disabling_density_smoothing_keeps_sparse_prices_within_one_tick() -> Result<()> {
+    let chain = sparse_calendar();
+    let smoothed = fit(&chain)?;
+    let mut cfg = FitConfig::default();
+    cfg.spline.density_smooth = 0.0;
+    let unsmoothed = unfold_with(&chain, &cfg)?;
+    assert!(unsmoothed.audit.unwrap().passed);
+
+    assert_eq!(modes(smoothed.expiry(1).unwrap()), 1);
+    let sparse = OptionChain::new(chain.spec, chain.tick, vec![chain.expiries[1].clone()]);
+    let off = score_quotes(&unsmoothed.surface, &sparse, 0.0)?;
+    assert_eq!(off.n_evaluated_quotes, 4);
+    assert!(off.max_outside_ticks <= 1.0, "{off:?}");
+    Ok(())
+}
+
+#[test]
+fn four_event_strikes_retain_the_dip_between_the_peaks() -> Result<()> {
+    let Fixture { mut input } =
+        serde_json::from_str(include_str!("../../fixtures/ext_bimodal_event.json")).unwrap();
+    let strikes = [87.0, 96.0, 105.0, 114.0];
+    let quotes = &mut input.expiries[0].quotes;
+    quotes.retain(|q| strikes.contains(&q.strike));
+    for k in strikes {
+        assert!(quotes.iter().any(|q| q.strike == k), "missing K={k}");
+    }
+    let surface = fit(&input)?;
+    let expiry = surface.expiry(0).unwrap();
+    let dist = expiry.distribution();
+    assert_eq!(modes(expiry), 2);
+    assert!(dist.density(86.0).min(dist.density(114.0)) > 1.2 * dist.density(100.0));
+    Ok(())
+}
+
+#[test]
 fn event_quotes_keep_both_peaks_even_on_a_sparse_grid() -> Result<()> {
     let Fixture { mut input } =
         serde_json::from_str(include_str!("../../fixtures/ext_bimodal_event.json")).unwrap();

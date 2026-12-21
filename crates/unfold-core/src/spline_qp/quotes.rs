@@ -30,6 +30,7 @@ use crate::chain::PreparedChain;
 use crate::engine::ResolvedQuoteSelection;
 use crate::error::Result;
 use crate::error::UnfoldError;
+use crate::interpolation::smoothstep;
 use crate::prices::ContinuationEvidence;
 use crate::prices::EuropeanCall;
 use crate::prices::EuropeanPrice;
@@ -435,12 +436,19 @@ pub(super) fn expand_outside(qp: &mut Qp, pending: &mut Vec<PendingLoss>, x: &[f
     before - pending.len()
 }
 
+pub(super) enum SparseSmoothing {
+    Off,
+    Standalone,
+    Coupled,
+}
+
 pub(super) fn weights(
     rows: &[Observation],
     probe: &Curve,
     price_scale: f64,
     w: f64,
     density_smooth: f64,
+    sparse: SparseSmoothing,
 ) -> (Vec<f64>, f64) {
     if rows.is_empty() {
         return (vec![], 0.0001 + density_smooth);
@@ -517,17 +525,41 @@ pub(super) fn weights(
     let mut support = 0.;
     let mut liquid = 0.;
     let mut central = 0.;
+    let mut anchors = 0.;
+    let mut left_weight = 0.;
+    let mut left_moment = 0.;
+    let mut gap_exposure = 0_f64;
     for (x, range, _) in &groups {
         let mut trust = 0_f64;
         let mut quality = 0_f64;
+        let mut weight = 0_f64;
         for i in range.clone() {
             let o = &rows[i];
             if o.has_spread() {
                 trust = trust.max(result[i]);
-                quality = quality.max(result[i] / (1. + (o.noise / signal).powi(2)));
+                let precision = result[i] / (1. + (o.noise / signal).powi(2));
+                quality = quality.max(precision);
+                if matches!(sparse, SparseSmoothing::Standalone) {
+                    // The quadratic loss already discounts probe misses.
+                    // Count a strike by the resulting price uncertainty.
+                    let effective_noise = o.noise / result[i].sqrt();
+                    weight = weight.max(1. - smoothstep(effective_noise / signal, 2.5, 3.));
+                }
             }
         }
         let z = x.ln() / w;
+        if weight > 0. {
+            anchors += weight;
+            // A weak strike only partially replaces the previous anchor.
+            // Weight the bounded gap penalty so a distant outlier cannot
+            // overwhelm the contribution of two reliable endpoints.
+            if left_weight > 0. {
+                let gap = z - left_moment / left_weight;
+                gap_exposure = gap_exposure.max(left_weight * weight * smoothstep(gap, 1., 2.));
+            }
+            left_moment = weight * z + (1. - weight) * left_moment;
+            left_weight = weight + (1. - weight) * left_weight;
+        }
         let body = (-0.5 * (z / 2.).powi(2)).exp();
         support += trust * body;
         liquid += quality * body;
@@ -538,12 +570,26 @@ pub(super) fn weights(
     // Density curvature is the fourth price derivative, so its squared
     // penalty scales with the eighth power of inverse spacing. Wide
     // spreads provide less reason to relax that penalty on sparse books.
+    let kernel_area = 2. * (2. * std::f64::consts::PI).sqrt();
     let resolution = if liquid > 0. {
-        let spacing = 2. * (2. * std::f64::consts::PI).sqrt() / support;
+        let spacing = kernel_area / support;
         1. / (1. + (2. * spacing).powi(8) * (liquid / support))
     } else {
         1.
     };
-    let roughness = 0.0001 + density_smooth * (1. + central / 3.) / (1. + evidence.powi(4));
-    (result, resolution * roughness)
+    let release = 1. + evidence.powi(4);
+    let roughness = 0.0001 + density_smooth * (1. + central / 3.) / release;
+    let baseline = resolution * roughness;
+    // Calendar constraints link prices even between listed strikes.
+    let exposure = match sparse {
+        SparseSmoothing::Off => return (result, baseline),
+        SparseSmoothing::Standalone => 1. - smoothstep(anchors, 2., 3.) * (1. - gap_exposure),
+        SparseSmoothing::Coupled => 1.,
+    };
+    // Measure coverage in reliable strikes within the same kernel as the spacing estimate.
+    // Distant or imprecise quotes contribute little even when the probe lies inside their spreads.
+    // The same evidence from both shoulders still releases curvature for a genuine event.
+    let shortfall = 1. - smoothstep(liquid, 0., 2. * kernel_area);
+    let restored = exposure * (1. - resolution) * shortfall * density_smooth / release;
+    (result, baseline + restored)
 }
