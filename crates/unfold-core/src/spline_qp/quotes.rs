@@ -525,31 +525,40 @@ pub(super) fn weights(
     let mut support = 0.;
     let mut liquid = 0.;
     let mut central = 0.;
-    let mut anchors = 0;
-    let mut previous_z = None;
-    let mut widest_gap = 0_f64;
+    let mut anchors = 0.;
+    let mut left_weight = 0.;
+    let mut left_moment = 0.;
+    let mut gap_exposure = 0_f64;
     for (x, range, _) in &groups {
         let mut trust = 0_f64;
         let mut quality = 0_f64;
-        // A tight spread can locate a wing even with little time value. A wider spread can
-        // still anchor the body when its bid establishes time value above the quote noise.
-        let intrinsic = price_scale * OptionKind::Call.intrinsic(1., *x);
-        let mut anchored = false;
+        let mut weight = 0_f64;
         for i in range.clone() {
             let o = &rows[i];
             if o.has_spread() {
-                anchored |=
-                    o.noise <= signal || o.bid.is_some_and(|bid| bid.value() - intrinsic > o.noise);
                 trust = trust.max(result[i]);
-                quality = quality.max(result[i] / (1. + (o.noise / signal).powi(2)));
+                let precision = result[i] / (1. + (o.noise / signal).powi(2));
+                quality = quality.max(precision);
+                if matches!(sparse, SparseSmoothing::Standalone) {
+                    // The quadratic loss already discounts probe misses.
+                    // Count a strike by the resulting price uncertainty.
+                    let effective_noise = o.noise / result[i].sqrt();
+                    weight = weight.max(1. - smoothstep(effective_noise / signal, 2.5, 3.));
+                }
             }
         }
         let z = x.ln() / w;
-        if anchored {
-            anchors += 1;
-            if let Some(last) = previous_z.replace(z) {
-                widest_gap = widest_gap.max(z - last);
+        if weight > 0. {
+            anchors += weight;
+            // A weak strike only partially replaces the previous anchor.
+            // Weight the bounded gap penalty so a distant outlier cannot
+            // overwhelm the contribution of two reliable endpoints.
+            if left_weight > 0. {
+                let gap = z - left_moment / left_weight;
+                gap_exposure = gap_exposure.max(left_weight * weight * smoothstep(gap, 1., 2.));
             }
+            left_moment = weight * z + (1. - weight) * left_moment;
+            left_weight = weight + (1. - weight) * left_weight;
         }
         let body = (-0.5 * (z / 2.).powi(2)).exp();
         support += trust * body;
@@ -571,12 +580,11 @@ pub(super) fn weights(
     let release = 1. + evidence.powi(4);
     let roughness = 0.0001 + density_smooth * (1. + central / 3.) / release;
     let baseline = resolution * roughness;
-    // Calendar constraints link prices even between listed strikes. A standalone smile can resolve
-    // local curvature from three strikes, unless a gap leaves its midpoint a full ATM width away.
+    // Calendar constraints link prices even between listed strikes.
     let exposure = match sparse {
         SparseSmoothing::Off => return (result, baseline),
-        SparseSmoothing::Standalone if anchors >= 3 => smoothstep(widest_gap, 1., 2.),
-        SparseSmoothing::Standalone | SparseSmoothing::Coupled => 1.,
+        SparseSmoothing::Standalone => 1. - smoothstep(anchors, 2., 3.) * (1. - gap_exposure),
+        SparseSmoothing::Coupled => 1.,
     };
     // Measure coverage in reliable strikes within the same kernel as the spacing estimate.
     // Distant or imprecise quotes contribute little even when the probe lies inside their spreads.
