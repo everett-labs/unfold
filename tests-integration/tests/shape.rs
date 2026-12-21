@@ -26,6 +26,7 @@ use unfold_core::OptionKind::Call;
 use unfold_core::OptionKind::Put;
 use unfold_core::PremiumStyle::FuturesStyle;
 use unfold_core::Quote;
+use unfold_core::QuoteSelection;
 use unfold_core::Result;
 use unfold_core::Surface;
 use unfold_core::score_quotes;
@@ -162,7 +163,14 @@ fn only_five_or_more_outer_calls_with_falling_prices_relax_the_tail() -> Result<
             })
             .collect::<Vec<_>>();
         quotes.extend_from_slice(outer);
-        tail_price_ratio(&fit(&book(quotes, tick))?)
+        // Admit ITM puts so the parity control reaches the tail estimator.
+        let cfg = FitConfig {
+            quote_selection: QuoteSelection::All,
+            ..FitConfig::default()
+        };
+        let fit = unfold_with(&book(quotes, tick), &cfg)?;
+        assert!(fit.audit.unwrap().passed);
+        tail_price_ratio(&fit.surface)
     };
     let strikes = [160.0, 170.0, 180.0, 190.0, 200.0];
     let falling = strikes.map(|k: f64| {
@@ -173,13 +181,57 @@ fn only_five_or_more_outer_calls_with_falling_prices_relax_the_tail() -> Result<
     let relaxed = ratio(&falling)?;
     assert!(reference < 0.3 && relaxed > 0.4, "{reference} -> {relaxed}");
 
-    // The spreads still admit the falling prices, but their midpoints
-    // are flat or increasing. Neither supports a slower decay rate.
-    for rise in [0.0, 1.0] {
-        let wing = strikes.map(|k| Quote::call(k, 1.0, 4.0 + rise * (k - 160.0) / 40.0));
-        let actual = ratio(&wing)?;
-        assert!((actual - reference).abs() < 1e-6, "rise={rise}: {actual}");
+    let unchanged = |wing: &[Quote]| -> Result<()> {
+        let actual = ratio(wing)?;
+        assert!((actual - reference).abs() < 1e-6, "{wing:?}: {actual}");
+        Ok(())
+    };
+    // Straddle the inverse-strike boundary without relying on exact log rounding.
+    // Even when most spreads overlap, a sufficiently steep decline still counts.
+    let wide_wing = |elasticity: f64| {
+        strikes.map(|k| {
+            let call = 2.0 * (160.0 / k).powf(elasticity);
+            Quote::call(k, 0.85 * call, 1.15 * call)
+        })
+    };
+    unchanged(&wide_wing(0.99))?;
+    let slow = ratio(&wide_wing(1.01))?;
+    let faster = ratio(&wide_wing(1.8))?;
+    assert!(
+        slow > faster && faster > relaxed,
+        "{slow} > {faster} > {relaxed}"
+    );
+
+    // Neither a one-sided quote nor a parity-equivalent put supplies a fifth call.
+    let first = &falling[0];
+    let bid = first.bid.unwrap();
+    let ask = first.ask.unwrap();
+    for fifth in [
+        Quote::ask_only(Call, 160.0, ask),
+        Quote::bid_only(Call, 160.0, bid),
+        Quote::put(160.0, bid + 60.0, ask + 60.0),
+    ] {
+        let mut wing = falling.clone();
+        wing[0] = fifth;
+        unchanged(&wing)?;
     }
+
+    // Faster decay is evidence against relaxing the reference.
+    unchanged(&strikes.map(|k| {
+        let call = (160.0 / k).powi(12);
+        Quote::call(k, call - tick, call + tick)
+    }))?;
+
+    // A single flat price fits every spread. Raising the second ask by
+    // one tick makes six of ten midpoint slopes negative without changing that.
+    for raised in 0..=2 {
+        let mut wing = strikes.map(|k| Quote::call(k, 1.0, 4.0));
+        for q in &mut wing[..raised] {
+            q.ask = Some(4.0 + tick);
+        }
+        unchanged(&wing)?;
+    }
+    unchanged(&strikes.map(|k| Quote::call(k, 1.0, 4.0 + (k - 160.0) / 40.0)))?;
     Ok(())
 }
 

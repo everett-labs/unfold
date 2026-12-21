@@ -39,6 +39,7 @@ use crate::QuoteSelection;
 use crate::Surface;
 use crate::american::TerminalPrices;
 use crate::audit_surface;
+use crate::prices::ExercisePremium;
 use crate::score_quotes;
 use crate::unfold;
 use crate::unfold_with;
@@ -639,6 +640,54 @@ fn exercise_covered_bid_cannot_hide_a_conflicting_ask() -> crate::Result<()> {
     for (a, b) in left.into_iter().zip(right) {
         assert_abs_diff_eq!(a, b, epsilon = tick);
     }
+    Ok(())
+}
+
+#[test]
+fn a_bid_consumed_by_early_exercise_cannot_supply_the_fifth_call() -> crate::Result<()> {
+    let tick = 0.01;
+    let mut quotes = Vec::new();
+    for i in 97..=104 {
+        let k = f64::from(i);
+        let price = |kind| crate::black::black_price(kind, 100., k, 1., 0.3, 0.96);
+        quotes.push(Quote::call(k, price(Call) - tick, price(Call) + tick));
+        quotes.push(Quote::put(k, price(Put) - tick, price(Put) + tick));
+    }
+    for k in [160., 170., 180., 190.] {
+        let call = 10. * (100_f64 / k).powi(3);
+        quotes.push(Quote::call(k, call - tick, call + tick));
+    }
+    quotes.push(Quote::call(200., tick, 2.50));
+    let mut expiry = ExpiryQuotes::new(1., quotes);
+    expiry.public_forward = Some(100.);
+    let spec = ContractSpec::linear_futures(American, crate::PremiumStyle::Upfront);
+    let input = OptionChain::new(spec, tick, vec![expiry]);
+    let chain = input.prepare()?;
+    let cfg = FitConfig::default();
+    let carry = crate::carry::estimate_carry(&chain, None, &cfg.carry)?;
+
+    // Pin the strip at the bid boundary independently of tree discretization.
+    // The last midpoint stays positive on both sides of the boundary.
+    let last = chain.rows.iter().position(|q| q.strike == 200.).unwrap();
+    let ratio = |premium| -> crate::Result<f64> {
+        let mut premiums = vec![ExercisePremium::ZERO; chain.rows.len()];
+        premiums[last] = ExercisePremium::new(premium);
+        let probe = super::Probe::fit(
+            &chain,
+            &carry,
+            super::ExercisePremiums::Adjusted {
+                premiums: &premiums,
+                carry: &carry,
+            },
+            &cfg.spline,
+            &[super::ResolvedQuoteSelection::All],
+        )?;
+        let curve = &probe.curves[0];
+        Ok(curve.call(3.) / curve.call(2.5))
+    };
+    let covered = ratio(tick)?;
+    let positive = ratio(tick / 2.)?;
+    assert!(covered < 0.3 && positive > 0.4, "{covered} -> {positive}");
     Ok(())
 }
 

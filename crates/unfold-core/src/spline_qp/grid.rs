@@ -85,9 +85,8 @@ impl DeliveryGrid {
             let join = right.exp();
             let reference = ((tail_elasticity(right, w) - 1.) / join).clamp(2., 35.);
             // The exponential call tail has log-strike elasticity lambda * join.
-            // Relax the reference only for a slower observed wing, retaining
-            // at least one e-fold of decay per join-sized strike increment.
-            call_elasticity(&last.rows, w).map_or(reference, |e| reference.min(e.max(1.) / join))
+            // Match a slower observed wing without steepening the reference.
+            call_elasticity(&last.rows, w).map_or(reference, |e| reference.min(e / join))
         });
         if !power.is_finite() || !rate.is_finite() {
             bail!(
@@ -192,10 +191,11 @@ fn call_elasticity(quotes: &[Observation], width: f64) -> Option<f64> {
             break;
         }
     }
-    // Flat or rising calls give no evidence of decay. Reject them before
-    // the elasticity floor can turn them into the slowest allowed tail.
+    // Under put-call symmetry a put power of two corresponds to a call
+    // elasticity of one. Require a faster fall so K^(-e) is integrable
+    // over strike, and discard flatter signals instead of flooring them.
     median_log_slope(&prices)
-        .filter(|&slope| slope < 0.)
+        .filter(|&slope| slope < -1.)
         .map(|slope| -slope)
 }
 
