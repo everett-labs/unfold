@@ -30,6 +30,7 @@ use crate::chain::PreparedChain;
 use crate::engine::ResolvedQuoteSelection;
 use crate::error::Result;
 use crate::error::UnfoldError;
+use crate::interpolation::smoothstep;
 use crate::prices::ContinuationEvidence;
 use crate::prices::EuropeanCall;
 use crate::prices::EuropeanPrice;
@@ -435,12 +436,19 @@ pub(super) fn expand_outside(qp: &mut Qp, pending: &mut Vec<PendingLoss>, x: &[f
     before - pending.len()
 }
 
+pub(super) enum SparseSmoothing {
+    Off,
+    Standalone,
+    Coupled,
+}
+
 pub(super) fn weights(
     rows: &[Observation],
     probe: &Curve,
     price_scale: f64,
     w: f64,
     density_smooth: f64,
+    sparse: SparseSmoothing,
 ) -> (Vec<f64>, f64) {
     if rows.is_empty() {
         return (vec![], 0.0001 + density_smooth);
@@ -517,17 +525,32 @@ pub(super) fn weights(
     let mut support = 0.;
     let mut liquid = 0.;
     let mut central = 0.;
+    let mut anchors = 0;
+    let mut previous_z = None;
+    let mut widest_gap = 0_f64;
     for (x, range, _) in &groups {
         let mut trust = 0_f64;
         let mut quality = 0_f64;
+        // A tight spread can locate a wing even with little time value. A wider spread can
+        // still anchor the body when its bid establishes time value above the quote noise.
+        let intrinsic = price_scale * OptionKind::Call.intrinsic(1., *x);
+        let mut anchored = false;
         for i in range.clone() {
             let o = &rows[i];
             if o.has_spread() {
+                anchored |=
+                    o.noise <= signal || o.bid.is_some_and(|bid| bid.value() - intrinsic > o.noise);
                 trust = trust.max(result[i]);
                 quality = quality.max(result[i] / (1. + (o.noise / signal).powi(2)));
             }
         }
         let z = x.ln() / w;
+        if anchored {
+            anchors += 1;
+            if let Some(last) = previous_z.replace(z) {
+                widest_gap = widest_gap.max(z - last);
+            }
+        }
         let body = (-0.5 * (z / 2.).powi(2)).exp();
         support += trust * body;
         liquid += quality * body;
@@ -538,12 +561,27 @@ pub(super) fn weights(
     // Density curvature is the fourth price derivative, so its squared
     // penalty scales with the eighth power of inverse spacing. Wide
     // spreads provide less reason to relax that penalty on sparse books.
+    let kernel_area = 2. * (2. * std::f64::consts::PI).sqrt();
     let resolution = if liquid > 0. {
-        let spacing = 2. * (2. * std::f64::consts::PI).sqrt() / support;
+        let spacing = kernel_area / support;
         1. / (1. + (2. * spacing).powi(8) * (liquid / support))
     } else {
         1.
     };
-    let roughness = 0.0001 + density_smooth * (1. + central / 3.) / (1. + evidence.powi(4));
-    (result, resolution * roughness)
+    let release = 1. + evidence.powi(4);
+    let roughness = 0.0001 + density_smooth * (1. + central / 3.) / release;
+    let baseline = resolution * roughness;
+    // Calendar constraints link prices even between listed strikes. A standalone smile can resolve
+    // local curvature from three strikes, unless a gap leaves its midpoint a full ATM width away.
+    let exposure = match sparse {
+        SparseSmoothing::Off => return (result, baseline),
+        SparseSmoothing::Standalone if anchors >= 3 => smoothstep(widest_gap, 1., 2.),
+        SparseSmoothing::Standalone | SparseSmoothing::Coupled => 1.,
+    };
+    // Measure coverage in reliable strikes within the same kernel as the spacing estimate.
+    // Distant or imprecise quotes contribute little even when the probe lies inside their spreads.
+    // The same evidence from both shoulders still releases curvature for a genuine event.
+    let shortfall = 1. - smoothstep(liquid, 0., 2. * kernel_area);
+    let restored = exposure * (1. - resolution) * shortfall * density_smooth / release;
+    (result, baseline + restored)
 }

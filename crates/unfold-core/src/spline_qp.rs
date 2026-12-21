@@ -28,6 +28,7 @@ use grid::DeliveryGrid;
 use qp::Qp;
 use qp::Row;
 use quotes::ExpiryObservations;
+use quotes::SparseSmoothing;
 use quotes::expand_outside;
 use quotes::weights;
 use spline::Basis;
@@ -305,12 +306,20 @@ impl<'a> Probe<'a> {
                 };
                 let start = qp.num_vars();
                 let basis = Basis::around(&mut qp, pilot, tick, margin);
+                let sparse = if self.chain.spec.is_american() || cfg.density_smooth == 0. {
+                    SparseSmoothing::Off
+                } else if carry.calendar.group_of(j).expiries().len() > 1 {
+                    SparseSmoothing::Coupled
+                } else {
+                    SparseSmoothing::Standalone
+                };
                 let (weights, roughness) = weights(
                     &obs[j].rows,
                     &probe[j],
                     carry.premium_scale(j),
                     obs[j].width,
                     cfg.density_smooth,
+                    sparse,
                 );
                 basis.regularize(&mut qp, obs[j].width, roughness, LOGNORMAL);
                 basis.density_smooth(&mut qp, obs[j].width, roughness, quoted[j]);
