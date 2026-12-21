@@ -40,6 +40,7 @@ pub(super) struct Observation {
     pub x: f64,
     pub tick: f64,
     pub otm_put: Option<EuropeanPrice>,
+    pub otm_call: Option<EuropeanPrice>,
     raw_bid: bool,
     pub bid: Option<EuropeanCall>,
     pub ask: Option<EuropeanCall>,
@@ -124,6 +125,11 @@ pub(super) fn observations(
                             // normalized call can erase its entire premium.
                             otm_put: mid
                                 .filter(|_| row.kind == OptionKind::Put && x < 1. && bid.is_some())
+                                .map(|m| m.strip_exercise(premium)),
+                            // A parity-converted ITM put is not a quoted right-wing call.
+                            otm_call: mid
+                                .filter(|_| row.kind == OptionKind::Call && x > 1.)
+                                .filter(|_| bid.is_some_and(|b| b.value() > 0.))
                                 .map(|m| m.strip_exercise(premium)),
                             raw_bid: evidence.raw_bid,
                             bid,

@@ -81,9 +81,13 @@ impl DeliveryGrid {
                 .unwrap_or_else(|| tail_elasticity(-left, w))
                 .clamp(2., 35.)
         });
-        let rate = cfg
-            .right_tail_lambda
-            .unwrap_or_else(|| ((tail_elasticity(right, w) - 1.) / right.exp()).clamp(2., 35.));
+        let rate = cfg.right_tail_lambda.unwrap_or_else(|| {
+            let join = right.exp();
+            let reference = ((tail_elasticity(right, w) - 1.) / join).clamp(2., 35.);
+            // The exponential call tail has log-strike elasticity lambda * join.
+            // Match a slower observed wing without steepening the reference.
+            call_elasticity(&last.rows, w).map_or(reference, |e| reference.min(e / join))
+        });
         if !power.is_finite() || !rate.is_finite() {
             bail!(
                 UnfoldError::invalid_input("unresolved tail slopes")
@@ -153,9 +157,8 @@ impl DeliveryGrid {
     }
 }
 
-// Theil-Sen slope from at most eight outer two-sided puts. At least
-// five distinct strikes keep a single corrupt price below half the
-// pairwise slopes. Restrict to OTM puts to avoid exercise value.
+const OUTER_STRIKES: usize = 8;
+
 fn put_power(quotes: &[Observation]) -> Option<f64> {
     let mut prices = quotes
         .iter()
@@ -164,7 +167,41 @@ fn put_power(quotes: &[Observation]) -> Option<f64> {
         .collect::<Vec<_>>();
     prices.sort_unstable_by(|a, b| a.0.total_cmp(&b.0).then(a.1.total_cmp(&b.1)));
     prices.dedup_by(|a, b| a.0 == b.0);
-    prices.truncate(8);
+    prices.truncate(OUTER_STRIKES);
+    median_log_slope(&prices)
+}
+
+fn call_elasticity(quotes: &[Observation], width: f64) -> Option<f64> {
+    // Scan inward for up to OUTER_STRIKES distinct calls strictly beyond
+    // one width. median_log_slope requires at least five distinct strikes.
+    let calls = quotes
+        .iter()
+        .rev()
+        .filter_map(|q| Some((q.x.ln(), q.otm_call?.value().ln())))
+        .filter(|(_, y)| y.is_finite());
+    let mut prices = Vec::with_capacity(OUTER_STRIKES);
+    for (x, y) in calls {
+        if x <= width {
+            break;
+        }
+        if prices.last().is_none_or(|&(prev, _)| prev != x) {
+            prices.push((x, y));
+        }
+        if prices.len() == OUTER_STRIKES {
+            break;
+        }
+    }
+    // Under put-call symmetry a put power of two corresponds to a call
+    // elasticity of one. Require a faster fall so K^(-e) is integrable
+    // over strike, and discard flatter signals instead of flooring them.
+    median_log_slope(&prices)
+        .filter(|&slope| slope < -1.)
+        .map(|slope| -slope)
+}
+
+// With five or more distinct strikes, a single bad price affects
+// fewer than half the pairwise slopes in the Theil-Sen estimate.
+fn median_log_slope(prices: &[(f64, f64)]) -> Option<f64> {
     if prices.len() < 5 {
         return None;
     }
