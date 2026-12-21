@@ -20,6 +20,7 @@ use unfold_core::ContractSpec;
 use unfold_core::ExerciseStyle::European;
 use unfold_core::Expiry;
 use unfold_core::ExpiryQuotes;
+use unfold_core::FitConfig;
 use unfold_core::OptionChain;
 use unfold_core::OptionKind::Call;
 use unfold_core::OptionKind::Put;
@@ -29,6 +30,7 @@ use unfold_core::Result;
 use unfold_core::Surface;
 use unfold_core::score_quotes;
 use unfold_core::unfold;
+use unfold_core::unfold_with;
 
 #[derive(Deserialize)]
 struct Fixture {
@@ -84,6 +86,123 @@ fn put_wing_alone_leaves_room_for_the_peak_below_the_forward() -> Result<()> {
     assert!(dist.density(dist.mode()?.unwrap()) >= dist.density(mode));
     assert!(dist.density(mode) > dist.density(75.0));
     assert!(dist.density(mode) > dist.density(100.0));
+    Ok(())
+}
+
+// The put and call wings meet at 5 with the same call slope (-0.15)
+// after parity. The call at twice the forward still costs 0.625.
+fn heavy_right_wing() -> OptionChain {
+    let tick = 0.005;
+    let quotes = (75..=200)
+        .step_by(5)
+        .map(|i| {
+            let k = f64::from(i);
+            let x = k / 100.0;
+            if k < 100.0 {
+                let put = 5.0 * x.powi(17);
+                Quote::put(k, put - tick, put + tick)
+            } else {
+                let call = 5.0 * x.powi(-3);
+                Quote::call(k, call - tick, call + tick)
+            }
+        })
+        .collect();
+    book(quotes, tick)
+}
+
+#[test]
+fn a_heavy_call_wing_keeps_outer_bids_without_a_density_rebound() -> Result<()> {
+    let chain = heavy_right_wing();
+    let surface = fit(&chain)?;
+    let expiry = surface.expiry(0).unwrap();
+    for q in chain.expiries[0].quotes.iter().rev().take(8) {
+        let k = q.strike;
+        let price = expiry.european_price(Call, k)?;
+        let bid = q.bid.unwrap();
+        assert!(price + chain.tick >= bid, "K={k}: {price} vs {bid}");
+    }
+
+    // Follow the density from the quoted wing through the unquoted
+    // interval and into the analytic tail. A local trough can hide a
+    // second peak even when the two endpoints look well ordered.
+    // Allow at most a 1% rise from any earlier low.
+    let dist = expiry.distribution();
+    let mut low = dist.density(180.0);
+    for i in 361..=500 {
+        let k = f64::from(i) / 2.0;
+        let density = dist.density(k);
+        assert!(density > 0.0, "K={k}: {density}");
+        assert!(density <= 1.01 * low, "K={k}: {low} -> {density}");
+        low = low.min(density);
+    }
+    Ok(())
+}
+
+// Both strikes are beyond the quoted wing. Taking the ratio removes
+// the fitted level at the join and isolates the decay over half a forward.
+fn tail_price_ratio(surface: &Surface) -> Result<f64> {
+    let expiry = surface.expiry(0).unwrap();
+    Ok(expiry.european_price(Call, 300.0)? / expiry.european_price(Call, 250.0)?)
+}
+
+#[test]
+fn only_five_or_more_outer_calls_with_falling_prices_relax_the_tail() -> Result<()> {
+    // Hold the ATM width and last strike fixed while changing only the wing.
+    let tick = 0.01;
+    let ratio = |outer: &[Quote]| -> Result<f64> {
+        let mut quotes = (85..=99)
+            .step_by(2)
+            .map(|i| {
+                let k = f64::from(i);
+                let put = 100.0 * reference_call(k / 100.0, 0.3 * 0.3) + k - 100.0;
+                Quote::put(k, put - tick, put + tick)
+            })
+            .collect::<Vec<_>>();
+        quotes.extend_from_slice(outer);
+        tail_price_ratio(&fit(&book(quotes, tick))?)
+    };
+    let strikes = [160.0, 170.0, 180.0, 190.0, 200.0];
+    let falling = strikes.map(|k: f64| {
+        let call = 10.0 * (100.0 / k).powi(3);
+        Quote::call(k, call - tick, call + tick)
+    });
+    let reference = ratio(&falling[1..])?;
+    let relaxed = ratio(&falling)?;
+    assert!(reference < 0.3 && relaxed > 0.4, "{reference} -> {relaxed}");
+
+    // The spreads still admit the falling prices, but their midpoints
+    // are flat or increasing. Neither supports a slower decay rate.
+    for rise in [0.0, 1.0] {
+        let wing = strikes.map(|k| Quote::call(k, 1.0, 4.0 + rise * (k - 160.0) / 40.0));
+        let actual = ratio(&wing)?;
+        assert!((actual - reference).abs() < 1e-6, "rise={rise}: {actual}");
+    }
+    Ok(())
+}
+
+#[test]
+fn an_explicit_decay_rate_overrides_a_slower_quoted_wing() -> Result<()> {
+    let chain = heavy_right_wing();
+    let mut cfg = FitConfig::default();
+    let rate = 2.5;
+    cfg.spline.right_tail_lambda = Some(rate);
+    let fit = unfold_with(&chain, &cfg)?;
+    assert!(fit.audit.unwrap().passed);
+    let ratio = tail_price_ratio(&fit.surface)?;
+    assert!((ratio - (-0.5 * rate).exp()).abs() < 1e-9, "{ratio}");
+    Ok(())
+}
+
+#[test]
+fn one_stale_outer_ask_cannot_flatten_the_call_tail() -> Result<()> {
+    let mut chain = heavy_right_wing();
+    let clean = tail_price_ratio(&fit(&chain)?)?;
+    // Keep the clean price inside the spread but lift the midpoint
+    // above every other outer call, reversing the endpoint slope.
+    chain.expiries[0].quotes.last_mut().unwrap().ask = Some(5.0);
+    let stressed = tail_price_ratio(&fit(&chain)?)?;
+    assert!((0.4..0.65).contains(&clean), "{clean}");
+    assert!((stressed - clean).abs() < 0.01, "{clean} -> {stressed}");
     Ok(())
 }
 
