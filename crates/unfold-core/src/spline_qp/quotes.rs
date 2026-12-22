@@ -56,6 +56,7 @@ struct Sample {
     strike: f64,
     quote: Observation,
     time_value: Option<f64>,
+    wing_price: Option<f64>,
 }
 
 struct ExpirySamples {
@@ -66,7 +67,72 @@ struct ExpirySamples {
 pub(super) struct ExpiryObservations {
     pub quoted_strike_range: Option<(f64, f64)>,
     pub width: f64,
+    pub local: LocalWidth,
     pub rows: Vec<Observation>,
+}
+
+pub(super) struct LocalWidth {
+    pub atm: f64,
+    bounds: Vec<(f64, f64)>,
+}
+
+impl LocalWidth {
+    #[cfg(test)]
+    pub(super) fn flat(atm: f64) -> Self {
+        Self {
+            atm,
+            bounds: Vec::new(),
+        }
+    }
+
+    fn from_samples(atm: f64, rows: &[Sample]) -> Self {
+        // Rows are sorted by strike. Count even duplicate quotes only once.
+        let bounds = rows
+            .chunk_by(|a, b| a.quote.x == b.quote.x)
+            .filter_map(|group| {
+                let x = group[0].quote.x;
+                let w = group
+                    .iter()
+                    .filter_map(|s| {
+                        let w = implied_s_from_time_value(x, s.wing_price?);
+                        (w.is_finite() && w < atm).then_some(w)
+                    })
+                    .reduce(f64::max)?;
+                // A quote crossing the forward must cease influencing
+                // the whole wing before it leaves the OTM sample.
+                let k = x.ln();
+                Some((k, w.max(atm - k.abs())))
+            })
+            .collect();
+        Self { atm, bounds }
+    }
+
+    // For a secant s(k) through (0, atm) and (k, s), the derivative
+    // of k/s(k) is atm/s². Its reciprocal measures local spacing in
+    // log-strike without taking noisy differences of neighboring widths.
+    pub fn length(&self, width: f64) -> f64 {
+        (width * (width / self.atm)).max(f64::EPSILON.sqrt() * self.atm)
+    }
+
+    pub fn at(&self, x: f64) -> f64 {
+        // Both distance and total width are in log-strike units. Require
+        // two independent bounds, each relaxing by one width per width
+        // of distance. Their second order statistic stays continuous even
+        // where the supporting pair changes. Pin the forward to ATM.
+        let k = x.ln();
+        if k >= 0. {
+            return self.atm;
+        }
+        let (mut first, mut second) = (self.atm, self.atm);
+        for &(strike, width) in &self.bounds {
+            let bound = width + (strike - k).abs();
+            second = second.min(first.max(bound));
+            first = first.min(bound);
+        }
+        second
+            .max(self.atm - k.abs())
+            .max(f64::EPSILON.sqrt() * self.atm)
+    }
 }
 
 pub(super) fn observations(
@@ -140,6 +206,23 @@ pub(super) fn observations(
                             conflict: 0.,
                         },
                         time_value,
+                        // A raw American ask bounds the European continuation
+                        // independently of the current exercise estimate.
+                        wing_price: row
+                            .ask
+                            .filter(|_| {
+                                cfg.density_smooth > 0. && row.kind == OptionKind::Put && x < 1.
+                            })
+                            .map(|ask| {
+                                let upper = ask.value();
+                                if chain.spec.is_american() {
+                                    return upper / scale;
+                                }
+                                // Fade the midpoint into the ask as the bid disappears.
+                                let bid = row.bid.map_or(0., RawPrice::value);
+                                let trust = bid / upper;
+                                (upper - 0.5 * trust * (upper - bid)) / scale
+                            }),
                     })
                 })
                 .collect::<Vec<_>>();
@@ -197,6 +280,7 @@ pub(super) fn observations(
                 .filter(|s| s.quote.has_spread())
                 .map(|s| (s.strike, s.strike))
                 .reduce(|(lo, hi), (a, b)| (lo.min(a), hi.max(b)));
+            let local = LocalWidth::from_samples(width, &samples.rows);
             let mut rows = samples
                 .rows
                 .into_iter()
@@ -228,6 +312,7 @@ pub(super) fn observations(
                 }
             }
             ExpiryObservations {
+                local,
                 width,
                 rows,
                 quoted_strike_range,

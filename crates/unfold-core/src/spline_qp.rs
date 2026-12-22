@@ -203,7 +203,7 @@ impl<'a> Probe<'a> {
             let (grid, tick) = grids[j].as_ref().expect("every expiry has a delivery");
             let mut qp = Qp::default();
             let basis = Basis::new(&mut qp, grid.knots.clone(), grid.power, grid.rate);
-            basis.regularize(&mut qp, obs[j].width, 1., LOGNORMAL);
+            basis.regularize(&mut qp, &obs[j].local, 1., LOGNORMAL);
             let mut loss = vec![];
             for o in &obs[j].rows {
                 let noise = o.probe_noise();
@@ -321,8 +321,8 @@ impl<'a> Probe<'a> {
                     cfg.density_smooth,
                     sparse,
                 );
-                basis.regularize(&mut qp, obs[j].width, roughness, LOGNORMAL);
-                basis.density_smooth(&mut qp, obs[j].width, roughness, quoted[j]);
+                basis.regularize(&mut qp, &obs[j].local, roughness, LOGNORMAL);
+                basis.density_smooth(&mut qp, &obs[j].local, roughness, quoted[j]);
                 qp.tag_vars(start, self.input_index(j));
                 if let Some(target) = targets[j] {
                     let weight = cfg.anchor_weight / pilot.breaks().len() as f64;
