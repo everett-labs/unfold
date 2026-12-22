@@ -184,7 +184,7 @@ impl Variables {
             let dd = if chain.pairs[j].is_empty() && chain.expiries[j].public_forward.is_some() {
                 Row::default()
             } else if lo == hi {
-                c(lo - at.d[j])
+                Row::fixed_step(lo - at.d[j])
             } else {
                 qp.var() * (unit / scale)
             };
@@ -272,7 +272,7 @@ impl Variables {
                                 && cash_evidence(chain, base, j))
                 {
                     dh = if polish && prior == 0. {
-                        c(-pv)
+                        Row::fixed_step(-pv)
                     } else {
                         qp.var() * unit
                     };
@@ -376,5 +376,103 @@ impl Variables {
             vars.discount.push(dd);
         }
         vars
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::ContractSpec;
+    use crate::ExerciseStyle;
+    use crate::ExpiryQuotes;
+    use crate::OptionChain;
+    use crate::Quote;
+
+    #[test]
+    fn polish_prices_forced_dividend_removal_from_the_accepted_curve() -> crate::Result<()> {
+        let tick = 0.01;
+        let dt = 0.25;
+        let expiries = (1..=4)
+            .map(|i| {
+                let t = f64::from(i) * dt;
+                let mut quotes = vec![];
+                for k in [92., 94., 96., 98., 102., 104., 106., 108.] {
+                    let call =
+                        crate::black::black_price(crate::OptionKind::Call, 100., k, t, 0.3, 1.);
+                    let put = call + k - 100.;
+                    quotes.push(Quote::call(k, call - tick, call + tick));
+                    quotes.push(Quote::put(k, put - tick, put + tick));
+                }
+                ExpiryQuotes::new(t, quotes)
+            })
+            .collect();
+        let mut input = OptionChain::new(
+            ContractSpec::linear_spot(ExerciseStyle::American),
+            tick,
+            expiries,
+        );
+        input.spot_ref = Some(100.);
+        let chain = input.prepare()?;
+        let cfg = FitConfig::default();
+        let seed = crate::carry::estimate_carry(&chain, None, &cfg.carry)?;
+        let base = seed.trial(
+            &chain,
+            100.,
+            vec![100.1; 4],
+            vec![0.99, 0.98, 0.97, 0.96],
+            vec![0.4, 0., 0., 0.],
+        )?;
+        assert!(supported_term(&chain, &base));
+        assert!(CarryCurve::plateaus(&chain, &cfg.carry)?.is_empty());
+        // Flat forwards imply zero jump at the third expiry. Polish removes
+        // that payment and leaves the first expiry outside its jump screen.
+        let at = base.trial(
+            &chain,
+            100.02,
+            vec![100.; 4],
+            base.d.clone(),
+            vec![0.4, 0., 0.75, 0.],
+        )?;
+        let mut qp = Qp::default();
+        let vars = Variables::new(true, false, &chain, &cfg, &base, &at, &mut qp);
+        let change = qp.regularizer();
+
+        // Evaluate the full frozen objective in physical units. Each
+        // adjacent discount difference borders a payment in the accepted curve.
+        let objective = |spot: f64, df: [f64; 4], dd: [f64; 4], cash: [f64; 4]| {
+            let mut loss = 0.1 * ((spot - base.s0) / tick).powi(2);
+            let mut smooth = vec![spot];
+            let mut discounts = vec![1.];
+            for j in 0..4 {
+                let discount = at.d[j] + dd[j];
+                let prepaid = at.a[j] + at.d[j] * df[j] + at.f[j] * dd[j];
+                let level = prepaid + cash[..=j].iter().sum::<f64>();
+                loss += 1e-6 * ((at.f[j] + df[j] - base.f[j]) / tick).powi(2);
+                loss += (discount - 1.).powi(2) / at.times[j];
+                loss += 5e-6 * ((cash[j] - base.dividend_pv_steps().unwrap()[j]) / tick).powi(2);
+                loss += ((level - spot) / base.s0).powi(2) / at.times[j];
+                smooth.push(level);
+                discounts.push(discount);
+            }
+            let bending = |v: &[f64]| {
+                v.windows(3)
+                    .map(|w| (w[2] - 2. * w[1] + w[0]).powi(2))
+                    .sum::<f64>()
+            };
+            loss + (2000. * bending(&discounts) + 100. * bending(&smooth) / base.s0.powi(2)) / dt
+        };
+        let before = objective(at.s0, [0.; 4], [0.; 4], [0.4, 0., 0.75, 0.]);
+        for step in [0., 0.7] {
+            let x = vec![step; qp.num_vars()];
+            let after = objective(
+                at.s0 + step * tick,
+                [step * tick; 4],
+                std::array::from_fn(|j| step * tick / at.f[j]),
+                [0.4 + step * tick, 0., 0., 0.],
+            );
+            assert_eq!(vars.payment[2].eval(&x), -0.75);
+            assert!((change(&x) - (after - before)).abs() < 1e-10);
+        }
+        Ok(())
     }
 }

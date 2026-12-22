@@ -347,7 +347,11 @@ fn attempt(
                     pilot = make(probe.solution(), base.clone());
                     continue;
                 }
-                Err(_) if pass < limit && damping < 1. => {
+                Err(err)
+                    if err.kind() == crate::ErrorKind::SolverFailure
+                        && pass < limit
+                        && damping < 1. =>
+                {
                     predict = false;
                     refresh_calendar |= step.exhausted;
                     damping = (damping * 30.).max(0.001);

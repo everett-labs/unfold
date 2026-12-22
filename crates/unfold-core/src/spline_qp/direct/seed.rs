@@ -67,7 +67,7 @@ fn crossing_rate(chain: &PreparedChain<'_>, base: &CarryCurve, cfg: &FitConfig, 
             if implied > rate && implied < cfg.carry.max_rate {
                 let high = growth[growth.len() - 2];
                 rate = if high > implied && high < 1.5 * implied {
-                    high
+                    high.min(cfg.carry.max_rate)
                 } else {
                     implied
                 };
@@ -455,4 +455,50 @@ pub(super) fn seed(
         }
     }
     base.trial(chain, spot, f, d, h)
+}
+
+#[test]
+fn corroborated_growth_respects_the_configured_rate_limit() -> crate::Result<()> {
+    use crate::ContractSpec;
+    use crate::ExerciseStyle::American;
+    use crate::ExpiryQuotes;
+    use crate::OptionChain;
+    use crate::Quote;
+
+    let mut cfg = FitConfig::default();
+    cfg.american.solver = crate::AmericanSolver::Direct;
+    cfg.carry.max_rate = 0.15;
+    // The long-end slope implies 12%, above the median growth of 4%.
+    // The second-highest growth can lift the seed only up to the rate limit.
+    for (high, expected) in [(0.14, 0.14), (0.16, 0.15)] {
+        let mut forward = 100.;
+        let expiries = [0., 0.02, 0.03, 0.04, high, 0.18]
+            .into_iter()
+            .enumerate()
+            .map(|(i, growth)| {
+                let t = (i + 1) as f64 / 10.;
+                forward *= f64::exp(growth / 10.);
+                let discount = (-0.12 * t).exp();
+                let quotes = (-3..=3)
+                    .flat_map(|offset| {
+                        let k = forward + f64::from(offset);
+                        let gap = 0.5 * discount * f64::from(offset);
+                        [
+                            Quote::call(k, 4.99 - gap, 5.01 - gap),
+                            Quote::put(k, 4.99 + gap, 5.01 + gap),
+                        ]
+                    })
+                    .collect();
+                ExpiryQuotes::new(t, quotes)
+            })
+            .collect();
+        let input = OptionChain::new(ContractSpec::linear_spot(American), 0.01, expiries);
+        let chain = input.prepare()?;
+        let base = crate::carry::estimate_carry(&chain, None, &cfg.carry)?;
+        let carry = seed(&chain, &base, &cfg)?;
+        for &rate in carry.zero_rates().unwrap() {
+            approx::assert_abs_diff_eq!(rate, expected, epsilon = 1e-10);
+        }
+    }
+    Ok(())
 }

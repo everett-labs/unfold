@@ -93,7 +93,7 @@ fn book(
     dividend: f64,
     spread: f64,
 ) -> ExpiryQuotes {
-    book_at_rate(steps, delivery, level, dividend, spread, 0.03)
+    book_at_rate(steps, delivery, level, dividend, spread, 0.03, 2.)
 }
 
 fn book_at_rate(
@@ -103,6 +103,7 @@ fn book_at_rate(
     dividend: f64,
     spread: f64,
     rate: f64,
+    spacing: f64,
 ) -> ExpiryQuotes {
     const DT: f64 = 1. / 800.;
     const EX: usize = 300;
@@ -138,8 +139,9 @@ fn book_at_rate(
         values[0]
     };
     let mut quotes = Vec::new();
-    for offset in (-16..=16).step_by(2) {
-        let k = level + f64::from(offset);
+    let wing = (16. / spacing) as i32;
+    for offset in -wing..=wing {
+        let k = level + spacing * f64::from(offset);
         for (kind, sign) in [(Call, 1.), (Put, -1.)] {
             let mid = price(k, sign);
             let quote = match kind {
@@ -242,6 +244,38 @@ fn spot_recovers_cash_and_orders_both_rights_across_exercise_dates() -> Result<(
             assert_abs_diff_eq!(event.estimated_cash, cash, epsilon = 5. * chain.tick);
         }
     }
+    Ok(())
+}
+
+#[test]
+fn dense_spot_book_keeps_the_payment_and_scores_the_accepted_surface() -> Result<()> {
+    // 1,290 distinct quotes across linked expiries exercise the warm probes.
+    let expiries =
+        [100, 200, 400, 500, 600].map(|n| book_at_rate(n, None, 100., 1.5, 0.1, 0.03, 0.25));
+    let mut chain = OptionChain::new(ContractSpec::linear_spot(American), 0.01, expiries.into());
+    chain.spot_ref = Some(100.);
+    let mut cfg = direct();
+    cfg.american.min_tree_steps = 20;
+    let fit = unfold_with(&chain, &cfg)?;
+    check_prices(&chain, &fit)?;
+    let fixed = fit
+        .audit
+        .as_ref()
+        .unwrap()
+        .american_calendar
+        .as_ref()
+        .unwrap();
+    assert_eq!((fixed.checked_pairs, fixed.passed), (4, Some(true)));
+    assert_eq!(
+        fit.diagnostics.quote_fit,
+        score_quotes(&fit.surface, &chain, 1e-4)?
+    );
+    let events = fit.surface.carry().dividends().unwrap();
+    let [event] = events else {
+        panic!("expected one cash dividend, got {events:?}")
+    };
+    assert_eq!((event.earliest, event.latest), (0.25, 0.5));
+    assert_abs_diff_eq!(event.estimated_cash, 1.5, epsilon = 0.1);
     Ok(())
 }
 
@@ -404,6 +438,32 @@ fn nonpositive_crossings_cannot_poison_the_spot_seed() {
     }
 }
 
+#[test]
+fn clean_expiries_recover_from_negative_front_crossings() -> Result<()> {
+    let mut chain = spot(0., 0.01);
+    // Inflated put asks make every paired midpoint imply a negative
+    // crossing, but leave the true prices inside the quoted spreads.
+    for q in &mut chain.expiries[0].quotes {
+        if q.kind == Put {
+            q.ask = Some(250.);
+        }
+    }
+    let mut cfg = direct();
+    cfg.american.min_tree_steps = 20;
+    let fit = unfold_with(&chain, &cfg)?;
+    check_prices(&chain, &fit)?;
+    let carry = fit.surface.carry();
+    assert!(carry.spot().is_some_and(|s| s.is_finite() && s > 0.));
+    for &value in carry
+        .forwards()
+        .iter()
+        .chain(carry.discount_factors().unwrap())
+    {
+        assert!(value.is_finite() && value > 0.);
+    }
+    Ok(())
+}
+
 // Two lower-strike asks cap the call at 3. The rejection allowance is
 // four ticks plus the two-tick spread, so the boundary is 3.06.
 fn vertical(t: f64, bid: f64, ordinary: bool) -> ExpiryQuotes {
@@ -479,7 +539,7 @@ fn vertical_screen_removes_only_bids_beyond_the_allowance() -> Result<()> {
 
 #[test]
 fn negative_rates_require_opt_in() -> Result<()> {
-    let expiries = [200, 400, 600].map(|n| book_at_rate(n, None, 100., 0., 0.01, -0.03));
+    let expiries = [200, 400, 600].map(|n| book_at_rate(n, None, 100., 0., 0.01, -0.03, 2.));
     let mut chain = OptionChain::new(ContractSpec::linear_spot(American), 0.01, expiries.into());
     chain.spot_ref = Some(100.);
     for allowed in [false, true] {

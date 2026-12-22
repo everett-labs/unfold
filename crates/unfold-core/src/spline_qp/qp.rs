@@ -33,6 +33,9 @@ use crate::error::UnfoldError;
 #[derive(Clone, Debug, Default)]
 pub struct Row {
     const_term: f64,
+    // Value at the accepted iterate minus the value at zero solver step.
+    // A mandatory move changes the latter even without a free variable.
+    reference_delta: f64,
     terms: Vec<(usize, f64)>,
 }
 impl Row {
@@ -42,13 +45,20 @@ impl Row {
     pub fn constant(value: f64) -> Self {
         Self {
             const_term: value,
+            ..Self::default()
+        }
+    }
+    pub fn fixed_step(value: f64) -> Self {
+        Self {
+            const_term: value,
+            reference_delta: -value,
             terms: vec![],
         }
     }
     pub fn var(index: usize) -> Self {
         Self {
-            const_term: 0.,
             terms: vec![(index, 1.)],
+            ..Self::default()
         }
     }
     // Derivatives and put parity reuse variables. Combine like terms
@@ -76,6 +86,7 @@ impl Add for Row {
     type Output = Self;
     fn add(mut self, other: Self) -> Self {
         self.const_term += other.const_term;
+        self.reference_delta += other.reference_delta;
         self.terms.extend(other.terms);
         self
     }
@@ -90,6 +101,7 @@ impl Mul<f64> for Row {
     type Output = Self;
     fn mul(mut self, x: f64) -> Self {
         self.const_term *= x;
+        self.reference_delta *= x;
         for (_, v) in &mut self.terms {
             *v *= x;
         }
@@ -163,8 +175,8 @@ pub struct Qp {
 }
 
 impl Qp {
-    // Copy the regularizer before introducing quote slacks. Basis and carry
-    // increments are centred at zero, so constants cancel from merit changes.
+    // Freeze R(x) - R(accepted) before introducing quote slacks. The
+    // solver omits R(0), so reference_cost tracks R(accepted) - R(0).
     pub fn regularizer(&self) -> impl Fn(&[f64]) -> f64 + use<> {
         let q = self.linear.clone();
         let reference = self.reference_cost;
@@ -235,13 +247,19 @@ impl Qp {
         self.inequalities.push(row * -scale);
     }
     pub fn cost(&mut self, row: &Row, w: f64) {
+        self.reference_cost += w * row.reference_delta;
+        self.add_linear_terms(row, w);
+    }
+    fn add_linear_terms(&mut self, row: &Row, w: f64) {
         for &(j, v) in &row.terms {
             self.linear[j] += v * w;
         }
     }
     pub fn penalty(&mut self, row: Row, w: f64) {
         let row = row.canonical();
-        self.cost(&row, 2. * w * row.const_term);
+        let delta = row.reference_delta;
+        self.reference_cost += w * delta * (2. * row.const_term + delta);
+        self.add_linear_terms(&row, 2. * w * row.const_term);
         for (start, &(i, a)) in row.terms.iter().enumerate() {
             for &(j, b) in &row.terms[start..] {
                 self.hessian.push(i, j, 2. * w * a * b);
@@ -634,13 +652,22 @@ mod tests {
         };
         let mut shuffled = [
             (3, 2, 4.),
+            (2, 2, 1e16),
+            (0, 0, 0.1),
             (1, 0, 2.),
             (0, 2, 5.),
+            (2, 2, 1. / 3.),
+            (0, 0, 0.2),
             (3, 2, -4.),
             (3, 0, 1.),
             (1, 0, 3.),
             (1, 2, -2.),
+            (2, 2, -1e16),
+            (0, 0, -0.3),
         ];
+        compare(4, 5, &shuffled);
+        // Cancel the large terms before adding the fraction.
+        shuffled.swap(5, 11);
         compare(4, 5, &shuffled);
         shuffled.reverse();
         compare(4, 5, &shuffled);

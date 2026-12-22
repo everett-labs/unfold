@@ -64,6 +64,90 @@ fn discount_probe(
     perturb(d[j], h, lo, hi, |_| true)
 }
 
+struct DecodedCarry {
+    spot: f64,
+    forward: Vec<f64>,
+    discount: Vec<f64>,
+    payment: Vec<f64>,
+}
+
+impl DecodedCarry {
+    // Permit a basis point of discount or prepaid (relative to spot).
+    // Dividend steps are solved in tick units, with a spot-relative floor.
+    fn bounded(
+        mut self,
+        times: &[f64],
+        monotone: bool,
+        terms: impl Fn(usize) -> ((f64, f64), f64),
+    ) -> Result<Self> {
+        const TOL: f64 = 1e-4;
+        let spot = self.spot;
+        if !spot.is_finite() || spot <= 0. {
+            bail!(UnfoldError::solver_failure("invalid decoded spot"));
+        }
+        let mut previous = 1.;
+        let mut raw_previous = 1.;
+        let mut total = 0.;
+        let mut raw_total = 0.;
+        for (j, &t) in times.iter().enumerate() {
+            let f = self.forward[j];
+            let d = self.discount[j];
+            if !f.is_finite() || f <= 0. || !d.is_finite() || d <= 0. {
+                bail!(UnfoldError::solver_failure(
+                    "invalid decoded forward or discount"
+                ));
+            }
+            let ((lo, hi), unit) = terms(j);
+            let upper = if monotone { hi.min(previous) } else { hi };
+            if lo > upper || d < lo - TOL || d > upper + TOL || monotone && d > raw_previous + TOL {
+                bail!(UnfoldError::solver_failure(
+                    "decoded discount violated bounds"
+                ));
+            }
+            raw_previous = d;
+            previous = d.clamp(lo, upper);
+            self.discount[j] = previous;
+            let prepaid = f * d;
+            let adjusted = f * previous;
+            if !prepaid.is_finite() || prepaid <= 0. || !adjusted.is_finite() || adjusted <= 0. {
+                bail!(UnfoldError::solver_failure("invalid decoded prepaid"));
+            }
+
+            let Some(payment) = self.payment.get_mut(j) else {
+                continue;
+            };
+            let (ac, hc) = CarryCurve::caps(t);
+            let pv_tol = TOL * unit.max(1e-6 * spot);
+            raw_total += *payment;
+            let remaining = hc * spot - total;
+            if !payment.is_finite()
+                || *payment < -pv_tol
+                || raw_total > hc * spot + pv_tol
+                || *payment > remaining + pv_tol
+            {
+                bail!(UnfoldError::solver_failure(
+                    "decoded dividend violated bounds"
+                ));
+            }
+            *payment = payment.clamp(0., remaining.max(0.));
+            total += *payment;
+
+            // The QP constrains a linearization. Check the actual product
+            // both before and after snapping the discount to its bounds.
+            if monotone {
+                let cap = ac * spot;
+                if prepaid.max(adjusted) > cap + TOL * spot {
+                    bail!(UnfoldError::solver_failure(
+                        "decoded carry violated nonlinear prepaid bound"
+                    ));
+                }
+                self.forward[j] = f.min(cap / previous);
+            }
+        }
+        Ok(self)
+    }
+}
+
 impl Step<'_> {
     fn discount_bounds(&self, at: &CarryCurve, j: usize) -> (f64, f64) {
         self.cfg.carry.discount_bounds(
@@ -459,25 +543,22 @@ impl Step<'_> {
                 .map(|(v, r)| v + r.eval(x))
                 .collect::<Vec<_>>()
         };
-        let mut f = apply(&at.f, &self.vars.forward);
-        let mut d = apply(&at.d, &self.vars.discount);
-        let mut h = apply(at.dividend_pv_steps().unwrap_or(&[]), &self.vars.payment);
-        let spot = at.s0 + self.vars.spot.eval(x);
-        for j in 0..f.len() {
-            let (lo, hi) = self.discount_bounds(at, j);
-            d[j] = d[j].clamp(lo, hi);
-            if j > 0 && !self.cfg.carry.allow_negative_rates {
-                d[j] = d[j].min(d[j - 1]);
-            }
-            if !h.is_empty() {
-                let (ac, hc) = CarryCurve::caps(at.times[j]);
-                h[j] = h[j].clamp(0., (hc * spot - h[..j].iter().sum::<f64>()).max(0.));
-                if !self.cfg.carry.allow_negative_rates {
-                    f[j] = f[j].min(ac * spot / d[j]);
-                }
-            }
+        let carry = DecodedCarry {
+            spot: at.s0 + self.vars.spot.eval(x),
+            forward: apply(&at.f, &self.vars.forward),
+            discount: apply(&at.d, &self.vars.discount),
+            payment: apply(at.dividend_pv_steps().unwrap_or(&[]), &self.vars.payment),
         }
-        at.trial(self.chain, spot, f, d, h)
+        .bounded(&at.times, !self.cfg.carry.allow_negative_rates, |j| {
+            (self.discount_bounds(at, j), local_tick(self.chain, j))
+        })?;
+        at.trial(
+            self.chain,
+            carry.spot,
+            carry.forward,
+            carry.discount,
+            carry.payment,
+        )
     }
 
     pub(super) fn verify(
@@ -580,17 +661,120 @@ impl Step<'_> {
 mod tests {
     use super::*;
 
+    fn trial(discount: [f64; 2], payment: [f64; 2]) -> DecodedCarry {
+        DecodedCarry {
+            spot: 100.,
+            forward: vec![100., 99.],
+            discount: discount.into(),
+            payment: payment.into(),
+        }
+    }
+
+    fn check(carry: DecodedCarry) -> Result<DecodedCarry> {
+        carry.bounded(&[0.5, 1.], true, |_| ((0.9, 1.), 0.01))
+    }
+
+    fn rejected(result: Result<DecodedCarry>) {
+        assert!(result.is_err_and(|e| e.kind() == crate::ErrorKind::SolverFailure));
+    }
+
     #[test]
-    fn ordinary_calendar_columns_keep_the_requested_signed_scale() {
-        let h = 1e-5;
+    fn decoded_carry_requires_finite_positive_prices_and_finite_payments() {
+        let valid = || trial([0.99, 0.98], [1., 2.]);
+        for bad in [0., -1., f64::NAN, f64::INFINITY] {
+            rejected(check(DecodedCarry {
+                spot: bad,
+                ..valid()
+            }));
+            rejected(check(DecodedCarry {
+                forward: vec![100., bad],
+                ..valid()
+            }));
+            rejected(check(trial([0.99, bad], [1., 2.])));
+        }
+        rejected(check(trial([0.99, 0.98], [1., f64::NAN])));
+        let carry = check(valid()).unwrap();
+        assert_eq!(carry.forward, [100., 99.]);
+        assert_eq!(carry.discount, [0.99, 0.98]);
+        assert_eq!(carry.payment, [1., 2.]);
+    }
+
+    #[test]
+    fn discount_corrections_are_bounded_by_both_neighbors_and_rate_limits() {
+        let discounts = |d| check(trial(d, [0., 0.]));
+        assert_eq!(discounts([1.00005, 0.89995]).unwrap().discount, [1., 0.9]);
+        assert_eq!(discounts([0.97, 0.97005]).unwrap().discount, [0.97, 0.97]);
+        for d in [
+            [1.001, 0.99],
+            [0.99, 0.899],
+            [0.97, 0.971],
+            [0.89995, 0.90009],
+        ] {
+            rejected(discounts(d));
+        }
+        // A published future may have a tighter rate cap than its predecessor.
+        let spec = crate::ContractSpec::linear_futures(
+            crate::ExerciseStyle::American,
+            crate::PremiumStyle::Upfront,
+        );
+        let cfg = crate::carry::CarryConfig::default();
+        let times = [0.5, 1.];
+        let floor = cfg.discount_bounds(spec, 1., true).0;
+        let mixed = |first| {
+            DecodedCarry {
+                payment: vec![],
+                ..trial([first, floor], [0., 0.])
+            }
+            .bounded(&times, true, |j| {
+                (cfg.discount_bounds(spec, times[j], j == 1), 0.01)
+            })
+        };
+        rejected(mixed(floor - 0.00001));
+        assert_eq!(mixed(floor).unwrap().discount, [floor, floor]);
+    }
+
+    #[test]
+    fn dividend_corrections_respect_the_cumulative_budget() {
+        let payments = |p| check(trial([0.99, 0.98], p));
+        assert_eq!(payments([-5e-7, 2.]).unwrap().payment, [0., 2.]);
+        assert_eq!(payments([10., 15. + 5e-7]).unwrap().payment, [10., 15.]);
+        rejected(payments([-2e-6, 2.]));
+        rejected(payments([10., 15. + 2e-6]));
+        rejected(payments([-8e-7, 25. + 1.5e-6]));
+        rejected(payments([15. + 8e-7, 10. + 8e-7]));
+    }
+
+    #[test]
+    fn prepaid_cap_checks_the_product_before_and_after_discount_correction() {
+        let cap = 100. * 0.02_f64.exp();
+        let candidate = |d, f| DecodedCarry {
+            forward: vec![100., f],
+            ..trial([1., d], [0., 0.])
+        };
+        let near = check(candidate(1., cap + 0.005)).unwrap();
+        assert_eq!(near.forward, [100., cap]);
+        rejected(check(candidate(1.00008, cap + 0.005)));
+        rejected(check(candidate(0.89992, (cap + 0.015) / 0.9)));
+        let unrestricted = candidate(1., cap + 1.)
+            .bounded(&[0.5, 1.], false, |_| ((0.9, 1.05), 0.01))
+            .unwrap();
+        assert_eq!(unrestricted.forward, [100., cap + 1.]);
+    }
+
+    #[test]
+    fn ordinary_calendar_columns_recover_the_directional_slope() {
+        // A binary step makes the displacement exact in both directions.
+        let h = 1. / 65536.;
         for (x, step, probe) in [
             (0.3, h, atm_probe(0.3, h)),
             (0.99, -h, discount_probe(&[0.99], 0, -h, true, (0.9, 1.))),
         ] {
             let (target, signed) = probe.unwrap();
             assert_eq!(target, x + step);
-            assert_ne!(target - x, step);
-            assert_eq!(signed, step);
+            let inverse = signed.recip();
+            assert_eq!(inverse, (target - x).recip());
+            let slope = (target * target - x * x) * inverse;
+            assert!((slope - (2. * x + step)).abs() < 1e-10);
         }
         assert!(atm_probe(0.5, 1e-30).is_none());
     }
