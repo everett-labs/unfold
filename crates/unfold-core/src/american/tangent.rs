@@ -12,7 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//! Dividend-free premium derivatives on a fixed calendar grid. Exercise ties follow continuation.
+//! Fixed-clock premium derivatives. Exercise ties follow continuation.
 
 use std::ops;
 
@@ -21,7 +21,9 @@ use super::grid;
 use super::rollback;
 use crate::black;
 use crate::carry::CarryCurve;
+use crate::carry::CashDividend;
 use crate::carry::TreeSchedule;
+use crate::carry::cash_events_before;
 use crate::chain::OptionKind;
 
 #[derive(Debug, Clone, Copy, Default, PartialEq)]
@@ -29,6 +31,8 @@ pub(crate) struct ExerciseGradient {
     pub spot: f64,
     pub forward: f64,
     pub discount: f64,
+    /// Present value of the published payment in this expiry window.
+    pub payment_pv: f64,
     pub volatility: f64,
 }
 
@@ -50,6 +54,7 @@ impl ExerciseGradient {
             spot: f(self.spot, rhs.spot),
             forward: f(self.forward, rhs.forward),
             discount: f(self.discount, rhs.discount),
+            payment_pv: f(self.payment_pv, rhs.payment_pv),
             volatility: f(self.volatility, rhs.volatility),
         }
     }
@@ -86,6 +91,12 @@ impl Jet {
     fn with_discount(value: f64, slope: f64) -> Self {
         let mut jet = Self::constant(value);
         jet.grad.discount = slope;
+        jet
+    }
+
+    fn payment_pv(value: f64) -> Self {
+        let mut jet = Self::constant(value);
+        jet.grad.payment_pv = 1.0;
         jet
     }
 
@@ -220,9 +231,7 @@ impl Tangent {
         variance_clock: Option<(&[f64], &[f64])>,
         steps: usize,
     ) -> Self {
-        debug_assert!(
-            carry.is_futures() || carry.dividends().is_some_and(|events| events.is_empty())
-        );
+        debug_assert!(carry.is_futures() || carry.dividends().is_some());
         let times = (!carry.is_futures()).then(|| [&[0.0][..], &carry.times].concat());
         let schedule = times.as_ref().map(|times| carry.tree_schedule(times));
         let tree =
@@ -230,7 +239,14 @@ impl Tangent {
         let grid = tree.lattice.as_ref();
         let (underlying, lattice) = match schedule {
             Some(schedule) => {
+                let events = carry.dividends().unwrap_or_default();
+                let published = &events[..events.partition_point(|e| e.latest <= tree.maturity)];
                 let spot = SpotSchedule {
+                    published_pv: published.iter().map(|e| e.present_value).sum(),
+                    has_published_payment: published
+                        .last()
+                        .is_some_and(|e| e.latest == tree.maturity),
+                    escrow: Jet::default(),
                     carry,
                     expiry,
                     schedule,
@@ -238,7 +254,7 @@ impl Tangent {
                 };
                 (
                     Underlying::Spot,
-                    grid.map(|grid| TangentLattice::spot(grid, &spot)),
+                    grid.map(|grid| TangentLattice::spot(grid, spot)),
                 )
             }
             None => (
@@ -285,7 +301,7 @@ impl Tangent {
         let lattice = self.lattice.as_ref().zip(tree.lattice.as_ref());
         let american = if let Some((lattice, grid)) = lattice {
             let volatility = Jet::volatility(sigma).clamp(rollback::MIN_VOL, rollback::MAX_VOL);
-            let root = lattice.rollback(grid, kind, underlying, sign, strike, volatility);
+            let root = lattice.rollback(grid, kind, sign, strike, volatility);
             let continuation_excess = (root.american - immediate).max(Jet::default());
             let sum = continuation_excess + (root.american - root.european).max(Jet::default());
             let weight = if sum.value > rollback::TAPER_TOL {
@@ -318,13 +334,64 @@ impl Tangent {
 }
 
 struct TangentLattice {
+    escrowed_spot: Jet,
     min_log_jump: Jet,
     steps: Vec<TangentStep>,
 }
 
 struct TangentStep {
+    node: Factors,
+    events: Vec<Factors>,
+}
+
+struct Payment {
+    time: f64,
+    amount: Jet,
+    pv: Jet,
+}
+
+#[derive(Default)]
+struct Factors {
     discount: Jet,
     growth: Jet,
+    before: Jet,
+    after: Jet,
+}
+
+impl Factors {
+    fn interval(start_d: Jet, start_f: Jet, end_d: Jet, end_f: Jet) -> Self {
+        let minimum = Jet::constant(grid::MIN_SCALE);
+        Self {
+            discount: (end_d / start_d.max(minimum))
+                .clamp(grid::MIN_STEP_DISCOUNT, grid::MAX_STEP_DISCOUNT),
+            growth: (end_f / start_f.max(minimum))
+                .clamp(grid::MIN_STEP_GROWTH, grid::MAX_STEP_GROWTH),
+            ..Self::default()
+        }
+    }
+
+    fn cash_at(mut self, time: f64, at: Jet, payments: &[Payment], drop_here: bool) -> Self {
+        let discount = at.max(Jet::constant(grid::MIN_SCALE));
+        let mut remaining = Jet::default();
+        let mut paid = Jet::default();
+        for payment in payments {
+            if payment.time > time {
+                remaining = remaining + payment.pv / discount;
+            } else if drop_here && payment.time == time {
+                paid = payment.amount;
+            }
+        }
+        self.before = remaining + paid;
+        self.after = remaining;
+        self
+    }
+
+    fn cash(&self, kind: OptionKind) -> Jet {
+        match kind {
+            OptionKind::Call => self.before,
+            OptionKind::Put => self.after,
+        }
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -341,39 +408,66 @@ impl TangentLattice {
         for step in &grid.steps {
             let slope = step.discount * (step.dt / tree.maturity) / tree.discount;
             let discount = Jet::with_discount(step.discount, slope);
-            steps.push(TangentStep { discount, growth });
+            let node = Factors {
+                discount,
+                growth,
+                ..Factors::default()
+            };
+            let events = Vec::new();
+            steps.push(TangentStep { node, events });
         }
         Self {
+            escrowed_spot: Jet::forward(tree.floor.underlying),
             steps,
             min_log_jump: Jet::constant(grid.min_log_jump),
         }
     }
 
-    fn spot(grid: &grid::Lattice, schedule: &SpotSchedule<'_>) -> Self {
-        // Apply the scalar path's terminal correction at the actual grid endpoint.
-        let terminal_discount = schedule.discount(grid.end_time);
-        let terminal_forward = schedule.raw_forward(grid.end_time, terminal_discount);
-        let terminal_ratio = Jet::forward(schedule.carry.f[schedule.expiry]) / terminal_forward;
-
-        let minimum = Jet::constant(grid::MIN_SCALE);
+    fn spot(grid: &grid::Lattice, schedule: SpotSchedule<'_>) -> Self {
+        let (payments, has_escrowed_payment) = schedule.payments(grid);
+        let escrow = if has_escrowed_payment {
+            Jet::payment_pv(grid.escrow_pv)
+        } else {
+            Jet::constant(grid.escrow_pv)
+        };
+        let escrowed_spot = schedule.spot - escrow;
+        let schedule = SpotSchedule { escrow, ..schedule };
+        // The rounded grid endpoint and the maturity can differ by one ulp.
+        let node_ratio = schedule.ratio(grid.end_time);
+        let event_ratio = schedule.ratio(schedule.carry.times[schedule.expiry]);
         let mut start_discount = schedule.discount(0.0);
-        let mut start_forward = schedule.spot;
+        let mut start_forward = escrowed_spot;
         let mut max_log = Jet::default();
         let mut steps = Vec::with_capacity(grid.steps.len());
         let interior = grid.steps[1..].iter().map(|step| step.time);
-        for time in interior.chain([grid.end_time]) {
+        for (step, time) in grid.steps.iter().zip(interior.chain([grid.end_time])) {
             let end_discount = schedule.discount(time);
-            let end_forward = schedule.forward(time, end_discount, terminal_ratio);
-            let discount = (end_discount / start_discount.max(minimum))
-                .clamp(grid::MIN_STEP_DISCOUNT, grid::MAX_STEP_DISCOUNT);
-            let growth = (end_forward / start_forward.max(minimum))
-                .clamp(grid::MIN_STEP_GROWTH, grid::MAX_STEP_GROWTH);
-            max_log = max_log.max(growth.abs_ln());
-            steps.push(TangentStep { discount, growth });
+            let end_forward = schedule.forward(time, end_discount, node_ratio);
+            let factors =
+                Factors::interval(start_discount, start_forward, end_discount, end_forward);
+            max_log = max_log.max(factors.growth.abs_ln());
+            let paid = step.node_dividend > 0.0;
+            let mut node = factors.cash_at(step.time, start_discount, &payments, paid);
+            node.after.value = step.remaining_pv;
+            node.before.value = step.remaining_pv + step.node_dividend;
+
+            let mut events = Vec::with_capacity(step.events.len());
+            for event in &step.events {
+                let time = event.time;
+                let at = schedule.discount(time).max(Jet::constant(grid::MIN_SCALE));
+                let forward = schedule.forward(time, at, event_ratio);
+                let factors = Factors::interval(start_discount, start_forward, at, forward);
+                let mut drop = factors.cash_at(time, at, &payments, true);
+                drop.before.value = event.pv_before;
+                drop.after.value = event.pv_after;
+                events.push(drop);
+            }
+            steps.push(TangentStep { node, events });
             start_discount = end_discount;
             start_forward = end_forward;
         }
         Self {
+            escrowed_spot,
             steps,
             min_log_jump: max_log.map(grid.min_log_jump, grid::JUMP_DRIFT_MARGIN),
         }
@@ -383,7 +477,6 @@ impl TangentLattice {
         &self,
         grid: &grid::Lattice,
         kind: OptionKind,
-        underlying: Jet,
         sign: f64,
         strike: f64,
         sigma: Jet,
@@ -395,14 +488,15 @@ impl TangentLattice {
         let down = one / up;
 
         let last = grid.steps.len() - 1;
-        let terminal = &self.steps[last];
+        let terminal = &self.steps[last].node;
+        let cash = terminal.cash(kind);
         let discount = terminal.discount;
         let volatility = sigma.value * (grid.variance_dt / grid.last_dt).sqrt();
         let mut nodes = Vec::with_capacity(last + 1);
         for index in 0..=last {
             let moves = 2.0 * index as f64 - last as f64;
             let ratio = (moves * jump.value).exp();
-            let spot = underlying * jump.map(ratio, moves * ratio);
+            let spot = self.escrowed_spot * jump.map(ratio, moves * ratio);
 
             let value = grid.last_continuation(kind, strike, spot.value, volatility);
             let forward = spot * terminal.growth;
@@ -414,7 +508,7 @@ impl TangentLattice {
             let european = forward.map(value, discount.value * delta)
                 + discount.map(0.0, value / discount.value)
                 + sigma.map(0.0, forward.value * discount.value * density * scale);
-            let american = european.max(spot.payoff(sign, strike));
+            let american = european.max((spot + cash).payoff(sign, strike));
             nodes.push(Node {
                 spot,
                 american,
@@ -423,22 +517,31 @@ impl TangentLattice {
         }
 
         for (level, step) in self.steps[..last].iter().enumerate().rev() {
-            let probability = ((step.growth - down) / (up - down))
+            let cash = step.node.cash(kind);
+            let probability = ((step.node.growth - down) / (up - down))
                 .clamp(rollback::MIN_PROB, 1.0 - rollback::MIN_PROB);
-            let up_weight = step.discount * probability;
-            let down_weight = step.discount * (one - probability);
+            let up_weight = step.node.discount * probability;
+            let down_weight = step.node.discount * (one - probability);
             for index in 0..=level {
                 let low = nodes[index];
                 let high = nodes[index + 1];
                 let spot = high.spot * down;
                 let continuation = up_weight * high.american + down_weight * low.american;
-                let american = continuation.max(spot.payoff(sign, strike));
+                let american = continuation.max((spot + cash).payoff(sign, strike));
                 let european = up_weight * high.european + down_weight * low.european;
                 nodes[index] = Node {
                     spot,
                     american,
                     european,
                 };
+            }
+            for event in &step.events {
+                let cash = event.cash(kind);
+                for node in &mut nodes[..=level] {
+                    let at_event = node.spot * event.growth + cash;
+                    let exercise = event.discount * at_event.payoff(sign, strike);
+                    node.american = node.american.max(exercise);
+                }
             }
         }
         nodes[0]
@@ -450,9 +553,44 @@ struct SpotSchedule<'a> {
     expiry: usize,
     schedule: TreeSchedule<'a>,
     spot: Jet,
+    published_pv: f64,
+    has_published_payment: bool,
+    escrow: Jet,
 }
 
 impl SpotSchedule<'_> {
+    fn payments(&self, grid: &grid::Lattice) -> (Vec<Payment>, bool) {
+        if grid.escrow_pv == 0.0 {
+            return (Vec::new(), false);
+        }
+        let maturity = self.carry.times[self.expiry];
+        let events = self.carry.dividends().unwrap_or_default();
+        let mut has_escrowed_payment = false;
+        let mut raw_payments = Vec::new();
+        for event in cash_events_before(events, maturity) {
+            let time = event.estimated_time;
+            let original = self.discount(time);
+            let mut amount = Jet::constant(event.estimated_cash);
+            amount.grad.discount = -amount.value * (original.grad.discount / original.value);
+            if event.latest == maturity {
+                has_escrowed_payment = true;
+                amount.grad.payment_pv = 1.0 / original.value;
+            }
+            raw_payments.push(CashDividend { time, amount });
+        }
+        // Cash amounts use original dates, exercise uses the grouped dates.
+        grid::group_dividends(&grid.steps, &mut raw_payments);
+        let payments = raw_payments
+            .into_iter()
+            .map(|CashDividend { time, amount }| Payment {
+                time,
+                amount,
+                pv: amount * self.discount(time),
+            })
+            .collect();
+        (payments, has_escrowed_payment)
+    }
+
     fn knot_weight(&self, time: f64) -> f64 {
         let times = &self.carry.times;
         let maturity = times[self.expiry];
@@ -476,18 +614,43 @@ impl SpotSchedule<'_> {
 
     fn raw_forward(&self, time: f64, discount: Jet) -> Jet {
         let mut prepaid = Jet::constant(self.schedule.prepaid_with_dividends(time));
-        let prepaid_end = self.carry.a[self.expiry];
+        let prepaid_end = self.carry.a[self.expiry] + self.published_pv;
         if prepaid_end >= grid::MIN_SCALE {
-            let scale = prepaid.value * self.knot_weight(time) / prepaid_end;
+            let left_weight = self.knot_weight(time);
+            let scale = prepaid.value * left_weight / prepaid_end;
             prepaid.grad.forward = scale * self.carry.d[self.expiry];
             prepaid.grad.discount = scale * self.carry.f[self.expiry];
+            if self.has_published_payment {
+                prepaid.grad.payment_pv += scale;
+            }
+        }
+        // The next knot includes this payment but has its own prepaid floor.
+        let maturity = self.carry.times[self.expiry];
+        if self.has_published_payment && time > maturity {
+            if let Some(&next) = self.carry.times.get(self.expiry + 1) {
+                let right_weight = ((time - maturity) / (next - maturity)).clamp(0.0, 1.0);
+                let events = self.carry.dividends().unwrap_or_default();
+                let next_published_pv: f64 = events
+                    .iter()
+                    .take_while(|e| e.latest <= next)
+                    .map(|e| e.present_value)
+                    .sum();
+                let next_prepaid = self.carry.a[self.expiry + 1] + next_published_pv;
+                if next_prepaid >= grid::MIN_SCALE {
+                    prepaid.grad.payment_pv += prepaid.value * right_weight / next_prepaid;
+                }
+            }
         }
         if self.spot.value >= grid::MIN_SCALE {
             let weight = (1.0 - time / self.carry.times[0]).max(0.0);
             prepaid.grad.spot = prepaid.value * weight / self.spot.value;
         }
-        (prepaid / discount.max(Jet::constant(grid::MIN_SCALE)))
+        ((prepaid - self.escrow) / discount.max(Jet::constant(grid::MIN_SCALE)))
             .max(self.spot * Jet::constant(grid::MIN_ESCROW_RATIO))
+    }
+
+    fn ratio(&self, time: f64) -> Jet {
+        Jet::forward(self.carry.f[self.expiry]) / self.raw_forward(time, self.discount(time))
     }
 
     fn forward(&self, time: f64, discount: Jet, terminal_ratio: Jet) -> Jet {

@@ -252,10 +252,7 @@ impl DividendSchedule {
     }
 
     fn cash_flows_before(&self, maturity: f64) -> Vec<CashDividend> {
-        self.events
-            .iter()
-            .take_while(|event| event.estimated_time < maturity)
-            .filter(|event| event.estimated_time > 1e-9)
+        cash_events_before(&self.events, maturity)
             .map(|event| CashDividend {
                 time: event.estimated_time,
                 amount: event.estimated_cash,
@@ -750,9 +747,19 @@ impl CarryCurve {
 }
 
 #[derive(Debug, PartialEq)]
-pub(crate) struct CashDividend {
+pub(crate) struct CashDividend<T = f64> {
     pub time: f64,
-    pub amount: f64,
+    pub amount: T,
+}
+
+pub(crate) fn cash_events_before(
+    events: &[ImpliedDividend],
+    maturity: f64,
+) -> impl Iterator<Item = &ImpliedDividend> {
+    events
+        .iter()
+        .take_while(move |event| event.estimated_time < maturity)
+        .filter(|event| event.estimated_time > 1e-9)
 }
 
 pub(crate) struct TreeSchedule<'a> {
