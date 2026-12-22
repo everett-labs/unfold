@@ -79,6 +79,16 @@ impl Basis {
         Self::build(qp, knots, power, rate, None, 0.)
     }
 
+    #[cfg_attr(not(test), expect(dead_code))]
+    pub(super) fn probe_like(qp: &mut Qp, curve: &Curve) -> Self {
+        Self::new(
+            qp,
+            curve.breaks().to_vec(),
+            curve.axis.power,
+            curve.axis.rate,
+        )
+    }
+
     // Express deviations from the pilot in ticks. This removes the large
     // constant premium and keeps quote sensitivities near one even when
     // a tick is a tiny fraction of the forward.
@@ -273,9 +283,7 @@ impl Basis {
             if mid.ln() <= left || mid.ln() >= right || i == 0 || i + 2 == x.len() {
                 qp.le(excess, Row::default());
             } else if distance > 0. {
-                let u = qp.var();
-                qp.le(excess, u.clone());
-                qp.penalty(u, (distance / 0.005).powi(2) / delta);
+                qp.wing_penalty(excess, (distance / 0.005).powi(2) / delta);
             }
         }
     }

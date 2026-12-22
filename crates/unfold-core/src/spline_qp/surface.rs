@@ -186,6 +186,14 @@ impl Surface {
         &self.quote_selection
     }
 
+    #[cfg_attr(not(test), expect(dead_code))]
+    pub(super) fn into_solution(self) -> SplineSolution {
+        SplineSolution {
+            curves: self.curves,
+            widths: self.widths,
+            quoted_strike_ranges: self.quoted_strike_ranges,
+        }
+    }
     pub(crate) fn curve(&self, j: usize) -> &Curve {
         &self.curves[j]
     }
@@ -207,10 +215,21 @@ impl Surface {
     /// The anchor interpolates in increasing ATM variance. If inversion
     /// fails, use the reference width. This never enters strict IV queries.
     fn increasing_atm_variances(&self, indices: impl Iterator<Item = usize>) -> Vec<f64> {
+        self.shifted_variances(indices, None)
+    }
+    fn shifted_variances(
+        &self,
+        indices: impl Iterator<Item = usize>,
+        shift: Option<(usize, NormalizedCall)>,
+    ) -> Vec<f64> {
         let mut variances = Vec::with_capacity(indices.size_hint().0);
         for j in indices {
             let t = self.maturities()[j];
             let call = self.curve(j).normalized_call(1.0);
+            let call = match shift {
+                Some((i, shifted)) if j == i => shifted,
+                _ => call,
+            };
             let iv = implied_vol_from_normalized_call(1.0, call, t);
             let variance = if iv.is_finite() {
                 iv * iv * t
@@ -232,7 +251,16 @@ impl Surface {
     }
 
     fn prepare_tree_clock(&mut self) {
-        let variances = self.increasing_atm_variances(0..self.n_expiries());
+        self.clock(None);
+    }
+    #[cfg_attr(not(test), expect(dead_code))]
+    pub(super) fn shift_clock(mut self, j: usize, call: NormalizedCall) -> Self {
+        self.t_knots_all.clear();
+        self.clock(Some((j, call)));
+        self
+    }
+    fn clock(&mut self, shift: Option<(usize, NormalizedCall)>) {
+        let variances = self.shifted_variances(0..self.n_expiries(), shift);
 
         // Use one ATM clock for every strike in an American tree. Bound each
         // interval's variance rate relative to the median annualized variance.
@@ -465,5 +493,34 @@ impl Surface {
             75,
             solver_tol,
         )
+    }
+}
+
+#[test]
+fn shifting_tree_variance_preserves_spline_prices() {
+    use super::*;
+    let mut chain = tests::load_fixture("syn_american_discrete_div");
+    chain.expiries.truncate(3);
+    let basis = Basis::new(&mut Qp::default(), vec![0.5, 0.8, 1., 1.2, 1.5], 3., 5.);
+    let controls = [0.01, 0.05, 0.11].map(|c| [0.001, c, 0.002]);
+    let curves = controls.iter().map(|c| basis.solve(c)).collect();
+    let surface = Surface::from_test_curves(&chain, curves, 1e-9);
+    let (times, vars) = surface.atm_var_schedule(2);
+    let (times, mut expected) = (times.to_vec(), vars.to_vec());
+    expected[2] += 0.005;
+    let call = crate::black::normalized_call_from_w(1., expected[2]);
+    let shifted = surface.shift_clock(1, NormalizedCall::new(call));
+    let (knots, vars) = shifted.atm_var_schedule(2);
+    assert_eq!(knots, times);
+    approx::assert_abs_diff_eq!(vars, expected.as_slice(), epsilon = 1e-10);
+    let solution = shifted.into_solution();
+    for (j, c) in controls.iter().enumerate() {
+        let curve = &solution.curves[j];
+        let probe = Basis::probe_like(&mut Qp::default(), curve);
+        for x in [0.4, 0.9, 1., 1.7] {
+            let price = basis.call(x).eval(c);
+            approx::assert_abs_diff_eq!(curve.call(x), price, epsilon = 1e-12);
+            approx::assert_abs_diff_eq!(probe.call(x).eval(c), price, epsilon = 1e-12);
+        }
     }
 }

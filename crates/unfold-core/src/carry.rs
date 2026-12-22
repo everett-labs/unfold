@@ -67,7 +67,12 @@ impl CarryConfig {
     }
 
     /// Use one discount interval for the raw quote screen and both carry programs.
-    fn discount_bounds(&self, spec: ContractSpec, t: f64, published: bool) -> (f64, f64) {
+    pub(crate) fn discount_bounds(
+        &self,
+        spec: ContractSpec,
+        t: f64,
+        published: bool,
+    ) -> (f64, f64) {
         if spec.is_futures_style_margin() {
             return (1.0, 1.0);
         }
@@ -407,6 +412,51 @@ impl CarryPoint {
 }
 
 impl CarryCurve {
+    #[cfg_attr(not(test), expect(dead_code))]
+    pub(crate) fn trial(
+        &self,
+        chain: &PreparedChain<'_>,
+        spot: f64,
+        f: Vec<f64>,
+        d: Vec<f64>,
+        steps: Vec<f64>,
+    ) -> Result<Self> {
+        let prepaid = f.iter().zip(&d).map(|(f, d)| f * d).collect();
+        linear_curve(
+            chain,
+            self.times.clone(),
+            self.expiries.clone(),
+            joint::Estimates {
+                spot,
+                prepaid,
+                discounts: d,
+                dividend_steps: steps,
+            },
+            f,
+            self.sources.clone(),
+        )
+    }
+
+    #[cfg_attr(not(test), expect(dead_code))]
+    pub(crate) fn caps(t: f64) -> (f64, f64) {
+        (joint::prepaid_cap(t), joint::dividend_cap(t))
+    }
+
+    #[cfg_attr(not(test), expect(dead_code))]
+    pub(crate) fn plateaus(
+        chain: &PreparedChain<'_>,
+        cfg: &CarryConfig,
+    ) -> Result<Vec<(usize, f64, f64)>> {
+        Ok(parity::collect(chain, ExercisePremiums::Unstripped, cfg)?
+            .exercise_windows
+            .into_iter()
+            .map(|e| {
+                let d = (e.spot - e.call.mid.value()) / e.call.strike;
+                (e.expiry, d, e.put.mid.value() + e.spot - d * e.put.strike)
+            })
+            .collect())
+    }
+
     // Only the spot and prepaid prices participate in the coupled smile step.
     // Keep the refit's constrained discounts and raw dividend increments.
     pub(crate) fn with_spot_prices(
@@ -1320,6 +1370,36 @@ mod tests {
     use crate::PremiumStyle::Upfront;
     use crate::Quote;
     use crate::prices::ExercisePremium;
+
+    #[test]
+    fn exercise_plateau_implies_consistent_trial_carry() -> crate::Result<()> {
+        use super::CarryCurve;
+        let books = [(0.25, -0.5), (0.5, 0.), (0.75, 0.)].map(|(t, extra)| {
+            let mut quotes = vec![Quote::call(100., 4., 5.), Quote::put(100., 4., 5.)];
+            for (k, mid) in [(80., 20.8 + extra), (90., 10.9 + extra)] {
+                quotes.push(Quote::call(k, mid - 0.01, mid + 0.01));
+                quotes.push(Quote::put(200. - k, mid - 0.01, mid + 0.01));
+            }
+            ExpiryQuotes::new(t, quotes)
+        });
+        let mut input = OptionChain::new(ContractSpec::linear_spot(American), 0.01, books.into());
+        input.spot_ref = Some(100.);
+        let chain = input.prepare()?;
+        let cfg = Default::default();
+        let [(expiry, d, pv)]: [_; 1] = CarryCurve::plateaus(&chain, &cfg)?.try_into().unwrap();
+        assert_eq!(expiry, 1);
+        assert_abs_diff_eq!(d, 0.99, epsilon = 1e-12);
+        assert_abs_diff_eq!(pv, 2., epsilon = 1e-12);
+        let (prepaid_cap, dividend_cap) = CarryCurve::caps(0.5);
+        assert!(98. <= 100. * prepaid_cap && pv <= 100. * dividend_cap);
+        let carry = super::estimate_carry(&chain, None, &cfg)?;
+        let forwards = vec![100., 98. / d, 98. / d];
+        let trial = carry.trial(&chain, 100., forwards, vec![1., d, d], vec![0., pv, 0.])?;
+        assert_abs_diff_eq!(trial.prepaid_forwards().unwrap()[1], 98., epsilon = 1e-12);
+        let cash = trial.dividends().unwrap()[0].estimated_cash;
+        assert_abs_diff_eq!(cash, 2. / d.sqrt(), epsilon = 1e-12);
+        Ok(())
+    }
 
     impl<'a> TreeSchedule<'a> {
         pub(crate) fn zero_yield_for_test(
