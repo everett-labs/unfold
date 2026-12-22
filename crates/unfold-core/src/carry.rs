@@ -474,6 +474,10 @@ impl CarryCurve {
         self.spot
     }
 
+    pub(crate) fn is_futures(&self) -> bool {
+        self.spec.is_futures()
+    }
+
     /// Forward prices F(T).
     pub fn forwards(&self) -> &[f64] {
         &self.f

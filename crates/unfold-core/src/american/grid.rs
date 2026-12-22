@@ -34,6 +34,7 @@ pub(super) struct Lattice {
 
 /// Discount and expected growth over a single calendar interval.
 pub(super) struct Step {
+    pub dt: f64,
     pub discount: f64,
     pub growth: f64,
     /// Cash still escrowed immediately after this node.
@@ -129,6 +130,7 @@ impl TreeInputs<'_> {
                 ((-self.rate * dt).exp(), drift.exp())
             };
             steps.push(Step {
+                dt,
                 discount,
                 growth,
                 remaining_pv: 0.0,
