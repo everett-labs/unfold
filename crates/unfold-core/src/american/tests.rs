@@ -32,6 +32,7 @@ use crate::Quote;
 use crate::black::black_price;
 use crate::carry::CashDividend;
 use crate::carry::TreeSchedule;
+use crate::expiry::CalendarPricers;
 use crate::unfold;
 use crate::unfold_with;
 
@@ -575,7 +576,6 @@ fn low_volatility_dividend_wings_survive_wide_spreads() -> crate::Result<()> {
     let mut chain = OptionChain::new(ContractSpec::linear_spot(American), 0.01, expiries);
     chain.spot_ref = Some(100.);
     let fit = unfold(&chain)?;
-    assert!(fit.audit.unwrap().passed);
     let [event] = fit.surface.carry().dividends().unwrap() else {
         panic!("expected one dividend")
     };
@@ -613,9 +613,6 @@ fn low_volatility_dividend_wings_survive_wide_spreads() -> crate::Result<()> {
         for q in &book.quotes {
             let price = independent.price(q.kind, q.strike)?;
             assert_abs_diff_eq!(price, p.price(q.kind, q.strike)?, epsilon = chain.tick);
-            if q.kind.intrinsic(expiry.forward(), q.strike) > 0. {
-                continue;
-            }
             assert!(
                 price <= q.ask.unwrap() + chain.tick
                     && q.bid.is_none_or(|bid| price >= bid - chain.tick),
@@ -623,7 +620,7 @@ fn low_volatility_dividend_wings_survive_wide_spreads() -> crate::Result<()> {
             );
         }
     }
-    check_spot_refit(&chain, fit.surface)
+    check_spot_consistency(&chain, &fit)
 }
 
 #[test]
@@ -634,9 +631,38 @@ fn american_convergence_respects_a_single_finer_contract_tick() -> crate::Result
     chain.expiries[last]
         .quotes
         .push(Quote::ask_only(OptionKind::Put, 200., 110.));
-    check_spot_refit(&chain, unfold(&chain)?.surface)?;
-    chain.expiries[last].quotes.last_mut().unwrap().tick = Some(0.0001);
-    check_spot_refit(&chain, unfold(&chain)?.surface)
+    let check = |chain: &OptionChain| -> crate::Result<crate::Fit> {
+        let fit = unfold(chain)?;
+        check_spot_consistency(chain, &fit)?;
+        assert!(!fit.surface.carry().dividends().unwrap().is_empty());
+        check_spread_errors(chain, &fit.surface, 3. * chain.tick, 0.1 * chain.tick)?;
+        Ok(fit)
+    };
+    let coarse = check(&chain)?;
+    let fine_tick = 0.0001;
+    chain.expiries[last].quotes.last_mut().unwrap().tick = Some(fine_tick);
+    let fine = check(&chain)?;
+    let coarse_calendar = coarse.audit.unwrap().american_calendar.unwrap();
+    let fine_calendar = fine.audit.unwrap().american_calendar.unwrap();
+    let spot = fine.surface.carry().spot().unwrap();
+    assert!(fine_calendar.comparisons > 0);
+    assert_eq!(fine_calendar.passed, Some(true));
+    assert!(fine_calendar.tolerance < coarse_calendar.tolerance);
+    assert_eq!(
+        fine_calendar.tolerance,
+        CalendarPricers::tolerance(spot, fine_tick, CalendarPricers::DEFAULT_TOLERANCE)
+    );
+
+    let expiry = fine.surface.expiry(last).unwrap();
+    let put = expiry.price(OptionKind::Put, 200.)?;
+    assert!(put <= 110. && put >= 200. - spot - 1e-10 * (spot + 200.));
+    let independent = expiry.pricer().with_min_tree_steps(400)?;
+    assert_abs_diff_eq!(
+        put,
+        independent.price(OptionKind::Put, 200.)?,
+        epsilon = fine_tick
+    );
+    Ok(())
 }
 
 #[test]
@@ -665,79 +691,168 @@ fn inverted_calendar_reprices_consistently_after_coupled_correction() -> crate::
         vec![expiry(0.25, 99., 80), expiry(0.5, 104., 81)],
     );
     chain.spot_ref = Some(100.);
-    let mut config = FitConfig::default();
-    config.american.max_iterations = 2;
-    assert_eq!(
-        unfold_with(&chain, &config).unwrap_err().kind(),
-        crate::ErrorKind::SolverFailure
+    let fit = unfold(&chain)?;
+    let calendar = fit
+        .audit
+        .as_ref()
+        .unwrap()
+        .american_calendar
+        .as_ref()
+        .unwrap();
+    assert_eq!(calendar.comparisons, 0);
+    let carry = fit.surface.carry();
+    // The near book implies a discount above one and the puts invert.
+    // Allow a compromise while keeping the far book close to its generating carry.
+    assert_abs_diff_eq!(carry.spot().unwrap(), 100., epsilon = 2.);
+    assert_abs_diff_eq!(carry.forwards()[1], 104., epsilon = 5.);
+    assert_abs_diff_eq!(
+        carry.discount_factors().unwrap()[1],
+        100. / 104.,
+        epsilon = 0.06
     );
-    check_spot_refit(&chain, unfold(&chain)?.surface)
+    check_spread_errors(&chain, &fit.surface, 4., 1.)?;
+    for (expiry, book) in fit.surface.expiries().zip(&chain.expiries) {
+        let pricer = expiry.pricer();
+        let even = expiry.pricer().with_min_tree_steps(400)?;
+        let odd = expiry.pricer().with_min_tree_steps(401)?;
+        for q in &book.quotes {
+            let price = pricer.price(q.kind, q.strike)?;
+            let reference = even
+                .price(q.kind, q.strike)?
+                .midpoint(odd.price(q.kind, q.strike)?);
+            assert_abs_diff_eq!(price, reference, epsilon = 3. * chain.tick);
+        }
+    }
+    check_spot_consistency(&chain, &fit)
 }
 
-fn check_spot_refit(chain: &OptionChain, surface: crate::Surface) -> crate::Result<()> {
-    // Rebuild the stripped book through the public prices, independently
-    // of the probe, damping and the cache used to certify the result.
-    let prepared = chain.prepare()?;
+fn check_spread_errors(
+    chain: &OptionChain,
+    surface: &crate::Surface,
+    max_miss: f64,
+    mean_miss: f64,
+) -> crate::Result<()> {
+    let mut total = 0.;
+    let mut count = 0;
+    for (expiry, book) in surface.expiries().zip(&chain.expiries) {
+        assert_eq!(expiry.maturity(), book.maturity);
+        let pricer = expiry.pricer();
+        for q in &book.quotes {
+            let price = pricer.price(q.kind, q.strike)?;
+            let miss = (q.bid.unwrap_or(0.) - price)
+                .max(price - q.ask.unwrap_or(f64::INFINITY))
+                .max(0.);
+            assert!(miss <= max_miss, "{q:?} repriced at {price}");
+            total += miss;
+            count += 1;
+        }
+    }
+    let mean = total / f64::from(count);
+    assert!(mean <= mean_miss, "mean spread miss {mean}");
+    Ok(())
+}
+
+fn check_spot_consistency(chain: &OptionChain, fit: &crate::Fit) -> crate::Result<()> {
+    let surface = &fit.surface;
+    let stored = fit.audit.as_ref().expect("default fit runs audit");
+    let audit = crate::audit_surface(
+        surface,
+        Some(chain),
+        crate::audit::DEFAULT_SHAPE_TOLERANCE,
+        CalendarPricers::DEFAULT_TOLERANCE,
+    )?;
+    assert_eq!(stored, &audit);
+    assert!(audit.passed, "{audit:?}");
+
     let mut books: Vec<_> = chain.expiries.iter().collect();
     books.sort_by(|a, b| a.maturity.total_cmp(&b.maturity));
     assert_eq!(surface.expiries().len(), books.len());
-    let mut premiums = Vec::new();
-    for (expiry, book) in surface.expiries().zip(&books) {
-        for q in &book.quotes {
-            let price = expiry.price(q.kind, q.strike)?;
-            let european = expiry.european_price(q.kind, q.strike)?;
-            premiums.push(crate::prices::ExercisePremium::new(price - european));
-        }
-    }
-    assert_eq!(premiums.len(), prepared.rows.len());
     let carry = surface.carry();
-    let config = FitConfig::default();
-    let trial = crate::carry::estimate_carry(
-        &prepared,
-        Some(crate::carry::ExerciseAdjustment {
-            premiums: &premiums,
-            carry,
-        }),
-        &config.carry,
-    )?;
-    let spot = trial.spot().unwrap() - carry.spot().unwrap();
-    for (j, book) in books.iter().enumerate() {
-        let discount = trial.discount_factors().unwrap()[j] - carry.discount_factors().unwrap()[j];
-        let prepaid = trial.prepaid_forwards().unwrap()[j] - carry.prepaid_forwards().unwrap()[j];
-        let pv = trial.cumulative_pv(j) - carry.cumulative_pv(j);
-        let payments = |curve: &crate::CarryCurve| {
-            curve
-                .dividends()
-                .unwrap()
-                .iter()
-                .filter(|e| e.latest <= book.maturity)
-                .map(|e| e.present_value)
-                .sum::<f64>()
-        };
-        let published = payments(&trial) - payments(carry);
-        for q in &book.quotes {
-            let tolerance = q.tick.unwrap_or(chain.tick) * config.american.tolerance_ticks;
-            let parity = discount * q.strike - prepaid;
-            assert!(
-                [spot, pv, published, parity]
-                    .iter()
-                    .all(|v| v.abs() < tolerance)
-            );
-        }
+    let spot = carry.spot().expect("spot carry");
+    assert!(spot.is_finite() && spot > 0.);
+    let cal_tol = CalendarPricers::tolerance(
+        spot,
+        chain.prepare()?.min_tick(),
+        CalendarPricers::DEFAULT_TOLERANCE,
+    );
+    let strikes: Vec<_> = books
+        .iter()
+        .map(|book| {
+            let mut strikes: Vec<_> = book.quotes.iter().map(|q| q.strike).collect();
+            strikes.sort_by(f64::total_cmp);
+            strikes.dedup();
+            assert!(!strikes.is_empty());
+            strikes
+        })
+        .collect();
+    if books.len() > 1 {
+        assert_eq!(
+            audit.calendar.expect("multi-expiry calendar").passed,
+            Some(true)
+        );
+        let calendar = audit.american_calendar.expect("multi-expiry calendar");
+        assert_eq!(calendar.tolerance, cal_tol);
+        // Each shared strike contributes both a call and a put comparison.
+        let expected_shared_comparisons: usize = strikes
+            .windows(2)
+            .map(|pair| 2 * pair[0].iter().filter(|k| pair[1].contains(k)).count())
+            .sum();
+        assert_eq!(calendar.comparisons, expected_shared_comparisons);
+        assert_eq!(
+            calendar.passed,
+            (expected_shared_comparisons > 0).then_some(true)
+        );
     }
-    let refit = surface.with_carry(trial);
-    let mut premiums = premiums.into_iter();
-    for (j, book) in books.iter().enumerate() {
-        let expiry = refit.expiry(j).unwrap();
-        for q in &book.quotes {
-            let premium =
-                expiry.price(q.kind, q.strike)? - expiry.european_price(q.kind, q.strike)?;
-            let diff = (premium - premiums.next().unwrap().value()).abs();
-            assert!(
-                diff < q.tick.unwrap_or(chain.tick) * config.american.tolerance_ticks,
-                "{} {diff}",
-                q.strike
+
+    for (j, (expiry, book)) in surface.expiries().zip(&books).enumerate() {
+        assert_eq!(expiry.maturity(), book.maturity);
+        let discount = carry.discount_factors().unwrap()[j];
+        let prepaid = carry.prepaid_forwards().unwrap()[j];
+        assert!(discount > 0. && discount <= 1. + 1e-12);
+        assert!(prepaid > 0.);
+        assert_abs_diff_eq!(prepaid, expiry.forward() * discount, epsilon = 1e-9 * spot);
+        let published: f64 = carry
+            .dividends()
+            .unwrap()
+            .iter()
+            .filter(|e| e.latest <= book.maturity)
+            .map(|e| e.present_value)
+            .sum();
+        // The tree combines published cash payments with residual continuous carry.
+        let (yield_rate, dividends) = carry.tree_dividends(j);
+        let mut tree_pv = 0.;
+        for dividend in dividends {
+            tree_pv += dividend.amount * carry.interpolate(dividend.time)?.discount_factor.unwrap();
+        }
+        assert_abs_diff_eq!(tree_pv, published, epsilon = 1e-9 * spot);
+        assert_abs_diff_eq!(
+            prepaid,
+            spot * (-yield_rate * book.maturity).exp() - published,
+            epsilon = 1e-9 * spot
+        );
+
+        let pricer = expiry.pricer();
+        for &k in &strikes[j] {
+            let call = pricer.european_price(OptionKind::Call, k)?;
+            let put = pricer.european_price(OptionKind::Put, k)?;
+            assert_abs_diff_eq!(
+                call - put,
+                prepaid - discount * k,
+                epsilon = 1e-8 * (spot + k)
             );
+            for (kind, european, bound) in
+                [(OptionKind::Call, call, spot), (OptionKind::Put, put, k)]
+            {
+                assert!(european.is_finite() && european >= 0.);
+                let american = pricer.price(kind, k)?;
+                let premium = pricer.early_exercise_premium(kind, k)?;
+                assert!(american.is_finite() && premium.is_finite());
+                let eps = 1e-12 * (spot + k);
+                assert_abs_diff_eq!(american - european, premium, epsilon = eps);
+                assert!(premium >= -eps);
+                assert!(american >= kind.intrinsic(spot, k) - 1e-10 * (spot + k));
+                assert!(american <= bound + 1e-10 * bound);
+            }
         }
     }
     Ok(())

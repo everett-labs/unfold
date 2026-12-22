@@ -617,12 +617,9 @@ fn infeasible_coupled_extrapolation_restarts_from_the_raw_trial() -> Result<()> 
 fn coupled_certification_checks_the_strip_used_in_the_solve() -> Result<()> {
     let mut input = crate::spline_qp::tests::load_fixture("syn_american_discrete_div");
     // An unpaired deep ITM put isolates the strip check from the smile targets.
-    input
-        .expiries
-        .last_mut()
-        .unwrap()
-        .quotes
-        .push(crate::Quote::ask_only(OptionKind::Put, 200., 110.));
+    let mut put = crate::Quote::ask_only(OptionKind::Put, 200., 110.);
+    put.tick = Some(0.0001);
+    input.expiries.last_mut().unwrap().quotes.push(put);
     let fit = crate::unfold(&input)?;
     let chain = input.prepare()?;
     let config = FitConfig::default();
@@ -673,6 +670,57 @@ fn coupled_certification_checks_the_strip_used_in_the_solve() -> Result<()> {
                 .is_break(),
             factor < 1.
         );
+    }
+    Ok(())
+}
+
+#[test]
+fn carry_convergence_respects_an_unpaired_finer_tick() -> Result<()> {
+    let mut input = crate::spline_qp::tests::load_fixture("syn_american_discrete_div");
+    input.expiries.truncate(1);
+    let strike = 200.;
+    input.expiries[0]
+        .quotes
+        .push(crate::Quote::ask_only(OptionKind::Put, strike, 110.));
+    let surface = crate::unfold(&input)?.surface;
+    let config = FitConfig::default();
+    let tol = config.american.tolerance_ticks;
+    // Move prepaid inside the coarse budget, then hold the surface and strip fixed.
+    let carry = surface.carry();
+    let shifted = carry
+        .with_spot_prices(
+            &input.prepare()?,
+            carry.s0,
+            &[carry.a[0] - 0.5 * tol * input.tick],
+            &config.carry,
+        )
+        .unwrap();
+    let surface = surface.with_carry(shifted);
+    let verify = |tick| -> Result<Verification> {
+        let mut book = input.clone();
+        book.expiries[0].quotes.last_mut().unwrap().tick = tick;
+        let chain = book.prepare()?;
+        let mut calibration = Calibration {
+            chain: &chain,
+            name: "carry convergence",
+            config: &config,
+            selection: surface.resolved_quote_selection().to_vec(),
+            anchor: None,
+            calendar_cuts: Vec::new(),
+            timing: &mut Timing::default(),
+        };
+        let (source, _) = calibration.reprice(surface.clone())?;
+        calibration.verify(source.surface, &source.premiums, None, 0)
+    };
+    let coarse = verify(None)?;
+    assert!(coarse.converged(tol));
+    let parity = |c: &CarryCurve| strike * c.d[0] - c.a[0];
+    let delta = (parity(&coarse.trial) - parity(surface.carry())).abs();
+    assert!(delta > 0. && delta < 0.99 * tol * input.tick);
+    for factor in [0.99, 1.01] {
+        let fine = verify(Some(delta / (factor * tol)))?;
+        approx::assert_abs_diff_eq!(fine.carry_ticks, factor * tol, epsilon = 1e-6);
+        assert_eq!(fine.converged(tol), factor < 1.);
     }
     Ok(())
 }
