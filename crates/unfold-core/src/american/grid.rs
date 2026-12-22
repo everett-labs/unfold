@@ -17,6 +17,7 @@
 
 use super::ExerciseTree;
 use super::TreeInputs;
+use crate::carry::CashDividend;
 use crate::carry::TreeSchedule;
 use crate::interpolation::interp_clamped;
 
@@ -33,6 +34,7 @@ const EX_DATE_TOL: f64 = 1e-12;
 
 pub(super) struct Lattice {
     pub escrowed_spot: f64,
+    pub escrow_pv: f64,
     pub variance_dt: f64,
     pub min_log_jump: f64,
     pub steps: Vec<Step>,
@@ -58,6 +60,7 @@ pub(super) struct Step {
 /// Exercise at an ex-date between nodes. Discount and growth run only
 /// from the preceding node to the event.
 pub(super) struct ExDividend {
+    pub time: f64,
     pub discount: f64,
     pub growth: f64,
     pub pv_before: f64,
@@ -167,6 +170,7 @@ impl TreeInputs<'_> {
         }
         Lattice {
             escrowed_spot,
+            escrow_pv: pv,
             variance_dt,
             // Keep even the largest drift inside the up and down jumps.
             min_log_jump: (JUMP_DRIFT_MARGIN * max_log_growth + 1e-4).max(1e-4),
@@ -251,32 +255,8 @@ impl TreeInputs<'_> {
     }
 
     fn add_dividends(&mut self, levels: &[Level], steps: &mut [Step], pv: f64) {
-        // Escrow was computed at the original dates. Only the exercise
-        // schedule moves jumps out of the analytic last interval.
+        group_dividends(steps, &mut self.dividends);
         let nodes = &levels[..self.steps];
-        let cutoff = nodes[self.steps - 1].time;
-        for d in &mut self.dividends {
-            if d.time > cutoff + EX_DATE_TOL {
-                d.time = (cutoff - 1e-9).max(0.5 * cutoff);
-            }
-            // Snap from either side using the actual calendar grid. This
-            // also preserves exercise at the start of analytic continuation.
-            let i = nodes.partition_point(|p| p.time <= d.time + EX_DATE_TOL) - 1;
-            if d.time <= nodes[i].time + EX_DATE_TOL {
-                d.time = nodes[i].time;
-            }
-        }
-        // All payments at one effective date form a single jump. Group
-        // before valuing remaining cash so neither side sees a partial drop.
-        self.dividends.sort_by(|a, b| a.time.total_cmp(&b.time));
-        self.dividends.dedup_by(|next, first| {
-            if next.time > first.time + EX_DATE_TOL {
-                return false;
-            }
-            first.amount += next.amount;
-            true
-        });
-
         for (step, point) in steps.iter_mut().zip(nodes) {
             step.remaining_pv = self.remaining_pv(point.time, point.discount);
         }
@@ -305,6 +285,7 @@ impl TreeInputs<'_> {
             };
             let pv_after = self.remaining_pv(d.time, at_event);
             steps[i].events.push(ExDividend {
+                time: d.time,
                 discount,
                 growth,
                 pv_before: pv_after + d.amount,
@@ -312,4 +293,34 @@ impl TreeInputs<'_> {
             });
         }
     }
+}
+
+pub(super) fn group_dividends<T: Copy + std::ops::Add<Output = T>>(
+    steps: &[Step],
+    dividends: &mut Vec<CashDividend<T>>,
+) {
+    // Escrow was computed at the original dates. Only the exercise
+    // schedule moves jumps out of the analytic last interval.
+    let cutoff = steps[steps.len() - 1].time;
+    for d in dividends.iter_mut() {
+        if d.time > cutoff + EX_DATE_TOL {
+            d.time = (cutoff - 1e-9).max(0.5 * cutoff);
+        }
+        // Snap from either side using the actual calendar grid. This
+        // also preserves exercise at the start of analytic continuation.
+        let i = steps.partition_point(|p| p.time <= d.time + EX_DATE_TOL) - 1;
+        if d.time <= steps[i].time + EX_DATE_TOL {
+            d.time = steps[i].time;
+        }
+    }
+    // All payments at one effective date form a single jump. Group
+    // before valuing remaining cash so neither side sees a partial drop.
+    dividends.sort_by(|a, b| a.time.total_cmp(&b.time));
+    dividends.dedup_by(|next, first| {
+        if next.time > first.time + EX_DATE_TOL {
+            return false;
+        }
+        first.amount = first.amount + next.amount;
+        true
+    });
 }

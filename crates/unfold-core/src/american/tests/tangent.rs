@@ -46,6 +46,8 @@ struct Case {
     sigma: f64,
     steps: usize,
     earlier_variance: f64,
+    earlier_pv: f64,
+    payment_pv: f64,
     next_maturity: Option<f64>,
 }
 
@@ -58,6 +60,8 @@ const FUTURES: Case = Case {
     sigma: 0.23,
     steps: 12,
     earlier_variance: 0.0,
+    earlier_pv: 0.0,
+    payment_pv: 0.0,
     next_maturity: None,
 };
 
@@ -68,11 +72,11 @@ const SPOT: Case = Case {
     ..FUTURES
 };
 
-fn row(t: f64, f: f64, d: f64, spot: Option<f64>) -> ExpirySnapshot {
+fn row(t: f64, f: f64, d: f64, payment_pv: Option<f64>) -> ExpirySnapshot {
     // Restore all dependent carry columns after each bump. Spline fields are unused.
     serde_json::from_value(json!({
         "maturity": t, "forward": f, "prepaid_forward": f * d, "discount_factor": d,
-        "dividend_pv_step": spot.map(|_| 0.0),
+        "dividend_pv_step": payment_pv,
         "quote_selection": "all", "carry_source": {"kind": "joint_fit", "parity_pairs": 1},
         "width": 0.2, "breakpoints": [], "controls": [],
         "left_tail_alpha": 2.0, "right_tail_lambda": 1.0, "left_tail_put": 0.0
@@ -88,13 +92,14 @@ impl Case {
         };
         let mut rows = Vec::new();
         if self.spot.is_some() && self.maturity > 0.25 {
-            rows.push(row(0.25, 100.0, 0.98, self.spot));
+            rows.push(row(0.25, 100.0, 0.98, Some(self.earlier_pv)));
         }
         let expiry = rows.len();
-        rows.push(row(self.maturity, self.forward, self.discount, self.spot));
+        let payment_pv = self.spot.map(|_| self.payment_pv);
+        rows.push(row(self.maturity, self.forward, self.discount, payment_pv));
         if let Some(next) = self.next_maturity {
             // Keep the neighboring expiry fixed when bumping the target.
-            rows.push(row(next, 102.0, 0.94, self.spot));
+            rows.push(row(next, 102.0, 0.94, self.spot.map(|_| 0.0)));
         }
         let carry = CarryCurve::from_snapshot(spec, self.spot, &rows).unwrap();
         let times = [0.0, 0.25, self.maturity];
@@ -170,6 +175,14 @@ impl Case {
             }),
             None => assert_eq!(g.spot, 0.0, "{self:?} {kind:?} {strike}"),
         }
+        if self.payment_pv > 0.0 {
+            verify("payment_pv", g.payment_pv, 1e-5, &|h| Case {
+                payment_pv: self.payment_pv + h,
+                ..self
+            });
+        } else {
+            assert_eq!(g.payment_pv, 0.0, "{self:?} {kind:?} {strike}");
+        }
         g
     }
 
@@ -212,6 +225,7 @@ fn exercise_floor_replaces_the_premium_gradient() {
             assert_eq!((result.floor_active, result.price), (true, 10.0));
             let g = result.gradient;
             assert_eq!(g.spot, 0.0);
+            assert_eq!(g.payment_pv, 0.0);
             assert_eq!((g.forward, g.discount, g.volatility), (forward, 0.0, 0.0));
         }
 
@@ -348,8 +362,13 @@ fn spot_exercise_floors_replace_the_premium_gradient() {
         sigma: 0.003,
         ..SPOT
     };
+    let dividend = Case {
+        payment_pv: 5.0,
+        ..SPOT
+    };
     for (case, kind, k, floor, spot) in [
         (SPOT, Call, 90.0, 10.0, 1.0),
+        (dividend, Call, 90.0, 10.0, 1.0),
         (SPOT, Put, 110.0, 10.0, -1.0),
         (earlier, Call, 90.0, 0.98 * 10.0, 0.0),
     ] {
@@ -359,6 +378,7 @@ fn spot_exercise_floors_replace_the_premium_gradient() {
         assert_eq!((active.floor_active, active.price), (true, floor));
         let g = active.gradient;
         assert_eq!(g.spot, spot);
+        assert_eq!(g.payment_pv, 0.0);
         assert_eq!((g.forward, g.discount, g.volatility), (0.0, 0.0, 0.0));
         let premium = tangent.tree().price(kind, k, sigma).premium().value();
         let tie = tangent.price(kind, k, sigma, floor - premium);
@@ -379,7 +399,7 @@ fn tangent_uses_the_same_fitted_variance_clock_as_pricing() -> crate::Result<()>
     let mut expiries = Vec::new();
     for (t, sigma) in [(0.25, 0.25), (0.5, 0.22), (1.5, 0.2)] {
         let d = (-0.04_f64 * t).exp();
-        let carry = CarryCurve::from_snapshot(spec, spot, &[row(t, 100.0 / d, d, spot)])?;
+        let carry = CarryCurve::from_snapshot(spec, spot, &[row(t, 100.0 / d, d, Some(0.0))])?;
         let times = [0.0, t];
         let schedule = carry.tree_schedule(&times);
         let tree = ExerciseTree::from_carry(&carry, 0, Some(&schedule), None, 120);
@@ -409,5 +429,118 @@ fn tangent_uses_the_same_fitted_variance_clock_as_pricing() -> crate::Result<()>
     let iv = surface.expiry(2).unwrap().iv(110.0)?.unwrap();
     let fitted = market.for_expiry(2, 12).price(Put, 110.0, iv);
     assert!((calendar.tree().price(Put, 110.0, iv).american - fitted.american).abs() > 1e-8);
+    Ok(())
+}
+
+#[test]
+fn dividend_sensitivities_follow_the_effective_drop() {
+    // Move the same payment between nodes, within snapping tolerance of a
+    // node, and into the final interval priced analytically.
+    for earlier_variance in [0.016, 0.02 + 1e-14, 0.036] {
+        let case = Case {
+            earlier_variance,
+            earlier_pv: 1.0,
+            payment_pv: 5.0,
+            forward: 99.0,
+            ..SPOT
+        };
+        for kind in [Call, Put] {
+            assert!(case.check(kind, 101.0).payment_pv.abs() > 1e-4);
+        }
+    }
+    // The rounded endpoint lands on the next knot or just inside its span.
+    for next in [f64::from_bits(0.2_f64.to_bits() + 1), 0.5] {
+        Case {
+            maturity: 0.2,
+            next_maturity: Some(next),
+            steps: 75,
+            payment_pv: 5.0,
+            ..SPOT
+        }
+        .check(Put, 103.0);
+    }
+}
+
+#[test]
+fn only_the_current_expiry_payment_is_a_local_variable() {
+    let first = Case {
+        maturity: 0.25,
+        payment_pv: 4.0,
+        forward: 99.0,
+        ..SPOT
+    };
+    let later = Case {
+        earlier_pv: 4.0,
+        ..SPOT
+    };
+    assert!(first.check(Call, 95.0).payment_pv.abs() > 1e-4);
+    assert_eq!(later.check(Call, 95.0).payment_pv, 0.0);
+}
+
+#[test]
+fn merged_drop_keeps_the_current_payment_sensitivity() {
+    fn build(payment_pv: f64) -> Tangent {
+        let rows = [
+            row(0.25, 100.0, 0.98, Some(0.0)),
+            row(0.5, 99.0, 0.96, Some(1.0)),
+            row(1.0, 94.0, 0.94, Some(payment_pv)),
+        ];
+        let spec = ContractSpec::linear_spot(American);
+        let carry = CarryCurve::from_snapshot(spec, Some(100.0), &rows).unwrap();
+        // Both payments arrive after the last exercise node at t = 0.2.
+        let times = [0.0, 0.25, 0.5, 1.0];
+        let variances = [0.0, 0.025, 0.03, 0.04];
+        Tangent::from_carry(&carry, 2, Some((&times, &variances)), 2)
+    }
+
+    let premium = |pv| build(pv).tree().price(Call, 90.0, 0.08).premium().value();
+    let h = 1e-5;
+    let fd = (premium(5.0 + h) - premium(5.0 - h)) / (2.0 * h);
+    let above_floor = 100.0 - 90.0 + 1.0;
+    let result = build(5.0).price(Call, 90.0, 0.08, above_floor);
+    assert!(fd.abs() > 1e-4);
+    assert!((result.gradient.payment_pv - fd).abs() < 2e-7);
+}
+
+#[test]
+fn payment_affects_the_prepaid_path_even_when_escrow_is_rejected() {
+    // The prepaid forward still includes the payment above the 80% escrow limit.
+    for payment_pv in [5.0, 75.0, 81.0] {
+        let case = Case { payment_pv, ..SPOT };
+        assert!(case.check(Put, 110.0).payment_pv.abs() > 1e-4);
+    }
+}
+
+#[test]
+fn midpoint_rounded_to_previous_expiry_still_belongs_to_current_payment() {
+    let case = Case {
+        maturity: f64::from_bits(0.25_f64.to_bits() + 1),
+        earlier_variance: 0.039,
+        payment_pv: 5.0,
+        ..SPOT
+    };
+    assert!(case.check(Put, 110.0).payment_pv.abs() > 1e-4);
+}
+
+#[test]
+fn fitted_dividend_surface_matches_scalar_pricing() -> crate::Result<()> {
+    let chain = crate::spline_qp::tests::load_fixture("syn_american_discrete_div");
+    let surface = unfold(&chain)?.surface;
+    let maturity = surface.expiry(1).unwrap().maturity();
+    let dividends = surface.carry().dividends().unwrap();
+    assert!(dividends.iter().any(|event| event.latest == maturity));
+    let market = TreeMarket::new(surface.carry(), &surface);
+    for j in [1, 4] {
+        let tree = market.for_expiry(j, 12);
+        let tangent = market.tangent_for_expiry(j, 12);
+        for kind in [Call, Put] {
+            let k = if kind == Call { 95.0 } else { 110.0 };
+            let sigma = surface.expiry(j).unwrap().iv(k)?.unwrap();
+            let black = black_price(kind, tree.forward, k, tree.maturity, sigma, tree.discount);
+            let result = tangent.price(kind, k, sigma, black);
+            let ordinary = tree.price(kind, k, sigma);
+            assert_abs_diff_eq!(result.price, ordinary.american, epsilon = 1e-12);
+        }
+    }
     Ok(())
 }
