@@ -255,6 +255,10 @@ impl Surface {
     }
     #[cfg_attr(not(test), expect(dead_code))]
     pub(super) fn shift_clock(mut self, j: usize, call: NormalizedCall) -> Self {
+        assert!(
+            j < self.n_expiries(),
+            "shift_clock expiry index {j} out of range"
+        );
         self.t_knots_all.clear();
         self.clock(Some((j, call)));
         self

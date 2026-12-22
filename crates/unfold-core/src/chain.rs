@@ -679,6 +679,10 @@ impl PreparedChain<'_> {
     /// Compact a delivery's row indices without losing original error indices.
     #[cfg_attr(not(test), expect(dead_code))]
     pub(crate) fn delivery_block(&self, members: &[usize]) -> Self {
+        assert!(
+            !members.is_empty(),
+            "delivery_block requires at least one expiry"
+        );
         let mut rows = vec![];
         let mut pairs = vec![];
         let mut expiries = vec![];
@@ -822,6 +826,7 @@ fn delivery_blocks_preserve_quote_identity_after_maturity_sort() -> Result<()> {
     let books = [(0.4, "B"), (0.1, "A"), (0.3, "A"), (0.2, "B")].map(|(t, id)| {
         let k = 100. + 10. * t;
         let mut e = ExpiryQuotes::new(t, vec![Quote::put(k, 2., 3.), Quote::call(k, 3., 4.)]);
+        e.quotes.push(Quote::call(k + 5., 1., 2.));
         e.delivery = Some(id.into());
         e.public_forward = Some(k + 1.);
         e
@@ -830,20 +835,24 @@ fn delivery_blocks_preserve_quote_identity_after_maturity_sort() -> Result<()> {
     let chain = input.prepare()?;
     for (members, indices) in [([0, 2], [1, 2]), ([1, 3], [3, 0])] {
         let block = chain.delivery_block(&members);
-        assert_eq!(block.rows.len(), 4);
+        assert_eq!(block.rows.len(), 6);
+        assert_eq!(block.calendar.groups().len(), 1);
+        assert_eq!(block.calendar.group_of(0).expiries(), &[0, 1]);
+        let [pair]: [_; 1] = block.calendar.pairs().try_into().unwrap();
+        assert_eq!((pair.earlier(), pair.later()), (0, 1));
         for (j, index) in indices.into_iter().enumerate() {
             let book = &input.expiries[index];
             let e = &block.expiries[j];
             assert_eq!((e.input_index, e.maturity), (index, book.maturity));
             assert_eq!(e.delivery, book.delivery.as_deref());
             assert_eq!(e.public_forward, book.public_forward);
-            let (put, call) = (2 * j, 2 * j + 1);
-            assert_eq!(e.rows, put..call + 1);
-            for (i, other) in [(put, call), (call, put)] {
+            let (put, call, unmatched) = (3 * j, 3 * j + 1, 3 * j + 2);
+            assert_eq!(e.rows, put..unmatched + 1);
+            for (i, other) in [(put, Some(call)), (call, Some(put)), (unmatched, None)] {
                 let r = &block.rows[i];
                 let q = &book.quotes[i - put];
                 assert_eq!((r.kind, r.strike), (q.kind, q.strike));
-                assert_eq!(r.opposite, Some(other));
+                assert_eq!(r.opposite, other);
             }
             let [pair]: [_; 1] = block.pairs[j].as_slice().try_into().unwrap();
             assert_eq!(pair.strike, book.quotes[0].strike);

@@ -199,7 +199,8 @@ impl Qp {
     // Density wing slacks use absolute coordinates even when spline
     // controls are increments. Subtract the old positive-part cost.
     pub fn wing_penalty(&mut self, excess: Row, weight: f64) {
-        self.reference_cost += weight * excess.const_term.max(0.).powi(2);
+        let accepted = excess.const_term + excess.reference_delta;
+        self.reference_cost += weight * accepted.max(0.).powi(2);
         let u = self.var();
         self.le(excess, u.clone());
         self.penalty(u, weight);
@@ -344,6 +345,11 @@ impl Qp {
         let (mut x, status) = qp.solve(tol)?;
         for (v, s) in x.iter_mut().zip(scales) {
             *v *= s;
+        }
+        if !x.iter().all(|v| v.is_finite()) {
+            bail!(UnfoldError::solver_failure(
+                "nonfinite equilibrated solution"
+            ));
         }
         Ok((x, status))
     }
@@ -630,6 +636,12 @@ fn regularizer_measures_change_from_before_mandatory_moves() {
         let (l, r) = ((1. - a).max(0.), (b - 1.).max(0.));
         let cost = 3. * z + 4. * (2. + z).powi(2) + 5. * l * l + 6. * r * r;
         assert_eq!(change(&[a, b, l, r, 1.]), cost - baseline);
+    }
+
+    for (accepted, step, slack, expected) in [(1., 2., 0., -5.), (-1., -2., 1., 5.)] {
+        let mut qp = Qp::default();
+        qp.wing_penalty(Row::constant(accepted) - Row::fixed_step(step), 5.);
+        assert_eq!(qp.regularizer()(&[slack]), expected);
     }
 }
 

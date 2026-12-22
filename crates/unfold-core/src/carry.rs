@@ -421,6 +421,12 @@ impl CarryCurve {
         d: Vec<f64>,
         steps: Vec<f64>,
     ) -> Result<Self> {
+        let n = self.times.len();
+        if f.len() != n || d.len() != n || chain.expiries.len() != n {
+            exn::bail!(UnfoldError::invalid_input(
+                "trial carry expiry count mismatch"
+            ));
+        }
         let prepaid = f.iter().zip(&d).map(|(f, d)| f * d).collect();
         linear_curve(
             chain,
@@ -1390,8 +1396,11 @@ mod tests {
         assert_eq!(expiry, 1);
         assert_abs_diff_eq!(d, 0.99, epsilon = 1e-12);
         assert_abs_diff_eq!(pv, 2., epsilon = 1e-12);
-        let (prepaid_cap, dividend_cap) = CarryCurve::caps(0.5);
-        assert!(98. <= 100. * prepaid_cap && pv <= 100. * dividend_cap);
+        for (t, prepaid, dividend) in [(0.5, 0.01_f64.exp(), 0.15), (1., 0.02_f64.exp(), 0.25)] {
+            let (prepaid_cap, dividend_cap) = CarryCurve::caps(t);
+            assert_abs_diff_eq!(prepaid_cap, prepaid, epsilon = 1e-12);
+            assert_abs_diff_eq!(dividend_cap, dividend, epsilon = 1e-12);
+        }
         let carry = super::estimate_carry(&chain, None, &cfg)?;
         let forwards = vec![100., 98. / d, 98. / d];
         let trial = carry.trial(&chain, 100., forwards, vec![1., d, d], vec![0., pv, 0.])?;
