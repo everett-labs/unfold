@@ -33,19 +33,34 @@ use crate::error::UnfoldError;
 #[derive(Clone, Debug, Default)]
 pub struct Row {
     const_term: f64,
+    // Value at the accepted iterate minus the value at zero solver step.
+    // A mandatory move changes the latter even without a free variable.
+    reference_delta: f64,
     terms: Vec<(usize, f64)>,
 }
 impl Row {
+    #[cfg_attr(not(test), expect(dead_code))]
+    pub fn has_terms(&self) -> bool {
+        !self.terms.is_empty()
+    }
     pub fn constant(value: f64) -> Self {
         Self {
             const_term: value,
+            ..Self::default()
+        }
+    }
+    #[cfg_attr(not(test), expect(dead_code))]
+    pub fn fixed_step(value: f64) -> Self {
+        Self {
+            const_term: value,
+            reference_delta: -value,
             terms: vec![],
         }
     }
     pub fn var(index: usize) -> Self {
         Self {
-            const_term: 0.,
             terms: vec![(index, 1.)],
+            ..Self::default()
         }
     }
     // Derivatives and put parity reuse variables. Combine like terms
@@ -73,6 +88,7 @@ impl Add for Row {
     type Output = Self;
     fn add(mut self, other: Self) -> Self {
         self.const_term += other.const_term;
+        self.reference_delta += other.reference_delta;
         self.terms.extend(other.terms);
         self
     }
@@ -87,6 +103,7 @@ impl Mul<f64> for Row {
     type Output = Self;
     fn mul(mut self, x: f64) -> Self {
         self.const_term *= x;
+        self.reference_delta *= x;
         for (_, v) in &mut self.terms {
             *v *= x;
         }
@@ -94,7 +111,7 @@ impl Mul<f64> for Row {
     }
 }
 
-#[derive(Default)]
+#[derive(Default, Clone)]
 struct Entries {
     rows: Vec<usize>,
     cols: Vec<usize>,
@@ -108,20 +125,86 @@ impl Entries {
             self.values.push(v);
         }
     }
-    fn matrix(self, m: usize, n: usize) -> CscMatrix<f64> {
-        CscMatrix::new_from_triplets(m, n, self.rows, self.cols, self.values)
+    // Aggregate in insertion order. Quote outer products repeatedly hit
+    // the same small spline and carry blocks. Bucket by column first,
+    // then sort only the distinct row indices in each column.
+    fn matrix(&self, m: usize, n: usize) -> CscMatrix<f64> {
+        let mut offsets = vec![0usize; n + 1];
+        for &j in &self.cols {
+            offsets[j] += 1;
+        }
+        let mut next = 0;
+        for count in &mut offsets {
+            let len = *count;
+            *count = next;
+            next += len;
+        }
+        let mut entries = vec![(0, 0.); next];
+        for ((&i, &j), &v) in self.rows.iter().zip(&self.cols).zip(&self.values) {
+            entries[offsets[j]] = (i, v);
+            offsets[j] += 1;
+        }
+        let mut rows = Vec::new();
+        let mut values = Vec::new();
+        let mut sums = vec![None; m];
+        let mut start = 0;
+        for end in &mut offsets[..n] {
+            let first = rows.len();
+            for &(i, v) in &entries[start..*end] {
+                if sums[i].is_none() {
+                    rows.push(i);
+                }
+                *sums[i].get_or_insert(0.) += v;
+            }
+            rows[first..].sort_unstable();
+            values.extend(rows[first..].iter().map(|&i| sums[i].take().unwrap()));
+            start = *end;
+            *end = first;
+        }
+        offsets[n] = rows.len();
+        CscMatrix::new(m, n, offsets, rows, values)
     }
 }
 
-#[derive(Default)]
+#[derive(Default, Clone)]
 pub struct Qp {
     linear: Vec<f64>,
     var_expiry: Vec<Option<usize>>,
     hessian: Entries,
     inequalities: Vec<Row>,
+    reference_cost: f64,
 }
 
 impl Qp {
+    // Freeze R(x) - R(accepted) before introducing quote slacks. The
+    // solver omits R(0), so reference_cost tracks R(accepted) - R(0).
+    #[cfg_attr(not(test), expect(dead_code))]
+    pub fn regularizer(&self) -> impl Fn(&[f64]) -> f64 + use<> {
+        let q = self.linear.clone();
+        let reference = self.reference_cost;
+        let h = self
+            .hessian
+            .rows
+            .iter()
+            .zip(&self.hessian.cols)
+            .zip(&self.hessian.values)
+            .map(|((&i, &j), &v)| (i, j, if i == j { v * 0.5 } else { v }))
+            .collect::<Vec<_>>();
+        move |x| {
+            -reference
+                + q.iter().zip(x).map(|(a, b)| a * b).sum::<f64>()
+                + h.iter().map(|&(i, j, v)| v * x[i] * x[j]).sum::<f64>()
+        }
+    }
+    // Density wing slacks use absolute coordinates even when spline
+    // controls are increments. Subtract the old positive-part cost.
+    pub fn wing_penalty(&mut self, excess: Row, weight: f64) {
+        let accepted = excess.const_term + excess.reference_delta;
+        self.reference_cost += weight * accepted.max(0.).powi(2);
+        let u = self.var();
+        self.le(excess, u.clone());
+        self.penalty(u, weight);
+    }
     pub fn num_vars(&self) -> usize {
         self.linear.len()
     }
@@ -167,13 +250,19 @@ impl Qp {
         self.inequalities.push(row * -scale);
     }
     pub fn cost(&mut self, row: &Row, w: f64) {
+        self.reference_cost += w * row.reference_delta;
+        self.add_linear_terms(row, w);
+    }
+    fn add_linear_terms(&mut self, row: &Row, w: f64) {
         for &(j, v) in &row.terms {
             self.linear[j] += v * w;
         }
     }
     pub fn penalty(&mut self, row: Row, w: f64) {
         let row = row.canonical();
-        self.cost(&row, 2. * w * row.const_term);
+        let delta = row.reference_delta;
+        self.reference_cost += w * delta * (2. * row.const_term + delta);
+        self.add_linear_terms(&row, 2. * w * row.const_term);
         for (start, &(i, a)) in row.terms.iter().enumerate() {
             for &(j, b) in &row.terms[start..] {
                 self.hessian.push(i, j, 2. * w * a * b);
@@ -220,6 +309,51 @@ impl Qp {
             .with_expiry_indices(vars.filter_map(|j| self.owner(j)))
     }
 
+    // A second coordinate system for ill-conditioned joint problems.
+    // With x = S y transform the complete objective and every inequality.
+    // RHS scaling and the physical feasibility tolerances are unchanged.
+    #[cfg_attr(not(test), expect(dead_code))]
+    pub fn equilibrated(&self, tol: f64) -> Result<(Vec<f64>, SolverStatus)> {
+        let mut norm = vec![0_f64; self.linear.len()];
+        let mut qp = self.clone();
+        let h = &mut qp.hessian;
+        for ((&i, &j), &v) in h.rows.iter().zip(&h.cols).zip(&h.values) {
+            if i == j {
+                norm[i] += v.abs();
+            }
+        }
+        for row in &qp.inequalities {
+            for &(i, v) in &row.terms {
+                norm[i] += (v / row.const_term.abs().max(1.)).powi(2);
+            }
+        }
+        let scales = norm
+            .iter()
+            .map(|v| v.sqrt().clamp(1e-4, 1e4).recip())
+            .collect::<Vec<_>>();
+        for ((&i, &j), v) in h.rows.iter().zip(&h.cols).zip(&mut h.values) {
+            *v *= scales[i] * scales[j];
+        }
+        for row in &mut qp.inequalities {
+            for (i, v) in &mut row.terms {
+                *v *= scales[*i];
+            }
+        }
+        for (v, s) in qp.linear.iter_mut().zip(&scales) {
+            *v *= s;
+        }
+        let (mut x, status) = qp.solve(tol)?;
+        for (v, s) in x.iter_mut().zip(scales) {
+            *v *= s;
+        }
+        if !x.iter().all(|v| v.is_finite()) {
+            bail!(UnfoldError::solver_failure(
+                "nonfinite equilibrated solution"
+            ));
+        }
+        Ok((x, status))
+    }
+
     pub fn solve(&self, tol: f64) -> Result<(Vec<f64>, SolverStatus)> {
         let n = self.linear.len();
         let mut a = Entries::default();
@@ -244,13 +378,7 @@ impl Qp {
         {
             bail!(self.nonfinite_error(&a, &rhs));
         }
-        let p = CscMatrix::new_from_triplets(
-            n,
-            n,
-            self.hessian.rows.clone(),
-            self.hessian.cols.clone(),
-            self.hessian.values.clone(),
-        );
+        let p = self.hessian.matrix(n, n);
         let constraints = a.matrix(rhs.len(), n);
         let cones = [NonnegativeConeT(self.inequalities.len())];
         let settings = DefaultSettings {
@@ -483,5 +611,76 @@ impl Qp {
             }
         }
         bail!(UnfoldError::solver_failure("Huber probe did not converge"))
+    }
+}
+
+#[test]
+fn regularizer_measures_change_from_before_mandatory_moves() {
+    let mut qp = Qp::default();
+    let (x, y) = (qp.var(), qp.var());
+    let fixed = Row::fixed_step(0.5);
+    assert!(!fixed.has_terms());
+    let moved = x.clone() + (fixed - y.clone()) * 2.;
+    assert!(moved.has_terms());
+    qp.cost(&moved, 3.);
+    qp.penalty(Row::constant(2.) + moved, 4.);
+    qp.wing_penalty(Row::constant(1.) - x, 5.);
+    qp.wing_penalty(y - Row::constant(1.), 6.);
+    let change = qp.regularizer();
+    let slack = qp.var();
+    qp.penalty(slack, 100.);
+
+    let baseline = 4. * 2_f64.powi(2) + 5.;
+    for (a, b) in [(0_f64, 0_f64), (2., 1.5), (-1., 0.5)] {
+        let z = a + 2. * (0.5 - b);
+        let (l, r) = ((1. - a).max(0.), (b - 1.).max(0.));
+        let cost = 3. * z + 4. * (2. + z).powi(2) + 5. * l * l + 6. * r * r;
+        assert_eq!(change(&[a, b, l, r, 1.]), cost - baseline);
+    }
+
+    for (accepted, step, slack, expected) in [(1., 2., 0., -5.), (-1., -2., 1., 5.)] {
+        let mut qp = Qp::default();
+        qp.wing_penalty(Row::constant(accepted) - Row::fixed_step(step), 5.);
+        assert_eq!(qp.regularizer()(&[slack]), expected);
+    }
+}
+
+#[test]
+fn equilibrated_solve_preserves_constrained_optimum() -> Result<()> {
+    let mut qp = Qp::default();
+    let (a, b) = (qp.var() * 1e3, qp.var() * 1e-3);
+    qp.penalty(a.clone() + b.clone() - Row::constant(5.), 1.);
+    qp.penalty(a.clone() - b.clone() - Row::constant(0.5), 2.);
+    qp.le(a + b * 3., Row::constant(5.));
+    // At (2, 1) the gradient is -2 times the active constraint normal.
+    for x in [qp.solve(1e-9)?.0, qp.equilibrated(1e-9)?.0] {
+        approx::assert_abs_diff_eq!(x[0] * 1e3, 2., epsilon = 1e-6);
+        approx::assert_abs_diff_eq!(x[1] * 1e-3, 1., epsilon = 1e-6);
+    }
+    Ok(())
+}
+
+#[test]
+fn sparse_assembly_matches_clarabel_triplets() {
+    let compare = |m, n, entries: &Entries| {
+        let Entries { rows, cols, values } = entries.clone();
+        let expected = CscMatrix::new_from_triplets(m, n, rows, cols, values);
+        assert_eq!(entries.matrix(m, n), expected);
+    };
+    let mut shuffled = Entries {
+        rows: vec![3, 2, 3, 0, 2, 3, 2, 0],
+        cols: vec![2, 2, 0, 2, 2, 2, 2, 0],
+        values: vec![4., 1e16, 1., 5., 1. / 3., -4., -1e16, 2.],
+    };
+    compare(4, 5, &shuffled);
+    // Cancel the large terms at (2, 2) before adding the fraction.
+    shuffled.values.swap(4, 6);
+    compare(4, 5, &shuffled);
+    shuffled.rows.reverse();
+    shuffled.cols.reverse();
+    shuffled.values.reverse();
+    compare(4, 5, &shuffled);
+    for (m, n) in [(0, 0), (0, 3), (3, 0), (3, 4)] {
+        compare(m, n, &Entries::default());
     }
 }

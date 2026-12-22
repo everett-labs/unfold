@@ -23,6 +23,7 @@ use crate::chain::OptionKind;
 use crate::prices::NormalizedCall;
 
 pub(crate) const MIN_VARIANCE: f64 = 1e-16;
+pub(crate) const INVERSION_MARGIN: f64 = 1e-14;
 const INV_SQRT_2PI: f64 = 0.3989422804014327; // 1 / sqrt(2 * pi)
 
 /// Standard normal probability density function `phi(x)`.
@@ -136,7 +137,7 @@ pub(crate) fn implied_s_from_time_value(x: f64, target: f64) -> f64 {
     if (-1e-14..=0.0).contains(&target) {
         return 0.0;
     }
-    if !(target > 0.0 && target < upper - 1e-14) {
+    if !(target > 0.0 && target < upper - INVERSION_MARGIN) {
         return f64::NAN;
     }
 
