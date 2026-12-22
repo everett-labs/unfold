@@ -15,6 +15,7 @@
 //! Fit a stiff single-expiry distribution, then jointly estimate smooth
 //! densities with continuous calendar constraints on each delivery.
 
+pub(crate) mod direct;
 mod grid;
 mod qp;
 mod quotes;
@@ -141,6 +142,7 @@ impl SplineConfig {
     }
 }
 
+#[derive(Default)]
 pub(crate) struct SplineSolution {
     curves: Vec<Curve>,
     widths: Vec<f64>,
@@ -176,14 +178,14 @@ pub(crate) struct Probe<'a> {
 }
 
 impl<'a> Probe<'a> {
-    pub(crate) fn fit(
+    pub(crate) fn fit<'p>(
         chain: &'a PreparedChain<'a>,
         carry: &'a CarryCurve,
-        premiums: ExercisePremiums<'_>,
+        pilot: impl Into<quotes::Pilot<'p>>,
         cfg: &'a SplineConfig,
         selection: &[ResolvedQuoteSelection],
     ) -> Result<Self> {
-        let obs = quotes::observations(chain, carry, premiums, selection, cfg)?;
+        let obs = quotes::observations(chain, carry, pilot, selection, cfg)?;
         // Validate every grid before probing, so a solver failure cannot
         // mask invalid intervals in a later delivery.
         let ticks = obs
@@ -270,6 +272,17 @@ impl<'a> Probe<'a> {
         calendar_cuts: &mut Vec<CalendarCut>,
         surface: impl Fn(SplineSolution, CarryCurve) -> Surface,
     ) -> Result<(Surface, SolverStatus, TerminalPrices)> {
+        self.program(anchor, previous, calendar_cuts, &surface, None)
+    }
+
+    fn program(
+        &self,
+        anchor: Option<&Surface>,
+        previous: Option<&Surface>,
+        calendar_cuts: &mut Vec<CalendarCut>,
+        surface: &impl Fn(SplineSolution, CarryCurve) -> Surface,
+        mut step: Option<&mut direct::Step<'_>>,
+    ) -> Result<(Surface, SolverStatus, TerminalPrices)> {
         let probe = &self.curves;
         let obs = &self.observations;
         let carry = self.carry;
@@ -305,7 +318,8 @@ impl<'a> Probe<'a> {
                     0.
                 };
                 let start = qp.num_vars();
-                let basis = Basis::around(&mut qp, pilot, tick, margin);
+                let center = step.as_ref().map_or(pilot, |s| s.current.curve(j));
+                let basis = Basis::around(&mut qp, center, tick, margin);
                 let sparse = if self.chain.spec.is_american() || cfg.density_smooth == 0. {
                     SparseSmoothing::Off
                 } else if carry.calendar.group_of(j).expiries().len() > 1 {
@@ -335,6 +349,9 @@ impl<'a> Probe<'a> {
                             weight / scale.powi(2),
                         );
                     }
+                }
+                if step.is_some() {
+                    return basis;
                 }
                 for (o, weight) in obs[j].rows.iter().zip(weights) {
                     o.loss(
@@ -409,6 +426,9 @@ impl<'a> Probe<'a> {
         for cut in calendar_cuts.iter() {
             compare(&mut qp, cut.pair, cut.x);
         }
+        if let Some(s) = step.as_mut() {
+            s.build(&mut qp, &bases, &mut pending)?;
+        }
         if cfg.max_cal_refinements == 0 {
             // No later active-set pass is available to expand these rows.
             for loss in pending.drain(..) {
@@ -418,6 +438,10 @@ impl<'a> Probe<'a> {
         for round in 0..=cfg.max_cal_refinements {
             let (solution, status) = qp
                 .solve(cfg.solver_tol)
+                .or_else(|err| match step {
+                    Some(_) => qp.equilibrated(cfg.solver_tol),
+                    None => Err(err),
+                })
                 .with_context(|| format!("joint distribution solve {round}"))?;
             let curves = bases.iter().map(|b| b.solve(&solution)).collect::<Vec<_>>();
             let mut cuts = expand_outside(&mut qp, &mut pending, &solution);
@@ -431,14 +455,20 @@ impl<'a> Probe<'a> {
                         );
                     }
                     compare(&mut qp, pair, x);
-                    calendar_cuts.push(CalendarCut { pair, x });
+                    if cfg.max_cal_refinements > 0 {
+                        calendar_cuts.push(CalendarCut { pair, x });
+                    }
                     cuts += 1;
                 }
             }
             if cuts > 0 && cfg.max_cal_refinements > 0 {
                 continue;
             }
-            let candidate = surface(SplineSolution::new(curves, obs), carry.clone());
+            let next = match step.as_mut() {
+                Some(s) => s.decode(&solution)?,
+                None => carry.clone(),
+            };
+            let candidate = surface(SplineSolution::new(curves, obs), next);
             // Exercise depends on the final smile and ATM variance clock.
             // Reprice only after the quote and continuous-calendar cuts settle.
             if cfg.max_cal_refinements == 0

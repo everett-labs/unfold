@@ -18,6 +18,7 @@
 use exn::bail;
 
 use super::Curve;
+use super::ExercisePremiums;
 use super::SplineConfig;
 use super::qp::Qp;
 use super::qp::Row;
@@ -34,7 +35,6 @@ use crate::interpolation::smoothstep;
 use crate::prices::ContinuationEvidence;
 use crate::prices::EuropeanCall;
 use crate::prices::EuropeanPrice;
-use crate::prices::ExercisePremiums;
 use crate::prices::RawPrice;
 
 pub(super) struct Observation {
@@ -135,13 +135,29 @@ impl LocalWidth {
     }
 }
 
-pub(super) fn observations(
+// Only the direct pilot keeps paired quotes deep in the exercise region.
+pub(crate) enum Pilot<'a> {
+    Standard(ExercisePremiums<'a>),
+    Direct,
+}
+
+impl<'a> From<ExercisePremiums<'a>> for Pilot<'a> {
+    fn from(premiums: ExercisePremiums<'a>) -> Self {
+        Self::Standard(premiums)
+    }
+}
+
+pub(super) fn observations<'a>(
     chain: &PreparedChain<'_>,
     carry: &CarryCurve,
-    premiums: ExercisePremiums<'_>,
+    pilot: impl Into<Pilot<'a>>,
     selection: &[ResolvedQuoteSelection],
     cfg: &SplineConfig,
 ) -> Result<Vec<ExpiryObservations>> {
+    let (premiums, direct) = match pilot.into() {
+        Pilot::Standard(premiums) => (premiums, false),
+        Pilot::Direct => (ExercisePremiums::Unstripped, true),
+    };
     let upfront_american = chain.spec.is_american() && !chain.spec.is_futures_style_margin();
     let stripped = matches!(premiums, ExercisePremiums::Adjusted { .. });
     let samples = chain
@@ -162,7 +178,8 @@ pub(super) fn observations(
                     }
                     // Stripping a premium cannot recover continuation from
                     // an exercise-dominated price. Daily margin has no discount.
-                    if upfront_american && row.kind.is_itm_beyond(x, 0.03) {
+                    let paired = direct && row.opposite.is_some();
+                    if upfront_american && !paired && row.kind.is_itm_beyond(x, 0.03) {
                         return None;
                     }
                     let evidence = ContinuationEvidence::new(row, floor.as_ref());
@@ -178,6 +195,12 @@ pub(super) fn observations(
                     if bid.is_none() && ask.is_none() {
                         return None;
                     }
+                    let noise = if direct && upfront_american {
+                        let depth = row.kind.intrinsic(1., x) * scale;
+                        evidence.noise.hypot(0.08 * depth)
+                    } else {
+                        evidence.noise
+                    };
                     let mid = evidence.spread.map(|s| s.midpoint());
                     let midpoint = evidence.midpoint.map(|(m, w)| (target(m), w));
                     let time_value = mid.map(|m| {
@@ -202,7 +225,7 @@ pub(super) fn observations(
                             bid,
                             ask,
                             midpoint,
-                            noise: evidence.noise,
+                            noise,
                             conflict: 0.,
                         },
                         time_value,

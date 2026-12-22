@@ -677,7 +677,6 @@ pub(crate) struct PreparedChain<'a> {
 
 impl PreparedChain<'_> {
     /// Compact a delivery's row indices without losing original error indices.
-    #[cfg_attr(not(test), expect(dead_code))]
     pub(crate) fn delivery_block(&self, members: &[usize]) -> Self {
         assert!(
             !members.is_empty(),

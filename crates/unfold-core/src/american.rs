@@ -18,8 +18,6 @@
 
 mod grid;
 mod rollback;
-// The fixed-clock tangent has no calibration caller yet.
-#[cfg_attr(not(test), expect(dead_code))]
 mod tangent;
 
 use std::alloc::Layout;
@@ -37,6 +35,17 @@ use crate::prices::ContractPrice;
 use crate::spline_qp::Surface;
 use crate::validation::positive;
 
+/// Calibration strategy for American option chains.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum AmericanSolver {
+    /// Alternate stripping early exercise premiums and refitting carry and the smile.
+    #[default]
+    Stripped,
+    /// Fit carry and the smile jointly to raw American quotes using sequential
+    /// quadratic programming. Currently supports futures only. Spot support will follow.
+    Direct,
+}
+
 /// Early exercise premium estimation for American contracts.
 ///
 /// [`Expiry::price`](crate::Expiry::price) uses the same minimum tree size as
@@ -44,12 +53,15 @@ use crate::validation::positive;
 /// [`Pricer::with_min_tree_steps`](crate::Pricer::with_min_tree_steps).
 #[derive(Debug, Clone)]
 pub struct AmericanConfig {
-    /// Maximum early exercise adjustment passes after the initial fit (default `40`).
+    /// Calibration method (default [`AmericanSolver::Stripped`]).
+    pub solver: AmericanSolver,
+    /// Maximum calibration passes after the initial fit (default `40`).
     /// Must be positive and less than `usize::MAX`. At least two passes are
     /// needed for convergence. Exhaustion returns a solver failure.
     pub max_iterations: usize,
     /// Strictly positive tolerance in each quote's ticks (default `0.1`).
-    /// Both premiums and carry must converge and pass a fresh check after certification.
+    /// `Stripped` rechecks premiums and carry after certification.
+    /// `Direct` checks convergence of the joint fit.
     pub tolerance_ticks: f64,
     /// Minimum binomial tree size (default `75`, minimum `2`).
     /// Long-dated spot contracts may use more steps.
@@ -59,6 +71,7 @@ pub struct AmericanConfig {
 impl Default for AmericanConfig {
     fn default() -> Self {
         Self {
+            solver: AmericanSolver::default(),
             max_iterations: 40,
             tolerance_ticks: 0.1,
             min_tree_steps: 75,
@@ -140,7 +153,6 @@ impl<'a> TreeMarket<'a> {
         )
     }
 
-    #[cfg_attr(not(test), expect(dead_code))]
     pub(crate) fn tangent_for_expiry(&self, j: usize, min_steps: usize) -> tangent::Tangent {
         tangent::Tangent::from_carry(self.carry, j, self.variance_clock(j), min_steps)
     }

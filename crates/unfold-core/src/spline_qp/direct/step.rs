@@ -1,0 +1,418 @@
+// Copyright 2026 Everett Labs Developers
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+use quotes::PendingLoss;
+
+use super::*;
+use crate::american::TreeMarket;
+use crate::black::norm_cdf;
+use crate::carry::CarrySource::JointFit;
+
+struct DecodedCarry {
+    forward: f64,
+    discount: Vec<f64>,
+}
+impl DecodedCarry {
+    fn bounded(mut self, monotone: bool, bounds: &[(f64, f64)]) -> Result<Self> {
+        const TOL: f64 = 1e-4;
+        let (mut previous, mut raw_previous) = (1., 1.);
+        for (j, d) in self.discount.iter_mut().enumerate() {
+            let f = self.forward;
+            if !f.is_finite() || f <= 0. || !d.is_finite() || *d <= 0. {
+                bail!(UnfoldError::solver_failure("invalid carry level"));
+            }
+            let (lo, hi) = bounds[j];
+            let upper = if monotone { hi.min(previous) } else { hi };
+            if lo > upper
+                || *d < lo - TOL
+                || *d > upper + TOL
+                || monotone && *d > raw_previous + TOL
+            {
+                bail!(UnfoldError::solver_failure("discount outside bounds"));
+            }
+            raw_previous = *d;
+            *d = d.clamp(lo, upper);
+            previous = *d;
+        }
+        Ok(self)
+    }
+}
+
+struct QuoteModel<'a> {
+    row: &'a crate::chain::Row,
+    value: f64,
+    movement: Row,
+    target: f64,
+    // A bid-only violation is positive below the limit.
+    scale: f64,
+}
+
+impl QuoteModel<'_> {
+    fn change(&self, value: f64) -> f64 {
+        let loss = |price: f64| {
+            let r = (price - self.target) * self.scale;
+            let r = if self.row.raw_spread().is_some() {
+                r.abs()
+            } else {
+                r.max(0.)
+            };
+            if r <= 1. { 0.5 * r * r } else { r - 0.5 }
+        };
+        loss(value) - loss(self.value)
+    }
+}
+
+type Regularizer = Box<dyn Fn(&[f64]) -> f64>;
+#[derive(Default)]
+pub(super) struct Variables<'a> {
+    forward: Row,
+    discounts: Vec<Row>,
+    free_discounts: Vec<(usize, usize, f64)>, // expiry, QP column, scale
+    metric: Vec<(Row, f64)>,
+    quotes: Vec<Vec<QuoteModel<'a>>>,
+    regularizer: Option<Regularizer>,
+    change: f64,
+    pub(super) predicted: f64,
+    pub(super) gradient: f64,
+}
+
+impl Variables<'_> {
+    fn evaluate(&mut self, x: &[f64], damping: f64, at: &[f64], carry: &DecodedCarry) {
+        let regularizer = self.regularizer.as_ref().unwrap();
+        self.change = regularizer(x);
+        self.predicted = self.change;
+        for m in self.quotes.iter().flatten() {
+            self.predicted += m.change(m.value + m.movement.eval(x));
+        }
+        let metric = self.metric.iter();
+        let norm2 = metric.map(|(r, w)| w * r.eval(x).powi(2)).sum::<f64>();
+        self.gradient = 2. * damping * norm2.sqrt();
+
+        if self.free_discounts.is_empty() {
+            return;
+        }
+        // Reprice the regularizer at the same physical discounts as the quotes.
+        let mut actual = x.to_vec();
+        for &(j, column, scale) in &self.free_discounts {
+            actual[column] = (carry.discount[j] - at[j]) / scale;
+        }
+        self.change = regularizer(&actual);
+    }
+}
+
+impl Step<'_> {
+    fn variables(&mut self, qp: &mut Qp) {
+        let monotone = !self.carry.allow_negative_rates;
+        let chain = self.probe.chain;
+        let at = self.current.carry();
+        let tick = chain.min_tick();
+        // Every expiry in this block refers to the same delivery.
+        let evidence = |j: usize| match at.sources()[j] {
+            JointFit {
+                parity_pairs,
+                public_forward_weight,
+            } => (parity_pairs, public_forward_weight),
+            _ => (0, None),
+        };
+        let base = self.probe.carry;
+        let df = if (0..at.f.len()).all(|j| evidence(j).0 == 0) {
+            Row::default()
+        } else {
+            let df = qp.var() * tick;
+            let delta = df.clone() + Row::constant(at.f[0] - base.f[0]);
+            qp.penalty(delta.clone() * (1. / tick), 1e-6);
+            qp.le(Row::constant(-0.1 * base.f[0]), delta.clone());
+            qp.le(delta, Row::constant(0.1 * base.f[0]));
+            df
+        };
+        let (mut prev, mut last_slope, mut time) = (Row::constant(1.), None, 0.);
+        for (j, &t) in at.times.iter().enumerate() {
+            let f = at.f[j];
+            let unit = tick.max(f * 1e-5);
+            let (_, weight) = evidence(j);
+            if let Some((price, w)) = chain.expiries[j].public_forward.zip(weight) {
+                let sigma = tick.max(0.0005 * price);
+                let gap = df.clone() + Row::constant(f - price);
+                qp.penalty(gap * (1. / sigma), w / 10000.);
+            }
+            let (lo, hi) = self.bounds[j];
+            let dd = if lo == hi && lo == at.d[j] {
+                Row::default()
+            } else if lo == hi {
+                Row::fixed_step(lo - at.d[j])
+            } else {
+                let scale = tick / f;
+                self.model.free_discounts.push((j, qp.num_vars(), scale));
+                qp.var() * scale
+            };
+            let d = Row::constant(at.d[j]) + dd.clone();
+            if d.has_terms() {
+                qp.le(Row::constant(lo), d.clone());
+                qp.le(d.clone(), Row::constant(hi));
+            }
+            if j > 0 && monotone && (d.has_terms() || prev.has_terms()) {
+                qp.le(d.clone(), prev.clone());
+            }
+            let dt = (t - time).max(1. / 365.);
+            let slope = (d.clone() - prev) * (1. / dt);
+            if let Some(old) = last_slope {
+                qp.penalty(slope.clone() - old, 100. * dt);
+            }
+            let weight = if monotone { 1. / t.max(0.01) } else { 1. };
+            qp.penalty(d.clone() - Row::constant(1.), weight);
+            // Stabilize short published tenors until several pair spreads
+            // resolve the discount across its configured interval.
+            let (lo, hi) = self.carry.discount_bounds(chain.spec, t, true);
+            let radius = 0.5 * (hi - lo);
+            if monotone && chain.expiries[j].public_forward.is_some() && radius > 0. {
+                let local_tick = chain.rows[chain.expiries[j].rows.clone()]
+                    .iter()
+                    .map(|r| r.tick)
+                    .fold(f64::INFINITY, f64::min);
+                let information = chain.pairs[j]
+                    .iter()
+                    .filter_map(|p| {
+                        let c = chain.rows[p.call].raw_spread()?;
+                        let put = chain.rows[p.put].raw_spread()?;
+                        let spread = (c.width() + put.width()).max(local_tick);
+                        Some(
+                            (2. * radius * (p.strike - base.f[j]).abs() / spread - 1.)
+                                .clamp(0., 1.),
+                        )
+                    })
+                    .sum::<f64>();
+                qp.penalty(
+                    (d.clone() - Row::constant(lo.midpoint(hi))) * (1. / radius),
+                    0.01 / t.powi(3).max(0.005) / (1. + information.powi(2)),
+                );
+            }
+            (prev, last_slope, time) = (d, Some(slope), t);
+            self.model.metric.push((df.clone() * (1. / unit), 1.));
+            self.model.metric.push((dd.clone() * (f / unit), 0.01));
+            self.model.discounts.push(dd);
+        }
+        self.model.forward = df;
+    }
+
+    pub(in crate::spline_qp) fn build(
+        &mut self,
+        qp: &mut Qp,
+        bases: &[Basis],
+        pending: &mut Vec<PendingLoss>,
+    ) -> Result<()> {
+        self.variables(qp);
+        self.model.regularizer = Some(Box::new(qp.regularizer()));
+
+        let chain = self.probe.chain;
+        let at = self.current.carry();
+        let market = TreeMarket::new(at, self.current);
+        for (j, basis) in bases.iter().enumerate() {
+            let (f, t) = (at.f[j], at.times[j]);
+            let tangent = market.tangent_for_expiry(j, self.current.default_min_tree_steps);
+            let curve = self.current.curve(j);
+            let pricer = self.current.expiry(j).unwrap().pricer();
+            let listed = &chain.rows[chain.expiries[j].rows.clone()];
+            let mut rows = listed.iter().collect::<Vec<_>>();
+            rows.sort_unstable_by_key(|r| (r.strike.to_bits(), r.kind == OptionKind::Put));
+            let mut result = Vec::with_capacity(rows.len());
+            for r in rows {
+                let (k, x) = (r.strike, r.strike / f);
+                let sigma = self.current.exercise_iv(j, k);
+                let eu = pricer.european_price(r.kind, k)?;
+                let price = tangent.price(r.kind, k, sigma, eu);
+                let (g, value) = (price.gradient, price.price);
+                let vega = normalized_vega_sigma(x, sigma * sigma * t, t) * at.a[j];
+                let ratio = if vega > 1e-10 * f {
+                    g.volatility / vega
+                } else {
+                    0.
+                };
+                // When immediate exercise sets the price, only the floor moves.
+                let (slope, df, dd) = if price.floor_active {
+                    (0., g.forward, g.discount)
+                } else {
+                    let put = if r.kind == OptionKind::Put { 1. } else { 0. };
+                    let delta = at.d[j] * (curve.call(x) - x * curve.slope(x) - put);
+                    let v = (sigma * t.sqrt()).max(1e-12);
+                    let black_delta = at.d[j] * (norm_cdf(-x.ln() / v + v / 2.) - put);
+                    let df = delta + g.forward + ratio * (delta - black_delta);
+                    ((1. + ratio).clamp(0., 2.), df, eu / at.d[j] + g.discount)
+                };
+                let smile = (basis.call(x) - Row::constant(curve.call(x))) * at.a[j];
+                let movement = smile.clone() * slope
+                    + self.model.forward.clone() * df
+                    + self.model.discounts[j].clone() * dd;
+                let (target, half, sign) = match r.raw_spread() {
+                    Some(s) => (s.midpoint().value(), s.width() / 2., 1.),
+                    None => match r.bid {
+                        Some(b) => (b.value(), 0., -1.),
+                        None => (r.ask.unwrap().value(), 0., 1.),
+                    },
+                };
+                let floor = self.probe.cfg.noise_floor_vp * 0.01 * vega;
+                let noise = r.tick.hypot(half).hypot(floor);
+                let unit = r.tick.max(f * 1e-5);
+                let radius = if self.scaled { r.tick } else { noise };
+                let metric = &mut self.model.metric;
+                metric.push((smile * (1. / unit), 0.001));
+                metric.push((movement.clone() * (1. / radius), 1.));
+                let scale = sign / noise;
+                let error = (value - target) * scale;
+                let row = movement.clone() * scale + Row::constant(error);
+                let weight = 1.;
+                let (loss, active) = if r.raw_spread().is_some() {
+                    qp.penalty(row.clone(), weight / 2.);
+                    (PendingLoss::Quadratic { row, weight }, error.abs() > 1.)
+                } else {
+                    (PendingLoss::Inactive { row, weight }, error > 0.)
+                };
+                if active {
+                    loss.expand(qp);
+                } else {
+                    pending.push(loss);
+                }
+                let model = QuoteModel {
+                    row: r,
+                    value,
+                    movement,
+                    target,
+                    scale,
+                };
+                result.push(model);
+            }
+            self.model.quotes.push(result);
+        }
+        for (row, w) in &self.model.metric {
+            qp.penalty(row.clone(), self.damping * w);
+        }
+        Ok(())
+    }
+
+    pub(in crate::spline_qp) fn decode(&mut self, x: &[f64]) -> Result<CarryCurve> {
+        let at = self.current.carry();
+        let forward = at.f[0] + self.model.forward.eval(x);
+        let shifts = at.d.iter().zip(&self.model.discounts);
+        let discount = shifts.map(|(v, r)| v + r.eval(x)).collect();
+        let carry = DecodedCarry { forward, discount }
+            .bounded(!self.carry.allow_negative_rates, self.bounds)?;
+        self.model.evaluate(x, self.damping, &at.d, &carry);
+        let f = vec![carry.forward; at.f.len()];
+        at.trial(self.probe.chain, at.s0, f, carry.discount, vec![])
+    }
+
+    pub(super) fn verify(&self, trial: &Surface, cache: &mut TerminalPrices) -> Result<(f64, f64)> {
+        let mut change = self.model.change;
+        let mut res = 0_f64;
+        for (j, quotes) in self.model.quotes.iter().enumerate() {
+            let pricer = trial.expiry(j).unwrap().pricer();
+            for m in quotes {
+                let r = m.row;
+                let price = pricer.audit_price(r.kind, r.strike, Some(cache))?.value();
+                change += m.change(price);
+                res = res.max((price - m.value).abs() / r.tick);
+            }
+        }
+        Ok((change, res))
+    }
+}
+
+#[test]
+fn decoded_carry_only_snaps_within_one_basis_point() -> Result<()> {
+    let decode = |forward, a, b, monotone| {
+        let discount = vec![a, b];
+        DecodedCarry { forward, discount }.bounded(monotone, &[(0.9, 1.); 2])
+    };
+    assert_eq!(decode(100., 1.00009, 0.89991, true)?.discount, [1., 0.9]);
+    assert_eq!(decode(100., 0.95, 0.95009, true)?.discount, [0.95; 2]);
+    assert_eq!(decode(100., 0.95, 0.98, false)?.discount, [0.95, 0.98]);
+    for (a, b) in [
+        (1.00011, 0.95),
+        (0.95, 0.89989),
+        (0.95, 0.95011),
+        (0.89991, 0.90009),
+    ] {
+        assert!(decode(100., a, b, true).is_err_and(|e| e.kind() == SolverFailure));
+    }
+    Ok(())
+}
+
+#[test]
+fn decoded_carry_requires_finite_positive_levels() {
+    let decode = |forward, d| {
+        let discount = vec![d];
+        DecodedCarry { forward, discount }.bounded(false, &[(0., 1.)])
+    };
+    assert!(decode(100., 0.94).is_ok());
+    for bad in [0., -1., f64::NAN, f64::INFINITY] {
+        assert!(decode(bad, 0.94).is_err());
+        assert!(decode(100., bad).is_err());
+    }
+}
+
+#[test]
+fn later_published_discount_floor_lifts_earlier_discount_during_roundoff() -> Result<()> {
+    const L: f64 = 0.98;
+    let mut bounds = [(0.9, 1.), (L, 1.)];
+    super::propagate_bounds(&mut bounds);
+    let raw = DecodedCarry {
+        forward: 100.,
+        discount: vec![L - 1e-12, L],
+    };
+    assert_eq!(raw.bounded(true, &bounds)?.discount, [L, L]);
+    Ok(())
+}
+
+#[test]
+fn fixed_discount_pins_its_free_neighbor_during_roundoff() -> Result<()> {
+    for (initial, fixed) in [(0.98, 0.98), (0.99, 0.985)] {
+        let mut bounds = [(0.9, 1.), (0.95, 0.985)];
+        pin_discounts(&mut bounds, [(1, initial)].into_iter(), true);
+        let raw = DecodedCarry {
+            forward: 100.,
+            discount: vec![fixed - 0.00001, fixed],
+        };
+        assert_eq!(raw.bounded(true, &bounds)?.discount, [fixed; 2]);
+    }
+    Ok(())
+}
+
+#[test]
+fn snapping_a_discount_can_reverse_the_regularizer_improvement() -> Result<()> {
+    let at = [0.98, 0.98];
+    let mut qp = Qp::default();
+    let mut model = Variables::default();
+    let _forward = qp.var();
+    for (j, scale) in [1e-4, 2e-4].into_iter().enumerate() {
+        model.free_discounts.push((j, qp.num_vars(), scale));
+        let dd = qp.var() * scale;
+        model.metric.push((dd.clone(), 1.));
+        qp.penalty(Row::constant(at[j] - 1.) + dd, 1.);
+    }
+    model.regularizer = Some(Box::new(qp.regularizer()));
+    let x = [0., -0.2, 0.25];
+    let raw = DecodedCarry {
+        forward: 100.,
+        discount: vec![0.97998, 0.98005],
+    };
+    let cost = |d: &[f64]| d.iter().map(|v| (1. - v).powi(2)).sum::<f64>();
+    let predicted = cost(&raw.discount) - cost(&at);
+    let bounded = raw.bounded(true, &[(0.9, 1.); 2])?;
+    let actual = cost(&bounded.discount) - cost(&at);
+    assert!(predicted < 0. && actual > 0.);
+    model.evaluate(&x, 1., &at, &bounded);
+    assert!((model.predicted - predicted).abs() < 1e-16);
+    assert!((model.change - actual).abs() < 1e-16);
+    assert!((model.gradient - 2. * 0.00002_f64.hypot(0.00005)).abs() < 1e-16);
+    Ok(())
+}

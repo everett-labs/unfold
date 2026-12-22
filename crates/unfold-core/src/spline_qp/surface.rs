@@ -186,7 +186,6 @@ impl Surface {
         &self.quote_selection
     }
 
-    #[cfg_attr(not(test), expect(dead_code))]
     pub(super) fn into_solution(self) -> SplineSolution {
         SplineSolution {
             curves: self.curves,

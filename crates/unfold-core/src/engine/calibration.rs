@@ -116,6 +116,30 @@ impl<'a> Calibration<'a> {
                 }
             }
         }
+        if self.config.direct_american(self.chain.spec) {
+            let start = Instant::now();
+            let build = self.surface_builder();
+            let (surface, solver_status, cache, american_iterations) =
+                crate::spline_qp::direct::fit(
+                    self.chain,
+                    &carry,
+                    self.config,
+                    &self.selection,
+                    self.anchor,
+                    &mut self.calendar_cuts,
+                    build,
+                )
+                .with_context(|| {
+                    format!("direct American calibration failed for `{}`", self.name)
+                })?;
+            self.timing.spline += start.elapsed();
+            return Ok(Calibrated {
+                surface,
+                solver_status,
+                cache: Some(cache),
+                american_iterations,
+            });
+        }
         let initial = self.probe(&carry, None)?;
         if !self.chain.spec.is_american() {
             return self.certify(initial, 0, None);

@@ -46,8 +46,7 @@ use crate::validation::non_negative;
 
 /// Which quotes to use for surface calibration and quote-fit metrics.
 ///
-/// Carry estimation still uses available call/put pairs. For American options,
-/// the fitted surface affects early exercise premiums used in later carry estimates.
+/// Carry estimation still uses available call/put pairs.
 ///
 /// | Contract | `ContractDefault` | `All` | `OtmOnly` |
 /// | --- | --- | --- | --- |
@@ -57,7 +56,9 @@ use crate::validation::non_negative;
 ///
 /// For each upfront American futures delivery with no two-sided OTM quotes
 /// at its initial forward, the default admits near-ITM spreads via `All`.
-/// Explicit `OtmOnly` always excludes ITM quotes.
+/// `OtmOnly` excludes ITM quotes from smile fits and metrics. With
+/// [`Direct`](crate::AmericanSolver::Direct), selection applies only to the pilot
+/// and metrics. The joint fit uses unit selection weights for calls and puts.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub enum QuoteSelection {
     /// Choose from the chain's [`ContractSpec`] on each fit.
@@ -127,7 +128,7 @@ pub struct FitConfig {
     pub quote_selection: QuoteSelection,
     /// Interest rate bounds for estimating forwards and discount factors.
     pub carry: CarryConfig,
-    /// Tree size and stopping criteria for early exercise premium updates.
+    /// Calibration method, tree size and stopping criteria for American options.
     pub american: AmericanConfig,
     /// Grid resolution, quote penalties, smoothing, tail behavior, solver
     /// tolerances and anchoring to a previous fit.
@@ -150,6 +151,10 @@ impl Default for FitConfig {
 }
 
 impl FitConfig {
+    fn direct_american(&self, spec: ContractSpec) -> bool {
+        spec.is_american() && self.american.solver == crate::AmericanSolver::Direct
+    }
+
     /// Check the carry, exercise and spline settings. Compatibility with the chain's
     /// [`ContractSpec`] is checked when fitting.
     pub fn validate(&self) -> Result<()> {
@@ -367,6 +372,11 @@ impl Engine {
         let chain = &input.prepare()?;
         let name = input.label.as_deref().unwrap_or("option chain");
         let selection = cfg.quote_selection.resolve(chain.spec)?;
+        if cfg.direct_american(chain.spec) && !chain.spec.is_futures() {
+            bail!(UnfoldError::invalid_input(
+                "AmericanSolver::Direct currently supports futures contracts only"
+            ));
+        }
         let mut timing = Timing {
             prepare: start.elapsed(),
             ..Timing::default()
@@ -507,7 +517,7 @@ pub fn unfold(chain: &OptionChain) -> Result<Fit> {
 /// # Errors
 ///
 /// In addition to the [errors from `unfold`](unfold#errors), returns an error
-/// for invalid settings or a [`QuoteSelection`] incompatible with the contract.
+/// for invalid settings or settings incompatible with the contract.
 pub fn unfold_with(chain: &OptionChain, config: &FitConfig) -> Result<Fit> {
     config.validate()?;
     Engine::fit_validated(chain, config, None)

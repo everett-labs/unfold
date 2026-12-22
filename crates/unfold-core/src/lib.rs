@@ -74,7 +74,7 @@
 //!    inverse contracts.
 //! 2. Fit [European-equivalent call prices](config::SplineConfig) at strike ratios `x = K/F`.
 //!    Linear calls use `c(x) = C/(D F)`. Inverse premiums are already normalized.
-//! 3. For American options, repeat the fit after adjusting for early exercise. Verify that
+//! 3. By default, repeat the American fit after adjusting for early exercise. Verify that
 //!    [repricing](Pricer::price) the options and refitting carry reproduce the exercise premiums
 //!    and carry within the [configured tolerance](config::AmericanConfig::tolerance_ticks).
 //!    Exhausting the update budget returns [`ErrorKind::SolverFailure`].
@@ -140,10 +140,12 @@ mod validation;
 /// ```
 pub mod config {
     pub use crate::american::AmericanConfig;
+    pub use crate::american::AmericanSolver;
     pub use crate::carry::CarryConfig;
     pub use crate::spline_qp::SplineConfig;
 }
 
+pub use american::AmericanSolver;
 pub use audit::AmericanCalendarAudit;
 pub use audit::AmericanCalendarWorst;
 pub use audit::AuditReport;
