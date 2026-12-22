@@ -22,6 +22,7 @@ use std::f64::consts::PI;
 use crate::chain::OptionKind;
 use crate::prices::NormalizedCall;
 
+pub(crate) const MIN_VARIANCE: f64 = 1e-16;
 const INV_SQRT_2PI: f64 = 0.3989422804014327; // 1 / sqrt(2 * pi)
 
 /// Standard normal probability density function `phi(x)`.
@@ -66,7 +67,7 @@ impl BlackTerms {
 #[inline]
 fn normalized_price(kind: OptionKind, x: f64, w: f64) -> f64 {
     let intrinsic = kind.intrinsic(1.0, x);
-    if w <= 1e-16 || x <= 0.0 {
+    if w <= MIN_VARIANCE || x <= 0.0 {
         return intrinsic;
     }
     let side = if x > 1.0 {
@@ -85,10 +86,16 @@ pub(crate) fn normalized_call_from_w(x: f64, w: f64) -> f64 {
     normalized_price(OptionKind::Call, x, w)
 }
 
+/// Undiscounted forward delta and standard deviation sensitivity per unit forward.
+pub(crate) fn black_slopes(sign: f64, x: f64, s: f64) -> (f64, f64) {
+    let terms = BlackTerms::new(x.ln(), s);
+    (sign * norm_cdf(sign * terms.d1), norm_pdf(terms.d1))
+}
+
 /// ∂c/∂σ = √T φ(d₁) for c = C / (D F).
 #[inline]
 pub(crate) fn normalized_vega_sigma(x: f64, w: f64, t: f64) -> f64 {
-    if w <= 1e-16 || x <= 0.0 || t <= 0.0 {
+    if w <= MIN_VARIANCE || x <= 0.0 || t <= 0.0 {
         return 0.0;
     }
     let terms = BlackTerms::new(x.ln(), w.sqrt());

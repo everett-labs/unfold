@@ -14,6 +14,8 @@
 
 //! American pricing checks on tree-generated chains.
 
+mod tangent;
+
 use approx::abs_diff_eq;
 use approx::assert_abs_diff_eq;
 

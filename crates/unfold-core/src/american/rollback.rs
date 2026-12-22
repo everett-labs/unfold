@@ -23,6 +23,11 @@ use crate::black::norm_cdf;
 use crate::chain::OptionKind;
 use crate::prices::ExercisePremium;
 
+pub(super) const MIN_VOL: f64 = 1e-3;
+pub(super) const MAX_VOL: f64 = 5.0;
+pub(super) const MIN_PROB: f64 = 1e-6;
+pub(super) const TAPER_TOL: f64 = 1e-14;
+
 pub(crate) struct TreePrices {
     pub american: f64,
     european: f64,
@@ -38,7 +43,7 @@ impl TreePrices {
     fn corrected(&self, black: f64, intrinsic: f64) -> f64 {
         let continuation_excess = (self.american - intrinsic).max(0.0);
         let sum = continuation_excess + self.premium().value();
-        let weight = if sum > 1e-14 {
+        let weight = if sum > TAPER_TOL {
             continuation_excess / sum
         } else {
             1.0
@@ -61,7 +66,7 @@ impl ExerciseTree {
         let intrinsic = kind.intrinsic(self.floor.underlying, strike);
         let american = match &self.lattice {
             Some(lattice) => lattice
-                .rollback(kind, strike, sigma.clamp(1e-3, 5.0))
+                .rollback(kind, strike, sigma.clamp(MIN_VOL, MAX_VOL))
                 .corrected(european, intrinsic),
             None => european.max(intrinsic),
         };
@@ -119,7 +124,7 @@ impl Lattice {
         // Visit nodes from low to high so both children are still available
         // when their parent overwrites the lower child.
         for (i, step) in self.steps[..last].iter().enumerate().rev() {
-            let p = ((step.growth - down) / (up - down)).clamp(1e-6, 1.0 - 1e-6);
+            let p = ((step.growth - down) / (up - down)).clamp(MIN_PROB, 1.0 - MIN_PROB);
             let discounted_up = step.discount * p;
             let discounted_down = step.discount * (1.0 - p);
             let cash = step.exercise_cash(kind);
@@ -156,7 +161,13 @@ impl Lattice {
     /// Black–Scholes over the last calendar interval, with volatility
     /// rescaled to spend exactly one step's variance.
     #[inline]
-    fn last_continuation(&self, kind: OptionKind, strike: f64, spot: f64, sigma: f64) -> f64 {
+    pub(super) fn last_continuation(
+        &self,
+        kind: OptionKind,
+        strike: f64,
+        spot: f64,
+        sigma: f64,
+    ) -> f64 {
         let dt = self.last_dt;
         let r = self.last_rate;
         let q = self.last_yield;

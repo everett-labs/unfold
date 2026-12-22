@@ -18,6 +18,9 @@
 
 mod grid;
 mod rollback;
+// The fixed-clock tangent has no calibration caller yet.
+#[cfg_attr(not(test), expect(dead_code))]
+mod tangent;
 
 use std::alloc::Layout;
 use std::collections::BTreeMap;
@@ -124,11 +127,22 @@ impl<'a> TreeMarket<'a> {
     }
 
     pub fn for_expiry(&self, j: usize, min_steps: usize) -> ExerciseTree {
-        let carry = self.carry;
+        let spot = self.spot_schedule.as_ref().map(|s| (s, self.volatility));
+        ExerciseTree::from_carry(self.carry, j, spot, min_steps)
+    }
+}
+
+impl ExerciseTree {
+    fn from_carry(
+        carry: &CarryCurve,
+        j: usize,
+        spot: Option<(&TreeSchedule<'_>, &Surface)>,
+        min_steps: usize,
+    ) -> Self {
         let maturity = carry.times[j];
         let rate = carry.r[j];
         let forward = carry.f[j];
-        let inputs = if let Some(schedule) = &self.spot_schedule {
+        let inputs = if let Some((schedule, volatility)) = spot {
             let (yield_rate, dividends) = carry.tree_dividends(j);
             TreeInputs {
                 underlying: carry.s0,
@@ -138,7 +152,7 @@ impl<'a> TreeMarket<'a> {
                 yield_rate,
                 dividends,
                 schedule: Some(schedule),
-                variance_clock: (j > 0).then(|| self.volatility.atm_var_schedule(j)),
+                variance_clock: (j > 0).then(|| volatility.atm_var_schedule(j)),
                 steps: spot_tree_steps(min_steps, maturity),
             }
         } else {
