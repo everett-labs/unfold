@@ -126,9 +126,23 @@ impl<'a> TreeMarket<'a> {
         }
     }
 
+    fn variance_clock(&self, j: usize) -> Option<(&[f64], &[f64])> {
+        (self.spot_schedule.is_some() && j > 0).then(|| self.volatility.atm_var_schedule(j))
+    }
+
     pub fn for_expiry(&self, j: usize, min_steps: usize) -> ExerciseTree {
-        let spot = self.spot_schedule.as_ref().map(|s| (s, self.volatility));
-        ExerciseTree::from_carry(self.carry, j, spot, min_steps)
+        ExerciseTree::from_carry(
+            self.carry,
+            j,
+            self.spot_schedule.as_ref(),
+            self.variance_clock(j),
+            min_steps,
+        )
+    }
+
+    #[cfg_attr(not(test), expect(dead_code))]
+    pub(crate) fn tangent_for_expiry(&self, j: usize, min_steps: usize) -> tangent::Tangent {
+        tangent::Tangent::from_carry(self.carry, j, self.variance_clock(j), min_steps)
     }
 }
 
@@ -136,13 +150,14 @@ impl ExerciseTree {
     fn from_carry(
         carry: &CarryCurve,
         j: usize,
-        spot: Option<(&TreeSchedule<'_>, &Surface)>,
+        schedule: Option<&TreeSchedule<'_>>,
+        variance_clock: Option<(&[f64], &[f64])>,
         min_steps: usize,
     ) -> Self {
         let maturity = carry.times[j];
         let rate = carry.r[j];
         let forward = carry.f[j];
-        let inputs = if let Some((schedule, volatility)) = spot {
+        let inputs = if let Some(schedule) = schedule {
             let (yield_rate, dividends) = carry.tree_dividends(j);
             TreeInputs {
                 underlying: carry.s0,
@@ -152,7 +167,7 @@ impl ExerciseTree {
                 yield_rate,
                 dividends,
                 schedule: Some(schedule),
-                variance_clock: (j > 0).then(|| volatility.atm_var_schedule(j)),
+                variance_clock,
                 steps: spot_tree_steps(min_steps, maturity),
             }
         } else {

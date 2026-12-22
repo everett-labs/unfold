@@ -20,6 +20,15 @@ use super::TreeInputs;
 use crate::carry::TreeSchedule;
 use crate::interpolation::interp_clamped;
 
+// Shared bounds for the scalar grid and its tangent.
+pub(super) const MIN_STEP_DISCOUNT: f64 = 1e-6;
+pub(super) const MAX_STEP_DISCOUNT: f64 = 1.05;
+pub(super) const MIN_STEP_GROWTH: f64 = 0.5;
+pub(super) const MAX_STEP_GROWTH: f64 = 2.0;
+pub(super) const MIN_ESCROW_RATIO: f64 = 1e-6;
+pub(super) const MIN_SCALE: f64 = 1e-12;
+pub(super) const JUMP_DRIFT_MARGIN: f64 = 1.25;
+
 const EX_DATE_TOL: f64 = 1e-12;
 
 pub(super) struct Lattice {
@@ -27,6 +36,7 @@ pub(super) struct Lattice {
     pub variance_dt: f64,
     pub min_log_jump: f64,
     pub steps: Vec<Step>,
+    pub end_time: f64,
     pub last_dt: f64,
     pub last_rate: f64,
     pub last_yield: f64,
@@ -34,6 +44,7 @@ pub(super) struct Lattice {
 
 /// Discount and expected growth over a single calendar interval.
 pub(super) struct Step {
+    pub time: f64,
     pub dt: f64,
     pub discount: f64,
     pub growth: f64,
@@ -62,8 +73,10 @@ struct Level {
 impl Level {
     /// The same one-step bounds apply at grid dates and off-grid ex-dates.
     fn factors_to(&self, discount: f64, escrowed_forward: f64) -> (f64, f64) {
-        let discount = (discount / self.discount.max(1e-12)).clamp(1e-6, 1.05);
-        let growth = (escrowed_forward / self.escrowed_forward.max(1e-12)).clamp(0.5, 2.0);
+        let discount =
+            (discount / self.discount.max(MIN_SCALE)).clamp(MIN_STEP_DISCOUNT, MAX_STEP_DISCOUNT);
+        let growth = (escrowed_forward / self.escrowed_forward.max(MIN_SCALE))
+            .clamp(MIN_STEP_GROWTH, MAX_STEP_GROWTH);
         (discount, growth)
     }
 }
@@ -130,6 +143,7 @@ impl TreeInputs<'_> {
                 ((-self.rate * dt).exp(), drift.exp())
             };
             steps.push(Step {
+                time: start.time,
                 dt,
                 discount,
                 growth,
@@ -155,8 +169,9 @@ impl TreeInputs<'_> {
             escrowed_spot,
             variance_dt,
             // Keep even the largest drift inside the up and down jumps.
-            min_log_jump: (1.25 * max_log_growth + 1e-4).max(1e-4),
+            min_log_jump: (JUMP_DRIFT_MARGIN * max_log_growth + 1e-4).max(1e-4),
             steps,
+            end_time: times[self.steps],
             last_dt,
             last_rate,
             last_yield,
@@ -185,7 +200,7 @@ impl TreeInputs<'_> {
 
     fn escrowed_forward(&self, curve: &TreeSchedule<'_>, time: f64, discount: f64, pv: f64) -> f64 {
         let prepaid = curve.prepaid_with_dividends(time) - pv;
-        (prepaid / discount.max(1e-12)).max(1e-6 * self.underlying)
+        (prepaid / discount.max(MIN_SCALE)).max(MIN_ESCROW_RATIO * self.underlying)
     }
 
     /// Anchor the escrowed path to S* at zero and the target forward at

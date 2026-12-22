@@ -12,129 +12,402 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+use approx::abs_diff_eq;
+use approx::assert_abs_diff_eq;
 use serde_json::json;
 
-use super::*;
+use super::quoted_pair;
 use crate::CarryCurve;
-use crate::OptionKind::*;
+use crate::ContractSpec;
+use crate::ExerciseStyle::American;
+use crate::ExpiryQuotes;
+use crate::OptionChain;
+use crate::OptionKind;
+use crate::OptionKind::Call;
+use crate::OptionKind::Put;
 use crate::PremiumStyle;
 use crate::PremiumStyle::FuturesStyle;
-use crate::american::tangent::*;
+use crate::PremiumStyle::Upfront;
+use crate::american::ExerciseTree;
+use crate::american::TreeMarket;
+use crate::american::tangent::ExerciseGradient;
+use crate::american::tangent::Tangent;
+use crate::black::black_price;
+use crate::spline_qp::ExpirySnapshot;
+use crate::unfold;
 
-fn build(style: PremiumStyle, steps: usize, t: f64, f: f64, d: f64) -> Tangent {
-    let spec = ContractSpec::linear_futures(American, style);
+#[derive(Clone, Copy, Debug)]
+struct Case {
+    style: PremiumStyle,
+    spot: Option<f64>,
+    forward: f64,
+    discount: f64,
+    maturity: f64,
+    sigma: f64,
+    steps: usize,
+    earlier_variance: f64,
+    next_maturity: Option<f64>,
+}
+
+const FUTURES: Case = Case {
+    style: Upfront,
+    spot: None,
+    forward: 100.0,
+    discount: 0.94,
+    maturity: 1.0,
+    sigma: 0.23,
+    steps: 12,
+    earlier_variance: 0.0,
+    next_maturity: None,
+};
+
+const SPOT: Case = Case {
+    spot: Some(100.0),
+    forward: 102.0,
+    earlier_variance: 0.016,
+    ..FUTURES
+};
+
+fn row(t: f64, f: f64, d: f64, spot: Option<f64>) -> ExpirySnapshot {
     // Restore all dependent carry columns after each bump. Spline fields are unused.
-    let row = serde_json::from_value(json!({
-        "maturity": t, "forward": f, "prepaid_forward": f*d, "discount_factor": d,
+    serde_json::from_value(json!({
+        "maturity": t, "forward": f, "prepaid_forward": f * d, "discount_factor": d,
+        "dividend_pv_step": spot.map(|_| 0.0),
         "quote_selection": "all", "carry_source": {"kind": "joint_fit", "parity_pairs": 1},
         "width": 0.2, "breakpoints": [], "controls": [],
-        "left_tail_alpha": 2., "right_tail_lambda": 1., "left_tail_put": 0.
+        "left_tail_alpha": 2.0, "right_tail_lambda": 1.0, "left_tail_put": 0.0
     }))
-    .unwrap();
-    let carry = CarryCurve::from_snapshot(spec, None, &[row]).unwrap();
-    Tangent::for_futures(&carry, 0, steps)
+    .unwrap()
 }
 
-type Market = (PremiumStyle, f64, usize);
-const BASE: Market = (Upfront, 0.94, 12);
-
-fn check(market: Market, t: f64, sigma: f64, kind: OptionKind, k: f64) -> ExerciseGradient {
-    let (style, d, steps) = market;
-    let f = 100.;
-    let rebuild = |f, d| build(style, steps, t, f, d);
-    let tangent = rebuild(f, d);
-    let reference = tangent.tree().price(kind, k, sigma);
-    let black = black_price(kind, f, k, t, sigma, d);
-    let price = |e| tangent.price(kind, k, sigma, e);
-    assert_abs_diff_eq!(price(black).price, reference.american, epsilon = 1e-12);
-
-    // Hold the supplied European fixed above the exercise floor.
-    let result = price(black + 1.);
-    assert!(!result.floor_active);
-    assert_abs_diff_eq!(result.price, reference.american + 1., epsilon = 1e-12);
-
-    let premium = |f, d, v| rebuild(f, d).tree().price(kind, k, v).premium().value();
-    let verify = |actual: f64, h: f64, bump: &dyn Fn(f64) -> f64| {
-        let fd = (bump(h) - bump(-h)) / (2. * h);
-        assert!((actual - fd).abs() < 2e-7, "{actual} vs {fd}");
-    };
-    let g = result.gradient;
-    verify(g.forward, 1e-5, &|h| premium(f + h, d, sigma));
-    // Futures-style margin fixes the discount at one.
-    if style == Upfront {
-        verify(g.discount, 1e-6, &|h| premium(f, d + h, sigma));
+impl Case {
+    fn build(self) -> Tangent {
+        let spec = match self.spot {
+            Some(_) => ContractSpec::linear_spot(American),
+            None => ContractSpec::linear_futures(American, self.style),
+        };
+        let mut rows = Vec::new();
+        if self.spot.is_some() && self.maturity > 0.25 {
+            rows.push(row(0.25, 100.0, 0.98, self.spot));
+        }
+        let expiry = rows.len();
+        rows.push(row(self.maturity, self.forward, self.discount, self.spot));
+        if let Some(next) = self.next_maturity {
+            // Keep the neighboring expiry fixed when bumping the target.
+            rows.push(row(next, 102.0, 0.94, self.spot));
+        }
+        let carry = CarryCurve::from_snapshot(spec, self.spot, &rows).unwrap();
+        let times = [0.0, 0.25, self.maturity];
+        let variances = [0.0, self.earlier_variance, 0.04];
+        let clock = (expiry > 0).then_some((&times[..], &variances[..]));
+        Tangent::from_carry(&carry, expiry, clock, self.steps)
     }
-    let dv = sigma.clamp(1e-5, 0.01) * 1e-4;
-    verify(g.volatility, dv, &|h| premium(f, d, sigma + h));
-    g
-}
 
-fn check_strikes(market: Market, t: f64) {
-    for kind in [Call, Put] {
-        for k in [90., 100., 110.] {
-            check(market, t, 0.23, kind, k);
+    fn check(self, kind: OptionKind, strike: f64) -> ExerciseGradient {
+        let tangent = self.build();
+        let reference = tangent.tree().price(kind, strike, self.sigma).american;
+        let black = black_price(
+            kind,
+            self.forward,
+            strike,
+            self.maturity,
+            self.sigma,
+            self.discount,
+        );
+        let price = |european| tangent.price(kind, strike, self.sigma, european);
+        let ordinary = price(black);
+        assert!(
+            abs_diff_eq!(ordinary.price, reference, epsilon = 1e-12),
+            "{self:?} {kind:?} {strike}: {ordinary:?} vs scalar price {reference}"
+        );
+
+        // Hold the supplied European fixed above the exercise floor.
+        let result = price(black + 1.0);
+        assert!(
+            !result.floor_active,
+            "{self:?} {kind:?} {strike}: {result:?}"
+        );
+        assert!(
+            abs_diff_eq!(result.price, reference + 1.0, epsilon = 1e-12),
+            "{self:?} {kind:?} {strike}: {result:?} vs scalar price {reference} plus one"
+        );
+
+        let premium = |case: Case| {
+            case.build()
+                .tree()
+                .price(kind, strike, case.sigma)
+                .premium()
+                .value()
+        };
+        let verify = |field: &str, actual: f64, h: f64, bump: &dyn Fn(f64) -> Case| {
+            let fd = (premium(bump(h)) - premium(bump(-h))) / (2.0 * h);
+            assert!(
+                (actual - fd).abs() < 2e-7,
+                "{self:?} {kind:?} {strike} {field}: {actual} vs finite difference {fd} (h={h})"
+            );
+        };
+        let g = result.gradient;
+        verify("forward", g.forward, 1e-5, &|h| Case {
+            forward: self.forward + h,
+            ..self
+        });
+        // Futures-style margin fixes the discount at one.
+        if self.style == Upfront {
+            verify("discount", g.discount, 1e-6, &|h| Case {
+                discount: self.discount + h,
+                ..self
+            });
+        }
+        let dv = self.sigma.clamp(1e-5, 0.01) * 1e-4;
+        verify("volatility", g.volatility, dv, &|h| Case {
+            sigma: self.sigma + h,
+            ..self
+        });
+        match self.spot {
+            Some(spot) => verify("spot", g.spot, 1e-5, &|h| Case {
+                spot: Some(spot + h),
+                ..self
+            }),
+            None => assert_eq!(g.spot, 0.0, "{self:?} {kind:?} {strike}"),
+        }
+        g
+    }
+
+    fn check_strikes(self, strikes: &[f64]) {
+        for kind in [Call, Put] {
+            for &strike in strikes {
+                self.check(kind, strike);
+            }
         }
     }
 }
 
 #[test]
 fn futures_premiums_match_rebuilt_trees() {
-    let margin = (FuturesStyle, 1., 12);
-    let negative = (Upfront, 1.06, 12);
-    for market in [BASE, margin, negative, (Upfront, 0.94, 2)] {
-        check_strikes(market, 1.);
+    let margin = Case {
+        style: FuturesStyle,
+        discount: 1.0,
+        ..FUTURES
+    };
+    let negative_rates = Case {
+        discount: 1.06,
+        ..FUTURES
+    };
+    let two_steps = Case {
+        steps: 2,
+        ..FUTURES
+    };
+    for case in [FUTURES, margin, negative_rates, two_steps] {
+        case.check_strikes(&[90.0, 100.0, 110.0]);
     }
 }
 
 #[test]
 fn exercise_floor_replaces_the_premium_gradient() {
-    let tangent = build(Upfront, 12, 1., 100., 0.94);
-    for (kind, k, forward) in [(Call, 90., 1.), (Put, 110., -1.)] {
-        for sigma in [0., 0.23] {
-            let result = tangent.price(kind, k, sigma, 0.);
-            assert_eq!((result.floor_active, result.price), (true, 10.));
+    let tangent = FUTURES.build();
+
+    for (kind, k, forward) in [(Call, 90.0, 1.0), (Put, 110.0, -1.0)] {
+        for sigma in [0.0, FUTURES.sigma] {
+            let result = tangent.price(kind, k, sigma, 0.0);
+            assert_eq!((result.floor_active, result.price), (true, 10.0));
             let g = result.gradient;
-            assert_eq!((g.forward, g.discount, g.volatility), (forward, 0., 0.));
+            assert_eq!(g.spot, 0.0);
+            assert_eq!((g.forward, g.discount, g.volatility), (forward, 0.0, 0.0));
         }
 
-        let premium = tangent.tree().price(kind, k, 0.23).premium().value();
-        let tie = tangent.price(kind, k, 0.23, 10. - premium);
-        assert_eq!((tie.floor_active, tie.price), (false, 10.));
-        assert_eq!(tie.gradient, check(BASE, 1., 0.23, kind, k));
+        let sigma = FUTURES.sigma;
+        let premium = tangent.tree().price(kind, k, sigma).premium().value();
+        let tie = tangent.price(kind, k, sigma, 10.0 - premium);
+        assert_eq!((tie.floor_active, tie.price), (false, 10.0));
+        assert_eq!(tie.gradient, FUTURES.check(kind, k));
     }
 }
 
 #[test]
 fn tiny_maturity_keeps_the_intrinsic_minus_black_gradient() {
-    check_strikes(BASE, 1e-10);
-    check_strikes(BASE, 1e-15);
+    for maturity in [1e-10, 1e-15] {
+        Case {
+            maturity,
+            ..FUTURES
+        }
+        .check_strikes(&[90.0, 100.0, 110.0]);
+    }
 }
 
 #[test]
 fn clamped_lattice_volatility_leaves_the_black_reference_unclamped() {
     for sigma in [0.0005, 5.5] {
-        check(BASE, 1., sigma, Put, 100.03);
+        Case { sigma, ..FUTURES }.check(Put, 100.03);
     }
 }
 
 #[test]
 fn intrinsic_black_at_the_money_uses_symmetric_delta() {
+    // Spot and forward kinks are distinct, with or without a lattice.
+    for maturity in [1.0, 1e-15] {
+        Case {
+            maturity,
+            sigma: 1e-9,
+            ..SPOT
+        }
+        .check_strikes(&[100.0, 102.0]);
+    }
     for kind in [Call, Put] {
-        for sigma in [0., 1e-9] {
-            assert_eq!(check(BASE, 1., sigma, kind, 100.).volatility, 0.);
+        for sigma in [0.0, 1e-9] {
+            let g = Case { sigma, ..FUTURES }.check(kind, 100.0);
+            assert_eq!(g.volatility, 0.0);
         }
     }
 }
 
 #[test]
 fn active_jump_floor_and_probability_clamp_match_bumps() {
-    for kind in [Call, Put] {
-        check(BASE, 0.001, 0.005, kind, 100.03);
-        check((Upfront, 0.94, 2), 16., 4.95, kind, 100.);
+    Case {
+        sigma: 0.005,
+        ..SPOT
     }
+    .check(Put, 100.03);
+    Case {
+        maturity: 0.001,
+        sigma: 0.005,
+        ..FUTURES
+    }
+    .check_strikes(&[100.03]);
+    Case {
+        maturity: 16.0,
+        sigma: 4.95,
+        steps: 2,
+        ..FUTURES
+    }
+    .check_strikes(&[100.0]);
 }
 
 #[test]
 fn default_tree_matches_rebuilt_trees() {
-    check_strikes((Upfront, 0.94, 75), 1.);
+    Case {
+        steps: 75,
+        ..FUTURES
+    }
+    .check_strikes(&[90.0, 100.0, 110.0]);
+}
+
+#[test]
+fn spot_premiums_match_rebuilt_trees() {
+    let strikes = [90.0, 100.0, 102.0, 110.0];
+    SPOT.check_strikes(&strikes);
+    Case {
+        maturity: 0.25,
+        steps: 2,
+        ..SPOT
+    }
+    .check_strikes(&strikes);
+
+    // The last grid time rounds past maturity by one ulp.
+    Case {
+        maturity: 0.2,
+        next_maturity: Some(0.2 + 2e-12),
+        steps: 75,
+        ..SPOT
+    }
+    .check(Put, 103.0);
+}
+
+#[test]
+fn coincident_spot_and_forward_kinks_without_a_lattice() {
+    for discount in [0.94, 1.0, 1.06] {
+        Case {
+            spot: Some(100.0),
+            discount,
+            maturity: 1e-15,
+            sigma: 1e-9,
+            ..FUTURES
+        }
+        .check_strikes(&[100.0]);
+    }
+}
+
+#[test]
+fn bounded_step_factors_match_rebuilt_trees() {
+    // The final step caps discount at 1.05, floors growth at 0.5 or caps it at 2.0.
+    for (kind, forward, discount) in [(Put, 115.0, 1.2), (Call, 35.0, 0.95), (Put, 310.0, 0.95)] {
+        Case {
+            forward,
+            discount,
+            earlier_variance: 0.036,
+            ..SPOT
+        }
+        .check(kind, 101.0);
+    }
+}
+
+#[test]
+fn spot_exercise_floors_replace_the_premium_gradient() {
+    let earlier = Case {
+        spot: Some(98.0),
+        forward: 94.0,
+        sigma: 0.003,
+        ..SPOT
+    };
+    for (case, kind, k, floor, spot) in [
+        (SPOT, Call, 90.0, 10.0, 1.0),
+        (SPOT, Put, 110.0, 10.0, -1.0),
+        (earlier, Call, 90.0, 0.98 * 10.0, 0.0),
+    ] {
+        let tangent = case.build();
+        let sigma = case.sigma;
+        let active = tangent.price(kind, k, sigma, 0.0);
+        assert_eq!((active.floor_active, active.price), (true, floor));
+        let g = active.gradient;
+        assert_eq!(g.spot, spot);
+        assert_eq!((g.forward, g.discount, g.volatility), (0.0, 0.0, 0.0));
+        let premium = tangent.tree().price(kind, k, sigma).premium().value();
+        let tie = tangent.price(kind, k, sigma, floor - premium);
+        assert_eq!((tie.floor_active, tie.price), (false, floor));
+        assert_eq!(tie.gradient, case.check(kind, k));
+    }
+    let g = earlier.check(Call, 90.0);
+    assert_eq!(g.spot, 0.0);
+    assert_abs_diff_eq!(g.forward, -0.94, epsilon = 1e-12);
+    assert_abs_diff_eq!(g.discount, -4.0, epsilon = 1e-12);
+    assert_abs_diff_eq!(g.volatility, 0.0, epsilon = 1e-12);
+}
+
+#[test]
+fn tangent_uses_the_same_fitted_variance_clock_as_pricing() -> crate::Result<()> {
+    let spec = ContractSpec::linear_spot(American);
+    let spot = Some(100.0);
+    let mut expiries = Vec::new();
+    for (t, sigma) in [(0.25, 0.25), (0.5, 0.22), (1.5, 0.2)] {
+        let d = (-0.04_f64 * t).exp();
+        let carry = CarryCurve::from_snapshot(spec, spot, &[row(t, 100.0 / d, d, spot)])?;
+        let times = [0.0, t];
+        let schedule = carry.tree_schedule(&times);
+        let tree = ExerciseTree::from_carry(&carry, 0, Some(&schedule), None, 120);
+        let quotes = (80..=120)
+            .step_by(5)
+            .flat_map(|k| quoted_pair(&tree, f64::from(k), sigma, 0.01, 0.4, 0.5))
+            .collect();
+        expiries.push(ExpiryQuotes::new(t, quotes));
+    }
+    let mut chain = OptionChain::new(spec, 0.01, expiries);
+    chain.spot_ref = spot;
+    let surface = unfold(&chain)?.surface;
+    assert!(surface.carry().dividends().unwrap().is_empty());
+    let market = TreeMarket::new(surface.carry(), &surface);
+    for j in 0..3 {
+        let tree = market.for_expiry(j, 12);
+        let tangent = market.tangent_for_expiry(j, 12);
+        for (kind, k) in [(Call, 95.0), (Put, 110.0)] {
+            let sigma = surface.expiry(j).unwrap().iv(k)?.unwrap();
+            let black = black_price(kind, tree.forward, k, tree.maturity, sigma, tree.discount);
+            let result = tangent.price(kind, k, sigma, black);
+            let ordinary = tree.price(kind, k, sigma);
+            assert_abs_diff_eq!(result.price, ordinary.american, epsilon = 1e-12);
+        }
+    }
+    let calendar = Tangent::from_carry(surface.carry(), 2, None, 12);
+    let iv = surface.expiry(2).unwrap().iv(110.0)?.unwrap();
+    let fitted = market.for_expiry(2, 12).price(Put, 110.0, iv);
+    assert!((calendar.tree().price(Put, 110.0, iv).american - fitted.american).abs() > 1e-8);
+    Ok(())
 }
