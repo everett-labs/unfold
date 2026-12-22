@@ -87,6 +87,8 @@ struct Carry {
     deny_unknown_fields
 )]
 struct American {
+    #[serde(skip)]
+    solver: unfold_core::AmericanSolver,
     #[cfg_attr(target_arch = "wasm32", serde(deserialize_with = "count"))]
     max_iterations: usize,
     tolerance_ticks: f64,

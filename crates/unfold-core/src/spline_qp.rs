@@ -15,6 +15,7 @@
 //! Fit a stiff single-expiry distribution, then jointly estimate smooth
 //! densities with continuous calendar constraints on each delivery.
 
+pub(crate) mod direct;
 mod grid;
 mod qp;
 mod quotes;
@@ -176,14 +177,14 @@ pub(crate) struct Probe<'a> {
 }
 
 impl<'a> Probe<'a> {
-    pub(crate) fn fit(
+    pub(crate) fn fit<'p>(
         chain: &'a PreparedChain<'a>,
         carry: &'a CarryCurve,
-        premiums: ExercisePremiums<'_>,
+        pilot: impl Into<quotes::Pilot<'p>>,
         cfg: &'a SplineConfig,
         selection: &[ResolvedQuoteSelection],
     ) -> Result<Self> {
-        let obs = quotes::observations(chain, carry, premiums, selection, cfg)?;
+        let obs = quotes::observations(chain, carry, pilot, selection, cfg)?;
         // Validate every grid before probing, so a solver failure cannot
         // mask invalid intervals in a later delivery.
         let ticks = obs
@@ -270,6 +271,17 @@ impl<'a> Probe<'a> {
         calendar_cuts: &mut Vec<CalendarCut>,
         surface: impl Fn(SplineSolution, CarryCurve) -> Surface,
     ) -> Result<(Surface, SolverStatus, TerminalPrices)> {
+        self.program(anchor, previous, calendar_cuts, &surface, None)
+    }
+
+    fn program(
+        &self,
+        anchor: Option<&Surface>,
+        previous: Option<&Surface>,
+        calendar_cuts: &mut Vec<CalendarCut>,
+        surface: &impl Fn(SplineSolution, CarryCurve) -> Surface,
+        mut step: Option<&mut direct::Step<'_>>,
+    ) -> Result<(Surface, SolverStatus, TerminalPrices)> {
         let probe = &self.curves;
         let obs = &self.observations;
         let carry = self.carry;
@@ -305,7 +317,12 @@ impl<'a> Probe<'a> {
                     0.
                 };
                 let start = qp.num_vars();
-                let basis = Basis::around(&mut qp, pilot, tick, margin);
+                let basis = Basis::around(
+                    &mut qp,
+                    step.as_ref().map_or(pilot, |s| s.current.curve(j)),
+                    tick,
+                    margin,
+                );
                 let sparse = if self.chain.spec.is_american() || cfg.density_smooth == 0. {
                     SparseSmoothing::Off
                 } else if carry.calendar.group_of(j).expiries().len() > 1 {
@@ -336,6 +353,9 @@ impl<'a> Probe<'a> {
                         );
                     }
                 }
+                if step.is_some() {
+                    return basis;
+                }
                 for (o, weight) in obs[j].rows.iter().zip(weights) {
                     o.loss(
                         &mut qp,
@@ -352,6 +372,7 @@ impl<'a> Probe<'a> {
             })
             .collect::<Vec<_>>();
         let pairs = carry.calendar.pairs();
+        qp.coupled = step.as_ref().is_some_and(|s| s.predict);
         let compare = |qp: &mut Qp, pair: DeliveryPair, x| {
             let (i, j) = (pair.earlier(), pair.later());
             let scale = carry.premium_scale(i) / self.ticks[i];
@@ -409,15 +430,33 @@ impl<'a> Probe<'a> {
         for cut in calendar_cuts.iter() {
             compare(&mut qp, cut.pair, cut.x);
         }
+        if let Some(s) = step.as_mut() {
+            s.build(&mut qp, &bases, &mut pending)?;
+        }
         if cfg.max_cal_refinements == 0 {
             // No later active-set pass is available to expand these rows.
             for loss in pending.drain(..) {
                 loss.expand(&mut qp);
             }
         }
+        let mut history = std::collections::BTreeMap::new();
         for round in 0..=cfg.max_cal_refinements {
             let (solution, status) = qp
                 .solve(cfg.solver_tol)
+                .or_else(|err| {
+                    if let Some(s) = step.as_mut() {
+                        s.predict = false;
+                        if qp.coupled {
+                            qp.coupled = false;
+                            if let Ok(solution) = qp.solve(cfg.solver_tol) {
+                                return Ok(solution);
+                            }
+                        }
+                        qp.equilibrated(cfg.solver_tol)
+                    } else {
+                        Err(err)
+                    }
+                })
                 .with_context(|| format!("joint distribution solve {round}"))?;
             let curves = bases.iter().map(|b| b.solve(&solution)).collect::<Vec<_>>();
             let mut cuts = expand_outside(&mut qp, &mut pending, &solution);
@@ -431,6 +470,23 @@ impl<'a> Probe<'a> {
                         );
                     }
                     compare(&mut qp, pair, x);
+                    // Repeated moving extrema can spend a full solve per
+                    // bisection. Bracket this peak at the local quadratic
+                    // zero distance. All extra rows are valid pointwise
+                    // inequalities and expire with this linearization.
+                    // Bracket only around an accepted, certified surface.
+                    // During feasibility restoration extra cuts can change
+                    // which trial first fits the refinement budget.
+                    if qp.coupled && round > 0 && step.as_ref().is_some_and(|s| !s.refresh_calendar)
+                    {
+                        let curvature = curves[j].density(x) - curves[i].density(x);
+                        if curvature > 0. {
+                            let radius = (2. * gap / curvature).sqrt().min(0.01 * x);
+                            for t in [-1., -0.5, -0.25, 0.25, 0.5, 1.] {
+                                compare(&mut qp, pair, x + t * radius);
+                            }
+                        }
+                    }
                     calendar_cuts.push(CalendarCut { pair, x });
                     cuts += 1;
                 }
@@ -438,7 +494,11 @@ impl<'a> Probe<'a> {
             if cuts > 0 && cfg.max_cal_refinements > 0 {
                 continue;
             }
-            let candidate = surface(SplineSolution::new(curves, obs), carry.clone());
+            let next = match step.as_mut() {
+                Some(s) => s.decode(&solution)?,
+                None => carry.clone(),
+            };
+            let candidate = surface(SplineSolution::new(curves, obs), next);
             // Exercise depends on the final smile and ATM variance clock.
             // Reprice only after the quote and continuous-calendar cuts settle.
             if cfg.max_cal_refinements == 0
@@ -448,10 +508,23 @@ impl<'a> Probe<'a> {
             {
                 return Ok((candidate, status, TerminalPrices::default()));
             }
-            let (cuts, cache) = self.fixed_strike_cuts(&mut qp, &bases, &candidate)?;
+            let (cuts, cache) = self.fixed_strike_cuts(
+                &mut qp,
+                &bases,
+                &candidate,
+                step.as_deref(),
+                &solution,
+                &mut history,
+            )?;
+            if let Some(s) = step.as_mut() {
+                s.widespread |= cuts > 2 * self.chain.expiries.len();
+            }
             if cuts == 0 {
                 return Ok((candidate, status, cache));
             }
+        }
+        if let Some(s) = step {
+            s.exhausted = true;
         }
         bail!(UnfoldError::solver_failure(
             "distribution certification limit reached"
@@ -463,8 +536,11 @@ impl<'a> Probe<'a> {
         qp: &mut Qp,
         bases: &[Basis],
         candidate: &Surface,
+        step: Option<&direct::Step<'_>>,
+        solution: &[f64],
+        history: &mut std::collections::BTreeMap<(usize, bool, u64), f64>,
     ) -> Result<(usize, TerminalPrices)> {
-        let carry = self.carry;
+        let carry = candidate.carry();
         // Match the audit, which covers every listed contract on both rights.
         let tick = self.chain.min_tick();
         let tolerance =
@@ -507,6 +583,14 @@ impl<'a> Probe<'a> {
         })?;
         let mut cache = TerminalPrices::default();
         let mut cuts = 0;
+        // More violations than one per right and tenor suggest a
+        // common carry displacement. Rebuild the coupled Jacobian then,
+        // or if the previous correction failed to reduce the observed gap.
+        // Once a feasible iterate exists the previous tangent provides
+        // a feasible backstop. Refresh only if the cut actually stalls.
+        let broad = step.is_some_and(|s| s.refresh_calendar)
+            && checks.iter().map(|v| v.0.len()).sum::<usize>() > 2 * checks.len();
+        let mut columns = None;
         for (i, (violations, prices)) in checks.into_iter().enumerate() {
             cache.merge(prices);
             let j = i + 1;
@@ -517,6 +601,23 @@ impl<'a> Probe<'a> {
             let tick = self.ticks[i].min(self.ticks[j]);
             for (kind, k, near, far) in violations {
                 let gap = near.value() - far.value();
+                let old = step
+                    .and_then(|_| history.insert((i, kind == OptionKind::Put, k.to_bits()), gap));
+                let stalled = old.is_some_and(|before| gap >= before);
+                if let Some(row) = step
+                    .and_then(|s| s.calendar_move(i, kind, k))
+                    .filter(|_| !broad && !stalled)
+                {
+                    let movement = row.eval(solution);
+                    if movement > 0. {
+                        qp.le(
+                            row * (1. / tick),
+                            Row::constant((movement - gap).max(0.) / tick),
+                        );
+                        cuts += 1;
+                        continue;
+                    }
+                }
                 // A change in the European price also changes the exercise
                 // premium. Estimate that response over the gap to close.
                 let a = pricers[i]
@@ -525,6 +626,28 @@ impl<'a> Probe<'a> {
                 let b = pricers[j]
                     .slope(kind, k, far, gap)
                     .at_expiries([self.input_index(j)])?;
+                if let Some(step) = step.filter(|_| broad || stalled) {
+                    if columns.is_none() {
+                        columns = Some(step.calendar_columns(candidate, bases)?);
+                    }
+                    let mut row = bases[i].call(k / carry.f[i]) * (carry.a[i] * a)
+                        - bases[j].call(k / carry.f[j]) * (carry.a[j] * b);
+                    for (direction, bumped) in columns.as_ref().unwrap() {
+                        let leg = |j: usize| {
+                            CalendarPricers::new(bumped.expiry(j).unwrap())?.refined(kind, k, None)
+                        };
+                        let dg = leg(i)?.value() - leg(j)?.value() - gap;
+                        if dg.abs() > tick * 1e-9 {
+                            row = row + direction.clone() * dg;
+                        }
+                    }
+                    // Anchor the plane at the repriced trial. Aim inside
+                    // the envelope and always recertify on the exact tree.
+                    let rhs = row.eval(solution) - gap + 0.25 * tolerance;
+                    qp.le(row * (1. / tick), Row::constant(rhs / tick));
+                    cuts += 1;
+                    continue;
+                }
                 if a == 0. && b == 0. {
                     bail!(
                         UnfoldError::solver_failure(

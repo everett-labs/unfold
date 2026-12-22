@@ -46,8 +46,8 @@ use crate::validation::non_negative;
 
 /// Which quotes to use for surface calibration and quote-fit metrics.
 ///
-/// Carry estimation still uses available call/put pairs. For American options,
-/// the fitted surface affects early exercise premiums used in later carry estimates.
+/// Carry estimation still uses available call/put pairs. With the default American
+/// solver, the fitted surface affects early exercise premiums used in later carry estimates.
 ///
 /// | Contract | `ContractDefault` | `All` | `OtmOnly` |
 /// | --- | --- | --- | --- |
@@ -57,7 +57,11 @@ use crate::validation::non_negative;
 ///
 /// For each upfront American futures delivery with no two-sided OTM quotes
 /// at its initial forward, the default admits near-ITM spreads via `All`.
-/// Explicit `OtmOnly` always excludes ITM quotes.
+/// Explicit `OtmOnly` excludes ITM quotes from the initial smile fit and quote-fit
+/// metrics. [`Stripped`](crate::AmericanSolver::Stripped) also excludes them from
+/// subsequent smile fits. [`Direct`](crate::AmericanSolver::Direct) jointly fits
+/// carry and the smile to raw American quotes from both sides, favoring the
+/// selected side when both a call and a put are available.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub enum QuoteSelection {
     /// Choose from the chain's [`ContractSpec`] on each fit.
@@ -132,8 +136,8 @@ pub struct FitConfig {
     /// Grid resolution, quote penalties, smoothing, tail behavior, solver
     /// tolerances and anchoring to a previous fit.
     pub spline: SplineConfig,
-    /// Run [`audit_surface`](crate::audit_surface) after fitting. Defaults to `true`. Quote errors are
-    /// measured even when the audit is disabled.
+    /// Run [`audit_surface`](crate::audit_surface) after fitting. Defaults to `true`. Quote errors
+    /// are measured even when the audit is disabled.
     pub run_audit: bool,
 }
 
@@ -150,6 +154,10 @@ impl Default for FitConfig {
 }
 
 impl FitConfig {
+    fn direct_american(&self, spec: ContractSpec) -> bool {
+        spec.is_american() && self.american.solver == crate::AmericanSolver::Direct
+    }
+
     /// Check the carry, exercise and spline settings. Compatibility with the chain's
     /// [`ContractSpec`] is checked when fitting.
     pub fn validate(&self) -> Result<()> {
@@ -372,13 +380,18 @@ impl Engine {
             ..Timing::default()
         };
 
+        let conditioned = if cfg.direct_american(chain.spec) && !cfg.carry.allow_negative_rates {
+            crate::spline_qp::direct::supported_book(chain)
+        } else {
+            None
+        };
         let Calibrated {
             mut cache,
             surface,
             solver_status,
             american_iterations,
         } = Calibration {
-            chain,
+            chain: conditioned.as_ref().unwrap_or(chain),
             name,
             config: cfg,
             selection: vec![selection; chain.expiries.len()],

@@ -350,7 +350,7 @@ impl<'a> CalendarPricers<'a> {
         })
     }
 
-    fn refined(
+    pub(crate) fn refined(
         &self,
         kind: OptionKind,
         strike: f64,

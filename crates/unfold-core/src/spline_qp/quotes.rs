@@ -18,6 +18,7 @@
 use exn::bail;
 
 use super::Curve;
+use super::ExercisePremiums;
 use super::SplineConfig;
 use super::qp::Qp;
 use super::qp::Row;
@@ -34,7 +35,6 @@ use crate::interpolation::smoothstep;
 use crate::prices::ContinuationEvidence;
 use crate::prices::EuropeanCall;
 use crate::prices::EuropeanPrice;
-use crate::prices::ExercisePremiums;
 use crate::prices::RawPrice;
 
 pub(super) struct Observation {
@@ -135,13 +135,30 @@ impl LocalWidth {
     }
 }
 
-pub(super) fn observations(
+// The first stripped pass also has no premium estimate. Only the direct
+// pilot should draw on paired quotes deep in the exercise region.
+pub(crate) enum Pilot<'a> {
+    Standard(ExercisePremiums<'a>),
+    Direct,
+}
+
+impl<'a> From<ExercisePremiums<'a>> for Pilot<'a> {
+    fn from(premiums: ExercisePremiums<'a>) -> Self {
+        Self::Standard(premiums)
+    }
+}
+
+pub(super) fn observations<'a>(
     chain: &PreparedChain<'_>,
     carry: &CarryCurve,
-    premiums: ExercisePremiums<'_>,
+    pilot: impl Into<Pilot<'a>>,
     selection: &[ResolvedQuoteSelection],
     cfg: &SplineConfig,
 ) -> Result<Vec<ExpiryObservations>> {
+    let (premiums, direct) = match pilot.into() {
+        Pilot::Standard(premiums) => (premiums, false),
+        Pilot::Direct => (ExercisePremiums::Unstripped, true),
+    };
     let upfront_american = chain.spec.is_american() && !chain.spec.is_futures_style_margin();
     let stripped = matches!(premiums, ExercisePremiums::Adjusted { .. });
     let samples = chain
@@ -151,6 +168,7 @@ pub(super) fn observations(
         .map(|(j, expiry)| {
             let scale = carry.premium_scale(j);
             let floor = premiums.floor(j);
+            let contrast = direct.then(|| super::direct::contrast(chain, j));
             let mut samples = expiry
                 .rows
                 .clone()
@@ -162,7 +180,10 @@ pub(super) fn observations(
                     }
                     // Stripping a premium cannot recover continuation from
                     // an exercise-dominated price. Daily margin has no discount.
-                    if upfront_american && row.kind.is_itm_beyond(x, 0.03) {
+                    if upfront_american
+                        && (!direct || row.opposite.is_none())
+                        && row.kind.is_itm_beyond(x, 0.03)
+                    {
                         return None;
                     }
                     let evidence = ContinuationEvidence::new(row, floor.as_ref());
@@ -178,6 +199,18 @@ pub(super) fn observations(
                     if bid.is_none() && ask.is_none() {
                         return None;
                     }
+                    let noise = match &contrast {
+                        Some(scores) => {
+                            let depth = row.kind.intrinsic(1., x) * scale;
+                            let noise = if upfront_american {
+                                evidence.noise.hypot(0.08 * depth)
+                            } else {
+                                evidence.noise
+                            };
+                            noise * (1. + scores[i - expiry.rows.start].powi(2))
+                        }
+                        None => evidence.noise,
+                    };
                     let mid = evidence.spread.map(|s| s.midpoint());
                     let midpoint = evidence.midpoint.map(|(m, w)| (target(m), w));
                     let time_value = mid.map(|m| {
@@ -202,7 +235,7 @@ pub(super) fn observations(
                             bid,
                             ask,
                             midpoint,
-                            noise: evidence.noise,
+                            noise,
                             conflict: 0.,
                         },
                         time_value,
@@ -487,13 +520,17 @@ impl Observation {
 
 // A Huber loss equals its quadratic extension in the central band.
 // An inactive one-sided loss is identically zero on the safe side. Add
-// the extra degrees of freedom only where a candidate actually leaves it.
+// the extra degrees of freedom where a candidate leaves it or a nearby crossing is predicted.
 // If all remaining rows agree in value and gradient at the solution, the
 // convex first-order conditions also hold for the unrestricted problem.
 pub(super) enum PendingLoss {
     Quadratic { row: Row, weight: f64 },
     Inactive { row: Row, weight: f64 },
 }
+
+// A prediction only adds exact epigraphs. It never changes a loss or
+// accepts an unexpanded row beyond its breakpoint.
+pub(super) const GUARD: f64 = 0.05;
 
 impl PendingLoss {
     pub(super) fn expand(self, qp: &mut Qp) {
@@ -506,12 +543,25 @@ impl PendingLoss {
 
 pub(super) fn expand_outside(qp: &mut Qp, pending: &mut Vec<PendingLoss>, x: &[f64]) -> usize {
     let before = pending.len();
+    // Only speculate when we already owe a solve. A near miss alone
+    // must never consume another refinement.
+    let guard = if qp.coupled {
+        if !pending.iter().any(|q| match q {
+            PendingLoss::Quadratic { row, .. } => row.eval(x).abs() > 1.,
+            PendingLoss::Inactive { row, .. } => row.eval(x) > 0.,
+        }) {
+            return 0;
+        }
+        GUARD
+    } else {
+        0.
+    };
     pending.retain(|q| {
         match q {
-            PendingLoss::Quadratic { row, weight } if row.eval(x).abs() > 1. => {
+            PendingLoss::Quadratic { row, weight } if row.eval(x).abs() > 1. - guard => {
                 qp.expand(row, *weight)
             }
-            PendingLoss::Inactive { row, weight } if row.eval(x) > 0. => {
+            PendingLoss::Inactive { row, weight } if row.eval(x) > -guard => {
                 qp.hinge(row.clone(), *weight)
             }
             _ => return true,

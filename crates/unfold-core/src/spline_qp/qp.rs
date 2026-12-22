@@ -36,6 +36,9 @@ pub struct Row {
     terms: Vec<(usize, f64)>,
 }
 impl Row {
+    pub fn has_terms(&self) -> bool {
+        !self.terms.is_empty()
+    }
     pub fn constant(value: f64) -> Self {
         Self {
             const_term: value,
@@ -94,7 +97,7 @@ impl Mul<f64> for Row {
     }
 }
 
-#[derive(Default)]
+#[derive(Default, Clone)]
 struct Entries {
     rows: Vec<usize>,
     cols: Vec<usize>,
@@ -108,20 +111,85 @@ impl Entries {
             self.values.push(v);
         }
     }
-    fn matrix(self, m: usize, n: usize) -> CscMatrix<f64> {
-        CscMatrix::new_from_triplets(m, n, self.rows, self.cols, self.values)
+    // Aggregate in insertion order. Quote outer products repeatedly hit
+    // the same small spline and carry blocks. Bucket by column first,
+    // then sort only the distinct row indices in each column.
+    fn matrix(&self, m: usize, n: usize) -> CscMatrix<f64> {
+        let mut offsets = vec![0usize; n + 1];
+        for &j in &self.cols {
+            offsets[j] += 1;
+        }
+        let mut next = 0;
+        for count in &mut offsets {
+            let len = *count;
+            *count = next;
+            next += len;
+        }
+        let mut entries = vec![(0, 0.); next];
+        for ((&i, &j), &v) in self.rows.iter().zip(&self.cols).zip(&self.values) {
+            entries[offsets[j]] = (i, v);
+            offsets[j] += 1;
+        }
+        let mut rows = Vec::new();
+        let mut values = Vec::new();
+        let mut sums = vec![None; m];
+        let mut start = 0;
+        for end in &mut offsets[..n] {
+            let first = rows.len();
+            for &(i, v) in &entries[start..*end] {
+                if sums[i].is_none() {
+                    rows.push(i);
+                }
+                *sums[i].get_or_insert(0.) += v;
+            }
+            rows[first..].sort_unstable();
+            values.extend(rows[first..].iter().map(|&i| sums[i].take().unwrap()));
+            start = *end;
+            *end = first;
+        }
+        offsets[n] = rows.len();
+        CscMatrix::new(m, n, offsets, rows, values)
     }
 }
 
-#[derive(Default)]
+#[derive(Default, Clone)]
 pub struct Qp {
     linear: Vec<f64>,
     var_expiry: Vec<Option<usize>>,
     hessian: Entries,
     inequalities: Vec<Row>,
+    reference_cost: f64,
+    pub(super) coupled: bool,
 }
 
 impl Qp {
+    // Copy the regularizer before introducing quote slacks. Basis and carry
+    // increments are centred at zero, so constants cancel from merit changes.
+    pub fn regularizer(&self) -> impl Fn(&[f64]) -> f64 + use<> {
+        let q = self.linear.clone();
+        let reference = self.reference_cost;
+        let h = self
+            .hessian
+            .rows
+            .iter()
+            .zip(&self.hessian.cols)
+            .zip(&self.hessian.values)
+            .map(|((&i, &j), &v)| (i, j, if i == j { v * 0.5 } else { v }))
+            .collect::<Vec<_>>();
+        move |x| {
+            -reference
+                + q.iter().zip(x).map(|(a, b)| a * b).sum::<f64>()
+                + h.iter().map(|&(i, j, v)| v * x[i] * x[j]).sum::<f64>()
+        }
+    }
+    // Density wing slacks use absolute coordinates even when spline
+    // controls are increments. Subtract the old positive-part cost.
+    pub fn wing_penalty(&mut self, excess: Row, weight: f64) {
+        self.reference_cost += weight * excess.const_term.max(0.).powi(2);
+        let u = self.var();
+        self.le(excess, u.clone());
+        self.penalty(u, weight);
+    }
     pub fn num_vars(&self) -> usize {
         self.linear.len()
     }
@@ -220,6 +288,45 @@ impl Qp {
             .with_expiry_indices(vars.filter_map(|j| self.owner(j)))
     }
 
+    // A second coordinate system for ill-conditioned joint problems.
+    // With x = S y transform the complete objective and every inequality.
+    // RHS scaling and the physical feasibility tolerances are unchanged.
+    pub fn equilibrated(&self, tol: f64) -> Result<(Vec<f64>, SolverStatus)> {
+        let mut norm = vec![0_f64; self.linear.len()];
+        let mut qp = self.clone();
+        let h = &mut qp.hessian;
+        for ((&i, &j), &v) in h.rows.iter().zip(&h.cols).zip(&h.values) {
+            if i == j {
+                norm[i] += v.abs();
+            }
+        }
+        for row in &qp.inequalities {
+            for &(i, v) in &row.terms {
+                norm[i] += (v / row.const_term.abs().max(1.)).powi(2);
+            }
+        }
+        let scales = norm
+            .iter()
+            .map(|v| v.sqrt().clamp(1e-4, 1e4).recip())
+            .collect::<Vec<_>>();
+        for ((&i, &j), v) in h.rows.iter().zip(&h.cols).zip(&mut h.values) {
+            *v *= scales[i] * scales[j];
+        }
+        for row in &mut qp.inequalities {
+            for (i, v) in &mut row.terms {
+                *v *= scales[*i];
+            }
+        }
+        for (v, s) in qp.linear.iter_mut().zip(&scales) {
+            *v *= s;
+        }
+        let (mut x, status) = qp.solve(tol)?;
+        for (v, s) in x.iter_mut().zip(scales) {
+            *v *= s;
+        }
+        Ok((x, status))
+    }
+
     pub fn solve(&self, tol: f64) -> Result<(Vec<f64>, SolverStatus)> {
         let n = self.linear.len();
         let mut a = Entries::default();
@@ -244,13 +351,7 @@ impl Qp {
         {
             bail!(self.nonfinite_error(&a, &rhs));
         }
-        let p = CscMatrix::new_from_triplets(
-            n,
-            n,
-            self.hessian.rows.clone(),
-            self.hessian.cols.clone(),
-            self.hessian.values.clone(),
-        );
+        let p = self.hessian.matrix(n, n);
         let constraints = a.matrix(rhs.len(), n);
         let cones = [NonnegativeConeT(self.inequalities.len())];
         let settings = DefaultSettings {
@@ -260,10 +361,31 @@ impl Qp {
             tol_gap_rel: tol.max(1e-9),
             ..Default::default()
         };
+        // Coupled SQP blocks are already in local tick coordinates. A
+        // smaller static perturbation needs less iterative refinement of
+        // each KKT factorization. This never changes a stopping tolerance.
+        let settings = if self.coupled {
+            DefaultSettings {
+                // Bound speculative work. Even a reduced-accuracy exit
+                // at this cap must defer to the standard factorization.
+                max_iter: 64,
+                static_regularization_constant: 1e-12,
+                iterative_refinement_max_iter: 1,
+                ..settings
+            }
+        } else {
+            settings
+        };
+        let limit = settings.max_iter;
         let mut solver = DefaultSolver::new(&p, &self.linear, &constraints, &rhs, &cones, settings)
             .or_raise(|| UnfoldError::solver_failure("spline QP initialization failed"))?;
         solver.solve();
         let s = solver.solution;
+        if self.coupled && s.iterations >= limit {
+            bail!(UnfoldError::solver_failure(
+                "predictor solve budget exhausted"
+            ));
+        }
         let status = SolverStatus::checked("spline QP", s.status, s.iterations, &s.x)?;
         Ok((s.x, status))
     }
@@ -483,5 +605,47 @@ impl Qp {
             }
         }
         bail!(UnfoldError::solver_failure("Huber probe did not converge"))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn sparse_assembly_matches_clarabel_triplets() {
+        let compare = |m, n, triplets: &[(usize, usize, f64)]| {
+            let mut entries = Entries::default();
+            for &(i, j, v) in triplets {
+                entries.push(i, j, v);
+            }
+            let actual = entries.matrix(m, n);
+            let expected = CscMatrix::new_from_triplets(
+                m,
+                n,
+                triplets.iter().map(|t| t.0).collect(),
+                triplets.iter().map(|t| t.1).collect(),
+                triplets.iter().map(|t| t.2).collect(),
+            );
+            assert_eq!((actual.m, actual.n), (expected.m, expected.n));
+            assert_eq!(actual.colptr, expected.colptr);
+            assert_eq!(actual.rowval, expected.rowval);
+            assert_eq!(actual.nzval, expected.nzval);
+        };
+        let mut shuffled = [
+            (3, 2, 4.),
+            (1, 0, 2.),
+            (0, 2, 5.),
+            (3, 2, -4.),
+            (3, 0, 1.),
+            (1, 0, 3.),
+            (1, 2, -2.),
+        ];
+        compare(4, 5, &shuffled);
+        shuffled.reverse();
+        compare(4, 5, &shuffled);
+        for (m, n) in [(0, 0), (0, 3), (3, 0), (3, 4)] {
+            compare(m, n, &[]);
+        }
     }
 }

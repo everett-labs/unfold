@@ -44,7 +44,9 @@ use crate::validation::positive;
 #[derive(Debug, Clone)]
 pub struct CarryConfig {
     /// Allow rates down to −5% and discount factors that rise with maturity.
-    /// Defaults to `false`, which requires nonnegative rates.
+    /// Defaults to `false`, which requires nonnegative rates. For American
+    /// futures, `Direct` then enforces nonincreasing discounts separately
+    /// within each delivery.
     pub allow_negative_rates: bool,
     /// Annualized, continuously compounded rate cap. Defaults to `0.15` (15%).
     /// For futures with a published forward, the fit uses the lower of this cap and 6%.
@@ -67,7 +69,12 @@ impl CarryConfig {
     }
 
     /// Use one discount interval for the raw quote screen and both carry programs.
-    fn discount_bounds(&self, spec: ContractSpec, t: f64, published: bool) -> (f64, f64) {
+    pub(crate) fn discount_bounds(
+        &self,
+        spec: ContractSpec,
+        t: f64,
+        published: bool,
+    ) -> (f64, f64) {
         if spec.is_futures_style_margin() {
             return (1.0, 1.0);
         }
@@ -407,6 +414,48 @@ impl CarryPoint {
 }
 
 impl CarryCurve {
+    pub(crate) fn trial(
+        &self,
+        chain: &PreparedChain<'_>,
+        spot: f64,
+        f: Vec<f64>,
+        d: Vec<f64>,
+        steps: Vec<f64>,
+    ) -> Result<Self> {
+        let prepaid = f.iter().zip(&d).map(|(f, d)| f * d).collect();
+        linear_curve(
+            chain,
+            self.times.clone(),
+            self.expiries.clone(),
+            joint::Estimates {
+                spot,
+                prepaid,
+                discounts: d,
+                dividend_steps: steps,
+            },
+            f,
+            self.sources.clone(),
+        )
+    }
+
+    pub(crate) fn caps(t: f64) -> (f64, f64) {
+        (joint::prepaid_cap(t), joint::dividend_cap(t))
+    }
+
+    pub(crate) fn plateaus(
+        chain: &PreparedChain<'_>,
+        cfg: &CarryConfig,
+    ) -> Result<Vec<(usize, f64, f64)>> {
+        Ok(parity::collect(chain, ExercisePremiums::Unstripped, cfg)?
+            .exercise_windows
+            .into_iter()
+            .map(|e| {
+                let d = (e.spot - e.call.mid.value()) / e.call.strike;
+                (e.expiry, d, e.put.mid.value() + e.spot - d * e.put.strike)
+            })
+            .collect())
+    }
+
     // Only the spot and prepaid prices participate in the coupled smile step.
     // Keep the refit's constrained discounts and raw dividend increments.
     pub(crate) fn with_spot_prices(

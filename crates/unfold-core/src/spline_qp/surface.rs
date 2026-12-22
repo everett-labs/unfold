@@ -186,6 +186,13 @@ impl Surface {
         &self.quote_selection
     }
 
+    pub(super) fn into_solution(self) -> SplineSolution {
+        SplineSolution {
+            curves: self.curves,
+            widths: self.widths,
+            quoted_strike_ranges: self.quoted_strike_ranges,
+        }
+    }
     pub(crate) fn curve(&self, j: usize) -> &Curve {
         &self.curves[j]
     }
@@ -207,10 +214,21 @@ impl Surface {
     /// The anchor interpolates in increasing ATM variance. If inversion
     /// fails, use the reference width. This never enters strict IV queries.
     fn increasing_atm_variances(&self, indices: impl Iterator<Item = usize>) -> Vec<f64> {
+        self.shifted_variances(indices, None)
+    }
+    fn shifted_variances(
+        &self,
+        indices: impl Iterator<Item = usize>,
+        shift: Option<(usize, NormalizedCall)>,
+    ) -> Vec<f64> {
         let mut variances = Vec::with_capacity(indices.size_hint().0);
         for j in indices {
             let t = self.maturities()[j];
             let call = self.curve(j).normalized_call(1.0);
+            let call = match shift {
+                Some((i, shifted)) if j == i => shifted,
+                _ => call,
+            };
             let iv = implied_vol_from_normalized_call(1.0, call, t);
             let variance = if iv.is_finite() {
                 iv * iv * t
@@ -232,7 +250,15 @@ impl Surface {
     }
 
     fn prepare_tree_clock(&mut self) {
-        let variances = self.increasing_atm_variances(0..self.n_expiries());
+        self.clock(None);
+    }
+    pub(super) fn shift_clock(mut self, j: usize, call: NormalizedCall) -> Self {
+        self.t_knots_all.clear();
+        self.clock(Some((j, call)));
+        self
+    }
+    fn clock(&mut self, shift: Option<(usize, NormalizedCall)>) {
+        let variances = self.shifted_variances(0..self.n_expiries(), shift);
 
         // Use one ATM clock for every strike in an American tree. Bound each
         // interval's variance rate relative to the median annualized variance.

@@ -140,10 +140,12 @@ mod validation;
 /// ```
 pub mod config {
     pub use crate::american::AmericanConfig;
+    pub use crate::american::AmericanSolver;
     pub use crate::carry::CarryConfig;
     pub use crate::spline_qp::SplineConfig;
 }
 
+pub use american::AmericanSolver;
 pub use audit::AmericanCalendarAudit;
 pub use audit::AmericanCalendarWorst;
 pub use audit::AuditReport;

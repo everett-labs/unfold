@@ -611,6 +611,7 @@ impl OptionChain {
                     ask: quote.ask.map(RawPrice::new),
                     tick: quote.tick.unwrap_or(self.tick),
                     opposite: None,
+                    rejected_bid: false,
                 });
             }
             let complete = by_strike.into_iter().filter_map(|(strike, (call, put))| {
@@ -676,6 +677,44 @@ pub(crate) struct PreparedChain<'a> {
 }
 
 impl PreparedChain<'_> {
+    /// Compact a delivery's row indices without losing original error indices.
+    pub(crate) fn delivery_block(&self, members: &[usize]) -> Self {
+        let mut rows = vec![];
+        let mut pairs = vec![];
+        let mut expiries = vec![];
+        for &j in members {
+            let e = &self.expiries[j];
+            let start = rows.len();
+            let index = |i| start + (i - e.rows.start);
+            rows.extend(self.rows[e.rows.clone()].iter().map(|r| Row {
+                opposite: r.opposite.map(index),
+                ..*r
+            }));
+            pairs.push(
+                self.pairs[j]
+                    .iter()
+                    .map(|p| StrikePair {
+                        strike: p.strike,
+                        call: index(p.call),
+                        put: index(p.put),
+                    })
+                    .collect(),
+            );
+            expiries.push(PreparedExpiry {
+                rows: start..rows.len(),
+                ..*e
+            });
+        }
+        Self {
+            calendar: DeliveryCalendar::new(self.spec, &expiries),
+            expiries,
+            rows,
+            pairs,
+            spec: self.spec,
+            spot_ref: self.spot_ref,
+        }
+    }
+
     /// Expiries are independent until the joint solve. Schedule longer
     /// maturities first and restore input order, including the first error.
     pub(crate) fn map_expiries<T: Send>(
@@ -766,6 +805,8 @@ pub(crate) struct Row {
     pub tick: f64,
     /// Other listed American right, including contracts with only one side.
     pub opposite: Option<usize>,
+    /// A two-sided bid removed by the structural American quote check.
+    pub rejected_bid: bool,
 }
 
 impl Row {
