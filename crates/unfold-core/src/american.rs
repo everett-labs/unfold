@@ -18,8 +18,6 @@
 
 mod grid;
 mod rollback;
-// The fixed-clock tangent has no calibration caller yet.
-#[cfg_attr(not(test), expect(dead_code))]
 mod tangent;
 
 use std::alloc::Layout;
@@ -140,7 +138,6 @@ impl<'a> TreeMarket<'a> {
         )
     }
 
-    #[cfg_attr(not(test), expect(dead_code))]
     pub(crate) fn tangent_for_expiry(&self, j: usize, min_steps: usize) -> tangent::Tangent {
         tangent::Tangent::from_carry(self.carry, j, self.variance_clock(j), min_steps)
     }

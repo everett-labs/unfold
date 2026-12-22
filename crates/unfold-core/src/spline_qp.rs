@@ -15,6 +15,8 @@
 //! Fit a stiff single-expiry distribution, then jointly estimate smooth
 //! densities with continuous calendar constraints on each delivery.
 
+#[cfg_attr(not(test), expect(dead_code))]
+mod direct;
 mod grid;
 mod qp;
 mod quotes;

@@ -428,9 +428,15 @@ impl Surface {
     /// where the spline price has no usable Black inverse.
     #[inline]
     pub(crate) fn exercise_iv(&self, j: usize, strike: f64) -> f64 {
-        let x = strike / self.carry.f[j];
-        self.iv_at_ratio(j, x)
-            .unwrap_or_else(|| self.reference_iv(j))
+        self.exercise_iv_status(j, strike).0
+    }
+
+    /// Only an inverted IV responds to changes in the fitted call.
+    pub(crate) fn exercise_iv_status(&self, j: usize, strike: f64) -> (f64, bool) {
+        match self.iv_at_ratio(j, strike / self.carry.f[j]) {
+            Some(iv) => (iv, true),
+            None => (self.reference_iv(j), false),
+        }
     }
 
     /// Tail-smoothed European implied volatility at expiry `j` and ratio `K / F`.

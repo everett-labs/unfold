@@ -39,7 +39,6 @@ pub struct Row {
     terms: Vec<(usize, f64)>,
 }
 impl Row {
-    #[cfg_attr(not(test), expect(dead_code))]
     pub fn has_terms(&self) -> bool {
         !self.terms.is_empty()
     }
@@ -49,7 +48,6 @@ impl Row {
             ..Self::default()
         }
     }
-    #[cfg_attr(not(test), expect(dead_code))]
     pub fn fixed_step(value: f64) -> Self {
         Self {
             const_term: value,
@@ -178,7 +176,6 @@ pub struct Qp {
 impl Qp {
     // Freeze R(x) - R(accepted) before introducing quote slacks. The
     // solver omits R(0), so reference_cost tracks R(accepted) - R(0).
-    #[cfg_attr(not(test), expect(dead_code))]
     pub fn regularizer(&self) -> impl Fn(&[f64]) -> f64 + use<> {
         let q = self.linear.clone();
         let reference = self.reference_cost;
