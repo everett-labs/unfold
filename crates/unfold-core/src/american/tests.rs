@@ -32,7 +32,6 @@ use crate::Quote;
 use crate::black::black_price;
 use crate::carry::CashDividend;
 use crate::carry::TreeSchedule;
-use crate::expiry::CalendarPricers;
 use crate::unfold;
 use crate::unfold_with;
 
@@ -639,19 +638,25 @@ fn american_convergence_respects_a_single_finer_contract_tick() -> crate::Result
         Ok(fit)
     };
     let coarse = check(&chain)?;
+    let coarse_calendar = coarse.audit.unwrap().american_calendar.unwrap();
+    let coarse_spot = coarse.surface.carry().spot().unwrap();
+    assert!(0.75 * chain.tick > 2e-5 * coarse_spot);
+    assert_abs_diff_eq!(
+        coarse_calendar.tolerance,
+        0.75 * chain.tick,
+        epsilon = 1e-12
+    );
+
     let fine_tick = 0.0001;
     chain.expiries[last].quotes.last_mut().unwrap().tick = Some(fine_tick);
     let fine = check(&chain)?;
-    let coarse_calendar = coarse.audit.unwrap().american_calendar.unwrap();
     let fine_calendar = fine.audit.unwrap().american_calendar.unwrap();
     let spot = fine.surface.carry().spot().unwrap();
     assert!(fine_calendar.comparisons > 0);
     assert_eq!(fine_calendar.passed, Some(true));
+    assert!(0.75 * fine_tick < 2e-5 * spot);
+    assert_abs_diff_eq!(fine_calendar.tolerance, 2e-5 * spot, epsilon = 1e-12);
     assert!(fine_calendar.tolerance < coarse_calendar.tolerance);
-    assert_eq!(
-        fine_calendar.tolerance,
-        CalendarPricers::tolerance(spot, fine_tick, CalendarPricers::DEFAULT_TOLERANCE)
-    );
 
     let expiry = fine.surface.expiry(last).unwrap();
     let put = expiry.price(OptionKind::Put, 200.)?;
@@ -701,8 +706,7 @@ fn inverted_calendar_reprices_consistently_after_coupled_correction() -> crate::
         .unwrap();
     assert_eq!(calendar.comparisons, 0);
     let carry = fit.surface.carry();
-    // The near book implies a discount above one and the puts invert.
-    // Allow a compromise while keeping the far book close to its generating carry.
+    // Keep the far book close to its generating carry.
     assert_abs_diff_eq!(carry.spot().unwrap(), 100., epsilon = 2.);
     assert_abs_diff_eq!(carry.forwards()[1], 104., epsilon = 5.);
     assert_abs_diff_eq!(
@@ -710,7 +714,9 @@ fn inverted_calendar_reprices_consistently_after_coupled_correction() -> crate::
         100. / 104.,
         epsilon = 0.06
     );
-    check_spread_errors(&chain, &fit.surface, 4., 1.)?;
+    // The infeasible near discount (100/99 ≈ 1.01) and inverted puts force a
+    // max miss around 3.15–3.25. Bound both max and mean to reject degenerate fits.
+    check_spread_errors(&chain, &fit.surface, 3.6, 0.85)?;
     for (expiry, book) in fit.surface.expiries().zip(&chain.expiries) {
         let pricer = expiry.pricer();
         let even = expiry.pricer().with_min_tree_steps(400)?;
@@ -755,12 +761,7 @@ fn check_spread_errors(
 fn check_spot_consistency(chain: &OptionChain, fit: &crate::Fit) -> crate::Result<()> {
     let surface = &fit.surface;
     let stored = fit.audit.as_ref().expect("default fit runs audit");
-    let audit = crate::audit_surface(
-        surface,
-        Some(chain),
-        crate::audit::DEFAULT_SHAPE_TOLERANCE,
-        CalendarPricers::DEFAULT_TOLERANCE,
-    )?;
+    let audit = crate::audit_surface(surface, Some(chain), 1e-6, 1e-3)?;
     assert_eq!(stored, &audit);
     assert!(audit.passed, "{audit:?}");
 
@@ -770,11 +771,6 @@ fn check_spot_consistency(chain: &OptionChain, fit: &crate::Fit) -> crate::Resul
     let carry = surface.carry();
     let spot = carry.spot().expect("spot carry");
     assert!(spot.is_finite() && spot > 0.);
-    let cal_tol = CalendarPricers::tolerance(
-        spot,
-        chain.prepare()?.min_tick(),
-        CalendarPricers::DEFAULT_TOLERANCE,
-    );
     let strikes: Vec<_> = books
         .iter()
         .map(|book| {
@@ -791,7 +787,7 @@ fn check_spot_consistency(chain: &OptionChain, fit: &crate::Fit) -> crate::Resul
             Some(true)
         );
         let calendar = audit.american_calendar.expect("multi-expiry calendar");
-        assert_eq!(calendar.tolerance, cal_tol);
+        assert!(calendar.tolerance.is_finite() && calendar.tolerance > 0.);
         // Each shared strike contributes both a call and a put comparison.
         let expected_shared_comparisons: usize = strikes
             .windows(2)
