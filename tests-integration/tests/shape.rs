@@ -634,3 +634,165 @@ fn a_wide_wing_interval_keeps_time_value_nonnegative_between_quotes_and_tail() -
     assert!(at_last_quote >= beyond && beyond >= 0.0);
     Ok(())
 }
+
+// Shift a lognormal to give it a lower bound while keeping the forward at 100.
+fn shifted_quotes(floor: f64, width: f64, tick: f64) -> Vec<Quote> {
+    let scale = 100.0 - floor;
+    (20..=92)
+        .map(|i| {
+            let k = 2.5 * f64::from(i);
+            let price = if k <= floor {
+                0.0
+            } else {
+                let call = scale * reference_call((k - floor) / scale, width * width);
+                call - (100.0 - k).max(0.0)
+            };
+            let kind = if k < 100.0 { Put } else { Call };
+            if price <= 2.5 * tick {
+                Quote::ask_only(kind, k, price + 2.0 * tick)
+            } else {
+                let quote = if kind == Put { Quote::put } else { Quote::call };
+                quote(k, price - 2.0 * tick, price + 2.0 * tick)
+            }
+        })
+        .collect()
+}
+
+fn assert_left_puts(expiry: Expiry<'_>, quotes: &[Quote], tick: f64) -> Result<()> {
+    let puts = quotes.iter().filter(|q| q.kind == Put && q.strike < 100.0);
+    assert!(puts.clone().any(|q| q.bid.is_none()));
+    assert!(puts.clone().any(|q| q.bid.is_some()));
+    for q in puts {
+        let price = expiry.european_price(Put, q.strike)?;
+        let ask = q.ask.unwrap();
+        assert!(
+            price <= ask + tick,
+            "K={} price {price}, ask {ask}",
+            q.strike
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn a_bounded_left_tail_respects_put_asks_across_the_first_live_bid() -> Result<()> {
+    let tick = 0.05;
+    let chain = book(shifted_quotes(75.0, 0.9, tick), tick);
+    let surface = fit(&chain)?;
+    let expiry = surface.expiry(0).unwrap();
+    assert_eq!(modes(expiry), 1);
+    assert_left_puts(expiry, &chain.expiries[0].quotes, tick)
+}
+
+#[test]
+fn positive_skew_term_structure_keeps_far_right_shoulder_unimodal() -> Result<()> {
+    // Both expiries share one lower bound and a constant volatility.
+    // The far expiry has a longer right shoulder but still only one peak.
+    let tick = 0.05;
+    let expiries = [0.25_f64, 1.0]
+        .into_iter()
+        .map(|time| {
+            let quotes = shifted_quotes(87.5, 1.1 * time.sqrt(), tick);
+            let mut expiry = ExpiryQuotes::new(time, quotes);
+            expiry.delivery = Some("A".into());
+            expiry.public_forward = Some(100.0);
+            expiry
+        })
+        .collect();
+    let spec = ContractSpec::linear_futures(European, FuturesStyle);
+    let chain = OptionChain::new(spec, tick, expiries);
+    let surface = fit(&chain)?;
+    let far = surface.expiry(1).unwrap();
+    assert_eq!(modes(far), 1);
+    assert_left_puts(far, &chain.expiries[1].quotes, tick)
+}
+
+#[test]
+fn single_corrupt_left_ask_cannot_collapse_local_smoothing() -> Result<()> {
+    let tick = 0.001;
+    let clean = (52..=192)
+        .step_by(4)
+        .filter(|&k| k != 56)
+        .map(|k| {
+            let k = f64::from(k);
+            let mid = 100.0 * reference_call(k / 100.0, 0.3 * 0.3) - (100.0 - k).max(0.0);
+            let quote = if k < 100.0 { Quote::put } else { Quote::call };
+            quote(k, mid - 3.0 * tick, mid + 3.0 * tick)
+        })
+        .collect::<Vec<_>>();
+    let fit_with = |bad: &[Quote]| -> Result<Surface> {
+        let mut quotes = clean.clone();
+        quotes.extend_from_slice(bad);
+        let cfg = FitConfig {
+            quote_selection: QuoteSelection::All,
+            ..FitConfig::default()
+        };
+        let result = unfold_with(&book(quotes, tick), &cfg)?;
+        assert!(result.audit.unwrap().passed);
+        let expiry = result.surface.expiry(0).unwrap();
+        assert_eq!(modes(expiry), 1);
+        for q in &clean[..2] {
+            let price = expiry.european_price(Put, q.strike)?;
+            assert!(
+                (q.bid.unwrap()..=q.ask.unwrap()).contains(&price),
+                "{q:?}: {price}"
+            );
+        }
+        Ok(result.surface)
+    };
+    fit_with(&[])?;
+    // A call imposes the same bad price constraint by parity, without a put
+    // ask to suggest that the left wing has narrowed.
+    let control = fit_with(&[Quote::ask_only(Call, 56.0, 44.0 + tick)])?;
+    let bad = Quote::ask_only(Put, 56.0, tick);
+    let single = fit_with(std::slice::from_ref(&bad))?;
+    let p = |s: &Surface| s.expiry(0).unwrap().european_price(Put, 56.0);
+    let shift = (p(&control)? - p(&single)?).abs();
+    assert!(shift < 1e-8, "K=56 shift={shift}");
+
+    // Duplicate contracts are invalid. Distinct listed strikes can still
+    // round to the same normalized strike and must count only once.
+    let f = single.expiry(0).unwrap().forward();
+    let twin = f64::from_bits(56.0_f64.to_bits() + 1);
+    assert_eq!(56.0 / f, twin / f);
+    fit_with(&[bad, Quote::ask_only(Put, twin, tick)])?;
+    Ok(())
+}
+
+#[test]
+fn bounded_left_tail_is_invariant_to_quote_order_and_respects_density_smooth_zero() -> Result<()> {
+    let tick = 0.05;
+    let mut chain = book(shifted_quotes(75.0, 0.9, tick), tick);
+    let prices = |chain: &OptionChain, cfg: &FitConfig| -> Result<Vec<f64>> {
+        let result = unfold_with(chain, cfg)?;
+        assert!(result.audit.unwrap().passed);
+        let expiry = result.surface.expiry(0).unwrap();
+        (50..=230)
+            .map(|k| expiry.european_price(if k < 100 { Put } else { Call }, f64::from(k)))
+            .collect()
+    };
+    let mut cfg = FitConfig::default();
+    let original = prices(&chain, &cfg)?;
+    chain.expiries[0].quotes.reverse();
+    assert_eq!(original, prices(&chain, &cfg)?);
+
+    // Hold the tail law fixed and express every put as a parity-equivalent call.
+    // Only the put book provides left-wing evidence for local smoothing.
+    cfg.quote_selection = QuoteSelection::All;
+    cfg.spline.left_tail_alpha = Some(10.0);
+    cfg.spline.density_smooth = 0.0;
+    let off = prices(&chain, &cfg)?;
+    for q in &mut chain.expiries[0].quotes {
+        if q.kind == Put {
+            let intrinsic = 100.0 - q.strike;
+            q.kind = Call;
+            q.bid = q.bid.map(|p| p + intrinsic);
+            q.ask = q.ask.map(|p| p + intrinsic);
+        }
+    }
+    let control = prices(&chain, &cfg)?;
+    for (k, (a, b)) in (50..=230).zip(off.iter().zip(control)) {
+        assert!((a - b).abs() < 1e-8, "K={k}: {a} vs {b}");
+    }
+    Ok(())
+}

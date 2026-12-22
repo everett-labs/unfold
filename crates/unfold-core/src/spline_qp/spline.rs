@@ -16,6 +16,7 @@
 //! knot values linearly, so a single inequality per knot covers all K.
 use super::qp::Qp;
 use super::qp::Row;
+use super::quotes::LocalWidth;
 use crate::prices::NormalizedCall;
 
 #[derive(Clone, Debug)]
@@ -200,7 +201,8 @@ impl Basis {
     /// In z=(K/F-1)/width the standardized density is width*C''.
     /// Spread each slope jump over its dual cell and integrate the squared
     /// result. Three adjacent densities touch only five call controls.
-    pub fn regularize(&self, qp: &mut Qp, width: f64, r2: f64, r0: f64) {
+    pub fn regularize(&self, qp: &mut Qp, local: &LocalWidth, r2: f64, r0: f64) {
+        let width = local.atm;
         let x = self.axis.breaks();
         for (i, f) in self.densities.iter().enumerate() {
             let left = i.saturating_sub(1);
@@ -211,7 +213,10 @@ impl Basis {
                     (self.densities[j + 1].clone() - self.densities[j].clone())
                         * (width * width / (x[j + 1] - x[j]))
                 };
-                qp.penalty(slope(i) - slope(i - 1), r2 / cell);
+                qp.penalty(
+                    slope(i) - slope(i - 1),
+                    r2 / cell * (local.length(local.at(x[i])) / width).powi(5),
+                );
             }
             // Trapezoidal lognormal anchor for weakly quoted wings.
             if r0 > 0. {
@@ -223,9 +228,17 @@ impl Basis {
     }
 
     /// Integrate squared density slope on the actual intervals. Outside
-    /// the quoted log-strike range, taper the density back to Black over
-    /// one local width and disallow new unsupported modes in the tails.
-    pub(crate) fn density_smooth(&self, qp: &mut Qp, w: f64, weight: f64, quoted: (f64, f64)) {
+    /// the quoted log-strike range, taper the density toward the local-width
+    /// Black reference over one ATM expiry width and disallow new unsupported
+    /// modes in the tails.
+    pub(crate) fn density_smooth(
+        &self,
+        qp: &mut Qp,
+        local: &LocalWidth,
+        weight: f64,
+        quoted: (f64, f64),
+    ) {
+        let w = local.atm;
         let x = self.axis.breaks();
         // Apply both wing rules outside the same one-width body. A short
         // run of nearly linear prices at the forward needs room to gain
@@ -235,11 +248,13 @@ impl Basis {
         for (i, pair) in self.densities.windows(2).enumerate() {
             let delta = (x[i + 1] - x[i]) / w;
             let change = (pair[1].clone() - pair[0].clone()) * w;
-            qp.penalty(change, weight / delta);
             let mid = (x[i] + x[i + 1]) * 0.5;
+            let width = local.at(mid);
+            qp.penalty(change, weight / delta * (local.length(width) / w).powi(3));
             let gap = (quoted.0 - mid.ln()).max(mid.ln() - quoted.1).max(0.) / w;
-            let z = mid.ln() / w + w / 2.;
-            let target = (-0.5 * z * z).exp() / ((2. * std::f64::consts::PI).sqrt() * mid);
+            let z = mid.ln() / width + width / 2.;
+            let target =
+                (-0.5 * z * z).exp() / ((2. * std::f64::consts::PI).sqrt() * mid) * (w / width);
             let avg = (pair[0].clone() + pair[1].clone()) * (w / 2.);
             qp.penalty(
                 avg - Row::constant(target),

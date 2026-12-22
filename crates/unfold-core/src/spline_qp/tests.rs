@@ -24,6 +24,7 @@ use serde::Deserialize;
 use super::SplineSolution;
 use super::qp::Qp;
 use super::qp::Row;
+use super::quotes::LocalWidth;
 use super::spline::Basis;
 use crate::ContractSpec;
 use crate::Engine;
@@ -505,7 +506,7 @@ fn local_polynomials_match_de_boor_and_both_analytic_wings() -> crate::Result<()
     let (power, rate) = (3.5, 4.);
     let mut qp = Qp::default();
     let basis = Basis::new(&mut qp, knots.to_vec(), power, rate);
-    basis.regularize(&mut qp, 0.35, 1., 1.);
+    basis.regularize(&mut qp, &LocalWidth::flat(0.35), 1., 1.);
     let solution = qp.probe(vec![(Row::constant(0.13) - basis.call(1.), 1.)])?;
     let curve = basis.solve(&solution);
     let (l, r) = (knots[0], knots[knots.len() - 1]);
@@ -552,7 +553,7 @@ fn banded_probe_matches_explicit_huber_in_either_order() -> crate::Result<()> {
         let basis = Basis::new(&mut qp, knots, 4., 5.);
         // Curvature couples all five diagonals. Conflicting call and put
         // prices at the forward force quadratic and saturated residuals.
-        basis.regularize(&mut qp, 0.25, 1., 0.002);
+        basis.regularize(&mut qp, &LocalWidth::flat(0.25), 1., 0.002);
         let mut losses = vec![];
         for (x, bid, ask) in [
             (0.82, 19., 21.),
