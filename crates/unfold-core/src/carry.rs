@@ -412,7 +412,6 @@ impl CarryPoint {
 }
 
 impl CarryCurve {
-    #[cfg_attr(not(test), expect(dead_code))]
     pub(crate) fn trial(
         &self,
         chain: &PreparedChain<'_>,
