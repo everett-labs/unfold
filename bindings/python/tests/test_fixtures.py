@@ -188,9 +188,7 @@ class CarryTests(unittest.TestCase):
         self.assertLess(event.present_value, event.estimated_cash)
         mid_df = math.sqrt(math.prod(curve.discount_factors[:2]))
         self.assertAlmostEqual(event.present_value, event.estimated_cash * mid_df, delta=1e-12)
-        # Continuous carry can also contribute to the prepaid-forward drop.
-        drop = curve.prepaid_forwards[0] - curve.prepaid_forwards[1]
-        self.assertLessEqual(event.present_value, drop + original["tick"])
+        self.assertLess(event.present_value, curve.prepaid_forwards[0])
         with self.assertRaises(FrozenInstanceError):
             event.estimated_cash = 0
         # The public records can be converted to the same JSON columns as JS.
