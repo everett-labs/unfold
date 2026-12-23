@@ -37,9 +37,11 @@ pub struct Diagnostics {
     pub quote_fit: QuoteFitMetrics,
     /// Elapsed time by stage, summed across fitting passes.
     pub timing: Timing,
-    /// Status of the last spline solve on the final pass.
+    /// Final spline status. American futures report [`SolverStatus::AlmostSolved`]
+    /// if any delivery's accepted solve used relaxed tolerances.
     pub solver_status: SolverStatus,
-    /// Early exercise adjustment passes after the initial fit. Zero for European exercise.
+    /// Passes after the initial fit, zero for European exercise. American futures
+    /// report the maximum across deliveries, including retries.
     pub american_iterations: usize,
 }
 
@@ -116,7 +118,8 @@ pub struct Timing {
     /// Estimating reference widths, building grids and fitting preliminary curves.
     #[serde(rename = "probe_ms", with = "milliseconds")]
     pub probe: Duration,
-    /// Solving the spline and building the surface.
+    /// Solving the spline and building the surface. For American futures this
+    /// includes the preliminary fit and exercise updates.
     #[serde(rename = "spline_ms", with = "milliseconds")]
     pub spline: Duration,
     /// Updating early exercise premiums during fitting. Zero for European exercise.

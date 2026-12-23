@@ -172,7 +172,11 @@ impl<'a> Expiry<'a> {
         self.surface.carry().sources()[self.index]
     }
 
-    /// Lowest and highest listed strikes with two-sided quotes selected for fitting.
+    /// Lowest and highest listed strikes with two-sided quotes selected by the
+    /// resolved reporting and scoring rule. A listed two-sided quote still
+    /// counts even if the American futures fit screens out its bid.
+    /// The default joint fit also considers quotes outside this range.
+    ///
     /// One-sided bounds do not extend the range. A single strike gives equal
     /// endpoints. Returns `None` if no selected quote has both a bid and an ask.
     pub fn quoted_strike_range(&self) -> Option<(f64, f64)> {

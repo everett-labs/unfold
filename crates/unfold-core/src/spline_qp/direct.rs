@@ -15,6 +15,7 @@
 mod book;
 mod step;
 
+pub(crate) use book::prepare;
 use quotes::Pilot::Direct;
 
 use super::*;
@@ -50,7 +51,6 @@ struct Accepted {
     cache: TerminalPrices,
 }
 
-#[cfg_attr(not(test), expect(dead_code))]
 pub(crate) fn fit(
     listed: &PreparedChain<'_>,
     chain: &PreparedChain<'_>,

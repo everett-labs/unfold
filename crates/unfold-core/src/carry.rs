@@ -41,6 +41,7 @@ use crate::validation::non_negative;
 use crate::validation::positive;
 
 /// Bounds on fitted zero rates for linear contracts with upfront premiums.
+/// American futures enforce these bounds across deliveries in maturity order.
 #[derive(Debug, Clone)]
 pub struct CarryConfig {
     /// Allow rates down to −5% and discount factors that rise with maturity.

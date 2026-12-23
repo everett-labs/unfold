@@ -15,7 +15,7 @@
 //! Fit a stiff single-expiry distribution, then jointly estimate smooth
 //! densities with continuous calendar constraints on each delivery.
 
-mod direct;
+pub(crate) mod direct;
 mod grid;
 mod qp;
 mod quotes;

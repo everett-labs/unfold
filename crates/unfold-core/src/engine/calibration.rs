@@ -94,28 +94,11 @@ impl Verification {
 
 impl<'a> Calibration<'a> {
     pub fn run(mut self) -> Result<Calibrated> {
-        let carry = self.carry(0, None)?;
-        // Freeze the default at each delivery's initial forward. Another
-        // delivery's OTM quotes cannot supply this one's smile.
-        if self.config.quote_selection == super::QuoteSelection::ContractDefault
-            && super::allows_delivery_fallback(self.chain.spec)
-        {
-            for group in self.chain.calendar.groups() {
-                let has_otm = group.expiries().iter().any(|&j| {
-                    self.chain.rows[self.chain.expiries[j].rows.clone()]
-                        .iter()
-                        .any(|r| {
-                            r.raw_spread().is_some()
-                                && self.selection[j].includes(r.kind, r.strike / carry.f[j])
-                        })
-                });
-                if !has_otm {
-                    for &j in group.expiries() {
-                        self.selection[j] = ResolvedQuoteSelection::All;
-                    }
-                }
-            }
+        if self.chain.spec.is_american() && self.chain.spec.is_futures() {
+            return self.direct();
         }
+        let carry = self.carry(0, None)?;
+
         let initial = self.probe(&carry, None)?;
         if !self.chain.spec.is_american() {
             return self.certify(initial, 0, None);
@@ -343,6 +326,53 @@ impl<'a> Calibration<'a> {
                 carry: source.surface.carry(),
             }),
         )
+    }
+
+    fn direct(mut self) -> Result<Calibrated> {
+        use crate::spline_qp::direct;
+        let start = Instant::now();
+        let (working, carry) = direct::prepare(self.chain, self.config)
+            .with_context(|| format!("carry estimation failed for `{}` (pass 0)", self.name))?;
+        self.timing.carry += start.elapsed();
+        // Freeze the default at each delivery's initial forward. Another
+        // delivery's OTM quotes cannot supply this one's smile.
+        if self.config.quote_selection == super::QuoteSelection::ContractDefault
+            && super::allows_delivery_fallback(self.chain.spec)
+        {
+            for group in working.calendar.groups() {
+                let has_otm = group.expiries().iter().any(|&j| {
+                    working.rows[working.expiries[j].rows.clone()]
+                        .iter()
+                        .any(|r| {
+                            r.raw_spread().is_some()
+                                && self.selection[j].includes(r.kind, r.strike / carry.f[j])
+                        })
+                });
+                if !has_otm {
+                    for &j in group.expiries() {
+                        self.selection[j] = ResolvedQuoteSelection::All;
+                    }
+                }
+            }
+        }
+        let start = Instant::now();
+        let (surface, solver_status, cache, american_iterations) = direct::fit(
+            self.chain,
+            &working,
+            &carry,
+            self.config,
+            &self.selection,
+            self.anchor,
+            &mut self.calendar_cuts,
+        )
+        .with_context(|| format!("direct American calibration failed for `{}`", self.name))?;
+        self.timing.spline += start.elapsed();
+        Ok(Calibrated {
+            surface,
+            solver_status,
+            cache: Some(cache),
+            american_iterations,
+        })
     }
 
     fn carry(

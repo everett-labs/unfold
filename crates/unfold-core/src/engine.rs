@@ -46,8 +46,7 @@ use crate::validation::non_negative;
 
 /// Which quotes to use for surface calibration and quote-fit metrics.
 ///
-/// Carry estimation still uses available call/put pairs. For American options,
-/// the fitted surface affects early exercise premiums used in later carry estimates.
+/// Carry estimation still uses available call/put pairs.
 ///
 /// | Contract | `ContractDefault` | `All` | `OtmOnly` |
 /// | --- | --- | --- | --- |
@@ -55,9 +54,13 @@ use crate::validation::non_negative;
 /// | Linear futures | `OtmOnly` | Allowed | Allowed |
 /// | Inverse spot | `OtmOnly` | Rejected | Allowed |
 ///
-/// For each upfront American futures delivery with no two-sided OTM quotes
-/// at its initial forward, the default admits near-ITM spreads via `All`.
-/// Explicit `OtmOnly` always excludes ITM quotes.
+/// For American futures, the table gives the default rule for reporting and
+/// scoring. An upfront delivery switches to `All` if no two-sided OTM quote
+/// survives screening at its initial forward.
+///
+/// With `ContractDefault`, the initial fit follows the same rule and skips
+/// unpaired upfront quotes more than 3% in the money. The joint fit then
+/// considers all listed quotes, subject to the usual quality filters.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub enum QuoteSelection {
     /// Choose from the chain's [`ContractSpec`] on each fit.
@@ -66,6 +69,11 @@ pub enum QuoteSelection {
     /// Consider both ITM and OTM quotes, subject to the usual quality filters.
     All,
     /// Use calls at or above the forward and puts below the forward.
+    ///
+    /// For American futures, the direct fit retains both legs of executable
+    /// parity pairs and all OTM quotes, excluding unpaired ITM quotes based
+    /// on the initial forward. Scoring and reported strike ranges use only
+    /// quotes that are OTM at the fitted forward.
     OtmOnly,
 }
 
