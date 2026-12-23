@@ -56,17 +56,80 @@ fn crossing(points: &[Parity], fallback: f64) -> Option<(f64, f64)> {
         .then_some((f, 1. - slope))
 }
 
-// A strike slope includes the early exercise premium. Use growth between
-// supported crossings to bound its rate estimate from below. Falling
-// forwards can also reflect discrete cash, so use the median growth.
+// Local forward growth includes dividend jumps. Use a median and allow
+// the long-end cross-strike slope to corroborate faster growth.
 fn crossing_rate(
     chain: &PreparedChain<'_>,
     raw: &CarryCurve,
     cfg: &CarryConfig,
+    books: &[Vec<Parity>],
     f: &[f64],
     support: &[bool],
     rates: &mut [f64],
 ) -> f64 {
+    let n = f.len();
+    if n > 5 && !cfg.allow_negative_rates {
+        let cross = (0..n)
+            .map(|j| {
+                books[j]
+                    .windows(2)
+                    .find_map(|w| {
+                        let (k1, d1) = (w[0].pair.strike, w[0].y - w[0].pair.strike);
+                        let (k2, d2) = (w[1].pair.strike, w[1].y - w[1].pair.strike);
+                        (d1 >= 0. && d2 < 0.).then(|| k1 + d1 * (k2 - k1) / (d1 - d2))
+                    })
+                    .unwrap_or(f[j])
+            })
+            .collect::<Vec<_>>();
+        let mut growth = (1..n)
+            .filter_map(|j| {
+                let dt = raw.times[j] - raw.times[j - 1];
+                (dt > 0.).then(|| (cross[j] / cross[j - 1]).ln() / dt)
+            })
+            .collect::<Vec<_>>();
+        let mut rate = if growth.is_empty() {
+            0.
+        } else {
+            median(&mut growth).clamp(0., cfg.max_rate)
+        };
+        let high = growth
+            .get(growth.len().saturating_sub(2))
+            .copied()
+            .unwrap_or(0.);
+        if rate < 1e-9 {
+            rate = 0.;
+        }
+        let j = n - 1;
+        let mut pairs = chain.pairs[j]
+            .iter()
+            .filter_map(|p| {
+                let y = chain.rows[p.call].raw_spread()?.midpoint().value()
+                    - chain.rows[p.put].raw_spread()?.midpoint().value();
+                Some((p.strike, y))
+            })
+            .collect::<Vec<_>>();
+        pairs.sort_by(|a, b| a.1.abs().total_cmp(&b.1.abs()));
+        pairs.truncate(15);
+        let mut slopes = vec![];
+        for a in &pairs {
+            for b in &pairs {
+                if a.0 > b.0 {
+                    slopes.push((b.1 - a.1) / (a.0 - b.0));
+                }
+            }
+        }
+        if slopes.len() > 20 {
+            let implied = -median(&mut slopes).max(0.01).ln() / raw.times[j];
+            if implied > rate && implied < cfg.max_rate {
+                rate = if high > implied && high < 1.5 * implied {
+                    high
+                } else {
+                    implied
+                };
+            }
+        }
+        return rate;
+    }
     if rates.is_empty() {
         return f64::NAN;
     }
@@ -117,16 +180,18 @@ fn smooth(at: &CarryCurve, tick: f64) -> bool {
 
 // A front cash event needs early exercise evidence. A forward below spot
 // alone is also consistent with a continuous yield.
-fn front_window(chain: &PreparedChain<'_>, points: &[Parity], spot: f64) -> bool {
+fn front_window(chain: &PreparedChain<'_>, points: &[Parity], spot: f64, front: f64) -> bool {
     points
         .iter()
         .filter(|p| {
             let k = p.pair.strike;
             let c = &chain.rows[p.pair.call];
             let spread = c.raw_spread().unwrap();
-            k < 0.97 * spot
+            k < 0.97 * front
                 && spread.width() <= 0.01 * spot
-                && (spread.midpoint().value() + k - spot).abs() <= spread.width().max(2. * c.tick)
+                && spread.bid.value() + k > front
+                && (spread.midpoint().value() + k - spot).abs()
+                    <= 0.5 * spread.width() + 2. * c.tick
         })
         .take(2)
         .count()
@@ -138,9 +203,72 @@ fn huber(x: f64) -> f64 {
     if a <= 1. { 0.5 * a * a } else { a - 0.5 }
 }
 
+// When too few strikes coincide, compare the levels where calls and puts
+// cross. A broad local line screens isolated errors before the narrow fit.
+fn local_crossing(points: &[Parity], f: f64) -> Option<(f64, f64)> {
+    let mut near = points
+        .iter()
+        .copied()
+        .filter(|p| p.width / 2. <= (0.002 * f).max(4. * p.tick))
+        .collect::<Vec<_>>();
+    near.sort_by(|a, b| {
+        (a.pair.strike - f)
+            .abs()
+            .total_cmp(&(b.pair.strike - f).abs())
+    });
+    near.truncate(9);
+    if near.len() < 3 {
+        return None;
+    }
+    let (centre, slope, scatter) = book::line(&near, f);
+    near.retain(|p| {
+        let dx = p.pair.strike - f;
+        (p.y - centre - slope * dx).abs() <= p.width.hypot(2. * p.tick).hypot(3. * scatter)
+    });
+    let mut sides = [0; 2];
+    near.retain(|p| {
+        let n = &mut sides[usize::from(p.pair.strike > f)];
+        *n += 1;
+        *n <= 2
+    });
+    if sides.contains(&0) || near.len() < 3 || !supported(points, f) {
+        return None;
+    }
+    let (centre, slope, scatter) = book::line(&near, f);
+    let price = f + (centre - f) / (1. - slope);
+    let error = median(
+        &mut near
+            .iter()
+            .map(|p| (p.width / 12_f64.sqrt()).hypot(p.tick))
+            .collect::<Vec<_>>(),
+    )
+    .hypot(scatter)
+        / (near.len() as f64).sqrt();
+    (slope.abs() < 0.5 && price.is_finite() && price > 0.).then_some((price, error))
+}
+
+fn crossing_drop(books: &[Vec<Parity>], at: &CarryCurve, j: usize) -> bool {
+    let Some(next) = books.get(j + 1) else {
+        return false;
+    };
+    let Some((a, x)) = local_crossing(&books[j - 1], at.f[j - 1]) else {
+        return false;
+    };
+    let Some((b, y)) = local_crossing(&books[j], at.f[j]) else {
+        return false;
+    };
+    let Some((c, z)) = local_crossing(next, at.f[j + 1]) else {
+        return false;
+    };
+    let ratio = elapsed(&at.times, j) / elapsed(&at.times, j + 1);
+    let drop = a - b + (c - b) * ratio;
+    let noise = x.hypot(y * (1. + ratio)).hypot(z * ratio);
+    a > b && drop > 3. * noise
+}
+
 // Compare parity at the same strike across time. The front interval
 // supplies the reference slope when there are only two expiries.
-fn cash_evidence(books: &[Vec<Parity>], at: &CarryCurve, j: usize) -> bool {
+fn cash_evidence(books: &[Vec<Parity>], at: &CarryCurve, support: &[bool], j: usize) -> bool {
     let dt = elapsed(&at.times, j);
     let mut drops = vec![];
     for p in books[j].iter().filter(|p| tight(p, at.f[j])) {
@@ -163,6 +291,9 @@ fn cash_evidence(books: &[Vec<Parity>], at: &CarryCurve, j: usize) -> bool {
             })
             .collect::<Vec<_>>();
         if rates.is_empty() {
+            if !support[0] {
+                continue;
+            }
             rates.push((at.f[0] - at.s0) / at.times[0].max(1e-9));
         }
         // With two reference intervals, another cash drop can depress the lower slope.
@@ -175,13 +306,13 @@ fn cash_evidence(books: &[Vec<Parity>], at: &CarryCurve, j: usize) -> bool {
             .max(0.001 * at.s0);
         drops.push((drop, scale));
     }
+    if drops.len() < 3 {
+        return crossing_drop(books, at, j);
+    }
     corroborated(drops)
 }
 
 fn corroborated(mut drops: Vec<(f64, f64)>) -> bool {
-    if drops.len() < 3 {
-        return false;
-    }
     let jump = median(&mut drops.iter().map(|p| p.0).collect::<Vec<_>>());
     if jump <= 0. {
         return false;
@@ -233,7 +364,7 @@ fn crossings(
         .zip(&f)
         .map(|(b, &f)| supported(b, f))
         .collect::<Vec<_>>();
-    let rate = crossing_rate(chain, raw, cfg, &f, &support, &mut rates);
+    let rate = crossing_rate(chain, raw, cfg, books, &f, &support, &mut rates);
     let d = raw
         .times
         .iter()
@@ -248,13 +379,18 @@ fn crossings(
         })
         .collect::<Vec<_>>();
     let front = f[0] * d[0];
+    let t0 = raw.times[0];
+    let (ac0, _) = CarryCurve::caps(t0);
+    let slack = (0.002 * front).max(4. * chain.min_tick());
+    let up = (cfg.max_rate * t0).exp().max(ac0);
     let spot = chain
         .spot_ref
         .filter(|&s| {
             n == 1
                 || !support[0]
-                || (s - front).abs() <= 0.05 * s
-                || front_window(chain, &books[0], s)
+                || (s - front > (4. * chain.min_tick()).max(0.003 * s)
+                    && front_window(chain, &books[0], s, front))
+                || (front <= s * up + slack && s <= front * (0.5 * t0).exp() + slack)
         })
         .unwrap_or(if n > 1 && support[0] { front } else { raw.s0 });
     let pilot = raw.trial(chain, spot, f, d, vec![0.; raw.f.len()])?;
@@ -285,9 +421,10 @@ pub(super) fn clamp_feasible(
 pub(super) fn spot_seed(
     chain: &PreparedChain<'_>,
     raw: &CarryCurve,
-    cfg: &CarryConfig,
+    fit_cfg: &FitConfig,
     bounds: &[(f64, f64)],
 ) -> Result<Seed> {
+    let cfg = &fit_cfg.carry;
     let n = raw.f.len();
     let tick = chain.min_tick();
     let books = (0..n).map(|j| book::parity(chain, j)).collect::<Vec<_>>();
@@ -295,7 +432,8 @@ pub(super) fn spot_seed(
     let dense = !cfg.allow_negative_rates && n >= 4 && support.iter().all(|&s| s);
     let spot = pilot.s0;
     let front = pilot.a[0];
-    let windows = CarryCurve::plateaus(chain, cfg)?;
+    let paired_only = fit_cfg.quote_selection == crate::QuoteSelection::OtmOnly;
+    let windows = CarryCurve::plateaus(chain, cfg, paired_only)?;
     let mut plateau_expiries = vec![false; n];
     for &(j, _, _) in &windows {
         plateau_expiries[j - 1..=(j + 1).min(n - 1)].fill(true);
@@ -304,7 +442,7 @@ pub(super) fn spot_seed(
     let is_smooth = !plateau && smooth(&pilot, tick);
     let mut h = vec![0_f64; n];
     if spot - front > (4. * tick).max(0.003 * spot)
-        && front_window(chain, &books[0], spot)
+        && front_window(chain, &books[0], spot, front)
         && !is_smooth
     {
         h[0] = spot - front;
@@ -324,7 +462,7 @@ pub(super) fn spot_seed(
             let dt = elapsed(&pilot.times, j);
             let drop = pilot.d[j] * (pilot.f[j - 1] * (growth * dt).exp() - pilot.f[j]);
             let supported_drop = support[j - 1] && support[j] && drop > 4. * tick;
-            if supported_drop && cash_evidence(&books, &pilot, j) {
+            if supported_drop && cash_evidence(&books, &pilot, &support, j) {
                 allowed[j] = true;
                 if drop > uncertainty {
                     h[j] = drop;
@@ -356,11 +494,12 @@ pub(super) fn spot_seed(
     // financing rate. Preserve a supported, cash-free front crossing.
     if !plateau
         && !cfg.allow_negative_rates
+        && n <= 5
         && support[0]
         && h[0] == 0.
         && h.iter().any(|&v| v > 0.)
     {
-        let rate = (f[0] / spot).ln() / pilot.times[0];
+        let rate = ((f[0] / spot).ln() / pilot.times[0]).clamp(0., cfg.max_rate);
         for (v, &t) in d.iter_mut().zip(&pilot.times) {
             *v = v.min((-rate * t).exp());
         }

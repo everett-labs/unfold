@@ -18,10 +18,9 @@
 //! A = D F is the prepaid forward and H is cumulative dividend PV.
 
 use super::CarryConfig;
-use super::DividendSchedule;
 use super::futures_discount_prior;
-use super::parity::Interval;
 use super::parity::ParityData;
+use super::parity::active_pairs;
 use super::solver::Constraints;
 use super::solver::Program;
 use crate::chain::ContractSpec;
@@ -32,7 +31,6 @@ use crate::error::ResultContextExt;
 use crate::error::UnfoldError;
 use crate::interpolation::smoothstep;
 use crate::sparse::CooBuilder;
-use crate::statistics::median;
 
 /// Fitted quantities in contract units, before deriving forwards and yields.
 pub(super) struct Estimates {
@@ -47,11 +45,10 @@ pub(super) fn fit(
     times: &[f64],
     chain: &PreparedChain,
     cfg: &CarryConfig,
-    dividends: Option<&DividendSchedule>,
 ) -> Result<Estimates> {
     let spec = chain.spec;
     let problem = Problem {
-        pairs: scaled_pairs(data, chain, dividends)?,
+        pairs: scaled_pairs(data, chain)?,
         data,
         times,
         chain,
@@ -177,67 +174,10 @@ struct ScaledPair {
     upper: Option<f64>,
     midpoint: Option<(f64, f64)>,
     width: f64,
-    adjustment: f64,
     weight: f64,
 }
 
-// On a premium-adjusted spot chain, estimate the local slope of parity
-// against relative strike. A wider baseline gives proportionally more
-// precision in the slope, hence a squared factor in the least-squares loss.
-// Only bridge one missing listing on each side. A sparse wing must not
-// acquire the leverage of an arbitrarily long stretch of empty strikes.
-fn slope_weights(pairs: &[Interval]) -> Vec<f64> {
-    let n = pairs.len();
-    // Strike locations survive screening. Let only the unreliable fraction
-    // of a neighbour's spacing pass through to the next pair.
-    let gap = |lo: f64, hi: f64| {
-        // Subtracting their logarithms could erase a one-ULP gap.
-        if hi - lo <= lo {
-            ((hi - lo) / lo).ln_1p()
-        } else {
-            hi.ln() - lo.ln()
-        }
-    };
-    let gaps = pairs
-        .windows(2)
-        .map(|p| gap(p[0].strike, p[1].strike))
-        .collect::<Vec<_>>();
-    // One-sided listings constrain parity locally. Use the spacing of complete
-    // books for the slope scale whenever they supply a baseline.
-    let full = pairs
-        .iter()
-        .filter(|p| p.two_spreads)
-        .map(|p| p.strike)
-        .collect::<Vec<_>>();
-    let typical = if full.len() >= 2 {
-        median(&mut full.windows(2).map(|p| gap(p[0], p[1])).collect::<Vec<_>>())
-    } else {
-        median(&mut gaps.clone())
-    };
-    let mut spans = vec![[0.0, 0.0]; n];
-    for i in 1..n {
-        spans[i][0] = gaps[i - 1] + (1.0 - pairs[i - 1].reliability) * spans[i - 1][0];
-    }
-    for i in (0..n - 1).rev() {
-        spans[i][1] = gaps[i] + (1.0 - pairs[i + 1].reliability) * spans[i + 1][1];
-    }
-    // Mirror the edge only for its own slope, never into its neighbour.
-    spans[0][0] = spans[0][1];
-    spans[n - 1][1] = spans[n - 1][0];
-    spans
-        .into_iter()
-        .map(|[left, right]| {
-            let span = (left / typical).min(2.0) + (right / typical).min(2.0);
-            (0.5 * span).powi(2)
-        })
-        .collect()
-}
-
-fn scaled_pairs(
-    data: &ParityData,
-    chain: &PreparedChain<'_>,
-    dividends: Option<&DividendSchedule>,
-) -> Result<Vec<ScaledPair>> {
+fn scaled_pairs(data: &ParityData, chain: &PreparedChain<'_>) -> Result<Vec<ScaledPair>> {
     let mut pairs = Vec::with_capacity(data.slices.iter().map(|s| s.pairs.len()).sum());
     for (j, slice) in data.slices.iter().enumerate() {
         let scale = data.prepaid_scale(j);
@@ -246,20 +186,13 @@ fn scaled_pairs(
             .measure_conflict()
             .at_expiries([chain.expiries[j].input_index])?;
         let blend = smoothstep(conflict, 0.0, 1.0);
-        let dividend = dividends.map_or(0.0, |schedule| schedule.pv_steps[j]);
-        // A discarded pair must not dilute the others under the 12-pair cap.
-        let slope =
-            (dividends.is_some() && slice.pairs.len() > 2).then(|| slope_weights(&slice.pairs));
-        let active = slice.pairs.iter().enumerate().filter_map(|(i, p)| {
-            let weight = p.reliability * slope.as_ref().map_or(1.0, |w| w[i]);
-            (weight > 0.0).then_some((p, weight))
-        });
-        // Bound penalties and midpoint pulls have separate budgets. Even a
-        // fully covered midpoint can leave an executable inequality.
+        // One-sided books count against the bound budget only.
+        let active = active_pairs(&slice.pairs);
         let start = pairs.len();
-        let bound_support: f64 = active.clone().map(|(_, w)| w).sum();
+        let bound_support: f64 = active.clone().map(|p| p.reliability).sum();
         let mut support = 0.;
-        for (pair, weight) in active {
+        for pair in active {
+            let weight = pair.reliability;
             let distance = (pair.strike / slice.reference.price()).ln().abs();
             let spread = pair.spread;
             let cap = slice.width_floor(pair.pair_tick);
@@ -268,23 +201,25 @@ fn scaled_pairs(
                 .max(width_floor)
                 .hypot(pair.uncertainty * (pair.strike - slice.reference.price()));
             let width = noise * 1.0_f64.hypot(pair.risk / pair.time_value.hypot(noise));
-            support += weight * pair.midpoint.map_or(0., |(_, w)| w) * (noise / width).powi(2);
+            if pair.midpoint.is_some() {
+                support += weight * (noise / width).powi(2);
+            }
+            let weight = (-0.5 * distance * distance).exp() * weight;
             pairs.push(ScaledPair {
                 expiry: j,
                 strike: pair.strike / scale,
                 lower: pair.lower.map(|v| v / scale),
                 upper: pair.upper.map(|v| v / scale),
-                midpoint: pair.midpoint.map(|(v, w)| (v / scale, w)),
+                midpoint: pair.midpoint.map(|v| (v / scale, weight)),
                 width: width / scale,
-                adjustment: smoothstep(dividend, 0., 0.5 * spread.max(width_floor)),
-                weight: (-0.5 * distance * distance).exp() * weight,
+                weight,
             });
         }
         let expiry_weight = 12.0 / bound_support.max(12.0);
         let midpoint_weight = 12.0 / support.max(12.0);
         for pair in &mut pairs[start..] {
             if let Some((_, pull)) = &mut pair.midpoint {
-                *pull *= pair.weight * midpoint_weight;
+                *pull *= midpoint_weight;
             }
             pair.weight *= expiry_weight;
         }
@@ -611,17 +546,11 @@ impl Objective {
         for (i, pair) in pairs.iter().enumerate() {
             let a = cols.prepaid(pair.expiry);
             let d = cols.discount(pair.expiry);
-            // Only soften the window where a dividend was inferred. Otherwise
-            // a spread endpoint can pin the same payment used to strip the
-            // exercise premium. At a half-spread, share the error equally:
-            // min(x² + y² | x + y = e) = e² / 2.
             let width2 = pair.width * pair.width;
-            let l1 = (1.0 - pair.adjustment) * (pair.weight / pair.width);
-            let l2 = 0.25 * pair.weight / (width2 * (1.0 + pair.adjustment));
+            let l1 = pair.weight / pair.width;
+            let l2 = 0.25 * pair.weight / width2;
             let (mid, midpoint_weight) = pair.midpoint.unwrap_or((0., 0.));
             let weak = 2e-3 * midpoint_weight / width2;
-            // A one-sided observation can have a midpoint arbitrarily far
-            // inside its feasible half-line. Keep that pull quadratic there.
             let bounded = pair.lower.zip(pair.upper);
             if !matches!(form, Form::Huber) || bounded.is_none() {
                 self.p.add_quad(&[(a, 1.), (d, -pair.strike)], weak);
@@ -787,7 +716,7 @@ impl Objective {
                     let information = slice
                         .pairs
                         .iter()
-                        .filter_map(|p| p.midpoint.map(|(_, w)| w * p.reliability))
+                        .filter_map(|p| p.midpoint.map(|_| p.reliability))
                         .sum::<f64>();
                     let weight = if times.len() == 1 {
                         5.
@@ -927,9 +856,7 @@ fn fit_dividends(
     q[last] += penalty;
     let first = solve(&q)?;
     let steps = cols.steps(&first, 1.0);
-    // A binary switch between the two objectives can create a cycle
-    // when stripping exercise moves a small dividend across the threshold.
-    // Apply the same reweighted objective throughout the spot iteration.
+    // Always reweight the American spot seed, even for small payments.
     if (!spec.is_american() || spec.is_futures())
         && steps.iter().copied().fold(0.0_f64, f64::max) < 2e-4
     {
@@ -960,51 +887,6 @@ mod tests {
     use crate::PremiumStyle::Upfront;
     use crate::Quote;
     use crate::carry::parity;
-    use crate::prices::ExercisePremiums;
-
-    #[test]
-    fn a_fading_pair_cannot_reweight_the_remaining_strikes_at_zero() -> crate::Result<()> {
-        // Isolate the screen's zero-weight boundary on an uneven grid.
-        // The two near-ATM strikes are distinct but their logs round alike.
-        let tick = 0.01;
-        let next = f64::from_bits(100.0_f64.to_bits() + 1);
-        let mut quotes = Vec::new();
-        for (k, ticks) in [
-            (110.0, -4.0),
-            (100.0, 0.0),
-            (next, 0.0),
-            (101.0, 4.0),
-            (95.0, 0.0),
-        ] {
-            let call = 120.0 - k + ticks * tick;
-            quotes.push(Quote::call(k, call - tick, call + tick));
-            quotes.push(Quote::put(k, 20.0 - tick, 20.0 + tick));
-        }
-        let spec = ContractSpec::linear_spot(crate::ExerciseStyle::American);
-        let input = OptionChain::new(spec, tick, vec![ExpiryQuotes::new(0.25, quotes)]);
-        let chain = input.prepare()?;
-        let cfg = CarryConfig::default();
-        let premiums = vec![crate::prices::ExercisePremium::ZERO; chain.rows.len()];
-        let carry = crate::carry::estimate_carry(&chain, None, &cfg)?;
-        let mut data = parity::collect(
-            &chain,
-            ExercisePremiums::Adjusted {
-                premiums: &premiums,
-                carry: &carry,
-            },
-            &cfg,
-        )?;
-        let dividends = DividendSchedule::new(&[0.25], &[1.0], vec![0.0], 100.).unwrap();
-        let mut forward = |reliability| -> crate::Result<_> {
-            data.slices[0].pairs.last_mut().unwrap().reliability = reliability;
-            let estimates = fit(&data, &[0.25], &chain, &cfg, Some(&dividends))?;
-            Ok(estimates.prepaid[0] / estimates.discounts[0])
-        };
-        let rejected = forward(0.0)?;
-        assert_abs_diff_eq!(forward(f64::EPSILON)?, rejected, epsilon = tick / 100.0);
-        assert!(forward(1.0)? < rejected - tick);
-        Ok(())
-    }
 
     #[test]
     fn american_discount_is_continuous_when_a_pair_loses_support() -> crate::Result<()> {
@@ -1020,7 +902,7 @@ mod tests {
                 ExpiryQuotes::new(t, quotes)
             });
             let input = OptionChain::new(ContractSpec::linear_spot(American), 0.01, books.into());
-            crate::carry::estimate_carry(&input.prepare()?, None, &CarryConfig::default())
+            crate::carry::estimate_carry(&input.prepare()?, &CarryConfig::default())
         };
         // Two parity intervals span 0.20 together. Support fades over two more ticks.
         let boundary = 0.20 + 2. * 0.01;
@@ -1089,9 +971,9 @@ mod tests {
             let mut input = OptionChain::new(spec, 0.01, expiries.into());
             for _ in 0..2 {
                 let chain = input.prepare()?;
-                let data = parity::collect(&chain, ExercisePremiums::Unstripped, &cfg)?;
+                let data = parity::collect(&chain, &cfg)?;
                 let problem = Problem {
-                    pairs: scaled_pairs(&data, &chain, None)?,
+                    pairs: scaled_pairs(&data, &chain)?,
                     data: &data,
                     times: &times,
                     chain: &chain,
@@ -1102,7 +984,7 @@ mod tests {
                 let solution =
                     fit_dividends(q, cols, spec, |cost| huber.solve("Huber reference", cost))?;
                 let reference = cols.estimates(&solution, &data);
-                let fitted = fit(&data, &times, &chain, &cfg, None)?;
+                let fitted = fit(&data, &times, &chain, &cfg)?;
                 assert!(reference.dividend_steps[1] > 1.0);
                 let value = reference.prepaid[1] - 100. * reference.discounts[1];
                 // Distance to the executable edge, signed towards the violated side.
@@ -1155,13 +1037,13 @@ mod tests {
         let input = OptionChain::new(spec, 0.01, vec![expiry(0.02, 1.0), expiry(0.04, 1.2)]);
         let chain = input.prepare()?;
         let cfg = CarryConfig::default();
-        let data = parity::collect(&chain, ExercisePremiums::Unstripped, &cfg)?;
+        let data = parity::collect(&chain, &cfg)?;
         let times = &[0.02, 0.04];
-        let fitted = fit(&data, times, &chain, &cfg, None)?;
+        let fitted = fit(&data, times, &chain, &cfg)?;
 
         // Solve once more with the equality linearized at the fitted F and D.
         let problem = Problem {
-            pairs: scaled_pairs(&data, &chain, None)?,
+            pairs: scaled_pairs(&data, &chain)?,
             data: &data,
             times,
             chain: &chain,

@@ -12,7 +12,11 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+#[path = "support/spot.rs"]
+mod spot;
+
 use approx::assert_abs_diff_eq;
+use spot::*;
 use tests_integration::reference_call;
 use unfold_core::ExerciseStyle::*;
 use unfold_core::OptionKind::*;
@@ -350,38 +354,46 @@ fn fit_selected(chain: &OptionChain, quote_selection: QuoteSelection) -> Result<
     Ok(fit)
 }
 
-fn call_index(chain: &OptionChain, strike: f64) -> usize {
+fn quote_index(chain: &OptionChain, kind: OptionKind, strike: f64) -> usize {
     chain.expiries[0]
         .quotes
         .iter()
-        .position(|q| q.kind == Call && q.strike == strike)
+        .position(|q| q.kind == kind && q.strike == strike)
         .unwrap()
 }
 
 fn shifted_calls(chain: &OptionChain, strikes: &[f64], shift: f64, bid_only: bool) -> OptionChain {
     let mut changed = chain.clone();
     for &k in strikes {
-        let q = &mut changed.expiries[0].quotes[call_index(chain, k)];
+        let q = &mut changed.expiries[0].quotes[quote_index(chain, Call, k)];
         q.bid = Some(q.bid.unwrap() + shift);
         q.ask = (!bid_only).then(|| q.ask.unwrap() + shift);
     }
     changed
 }
 
-// The fixture has equally spaced calls. Check the shifted asks, including
+// The fixture has equally spaced strikes. Check the shifted asks, including
 // any shifted neighbor, before allowing either bid screen any tolerance.
-fn assert_below_call_bounds(chain: &OptionChain, strikes: &[f64]) {
+fn assert_below_bounds(chain: &OptionChain, kind: OptionKind, strikes: &[f64]) {
     let quotes = &chain.expiries[0].quotes;
-    let call = |k| &quotes[call_index(chain, k)];
+    let leg = |k| &quotes[quote_index(chain, kind, k)];
     for &k in strikes {
-        let bid = call(k).bid.unwrap();
-        let chord = (call(k - 2.).ask.unwrap() + call(k + 2.).ask.unwrap()) / 2.;
-        assert!(bid < chord, "C{k} bid {bid} reaches chord {chord}");
+        let bid = leg(k).bid.unwrap();
+        let chord = (leg(k - 2.).ask.unwrap() + leg(k + 2.).ask.unwrap()) / 2.;
+        assert!(bid < chord, "{kind:?} {k} bid {bid} reaches chord {chord}");
         // Unit slope gives the tightest vertical bound. Check every ask,
         // even though screening needs two independent violations.
-        for q in quotes.iter().filter(|q| q.kind == Call && q.strike != k) {
-            let bound = q.ask.unwrap() + (q.strike - k).max(0.);
-            assert!(bid < bound, "C{k} bid {bid} reaches bound from {q:?}");
+        for q in quotes.iter().filter(|q| q.kind == kind && q.strike != k) {
+            let gap = if kind == Call {
+                q.strike - k
+            } else {
+                k - q.strike
+            };
+            let bound = q.ask.unwrap() + gap.max(0.);
+            assert!(
+                bid < bound,
+                "{kind:?} {k} bid {bid} reaches bound from {q:?}"
+            );
         }
     }
 }
@@ -401,7 +413,7 @@ fn upfront_rich_calls_leave_carry_and_neighbors_intact() -> Result<()> {
         };
         for strikes in [&[98.][..], &[98., 100.]] {
             let changed = shifted_calls(&chain, strikes, 0.15, false);
-            assert_below_call_bounds(&changed, strikes);
+            assert_below_bounds(&changed, Call, strikes);
             check(&changed, strikes)?;
             check(&shifted_calls(&chain, strikes, 1., false), strikes)?;
         }
@@ -422,7 +434,7 @@ fn upfront_unpaired_itm_call_moves_the_fit_only_when_consistent_with_neighbors()
     let shifted = |shift| shifted_calls(&chain, &[96.], shift, false);
     let valid = shifted(0.06);
     let stale = shifted(0.15);
-    assert_below_call_bounds(&stale, &[96.]);
+    assert_below_bounds(&stale, Call, &[96.]);
     let large = shifted(1.);
     for selection in [ContractDefault, All] {
         let clean = fit_selected(&chain, selection)?;
@@ -563,6 +575,263 @@ fn daily_otm_only_excludes_a_one_sided_itm_leg_at_a_live_strike() -> Result<()> 
     assert!(b.price(Call, 104.)? >= 2.25 - chain.tick);
     for k in [100., 104., 108.] {
         assert_abs_diff_eq!(a.price(Call, k)?, b.price(Call, k)?, epsilon = 1e-7);
+    }
+    Ok(())
+}
+
+const PAYMENTS: [(usize, f64); 2] = [(150, 2.), (350, 1.25)];
+
+fn check_spot(
+    input: &OptionChain,
+    fit: &Fit,
+    payments: &[(usize, f64)],
+    yield_rate: f64,
+) -> Result<()> {
+    check_audit(fit);
+    let audit = fit.audit.as_ref().unwrap();
+    let american = audit.american_calendar.as_ref().unwrap();
+    let pairs = input.expiries.len() - 1;
+    assert_eq!(audit.calendar.unwrap().checked_pairs, pairs);
+    assert_eq!(american.checked_pairs, pairs);
+    assert_eq!(american.passed, Some(true));
+    let carry = fit.surface.carry();
+    let tick = input.tick;
+    assert_abs_diff_eq!(carry.spot().unwrap(), 100., epsilon = tick);
+    let events = carry.dividends().unwrap();
+    assert_eq!(events.len(), payments.len());
+    let pv = |n: usize, amount: f64| amount * (-RATE * n as f64 * DT).exp();
+    for (event, &(n, cash)) in events.iter().zip(payments) {
+        assert_eq!(
+            (event.earliest, event.latest),
+            ((n - 50) as f64 * DT, (n + 50) as f64 * DT)
+        );
+        assert_abs_diff_eq!(event.present_value, pv(n, cash), epsilon = 5. * tick);
+        assert_abs_diff_eq!(event.estimated_cash, cash, epsilon = 5. * tick);
+    }
+    for (j, e) in input.expiries.iter().enumerate() {
+        let slice = fit.surface.expiry(j).unwrap();
+        let t = e.maturity;
+        let d = (-RATE * t).exp();
+        let paid = payments
+            .iter()
+            .filter(|&&(n, _)| n as f64 * DT < t)
+            .map(|&(n, cash)| pv(n, cash))
+            .sum::<f64>();
+        let f = (100. * (-yield_rate * t).exp() - paid) / d;
+        // Price the discount error across the 16-point half-width.
+        // Cash and financing are harder to separate after early exercise.
+        let budget = if payments.is_empty() { tick } else { 5. * tick };
+        assert_abs_diff_eq!(slice.forward(), f, epsilon = budget);
+        let discount_error = (slice.discount_factor().unwrap() - d).abs();
+        assert!(discount_error * 16. <= if payments.is_empty() { tick } else { 8. * tick });
+        for q in &e.quotes {
+            let price = slice.price(q.kind, q.strike)?;
+            assert!(
+                q.bid.is_none_or(|b| price >= b - tick) && price <= q.ask.unwrap() + tick,
+                "{j} {q:?} {price}"
+            );
+        }
+    }
+    Ok(())
+}
+
+fn same_spot_prices(input: &OptionChain, first: &Fit, second: &Fit, tol: f64) -> Result<()> {
+    assert_abs_diff_eq!(
+        first.surface.carry().spot().unwrap(),
+        second.surface.carry().spot().unwrap(),
+        epsilon = tol
+    );
+    for (j, e) in input.expiries.iter().enumerate() {
+        let a = first.surface.expiry(j).unwrap();
+        let b = second.surface.expiry(j).unwrap();
+        assert_abs_diff_eq!(a.forward(), b.forward(), epsilon = tol);
+        assert_abs_diff_eq!(
+            a.discount_factor().unwrap(),
+            b.discount_factor().unwrap(),
+            epsilon = tol / 16.
+        );
+        for q in &e.quotes {
+            assert_abs_diff_eq!(
+                a.price(q.kind, q.strike)?,
+                b.price(q.kind, q.strike)?,
+                epsilon = tol
+            );
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn spot_recovers_distinct_payments_in_either_order() -> Result<()> {
+    for payments in [&PAYMENTS[..1], &PAYMENTS[..]] {
+        let chain = spot_book(&[100, 200, 300, 400, 500], payments, 0.);
+        let fit = unfold(&chain)?;
+        check_spot(&chain, &fit, payments, 0.)?;
+        let mut reversed = chain.clone();
+        reversed.expiries.reverse();
+        for e in &mut reversed.expiries {
+            e.quotes.reverse();
+        }
+        let other = unfold(&reversed)?;
+        check_spot(&chain, &other, payments, 0.)?;
+        same_spot_prices(&chain, &fit, &other, 1e-6)?;
+    }
+    Ok(())
+}
+
+#[test]
+fn spot_rich_wings_cannot_turn_yield_into_cash() -> Result<()> {
+    let chain = spot_book(&[100, 200, 300, 400], &[], 0.02);
+    let clean = unfold(&chain)?;
+    check_spot(&chain, &clean, &[], 0.02)?;
+    let mut stale = chain.clone();
+    for e in &mut stale.expiries {
+        e.quotes
+            .extend([Quote::call(80., 24., 24.01), Quote::put(120., 24., 24.01)]);
+    }
+    let fit = unfold(&stale)?;
+    check_spot(&chain, &fit, &[], 0.02)?;
+    same_spot_prices(&chain, &clean, &fit, chain.tick)
+}
+
+#[test]
+fn spot_local_outliers_preserve_the_opposite_leg_and_neighbours() -> Result<()> {
+    let chain = spot_book(&[40, 200], &[], 0.);
+    for policy in [ContractDefault, All] {
+        let clean = fit_selected(&chain, policy)?;
+        check_spot(&chain, &clean, &[], 0.)?;
+        let mut impossible = chain.clone();
+        impossible.expiries[0]
+            .quotes
+            .push(Quote::call(120., 2., 2.02));
+        let screened = fit_selected(&impossible, policy)?;
+        assert_eq!(
+            screened.surface.expiry(0).unwrap().quoted_strike_range(),
+            Some((84., 120.))
+        );
+        same_spot_prices(&chain, &clean, &screened, chain.tick / 5.)?;
+
+        for kind in [Call, Put] {
+            let subsets: &[&[f64]] = if policy == ContractDefault && kind == Call {
+                &[&[100.], &[98., 100.]]
+            } else {
+                &[&[100.]]
+            };
+            for &strikes in subsets {
+                let mut changed = chain.clone();
+                for &k in strikes {
+                    let q = &mut changed.expiries[0].quotes[quote_index(&chain, kind, k)];
+                    *q.bid.as_mut().unwrap() += 0.15;
+                    *q.ask.as_mut().unwrap() += 0.15;
+                }
+                assert_below_bounds(&changed, kind, strikes);
+                let fit = fit_selected(&changed, policy)?;
+                assert_eq!(
+                    fit.surface.expiry(0).unwrap().quoted_strike_range(),
+                    Some((84., 116.))
+                );
+                if strikes.len() == 1 {
+                    check_spot(&chain, &fit, &[], 0.)?;
+                    same_spot_prices(&chain, &clean, &fit, chain.tick / 5.)?;
+                } else {
+                    check_audit(&fit);
+                    same_spot_prices(&chain, &clean, &fit, 2. * chain.tick)?;
+                }
+                changed.expiries[0].quotes.reverse();
+                let reversed = fit_selected(&changed, policy)?;
+                same_spot_prices(&chain, &fit, &reversed, 1e-6)?;
+            }
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn spot_steep_front_passes_both_calendars() -> Result<()> {
+    let mut chain = spot_book(&[2, 4, 200], &[], 0.);
+    check_spot(&chain, &unfold(&chain)?, &[], 0.)?;
+    let (front, later) = chain.expiries.split_at_mut(1);
+    std::mem::swap(&mut front[0].quotes, &mut later[0].quotes);
+    let fit = unfold(&chain)?;
+    check_audit(&fit);
+    let american = fit.audit.unwrap().american_calendar.unwrap();
+    assert_eq!(american.checked_pairs, 2);
+    assert_eq!(american.passed, Some(true));
+    Ok(())
+}
+
+#[test]
+fn spot_budget_must_allow_convergence() -> Result<()> {
+    for (payments, yield_rate) in [(&[][..], 0.02), (&PAYMENTS[..1], 0.)] {
+        let chain = spot_book(&[100, 200, 300], payments, yield_rate);
+        let mut cfg = FitConfig::default();
+        let passes = unfold(&chain)?.diagnostics.american_iterations;
+        for limit in [1, passes - 1] {
+            cfg.american.max_iterations = limit;
+            assert_eq!(
+                unfold_with(&chain, &cfg).unwrap_err().kind(),
+                ErrorKind::SolverFailure
+            );
+        }
+        cfg.american.max_iterations = passes;
+        check_spot(&chain, &unfold_with(&chain, &cfg)?, payments, yield_rate)?;
+    }
+    // With loose tolerance two passes can select the cash window. That
+    // preliminary result must never escape when the refit cannot finish.
+    let chain = spot_book(&[100, 200, 300], &PAYMENTS[..1], 0.);
+    let mut cfg = FitConfig::default();
+    cfg.american.tolerance_ticks = f64::MAX;
+    for limit in [2, 3] {
+        cfg.american.max_iterations = limit;
+        assert_eq!(
+            unfold_with(&chain, &cfg).unwrap_err().kind(),
+            ErrorKind::SolverFailure
+        );
+    }
+    cfg.american.max_iterations = 4;
+    let fit = unfold_with(&chain, &cfg)?;
+    assert_eq!(fit.surface.carry().dividends().unwrap().len(), 1);
+    Ok(())
+}
+
+#[test]
+fn spot_otm_only_excludes_active_unpaired_itm_quotes() -> Result<()> {
+    let mut clean = spot_book(&[200, 400], &[], 0.);
+    // The outer call extends the scored range. Both near-ATM legs can
+    // independently move the smile when admitted.
+    let mut decoys = vec![Quote::call(82., 20., 20.01)];
+    for (kind, k) in [(Call, 100.), (Put, 102.)] {
+        let i = quote_index(&clean, kind, k);
+        let mut q = clean.expiries[0].quotes.remove(i);
+        *q.bid.as_mut().unwrap() += 0.04;
+        *q.ask.as_mut().unwrap() += 0.04;
+        decoys.push(q);
+    }
+    clean.expiries[0]
+        .quotes
+        .retain(|q| ![100., 102.].contains(&q.strike));
+    let mut changed = clean.clone();
+    changed.expiries[0].quotes.extend(decoys);
+    let pairs = 15 + 17;
+    for (policy, count, lo) in [(OtmOnly, pairs, 84.), (All, 2 * pairs + 3, 82.)] {
+        let baseline = fit_selected(&clean, policy)?;
+        let fit = fit_selected(&changed, policy)?;
+        let a = baseline.surface.expiry(0).unwrap();
+        let b = fit.surface.expiry(0).unwrap();
+        assert_eq!(fit.diagnostics.quote_fit.n_evaluated_quotes, count);
+        assert_eq!(
+            score_quotes(&fit.surface, &changed, 0.)?.n_evaluated_quotes,
+            count
+        );
+        assert_eq!(b.quoted_strike_range(), Some((lo, 116.)));
+        if policy == OtmOnly {
+            assert_eq!(baseline.surface.to_snapshot(), fit.surface.to_snapshot());
+        } else {
+            for (kind, k) in [(Call, 100.), (Put, 102.)] {
+                let diff = b.price(kind, k)? - a.price(kind, k)?;
+                assert!(diff > clean.tick, "{kind:?} diff {diff}");
+            }
+        }
     }
     Ok(())
 }

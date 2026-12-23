@@ -23,7 +23,7 @@ pub(crate) fn prepare<'a>(
     cfg: &FitConfig,
 ) -> Result<(Cow<'a, PreparedChain<'a>>, CarryCurve)> {
     if chain.spec.is_futures_style_margin() {
-        let carry = CarryCurve::direct_seed(chain, &cfg.carry, None)?;
+        let carry = CarryCurve::direct_seed(chain, &cfg.carry, false, None)?;
         return Ok((Cow::Borrowed(chain), carry));
     }
     // Before the forward is known, only pairs are unconditionally eligible
@@ -31,7 +31,7 @@ pub(crate) fn prepare<'a>(
     let otm = cfg.quote_selection == crate::QuoteSelection::OtmOnly;
     let eligible = |i: usize| !otm || chain.has_parity_pair(&chain.rows[i]);
     let mut book = screened(chain.clone(), &cfg.carry, eligible);
-    let mut carry = CarryCurve::direct_seed(&book, &cfg.carry, None)?;
+    let mut carry = CarryCurve::direct_seed(&book, &cfg.carry, otm, None)?;
     // Each broken pair can exclude an ask that shielded another bid.
     if otm && book.rows.iter().any(|r| !book.has_parity_pair(r)) {
         let count = |book: &PreparedChain<'_>| book.pairs.iter().map(Vec::len).collect::<Vec<_>>();
@@ -43,7 +43,7 @@ pub(crate) fn prepare<'a>(
             if remaining == pairs {
                 break;
             }
-            carry = CarryCurve::direct_seed(&book, &cfg.carry, Some((&carry, &pairs)))?;
+            carry = CarryCurve::direct_seed(&book, &cfg.carry, otm, Some((&carry, &pairs)))?;
             pairs = remaining;
         }
     }
@@ -58,8 +58,30 @@ fn screened<'a>(
     for (j, e) in book.expiries.iter().enumerate() {
         let (_, max_d) = cfg.discount_bounds(book.spec, e.maturity, e.public_forward.is_some());
         let rows = e.rows.clone().filter(|&i| eligible(i)).collect::<Vec<_>>();
+        // A cheap ask can break both neighboring chords. A parity shortfall
+        // implicates the call ask, a surplus the put ask. Keep the other side.
+        let witnesses = if book.spec.is_futures() {
+            Cow::Borrowed(rows.as_slice())
+        } else {
+            let scores = contrast(&book, j);
+            Cow::Owned(
+                rows.iter()
+                    .copied()
+                    .filter(|&k| scores[k - e.rows.start].excess >= 0.)
+                    .collect::<Vec<_>>(),
+            )
+        };
         for &i in &rows {
-            let others = rows.iter().map(|&k| &book.rows[k]);
+            let paired = !book.spec.is_futures() && book.has_parity_pair(&book.rows[i]);
+            let bid = book.rows[i].bid.map_or(0., |b| b.value());
+            let others = witnesses
+                .iter()
+                .filter(|&&k| {
+                    !paired
+                        || book.has_parity_pair(&book.rows[k])
+                        || book.rows[k].ask.is_some_and(|a| a.value() < bid)
+                })
+                .map(|&k| &book.rows[k]);
             if impossible_bid(&book.rows[i], others, max_d.max(1.)) {
                 book.rows[i].bid = None;
                 if let Some(other) = book.rows[i].opposite.take() {
@@ -152,13 +174,25 @@ pub(super) fn line(points: &[Parity], k: f64) -> (f64, f64, f64) {
     (centre, slope, median(&mut values))
 }
 
-pub(in crate::spline_qp) fn contrast(chain: &PreparedChain<'_>, j: usize) -> Vec<f64> {
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub(in crate::spline_qp) struct Contrast {
+    pub score: f64,
+    pub excess: f64,
+}
+
+pub(in crate::spline_qp) fn contrast(chain: &PreparedChain<'_>, j: usize) -> Vec<Contrast> {
     let range = &chain.expiries[j].rows;
-    let mut scores = vec![0.; range.len()];
-    let pairs = parity(chain, j)
-        .into_iter()
+    let mut scores = vec![Contrast::default(); range.len()];
+    let all = parity(chain, j);
+    let tight = all
+        .iter()
+        .copied()
         .filter(|p| p.width <= (0.002 * p.pair.strike).max(4. * p.tick))
         .collect::<Vec<_>>();
+    // A repeated median needs five independent neighbors. With fewer
+    // precise pairs allow wider references, accounting for their uncertainty.
+    let precise = tight.len() >= 6;
+    let pairs = if precise { tight } else { all };
     if pairs.len() >= 6 {
         for (l, p) in pairs.iter().enumerate() {
             let k = p.pair.strike;
@@ -168,13 +202,24 @@ pub(in crate::spline_qp) fn contrast(chain: &PreparedChain<'_>, j: usize) -> Vec
                 .filter(|a| a.pair.strike != k)
                 .collect::<Vec<_>>();
             let (centre, _, scatter) = line(&nearby, k);
+            let uncertainty = if precise {
+                0.
+            } else {
+                median(&mut nearby.iter().map(|p| p.width).collect::<Vec<_>>())
+            };
             let scale = (3. * scatter)
+                .hypot(uncertainty)
                 .hypot(p.width)
                 .hypot(2. * p.tick)
                 .hypot(0.0005 * k);
-            let score = ((p.y - centre).abs() / scale - 1.).max(0.);
-            scores[p.pair.call - range.start] = score;
-            scores[p.pair.put - range.start] = score;
+            let gap = p.y - centre;
+            let excess = (gap.abs() - scale).max(0.).copysign(gap);
+            let score = excess.abs() / scale;
+            scores[p.pair.call - range.start] = Contrast { score, excess };
+            scores[p.pair.put - range.start] = Contrast {
+                score,
+                excess: -excess,
+            };
         }
     }
     scores
@@ -280,7 +325,7 @@ pub(super) fn reliability(
                     if 2. * call.half_width.hypot(put.half_width) > (0.002 * k).max(4. * tick) {
                         continue;
                     }
-                    let score = scores[call.index - start_row];
+                    let score = scores[call.index - start_row].score;
                     if score > 0. {
                         weights[call.index] *=
                             call.contrast_weight(put, score, (f - k).max(0.) / f);
@@ -410,7 +455,7 @@ mod tests {
             assert_eq!(scores.len(), rows.len());
             for (q, &score) in rows.iter().zip(&scores) {
                 assert_eq!(
-                    score > 0.,
+                    score.score > 0.,
                     n == 6 && (q.strike == 99. || q.strike == 101.),
                     "{scores:?}"
                 );
@@ -479,7 +524,7 @@ mod tests {
             assert_eq!(book.rows[2].bid.is_some(), survives);
             let margined = input(FuturesStyle, 0.01, quotes);
             let chain = margined.prepare()?;
-            let unscreened = crate::carry::estimate_carry(&chain, None, &cfg.carry)?;
+            let unscreened = crate::carry::estimate_carry(&chain, &cfg.carry)?;
             let (book, carry) = prepare(&chain, &cfg)?;
             assert_eq!(book.rows[2].bid.unwrap().value(), 5.);
             assert_eq!(carry.interpolate(1.)?, unscreened.interpolate(1.)?);

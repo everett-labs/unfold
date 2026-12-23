@@ -55,7 +55,6 @@ use crate::error::Result;
 use crate::error::ResultContextExt;
 use crate::error::UnfoldError;
 use crate::expiry::CalendarPricers;
-use crate::prices::ExercisePremiums;
 use crate::validation::non_negative;
 use crate::validation::positive;
 
@@ -179,10 +178,10 @@ pub(crate) struct Probe<'a> {
 }
 
 impl<'a> Probe<'a> {
-    pub(crate) fn fit<'p>(
+    pub(crate) fn fit(
         chain: &'a PreparedChain<'a>,
         carry: &'a CarryCurve,
-        pilot: impl Into<quotes::Pilot<'p>>,
+        pilot: crate::QuoteSelection,
         cfg: &'a SplineConfig,
         selection: &[ResolvedQuoteSelection],
     ) -> Result<Self> {
@@ -245,41 +244,22 @@ impl<'a> Probe<'a> {
         self.chain.expiries[j].input_index
     }
 
-    pub(crate) fn atm_inversion_ticks(&self) -> f64 {
-        self.carry
-            .calendar
-            .pairs()
-            .iter()
-            .map(|pair| {
-                let (i, j) = (pair.earlier(), pair.later());
-                let gap = self.curves[i].call(1.) - self.curves[j].call(1.);
-                gap * self.carry.premium_scale(j) / self.ticks[j]
-            })
-            .fold(0., f64::max)
-    }
-
     pub(crate) fn solution(&self) -> SplineSolution {
         SplineSolution::new(self.curves.clone(), &self.observations)
-    }
-
-    pub(crate) fn into_solution(self) -> SplineSolution {
-        SplineSolution::new(self.curves, &self.observations)
     }
 
     pub(crate) fn solve(
         self,
         anchor: Option<&Surface>,
-        previous: Option<&Surface>,
-        calendar_cuts: &mut Vec<CalendarCut>,
         surface: impl Fn(SplineSolution, CarryCurve) -> Surface,
-    ) -> Result<(Surface, SolverStatus, TerminalPrices)> {
-        self.program(anchor, previous, calendar_cuts, &surface, None)
+    ) -> Result<(Surface, SolverStatus)> {
+        let (surface, status, _) = self.program(anchor, &mut Vec::new(), &surface, None)?;
+        Ok((surface, status))
     }
 
     fn program(
         &self,
         anchor: Option<&Surface>,
-        previous: Option<&Surface>,
         calendar_cuts: &mut Vec<CalendarCut>,
         surface: &impl Fn(SplineSolution, CarryCurve) -> Surface,
         mut step: Option<&mut direct::Step<'_>>,
@@ -359,8 +339,7 @@ impl<'a> Probe<'a> {
                         &mut qp,
                         &mut pending,
                         basis.call(o.x) * carry.premium_scale(j),
-                        previous
-                            .map_or(&probe[j], |s| s.curve(j))
+                        pilot
                             .normalized_call(o.x)
                             .to_contract_call(carry.premium_scale(j)),
                         weight,
@@ -457,9 +436,7 @@ impl<'a> Probe<'a> {
                         );
                     }
                     compare(&mut qp, pair, x);
-                    // Spot corrections reuse cuts even with refinements disabled.
-                    // Only direct futures must skip carrying them into the next step.
-                    if step.is_none() || cfg.max_cal_refinements > 0 {
+                    if step.is_some() && cfg.max_cal_refinements > 0 {
                         calendar_cuts.push(CalendarCut { pair, x });
                     }
                     cuts += 1;
@@ -475,14 +452,13 @@ impl<'a> Probe<'a> {
             let candidate = surface(SplineSolution::new(curves, obs), next);
             // Exercise depends on the final smile and ATM variance clock.
             // Reprice only after the quote and continuous-calendar cuts settle.
-            if cfg.max_cal_refinements == 0
-                || !self.chain.spec.is_american()
-                || self.chain.spec.is_futures()
-                || self.chain.expiries.len() == 1
-            {
+            let Some(active) = step.as_deref().filter(|_| !self.chain.spec.is_futures()) else {
+                return Ok((candidate, status, TerminalPrices::default()));
+            };
+            if cfg.max_cal_refinements == 0 || self.chain.expiries.len() == 1 {
                 return Ok((candidate, status, TerminalPrices::default()));
             }
-            let iterate = (step.as_deref(), solution.as_slice());
+            let iterate = (active, solution.as_slice());
             let (cuts, cache) =
                 self.fixed_strike_cuts(&mut qp, &bases, &candidate, iterate, &mut history)?;
             if cuts == 0 {
@@ -499,7 +475,7 @@ impl<'a> Probe<'a> {
         qp: &mut Qp,
         bases: &[Basis],
         candidate: &Surface,
-        (step, solution): (Option<&direct::Step<'_>>, &[f64]),
+        (step, solution): (&direct::Step<'_>, &[f64]),
         history: &mut BTreeMap<(usize, bool, u64), f64>,
     ) -> Result<(usize, TerminalPrices)> {
         let carry = candidate.carry();
@@ -545,7 +521,7 @@ impl<'a> Probe<'a> {
         })?;
         let mut cache = TerminalPrices::default();
         let cuts = checks.iter().map(|(v, _)| v.len()).sum::<usize>();
-        let broad = step.is_some_and(direct::Step::refresh_calendar) && cuts > 2 * checks.len();
+        let broad = step.refresh_calendar() && cuts > 2 * checks.len();
         let mut coupled = Vec::new();
         for (i, (violations, prices)) in checks.into_iter().enumerate() {
             cache.merge(prices);
@@ -558,10 +534,9 @@ impl<'a> Probe<'a> {
             for (kind, k, near, far) in violations {
                 let gap = near.value() - far.value();
                 let key = (i, kind == OptionKind::Put, k.to_bits());
-                let stalled =
-                    step.is_some() && history.insert(key, gap).is_some_and(|old| gap >= old);
+                let stalled = history.insert(key, gap).is_some_and(|old| gap >= old);
                 let refresh = broad || stalled;
-                let local = step.filter(|_| !refresh);
+                let local = (!refresh).then_some(step);
                 if let Some(row) = local.and_then(|s| s.calendar_move(i, kind, k)) {
                     let movement = row.eval(solution);
                     if movement > 0. {
@@ -574,20 +549,14 @@ impl<'a> Probe<'a> {
                 // premium. Estimate that response over the gap to close.
                 let slope = |index: usize, price| -> Result<_> {
                     let expiry = [self.input_index(index)];
-                    let value = pricers[index]
+                    pricers[index]
                         .slope(kind, k, price, gap)
-                        .at_expiries(expiry)?;
-                    if step.is_none() && value.is_none() {
-                        let error =
-                            UnfoldError::solver_failure("invalid calendar price sensitivity");
-                        bail!(error.with_expiry_indices(expiry));
-                    }
-                    Ok(value)
+                        .at_expiries(expiry)
                 };
                 let (a, b) = (slope(i, near)?, slope(j, far)?);
                 let missing = a.is_none() || b.is_none();
                 let (a, b) = (a.unwrap_or_default(), b.unwrap_or_default());
-                if step.is_some() && (refresh || missing || (a == 0. && b == 0.)) {
+                if refresh || missing || (a == 0. && b == 0.) {
                     let mut row = Row::default();
                     if a != 0. {
                         row = bases[i].call(k / carry.f[i]) * (carry.a[i] * a);
@@ -598,14 +567,6 @@ impl<'a> Probe<'a> {
                     coupled.push((row, i, kind, k, gap));
                     continue;
                 }
-                if a == 0. && b == 0. {
-                    bail!(
-                        UnfoldError::solver_failure(
-                            "fixed-strike prices are insensitive to the fitted curves"
-                        )
-                        .with_expiry_indices([self.input_index(i), self.input_index(j)])
-                    );
-                }
                 let movement = |j: usize, slope: f64| {
                     let x = k / carry.f[j];
                     (bases[j].call(x) - Row::constant(candidate.curve(j).call(x)))
@@ -614,8 +575,8 @@ impl<'a> Probe<'a> {
                 qp.le(movement(i, a) + Row::constant(gap / tick), movement(j, b));
             }
         }
-        if let Some(s) = step.filter(|_| !coupled.is_empty()) {
-            let columns = s.calendar_columns(candidate, bases)?;
+        if !coupled.is_empty() {
+            let columns = step.calendar_columns(candidate, bases)?;
             // Reuse each shifted pricer across strikes and adjacent pairs.
             let mut shifted = BTreeMap::new();
             for (mut row, i, kind, k, gap) in coupled {

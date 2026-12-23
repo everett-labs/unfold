@@ -31,12 +31,9 @@ use crate::error::Result;
 use crate::error::ResultContextExt;
 use crate::error::UnfoldError;
 use crate::interpolation::smoothstep;
-use crate::prices::ContinuationEvidence;
-use crate::prices::ExercisePremiums;
 use crate::prices::PriceDifference;
 use crate::prices::RawPrice;
 use crate::prices::RawSpread;
-use crate::statistics::central_half;
 use crate::statistics::median;
 use crate::statistics::percentile_sorted;
 
@@ -64,7 +61,6 @@ pub(super) struct ParitySlice {
     cap_support: f64,
     pub discount_bounds: (f64, f64),
     overlap_discount: f64,
-    adjusted: bool,
     pub reference: ForwardReference,
     pub published: Option<ForwardAnchor>,
 }
@@ -157,11 +153,10 @@ impl ForwardAnchor {
 #[derive(Clone, Copy)]
 pub(super) struct Interval {
     pub pair_tick: f64,
-    pub two_spreads: bool,
     pub strike: f64,
     pub lower: Option<f64>,
     pub upper: Option<f64>,
-    pub midpoint: Option<(f64, f64)>,
+    pub midpoint: Option<f64>,
     pub spread: f64,
     pub uncertainty: f64,
     pub risk: f64,
@@ -182,21 +177,11 @@ impl Interval {
         self.upper.unwrap_or(f64::INFINITY)
     }
     fn prepaid(&self, discount: f64) -> Option<f64> {
-        self.midpoint.map(|(m, _)| m + discount * self.strike)
+        self.midpoint.map(|m| m + discount * self.strike)
     }
     fn observed(&self, d: f64) -> Option<(f64, f64)> {
-        Some((self.strike, self.midpoint?.0 / d))
+        Some((self.strike, self.midpoint? / d))
     }
-}
-
-fn weighted_forward<'a>(pairs: impl Iterator<Item = &'a Interval>, discount: f64) -> Option<f64> {
-    central_half(
-        pairs
-            .filter_map(|p| Some((p.prepaid(discount)? / discount, p.midpoint?.1)))
-            .collect(),
-    )
-    .map(|p| p.0)
-    .filter(|&f| f.is_finite() && f > 0.)
 }
 
 pub(super) fn active_pairs(pairs: &[Interval]) -> impl Iterator<Item = &Interval> + Clone {
@@ -444,7 +429,6 @@ impl ParitySlice {
             cap_support: 0.0,
             discount_bounds: screen.bounds,
             overlap_discount: screen.discount,
-            adjusted: screen.adjusted,
             reference,
             published,
         }
@@ -475,21 +459,6 @@ impl ParitySlice {
             let (a, b) = prepaid_bounds(pairs, candidate);
             ((lower - upper).min(a - b), gaps, support)
         };
-        // If removing exercise permits a steep change of slope to absorb
-        // one bad quote, retain the independent majority check at the
-        // continuation slope even when a tilted line touches every spread.
-        let (separation, gaps) = if self.adjusted && lower > upper && support > 0. {
-            (
-                lower - upper,
-                if gaps.is_empty() {
-                    vec![0.; pairs.len()]
-                } else {
-                    gaps
-                },
-            )
-        } else {
-            (separation, gaps)
-        };
         if gaps.is_empty() {
             let forward = self.estimate(discount, separation, tick, None);
             return (self, forward);
@@ -505,19 +474,7 @@ impl ParitySlice {
         });
         let middle = [ranked[(n - 1) / 2], ranked[n / 2]];
         let [a, b] = middle.map(|i| pairs[i].prepaid(discount).unwrap());
-        let prepaid = if self.adjusted {
-            let Some((centre, _)) = central_half(
-                pairs
-                    .iter()
-                    .filter_map(|p| Some((p.prepaid(discount)?, p.midpoint?.1)))
-                    .collect(),
-            ) else {
-                return (self, None);
-            };
-            centre
-        } else {
-            a.midpoint(b)
-        };
+        let prepaid = a.midpoint(b);
         let mut widths: Vec<_> = voters.iter().map(|&i| pairs[i].spread).collect();
         let typical = median(&mut widths).max(2.0 * tick);
         self.precision_cap = (0.5 * percentile_sorted(&widths, 25.0)).max(2.0 * tick);
@@ -561,9 +518,6 @@ impl ParitySlice {
             .filter(|p| p.midpoint.is_some())
             .peekable();
         active.peek()?;
-        if self.adjusted {
-            return weighted_forward(active, discount);
-        }
         let near = if matches!(self.reference, ForwardReference::Spot { .. }) && separation < tick {
             near_forward(active.clone().filter_map(|p| p.observed(1.)))
         } else {
@@ -615,11 +569,7 @@ impl ParitySlice {
             * (pairs[voters[n - 1]].strike - pairs[voters[0]].strike);
         for (gap, p) in gaps.iter_mut().zip(pairs) {
             let broad = smoothstep(p.spread, 0.5 * typical, typical);
-            let central_gap = if self.adjusted {
-                (-margin(p) - deviation).max(*gap)
-            } else {
-                (-margin(p) - deviation).min(tilt.max(*gap))
-            };
+            let central_gap = (-margin(p) - deviation).min(tilt.max(*gap));
             *gap += confidence * broad * (central_gap - *gap);
         }
         (gaps, resolution)
@@ -650,10 +600,15 @@ fn group_support(
     left.min(right).min(smoothstep(votes, 2.0, 3.0))
 }
 
-pub(super) fn collect(
+#[cfg(test)]
+pub(super) fn collect(chain: &PreparedChain<'_>, cfg: &CarryConfig) -> Result<ParityData> {
+    collect_with(chain, cfg, false)
+}
+
+pub(super) fn collect_with(
     chain: &PreparedChain<'_>,
-    premiums: ExercisePremiums<'_>,
     cfg: &CarryConfig,
+    paired_only: bool,
 ) -> Result<ParityData> {
     let screens: Vec<_> = chain
         .expiries
@@ -662,7 +617,7 @@ pub(super) fn collect(
         .map(|(j, expiry)| {
             let bounds =
                 cfg.discount_bounds(chain.spec, expiry.maturity, expiry.public_forward.is_some());
-            DiscountScreen::new(chain, j, premiums, bounds)
+            DiscountScreen::new(chain, j, bounds)
         })
         .collect();
     let references = initial_references(chain, &screens)?;
@@ -754,7 +709,7 @@ pub(super) fn collect(
     };
     Ok(ParityData {
         exercise_bounds: exercise_bounds(chain, &slices),
-        exercise_windows: exercise_windows(chain, &slices),
+        exercise_windows: exercise_windows(chain, &slices, paired_only),
         slices,
         spot_scale,
         fixed_spot,
@@ -772,7 +727,11 @@ pub(super) struct ExerciseWindow {
     pub confidence: f64,
 }
 
-fn exercise_windows(chain: &PreparedChain<'_>, slices: &[ParitySlice]) -> Vec<ExerciseWindow> {
+fn exercise_windows(
+    chain: &PreparedChain<'_>,
+    slices: &[ParitySlice],
+    paired_only: bool,
+) -> Vec<ExerciseWindow> {
     if chain.expiries.len() < 3 || !chain.spec.is_american() || chain.spec.is_futures() {
         return Vec::new();
     }
@@ -785,6 +744,7 @@ fn exercise_windows(chain: &PreparedChain<'_>, slices: &[ParitySlice]) -> Vec<Ex
             chain.rows[range]
                 .iter()
                 .filter(|r| r.kind.intrinsic(spot, r.strike) > 0. && r.raw_spread().is_some())
+                .filter(|r| !paired_only || chain.has_parity_pair(r))
                 .map(|r| (r.strike.to_bits(), r))
                 .collect::<HashMap<_, _>>()
         })
@@ -959,21 +919,8 @@ fn exercise_bounds(chain: &PreparedChain<'_>, slices: &[ParitySlice]) -> Vec<(f6
         return Vec::new();
     }
     let slice = &slices[0];
-    let raw;
-    let screened = if slice.adjusted {
-        let book = DiscountScreen::new(
-            chain,
-            0,
-            ExercisePremiums::Unstripped,
-            slice.discount_bounds,
-        );
-        raw = ParitySlice::from_screen(chain, &book, slice.reference, None).0;
-        &raw
-    } else {
-        slice
-    };
     let strikes = &chain.pairs[0];
-    active_pairs(&screened.pairs)
+    active_pairs(&slice.pairs)
         .filter_map(|p| {
             let index = strikes
                 .binary_search_by(|pair| pair.strike.total_cmp(&p.strike))
@@ -1064,87 +1011,55 @@ struct DiscountScreen {
     max_discount: f64,
     uncertainty: f64,
     pairs: Vec<(StrikePair, Interval)>,
-    adjusted: bool,
 }
 
 impl DiscountScreen {
-    fn new(
-        chain: &PreparedChain<'_>,
-        j: usize,
-        stage: ExercisePremiums<'_>,
-        bounds: (f64, f64),
-    ) -> Self {
+    fn new(chain: &PreparedChain<'_>, j: usize, bounds: (f64, f64)) -> Self {
         let american = chain.spec.is_american() && !chain.spec.is_futures_style_margin();
-        let adjusted = american && matches!(stage, ExercisePremiums::Adjusted { .. });
-        let uncertainty = if american && !adjusted {
-            bounds.1 - bounds.0
-        } else {
-            0.
-        };
+        let uncertainty = if american { bounds.1 - bounds.0 } else { 0. };
         let max_discount = bounds.1;
-        let floor = american.then(|| stage.floor(j)).flatten();
         let t = chain.expiries[j].maturity;
         let mut impossible = false;
         let pairs = chain.pairs[j]
             .iter()
             .filter_map(|&pair| {
-                let leg = |i| {
-                    let quote = ContinuationEvidence::new(&chain.rows[i], floor.as_ref());
-                    let strip = |v: RawPrice| v.strip_exercise(stage.at(i));
-                    (
-                        quote.bid.map(strip),
-                        quote.ask.map(strip),
-                        quote.midpoint.map(|(m, w)| (strip(m), w)),
-                        quote.spread.map_or(0., |s| s.width()),
-                    )
-                };
-                let (cb, ca, cm, cw) = leg(pair.call);
-                let (pb, pa, pm, pw) = leg(pair.put);
+                let call = &chain.rows[pair.call];
+                let put = &chain.rows[pair.put];
                 let k = pair.strike;
-                let lower = cb.zip(pa).map(|(c, p)| c.value() - p.value());
-                let upper = ca.zip(pb).map(|(c, p)| c.value() - p.value());
+                let lower = call.bid.zip(put.ask).map(|(c, p)| c.value() - p.value());
+                let upper = call.ask.zip(put.bid).map(|(c, p)| c.value() - p.value());
+                if lower.is_none() && upper.is_none() {
+                    return None;
+                }
                 // Compare before cancellation at the zero-forward boundary.
-                if ca.zip(pb).is_some_and(|(c, p)| {
+                if call.ask.zip(put.bid).is_some_and(|(c, p)| {
                     max_discount.mul_add(k, c.value()) - p.value() <= f64::EPSILON * p.value()
                 }) {
                     impossible = true;
                     return None;
                 }
-                let mid = cm.zip(pm);
-                let midpoint = mid.and_then(|((a, u), (b, v))| {
-                    let weight = u * v;
-                    (weight.is_finite() && weight > 0.).then_some((a.value() - b.value(), weight))
-                });
-                if lower.is_none() && upper.is_none() && midpoint.is_none() {
-                    return None;
-                }
-                let risk = if american {
-                    (0.012 * k * t.min(1.))
-                        .hypot(stage.at(pair.call).value() + stage.at(pair.put).value())
+                let call = call.raw_spread();
+                let put = put.raw_spread();
+                let mid = call
+                    .zip(put)
+                    .map(|(c, p)| (c.midpoint().value(), p.midpoint().value()));
+                let spread = if american {
+                    call.map_or(0., |s| s.width()) + put.map_or(0., |s| s.width())
                 } else {
-                    0.
+                    upper.unwrap() - lower.unwrap()
                 };
-                let time_value = mid.map_or(0., |((a, u), (b, v))| {
-                    a.value().min(b.value()) * (u * v).sqrt()
-                });
                 Some((
                     pair,
                     Interval {
                         strike: k,
                         pair_tick: chain.pair_tick(pair),
-                        two_spreads: chain.rows[pair.call].raw_spread().is_some()
-                            && chain.rows[pair.put].raw_spread().is_some(),
                         lower,
                         upper,
-                        midpoint,
-                        spread: if american {
-                            cw + pw
-                        } else {
-                            upper.unwrap() - lower.unwrap()
-                        },
+                        midpoint: mid.map(|(c, p)| c - p),
+                        spread,
                         uncertainty,
-                        risk,
-                        time_value,
+                        risk: if american { 0.012 * k * t.min(1.) } else { 0. },
+                        time_value: mid.map_or(0., |(c, p)| c.min(p)),
                         reliability: 1.,
                     },
                 ))
@@ -1157,12 +1072,8 @@ impl DiscountScreen {
         let slopes = points
             .iter()
             .zip(&points[points.len().div_ceil(2)..])
-            .map(|(&(a, (x, u)), &(b, (y, v)))| ((x - y) / (b - a), u * v));
-        let slope = if adjusted {
-            central_half(slopes.collect()).map(|p| p.0)
-        } else {
-            (points.len() >= 2).then(|| sample_median(slopes.map(|p| p.0)))
-        };
+            .map(|(&(a, x), &(b, y))| (x - y) / (b - a));
+        let slope = (points.len() >= 2).then(|| sample_median(slopes));
         let discount = slope
             .unwrap_or_else(|| futures_discount_prior(chain.spec, t))
             .clamp(bounds.0, bounds.1);
@@ -1173,7 +1084,6 @@ impl DiscountScreen {
             max_discount,
             uncertainty,
             pairs,
-            adjusted,
         }
     }
 }
@@ -1189,9 +1099,7 @@ fn initial_references(
             .iter()
             .filter_map(|(_, p)| p.observed(screen.discount));
         // Do not let a fabricated zero gap choose the screen's centre.
-        let estimate = if screen.adjusted {
-            weighted_forward(screen.pairs.iter().map(|(_, p)| p), screen.discount)
-        } else if observed.clone().count() > 3 {
+        let estimate = if observed.clone().count() > 3 {
             let price = sample_median(observed.clone().map(|(k, gap)| k + gap));
             (price.is_finite() && price > 0.0).then_some(price)
         } else {
@@ -1435,16 +1343,13 @@ mod tests {
     use crate::CarrySource;
     use crate::ContractSpec;
     use crate::ErrorKind;
-    use crate::ExerciseStyle::American;
     use crate::ExerciseStyle::European;
     use crate::ExpiryQuotes;
     use crate::OptionChain;
     use crate::PremiumStyle::FuturesStyle;
     use crate::PremiumStyle::Upfront;
     use crate::Quote;
-    use crate::carry::ExerciseAdjustment;
     use crate::carry::estimate_carry;
-    use crate::prices::ExercisePremium;
 
     #[test]
     fn nonpositive_rough_forwards_do_not_hide_parity() -> crate::Result<()> {
@@ -1469,7 +1374,7 @@ mod tests {
             allow_negative_rates: true,
             ..CarryConfig::default()
         };
-        let carry = estimate_carry(&chain.prepare()?, None, &cfg)?;
+        let carry = estimate_carry(&chain.prepare()?, &cfg)?;
         for (&f, source) in carry.forwards().iter().zip(carry.sources()) {
             assert!(abs_diff_eq!(f, 100.0, epsilon = 1e-6), "{carry:?}");
             assert!(matches!(source, CarrySource::JointFit { .. }));
@@ -1491,89 +1396,12 @@ mod tests {
         let spec = ContractSpec::linear_futures(European, FuturesStyle);
         let mut chain = OptionChain::new(spec, 0.01, vec![expiry]);
         let cfg = CarryConfig::default();
-        let result = estimate_carry(&chain.prepare()?, None, &cfg);
+        let result = estimate_carry(&chain.prepare()?, &cfg);
         assert!(matches!(result, Err(e) if e.kind() == ErrorKind::InsufficientQuotes));
         chain.spot_ref = Some(101.0);
-        let carry = estimate_carry(&chain.prepare()?, None, &cfg)?;
+        let carry = estimate_carry(&chain.prepare()?, &cfg)?;
         assert_eq!(carry.sources(), &[CarrySource::SpotReference]);
         assert_eq!(carry.forwards(), &[101.0]);
-        Ok(())
-    }
-
-    #[test]
-    fn vanishing_joint_confidence_keeps_the_executable_interval() -> crate::Result<()> {
-        let mut quotes = Vec::new();
-        for (k, c, p) in [
-            (97., 6., 3.),
-            (99., 5., 4.),
-            (101., 4.5, 5.),
-            (103., 3., 6.),
-        ] {
-            quotes.extend([
-                Quote::call(k, c - 0.1, c + 0.1),
-                Quote::put(k, p - 0.1, p + 0.1),
-            ]);
-        }
-        let cfg = CarryConfig::default();
-        for _ in 0..2 {
-            let book = ExpiryQuotes::new(0.25, quotes.clone());
-            let mut input = OptionChain::new(ContractSpec::linear_spot(American), 1e90, vec![book]);
-            input.spot_ref = Some(100.);
-            let chain = input.prepare()?;
-            let seed = estimate_carry(&chain, None, &cfg)?;
-            let adjustment = ExerciseAdjustment {
-                carry: &seed,
-                premiums: &[ExercisePremium::ZERO; 8],
-            };
-            let carry = estimate_carry(&chain, Some(adjustment), &cfg)?;
-            assert!(matches!(
-                carry.sources(),
-                [CarrySource::JointFit {
-                    parity_pairs: 4,
-                    ..
-                }]
-            ));
-            // At this noise level only spot and the isolated discount prior identify carry.
-            assert!((carry.forwards()[0] - 100. * (0.03_f64 * 0.25).exp()).abs() < 0.01);
-            quotes.reverse();
-        }
-        Ok(())
-    }
-
-    #[test]
-    fn deep_pairs_strip_both_exercise_premiums() -> crate::Result<()> {
-        let discount = (-0.03_f64 * 0.5).exp();
-        let put = 6. + discount * 200. - 100.;
-        let mut quotes = vec![
-            Quote::put(200., put + 1., put + 1.),
-            Quote::call(200., 6.25, 6.25),
-        ];
-        let cfg = CarryConfig::default();
-        for _ in 0..2 {
-            let premiums = quotes
-                .iter()
-                .map(|q| {
-                    ExercisePremium::new(match q.kind {
-                        crate::OptionKind::Put => 1.,
-                        crate::OptionKind::Call => 0.25,
-                    })
-                })
-                .collect::<Vec<_>>();
-            let book = ExpiryQuotes::new(0.5, quotes.clone());
-            let mut input = OptionChain::new(ContractSpec::linear_spot(American), 0.01, vec![book]);
-            input.spot_ref = Some(100.);
-            let chain = input.prepare()?;
-            let seed = estimate_carry(&chain, None, &cfg)?;
-            let adjustment = ExerciseAdjustment {
-                carry: &seed,
-                premiums: &premiums,
-            };
-            let carry = estimate_carry(&chain, Some(adjustment), &cfg)?;
-            let expected = 100. / discount;
-            assert!((seed.forwards()[0] - expected).abs() > input.tick);
-            assert!((carry.forwards()[0] - expected).abs() < input.tick);
-            quotes.reverse();
-        }
         Ok(())
     }
 }

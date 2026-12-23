@@ -73,7 +73,7 @@ fn chain(times: &[f64], q: f64, cash: &[(f64, f64)]) -> OptionChain {
     chain_at_rate(times, q, cash, 0.05)
 }
 
-fn chain_at_rate(times: &[f64], q: f64, cash: &[(f64, f64)], rate: f64) -> OptionChain {
+pub(super) fn chain_at_rate(times: &[f64], q: f64, cash: &[(f64, f64)], rate: f64) -> OptionChain {
     let market = Market {
         spot: 100.,
         rate,
@@ -131,7 +131,7 @@ fn fit_spot_direct_with_passes(input: &OptionChain, cfg: &FitConfig) -> Result<(
     Ok((surface, passes))
 }
 
-fn check_prices(input: &OptionChain, surface: &Surface) -> Result<()> {
+pub(super) fn check_prices(input: &OptionChain, surface: &Surface) -> Result<()> {
     for (j, e) in input.expiries.iter().enumerate() {
         let pricer = surface.expiry(j).unwrap().pricer();
         for q in &e.quotes {
@@ -148,7 +148,7 @@ fn check_prices(input: &OptionChain, surface: &Surface) -> Result<()> {
 
 const TIMES: &[f64] = &[0.1, 0.3, 0.5, 0.8];
 
-fn cash_error(surface: &Surface) -> f64 {
+pub(super) fn cash_error(surface: &Surface) -> f64 {
     let events = surface.carry().dividends().unwrap();
     assert_eq!(events.len(), 1);
     let event = &events[0];
@@ -156,30 +156,7 @@ fn cash_error(surface: &Surface) -> f64 {
     (event.present_value - 4. * (-0.05_f64 * 0.2).exp()).abs()
 }
 
-#[test]
-fn cash_polish_recovers_the_jump_without_shrinkage() -> Result<()> {
-    let input = chain(TIMES, 0., &[(0.2, 4.)]);
-    let mut cfg = FitConfig::default();
-    let full = fit_spot_direct(&input, &cfg)?;
-    check_prices(&input, &full)?;
-    let error = cash_error(&full);
-    assert!(error < 0.05, "{error}");
-    // The first budget that certifies Select leaves no passes for Debias.
-    for budget in 2..cfg.american.max_iterations {
-        cfg.american.max_iterations = budget;
-        match fit_spot_direct(&input, &cfg) {
-            Err(e) if e.kind() == SolverFailure => continue,
-            result => {
-                let selected = result?;
-                assert!(error < cash_error(&selected));
-                return Ok(());
-            }
-        }
-    }
-    panic!("no certified selection")
-}
-
-fn neighbors(input: &OptionChain, clean: &Surface, fit: &Surface, bad: &[f64]) -> Result<()> {
+fn neighbors(input: &OptionChain, clean: &Surface, fit: &Surface) -> Result<()> {
     let (a, b) = (clean.carry(), fit.carry());
     assert!(b.dividends().unwrap().is_empty());
     assert!((a.spot().unwrap() - b.spot().unwrap()).abs() < 0.002);
@@ -191,9 +168,6 @@ fn neighbors(input: &OptionChain, clean: &Surface, fit: &Surface, bad: &[f64]) -
         let left = clean.expiry(j).unwrap().pricer();
         let right = fit.expiry(j).unwrap().pricer();
         for q in &e.quotes {
-            if j == 0 && q.kind == Call && bad.contains(&q.strike) {
-                continue;
-            }
             let diff = left.price(q.kind, q.strike)? - right.price(q.kind, q.strike)?;
             assert!(diff.abs() < 0.002, "{j} {q:?}: {diff}");
         }
@@ -215,7 +189,7 @@ fn stale_wings_cannot_convert_continuous_yield_to_cash() -> Result<()> {
     }
     let fit = fit_spot_direct(&stale, &cfg)?;
     assert!(fit.carry().dividends().unwrap().is_empty());
-    neighbors(&input, &clean, &fit, &[])?;
+    neighbors(&input, &clean, &fit)?;
     for j in 0..TIMES.len() {
         assert_eq!(
             fit.expiry(j).unwrap().quoted_strike_range(),
@@ -227,67 +201,6 @@ fn stale_wings_cannot_convert_continuous_yield_to_cash() -> Result<()> {
     assert_eq!(events.len(), 1);
     assert_eq!((events[0].earliest, events[0].latest), (0.1, 0.3));
     assert!((events[0].present_value - 5. * (-0.05_f64 * 0.2).exp()).abs() < 0.1);
-    Ok(())
-}
-
-#[test]
-fn local_call_poison_preserves_puts_and_neighbors() -> Result<()> {
-    let input = chain(&[0.05, 0.25], 0., &[]);
-    for policy in [QuoteSelection::ContractDefault, QuoteSelection::All] {
-        let cfg = FitConfig {
-            quote_selection: policy,
-            ..Default::default()
-        };
-        let clean = fit_spot_direct(&input, &cfg)?;
-        for bad in [&[100.][..], &[98., 100.]] {
-            let mut poisoned = input.clone();
-            let quotes = &mut poisoned.expiries[0].quotes;
-            for q in quotes
-                .iter_mut()
-                .filter(|q| q.kind == Call && bad.contains(&q.strike))
-            {
-                *q.bid.as_mut().unwrap() += 0.15;
-                *q.ask.as_mut().unwrap() += 0.15;
-            }
-            let fit = fit_spot_direct(&poisoned, &cfg)?;
-            neighbors(&input, &clean, &fit, bad)?;
-            assert_eq!(
-                fit.expiry(0).unwrap().quoted_strike_range(),
-                Some((88., 112.))
-            );
-            poisoned.expiries[0].quotes.reverse();
-            let reversed = fit_spot_direct(&poisoned, &cfg)?;
-            neighbors(&input, &fit, &reversed, &[])?;
-            neighbors(&input, &clean, &reversed, bad)?;
-        }
-        let mut impossible = input.clone();
-        impossible.expiries[0]
-            .quotes
-            .push(Quote::call(116., 2., 2.02));
-        let fit = fit_spot_direct(&impossible, &cfg)?;
-        assert_eq!(
-            fit.expiry(0).unwrap().quoted_strike_range(),
-            Some((88., 116.))
-        );
-        neighbors(&input, &clean, &fit, &[])?;
-    }
-    Ok(())
-}
-
-#[test]
-fn steep_front_exercise_boundary() -> Result<()> {
-    let input = chain(&[1. / 365., 0.05, 0.25], 0., &[]);
-    check_prices(&input, &fit_spot_direct(&input, &FitConfig::default())?)
-}
-
-#[test]
-fn one_pass_cannot_certify_spot() -> Result<()> {
-    let input = chain(&[0.05, 0.25], 0., &[]);
-    let mut cfg = FitConfig::default();
-    fit_spot_direct(&input, &cfg)?;
-    cfg.american.tolerance_ticks = 100.;
-    cfg.american.max_iterations = 1;
-    assert!(fit_spot_direct(&input, &cfg).is_err_and(|e| e.kind() == SolverFailure));
     Ok(())
 }
 
@@ -377,6 +290,25 @@ fn exercise_wings_require_persistence_on_both_sides() -> Result<()> {
     assert_eq!(events.len(), 1, "{carry:?}");
     assert!((events[0].present_value - 2.).abs() < 0.1, "{carry:?}");
     assert!((carry.interpolate(0.375)?.discount_factor.unwrap() - 0.99).abs() < 0.002);
+    // A bare ITM wing is excluded by explicit OTM selection. Executable
+    // opposite offers restore the same exercise evidence on both wings.
+    let otm = FitConfig {
+        quote_selection: QuoteSelection::OtmOnly,
+        ..cfg.clone()
+    };
+    let excluded = crate::unfold_with(&input, &otm)?;
+    assert!(excluded.surface.carry().dividends().unwrap().is_empty());
+    let mut paired = input.clone();
+    for expiry in &mut paired.expiries {
+        for k in [80., 90.] {
+            expiry.quotes.push(Quote::ask_only(Put, k, 1.));
+            expiry.quotes.push(Quote::ask_only(Call, 200. - k, 1.));
+        }
+    }
+    let restored = crate::unfold_with(&paired, &otm)?;
+    let restored_events = restored.surface.carry().dividends().unwrap();
+    assert_eq!(restored_events.len(), 1);
+    assert!((restored_events[0].present_value - 2.).abs() < 0.1);
     let later = input.expiries[2]
         .quotes
         .iter_mut()
@@ -524,5 +456,28 @@ fn wide_reference_cannot_turn_continuous_yield_into_cash() -> Result<()> {
     assert!(passes >= 4);
     cfg.american.max_iterations = passes - 1;
     assert!(fit_spot_direct(&input, &cfg).is_err_and(|e| e.kind() == SolverFailure));
+    Ok(())
+}
+
+#[test]
+fn wide_front_cannot_supply_drift_for_a_later_cash_window() -> Result<()> {
+    let mut smooth = chain(&TIMES[..3], 0.10, &[]);
+    // Every original quote is still executable, but the front call midpoints
+    // now imply a rise instead of the continuous decline in the tight books.
+    for q in &mut smooth.expiries[0].quotes {
+        if q.kind == Call {
+            *q.ask.as_mut().unwrap() += 4.;
+        }
+    }
+    let fit = crate::unfold(&smooth)?;
+    assert!(fit.surface.carry().dividends().unwrap().is_empty());
+
+    let discrete = chain(&TIMES[..2], 0., &[(0.2, 4.)]);
+    let fit = crate::unfold(&discrete)?;
+    let [event] = fit.surface.carry().dividends().unwrap() else {
+        panic!("expected one payment after the front expiry");
+    };
+    assert_eq!((event.earliest, event.latest), (0.1, 0.3));
+    assert!((event.estimated_cash - 4.).abs() < 0.1);
     Ok(())
 }

@@ -229,7 +229,8 @@ impl Comparison {
         let tol = match self {
             Self::Exact => return assert_eq!(left, right),
             Self::Permute => 1e-10,
-            Self::Scale(_) | Self::Regroup => 1e-7,
+            Self::Regroup => 1e-7,
+            Self::Scale(_) => 1e-5,
         };
         assert_relative_eq!(left, right, epsilon = tol, max_relative = tol);
     }

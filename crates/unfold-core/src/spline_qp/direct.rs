@@ -21,7 +21,6 @@ mod step;
 
 pub(super) use book::contrast;
 pub(crate) use book::prepare;
-use quotes::Pilot::Direct;
 
 use super::*;
 use crate::ErrorKind::SolverFailure;
@@ -40,6 +39,7 @@ enum DividendMode<'a> {
 #[derive(Clone, Copy)]
 struct SpotMode<'a> {
     mode: DividendMode<'a>,
+    plateau: bool,
     refresh: bool,
 }
 
@@ -104,7 +104,7 @@ pub(crate) fn fit(
     let policy = cfg.quote_selection;
     let groups = chain.calendar.groups();
     if groups.len() == 1 {
-        let probe = Probe::fit(chain, raw, Direct(policy), &cfg.spline, selection)?;
+        let probe = Probe::fit(chain, raw, policy, &cfg.spline, selection)?;
         let (mut fit, passes) = block(probe, cfg, bounds, anchor, cuts, make)?;
         fit.surface.quoted_strike_ranges =
             quotes::listed_ranges(fit.surface.carry(), listed, selection);
@@ -122,7 +122,7 @@ pub(crate) fn fit(
         let initial = raw.delivery_block(&local, indices);
         let select = indices.iter().map(|&j| selection[j]).collect::<Vec<_>>();
         let limits = indices.iter().map(|&j| bounds[j]).collect();
-        let probe = Probe::fit(&local, &initial, Direct(policy), &cfg.spline, &select)?;
+        let probe = Probe::fit(&local, &initial, policy, &cfg.spline, &select)?;
         let build = |s, c| Surface::new(s, c, local.spec, select.clone(), steps, tol);
         let (fit, n) = block(probe, cfg, limits, anchor, &mut vec![], build)?;
         passes = passes.max(n);
@@ -209,7 +209,7 @@ fn block(
                 scaled: trust.scaled,
                 model: Default::default(),
             };
-            let proposal = probe.program(anchor, None, cuts, &make, Some(&mut step));
+            let proposal = probe.program(anchor, cuts, &make, Some(&mut step));
             let trial = match proposal {
                 Err(e) if e.kind() == SolverFailure && *spent < budget && trust.damping < 1. => {
                     trust.dampen();

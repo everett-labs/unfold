@@ -42,7 +42,7 @@ fn make(solution: SplineSolution, carry: CarryCurve) -> Surface {
 }
 
 fn fit<'a>(c: &'a PreparedChain<'a>, at: &'a CarryCurve, cfg: &'a FitConfig) -> Result<Probe<'a>> {
-    let pilot = Direct(QuoteSelection::All);
+    let pilot = QuoteSelection::All;
     Probe::fit(c, at, pilot, &cfg.spline, &SELECTION)
 }
 
@@ -64,7 +64,7 @@ fn fixture() -> Result<(OptionChain, Surface)> {
     let mut input = OptionChain::new(SPEC, TICK, expiries);
     input.spot_ref = Some(100.);
     let chain = input.prepare()?;
-    let base = estimate_carry(&chain, None, &CONFIG.carry)?;
+    let base = estimate_carry(&chain, &CONFIG.carry)?;
     let carry = base.trial(&chain, 100., f.to_vec(), d.to_vec(), vec![0., 2.5, 0.])?;
     let reference = make(fit(&chain, &carry, &CONFIG)?.solution(), carry);
     for (expiry, slice) in input.expiries.iter_mut().zip(reference.expiries()) {
@@ -81,6 +81,7 @@ fn spot_step<'a>(probe: &'a Probe<'a>, current: &'a Surface, mode: DividendMode<
     Step {
         spot: Some(SpotMode {
             mode,
+            plateau: false,
             refresh: true,
         }),
         current,
@@ -141,12 +142,17 @@ fn debias_removes_stale_cash_without_shrinking_the_supported_event() -> Result<(
         assert!(step.model.predicted < 0. && change < 0.);
         let loss = |s: &Surface| -> Result<f64> {
             let mut sum = 0.;
+            let huber = |r: f64| {
+                let a = r.abs();
+                if a <= 1. { 0.5 * a * a } else { a - 0.5 }
+            };
+            let noise = TICK.hypot(0.005);
             for (e, slice) in input.expiries.iter().zip(s.expiries()) {
                 let pricer = slice.pricer();
                 for q in &e.quotes {
                     let mid = q.bid.unwrap().midpoint(q.ask.unwrap());
-                    let z = (pricer.price(q.kind, q.strike)? - mid).abs() / TICK.hypot(0.005);
-                    sum += if z <= 1. { z * z / 2. } else { z - 0.5 };
+                    let p = pricer.price(q.kind, q.strike)?;
+                    sum += huber((p - mid) / noise);
                 }
             }
             Ok(sum)
@@ -231,30 +237,25 @@ fn coupled_calendar_repairs_broad_inversions() -> Result<()> {
     let mut solution = reference.clone().into_solution();
     solution.curves.fill(reference.curve(1).clone());
     let current = make(solution, raw.trial(base, &chain)?);
-    let run = |budget, refresh: Option<bool>| -> Result<Surface> {
+    let run = |budget, refresh: bool| -> Result<Surface> {
         let mut cfg = FitConfig::default();
         cfg.spline.max_cal_refinements = budget;
         let probe = fit(&chain, base, &cfg)?;
         let mut step = spot_step(&probe, &current, SUPPORT);
         step.damping = 0.16;
-        step.spot.as_mut().unwrap().refresh = refresh.unwrap_or(true);
-        let active = refresh.is_some().then_some(&mut step);
-        let (trial, _, mut cache) = probe.program(None, None, &mut vec![], &make, active)?;
-        if refresh.is_some() && budget > 0 {
+        step.spot.as_mut().unwrap().refresh = refresh;
+        let (trial, _, mut cache) = probe.program(None, &mut vec![], &make, Some(&mut step))?;
+        if budget > 0 {
             let cached = step.verify(&trial, &mut cache)?;
             assert_eq!(cached, step.verify(&trial, &mut TerminalPrices::default())?);
         }
         Ok(trial)
     };
-    let violations = gaps(&run(0, Some(true))?, &STRIKES)?;
+    let violations = gaps(&run(0, true)?, &STRIKES)?;
     assert!(violations.len() > 2 * TIMES.len(), "{violations:?}");
     for refresh in [true, false] {
-        assert!(gaps(&run(16, Some(refresh))?, &STRIKES)?.is_empty());
+        assert!(gaps(&run(16, refresh)?, &STRIKES)?.is_empty());
     }
-    let fixed = run(16, None)?;
-    assert_eq!(fixed.carry().f, base.f);
-    assert_eq!(fixed.carry().d, base.d);
-    assert!(gaps(&fixed, &STRIKES)?.is_empty());
     Ok(())
 }
 
@@ -446,7 +447,7 @@ fn coupled_calendar_handles_missing_slopes() -> Result<()> {
         }
     }
     let chain = input.prepare()?;
-    let base = estimate_carry(&chain, None, &CONFIG.carry)?;
+    let base = estimate_carry(&chain, &CONFIG.carry)?;
     let carry = base.trial(
         &chain,
         100.,
@@ -463,14 +464,11 @@ fn coupled_calendar_handles_missing_slopes() -> Result<()> {
         let price = pricer.refined(Call, k, None)?;
         assert_eq!(pricer.slope(Call, k, price, violations[0])?, None);
     }
-    let fixed = probe.program(None, None, &mut vec![], &make, None);
-    assert!(fixed.is_err_and(|e| e.kind() == SolverFailure));
-
     // Keep the unconstrained step close enough to retain the inversion.
     let mut step = spot_step(&probe, &current, Debias(&[None, Some(10.), None]));
     step.selected = &[false; ROWS + 2];
     step.damping = 1e4;
-    let (trial, _, _) = probe.program(None, None, &mut vec![], &make, Some(&mut step))?;
+    let (trial, _, _) = probe.program(None, &mut vec![], &make, Some(&mut step))?;
     assert!(gaps(&trial, &[k])?.is_empty());
     Ok(())
 }

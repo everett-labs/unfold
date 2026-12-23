@@ -26,7 +26,7 @@ pub(super) fn fit(
     anchor: Option<&Surface>,
     cuts: &mut Vec<CalendarCut>,
 ) -> Result<(Accepted, usize)> {
-    let mut seed = seed::spot_seed(chain, raw, &cfg.carry, bounds)?;
+    let mut seed = seed::spot_seed(chain, raw, cfg, bounds)?;
     let saved = cuts.len();
     let mut spent = 0;
     let attempt = |seed: &Seed, restart, cuts: &mut Vec<CalendarCut>, spent: &mut usize| {
@@ -36,12 +36,13 @@ pub(super) fn fit(
                 allowed: &seed.allowed,
                 continuous: seed.continuous,
             },
+            seed.plateau,
             None,
             restart,
             cuts,
             spent,
         )?;
-        if seed.continuous || cfg.american.max_iterations - *spent < 2 {
+        if seed.continuous {
             return Ok(selected);
         }
         driver.polish(selected, seed.plateau, restart, cuts, spent)
@@ -89,13 +90,7 @@ impl<'a> Driver<'a> {
         anchor: Option<&'a Surface>,
     ) -> Result<Self> {
         let base = &seed.base;
-        let probe = Probe::fit(
-            chain,
-            base,
-            Direct(cfg.quote_selection),
-            &cfg.spline,
-            selection,
-        )?;
+        let probe = Probe::fit(chain, base, cfg.quote_selection, &cfg.spline, selection)?;
         let pilot = Surface::new(
             probe.solution(),
             base.clone(),
@@ -164,6 +159,7 @@ impl<'a> Driver<'a> {
         loop {
             let mut fit = self.stage(
                 DividendMode::Debias(&support),
+                plateau,
                 Some(current),
                 restart,
                 cuts,
@@ -242,6 +238,7 @@ impl<'a> Driver<'a> {
     fn stage(
         &self,
         mode: DividendMode<'_>,
+        plateau: bool,
         initial: Option<Accepted>,
         restart: bool,
         cuts: &mut Vec<CalendarCut>,
@@ -275,7 +272,11 @@ impl<'a> Driver<'a> {
             *spent += 1;
             let current = trust.accepted.as_ref().map_or(start, |a| &a.surface);
             let mut step = Step {
-                spot: Some(SpotMode { mode, refresh }),
+                spot: Some(SpotMode {
+                    mode,
+                    plateau,
+                    refresh,
+                }),
                 current,
                 reliability: &self.reliability,
                 probe: &self.probe,
@@ -288,7 +289,7 @@ impl<'a> Driver<'a> {
             };
             let proposal = self
                 .probe
-                .program(self.anchor, None, cuts, &make, Some(&mut step));
+                .program(self.anchor, cuts, &make, Some(&mut step));
             let trial = match proposal {
                 Err(e) if e.kind() == SolverFailure && *spent < budget && trust.damping < 1. => {
                     refresh = true;
@@ -370,4 +371,100 @@ fn financing_retry_reserves_cash_even_when_implied_drop_is_small() {
     assert_eq!(pv[2], 0.4);
     assert_eq!(pv[3], 0.);
     assert!((pv[1] + pv[2] - CarryCurve::caps(times[2]).1 * 100.).abs() < 1e-12);
+}
+
+#[test]
+fn cash_polish_recovers_the_jump_without_shrinkage() -> Result<()> {
+    let times = [0.1, 0.3, 0.5, 0.8];
+    let input = super::spot_tests::chain_at_rate(&times, 0., &[(0.2, 4.)], 0.05);
+    let cfg = FitConfig::default();
+    let listed = input.prepare()?;
+    let (chain, raw) = prepare(&listed, &cfg)?;
+    let bounds = times.map(|t| cfg.carry.discount_bounds(chain.spec, t, false));
+    let seed = seed::spot_seed(&chain, &raw, &cfg, &bounds)?;
+    let selection = [ResolvedQuoteSelection::All; 4];
+    let driver = Driver::new(&chain, &cfg, &selection, &seed, &bounds, None)?;
+    let mut cuts = vec![];
+    let mut spent = 0;
+    let selected = driver.stage(
+        DividendMode::Select {
+            allowed: &seed.allowed,
+            continuous: seed.continuous,
+        },
+        seed.plateau,
+        None,
+        false,
+        &mut cuts,
+        &mut spent,
+    )?;
+    let before = super::spot_tests::cash_error(&selected.surface);
+    let full = driver.polish(selected, seed.plateau, false, &mut cuts, &mut spent)?;
+    let after = super::spot_tests::cash_error(&full.surface);
+    assert!(after < 0.05 && after < before, "{before} -> {after}");
+    super::spot_tests::check_prices(&input, &full.surface)
+}
+
+#[test]
+fn debias_recertifies_after_removing_a_spurious_payment() -> Result<()> {
+    let times = [0.25, 0.5, 0.75];
+    let input = super::spot_tests::chain_at_rate(&times, 0., &[], 0.);
+    let listed = input.prepare()?;
+    let mut cfg = FitConfig::default();
+    let (chain, raw) = prepare(&listed, &cfg)?;
+    let bounds = times.map(|t| cfg.carry.discount_bounds(chain.spec, t, false));
+    let selection = [ResolvedQuoteSelection::All; 3];
+    // Seed a small payment on a flat book. Its prior influences selection,
+    // but the quotes alone cannot support it during debiasing.
+    let seed = Seed {
+        base: raw.trial(&chain, 100., vec![100.; 3], vec![1.; 3], vec![0., 0.2, 0.])?,
+        plateau: false,
+        plateau_expiries: vec![false; 3],
+        allowed: vec![false, true, false],
+        continuous: false,
+    };
+    let run = |cfg: &FitConfig, recertify: bool| -> Result<_> {
+        let driver = Driver::new(&chain, cfg, &selection, &seed, &bounds, None)?;
+        let mut cuts = vec![];
+        let mut spent = 0;
+        let selected = driver.stage(
+            DividendMode::Select {
+                allowed: &seed.allowed,
+                continuous: seed.continuous,
+            },
+            seed.plateau,
+            None,
+            false,
+            &mut cuts,
+            &mut spent,
+        )?;
+        let events = selected.surface.carry().dividends().unwrap();
+        assert_eq!(events.len(), 1);
+        assert_eq!(events[0].latest, times[1]);
+        let fit = if recertify {
+            driver.polish(selected, seed.plateau, false, &mut cuts, &mut spent)?
+        } else {
+            // Control: stop when the event first disappears, while the
+            // optimization still permits a payment in that window.
+            let support = [None, Some(events[0].present_value), None];
+            driver.stage(
+                DividendMode::Debias(&support),
+                seed.plateau,
+                Some(selected),
+                false,
+                &mut cuts,
+                &mut spent,
+            )?
+        };
+        assert!(fit.surface.carry().dividends().unwrap().is_empty());
+        Ok((fit.surface, spent))
+    };
+    let (_, pruned) = run(&cfg, false)?;
+    let (surface, passes) = run(&cfg, true)?;
+    // The reduced model needs two feasible trials of its own.
+    assert!(passes >= pruned + 2);
+    let audit = crate::audit_surface(&surface, Some(&input), 1e-4, 0.)?;
+    assert!(audit.passed, "{audit:?}");
+    cfg.american.max_iterations = passes - 1;
+    assert!(run(&cfg, true).is_err_and(|e| e.kind() == SolverFailure));
+    Ok(())
 }
