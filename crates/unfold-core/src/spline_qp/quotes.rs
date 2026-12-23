@@ -20,6 +20,7 @@ use std::ops::Range;
 use exn::bail;
 
 use super::Curve;
+use super::ExercisePremiums;
 use super::SplineConfig;
 use super::qp::Qp;
 use super::qp::Row;
@@ -37,7 +38,6 @@ use crate::interpolation::smoothstep;
 use crate::prices::ContinuationEvidence;
 use crate::prices::EuropeanCall;
 use crate::prices::EuropeanPrice;
-use crate::prices::ExercisePremiums;
 use crate::prices::RawPrice;
 
 pub(super) struct Observation {
@@ -138,6 +138,17 @@ impl LocalWidth {
     }
 }
 
+pub(crate) enum Pilot<'a> {
+    Standard(ExercisePremiums<'a>),
+    Direct(QuoteSelection),
+}
+
+impl<'a> From<ExercisePremiums<'a>> for Pilot<'a> {
+    fn from(premiums: ExercisePremiums<'a>) -> Self {
+        Self::Standard(premiums)
+    }
+}
+
 // Keep both legs of executable carry pairs even for an OTM-only fit.
 fn is_selected(
     chain: &PreparedChain<'_>,
@@ -166,8 +177,7 @@ pub(super) fn selected_rows(
         .collect()
 }
 
-#[cfg_attr(not(test), expect(dead_code))]
-pub(crate) fn listed_ranges(
+pub(super) fn listed_ranges(
     carry: &CarryCurve,
     chain: &PreparedChain<'_>,
     selection: &[ResolvedQuoteSelection],
@@ -186,34 +196,54 @@ pub(crate) fn listed_ranges(
         .collect()
 }
 
-pub(super) fn observations(
+pub(super) fn observations<'a>(
     chain: &PreparedChain<'_>,
     carry: &CarryCurve,
-    premiums: ExercisePremiums<'_>,
+    pilot: impl Into<Pilot<'a>>,
     selection: &[ResolvedQuoteSelection],
     cfg: &SplineConfig,
 ) -> Result<Vec<ExpiryObservations>> {
+    let pilot = pilot.into();
+    let direct = matches!(pilot, Pilot::Direct(_));
+    let premiums = match pilot {
+        Pilot::Standard(premiums) => premiums,
+        Pilot::Direct(_) => ExercisePremiums::Unstripped,
+    };
     let upfront_american = chain.spec.is_american() && !chain.spec.is_futures_style_margin();
-    let stripped = matches!(premiums, ExercisePremiums::Adjusted { .. });
+    // Daily margin has exact parity even in the initial direct pilot.
+    let daily = direct && chain.spec.is_futures_style_margin();
+    let stripped = daily || matches!(premiums, ExercisePremiums::Adjusted { .. });
     let samples = chain
         .expiries
         .iter()
         .enumerate()
         .map(|(j, expiry)| {
             let scale = carry.premium_scale(j);
-            let floor = premiums.floor(j);
+            let floor = if daily {
+                Some(crate::american::ExerciseFloor::new(carry, j))
+            } else {
+                premiums.floor(j)
+            };
             let mut samples = expiry
                 .rows
                 .clone()
                 .filter_map(|i| {
                     let row = &chain.rows[i];
                     let x = row.strike / carry.f[j];
-                    if !selection[j].includes(row.kind, x) {
+                    // Keep the contract default's OTM pilot and delivery fallback.
+                    let selected = match pilot {
+                        Pilot::Standard(_) | Pilot::Direct(QuoteSelection::ContractDefault) => {
+                            selection[j].includes(row.kind, x)
+                        }
+                        Pilot::Direct(policy) => is_selected(chain, row, carry.f[j], policy),
+                    };
+                    if !selected {
                         return None;
                     }
                     // Stripping a premium cannot recover continuation from
                     // an exercise-dominated price. Daily margin has no discount.
-                    if upfront_american && row.kind.is_itm_beyond(x, 0.03) {
+                    let paired = direct && chain.has_parity_pair(row);
+                    if upfront_american && !paired && row.kind.is_itm_beyond(x, 0.03) {
                         return None;
                     }
                     let evidence = ContinuationEvidence::new(row, floor.as_ref());
@@ -253,7 +283,13 @@ pub(super) fn observations(
                             bid,
                             ask,
                             midpoint,
-                            noise: evidence.noise,
+                            noise: if direct && upfront_american {
+                                // Allow for exercise value in the raw pilot.
+                                let depth = row.kind.intrinsic(1., x) * scale;
+                                evidence.noise.hypot(0.08 * depth)
+                            } else {
+                                evidence.noise
+                            },
                             conflict: 0.,
                         },
                         time_value,
