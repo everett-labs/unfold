@@ -773,6 +773,13 @@ impl PreparedChain<'_> {
         self.expiries.iter().map(|expiry| expiry.rows.clone())
     }
 
+    pub(crate) fn has_parity_pair(&self, row: &Row) -> bool {
+        row.opposite.is_some_and(|i| {
+            let other = &self.rows[i];
+            (row.bid.is_some() && other.ask.is_some()) || (row.ask.is_some() && other.bid.is_some())
+        })
+    }
+
     pub(crate) fn min_tick(&self) -> f64 {
         self.rows
             .iter()
@@ -802,7 +809,7 @@ pub(crate) struct StrikePair {
     pub put: usize,
 }
 
-#[derive(Clone)]
+#[derive(Clone, Copy)]
 pub(crate) struct Row {
     pub strike: f64,
     pub kind: OptionKind,

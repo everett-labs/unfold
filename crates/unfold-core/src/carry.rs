@@ -1420,19 +1420,62 @@ fn implied_yields(
 mod tests {
     use approx::assert_abs_diff_eq;
 
-    use super::DividendSchedule;
-    use super::TreeSchedule;
-    use crate::ContractSpec;
+    use super::*;
     use crate::ExerciseStyle::American;
     use crate::ExpiryQuotes;
     use crate::OptionChain;
     use crate::PremiumStyle::Upfront;
     use crate::Quote;
-    use crate::prices::ExercisePremium;
+
+    #[test]
+    fn direct_seed_refreshes_the_whole_delivery_that_lost_a_pair() -> Result<()> {
+        let spec = ContractSpec::linear_futures(American, Upfront);
+        let cfg = CarryConfig::default();
+        let mut books = [
+            (0.1, "A", 100.),
+            (0.2, "B", 150.),
+            (0.3, "A", 100.),
+            (0.4, "B", 150.),
+        ]
+        .map(|(t, delivery, k)| {
+            let quotes = vec![Quote::call(k, 4.9, 5.1), Quote::put(k, 4.9, 5.1)];
+            let mut expiry = ExpiryQuotes::new(t, quotes);
+            expiry.delivery = Some(delivery.into());
+            expiry
+        });
+        books[2]
+            .quotes
+            .extend([Quote::call(101., 4.79, 4.81), Quote::put(101., 5.19, 5.21)]);
+        let check = |seed: &CarryCurve, books: &[ExpiryQuotes]| -> Result<()> {
+            for indices in [[0, 2], [1, 3]] {
+                let input = OptionChain::new(spec, 0.01, indices.map(|j| books[j].clone()).into());
+                let reference = estimate_carry(&input.prepare()?, None, &cfg)?;
+                for (i, j) in indices.into_iter().enumerate() {
+                    assert_eq!(seed.point_at(j), reference.point_at(i));
+                    assert_eq!(seed.sources()[j], reference.sources()[i]);
+                }
+            }
+            Ok(())
+        };
+        let input = OptionChain::new(spec, 0.01, books.to_vec());
+        let chain = input.prepare()?;
+        let prior = CarryCurve::direct_seed(&chain, &cfg, None)?;
+        check(&prior, &books)?;
+
+        let counts = chain.pairs.iter().map(Vec::len).collect::<Vec<_>>();
+        books[2].quotes.pop();
+        let screened = OptionChain::new(spec, 0.01, books.to_vec());
+        let next = CarryCurve::direct_seed(&screened.prepare()?, &cfg, Some((&prior, &counts)))?;
+        check(&next, &books)?;
+        assert!(prior.forwards()[0] - next.forwards()[0] > 0.01);
+        for j in [1, 3] {
+            assert_eq!(next.point_at(j), prior.point_at(j));
+        }
+        Ok(())
+    }
 
     #[test]
     fn exercise_plateau_implies_consistent_trial_carry() -> crate::Result<()> {
-        use super::CarryCurve;
         let books = [(0.25, -0.5), (0.5, 0.), (0.75, 0.)].map(|(t, extra)| {
             let mut quotes = vec![Quote::call(100., 4., 5.), Quote::put(100., 4., 5.)];
             for (k, mid) in [(80., 20.8 + extra), (90., 10.9 + extra)] {
