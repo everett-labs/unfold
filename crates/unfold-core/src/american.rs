@@ -47,7 +47,8 @@ pub struct AmericanConfig {
     /// needed for convergence. Exhaustion returns a solver failure.
     pub max_iterations: usize,
     /// Strictly positive tolerance in each quote's ticks (default `0.1`).
-    /// Both premiums and carry must converge and pass a fresh check after certification.
+    /// Spot checks convergence of premiums and carry. Futures check repriced
+    /// quote movements and stationarity of the joint fit.
     pub tolerance_ticks: f64,
     /// Minimum binomial tree size (default `75`, minimum `2`).
     /// Long-dated spot contracts may use more steps.

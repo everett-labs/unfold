@@ -169,8 +169,10 @@ impl Surface {
         self.spec
     }
 
-    /// The rule used for fitting and scoring. Returns [`QuoteSelection::ContractDefault`]
-    /// when the default selected different rules for different deliveries.
+    /// Resolved rule for reporting strike ranges and scoring quotes. Returns
+    /// [`QuoteSelection::ContractDefault`] when the rule varies by delivery.
+    /// The default American futures joint fit uses all listed quotes even
+    /// when only OTM quotes are scored.
     pub fn quote_selection(&self) -> QuoteSelection {
         let first = self.quote_selection[0];
         if self.quote_selection.iter().any(|&rule| rule != first) {

@@ -805,12 +805,12 @@ fn adjacent_high_american_calls_cannot_displace_their_neighbours() -> Result<()>
 }
 
 #[test]
-fn upfront_american_fit_ignores_only_deep_itm_prices() -> Result<()> {
+fn american_futures_track_itm_prices_across_the_three_percent_boundary() -> Result<()> {
     // No call/put pairs: changing a price cannot move the published
     // forward through parity. Keep the strikes fixed across each edit.
     let tick = 0.01;
     let atm = 3.99;
-    let response = |style, kind, k| -> Result<f64> {
+    let response = |style, kind, k, quote_selection| -> Result<f64> {
         let price = |shift| {
             let bid = 5.65 + shift;
             let quote = if kind == Call {
@@ -829,7 +829,7 @@ fn upfront_american_fit_ignores_only_deep_itm_prices() -> Result<()> {
             let spec = ContractSpec::linear_futures(American, style);
             let input = OptionChain::new(spec, tick, vec![expiry]);
             let config = FitConfig {
-                quote_selection: QuoteSelection::All,
+                quote_selection,
                 ..Default::default()
             };
             let fit = unfold_with(&input, &config)?;
@@ -841,9 +841,15 @@ fn upfront_american_fit_ignores_only_deep_itm_prices() -> Result<()> {
         Ok(price(0.10)? - price(0.)?)
     };
     for (kind, near, deep) in [(Call, 97.01, 96.99), (Put, 102.99, 103.01)] {
-        assert_eq!(response(Upfront, kind, deep)?, 0.);
-        assert!(response(Upfront, kind, near)? > tick);
-        assert!(response(FuturesStyle, kind, deep)? > tick);
+        for style in [Upfront, FuturesStyle] {
+            for strike in [near, deep] {
+                let movement = |selection| response(style, kind, strike, selection);
+                for selection in [QuoteSelection::All, QuoteSelection::ContractDefault] {
+                    assert_abs_diff_eq!(movement(selection)?, 0.10, epsilon = tick);
+                }
+                assert_eq!(movement(QuoteSelection::OtmOnly)?, 0.);
+            }
+        }
     }
     Ok(())
 }
@@ -851,9 +857,9 @@ fn upfront_american_fit_ignores_only_deep_itm_prices() -> Result<()> {
 #[test]
 fn lone_american_substitutes_must_respect_surviving_otm_quotes() -> Result<()> {
     let spec = ContractSpec::linear_futures(American, FuturesStyle);
-    let price = |kind, bid| -> Result<f64> {
+    let fit_price = |quote_selection, kind, bid| -> Result<f64> {
         let cfg = FitConfig {
-            quote_selection: QuoteSelection::All,
+            quote_selection,
             ..Default::default()
         };
         let quotes = match kind {
@@ -884,12 +890,15 @@ fn lone_american_substitutes_must_respect_surviving_otm_quotes() -> Result<()> {
         }
         pricer.price(kind, target)
     };
-    // At zero rates the ITM side is worth its OTM opposite plus ten.
-    for (kind, high) in [(Put, 13.50), (Call, 14.00)] {
-        assert!(price(kind, 10.60)? > 10.61);
-        assert!(price(kind, high)? < high);
-        assert_abs_diff_eq!(price(kind, 11.50)?, 11.505, epsilon = 0.015);
-        assert_abs_diff_eq!(price(kind, 11.75)?, 11.755, epsilon = 0.015);
+    for quote_selection in [QuoteSelection::All, QuoteSelection::ContractDefault] {
+        let price = |kind, bid| fit_price(quote_selection, kind, bid);
+        // At zero rates the ITM side is worth its OTM opposite plus ten.
+        for (kind, high) in [(Put, 13.50), (Call, 14.00)] {
+            assert!(price(kind, 10.60)? > 10.61);
+            assert!(price(kind, high)? < high);
+            assert_abs_diff_eq!(price(kind, 11.50)?, 11.505, epsilon = 0.015);
+            assert_abs_diff_eq!(price(kind, 11.75)?, 11.755, epsilon = 0.015);
+        }
     }
     Ok(())
 }
@@ -1527,12 +1536,17 @@ fn quoted_mass_uses_only_selected_spreads_in_every_coordinate() -> Result<()> {
         0.01,
         vec![book],
     );
-    let check = |chain: &OptionChain, quote_selection, lo| -> Result<()> {
+    let check = |chain: &OptionChain, quote_selection, lo, count| -> Result<()> {
         let cfg = FitConfig {
             quote_selection,
             ..FitConfig::default()
         };
         let fit = unfold_with(chain, &cfg)?;
+        assert_eq!(fit.diagnostics.quote_fit.n_evaluated_quotes, count);
+        assert_eq!(
+            score_quotes(&fit.surface, chain, 1e-4)?,
+            fit.diagnostics.quote_fit
+        );
         let expiry = fit.surface.expiry(0).unwrap();
         assert_eq!(expiry.quoted_strike_range(), Some((lo, 115.)));
         let price = expiry.distribution();
@@ -1544,13 +1558,25 @@ fn quoted_mass_uses_only_selected_spreads_in_every_coordinate() -> Result<()> {
         }
         Ok(())
     };
-    check(&chain, QuoteSelection::OtmOnly, 105.)?;
-    check(&chain, QuoteSelection::All, 98.)?;
+    check(&chain, QuoteSelection::OtmOnly, 105., 2)?;
+    check(&chain, QuoteSelection::All, 98., 3)?;
+
+    // Even a bid far above neighboring call bounds leaves a listed spread.
+    for bid in [6.5, 25.] {
+        let mut extended = chain.clone();
+        extended.expiries[0]
+            .quotes
+            .push(Quote::call(95., bid, bid + 0.1));
+        for selection in [QuoteSelection::OtmOnly, QuoteSelection::ContractDefault] {
+            check(&extended, selection, 105., 2)?;
+        }
+        check(&extended, QuoteSelection::All, 95., 4)?;
+    }
 
     chain.expiries[0]
         .quotes
         .extend([Quote::put(90., 0.7, 0.8), Quote::ask_only(Put, 70., 0.1)]);
-    check(&chain, QuoteSelection::OtmOnly, 90.)
+    check(&chain, QuoteSelection::OtmOnly, 90., 3)
 }
 
 #[test]
