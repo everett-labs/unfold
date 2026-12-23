@@ -201,6 +201,16 @@ impl TerminalPrices {
         }
     }
 
+    // Futures trees depend only on their own expiry. Delivery blocks are disjoint.
+    pub fn extend_delivery(&mut self, indices: &[usize], block: Self) {
+        self.trees.extend(
+            block
+                .trees
+                .into_iter()
+                .map(|((i, steps), tree)| ((indices[i], steps), tree)),
+        );
+    }
+
     pub fn merge(&mut self, other: Self) {
         for (key, tree) in other.trees {
             match self.trees.entry(key) {

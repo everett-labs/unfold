@@ -466,6 +466,28 @@ impl CarryCurve {
         .linear(deliveries, discounts, prepaid, initial, None))
     }
 
+    pub(crate) fn delivery_block(&self, local: &PreparedChain<'_>, indices: &[usize]) -> Self {
+        let select = |values: &[f64]| indices.iter().map(|&j| values[j]).collect();
+        CarryInputs {
+            spec: self.spec,
+            calendar: local.calendar.clone(),
+            expiries: indices.iter().map(|&j| self.expiries[j].clone()).collect(),
+            times: select(&self.times),
+            forwards: select(&self.f),
+            sources: indices.iter().map(|&j| self.sources[j]).collect(),
+        }
+        .linear(
+            indices
+                .iter()
+                .map(|&j| self.deliveries[j].clone())
+                .collect(),
+            select(&self.d),
+            select(&self.a),
+            self.s0,
+            None,
+        )
+    }
+
     pub(crate) fn trial(
         &self,
         chain: &PreparedChain<'_>,

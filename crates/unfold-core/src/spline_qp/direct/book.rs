@@ -18,6 +18,7 @@ use super::*;
 use crate::chain::Row;
 use crate::statistics::median;
 
+#[cfg_attr(not(test), expect(dead_code))]
 pub(crate) fn prepare<'a>(
     chain: &'a PreparedChain<'a>,
     cfg: &FitConfig,

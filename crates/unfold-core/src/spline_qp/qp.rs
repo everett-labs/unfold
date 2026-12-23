@@ -309,7 +309,6 @@ impl Qp {
     // A second coordinate system for ill-conditioned joint problems.
     // With x = S y transform the complete objective and every inequality.
     // RHS scaling and the physical feasibility tolerances are unchanged.
-    #[cfg_attr(not(test), expect(dead_code))]
     pub fn equilibrated(&self, tol: f64) -> Result<(Vec<f64>, SolverStatus)> {
         let mut norm = vec![0_f64; self.linear.len()];
         let mut qp = self.clone();
