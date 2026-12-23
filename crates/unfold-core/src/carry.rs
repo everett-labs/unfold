@@ -546,7 +546,6 @@ impl CarryCurve {
         (joint::prepaid_cap(t), joint::dividend_cap(t))
     }
 
-    #[cfg_attr(not(test), expect(dead_code))]
     pub(crate) fn plateaus(
         chain: &PreparedChain<'_>,
         cfg: &CarryConfig,

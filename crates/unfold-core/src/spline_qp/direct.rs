@@ -13,8 +13,13 @@
 // limitations under the License.
 
 mod book;
+mod seed;
+mod spot;
+#[cfg(test)]
+mod spot_tests;
 mod step;
 
+pub(super) use book::contrast;
 pub(crate) use book::prepare;
 use quotes::Pilot::Direct;
 
@@ -24,7 +29,6 @@ use crate::carry::CarryConfig;
 use crate::engine::FitConfig;
 
 #[derive(Clone, Copy)]
-#[cfg_attr(not(test), expect(dead_code))]
 enum DividendMode<'a> {
     Select {
         allowed: &'a [bool],
@@ -91,6 +95,12 @@ pub(crate) fn fit(
     let steps = cfg.american.min_tree_steps;
     let tol = cfg.spline.solver_tol;
     let make = |s, c| Surface::new(s, c, chain.spec, selection.to_vec(), steps, tol);
+    if !chain.spec.is_futures() {
+        let (mut fit, passes) = spot::fit(chain, raw, cfg, selection, &bounds, anchor, cuts)?;
+        fit.surface.quoted_strike_ranges =
+            quotes::listed_ranges(fit.surface.carry(), listed, selection);
+        return Ok((fit.surface, fit.status, fit.cache, passes));
+    }
     let policy = cfg.quote_selection;
     let groups = chain.calendar.groups();
     if groups.len() == 1 {
@@ -173,7 +183,7 @@ fn block(
     }
     let selected = quotes::selected_rows(chain, probe.carry, cfg.quote_selection);
     let pilot = make(probe.solution(), probe.carry.clone());
-    let reliability = book::reliability(chain, &cfg.spline, &pilot, &selected)?;
+    let reliability = book::reliability(chain, &cfg.spline, &pilot, &selected, &[])?;
     let tol = cfg.american.tolerance_ticks;
     let n = selected.iter().filter(|&&s| s).count() as f64;
     let budget = cfg.american.max_iterations;

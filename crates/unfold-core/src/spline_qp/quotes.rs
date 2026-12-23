@@ -218,6 +218,8 @@ pub(super) fn observations<'a>(
         .iter()
         .enumerate()
         .map(|(j, expiry)| {
+            let contrast =
+                (direct && !chain.spec.is_futures()).then(|| super::direct::contrast(chain, j));
             let scale = carry.premium_scale(j);
             let floor = if daily {
                 Some(crate::american::ExerciseFloor::new(carry, j))
@@ -286,7 +288,10 @@ pub(super) fn observations<'a>(
                             noise: if direct && upfront_american {
                                 // Allow for exercise value in the raw pilot.
                                 let depth = row.kind.intrinsic(1., x) * scale;
-                                evidence.noise.hypot(0.08 * depth)
+                                let noise = evidence.noise.hypot(0.08 * depth);
+                                contrast.as_ref().map_or(noise, |scores| {
+                                    noise * (1. + scores[i - expiry.rows.start].powi(2))
+                                })
                             } else {
                                 evidence.noise
                             },
