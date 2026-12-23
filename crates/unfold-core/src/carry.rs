@@ -144,6 +144,7 @@ pub struct ImpliedDividend {
 /// Discrete dividends inferred from a linear spot option chain.
 #[derive(Debug, Clone)]
 pub(crate) struct DividendSchedule {
+    raw_steps: Vec<f64>,
     pv_steps: Vec<f64>,
     cumulative: Vec<f64>,
     published: Vec<f64>,
@@ -192,19 +193,17 @@ impl DividendSchedule {
     fn new(times: &[f64], discounts: &[f64], mut pv_steps: Vec<f64>, spot: f64) -> Result<Self> {
         // Preserve solver coordinates for damping. Apply the reporting
         // threshold only to the schedule used for pricing and yields.
-        let raw = Self::cumulative(&pv_steps);
+        let raw_steps = pv_steps.clone();
         for step in &mut pv_steps {
             if *step < 5e-4 * spot {
                 *step = 0.;
             }
         }
-        let published = Self::cumulative(&pv_steps);
-        Self::build(times, discounts, pv_steps, raw, published)
+        Self::build(times, discounts, raw_steps, pv_steps)
     }
 
     fn from_published(times: &[f64], discounts: &[f64], pv_steps: Vec<f64>) -> Result<Self> {
-        let published = Self::cumulative(&pv_steps);
-        Self::build(times, discounts, pv_steps, published.clone(), published)
+        Self::build(times, discounts, pv_steps.clone(), pv_steps)
     }
 
     fn cumulative(steps: &[f64]) -> Vec<f64> {
@@ -220,9 +219,8 @@ impl DividendSchedule {
     fn build(
         times: &[f64],
         discounts: &[f64],
+        raw_steps: Vec<f64>,
         pv_steps: Vec<f64>,
-        raw: Vec<f64>,
-        published: Vec<f64>,
     ) -> Result<Self> {
         let mut events = Vec::new();
         for (j, &present_value) in pv_steps.iter().enumerate() {
@@ -241,8 +239,9 @@ impl DividendSchedule {
             });
         }
         Ok(Self {
-            cumulative: raw,
-            published,
+            cumulative: Self::cumulative(&raw_steps),
+            published: Self::cumulative(&pv_steps),
+            raw_steps,
             pv_steps,
             events,
         })
@@ -497,6 +496,29 @@ impl CarryCurve {
         d: Vec<f64>,
         steps: Vec<f64>,
     ) -> Result<Self> {
+        self.trial_curve(chain, spot, f, d, steps, Publication::Threshold)
+    }
+
+    pub(crate) fn trial_published(
+        &self,
+        chain: &PreparedChain<'_>,
+        spot: f64,
+        f: Vec<f64>,
+        d: Vec<f64>,
+        published_steps: Vec<f64>,
+    ) -> Result<Self> {
+        self.trial_curve(chain, spot, f, d, published_steps, Publication::Frozen)
+    }
+
+    fn trial_curve(
+        &self,
+        chain: &PreparedChain<'_>,
+        spot: f64,
+        f: Vec<f64>,
+        d: Vec<f64>,
+        steps: Vec<f64>,
+        publication: Publication,
+    ) -> Result<Self> {
         let n = self.times.len();
         if f.len() != n || d.len() != n || chain.expiries.len() != n {
             exn::bail!(UnfoldError::invalid_input(
@@ -516,10 +538,10 @@ impl CarryCurve {
             },
             f,
             self.sources.clone(),
+            publication,
         )
     }
 
-    #[cfg_attr(not(test), expect(dead_code))]
     pub(crate) fn caps(t: f64) -> (f64, f64) {
         (joint::prepaid_cap(t), joint::dividend_cap(t))
     }
@@ -577,6 +599,7 @@ impl CarryCurve {
             estimates,
             forwards,
             self.sources.clone(),
+            Publication::Threshold,
         )
         .ok()
     }
@@ -975,7 +998,13 @@ pub(crate) fn estimate_carry(
             }
         }
     }
-    linear_curve(chain, times, expiries, estimates, forwards, sources)
+    let policy = Publication::Threshold;
+    linear_curve(chain, times, expiries, estimates, forwards, sources, policy)
+}
+
+enum Publication {
+    Threshold,
+    Frozen,
 }
 
 fn linear_curve(
@@ -985,16 +1014,20 @@ fn linear_curve(
     estimates: joint::Estimates,
     forwards: Vec<f64>,
     sources: Vec<CarrySource>,
+    publication: Publication,
 ) -> Result<CarryCurve> {
     let spec = chain.spec;
     let joint::Estimates {
         prepaid,
         spot,
         discounts,
-        dividend_steps,
+        dividend_steps: steps,
     } = estimates;
     let dividends = (!spec.is_futures())
-        .then(|| DividendSchedule::new(&times, &discounts, dividend_steps, spot))
+        .then(|| match publication {
+            Publication::Threshold => DividendSchedule::new(&times, &discounts, steps, spot),
+            Publication::Frozen => DividendSchedule::from_published(&times, &discounts, steps),
+        })
         .transpose()?;
     let deliveries = chain
         .expiries
@@ -1109,6 +1142,10 @@ impl CarryInputs {
 }
 
 impl CarryCurve {
+    pub(crate) fn raw_dividend_pv_steps(&self) -> Option<&[f64]> {
+        self.dividends.as_ref().map(|s| s.raw_steps.as_slice())
+    }
+
     pub(crate) fn dividend_pv_steps(&self) -> Option<&[f64]> {
         self.dividends.as_ref().map(|s| s.pv_steps.as_slice())
     }
@@ -1380,6 +1417,7 @@ impl CarryStep {
             estimates,
             forwards,
             trial.sources,
+            Publication::Threshold,
         )
     }
 }
