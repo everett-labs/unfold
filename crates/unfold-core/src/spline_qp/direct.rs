@@ -12,12 +12,15 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+#[cfg_attr(test, expect(dead_code))]
+mod book;
 mod step;
 
 use super::*;
 #[cfg(test)]
 use crate::ErrorKind::SolverFailure;
 use crate::carry::CarryConfig;
+use crate::engine::FitConfig;
 
 pub(super) struct Step<'a> {
     pub(super) current: &'a Surface,

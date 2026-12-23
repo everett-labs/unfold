@@ -412,6 +412,60 @@ impl CarryPoint {
 }
 
 impl CarryCurve {
+    /// Seed each American futures delivery independently. The direct fit
+    /// enforces the shared discount bounds after quote selection.
+    pub(crate) fn direct_seed(
+        chain: &PreparedChain<'_>,
+        cfg: &CarryConfig,
+        previous: Option<(&Self, &[usize])>,
+    ) -> Result<Self> {
+        let groups = chain.calendar.groups();
+        if groups.len() == 1 {
+            return estimate_carry(chain, None, cfg);
+        }
+
+        let mut slots = vec![None; chain.expiries.len()];
+        for group in groups {
+            let indices = group.expiries();
+            // OTM rescreening invalidates only deliveries that lost pairs.
+            if let Some((prior, _)) = previous
+                .filter(|(_, counts)| indices.iter().all(|&j| chain.pairs[j].len() == counts[j]))
+            {
+                for &j in indices {
+                    slots[j] = Some((prior.f[j], prior.d[j], prior.a[j], prior.sources[j]));
+                }
+                continue;
+            }
+            let seed = estimate_carry(&chain.delivery_block(indices), None, cfg)?;
+            for (i, &j) in indices.iter().enumerate() {
+                slots[j] = Some((seed.f[i], seed.d[i], seed.a[i], seed.sources[i]));
+            }
+        }
+        let (forwards, discounts, prepaid, sources) = slots
+            .into_iter()
+            .map(|slot| slot.expect("every expiry belongs to a delivery"))
+            .collect::<(Vec<_>, Vec<_>, Vec<_>, Vec<_>)>();
+        let initial = forwards[0];
+        let deliveries = chain
+            .expiries
+            .iter()
+            .map(|e| e.delivery.map(str::to_owned))
+            .collect();
+        Ok(CarryInputs {
+            spec: chain.spec,
+            calendar: chain.calendar.clone(),
+            expiries: chain
+                .expiries
+                .iter()
+                .map(|e| e.label.map(str::to_owned))
+                .collect(),
+            times: chain.expiries.iter().map(|e| e.maturity).collect(),
+            forwards,
+            sources,
+        }
+        .linear(deliveries, discounts, prepaid, initial, None))
+    }
+
     pub(crate) fn trial(
         &self,
         chain: &PreparedChain<'_>,

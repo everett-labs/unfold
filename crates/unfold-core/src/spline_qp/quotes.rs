@@ -135,6 +135,62 @@ impl LocalWidth {
     }
 }
 
+#[expect(dead_code)]
+pub(crate) enum Pilot<'a> {
+    Standard(ExercisePremiums<'a>),
+    Direct(crate::QuoteSelection),
+}
+
+impl<'a> From<ExercisePremiums<'a>> for Pilot<'a> {
+    fn from(premiums: ExercisePremiums<'a>) -> Self {
+        Self::Standard(premiums)
+    }
+}
+
+// The direct solve also needs both legs of carry pairs, even when
+// only the OTM leg contributes to the public quote statistics.
+fn is_selected(row: &crate::chain::Row, f: f64, selection: crate::QuoteSelection) -> bool {
+    selection != crate::QuoteSelection::OtmOnly
+        || row.opposite.is_some()
+        || row.kind.is_otm(row.strike / f)
+}
+
+pub(super) fn selected_rows(
+    chain: &PreparedChain<'_>,
+    carry: &CarryCurve,
+    selection: crate::QuoteSelection,
+) -> Vec<bool> {
+    chain
+        .expiry_rows()
+        .enumerate()
+        .flat_map(|(j, rows)| {
+            chain.rows[rows]
+                .iter()
+                .map(move |r| is_selected(r, carry.f[j], selection))
+        })
+        .collect()
+}
+
+#[expect(dead_code)]
+pub(crate) fn listed_ranges(
+    carry: &CarryCurve,
+    chain: &PreparedChain<'_>,
+    selection: &[ResolvedQuoteSelection],
+) -> Vec<Option<(f64, f64)>> {
+    chain
+        .expiry_rows()
+        .enumerate()
+        .map(|(j, rows)| {
+            let f = carry.f[j];
+            chain.rows[rows]
+                .iter()
+                .filter(|r| r.raw_spread().is_some() && selection[j].includes(r.kind, r.strike / f))
+                .map(|r| (r.strike, r.strike))
+                .reduce(|(lo, hi), (a, b)| (lo.min(a), hi.max(b)))
+        })
+        .collect()
+}
+
 pub(super) fn observations(
     chain: &PreparedChain<'_>,
     carry: &CarryCurve,
@@ -527,6 +583,37 @@ pub(super) enum SparseSmoothing {
     Coupled,
 }
 
+pub(super) fn nearest_four<T>(groups: &[T], i: usize, strike: impl Fn(&T) -> f64) -> Vec<&T> {
+    let x = strike(&groups[i]);
+    let mut nearby = groups[i.saturating_sub(4)..(i + 5).min(groups.len())]
+        .iter()
+        .filter(|g| strike(g) != x)
+        .collect::<Vec<_>>();
+    nearby.sort_unstable_by(|a, b| (strike(a) - x).abs().total_cmp(&(strike(b) - x).abs()));
+    nearby.truncate(4);
+    nearby
+}
+
+pub(super) fn local_weights(
+    groups: &[(f64, std::ops::Range<usize>, f64)],
+    residuals: &[f64],
+) -> Vec<f64> {
+    let mut result = Vec::with_capacity(residuals.len());
+
+    for (i, (_, range, _)) in groups.iter().enumerate() {
+        let nearby = nearest_four(groups, i, |g| g.0);
+        let mean = nearby.iter().map(|p| p.2).sum::<f64>() / nearby.len().max(1) as f64;
+
+        let scale = 2.5_f64.hypot(1.5 * mean);
+        result.extend(
+            residuals[range.clone()]
+                .iter()
+                .map(|e| 1. / (1. + (e / scale).powi(2))),
+        );
+    }
+    result
+}
+
 pub(super) fn weights(
     rows: &[Observation],
     probe: &Curve,
@@ -556,26 +643,7 @@ pub(super) fn weights(
         groups.push((x, start..end, magnitude));
         start = end;
     }
-    let mut result = Vec::with_capacity(rows.len());
-
-    for (i, (x, range, _)) in groups.iter().enumerate() {
-        let lo = i.saturating_sub(4);
-        let hi = (i + 5).min(groups.len());
-        let mut nearby = groups[lo..hi]
-            .iter()
-            .filter(|(k, _, _)| k != x)
-            .collect::<Vec<_>>();
-        nearby.sort_unstable_by(|a, b| (a.0 - x).abs().total_cmp(&(b.0 - x).abs()));
-        nearby.truncate(4);
-        let mean = nearby.iter().map(|p| p.2).sum::<f64>() / nearby.len().max(1) as f64;
-
-        let scale = 2.5_f64.hypot(1.5 * mean);
-        result.extend(
-            residuals[range.clone()]
-                .iter()
-                .map(|e| 1. / (1. + (e / scale).powi(2))),
-        );
-    }
+    let result = local_weights(&groups, &residuals);
     // Only same-direction misses at *distinct* adjacent strikes can
     // support releasing curvature. Opposing parity errors cancel.
     let signed = groups
