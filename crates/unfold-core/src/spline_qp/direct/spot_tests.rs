@@ -109,6 +109,10 @@ fn chain_at_rate(times: &[f64], q: f64, cash: &[(f64, f64)], rate: f64) -> Optio
 }
 
 fn fit_spot_direct(input: &OptionChain, cfg: &FitConfig) -> Result<Surface> {
+    fit_spot_direct_with_passes(input, cfg).map(|(surface, _)| surface)
+}
+
+fn fit_spot_direct_with_passes(input: &OptionChain, cfg: &FitConfig) -> Result<(Surface, usize)> {
     let listed = input.prepare()?;
     let (book, raw) = prepare(&listed, cfg)?;
     assert_eq!(listed.spec, ContractSpec::linear_spot(American));
@@ -124,7 +128,7 @@ fn fit_spot_direct(input: &OptionChain, cfg: &FitConfig) -> Result<Surface> {
         assert_eq!(audit.american_calendar.unwrap().passed, Some(true));
     }
     assert!(passes <= cfg.american.max_iterations);
-    Ok(surface)
+    Ok((surface, passes))
 }
 
 fn check_prices(input: &OptionChain, surface: &Surface) -> Result<()> {
@@ -167,7 +171,7 @@ fn cash_polish_recovers_the_jump_without_shrinkage() -> Result<()> {
             Err(e) if e.kind() == SolverFailure => continue,
             result => {
                 let selected = result?;
-                assert!(error <= cash_error(&selected) + 1e-9);
+                assert!(error < cash_error(&selected));
                 return Ok(());
             }
         }
@@ -178,10 +182,12 @@ fn cash_polish_recovers_the_jump_without_shrinkage() -> Result<()> {
 fn neighbors(input: &OptionChain, clean: &Surface, fit: &Surface, bad: &[f64]) -> Result<()> {
     let (a, b) = (clean.carry(), fit.carry());
     assert!(b.dividends().unwrap().is_empty());
-    assert!((a.s0 - b.s0).abs() < 0.002);
+    assert!((a.spot().unwrap() - b.spot().unwrap()).abs() < 0.002);
     for (j, e) in input.expiries.iter().enumerate() {
-        assert!((a.f[j] - b.f[j]).abs() < 0.002);
-        assert!((a.d[j] - b.d[j]).abs() < 0.0002);
+        assert!((a.forwards()[j] - b.forwards()[j]).abs() < 0.002);
+        assert!(
+            (a.discount_factors().unwrap()[j] - b.discount_factors().unwrap()[j]).abs() < 0.0002
+        );
         let left = clean.expiry(j).unwrap().pricer();
         let right = fit.expiry(j).unwrap().pricer();
         for q in &e.quotes {
@@ -315,9 +321,9 @@ fn wide_calls_cannot_move_the_forward_box_off_spot() -> Result<()> {
     input.spot_ref = Some(100.);
     let fit = fit_spot_direct(&input, &FitConfig::default())?;
     let carry = fit.carry();
-    assert!((carry.s0 - 100.).abs() < 0.1, "{carry:?}");
-    assert!(carry.d[0] * carry.f[0] <= CarryCurve::caps(0.1).0 * carry.s0);
-    assert!((carry.f[0] - 100.).abs() < 1.);
+    assert!((carry.spot().unwrap() - 100.).abs() < 0.1, "{carry:?}");
+    assert!(carry.prepaid_forwards().unwrap()[0] <= (0.02_f64 * 0.1).exp() * carry.spot().unwrap());
+    assert!((carry.forwards()[0] - 100.).abs() < 1.);
     Ok(())
 }
 
@@ -348,7 +354,7 @@ fn wide_put_midpoints_cannot_override_sparse_tight_pairs() -> Result<()> {
     input.spot_ref = Some(100.);
     let fit = fit_spot_direct(&input, &FitConfig::default())?;
     let carry = fit.carry();
-    assert!((carry.f[0] - 100.).abs() < 1., "{carry:?}");
+    assert!((carry.forwards()[0] - 100.).abs() < 1., "{carry:?}");
     Ok(())
 }
 
@@ -391,16 +397,21 @@ fn exercise_wings_require_persistence_on_both_sides() -> Result<()> {
 fn two_cash_windows_survive_a_negative_median_slope() -> Result<()> {
     let times = &[0.1, 0.3, 0.5, 0.7];
     let cfg = FitConfig::default();
-    for second in [3., 2.] {
-        let cash = [(0.2, 3.), (0.6, second)];
+    for (times, cash) in [
+        (times, [(0.2, 3.), (0.6, 3.)]),
+        (times, [(0.2, 3.), (0.6, 2.)]),
+        // Short windows keep financing below the smaller payment.
+        (&[0.01, 0.03, 0.05, 0.07], [(0.02, 0.4), (0.06, 3.)]),
+    ] {
         let input = chain(times, 0., &cash);
         let fit = fit_spot_direct(&input, &cfg)?;
-        let steps = fit.carry().dividend_pv_steps().unwrap();
-        assert_eq!((steps[0], steps[2]), (0., 0.));
-        for (j, (t, amount)) in [1, 3].into_iter().zip(cash) {
+        let events = fit.carry().dividends().unwrap();
+        assert_eq!(events.len(), 2, "{events:?}");
+        for ((j, (t, amount)), event) in [1, 3].into_iter().zip(cash).zip(events) {
+            assert_eq!((event.earliest, event.latest), (times[j - 1], times[j]));
             assert!(
-                (steps[j] - amount * (-0.05 * t).exp()).abs() < 0.05,
-                "{steps:?}"
+                (event.present_value - amount * (-0.05 * t).exp()).abs() < 0.05,
+                "{events:?}"
             );
         }
         check_prices(&input, &fit)?;
@@ -427,6 +438,12 @@ fn wide_puts_cannot_establish_front_exercise() -> Result<()> {
         let fit = fit_spot_direct(&input, &FitConfig::default())?;
         assert!(fit.carry().dividends().unwrap().is_empty());
     }
+    let front = chain_at_rate(&[0.1, 0.3], 0., &[(0.05, 3.)], 0.);
+    let fit = fit_spot_direct(&front, &FitConfig::default())?;
+    let events = fit.carry().dividends().unwrap();
+    assert_eq!(events.len(), 1, "{events:?}");
+    assert_eq!((events[0].earliest, events[0].latest), (0., 0.1));
+    assert!((events[0].present_value - 3.).abs() < 0.05, "{events:?}");
     Ok(())
 }
 
@@ -451,15 +468,61 @@ fn spot_inference_negative_rates_and_otm_selection() -> Result<()> {
         );
         let carry = fit.carry();
         assert!(carry.dividends().unwrap().is_empty());
-        assert!((carry.s0 - 100.).abs() < 0.1, "{carry:?}");
-        for (j, &t) in carry.times.iter().enumerate() {
+        assert!((carry.spot().unwrap() - 100.).abs() < 0.1, "{carry:?}");
+        for (j, &t) in carry.maturities().iter().enumerate() {
             assert!(
-                (carry.f[j] - 100. * (rate * t).exp()).abs() < 0.1,
+                (carry.forwards()[j] - 100. * (rate * t).exp()).abs() < 0.1,
                 "{carry:?}"
             );
-            assert!((carry.d[j] - (-rate * t).exp()).abs() < 0.002, "{carry:?}");
+            assert!(
+                (carry.discount_factors().unwrap()[j] - (-rate * t).exp()).abs() < 0.002,
+                "{carry:?}"
+            );
+        }
+        if policy == QuoteSelection::OtmOnly {
+            let mut decoys = input.clone();
+            let pricer = fit.expiry(0).unwrap().pricer();
+            for (kind, k) in [(Call, 99.), (Put, 103.)] {
+                let mid = pricer.price(kind, k)? + 0.03;
+                let quote = if kind == Call {
+                    Quote::call
+                } else {
+                    Quote::put
+                };
+                decoys.expiries[0]
+                    .quotes
+                    .push(quote(k, mid - 0.005, mid + 0.005));
+            }
+            let filtered = fit_spot_direct(&decoys, &cfg)?;
+            assert_eq!(fit.to_snapshot(), filtered.to_snapshot());
+            cfg.quote_selection = QuoteSelection::All;
+            let clean = fit_spot_direct(&input, &cfg)?;
+            let moved = fit_spot_direct(&decoys, &cfg)?;
+            for (kind, k) in [(Call, 99.), (Put, 103.)] {
+                let diff = moved.expiry(0).unwrap().pricer().price(kind, k)?
+                    - clean.expiry(0).unwrap().pricer().price(kind, k)?;
+                assert!(diff > 0.0005, "{kind:?} {diff}");
+            }
         }
         check_prices(&input, &fit)?;
     }
+    Ok(())
+}
+
+#[test]
+fn wide_reference_cannot_turn_continuous_yield_into_cash() -> Result<()> {
+    let mut input = chain(&TIMES[..3], 0.10, &[]);
+    // Raise only asks so every original executable interval remains covered.
+    for q in &mut input.expiries[2].quotes {
+        if q.kind == Call {
+            *q.ask.as_mut().unwrap() += 4.;
+        }
+    }
+    let mut cfg = FitConfig::default();
+    let (fit, passes) = fit_spot_direct_with_passes(&input, &cfg)?;
+    assert!(fit.carry().dividends().unwrap().is_empty());
+    assert!(passes >= 4);
+    cfg.american.max_iterations = passes - 1;
+    assert!(fit_spot_direct(&input, &cfg).is_err_and(|e| e.kind() == SolverFailure));
     Ok(())
 }

@@ -128,7 +128,7 @@ impl<'a> Driver<'a> {
         &self,
         selected: Accepted,
         plateau: bool,
-        restart: bool,
+        mut restart: bool,
         cuts: &mut Vec<CalendarCut>,
         spent: &mut usize,
     ) -> Result<Accepted> {
@@ -194,16 +194,17 @@ impl<'a> Driver<'a> {
                     .collect::<Vec<_>>();
                 let mut f = at.f.clone();
                 seed::clamp_feasible(at.s0, &mut f, &mut d, &at.times, self.bounds, true);
-                let mut pv = vec![0.; d.len()];
                 let uncertainty = (0.001 * at.s0).max(4. * self.probe.chain.min_tick());
-                for j in 1..d.len() {
-                    let implied = d[j - 1] * f[j - 1] - d[j] * f[j];
-                    if support[j].is_some() && implied > uncertainty {
-                        pv[j] = implied;
-                    }
-                }
+                let pv = recover_cash(cash, &support, &at.times, at.s0, &f, &d, uncertainty);
                 if pv.iter().zip(cash).any(|(&p, &v)| p > 0. && v == 0.) {
+                    if self.cfg.american.max_iterations - *spent < 2 {
+                        bail!(UnfoldError::solver_failure(
+                            "American spot financing retry requires two passes"
+                        ));
+                    }
                     support = pv.iter().map(|&p| (p > 0.).then_some(p)).collect();
+                    // Refit on scaled coordinates after resetting the discount curve.
+                    restart = true;
                     let warm = at.trial(self.probe.chain, at.s0, f, d, pv)?;
                     fit.surface = fit.surface.with_carry(warm);
                     current = fit;
@@ -220,6 +221,13 @@ impl<'a> Driver<'a> {
                 }
             }
             if !changed {
+                #[cfg(test)]
+                assert!(
+                    support
+                        .iter()
+                        .zip(fit.surface.carry().raw_dividend_pv_steps().unwrap())
+                        .all(|(event, &v)| event.is_some() || v == 0.)
+                );
                 return Ok(fit);
             }
             if self.cfg.american.max_iterations - *spent < 2 {
@@ -315,4 +323,51 @@ impl<'a> Driver<'a> {
             "American spot SQP did not converge"
         ))
     }
+}
+
+fn recover_cash(
+    cash: &[f64],
+    support: &[Option<f64>],
+    times: &[f64],
+    spot: f64,
+    f: &[f64],
+    d: &[f64],
+    uncertainty: f64,
+) -> Vec<f64> {
+    // Reserve room for later surviving events before rescuing earlier ones.
+    let mut caps = times
+        .iter()
+        .map(|&t| CarryCurve::caps(t).1 * spot)
+        .collect::<Vec<_>>();
+    for j in (1..caps.len()).rev() {
+        caps[j - 1] = caps[j - 1].min(caps[j] - cash[j]);
+    }
+    let mut pv = cash.to_vec();
+    let mut total = pv[0];
+    for j in 1..pv.len() {
+        let implied = d[j - 1] * f[j - 1] - d[j] * f[j];
+        if support[j].is_some() && cash[j] == 0. && implied > uncertainty {
+            pv[j] = implied.min((caps[j] - total).max(0.));
+        }
+        total += pv[j];
+    }
+    pv
+}
+
+#[cfg(test)]
+#[test]
+fn financing_retry_reserves_cash_even_when_implied_drop_is_small() {
+    let times = [0.1, 0.3, 0.31, 0.5];
+    let pv = recover_cash(
+        &[0., 0., 0.4, 0.],
+        &[None, Some(3.), Some(0.4), None],
+        &times,
+        100.,
+        &[100., 85., 84.95, 83.],
+        &[1.; 4],
+        0.1,
+    );
+    assert_eq!(pv[2], 0.4);
+    assert_eq!(pv[3], 0.);
+    assert!((pv[1] + pv[2] - CarryCurve::caps(times[2]).1 * 100.).abs() < 1e-12);
 }

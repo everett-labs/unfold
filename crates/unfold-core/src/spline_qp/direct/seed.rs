@@ -156,7 +156,11 @@ fn cash_evidence(books: &[Vec<Parity>], at: &CarryCurve, j: usize) -> bool {
         };
         let mut rates = (1..books.len())
             .filter(|&i| i != j)
-            .filter_map(|i| Some((matched(i)?.y - matched(i - 1)?.y) / elapsed(&at.times, i)))
+            .filter_map(|i| {
+                let a = matched(i - 1).filter(|q| tight(q, at.f[i - 1]))?;
+                let b = matched(i).filter(|q| tight(q, at.f[i]))?;
+                Some((b.y - a.y) / elapsed(&at.times, i))
+            })
             .collect::<Vec<_>>();
         if rates.is_empty() {
             rates.push((at.f[0] - at.s0) / at.times[0].max(1e-9));
@@ -171,18 +175,42 @@ fn cash_evidence(books: &[Vec<Parity>], at: &CarryCurve, j: usize) -> bool {
             .max(0.001 * at.s0);
         drops.push((drop, scale));
     }
-    drops.sort_by(|a, b| (a.0 / a.1).total_cmp(&(b.0 / b.1)));
-    drops.pop();
-    if drops.iter().filter(|&&(v, w)| v > w).count() < 2 {
+    corroborated(drops)
+}
+
+fn corroborated(mut drops: Vec<(f64, f64)>) -> bool {
+    if drops.len() < 3 {
         return false;
     }
     let jump = median(&mut drops.iter().map(|p| p.0).collect::<Vec<_>>());
-    jump > 0.
-        && drops
-            .iter()
-            .map(|&(v, w)| huber(v / w) - huber((v - jump) / w))
-            .sum::<f64>()
-            > 0.5
+    if jump <= 0. {
+        return false;
+    }
+    let gain = |(v, w): (f64, f64), h: f64| huber(v / w) - huber((v - h) / w);
+    let strongest = (0..drops.len())
+        .max_by(|&a, &b| gain(drops[a], jump).total_cmp(&gain(drops[b], jump)))
+        .unwrap();
+    drops.swap_remove(strongest);
+    let h = median(&mut drops.iter().map(|p| p.0).collect::<Vec<_>>());
+    h > 0.
+        && drops.iter().filter(|&&p| gain(p, h) > 0.).count() >= 2
+        && drops.iter().map(|&p| gain(p, h)).sum::<f64>() > 0.5
+}
+
+#[cfg(test)]
+#[test]
+fn mixed_spreads_require_corroboration_without_the_largest_gain() {
+    // The wide strike has the largest standardized drop (1.6), but gains
+    // only 0.48 at the median jump. The second tight strike gains 0.70.
+    let tight = (0.11, 0.10);
+    let strongest = (0.12, 0.10);
+    let wide = (0.40, 0.25);
+    // Deleting the wide strike would leave two gains above 0.5 at 0.115.
+    for (v, w) in [tight, strongest] {
+        assert!(huber(v / w) - huber((v - 0.115) / w) > 0.5);
+    }
+    assert!(!corroborated(vec![tight, strongest, wide]));
+    assert!(corroborated(vec![tight, strongest, wide, (0.13, 0.10)]));
 }
 
 fn crossings(
