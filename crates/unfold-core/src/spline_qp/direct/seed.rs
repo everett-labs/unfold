@@ -100,8 +100,11 @@ fn crossing(points: &[Parity], fallback: f64, zero_cross: bool) -> Option<(f64, 
                 .find_map(|w| {
                     let (a, b) = (w[0], w[1]);
                     let (x, y) = (a.y - a.pair.strike, b.y - b.pair.strike);
-                    (x >= 0. && y < 0.)
-                        .then(|| a.pair.strike + x * (b.pair.strike - a.pair.strike) / (x - y))
+                    if x >= 0. && y < 0. {
+                        Some(a.pair.strike + x * (b.pair.strike - a.pair.strike) / (x - y))
+                    } else {
+                        None
+                    }
                 })
                 .unwrap_or(centre)
         } else {
@@ -312,7 +315,7 @@ fn front_window_unanchored(
         let bid = median(&mut book.iter().map(|x| x.0).collect::<Vec<_>>());
         let mid = median(&mut book.iter().map(|x| x.1).collect::<Vec<_>>());
         let mad = median(&mut book.iter().map(|x| (x.1 - mid).abs()).collect::<Vec<_>>());
-        Some((bid, mid)).filter(|_| mad <= (mid - bid).abs() + tick)
+        (mad <= (mid - bid).abs() + tick).then_some((bid, mid))
     };
     if let (Some((lower, s)), Some((upper, p))) = (edge(OptionKind::Call), edge(OptionKind::Put)) {
         let gap = lower - upper;
