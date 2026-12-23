@@ -74,10 +74,11 @@
 //!    inverse contracts.
 //! 2. Fit [European-equivalent call prices](config::SplineConfig) at strike ratios `x = K/F`.
 //!    Linear calls use `c(x) = C/(D F)`. Inverse premiums are already normalized.
-//! 3. For American options, repeat the fit after adjusting for early exercise. Verify that
-//!    [repricing](Pricer::price) the options and refitting carry reproduce the exercise premiums
-//!    and carry within the [configured tolerance](config::AmericanConfig::tolerance_ticks).
-//!    Exhausting the update budget returns [`ErrorKind::SolverFailure`].
+//! 3. For American spot options, repeatedly adjust for early exercise and refit until the exercise
+//!    premiums and carry converge. For American futures options, fit the curve and carry jointly to
+//!    raw quotes, checking repriced quote movements and stationarity of the joint fit. Both use the
+//!    [configured tolerance](config::AmericanConfig::tolerance_ticks). Exhausting the update budget
+//!    returns [`ErrorKind::SolverFailure`].
 //! 4. Derive the distribution of `S_T/F` from the final European-equivalent call curve. The slope
 //!    gives the upper tail `P(S_T/F > x) = −c′(x)` and the curvature `c″(x)` gives the density.
 //!    Both derivatives match the analytic tails at the ends of the spline.

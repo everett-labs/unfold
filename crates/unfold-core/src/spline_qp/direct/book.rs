@@ -104,6 +104,13 @@ fn impossible_bid<'a>(r: &Row, others: impl Iterator<Item = &'a Row>, max_d: f64
     spread.bid.value() > second.min(chord) + 4. * r.tick + spread.width()
 }
 
+#[derive(Clone, Copy)]
+struct Leg {
+    index: usize,
+    miss: f64,
+    half_width: f64,
+}
+
 // Freeze reliability at the pilot. A trial cannot make a troublesome
 // quote cheaper by moving the forward or the smile away from it.
 pub(super) fn reliability(
@@ -140,7 +147,17 @@ pub(super) fn reliability(
                 let spread = r.raw_spread();
                 let half = spread.map_or(0., |s| s.width() / 2.);
                 let noise = r.tick.hypot(half).hypot(floor);
-                *leg = spread.map(|s| (s.midpoint().value(), value, (i, miss)));
+                *leg = spread.map(|s| {
+                    (
+                        s.midpoint().value(),
+                        value,
+                        Leg {
+                            index: i,
+                            miss,
+                            half_width: half,
+                        },
+                    )
+                });
                 errors.push((miss, noise));
                 weights[i] = opposite_weight(r, &indices, chain, f, d, noise);
             }
@@ -158,9 +175,19 @@ pub(super) fn reliability(
             continue;
         }
         for (i, &(k, residual, legs)) in pairs.iter().enumerate() {
-            let mut levels = quotes::nearest_four(&pairs, i, |p| p.0)
-                .into_iter()
-                .map(|q| q.1)
+            // A discount error tilts parity residuals across strikes. Remove
+            // the local Theil–Sen trend before measuring their dispersion.
+            let nearby = quotes::nearest_four(&pairs, i, |p| p.0);
+            let mut slopes = Vec::with_capacity(6);
+            for (j, a) in nearby.iter().enumerate() {
+                for b in &nearby[..j] {
+                    slopes.push((a.1 - b.1) / (a.0 - b.0));
+                }
+            }
+            let slope = median(&mut slopes);
+            let mut levels = nearby
+                .iter()
+                .map(|p| p.1 - slope * (p.0 - k))
                 .collect::<Vec<_>>();
             let center = median(&mut levels);
             let gap = (residual - center).abs();
@@ -168,11 +195,17 @@ pub(super) fn reliability(
                 *v = (*v - center).abs();
             }
             let mad = median(&mut levels);
-            for (leg, miss) in legs {
-                let r = &chain.rows[leg];
+            let total = legs[0].miss + legs[1].miss;
+            let half_width = legs[0].half_width.max(legs[1].half_width);
+            for leg in legs {
+                let r = &chain.rows[leg.index];
                 let scale = mad.hypot(2. * r.tick).hypot(0.0003 * k);
                 if gap > 3. * scale {
-                    weights[leg] /= 1. + (miss.min(gap) / scale).powi(2);
+                    // Share the parity gap in proportion to each leg's miss.
+                    // The wider spread limits how much a small miss can
+                    // explain when the opposite midpoint is uncertain.
+                    let share = leg.miss / total.hypot(half_width).hypot(r.tick);
+                    weights[leg.index] /= 1. + (share * gap / scale).powi(2);
                 }
             }
         }
@@ -378,6 +411,24 @@ mod tests {
         quotes.reverse();
         let shuffled = weights(&pilot, 0.01, quotes)?;
         assert!(shuffled.iter().rev().eq(&outside));
+
+        // A wide call spread contains the pilot. Its midpoint must not
+        // turn a one-tick put miss into a large parity penalty.
+        let c = pricer.price(Call, 100.)?;
+        let p = pricer.price(Put, 100.)?;
+        let mut quotes = vec![
+            Quote::call(100., c - 0.01, c + 0.41),
+            Quote::put(100., p + 0.01, p + 0.03),
+        ];
+        for k in [96., 98., 102., 104.] {
+            let c = pricer.price(Call, k)?;
+            let p = pricer.price(Put, k)?;
+            quotes.push(Quote::call(k, c - 0.01, c + 0.01));
+            quotes.push(Quote::put(k, p - 0.01, p + 0.01));
+        }
+        let wide = weights(&pilot, 0.01, quotes)?;
+        assert_eq!(wide[0], 1.);
+        assert!(wide[1] > 0.8, "{wide:?}");
         Ok(())
     }
 }

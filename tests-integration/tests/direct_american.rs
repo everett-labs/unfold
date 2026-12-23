@@ -368,33 +368,45 @@ fn shifted_calls(chain: &OptionChain, strikes: &[f64], shift: f64, bid_only: boo
     changed
 }
 
+// The fixture has equally spaced calls. Check the shifted asks, including
+// any shifted neighbor, before allowing either bid screen any tolerance.
+fn assert_below_call_bounds(chain: &OptionChain, strikes: &[f64]) {
+    let quotes = &chain.expiries[0].quotes;
+    let call = |k| &quotes[call_index(chain, k)];
+    for &k in strikes {
+        let bid = call(k).bid.unwrap();
+        let chord = (call(k - 2.).ask.unwrap() + call(k + 2.).ask.unwrap()) / 2.;
+        assert!(bid < chord, "C{k} bid {bid} reaches chord {chord}");
+        // Unit slope gives the tightest vertical bound. Check every ask,
+        // even though screening needs two independent violations.
+        for q in quotes.iter().filter(|q| q.kind == Call && q.strike != k) {
+            let bound = q.ask.unwrap() + (q.strike - k).max(0.);
+            assert!(bid < bound, "C{k} bid {bid} reaches bound from {q:?}");
+        }
+    }
+}
+
 #[test]
 fn upfront_rich_calls_leave_carry_and_neighbors_intact() -> Result<()> {
     let chain = single_upfront();
-    let quotes = &chain.expiries[0].quotes;
-    let call = |k| &quotes[call_index(&chain, k)];
-    // The raised bid stays below the chord joining neighboring call asks.
-    // Only the paired put exposes this smaller displacement.
-    let shift = 0.15;
-    assert!(
-        call(98.).bid.unwrap() + shift < (call(96.).ask.unwrap() + call(100.).ask.unwrap()) / 2.
-    );
     for selection in [ContractDefault, All] {
         let clean = fit_selected(&chain, selection)?;
-        for (strikes, shift, bid_only) in [
-            (&[86.][..], 1., true),
-            (&[86.], 1., false),
-            (&[98.], shift, false),
-            (&[98.], 1., false),
-            (&[98., 100.], 1., false),
-        ] {
-            let changed = shifted_calls(&chain, strikes, shift, bid_only);
+        let check = |changed: &OptionChain, strikes: &[f64]| {
             check_stability(
                 &clean,
-                &fit_selected(&changed, selection)?,
+                &fit_selected(changed, selection)?,
                 strikes,
                 chain.tick,
-            )?;
+            )
+        };
+        for strikes in [&[98.][..], &[98., 100.]] {
+            let changed = shifted_calls(&chain, strikes, 0.15, false);
+            assert_below_call_bounds(&changed, strikes);
+            check(&changed, strikes)?;
+            check(&shifted_calls(&chain, strikes, 1., false), strikes)?;
+        }
+        for bid_only in [true, false] {
+            check(&shifted_calls(&chain, &[86.], 1., bid_only), &[86.])?;
         }
     }
     Ok(())
@@ -405,17 +417,27 @@ fn upfront_unpaired_itm_call_moves_the_fit_only_when_consistent_with_neighbors()
     let mut chain = single_upfront();
     chain.expiries[0]
         .quotes
-        .retain(|q| q.kind != Put || q.strike != 98.);
-    let price = |fit: &Fit| fit.surface.expiry(0).unwrap().price(Call, 98.);
+        .retain(|q| q.kind != Put || q.strike != 96.);
+    let price = |fit: &Fit| fit.surface.expiry(0).unwrap().price(Call, 96.);
+    let shifted = |shift| shifted_calls(&chain, &[96.], shift, false);
+    let valid = shifted(0.06);
+    let stale = shifted(0.15);
+    assert_below_call_bounds(&stale, &[96.]);
+    let large = shifted(1.);
     for selection in [ContractDefault, All] {
-        let shifted = |shift| fit_selected(&shifted_calls(&chain, &[98.], shift, false), selection);
         let clean = fit_selected(&chain, selection)?;
-        let valid = shifted(0.06)?;
         assert!(
-            price(&valid)? > price(&clean)? + chain.tick,
+            price(&fit_selected(&valid, selection)?)? > price(&clean)? + chain.tick,
             "{selection:?}"
         );
-        check_stability(&clean, &shifted(1.)?, &[98.], chain.tick)?;
+        for changed in [&stale, &large] {
+            check_stability(
+                &clean,
+                &fit_selected(changed, selection)?,
+                &[96.],
+                chain.tick,
+            )?;
+        }
     }
     Ok(())
 }
@@ -462,13 +484,14 @@ fn upfront_otm_only_ignores_extra_unpaired_itm_strikes() -> Result<()> {
     // Excluded quotes must neither set the tick nor undo bid screening on the second pass.
     for mut chain in [clean, stale] {
         let baseline = fit_selected(&chain, OtmOnly)?;
-        let mut extra = Quote::call(97., 6., 6.01);
-        extra.tick = Some(1e-6);
-        chain.expiries[0].quotes.extend([
-            extra,
-            Quote::put(105., 8., 8.01),
-            Quote::bid_only(Call, 80., 22.),
-        ]);
+        let quotes = &mut chain.expiries[0].quotes;
+        for offset in (3..=17).step_by(2).map(f64::from) {
+            let bid = offset + 3.;
+            let mut call = Quote::call(100. - offset, bid, bid + 0.01);
+            call.tick = Some(1e-6);
+            quotes.extend([call, Quote::put(100. + offset, bid, bid + 0.01)]);
+        }
+        quotes.push(Quote::bid_only(Call, 80., 22.));
         check_stability(&baseline, &fit_selected(&chain, OtmOnly)?, &[], 1e-7)?;
     }
     Ok(())
