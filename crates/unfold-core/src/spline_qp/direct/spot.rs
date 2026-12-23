@@ -262,21 +262,34 @@ impl<'a> Driver<'a> {
         trust.scaled = restart;
         // A warm start can carry cash outside the new support. Require a
         // feasible step on this support before accepting a certificate.
+        let stage_cuts = cuts.len();
+        let mut warm_surface: Option<Surface> = None;
+        let mut warm_passes = 0usize;
         let start = initial.as_ref().map_or(&self.pilot, |a| &a.surface);
+        let mut predict = !restart && !self.probe.chain.calendar.pairs().is_empty();
         let mut refresh = true;
         let mut prev_move = f64::INFINITY;
+        let mut best = f64::INFINITY;
         while *spent < budget {
             if !restart && trust.scaled && trust.damping > 1. / f64::EPSILON.sqrt() {
                 break;
             }
             *spent += 1;
-            let current = trust.accepted.as_ref().map_or(start, |a| &a.surface);
+            let current = trust
+                .accepted
+                .as_ref()
+                .map(|a| &a.surface)
+                .or(warm_surface.as_ref())
+                .unwrap_or(start);
             let mut step = Step {
                 spot: Some(SpotMode {
                     mode,
                     plateau,
                     refresh,
                 }),
+                predict,
+                exhausted: false,
+                widespread: false,
                 current,
                 reliability: &self.reliability,
                 probe: &self.probe,
@@ -287,11 +300,56 @@ impl<'a> Driver<'a> {
                 scaled: trust.scaled,
                 model: Default::default(),
             };
+            // Reserve at least two certified steps. Warm probes never
+            // participate in the stopping check or populate the audit cache.
+            if initial.is_none()
+                && trust.accepted.is_none()
+                && warm_passes < 2
+                && budget - *spent >= 2
+                && self.probe.chain.rows.len() > 1200
+                && !self.probe.chain.calendar.pairs().is_empty()
+            {
+                if let Ok((s, c)) = step.warm() {
+                    let tick = self.probe.chain.min_tick();
+                    if let Some((seed, trial)) = self
+                        .probe
+                        .carry
+                        .dividend_pv_steps()
+                        .zip(c.dividend_pv_steps())
+                    {
+                        predict &= !seed
+                            .iter()
+                            .zip(trial)
+                            .any(|(&a, &b)| (a > tick) != (b > tick));
+                    }
+                    warm_passes += 1;
+                    warm_surface = Some(make(s, c));
+                    continue;
+                }
+                warm_passes = 2;
+                step.model = Default::default();
+            }
+            let saved_cuts = cuts.len();
             let proposal = self
                 .probe
                 .program(self.anchor, cuts, &make, Some(&mut step));
+            predict = step.predict;
             let trial = match proposal {
+                Err(_)
+                    if *spent < budget
+                        && step.exhausted
+                        && step.widespread
+                        && warm_surface.is_some()
+                        && trust.accepted.is_none() =>
+                {
+                    predict = false;
+                    warm_passes = 2;
+                    warm_surface = None;
+                    cuts.truncate(stage_cuts);
+                    continue;
+                }
                 Err(e) if e.kind() == SolverFailure && *spent < budget && trust.damping < 1. => {
+                    cuts.truncate(saved_cuts);
                     refresh = true;
                     trust.dampen();
                     continue;
@@ -309,9 +367,21 @@ impl<'a> Driver<'a> {
                 trust.floor = trust.floor.max(1e-6);
             }
             prev_move = trial.residual;
+            let accepted = trust.accepted.is_none() || trial.change <= 0.;
+            let stalled = accepted
+                && trust.rejected >= 2
+                && self.probe.chain.rows.len() > 1200
+                && trial.residual > best * 0.9
+                && trial.gradient < tol * n.sqrt();
             let cautious =
                 trust.rejected >= 2 && trial.change <= 0. && trial.change > 0.25 * trial.predicted;
             let damping = trust.damping;
+            if accepted && trust.rejected >= 2 {
+                best = best.min(trial.residual);
+            }
+            if stalled {
+                trust.floor = trust.floor.max(damping * 2.);
+            }
             trust.consider(trial);
             if cautious {
                 trust.damping = trust.damping.max(0.9 * damping);

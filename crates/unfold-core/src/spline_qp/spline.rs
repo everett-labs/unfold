@@ -79,8 +79,7 @@ impl Basis {
         Self::build(qp, knots, power, rate, None, 0.)
     }
 
-    #[cfg(test)]
-    pub(super) fn probe_like(qp: &mut Qp, curve: &Curve) -> Self {
+    pub(in crate::spline_qp) fn probe_like(qp: &mut Qp, curve: &Curve) -> Self {
         Self::new(
             qp,
             curve.breaks().to_vec(),

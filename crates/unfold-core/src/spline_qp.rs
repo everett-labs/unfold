@@ -407,6 +407,7 @@ impl<'a> Probe<'a> {
             compare(&mut qp, cut.pair, cut.x);
         }
         if let Some(s) = step.as_mut() {
+            qp.coupled = s.predict;
             s.build(&mut qp, &bases, &mut pending)?;
         }
         if cfg.max_cal_refinements == 0 {
@@ -419,13 +420,24 @@ impl<'a> Probe<'a> {
         for round in 0..=cfg.max_cal_refinements {
             let (solution, status) = qp
                 .solve(cfg.solver_tol)
-                .or_else(|err| match step {
-                    Some(_) => qp.equilibrated(cfg.solver_tol),
-                    None => Err(err),
+                .or_else(|err| {
+                    if let Some(s) = step.as_mut() {
+                        s.predict = false;
+                        if qp.coupled {
+                            qp.coupled = false;
+                            if let Ok(solution) = qp.solve(cfg.solver_tol) {
+                                return Ok(solution);
+                            }
+                        }
+                        qp.equilibrated(cfg.solver_tol)
+                    } else {
+                        Err(err)
+                    }
                 })
                 .with_context(|| format!("joint distribution solve {round}"))?;
             let curves = bases.iter().map(|b| b.solve(&solution)).collect::<Vec<_>>();
-            let mut cuts = expand_outside(&mut qp, &mut pending, &solution);
+            let exp_cuts = expand_outside(&mut qp, &mut pending, &solution);
+            let mut cont_cal = 0usize;
             for &pair in pairs {
                 let (i, j) = (pair.earlier(), pair.later());
                 for (x, gap) in violations(&curves[i], &curves[j], GAP) {
@@ -436,13 +448,42 @@ impl<'a> Probe<'a> {
                         );
                     }
                     compare(&mut qp, pair, x);
+                    // Repeated moving extrema can spend a full solve per
+                    // bisection. Bracket this peak at the local quadratic
+                    // zero distance around an already-certified surface.
+                    if qp.coupled
+                        && round > 0
+                        && step.as_ref().is_some_and(|s| !s.refresh_calendar())
+                    {
+                        let curvature = curves[j].density(x) - curves[i].density(x);
+                        if curvature > 0. {
+                            let radius = (2. * gap / curvature).sqrt().min(0.01 * x);
+                            for t in [-1., -0.5, -0.25, 0.25, 0.5, 1.] {
+                                compare(&mut qp, pair, x + t * radius);
+                            }
+                        }
+                    }
                     if step.is_some() && cfg.max_cal_refinements > 0 {
                         calendar_cuts.push(CalendarCut { pair, x });
                     }
-                    cuts += 1;
+                    cont_cal += 1;
                 }
             }
+            let cuts = exp_cuts + cont_cal;
             if cuts > 0 && cfg.max_cal_refinements > 0 {
+                // An undamped linearized cut can throw the trial far outside
+                // the local trust region. Bail early so the outer SQP loop
+                // dampens instead of burning the remaining refinement rounds.
+                if let Some(s) = step
+                    .as_mut()
+                    .filter(|s| s.damping < 1. && round >= 2 && exp_cuts > 500 && cont_cal > 50)
+                {
+                    s.exhausted = true;
+                    s.widespread = true;
+                    bail!(UnfoldError::solver_failure(
+                        "distribution step left local trust region"
+                    ));
+                }
                 continue;
             }
             let next = match step.as_mut() {
@@ -461,9 +502,15 @@ impl<'a> Probe<'a> {
             let iterate = (active, solution.as_slice());
             let (cuts, cache) =
                 self.fixed_strike_cuts(&mut qp, &bases, &candidate, iterate, &mut history)?;
+            if let Some(s) = step.as_mut() {
+                s.widespread |= cuts > 2 * self.chain.expiries.len();
+            }
             if cuts == 0 {
                 return Ok((candidate, status, cache));
             }
+        }
+        if let Some(s) = step {
+            s.exhausted = true;
         }
         bail!(UnfoldError::solver_failure(
             "distribution certification limit reached"

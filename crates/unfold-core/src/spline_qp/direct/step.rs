@@ -202,7 +202,7 @@ impl PairModel {
     }
 }
 
-type Regularizer = Box<dyn Fn(&[f64]) -> f64>;
+type Regularizer = Box<dyn Fn(&[f64]) -> f64 + Send + Sync>;
 #[derive(Default)]
 pub(super) struct Variables<'a> {
     spot: Row,
@@ -529,20 +529,32 @@ impl Step<'_> {
         qp.penalty((h - Row::constant(prior)) * (1. / tick), ridge);
         dh
     }
+}
 
-    pub(in crate::spline_qp) fn build(
-        &mut self,
-        qp: &mut Qp,
-        bases: &[Basis],
-        pending: &mut Vec<PendingLoss>,
-    ) -> Result<()> {
-        self.variables(qp)?;
-        self.model.regularizer = Some(Box::new(qp.regularizer()));
+struct LinearQuote<'a> {
+    row: &'a crate::chain::Row,
+    weight: f64,
+    x: f64,
+    eu: f64,
+    value: f64,
+    slope: f64,
+    df: f64,
+    dd: f64,
+    dspot: f64,
+    dpay: f64,
+    target: f64,
+    sign: f64,
+    noise: f64,
+    center: f64,
+    opposite: Option<(OptionKind, f64)>,
+}
 
+impl<'a> Step<'a> {
+    fn linearize(&self) -> Result<Vec<Vec<LinearQuote<'a>>>> {
         let chain = self.probe.chain;
         let at = self.current.carry();
         let market = TreeMarket::new(at, self.current);
-        for (j, basis) in bases.iter().enumerate() {
+        chain.map_expiries(|j| {
             let (f, t) = (at.f[j], at.times[j]);
             let tangent = market.tangent_for_expiry(j, self.current.default_min_tree_steps);
             let curve = self.current.curve(j);
@@ -554,7 +566,7 @@ impl Step<'_> {
                 .map(|i| (&chain.rows[i], self.reliability[i]))
                 .collect::<Vec<_>>();
             rows.sort_unstable_by_key(|(r, _)| quote_key(r));
-            let mut result = Vec::with_capacity(rows.len());
+            let mut out = Vec::with_capacity(rows.len());
             for (r, weight) in rows {
                 let (k, x) = (r.strike, r.strike / f);
                 let (sigma, inverted) = self.current.exercise_iv_status(j, k);
@@ -578,16 +590,6 @@ impl Step<'_> {
                     let df = delta + g.forward + ratio * (delta - black_delta);
                     ((1. + ratio).clamp(0., 2.), df, eu / at.d[j] + g.discount)
                 };
-                let smile = (basis.call(x) - Row::constant(curve.call(x))) * at.a[j];
-                let mut movement = smile.clone() * slope
-                    + self.model.forwards[j].clone() * df
-                    + self.model.discounts[j].clone() * dd;
-                if self.model.spot.has_terms() {
-                    movement = movement + self.model.spot.clone() * g.spot;
-                }
-                if let Some(payment) = self.model.payments.get(j) {
-                    movement = movement + payment.clone() * g.payment_pv;
-                }
                 let (target, half, sign) = match r.raw_spread() {
                     Some(s) => (s.midpoint().value(), s.width() / 2., 1.),
                     None => match r.bid {
@@ -597,11 +599,6 @@ impl Step<'_> {
                 };
                 let floor = self.probe.cfg.noise_floor_vp * 0.01 * vega;
                 let noise = r.tick.hypot(half).hypot(floor);
-                let unit = r.tick.max(f * 1e-5);
-                let radius = if self.scaled { r.tick } else { noise };
-                let metric = &mut self.model.metric;
-                metric.push((smile * (1. / unit), 0.001));
-                metric.push((movement.clone() * (1. / radius), 1.));
                 let center = if let Some(s) = self.spot.filter(|_| at.f.len() > 5) {
                     confidence(
                         r,
@@ -612,48 +609,6 @@ impl Step<'_> {
                 } else {
                     1.
                 };
-                let scale = sign / noise;
-                let error = (value - target) * scale;
-                let row = movement.clone() * scale + Row::constant(error);
-                if let Some(spread) = r.raw_spread() {
-                    let mid_weight = center * weight;
-                    if mid_weight > 0. {
-                        qp.penalty(row.clone(), mid_weight / 2.);
-                        let loss = PendingLoss::Quadratic {
-                            row,
-                            weight: mid_weight,
-                        };
-                        if error.abs() > 1. {
-                            loss.expand(qp);
-                        } else {
-                            pending.push(loss);
-                        }
-                    }
-                    let edge_weight = (1. - center) * weight;
-                    if edge_weight > 0. {
-                        for (limit, side) in [(spread.bid.value(), -1.), (spread.ask.value(), 1.)] {
-                            let edge_err = side * (value - limit) / noise;
-                            let edge_row =
-                                movement.clone() * (side / noise) + Row::constant(edge_err);
-                            let loss = PendingLoss::Inactive {
-                                row: edge_row,
-                                weight: edge_weight,
-                            };
-                            if edge_err > 0. {
-                                loss.expand(qp);
-                            } else {
-                                pending.push(loss);
-                            }
-                        }
-                    }
-                } else {
-                    let loss = PendingLoss::Inactive { row, weight };
-                    if error > 0. {
-                        loss.expand(qp);
-                    } else {
-                        pending.push(loss);
-                    }
-                }
                 // Spot verifies listed rights independently. Futures only verify selected rows.
                 let opposite = if r
                     .opposite
@@ -667,16 +622,271 @@ impl Step<'_> {
                 } else {
                     None
                 };
+                out.push(LinearQuote {
+                    row: r,
+                    weight,
+                    x,
+                    eu,
+                    value,
+                    slope,
+                    df,
+                    dd,
+                    dspot: g.spot,
+                    dpay: g.payment_pv,
+                    target,
+                    sign,
+                    noise,
+                    center,
+                    opposite,
+                });
+            }
+            Ok(out)
+        })
+    }
+
+    pub(super) fn warm(&mut self) -> Result<(SplineSolution, CarryCurve)> {
+        let mut qp = Qp::default();
+        self.variables(&mut qp)?;
+        let chain = self.probe.chain;
+        let at = self.current.carry();
+        let linear = self.linearize()?;
+        let carry_move = |j: usize, q: &LinearQuote<'_>| {
+            let mut m =
+                self.model.forwards[j].clone() * q.df + self.model.discounts[j].clone() * q.dd;
+            if self.model.spot.has_terms() {
+                m = m + self.model.spot.clone() * q.dspot;
+            }
+            if let Some(payment) = self.model.payments.get(j) {
+                m = m + payment.clone() * q.dpay;
+            }
+            m
+        };
+        let moves = linear
+            .iter()
+            .enumerate()
+            .map(|(j, rows)| rows.iter().map(|q| carry_move(j, q)).collect::<Vec<_>>())
+            .collect::<Vec<_>>();
+        for (j, (rows, cmoves)) in linear.iter().zip(&moves).enumerate() {
+            let unit = self.probe.ticks[j].max(0.0001 * at.f[j]);
+            qp.penalty(self.model.forwards[j].clone() * (1. / unit), 0.01);
+            qp.penalty(self.model.discounts[j].clone() * (at.f[j] / unit), 0.0001);
+            for (u, w) in rows.windows(2).enumerate() {
+                let (a, b) = (w[0].row, w[1].row);
+                if a.strike != b.strike || a.kind != OptionKind::Call || b.kind != OptionKind::Put {
+                    continue;
+                }
+                let (Some(sa), Some(sb)) = (a.raw_spread(), b.raw_spread()) else {
+                    continue;
+                };
+                let lower = sa.bid.value() - sb.ask.value();
+                let upper = sa.ask.value() - sb.bid.value();
+                if lower > upper {
+                    continue;
+                }
+                let mid = lower.midpoint(upper);
+                let half = 0.5 * (upper - lower);
+                let noise = w[0].noise.hypot(w[1].noise);
+                let weight = (0.1
+                    + 0.4 * (2. * (a.tick + b.tick) / (upper - lower)).min(1.).powi(6))
+                    * w[0].weight.min(w[1].weight);
+                if weight <= 0. {
+                    continue;
+                }
+                let err = w[0].value - w[1].value - mid;
+                let movement = cmoves[u].clone() - cmoves[u + 1].clone();
+                for (gap, wt) in [(err, PairModel::CENTER), (err - err.clamp(-half, half), 1.)] {
+                    if gap != 0. || wt == PairModel::CENTER {
+                        let row = (movement.clone() + Row::constant(gap)) * (1. / noise);
+                        qp.penalty(row, 0.5 * wt * weight / (gap.abs() / noise).max(1.));
+                    }
+                }
+            }
+            for (q, cm) in rows.iter().zip(cmoves) {
+                let res = q.row.bid.map_or(0., |b| (b.value() - q.value).max(0.))
+                    - q.row.ask.map_or(0., |a| (q.value - a.value()).max(0.));
+                let w = (1. - q.slope).powi(2) * q.weight;
+                if w > 0. && res != 0. {
+                    let row = (cm.clone() + Row::constant(-res)) * (1. / q.noise);
+                    qp.penalty(row, 0.5 * w / (res.abs() / q.noise).max(1.));
+                }
+            }
+        }
+        let x = if qp.num_vars() > 0 {
+            qp.solve(self.probe.cfg.solver_tol)?.0
+        } else {
+            vec![]
+        };
+        let mut raw = DecodedCarry::from_curve(at);
+        raw.spot += self.model.spot.eval(&x);
+        for (j, d) in raw.discount.iter_mut().enumerate() {
+            *d += self.model.discounts[j].eval(&x);
+            if self.spot.is_some() {
+                raw.forward[j] += self.model.forwards[j].eval(&x);
+                raw.payments[j] += self.model.payments[j].eval(&x);
+            }
+        }
+        let times = self.spot.map(|_| at.times.as_slice());
+        let carry = raw
+            .bounded(times, !self.carry.allow_negative_rates, self.bounds)?
+            .trial(at, chain)?;
+        let curves = chain.map_expiries(|j| {
+            let mut qp = Qp::default();
+            let curve = self.current.curve(j);
+            let basis = Basis::probe_like(&mut qp, curve);
+            basis.regularize(&mut qp, &self.probe.observations[j].local, 1., LOGNORMAL);
+            let mut loss = vec![];
+            let rows = &linear[j];
+            let cmoves = &moves[j];
+            let mut values = Vec::with_capacity(rows.len());
+            for (q, cm) in rows.iter().zip(cmoves) {
+                let v = Row::constant(q.value + cm.eval(&x))
+                    + (basis.call(q.x) - Row::constant(curve.call(q.x))) * (at.a[j] * q.slope);
+                values.push(v.clone());
+                if q.weight < 1e-10 || q.slope == 0. {
+                    continue;
+                }
+                let w = q.center;
+                if let Some(s) = q.row.raw_spread() {
+                    let r = (v.clone() - Row::constant(s.midpoint().value())) * (1. / q.noise);
+                    loss.push((r.clone(), w * q.weight));
+                    loss.push((r * -1., w * q.weight));
+                }
+                if w < 1. {
+                    for (bound, sign) in [(q.row.bid, -1.), (q.row.ask, 1.)] {
+                        if let Some(b) = bound {
+                            loss.push((
+                                (v.clone() - Row::constant(b.value())) * (sign / q.noise),
+                                (1. - w) * q.weight,
+                            ));
+                        }
+                    }
+                }
+            }
+            for (u, w) in rows.windows(2).enumerate() {
+                let (a, b) = (w[0].row, w[1].row);
+                if a.strike != b.strike || a.kind != OptionKind::Call || b.kind != OptionKind::Put {
+                    continue;
+                }
+                let (Some(sa), Some(sb)) = (a.raw_spread(), b.raw_spread()) else {
+                    continue;
+                };
+                let lower = sa.bid.value() - sb.ask.value();
+                let upper = sa.ask.value() - sb.bid.value();
+                if lower > upper || w[0].slope == w[1].slope {
+                    continue;
+                }
+                let mid = lower.midpoint(upper);
+                let noise = w[0].noise.hypot(w[1].noise);
+                let weight = (0.1
+                    + 0.4 * (2. * (a.tick + b.tick) / (upper - lower)).min(1.).powi(6))
+                    * w[0].weight.min(w[1].weight);
+                if weight < 1e-10 {
+                    continue;
+                }
+                let diff = values[u].clone() - values[u + 1].clone();
+                for (limit, sign) in [(lower, -1.), (upper, 1.)] {
+                    loss.push((
+                        (diff.clone() - Row::constant(limit)) * (sign / noise),
+                        weight,
+                    ));
+                }
+                let r = (diff - Row::constant(mid)) * (1. / noise);
+                loss.push((r.clone(), weight * PairModel::CENTER));
+                loss.push((r * -1., weight * PairModel::CENTER));
+            }
+            Ok(basis.solve(&qp.probe(loss)?))
+        })?;
+        Ok((SplineSolution::new(curves, &self.probe.observations), carry))
+    }
+
+    pub(in crate::spline_qp) fn build(
+        &mut self,
+        qp: &mut Qp,
+        bases: &[Basis],
+        pending: &mut Vec<PendingLoss>,
+    ) -> Result<()> {
+        self.variables(qp)?;
+        self.model.regularizer = Some(Box::new(qp.regularizer()));
+
+        let guard = if qp.coupled { quotes::GUARD } else { 0. };
+        let at = self.current.carry();
+        let linear = self.linearize()?;
+        for (j, (basis, rows)) in bases.iter().zip(linear).enumerate() {
+            let f = at.f[j];
+            let curve = self.current.curve(j);
+            let mut result = Vec::with_capacity(rows.len());
+            for q in rows {
+                let r = q.row;
+                let smile = (basis.call(q.x) - Row::constant(curve.call(q.x))) * at.a[j];
+                let mut movement = smile.clone() * q.slope
+                    + self.model.forwards[j].clone() * q.df
+                    + self.model.discounts[j].clone() * q.dd;
+                if self.model.spot.has_terms() {
+                    movement = movement + self.model.spot.clone() * q.dspot;
+                }
+                if let Some(payment) = self.model.payments.get(j) {
+                    movement = movement + payment.clone() * q.dpay;
+                }
+                let unit = r.tick.max(f * 1e-5);
+                let radius = if self.scaled { r.tick } else { q.noise };
+                let metric = &mut self.model.metric;
+                metric.push((smile * (1. / unit), 0.001));
+                metric.push((movement.clone() * (1. / radius), 1.));
+                let scale = q.sign / q.noise;
+                let error = (q.value - q.target) * scale;
+                let row = movement.clone() * scale + Row::constant(error);
+                if let Some(spread) = r.raw_spread() {
+                    let mid_weight = q.center * q.weight;
+                    if mid_weight > 0. {
+                        qp.penalty(row.clone(), mid_weight / 2.);
+                        let loss = PendingLoss::Quadratic {
+                            row,
+                            weight: mid_weight,
+                        };
+                        if error.abs() > 1. - guard {
+                            loss.expand(qp);
+                        } else {
+                            pending.push(loss);
+                        }
+                    }
+                    let edge_weight = (1. - q.center) * q.weight;
+                    if edge_weight > 0. {
+                        for (limit, side) in [(spread.bid.value(), -1.), (spread.ask.value(), 1.)] {
+                            let edge_err = side * (q.value - limit) / q.noise;
+                            let edge_row =
+                                movement.clone() * (side / q.noise) + Row::constant(edge_err);
+                            let loss = PendingLoss::Inactive {
+                                row: edge_row,
+                                weight: edge_weight,
+                            };
+                            if edge_err > -guard {
+                                loss.expand(qp);
+                            } else {
+                                pending.push(loss);
+                            }
+                        }
+                    }
+                } else {
+                    let loss = PendingLoss::Inactive {
+                        row,
+                        weight: q.weight,
+                    };
+                    if error > -guard {
+                        loss.expand(qp);
+                    } else {
+                        pending.push(loss);
+                    }
+                }
                 let model = QuoteModel {
                     row: r,
-                    value,
-                    premium: value - eu,
-                    opposite,
+                    value: q.value,
+                    premium: q.value - q.eu,
+                    opposite: q.opposite,
                     movement,
-                    target,
-                    center,
-                    noise,
-                    weight,
+                    target: q.target,
+                    center: q.center,
+                    noise: q.noise,
+                    weight: q.weight,
                     scale,
                 };
                 result.push(model);
@@ -718,7 +928,7 @@ impl Step<'_> {
                         row: center_row,
                         weight: center_weight,
                     };
-                    if center_err.abs() > 1. {
+                    if center_err.abs() > 1. - guard {
                         center_loss.expand(qp);
                     } else {
                         pending.push(center_loss);
@@ -730,7 +940,7 @@ impl Step<'_> {
                             row: edge_row,
                             weight,
                         };
-                        if edge_err > 0. {
+                        if edge_err > -guard {
                             loss.expand(qp);
                         } else {
                             pending.push(loss);
@@ -847,16 +1057,19 @@ impl Step<'_> {
     }
 
     pub(super) fn verify(&self, trial: &Surface, cache: &mut TerminalPrices) -> Result<(f64, f64)> {
-        let mut change = self.model.change;
-        let mut res = 0_f64;
         let old = self.current.carry();
         let new = trial.carry();
-        for (j, quotes) in self.model.quotes.iter().enumerate() {
+        let chain = self.probe.chain;
+        let batches = chain.map_expiries(|j| {
+            let quotes = &self.model.quotes[j];
             let pricer = trial.expiry(j).unwrap().pricer();
+            let mut local_cache = TerminalPrices::default();
             let mut reprice = |kind, k| -> Result<(f64, f64)> {
-                let price = pricer.audit_price(kind, k, Some(cache))?.value();
+                let price = pricer.audit_price(kind, k, Some(&mut local_cache))?.value();
                 Ok((price, price - pricer.european_price(kind, k)?))
             };
+            let mut local_change = 0.;
+            let mut local_res = 0_f64;
             let mut carry_move = (new.f[j] - old.f[j]).abs();
             if self.spot.is_some() {
                 let (Some(before), Some(after)) = (&old.dividends, &new.dividends) else {
@@ -867,7 +1080,6 @@ impl Step<'_> {
                     carry_move = carry_move.max(delta.abs());
                 }
                 // Selection limits the fitting loss, but every listed contract must converge.
-                let chain = self.probe.chain;
                 let mut previous = None;
                 let mut repriced = vec![0.; quotes.len()];
                 for i in chain.expiries[j].rows.clone() {
@@ -881,7 +1093,7 @@ impl Step<'_> {
                     let (value, eep, opposite) = if let Ok(index) = selected {
                         let m = &quotes[index];
                         repriced[index] = price;
-                        change += m.change(price);
+                        local_change += m.change(price);
                         (m.value, m.premium, m.opposite)
                     } else {
                         let prev = previous
@@ -904,12 +1116,12 @@ impl Step<'_> {
                         let (_, after) = reprice(kind, k)?;
                         movement = movement.max((after - before).abs());
                     }
-                    res = res.max(movement / tick);
+                    local_res = local_res.max(movement / tick);
                 }
                 for p in &self.model.pairs[j] {
-                    change += p.change(repriced[p.call] - repriced[p.put]);
+                    local_change += p.change(repriced[p.call] - repriced[p.put]);
                 }
-                continue;
+                return Ok((local_change, local_res, local_cache));
             }
             for group in quotes.chunk_by(|a, b| a.row.strike == b.row.strike) {
                 let k = group[0].row.strike;
@@ -921,16 +1133,24 @@ impl Step<'_> {
                 let mut movement = carry_move.max(parity.abs());
                 for m in group {
                     let (price, premium) = reprice(m.row.kind, k)?;
-                    change += m.change(price);
-                    res = res.max((price - m.value).abs() / m.row.tick);
+                    local_change += m.change(price);
+                    local_res = local_res.max((price - m.value).abs() / m.row.tick);
                     movement = movement.max((premium - m.premium).abs());
                     if let Some((kind, before)) = m.opposite {
                         let (_, after) = reprice(kind, k)?;
                         movement = movement.max((after - before).abs());
                     }
                 }
-                res = res.max(movement / tick);
+                local_res = local_res.max(movement / tick);
             }
+            Ok((local_change, local_res, local_cache))
+        })?;
+        let mut change = self.model.change;
+        let mut res = 0_f64;
+        for (dc, dr, local_cache) in batches {
+            change += dc;
+            res = res.max(dr);
+            cache.merge(local_cache);
         }
         Ok((change, res))
     }
@@ -1180,6 +1400,9 @@ mod tests {
             .collect::<Vec<_>>();
         let mut step = Step {
             spot: None,
+            predict: false,
+            exhausted: false,
+            widespread: false,
             current: &current,
             reliability: &reliability,
             probe: &probe,
