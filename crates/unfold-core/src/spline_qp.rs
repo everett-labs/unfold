@@ -22,7 +22,9 @@ mod quotes;
 mod spline;
 mod surface;
 
+use std::collections::BTreeMap;
 use std::collections::BTreeSet;
+use std::collections::btree_map::Entry;
 
 use exn::bail;
 use grid::DeliveryGrid;
@@ -434,6 +436,7 @@ impl<'a> Probe<'a> {
                 loss.expand(&mut qp);
             }
         }
+        let mut history = BTreeMap::new();
         for round in 0..=cfg.max_cal_refinements {
             let (solution, status) = qp
                 .solve(cfg.solver_tol)
@@ -479,7 +482,9 @@ impl<'a> Probe<'a> {
             {
                 return Ok((candidate, status, TerminalPrices::default()));
             }
-            let (cuts, cache) = self.fixed_strike_cuts(&mut qp, &bases, &candidate)?;
+            let iterate = (step.as_deref(), solution.as_slice());
+            let (cuts, cache) =
+                self.fixed_strike_cuts(&mut qp, &bases, &candidate, iterate, &mut history)?;
             if cuts == 0 {
                 return Ok((candidate, status, cache));
             }
@@ -494,8 +499,10 @@ impl<'a> Probe<'a> {
         qp: &mut Qp,
         bases: &[Basis],
         candidate: &Surface,
+        (step, solution): (Option<&direct::Step<'_>>, &[f64]),
+        history: &mut BTreeMap<(usize, bool, u64), f64>,
     ) -> Result<(usize, TerminalPrices)> {
-        let carry = self.carry;
+        let carry = candidate.carry();
         // Match the audit, which covers every listed contract on both rights.
         let tick = self.chain.min_tick();
         let tolerance =
@@ -537,7 +544,9 @@ impl<'a> Probe<'a> {
             Ok((violations, cache))
         })?;
         let mut cache = TerminalPrices::default();
-        let mut cuts = 0;
+        let cuts = checks.iter().map(|(v, _)| v.len()).sum::<usize>();
+        let broad = step.is_some_and(direct::Step::refresh_calendar) && cuts > 2 * checks.len();
+        let mut coupled = Vec::new();
         for (i, (violations, prices)) in checks.into_iter().enumerate() {
             cache.merge(prices);
             let j = i + 1;
@@ -548,14 +557,47 @@ impl<'a> Probe<'a> {
             let tick = self.ticks[i].min(self.ticks[j]);
             for (kind, k, near, far) in violations {
                 let gap = near.value() - far.value();
+                let key = (i, kind == OptionKind::Put, k.to_bits());
+                let stalled =
+                    step.is_some() && history.insert(key, gap).is_some_and(|old| gap >= old);
+                let refresh = broad || stalled;
+                let local = step.filter(|_| !refresh);
+                if let Some(row) = local.and_then(|s| s.calendar_move(i, kind, k)) {
+                    let movement = row.eval(solution);
+                    if movement > 0. {
+                        let rhs = (movement - gap).max(0.) / tick;
+                        qp.le(row * (1. / tick), Row::constant(rhs));
+                        continue;
+                    }
+                }
                 // A change in the European price also changes the exercise
                 // premium. Estimate that response over the gap to close.
-                let a = pricers[i]
-                    .slope(kind, k, near, gap)
-                    .at_expiries([self.input_index(i)])?;
-                let b = pricers[j]
-                    .slope(kind, k, far, gap)
-                    .at_expiries([self.input_index(j)])?;
+                let slope = |index: usize, price| -> Result<_> {
+                    let expiry = [self.input_index(index)];
+                    let value = pricers[index]
+                        .slope(kind, k, price, gap)
+                        .at_expiries(expiry)?;
+                    if step.is_none() && value.is_none() {
+                        let error =
+                            UnfoldError::solver_failure("invalid calendar price sensitivity");
+                        bail!(error.with_expiry_indices(expiry));
+                    }
+                    Ok(value)
+                };
+                let (a, b) = (slope(i, near)?, slope(j, far)?);
+                let missing = a.is_none() || b.is_none();
+                let (a, b) = (a.unwrap_or_default(), b.unwrap_or_default());
+                if step.is_some() && (refresh || missing || (a == 0. && b == 0.)) {
+                    let mut row = Row::default();
+                    if a != 0. {
+                        row = bases[i].call(k / carry.f[i]) * (carry.a[i] * a);
+                    }
+                    if b != 0. {
+                        row = row - bases[j].call(k / carry.f[j]) * (carry.a[j] * b);
+                    }
+                    coupled.push((row, i, kind, k, gap));
+                    continue;
+                }
                 if a == 0. && b == 0. {
                     bail!(
                         UnfoldError::solver_failure(
@@ -570,7 +612,39 @@ impl<'a> Probe<'a> {
                         * (carry.a[j] * slope / tick)
                 };
                 qp.le(movement(i, a) + Row::constant(gap / tick), movement(j, b));
-                cuts += 1;
+            }
+        }
+        if let Some(s) = step.filter(|_| !coupled.is_empty()) {
+            let columns = s.calendar_columns(candidate, bases)?;
+            // Reuse each shifted pricer across strikes and adjacent pairs.
+            let mut shifted = BTreeMap::new();
+            for (mut row, i, kind, k, gap) in coupled {
+                let j = i + 1;
+                let tick = self.ticks[i].min(self.ticks[j]);
+                for (col, (direction, surface)) in columns.iter().enumerate() {
+                    let mut leg = |expiry| -> Result<f64> {
+                        let index = [self.input_index(expiry)];
+                        let pricer = match shifted.entry((col, expiry)) {
+                            Entry::Occupied(e) => e.into_mut(),
+                            Entry::Vacant(e) => {
+                                let slice = surface.expiry(expiry).unwrap();
+                                e.insert(CalendarPricers::new(slice).at_expiries(index)?)
+                            }
+                        };
+                        Ok(pricer.refined(kind, k, None).at_expiries(index)?.value())
+                    };
+                    let dg = leg(i)? - leg(j)? - gap;
+                    if dg.abs() > tick * 1e-9 {
+                        row = row + direction.clone() * dg;
+                    }
+                }
+                if !row.has_terms() {
+                    let msg = "fixed-strike prices are insensitive to the step";
+                    let pair = [self.input_index(i), self.input_index(j)];
+                    bail!(UnfoldError::solver_failure(msg).with_expiry_indices(pair));
+                }
+                let rhs = row.eval(solution) - gap + 0.25 * tolerance;
+                qp.le(row * (1. / tick), Row::constant(rhs / tick));
             }
         }
         Ok((cuts, cache))

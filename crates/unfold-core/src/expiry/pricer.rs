@@ -402,16 +402,14 @@ impl<'a> CalendarPricers<'a> {
         strike: f64,
         price: ContractPrice,
         gap: f64,
-    ) -> Result<f64> {
+    ) -> Result<Option<f64>> {
         let expiry = self.even.expiry;
         let scale = self.even.premium_scale();
         let call = self.even.european_price(OptionKind::Call, strike)?;
         let european = self.even.european_price(kind, strike)?;
         let x = strike / expiry.forward();
         let Some((step, sigma)) = calendar_step(call, scale, x, expiry.maturity(), gap) else {
-            bail!(UnfoldError::solver_failure(
-                "invalid calendar price sensitivity"
-            ));
+            return Ok(None);
         };
         let bumped = |p: &Pricer<'_>| {
             Pricer::exercise_price(p.exercise_tree(), kind, strike, sigma, european + step, 1.)
@@ -423,7 +421,7 @@ impl<'a> CalendarPricers<'a> {
                 "nonfinite calendar price sensitivity"
             ));
         }
-        Ok(slope)
+        Ok(Some(slope))
     }
 }
 

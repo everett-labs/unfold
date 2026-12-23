@@ -23,7 +23,24 @@ use crate::ErrorKind::SolverFailure;
 use crate::carry::CarryConfig;
 use crate::engine::FitConfig;
 
+#[derive(Clone, Copy)]
+#[cfg_attr(not(test), expect(dead_code))]
+enum DividendMode<'a> {
+    Select {
+        allowed: &'a [bool],
+        continuous: bool,
+    },
+    Debias(&'a [Option<f64>]),
+}
+
+#[derive(Clone, Copy)]
+struct SpotMode<'a> {
+    mode: DividendMode<'a>,
+    refresh: bool,
+}
+
 pub(super) struct Step<'a> {
+    spot: Option<SpotMode<'a>>,
     pub(super) current: &'a Surface,
     reliability: &'a [f64],
     probe: &'a Probe<'a>,
@@ -171,6 +188,7 @@ fn block(
             *spent += 1;
             let current = trust.accepted.as_ref().map_or(&pilot, |a| &a.surface);
             let mut step = Step {
+                spot: None,
                 current,
                 reliability: &reliability,
                 probe: &probe,

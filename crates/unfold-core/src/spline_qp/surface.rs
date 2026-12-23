@@ -254,7 +254,6 @@ impl Surface {
     fn prepare_tree_clock(&mut self) {
         self.clock(None);
     }
-    #[cfg_attr(not(test), expect(dead_code))]
     pub(super) fn shift_clock(mut self, j: usize, call: NormalizedCall) -> Self {
         assert!(
             j < self.n_expiries(),
