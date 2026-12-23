@@ -426,30 +426,47 @@ fn upfront_rich_calls_leave_carry_and_neighbors_intact() -> Result<()> {
 
 #[test]
 fn upfront_unpaired_itm_call_moves_the_fit_only_when_consistent_with_neighbors() -> Result<()> {
-    let mut chain = single_upfront();
-    chain.expiries[0]
+    // Within 3% ITM (K = 98), an unpaired call moves the fit when consistent
+    // with neighbors and is rejected when stale. Beyond 3% ITM (K = 96), an
+    // unpaired deep-ITM call is zeroed out even for a small consistent shift.
+    let mut near = single_upfront();
+    near.expiries[0]
         .quotes
-        .retain(|q| q.kind != Put || q.strike != 96.);
-    let price = |fit: &Fit| fit.surface.expiry(0).unwrap().price(Call, 96.);
-    let shifted = |shift| shifted_calls(&chain, &[96.], shift, false);
+        .retain(|q| q.kind != Put || q.strike != 98.);
+    let price = |fit: &Fit| fit.surface.expiry(0).unwrap().price(Call, 98.);
+    let shifted = |shift| shifted_calls(&near, &[98.], shift, false);
     let valid = shifted(0.06);
     let stale = shifted(0.15);
-    assert_below_bounds(&stale, Call, &[96.]);
+    assert_below_bounds(&stale, Call, &[98.]);
     let large = shifted(1.);
+
+    let mut deep = single_upfront();
+    deep.expiries[0]
+        .quotes
+        .retain(|q| q.kind != Put || q.strike != 96.);
+    let deep_valid = shifted_calls(&deep, &[96.], 0.06, false);
+
     for selection in [ContractDefault, All] {
-        let clean = fit_selected(&chain, selection)?;
+        let clean = fit_selected(&near, selection)?;
         assert!(
-            price(&fit_selected(&valid, selection)?)? > price(&clean)? + chain.tick,
+            price(&fit_selected(&valid, selection)?)? > price(&clean)? + near.tick,
             "{selection:?}"
         );
         for changed in [&stale, &large] {
             check_stability(
                 &clean,
                 &fit_selected(changed, selection)?,
-                &[96.],
-                chain.tick,
+                &[98.],
+                near.tick,
             )?;
         }
+        let deep_clean = fit_selected(&deep, selection)?;
+        check_stability(
+            &deep_clean,
+            &fit_selected(&deep_valid, selection)?,
+            &[],
+            deep.tick,
+        )?;
     }
     Ok(())
 }
@@ -833,5 +850,88 @@ fn spot_otm_only_excludes_active_unpaired_itm_quotes() -> Result<()> {
             }
         }
     }
+    Ok(())
+}
+
+#[test]
+fn upfront_futures_tight_otm_resists_wide_and_unpaired_deep_itm_skew() -> Result<()> {
+    // Upfront American futures chain with tight 4-tick OTM quotes, a tight ATM
+    // pair, 500-tick wide paired ITM quotes with skewed midpoints, and unpaired
+    // >3% deep-ITM quotes shifted well above fair value.
+    let base = single_upfront();
+    let tick = base.tick;
+    let mut quotes = vec![];
+    for q in &base.expiries[0].quotes {
+        let Some(bid) = q.bid else {
+            quotes.push(q.clone());
+            continue;
+        };
+        let mid = bid.midpoint(q.ask.unwrap());
+        let otm = match q.kind {
+            Call => q.strike >= 100.,
+            Put => q.strike <= 100.,
+        };
+        if q.strike == 100. {
+            quotes.push(if q.kind == Call {
+                Quote::call(q.strike, mid - 2. * tick, mid + 2. * tick)
+            } else {
+                Quote::put(q.strike, mid - 2. * tick, mid + 2. * tick)
+            });
+        } else if otm {
+            // Keep tight 4-tick OTM quotes across both wings, except drop the
+            // opposite OTM leg at 90 and 110 so those deep-ITM quotes are unpaired.
+            if q.strike == 90. || q.strike == 110. {
+                continue;
+            }
+            quotes.push(if q.kind == Call {
+                Quote::call(q.strike, (mid - 2. * tick).max(tick), mid + 2. * tick)
+            } else {
+                Quote::put(q.strike, (mid - 2. * tick).max(tick), mid + 2. * tick)
+            });
+        } else if q.strike == 90. || q.strike == 110. {
+            // Unpaired deep-ITM quotes (>3% ITM) shifted rich by +0.80.
+            let rich = mid + 0.80;
+            quotes.push(if q.kind == Call {
+                Quote::call(q.strike, rich - 0.02, rich + 0.02)
+            } else {
+                Quote::put(q.strike, rich - 0.02, rich + 0.02)
+            });
+        } else {
+            // Paired ITM quotes: 500 ticks ($5.00) wide with midpoint skewed +$2.40.
+            let lo = (mid - 0.10).max(tick);
+            let hi = lo + 5.00;
+            quotes.push(if q.kind == Call {
+                Quote::call(q.strike, lo, hi)
+            } else {
+                Quote::put(q.strike, lo, hi)
+            });
+        }
+    }
+    let chain = OptionChain::new(UPFRONT, tick, vec![ExpiryQuotes::new(0.5, quotes)]);
+    let fit = unfold(&chain)?;
+    assert!(fit.audit.as_ref().unwrap().passed);
+    let slice = fit.surface.expiry(0).unwrap();
+    assert_abs_diff_eq!(slice.forward(), 100., epsilon = 3. * tick);
+    for q in &chain.expiries[0].quotes {
+        let (Some(bid), Some(ask)) = (q.bid, q.ask) else {
+            continue;
+        };
+        let width = ask - bid;
+        if width <= 4. * tick + 1e-12 && q.strike != 90. && q.strike != 110. {
+            let price = slice.price(q.kind, q.strike)?;
+            assert!(
+                price >= bid - tick && price <= ask + tick,
+                "tight OTM quote {q:?} missed with price={price}"
+            );
+        }
+    }
+    let grid: Vec<f64> = (0..=200).map(|i| 84. + 32. * f64::from(i) / 200.).collect();
+    let pdf = slice.distribution().densities(&grid);
+    let peak = pdf.iter().copied().fold(0_f64, f64::max);
+    let modes = pdf
+        .windows(3)
+        .filter(|w| w[1] > w[0] && w[1] >= w[2] && w[1] > 1e-4 * peak)
+        .count();
+    assert_eq!(modes, 1, "expected unimodal futures density, got {modes}");
     Ok(())
 }

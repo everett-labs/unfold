@@ -782,7 +782,7 @@ fn adjacent_high_american_calls_cannot_displace_their_neighbours() -> Result<()>
 }
 
 #[test]
-fn american_futures_track_itm_prices_across_the_three_percent_boundary() -> Result<()> {
+fn upfront_american_fit_ignores_only_deep_itm_prices() -> Result<()> {
     // No call/put pairs: changing a price cannot move the published
     // forward through parity. Keep the strikes fixed across each edit.
     let tick = 0.01;
@@ -822,7 +822,11 @@ fn american_futures_track_itm_prices_across_the_three_percent_boundary() -> Resu
             for strike in [near, deep] {
                 let movement = |selection| response(style, kind, strike, selection);
                 for selection in [QuoteSelection::All, QuoteSelection::ContractDefault] {
-                    assert_abs_diff_eq!(movement(selection)?, 0.10, epsilon = tick);
+                    if style == Upfront && strike == deep {
+                        assert_eq!(movement(selection)?, 0.);
+                    } else {
+                        assert_abs_diff_eq!(movement(selection)?, 0.10, epsilon = tick);
+                    }
                 }
                 assert_eq!(movement(QuoteSelection::OtmOnly)?, 0.);
             }

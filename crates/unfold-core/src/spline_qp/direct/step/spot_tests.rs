@@ -245,7 +245,7 @@ fn coupled_calendar_repairs_broad_inversions() -> Result<()> {
         cfg.spline.max_cal_refinements = budget;
         let probe = fit(&chain, base, &cfg)?;
         let mut step = spot_step(&probe, &current, SUPPORT);
-        step.damping = 0.16;
+        step.damping = 0.8;
         step.spot.as_mut().unwrap().refresh = refresh;
         let (trial, _, mut cache) = probe.program(None, &mut vec![], &make, Some(&mut step))?;
         if budget > 0 {

@@ -150,7 +150,7 @@ const TIMES: &[f64] = &[0.1, 0.3, 0.5, 0.8];
 
 pub(super) fn cash_error(surface: &Surface) -> f64 {
     let events = surface.carry().dividends().unwrap();
-    assert_eq!(events.len(), 1);
+    assert_eq!(events.len(), 1, "{events:?}");
     let event = &events[0];
     assert_eq!((event.earliest, event.latest), (0.1, 0.3));
     (event.present_value - 4. * (-0.05_f64 * 0.2).exp()).abs()
@@ -198,7 +198,7 @@ fn stale_wings_cannot_convert_continuous_yield_to_cash() -> Result<()> {
     }
     let cash = fit_spot_direct(&chain(TIMES, 0., &[(0.2, 5.)]), &cfg)?;
     let events = cash.carry().dividends().unwrap();
-    assert_eq!(events.len(), 1);
+    assert_eq!(events.len(), 1, "{events:?}");
     assert_eq!((events[0].earliest, events[0].latest), (0.1, 0.3));
     assert!((events[0].present_value - 5. * (-0.05_f64 * 0.2).exp()).abs() < 0.1);
     Ok(())
@@ -479,5 +479,300 @@ fn wide_front_cannot_supply_drift_for_a_later_cash_window() -> Result<()> {
     };
     assert_eq!((event.earliest, event.latest), (0.1, 0.3));
     assert!((event.estimated_cash - 4.).abs() < 0.1);
+    Ok(())
+}
+
+#[test]
+fn dividend_smaller_than_interest_accrual_survives_wide_leaps() -> Result<()> {
+    // A quarterly dividend smaller than interest accrual (H = 0.70 < r*F*dt = 1.25)
+    // raises the raw forward across the ex-date, while wide far-LEAPS spreads
+    // leave the tail expiries unsupported.
+    let times = [0.1, 0.35, 0.6, 0.85, 1.5, 2.5];
+    let widen_leaps = |input: &mut OptionChain| {
+        input.spot_ref = None;
+        for expiry in &mut input.expiries[4..] {
+            for q in &mut expiry.quotes {
+                if let (Some(b), Some(a)) = (q.bid, q.ask) {
+                    let mid = b.midpoint(a);
+                    q.bid = Some((mid - 1.5).max(0.01));
+                    q.ask = Some(mid + 1.5);
+                }
+            }
+        }
+    };
+    let mut discrete = chain_at_rate(&times, 0., &[(0.225, 0.70)], 0.05);
+    widen_leaps(&mut discrete);
+    let fit = crate::unfold(&discrete)?;
+    assert!(fit.audit.as_ref().unwrap().passed);
+    let events = fit.surface.carry().dividends().unwrap();
+    assert_eq!(events.len(), 1, "{events:?}");
+    assert_eq!((events[0].earliest, events[0].latest), (0.1, 0.35));
+    assert!((events[0].estimated_cash - 0.70).abs() < 0.15, "{events:?}");
+
+    let mut smooth = chain_at_rate(&times, 0.015, &[], 0.05);
+    widen_leaps(&mut smooth);
+    let control = crate::unfold(&smooth)?;
+    assert!(control.audit.as_ref().unwrap().passed);
+    assert!(
+        control.surface.carry().dividends().unwrap().is_empty(),
+        "{:?}",
+        control.surface.carry().dividends()
+    );
+    Ok(())
+}
+
+#[test]
+fn periodic_monthly_dividends_bypass_smooth_chord_veto() -> Result<()> {
+    // Small periodic cash payments (0.35% per month) produce a sawtooth around
+    // the endpoint chord with amplitude < 0.3% of spot.
+    let times = [0.04, 0.08, 0.12, 0.16, 0.20, 0.24, 0.28, 0.32, 0.65, 1.0];
+    let payments = [(0.10, 0.35), (0.18, 0.35), (0.26, 0.35)];
+    let mut discrete = chain_at_rate(&times, 0., &payments, 0.05);
+    discrete.spot_ref = None;
+    let fit = crate::unfold(&discrete)?;
+    assert!(fit.audit.as_ref().unwrap().passed);
+    let events = fit.surface.carry().dividends().unwrap();
+    assert_eq!(events.len(), 3, "{events:?}");
+    let total_pv: f64 = events.iter().map(|e| e.present_value).sum();
+    let expected_pv: f64 = payments
+        .iter()
+        .map(|&(t, amt)| amt * (-0.05 * t).exp())
+        .sum();
+    assert!(
+        (total_pv - expected_pv).abs() < 0.18,
+        "total_pv={total_pv} expected={expected_pv} events={events:?}"
+    );
+
+    let mut smooth = chain_at_rate(&times, 0.035, &[], 0.05);
+    smooth.spot_ref = None;
+    let control = crate::unfold(&smooth)?;
+    assert!(control.audit.as_ref().unwrap().passed);
+    assert!(control.surface.carry().dividends().unwrap().is_empty());
+    Ok(())
+}
+
+#[test]
+fn mid_price_chain_with_ten_cent_spreads_recovers_dividend() -> Result<()> {
+    // Routine $0.10 two-sided spreads on a $55 underlying have pair width
+    // 0.141 > 0.002 * 55 = 0.11 and must still detect genuine cash events
+    // without falsely firing on continuous yield.
+    let build = |q_yield: f64, cash: &[(f64, f64)]| {
+        let market = Market {
+            spot: 55.,
+            rate: 0.05,
+            yield_rate: q_yield,
+            sigma: 0.22,
+            cash,
+        };
+        let expiries = TIMES
+            .iter()
+            .map(|&t| {
+                let mut quotes = vec![];
+                for k in (47..=63).step_by(1) {
+                    let k = f64::from(k);
+                    for kind in [Call, Put] {
+                        let v = market.price(kind, k, t);
+                        let make = if kind == Call {
+                            Quote::call
+                        } else {
+                            Quote::put
+                        };
+                        quotes.push(if v > 0.05 {
+                            make(k, v - 0.05, v + 0.05)
+                        } else {
+                            Quote::ask_only(kind, k, v + 0.10)
+                        });
+                    }
+                }
+                ExpiryQuotes::new(t, quotes)
+            })
+            .collect();
+        OptionChain::new(ContractSpec::linear_spot(American), 0.01, expiries)
+    };
+    let discrete = build(0., &[(0.2, 0.60)]);
+    let fit = crate::unfold(&discrete)?;
+    assert!(fit.audit.as_ref().unwrap().passed);
+    let events = fit.surface.carry().dividends().unwrap();
+    assert_eq!(events.len(), 1, "{events:?}");
+    assert_eq!((events[0].earliest, events[0].latest), (0.1, 0.3));
+    assert!((events[0].estimated_cash - 0.60).abs() < 0.12, "{events:?}");
+
+    let smooth = build(0.02, &[]);
+    let control = crate::unfold(&smooth)?;
+    assert!(control.audit.as_ref().unwrap().passed);
+    assert!(control.surface.carry().dividends().unwrap().is_empty());
+    Ok(())
+}
+
+#[test]
+fn unanchored_front_window_recovers_dividend_without_spot_ref() -> Result<()> {
+    // Without spot_ref, opposite deep-ITM exercise plateaus (K + C vs K - P)
+    // identify a cash payment before the first listed expiry.
+    let build = |q_yield: f64, cash: &[(f64, f64)]| {
+        let market = Market {
+            spot: 100.,
+            rate: 0.03,
+            yield_rate: q_yield,
+            sigma: 0.18,
+            cash,
+        };
+        let expiries = [0.02, 0.25, 0.50]
+            .iter()
+            .map(|&t| {
+                let mut quotes = vec![];
+                for k in (80..=120).step_by(2) {
+                    let k = f64::from(k);
+                    for kind in [Call, Put] {
+                        let v = market.price(kind, k, t);
+                        let make = if kind == Call {
+                            Quote::call
+                        } else {
+                            Quote::put
+                        };
+                        quotes.push(if v > 0.005 {
+                            make(k, v - 0.005, v + 0.005)
+                        } else {
+                            Quote::ask_only(kind, k, v + 0.01)
+                        });
+                    }
+                }
+                ExpiryQuotes::new(t, quotes)
+            })
+            .collect();
+        OptionChain::new(ContractSpec::linear_spot(American), 0.01, expiries)
+    };
+    let discrete = build(0., &[(0.01, 2.50)]);
+    let fit = crate::unfold(&discrete)?;
+    assert!(fit.audit.as_ref().unwrap().passed);
+    let carry = fit.surface.carry();
+    let events = carry.dividends().unwrap();
+    assert_eq!(events.len(), 1, "{events:?}");
+    assert_eq!((events[0].earliest, events[0].latest), (0., 0.02));
+    assert!((events[0].estimated_cash - 2.50).abs() < 0.20, "{events:?}");
+    assert!((carry.spot().unwrap() - 100.).abs() < 0.20, "{carry:?}");
+
+    let smooth = build(0.05, &[]);
+    let control = crate::unfold(&smooth)?;
+    assert!(control.audit.as_ref().unwrap().passed);
+    assert!(control.surface.carry().dividends().unwrap().is_empty());
+    Ok(())
+}
+
+#[test]
+fn unanchored_noisy_multi_expiry_term_keeps_smooth_discounts() -> Result<()> {
+    // Dense unanchored books with noisy parity midpoints must keep strictly
+    // decreasing, smooth discounts rather than stair-stepping against d[j] <= d[j-1].
+    let times = [0.05, 0.10, 0.15, 0.25, 0.40, 0.60, 0.85, 1.10];
+    let rate = 0.045;
+    let mut input = chain_at_rate(&times, 0., &[], rate);
+    input.spot_ref = None;
+    for (j, expiry) in input.expiries.iter_mut().enumerate() {
+        let tilt = if j % 2 == 0 { 0.06 } else { -0.06 };
+        for q in &mut expiry.quotes {
+            if let (Some(b), Some(a)) = (q.bid, q.ask) {
+                let mid = b.midpoint(a);
+                let shift = if q.kind == Call {
+                    tilt * (q.strike - 100.) / 12.
+                } else {
+                    0.
+                };
+                let shifted = (mid + shift).max(0.05);
+                q.bid = Some((shifted - 0.04).max(0.01));
+                q.ask = Some(shifted + 0.04);
+            }
+        }
+    }
+    let fit = crate::unfold(&input)?;
+    assert!(fit.audit.as_ref().unwrap().passed);
+    let d = fit.surface.carry().discount_factors().unwrap();
+    for (j, &t) in times.iter().enumerate() {
+        let expected = (-rate * t).exp();
+        assert!(
+            (d[j] - expected).abs() < 0.015,
+            "expiry {j} t={t}: d={} expected={expected}",
+            d[j]
+        );
+        if j > 0 {
+            assert!(
+                d[j] < d[j - 1] - 1e-4,
+                "flat stair-step discount plateau at expiry {j}: {d:?}"
+            );
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn near_zero_dte_wide_itm_call_does_not_spike_atm_iv() -> Result<()> {
+    // Near-0DTE unanchored expiry with ask-only OTM quotes paired against a
+    // 20-tick wide ITM call whose midpoint disagrees with F - K + P_ask while
+    // its bid/ask bracket contains the true price.
+    let times = [1. / 8760., 0.05, 0.10, 0.25, 0.50, 0.75];
+    let rate: f64 = 0.04;
+    let sigma = 0.30;
+    let expiries = times
+        .iter()
+        .enumerate()
+        .map(|(j, &t)| {
+            let d = (-rate * t).exp();
+            let f = 100. / d;
+            let mut quotes = vec![];
+            if j == 0 {
+                for k in (96..=104).map(f64::from) {
+                    let c = crate::black::black_price(Call, f, k, t, sigma, d);
+                    let p = crate::black::black_price(Put, f, k, t, sigma, d);
+                    if k == 99. {
+                        // 20-tick wide ITM call: bracket contains true price,
+                        // midpoint is +0.08 above true value.
+                        quotes.push(Quote::call(k, (c - 0.02).max(0.01), c + 0.18));
+                        quotes.push(Quote::ask_only(Put, k, p + 0.01));
+                    } else if (k - 100.).abs() <= 1. {
+                        quotes.push(Quote::call(k, (c - 0.01).max(0.01), c + 0.01));
+                        quotes.push(Quote::put(k, (p - 0.01).max(0.01), p + 0.01));
+                    } else if k < 100. {
+                        quotes.push(Quote::ask_only(Put, k, p + 0.01));
+                        quotes.push(Quote::call(k, (c - 0.05).max(0.01), c + 0.15));
+                    } else {
+                        quotes.push(Quote::ask_only(Call, k, c + 0.01));
+                        quotes.push(Quote::put(k, (p - 0.05).max(0.01), p + 0.15));
+                    }
+                }
+            } else {
+                for k in (88..=112).step_by(2).map(f64::from) {
+                    for kind in [Call, Put] {
+                        let v = crate::black::black_price(kind, f, k, t, sigma, d);
+                        let make = if kind == Call {
+                            Quote::call
+                        } else {
+                            Quote::put
+                        };
+                        quotes.push(if v > 0.01 {
+                            make(k, v - 0.01, v + 0.01)
+                        } else {
+                            Quote::ask_only(kind, k, v + 0.01)
+                        });
+                    }
+                }
+            }
+            ExpiryQuotes::new(t, quotes)
+        })
+        .collect();
+    let input = OptionChain::new(ContractSpec::linear_spot(American), 0.01, expiries);
+    let fit = crate::unfold(&input)?;
+    assert!(fit.audit.as_ref().unwrap().passed);
+    let front = fit.surface.expiry(0).unwrap();
+    let atm_iv = front.iv(front.forward())?.expect("front ATM IV");
+    assert!(
+        (atm_iv - sigma).abs() < 0.15,
+        "near-0DTE ATM IV spiked to {atm_iv} (expected ~{sigma})"
+    );
+    let grid: Vec<f64> = (0..=200).map(|i| 96. + 8. * f64::from(i) / 200.).collect();
+    let pdf = front.distribution().densities(&grid);
+    let peak = pdf.iter().copied().fold(0_f64, f64::max);
+    let modes = pdf
+        .windows(3)
+        .filter(|w| w[1] > w[0] && w[1] >= w[2] && w[1] > 1e-4 * peak)
+        .count();
+    assert_eq!(modes, 1, "expected unimodal near-0DTE density, got {modes}");
     Ok(())
 }

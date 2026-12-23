@@ -260,8 +260,9 @@ pub(super) fn reliability(
     let mut weights = vec![0.; chain.rows.len()];
     for (j, rows) in chain.expiry_rows().enumerate() {
         let (f, d, t) = (carry.f[j], carry.d[j], carry.times[j]);
+        let selection = pilot.resolved_quote_selection()[j];
         let pricer = pilot.expiry(j).unwrap().pricer();
-        let scores = (!chain.spec.is_futures()).then(|| contrast(chain, j));
+        let scores = contrast(chain, j);
         let start_row = rows.start;
         let mut indices = rows.filter(|&i| selected[i]).collect::<Vec<_>>();
         indices.sort_unstable_by_key(|&i| {
@@ -300,39 +301,46 @@ pub(super) fn reliability(
                 });
                 errors.push((miss, noise));
                 weights[i] = opposite_weight(r, &indices, chain, f, d, noise);
-                if scores.is_some() {
-                    if !plateau_expiries.get(j).copied().unwrap_or(false)
-                        && !chain.has_parity_pair(r)
-                        && r.kind.is_itm_beyond(k / f, 0.03)
-                    {
-                        weights[i] = 0.;
-                    } else if !r.kind.is_otm(k / f)
-                        && r.opposite
-                            .is_some_and(|o| chain.rows[o].raw_spread().is_some())
-                    {
-                        let depth = r.kind.intrinsic(f, k);
-                        let leverage = depth / (value - depth).abs().max(noise);
-                        weights[i] /= 1. + (leverage / 10.).powi(2);
+                if !chain.spec.is_futures_style_margin()
+                    && !plateau_expiries.get(j).copied().unwrap_or(false)
+                    && r.opposite.is_none()
+                    && r.kind.is_itm_beyond(k / f, 0.03)
+                {
+                    weights[i] = 0.;
+                } else if (!selection.includes(r.kind, k / f)
+                    || (!chain.spec.is_futures()
+                        && chain.expiries.len() <= 5
+                        && !r.kind.is_otm(k / f)))
+                    && r.opposite
+                        .is_some_and(|o| chain.rows[o].raw_spread().is_some())
+                {
+                    let depth = r.kind.intrinsic(f, k);
+                    let leverage = depth / (value - depth).abs().max(noise);
+                    weights[i] /= 1. + (leverage / 10.).powi(2);
+                } else if let Some(o) = r.opposite.map(|o| &chain.rows[o]) {
+                    if !selection.includes(o.kind, o.strike / f) {
+                        if let (Some(a), Some(b)) = (r.raw_spread(), o.raw_spread()) {
+                            let gap =
+                                (b.width() - a.width()).max(0.) / (a.width() + b.width() + r.tick);
+                            weights[i] += weights[i] * 3. * gap.powi(2) * (r.tick / noise).powi(2);
+                        }
                     }
                 }
             }
             groups.push((k, start..errors.len()));
             // A validated strike has at most one call and one put, sorted call first.
             if let [Some((c, pilot_c, call)), Some((p, pilot_p, put))] = legs {
-                if let Some(scores) = &scores {
-                    // Wide midpoints cannot establish a parity trend for tighter legs.
-                    let tick = chain.rows[call.index].tick + chain.rows[put.index].tick;
-                    if 2. * call.half_width.hypot(put.half_width) > (0.002 * k).max(4. * tick) {
-                        continue;
-                    }
+                // Wide midpoints cannot establish a parity trend for tighter legs.
+                let tick = chain.rows[call.index].tick + chain.rows[put.index].tick;
+                if 2. * call.half_width.hypot(put.half_width) <= (0.02 * k).max(4. * tick) {
                     let score = scores[call.index - start_row].score;
                     if score > 0. {
                         weights[call.index] *=
                             call.contrast_weight(put, score, (f - k).max(0.) / f);
                         weights[put.index] *= put.contrast_weight(call, score, (k - f).max(0.) / f);
                     }
+                    pairs.push((k, (c - p) - (pilot_c - pilot_p), [call, put]));
                 }
-                pairs.push((k, (c - p) - (pilot_c - pilot_p), [call, put]));
             }
         }
         let local = quotes::local_weights(&groups, &errors, |i| errors[i].1);
@@ -587,7 +595,12 @@ mod tests {
 
     #[test]
     fn parity_only_penalizes_the_rich_leg_outside_three_scales() -> Result<()> {
-        let pilot = pilot()?;
+        let quotes = vec![Quote::call(100., 3.95, 4.05)];
+        let cfg = FitConfig {
+            quote_selection: crate::QuoteSelection::All,
+            ..FitConfig::default()
+        };
+        let pilot = crate::unfold_with(&input(Upfront, 0.01, quotes), &cfg)?.surface;
         let pricer = pilot.expiry(0).unwrap().pricer();
         let pairs = |extra| -> Result<Vec<Quote>> {
             let mut quotes = vec![];

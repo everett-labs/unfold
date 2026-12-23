@@ -536,9 +536,19 @@ impl Qp {
             }
             let mu = dual.iter().map(Dual::gap).sum::<f64>() / count;
             let mut feasibility = 0f64;
+            let mut hard_feasible = true;
             for d in &mut dual {
                 d.step = [0.; 3];
                 d.offset = d.row.eval(&x) - d.curvature * d.z;
+                if d.curvature == 0. {
+                    let scale = d.row.const_term.abs()
+                        + d.row
+                            .terms
+                            .iter()
+                            .map(|&(i, a)| (a * x[i]).abs())
+                            .sum::<f64>();
+                    hard_feasible &= d.offset <= 1e-12 + 1e-13 * scale;
+                }
                 feasibility = feasibility.max((d.offset + d.lower - d.upper).abs());
                 d.scale = 1. / (d.curvature + d.lower / d.z + d.upper / d.other);
                 for (m, &(i, a)) in d.row.terms.iter().enumerate() {
@@ -551,11 +561,12 @@ impl Qp {
             }
             let stationary = rhs.iter().zip(norm).all(|(v, n)| v.abs() < 1e-6 * n);
             let feasible = stationary && feasibility < 1e-6;
-            // The two endpoint controls are the OTM tail premiums.
-            // Feasibility in density units alone can still leave a negative
-            // tail, which cannot be repriced on the next exercise pass.
+            // Endpoint controls are the OTM tail premiums, and every hard
+            // inequality (tail bounds and interior densities) must hold
+            // tightly so no interior spline call or put dips below zero.
             if mu < 1e-7
                 && feasible
+                && hard_feasible
                 && x[0] >= 0.
                 && x[n - 1] >= 0.
                 && x.iter().all(|v| v.is_finite())
@@ -707,4 +718,38 @@ fn sparse_assembly_matches_clarabel_triplets() {
     for (m, n) in [(0, 0), (0, 3), (3, 0), (3, 4)] {
         compare(m, n, &Entries::default());
     }
+}
+
+#[test]
+fn probe_enforces_hard_inequalities_for_non_negative_steep_wing_prices() -> Result<()> {
+    // Force an interior spline density constraint tightly active with a steep
+    // wing target so an overly loose hard-inequality tolerance would allow a
+    // negative interior European call or put price.
+    let knots = vec![0.5, 0.7, 0.85, 0.95, 1.0, 1.05, 1.15, 1.3, 1.6];
+    let mut qp = Qp::default();
+    let basis = super::spline::Basis::new(&mut qp, knots, 2., 2.);
+    let mut loss = vec![];
+    for &(x, target) in &[
+        (0.75, 0.25001),
+        (0.90, 0.10001),
+        (1.00, 0.005),
+        (1.10, 1e-6),
+        (1.25, 1e-9),
+    ] {
+        let r = (basis.call(x) - Row::constant(target)) * 1e4;
+        loss.push((r.clone(), 1.));
+        loss.push((r * -1., 1.));
+    }
+    let x = qp.probe(loss)?;
+    let curve = basis.solve(&x);
+    for i in 0..=200 {
+        let strike = 0.5 + 1.1 * f64::from(i) / 200.;
+        let call = curve.call(strike);
+        let put = call + strike - 1.;
+        assert!(
+            call >= -1e-12 && put >= -1e-12,
+            "negative European value at x={strike}: call={call}, put={put}"
+        );
+    }
+    Ok(())
 }
