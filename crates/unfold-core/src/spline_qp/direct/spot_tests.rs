@@ -1,0 +1,528 @@
+// Copyright 2026 Everett Labs Developers
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+use OptionKind::Call;
+use OptionKind::Put;
+
+use super::*;
+use crate::ContractSpec;
+use crate::ExerciseStyle::American;
+use crate::ExpiryQuotes;
+use crate::OptionChain;
+use crate::Quote;
+use crate::QuoteSelection;
+use crate::audit_surface;
+
+struct Market<'a> {
+    spot: f64,
+    rate: f64,
+    yield_rate: f64,
+    sigma: f64,
+    cash: &'a [(f64, f64)],
+}
+
+impl Market<'_> {
+    // Recombining CRR tree on spot less the escrowed cash. Restore the
+    // remaining cash before exercise, including at the ex-date node.
+    fn price(&self, kind: OptionKind, k: f64, t: f64) -> f64 {
+        let n = 600;
+        let dt = t / n as f64;
+        let u = (self.sigma * dt.sqrt()).exp();
+        let d = 1. / u;
+        let p = (((self.rate - self.yield_rate) * dt).exp() - d) / (u - d);
+        let discount = (-self.rate * dt).exp();
+        let cash = |i: usize| {
+            let time = i as f64 * dt;
+            self.cash
+                .iter()
+                .filter(|&&(ex, _)| ex <= t && ex + dt * 0.5 >= time)
+                .map(|&(ex, v)| v * (-self.rate * (ex - time)).exp())
+                .sum::<f64>()
+        };
+        let start = self.spot - cash(0);
+        let mut values = vec![0.; n + 2];
+        for i in (0..=n).rev() {
+            let mut s = start * d.powi(i as i32);
+            let remaining = cash(i);
+            for l in 0..=i {
+                let exercise = match kind {
+                    Call => s + remaining - k,
+                    Put => k - s - remaining,
+                };
+                let continuation = discount * (p * values[l + 1] + (1. - p) * values[l]);
+                values[l] = exercise.max(continuation);
+                s *= u / d;
+            }
+        }
+        values[0]
+    }
+}
+
+fn chain(times: &[f64], q: f64, cash: &[(f64, f64)]) -> OptionChain {
+    chain_at_rate(times, q, cash, 0.05)
+}
+
+fn chain_at_rate(times: &[f64], q: f64, cash: &[(f64, f64)], rate: f64) -> OptionChain {
+    let market = Market {
+        spot: 100.,
+        rate,
+        yield_rate: q,
+        sigma: 0.2,
+        cash,
+    };
+    let expiries = times
+        .iter()
+        .map(|&t| {
+            let mut quotes = vec![];
+            for k in (88..=112).step_by(2) {
+                let k = f64::from(k);
+                for kind in [Call, Put] {
+                    let v = market.price(kind, k, t);
+                    let quote = match kind {
+                        Call => Quote::call,
+                        Put => Quote::put,
+                    };
+                    quotes.push(if v > 0.005 {
+                        quote(k, v - 0.005, v + 0.005)
+                    } else {
+                        Quote::ask_only(kind, k, v + 0.01)
+                    });
+                }
+            }
+            ExpiryQuotes::new(t, quotes)
+        })
+        .collect();
+    let mut input = OptionChain::new(ContractSpec::linear_spot(American), 0.01, expiries);
+    input.spot_ref = Some(market.spot);
+    input
+}
+
+fn fit_spot_direct(input: &OptionChain, cfg: &FitConfig) -> Result<Surface> {
+    fit_spot_direct_with_passes(input, cfg).map(|(surface, _)| surface)
+}
+
+fn fit_spot_direct_with_passes(input: &OptionChain, cfg: &FitConfig) -> Result<(Surface, usize)> {
+    let listed = input.prepare()?;
+    let (book, raw) = prepare(&listed, cfg)?;
+    assert_eq!(listed.spec, ContractSpec::linear_spot(American));
+    let rule = match cfg.quote_selection {
+        QuoteSelection::ContractDefault | QuoteSelection::All => ResolvedQuoteSelection::All,
+        QuoteSelection::OtmOnly => ResolvedQuoteSelection::OtmOnly,
+    };
+    let selection = vec![rule; listed.expiries.len()];
+    let (surface, _, _, passes) = fit(&listed, &book, &raw, cfg, &selection, None, &mut vec![])?;
+    let audit = audit_surface(&surface, Some(input), 1e-4, 0.)?;
+    assert!(audit.passed, "{audit:?}");
+    if input.expiries.len() > 1 {
+        assert_eq!(audit.american_calendar.unwrap().passed, Some(true));
+    }
+    assert!(passes <= cfg.american.max_iterations);
+    Ok((surface, passes))
+}
+
+fn check_prices(input: &OptionChain, surface: &Surface) -> Result<()> {
+    for (j, e) in input.expiries.iter().enumerate() {
+        let pricer = surface.expiry(j).unwrap().pricer();
+        for q in &e.quotes {
+            let price = pricer.price(q.kind, q.strike)?;
+            let tick = q.tick.unwrap_or(input.tick);
+            assert!(
+                q.bid.is_none_or(|b| price >= b - tick) && q.ask.is_none_or(|a| price <= a + tick),
+                "{j} {q:?}: {price}"
+            );
+        }
+    }
+    Ok(())
+}
+
+const TIMES: &[f64] = &[0.1, 0.3, 0.5, 0.8];
+
+fn cash_error(surface: &Surface) -> f64 {
+    let events = surface.carry().dividends().unwrap();
+    assert_eq!(events.len(), 1);
+    let event = &events[0];
+    assert_eq!((event.earliest, event.latest), (0.1, 0.3));
+    (event.present_value - 4. * (-0.05_f64 * 0.2).exp()).abs()
+}
+
+#[test]
+fn cash_polish_recovers_the_jump_without_shrinkage() -> Result<()> {
+    let input = chain(TIMES, 0., &[(0.2, 4.)]);
+    let mut cfg = FitConfig::default();
+    let full = fit_spot_direct(&input, &cfg)?;
+    check_prices(&input, &full)?;
+    let error = cash_error(&full);
+    assert!(error < 0.05, "{error}");
+    // The first budget that certifies Select leaves no passes for Debias.
+    for budget in 2..cfg.american.max_iterations {
+        cfg.american.max_iterations = budget;
+        match fit_spot_direct(&input, &cfg) {
+            Err(e) if e.kind() == SolverFailure => continue,
+            result => {
+                let selected = result?;
+                assert!(error < cash_error(&selected));
+                return Ok(());
+            }
+        }
+    }
+    panic!("no certified selection")
+}
+
+fn neighbors(input: &OptionChain, clean: &Surface, fit: &Surface, bad: &[f64]) -> Result<()> {
+    let (a, b) = (clean.carry(), fit.carry());
+    assert!(b.dividends().unwrap().is_empty());
+    assert!((a.spot().unwrap() - b.spot().unwrap()).abs() < 0.002);
+    for (j, e) in input.expiries.iter().enumerate() {
+        assert!((a.forwards()[j] - b.forwards()[j]).abs() < 0.002);
+        assert!(
+            (a.discount_factors().unwrap()[j] - b.discount_factors().unwrap()[j]).abs() < 0.0002
+        );
+        let left = clean.expiry(j).unwrap().pricer();
+        let right = fit.expiry(j).unwrap().pricer();
+        for q in &e.quotes {
+            if j == 0 && q.kind == Call && bad.contains(&q.strike) {
+                continue;
+            }
+            let diff = left.price(q.kind, q.strike)? - right.price(q.kind, q.strike)?;
+            assert!(diff.abs() < 0.002, "{j} {q:?}: {diff}");
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn stale_wings_cannot_convert_continuous_yield_to_cash() -> Result<()> {
+    let cfg = FitConfig::default();
+    let input = chain(TIMES, 0.03, &[]);
+    let clean = fit_spot_direct(&input, &cfg)?;
+    check_prices(&input, &clean)?;
+    assert!(clean.carry().dividends().unwrap().is_empty());
+    let mut stale = input.clone();
+    for e in &mut stale.expiries {
+        e.quotes
+            .extend([Quote::call(80., 19.8, 19.82), Quote::put(120., 19.8, 19.82)]);
+    }
+    let fit = fit_spot_direct(&stale, &cfg)?;
+    assert!(fit.carry().dividends().unwrap().is_empty());
+    neighbors(&input, &clean, &fit, &[])?;
+    for j in 0..TIMES.len() {
+        assert_eq!(
+            fit.expiry(j).unwrap().quoted_strike_range(),
+            Some((80., 120.))
+        );
+    }
+    let cash = fit_spot_direct(&chain(TIMES, 0., &[(0.2, 5.)]), &cfg)?;
+    let events = cash.carry().dividends().unwrap();
+    assert_eq!(events.len(), 1);
+    assert_eq!((events[0].earliest, events[0].latest), (0.1, 0.3));
+    assert!((events[0].present_value - 5. * (-0.05_f64 * 0.2).exp()).abs() < 0.1);
+    Ok(())
+}
+
+#[test]
+fn local_call_poison_preserves_puts_and_neighbors() -> Result<()> {
+    let input = chain(&[0.05, 0.25], 0., &[]);
+    for policy in [QuoteSelection::ContractDefault, QuoteSelection::All] {
+        let cfg = FitConfig {
+            quote_selection: policy,
+            ..Default::default()
+        };
+        let clean = fit_spot_direct(&input, &cfg)?;
+        for bad in [&[100.][..], &[98., 100.]] {
+            let mut poisoned = input.clone();
+            let quotes = &mut poisoned.expiries[0].quotes;
+            for q in quotes
+                .iter_mut()
+                .filter(|q| q.kind == Call && bad.contains(&q.strike))
+            {
+                *q.bid.as_mut().unwrap() += 0.15;
+                *q.ask.as_mut().unwrap() += 0.15;
+            }
+            let fit = fit_spot_direct(&poisoned, &cfg)?;
+            neighbors(&input, &clean, &fit, bad)?;
+            assert_eq!(
+                fit.expiry(0).unwrap().quoted_strike_range(),
+                Some((88., 112.))
+            );
+            poisoned.expiries[0].quotes.reverse();
+            let reversed = fit_spot_direct(&poisoned, &cfg)?;
+            neighbors(&input, &fit, &reversed, &[])?;
+            neighbors(&input, &clean, &reversed, bad)?;
+        }
+        let mut impossible = input.clone();
+        impossible.expiries[0]
+            .quotes
+            .push(Quote::call(116., 2., 2.02));
+        let fit = fit_spot_direct(&impossible, &cfg)?;
+        assert_eq!(
+            fit.expiry(0).unwrap().quoted_strike_range(),
+            Some((88., 116.))
+        );
+        neighbors(&input, &clean, &fit, &[])?;
+    }
+    Ok(())
+}
+
+#[test]
+fn steep_front_exercise_boundary() -> Result<()> {
+    let input = chain(&[1. / 365., 0.05, 0.25], 0., &[]);
+    check_prices(&input, &fit_spot_direct(&input, &FitConfig::default())?)
+}
+
+#[test]
+fn one_pass_cannot_certify_spot() -> Result<()> {
+    let input = chain(&[0.05, 0.25], 0., &[]);
+    let mut cfg = FitConfig::default();
+    fit_spot_direct(&input, &cfg)?;
+    cfg.american.tolerance_ticks = 100.;
+    cfg.american.max_iterations = 1;
+    assert!(fit_spot_direct(&input, &cfg).is_err_and(|e| e.kind() == SolverFailure));
+    Ok(())
+}
+
+#[test]
+fn short_books_distinguish_negative_drift_from_cash() -> Result<()> {
+    let cfg = FitConfig::default();
+    for n in [2, 3] {
+        let smooth = chain(&TIMES[..n], 0.07, &[]);
+        let fit = fit_spot_direct(&smooth, &cfg)?;
+        assert!(fit.carry().dividends().unwrap().is_empty());
+        check_prices(&smooth, &fit)?;
+        let discrete = chain(&TIMES[..n], 0., &[(0.2, 4.)]);
+        let fit = fit_spot_direct(&discrete, &cfg)?;
+        assert!(cash_error(&fit) < 0.1);
+        check_prices(&discrete, &fit)?;
+    }
+    Ok(())
+}
+
+#[test]
+fn wide_calls_cannot_move_the_forward_box_off_spot() -> Result<()> {
+    let mut quotes = vec![];
+    for (k, bid) in [(99., 4.), (100., 3.), (101., 2.)] {
+        quotes.extend([Quote::call(k, bid, bid + 42.), Quote::put(k, 2.99, 3.01)]);
+    }
+    let mut input = OptionChain::new(
+        ContractSpec::linear_spot(American),
+        0.01,
+        vec![ExpiryQuotes::new(0.1, quotes)],
+    );
+    input.spot_ref = Some(100.);
+    let fit = fit_spot_direct(&input, &FitConfig::default())?;
+    let carry = fit.carry();
+    assert!((carry.spot().unwrap() - 100.).abs() < 0.1, "{carry:?}");
+    assert!(carry.prepaid_forwards().unwrap()[0] <= (0.02_f64 * 0.1).exp() * carry.spot().unwrap());
+    assert!((carry.forwards()[0] - 100.).abs() < 1.);
+    Ok(())
+}
+
+#[test]
+fn wide_put_midpoints_cannot_override_sparse_tight_pairs() -> Result<()> {
+    let mut quotes = vec![];
+    for k in [75., 85.] {
+        quotes.extend([
+            Quote::call(k, 100.01 - k, 100.03 - k),
+            Quote::put(k, 0.01, 0.03),
+        ]);
+    }
+    // Put bids admit parity at 100, while their midpoints imply 79.
+    for k in 98..=104 {
+        let k = f64::from(k);
+        let call = 3. - 0.5 * (k - 100.);
+        let put = call + k - 100.;
+        quotes.extend([
+            Quote::call(k, call - 0.01, call + 0.01),
+            Quote::put(k, put, put + 42.),
+        ]);
+    }
+    let mut input = OptionChain::new(
+        ContractSpec::linear_spot(American),
+        0.01,
+        vec![ExpiryQuotes::new(0.1, quotes)],
+    );
+    input.spot_ref = Some(100.);
+    let fit = fit_spot_direct(&input, &FitConfig::default())?;
+    let carry = fit.carry();
+    assert!((carry.forwards()[0] - 100.).abs() < 1., "{carry:?}");
+    Ok(())
+}
+
+#[test]
+fn exercise_wings_require_persistence_on_both_sides() -> Result<()> {
+    let books = [(0.25, -0.5), (0.5, 0.), (0.75, 0.)].map(|(t, extra)| {
+        let mut quotes = vec![Quote::call(100., 1., 3.), Quote::put(100., 1., 3.)];
+        for (k, mid) in [(80., 20.8 + extra), (90., 10.9 + extra)] {
+            quotes.push(Quote::call(k, mid - 0.01, mid + 0.01));
+            quotes.push(Quote::put(200. - k, mid - 0.01, mid + 0.01));
+        }
+        ExpiryQuotes::new(t, quotes)
+    });
+    let mut input = OptionChain::new(ContractSpec::linear_spot(American), 0.01, books.into());
+    input.spot_ref = Some(100.);
+    let cfg = FitConfig::default();
+    let fit = fit_spot_direct(&input, &cfg)?;
+    let carry = fit.carry();
+    let events = carry.dividends().unwrap();
+    assert_eq!(events.len(), 1, "{carry:?}");
+    assert!((events[0].present_value - 2.).abs() < 0.1, "{carry:?}");
+    assert!((carry.interpolate(0.375)?.discount_factor.unwrap() - 0.99).abs() < 0.002);
+    let later = input.expiries[2]
+        .quotes
+        .iter_mut()
+        .find(|q| q.strike == 120.)
+        .unwrap();
+    *later = Quote::put(120., 21.29, 21.31);
+    assert!(
+        fit_spot_direct(&input, &cfg)?
+            .carry()
+            .dividends()
+            .unwrap()
+            .is_empty()
+    );
+    Ok(())
+}
+
+#[test]
+fn two_cash_windows_survive_a_negative_median_slope() -> Result<()> {
+    let times = &[0.1, 0.3, 0.5, 0.7];
+    let cfg = FitConfig::default();
+    for (times, cash) in [
+        (times, [(0.2, 3.), (0.6, 3.)]),
+        (times, [(0.2, 3.), (0.6, 2.)]),
+        // Short windows keep financing below the smaller payment.
+        (&[0.01, 0.03, 0.05, 0.07], [(0.02, 0.4), (0.06, 3.)]),
+    ] {
+        let input = chain(times, 0., &cash);
+        let fit = fit_spot_direct(&input, &cfg)?;
+        let events = fit.carry().dividends().unwrap();
+        assert_eq!(events.len(), 2, "{events:?}");
+        for ((j, (t, amount)), event) in [1, 3].into_iter().zip(cash).zip(events) {
+            assert_eq!((event.earliest, event.latest), (times[j - 1], times[j]));
+            assert!(
+                (event.present_value - amount * (-0.05 * t).exp()).abs() < 0.05,
+                "{events:?}"
+            );
+        }
+        check_prices(&input, &fit)?;
+    }
+    let smooth = chain(times, 0.12, &[]);
+    let fit = fit_spot_direct(&smooth, &cfg)?;
+    assert!(fit.carry().dividends().unwrap().is_empty());
+    check_prices(&smooth, &fit)
+}
+
+#[test]
+fn wide_puts_cannot_establish_front_exercise() -> Result<()> {
+    let mut input = chain(&[0.1], 0.11, &[]);
+    // Hold call prices 100 ticks above exercise and widen only the puts.
+    for half_width in [0.01, 1.] {
+        for q in &mut input.expiries[0].quotes {
+            if q.strike < 97. {
+                *q = match q.kind {
+                    Call => Quote::call(q.strike, 100.99 - q.strike, 101.01 - q.strike),
+                    Put => Quote::put(q.strike, 1.01 - half_width, 1.01 + half_width),
+                };
+            }
+        }
+        let fit = fit_spot_direct(&input, &FitConfig::default())?;
+        assert!(fit.carry().dividends().unwrap().is_empty());
+    }
+    let front = chain_at_rate(&[0.1, 0.3], 0., &[(0.05, 3.)], 0.);
+    let fit = fit_spot_direct(&front, &FitConfig::default())?;
+    let events = fit.carry().dividends().unwrap();
+    assert_eq!(events.len(), 1, "{events:?}");
+    assert_eq!((events[0].earliest, events[0].latest), (0., 0.1));
+    assert!((events[0].present_value - 3.).abs() < 0.05, "{events:?}");
+    Ok(())
+}
+
+#[test]
+fn spot_inference_negative_rates_and_otm_selection() -> Result<()> {
+    for (rate, spot_ref, policy) in [
+        (0.05, None, QuoteSelection::ContractDefault),
+        (-0.02, Some(100.), QuoteSelection::ContractDefault),
+        (0.05, Some(100.), QuoteSelection::OtmOnly),
+    ] {
+        let mut input = chain_at_rate(&[0.1, 0.3], 0., &[], rate);
+        input.spot_ref = spot_ref;
+        let mut cfg = FitConfig {
+            quote_selection: policy,
+            ..Default::default()
+        };
+        cfg.carry.allow_negative_rates = rate < 0.;
+        let fit = fit_spot_direct(&input, &cfg)?;
+        assert_eq!(
+            fit.quote_selection() == QuoteSelection::OtmOnly,
+            policy == QuoteSelection::OtmOnly
+        );
+        let carry = fit.carry();
+        assert!(carry.dividends().unwrap().is_empty());
+        assert!((carry.spot().unwrap() - 100.).abs() < 0.1, "{carry:?}");
+        for (j, &t) in carry.maturities().iter().enumerate() {
+            assert!(
+                (carry.forwards()[j] - 100. * (rate * t).exp()).abs() < 0.1,
+                "{carry:?}"
+            );
+            assert!(
+                (carry.discount_factors().unwrap()[j] - (-rate * t).exp()).abs() < 0.002,
+                "{carry:?}"
+            );
+        }
+        if policy == QuoteSelection::OtmOnly {
+            let mut decoys = input.clone();
+            let pricer = fit.expiry(0).unwrap().pricer();
+            for (kind, k) in [(Call, 99.), (Put, 103.)] {
+                let mid = pricer.price(kind, k)? + 0.03;
+                let quote = if kind == Call {
+                    Quote::call
+                } else {
+                    Quote::put
+                };
+                decoys.expiries[0]
+                    .quotes
+                    .push(quote(k, mid - 0.005, mid + 0.005));
+            }
+            let filtered = fit_spot_direct(&decoys, &cfg)?;
+            assert_eq!(fit.to_snapshot(), filtered.to_snapshot());
+            cfg.quote_selection = QuoteSelection::All;
+            let clean = fit_spot_direct(&input, &cfg)?;
+            let moved = fit_spot_direct(&decoys, &cfg)?;
+            for (kind, k) in [(Call, 99.), (Put, 103.)] {
+                let diff = moved.expiry(0).unwrap().pricer().price(kind, k)?
+                    - clean.expiry(0).unwrap().pricer().price(kind, k)?;
+                assert!(diff > 0.0005, "{kind:?} {diff}");
+            }
+        }
+        check_prices(&input, &fit)?;
+    }
+    Ok(())
+}
+
+#[test]
+fn wide_reference_cannot_turn_continuous_yield_into_cash() -> Result<()> {
+    let mut input = chain(&TIMES[..3], 0.10, &[]);
+    // Raise only asks so every original executable interval remains covered.
+    for q in &mut input.expiries[2].quotes {
+        if q.kind == Call {
+            *q.ask.as_mut().unwrap() += 4.;
+        }
+    }
+    let mut cfg = FitConfig::default();
+    let (fit, passes) = fit_spot_direct_with_passes(&input, &cfg)?;
+    assert!(fit.carry().dividends().unwrap().is_empty());
+    assert!(passes >= 4);
+    cfg.american.max_iterations = passes - 1;
+    assert!(fit_spot_direct(&input, &cfg).is_err_and(|e| e.kind() == SolverFailure));
+    Ok(())
+}
