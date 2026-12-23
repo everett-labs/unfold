@@ -835,6 +835,7 @@ mod tests {
     use crate::OptionKind::Call;
     use crate::OptionKind::Put;
     use crate::PremiumStyle::FuturesStyle;
+    use crate::PremiumStyle::Upfront;
     use crate::Quote;
 
     #[test]
@@ -846,40 +847,53 @@ mod tests {
 
     #[test]
     fn direct_selection_keeps_executable_pairs_outside_the_listed_otm_range() -> Result<()> {
+        use ResolvedQuoteSelection::All;
+        use ResolvedQuoteSelection::OtmOnly;
+
         let quotes = vec![
             Quote::call(80., 20., 21.),
             Quote::ask_only(Put, 80., 1.),
+            Quote::call(90., 11., 12.),
             Quote::put(90., 1., 2.),
-            Quote::bid_only(Call, 100., 4.),
-            Quote::bid_only(Put, 100., 4.),
+            Quote::bid_only(Call, 95., 8.),
+            Quote::bid_only(Put, 95., 3.),
             Quote::call(110., 1., 2.),
+            Quote::bid_only(Put, 115., 15.),
+            Quote::ask_only(Call, 115., 1.),
             Quote::put(120., 20., 21.),
             Quote::ask_only(Put, 130., 31.),
             Quote::ask_only(Call, 130., 1.),
         ];
         let mut expiry = ExpiryQuotes::new(0.25, quotes);
         expiry.public_forward = Some(100.);
-        let input = OptionChain::new(
-            ContractSpec::linear_futures(American, FuturesStyle),
-            0.01,
-            vec![expiry],
-        );
-        let chain = input.prepare()?;
-        let carry = crate::carry::estimate_carry(&chain, None, &Default::default())?;
-        assert_eq!(
-            selected_rows(&chain, &carry, QuoteSelection::OtmOnly),
-            [true, true, true, true, false, true, false, false, true]
-        );
-        for selection in [QuoteSelection::ContractDefault, QuoteSelection::All] {
-            assert_eq!(selected_rows(&chain, &carry, selection), [true; 9]);
+        for style in [Upfront, FuturesStyle] {
+            let spec = ContractSpec::linear_futures(American, style);
+            let input = OptionChain::new(spec, 0.01, vec![expiry.clone()]);
+            let chain = input.prepare()?;
+            let carry = crate::carry::estimate_carry(&chain, None, &Default::default())?;
+            let upfront = style == Upfront;
+            assert_eq!(
+                selected_rows(&chain, &carry, QuoteSelection::OtmOnly),
+                [
+                    upfront, true, // 80
+                    true, true, // 90
+                    false, true, // 95
+                    true, // 110
+                    upfront, true,  // 115
+                    false, // 120
+                    false, true, // 130
+                ],
+                "{style:?}"
+            );
+            for selection in [QuoteSelection::ContractDefault, QuoteSelection::All] {
+                assert_eq!(selected_rows(&chain, &carry, selection), [true; 12]);
+            }
+            assert_eq!(
+                listed_ranges(&carry, &chain, &[OtmOnly]),
+                [Some((90., 110.))]
+            );
+            assert_eq!(listed_ranges(&carry, &chain, &[All]), [Some((80., 120.))]);
         }
-        use ResolvedQuoteSelection::All;
-        use ResolvedQuoteSelection::OtmOnly;
-        assert_eq!(
-            listed_ranges(&carry, &chain, &[OtmOnly]),
-            [Some((90., 110.))]
-        );
-        assert_eq!(listed_ranges(&carry, &chain, &[All]), [Some((80., 120.))]);
         Ok(())
     }
 }

@@ -776,7 +776,12 @@ impl PreparedChain<'_> {
     pub(crate) fn has_parity_pair(&self, row: &Row) -> bool {
         row.opposite.is_some_and(|i| {
             let other = &self.rows[i];
-            (row.bid.is_some() && other.ask.is_some()) || (row.ask.is_some() && other.bid.is_some())
+            if self.spec.is_futures_style_margin() {
+                row.raw_spread().is_some() && other.raw_spread().is_some()
+            } else {
+                (row.bid.is_some() && other.ask.is_some())
+                    || (row.ask.is_some() && other.bid.is_some())
+            }
         })
     }
 
