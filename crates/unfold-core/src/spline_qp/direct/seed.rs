@@ -76,7 +76,11 @@ fn crossing_rate(
                     .find_map(|w| {
                         let (k1, d1) = (w[0].pair.strike, w[0].y - w[0].pair.strike);
                         let (k2, d2) = (w[1].pair.strike, w[1].y - w[1].pair.strike);
-                        (d1 >= 0. && d2 < 0.).then(|| k1 + d1 * (k2 - k1) / (d1 - d2))
+                        if d1 >= 0. && d2 < 0. {
+                            Some(k1 + d1 * (k2 - k1) / (d1 - d2))
+                        } else {
+                            None
+                        }
                     })
                     .unwrap_or(f[j])
             })
@@ -84,7 +88,11 @@ fn crossing_rate(
         let mut growth = (1..n)
             .filter_map(|j| {
                 let dt = raw.times[j] - raw.times[j - 1];
-                (dt > 0.).then(|| (cross[j] / cross[j - 1]).ln() / dt)
+                if dt > 0. {
+                    Some((cross[j] / cross[j - 1]).ln() / dt)
+                } else {
+                    None
+                }
             })
             .collect::<Vec<_>>();
         let mut rate = if growth.is_empty() {
