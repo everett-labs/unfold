@@ -15,12 +15,15 @@
 //! Resolve quote selection, early exercise and price units before fitting.
 //! A single ordered set of observations drives both stages of the solve.
 
+use std::ops::Range;
+
 use exn::bail;
 
 use super::Curve;
 use super::SplineConfig;
 use super::qp::Qp;
 use super::qp::Row;
+use crate::QuoteSelection;
 use crate::black::implied_s_from_time_value;
 use crate::black::normalized_vega_sigma;
 use crate::carry::CarryCurve;
@@ -133,6 +136,54 @@ impl LocalWidth {
             .max(self.atm - k.abs())
             .max(f64::EPSILON.sqrt() * self.atm)
     }
+}
+
+// Keep both legs of executable carry pairs even for an OTM-only fit.
+fn is_selected(
+    chain: &PreparedChain<'_>,
+    row: &crate::chain::Row,
+    f: f64,
+    selection: QuoteSelection,
+) -> bool {
+    selection != QuoteSelection::OtmOnly
+        || row.kind.is_otm(row.strike / f)
+        || chain.has_parity_pair(row)
+}
+
+pub(super) fn selected_rows(
+    chain: &PreparedChain<'_>,
+    carry: &CarryCurve,
+    selection: QuoteSelection,
+) -> Vec<bool> {
+    chain
+        .expiry_rows()
+        .enumerate()
+        .flat_map(|(j, rows)| {
+            chain.rows[rows]
+                .iter()
+                .map(move |r| is_selected(chain, r, carry.f[j], selection))
+        })
+        .collect()
+}
+
+#[cfg_attr(not(test), expect(dead_code))]
+pub(crate) fn listed_ranges(
+    carry: &CarryCurve,
+    chain: &PreparedChain<'_>,
+    selection: &[ResolvedQuoteSelection],
+) -> Vec<Option<(f64, f64)>> {
+    chain
+        .expiry_rows()
+        .enumerate()
+        .map(|(j, rows)| {
+            let f = carry.f[j];
+            chain.rows[rows]
+                .iter()
+                .filter(|r| r.raw_spread().is_some() && selection[j].includes(r.kind, r.strike / f))
+                .map(|r| (r.strike, r.strike))
+                .reduce(|(lo, hi), (a, b)| (lo.min(a), hi.max(b)))
+        })
+        .collect()
 }
 
 pub(super) fn observations(
@@ -527,6 +578,116 @@ pub(super) enum SparseSmoothing {
     Coupled,
 }
 
+pub(super) fn nearest_four<T>(groups: &[T], i: usize, strike: impl Fn(&T) -> f64) -> Vec<&T> {
+    let x = strike(&groups[i]);
+    let mut nearby = groups[i.saturating_sub(4)..(i + 5).min(groups.len())]
+        .iter()
+        .filter(|g| strike(g) != x)
+        .collect::<Vec<_>>();
+    nearby.sort_unstable_by(|a, b| (strike(a) - x).abs().total_cmp(&(strike(b) - x).abs()));
+    nearby.truncate(4);
+    nearby
+}
+
+// Only on overflow, divide the entire neighborhood by the same power
+// of two. Divide mantissas separately so even subnormal ticks are safe.
+fn rescale(
+    errors: impl Fn(usize) -> (f64, f64) + Copy,
+    indices: impl Iterator<Item = usize>,
+) -> (f64, impl Fn(usize) -> f64) {
+    let parts = move |i: usize| {
+        let (miss, noise) = errors(i);
+        let (m, a) = libm::frexp(miss);
+        let (n, b) = libm::frexp(noise);
+        (m / n, a - b)
+    };
+    let peak = indices
+        .map(parts)
+        .filter(|p| p.0 != 0.)
+        .map(|p| p.1)
+        .fold(0, i32::max);
+    (libm::scalbn(1., -peak), move |i| {
+        let (m, e) = parts(i);
+        libm::scalbn(m, e - peak)
+    })
+}
+
+fn strike_mean(r: &Range<usize>, error: impl Fn(usize) -> f64) -> f64 {
+    r.clone().map(error).sum::<f64>() / r.len() as f64
+}
+
+// Leave room for two legs per strike, four neighbors and the scale factor.
+fn safe_ratios(errors: &[(f64, f64)]) -> bool {
+    errors
+        .iter()
+        .all(|&(m, n)| m.abs() <= (f64::MAX / 16.) * n.min(1.))
+}
+
+fn reliability(error: f64, scale: f64) -> f64 {
+    if error.abs() / f64::MAX.sqrt() >= scale {
+        (scale / error).powi(2)
+    } else {
+        1. / (1. + (error / scale).powi(2))
+    }
+}
+
+pub(super) fn local_weights(
+    groups: &[(f64, Range<usize>)],
+    errors: &[(f64, f64)],
+    probe_noise: impl Fn(usize) -> f64,
+) -> Vec<f64> {
+    let magnitude = |i: usize| {
+        let (miss, noise) = errors[i];
+        let probe = probe_noise(i);
+        let ratio = noise / probe;
+        if ratio.is_normal() {
+            (miss / noise).abs() * ratio
+        } else {
+            miss.abs() / probe
+        }
+    };
+    let means = groups
+        .iter()
+        .map(|(x, r)| {
+            let mean = safe_ratios(&errors[r.clone()]).then(|| strike_mean(r, magnitude));
+            (*x, r, mean)
+        })
+        .collect::<Vec<_>>();
+    let mut result = Vec::with_capacity(errors.len());
+    for (i, &(_, range, own)) in means.iter().enumerate() {
+        let nearby = nearest_four(&means, i, |g| g.0);
+        let count = nearby.len().max(1) as f64;
+        let sum = nearby.iter().map(|p| p.2).sum::<Option<f64>>();
+        if let Some(sum) = own.and(sum) {
+            let scale = 2.5_f64.hypot(1.5 * (sum / count));
+            result.extend(
+                errors[range.clone()]
+                    .iter()
+                    .map(|(m, n)| reliability(m / n, scale)),
+            );
+            continue;
+        }
+        for j in range.clone() {
+            let indices = std::iter::once(j).chain(nearby.iter().flat_map(|g| g.1.clone()));
+            let pair = |i: usize| {
+                if i == j {
+                    errors[i]
+                } else {
+                    (errors[i].0, probe_noise(i))
+                }
+            };
+            let (unit, error) = rescale(pair, indices);
+            let mean = nearby
+                .iter()
+                .map(|g| strike_mean(g.1, |i| error(i).abs()))
+                .sum::<f64>()
+                / count;
+            result.push(reliability(error(j), (2.5 * unit).hypot(1.5 * mean)));
+        }
+    }
+    result
+}
+
 pub(super) fn weights(
     rows: &[Observation],
     probe: &Curve,
@@ -540,49 +701,34 @@ pub(super) fn weights(
     }
     let residuals = rows
         .iter()
-        .map(|o| o.residual(probe.normalized_call(o.x).to_contract_call(price_scale)) / o.noise)
+        .map(|o| {
+            (
+                o.residual(probe.normalized_call(o.x).to_contract_call(price_scale)),
+                o.noise,
+            )
+        })
         .collect::<Vec<_>>();
     let mut groups = Vec::new();
     let mut start = 0;
     while start < rows.len() {
         let x = rows[start].x;
         let end = start + rows[start..].partition_point(|o| o.x == x);
-        let magnitude = residuals[start..end]
-            .iter()
-            .zip(&rows[start..end])
-            .map(|(e, o)| e.abs() * (o.noise / o.probe_noise()))
-            .sum::<f64>()
-            / (end - start) as f64;
-        groups.push((x, start..end, magnitude));
+        groups.push((x, start..end));
         start = end;
     }
-    let mut result = Vec::with_capacity(rows.len());
-
-    for (i, (x, range, _)) in groups.iter().enumerate() {
-        let lo = i.saturating_sub(4);
-        let hi = (i + 5).min(groups.len());
-        let mut nearby = groups[lo..hi]
-            .iter()
-            .filter(|(k, _, _)| k != x)
-            .collect::<Vec<_>>();
-        nearby.sort_unstable_by(|a, b| (a.0 - x).abs().total_cmp(&(b.0 - x).abs()));
-        nearby.truncate(4);
-        let mean = nearby.iter().map(|p| p.2).sum::<f64>() / nearby.len().max(1) as f64;
-
-        let scale = 2.5_f64.hypot(1.5 * mean);
-        result.extend(
-            residuals[range.clone()]
-                .iter()
-                .map(|e| 1. / (1. + (e / scale).powi(2))),
-        );
-    }
+    let result = local_weights(&groups, &residuals, |i| rows[i].probe_noise());
     // Only same-direction misses at *distinct* adjacent strikes can
     // support releasing curvature. Opposing parity errors cancel.
     let signed = groups
         .iter()
-        .map(|(_, r, _)| {
-            let v = residuals[r.clone()].iter().sum::<f64>() / r.len() as f64;
-            v / v.hypot(1.)
+        .map(|(_, r)| {
+            if safe_ratios(&residuals[r.clone()]) {
+                let v = strike_mean(r, |i| residuals[i].0 / residuals[i].1);
+                return v / v.hypot(1.);
+            }
+            let (unit, error) = rescale(|i| residuals[i], r.clone());
+            let v = strike_mean(r, error);
+            if v == 0. { 0. } else { v / v.hypot(unit) }
         })
         .collect::<Vec<_>>();
     let coherent = signed
@@ -614,7 +760,7 @@ pub(super) fn weights(
     let mut left_weight = 0.;
     let mut left_moment = 0.;
     let mut gap_exposure = 0_f64;
-    for (x, range, _) in &groups {
+    for (x, range) in &groups {
         let mut trust = 0_f64;
         let mut quality = 0_f64;
         let mut weight = 0_f64;
@@ -677,4 +823,77 @@ pub(super) fn weights(
     let shortfall = 1. - smoothstep(liquid, 0., 2. * kernel_area);
     let restored = exposure * (1. - resolution) * shortfall * density_smooth / release;
     (result, baseline + restored)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::ContractSpec;
+    use crate::ExerciseStyle::American;
+    use crate::ExpiryQuotes;
+    use crate::OptionChain;
+    use crate::OptionKind::Call;
+    use crate::OptionKind::Put;
+    use crate::PremiumStyle::FuturesStyle;
+    use crate::PremiumStyle::Upfront;
+    use crate::Quote;
+
+    #[test]
+    fn conflict_limits_neighbor_influence_even_with_a_subnormal_tick() {
+        let errors = [(1., 1.), (20., f64::from_bits(1))];
+        let weights = local_weights(&[(90., 0..1), (100., 1..2)], &errors, |i| [1., 10.][i]);
+        assert!((weights[0] - 15.25 / 16.25).abs() < 1e-15);
+    }
+
+    #[test]
+    fn direct_selection_keeps_executable_pairs_outside_the_listed_otm_range() -> Result<()> {
+        use ResolvedQuoteSelection::All;
+        use ResolvedQuoteSelection::OtmOnly;
+
+        let quotes = vec![
+            Quote::call(80., 20., 21.),
+            Quote::ask_only(Put, 80., 1.),
+            Quote::call(90., 11., 12.),
+            Quote::put(90., 1., 2.),
+            Quote::bid_only(Call, 95., 8.),
+            Quote::bid_only(Put, 95., 3.),
+            Quote::call(110., 1., 2.),
+            Quote::bid_only(Put, 115., 15.),
+            Quote::ask_only(Call, 115., 1.),
+            Quote::put(120., 20., 21.),
+            Quote::ask_only(Put, 130., 31.),
+            Quote::ask_only(Call, 130., 1.),
+        ];
+        let mut expiry = ExpiryQuotes::new(0.25, quotes);
+        expiry.public_forward = Some(100.);
+        for style in [Upfront, FuturesStyle] {
+            let spec = ContractSpec::linear_futures(American, style);
+            let input = OptionChain::new(spec, 0.01, vec![expiry.clone()]);
+            let chain = input.prepare()?;
+            let carry = crate::carry::estimate_carry(&chain, None, &Default::default())?;
+            let upfront = style == Upfront;
+            assert_eq!(
+                selected_rows(&chain, &carry, QuoteSelection::OtmOnly),
+                [
+                    upfront, true, // 80
+                    true, true, // 90
+                    false, true, // 95
+                    true, // 110
+                    upfront, true,  // 115
+                    false, // 120
+                    false, true, // 130
+                ],
+                "{style:?}"
+            );
+            for selection in [QuoteSelection::ContractDefault, QuoteSelection::All] {
+                assert_eq!(selected_rows(&chain, &carry, selection), [true; 12]);
+            }
+            assert_eq!(
+                listed_ranges(&carry, &chain, &[OtmOnly]),
+                [Some((90., 110.))]
+            );
+            assert_eq!(listed_ranges(&carry, &chain, &[All]), [Some((80., 120.))]);
+        }
+        Ok(())
+    }
 }

@@ -234,10 +234,11 @@ impl ExpirySnapshot {
         {
             bail!(UnfoldError::invalid_input("invalid spline breakpoints"));
         }
-        if self.controls.len() != grid.len() + 2
-            || !self.controls.iter().all(|v| v.is_finite())
-            || !self.left_tail_put.is_finite()
-            || !(self.left_tail_alpha > 1. && self.left_tail_alpha.is_finite())
+        if !(self.controls.len() == grid.len() + 2
+            && self.controls.iter().all(|v| v.is_finite())
+            && self.left_tail_put.is_finite()
+            && self.left_tail_alpha > 1.
+            && self.left_tail_alpha.is_finite())
         {
             bail!(UnfoldError::invalid_input("invalid controls or tail"));
         }

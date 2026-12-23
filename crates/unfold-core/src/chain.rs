@@ -649,6 +649,7 @@ impl OptionChain {
     }
 }
 
+#[derive(Clone)]
 pub(crate) struct PreparedExpiry<'a> {
     pub maturity: f64,
     pub label: Option<&'a str>,
@@ -665,6 +666,7 @@ impl PreparedExpiry<'_> {
 }
 
 /// Dense numerical inputs shared by all calibration passes. Labels never index rows.
+#[derive(Clone)]
 pub(crate) struct PreparedChain<'a> {
     pub calendar: DeliveryCalendar,
     pub expiries: Vec<PreparedExpiry<'a>>,
@@ -677,7 +679,6 @@ pub(crate) struct PreparedChain<'a> {
 
 impl PreparedChain<'_> {
     /// Compact a delivery's row indices without losing original error indices.
-    #[cfg_attr(not(test), expect(dead_code))]
     pub(crate) fn delivery_block(&self, members: &[usize]) -> Self {
         assert!(
             !members.is_empty(),
@@ -772,6 +773,18 @@ impl PreparedChain<'_> {
         self.expiries.iter().map(|expiry| expiry.rows.clone())
     }
 
+    pub(crate) fn has_parity_pair(&self, row: &Row) -> bool {
+        row.opposite.is_some_and(|i| {
+            let other = &self.rows[i];
+            if self.spec.is_futures_style_margin() {
+                row.raw_spread().is_some() && other.raw_spread().is_some()
+            } else {
+                (row.bid.is_some() && other.ask.is_some())
+                    || (row.ask.is_some() && other.bid.is_some())
+            }
+        })
+    }
+
     pub(crate) fn min_tick(&self) -> f64 {
         self.rows
             .iter()
@@ -801,6 +814,7 @@ pub(crate) struct StrikePair {
     pub put: usize,
 }
 
+#[derive(Clone, Copy)]
 pub(crate) struct Row {
     pub strike: f64,
     pub kind: OptionKind,
