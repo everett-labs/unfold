@@ -408,6 +408,45 @@ fn standalone_curvature_needs_three_nearby_reliable_strikes() -> Result<()> {
     Ok(())
 }
 
+#[test]
+fn standalone_normal_spread_book_fits_a_consistent_atm_quote_edit() -> Result<()> {
+    // Five call-put pairs with normal 0.10-wide spreads (noise / signal ≈ 1.04).
+    // Raising the ATM call while removing the conflicting put ask must be fitted
+    // inside the edited spread rather than frozen by sparse smoothing.
+    let mut quotes = vec![
+        Quote::call(90.0, 10.55, 10.65),
+        Quote::put(90.0, 0.65, 0.75),
+        Quote::call(95.0, 6.77, 6.87),
+        Quote::put(95.0, 1.82, 1.92),
+        Quote::call(100.0, 3.90, 4.00),
+        Quote::put(100.0, 3.90, 4.00),
+        Quote::call(105.0, 1.99, 2.09),
+        Quote::put(105.0, 6.94, 7.04),
+        Quote::call(110.0, 0.89, 0.99),
+        Quote::put(110.0, 10.79, 10.89),
+    ];
+    let spec = ContractSpec::linear_spot(European);
+    let base = fit(&OptionChain::new(
+        spec,
+        0.01,
+        vec![ExpiryQuotes::new(90.0 / 365.0, quotes.clone())],
+    ))?;
+    quotes[4] = Quote::call(100.0, 4.30, 4.40);
+    quotes[5].ask = None;
+    let edited = fit(&OptionChain::new(
+        spec,
+        0.01,
+        vec![ExpiryQuotes::new(90.0 / 365.0, quotes)],
+    ))?;
+    let e0 = base.expiry(0).unwrap();
+    let e1 = edited.expiry(0).unwrap();
+    let fitted = e1.european_price(Call, 100.0)?;
+    assert!((4.30..=4.40).contains(&fitted), "fitted={fitted}");
+    assert!(e1.european_price(Call, 102.5)? > e0.european_price(Call, 102.5)?);
+    assert!(e1.iv(102.5)?.unwrap() > e0.iv(102.5)?.unwrap());
+    Ok(())
+}
+
 fn sparse_calendar() -> OptionChain {
     let tick = 0.001;
     let slice = |time: f64, strikes: &[f64], bump: f64| {
