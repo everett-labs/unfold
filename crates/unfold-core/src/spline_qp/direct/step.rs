@@ -1167,7 +1167,7 @@ mod tests {
                 .collect(),
         );
         let prev_chain = prev_input.prepare()?;
-        let base = crate::carry::estimate_carry(&prev_chain, None, &CarryConfig::default())?;
+        let base = crate::carry::estimate_carry(&prev_chain, &CarryConfig::default())?;
         let at = base.trial(&prev_chain, 100., vec![100.; 3], vec![0.95; 3], vec![0.; 3])?;
         let df = 5.;
         let dd = (max_a - at.a[0] - at.d[0] * df) / at.f[0];
@@ -1353,11 +1353,11 @@ mod tests {
         let chain = input.prepare()?;
         let mut cfg = FitConfig::default();
         cfg.spline.noise_floor_vp = 0.;
-        let carry = crate::carry::estimate_carry(&chain, None, &cfg.carry)?;
+        let carry = crate::carry::estimate_carry(&chain, &cfg.carry)?;
         let policy = QuoteSelection::OtmOnly;
         let selected = quotes::selected_rows(&chain, &carry, policy);
         let selection = [ResolvedQuoteSelection::OtmOnly];
-        let probe = Probe::fit(&chain, &carry, Direct(policy), &cfg.spline, &selection)?;
+        let probe = Probe::fit(&chain, &carry, policy, &cfg.spline, &selection)?;
         let tol = cfg.spline.solver_tol;
         let steps = cfg.american.min_tree_steps;
         let surface = |s, c| Surface::new(s, c, spec, selection.to_vec(), steps, tol);

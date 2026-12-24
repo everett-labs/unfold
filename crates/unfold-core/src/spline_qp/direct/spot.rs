@@ -93,13 +93,7 @@ impl<'a> Driver<'a> {
         anchor: Option<&'a Surface>,
     ) -> Result<Self> {
         let base = &seed.base;
-        let probe = Probe::fit(
-            chain,
-            base,
-            Direct(cfg.quote_selection),
-            &cfg.spline,
-            selection,
-        )?;
+        let probe = Probe::fit(chain, base, cfg.quote_selection, &cfg.spline, selection)?;
         let pilot = Surface::new(
             probe.solution(),
             base.clone(),
@@ -319,7 +313,7 @@ impl<'a> Driver<'a> {
             };
             let proposal = self
                 .probe
-                .program(self.anchor, None, cuts, &make, Some(&mut step));
+                .program(self.anchor, cuts, &make, Some(&mut step));
             let trial = match proposal {
                 Err(e) if e.kind() == SolverFailure && *spent < budget && trust.damping < 1. => {
                     refresh = true;

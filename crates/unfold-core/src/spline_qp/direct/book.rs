@@ -762,7 +762,7 @@ mod tests {
             assert_eq!(book.rows[2].bid.is_some(), survives);
             let margined = input(FuturesStyle, 0.01, quotes);
             let chain = margined.prepare()?;
-            let unscreened = crate::carry::estimate_carry(&chain, None, &cfg.carry)?;
+            let unscreened = crate::carry::estimate_carry(&chain, &cfg.carry)?;
             let (book, carry) = prepare(&chain, &cfg)?;
             assert_eq!(book.rows[2].bid.unwrap().value(), 5.);
             assert_eq!(carry.interpolate(1.)?, unscreened.interpolate(1.)?);

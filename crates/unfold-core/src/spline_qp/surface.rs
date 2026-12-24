@@ -171,7 +171,7 @@ impl Surface {
 
     /// Resolved rule for reporting strike ranges and scoring quotes. Returns
     /// [`QuoteSelection::ContractDefault`] when the rule varies by delivery.
-    /// The default American futures joint fit uses all listed quotes even
+    /// The default American joint fit considers all listed quotes even
     /// when only OTM quotes are scored.
     pub fn quote_selection(&self) -> QuoteSelection {
         let first = self.quote_selection[0];
@@ -489,7 +489,7 @@ impl Surface {
         solver_tol: f64,
     ) -> Self {
         let input = chain.prepare().unwrap();
-        let carry = crate::carry::estimate_carry(&input, None, &Default::default()).unwrap();
+        let carry = crate::carry::estimate_carry(&input, &Default::default()).unwrap();
         let widths = vec![0.2; curves.len()];
         Self::new(
             SplineSolution {

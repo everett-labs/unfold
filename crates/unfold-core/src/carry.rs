@@ -34,8 +34,6 @@ use crate::error::Result;
 use crate::error::UnfoldError;
 use crate::interpolation::interp_clamped;
 use crate::interpolation::interp_clamped_by;
-use crate::prices::ExercisePremium;
-use crate::prices::ExercisePremiums;
 use crate::spline_qp::ExpirySnapshot;
 use crate::validation::non_negative;
 use crate::validation::positive;
@@ -422,7 +420,7 @@ impl CarryCurve {
     ) -> Result<Self> {
         let groups = chain.calendar.groups();
         if groups.len() == 1 {
-            return estimate_carry_with(chain, None, cfg, paired_only);
+            return estimate_carry_with(chain, cfg, paired_only);
         }
 
         let mut slots = vec![None; chain.expiries.len()];
@@ -437,7 +435,7 @@ impl CarryCurve {
                 }
                 continue;
             }
-            let seed = estimate_carry(&chain.delivery_block(indices), None, cfg)?;
+            let seed = estimate_carry(&chain.delivery_block(indices), cfg)?;
             for (i, &j) in indices.iter().enumerate() {
                 slots[j] = Some((seed.f[i], seed.d[i], seed.a[i], seed.sources[i]));
             }
@@ -552,59 +550,14 @@ impl CarryCurve {
         cfg: &CarryConfig,
         paired_only: bool,
     ) -> Result<Vec<(usize, f64, f64)>> {
-        Ok(
-            parity::collect_with(chain, ExercisePremiums::Unstripped, cfg, paired_only)?
-                .exercise_windows
-                .into_iter()
-                .map(|e| {
-                    let d = (e.spot - e.call.mid.value()) / e.call.strike;
-                    (e.expiry, d, e.put.mid.value() + e.spot - d * e.put.strike)
-                })
-                .collect(),
-        )
-    }
-
-    // Only the spot and prepaid prices participate in the coupled smile step.
-    // Keep the refit's constrained discounts and raw dividend increments.
-    pub(crate) fn with_spot_prices(
-        &self,
-        chain: &PreparedChain<'_>,
-        spot: f64,
-        prepaid: &[f64],
-        cfg: &CarryConfig,
-    ) -> Option<Self> {
-        let schedule = self.dividends.as_ref()?;
-        let mut previous = 0.;
-        let mut steps = Vec::with_capacity(self.times.len());
-        for (j, &t) in self.times.iter().enumerate() {
-            let pv = schedule.cumulative[j];
-            if !(spot > 0. && prepaid[j] > 0.)
-                || pv > joint::dividend_cap(t) * spot
-                || (!cfg.allow_negative_rates && prepaid[j] > joint::prepaid_cap(t) * spot)
-            {
-                return None;
-            }
-            steps.push(pv - previous);
-            previous = pv;
-        }
-        let forwards = prepaid.iter().zip(&self.d).map(|(a, d)| a / d).collect();
-        let estimates = joint::Estimates {
-            spot,
-            prepaid: prepaid.to_vec(),
-            discounts: self.d.clone(),
-            dividend_steps: steps,
-        };
-        // An unrepresentable schedule also disqualifies this trial step.
-        linear_curve(
-            chain,
-            self.times.clone(),
-            self.expiries.clone(),
-            estimates,
-            forwards,
-            self.sources.clone(),
-            Publication::Threshold,
-        )
-        .ok()
+        Ok(parity::collect_with(chain, cfg, paired_only)?
+            .exercise_windows
+            .into_iter()
+            .map(|e| {
+                let d = (e.spot - e.call.mid.value()) / e.call.strike;
+                (e.expiry, d, e.put.mid.value() + e.spot - d * e.put.strike)
+            })
+            .collect())
     }
 
     /// Expiry labels supplied with the quotes, ordered by maturity.
@@ -936,26 +889,13 @@ impl TreeSchedule<'_> {
     }
 }
 
-/// American premiums and the dividend schedule used to compute them.
-#[derive(Clone, Copy)]
-pub(crate) struct ExerciseAdjustment<'a> {
-    pub premiums: &'a [ExercisePremium],
-    pub carry: &'a CarryCurve,
-}
-
-/// Fit the carry curve for one pass. The initial pass uses raw quoted
-/// premiums. Later passes strip the most recent American exercise premium.
-pub(crate) fn estimate_carry(
-    chain: &PreparedChain<'_>,
-    adjustment: Option<ExerciseAdjustment<'_>>,
-    cfg: &CarryConfig,
-) -> Result<CarryCurve> {
-    estimate_carry_with(chain, adjustment, cfg, false)
+/// Estimate carry from raw quotes, seeding the direct fit for American contracts.
+pub(crate) fn estimate_carry(chain: &PreparedChain<'_>, cfg: &CarryConfig) -> Result<CarryCurve> {
+    estimate_carry_with(chain, cfg, false)
 }
 
 fn estimate_carry_with(
     chain: &PreparedChain<'_>,
-    adjustment: Option<ExerciseAdjustment<'_>>,
     cfg: &CarryConfig,
     paired_only: bool,
 ) -> Result<CarryCurve> {
@@ -970,15 +910,8 @@ fn estimate_carry_with(
         return inverse::estimate(chain, expiries, times);
     }
 
-    let premiums = adjustment.map_or(ExercisePremiums::Unstripped, |a| {
-        ExercisePremiums::Adjusted {
-            premiums: a.premiums,
-            carry: a.carry,
-        }
-    });
-    let dividends = adjustment.and_then(|a| a.carry.dividends.as_ref());
-    let data = parity::collect_with(chain, premiums, cfg, paired_only)?;
-    let estimates = joint::fit(&data, &times, chain, cfg, dividends)?;
+    let data = parity::collect_with(chain, cfg, paired_only)?;
+    let estimates = joint::fit(&data, &times, chain, cfg)?;
     let sources = data
         .slices
         .iter()
@@ -1342,133 +1275,6 @@ fn linear_columns(rows: &[ExpirySnapshot]) -> Result<(Vec<f64>, Vec<f64>)> {
         .collect()
 }
 
-/// Use a common secant fraction so curve constraints survive interpolation.
-#[derive(Default)]
-pub(crate) struct CarryStep {
-    previous: Vec<f64>,
-    fraction: f64,
-}
-
-impl CarryCurve {
-    pub(crate) fn cumulative_pv(&self, j: usize) -> f64 {
-        self.dividends.as_ref().map_or(0., |d| d.cumulative[j])
-    }
-}
-
-impl CarryStep {
-    pub fn advance(
-        &mut self,
-        chain: &PreparedChain<'_>,
-        old: &CarryCurve,
-        trial: CarryCurve,
-    ) -> Result<CarryCurve> {
-        let mut delta = Vec::new();
-        // Strike units stay fixed across passes. Spot has one group,
-        // while each futures delivery can use a different price unit.
-        for group in chain.calendar.groups() {
-            let unit = group
-                .slice(&chain.expiries)
-                .iter()
-                .flat_map(|(_, expiry)| &chain.rows[expiry.rows.clone()])
-                .map(|row| row.strike)
-                .fold(0., f64::max);
-            if chain.spec.is_futures() {
-                let j = group.first_expiry();
-                delta.push((trial.f[j] - old.f[j]) / unit);
-            } else {
-                delta.push((trial.s0 - old.s0) / unit);
-                for &j in group.expiries() {
-                    delta.push((trial.a[j] - old.a[j]) / unit);
-                    delta.push((trial.cumulative_pv(j) - old.cumulative_pv(j)) / unit);
-                }
-            }
-        }
-        delta.extend(trial.d.iter().zip(&old.d).map(|(new, old)| new - old));
-        let fraction = secant_fraction(&self.previous, &delta, self.fraction)?;
-        self.previous = delta;
-        self.fraction = fraction;
-        if fraction == 1. {
-            return Ok(trial);
-        }
-        let blend = |a: f64, b: f64| a + fraction * (b - a);
-        let n = trial.times.len();
-        let discounts = (0..n)
-            .map(|j| blend(old.d[j], trial.d[j]))
-            .collect::<Vec<_>>();
-        let (forwards, prepaid) = if chain.spec.is_futures() {
-            let f = (0..n)
-                .map(|j| blend(old.f[j], trial.f[j]))
-                .collect::<Vec<_>>();
-            let a = (0..n).map(|j| f[j] * discounts[j]).collect();
-            (f, a)
-        } else {
-            let a = (0..n)
-                .map(|j| blend(old.a[j], trial.a[j]))
-                .collect::<Vec<_>>();
-            let f = (0..n).map(|j| a[j] / discounts[j]).collect();
-            (f, a)
-        };
-        let dividend_steps = (0..n)
-            .scan(0., |previous, j| {
-                let value = blend(old.cumulative_pv(j), trial.cumulative_pv(j));
-                let step = value - *previous;
-                *previous = value;
-                Some(step)
-            })
-            .collect();
-        let estimates = joint::Estimates {
-            spot: blend(old.s0, trial.s0),
-            prepaid,
-            discounts,
-            dividend_steps,
-        };
-        linear_curve(
-            chain,
-            trial.times,
-            trial.expiries,
-            estimates,
-            forwards,
-            trial.sources,
-            Publication::Threshold,
-        )
-    }
-}
-
-// Both increments need the same scale to preserve their relative lengths.
-fn secant_fraction(previous: &[f64], next: &[f64], accepted: f64) -> Result<f64> {
-    if !next.iter().all(|v| v.is_finite()) {
-        exn::bail!(UnfoldError::solver_failure("nonfinite carry increment"));
-    }
-    let scale = previous
-        .iter()
-        .chain(next)
-        .map(|x| x.abs())
-        .fold(0., f64::max);
-    if scale == 0. {
-        return Ok(1.);
-    }
-    let (mut dot, mut old_norm, mut new_norm) = (0., 0., 0.);
-    for (x, y) in previous.iter().zip(next) {
-        let (x, y) = (x / scale, y / scale);
-        dot += x * y;
-        old_norm += x * x;
-        new_norm += y * y;
-    }
-    if dot >= 0. {
-        return Ok(1.);
-    }
-    let ratio = (old_norm - dot) / (old_norm + new_norm - 2. * dot);
-    if !(ratio > 0. && ratio <= 1.) {
-        exn::bail!(UnfoldError::solver_failure("invalid carry secant ratio"));
-    }
-    // A reversal spans the last accepted displacement, including its damping.
-    let fraction = accepted * ratio;
-    if !(fraction > 0. && fraction <= 1.) {
-        exn::bail!(UnfoldError::solver_failure("invalid carry secant fraction"));
-    }
-    Ok(fraction)
-}
-
 /// The total yield uses A. Adding back cumulative dividend PV gives the
 /// prepaid forward attributable to continuous carry alone.
 fn implied_yields(
@@ -1522,7 +1328,7 @@ mod tests {
         let check = |seed: &CarryCurve, books: &[ExpiryQuotes]| -> Result<()> {
             for indices in [[0, 2], [1, 3]] {
                 let input = OptionChain::new(spec, 0.01, indices.map(|j| books[j].clone()).into());
-                let reference = estimate_carry(&input.prepare()?, None, &cfg)?;
+                let reference = estimate_carry(&input.prepare()?, &cfg)?;
                 for (i, j) in indices.into_iter().enumerate() {
                     assert_eq!(seed.point_at(j), reference.point_at(i));
                     assert_eq!(seed.sources()[j], reference.sources()[i]);
@@ -1573,7 +1379,7 @@ mod tests {
             assert_abs_diff_eq!(prepaid_cap, prepaid, epsilon = 1e-12);
             assert_abs_diff_eq!(dividend_cap, dividend, epsilon = 1e-12);
         }
-        let carry = super::estimate_carry(&chain, None, &cfg)?;
+        let carry = super::estimate_carry(&chain, &cfg)?;
         let forwards = vec![100., 98. / d, 98. / d];
         let trial = carry.trial(&chain, 100., forwards, vec![1., d, d], vec![0., pv, 0.])?;
         assert_abs_diff_eq!(trial.prepaid_forwards().unwrap()[1], 98., epsilon = 1e-12);
@@ -1594,68 +1400,6 @@ mod tests {
                 log_prepaid: vec![spot.ln(); times.len()],
             }
         }
-    }
-
-    #[test]
-    fn carry_reversal_is_independent_of_other_delivery_units() -> crate::Result<()> {
-        let run = |unit: f64| -> crate::Result<[f64; 2]> {
-            let book = |t, scale: f64| {
-                let mut quotes = Vec::new();
-                for (k, call, put) in [(95., 8.9, 4.), (105., 4., 8.9)] {
-                    for mut quote in [
-                        Quote::call(k * scale, (call - 0.01) * scale, (call + 0.01) * scale),
-                        Quote::put(k * scale, (put - 0.01) * scale, (put + 0.01) * scale),
-                    ] {
-                        quote.tick = Some(0.01 * scale);
-                        quotes.push(quote);
-                    }
-                }
-                let mut expiry = ExpiryQuotes::new(t, quotes);
-                expiry.delivery = Some(format!("{t}"));
-                expiry
-            };
-            let spec = ContractSpec::linear_futures(American, Upfront);
-            let input = OptionChain::new(spec, 0.01, vec![book(0.25, 1.), book(0.5, unit)]);
-            let chain = input.prepare()?;
-            let cfg = super::CarryConfig::default();
-            let mut step = super::CarryStep::default();
-            let seed = super::estimate_carry(&chain, None, &cfg)?;
-            let refit = |carry, a, b| {
-                let premiums = [0., a, 0., a, 0., b * unit, 0., b * unit].map(ExercisePremium::new);
-                let adjustment = super::ExerciseAdjustment {
-                    premiums: &premiums,
-                    carry,
-                };
-                super::estimate_carry(&chain, Some(adjustment), &cfg)
-            };
-            // The first delivery reverses as its put premiums fall. The other keeps rising.
-            let first = step.advance(&chain, &seed, refit(&seed, 0.4, 0.1)?)?;
-            let trial = refit(&first, 0.1, 0.2)?;
-            let lower = trial.forwards()[0];
-            let next = step.advance(&chain, &first, trial)?;
-            let a = next.forwards()[0];
-            assert!(lower < a && a < first.forwards()[0]);
-            Ok([a, next.forwards()[1] / unit])
-        };
-        for (a, b) in run(1.)?.into_iter().zip(run(10_000.)?) {
-            assert_abs_diff_eq!(a, b, epsilon = 1e-6);
-        }
-        Ok(())
-    }
-
-    #[test]
-    fn carry_reversal_preserves_relative_step_lengths_at_extreme_scales() -> crate::Result<()> {
-        assert_eq!(super::secant_fraction(&[1.], &[-1e-18], 1.)?, 1.);
-        assert_eq!(super::secant_fraction(&[1.], &[-1e-18], 0.5)?, 0.5);
-        assert_eq!(super::secant_fraction(&[1.], &[0.5], 0.5)?, 1.);
-        for scale in [1e-200, 1., 1e200] {
-            assert_abs_diff_eq!(
-                super::secant_fraction(&[scale, 2. * scale], &[-2. * scale, -4. * scale], 1.)?,
-                1. / 3.,
-                epsilon = 1e-15
-            );
-        }
-        Ok(())
     }
 
     #[test]

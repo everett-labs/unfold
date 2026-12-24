@@ -12,11 +12,9 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//! Calibration prices in order of conversion. Raw and European prices are in
-//! contract units. Only European prices can enter normalized call coordinates.
+//! Contract prices and normalized call coordinates for calibration.
 
 use crate::american::ExerciseFloor;
-use crate::carry::CarryCurve;
 use crate::chain::OptionKind;
 use crate::chain::Row;
 
@@ -24,40 +22,12 @@ use crate::chain::Row;
 pub(crate) struct ExercisePremium(f64);
 
 impl ExercisePremium {
-    pub const ZERO: Self = Self(0.0);
-
     pub fn new(value: f64) -> Self {
         Self(value)
     }
 
     pub fn value(self) -> f64 {
         self.0
-    }
-}
-
-/// An initial pass and a fitted pass with zero premiums use different screens.
-/// Stripped premiums are indexed by the original, unfiltered rows.
-#[derive(Clone, Copy)]
-pub(crate) enum ExercisePremiums<'a> {
-    Unstripped,
-    Adjusted {
-        premiums: &'a [ExercisePremium],
-        carry: &'a CarryCurve,
-    },
-}
-
-impl ExercisePremiums<'_> {
-    pub fn floor(self, j: usize) -> Option<ExerciseFloor> {
-        match self {
-            Self::Unstripped => None,
-            Self::Adjusted { carry, .. } => Some(ExerciseFloor::new(carry, j)),
-        }
-    }
-    pub fn at(self, row: usize) -> ExercisePremium {
-        match self {
-            Self::Unstripped => ExercisePremium::ZERO,
-            Self::Adjusted { premiums, .. } => premiums[row],
-        }
     }
 }
 
@@ -110,8 +80,13 @@ impl RawPrice {
         self.0
     }
 
-    pub fn strip_exercise(self, premium: ExercisePremium) -> EuropeanPrice {
-        EuropeanPrice((self.0 - premium.value()).max(0.0))
+    /// The preliminary curve uses raw prices as European proxies.
+    /// Convert puts by put-call parity c - p = 1 - x.
+    pub fn pilot_call(self, kind: OptionKind, scale: f64, x: f64) -> NormalizedCall {
+        NormalizedCall(match kind {
+            OptionKind::Call => self.0 / scale,
+            OptionKind::Put => self.0 / scale + (1.0 - x),
+        })
     }
 }
 
@@ -135,23 +110,6 @@ impl RawSpread {
             bid: self.bid.value() - other.ask.value(),
             ask: self.ask.value() - other.bid.value(),
         }
-    }
-}
-
-#[derive(Clone, Copy)]
-pub(crate) struct EuropeanPrice(f64);
-
-impl EuropeanPrice {
-    pub fn value(self) -> f64 {
-        self.0
-    }
-
-    /// Convert puts by put-call parity c - p = 1 - x.
-    pub fn to_normalized_call(self, kind: OptionKind, scale: f64, x: f64) -> NormalizedCall {
-        NormalizedCall(match kind {
-            OptionKind::Call => self.0 / scale,
-            OptionKind::Put => self.0 / scale + (1.0 - x),
-        })
     }
 }
 
