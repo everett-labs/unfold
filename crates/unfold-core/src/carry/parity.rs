@@ -650,10 +650,20 @@ fn group_support(
     left.min(right).min(smoothstep(votes, 2.0, 3.0))
 }
 
+#[cfg(test)]
 pub(super) fn collect(
     chain: &PreparedChain<'_>,
     premiums: ExercisePremiums<'_>,
     cfg: &CarryConfig,
+) -> Result<ParityData> {
+    collect_with(chain, premiums, cfg, false)
+}
+
+pub(super) fn collect_with(
+    chain: &PreparedChain<'_>,
+    premiums: ExercisePremiums<'_>,
+    cfg: &CarryConfig,
+    paired_only: bool,
 ) -> Result<ParityData> {
     let screens: Vec<_> = chain
         .expiries
@@ -754,7 +764,7 @@ pub(super) fn collect(
     };
     Ok(ParityData {
         exercise_bounds: exercise_bounds(chain, &slices),
-        exercise_windows: exercise_windows(chain, &slices),
+        exercise_windows: exercise_windows(chain, &slices, paired_only),
         slices,
         spot_scale,
         fixed_spot,
@@ -772,7 +782,11 @@ pub(super) struct ExerciseWindow {
     pub confidence: f64,
 }
 
-fn exercise_windows(chain: &PreparedChain<'_>, slices: &[ParitySlice]) -> Vec<ExerciseWindow> {
+fn exercise_windows(
+    chain: &PreparedChain<'_>,
+    slices: &[ParitySlice],
+    paired_only: bool,
+) -> Vec<ExerciseWindow> {
     if chain.expiries.len() < 3 || !chain.spec.is_american() || chain.spec.is_futures() {
         return Vec::new();
     }
@@ -785,6 +799,7 @@ fn exercise_windows(chain: &PreparedChain<'_>, slices: &[ParitySlice]) -> Vec<Ex
             chain.rows[range]
                 .iter()
                 .filter(|r| r.kind.intrinsic(spot, r.strike) > 0. && r.raw_spread().is_some())
+                .filter(|r| !paired_only || chain.has_parity_pair(r))
                 .map(|r| (r.strike.to_bits(), r))
                 .collect::<HashMap<_, _>>()
         })

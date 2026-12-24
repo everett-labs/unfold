@@ -377,6 +377,25 @@ fn exercise_wings_require_persistence_on_both_sides() -> Result<()> {
     assert_eq!(events.len(), 1, "{carry:?}");
     assert!((events[0].present_value - 2.).abs() < 0.1, "{carry:?}");
     assert!((carry.interpolate(0.375)?.discount_factor.unwrap() - 0.99).abs() < 0.002);
+    // A bare ITM wing is excluded by explicit OTM selection. Executable
+    // opposite offers restore the same exercise evidence on both wings.
+    let otm = FitConfig {
+        quote_selection: QuoteSelection::OtmOnly,
+        ..cfg.clone()
+    };
+    let excluded = fit_spot_direct(&input, &otm)?;
+    assert!(excluded.carry().dividends().unwrap().is_empty());
+    let mut paired = input.clone();
+    for expiry in &mut paired.expiries {
+        for k in [80., 90.] {
+            expiry.quotes.push(Quote::ask_only(Put, k, 1.));
+            expiry.quotes.push(Quote::ask_only(Call, 200. - k, 1.));
+        }
+    }
+    let restored = fit_spot_direct(&paired, &otm)?;
+    let restored_events = restored.carry().dividends().unwrap();
+    assert_eq!(restored_events.len(), 1);
+    assert!((restored_events[0].present_value - 2.).abs() < 0.1);
     let later = input.expiries[2]
         .quotes
         .iter_mut()
