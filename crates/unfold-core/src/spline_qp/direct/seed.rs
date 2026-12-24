@@ -273,17 +273,6 @@ fn supported(points: &[Parity], f: f64) -> bool {
     near.clone().any(|p| p.pair.strike < f) && near.any(|p| p.pair.strike > f)
 }
 
-fn smooth(at: &CarryCurve, tick: f64) -> bool {
-    let n = at.f.len();
-    let drift = (at.f[n - 1] / at.s0).ln() / at.times[n - 1].max(1e-9);
-    n >= 3
-        && at
-            .times
-            .iter()
-            .zip(&at.f)
-            .all(|(&t, &f)| (at.s0 * (drift * t).exp() - f).abs() <= (0.003 * at.s0).max(4. * tick))
-}
-
 // A front cash event needs early exercise evidence. A forward below spot
 // alone is also consistent with a continuous yield.
 fn front_window_anchored(
@@ -361,50 +350,169 @@ fn huber(x: f64) -> f64 {
     if a <= 1. { 0.5 * a * a } else { a - 0.5 }
 }
 
-// Compare parity at the same strike across time. The front interval
-// supplies the reference slope when there are only two expiries.
-fn cash_evidence(books: &[Vec<Parity>], at: &CarryCurve, j: usize) -> bool {
+// When too few strikes coincide, compare the levels where calls and puts
+// cross. A broad local line screens isolated errors before the narrow fit.
+fn local_crossing(points: &[Parity], f: f64) -> Option<(f64, f64)> {
+    let mut near = points
+        .iter()
+        .copied()
+        .filter(|p| p.width <= (0.02 * f).max(4. * p.tick))
+        .collect::<Vec<_>>();
+    near.sort_by(|a, b| {
+        (a.pair.strike - f)
+            .abs()
+            .total_cmp(&(b.pair.strike - f).abs())
+    });
+    near.truncate(9);
+    if near.len() < 3 {
+        return None;
+    }
+    let (centre, slope, scatter) = book::line(&near, f);
+    near.retain(|p| {
+        let dx = p.pair.strike - f;
+        (p.y - centre - slope * dx).abs() <= p.width.hypot(2. * p.tick).hypot(3. * scatter)
+    });
+    let mut sides = [0; 2];
+    near.retain(|p| {
+        let n = &mut sides[usize::from(p.pair.strike > f)];
+        *n += 1;
+        *n <= 2
+    });
+    if sides.contains(&0) || near.len() < 3 || !supported(points, f) {
+        return None;
+    }
+    let (centre, slope, scatter) = book::line(&near, f);
+    let price = f + (centre - f) / (1. - slope);
+    let error = median(
+        &mut near
+            .iter()
+            .map(|p| (p.width / 12_f64.sqrt()).hypot(p.tick))
+            .collect::<Vec<_>>(),
+    )
+    .hypot(scatter)
+        / (near.len() as f64).sqrt();
+    (slope.abs() < 0.5 && price.is_finite() && price > 0.).then_some((price, error))
+}
+
+fn crossing_drop(books: &[Vec<Parity>], at: &CarryCurve, j: usize) -> bool {
+    let Some(next) = books.get(j + 1) else {
+        return false;
+    };
+    let Some((fa, x)) = local_crossing(&books[j - 1], at.f[j - 1]) else {
+        return false;
+    };
+    let Some((fb, y)) = local_crossing(&books[j], at.f[j]) else {
+        return false;
+    };
+    let Some((fc, z)) = local_crossing(next, at.f[j + 1]) else {
+        return false;
+    };
+    let (a, b, c) = (at.d[j - 1] * fa, at.d[j] * fb, at.d[j + 1] * fc);
+    let (x, y, z) = (at.d[j - 1] * x, at.d[j] * y, at.d[j + 1] * z);
+    let ratio = elapsed(&at.times, j) / elapsed(&at.times, j + 1);
+    let drop = a - b + (c - b) * ratio;
+    let noise = x.hypot(y * (1. + ratio)).hypot(z * ratio);
+    a > b && drop > 3. * noise
+}
+
+// Compare prepaid parity at the same strike across time. Reliable
+// intervals at the same strike supply the reference yield slope so
+// strike-dependent exercise bias cancels; when none exist, use the
+// front interval only if the front expiry itself is well supported.
+fn cash_evidence(
+    chain: &PreparedChain<'_>,
+    books: &[Vec<Parity>],
+    at: &CarryCurve,
+    support: &[bool],
+    j: usize,
+) -> Option<f64> {
     let dt = elapsed(&at.times, j);
+    let level = |k: usize, p: &Parity| {
+        let c = chain.rows[p.pair.call].raw_spread()?;
+        let put = chain.rows[p.pair.put].raw_spread()?;
+        Some((
+            at.d[k] * p.pair.strike + c.midpoint().value() - put.midpoint().value(),
+            (c.width() + put.width()) * 0.5,
+        ))
+    };
     let mut drops = vec![];
-    for p in books[j].iter().filter(|p| reliable(p, at.f[j])) {
-        let k = p.pair.strike;
-        let matched = |i: usize| {
-            let b = &books[i];
-            b.binary_search_by(|a| a.pair.strike.total_cmp(&k))
-                .ok()
-                .map(|l| b[l])
-        };
-        let Some(prev) = matched(j - 1).filter(|a| reliable(a, at.f[j - 1])) else {
+    let mut right_drops = vec![];
+    for p in &books[j - 1] {
+        let strike = p.pair.strike;
+        if (strike - at.f[j - 1]).abs() > 0.08 * at.f[j - 1] {
+            continue;
+        }
+        let Some((a, u)) = level(j - 1, p) else {
             continue;
         };
-        let mut rates = (1..books.len())
-            .filter(|&i| i != j)
+        if a <= 0. {
+            continue;
+        }
+        let matched = |i: usize| {
+            let b = &books[i];
+            b.binary_search_by(|q| q.pair.strike.total_cmp(&strike))
+                .ok()
+                .and_then(|l| level(i, &b[l]))
+        };
+        let mut rates = (1..at.f.len())
+            .filter(|&i| i != j && support[i - 1] && support[i])
             .filter_map(|i| {
-                let a = matched(i - 1).filter(|q| reliable(q, at.f[i - 1]))?;
-                let b = matched(i).filter(|q| reliable(q, at.f[i]))?;
-                Some((b.y - a.y) / elapsed(&at.times, i))
+                let (x, _) = matched(i - 1)?;
+                let (y, _) = matched(i)?;
+                (x > 0. && y > 0.).then(|| (y / x).ln() / elapsed(&at.times, i))
             })
             .collect::<Vec<_>>();
         if rates.is_empty() {
-            rates.push((at.f[0] - at.s0) / at.times[0].max(1e-9));
+            if !support[0] {
+                continue;
+            }
+            rates.push((at.a[0] / at.s0).ln() / at.times[0].max(1e-9));
         }
         // With two reference intervals, another cash drop can depress the lower slope.
         rates.sort_by(f64::total_cmp);
-        let drop = prev.y + dt * rates[rates.len() / 2] - p.y;
-        let scale = p
-            .width
-            .hypot(prev.width)
-            .hypot(p.tick + prev.tick)
-            .max(0.001 * at.s0);
-        drops.push((drop, scale));
+        let log_slope = rates[rates.len() / 2].min(0.);
+        let mut diffs = vec![];
+        let mut widths = vec![];
+        for (k, &supported) in support
+            .iter()
+            .enumerate()
+            .take((j + 3).min(at.f.len()))
+            .skip(j)
+        {
+            if k > j && (at.times[k] - at.times[j - 1] > 0.05 || !supported) {
+                break;
+            }
+            if let Some((b_level, v)) = matched(k) {
+                let span = (at.times[k] - at.times[j - 1]).max(dt);
+                diffs.push(a * (span * log_slope).exp() - b_level);
+                widths.push(u.hypot(v).max(p.tick).max(0.0005 * at.s0));
+            }
+        }
+        if !diffs.is_empty() {
+            let diff = median(&mut diffs);
+            let width = median(&mut widths);
+            if strike >= at.f[j] {
+                right_drops.push((diff, width));
+            }
+            drops.push((diff, width));
+        }
     }
-    corroborated(drops)
+    if drops.len() < 3 {
+        return crossing_drop(books, at, j).then_some(at.a[j - 1] - at.a[j]);
+    }
+    // Call early-exercise decay after a preceding dividend affects only ITM
+    // calls (K < F), whereas a genuine cash payment shifts both wings.
+    if right_drops.len() >= 2 {
+        let right_jump = median(&mut right_drops.iter().map(|p| p.0).collect::<Vec<_>>());
+        if right_jump <= 0. {
+            return None;
+        }
+    }
+    let jump = median(&mut drops.iter().map(|p| p.0).collect::<Vec<_>>());
+    corroborated(drops).then_some(jump)
 }
 
 fn corroborated(mut drops: Vec<(f64, f64)>) -> bool {
-    if drops.len() < 3 {
-        return false;
-    }
     let jump = median(&mut drops.iter().map(|p| p.0).collect::<Vec<_>>());
     if jump <= 0. {
         return false;
@@ -522,8 +630,7 @@ pub(super) fn spot_seed(
     let n = raw.f.len();
     let tick = chain.min_tick();
     let books = (0..n).map(|j| book::parity(chain, j)).collect::<Vec<_>>();
-    let (mut pilot, support) = crossings(chain, raw, cfg, &books)?;
-    let dense = !cfg.allow_negative_rates && n >= 4 && support.iter().all(|&s| s);
+    let (pilot, support) = crossings(chain, raw, cfg, &books)?;
     let mut spot = pilot.s0;
     let front = pilot.a[0];
     let paired_only = fit_cfg.quote_selection == crate::QuoteSelection::OtmOnly;
@@ -535,6 +642,89 @@ pub(super) fn spot_seed(
     let plateau = plateau_expiries.iter().any(|&p| p);
     let mut h = vec![0_f64; n];
     let mut allowed = vec![false; n];
+    let pair_uncertainty = (0..n)
+        .map(|j| {
+            let mut near = books[j]
+                .iter()
+                .map(|p| ((p.pair.strike - pilot.f[j]).abs(), p.width))
+                .collect::<Vec<_>>();
+            near.sort_by(|a, b| a.0.total_cmp(&b.0));
+            if near.len() < 3 {
+                return f64::INFINITY;
+            }
+            let mut widths = near.iter().take(5).map(|x| x.1).collect::<Vec<_>>();
+            0.5 * median(&mut widths)
+        })
+        .collect::<Vec<_>>();
+    let base_uncertainty = (0.0005 * spot).max(4. * tick);
+    for j in 1..n {
+        let pair_noise = pair_uncertainty[j].hypot(pair_uncertainty[j - 1]);
+        let two_wings = n <= 5
+            && chain.spot_ref.is_some()
+            && pair_noise > 0.001 * spot
+            && j + 1 < n
+            && [OptionKind::Call, OptionKind::Put].into_iter().all(|kind| {
+                chain.rows[chain.expiries[j].rows.clone()]
+                    .iter()
+                    .filter(|r| {
+                        r.kind == kind
+                            && kind.intrinsic(spot, r.strike) > 0.
+                            && r.raw_spread().is_some()
+                            && r.opposite.is_none_or(|i| chain.rows[i].bid.is_none())
+                    })
+                    .count()
+                    >= 2
+            })
+            && chain.rows[chain.expiries[j].rows.clone()].iter().any(|r| {
+                r.kind.intrinsic(spot, r.strike) > 0.
+                    && chain.rows[chain.expiries[j + 1].rows.clone()]
+                        .iter()
+                        .any(|q| q.kind == r.kind && q.strike == r.strike)
+            });
+        let drop = pilot.a[j - 1] - pilot.a[j];
+        let floor = base_uncertainty.max(pair_noise).max(0.10 * h[j - 1]);
+        let supported_drop = !two_wings && support[j - 1] && support[j] && drop > floor;
+        if supported_drop {
+            if let Some(excess) = cash_evidence(chain, &books, &pilot, &support, j) {
+                if excess > floor {
+                    allowed[j] = true;
+                    // Only give a strong nonzero prior when the raw forward itself drops;
+                    // prepaid-only drops (H < r*F*dt) enter selection with zero prior
+                    // so sparse selection can separate true payments from exercise decay.
+                    let raw_drop = pilot.d[j] * (pilot.f[j - 1] - pilot.f[j]);
+                    if raw_drop > floor {
+                        h[j] = drop.min(excess.max(0.));
+                    }
+                }
+            }
+        }
+    }
+    if n >= 4 && !cfg.allow_negative_rates {
+        for j in 1..n - 2 {
+            if h[j] > 0. || h[j - 1] > 0. || !support[j - 1] || !support[j + 1] || !support[j + 2] {
+                continue;
+            }
+            if pilot.times[j + 2] - pilot.times[j - 1] > 0.05 {
+                continue;
+            }
+            let post = pilot.a[j + 1].midpoint(pilot.a[j + 2]);
+            let drop = pilot.a[j - 1] - post;
+            let floor = base_uncertainty.max(
+                pair_uncertainty[j - 1].hypot(pair_uncertainty[j + 1].min(pair_uncertainty[j + 2])),
+            );
+            if drop > floor
+                && pilot.a[j - 1] > pilot.a[j]
+                && pilot.a[j - 1] > pilot.a[j + 1]
+                && cash_evidence(chain, &books, &pilot, &support, j)
+                    .is_some_and(|excess| excess > floor)
+            {
+                allowed[j] = true;
+                h[j] = drop.min(0.04 * spot);
+            }
+        }
+    }
+    let mut f = pilot.f;
+    let mut d = pilot.d;
     let mut later = (1..n)
         .filter(|&k| support[k - 1] && support[k])
         .map(|k| (pilot.a[k] / pilot.a[k - 1]).ln() / elapsed(&pilot.times, k))
@@ -551,70 +741,50 @@ pub(super) fn spot_seed(
         }
     } else if n > 1 && support[0] && !cfg.allow_negative_rates {
         if let Some((before, after)) =
-            front_window_unanchored(chain, pilot.f[0], cfg.max_rate * pilot.times[0])
+            front_window_unanchored(chain, f[0], cfg.max_rate * pilot.times[0])
         {
             let front_excess = before * (yield_rate * pilot.times[0]).exp() - after;
             if front_excess > (4. * tick).max(0.0005 * before) {
                 spot = before;
                 h[0] = before - after;
-                pilot.f[0] = after / pilot.d[0];
-                pilot.a[0] = after;
+                f[0] = after / d[0];
                 allowed[0] = true;
             }
         }
     }
-    let is_smooth = !plateau && smooth(&pilot, tick);
-    let mut trend = slopes(&pilot);
-    let drift = if trend.is_empty() {
-        0.
-    } else {
-        median(&mut trend)
-    };
-    let separate = dense && h[0] == 0.;
-    let growth = if separate { drift.max(0.) } else { 0. };
-    let uncertainty = (0.001 * spot).max(4. * tick);
-    if !is_smooth {
-        for j in 1..n {
-            let dt = elapsed(&pilot.times, j);
-            let drop = pilot.d[j] * (pilot.f[j - 1] * (growth * dt).exp() - pilot.f[j]);
-            let supported_drop = support[j - 1] && support[j] && drop > 4. * tick;
-            if supported_drop && cash_evidence(&books, &pilot, j) {
-                allowed[j] = true;
-                if drop > uncertainty {
-                    h[j] = drop;
-                }
-            }
-        }
-    }
-    // Once multiple drops are independently supported, use the remaining
-    // intervals to restore financing to their sizes without adding events.
-    if separate && !plateau && drift < 0. && h.iter().filter(|&&v| v > 0.).count() > 1 {
-        let mut clean = slopes(&pilot)
-            .into_iter()
-            .zip(&h[1..])
-            .filter_map(|(s, &v)| (v == 0.).then_some(s))
+    // When multiple drops drag the initial financing rate to zero (d == 1),
+    // use the remaining supported intervals to restore financing to their sizes.
+    if !cfg.allow_negative_rates
+        && !plateau
+        && n >= 4
+        && h[0] == 0.
+        && d.iter().all(|&v| v >= 1. - 1e-9)
+        && h.iter().filter(|&&v| v > 0.).count() > 1
+    {
+        let mut clean = (1..n)
+            .filter(|&j| support[j - 1] && support[j] && h[j] == 0.)
+            .map(|j| (f[j] / f[j - 1]).ln() / elapsed(&pilot.times, j))
             .collect::<Vec<_>>();
         if !clean.is_empty() {
-            let growth = median(&mut clean).max(0.);
+            let growth = median(&mut clean).clamp(0., cfg.max_rate);
             for (j, v) in h.iter_mut().enumerate().skip(1) {
                 if *v > 0. {
                     let dt = elapsed(&pilot.times, j);
-                    *v = pilot.d[j] * (pilot.f[j - 1] * (growth * dt).exp() - pilot.f[j]);
+                    *v = v.max(d[j] * (f[j - 1] * (growth * dt).exp() - f[j]));
                 }
             }
         }
     }
-    let mut f = pilot.f;
-    let mut d = pilot.d;
     // With several drops, the median growth can miss even the front
     // financing rate. Preserve a supported, cash-free front crossing.
     if !plateau
         && !cfg.allow_negative_rates
+        && n <= 5
         && support[0]
         && h[0] == 0.
         && h.iter().any(|&v| v > 0.)
     {
-        let rate = (f[0] / spot).ln() / pilot.times[0];
+        let rate = ((f[0] / spot).ln() / pilot.times[0]).clamp(0., cfg.max_rate);
         for (v, &t) in d.iter_mut().zip(&pilot.times) {
             *v = v.min((-rate * t).exp());
         }
@@ -652,12 +822,11 @@ pub(super) fn spot_seed(
     }
     let base = raw.trial(chain, spot, f, d, h)?;
     let cash = base.dividend_pv_steps().unwrap();
-    let has_cash = cash.iter().any(|&v| v > 0.);
     for (a, &pv) in allowed.iter_mut().zip(cash) {
-        *a = pv > 0. || (!dense && *a);
+        *a |= pv > 0.;
     }
     // Only discrete selection pins prepaid plus cumulative cash to spot.
-    let continuous = !allowed.iter().any(|&a| a) || (dense && !has_cash);
+    let continuous = !allowed.iter().any(|&a| a);
     if continuous {
         allowed.fill(false);
     }
