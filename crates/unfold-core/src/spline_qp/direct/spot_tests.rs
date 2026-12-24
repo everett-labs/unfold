@@ -545,3 +545,108 @@ fn wide_reference_cannot_turn_continuous_yield_into_cash() -> Result<()> {
     assert!(fit_spot_direct(&input, &cfg).is_err_and(|e| e.kind() == SolverFailure));
     Ok(())
 }
+
+#[test]
+fn mid_price_chain_with_ten_cent_spreads_recovers_dividend() -> Result<()> {
+    // Routine $0.10 two-sided spreads on a $55 underlying have pair width
+    // 0.141 > 0.002 * 55 = 0.11 and must still detect genuine cash events
+    // without falsely firing on continuous yield.
+    let build = |q_yield: f64, cash: &[(f64, f64)]| {
+        let market = Market {
+            spot: 55.,
+            rate: 0.05,
+            yield_rate: q_yield,
+            sigma: 0.22,
+            cash,
+        };
+        let expiries = TIMES
+            .iter()
+            .map(|&t| {
+                let mut quotes = vec![];
+                for k in (47..=63).step_by(1) {
+                    let k = f64::from(k);
+                    for kind in [Call, Put] {
+                        let v = market.price(kind, k, t);
+                        let make = if kind == Call {
+                            Quote::call
+                        } else {
+                            Quote::put
+                        };
+                        quotes.push(if v > 0.05 {
+                            make(k, v - 0.05, v + 0.05)
+                        } else {
+                            Quote::ask_only(kind, k, v + 0.10)
+                        });
+                    }
+                }
+                ExpiryQuotes::new(t, quotes)
+            })
+            .collect();
+        OptionChain::new(ContractSpec::linear_spot(American), 0.01, expiries)
+    };
+    let cfg = FitConfig::default();
+    let discrete = build(0., &[(0.2, 0.60)]);
+    let fit = fit_spot_direct(&discrete, &cfg)?;
+    let events = fit.carry().dividends().unwrap();
+    assert_eq!(events.len(), 1, "{events:?}");
+    assert_eq!((events[0].earliest, events[0].latest), (0.1, 0.3));
+    assert!((events[0].estimated_cash - 0.60).abs() < 0.12, "{events:?}");
+
+    let smooth = build(0.02, &[]);
+    let control = fit_spot_direct(&smooth, &cfg)?;
+    assert!(control.carry().dividends().unwrap().is_empty());
+    Ok(())
+}
+
+#[test]
+fn unanchored_front_window_recovers_dividend_without_spot_ref() -> Result<()> {
+    // Without spot_ref, opposite deep-ITM exercise plateaus (K + C vs K - P)
+    // identify a cash payment before the first listed expiry.
+    let build = |q_yield: f64, cash: &[(f64, f64)]| {
+        let market = Market {
+            spot: 100.,
+            rate: 0.03,
+            yield_rate: q_yield,
+            sigma: 0.18,
+            cash,
+        };
+        let expiries = [0.02, 0.25, 0.50]
+            .iter()
+            .map(|&t| {
+                let mut quotes = vec![];
+                for k in (80..=120).step_by(2) {
+                    let k = f64::from(k);
+                    for kind in [Call, Put] {
+                        let v = market.price(kind, k, t);
+                        let make = if kind == Call {
+                            Quote::call
+                        } else {
+                            Quote::put
+                        };
+                        quotes.push(if v > 0.005 {
+                            make(k, v - 0.005, v + 0.005)
+                        } else {
+                            Quote::ask_only(kind, k, v + 0.01)
+                        });
+                    }
+                }
+                ExpiryQuotes::new(t, quotes)
+            })
+            .collect();
+        OptionChain::new(ContractSpec::linear_spot(American), 0.01, expiries)
+    };
+    let cfg = FitConfig::default();
+    let discrete = build(0., &[(0.01, 2.50)]);
+    let fit = fit_spot_direct(&discrete, &cfg)?;
+    let carry = fit.carry();
+    let events = carry.dividends().unwrap();
+    assert_eq!(events.len(), 1, "{events:?}");
+    assert_eq!((events[0].earliest, events[0].latest), (0., 0.02));
+    assert!((events[0].estimated_cash - 2.50).abs() < 0.20, "{events:?}");
+    assert!((carry.spot().unwrap() - 100.).abs() < 0.20, "{carry:?}");
+
+    let smooth = build(0.05, &[]);
+    let control = fit_spot_direct(&smooth, &cfg)?;
+    assert!(control.carry().dividends().unwrap().is_empty());
+    Ok(())
+}

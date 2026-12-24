@@ -41,7 +41,10 @@ pub(super) fn fit(
             cuts,
             spent,
         )?;
-        if seed.continuous || cfg.american.max_iterations - *spent < 2 {
+        if seed.continuous
+            || cfg.american.max_iterations - *spent < 2
+            || (chain.expiries.len() > 5 && !seed::supported_term(chain, &seed.base))
+        {
             return Ok(selected);
         }
         driver.polish(selected, seed.plateau, restart, cuts, spent)

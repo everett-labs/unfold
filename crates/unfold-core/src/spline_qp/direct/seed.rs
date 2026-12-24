@@ -29,47 +29,217 @@ fn elapsed(times: &[f64], j: usize) -> f64 {
     (times[j] - j.checked_sub(1).map_or(0., |i| times[i])).max(1e-9)
 }
 
+pub(super) fn supported_term(chain: &PreparedChain<'_>, base: &CarryCurve) -> bool {
+    let n = base.f.len();
+    base.dividends.is_some()
+        && n >= 4
+        && (0..n).all(|j| {
+            let f = base.f[j];
+            [-1., 1.].into_iter().all(|side| {
+                chain.pairs[j]
+                    .iter()
+                    .filter(|p| {
+                        let Some((a, b)) = chain.rows[p.call]
+                            .raw_spread()
+                            .zip(chain.rows[p.put].raw_spread())
+                        else {
+                            return false;
+                        };
+                        side * (p.strike - f) > 0.
+                            && (p.strike - f).abs() < 0.15 * f
+                            && a.width() + b.width() <= 0.0025 * f
+                    })
+                    .take(4)
+                    .count()
+                    == 4
+            })
+        })
+}
+
 pub(super) fn slopes(at: &CarryCurve) -> Vec<f64> {
     (1..at.f.len())
         .map(|j| (at.f[j] / at.f[j - 1]).ln() / elapsed(&at.times, j))
         .collect()
 }
 
-fn crossing(points: &[Parity], fallback: f64) -> Option<(f64, f64)> {
-    let mut tight_points = points
+fn crossing(points: &[Parity], fallback: f64, zero_cross: bool) -> Option<(f64, Option<f64>)> {
+    let mut candidates = points
         .iter()
-        .filter(|p| p.width <= (0.002 * fallback).max(4. * p.tick))
+        .filter(|p| p.width <= (0.02 * fallback).max(4. * p.tick))
         .copied()
         .collect::<Vec<_>>();
-    if tight_points.len() < 3 {
+    if candidates.len() < 3 {
+        if !zero_cross || points.len() < 3 {
+            return None;
+        }
+        candidates = points.to_vec();
+    }
+    candidates.sort_by(|a, b| {
+        if zero_cross {
+            (a.pair.strike - fallback)
+                .abs()
+                .total_cmp(&(b.pair.strike - fallback).abs())
+        } else {
+            (a.y - a.pair.strike)
+                .abs()
+                .total_cmp(&(b.y - b.pair.strike).abs())
+        }
+    });
+    let near = &candidates[..candidates.len().min(9)];
+    let (line_centre, raw_slope, _) = book::line(near, fallback);
+    let f = if zero_cross {
+        let slope = raw_slope.clamp(-0.3, 0.3);
+        let mut implied = near
+            .iter()
+            .map(|p| (p.y - slope * p.pair.strike) / (1. - slope))
+            .collect::<Vec<_>>();
+        let centre = median(&mut implied);
+        let mut clean = near
+            .iter()
+            .copied()
+            .filter(|p| {
+                (p.y - centre - slope * (p.pair.strike - centre)).abs()
+                    < 0.002 * centre.abs() + 3. * p.tick + p.width
+            })
+            .collect::<Vec<_>>();
+        clean.sort_by(|a, b| a.pair.strike.total_cmp(&b.pair.strike));
+        if near.len() > 3 {
+            clean
+                .windows(2)
+                .find_map(|w| {
+                    let (a, b) = (w[0], w[1]);
+                    let (x, y) = (a.y - a.pair.strike, b.y - b.pair.strike);
+                    if x >= 0. && y < 0. {
+                        Some(a.pair.strike + x * (b.pair.strike - a.pair.strike) / (x - y))
+                    } else {
+                        None
+                    }
+                })
+                .unwrap_or(centre)
+        } else {
+            centre
+        }
+    } else {
+        fallback + (line_centre - fallback) / (1. - raw_slope)
+    };
+    let bracketed = if zero_cross {
+        candidates.iter().any(|p| p.pair.strike <= f)
+            && candidates.iter().any(|p| p.pair.strike >= f)
+    } else {
+        supported(&candidates, f)
+    };
+    if !(f.is_finite() && f > 0. && raw_slope.abs() < 0.5 && bracketed) {
         return None;
     }
-    tight_points.sort_by(|a, b| {
-        (a.y - a.pair.strike)
-            .abs()
-            .total_cmp(&(b.y - b.pair.strike).abs())
-    });
-    let near = &tight_points[..tight_points.len().min(9)];
-    let (centre, slope, _) = book::line(near, fallback);
-    let f = fallback + (centre - fallback) / (1. - slope);
-    (f.is_finite() && f > 0. && slope.abs() < 0.5 && supported(&tight_points, f))
-        .then_some((f, 1. - slope))
+    // Cross-strike slope amplifies spread noise by 1 / strike_span; only emit
+    // a local discount rate when the near-ATM spread width is small relative
+    // to its strike span.
+    let (lo_k, hi_k) = near
+        .iter()
+        .fold((f64::INFINITY, f64::NEG_INFINITY), |(lo, hi), p| {
+            (lo.min(p.pair.strike), hi.max(p.pair.strike))
+        });
+    let mut widths = near.iter().map(|p| p.width).collect::<Vec<_>>();
+    let tight = hi_k > lo_k && median(&mut widths) <= 0.05 * (hi_k - lo_k);
+    Some((f, tight.then_some(1. - raw_slope)))
 }
 
-// A strike slope includes the early exercise premium. Use growth between
-// supported crossings to bound its rate estimate from below. Falling
-// forwards can also reflect discrete cash, so use the median growth.
+// Local forward growth includes dividend jumps. Use a median and allow
+// the long-end cross-strike slope to corroborate faster growth.
 fn crossing_rate(
     chain: &PreparedChain<'_>,
     raw: &CarryCurve,
     cfg: &CarryConfig,
+    books: &[Vec<Parity>],
     f: &[f64],
     support: &[bool],
     rates: &mut [f64],
 ) -> f64 {
+    let n = f.len();
+    if n > 5 && !cfg.allow_negative_rates {
+        let cross = (0..n)
+            .map(|j| {
+                books[j]
+                    .windows(2)
+                    .find_map(|w| {
+                        let (k1, d1) = (w[0].pair.strike, w[0].y - w[0].pair.strike);
+                        let (k2, d2) = (w[1].pair.strike, w[1].y - w[1].pair.strike);
+                        if d1 >= 0. && d2 < 0. {
+                            Some(k1 + d1 * (k2 - k1) / (d1 - d2))
+                        } else {
+                            None
+                        }
+                    })
+                    .unwrap_or(f[j])
+            })
+            .collect::<Vec<_>>();
+        let mut growth = (1..n)
+            .filter_map(|j| {
+                let dt = raw.times[j] - raw.times[j - 1];
+                if dt > 0. {
+                    Some((cross[j] / cross[j - 1]).ln() / dt)
+                } else {
+                    None
+                }
+            })
+            .collect::<Vec<_>>();
+        let mut rate = if growth.is_empty() {
+            0.
+        } else {
+            median(&mut growth).clamp(0., cfg.max_rate)
+        };
+        let high = growth
+            .get(growth.len().saturating_sub(2))
+            .copied()
+            .unwrap_or(0.);
+        if rate < 1e-9 {
+            rate = 0.;
+        }
+        if let Some(j) = (0..n).rev().find(|&j| {
+            chain.pairs[j]
+                .iter()
+                .filter(|p| {
+                    chain.rows[p.call].raw_spread().is_some()
+                        && chain.rows[p.put].raw_spread().is_some()
+                })
+                .count()
+                >= 7
+        }) {
+            let mut pairs = chain.pairs[j]
+                .iter()
+                .filter_map(|p| {
+                    let y = chain.rows[p.call].raw_spread()?.midpoint().value()
+                        - chain.rows[p.put].raw_spread()?.midpoint().value();
+                    Some((p.strike, y))
+                })
+                .collect::<Vec<_>>();
+            pairs.sort_by(|a, b| a.1.abs().total_cmp(&b.1.abs()));
+            pairs.truncate(15);
+            let mut slopes = vec![];
+            for a in &pairs {
+                for b in &pairs {
+                    if a.0 > b.0 {
+                        slopes.push((b.1 - a.1) / (a.0 - b.0));
+                    }
+                }
+            }
+            if slopes.len() > 20 {
+                let implied = -median(&mut slopes).max(0.01).ln() / raw.times[j];
+                if implied > rate && implied < cfg.max_rate {
+                    rate = if high > implied && high < 1.5 * implied {
+                        high
+                    } else {
+                        implied
+                    };
+                }
+            }
+        }
+        return rate;
+    }
     if rates.is_empty() {
         return f64::NAN;
     }
+    let rate = median(rates);
     let mut growth = Vec::new();
     for (j, &forward) in f.iter().enumerate() {
         if !support[j] {
@@ -83,7 +253,6 @@ fn crossing_rate(
             growth.push((forward / prev).ln() / elapsed(&raw.times, j));
         }
     }
-    let rate = median(rates);
     if growth.is_empty() {
         return rate;
     }
@@ -95,12 +264,12 @@ fn crossing_rate(
     }
 }
 
-fn tight(p: &Parity, f: f64) -> bool {
-    (p.pair.strike - f).abs() <= 0.08 * f && p.width <= (0.002 * f).max(4. * p.tick)
+fn reliable(p: &Parity, f: f64) -> bool {
+    (p.pair.strike - f).abs() <= 0.08 * f && p.width <= (0.02 * f).max(4. * p.tick)
 }
 
 fn supported(points: &[Parity], f: f64) -> bool {
-    let mut near = points.iter().filter(|p| tight(p, f));
+    let mut near = points.iter().filter(|p| reliable(p, f));
     near.clone().any(|p| p.pair.strike < f) && near.any(|p| p.pair.strike > f)
 }
 
@@ -117,20 +286,74 @@ fn smooth(at: &CarryCurve, tick: f64) -> bool {
 
 // A front cash event needs early exercise evidence. A forward below spot
 // alone is also consistent with a continuous yield.
-fn front_window(chain: &PreparedChain<'_>, points: &[Parity], spot: f64) -> bool {
+fn front_window_anchored(
+    chain: &PreparedChain<'_>,
+    points: &[Parity],
+    spot: f64,
+    front: f64,
+) -> bool {
     points
         .iter()
         .filter(|p| {
             let k = p.pair.strike;
             let c = &chain.rows[p.pair.call];
             let spread = c.raw_spread().unwrap();
-            k < 0.97 * spot
+            k < 0.97 * front
                 && spread.width() <= 0.01 * spot
-                && (spread.midpoint().value() + k - spot).abs() <= spread.width().max(2. * c.tick)
+                && spread.bid.value() + k > front
+                && (spread.midpoint().value() + k - spot).abs()
+                    <= 0.5 * spread.width() + 2. * c.tick
         })
         .take(2)
         .count()
         == 2
+}
+
+// Without a spot reference, infer a front cash window directly from opposite
+// deep-ITM exercise plateaus: call K + C_bid versus put K - P_bid.
+fn front_window_unanchored(
+    chain: &PreparedChain<'_>,
+    forward: f64,
+    financing: f64,
+) -> Option<(f64, f64)> {
+    let tick = chain.rows[chain.expiries[0].rows.clone()]
+        .iter()
+        .map(|r| r.tick)
+        .fold(f64::INFINITY, f64::min);
+    let edge = |kind: OptionKind| -> Option<(f64, f64)> {
+        let book = chain.rows[chain.expiries[0].rows.clone()]
+            .iter()
+            .filter_map(|r| {
+                if r.kind != kind || kind.intrinsic(forward, r.strike) < 0.03 * forward {
+                    return None;
+                }
+                let q = r.raw_spread()?;
+                let sign = if kind == OptionKind::Call { 1. } else { -1. };
+                Some((
+                    r.strike + sign * q.bid.value(),
+                    r.strike + sign * q.midpoint().value(),
+                ))
+            })
+            .collect::<Vec<_>>();
+        if book.len() < 5 {
+            return None;
+        }
+        let bid = median(&mut book.iter().map(|x| x.0).collect::<Vec<_>>());
+        let mid = median(&mut book.iter().map(|x| x.1).collect::<Vec<_>>());
+        let mad = median(&mut book.iter().map(|x| (x.1 - mid).abs()).collect::<Vec<_>>());
+        (mad <= (mid - bid).abs() + tick).then_some((bid, mid))
+    };
+    if let (Some((lower, s)), Some((upper, p))) = (edge(OptionKind::Call), edge(OptionKind::Put)) {
+        let gap = lower - upper;
+        if gap > (financing * s).max(tick)
+            && p > 0.
+            && s - p > 0.0005 * s
+            && (p - forward).abs() < s - p
+        {
+            return Some((s, p));
+        }
+    }
+    None
 }
 
 fn huber(x: f64) -> f64 {
@@ -143,7 +366,7 @@ fn huber(x: f64) -> f64 {
 fn cash_evidence(books: &[Vec<Parity>], at: &CarryCurve, j: usize) -> bool {
     let dt = elapsed(&at.times, j);
     let mut drops = vec![];
-    for p in books[j].iter().filter(|p| tight(p, at.f[j])) {
+    for p in books[j].iter().filter(|p| reliable(p, at.f[j])) {
         let k = p.pair.strike;
         let matched = |i: usize| {
             let b = &books[i];
@@ -151,14 +374,14 @@ fn cash_evidence(books: &[Vec<Parity>], at: &CarryCurve, j: usize) -> bool {
                 .ok()
                 .map(|l| b[l])
         };
-        let Some(prev) = matched(j - 1).filter(|a| tight(a, at.f[j - 1])) else {
+        let Some(prev) = matched(j - 1).filter(|a| reliable(a, at.f[j - 1])) else {
             continue;
         };
         let mut rates = (1..books.len())
             .filter(|&i| i != j)
             .filter_map(|i| {
-                let a = matched(i - 1).filter(|q| tight(q, at.f[i - 1]))?;
-                let b = matched(i).filter(|q| tight(q, at.f[i]))?;
+                let a = matched(i - 1).filter(|q| reliable(q, at.f[i - 1]))?;
+                let b = matched(i).filter(|q| reliable(q, at.f[i]))?;
                 Some((b.y - a.y) / elapsed(&at.times, i))
             })
             .collect::<Vec<_>>();
@@ -223,9 +446,11 @@ fn crossings(
     let mut f = raw.f.clone();
     let mut rates = vec![];
     for (j, points) in books.iter().enumerate() {
-        if let Some((forward, discount)) = crossing(points, f[j]) {
+        if let Some((forward, discount)) = crossing(points, f[j], n > 5) {
             f[j] = forward;
-            rates.push(-discount.ln() / raw.times[j].max(1e-9));
+            if let Some(d) = discount {
+                rates.push(-d.ln() / raw.times[j].max(1e-9));
+            }
         }
     }
     let support = books
@@ -233,7 +458,7 @@ fn crossings(
         .zip(&f)
         .map(|(b, &f)| supported(b, f))
         .collect::<Vec<_>>();
-    let rate = crossing_rate(chain, raw, cfg, &f, &support, &mut rates);
+    let rate = crossing_rate(chain, raw, cfg, books, &f, &support, &mut rates);
     let d = raw
         .times
         .iter()
@@ -248,13 +473,18 @@ fn crossings(
         })
         .collect::<Vec<_>>();
     let front = f[0] * d[0];
+    let t0 = raw.times[0];
+    let (ac0, _) = CarryCurve::caps(t0);
+    let slack = (0.002 * front).max(4. * chain.min_tick());
+    let up = (cfg.max_rate * t0).exp().max(ac0);
     let spot = chain
         .spot_ref
         .filter(|&s| {
             n == 1
                 || !support[0]
-                || (s - front).abs() <= 0.05 * s
-                || front_window(chain, &books[0], s)
+                || (s - front > (4. * chain.min_tick()).max(0.003 * s)
+                    && front_window_anchored(chain, &books[0], s, front))
+                || (front <= s * up + slack && s <= front * (0.5 * t0).exp() + slack)
         })
         .unwrap_or(if n > 1 && support[0] { front } else { raw.s0 });
     let pilot = raw.trial(chain, spot, f, d, vec![0.; raw.f.len()])?;
@@ -292,9 +522,9 @@ pub(super) fn spot_seed(
     let n = raw.f.len();
     let tick = chain.min_tick();
     let books = (0..n).map(|j| book::parity(chain, j)).collect::<Vec<_>>();
-    let (pilot, support) = crossings(chain, raw, cfg, &books)?;
+    let (mut pilot, support) = crossings(chain, raw, cfg, &books)?;
     let dense = !cfg.allow_negative_rates && n >= 4 && support.iter().all(|&s| s);
-    let spot = pilot.s0;
+    let mut spot = pilot.s0;
     let front = pilot.a[0];
     let paired_only = fit_cfg.quote_selection == crate::QuoteSelection::OtmOnly;
     let windows = CarryCurve::plateaus(chain, cfg, paired_only)?;
@@ -303,21 +533,43 @@ pub(super) fn spot_seed(
         plateau_expiries[j - 1..=(j + 1).min(n - 1)].fill(true);
     }
     let plateau = plateau_expiries.iter().any(|&p| p);
-    let is_smooth = !plateau && smooth(&pilot, tick);
     let mut h = vec![0_f64; n];
-    if spot - front > (4. * tick).max(0.003 * spot)
-        && front_window(chain, &books[0], spot)
-        && !is_smooth
-    {
-        h[0] = spot - front;
+    let mut allowed = vec![false; n];
+    let mut later = (1..n)
+        .filter(|&k| support[k - 1] && support[k])
+        .map(|k| (pilot.a[k] / pilot.a[k - 1]).ln() / elapsed(&pilot.times, k))
+        .collect::<Vec<_>>();
+    later.sort_by(f64::total_cmp);
+    let yield_rate = later.get(later.len() / 2).copied().unwrap_or(0.).min(0.);
+    if chain.spot_ref.is_some() {
+        let front_excess = spot * (yield_rate * pilot.times[0]).exp() - front;
+        if front_excess > (4. * tick).max(0.003 * spot)
+            && front_window_anchored(chain, &books[0], spot, front)
+        {
+            h[0] = spot - front;
+            allowed[0] = true;
+        }
+    } else if n > 1 && support[0] && !cfg.allow_negative_rates {
+        if let Some((before, after)) =
+            front_window_unanchored(chain, pilot.f[0], cfg.max_rate * pilot.times[0])
+        {
+            let front_excess = before * (yield_rate * pilot.times[0]).exp() - after;
+            if front_excess > (4. * tick).max(0.0005 * before) {
+                spot = before;
+                h[0] = before - after;
+                pilot.f[0] = after / pilot.d[0];
+                pilot.a[0] = after;
+                allowed[0] = true;
+            }
+        }
     }
+    let is_smooth = !plateau && smooth(&pilot, tick);
     let mut trend = slopes(&pilot);
     let drift = if trend.is_empty() {
         0.
     } else {
         median(&mut trend)
     };
-    let mut allowed = vec![false; n];
     let separate = dense && h[0] == 0.;
     let growth = if separate { drift.max(0.) } else { 0. };
     let uncertainty = (0.001 * spot).max(4. * tick);
