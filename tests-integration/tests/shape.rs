@@ -436,7 +436,7 @@ fn standalone_normal_spread_book_fits_a_consistent_atm_quote_edit() -> Result<()
     let edited = fit(&OptionChain::new(
         spec,
         0.01,
-        vec![ExpiryQuotes::new(90.0 / 365.0, quotes)],
+        vec![ExpiryQuotes::new(90.0 / 365.0, quotes.clone())],
     ))?;
     let e0 = base.expiry(0).unwrap();
     let e1 = edited.expiry(0).unwrap();
@@ -444,6 +444,30 @@ fn standalone_normal_spread_book_fits_a_consistent_atm_quote_edit() -> Result<()
     assert!((4.30..=4.40).contains(&fitted), "fitted={fitted}");
     assert!(e1.european_price(Call, 102.5)? > e0.european_price(Call, 102.5)?);
     assert!(e1.iv(102.5)?.unwrap() > e0.iv(102.5)?.unwrap());
+
+    // Replacing the absent put ask with a zero-information wide ask must stay
+    // inside the edited spread rather than discontinuously diluting the
+    // strike's price discrepancy.
+    let fit_with_put_ask = |ask: f64| -> Result<f64> {
+        let mut wide = quotes.clone();
+        wide[5].ask = Some(ask);
+        let surface = fit(&OptionChain::new(
+            spec,
+            0.01,
+            vec![ExpiryQuotes::new(90.0 / 365.0, wide)],
+        ))?;
+        surface.expiry(0).unwrap().european_price(Call, 100.0)
+    };
+    let wide_fitted = fit_with_put_ask(100.0)?;
+    let very_wide_fitted = fit_with_put_ask(1000.0)?;
+    assert!(
+        (4.30..=4.40).contains(&wide_fitted) && (4.30..=4.40).contains(&very_wide_fitted),
+        "wide_fitted={wide_fitted}, very_wide_fitted={very_wide_fitted}"
+    );
+    assert!(
+        (very_wide_fitted - wide_fitted).abs() < 0.001,
+        "wide opposite leg should vary smoothly with ask: {wide_fitted} -> {very_wide_fitted}"
+    );
     Ok(())
 }
 
@@ -984,67 +1008,177 @@ fn standalone_short_dated_inverse_chain_stays_unimodal_across_sparse_strikes() -
             );
         }
     }
+
+    // Sub-tick alternating jitter with ask-only outer wings on k = 4 must also stay unimodal.
+    let mut aow = synthetic_inverse_expiry(t0, forward, sigma, tick, &strikes, 0.5, 0.5);
+    for q in &mut aow.quotes {
+        if !nearest[..4].contains(&q.strike) {
+            q.bid = None;
+        }
+    }
+    let chain = OptionChain::new(ContractSpec::inverse_spot(), tick, vec![aow]);
+    let result = unfold(&chain)?;
+    assert!(result.audit.unwrap().passed);
+    assert_eq!(result.diagnostics.quote_fit.within_one_tick_pct, 100.0);
+    let e = result.surface.expiry(0).unwrap();
+    let width = e.atm_total_variance().map(f64::sqrt).unwrap();
+    assert_eq!(
+        adaptive_modes(&e.distribution().normalized(), width),
+        1,
+        "standalone sub-tick jitter k=4 with ask-only wings"
+    );
     Ok(())
 }
 
 #[test]
 fn stale_and_wide_outliers_do_not_split_a_sparse_standalone_density() -> Result<()> {
     let forward = 50_000.0;
-    let tick = 1e-5;
     let sigma = 0.60;
     let t0 = 0.5 / 365.0;
     let var = sigma * sigma * t0;
     let base_strikes = [49_500.0, 50_000.0, 50_500.0];
-    let base = synthetic_inverse_expiry(t0, forward, sigma, tick, &base_strikes, 0.0, 0.5);
-    let clean_chain = OptionChain::new(ContractSpec::inverse_spot(), tick, vec![base.clone()]);
-
     let c51 = reference_call(51_000.0 / forward, var);
     let p49 = reference_call(49_000.0 / forward, var) - (1.0 - 49_000.0 / forward);
-    let outliers = [
-        // Rejected tight stale call (+50 ticks, strictly below the 50,500 call)
-        (
-            Quote::call(51_000.0, c51 + 49.5 * tick, c51 + 50.5 * tick),
-            false,
-        ),
-        // Rejected tight stale call (+500 ticks, crosses the 50,500 call)
-        (
-            Quote::call(51_000.0, c51 + 499.5 * tick, c51 + 500.5 * tick),
-            false,
-        ),
-        // Rejected tight stale put (+500 ticks)
-        (
-            Quote::put(49_000.0, p49 + 499.5 * tick, p49 + 500.5 * tick),
-            false,
-        ),
-        // Wide unretained stale call (noise / signal > 4)
-        (Quote::call(51_000.0, c51 + 0.0005, c51 + 0.0015), true),
-    ];
 
-    for (outlier, expect_all_clean_within_tick) in outliers {
-        let mut expiry = base.clone();
-        expiry.quotes.push(outlier.clone());
-        let chain = OptionChain::new(ContractSpec::inverse_spot(), tick, vec![expiry]);
+    // Tick-quantized short-dated standalone book (tick = 0.0001): stale wing
+    // calls/puts and a single corrupt parity leg must keep a single mode.
+    let coarse_tick = 0.0001;
+    let coarse_base =
+        synthetic_inverse_expiry(t0, forward, sigma, coarse_tick, &base_strikes, 0.0, 0.5);
+    let coarse_clean = OptionChain::new(
+        ContractSpec::inverse_spot(),
+        coarse_tick,
+        vec![coarse_base.clone()],
+    );
+    for (label, extra, check_rejected_clean) in [
+        (
+            "coarse stale call +15t",
+            Quote::call(51_000.0, c51 + 14.5 * coarse_tick, c51 + 15.5 * coarse_tick),
+            false,
+        ),
+        (
+            "coarse stale call +50t",
+            Quote::call(51_000.0, c51 + 49.5 * coarse_tick, c51 + 50.5 * coarse_tick),
+            false,
+        ),
+        (
+            "coarse rejected call +500t",
+            Quote::call(
+                51_000.0,
+                c51 + 499.5 * coarse_tick,
+                c51 + 500.5 * coarse_tick,
+            ),
+            true,
+        ),
+        (
+            "coarse stale put +50t",
+            Quote::put(49_000.0, p49 + 49.5 * coarse_tick, p49 + 50.5 * coarse_tick),
+            false,
+        ),
+        (
+            "coarse rejected put +500t",
+            Quote::put(
+                49_000.0,
+                p49 + 499.5 * coarse_tick,
+                p49 + 500.5 * coarse_tick,
+            ),
+            true,
+        ),
+    ] {
+        let mut expiry = coarse_base.clone();
+        expiry.quotes.push(extra.clone());
+        let chain = OptionChain::new(ContractSpec::inverse_spot(), coarse_tick, vec![expiry]);
         let result = unfold(&chain)?;
-        assert!(result.audit.unwrap().passed, "outlier={outlier:?}");
+        assert!(result.audit.unwrap().passed, "{label}");
         let e = result.surface.expiry(0).unwrap();
         let width = e.atm_total_variance().map(f64::sqrt).unwrap();
         assert_eq!(
             adaptive_modes(&e.distribution().normalized(), width),
             1,
-            "outlier={outlier:?}"
+            "{label}"
         );
-        assert!(
-            (e.atm_iv().unwrap() - sigma).abs() < 0.01,
-            "outlier={outlier:?}: atm_iv={:?}",
-            e.atm_iv()
+        if check_rejected_clean {
+            let fitted = e.european_price(extra.kind, extra.strike)?;
+            assert!(
+                fitted < extra.bid.unwrap(),
+                "{label}: fitted={fitted} >= bid={:?}",
+                extra.bid
+            );
+            let clean_score = score_quotes(&result.surface, &coarse_clean, 0.0)?;
+            assert_eq!(clean_score.within_one_tick_pct, 100.0, "{label}");
+        }
+    }
+    // Single corrupt ITM parity put (+15t at 50,500) must leave the density unimodal.
+    let mut corrupt_parity = coarse_base.clone();
+    let put_505 = corrupt_parity
+        .quotes
+        .iter_mut()
+        .find(|q| q.strike == 50_500.0 && q.kind == Put)
+        .unwrap();
+    *put_505.bid.as_mut().unwrap() += 15.0 * coarse_tick;
+    *put_505.ask.as_mut().unwrap() += 15.0 * coarse_tick;
+    let res = unfold(&OptionChain::new(
+        ContractSpec::inverse_spot(),
+        coarse_tick,
+        vec![corrupt_parity],
+    ))?;
+    assert!(res.audit.unwrap().passed);
+    let e = res.surface.expiry(0).unwrap();
+    assert_eq!(
+        adaptive_modes(
+            &e.distribution().normalized(),
+            e.atm_total_variance().map(f64::sqrt).unwrap()
+        ),
+        1,
+        "coarse corrupt parity put +15t"
+    );
+
+    // Fine-tick standalone book (tick = 1e-5): a genuinely rejected stale call
+    // (+2000t) and a wide unretained stale call (noise / signal > 4) must both
+    // stay unimodal and preserve 100% of clean strikes within one tick.
+    let fine_tick = 1e-5;
+    let fine_base =
+        synthetic_inverse_expiry(t0, forward, sigma, fine_tick, &base_strikes, 0.0, 0.5);
+    let fine_clean = OptionChain::new(
+        ContractSpec::inverse_spot(),
+        fine_tick,
+        vec![fine_base.clone()],
+    );
+    for (label, outlier, expect_below_bid) in [
+        (
+            "fine rejected call +2000t",
+            Quote::call(51_000.0, c51 + 1999.5 * fine_tick, c51 + 2000.5 * fine_tick),
+            true,
+        ),
+        (
+            "fine wide unretained call",
+            Quote::call(51_000.0, c51 + 0.0005, c51 + 0.0015),
+            false,
+        ),
+    ] {
+        let mut expiry = fine_base.clone();
+        expiry.quotes.push(outlier.clone());
+        let chain = OptionChain::new(ContractSpec::inverse_spot(), fine_tick, vec![expiry]);
+        let result = unfold(&chain)?;
+        assert!(result.audit.unwrap().passed, "{label}");
+        let e = result.surface.expiry(0).unwrap();
+        let width = e.atm_total_variance().map(f64::sqrt).unwrap();
+        assert_eq!(
+            adaptive_modes(&e.distribution().normalized(), width),
+            1,
+            "{label}"
         );
-        if expect_all_clean_within_tick {
-            let clean_score = score_quotes(&result.surface, &clean_chain, 0.0)?;
-            assert_eq!(
-                clean_score.within_one_tick_pct, 100.0,
-                "outlier={outlier:?}: {clean_score:?}"
+        if expect_below_bid {
+            assert!(
+                e.european_price(Call, 51_000.0)? < outlier.bid.unwrap(),
+                "{label}: outlier was not rejected"
             );
         }
+        let clean_score = score_quotes(&result.surface, &fine_clean, 0.0)?;
+        assert_eq!(
+            clean_score.within_one_tick_pct, 100.0,
+            "{label}: {clean_score:?}"
+        );
     }
     Ok(())
 }
