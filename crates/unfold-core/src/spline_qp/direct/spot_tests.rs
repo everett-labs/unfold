@@ -933,3 +933,95 @@ fn tight_long_dated_puts_next_to_wide_neighbors_stay_inside_spread() -> Result<(
     );
     Ok(())
 }
+
+#[test]
+fn ultra_liquid_high_spot_and_wide_expiry_resists_wrong_rate_curve() -> Result<()> {
+    // High-price (F = 5000) ultra-liquid 3 tight expiries (25 strikes, spread 0.10)
+    // plus 1 wide far expiry under a +200bp wrong curve: basis Hessian stays
+    // well-conditioned (not starved by info^3 underflow) so the wide expiry tracks
+    // true 4% instead of getting pulled toward 6%.
+    let market = Market {
+        spot: 5000.0,
+        rate: 0.04,
+        yield_rate: 0.0,
+        sigma: 0.18,
+        cash: &[],
+    };
+    let tight_times = [0.25, 0.50, 0.75];
+    let mut expiries: Vec<ExpiryQuotes> = tight_times
+        .into_iter()
+        .map(|t| {
+            let mut quotes = Vec::with_capacity(50);
+            for k in (4400..=5600).step_by(50).map(f64::from) {
+                for kind in [Call, Put] {
+                    let v = market.price(kind, k, t);
+                    let half = 0.05;
+                    quotes.push(if v > half + 0.05 {
+                        if kind == Call {
+                            Quote::call(k, v - half, v + half)
+                        } else {
+                            Quote::put(k, v - half, v + half)
+                        }
+                    } else {
+                        Quote::ask_only(kind, k, (v + half).max(0.05))
+                    });
+                }
+            }
+            ExpiryQuotes::new(t, quotes)
+        })
+        .collect();
+    let mut wide_quotes = Vec::with_capacity(18);
+    for k in (4800..=5600).step_by(100).map(f64::from) {
+        for kind in [Call, Put] {
+            let v = market.price(kind, k, 1.25);
+            let half = 25.0;
+            wide_quotes.push(if v > half + 0.05 {
+                if kind == Call {
+                    Quote::call(k, v - half, v + half)
+                } else {
+                    Quote::put(k, v - half, v + half)
+                }
+            } else {
+                Quote::ask_only(kind, k, (v + half).max(0.05))
+            });
+        }
+    }
+    expiries.push(ExpiryQuotes::new(1.25, wide_quotes));
+
+    let mut base_input = OptionChain::new(ContractSpec::linear_spot(American), 0.05, expiries);
+    base_input.spot_ref = Some(market.spot);
+    let baseline = crate::unfold(&base_input)?;
+    assert!(baseline.audit.as_ref().unwrap().passed);
+    let base_inside = baseline.diagnostics.quote_fit.inside_spread_pct;
+    let base_rates = baseline.surface.carry().zero_rates().unwrap();
+
+    for wrong_rate in [0.06, 0.02] {
+        let mut input = base_input.clone();
+        input.rate_curve = vec![
+            crate::RatePoint::new(0.25, wrong_rate),
+            crate::RatePoint::new(1.25, wrong_rate),
+        ];
+        let fit = crate::unfold(&input)?;
+        assert!(fit.audit.as_ref().unwrap().passed);
+        assert!(
+            fit.diagnostics.quote_fit.inside_spread_pct >= base_inside - 1.0,
+            "wrong={wrong_rate}: inside={} vs baseline={base_inside}",
+            fit.diagnostics.quote_fit.inside_spread_pct
+        );
+        let rates = fit.surface.carry().zero_rates().unwrap();
+        for (j, &r) in rates.iter().enumerate().take(3) {
+            assert!(
+                (r - market.rate).abs() < 0.002,
+                "wrong={wrong_rate} tight expiry[{j}] rate {r} displaced from {} (rates={rates:?})",
+                market.rate
+            );
+        }
+        assert!(
+            (rates[3] - base_rates[3]).abs() < 0.0035,
+            "wrong={wrong_rate} wide far expiry rate {} displaced from baseline {} (rates={rates:?})",
+            rates[3],
+            base_rates[3]
+        );
+    }
+    Ok(())
+}

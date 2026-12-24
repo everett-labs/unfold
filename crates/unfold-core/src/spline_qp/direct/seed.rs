@@ -567,19 +567,30 @@ fn crossings(
         .map(|(b, &f)| supported(b, f))
         .collect::<Vec<_>>();
     let rate = crossing_rate(chain, raw, cfg, books, &f, &support, &mut rates);
-    let d = raw
+    let curve_seed = chain.rate_curve.as_ref().filter(|_| {
+        chain.spot_ref.is_none()
+            && (0..n).filter(|&j| step::precision(chain, j) >= 2.0).count() * 2 < n
+    });
+    let mut d = raw
         .times
         .iter()
         .enumerate()
         .map(|(j, &t)| {
             let (lo, hi) = cfg.discount_bounds(chain.spec, t, false);
-            if rate.is_finite() {
+            if let Some(curve) = curve_seed {
+                curve.discount(t).clamp(lo, hi)
+            } else if rate.is_finite() {
                 (-rate * t).exp().clamp(lo, hi)
             } else {
                 raw.d[j]
             }
         })
         .collect::<Vec<_>>();
+    if curve_seed.is_some() && !cfg.allow_negative_rates {
+        for j in 1..d.len() {
+            d[j] = d[j].min(d[j - 1]);
+        }
+    }
     let front = f[0] * d[0];
     let t0 = raw.times[0];
     let (ac0, _) = CarryCurve::caps(t0);

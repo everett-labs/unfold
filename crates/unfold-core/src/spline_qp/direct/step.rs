@@ -19,7 +19,12 @@ use super::*;
 use crate::american::TreeMarket;
 use crate::black::norm_cdf;
 use crate::carry::CarrySource::JointFit;
+use crate::chain::RATE_DEADBAND;
 use crate::prices::NormalizedCall;
+
+const RATE_PRIOR_BASE_WEIGHT: f64 = 0.5;
+const BASIS_RIDGE: f64 = 0.005;
+const BASIS_LIMIT: f64 = 0.25;
 
 #[derive(Clone, Copy)]
 enum CarryVar {
@@ -143,7 +148,7 @@ fn huber(r: f64) -> f64 {
 
 // Effective precision before the first tree is available. A pair
 // contributes continuously, including fractional information from wide books.
-fn precision(chain: &PreparedChain<'_>, j: usize) -> f64 {
+pub(super) fn precision(chain: &PreparedChain<'_>, j: usize) -> f64 {
     chain.pairs[j]
         .iter()
         .filter_map(|p| {
@@ -251,6 +256,12 @@ pub(super) struct Variables<'a> {
     quotes: Vec<Vec<QuoteModel<'a>>>,
     pairs: Vec<Vec<PairModel>>,
     regularizer: Option<Regularizer>,
+    rate_info: Vec<f64>,
+    rate_weights: Vec<f64>,
+    active_basis: bool,
+    basis_ridge: f64,
+    basis_move: Row,
+    pub(super) next_basis: f64,
     change: f64,
     pub(super) predicted: f64,
     pub(super) gradient: f64,
@@ -400,6 +411,7 @@ impl Step<'_> {
                 * (2. - 2. * (0..at.f.len()).map(|j| precision(chain, j)).sum::<f64>())
                     .clamp(0., 1.)
         };
+        let has_rate_curve = chain.rate_curve.is_some();
         let (mut prev, mut last_slope, mut time) = (Row::constant(1.), None::<Row>, 0.);
         for (j, &t) in at.times.iter().enumerate() {
             let f = at.f[j];
@@ -478,7 +490,7 @@ impl Step<'_> {
                 let event = monotone && !plateau && (active || last_event);
                 qp.penalty(slope.clone() - old, if event { 2000. } else { 100. } * dt);
             }
-            if spot.is_some() && !plateau && monotone && base.d[j] < 1. {
+            if !has_rate_curve && spot.is_some() && !plateau && monotone && base.d[j] < 1. {
                 if at.f.len() > 5 {
                     qp.penalty(d.clone() - Row::constant(base.d[j]), 15000.);
                     if unanchored && !cash && trend < 1. {
@@ -507,8 +519,10 @@ impl Step<'_> {
                     }
                 }
             }
-            let weight = if monotone { 1. / t.max(0.01) } else { 1. };
-            qp.penalty(d.clone() - Row::constant(1.), weight);
+            if !has_rate_curve {
+                let weight = if monotone { 1. / t.max(0.01) } else { 1. };
+                qp.penalty(d.clone() - Row::constant(1.), weight);
+            }
 
             last_event = active;
             (prev, last_slope, time) = (d.clone(), Some(slope), t);
@@ -586,7 +600,11 @@ impl Step<'_> {
             // resolve the discount across its configured interval.
             let (lo, hi) = self.carry.discount_bounds(chain.spec, t, true);
             let radius = 0.5 * (hi - lo);
-            if monotone && chain.expiries[j].public_forward.is_some() && radius > 0. {
+            if !has_rate_curve
+                && monotone
+                && chain.expiries[j].public_forward.is_some()
+                && radius > 0.
+            {
                 let local_tick = min_tick(chain.expiries[j].rows.clone()).unwrap_or(f64::INFINITY);
                 let information = chain.pairs[j]
                     .iter()
@@ -658,7 +676,254 @@ struct LinearQuote<'a> {
     opposite: Option<(OptionKind, f64)>,
 }
 
+// Project paired call/put Jacobians perpendicular to their common European
+// smile response to measure the expiry's Fisher information on the discount.
+fn expiry_discount_information(rows: &[LinearQuote<'_>], public_forward_prec: f64) -> f64 {
+    let (mut ff, mut fd, mut dd) = (public_forward_prec, 0.0, 0.0);
+    let mut pairs = 0usize;
+    for w in rows.windows(2) {
+        let (a, b) = (&w[0], &w[1]);
+        if a.row.strike != b.row.strike
+            || a.row.kind != OptionKind::Call
+            || b.row.kind != OptionKind::Put
+        {
+            continue;
+        }
+        let (Some(sa), Some(sb)) = (a.row.raw_spread(), b.row.raw_spread()) else {
+            continue;
+        };
+        let lower = sa.bid.value() - sb.ask.value();
+        let upper = sa.ask.value() - sb.bid.value();
+        if lower > upper {
+            continue;
+        }
+        let half = 0.5 * (upper - lower);
+        let pair_weight = a.weight.min(b.weight);
+        if pair_weight <= 0.0 {
+            continue;
+        }
+        // Parity cancels smile vega, so use raw quote spread/tick uncertainty
+        // rather than `a.noise` (which includes the smile `noise_floor_vp`).
+        // Clean in-spread pairs keep unit weight so smile-curvature ITM tapers
+        // do not erase outer-strike discount leverage, while mispriced outlier
+        // pairs still attenuate by `pair_weight`.
+        let sa_noise = a.row.tick.hypot(0.5 * sa.width());
+        let sb_noise = b.row.tick.hypot(0.5 * sb.width());
+        let noise = (b.slope * sa_noise)
+            .hypot(a.slope * sb_noise)
+            .max(half * (a.slope + b.slope) * 0.5)
+            .max(1e-12);
+        let mid = lower.midpoint(upper);
+        let err = (a.value - b.value - mid).abs();
+        let weight = if err > half + 2.0 * (a.row.tick + b.row.tick) {
+            pair_weight.sqrt() / noise
+        } else {
+            1.0 / noise
+        };
+        let x = (a.df * b.slope - b.df * a.slope) * weight;
+        let y = (a.dd * b.slope - b.dd * a.slope) * weight;
+        ff += x * x;
+        fd += x * y;
+        dd += y * y;
+        pairs += 1;
+    }
+    if ff <= 0.0 || (pairs < 2 && public_forward_prec <= 0.0) {
+        return 0.0;
+    }
+    (dd - fd * fd / ff).max(0.0)
+}
+
 impl<'a> Step<'a> {
+    fn clamped_curve_rate(&self, j: usize) -> Option<f64> {
+        let chain = self.probe.chain;
+        let curve = chain.rate_curve.as_ref()?;
+        let t = self.current.carry().times[j];
+        let rate_bounds = self
+            .carry
+            .rate_bounds(chain.spec, chain.expiries[j].public_forward.is_some());
+        Some(super::shifted_curve_rate(
+            curve,
+            t,
+            rate_bounds,
+            self.fixed_curve_shift.unwrap_or(0.0),
+        ))
+    }
+
+    fn rate_weight(&self, j: usize) -> f64 {
+        self.model.rate_weights[j]
+    }
+
+    fn add_funding(
+        &mut self,
+        qp: &mut Qp,
+        linear: &[Vec<LinearQuote<'_>>],
+        mut pending: Option<&mut Vec<PendingLoss>>,
+    ) {
+        self.model.next_basis = self.basis;
+        let chain = self.probe.chain;
+        if chain.rate_curve.is_none() {
+            return;
+        }
+        let at = self.current.carry();
+        let tick = chain.min_tick();
+        self.model.active_basis = false;
+        self.model.basis_ridge = 0.0;
+        self.model.basis_move = Row::default();
+        self.model.rate_info = linear
+            .iter()
+            .enumerate()
+            .map(|(j, rows)| {
+                let pub_prec = if self.spot.is_none() {
+                    match at.sources()[j] {
+                        JointFit {
+                            public_forward_weight: Some(w),
+                            ..
+                        } if w > 0.0 => chain.expiries[j].public_forward.map_or(0.0, |price| {
+                            let sigma = tick.max(0.0005 * price);
+                            (w / 10000.0) / (sigma * sigma)
+                        }),
+                        _ => 0.0,
+                    }
+                } else {
+                    0.0
+                };
+                let dt = at.times[j] * RATE_DEADBAND * at.d[j];
+                expiry_discount_information(rows, pub_prec) * dt * dt
+            })
+            .collect();
+        self.model.rate_weights = self
+            .model
+            .rate_info
+            .iter()
+            .map(|&raw_info| {
+                let info = raw_info.min(10.0);
+                RATE_PRIOR_BASE_WEIGHT / (1.0 + info + 0.5 * info * info)
+            })
+            .collect();
+        let mut votes = [0usize; 2];
+        let mut voting_info = [0.0_f64; 2];
+        for (j, &t) in at.times.iter().enumerate() {
+            if !self.model.discounts[j].has_terms() {
+                continue;
+            }
+            let z = self.clamped_curve_rate(j).unwrap();
+            let gap = -at.d[j].ln() / t - z;
+            let info = self.model.rate_info[j];
+            if gap.abs() > RATE_DEADBAND && info > 1.0 {
+                let side = usize::from(gap > 0.0);
+                votes[side] += 1;
+                voting_info[side] += info;
+            }
+        }
+        let unanimous = votes[0].min(votes[1]) == 0;
+        let maj_side = usize::from(votes[1] > votes[0]);
+        let enough_votes = votes[maj_side] >= 3
+            || (at.times.len() >= 4 && votes[maj_side] >= 2 && voting_info[maj_side] >= 4.0);
+        // Scale the basis ridge from well-identified free expiries only so a
+        // wide uninformative expiry cannot freeze `basis` against tight voters.
+        let well_identified_weight: f64 = (0..self.model.discounts.len())
+            .filter(|&j| self.model.discounts[j].has_terms() && self.model.rate_info[j] > 1.0)
+            .map(|j| self.rate_weight(j))
+            .sum();
+        let ridge_scale = if well_identified_weight > 0.0 {
+            well_identified_weight
+        } else if self.basis != 0.0 {
+            (0..self.model.discounts.len())
+                .filter(|&j| self.model.discounts[j].has_terms())
+                .map(|j| self.rate_weight(j))
+                .filter(|&w| w > 0.0)
+                .reduce(f64::min)
+                .unwrap_or(0.0)
+        } else {
+            0.0
+        };
+        let ridge = BASIS_RIDGE * ridge_scale.min(1.0);
+        if ridge > 0.0 && (self.basis != 0.0 || (unanimous && enough_votes)) {
+            self.model.active_basis = true;
+            self.model.basis_ridge = ridge;
+            self.model.basis_move = qp.var() * RATE_DEADBAND;
+            qp.le(
+                Row::constant(-BASIS_LIMIT - self.basis),
+                self.model.basis_move.clone(),
+            );
+            qp.le(
+                self.model.basis_move.clone(),
+                Row::constant(BASIS_LIMIT - self.basis),
+            );
+            qp.penalty(
+                (self.model.basis_move.clone() + Row::constant(self.basis)) * (1.0 / RATE_DEADBAND),
+                ridge,
+            );
+        }
+        let guard = if qp.coupled { quotes::GUARD } else { 0.0 };
+        for (j, &t) in at.times.iter().enumerate() {
+            if !self.model.discounts[j].has_terms() {
+                continue;
+            }
+            let weight = self.rate_weight(j);
+            if weight <= 0.0 {
+                continue;
+            }
+            let z = self.clamped_curve_rate(j).unwrap();
+            let scale = (RATE_DEADBAND * t).max(tick / at.f[j]);
+            let r0 = (-at.d[j].ln() - (z + self.basis) * t) / scale;
+            let r = (Row::constant(-at.d[j].ln() - (z + self.basis) * t)
+                - self.model.discounts[j].clone() * (1.0 / at.d[j])
+                - self.model.basis_move.clone() * t)
+                * (1.0 / scale);
+            for sign in [-1.0, 1.0] {
+                let hinge_row = r.clone() * sign - Row::constant(1.0);
+                let edge_err = sign * r0 - 1.0;
+                if let Some(pending) = pending.as_deref_mut() {
+                    if edge_err <= -guard {
+                        pending.push(PendingLoss::Inactive {
+                            row: hinge_row,
+                            weight,
+                        });
+                        continue;
+                    }
+                }
+                qp.hinge(hinge_row, weight);
+            }
+        }
+    }
+
+    fn predicted_rate_change(&self, x: &[f64]) -> f64 {
+        let at = self.current.carry();
+        self.rate_change_with(|j| at.d[j].ln() + self.model.discounts[j].eval(x) / at.d[j])
+    }
+
+    fn exact_rate_change(&self, trial: &CarryCurve) -> f64 {
+        self.rate_change_with(|j| trial.d[j].ln())
+    }
+
+    fn rate_change_with(&self, next_log_d: impl Fn(usize) -> f64) -> f64 {
+        let chain = self.probe.chain;
+        if chain.rate_curve.is_none() {
+            return 0.0;
+        }
+        let at = self.current.carry();
+        let tick = chain.min_tick();
+        let mut change = if self.model.active_basis {
+            self.model.basis_ridge * (self.model.next_basis.powi(2) - self.basis.powi(2))
+                / RATE_DEADBAND.powi(2)
+        } else {
+            0.0
+        };
+        for (j, &t) in at.times.iter().enumerate() {
+            if !self.model.discounts[j].has_terms() {
+                continue;
+            }
+            let z = self.clamped_curve_rate(j).unwrap();
+            let scale = (RATE_DEADBAND * t).max(tick / at.f[j]);
+            let loss =
+                |log_d: f64, b: f64| huber(((log_d + (z + b) * t).abs() / scale - 1.0).max(0.0));
+            change += self.rate_weight(j)
+                * (loss(next_log_d(j), self.model.next_basis) - loss(at.d[j].ln(), self.basis));
+        }
+        change
+    }
+
     fn linearize(&self) -> Result<Vec<Vec<LinearQuote<'a>>>> {
         let chain = self.probe.chain;
         let at = self.current.carry();
@@ -797,6 +1062,7 @@ impl<'a> Step<'a> {
         let chain = self.probe.chain;
         let at = self.current.carry();
         let linear = self.linearize()?;
+        self.add_funding(&mut qp, &linear, None);
         let carry_move = |j: usize, q: &LinearQuote<'_>| {
             let mut m =
                 self.model.forwards[j].clone() * q.df + self.model.discounts[j].clone() * q.dd;
@@ -863,6 +1129,7 @@ impl<'a> Step<'a> {
         } else {
             vec![]
         };
+        self.model.next_basis = self.basis + self.model.basis_move.eval(&x);
         let mut raw = DecodedCarry::from_curve(at);
         raw.spot += self.model.spot.eval(&x);
         for (j, d) in raw.discount.iter_mut().enumerate() {
@@ -962,8 +1229,9 @@ impl<'a> Step<'a> {
         self.model.regularizer = Some(Box::new(qp.regularizer()));
 
         let guard = if qp.coupled { quotes::GUARD } else { 0. };
-        let at = self.current.carry();
         let linear = self.linearize()?;
+        self.add_funding(qp, &linear, Some(pending));
+        let at = self.current.carry();
         for (j, (basis, rows)) in bases.iter().zip(linear).enumerate() {
             let f = at.f[j];
             let curve = self.current.curve(j);
@@ -1149,6 +1417,8 @@ impl<'a> Step<'a> {
             self.bounds,
         )?;
         self.model.evaluate(x, self.damping, &before, &carry);
+        self.model.next_basis = self.basis + self.model.basis_move.eval(x);
+        self.model.predicted += self.predicted_rate_change(x);
         carry.trial(at, self.probe.chain)
     }
 
@@ -1314,7 +1584,7 @@ impl<'a> Step<'a> {
             }
             Ok((local_change, local_res, local_cache))
         })?;
-        let mut change = self.model.change;
+        let mut change = self.model.change + self.exact_rate_change(new);
         let mut res = 0_f64;
         for (dc, dr, local_cache) in batches {
             change += dc;
@@ -1620,6 +1890,8 @@ mod tests {
             selected: &selected,
             damping: 0.1,
             scaled: false,
+            basis: 0.0,
+            fixed_curve_shift: None,
             model: Variables::default(),
         };
         let mut qp = Qp::default();
@@ -1712,6 +1984,300 @@ mod tests {
         }
         assert!((change - regularizer - loss_change).abs() < 1e-8);
         assert!(largest > 0. && (movement - largest).abs() < 1e-8);
+        Ok(())
+    }
+
+    #[test]
+    fn rate_prior_predicted_and_verified_merit_match_huber_deadband() -> Result<()> {
+        use crate::ContractSpec;
+        use crate::ExerciseStyle::American;
+        use crate::ExpiryQuotes;
+        use crate::FitConfig;
+        use crate::OptionChain;
+        use crate::PremiumStyle::Upfront;
+        use crate::Quote;
+        use crate::QuoteSelection;
+        use crate::RatePoint;
+
+        let spec = ContractSpec::linear_futures(American, Upfront);
+        let times: [f64; 4] = [0.5, 0.75, 1.0, 1.25];
+        let true_rate: f64 = 0.04;
+        // Independent binomial rollback for American upfront futures (zero futures drift).
+        let binomial = |kind: OptionKind, k: f64, steps: usize| -> f64 {
+            const DT: f64 = 1. / 400.;
+            let up = (0.25 * DT.sqrt()).exp();
+            let p = 1. / (1. + up);
+            let disc = (-true_rate * DT).exp();
+            let sign = if kind == OptionKind::Call { 1. } else { -1. };
+            let mut values = vec![0.; steps + 2];
+            for n in (0..=steps).rev() {
+                let mut f = 100. * up.powi(-(n as i32));
+                for i in 0..=n {
+                    let hold = disc * ((1. - p) * values[i] + p * values[i + 1]);
+                    values[i] = hold.max(sign * (f - k));
+                    f *= up * up;
+                }
+            }
+            values[0]
+        };
+        let expiries: Vec<_> = [200usize, 300, 400, 500]
+            .into_iter()
+            .zip(times)
+            .map(|(steps, t)| {
+                let mut quotes = Vec::new();
+                for k in (84..=116).step_by(4).map(f64::from) {
+                    let c = binomial(OptionKind::Call, k, steps);
+                    let p = binomial(OptionKind::Put, k, steps);
+                    quotes.push(if c > 0.015 {
+                        Quote::call(k, c - 0.005, c + 0.005)
+                    } else {
+                        Quote::ask_only(OptionKind::Call, k, c + 0.005)
+                    });
+                    quotes.push(if p > 0.015 {
+                        Quote::put(k, p - 0.005, p + 0.005)
+                    } else {
+                        Quote::ask_only(OptionKind::Put, k, p + 0.005)
+                    });
+                }
+                let mut e = ExpiryQuotes::new(t, quotes);
+                e.delivery = Some("A".into());
+                e
+            })
+            .collect();
+
+        // Check all four regimes:
+        // 1. Inside deadband (zero penalty, no basis)
+        // 2. Single-expiry +80bp offset (outside deadband, no shared basis)
+        // 3. Uniform +200bp offset from basis = 0 (activates shared basis)
+        // 4. Uniform +200bp offset starting from nonzero basis = -0.015
+        let cases: Vec<(Vec<RatePoint>, f64, bool, bool)> = vec![
+            (vec![RatePoint::new(0.5, 0.041)], 0.0, false, true),
+            (
+                vec![
+                    RatePoint::new(0.5, 0.04),
+                    RatePoint::new(0.75, 0.04),
+                    RatePoint::new(1.0, 0.04),
+                    RatePoint::new(1.25, 0.048),
+                ],
+                0.0,
+                false,
+                false,
+            ),
+            (vec![RatePoint::new(0.5, 0.060)], 0.0, true, false),
+            (vec![RatePoint::new(0.5, 0.060)], -0.015, true, false),
+        ];
+
+        for (rate_curve, init_basis, expect_basis, expect_zero_cost) in cases {
+            let mut input = OptionChain::new(spec, 0.01, expiries.clone());
+            input.rate_curve = rate_curve;
+            let chain = input.prepare()?;
+            let mut cfg = FitConfig::default();
+            cfg.spline.noise_floor_vp = 0.;
+            let carry = crate::carry::estimate_carry(&chain, &cfg.carry)?;
+            let at_d = times.iter().map(|&t| (-true_rate * t).exp()).collect();
+            let at_carry = carry.trial(&chain, carry.s0, vec![100.; 4], at_d, vec![])?;
+            let policy = QuoteSelection::OtmOnly;
+            let selected = quotes::selected_rows(&chain, &at_carry, policy);
+            let selection = vec![ResolvedQuoteSelection::OtmOnly; 4];
+            let probe = Probe::fit(&chain, &at_carry, policy, &cfg.spline, &selection)?;
+            let tol = cfg.spline.solver_tol;
+            let steps = cfg.american.min_tree_steps;
+            let make = |s, c| Surface::new(s, c, spec, selection.clone(), steps, tol);
+            let current = make(probe.solution(), at_carry.clone());
+            let bounds = times.map(|t| cfg.carry.discount_bounds(spec, t, false));
+            let reliability = vec![1.; chain.rows.len()];
+            let mut step = Step {
+                spot: None,
+                predict: false,
+                exhausted: false,
+                widespread: false,
+                current: &current,
+                reliability: &reliability,
+                dynamic_weights: None,
+                probe: &probe,
+                bounds: &bounds,
+                carry: &cfg.carry,
+                selected: &selected,
+                damping: 1e-4,
+                scaled: false,
+                basis: init_basis,
+                fixed_curve_shift: None,
+                model: Variables::default(),
+            };
+            let mut qp = Qp::default();
+            let bases = (0..4)
+                .map(|j| {
+                    let tick = input.tick / at_carry.premium_scale(j);
+                    Basis::around(&mut qp, current.curve(j), tick, f64::EPSILON.sqrt() * tick)
+                })
+                .collect::<Vec<_>>();
+            let mut pending = vec![];
+            step.build(&mut qp, &bases, &mut pending)?;
+            for loss in pending {
+                loss.expand(&mut qp);
+            }
+            assert_eq!(step.model.active_basis, expect_basis);
+            let (x, _) = qp.solve(tol)?;
+            let curves = bases.iter().map(|b| b.solve(&x)).collect();
+            let next_carry = step.decode(&x)?;
+            let trial = make(
+                SplineSolution::new(curves, &probe.observations),
+                next_carry.clone(),
+            );
+            let predicted_rate_change = step.predicted_rate_change(&x);
+            let exact_rate_change = step.exact_rate_change(&next_carry);
+            if expect_zero_cost {
+                assert_eq!(predicted_rate_change, 0.0);
+                assert_eq!(exact_rate_change, 0.0);
+            } else {
+                assert!(
+                    predicted_rate_change.abs() > 1e-9,
+                    "expected non-zero funding change, got {predicted_rate_change}"
+                );
+            }
+            if expect_basis {
+                assert!(
+                    step.model.next_basis < -0.005,
+                    "next_basis={}",
+                    step.model.next_basis
+                );
+            }
+
+            // Non-circular check on the full QP objective: pin every spline, carry,
+            // and basis decision variable to 0 so slacks take their optimal baseline
+            // values, and verify `qp(x) - qp(0) == step.model.predicted + damping`.
+            // Moving `add_funding` before `qp.regularizer()` would double-count
+            // funding in `step.model.predicted` and immediately fail this check.
+            let mut qp_zero = qp.clone();
+            let zero_vars = step
+                .model
+                .free_carry
+                .iter()
+                .map(|&(_, col, _)| col)
+                .max()
+                .map_or(0, |c| c + 1);
+            for col in 0..zero_vars {
+                let row = Row::var(col);
+                qp_zero.le(row.clone(), Row::constant(0.0));
+                qp_zero.le(Row::constant(0.0), row);
+            }
+            if step.model.active_basis {
+                let db = step.model.basis_move.clone();
+                qp_zero.le(db.clone(), Row::constant(0.0));
+                qp_zero.le(Row::constant(0.0), db);
+            }
+            let x_zero = qp_zero.solve(tol)?.0;
+            let damping_cost: f64 = step
+                .model
+                .metric
+                .iter()
+                .map(|(r, w)| step.damping * w * r.eval(&x).powi(2))
+                .sum();
+            let full_qp_delta = qp.eval_objective(&x) - qp_zero.eval_objective(&x_zero);
+            approx::assert_abs_diff_eq!(
+                full_qp_delta,
+                step.model.predicted + damping_cost,
+                epsilon = 1e-7
+            );
+
+            // Independently build a funding-only QP using add_funding and compare
+            // Clarabel's optimal funding objective at (dd, db) vs at (0, 0) against
+            // step.predicted_rate_change(&x) so any factor-of-2 or sign mismatch fails.
+            let linear = step.linearize()?;
+            let mut fund_step = Step {
+                spot: None,
+                predict: false,
+                exhausted: false,
+                widespread: false,
+                current: &current,
+                reliability: &reliability,
+                dynamic_weights: None,
+                probe: &probe,
+                bounds: &bounds,
+                carry: &cfg.carry,
+                selected: &selected,
+                damping: 0.0,
+                scaled: false,
+                basis: init_basis,
+                fixed_curve_shift: None,
+                model: Variables::default(),
+            };
+            let mut fund_qp = Qp::default();
+            for (j, &f) in at_carry.f.iter().enumerate() {
+                let scale = input.tick / f;
+                let dd = fund_step
+                    .model
+                    .free(&mut fund_qp, CarryVar::Discount(j), scale);
+                fund_step.model.discounts.push(dd);
+            }
+            fund_step.add_funding(&mut fund_qp, &linear, None);
+            let mut fund_at_zero = fund_qp.clone();
+            let mut fund_at_x = fund_qp;
+            for (dd_row, step_dd) in fund_step.model.discounts.iter().zip(&step.model.discounts) {
+                let target = step_dd.eval(&x);
+                fund_at_zero.le(dd_row.clone(), Row::constant(0.0));
+                fund_at_zero.le(Row::constant(0.0), dd_row.clone());
+                fund_at_x.le(dd_row.clone(), Row::constant(target));
+                fund_at_x.le(Row::constant(target), dd_row.clone());
+            }
+            if fund_step.model.active_basis {
+                let db_row = fund_step.model.basis_move.clone();
+                let target = step.model.basis_move.eval(&x);
+                fund_at_zero.le(db_row.clone(), Row::constant(0.0));
+                fund_at_zero.le(Row::constant(0.0), db_row.clone());
+                fund_at_x.le(db_row.clone(), Row::constant(target));
+                fund_at_x.le(Row::constant(target), db_row);
+            }
+            let x0 = fund_at_zero.solve(tol)?.0;
+            let x1 = fund_at_x.solve(tol)?.0;
+            let qp_funding_delta = fund_at_x.eval_objective(&x1) - fund_at_zero.eval_objective(&x0);
+            approx::assert_abs_diff_eq!(qp_funding_delta, predicted_rate_change, epsilon = 1e-9);
+
+            // Verify both step.model.predicted (from decode) and verified_change
+            // (from verify) actually include the funding term on top of the
+            // non-funding regularizer + quote/pair loss decomposition.
+            let non_funding_predicted = step.model.regularizer.as_ref().unwrap()(&x)
+                + step
+                    .model
+                    .quotes
+                    .iter()
+                    .flatten()
+                    .map(|m| m.change(m.value + m.movement.eval(&x)))
+                    .sum::<f64>()
+                + step
+                    .model
+                    .pairs
+                    .iter()
+                    .flatten()
+                    .map(|p| p.change(p.value + p.movement.eval(&x)))
+                    .sum::<f64>();
+            approx::assert_abs_diff_eq!(
+                step.model.predicted,
+                non_funding_predicted + predicted_rate_change,
+                epsilon = 1e-12
+            );
+
+            let (verified_change, _) = step.verify(&trial, &mut TerminalPrices::default())?;
+            let mut non_funding_verified = step.model.change;
+            for (j, quotes) in step.model.quotes.iter().enumerate() {
+                let pricer = trial.expiry(j).unwrap().pricer();
+                let mut repriced = Vec::with_capacity(quotes.len());
+                for m in quotes {
+                    let price = pricer.price(m.row.kind, m.row.strike)?;
+                    repriced.push(price);
+                    non_funding_verified += m.change(price);
+                }
+                for p in &step.model.pairs[j] {
+                    non_funding_verified += p.change(repriced[p.call] - repriced[p.put]);
+                }
+            }
+            approx::assert_abs_diff_eq!(
+                verified_change,
+                non_funding_verified + exact_rate_change,
+                epsilon = 1e-10
+            );
+            approx::assert_abs_diff_eq!(exact_rate_change, predicted_rate_change, epsilon = 1e-5);
+        }
         Ok(())
     }
 }
