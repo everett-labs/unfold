@@ -41,6 +41,9 @@ use crate::prices::RawSpread;
 /// Maximum number of distinct expiries accepted in a single option chain.
 pub(crate) const MAX_EXPIRIES: usize = 256;
 
+/// Built-in annualized rate deadband and Huber scale (25 bp) for external rate curves.
+pub(crate) const RATE_DEADBAND: f64 = 0.0025;
+
 /// When the holder may exercise an option.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -305,6 +308,150 @@ where
     value.serialize(serializer)
 }
 
+fn deserialize_null_default<'de, D, T>(deserializer: D) -> std::result::Result<T, D::Error>
+where
+    D: Deserializer<'de>,
+    T: Default + Deserialize<'de>,
+{
+    Ok(Option::<T>::deserialize(deserializer)?.unwrap_or_default())
+}
+
+/// One tenor point on an external risk-free zero-rate curve.
+///
+/// Rates are annualized and continuously compounded as decimals (for example,
+/// `0.045` for 4.5%), so the implied discount factor is `exp(-zero_rate * maturity)`.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RatePoint {
+    /// Positive, finite time to maturity in years (same units as [`ExpiryQuotes::maturity`]).
+    #[serde(serialize_with = "serialize_finite")]
+    pub maturity: f64,
+    /// Finite annualized continuously compounded zero rate as a decimal.
+    #[serde(serialize_with = "serialize_finite")]
+    pub zero_rate: f64,
+}
+
+impl RatePoint {
+    /// Construct a rate curve point from a maturity in years and annualized continuous zero rate.
+    pub const fn new(maturity: f64, zero_rate: f64) -> Self {
+        Self {
+            maturity,
+            zero_rate,
+        }
+    }
+
+    /// Construct a rate curve point from a maturity in years and discount factor `D(T) = exp(-r
+    /// T)`.
+    ///
+    /// Invalid values are caught consistently by [`OptionChain::validate`].
+    pub fn from_discount(maturity: f64, discount_factor: f64) -> Self {
+        Self {
+            maturity,
+            zero_rate: -discount_factor.ln() / maturity,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy)]
+struct RateNode {
+    maturity: f64,
+    zero_rate: f64,
+    log_discount: f64,
+}
+
+/// Validated, maturity-sorted external risk-free zero-rate curve.
+///
+/// Interpolates log-linearly in discount factors between adjacent nodes and
+/// extrapolates flat zero rates before the first node and after the last node.
+#[derive(Debug, Clone)]
+pub(crate) struct PreparedRateCurve {
+    nodes: Vec<RateNode>,
+}
+
+impl PreparedRateCurve {
+    fn from_points(spec: ContractSpec, points: &[RatePoint]) -> Result<Option<Self>> {
+        if points.is_empty() {
+            return Ok(None);
+        }
+        if spec.is_futures_style_margin() || spec.is_inverse() {
+            exn::bail!(UnfoldError::invalid_input(
+                "rate_curve requires an upfront linear contract"
+            ));
+        }
+        let mut sorted = Vec::with_capacity(points.len());
+        for (i, point) in points.iter().enumerate() {
+            if !positive(point.maturity) || !point.zero_rate.is_finite() {
+                exn::bail!(UnfoldError::invalid_input(format!(
+                    "rate_curve[{i}]: maturity must be finite and positive and zero_rate must be finite"
+                )));
+            }
+            let log_discount = -point.zero_rate * point.maturity;
+            if !log_discount.is_finite() || !positive(log_discount.exp()) {
+                exn::bail!(UnfoldError::invalid_input(format!(
+                    "rate_curve[{i}]: implied discount factor must be finite and positive"
+                )));
+            }
+            sorted.push((
+                i,
+                RateNode {
+                    maturity: point.maturity,
+                    zero_rate: point.zero_rate,
+                    log_discount,
+                },
+            ));
+        }
+        sorted.sort_by(|(_, a), (_, b)| a.maturity.total_cmp(&b.maturity));
+        for pair in sorted.windows(2) {
+            let (i, a) = pair[0];
+            let (j, b) = pair[1];
+            if same_maturity(a.maturity, b.maturity) {
+                exn::bail!(UnfoldError::invalid_input(format!(
+                    "rate_curve[{i}] and rate_curve[{j}] have indistinguishable maturities"
+                )));
+            }
+        }
+        Ok(Some(Self {
+            nodes: sorted.into_iter().map(|(_, node)| node).collect(),
+        }))
+    }
+
+    pub(crate) fn log_discount(&self, maturity: f64) -> f64 {
+        let i = self.nodes.partition_point(|n| n.maturity < maturity);
+        if i == 0 {
+            return -self.nodes[0].zero_rate * maturity;
+        }
+        if i == self.nodes.len() {
+            return -self.nodes[i - 1].zero_rate * maturity;
+        }
+        let (l, r) = (self.nodes[i - 1], self.nodes[i]);
+        let weight = (maturity - l.maturity) / (r.maturity - l.maturity);
+        if weight == 1.0 {
+            return r.log_discount;
+        }
+        let value = weight.mul_add(r.log_discount - l.log_discount, l.log_discount);
+        if l.log_discount <= r.log_discount {
+            value.min(r.log_discount)
+        } else {
+            value.max(r.log_discount)
+        }
+    }
+
+    pub(crate) fn zero_rate(&self, maturity: f64) -> f64 {
+        let i = self.nodes.partition_point(|n| n.maturity < maturity);
+        if i == 0 {
+            return self.nodes[0].zero_rate;
+        }
+        if i == self.nodes.len() {
+            return self.nodes[i - 1].zero_rate;
+        }
+        -self.log_discount(maturity) / maturity
+    }
+
+    pub(crate) fn discount(&self, maturity: f64) -> f64 {
+        self.log_discount(maturity).exp()
+    }
+}
+
 /// Bid and ask premiums for one call or put at a single strike.
 ///
 /// Supply at least one price. All prices must be finite and positive, with
@@ -498,6 +645,17 @@ pub struct OptionChain {
     /// Identifies the instrument in error messages.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub label: Option<String>,
+    /// Optional external risk-free zero-rate curve (annualized, continuously compounded).
+    ///
+    /// Leave empty (the default) for reference-free calibration. Points may be supplied
+    /// in any order with distinct positive maturities separated by more than `1e-12` years.
+    /// Only upfront linear contracts accept a non-empty curve.
+    #[serde(
+        default,
+        skip_serializing_if = "Vec::is_empty",
+        deserialize_with = "deserialize_null_default"
+    )]
+    pub rate_curve: Vec<RatePoint>,
     /// One to 256 expiries with distinct maturities, separated by more than `1e-12` years.
     pub expiries: Vec<ExpiryQuotes>,
 }
@@ -514,6 +672,7 @@ impl OptionChain {
             tick,
             spot_ref: None,
             label: None,
+            rate_curve: Vec::new(),
             expiries,
         }
     }
@@ -521,7 +680,9 @@ impl OptionChain {
     /// Check structure, contract uniqueness and quote validity. A valid snapshot
     /// may still lack enough bid/ask pairs for a fit.
     pub fn validate(&self) -> Result<()> {
-        self.validated_expiries().map(|_| ())
+        self.validated_expiries()?;
+        PreparedRateCurve::from_points(self.spec, &self.rate_curve)?;
+        Ok(())
     }
 
     /// Validate a separate snapshot before comparing it to a fitted surface.
@@ -587,6 +748,7 @@ impl OptionChain {
 
     pub(crate) fn prepare(&self) -> Result<PreparedChain<'_>> {
         let sorted = self.validated_expiries()?;
+        let rate_curve = PreparedRateCurve::from_points(self.spec, &self.rate_curve)?;
         let mut rows = Vec::with_capacity(sorted.iter().map(|(_, e)| e.quotes.len()).sum());
         let mut pairs = Vec::with_capacity(sorted.len());
         let mut expiries = Vec::with_capacity(sorted.len());
@@ -645,6 +807,7 @@ impl OptionChain {
             pairs,
             spec: self.spec,
             spot_ref: self.spot_ref,
+            rate_curve,
         })
     }
 }
@@ -675,6 +838,7 @@ pub(crate) struct PreparedChain<'a> {
     pub pairs: Vec<Vec<StrikePair>>,
     pub spec: ContractSpec,
     pub spot_ref: Option<f64>,
+    pub rate_curve: Option<PreparedRateCurve>,
 }
 
 impl PreparedChain<'_> {
@@ -717,6 +881,7 @@ impl PreparedChain<'_> {
             pairs,
             spec: self.spec,
             spot_ref: self.spot_ref,
+            rate_curve: self.rate_curve.clone(),
         }
     }
 
@@ -873,5 +1038,31 @@ fn delivery_blocks_preserve_quote_identity_after_maturity_sort() -> Result<()> {
             assert_eq!((pair.call, pair.put), (call, put));
         }
     }
+    Ok(())
+}
+
+#[test]
+fn prepared_rate_curve_interpolates_log_linearly_and_extrapolates_flat() -> Result<()> {
+    let spec = ContractSpec::linear_spot(ExerciseStyle::European);
+    let points = [
+        RatePoint::new(1.0, 0.05),
+        RatePoint::from_discount(0.25, (-0.03_f64 * 0.25).exp()),
+        RatePoint::new(0.5, 0.04),
+    ];
+    let curve = PreparedRateCurve::from_points(spec, &points)?.unwrap();
+    // Flat zero-rate extrapolation before the first node and after the last node.
+    assert!((curve.zero_rate(0.1) - 0.03).abs() < 1e-14);
+    assert!((curve.discount(0.1) - (-0.03_f64 * 0.1).exp()).abs() < 1e-14);
+    assert!((curve.zero_rate(2.0) - 0.05).abs() < 1e-14);
+    assert!((curve.discount(2.0) - (-0.05_f64 * 2.0).exp()).abs() < 1e-14);
+    // Exact node values.
+    assert!((curve.zero_rate(0.25) - 0.03).abs() < 1e-14);
+    assert!((curve.zero_rate(0.5) - 0.04).abs() < 1e-14);
+    assert!((curve.zero_rate(1.0) - 0.05).abs() < 1e-14);
+    // Log-linear discount interpolation halfway between 0.5 and 1.0.
+    let expected_log_d = 0.5 * (-0.04 * 0.5) + 0.5 * (-0.05 * 1.0);
+    assert!((curve.log_discount(0.75) - expected_log_d).abs() < 1e-14);
+    assert!((curve.zero_rate(0.75) - (-expected_log_d / 0.75)).abs() < 1e-14);
+    assert!((curve.discount(0.75) - expected_log_d.exp()).abs() < 1e-14);
     Ok(())
 }

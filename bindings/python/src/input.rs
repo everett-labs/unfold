@@ -241,6 +241,7 @@ pub(crate) fn chain(input: &Bound<'_, PyAny>) -> PyResult<OptionChain> {
         tick: c.number("tick")?,
         spot_ref: c.optional_number("spot_ref")?,
         label: c.optional_string("label")?,
+        rate_curve: Vec::new(),
         expiries: rows(&c.required("expiries")?, "expiries")?
             .enumerate()
             .map(|(i, row)| expiry(&row?, i))

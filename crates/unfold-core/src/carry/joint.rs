@@ -26,6 +26,7 @@ use super::solver::Program;
 use crate::chain::ContractSpec;
 use crate::chain::DeliveryGroup;
 use crate::chain::PreparedChain;
+use crate::chain::RATE_DEADBAND;
 use crate::error::Result;
 use crate::error::ResultContextExt;
 use crate::error::UnfoldError;
@@ -47,13 +48,7 @@ pub(super) fn fit(
     cfg: &CarryConfig,
 ) -> Result<Estimates> {
     let spec = chain.spec;
-    let problem = Problem {
-        pairs: scaled_pairs(data, chain)?,
-        data,
-        times,
-        chain,
-        cfg,
-    };
+    let problem = Problem::new(data, times, chain, cfg)?;
     let cols = problem.columns();
     if !spec.is_futures() || chain.calendar.pairs().is_empty() {
         let solution = problem.solve_step(None)?;
@@ -114,7 +109,16 @@ impl<'a> SharedForwardState<'a> {
                 .collect(),
             discounts: times
                 .iter()
-                .map(|&t| futures_discount_prior(chain.spec, t))
+                .enumerate()
+                .map(|(j, &t)| {
+                    chain.rate_curve.as_ref().map_or_else(
+                        || futures_discount_prior(chain.spec, t),
+                        |curve| {
+                            let (lo, hi) = data.slices[j].discount_bounds;
+                            curve.discount(t).clamp(lo, hi)
+                        },
+                    )
+                })
                 .collect(),
         }
     }
@@ -294,15 +298,155 @@ impl Columns {
     }
 }
 
+struct RateExpiryPrior {
+    expiry: usize,
+    target: f64,
+    deadband: f64,
+    basis_coeff: f64,
+    weight: f64,
+}
+
+struct RatePrior {
+    expiries: Vec<RateExpiryPrior>,
+    basis_ridge: Option<f64>,
+}
+
+impl RatePrior {
+    const BASE_WEIGHT: f64 = 0.02;
+    const MIN_WEIGHT: f64 = 1e-15;
+
+    fn build(
+        chain: &PreparedChain<'_>,
+        pairs: &[ScaledPair],
+        data: &ParityData,
+        times: &[f64],
+        cfg: &CarryConfig,
+    ) -> Option<Self> {
+        let curve = chain.rate_curve.as_ref()?;
+        let n = times.len();
+        // Two-pass centered WLS per expiry for y = A - D k so single-strike
+        // expiries produce exact zero information with no cancellation drift.
+        let mut sums = vec![[0.0_f64; 3]; n]; // [s0, sk, sy]
+        for pair in pairs {
+            let Some((mid, _)) = pair.midpoint else {
+                continue;
+            };
+            let sigma = (0.5 * pair.width).max(1e-12);
+            let prec = pair.weight / (sigma * sigma);
+            let row = &mut sums[pair.expiry];
+            row[0] += prec;
+            row[1] += prec * pair.strike;
+            row[2] += prec * mid;
+        }
+        let means: Vec<(f64, f64)> = sums
+            .iter()
+            .map(|&[s0, sk, sy]| {
+                if s0 > 0.0 {
+                    (sk / s0, sy / s0)
+                } else {
+                    (0.0, 0.0)
+                }
+            })
+            .collect();
+        let mut centered = vec![[0.0_f64; 2]; n]; // [sum(prec * dk^2), sum(prec * dk * dy)]
+        for pair in pairs {
+            let Some((mid, _)) = pair.midpoint else {
+                continue;
+            };
+            let sigma = (0.5 * pair.width).max(1e-12);
+            let prec = pair.weight / (sigma * sigma);
+            let (k_bar, y_bar) = means[pair.expiry];
+            let dk = pair.strike - k_bar;
+            let dy = mid - y_bar;
+            centered[pair.expiry][0] += prec * dk * dk;
+            centered[pair.expiry][1] += prec * dk * dy;
+        }
+
+        let mut expiries = Vec::with_capacity(n);
+        let mut votes = [0usize; 2];
+        for (j, &t) in times.iter().enumerate() {
+            let (lo, hi) = data.slices[j].discount_bounds;
+            let (min_r, max_r) =
+                cfg.rate_bounds(chain.spec, chain.expiries[j].public_forward.is_some());
+            let z = curve.zero_rate(t).clamp(min_r, max_r);
+            let target = (-z * t).exp().clamp(lo, hi);
+            let basis_coeff = RATE_DEADBAND * t * target;
+            let deadband = basis_coeff.max(1e-6);
+            let [info_d, s_ky] = centered[j];
+            let info_rate = (info_d * basis_coeff * basis_coeff).min(1e12);
+            if info_rate > 1.0 && info_d > 0.0 {
+                let d_hat = -s_ky / info_d;
+                if d_hat > lo && d_hat < hi {
+                    let gap = -d_hat.ln() / t - z;
+                    if gap.abs() > RATE_DEADBAND {
+                        votes[usize::from(gap > 0.0)] += 1;
+                    }
+                }
+            }
+            let weight = Self::BASE_WEIGHT / (1.0 + info_rate).powi(2);
+            if weight > Self::MIN_WEIGHT {
+                expiries.push(RateExpiryPrior {
+                    expiry: j,
+                    target,
+                    deadband,
+                    basis_coeff,
+                    weight,
+                });
+            }
+        }
+        if expiries.is_empty() {
+            return None;
+        }
+        let shared_basis = votes[0].max(votes[1]) >= 3 && votes[0].min(votes[1]) == 0;
+        let total_weight: f64 = expiries.iter().map(|e| e.weight).sum();
+        let basis_ridge = (shared_basis && total_weight > 0.0).then_some(0.001 * total_weight);
+        Some(Self {
+            expiries,
+            basis_ridge,
+        })
+    }
+
+    fn num_vars(&self) -> usize {
+        2 * self.expiries.len() + usize::from(self.basis_ridge.is_some())
+    }
+
+    fn num_rows(&self) -> usize {
+        4 * self.expiries.len()
+    }
+
+    fn num_entries(&self) -> usize {
+        (8 + 2 * usize::from(self.basis_ridge.is_some())) * self.expiries.len()
+    }
+}
+
 struct Problem<'a> {
     pairs: Vec<ScaledPair>,
+    rate_prior: Option<RatePrior>,
     data: &'a ParityData,
     times: &'a [f64],
     chain: &'a PreparedChain<'a>,
     cfg: &'a CarryConfig,
 }
 
-impl Problem<'_> {
+impl<'a> Problem<'a> {
+    fn new(
+        data: &'a ParityData,
+        times: &'a [f64],
+        chain: &'a PreparedChain<'a>,
+        cfg: &'a CarryConfig,
+    ) -> Result<Self> {
+        let pairs = scaled_pairs(data, chain)?;
+        let rate_prior = RatePrior::build(chain, &pairs, data, times, cfg);
+        Ok(Self {
+            pairs,
+            rate_prior,
+            data,
+            times,
+            chain,
+            cfg,
+        })
+    }
+
     fn columns(&self) -> Columns {
         Columns {
             expiries: self.times.len(),
@@ -385,11 +529,11 @@ impl Problem<'_> {
         })
     }
 
-    fn bounded_program<'a>(
-        &'a self,
-        form: Form<'a>,
-        shared: Option<&'a SharedForwardState<'_>>,
-    ) -> (BoundedProgram<'a>, Vec<f64>) {
+    fn bounded_program<'b>(
+        &'b self,
+        form: Form<'b>,
+        shared: Option<&'b SharedForwardState<'_>>,
+    ) -> (BoundedProgram<'b>, Vec<f64>) {
         let (pilot, q) = self.program(form, shared, PriceBounds::Pilot);
         let program = BoundedProgram {
             problem: self,
@@ -413,18 +557,27 @@ impl Problem<'_> {
             Form::Spread => (2 * columns.pairs, 5, 4, 8),
             Form::Huber => (3 * columns.pairs, 2, 5, 13),
         };
+        let rate_prior = self.rate_prior.as_ref();
         let first_bound = 3 * columns.expiries + 1 + slacks;
         let first_window = first_bound + self.data.exercise_bounds.len();
-        let n = first_window + 2 * self.data.exercise_windows.len();
+        let first_rate = first_window + 2 * self.data.exercise_windows.len();
+        let rate_vars = rate_prior.map_or(0, RatePrior::num_vars);
+        let rate_rows = rate_prior.map_or(0, RatePrior::num_rows);
+        let rate_entries = rate_prior.map_or(0, RatePrior::num_entries);
+        let n = first_rate + rate_vars;
         let mut objective = Objective {
             columns,
-            p: CooBuilder::with_capacity(n, n, terms * columns.pairs + 40 * columns.expiries),
+            p: CooBuilder::with_capacity(
+                n,
+                n,
+                terms * columns.pairs + 40 * columns.expiries + rate_vars,
+            ),
             q: vec![0.0; n],
         };
         let mut rows = Constraints::with_capacity(
             n,
-            bounds * columns.pairs + 7 * columns.expiries + 2,
-            entries * columns.pairs + 16 * columns.expiries,
+            bounds * columns.pairs + 7 * columns.expiries + 2 + rate_rows,
+            entries * columns.pairs + 16 * columns.expiries + rate_entries,
         );
         objective.parity_loss(&self.pairs, form, &mut rows);
         curve_constraints(
@@ -452,7 +605,11 @@ impl Problem<'_> {
             self.chain.spec,
             &mut rows,
             first_window,
+            self.chain.rate_curve.is_none(),
         );
+        if let Some(prior) = rate_prior {
+            objective.rate_prior(prior, first_rate, &mut rows);
+        }
         objective.curvature(self.times, self.chain.spec);
         if let Some(state) = shared {
             state.constrain(columns, &mut rows);
@@ -632,6 +789,7 @@ impl Objective {
         spec: ContractSpec,
         rows: &mut Constraints,
         first_window: usize,
+        default_discount_prior: bool,
     ) {
         let cols = self.columns;
         let spot = cols.spot();
@@ -700,40 +858,73 @@ impl Objective {
                 let weight = anchor.weight * (scale / anchor.price).powi(2);
                 self.p.add_quad(&[(a, 1.0), (d, -forward)], weight);
             }
-            let (discount, weight) = if spec.is_futures() {
-                let prior = data.slices[j].discount_prior(futures_discount_prior(spec, t));
-                (prior, 5.0)
-            } else {
+            if !spec.is_futures() {
                 // With no residual continuous yield, A + H = S₀.
                 self.p.add_quad(
                     &[(a, 1.0), (cols.dividends(j), 1.0), (spot, -1.0)],
                     1.0 / t.max(0.05),
                 );
-                let prior = (-0.03 * t).exp();
-                if spec.is_american() {
-                    let slice = &data.slices[j];
-                    let (lo, hi) = slice.discount_bounds;
-                    let information = slice
-                        .pairs
-                        .iter()
-                        .filter_map(|p| p.midpoint.map(|_| p.reliability))
-                        .sum::<f64>();
-                    let weight = if times.len() == 1 {
-                        5.
-                    } else {
-                        1e-3 + 5. / (1. + information.powi(2))
-                    };
-                    (prior.clamp(lo, hi), weight)
+            }
+            if default_discount_prior {
+                let (discount, weight) = if spec.is_futures() {
+                    let prior = data.slices[j].discount_prior(futures_discount_prior(spec, t));
+                    (prior, 5.0)
                 } else {
-                    (prior, 1e-3)
-                }
-            };
-            self.p.add_quad(&[(d, 1.0)], weight);
-            self.q[d] += -2.0 * weight * discount;
+                    let prior = (-0.03 * t).exp();
+                    if spec.is_american() {
+                        let slice = &data.slices[j];
+                        let (lo, hi) = slice.discount_bounds;
+                        let information = slice
+                            .pairs
+                            .iter()
+                            .filter_map(|p| p.midpoint.map(|_| p.reliability))
+                            .sum::<f64>();
+                        let weight = if times.len() == 1 {
+                            5.
+                        } else {
+                            1e-3 + 5. / (1. + information.powi(2))
+                        };
+                        (prior.clamp(lo, hi), weight)
+                    } else {
+                        (prior, 1e-3)
+                    }
+                };
+                self.p.add_quad(&[(d, 1.0)], weight);
+                self.q[d] += -2.0 * weight * discount;
+            }
         }
         if spec.is_futures() {
             self.p.add_quad(&[(spot, 1.0)], 1e-3);
             self.q[spot] += -2.0 * 1e-3;
+        }
+    }
+
+    fn rate_prior(&mut self, prior: &RatePrior, first_rate: usize, rows: &mut Constraints) {
+        let cols = self.columns;
+        let basis_col = prior.basis_ridge.map(|ridge| {
+            let col = first_rate + 2 * prior.expiries.len();
+            self.p.add_quad(&[(col, 1.0)], ridge);
+            col
+        });
+        for (idx, entry) in prior.expiries.iter().enumerate() {
+            let d = cols.discount(entry.expiry);
+            let u = first_rate + 2 * idx;
+            let v = u + 1;
+            let delta = entry.deadband;
+            for sign in [1.0, -1.0] {
+                let mut terms = Vec::with_capacity(4);
+                terms.push((d, sign));
+                if let Some(col) = basis_col {
+                    terms.push((col, sign * entry.basis_coeff));
+                }
+                terms.push((u, -delta));
+                terms.push((v, -delta));
+                rows.push_inequality(terms, sign * entry.target + delta);
+            }
+            rows.push_inequality([(u, -1.0)], 0.0);
+            rows.push_inequality([(v, -1.0)], 0.0);
+            self.p.add_quad(&[(u, 1.0)], 0.5 * entry.weight);
+            self.q[v] += entry.weight;
         }
     }
 
@@ -972,13 +1163,7 @@ mod tests {
             for _ in 0..2 {
                 let chain = input.prepare()?;
                 let data = parity::collect(&chain, &cfg)?;
-                let problem = Problem {
-                    pairs: scaled_pairs(&data, &chain)?,
-                    data: &data,
-                    times: &times,
-                    chain: &chain,
-                    cfg: &cfg,
-                };
+                let problem = Problem::new(&data, &times, &chain, &cfg)?;
                 let cols = problem.columns();
                 let (huber, q) = problem.program(Form::Huber, None, PriceBounds::Full);
                 let solution =
@@ -1042,13 +1227,7 @@ mod tests {
         let fitted = fit(&data, times, &chain, &cfg)?;
 
         // Solve once more with the equality linearized at the fitted F and D.
-        let problem = Problem {
-            pairs: scaled_pairs(&data, &chain)?,
-            data: &data,
-            times,
-            chain: &chain,
-            cfg: &cfg,
-        };
+        let problem = Problem::new(&data, times, &chain, &cfg)?;
         let cols = problem.columns();
         let state = SharedForwardState {
             deliveries: vec![DeliveryForward {
@@ -1063,6 +1242,116 @@ mod tests {
             let new_f = next[cols.prepaid(j)] * data.prepaid_scale(j) / new_d;
             assert_abs_diff_eq!(new_f, fitted.prepaid[j] / discount, epsilon = 1e-8);
             assert_abs_diff_eq!(new_d, discount, epsilon = 1e-8);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn tight_single_strike_expiry_keeps_full_rate_prior_without_cancellation() -> crate::Result<()>
+    {
+        let spec = ContractSpec::linear_futures(European, Upfront);
+        let rate = 0.055;
+        let times = [0.25, 0.5, 0.75, 1.0];
+        let expiries = times
+            .into_iter()
+            .map(|t| {
+                // Single tight strike (1e-5 half-spread) at K = 100 on F = 100 carries zero slope
+                // information for D(T); centered WLS must give info_d == 0 and no bogus basis vote.
+                let mut e = ExpiryQuotes::new(
+                    t,
+                    vec![
+                        Quote::call(100.0, 5.0 - 1e-5, 5.0 + 1e-5),
+                        Quote::put(100.0, 5.0 - 1e-5, 5.0 + 1e-5),
+                    ],
+                );
+                e.delivery = Some("A".into());
+                e
+            })
+            .collect();
+        let mut input = OptionChain::new(spec, 1e-5, expiries);
+        input.rate_curve = vec![crate::RatePoint::new(0.5, rate)];
+        let chain = input.prepare()?;
+        let cfg = CarryConfig::default();
+        let data = parity::collect(&chain, &cfg)?;
+        let problem = Problem::new(&data, &times, &chain, &cfg)?;
+        let prior = problem.rate_prior.as_ref().unwrap();
+        assert!(prior.basis_ridge.is_none());
+        assert_eq!(prior.expiries.len(), 4);
+        for entry in &prior.expiries {
+            assert_abs_diff_eq!(entry.weight, RatePrior::BASE_WEIGHT, epsilon = 1e-15);
+        }
+        let fitted = fit(&data, &times, &chain, &cfg)?;
+        for (&d, &t) in fitted.discounts.iter().zip(&times) {
+            let implied = -d.ln() / t;
+            assert!(
+                (implied - rate).abs() <= RATE_DEADBAND + 1e-4,
+                "single-strike expiry rate {implied} drifted outside deadband around {rate}"
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn zero_dte_slice_does_not_inflate_rate_info_or_veto_shared_basis() -> crate::Result<()> {
+        let spec = ContractSpec::linear_spot(European);
+        let true_rate = 0.04;
+        let shifted_curve_rate = 0.06;
+        let t_zero_dte = 10.0 / (365.0 * 24.0 * 60.0);
+        let times = [t_zero_dte, 0.25, 0.5, 1.0];
+        let spot = 100.0;
+        let strikes = [90.0, 100.0, 110.0];
+
+        let make_expiry = |t: f64, implied_rate: f64, half_spread: f64| {
+            let d = (-implied_rate * t).exp();
+            let quotes = strikes
+                .iter()
+                .flat_map(|&k| {
+                    // C - P = S - D * K with monotone, strictly convex call/put prices.
+                    let parity = spot - d * k;
+                    let tv = if (k - spot).abs() < 1e-6 { 2.0 } else { 0.5 };
+                    let call = tv + parity.max(0.0);
+                    let put = call - parity;
+                    [
+                        Quote::call(k, call - half_spread, call + half_spread),
+                        Quote::put(k, put - half_spread, put + half_spread),
+                    ]
+                })
+                .collect();
+            ExpiryQuotes::new(t, quotes)
+        };
+
+        // 0DTE midpoint implies 9% (> shifted 6% + 25bp) from a ~1.7e-5 price tilt;
+        // with unclamped basis_coeff, its rate information stays << 1 so it neither
+        // casts an opposing vote against the 3 longer expiries nor loses its prior weight.
+        let expiries = vec![
+            make_expiry(t_zero_dte, 0.09, 5e-6),
+            make_expiry(0.25, true_rate, 0.002),
+            make_expiry(0.5, true_rate, 0.002),
+            make_expiry(1.0, true_rate, 0.002),
+        ];
+        let mut input = OptionChain::new(spec, 1e-6, expiries);
+        input.rate_curve = vec![crate::RatePoint::new(0.5, shifted_curve_rate)];
+        let chain = input.prepare()?;
+        let cfg = CarryConfig::default();
+        let data = parity::collect(&chain, &cfg)?;
+        let problem = Problem::new(&data, &times, &chain, &cfg)?;
+        let prior = problem.rate_prior.as_ref().unwrap();
+
+        assert!(
+            prior.basis_ridge.is_some(),
+            "0DTE slice must not cast a spurious opposing vote vetoing shared_basis"
+        );
+        let zero_dte_prior = prior.expiries.iter().find(|e| e.expiry == 0).unwrap();
+        assert!(
+            zero_dte_prior.weight > 0.5 * RatePrior::BASE_WEIGHT,
+            "0DTE slice rate info should stay small, got weight {}",
+            zero_dte_prior.weight
+        );
+
+        let fitted = fit(&data, &times, &chain, &cfg)?;
+        for (&d, &t) in fitted.discounts[1..].iter().zip(&times[1..]) {
+            let implied = -d.ln() / t;
+            assert_abs_diff_eq!(implied, true_rate, epsilon = 1e-3);
         }
         Ok(())
     }

@@ -65,6 +65,24 @@ impl CarryConfig {
         positive("carry.max_rate", self.max_rate)
     }
 
+    /// Legal annualized zero-rate interval `(min_rate, max_rate)` for this contract.
+    pub(crate) fn rate_bounds(&self, spec: ContractSpec, published: bool) -> (f64, f64) {
+        if spec.is_futures_style_margin() {
+            return (0.0, 0.0);
+        }
+        let max_rate = if spec.is_futures() && published {
+            self.max_rate.min(0.06)
+        } else {
+            self.max_rate
+        };
+        let min_rate = if self.allow_negative_rates {
+            -0.05
+        } else {
+            0.0
+        };
+        (min_rate, max_rate)
+    }
+
     /// Use one discount interval for the raw quote screen and both carry programs.
     pub(crate) fn discount_bounds(
         &self,
@@ -75,16 +93,12 @@ impl CarryConfig {
         if spec.is_futures_style_margin() {
             return (1.0, 1.0);
         }
-        let max_rate = if spec.is_futures() && published {
-            self.max_rate.min(0.06)
-        } else {
-            self.max_rate
-        };
+        let (min_rate, max_rate) = self.rate_bounds(spec, published);
         let d_lo = (-max_rate * t).exp();
-        let d_hi = if self.allow_negative_rates {
-            (0.05 * t).exp()
-        } else {
+        let d_hi = if min_rate == 0.0 {
             1.0
+        } else {
+            (-min_rate * t).exp()
         };
         (d_lo, d_hi)
     }

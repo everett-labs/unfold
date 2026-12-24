@@ -1075,7 +1075,12 @@ impl DiscountScreen {
             .map(|(&(a, x), &(b, y))| (x - y) / (b - a));
         let slope = (points.len() >= 2).then(|| sample_median(slopes));
         let discount = slope
-            .unwrap_or_else(|| futures_discount_prior(chain.spec, t))
+            .unwrap_or_else(|| {
+                chain
+                    .rate_curve
+                    .as_ref()
+                    .map_or_else(|| futures_discount_prior(chain.spec, t), |c| c.discount(t))
+            })
             .clamp(bounds.0, bounds.1);
         Self {
             impossible,
