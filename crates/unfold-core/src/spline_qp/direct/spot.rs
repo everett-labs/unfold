@@ -26,7 +26,7 @@ pub(super) fn fit(
     anchor: Option<&Surface>,
     cuts: &mut Vec<CalendarCut>,
 ) -> Result<(Accepted, usize)> {
-    let mut seed = seed::spot_seed(chain, raw, &cfg.carry, bounds)?;
+    let mut seed = seed::spot_seed(chain, raw, cfg, bounds)?;
     let saved = cuts.len();
     let mut spent = 0;
     let attempt = |seed: &Seed, restart, cuts: &mut Vec<CalendarCut>, spent: &mut usize| {

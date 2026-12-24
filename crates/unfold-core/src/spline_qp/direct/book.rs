@@ -23,7 +23,7 @@ pub(crate) fn prepare<'a>(
     cfg: &FitConfig,
 ) -> Result<(Cow<'a, PreparedChain<'a>>, CarryCurve)> {
     if chain.spec.is_futures_style_margin() {
-        let carry = CarryCurve::direct_seed(chain, &cfg.carry, None)?;
+        let carry = CarryCurve::direct_seed(chain, &cfg.carry, false, None)?;
         return Ok((Cow::Borrowed(chain), carry));
     }
     // Before the forward is known, only pairs are unconditionally eligible
@@ -31,7 +31,7 @@ pub(crate) fn prepare<'a>(
     let otm = cfg.quote_selection == crate::QuoteSelection::OtmOnly;
     let eligible = |i: usize| !otm || chain.has_parity_pair(&chain.rows[i]);
     let mut book = screened(chain.clone(), &cfg.carry, eligible);
-    let mut carry = CarryCurve::direct_seed(&book, &cfg.carry, None)?;
+    let mut carry = CarryCurve::direct_seed(&book, &cfg.carry, otm, None)?;
     // Each broken pair can exclude an ask that shielded another bid.
     if otm && book.rows.iter().any(|r| !book.has_parity_pair(r)) {
         let count = |book: &PreparedChain<'_>| book.pairs.iter().map(Vec::len).collect::<Vec<_>>();
@@ -43,7 +43,7 @@ pub(crate) fn prepare<'a>(
             if remaining == pairs {
                 break;
             }
-            carry = CarryCurve::direct_seed(&book, &cfg.carry, Some((&carry, &pairs)))?;
+            carry = CarryCurve::direct_seed(&book, &cfg.carry, otm, Some((&carry, &pairs)))?;
             pairs = remaining;
         }
     }
@@ -58,13 +58,40 @@ fn screened<'a>(
     for (j, e) in book.expiries.iter().enumerate() {
         let (_, max_d) = cfg.discount_bounds(book.spec, e.maturity, e.public_forward.is_some());
         let rows = e.rows.clone().filter(|&i| eligible(i)).collect::<Vec<_>>();
-        for &i in &rows {
-            let others = rows.iter().map(|&k| &book.rows[k]);
-            if impossible_bid(&book.rows[i], others, max_d.max(1.)) {
-                book.rows[i].bid = None;
-                if let Some(other) = book.rows[i].opposite.take() {
-                    book.rows[other].opposite = None;
-                }
+        // A cheap ask can break both neighboring chords. A parity shortfall
+        // implicates the call ask, a surplus the put ask. Keep the other side.
+        let witnesses = if book.spec.is_futures() {
+            Cow::Borrowed(rows.as_slice())
+        } else {
+            let scores = contrast(&book, j);
+            Cow::Owned(
+                rows.iter()
+                    .copied()
+                    .filter(|&k| scores[k - e.rows.start].excess >= 0.)
+                    .collect::<Vec<_>>(),
+            )
+        };
+        let drop: Vec<usize> = rows
+            .iter()
+            .copied()
+            .filter(|&i| {
+                let paired = !book.spec.is_futures() && book.has_parity_pair(&book.rows[i]);
+                let bid = book.rows[i].bid.map_or(0., |b| b.value());
+                let others = witnesses
+                    .iter()
+                    .filter(|&&k| {
+                        !paired
+                            || book.has_parity_pair(&book.rows[k])
+                            || book.rows[k].ask.is_some_and(|a| a.value() < bid)
+                    })
+                    .map(|&k| &book.rows[k]);
+                impossible_bid(&book.rows[i], others, max_d.max(1.))
+            })
+            .collect();
+        for i in drop {
+            book.rows[i].bid = None;
+            if let Some(other) = book.rows[i].opposite.take() {
+                book.rows[other].opposite = None;
             }
         }
         book.pairs[j].retain(|p| book.rows[p.call].opposite.is_some());
@@ -152,13 +179,25 @@ pub(super) fn line(points: &[Parity], k: f64) -> (f64, f64, f64) {
     (centre, slope, median(&mut values))
 }
 
-pub(in crate::spline_qp) fn contrast(chain: &PreparedChain<'_>, j: usize) -> Vec<f64> {
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub(in crate::spline_qp) struct Contrast {
+    pub score: f64,
+    pub excess: f64,
+}
+
+pub(in crate::spline_qp) fn contrast(chain: &PreparedChain<'_>, j: usize) -> Vec<Contrast> {
     let range = &chain.expiries[j].rows;
-    let mut scores = vec![0.; range.len()];
-    let pairs = parity(chain, j)
-        .into_iter()
+    let mut scores = vec![Contrast::default(); range.len()];
+    let all = parity(chain, j);
+    let tight = all
+        .iter()
+        .copied()
         .filter(|p| p.width <= (0.002 * p.pair.strike).max(4. * p.tick))
         .collect::<Vec<_>>();
+    // A repeated median needs five independent neighbors. With fewer
+    // precise pairs allow wider references, accounting for their uncertainty.
+    let precise = tight.len() >= 6;
+    let pairs = if precise { tight } else { all };
     if pairs.len() >= 6 {
         for (l, p) in pairs.iter().enumerate() {
             let k = p.pair.strike;
@@ -168,13 +207,24 @@ pub(in crate::spline_qp) fn contrast(chain: &PreparedChain<'_>, j: usize) -> Vec
                 .filter(|a| a.pair.strike != k)
                 .collect::<Vec<_>>();
             let (centre, _, scatter) = line(&nearby, k);
+            let uncertainty = if precise {
+                0.
+            } else {
+                median(&mut nearby.iter().map(|p| p.width).collect::<Vec<_>>())
+            };
             let scale = (3. * scatter)
+                .hypot(uncertainty)
                 .hypot(p.width)
                 .hypot(2. * p.tick)
                 .hypot(0.0005 * k);
-            let score = ((p.y - centre).abs() / scale - 1.).max(0.);
-            scores[p.pair.call - range.start] = score;
-            scores[p.pair.put - range.start] = score;
+            let gap = p.y - centre;
+            let excess = (gap.abs() - scale).max(0.).copysign(gap);
+            let score = excess.abs() / scale;
+            scores[p.pair.call - range.start] = Contrast { score, excess };
+            scores[p.pair.put - range.start] = Contrast {
+                score,
+                excess: -excess,
+            };
         }
     }
     scores
@@ -202,6 +252,50 @@ impl Leg {
     }
 }
 
+// Remove the local Theil–Sen discount tilt before downweighting parity outliers.
+fn apply_tight_parity_weights(
+    pairs: &[(f64, f64, [Leg; 2])],
+    tick_of: impl Fn(usize) -> f64,
+    weights: &mut [f64],
+) {
+    if pairs.len() < 5 {
+        return;
+    }
+    for (i, &(k, residual, legs)) in pairs.iter().enumerate() {
+        let nearby = quotes::nearest_four(pairs, i, |p| p.0);
+        let mut slopes = Vec::with_capacity(6);
+        for (j, a) in nearby.iter().enumerate() {
+            for b in &nearby[..j] {
+                slopes.push((a.1 - b.1) / (a.0 - b.0));
+            }
+        }
+        let slope = median(&mut slopes);
+        let mut levels = nearby
+            .iter()
+            .map(|p| p.1 - slope * (p.0 - k))
+            .collect::<Vec<_>>();
+        let center = median(&mut levels);
+        let gap = (residual - center).abs();
+        for v in &mut levels {
+            *v = (*v - center).abs();
+        }
+        let mad = median(&mut levels);
+        let total = legs[0].miss + legs[1].miss;
+        let half_width = legs[0].half_width.max(legs[1].half_width);
+        for leg in legs {
+            let tick = tick_of(leg.index);
+            let scale = mad.hypot(2. * tick).hypot(0.0003 * k);
+            if gap > 3. * scale {
+                // Share the parity gap in proportion to each leg's miss.
+                // The wider spread limits how much a small miss can
+                // explain when the opposite midpoint is uncertain.
+                let share = leg.miss / total.hypot(half_width).hypot(tick);
+                weights[leg.index] /= 1. + (share * gap / scale).powi(2);
+            }
+        }
+    }
+}
+
 // Freeze reliability at the pilot. A trial cannot make a troublesome
 // quote cheaper by moving the forward or the smile away from it.
 pub(super) fn reliability(
@@ -215,8 +309,9 @@ pub(super) fn reliability(
     let mut weights = vec![0.; chain.rows.len()];
     for (j, rows) in chain.expiry_rows().enumerate() {
         let (f, d, t) = (carry.f[j], carry.d[j], carry.times[j]);
+        let selection = pilot.resolved_quote_selection()[j];
         let pricer = pilot.expiry(j).unwrap().pricer();
-        let scores = (!chain.spec.is_futures()).then(|| contrast(chain, j));
+        let scores = contrast(chain, j);
         let start_row = rows.start;
         let mut indices = rows.filter(|&i| selected[i]).collect::<Vec<_>>();
         indices.sort_unstable_by_key(|&i| {
@@ -255,83 +350,51 @@ pub(super) fn reliability(
                 });
                 errors.push((miss, noise));
                 weights[i] = opposite_weight(r, &indices, chain, f, d, noise);
-                if scores.is_some() {
-                    if !plateau_expiries.get(j).copied().unwrap_or(false)
-                        && !chain.has_parity_pair(r)
-                        && r.kind.is_itm_beyond(k / f, 0.03)
-                    {
-                        weights[i] = 0.;
-                    } else if !r.kind.is_otm(k / f)
-                        && r.opposite
-                            .is_some_and(|o| chain.rows[o].raw_spread().is_some())
-                    {
-                        let depth = r.kind.intrinsic(f, k);
-                        let leverage = depth / (value - depth).abs().max(noise);
-                        weights[i] /= 1. + (leverage / 10.).powi(2);
+                if !chain.spec.is_futures_style_margin()
+                    && !plateau_expiries.get(j).copied().unwrap_or(false)
+                    && r.opposite.is_none()
+                    && r.kind.is_itm_beyond(k / f, 0.03)
+                {
+                    weights[i] = 0.;
+                } else if (!selection.includes(r.kind, k / f)
+                    || (!chain.spec.is_futures()
+                        && chain.expiries.len() <= 5
+                        && !r.kind.is_otm(k / f)))
+                    && r.opposite
+                        .is_some_and(|o| chain.rows[o].raw_spread().is_some())
+                {
+                    let depth = r.kind.intrinsic(f, k);
+                    let leverage = depth / (value - depth).abs().max(noise);
+                    weights[i] /= 1. + (leverage / 10.).powi(2);
+                } else if let Some(o) = r.opposite.map(|o| &chain.rows[o]) {
+                    if !selection.includes(o.kind, o.strike / f) {
+                        if let (Some(a), Some(b)) = (r.raw_spread(), o.raw_spread()) {
+                            let gap =
+                                (b.width() - a.width()).max(0.) / (a.width() + b.width() + r.tick);
+                            weights[i] += weights[i] * 3. * gap.powi(2) * (r.tick / noise).powi(2);
+                        }
                     }
                 }
             }
             groups.push((k, start..errors.len()));
             // A validated strike has at most one call and one put, sorted call first.
             if let [Some((c, pilot_c, call)), Some((p, pilot_p, put))] = legs {
-                if let Some(scores) = &scores {
-                    // Wide midpoints cannot establish a parity trend for tighter legs.
-                    let tick = chain.rows[call.index].tick + chain.rows[put.index].tick;
-                    if 2. * call.half_width.hypot(put.half_width) > (0.002 * k).max(4. * tick) {
-                        continue;
-                    }
-                    let score = scores[call.index - start_row];
-                    if score > 0. {
-                        weights[call.index] *=
-                            call.contrast_weight(put, score, (f - k).max(0.) / f);
-                        weights[put.index] *= put.contrast_weight(call, score, (k - f).max(0.) / f);
-                    }
+                let score = scores[call.index - start_row].score;
+                if score > 0. {
+                    weights[call.index] *= call.contrast_weight(put, score, (f - k).max(0.) / f);
+                    weights[put.index] *= put.contrast_weight(call, score, (k - f).max(0.) / f);
                 }
-                pairs.push((k, (c - p) - (pilot_c - pilot_p), [call, put]));
+                let tick = chain.rows[call.index].tick + chain.rows[put.index].tick;
+                if 2. * call.half_width.hypot(put.half_width) <= (0.02 * k).max(4. * tick) {
+                    pairs.push((k, (c - p) - (pilot_c - pilot_p), [call, put]));
+                }
             }
         }
         let local = quotes::local_weights(&groups, &errors, |i| errors[i].1);
         for (&i, w) in indices.iter().zip(local) {
             weights[i] *= w;
         }
-        if pairs.len() < 5 {
-            continue;
-        }
-        for (i, &(k, residual, legs)) in pairs.iter().enumerate() {
-            // A discount error tilts parity residuals across strikes. Remove
-            // the local Theil–Sen trend before measuring their dispersion.
-            let nearby = quotes::nearest_four(&pairs, i, |p| p.0);
-            let mut slopes = Vec::with_capacity(6);
-            for (j, a) in nearby.iter().enumerate() {
-                for b in &nearby[..j] {
-                    slopes.push((a.1 - b.1) / (a.0 - b.0));
-                }
-            }
-            let slope = median(&mut slopes);
-            let mut levels = nearby
-                .iter()
-                .map(|p| p.1 - slope * (p.0 - k))
-                .collect::<Vec<_>>();
-            let center = median(&mut levels);
-            let gap = (residual - center).abs();
-            for v in &mut levels {
-                *v = (*v - center).abs();
-            }
-            let mad = median(&mut levels);
-            let total = legs[0].miss + legs[1].miss;
-            let half_width = legs[0].half_width.max(legs[1].half_width);
-            for leg in legs {
-                let r = &chain.rows[leg.index];
-                let scale = mad.hypot(2. * r.tick).hypot(0.0003 * k);
-                if gap > 3. * scale {
-                    // Share the parity gap in proportion to each leg's miss.
-                    // The wider spread limits how much a small miss can
-                    // explain when the opposite midpoint is uncertain.
-                    let share = leg.miss / total.hypot(half_width).hypot(r.tick);
-                    weights[leg.index] /= 1. + (share * gap / scale).powi(2);
-                }
-            }
-        }
+        apply_tight_parity_weights(&pairs, |i| chain.rows[i].tick, &mut weights);
     }
     Ok(weights)
 }
@@ -410,7 +473,7 @@ mod tests {
             assert_eq!(scores.len(), rows.len());
             for (q, &score) in rows.iter().zip(&scores) {
                 assert_eq!(
-                    score > 0.,
+                    score.score > 0.,
                     n == 6 && (q.strike == 99. || q.strike == 101.),
                     "{scores:?}"
                 );
@@ -487,6 +550,60 @@ mod tests {
         Ok(())
     }
 
+    #[test]
+    fn spot_screening_is_invariant_to_quote_order() -> Result<()> {
+        // Put(98) has an impossible bid and shares strike 98 with Call(98).
+        // Call(100) fails its chord against (Call(98), Call(102)) only while
+        // Call(98) still reads as paired. Screening must evaluate every row
+        // against the unmutated book so quote order cannot change the outcome.
+        let mut quotes = vec![
+            Quote::put(96., 1., 1.02),
+            Quote::put(98., 10., 10.02),
+            Quote::call(98., 4., 4.02),
+            Quote::put(100., 3., 3.02),
+            Quote::call(100., 3.60, 3.62),
+            Quote::call(102., 2., 2.02),
+            Quote::put(102., 4., 4.02),
+        ];
+        let cfg = FitConfig::default();
+        let run = |quotes: Vec<Quote>| -> Result<Vec<_>> {
+            let mut data = OptionChain::new(
+                ContractSpec::linear_spot(American),
+                0.01,
+                vec![ExpiryQuotes::new(0.5, quotes)],
+            );
+            data.spot_ref = Some(100.);
+            let chain = data.prepare()?;
+            let (book, _) = prepare(&chain, &cfg)?;
+            let mut rows: Vec<_> = book
+                .rows
+                .iter()
+                .map(|r| {
+                    (
+                        r.kind,
+                        r.strike,
+                        r.bid.map(|p| p.value()),
+                        r.ask.map(|p| p.value()),
+                    )
+                })
+                .collect();
+            rows.sort_by(|a, b| {
+                a.1.total_cmp(&b.1)
+                    .then_with(|| (a.0 == Put).cmp(&(b.0 == Put)))
+            });
+            Ok(rows)
+        };
+        let forward = run(quotes.clone())?;
+        quotes.reverse();
+        let reversed = run(quotes)?;
+        assert_eq!(forward, reversed);
+        for &(kind, strike, bid, _) in &forward {
+            let dropped = (kind == Put && strike == 98.) || (kind == Call && strike == 100.);
+            assert_eq!(bid.is_none(), dropped, "{kind:?} {strike}: {forward:?}");
+        }
+        Ok(())
+    }
+
     fn pilot() -> Result<Surface> {
         let quotes = vec![Quote::call(100., 3.95, 4.05)];
         Ok(crate::unfold(&input(Upfront, 0.01, quotes))?.surface)
@@ -542,7 +659,12 @@ mod tests {
 
     #[test]
     fn parity_only_penalizes_the_rich_leg_outside_three_scales() -> Result<()> {
-        let pilot = pilot()?;
+        let quotes = vec![Quote::call(100., 3.95, 4.05)];
+        let cfg = FitConfig {
+            quote_selection: crate::QuoteSelection::All,
+            ..FitConfig::default()
+        };
+        let pilot = crate::unfold_with(&input(Upfront, 0.01, quotes), &cfg)?.surface;
         let pricer = pilot.expiry(0).unwrap().pricer();
         let pairs = |extra| -> Result<Vec<Quote>> {
             let mut quotes = vec![];

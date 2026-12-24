@@ -417,11 +417,12 @@ impl CarryCurve {
     pub(crate) fn direct_seed(
         chain: &PreparedChain<'_>,
         cfg: &CarryConfig,
+        paired_only: bool,
         previous: Option<(&Self, &[usize])>,
     ) -> Result<Self> {
         let groups = chain.calendar.groups();
         if groups.len() == 1 {
-            return estimate_carry(chain, None, cfg);
+            return estimate_carry_with(chain, None, cfg, paired_only);
         }
 
         let mut slots = vec![None; chain.expiries.len()];
@@ -549,15 +550,18 @@ impl CarryCurve {
     pub(crate) fn plateaus(
         chain: &PreparedChain<'_>,
         cfg: &CarryConfig,
+        paired_only: bool,
     ) -> Result<Vec<(usize, f64, f64)>> {
-        Ok(parity::collect(chain, ExercisePremiums::Unstripped, cfg)?
-            .exercise_windows
-            .into_iter()
-            .map(|e| {
-                let d = (e.spot - e.call.mid.value()) / e.call.strike;
-                (e.expiry, d, e.put.mid.value() + e.spot - d * e.put.strike)
-            })
-            .collect())
+        Ok(
+            parity::collect_with(chain, ExercisePremiums::Unstripped, cfg, paired_only)?
+                .exercise_windows
+                .into_iter()
+                .map(|e| {
+                    let d = (e.spot - e.call.mid.value()) / e.call.strike;
+                    (e.expiry, d, e.put.mid.value() + e.spot - d * e.put.strike)
+                })
+                .collect(),
+        )
     }
 
     // Only the spot and prepaid prices participate in the coupled smile step.
@@ -946,6 +950,15 @@ pub(crate) fn estimate_carry(
     adjustment: Option<ExerciseAdjustment<'_>>,
     cfg: &CarryConfig,
 ) -> Result<CarryCurve> {
+    estimate_carry_with(chain, adjustment, cfg, false)
+}
+
+fn estimate_carry_with(
+    chain: &PreparedChain<'_>,
+    adjustment: Option<ExerciseAdjustment<'_>>,
+    cfg: &CarryConfig,
+    paired_only: bool,
+) -> Result<CarryCurve> {
     let expiries: Vec<_> = chain
         .expiries
         .iter()
@@ -964,7 +977,7 @@ pub(crate) fn estimate_carry(
         }
     });
     let dividends = adjustment.and_then(|a| a.carry.dividends.as_ref());
-    let data = parity::collect(chain, premiums, cfg)?;
+    let data = parity::collect_with(chain, premiums, cfg, paired_only)?;
     let estimates = joint::fit(&data, &times, chain, cfg, dividends)?;
     let sources = data
         .slices
@@ -1519,13 +1532,14 @@ mod tests {
         };
         let input = OptionChain::new(spec, 0.01, books.to_vec());
         let chain = input.prepare()?;
-        let prior = CarryCurve::direct_seed(&chain, &cfg, None)?;
+        let prior = CarryCurve::direct_seed(&chain, &cfg, false, None)?;
         check(&prior, &books)?;
 
         let counts = chain.pairs.iter().map(Vec::len).collect::<Vec<_>>();
         books[2].quotes.pop();
         let screened = OptionChain::new(spec, 0.01, books.to_vec());
-        let next = CarryCurve::direct_seed(&screened.prepare()?, &cfg, Some((&prior, &counts)))?;
+        let next =
+            CarryCurve::direct_seed(&screened.prepare()?, &cfg, false, Some((&prior, &counts)))?;
         check(&next, &books)?;
         assert!(prior.forwards()[0] - next.forwards()[0] > 0.01);
         for j in [1, 3] {
@@ -1548,7 +1562,9 @@ mod tests {
         input.spot_ref = Some(100.);
         let chain = input.prepare()?;
         let cfg = Default::default();
-        let [(expiry, d, pv)]: [_; 1] = CarryCurve::plateaus(&chain, &cfg)?.try_into().unwrap();
+        let [(expiry, d, pv)]: [_; 1] = CarryCurve::plateaus(&chain, &cfg, false)?
+            .try_into()
+            .unwrap();
         assert_eq!(expiry, 1);
         assert_abs_diff_eq!(d, 0.99, epsilon = 1e-12);
         assert_abs_diff_eq!(pv, 2., epsilon = 1e-12);

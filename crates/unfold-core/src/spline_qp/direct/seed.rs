@@ -285,9 +285,10 @@ pub(super) fn clamp_feasible(
 pub(super) fn spot_seed(
     chain: &PreparedChain<'_>,
     raw: &CarryCurve,
-    cfg: &CarryConfig,
+    fit_cfg: &FitConfig,
     bounds: &[(f64, f64)],
 ) -> Result<Seed> {
+    let cfg = &fit_cfg.carry;
     let n = raw.f.len();
     let tick = chain.min_tick();
     let books = (0..n).map(|j| book::parity(chain, j)).collect::<Vec<_>>();
@@ -295,7 +296,8 @@ pub(super) fn spot_seed(
     let dense = !cfg.allow_negative_rates && n >= 4 && support.iter().all(|&s| s);
     let spot = pilot.s0;
     let front = pilot.a[0];
-    let windows = CarryCurve::plateaus(chain, cfg)?;
+    let paired_only = fit_cfg.quote_selection == crate::QuoteSelection::OtmOnly;
+    let windows = CarryCurve::plateaus(chain, cfg, paired_only)?;
     let mut plateau_expiries = vec![false; n];
     for &(j, _, _) in &windows {
         plateau_expiries[j - 1..=(j + 1).min(n - 1)].fill(true);

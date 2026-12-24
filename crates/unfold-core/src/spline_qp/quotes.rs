@@ -244,7 +244,13 @@ pub(super) fn observations<'a>(
                     }
                     // Stripping a premium cannot recover continuation from
                     // an exercise-dominated price. Daily margin has no discount.
-                    let paired = direct && chain.has_parity_pair(row);
+                    let paired = match pilot {
+                        Pilot::Direct(QuoteSelection::OtmOnly) => row
+                            .opposite
+                            .is_some_and(|o| chain.rows[o].raw_spread().is_some()),
+                        Pilot::Direct(_) => chain.has_parity_pair(row),
+                        Pilot::Standard(_) => false,
+                    };
                     if upfront_american && !paired && row.kind.is_itm_beyond(x, 0.03) {
                         return None;
                     }
@@ -290,7 +296,7 @@ pub(super) fn observations<'a>(
                                 let depth = row.kind.intrinsic(1., x) * scale;
                                 let noise = evidence.noise.hypot(0.08 * depth);
                                 contrast.as_ref().map_or(noise, |scores| {
-                                    noise * (1. + scores[i - expiry.rows.start].powi(2))
+                                    noise * (1. + scores[i - expiry.rows.start].score.powi(2))
                                 })
                             } else {
                                 evidence.noise
