@@ -222,6 +222,7 @@ impl<'a> Driver<'a> {
                     restart = true;
                     let warm = at.trial(self.probe.chain, at.s0, f, d, pv)?;
                     fit.surface = fit.surface.with_carry(warm);
+                    fit.basis = 0.0;
                     current = fit;
                     continue;
                 }
@@ -254,6 +255,7 @@ impl<'a> Driver<'a> {
         }
     }
 
+    #[expect(clippy::too_many_arguments)]
     fn step<'b>(
         &'b self,
         mode: DividendMode<'b>,
@@ -262,6 +264,7 @@ impl<'a> Driver<'a> {
         predict: bool,
         current: &'b Surface,
         trust: &Trust,
+        basis: f64,
     ) -> Step<'b> {
         Step {
             spot: Some(SpotMode {
@@ -284,6 +287,8 @@ impl<'a> Driver<'a> {
             selected: &self.selected,
             damping: trust.damping,
             scaled: trust.scaled,
+            basis,
+            fixed_curve_shift: None,
             model: Default::default(),
         }
     }
@@ -316,7 +321,9 @@ impl<'a> Driver<'a> {
         // A warm start can carry cash outside the new support. Require a
         // feasible step on this support before accepting a certificate.
         let stage_cuts = cuts.len();
+        let initial_basis = initial.as_ref().map_or(0.0, |a| a.basis);
         let mut warm_surface: Option<Surface> = None;
+        let mut warm_basis = initial_basis;
         let mut warm_passes = 0usize;
         let start = initial.as_ref().map_or(&self.pilot, |a| &a.surface);
         let mut predict = !restart && !self.probe.chain.calendar.pairs().is_empty();
@@ -337,10 +344,12 @@ impl<'a> Driver<'a> {
                 && self.probe.chain.rows.len() > 1200
                 && !self.probe.chain.calendar.pairs().is_empty()
             {
-                let warm_result = {
+                let (warm_result, next_basis) = {
                     let current = warm_surface.as_ref().unwrap_or(start);
-                    self.step(mode, plateau, refresh, predict, current, &trust)
-                        .warm()
+                    let mut step =
+                        self.step(mode, plateau, refresh, predict, current, &trust, warm_basis);
+                    let result = step.warm();
+                    (result, step.model.next_basis)
                 };
                 if let Ok((s, c)) = warm_result {
                     let candidate = make(s, c);
@@ -358,20 +367,20 @@ impl<'a> Driver<'a> {
                                 .any(|(&a, &b)| (a > tick) != (b > tick));
                         }
                         warm_passes += 1;
+                        warm_basis = next_basis;
                         warm_surface = Some(candidate);
                         continue;
                     }
                 }
                 warm_passes = 2;
+                warm_basis = initial_basis;
                 warm_surface = None;
             }
-            let current = trust
-                .accepted
-                .as_ref()
-                .map(|a| &a.surface)
-                .or(warm_surface.as_ref())
-                .unwrap_or(start);
-            let mut step = self.step(mode, plateau, refresh, predict, current, &trust);
+            let (current, basis) = match &trust.accepted {
+                Some(a) => (&a.surface, a.basis),
+                None => (warm_surface.as_ref().unwrap_or(start), warm_basis),
+            };
+            let mut step = self.step(mode, plateau, refresh, predict, current, &trust, basis);
             let saved_cuts = cuts.len();
             let proposal = self
                 .probe
@@ -386,6 +395,7 @@ impl<'a> Driver<'a> {
                 {
                     predict = false;
                     warm_passes = 2;
+                    warm_basis = initial_basis;
                     warm_surface = None;
                     cuts.truncate(stage_cuts);
                     continue;

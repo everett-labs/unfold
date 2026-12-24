@@ -203,6 +203,20 @@ impl Qp {
         self.le(excess, u.clone());
         self.penalty(u, weight);
     }
+    #[cfg(test)]
+    pub fn eval_objective(&self, x: &[f64]) -> f64 {
+        let linear: f64 = self.linear.iter().zip(x).map(|(a, b)| a * b).sum();
+        let quad: f64 = self
+            .hessian
+            .rows
+            .iter()
+            .zip(&self.hessian.cols)
+            .zip(&self.hessian.values)
+            .map(|((&i, &j), &v)| (if i == j { 0.5 * v } else { v }) * x[i] * x[j])
+            .sum();
+        linear + quad
+    }
+
     pub fn num_vars(&self) -> usize {
         self.linear.len()
     }

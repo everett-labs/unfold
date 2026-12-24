@@ -96,6 +96,8 @@ fn spot_step<'a>(probe: &'a Probe<'a>, current: &'a Surface, mode: DividendMode<
         dynamic_weights: None,
         damping: 1e-5,
         scaled: true,
+        basis: 0.0,
+        fixed_curve_shift: None,
         model: Variables::default(),
     }
 }
