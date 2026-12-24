@@ -40,6 +40,7 @@ enum DividendMode<'a> {
 #[derive(Clone, Copy)]
 struct SpotMode<'a> {
     mode: DividendMode<'a>,
+    plateau: bool,
     refresh: bool,
 }
 

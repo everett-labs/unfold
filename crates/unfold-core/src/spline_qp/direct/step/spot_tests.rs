@@ -81,6 +81,7 @@ fn spot_step<'a>(probe: &'a Probe<'a>, current: &'a Surface, mode: DividendMode<
     Step {
         spot: Some(SpotMode {
             mode,
+            plateau: false,
             refresh: true,
         }),
         current,
@@ -141,12 +142,17 @@ fn debias_removes_stale_cash_without_shrinking_the_supported_event() -> Result<(
         assert!(step.model.predicted < 0. && change < 0.);
         let loss = |s: &Surface| -> Result<f64> {
             let mut sum = 0.;
+            let huber = |r: f64| {
+                let a = r.abs();
+                if a <= 1. { 0.5 * a * a } else { a - 0.5 }
+            };
+            let noise = TICK.hypot(0.005);
             for (e, slice) in input.expiries.iter().zip(s.expiries()) {
                 let pricer = slice.pricer();
                 for q in &e.quotes {
                     let mid = q.bid.unwrap().midpoint(q.ask.unwrap());
-                    let z = (pricer.price(q.kind, q.strike)? - mid).abs() / TICK.hypot(0.005);
-                    sum += if z <= 1. { z * z / 2. } else { z - 0.5 };
+                    let p = pricer.price(q.kind, q.strike)?;
+                    sum += huber((p - mid) / noise);
                 }
             }
             Ok(sum)
@@ -236,7 +242,7 @@ fn coupled_calendar_repairs_broad_inversions() -> Result<()> {
         cfg.spline.max_cal_refinements = budget;
         let probe = fit(&chain, base, &cfg)?;
         let mut step = spot_step(&probe, &current, SUPPORT);
-        step.damping = 0.16;
+        step.damping = 0.8;
         step.spot.as_mut().unwrap().refresh = refresh.unwrap_or(true);
         let active = refresh.is_some().then_some(&mut step);
         let (trial, _, mut cache) = probe.program(None, None, &mut vec![], &make, active)?;

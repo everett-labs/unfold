@@ -752,6 +752,20 @@ pub(super) fn spot_seed(
             }
         }
     }
+    // With several drops, the median growth can miss even the front
+    // financing rate. Preserve a supported, cash-free front crossing.
+    if !plateau
+        && !cfg.allow_negative_rates
+        && n <= 5
+        && support[0]
+        && h[0] == 0.
+        && h.iter().any(|&v| v > 0.)
+    {
+        let rate = ((f[0] / spot).ln() / pilot.times[0]).clamp(0., cfg.max_rate);
+        for (v, &t) in d.iter_mut().zip(&pilot.times) {
+            *v = v.min((-rate * t).exp());
+        }
+    }
     // When multiple drops drag the initial financing rate to zero (d == 1),
     // use the remaining supported intervals to restore financing to their sizes.
     if !cfg.allow_negative_rates
@@ -770,23 +784,9 @@ pub(super) fn spot_seed(
             for (j, v) in h.iter_mut().enumerate().skip(1) {
                 if *v > 0. {
                     let dt = elapsed(&pilot.times, j);
-                    *v = v.max(d[j] * (f[j - 1] * (growth * dt).exp() - f[j]));
+                    *v = d[j] * (f[j - 1] * (growth * dt).exp() - f[j]);
                 }
             }
-        }
-    }
-    // With several drops, the median growth can miss even the front
-    // financing rate. Preserve a supported, cash-free front crossing.
-    if !plateau
-        && !cfg.allow_negative_rates
-        && n <= 5
-        && support[0]
-        && h[0] == 0.
-        && h.iter().any(|&v| v > 0.)
-    {
-        let rate = ((f[0] / spot).ln() / pilot.times[0]).clamp(0., cfg.max_rate);
-        for (v, &t) in d.iter_mut().zip(&pilot.times) {
-            *v = v.min((-rate * t).exp());
         }
     }
     // Exercise wings can lack opposite bids, so paired parity cannot veto them.
