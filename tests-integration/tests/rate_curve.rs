@@ -12,6 +12,9 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+#[path = "support/spot.rs"]
+mod spot;
+
 use approx::assert_abs_diff_eq;
 use tests_integration::reference_call;
 use unfold_core::ExerciseStyle::*;
@@ -60,6 +63,64 @@ fn european_expiry(
         });
     }
     ExpiryQuotes::new(t, quotes)
+}
+
+// Independent binomial rollback for American upfront futures (zero futures drift).
+fn american_futures_expiry(
+    delivery: &str,
+    level: f64,
+    rate: f64,
+    steps: usize,
+    half_spread: f64,
+) -> ExpiryQuotes {
+    const DT: f64 = 1. / 800.;
+    let up = (0.20 * DT.sqrt()).exp();
+    let p = 1. / (1. + up);
+    let discount = (-rate * DT).exp();
+    let mut quotes = Vec::new();
+    for k in (-8..=8).map(|i| level + 2. * f64::from(i)) {
+        for (kind, sign) in [(Call, 1.), (Put, -1.)] {
+            let mut values = vec![0.; steps + 2];
+            for n in (0..=steps).rev() {
+                let mut f = level * up.powi(-(n as i32));
+                for i in 0..=n {
+                    let hold = discount * ((1. - p) * values[i] + p * values[i + 1]);
+                    values[i] = hold.max(sign * (f - k));
+                    f *= up * up;
+                }
+            }
+            let mid = values[0];
+            quotes.push(if mid > half_spread + 1e-4 {
+                if kind == Call {
+                    Quote::call(k, mid - half_spread, mid + half_spread)
+                } else {
+                    Quote::put(k, mid - half_spread, mid + half_spread)
+                }
+            } else {
+                Quote::ask_only(kind, k, (mid + half_spread).max(0.01))
+            });
+        }
+    }
+    let mut expiry = ExpiryQuotes::new(steps as f64 * DT, quotes);
+    expiry.delivery = Some(delivery.into());
+    expiry
+}
+
+fn widen_quotes(chain: &mut OptionChain, half_spread: f64) {
+    for expiry in &mut chain.expiries {
+        for q in &mut expiry.quotes {
+            if let (Some(b), Some(a)) = (q.bid, q.ask) {
+                let mid = b.midpoint(a);
+                if mid > half_spread + 0.01 {
+                    q.bid = Some(mid - half_spread);
+                    q.ask = Some(mid + half_spread);
+                } else {
+                    q.bid = None;
+                    q.ask = Some((mid + half_spread).max(0.01));
+                }
+            }
+        }
+    }
 }
 
 #[test]
@@ -428,6 +489,604 @@ fn rate_curve_respects_european_carry_config_bounds() -> Result<()> {
     assert!(
         rates.iter().all(|&r| (r + 0.025).abs() < 0.008),
         "expected negative rates near -2.5%, got {rates:?}"
+    );
+    Ok(())
+}
+
+#[test]
+fn rate_curve_stabilizes_american_noisy_short_end() -> Result<()> {
+    // 1. American upfront futures: short published tenor with wide spreads where reference-free
+    //    falls back to the midpoint of [0%, 6%] (3%) instead of the true 5.5% curve.
+    {
+        let am_rate = 0.055;
+        let mut e0 = american_futures_expiry("F1", 100., am_rate, 32, 0.35);
+        let mut e1 = american_futures_expiry("F1", 100., am_rate, 240, 0.35);
+        e0.public_forward = Some(100.);
+        e1.public_forward = Some(100.);
+        let mut chain = OptionChain::new(
+            ContractSpec::linear_futures(American, Upfront),
+            0.01,
+            vec![e0, e1],
+        );
+        let without = unfold(&chain)?;
+        chain.rate_curve = vec![RatePoint::new(0.04, am_rate), RatePoint::new(0.5, am_rate)];
+        let with = unfold(&chain)?;
+        check_audit(&with);
+        let err_without = (without.surface.carry().zero_rates().unwrap()[0] - am_rate).abs();
+        let err_with = (with.surface.carry().zero_rates().unwrap()[0] - am_rate).abs();
+        assert!(
+            err_without > 0.015,
+            "expected fallback error, got {err_without}"
+        );
+        assert!(
+            err_with < 0.006 && err_with < err_without * 0.4,
+            "American futures short rate did not stabilize: {err_without} -> {err_with}"
+        );
+        assert!(with.diagnostics.quote_fit.inside_spread_pct >= 95.0);
+    }
+
+    // 2. American spot: wide short-end book with noisy parity skew inside spreads.
+    {
+        let mut chain = spot::spot_book(&[32, 240, 480], &[], 0.035);
+        for (j, expiry) in chain.expiries.iter_mut().enumerate() {
+            let skew = if j == 0 { 0.008 } else { 0.018 };
+            for q in &mut expiry.quotes {
+                if let (Some(b), Some(a)) = (q.bid, q.ask) {
+                    let mid = b.midpoint(a);
+                    let sign = if q.kind == Call { 1.0 } else { -1.0 };
+                    let shifted = mid + 0.5 * sign * skew * (q.strike - 100.0);
+                    if shifted > 0.36 {
+                        q.bid = Some(shifted - 0.35);
+                        q.ask = Some(shifted + 0.35);
+                    } else {
+                        q.bid = None;
+                        q.ask = Some((shifted + 0.35).max(0.01));
+                    }
+                }
+            }
+        }
+        let without = unfold(&chain)?;
+        chain.rate_curve = vec![
+            RatePoint::new(0.04, spot::RATE),
+            RatePoint::new(0.6, spot::RATE),
+        ];
+        let with = unfold(&chain)?;
+        check_audit(&with);
+        let err_without = (without.surface.carry().zero_rates().unwrap()[0] - spot::RATE).abs();
+        let err_with = (with.surface.carry().zero_rates().unwrap()[0] - spot::RATE).abs();
+        assert!(
+            err_without > 0.015,
+            "expected noisy American spot error, got {err_without}"
+        );
+        assert!(
+            err_with < 0.006 && err_with < err_without * 0.4,
+            "American spot short rate did not stabilize: {err_without} -> {err_with}"
+        );
+        assert!(with.diagnostics.quote_fit.inside_spread_pct >= 95.0);
+    }
+
+    Ok(())
+}
+
+#[test]
+fn rate_curve_anchors_sparse_unanchored_american_spot() -> Result<()> {
+    // High continuous dividend yield makes forward drift near zero (r - q = 0.5%),
+    // so an unanchored wide book cannot separate funding rate from yield without a curve.
+    let mut chain = spot::spot_book(&[80, 160, 240, 360, 520, 720], &[], 0.035);
+    chain.spot_ref = None;
+    for expiry in &mut chain.expiries {
+        expiry.quotes.retain(|q| {
+            let k = q.strike;
+            (k - 90.).abs() < 1e-6 || (k - 100.).abs() < 1e-6 || (k - 110.).abs() < 1e-6
+        });
+    }
+    widen_quotes(&mut chain, 0.50);
+
+    let without = unfold(&chain)?;
+    chain.rate_curve = vec![
+        RatePoint::new(0.1, spot::RATE),
+        RatePoint::new(1.0, spot::RATE),
+    ];
+    let with = unfold(&chain)?;
+    check_audit(&with);
+    let max_err = |fit: &Fit| {
+        fit.surface
+            .carry()
+            .zero_rates()
+            .unwrap()
+            .iter()
+            .map(|&r| (r - spot::RATE).abs())
+            .fold(0.0_f64, f64::max)
+    };
+    let err_without = max_err(&without);
+    let err_with = max_err(&with);
+    assert!(
+        err_without > 0.015,
+        "expected unanchored error, got {err_without}"
+    );
+    assert!(
+        err_with < 0.008 && err_with < err_without * 0.5,
+        "unanchored American spot did not improve: {err_without} -> {err_with}"
+    );
+    Ok(())
+}
+
+#[test]
+fn wrong_rate_curve_cannot_overpower_tight_american_books() -> Result<()> {
+    let true_rate = 0.04;
+
+    // Cover both without-basis (1-, 2-expiry) and with-basis (4-expiry) regimes.
+    for steps in [&[400usize][..], &[400, 800][..], &[200, 400, 600, 800][..]] {
+        let spot_forwards: Vec<f64> = steps
+            .iter()
+            .map(|&s| 100. * (true_rate * s as f64 * spot::DT).exp())
+            .collect();
+        let chains = vec![
+            (
+                "american_futures",
+                OptionChain::new(
+                    ContractSpec::linear_futures(American, Upfront),
+                    0.01,
+                    steps
+                        .iter()
+                        .map(|&s| american_futures_expiry("A", 100., true_rate, s, 0.01))
+                        .collect(),
+                ),
+                vec![100.; steps.len()],
+            ),
+            (
+                "american_spot",
+                {
+                    let mut chain = spot::spot_book(steps, &[], 0.0);
+                    if steps.len() == 1 {
+                        chain.spot_ref = Some(100.0);
+                    }
+                    chain
+                },
+                spot_forwards,
+            ),
+        ];
+
+        for (name, base, true_forwards) in chains {
+            for wrong_rate in [true_rate + 0.02, true_rate - 0.02] {
+                let mut chain = base.clone();
+                chain.rate_curve = vec![
+                    RatePoint::new(0.25, wrong_rate),
+                    RatePoint::new(1.0, wrong_rate),
+                ];
+                let fit = unfold(&chain)?;
+                check_audit(&fit);
+                assert!(
+                    fit.diagnostics.quote_fit.inside_spread_pct >= 95.0,
+                    "{name} (n={}) @ {wrong_rate}: inside={}",
+                    steps.len(),
+                    fit.diagnostics.quote_fit.inside_spread_pct
+                );
+                let rates = fit.surface.carry().zero_rates().unwrap();
+                let forwards = fit.surface.carry().forwards();
+                for (j, (&r, (&f, &f_true))) in rates
+                    .iter()
+                    .zip(forwards.iter().zip(&true_forwards))
+                    .enumerate()
+                {
+                    assert!(
+                        (r - true_rate).abs() < 0.005,
+                        "{name}[{j}] (n={}) @ wrong={wrong_rate}: rate {r} displaced from {true_rate}",
+                        steps.len()
+                    );
+                    assert!(
+                        (f - f_true).abs() < 0.05,
+                        "{name}[{j}] (n={}) @ wrong={wrong_rate}: forward {f} displaced from {f_true}",
+                        steps.len()
+                    );
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn rate_curve_respects_american_carry_config_bounds() -> Result<()> {
+    let make_wide_spot = || {
+        // Widen spreads so extreme external curves genuinely press against
+        // CarryConfig bounds rather than being held away by tight 1-cent spreads.
+        let mut chain = spot::spot_book(&[160, 320, 480], &[], 0.04);
+        widen_quotes(&mut chain, 0.45);
+        chain
+    };
+    let make_chains = || {
+        vec![
+            OptionChain::new(
+                ContractSpec::linear_futures(American, Upfront),
+                0.01,
+                vec![
+                    american_futures_expiry("A", 100., 0.01, 200, 0.20),
+                    american_futures_expiry("A", 100., 0.01, 400, 0.20),
+                ],
+            ),
+            make_wide_spot(),
+        ]
+    };
+
+    // Negative rate curve with allow_negative_rates = false must keep D <= 1 and monotone.
+    let cfg_nonneg = FitConfig::default();
+    assert!(!cfg_nonneg.carry.allow_negative_rates);
+    for mut chain in make_chains() {
+        chain.rate_curve = vec![RatePoint::new(0.25, -0.03), RatePoint::new(1.0, -0.03)];
+        let fit = unfold_with(&chain, &cfg_nonneg)?;
+        check_audit(&fit);
+        let d = fit.surface.carry().discount_factors().unwrap();
+        assert!(d.iter().all(|&v| v <= 1.0 + 1e-12), "discounts={d:?}");
+        assert!(
+            d.windows(2).all(|w| w[0] >= w[1] - 1e-12),
+            "discounts={d:?}"
+        );
+    }
+
+    // Rate curve above max_rate must stay within max_rate.
+    let mut cfg_capped = FitConfig::default();
+    cfg_capped.carry.max_rate = 0.08;
+    for mut chain in make_chains() {
+        chain.rate_curve = vec![RatePoint::new(0.25, 0.25), RatePoint::new(1.0, 0.25)];
+        let fit = unfold_with(&chain, &cfg_capped)?;
+        check_audit(&fit);
+        let rates = fit.surface.carry().zero_rates().unwrap();
+        assert!(
+            rates.iter().all(|&r| r <= cfg_capped.carry.max_rate + 1e-6),
+            "rates={rates:?}"
+        );
+    }
+
+    // Paired positive counterpart: allow_negative_rates = true accepts a negative rate_curve
+    // on both wide American futures and the exact same wide American spot chain (confirming
+    // the allow_negative_rates = false clamp above was genuinely binding).
+    let mut cfg_neg = FitConfig::default();
+    cfg_neg.carry.allow_negative_rates = true;
+    {
+        let mut fut = OptionChain::new(
+            ContractSpec::linear_futures(American, Upfront),
+            0.01,
+            vec![
+                american_futures_expiry("A", 100., -0.025, 200, 0.30),
+                american_futures_expiry("A", 100., -0.025, 400, 0.30),
+            ],
+        );
+        fut.rate_curve = vec![RatePoint::new(0.25, -0.025), RatePoint::new(1.0, -0.025)];
+        let fit = unfold_with(&fut, &cfg_neg)?;
+        check_audit(&fit);
+        let d = fit.surface.carry().discount_factors().unwrap();
+        let rates = fit.surface.carry().zero_rates().unwrap();
+        assert!(d.iter().all(|&v| v > 1.0), "expected D > 1, got {d:?}");
+        assert!(
+            rates.iter().all(|&r| (r + 0.025).abs() < 0.008),
+            "expected negative futures rates near -2.5%, got {rates:?}"
+        );
+    }
+    {
+        let mut spot_neg = make_wide_spot();
+        spot_neg.rate_curve = vec![RatePoint::new(0.25, -0.03), RatePoint::new(1.0, -0.03)];
+        let fit = unfold_with(&spot_neg, &cfg_neg)?;
+        check_audit(&fit);
+        let d = fit.surface.carry().discount_factors().unwrap();
+        let rates = fit.surface.carry().zero_rates().unwrap();
+        assert!(d.iter().all(|&v| v > 1.0), "expected spot D > 1, got {d:?}");
+        assert!(
+            rates.iter().all(|&r| r < -0.005),
+            "expected negative American spot rates < -0.5%, got {rates:?}"
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn american_spot_with_discrete_dividends_preserves_cash_schedule() -> Result<()> {
+    // Two discrete cash dividends at window midpoints inside a 4-expiry American spot chain.
+    let payments = [(160, 2.0), (500, 2.5)];
+    let base = spot::spot_book(&[80, 240, 400, 600], &payments, 0.0);
+    let expected_total_pv: f64 = payments
+        .iter()
+        .map(|&(step, amt)| amt * (-spot::RATE * step as f64 * spot::DT).exp())
+        .sum();
+    let baseline = unfold(&base)?;
+    check_audit(&baseline);
+
+    for curve_rate in [spot::RATE, spot::RATE + 0.02, spot::RATE - 0.02] {
+        let mut chain = base.clone();
+        chain.rate_curve = vec![
+            RatePoint::new(0.1, curve_rate),
+            RatePoint::new(0.75, curve_rate),
+        ];
+        let fit = unfold(&chain)?;
+        check_audit(&fit);
+        assert!(
+            fit.diagnostics.quote_fit.inside_spread_pct
+                >= (baseline.diagnostics.quote_fit.inside_spread_pct - 1.0).min(95.0),
+            "curve={curve_rate}: inside={} vs baseline={}",
+            fit.diagnostics.quote_fit.inside_spread_pct,
+            baseline.diagnostics.quote_fit.inside_spread_pct,
+        );
+        let divs = fit.surface.carry().dividends().unwrap();
+        assert_eq!(
+            divs.len(),
+            2,
+            "curve={curve_rate}: expected 2 dividends, got {divs:?}"
+        );
+        let total_pv: f64 = divs.iter().map(|d| d.present_value).sum();
+        assert!(
+            (total_pv - expected_total_pv).abs() < 0.15,
+            "curve={curve_rate}: total_pv={total_pv} vs expected {expected_total_pv}"
+        );
+        for (j, (&r, &r_base)) in fit
+            .surface
+            .carry()
+            .zero_rates()
+            .unwrap()
+            .iter()
+            .zip(baseline.surface.carry().zero_rates().unwrap())
+            .enumerate()
+        {
+            assert!(
+                (r - r_base).abs() < 0.005,
+                "curve={curve_rate}[{j}]: rate={r} displaced from baseline {r_base}"
+            );
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn multi_delivery_american_futures_stabilizes_and_resists_wrong_curve() -> Result<()> {
+    let true_rate = 0.05;
+
+    // 1. Accurate rate_curve stabilizes a noisy/wide front delivery alongside later deliveries.
+    {
+        let mut e0 = american_futures_expiry("A", 100., true_rate, 32, 0.35);
+        e0.public_forward = Some(100.0);
+        let mut e1 = american_futures_expiry("B", 105., true_rate, 200, 0.35);
+        e1.public_forward = Some(105.0);
+        let mut e2 = american_futures_expiry("C", 110., true_rate, 400, 0.35);
+        e2.public_forward = Some(110.0);
+        let mut chain = OptionChain::new(
+            ContractSpec::linear_futures(American, Upfront),
+            0.01,
+            vec![e0, e1, e2],
+        );
+        let without = unfold(&chain)?;
+        chain.rate_curve = vec![
+            RatePoint::new(0.04, true_rate),
+            RatePoint::new(0.50, true_rate),
+        ];
+        let with = unfold(&chain)?;
+        check_audit(&with);
+        let err_without = (without.surface.carry().zero_rates().unwrap()[0] - true_rate).abs();
+        let err_with = (with.surface.carry().zero_rates().unwrap()[0] - true_rate).abs();
+        assert!(
+            err_without > 0.012,
+            "expected fallback error, got {err_without}"
+        );
+        assert!(
+            err_with < 0.006 && err_with < err_without * 0.5,
+            "multi-delivery front rate did not stabilize: {err_without} -> {err_with}"
+        );
+    }
+
+    // 2. Four tight deliveries resist a uniform ±200bp shifted curve via chain-wide shared basis.
+    {
+        let base = OptionChain::new(
+            ContractSpec::linear_futures(American, Upfront),
+            0.01,
+            vec![
+                american_futures_expiry("A", 100., true_rate, 200, 0.01),
+                american_futures_expiry("B", 105., true_rate, 400, 0.01),
+                american_futures_expiry("C", 110., true_rate, 600, 0.01),
+                american_futures_expiry("D", 115., true_rate, 800, 0.01),
+            ],
+        );
+        for wrong_rate in [true_rate + 0.02, true_rate - 0.02] {
+            let mut chain = base.clone();
+            chain.rate_curve = vec![
+                RatePoint::new(0.25, wrong_rate),
+                RatePoint::new(1.0, wrong_rate),
+            ];
+            let fit = unfold(&chain)?;
+            check_audit(&fit);
+            assert!(
+                fit.diagnostics.quote_fit.inside_spread_pct >= 95.0,
+                "multi-delivery @ {wrong_rate}: inside={}",
+                fit.diagnostics.quote_fit.inside_spread_pct
+            );
+            for (j, &r) in fit.surface.carry().zero_rates().unwrap().iter().enumerate() {
+                assert!(
+                    (r - true_rate).abs() < 0.005,
+                    "delivery[{j}] @ {wrong_rate}: rate={r} displaced from {true_rate}"
+                );
+            }
+        }
+    }
+
+    // 3. Three tight deliveries + one wide noisy front delivery: Pass 1 measures the unbiased
+    //    American rate offset and Pass 2 anchors the noisy front delivery to the shifted curve
+    //    (zero false shift on an exact 5% curve, and follows ~5% instead of collapsing to 3% or 7%
+    //    on ±200bp wrong curves).
+    {
+        let mut front = american_futures_expiry("A", 100., true_rate, 48, 0.35);
+        front.public_forward = Some(100.0);
+        let base = OptionChain::new(
+            ContractSpec::linear_futures(American, Upfront),
+            0.01,
+            vec![
+                front,
+                american_futures_expiry("B", 105., true_rate, 400, 0.01),
+                american_futures_expiry("C", 110., true_rate, 600, 0.01),
+                american_futures_expiry("D", 115., true_rate, 800, 0.01),
+            ],
+        );
+        for curve_rate in [true_rate, true_rate + 0.02, true_rate - 0.02] {
+            let mut chain = base.clone();
+            chain.rate_curve = vec![
+                RatePoint::new(0.06, curve_rate),
+                RatePoint::new(1.0, curve_rate),
+            ];
+            let fit = unfold(&chain)?;
+            check_audit(&fit);
+            assert!(
+                fit.diagnostics.quote_fit.inside_spread_pct >= 95.0,
+                "mixed multi-delivery @ {curve_rate}: inside={}",
+                fit.diagnostics.quote_fit.inside_spread_pct
+            );
+            let rates = fit.surface.carry().zero_rates().unwrap();
+            assert!(
+                (rates[0] - true_rate).abs() < 0.008,
+                "noisy front delivery @ curve={curve_rate}: rate={} drifted from {true_rate}",
+                rates[0]
+            );
+            for (j, &r) in rates.iter().enumerate().skip(1) {
+                assert!(
+                    (r - true_rate).abs() < 0.005,
+                    "tight delivery[{j}] @ curve={curve_rate}: rate={r} displaced from {true_rate}"
+                );
+            }
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn liquid_seven_dte_american_spot_keeps_rate_curve_stabilization() -> Result<()> {
+    // Build a dense 35-strike tight 7DTE expiry alongside two longer expiries.
+    // A tiny parity tilt inside 2-cent half-spreads implies >150bp annualized rate error
+    // at 7DTE; maturity-aware Fisher attenuation keeps the rate prior strong instead
+    // of crushing it by raw tight-pair count.
+    let mut chain = spot::spot_book(&[15, 240, 480], &[], 0.0);
+    let t_7d = 15.0 * spot::DT;
+    let steps = 400usize;
+    let dt = t_7d / steps as f64;
+    let up = (0.20 * dt.sqrt()).exp();
+    let discount = (-spot::RATE * dt).exp();
+    let p = ((spot::RATE * dt).exp() - up.recip()) / (up - up.recip());
+    let mut dense_quotes = Vec::with_capacity(70);
+    for k in (83..=117).map(f64::from) {
+        for (kind, sign) in [(Call, 1.0), (Put, -1.0)] {
+            let mut values = vec![0.0; steps + 2];
+            for i in (0..=steps).rev() {
+                let mut node = 100.0 * up.powi(-(i as i32));
+                for j in 0..=i {
+                    let hold = discount * ((1.0 - p) * values[j] + p * values[j + 1]);
+                    values[j] = hold.max(sign * (node - k));
+                    node *= up * up;
+                }
+            }
+            // Small ~0.0012 * (K - 100) tilt shifts 7DTE implied discount rate while
+            // keeping true 4% prices within the 2-cent half-spread across 35 strikes.
+            let mid = values[0] + 0.5 * sign * 0.0012 * (k - 100.0);
+            let half = 0.02;
+            dense_quotes.push(if mid > half + 1e-4 {
+                if kind == Call {
+                    Quote::call(k, mid - half, mid + half)
+                } else {
+                    Quote::put(k, mid - half, mid + half)
+                }
+            } else {
+                Quote::ask_only(kind, k, (mid + half).max(0.01))
+            });
+        }
+    }
+    chain.expiries[0] = ExpiryQuotes::new(t_7d, dense_quotes);
+
+    let without = unfold(&chain)?;
+    chain.rate_curve = vec![
+        RatePoint::new(t_7d, spot::RATE),
+        RatePoint::new(0.6, spot::RATE),
+    ];
+    let with = unfold(&chain)?;
+    check_audit(&with);
+
+    let r_without = without.surface.carry().zero_rates().unwrap()[0];
+    let r_with = with.surface.carry().zero_rates().unwrap()[0];
+    let err_without = (r_without - spot::RATE).abs();
+    let err_with = (r_with - spot::RATE).abs();
+    assert!(
+        err_without > 0.015,
+        "expected tilted 7DTE rate error > 150bp without curve, got {err_without} (r={r_without})"
+    );
+    assert!(
+        err_with < 0.012 && err_with < err_without * 0.6,
+        "dense tight 7DTE American spot did not stabilize: {err_without} -> {err_with} (r={r_with})"
+    );
+    assert!(
+        with.diagnostics.quote_fit.inside_spread_pct >= 95.0,
+        "inside={}",
+        with.diagnostics.quote_fit.inside_spread_pct
+    );
+    Ok(())
+}
+
+#[test]
+fn anchored_refit_with_american_rate_curve_tracks_anchor_and_curve() -> Result<()> {
+    let mut clean = spot::spot_book(&[32, 240, 480], &[], 0.035);
+    widen_quotes(&mut clean, 0.02);
+    clean.rate_curve = vec![
+        RatePoint::new(0.04, spot::RATE),
+        RatePoint::new(0.6, spot::RATE),
+    ];
+    let mut cfg = FitConfig::default();
+    cfg.spline.anchor_weight = 1e4;
+    let engine = Engine::new(cfg)?;
+    let anchor = engine.fit(&clean)?;
+
+    // Perturb the short-end quotes with wide spreads, parity tilt, and higher level
+    // while keeping the true prices inside the widened spread.
+    let mut perturbed = clean.clone();
+    for q in &mut perturbed.expiries[0].quotes {
+        if let (Some(b), Some(a)) = (q.bid, q.ask) {
+            let mid = b.midpoint(a);
+            let sign = if q.kind == Call { 1.0 } else { -1.0 };
+            let dk = (q.strike - 100.0).clamp(-25.0, 25.0);
+            let bumped = mid + 0.08 - 0.5 * sign * 0.015 * dk;
+            if bumped > 0.36 {
+                q.bid = Some(bumped - 0.35);
+                q.ask = Some(bumped + 0.35);
+            } else {
+                q.bid = None;
+                q.ask = Some((bumped + 0.35).max(0.01));
+            }
+        } else if let Some(a) = q.ask {
+            q.ask = Some(a + 0.35);
+        }
+    }
+    let mut perturbed_without_curve = perturbed.clone();
+    perturbed_without_curve.rate_curve.clear();
+
+    let unanchored = unfold(&perturbed)?;
+    let anchored_without_curve = engine.fit_anchored(&perturbed_without_curve, &anchor.surface)?;
+    let anchored = engine.fit_anchored(&perturbed, &anchor.surface)?;
+    check_audit(&anchored);
+    assert!(
+        anchored.diagnostics.quote_fit.inside_spread_pct >= 95.0,
+        "inside={}",
+        anchored.diagnostics.quote_fit.inside_spread_pct
+    );
+
+    // Anchor pulls the perturbed short-end smile back toward the clean anchor surface.
+    let anchor_atm = anchor.surface.expiry(0).unwrap().atm_iv().unwrap();
+    let unanchored_atm = unanchored.surface.expiry(0).unwrap().atm_iv().unwrap();
+    let anchored_atm = anchored.surface.expiry(0).unwrap().atm_iv().unwrap();
+    assert!(
+        (anchored_atm - anchor_atm).abs() < (unanchored_atm - anchor_atm).abs() - 1e-3,
+        "anchored refit did not track anchor smile: anchor={anchor_atm}, unanchored={unanchored_atm}, anchored={anchored_atm}"
+    );
+    // Rate curve actively stabilizes the short-end funding rate during anchored refit.
+    let err_without =
+        (anchored_without_curve.surface.carry().zero_rates().unwrap()[0] - spot::RATE).abs();
+    let err_with = (anchored.surface.carry().zero_rates().unwrap()[0] - spot::RATE).abs();
+    assert!(
+        err_without > 0.015,
+        "expected unguided anchored short-end rate error > 150bp, got {err_without}"
+    );
+    assert!(
+        err_with < 0.006 && err_with < err_without * 0.5,
+        "anchored short-end rate did not stabilize with rate_curve: {err_without} -> {err_with}"
     );
     Ok(())
 }
