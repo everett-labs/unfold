@@ -53,6 +53,7 @@ impl DecodedCarry {
 
     fn bounded(
         mut self,
+        at: Option<&CarryCurve>,
         spot_times: Option<&[f64]>,
         monotone: bool,
         bounds: &[(f64, f64)],
@@ -98,7 +99,18 @@ impl DecodedCarry {
             *h = h.clamp(0., (max_h - total).max(0.));
             total += *h;
             if monotone {
-                if raw_previous * *f > max_a + cash_tol || *d * *f > max_a + cash_tol {
+                // The QP constrains the linearized prepaid forward A + D*df + F*dd;
+                // allow each path's exact positive bilinear term df*dd before projecting F.
+                let (raw_cross, clamped_cross) = at.map_or((0., 0.), |prev| {
+                    let df = *f - prev.f[j];
+                    (
+                        (df * (raw_previous - prev.d[j])).max(0.),
+                        (df * (*d - prev.d[j])).max(0.),
+                    )
+                });
+                if raw_previous * *f > max_a + cash_tol + raw_cross
+                    || *d * *f > max_a + cash_tol + clamped_cross
+                {
                     bail!(UnfoldError::solver_failure(
                         "prepaid forward outside bounds"
                     ));
@@ -149,7 +161,7 @@ fn unanchored_term(chain: &PreparedChain<'_>, j: usize) -> bool {
         && chain.expiries[j].public_forward.is_none()
 }
 
-fn pilot_support(unit: f64, base: &CarryCurve) -> f64 {
+pub(super) fn pilot_support(unit: f64, base: &CarryCurve) -> f64 {
     (2. - base.s0 * 1e-4 / unit).clamp(0., 1.)
 }
 
@@ -466,6 +478,14 @@ impl Step<'_> {
                 let event = monotone && !plateau && (active || last_event);
                 qp.penalty(slope.clone() - old, if event { 2000. } else { 100. } * dt);
             }
+            if d.has_terms() && spot.is_some() && !plateau {
+                if let Some((slope, width)) = book::broad_slope(chain, j, f) {
+                    qp.penalty(
+                        d.clone() - Row::constant(slope.clamp(lo, hi)),
+                        width * 1000.,
+                    );
+                }
+            }
             if spot.is_some() && !plateau && monotone && base.d[j] < 1. {
                 if at.f.len() > 5 {
                     qp.penalty(d.clone() - Row::constant(base.d[j]), 15000.);
@@ -652,16 +672,18 @@ impl<'a> Step<'a> {
         let at = self.current.carry();
         let market = TreeMarket::new(at, self.current);
         let plateau = self.spot.is_some_and(|s| s.plateau);
-        let unresolved = if self
-            .probe
-            .carry
-            .dividend_pv_steps()
-            .is_some_and(|v| v.iter().any(|&x| x > 0.))
-        {
-            2.
-        } else {
-            (2. - 2. * (0..at.f.len()).map(|i| precision(chain, i)).sum::<f64>()).clamp(0., 1.)
-        };
+        let unresolved = self.dynamic_weights.map_or(0., |_| {
+            if self
+                .probe
+                .carry
+                .dividend_pv_steps()
+                .is_some_and(|v| v.iter().any(|&x| x > 0.))
+            {
+                2.
+            } else {
+                (2. - 2. * (0..at.f.len()).map(|i| precision(chain, i)).sum::<f64>()).clamp(0., 1.)
+            }
+        });
         chain.map_expiries(|j| {
             let (f, t) = (at.f[j], at.times[j]);
             let tangent = market.tangent_for_expiry(j, self.current.default_min_tree_steps);
@@ -673,11 +695,12 @@ impl<'a> Step<'a> {
                 .rows
                 .clone()
                 .filter(|&i| self.selected[i])
-                .map(|i| (&chain.rows[i], self.reliability[i]))
                 .collect::<Vec<_>>();
-            rows.sort_unstable_by_key(|(r, _)| quote_key(r));
+            rows.sort_unstable_by_key(|&i| quote_key(&chain.rows[i]));
             let mut out = Vec::with_capacity(rows.len());
-            for (r, mut weight) in rows {
+            let mut priced = Vec::with_capacity(rows.len());
+            for i in rows {
+                let r = &chain.rows[i];
                 let (k, x) = (r.strike, r.strike / f);
                 let (sigma, inverted) = self.current.exercise_iv_status(j, k);
                 let eu = pricer.european_price(r.kind, k)?;
@@ -709,7 +732,7 @@ impl<'a> Step<'a> {
                 };
                 let floor = self.probe.cfg.noise_floor_vp * 0.01 * vega;
                 let noise = r.tick.hypot(half).hypot(floor);
-                let mut center = if self.spot.is_some() && at.f.len() > 5 {
+                let center = if self.spot.is_some() && at.f.len() > 5 {
                     confidence(
                         r,
                         !plateau
@@ -719,22 +742,6 @@ impl<'a> Step<'a> {
                 } else {
                     1.
                 };
-                let mut inset = 0.;
-                if transfer_wide {
-                    if let Some(spread) = r.raw_spread() {
-                        let level = spread.midpoint().value() / r.tick;
-                        weight *= level.powi(2)
-                            / (level.powi(2)
-                                + pilot_support(r.tick, self.probe.carry) * unresolved);
-                        let conf = weight.min(1.);
-                        let width = spread.width();
-                        let excess = (width / (2. * r.tick) - 1.).clamp(0., 16.);
-                        let gain = 1. + 6. * excess * conf.powi(2);
-                        inset = (width * 0.08).max(r.tick.min(width * 0.22));
-                        center /= gain * gain;
-                        weight *= gain;
-                    }
-                }
                 // Spot verifies listed rights independently. Futures only verify selected rows.
                 let opposite = if r
                     .opposite
@@ -748,9 +755,10 @@ impl<'a> Step<'a> {
                 } else {
                     None
                 };
+                priced.push((i, value, noise));
                 out.push(LinearQuote {
                     row: r,
-                    weight,
+                    weight: 1.,
                     x,
                     eu,
                     value,
@@ -763,9 +771,29 @@ impl<'a> Step<'a> {
                     sign,
                     noise,
                     center,
-                    inset,
+                    inset: 0.,
                     opposite,
                 });
+            }
+            if let Some(dyn_w) = self.dynamic_weights.filter(|_| transfer_wide) {
+                let weights = book::dynamic_expiry_weights(
+                    chain,
+                    j,
+                    self.current,
+                    dyn_w.plateau_expiries.get(j).copied().unwrap_or(false),
+                    &dyn_w.contrast[j],
+                    &priced,
+                    (self.probe.carry, unresolved),
+                );
+                for (q, (weight, center_scale, inset)) in out.iter_mut().zip(weights) {
+                    q.weight = weight;
+                    q.center *= center_scale;
+                    q.inset = inset;
+                }
+            } else {
+                for (q, &(i, _, _)) in out.iter_mut().zip(&priced) {
+                    q.weight = self.reliability[i];
+                }
             }
             Ok(out)
         })
@@ -854,7 +882,12 @@ impl<'a> Step<'a> {
         }
         let times = self.spot.map(|_| at.times.as_slice());
         let carry = raw
-            .bounded(times, !self.carry.allow_negative_rates, self.bounds)?
+            .bounded(
+                Some(at),
+                times,
+                !self.carry.allow_negative_rates,
+                self.bounds,
+            )?
             .trial(at, chain)?;
         let curves = chain.map_expiries(|j| {
             let mut qp = Qp::default();
@@ -1117,7 +1150,12 @@ impl<'a> Step<'a> {
             raw.forward.fill(at.f[0] + self.model.forwards[0].eval(x));
         }
         let times = self.spot.map(|_| at.times.as_slice());
-        let carry = raw.bounded(times, !self.carry.allow_negative_rates, self.bounds)?;
+        let carry = raw.bounded(
+            Some(at),
+            times,
+            !self.carry.allow_negative_rates,
+            self.bounds,
+        )?;
         self.model.evaluate(x, self.damping, &before, &carry);
         carry.trial(at, self.probe.chain)
     }
@@ -1298,6 +1336,10 @@ impl<'a> Step<'a> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::ContractSpec;
+    use crate::ExpiryQuotes;
+    use crate::OptionChain;
+    use crate::Quote;
 
     fn levels(spot: f64, f: f64, discount: Vec<f64>, payments: Vec<f64>) -> DecodedCarry {
         DecodedCarry {
@@ -1315,7 +1357,7 @@ mod tests {
     const SPOT_TIMES: [f64; 3] = [0.25, 0.5, 0.75];
 
     fn bounded(raw: DecodedCarry, monotone: bool) -> Result<DecodedCarry> {
-        raw.bounded(Some(&SPOT_TIMES), monotone, &[(0.9, 1.); 3])
+        raw.bounded(None, Some(&SPOT_TIMES), monotone, &[(0.9, 1.); 3])
     }
 
     #[test]
@@ -1342,6 +1384,40 @@ mod tests {
         }
         assert!(bounded(cash(-0.009, max_h + 0.012), true).is_err());
         assert!(bounded(cash(10.009, max_h - 10. + 0.009), true).is_err());
+        // A positive bilinear term df*dd from a feasible linearized step
+        // (A + D*df + F*dd <= max_a) is projected rather than rejected, while
+        // an actual linearized breach beyond cash_tol still fails.
+        let prev_input = OptionChain::new(
+            ContractSpec::linear_spot(crate::ExerciseStyle::American),
+            0.01,
+            SPOT_TIMES
+                .into_iter()
+                .map(|t| {
+                    ExpiryQuotes::new(
+                        t,
+                        vec![Quote::call(100., 4.9, 5.1), Quote::put(100., 4.9, 5.1)],
+                    )
+                })
+                .collect(),
+        );
+        let prev_chain = prev_input.prepare()?;
+        let base = crate::carry::estimate_carry(&prev_chain, &CarryConfig::default())?;
+        let at = base.trial(&prev_chain, 100., vec![100.; 3], vec![0.95; 3], vec![0.; 3])?;
+        let df = 5.;
+        let dd = (max_a - at.a[0] - at.d[0] * df) / at.f[0];
+        let mut bilinear = levels(100., at.f[0] + df, vec![at.d[0] + dd; 3], vec![0.; 3]);
+        assert!(bilinear.forward[0] * bilinear.discount[0] > max_a + 0.01);
+        let projected =
+            bilinear
+                .clone()
+                .bounded(Some(&at), Some(&SPOT_TIMES), true, &[(0.9, 1.); 3])?;
+        assert!((projected.forward[0] * projected.discount[0] - max_a).abs() < 1e-12);
+        bilinear.forward[0] += 0.02 / bilinear.discount[0];
+        assert!(
+            bilinear
+                .bounded(Some(&at), Some(&SPOT_TIMES), true, &[(0.9, 1.); 3])
+                .is_err_and(|e| e.kind() == SolverFailure)
+        );
         for bad in [0., -1., f64::INFINITY, f64::NAN] {
             rejects(levels(bad, 100., vec![1.; 3], vec![0.; 3]));
             rejects(levels(100., bad, vec![1.; 3], vec![0.; 3]));
@@ -1378,8 +1454,9 @@ mod tests {
 
     #[test]
     fn decoded_carry_only_snaps_within_one_basis_point() -> Result<()> {
-        let decode =
-            |f, a, b, monotone| futures(f, vec![a, b]).bounded(None, monotone, &[(0.9, 1.); 2]);
+        let decode = |f, a, b, monotone| {
+            futures(f, vec![a, b]).bounded(None, None, monotone, &[(0.9, 1.); 2])
+        };
         assert_eq!(decode(100., 1.00009, 0.89991, true)?.discount, [1., 0.9]);
         assert_eq!(decode(100., 0.95, 0.95009, true)?.discount, [0.95; 2]);
         assert_eq!(decode(100., 0.95, 0.98, false)?.discount, [0.95, 0.98]);
@@ -1396,7 +1473,7 @@ mod tests {
 
     #[test]
     fn decoded_carry_requires_finite_positive_levels() {
-        let decode = |f, d| futures(f, vec![d]).bounded(None, false, &[(0., 1.)]);
+        let decode = |f, d| futures(f, vec![d]).bounded(None, None, false, &[(0., 1.)]);
         assert!(decode(100., 0.94).is_ok());
         for bad in [0., -1., f64::NAN, f64::INFINITY] {
             assert!(decode(bad, 0.94).is_err());
@@ -1411,7 +1488,7 @@ mod tests {
             propagate_bounds(&mut bounds);
             assert_eq!(bounds, [(fixed, 1.), (fixed, fixed), (0.95, fixed)]);
             let raw = futures(100., vec![fixed - 0.00001, fixed, fixed + 0.00001]);
-            assert_eq!(raw.bounded(None, true, &bounds)?.discount, [fixed; 3]);
+            assert_eq!(raw.bounded(None, None, true, &bounds)?.discount, [fixed; 3]);
         }
         Ok(())
     }
@@ -1432,7 +1509,7 @@ mod tests {
         let raw = futures(100., vec![0.97998, 0.98005]);
         let cost = |d: &[f64]| d.iter().map(|v| (1. - v).powi(2)).sum::<f64>();
         let predicted = cost(&raw.discount) - cost(&at);
-        let bounded = raw.bounded(None, true, &[(0.9, 1.); 2])?;
+        let bounded = raw.bounded(None, None, true, &[(0.9, 1.); 2])?;
         let actual = cost(&bounded.discount) - cost(&at);
         assert!(predicted < 0. && actual > 0.);
         model.evaluate(&x, 1., &futures(100., at.to_vec()), &bounded);
@@ -1544,6 +1621,7 @@ mod tests {
             widespread: false,
             current: &current,
             reliability: &reliability,
+            dynamic_weights: None,
             probe: &probe,
             bounds: &[(fixed, fixed)],
             carry: &cfg.carry,

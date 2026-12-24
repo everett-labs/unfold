@@ -776,3 +776,160 @@ fn near_zero_dte_wide_itm_call_does_not_spike_atm_iv() -> Result<()> {
     assert_eq!(modes, 1, "expected unimodal near-0DTE density, got {modes}");
     Ok(())
 }
+
+#[test]
+fn wide_spread_long_leaps_keep_accurate_forward_and_unimodal_density() -> Result<()> {
+    // Unanchored long-term book whose far expiries have >2% spreads on every
+    // strike: parity crossing must still use those pairs rather than falling
+    // back to a distorted seed forward that pulls the tail forward down.
+    let times = [0.05, 0.15, 0.30, 0.55, 1.00, 1.50, 2.00];
+    let market = Market {
+        spot: 70.,
+        rate: 0.045,
+        yield_rate: 0.,
+        sigma: 0.25,
+        cash: &[],
+    };
+    let expiries = times
+        .iter()
+        .enumerate()
+        .map(|(j, &t)| {
+            let wide = j >= 5;
+            let mut quotes = vec![];
+            for k in (46..=98).step_by(2).map(f64::from) {
+                let half = if wide { 0.03 * k } else { 0.02 };
+                // Widen deep-ITM call bids and put asks on the broad far
+                // expiries while keeping true American prices inside every spread.
+                let skew = if wide && k < 66. { 0.015 * k } else { 0. };
+                for kind in [Call, Put] {
+                    let v = market.price(kind, k, t);
+                    let make = if kind == Call {
+                        Quote::call
+                    } else {
+                        Quote::put
+                    };
+                    let (b, a) = if kind == Call {
+                        (v - half - skew, v + half)
+                    } else {
+                        (v - half, v + half + skew)
+                    };
+                    quotes.push(if b > 0.02 {
+                        make(k, b, a)
+                    } else {
+                        Quote::ask_only(kind, k, a.max(0.05))
+                    });
+                }
+            }
+            ExpiryQuotes::new(t, quotes)
+        })
+        .collect();
+    let input = OptionChain::new(ContractSpec::linear_spot(American), 0.01, expiries);
+    let fit = crate::unfold(&input)?;
+    assert!(fit.audit.as_ref().unwrap().passed);
+    let last = fit.surface.expiry(times.len() - 1).unwrap();
+    let expected_d = (-market.rate * 2.00).exp();
+    let expected_f = market.spot / expected_d;
+    assert!(
+        (last.forward() - expected_f).abs() < 0.75,
+        "far forward drifted: got {} expected ~{expected_f}",
+        last.forward()
+    );
+    assert!(
+        (last.discount_factor().unwrap() - expected_d).abs() < 0.015,
+        "far discount drifted: got {:?} expected ~{expected_d}",
+        last.discount_factor()
+    );
+    for q in &input.expiries[times.len() - 1].quotes {
+        let p = last.price(q.kind, q.strike)?;
+        assert!(
+            q.bid.is_none_or(|b| p >= b - 0.05) && q.ask.is_none_or(|a| p <= a + 0.05),
+            "wide-LEAPS quote outside spread: {q:?} fitted={p}"
+        );
+    }
+    let grid: Vec<f64> = (0..=200).map(|i| 46. + 52. * f64::from(i) / 200.).collect();
+    let pdf = last.distribution().densities(&grid);
+    let peak = pdf.iter().copied().fold(0_f64, f64::max);
+    let modes = pdf
+        .windows(3)
+        .filter(|w| w[1] > w[0] && w[1] >= w[2] && w[1] > 1e-4 * peak)
+        .count();
+    assert_eq!(modes, 1, "expected unimodal far-LEAPS density, got {modes}");
+    Ok(())
+}
+
+#[test]
+fn tight_long_dated_puts_next_to_wide_neighbors_stay_inside_spread() -> Result<()> {
+    // When early expiries imply a slightly lower seed rate than the true long
+    // rate, tight long-dated ITM puts initially show larger standardized misses
+    // than wide neighbors. Updating weights per iterate lets those tight quotes
+    // recover full influence and pull the long discount into the market spread.
+    let times = [0.05, 0.15, 0.30, 0.50, 0.80, 1.20, 1.80, 2.40];
+    let market = Market {
+        spot: 260.,
+        rate: 0.050,
+        yield_rate: 0.,
+        sigma: 0.32,
+        cash: &[],
+    };
+    let expiries = times
+        .iter()
+        .enumerate()
+        .map(|(j, &t)| {
+            let long_dated = j >= 6;
+            // Lower short-end rate so the seed median underestimates long-end r.
+            let local = Market {
+                rate: if j < 4 { 0.030 } else { market.rate },
+                ..market
+            };
+            let mut quotes = vec![];
+            for k in (180..=360).step_by(10).map(f64::from) {
+                for kind in [Call, Put] {
+                    let v = local.price(kind, k, t);
+                    let tight_put = long_dated && kind == Put && (k == 310. || k == 320.);
+                    let half = if !long_dated {
+                        0.05
+                    } else if tight_put {
+                        0.30
+                    } else if kind == Put && k >= 280. {
+                        2.50
+                    } else {
+                        0.60
+                    };
+                    let make = if kind == Call {
+                        Quote::call
+                    } else {
+                        Quote::put
+                    };
+                    quotes.push(if v > half + 0.02 {
+                        make(k, v - half, v + half)
+                    } else {
+                        Quote::ask_only(kind, k, v + half)
+                    });
+                }
+            }
+            ExpiryQuotes::new(t, quotes)
+        })
+        .collect();
+    let input = OptionChain::new(ContractSpec::linear_spot(American), 0.01, expiries);
+    let fit = crate::unfold(&input)?;
+    assert!(fit.audit.as_ref().unwrap().passed);
+    let mut max_tight_miss = 0_f64;
+    for j in [6, 7] {
+        let slice = fit.surface.expiry(j).unwrap();
+        for q in &input.expiries[j].quotes {
+            if q.kind == Put && (q.strike == 310. || q.strike == 320.) {
+                let p = slice.price(Put, q.strike)?;
+                let out = q
+                    .bid
+                    .map_or(0., |b| (b - p).max(0.))
+                    .max(q.ask.map_or(0., |a| (p - a).max(0.)));
+                max_tight_miss = max_tight_miss.max(out);
+            }
+        }
+    }
+    assert!(
+        max_tight_miss <= 0.05,
+        "tight long-dated ITM puts drifted {max_tight_miss:.4} outside spread"
+    );
+    Ok(())
+}

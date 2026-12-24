@@ -79,6 +79,8 @@ struct Driver<'a> {
     anchor: Option<&'a Surface>,
     selected: Vec<bool>,
     reliability: Vec<f64>,
+    contrast: Vec<Vec<book::Contrast>>,
+    plateau_expiries: &'a [bool],
 }
 
 impl<'a> Driver<'a> {
@@ -101,13 +103,27 @@ impl<'a> Driver<'a> {
             cfg.spline.solver_tol,
         );
         let selected = quotes::selected_rows(chain, base, cfg.quote_selection);
-        let reliability = book::reliability(
-            chain,
-            &cfg.spline,
-            &pilot,
-            &selected,
-            &seed.plateau_expiries,
-        )?;
+        let unanchored_long = chain.expiries.len() > 5
+            && chain.spot_ref.is_none()
+            && selection
+                .iter()
+                .zip(&chain.expiries)
+                .all(|(&s, e)| s == ResolvedQuoteSelection::All && e.public_forward.is_none());
+        let (reliability, contrast) = if unanchored_long {
+            let contrast = (0..chain.expiries.len())
+                .map(|j| book::contrast(chain, j))
+                .collect();
+            (vec![1.; chain.rows.len()], contrast)
+        } else {
+            let reliability = book::reliability(
+                chain,
+                &cfg.spline,
+                &pilot,
+                &selected,
+                &seed.plateau_expiries,
+            )?;
+            (reliability, vec![])
+        };
         Ok(Self {
             probe,
             pilot,
@@ -117,6 +133,8 @@ impl<'a> Driver<'a> {
             anchor,
             selected,
             reliability,
+            contrast,
+            plateau_expiries: &seed.plateau_expiries,
         })
     }
 
@@ -256,6 +274,10 @@ impl<'a> Driver<'a> {
             widespread: false,
             current,
             reliability: &self.reliability,
+            dynamic_weights: (!self.contrast.is_empty()).then_some(DynamicWeights {
+                contrast: &self.contrast,
+                plateau_expiries: self.plateau_expiries,
+            }),
             probe: &self.probe,
             bounds: self.bounds,
             carry: &self.cfg.carry,
@@ -418,6 +440,11 @@ impl<'a> Driver<'a> {
             if accepted && trust.rejected >= 2 {
                 best = best.min(trial.residual);
             }
+            let precondition = !self.contrast.is_empty()
+                && !trust.scaled
+                && trust.rejected >= 3
+                && trial.residual < tol
+                && trial.gradient >= tol * n.sqrt();
             if stalled {
                 trust.floor = trust.floor.max(damping * 2.);
             }
@@ -432,6 +459,16 @@ impl<'a> Driver<'a> {
             }
             if trust.checked >= 2 && converged {
                 return Ok(trust.accepted.expect("first feasible trial is accepted"));
+            }
+            // Scalar damping can shrink steps below tolerance while high-weight
+            // quotes still carry a large KKT gradient. Switch once to curvature
+            // preconditioning in place instead of grinding damping to overflow.
+            if precondition {
+                trust.scaled = true;
+                trust.damping = 0.001;
+                trust.floor = 1e-7;
+                trust.rejected = 0;
+                best = f64::INFINITY;
             }
         }
         bail!(UnfoldError::solver_failure(

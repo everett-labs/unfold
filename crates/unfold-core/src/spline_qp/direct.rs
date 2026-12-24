@@ -43,6 +43,12 @@ struct SpotMode<'a> {
     refresh: bool,
 }
 
+#[derive(Clone, Copy)]
+struct DynamicWeights<'a> {
+    contrast: &'a [Vec<book::Contrast>],
+    plateau_expiries: &'a [bool],
+}
+
 pub(super) struct Step<'a> {
     spot: Option<SpotMode<'a>>,
     pub(super) predict: bool,
@@ -50,6 +56,7 @@ pub(super) struct Step<'a> {
     pub(super) widespread: bool,
     pub(super) current: &'a Surface,
     reliability: &'a [f64],
+    dynamic_weights: Option<DynamicWeights<'a>>,
     probe: &'a Probe<'a>,
     bounds: &'a [(f64, f64)],
     carry: &'a CarryConfig,
@@ -208,6 +215,7 @@ fn block(
                 widespread: false,
                 current,
                 reliability: &reliability,
+                dynamic_weights: None,
                 probe: &probe,
                 bounds: &bounds,
                 carry: &cfg.carry,

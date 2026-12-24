@@ -63,20 +63,29 @@ pub(super) fn slopes(at: &CarryCurve) -> Vec<f64> {
 }
 
 fn crossing(points: &[Parity], fallback: f64, zero_cross: bool) -> Option<(f64, Option<f64>)> {
-    let mut reliable_points = points
+    let mut candidates = points
         .iter()
         .filter(|p| p.width <= (0.02 * fallback).max(4. * p.tick))
         .copied()
         .collect::<Vec<_>>();
-    if reliable_points.len() < 3 {
-        return None;
+    if candidates.len() < 3 {
+        if !zero_cross || points.len() < 3 {
+            return None;
+        }
+        candidates = points.to_vec();
     }
-    reliable_points.sort_by(|a, b| {
-        (a.y - a.pair.strike)
-            .abs()
-            .total_cmp(&(b.y - b.pair.strike).abs())
+    candidates.sort_by(|a, b| {
+        if zero_cross {
+            (a.pair.strike - fallback)
+                .abs()
+                .total_cmp(&(b.pair.strike - fallback).abs())
+        } else {
+            (a.y - a.pair.strike)
+                .abs()
+                .total_cmp(&(b.y - b.pair.strike).abs())
+        }
     });
-    let near = &reliable_points[..reliable_points.len().min(9)];
+    let near = &candidates[..candidates.len().min(9)];
     let (line_centre, raw_slope, _) = book::line(near, fallback);
     let f = if zero_cross {
         let slope = raw_slope.clamp(-0.3, 0.3);
@@ -113,7 +122,13 @@ fn crossing(points: &[Parity], fallback: f64, zero_cross: bool) -> Option<(f64, 
     } else {
         fallback + (line_centre - fallback) / (1. - raw_slope)
     };
-    if !(f.is_finite() && f > 0. && raw_slope.abs() < 0.5 && supported(&reliable_points, f)) {
+    let bracketed = if zero_cross {
+        candidates.iter().any(|p| p.pair.strike <= f)
+            && candidates.iter().any(|p| p.pair.strike >= f)
+    } else {
+        supported(&candidates, f)
+    };
+    if !(f.is_finite() && f > 0. && raw_slope.abs() < 0.5 && bracketed) {
         return None;
     }
     // Cross-strike slope amplifies spread noise by 1 / strike_span; only emit
