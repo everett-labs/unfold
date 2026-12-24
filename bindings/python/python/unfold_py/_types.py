@@ -65,6 +65,17 @@ class ExpiryQuotes(_ExpiryInput, total=False):
     public_forward: Optional[float]
 
 
+class RatePoint(TypedDict):
+    """One tenor point on an external risk-free zero-rate curve.
+
+    Maturity is in years and zero_rate is an annualized, continuously
+    compounded rate as a decimal (for example, 0.045 for 4.5%).
+    """
+
+    maturity: float
+    zero_rate: float
+
+
 class _Chain(TypedDict):
     spec: ContractSpec
     tick: float
@@ -80,10 +91,14 @@ class OptionChain(_Chain, total=False):
     It guides carry estimation and can provide a fallback forward for futures
     and inverse contracts. For a single American spot expiry, it fixes the spot
     used for immediate exercise.
+    An optional rate_curve supplies external continuously compounded zero rates
+    for upfront linear contracts. Leave omitted, None, or empty for reference-free
+    calibration.
     """
 
     spot_ref: Optional[float]
     label: Optional[str]
+    rate_curve: Optional[Iterable[RatePoint]]
 
 
 def _quote(

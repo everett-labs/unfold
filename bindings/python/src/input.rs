@@ -34,6 +34,7 @@ use unfold_core::ExpiryQuotes;
 use unfold_core::OptionChain;
 use unfold_core::OptionKind;
 use unfold_core::Quote;
+use unfold_core::RatePoint;
 
 use crate::error::invalid;
 
@@ -218,11 +219,27 @@ fn expiry(value: &Bound<'_, PyAny>, i: usize) -> PyResult<ExpiryQuotes> {
     })
 }
 
+fn rate_point(value: &Bound<'_, PyAny>, i: usize) -> PyResult<RatePoint> {
+    let path = format!("rate_curve[{i}]");
+    let p = Record::new(value, &path, &["maturity", "zero_rate"])?;
+    Ok(RatePoint {
+        maturity: p.number("maturity")?,
+        zero_rate: p.number("zero_rate")?,
+    })
+}
+
 pub(crate) fn chain(input: &Bound<'_, PyAny>) -> PyResult<OptionChain> {
     let c = Record::new(
         input,
         "chain",
-        &["spec", "tick", "spot_ref", "label", "expiries"],
+        &[
+            "spec",
+            "tick",
+            "spot_ref",
+            "label",
+            "rate_curve",
+            "expiries",
+        ],
     )?;
     let spec = c.required("spec")?;
     let fields = spec
@@ -241,7 +258,18 @@ pub(crate) fn chain(input: &Bound<'_, PyAny>) -> PyResult<OptionChain> {
         tick: c.number("tick")?,
         spot_ref: c.optional_number("spot_ref")?,
         label: c.optional_string("label")?,
-        rate_curve: Vec::new(),
+        rate_curve: c
+            .data
+            .get_item("rate_curve")?
+            .filter(|v| !v.is_none())
+            .map(|v| {
+                rows(&v, "rate_curve")?
+                    .enumerate()
+                    .map(|(i, row)| rate_point(&row?, i))
+                    .collect::<PyResult<Vec<_>>>()
+            })
+            .transpose()?
+            .unwrap_or_default(),
         expiries: rows(&c.required("expiries")?, "expiries")?
             .enumerate()
             .map(|(i, row)| expiry(&row?, i))

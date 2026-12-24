@@ -7,7 +7,7 @@ import { invalid, record } from "./validation.js";
 import { type Query, invoke } from "./runtime.js";
 
 export type { CarryCurve, CarryPoint, CarrySource, DividendPolicy, ImpliedDividend, InterpolationOptions } from "./carry.js";
-export { call, put, type ContractSpec, type ExpiryQuotes, type OptionChain, type OptionKind, type Quote } from "./chain.js";
+export { call, put, type ContractSpec, type ExpiryQuotes, type OptionChain, type OptionKind, type Quote, type RatePoint } from "./chain.js";
 export type { Evaluation, EvaluationField } from "./evaluate.js";
 export type { Pricer, PricerOptions } from "./pricer.js";
 export type { AuditReport, CalendarAudit, Diagnostics } from "./reports.js";
