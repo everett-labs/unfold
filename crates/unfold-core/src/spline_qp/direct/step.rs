@@ -478,14 +478,6 @@ impl Step<'_> {
                 let event = monotone && !plateau && (active || last_event);
                 qp.penalty(slope.clone() - old, if event { 2000. } else { 100. } * dt);
             }
-            if d.has_terms() && spot.is_some() && !plateau {
-                if let Some((slope, width)) = book::broad_slope(chain, j, f) {
-                    qp.penalty(
-                        d.clone() - Row::constant(slope.clamp(lo, hi)),
-                        width * 1000.,
-                    );
-                }
-            }
             if spot.is_some() && !plateau && monotone && base.d[j] < 1. {
                 if at.f.len() > 5 {
                     qp.penalty(d.clone() - Row::constant(base.d[j]), 15000.);

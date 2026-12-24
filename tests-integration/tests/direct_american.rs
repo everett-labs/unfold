@@ -935,3 +935,111 @@ fn upfront_futures_tight_otm_resists_wide_and_unpaired_deep_itm_skew() -> Result
     assert_eq!(modes, 1, "expected unimodal futures density, got {modes}");
     Ok(())
 }
+
+#[test]
+fn spot_wide_long_expiry_early_exercise_does_not_pull_discount_to_one() -> Result<()> {
+    // American spot chain with r = 0.04, zero dividends, tight near/mid expiries,
+    // and a wide-spread 2-year expiry whose deep-ITM puts bias the raw American
+    // -(C - P) secant slope above 1.0 even though true D = exp(-0.08) ~ 0.9231.
+    let (r, vol) = (0.04_f64, 0.16_f64);
+    let price_crr = |t: f64, kind: OptionKind, k: f64| -> f64 {
+        let n = 400_usize;
+        let dt = t / n as f64;
+        let up = (vol * dt.sqrt()).exp();
+        let disc = (-r * dt).exp();
+        let p = ((r * dt).exp() - up.recip()) / (up - up.recip());
+        let sign = if kind == Call { 1. } else { -1. };
+        let mut v = vec![0.; n + 2];
+        for i in (0..=n).rev() {
+            let mut s = 100. * up.powi(-(i as i32));
+            for j in 0..=i {
+                let hold = disc * ((1. - p) * v[j] + p * v[j + 1]);
+                v[j] = hold.max(sign * (s - k));
+                s *= up * up;
+            }
+        }
+        v[0]
+    };
+
+    let spec = [
+        (0.50, 0.01_f64, 84..=118, 2_usize),
+        (1.00, 0.01, 80..=128, 4),
+        (2.00, 3.00, 75..=155, 5),
+    ];
+    let last = spec.len() - 1;
+    let mut expiries = Vec::with_capacity(spec.len());
+    let mut far_pairs = Vec::new();
+    for (idx, (t, half, range, step)) in spec.into_iter().enumerate() {
+        let mut quotes = Vec::new();
+        for k in range.step_by(step).map(f64::from) {
+            let c = price_crr(t, Call, k);
+            let p = price_crr(t, Put, k);
+            let ch = half.min(0.4 * c).max(0.01);
+            let ph = half.min(0.4 * p).max(0.01);
+            let c_bid = (c - ch).max(0.01);
+            let p_bid = (p - ph).max(0.01);
+            quotes.push(Quote::call(k, c_bid, c + ch));
+            quotes.push(Quote::put(k, p_bid, p + ph));
+            if idx == last {
+                let c_mid = c_bid.midpoint(c + ch);
+                let p_mid = p_bid.midpoint(p + ph);
+                far_pairs.push((k, c_mid - p_mid, (c + ch - c_bid) + (p + ph - p_bid)));
+            }
+        }
+        expiries.push(ExpiryQuotes::new(t, quotes));
+    }
+
+    // Prove the far expiry has wide pair spreads (> 1% of F) and raw American
+    // -(C - P) secant slope > 1.0 due to deep-ITM put early exercise.
+    let true_d = (-r * 2.0).exp();
+    let true_f = 100. * (r * 2.0).exp();
+    let mut widths: Vec<f64> = far_pairs.iter().map(|p| p.2 / true_f).collect();
+    widths.sort_by(f64::total_cmp);
+    assert!(
+        widths[widths.len() / 2] > 0.01,
+        "expected wide far spreads > 1% of F"
+    );
+    let mut slopes = Vec::new();
+    for a in &far_pairs {
+        for b in &far_pairs {
+            if b.0 - a.0 > 0.1 * true_f {
+                slopes.push((a.1 - b.1) / (b.0 - a.0));
+            }
+        }
+    }
+    slopes.sort_by(f64::total_cmp);
+    let raw_slope = slopes[slopes.len() / 2];
+    assert!(
+        raw_slope > 1.0,
+        "expected raw American -(C - P) slope > 1.0 (true D={true_d:.4}), got {raw_slope:.4}"
+    );
+
+    let chain = OptionChain::new(ContractSpec::linear_spot(American), 0.01, expiries);
+    let fit = unfold(&chain)?;
+    check_audit(&fit);
+
+    let far = fit.surface.expiry(last).unwrap();
+    let d_far = far.discount_factor().unwrap();
+    let f_far = far.forward();
+    assert!(
+        (d_far - true_d).abs() < 0.01,
+        "far discount pulled away from true {true_d:.4}: got {d_far:.4} (raw_slope={raw_slope:.4})"
+    );
+    assert!(
+        (f_far - true_f).abs() < 1.0,
+        "far forward distorted from true {true_f:.2}: got {f_far:.2}"
+    );
+    assert_eq!(fit.diagnostics.quote_fit.inside_spread_pct, 100.);
+    let grid: Vec<f64> = (0..=200).map(|i| 65. + 95. * f64::from(i) / 200.).collect();
+    let pdf = far.distribution().densities(&grid);
+    let peak = pdf.iter().copied().fold(0_f64, f64::max);
+    let modes = pdf
+        .windows(3)
+        .filter(|w| w[1] > w[0] && w[1] >= w[2] && w[1] > 1e-4 * peak)
+        .count();
+    assert_eq!(
+        modes, 1,
+        "expected unimodal far-expiry density, got {modes}"
+    );
+    Ok(())
+}

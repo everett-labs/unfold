@@ -247,40 +247,6 @@ impl Leg {
     }
 }
 
-// On very broad books an interval can contain nearly every admissible
-// discount. Estimate the common slope from separated strikes.
-pub(super) fn broad_slope(chain: &PreparedChain<'_>, j: usize, scale: f64) -> Option<(f64, f64)> {
-    let pairs = chain.pairs[j]
-        .iter()
-        .filter_map(|p| {
-            let call = chain.rows[p.call].raw_spread()?;
-            let put = chain.rows[p.put].raw_spread()?;
-            Some((
-                p.strike,
-                call.midpoint().value() - put.midpoint().value(),
-                call.width() + put.width(),
-            ))
-        })
-        .collect::<Vec<_>>();
-    if pairs.len() <= 4 {
-        return None;
-    }
-    let mut widths = pairs.iter().map(|p| p.2 / scale).collect::<Vec<_>>();
-    let uncertainty = median(&mut widths);
-    if uncertainty <= 0.01 {
-        return None;
-    }
-    let mut slopes = Vec::new();
-    for p in &pairs {
-        for q in &pairs {
-            if q.0 - p.0 > scale * 0.1 {
-                slopes.push((p.1 - q.1) / (q.0 - p.0));
-            }
-        }
-    }
-    (slopes.len() > 5).then(|| (median(&mut slopes), uncertainty))
-}
-
 // Remove the local Theil–Sen discount tilt before downweighting parity outliers.
 fn apply_tight_parity_weights(
     pairs: &[(f64, f64, [Leg; 2])],
@@ -898,29 +864,6 @@ mod tests {
         let wide = weights(&pilot, 0.01, quotes)?;
         assert_eq!(wide[0], 1.);
         assert!(wide[1] > 0.8, "{wide:?}");
-        Ok(())
-    }
-
-    #[test]
-    fn broad_slope_requires_wide_spreads_and_recovers_discount_slope() -> Result<()> {
-        let build = |half: f64| -> Result<Option<(f64, f64)>> {
-            let (d, f) = (0.92_f64, 100.0_f64);
-            let mut quotes = vec![];
-            for k in [70., 80., 90., 100., 110., 120., 130.] {
-                let c = (d * (f - k)).max(0.) + 8.;
-                let p = c - d * (f - k);
-                quotes.push(Quote::call(k, c - half, c + half));
-                quotes.push(Quote::put(k, p - half, p + half));
-            }
-            let data = input(Upfront, 0.01, quotes);
-            let chain = data.prepare()?;
-            Ok(broad_slope(&chain, 0, f))
-        };
-        // Pair width = 4 * half = 0.01 * scale is at the threshold (not > 0.01).
-        assert!(build(0.25)?.is_none());
-        let (slope, width) = build(0.30)?.expect("broad book yields slope");
-        assert!((slope - 0.92).abs() < 1e-12, "slope={slope}");
-        assert!((width - 0.012).abs() < 1e-12, "width={width}");
         Ok(())
     }
 
