@@ -50,6 +50,17 @@ export interface ExpiryQuotes {
   quotes: readonly Quote[];
 }
 
+/**
+ * One tenor point on an external risk-free zero-rate curve.
+ * Rates are annualized and continuously compounded as decimals.
+ */
+export interface RatePoint {
+  /** Positive, finite time to maturity in years. */
+  maturity: number;
+  /** Finite annualized continuously compounded zero rate as a decimal. */
+  zero_rate: number;
+}
+
 /** A snapshot of one instrument's option market, ready for `unfold()`. */
 export interface OptionChain {
   spec: ContractSpec;
@@ -63,6 +74,11 @@ export interface OptionChain {
   spot_ref?: number | null;
   /** Identifies the instrument in error messages. */
   label?: string | null;
+  /**
+   * Optional external risk-free zero-rate curve (annualized, continuously compounded).
+   * Omit, pass `null`, or pass `[]` for reference-free calibration.
+   */
+  rate_curve?: readonly RatePoint[] | null;
   /** Supply 1–256 maturities, separated by more than 1e-12 years, in any order. */
   expiries: readonly ExpiryQuotes[];
 }
@@ -116,6 +132,15 @@ export function checkShape(chain: OptionChain) {
   record(chain, "chain");
   checkOptionalString(chain.label, "label");
   checkSpec(chain.spec);
+  if (chain.rate_curve != null) {
+    if (!Array.isArray(chain.rate_curve)) invalid("rate_curve must be an array");
+    for (const [i, point] of chain.rate_curve.entries()) {
+      const path = `rate_curve[${i}]`;
+      record(point, path);
+      if (typeof point.maturity !== "number") invalid(`${path}.maturity must be a number`);
+      if (typeof point.zero_rate !== "number") invalid(`${path}.zero_rate must be a number`);
+    }
+  }
   if (!Array.isArray(chain.expiries)) invalid("expiries must be an array");
   for (const [i, expiry] of chain.expiries.entries()) {
     const path = `expiries[${i}]`;

@@ -677,3 +677,31 @@ test("long expiry labels preserve leading BOMs in summaries and snapshots", asyn
     assert.equal(surface.toSnapshot().expiries[0].label, label);
   }
 });
+
+test("rate_curve accepts null, empty and unsorted points and rejects malformed inputs", async t => {
+  await init();
+  const base = unfold(input);
+  t.after(base.free);
+  for (const rate_curve of [null, []]) {
+    const fit = unfold({ ...input, rate_curve });
+    t.after(fit.free);
+    assert.deepEqual(fit.surface.carry().forwards, base.surface.carry().forwards);
+    assert.deepEqual(fit.surface.carry().discount_factors, base.surface.carry().discount_factors);
+  }
+  const points = [{ maturity: 0.1, zero_rate: 0.04 }, { maturity: 0.5, zero_rate: 0.045 }];
+  const sorted = unfold({ ...input, rate_curve: points });
+  const reversed = unfold({ ...input, rate_curve: [...points].reverse() });
+  t.after(sorted.free);
+  t.after(reversed.free);
+  assert.deepEqual(sorted.surface.carry().forwards, reversed.surface.carry().forwards);
+  assert.deepEqual(sorted.surface.carry().discount_factors, reversed.surface.carry().discount_factors);
+
+  for (const bad of ["bad", {}, [{ maturity: "0.5", zero_rate: 0.04 }], [{ maturity: 0.5, zero_rate: 0.04, extra: 1 }]]) {
+    assert.throws(() => unfold({ ...input, rate_curve: bad }), invalidInput);
+  }
+  assert.throws(() => unfold({
+    ...input,
+    spec: { exercise: "european", underlying: "futures", settlement: "linear", premium_style: "futures_style" },
+    rate_curve: points,
+  }), invalidInput);
+});
