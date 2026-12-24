@@ -36,6 +36,7 @@ pub(super) fn fit(
                 allowed: &seed.allowed,
                 continuous: seed.continuous,
             },
+            seed.plateau,
             None,
             restart,
             cuts,
@@ -165,6 +166,7 @@ impl<'a> Driver<'a> {
         loop {
             let mut fit = self.stage(
                 DividendMode::Debias(&support),
+                plateau,
                 Some(current),
                 restart,
                 cuts,
@@ -243,6 +245,7 @@ impl<'a> Driver<'a> {
     fn stage(
         &self,
         mode: DividendMode<'_>,
+        plateau: bool,
         initial: Option<Accepted>,
         restart: bool,
         cuts: &mut Vec<CalendarCut>,
@@ -277,7 +280,11 @@ impl<'a> Driver<'a> {
             *spent += 1;
             let current = trust.accepted.as_ref().map_or(start, |a| &a.surface);
             let mut step = Step {
-                spot: Some(SpotMode { mode, refresh }),
+                spot: Some(SpotMode {
+                    mode,
+                    plateau,
+                    refresh,
+                }),
                 current,
                 reliability: &self.reliability,
                 probe: &self.probe,
@@ -423,6 +430,7 @@ mod tests {
                 allowed: &seed.allowed,
                 continuous: seed.continuous,
             },
+            seed.plateau,
             None,
             false,
             &mut cuts,
@@ -462,6 +470,7 @@ mod tests {
                     allowed: &seed.allowed,
                     continuous: seed.continuous,
                 },
+                seed.plateau,
                 None,
                 false,
                 &mut cuts,
@@ -478,6 +487,7 @@ mod tests {
                 let support = [None, Some(events[0].present_value), None];
                 driver.stage(
                     DividendMode::Debias(&support),
+                    seed.plateau,
                     Some(selected),
                     false,
                     &mut cuts,
@@ -495,6 +505,51 @@ mod tests {
         assert!(audit.passed, "{audit:?}");
         cfg.american.max_iterations = passes - 1;
         assert!(run(&cfg, true).is_err_and(|e| e.kind() == SolverFailure));
+        Ok(())
+    }
+
+    #[test]
+    fn wide_spread_chain_converges_promptly_under_scaled_restart() -> Result<()> {
+        // A 200-tick wide book forced onto scaled coordinates (restart = true)
+        // must keep noise-scaled trust damping and converge well within 15 passes.
+        let times = [0.1, 0.25, 0.45, 0.7, 1.0, 1.35];
+        let mut input = spot_tests::chain_at_rate(&times, 0.01, &[], 0.04);
+        input.spot_ref = None;
+        for expiry in &mut input.expiries {
+            for q in &mut expiry.quotes {
+                if let (Some(b), Some(a)) = (q.bid, q.ask) {
+                    let mid = b.midpoint(a);
+                    q.bid = Some((mid - 1.).max(0.01));
+                    q.ask = Some(mid + 1.);
+                }
+            }
+        }
+        let listed = input.prepare()?;
+        let cfg = FitConfig::default();
+        let (chain, raw) = prepare(&listed, &cfg)?;
+        let bounds = times.map(|t| cfg.carry.discount_bounds(chain.spec, t, false));
+        let seed = seed::spot_seed(&chain, &raw, &cfg, &bounds)?;
+        let selection = [ResolvedQuoteSelection::All; 6];
+        let driver = Driver::new(&chain, &cfg, &selection, &seed, &bounds, None)?;
+        let mut cuts = vec![];
+        let mut spent = 0;
+        let fit = driver.stage(
+            DividendMode::Select {
+                allowed: &seed.allowed,
+                continuous: seed.continuous,
+            },
+            seed.plateau,
+            None,
+            true,
+            &mut cuts,
+            &mut spent,
+        )?;
+        assert!(
+            spent <= 15,
+            "scaled restart on 200-tick wide chain took {spent} iterations"
+        );
+        let audit = crate::audit_surface(&fit.surface, Some(&input), 1e-4, 0.)?;
+        assert!(audit.passed, "{audit:?}");
         Ok(())
     }
 }
