@@ -73,7 +73,7 @@ fn chain(times: &[f64], q: f64, cash: &[(f64, f64)]) -> OptionChain {
     chain_at_rate(times, q, cash, 0.05)
 }
 
-fn chain_at_rate(times: &[f64], q: f64, cash: &[(f64, f64)], rate: f64) -> OptionChain {
+pub(super) fn chain_at_rate(times: &[f64], q: f64, cash: &[(f64, f64)], rate: f64) -> OptionChain {
     let market = Market {
         spot: 100.,
         rate,
@@ -131,7 +131,7 @@ fn fit_spot_direct_with_passes(input: &OptionChain, cfg: &FitConfig) -> Result<(
     Ok((surface, passes))
 }
 
-fn check_prices(input: &OptionChain, surface: &Surface) -> Result<()> {
+pub(super) fn check_prices(input: &OptionChain, surface: &Surface) -> Result<()> {
     for (j, e) in input.expiries.iter().enumerate() {
         let pricer = surface.expiry(j).unwrap().pricer();
         for q in &e.quotes {
@@ -148,35 +148,12 @@ fn check_prices(input: &OptionChain, surface: &Surface) -> Result<()> {
 
 const TIMES: &[f64] = &[0.1, 0.3, 0.5, 0.8];
 
-fn cash_error(surface: &Surface) -> f64 {
+pub(super) fn cash_error(surface: &Surface) -> f64 {
     let events = surface.carry().dividends().unwrap();
-    assert_eq!(events.len(), 1);
+    assert_eq!(events.len(), 1, "{events:?}");
     let event = &events[0];
     assert_eq!((event.earliest, event.latest), (0.1, 0.3));
     (event.present_value - 4. * (-0.05_f64 * 0.2).exp()).abs()
-}
-
-#[test]
-fn cash_polish_recovers_the_jump_without_shrinkage() -> Result<()> {
-    let input = chain(TIMES, 0., &[(0.2, 4.)]);
-    let mut cfg = FitConfig::default();
-    let full = fit_spot_direct(&input, &cfg)?;
-    check_prices(&input, &full)?;
-    let error = cash_error(&full);
-    assert!(error < 0.05, "{error}");
-    // The first budget that certifies Select leaves no passes for Debias.
-    for budget in 2..cfg.american.max_iterations {
-        cfg.american.max_iterations = budget;
-        match fit_spot_direct(&input, &cfg) {
-            Err(e) if e.kind() == SolverFailure => continue,
-            result => {
-                let selected = result?;
-                assert!(error < cash_error(&selected));
-                return Ok(());
-            }
-        }
-    }
-    panic!("no certified selection")
 }
 
 fn neighbors(input: &OptionChain, clean: &Surface, fit: &Surface, bad: &[f64]) -> Result<()> {
@@ -543,6 +520,30 @@ fn wide_reference_cannot_turn_continuous_yield_into_cash() -> Result<()> {
     assert!(passes >= 4);
     cfg.american.max_iterations = passes - 1;
     assert!(fit_spot_direct(&input, &cfg).is_err_and(|e| e.kind() == SolverFailure));
+    Ok(())
+}
+
+#[test]
+fn wide_front_cannot_supply_drift_for_a_later_cash_window() -> Result<()> {
+    let cfg = FitConfig::default();
+    let mut smooth = chain(&TIMES[..3], 0.10, &[]);
+    // Every original quote is still executable, but the front call midpoints
+    // now imply a rise instead of the continuous decline in the tight books.
+    for q in &mut smooth.expiries[0].quotes {
+        if q.kind == Call {
+            *q.ask.as_mut().unwrap() += 4.;
+        }
+    }
+    let fit = fit_spot_direct(&smooth, &cfg)?;
+    assert!(fit.carry().dividends().unwrap().is_empty());
+
+    let discrete = chain(&TIMES[..2], 0., &[(0.2, 4.)]);
+    let fit = fit_spot_direct(&discrete, &cfg)?;
+    let [event] = fit.carry().dividends().unwrap() else {
+        panic!("expected one payment after the front expiry");
+    };
+    assert_eq!((event.earliest, event.latest), (0.1, 0.3));
+    assert!((event.estimated_cash - 4.).abs() < 0.1);
     Ok(())
 }
 
