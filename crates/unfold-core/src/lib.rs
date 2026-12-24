@@ -164,6 +164,7 @@ pub use chain::OptionChain;
 pub use chain::OptionKind;
 pub use chain::PremiumStyle;
 pub use chain::Quote;
+pub use chain::RatePoint;
 pub use chain::SettlementKind;
 pub use chain::UnderlyingKind;
 pub use engine::Diagnostics;
