@@ -558,6 +558,10 @@ pub(super) enum PendingLoss {
     Inactive { row: Row, weight: f64 },
 }
 
+// A prediction only adds exact epigraphs. It never changes a loss or
+// accepts an unexpanded row beyond its breakpoint.
+pub(super) const GUARD: f64 = 0.05;
+
 impl PendingLoss {
     pub(super) fn expand(self, qp: &mut Qp) {
         match self {
@@ -569,12 +573,25 @@ impl PendingLoss {
 
 pub(super) fn expand_outside(qp: &mut Qp, pending: &mut Vec<PendingLoss>, x: &[f64]) -> usize {
     let before = pending.len();
+    // Only speculate when we already owe a solve. A near miss alone
+    // must never consume another refinement.
+    let guard = if qp.coupled {
+        if !pending.iter().any(|q| match q {
+            PendingLoss::Quadratic { row, .. } => row.eval(x).abs() > 1.,
+            PendingLoss::Inactive { row, .. } => row.eval(x) > 0.,
+        }) {
+            return 0;
+        }
+        GUARD
+    } else {
+        0.
+    };
     pending.retain(|q| {
         match q {
-            PendingLoss::Quadratic { row, weight } if row.eval(x).abs() > 1. => {
+            PendingLoss::Quadratic { row, weight } if row.eval(x).abs() > 1. - guard => {
                 qp.expand(row, *weight)
             }
-            PendingLoss::Inactive { row, weight } if row.eval(x) > 0. => {
+            PendingLoss::Inactive { row, weight } if row.eval(x) > -guard => {
                 qp.hinge(row.clone(), *weight)
             }
             _ => return true,

@@ -51,6 +51,9 @@ struct DynamicWeights<'a> {
 
 pub(super) struct Step<'a> {
     spot: Option<SpotMode<'a>>,
+    pub(super) predict: bool,
+    pub(super) exhausted: bool,
+    pub(super) widespread: bool,
     pub(super) current: &'a Surface,
     reliability: &'a [f64],
     dynamic_weights: Option<DynamicWeights<'a>>,
@@ -58,7 +61,7 @@ pub(super) struct Step<'a> {
     bounds: &'a [(f64, f64)],
     carry: &'a CarryConfig,
     selected: &'a [bool],
-    damping: f64,
+    pub(super) damping: f64,
     scaled: bool,
     model: step::Variables<'a>,
 }
@@ -198,6 +201,7 @@ fn block(
     let mut spent = 0;
     let attempt = |restart, cuts: &mut Vec<CalendarCut>, spent: &mut usize| -> Result<Accepted> {
         let mut trust = Trust::new(restart);
+        let mut predict = !restart && !chain.calendar.pairs().is_empty();
         while *spent < budget {
             if !restart && trust.scaled && trust.damping > 1. / f64::EPSILON.sqrt() {
                 break;
@@ -206,6 +210,9 @@ fn block(
             let current = trust.accepted.as_ref().map_or(&pilot, |a| &a.surface);
             let mut step = Step {
                 spot: None,
+                predict,
+                exhausted: false,
+                widespread: false,
                 current,
                 reliability: &reliability,
                 dynamic_weights: None,
@@ -217,9 +224,13 @@ fn block(
                 scaled: trust.scaled,
                 model: Default::default(),
             };
+            let saved_cuts = cuts.len();
             let proposal = probe.program(anchor, cuts, &make, Some(&mut step));
+            predict = step.predict;
             let trial = match proposal {
                 Err(e) if e.kind() == SolverFailure && *spent < budget && trust.damping < 1. => {
+                    cuts.truncate(saved_cuts);
+                    predict = false;
                     trust.dampen();
                     continue;
                 }

@@ -171,12 +171,13 @@ pub struct Qp {
     hessian: Entries,
     inequalities: Vec<Row>,
     reference_cost: f64,
+    pub(super) coupled: bool,
 }
 
 impl Qp {
     // Freeze R(x) - R(accepted) before introducing quote slacks. The
     // solver omits R(0), so reference_cost tracks R(accepted) - R(0).
-    pub fn regularizer(&self) -> impl Fn(&[f64]) -> f64 + use<> {
+    pub fn regularizer(&self) -> impl Fn(&[f64]) -> f64 + Send + Sync + use<> {
         let q = self.linear.clone();
         let reference = self.reference_cost;
         let h = self
@@ -384,10 +385,31 @@ impl Qp {
             tol_gap_rel: tol.max(1e-9),
             ..Default::default()
         };
+        // Coupled SQP blocks are already in local tick coordinates. A
+        // smaller static perturbation needs less iterative refinement of
+        // each KKT factorization. This never changes a stopping tolerance.
+        let settings = if self.coupled {
+            DefaultSettings {
+                // Bound speculative work. Even a reduced-accuracy exit
+                // at this cap must defer to the standard factorization.
+                max_iter: 64,
+                static_regularization_constant: 1e-12,
+                iterative_refinement_max_iter: 1,
+                ..settings
+            }
+        } else {
+            settings
+        };
+        let limit = settings.max_iter;
         let mut solver = DefaultSolver::new(&p, &self.linear, &constraints, &rhs, &cones, settings)
             .or_raise(|| UnfoldError::solver_failure("spline QP initialization failed"))?;
         solver.solve();
         let s = solver.solution;
+        if self.coupled && s.iterations >= limit {
+            bail!(UnfoldError::solver_failure(
+                "predictor solve budget exhausted"
+            ));
+        }
         let status = SolverStatus::checked("spline QP", s.status, s.iterations, &s.x)?;
         Ok((s.x, status))
     }
@@ -660,7 +682,13 @@ fn equilibrated_solve_preserves_constrained_optimum() -> Result<()> {
     qp.penalty(a.clone() - b.clone() - Row::constant(0.5), 2.);
     qp.le(a + b * 3., Row::constant(5.));
     // At (2, 1) the gradient is -2 times the active constraint normal.
-    for x in [qp.solve(1e-9)?.0, qp.equilibrated(1e-9)?.0] {
+    let mut coupled = qp.clone();
+    coupled.coupled = true;
+    for x in [
+        qp.solve(1e-9)?.0,
+        coupled.solve(1e-9)?.0,
+        qp.equilibrated(1e-9)?.0,
+    ] {
         approx::assert_abs_diff_eq!(x[0] * 1e3, 2., epsilon = 1e-6);
         approx::assert_abs_diff_eq!(x[1] * 1e-3, 1., epsilon = 1e-6);
     }
