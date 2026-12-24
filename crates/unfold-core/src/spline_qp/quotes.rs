@@ -20,7 +20,6 @@ use std::ops::Range;
 use exn::bail;
 
 use super::Curve;
-use super::ExercisePremiums;
 use super::SplineConfig;
 use super::qp::Qp;
 use super::qp::Row;
@@ -37,14 +36,13 @@ use crate::error::UnfoldError;
 use crate::interpolation::smoothstep;
 use crate::prices::ContinuationEvidence;
 use crate::prices::EuropeanCall;
-use crate::prices::EuropeanPrice;
 use crate::prices::RawPrice;
 
 pub(super) struct Observation {
     pub x: f64,
     pub tick: f64,
-    pub otm_put: Option<EuropeanPrice>,
-    pub otm_call: Option<EuropeanPrice>,
+    pub otm_put: Option<RawPrice>,
+    pub otm_call: Option<RawPrice>,
     raw_bid: bool,
     pub bid: Option<EuropeanCall>,
     pub ask: Option<EuropeanCall>,
@@ -138,17 +136,6 @@ impl LocalWidth {
     }
 }
 
-pub(crate) enum Pilot<'a> {
-    Standard(ExercisePremiums<'a>),
-    Direct(QuoteSelection),
-}
-
-impl<'a> From<ExercisePremiums<'a>> for Pilot<'a> {
-    fn from(premiums: ExercisePremiums<'a>) -> Self {
-        Self::Standard(premiums)
-    }
-}
-
 // Keep both legs of executable carry pairs even for an OTM-only fit.
 fn is_selected(
     chain: &PreparedChain<'_>,
@@ -196,36 +183,25 @@ pub(super) fn listed_ranges(
         .collect()
 }
 
-pub(super) fn observations<'a>(
+pub(super) fn observations(
     chain: &PreparedChain<'_>,
     carry: &CarryCurve,
-    pilot: impl Into<Pilot<'a>>,
+    pilot: QuoteSelection,
     selection: &[ResolvedQuoteSelection],
     cfg: &SplineConfig,
 ) -> Result<Vec<ExpiryObservations>> {
-    let pilot = pilot.into();
-    let direct = matches!(pilot, Pilot::Direct(_));
-    let premiums = match pilot {
-        Pilot::Standard(premiums) => premiums,
-        Pilot::Direct(_) => ExercisePremiums::Unstripped,
-    };
-    let upfront_american = chain.spec.is_american() && !chain.spec.is_futures_style_margin();
-    // Daily margin has exact parity even in the initial direct pilot.
-    let daily = direct && chain.spec.is_futures_style_margin();
-    let stripped = daily || matches!(premiums, ExercisePremiums::Adjusted { .. });
+    let american = chain.spec.is_american();
+    let daily = american && chain.spec.is_futures_style_margin();
+    let upfront_american = american && !daily;
     let samples = chain
         .expiries
         .iter()
         .enumerate()
         .map(|(j, expiry)| {
             let contrast =
-                (direct && !chain.spec.is_futures()).then(|| super::direct::contrast(chain, j));
+                (american && !chain.spec.is_futures()).then(|| super::direct::contrast(chain, j));
             let scale = carry.premium_scale(j);
-            let floor = if daily {
-                Some(crate::american::ExerciseFloor::new(carry, j))
-            } else {
-                premiums.floor(j)
-            };
+            let floor = daily.then(|| crate::american::ExerciseFloor::new(carry, j));
             let mut samples = expiry
                 .rows
                 .clone()
@@ -233,34 +209,27 @@ pub(super) fn observations<'a>(
                     let row = &chain.rows[i];
                     let x = row.strike / carry.f[j];
                     // Keep the contract default's OTM pilot and delivery fallback.
-                    let selected = match pilot {
-                        Pilot::Standard(_) | Pilot::Direct(QuoteSelection::ContractDefault) => {
-                            selection[j].includes(row.kind, x)
-                        }
-                        Pilot::Direct(policy) => is_selected(chain, row, carry.f[j], policy),
+                    let selected = if american && pilot != QuoteSelection::ContractDefault {
+                        is_selected(chain, row, carry.f[j], pilot)
+                    } else {
+                        selection[j].includes(row.kind, x)
                     };
                     if !selected {
                         return None;
                     }
-                    // Stripping a premium cannot recover continuation from
-                    // an exercise-dominated price. Daily margin has no discount.
-                    let paired = match pilot {
-                        Pilot::Direct(QuoteSelection::OtmOnly) => row
-                            .opposite
-                            .is_some_and(|o| chain.rows[o].raw_spread().is_some()),
-                        Pilot::Direct(_) => chain.has_parity_pair(row),
-                        Pilot::Standard(_) => false,
+                    // An unpaired deep ITM price can be dominated by exercise.
+                    let paired = if pilot == QuoteSelection::OtmOnly {
+                        row.opposite
+                            .is_some_and(|o| chain.rows[o].raw_spread().is_some())
+                    } else {
+                        chain.has_parity_pair(row)
                     };
                     if upfront_american && !paired && row.kind.is_itm_beyond(x, 0.03) {
                         return None;
                     }
                     let evidence = ContinuationEvidence::new(row, floor.as_ref());
-                    let premium = premiums.at(i);
                     let target = |price: RawPrice| {
-                        price
-                            .strip_exercise(premium)
-                            .to_normalized_call(row.kind, scale, x)
-                            .to_contract_call(scale)
+                        price.pilot_call(row.kind, scale, x).to_contract_call(scale)
                     };
                     let bid = evidence.bid.map(target);
                     let ask = evidence.ask.map(target);
@@ -269,9 +238,7 @@ pub(super) fn observations<'a>(
                     }
                     let mid = evidence.spread.map(|s| s.midpoint());
                     let midpoint = evidence.midpoint.map(|(m, w)| (target(m), w));
-                    let time_value = mid.map(|m| {
-                        m.strip_exercise(premium).value() / scale - row.kind.intrinsic(1., x)
-                    });
+                    let time_value = mid.map(|m| m.value() / scale - row.kind.intrinsic(1., x));
                     Some(Sample {
                         strike: row.strike,
                         quote: Observation {
@@ -280,18 +247,16 @@ pub(super) fn observations<'a>(
                             // Keep the put itself. Recovering a deep put from the
                             // normalized call can erase its entire premium.
                             otm_put: mid
-                                .filter(|_| row.kind == OptionKind::Put && x < 1. && bid.is_some())
-                                .map(|m| m.strip_exercise(premium)),
+                                .filter(|_| row.kind == OptionKind::Put && x < 1. && bid.is_some()),
                             // A parity-converted ITM put is not a quoted right-wing call.
                             otm_call: mid
                                 .filter(|_| row.kind == OptionKind::Call && x > 1.)
-                                .filter(|_| bid.is_some_and(|b| b.value() > 0.))
-                                .map(|m| m.strip_exercise(premium)),
+                                .filter(|_| bid.is_some_and(|b| b.value() > 0.)),
                             raw_bid: evidence.raw_bid,
                             bid,
                             ask,
                             midpoint,
-                            noise: if direct && upfront_american {
+                            noise: if upfront_american {
                                 // Allow for exercise value in the raw pilot.
                                 let depth = row.kind.intrinsic(1., x) * scale;
                                 let noise = evidence.noise.hypot(0.08 * depth);
@@ -390,7 +355,7 @@ pub(super) fn observations<'a>(
                     q
                 })
                 .collect::<Vec<_>>();
-            if stripped {
+            if daily {
                 // Disjoint put and call intervals have no common European
                 // price. At least one leg must miss by half their gap.
                 // Account for this uncertainty only in the probe and its
@@ -917,7 +882,7 @@ mod tests {
             let spec = ContractSpec::linear_futures(American, style);
             let input = OptionChain::new(spec, 0.01, vec![expiry.clone()]);
             let chain = input.prepare()?;
-            let carry = crate::carry::estimate_carry(&chain, None, &Default::default())?;
+            let carry = crate::carry::estimate_carry(&chain, &Default::default())?;
             let upfront = style == Upfront;
             assert_eq!(
                 selected_rows(&chain, &carry, QuoteSelection::OtmOnly),

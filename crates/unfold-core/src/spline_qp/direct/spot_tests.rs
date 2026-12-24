@@ -201,7 +201,7 @@ fn stale_wings_cannot_convert_continuous_yield_to_cash() -> Result<()> {
     }
     let cash = fit_spot_direct(&chain(TIMES, 0., &[(0.2, 5.)]), &cfg)?;
     let events = cash.carry().dividends().unwrap();
-    assert_eq!(events.len(), 1);
+    assert_eq!(events.len(), 1, "{events:?}");
     assert_eq!((events[0].earliest, events[0].latest), (0.1, 0.3));
     assert!((events[0].present_value - 5. * (-0.05_f64 * 0.2).exp()).abs() < 0.1);
     Ok(())
@@ -360,8 +360,8 @@ fn exercise_wings_require_persistence_on_both_sides() -> Result<()> {
         quote_selection: QuoteSelection::OtmOnly,
         ..cfg.clone()
     };
-    let excluded = fit_spot_direct(&input, &otm)?;
-    assert!(excluded.carry().dividends().unwrap().is_empty());
+    let excluded = crate::unfold_with(&input, &otm)?;
+    assert!(excluded.surface.carry().dividends().unwrap().is_empty());
     let mut paired = input.clone();
     for expiry in &mut paired.expiries {
         for k in [80., 90.] {
@@ -369,8 +369,8 @@ fn exercise_wings_require_persistence_on_both_sides() -> Result<()> {
             expiry.quotes.push(Quote::ask_only(Call, 200. - k, 1.));
         }
     }
-    let restored = fit_spot_direct(&paired, &otm)?;
-    let restored_events = restored.carry().dividends().unwrap();
+    let restored = crate::unfold_with(&paired, &otm)?;
+    let restored_events = restored.surface.carry().dividends().unwrap();
     assert_eq!(restored_events.len(), 1);
     assert!((restored_events[0].present_value - 2.).abs() < 0.1);
     let later = input.expiries[2]
@@ -525,7 +525,6 @@ fn wide_reference_cannot_turn_continuous_yield_into_cash() -> Result<()> {
 
 #[test]
 fn wide_front_cannot_supply_drift_for_a_later_cash_window() -> Result<()> {
-    let cfg = FitConfig::default();
     let mut smooth = chain(&TIMES[..3], 0.10, &[]);
     // Every original quote is still executable, but the front call midpoints
     // now imply a rise instead of the continuous decline in the tight books.
@@ -534,12 +533,12 @@ fn wide_front_cannot_supply_drift_for_a_later_cash_window() -> Result<()> {
             *q.ask.as_mut().unwrap() += 4.;
         }
     }
-    let fit = fit_spot_direct(&smooth, &cfg)?;
-    assert!(fit.carry().dividends().unwrap().is_empty());
+    let fit = crate::unfold(&smooth)?;
+    assert!(fit.surface.carry().dividends().unwrap().is_empty());
 
     let discrete = chain(&TIMES[..2], 0., &[(0.2, 4.)]);
-    let fit = fit_spot_direct(&discrete, &cfg)?;
-    let [event] = fit.carry().dividends().unwrap() else {
+    let fit = crate::unfold(&discrete)?;
+    let [event] = fit.surface.carry().dividends().unwrap() else {
         panic!("expected one payment after the front expiry");
     };
     assert_eq!((event.earliest, event.latest), (0.1, 0.3));
@@ -565,22 +564,23 @@ fn dividend_smaller_than_interest_accrual_survives_wide_leaps() -> Result<()> {
             }
         }
     };
-    let cfg = FitConfig::default();
     let mut discrete = chain_at_rate(&times, 0., &[(0.225, 0.70)], 0.05);
     widen_leaps(&mut discrete);
-    let fit = fit_spot_direct(&discrete, &cfg)?;
-    let events = fit.carry().dividends().unwrap();
+    let fit = crate::unfold(&discrete)?;
+    assert!(fit.audit.as_ref().unwrap().passed);
+    let events = fit.surface.carry().dividends().unwrap();
     assert_eq!(events.len(), 1, "{events:?}");
     assert_eq!((events[0].earliest, events[0].latest), (0.1, 0.35));
     assert!((events[0].estimated_cash - 0.70).abs() < 0.15, "{events:?}");
 
     let mut smooth = chain_at_rate(&times, 0.015, &[], 0.05);
     widen_leaps(&mut smooth);
-    let control = fit_spot_direct(&smooth, &cfg)?;
+    let control = crate::unfold(&smooth)?;
+    assert!(control.audit.as_ref().unwrap().passed);
     assert!(
-        control.carry().dividends().unwrap().is_empty(),
+        control.surface.carry().dividends().unwrap().is_empty(),
         "{:?}",
-        control.carry().dividends()
+        control.surface.carry().dividends()
     );
     Ok(())
 }
@@ -591,11 +591,11 @@ fn periodic_monthly_dividends_bypass_smooth_chord_veto() -> Result<()> {
     // the endpoint chord with amplitude < 0.3% of spot.
     let times = [0.04, 0.08, 0.12, 0.16, 0.20, 0.24, 0.28, 0.32, 0.65, 1.0];
     let payments = [(0.10, 0.35), (0.18, 0.35), (0.26, 0.35)];
-    let cfg = FitConfig::default();
     let mut discrete = chain_at_rate(&times, 0., &payments, 0.05);
     discrete.spot_ref = None;
-    let fit = fit_spot_direct(&discrete, &cfg)?;
-    let events = fit.carry().dividends().unwrap();
+    let fit = crate::unfold(&discrete)?;
+    assert!(fit.audit.as_ref().unwrap().passed);
+    let events = fit.surface.carry().dividends().unwrap();
     assert_eq!(events.len(), 3, "{events:?}");
     let total_pv: f64 = events.iter().map(|e| e.present_value).sum();
     let expected_pv: f64 = payments
@@ -609,8 +609,9 @@ fn periodic_monthly_dividends_bypass_smooth_chord_veto() -> Result<()> {
 
     let mut smooth = chain_at_rate(&times, 0.035, &[], 0.05);
     smooth.spot_ref = None;
-    let control = fit_spot_direct(&smooth, &cfg)?;
-    assert!(control.carry().dividends().unwrap().is_empty());
+    let control = crate::unfold(&smooth)?;
+    assert!(control.audit.as_ref().unwrap().passed);
+    assert!(control.surface.carry().dividends().unwrap().is_empty());
     Ok(())
 }
 
@@ -652,17 +653,18 @@ fn mid_price_chain_with_ten_cent_spreads_recovers_dividend() -> Result<()> {
             .collect();
         OptionChain::new(ContractSpec::linear_spot(American), 0.01, expiries)
     };
-    let cfg = FitConfig::default();
     let discrete = build(0., &[(0.2, 0.60)]);
-    let fit = fit_spot_direct(&discrete, &cfg)?;
-    let events = fit.carry().dividends().unwrap();
+    let fit = crate::unfold(&discrete)?;
+    assert!(fit.audit.as_ref().unwrap().passed);
+    let events = fit.surface.carry().dividends().unwrap();
     assert_eq!(events.len(), 1, "{events:?}");
     assert_eq!((events[0].earliest, events[0].latest), (0.1, 0.3));
     assert!((events[0].estimated_cash - 0.60).abs() < 0.12, "{events:?}");
 
     let smooth = build(0.02, &[]);
-    let control = fit_spot_direct(&smooth, &cfg)?;
-    assert!(control.carry().dividends().unwrap().is_empty());
+    let control = crate::unfold(&smooth)?;
+    assert!(control.audit.as_ref().unwrap().passed);
+    assert!(control.surface.carry().dividends().unwrap().is_empty());
     Ok(())
 }
 
@@ -703,10 +705,10 @@ fn unanchored_front_window_recovers_dividend_without_spot_ref() -> Result<()> {
             .collect();
         OptionChain::new(ContractSpec::linear_spot(American), 0.01, expiries)
     };
-    let cfg = FitConfig::default();
     let discrete = build(0., &[(0.01, 2.50)]);
-    let fit = fit_spot_direct(&discrete, &cfg)?;
-    let carry = fit.carry();
+    let fit = crate::unfold(&discrete)?;
+    assert!(fit.audit.as_ref().unwrap().passed);
+    let carry = fit.surface.carry();
     let events = carry.dividends().unwrap();
     assert_eq!(events.len(), 1, "{events:?}");
     assert_eq!((events[0].earliest, events[0].latest), (0., 0.02));
@@ -714,8 +716,9 @@ fn unanchored_front_window_recovers_dividend_without_spot_ref() -> Result<()> {
     assert!((carry.spot().unwrap() - 100.).abs() < 0.20, "{carry:?}");
 
     let smooth = build(0.05, &[]);
-    let control = fit_spot_direct(&smooth, &cfg)?;
-    assert!(control.carry().dividends().unwrap().is_empty());
+    let control = crate::unfold(&smooth)?;
+    assert!(control.audit.as_ref().unwrap().passed);
+    assert!(control.surface.carry().dividends().unwrap().is_empty());
     Ok(())
 }
 
@@ -743,8 +746,9 @@ fn unanchored_noisy_multi_expiry_term_keeps_smooth_discounts() -> Result<()> {
             }
         }
     }
-    let fit = fit_spot_direct(&input, &FitConfig::default())?;
-    let d = fit.carry().discount_factors().unwrap();
+    let fit = crate::unfold(&input)?;
+    assert!(fit.audit.as_ref().unwrap().passed);
+    let d = fit.surface.carry().discount_factors().unwrap();
     for (j, &t) in times.iter().enumerate() {
         let expected = (-rate * t).exp();
         assert!(
@@ -818,8 +822,9 @@ fn near_zero_dte_wide_itm_call_does_not_spike_atm_iv() -> Result<()> {
         })
         .collect();
     let input = OptionChain::new(ContractSpec::linear_spot(American), 0.01, expiries);
-    let fit = fit_spot_direct(&input, &FitConfig::default())?;
-    let front = fit.expiry(0).unwrap();
+    let fit = crate::unfold(&input)?;
+    assert!(fit.audit.as_ref().unwrap().passed);
+    let front = fit.surface.expiry(0).unwrap();
     let atm_iv = front.iv(front.forward())?.expect("front ATM IV");
     assert!(
         (atm_iv - sigma).abs() < 0.15,
@@ -883,8 +888,9 @@ fn wide_spread_long_leaps_keep_accurate_forward_and_unimodal_density() -> Result
         })
         .collect();
     let input = OptionChain::new(ContractSpec::linear_spot(American), 0.01, expiries);
-    let fit = fit_spot_direct(&input, &FitConfig::default())?;
-    let last = fit.expiry(times.len() - 1).unwrap();
+    let fit = crate::unfold(&input)?;
+    assert!(fit.audit.as_ref().unwrap().passed);
+    let last = fit.surface.expiry(times.len() - 1).unwrap();
     let expected_d = (-market.rate * 2.00).exp();
     let expected_f = market.spot / expected_d;
     assert!(
@@ -969,10 +975,11 @@ fn tight_long_dated_puts_next_to_wide_neighbors_stay_inside_spread() -> Result<(
         })
         .collect();
     let input = OptionChain::new(ContractSpec::linear_spot(American), 0.01, expiries);
-    let fit = fit_spot_direct(&input, &FitConfig::default())?;
+    let fit = crate::unfold(&input)?;
+    assert!(fit.audit.as_ref().unwrap().passed);
     let mut max_tight_miss = 0_f64;
     for j in [6, 7] {
-        let slice = fit.expiry(j).unwrap();
+        let slice = fit.surface.expiry(j).unwrap();
         for q in &input.expiries[j].quotes {
             if q.kind == Put && (q.strike == 310. || q.strike == 320.) {
                 let p = slice.price(Put, q.strike)?;

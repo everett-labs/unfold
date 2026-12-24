@@ -35,20 +35,22 @@ use crate::prices::ContractPrice;
 use crate::spline_qp::Surface;
 use crate::validation::positive;
 
-/// Early exercise premium estimation for American contracts.
+/// Joint calibration and tree pricing for American contracts.
 ///
 /// [`Expiry::price`](crate::Expiry::price) uses the same minimum tree size as
 /// the fit. To reprice with a different minimum, use
 /// [`Pricer::with_min_tree_steps`](crate::Pricer::with_min_tree_steps).
 #[derive(Debug, Clone)]
 pub struct AmericanConfig {
-    /// Maximum early exercise adjustment passes after the initial fit (default `40`).
-    /// Must be positive and less than `usize::MAX`. At least two passes are
-    /// needed for convergence. Exhaustion returns a solver failure.
+    /// Maximum joint updates per delivery after the initial fit (default `40`).
+    /// Retries, dividend debiasing and recertification share this budget.
+    /// Must be positive and less than `usize::MAX`. Convergence requires at
+    /// least two updates. Exhaustion returns a solver failure.
     pub max_iterations: usize,
     /// Strictly positive tolerance in each quote's ticks (default `0.1`).
-    /// Spot checks convergence of premiums and carry. Futures check repriced
-    /// quote movements and stationarity of the joint fit.
+    /// Spot and futures fits check repriced quote movements and stationarity
+    /// of the joint fit. Spot also checks carry and both exercise premiums
+    /// at every listed strike.
     pub tolerance_ticks: f64,
     /// Minimum binomial tree size (default `75`, minimum `2`).
     /// Long-dated spot contracts may use more steps.
@@ -66,7 +68,7 @@ impl Default for AmericanConfig {
 }
 
 impl AmericanConfig {
-    /// Check the iteration limit, premium tolerance and tree size.
+    /// Check the iteration limit, convergence tolerance and tree size.
     pub fn validate(&self) -> Result<()> {
         if self.max_iterations == 0 {
             bail!(UnfoldError::invalid_input(
@@ -196,12 +198,6 @@ pub(crate) struct TerminalPrices {
 }
 
 impl TerminalPrices {
-    pub fn from_trees(steps: usize, trees: impl Iterator<Item = TerminalTree>) -> Self {
-        Self {
-            trees: trees.enumerate().map(|(j, t)| ((j, steps), t)).collect(),
-        }
-    }
-
     // Futures trees depend only on their own expiry. Delivery blocks are disjoint.
     pub fn extend_delivery(&mut self, indices: &[usize], block: Self) {
         self.trees.extend(

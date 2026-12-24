@@ -24,7 +24,6 @@ use super::Expiry;
 use super::Ratio;
 use crate::american::ExerciseTree;
 use crate::american::TerminalPrices;
-use crate::american::TerminalTree;
 use crate::american::TreeMarket;
 use crate::american::validate_tree_steps;
 use crate::chain::OptionKind;
@@ -32,7 +31,6 @@ use crate::error::Result;
 use crate::error::ResultContextExt;
 use crate::error::UnfoldError;
 use crate::prices::ContractPrice;
-use crate::prices::ExercisePremium;
 use crate::prices::NormalizedCall;
 use crate::spline_qp::Surface;
 use crate::validation::non_negative;
@@ -153,17 +151,6 @@ impl<'a> Pricer<'a> {
         Ok(self.price_legs(kind, strike, self.coordinate, None)?.0)
     }
 
-    pub(crate) fn effective_premium(
-        &self,
-        kind: OptionKind,
-        strike: f64,
-        entry: &mut TerminalTree,
-    ) -> Result<ExercisePremium> {
-        let (american, european) = self.contract_prices(kind, strike, Some(&entry.tree))?;
-        entry.insert(kind, strike, american);
-        Ok(ExercisePremium::new(american.value() - european))
-    }
-
     pub(crate) fn audit_price(
         &self,
         kind: OptionKind,
@@ -171,13 +158,13 @@ impl<'a> Pricer<'a> {
         cache: Option<&mut TerminalPrices>,
     ) -> Result<ContractPrice> {
         let Some(cache) = cache else {
-            return Ok(self.contract_prices(kind, strike, None)?.0);
+            return self.contract_price(kind, strike, None);
         };
         let entry = cache.for_audit(self.expiry.surface, self.expiry.index, self.min_tree_steps);
         if let Some(price) = entry.get(kind, strike) {
             return Ok(price);
         }
-        let (price, _) = self.contract_prices(kind, strike, Some(&entry.tree))?;
+        let price = self.contract_price(kind, strike, Some(&entry.tree))?;
         entry.insert(kind, strike, price);
         Ok(price)
     }
@@ -190,23 +177,23 @@ impl<'a> Pricer<'a> {
     ) -> Result<ContractPrice> {
         let Some(entry) = cache.and_then(|c| c.for_scoring(self.expiry.index, self.min_tree_steps))
         else {
-            return Ok(self.contract_prices(kind, strike, None)?.0);
+            return self.contract_price(kind, strike, None);
         };
         if let Some(price) = entry.get(kind, strike) {
             return Ok(price);
         }
-        Ok(self.contract_prices(kind, strike, Some(&entry.tree))?.0)
+        self.contract_price(kind, strike, Some(&entry.tree))
     }
 
-    // Terminal prices are shared across views. Both legs always use contract units.
-    fn contract_prices(
+    // Terminal prices are shared across views. Always use contract units.
+    fn contract_price(
         &self,
         kind: OptionKind,
         strike: f64,
         tree: Option<&ExerciseTree>,
-    ) -> Result<(ContractPrice, f64)> {
-        let (price, european) = self.price_legs(kind, strike, Coordinate::Price, tree)?;
-        Ok((ContractPrice::new(price), european))
+    ) -> Result<ContractPrice> {
+        let (price, _) = self.price_legs(kind, strike, Coordinate::Price, tree)?;
+        Ok(ContractPrice::new(price))
     }
 
     /// Price (kind, strike coordinate) pairs in input order, including repeats.

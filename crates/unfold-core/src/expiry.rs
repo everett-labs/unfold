@@ -174,7 +174,7 @@ impl<'a> Expiry<'a> {
 
     /// Lowest and highest listed strikes with two-sided quotes selected by the
     /// resolved reporting and scoring rule. A listed two-sided quote still
-    /// counts even if the American futures fit screens out its bid.
+    /// counts even if the American fit screens out its bid.
     /// The default joint fit also considers quotes outside this range.
     ///
     /// One-sided bounds do not extend the range. A single strike gives equal

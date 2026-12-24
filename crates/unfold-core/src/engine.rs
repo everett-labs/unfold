@@ -54,12 +54,12 @@ use crate::validation::non_negative;
 /// | Linear futures | `OtmOnly` | Allowed | Allowed |
 /// | Inverse spot | `OtmOnly` | Rejected | Allowed |
 ///
-/// For American futures, the table gives the default rule for reporting and
-/// scoring. An upfront delivery switches to `All` if no two-sided OTM quote
-/// survives screening at its initial forward.
+/// For American options, the table gives the default rule for reporting and
+/// scoring. An upfront futures delivery switches to `All` if no two-sided OTM
+/// quote survives screening at its initial forward.
 ///
-/// With `ContractDefault`, the initial fit follows the same rule and skips
-/// unpaired upfront quotes more than 3% in the money. The joint fit then
+/// With `ContractDefault`, the preliminary American fit follows the same rule
+/// and skips unpaired upfront quotes more than 3% in the money. The joint fit
 /// considers all listed quotes, subject to the usual quality filters.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub enum QuoteSelection {
@@ -70,7 +70,7 @@ pub enum QuoteSelection {
     All,
     /// Use calls at or above the forward and puts below the forward.
     ///
-    /// For American futures, the direct fit retains both legs of executable
+    /// For American options, the joint fit retains both legs of executable
     /// parity pairs and all OTM quotes, excluding unpaired ITM quotes based
     /// on the initial forward. Scoring and reported strike ranges use only
     /// quotes that are OTM at the fitted forward.
@@ -135,13 +135,13 @@ pub struct FitConfig {
     pub quote_selection: QuoteSelection,
     /// Interest rate bounds for estimating forwards and discount factors.
     pub carry: CarryConfig,
-    /// Tree size and stopping criteria for early exercise premium updates.
+    /// Tree size and stopping criteria for joint American calibration.
     pub american: AmericanConfig,
     /// Grid resolution, quote penalties, smoothing, tail behavior, solver
     /// tolerances and anchoring to a previous fit.
     pub spline: SplineConfig,
-    /// Run [`audit_surface`](crate::audit_surface) after fitting. Defaults to `true`. Quote errors are
-    /// measured even when the audit is disabled.
+    /// Run [`audit_surface`](crate::audit_surface) after fitting. Defaults to `true`. Quote errors
+    /// are measured even when the audit is disabled.
     pub run_audit: bool,
 }
 
@@ -391,7 +391,6 @@ impl Engine {
             config: cfg,
             selection: vec![selection; chain.expiries.len()],
             anchor,
-            calendar_cuts: Vec::new(),
             timing: &mut timing,
         }
         .run()?;

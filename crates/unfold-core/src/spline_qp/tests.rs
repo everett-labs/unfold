@@ -40,7 +40,6 @@ use crate::QuoteSelection;
 use crate::Surface;
 use crate::american::TerminalPrices;
 use crate::audit_surface;
-use crate::prices::ExercisePremium;
 use crate::score_quotes;
 use crate::unfold;
 use crate::unfold_with;
@@ -377,25 +376,16 @@ fn terminal_prices_match_standalone_audit_and_scoring() -> crate::Result<()> {
         // An in-spread price can change without affecting the aggregate metrics.
         let mut cache = TerminalPrices::default();
         let mut checked = 0;
-        for (j, expiry) in fit.surface.expiries().enumerate().skip(3) {
+        for expiry in fit.surface.expiries().skip(3) {
             checked += 1;
             let scoring = expiry.pricer();
             for kind in [Call, Put] {
                 for resolution in [75, 200, 201] {
                     let pricer = expiry.pricer().with_min_tree_steps(resolution)?;
                     for k in [1., 77.2, expiry.forward(), 500.] {
-                        let entry = cache.for_audit(&fit.surface, j, resolution);
-                        let actual = pricer.normalized().effective_premium(kind, k, entry)?;
-                        assert_eq!(
-                            actual.value(),
-                            pricer.price(kind, k)? - pricer.european_price(kind, k)?
-                        );
+                        let cached = pricer.normalized().audit_price(kind, k, Some(&mut cache))?;
+                        assert_eq!(cached.value().to_bits(), pricer.price(kind, k)?.to_bits());
                     }
-                    let cached = pricer.audit_price(kind, 77.2, Some(&mut cache))?;
-                    assert_eq!(
-                        cached.value().to_bits(),
-                        pricer.price(kind, 77.2)?.to_bits()
-                    );
                 }
                 let expected = scoring.price(kind, 95.)?;
                 let uncached_score = scoring.log_moneyness().scoring_price(kind, 95., None)?;
@@ -644,54 +634,6 @@ fn exercise_covered_bid_cannot_hide_a_conflicting_ask() -> crate::Result<()> {
     Ok(())
 }
 
-#[test]
-fn a_bid_consumed_by_early_exercise_cannot_supply_the_fifth_call() -> crate::Result<()> {
-    let tick = 0.01;
-    let mut quotes = Vec::new();
-    for i in 97..=104 {
-        let k = f64::from(i);
-        let price = |kind| crate::black::black_price(kind, 100., k, 1., 0.3, 0.96);
-        quotes.push(Quote::call(k, price(Call) - tick, price(Call) + tick));
-        quotes.push(Quote::put(k, price(Put) - tick, price(Put) + tick));
-    }
-    for k in [160., 170., 180., 190.] {
-        let call = 10. * (100_f64 / k).powi(3);
-        quotes.push(Quote::call(k, call - tick, call + tick));
-    }
-    quotes.push(Quote::call(200., tick, 2.50));
-    let mut expiry = ExpiryQuotes::new(1., quotes);
-    expiry.public_forward = Some(100.);
-    let spec = ContractSpec::linear_futures(American, crate::PremiumStyle::Upfront);
-    let input = OptionChain::new(spec, tick, vec![expiry]);
-    let chain = input.prepare()?;
-    let cfg = FitConfig::default();
-    let carry = crate::carry::estimate_carry(&chain, None, &cfg.carry)?;
-
-    // Pin the strip at the bid boundary independently of tree discretization.
-    // The last midpoint stays positive on both sides of the boundary.
-    let last = chain.rows.iter().position(|q| q.strike == 200.).unwrap();
-    let ratio = |premium| -> crate::Result<f64> {
-        let mut premiums = vec![ExercisePremium::ZERO; chain.rows.len()];
-        premiums[last] = ExercisePremium::new(premium);
-        let probe = super::Probe::fit(
-            &chain,
-            &carry,
-            super::ExercisePremiums::Adjusted {
-                premiums: &premiums,
-                carry: &carry,
-            },
-            &cfg.spline,
-            &[super::ResolvedQuoteSelection::All],
-        )?;
-        let curve = &probe.curves[0];
-        Ok(curve.call(3.) / curve.call(2.5))
-    };
-    let covered = ratio(tick)?;
-    let positive = ratio(tick / 2.)?;
-    assert!(covered < 0.3 && positive > 0.4, "{covered} -> {positive}");
-    Ok(())
-}
-
 fn selected_futures(expiries: Vec<ExpiryQuotes>) -> crate::Result<Vec<super::ExpiryObservations>> {
     let chain = OptionChain::new(
         ContractSpec::linear_futures(crate::ExerciseStyle::European, FuturesStyle),
@@ -700,11 +642,11 @@ fn selected_futures(expiries: Vec<ExpiryQuotes>) -> crate::Result<Vec<super::Exp
     );
     let prepared = chain.prepare()?;
     let cfg = FitConfig::default();
-    let carry = crate::carry::estimate_carry(&prepared, None, &cfg.carry)?;
+    let carry = crate::carry::estimate_carry(&prepared, &cfg.carry)?;
     super::quotes::observations(
         &prepared,
         &carry,
-        super::ExercisePremiums::Unstripped,
+        crate::QuoteSelection::OtmOnly,
         &vec![super::ResolvedQuoteSelection::OtmOnly; prepared.expiries.len()],
         &super::SplineConfig {
             noise_floor_vp: 0.,

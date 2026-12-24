@@ -37,11 +37,12 @@ pub struct Diagnostics {
     pub quote_fit: QuoteFitMetrics,
     /// Elapsed time by stage, summed across fitting passes.
     pub timing: Timing,
-    /// Final spline status. American futures report [`SolverStatus::AlmostSolved`]
+    /// Final spline status. American fits report [`SolverStatus::AlmostSolved`]
     /// if any delivery's accepted solve used relaxed tolerances.
     pub solver_status: SolverStatus,
-    /// Passes after the initial fit, zero for European exercise. American futures
-    /// report the maximum across deliveries, including retries.
+    /// Joint updates after the preliminary fit, zero for European exercise.
+    /// Includes retries, dividend debiasing and recertification. Futures report
+    /// the maximum across deliveries.
     pub american_iterations: usize,
 }
 
@@ -112,17 +113,20 @@ pub struct Timing {
     /// Preparing the option chain and resolving quote selection.
     #[serde(rename = "prepare_ms", with = "milliseconds")]
     pub prepare: Duration,
-    /// Estimating forwards, discounts and dividends.
+    /// Estimating initial carry from parity, including American quote screening.
     #[serde(rename = "carry_ms", with = "milliseconds")]
     pub carry: Duration,
-    /// Estimating reference widths, building grids and fitting preliminary curves.
+    /// Estimating widths, building grids and fitting preliminary European curves.
+    /// Zero for American fits, which include this work in [`Self::spline`].
     #[serde(rename = "probe_ms", with = "milliseconds")]
     pub probe: Duration,
-    /// Solving the spline and building the surface. For American futures this
-    /// includes the preliminary fit and exercise updates.
+    /// Solving the spline and building the surface. For American options this
+    /// includes spot dividend seeding, preliminary curves, tree
+    /// pricing, carry updates and calendar checks.
     #[serde(rename = "spline_ms", with = "milliseconds")]
     pub spline: Duration,
-    /// Updating early exercise premiums during fitting. Zero for European exercise.
+    /// Reserved for separate early exercise updates. Always zero. American
+    /// tree pricing during fitting is included in [`Self::spline`].
     #[serde(rename = "early_exercise_ms", with = "milliseconds")]
     pub early_exercise: Duration,
     /// Auditing the final surface. Zero when the audit is disabled.
