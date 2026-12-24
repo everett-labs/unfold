@@ -161,7 +161,7 @@ fn unanchored_term(chain: &PreparedChain<'_>, j: usize) -> bool {
         && chain.expiries[j].public_forward.is_none()
 }
 
-fn pilot_support(unit: f64, base: &CarryCurve) -> f64 {
+pub(super) fn pilot_support(unit: f64, base: &CarryCurve) -> f64 {
     (2. - base.s0 * 1e-4 / unit).clamp(0., 1.)
 }
 
@@ -187,6 +187,7 @@ struct QuoteModel<'a> {
     movement: Row,
     target: f64,
     center: f64,
+    inset: f64,
     noise: f64,
     weight: f64,
     // A bid-only violation is positive below the limit.
@@ -201,8 +202,8 @@ impl QuoteModel<'_> {
                 if self.center >= 1. {
                     return mid;
                 }
-                let outside =
-                    (spread.bid.value() - price).max(0.) + (price - spread.ask.value()).max(0.);
+                let outside = (spread.bid.value() + self.inset - price).max(0.)
+                    + (price + self.inset - spread.ask.value()).max(0.);
                 mid + (1. - self.center) * huber(outside / self.noise)
             } else {
                 huber(((price - self.target) * self.scale).max(0.))
@@ -650,20 +651,36 @@ impl Step<'_> {
         let at = self.current.carry();
         let market = TreeMarket::new(at, self.current);
         let plateau = self.spot.is_some_and(|s| s.plateau);
+        let unresolved = self.dynamic_weights.map_or(0., |_| {
+            if self
+                .probe
+                .carry
+                .dividend_pv_steps()
+                .is_some_and(|v| v.iter().any(|&x| x > 0.))
+            {
+                2.
+            } else {
+                (2. - 2. * (0..at.f.len()).map(|i| precision(chain, i)).sum::<f64>()).clamp(0., 1.)
+            }
+        });
         for (j, basis) in bases.iter().enumerate() {
             let (f, t) = (at.f[j], at.times[j]);
             let tangent = market.tangent_for_expiry(j, self.current.default_min_tree_steps);
             let curve = self.current.curve(j);
             let pricer = self.current.expiry(j).unwrap().pricer();
+            let transfer_wide = unanchored_term(chain, j)
+                && self.current.resolved_quote_selection()[j] == ResolvedQuoteSelection::All;
             let mut rows = chain.expiries[j]
                 .rows
                 .clone()
                 .filter(|&i| self.selected[i])
-                .map(|i| (&chain.rows[i], self.reliability[i]))
                 .collect::<Vec<_>>();
-            rows.sort_unstable_by_key(|(r, _)| quote_key(r));
+            rows.sort_unstable_by_key(|&i| quote_key(&chain.rows[i]));
             let mut result = Vec::with_capacity(rows.len());
-            for (r, weight) in rows {
+            let mut smiles = Vec::with_capacity(rows.len());
+            let mut priced = Vec::with_capacity(rows.len());
+            for i in rows {
+                let r = &chain.rows[i];
                 let (k, x) = (r.strike, r.strike / f);
                 let (sigma, inverted) = self.current.exercise_iv_status(j, k);
                 let eu = pricer.european_price(r.kind, k)?;
@@ -715,57 +732,6 @@ impl Step<'_> {
                 } else {
                     1.
                 };
-                let unit = r.tick.max(f * 1e-5);
-                let move_weight = if self.scaled { weight.max(1.) } else { 1. };
-                let metric = &mut self.model.metric;
-                metric.push((smile * (1. / unit), 0.001));
-                metric.push((movement.clone() * (1. / noise), move_weight));
-                let scale = sign / noise;
-                let error = (value - target) * scale;
-                let row = movement.clone() * scale + Row::constant(error);
-                if weight > 0. {
-                    if let Some(spread) = r.raw_spread() {
-                        let mid_weight = center * weight;
-                        if mid_weight > 0. {
-                            qp.penalty(row.clone(), mid_weight / 2.);
-                            let loss = PendingLoss::Quadratic {
-                                row,
-                                weight: mid_weight,
-                            };
-                            if error.abs() > 1. {
-                                loss.expand(qp);
-                            } else {
-                                pending.push(loss);
-                            }
-                        }
-                        let edge_weight = (1. - center) * weight;
-                        if edge_weight > 0. {
-                            for (limit, side) in
-                                [(spread.bid.value(), -1.), (spread.ask.value(), 1.)]
-                            {
-                                let edge_err = side * (value - limit) / noise;
-                                let edge_row =
-                                    movement.clone() * (side / noise) + Row::constant(edge_err);
-                                let loss = PendingLoss::Inactive {
-                                    row: edge_row,
-                                    weight: edge_weight,
-                                };
-                                if edge_err > 0. {
-                                    loss.expand(qp);
-                                } else {
-                                    pending.push(loss);
-                                }
-                            }
-                        }
-                    } else {
-                        let loss = PendingLoss::Inactive { row, weight };
-                        if error > 0. {
-                            loss.expand(qp);
-                        } else {
-                            pending.push(loss);
-                        }
-                    }
-                }
                 // Spot verifies listed rights independently. Futures only verify selected rows.
                 let opposite = if r
                     .opposite
@@ -779,7 +745,9 @@ impl Step<'_> {
                 } else {
                     None
                 };
-                let model = QuoteModel {
+                priced.push((i, value, noise));
+                smiles.push(smile);
+                result.push(QuoteModel {
                     row: r,
                     value,
                     premium: value - eu,
@@ -787,11 +755,84 @@ impl Step<'_> {
                     movement,
                     target,
                     center,
+                    inset: 0.,
                     noise,
-                    weight,
-                    scale,
-                };
-                result.push(model);
+                    weight: self.reliability[i],
+                    scale: sign / noise,
+                });
+            }
+            if let Some(dyn_w) = self.dynamic_weights.filter(|_| transfer_wide) {
+                let weights = book::dynamic_expiry_weights(
+                    chain,
+                    j,
+                    self.current,
+                    dyn_w.plateau_expiries.get(j).copied().unwrap_or(false),
+                    &dyn_w.contrast[j],
+                    &priced,
+                    (self.probe.carry, unresolved),
+                );
+                for (m, (weight, center_scale, inset)) in result.iter_mut().zip(weights) {
+                    m.weight = weight;
+                    m.center *= center_scale;
+                    m.inset = inset;
+                }
+            }
+            for (m, smile) in result.iter().zip(smiles) {
+                let r = m.row;
+                let unit = r.tick.max(f * 1e-5);
+                let move_weight = if self.scaled { m.weight.max(1.) } else { 1. };
+                let metric = &mut self.model.metric;
+                metric.push((smile * (1. / unit), 0.001));
+                metric.push((m.movement.clone() * (1. / m.noise), move_weight));
+                let error = (m.value - m.target) * m.scale;
+                let row = m.movement.clone() * m.scale + Row::constant(error);
+                if m.weight > 0. {
+                    if let Some(spread) = r.raw_spread() {
+                        let mid_weight = m.center * m.weight;
+                        if mid_weight > 0. {
+                            qp.penalty(row.clone(), mid_weight / 2.);
+                            let loss = PendingLoss::Quadratic {
+                                row,
+                                weight: mid_weight,
+                            };
+                            if error.abs() > 1. {
+                                loss.expand(qp);
+                            } else {
+                                pending.push(loss);
+                            }
+                        }
+                        let edge_weight = (1. - m.center) * m.weight;
+                        if edge_weight > 0. {
+                            for (limit, side) in [
+                                (spread.bid.value() + m.inset, -1.),
+                                (spread.ask.value() - m.inset, 1.),
+                            ] {
+                                let edge_err = side * (m.value - limit) / m.noise;
+                                let edge_row =
+                                    m.movement.clone() * (side / m.noise) + Row::constant(edge_err);
+                                let loss = PendingLoss::Inactive {
+                                    row: edge_row,
+                                    weight: edge_weight,
+                                };
+                                if edge_err > 0. {
+                                    loss.expand(qp);
+                                } else {
+                                    pending.push(loss);
+                                }
+                            }
+                        }
+                    } else {
+                        let loss = PendingLoss::Inactive {
+                            row,
+                            weight: m.weight,
+                        };
+                        if error > 0. {
+                            loss.expand(qp);
+                        } else {
+                            pending.push(loss);
+                        }
+                    }
+                }
             }
             let mut pairs = Vec::new();
             if at.f.len() > 5 {
@@ -1343,6 +1384,7 @@ mod tests {
             spot: None,
             current: &current,
             reliability: &reliability,
+            dynamic_weights: None,
             probe: &probe,
             bounds: &[(fixed, fixed)],
             carry: &cfg.carry,
