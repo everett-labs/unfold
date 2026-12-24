@@ -369,13 +369,25 @@ fn standalone_curvature_needs_three_nearby_reliable_strikes() -> Result<()> {
     }
 
     // With a tight third quote the butterfly costs 0.24, against about 0.16
-    // for a lognormal with the same ATM premium. Preserve most of the excess.
-    let close = vec![left.clone(), atm.clone(), tight(102.0, 3.16)];
-    let surface = standalone(close)?;
-    let expiry = surface.expiry(0).unwrap();
-    let call = |k| expiry.european_price(Call, k);
-    let butterfly = call(98.0)? - 2.0 * call(100.0)? + call(102.0)?;
-    assert!(butterfly > 0.20, "butterfly={butterfly}");
+    // for a lognormal with the same ATM premium. Preserve most of the excess,
+    // and keep stronger genuine butterflies growing monotonically rather than
+    // collapsing back toward the lognormal probe.
+    let mut prev_butterfly = 0.0;
+    for (p98, c102, min_bfly) in [(2.96, 3.16, 0.20), (3.045, 3.245, 0.35), (3.17, 3.37, 0.55)] {
+        let surface = standalone(vec![
+            Quote::put(98.0, p98 - tick, p98 + tick),
+            atm.clone(),
+            tight(102.0, c102),
+        ])?;
+        let expiry = surface.expiry(0).unwrap();
+        let call = |k| expiry.european_price(Call, k);
+        let butterfly = call(98.0)? - 2.0 * call(100.0)? + call(102.0)?;
+        assert!(
+            butterfly > min_bfly && butterfly > prev_butterfly,
+            "p98={p98}, c102={c102}: butterfly={butterfly} vs min={min_bfly}, prev={prev_butterfly}"
+        );
+        prev_butterfly = butterfly;
+    }
 
     // With a wide third quote the bid starts at the half-spread. Tick and
     // vega add less than one tick to the noise, so raising the bid crosses it.
@@ -793,6 +805,306 @@ fn bounded_left_tail_is_invariant_to_quote_order_and_respects_density_smooth_zer
     let control = prices(&chain, &cfg)?;
     for (k, (a, b)) in (50..=230).zip(off.iter().zip(control)) {
         assert!((a - b).abs() < 1e-8, "K={k}: {a} vs {b}");
+    }
+    Ok(())
+}
+
+// Count substantial peaks over an expiry's own distribution support so narrow
+// short-dated distributions are never under-sampled.
+fn adaptive_modes(dist: &unfold_core::Distribution<'_>, width: f64) -> usize {
+    let q_lo = dist.quantile(1e-4).filter(|&v| v > 0.0 && v.is_finite());
+    let q_hi = dist
+        .quantile(1.0 - 1e-4)
+        .filter(|&v| v > 0.0 && v.is_finite());
+    let u_lo = q_lo
+        .map(f64::ln)
+        .unwrap_or(-6.0 * width)
+        .min(-6.0 * width)
+        .max(-12.0);
+    let u_hi = q_hi
+        .map(f64::ln)
+        .unwrap_or(6.0 * width)
+        .max(6.0 * width)
+        .min(12.0);
+    const GRID: usize = 4096;
+    let ys: Vec<f64> = (0..GRID)
+        .map(|i| {
+            let u = u_lo + (u_hi - u_lo) * (i as f64 / (GRID - 1) as f64);
+            dist.density(u.exp())
+        })
+        .collect();
+    let peak = ys.iter().copied().fold(0.0_f64, f64::max);
+    if peak <= 0.0 {
+        return 0;
+    }
+    ys.windows(3)
+        .filter(|w| w[0] < w[1] && w[1] >= w[2] && w[1] > 0.05 * peak)
+        .count()
+}
+
+fn synthetic_inverse_expiry(
+    maturity: f64,
+    forward: f64,
+    sigma: f64,
+    tick: f64,
+    strikes: &[f64],
+    jitter_ticks: f64,
+    half_spread_ticks: f64,
+) -> ExpiryQuotes {
+    let variance = sigma * sigma * maturity;
+    let base_calls: Vec<f64> = strikes
+        .iter()
+        .map(|&k| reference_call(k / forward, variance))
+        .collect();
+    let mut calls = base_calls.clone();
+    if jitter_ticks > 0.0 {
+        let d2 = |idx: usize| -> f64 {
+            if idx == 0 || idx + 1 >= base_calls.len() {
+                0.0
+            } else {
+                (base_calls[idx - 1] - 2.0 * base_calls[idx] + base_calls[idx + 1]).max(0.0)
+            }
+        };
+        for i in 1..strikes.len().saturating_sub(1) {
+            let sign = if i % 2 == 0 { 1.0 } else { -1.0 };
+            let local_min = d2(i - 1).min(d2(i)).min(d2(i + 1));
+            let safe = (0.20 * local_min / tick).max(0.0);
+            calls[i] = (base_calls[i] + sign * jitter_ticks.min(safe) * tick).max(0.0);
+        }
+    }
+    assert!(
+        calls
+            .windows(3)
+            .all(|w| w[0] >= w[1] && w[0] - 2.0 * w[1] + w[2] >= -1e-15),
+        "synthetic calls must remain non-increasing and convex"
+    );
+    let central: Vec<f64> = strikes
+        .iter()
+        .zip(&calls)
+        .filter(|&(&k, _)| (0.94 * forward..=1.06 * forward).contains(&k))
+        .map(|(_, &c)| c)
+        .collect();
+    assert!(
+        central
+            .windows(3)
+            .all(|w| w[0] > w[1] && w[0] - 2.0 * w[1] + w[2] > 0.0),
+        "central synthetic calls must remain strictly decreasing and convex"
+    );
+    let half = half_spread_ticks * tick;
+    let mut quotes = Vec::with_capacity(2 * strikes.len());
+    for (&k, &call) in strikes.iter().zip(&calls) {
+        let put = (call - (1.0 - k / forward)).max(0.0);
+        for (kind, mid) in [(Call, call), (Put, put)] {
+            quotes.push(Quote {
+                strike: k,
+                kind,
+                bid: (mid > half + 1e-9).then_some(mid - half),
+                ask: Some((mid + half).max(tick)),
+                tick: None,
+                label: None,
+            });
+        }
+    }
+    let mut expiry = ExpiryQuotes::new(maturity, quotes);
+    expiry.public_forward = Some(forward);
+    expiry
+}
+
+#[test]
+fn standalone_short_dated_inverse_chain_stays_unimodal_across_sparse_strikes() -> Result<()> {
+    let forward = 50_000.0;
+    let tick = 0.0001;
+    let sigma = 0.60;
+    let t0 = 0.5 / 365.0;
+    let strikes: Vec<f64> = (44_000..=56_000).step_by(500).map(f64::from).collect();
+    let nearest = [50_000.0, 49_500.0, 50_500.0, 49_000.0, 51_000.0, 48_500.0];
+
+    for (case_tick, jitter, half_spread, ks) in [
+        (tick, 0.0, 0.5, &[1usize, 2, 3, 4, 5, 6][..]),
+        (1e-5, 0.0, 0.5, &[3usize][..]),
+        (tick, 0.5, 1.5, &[1usize, 2, 3, 4, 5, 6][..]),
+    ] {
+        let full =
+            synthetic_inverse_expiry(t0, forward, sigma, case_tick, &strikes, jitter, half_spread);
+        for &k in ks {
+            let mut expiry = full.clone();
+            expiry.quotes.retain(|q| nearest[..k].contains(&q.strike));
+            let chain = OptionChain::new(ContractSpec::inverse_spot(), case_tick, vec![expiry]);
+            let result = unfold(&chain)?;
+            assert!(result.audit.unwrap().passed);
+            assert_eq!(
+                result.diagnostics.quote_fit.within_one_tick_pct, 100.0,
+                "tick={case_tick}, jitter={jitter}, k={k}"
+            );
+            let e = result.surface.expiry(0).unwrap();
+            let width = e.atm_total_variance().map(f64::sqrt).unwrap();
+            assert_eq!(
+                adaptive_modes(&e.distribution().normalized(), width),
+                1,
+                "tick={case_tick}, jitter={jitter}, half_spread={half_spread}, k={k}"
+            );
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn stale_and_wide_outliers_do_not_split_a_sparse_standalone_density() -> Result<()> {
+    let forward = 50_000.0;
+    let tick = 1e-5;
+    let sigma = 0.60;
+    let t0 = 0.5 / 365.0;
+    let var = sigma * sigma * t0;
+    let base_strikes = [49_500.0, 50_000.0, 50_500.0];
+    let base = synthetic_inverse_expiry(t0, forward, sigma, tick, &base_strikes, 0.0, 0.5);
+    let clean_chain = OptionChain::new(ContractSpec::inverse_spot(), tick, vec![base.clone()]);
+
+    let c51 = reference_call(51_000.0 / forward, var);
+    let p49 = reference_call(49_000.0 / forward, var) - (1.0 - 49_000.0 / forward);
+    let outliers = [
+        // Rejected tight stale call (+50 ticks, strictly below the 50,500 call)
+        (
+            Quote::call(51_000.0, c51 + 49.5 * tick, c51 + 50.5 * tick),
+            false,
+        ),
+        // Rejected tight stale call (+500 ticks, crosses the 50,500 call)
+        (
+            Quote::call(51_000.0, c51 + 499.5 * tick, c51 + 500.5 * tick),
+            false,
+        ),
+        // Rejected tight stale put (+500 ticks)
+        (
+            Quote::put(49_000.0, p49 + 499.5 * tick, p49 + 500.5 * tick),
+            false,
+        ),
+        // Wide unretained stale call (noise / signal > 4)
+        (Quote::call(51_000.0, c51 + 0.0005, c51 + 0.0015), true),
+    ];
+
+    for (outlier, expect_all_clean_within_tick) in outliers {
+        let mut expiry = base.clone();
+        expiry.quotes.push(outlier.clone());
+        let chain = OptionChain::new(ContractSpec::inverse_spot(), tick, vec![expiry]);
+        let result = unfold(&chain)?;
+        assert!(result.audit.unwrap().passed, "outlier={outlier:?}");
+        let e = result.surface.expiry(0).unwrap();
+        let width = e.atm_total_variance().map(f64::sqrt).unwrap();
+        assert_eq!(
+            adaptive_modes(&e.distribution().normalized(), width),
+            1,
+            "outlier={outlier:?}"
+        );
+        assert!(
+            (e.atm_iv().unwrap() - sigma).abs() < 0.01,
+            "outlier={outlier:?}: atm_iv={:?}",
+            e.atm_iv()
+        );
+        if expect_all_clean_within_tick {
+            let clean_score = score_quotes(&result.surface, &clean_chain, 0.0)?;
+            assert_eq!(
+                clean_score.within_one_tick_pct, 100.0,
+                "outlier={outlier:?}: {clean_score:?}"
+            );
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn unquoted_wings_decay_without_sawtooth_oscillation_when_smoothing_is_off() -> Result<()> {
+    let forward = 50_000.0;
+    let tick = 0.0001;
+    let sigma = 0.60;
+    let t0 = 0.5 / 365.0;
+    let strikes = [49_500.0, 50_000.0, 50_500.0];
+    let expiry = synthetic_inverse_expiry(t0, forward, sigma, tick, &strikes, 0.0, 0.5);
+    let chain = OptionChain::new(ContractSpec::inverse_spot(), tick, vec![expiry]);
+    let mut cfg = FitConfig::default();
+    cfg.spline.density_smooth = 0.0;
+    let result = unfold_with(&chain, &cfg)?;
+    assert!(result.audit.unwrap().passed);
+    assert_eq!(result.diagnostics.quote_fit.within_one_tick_pct, 100.0);
+
+    let e = result.surface.expiry(0).unwrap();
+    let width = e.atm_total_variance().map(f64::sqrt).unwrap();
+    let dist = e.distribution().normalized();
+    let peak = dist.density(1.0);
+    // Outside the quoted span [0.99, 1.01], the wing prior must not admit
+    // alternating knot-to-knot sawtooth rebounds.
+    for (start, end) in [
+        (50_500.0 / forward, (6.0 * width).exp()),
+        (49_500.0 / forward, (-6.0 * width).exp()),
+    ] {
+        let mut low = dist.density(start);
+        for i in 1..=1000 {
+            let u = start.ln() + (end.ln() - start.ln()) * (f64::from(i) / 1000.0);
+            let d = dist.density(u.exp());
+            assert!(
+                d <= low + 0.002 * peak,
+                "wing sawtooth rebound at x={:.6}: {low} -> {d} (peak={peak})",
+                u.exp()
+            );
+            low = low.min(d);
+        }
+    }
+    Ok(())
+}
+
+// Guard the coupled short-dated inverse front expiry with ask-only wings and
+// intermediate-horizon interpolation against losing sparse calendar smoothing.
+#[test]
+fn coupled_short_dated_inverse_front_with_ask_only_wings_stays_unimodal_including_interpolation()
+-> Result<()> {
+    let (forward, tick, sigma) = (50_000.0, 0.0001, 0.60);
+    let (t0, t1, t2) = (0.5 / 365.0, 1.5 / 365.0, 7.0 / 365.0);
+    let grid = |lo: i32, hi: i32| -> Vec<f64> { (lo..=hi).step_by(500).map(f64::from).collect() };
+    let front_full =
+        synthetic_inverse_expiry(t0, forward, sigma, tick, &grid(44_000, 56_000), 0.5, 1.5);
+    let e1 = synthetic_inverse_expiry(t1, forward, sigma, tick, &grid(40_000, 60_000), 0.0, 1.0);
+    let e2 = synthetic_inverse_expiry(t2, forward, sigma, tick, &grid(30_000, 75_000), 0.0, 1.0);
+    let nearest = [50_000.0, 49_500.0, 50_500.0, 49_000.0, 51_000.0, 48_500.0];
+
+    for k in [0usize, 1, 2, 3, 4, 6] {
+        let mut front = front_full.clone();
+        for q in &mut front.quotes {
+            if !nearest[..k].contains(&q.strike) {
+                q.bid = None;
+            }
+        }
+        let chain = OptionChain::new(
+            ContractSpec::inverse_spot(),
+            tick,
+            vec![front, e1.clone(), e2.clone()],
+        );
+        let result = unfold(&chain)?;
+        assert!(result.audit.unwrap().passed, "k={k}");
+        assert!(
+            result.diagnostics.quote_fit.within_one_tick_pct >= 99.0,
+            "k={k}: {:?}",
+            result.diagnostics.quote_fit
+        );
+        let (f0, f1) = (
+            result.surface.expiry(0).unwrap(),
+            result.surface.expiry(1).unwrap(),
+        );
+        let (w0, w1) = (
+            f0.atm_total_variance().map(f64::sqrt).unwrap(),
+            f1.atm_total_variance().map(f64::sqrt).unwrap(),
+        );
+        assert_eq!(
+            adaptive_modes(&f0.distribution().normalized(), w0),
+            1,
+            "front k={k}"
+        );
+        let interp = result.surface.interpolate_expiry(0.5 * (t0 + t1))?;
+        assert_eq!(
+            adaptive_modes(
+                &interp.distribution().normalized(),
+                (0.5 * (w0 * w0 + w1 * w1)).sqrt(),
+            ),
+            1,
+            "mid k={k}"
+        );
     }
     Ok(())
 }

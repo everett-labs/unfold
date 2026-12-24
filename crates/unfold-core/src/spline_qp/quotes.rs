@@ -717,6 +717,11 @@ pub(super) fn local_weights(
     result
 }
 
+pub(super) struct Smoothing {
+    pub curvature: f64,
+    pub slope: f64,
+}
+
 pub(super) fn weights(
     rows: &[Observation],
     probe: &Curve,
@@ -724,9 +729,16 @@ pub(super) fn weights(
     w: f64,
     density_smooth: f64,
     sparse: SparseSmoothing,
-) -> (Vec<f64>, f64) {
+) -> (Vec<f64>, Smoothing) {
     if rows.is_empty() {
-        return (vec![], 0.0001 + density_smooth);
+        let r = 0.0001 + density_smooth;
+        return (
+            vec![],
+            Smoothing {
+                curvature: r,
+                slope: r,
+            },
+        );
     }
     let residuals = rows
         .iter()
@@ -786,39 +798,68 @@ pub(super) fn weights(
     let mut liquid = 0.;
     let mut central = 0.;
     let mut anchors = 0.;
-    let mut left_weight = 0.;
+    let mut left_bridge = 0.;
     let mut left_moment = 0.;
     let mut gap_exposure = 0_f64;
+    let mut probe_miss = 0_f64;
+    let mut curvature_miss = 0_f64;
     for (x, range) in &groups {
         let mut trust = 0_f64;
         let mut quality = 0_f64;
-        let mut weight = 0_f64;
+        let mut anchor = 0_f64;
+        let mut bridge = 0_f64;
+        let mut miss_sum = 0_f64;
+        let mut curv_sum = 0_f64;
+        let mut spread_legs = 0usize;
         for i in range.clone() {
             let o = &rows[i];
             if o.has_spread() {
+                spread_legs += 1;
                 trust = trust.max(result[i]);
                 let precision = result[i] / (1. + (o.noise / signal).powi(2));
                 quality = quality.max(precision);
                 if matches!(sparse, SparseSmoothing::Standalone) {
                     // The quadratic loss already discounts probe misses.
-                    // Count a strike by the resulting price uncertainty.
+                    // Require intrinsic noise below the smile signal scale for
+                    // curvature anchors, while letting any retained quote bridge
+                    // spacing gaps between them.
                     let effective_noise = o.noise / result[i].sqrt();
-                    weight = weight.max(1. - smoothstep(effective_noise / signal, 2.5, 3.));
+                    let retained = 1. - smoothstep(effective_noise / signal, 2.5, 3.);
+                    let tight = 1. - smoothstep(o.noise / signal, 0.6, 1.0);
+                    let leg_anchor = tight * retained;
+                    bridge = bridge.max(retained);
+                    anchor = anchor.max(leg_anchor);
+                    // Fixed-scale redescending discrepancy: e / (1 + (e / 2.5)^2)
+                    // peaks at moderate probe misses and vanishes as 1/e for large
+                    // outliers even when neighbor conflicts inflate local scale.
+                    if retained > 0. && safe_ratios(&[residuals[i]]) {
+                        let (miss, noise) = residuals[i];
+                        let e = miss / noise;
+                        let redescending = e / (1. + (e / 2.5).powi(2));
+                        curv_sum += retained * redescending;
+                        if leg_anchor > 0. {
+                            miss_sum += leg_anchor * redescending;
+                        }
+                    }
                 }
             }
         }
         let z = x.ln() / w;
-        if weight > 0. {
-            anchors += weight;
-            // A weak strike only partially replaces the previous anchor.
+        if anchor > 0. {
+            anchors += anchor;
+            probe_miss = probe_miss.max((miss_sum / spread_legs as f64).abs());
+        }
+        if bridge > 0. {
+            curvature_miss = curvature_miss.max((curv_sum / spread_legs as f64).abs());
+            // A weak strike only partially replaces the previous bridge.
             // Weight the bounded gap penalty so a distant outlier cannot
             // overwhelm the contribution of two reliable endpoints.
-            if left_weight > 0. {
-                let gap = z - left_moment / left_weight;
-                gap_exposure = gap_exposure.max(left_weight * weight * smoothstep(gap, 1., 2.));
+            if left_bridge > 0. {
+                let gap = z - left_moment / left_bridge;
+                gap_exposure = gap_exposure.max(left_bridge * bridge * smoothstep(gap, 1., 2.));
             }
-            left_moment = weight * z + (1. - weight) * left_moment;
-            left_weight = weight + (1. - weight) * left_weight;
+            left_moment = bridge * z + (1. - bridge) * left_moment;
+            left_bridge = bridge + (1. - bridge) * left_bridge;
         }
         let body = (-0.5 * (z / 2.).powi(2)).exp();
         support += trust * body;
@@ -842,16 +883,37 @@ pub(super) fn weights(
     let baseline = resolution * roughness;
     // Calendar constraints link prices even between listed strikes.
     let exposure = match sparse {
-        SparseSmoothing::Off => return (result, baseline),
-        SparseSmoothing::Standalone => 1. - smoothstep(anchors, 2., 3.) * (1. - gap_exposure),
+        SparseSmoothing::Off => {
+            return (
+                result,
+                Smoothing {
+                    curvature: baseline,
+                    slope: baseline,
+                },
+            );
+        }
+        SparseSmoothing::Standalone => {
+            let curvature_signal = smoothstep(curvature_miss, 0.1, 0.25);
+            1. - smoothstep(anchors, 2., 3.) * (1. - gap_exposure) * curvature_signal
+        }
         SparseSmoothing::Coupled => 1.,
     };
     // Measure coverage in reliable strikes within the same kernel as the spacing estimate.
     // Distant or imprecise quotes contribute little even when the probe lies inside their spreads.
     // The same evidence from both shoulders still releases curvature for a genuine event.
     let shortfall = 1. - smoothstep(liquid, 0., 2. * kernel_area);
-    let restored = exposure * (1. - resolution) * shortfall * density_smooth / release;
-    (result, baseline + restored)
+    let restored = (1. - resolution) * shortfall * density_smooth / release;
+    // Release slope smoothing once tight anchors show consistent probe
+    // disagreement (at least the ~0.43 equilibrium pull of two flanking
+    // strikes balancing a Huber-saturated center quote).
+    let slope_exposure = 1. - (1. - exposure) * smoothstep(probe_miss, 0.22, 0.42);
+    (
+        result,
+        Smoothing {
+            curvature: baseline + exposure * restored,
+            slope: baseline + slope_exposure * restored,
+        },
+    )
 }
 
 #[cfg(test)]

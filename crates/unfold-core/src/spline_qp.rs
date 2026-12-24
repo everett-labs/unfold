@@ -308,7 +308,7 @@ impl<'a> Probe<'a> {
                 } else {
                     SparseSmoothing::Standalone
                 };
-                let (weights, roughness) = weights(
+                let (weights, smoothing) = weights(
                     &obs[j].rows,
                     &probe[j],
                     carry.premium_scale(j),
@@ -316,8 +316,8 @@ impl<'a> Probe<'a> {
                     cfg.density_smooth,
                     sparse,
                 );
-                basis.regularize(&mut qp, &obs[j].local, roughness, LOGNORMAL);
-                basis.density_smooth(&mut qp, &obs[j].local, roughness, quoted[j]);
+                basis.regularize(&mut qp, &obs[j].local, smoothing.curvature, LOGNORMAL);
+                basis.density_smooth(&mut qp, &obs[j].local, smoothing.slope, quoted[j]);
                 qp.tag_vars(start, self.input_index(j));
                 if let Some(target) = targets[j] {
                     let weight = cfg.anchor_weight / pilot.breaks().len() as f64;

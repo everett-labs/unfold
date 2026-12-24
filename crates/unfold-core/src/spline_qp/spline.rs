@@ -254,6 +254,15 @@ impl Basis {
         // density beyond its last strike. Also leave the Black mode free.
         let left = quoted.0.min(-1.5 * w * w).min(-w);
         let right = quoted.1.max(w);
+        let target = |k: f64| {
+            let width = local.at(k);
+            let z = k.ln() / width + width / 2.;
+            (-0.5 * z * z).exp() / ((2. * std::f64::consts::PI).sqrt() * k) * (w / width)
+        };
+        // Two-point Gauss-Legendre nodes on [0, 1] integrate squared error of
+        // the piecewise-linear density exactly without a midpoint sawtooth nullspace.
+        const GAUSS_HI: f64 = 0.5 + 0.288_675_134_594_812_9;
+        const GAUSS_LO: f64 = 1. - GAUSS_HI;
         for (i, pair) in self.densities.windows(2).enumerate() {
             let delta = (x[i + 1] - x[i]) / w;
             let change = (pair[1].clone() - pair[0].clone()) * w;
@@ -261,14 +270,14 @@ impl Basis {
             let width = local.at(mid);
             qp.penalty(change, weight / delta * (local.length(width) / w).powi(3));
             let gap = (quoted.0 - mid.ln()).max(mid.ln() - quoted.1).max(0.) / w;
-            let z = mid.ln() / width + width / 2.;
-            let target =
-                (-0.5 * z * z).exp() / ((2. * std::f64::consts::PI).sqrt() * mid) * (w / width);
-            let avg = (pair[0].clone() + pair[1].clone()) * (w / 2.);
-            qp.penalty(
-                avg - Row::constant(target),
-                16. * delta * gap.powi(2) / (1. + gap.powi(2)),
-            );
+            let wing = 16. * delta * gap.powi(2) / (1. + gap.powi(2));
+            if wing > 0. {
+                for (a, b) in [(GAUSS_HI, GAUSS_LO), (GAUSS_LO, GAUSS_HI)] {
+                    let k = a * x[i] + b * x[i + 1];
+                    let density = (pair[0].clone() * a + pair[1].clone() * b) * w;
+                    qp.penalty(density - Row::constant(target(k)), 0.5 * wing);
+                }
+            }
             // In a wing, penalize any *increase* going away from the body.
             // Include gentle decay, so that pushing down a terminal spike
             // does not simply move the same peak to the next knot inwards.
