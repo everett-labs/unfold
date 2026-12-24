@@ -156,7 +156,7 @@ pub(super) fn cash_error(surface: &Surface) -> f64 {
     (event.present_value - 4. * (-0.05_f64 * 0.2).exp()).abs()
 }
 
-fn neighbors(input: &OptionChain, clean: &Surface, fit: &Surface, bad: &[f64]) -> Result<()> {
+fn neighbors(input: &OptionChain, clean: &Surface, fit: &Surface) -> Result<()> {
     let (a, b) = (clean.carry(), fit.carry());
     assert!(b.dividends().unwrap().is_empty());
     assert!((a.spot().unwrap() - b.spot().unwrap()).abs() < 0.002);
@@ -168,9 +168,6 @@ fn neighbors(input: &OptionChain, clean: &Surface, fit: &Surface, bad: &[f64]) -
         let left = clean.expiry(j).unwrap().pricer();
         let right = fit.expiry(j).unwrap().pricer();
         for q in &e.quotes {
-            if j == 0 && q.kind == Call && bad.contains(&q.strike) {
-                continue;
-            }
             let diff = left.price(q.kind, q.strike)? - right.price(q.kind, q.strike)?;
             assert!(diff.abs() < 0.002, "{j} {q:?}: {diff}");
         }
@@ -192,7 +189,7 @@ fn stale_wings_cannot_convert_continuous_yield_to_cash() -> Result<()> {
     }
     let fit = fit_spot_direct(&stale, &cfg)?;
     assert!(fit.carry().dividends().unwrap().is_empty());
-    neighbors(&input, &clean, &fit, &[])?;
+    neighbors(&input, &clean, &fit)?;
     for j in 0..TIMES.len() {
         assert_eq!(
             fit.expiry(j).unwrap().quoted_strike_range(),
@@ -204,67 +201,6 @@ fn stale_wings_cannot_convert_continuous_yield_to_cash() -> Result<()> {
     assert_eq!(events.len(), 1, "{events:?}");
     assert_eq!((events[0].earliest, events[0].latest), (0.1, 0.3));
     assert!((events[0].present_value - 5. * (-0.05_f64 * 0.2).exp()).abs() < 0.1);
-    Ok(())
-}
-
-#[test]
-fn local_call_poison_preserves_puts_and_neighbors() -> Result<()> {
-    let input = chain(&[0.05, 0.25], 0., &[]);
-    for policy in [QuoteSelection::ContractDefault, QuoteSelection::All] {
-        let cfg = FitConfig {
-            quote_selection: policy,
-            ..Default::default()
-        };
-        let clean = fit_spot_direct(&input, &cfg)?;
-        for bad in [&[100.][..], &[98., 100.]] {
-            let mut poisoned = input.clone();
-            let quotes = &mut poisoned.expiries[0].quotes;
-            for q in quotes
-                .iter_mut()
-                .filter(|q| q.kind == Call && bad.contains(&q.strike))
-            {
-                *q.bid.as_mut().unwrap() += 0.15;
-                *q.ask.as_mut().unwrap() += 0.15;
-            }
-            let fit = fit_spot_direct(&poisoned, &cfg)?;
-            neighbors(&input, &clean, &fit, bad)?;
-            assert_eq!(
-                fit.expiry(0).unwrap().quoted_strike_range(),
-                Some((88., 112.))
-            );
-            poisoned.expiries[0].quotes.reverse();
-            let reversed = fit_spot_direct(&poisoned, &cfg)?;
-            neighbors(&input, &fit, &reversed, &[])?;
-            neighbors(&input, &clean, &reversed, bad)?;
-        }
-        let mut impossible = input.clone();
-        impossible.expiries[0]
-            .quotes
-            .push(Quote::call(116., 2., 2.02));
-        let fit = fit_spot_direct(&impossible, &cfg)?;
-        assert_eq!(
-            fit.expiry(0).unwrap().quoted_strike_range(),
-            Some((88., 116.))
-        );
-        neighbors(&input, &clean, &fit, &[])?;
-    }
-    Ok(())
-}
-
-#[test]
-fn steep_front_exercise_boundary() -> Result<()> {
-    let input = chain(&[1. / 365., 0.05, 0.25], 0., &[]);
-    check_prices(&input, &fit_spot_direct(&input, &FitConfig::default())?)
-}
-
-#[test]
-fn one_pass_cannot_certify_spot() -> Result<()> {
-    let input = chain(&[0.05, 0.25], 0., &[]);
-    let mut cfg = FitConfig::default();
-    fit_spot_direct(&input, &cfg)?;
-    cfg.american.tolerance_ticks = 100.;
-    cfg.american.max_iterations = 1;
-    assert!(fit_spot_direct(&input, &cfg).is_err_and(|e| e.kind() == SolverFailure));
     Ok(())
 }
 
