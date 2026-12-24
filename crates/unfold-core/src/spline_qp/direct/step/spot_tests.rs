@@ -90,6 +90,7 @@ fn spot_step<'a>(probe: &'a Probe<'a>, current: &'a Surface, mode: DividendMode<
         selected: &[true; ROWS],
         carry: &CONFIG.carry,
         reliability: &[1.; ROWS],
+        dynamic_weights: None,
         damping: 1e-5,
         scaled: true,
         model: Variables::default(),
