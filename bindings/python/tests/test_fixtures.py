@@ -725,3 +725,27 @@ class SnapshotTests(unittest.TestCase):
         self.assertIn("dividend_disagreement", wrong_div.reasons)
         self.assertEqual(wrong_div.dividend_disagreement, (1,))
         self.assertGreater(wrong_div.max_dividend_gap_ticks, 50.0)
+
+        # Poisoned near-ATM quote flags quote_conflict at the exact strike.
+        poisoned = deepcopy(bimodal)
+        first_expiry = min(poisoned["expiries"], key=lambda e: e["maturity"])
+        atm_strike = min(
+            (
+                q["strike"]
+                for q in first_expiry["quotes"]
+                if q["kind"] == "call" and is_two_sided(q)
+            ),
+            key=lambda k: abs(k - clean.surface.expiry(0).forward),
+        )
+        for q in first_expiry["quotes"]:
+            if q["kind"] == "call" and q["strike"] == atm_strike:
+                q["bid"] += 2.5
+                q["ask"] += 2.5
+        poison_conf = unfold(poisoned).diagnostics.confidence
+        self.assertEqual(poison_conf.level, "investigate")
+        self.assertEqual(poison_conf.reasons, ("quote_conflict",))
+        self.assertIsInstance(poison_conf.suspect_strike, SuspectStrike)
+        self.assertEqual(poison_conf.suspect_strike.expiry_index, 0)
+        self.assertEqual(poison_conf.suspect_strike.strike, atm_strike)
+        self.assertGreaterEqual(poison_conf.suspect_strike.score, 2.0)
+        self.assertTrue(math.isfinite(poison_conf.suspect_strike.score))

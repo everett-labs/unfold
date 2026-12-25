@@ -18,6 +18,7 @@ mod spot;
 mod step;
 
 pub(super) use book::contrast;
+pub(crate) use book::contrast_scores;
 pub(crate) use book::prepare;
 
 use super::*;

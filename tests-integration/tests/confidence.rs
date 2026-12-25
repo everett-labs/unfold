@@ -29,6 +29,7 @@ use unfold_core::DeclaredDividend;
 use unfold_core::Diagnostics;
 use unfold_core::ExerciseStyle::European;
 use unfold_core::ExpiryQuotes;
+use unfold_core::FitConfig;
 use unfold_core::OptionChain;
 use unfold_core::OptionKind::Call;
 use unfold_core::OptionKind::Put;
@@ -38,6 +39,7 @@ use unfold_core::Quote;
 use unfold_core::RatePoint;
 use unfold_core::Result;
 use unfold_core::unfold;
+use unfold_core::unfold_with;
 
 fn european_expiry(
     maturity: f64,
@@ -500,5 +502,356 @@ fn diagnostics_confidence_serde_round_trip_and_legacy_defaults() -> Result<()> {
         decoded_legacy.confidence.level,
         ConfidenceLevel::Informational
     );
+    Ok(())
+}
+
+#[test]
+fn raw_quote_contradiction_identifies_poisoned_atm_strike_and_ignores_far_wing_decoy() -> Result<()>
+{
+    let euro_strikes: Vec<f64> = (78..=122).step_by(2).map(f64::from).collect();
+    let euro_single = OptionChain::new(
+        ContractSpec::linear_spot(European),
+        0.01,
+        vec![european_expiry(
+            0.25,
+            100.0,
+            RATE,
+            0.20,
+            &euro_strikes,
+            0.01,
+        )],
+    );
+    let american_multi = spot_book(&[100, 220], &[], 0.0);
+
+    for (name, base, atm_strike, decoy_strike) in [
+        ("european_single", euro_single, 100.0, 120.0),
+        ("american_multi", american_multi, 100.0, 114.0),
+    ] {
+        // Clean baseline has no suspect strike.
+        let clean_conf = &unfold(&base)?.diagnostics.confidence;
+        assert_confidence_invariants(clean_conf);
+        assert_eq!(
+            clean_conf.level,
+            ConfidenceLevel::Informational,
+            "{name}: {clean_conf:?}"
+        );
+        assert_eq!(clean_conf.suspect_strike, None, "{name}: {clean_conf:?}");
+
+        // Poisoned near-ATM call flags Investigate + QuoteConflict at the exact strike.
+        let mut poisoned = base.clone();
+        let target = poisoned.expiries[0]
+            .quotes
+            .iter_mut()
+            .find(|quote| quote.kind == Call && quote.strike == atm_strike)
+            .expect("ATM call quote");
+        target.bid = Some(target.bid.unwrap() + 2.50);
+        target.ask = Some(target.ask.unwrap() + 2.50);
+        let poisoned_conf = &unfold(&poisoned)?.diagnostics.confidence;
+        assert_confidence_invariants(poisoned_conf);
+        assert_eq!(
+            poisoned_conf.level,
+            ConfidenceLevel::Investigate,
+            "{name}: {poisoned_conf:?}"
+        );
+        assert!(
+            poisoned_conf
+                .reasons
+                .contains(&ConfidenceReason::QuoteConflict)
+        );
+        let suspect = poisoned_conf
+            .suspect_strike
+            .expect("poisoned ATM strike should be flagged");
+        assert_eq!(suspect.expiry_index, 0, "{name}: {suspect:?}");
+        assert_eq!(suspect.strike, atm_strike, "{name}: {suspect:?}");
+        assert!(
+            suspect.score >= 2.0 && suspect.score.is_finite(),
+            "{name}: {suspect:?}"
+        );
+
+        // Far-wing decoy contradiction outside 1 ATM straddle does NOT trigger QuoteConflict.
+        let mut decoy = base;
+        let wing = decoy.expiries[0]
+            .quotes
+            .iter_mut()
+            .find(|quote| quote.kind == Call && quote.strike == decoy_strike)
+            .expect("far-wing call quote");
+        wing.bid = Some(wing.bid.unwrap_or(0.05) + 2.50);
+        wing.ask = Some(wing.ask.unwrap() + 2.50);
+        let decoy_conf = &unfold(&decoy)?.diagnostics.confidence;
+        assert_confidence_invariants(decoy_conf);
+        assert_eq!(
+            decoy_conf.level,
+            ConfidenceLevel::Informational,
+            "{name}: {decoy_conf:?}"
+        );
+        assert_eq!(decoy_conf.suspect_strike, None, "{name}: {decoy_conf:?}");
+        assert!(
+            !decoy_conf
+                .reasons
+                .contains(&ConfidenceReason::QuoteConflict)
+        );
+    }
+
+    // Inverse spot also detects a poisoned near-ATM quote via inverse vertical/parity bounds.
+    let mut inverse = load_fixture("syn_crypto_inverse_pure");
+    let inv_fit = unfold(&inverse)?;
+    let front_forward = inv_fit.surface.expiry(0).unwrap().forward();
+    let inv_atm = inverse.expiries[0]
+        .quotes
+        .iter()
+        .filter(|quote| quote.kind == Call && quote.has_bid_and_ask())
+        .min_by(|first, second| {
+            (first.strike - front_forward)
+                .abs()
+                .total_cmp(&(second.strike - front_forward).abs())
+        })
+        .expect("inverse ATM call")
+        .strike;
+    let inv_call = inverse.expiries[0]
+        .quotes
+        .iter_mut()
+        .find(|quote| quote.kind == Call && quote.strike == inv_atm)
+        .unwrap();
+    inv_call.bid = Some(inv_call.bid.unwrap() + 0.05);
+    inv_call.ask = Some(inv_call.ask.unwrap() + 0.05);
+    let inv_conf = &unfold(&inverse)?.diagnostics.confidence;
+    assert_confidence_invariants(inv_conf);
+    assert_eq!(inv_conf.level, ConfidenceLevel::Investigate, "{inv_conf:?}");
+    assert!(inv_conf.reasons.contains(&ConfidenceReason::QuoteConflict));
+    let inv_suspect = inv_conf.suspect_strike.expect("inverse suspect strike");
+    assert_eq!(inv_suspect.expiry_index, 0, "{inv_suspect:?}");
+    assert_eq!(inv_suspect.strike, inv_atm, "{inv_suspect:?}");
+    assert!(inv_suspect.score >= 2.0, "{inv_suspect:?}");
+    Ok(())
+}
+
+#[test]
+fn sparse_concentration_requires_supporting_expiries_and_reports_zero_score() -> Result<()> {
+    let strikes: Vec<f64> = (90..=110).step_by(2).map(f64::from).collect();
+    let rich_front = european_expiry(0.25, 100.0, RATE, 0.20, &strikes, 0.01);
+    let rich_back = european_expiry(0.75, 100.0, RATE, 0.20, &strikes, 0.01);
+    // Single live pair at strike 112: call is cheaper with width >= midpoint (ask >= 3 * bid),
+    // while put bid exceeds call ask.
+    let thin_middle = ExpiryQuotes::new(
+        0.50,
+        vec![
+            Quote::put(95.0, 2.60, 2.70),
+            Quote::call(112.0, 0.50, 2.00),
+            Quote::put(112.0, 11.20, 11.40),
+        ],
+    );
+
+    // With 2 other expiries having >= 3 pairs, sparse concentration is actionable.
+    let three_exp = OptionChain::new(
+        ContractSpec::linear_spot(European),
+        0.01,
+        vec![rich_front.clone(), thin_middle.clone(), rich_back],
+    );
+    let conf = &unfold(&three_exp)?.diagnostics.confidence;
+    assert_confidence_invariants(conf);
+    assert_eq!(conf.level, ConfidenceLevel::Investigate, "{conf:?}");
+    assert!(conf.reasons.contains(&ConfidenceReason::QuoteConflict));
+    let suspect = conf.suspect_strike.expect("thin expiry suspect");
+    assert_eq!(suspect.expiry_index, 1, "{suspect:?}");
+    assert_eq!(suspect.strike, 112.0, "{suspect:?}");
+    assert_eq!(suspect.score, 0.0, "{suspect:?}");
+
+    // With only 1 other expiry having >= 3 pairs, the guardrail suppresses QuoteConflict.
+    let two_exp = OptionChain::new(
+        ContractSpec::linear_spot(European),
+        0.01,
+        vec![rich_front, thin_middle],
+    );
+    let conf_two = &unfold(&two_exp)?.diagnostics.confidence;
+    assert_confidence_invariants(conf_two);
+    assert_eq!(
+        conf_two.level,
+        ConfidenceLevel::Informational,
+        "{conf_two:?}"
+    );
+    assert_eq!(conf_two.suspect_strike, None, "{conf_two:?}");
+    assert!(!conf_two.reasons.contains(&ConfidenceReason::QuoteConflict));
+    Ok(())
+}
+
+#[test]
+fn negative_rate_clean_chain_stays_informational() -> Result<()> {
+    // At r = -0.05 and T = 4..5y, D(T) = exp(+0.20..0.25) > 1.2, so vertical slopes exceed 1.0
+    // legally and must not trigger false QuoteConflict flags.
+    let strikes: Vec<f64> = (64..=104).step_by(2).map(f64::from).collect();
+    let chain = OptionChain::new(
+        ContractSpec::linear_spot(European),
+        0.01,
+        vec![
+            european_expiry(4.0, 100.0, -0.05, 0.08, &strikes, 0.01),
+            european_expiry(5.0, 100.0, -0.05, 0.08, &strikes, 0.01),
+        ],
+    );
+    let mut cfg = FitConfig::default();
+    cfg.carry.allow_negative_rates = true;
+    let fit = unfold_with(&chain, &cfg)?;
+    assert_audit_passed(&fit);
+    let conf = &fit.diagnostics.confidence;
+    assert_confidence_invariants(conf);
+    assert_eq!(conf.level, ConfidenceLevel::Informational, "{conf:?}");
+    assert_eq!(conf.suspect_strike, None, "{conf:?}");
+    assert!(!conf.reasons.contains(&ConfidenceReason::QuoteConflict));
+    Ok(())
+}
+
+#[test]
+fn far_wing_decoy_in_earlier_expiry_does_not_mask_actionable_atm_conflict() -> Result<()> {
+    let strikes: Vec<f64> = (78..=122).step_by(2).map(f64::from).collect();
+    let mut chain = OptionChain::new(
+        ContractSpec::linear_spot(European),
+        0.01,
+        vec![
+            european_expiry(0.25, 100.0, RATE, 0.20, &strikes, 0.01),
+            european_expiry(0.50, 100.0, RATE, 0.20, &strikes, 0.01),
+        ],
+    );
+    // Huge non-actionable far-wing decoy in expiry 0 (outside 1 ATM straddle).
+    let decoy = chain.expiries[0]
+        .quotes
+        .iter_mut()
+        .find(|quote| quote.kind == Call && quote.strike == 120.0)
+        .expect("expiry 0 far-wing call");
+    decoy.bid = Some(decoy.bid.unwrap_or(0.05) + 8.0);
+    decoy.ask = Some(decoy.ask.unwrap() + 8.0);
+
+    // Smaller actionable ATM conflict in expiry 1 must still be detected.
+    let target = chain.expiries[1]
+        .quotes
+        .iter_mut()
+        .find(|quote| quote.kind == Call && quote.strike == 102.0)
+        .expect("expiry 1 ATM call");
+    target.bid = Some(target.bid.unwrap() + 2.5);
+    target.ask = Some(target.ask.unwrap() + 2.5);
+
+    let conf = &unfold(&chain)?.diagnostics.confidence;
+    assert_confidence_invariants(conf);
+    assert_eq!(conf.level, ConfidenceLevel::Investigate, "{conf:?}");
+    assert!(conf.reasons.contains(&ConfidenceReason::QuoteConflict));
+    let suspect = conf
+        .suspect_strike
+        .expect("expiry 1 ATM conflict should not be masked by expiry 0 decoy");
+    assert_eq!(suspect.expiry_index, 1, "{suspect:?}");
+    assert_eq!(suspect.strike, 102.0, "{suspect:?}");
+    assert!(suspect.score >= 2.0, "{suspect:?}");
+    Ok(())
+}
+
+#[test]
+fn adjusted_strike_spacing_does_not_amplify_chord_noise_or_hide_cheap_ask() -> Result<()> {
+    // Include an adjusted strike 95.05 beside 95.0 so (95.05 - 100) / (95 - 100) = 0.99.
+    // Rounding quotes to 1-tick increments can leave a sub-tick (< 0.5 tick) chord rounding
+    // discrepancy between 95.0 and 95.05 that would be amplified 100x by 1 / (1 - weight) at 100.
+    let strikes = [
+        80.0, 85.0, 90.0, 95.0, 95.05, 100.0, 105.0, 110.0, 115.0, 120.0,
+    ];
+    let quantized_expiry = |maturity: f64| {
+        let tick = 0.01_f64;
+        let discount = (-RATE * maturity).exp();
+        let forward = 100.0 / discount;
+        let variance = 0.20_f64.powi(2) * maturity;
+        let mut quotes = Vec::with_capacity(2 * strikes.len());
+        for &strike in &strikes {
+            let call = discount * forward * reference_call(strike / forward, variance);
+            let put = (call - discount * (forward - strike)).max(0.0);
+            for (kind, fair) in [(Call, call), (Put, put)] {
+                // Simulate 1-tick wide quotes rounded to the tick grid, nudging 95.05 bid up and
+                // 95.0 ask to nearest tick to reproduce real tick-quantization rounding.
+                let (bid, ask) = if kind == Call && strike == 95.05 {
+                    let rounded = (fair / tick).ceil() * tick;
+                    (rounded, rounded + tick)
+                } else if kind == Call && strike == 95.0 {
+                    let rounded = (fair / tick).round() * tick;
+                    (rounded - tick, rounded)
+                } else {
+                    let mid = (fair / tick).round() * tick;
+                    (mid - tick, mid + tick)
+                };
+                quotes.push(if bid >= tick {
+                    if kind == Call {
+                        Quote::call(strike, bid, ask)
+                    } else {
+                        Quote::put(strike, bid, ask)
+                    }
+                } else {
+                    Quote::ask_only(kind, strike, ask.max(tick))
+                });
+            }
+        }
+        ExpiryQuotes::new(maturity, quotes)
+    };
+
+    let clean = OptionChain::new(
+        ContractSpec::linear_spot(European),
+        0.01,
+        vec![quantized_expiry(0.25), quantized_expiry(0.50)],
+    );
+    // Confirm the sub-tick chord discrepancy is genuinely present at expiry 0 (the old
+    // 1 / (1 - weight) formula amplified this into a > 20-unit false alarm at K = 100).
+    let find_call = |strike: f64| {
+        clean.expiries[0]
+            .quotes
+            .iter()
+            .find(|quote| quote.kind == Call && quote.strike == strike)
+            .unwrap()
+    };
+    let weight = (95.05 - 100.0) / (95.0 - 100.0);
+    let raw_gap = find_call(95.05).bid.unwrap()
+        - weight * find_call(95.0).ask.unwrap()
+        - (1.0 - weight) * find_call(100.0).ask.unwrap();
+    assert!(
+        raw_gap > 0.0 && raw_gap < 0.01,
+        "expected sub-tick quantization gap, got {raw_gap}"
+    );
+
+    let clean_fit = unfold(&clean)?;
+    assert_audit_passed(&clean_fit);
+    assert_eq!(clean_fit.diagnostics.quote_fit.within_one_tick_pct, 100.0);
+    let clean_conf = &clean_fit.diagnostics.confidence;
+    assert_confidence_invariants(clean_conf);
+    assert_eq!(
+        clean_conf.level,
+        ConfidenceLevel::Informational,
+        "{clean_conf:?}"
+    );
+    assert_eq!(clean_conf.suspect_strike, None, "{clean_conf:?}");
+    assert!(
+        !clean_conf
+            .reasons
+            .contains(&ConfidenceReason::QuoteConflict)
+    );
+
+    // Positive control: a genuinely cheap ask at K = 100.0 on the exact same adjusted-strike
+    // chain must still be caught by scanning past 95.0 to the real outer chord anchor.
+    let mut cheap_ask = clean;
+    let target = cheap_ask.expiries[0]
+        .quotes
+        .iter_mut()
+        .find(|quote| quote.kind == Put && quote.strike == 100.0)
+        .expect("K=100 put quote");
+    target.bid = Some(target.bid.unwrap() - 1.50);
+    target.ask = Some(target.ask.unwrap() - 1.50);
+    let cheap_conf = &unfold(&cheap_ask)?.diagnostics.confidence;
+    assert_confidence_invariants(cheap_conf);
+    assert_eq!(
+        cheap_conf.level,
+        ConfidenceLevel::Investigate,
+        "{cheap_conf:?}"
+    );
+    assert!(
+        cheap_conf
+            .reasons
+            .contains(&ConfidenceReason::QuoteConflict)
+    );
+    let suspect = cheap_conf
+        .suspect_strike
+        .expect("cheap K=100 put ask should still be flagged");
+    assert_eq!(suspect.expiry_index, 0, "{suspect:?}");
+    assert_eq!(suspect.strike, 100.0, "{suspect:?}");
+    assert!(suspect.score >= 2.0, "{suspect:?}");
     Ok(())
 }

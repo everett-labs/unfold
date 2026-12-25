@@ -805,7 +805,7 @@ test("declared_dividends accepts date-only and cash hints, round-trips snapshots
   assert.throws(() => unfold({ ...input, declared_dividends: [{ ex_time: 0.1 }] }), invalidInput);
 });
 
-test("diagnostics.confidence reports carry identification and external input disagreements", async t => {
+test("diagnostics.confidence reports static evidence for clean, disagreeing and poisoned chains", async t => {
   await init();
   const bimodal = fixture("ext_bimodal_event.json");
   const clean = unfold(bimodal);
@@ -845,4 +845,28 @@ test("diagnostics.confidence reports carry identification and external input dis
   assert.ok(wrongDiv.diagnostics.confidence.reasons.includes("dividend_disagreement"));
   assert.deepEqual(wrongDiv.diagnostics.confidence.dividend_disagreement, [1]);
   assert.ok(wrongDiv.diagnostics.confidence.max_dividend_gap_ticks > 50);
+
+  // Poisoned near-ATM quote flags quote_conflict at the exact strike.
+  const poisoned = structuredClone(bimodal);
+  const frontForward = clean.surface.expiry(0).forward();
+  const sortedExpiries = [...poisoned.expiries].sort((a, b) => a.maturity - b.maturity);
+  const firstExpiry = sortedExpiries[0];
+  let atmQuote = null;
+  for (const quote of firstExpiry.quotes) {
+    if (quote.kind === "call" && quote.bid != null && quote.ask != null) {
+      if (atmQuote === null || Math.abs(quote.strike - frontForward) < Math.abs(atmQuote.strike - frontForward)) {
+        atmQuote = quote;
+      }
+    }
+  }
+  atmQuote.bid += 2.5;
+  atmQuote.ask += 2.5;
+  const poisonFit = unfold(poisoned);
+  t.after(poisonFit.free);
+  const poisonConf = poisonFit.diagnostics.confidence;
+  assert.equal(poisonConf.level, "investigate");
+  assert.deepEqual(poisonConf.reasons, ["quote_conflict"]);
+  assert.equal(poisonConf.suspect_strike?.expiry_index, 0);
+  assert.equal(poisonConf.suspect_strike?.strike, atmQuote.strike);
+  assert.ok(Number.isFinite(poisonConf.suspect_strike?.score) && poisonConf.suspect_strike.score >= 2);
 });

@@ -185,6 +185,13 @@ pub(in crate::spline_qp) struct Contrast {
     pub excess: f64,
 }
 
+pub(crate) fn contrast_scores(chain: &PreparedChain<'_>, expiry_index: usize) -> Vec<f64> {
+    contrast(chain, expiry_index)
+        .into_iter()
+        .map(|item| item.score)
+        .collect()
+}
+
 pub(in crate::spline_qp) fn contrast(chain: &PreparedChain<'_>, j: usize) -> Vec<Contrast> {
     let range = &chain.expiries[j].rows;
     let mut scores = vec![Contrast::default(); range.len()];
