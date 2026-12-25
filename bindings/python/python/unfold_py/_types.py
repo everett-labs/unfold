@@ -76,6 +76,21 @@ class RatePoint(TypedDict):
     zero_rate: float
 
 
+class _DeclaredDividend(TypedDict):
+    ex_time: float
+
+
+class DeclaredDividend(_DeclaredDividend, total=False):
+    """One declared ex-dividend event on a linear American spot chain.
+
+    ex_time is the positive time to ex-dividend in years. Leave amount omitted
+    or None to supply only the exact ex-dividend date, or pass a positive cash
+    amount in strike units as a soft present-value prior.
+    """
+
+    amount: Optional[float]
+
+
 class _Chain(TypedDict):
     spec: ContractSpec
     tick: float
@@ -94,11 +109,14 @@ class OptionChain(_Chain, total=False):
     An optional rate_curve supplies external continuously compounded zero rates
     for upfront linear contracts. Leave omitted, None, or empty for reference-free
     calibration.
+    An optional declared_dividends list pins discrete cash dividend ex-times
+    (and optional soft cash-amount priors) on linear American spot chains.
     """
 
     spot_ref: Optional[float]
     label: Optional[str]
     rate_curve: Optional[Iterable[RatePoint]]
+    declared_dividends: Optional[Iterable[DeclaredDividend]]
 
 
 def _quote(
@@ -223,7 +241,7 @@ class _OtherSourceSnapshot(TypedDict):
     ]
 
 
-class _ExpirySnapshot(TypedDict):
+class _ExpirySnapshotRequired(TypedDict):
     maturity: float
     label: Optional[str]
     delivery: Optional[str]
@@ -240,6 +258,10 @@ class _ExpirySnapshot(TypedDict):
     right_tail_lambda: float
     left_tail_put: float
     controls: list[float]
+
+
+class _ExpirySnapshot(_ExpirySnapshotRequired, total=False):
+    dividend_ex_time: Optional[float]
 
 
 class SnapshotContractSpec(_Spec):

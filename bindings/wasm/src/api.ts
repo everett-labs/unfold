@@ -7,7 +7,7 @@ import { invalid, record } from "./validation.js";
 import { type Query, invoke } from "./runtime.js";
 
 export type { CarryCurve, CarryPoint, CarrySource, DividendPolicy, ImpliedDividend, InterpolationOptions } from "./carry.js";
-export { call, put, type ContractSpec, type ExpiryQuotes, type OptionChain, type OptionKind, type Quote, type RatePoint } from "./chain.js";
+export { call, put, type ContractSpec, type DeclaredDividend, type ExpiryQuotes, type OptionChain, type OptionKind, type Quote, type RatePoint } from "./chain.js";
 export type { Evaluation, EvaluationField } from "./evaluate.js";
 export type { Pricer, PricerOptions } from "./pricer.js";
 export type { AuditReport, CalendarAudit, Diagnostics } from "./reports.js";
@@ -51,6 +51,7 @@ export type SurfaceSnapshot = {
     prepaid_forward: number | null;
     discount_factor: number | null;
     dividend_pv_step: number | null;
+    dividend_ex_time?: number | null;
     carry_source:
       | { kind: "joint_fit"; parity_pairs: number; public_forward_weight: number | null }
       | { kind: Exclude<CarrySource["kind"], "joint_fit"> };
