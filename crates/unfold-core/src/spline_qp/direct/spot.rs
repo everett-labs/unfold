@@ -17,6 +17,7 @@ use seed::Seed;
 use super::*;
 use crate::statistics::median;
 
+#[expect(clippy::too_many_arguments)]
 pub(super) fn fit(
     chain: &PreparedChain<'_>,
     raw: &CarryCurve,
@@ -24,9 +25,10 @@ pub(super) fn fit(
     selection: &[ResolvedQuoteSelection],
     bounds: &[(f64, f64)],
     anchor: Option<&Surface>,
+    cash_policy: CashPolicy,
     cuts: &mut Vec<CalendarCut>,
 ) -> Result<(Accepted, usize)> {
-    let mut seed = seed::spot_seed(chain, raw, cfg, bounds)?;
+    let mut seed = seed::spot_seed(chain, raw, cfg, bounds, cash_policy)?;
     let saved = cuts.len();
     let mut spent = 0;
     let attempt = |seed: &Seed, restart, cuts: &mut Vec<CalendarCut>, spent: &mut usize| {
@@ -566,7 +568,7 @@ mod tests {
         let listed = input.prepare()?;
         let (chain, raw) = prepare(&listed, &cfg)?;
         let bounds = times.map(|t| cfg.carry.discount_bounds(chain.spec, t, false));
-        let seed = seed::spot_seed(&chain, &raw, &cfg, &bounds)?;
+        let seed = seed::spot_seed(&chain, &raw, &cfg, &bounds, CashPolicy::Joint)?;
         let selection = [ResolvedQuoteSelection::All; 4];
         let driver = Driver::new(&chain, &cfg, &selection, &seed, &bounds, None)?;
         let mut cuts = vec![];
@@ -674,7 +676,7 @@ mod tests {
         let cfg = FitConfig::default();
         let (chain, raw) = prepare(&listed, &cfg)?;
         let bounds = times.map(|t| cfg.carry.discount_bounds(chain.spec, t, false));
-        let seed = seed::spot_seed(&chain, &raw, &cfg, &bounds)?;
+        let seed = seed::spot_seed(&chain, &raw, &cfg, &bounds, CashPolicy::Joint)?;
         let selection = [ResolvedQuoteSelection::All; 6];
         let driver = Driver::new(&chain, &cfg, &selection, &seed, &bounds, None)?;
         let mut cuts = vec![];

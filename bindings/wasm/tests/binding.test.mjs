@@ -869,4 +869,45 @@ test("diagnostics.confidence reports static evidence for clean, disagreeing and 
   assert.equal(poisonConf.suspect_strike?.expiry_index, 0);
   assert.equal(poisonConf.suspect_strike?.strike, atmQuote.strike);
   assert.ok(Number.isFinite(poisonConf.suspect_strike?.score) && poisonConf.suspect_strike.score >= 2);
+  assert.equal(poisonConf.sensitivity, null);
+
+  // American stale-tight near-ATM conflict triggers counterfactual refit -> unresolved.
+  const americanPoisoned = structuredClone(american);
+  const second = [...americanPoisoned.expiries].sort((a, b) => a.maturity - b.maturity)[1];
+  const keep = new Set([88.8, 91.8, 94.9, 98.1, 101.5]);
+  second.quotes = second.quotes.filter(quote => keep.has(quote.strike));
+  for (const quote of second.quotes) {
+    if (quote.strike === 94.9) {
+      const shift = quote.kind === "call" ? 1.0 : -1.0;
+      quote.bid = Math.max(americanPoisoned.tick, quote.bid + shift);
+      quote.ask = Math.max(americanPoisoned.tick, quote.ask + shift);
+    } else {
+      quote.bid = Math.max(americanPoisoned.tick, quote.bid - 0.3);
+      quote.ask += 0.3;
+    }
+  }
+  const americanFit = unfold(americanPoisoned);
+  t.after(americanFit.free);
+  const americanConf = americanFit.diagnostics.confidence;
+  assert.equal(americanConf.level, "unresolved");
+  assert.ok(americanConf.reasons.includes("quote_conflict"));
+  assert.ok(americanConf.reasons.includes("excessive_strike_influence"));
+  assert.equal(americanConf.suspect_strike?.expiry_index, 1);
+  assert.equal(americanConf.suspect_strike?.strike, 94.9);
+  const sensitivity = americanConf.sensitivity;
+  assert.ok(sensitivity !== null && typeof sensitivity === "object");
+  for (const value of [
+    sensitivity.forward_ticks,
+    sensitivity.spot_ticks,
+    sensitivity.discount_bp,
+    sensitivity.dividend_ticks,
+  ]) {
+    assert.ok(Number.isFinite(value) && value >= 0);
+  }
+  assert.equal(typeof sensitivity.unstable_dividends, "boolean");
+  assert.ok(
+    sensitivity.unstable_dividends
+      || sensitivity.discount_bp >= 10
+      || Math.max(sensitivity.forward_ticks, sensitivity.spot_ticks) >= 5,
+  );
 });

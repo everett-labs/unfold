@@ -749,3 +749,42 @@ class SnapshotTests(unittest.TestCase):
         self.assertEqual(poison_conf.suspect_strike.strike, atm_strike)
         self.assertGreaterEqual(poison_conf.suspect_strike.score, 2.0)
         self.assertTrue(math.isfinite(poison_conf.suspect_strike.score))
+        self.assertIsNone(poison_conf.sensitivity)
+
+        # American stale-tight near-ATM conflict triggers counterfactual refit -> unresolved.
+        american_poisoned = deepcopy(american)
+        second = sorted(american_poisoned["expiries"], key=lambda e: e["maturity"])[1]
+        keep = {88.8, 91.8, 94.9, 98.1, 101.5}
+        second["quotes"] = [q for q in second["quotes"] if q["strike"] in keep]
+        for q in second["quotes"]:
+            if q["strike"] == 94.9:
+                shift = 1.0 if q["kind"] == "call" else -1.0
+                q["bid"] = max(american_poisoned["tick"], q["bid"] + shift)
+                q["ask"] = max(american_poisoned["tick"], q["ask"] + shift)
+            else:
+                q["bid"] = max(american_poisoned["tick"], q["bid"] - 0.30)
+                q["ask"] += 0.30
+        american_conf = unfold(american_poisoned).diagnostics.confidence
+        self.assertEqual(american_conf.level, "unresolved")
+        self.assertIn("quote_conflict", american_conf.reasons)
+        self.assertIn("excessive_strike_influence", american_conf.reasons)
+        self.assertIsInstance(american_conf.suspect_strike, SuspectStrike)
+        self.assertEqual(american_conf.suspect_strike.expiry_index, 1)
+        self.assertEqual(american_conf.suspect_strike.strike, 94.9)
+        sensitivity = american_conf.sensitivity
+        self.assertIsInstance(sensitivity, CounterfactualSensitivity)
+        for value in (
+            sensitivity.forward_ticks,
+            sensitivity.spot_ticks,
+            sensitivity.discount_bp,
+            sensitivity.dividend_ticks,
+        ):
+            self.assertTrue(math.isfinite(value) and value >= 0.0)
+        self.assertIsInstance(sensitivity.unstable_dividends, bool)
+        self.assertTrue(
+            sensitivity.unstable_dividends
+            or sensitivity.discount_bp >= 10.0
+            or max(sensitivity.forward_ticks, sensitivity.spot_ticks) >= 5.0
+        )
+        with self.assertRaises(FrozenInstanceError):
+            sensitivity.forward_ticks = 0.0

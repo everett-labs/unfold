@@ -48,6 +48,7 @@ use crate::error::UnfoldError;
 use crate::expiry::CalendarPricers;
 use crate::spline_qp::SplineConfig;
 use crate::spline_qp::Surface;
+use crate::spline_qp::direct::CashPolicy;
 use crate::validation::non_negative;
 
 /// Which quotes to use for surface calibration and quote-fit metrics.
@@ -397,6 +398,7 @@ impl Engine {
             config: cfg,
             selection: vec![selection; chain.expiries.len()],
             anchor,
+            cash_policy: CashPolicy::Joint,
             timing: &mut timing,
         }
         .run()?;
@@ -420,7 +422,7 @@ impl Engine {
         let t0 = Instant::now();
         let quote_fit = evaluate_validated(&surface, chain, 1e-4, cache.as_ref())?;
         timing.quote_fit = t0.elapsed();
-        let confidence = confidence::assess_static(chain, &surface, cfg);
+        let confidence = confidence::assess(input, chain, &surface, audit.as_ref(), cfg, anchor);
         timing.total = start.elapsed();
 
         let diagnostics = Diagnostics {
@@ -438,6 +440,40 @@ impl Engine {
             audit,
             diagnostics,
         })
+    }
+
+    pub(super) fn solve_counterfactual(
+        input: &OptionChain,
+        cfg: &FitConfig,
+        anchor: Option<&Surface>,
+        cash_policy: CashPolicy,
+    ) -> Option<Surface> {
+        let chain = input.prepare().ok()?;
+        let name = input.label.as_deref().unwrap_or("option chain");
+        let selection = cfg.quote_selection.resolve(chain.spec).ok()?;
+        let mut timing = Timing::default();
+        let Calibrated {
+            mut cache, surface, ..
+        } = Calibration {
+            chain: &chain,
+            name,
+            config: cfg,
+            selection: vec![selection; chain.expiries.len()],
+            anchor,
+            cash_policy,
+            timing: &mut timing,
+        }
+        .run()
+        .ok()?;
+        let audit = audit_validated(
+            &surface,
+            Some(&chain),
+            crate::audit::DEFAULT_SHAPE_TOLERANCE,
+            CalendarPricers::DEFAULT_TOLERANCE,
+            cache.as_mut(),
+        )
+        .ok()?;
+        audit.passed.then_some(surface)
     }
 }
 
