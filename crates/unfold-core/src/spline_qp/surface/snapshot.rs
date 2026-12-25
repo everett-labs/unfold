@@ -75,7 +75,9 @@ fn deserialize_spec<'de, D: serde::Deserializer<'de>>(
 /// and ordered `expiries`. Each row records `maturity` in years, optional `label`
 /// and `delivery`, resolved `quote_selection` (`all` or `otm_only`) and `carry_source`
 /// tagged by `kind`. Spot, `forward`, `prepaid_forward`, `quoted_strike_range` and
-/// the published per-expiry dividend increment `dividend_pv_step` use price units.
+/// the published per-expiry dividend increment `dividend_pv_step` use price units;
+/// an optional `dividend_ex_time` in years is emitted when a published dividend
+/// falls off its window midpoint.
 /// Linear contracts retain `prepaid_forward` and `discount_factor` even on margin.
 /// `width` is reference volatility times the square root of maturity.
 ///
@@ -119,6 +121,12 @@ pub(crate) struct ExpirySnapshot {
     pub(crate) discount_factor: Option<f64>,
     #[serde(serialize_with = "serialize_finite")]
     pub(crate) dividend_pv_step: Option<f64>,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        serialize_with = "serialize_finite"
+    )]
+    pub(crate) dividend_ex_time: Option<f64>,
     carry_source: SnapshotCarrySource,
     #[serde(serialize_with = "serialize_finite")]
     width: f64,
@@ -277,6 +285,7 @@ impl From<&Surface> for SurfaceSnapshot {
                     prepaid_forward: linear.then(|| carry.a[j]),
                     discount_factor: linear.then(|| carry.d[j]),
                     dividend_pv_step: carry.dividend_pv_steps().map(|steps| steps[j]),
+                    dividend_ex_time: carry.dividend_ex_time(j),
                     carry_source: carry.sources()[j].into(),
                     width: surface.widths[j],
                     quoted_strike_range: surface.quoted_strike_ranges[j],
@@ -494,6 +503,7 @@ mod tests {
         reject(&|s| s.expiries[0].controls[0] = f64::NAN);
         reject(&|s| s.expiries[0].left_tail_put = f64::NEG_INFINITY);
         reject(&|s| s.expiries[0].quoted_strike_range = Some((1., f64::INFINITY)));
+        reject(&|s| s.expiries[0].dividend_ex_time = Some(f64::NAN));
         snapshot = crate::unfold(&load_fixture("syn_futures_style_margin"))?
             .surface
             .to_snapshot();

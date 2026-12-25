@@ -805,8 +805,11 @@ pub(super) fn spot_seed(
     let mut start = 0;
     let mut windows = windows.into_iter().peekable();
     while let Some((j, discount, pv)) = windows.next() {
-        let t_mid = pilot.times[j].midpoint(pilot.times[j - 1]);
-        let mut rate = -discount.ln() / t_mid;
+        let t_ex = chain.expiries[j].declared_dividend.map_or_else(
+            || pilot.times[j].midpoint(pilot.times[j - 1]),
+            |d| d.ex_time,
+        );
+        let mut rate = -discount.ln() / t_ex;
         if !cfg.allow_negative_rates {
             rate = rate.clamp(0., cfg.max_rate);
         }

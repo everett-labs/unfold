@@ -452,6 +452,96 @@ impl PreparedRateCurve {
     }
 }
 
+/// Minimum allowed ex-dividend time in years, matching the tree cash-flow filter.
+pub(crate) const MIN_DIVIDEND_EX_TIME: f64 = 1e-9;
+
+/// One declared discrete cash dividend on a linear American spot option chain.
+///
+/// Supply `ex_time` in years from the snapshot (same units as [`ExpiryQuotes::maturity`])
+/// via [`Self::date_only`] to pin the ex-dividend date while inferring the cash amount
+/// from option quotes.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct DeclaredDividend {
+    /// Finite ex-dividend time in years, strictly between `1e-9` and the last listed expiry.
+    #[serde(serialize_with = "serialize_finite")]
+    pub ex_time: f64,
+}
+
+impl DeclaredDividend {
+    /// Declare an ex-dividend time without constraining its cash amount.
+    pub const fn date_only(ex_time: f64) -> Self {
+        Self { ex_time }
+    }
+}
+
+/// Validated declared dividend mapped to its enclosing expiry window.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) struct PreparedDividend {
+    pub ex_time: f64,
+    pub weight: f64,
+}
+
+fn prepare_declared_dividends(
+    spec: ContractSpec,
+    sorted: &[(usize, &ExpiryQuotes)],
+    dividends: &[DeclaredDividend],
+) -> Result<Vec<Option<PreparedDividend>>> {
+    if dividends.is_empty() {
+        return Ok(vec![None; sorted.len()]);
+    }
+    let mut slots: Vec<Option<(usize, PreparedDividend)>> = vec![None; sorted.len()];
+    if !(spec.is_american() && !spec.is_futures() && !spec.is_inverse()) {
+        exn::bail!(UnfoldError::invalid_input(
+            "declared_dividends requires a linear American spot contract"
+        ));
+    }
+    let last_t = sorted
+        .last()
+        .expect("validated chain has at least one expiry")
+        .1
+        .maturity;
+    for (i, div) in dividends.iter().enumerate() {
+        if !div.ex_time.is_finite() || div.ex_time <= MIN_DIVIDEND_EX_TIME {
+            exn::bail!(UnfoldError::invalid_input(format!(
+                "declared_dividends[{i}]: ex_time must be finite and greater than {MIN_DIVIDEND_EX_TIME:e}"
+            )));
+        }
+        if div.ex_time > last_t || same_maturity(div.ex_time, last_t) {
+            exn::bail!(UnfoldError::invalid_input(format!(
+                "declared_dividends[{i}]: ex_time must be strictly before the last expiry"
+            )));
+        }
+        let j = sorted.partition_point(|(_, e)| e.maturity < div.ex_time);
+        let end = sorted[j].1.maturity;
+        let start = j.checked_sub(1).map_or(0.0, |k| sorted[k].1.maturity);
+        if same_maturity(div.ex_time, end) || (j > 0 && same_maturity(div.ex_time, start)) {
+            exn::bail!(UnfoldError::invalid_input(format!(
+                "declared_dividends[{i}]: ex_time is indistinguishable from a listed expiry"
+            )));
+        }
+        let weight = (div.ex_time - start) / (end - start);
+        if !(weight > 0.0 && weight < 1.0) {
+            exn::bail!(UnfoldError::invalid_input(format!(
+                "declared_dividends[{i}]: ex_time is indistinguishable from an expiry window boundary"
+            )));
+        }
+        if let Some((prev_i, _)) = slots[j] {
+            exn::bail!(UnfoldError::invalid_input(format!(
+                "declared_dividends[{prev_i}] and declared_dividends[{i}] fall in the same expiry window"
+            )));
+        }
+        slots[j] = Some((
+            i,
+            PreparedDividend {
+                ex_time: div.ex_time,
+                weight,
+            },
+        ));
+    }
+    Ok(slots.into_iter().map(|s| s.map(|(_, d)| d)).collect())
+}
+
 /// Bid and ask premiums for one call or put at a single strike.
 ///
 /// Supply at least one price. All prices must be finite and positive, with
@@ -656,6 +746,18 @@ pub struct OptionChain {
         deserialize_with = "deserialize_null_default"
     )]
     pub rate_curve: Vec<RatePoint>,
+    /// Optional declared discrete cash dividends for linear American spot chains.
+    ///
+    /// Leave empty (the default) to place inferred dividends at expiry window midpoints.
+    /// Events may be supplied in any order, with at most one event strictly inside each
+    /// expiry window and none at or beyond the last listed expiry. Only linear American
+    /// spot contracts accept a non-empty list.
+    #[serde(
+        default,
+        skip_serializing_if = "Vec::is_empty",
+        deserialize_with = "deserialize_null_default"
+    )]
+    pub declared_dividends: Vec<DeclaredDividend>,
     /// One to 256 expiries with distinct maturities, separated by more than `1e-12` years.
     pub expiries: Vec<ExpiryQuotes>,
 }
@@ -673,6 +775,7 @@ impl OptionChain {
             spot_ref: None,
             label: None,
             rate_curve: Vec::new(),
+            declared_dividends: Vec::new(),
             expiries,
         }
     }
@@ -680,8 +783,9 @@ impl OptionChain {
     /// Check structure, contract uniqueness and quote validity. A valid snapshot
     /// may still lack enough bid/ask pairs for a fit.
     pub fn validate(&self) -> Result<()> {
-        self.validated_expiries()?;
+        let sorted = self.validated_expiries()?;
         PreparedRateCurve::from_points(self.spec, &self.rate_curve)?;
+        prepare_declared_dividends(self.spec, &sorted, &self.declared_dividends)?;
         Ok(())
     }
 
@@ -749,10 +853,13 @@ impl OptionChain {
     pub(crate) fn prepare(&self) -> Result<PreparedChain<'_>> {
         let sorted = self.validated_expiries()?;
         let rate_curve = PreparedRateCurve::from_points(self.spec, &self.rate_curve)?;
+        let declared_dividends =
+            prepare_declared_dividends(self.spec, &sorted, &self.declared_dividends)?;
         let mut rows = Vec::with_capacity(sorted.iter().map(|(_, e)| e.quotes.len()).sum());
         let mut pairs = Vec::with_capacity(sorted.len());
         let mut expiries = Vec::with_capacity(sorted.len());
-        for (input_index, expiry) in sorted {
+        for ((input_index, expiry), declared_dividend) in sorted.into_iter().zip(declared_dividends)
+        {
             let start = rows.len();
             // Positive finite strikes sort in the same order as their unsigned bits.
             let mut by_strike = BTreeMap::new();
@@ -796,6 +903,7 @@ impl OptionChain {
                 label: expiry.label.as_deref(),
                 delivery: expiry.delivery.as_deref(),
                 public_forward: expiry.public_forward,
+                declared_dividend,
                 rows: start..rows.len(),
                 input_index,
             });
@@ -818,6 +926,7 @@ pub(crate) struct PreparedExpiry<'a> {
     pub label: Option<&'a str>,
     pub delivery: Option<&'a str>,
     pub public_forward: Option<f64>,
+    pub declared_dividend: Option<PreparedDividend>,
     pub rows: Range<usize>,
     pub input_index: usize,
 }

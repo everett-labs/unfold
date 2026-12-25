@@ -48,6 +48,7 @@ struct Case {
     earlier_variance: f64,
     earlier_pv: f64,
     payment_pv: f64,
+    dividend_ex_time: Option<f64>,
     next_maturity: Option<f64>,
 }
 
@@ -62,6 +63,7 @@ const FUTURES: Case = Case {
     earlier_variance: 0.0,
     earlier_pv: 0.0,
     payment_pv: 0.0,
+    dividend_ex_time: None,
     next_maturity: None,
 };
 
@@ -72,11 +74,11 @@ const SPOT: Case = Case {
     ..FUTURES
 };
 
-fn row(t: f64, f: f64, d: f64, payment_pv: Option<f64>) -> ExpirySnapshot {
+fn row(t: f64, f: f64, d: f64, payment_pv: Option<f64>, ex_time: Option<f64>) -> ExpirySnapshot {
     // Restore all dependent carry columns after each bump. Spline fields are unused.
     serde_json::from_value(json!({
         "maturity": t, "forward": f, "prepaid_forward": f * d, "discount_factor": d,
-        "dividend_pv_step": payment_pv,
+        "dividend_pv_step": payment_pv, "dividend_ex_time": ex_time,
         "quote_selection": "all", "carry_source": {"kind": "joint_fit", "parity_pairs": 1},
         "width": 0.2, "breakpoints": [], "controls": [],
         "left_tail_alpha": 2.0, "right_tail_lambda": 1.0, "left_tail_put": 0.0
@@ -92,14 +94,20 @@ impl Case {
         };
         let mut rows = Vec::new();
         if self.spot.is_some() && self.maturity > 0.25 {
-            rows.push(row(0.25, 100.0, 0.98, Some(self.earlier_pv)));
+            rows.push(row(0.25, 100.0, 0.98, Some(self.earlier_pv), None));
         }
         let expiry = rows.len();
         let payment_pv = self.spot.map(|_| self.payment_pv);
-        rows.push(row(self.maturity, self.forward, self.discount, payment_pv));
+        rows.push(row(
+            self.maturity,
+            self.forward,
+            self.discount,
+            payment_pv,
+            self.dividend_ex_time,
+        ));
         if let Some(next) = self.next_maturity {
             // Keep the neighboring expiry fixed when bumping the target.
-            rows.push(row(next, 102.0, 0.94, self.spot.map(|_| 0.0)));
+            rows.push(row(next, 102.0, 0.94, self.spot.map(|_| 0.0), None));
         }
         let carry = CarryCurve::from_snapshot(spec, self.spot, &rows).unwrap();
         let times = [0.0, 0.25, self.maturity];
@@ -399,7 +407,8 @@ fn tangent_uses_the_same_fitted_variance_clock_as_pricing() -> crate::Result<()>
     let mut expiries = Vec::new();
     for (t, sigma) in [(0.25, 0.25), (0.5, 0.22), (1.5, 0.2)] {
         let d = (-0.04_f64 * t).exp();
-        let carry = CarryCurve::from_snapshot(spec, spot, &[row(t, 100.0 / d, d, Some(0.0))])?;
+        let carry =
+            CarryCurve::from_snapshot(spec, spot, &[row(t, 100.0 / d, d, Some(0.0), None)])?;
         let times = [0.0, t];
         let schedule = carry.tree_schedule(&times);
         let tree = ExerciseTree::from_carry(&carry, 0, Some(&schedule), None, 120);
@@ -481,9 +490,9 @@ fn only_the_current_expiry_payment_is_a_local_variable() {
 fn merged_drop_keeps_the_current_payment_sensitivity() {
     fn build(payment_pv: f64) -> Tangent {
         let rows = [
-            row(0.25, 100.0, 0.98, Some(0.0)),
-            row(0.5, 99.0, 0.96, Some(1.0)),
-            row(1.0, 94.0, 0.94, Some(payment_pv)),
+            row(0.25, 100.0, 0.98, Some(0.0), None),
+            row(0.5, 99.0, 0.96, Some(1.0), None),
+            row(1.0, 94.0, 0.94, Some(payment_pv), None),
         ];
         let spec = ContractSpec::linear_spot(American);
         let carry = CarryCurve::from_snapshot(spec, Some(100.0), &rows).unwrap();
@@ -543,4 +552,40 @@ fn fitted_dividend_surface_matches_scalar_pricing() -> crate::Result<()> {
         }
     }
     Ok(())
+}
+
+#[test]
+fn off_midpoint_dividend_sensitivities_match_rebuilt_trees() {
+    // Window 0 (0, 0.25): early, late, and final-step-clamped ex-dates.
+    for (ex_time, steps) in [(0.05, 12), (0.22, 12), (0.22, 75), (0.248, 75)] {
+        let case = Case {
+            maturity: 0.25,
+            forward: 99.0,
+            discount: 0.99,
+            payment_pv: 3.0,
+            dividend_ex_time: Some(ex_time),
+            steps,
+            ..SPOT
+        };
+        for (kind, strike) in [(Call, 95.0), (Put, 105.0)] {
+            assert!(case.check(kind, strike).payment_pv.abs() > 1e-4);
+        }
+    }
+    // Window 1 (0.25, 0.50): early, late (both interior and clamped), and final-step-clamped.
+    for (ex_time, steps) in [(0.28, 12), (0.47, 12), (0.47, 75), (0.495, 75)] {
+        let case = Case {
+            maturity: 0.50,
+            forward: 99.0,
+            discount: 0.96,
+            earlier_variance: 0.018,
+            earlier_pv: 0.5,
+            payment_pv: 3.0,
+            dividend_ex_time: Some(ex_time),
+            steps,
+            ..SPOT
+        };
+        for kind in [Call, Put] {
+            assert!(case.check(kind, 101.0).payment_pv.abs() > 1e-4);
+        }
+    }
 }

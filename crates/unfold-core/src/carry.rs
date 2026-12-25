@@ -25,10 +25,12 @@ use parity::ForwardReference;
 use crate::chain::ContractSpec;
 use crate::chain::DeliveryCalendar;
 use crate::chain::DeliveryGroup;
+use crate::chain::MIN_DIVIDEND_EX_TIME;
 use crate::chain::PremiumStyle;
 use crate::chain::PreparedChain;
 use crate::chain::SettlementKind;
 use crate::chain::UnderlyingKind;
+use crate::chain::same_maturity;
 use crate::engine::ResolvedQuoteSelection;
 use crate::error::Result;
 use crate::error::UnfoldError;
@@ -145,11 +147,13 @@ pub struct ImpliedDividend {
     pub earliest: f64,
     /// Maturity ending the window.
     pub latest: f64,
-    /// Midpoint of the window. The exact ex-dividend date is unknown.
+    /// Ex-dividend time in years. Defaults to the window midpoint when no
+    /// declared ex-date is supplied for the window.
     pub estimated_time: f64,
     /// Fitted present value of all discrete dividends in this window.
     pub present_value: f64,
-    /// Present value divided by the log-linearly interpolated discount factor at the midpoint.
+    /// Present value divided by the log-linearly interpolated discount factor at
+    /// [`estimated_time`](Self::estimated_time).
     pub estimated_cash: f64,
 }
 
@@ -158,6 +162,7 @@ pub struct ImpliedDividend {
 pub(crate) struct DividendSchedule {
     raw_steps: Vec<f64>,
     pv_steps: Vec<f64>,
+    ex_times: Vec<Option<f64>>,
     cumulative: Vec<f64>,
     published: Vec<f64>,
     events: Vec<ImpliedDividend>,
@@ -182,27 +187,38 @@ fn log_discount_between(left: f64, right: f64, weight: f64) -> f64 {
     blend_log_discount(left.ln(), right.ln(), weight)
 }
 
-struct DividendMidpoint {
+struct DividendTiming {
     time: f64,
     weight: f64,
     log_discount: f64,
 }
 
-fn dividend_midpoint(times: &[f64], discounts: &[f64], j: usize) -> DividendMidpoint {
+fn dividend_timing(
+    times: &[f64],
+    discounts: &[f64],
+    j: usize,
+    declared_ex_time: Option<f64>,
+) -> DividendTiming {
     let left = j.checked_sub(1);
     let start = left.map_or(0., |i| times[i]);
-    let midpoint = start.midpoint(times[j]);
-    let weight = (midpoint - start) / (times[j] - start);
+    let time = declared_ex_time.unwrap_or_else(|| start.midpoint(times[j]));
+    let weight = (time - start) / (times[j] - start);
     let log_d = log_discount_between(left.map_or(1., |i| discounts[i]), discounts[j], weight);
-    DividendMidpoint {
-        time: midpoint,
+    DividendTiming {
+        time,
         weight,
         log_discount: log_d,
     }
 }
 
 impl DividendSchedule {
-    fn new(times: &[f64], discounts: &[f64], mut pv_steps: Vec<f64>, spot: f64) -> Result<Self> {
+    fn new(
+        times: &[f64],
+        discounts: &[f64],
+        mut pv_steps: Vec<f64>,
+        ex_times: Vec<Option<f64>>,
+        spot: f64,
+    ) -> Result<Self> {
         // Preserve solver coordinates for damping. Apply the reporting
         // threshold only to the schedule used for pricing and yields.
         let raw_steps = pv_steps.clone();
@@ -211,11 +227,16 @@ impl DividendSchedule {
                 *step = 0.;
             }
         }
-        Self::build(times, discounts, raw_steps, pv_steps)
+        Self::build(times, discounts, raw_steps, pv_steps, ex_times)
     }
 
-    fn from_published(times: &[f64], discounts: &[f64], pv_steps: Vec<f64>) -> Result<Self> {
-        Self::build(times, discounts, pv_steps.clone(), pv_steps)
+    fn from_published(
+        times: &[f64],
+        discounts: &[f64],
+        pv_steps: Vec<f64>,
+        ex_times: Vec<Option<f64>>,
+    ) -> Result<Self> {
+        Self::build(times, discounts, pv_steps.clone(), pv_steps, ex_times)
     }
 
     fn cumulative(steps: &[f64]) -> Vec<f64> {
@@ -233,19 +254,21 @@ impl DividendSchedule {
         discounts: &[f64],
         raw_steps: Vec<f64>,
         pv_steps: Vec<f64>,
+        ex_times: Vec<Option<f64>>,
     ) -> Result<Self> {
+        debug_assert_eq!(ex_times.len(), times.len());
         let mut events = Vec::new();
         for (j, &present_value) in pv_steps.iter().enumerate() {
             if present_value == 0.0 {
                 continue;
             }
-            let midpoint = dividend_midpoint(times, discounts, j);
-            let estimated_cash = present_value / midpoint.log_discount.exp();
+            let timing = dividend_timing(times, discounts, j, ex_times[j]);
+            let estimated_cash = present_value / timing.log_discount.exp();
             positive("estimated_cash", estimated_cash)?;
             events.push(ImpliedDividend {
                 earliest: j.checked_sub(1).map_or(0., |i| times[i]),
                 latest: times[j],
-                estimated_time: midpoint.time,
+                estimated_time: timing.time,
                 present_value,
                 estimated_cash,
             });
@@ -255,6 +278,7 @@ impl DividendSchedule {
             published: Self::cumulative(&pv_steps),
             raw_steps,
             pv_steps,
+            ex_times,
             events,
         })
     }
@@ -295,8 +319,9 @@ pub enum DividendPolicy {
     /// Spread inferred discrete dividends smoothly across enclosing intervals.
     #[default]
     Smooth,
-    /// Apply each inferred dividend at its estimated midpoint. The drop is
-    /// right-continuous and takes effect for `maturity >= estimated_time`.
+    /// Apply each inferred dividend at its [`ImpliedDividend::estimated_time`]
+    /// (the declared ex-date when supplied, or the window midpoint otherwise).
+    /// The drop is right-continuous and takes effect for `maturity >= estimated_time`.
     DiscreteAtEstimatedTime,
 }
 
@@ -370,6 +395,8 @@ struct CarryInterval {
     hi: usize,
     listed_discount_and_rate: Option<(f64, f64)>,
     maturity: f64,
+    start: f64,
+    end: f64,
     midpoint: f64,
     weight: f64,
 }
@@ -396,17 +423,93 @@ impl CarryInterval {
         (half_pv.hypot(midpoint) + half_pv) / midpoint
     }
 
-    fn log_dividend_adjustment(&self, left: f64, right: f64, pv: f64) -> f64 {
+    /// Solve `(a * z).exp_m1() - ((a - 1) * z).exp_m1() = pv / M` for `z >= 0`,
+    /// where `M = exp((1 - a) ln(left) + a ln(right))` and `a in (0, 1)`.
+    fn off_midpoint_log_jump(left: f64, right: f64, pv: f64, a: f64) -> f64 {
+        if !(a > 0.0 && a < 1.0 && pv > 0.0 && pv.is_finite()) {
+            return f64::NAN;
+        }
+        let smooth_at = blend_log_discount(left.ln(), right.ln(), a).exp();
+        let target = pv / smooth_at;
+        if !target.is_finite() || target < 0.0 {
+            return f64::NAN;
+        }
+        if target == 0.0 {
+            return 0.0;
+        }
+        let u1 = target.ln_1p() / a;
+        let mut hi = if target < 1.0 {
+            u1.min(-(-target).ln_1p())
+        } else {
+            u1
+        };
+        if !hi.is_finite() || hi <= 0.0 {
+            return f64::NAN;
+        }
+        let eval = |z: f64| (a * z).exp_m1() - ((a - 1.0) * z).exp_m1() - target;
+        while eval(hi) < 0.0 {
+            hi *= 2.0;
+            if !hi.is_finite() {
+                return f64::NAN;
+            }
+        }
+        let mut lo = 0.0_f64;
+        let mut z = lo.midpoint(hi);
+        for iter in 0..96 {
+            let val = eval(z);
+            if val == 0.0 {
+                return z;
+            }
+            if val < 0.0 {
+                lo = z;
+            } else {
+                hi = z;
+            }
+            let mid = lo.midpoint(hi);
+            if mid == lo || mid == hi {
+                return mid;
+            }
+            if iter < 32 || iter % 2 == 0 {
+                let deriv = a * (a * z).exp() + (1.0 - a) * ((a - 1.0) * z).exp();
+                let cand = z - val / deriv;
+                if cand > lo && cand < hi && cand.is_finite() {
+                    if (cand - z).abs() <= 4.0 * f64::EPSILON * cand {
+                        return cand;
+                    }
+                    z = cand;
+                    continue;
+                }
+            }
+            z = mid;
+        }
+        z
+    }
+
+    fn log_dividend_adjustment(&self, left: f64, right: f64, pv: f64, ex_time: Option<f64>) -> f64 {
         if pv == 0.0 {
             return 0.0;
         }
-        let ratio = Self::dividend_ratio(left, right, pv);
-        let exponent = if self.maturity < self.midpoint {
-            self.weight
-        } else {
-            self.weight - 1.0
-        };
-        2.0 * exponent * ratio.ln()
+        match ex_time {
+            Some(t) if t != self.midpoint => {
+                let event_weight = (t - self.start) / (self.end - self.start);
+                let jump = Self::off_midpoint_log_jump(left, right, pv, event_weight);
+                let exponent = if self.maturity < t {
+                    self.weight
+                } else {
+                    self.weight - 1.0
+                };
+                exponent * jump
+            }
+            _ => {
+                let ratio = Self::dividend_ratio(left, right, pv);
+                let exponent = if self.maturity < self.midpoint {
+                    self.weight
+                } else {
+                    self.weight - 1.0
+                };
+                2.0 * exponent * ratio.ln()
+            }
+        }
     }
 }
 
@@ -747,11 +850,10 @@ impl CarryCurve {
         match dividends {
             DividendPolicy::Smooth => smooth,
             DividendPolicy::DiscreteAtEstimatedTime => {
-                let pv = self
-                    .dividends
-                    .as_ref()
-                    .map_or(0.0, |s| s.pv_steps[interval.hi]);
-                smooth + interval.log_dividend_adjustment(left, right, pv)
+                let (pv, ex_time) = self.dividends.as_ref().map_or((0.0, None), |s| {
+                    (s.pv_steps[interval.hi], s.ex_times[interval.hi])
+                });
+                smooth + interval.log_dividend_adjustment(left, right, pv, ex_time)
             }
         }
     }
@@ -788,6 +890,8 @@ impl CarryCurve {
             hi,
             listed_discount_and_rate: listed.map(|j| (self.d[j], self.r[j])),
             maturity,
+            start,
+            end,
             midpoint: start.midpoint(end),
             weight: (maturity - start) / (end - start),
         };
@@ -884,7 +988,7 @@ pub(crate) fn cash_events_before(
     events
         .iter()
         .take_while(move |event| event.estimated_time < maturity)
-        .filter(|event| event.estimated_time > 1e-9)
+        .filter(|event| event.estimated_time > MIN_DIVIDEND_EX_TIME)
 }
 
 pub(crate) struct TreeSchedule<'a> {
@@ -982,10 +1086,19 @@ fn linear_curve(
         discounts,
         dividend_steps: steps,
     } = estimates;
+    let ex_times: Vec<Option<f64>> = chain
+        .expiries
+        .iter()
+        .map(|e| e.declared_dividend.map(|d| d.ex_time))
+        .collect();
     let dividends = (!spec.is_futures())
         .then(|| match publication {
-            Publication::Threshold => DividendSchedule::new(&times, &discounts, steps, spot),
-            Publication::Frozen => DividendSchedule::from_published(&times, &discounts, steps),
+            Publication::Threshold => {
+                DividendSchedule::new(&times, &discounts, steps, ex_times, spot)
+            }
+            Publication::Frozen => {
+                DividendSchedule::from_published(&times, &discounts, steps, ex_times)
+            }
         })
         .transpose()?;
     let deliveries = chain
@@ -1109,6 +1222,16 @@ impl CarryCurve {
         self.dividends.as_ref().map(|s| s.pv_steps.as_slice())
     }
 
+    pub(crate) fn dividend_ex_time(&self, j: usize) -> Option<f64> {
+        let schedule = self.dividends.as_ref()?;
+        if schedule.pv_steps[j] == 0.0 {
+            return None;
+        }
+        let start = j.checked_sub(1).map_or(0.0, |i| self.times[i]);
+        let midpoint = start.midpoint(self.times[j]);
+        schedule.ex_times[j].filter(|&t| t != midpoint)
+    }
+
     pub(crate) fn from_snapshot(
         spec: ContractSpec,
         spot: Option<f64>,
@@ -1165,6 +1288,7 @@ impl CarryInputs {
                 || row.discount_factor.is_some()
                 || row.prepaid_forward.is_some()
                 || row.dividend_pv_step.is_some()
+                || row.dividend_ex_time.is_some()
                 || row.quote_selection != ResolvedQuoteSelection::OtmOnly
             {
                 exn::bail!(UnfoldError::invalid_input("invalid inverse carry"));
@@ -1177,7 +1301,8 @@ impl CarryInputs {
         let spot = spot.ok_or_else(|| UnfoldError::invalid_input("missing spot"))?;
         let (discounts, prepaid) = linear_columns(rows)?;
         let mut steps = Vec::with_capacity(rows.len());
-        for ((row, a), d) in rows.iter().zip(&prepaid).zip(&discounts) {
+        let mut ex_times = Vec::with_capacity(rows.len());
+        for (j, ((row, a), d)) in rows.iter().zip(&prepaid).zip(&discounts).enumerate() {
             // Smooth log forwards are affine between nodes. Discrete carry adds
             // two more extrema candidates at the dividend jump below.
             let log_forward = spot.ln() + (a.ln() - spot.ln()) - d.ln();
@@ -1186,9 +1311,31 @@ impl CarryInputs {
                 exn::bail!(UnfoldError::invalid_input("missing dividend step"));
             };
             non_negative("dividend_pv_step", pv)?;
+            if let Some(ex_time) = row.dividend_ex_time {
+                if !self.spec.is_american() {
+                    exn::bail!(UnfoldError::invalid_input(
+                        "dividend_ex_time requires a linear American spot contract"
+                    ));
+                }
+                let start = j.checked_sub(1).map_or(0.0, |i| self.times[i]);
+                let end = self.times[j];
+                let weight = (ex_time - start) / (end - start);
+                if pv == 0.0
+                    || !ex_time.is_finite()
+                    || ex_time <= MIN_DIVIDEND_EX_TIME
+                    || ex_time <= start
+                    || ex_time >= end
+                    || same_maturity(ex_time, start)
+                    || same_maturity(ex_time, end)
+                    || !(weight > 0.0 && weight < 1.0)
+                {
+                    exn::bail!(UnfoldError::invalid_input("invalid dividend_ex_time"));
+                }
+            }
             steps.push(pv);
+            ex_times.push(row.dividend_ex_time);
         }
-        let schedule = DividendSchedule::from_published(&self.times, &discounts, steps)?;
+        let schedule = DividendSchedule::from_published(&self.times, &discounts, steps, ex_times)?;
         for (j, &pv) in schedule
             .pv_steps
             .iter()
@@ -1197,26 +1344,36 @@ impl CarryInputs {
         {
             let left = j.checked_sub(1).map_or(spot, |i| prepaid[i]);
             let right = prepaid[j];
-            let DividendMidpoint {
-                time,
-                weight,
-                log_discount,
-            } = dividend_midpoint(&self.times, &discounts, j);
+            let start = j.checked_sub(1).map_or(0.0, |i| self.times[i]);
+            let midpoint = start.midpoint(self.times[j]);
+            let timing = dividend_timing(&self.times, &discounts, j, schedule.ex_times[j]);
             // Adjacent floats have no interior query. Listed times use exact nodes.
-            if weight == 0. || weight == 1. {
+            if timing.weight == 0. || timing.weight == 1. {
                 continue;
             }
-            let ratio = CarryInterval::dividend_ratio(left, right, pv);
-            positive("dividend midpoint ratio", ratio)?;
-            let smooth = CarryInterval::smooth_log_ratio(left, right, spot, weight);
-            for exponent in [weight - 1., weight] {
-                let log_a = smooth + 2. * exponent * ratio.ln();
-                if !(-log_a / time).is_finite() {
+            let smooth = CarryInterval::smooth_log_ratio(left, right, spot, timing.weight);
+            let jump = match schedule.ex_times[j] {
+                Some(t) if t != midpoint => {
+                    CarryInterval::off_midpoint_log_jump(left, right, pv, timing.weight)
+                }
+                _ => {
+                    let ratio = CarryInterval::dividend_ratio(left, right, pv);
+                    positive("dividend midpoint ratio", ratio)?;
+                    2.0 * ratio.ln()
+                }
+            };
+            non_negative("dividend log jump", jump)?;
+            for exponent in [timing.weight - 1., timing.weight] {
+                let log_a = smooth + exponent * jump;
+                if !(-log_a / timing.time).is_finite() {
                     exn::bail!(UnfoldError::invalid_input("non-finite dividend yield"));
                 }
                 let a = (spot.ln() + log_a).exp();
                 positive("dividend prepaid forward", a)?;
-                positive("dividend forward", (spot.ln() + log_a - log_discount).exp())?;
+                positive(
+                    "dividend forward",
+                    (spot.ln() + log_a - timing.log_discount).exp(),
+                )?;
             }
         }
         let mut totals = schedule.published.iter().zip(&prepaid);
@@ -1228,7 +1385,11 @@ impl CarryInputs {
     }
 
     fn restore_futures(self, spot: Option<f64>, rows: &[ExpirySnapshot]) -> Result<CarryCurve> {
-        if spot.is_some() || rows.iter().any(|e| e.dividend_pv_step.is_some()) {
+        if spot.is_some()
+            || rows
+                .iter()
+                .any(|e| e.dividend_pv_step.is_some() || e.dividend_ex_time.is_some())
+        {
             exn::bail!(UnfoldError::invalid_input("unexpected spot or dividend"));
         }
         let (discounts, prepaid) = linear_columns(rows)?;
@@ -1418,8 +1579,16 @@ mod tests {
 
     #[test]
     fn dividend_verification_tracks_both_sides_of_publication() {
-        let schedule =
-            |pv| DividendSchedule::new(&[0.25, 0.5], &[0.99, 0.98], vec![pv, 1.], 100.).unwrap();
+        let schedule = |pv| {
+            DividendSchedule::new(
+                &[0.25, 0.5],
+                &[0.99, 0.98],
+                vec![pv, 1.],
+                vec![None; 2],
+                100.,
+            )
+            .unwrap()
+        };
         let below = schedule(0.0499);
         let at = schedule(0.05);
         let above = schedule(0.0501);
@@ -1520,6 +1689,7 @@ mod tests {
             &[0.25, 0.50, 0.75, 1.0],
             &[0.98, 0.96, 0.94, 0.92],
             vec![0.98_f64.sqrt(), 0.0, 2. * (0.96_f64 * 0.94).sqrt(), 0.0],
+            vec![None; 4],
             100.,
         )
         .unwrap();
@@ -1537,5 +1707,40 @@ mod tests {
         assert_eq!(schedule.cash_flows_before(0.25), all[..1]);
         assert_eq!(schedule.cash_flows_before(0.50), all[..1]);
         assert_eq!(schedule.cash_flows_before(0.75), all);
+    }
+
+    #[test]
+    fn off_midpoint_log_jump_matches_midpoint_formula_and_exact_pv_step() {
+        for (left, right, pv) in [
+            (100.0, 98.5, 1.5),
+            (100.0, 96.0, 0.001),
+            (100.0, 50.0, 40.0),
+            (100.0, 102.0, 2.0),
+        ] {
+            let closed = 2.0 * CarryInterval::dividend_ratio(left, right, pv).ln();
+            let solved = CarryInterval::off_midpoint_log_jump(left, right, pv, 0.5);
+            assert_abs_diff_eq!(solved, closed, epsilon = 1e-13 * (1.0 + closed));
+        }
+
+        for a in [1e-25, 1e-12, 1e-8, 0.05, 0.12, 0.88, 0.99, 1.0 - 1e-8] {
+            for (left, right, pv) in [
+                (100.0, 98.0, 1e-6),
+                (100.0, 97.5, 2.0),
+                (100.0, 60.0, 35.0),
+                (100.0, 100.0, 95.0),
+            ] {
+                let z = CarryInterval::off_midpoint_log_jump(left, right, pv, a);
+                assert!(z.is_finite() && z > 0.0, "a={a}, pv={pv}, z={z}");
+                let smooth = blend_log_discount(left.ln(), right.ln(), a);
+                let before = (smooth + a * z).exp();
+                let after = (smooth + (a - 1.0) * z).exp();
+                assert_abs_diff_eq!(before - after, pv, epsilon = 1e-11 * (left + pv));
+                if a > 1e-3 && a < 1.0 - 1e-3 {
+                    let slope_before = (before.ln() - left.ln()) / a;
+                    let slope_after = (right.ln() - after.ln()) / (1.0 - a);
+                    assert_abs_diff_eq!(slope_before, slope_after, epsilon = 1e-11);
+                }
+            }
+        }
     }
 }
