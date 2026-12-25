@@ -466,7 +466,7 @@ impl Surface {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::spline_qp::tests::load_fixture;
+    use crate::test_support::load_fixture;
 
     #[test]
     fn nonfinite_values_never_become_json_null() -> crate::Result<()> {

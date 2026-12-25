@@ -1,0 +1,362 @@
+// Copyright 2026 Everett Labs Developers
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+use super::*;
+use crate::ContractSpec;
+use crate::ExerciseStyle::American;
+use crate::ExpiryQuotes;
+use crate::OptionChain;
+use crate::OptionKind::Call;
+use crate::OptionKind::Put;
+use crate::PremiumStyle::FuturesStyle;
+use crate::PremiumStyle::Upfront;
+use crate::Quote;
+use crate::QuoteSelection::OtmOnly;
+
+fn input(style: crate::PremiumStyle, tick: f64, quotes: Vec<Quote>) -> OptionChain {
+    let mut expiry = ExpiryQuotes::new(1., quotes);
+    expiry.public_forward = Some(100.);
+    let spec = ContractSpec::linear_futures(American, style);
+    OptionChain::new(spec, tick, vec![expiry])
+}
+
+#[test]
+fn contrast_needs_six_pairs_and_finds_adjacent_outliers_in_either_order() -> Result<()> {
+    let mut quotes = vec![];
+    for k in [95., 97., 99., 101., 103., 105.] {
+        let c = 108. - k + if k == 99. || k == 101. { 0.5 } else { 0. };
+        quotes.extend([
+            Quote::call(k, c - 0.01, c + 0.01),
+            Quote::put(k, 7.99, 8.01),
+        ]);
+    }
+    for n in [5, 6] {
+        let mut data = OptionChain::new(
+            ContractSpec::linear_spot(American),
+            0.01,
+            vec![ExpiryQuotes::new(0.5, quotes[..2 * n].to_vec())],
+        );
+        let scores = contrast(&data.prepare()?, 0);
+        let rows = &mut data.expiries[0].quotes;
+        assert_eq!(scores.len(), rows.len());
+        for (q, &score) in rows.iter().zip(&scores) {
+            assert_eq!(
+                score.score > 0.,
+                n == 6 && (q.strike == 99. || q.strike == 101.),
+                "{scores:?}"
+            );
+        }
+        rows.reverse();
+        assert!(contrast(&data.prepare()?, 0).iter().rev().eq(&scores));
+    }
+    Ok(())
+}
+
+#[test]
+fn screen_only_drops_bids_strictly_above_two_buffered_bounds() -> Result<()> {
+    let rejected = |bid, asks: &[(f64, f64)], negative| -> Result<bool> {
+        let call = Quote::call(100., bid, bid + 0.25);
+        let mut quotes = vec![call, Quote::put(100., 5., 5.25)];
+        quotes.extend(asks.iter().map(|&(k, a)| Quote::ask_only(Call, k, a)));
+        let data = input(Upfront, 0.125, quotes);
+        let chain = data.prepare()?;
+        let mut cfg = FitConfig::default();
+        cfg.carry.allow_negative_rates = negative;
+        let (book, _) = prepare(&chain, &cfg)?;
+        assert_eq!(chain.rows[0].bid.unwrap().value(), bid);
+        let prices = |r: &Row| (r.bid.map(|p| p.value()), r.ask.map(|p| p.value()));
+        assert_eq!(prices(&book.rows[0]).1, Some(bid + 0.25));
+        assert_eq!(book.rows.len(), chain.rows.len());
+        for (row, original) in book.rows[1..].iter().zip(&chain.rows[1..]) {
+            assert_eq!(prices(row), prices(original));
+        }
+        Ok(book.rows[0].bid.is_none())
+    };
+    // Four ticks and the quoted width allow 0.75 above either bound.
+    let chord = [(98., 6.), (102., 4.)];
+    assert!(!rejected(5.75, &chord, false)?);
+    assert!(rejected(5.875, &chord, false)?);
+    let vertical = [(98., 5.), (96., 6.)];
+    assert!(!rejected(6.75, &vertical, false)?);
+    assert!(rejected(6.875, &vertical, false)?);
+    assert!(!rejected(6.875, &vertical[..1], false)?);
+    // Both asks imply 12 at unit discount. The 1y upper bound permits 12.51.
+    let steep = [(110., 2.), (111., 1.)];
+    assert!(!rejected(13.25, &steep, true)?);
+    assert!(rejected(13.375, &steep, true)?);
+    assert!(rejected(13.25, &steep, false)?);
+    Ok(())
+}
+
+#[test]
+fn only_a_tradable_pair_admits_the_itm_ask_for_otm_screening() -> Result<()> {
+    let cfg = FitConfig {
+        quote_selection: OtmOnly,
+        ..FitConfig::default()
+    };
+    for (put, survives) in [
+        (Quote::ask_only(Put, 99., 3.), true),
+        (Quote::bid_only(Put, 99., 3.), false),
+    ] {
+        let quotes = vec![
+            Quote::ask_only(Call, 99., 4.),
+            put,
+            Quote::call(101., 5., 5.1),
+            Quote::ask_only(Call, 103., 4.),
+        ];
+        let data = input(Upfront, 0.01, quotes.clone());
+        let chain = data.prepare()?;
+        let (book, _) = prepare(&chain, &cfg)?;
+        assert_eq!(book.rows[2].bid.is_some(), survives);
+        let margined = input(FuturesStyle, 0.01, quotes);
+        let chain = margined.prepare()?;
+        let unscreened = crate::carry::estimate_carry(&chain, &cfg.carry)?;
+        let (book, carry) = prepare(&chain, &cfg)?;
+        assert_eq!(book.rows[2].bid.unwrap().value(), 5.);
+        assert_eq!(carry.interpolate(1.)?, unscreened.interpolate(1.)?);
+    }
+    Ok(())
+}
+
+#[test]
+fn spot_screening_is_invariant_to_quote_order() -> Result<()> {
+    // Put(98) has an impossible bid and shares strike 98 with Call(98).
+    // Call(100) fails its chord against (Call(98), Call(102)) only while
+    // Call(98) still reads as paired. Screening must evaluate every row
+    // against the unmutated book so quote order cannot change the outcome.
+    let mut quotes = vec![
+        Quote::put(96., 1., 1.02),
+        Quote::put(98., 10., 10.02),
+        Quote::call(98., 4., 4.02),
+        Quote::put(100., 3., 3.02),
+        Quote::call(100., 3.60, 3.62),
+        Quote::call(102., 2., 2.02),
+        Quote::put(102., 4., 4.02),
+    ];
+    let cfg = FitConfig::default();
+    let run = |quotes: Vec<Quote>| -> Result<Vec<_>> {
+        let mut data = OptionChain::new(
+            ContractSpec::linear_spot(American),
+            0.01,
+            vec![ExpiryQuotes::new(0.5, quotes)],
+        );
+        data.spot_ref = Some(100.);
+        let chain = data.prepare()?;
+        let (book, _) = prepare(&chain, &cfg)?;
+        let mut rows: Vec<_> = book
+            .rows
+            .iter()
+            .map(|r| {
+                (
+                    r.kind,
+                    r.strike,
+                    r.bid.map(|p| p.value()),
+                    r.ask.map(|p| p.value()),
+                )
+            })
+            .collect();
+        rows.sort_by(|a, b| {
+            a.1.total_cmp(&b.1)
+                .then_with(|| (a.0 == Put).cmp(&(b.0 == Put)))
+        });
+        Ok(rows)
+    };
+    let forward = run(quotes.clone())?;
+    quotes.reverse();
+    let reversed = run(quotes)?;
+    assert_eq!(forward, reversed);
+    for &(kind, strike, bid, _) in &forward {
+        let dropped = (kind == Put && strike == 98.) || (kind == Call && strike == 100.);
+        assert_eq!(bid.is_none(), dropped, "{kind:?} {strike}: {forward:?}");
+    }
+    Ok(())
+}
+
+fn pilot() -> Result<Surface> {
+    let quotes = vec![Quote::call(100., 3.95, 4.05)];
+    Ok(crate::unfold(&input(Upfront, 0.01, quotes))?.surface)
+}
+
+fn weights(pilot: &Surface, tick: f64, quotes: Vec<Quote>) -> Result<Vec<f64>> {
+    let data = input(Upfront, tick, quotes);
+    let chain = data.prepare()?;
+    let cfg = SplineConfig {
+        noise_floor_vp: 0.,
+        ..SplineConfig::default()
+    };
+    reliability(&chain, &cfg, pilot, &vec![true; chain.rows.len()], &[])
+}
+
+#[test]
+fn unpaired_itm_quotes_need_a_conflicting_opposite_vertical() -> Result<()> {
+    let pilot = pilot()?;
+    let pricer = pilot.expiry(0).unwrap().pricer();
+    for (kind, k) in [(Call, 99.), (Put, 101.)] {
+        let p = pricer.price(kind, k)?;
+        type Spread = fn(f64, f64, f64) -> Quote;
+        let (itm, opposite): (Spread, Spread) = match kind {
+            Call => (Quote::call, Quote::put),
+            Put => (Quote::put, Quote::call),
+        };
+        let target = itm(k, p - 0.01, p + 0.01);
+        assert_eq!(weights(&pilot, 0.01, vec![target.clone()])?, [1.]);
+        let weight = |mid: f64| -> Result<f64> {
+            let other = opposite(100., mid - 0.01, mid + 0.01);
+            Ok(weights(&pilot, 0.01, vec![target.clone(), other])?[0])
+        };
+        assert_eq!(weight(p - 0.5)?, 1.);
+        assert!(weight(p + 10.)? < 0.1);
+    }
+    Ok(())
+}
+
+#[test]
+fn adjacent_misses_retain_relative_weight_even_when_tick_ratios_overflow() -> Result<()> {
+    let pilot = pilot()?;
+    let pricer = pilot.expiry(0).unwrap().pricer();
+    let bid = |k| -> Result<Quote> { Ok(Quote::bid_only(Call, k, pricer.price(Call, k)? + 1.)) };
+    let quotes = vec![bid(101.)?, bid(102.)?, bid(103.)?];
+    for (tick, expected) in [(1e-308, 9. / 13.), (1e-310, 9. / 13.), (1., 8.5 / 9.5)] {
+        let w = weights(&pilot, tick, quotes.clone())?;
+        assert_eq!(w.len(), 3);
+        assert!(w.iter().all(|&value| (value - expected).abs() < 1e-12));
+    }
+    Ok(())
+}
+
+#[test]
+fn parity_only_penalizes_the_rich_leg_outside_three_scales() -> Result<()> {
+    let quotes = vec![Quote::call(100., 3.95, 4.05)];
+    let cfg = FitConfig {
+        quote_selection: crate::QuoteSelection::All,
+        ..FitConfig::default()
+    };
+    let pilot = crate::unfold_with(&input(Upfront, 0.01, quotes), &cfg)?.surface;
+    let pricer = pilot.expiry(0).unwrap().pricer();
+    let pairs = |extra| -> Result<Vec<Quote>> {
+        let mut quotes = vec![];
+        for k in [100., 80., 88., 99., 101.] {
+            let shared = if k <= 88. { 0.10 } else { 0. };
+            let c = pricer.price(Call, k)? + shared + if k == 100. { extra } else { 0. };
+            let p = pricer.price(Put, k)? + shared;
+            quotes.push(Quote::call(k, c - 0.05, c + 0.05));
+            quotes.push(Quote::put(k, p - 0.05, p + 0.05));
+        }
+        Ok(quotes)
+    };
+    // At strike 100, three scales are about 0.1082 with a one-cent tick.
+    let inside = weights(&pilot, 0.01, pairs(0.107)?)?;
+    let mut quotes = pairs(0.109)?;
+    let outside = weights(&pilot, 0.01, quotes.clone())?;
+    assert!(inside[0] > 0.8 && outside[0] < 0.3);
+    assert_eq!(outside[1], 1.);
+    assert!(outside[2..].iter().all(|&w| w > 0.8));
+    assert!(weights(&pilot, 0.01, quotes[..8].to_vec())?[0] > 0.8);
+    quotes.reverse();
+    let shuffled = weights(&pilot, 0.01, quotes)?;
+    assert!(shuffled.iter().rev().eq(&outside));
+
+    // A wide call spread contains the pilot. Its midpoint must not
+    // turn a one-tick put miss into a large parity penalty.
+    let c = pricer.price(Call, 100.)?;
+    let p = pricer.price(Put, 100.)?;
+    let mut quotes = vec![
+        Quote::call(100., c - 0.01, c + 0.41),
+        Quote::put(100., p + 0.01, p + 0.03),
+    ];
+    for k in [96., 98., 102., 104.] {
+        let c = pricer.price(Call, k)?;
+        let p = pricer.price(Put, k)?;
+        quotes.push(Quote::call(k, c - 0.01, c + 0.01));
+        quotes.push(Quote::put(k, p - 0.01, p + 0.01));
+    }
+    let wide = weights(&pilot, 0.01, quotes)?;
+    assert_eq!(wide[0], 1.);
+    assert!(wide[1] > 0.8, "{wide:?}");
+    Ok(())
+}
+
+#[test]
+fn dynamic_weights_apply_opposite_before_wide_gain_and_preserve_local_downweight() -> Result<()> {
+    let pilot = pilot()?;
+    let pricer = pilot.expiry(0).unwrap().pricer();
+    let carry = pilot.carry();
+    // 1. Conflicting unpaired ITM call (opposite_weight << 1) must be
+    // attenuated before transfer_wide rather than amplified by 97x first.
+    let c99 = pricer.price(Call, 99.)?;
+    let p100 = pricer.price(Put, 100.)?;
+    let data = input(
+        Upfront,
+        0.01,
+        vec![
+            Quote::call(99., c99 - 0.5, c99 + 0.5),
+            Quote::put(100., p100 + 9.5, p100 + 10.5),
+        ],
+    );
+    let chain = data.prepare()?;
+    let scores = contrast(&chain, 0);
+    let priced = vec![(0, c99, 0.5), (1, p100, 0.5)];
+    let w = dynamic_expiry_weights(&chain, 0, &pilot, false, &scores, &priced, (carry, 0.));
+    // Without opposite_weight before transfer_wide, conf = 1 -> gain = 97
+    // -> weight ~ 7.2 and center_scale ~ 1e-4.
+    assert!(
+        w[0].0 < 0.2 && w[0].1 > 0.2,
+        "expected opposite conflict attenuated before wide transfer, got {:?}",
+        w[0]
+    );
+
+    // 2. Contrast with fraction < 0.25 must multiply (by 1.0), never clobbering
+    // prior local-residual downweighting on a locally outlying put.
+    let mut quotes = vec![];
+    for k in [94., 96., 98., 100., 102., 104., 106.] {
+        let c = pricer.price(Call, k)? + if k == 100. { 2.0 } else { 0. };
+        let p = pricer.price(Put, k)? + if k == 100. { 0.15 } else { 0. };
+        quotes.push(Quote::call(k, c - 0.01, c + 0.01));
+        quotes.push(Quote::put(k, p - 0.01, p + 0.01));
+    }
+    let data = input(Upfront, 0.01, quotes);
+    let chain = data.prepare()?;
+    let scores = contrast(&chain, 0);
+    assert!(scores[6].score > 3., "expected high contrast score");
+    let priced = (0..chain.rows.len())
+        .map(|i| {
+            let r = &chain.rows[i];
+            let v = pricer.price(r.kind, r.strike).unwrap();
+            (i, v, 0.01_f64.hypot(0.01))
+        })
+        .collect::<Vec<_>>();
+    let w = dynamic_expiry_weights(&chain, 0, &pilot, false, &scores, &priced, (carry, 0.));
+    // Put at K=100 has local miss ~0.14 / 0.014 = 10 -> local weight ~ 0.06 << 1.
+    assert!(w[7].0 < 0.2, "contrast clobbered local weight: {:?}", w[7]);
+
+    // 3. Subnormal tick must never produce NaN in level^2 / (level^2 + support).
+    let tiny_input = input(
+        Upfront,
+        1e-310,
+        vec![Quote::call(100., c99 - 0.01, c99 + 0.01)],
+    );
+    let tiny = tiny_input.prepare()?;
+    let scores = contrast(&tiny, 0);
+    let w = dynamic_expiry_weights(
+        &tiny,
+        0,
+        &pilot,
+        false,
+        &scores,
+        &[(0, c99, 0.01)],
+        (carry, 1.),
+    );
+    assert!(w[0].0.is_finite() && w[0].1.is_finite() && w[0].2.is_finite());
+    Ok(())
+}

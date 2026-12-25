@@ -14,7 +14,53 @@
 
 //! Workspace integration test harness for `unfold-core`.
 
+pub mod spot;
+
 use std::f64::consts::SQRT_2;
+use std::fs;
+use std::path::Path;
+use std::path::PathBuf;
+
+use serde::Deserialize;
+use unfold_core::Fit;
+use unfold_core::OptionChain;
+
+/// Convenience result alias for integration tests that mix error types.
+pub type TestResult<T = ()> = std::result::Result<T, Box<dyn std::error::Error>>;
+
+/// Path to the workspace `fixtures/` directory.
+pub fn fixtures_dir() -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .expect("tests-integration has workspace root parent")
+        .join("fixtures")
+}
+
+/// Load the input [`OptionChain`] for a named fixture under `fixtures/{name}.json`.
+pub fn load_fixture(name: &str) -> OptionChain {
+    #[derive(Deserialize)]
+    struct FixtureFile {
+        input: OptionChain,
+    }
+
+    let path = fixtures_dir().join(format!("{name}.json"));
+    let bytes = fs::read(&path)
+        .unwrap_or_else(|err| panic!("failed to read fixture {}: {err}", path.display()));
+    let fixture: FixtureFile = serde_json::from_slice(&bytes)
+        .unwrap_or_else(|err| panic!("failed to parse fixture {}: {err}", path.display()));
+    fixture.input
+}
+
+/// Assert that a fit's audit passed, including calendar checks when pairs were checked.
+pub fn assert_audit_passed(fit: &Fit) {
+    let audit = fit.audit.as_ref().expect("fit should include an audit");
+    assert!(audit.passed, "{audit:?}");
+    if let Some(cal) = audit.calendar {
+        if cal.checked_pairs > 0 {
+            assert_eq!(cal.passed, Some(true), "{audit:?}");
+        }
+    }
+}
 
 /// Independent Black-76 reference for generating quotes and checking IV round trips.
 /// Prices are in units of the prepaid forward, with `x = K/F` and `w = IV² T`.

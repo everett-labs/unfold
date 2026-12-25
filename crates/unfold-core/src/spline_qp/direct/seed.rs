@@ -528,22 +528,6 @@ fn corroborated(mut drops: Vec<(f64, f64)>) -> bool {
         && drops.iter().map(|&p| gain(p, h)).sum::<f64>() > 0.5
 }
 
-#[cfg(test)]
-#[test]
-fn mixed_spreads_require_corroboration_without_the_largest_gain() {
-    // The wide strike has the largest standardized drop (1.6), but gains
-    // only 0.48 at the median jump. The second tight strike gains 0.70.
-    let tight = (0.11, 0.10);
-    let strongest = (0.12, 0.10);
-    let wide = (0.40, 0.25);
-    // Deleting the wide strike would leave two gains above 0.5 at 0.115.
-    for (v, w) in [tight, strongest] {
-        assert!(huber(v / w) - huber((v - 0.115) / w) > 0.5);
-    }
-    assert!(!corroborated(vec![tight, strongest, wide]));
-    assert!(corroborated(vec![tight, strongest, wide, (0.13, 0.10)]));
-}
-
 fn crossings(
     chain: &PreparedChain<'_>,
     raw: &CarryCurve,
@@ -851,21 +835,40 @@ pub(super) fn spot_seed(
 }
 
 #[cfg(test)]
-#[test]
-fn forward_cap_never_pushes_discounts_below_their_bounds() {
-    let times = [0.1, 0.3, 0.5];
-    let bounds = [(0.99, 1.), (0.97, 1.), (0.95, 1.)];
-    let mut f = [140.; 3];
-    let mut d = [0.9, 1.1, 0.8];
-    clamp_feasible(100., &mut f, &mut d, &times, &bounds, true);
-    assert_eq!(d, [0.99, 0.99, 0.95]);
-    for j in 0..3 {
-        assert_eq!(f[j], CarryCurve::caps(times[j]).0 * 100. / d[j]);
+mod tests {
+    use super::*;
+
+    #[test]
+    fn mixed_spreads_require_corroboration_without_the_largest_gain() {
+        // The wide strike has the largest standardized drop (1.6), but gains
+        // only 0.48 at the median jump. The second tight strike gains 0.70.
+        let tight = (0.11, 0.10);
+        let strongest = (0.12, 0.10);
+        let wide = (0.40, 0.25);
+        // Deleting the wide strike would leave two gains above 0.5 at 0.115.
+        for (v, w) in [tight, strongest] {
+            assert!(huber(v / w) - huber((v - 0.115) / w) > 0.5);
+        }
+        assert!(!corroborated(vec![tight, strongest, wide]));
+        assert!(corroborated(vec![tight, strongest, wide, (0.13, 0.10)]));
     }
 
-    let mut f = [140.; 3];
-    let mut d = [0.9, 1.1, 0.8];
-    clamp_feasible(100., &mut f, &mut d, &times, &bounds, false);
-    assert_eq!(d, [0.99, 1., 0.95]);
-    assert_eq!(f, [140.; 3]);
+    #[test]
+    fn forward_cap_never_pushes_discounts_below_their_bounds() {
+        let times = [0.1, 0.3, 0.5];
+        let bounds = [(0.99, 1.), (0.97, 1.), (0.95, 1.)];
+        let mut f = [140.; 3];
+        let mut d = [0.9, 1.1, 0.8];
+        clamp_feasible(100., &mut f, &mut d, &times, &bounds, true);
+        assert_eq!(d, [0.99, 0.99, 0.95]);
+        for j in 0..3 {
+            assert_eq!(f[j], CarryCurve::caps(times[j]).0 * 100. / d[j]);
+        }
+
+        let mut f = [140.; 3];
+        let mut d = [0.9, 1.1, 0.8];
+        clamp_feasible(100., &mut f, &mut d, &times, &bounds, false);
+        assert_eq!(d, [0.99, 1., 0.95]);
+        assert_eq!(f, [140.; 3]);
+    }
 }

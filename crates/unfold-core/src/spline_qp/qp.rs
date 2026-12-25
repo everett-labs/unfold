@@ -657,113 +657,118 @@ impl Qp {
     }
 }
 
-#[test]
-fn regularizer_measures_change_from_before_mandatory_moves() {
-    let mut qp = Qp::default();
-    let (x, y) = (qp.var(), qp.var());
-    let fixed = Row::fixed_step(0.5);
-    assert!(!fixed.has_terms());
-    let moved = x.clone() + (fixed - y.clone()) * 2.;
-    assert!(moved.has_terms());
-    qp.cost(&moved, 3.);
-    qp.penalty(Row::constant(2.) + moved, 4.);
-    qp.wing_penalty(Row::constant(1.) - x, 5.);
-    qp.wing_penalty(y - Row::constant(1.), 6.);
-    let change = qp.regularizer();
-    let slack = qp.var();
-    qp.penalty(slack, 100.);
+#[cfg(test)]
+mod tests {
+    use super::*;
 
-    let baseline = 4. * 2_f64.powi(2) + 5.;
-    for (a, b) in [(0_f64, 0_f64), (2., 1.5), (-1., 0.5)] {
-        let z = a + 2. * (0.5 - b);
-        let (l, r) = ((1. - a).max(0.), (b - 1.).max(0.));
-        let cost = 3. * z + 4. * (2. + z).powi(2) + 5. * l * l + 6. * r * r;
-        assert_eq!(change(&[a, b, l, r, 1.]), cost - baseline);
-    }
-
-    for (accepted, step, slack, expected) in [(1., 2., 0., -5.), (-1., -2., 1., 5.)] {
+    #[test]
+    fn regularizer_measures_change_from_before_mandatory_moves() {
         let mut qp = Qp::default();
-        qp.wing_penalty(Row::constant(accepted) - Row::fixed_step(step), 5.);
-        assert_eq!(qp.regularizer()(&[slack]), expected);
-    }
-}
+        let (x, y) = (qp.var(), qp.var());
+        let fixed = Row::fixed_step(0.5);
+        assert!(!fixed.has_terms());
+        let moved = x.clone() + (fixed - y.clone()) * 2.;
+        assert!(moved.has_terms());
+        qp.cost(&moved, 3.);
+        qp.penalty(Row::constant(2.) + moved, 4.);
+        qp.wing_penalty(Row::constant(1.) - x, 5.);
+        qp.wing_penalty(y - Row::constant(1.), 6.);
+        let change = qp.regularizer();
+        let slack = qp.var();
+        qp.penalty(slack, 100.);
 
-#[test]
-fn equilibrated_solve_preserves_constrained_optimum() -> Result<()> {
-    let mut qp = Qp::default();
-    let (a, b) = (qp.var() * 1e3, qp.var() * 1e-3);
-    qp.penalty(a.clone() + b.clone() - Row::constant(5.), 1.);
-    qp.penalty(a.clone() - b.clone() - Row::constant(0.5), 2.);
-    qp.le(a + b * 3., Row::constant(5.));
-    // At (2, 1) the gradient is -2 times the active constraint normal.
-    let mut coupled = qp.clone();
-    coupled.coupled = true;
-    for x in [
-        qp.solve(1e-9)?.0,
-        coupled.solve(1e-9)?.0,
-        qp.equilibrated(1e-9)?.0,
-    ] {
-        approx::assert_abs_diff_eq!(x[0] * 1e3, 2., epsilon = 1e-6);
-        approx::assert_abs_diff_eq!(x[1] * 1e-3, 1., epsilon = 1e-6);
-    }
-    Ok(())
-}
+        let baseline = 4. * 2_f64.powi(2) + 5.;
+        for (a, b) in [(0_f64, 0_f64), (2., 1.5), (-1., 0.5)] {
+            let z = a + 2. * (0.5 - b);
+            let (l, r) = ((1. - a).max(0.), (b - 1.).max(0.));
+            let cost = 3. * z + 4. * (2. + z).powi(2) + 5. * l * l + 6. * r * r;
+            assert_eq!(change(&[a, b, l, r, 1.]), cost - baseline);
+        }
 
-#[test]
-fn sparse_assembly_matches_clarabel_triplets() {
-    let compare = |m, n, entries: &Entries| {
-        let Entries { rows, cols, values } = entries.clone();
-        let expected = CscMatrix::new_from_triplets(m, n, rows, cols, values);
-        assert_eq!(entries.matrix(m, n), expected);
-    };
-    let mut shuffled = Entries {
-        rows: vec![3, 2, 3, 0, 2, 3, 2, 0],
-        cols: vec![2, 2, 0, 2, 2, 2, 2, 0],
-        values: vec![4., 1e16, 1., 5., 1. / 3., -4., -1e16, 2.],
-    };
-    compare(4, 5, &shuffled);
-    // Cancel the large terms at (2, 2) before adding the fraction.
-    shuffled.values.swap(4, 6);
-    compare(4, 5, &shuffled);
-    shuffled.rows.reverse();
-    shuffled.cols.reverse();
-    shuffled.values.reverse();
-    compare(4, 5, &shuffled);
-    for (m, n) in [(0, 0), (0, 3), (3, 0), (3, 4)] {
-        compare(m, n, &Entries::default());
+        for (accepted, step, slack, expected) in [(1., 2., 0., -5.), (-1., -2., 1., 5.)] {
+            let mut qp = Qp::default();
+            qp.wing_penalty(Row::constant(accepted) - Row::fixed_step(step), 5.);
+            assert_eq!(qp.regularizer()(&[slack]), expected);
+        }
     }
-}
 
-#[test]
-fn probe_enforces_hard_inequalities_for_non_negative_steep_wing_prices() -> Result<()> {
-    // Force an interior spline density constraint tightly active with a steep
-    // wing target so an overly loose hard-inequality tolerance would allow a
-    // negative interior European call or put price.
-    let knots = vec![0.5, 0.7, 0.85, 0.95, 1.0, 1.05, 1.15, 1.3, 1.6];
-    let mut qp = Qp::default();
-    let basis = super::spline::Basis::new(&mut qp, knots, 2., 2.);
-    let mut loss = vec![];
-    for &(x, target) in &[
-        (0.75, 0.25001),
-        (0.90, 0.10001),
-        (1.00, 0.005),
-        (1.10, 1e-6),
-        (1.25, 1e-9),
-    ] {
-        let r = (basis.call(x) - Row::constant(target)) * 1e4;
-        loss.push((r.clone(), 1.));
-        loss.push((r * -1., 1.));
+    #[test]
+    fn equilibrated_solve_preserves_constrained_optimum() -> Result<()> {
+        let mut qp = Qp::default();
+        let (a, b) = (qp.var() * 1e3, qp.var() * 1e-3);
+        qp.penalty(a.clone() + b.clone() - Row::constant(5.), 1.);
+        qp.penalty(a.clone() - b.clone() - Row::constant(0.5), 2.);
+        qp.le(a + b * 3., Row::constant(5.));
+        // At (2, 1) the gradient is -2 times the active constraint normal.
+        let mut coupled = qp.clone();
+        coupled.coupled = true;
+        for x in [
+            qp.solve(1e-9)?.0,
+            coupled.solve(1e-9)?.0,
+            qp.equilibrated(1e-9)?.0,
+        ] {
+            approx::assert_abs_diff_eq!(x[0] * 1e3, 2., epsilon = 1e-6);
+            approx::assert_abs_diff_eq!(x[1] * 1e-3, 1., epsilon = 1e-6);
+        }
+        Ok(())
     }
-    let x = qp.probe(loss)?;
-    let curve = basis.solve(&x);
-    for i in 0..=200 {
-        let strike = 0.5 + 1.1 * f64::from(i) / 200.;
-        let call = curve.call(strike);
-        let put = call + strike - 1.;
-        assert!(
-            call >= -1e-12 && put >= -1e-12,
-            "negative European value at x={strike}: call={call}, put={put}"
-        );
+
+    #[test]
+    fn sparse_assembly_matches_clarabel_triplets() {
+        let compare = |m, n, entries: &Entries| {
+            let Entries { rows, cols, values } = entries.clone();
+            let expected = CscMatrix::new_from_triplets(m, n, rows, cols, values);
+            assert_eq!(entries.matrix(m, n), expected);
+        };
+        let mut shuffled = Entries {
+            rows: vec![3, 2, 3, 0, 2, 3, 2, 0],
+            cols: vec![2, 2, 0, 2, 2, 2, 2, 0],
+            values: vec![4., 1e16, 1., 5., 1. / 3., -4., -1e16, 2.],
+        };
+        compare(4, 5, &shuffled);
+        // Cancel the large terms at (2, 2) before adding the fraction.
+        shuffled.values.swap(4, 6);
+        compare(4, 5, &shuffled);
+        shuffled.rows.reverse();
+        shuffled.cols.reverse();
+        shuffled.values.reverse();
+        compare(4, 5, &shuffled);
+        for (m, n) in [(0, 0), (0, 3), (3, 0), (3, 4)] {
+            compare(m, n, &Entries::default());
+        }
     }
-    Ok(())
+
+    #[test]
+    fn probe_enforces_hard_inequalities_for_non_negative_steep_wing_prices() -> Result<()> {
+        // Force an interior spline density constraint tightly active with a steep
+        // wing target so an overly loose hard-inequality tolerance would allow a
+        // negative interior European call or put price.
+        let knots = vec![0.5, 0.7, 0.85, 0.95, 1.0, 1.05, 1.15, 1.3, 1.6];
+        let mut qp = Qp::default();
+        let basis = super::super::spline::Basis::new(&mut qp, knots, 2., 2.);
+        let mut loss = vec![];
+        for &(x, target) in &[
+            (0.75, 0.25001),
+            (0.90, 0.10001),
+            (1.00, 0.005),
+            (1.10, 1e-6),
+            (1.25, 1e-9),
+        ] {
+            let r = (basis.call(x) - Row::constant(target)) * 1e4;
+            loss.push((r.clone(), 1.));
+            loss.push((r * -1., 1.));
+        }
+        let x = qp.probe(loss)?;
+        let curve = basis.solve(&x);
+        for i in 0..=200 {
+            let strike = 0.5 + 1.1 * f64::from(i) / 200.;
+            let call = curve.call(strike);
+            let put = call + strike - 1.;
+            assert!(
+                call >= -1e-12 && put >= -1e-12,
+                "negative European value at x={strike}: call={call}, put={put}"
+            );
+        }
+        Ok(())
+    }
 }

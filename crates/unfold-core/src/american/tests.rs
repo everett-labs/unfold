@@ -157,7 +157,7 @@ fn quoted_pair(
 }
 
 #[test]
-fn test_american_deep_itm_put_no_calendar_ratchet() -> crate::Result<()> {
+fn american_deep_itm_put_no_calendar_ratchet() -> crate::Result<()> {
     let s0 = 100.0_f64;
     let r = 0.05_f64;
     let q = 0.008_f64;
@@ -235,7 +235,7 @@ fn test_american_deep_itm_put_no_calendar_ratchet() -> crate::Result<()> {
 }
 
 #[test]
-fn test_american_long_itm_put_immune_to_short_wing_skew() -> crate::Result<()> {
+fn american_long_itm_put_immune_to_short_wing_skew() -> crate::Result<()> {
     let s0 = 350.0_f64;
     let r = 0.05_f64;
     let q = 0.003_f64;
@@ -624,7 +624,7 @@ fn low_volatility_dividend_wings_survive_wide_spreads() -> crate::Result<()> {
 
 #[test]
 fn american_convergence_respects_a_single_finer_contract_tick() -> crate::Result<()> {
-    let mut chain = crate::spline_qp::tests::load_fixture("syn_american_discrete_div");
+    let mut chain = crate::test_support::load_fixture("syn_american_discrete_div");
     // Unpaired and deep ITM, this put affects verification without supplying a smile target.
     let last = chain.expiries.len() - 1;
     chain.expiries[last]

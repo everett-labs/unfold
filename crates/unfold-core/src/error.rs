@@ -174,7 +174,7 @@ mod tests {
     }
 
     #[test]
-    fn test_exn_preserves_kind_and_context_tree() {
+    fn exn_preserves_kind_and_context_tree() {
         let err = inner()
             .at_expiries([4, 1, 4])
             .with_context(|| "carry estimation failed".to_string())

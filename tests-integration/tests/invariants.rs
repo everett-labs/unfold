@@ -14,11 +14,9 @@
 
 //! Refitting after changes of units, input order and delivery grouping.
 
-use std::fs;
-use std::path::Path;
-
 use approx::assert_relative_eq;
-use serde::Deserialize;
+use tests_integration::TestResult;
+use tests_integration::load_fixture;
 use tests_integration::reference_call;
 use unfold_core::ContractSpec;
 use unfold_core::ExerciseStyle::American;
@@ -38,8 +36,6 @@ use unfold_core::score_quotes;
 use unfold_core::unfold;
 use unfold_core::unfold_with;
 
-type TestResult<T = ()> = Result<T, Box<dyn std::error::Error>>;
-
 const GRID: [f64; 7] = [0.9, 0.95, 0.975, 1.0, 1.025, 1.05, 1.1];
 
 const CASES: [(&str, Option<PremiumStyle>); 7] = [
@@ -53,12 +49,7 @@ const CASES: [(&str, Option<PremiumStyle>); 7] = [
 ];
 
 fn fixture(name: &str, american_futures: Option<PremiumStyle>) -> TestResult<OptionChain> {
-    #[derive(Deserialize)]
-    struct Fixture {
-        input: OptionChain,
-    }
-    let path = Path::new(env!("CARGO_MANIFEST_DIR")).join(format!("../fixtures/{name}.json"));
-    let mut chain = serde_json::from_slice::<Fixture>(&fs::read(path)?)?.input;
+    let mut chain = load_fixture(name);
     assert!(
         chain.expiries.len() >= 3,
         "{name} needs at least three expiries"

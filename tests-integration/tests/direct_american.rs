@@ -12,17 +12,38 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-#[path = "support/spot.rs"]
-mod spot;
+//! Direct American spot and futures joint-fit integration tests.
 
 use approx::assert_abs_diff_eq;
-use spot::*;
+use tests_integration::assert_audit_passed;
 use tests_integration::reference_call;
-use unfold_core::ExerciseStyle::*;
-use unfold_core::OptionKind::*;
-use unfold_core::PremiumStyle::*;
-use unfold_core::QuoteSelection::*;
-use unfold_core::*;
+use tests_integration::spot::DT;
+use tests_integration::spot::RATE;
+use tests_integration::spot::spot_book;
+use unfold_core::CarrySource;
+use unfold_core::ContractSpec;
+use unfold_core::Engine;
+use unfold_core::ErrorKind;
+use unfold_core::ExerciseStyle::American;
+use unfold_core::ExpiryQuotes;
+use unfold_core::Fit;
+use unfold_core::FitConfig;
+use unfold_core::OptionChain;
+use unfold_core::OptionKind;
+use unfold_core::OptionKind::Call;
+use unfold_core::OptionKind::Put;
+use unfold_core::PremiumStyle::FuturesStyle;
+use unfold_core::PremiumStyle::Upfront;
+use unfold_core::Quote;
+use unfold_core::QuoteSelection;
+use unfold_core::QuoteSelection::All;
+use unfold_core::QuoteSelection::ContractDefault;
+use unfold_core::QuoteSelection::OtmOnly;
+use unfold_core::Result;
+use unfold_core::audit_surface;
+use unfold_core::score_quotes;
+use unfold_core::unfold;
+use unfold_core::unfold_with;
 
 const DAILY: ContractSpec = ContractSpec::linear_futures(American, FuturesStyle);
 const UPFRONT: ContractSpec = ContractSpec::linear_futures(American, Upfront);
@@ -61,12 +82,6 @@ fn upfront(rate: f64, middle: (&str, f64, f64)) -> OptionChain {
     OptionChain::new(UPFRONT, 0.01, expiries)
 }
 
-fn check_audit(fit: &Fit) {
-    let audit = fit.audit.as_ref().unwrap();
-    assert!(audit.passed, "{audit:?}");
-    assert_eq!(audit.calendar.unwrap().passed, Some(true));
-}
-
 #[test]
 fn four_year_discount_error_costs_at_most_one_tick_at_the_outer_strikes() -> Result<()> {
     let chain = OptionChain::new(UPFRONT, 0.01, vec![expiry(("A", 100., 0.03), 4 * 800)]);
@@ -80,7 +95,7 @@ fn four_year_discount_error_costs_at_most_one_tick_at_the_outer_strikes() -> Res
 fn interleaved_deliveries_recover_carry_and_prices_in_either_quote_order() -> Result<()> {
     let mut chain = upfront(0.03, ("B", 120., 0.03));
     let fit = unfold(&chain)?;
-    check_audit(&fit);
+    assert_audit_passed(&fit);
     let calendar = fit.audit.unwrap().calendar.unwrap();
     assert_eq!((calendar.checked_pairs, calendar.skipped_pairs), (1, 2));
     let score = score_quotes(&fit.surface, &chain, 1e-4)?;
@@ -90,7 +105,7 @@ fn interleaved_deliveries_recover_carry_and_prices_in_either_quote_order() -> Re
         e.quotes.reverse();
     }
     let reversed = unfold(&chain)?;
-    check_audit(&reversed);
+    assert_audit_passed(&reversed);
     let fresh = score_quotes(&reversed.surface, &chain, 1e-4)?;
     assert_eq!(reversed.diagnostics.quote_fit, fresh);
     for (j, level) in [100., 120., 100.].into_iter().enumerate() {
@@ -132,7 +147,7 @@ fn parity_moves_shared_forward_with_a_published_calls_only_expiry() -> Result<()
     let books = vec![expiry(0.25, false), expiry(0.375, true)];
     let chain = OptionChain::new(UPFRONT, 0.01, books);
     let fit = unfold(&chain)?;
-    check_audit(&fit);
+    assert_audit_passed(&fit);
     let carry = fit.surface.carry();
     let f = carry.forwards();
     assert_abs_diff_eq!(f[0], 100., epsilon = 2. * chain.tick);
@@ -150,7 +165,7 @@ fn negative_rates_require_opt_in_with_one_or_multiple_deliveries() -> Result<()>
             let mut cfg = FitConfig::default();
             cfg.carry.allow_negative_rates = allowed;
             let fit = unfold_with(&chain, &cfg)?;
-            check_audit(&fit);
+            assert_audit_passed(&fit);
             let d = fit.surface.carry().discount_factors().unwrap();
             for (&discount, r) in d.iter().zip([rate, -0.03, rate]) {
                 assert_eq!(discount > 1., allowed && r < 0.);
@@ -264,7 +279,7 @@ fn anchoring_recovers_missing_put_prices() -> Result<()> {
     let anchored_prices = |left_vol| -> Result<_> {
         let anchor = engine.fit(&skewed(left_vol))?;
         let anchored = engine.fit_anchored(&chain, &anchor.surface)?;
-        check_audit(&anchored);
+        assert_audit_passed(&anchored);
         Ok((price(&anchor)?, price(&anchored)?))
     };
     let (low_target, low) = anchored_prices(0.35)?;
@@ -604,7 +619,7 @@ fn check_spot(
     payments: &[(usize, f64)],
     yield_rate: f64,
 ) -> Result<()> {
-    check_audit(fit);
+    assert_audit_passed(fit);
     let audit = fit.audit.as_ref().unwrap();
     let american = audit.american_calendar.as_ref().unwrap();
     let pairs = input.expiries.len() - 1;
@@ -751,7 +766,7 @@ fn spot_local_outliers_preserve_the_opposite_leg_and_neighbours() -> Result<()> 
                     check_spot(&chain, &fit, &[], 0.)?;
                     same_spot_prices(&chain, &clean, &fit, chain.tick / 5.)?;
                 } else {
-                    check_audit(&fit);
+                    assert_audit_passed(&fit);
                     same_spot_prices(&chain, &clean, &fit, 2. * chain.tick)?;
                 }
                 changed.expiries[0].quotes.reverse();
@@ -770,7 +785,7 @@ fn spot_steep_front_passes_both_calendars() -> Result<()> {
     let (front, later) = chain.expiries.split_at_mut(1);
     std::mem::swap(&mut front[0].quotes, &mut later[0].quotes);
     let fit = unfold(&chain)?;
-    check_audit(&fit);
+    assert_audit_passed(&fit);
     let american = fit.audit.unwrap().american_calendar.unwrap();
     assert_eq!(american.checked_pairs, 2);
     assert_eq!(american.passed, Some(true));
@@ -1016,7 +1031,7 @@ fn spot_wide_long_expiry_early_exercise_does_not_pull_discount_to_one() -> Resul
 
     let chain = OptionChain::new(ContractSpec::linear_spot(American), 0.01, expiries);
     let fit = unfold(&chain)?;
-    check_audit(&fit);
+    assert_audit_passed(&fit);
 
     let far = fit.surface.expiry(last).unwrap();
     let d_far = far.discount_factor().unwrap();

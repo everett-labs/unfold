@@ -530,74 +530,38 @@ fn recover_cash(
 }
 
 #[cfg(test)]
-#[test]
-fn financing_retry_reserves_cash_even_when_implied_drop_is_small() {
-    let times = [0.1, 0.3, 0.31, 0.5];
-    let pv = recover_cash(
-        &[0., 0., 0.4, 0.],
-        &[None, Some(3.), Some(0.4), None],
-        &times,
-        100.,
-        &[100., 85., 84.95, 83.],
-        &[1.; 4],
-        0.1,
-    );
-    assert_eq!(pv[2], 0.4);
-    assert_eq!(pv[3], 0.);
-    assert!((pv[1] + pv[2] - CarryCurve::caps(times[2]).1 * 100.).abs() < 1e-12);
-}
+mod tests {
+    use super::super::tests::spot;
+    use super::*;
 
-#[test]
-fn cash_polish_recovers_the_jump_without_shrinkage() -> Result<()> {
-    let times = [0.1, 0.3, 0.5, 0.8];
-    let input = super::spot_tests::chain_at_rate(&times, 0., &[(0.2, 4.)], 0.05);
-    let cfg = FitConfig::default();
-    let listed = input.prepare()?;
-    let (chain, raw) = prepare(&listed, &cfg)?;
-    let bounds = times.map(|t| cfg.carry.discount_bounds(chain.spec, t, false));
-    let seed = seed::spot_seed(&chain, &raw, &cfg, &bounds)?;
-    let selection = [ResolvedQuoteSelection::All; 4];
-    let driver = Driver::new(&chain, &cfg, &selection, &seed, &bounds, None)?;
-    let mut cuts = vec![];
-    let mut spent = 0;
-    let selected = driver.stage(
-        DividendMode::Select {
-            allowed: &seed.allowed,
-            continuous: seed.continuous,
-        },
-        seed.plateau,
-        None,
-        false,
-        &mut cuts,
-        &mut spent,
-    )?;
-    let before = super::spot_tests::cash_error(&selected.surface);
-    let full = driver.polish(selected, seed.plateau, false, &mut cuts, &mut spent)?;
-    let after = super::spot_tests::cash_error(&full.surface);
-    assert!(after < 0.05 && after < before, "{before} -> {after}");
-    super::spot_tests::check_prices(&input, &full.surface)
-}
+    #[test]
+    fn financing_retry_reserves_cash_even_when_implied_drop_is_small() {
+        let times = [0.1, 0.3, 0.31, 0.5];
+        let pv = recover_cash(
+            &[0., 0., 0.4, 0.],
+            &[None, Some(3.), Some(0.4), None],
+            &times,
+            100.,
+            &[100., 85., 84.95, 83.],
+            &[1.; 4],
+            0.1,
+        );
+        assert_eq!(pv[2], 0.4);
+        assert_eq!(pv[3], 0.);
+        assert!((pv[1] + pv[2] - CarryCurve::caps(times[2]).1 * 100.).abs() < 1e-12);
+    }
 
-#[test]
-fn debias_recertifies_after_removing_a_spurious_payment() -> Result<()> {
-    let times = [0.25, 0.5, 0.75];
-    let input = super::spot_tests::chain_at_rate(&times, 0., &[], 0.);
-    let listed = input.prepare()?;
-    let mut cfg = FitConfig::default();
-    let (chain, raw) = prepare(&listed, &cfg)?;
-    let bounds = times.map(|t| cfg.carry.discount_bounds(chain.spec, t, false));
-    let selection = [ResolvedQuoteSelection::All; 3];
-    // Seed a small payment on a flat book. Its prior influences selection,
-    // but the quotes alone cannot support it during debiasing.
-    let seed = Seed {
-        base: raw.trial(&chain, 100., vec![100.; 3], vec![1.; 3], vec![0., 0.2, 0.])?,
-        plateau: false,
-        plateau_expiries: vec![false; 3],
-        allowed: vec![false, true, false],
-        continuous: false,
-    };
-    let run = |cfg: &FitConfig, recertify: bool| -> Result<_> {
-        let driver = Driver::new(&chain, cfg, &selection, &seed, &bounds, None)?;
+    #[test]
+    fn cash_polish_recovers_the_jump_without_shrinkage() -> Result<()> {
+        let times = [0.1, 0.3, 0.5, 0.8];
+        let input = spot::chain_at_rate(&times, 0., &[(0.2, 4.)], 0.05);
+        let cfg = FitConfig::default();
+        let listed = input.prepare()?;
+        let (chain, raw) = prepare(&listed, &cfg)?;
+        let bounds = times.map(|t| cfg.carry.discount_bounds(chain.spec, t, false));
+        let seed = seed::spot_seed(&chain, &raw, &cfg, &bounds)?;
+        let selection = [ResolvedQuoteSelection::All; 4];
+        let driver = Driver::new(&chain, &cfg, &selection, &seed, &bounds, None)?;
         let mut cuts = vec![];
         let mut spent = 0;
         let selected = driver.stage(
@@ -611,120 +575,161 @@ fn debias_recertifies_after_removing_a_spurious_payment() -> Result<()> {
             &mut cuts,
             &mut spent,
         )?;
-        let events = selected.surface.carry().dividends().unwrap();
-        assert_eq!(events.len(), 1);
-        assert_eq!(events[0].latest, times[1]);
-        let fit = if recertify {
-            driver.polish(selected, seed.plateau, false, &mut cuts, &mut spent)?
-        } else {
-            // Control: stop when the event first disappears, while the
-            // optimization still permits a payment in that window.
-            let support = [None, Some(events[0].present_value), None];
-            driver.stage(
-                DividendMode::Debias(&support),
+        let before = spot::cash_error(&selected.surface);
+        let full = driver.polish(selected, seed.plateau, false, &mut cuts, &mut spent)?;
+        let after = spot::cash_error(&full.surface);
+        assert!(after < 0.05 && after < before, "{before} -> {after}");
+        spot::check_prices(&input, &full.surface)
+    }
+
+    #[test]
+    fn debias_recertifies_after_removing_a_spurious_payment() -> Result<()> {
+        let times = [0.25, 0.5, 0.75];
+        let input = spot::chain_at_rate(&times, 0., &[], 0.);
+        let listed = input.prepare()?;
+        let mut cfg = FitConfig::default();
+        let (chain, raw) = prepare(&listed, &cfg)?;
+        let bounds = times.map(|t| cfg.carry.discount_bounds(chain.spec, t, false));
+        let selection = [ResolvedQuoteSelection::All; 3];
+        // Seed a small payment on a flat book. Its prior influences selection,
+        // but the quotes alone cannot support it during debiasing.
+        let seed = Seed {
+            base: raw.trial(&chain, 100., vec![100.; 3], vec![1.; 3], vec![0., 0.2, 0.])?,
+            plateau: false,
+            plateau_expiries: vec![false; 3],
+            allowed: vec![false, true, false],
+            continuous: false,
+        };
+        let run = |cfg: &FitConfig, recertify: bool| -> Result<_> {
+            let driver = Driver::new(&chain, cfg, &selection, &seed, &bounds, None)?;
+            let mut cuts = vec![];
+            let mut spent = 0;
+            let selected = driver.stage(
+                DividendMode::Select {
+                    allowed: &seed.allowed,
+                    continuous: seed.continuous,
+                },
                 seed.plateau,
-                Some(selected),
+                None,
                 false,
                 &mut cuts,
                 &mut spent,
-            )?
+            )?;
+            let events = selected.surface.carry().dividends().unwrap();
+            assert_eq!(events.len(), 1);
+            assert_eq!(events[0].latest, times[1]);
+            let fit = if recertify {
+                driver.polish(selected, seed.plateau, false, &mut cuts, &mut spent)?
+            } else {
+                // Control: stop when the event first disappears, while the
+                // optimization still permits a payment in that window.
+                let support = [None, Some(events[0].present_value), None];
+                driver.stage(
+                    DividendMode::Debias(&support),
+                    seed.plateau,
+                    Some(selected),
+                    false,
+                    &mut cuts,
+                    &mut spent,
+                )?
+            };
+            assert!(fit.surface.carry().dividends().unwrap().is_empty());
+            Ok((fit.surface, spent))
         };
-        assert!(fit.surface.carry().dividends().unwrap().is_empty());
-        Ok((fit.surface, spent))
-    };
-    let (_, pruned) = run(&cfg, false)?;
-    let (surface, passes) = run(&cfg, true)?;
-    // The reduced model needs two feasible trials of its own.
-    assert!(passes >= pruned + 2);
-    let audit = crate::audit_surface(&surface, Some(&input), 1e-4, 0.)?;
-    assert!(audit.passed, "{audit:?}");
-    cfg.american.max_iterations = passes - 1;
-    assert!(run(&cfg, true).is_err_and(|e| e.kind() == SolverFailure));
-    Ok(())
-}
-
-#[test]
-fn wide_spread_chain_converges_promptly_under_scaled_restart() -> Result<()> {
-    // A 200-tick wide book forced onto scaled coordinates (restart = true)
-    // must keep noise-scaled trust damping and converge well within 15 passes.
-    let times = [0.1, 0.25, 0.45, 0.7, 1.0, 1.35];
-    let mut input = super::spot_tests::chain_at_rate(&times, 0.01, &[], 0.04);
-    input.spot_ref = None;
-    for expiry in &mut input.expiries {
-        for q in &mut expiry.quotes {
-            if let (Some(b), Some(a)) = (q.bid, q.ask) {
-                let mid = b.midpoint(a);
-                q.bid = Some((mid - 1.).max(0.01));
-                q.ask = Some(mid + 1.);
-            }
-        }
+        let (_, pruned) = run(&cfg, false)?;
+        let (surface, passes) = run(&cfg, true)?;
+        // The reduced model needs two feasible trials of its own.
+        assert!(passes >= pruned + 2);
+        let audit = crate::audit_surface(&surface, Some(&input), 1e-4, 0.)?;
+        assert!(audit.passed, "{audit:?}");
+        cfg.american.max_iterations = passes - 1;
+        assert!(run(&cfg, true).is_err_and(|e| e.kind() == SolverFailure));
+        Ok(())
     }
-    let listed = input.prepare()?;
-    let cfg = FitConfig::default();
-    let (chain, raw) = prepare(&listed, &cfg)?;
-    let bounds = times.map(|t| cfg.carry.discount_bounds(chain.spec, t, false));
-    let seed = seed::spot_seed(&chain, &raw, &cfg, &bounds)?;
-    let selection = [ResolvedQuoteSelection::All; 6];
-    let driver = Driver::new(&chain, &cfg, &selection, &seed, &bounds, None)?;
-    let mut cuts = vec![];
-    let mut spent = 0;
-    let fit = driver.stage(
-        DividendMode::Select {
-            allowed: &seed.allowed,
-            continuous: seed.continuous,
-        },
-        seed.plateau,
-        None,
-        true,
-        &mut cuts,
-        &mut spent,
-    )?;
-    assert!(
-        spent <= 15,
-        "scaled restart on 200-tick wide chain took {spent} iterations"
-    );
-    let audit = crate::audit_surface(&fit.surface, Some(&input), 1e-4, 0.)?;
-    assert!(audit.passed, "{audit:?}");
-    Ok(())
-}
 
-#[test]
-fn warm_probe_path_never_crashes_with_invalid_input_on_steep_wings() -> Result<()> {
-    // Exercise the >1200-row warm-probe path on a steep short-vol multi-expiry
-    // book and ensure any unpriceable warm candidate falls back cleanly.
-    let times = [0.05, 0.1, 0.2, 0.35, 0.55, 0.8, 1.1];
-    let expiries = times
-        .iter()
-        .map(|&t| {
-            let d = (-0.04_f64 * t).exp();
-            let f = 100. / d;
-            let mut quotes = Vec::new();
-            for i in 0..95 {
-                let k = 60. + f64::from(i);
-                for kind in [OptionKind::Call, OptionKind::Put] {
-                    let v = crate::black::black_price(kind, f, k, t, 0.12, d);
-                    let quote = if kind == OptionKind::Call {
-                        crate::Quote::call
-                    } else {
-                        crate::Quote::put
-                    };
-                    quotes.push(if v > 0.01 {
-                        quote(k, v - 0.005, v + 0.005)
-                    } else {
-                        crate::Quote::ask_only(kind, k, v + 0.01)
-                    });
+    #[test]
+    fn wide_spread_chain_converges_promptly_under_scaled_restart() -> Result<()> {
+        // A 200-tick wide book forced onto scaled coordinates (restart = true)
+        // must keep noise-scaled trust damping and converge well within 15 passes.
+        let times = [0.1, 0.25, 0.45, 0.7, 1.0, 1.35];
+        let mut input = spot::chain_at_rate(&times, 0.01, &[], 0.04);
+        input.spot_ref = None;
+        for expiry in &mut input.expiries {
+            for q in &mut expiry.quotes {
+                if let (Some(b), Some(a)) = (q.bid, q.ask) {
+                    let mid = b.midpoint(a);
+                    q.bid = Some((mid - 1.).max(0.01));
+                    q.ask = Some(mid + 1.);
                 }
             }
-            crate::ExpiryQuotes::new(t, quotes)
-        })
-        .collect::<Vec<_>>();
-    let input = crate::OptionChain::new(
-        crate::ContractSpec::linear_spot(crate::ExerciseStyle::American),
-        0.01,
-        expiries,
-    );
-    assert!(input.expiries.iter().map(|e| e.quotes.len()).sum::<usize>() > 1200);
-    let fit = crate::unfold(&input)?;
-    assert!(fit.audit.as_ref().unwrap().passed);
-    Ok(())
+        }
+        let listed = input.prepare()?;
+        let cfg = FitConfig::default();
+        let (chain, raw) = prepare(&listed, &cfg)?;
+        let bounds = times.map(|t| cfg.carry.discount_bounds(chain.spec, t, false));
+        let seed = seed::spot_seed(&chain, &raw, &cfg, &bounds)?;
+        let selection = [ResolvedQuoteSelection::All; 6];
+        let driver = Driver::new(&chain, &cfg, &selection, &seed, &bounds, None)?;
+        let mut cuts = vec![];
+        let mut spent = 0;
+        let fit = driver.stage(
+            DividendMode::Select {
+                allowed: &seed.allowed,
+                continuous: seed.continuous,
+            },
+            seed.plateau,
+            None,
+            true,
+            &mut cuts,
+            &mut spent,
+        )?;
+        assert!(
+            spent <= 15,
+            "scaled restart on 200-tick wide chain took {spent} iterations"
+        );
+        let audit = crate::audit_surface(&fit.surface, Some(&input), 1e-4, 0.)?;
+        assert!(audit.passed, "{audit:?}");
+        Ok(())
+    }
+
+    #[test]
+    fn warm_probe_path_never_crashes_with_invalid_input_on_steep_wings() -> Result<()> {
+        // Exercise the >1200-row warm-probe path on a steep short-vol multi-expiry
+        // book and ensure any unpriceable warm candidate falls back cleanly.
+        let times = [0.05, 0.1, 0.2, 0.35, 0.55, 0.8, 1.1];
+        let expiries = times
+            .iter()
+            .map(|&t| {
+                let d = (-0.04_f64 * t).exp();
+                let f = 100. / d;
+                let mut quotes = Vec::new();
+                for i in 0..95 {
+                    let k = 60. + f64::from(i);
+                    for kind in [OptionKind::Call, OptionKind::Put] {
+                        let v = crate::black::black_price(kind, f, k, t, 0.12, d);
+                        let quote = if kind == OptionKind::Call {
+                            crate::Quote::call
+                        } else {
+                            crate::Quote::put
+                        };
+                        quotes.push(if v > 0.01 {
+                            quote(k, v - 0.005, v + 0.005)
+                        } else {
+                            crate::Quote::ask_only(kind, k, v + 0.01)
+                        });
+                    }
+                }
+                crate::ExpiryQuotes::new(t, quotes)
+            })
+            .collect::<Vec<_>>();
+        let input = crate::OptionChain::new(
+            crate::ContractSpec::linear_spot(crate::ExerciseStyle::American),
+            0.01,
+            expiries,
+        );
+        assert!(input.expiries.iter().map(|e| e.quotes.len()).sum::<usize>() > 1200);
+        let fit = crate::unfold(&input)?;
+        assert!(fit.audit.as_ref().unwrap().passed);
+        Ok(())
+    }
 }
