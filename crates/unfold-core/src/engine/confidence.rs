@@ -19,11 +19,15 @@ use serde::Serialize;
 
 use crate::carry::CarryCurve;
 use crate::carry::log_discount_between;
+use crate::chain::OptionKind;
 use crate::chain::PreparedChain;
 use crate::chain::RATE_DEADBAND;
+use crate::chain::Row;
 use crate::engine::FitConfig;
+use crate::prices::RawPrice;
 use crate::prices::RawSpread;
 use crate::spline_qp::Surface;
+use crate::spline_qp::direct::contrast_scores;
 use crate::statistics::median;
 
 /// Annualized rate gap (200 bp) above which external rate-curve disagreement
@@ -145,12 +149,69 @@ pub struct CalibrationConfidence {
     pub sensitivity: Option<CounterfactualSensitivity>,
 }
 
+/// Internal suspect candidate retained for downstream counterfactual checks.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct Suspect {
+    pub expiry_index: usize,
+    pub strike: f64,
+    pub strength: f64,
+    pub peers: usize,
+    pub parity: f64,
+}
+
+#[derive(Clone, Copy)]
+struct LivePair {
+    strike: f64,
+    call: RawSpread,
+    put: RawSpread,
+    parity_low: f64,
+    parity_high: f64,
+}
+
+impl LivePair {
+    fn from_spreads(strike: f64, call: RawSpread, put: RawSpread) -> Self {
+        let diff = call.minus(put);
+        Self {
+            strike,
+            call,
+            put,
+            parity_low: diff.bid,
+            parity_high: diff.ask,
+        }
+    }
+
+    fn straddle_mid(self) -> f64 {
+        self.call.midpoint().value() + self.put.midpoint().value()
+    }
+}
+
 fn saturating_non_neg(value: f64) -> f64 {
     if value.is_nan() || value <= 0.0 {
         0.0
     } else {
         value.min(f64::MAX)
     }
+}
+
+fn live_pair_count(chain: &PreparedChain<'_>, expiry_index: usize) -> usize {
+    chain.pairs[expiry_index]
+        .iter()
+        .filter(|pair| {
+            chain.rows[pair.call].raw_spread().is_some()
+                && chain.rows[pair.put].raw_spread().is_some()
+        })
+        .count()
+}
+
+fn live_pairs(chain: &PreparedChain<'_>, expiry_index: usize) -> Vec<LivePair> {
+    chain.pairs[expiry_index]
+        .iter()
+        .filter_map(|pair| {
+            let call = chain.rows[pair.call].raw_spread()?;
+            let put = chain.rows[pair.put].raw_spread()?;
+            Some(LivePair::from_spreads(pair.strike, call, put))
+        })
+        .collect()
 }
 
 /// Compute read-only static confidence diagnostics from the prepared chain and fitted surface.
@@ -189,6 +250,16 @@ pub(crate) fn assess_static(
         level = level.max(ConfidenceLevel::Investigate);
     }
 
+    let suspect_strike = find_suspect_strike(chain, carry, cfg).map(|suspect| SuspectStrike {
+        expiry_index: suspect.expiry_index,
+        strike: suspect.strike,
+        score: saturating_non_neg(suspect.strength),
+    });
+    if suspect_strike.is_some() {
+        reasons.push(ConfidenceReason::QuoteConflict);
+        level = level.max(ConfidenceLevel::Investigate);
+    }
+
     CalibrationConfidence {
         level,
         reasons,
@@ -198,7 +269,7 @@ pub(crate) fn assess_static(
         max_rate_gap_bp,
         dividend_disagreement,
         max_dividend_gap_ticks,
-        suspect_strike: None,
+        suspect_strike,
         sensitivity: None,
     }
 }
@@ -413,4 +484,352 @@ fn local_atm_spread(
         return saturating_non_neg(median(&mut all_spreads));
     }
     saturating_non_neg(fallback_tick)
+}
+
+pub(crate) fn find_suspect_strike(
+    chain: &PreparedChain<'_>,
+    carry: &CarryCurve,
+    cfg: &FitConfig,
+) -> Option<Suspect> {
+    let mut top: Option<Suspect> = None;
+    for expiry_index in 0..chain.expiries.len() {
+        let live = live_pairs(chain, expiry_index);
+        if let Some(candidate) = rank_expiry(chain, expiry_index, cfg, &live) {
+            if candidate.strength >= 2.0
+                && is_actionable(chain, candidate, carry.forwards()[expiry_index])
+                && top.is_none_or(|best| candidate.strength > best.strength)
+            {
+                top = Some(candidate);
+            }
+        }
+    }
+    top.or_else(|| find_thin_suspect(chain, carry))
+}
+
+fn excess_bid_over_ask(bid: Option<RawPrice>, ask: Option<RawPrice>, slack: f64) -> f64 {
+    match (bid, ask) {
+        (Some(bid_price), Some(ask_price)) => {
+            saturating_non_neg(bid_price.value() - ask_price.value() - slack)
+        }
+        _ => 0.0,
+    }
+}
+
+fn vertical_gaps(
+    is_inverse: bool,
+    max_discount: f64,
+    side: OptionKind,
+    row: &Row,
+    neighbor: &Row,
+) -> (f64, f64) {
+    if !is_inverse {
+        let sign = if side == OptionKind::Call { -1.0 } else { 1.0 };
+        let strike_diff = max_discount * sign * (row.strike - neighbor.strike);
+        let upper = excess_bid_over_ask(row.bid, neighbor.ask, strike_diff.max(0.0));
+        let lower = excess_bid_over_ask(neighbor.bid, row.ask, (-strike_diff).max(0.0));
+        return (upper, lower);
+    }
+    match side {
+        OptionKind::Call => {
+            if row.strike < neighbor.strike {
+                let slack = (neighbor.strike - row.strike) / row.strike;
+                let upper = excess_bid_over_ask(row.bid, neighbor.ask, slack);
+                let lower = excess_bid_over_ask(neighbor.bid, row.ask, 0.0);
+                (upper, lower)
+            } else {
+                let slack = (row.strike - neighbor.strike) / neighbor.strike;
+                let upper = excess_bid_over_ask(row.bid, neighbor.ask, 0.0);
+                let lower = excess_bid_over_ask(neighbor.bid, row.ask, slack);
+                (upper, lower)
+            }
+        }
+        OptionKind::Put => {
+            if row.strike < neighbor.strike {
+                (excess_bid_over_ask(row.bid, neighbor.ask, 0.0), 0.0)
+            } else {
+                (0.0, excess_bid_over_ask(neighbor.bid, row.ask, 0.0))
+            }
+        }
+    }
+}
+
+fn bracket_parity_violation(live: &[LivePair], position: usize, offset: usize) -> f64 {
+    let left = &live[position - offset];
+    let center = &live[position];
+    let right = &live[position + offset];
+    if right.strike <= left.strike {
+        return 0.0;
+    }
+    let weight = (center.strike - left.strike) / (right.strike - left.strike);
+    if !weight.is_finite() {
+        return 0.0;
+    }
+    let interp_low = left.parity_low * (1.0 - weight) + right.parity_low * weight;
+    let interp_high = left.parity_high * (1.0 - weight) + right.parity_high * weight;
+    let above = center.parity_low - interp_high;
+    if above.is_finite() && above > 0.0 {
+        return above;
+    }
+    let below = interp_low - center.parity_high;
+    if below.is_finite() && below > 0.0 {
+        return -below;
+    }
+    0.0
+}
+
+fn rank_expiry(
+    chain: &PreparedChain<'_>,
+    expiry_index: usize,
+    cfg: &FitConfig,
+    live: &[LivePair],
+) -> Option<Suspect> {
+    let expiry = &chain.expiries[expiry_index];
+    let is_inverse = chain.spec.is_inverse();
+    let max_discount = cfg
+        .carry
+        .discount_bounds(chain.spec, expiry.maturity, expiry.public_forward.is_some())
+        .1
+        .max(1.0);
+    let parity_scores = (!is_inverse).then(|| contrast_scores(chain, expiry_index));
+    let mut best: Option<Suspect> = None;
+
+    for side in [OptionKind::Call, OptionKind::Put] {
+        let mut rows: Vec<usize> = expiry
+            .rows
+            .clone()
+            .filter(|&row_index| chain.rows[row_index].kind == side)
+            .collect();
+        rows.sort_unstable_by(|&first, &second| {
+            chain.rows[first]
+                .strike
+                .total_cmp(&chain.rows[second].strike)
+        });
+
+        for (pos, &row_index) in rows.iter().enumerate() {
+            let row = &chain.rows[row_index];
+            let strike = row.strike;
+            let width = row.raw_spread().map_or(row.tick, RawSpread::width);
+            let unit = width.max(2.0 * row.tick);
+            if !unit.is_finite() || unit <= 0.0 {
+                continue;
+            }
+
+            let mut high = 0.0_f64;
+            let mut low = 0.0_f64;
+            let mut peers = 0usize;
+            let mut left_anchor: Option<(f64, RawPrice)> = None;
+            let mut right_anchor: Option<(f64, RawPrice)> = None;
+
+            let start = pos.saturating_sub(6);
+            let end = (pos + 7).min(rows.len());
+            for (neighbor_pos, &neighbor_index) in rows.iter().enumerate().take(end).skip(start) {
+                if neighbor_pos == pos {
+                    continue;
+                }
+                let neighbor = &chain.rows[neighbor_index];
+                let (upper, lower) = vertical_gaps(is_inverse, max_discount, side, row, neighbor);
+                let gap = upper.max(lower);
+                if gap > unit {
+                    peers += 1;
+                }
+                high = high.max(upper);
+                low = low.max(lower);
+                if let Some(ask) = neighbor.ask {
+                    if neighbor_pos < pos {
+                        left_anchor = Some((neighbor.strike, ask));
+                    } else if right_anchor.is_none() {
+                        right_anchor = Some((neighbor.strike, ask));
+                    }
+                }
+            }
+
+            if let (Some(row_bid), Some((left_strike, left_ask)), Some((right_strike, right_ask))) =
+                (row.bid, left_anchor, right_anchor)
+            {
+                if right_strike > left_strike {
+                    let weight = (strike - left_strike) / (right_strike - left_strike);
+                    let chord = left_ask.value() * (1.0 - weight) + right_ask.value() * weight;
+                    high = high.max(saturating_non_neg(row_bid.value() - chord));
+                }
+            }
+
+            if let Some(row_ask) = row.ask {
+                for dir in [-1_isize, 1] {
+                    let Some(inner_pos) = pos.checked_add_signed(dir) else {
+                        continue;
+                    };
+                    if inner_pos >= rows.len() {
+                        continue;
+                    }
+                    let inner = &chain.rows[rows[inner_pos]];
+                    let Some(inner_bid) = inner.bid else {
+                        continue;
+                    };
+                    // Scan past near-duplicate adjusted strikes so 1 / (1 - weight) cannot amplify
+                    // tick rounding between closely spaced neighbors.
+                    for step in 2_isize..=6 {
+                        let Some(outer_pos) = pos.checked_add_signed(step * dir) else {
+                            break;
+                        };
+                        if outer_pos >= rows.len() {
+                            break;
+                        }
+                        let outer = &chain.rows[rows[outer_pos]];
+                        let Some(outer_ask) = outer.ask else {
+                            continue;
+                        };
+                        let denom = outer.strike - strike;
+                        if denom == 0.0 {
+                            continue;
+                        }
+                        let weight = (inner.strike - strike) / denom;
+                        if !weight.is_finite() || weight <= 0.0 || weight > 0.8 {
+                            continue;
+                        }
+                        let one_minus_weight = 1.0 - weight;
+                        let excess = inner_bid.value()
+                            - one_minus_weight * row_ask.value()
+                            - weight * outer_ask.value()
+                            - (inner.tick + weight * outer.tick);
+                        if excess > 0.0 {
+                            low = low.max(saturating_non_neg(excess / one_minus_weight));
+                        }
+                        break;
+                    }
+                }
+            }
+
+            let mut parity = parity_scores.as_ref().map_or(0.0, |scores| {
+                saturating_non_neg(scores[row_index - expiry.rows.start])
+            });
+            if let Ok(live_pos) = live.binary_search_by(|pair| pair.strike.total_cmp(&strike)) {
+                if live_pos > 0 && live_pos + 1 < live.len() {
+                    let outside = bracket_parity_violation(live, live_pos, 1).abs();
+                    parity = parity.max(saturating_non_neg(outside / unit));
+                }
+            }
+
+            let violation = saturating_non_neg(high.max(low) / unit);
+            let strength = saturating_non_neg(
+                violation.min(violation.sqrt() * (1.0 + parity).sqrt()) + parity.min(violation),
+            );
+            let candidate = Suspect {
+                expiry_index,
+                strike,
+                strength,
+                peers,
+                parity,
+            };
+            if best.is_none_or(|current| candidate.strength > current.strength) {
+                best = Some(candidate);
+            }
+        }
+    }
+
+    best
+}
+
+fn find_thin_suspect(chain: &PreparedChain<'_>, carry: &CarryCurve) -> Option<Suspect> {
+    if chain.spec.is_inverse() {
+        return None;
+    }
+    for expiry_index in 0..chain.expiries.len() {
+        let mut live: Vec<(crate::chain::StrikePair, RawSpread, RawSpread)> = chain.pairs
+            [expiry_index]
+            .iter()
+            .filter_map(|&pair| {
+                let call = chain.rows[pair.call].raw_spread()?;
+                let put = chain.rows[pair.put].raw_spread()?;
+                Some((pair, call, put))
+            })
+            .collect();
+        if !(1..=2).contains(&live.len()) {
+            continue;
+        }
+        live.sort_unstable_by(|first, second| {
+            let diff_first = (first.1.midpoint().value() - first.2.midpoint().value()).abs();
+            let diff_second = (second.1.midpoint().value() - second.2.midpoint().value()).abs();
+            diff_first
+                .total_cmp(&diff_second)
+                .then_with(|| first.0.strike.total_cmp(&second.0.strike))
+        });
+        let (pair, call, put) = live[0];
+        let (cheaper, other) = if call.midpoint().value() <= put.midpoint().value() {
+            (call, put)
+        } else {
+            (put, call)
+        };
+        if cheaper.width() + chain.pair_tick(pair) * 1e-6 >= cheaper.midpoint().value()
+            && other.bid.value() > cheaper.ask.value()
+        {
+            let candidate = Suspect {
+                expiry_index,
+                strike: pair.strike,
+                strength: 0.0,
+                peers: 0,
+                parity: 0.0,
+            };
+            if is_actionable(chain, candidate, carry.forwards()[expiry_index]) {
+                return Some(candidate);
+            }
+        }
+    }
+    None
+}
+
+fn is_actionable(chain: &PreparedChain<'_>, suspect: Suspect, forward: f64) -> bool {
+    let group = chain.calendar.group_of(suspect.expiry_index).expiries();
+    if suspect.strength == 0.0 {
+        return group
+            .iter()
+            .filter(|&&index| index != suspect.expiry_index && live_pair_count(chain, index) >= 3)
+            .count()
+            >= 2;
+    }
+
+    let live = live_pairs(chain, suspect.expiry_index);
+    let Ok(position) = live.binary_search_by(|pair| pair.strike.total_cmp(&suspect.strike)) else {
+        return false;
+    };
+    let left_count = position;
+    let right_count = live.len() - 1 - position;
+    if left_count < 2 || right_count < 2 {
+        return false;
+    }
+
+    let scale = live
+        .iter()
+        .enumerate()
+        .filter(|&(index, _)| index != position)
+        .map(|(_, pair)| pair.straddle_mid())
+        .filter(|mid| mid.is_finite() && *mid > 0.0)
+        .reduce(f64::min);
+    let Some(scale) = scale else {
+        return false;
+    };
+    let max_dist = if chain.spec.is_inverse() {
+        scale * forward
+    } else {
+        scale
+    };
+    if !forward.is_finite() || !max_dist.is_finite() || (suspect.strike - forward).abs() > max_dist
+    {
+        return false;
+    }
+
+    if suspect.peers < 2 && suspect.parity < 1.0 && suspect.strength < 3.0 {
+        return false;
+    }
+
+    if group.len() == 1 {
+        let first_violation = bracket_parity_violation(&live, position, 1);
+        let second_violation = bracket_parity_violation(&live, position, 2);
+        if !((first_violation > 0.0 && second_violation > 0.0)
+            || (first_violation < 0.0 && second_violation < 0.0))
+        {
+            return false;
+        }
+    }
+
+    true
 }
