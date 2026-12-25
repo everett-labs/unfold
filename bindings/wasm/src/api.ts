@@ -10,7 +10,16 @@ export type { CarryCurve, CarryPoint, CarrySource, DividendPolicy, ImpliedDivide
 export { call, put, type ContractSpec, type DeclaredDividend, type ExpiryQuotes, type OptionChain, type OptionKind, type Quote, type RatePoint } from "./chain.js";
 export type { Evaluation, EvaluationField } from "./evaluate.js";
 export type { Pricer, PricerOptions } from "./pricer.js";
-export type { AuditReport, CalendarAudit, Diagnostics } from "./reports.js";
+export type {
+  AuditReport,
+  CalendarAudit,
+  CalibrationConfidence,
+  ConfidenceLevel,
+  ConfidenceReason,
+  CounterfactualSensitivity,
+  Diagnostics,
+  SuspectStrike,
+} from "./reports.js";
 export { UnfoldError, type ErrorKind } from "./runtime.js";
 
 /** Owns a fitted surface in Wasm. Release it in a `finally` block. */

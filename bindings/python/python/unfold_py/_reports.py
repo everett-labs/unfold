@@ -114,9 +114,63 @@ def carry_curve(data: dict[str, Any], surface: Optional[Surface] = None) -> Carr
     return curve
 
 
+ConfidenceLevel = Literal["informational", "investigate", "unresolved"]
+ConfidenceReason = Literal[
+    "weak_forward",
+    "weak_discount",
+    "rate_disagreement",
+    "dividend_disagreement",
+    "quote_conflict",
+    "excessive_strike_influence",
+    "competing_carry_model",
+    "incomplete_check",
+]
+
+
+@dataclass(frozen=True)
+class SuspectStrike:
+    """Raw quote strike flagged for a local structural conflict or sparse concentration."""
+
+    expiry_index: int
+    strike: float
+    score: float
+
+
+@dataclass(frozen=True)
+class CounterfactualSensitivity:
+    """Carry sensitivity measured across counterfactual refits.
+
+    discount_bp reports the maximum discount-factor shift in basis points (|ΔD| * 10_000).
+    unstable_dividends is True when the active set of inferred dividend windows changed or
+    any dividend PV shifted by more than one tick across refits.
+    """
+
+    forward_ticks: float
+    spot_ticks: float
+    discount_bp: float
+    dividend_ticks: float
+    unstable_dividends: bool
+
+
+@dataclass(frozen=True)
+class CalibrationConfidence:
+    """Economic evidence and sensitivity diagnostics, separate from AuditReport."""
+
+    level: ConfidenceLevel
+    reasons: tuple[ConfidenceReason, ...]
+    weak_forwards: tuple[int, ...]
+    weak_discounts: tuple[int, ...]
+    rate_disagreement: tuple[int, ...]
+    max_rate_gap_bp: Optional[float]
+    dividend_disagreement: tuple[int, ...]
+    max_dividend_gap_ticks: Optional[float]
+    suspect_strike: Optional[SuspectStrike]
+    sensitivity: Optional[CounterfactualSensitivity]
+
+
 @dataclass(frozen=True)
 class Diagnostics:
-    """Fit counts, final solver status, quote errors and elapsed times.
+    """Fit counts, final solver status, quote errors, elapsed times and confidence diagnostics.
 
     The quote count includes all input rows before selection.
     american_iterations counts early exercise adjustment passes after the
@@ -129,6 +183,7 @@ class Diagnostics:
     american_iterations: int
     quote_fit: QuoteFitMetrics
     timing: Timing
+    confidence: CalibrationConfidence
 
 
 @dataclass(frozen=True)
@@ -264,9 +319,26 @@ class AmericanCalendarWorst:
     inversion: float
 
 
+def calibration_confidence(data: dict[str, Any]) -> CalibrationConfidence:
+    for name in (
+        "reasons",
+        "weak_forwards",
+        "weak_discounts",
+        "rate_disagreement",
+        "dividend_disagreement",
+    ):
+        data[name] = tuple(data[name])
+    if data["suspect_strike"] is not None:
+        data["suspect_strike"] = SuspectStrike(**data["suspect_strike"])
+    if data["sensitivity"] is not None:
+        data["sensitivity"] = CounterfactualSensitivity(**data["sensitivity"])
+    return CalibrationConfidence(**data)
+
+
 def diagnostics(data: dict[str, Any]) -> Diagnostics:
     data["quote_fit"] = QuoteFitMetrics(**data["quote_fit"])
     data["timing"] = Timing(**data["timing"])
+    data["confidence"] = calibration_confidence(data["confidence"])
     return Diagnostics(**data)
 
 

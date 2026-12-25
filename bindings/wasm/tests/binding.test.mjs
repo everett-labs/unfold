@@ -804,3 +804,45 @@ test("declared_dividends accepts date-only and cash hints, round-trips snapshots
   }
   assert.throws(() => unfold({ ...input, declared_dividends: [{ ex_time: 0.1 }] }), invalidInput);
 });
+
+test("diagnostics.confidence reports carry identification and external input disagreements", async t => {
+  await init();
+  const bimodal = fixture("ext_bimodal_event.json");
+  const clean = unfold(bimodal);
+  t.after(clean.free);
+  assert.deepEqual(clean.diagnostics.confidence, {
+    level: "informational",
+    reasons: [],
+    weak_forwards: [],
+    weak_discounts: [],
+    rate_disagreement: [],
+    max_rate_gap_bp: null,
+    dividend_disagreement: [],
+    max_dividend_gap_ticks: null,
+    suspect_strike: null,
+    sensitivity: null,
+  });
+
+  // Severely wrong external rate curve flags rate_disagreement and escalates.
+  const wrongRate = unfold({
+    ...bimodal,
+    rate_curve: [{ maturity: 0.1, zero_rate: 0.2 }, { maturity: 1.0, zero_rate: 0.2 }],
+  });
+  t.after(wrongRate.free);
+  assert.equal(wrongRate.diagnostics.confidence.level, "investigate");
+  assert.deepEqual(wrongRate.diagnostics.confidence.reasons, ["rate_disagreement"]);
+  assert.ok(wrongRate.diagnostics.confidence.rate_disagreement.length > 0);
+  assert.ok(wrongRate.diagnostics.confidence.max_rate_gap_bp >= 200);
+
+  // Severely wrong declared cash dividend flags dividend_disagreement on window 1.
+  const american = fixture("syn_american_discrete_div.json");
+  const wrongDiv = unfold({
+    ...american,
+    declared_dividends: [{ ex_time: 0.0877, amount: 3.0 }],
+  });
+  t.after(wrongDiv.free);
+  assert.equal(wrongDiv.diagnostics.confidence.level, "investigate");
+  assert.ok(wrongDiv.diagnostics.confidence.reasons.includes("dividend_disagreement"));
+  assert.deepEqual(wrongDiv.diagnostics.confidence.dividend_disagreement, [1]);
+  assert.ok(wrongDiv.diagnostics.confidence.max_dividend_gap_ticks > 50);
+});

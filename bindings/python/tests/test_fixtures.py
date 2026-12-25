@@ -9,13 +9,18 @@ from pathlib import Path
 
 import unfold_py
 from unfold_py import (
+    CalibrationConfidence,
     CarryCurve,
     CarryPoint,
     CarrySource,
+    ConfidenceLevel,
+    ConfidenceReason,
+    CounterfactualSensitivity,
     DeclaredDividend,
     ImpliedDividend,
     InvalidInputError,
     Surface,
+    SuspectStrike,
     audit_surface,
     score_quotes,
     unfold,
@@ -667,3 +672,56 @@ class SnapshotTests(unittest.TestCase):
                 unfold(dict(american, declared_dividends=bad_value))
         with self.assertRaises(InvalidInputError):
             unfold(dict(quickstart, declared_dividends=[{"ex_time": 0.1}]))
+
+    def test_calibration_confidence_diagnostics(self):
+        for name, obj in (
+            ("CalibrationConfidence", CalibrationConfidence),
+            ("ConfidenceLevel", ConfidenceLevel),
+            ("ConfidenceReason", ConfidenceReason),
+            ("CounterfactualSensitivity", CounterfactualSensitivity),
+            ("SuspectStrike", SuspectStrike),
+        ):
+            self.assertIn(name, unfold_py.__all__)
+            self.assertIs(getattr(unfold_py, name), obj)
+
+        bimodal = read("ext_bimodal_event.json")["input"]
+        clean = unfold(bimodal)
+        conf = clean.diagnostics.confidence
+        self.assertIsInstance(conf, CalibrationConfidence)
+        self.assertEqual(conf.level, "informational")
+        self.assertEqual(conf.reasons, ())
+        self.assertEqual(conf.weak_forwards, ())
+        self.assertEqual(conf.weak_discounts, ())
+        self.assertEqual(conf.rate_disagreement, ())
+        self.assertIsNone(conf.max_rate_gap_bp)
+        self.assertEqual(conf.dividend_disagreement, ())
+        self.assertIsNone(conf.max_dividend_gap_ticks)
+        self.assertIsNone(conf.suspect_strike)
+        self.assertIsNone(conf.sensitivity)
+        with self.assertRaises(FrozenInstanceError):
+            conf.level = "investigate"
+
+        # Severely wrong external rate curve flags rate_disagreement and escalates.
+        wrong_rate = unfold(
+            dict(
+                bimodal,
+                rate_curve=[
+                    {"maturity": 0.1, "zero_rate": 0.20},
+                    {"maturity": 1.0, "zero_rate": 0.20},
+                ],
+            )
+        ).diagnostics.confidence
+        self.assertEqual(wrong_rate.level, "investigate")
+        self.assertEqual(wrong_rate.reasons, ("rate_disagreement",))
+        self.assertTrue(wrong_rate.rate_disagreement)
+        self.assertGreaterEqual(wrong_rate.max_rate_gap_bp, 200.0)
+
+        # Severely wrong declared cash dividend flags dividend_disagreement on window 1.
+        american = read("syn_american_discrete_div.json")["input"]
+        wrong_div = unfold(
+            dict(american, declared_dividends=[{"ex_time": 0.0877, "amount": 3.0}])
+        ).diagnostics.confidence
+        self.assertEqual(wrong_div.level, "investigate")
+        self.assertIn("dividend_disagreement", wrong_div.reasons)
+        self.assertEqual(wrong_div.dividend_disagreement, (1,))
+        self.assertGreater(wrong_div.max_dividend_gap_ticks, 50.0)
