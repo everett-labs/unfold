@@ -999,70 +999,75 @@ impl Row {
     }
 }
 
-#[test]
-fn delivery_blocks_preserve_quote_identity_after_maturity_sort() -> Result<()> {
-    let spec = ContractSpec::linear_futures(ExerciseStyle::American, PremiumStyle::Upfront);
-    let books = [(0.4, "B"), (0.1, "A"), (0.3, "A"), (0.2, "B")].map(|(t, id)| {
-        let k = 100. + 10. * t;
-        let mut e = ExpiryQuotes::new(t, vec![Quote::put(k, 2., 3.), Quote::call(k, 3., 4.)]);
-        e.quotes.push(Quote::call(k + 5., 1., 2.));
-        e.delivery = Some(id.into());
-        e.public_forward = Some(k + 1.);
-        e
-    });
-    let input = OptionChain::new(spec, 0.01, books.into());
-    let chain = input.prepare()?;
-    for (members, indices) in [([0, 2], [1, 2]), ([1, 3], [3, 0])] {
-        let block = chain.delivery_block(&members);
-        assert_eq!(block.rows.len(), 6);
-        assert_eq!(block.calendar.groups().len(), 1);
-        assert_eq!(block.calendar.group_of(0).expiries(), &[0, 1]);
-        let [pair]: [_; 1] = block.calendar.pairs().try_into().unwrap();
-        assert_eq!((pair.earlier(), pair.later()), (0, 1));
-        for (j, index) in indices.into_iter().enumerate() {
-            let book = &input.expiries[index];
-            let e = &block.expiries[j];
-            assert_eq!((e.input_index, e.maturity), (index, book.maturity));
-            assert_eq!(e.delivery, book.delivery.as_deref());
-            assert_eq!(e.public_forward, book.public_forward);
-            let (put, call, unmatched) = (3 * j, 3 * j + 1, 3 * j + 2);
-            assert_eq!(e.rows, put..unmatched + 1);
-            for (i, other) in [(put, Some(call)), (call, Some(put)), (unmatched, None)] {
-                let r = &block.rows[i];
-                let q = &book.quotes[i - put];
-                assert_eq!((r.kind, r.strike), (q.kind, q.strike));
-                assert_eq!(r.opposite, other);
-            }
-            let [pair]: [_; 1] = block.pairs[j].as_slice().try_into().unwrap();
-            assert_eq!(pair.strike, book.quotes[0].strike);
-            assert_eq!((pair.call, pair.put), (call, put));
-        }
-    }
-    Ok(())
-}
+#[cfg(test)]
+mod tests {
+    use super::*;
 
-#[test]
-fn prepared_rate_curve_interpolates_log_linearly_and_extrapolates_flat() -> Result<()> {
-    let spec = ContractSpec::linear_spot(ExerciseStyle::European);
-    let points = [
-        RatePoint::new(1.0, 0.05),
-        RatePoint::from_discount(0.25, (-0.03_f64 * 0.25).exp()),
-        RatePoint::new(0.5, 0.04),
-    ];
-    let curve = PreparedRateCurve::from_points(spec, &points)?.unwrap();
-    // Flat zero-rate extrapolation before the first node and after the last node.
-    assert!((curve.zero_rate(0.1) - 0.03).abs() < 1e-14);
-    assert!((curve.discount(0.1) - (-0.03_f64 * 0.1).exp()).abs() < 1e-14);
-    assert!((curve.zero_rate(2.0) - 0.05).abs() < 1e-14);
-    assert!((curve.discount(2.0) - (-0.05_f64 * 2.0).exp()).abs() < 1e-14);
-    // Exact node values.
-    assert!((curve.zero_rate(0.25) - 0.03).abs() < 1e-14);
-    assert!((curve.zero_rate(0.5) - 0.04).abs() < 1e-14);
-    assert!((curve.zero_rate(1.0) - 0.05).abs() < 1e-14);
-    // Log-linear discount interpolation halfway between 0.5 and 1.0.
-    let expected_log_d = 0.5 * (-0.04 * 0.5) + 0.5 * (-0.05 * 1.0);
-    assert!((curve.log_discount(0.75) - expected_log_d).abs() < 1e-14);
-    assert!((curve.zero_rate(0.75) - (-expected_log_d / 0.75)).abs() < 1e-14);
-    assert!((curve.discount(0.75) - expected_log_d.exp()).abs() < 1e-14);
-    Ok(())
+    #[test]
+    fn delivery_blocks_preserve_quote_identity_after_maturity_sort() -> Result<()> {
+        let spec = ContractSpec::linear_futures(ExerciseStyle::American, PremiumStyle::Upfront);
+        let books = [(0.4, "B"), (0.1, "A"), (0.3, "A"), (0.2, "B")].map(|(t, id)| {
+            let k = 100. + 10. * t;
+            let mut e = ExpiryQuotes::new(t, vec![Quote::put(k, 2., 3.), Quote::call(k, 3., 4.)]);
+            e.quotes.push(Quote::call(k + 5., 1., 2.));
+            e.delivery = Some(id.into());
+            e.public_forward = Some(k + 1.);
+            e
+        });
+        let input = OptionChain::new(spec, 0.01, books.into());
+        let chain = input.prepare()?;
+        for (members, indices) in [([0, 2], [1, 2]), ([1, 3], [3, 0])] {
+            let block = chain.delivery_block(&members);
+            assert_eq!(block.rows.len(), 6);
+            assert_eq!(block.calendar.groups().len(), 1);
+            assert_eq!(block.calendar.group_of(0).expiries(), &[0, 1]);
+            let [pair]: [_; 1] = block.calendar.pairs().try_into().unwrap();
+            assert_eq!((pair.earlier(), pair.later()), (0, 1));
+            for (j, index) in indices.into_iter().enumerate() {
+                let book = &input.expiries[index];
+                let e = &block.expiries[j];
+                assert_eq!((e.input_index, e.maturity), (index, book.maturity));
+                assert_eq!(e.delivery, book.delivery.as_deref());
+                assert_eq!(e.public_forward, book.public_forward);
+                let (put, call, unmatched) = (3 * j, 3 * j + 1, 3 * j + 2);
+                assert_eq!(e.rows, put..unmatched + 1);
+                for (i, other) in [(put, Some(call)), (call, Some(put)), (unmatched, None)] {
+                    let r = &block.rows[i];
+                    let q = &book.quotes[i - put];
+                    assert_eq!((r.kind, r.strike), (q.kind, q.strike));
+                    assert_eq!(r.opposite, other);
+                }
+                let [pair]: [_; 1] = block.pairs[j].as_slice().try_into().unwrap();
+                assert_eq!(pair.strike, book.quotes[0].strike);
+                assert_eq!((pair.call, pair.put), (call, put));
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn prepared_rate_curve_interpolates_log_linearly_and_extrapolates_flat() -> Result<()> {
+        let spec = ContractSpec::linear_spot(ExerciseStyle::European);
+        let points = [
+            RatePoint::new(1.0, 0.05),
+            RatePoint::from_discount(0.25, (-0.03_f64 * 0.25).exp()),
+            RatePoint::new(0.5, 0.04),
+        ];
+        let curve = PreparedRateCurve::from_points(spec, &points)?.unwrap();
+        // Flat zero-rate extrapolation before the first node and after the last node.
+        assert!((curve.zero_rate(0.1) - 0.03).abs() < 1e-14);
+        assert!((curve.discount(0.1) - (-0.03_f64 * 0.1).exp()).abs() < 1e-14);
+        assert!((curve.zero_rate(2.0) - 0.05).abs() < 1e-14);
+        assert!((curve.discount(2.0) - (-0.05_f64 * 2.0).exp()).abs() < 1e-14);
+        // Exact node values.
+        assert!((curve.zero_rate(0.25) - 0.03).abs() < 1e-14);
+        assert!((curve.zero_rate(0.5) - 0.04).abs() < 1e-14);
+        assert!((curve.zero_rate(1.0) - 0.05).abs() < 1e-14);
+        // Log-linear discount interpolation halfway between 0.5 and 1.0.
+        let expected_log_d = 0.5 * (-0.04 * 0.5) + 0.5 * (-0.05 * 1.0);
+        assert!((curve.log_discount(0.75) - expected_log_d).abs() < 1e-14);
+        assert!((curve.zero_rate(0.75) - (-expected_log_d / 0.75)).abs() < 1e-14);
+        assert!((curve.discount(0.75) - expected_log_d.exp()).abs() < 1e-14);
+        Ok(())
+    }
 }

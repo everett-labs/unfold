@@ -506,31 +506,38 @@ impl Surface {
     }
 }
 
-#[test]
-fn shifting_tree_variance_preserves_spline_prices() {
+#[cfg(test)]
+mod tests {
+    use super::super::Basis;
+    use super::super::Qp;
     use super::*;
-    let mut chain = tests::load_fixture("syn_american_discrete_div");
-    chain.expiries.truncate(3);
-    let basis = Basis::new(&mut Qp::default(), vec![0.5, 0.8, 1., 1.2, 1.5], 3., 5.);
-    let controls = [0.01, 0.05, 0.11].map(|c| [0.001, c, 0.002]);
-    let curves = controls.iter().map(|c| basis.solve(c)).collect();
-    let surface = Surface::from_test_curves(&chain, curves, 1e-9);
-    let (times, vars) = surface.atm_var_schedule(2);
-    let (times, mut expected) = (times.to_vec(), vars.to_vec());
-    expected[2] += 0.005;
-    let call = crate::black::normalized_call_from_w(1., expected[2]);
-    let shifted = surface.shift_clock(1, NormalizedCall::new(call));
-    let (knots, vars) = shifted.atm_var_schedule(2);
-    assert_eq!(knots, times);
-    approx::assert_abs_diff_eq!(vars, expected.as_slice(), epsilon = 1e-10);
-    let solution = shifted.into_solution();
-    for (j, c) in controls.iter().enumerate() {
-        let curve = &solution.curves[j];
-        let probe = Basis::probe_like(&mut Qp::default(), curve);
-        for x in [0.4, 0.9, 1., 1.7] {
-            let price = basis.call(x).eval(c);
-            approx::assert_abs_diff_eq!(curve.call(x), price, epsilon = 1e-12);
-            approx::assert_abs_diff_eq!(probe.call(x).eval(c), price, epsilon = 1e-12);
+    use crate::test_support::load_fixture;
+
+    #[test]
+    fn shifting_tree_variance_preserves_spline_prices() {
+        let mut chain = load_fixture("syn_american_discrete_div");
+        chain.expiries.truncate(3);
+        let basis = Basis::new(&mut Qp::default(), vec![0.5, 0.8, 1., 1.2, 1.5], 3., 5.);
+        let controls = [0.01, 0.05, 0.11].map(|c| [0.001, c, 0.002]);
+        let curves = controls.iter().map(|c| basis.solve(c)).collect();
+        let surface = Surface::from_test_curves(&chain, curves, 1e-9);
+        let (times, vars) = surface.atm_var_schedule(2);
+        let (times, mut expected) = (times.to_vec(), vars.to_vec());
+        expected[2] += 0.005;
+        let call = crate::black::normalized_call_from_w(1., expected[2]);
+        let shifted = surface.shift_clock(1, NormalizedCall::new(call));
+        let (knots, vars) = shifted.atm_var_schedule(2);
+        assert_eq!(knots, times);
+        approx::assert_abs_diff_eq!(vars, expected.as_slice(), epsilon = 1e-10);
+        let solution = shifted.into_solution();
+        for (j, c) in controls.iter().enumerate() {
+            let curve = &solution.curves[j];
+            let probe = Basis::probe_like(&mut Qp::default(), curve);
+            for x in [0.4, 0.9, 1., 1.7] {
+                let price = basis.call(x).eval(c);
+                approx::assert_abs_diff_eq!(curve.call(x), price, epsilon = 1e-12);
+                approx::assert_abs_diff_eq!(probe.call(x).eval(c), price, epsilon = 1e-12);
+            }
         }
     }
 }

@@ -15,7 +15,7 @@
 use OptionKind::Call;
 use OptionKind::Put;
 
-use super::*;
+use super::super::*;
 use crate::ContractSpec;
 use crate::ExerciseStyle::American;
 use crate::ExpiryQuotes;
@@ -73,7 +73,12 @@ fn chain(times: &[f64], q: f64, cash: &[(f64, f64)]) -> OptionChain {
     chain_at_rate(times, q, cash, 0.05)
 }
 
-pub(super) fn chain_at_rate(times: &[f64], q: f64, cash: &[(f64, f64)], rate: f64) -> OptionChain {
+pub(in super::super) fn chain_at_rate(
+    times: &[f64],
+    q: f64,
+    cash: &[(f64, f64)],
+    rate: f64,
+) -> OptionChain {
     let market = Market {
         spot: 100.,
         rate,
@@ -131,7 +136,7 @@ fn fit_spot_direct_with_passes(input: &OptionChain, cfg: &FitConfig) -> Result<(
     Ok((surface, passes))
 }
 
-pub(super) fn check_prices(input: &OptionChain, surface: &Surface) -> Result<()> {
+pub(in super::super) fn check_prices(input: &OptionChain, surface: &Surface) -> Result<()> {
     for (j, e) in input.expiries.iter().enumerate() {
         let pricer = surface.expiry(j).unwrap().pricer();
         for q in &e.quotes {
@@ -148,7 +153,7 @@ pub(super) fn check_prices(input: &OptionChain, surface: &Surface) -> Result<()>
 
 const TIMES: &[f64] = &[0.1, 0.3, 0.5, 0.8];
 
-pub(super) fn cash_error(surface: &Surface) -> f64 {
+pub(in super::super) fn cash_error(surface: &Surface) -> f64 {
     let events = surface.carry().dividends().unwrap();
     assert_eq!(events.len(), 1, "{events:?}");
     let event = &events[0];

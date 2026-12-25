@@ -17,13 +17,12 @@
 //! Check carry, pricing, distributions and fit quality on the quoted strike grids.
 //! Only scenario assertions are read from the expected results.
 
-use std::error::Error;
 use std::fs;
-use std::path::Path;
-use std::path::PathBuf;
 
 use approx::abs_diff_eq;
 use serde::Deserialize;
+use tests_integration::TestResult;
+use tests_integration::fixtures_dir;
 use tests_integration::reference_call;
 use unfold_core::Expiry;
 use unfold_core::OptionChain;
@@ -75,15 +74,6 @@ struct ExtraAssertions {
     f_tol_rel: Option<f64>,
 }
 
-fn workspace_root() -> PathBuf {
-    Path::new(env!("CARGO_MANIFEST_DIR"))
-        .parent()
-        .unwrap()
-        .to_path_buf()
-}
-
-type Check<T = ()> = Result<T, Box<dyn Error>>;
-
 // Report the first failure per fixture and continue through the manifest.
 macro_rules! ensure {
     ($condition:expr, $($msg:tt)+) => {
@@ -131,7 +121,7 @@ fn verify_distribution(
     expiry: Expiry<'_>,
     strikes: &[f64],
     extra: &ExtraAssertions,
-) -> Check<f64> {
+) -> TestResult<f64> {
     let f = expiry.forward();
     let lo = strikes[0] / f;
     let hi = strikes[strikes.len() - 1] / f;
@@ -229,7 +219,7 @@ fn verify_distribution(
     Ok((integral - range_mass).abs())
 }
 
-fn verify_american(j: usize, expiry: Expiry<'_>, quotes: &[Quote], level: f64) -> Check<f64> {
+fn verify_american(j: usize, expiry: Expiry<'_>, quotes: &[Quote], level: f64) -> TestResult<f64> {
     let pricer = expiry.pricer();
     let mut max_premium = 0.0_f64;
     for q in quotes {
@@ -256,7 +246,7 @@ fn verify_american(j: usize, expiry: Expiry<'_>, quotes: &[Quote], level: f64) -
     Ok(max_premium)
 }
 
-fn verify_fixture(fx: &FixtureFile) -> Check {
+fn verify_fixture(fx: &FixtureFile) -> TestResult {
     let out = unfold(&fx.input)?;
     ensure!(
         out.diagnostics.solver_status == SolverStatus::Solved,
@@ -473,8 +463,8 @@ fn verify_fixture(fx: &FixtureFile) -> Check {
 }
 
 #[test]
-fn test_golden_fixtures() {
-    let fixtures_dir = workspace_root().join("fixtures");
+fn golden_fixtures_pass_scenario_assertions() {
+    let fixtures_dir = fixtures_dir();
     let m_raw = fs::read_to_string(fixtures_dir.join("manifest.json")).expect("read manifest");
     let manifest: Manifest = serde_json::from_str(&m_raw).expect("parse manifest");
     assert_eq!(manifest.fixtures.len(), 10);

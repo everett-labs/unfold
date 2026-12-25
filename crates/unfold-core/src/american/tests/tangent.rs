@@ -524,7 +524,7 @@ fn midpoint_rounded_to_previous_expiry_still_belongs_to_current_payment() {
 
 #[test]
 fn fitted_dividend_surface_matches_scalar_pricing() -> crate::Result<()> {
-    let chain = crate::spline_qp::tests::load_fixture("syn_american_discrete_div");
+    let chain = crate::test_support::load_fixture("syn_american_discrete_div");
     let surface = unfold(&chain)?.surface;
     let maturity = surface.expiry(1).unwrap().maturity();
     let dividends = surface.carry().dividends().unwrap();

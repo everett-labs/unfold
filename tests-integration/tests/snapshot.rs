@@ -12,23 +12,42 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+//! Surface snapshot serialization, schema validation and round-trip invariants.
+
+use std::fs;
+
 use serde_json::Value;
 use serde_json::json;
-use unfold_core::ExerciseStyle::*;
-use unfold_core::OptionKind::*;
-use unfold_core::PremiumStyle::*;
-use unfold_core::*;
-
-type Check<T = ()> = std::result::Result<T, Box<dyn std::error::Error>>;
-
-fn fixture(name: &str) -> OptionChain {
-    let path = format!("{}/../fixtures/{name}", env!("CARGO_MANIFEST_DIR"));
-    let mut data: Value = serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap();
-    serde_json::from_value(data["input"].take()).unwrap()
-}
+use tests_integration::TestResult;
+use tests_integration::fixtures_dir;
+use tests_integration::load_fixture;
+use unfold_core::CarryQuery;
+use unfold_core::CarrySource;
+use unfold_core::ContractSpec;
+use unfold_core::DividendPolicy;
+use unfold_core::Engine;
+use unfold_core::ErrorKind;
+use unfold_core::ExerciseStyle::American;
+use unfold_core::ExerciseStyle::European;
+use unfold_core::ExpiryQuotes;
+use unfold_core::FitConfig;
+use unfold_core::OptionChain;
+use unfold_core::OptionKind;
+use unfold_core::OptionKind::Call;
+use unfold_core::OptionKind::Put;
+use unfold_core::PremiumStyle::FuturesStyle;
+use unfold_core::PremiumStyle::Upfront;
+use unfold_core::Quote;
+use unfold_core::QuoteSelection;
+use unfold_core::Surface;
+use unfold_core::SurfaceSnapshot;
+use unfold_core::audit_surface;
+use unfold_core::score_quotes;
+use unfold_core::unfold;
+use unfold_core::unfold_with;
 
 #[test]
-fn schema_v1() -> Check {
+fn schema_v1() -> TestResult {
     let row = json!({
         "maturity": 0.5, "label": null, "delivery": null, "quote_selection": "all",
         "forward": 100., "prepaid_forward": null, "discount_factor": null,
@@ -90,11 +109,11 @@ fn source(value: CarrySource) -> Value {
     }
 }
 
-fn round_trip(chain: OptionChain) -> Check<Value> {
+fn round_trip(chain: OptionChain) -> TestResult<Value> {
     check_round_trip(chain, &mut 0)
 }
 
-fn check_round_trip(chain: OptionChain, checked: &mut usize) -> Check<Value> {
+fn check_round_trip(chain: OptionChain, checked: &mut usize) -> TestResult<Value> {
     let config = FitConfig {
         run_audit: false,
         ..Default::default()
@@ -187,7 +206,7 @@ fn check_round_trip(chain: OptionChain, checked: &mut usize) -> Check<Value> {
     Ok(wire)
 }
 
-fn compare(a: &Surface, b: &Surface, chain: &OptionChain) -> Check<usize> {
+fn compare(a: &Surface, b: &Surface, chain: &OptionChain) -> TestResult<usize> {
     macro_rules! same {
         ($left:expr, $right:expr; |$x:ident| $($query:expr),+ $(,)?) => {
             $(assert_eq!({ let $x = &$left; $query }, { let $x = &$right; $query }, stringify!($query));)+
@@ -243,22 +262,24 @@ fn compare(a: &Surface, b: &Surface, chain: &OptionChain) -> Check<usize> {
 }
 
 #[test]
-fn every_fixture_survives_memory_and_json_round_trips() -> Check {
-    let manifest: Value = serde_json::from_str(include_str!("../../fixtures/manifest.json"))?;
+fn every_fixture_survives_memory_and_json_round_trips() -> TestResult {
+    let manifest: Value = serde_json::from_slice(&fs::read(fixtures_dir().join("manifest.json"))?)?;
     let mut checked = 0;
     for entry in manifest["fixtures"].as_array().unwrap() {
-        let name = entry["file"].as_str().unwrap();
-        check_round_trip(fixture(name), &mut checked).map_err(|err| format!("{name}: {err:?}"))?;
+        let file = entry["file"].as_str().unwrap();
+        let name = file.strip_suffix(".json").unwrap_or(file);
+        check_round_trip(load_fixture(name), &mut checked)
+            .map_err(|err| format!("{file}: {err:?}"))?;
     }
     assert!(checked > 0, "no discrete dividend events checked");
-    let mut inverse = fixture("syn_crypto_inverse_pure.json");
+    let mut inverse = load_fixture("syn_crypto_inverse_pure");
     inverse.spot_ref = None;
     round_trip(inverse)?;
     Ok(())
 }
 
 #[test]
-fn futures_delivery_rules_and_publication_weights() -> Check {
+fn futures_delivery_rules_and_publication_weights() -> TestResult {
     for (exercise, premium) in [(American, Upfront), (European, FuturesStyle)] {
         let spec = ContractSpec::linear_futures(exercise, premium);
         let mut books = Vec::new();
@@ -279,7 +300,7 @@ fn futures_delivery_rules_and_publication_weights() -> Check {
         }
     }
 
-    let mut chain = fixture("syn_futures_style_margin.json");
+    let mut chain = load_fixture("syn_futures_style_margin");
     chain.expiries[0].public_forward = Some(100.);
     chain.expiries[1].public_forward = None;
     let wire = round_trip(chain)?;
@@ -291,11 +312,11 @@ fn futures_delivery_rules_and_publication_weights() -> Check {
 
 #[cfg(target_pointer_width = "64")]
 #[test]
-fn native_counts_above_u32_round_trip() -> Check {
+fn native_counts_above_u32_round_trip() -> TestResult {
     let steps = u32::MAX as usize + 1;
     let mut config = FitConfig::default();
     config.american.min_tree_steps = steps;
-    let fit = unfold_with(&fixture("ext_bimodal_event.json"), &config)?;
+    let fit = unfold_with(&load_fixture("ext_bimodal_event"), &config)?;
     let snapshot = fit.surface.to_snapshot();
     let value = serde_json::to_value(&snapshot)?;
     assert_eq!(value["default_min_tree_steps"], json!(steps));
@@ -383,7 +404,7 @@ fn strict_wire_format_and_optional_fields() {
 
 #[test]
 fn validate_header_and_spot_carry() {
-    let mut value = wire(fixture("ext_bimodal_event.json"));
+    let mut value = wire(load_fixture("ext_bimodal_event"));
     value["expiries"][0]["label"] = json!("first");
     let first = value["expiries"][0]["maturity"].as_f64().unwrap();
     let spot = value["spot"].as_f64().unwrap();
@@ -438,7 +459,7 @@ fn validate_header_and_spot_carry() {
 
 #[test]
 fn published_dividends_survive_decimal_rounding() {
-    let mut value = wire(fixture("syn_american_discrete_div.json"));
+    let mut value = wire(load_fixture("syn_american_discrete_div"));
     let threshold = 5e-4 * value["spot"].as_f64().unwrap();
     let below = f64::from_bits(threshold.to_bits() - 1);
     value["expiries"][0]["dividend_pv_step"] = json!(below);
@@ -454,7 +475,7 @@ fn published_dividends_survive_decimal_rounding() {
 
 #[test]
 fn daily_margin_needs_explicit_style_and_uniform_selection() {
-    let mut value = wire(fixture("syn_futures_style_margin.json"));
+    let mut value = wire(load_fixture("syn_futures_style_margin"));
     reject_fields(&value, &[("/expiries/0/quote_selection", json!("all"))]);
     value["spec"]
         .as_object_mut()
@@ -465,7 +486,7 @@ fn daily_margin_needs_explicit_style_and_uniform_selection() {
 
 #[test]
 fn inverse_fill_sources_follow_anchor_positions() {
-    let mut value = wire(fixture("syn_crypto_inverse_pure.json"));
+    let mut value = wire(load_fixture("syn_crypto_inverse_pure"));
     let set = |v: &mut Value, rows: [(&str, f64); 3]| {
         for (i, (kind, forward)) in rows.into_iter().enumerate() {
             let row = &mut v["expiries"][i];
@@ -515,7 +536,7 @@ fn futures_spot_fallback_is_per_delivery_and_uses_one_price() {
     v["expiries"][3]["carry_source"] = source.clone();
     restore(&v).unwrap();
 
-    let mut v = wire(fixture("syn_futures_style_margin.json"));
+    let mut v = wire(load_fixture("syn_futures_style_margin"));
     for row in v["expiries"].as_array_mut().unwrap() {
         row["carry_source"] = source.clone();
     }
@@ -531,7 +552,7 @@ fn futures_spot_fallback_is_per_delivery_and_uses_one_price() {
 
 #[test]
 fn contract_specific_fields_and_shared_delivery() {
-    let inverse = wire(fixture("syn_crypto_inverse_pure.json"));
+    let inverse = wire(load_fixture("syn_crypto_inverse_pure"));
     reject_fields(
         &inverse,
         &[
@@ -606,7 +627,7 @@ fn contract_specific_fields_and_shared_delivery() {
 
 #[test]
 fn finite_inputs_must_also_produce_usable_interpolation() {
-    let mut chain = fixture("syn_crypto_inverse_pure.json");
+    let mut chain = load_fixture("syn_crypto_inverse_pure");
     chain.spot_ref = Some(1e-305);
     let fit = unfold(&chain).unwrap();
     assert!(fit.audit.unwrap().passed);
@@ -628,7 +649,7 @@ fn finite_inputs_must_also_produce_usable_interpolation() {
     }
 
     // Inverse carry has no discount rate that could independently overflow.
-    let mut inverse = wire(fixture("syn_crypto_inverse_pure.json"));
+    let mut inverse = wire(load_fixture("syn_crypto_inverse_pure"));
     inverse["expiries"][0]["maturity"] = json!(1e-320);
     reject(&inverse);
     inverse["expiries"][0]["maturity"] = json!(1e-200);
@@ -637,7 +658,7 @@ fn finite_inputs_must_also_produce_usable_interpolation() {
 
 #[test]
 fn spline_structure_and_delivery_boundaries() {
-    let mut value = wire(fixture("ext_bimodal_event.json"));
+    let mut value = wire(load_fixture("ext_bimodal_event"));
     reject_fields(
         &value,
         &[
@@ -673,7 +694,7 @@ fn spline_structure_and_delivery_boundaries() {
 }
 
 fn triangle() -> Value {
-    let mut value = wire(fixture("ext_bimodal_event.json"));
+    let mut value = wire(load_fixture("ext_bimodal_event"));
     value["expiries"].as_array_mut().unwrap().truncate(1);
     // A triangular density on [0.5, 1.5], with flat zero-density outer spans.
     let row = &mut value["expiries"][0];
@@ -686,7 +707,7 @@ fn triangle() -> Value {
 }
 
 #[test]
-fn tiny_rising_density_has_finite_tail_quantiles() -> Check {
+fn tiny_rising_density_has_finite_tail_quantiles() -> TestResult {
     let mut value = triangle();
     // Lift the first flat span slightly, keeping its left density zero.
     value["expiries"][0]["controls"][2] = json!(5. / 12. - 1e-15);
@@ -706,7 +727,7 @@ fn tiny_rising_density_has_finite_tail_quantiles() -> Check {
 }
 
 #[test]
-fn reverse_quantiles_approach_a_zero_density_endpoint() -> Check {
+fn reverse_quantiles_approach_a_zero_density_endpoint() -> TestResult {
     let surface = restore(&triangle())?;
     let dist = surface.expiry(0).unwrap().distribution().normalized();
     let falling = dist.condition(1.0..=1.5)?;
@@ -769,7 +790,7 @@ fn reject_torn_or_negative_curves_but_keep_solver_residuals() {
 
 #[test]
 fn adjacent_header_and_width_limits() {
-    let mut value = wire(fixture("ext_bimodal_event.json"));
+    let mut value = wire(load_fixture("ext_bimodal_event"));
     value["default_min_tree_steps"] = json!(2);
     value["expiries"][0]["maturity"] = json!(1e-12);
     value["expiries"][1]["maturity"] = json!(f64::from_bits(2e-12_f64.to_bits() + 1));
@@ -791,7 +812,7 @@ fn adjacent_header_and_width_limits() {
 
 #[test]
 fn margin_discounts_allow_solver_noise_only() {
-    let mut value = wire(fixture("syn_futures_style_margin.json"));
+    let mut value = wire(load_fixture("syn_futures_style_margin"));
     value["expiries"].as_array_mut().unwrap().truncate(1);
     linear(&mut value["expiries"][0], 100., 1. - 1e-10);
     assert_eq!(
@@ -833,7 +854,7 @@ fn discrete_yield_must_fit_on_both_sides_of_the_jump() {
 
 #[test]
 fn discrete_midpoint_must_retain_a_positive_forward() {
-    let mut value = wire(fixture("ext_bimodal_event.json"));
+    let mut value = wire(load_fixture("ext_bimodal_event"));
     value["spot"] = json!(100.);
     for row in value["expiries"].as_array_mut().unwrap() {
         linear(row, 1e-200, 1.);
@@ -848,7 +869,7 @@ fn discrete_midpoint_must_retain_a_positive_forward() {
 
 #[test]
 fn dividend_validation_follows_the_representable_midpoint() {
-    let mut v = wire(fixture("ext_bimodal_event.json"));
+    let mut v = wire(load_fixture("ext_bimodal_event"));
     v["spot"] = json!(100.);
     let rows = v["expiries"].as_array_mut().unwrap();
     rows.truncate(2);
@@ -883,7 +904,7 @@ fn dividend_validation_follows_the_representable_midpoint() {
 
 #[test]
 fn finite_variances_can_still_overflow_cubic_slopes() {
-    let mut value = wire(fixture("syn_crypto_inverse_pure.json"));
+    let mut value = wire(load_fixture("syn_crypto_inverse_pure"));
     for (i, t) in [1., 2., 1e100].into_iter().enumerate() {
         value["expiries"][i]["maturity"] = json!(t);
     }
@@ -1006,7 +1027,7 @@ fn published_dividend_cash_must_be_representable() {
 
 #[test]
 fn dividend_cash_overflow_rejects_an_otherwise_finite_snapshot() {
-    let mut v = wire(fixture("ext_bimodal_event.json"));
+    let mut v = wire(load_fixture("ext_bimodal_event"));
     v["spot"] = json!(1.);
     let unit = f64::from_bits(1);
     let rows = v["expiries"].as_array_mut().unwrap();
@@ -1025,7 +1046,7 @@ fn dividend_cash_overflow_rejects_an_otherwise_finite_snapshot() {
 
 #[test]
 fn pre_dividend_forward_must_stay_finite() {
-    let mut v = wire(fixture("ext_bimodal_event.json"));
+    let mut v = wire(load_fixture("ext_bimodal_event"));
     v["spot"] = json!(1.);
     let with_discount = |mut v: Value, d: f64| {
         for (i, pv) in [0., 0.5].into_iter().enumerate() {

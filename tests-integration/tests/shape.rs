@@ -14,7 +14,7 @@
 
 //! Distribution shape, sparse quote influence and strike order.
 
-use serde::Deserialize;
+use tests_integration::load_fixture;
 use tests_integration::reference_call;
 use unfold_core::ContractSpec;
 use unfold_core::ExerciseStyle::European;
@@ -32,11 +32,6 @@ use unfold_core::Surface;
 use unfold_core::score_quotes;
 use unfold_core::unfold;
 use unfold_core::unfold_with;
-
-#[derive(Deserialize)]
-struct Fixture {
-    input: OptionChain,
-}
 
 fn book(quotes: Vec<Quote>, tick: f64) -> OptionChain {
     let mut expiry = ExpiryQuotes::new(0.25, quotes);
@@ -548,8 +543,7 @@ fn disabling_density_smoothing_keeps_sparse_prices_within_one_tick() -> Result<(
 
 #[test]
 fn four_event_strikes_retain_the_dip_between_the_peaks() -> Result<()> {
-    let Fixture { mut input } =
-        serde_json::from_str(include_str!("../../fixtures/ext_bimodal_event.json")).unwrap();
+    let mut input = load_fixture("ext_bimodal_event");
     let strikes = [87.0, 96.0, 105.0, 114.0];
     let quotes = &mut input.expiries[0].quotes;
     quotes.retain(|q| strikes.contains(&q.strike));
@@ -566,8 +560,7 @@ fn four_event_strikes_retain_the_dip_between_the_peaks() -> Result<()> {
 
 #[test]
 fn event_quotes_keep_both_peaks_even_on_a_sparse_grid() -> Result<()> {
-    let Fixture { mut input } =
-        serde_json::from_str(include_str!("../../fixtures/ext_bimodal_event.json")).unwrap();
+    let mut input = load_fixture("ext_bimodal_event");
     for sparse in [false, true] {
         if sparse {
             let quotes = &mut input.expiries[0].quotes;
@@ -606,8 +599,7 @@ fn event_quotes_keep_both_peaks_even_on_a_sparse_grid() -> Result<()> {
 
 #[test]
 fn swapping_adjacent_quotes_preserves_all_short_dated_prices() -> Result<()> {
-    let Fixture { mut input } =
-        serde_json::from_str(include_str!("../../fixtures/ext_5min_0dte.json")).unwrap();
+    let mut input = load_fixture("ext_5min_0dte");
     let original = fit(&input)?;
     input.expiries[0].quotes.swap(17, 18);
     let reordered = fit(&input)?;
@@ -628,8 +620,7 @@ fn swapping_adjacent_quotes_preserves_all_short_dated_prices() -> Result<()> {
 
 #[test]
 fn short_dated_wings_can_price_at_zero_without_losing_nearby_time_value() -> Result<()> {
-    let Fixture { input } =
-        serde_json::from_str(include_str!("../../fixtures/ext_5min_0dte.json")).unwrap();
+    let input = load_fixture("ext_5min_0dte");
     let surface = fit(&input)?;
     let expiry = surface.expiry(0).unwrap();
     let pricer = expiry.pricer();

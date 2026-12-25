@@ -14,12 +14,8 @@
 
 //! Spline fitting, pricing, and distribution regressions.
 
-use std::fs;
-use std::path::Path;
-
 use approx::assert_abs_diff_eq;
 use approx::assert_abs_diff_ne;
-use serde::Deserialize;
 
 use super::SplineSolution;
 use super::qp::Qp;
@@ -41,23 +37,9 @@ use crate::Surface;
 use crate::american::TerminalPrices;
 use crate::audit_surface;
 use crate::score_quotes;
+use crate::test_support::load_fixture;
 use crate::unfold;
 use crate::unfold_with;
-
-pub(crate) fn load_fixture(name: &str) -> OptionChain {
-    #[derive(Deserialize)]
-    struct Fixture {
-        input: OptionChain,
-    }
-
-    let path = Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("../../fixtures")
-        .join(format!("{}.json", name.to_ascii_lowercase()));
-    let data = fs::read(&path).unwrap_or_else(|e| panic!("read {path:?}: {e}"));
-    serde_json::from_slice::<Fixture>(&data)
-        .unwrap_or_else(|e| panic!("parse {path:?}: {e}"))
-        .input
-}
 
 fn assert_same_prices_and_densities(
     chain: &OptionChain,
@@ -86,8 +68,8 @@ fn assert_same_prices_and_densities(
 }
 
 #[test]
-fn test_engine_matches_one_shot_fits() -> crate::Result<()> {
-    let chain = load_fixture("EXT_BIMODAL_EVENT");
+fn engine_matches_one_shot_fits() -> crate::Result<()> {
+    let chain = load_fixture("ext_bimodal_event");
     let default = unfold(&chain)?;
     let mut cfg = FitConfig::default();
     let explicit = unfold_with(&chain, &cfg)?;
@@ -113,8 +95,8 @@ fn test_engine_matches_one_shot_fits() -> crate::Result<()> {
 }
 
 #[test]
-fn test_engine_anchors_only_the_requested_fit() -> crate::Result<()> {
-    let mut chain = load_fixture("EXT_BIMODAL_EVENT");
+fn engine_anchors_only_the_requested_fit() -> crate::Result<()> {
+    let mut chain = load_fixture("ext_bimodal_event");
     let mut cfg = FitConfig::default();
     cfg.spline.anchor_weight = 1e4;
     let engine = Engine::new(cfg)?;
@@ -153,16 +135,16 @@ fn test_engine_anchors_only_the_requested_fit() -> crate::Result<()> {
 }
 
 #[test]
-fn test_quote_selection_contract_default_resolves_per_chain() -> crate::Result<()> {
+fn quote_selection_contract_default_resolves_per_chain() -> crate::Result<()> {
     let cfg = FitConfig::default();
     assert_eq!(cfg.quote_selection, QuoteSelection::ContractDefault);
     let engine = Engine::new(cfg)?;
     for (name, expected) in [
-        ("EXT_BIMODAL_EVENT", QuoteSelection::All),
-        ("SYN_FUTURES_STYLE_MARGIN", QuoteSelection::OtmOnly),
-        ("SYN_AMERICAN_DISCRETE_DIV", QuoteSelection::All),
-        ("EXT_LIMIT_UP_FUT", QuoteSelection::OtmOnly),
-        ("SYN_CRYPTO_INVERSE_PURE", QuoteSelection::OtmOnly),
+        ("ext_bimodal_event", QuoteSelection::All),
+        ("syn_futures_style_margin", QuoteSelection::OtmOnly),
+        ("syn_american_discrete_div", QuoteSelection::All),
+        ("ext_limit_up_fut", QuoteSelection::OtmOnly),
+        ("syn_crypto_inverse_pure", QuoteSelection::OtmOnly),
     ] {
         let chain = load_fixture(name);
         let base = engine.fit(&chain)?;

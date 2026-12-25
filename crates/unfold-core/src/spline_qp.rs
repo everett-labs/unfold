@@ -660,4 +660,4 @@ impl<'a> Probe<'a> {
 }
 
 #[cfg(test)]
-pub(crate) mod tests;
+mod tests;

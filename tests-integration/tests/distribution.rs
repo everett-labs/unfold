@@ -12,26 +12,33 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//! Conditional probabilities and distribution summaries.
+//! Distribution coordinates, quoted mass, conditional probabilities and moments.
 
 use std::ops::Bound::Excluded;
 use std::ops::Bound::Included;
 use std::ops::Bound::Unbounded;
 
 use approx::assert_abs_diff_eq;
-use serde::Deserialize;
+use tests_integration::load_fixture;
+use tests_integration::reference_call;
+use unfold_core::ContractSpec;
 use unfold_core::Distribution;
+use unfold_core::ExerciseStyle::American;
+use unfold_core::ExerciseStyle::European;
+use unfold_core::ExpiryQuotes;
 use unfold_core::FitConfig;
 use unfold_core::OptionChain;
+use unfold_core::OptionKind::Call;
+use unfold_core::OptionKind::Put;
+use unfold_core::PremiumStyle::FuturesStyle;
+use unfold_core::PremiumStyle::Upfront;
+use unfold_core::Quote;
+use unfold_core::QuoteSelection;
 use unfold_core::Result;
 use unfold_core::Surface;
+use unfold_core::score_quotes;
 use unfold_core::unfold;
 use unfold_core::unfold_with;
-
-#[derive(Deserialize)]
-struct Fixture {
-    input: OptionChain,
-}
 
 const RATE: f64 = 32.;
 
@@ -40,11 +47,10 @@ fn event() -> Result<Surface> {
 }
 
 fn event_with_rate(rate: f64) -> Result<Surface> {
-    let fixture: Fixture =
-        serde_json::from_str(include_str!("../../fixtures/ext_bimodal_event.json")).unwrap();
+    let input = load_fixture("ext_bimodal_event");
     let mut cfg = FitConfig::default();
     cfg.spline.right_tail_lambda = Some(rate);
-    Ok(unfold_with(&fixture.input, &cfg)?.surface)
+    Ok(unfold_with(&input, &cfg)?.surface)
 }
 
 #[test]
@@ -327,10 +333,7 @@ fn density_grid(
 
 #[test]
 fn moments_match_density_quadrature() -> Result<()> {
-    let input =
-        serde_json::from_str::<Fixture>(include_str!("../../fixtures/ext_crash_250iv.json"))
-            .unwrap()
-            .input;
+    let input = load_fixture("ext_crash_250iv");
     let fit = unfold(&input)?;
     let e = fit.surface.expiries().next_back().unwrap();
     let d = e.distribution();
@@ -611,5 +614,252 @@ fn short_spot_preserves_log_shape_and_handles_unrepresentable_inverse_strikes() 
     }
     let interior = d.condition(0.25..4.)?.prob_between(0.99999, 1.00001);
     assert!(interior > 0. && interior < 1.);
+    Ok(())
+}
+
+// No published forward. Each pair implies F = 100 minus the shift on its put.
+fn parity_chain(strikes: &[f64], terms: impl Fn(f64) -> (f64, f64)) -> OptionChain {
+    let mut quotes = Vec::new();
+    for &k in strikes {
+        let (half, shift) = terms(k);
+        let call = 100.0 * reference_call(k / 100.0, 0.04);
+        let put = call + k - 100.0 + shift;
+        quotes.push(Quote::call(k, call - half, call + half));
+        quotes.push(Quote::put(k, put - half, put + half));
+    }
+    let spec = ContractSpec::linear_futures(European, FuturesStyle);
+    OptionChain::new(spec, 0.01, vec![ExpiryQuotes::new(1.0, quotes)])
+}
+
+#[test]
+fn quoted_mass_uses_only_selected_spreads_in_every_coordinate() -> Result<()> {
+    // 115 / 100 * 100 rounds away from the listed strike.
+    let mut book = ExpiryQuotes::new(
+        0.25,
+        vec![
+            Quote::ask_only(Call, 150., 0.1),
+            Quote::call(115., 0.3, 0.4),
+            // Exercise covers the bid, but the listed quote is still two-sided.
+            Quote::call(98., 2., 5.1),
+            Quote::call(105., 1.9, 2.),
+        ],
+    );
+    book.public_forward = Some(100.);
+    let mut chain = OptionChain::new(
+        ContractSpec::linear_futures(American, Upfront),
+        0.01,
+        vec![book],
+    );
+    let check = |chain: &OptionChain, quote_selection, lo, count| -> Result<()> {
+        let cfg = FitConfig {
+            quote_selection,
+            ..FitConfig::default()
+        };
+        let fit = unfold_with(chain, &cfg)?;
+        assert_eq!(fit.diagnostics.quote_fit.n_evaluated_quotes, count);
+        assert_eq!(
+            score_quotes(&fit.surface, chain, 1e-4)?,
+            fit.diagnostics.quote_fit
+        );
+        let expiry = fit.surface.expiry(0).unwrap();
+        assert_eq!(expiry.quoted_strike_range(), Some((lo, 115.)));
+        let price = expiry.distribution();
+        let expected = price.cdf(115.) - price.cdf(lo);
+        assert!(expected > 0. && price.cdf(150.) > price.cdf(115.));
+        assert!(price.cdf(lo) > price.cdf(70.));
+        for dist in [price, price.normalized(), price.log_returns()] {
+            assert_abs_diff_eq!(dist.quoted_mass().unwrap(), expected, epsilon = 1e-12);
+        }
+        Ok(())
+    };
+    check(&chain, QuoteSelection::OtmOnly, 105., 2)?;
+    check(&chain, QuoteSelection::All, 98., 3)?;
+
+    // Even a bid far above neighboring call bounds leaves a listed spread.
+    for bid in [6.5, 25.] {
+        let mut extended = chain.clone();
+        extended.expiries[0]
+            .quotes
+            .push(Quote::call(95., bid, bid + 0.1));
+        for selection in [QuoteSelection::OtmOnly, QuoteSelection::ContractDefault] {
+            check(&extended, selection, 105., 2)?;
+        }
+        check(&extended, QuoteSelection::All, 95., 4)?;
+    }
+
+    chain.expiries[0]
+        .quotes
+        .extend([Quote::put(90., 0.7, 0.8), Quote::ask_only(Put, 70., 0.1)]);
+    check(&chain, QuoteSelection::OtmOnly, 90., 3)
+}
+
+#[test]
+fn american_quoted_mass_keeps_listed_strikes_when_carry_moves() -> Result<()> {
+    let (lo, hi) = (85., 115.);
+    let mut chain = parity_chain(&[lo, 95., 100., 105., hi], |_| (0.01, 0.));
+    chain.spec = ContractSpec::linear_futures(American, Upfront);
+    let published = 105.;
+    chain.expiries[0].public_forward = Some(published);
+
+    let fit = unfold(&chain)?;
+    let expiry = fit.surface.expiry(0).unwrap();
+    assert!(fit.diagnostics.american_iterations > 0);
+    assert!((expiry.forward() - published).abs() > chain.tick);
+    assert_eq!(expiry.quoted_strike_range(), Some((lo, hi)));
+    let price = expiry.distribution();
+    let expected = price.prob_between(lo, hi);
+    assert!(expected > 0. && expected < 1.);
+    assert_abs_diff_eq!(price.quoted_mass().unwrap(), expected, epsilon = 1e-12);
+    Ok(())
+}
+
+#[test]
+fn quoted_mass_distinguishes_a_single_strike_from_an_unquoted_span() -> Result<()> {
+    let book = |time, quotes| {
+        let mut expiry = ExpiryQuotes::new(time, quotes);
+        expiry.public_forward = Some(100.);
+        expiry.delivery = Some("shared".into());
+        expiry
+    };
+    let chain = OptionChain::new(
+        ContractSpec::linear_futures(European, FuturesStyle),
+        0.01,
+        vec![
+            book(0.25, vec![Quote::call(100., 3.9, 4.1)]),
+            book(
+                0.5,
+                vec![
+                    Quote::ask_only(Call, 110., 3.),
+                    Quote::bid_only(Put, 90., 1.),
+                ],
+            ),
+        ],
+    );
+    let fit = unfold(&chain)?;
+    let near = fit.surface.expiry(0).unwrap();
+    let far = fit.surface.expiry(1).unwrap();
+    assert_eq!(near.quoted_strike_range(), Some((100., 100.)));
+    assert_eq!(near.distribution().quoted_mass(), Some(0.));
+    assert_eq!(far.quoted_strike_range(), None);
+    assert_eq!(far.distribution().quoted_mass(), None);
+    Ok(())
+}
+
+#[test]
+fn distribution_coordinates_preserve_events_and_transform_density() {
+    let surface = unfold(&load_fixture("syn_american_discrete_div"))
+        .expect("fit")
+        .surface;
+    for expiry in surface.expiries() {
+        let price = expiry.distribution();
+        let norm = price.normalized();
+        let log = norm.log_returns();
+        let f = expiry.forward();
+        for x in [0.8_f64, 0.98, 1.0, 1.05, 1.25] {
+            let k = x * f;
+            let r = x.ln();
+            assert_eq!(norm.cdf(x), log.normalized().cdf(x));
+            assert_abs_diff_eq!(price.cdf(k), norm.cdf(x), epsilon = 1e-12);
+            assert_abs_diff_eq!(price.prob_above(k), log.prob_above(r), epsilon = 1e-12);
+            assert_abs_diff_eq!(price.density(k) * f, norm.density(x), epsilon = 1e-10);
+            assert_abs_diff_eq!(price.density(k) * k, log.density(r), epsilon = 1e-10);
+        }
+        for p in [0.1, 0.5, 0.9] {
+            let x = norm.quantile(p).expect("interior probability");
+            assert_eq!(price.quantile(p), Some(x * f));
+            assert_eq!(log.quantile(p), Some(x.ln()));
+        }
+    }
+}
+
+#[test]
+fn distribution_inverts_both_wings() {
+    for name in [
+        "ext_crash_250iv",
+        "ext_bimodal_event",
+        "ext_5min_0dte",
+        "syn_crypto_inverse_pure",
+    ] {
+        let surface = unfold(&load_fixture(name)).expect("fit").surface;
+        for expiry in surface.expiries() {
+            let dist = expiry.distribution().normalized();
+            let mut previous = 0.0;
+            for p in [
+                1e-12,
+                1e-6,
+                0.01,
+                0.1,
+                0.5,
+                0.9,
+                0.99,
+                1.0 - 1e-6,
+                1.0 - 1e-12,
+            ] {
+                let x = dist.quantile(p).expect("interior probability");
+                assert!(x > previous);
+                assert_abs_diff_eq!(dist.cdf(x), p, epsilon = 1e-11);
+                previous = x;
+            }
+            let lo = dist.quantile(0.1).expect("tenth percentile");
+            let hi = dist.quantile(0.9).expect("ninetieth percentile");
+            assert_abs_diff_eq!(dist.prob_between(lo, hi), 0.8, epsilon = 1e-11);
+        }
+    }
+}
+
+#[test]
+fn distribution_endpoints() {
+    let surface = unfold(&load_fixture("ext_crash_250iv"))
+        .expect("fit")
+        .surface;
+    let dist = surface
+        .expiries()
+        .next_back()
+        .expect("listed expiry")
+        .distribution()
+        .normalized();
+    for p in [-1.0, 0.0, 1.0, 2.0, f64::NAN, f64::INFINITY] {
+        assert_eq!(dist.quantile(p), None);
+    }
+    assert!(dist.cdf(f64::NAN).is_nan());
+    assert!(dist.density(f64::NAN).is_nan());
+    assert!(dist.prob_between(0.2, f64::NAN).is_nan());
+    assert_eq!(dist.prob_between(1.2, 0.8), 0.0);
+    assert_eq!(dist.prob_between(0.8, 0.8), 0.0);
+    assert_eq!(dist.prob_between(0.0, f64::INFINITY), 1.0);
+    assert_eq!(dist.density(-1.0), 0.0);
+    assert_eq!(dist.cdf(0.0), 0.0);
+    assert_eq!(dist.log_returns().cdf(0.0), dist.cdf(1.0));
+    assert_eq!(dist.log_returns().density(1000.0), 0.0);
+}
+
+#[test]
+fn inverse_parity_and_strike_density_moments() -> Result<()> {
+    let chain = load_fixture("syn_crypto_inverse_pure");
+    let surface = unfold(&chain)?.surface;
+    for (j, expiry) in surface.expiries().enumerate() {
+        let f = expiry.forward();
+        let dist = expiry.distribution();
+        for k in [0.8 * f, f, 1.2 * f] {
+            let call = expiry.european_price(Call, k)?;
+            let put = expiry.european_price(Put, k)?;
+            assert_abs_diff_eq!(call - put, 1.0 - k / f, epsilon = 1e-12);
+        }
+        // Integrate the public strike density independently on a log-strike grid.
+        // Under the quote-currency forward measure, E[K / F] = 1.
+        let mut mass = 0.0;
+        let mut mean = 0.0;
+        let step = 0.0001;
+        for i in -80_000..80_000 {
+            let k = f * ((f64::from(i) + 0.5) * step).exp();
+            let weight = dist.density(k) * k * step;
+            assert!(weight >= 0.0);
+            mass += weight;
+            mean += weight * k / f;
+        }
+        println!("Inverse expiry {j}, mass={mass:.8}, mean/F={mean:.8}");
+        assert_abs_diff_eq!(mass, 1.0, epsilon = 1e-5);
+        assert_abs_diff_eq!(mean, 1.0, epsilon = 1e-5);
+    }
     Ok(())
 }

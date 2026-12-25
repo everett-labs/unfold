@@ -23,12 +23,12 @@ release = false
 
 [dependencies]
 libm = { workspace = true }
-
-[dev-dependencies]
-approx = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true, features = ["float_roundtrip"] }
 unfold-core = { path = "../crates/unfold-core" }
+
+[dev-dependencies]
+approx = { workspace = true }
 
 [lints]
 workspace = true

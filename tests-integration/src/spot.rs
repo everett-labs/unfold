@@ -12,9 +12,15 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+//! Independent CRR tree reference generator for American spot option chains.
+
+use unfold_core::ContractSpec;
 use unfold_core::ExerciseStyle::American;
-use unfold_core::OptionKind::*;
-use unfold_core::*;
+use unfold_core::ExpiryQuotes;
+use unfold_core::OptionChain;
+use unfold_core::OptionKind::Call;
+use unfold_core::OptionKind::Put;
+use unfold_core::Quote;
 
 pub const RATE: f64 = 0.04;
 pub const DT: f64 = 1. / 800.;

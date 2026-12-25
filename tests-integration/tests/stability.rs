@@ -27,11 +27,8 @@
 //! * Each ±0.25 tick jitter seed must retain 90% coverage and keep median/max shifts within
 //!   0.20/1.00 vp at every expiry.
 
-use std::error::Error;
-use std::fs;
-use std::path::Path;
-
-use serde::Deserialize;
+use tests_integration::TestResult;
+use tests_integration::load_fixture;
 use tests_integration::reference_call;
 use unfold_core::ContractSpec;
 use unfold_core::ExerciseStyle;
@@ -46,21 +43,9 @@ use unfold_core::config::CarryConfig;
 use unfold_core::score_quotes;
 use unfold_core::unfold;
 
-type TestResult<T = ()> = Result<T, Box<dyn Error>>;
 type Grid = [f64; 31];
 
 const SCORE_TOL_TICKS: f64 = 1e-4;
-
-fn load_fixture(name: &str) -> TestResult<OptionChain> {
-    #[derive(Deserialize)]
-    struct Fixture {
-        input: OptionChain,
-    }
-    let path = Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("../fixtures")
-        .join(format!("{}.json", name.to_ascii_lowercase()));
-    Ok(serde_json::from_slice::<Fixture>(&fs::read(path)?)?.input)
-}
 
 fn failed<const N: usize>(checks: [(bool, &str); N]) -> String {
     checks
@@ -275,12 +260,12 @@ fn check_ramp(mode: RampMode) -> TestResult {
 }
 
 #[test]
-fn test_conflict_ramp_smoothness() -> TestResult {
+fn conflict_ramp_stays_smooth() -> TestResult {
     check_ramp(RampMode::BothLegs)
 }
 
 #[test]
-fn test_itm_conflict_ramp_smoothness() -> TestResult {
+fn itm_conflict_ramp_stays_smooth() -> TestResult {
     check_ramp(RampMode::ItmOnly)
 }
 
@@ -609,7 +594,7 @@ fn run_poison_fixture<S>(
     expected: S,
     build: CaseBuilder<S>,
 ) -> TestResult<Vec<String>> {
-    let chain = load_fixture(name)?;
+    let chain = load_fixture(name);
     let fit = unfold(&chain)?;
     let expiry = fit.surface.expiry(1).ok_or("missing clean expiry")?;
     if expiry.maturity() != chain.expiries[1].maturity {
@@ -646,11 +631,11 @@ fn check_poison<S>(fixtures: [(&str, S); 3], build: CaseBuilder<S>) {
 }
 
 #[test]
-fn test_poison_quote_resilience() {
+fn isolated_poison_quotes_stay_local() {
     let fixtures = [
-        ("EXT_ULTRA_LOW_VOL", 3),
-        ("SYN_AMERICAN_DISCRETE_DIV", 2),
-        ("SYN_CRYPTO_INVERSE_PURE", 1),
+        ("ext_ultra_low_vol", 3),
+        ("syn_american_discrete_div", 2),
+        ("syn_crypto_inverse_pure", 1),
     ];
     check_poison(fixtures, |_, chain, _, cands, picks| {
         Ok((simultaneous_cases(chain, cands, picks)?, Vec::new()))
@@ -658,12 +643,12 @@ fn test_poison_quote_resilience() {
 }
 
 #[test]
-fn test_poison_single_strike_bidirectional_sweep() {
+fn single_strike_bidirectional_poison_sweep_stays_local() {
     // The two invalid low-vol downs overlap their original spreads. Four other
     // downs still admit a convex curve, so only 34 of 38 require recovery.
     let fixtures = [
         (
-            "EXT_ULTRA_LOW_VOL",
+            "ext_ultra_low_vol",
             SweepSpec {
                 interior: 20,
                 valid: 38,
@@ -671,7 +656,7 @@ fn test_poison_single_strike_bidirectional_sweep() {
             },
         ),
         (
-            "SYN_AMERICAN_DISCRETE_DIV",
+            "syn_american_discrete_div",
             SweepSpec {
                 interior: 7,
                 valid: 14,
@@ -679,7 +664,7 @@ fn test_poison_single_strike_bidirectional_sweep() {
             },
         ),
         (
-            "SYN_CRYPTO_INVERSE_PURE",
+            "syn_crypto_inverse_pure",
             SweepSpec {
                 interior: 4,
                 valid: 8,
@@ -713,8 +698,8 @@ fn jitter(chain: &OptionChain, seed: u64) -> OptionChain {
 }
 
 #[test]
-fn test_jitter_lipschitz_stability() -> TestResult {
-    let chain = load_fixture("SYN_AMERICAN_DISCRETE_DIV")?;
+fn jitter_perturbations_stay_lipschitz_stable() -> TestResult {
+    let chain = load_fixture("syn_american_discrete_div");
     let clean = unfold(&chain)?;
     let baseline = clean
         .surface

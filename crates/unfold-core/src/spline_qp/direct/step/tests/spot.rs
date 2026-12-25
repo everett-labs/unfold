@@ -14,12 +14,18 @@
 
 use approx::assert_abs_diff_eq;
 
-use super::*;
+use super::super::*;
+use crate::ContractSpec;
+use crate::ErrorKind;
 use crate::ExerciseStyle::American;
-use crate::OptionKind::*;
+use crate::ExpiryQuotes;
+use crate::OptionChain;
+use crate::OptionKind::Call;
+use crate::OptionKind::Put;
+use crate::Quote;
+use crate::QuoteSelection;
 use crate::black::black_price;
 use crate::carry::estimate_carry;
-use crate::*;
 
 static CONFIG: std::sync::LazyLock<FitConfig> = std::sync::LazyLock::new(FitConfig::default);
 const SPEC: ContractSpec = ContractSpec::linear_spot(American);

@@ -189,3 +189,6 @@ pub use expiry::Moments;
 pub use expiry::Pricer;
 pub use spline_qp::Surface;
 pub use spline_qp::SurfaceSnapshot;
+
+#[cfg(test)]
+pub(crate) mod test_support;

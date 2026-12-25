@@ -16,6 +16,7 @@
 
 use approx::assert_abs_diff_eq;
 use approx::assert_abs_diff_ne;
+use tests_integration::TestResult;
 use tests_integration::reference_call;
 use unfold_core::CarryQuery;
 use unfold_core::ContractSpec;
@@ -36,8 +37,6 @@ use unfold_core::Surface;
 use unfold_core::score_quotes;
 use unfold_core::unfold;
 use unfold_core::unfold_with;
-
-type TestResult<T = ()> = Result<T, Box<dyn std::error::Error>>;
 
 fn expiry(t: f64, atm: f64, delivery: Option<&str>) -> ExpiryQuotes {
     let mut e = ExpiryQuotes::new(t, Vec::new());
