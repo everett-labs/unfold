@@ -991,8 +991,16 @@ fn single_expiry_funding_prior_freeze_preserves_potential_and_converges() -> Res
 
     // Part 2: End-to-end direct fit converges cleanly well within max_iterations
     // and passes audit without 2-cycling.
-    let (surface, _, _, passes) =
-        super::super::fit(&chain, &book, &raw, &cfg, &selection, None, &mut vec![])?;
+    let (surface, _, _, passes) = super::super::fit(
+        &chain,
+        &book,
+        &raw,
+        &cfg,
+        &selection,
+        None,
+        super::super::CashPolicy::Joint,
+        &mut vec![],
+    )?;
     assert!(
         passes <= 20,
         "single-expiry -200bp fit took {passes} iterations"

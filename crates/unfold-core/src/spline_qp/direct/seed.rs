@@ -29,7 +29,7 @@ fn elapsed(times: &[f64], j: usize) -> f64 {
     (times[j] - j.checked_sub(1).map_or(0., |i| times[i])).max(1e-9)
 }
 
-pub(super) fn supported_term(chain: &PreparedChain<'_>, base: &CarryCurve) -> bool {
+pub(crate) fn supported_term(chain: &PreparedChain<'_>, base: &CarryCurve) -> bool {
     let n = base.f.len();
     base.dividends.is_some()
         && n >= 4
@@ -620,12 +620,32 @@ pub(super) fn spot_seed(
     raw: &CarryCurve,
     fit_cfg: &FitConfig,
     bounds: &[(f64, f64)],
+    cash_policy: CashPolicy,
 ) -> Result<Seed> {
     let cfg = &fit_cfg.carry;
     let n = raw.f.len();
     let tick = chain.min_tick();
     let books = (0..n).map(|j| book::parity(chain, j)).collect::<Vec<_>>();
     let (pilot, support) = crossings(chain, raw, cfg, &books)?;
+    if cash_policy == CashPolicy::NoPayments {
+        let mut forwards = pilot.f;
+        let mut discounts = pilot.d;
+        clamp_feasible(
+            pilot.s0,
+            &mut forwards,
+            &mut discounts,
+            &pilot.times,
+            bounds,
+            !cfg.allow_negative_rates,
+        );
+        return Ok(Seed {
+            base: raw.trial(chain, pilot.s0, forwards, discounts, vec![0.0; n])?,
+            plateau: false,
+            plateau_expiries: vec![false; n],
+            allowed: vec![false; n],
+            continuous: true,
+        });
+    }
     let mut spot = pilot.s0;
     let front = pilot.a[0];
     let paired_only = fit_cfg.quote_selection == crate::QuoteSelection::OtmOnly;
@@ -1051,7 +1071,7 @@ mod tests {
         let listed = input.prepare()?;
         let (chain, raw) = super::super::prepare(&listed, &cfg)?;
         let bounds = times.map(|t| cfg.carry.discount_bounds(chain.spec, t, false));
-        let seed = spot_seed(&chain, &raw, &cfg, &bounds)?;
+        let seed = spot_seed(&chain, &raw, &cfg, &bounds, CashPolicy::Joint)?;
         // `seed.base` and `seed.continuous` remain 100% market-derived even when
         // an uncorroborated cash declaration unlocks `allowed[1]`.
         assert!(seed.allowed[1], "declared window must remain allowed");
@@ -1090,7 +1110,7 @@ mod tests {
         let decoy_listed = decoy.prepare()?;
         let (decoy_chain, decoy_raw) = super::super::prepare(&decoy_listed, &cfg)?;
         let bounds = times.map(|t| cfg.carry.discount_bounds(decoy_chain.spec, t, false));
-        let decoy_seed = spot_seed(&decoy_chain, &decoy_raw, &cfg, &bounds)?;
+        let decoy_seed = spot_seed(&decoy_chain, &decoy_raw, &cfg, &bounds, CashPolicy::Joint)?;
         assert!(
             !decoy_seed.allowed[1],
             "stale low spot_ref on 0DTE front must not unlock a decoy window"
@@ -1111,7 +1131,7 @@ mod tests {
         real.declared_dividends = vec![DeclaredDividend::cash(0.35, 1.5)];
         let real_listed = real.prepare()?;
         let (real_chain, real_raw) = super::super::prepare(&real_listed, &cfg)?;
-        let real_seed = spot_seed(&real_chain, &real_raw, &cfg, &bounds)?;
+        let real_seed = spot_seed(&real_chain, &real_raw, &cfg, &bounds, CashPolicy::Joint)?;
         assert_eq!(real_seed.base.dividend_pv_steps().unwrap()[2], 0.0);
         assert!(
             real_seed.allowed[2],
@@ -1149,12 +1169,85 @@ mod tests {
         let listed = input.prepare()?;
         let (chain, raw) = super::super::prepare(&listed, &cfg)?;
         let bounds = times.map(|t| cfg.carry.discount_bounds(chain.spec, t, false));
-        let seed = spot_seed(&chain, &raw, &cfg, &bounds)?;
+        let seed = spot_seed(&chain, &raw, &cfg, &bounds, CashPolicy::Joint)?;
         assert!(seed.allowed[1], "preceding dividend window must be allowed");
         assert!(
             seed.allowed[2],
             "disjoint strikes on last expiry must not falsely trigger eep_decay_only"
         );
+        Ok(())
+    }
+
+    #[test]
+    fn no_payments_policy_clears_plateau_and_converges_without_dividends() -> Result<()> {
+        let books = [(0.25, -0.5), (0.5, 0.0), (0.75, 0.0)].map(|(maturity, extra)| {
+            let mut quotes = vec![
+                crate::Quote::call(100.0, 4.0, 5.0),
+                crate::Quote::put(100.0, 4.0, 5.0),
+            ];
+            for (strike, mid) in [(80.0, 20.8 + extra), (90.0, 10.9 + extra)] {
+                quotes.push(crate::Quote::call(strike, mid - 0.01, mid + 0.01));
+                quotes.push(crate::Quote::put(200.0 - strike, mid - 0.01, mid + 0.01));
+            }
+            crate::ExpiryQuotes::new(maturity, quotes)
+        });
+        let mut input = crate::OptionChain::new(
+            crate::ContractSpec::linear_spot(crate::ExerciseStyle::American),
+            0.01,
+            books.into(),
+        );
+        input.spot_ref = Some(100.0);
+
+        let cfg = FitConfig::default();
+        let listed = input.prepare()?;
+        let (chain, raw) = super::super::prepare(&listed, &cfg)?;
+        let bounds: Vec<(f64, f64)> = chain
+            .expiries
+            .iter()
+            .map(|expiry| {
+                cfg.carry
+                    .discount_bounds(chain.spec, expiry.maturity, false)
+            })
+            .collect();
+
+        // Control: Joint policy detects the early-exercise plateau and opens a cash window.
+        let joint_seed = spot_seed(&chain, &raw, &cfg, &bounds, CashPolicy::Joint)?;
+        assert!(joint_seed.plateau, "control chain must trigger plateau");
+        assert!(
+            joint_seed.allowed.iter().any(|&flag| flag),
+            "control chain must open a discrete cash window"
+        );
+
+        // NoPayments policy must suppress plateau, disallow all cash windows, stay continuous,
+        // and produce an audit-passing surface with zero dividends.
+        let smooth_seed = spot_seed(&chain, &raw, &cfg, &bounds, CashPolicy::NoPayments)?;
+        assert!(!smooth_seed.plateau);
+        assert!(smooth_seed.plateau_expiries.iter().all(|&flag| !flag));
+        assert!(smooth_seed.allowed.iter().all(|&flag| !flag));
+        assert!(smooth_seed.continuous);
+        assert!(
+            smooth_seed
+                .base
+                .dividend_pv_steps()
+                .unwrap()
+                .iter()
+                .all(|&pv| pv == 0.0)
+        );
+
+        let selection = vec![ResolvedQuoteSelection::All; chain.expiries.len()];
+        let (surface, _, _, _) = super::super::fit(
+            &listed,
+            &chain,
+            &raw,
+            &cfg,
+            &selection,
+            None,
+            CashPolicy::NoPayments,
+            &mut Vec::new(),
+        )?;
+        assert!(surface.carry().dividends().unwrap().is_empty());
+        let audit = crate::audit_surface(&surface, Some(&input), 1e-4, 0.0)?;
+        assert!(audit.passed, "{audit:?}");
         Ok(())
     }
 }

@@ -14,25 +14,37 @@
 
 //! Read-only calibration confidence and structural evidence diagnostics.
 
+use std::collections::BTreeMap;
+
 use serde::Deserialize;
 use serde::Serialize;
 
+use crate::audit::AuditReport;
 use crate::carry::CarryCurve;
 use crate::carry::log_discount_between;
+use crate::chain::OptionChain;
 use crate::chain::OptionKind;
 use crate::chain::PreparedChain;
 use crate::chain::RATE_DEADBAND;
 use crate::chain::Row;
+use crate::engine::Engine;
 use crate::engine::FitConfig;
 use crate::prices::RawPrice;
 use crate::prices::RawSpread;
 use crate::spline_qp::Surface;
+use crate::spline_qp::direct::CashPolicy;
 use crate::spline_qp::direct::contrast_scores;
+use crate::spline_qp::direct::supported_term;
 use crate::statistics::median;
 
 /// Annualized rate gap (200 bp) above which external rate-curve disagreement
 /// escalates from informational to investigate.
 const SEVERE_RATE_GAP: f64 = 0.02;
+
+/// Log-discount discrepancy (`|r_fitted - r_ref| * T = 100 bp` of actual
+/// discount factor) above which a `>= SEVERE_RATE_GAP` disagreement escalates
+/// to investigate even when individual expiries have weak discount leverage.
+const SEVERE_DISCOUNT_GAP: f64 = 0.01;
 
 /// Summary severity for calibration confidence diagnostics.
 ///
@@ -151,12 +163,28 @@ pub struct CalibrationConfidence {
 
 /// Internal suspect candidate retained for downstream counterfactual checks.
 #[derive(Debug, Clone, Copy)]
-pub(crate) struct Suspect {
-    pub expiry_index: usize,
-    pub strike: f64,
-    pub strength: f64,
-    pub peers: usize,
-    pub parity: f64,
+struct Suspect {
+    expiry_index: usize,
+    strike: f64,
+    strength: f64,
+    peers: usize,
+    parity: f64,
+}
+
+impl Suspect {
+    fn to_public(self) -> SuspectStrike {
+        SuspectStrike {
+            expiry_index: self.expiry_index,
+            strike: self.strike,
+            score: saturating_non_neg(self.strength),
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+enum CounterfactualJob {
+    DropStrike { expiry_index: usize, strike: f64 },
+    NoPayments,
 }
 
 #[derive(Clone, Copy)]
@@ -214,11 +242,15 @@ fn live_pairs(chain: &PreparedChain<'_>, expiry_index: usize) -> Vec<LivePair> {
         .collect()
 }
 
-/// Compute read-only static confidence diagnostics from the prepared chain and fitted surface.
-pub(crate) fn assess_static(
+/// Compute read-only confidence diagnostics, running on-demand American
+/// counterfactual refits when cheap structural triggers fire.
+pub(crate) fn assess(
+    input: &OptionChain,
     chain: &PreparedChain<'_>,
     surface: &Surface,
+    audit: Option<&AuditReport>,
     cfg: &FitConfig,
+    anchor: Option<&Surface>,
 ) -> CalibrationConfidence {
     let carry = surface.carry();
     let mut level = ConfidenceLevel::Informational;
@@ -250,15 +282,138 @@ pub(crate) fn assess_static(
         level = level.max(ConfidenceLevel::Investigate);
     }
 
-    let suspect_strike = find_suspect_strike(chain, carry, cfg).map(|suspect| SuspectStrike {
-        expiry_index: suspect.expiry_index,
-        strike: suspect.strike,
-        score: saturating_non_neg(suspect.strength),
-    });
+    let mut candidates = find_actionable_suspects(chain, carry, cfg);
+    let mut suspect_strike = candidates.first().copied().map(Suspect::to_public);
     if suspect_strike.is_some() {
         reasons.push(ConfidenceReason::QuoteConflict);
         level = level.max(ConfidenceLevel::Investigate);
     }
+
+    candidates.truncate(2);
+    let run_smooth = smooth_candidate(chain, surface);
+    let mut sensitivity = None;
+
+    if chain.spec.is_american() && (!candidates.is_empty() || run_smooth) {
+        if !(cfg.run_audit && audit.is_some_and(|report| report.passed)) {
+            if run_smooth {
+                reasons.push(ConfidenceReason::CompetingCarryModel);
+                level = level.max(ConfidenceLevel::Investigate);
+            }
+            reasons.push(ConfidenceReason::IncompleteCheck);
+            level = level.max(ConfidenceLevel::Investigate);
+        } else {
+            let mut jobs = Vec::with_capacity(candidates.len() + usize::from(run_smooth));
+            for candidate in &candidates {
+                jobs.push(CounterfactualJob::DropStrike {
+                    expiry_index: candidate.expiry_index,
+                    strike: candidate.strike,
+                });
+            }
+            if run_smooth {
+                jobs.push(CounterfactualJob::NoPayments);
+            }
+
+            let outcomes = run_parallel(&jobs, |job| match *job {
+                CounterfactualJob::DropStrike {
+                    expiry_index,
+                    strike,
+                } => {
+                    let reduced = chain_without_strikes(input, chain, &[(expiry_index, strike)]);
+                    Engine::solve_counterfactual(&reduced, cfg, anchor, CashPolicy::Joint)
+                }
+                CounterfactualJob::NoPayments => {
+                    Engine::solve_counterfactual(input, cfg, anchor, CashPolicy::NoPayments)
+                }
+            });
+
+            let mut outcomes = outcomes.into_iter();
+            let mut best_deletion: Option<(Suspect, CounterfactualSensitivity)> = None;
+            let mut incomplete = false;
+            for candidate in candidates {
+                match outcomes.next().flatten() {
+                    Some(alt) => {
+                        let candidate_sensitivity =
+                            measure_sensitivity(surface, &alt, chain.min_tick());
+                        let better = best_deletion.is_none_or(|(_, prev)| {
+                            let (prev_tier, prev_mag) = sensitivity_rank(&prev);
+                            let (cur_tier, cur_mag) = sensitivity_rank(&candidate_sensitivity);
+                            cur_tier > prev_tier || (cur_tier == prev_tier && cur_mag > prev_mag)
+                        });
+                        if better {
+                            best_deletion = Some((candidate, candidate_sensitivity));
+                        }
+                    }
+                    None => incomplete = true,
+                }
+            }
+
+            if let Some((best_candidate, best_sensitivity)) = best_deletion {
+                sensitivity = Some(best_sensitivity);
+                if is_excessive(&best_sensitivity) {
+                    suspect_strike = Some(best_candidate.to_public());
+                    reasons.push(ConfidenceReason::ExcessiveStrikeInfluence);
+                }
+                if is_material(&best_sensitivity) {
+                    level = level.max(ConfidenceLevel::Unresolved);
+                }
+            }
+            if incomplete {
+                reasons.push(ConfidenceReason::IncompleteCheck);
+            }
+
+            if run_smooth {
+                reasons.push(ConfidenceReason::CompetingCarryModel);
+                level = level.max(ConfidenceLevel::Investigate);
+                match outcomes.next().flatten() {
+                    None => reasons.push(ConfidenceReason::IncompleteCheck),
+                    Some(smooth_surface) => {
+                        let smooth_sensitivity =
+                            measure_sensitivity(surface, &smooth_surface, chain.min_tick());
+                        sensitivity = Some(match sensitivity {
+                            Some(existing) => merge_sensitivity(existing, smooth_sensitivity),
+                            None => smooth_sensitivity,
+                        });
+                        match evidence(chain, &smooth_surface, surface) {
+                            None => reasons.push(ConfidenceReason::IncompleteCheck),
+                            Some((cash_gain, supporter, support_count)) => {
+                                if cash_gain <= 0.01 || support_count < 3 {
+                                    level = level.max(ConfidenceLevel::Unresolved);
+                                } else {
+                                    let check_chain =
+                                        chain_without_strikes(input, chain, &[supporter]);
+                                    match Engine::solve_counterfactual(
+                                        &check_chain,
+                                        cfg,
+                                        anchor,
+                                        CashPolicy::Joint,
+                                    ) {
+                                        None => reasons.push(ConfidenceReason::IncompleteCheck),
+                                        Some(check_surface) => {
+                                            let check_sensitivity = measure_sensitivity(
+                                                surface,
+                                                &check_surface,
+                                                chain.min_tick(),
+                                            );
+                                            let has_div = check_surface
+                                                .carry()
+                                                .dividends()
+                                                .is_some_and(|divs| !divs.is_empty());
+                                            if check_sensitivity.unstable_dividends || !has_div {
+                                                level = level.max(ConfidenceLevel::Unresolved);
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    reasons.sort();
+    reasons.dedup();
 
     CalibrationConfidence {
         level,
@@ -270,8 +425,301 @@ pub(crate) fn assess_static(
         dividend_disagreement,
         max_dividend_gap_ticks,
         suspect_strike,
-        sensitivity: None,
+        sensitivity,
     }
+}
+
+fn run_parallel<J: Sync, T: Send>(jobs: &[J], work: impl Fn(&J) -> T + Sync) -> Vec<T> {
+    use std::sync::atomic::AtomicUsize;
+    use std::sync::atomic::Ordering;
+    use std::thread;
+
+    let count = jobs.len();
+    if count <= 1 || cfg!(target_family = "wasm") {
+        return jobs.iter().map(work).collect();
+    }
+    let workers = thread::available_parallelism()
+        .map_or(1, usize::from)
+        .min(count);
+    if workers <= 1 {
+        return jobs.iter().map(work).collect();
+    }
+    let next_index = AtomicUsize::new(0);
+    let run = || {
+        let mut batch = Vec::new();
+        loop {
+            let idx = next_index.fetch_add(1, Ordering::Relaxed);
+            if idx >= count {
+                return batch;
+            }
+            batch.push((idx, work(&jobs[idx])));
+        }
+    };
+    let mut results = thread::scope(|scope| {
+        let handles = (1..workers)
+            .map_while(|_| thread::Builder::new().spawn_scoped(scope, run).ok())
+            .collect::<Vec<_>>();
+        let mut results = run();
+        for handle in handles {
+            results.extend(handle.join().unwrap());
+        }
+        results
+    });
+    results.sort_unstable_by_key(|entry| entry.0);
+    results.into_iter().map(|(_, value)| value).collect()
+}
+
+fn chain_without_strikes(
+    input: &OptionChain,
+    chain: &PreparedChain<'_>,
+    drops: &[(usize, f64)],
+) -> OptionChain {
+    let mut reduced = input.clone();
+    for &(expiry_index, strike) in drops {
+        let input_index = chain.expiries[expiry_index].input_index;
+        reduced.expiries[input_index]
+            .quotes
+            .retain(|quote| quote.strike != strike);
+    }
+    reduced
+}
+
+fn max_abs_diff(first: &[f64], second: &[f64]) -> f64 {
+    first
+        .iter()
+        .zip(second)
+        .map(|(&left, &right)| saturating_non_neg((left - right).abs()))
+        .fold(0.0_f64, f64::max)
+}
+
+fn measure_sensitivity(base: &Surface, alt: &Surface, min_tick: f64) -> CounterfactualSensitivity {
+    let base_carry = base.carry();
+    let alt_carry = alt.carry();
+    let forward_ticks =
+        saturating_non_neg(max_abs_diff(base_carry.forwards(), alt_carry.forwards()) / min_tick);
+    let spot_ticks = saturating_non_neg(
+        (base_carry.spot().unwrap_or(0.0) - alt_carry.spot().unwrap_or(0.0)).abs() / min_tick,
+    );
+    let discount_bp = saturating_non_neg(
+        max_abs_diff(
+            base_carry.discount_factors().unwrap_or_default(),
+            alt_carry.discount_factors().unwrap_or_default(),
+        ) * 1e4,
+    );
+
+    let base_divs = base_carry.dividends().unwrap_or_default();
+    let alt_divs = alt_carry.dividends().unwrap_or_default();
+    let mut by_window: BTreeMap<u64, (f64, f64)> = BTreeMap::new();
+    for div in base_divs {
+        by_window.entry(div.latest.to_bits()).or_default().0 += div.present_value;
+    }
+    for div in alt_divs {
+        by_window.entry(div.latest.to_bits()).or_default().1 += div.present_value;
+    }
+    let max_div_diff = by_window
+        .values()
+        .map(|&(base_pv, alt_pv)| saturating_non_neg((base_pv - alt_pv).abs()))
+        .fold(0.0_f64, f64::max);
+    let dividend_ticks = saturating_non_neg(max_div_diff / min_tick);
+    let unstable_dividends = base_divs.len() != alt_divs.len()
+        || base_divs
+            .iter()
+            .zip(alt_divs)
+            .any(|(first, second)| first.latest != second.latest)
+        || dividend_ticks > 1.0;
+
+    CounterfactualSensitivity {
+        forward_ticks,
+        spot_ticks,
+        discount_bp,
+        dividend_ticks,
+        unstable_dividends,
+    }
+}
+
+fn merge_sensitivity(
+    first: CounterfactualSensitivity,
+    second: CounterfactualSensitivity,
+) -> CounterfactualSensitivity {
+    CounterfactualSensitivity {
+        forward_ticks: first.forward_ticks.max(second.forward_ticks),
+        spot_ticks: first.spot_ticks.max(second.spot_ticks),
+        discount_bp: first.discount_bp.max(second.discount_bp),
+        dividend_ticks: first.dividend_ticks.max(second.dividend_ticks),
+        unstable_dividends: first.unstable_dividends || second.unstable_dividends,
+    }
+}
+
+fn is_excessive(sensitivity: &CounterfactualSensitivity) -> bool {
+    sensitivity.unstable_dividends
+        || sensitivity
+            .forward_ticks
+            .max(sensitivity.spot_ticks)
+            .max(sensitivity.discount_bp)
+            >= 1.0
+}
+
+fn is_material(sensitivity: &CounterfactualSensitivity) -> bool {
+    sensitivity.unstable_dividends
+        || sensitivity.discount_bp >= 10.0
+        || sensitivity.forward_ticks.max(sensitivity.spot_ticks) >= 5.0
+}
+
+fn sensitivity_rank(sensitivity: &CounterfactualSensitivity) -> (u8, f64) {
+    let tier = if is_material(sensitivity) {
+        2
+    } else if is_excessive(sensitivity) {
+        1
+    } else {
+        0
+    };
+    let magnitude = sensitivity
+        .forward_ticks
+        .max(sensitivity.spot_ticks)
+        .max(sensitivity.discount_bp)
+        .max(sensitivity.dividend_ticks);
+    (tier, magnitude)
+}
+
+fn smooth_candidate(chain: &PreparedChain<'_>, surface: &Surface) -> bool {
+    if !chain.spec.is_american() || chain.spec.is_futures() {
+        return false;
+    }
+    let carry = surface.carry();
+    let expiry_count = chain.expiries.len();
+    if expiry_count < 4 || carry.dividends().is_none_or(<[_]>::is_empty) {
+        return false;
+    }
+    let Some(spot) = carry.spot().filter(|&val| val.is_finite() && val > 0.0) else {
+        return false;
+    };
+    let (Some(pv_steps), Some(discounts)) = (carry.dividend_pv_steps(), carry.discount_factors())
+    else {
+        return false;
+    };
+    let has_undeclared_div = pv_steps.iter().enumerate().any(|(expiry_index, &pv)| {
+        pv > 0.0 && chain.expiries[expiry_index].declared_dividend.is_none()
+    });
+    if !has_undeclared_div {
+        return false;
+    }
+
+    let forwards = carry.forwards();
+    let maturities = carry.maturities();
+    if supported_term(chain, carry) {
+        let mut slopes: Vec<f64> = (1..expiry_count)
+            .filter_map(|idx| {
+                let dt = maturities[idx] - maturities[idx - 1];
+                if !dt.is_finite() || dt <= 0.0 || forwards[idx] <= 0.0 || forwards[idx - 1] <= 0.0
+                {
+                    return None;
+                }
+                let slope = (forwards[idx] / forwards[idx - 1]).ln() / dt;
+                slope.is_finite().then_some(slope)
+            })
+            .collect();
+        if !slopes.is_empty() {
+            let drift = median(&mut slopes);
+            let under_explained = (1..expiry_count).any(|expiry_index| {
+                if pv_steps[expiry_index] <= 0.0
+                    || chain.expiries[expiry_index].declared_dividend.is_some()
+                {
+                    return false;
+                }
+                let dt = maturities[expiry_index] - maturities[expiry_index - 1];
+                if !dt.is_finite() || dt <= 0.0 {
+                    return false;
+                }
+                let drop = discounts[expiry_index]
+                    * (forwards[expiry_index - 1] * (drift * dt).exp() - forwards[expiry_index]);
+                drop.is_finite() && 1.5 * pv_steps[expiry_index] < drop
+            });
+            if under_explained {
+                return true;
+            }
+        }
+    }
+
+    let (Some(&last_maturity), Some(&last_forward)) = (maturities.last(), forwards.last()) else {
+        return false;
+    };
+    if !last_maturity.is_finite()
+        || last_maturity <= 0.0
+        || !last_forward.is_finite()
+        || last_forward <= 0.0
+    {
+        return false;
+    }
+    let slope = (last_forward / spot).ln() / last_maturity;
+    let tolerance = 2.0 * chain.min_tick();
+    slope.is_finite()
+        && tolerance.is_finite()
+        && (0..expiry_count).all(|expiry_index| {
+            if live_pair_count(chain, expiry_index) < 3 {
+                return false;
+            }
+            let predicted = spot * (slope * maturities[expiry_index]).exp();
+            predicted.is_finite() && (forwards[expiry_index] - predicted).abs() <= tolerance
+        })
+}
+
+fn evidence(
+    chain: &PreparedChain<'_>,
+    surface_first: &Surface,
+    surface_second: &Surface,
+) -> Option<(f64, (usize, f64), usize)> {
+    let mut gains: BTreeMap<(usize, u64), f64> = BTreeMap::new();
+    for (expiry_index, expiry) in chain.expiries.iter().enumerate() {
+        let pricer_first = surface_first.expiry(expiry_index)?.pricer();
+        let pricer_second = surface_second.expiry(expiry_index)?.pricer();
+        for row in &chain.rows[expiry.rows.clone()] {
+            let Some(spread) = row.raw_spread() else {
+                continue;
+            };
+            let unit = row.tick.max(0.5 * spread.width());
+            if !unit.is_finite() || unit <= 0.0 {
+                continue;
+            }
+            let Ok(price_first) = pricer_first.price(row.kind, row.strike) else {
+                continue;
+            };
+            let Ok(price_second) = pricer_second.price(row.kind, row.strike) else {
+                continue;
+            };
+            let loss = |price: f64| {
+                let outside = (spread.bid.value() - price)
+                    .max(price - spread.ask.value())
+                    .max(0.0)
+                    / unit;
+                let center = (spread.midpoint().value() - price) / unit;
+                2.0 * 1.0_f64.hypot(outside).ln() + 0.02 * 1.0_f64.hypot(center).ln()
+            };
+            let gain = loss(price_first) - loss(price_second);
+            if gain.is_finite() {
+                *gains
+                    .entry((expiry_index, row.strike.to_bits()))
+                    .or_insert(0.0) += gain;
+            }
+        }
+    }
+    let (&(supporter_expiry, supporter_bits), &peak) =
+        gains
+            .iter()
+            .max_by(|(first_key, first_val), (second_key, second_val)| {
+                first_val
+                    .total_cmp(second_val)
+                    .then_with(|| second_key.cmp(first_key))
+            })?;
+    let support_count = gains.values().filter(|&&gain| gain > 0.01).count();
+    let leave_one_out_gain = gains.values().sum::<f64>() - peak.max(0.0);
+    if !leave_one_out_gain.is_finite() {
+        return None;
+    }
+    Some((
+        leave_one_out_gain,
+        (supporter_expiry, f64::from_bits(supporter_bits)),
+        support_count,
+    ))
 }
 
 fn assess_carry_identification(
@@ -364,7 +812,11 @@ fn assess_rate_disagreement(
                 .carry
                 .rate_bounds(chain.spec, expiry.public_forward.is_some());
             let out_of_bounds = ref_rate < min_rate || ref_rate > max_rate;
-            if gap >= SEVERE_RATE_GAP && (!weak_discounts.contains(&expiry_index) || out_of_bounds)
+            let material_discount_gap = gap * expiry.maturity >= SEVERE_DISCOUNT_GAP;
+            if gap >= SEVERE_RATE_GAP
+                && (!weak_discounts.contains(&expiry_index)
+                    || out_of_bounds
+                    || material_discount_gap)
             {
                 severe = true;
             }
@@ -486,24 +938,35 @@ fn local_atm_spread(
     saturating_non_neg(fallback_tick)
 }
 
-pub(crate) fn find_suspect_strike(
+fn find_actionable_suspects(
     chain: &PreparedChain<'_>,
     carry: &CarryCurve,
     cfg: &FitConfig,
-) -> Option<Suspect> {
-    let mut top: Option<Suspect> = None;
+) -> Vec<Suspect> {
+    let mut suspects = Vec::new();
     for expiry_index in 0..chain.expiries.len() {
         let live = live_pairs(chain, expiry_index);
         if let Some(candidate) = rank_expiry(chain, expiry_index, cfg, &live) {
             if candidate.strength >= 2.0
                 && is_actionable(chain, candidate, carry.forwards()[expiry_index])
-                && top.is_none_or(|best| candidate.strength > best.strength)
             {
-                top = Some(candidate);
+                suspects.push(candidate);
             }
         }
     }
-    top.or_else(|| find_thin_suspect(chain, carry))
+    suspects.sort_by(|first, second| {
+        second
+            .strength
+            .total_cmp(&first.strength)
+            .then_with(|| first.expiry_index.cmp(&second.expiry_index))
+            .then_with(|| first.strike.total_cmp(&second.strike))
+    });
+    if suspects.is_empty() {
+        if let Some(thin) = find_thin_suspect(chain, carry) {
+            suspects.push(thin);
+        }
+    }
+    suspects
 }
 
 fn excess_bid_over_ask(bid: Option<RawPrice>, ask: Option<RawPrice>, slack: f64) -> f64 {

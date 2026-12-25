@@ -27,6 +27,7 @@ use crate::error::Result;
 use crate::error::ResultContextExt;
 use crate::spline_qp::Probe;
 use crate::spline_qp::Surface;
+use crate::spline_qp::direct::CashPolicy;
 
 pub(super) struct Calibration<'a> {
     pub chain: &'a PreparedChain<'a>,
@@ -34,6 +35,7 @@ pub(super) struct Calibration<'a> {
     pub config: &'a FitConfig,
     pub selection: Vec<ResolvedQuoteSelection>,
     pub anchor: Option<&'a Surface>,
+    pub cash_policy: CashPolicy,
     pub timing: &'a mut Timing,
 }
 
@@ -127,6 +129,7 @@ impl Calibration<'_> {
             self.config,
             &self.selection,
             self.anchor,
+            self.cash_policy,
             &mut Vec::new(),
         )
         .with_context(|| format!("direct American calibration failed for `{}`", self.name))?;

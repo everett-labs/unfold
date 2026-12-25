@@ -20,11 +20,19 @@ mod step;
 pub(super) use book::contrast;
 pub(crate) use book::contrast_scores;
 pub(crate) use book::prepare;
+pub(crate) use seed::supported_term;
 
 use super::*;
 use crate::ErrorKind::SolverFailure;
 use crate::carry::CarryConfig;
 use crate::engine::FitConfig;
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) enum CashPolicy {
+    #[default]
+    Joint,
+    NoPayments,
+}
 
 #[derive(Clone, Copy)]
 enum DividendMode<'a> {
@@ -87,6 +95,7 @@ struct Accepted {
     basis: f64,
 }
 
+#[expect(clippy::too_many_arguments)]
 pub(crate) fn fit(
     listed: &PreparedChain<'_>,
     chain: &PreparedChain<'_>,
@@ -94,6 +103,7 @@ pub(crate) fn fit(
     cfg: &FitConfig,
     selection: &[ResolvedQuoteSelection],
     anchor: Option<&Surface>,
+    cash_policy: CashPolicy,
     cuts: &mut Vec<CalendarCut>,
 ) -> Result<(Surface, SolverStatus, TerminalPrices, usize)> {
     let mut bounds = chain
@@ -111,7 +121,16 @@ pub(crate) fn fit(
     let tol = cfg.spline.solver_tol;
     let make = |s, c| Surface::new(s, c, chain.spec, selection.to_vec(), steps, tol);
     if !chain.spec.is_futures() {
-        let (mut fit, passes) = spot::fit(chain, raw, cfg, selection, &bounds, anchor, cuts)?;
+        let (mut fit, passes) = spot::fit(
+            chain,
+            raw,
+            cfg,
+            selection,
+            &bounds,
+            anchor,
+            cash_policy,
+            cuts,
+        )?;
         fit.surface.quoted_strike_ranges =
             quotes::listed_ranges(fit.surface.carry(), listed, selection);
         return Ok((fit.surface, fit.status, fit.cache, passes));
