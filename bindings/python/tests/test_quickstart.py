@@ -519,3 +519,63 @@ class QuickstartTests(unittest.TestCase):
         matrix = memoryview(bytearray(16)).cast("d", shape=[2, 1])
         with self.assertRaises(TypeError):
             e.evaluate(matrix)
+
+    def test_rate_curve_acceptance_and_validation(self):
+        base = uf.unfold(chain).surface
+        for empty in (None, []):
+            candidate = dict(chain, rate_curve=empty)
+            surface = uf.unfold(candidate).surface
+            self.assertEqual(surface.carry.forwards, base.carry.forwards)
+            self.assertEqual(surface.carry.discount_factors, base.carry.discount_factors)
+
+        sorted_pts = [{"maturity": 0.1, "zero_rate": 0.04}, {"maturity": 0.5, "zero_rate": 0.045}]
+        a = uf.unfold(dict(chain, rate_curve=sorted_pts)).surface
+        b = uf.unfold(dict(chain, rate_curve=reversed(sorted_pts))).surface
+        self.assertEqual(a.carry.forwards, b.carry.forwards)
+        self.assertEqual(a.carry.discount_factors, b.carry.discount_factors)
+
+        low = uf.unfold(
+            dict(
+                chain,
+                rate_curve=[
+                    {"maturity": 0.1, "zero_rate": 0.01},
+                    {"maturity": 0.5, "zero_rate": 0.012},
+                ],
+            )
+        ).surface
+        high = uf.unfold(
+            dict(
+                chain,
+                rate_curve=[
+                    {"maturity": 0.1, "zero_rate": 0.07},
+                    {"maturity": 0.5, "zero_rate": 0.075},
+                ],
+            )
+        ).surface
+        self.assertLess(low.carry.zero_rates[0], base.carry.zero_rates[0])
+        self.assertLess(base.carry.zero_rates[0], high.carry.zero_rates[0])
+        self.assertLess(high.carry.discount_factors[0], base.carry.discount_factors[0])
+        self.assertLess(base.carry.discount_factors[0], low.carry.discount_factors[0])
+
+        for bad in ("not-a-list", {"maturity": 0.5, "zero_rate": 0.04}, 123):
+            with self.subTest(bad=bad), self.assertRaises(TypeError):
+                uf.unfold(dict(chain, rate_curve=bad))
+        with self.assertRaises(TypeError):
+            uf.unfold(dict(chain, rate_curve=[{"maturity": True, "zero_rate": 0.04}]))
+        with self.assert_invalid_input():
+            uf.unfold(
+                dict(
+                    chain,
+                    rate_curve=[{"maturity": 0.5, "zero_rate": 0.04, "extra": 1}],
+                )
+            )
+        daily_futures = deepcopy(chain)
+        daily_futures["spec"] = {
+            "exercise": "european",
+            "underlying": "futures",
+            "settlement": "linear",
+            "premium_style": "futures_style",
+        }
+        daily_futures["rate_curve"] = sorted_pts
+        with self.assert_invalid_input():
+            uf.unfold(daily_futures)
