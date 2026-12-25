@@ -263,7 +263,7 @@ impl<'a> Driver<'a> {
         refresh: bool,
         predict: bool,
         current: &'b Surface,
-        trust: &Trust,
+        trust: &'b Trust,
         basis: f64,
     ) -> Step<'b> {
         Step {
@@ -288,6 +288,8 @@ impl<'a> Driver<'a> {
             damping: trust.damping,
             scaled: trust.scaled,
             basis,
+            basis_active: trust.basis_active,
+            funding_prior: trust.funding_prior.as_ref(),
             fixed_curve_shift: None,
             model: Default::default(),
         }
