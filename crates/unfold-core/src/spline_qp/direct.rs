@@ -64,6 +64,8 @@ pub(super) struct Step<'a> {
     pub(super) damping: f64,
     scaled: bool,
     basis: f64,
+    basis_active: bool,
+    funding_prior: Option<&'a step::FundingPrior>,
     fixed_curve_shift: Option<f64>,
     model: step::Variables<'a>,
 }
@@ -348,6 +350,8 @@ fn block(
                 damping: trust.damping,
                 scaled: trust.scaled,
                 basis,
+                basis_active: trust.basis_active,
+                funding_prior: trust.funding_prior.as_ref(),
                 fixed_curve_shift,
                 model: Default::default(),
             };
@@ -386,6 +390,8 @@ fn block(
 
 struct Trial {
     candidate: Accepted,
+    funding_prior: Option<step::FundingPrior>,
+    active_basis: bool,
     change: f64,
     residual: f64,
     predicted: f64,
@@ -412,6 +418,8 @@ impl Trial {
                 cache,
                 basis: step.model.next_basis,
             },
+            funding_prior: step.model.funding_prior.clone(),
+            active_basis: step.model.active_basis,
             change,
             residual,
             predicted,
@@ -428,6 +436,8 @@ impl Trial {
 
 struct Trust {
     accepted: Option<Accepted>,
+    funding_prior: Option<step::FundingPrior>,
+    basis_active: bool,
     damping: f64,
     floor: f64,
     scaled: bool,
@@ -440,6 +450,8 @@ impl Trust {
     fn new(restart: bool) -> Self {
         Self {
             accepted: None,
+            funding_prior: None,
+            basis_active: false,
             damping: if restart { 0.001 } else { 0.00001 },
             floor: 1e-7,
             scaled: restart,
@@ -460,6 +472,10 @@ impl Trust {
         // The pilot may violate calendar constraints. After the first feasible
         // step, require improvement under exact tree repricing.
         if self.accepted.is_none() || trial.change <= 0. {
+            if self.funding_prior.is_none() {
+                self.funding_prior = trial.funding_prior;
+            }
+            self.basis_active |= trial.active_basis;
             self.accepted = Some(trial.candidate);
             self.damping = (self.damping * 0.4).max(self.floor);
         } else {

@@ -244,6 +244,14 @@ impl PairModel {
     }
 }
 
+#[derive(Clone, Debug, PartialEq)]
+pub(super) struct FundingPrior {
+    rate_info: Vec<f64>,
+    rate_weights: Vec<f64>,
+    scales: Vec<f64>,
+    basis_ridge: f64,
+}
+
 type Regularizer = Box<dyn Fn(&[f64]) -> f64 + Send + Sync>;
 #[derive(Default)]
 pub(super) struct Variables<'a> {
@@ -256,10 +264,8 @@ pub(super) struct Variables<'a> {
     quotes: Vec<Vec<QuoteModel<'a>>>,
     pairs: Vec<Vec<PairModel>>,
     regularizer: Option<Regularizer>,
-    rate_info: Vec<f64>,
-    rate_weights: Vec<f64>,
-    active_basis: bool,
-    basis_ridge: f64,
+    pub(super) funding_prior: Option<FundingPrior>,
+    pub(super) active_basis: bool,
     basis_move: Row,
     pub(super) next_basis: f64,
     change: f64,
@@ -749,27 +755,15 @@ impl<'a> Step<'a> {
         ))
     }
 
-    fn rate_weight(&self, j: usize) -> f64 {
-        self.model.rate_weights[j]
+    fn funding_prior(&self) -> Option<&FundingPrior> {
+        self.funding_prior.or(self.model.funding_prior.as_ref())
     }
 
-    fn add_funding(
-        &mut self,
-        qp: &mut Qp,
-        linear: &[Vec<LinearQuote<'_>>],
-        mut pending: Option<&mut Vec<PendingLoss>>,
-    ) {
-        self.model.next_basis = self.basis;
+    fn compute_funding_prior(&self, linear: &[Vec<LinearQuote<'_>>]) -> FundingPrior {
         let chain = self.probe.chain;
-        if chain.rate_curve.is_none() {
-            return;
-        }
         let at = self.current.carry();
         let tick = chain.min_tick();
-        self.model.active_basis = false;
-        self.model.basis_ridge = 0.0;
-        self.model.basis_move = Row::default();
-        self.model.rate_info = linear
+        let rate_info: Vec<f64> = linear
             .iter()
             .enumerate()
             .map(|(j, rows)| {
@@ -791,81 +785,121 @@ impl<'a> Step<'a> {
                 expiry_discount_information(rows, pub_prec) * dt * dt
             })
             .collect();
-        self.model.rate_weights = self
-            .model
-            .rate_info
+        let rate_weights: Vec<f64> = rate_info
             .iter()
             .map(|&raw_info| {
                 let info = raw_info.min(10.0);
                 RATE_PRIOR_BASE_WEIGHT / (1.0 + info + 0.5 * info * info)
             })
             .collect();
-        let mut votes = [0usize; 2];
-        let mut voting_info = [0.0_f64; 2];
-        for (j, &t) in at.times.iter().enumerate() {
-            if !self.model.discounts[j].has_terms() {
-                continue;
-            }
-            let z = self.clamped_curve_rate(j).unwrap();
-            let gap = -at.d[j].ln() / t - z;
-            let info = self.model.rate_info[j];
-            if gap.abs() > RATE_DEADBAND && info > 1.0 {
-                let side = usize::from(gap > 0.0);
-                votes[side] += 1;
-                voting_info[side] += info;
-            }
-        }
-        let unanimous = votes[0].min(votes[1]) == 0;
-        let maj_side = usize::from(votes[1] > votes[0]);
-        let enough_votes = votes[maj_side] >= 3
-            || (at.times.len() >= 4 && votes[maj_side] >= 2 && voting_info[maj_side] >= 4.0);
+        let scales: Vec<f64> = at
+            .times
+            .iter()
+            .zip(&at.f)
+            .map(|(&t, &f)| (RATE_DEADBAND * t).max(tick / f))
+            .collect();
         // Scale the basis ridge from well-identified free expiries only so a
         // wide uninformative expiry cannot freeze `basis` against tight voters.
         let well_identified_weight: f64 = (0..self.model.discounts.len())
-            .filter(|&j| self.model.discounts[j].has_terms() && self.model.rate_info[j] > 1.0)
-            .map(|j| self.rate_weight(j))
+            .filter(|&j| self.model.discounts[j].has_terms() && rate_info[j] > 1.0)
+            .map(|j| rate_weights[j])
             .sum();
         let ridge_scale = if well_identified_weight > 0.0 {
             well_identified_weight
-        } else if self.basis != 0.0 {
+        } else if self.basis != 0.0 || self.basis_active {
             (0..self.model.discounts.len())
                 .filter(|&j| self.model.discounts[j].has_terms())
-                .map(|j| self.rate_weight(j))
+                .map(|j| rate_weights[j])
                 .filter(|&w| w > 0.0)
                 .reduce(f64::min)
                 .unwrap_or(0.0)
         } else {
             0.0
         };
-        let ridge = BASIS_RIDGE * ridge_scale.min(1.0);
-        if ridge > 0.0 && (self.basis != 0.0 || (unanimous && enough_votes)) {
-            self.model.active_basis = true;
-            self.model.basis_ridge = ridge;
-            self.model.basis_move = qp.var() * RATE_DEADBAND;
-            qp.le(
-                Row::constant(-BASIS_LIMIT - self.basis),
-                self.model.basis_move.clone(),
-            );
-            qp.le(
-                self.model.basis_move.clone(),
-                Row::constant(BASIS_LIMIT - self.basis),
-            );
-            qp.penalty(
-                (self.model.basis_move.clone() + Row::constant(self.basis)) * (1.0 / RATE_DEADBAND),
-                ridge,
-            );
+        let basis_ridge = BASIS_RIDGE * ridge_scale.min(1.0);
+        FundingPrior {
+            rate_info,
+            rate_weights,
+            scales,
+            basis_ridge,
         }
+    }
+
+    fn add_funding(
+        &mut self,
+        qp: &mut Qp,
+        linear: &[Vec<LinearQuote<'_>>],
+        mut pending: Option<&mut Vec<PendingLoss>>,
+    ) {
+        self.model.next_basis = self.basis;
+        if self.probe.chain.rate_curve.is_none() {
+            return;
+        }
+        self.model.active_basis = false;
+        self.model.basis_move = Row::default();
+        if self.funding_prior.is_none() {
+            self.model.funding_prior = Some(self.compute_funding_prior(linear));
+        }
+        let at = self.current.carry();
+        let (basis_ridge, activate_basis) = {
+            let prior = self
+                .funding_prior()
+                .expect("funding prior initialized above");
+            let activate = if self.basis_active || self.basis != 0.0 {
+                true
+            } else {
+                let mut votes = [0usize; 2];
+                let mut voting_info = [0.0_f64; 2];
+                for (j, &t) in at.times.iter().enumerate() {
+                    if !self.model.discounts[j].has_terms() {
+                        continue;
+                    }
+                    let z = self.clamped_curve_rate(j).unwrap();
+                    let gap = -at.d[j].ln() / t - z;
+                    let info = prior.rate_info[j];
+                    if gap.abs() > RATE_DEADBAND && info > 1.0 {
+                        let side = usize::from(gap > 0.0);
+                        votes[side] += 1;
+                        voting_info[side] += info;
+                    }
+                }
+                let unanimous = votes[0].min(votes[1]) == 0;
+                let maj_side = usize::from(votes[1] > votes[0]);
+                let enough_votes = votes[maj_side] >= 3
+                    || (at.times.len() >= 4
+                        && votes[maj_side] >= 2
+                        && voting_info[maj_side] >= 4.0);
+                unanimous && enough_votes
+            };
+            (prior.basis_ridge, activate)
+        };
+        if basis_ridge > 0.0 && activate_basis {
+            let basis_move = qp.var() * RATE_DEADBAND;
+            self.model.active_basis = true;
+            self.model
+                .carry_metric(&basis_move, 1.0 / RATE_DEADBAND, 0.01);
+            qp.le(Row::constant(-BASIS_LIMIT - self.basis), basis_move.clone());
+            qp.le(basis_move.clone(), Row::constant(BASIS_LIMIT - self.basis));
+            qp.penalty(
+                (basis_move.clone() + Row::constant(self.basis)) * (1.0 / RATE_DEADBAND),
+                basis_ridge,
+            );
+            self.model.basis_move = basis_move;
+        }
+        let prior = self
+            .funding_prior()
+            .expect("funding prior initialized above");
         let guard = if qp.coupled { quotes::GUARD } else { 0.0 };
         for (j, &t) in at.times.iter().enumerate() {
             if !self.model.discounts[j].has_terms() {
                 continue;
             }
-            let weight = self.rate_weight(j);
+            let weight = prior.rate_weights[j];
             if weight <= 0.0 {
                 continue;
             }
             let z = self.clamped_curve_rate(j).unwrap();
-            let scale = (RATE_DEADBAND * t).max(tick / at.f[j]);
+            let scale = prior.scales[j];
             let r0 = (-at.d[j].ln() - (z + self.basis) * t) / scale;
             let r = (Row::constant(-at.d[j].ln() - (z + self.basis) * t)
                 - self.model.discounts[j].clone() * (1.0 / at.d[j])
@@ -898,14 +932,15 @@ impl<'a> Step<'a> {
     }
 
     fn rate_change_with(&self, next_log_d: impl Fn(usize) -> f64) -> f64 {
-        let chain = self.probe.chain;
-        if chain.rate_curve.is_none() {
+        if self.probe.chain.rate_curve.is_none() {
             return 0.0;
         }
+        let Some(prior) = self.funding_prior() else {
+            return 0.0;
+        };
         let at = self.current.carry();
-        let tick = chain.min_tick();
         let mut change = if self.model.active_basis {
-            self.model.basis_ridge * (self.model.next_basis.powi(2) - self.basis.powi(2))
+            prior.basis_ridge * (self.model.next_basis.powi(2) - self.basis.powi(2))
                 / RATE_DEADBAND.powi(2)
         } else {
             0.0
@@ -914,11 +949,15 @@ impl<'a> Step<'a> {
             if !self.model.discounts[j].has_terms() {
                 continue;
             }
+            let weight = prior.rate_weights[j];
+            if weight <= 0.0 {
+                continue;
+            }
             let z = self.clamped_curve_rate(j).unwrap();
-            let scale = (RATE_DEADBAND * t).max(tick / at.f[j]);
+            let scale = prior.scales[j];
             let loss =
                 |log_d: f64, b: f64| huber(((log_d + (z + b) * t).abs() / scale - 1.0).max(0.0));
-            change += self.rate_weight(j)
+            change += weight
                 * (loss(next_log_d(j), self.model.next_basis) - loss(at.d[j].ln(), self.basis));
         }
         change
@@ -1891,6 +1930,8 @@ mod tests {
             damping: 0.1,
             scaled: false,
             basis: 0.0,
+            basis_active: false,
+            funding_prior: None,
             fixed_curve_shift: None,
             model: Variables::default(),
         };
@@ -2101,6 +2142,8 @@ mod tests {
                 damping: 1e-4,
                 scaled: false,
                 basis: init_basis,
+                basis_active: false,
+                funding_prior: None,
                 fixed_curve_shift: None,
                 model: Variables::default(),
             };
@@ -2141,6 +2184,55 @@ mod tests {
                     "next_basis={}",
                     step.model.next_basis
                 );
+                // High trust-region damping must shrink the basis move and report
+                // a positive KKT gradient without inspecting metric internals.
+                let mut high_step = Step {
+                    spot: None,
+                    predict: false,
+                    exhausted: false,
+                    widespread: false,
+                    current: &current,
+                    reliability: &reliability,
+                    dynamic_weights: None,
+                    probe: &probe,
+                    bounds: &bounds,
+                    carry: &cfg.carry,
+                    selected: &selected,
+                    damping: 100.0,
+                    scaled: false,
+                    basis: init_basis,
+                    basis_active: false,
+                    funding_prior: None,
+                    fixed_curve_shift: None,
+                    model: Variables::default(),
+                };
+                let mut high_qp = Qp::default();
+                let high_bases = (0..4)
+                    .map(|j| {
+                        let tick = input.tick / at_carry.premium_scale(j);
+                        Basis::around(
+                            &mut high_qp,
+                            current.curve(j),
+                            tick,
+                            f64::EPSILON.sqrt() * tick,
+                        )
+                    })
+                    .collect::<Vec<_>>();
+                let mut high_pending = vec![];
+                high_step.build(&mut high_qp, &high_bases, &mut high_pending)?;
+                for loss in high_pending {
+                    loss.expand(&mut high_qp);
+                }
+                let (x_high, _) = high_qp.solve(tol)?;
+                high_step.decode(&x_high)?;
+                assert!(
+                    (high_step.model.next_basis - init_basis).abs()
+                        < 0.5 * (step.model.next_basis - init_basis).abs(),
+                    "high damping failed to damp basis_move: low={} high={} init={init_basis}",
+                    step.model.next_basis,
+                    high_step.model.next_basis
+                );
+                assert!(high_step.model.gradient > 0.0);
             }
 
             // Non-circular check on the full QP objective: pin every spline, carry,
@@ -2199,6 +2291,8 @@ mod tests {
                 damping: 0.0,
                 scaled: false,
                 basis: init_basis,
+                basis_active: false,
+                funding_prior: None,
                 fixed_curve_shift: None,
                 model: Variables::default(),
             };
@@ -2277,7 +2371,256 @@ mod tests {
                 epsilon = 1e-10
             );
             approx::assert_abs_diff_eq!(exact_rate_change, predicted_rate_change, epsilon = 1e-5);
+
+            // Once basis activates, latching basis_active = true with a frozen
+            // FundingPrior keeps active_basis = true even if basis later crosses
+            // 0.0 at a point where discounts agree with the curve (zero votes);
+            // the paired negative control (basis_active = false) stays inactive.
+            if expect_basis && init_basis == 0.0 {
+                let frozen = step.funding_prior().unwrap().clone();
+                let curve_d = times
+                    .iter()
+                    .map(|&t| {
+                        let z = step.clamped_curve_rate(0).unwrap();
+                        (-z * t).exp()
+                    })
+                    .collect();
+                let agreed_carry = carry.trial(&chain, carry.s0, vec![101.; 4], curve_d, vec![])?;
+                let agreed_surface = make(probe.solution(), agreed_carry);
+                for basis_active in [false, true] {
+                    let mut latch_step = Step {
+                        spot: None,
+                        predict: false,
+                        exhausted: false,
+                        widespread: false,
+                        current: &agreed_surface,
+                        reliability: &reliability,
+                        dynamic_weights: None,
+                        probe: &probe,
+                        bounds: &bounds,
+                        carry: &cfg.carry,
+                        selected: &selected,
+                        damping: 1e-4,
+                        scaled: false,
+                        basis: 0.0,
+                        basis_active,
+                        funding_prior: Some(&frozen),
+                        fixed_curve_shift: None,
+                        model: Variables::default(),
+                    };
+                    let mut latch_qp = Qp::default();
+                    let latch_bases = (0..4)
+                        .map(|j| {
+                            let tick = input.tick / agreed_surface.carry().premium_scale(j);
+                            Basis::around(
+                                &mut latch_qp,
+                                agreed_surface.curve(j),
+                                tick,
+                                f64::EPSILON.sqrt() * tick,
+                            )
+                        })
+                        .collect::<Vec<_>>();
+                    let mut latch_pending = vec![];
+                    latch_step.build(&mut latch_qp, &latch_bases, &mut latch_pending)?;
+                    assert_eq!(latch_step.model.active_basis, basis_active);
+                }
+            }
         }
+        Ok(())
+    }
+
+    #[test]
+    fn single_expiry_outlier_boundary_freezes_funding_prior_and_converges() -> Result<()> {
+        use crate::ContractSpec;
+        use crate::ExerciseStyle::American;
+        use crate::ExpiryQuotes;
+        use crate::FitConfig;
+        use crate::OptionChain;
+        use crate::PremiumStyle::Upfront;
+        use crate::Quote;
+        use crate::QuoteSelection;
+        use crate::RatePoint;
+
+        let spec = ContractSpec::linear_futures(American, Upfront);
+        let t = 1.0;
+        let true_rate = 0.04;
+        let steps = 400usize;
+        let binomial = |kind: OptionKind, k: f64| -> f64 {
+            let dt = t / steps as f64;
+            let up = (0.25 * dt.sqrt()).exp();
+            let p = 1. / (1. + up);
+            let disc = (-true_rate * dt).exp();
+            let sign = if kind == OptionKind::Call { 1. } else { -1. };
+            let mut values = vec![0.; steps + 2];
+            for n in (0..=steps).rev() {
+                let mut f = 100. * up.powi(-(n as i32));
+                for i in 0..=n {
+                    let hold = disc * ((1. - p) * values[i] + p * values[i + 1]);
+                    values[i] = hold.max(sign * (f - k));
+                    f *= up * up;
+                }
+            }
+            values[0]
+        };
+
+        // Place an outer quote pair right at the `half + 2 * (tick_a + tick_b)`
+        // outlier-attenuation boundary under a -200bp shifted curve (where basis
+        // stays inactive on a single expiry).
+        let tick = 0.01;
+        let half = 0.02;
+        let boundary = half + 2.0 * (tick + tick);
+        let mut quotes = Vec::new();
+        for k in [80., 88., 96., 100., 104., 112., 120.] {
+            let c = binomial(OptionKind::Call, k);
+            let p = binomial(OptionKind::Put, k);
+            let shift = if k == 80. { boundary } else { 0.0 };
+            quotes.push(Quote::call(k, c + shift - half, c + shift + half));
+            quotes.push(Quote::put(k, p - half, p + half));
+        }
+        let mut input = OptionChain::new(spec, tick, vec![ExpiryQuotes::new(t, quotes)]);
+        input.rate_curve = vec![RatePoint::new(t, true_rate - 0.02)];
+
+        // Part 1: Verify the behavioral Lyapunov conservation law across the
+        // outlier boundary: unfrozen weights produce a nonzero 2-cycle potential
+        // sum `L_A(B) - L_A(A) + L_B(A) - L_B(B)`, whereas reusing the frozen
+        // FundingPrior restores exact conservation (`== 0`) and matches the QP
+        // funding objective delta.
+        let chain = input.prepare()?;
+        let cfg = FitConfig {
+            quote_selection: QuoteSelection::OtmOnly,
+            ..Default::default()
+        };
+        let (book, raw) = super::super::book::prepare(&chain, &cfg)?;
+        let selected = quotes::selected_rows(&book, &raw, cfg.quote_selection);
+        let selection = [ResolvedQuoteSelection::OtmOnly];
+        let probe = Probe::fit(&book, &raw, cfg.quote_selection, &cfg.spline, &selection)?;
+        let tol = cfg.spline.solver_tol;
+        let tree_steps = cfg.american.min_tree_steps;
+        let make = |s, c| Surface::new(s, c, spec, selection.to_vec(), tree_steps, tol);
+        let d0 = (-true_rate * t).exp();
+        let carry_below = raw.trial(&book, raw.s0, vec![100.], vec![d0 - 2e-4], vec![])?;
+        let carry_above = raw.trial(&book, raw.s0, vec![100.1], vec![d0 + 2e-4], vec![])?;
+        let surface_below = make(probe.solution(), carry_below);
+        let surface_above = make(probe.solution(), carry_above);
+        let bounds = [cfg.carry.discount_bounds(spec, t, false)];
+        let reliability: Vec<f64> = book
+            .rows
+            .iter()
+            .map(|r| if r.strike == 80. { 0.25 } else { 1.0 })
+            .collect();
+
+        macro_rules! build_step {
+            ($surface:expr, $prior:expr) => {{
+                let mut step = Step {
+                    spot: None,
+                    predict: false,
+                    exhausted: false,
+                    widespread: false,
+                    current: $surface,
+                    reliability: &reliability,
+                    dynamic_weights: None,
+                    probe: &probe,
+                    bounds: &bounds,
+                    carry: &cfg.carry,
+                    selected: &selected,
+                    damping: 1e-4,
+                    scaled: false,
+                    basis: 0.0,
+                    basis_active: false,
+                    funding_prior: $prior,
+                    fixed_curve_shift: None,
+                    model: Variables::default(),
+                };
+                let mut qp = Qp::default();
+                let base_tick = tick / $surface.carry().premium_scale(0);
+                let basis = Basis::around(
+                    &mut qp,
+                    $surface.curve(0),
+                    base_tick,
+                    f64::EPSILON.sqrt() * base_tick,
+                );
+                let mut pending = vec![];
+                step.build(&mut qp, std::slice::from_ref(&basis), &mut pending)?;
+                for loss in pending {
+                    loss.expand(&mut qp);
+                }
+                assert!(!step.model.active_basis);
+                (step, qp)
+            }};
+        }
+
+        let (step_below, _) = build_step!(&surface_below, None);
+        let (step_above_unfrozen, _) = build_step!(&surface_above, None);
+        let unfrozen_cycle = step_below.exact_rate_change(surface_above.carry())
+            + step_above_unfrozen.exact_rate_change(surface_below.carry());
+        assert!(
+            unfrozen_cycle.abs() > 1e-6,
+            "crossing the outlier boundary without freezing must break potential conservation: \
+             cycle={unfrozen_cycle}"
+        );
+
+        let frozen = step_below.funding_prior().unwrap().clone();
+        let (mut step_above_frozen, qp_frozen) = build_step!(&surface_above, Some(&frozen));
+        let frozen_cycle = step_below.exact_rate_change(surface_above.carry())
+            + step_above_frozen.exact_rate_change(surface_below.carry());
+        approx::assert_abs_diff_eq!(frozen_cycle, 0.0, epsilon = 1e-12);
+
+        // Verify the solved QP funding objective delta matches predicted_rate_change
+        // under the frozen FundingPrior.
+        let (x, _) = qp_frozen.solve(tol)?;
+        step_above_frozen.decode(&x)?;
+        let predicted = step_above_frozen.predicted_rate_change(&x);
+        let linear = step_above_frozen.linearize()?;
+        let mut fund_step = Step {
+            spot: None,
+            predict: false,
+            exhausted: false,
+            widespread: false,
+            current: &surface_above,
+            reliability: &reliability,
+            dynamic_weights: None,
+            probe: &probe,
+            bounds: &bounds,
+            carry: &cfg.carry,
+            selected: &selected,
+            damping: 0.0,
+            scaled: false,
+            basis: 0.0,
+            basis_active: false,
+            funding_prior: Some(&frozen),
+            fixed_curve_shift: None,
+            model: Variables::default(),
+        };
+        let mut fund_qp = Qp::default();
+        let dd = fund_step.model.free(
+            &mut fund_qp,
+            CarryVar::Discount(0),
+            tick / surface_above.carry().f[0],
+        );
+        fund_step.model.discounts.push(dd.clone());
+        fund_step.add_funding(&mut fund_qp, &linear, None);
+        let mut fund_at_zero = fund_qp.clone();
+        let mut fund_at_x = fund_qp;
+        let target = step_above_frozen.model.discounts[0].eval(&x);
+        fund_at_zero.le(dd.clone(), Row::constant(0.0));
+        fund_at_zero.le(Row::constant(0.0), dd.clone());
+        fund_at_x.le(dd.clone(), Row::constant(target));
+        fund_at_x.le(Row::constant(target), dd);
+        let x0 = fund_at_zero.solve(tol)?.0;
+        let x1 = fund_at_x.solve(tol)?.0;
+        let qp_funding_delta = fund_at_x.eval_objective(&x1) - fund_at_zero.eval_objective(&x0);
+        approx::assert_abs_diff_eq!(qp_funding_delta, predicted, epsilon = 1e-9);
+
+        // Part 2: End-to-end direct fit converges cleanly well within max_iterations
+        // and passes audit without 2-cycling.
+        let (surface, _, _, passes) =
+            super::super::fit(&chain, &book, &raw, &cfg, &selection, None, &mut vec![])?;
+        assert!(
+            passes <= 20,
+            "single-expiry -200bp boundary fit took {passes} iterations"
+        );
+        let audit = crate::audit_surface(&surface, Some(&input), 1e-4, 0.)?;
+        assert!(audit.passed, "{audit:?}");
         Ok(())
     }
 }

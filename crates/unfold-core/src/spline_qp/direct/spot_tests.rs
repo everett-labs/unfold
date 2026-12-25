@@ -1025,3 +1025,84 @@ fn ultra_liquid_high_spot_and_wide_expiry_resists_wrong_rate_curve() -> Result<(
     }
     Ok(())
 }
+
+#[test]
+fn discrete_dividend_spot_converges_cleanly_under_shifted_rate_curves() -> Result<()> {
+    // Multi-expiry American spot chain with discrete cash dividends under ±200bp
+    // shifted rate curves exercises FundingPrior freezing and basis_move damping
+    // across both Select and Debias stages.
+    let times = [0.10, 0.35, 0.60, 0.85, 1.50, 2.50];
+    let true_rate = 0.05;
+    let cash = [(0.225, 2.5), (0.725, 2.5)];
+    let market = Market {
+        spot: 100.0,
+        rate: true_rate,
+        yield_rate: 0.0,
+        sigma: 0.20,
+        cash: &cash,
+    };
+    let expiries = times
+        .iter()
+        .map(|&t| {
+            let mut quotes = Vec::new();
+            for k in (79..=127).step_by(3).map(f64::from) {
+                for kind in [Call, Put] {
+                    let v = market.price(kind, k, t);
+                    let quote = match kind {
+                        Call => Quote::call,
+                        Put => Quote::put,
+                    };
+                    let half = 0.01;
+                    quotes.push(if v > half + 0.01 {
+                        quote(k, v - half, v + half)
+                    } else {
+                        Quote::ask_only(kind, k, (v + half).max(0.01))
+                    });
+                }
+            }
+            ExpiryQuotes::new(t, quotes)
+        })
+        .collect();
+    let mut base_input = OptionChain::new(ContractSpec::linear_spot(American), 0.01, expiries);
+    base_input.spot_ref = Some(market.spot);
+    let cfg = FitConfig::default();
+
+    let (base_surface, base_passes) = fit_spot_direct_with_passes(&base_input, &cfg)?;
+    let base_events = base_surface.carry().dividends().unwrap();
+    assert!(
+        base_passes <= 25,
+        "baseline discrete-dividend spot fit took {base_passes} iterations"
+    );
+    assert_eq!(base_events.len(), 2, "base_events={base_events:?}");
+
+    for shift in [-0.02, 0.02] {
+        let mut input = base_input.clone();
+        input.rate_curve = vec![
+            crate::RatePoint::new(times[0], true_rate + shift),
+            crate::RatePoint::new(*times.last().unwrap(), true_rate + shift),
+        ];
+        let (surface, passes) = fit_spot_direct_with_passes(&input, &cfg)?;
+        let events = surface.carry().dividends().unwrap();
+        let rates = surface.carry().zero_rates().unwrap();
+        assert!(
+            passes <= 32,
+            "shift={shift:+.2} discrete-dividend spot fit took {passes} iterations (cap={})",
+            cfg.american.max_iterations
+        );
+        assert_eq!(events.len(), 2, "shift={shift:+.2} events={events:?}");
+        for (event, &(ex, amount)) in events.iter().zip(&cash) {
+            let expected_pv = amount * (-true_rate * ex).exp();
+            assert!(
+                (event.present_value - expected_pv).abs() < 0.05,
+                "shift={shift:+.2} event={event:?} expected_pv={expected_pv}"
+            );
+        }
+        for (j, &r) in rates.iter().enumerate() {
+            assert!(
+                (r - true_rate).abs() < 0.002,
+                "shift={shift:+.2} expiry[{j}] rate {r} drifted from {true_rate} (rates={rates:?})"
+            );
+        }
+    }
+    Ok(())
+}
