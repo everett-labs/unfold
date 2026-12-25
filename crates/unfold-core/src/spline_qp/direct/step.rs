@@ -710,22 +710,16 @@ fn expiry_discount_information(rows: &[LinearQuote<'_>], public_forward_prec: f6
         }
         // Parity cancels smile vega, so use raw quote spread/tick uncertainty
         // rather than `a.noise` (which includes the smile `noise_floor_vp`).
-        // Clean in-spread pairs keep unit weight so smile-curvature ITM tapers
-        // do not erase outer-strike discount leverage, while mispriced outlier
-        // pairs still attenuate by `pair_weight`.
+        // Rely strictly on quote spread/tick precision and local Jacobians
+        // (never current-iterate residuals) so freezing the prior on an
+        // unconverged pilot iterate cannot attenuate clean tight pairs.
         let sa_noise = a.row.tick.hypot(0.5 * sa.width());
         let sb_noise = b.row.tick.hypot(0.5 * sb.width());
         let noise = (b.slope * sa_noise)
             .hypot(a.slope * sb_noise)
             .max(half * (a.slope + b.slope) * 0.5)
             .max(1e-12);
-        let mid = lower.midpoint(upper);
-        let err = (a.value - b.value - mid).abs();
-        let weight = if err > half + 2.0 * (a.row.tick + b.row.tick) {
-            pair_weight.sqrt() / noise
-        } else {
-            1.0 / noise
-        };
+        let weight = 1.0 / noise;
         let x = (a.df * b.slope - b.df * a.slope) * weight;
         let y = (a.dd * b.slope - b.dd * a.slope) * weight;
         ff += x * x;
@@ -2430,7 +2424,7 @@ mod tests {
     }
 
     #[test]
-    fn single_expiry_outlier_boundary_freezes_funding_prior_and_converges() -> Result<()> {
+    fn single_expiry_funding_prior_freeze_preserves_potential_and_converges() -> Result<()> {
         use crate::ContractSpec;
         use crate::ExerciseStyle::American;
         use crate::ExpiryQuotes;
@@ -2463,26 +2457,24 @@ mod tests {
             values[0]
         };
 
-        // Place an outer quote pair right at the `half + 2 * (tick_a + tick_b)`
-        // outlier-attenuation boundary under a -200bp shifted curve (where basis
+        // Single American expiry under a -200bp shifted curve (where basis
         // stays inactive on a single expiry).
         let tick = 0.01;
         let half = 0.02;
-        let boundary = half + 2.0 * (tick + tick);
         let mut quotes = Vec::new();
         for k in [80., 88., 96., 100., 104., 112., 120.] {
             let c = binomial(OptionKind::Call, k);
             let p = binomial(OptionKind::Put, k);
-            let shift = if k == 80. { boundary } else { 0.0 };
-            quotes.push(Quote::call(k, c + shift - half, c + shift + half));
+            quotes.push(Quote::call(k, c - half, c + half));
             quotes.push(Quote::put(k, p - half, p + half));
         }
         let mut input = OptionChain::new(spec, tick, vec![ExpiryQuotes::new(t, quotes)]);
         input.rate_curve = vec![RatePoint::new(t, true_rate - 0.02)];
 
-        // Part 1: Verify the behavioral Lyapunov conservation law across the
-        // outlier boundary: unfrozen weights produce a nonzero 2-cycle potential
-        // sum `L_A(B) - L_A(A) + L_B(A) - L_B(B)`, whereas reusing the frozen
+        // Part 1: Verify the behavioral Lyapunov conservation law across two
+        // nearby states: unfrozen weights vary with `d` and tree Jacobians and
+        // produce a nonzero 2-cycle potential sum
+        // `L_A(B) - L_A(A) + L_B(A) - L_B(B)`, whereas reusing the frozen
         // FundingPrior restores exact conservation (`== 0`) and matches the QP
         // funding objective delta.
         let chain = input.prepare()?;
@@ -2503,11 +2495,7 @@ mod tests {
         let surface_below = make(probe.solution(), carry_below);
         let surface_above = make(probe.solution(), carry_above);
         let bounds = [cfg.carry.discount_bounds(spec, t, false)];
-        let reliability: Vec<f64> = book
-            .rows
-            .iter()
-            .map(|r| if r.strike == 80. { 0.25 } else { 1.0 })
-            .collect();
+        let reliability = vec![1.0; book.rows.len()];
 
         macro_rules! build_step {
             ($surface:expr, $prior:expr) => {{
@@ -2555,7 +2543,7 @@ mod tests {
             + step_above_unfrozen.exact_rate_change(surface_below.carry());
         assert!(
             unfrozen_cycle.abs() > 1e-6,
-            "crossing the outlier boundary without freezing must break potential conservation: \
+            "varying state without freezing must break potential conservation: \
              cycle={unfrozen_cycle}"
         );
 
@@ -2617,7 +2605,7 @@ mod tests {
             super::super::fit(&chain, &book, &raw, &cfg, &selection, None, &mut vec![])?;
         assert!(
             passes <= 20,
-            "single-expiry -200bp boundary fit took {passes} iterations"
+            "single-expiry -200bp fit took {passes} iterations"
         );
         let audit = crate::audit_surface(&surface, Some(&input), 1e-4, 0.)?;
         assert!(audit.passed, "{audit:?}");
