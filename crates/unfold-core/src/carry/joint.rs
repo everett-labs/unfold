@@ -599,14 +599,7 @@ impl<'a> Problem<'a> {
                 .p
                 .add_quad(&[(slack, 1.)], super::parity::FULL_WEIGHT * reliability);
         }
-        objective.curve_anchors(
-            self.data,
-            self.times,
-            self.chain.spec,
-            &mut rows,
-            first_window,
-            self.chain.rate_curve.is_none(),
-        );
+        objective.curve_anchors(self.data, self.times, self.chain, &mut rows, first_window);
         if let Some(prior) = rate_prior {
             objective.rate_prior(prior, first_rate, &mut rows);
         }
@@ -786,11 +779,12 @@ impl Objective {
         &mut self,
         data: &ParityData,
         times: &[f64],
-        spec: ContractSpec,
+        chain: &PreparedChain<'_>,
         rows: &mut Constraints,
         first_window: usize,
-        default_discount_prior: bool,
     ) {
+        let spec = chain.spec;
+        let default_discount_prior = chain.rate_curve.is_none();
         let cols = self.columns;
         let spot = cols.spot();
         let scale = data.spot_scale;
@@ -798,8 +792,11 @@ impl Objective {
             let j = event.expiry;
             let noise = event.call.noise.hypot(event.put.noise);
             let weight = event.confidence * (scale / noise).powi(2);
-            // Approximate the midpoint discount by the arithmetic mean to keep
-            // exercise constraints linear. Published cash uses log interpolation.
+            // Approximate the ex-date discount linearly to keep exercise
+            // constraints linear. Published cash uses log interpolation.
+            let div_weight = chain.expiries[j]
+                .declared_dividend
+                .map_or(0.5, |d| d.weight);
             let call = ExerciseAnchor {
                 wing: &event.call,
                 discount: -event.call.strike,
@@ -815,10 +812,11 @@ impl Objective {
             for (side, anchor) in [call, put].into_iter().enumerate() {
                 let wing = anchor.wing;
                 let slack = first_window + 2 * i + side;
-                let d = 0.5 * anchor.discount / scale;
+                let d_left = (1.0 - div_weight) * anchor.discount / scale;
+                let d_right = div_weight * anchor.discount / scale;
                 let terms = [
-                    (cols.discount(j - 1), d),
-                    (cols.discount(j), d),
+                    (cols.discount(j - 1), d_left),
+                    (cols.discount(j), d_right),
                     (cols.dividends(j), anchor.payment),
                     (cols.dividends(j - 1), -anchor.payment),
                 ];

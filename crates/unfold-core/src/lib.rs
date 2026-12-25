@@ -158,6 +158,7 @@ pub use carry::CarrySource;
 pub use carry::DividendPolicy;
 pub use carry::ImpliedDividend;
 pub use chain::ContractSpec;
+pub use chain::DeclaredDividend;
 pub use chain::ExerciseStyle;
 pub use chain::ExpiryQuotes;
 pub use chain::OptionChain;

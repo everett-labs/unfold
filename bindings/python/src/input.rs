@@ -270,6 +270,7 @@ pub(crate) fn chain(input: &Bound<'_, PyAny>) -> PyResult<OptionChain> {
             })
             .transpose()?
             .unwrap_or_default(),
+        declared_dividends: Vec::new(),
         expiries: rows(&c.required("expiries")?, "expiries")?
             .enumerate()
             .map(|(i, row)| expiry(&row?, i))
