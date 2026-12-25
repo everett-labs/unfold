@@ -15,12 +15,18 @@
 //! Fit a single chain with [`unfold`] or [`unfold_with`], or reuse an [`Engine`].
 
 mod calibration;
+mod confidence;
 mod diagnostics;
 
 use std::time::Instant;
 
 use calibration::Calibrated;
 use calibration::Calibration;
+pub use confidence::CalibrationConfidence;
+pub use confidence::ConfidenceLevel;
+pub use confidence::ConfidenceReason;
+pub use confidence::CounterfactualSensitivity;
+pub use confidence::SuspectStrike;
 pub use diagnostics::Diagnostics;
 pub use diagnostics::QuoteFitMetrics;
 pub use diagnostics::SolverStatus;
@@ -414,6 +420,7 @@ impl Engine {
         let t0 = Instant::now();
         let quote_fit = evaluate_validated(&surface, chain, 1e-4, cache.as_ref())?;
         timing.quote_fit = t0.elapsed();
+        let confidence = confidence::assess_static(chain, &surface, cfg);
         timing.total = start.elapsed();
 
         let diagnostics = Diagnostics {
@@ -423,6 +430,7 @@ impl Engine {
             timing,
             solver_status,
             american_iterations,
+            confidence,
         };
 
         Ok(Fit {

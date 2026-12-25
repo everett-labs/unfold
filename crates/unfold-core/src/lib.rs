@@ -100,7 +100,7 @@
 //! | Choose a delivery or dividend treatment | [`CarryQuery`], [`DividendPolicy`] |
 //! | Price between expiries | [`Surface::interpolate_expiry`], [`InterpolatedExpiry`] |
 //! | Save or restore a surface | [`SurfaceSnapshot`], [`Surface::to_snapshot`], [`Surface::from_snapshot`] |
-//! | Check fit quality | [`Diagnostics::quote_fit`], [`AuditReport`] |
+//! | Check fit quality | [`Diagnostics::quote_fit`], [`Diagnostics::confidence`], [`CalibrationConfidence`], [`AuditReport`] |
 //! | Recheck an existing surface | [`audit_surface`], [`score_quotes`] |
 //! | Locate affected inputs | [`UnfoldError::expiry_indices`] |
 
@@ -168,6 +168,10 @@ pub use chain::Quote;
 pub use chain::RatePoint;
 pub use chain::SettlementKind;
 pub use chain::UnderlyingKind;
+pub use engine::CalibrationConfidence;
+pub use engine::ConfidenceLevel;
+pub use engine::ConfidenceReason;
+pub use engine::CounterfactualSensitivity;
 pub use engine::Diagnostics;
 pub use engine::Engine;
 pub use engine::Fit;
@@ -175,6 +179,7 @@ pub use engine::FitConfig;
 pub use engine::QuoteFitMetrics;
 pub use engine::QuoteSelection;
 pub use engine::SolverStatus;
+pub use engine::SuspectStrike;
 pub use engine::Timing;
 pub use engine::score_quotes;
 pub use engine::unfold;

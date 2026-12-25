@@ -21,6 +21,7 @@ use exn::bail;
 use serde::Deserialize;
 use serde::Serialize;
 
+use super::CalibrationConfidence;
 use crate::error::Result;
 use crate::error::UnfoldError;
 
@@ -44,6 +45,10 @@ pub struct Diagnostics {
     /// Includes retries, dividend debiasing and recertification. Futures report
     /// the maximum across deliveries.
     pub american_iterations: usize,
+    /// Economic evidence and sensitivity diagnostics, separate from
+    /// [`AuditReport`](crate::AuditReport).
+    #[serde(default)]
+    pub confidence: CalibrationConfidence,
 }
 
 /// Distances from fitted prices to the selected bid/ask intervals.

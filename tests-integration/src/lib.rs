@@ -22,6 +22,7 @@ use std::path::Path;
 use std::path::PathBuf;
 
 use serde::Deserialize;
+use unfold_core::CalibrationConfidence;
 use unfold_core::Fit;
 use unfold_core::OptionChain;
 
@@ -58,6 +59,45 @@ pub fn assert_audit_passed(fit: &Fit) {
     if let Some(cal) = audit.calendar {
         if cal.checked_pairs > 0 {
             assert_eq!(cal.passed, Some(true), "{audit:?}");
+        }
+    }
+}
+
+/// Assert ordering, finiteness, and non-negativity invariants on [`CalibrationConfidence`].
+pub fn assert_confidence_invariants(conf: &CalibrationConfidence) {
+    assert!(conf.reasons.windows(2).all(|w| w[0] < w[1]), "{conf:?}");
+    for indices in [
+        &conf.weak_forwards,
+        &conf.weak_discounts,
+        &conf.rate_disagreement,
+        &conf.dividend_disagreement,
+    ] {
+        assert!(indices.windows(2).all(|w| w[0] < w[1]), "{conf:?}");
+    }
+    if let Some(gap) = conf.max_rate_gap_bp {
+        assert!(gap.is_finite() && gap >= 0.0, "{conf:?}");
+    }
+    if let Some(gap) = conf.max_dividend_gap_ticks {
+        assert!(gap.is_finite() && gap >= 0.0, "{conf:?}");
+    }
+    if let Some(suspect) = conf.suspect_strike {
+        assert!(
+            suspect.strike.is_finite() && suspect.strike > 0.0,
+            "{conf:?}"
+        );
+        assert!(
+            suspect.score.is_finite() && suspect.score >= 0.0,
+            "{conf:?}"
+        );
+    }
+    if let Some(sensitivity) = conf.sensitivity {
+        for value in [
+            sensitivity.forward_ticks,
+            sensitivity.spot_ticks,
+            sensitivity.discount_bp,
+            sensitivity.dividend_ticks,
+        ] {
+            assert!(value.is_finite() && value >= 0.0, "{conf:?}");
         }
     }
 }

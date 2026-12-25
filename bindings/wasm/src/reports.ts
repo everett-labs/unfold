@@ -1,5 +1,60 @@
 import type { OptionKind } from "./chain.js";
 
+/** Summary severity for calibration confidence diagnostics, separate from `AuditReport`. */
+export type ConfidenceLevel = "informational" | "investigate" | "unresolved";
+
+/** Machine-readable reasons contributing to `CalibrationConfidence`. */
+export type ConfidenceReason =
+  | "weak_forward"
+  | "weak_discount"
+  | "rate_disagreement"
+  | "dividend_disagreement"
+  | "quote_conflict"
+  | "excessive_strike_influence"
+  | "competing_carry_model"
+  | "incomplete_check";
+
+/** Raw quote strike flagged for a local structural conflict or sparse concentration. */
+export interface SuspectStrike {
+  /** Zero-based expiry index in maturity order. */
+  expiry_index: number;
+  /** Quoted strike price in chain units. */
+  strike: number;
+  /** Non-negative conflict score in spread/tick units (`0` for sparse concentration). */
+  score: number;
+}
+
+/** Carry sensitivity measured across counterfactual refits. */
+export interface CounterfactualSensitivity {
+  /** Maximum forward shift in chain ticks across counterfactual refits. */
+  forward_ticks: number;
+  /** Spot shift in chain ticks across counterfactual refits. */
+  spot_ticks: number;
+  /** Maximum discount-factor shift in basis points (`|ΔD| * 10_000`). */
+  discount_bp: number;
+  /** Maximum discrete dividend present-value shift in chain ticks. */
+  dividend_ticks: number;
+  /**
+   * Whether the active set of inferred dividend windows changed or any dividend PV shifted by
+   * more than one tick across refits.
+   */
+  unstable_dividends: boolean;
+}
+
+/** Economic evidence and sensitivity diagnostics, separate from `AuditReport`. */
+export interface CalibrationConfidence {
+  level: ConfidenceLevel;
+  reasons: ConfidenceReason[];
+  weak_forwards: number[];
+  weak_discounts: number[];
+  rate_disagreement: number[];
+  max_rate_gap_bp: number | null;
+  dividend_disagreement: number[];
+  max_dividend_gap_ticks: number | null;
+  suspect_strike: SuspectStrike | null;
+  sensitivity: CounterfactualSensitivity | null;
+}
+
 /** A summary of the fit. Check the audit separately for surface violations. */
 export interface Diagnostics {
   /** Number of fitted maturities. */
@@ -34,6 +89,8 @@ export interface Diagnostics {
    */
   timing: Record<"total_ms" | "prepare_ms" | "carry_ms" | "probe_ms" | "spline_ms" |
     "early_exercise_ms" | "audit_ms" | "quote_fit_ms", number>;
+  /** Economic evidence and sensitivity diagnostics, separate from `AuditReport`. */
+  confidence: CalibrationConfidence;
 }
 
 /** Normalized calls at fixed K/F, compared within each delivery. */
