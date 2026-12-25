@@ -42,7 +42,13 @@ pub(super) fn fit(
             cuts,
             spent,
         )?;
-        if seed.continuous || (chain.expiries.len() > 5 && !seed::supported_term(chain, &seed.base))
+        let has_selected_dividends = selected
+            .surface
+            .carry()
+            .dividend_pv_steps()
+            .is_some_and(|steps| steps.iter().any(|&v| v > 0.));
+        if (seed.continuous && !has_selected_dividends)
+            || (chain.expiries.len() > 5 && !seed::supported_term(chain, &seed.base))
         {
             return Ok(selected);
         }
@@ -290,6 +296,7 @@ impl<'a> Driver<'a> {
             basis,
             basis_active: trust.basis_active,
             funding_prior: trust.funding_prior.as_ref(),
+            dividend_prior: trust.dividend_prior.as_ref(),
             fixed_curve_shift: None,
             model: Default::default(),
         }

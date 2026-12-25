@@ -16,6 +16,7 @@ use approx::assert_abs_diff_eq;
 
 use super::super::*;
 use crate::ContractSpec;
+use crate::DeclaredDividend;
 use crate::ErrorKind;
 use crate::ExerciseStyle::American;
 use crate::ExpiryQuotes;
@@ -105,6 +106,7 @@ fn spot_step<'a>(probe: &'a Probe<'a>, current: &'a Surface, mode: DividendMode<
         basis: 0.0,
         basis_active: false,
         funding_prior: None,
+        dividend_prior: None,
         fixed_curve_shift: None,
         model: Variables::default(),
     }
@@ -484,5 +486,164 @@ fn coupled_calendar_handles_missing_slopes() -> Result<()> {
     step.damping = 1e4;
     let (trial, _, _) = probe.program(None, &mut vec![], &make, Some(&mut step))?;
     assert!(gaps(&trial, &[k])?.is_empty());
+    Ok(())
+}
+
+#[test]
+fn dividend_prior_freezes_potential_and_matches_qp_objective() -> Result<()> {
+    let (mut input, reference) = fixture()?;
+    input.declared_dividends = vec![DeclaredDividend::cash(0.45, 2.5)];
+    let chain = input.prepare()?;
+    let mut cfg = FitConfig::default();
+    cfg.spline.noise_floor_vp = 0.;
+    let target = reference.carry();
+    let carry_at = |pv, d1| {
+        let mut d = target.d.clone();
+        d[1] = d1;
+        target.trial(&chain, 100., target.f.clone(), d, vec![0., pv, 0.])
+    };
+    let carry_a = carry_at(2.0, target.d[1])?;
+    let carry_b = carry_at(2.6, target.d[1] - 0.01)?;
+    let surface_a = reference.clone().with_carry(carry_a.clone());
+    let surface_b = reference.clone().with_carry(carry_b.clone());
+    let probe = fit(&chain, &carry_a, &cfg)?;
+    let mode = Select {
+        allowed: &[false, true, false],
+        continuous: false,
+    };
+
+    // 1. Full QP objective delta must match step.model.predicted + damping_cost
+    // (detects double-counting in qp.regularizer() or sign/factor-of-2 mismatches).
+    let mut step_a = spot_step(&probe, &surface_a, mode);
+    step_a.damping = 1e-4;
+    let (qp, _) = build(&mut step_a)?;
+    let (x, _) = qp.solve(cfg.spline.solver_tol)?;
+    let next_carry = step_a.decode(&x)?;
+    let predicted_div = step_a.predicted_dividend_change(&x);
+    let exact_div = step_a.exact_dividend_change(&next_carry);
+    assert!(
+        predicted_div.abs() > 1e-8,
+        "expected non-zero dividend prior change, got {predicted_div}"
+    );
+    assert_abs_diff_eq!(predicted_div, exact_div, epsilon = 1e-12);
+
+    let mut qp_zero = qp.clone();
+    let zero_vars = step_a
+        .model
+        .free_carry
+        .iter()
+        .map(|&(_, col, _)| col)
+        .max()
+        .map_or(0, |c| c + 1);
+    for col in 0..zero_vars {
+        let row = Row::var(col);
+        qp_zero.le(row.clone(), Row::constant(0.0));
+        qp_zero.le(Row::constant(0.0), row);
+    }
+    let x_zero = qp_zero.solve(cfg.spline.solver_tol)?.0;
+    let damping_cost: f64 = step_a
+        .model
+        .metric
+        .iter()
+        .map(|(r, w)| step_a.damping * w * r.eval(&x).powi(2))
+        .sum();
+    let full_qp_delta = qp.eval_objective(&x) - qp_zero.eval_objective(&x_zero);
+    assert_abs_diff_eq!(
+        full_qp_delta,
+        step_a.model.predicted + damping_cost,
+        epsilon = 1e-6
+    );
+
+    // 2. Standalone add_dividend_prior QP delta matches predicted_dividend_change
+    // both in the linear tail (`|r0| > 1`) and when starting inside the unexpanded
+    // Huber quadratic core (`|r0| < 1`) and stepping across `|r| = 1`.
+    let linear = step_a.linearize()?;
+    let mut div_step = spot_step(&probe, &surface_a, mode);
+    let mut div_qp = Qp::default();
+    for j in 0..TIMES.len() {
+        let dh = if j == 1 {
+            div_step.model.free(&mut div_qp, CarryVar::Payment(j), TICK)
+        } else {
+            Row::default()
+        };
+        div_step.model.payments.push(dh);
+    }
+    div_step.add_dividend_prior(&mut div_qp, &linear, None);
+    let mut div_at_zero = div_qp.clone();
+    let mut div_at_x = div_qp;
+    let dh_row = div_step.model.payments[1].clone();
+    let target_dh = step_a.model.payments[1].eval(&x);
+    div_at_zero.le(dh_row.clone(), Row::constant(0.0));
+    div_at_zero.le(Row::constant(0.0), dh_row.clone());
+    div_at_x.le(dh_row.clone(), Row::constant(target_dh));
+    div_at_x.le(Row::constant(target_dh), dh_row);
+    let x0 = div_at_zero.solve(cfg.spline.solver_tol)?.0;
+    let x1 = div_at_x.solve(cfg.spline.solver_tol)?.0;
+    let qp_div_delta = div_at_x.eval_objective(&x1) - div_at_zero.eval_objective(&x0);
+    assert_abs_diff_eq!(qp_div_delta, predicted_div, epsilon = 1e-10);
+
+    // Quadratic-core check: start inside `|r0| < 1` so `add_dividend_prior` queues
+    // an unexpanded `PendingLoss::Quadratic`, then verify both an in-core move
+    // (`|r1| < 1`) and a crossing move (`|r1| > 1` after `expand_outside`).
+    let frozen_core = step_a.dividend_prior().unwrap().clone();
+    let w_core = frozen_core.windows[0];
+    let core_carry = carry_at(w_core.target_pv - 0.3 * w_core.scale, target.d[1])?;
+    let core_surface = reference.clone().with_carry(core_carry);
+    for dh_move in [0.4 * w_core.scale, 2.0 * w_core.scale] {
+        let mut core_step = spot_step(&probe, &core_surface, mode);
+        core_step.dividend_prior = Some(&frozen_core);
+        let mut core_qp = Qp::default();
+        for j in 0..TIMES.len() {
+            let dh = if j == 1 {
+                core_step
+                    .model
+                    .free(&mut core_qp, CarryVar::Payment(j), TICK)
+            } else {
+                Row::default()
+            };
+            core_step.model.payments.push(dh);
+        }
+        let mut core_pending = vec![];
+        core_step.add_dividend_prior(&mut core_qp, &linear, Some(&mut core_pending));
+        assert_eq!(core_pending.len(), 1);
+        let dh_row = core_step.model.payments[1].clone();
+        let mut core_zero = core_qp.clone();
+        core_zero.le(dh_row.clone(), Row::constant(0.0));
+        core_zero.le(Row::constant(0.0), dh_row.clone());
+        let x_core_zero = core_zero.solve(cfg.spline.solver_tol)?.0;
+
+        let mut core_moved = core_qp;
+        core_moved.le(dh_row.clone(), Row::constant(dh_move));
+        core_moved.le(Row::constant(dh_move), dh_row);
+        let mut x_core = core_moved.solve(cfg.spline.solver_tol)?.0;
+        let expanded = quotes::expand_outside(&mut core_moved, &mut core_pending, &x_core);
+        if expanded > 0 {
+            x_core = core_moved.solve(cfg.spline.solver_tol)?.0;
+        }
+        assert_eq!(expanded > 0, dh_move > w_core.scale);
+        let qp_core_delta =
+            core_moved.eval_objective(&x_core) - core_zero.eval_objective(&x_core_zero);
+        let pred_core = core_step.predicted_dividend_change(&x_core);
+        assert_abs_diff_eq!(qp_core_delta, pred_core, epsilon = 1e-10);
+    }
+
+    // 3. Freezing DividendPrior restores exact 2-cycle potential conservation
+    // across discount changes, whereas recomputing it breaks conservation.
+    let frozen = step_a.dividend_prior().unwrap().clone();
+    let mut step_b_unfrozen = spot_step(&probe, &surface_b, mode);
+    build(&mut step_b_unfrozen)?;
+    let unfrozen_cycle = step_a.exact_dividend_change(surface_b.carry())
+        + step_b_unfrozen.exact_dividend_change(surface_a.carry());
+    assert!(
+        unfrozen_cycle.abs() > 1e-6,
+        "unfrozen dividend prior must break conservation when discounts shift: {unfrozen_cycle}"
+    );
+
+    let mut step_b_frozen = spot_step(&probe, &surface_b, mode);
+    step_b_frozen.dividend_prior = Some(&frozen);
+    build(&mut step_b_frozen)?;
+    let frozen_cycle = step_a.exact_dividend_change(surface_b.carry())
+        + step_b_frozen.exact_dividend_change(surface_a.carry());
+    assert_abs_diff_eq!(frozen_cycle, 0.0, epsilon = 1e-12);
     Ok(())
 }

@@ -183,7 +183,7 @@ fn blend_log_discount(left_log: f64, right_log: f64, weight: f64) -> f64 {
     }
 }
 
-fn log_discount_between(left: f64, right: f64, weight: f64) -> f64 {
+pub(crate) fn log_discount_between(left: f64, right: f64, weight: f64) -> f64 {
     blend_log_discount(left.ln(), right.ln(), weight)
 }
 

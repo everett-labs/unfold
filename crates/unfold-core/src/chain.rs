@@ -457,21 +457,43 @@ pub(crate) const MIN_DIVIDEND_EX_TIME: f64 = 1e-9;
 
 /// One declared discrete cash dividend on a linear American spot option chain.
 ///
-/// Supply `ex_time` in years from the snapshot (same units as [`ExpiryQuotes::maturity`])
-/// via [`Self::date_only`] to pin the ex-dividend date while inferring the cash amount
-/// from option quotes.
+/// Supply `ex_time` in years from the snapshot (same units as [`ExpiryQuotes::maturity`]).
+/// Use [`Self::date_only`] to pin only the ex-dividend date while inferring the cash amount
+/// from option quotes, or [`Self::cash`] to additionally supply a soft cash-amount prior.
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct DeclaredDividend {
     /// Finite ex-dividend time in years, strictly between `1e-9` and the last listed expiry.
     #[serde(serialize_with = "serialize_finite")]
     pub ex_time: f64,
+    /// Optional declared cash dividend per share in strike units.
+    ///
+    /// Leave `None` (the default) to supply only the exact ex-dividend date without
+    /// an amount target. When supplied, acts as a soft present-value prior in the
+    /// American solver rather than a hard constraint.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        serialize_with = "serialize_finite"
+    )]
+    pub amount: Option<f64>,
 }
 
 impl DeclaredDividend {
     /// Declare an ex-dividend time without constraining its cash amount.
     pub const fn date_only(ex_time: f64) -> Self {
-        Self { ex_time }
+        Self {
+            ex_time,
+            amount: None,
+        }
+    }
+
+    /// Declare an ex-dividend time together with a cash dividend per share in strike units.
+    pub const fn cash(ex_time: f64, amount: f64) -> Self {
+        Self {
+            ex_time,
+            amount: Some(amount),
+        }
     }
 }
 
@@ -480,6 +502,7 @@ impl DeclaredDividend {
 pub(crate) struct PreparedDividend {
     pub ex_time: f64,
     pub weight: f64,
+    pub amount: Option<f64>,
 }
 
 fn prepare_declared_dividends(
@@ -505,6 +528,11 @@ fn prepare_declared_dividends(
         if !div.ex_time.is_finite() || div.ex_time <= MIN_DIVIDEND_EX_TIME {
             exn::bail!(UnfoldError::invalid_input(format!(
                 "declared_dividends[{i}]: ex_time must be finite and greater than {MIN_DIVIDEND_EX_TIME:e}"
+            )));
+        }
+        if div.amount.is_some_and(|v| !positive(v)) {
+            exn::bail!(UnfoldError::invalid_input(format!(
+                "declared_dividends[{i}]: amount must be finite and positive"
             )));
         }
         if div.ex_time > last_t || same_maturity(div.ex_time, last_t) {
@@ -536,6 +564,7 @@ fn prepare_declared_dividends(
             PreparedDividend {
                 ex_time: div.ex_time,
                 weight,
+                amount: div.amount,
             },
         ));
     }

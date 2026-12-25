@@ -309,6 +309,7 @@ fn check_step(case: StepCase) -> Result<()> {
         basis: 0.0,
         basis_active: false,
         funding_prior: None,
+        dividend_prior: None,
         fixed_curve_shift: None,
         model: Variables::default(),
     };
@@ -521,6 +522,7 @@ fn rate_prior_predicted_and_verified_merit_match_huber_deadband() -> Result<()> 
             basis: init_basis,
             basis_active: false,
             funding_prior: None,
+            dividend_prior: None,
             fixed_curve_shift: None,
             model: Variables::default(),
         };
@@ -580,6 +582,7 @@ fn rate_prior_predicted_and_verified_merit_match_huber_deadband() -> Result<()> 
                 basis: init_basis,
                 basis_active: false,
                 funding_prior: None,
+                dividend_prior: None,
                 fixed_curve_shift: None,
                 model: Variables::default(),
             };
@@ -670,6 +673,7 @@ fn rate_prior_predicted_and_verified_merit_match_huber_deadband() -> Result<()> 
             basis: init_basis,
             basis_active: false,
             funding_prior: None,
+            dividend_prior: None,
             fixed_curve_shift: None,
             model: Variables::default(),
         };
@@ -782,6 +786,7 @@ fn rate_prior_predicted_and_verified_merit_match_huber_deadband() -> Result<()> 
                     basis: 0.0,
                     basis_active,
                     funding_prior: Some(&frozen),
+                    dividend_prior: None,
                     fixed_curve_shift: None,
                     model: Variables::default(),
                 };
@@ -899,6 +904,7 @@ fn single_expiry_funding_prior_freeze_preserves_potential_and_converges() -> Res
                 basis: 0.0,
                 basis_active: false,
                 funding_prior: $prior,
+                dividend_prior: None,
                 fixed_curve_shift: None,
                 model: Variables::default(),
             };
@@ -959,6 +965,7 @@ fn single_expiry_funding_prior_freeze_preserves_potential_and_converges() -> Res
         basis: 0.0,
         basis_active: false,
         funding_prior: Some(&frozen),
+        dividend_prior: None,
         fixed_curve_shift: None,
         model: Variables::default(),
     };
