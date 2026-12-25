@@ -813,6 +813,32 @@ pub(super) fn spot_seed(
         bounds,
         !cfg.allow_negative_rates,
     );
+    const MIN_GROWTH_SPAN: f64 = 1. / 365.;
+    let base_h = h.clone();
+    let a_now = |k: usize| d[k] * f[k];
+    let front_now = a_now(0);
+    let is_declared_cash = |k: usize| {
+        chain.expiries[k]
+            .declared_dividend
+            .and_then(|decl| decl.amount)
+            .is_some()
+    };
+    let min_growth = -cfg.max_rate.max(0.5);
+    let mut clean_a_slopes: Vec<f64> = (1..n)
+        .filter(|&k| {
+            support[k - 1]
+                && support[k]
+                && base_h[k] == 0.
+                && !is_declared_cash(k)
+                && elapsed(&pilot.times, k) >= MIN_GROWTH_SPAN
+        })
+        .map(|k| (a_now(k) / a_now(k - 1)).ln() / elapsed(&pilot.times, k))
+        .collect();
+    let clean_yield_rate = if clean_a_slopes.is_empty() {
+        yield_rate.clamp(min_growth, 0.)
+    } else {
+        median(&mut clean_a_slopes).clamp(min_growth, 0.)
+    };
     let mut total = 0.;
     for (v, &t) in h.iter_mut().zip(&pilot.times) {
         *v = v.min((CarryCurve::caps(t).1 * spot - total).max(0.));
@@ -823,10 +849,139 @@ pub(super) fn spot_seed(
     for (a, &pv) in allowed.iter_mut().zip(cash) {
         *a |= pv > 0.;
     }
-    // Only discrete selection pins prepaid plus cumulative cash to spot.
-    let continuous = !allowed.iter().any(|&a| a);
-    if continuous {
-        allowed.fill(false);
+    // Keep `seed.base` and `continuous` 100% market-derived so an uncorroborated
+    // external cash declaration never poisons `book::reliability` or activates
+    // the strong zero-yield `A + H = S_0` pin. Enable `allowed[j]` for declared
+    // cash windows unless tight quotes clearly refute a drop there.
+    let endogenous_allowed = allowed.clone();
+    let continuous = !endogenous_allowed.iter().any(|&a| a);
+    for (j, expiry) in chain.expiries.iter().enumerate() {
+        let Some(decl) = expiry.declared_dividend else {
+            continue;
+        };
+        let Some(cash_amount) = decl.amount else {
+            continue;
+        };
+        if allowed[j] {
+            continue;
+        }
+        let left_d = j.checked_sub(1).map_or(1.0, |i| base.d[i]);
+        let d_ex = crate::carry::log_discount_between(left_d, base.d[j], decl.weight).exp();
+        let pv_cap = CarryCurve::caps(base.times[j]).1 * base.s0;
+        let raw_pv = cash_amount * d_ex;
+        let pv_decl = if raw_pv.is_finite() {
+            raw_pv.min(pv_cap)
+        } else {
+            pv_cap
+        };
+        let refuted = if j > 0 {
+            let pair_noise = pair_uncertainty[j].hypot(pair_uncertainty[j - 1]);
+            if support[j - 1] && support[j] && pair_noise < 0.5 * pv_decl {
+                let f_growth =
+                    |k: usize| (base.f[k] / base.f[k - 1]).ln() / elapsed(&base.times, k);
+                let mut ref_growths: Vec<f64> = (1..n)
+                    .filter(|&k| {
+                        k != j
+                            && k != j + 1
+                            && support[k - 1]
+                            && support[k]
+                            && base_h[k] == 0.
+                            && !is_declared_cash(k)
+                            && elapsed(&base.times, k) >= MIN_GROWTH_SPAN
+                    })
+                    .map(f_growth)
+                    .collect();
+                if let Some(s) = chain.spot_ref.filter(|&s| {
+                    s == base.s0
+                        && base.times[0] >= MIN_GROWTH_SPAN
+                        && support[0]
+                        && base_h[0] == 0.
+                        && !is_declared_cash(0)
+                }) {
+                    ref_growths.push((base.f[0] / s).ln() / base.times[0]);
+                }
+                if ref_growths.is_empty() {
+                    ref_growths = (1..n)
+                        .filter(|&k| {
+                            k != j
+                                && support[k - 1]
+                                && support[k]
+                                && base_h[k] == 0.
+                                && !is_declared_cash(k)
+                                && elapsed(&base.times, k) >= MIN_GROWTH_SPAN
+                        })
+                        .map(f_growth)
+                        .collect();
+                }
+                let observed_drop = if ref_growths.is_empty() {
+                    base.a[j - 1] - base.a[j]
+                } else {
+                    let g = median(&mut ref_growths).clamp(min_growth, cfg.max_rate);
+                    let d1 = base.d[j]
+                        * (base.f[j - 1] * (g * elapsed(&base.times, j)).exp() - base.f[j]);
+                    let d2 = if j + 1 < n
+                        && support[j + 1]
+                        && base_h[j + 1] == 0.
+                        && !endogenous_allowed[j + 1]
+                        && chain.expiries[j + 1].declared_dividend.is_none()
+                    {
+                        let span = base.times[j + 1] - base.times[j - 1];
+                        base.d[j + 1] * (base.f[j - 1] * (g * span).exp() - base.f[j + 1])
+                    } else {
+                        f64::NEG_INFINITY
+                    };
+                    d1.max(d2)
+                };
+                let floor = base_uncertainty.max(pair_noise).max(0.10 * base_h[j - 1]);
+                let prev_has_div = base_h[j - 1] > 0.0 || endogenous_allowed[j - 1];
+                // After a preceding dividend, call early-exercise decay can depress
+                // ITM call parity across (j - 1, j). Check matched right-wing strikes
+                // (K >= F_j, where calls are OTM); only refute when at least 2 matched
+                // right-wing strikes actively show no drop above `floor`.
+                let eep_decay_only = prev_has_div && {
+                    let dt = elapsed(&base.times, j);
+                    let level = |idx: usize, p: &Parity| {
+                        let c = chain.rows[p.pair.call].raw_spread()?;
+                        let put = chain.rows[p.pair.put].raw_spread()?;
+                        Some(
+                            base.d[idx] * p.pair.strike + c.midpoint().value()
+                                - put.midpoint().value(),
+                        )
+                    };
+                    let mut right_drops: Vec<f64> = books[j - 1]
+                        .iter()
+                        .filter(|p| {
+                            p.pair.strike >= base.f[j]
+                                && (p.pair.strike - base.f[j - 1]).abs() <= 0.15 * base.f[j - 1]
+                        })
+                        .filter_map(|p| {
+                            let a = level(j - 1, p)?;
+                            let b_idx = books[j]
+                                .binary_search_by(|q| q.pair.strike.total_cmp(&p.pair.strike))
+                                .ok()?;
+                            let b = level(j, &books[j][b_idx])?;
+                            Some(a * (clean_yield_rate * dt).exp() - b)
+                        })
+                        .collect();
+                    right_drops.len() >= 2 && median(&mut right_drops) <= floor
+                };
+                observed_drop <= floor || eep_decay_only
+            } else {
+                false
+            }
+        } else if support[0] && pair_uncertainty[0] < 0.5 * pv_decl {
+            if chain.spot_ref == Some(base.s0) {
+                let front_excess = spot * (clean_yield_rate * base.times[0]).exp() - front_now;
+                front_excess <= base_uncertainty.max(pair_uncertainty[0])
+            } else {
+                base_h[0] <= 0.0
+            }
+        } else {
+            false
+        };
+        if !refuted {
+            allowed[j] = true;
+        }
     }
     Ok(Seed {
         base,
@@ -840,6 +995,8 @@ pub(super) fn spot_seed(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::DeclaredDividend;
+    use crate::unfold;
 
     #[test]
     fn mixed_spreads_require_corroboration_without_the_largest_gain() {
@@ -873,5 +1030,131 @@ mod tests {
         clamp_feasible(100., &mut f, &mut d, &times, &bounds, false);
         assert_eq!(d, [0.99, 1., 0.95]);
         assert_eq!(f, [140.; 3]);
+    }
+
+    #[test]
+    fn uncorroborated_cash_declaration_on_borrow_term_keeps_continuous_seed() -> Result<()> {
+        let times = [0.25, 0.50, 0.75];
+        let mut input = super::super::tests::spot::chain_at_rate(&times, 0.025, &[], 0.04);
+        input.spot_ref = None;
+        for expiry in &mut input.expiries {
+            for q in &mut expiry.quotes {
+                if let (Some(b), Some(a)) = (q.bid, q.ask) {
+                    let mid = b.midpoint(a);
+                    q.bid = (mid > 0.085).then_some(mid - 0.08);
+                    q.ask = Some(mid + 0.08);
+                }
+            }
+        }
+        input.declared_dividends = vec![DeclaredDividend::cash(0.28, 0.25)];
+        let cfg = FitConfig::default();
+        let listed = input.prepare()?;
+        let (chain, raw) = super::super::prepare(&listed, &cfg)?;
+        let bounds = times.map(|t| cfg.carry.discount_bounds(chain.spec, t, false));
+        let seed = spot_seed(&chain, &raw, &cfg, &bounds)?;
+        // `seed.base` and `seed.continuous` remain 100% market-derived even when
+        // an uncorroborated cash declaration unlocks `allowed[1]`.
+        assert!(seed.allowed[1], "declared window must remain allowed");
+        assert!(
+            seed.continuous,
+            "uncorroborated declaration on continuous-borrow term must keep continuous = true"
+        );
+        assert!(
+            seed.base
+                .dividend_pv_steps()
+                .unwrap()
+                .iter()
+                .all(|&v| v == 0.0),
+            "seed.base must remain 100% market-derived without synthetic declared PV"
+        );
+        let fit = unfold(&input)?;
+        let audit = fit.audit.as_ref().unwrap();
+        assert!(audit.passed, "{audit:?}");
+        Ok(())
+    }
+
+    #[test]
+    fn zero_dte_and_stale_spot_ref_do_not_poison_declared_cash_ref_growths() -> Result<()> {
+        // 0.0025 < 1/365 (~0.00274) is a supported 0DTE front expiry (98, 100, 102
+        // all carry two-sided quotes so `support[0] == true`).
+        let times = [0.0025, 0.25, 0.50];
+        let cfg = FitConfig::default();
+
+        // 1. Decoy + stale low spot_ref on 0DTE front at window j = 1: without the
+        // accepted-spot_ref and MIN_GROWTH_SPAN guards, `ref_growths` would take only
+        // `ln(F_0 / 50) / 0.0025` (skipping the `k = 2` fallback), overflow
+        // `observed_drop`, and falsely unlock `allowed[1]`.
+        let mut decoy = super::super::tests::spot::chain_at_rate(&times, 0.0, &[], 0.04);
+        decoy.spot_ref = Some(50.0);
+        decoy.declared_dividends = vec![DeclaredDividend::cash(0.10, 1.0)];
+        let decoy_listed = decoy.prepare()?;
+        let (decoy_chain, decoy_raw) = super::super::prepare(&decoy_listed, &cfg)?;
+        let bounds = times.map(|t| cfg.carry.discount_bounds(decoy_chain.spec, t, false));
+        let decoy_seed = spot_seed(&decoy_chain, &decoy_raw, &cfg, &bounds)?;
+        assert!(
+            !decoy_seed.allowed[1],
+            "stale low spot_ref on 0DTE front must not unlock a decoy window"
+        );
+
+        // 2. Real dividend on last window j = 2 + disjoint strikes between expiry 1 and 2
+        // + stale high spot_ref on 0DTE front: disjoint strikes on the last expiry keep
+        // endogenous detection at `h[2] == 0.0`, so `ref_growths` itself is exercised and
+        // must ignore the stale `spot_ref` and unlock `allowed[2]`.
+        let mut real = super::super::tests::spot::chain_at_rate(&times, 0.0, &[(0.35, 1.5)], 0.04);
+        real.spot_ref = Some(500.0);
+        real.expiries[1]
+            .quotes
+            .retain(|q| (q.strike.round() as i64) % 4 == 0);
+        real.expiries[2]
+            .quotes
+            .retain(|q| (q.strike.round() as i64) % 4 == 2);
+        real.declared_dividends = vec![DeclaredDividend::cash(0.35, 1.5)];
+        let real_listed = real.prepare()?;
+        let (real_chain, real_raw) = super::super::prepare(&real_listed, &cfg)?;
+        let real_seed = spot_seed(&real_chain, &real_raw, &cfg, &bounds)?;
+        assert_eq!(real_seed.base.dividend_pv_steps().unwrap()[2], 0.0);
+        assert!(
+            real_seed.allowed[2],
+            "stale high spot_ref on 0DTE front must not falsely refute real declared dividend"
+        );
+        let fit = unfold(&real)?;
+        let audit = fit.audit.as_ref().unwrap();
+        assert!(audit.passed, "{audit:?}");
+        Ok(())
+    }
+
+    #[test]
+    fn disjoint_strikes_on_last_expiry_after_preceding_dividend_keeps_allowed() -> Result<()> {
+        let times = [0.25, 0.50, 0.75];
+        let mut input = super::super::tests::spot::chain_at_rate(
+            &times,
+            0.0,
+            &[(0.35, 2.0), (0.62, 1.5)],
+            0.04,
+        );
+        // Make expiry 1 (strikes mod 4 == 0) and expiry 2 (strikes mod 4 == 2)
+        // completely disjoint so `j == n - 1` has 0 matched strikes with `j - 1`;
+        // `eep_decay_only` must not lock out window 2.
+        input.expiries[1]
+            .quotes
+            .retain(|q| (q.strike.round() as i64) % 4 == 0);
+        input.expiries[2]
+            .quotes
+            .retain(|q| (q.strike.round() as i64) % 4 == 2);
+        input.declared_dividends = vec![
+            DeclaredDividend::cash(0.35, 2.0),
+            DeclaredDividend::cash(0.62, 1.5),
+        ];
+        let cfg = FitConfig::default();
+        let listed = input.prepare()?;
+        let (chain, raw) = super::super::prepare(&listed, &cfg)?;
+        let bounds = times.map(|t| cfg.carry.discount_bounds(chain.spec, t, false));
+        let seed = spot_seed(&chain, &raw, &cfg, &bounds)?;
+        assert!(seed.allowed[1], "preceding dividend window must be allowed");
+        assert!(
+            seed.allowed[2],
+            "disjoint strikes on last expiry must not falsely trigger eep_decay_only"
+        );
+        Ok(())
     }
 }

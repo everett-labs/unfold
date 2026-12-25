@@ -64,6 +64,7 @@ pub(super) struct Step<'a> {
     basis: f64,
     basis_active: bool,
     funding_prior: Option<&'a step::FundingPrior>,
+    dividend_prior: Option<&'a step::DividendPrior>,
     fixed_curve_shift: Option<f64>,
     model: step::Variables<'a>,
 }
@@ -350,6 +351,7 @@ fn block(
                 basis,
                 basis_active: trust.basis_active,
                 funding_prior: trust.funding_prior.as_ref(),
+                dividend_prior: trust.dividend_prior.as_ref(),
                 fixed_curve_shift,
                 model: Default::default(),
             };
@@ -389,6 +391,7 @@ fn block(
 struct Trial {
     candidate: Accepted,
     funding_prior: Option<step::FundingPrior>,
+    dividend_prior: Option<step::DividendPrior>,
     active_basis: bool,
     change: f64,
     residual: f64,
@@ -417,6 +420,7 @@ impl Trial {
                 basis: step.model.next_basis,
             },
             funding_prior: step.model.funding_prior.clone(),
+            dividend_prior: step.model.dividend_prior.clone(),
             active_basis: step.model.active_basis,
             change,
             residual,
@@ -435,6 +439,7 @@ impl Trial {
 struct Trust {
     accepted: Option<Accepted>,
     funding_prior: Option<step::FundingPrior>,
+    dividend_prior: Option<step::DividendPrior>,
     basis_active: bool,
     damping: f64,
     floor: f64,
@@ -449,6 +454,7 @@ impl Trust {
         Self {
             accepted: None,
             funding_prior: None,
+            dividend_prior: None,
             basis_active: false,
             damping: if restart { 0.001 } else { 0.00001 },
             floor: 1e-7,
@@ -472,6 +478,9 @@ impl Trust {
         if self.accepted.is_none() || trial.change <= 0. {
             if self.funding_prior.is_none() {
                 self.funding_prior = trial.funding_prior;
+            }
+            if self.dividend_prior.is_none() {
+                self.dividend_prior = trial.dividend_prior;
             }
             self.basis_active |= trial.active_basis;
             self.accepted = Some(trial.candidate);

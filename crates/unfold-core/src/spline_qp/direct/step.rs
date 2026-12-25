@@ -23,6 +23,7 @@ use crate::chain::RATE_DEADBAND;
 use crate::prices::NormalizedCall;
 
 const RATE_PRIOR_BASE_WEIGHT: f64 = 0.5;
+const DIVIDEND_PRIOR_BASE_WEIGHT: f64 = 0.5;
 const BASIS_RIDGE: f64 = 0.005;
 const BASIS_LIMIT: f64 = 0.25;
 
@@ -252,6 +253,19 @@ pub(super) struct FundingPrior {
     basis_ridge: f64,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct DividendWindowPrior {
+    expiry: usize,
+    target_pv: f64,
+    scale: f64,
+    weight: f64,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub(super) struct DividendPrior {
+    windows: Vec<DividendWindowPrior>,
+}
+
 type Regularizer = Box<dyn Fn(&[f64]) -> f64 + Send + Sync>;
 #[derive(Default)]
 pub(super) struct Variables<'a> {
@@ -265,6 +279,7 @@ pub(super) struct Variables<'a> {
     pairs: Vec<Vec<PairModel>>,
     regularizer: Option<Regularizer>,
     pub(super) funding_prior: Option<FundingPrior>,
+    pub(super) dividend_prior: Option<DividendPrior>,
     pub(super) active_basis: bool,
     basis_move: Row,
     pub(super) next_basis: f64,
@@ -548,6 +563,10 @@ impl Step<'_> {
                 if at.f.len() > 5
                     && matches!(mode, Select { allowed, .. } if allowed[j])
                     && base.dividend_pv_steps().unwrap()[j] > 0.
+                    && chain.expiries[j]
+                        .declared_dividend
+                        .and_then(|d| d.amount)
+                        .is_none()
                     && !plateau
                     && monotone
                 {
@@ -651,10 +670,20 @@ impl Step<'_> {
         let dh = self.model.free(qp, CarryVar::Payment(j), tick);
         let h = Row::constant(pv) + dh.clone();
         qp.le(Row::default(), h.clone());
+        let declared = self.probe.chain.expiries[j].declared_dividend;
         let ridge = match mode {
             Select { .. } => {
-                qp.cost(&h, 0.002 / tick);
-                if prior > 0. { 0.05 } else { 0.0005 }
+                let l1 = if prior > 0. && declared.is_some() {
+                    0.001
+                } else {
+                    0.002
+                };
+                qp.cost(&h, l1 / tick);
+                if prior > 0. && declared.and_then(|d| d.amount).is_none() {
+                    0.05
+                } else {
+                    0.0005
+                }
             }
             Debias(_) => 5e-6,
         };
@@ -731,6 +760,48 @@ fn expiry_discount_information(rows: &[LinearQuote<'_>], public_forward_prec: f6
         return 0.0;
     }
     (dd - fd * fd / ff).max(0.0)
+}
+
+// Measure near-ATM put-call parity precision at one expiry using raw quote
+// spreads, attenuating mispriced outlier pairs the same way as
+// `expiry_discount_information`.
+fn expiry_parity_precision(rows: &[LinearQuote<'_>], forward: f64) -> f64 {
+    let mut prec = 0.0;
+    for w in rows.windows(2) {
+        let (a, b) = (&w[0], &w[1]);
+        if a.row.strike != b.row.strike
+            || a.row.kind != OptionKind::Call
+            || b.row.kind != OptionKind::Put
+            || (a.row.strike - forward).abs() > 0.15 * forward
+        {
+            continue;
+        }
+        let (Some(sa), Some(sb)) = (a.row.raw_spread(), b.row.raw_spread()) else {
+            continue;
+        };
+        let lower = sa.bid.value() - sb.ask.value();
+        let upper = sa.ask.value() - sb.bid.value();
+        if lower > upper {
+            continue;
+        }
+        let pair_weight = a.weight.min(b.weight);
+        if pair_weight <= 0.0 {
+            continue;
+        }
+        let half = 0.5 * (upper - lower);
+        let sa_noise = a.row.tick.hypot(0.5 * sa.width());
+        let sb_noise = b.row.tick.hypot(0.5 * sb.width());
+        let noise = sa_noise.hypot(sb_noise).max(half).max(1e-12);
+        let mid = lower.midpoint(upper);
+        let err = (a.value - b.value - mid).abs();
+        let inv_noise = if err > half + 2.0 * (a.row.tick + b.row.tick) {
+            pair_weight.sqrt() / noise
+        } else {
+            1.0 / noise
+        };
+        prec += inv_noise * inv_noise;
+    }
+    prec
 }
 
 impl<'a> Step<'a> {
@@ -957,6 +1028,178 @@ impl<'a> Step<'a> {
         change
     }
 
+    fn dividend_prior(&self) -> Option<&DividendPrior> {
+        self.dividend_prior.or(self.model.dividend_prior.as_ref())
+    }
+
+    fn compute_dividend_prior(&self, linear: &[Vec<LinearQuote<'_>>]) -> DividendPrior {
+        let chain = self.probe.chain;
+        let at = self.current.carry();
+        let min_tick = chain.min_tick();
+        let mut windows = Vec::new();
+        for (j, expiry) in chain.expiries.iter().enumerate() {
+            if !self.model.payments.get(j).is_some_and(Row::has_terms) {
+                continue;
+            }
+            let Some(decl) = expiry.declared_dividend else {
+                continue;
+            };
+            let Some(cash_amount) = decl.amount else {
+                continue;
+            };
+            let left_d = j.checked_sub(1).map_or(1.0, |i| at.d[i]);
+            let d_ex = crate::carry::log_discount_between(left_d, at.d[j], decl.weight).exp();
+            let pv_cap = CarryCurve::caps(at.times[j]).1 * at.s0;
+            let raw_pv = cash_amount * d_ex;
+            let target_pv = if raw_pv.is_finite() {
+                raw_pv.min(pv_cap)
+            } else {
+                pv_cap
+            };
+            let local_tick = expiry
+                .rows
+                .clone()
+                .filter(|&i| self.selected[i] && self.reliability[i] > 0.)
+                .map(|i| chain.rows[i].tick)
+                .reduce(f64::min)
+                .unwrap_or(min_tick);
+            let mut near_noises: Vec<f64> = linear[j]
+                .iter()
+                .filter(|q| q.weight > 0.0 && (q.row.strike - at.f[j]).abs() <= 0.15 * at.f[j])
+                .map(|q| q.noise)
+                .collect();
+            if near_noises.is_empty() {
+                near_noises = linear[j]
+                    .iter()
+                    .filter(|q| q.weight > 0.0)
+                    .map(|q| q.noise)
+                    .collect();
+            }
+            let local_noise = if near_noises.is_empty() {
+                local_tick
+            } else {
+                crate::statistics::median(&mut near_noises)
+            };
+            // Max Huber slope `weight / scale <= 0.5 / (0.5 * local_noise) = 1 / local_noise`
+            // is strictly bounded by one single quote's spread violation slope.
+            let scale = (2.0 * local_tick)
+                .max(0.0005 * at.s0)
+                .max(0.02 * target_pv)
+                .max(0.5 * local_noise);
+            let mut info_pv: f64 = linear[j]
+                .iter()
+                .filter(|q| q.weight > 0.0 && q.dpay != 0.0)
+                .map(|q| q.weight * (q.dpay / q.noise).powi(2))
+                .sum();
+            if j > 0 {
+                let prev = expiry_parity_precision(&linear[j - 1], at.f[j - 1]);
+                let curr = expiry_parity_precision(&linear[j], at.f[j]);
+                if prev > 0.0 && curr > 0.0 {
+                    info_pv += 1.0 / (1.0 / prev + 1.0 / curr);
+                }
+            } else {
+                let front = expiry_parity_precision(&linear[0], at.f[0]);
+                if front > 0.0 {
+                    info_pv += 0.5 * front;
+                }
+            }
+            let info = (info_pv * scale * scale).min(100.0);
+            let weight = DIVIDEND_PRIOR_BASE_WEIGHT / (1.0 + info + 0.5 * info * info);
+            windows.push(DividendWindowPrior {
+                expiry: j,
+                target_pv,
+                scale,
+                weight,
+            });
+        }
+        DividendPrior { windows }
+    }
+
+    fn add_dividend_prior(
+        &mut self,
+        qp: &mut Qp,
+        linear: &[Vec<LinearQuote<'_>>],
+        mut pending: Option<&mut Vec<PendingLoss>>,
+    ) {
+        if self.spot.is_none()
+            || !self
+                .probe
+                .chain
+                .expiries
+                .iter()
+                .any(|e| e.declared_dividend.and_then(|d| d.amount).is_some())
+        {
+            return;
+        }
+        if self.dividend_prior.is_none() {
+            self.model.dividend_prior = Some(self.compute_dividend_prior(linear));
+        }
+        let Some(old_pv) = self.current.carry().raw_dividend_pv_steps() else {
+            return;
+        };
+        let prior = self
+            .dividend_prior()
+            .expect("dividend prior initialized above");
+        let guard = if qp.coupled { quotes::GUARD } else { 0.0 };
+        for w in &prior.windows {
+            if w.weight <= 0.0 || !self.model.payments[w.expiry].has_terms() {
+                continue;
+            }
+            let r0 = (old_pv[w.expiry] - w.target_pv) / w.scale;
+            let row = self.model.payments[w.expiry].clone() * (1.0 / w.scale) + Row::constant(r0);
+            qp.penalty(row.clone(), w.weight / 2.0);
+            if let Some(pending) = pending.as_deref_mut() {
+                let loss = PendingLoss::Quadratic {
+                    row,
+                    weight: w.weight,
+                };
+                if r0.abs() > 1.0 - guard {
+                    loss.expand(qp);
+                } else {
+                    pending.push(loss);
+                }
+            } else {
+                qp.expand(&row, w.weight);
+            }
+        }
+    }
+
+    fn predicted_dividend_change(&self, x: &[f64]) -> f64 {
+        self.dividend_change_with(|j, h0| h0 + self.model.payments[j].eval(x))
+    }
+
+    fn exact_dividend_change(&self, trial: &CarryCurve) -> f64 {
+        let Some(new_pv) = trial.raw_dividend_pv_steps() else {
+            return 0.0;
+        };
+        self.dividend_change_with(|j, _| new_pv[j])
+    }
+
+    fn dividend_change_with(&self, next_pv: impl Fn(usize, f64) -> f64) -> f64 {
+        let Some(prior) = self.dividend_prior() else {
+            return 0.0;
+        };
+        let Some(old_pv) = self.current.carry().raw_dividend_pv_steps() else {
+            return 0.0;
+        };
+        prior
+            .windows
+            .iter()
+            .filter(|w| {
+                self.model
+                    .payments
+                    .get(w.expiry)
+                    .is_some_and(Row::has_terms)
+            })
+            .map(|w| {
+                let h0 = old_pv[w.expiry];
+                let h1 = next_pv(w.expiry, h0);
+                w.weight
+                    * (huber((h1 - w.target_pv) / w.scale) - huber((h0 - w.target_pv) / w.scale))
+            })
+            .sum()
+    }
+
     fn linearize(&self) -> Result<Vec<Vec<LinearQuote<'a>>>> {
         let chain = self.probe.chain;
         let at = self.current.carry();
@@ -1096,6 +1339,7 @@ impl<'a> Step<'a> {
         let at = self.current.carry();
         let linear = self.linearize()?;
         self.add_funding(&mut qp, &linear, None);
+        self.add_dividend_prior(&mut qp, &linear, None);
         let carry_move = |j: usize, q: &LinearQuote<'_>| {
             let mut m =
                 self.model.forwards[j].clone() * q.df + self.model.discounts[j].clone() * q.dd;
@@ -1264,6 +1508,7 @@ impl<'a> Step<'a> {
         let guard = if qp.coupled { quotes::GUARD } else { 0. };
         let linear = self.linearize()?;
         self.add_funding(qp, &linear, Some(pending));
+        self.add_dividend_prior(qp, &linear, Some(pending));
         let at = self.current.carry();
         for (j, (basis, rows)) in bases.iter().zip(linear).enumerate() {
             let f = at.f[j];
@@ -1451,7 +1696,7 @@ impl<'a> Step<'a> {
         )?;
         self.model.evaluate(x, self.damping, &before, &carry);
         self.model.next_basis = self.basis + self.model.basis_move.eval(x);
-        self.model.predicted += self.predicted_rate_change(x);
+        self.model.predicted += self.predicted_rate_change(x) + self.predicted_dividend_change(x);
         carry.trial(at, self.probe.chain)
     }
 
@@ -1617,7 +1862,8 @@ impl<'a> Step<'a> {
             }
             Ok((local_change, local_res, local_cache))
         })?;
-        let mut change = self.model.change + self.exact_rate_change(new);
+        let mut change =
+            self.model.change + self.exact_rate_change(new) + self.exact_dividend_change(new);
         let mut res = 0_f64;
         for (dc, dr, local_cache) in batches {
             change += dc;

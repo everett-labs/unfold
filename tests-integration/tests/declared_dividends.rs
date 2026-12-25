@@ -14,13 +14,10 @@
 
 //! Black-box integration tests for declared discrete cash dividends on linear American spot chains.
 
-#[path = "support/spot.rs"]
-mod spot;
-
 use approx::assert_abs_diff_eq;
-use spot::DT;
-use spot::RATE;
-use spot::spot_book;
+use tests_integration::spot::DT;
+use tests_integration::spot::RATE;
+use tests_integration::spot::spot_book;
 use unfold_core::CarryQuery;
 use unfold_core::ContractSpec;
 use unfold_core::DeclaredDividend;
@@ -30,16 +27,20 @@ use unfold_core::ExerciseStyle::American;
 use unfold_core::ExerciseStyle::European;
 use unfold_core::ExpiryQuotes;
 use unfold_core::Fit;
+use unfold_core::FitConfig;
 use unfold_core::OptionChain;
 use unfold_core::OptionKind::Call;
 use unfold_core::OptionKind::Put;
 use unfold_core::PremiumStyle::FuturesStyle;
 use unfold_core::PremiumStyle::Upfront;
 use unfold_core::Quote;
+use unfold_core::QuoteSelection;
+use unfold_core::RatePoint;
 use unfold_core::Result;
 use unfold_core::Surface;
 use unfold_core::SurfaceSnapshot;
 use unfold_core::unfold;
+use unfold_core::unfold_with;
 
 fn check_audit(fit: &Fit) {
     let audit = fit.audit.as_ref().unwrap();
@@ -130,6 +131,10 @@ fn declared_dividends_validation_serde_and_order_invariance() -> Result<()> {
             DeclaredDividend::date_only(0.05),
             DeclaredDividend::date_only(0.20),
         ],
+        vec![DeclaredDividend::cash(0.10, 0.0)],
+        vec![DeclaredDividend::cash(0.10, -0.5)],
+        vec![DeclaredDividend::cash(0.10, f64::NAN)],
+        vec![DeclaredDividend::cash(0.10, f64::INFINITY)],
     ];
     for divs in invalid_cases {
         let mut chain = OptionChain::new(spec, 0.01, base_expiries.clone());
@@ -148,6 +153,7 @@ fn declared_dividends_validation_serde_and_order_invariance() -> Result<()> {
             DeclaredDividend::date_only(0.10),
             DeclaredDividend::date_only(0.47),
         ],
+        vec![DeclaredDividend::cash(0.47, 1.25)],
     ] {
         let mut chain = OptionChain::new(spec, 0.01, base_expiries.clone());
         chain.declared_dividends = valid_divs;
@@ -184,14 +190,26 @@ fn declared_dividends_validation_serde_and_order_invariance() -> Result<()> {
     }
 
     let date_only_json = serde_json::to_string(&DeclaredDividend::date_only(0.47)).unwrap();
+    assert!(!date_only_json.contains("amount"));
     assert_eq!(
         serde_json::from_str::<DeclaredDividend>(&date_only_json).unwrap(),
         DeclaredDividend::date_only(0.47)
+    );
+    assert_eq!(
+        serde_json::from_str::<DeclaredDividend>(r#"{"ex_time": 0.47, "amount": null}"#).unwrap(),
+        DeclaredDividend::date_only(0.47)
+    );
+    let cash_json = serde_json::to_string(&DeclaredDividend::cash(0.47, 1.25)).unwrap();
+    assert_eq!(
+        serde_json::from_str::<DeclaredDividend>(&cash_json).unwrap(),
+        DeclaredDividend::cash(0.47, 1.25)
     );
     assert!(serde_json::from_str::<DeclaredDividend>(r#"{"ex_time": 0.47, "extra": 1}"#).is_err());
     for bad in [
         DeclaredDividend::date_only(f64::NAN),
         DeclaredDividend::date_only(f64::INFINITY),
+        DeclaredDividend::cash(0.47, f64::NAN),
+        DeclaredDividend::cash(0.47, f64::INFINITY),
     ] {
         assert!(serde_json::to_string(&bad).is_err());
     }
@@ -216,7 +234,7 @@ fn declared_dividends_validation_serde_and_order_invariance() -> Result<()> {
     let mut ordered = spot_book(&[200, 400, 600], &[(160, 1.5), (376, 1.5)], 0.0);
     ordered.declared_dividends = vec![
         DeclaredDividend::date_only(160. * DT),
-        DeclaredDividend::date_only(376. * DT),
+        DeclaredDividend::cash(376. * DT, 1.5),
     ];
     let mut shuffled = ordered.clone();
     shuffled.expiries.reverse();
@@ -482,5 +500,388 @@ fn off_midpoint_discrete_interpolation_and_snapshot_round_trip() -> Result<()> {
         reject_snapshot(non_spot_val);
     }
 
+    Ok(())
+}
+
+fn widen_spreads(chain: &mut OptionChain, half_spread: f64) {
+    for expiry in &mut chain.expiries {
+        for q in &mut expiry.quotes {
+            if let (Some(b), Some(a)) = (q.bid, q.ask) {
+                let mid = b.midpoint(a);
+                q.bid = (mid > half_spread + 0.005).then_some(mid - half_spread);
+                q.ask = Some(mid + half_spread);
+            } else if let Some(a) = q.ask {
+                q.ask = Some(a + half_spread);
+            }
+        }
+    }
+}
+
+#[test]
+fn cash_prior_anchors_wide_spread_dividend_within_quotes() -> Result<()> {
+    let true_cash = 1.0;
+    // Cover both an interior off-midpoint window (j = 1) and a front window (j = 0) with spot_ref.
+    for (steps, ex_step, spot_ref) in [
+        ([200_usize, 400, 600, 800], 376_usize, None),
+        ([32, 200, 400, 600], 28, Some(100.0)),
+    ] {
+        let ex_time = ex_step as f64 * DT;
+        let true_pv = true_cash * (-RATE * ex_time).exp();
+
+        let mut wide_chain = spot_book(&steps, &[(ex_step, true_cash)], 0.0);
+        wide_chain.spot_ref = spot_ref;
+        widen_spreads(&mut wide_chain, 0.40);
+
+        let mut date_only_chain = wide_chain.clone();
+        date_only_chain.declared_dividends = vec![DeclaredDividend::date_only(ex_time)];
+        let date_only_fit = unfold(&date_only_chain)?;
+        let date_only_pv = date_only_fit
+            .surface
+            .carry()
+            .dividends()
+            .unwrap()
+            .first()
+            .map_or(0.0, |e| e.present_value);
+
+        let mut cash_chain = wide_chain.clone();
+        cash_chain.declared_dividends = vec![DeclaredDividend::cash(ex_time, true_cash)];
+        let cash_fit = unfold(&cash_chain)?;
+        check_audit(&cash_fit);
+
+        let [event] = cash_fit.surface.carry().dividends().unwrap() else {
+            panic!(
+                "expected single anchored dividend at ex_time={ex_time}, got {:?}",
+                cash_fit.surface.carry().dividends()
+            );
+        };
+        assert_eq!(event.estimated_time, ex_time);
+        let cash_err = (event.present_value - true_pv).abs();
+        let date_only_err = (date_only_pv - true_pv).abs();
+        assert!(
+            cash_err < 0.25 && cash_err < 0.30 * date_only_err,
+            "ex_time={ex_time}: cash_pv={} (err={cash_err:.4}) vs date_only_pv={date_only_pv} (err={date_only_err:.4}), true_pv={true_pv:.4}",
+            event.present_value
+        );
+        assert_eq!(
+            cash_fit.diagnostics.quote_fit.inside_spread_pct, 100.0,
+            "ex_time={ex_time}: wide-spread cash prior must stay inside executable spreads: {:?}",
+            cash_fit.diagnostics.quote_fit
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn tight_quotes_override_wrong_declared_cash_amount() -> Result<()> {
+    let steps = [200, 400, 600, 800];
+    let ex_step = 376_usize; // 0.47 in (0.25, 0.50)
+    let ex_time = ex_step as f64 * DT;
+
+    // Cover overestimated (2x), underestimated (0.25x), and raised (true 2.0 vs declared 1.0) cash
+    // on tight quotes where the market endogenously identifies the discrete dividend.
+    for (true_cash, declared_cash) in [(2.0, 4.0), (2.0, 0.5), (2.0, 1.0)] {
+        let true_pv = true_cash * (-RATE * ex_time).exp();
+        let mut chain = spot_book(&steps, &[(ex_step, true_cash)], 0.0);
+        chain.declared_dividends = vec![DeclaredDividend::cash(ex_time, declared_cash)];
+        let fit = unfold(&chain)?;
+        check_audit(&fit);
+
+        let [event] = fit.surface.carry().dividends().unwrap() else {
+            panic!(
+                "true={true_cash}, declared={declared_cash}: expected 1 dividend, got {:?}",
+                fit.surface.carry().dividends()
+            );
+        };
+        assert_eq!(event.estimated_time, ex_time);
+        assert_abs_diff_eq!(event.present_value, true_pv, epsilon = 0.05);
+        assert_eq!(
+            fit.diagnostics.quote_fit.within_one_tick_pct, 100.0,
+            "true={true_cash}, declared={declared_cash}: {:?}",
+            fit.diagnostics.quote_fit
+        );
+        assert!(
+            fit.diagnostics.quote_fit.inside_spread_pct >= 85.0,
+            "true={true_cash}, declared={declared_cash}: {:?}",
+            fit.diagnostics.quote_fit
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn cash_decoy_never_fabricates_dividends_on_skipped_or_borrow_chains() -> Result<()> {
+    let cases: &[(&[usize], f64, Option<f64>)] = &[
+        // Mid-window cancelled dividend on 4-expiry chains (no spot_ref and with spot_ref).
+        (&[200, 400, 600, 800], 0.47, None),
+        (&[200, 400, 600, 800], 0.47, Some(100.0)),
+        // Front-window (window 0) cancelled dividend on short-front and longer-front chains.
+        (&[32, 200, 400, 600], 0.035, None),
+        (&[32, 200], 0.035, Some(100.0)),
+        (&[200, 400, 600, 800], 0.10, None),
+        (&[200, 400, 600, 800], 0.10, Some(100.0)),
+    ];
+    for &(steps, decoy_ex, spot_ref) in cases {
+        for yield_rate in [0.0, 0.025] {
+            let mut chain = spot_book(steps, &[], yield_rate);
+            chain.spot_ref = spot_ref;
+            chain.declared_dividends = vec![DeclaredDividend::cash(decoy_ex, 1.0)];
+            let fit = unfold(&chain)?;
+            check_audit(&fit);
+            assert!(
+                fit.surface.carry().dividends().unwrap().is_empty(),
+                "steps={steps:?}, decoy={decoy_ex}, spot_ref={spot_ref:?}, q={yield_rate}: fabricated {:?}",
+                fit.surface.carry().dividends()
+            );
+            assert!(
+                fit.diagnostics.quote_fit.inside_spread_pct >= 98.0,
+                "steps={steps:?}, decoy={decoy_ex}, spot_ref={spot_ref:?}, q={yield_rate}: {:?}",
+                fit.diagnostics.quote_fit
+            );
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn declared_cash_fits_converge_within_tight_iteration_budget() -> Result<()> {
+    let steps = [200, 400, 600, 800];
+    let ex_step = 376_usize;
+    let ex_time = ex_step as f64 * DT;
+    let mut cfg = FitConfig::default();
+    cfg.american.max_iterations = 30;
+
+    let mut correct = spot_book(&steps, &[(ex_step, 1.5)], 0.0);
+    correct.declared_dividends = vec![DeclaredDividend::cash(ex_time, 1.5)];
+
+    let mut wrong = spot_book(&steps, &[(ex_step, 1.0)], 0.0);
+    wrong.declared_dividends = vec![DeclaredDividend::cash(ex_time, 2.0)];
+
+    let mut skipped = spot_book(&steps, &[], 0.0);
+    skipped.declared_dividends = vec![DeclaredDividend::cash(ex_time, 1.0)];
+
+    let mut wide = spot_book(&steps, &[(ex_step, 1.0)], 0.0);
+    widen_spreads(&mut wide, 0.40);
+    wide.declared_dividends = vec![DeclaredDividend::cash(ex_time, 1.0)];
+
+    let mut with_rates = spot_book(&steps, &[(ex_step, 1.5)], 0.0);
+    with_rates.declared_dividends = vec![DeclaredDividend::cash(ex_time, 1.5)];
+    with_rates.rate_curve = vec![RatePoint::new(0.25, RATE), RatePoint::new(1.0, RATE)];
+
+    for (label, chain) in [
+        ("correct", correct),
+        ("wrong", wrong),
+        ("skipped", skipped),
+        ("wide", wide),
+        ("with_rates", with_rates),
+    ] {
+        let fit = unfold_with(&chain, &cfg)?;
+        check_audit(&fit);
+        assert!(
+            fit.diagnostics.american_iterations <= 25,
+            "{label}: american_iterations={} exceeded headroom target 25",
+            fit.diagnostics.american_iterations
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn extreme_and_capped_declared_cash_never_corrupts_spot_or_overflows() -> Result<()> {
+    let steps = [200, 400, 600, 800];
+    let ex_step = 376_usize;
+    let ex_time = ex_step as f64 * DT;
+    let true_pv = 2.0 * (-RATE * ex_time).exp();
+
+    // 1. Huge declared amount (50.0, exceeding dividend cap) on tight book is overridden.
+    let mut tight = spot_book(&steps, &[(ex_step, 2.0)], 0.0);
+    tight.declared_dividends = vec![DeclaredDividend::cash(ex_time, 50.0)];
+    let tight_fit = unfold(&tight)?;
+    check_audit(&tight_fit);
+    let [event] = tight_fit.surface.carry().dividends().unwrap() else {
+        panic!(
+            "expected 1 dividend, got {:?}",
+            tight_fit.surface.carry().dividends()
+        );
+    };
+    assert_abs_diff_eq!(event.present_value, true_pv, epsilon = 0.05);
+
+    // 2. Huge declared amount on an unpaired/wide front window with spot_ref = None
+    // keeps pilot spot clean and passes audit without corruption.
+    let mut wide_front = spot_book(&[32, 200, 400, 600], &[(28, 1.0)], 0.0);
+    widen_spreads(&mut wide_front, 0.40);
+    wide_front.expiries[0].quotes.retain(|q| q.kind == Call);
+    wide_front.declared_dividends = vec![DeclaredDividend::cash(28. * DT, 50.0)];
+    let wide_front_fit = unfold(&wide_front)?;
+    check_audit(&wide_front_fit);
+    let fitted_spot = wide_front_fit.surface.carry().spot().unwrap();
+    assert!(
+        fitted_spot.is_finite() && fitted_spot < 120.0,
+        "capped front cash prior must not corrupt spot: spot={fitted_spot}"
+    );
+
+    // 3. Overflowing cash * d_ex (1e308 with allow_negative_rates = true) stays finite.
+    let mut huge = spot_book(&steps, &[(ex_step, 2.0)], 0.0);
+    huge.declared_dividends = vec![DeclaredDividend::cash(ex_time, 1e308)];
+    let mut neg_cfg = FitConfig::default();
+    neg_cfg.carry.allow_negative_rates = true;
+    let huge_fit = unfold_with(&huge, &neg_cfg)?;
+    check_audit(&huge_fit);
+    let [huge_event] = huge_fit.surface.carry().dividends().unwrap() else {
+        panic!(
+            "expected 1 dividend, got {:?}",
+            huge_fit.surface.carry().dividends()
+        );
+    };
+    assert_abs_diff_eq!(huge_event.present_value, true_pv, epsilon = 0.10);
+    Ok(())
+}
+
+#[test]
+fn moderately_tight_borrow_multi_div_otm_only_and_long_term_cash_priors() -> Result<()> {
+    // 1. Moderately tight (half_spread = 0.05) continuous-borrow (q = 2.5%) chain with
+    // small cash decoy (0.25): 3-expiry interior, front window j = 0, and negative rates.
+    for (steps, ex_time, spot_ref, allow_neg) in [
+        (&[200_usize, 400, 600][..], 0.28, None, false),
+        (&[200, 400, 600][..], 0.10, Some(100.0), false),
+        (&[200, 400, 600][..], 0.28, None, true),
+    ] {
+        let mut borrow = spot_book(steps, &[], 0.025);
+        widen_spreads(&mut borrow, 0.05);
+        borrow.spot_ref = spot_ref;
+        borrow.declared_dividends = vec![DeclaredDividend::cash(ex_time, 0.25)];
+        let mut cfg = FitConfig::default();
+        cfg.carry.allow_negative_rates = allow_neg;
+        let fit = unfold_with(&borrow, &cfg)?;
+        check_audit(&fit);
+        assert!(
+            fit.surface.carry().dividends().unwrap().is_empty(),
+            "steps={steps:?} ex={ex_time} spot_ref={spot_ref:?} neg={allow_neg}: fabricated {:?}",
+            fit.surface.carry().dividends()
+        );
+    }
+
+    // 2. Multi-dividend: 1 real late-window dividend (0.47) + 1 adjacent skipped cash (0.60).
+    let steps = [200, 400, 600, 800];
+    let ex_real = 376_usize;
+    let ex_real_t = ex_real as f64 * DT;
+    let mut multi = spot_book(&steps, &[(ex_real, 2.0)], 0.0);
+    multi.declared_dividends = vec![
+        DeclaredDividend::cash(ex_real_t, 2.0),
+        DeclaredDividend::cash(0.60, 1.0),
+    ];
+    let multi_fit = unfold(&multi)?;
+    check_audit(&multi_fit);
+    let [real_ev] = multi_fit.surface.carry().dividends().unwrap() else {
+        panic!(
+            "expected only the 1 real dividend, got {:?}",
+            multi_fit.surface.carry().dividends()
+        );
+    };
+    assert_eq!(real_ev.estimated_time, ex_real_t);
+    assert_abs_diff_eq!(
+        real_ev.present_value,
+        2.0 * (-RATE * ex_real_t).exp(),
+        epsilon = 0.05
+    );
+
+    // 3. QuoteSelection::OtmOnly with wrong and skipped declared cash amounts.
+    let otm_cfg = FitConfig {
+        quote_selection: QuoteSelection::OtmOnly,
+        ..Default::default()
+    };
+    let mut otm_wrong = spot_book(&steps, &[(ex_real, 2.0)], 0.0);
+    otm_wrong.declared_dividends = vec![DeclaredDividend::cash(ex_real_t, 4.0)];
+    let otm_wrong_fit = unfold_with(&otm_wrong, &otm_cfg)?;
+    check_audit(&otm_wrong_fit);
+    let [otm_ev] = otm_wrong_fit.surface.carry().dividends().unwrap() else {
+        panic!(
+            "OtmOnly wrong-amount expected 1 dividend, got {:?}",
+            otm_wrong_fit.surface.carry().dividends()
+        );
+    };
+    assert_abs_diff_eq!(
+        otm_ev.present_value,
+        2.0 * (-RATE * ex_real_t).exp(),
+        epsilon = 0.05
+    );
+
+    let mut otm_skip = spot_book(&steps, &[], 0.0);
+    otm_skip.declared_dividends = vec![DeclaredDividend::cash(ex_real_t, 1.0)];
+    let otm_skip_fit = unfold_with(&otm_skip, &otm_cfg)?;
+    check_audit(&otm_skip_fit);
+    assert!(otm_skip_fit.surface.carry().dividends().unwrap().is_empty());
+
+    // 4. 6-expiry (n > 5) chain with wider spreads (!supported_term, width 0.40 > 0.25):
+    // real and skipped declared cash both converge cleanly without infeasible constraints.
+    let long_steps = [120, 240, 400, 560, 720, 880];
+    let long_ex = 280_usize; // 0.35 (off-midpoint in (0.30, 0.50))
+    let long_ex_t = long_ex as f64 * DT;
+    let mut long_real = spot_book(&long_steps, &[(long_ex, 1.5)], 0.0);
+    widen_spreads(&mut long_real, 0.10);
+    long_real.declared_dividends = vec![DeclaredDividend::cash(long_ex_t, 1.5)];
+    let long_real_fit = unfold(&long_real)?;
+    check_audit(&long_real_fit);
+    let [long_ev] = long_real_fit.surface.carry().dividends().unwrap() else {
+        panic!(
+            "6-expiry real cash expected 1 dividend, got {:?}",
+            long_real_fit.surface.carry().dividends()
+        );
+    };
+    assert_eq!(long_ev.estimated_time, long_ex_t);
+    assert!(
+        long_ev.present_value > 1.0 && long_ev.present_value < 1.65,
+        "6-expiry !supported_term pv={} out of expected range",
+        long_ev.present_value
+    );
+    assert_eq!(long_real_fit.diagnostics.quote_fit.inside_spread_pct, 100.0);
+
+    let mut long_skip = spot_book(&long_steps, &[], 0.0);
+    widen_spreads(&mut long_skip, 0.10);
+    long_skip.declared_dividends = vec![DeclaredDividend::cash(long_ex_t, 1.0)];
+    let long_skip_fit = unfold(&long_skip)?;
+    check_audit(&long_skip_fit);
+    assert!(
+        long_skip_fit
+            .surface
+            .carry()
+            .dividends()
+            .unwrap()
+            .is_empty()
+    );
+
+    Ok(())
+}
+
+#[test]
+fn wide_low_price_cash_decoy_preserves_executable_coverage() -> Result<()> {
+    // Low-price ($18) wide-spread (half_spread = $0.15) 5-expiry zero-dividend chain
+    // with a 5.5% ($1.00) cash decoy must never force quotes outside executable spreads.
+    let steps = [120, 240, 400, 560, 720];
+    let scale = 0.18;
+    let mut base = spot_book(&steps, &[], 0.0);
+    base.spot_ref = Some(18.0);
+    for expiry in &mut base.expiries {
+        for q in &mut expiry.quotes {
+            q.strike *= scale;
+            q.bid = q.bid.map(|v| v * scale);
+            q.ask = q.ask.map(|v| v * scale);
+        }
+    }
+    widen_spreads(&mut base, 0.15);
+
+    let baseline = unfold(&base)?;
+    check_audit(&baseline);
+    let baseline_cov = baseline.diagnostics.quote_fit.inside_spread_pct;
+
+    let mut decoy = base.clone();
+    decoy.declared_dividends = vec![DeclaredDividend::cash(0.28, 1.00)];
+    let fit = unfold(&decoy)?;
+    check_audit(&fit);
+    let decoy_cov = fit.diagnostics.quote_fit.inside_spread_pct;
+    assert!(
+        decoy_cov >= baseline_cov - 1.0,
+        "wide low-price decoy degraded coverage: decoy={decoy_cov:.2}% vs baseline={baseline_cov:.2}%, divs={:?}",
+        fit.surface.carry().dividends()
+    );
     Ok(())
 }
