@@ -29,8 +29,9 @@ class CarrySource:
 class ImpliedDividend:
     """Discrete dividends inferred over a window measured in years from the snapshot.
 
-    The window can contain multiple payments. Divide present_value by the discount
-    factor at the midpoint (estimated_time) to obtain estimated_cash.
+    The window can contain multiple payments. estimated_time is the declared
+    ex-time when supplied, or the window midpoint otherwise. Divide present_value
+    by the discount factor at estimated_time to obtain estimated_cash.
     """
 
     earliest: float

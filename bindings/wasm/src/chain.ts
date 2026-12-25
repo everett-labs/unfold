@@ -61,6 +61,18 @@ export interface RatePoint {
   zero_rate: number;
 }
 
+/**
+ * One declared ex-dividend event on a linear American spot chain.
+ * Omit `amount` (or pass `null`) for a date-only timing hint, or pass a
+ * positive cash amount in strike units as a soft present-value prior.
+ */
+export interface DeclaredDividend {
+  /** Positive, finite time to ex-dividend in years. */
+  ex_time: number;
+  /** Optional positive, finite cash dividend per share in strike units. */
+  amount?: number | null;
+}
+
 /** A snapshot of one instrument's option market, ready for `unfold()`. */
 export interface OptionChain {
   spec: ContractSpec;
@@ -80,6 +92,11 @@ export interface OptionChain {
    * linear contracts accept a non-empty curve.
    */
   rate_curve?: readonly RatePoint[] | null;
+  /**
+   * Optional declared discrete cash dividends for linear American spot chains.
+   * Omit, pass `null`, or pass `[]` to place inferred dividends at window midpoints.
+   */
+  declared_dividends?: readonly DeclaredDividend[] | null;
   /** Supply 1–256 maturities, separated by more than 1e-12 years, in any order. */
   expiries: readonly ExpiryQuotes[];
 }
@@ -140,6 +157,17 @@ export function checkShape(chain: OptionChain) {
       record(point, path);
       if (typeof point.maturity !== "number") invalid(`${path}.maturity must be a number`);
       if (typeof point.zero_rate !== "number") invalid(`${path}.zero_rate must be a number`);
+    }
+  }
+  if (chain.declared_dividends != null) {
+    if (!Array.isArray(chain.declared_dividends)) invalid("declared_dividends must be an array");
+    for (const [i, dividend] of chain.declared_dividends.entries()) {
+      const path = `declared_dividends[${i}]`;
+      record(dividend, path);
+      if (typeof dividend.ex_time !== "number") invalid(`${path}.ex_time must be a number`);
+      if (dividend.amount != null && typeof dividend.amount !== "number") {
+        invalid(`${path}.amount must be a number`);
+      }
     }
   }
   if (!Array.isArray(chain.expiries)) invalid("expiries must be an array");

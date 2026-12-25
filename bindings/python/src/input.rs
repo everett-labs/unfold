@@ -30,6 +30,7 @@ use pyo3::types::PyMapping;
 use pyo3::types::PyString;
 use pyo3::types::PyTuple;
 use unfold_bindings::OwnedCarryQuery;
+use unfold_core::DeclaredDividend;
 use unfold_core::ExpiryQuotes;
 use unfold_core::OptionChain;
 use unfold_core::OptionKind;
@@ -228,6 +229,15 @@ fn rate_point(value: &Bound<'_, PyAny>, i: usize) -> PyResult<RatePoint> {
     })
 }
 
+fn declared_dividend(value: &Bound<'_, PyAny>, i: usize) -> PyResult<DeclaredDividend> {
+    let path = format!("declared_dividends[{i}]");
+    let d = Record::new(value, &path, &["ex_time", "amount"])?;
+    Ok(DeclaredDividend {
+        ex_time: d.number("ex_time")?,
+        amount: d.optional_number("amount")?,
+    })
+}
+
 pub(crate) fn chain(input: &Bound<'_, PyAny>) -> PyResult<OptionChain> {
     let c = Record::new(
         input,
@@ -238,6 +248,7 @@ pub(crate) fn chain(input: &Bound<'_, PyAny>) -> PyResult<OptionChain> {
             "spot_ref",
             "label",
             "rate_curve",
+            "declared_dividends",
             "expiries",
         ],
     )?;
@@ -270,7 +281,18 @@ pub(crate) fn chain(input: &Bound<'_, PyAny>) -> PyResult<OptionChain> {
             })
             .transpose()?
             .unwrap_or_default(),
-        declared_dividends: Vec::new(),
+        declared_dividends: c
+            .data
+            .get_item("declared_dividends")?
+            .filter(|v| !v.is_none())
+            .map(|v| {
+                rows(&v, "declared_dividends")?
+                    .enumerate()
+                    .map(|(i, row)| declared_dividend(&row?, i))
+                    .collect::<PyResult<Vec<_>>>()
+            })
+            .transpose()?
+            .unwrap_or_default(),
         expiries: rows(&c.required("expiries")?, "expiries")?
             .enumerate()
             .map(|(i, row)| expiry(&row?, i))

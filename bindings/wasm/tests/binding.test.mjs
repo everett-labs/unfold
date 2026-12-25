@@ -727,3 +727,80 @@ test("rate_curve accepts null, empty and unsorted points and rejects malformed i
     rate_curve: points,
   }), invalidInput);
 });
+
+test("declared_dividends accepts date-only and cash hints, round-trips snapshots and rejects malformed inputs", async t => {
+  await init();
+  const { input: american } = native.fixtures.find(x => x.file === "syn_american_discrete_div.json");
+  const base = unfold(american);
+  t.after(base.free);
+  for (const declared_dividends of [null, []]) {
+    const fit = unfold({ ...american, declared_dividends });
+    t.after(fit.free);
+    assert.deepEqual(fit.surface.carry().forwards, base.surface.carry().forwards);
+    assert.deepEqual(fit.surface.carry().discount_factors, base.surface.carry().discount_factors);
+    assert.deepEqual(fit.surface.carry().dividends, base.surface.carry().dividends);
+  }
+
+  // Window 1 spans (0.0384, 0.1370) with midpoint ~0.0877; 0.11 is clearly off-midpoint.
+  const ex_time = 0.11;
+  const fittedDivs = {};
+  for (const [name, declared_dividends] of [
+    ["dateOnly", [{ ex_time }]],
+    ["nullAmount", [{ ex_time, amount: null }]],
+    ["cash", [{ ex_time, amount: 0.4 }]],
+  ]) {
+    const fit = unfold({ ...american, declared_dividends });
+    t.after(fit.free);
+    assert.equal(fit.audit.passed, true);
+    const dividends = fit.surface.carry().dividends;
+    assert.equal(dividends.length, 1);
+    assert.equal(dividends[0].estimated_time, ex_time);
+    fittedDivs[name] = dividends[0];
+
+    const snapshot = fit.surface.toSnapshot();
+    assert.equal(snapshot.expiries[1].dividend_ex_time, ex_time);
+    const restored = surfaceFromSnapshot(snapshot);
+    t.after(restored.free);
+    assert.deepEqual(restored.toSnapshot(), snapshot);
+    assert.deepEqual(restored.carry().dividends, dividends);
+    for (const kind of ["call", "put"]) {
+      assert.equal(restored.expiry(1).price(kind, 100), fit.surface.expiry(1).price(kind, 100));
+    }
+    for (const badEx of [true, "0.11", Number.NaN]) {
+      const badSnap = structuredClone(snapshot);
+      badSnap.expiries[1].dividend_ex_time = badEx;
+      assert.throws(() => surfaceFromSnapshot(badSnap), invalidInput);
+    }
+  }
+  assert.deepEqual(fittedDivs.nullAmount, fittedDivs.dateOnly);
+  assert.ok(fittedDivs.cash.estimated_cash < fittedDivs.dateOnly.estimated_cash);
+
+  const pair = [{ ex_time }, { ex_time: 0.2 }];
+  const sorted = unfold({ ...american, declared_dividends: pair });
+  const reversed = unfold({ ...american, declared_dividends: [...pair].reverse() });
+  t.after(sorted.free);
+  t.after(reversed.free);
+  assert.deepEqual(sorted.surface.carry().forwards, reversed.surface.carry().forwards);
+  assert.deepEqual(sorted.surface.carry().dividends, reversed.surface.carry().dividends);
+
+  for (const bad of [
+    "bad",
+    {},
+    [null],
+    [[ex_time]],
+    [{ ex_time: "0.11" }],
+    [{ ex_time: true }],
+    [{ ex_time: Number.NaN }],
+    [{ ex_time: Number.POSITIVE_INFINITY }],
+    [{ ex_time, amount: "0.4" }],
+    [{ ex_time, amount: true }],
+    [{ ex_time, extra: 1 }],
+    [{ ex_time, amount: 0 }],
+    [{ ex_time, amount: -0.5 }],
+    [{ ex_time, amount: Number.NaN }],
+    [{ ex_time, amount: Number.POSITIVE_INFINITY }],
+  ]) {
+    assert.throws(() => unfold({ ...american, declared_dividends: bad }), invalidInput);
+  }
+  assert.throws(() => unfold({ ...input, declared_dividends: [{ ex_time: 0.1 }] }), invalidInput);
+});

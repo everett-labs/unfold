@@ -7,10 +7,12 @@ from copy import deepcopy
 from dataclasses import FrozenInstanceError, asdict, replace
 from pathlib import Path
 
+import unfold_py
 from unfold_py import (
     CarryCurve,
     CarryPoint,
     CarrySource,
+    DeclaredDividend,
     ImpliedDividend,
     InvalidInputError,
     Surface,
@@ -586,3 +588,82 @@ class SnapshotTests(unittest.TestCase):
         controls = snapshot["expiries"][1]["controls"]
         controls[:] = [1.0] * len(controls)
         self.assert_invalid(snapshot, (1,))
+
+    def test_declared_dividends_acceptance_and_validation(self):
+        self.assertIn("DeclaredDividend", unfold_py.__all__)
+        self.assertIs(unfold_py.DeclaredDividend, DeclaredDividend)
+
+        american = read("syn_american_discrete_div.json")["input"]
+        base = unfold(american).surface
+        for empty in (None, []):
+            surface = unfold(dict(american, declared_dividends=empty)).surface
+            self.assertEqual(surface.carry.forwards, base.carry.forwards)
+            self.assertEqual(surface.carry.discount_factors, base.carry.discount_factors)
+            self.assertEqual(surface.carry.dividends, base.carry.dividends)
+
+        # Window 1 spans (0.0384, 0.1370) with midpoint ~0.0877; 0.11 is clearly off-midpoint.
+        ex_time = 0.11
+        fitted_divs = {}
+        for name, declared in (
+            ("date_only", [{"ex_time": ex_time}]),
+            ("none_amount", [{"ex_time": ex_time, "amount": None}]),
+            ("cash", [{"ex_time": ex_time, "amount": 0.40}]),
+        ):
+            with self.subTest(case=name):
+                fit = unfold(dict(american, declared_dividends=declared))
+                self.assertTrue(fit.audit.passed)
+                dividends = fit.surface.carry.dividends
+                self.assertEqual(len(dividends), 1)
+                self.assertEqual(dividends[0].estimated_time, ex_time)
+                fitted_divs[name] = dividends[0]
+
+                snapshot = fit.surface.to_snapshot()
+                self.assertEqual(snapshot["expiries"][1]["dividend_ex_time"], ex_time)
+                restored = Surface.from_snapshot(snapshot)
+                self.assertEqual(restored.to_snapshot(), snapshot)
+                self.assertEqual(restored.carry.dividends, dividends)
+                for kind in ("call", "put"):
+                    self.assertEqual(
+                        restored.expiry(1).price(kind, 100.0),
+                        fit.surface.expiry(1).price(kind, 100.0),
+                    )
+                for bad_ex in (True, "0.11", math.nan):
+                    bad_snap = deepcopy(snapshot)
+                    bad_snap["expiries"][1]["dividend_ex_time"] = bad_ex
+                    self.assert_invalid(bad_snap)
+
+        self.assertEqual(fitted_divs["none_amount"], fitted_divs["date_only"])
+        self.assertLess(
+            fitted_divs["cash"].estimated_cash, fitted_divs["date_only"].estimated_cash
+        )
+
+        # Order invariance across multiple windows.
+        pair = [{"ex_time": ex_time}, {"ex_time": 0.20}]
+        forward_fit = unfold(dict(american, declared_dividends=pair)).surface
+        reverse_fit = unfold(dict(american, declared_dividends=reversed(pair))).surface
+        self.assertEqual(forward_fit.carry.forwards, reverse_fit.carry.forwards)
+        self.assertEqual(forward_fit.carry.dividends, reverse_fit.carry.dividends)
+
+        for bad in ("not-a-list", b"bytes", {"ex_time": ex_time}, 123):
+            with self.subTest(bad=bad), self.assertRaises(TypeError):
+                unfold(dict(american, declared_dividends=bad))
+        for bad_row in (
+            {"ex_time": True},
+            {"ex_time": ex_time, "amount": True},
+            {"ex_time": ex_time, "amount": False},
+        ):
+            with self.subTest(bad_row=bad_row), self.assertRaises(TypeError):
+                unfold(dict(american, declared_dividends=[bad_row]))
+        for bad_value in (
+            [{"ex_time": ex_time, "extra": 1}],
+            [{"ex_time": math.nan}],
+            [{"ex_time": math.inf}],
+            [{"ex_time": ex_time, "amount": 0.0}],
+            [{"ex_time": ex_time, "amount": -0.5}],
+            [{"ex_time": ex_time, "amount": math.nan}],
+            [{"ex_time": ex_time, "amount": math.inf}],
+        ):
+            with self.subTest(bad_value=bad_value), self.assertRaises(InvalidInputError):
+                unfold(dict(american, declared_dividends=bad_value))
+        with self.assertRaises(InvalidInputError):
+            unfold(dict(quickstart, declared_dividends=[{"ex_time": 0.1}]))

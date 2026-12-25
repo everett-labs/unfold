@@ -20,15 +20,15 @@ export interface ImpliedDividend {
   readonly earliest: number;
   /** The maturity ending the window, in years from valuation. */
   readonly latest: number;
-  /** The window midpoint serves as an estimate of the unknown payment time. */
+  /** Declared ex-dividend time when supplied, or the window midpoint otherwise. */
   readonly estimated_time: number;
   /** Total fitted present value of dividends in the window. */
   readonly present_value: number;
-  /** Present value divided by the estimated discount factor at the midpoint. */
+  /** Present value divided by the estimated discount factor at `estimated_time`. */
   readonly estimated_cash: number;
 }
 
-/** Smooth inferred dividends or apply each at its estimated midpoint. */
+/** Smooth inferred dividends or apply each at its declared or estimated time. */
 export type DividendPolicy = "smooth" | "discrete_at_estimated_time";
 
 /** Shared by carry and European expiry queries. */
