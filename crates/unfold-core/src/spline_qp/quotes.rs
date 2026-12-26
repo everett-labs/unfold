@@ -44,6 +44,8 @@ pub(super) struct Observation {
     pub otm_put: Option<RawPrice>,
     pub otm_call: Option<RawPrice>,
     raw_bid: bool,
+    smile_spread: bool,
+    smile_ask_only: bool,
     pub bid: Option<EuropeanCall>,
     pub ask: Option<EuropeanCall>,
     pub noise: f64,
@@ -72,9 +74,78 @@ pub(super) struct ExpiryObservations {
     pub rows: Vec<Observation>,
 }
 
+impl ExpiryObservations {
+    pub fn coarse_body(&self) -> bool {
+        super::grid::coarse_body(self.width, &self.smile_strikes())
+    }
+
+    pub fn smile_strikes(&self) -> Vec<f64> {
+        let mut two_sided: Vec<f64> = self
+            .rows
+            .iter()
+            .filter(|o| o.has_smile_spread())
+            .map(|o| o.x.ln())
+            .collect();
+        two_sided.dedup_by(|a, b| (*a - *b).abs() <= 1e-12);
+        two_sided
+    }
+
+    /// Contiguous two-sided smile core around the forward in log-strike units.
+    /// Stops at wide unquoted jumps or multi-strike ask-only deserts in the wings
+    /// so isolated far-wing stale quotes cannot disable outer-wing decay.
+    pub fn smile_core(&self, two_sided: &[f64]) -> (f64, f64) {
+        let w = self.width;
+
+        if two_sided.is_empty() {
+            return (0., 0.);
+        }
+        let mut ask_only: Vec<f64> = self
+            .rows
+            .iter()
+            .filter(|o| o.smile_ask_only)
+            .map(|o| o.x.ln())
+            .filter(|k| {
+                let i = two_sided.partition_point(|t| *k - *t > 1e-12);
+                two_sided.get(i).is_none_or(|t| *t - *k > 1e-12)
+            })
+            .collect();
+        ask_only.dedup_by(|a, b| (*a - *b).abs() <= 1e-12);
+        let base_step = if two_sided.len() >= 2 {
+            let mut diffs: Vec<f64> = two_sided.windows(2).map(|p| p[1] - p[0]).collect();
+            crate::statistics::median(&mut diffs).max(0.25 * w)
+        } else {
+            w
+        };
+        let walk = |pts: &mut dyn Iterator<Item = f64>| -> f64 {
+            let mut bound = 0.0_f64;
+            let mut step = base_step;
+            for k in pts {
+                let gap = (k - bound).abs();
+                let (lo, hi) = if bound < k { (bound, k) } else { (k, bound) };
+                let start = ask_only.partition_point(|&a| a <= lo + 1e-12);
+                let desert = gap > (0.5 * w).max(2.5 * step)
+                    && ask_only.get(start + 1).is_some_and(|&a| a < hi - 1e-12);
+                let max_gap = (3.5 * w).max(6. * step);
+                if k.abs() > 1.5 * w && (gap > max_gap || desert) {
+                    break;
+                }
+                if bound != 0.0 || gap <= max_gap {
+                    step = gap.max(0.25 * w);
+                }
+                bound = k;
+            }
+            bound
+        };
+        let lo = walk(&mut two_sided.iter().copied().filter(|&k| k < 0.).rev());
+        let hi = walk(&mut two_sided.iter().copied().filter(|&k| k > 0.));
+        (lo, hi)
+    }
+}
+
 pub(super) struct LocalWidth {
     pub atm: f64,
     bounds: Vec<(f64, f64)>,
+    right_bounds: Vec<(f64, f64)>,
 }
 
 impl LocalWidth {
@@ -83,29 +154,41 @@ impl LocalWidth {
         Self {
             atm,
             bounds: Vec::new(),
+            right_bounds: Vec::new(),
         }
     }
 
     fn from_samples(atm: f64, rows: &[Sample]) -> Self {
         // Rows are sorted by strike. Count even duplicate quotes only once.
-        let bounds = rows
-            .chunk_by(|a, b| a.quote.x == b.quote.x)
-            .filter_map(|group| {
-                let x = group[0].quote.x;
-                let w = group
-                    .iter()
-                    .filter_map(|s| {
-                        let w = implied_s_from_time_value(x, s.wing_price?);
-                        (w.is_finite() && w < atm).then_some(w)
-                    })
-                    .reduce(f64::max)?;
-                // A quote crossing the forward must cease influencing
-                // the whole wing before it leaves the OTM sample.
-                let k = x.ln();
-                Some((k, w.max(atm - k.abs())))
-            })
-            .collect();
-        Self { atm, bounds }
+        let mut bounds = Vec::new();
+        let mut right_bounds = Vec::new();
+        for group in rows.chunk_by(|a, b| a.quote.x == b.quote.x) {
+            let x = group[0].quote.x;
+            let Some(w) = group
+                .iter()
+                .filter_map(|s| {
+                    let w = implied_s_from_time_value(x, s.wing_price?);
+                    (w.is_finite() && w < atm).then_some(w)
+                })
+                .reduce(f64::max)
+            else {
+                continue;
+            };
+            // A quote crossing the forward must cease influencing
+            // the whole wing before it leaves the OTM sample.
+            let k = x.ln();
+            let entry = (k, w.max(atm - k.abs()));
+            if k < 0. {
+                bounds.push(entry);
+            } else if k > 0. {
+                right_bounds.push(entry);
+            }
+        }
+        Self {
+            atm,
+            bounds,
+            right_bounds,
+        }
     }
 
     // For a secant s(k) through (0, atm) and (k, s), the derivative
@@ -134,6 +217,22 @@ impl LocalWidth {
             .max(self.atm - k.abs())
             .max(f64::EPSILON.sqrt() * self.atm)
     }
+
+    pub fn right_at(&self, x: f64) -> f64 {
+        let k = x.ln();
+        if k <= 0. {
+            return self.atm;
+        }
+        let (mut first, mut second) = (self.atm, self.atm);
+        for &(strike, width) in &self.right_bounds {
+            let bound = width + (strike - k).abs();
+            second = second.min(first.max(bound));
+            first = first.min(bound);
+        }
+        second
+            .max(self.atm - k.abs())
+            .max(f64::EPSILON.sqrt() * self.atm)
+    }
 }
 
 // Keep both legs of executable carry pairs even for an OTM-only fit.
@@ -143,9 +242,10 @@ fn is_selected(
     f: f64,
     selection: QuoteSelection,
 ) -> bool {
-    selection != QuoteSelection::OtmOnly
-        || row.kind.is_otm(row.strike / f)
-        || chain.has_parity_pair(row)
+    (row.bid.is_some() || row.ask.is_some())
+        && (selection != QuoteSelection::OtmOnly
+            || row.kind.is_otm(row.strike / f)
+            || chain.has_parity_pair(row))
 }
 
 pub(super) fn selected_rows(
@@ -237,6 +337,12 @@ pub(super) fn observations(
                         return None;
                     }
                     let mid = evidence.spread.map(|s| s.midpoint());
+                    // Exclude extreme placeholder asks (e.g. 1-tick bid with 30x ask)
+                    // from Theil-Sen tail-power estimation while retaining normal deep-OTM LEAPS
+                    // quotes.
+                    let tail_informative = evidence
+                        .spread
+                        .is_some_and(|s| s.width() <= 16. * s.bid.value().max(row.tick));
                     let midpoint = evidence.midpoint.map(|(m, w)| (target(m), w));
                     let time_value = mid.map(|m| m.value() / scale - row.kind.intrinsic(1., x));
                     Some(Sample {
@@ -246,13 +352,26 @@ pub(super) fn observations(
                             tick: row.tick,
                             // Keep the put itself. Recovering a deep put from the
                             // normalized call can erase its entire premium.
-                            otm_put: mid
-                                .filter(|_| row.kind == OptionKind::Put && x < 1. && bid.is_some()),
+                            otm_put: mid.filter(|_| {
+                                tail_informative
+                                    && row.kind == OptionKind::Put
+                                    && x < 1.
+                                    && bid.is_some()
+                            }),
                             // A parity-converted ITM put is not a quoted right-wing call.
                             otm_call: mid
-                                .filter(|_| row.kind == OptionKind::Call && x > 1.)
+                                .filter(|_| {
+                                    tail_informative && row.kind == OptionKind::Call && x > 1.
+                                })
                                 .filter(|_| bid.is_some_and(|b| b.value() > 0.)),
                             raw_bid: evidence.raw_bid,
+                            smile_spread: evidence.raw_bid
+                                && ask.is_some()
+                                && (row.kind.is_otm(x)
+                                    || bid.is_some_and(|b| b.value() > (1. - x).max(0.) * scale)),
+                            smile_ask_only: !evidence.raw_bid
+                                && (!american || row.kind.is_otm(x))
+                                && ask.is_some_and(|a| a.value() > (1. - x).max(0.) * scale),
                             bid,
                             ask,
                             midpoint,
@@ -274,7 +393,9 @@ pub(super) fn observations(
                         wing_price: row
                             .ask
                             .filter(|_| {
-                                cfg.density_smooth > 0. && row.kind == OptionKind::Put && x < 1.
+                                cfg.density_smooth > 0.
+                                    && ((row.kind == OptionKind::Put && x < 1.)
+                                        || (row.kind == OptionKind::Call && x > 1.))
                             })
                             .map(|ask| {
                                 let upper = ask.value();
@@ -495,6 +616,10 @@ impl Observation {
     // Exercise changes executable bounds, not the listed strike grid.
     pub fn has_spread(&self) -> bool {
         self.raw_bid && self.ask.is_some()
+    }
+
+    pub fn has_smile_spread(&self) -> bool {
+        self.smile_spread
     }
 
     pub fn probe_noise(&self) -> f64 {
@@ -978,6 +1103,107 @@ mod tests {
             );
             assert_eq!(listed_ranges(&carry, &chain, &[All]), [Some((80., 120.))]);
         }
+        Ok(())
+    }
+
+    #[test]
+    fn smile_core_stops_at_wide_gaps_and_deserts_without_chopping_half_strikes() -> Result<()> {
+        let mut quotes = Vec::new();
+        let w = 0.08;
+        // Contiguous core around F = 100 from 90 to 112 in steps of 2 (w = 0.08, 1.5*w = 0.12).
+        for k in (90..=112).step_by(2).map(f64::from) {
+            let c = 100.0 * crate::black::normalized_call_from_w(k / 100.0, w * w);
+            let p = c - (100.0 - k);
+            quotes.push(Quote::call(k, (c - 0.05).max(0.05), c + 0.05));
+            quotes.push(Quote::put(k, (p - 0.05).max(0.05), p + 0.05));
+        }
+        // Negative boundary: two unbid intermediate half-strikes (112.5, 113.5) inside a
+        // normal stride before liquid wing strikes (114, 116) must NOT truncate the core.
+        quotes.push(Quote::ask_only(Call, 112.5, 0.40));
+        quotes.push(Quote::ask_only(Call, 113.5, 0.35));
+        quotes.push(Quote::call(114.0, 0.20, 0.30));
+        quotes.push(Quote::call(116.0, 0.15, 0.25));
+        // Positive boundary: multi-step ask-only desert (120, 124) beyond 116 stops
+        // before an isolated far-wing quote at 128.
+        quotes.push(Quote::ask_only(Call, 120.0, 0.15));
+        quotes.push(Quote::ask_only(Call, 124.0, 0.10));
+        quotes.push(Quote::call(128.0, 0.05, 0.10));
+        // Positive boundary on left wing: wide unquoted gap before an isolated put at 50.
+        quotes.push(Quote::put(50.0, 0.05, 0.10));
+
+        let mut expiry = ExpiryQuotes::new(0.25, quotes);
+        expiry.public_forward = Some(100.0);
+        let input = OptionChain::new(
+            ContractSpec::linear_futures(American, Upfront),
+            0.01,
+            vec![expiry],
+        );
+        let chain = input.prepare()?;
+        let carry = crate::carry::estimate_carry(&chain, &Default::default())?;
+        let obs = observations(
+            &chain,
+            &carry,
+            QuoteSelection::OtmOnly,
+            &[ResolvedQuoteSelection::OtmOnly],
+            &SplineConfig::default(),
+        )?;
+        let strikes = obs[0].smile_strikes();
+        let (lo, hi) = obs[0].smile_core(&strikes);
+        let f = carry.f[0];
+        assert!(
+            lo <= (90.0_f64 / f).ln() + 1e-6 && lo > (50.0_f64 / f).ln() + 0.1,
+            "lo={lo}, f={f}"
+        );
+        // Right core bridges across half-strikes 112.5/113.5 to include 114 & 116,
+        // then stops before the isolated 128 across the multi-step ask-only desert.
+        assert!(
+            hi >= (116.0_f64 / f).ln() - 1e-6 && hi < (128.0_f64 / f).ln() - 0.05,
+            "hi={hi}, f={f}"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn tail_informative_filters_placeholder_asks_while_keeping_normal_wings() -> Result<()> {
+        let quotes = vec![
+            // Placeholder ask (1-tick bid, 30-tick ask -> width 0.29 > 16 * 0.01): excluded.
+            Quote::put(70.0, 0.01, 0.30),
+            // Wide but informative deep-OTM put (width 1.60 <= 16 * 0.20): retained.
+            Quote::put(80.0, 0.20, 1.80),
+            Quote::call(100.0, 3.95, 4.05),
+            Quote::put(100.0, 3.95, 4.05),
+            // Placeholder call ask on right wing: excluded.
+            Quote::call(130.0, 0.01, 0.30),
+            // Informative right-wing call: retained.
+            Quote::call(120.0, 0.20, 1.80),
+        ];
+        let mut expiry = ExpiryQuotes::new(0.25, quotes);
+        expiry.public_forward = Some(100.0);
+        let input = OptionChain::new(
+            ContractSpec::linear_futures(American, Upfront),
+            0.01,
+            vec![expiry],
+        );
+        let chain = input.prepare()?;
+        let carry = crate::carry::estimate_carry(&chain, &Default::default())?;
+        let obs = observations(
+            &chain,
+            &carry,
+            QuoteSelection::OtmOnly,
+            &[ResolvedQuoteSelection::OtmOnly],
+            &SplineConfig::default(),
+        )?;
+        let by_strike = |k: f64| {
+            obs[0]
+                .rows
+                .iter()
+                .find(|o| (o.x * carry.f[0] - k).abs() < 1e-6)
+                .unwrap()
+        };
+        assert!(by_strike(70.0).otm_put.is_none());
+        assert!(by_strike(80.0).otm_put.is_some());
+        assert!(by_strike(130.0).otm_call.is_none());
+        assert!(by_strike(120.0).otm_call.is_some());
         Ok(())
     }
 }

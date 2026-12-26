@@ -272,7 +272,14 @@ impl<'a> Probe<'a> {
         let mut qp = Qp::default();
         let mut pending = vec![];
         // One-sided bounds constrain price but do not establish two-sided
-        // smile support. Use the same range for density and tenor smoothing.
+        // smile support. Keep the full two-sided range for tenor coupling,
+        // and use the contiguous two-sided core around the forward for
+        // density wing regularization so isolated far-wing quotes cannot
+        // disable outer-wing decay.
+        let strikes = obs
+            .iter()
+            .map(ExpiryObservations::smile_strikes)
+            .collect::<Vec<_>>();
         let quoted = obs
             .iter()
             .map(|expiry| {
@@ -284,6 +291,11 @@ impl<'a> Probe<'a> {
                     .map(|o| o.x.ln())
                     .fold((0_f64, 0_f64), |(lo, hi), x| (lo.min(x), hi.max(x)))
             })
+            .collect::<Vec<_>>();
+        let core = obs
+            .iter()
+            .zip(&strikes)
+            .map(|(expiry, ks)| expiry.smile_core(ks))
             .collect::<Vec<_>>();
         let bases = probe
             .iter()
@@ -316,8 +328,46 @@ impl<'a> Probe<'a> {
                     cfg.density_smooth,
                     sparse,
                 );
+                let wing_widths = (cfg.density_smooth > 0.).then(|| {
+                    let w = obs[j].width;
+                    let xl = core[j].0.min(-1.5 * w * w).min(-w).exp();
+                    let xr = core[j].1.max(w).exp();
+                    let pl = (pilot.call(xl) - (1. - xl)).max(0.);
+                    let cr = pilot.call(xr).max(0.);
+                    let wl = crate::black::implied_s_from_time_value(xl, pl);
+                    let wr = crate::black::implied_s_from_time_value(xr, cr);
+                    let wl = if wl.is_finite() && wl > 0. {
+                        wl.max(obs[j].local.at(xl))
+                    } else {
+                        w
+                    };
+                    let wr = if wr.is_finite() && wr > 0. {
+                        wr.max(obs[j].local.right_at(xr))
+                    } else {
+                        w
+                    };
+                    let (p_tail, _) = pilot.tails();
+                    // As the mesh saturates, the relative strike spacing
+                    // controls the error of a linear density approximation.
+                    // Its squared interpolation error is fourth order.
+                    let count = strikes[j].len().max(1);
+                    let coverage = ((pilot.breaks().len() - 1) as f64 / count as f64).min(1.);
+                    spline::WingGuide {
+                        left: wl,
+                        right: wr,
+                        power: p_tail,
+                        grade: coverage.powi(4),
+                        coarse: grid::coarse_body(w, &strikes[j]),
+                    }
+                });
                 basis.regularize(&mut qp, &obs[j].local, smoothing.curvature, LOGNORMAL);
-                basis.density_smooth(&mut qp, &obs[j].local, smoothing.slope, quoted[j]);
+                basis.density_smooth(
+                    &mut qp,
+                    &obs[j].local,
+                    smoothing.slope,
+                    core[j],
+                    wing_widths,
+                );
                 qp.tag_vars(start, self.input_index(j));
                 if let Some(target) = targets[j] {
                     let weight = cfg.anchor_weight / pilot.breaks().len() as f64;
@@ -420,7 +470,7 @@ impl<'a> Probe<'a> {
         for round in 0..=cfg.max_cal_refinements {
             let (solution, status) = qp
                 .solve(cfg.solver_tol)
-                .or_else(|err| {
+                .or_else(|_| {
                     if let Some(s) = step.as_mut() {
                         s.predict = false;
                         if qp.coupled {
@@ -429,10 +479,10 @@ impl<'a> Probe<'a> {
                                 return Ok(solution);
                             }
                         }
-                        qp.equilibrated(cfg.solver_tol)
-                    } else {
-                        Err(err)
                     }
+                    // The joint distribution problem can be ill-conditioned
+                    // with or without a coupled American carry step.
+                    qp.equilibrated(cfg.solver_tol)
                 })
                 .with_context(|| format!("joint distribution solve {round}"))?;
             let curves = bases.iter().map(|b| b.solve(&solution)).collect::<Vec<_>>();

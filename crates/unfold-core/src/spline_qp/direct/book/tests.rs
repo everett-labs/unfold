@@ -360,3 +360,173 @@ fn dynamic_weights_apply_opposite_before_wide_gain_and_preserve_local_downweight
     assert!(w[0].0.is_finite() && w[0].1.is_finite() && w[0].2.is_finite());
     Ok(())
 }
+
+#[test]
+fn supporting_slopes_distinguish_touches_from_crosses() -> Result<()> {
+    let crossed = |bid, quotes: &[(f64, f64)]| -> Result<bool> {
+        let mut rows = vec![Quote::put(95., bid, bid + 1.)];
+        rows.extend(quotes.iter().map(|&(k, a)| Quote::ask_only(Put, k, a)));
+        let data = input(Upfront, 0.01, rows);
+        let chain = data.prepare()?;
+        Ok(crossed_bid(&chain.rows[0], chain.rows.iter(), 1.))
+    };
+    // Non-adjacent witnesses, including equality at the chord.
+    let asks = [(90., 1.), (94., 10.), (100., 5.)];
+    assert!(!crossed(3., &asks)?);
+    assert!(crossed(3.01, &asks)?);
+    assert!(crossed(2., &[(100., 1.)])?);
+    assert!(!crossed(2., &[(90., 1.)])?);
+    Ok(())
+}
+
+#[test]
+fn impossible_one_sided_asks_cannot_remove_their_bid_witnesses() -> Result<()> {
+    for n in [1, 2] {
+        let mut quotes = vec![
+            Quote::ask_only(Call, 90., 0.01),
+            Quote::ask_only(Call, 92., 0.01),
+        ];
+        quotes.extend(
+            [94., 96.][..n]
+                .iter()
+                .map(|&k| Quote::call(k, 101. - k, 101.02 - k)),
+        );
+        let data = input(Upfront, 0.01, quotes);
+        let book = screened(data.prepare()?, &CarryConfig::default(), |_| true);
+        assert!(book.rows[..2].iter().all(|r| r.ask.is_none() == (n == 2)));
+        if n == 2 {
+            assert!(book.rows[2..].iter().all(|r| r.raw_spread().is_some()));
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn one_sided_penny_asks_are_screened_without_dropping_paired_bids() -> Result<()> {
+    let ref_surface = pilot()?;
+    let pricer = ref_surface.expiry(0).unwrap().pricer();
+    let mut base_quotes = Vec::new();
+    for k in (88..=112).step_by(4).map(f64::from) {
+        let call = pricer.price(Call, k)?;
+        let put = pricer.price(Put, k)?;
+        base_quotes.push(Quote::call(k, (call - 0.02).max(0.01), call + 0.02));
+        base_quotes.push(Quote::put(k, (put - 0.02).max(0.01), put + 0.02));
+    }
+    // Legitimate far-OTM offer beyond live bids must survive screening.
+    base_quotes.push(Quote::ask_only(Call, 145.0, 0.02));
+    let mut clean_chain = OptionChain::new(
+        ContractSpec::linear_spot(American),
+        0.01,
+        vec![ExpiryQuotes::new(0.5, base_quotes.clone())],
+    );
+    clean_chain.spot_ref = Some(100.0);
+    let clean_fit = crate::unfold(&clean_chain)?;
+    let clean_fwd = clean_fit.surface.expiry(0).unwrap().forward();
+
+    // Inject two impossible one-sided penny asks inside the live bid wing.
+    let mut poisoned_quotes = base_quotes;
+    poisoned_quotes.push(Quote::ask_only(Call, 94.0, 0.01));
+    poisoned_quotes.push(Quote::ask_only(Call, 102.0, 0.01));
+    let cfg = FitConfig::default();
+    for reverse in [false, true] {
+        let mut quotes = poisoned_quotes.clone();
+        if reverse {
+            quotes.reverse();
+        }
+        let mut chain = OptionChain::new(
+            ContractSpec::linear_spot(American),
+            0.01,
+            vec![ExpiryQuotes::new(0.5, quotes)],
+        );
+        chain.spot_ref = Some(100.0);
+        let prepared = chain.prepare()?;
+        let (book, _) = prepare(&prepared, &cfg)?;
+        // All 7 two-sided parity pairs survive, both poisoned penny asks are cleared,
+        // and the legitimate far-OTM ask at 145 survives.
+        assert_eq!(book.pairs[0].len(), 7);
+        for r in &book.rows {
+            if r.strike == 94.0 || r.strike == 102.0 {
+                assert!(r.ask.is_none(), "poisoned ask survived at k={}", r.strike);
+            } else if r.strike == 145.0 {
+                assert!(r.ask.is_some(), "legitimate OTM ask dropped at 145");
+            }
+        }
+        let fit = crate::unfold(&chain)?;
+        assert!(fit.audit.as_ref().unwrap().passed, "{:?}", fit.audit);
+        approx::assert_abs_diff_eq!(
+            fit.surface.expiry(0).unwrap().forward(),
+            clean_fwd,
+            epsilon = 0.05
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn american_deep_itm_puts_with_ask_only_calls_get_zero_contrast() -> Result<()> {
+    // Clean American spot chain with r = 5%, T = 1.0: deep ITM puts carry large
+    // early-exercise premium e_P >> 0, so a one-sided (call ask, put bid) pair at
+    // K = 140..150 deviates far from linear European ATM parity and must NOT be
+    // falsely flagged by contrast().
+    let (spot, rate, vol, t) = (100.0, 0.05, 0.25, 1.0);
+    let steps = 200usize;
+    let dt = t / steps as f64;
+    let up = (vol * dt.sqrt()).exp();
+    let disc = (-rate * dt).exp();
+    let p = ((rate * dt).exp() - up.recip()) / (up - up.recip());
+    let crr = |sign: f64, k: f64| {
+        let mut vals = vec![0.0; steps + 2];
+        for i in (0..=steps).rev() {
+            let mut s = spot * up.powi(-(i as i32));
+            for j in 0..=i {
+                let hold = if i == steps {
+                    0.0
+                } else {
+                    disc * ((1.0 - p) * vals[j] + p * vals[j + 1])
+                };
+                vals[j] = hold.max(sign * (s - k));
+                s *= up * up;
+            }
+        }
+        vals[0]
+    };
+    let mut quotes = Vec::new();
+    for k in (80..=120).step_by(5).map(f64::from) {
+        let c = crr(1.0, k);
+        let put = crr(-1.0, k);
+        quotes.push(Quote::call(k, c - 0.02, c + 0.02));
+        quotes.push(Quote::put(k, put - 0.02, put + 0.02));
+    }
+    for k in [140.0, 150.0] {
+        let c = crr(1.0, k);
+        let put = crr(-1.0, k);
+        quotes.push(Quote::ask_only(Call, k, c + 0.02));
+        quotes.push(Quote::put(k, put - 0.02, put + 0.02));
+    }
+    let mut chain = OptionChain::new(
+        ContractSpec::linear_spot(American),
+        0.01,
+        vec![ExpiryQuotes::new(t, quotes)],
+    );
+    chain.spot_ref = Some(spot);
+    let prepared = chain.prepare()?;
+    let scores = contrast(&prepared, 0);
+    for (row, score) in prepared.rows.iter().zip(&scores) {
+        if row.strike >= 140.0 {
+            assert_eq!(
+                *score,
+                Contrast::default(),
+                "false contrast on clean deep-ITM American wing at k={}: {score:?}",
+                row.strike
+            );
+        }
+    }
+    let fit = crate::unfold(&chain)?;
+    assert!(fit.audit.as_ref().unwrap().passed, "{:?}", fit.audit);
+    assert_eq!(
+        fit.diagnostics.quote_fit.inside_spread_pct, 100.0,
+        "{:?}",
+        fit.diagnostics.quote_fit
+    );
+    Ok(())
+}

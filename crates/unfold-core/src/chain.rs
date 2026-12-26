@@ -980,6 +980,24 @@ pub(crate) struct PreparedChain<'a> {
 }
 
 impl PreparedChain<'_> {
+    // Check whether `row` has a zero-bid opposite quote. When `row.opposite` is
+    // absent (`None`), rule out a random feed gap whenever any listed opposite-right
+    // quote on `expiry` proves positive opposite value at `row.strike` by strike
+    // monotonicity (`step == 0`) or vertical spread bound.
+    pub(crate) fn allows_exercise(&self, expiry: usize, row: &Row, max_d: f64) -> bool {
+        if let Some(i) = row.opposite {
+            return self.rows[i].bid.is_none();
+        }
+        let rows = &self.rows[self.expiries[expiry].rows.clone()];
+        !rows.iter().any(|q| {
+            q.kind != row.kind
+                && q.bid.is_some_and(|b| {
+                    let step = q.kind.intrinsic(row.strike, q.strike);
+                    step == 0.0 || b.value() > max_d * step + 2.0 * q.tick
+                })
+        })
+    }
+
     /// Compact a delivery's row indices without losing original error indices.
     pub(crate) fn delivery_block(&self, members: &[usize]) -> Self {
         assert!(
@@ -1206,6 +1224,26 @@ mod tests {
         assert!((curve.log_discount(0.75) - expected_log_d).abs() < 1e-14);
         assert!((curve.zero_rate(0.75) - (-expected_log_d / 0.75)).abs() < 1e-14);
         assert!((curve.discount(0.75) - expected_log_d.exp()).abs() < 1e-14);
+        Ok(())
+    }
+
+    #[test]
+    fn a_missing_opposite_with_a_live_vertical_bound_rules_out_exercise() -> Result<()> {
+        for (strike, bid, eligible) in [(89., 0.5, false), (91., 1.5, false), (91., 0.5, true)] {
+            let data = OptionChain::new(
+                ContractSpec::linear_spot(ExerciseStyle::American),
+                0.01,
+                vec![ExpiryQuotes::new(
+                    0.5,
+                    vec![
+                        Quote::call(90., 10., 10.1),
+                        Quote::put(strike, bid, bid + 0.01),
+                    ],
+                )],
+            );
+            let book = data.prepare()?;
+            assert_eq!(book.allows_exercise(0, &book.rows[0], 1.), eligible);
+        }
         Ok(())
     }
 }

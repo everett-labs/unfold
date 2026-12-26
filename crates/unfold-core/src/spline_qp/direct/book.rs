@@ -57,46 +57,104 @@ fn screened<'a>(
 ) -> PreparedChain<'a> {
     for (j, e) in book.expiries.iter().enumerate() {
         let (_, max_d) = cfg.discount_bounds(book.spec, e.maturity, e.public_forward.is_some());
+        let slope_bound = max_d.max(1.);
         let rows = e.rows.clone().filter(|&i| eligible(i)).collect::<Vec<_>>();
-        // A cheap ask can break both neighboring chords. A parity shortfall
-        // implicates the call ask, a surplus the put ask. Keep the other side.
-        let witnesses = if book.spec.is_futures() {
-            Cow::Borrowed(rows.as_slice())
-        } else {
-            let scores = contrast(&book, j);
-            Cow::Owned(
-                rows.iter()
-                    .copied()
-                    .filter(|&k| scores[k - e.rows.start].excess >= 0.)
-                    .collect::<Vec<_>>(),
-            )
+        let futures = book.spec.is_futures();
+        let scores = (!futures).then(|| contrast(&book, j));
+        let excess = |k: usize| scores.as_ref().map_or(0., |v| v[k - e.rows.start].excess);
+        let paired = |book: &PreparedChain<'_>, i: usize| {
+            !futures
+                && book.rows[i].raw_spread().is_some()
+                && book.rows[i]
+                    .opposite
+                    .is_some_and(|o| book.rows[o].raw_spread().is_some())
         };
-        let drop: Vec<usize> = rows
+        let break_pair = |rows: &mut [Row], idx: usize| {
+            if let Some(other) = rows[idx].opposite.take() {
+                rows[other].opposite = None;
+            }
+        };
+
+        // Remove impossible one-sided asks before they can break neighboring bid
+        // chords. Positive parity excess implicates a rich bid.
+        let bid_witnesses: Vec<_> = rows
+            .iter()
+            .copied()
+            .filter(|&k| book.rows[k].raw_spread().is_some() && excess(k) <= 0.)
+            .collect();
+        let drop_asks: Vec<usize> = rows
             .iter()
             .copied()
             .filter(|&i| {
-                let paired = !book.spec.is_futures() && book.has_parity_pair(&book.rows[i]);
-                let bid = book.rows[i].bid.map_or(0., |b| b.value());
+                let r = &book.rows[i];
+                if r.raw_spread().is_some() {
+                    return false;
+                }
+                impossible_ask(r, bid_witnesses.iter().map(|&k| &book.rows[k]), slope_bound)
+            })
+            .collect();
+
+        for i in drop_asks {
+            book.rows[i].ask = None;
+            break_pair(&mut book.rows, i);
+        }
+        // Negative excess implicates a cheap ask. Against a complete
+        // pair, let unpaired witnesses establish only monotonicity.
+        let witnesses: Vec<_> = rows
+            .iter()
+            .copied()
+            .filter(|&k| book.rows[k].ask.is_some() && excess(k) >= 0.)
+            .collect();
+        let drop_bids: Vec<usize> = rows
+            .iter()
+            .copied()
+            .filter(|&i| {
+                let r = &book.rows[i];
+                let protect = paired(&book, i);
+                let bid = r.bid.map_or(0., |b| b.value());
                 let others = witnesses
                     .iter()
                     .filter(|&&k| {
-                        !paired
-                            || book.has_parity_pair(&book.rows[k])
-                            || book.rows[k].ask.is_some_and(|a| a.value() < bid)
+                        let wk = &book.rows[k];
+                        !protect
+                            || paired(&book, k)
+                            || wk.ask.is_some_and(|a| {
+                                r.kind.intrinsic(wk.strike, r.strike) == 0. && a.value() < bid
+                            })
                     })
                     .map(|&k| &book.rows[k]);
-                impossible_bid(&book.rows[i], others, max_d.max(1.))
+                impossible_bid(r, others, slope_bound)
             })
             .collect();
-        for i in drop {
+
+        for i in drop_bids {
             book.rows[i].bid = None;
-            if let Some(other) = book.rows[i].opposite.take() {
-                book.rows[other].opposite = None;
-            }
+            break_pair(&mut book.rows, i);
         }
         book.pairs[j].retain(|p| book.rows[p.call].opposite.is_some());
     }
     book
+}
+
+// Symmetric counterpart to `impossible_bid`: a single rich bid cannot establish
+// a lower bound; require two independent neighboring bids whose vertical lower
+// bounds `bid(K') - max_d * intrinsic(K, K')` both strictly exceed `ask`.
+fn impossible_ask<'a>(r: &Row, others: impl Iterator<Item = &'a Row>, max_d: f64) -> bool {
+    let Some(ask) = r.ask.map(|p| p.value()) else {
+        return false;
+    };
+    let width = r.raw_spread().map_or(0., |s| s.width());
+    let slack = 4. * r.tick + width;
+    others
+        .filter(|q| {
+            q.kind == r.kind
+                && q.strike != r.strike
+                && q.bid.is_some_and(|bid| {
+                    ask + slack < bid.value() - max_d * r.kind.intrinsic(r.strike, q.strike)
+                })
+        })
+        .nth(1)
+        .is_some()
 }
 
 // A single cheap ask cannot establish the vertical bound. The chord
@@ -484,6 +542,14 @@ pub(super) fn dynamic_expiry_weights(
         insets[u] = (width * 0.08).max(r.tick.min(width * 0.22));
         center_scales[u] = 1. / (gain * gain);
         weights[u] *= gain;
+        // An OTM quote measures time value directly. For the influence
+        // of its Huber loss use the standard deviation of a uniform
+        // interval, instead of counting the half spread as one sigma.
+        // Preserve the tick and vega variances and the robust breakpoint.
+        if r.kind.is_otm(r.strike / f) {
+            let share = (width / (2. * priced[u].2)).powi(2);
+            weights[u] /= (1. - (2. / 3.) * share).sqrt();
+        }
     }
     // Integrate evidence from a subdivided one-sided vertical in strike space.
     let live = chain.pairs[j]
@@ -521,6 +587,37 @@ pub(super) fn dynamic_expiry_weights(
         .zip(insets)
         .map(|((w, c), ins)| (w, c, ins))
         .collect()
+}
+
+// A convex price through the bid needs one supporting slope below
+// every same-right ask. Intersect those half-lines with the vertical
+// spread limits. One bad ask can implicate several good bids, so this
+// certificate alone must never discard a quote.
+fn crossed_bid<'a>(r: &Row, others: impl Iterator<Item = &'a Row>, max_d: f64) -> bool {
+    let Some(spread) = r.raw_spread() else {
+        return false;
+    };
+    let (mut lo, mut hi) = match r.kind {
+        OptionKind::Call => (-max_d, 0.),
+        OptionKind::Put => (0., max_d),
+    };
+    for q in others {
+        if q.kind != r.kind || q.strike == r.strike {
+            continue;
+        }
+        if let Some(a) = q.ask {
+            let slope = (a.value() - spread.bid.value()) / (q.strike - r.strike);
+            if q.strike < r.strike {
+                lo = lo.max(slope);
+            } else {
+                hi = hi.min(slope);
+            }
+            if lo > hi + 1e-12 * max_d {
+                return true;
+            }
+        }
+    }
+    false
 }
 
 // Freeze reliability at the pilot for futures and anchored/short spot books.
@@ -577,6 +674,17 @@ pub(super) fn reliability(
                 });
                 errors.push((miss, noise));
                 weights[i] = opposite_weight(r, &indices, chain, f, d, noise);
+                // Unpaired futures wings lack a parity cross-check.
+                // Require the independent pilot to miss the bid as well.
+                // Keep all raw bounds, and freeze the Cauchy weight here.
+                if chain.spec.is_futures()
+                    && !chain.has_parity_pair(r)
+                    && r.kind.is_otm(k / f)
+                    && r.bid.is_some_and(|b| b.value() > value)
+                    && crossed_bid(r, indices.iter().map(|&u| &chain.rows[u]), d.max(1.))
+                {
+                    weights[i] /= 1. + (miss / r.tick.hypot(half)).powi(2);
+                }
                 if !chain.spec.is_futures_style_margin()
                     && !plateau_expiries.get(j).copied().unwrap_or(false)
                     && r.opposite.is_none()
