@@ -45,7 +45,7 @@
 //!
 //! The fitted forward is 100.00 and the at-the-money implied volatility is 20.15%.
 //! At the unquoted strike of 102.5, the call costs 2.88 and the put costs 5.36.
-//! The risk-neutral probability of finishing at or below 90 is 15.82%.
+//! The risk-neutral probability of finishing at or below 90 is 15.91%.
 //!
 //! # Supported contracts
 //!
@@ -90,6 +90,7 @@
 //! | Task | Entry points |
 //! | --- | --- |
 //! | Build a chain | [`ContractSpec`], [`Quote`], [`ExpiryQuotes`], [`OptionChain`] |
+//! | Supply rate or dividend priors | [`OptionChain::rate_curve`], [`RatePoint`], [`OptionChain::declared_dividends`], [`DeclaredDividend`] |
 //! | Fit with defaults | [`unfold`], [`Fit`], [`Surface::expiries`] |
 //! | Change fit settings | [`unfold_with`], [`FitConfig`], [`QuoteSelection`], [`config`] |
 //! | Fit successive snapshots | [`Engine::fit`], [`Engine::fit_anchored`] |

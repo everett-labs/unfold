@@ -62,12 +62,12 @@ fn main() -> unfold_core::Result<()> {
 
         let dist = expiry.distribution();
         dist.density(f);                           // 0.0396
-        dist.cdf(90.0);                            // 15.82%
+        dist.cdf(90.0);                            // 15.91%
         dist.prob_above(k);                        // 38.45%
-        dist.normalized().prob_between(0.9, 1.1);  // 68.51%
+        dist.normalized().prob_between(0.9, 1.1);  // 68.39%
         dist.quantile(0.50);                       // 99.51
-        dist.mode()?;                              // 99.08
-        dist.condition(..=90.0)?.mean()?;          // 85.53
+        dist.mode()?;                              // 98.11
+        dist.condition(..=90.0)?.mean()?;          // 85.56
     }
 
     let short = fit.surface.interpolate_expiry(45.0 / 365.0)?;
@@ -103,7 +103,7 @@ For futures, only expiries with matching `delivery` IDs share a forward and are 
 ## How it works
 
 1. **Carry.** Uses paired call and put quotes to estimate forwards and, where possible, discount factors. For linear spot chains, it also estimates discrete dividends.
-2. **Surface.** Fits smooth price curves under no-arbitrage constraints across strikes and comparable expiries. It uses both two-sided spreads and one-sided quotes, giving less weight to noisy prices. For American options, it adjusts for early exercise until the estimated premiums and carry stabilize.
+2. **Surface.** Fits smooth price curves under no-arbitrage constraints across strikes and comparable expiries. It uses both two-sided spreads and one-sided quotes, giving less weight to noisy prices. For American options, it fits the surface and carry jointly with early-exercise pricing until the fit stabilizes.
 3. **Distribution.** Derives each expiry's risk-neutral price distribution with smooth tails. A separate audit checks the fitted curves and distributions for violations.
 
 ## Development
