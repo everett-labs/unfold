@@ -32,7 +32,13 @@ pub(super) const JUMP_DRIFT_MARGIN: f64 = 1.25;
 
 const EX_DATE_TOL: f64 = 1e-12;
 
+// Four quarter-steps have the variance of one coarse step with half
+// its log jump. Keep the analytic final interval on the coarse mesh.
+const FRONT: usize = 8;
+pub(super) const FINE: usize = 4 * FRONT;
+
 pub(super) struct Lattice {
+    pub fine_steps: usize,
     pub escrowed_spot: f64,
     pub escrow_pv: f64,
     pub variance_dt: f64,
@@ -54,12 +60,12 @@ pub(super) struct Step {
     pub remaining_pv: f64,
     /// Cash paid at this node, available only before the drop.
     pub node_dividend: f64,
-    pub events: Vec<ExDividend>,
+    pub events: Vec<ExerciseEvent>,
 }
 
-/// Exercise at an ex-date between nodes. Discount and growth run only
-/// from the preceding node to the event.
-pub(super) struct ExDividend {
+/// Exercise at an off-grid date (ex-dividend or carry knot) between nodes.
+/// Discount and growth run only from the preceding node to the event.
+pub(super) struct ExerciseEvent {
     pub time: f64,
     pub discount: f64,
     pub growth: f64,
@@ -85,7 +91,15 @@ impl Level {
 }
 
 impl TreeInputs<'_> {
-    pub(super) fn prepare(mut self) -> ExerciseTree {
+    pub(super) fn prepare(self) -> ExerciseTree {
+        self.build(false)
+    }
+
+    pub(super) fn prepare_refined(self) -> ExerciseTree {
+        self.build(true)
+    }
+
+    fn build(mut self, refine: bool) -> ExerciseTree {
         let t = self.maturity;
         if t <= 1e-10 {
             self.schedule = None;
@@ -116,7 +130,7 @@ impl TreeInputs<'_> {
             forward: self.forward,
             maturity: t,
             discount,
-            lattice: (t > 1e-10).then(|| self.lattice(escrowed_spot, pv)),
+            lattice: (t > 1e-10).then(|| self.lattice(escrowed_spot, pv, refine)),
         }
     }
 
@@ -127,22 +141,36 @@ impl TreeInputs<'_> {
         }
     }
 
-    fn lattice(mut self, escrowed_spot: f64, pv: f64) -> Lattice {
+    fn lattice(mut self, escrowed_spot: f64, pv: f64, refine: bool) -> Lattice {
         let variance_dt = self.maturity / self.steps as f64;
-        let times = self.calendar_times(variance_dt);
+        // The front patch should fit within the requested grid budget.
+        let fine_steps = if refine && self.steps >= FINE {
+            FINE
+        } else {
+            0
+        };
+        // Map each point through the variance clock before assigning events.
+        // A carry knot or dividend can land exactly on a refined date.
+        let start = fine_steps / 4;
+        let times: Vec<_> = (0..fine_steps)
+            .map(|i| self.node_time(i, 4 * self.steps, variance_dt * 0.25))
+            .chain((start..=self.steps).map(|i| self.node_time(i, self.steps, variance_dt)))
+            .collect();
+        self.steps = times.len() - 1;
         let levels = self.forward_path(&times, escrowed_spot, pv);
         let mut max_log_growth = 0.0_f64;
         let mut steps = Vec::with_capacity(self.steps);
-        for pair in levels.windows(2) {
+        for (i, pair) in levels.windows(2).enumerate() {
+            let scale = if i < fine_steps { 2.0 } else { 1.0 };
             let (start, end) = (&pair[0], &pair[1]);
             let dt = (end.time - start.time).max(1e-9 * self.maturity);
             let (discount, growth) = if self.schedule.is_some() {
                 let (discount, growth) = start.factors_to(end.discount, end.escrowed_forward);
-                max_log_growth = max_log_growth.max(growth.ln().abs());
+                max_log_growth = max_log_growth.max(scale * growth.ln().abs());
                 (discount, growth)
             } else {
                 let drift = (self.rate - self.yield_rate) * dt;
-                max_log_growth = max_log_growth.max(drift.abs());
+                max_log_growth = max_log_growth.max(scale * drift.abs());
                 ((-self.rate * dt).exp(), drift.exp())
             };
             steps.push(Step {
@@ -168,7 +196,11 @@ impl TreeInputs<'_> {
         if !self.dividends.is_empty() {
             self.add_dividends(&levels, &mut steps, pv);
         }
+        if fine_steps > 0 {
+            self.add_schedule_knots(&levels, &mut steps, pv);
+        }
         Lattice {
+            fine_steps,
             escrowed_spot,
             escrow_pv: pv,
             variance_dt,
@@ -184,22 +216,20 @@ impl TreeInputs<'_> {
 
     /// Space nodes equally in cumulative ATM variance when a clock is
     /// available. Otherwise the same steps are uniform in calendar time.
-    fn calendar_times(&self, uniform_dt: f64) -> Vec<f64> {
-        let n = self.steps;
+    fn node_time(&self, i: usize, n: usize, dt: f64) -> f64 {
+        if i == 0 {
+            return 0.0;
+        }
         if let Some((times, variances)) = self.variance_clock {
             let total = variances.last().copied().unwrap_or(0.0);
             if times.len() >= 2 && total > 1e-12 {
-                let mut grid = Vec::with_capacity(n + 1);
-                grid.push(0.0);
-                for i in 1..n {
-                    let w = (i as f64 / n as f64) * total;
-                    grid.push(interp_clamped(w, variances, times));
+                if i == n {
+                    return self.maturity;
                 }
-                grid.push(self.maturity);
-                return grid;
+                return interp_clamped((i as f64 / n as f64) * total, variances, times);
             }
         }
-        (0..=n).map(|i| i as f64 * uniform_dt).collect()
+        i as f64 * dt
     }
 
     fn escrowed_forward(&self, curve: &TreeSchedule<'_>, time: f64, discount: f64, pv: f64) -> f64 {
@@ -284,13 +314,68 @@ impl TreeInputs<'_> {
                 )
             };
             let pv_after = self.remaining_pv(d.time, at_event);
-            steps[i].events.push(ExDividend {
+            steps[i].events.push(ExerciseEvent {
                 time: d.time,
                 discount,
                 growth,
                 pv_before: pv_after + d.amount,
                 pv_after,
             });
+        }
+    }
+
+    /// Preserve exercise opportunities at interior carry-schedule knots that
+    /// fall strictly between variance-spaced tree nodes.
+    fn add_schedule_knots(&self, levels: &[Level], steps: &mut [Step], pv: f64) {
+        let Some(curve) = self.schedule else {
+            return;
+        };
+        let nodes = &levels[..self.steps];
+        let cutoff = steps[steps.len() - 1].time;
+        let terminal = if self.forward > 0.0 {
+            let t = self.maturity;
+            self.escrowed_forward(curve, t, curve.discount(t), pv)
+        } else {
+            0.0
+        };
+        for &time in curve.times() {
+            if !(time > EX_DATE_TOL && time < cutoff - EX_DATE_TOL) {
+                continue;
+            }
+            let i = nodes.partition_point(|p| p.time <= time) - 1;
+            let start = &nodes[i];
+            if (time - start.time).abs() <= EX_DATE_TOL {
+                continue;
+            }
+            if i + 1 < nodes.len() && (nodes[i + 1].time - time).abs() <= EX_DATE_TOL {
+                continue;
+            }
+            if steps[i]
+                .events
+                .iter()
+                .any(|ev| (ev.time - time).abs() <= EX_DATE_TOL)
+            {
+                continue;
+            }
+            let at_event = self.discount(time).max(1e-12);
+            let mut forward = self.escrowed_forward(curve, time, at_event, pv);
+            if self.forward > 0.0 && terminal > 0.0 {
+                forward *= (self.forward / terminal).powf(time / self.maturity);
+            }
+            let (discount, growth) = start.factors_to(at_event, forward);
+            let pv_rem = if pv > 0.0 {
+                self.remaining_pv(time, at_event)
+            } else {
+                0.0
+            };
+            steps[i].events.push(ExerciseEvent {
+                time,
+                discount,
+                growth,
+                pv_before: pv_rem,
+                pv_after: pv_rem,
+            });
+            steps[i].events.sort_by(|a, b| a.time.total_cmp(&b.time));
         }
     }
 }

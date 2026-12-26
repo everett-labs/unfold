@@ -122,7 +122,7 @@ impl Calibration<'_> {
             }
         }
         let start = Instant::now();
-        let (surface, solver_status, cache, american_iterations) = direct::fit(
+        let (mut surface, solver_status, mut cache, american_iterations) = direct::fit(
             self.chain,
             &working,
             &carry,
@@ -134,6 +134,13 @@ impl Calibration<'_> {
         )
         .with_context(|| format!("direct American calibration failed for `{}`", self.name))?;
         self.timing.spline += start.elapsed();
+        // SQP evaluates prices and their tangents on the same uniform
+        // variance grid. Retain only refined calendar trees and switch
+        // published pricing to the refined exercise grid so audits, quote
+        // scores and counterfactual checks match standalone prices,
+        // including after snapshot export.
+        surface.refine_exercise = true;
+        cache.retain_refined();
         Ok(Calibrated {
             surface,
             solver_status,

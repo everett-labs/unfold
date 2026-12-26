@@ -378,7 +378,8 @@ impl TryFrom<SurfaceSnapshot> for Surface {
             widths,
             quoted_strike_ranges,
         };
-        let surface = Self::new(spline, carry, spec, selection, steps, snapshot.solver_tol);
+        let mut surface = Self::new(spline, carry, spec, selection, steps, snapshot.solver_tol);
+        surface.refine_exercise = spec.is_american();
         surface.validate_curves()?;
         surface.validate_delivery_clocks_and_tails()?;
         Ok(surface)

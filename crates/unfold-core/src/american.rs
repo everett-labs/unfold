@@ -53,7 +53,9 @@ pub struct AmericanConfig {
     /// at every listed strike.
     pub tolerance_ticks: f64,
     /// Minimum binomial tree size (default `75`, minimum `2`).
-    /// Long-dated spot contracts may use more steps.
+    /// Long-dated spot contracts may use more steps. After joint calibration,
+    /// reported prices, quote scores and audits use a locally refined exercise
+    /// grid to reduce discretization error near the exercise boundary.
     pub min_tree_steps: usize,
 }
 
@@ -131,6 +133,7 @@ impl<'a> TreeMarket<'a> {
         (self.spot_schedule.is_some() && j > 0).then(|| self.volatility.atm_var_schedule(j))
     }
 
+    // Calibration uses the same grid here and in tangent_for_expiry.
     pub fn for_expiry(&self, j: usize, min_steps: usize) -> ExerciseTree {
         ExerciseTree::from_carry(
             self.carry,
@@ -138,6 +141,26 @@ impl<'a> TreeMarket<'a> {
             self.spot_schedule.as_ref(),
             self.variance_clock(j),
             min_steps,
+        )
+    }
+
+    pub(crate) fn pricing_tree(
+        surface: &Surface,
+        j: usize,
+        min_steps: usize,
+        refine: bool,
+    ) -> ExerciseTree {
+        let market = TreeMarket::new(surface.carry(), surface);
+        if !refine {
+            return market.for_expiry(j, min_steps);
+        }
+        ExerciseTree::build(
+            market.carry,
+            j,
+            market.spot_schedule.as_ref(),
+            market.variance_clock(j),
+            min_steps,
+            true,
         )
     }
 
@@ -153,6 +176,17 @@ impl ExerciseTree {
         schedule: Option<&TreeSchedule<'_>>,
         variance_clock: Option<(&[f64], &[f64])>,
         min_steps: usize,
+    ) -> Self {
+        Self::build(carry, j, schedule, variance_clock, min_steps, false)
+    }
+
+    fn build(
+        carry: &CarryCurve,
+        j: usize,
+        schedule: Option<&TreeSchedule<'_>>,
+        variance_clock: Option<(&[f64], &[f64])>,
+        min_steps: usize,
+        refine: bool,
     ) -> Self {
         let maturity = carry.times[j];
         let rate = carry.r[j];
@@ -186,15 +220,19 @@ impl ExerciseTree {
         };
         ExerciseTree {
             floor: ExerciseFloor::new(carry, j),
-            ..inputs.prepare()
+            ..if refine {
+                inputs.prepare_refined()
+            } else {
+                inputs.prepare()
+            }
         }
     }
 }
 
-/// Contract-unit prices on one surface, keyed by expiry and tree resolution.
+/// Contract-unit prices on one surface, keyed by expiry, tree resolution and refinement.
 #[derive(Default)]
 pub(crate) struct TerminalPrices {
-    trees: BTreeMap<(usize, usize), TerminalTree>,
+    trees: BTreeMap<(usize, usize, bool), TerminalTree>,
 }
 
 impl TerminalPrices {
@@ -204,8 +242,12 @@ impl TerminalPrices {
             block
                 .trees
                 .into_iter()
-                .map(|((i, steps), tree)| ((indices[i], steps), tree)),
+                .map(|((i, steps, refine), tree)| ((indices[i], steps, refine), tree)),
         );
+    }
+
+    pub fn retain_refined(&mut self) {
+        self.trees.retain(|&(_, _, refine), _| refine);
     }
 
     pub fn merge(&mut self, other: Self) {
@@ -226,15 +268,16 @@ impl TerminalPrices {
         surface: &Surface,
         j: usize,
         min_steps: usize,
+        refine: bool,
     ) -> &mut TerminalTree {
-        self.trees.entry((j, min_steps)).or_insert_with(|| {
-            TerminalTree::new(TreeMarket::new(surface.carry(), surface).for_expiry(j, min_steps))
+        self.trees.entry((j, min_steps, refine)).or_insert_with(|| {
+            TerminalTree::new(TreeMarket::pricing_tree(surface, j, min_steps, refine))
         })
     }
 
     // Each validated quote occurs once. No need to retain scoring-only trees or prices.
-    pub fn for_scoring(&self, j: usize, min_steps: usize) -> Option<&TerminalTree> {
-        self.trees.get(&(j, min_steps))
+    pub fn for_scoring(&self, j: usize, min_steps: usize, refine: bool) -> Option<&TerminalTree> {
+        self.trees.get(&(j, min_steps, refine))
     }
 }
 

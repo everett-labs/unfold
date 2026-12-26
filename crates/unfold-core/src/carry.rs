@@ -997,7 +997,11 @@ pub(crate) struct TreeSchedule<'a> {
     log_prepaid: Vec<f64>,
 }
 
-impl TreeSchedule<'_> {
+impl<'a> TreeSchedule<'a> {
+    pub(crate) fn times(&self) -> &'a [f64] {
+        self.times
+    }
+
     pub fn discount(&self, time: f64) -> f64 {
         interp_clamped_by(time, self.times, &self.log_discounts, blend_log_discount).exp()
     }
