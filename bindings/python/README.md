@@ -54,22 +54,23 @@ e.total_variance(k)                          # 0.01000
 
 d = e.distribution
 d.density(e.forward)                         # 0.0396
-d.cdf(90)                                    # 0.1582
+d.cdf(90)                                    # 0.1591
 d.prob_above(k)                              # 0.3845
-d.normalized().prob_between(0.9, 1.1)        # 0.6851
+d.normalized().prob_between(0.9, 1.1)        # 0.6839
 d.quantile(0.50)                             # 99.51
-d.mode()                                     # 99.08
-d.condition(high=90).mean()                  # 85.53
+d.mode()                                     # 98.11
+d.condition(high=90).mean()                  # 85.56
 
 short = fit.surface.interpolate_expiry(45 / 365)
 short.forward                                # 99.50
 
 grid = e.evaluate([95, 100, 105], fields=["iv", "density"])
-grid["iv"]                                   # [0.2014, 0.2015, 0.2012]
-grid["density"]                              # [0.0375, 0.0396, 0.0330]
+grid["iv"]                                   # [0.2015, 0.2015, 0.2012]
+grid["density"]                              # [0.0375, 0.0396, 0.0331]
 
 fit.audit.passed                             # True
 fit.diagnostics.quote_fit.inside_spread_pct  # 100.00
+fit.diagnostics.confidence.level             # "informational"
 ```
 
 Run [quickstart.py](https://github.com/everett-labs/unfold/blob/main/bindings/python/examples/quickstart.py).
@@ -83,8 +84,10 @@ Run [quickstart.py](https://github.com/everett-labs/unfold/blob/main/bindings/py
 - **Futures deliveries** — Set `delivery` to the same nonblank string on expiries for the same futures contract. Each omitted or `None` delivery is independent. Read `e.delivery` or `surface.carry.deliveries` in maturity order.
   For multiple expiries, `fit.audit.calendar.checked_pairs` counts comparisons within deliveries and `skipped_pairs` counts adjacent transitions between them. With no comparisons, `passed` and `max_violation` are `None`.
 - **Carry & American options** — See [carry.py](https://github.com/everett-labs/unfold/blob/main/bindings/python/examples/carry.py) for `surface.carry.dividends`, `early_exercise_premium`, and `pricer(min_tree_steps=...)`.
+  Supply optional `rate_curve` (`[{"maturity": ..., "zero_rate": ...}]`) on upfront linear chains and `declared_dividends` (`[{"ex_time": ..., "amount": ...}]`) on linear American spot chains as soft carry priors; omit or pass `None` / `[]` for reference-free calibration.
   Between expiries, use `surface.carry.interpolate(t)` for forwards and rates or `surface.interpolate_expiry(t)` for prices and the `InterpolatedExpiry.distribution()` method.
-- **Fit config & checks** — `config={...}` overrides defaults. `anchor=prev.surface` requires the same underlying, a matching contract spec, and a positive `spline.anchor_weight`.
+- **Fit config, confidence & checks** — `config={...}` overrides defaults. `anchor=prev.surface` requires the same underlying, a matching contract spec, and a positive `spline.anchor_weight`.
+  Read `fit.diagnostics.confidence` (`level`, `reasons`, `suspect_strike`, `sensitivity`) alongside `fit.audit` to distinguish weak carry identification or raw-quote conflicts from arbitrage checks.
   Use `audit_surface(surface, chain)` and `score_quotes(surface, chain)` to recheck any surface.
 - **Snapshots** — Save `surface.to_snapshot()` as JSON and pass the decoded dict to
   `Surface.from_snapshot(snapshot)`. Restoration validates schema v1 without refitting or running a full audit. Fit reports are excluded.

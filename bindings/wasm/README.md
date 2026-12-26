@@ -57,16 +57,16 @@ try {
   e.prices([["call", k], ["put", k]]);   // [2.88, 5.36]
   e.iv(k);                               // 0.2014
   e.totalVariance(k);                    // 0.01000
-  e.evaluate([95, 100, 105]).iv;         // [0.2014, 0.2015, 0.2012]
+  e.evaluate([95, 100, 105]).iv;         // [0.2015, 0.2015, 0.2012]
 
   const d = e.distribution();
   d.density(f);                          // 0.0396
-  d.cdf(90);                             // 0.1582
+  d.cdf(90);                             // 0.1591
   d.probAbove(k);                        // 0.3845
-  d.normalized().probBetween(0.9, 1.1);  // 0.6851
+  d.normalized().probBetween(0.9, 1.1);  // 0.6839
   d.quantile(0.50);                      // 99.51
-  d.mode();                              // 99.08
-  d.condition({ high: 90 }).mean();      // 85.53
+  d.mode();                              // 98.11
+  d.condition({ high: 90 }).mean();      // 85.56
 
   const short = fit.surface.interpolateExpiry(45 / 365);
   short.forward();                       // 99.50
@@ -101,8 +101,10 @@ Call `fit.free()` in `finally`. The call is idempotent, and `FinalizationRegistr
 - **Futures deliveries** use the same nonblank `delivery` string for expiries on one futures contract. Each omitted or `null` delivery is independent. Read `e.delivery()` or `surface.carry().deliveries` in maturity order.
   For multiple expiries, `fit.audit.calendar.checked_pairs` counts comparisons within deliveries and `skipped_pairs` counts adjacent transitions between them. With no comparisons, `passed` and `max_violation` are `null`.
 - **Carry and American options** are covered in [carry.ts](https://github.com/everett-labs/unfold/blob/main/bindings/wasm/examples/carry.ts), including `surface.carry().dividends`, `earlyExercisePremium` and `pricer({ min_tree_steps })`.
+  Supply optional `rate_curve` (`[{ maturity, zero_rate }]`) on upfront linear chains and `declared_dividends` (`[{ ex_time, amount }]`) on linear American spot chains as soft carry priors; omit or pass `null` / `[]` for reference-free calibration.
   Between expiries, use `surface.carry().interpolate(t)` for forwards and rates or `surface.interpolateExpiry(t)` for prices and `distribution()`.
-- **Fit config and checks** — In `unfold(chain, { config, anchor })`, `config` overrides defaults. A live `anchor` requires the same underlying, a matching contract spec, and a positive `spline.anchor_weight`.
+- **Fit config, confidence and checks** — In `unfold(chain, { config, anchor })`, `config` overrides defaults. A live `anchor` requires the same underlying, a matching contract spec, and a positive `spline.anchor_weight`.
+  Read `fit.diagnostics.confidence` (`level`, `reasons`, `suspect_strike`, `sensitivity`) alongside `fit.audit` to distinguish weak carry identification or raw-quote conflicts from arbitrage checks.
   Use `auditSurface(surface, { chain })` and `scoreQuotes(surface, chain)` to recheck any surface.
 - **Types and errors** are documented in the bundled TypeScript declarations and TSDoc. Catch `UnfoldError` and inspect `kind` (`"InvalidInput" | "InsufficientQuotes" | "SolverFailure"`), `message` and `causes`.
   `expiryIndices` is a frozen array of the affected zero-based positions in the original
