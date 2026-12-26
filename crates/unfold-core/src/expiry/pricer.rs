@@ -70,6 +70,7 @@ pub struct Pricer<'a> {
     expiry: Expiry<'a>,
     coordinate: Coordinate,
     min_tree_steps: usize,
+    refine: bool,
     tree: OnceLock<ExerciseTree>,
 }
 
@@ -95,6 +96,7 @@ impl<'a> Pricer<'a> {
             expiry,
             coordinate: Coordinate::Price,
             min_tree_steps: expiry.surface.default_min_tree_steps,
+            refine: expiry.surface.refine_exercise,
             tree: OnceLock::new(),
         }
     }
@@ -103,9 +105,18 @@ impl<'a> Pricer<'a> {
         Self {
             coordinate,
             min_tree_steps: self.min_tree_steps,
+            refine: self.refine,
             expiry: self.expiry,
             tree: OnceLock::new(),
         }
+    }
+
+    fn with_refined_exercise(mut self) -> Self {
+        if !self.refine {
+            self.tree = OnceLock::new();
+            self.refine = true;
+        }
+        self
     }
 
     /// Accept `K / F` and return normalized premiums. Linear premiums are divided
@@ -125,8 +136,7 @@ impl<'a> Pricer<'a> {
     fn exercise_tree(&self) -> &ExerciseTree {
         self.tree.get_or_init(|| {
             let surface = self.expiry.surface;
-            TreeMarket::new(surface.carry(), surface)
-                .for_expiry(self.expiry.index, self.min_tree_steps)
+            TreeMarket::pricing_tree(surface, self.expiry.index, self.min_tree_steps, self.refine)
         })
     }
 
@@ -160,7 +170,12 @@ impl<'a> Pricer<'a> {
         let Some(cache) = cache else {
             return self.contract_price(kind, strike, None);
         };
-        let entry = cache.for_audit(self.expiry.surface, self.expiry.index, self.min_tree_steps);
+        let entry = cache.for_audit(
+            self.expiry.surface,
+            self.expiry.index,
+            self.min_tree_steps,
+            self.refine,
+        );
         if let Some(price) = entry.get(kind, strike) {
             return Ok(price);
         }
@@ -175,7 +190,8 @@ impl<'a> Pricer<'a> {
         strike: f64,
         cache: Option<&TerminalPrices>,
     ) -> Result<ContractPrice> {
-        let Some(entry) = cache.and_then(|c| c.for_scoring(self.expiry.index, self.min_tree_steps))
+        let Some(entry) =
+            cache.and_then(|c| c.for_scoring(self.expiry.index, self.min_tree_steps, self.refine))
         else {
             return self.contract_price(kind, strike, None);
         };
@@ -330,10 +346,20 @@ pub(crate) struct CalendarPricers<'a> {
 
 impl<'a> CalendarPricers<'a> {
     pub(crate) fn new(expiry: Expiry<'a>) -> Result<Self> {
+        // Certify and audit American calendars on the same refined exercise grid.
         Ok(Self {
-            coarse: expiry.pricer().with_min_tree_steps(75)?,
-            even: expiry.pricer().with_min_tree_steps(200)?,
-            odd: expiry.pricer().with_min_tree_steps(201)?,
+            coarse: expiry
+                .pricer()
+                .with_refined_exercise()
+                .with_min_tree_steps(75)?,
+            even: expiry
+                .pricer()
+                .with_refined_exercise()
+                .with_min_tree_steps(200)?,
+            odd: expiry
+                .pricer()
+                .with_refined_exercise()
+                .with_min_tree_steps(201)?,
         })
     }
 

@@ -16,6 +16,7 @@
 //! analytic. Earlier intervals compare continuation with available exercise.
 
 use super::ExerciseTree;
+use super::grid::ExerciseEvent;
 use super::grid::Lattice;
 use super::grid::Step;
 use crate::black::black_price;
@@ -97,8 +98,65 @@ impl Step {
     }
 }
 
+impl ExerciseEvent {
+    fn exercise_cash(&self, kind: OptionKind) -> f64 {
+        match kind {
+            OptionKind::Call => self.pv_before,
+            OptionKind::Put => self.pv_after,
+        }
+    }
+}
+
+// Average max(g,0) for a linear exercise gap g with a symmetric
+// triangular kernel. Half the harmonic mean of opposing gaps gives
+// the half-cell change for a centred crossing and limits steep slopes.
+// Without a bracket (including at the root) keep the exact decision.
+fn exercise(values: &mut [f64], gaps: &[f64]) {
+    for j in 0..values.len() {
+        let g = gaps[j];
+        values[j] += g.max(0.0);
+        if j == 0 || j + 1 == values.len() || gaps[j - 1] * gaps[j + 1] >= 0.0 {
+            continue;
+        }
+        let a = gaps[j - 1].abs();
+        let b = gaps[j + 1].abs();
+        let width = a.min(b) / (1.0 + a.min(b) / a.max(b));
+        let overlap = width - g.abs();
+        if overlap > 0.0 {
+            values[j] += overlap * (overlap / width).powi(2) / 6.0;
+        }
+    }
+}
+
+// The fine nodes at the join are spaced by r in spot, the coarse nodes by
+// r². Cubic Lagrange interpolation in spot reproduces affine payoffs. Limit
+// the midpoint by monotonicity and the convex secant, using a guard on each
+// end so even the outermost intervals have a full stencil.
+fn refine(v: &mut [f64], r: f64) {
+    use super::grid::FINE;
+    let r2 = r * r;
+    let d = (r + 1.0).powi(3) * (r2 + 1.0);
+    let w = (r2 + r + 1.0).powi(2) / d;
+    let z = 1.0 / (d * (r2 - r + 1.0));
+    let mut fine = [0.0; FINE + 1];
+    for j in 0..=FINE / 2 {
+        fine[2 * j] = v[j + 1];
+        if j < FINE / 2 {
+            let l = v[j + 1];
+            let h = v[j + 2];
+            let raw = w * (r2 * l + h / r) - z * (r.powi(8) * v[j] + v[j + 3] / r);
+            let hi = (r * l + h) / (r + 1.0);
+            fine[2 * j + 1] = raw.max(l.min(h)).min(hi);
+        }
+    }
+    v[..=FINE].copy_from_slice(&fine);
+}
+
 impl Lattice {
     fn rollback(&self, kind: OptionKind, strike: f64, sigma: f64) -> TreePrices {
+        if self.fine_steps > 0 {
+            return self.refined(kind, strike, sigma);
+        }
         let log_up = (sigma * self.variance_dt.sqrt()).max(self.min_log_jump);
         let up = log_up.exp();
         let down = 1.0 / up;
@@ -139,10 +197,7 @@ impl Lattice {
                 american[j] = if exercise > value { exercise } else { value };
             }
             for event in &step.events {
-                let cash = match kind {
-                    OptionKind::Call => event.pv_before,
-                    OptionKind::Put => event.pv_after,
-                };
+                let cash = event.exercise_cash(kind);
                 for j in 0..=i {
                     let at_event = spots[j] * event.growth + cash;
                     let exercise = event.discount * kind.intrinsic(at_event, strike);
@@ -150,6 +205,81 @@ impl Lattice {
                         american[j] = exercise;
                     }
                 }
+            }
+        }
+        TreePrices {
+            american: american[0],
+            european: european[0],
+        }
+    }
+
+    // Resolve the first exercise decisions on a finer grid. At the
+    // join 4J fine moves span 2J coarse moves, plus two cubic guards.
+    fn refined(&self, kind: OptionKind, strike: f64, sigma: f64) -> TreePrices {
+        let jump = (sigma * self.variance_dt.sqrt()).max(self.min_log_jump);
+        let mut up = jump.exp();
+        let mut down = 1.0 / up;
+        let last = self.steps.len() - 1;
+        let join = self.fine_steps;
+        let mut width = last - join + join / 2 + 3;
+        let mut spots = vec![0.0; width];
+        let mut european = vec![0.0; width];
+        let mut american = vec![0.0; width];
+        let mut gaps = vec![0.0; width];
+        let cash = self.steps[last].exercise_cash(kind);
+        let last_vol = sigma * (self.variance_dt / self.last_dt).sqrt();
+        for j in 0..width {
+            let moves = 2.0 * j as f64 - (width - 1) as f64;
+            spots[j] = self.escrowed_spot * (moves * jump).exp();
+            european[j] = self.last_continuation(kind, strike, spots[j], last_vol);
+            american[j] = european[j];
+            gaps[j] = kind.intrinsic(spots[j] + cash, strike) - american[j];
+        }
+        exercise(&mut american, &gaps);
+        for (i, step) in self.steps[..last].iter().enumerate().rev() {
+            if i + 1 == join {
+                debug_assert_eq!(width, join / 2 + 3);
+                refine(&mut american, up);
+                refine(&mut european, up);
+                width = join + 1;
+                up = (0.5 * jump).exp();
+                down = 1.0 / up;
+                let join_step = &self.steps[join];
+                let cash = join_step.exercise_cash(kind);
+                for (j, s) in spots[..width].iter_mut().enumerate() {
+                    *s = self.escrowed_spot * ((j as f64 - join as f64 / 2.0) * jump).exp();
+                    // The cubic stencil has negative outer weights. Restore
+                    // all admissible alternatives at inserted midpoints, including
+                    // any off-grid events attached to the join interval.
+                    if j % 2 == 1 {
+                        let mut floor = european[j].max(kind.intrinsic(*s + cash, strike));
+                        for event in &join_step.events {
+                            let at_event = *s * event.growth + event.exercise_cash(kind);
+                            floor = floor.max(event.discount * kind.intrinsic(at_event, strike));
+                        }
+                        american[j] = american[j].max(floor);
+                    }
+                }
+            }
+            width -= 1;
+            let p = ((step.growth - down) / (up - down)).clamp(MIN_PROB, 1.0 - MIN_PROB);
+            let du = step.discount * p;
+            let dd = step.discount * (1.0 - p);
+            let cash = step.exercise_cash(kind);
+            for j in 0..width {
+                spots[j] = spots[j + 1] * down;
+                european[j] = du * european[j + 1] + dd * european[j];
+                american[j] = du * american[j + 1] + dd * american[j];
+                gaps[j] = kind.intrinsic(spots[j] + cash, strike) - american[j];
+            }
+            exercise(&mut american[..width], &gaps[..width]);
+            for event in &step.events {
+                let cash = event.exercise_cash(kind);
+                for j in 0..width {
+                    let at_event = spots[j] * event.growth + cash;
+                    gaps[j] = event.discount * kind.intrinsic(at_event, strike) - american[j];
+                }
+                exercise(&mut american[..width], &gaps[..width]);
             }
         }
         TreePrices {
@@ -186,3 +316,6 @@ impl Lattice {
         }
     }
 }
+
+#[cfg(test)]
+mod tests;

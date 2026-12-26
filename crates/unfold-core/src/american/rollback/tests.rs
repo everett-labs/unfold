@@ -1,0 +1,362 @@
+// Copyright 2026 Everett Labs Developers
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+//! Unit tests for the locally refined binomial Black–Scholes rollback.
+
+use approx::assert_abs_diff_eq;
+
+use super::refine;
+use crate::american::ExerciseTree;
+use crate::american::TreeInputs;
+use crate::american::grid::FINE;
+use crate::carry::CashDividend;
+use crate::carry::TreeSchedule;
+use crate::chain::OptionKind::Call;
+use crate::chain::OptionKind::Put;
+
+#[test]
+fn join_reproduces_affine_payoffs_at_every_fine_node() {
+    let r = 1.03_f64;
+    for slope in [-1.0, 0.0, 1.0] {
+        let mut layer = [f64::NAN; FINE + 1];
+        let value = |j: f64| 5.0 + slope * r.powf(j);
+        for (i, v) in layer[..FINE / 2 + 3].iter_mut().enumerate() {
+            *v = value(2.0 * i as f64 - 2.0);
+        }
+        refine(&mut layer, r);
+        for (j, v) in layer.into_iter().enumerate() {
+            assert_abs_diff_eq!(v, value(j as f64), epsilon = 1e-13);
+        }
+    }
+}
+
+#[test]
+fn refined_root_keeps_both_american_children_and_the_european_control() {
+    let inputs = |rate: f64, steps: usize| TreeInputs {
+        underlying: 100.0,
+        forward: 100.0,
+        maturity: 1.0,
+        rate,
+        yield_rate: rate,
+        dividends: vec![],
+        schedule: None,
+        variance_clock: None,
+        steps,
+    };
+    let margin = inputs(0.0, 75).prepare_refined();
+    for k in [70.0, 95.0, 100.0, 105.0, 130.0] {
+        for kind in [Call, Put] {
+            assert_abs_diff_eq!(
+                margin.price(kind, k, 0.2).premium().value(),
+                0.0,
+                epsilon = 1e-10
+            );
+        }
+    }
+    let reference = inputs(0.05, 1000).prepare();
+    // Exercise both sides of the FINE threshold (unrefined fallback at FINE - 1,
+    // refined join at FINE, and default 75 steps).
+    for (steps, tol) in [(FINE - 1, 0.04), (FINE, 0.02), (75, 0.01)] {
+        let tree = inputs(0.05, steps).prepare_refined();
+        for (kind, k) in [(Call, 90.0), (Put, 110.0)] {
+            let price = tree.price(kind, k, 0.2);
+            assert!(price.premium().value() > 0.0);
+            assert_abs_diff_eq!(
+                price.american,
+                reference.price(kind, k, 0.2).american,
+                epsilon = tol
+            );
+        }
+    }
+}
+
+#[test]
+fn cash_at_a_front_substep_or_join_is_paid_exactly_once() {
+    let rate = 0.05_f64;
+    let t_join = FINE as f64 / 300.0;
+    let make = |time: f64| {
+        let discount = (-rate * time).exp();
+        let escrow = 100.0 - 10.0 * discount;
+        (
+            discount,
+            escrow,
+            TreeInputs {
+                underlying: 100.0,
+                forward: escrow * rate.exp(),
+                maturity: 1.0,
+                rate,
+                yield_rate: 0.0,
+                dividends: vec![CashDividend { time, amount: 10.0 }],
+                schedule: None,
+                variance_clock: None,
+                steps: 75,
+            }
+            .prepare_refined(),
+        )
+    };
+    for time in [1.0 / 300.0, t_join, t_join + 1e-6] {
+        let (discount, escrow, tree) = make(time);
+        assert_abs_diff_eq!(
+            tree.price(Call, 60.0, 0.01).american,
+            100.0 - 60.0 * discount,
+            epsilon = 1e-5
+        );
+        assert_abs_diff_eq!(
+            tree.price(Put, 140.0, 0.01).american,
+            140.0 * discount - escrow,
+            epsilon = 1e-5
+        );
+    }
+    // Moving an ex-date from t_join onto the join interval's off-grid event
+    // list must not notch inserted midpoints downward across the exercise boundary.
+    let (_, _, at_join) = make(t_join);
+    let (_, _, past_join) = make(t_join + 1e-6);
+    for sigma in [0.15, 0.25, 0.35] {
+        for k in [95.0, 105.0, 115.0, 125.0, 135.0] {
+            for kind in [Call, Put] {
+                let p_at = at_join.price(kind, k, sigma).american;
+                let p_past = past_join.price(kind, k, sigma).american;
+                assert_abs_diff_eq!(p_past, p_at, epsilon = 1e-3);
+            }
+        }
+    }
+}
+
+#[test]
+fn off_grid_carry_schedule_knot_preserves_exercise_value() {
+    // At steps = 75, t = 0.5 falls strictly halfway between coarse nodes 37/75 and 38/75.
+    // A rate reversal peaking in discount at t = 0.5 makes exercise at the interior knot optimal.
+    let times = [0.0, 0.5, 1.0];
+    let log_discounts = vec![0.0, 0.10, -0.10];
+    let schedule = TreeSchedule::zero_yield_for_test(&times, log_discounts, 100.0);
+    let discount_end = schedule.discount(1.0);
+    let make = |refine: bool| {
+        let inputs = TreeInputs {
+            underlying: 100.0,
+            forward: 100.0 / discount_end,
+            maturity: 1.0,
+            rate: -discount_end.ln(),
+            yield_rate: 0.0,
+            dividends: vec![],
+            schedule: Some(&schedule),
+            variance_clock: None,
+            steps: 75,
+        };
+        if refine {
+            inputs.prepare_refined()
+        } else {
+            inputs.prepare()
+        }
+    };
+    let refined = make(true);
+    let coarse = make(false);
+    // Deep-ITM put exercises everywhere at the interior knot t = 0.5 with zero
+    // European time value: discounted payoff = D(0.5) * (K - F(0.5)) = D(0.5) * K - S0.
+    let strike = 180.0;
+    let expected = schedule.discount(0.5) * strike - 100.0;
+    let refined_px = refined.price(Put, strike, 0.01).american;
+    let coarse_px = coarse.price(Put, strike, 0.01).american;
+    assert_abs_diff_eq!(refined_px, expected, epsilon = 1e-8);
+    assert!(
+        expected - coarse_px > 0.20,
+        "coarse tree unexpectedly matched off-grid knot: coarse={coarse_px:.6}, expected={expected:.6}"
+    );
+}
+
+#[test]
+fn negative_rates_reverse_early_exercise_and_stay_smooth() {
+    let rate = -0.04_f64;
+    let maturity = 1.0_f64;
+    let forward = 100.0 * (rate * maturity).exp();
+    let make = |steps: usize, refine: bool| {
+        let inputs = TreeInputs {
+            underlying: 100.0,
+            forward,
+            maturity,
+            rate,
+            yield_rate: 0.0,
+            dividends: vec![],
+            schedule: None,
+            variance_clock: None,
+            steps,
+        };
+        if refine {
+            inputs.prepare_refined()
+        } else {
+            inputs.prepare()
+        }
+    };
+    let refined_odd = make(75, true);
+    let refined_even = make(76, true);
+    let coarse_odd = make(75, false);
+    let coarse_even = make(76, false);
+    let reference = make(1000, false);
+
+    // With r < 0 and q = 0 (discount > 1), puts never exercise early while calls do.
+    for k in [70.0, 90.0, 100.0, 110.0, 130.0] {
+        assert_abs_diff_eq!(
+            refined_odd.price(Put, k, 0.25).premium().value(),
+            0.0,
+            epsilon = 1e-10
+        );
+    }
+
+    let n = 25usize;
+    let (k_lo, k_hi) = (70.0, 115.0);
+    let dk = (k_hi - k_lo) / n as f64;
+    let eep = |tree: &ExerciseTree| -> Vec<f64> {
+        (0..=n)
+            .map(|i| {
+                tree.price(Call, k_lo + i as f64 * dk, 0.25)
+                    .premium()
+                    .value()
+            })
+            .collect()
+    };
+    let ref_eep = eep(&reference);
+    let odd = eep(&refined_odd);
+    let even = eep(&refined_even);
+    let coarse_o = eep(&coarse_odd);
+    let coarse_e = eep(&coarse_even);
+
+    let max_diff = |a: &[f64], b: &[f64]| {
+        a.iter()
+            .zip(b)
+            .map(|(x, y)| (x - y).abs())
+            .fold(0.0_f64, f64::max)
+    };
+    let slope_err = |s: &[f64]| {
+        (1..n)
+            .map(|i| ((s[i + 1] - s[i - 1]) - (ref_eep[i + 1] - ref_eep[i - 1])).abs() / (2.0 * dk))
+            .fold(0.0_f64, f64::max)
+    };
+    assert!(ref_eep.iter().copied().fold(0.0, f64::max) > 0.5);
+    assert!(max_diff(&odd, &ref_eep) <= 0.025);
+    assert!(slope_err(&odd) <= 0.004 && slope_err(&odd) < slope_err(&coarse_o));
+    assert!(
+        max_diff(&odd, &even) <= 0.004 && max_diff(&odd, &even) < max_diff(&coarse_o, &coarse_e)
+    );
+}
+
+#[test]
+fn refined_tree_smooths_strike_slopes_and_step_parity_across_regimes() {
+    let rate = 0.05_f64;
+    // (kind, T, q, div, sigma, (k_lo, k_hi), (px_tol, slope_tol))
+    let cases = [
+        (Put, 1.0, 0.01, None, 0.25, (85.0, 130.0), (0.025, 0.004)),
+        (Put, 0.05, 0.0, None, 0.30, (95.0, 115.0), (0.015, 0.005)),
+        (Call, 1.0, 0.05, None, 0.25, (75.0, 115.0), (0.025, 0.004)),
+        (
+            Call,
+            1.0,
+            0.0,
+            Some((0.4, 6.0)),
+            0.25,
+            (75.0, 110.0),
+            (0.025, 0.007),
+        ),
+        (
+            Call,
+            1.0,
+            0.0,
+            Some((0.05, 6.0)),
+            0.25,
+            (75.0, 110.0),
+            (0.025, 0.007),
+        ),
+    ];
+    for (kind, t, q, div, sigma, (k_lo, k_hi), (px_tol, slope_tol)) in cases {
+        let pv = div.map_or(0.0, |(td, amt)| amt * (-rate * td).exp());
+        let forward = (100.0 - pv) * ((rate - q) * t).exp();
+        let make = |steps: usize, refine: bool| {
+            let dividends = div.map_or_else(Vec::new, |(time, amount)| {
+                vec![CashDividend { time, amount }]
+            });
+            let inputs = TreeInputs {
+                underlying: 100.0,
+                forward,
+                maturity: t,
+                rate,
+                yield_rate: q,
+                dividends,
+                schedule: None,
+                variance_clock: None,
+                steps,
+            };
+            if refine {
+                inputs.prepare_refined()
+            } else {
+                inputs.prepare()
+            }
+        };
+        let n = 25usize;
+        let dk = (k_hi - k_lo) / n as f64;
+        let eep = |tree: &ExerciseTree| -> Vec<f64> {
+            (0..=n)
+                .map(|i| {
+                    tree.price(kind, k_lo + i as f64 * dk, sigma)
+                        .premium()
+                        .value()
+                })
+                .collect()
+        };
+        let ref_eep = eep(&make(1000, false));
+        let odd = eep(&make(75, true));
+        let even = eep(&make(76, true));
+        let coarse_odd = eep(&make(75, false));
+        let coarse_even = eep(&make(76, false));
+
+        let max_diff = |a: &[f64], b: &[f64]| {
+            a.iter()
+                .zip(b)
+                .map(|(x, y)| (x - y).abs())
+                .fold(0.0_f64, f64::max)
+        };
+        let slope_err = |s: &[f64]| {
+            (1..n)
+                .map(|i| {
+                    ((s[i + 1] - s[i - 1]) - (ref_eep[i + 1] - ref_eep[i - 1])).abs() / (2.0 * dk)
+                })
+                .fold(0.0_f64, f64::max)
+        };
+        let max_px_err = max_diff(&odd, &ref_eep);
+        let max_parity_gap = max_diff(&odd, &even);
+        let coarse_parity_gap = max_diff(&coarse_odd, &coarse_even);
+        let max_slope_err = slope_err(&odd);
+        let coarse_slope_err = slope_err(&coarse_odd);
+
+        assert!(ref_eep.iter().copied().fold(0.0, f64::max) > 0.02);
+        assert!(
+            max_px_err <= px_tol,
+            "{kind:?} T={t}: max refined price error {max_px_err:.5} > {px_tol}"
+        );
+        assert!(
+            max_slope_err <= slope_tol && max_slope_err < coarse_slope_err,
+            "{kind:?} T={t} div={div:?}: refined slope error {max_slope_err:.5} vs coarse {coarse_slope_err:.5}"
+        );
+        match div {
+            None => assert!(
+                max_parity_gap <= 0.004 && max_parity_gap < coarse_parity_gap,
+                "{kind:?} T={t}: refined 75/76 parity gap {max_parity_gap:.5} vs coarse {coarse_parity_gap:.5}"
+            ),
+            Some((t_div, _)) => {
+                let gap_tol = if t_div < 0.1 * t { 0.006 } else { 0.02 };
+                assert!(
+                    max_parity_gap <= gap_tol,
+                    "{kind:?} T={t} div={div:?}: refined 75/76 parity gap {max_parity_gap:.5} > {gap_tol}"
+                );
+            }
+        }
+    }
+}

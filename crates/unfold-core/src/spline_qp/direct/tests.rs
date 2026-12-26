@@ -100,7 +100,9 @@ fn single_and_interleaved_delivery_fits() -> Result<()> {
         .enumerate()
     {
         assert!((carry.f[j] - f).abs() < 0.01);
-        let tree = cache.for_scoring(j, steps).unwrap();
+        let tree = cache
+            .for_scoring(j, steps, surface.refine_exercise)
+            .unwrap();
         let expiry = surface.expiry(j).unwrap();
         assert_eq!(expiry.quoted_strike_range(), Some((f - 10., hi)));
         let pricer = expiry.pricer();

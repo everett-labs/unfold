@@ -35,6 +35,7 @@ use unfold_core::Quote;
 use unfold_core::QuoteSelection;
 use unfold_core::Result;
 use unfold_core::Surface;
+use unfold_core::score_quotes;
 use unfold_core::unfold;
 use unfold_core::unfold_with;
 
@@ -709,6 +710,56 @@ fn uninformative_outer_listings_preserve_the_dividend() -> Result<()> {
                     .extend([itm(strike, bid, 24.), Quote::ask_only(otm, strike, 0.10)]);
             }
             check_dividend_book(book, &reference)?;
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn refined_american_surface_preserves_smooth_prices_across_step_parity_and_snapshot() -> Result<()>
+{
+    let chain = dividend_book(1.70);
+    let fit = unfold(&chain)?;
+    let audit = fit.audit.as_ref().expect("default fit runs audit");
+    assert!(audit.passed, "{audit:?}");
+    let restored = Surface::from_snapshot(fit.surface.to_snapshot())?;
+    assert_eq!(
+        score_quotes(&fit.surface, &chain, 1e-4)?,
+        fit.diagnostics.quote_fit
+    );
+    assert_eq!(
+        score_quotes(&restored, &chain, 1e-4)?,
+        fit.diagnostics.quote_fit
+    );
+
+    for (orig, copy) in fit.surface.expiries().zip(restored.expiries()) {
+        let p75 = orig.pricer();
+        let p76 = orig.pricer().with_min_tree_steps(76)?;
+        let copy75 = copy.pricer();
+        let copy76 = copy.pricer().with_min_tree_steps(76)?;
+        for kind in [Call, Put] {
+            let mut max_parity_gap = 0.0_f64;
+            for i in 0..=40 {
+                let k = 80.0 + f64::from(i);
+                let v75 = p75.price(kind, k)?;
+                let v76 = p76.price(kind, k)?;
+                assert_eq!(v75.to_bits(), copy75.price(kind, k)?.to_bits());
+                assert_eq!(v76.to_bits(), copy76.price(kind, k)?.to_bits());
+                assert_eq!(
+                    p75.early_exercise_premium(kind, k)?.to_bits(),
+                    copy75.early_exercise_premium(kind, k)?.to_bits()
+                );
+                max_parity_gap = max_parity_gap.max((v75 - v76).abs());
+            }
+            let limit = match kind {
+                Put => 0.004,
+                Call => chain.tick,
+            };
+            assert!(
+                max_parity_gap <= limit,
+                "T={} {kind:?}: 75/76 parity gap {max_parity_gap:.5} > {limit}",
+                orig.maturity()
+            );
         }
     }
     Ok(())

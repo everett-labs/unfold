@@ -48,6 +48,7 @@ use crate::statistics::median;
 /// their tail parameters and joins, but may have different interior knots.
 #[derive(Debug, Clone)]
 pub struct Surface {
+    pub(crate) refine_exercise: bool,
     carry: CarryCurve,
     spec: ContractSpec,
     quote_selection: Vec<ResolvedQuoteSelection>,
@@ -125,6 +126,7 @@ impl Surface {
         assert_eq!(widths.len(), n);
         assert_eq!(quoted_strike_ranges.len(), n);
         let mut surface = Self {
+            refine_exercise: false,
             anchor_clocks: vec![OnceLock::new(); carry.calendar.groups().len()],
             carry,
             spec,
