@@ -66,6 +66,15 @@ impl Axis {
     }
 }
 
+#[derive(Clone, Copy)]
+pub(super) struct WingGuide {
+    pub left: f64,
+    pub right: f64,
+    pub power: f64,
+    pub grade: f64,
+    pub coarse: bool,
+}
+
 #[derive(Clone, Debug)]
 pub struct Basis {
     axis: Axis,
@@ -240,12 +249,13 @@ impl Basis {
     /// the quoted log-strike range, taper the density toward the local-width
     /// Black reference over one ATM expiry width and disallow new unsupported
     /// modes in the tails.
-    pub(crate) fn density_smooth(
+    pub(super) fn density_smooth(
         &self,
         qp: &mut Qp,
         local: &LocalWidth,
         weight: f64,
         quoted: (f64, f64),
+        guide: Option<WingGuide>,
     ) {
         let w = local.atm;
         let x = self.axis.breaks();
@@ -279,19 +289,94 @@ impl Basis {
                 }
             }
             // In a wing, penalize any *increase* going away from the body.
-            // Include gentle decay, so that pushing down a terminal spike
-            // does not simply move the same peak to the next knot inwards.
-            let distance = (mid.ln().abs() / w - 1.).max(0.);
+            // A coarse, disconnected book cannot resolve two separate modes
+            // within one width, so start the soft shoulder penalty half a
+            // width from the forward while keeping the outer boundary unchanged.
+            // In the high-volatility regime (w > 1), the lognormal density mode
+            // at -1.5*w^2 shifts well past -w; smoothly extend the left body
+            // radius across w ~ 1 so the soft shoulder penalty does not fight
+            // the lognormal mode itself.
+            let base_body = if guide.is_some_and(|g| g.coarse) {
+                0.5 * w
+            } else {
+                w
+            };
+            let body = if mid > 1. {
+                base_body
+            } else {
+                let high_vol = crate::interpolation::smoothstep(w, 0.9, 1.1);
+                base_body.max(1.5 * w * w * high_vol)
+            };
+            let distance = ((mid.ln().abs() - body) / w).max(0.);
+            let is_outer = mid.ln() <= left || mid.ln() >= right;
+            let bounded_left = mid < 1. && width < w * (1. - 1e-6);
+            let bounded_right = mid > 1. && local.right_at(mid) < w * (1. - 1e-6);
             let (outer, inner) = if mid > 1. {
                 (&pair[1], &pair[0])
             } else {
                 (&pair[0], &pair[1])
             };
-            let excess = (outer.clone() - inner.clone() * (-0.05 * delta).exp()) * w;
-            if mid.ln() <= left || mid.ln() >= right || i == 0 || i + 2 == x.len() {
+            let rate = if !is_outer && i > 0 && i + 2 < x.len() && guide.is_some() && distance > 0.
+            {
+                let tail_cap = if mid > 1. {
+                    (0.75 * self.axis.rate * w).max(0.05)
+                } else if bounded_left {
+                    0.05
+                } else {
+                    (0.75 * (self.axis.power - 2.).max(0.) * w / mid).max(0.30)
+                };
+                (0.05 + 0.40 * distance.min(2.)).min(tail_cap).max(0.05)
+            } else {
+                0.05
+            };
+            // The original anti-increase hinge remains active even on
+            // saturated meshes. Only its additional decay target fades.
+            let decay = 0.05 + guide.map_or(0., |g| g.grade) * (rate - 0.05);
+            let r_upper = (-decay * delta).exp();
+            let excess = (outer.clone() - inner.clone() * r_upper) * w;
+            if is_outer || i == 0 || i + 2 == x.len() {
                 qp.le(excess, Row::default());
             } else if distance > 0. {
                 qp.wing_penalty(excess, (distance / 0.005).powi(2) / delta);
+            }
+            let wing_quoted = if mid < 1. {
+                quoted.0 < -w
+            } else {
+                quoted.1 > w
+            };
+            let abs_k = mid.ln().abs();
+            if is_outer && wing_quoted && abs_k >= 2.3 * w && !(bounded_left || bounded_right) {
+                if let Some(g) = guide {
+                    let (wl, wr, p_tail) = (g.left, g.right, g.power);
+                    let dk = (x[i + 1] / x[i]).ln();
+                    let (a_base, mult, floor) = if abs_k >= 3. * w {
+                        let a = if mid < 1. {
+                            let xl = (-quoted.0).max(1.5 * w * w).max(3. * w);
+                            (super::grid::tail_elasticity(xl, wl) - 2.).max(p_tail - 2.)
+                        } else {
+                            let xr = quoted.1.max(3. * w);
+                            (super::grid::tail_elasticity(xr, wr) + 1.).max(2.)
+                        };
+                        (a, 1.5, 1e-4)
+                    } else {
+                        let a = if mid < 1. {
+                            (super::grid::tail_elasticity(abs_k, wl) - 2.).max(p_tail - 2.)
+                        } else {
+                            (super::grid::tail_elasticity(abs_k, wr) + 1.).max(2.)
+                        };
+                        (a, 1.8, 1e-4)
+                    };
+                    let r_min = (-mult * a_base.max(0.) * dk)
+                        .exp()
+                        .max(floor)
+                        .min(0.5 * r_upper);
+                    let deficit = (inner.clone() * r_min - outer.clone()) * w;
+                    // Advisory outer-wing floor: enforced wherever compatible
+                    // with hard no-arbitrage constraints, and automatically
+                    // dropped if binding calendar / early-exercise cuts make
+                    // the combined inequalities primal infeasible.
+                    qp.advisory_le(deficit, Row::default());
+                }
             }
         }
     }
@@ -554,5 +639,111 @@ mod tests {
     fn tiny_right_premium_keeps_density_finite() {
         let curve = Curve::from_pieces(vec![0.5, 1.5], vec![[0.; 4]], 0., 1e-320, 2., 1e155);
         assert!(curve.density(2.).is_finite());
+    }
+
+    #[test]
+    fn wing_guide_enforces_outer_floor_only_when_wing_is_quoted() -> crate::Result<()> {
+        let w = 0.15;
+        let knots: Vec<f64> = (-6..=6).map(|k| (k as f64 * 0.6 * w).exp()).collect();
+        let local = LocalWidth::flat(w);
+        let guide = WingGuide {
+            left: w,
+            right: w,
+            power: 6.0,
+            grade: 1.0,
+            coarse: false,
+        };
+        let solve_with_quoted = |quoted: (f64, f64)| -> crate::Result<Curve> {
+            let mut pilot_qp = Qp::default();
+            let pilot_basis = Basis::new(&mut pilot_qp, knots.clone(), 6.0, 6.0);
+            pilot_basis.regularize(&mut pilot_qp, &local, 0.05, 0.002);
+            let (psol, _) = pilot_qp.solve(1e-10)?;
+            let pilot = pilot_basis.solve(&psol);
+
+            let mut qp = Qp::default();
+            let basis = Basis::around(&mut qp, &pilot, 1e-4, 0.);
+            basis.regularize(&mut qp, &local, 0.05, 0.002);
+            basis.density_smooth(&mut qp, &local, 0.1, quoted, Some(guide));
+            // Push outer right-wing call price down to test whether the
+            // advisory outer lower-bound deficit prevents a density cliff to zero.
+            let x_mid = (1.5 * w).exp();
+            let c_mid = crate::black::normalized_call_from_w(x_mid, w * w);
+            qp.penalty((basis.call(x_mid) - Row::constant(c_mid)) * 1e3, 1.0);
+            qp.penalty(basis.call(*knots.last().unwrap()) * 1e4, 1.0);
+            let (sol, _) = qp.solve(1e-10)?;
+            Ok(basis.solve(&sol))
+        };
+
+        // Quoted right wing (> w): outer deficit prevents the far right tail from collapsing to 0.
+        let quoted_curve = solve_with_quoted((-1.8 * w, 1.8 * w))?;
+        let far_right = *knots.last().unwrap();
+        let inner_right = knots[knots.len() - 3];
+        assert!(
+            quoted_curve.density(far_right) > 1e-8 * quoted_curve.density(inner_right),
+            "expected WingGuide outer floor to keep quoted wing density positive: far={}, inner={}",
+            quoted_curve.density(far_right),
+            quoted_curve.density(inner_right)
+        );
+        // Unquoted right wing (<= w): outer deficit is inactive so the harsh upper
+        // penalty can drive the unquoted outer tail arbitrarily close to zero.
+        let unquoted_curve = solve_with_quoted((-0.5 * w, 0.5 * w))?;
+        assert!(
+            unquoted_curve.density(far_right) < 0.25 * quoted_curve.density(far_right),
+            "unquoted wing should not inherit quoted-wing outer floor: unquoted={}, quoted={}",
+            unquoted_curve.density(far_right),
+            quoted_curve.density(far_right)
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn wing_guide_yields_to_hard_calendar_cut_without_infeasibility() -> crate::Result<()> {
+        // Two expiries sharing a wide delivery grid where a hard outer-wing
+        // density floor on the earlier expiry conflicts with a hard calendar
+        // cut capping its outer call price below the later expiry.
+        let w = 0.06;
+        let knots: Vec<f64> = (-6..=10).map(|k| (k as f64 * 0.6 * w).exp()).collect();
+        let local = LocalWidth::flat(w);
+        let guide = WingGuide {
+            left: w,
+            right: w,
+            power: 4.0,
+            grade: 1.0,
+            coarse: false,
+        };
+        let mut pilot_qp = Qp::default();
+        let pilot_basis = Basis::new(&mut pilot_qp, knots.clone(), 4.0, 4.0);
+        pilot_basis.regularize(&mut pilot_qp, &local, 0.05, 0.002);
+        let (psol, _) = pilot_qp.solve(1e-10)?;
+        let pilot = pilot_basis.solve(&psol);
+
+        let mut qp = Qp::default();
+        let basis = Basis::around(&mut qp, &pilot, 1e-4, 0.);
+        basis.regularize(&mut qp, &local, 0.05, 0.002);
+        basis.density_smooth(&mut qp, &local, 0.1, (-2.4 * w, 2.4 * w), Some(guide));
+        // Anchor positive time value at the outer edge of the quoted core
+        // while imposing a hard upper bound at the next outer knot (emulating
+        // a binding calendar / early-exercise cut). A hard outer-wing density
+        // floor (`outer >= inner * r_min`) conflicts with this bound and goes
+        // PrimalInfeasible, whereas the advisory inequality yields cleanly.
+        let x_edge = (2.4 * w).exp();
+        let c_edge = crate::black::normalized_call_from_w(x_edge, w * w);
+        qp.le(Row::constant(c_edge), basis.call(x_edge));
+        let x_far = (3.6 * w).exp();
+        qp.le(basis.call(x_far), Row::constant(1e-12));
+
+        let (sol, _) = qp.solve(1e-10)?;
+        let curve = basis.solve(&sol);
+        assert!(
+            curve.call(x_far) <= 1e-7,
+            "hard upper calendar bound must hold: call({x_far:.4}) = {}",
+            curve.call(x_far)
+        );
+        assert!(
+            curve.call(x_edge) >= c_edge - 1e-7,
+            "quoted edge lower bound must hold: call({x_edge:.4}) = {} < {c_edge}",
+            curve.call(x_edge)
+        );
+        Ok(())
     }
 }

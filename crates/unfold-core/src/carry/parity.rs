@@ -752,18 +752,23 @@ fn exercise_windows(
     let mut windows = Vec::new();
     for (i, books) in books.windows(3).enumerate() {
         let expiry = i + 1;
-        let wing =
-            |kind, discount| exercise_wing(chain, books, &slices[expiry], spot, kind, discount);
+        let slice = &slices[expiry];
+        let (lo, hi) = slice.discount_bounds;
+        let wing = |kind, discount| exercise_wing(chain, i, books, slices, spot, kind, discount);
         // C = S - D Kc and P = D Kp - S + PV at the payment date.
         let Some(call) = wing(OptionKind::Call, None) else {
             continue;
         };
         let discount = (spot - call.mid.value()) / call.strike;
+        if discount < lo || discount > hi {
+            continue;
+        }
         let Some(put) = wing(OptionKind::Put, Some(discount)) else {
             continue;
         };
+        let pv = put.mid.value() + spot - discount * put.strike;
         let confidence = call.support * put.support;
-        if discount > 0. && put.mid.value() + spot > discount * put.strike && confidence > 0. {
+        if discount > 0. && pv > 0. && confidence > 0. {
             windows.push(ExerciseWindow {
                 spot,
                 expiry,
@@ -798,20 +803,26 @@ fn agreement(gap: PriceDifference, expected: f64, tick: f64) -> f64 {
     1. - smoothstep(outside, 0., tick)
 }
 
-// Match the ITM right itself. Only a live opposite bid rules out exercise.
+// Match the ITM right itself. Require either a listed zero-bid opposite quote
+// or an omitted OTM wing uncontradicted by any live opposite-right bid.
 fn exercise_wing(
     chain: &PreparedChain<'_>,
+    start_expiry: usize,
     books: &[HashMap<u64, &Row>],
-    slice: &ParitySlice,
+    slices: &[ParitySlice],
     spot: f64,
     kind: OptionKind,
     call_discount: Option<f64>,
 ) -> Option<ExerciseWing> {
-    let eligible = |r: &Row| r.opposite.is_none_or(|i| chain.rows[i].bid.is_none());
+    let mid_expiry = start_expiry + 1;
+    let later_expiry = start_expiry + 2;
+    let slice = &slices[mid_expiry];
+    let mid_max_d = slice.discount_bounds.1.max(1.0);
+    let later_max_d = slices[later_expiry].discount_bounds.1.max(1.0);
     let candidates = books[1]
         .values()
         .filter_map(|&row| {
-            if row.kind != kind || !eligible(row) {
+            if row.kind != kind || !chain.allows_exercise(mid_expiry, row, mid_max_d) {
                 return None;
             }
             let spread = row.raw_spread()?;
@@ -831,7 +842,7 @@ fn exercise_wing(
         let key = q.row.strike.to_bits();
         let before = books[0].get(&key)?;
         let later = books[2].get(&key)?;
-        if q.depth <= innermost || !eligible(later) {
+        if q.depth <= innermost || !chain.allows_exercise(later_expiry, later, later_max_d) {
             return None;
         }
         let previous = before.raw_spread()?;
@@ -1407,6 +1418,163 @@ mod tests {
         let carry = estimate_carry(&chain.prepare()?, &cfg)?;
         assert_eq!(carry.sources(), &[CarrySource::SpotReference]);
         assert_eq!(carry.forwards(), &[101.0]);
+        Ok(())
+    }
+
+    #[test]
+    fn missing_opposite_quotes_do_not_fabricate_exercise_dividends() -> crate::Result<()> {
+        let spot = 100.0;
+        let rate = 0.04;
+        let vol = 0.30;
+        let times = [0.10, 0.25, 0.50, 0.75];
+        let expiries: Vec<_> = times
+            .into_iter()
+            .map(|t| {
+                let steps = 160usize;
+                let dt = t / steps as f64;
+                let up = (vol * dt.sqrt()).exp();
+                let disc = (-rate * dt).exp();
+                let p = ((rate * dt).exp() - up.recip()) / (up - up.recip());
+                let crr = |sign: f64, k: f64| {
+                    let mut vals = vec![0.0; steps + 2];
+                    for i in (0..=steps).rev() {
+                        let mut s = spot * up.powi(-(i as i32));
+                        for j in 0..=i {
+                            let hold = disc * ((1.0 - p) * vals[j] + p * vals[j + 1]);
+                            vals[j] = hold.max(sign * (s - k));
+                            s *= up * up;
+                        }
+                    }
+                    vals[0]
+                };
+                let mut quotes = Vec::new();
+                for k in (76..=124).step_by(4).map(f64::from) {
+                    let c = crr(1.0, k);
+                    let put = crr(-1.0, k);
+                    // Drop opposite OTM legs on interior ITM strikes while outer OTM
+                    // strikes (76, 80 and 120, 124) retain live positive bids.
+                    if ![112.0, 116.0].contains(&k) {
+                        quotes.push(Quote::call(k, (c - 0.02).max(0.01), c + 0.02));
+                    }
+                    if ![84.0, 88.0].contains(&k) {
+                        quotes.push(Quote::put(k, (put - 0.02).max(0.01), put + 0.02));
+                    }
+                }
+                ExpiryQuotes::new(t, quotes)
+            })
+            .collect();
+        let mut chain = OptionChain::new(
+            ContractSpec::linear_spot(crate::ExerciseStyle::American),
+            0.01,
+            expiries,
+        );
+        chain.spot_ref = Some(spot);
+        let prepared = chain.prepare()?;
+        let cfg = CarryConfig::default();
+        assert!(
+            crate::carry::CarryCurve::plateaus(&prepared, &cfg, false)?.is_empty(),
+            "dropped opposite quotes with live outer OTM bids must not fabricate an exercise window"
+        );
+        let fit = crate::unfold(&chain)?;
+        assert!(fit.audit.as_ref().unwrap().passed, "{:?}", fit.audit);
+        assert!(
+            fit.surface.carry().dividends().unwrap().is_empty(),
+            "fabricated dividends: {:?}",
+            fit.surface.carry().dividends()
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn genuine_dividend_with_positive_rate_is_not_suppressed_by_exercise_guard() -> crate::Result<()>
+    {
+        let spot = 100.0;
+        let rate = 0.05;
+        let vol = 0.18;
+        let div_time = 0.10;
+        let div_cash = 2.00;
+        let times = [0.05, 0.50, 0.75];
+        let expiries: Vec<_> = times
+            .into_iter()
+            .map(|t| {
+                let steps = 200usize;
+                let dt = t / steps as f64;
+                let up = (vol * dt.sqrt()).exp();
+                let disc = (-rate * dt).exp();
+                let p = ((rate * dt).exp() - up.recip()) / (up - up.recip());
+                let pv_at = |tau: f64| {
+                    if div_time > tau && div_time < t {
+                        div_cash * (-rate * (div_time - tau)).exp()
+                    } else {
+                        0.0
+                    }
+                };
+                let tree_s0 = spot - pv_at(0.0);
+                let crr = |sign: f64, k: f64| {
+                    let mut vals = vec![0.0; steps + 2];
+                    for i in (0..=steps).rev() {
+                        let pv = pv_at(i as f64 * dt);
+                        let mut node = tree_s0 * up.powi(-(i as i32));
+                        for j in 0..=i {
+                            let s = node + pv;
+                            let hold = if i == steps {
+                                0.0
+                            } else {
+                                disc * ((1.0 - p) * vals[j] + p * vals[j + 1])
+                            };
+                            vals[j] = hold.max(sign * (s - k));
+                            node *= up * up;
+                        }
+                    }
+                    vals[0]
+                };
+                let mut quotes = Vec::new();
+                for k in (50..=170).step_by(5).map(f64::from) {
+                    let c = crr(1.0, k);
+                    let put = crr(-1.0, k);
+                    if c > 0.02 {
+                        quotes.push(Quote::call(k, c - 0.01, c + 0.01));
+                    } else {
+                        quotes.push(Quote::ask_only(
+                            crate::OptionKind::Call,
+                            k,
+                            (c + 0.01).max(0.01),
+                        ));
+                    }
+                    if put > 0.02 {
+                        quotes.push(Quote::put(k, put - 0.01, put + 0.01));
+                    } else {
+                        quotes.push(Quote::ask_only(
+                            crate::OptionKind::Put,
+                            k,
+                            (put + 0.01).max(0.01),
+                        ));
+                    }
+                }
+                ExpiryQuotes::new(t, quotes)
+            })
+            .collect();
+        let mut chain = OptionChain::new(
+            ContractSpec::linear_spot(crate::ExerciseStyle::American),
+            0.01,
+            expiries,
+        );
+        chain.spot_ref = Some(spot);
+        let prepared = chain.prepare()?;
+        let cfg = CarryConfig::default();
+        let plateaus = crate::carry::CarryCurve::plateaus(&prepared, &cfg, false)?;
+        assert!(
+            !plateaus.is_empty(),
+            "genuine $2.00 dividend window with r=5% was wrongly suppressed"
+        );
+        let fit = crate::unfold(&chain)?;
+        assert!(fit.audit.as_ref().unwrap().passed, "{:?}", fit.audit);
+        let divs = fit.surface.carry().dividends().unwrap();
+        assert_eq!(divs.len(), 1, "expected 1 recovered dividend: {divs:?}");
+        assert!(
+            abs_diff_eq!(divs[0].estimated_cash, div_cash, epsilon = 0.25),
+            "dividend cash understated or distorted: {divs:?}"
+        );
         Ok(())
     }
 }
