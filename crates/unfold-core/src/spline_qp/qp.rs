@@ -170,6 +170,7 @@ pub struct Qp {
     var_expiry: Vec<Option<usize>>,
     hessian: Entries,
     inequalities: Vec<Row>,
+    advisory: Vec<Row>,
     reference_cost: f64,
     pub(super) coupled: bool,
 }
@@ -248,6 +249,12 @@ impl Qp {
     pub fn le(&mut self, l: Row, r: Row) {
         self.inequalities.push((l - r).canonical());
     }
+    /// Advisory inequality (`l <= r`) that is enforced whenever compatible
+    /// with the hard no-arbitrage constraints, and dropped automatically if
+    /// Clarabel certifies primal infeasibility.
+    pub fn advisory_le(&mut self, l: Row, r: Row) {
+        self.advisory.push((l - r).canonical());
+    }
     // A fine-tick quote can dwarf both wing prices and curvature on
     // wide intervals. Give each shape row at least the sensitivity of
     // one price in ticks, preserving stronger narrow-interval rows.
@@ -304,7 +311,7 @@ impl Qp {
     }
 
     #[cold]
-    fn nonfinite_error(&self, a: &Entries, rhs: &[f64]) -> UnfoldError {
+    fn nonfinite_error(&self, a: &Entries, rhs: &[f64], include_advisory: bool) -> UnfoldError {
         fn invalid(values: &[f64]) -> impl Iterator<Item = usize> + '_ {
             values
                 .iter()
@@ -312,11 +319,20 @@ impl Qp {
                 .filter_map(|(i, v)| (!v.is_finite()).then_some(i))
         }
         let h = &self.hessian;
+        let row_at = |i: usize| {
+            self.inequalities
+                .get(i)
+                .or_else(|| include_advisory.then(|| &self.advisory[i - self.inequalities.len()]))
+        };
         let vars = invalid(&h.values)
             .flat_map(|k| [h.rows[k], h.cols[k]])
             .chain(invalid(&self.linear))
             .chain(invalid(&a.values).map(|k| a.cols[k]))
-            .chain(invalid(rhs).flat_map(|i| self.inequalities[i].terms.iter().map(|&(j, _)| j)));
+            .chain(
+                invalid(rhs)
+                    .filter_map(row_at)
+                    .flat_map(|row| row.terms.iter().map(|&(j, _)| j)),
+            );
         UnfoldError::solver_failure("non-finite spline QP data")
             .with_expiry_indices(vars.filter_map(|j| self.owner(j)))
     }
@@ -333,7 +349,7 @@ impl Qp {
                 norm[i] += v.abs();
             }
         }
-        for row in &qp.inequalities {
+        for row in qp.inequalities.iter().chain(&qp.advisory) {
             for &(i, v) in &row.terms {
                 norm[i] += (v / row.const_term.abs().max(1.)).powi(2);
             }
@@ -345,7 +361,7 @@ impl Qp {
         for ((&i, &j), v) in h.rows.iter().zip(&h.cols).zip(&mut h.values) {
             *v *= scales[i] * scales[j];
         }
-        for row in &mut qp.inequalities {
+        for row in qp.inequalities.iter_mut().chain(&mut qp.advisory) {
             for (i, v) in &mut row.terms {
                 *v *= scales[*i];
             }
@@ -366,10 +382,29 @@ impl Qp {
     }
 
     pub fn solve(&self, tol: f64) -> Result<(Vec<f64>, SolverStatus)> {
+        match self.solve_with(tol, true) {
+            Ok(solution) => Ok(solution),
+            Err(SolveOutcome::PrimalInfeasible(_)) if !self.advisory.is_empty() => {
+                self.solve_with(tol, false).map_err(SolveOutcome::into_err)
+            }
+            Err(outcome) => Err(outcome.into_err()),
+        }
+    }
+
+    fn solve_with(
+        &self,
+        tol: f64,
+        include_advisory: bool,
+    ) -> std::result::Result<(Vec<f64>, SolverStatus), SolveOutcome> {
         let n = self.linear.len();
         let mut a = Entries::default();
         let mut rhs = Vec::new();
-        for row in &self.inequalities {
+        let extra = if include_advisory {
+            self.advisory.as_slice()
+        } else {
+            &[]
+        };
+        for row in self.inequalities.iter().chain(extra) {
             // Scale by RHS magnitude so relative feasibility on a large
             // premium does not relax absolute shape constraints.
             let scale = 1. / row.const_term.abs().max(1.);
@@ -387,11 +422,13 @@ impl Qp {
             .chain(&rhs)
             .any(|v| !v.is_finite())
         {
-            bail!(self.nonfinite_error(&a, &rhs));
+            return Err(SolveOutcome::Other(
+                self.nonfinite_error(&a, &rhs, include_advisory).into(),
+            ));
         }
         let p = self.hessian.matrix(n, n);
         let constraints = a.matrix(rhs.len(), n);
-        let cones = [NonnegativeConeT(self.inequalities.len())];
+        let cones = [NonnegativeConeT(rhs.len())];
         let settings = DefaultSettings {
             verbose: false,
             tol_feas: tol,
@@ -416,16 +453,41 @@ impl Qp {
         };
         let limit = settings.max_iter;
         let mut solver = DefaultSolver::new(&p, &self.linear, &constraints, &rhs, &cones, settings)
-            .or_raise(|| UnfoldError::solver_failure("spline QP initialization failed"))?;
+            .or_raise(|| UnfoldError::solver_failure("spline QP initialization failed"))
+            .map_err(SolveOutcome::Other)?;
         solver.solve();
         let s = solver.solution;
         if self.coupled && s.iterations >= limit {
-            bail!(UnfoldError::solver_failure(
-                "predictor solve budget exhausted"
+            return Err(SolveOutcome::Other(
+                UnfoldError::solver_failure("predictor solve budget exhausted").into(),
             ));
         }
-        let status = SolverStatus::checked("spline QP", s.status, s.iterations, &s.x)?;
-        Ok((s.x, status))
+        match SolverStatus::checked("spline QP", s.status, s.iterations, &s.x) {
+            Ok(status) => Ok((s.x, status)),
+            Err(err)
+                if matches!(
+                    s.status,
+                    clarabel::solver::SolverStatus::PrimalInfeasible
+                        | clarabel::solver::SolverStatus::AlmostPrimalInfeasible
+                ) =>
+            {
+                Err(SolveOutcome::PrimalInfeasible(err))
+            }
+            Err(err) => Err(SolveOutcome::Other(err)),
+        }
+    }
+}
+
+enum SolveOutcome {
+    PrimalInfeasible(exn::Exn<UnfoldError>),
+    Other(exn::Exn<UnfoldError>),
+}
+
+impl SolveOutcome {
+    fn into_err(self) -> exn::Exn<UnfoldError> {
+        match self {
+            Self::PrimalInfeasible(err) | Self::Other(err) => err,
+        }
     }
 }
 
@@ -769,6 +831,28 @@ mod tests {
                 "negative European value at x={strike}: call={call}, put={put}"
             );
         }
+        Ok(())
+    }
+
+    #[test]
+    fn advisory_inequality_yields_only_on_primal_infeasibility() -> Result<()> {
+        // Feasible advisory inequality is strictly enforced.
+        let mut qp = Qp::default();
+        let x = qp.var();
+        qp.penalty(x.clone(), 1.);
+        qp.advisory_le(Row::constant(2.), x.clone());
+        let (sol, _) = qp.solve(1e-9)?;
+        approx::assert_abs_diff_eq!(sol[0], 2., epsilon = 1e-6);
+
+        // Conflicting hard upper bound drops only the advisory inequality.
+        qp.le(x.clone(), Row::constant(1.));
+        let (sol, _) = qp.solve(1e-9)?;
+        approx::assert_abs_diff_eq!(sol[0], 0., epsilon = 1e-6);
+
+        // Truly infeasible hard constraints still fail with SolverFailure.
+        qp.le(Row::constant(2.), x);
+        let err = qp.solve(1e-9).unwrap_err();
+        assert_eq!(err.kind(), crate::error::ErrorKind::SolverFailure);
         Ok(())
     }
 }

@@ -351,10 +351,10 @@ impl Basis {
                     let dk = (x[i + 1] / x[i]).ln();
                     let (a_base, mult, floor) = if abs_k >= 3. * w {
                         let a = if mid < 1. {
-                            let xl = -quoted.0.min(-1.5 * w * w).min(-w);
+                            let xl = (-quoted.0).max(1.5 * w * w).max(3. * w);
                             (super::grid::tail_elasticity(xl, wl) - 2.).max(p_tail - 2.)
                         } else {
-                            let xr = quoted.1.max(w);
+                            let xr = quoted.1.max(3. * w);
                             (super::grid::tail_elasticity(xr, wr) + 1.).max(2.)
                         };
                         (a, 1.5, 1e-4)
@@ -371,7 +371,11 @@ impl Basis {
                         .max(floor)
                         .min(0.5 * r_upper);
                     let deficit = (inner.clone() * r_min - outer.clone()) * w;
-                    qp.le(deficit, Row::default());
+                    // Advisory outer-wing floor: enforced wherever compatible
+                    // with hard no-arbitrage constraints, and automatically
+                    // dropped if binding calendar / early-exercise cuts make
+                    // the combined inequalities primal infeasible.
+                    qp.advisory_le(deficit, Row::default());
                 }
             }
         }
@@ -650,12 +654,18 @@ mod tests {
             coarse: false,
         };
         let solve_with_quoted = |quoted: (f64, f64)| -> crate::Result<Curve> {
+            let mut pilot_qp = Qp::default();
+            let pilot_basis = Basis::new(&mut pilot_qp, knots.clone(), 6.0, 6.0);
+            pilot_basis.regularize(&mut pilot_qp, &local, 0.05, 0.002);
+            let (psol, _) = pilot_qp.solve(1e-10)?;
+            let pilot = pilot_basis.solve(&psol);
+
             let mut qp = Qp::default();
-            let basis = Basis::new(&mut qp, knots.clone(), 6.0, 6.0);
+            let basis = Basis::around(&mut qp, &pilot, 1e-4, 0.);
             basis.regularize(&mut qp, &local, 0.05, 0.002);
             basis.density_smooth(&mut qp, &local, 0.1, quoted, Some(guide));
-            // Push outer right-wing call price down sharply to test whether the
-            // outer lower-bound deficit prevents a hard density cliff to zero.
+            // Push outer right-wing call price down to test whether the
+            // advisory outer lower-bound deficit prevents a density cliff to zero.
             let x_mid = (1.5 * w).exp();
             let c_mid = crate::black::normalized_call_from_w(x_mid, w * w);
             qp.penalty((basis.call(x_mid) - Row::constant(c_mid)) * 1e3, 1.0);
@@ -682,6 +692,57 @@ mod tests {
             "unquoted wing should not inherit quoted-wing outer floor: unquoted={}, quoted={}",
             unquoted_curve.density(far_right),
             quoted_curve.density(far_right)
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn wing_guide_yields_to_hard_calendar_cut_without_infeasibility() -> crate::Result<()> {
+        // Two expiries sharing a wide delivery grid where a hard outer-wing
+        // density floor on the earlier expiry conflicts with a hard calendar
+        // cut capping its outer call price below the later expiry.
+        let w = 0.06;
+        let knots: Vec<f64> = (-6..=10).map(|k| (k as f64 * 0.6 * w).exp()).collect();
+        let local = LocalWidth::flat(w);
+        let guide = WingGuide {
+            left: w,
+            right: w,
+            power: 4.0,
+            grade: 1.0,
+            coarse: false,
+        };
+        let mut pilot_qp = Qp::default();
+        let pilot_basis = Basis::new(&mut pilot_qp, knots.clone(), 4.0, 4.0);
+        pilot_basis.regularize(&mut pilot_qp, &local, 0.05, 0.002);
+        let (psol, _) = pilot_qp.solve(1e-10)?;
+        let pilot = pilot_basis.solve(&psol);
+
+        let mut qp = Qp::default();
+        let basis = Basis::around(&mut qp, &pilot, 1e-4, 0.);
+        basis.regularize(&mut qp, &local, 0.05, 0.002);
+        basis.density_smooth(&mut qp, &local, 0.1, (-2.4 * w, 2.4 * w), Some(guide));
+        // Anchor positive time value at the outer edge of the quoted core
+        // while imposing a hard upper bound at the next outer knot (emulating
+        // a binding calendar / early-exercise cut). A hard outer-wing density
+        // floor (`outer >= inner * r_min`) conflicts with this bound and goes
+        // PrimalInfeasible, whereas the advisory inequality yields cleanly.
+        let x_edge = (2.4 * w).exp();
+        let c_edge = crate::black::normalized_call_from_w(x_edge, w * w);
+        qp.le(Row::constant(c_edge), basis.call(x_edge));
+        let x_far = (3.6 * w).exp();
+        qp.le(basis.call(x_far), Row::constant(1e-12));
+
+        let (sol, _) = qp.solve(1e-10)?;
+        let curve = basis.solve(&sol);
+        assert!(
+            curve.call(x_far) <= 1e-7,
+            "hard upper calendar bound must hold: call({x_far:.4}) = {}",
+            curve.call(x_far)
+        );
+        assert!(
+            curve.call(x_edge) >= c_edge - 1e-7,
+            "quoted edge lower bound must hold: call({x_edge:.4}) = {} < {c_edge}",
+            curve.call(x_edge)
         );
         Ok(())
     }
