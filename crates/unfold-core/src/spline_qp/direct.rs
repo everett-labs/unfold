@@ -390,6 +390,10 @@ fn block(
             // A near-stationary step can raise the repriced loss slightly. It still
             // certifies convergence at the accepted surface even if we reject the step.
             let converged = trial.converged(tol, n);
+            let mut trial = trial;
+            if trust.accepted.is_some() && !converged {
+                trial.accelerate(&step, &make);
+            }
             trust.consider(trial);
             if trust.checked >= 2 && converged {
                 return Ok(trust.accepted.expect("first feasible trial is accepted"));
@@ -447,6 +451,41 @@ impl Trial {
             predicted,
             gradient,
         })
+    }
+
+    // When Gauss-Newton under-steps (actual objective decrease strictly exceeds
+    // the quadratic prediction because exact second-order curvature is smaller
+    // than H_GN), take the optimal 1D secant step inside the feasible polytope.
+    // Never mark an accelerated step converged: an unmodified QP step always
+    // certifies final convergence.
+    fn accelerate(
+        &mut self,
+        step: &Step<'_>,
+        make: &impl Fn(SplineSolution, CarryCurve) -> Surface,
+    ) {
+        let chain = step.probe.chain;
+        if step.damping > 1e-5
+            || self.predicted >= 0.
+            || self.change >= 1.15 * self.predicted
+            || (!chain.spec.is_futures() && chain.expiries.len() > 1)
+        {
+            return;
+        }
+        let ratio = self.change / self.predicted;
+        let target = (1. / (2. - ratio).max(0.25)).clamp(1., 4.);
+        let alpha = target.min(0.98 * step.model.max_extrapolation);
+        if !alpha.is_finite() || alpha <= 1.05 {
+            return;
+        }
+        if let Ok(Some(ext)) = step.extrapolate(&self.candidate.surface, alpha, make) {
+            if ext.change.is_finite() && ext.residual.is_finite() && ext.change < self.change {
+                self.candidate.surface = ext.surface;
+                self.candidate.basis = ext.basis;
+                self.candidate.cache = ext.cache;
+                self.change = ext.change;
+                self.residual = ext.residual;
+            }
+        }
     }
 
     fn converged(&self, tol: f64, n: f64) -> bool {

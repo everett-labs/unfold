@@ -430,6 +430,10 @@ impl<'a> Driver<'a> {
             predict = step.predict;
             refresh = false;
             let converged = trial.converged(tol, n);
+            let mut trial = trial;
+            if trust.accepted.is_some() && !converged {
+                trial.accelerate(&step, &make);
+            }
             let accepted = trust.accepted.is_none() || trial.change <= 0.;
             // Avoid expanding into a reversal near the tree's exercise boundary.
             if accepted

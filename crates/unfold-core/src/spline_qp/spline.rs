@@ -474,6 +474,17 @@ impl Curve {
         }
     }
 
+    pub(crate) fn extrapolate(&self, other: &Self, alpha: f64) -> Self {
+        let controls = self
+            .controls
+            .iter()
+            .zip(&other.controls)
+            .map(|(&a, &b)| a + alpha * (b - a))
+            .collect();
+        let put = self.put + alpha * (other.put - self.put);
+        Self::build(self.axis.clone(), controls, put)
+    }
+
     pub fn breaks(&self) -> &[f64] {
         self.axis.breaks()
     }

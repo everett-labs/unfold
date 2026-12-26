@@ -68,6 +68,7 @@ pub struct SplineConfig {
     /// Maximum intervals per expiry (default 48, minimum 8).
     pub max_intervals: usize,
     /// Base penalty for density slope and curvature (default 0.2).
+    /// Sparse, uncertain observations can increase this penalty up to fivefold.
     pub density_smooth: f64,
     /// Weight for smoothing differences in smile shape across related expiries
     /// relative to a flat-volatility Black-76 reference (default 2500).
@@ -325,7 +326,7 @@ impl<'a> Probe<'a> {
                     &probe[j],
                     carry.premium_scale(j),
                     obs[j].width,
-                    cfg.density_smooth,
+                    cfg.density_smooth * obs[j].noise_multiplier,
                     sparse,
                 );
                 let wing_widths = (cfg.density_smooth > 0.).then(|| {
@@ -537,7 +538,10 @@ impl<'a> Probe<'a> {
                 continue;
             }
             let next = match step.as_mut() {
-                Some(s) => s.decode(&solution)?,
+                Some(s) => {
+                    s.record_extrapolation(&qp, &solution, cfg.solver_tol);
+                    s.decode(&solution)?
+                }
                 None => carry.clone(),
             };
             let candidate = surface(SplineSolution::new(curves, obs), next);
