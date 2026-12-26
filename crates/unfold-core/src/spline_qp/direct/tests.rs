@@ -265,3 +265,40 @@ fn multi_delivery_rate_curve_pass2_exact_inverted_and_extreme() -> Result<()> {
 
     Ok(())
 }
+
+#[test]
+fn sparse_one_sided_american_futures_sqp_converges_under_strong_smoothing() -> Result<()> {
+    // A sparse, wide-spread upfront American futures expiry with only a one-sided
+    // put bid alongside OTM calls creates strong collinearity between the free forward
+    // and the heavily regularized right wing (Gauss-Newton under-stepping).
+    let spec = ContractSpec::linear_futures(American, Upfront);
+    let mut near = Vec::new();
+    for k in [88., 92., 96., 100., 104., 108., 112.] {
+        let c = black_price(OptionKind::Call, 94., k, 0.40, 0.20, 0.945);
+        let p = black_price(OptionKind::Put, 94., k, 0.40, 0.20, 0.945);
+        near.push(Quote::call(k, (c - 0.05).max(0.05), c + 0.05));
+        near.push(Quote::put(k, (p - 0.05).max(0.05), p + 0.05));
+    }
+    let far = vec![
+        Quote::put(96., 2.68, 3.00),
+        Quote::put(100., 2.02, 5.00),
+        Quote::call(110., 2.70, 13.93),
+        Quote::bid_only(OptionKind::Put, 110., 7.85),
+        Quote::call(113., 4.18, 5.78),
+        Quote::call(117., 3.15, 5.10),
+        Quote::call(120., 2.60, 2.80),
+    ];
+    let chain = OptionChain::new(
+        spec,
+        0.016,
+        vec![ExpiryQuotes::new(0.40, near), ExpiryQuotes::new(0.82, far)],
+    );
+    let fit = crate::unfold(&chain)?;
+    assert!(fit.audit.expect("audit").passed);
+    assert!(
+        fit.diagnostics.american_iterations <= 35,
+        "expected accelerated SQP convergence well within budget, got {}",
+        fit.diagnostics.american_iterations
+    );
+    Ok(())
+}

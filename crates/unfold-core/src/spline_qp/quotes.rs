@@ -50,6 +50,7 @@ pub(super) struct Observation {
     pub ask: Option<EuropeanCall>,
     pub noise: f64,
     conflict: f64,
+    parity_weight: f64,
     pub midpoint: Option<(EuropeanCall, f64)>,
 }
 
@@ -63,11 +64,13 @@ struct Sample {
 }
 
 struct ExpirySamples {
+    atm: Option<(f64, f64)>,
     time: f64,
     rows: Vec<Sample>,
 }
 
 pub(super) struct ExpiryObservations {
+    pub noise_multiplier: f64,
     pub quoted_strike_range: Option<(f64, f64)>,
     pub width: f64,
     pub local: LocalWidth,
@@ -345,6 +348,25 @@ pub(super) fn observations(
                         .is_some_and(|s| s.width() <= 16. * s.bid.value().max(row.tick));
                     let midpoint = evidence.midpoint.map(|(m, w)| (target(m), w));
                     let time_value = mid.map(|m| m.value() / scale - row.kind.intrinsic(1., x));
+                    let noise = if upfront_american {
+                        // Allow for exercise value in the raw pilot.
+                        let depth = row.kind.intrinsic(1., x) * scale;
+                        let noise = evidence.noise.hypot(0.08 * depth);
+                        contrast.as_ref().map_or(noise, |scores| {
+                            noise * (1. + scores[i - expiry.rows.start].score.powi(2))
+                        })
+                    } else {
+                        evidence.noise
+                    };
+                    // A provisional price with a separate model allowance
+                    // is weaker evidence for executable parity.
+                    let parity_weight = midpoint.map_or(0., |(_, confidence)| {
+                        if noise > 0. && evidence.noise.is_finite() {
+                            confidence * (evidence.noise / noise).powi(2)
+                        } else {
+                            0.
+                        }
+                    });
                     Some(Sample {
                         strike: row.strike,
                         quote: Observation {
@@ -375,16 +397,8 @@ pub(super) fn observations(
                             bid,
                             ask,
                             midpoint,
-                            noise: if upfront_american {
-                                // Allow for exercise value in the raw pilot.
-                                let depth = row.kind.intrinsic(1., x) * scale;
-                                let noise = evidence.noise.hypot(0.08 * depth);
-                                contrast.as_ref().map_or(noise, |scores| {
-                                    noise * (1. + scores[i - expiry.rows.start].score.powi(2))
-                                })
-                            } else {
-                                evidence.noise
-                            },
+                            noise,
+                            parity_weight,
                             conflict: 0.,
                         },
                         time_value,
@@ -431,6 +445,7 @@ pub(super) fn observations(
                     })
             });
             ExpirySamples {
+                atm: atm_width(&samples),
                 time: carry.times[j],
                 rows: samples,
             }
@@ -479,23 +494,40 @@ pub(super) fn observations(
             if daily {
                 // Disjoint put and call intervals have no common European
                 // price. At least one leg must miss by half their gap.
-                // Account for this uncertainty only in the probe and its
-                // neighborhood evidence. Retain each quote's own precision
-                // when scoring the individual miss and fitting its price.
+                // Keep the full probe allowance even for one-sided bounds.
                 for pair in rows.chunk_by_mut(|a, b| a.x == b.x) {
-                    let [a, b] = pair else {
-                        continue;
-                    };
-                    let gap = |ask: Option<EuropeanCall>, bid: Option<EuropeanCall>| {
-                        ask.zip(bid)
-                            .map_or(0., |(a, b)| (b.value() - a.value()).max(0.))
-                    };
-                    let half_gap = gap(a.ask, b.bid).max(gap(b.ask, a.bid)) / 2.;
-                    a.conflict = half_gap;
-                    b.conflict = half_gap;
+                    if let [a, b] = pair {
+                        let gap = half_gap(a, b);
+                        a.conflict = gap;
+                        b.conflict = gap;
+                    }
+                }
+            }
+            let (noise_multiplier, share) = samples
+                .atm
+                .filter(|&(w, _)| valid_width(w))
+                .map_or((1., 0.), |(w, _)| {
+                    observation_uncertainty(&rows, w, carry.premium_scale(j))
+                });
+            if share > 0. {
+                // Only a directly contradictory pair loses precision in the QP.
+                // Split the unavoidable miss symmetrically. Any existing probe
+                // allowance covers the same gap, so retain only its residual variance.
+                for pair in rows.chunk_by_mut(|a, b| a.x == b.x) {
+                    let gap = pair_gap(pair);
+                    if gap > 0. {
+                        for o in pair {
+                            o.noise = o.noise.hypot(share * gap);
+                            if o.conflict > 0. {
+                                let used = share * (gap / o.conflict);
+                                o.conflict *= (1. - used * used).max(0.).sqrt();
+                            }
+                        }
+                    }
                 }
             }
             ExpiryObservations {
+                noise_multiplier,
                 local,
                 width,
                 rows,
@@ -508,6 +540,109 @@ pub(super) fn observations(
 
 pub(super) fn valid_width(width: f64) -> bool {
     width.is_finite() && width > 0. && (4. * width).exp().is_finite()
+}
+
+fn half_gap(a: &Observation, b: &Observation) -> f64 {
+    let gap = |ask: Option<EuropeanCall>, bid: Option<EuropeanCall>| {
+        ask.zip(bid)
+            .map_or(0., |(a, b)| (b.value() - a.value()).max(0.))
+    };
+    gap(a.ask, b.bid).max(gap(b.ask, a.bid)) / 2.
+}
+
+fn two_sided(o: &Observation) -> bool {
+    o.bid.is_some() && o.ask.is_some()
+}
+
+fn pair_gap(group: &[Observation]) -> f64 {
+    match group {
+        [a, b] if two_sided(a) && two_sided(b) => {
+            half_gap(a, b) * a.parity_weight.min(b.parity_weight)
+        }
+        _ => 0.,
+    }
+}
+
+// Use the local width before pooling variance across expiries. All price
+// differences, including the curvature signal, are in contract units.
+fn observation_uncertainty(rows: &[Observation], w: f64, scale: f64) -> (f64, f64) {
+    if !valid_width(w) || !scale.is_finite() || scale <= 0. {
+        return (1., 0.);
+    }
+    let area = (2. * std::f64::consts::PI).sqrt();
+    let signal = 0.5 * 0.1_f64.powi(2) * scale * w / area;
+    if !signal.is_finite() || signal <= 0. {
+        return (1., 0.);
+    }
+    let mut mass = 0.;
+    let mut coverage = 0.;
+    let mut excess = 0.;
+    let mut support = 0.;
+    let mut pairs = 0.;
+    let groups = rows
+        .chunk_by(|a, b| a.x == b.x)
+        .filter(|g| g.iter().any(two_sided))
+        .map(|group| {
+            let z = group[0].x.ln() / w;
+            let k = (-0.5 * z * z).exp();
+            mass += k;
+            coverage += (-0.5 * (z / 3.).powi(2)).exp();
+            let gap = pair_gap(group);
+            // Require conflicts to exceed the precision already allowed
+            // for these legs. Bound the influence of any single stale pair.
+            if gap > 0. {
+                let noise = group.iter().map(|o| o.noise).fold(0., f64::max);
+                let tick = group.iter().map(|o| o.tick).fold(0., f64::max);
+                pairs += (gap / gap.hypot(tick)).powi(2);
+                support += k * (gap / gap.hypot(noise)).powi(2);
+                excess += k * gap.min(4. * signal);
+            }
+            (group, z, k, gap)
+        })
+        .collect::<Vec<_>>();
+    // Fade the *increment* after scoring, so a coverage change cannot
+    // be amplified by the steep activation of the curvature penalty.
+    let fade = 1. - smoothstep(coverage / (3. * area), 2.5, 3.25);
+    if fade == 0. || mass == 0. {
+        return (1., 0.);
+    }
+    let mass = mass.max(1.);
+    // A couple of isolated dislocations do not establish slice noise.
+    let trust = smoothstep(support / mass, 1. / 16., 3. / 16.) * smoothstep(pairs, 2., 3.);
+    let floor = excess / mass;
+    let mut score = 0.;
+    for (j, &(group, z, k, gap)) in groups.iter().enumerate() {
+        // Half the geometric neighbor spacing, floored at 0.1 widths.
+        let left = if j > 0 {
+            z - groups[j - 1].1
+        } else if groups.len() > 1 {
+            groups[1].1 - z
+        } else {
+            0.
+        };
+        let right = groups.get(j + 1).map_or(left, |g| g.1 - z);
+        let s = signal * (left * right / 0.04).max(1.);
+        if !s.is_finite() {
+            continue;
+        }
+        // A single leg could carry the entire disjoint interval.
+        // The clipped mean also accounts for hidden disagreement where
+        // a wide opposite leg masks the gap.
+        let asynchronous = 2. * trust * gap.max(floor);
+        let risk = group
+            .iter()
+            .filter_map(|o| {
+                let spread = (o.ask?.value() - o.bid?.value() - o.tick).max(0.) / 2.;
+                let u = spread.hypot(asynchronous);
+                Some((u / u.hypot(s)).powi(2) * (s / s.hypot(2. * o.tick)).powi(2))
+            })
+            .fold(1., f64::min);
+        score += k * risk;
+    }
+    (
+        1. + 4. * fade * smoothstep(score / mass, 0.25, 1. / 3.),
+        fade * trust,
+    )
 }
 
 fn atm_width(samples: &[Sample]) -> Option<(f64, f64)> {
@@ -564,7 +699,7 @@ fn delivery_widths(
     let mut pools: Vec<(usize, f64, f64)> = Vec::new();
     let mut observed = Vec::new();
     for (j, (_, samples)) in local.iter().enumerate() {
-        let Some((w, weight)) = atm_width(&samples.rows) else {
+        let Some((w, weight)) = samples.atm else {
             continue;
         };
         observed.push(j);
@@ -1035,175 +1170,4 @@ pub(super) fn weights(
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::ContractSpec;
-    use crate::ExerciseStyle::American;
-    use crate::ExpiryQuotes;
-    use crate::OptionChain;
-    use crate::OptionKind::Call;
-    use crate::OptionKind::Put;
-    use crate::PremiumStyle::FuturesStyle;
-    use crate::PremiumStyle::Upfront;
-    use crate::Quote;
-
-    #[test]
-    fn conflict_limits_neighbor_influence_even_with_a_subnormal_tick() {
-        let errors = [(1., 1.), (20., f64::from_bits(1))];
-        let weights = local_weights(&[(90., 0..1), (100., 1..2)], &errors, |i| [1., 10.][i]);
-        assert!((weights[0] - 15.25 / 16.25).abs() < 1e-15);
-    }
-
-    #[test]
-    fn direct_selection_keeps_executable_pairs_outside_the_listed_otm_range() -> Result<()> {
-        use ResolvedQuoteSelection::All;
-        use ResolvedQuoteSelection::OtmOnly;
-
-        let quotes = vec![
-            Quote::call(80., 20., 21.),
-            Quote::ask_only(Put, 80., 1.),
-            Quote::call(90., 11., 12.),
-            Quote::put(90., 1., 2.),
-            Quote::bid_only(Call, 95., 8.),
-            Quote::bid_only(Put, 95., 3.),
-            Quote::call(110., 1., 2.),
-            Quote::bid_only(Put, 115., 15.),
-            Quote::ask_only(Call, 115., 1.),
-            Quote::put(120., 20., 21.),
-            Quote::ask_only(Put, 130., 31.),
-            Quote::ask_only(Call, 130., 1.),
-        ];
-        let mut expiry = ExpiryQuotes::new(0.25, quotes);
-        expiry.public_forward = Some(100.);
-        for style in [Upfront, FuturesStyle] {
-            let spec = ContractSpec::linear_futures(American, style);
-            let input = OptionChain::new(spec, 0.01, vec![expiry.clone()]);
-            let chain = input.prepare()?;
-            let carry = crate::carry::estimate_carry(&chain, &Default::default())?;
-            let upfront = style == Upfront;
-            assert_eq!(
-                selected_rows(&chain, &carry, QuoteSelection::OtmOnly),
-                [
-                    upfront, true, // 80
-                    true, true, // 90
-                    false, true, // 95
-                    true, // 110
-                    upfront, true,  // 115
-                    false, // 120
-                    false, true, // 130
-                ],
-                "{style:?}"
-            );
-            for selection in [QuoteSelection::ContractDefault, QuoteSelection::All] {
-                assert_eq!(selected_rows(&chain, &carry, selection), [true; 12]);
-            }
-            assert_eq!(
-                listed_ranges(&carry, &chain, &[OtmOnly]),
-                [Some((90., 110.))]
-            );
-            assert_eq!(listed_ranges(&carry, &chain, &[All]), [Some((80., 120.))]);
-        }
-        Ok(())
-    }
-
-    #[test]
-    fn smile_core_stops_at_wide_gaps_and_deserts_without_chopping_half_strikes() -> Result<()> {
-        let mut quotes = Vec::new();
-        let w = 0.08;
-        // Contiguous core around F = 100 from 90 to 112 in steps of 2 (w = 0.08, 1.5*w = 0.12).
-        for k in (90..=112).step_by(2).map(f64::from) {
-            let c = 100.0 * crate::black::normalized_call_from_w(k / 100.0, w * w);
-            let p = c - (100.0 - k);
-            quotes.push(Quote::call(k, (c - 0.05).max(0.05), c + 0.05));
-            quotes.push(Quote::put(k, (p - 0.05).max(0.05), p + 0.05));
-        }
-        // Negative boundary: two unbid intermediate half-strikes (112.5, 113.5) inside a
-        // normal stride before liquid wing strikes (114, 116) must NOT truncate the core.
-        quotes.push(Quote::ask_only(Call, 112.5, 0.40));
-        quotes.push(Quote::ask_only(Call, 113.5, 0.35));
-        quotes.push(Quote::call(114.0, 0.20, 0.30));
-        quotes.push(Quote::call(116.0, 0.15, 0.25));
-        // Positive boundary: multi-step ask-only desert (120, 124) beyond 116 stops
-        // before an isolated far-wing quote at 128.
-        quotes.push(Quote::ask_only(Call, 120.0, 0.15));
-        quotes.push(Quote::ask_only(Call, 124.0, 0.10));
-        quotes.push(Quote::call(128.0, 0.05, 0.10));
-        // Positive boundary on left wing: wide unquoted gap before an isolated put at 50.
-        quotes.push(Quote::put(50.0, 0.05, 0.10));
-
-        let mut expiry = ExpiryQuotes::new(0.25, quotes);
-        expiry.public_forward = Some(100.0);
-        let input = OptionChain::new(
-            ContractSpec::linear_futures(American, Upfront),
-            0.01,
-            vec![expiry],
-        );
-        let chain = input.prepare()?;
-        let carry = crate::carry::estimate_carry(&chain, &Default::default())?;
-        let obs = observations(
-            &chain,
-            &carry,
-            QuoteSelection::OtmOnly,
-            &[ResolvedQuoteSelection::OtmOnly],
-            &SplineConfig::default(),
-        )?;
-        let strikes = obs[0].smile_strikes();
-        let (lo, hi) = obs[0].smile_core(&strikes);
-        let f = carry.f[0];
-        assert!(
-            lo <= (90.0_f64 / f).ln() + 1e-6 && lo > (50.0_f64 / f).ln() + 0.1,
-            "lo={lo}, f={f}"
-        );
-        // Right core bridges across half-strikes 112.5/113.5 to include 114 & 116,
-        // then stops before the isolated 128 across the multi-step ask-only desert.
-        assert!(
-            hi >= (116.0_f64 / f).ln() - 1e-6 && hi < (128.0_f64 / f).ln() - 0.05,
-            "hi={hi}, f={f}"
-        );
-        Ok(())
-    }
-
-    #[test]
-    fn tail_informative_filters_placeholder_asks_while_keeping_normal_wings() -> Result<()> {
-        let quotes = vec![
-            // Placeholder ask (1-tick bid, 30-tick ask -> width 0.29 > 16 * 0.01): excluded.
-            Quote::put(70.0, 0.01, 0.30),
-            // Wide but informative deep-OTM put (width 1.60 <= 16 * 0.20): retained.
-            Quote::put(80.0, 0.20, 1.80),
-            Quote::call(100.0, 3.95, 4.05),
-            Quote::put(100.0, 3.95, 4.05),
-            // Placeholder call ask on right wing: excluded.
-            Quote::call(130.0, 0.01, 0.30),
-            // Informative right-wing call: retained.
-            Quote::call(120.0, 0.20, 1.80),
-        ];
-        let mut expiry = ExpiryQuotes::new(0.25, quotes);
-        expiry.public_forward = Some(100.0);
-        let input = OptionChain::new(
-            ContractSpec::linear_futures(American, Upfront),
-            0.01,
-            vec![expiry],
-        );
-        let chain = input.prepare()?;
-        let carry = crate::carry::estimate_carry(&chain, &Default::default())?;
-        let obs = observations(
-            &chain,
-            &carry,
-            QuoteSelection::OtmOnly,
-            &[ResolvedQuoteSelection::OtmOnly],
-            &SplineConfig::default(),
-        )?;
-        let by_strike = |k: f64| {
-            obs[0]
-                .rows
-                .iter()
-                .find(|o| (o.x * carry.f[0] - k).abs() < 1e-6)
-                .unwrap()
-        };
-        assert!(by_strike(70.0).otm_put.is_none());
-        assert!(by_strike(80.0).otm_put.is_some());
-        assert!(by_strike(130.0).otm_call.is_none());
-        assert!(by_strike(120.0).otm_call.is_some());
-        Ok(())
-    }
-}
+mod tests;

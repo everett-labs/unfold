@@ -267,6 +267,14 @@ pub(super) struct DividendPrior {
 }
 
 type Regularizer = Box<dyn Fn(&[f64]) -> f64 + Send + Sync>;
+pub(super) struct Extrapolated {
+    pub surface: Surface,
+    pub basis: f64,
+    pub change: f64,
+    pub residual: f64,
+    pub cache: TerminalPrices,
+}
+
 #[derive(Default)]
 pub(super) struct Variables<'a> {
     spot: Row,
@@ -278,6 +286,10 @@ pub(super) struct Variables<'a> {
     quotes: Vec<Vec<QuoteModel<'a>>>,
     pairs: Vec<Vec<PairModel>>,
     regularizer: Option<Regularizer>,
+    reg_len: usize,
+    wing_slacks: Vec<(usize, Row)>,
+    reg_solution: Vec<f64>,
+    pub(super) max_extrapolation: f64,
     pub(super) funding_prior: Option<FundingPrior>,
     pub(super) dividend_prior: Option<DividendPrior>,
     pub(super) active_basis: bool,
@@ -300,22 +312,20 @@ impl Variables<'_> {
         }
     }
 
-    fn evaluate(&mut self, x: &[f64], damping: f64, at: &DecodedCarry, carry: &DecodedCarry) {
-        let regularizer = self.regularizer.as_ref().unwrap();
-        self.change = regularizer(x);
-        self.predicted = self.change;
-        for m in self.quotes.iter().flatten() {
-            self.predicted += m.change(m.value + m.movement.eval(x));
-        }
-        for p in self.pairs.iter().flatten() {
-            self.predicted += p.change(p.value + p.movement.eval(x));
-        }
-        let metric = self.metric.iter();
-        let norm2 = metric.map(|(r, w)| w * r.eval(x).powi(2)).sum::<f64>();
-        self.gradient = 2. * damping * norm2.sqrt();
+    pub(in crate::spline_qp) fn record_extrapolation(
+        &mut self,
+        qp: &Qp,
+        solution: &[f64],
+        tol: f64,
+    ) {
+        self.max_extrapolation = qp.max_extrapolation(solution, tol);
+        self.reg_solution = solution[..self.reg_len.min(solution.len())].to_vec();
+    }
 
+    fn eval_regularizer(&self, x: &[f64], at: &DecodedCarry, carry: &DecodedCarry) -> f64 {
+        let regularizer = self.regularizer.as_ref().unwrap();
         if self.free_carry.is_empty() {
-            return;
+            return regularizer(x);
         }
         // Reprice the regularizer at the same physical carry as the quotes.
         let mut actual = x.to_vec();
@@ -332,7 +342,25 @@ impl Variables<'_> {
             };
             actual[column] = delta / scale;
         }
-        self.change = regularizer(&actual);
+        regularizer(&actual)
+    }
+
+    fn evaluate(&mut self, x: &[f64], damping: f64, at: &DecodedCarry, carry: &DecodedCarry) {
+        let regularizer = self.regularizer.as_ref().unwrap();
+        self.change = regularizer(x);
+        self.predicted = self.change;
+        for m in self.quotes.iter().flatten() {
+            self.predicted += m.change(m.value + m.movement.eval(x));
+        }
+        for p in self.pairs.iter().flatten() {
+            self.predicted += p.change(p.value + p.movement.eval(x));
+        }
+        let metric = self.metric.iter();
+        let norm2 = metric.map(|(r, w)| w * r.eval(x).powi(2)).sum::<f64>();
+        self.gradient = 2. * damping * norm2.sqrt();
+        if !self.free_carry.is_empty() {
+            self.change = self.eval_regularizer(x, at, carry);
+        }
     }
 }
 
@@ -989,14 +1017,17 @@ impl<'a> Step<'a> {
 
     fn predicted_rate_change(&self, x: &[f64]) -> f64 {
         let at = self.current.carry();
-        self.rate_change_with(|j| at.d[j].ln() + self.model.discounts[j].eval(x) / at.d[j])
+        self.rate_change_with(self.model.next_basis, |j| {
+            at.d[j].ln() + self.model.discounts[j].eval(x) / at.d[j]
+        })
     }
 
+    #[cfg(test)]
     fn exact_rate_change(&self, trial: &CarryCurve) -> f64 {
-        self.rate_change_with(|j| trial.d[j].ln())
+        self.rate_change_with(self.model.next_basis, |j| trial.d[j].ln())
     }
 
-    fn rate_change_with(&self, next_log_d: impl Fn(usize) -> f64) -> f64 {
+    fn rate_change_with(&self, next_basis: f64, next_log_d: impl Fn(usize) -> f64) -> f64 {
         if self.probe.chain.rate_curve.is_none() {
             return 0.0;
         }
@@ -1005,8 +1036,7 @@ impl<'a> Step<'a> {
         };
         let at = self.current.carry();
         let mut change = if self.model.active_basis {
-            prior.basis_ridge * (self.model.next_basis.powi(2) - self.basis.powi(2))
-                / RATE_DEADBAND.powi(2)
+            prior.basis_ridge * (next_basis.powi(2) - self.basis.powi(2)) / RATE_DEADBAND.powi(2)
         } else {
             0.0
         };
@@ -1022,8 +1052,7 @@ impl<'a> Step<'a> {
             let scale = prior.scales[j];
             let loss =
                 |log_d: f64, b: f64| huber(((log_d + (z + b) * t).abs() / scale - 1.0).max(0.0));
-            change += weight
-                * (loss(next_log_d(j), self.model.next_basis) - loss(at.d[j].ln(), self.basis));
+            change += weight * (loss(next_log_d(j), next_basis) - loss(at.d[j].ln(), self.basis));
         }
         change
     }
@@ -1503,6 +1532,8 @@ impl<'a> Step<'a> {
         pending: &mut Vec<PendingLoss>,
     ) -> Result<()> {
         self.variables(qp)?;
+        self.model.reg_len = qp.num_vars();
+        self.model.wing_slacks = qp.wing_slacks();
         self.model.regularizer = Some(Box::new(qp.regularizer()));
 
         let guard = if qp.coupled { quotes::GUARD } else { 0. };
@@ -1672,6 +1703,15 @@ impl<'a> Step<'a> {
         Ok(())
     }
 
+    pub(in crate::spline_qp) fn record_extrapolation(
+        &mut self,
+        qp: &Qp,
+        solution: &[f64],
+        tol: f64,
+    ) {
+        self.model.record_extrapolation(qp, solution, tol);
+    }
+
     pub(in crate::spline_qp) fn decode(&mut self, x: &[f64]) -> Result<CarryCurve> {
         let at = self.current.carry();
         let before = DecodedCarry::from_curve(at);
@@ -1766,7 +1806,86 @@ impl<'a> Step<'a> {
         Ok(columns)
     }
 
+    pub(super) fn extrapolate(
+        &self,
+        trial: &Surface,
+        alpha: f64,
+        make: &impl Fn(SplineSolution, CarryCurve) -> Surface,
+    ) -> Result<Option<Extrapolated>> {
+        let chain = self.probe.chain;
+        let curves = (0..chain.expiries.len())
+            .map(|j| self.current.curve(j).extrapolate(trial.curve(j), alpha))
+            .collect::<Vec<_>>();
+        for &pair in self.probe.carry.calendar.pairs() {
+            let (i, j) = (pair.earlier(), pair.later());
+            if !violations(&curves[i], &curves[j], GAP).is_empty() {
+                return Ok(None);
+            }
+        }
+        let at = self.current.carry();
+        let before = DecodedCarry::from_curve(at);
+        let after = DecodedCarry::from_curve(trial.carry());
+        let step_vec = |a: &[f64], b: &[f64]| -> Vec<f64> {
+            a.iter()
+                .zip(b)
+                .map(|(&u, &v)| u + alpha * (v - u))
+                .collect()
+        };
+        let raw = DecodedCarry {
+            spot: before.spot + alpha * (after.spot - before.spot),
+            forward: step_vec(&before.forward, &after.forward),
+            discount: step_vec(&before.discount, &after.discount),
+            payments: step_vec(&before.payments, &after.payments),
+        };
+        let times = self.spot.map(|_| at.times.as_slice());
+        let Ok(bounded) = raw.bounded(
+            Some(at),
+            times,
+            !self.carry.allow_negative_rates,
+            self.bounds,
+        ) else {
+            return Ok(None);
+        };
+        let mut x_ext = self
+            .model
+            .reg_solution
+            .iter()
+            .map(|&v| v * alpha)
+            .collect::<Vec<_>>();
+        for (u, excess) in &self.model.wing_slacks {
+            if *u < x_ext.len() {
+                x_ext[*u] = excess.eval(&x_ext).max(0.);
+            }
+        }
+        let reg_change = self.model.eval_regularizer(&x_ext, &before, &bounded);
+        let Ok(carry) = bounded.trial(at, chain) else {
+            return Ok(None);
+        };
+        let next_basis = self.basis + alpha * (self.model.next_basis - self.basis);
+        let candidate = make(SplineSolution::new(curves, &self.probe.observations), carry);
+        let mut cache = TerminalPrices::default();
+        let (change, residual) =
+            self.verify_with(&candidate, reg_change, next_basis, &mut cache)?;
+        Ok(Some(Extrapolated {
+            surface: candidate,
+            basis: next_basis,
+            change,
+            residual,
+            cache,
+        }))
+    }
+
     pub(super) fn verify(&self, trial: &Surface, cache: &mut TerminalPrices) -> Result<(f64, f64)> {
+        self.verify_with(trial, self.model.change, self.model.next_basis, cache)
+    }
+
+    fn verify_with(
+        &self,
+        trial: &Surface,
+        reg_change: f64,
+        next_basis: f64,
+        cache: &mut TerminalPrices,
+    ) -> Result<(f64, f64)> {
         let old = self.current.carry();
         let new = trial.carry();
         let chain = self.probe.chain;
@@ -1862,8 +1981,9 @@ impl<'a> Step<'a> {
             }
             Ok((local_change, local_res, local_cache))
         })?;
-        let mut change =
-            self.model.change + self.exact_rate_change(new) + self.exact_dividend_change(new);
+        let mut change = reg_change
+            + self.rate_change_with(next_basis, |j| new.d[j].ln())
+            + self.exact_dividend_change(new);
         let mut res = 0_f64;
         for (dc, dr, local_cache) in batches {
             change += dc;

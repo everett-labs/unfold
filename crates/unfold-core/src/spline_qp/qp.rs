@@ -170,6 +170,8 @@ pub struct Qp {
     var_expiry: Vec<Option<usize>>,
     hessian: Entries,
     inequalities: Vec<Row>,
+    physical_inequalities: Vec<usize>,
+    wing_slacks: Vec<(usize, Row)>,
     advisory: Vec<Row>,
     reference_cost: f64,
     pub(super) coupled: bool,
@@ -200,9 +202,36 @@ impl Qp {
     pub fn wing_penalty(&mut self, excess: Row, weight: f64) {
         let accepted = excess.const_term + excess.reference_delta;
         self.reference_cost += weight * accepted.max(0.).powi(2);
+        let idx = self.num_vars();
         let u = self.var();
-        self.le(excess, u.clone());
+        self.wing_slacks.push((idx, excess.clone().canonical()));
+        self.slack_le(excess, u.clone());
         self.penalty(u, weight);
+    }
+    pub fn wing_slacks(&self) -> Vec<(usize, Row)> {
+        self.wing_slacks.clone()
+    }
+    /// Largest step multiplier `alpha >= 1` for which `alpha * x` preserves
+    /// every physical inequality (plus any advisory inequality satisfied at `x`)
+    /// within solver feasibility tolerance.
+    pub fn max_extrapolation(&self, x: &[f64], tol: f64) -> f64 {
+        let mut max_alpha = f64::INFINITY;
+        let bound = |row: &Row, max_alpha: &mut f64| {
+            let c = row.const_term;
+            let d = row.eval(x) - c;
+            if d > tol {
+                *max_alpha = max_alpha.min(((tol - c).max(0.)) / d);
+            }
+        };
+        for &idx in &self.physical_inequalities {
+            bound(&self.inequalities[idx], &mut max_alpha);
+        }
+        for row in &self.advisory {
+            if row.eval(x) <= 1e-8 {
+                bound(row, &mut max_alpha);
+            }
+        }
+        max_alpha.max(1.)
     }
     #[cfg(test)]
     pub fn eval_objective(&self, x: &[f64]) -> f64 {
@@ -246,7 +275,11 @@ impl Qp {
         self.linear.push(0.);
         Row::var(self.linear.len() - 1)
     }
+    fn slack_le(&mut self, l: Row, r: Row) {
+        self.inequalities.push((l - r).canonical());
+    }
     pub fn le(&mut self, l: Row, r: Row) {
+        self.physical_inequalities.push(self.inequalities.len());
         self.inequalities.push((l - r).canonical());
     }
     /// Advisory inequality (`l <= r`) that is enforced whenever compatible
@@ -266,6 +299,7 @@ impl Qp {
         } else {
             1.
         };
+        self.physical_inequalities.push(self.inequalities.len());
         self.inequalities.push(row * -scale);
     }
     pub fn cost(&mut self, row: &Row, w: f64) {
@@ -298,14 +332,14 @@ impl Qp {
         for &(i, a) in &r.terms {
             self.hessian.push(i, index, -w * a);
         }
-        self.le(t.clone(), v.clone());
-        self.le(t * -1., v.clone());
+        self.slack_le(t.clone(), v.clone());
+        self.slack_le(t * -1., v.clone());
         self.cost(&v, w);
     }
     pub fn hinge(&mut self, r: Row, w: f64) {
         let (u, v) = self.loss_vars(&r);
-        self.le(r - u.clone(), v.clone());
-        self.le(Row::default(), v.clone());
+        self.slack_le(r - u.clone(), v.clone());
+        self.slack_le(Row::default(), v.clone());
         self.penalty(u, w / 2.);
         self.cost(&v, w);
     }
