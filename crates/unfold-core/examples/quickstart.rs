@@ -55,6 +55,11 @@ fn main() -> unfold_core::Result<()> {
         if let Some(variance) = expiry.total_variance(k)? {
             println!("Total variance at {k} = {variance:.5}");
         }
+        let mf = expiry.model_free_variance()?;
+        println!("Model-free vol = {:.2}%", 100.0 * mf.vol());
+        if let Some(share) = mf.tail_share() {
+            println!("Tail share = {:.2}%", 100.0 * share);
+        }
 
         let dist = expiry.distribution();
         println!("Density at the forward = {:.4}", dist.density(f));
@@ -74,5 +79,9 @@ fn main() -> unfold_core::Result<()> {
 
     let short = fit.surface.interpolate_expiry(45.0 / 365.0)?;
     println!("45-day forward = {:.2}", short.forward());
+    println!(
+        "45-day model-free vol = {:.2}%",
+        100.0 * short.model_free_variance()?.vol()
+    );
     Ok(())
 }

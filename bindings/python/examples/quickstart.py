@@ -37,6 +37,10 @@ def main() -> None:
         print(f"IV at {k} = {iv:.2%}")
     if (variance := e.total_variance(k)) is not None:
         print(f"Total variance at {k} = {variance:.5f}")
+    mf = e.model_free_variance()
+    print(f"Model-free vol = {mf.vol:.2%}")
+    if (share := mf.tail_share) is not None:
+        print(f"Tail share = {share:.2%}")
 
     d = e.distribution
     print(f"Density at the forward = {d.density(e.forward):.4f}")
@@ -52,6 +56,7 @@ def main() -> None:
 
     short = fit.surface.interpolate_expiry(45 / 365)
     print(f"45-day forward = {short.forward:.2f}")
+    print(f"45-day model-free vol = {short.model_free_variance().vol:.2%}")
 
     grid = e.evaluate([95, 100, 105], fields=["iv", "density"])
     for field, column in (("iv", grid["iv"]), ("density", grid["density"])):

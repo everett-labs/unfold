@@ -23,6 +23,8 @@ try {
   const k = 102.5;
   const [callPrice, putPrice] = e.prices([["call", k], ["put", k]]);
   const d = e.distribution();
+  const mf = e.modelFreeVariance();
+  const short = fit.surface.interpolateExpiry(45 / 365);
   console.log({
     forward: e.forward(),
     zeroRate: e.zeroRate(),
@@ -31,6 +33,8 @@ try {
     put: putPrice,
     iv: e.iv(k),
     totalVariance: e.totalVariance(k),
+    modelFreeVol: mf.vol,
+    tailShare: mf.tail_share,
     gridIv: e.evaluate([95, 100, 105]).iv,
     density: d.density(e.forward()),
     cdf90: d.cdf(90),
@@ -39,7 +43,8 @@ try {
     median: d.quantile(0.50),
     mode: d.mode(),
     meanAtOrBelow90: d.condition({ high: 90 }).mean(),
-    forward45d: fit.surface.interpolateExpiry(45 / 365).forward(),
+    forward45d: short.forward(),
+    modelFreeVol45d: short.modelFreeVariance().vol,
   });
 } finally {
   fit.free();

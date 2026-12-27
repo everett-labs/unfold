@@ -63,6 +63,10 @@ fn main() -> unfold_core::Result<()> {
         expiry.iv(k)?;                             // 20.14%
         expiry.total_variance(k)?;                 // 0.01000
 
+        let mf = expiry.model_free_variance()?;
+        mf.vol();                                  // 20.18%
+        mf.tail_share();                           // 15.36%
+
         let dist = expiry.distribution();
         dist.density(f);                           // 0.0396
         dist.cdf(90.0);                            // 15.91%
@@ -75,6 +79,7 @@ fn main() -> unfold_core::Result<()> {
 
     let short = fit.surface.interpolate_expiry(45.0 / 365.0)?;
     short.forward();                               // 99.50
+    short.model_free_variance()?.vol();            // 20.17%
     Ok(())
 }
 ```
@@ -83,7 +88,7 @@ Run [the example](https://github.com/everett-labs/unfold/blob/main/crates/unfold
 
 ## Documentation
 
-- [API reference on docs.rs][docs-url] — `ContractSpec`, `RatePoint`, `DeclaredDividend`, `Distribution`, `CarryCurve`, `CalibrationConfidence`, `SurfaceSnapshot`, `FitConfig`, `Engine::fit_anchored`, `audit_surface`, and `score_quotes`.
+- [API reference on docs.rs][docs-url] — `ContractSpec`, `RatePoint`, `DeclaredDividend`, `ModelFreeVariance`, `Distribution`, `CarryCurve`, `CalibrationConfidence`, `SurfaceSnapshot`, `FitConfig`, `Engine::fit_anchored`, `audit_surface`, and `score_quotes`.
 - [Project overview on GitHub](https://github.com/everett-labs/unfold) — supported contracts, carry and dividends across expiries, and how Unfold works.
 - Other languages — [`unfold-py`](https://pypi.org/project/unfold-py/) (Python) and [`@everett-labs/unfold-js`](https://www.npmjs.com/package/@everett-labs/unfold-js) (JavaScript / TypeScript).
 
