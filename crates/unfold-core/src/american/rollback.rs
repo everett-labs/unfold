@@ -19,6 +19,7 @@ use super::ExerciseTree;
 use super::grid::ExerciseEvent;
 use super::grid::Lattice;
 use super::grid::Step;
+use super::grid::TerminalKnot;
 use crate::black::black_price;
 use crate::black::norm_cdf;
 use crate::chain::OptionKind;
@@ -55,6 +56,20 @@ impl TreePrices {
 }
 
 impl ExerciseTree {
+    // Stopping on one listed date is admissible even when grid spacing or a
+    // step discount bound hides the peak. Use the same variance clock as the tree.
+    pub(super) fn earlier_exercises(
+        &self,
+        kind: OptionKind,
+        strike: f64,
+        sigma: f64,
+    ) -> impl Iterator<Item = (f64, f64)> {
+        self.earlier_variance_times
+            .iter()
+            .zip(&self.floor.earlier)
+            .map(move |(&t, &(f, d))| (t, black_price(kind, f, strike, t, sigma, d)))
+    }
+
     pub fn price(&self, kind: OptionKind, strike: f64, sigma: f64) -> TreePrices {
         let european = black_price(
             kind,
@@ -71,7 +86,10 @@ impl ExerciseTree {
                 .corrected(european, intrinsic),
             None => european.max(intrinsic),
         };
-        let american = american.max(self.floor.value(kind, strike));
+        let american = self
+            .earlier_exercises(kind, strike, sigma)
+            .fold(american, |value, (_, exercise)| value.max(exercise))
+            .max(self.floor.value(kind, strike));
         TreePrices { american, european }
     }
 }
@@ -152,7 +170,33 @@ fn refine(v: &mut [f64], r: f64) {
     v[..=FINE].copy_from_slice(&fine);
 }
 
+impl TerminalKnot {
+    pub(super) fn value(&self, kind: OptionKind, strike: f64, spot: f64, s: f64) -> f64 {
+        let payoff = if s * s <= crate::black::MIN_VARIANCE {
+            kind.intrinsic(spot, strike)
+        } else {
+            black_price(kind, spot, strike, 1.0, s, 1.0)
+        };
+        self.discount * payoff
+    }
+}
+
 impl Lattice {
+    // Exercising at a listed expiry is available only to the American leg.
+    fn with_terminal_exercise(
+        &self,
+        kind: OptionKind,
+        strike: f64,
+        spot: f64,
+        sigma: f64,
+        continuation: f64,
+    ) -> f64 {
+        self.last_knots.iter().fold(continuation, |value, knot| {
+            let s = sigma * (knot.var_fraction * self.variance_dt).sqrt();
+            value.max(knot.value(kind, strike, spot, s))
+        })
+    }
+
     fn rollback(&self, kind: OptionKind, strike: f64, sigma: f64) -> TreePrices {
         if self.fine_steps > 0 {
             return self.refined(kind, strike, sigma);
@@ -176,7 +220,9 @@ impl Lattice {
             let exercise = kind.intrinsic(spot + cash, strike);
             spots[j] = spot;
             european[j] = continuation;
-            american[j] = continuation.max(exercise);
+            american[j] = self
+                .with_terminal_exercise(kind, strike, spot, sigma, continuation)
+                .max(exercise);
         }
 
         // Visit nodes from low to high so both children are still available
@@ -232,7 +278,7 @@ impl Lattice {
             let moves = 2.0 * j as f64 - (width - 1) as f64;
             spots[j] = self.escrowed_spot * (moves * jump).exp();
             european[j] = self.last_continuation(kind, strike, spots[j], last_vol);
-            american[j] = european[j];
+            american[j] = self.with_terminal_exercise(kind, strike, spots[j], sigma, european[j]);
             gaps[j] = kind.intrinsic(spots[j] + cash, strike) - american[j];
         }
         exercise(&mut american, &gaps);

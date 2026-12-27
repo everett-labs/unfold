@@ -15,6 +15,7 @@
 //! Build the recombining grid for S* = spot minus the value of remaining
 //! cash dividends. Restore those dividends whenever exercise is considered.
 
+use super::DriftModel;
 use super::ExerciseTree;
 use super::TreeInputs;
 use crate::carry::CashDividend;
@@ -48,6 +49,14 @@ pub(super) struct Lattice {
     pub last_dt: f64,
     pub last_rate: f64,
     pub last_yield: f64,
+    pub last_knots: Vec<TerminalKnot>,
+}
+
+/// An earlier futures expiry inside the analytic final interval.
+pub(super) struct TerminalKnot {
+    pub time: f64,
+    pub discount: f64,
+    pub var_fraction: f64,
 }
 
 /// Discount and expected growth over a single calendar interval.
@@ -80,13 +89,26 @@ struct Level {
 }
 
 impl Level {
+    fn discount_to(&self, discount: f64) -> f64 {
+        (discount / self.discount.max(MIN_SCALE)).clamp(MIN_STEP_DISCOUNT, MAX_STEP_DISCOUNT)
+    }
+
     /// The same one-step bounds apply at grid dates and off-grid ex-dates.
     fn factors_to(&self, discount: f64, escrowed_forward: f64) -> (f64, f64) {
-        let discount =
-            (discount / self.discount.max(MIN_SCALE)).clamp(MIN_STEP_DISCOUNT, MAX_STEP_DISCOUNT);
+        let discount = self.discount_to(discount);
         let growth = (escrowed_forward / self.escrowed_forward.max(MIN_SCALE))
             .clamp(MIN_STEP_GROWTH, MAX_STEP_GROWTH);
         (discount, growth)
+    }
+}
+
+impl<'a> DriftModel<'a> {
+    fn discount_schedule(self) -> Option<&'a TreeSchedule<'a>> {
+        match self {
+            Self::Spot(curve) => Some(curve),
+            Self::ContinuousSpot => None,
+            Self::Futures { discount_schedule } => discount_schedule,
+        }
     }
 }
 
@@ -101,10 +123,11 @@ impl TreeInputs<'_> {
 
     fn build(mut self, refine: bool) -> ExerciseTree {
         let t = self.maturity;
-        if t <= 1e-10 {
-            self.schedule = None;
-        }
-        let discount = self.discount(t);
+        let discount = if t <= 1e-10 {
+            (-self.rate * t).exp()
+        } else {
+            self.discount(t)
+        };
         self.dividends
             .retain(|d| d.time > 0.0 && d.time < t && d.amount > 0.0);
         let mut pv: f64 = self
@@ -125,7 +148,24 @@ impl TreeInputs<'_> {
             self.yield_rate =
                 self.rate - (self.forward / escrowed_spot).max(1e-12).ln() / t.max(1e-8);
         }
+        let earlier_variance_times = match self.drift {
+            DriftModel::Futures {
+                discount_schedule: Some(curve),
+            } => match self.usable_variance_clock() {
+                Some((_, vars, total)) => vars[1..vars.len() - 1]
+                    .iter()
+                    .map(|v| t * (v / total))
+                    .collect(),
+                None => {
+                    let times = curve.times();
+                    let last = times.partition_point(|&time| time < t);
+                    times[1..last].to_vec()
+                }
+            },
+            _ => Vec::new(),
+        };
         ExerciseTree {
+            earlier_variance_times,
             floor: super::ExerciseFloor::immediate(self.underlying),
             forward: self.forward,
             maturity: t,
@@ -135,7 +175,7 @@ impl TreeInputs<'_> {
     }
 
     fn discount(&self, time: f64) -> f64 {
-        match self.schedule {
+        match self.drift.discount_schedule() {
             Some(curve) => curve.discount(time),
             None => (-self.rate * time).exp(),
         }
@@ -156,6 +196,7 @@ impl TreeInputs<'_> {
             .map(|i| self.node_time(i, 4 * self.steps, variance_dt * 0.25))
             .chain((start..=self.steps).map(|i| self.node_time(i, self.steps, variance_dt)))
             .collect();
+        let n_coarse = self.steps;
         self.steps = times.len() - 1;
         let levels = self.forward_path(&times, escrowed_spot, pv);
         let mut max_log_growth = 0.0_f64;
@@ -164,14 +205,24 @@ impl TreeInputs<'_> {
             let scale = if i < fine_steps { 2.0 } else { 1.0 };
             let (start, end) = (&pair[0], &pair[1]);
             let dt = (end.time - start.time).max(1e-9 * self.maturity);
-            let (discount, growth) = if self.schedule.is_some() {
-                let (discount, growth) = start.factors_to(end.discount, end.escrowed_forward);
-                max_log_growth = max_log_growth.max(scale * growth.ln().abs());
-                (discount, growth)
-            } else {
-                let drift = (self.rate - self.yield_rate) * dt;
-                max_log_growth = max_log_growth.max(scale * drift.abs());
-                ((-self.rate * dt).exp(), drift.exp())
+            let (discount, growth) = match self.drift {
+                DriftModel::Spot(_) => {
+                    let (discount, growth) = start.factors_to(end.discount, end.escrowed_forward);
+                    max_log_growth = max_log_growth.max(scale * growth.ln().abs());
+                    (discount, growth)
+                }
+                DriftModel::ContinuousSpot => {
+                    let drift = (self.rate - self.yield_rate) * dt;
+                    max_log_growth = max_log_growth.max(scale * drift.abs());
+                    ((-self.rate * dt).exp(), drift.exp())
+                }
+                DriftModel::Futures { discount_schedule } => {
+                    let discount = match discount_schedule {
+                        Some(_) => start.discount_to(end.discount),
+                        None => (-self.rate * dt).exp(),
+                    };
+                    (discount, 1.0)
+                }
             };
             steps.push(Step {
                 time: start.time,
@@ -187,12 +238,19 @@ impl TreeInputs<'_> {
         // The final interval uses analytic Black–Scholes continuation.
         let last = self.steps - 1;
         let last_dt = (times[self.steps] - times[last]).max(1e-9 * self.maturity);
-        let (last_rate, last_yield) = if self.schedule.is_some() {
-            let rate = -steps[last].discount.ln() / last_dt;
-            (rate, rate - steps[last].growth.ln() / last_dt)
-        } else {
-            (self.rate, self.yield_rate)
+        let step_rate = || -steps[last].discount.ln() / last_dt;
+        let (last_rate, last_yield) = match self.drift {
+            DriftModel::Spot(_) => {
+                let rate = step_rate();
+                (rate, rate - steps[last].growth.ln() / last_dt)
+            }
+            DriftModel::ContinuousSpot => (self.rate, self.yield_rate),
+            DriftModel::Futures { discount_schedule } => {
+                let rate = discount_schedule.map_or(self.rate, |_| step_rate());
+                (rate, rate)
+            }
         };
+        let last_knots = self.terminal_knots(&levels[last], n_coarse, last_dt);
         if !self.dividends.is_empty() {
             self.add_dividends(&levels, &mut steps, pv);
         }
@@ -211,7 +269,49 @@ impl TreeInputs<'_> {
             last_dt,
             last_rate,
             last_yield,
+            last_knots,
         }
+    }
+
+    /// Every exercise date must use the same clock as the grid, including
+    /// when cumulative variance is too small to invert reliably.
+    fn usable_variance_clock(&self) -> Option<(&[f64], &[f64], f64)> {
+        let (times, variances) = self.variance_clock?;
+        let total = *variances.last()?;
+        (times.len() >= 2 && total > 1e-12).then_some((times, variances, total))
+    }
+
+    fn terminal_knots(&self, start: &Level, n_coarse: usize, last_dt: f64) -> Vec<TerminalKnot> {
+        let DriftModel::Futures {
+            discount_schedule: Some(curve),
+        } = self.drift
+        else {
+            return Vec::new();
+        };
+        let clock = self.usable_variance_clock();
+        let times = curve.times();
+        let first = times.partition_point(|&t| t <= start.time + EX_DATE_TOL);
+        times
+            .iter()
+            .enumerate()
+            .skip(first)
+            .take_while(|&(_, &t)| t < self.maturity - EX_DATE_TOL)
+            .map(|(i, &time)| {
+                let fraction = match clock {
+                    Some((_, variances, total)) => {
+                        // Front refinement leaves one full coarse variance step at the back.
+                        let previous = total * (1.0 - 1.0 / n_coarse as f64);
+                        (variances[i] - previous) / (total - previous)
+                    }
+                    None => (time - start.time) / last_dt,
+                };
+                TerminalKnot {
+                    time,
+                    discount: start.discount_to(curve.discount(time)),
+                    var_fraction: fraction.clamp(0.0, 1.0),
+                }
+            })
+            .collect()
     }
 
     /// Space nodes equally in cumulative ATM variance when a clock is
@@ -220,16 +320,13 @@ impl TreeInputs<'_> {
         if i == 0 {
             return 0.0;
         }
-        if let Some((times, variances)) = self.variance_clock {
-            let total = variances.last().copied().unwrap_or(0.0);
-            if times.len() >= 2 && total > 1e-12 {
-                if i == n {
-                    return self.maturity;
-                }
-                return interp_clamped((i as f64 / n as f64) * total, variances, times);
-            }
+        let Some((times, variances, total)) = self.usable_variance_clock() else {
+            return i as f64 * dt;
+        };
+        if i == n {
+            return self.maturity;
         }
-        i as f64 * dt
+        interp_clamped((i as f64 / n as f64) * total, variances, times)
     }
 
     fn escrowed_forward(&self, curve: &TreeSchedule<'_>, time: f64, discount: f64, pv: f64) -> f64 {
@@ -243,24 +340,22 @@ impl TreeInputs<'_> {
         let mut levels: Vec<_> = times
             .iter()
             .map(|&time| {
-                if let Some(curve) = self.schedule {
-                    let discount = curve.discount(time);
-                    let escrowed_forward = self.escrowed_forward(curve, time, discount, pv);
-                    Level {
-                        time,
-                        discount,
-                        escrowed_forward,
-                    }
-                } else {
-                    Level {
-                        time,
-                        discount: 1.0,
-                        escrowed_forward: escrowed_spot,
-                    }
+                let discount = self
+                    .drift
+                    .discount_schedule()
+                    .map_or(1.0, |curve| curve.discount(time));
+                let escrowed_forward = match self.drift {
+                    DriftModel::Spot(curve) => self.escrowed_forward(curve, time, discount, pv),
+                    _ => escrowed_spot,
+                };
+                Level {
+                    time,
+                    discount,
+                    escrowed_forward,
                 }
             })
             .collect();
-        if self.schedule.is_some() {
+        if let DriftModel::Spot(_) = self.drift {
             levels[0].escrowed_forward = escrowed_spot;
             let end = levels[self.steps].escrowed_forward;
             if self.forward > 0.0 && end > 0.0 {
@@ -277,9 +372,9 @@ impl TreeInputs<'_> {
         self.dividends
             .iter()
             .filter(|d| d.time > time)
-            .map(|d| match self.schedule {
-                Some(curve) => d.amount * curve.discount(d.time) / discount.max(1e-12),
-                None => d.amount * (-self.rate * (d.time - time)).exp(),
+            .map(|d| match self.drift {
+                DriftModel::Spot(curve) => d.amount * curve.discount(d.time) / discount.max(1e-12),
+                _ => d.amount * (-self.rate * (d.time - time)).exp(),
             })
             .sum()
     }
@@ -298,7 +393,7 @@ impl TreeInputs<'_> {
                 continue;
             }
             let at_event = self.discount(d.time).max(1e-12);
-            let (discount, growth) = if let Some(curve) = self.schedule {
+            let (discount, growth) = if let DriftModel::Spot(curve) = self.drift {
                 let mut forward = self.escrowed_forward(curve, d.time, at_event, pv);
                 if self.forward > 0.0 {
                     let t = self.maturity;
@@ -327,16 +422,17 @@ impl TreeInputs<'_> {
     /// Preserve exercise opportunities at interior carry-schedule knots that
     /// fall strictly between variance-spaced tree nodes.
     fn add_schedule_knots(&self, levels: &[Level], steps: &mut [Step], pv: f64) {
-        let Some(curve) = self.schedule else {
+        let Some(curve) = self.drift.discount_schedule() else {
             return;
         };
         let nodes = &levels[..self.steps];
         let cutoff = steps[steps.len() - 1].time;
-        let terminal = if self.forward > 0.0 {
-            let t = self.maturity;
-            self.escrowed_forward(curve, t, curve.discount(t), pv)
-        } else {
-            0.0
+        let terminal = match self.drift {
+            DriftModel::Spot(_) if self.forward > 0.0 => {
+                let t = self.maturity;
+                self.escrowed_forward(curve, t, curve.discount(t), pv)
+            }
+            _ => 0.0,
         };
         for &time in curve.times() {
             if !(time > EX_DATE_TOL && time < cutoff - EX_DATE_TOL) {
@@ -357,12 +453,18 @@ impl TreeInputs<'_> {
             {
                 continue;
             }
-            let at_event = self.discount(time).max(1e-12);
-            let mut forward = self.escrowed_forward(curve, time, at_event, pv);
-            if self.forward > 0.0 && terminal > 0.0 {
-                forward *= (self.forward / terminal).powf(time / self.maturity);
-            }
-            let (discount, growth) = start.factors_to(at_event, forward);
+            let at_event = curve.discount(time);
+            let (discount, growth) = match self.drift {
+                DriftModel::Spot(_) => {
+                    let at_event = at_event.max(MIN_SCALE);
+                    let mut forward = self.escrowed_forward(curve, time, at_event, pv);
+                    if self.forward > 0.0 && terminal > 0.0 {
+                        forward *= (self.forward / terminal).powf(time / self.maturity);
+                    }
+                    start.factors_to(at_event, forward)
+                }
+                _ => (start.discount_to(at_event), 1.0),
+            };
             let pv_rem = if pv > 0.0 {
                 self.remaining_pv(time, at_event)
             } else {

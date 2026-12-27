@@ -466,8 +466,12 @@ impl Surface {
                 bail!(UnfoldError::invalid_input("invalid variance clock"));
             }
         }
-        if !self.tree_variances.iter().all(|v| v.is_finite()) {
-            bail!(UnfoldError::invalid_input("invalid tree variance clock"));
+        for clock in &self.tree_clocks {
+            if !clock.variances.iter().all(|v| v.is_finite())
+                || !clock.variances.windows(2).all(|p| p[0] < p[1])
+            {
+                bail!(UnfoldError::invalid_input("invalid tree variance clock"));
+            }
         }
         Ok(())
     }

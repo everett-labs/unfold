@@ -17,6 +17,7 @@
 use approx::assert_abs_diff_eq;
 
 use super::refine;
+use crate::american::DriftModel;
 use crate::american::ExerciseTree;
 use crate::american::TreeInputs;
 use crate::american::grid::FINE;
@@ -50,7 +51,9 @@ fn refined_root_keeps_both_american_children_and_the_european_control() {
         rate,
         yield_rate: rate,
         dividends: vec![],
-        schedule: None,
+        drift: DriftModel::Futures {
+            discount_schedule: None,
+        },
         variance_clock: None,
         steps,
     };
@@ -98,7 +101,7 @@ fn cash_at_a_front_substep_or_join_is_paid_exactly_once() {
                 rate,
                 yield_rate: 0.0,
                 dividends: vec![CashDividend { time, amount: 10.0 }],
-                schedule: None,
+                drift: DriftModel::ContinuousSpot,
                 variance_clock: None,
                 steps: 75,
             }
@@ -149,7 +152,7 @@ fn off_grid_carry_schedule_knot_preserves_exercise_value() {
             rate: -discount_end.ln(),
             yield_rate: 0.0,
             dividends: vec![],
-            schedule: Some(&schedule),
+            drift: DriftModel::Spot(&schedule),
             variance_clock: None,
             steps: 75,
         };
@@ -187,7 +190,7 @@ fn negative_rates_reverse_early_exercise_and_stay_smooth() {
             rate,
             yield_rate: 0.0,
             dividends: vec![],
-            schedule: None,
+            drift: DriftModel::ContinuousSpot,
             variance_clock: None,
             steps,
         };
@@ -290,7 +293,7 @@ fn refined_tree_smooths_strike_slopes_and_step_parity_across_regimes() {
                 rate,
                 yield_rate: q,
                 dividends,
-                schedule: None,
+                drift: DriftModel::ContinuousSpot,
                 variance_clock: None,
                 steps,
             };

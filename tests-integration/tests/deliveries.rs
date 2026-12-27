@@ -17,6 +17,7 @@
 use approx::assert_abs_diff_eq;
 use approx::assert_abs_diff_ne;
 use tests_integration::TestResult;
+use tests_integration::reference_american_futures;
 use tests_integration::reference_call;
 use unfold_core::CarryQuery;
 use unfold_core::ContractSpec;
@@ -392,6 +393,147 @@ fn unnamed_futures_roll_by_label_without_reusing_a_maturity() -> TestResult {
     let unanchored = atm(&engine.fit(&next)?.surface, 1)?;
     assert!(high_b - low_b > next.tick);
     assert_abs_diff_eq!([low_c, high_c], [unanchored; 2], epsilon = 0.25 * next.tick);
+    Ok(())
+}
+
+fn american_book(delivery: &str, t: f64, f: f64, vol: f64, rate: f64) -> ExpiryQuotes {
+    let mut book = ExpiryQuotes::new(t, Vec::new());
+    book.delivery = Some(delivery.into());
+    book.public_forward = Some(f);
+    for offset in -4..=4 {
+        let k = f + 2.0 * f64::from(offset);
+        for kind in [Call, Put] {
+            let quote = if kind == Call {
+                Quote::call
+            } else {
+                Quote::put
+            };
+            let mid = reference_american_futures(kind, f, k, rate, vol, t / 400., 400);
+            book.quotes.push(quote(k, mid - 0.02, mid + 0.02));
+        }
+    }
+    book
+}
+
+fn interleaved_american_chain() -> OptionChain {
+    OptionChain::new(
+        ContractSpec::linear_futures(American, Upfront),
+        0.01,
+        vec![
+            american_book("A", 0.25, 100., 0.20, 0.01),
+            american_book("B", 0.50, 160., 0.45, 0.055),
+            american_book("A", 1.00, 100., 0.16, 0.04),
+        ],
+    )
+}
+
+#[test]
+fn interleaving_leaves_american_delivery_prices_unchanged() -> unfold_core::Result<()> {
+    let mut input = interleaved_american_chain();
+    let joint = unfold(&input)?.surface;
+    input.expiries.remove(1);
+    let alone = unfold(&input)?.surface;
+    let rates = joint.carry().zero_rates().unwrap();
+    assert!(rates[1] > rates[0] + 0.01, "rates={rates:?}");
+    let contracts: Vec<_> = input.expiries[0]
+        .quotes
+        .iter()
+        .map(|q| (q.kind, q.strike))
+        .collect();
+    for steps in [75, 200] {
+        let prices = |s: &Surface, j: usize| {
+            let expiry = s.expiry(j).unwrap();
+            let pricer = expiry.pricer().with_min_tree_steps(steps)?;
+            pricer.prices(&contracts)
+        };
+        let near = prices(&joint, 0)?;
+        let far = prices(&joint, 2)?;
+        assert_eq!(near, prices(&alone, 0)?, "A1 at {steps} steps");
+        assert_eq!(far, prices(&alone, 1)?, "A2 at {steps} steps");
+        for ((q, a), b) in input.expiries[0].quotes.iter().zip(near).zip(far) {
+            assert!(b >= a, "{steps} steps {q:?} near={a} far={b}");
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn american_snapshots_restore_interleaved_delivery_prices() -> unfold_core::Result<()> {
+    let input = interleaved_american_chain();
+    let original = unfold(&input)?.surface;
+    let restored = Surface::from_snapshot(original.to_snapshot())?;
+    for (j, book) in input.expiries.iter().enumerate() {
+        let contracts: Vec<_> = book.quotes.iter().map(|q| (q.kind, q.strike)).collect();
+        for steps in [75, 200] {
+            let prices = |s: &Surface| {
+                s.expiry(j)
+                    .unwrap()
+                    .pricer()
+                    .with_min_tree_steps(steps)?
+                    .prices(&contracts)
+            };
+            assert_eq!(
+                prices(&original)?,
+                prices(&restored)?,
+                "expiry {j} at {steps} steps"
+            );
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn standalone_futures_keep_flat_carry() -> unfold_core::Result<()> {
+    let mut input = OptionChain::new(
+        ContractSpec::linear_futures(American, Upfront),
+        0.01,
+        vec![american_book("A", 0.5, 100., 0.20, 0.05)],
+    );
+    let single = unfold(&input)?.surface;
+    input.expiries[0].delivery = None;
+    let unnamed = unfold(&input)?.surface;
+    for kind in [Call, Put] {
+        let price = single.expiry(0).unwrap().price(kind, 100.)?;
+        assert_eq!(
+            price,
+            unnamed.expiry(0).unwrap().price(kind, 100.)?,
+            "{kind:?}"
+        );
+        let reference = reference_american_futures(kind, 100., 100., 0.05, 0.20, 0.5 / 1600., 1600);
+        assert_abs_diff_eq!(price, reference, epsilon = 0.03);
+        assert!(
+            price
+                > single
+                    .expiry(0)
+                    .unwrap()
+                    .pricer()
+                    .european_price(kind, 100.)?,
+            "{kind:?} price={price}"
+        );
+    }
+
+    Ok(())
+}
+
+#[test]
+fn margined_delivery_has_no_exercise_premium() -> unfold_core::Result<()> {
+    let mut margin = chain(vec![
+        expiry(0.25, 3., Some("A")),
+        expiry(0.5, 4., Some("A")),
+    ]);
+    margin.spec = ContractSpec::linear_futures(American, FuturesStyle);
+    let surface = unfold(&margin)?.surface;
+    for e in surface.expiries() {
+        for k in [95., 100., 105.] {
+            for kind in [Call, Put] {
+                assert_abs_diff_eq!(
+                    e.pricer().early_exercise_premium(kind, k)?,
+                    0.,
+                    epsilon = 1e-10
+                );
+            }
+        }
+    }
     Ok(())
 }
 
