@@ -15,6 +15,7 @@
 //! Expiry interpolation, carry curve columns and implied discrete dividends.
 
 use approx::assert_abs_diff_eq;
+use serde_json::json;
 use tests_integration::load_fixture;
 use tests_integration::reference_call;
 use tests_integration::spot;
@@ -124,6 +125,113 @@ fn interpolation_preserves_listed_carry_columns() -> Result<()> {
             }
         }
     }
+    Ok(())
+}
+
+fn triangular_surface(surface: &Surface) -> Result<Surface> {
+    let mut snapshot = serde_json::to_value(surface.to_snapshot()).unwrap();
+    snapshot["expiries"].as_array_mut().unwrap().truncate(1);
+    let row = &mut snapshot["expiries"][0];
+    // Density min(x, 2-x) on [0, 2]. The put x^3/6 joins the spline at 1/4
+    // with mass 1/32 and matches the call (2-x)^3/6 at the forward.
+    row["breakpoints"] = json!([0.25, 0.5, 1., 1.5, 2.]);
+    row["controls"] = json!([289. / 384., 43. / 64., 7. / 16., 1. / 8., 0., 0., 0.]);
+    row["left_tail_alpha"] = json!(3.);
+    row["left_tail_put"] = json!(0.25_f64.powi(3) / 6.);
+    row["right_tail_lambda"] = json!(4.);
+    Surface::from_snapshot(serde_json::from_value(snapshot).unwrap())
+}
+
+#[test]
+fn short_expiries_recenter_log_returns_at_tiny_maturities() -> Result<()> {
+    let event = audited_surface(&load_fixture("ext_bimodal_event"))?;
+    let triangle = triangular_surface(&event)?;
+    let fitted = triangle.expiry(0).unwrap().distribution().normalized();
+    assert_abs_diff_eq!(fitted.cdf(0.25), 1. / 32., epsilon = 1e-14);
+    for surface in [triangle, event] {
+        let first = surface.expiry(0).unwrap();
+        let t0 = first.maturity();
+        let variance = first.distribution().log_returns().moments()?.variance;
+        for s in [1e-3, 1e-7, 1e-10, 1e-13, 1e-17] {
+            let t = t0 * s * s;
+            let short = surface.interpolate_expiry(t)?;
+            let dist = short.distribution();
+            let returns = dist.log_returns();
+            let mean = returns.mean()? / s;
+            let rate = returns.moments()?.variance / t;
+            let cdf = dist.cdf(short.forward());
+            // The linear term in log E[Z^s] cancels, leaving half the log variance at second order.
+            assert_abs_diff_eq!(mean, -0.5 * s * variance, epsilon = s * s + 1e-12);
+            assert_abs_diff_eq!(rate, variance / t0, epsilon = 1e-10);
+            assert!(0.3 < cdf && cdf < 0.7, "s={s}, cdf={cdf}");
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn contracted_triangle_preserves_the_downside_across_the_wing_join() -> Result<()> {
+    let surface = triangular_surface(&audited_surface(&load_fixture("ext_bimodal_event"))?)?;
+    let first = surface.expiry(0).unwrap();
+    let variance = first.distribution().log_returns().moments()?.variance;
+    let s = 1e-17;
+    let short = surface.interpolate_expiry(first.maturity() * s * s)?;
+    let dist = short.distribution();
+    let f = short.forward();
+    let cdf = dist.cdf(f);
+    // Below the forward the original CDF is x^2/2, including the entire
+    // power wing. After contraction the conditional log CDF is exp(2y/s).
+    let downside = dist.condition(..f)?.log_returns();
+    assert_abs_diff_eq!(downside.mean()? / s, -0.5, epsilon = 1e-12);
+    let p = 0.01_f64;
+    assert_abs_diff_eq!(
+        downside.quantile(p).unwrap() / s,
+        p.ln() / 2.,
+        epsilon = 1e-12
+    );
+    assert_abs_diff_eq!(
+        dist.log_returns().quantile(p * cdf).unwrap() / s,
+        p.ln() / 2.,
+        epsilon = 1e-12
+    );
+    assert_abs_diff_eq!(
+        dist.log_returns().density(0.) * s,
+        2. * cdf,
+        epsilon = 1e-12
+    );
+    assert_abs_diff_eq!(
+        short.european_price(Put, f)? / short.prepaid_forward().unwrap() / s,
+        cdf / (2. + s),
+        epsilon = 1e-12
+    );
+    assert_abs_diff_eq!(
+        dist.normalized().moments()?.variance / (s * s),
+        variance,
+        epsilon = 1e-12
+    );
+    Ok(())
+}
+
+#[test]
+fn short_expiry_rejects_overflowing_wing_exponent() -> Result<()> {
+    let surface = audited_surface(&load_fixture("ext_bimodal_event"))?;
+    let mut snapshot = serde_json::to_value(surface.to_snapshot()).unwrap();
+    snapshot["expiries"].as_array_mut().unwrap().truncate(1);
+    let row = &mut snapshot["expiries"][0];
+    // A steep, empty wing leaves the spline intact while allowing k / s to overflow.
+    row["left_tail_alpha"] = 1e150.into();
+    row["left_tail_put"] = 0.0.into();
+    let surface = Surface::from_snapshot(serde_json::from_value(snapshot).unwrap())?;
+    let tiny = surface.interpolate_expiry(1e-310)?;
+    let cdf = tiny.distribution().cdf(tiny.forward());
+    assert!(0.3 < cdf && cdf < 0.7, "cdf={cdf}");
+    assert_eq!(
+        surface
+            .interpolate_expiry(f64::from_bits(1))
+            .unwrap_err()
+            .kind(),
+        ErrorKind::SolverFailure
+    );
     Ok(())
 }
 
