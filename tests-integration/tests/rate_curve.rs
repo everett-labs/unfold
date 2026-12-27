@@ -21,6 +21,8 @@ use tests_integration::reference_call;
 use tests_integration::spot::DT;
 use tests_integration::spot::RATE;
 use tests_integration::spot::spot_book;
+use unfold_core::ConfidenceLevel;
+use unfold_core::ConfidenceReason;
 use unfold_core::ContractSpec;
 use unfold_core::DeclaredDividend;
 use unfold_core::Engine;
@@ -1324,8 +1326,120 @@ fn otm_only_excluded_tick_preserves_declared_spot_dividend_decision() -> Result<
     assert_eq!(baseline.surface.carry().dividends().unwrap().len(), 0);
     assert_eq!(excluded.surface.carry().dividends().unwrap().len(), 0);
     assert_same_discount_and_prices(&baseline, &excluded, 0, &[96., 100., 104.])?;
+    let base = &baseline.diagnostics.confidence;
+    let with_itm = &excluded.diagnostics.confidence;
+    assert_eq!(base.level, ConfidenceLevel::Informational);
+    assert!(
+        base.reasons
+            .contains(&ConfidenceReason::DividendDisagreement)
+    );
+    assert_eq!(with_itm.level, base.level);
+    assert_eq!(with_itm.reasons, base.reasons);
+    // The public gap still uses the minimum tick across the entire chain.
+    assert_abs_diff_eq!(
+        with_itm.max_dividend_gap_ticks.unwrap() * 0.01,
+        base.max_dividend_gap_ticks.unwrap() * chain.tick,
+        epsilon = 1e-10
+    );
     let dividends = selected.surface.carry().dividends().unwrap();
     assert_eq!(dividends.len(), 1);
     assert_abs_diff_eq!(dividends[0].estimated_cash, 0.9, epsilon = 0.02);
+    Ok(())
+}
+
+#[test]
+fn unpaired_deep_itm_tick_cannot_escalate_dividend_disagreement() -> Result<()> {
+    let mut chain = spot_book(&[40], &[], 0.);
+    chain.spot_ref = Some(100.);
+    chain.tick = 0.25;
+    chain.declared_dividends = vec![DeclaredDividend::cash(10. * DT, 0.9)];
+    let mut with_itm = chain.clone();
+    let mut itm = Quote::call(80., 19.75, 20.25);
+    itm.tick = Some(0.01);
+    with_itm.expiries[0].quotes.push(itm);
+
+    for quote_selection in [QuoteSelection::ContractDefault, QuoteSelection::All] {
+        let cfg = FitConfig {
+            quote_selection,
+            ..Default::default()
+        };
+        for book in [&chain, &with_itm] {
+            let fit = unfold_with(book, &cfg)?;
+            assert_audit_passed(&fit);
+            let conf = &fit.diagnostics.confidence;
+            assert_eq!(conf.dividend_disagreement, [0]);
+            assert_eq!(
+                conf.level,
+                ConfidenceLevel::Informational,
+                "{quote_selection:?}"
+            );
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn otm_only_excluded_spreads_cannot_mask_dividend_disagreement() -> Result<()> {
+    let mut chain = spot_book(&[40], &[], 0.);
+    chain.spot_ref = Some(100.);
+    chain.declared_dividends = vec![DeclaredDividend::cash(10. * DT, 0.9)];
+    let cfg = FitConfig {
+        quote_selection: QuoteSelection::OtmOnly,
+        ..Default::default()
+    };
+    let mut with_itm = chain.clone();
+    // Shallow unpaired ITM calls outnumber the live spreads near the forward.
+    with_itm.expiries[0]
+        .quotes
+        .extend((1..=32).map(|i| Quote::call(98. + f64::from(i) * 0.01, 2.5, 3.5)));
+    for book in [&chain, &with_itm] {
+        let fit = unfold_with(book, &cfg)?;
+        assert_audit_passed(&fit);
+        let conf = &fit.diagnostics.confidence;
+        assert_eq!(conf.dividend_disagreement, [0]);
+        assert_eq!(conf.level, ConfidenceLevel::Investigate);
+    }
+    Ok(())
+}
+
+#[test]
+fn otm_only_selected_tick_escalates_unsupported_dividend() -> Result<()> {
+    // With no actual payment, the declaration stays wrong even at finer resolution.
+    let mut chain = spot_book(&[40], &[], 0.);
+    chain.expiries[0]
+        .quotes
+        .retain(|q| q.kind != Call || q.strike != 96.);
+    chain.spot_ref = Some(100.);
+    chain.tick = 0.25;
+    chain.declared_dividends = vec![DeclaredDividend::cash(10. * DT, 0.9)];
+    let cfg = FitConfig {
+        quote_selection: QuoteSelection::OtmOnly,
+        ..Default::default()
+    };
+    let coarse = unfold_with(&chain, &cfg)?;
+    assert_audit_passed(&coarse);
+    let base = &coarse.diagnostics.confidence;
+    assert_eq!(base.dividend_disagreement, [0]);
+    assert_eq!(base.level, ConfidenceLevel::Informational);
+    // The unpaired OTM put and the ITM call in a live pair both count.
+    for (kind, strike) in [(Put, 96.), (Call, 98.)] {
+        let mut selected = chain.clone();
+        selected.expiries[0]
+            .quotes
+            .iter_mut()
+            .find(|q| q.kind == kind && q.strike == strike)
+            .unwrap()
+            .tick = Some(0.01);
+        let fine = unfold_with(&selected, &cfg)?;
+        assert_audit_passed(&fine);
+        let conf = &fine.diagnostics.confidence;
+        assert_eq!(conf.dividend_disagreement, [0]);
+        assert_eq!(conf.reasons, base.reasons);
+        assert_eq!(
+            conf.level,
+            ConfidenceLevel::Investigate,
+            "{kind:?} {strike}"
+        );
+    }
     Ok(())
 }

@@ -21,6 +21,7 @@ use serde::Serialize;
 
 use crate::audit::AuditReport;
 use crate::carry::CarryCurve;
+use crate::carry::CarrySource;
 use crate::carry::log_discount_between;
 use crate::chain::OptionChain;
 use crate::chain::OptionKind;
@@ -70,7 +71,8 @@ pub enum ConfidenceLevel {
 #[serde(rename_all = "snake_case")]
 #[non_exhaustive]
 pub enum ConfidenceReason {
-    /// One or more expiries without a published forward had sparse or wide parity pairs.
+    /// One or more expiries fell back to spot or had weak parity evidence without an active
+    /// published forward.
     WeakForward,
     /// One or more upfront linear expiries had weak strike leverage for discount estimation.
     WeakDiscount,
@@ -282,7 +284,7 @@ pub(crate) fn assess(
     }
 
     let (dividend_disagreement, max_dividend_gap_ticks, severe_dividend) =
-        assess_dividend_disagreement(chain, carry);
+        assess_dividend_disagreement(chain, surface);
     if !dividend_disagreement.is_empty() {
         reasons.push(ConfidenceReason::DividendDisagreement);
     }
@@ -738,7 +740,7 @@ fn assess_carry_identification(
     let mut weak_forwards = Vec::new();
     let mut weak_discounts = Vec::new();
 
-    for (expiry_index, expiry) in chain.expiries.iter().enumerate() {
+    for (expiry_index, &source) in carry.sources().iter().enumerate() {
         let forward = carry.forwards()[expiry_index];
         let mut info = 0.0_f64;
         let mut leverage = 0.0_f64;
@@ -780,7 +782,16 @@ fn assess_carry_identification(
             }
         }
 
-        if info < 2.0 && expiry.public_forward.is_none() {
+        let active_public_forward = match source {
+            CarrySource::PublicForward => true,
+            CarrySource::JointFit {
+                public_forward_weight,
+                ..
+            } => public_forward_weight.is_some_and(|weight| weight > 0.0),
+            _ => false,
+        };
+        // Screened pairs can still contribute to raw information even when carry rejected them.
+        if source == CarrySource::SpotReference || (info < 2.0 && !active_public_forward) {
             weak_forwards.push(expiry_index);
         }
         if upfront_linear && leverage < 2.0 {
@@ -840,7 +851,7 @@ fn assess_rate_disagreement(
 
 fn assess_dividend_disagreement(
     chain: &PreparedChain<'_>,
-    carry: &CarryCurve,
+    surface: &Surface,
 ) -> (Vec<usize>, Option<f64>, bool) {
     let has_declared_amount = chain.expiries.iter().any(|expiry| {
         expiry
@@ -851,6 +862,7 @@ fn assess_dividend_disagreement(
     if !has_declared_amount {
         return (Vec::new(), None, false);
     }
+    let carry = surface.carry();
     let (Some(pv_steps), Some(discounts), Some(spot)) = (
         carry.dividend_pv_steps(),
         carry.discount_factors(),
@@ -886,17 +898,25 @@ fn assess_dividend_disagreement(
         }
         max_gap_ticks = max_gap_ticks.max(saturating_non_neg(gap_pv / chain_tick));
 
-        let local_tick = chain.rows[expiry.rows.clone()]
-            .iter()
+        // Use the same evidence for tick and spread. Keep both legs of live pairs and
+        // exclude unpaired deep ITM quotes that receive zero reliability in the fit.
+        let rows = &chain.rows[expiry.rows.clone()];
+        let forward = carry.forwards()[expiry_index];
+        let selection = surface.resolved_quote_selection()[expiry_index];
+        let eligible = rows.iter().filter(|row| {
+            let x = row.strike / forward;
+            let unpaired_deep_itm = !chain.spec.is_futures_style_margin()
+                && row.opposite.is_none()
+                && row.kind.is_itm_beyond(x, 0.03);
+            !unpaired_deep_itm && (selection.includes(row.kind, x) || chain.has_parity_pair(row))
+        });
+        let local_tick = eligible
+            .clone()
             .map(|row| row.tick)
             .reduce(f64::min)
+            .or_else(|| rows.iter().map(|row| row.tick).reduce(f64::min))
             .unwrap_or(chain_tick);
-        let local_spread = local_atm_spread(
-            chain,
-            expiry_index,
-            carry.forwards()[expiry_index],
-            local_tick,
-        );
+        let local_spread = local_atm_spread(eligible, forward, local_tick);
         let deadband = (2.0 * local_tick)
             .max(0.0005 * spot)
             .max(0.05 * target_pv)
@@ -917,15 +937,13 @@ fn assess_dividend_disagreement(
     )
 }
 
-fn local_atm_spread(
-    chain: &PreparedChain<'_>,
-    expiry_index: usize,
+fn local_atm_spread<'a>(
+    rows: impl Iterator<Item = &'a Row> + Clone,
     forward: f64,
     fallback_tick: f64,
 ) -> f64 {
-    let rows = &chain.rows[chain.expiries[expiry_index].rows.clone()];
     let mut near_atm: Vec<f64> = rows
-        .iter()
+        .clone()
         .filter_map(|row| {
             let spread = row.raw_spread()?;
             let width = spread.width();
@@ -936,7 +954,6 @@ fn local_atm_spread(
         return saturating_non_neg(median(&mut near_atm));
     }
     let mut all_spreads: Vec<f64> = rows
-        .iter()
         .filter_map(|row| row.raw_spread().map(RawSpread::width))
         .filter(|width| width.is_finite())
         .collect();
@@ -954,13 +971,9 @@ fn find_actionable_suspects(
     let mut suspects = Vec::new();
     for expiry_index in 0..chain.expiries.len() {
         let live = live_pairs(chain, expiry_index);
-        // Rank before checking actionability: a rejected wing can also implicate interior strikes.
-        if let Some(candidate) = rank_expiry(chain, expiry_index, cfg, &live) {
-            if candidate.strength >= 2.0
-                && is_actionable(chain, candidate, carry.forwards()[expiry_index])
-            {
-                suspects.push(candidate);
-            }
+        let forward = carry.forwards()[expiry_index];
+        if let Some(candidate) = rank_expiry(chain, expiry_index, cfg, &live, forward) {
+            suspects.push(candidate);
         }
     }
     suspects.sort_by(|first, second| {
@@ -1094,6 +1107,7 @@ fn rank_expiry(
     expiry_index: usize,
     cfg: &FitConfig,
     live: &[LivePair],
+    forward: f64,
 ) -> Option<Suspect> {
     let expiry = &chain.expiries[expiry_index];
     let is_inverse = chain.spec.is_inverse();
@@ -1103,9 +1117,12 @@ fn rank_expiry(
         .1
         .max(1.0);
     let parity_scores = (!is_inverse).then(|| contrast_scores(chain, expiry_index));
-    let mut best: Option<(Suspect, bool)> = None;
+    // Broken verticals and one-sidedness distinguish tied scores without a live pair.
+    let rank = |(s, one_sided): (Suspect, bool)| (s.strength, s.peers, one_sided);
+    let mut winner = None;
 
     for side in [OptionKind::Call, OptionKind::Put] {
+        let mut best = None;
         let mut rows: Vec<usize> = expiry
             .rows
             .clone()
@@ -1143,18 +1160,25 @@ fn rank_expiry(
                 peers,
                 parity,
             };
-            let one_sided = chain.rows[row_index].raw_spread().is_none();
-            // Broken verticals and one-sidedness distinguish tied scores without a live pair.
-            if best.is_none_or(|(current, current_one_sided)| {
-                (candidate.strength, candidate.peers, one_sided)
-                    > (current.strength, current.peers, current_one_sided)
-            }) {
-                best = Some((candidate, one_sided));
+            let entry = (candidate, chain.rows[row_index].raw_spread().is_none());
+            if best.is_none_or(|current| rank(entry) > rank(current)) {
+                best = Some(entry);
             }
+        }
+        // Check only the side's winner. A rejected wing can implicate interior strikes
+        // on its own side, but must not mask a conflict on the other side.
+        let Some(entry @ (candidate, _)) = best else {
+            continue;
+        };
+        if candidate.strength >= 2.0
+            && is_actionable(chain, candidate, forward)
+            && winner.is_none_or(|current| rank(entry) > rank(current))
+        {
+            winner = Some(entry);
         }
     }
 
-    best.map(|(suspect, _)| suspect)
+    winner.map(|(suspect, _)| suspect)
 }
 
 fn find_thin_suspect(chain: &PreparedChain<'_>, carry: &CarryCurve) -> Option<Suspect> {
