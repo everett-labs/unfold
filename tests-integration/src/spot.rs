@@ -28,13 +28,22 @@ pub const DT: f64 = 1. / 800.;
 // Independent CRR tree on the stock net of escrowed cash. At an ex-date
 // the holder can exercise either just before or just after the payment.
 pub fn spot_book(steps: &[usize], payments: &[(usize, f64)], yield_rate: f64) -> OptionChain {
+    spot_book_at_rate(steps, payments, yield_rate, RATE)
+}
+
+pub fn spot_book_at_rate(
+    steps: &[usize],
+    payments: &[(usize, f64)],
+    yield_rate: f64,
+    rate: f64,
+) -> OptionChain {
     let expiry = |&steps: &usize| {
         let subdivisions = 400_usize.div_ceil(steps);
         let n = steps * subdivisions;
         let dt = DT / subdivisions as f64;
         let up = (0.20 * dt.sqrt()).exp();
-        let discount = (-RATE * dt).exp();
-        let p = (((RATE - yield_rate) * dt).exp() - up.recip()) / (up - up.recip());
+        let discount = (-rate * dt).exp();
+        let p = (((rate - yield_rate) * dt).exp() - up.recip()) / (up - up.recip());
         let cash = |i: usize| {
             payments
                 .iter()

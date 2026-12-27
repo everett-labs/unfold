@@ -298,18 +298,84 @@ fn front_window_anchored(
         == 2
 }
 
+// Continuous yield can also separate the wings. With nonpositive rates the
+// put has no exercise premium and K - P_ask is a conservative forward proxy.
+// Use the largest allowed discount to invert the put bid, then zero funding
+// at that same drift to avoid overstating the value of waiting on the call.
+fn rejects_smooth_carry(
+    chain: &PreparedChain<'_>,
+    cfg: &FitConfig,
+    spot: f64,
+    forward: f64,
+) -> bool {
+    if forward <= 0. {
+        return false;
+    }
+    let t = chain.expiries[0].maturity;
+    let max_discount = cfg.carry.discount_bounds(chain.spec, t, false).1;
+    let tree = crate::american::ExerciseTree::continuous_spot(
+        spot,
+        forward,
+        t,
+        0.,
+        cfg.american.min_tree_steps,
+    );
+    chain.pairs[0].iter().any(|pair| {
+        let k = pair.strike;
+        if k > forward {
+            return false;
+        }
+        let call = &chain.rows[pair.call];
+        let put = &chain.rows[pair.put];
+        let Some((c, p)) = call.raw_spread().zip(put.raw_spread()) else {
+            return false;
+        };
+        let time_value = p.bid.value() / (max_discount * forward);
+        let sigma = crate::black::implied_s_from_time_value(k / forward, time_value) / t.sqrt();
+        // The call must be cheaper than smooth continuation even across
+        // the executable spread and three ticks of combined quote noise.
+        sigma.is_finite()
+            && tree.price(OptionKind::Call, k, sigma).american
+                > c.ask.value() + 3. * call.tick.hypot(put.tick)
+    })
+}
+
 // Without a spot reference, infer a front cash window directly from opposite
 // deep-ITM exercise plateaus: call K + C_bid versus put K - P_bid.
 fn front_window_unanchored(
     chain: &PreparedChain<'_>,
+    cfg: &FitConfig,
     forward: f64,
-    financing: f64,
     selected: &[bool],
 ) -> Option<(f64, f64)> {
+    const MIN_QUOTES: usize = 5;
+    let single = chain.expiries.len() == 1;
     let rows = chain.expiries[0].rows.clone().filter(|&i| selected[i]);
     let tick = rows.clone().map(|i| chain.rows[i].tick).reduce(f64::min)?;
-    let edge = |kind: OptionKind| -> Option<(f64, f64)> {
-        let book = rows
+    struct Level {
+        strike: f64,
+        bid: f64,
+        mid: f64,
+        ask: f64,
+    }
+    let plateau = |book: &[Level]| {
+        let bid = median(&mut book.iter().map(|x| x.bid).collect::<Vec<_>>());
+        let mid = median(&mut book.iter().map(|x| x.mid).collect::<Vec<_>>());
+        let mad = median(&mut book.iter().map(|x| (x.mid - mid).abs()).collect::<Vec<_>>());
+        // Without another expiry, widening the spread must never make a
+        // sloping time-value wing look flatter against intrinsic.
+        let tolerance = if single {
+            tick
+        } else {
+            (mid - bid).abs() + tick
+        };
+        (mad <= tolerance).then(|| {
+            let ask = median(&mut book.iter().map(|x| x.ask).collect::<Vec<_>>());
+            (bid, mid, ask)
+        })
+    };
+    let edge = |kind: OptionKind| {
+        let mut book = rows
             .clone()
             .filter_map(|i| {
                 let r = &chain.rows[i];
@@ -318,31 +384,42 @@ fn front_window_unanchored(
                 }
                 let q = r.raw_spread()?;
                 let sign = if kind == OptionKind::Call { 1. } else { -1. };
-                Some((
-                    r.strike + sign * q.bid.value(),
-                    r.strike + sign * q.midpoint().value(),
-                ))
+                Some(Level {
+                    strike: r.strike,
+                    bid: r.strike + sign * q.bid.value(),
+                    mid: r.strike + sign * q.midpoint().value(),
+                    ask: r.strike + sign * q.ask.value(),
+                })
             })
             .collect::<Vec<_>>();
-        if book.len() < 5 {
+        if book.len() < MIN_QUOTES {
             return None;
         }
-        let bid = median(&mut book.iter().map(|x| x.0).collect::<Vec<_>>());
-        let mid = median(&mut book.iter().map(|x| x.1).collect::<Vec<_>>());
-        let mad = median(&mut book.iter().map(|x| (x.1 - mid).abs()).collect::<Vec<_>>());
-        (mad <= (mid - bid).abs() + tick).then_some((bid, mid))
+        plateau(&book).or_else(|| {
+            // Near zero rates, put time value can mask the post-payment level
+            // except at the deepest strikes. Keep the same scatter test.
+            if !single || kind != OptionKind::Put {
+                return None;
+            }
+            book.sort_by(|a, b| b.strike.total_cmp(&a.strike));
+            plateau(&book[..MIN_QUOTES])
+        })
     };
-    if let (Some((lower, s)), Some((upper, p))) = (edge(OptionKind::Call), edge(OptionKind::Put)) {
-        let gap = lower - upper;
-        if gap > (financing * s).max(tick)
-            && p > 0.
-            && s - p > 0.0005 * s
-            && (p - forward).abs() < s - p
-        {
-            return Some((s, p));
+    let (lower, s, call_ask_level) = edge(OptionKind::Call)?;
+    let (upper, p, put_ask_level) = edge(OptionKind::Put)?;
+    let financing = cfg.carry.max_rate * chain.expiries[0].maturity * s;
+    let gap = lower - upper;
+    if gap <= financing.max(tick) || p <= 0. || s - p <= 0.0005 * s || (p - forward).abs() >= s - p
+    {
+        return None;
+    }
+    if single {
+        let spread_noise = 0.5 * (call_ask_level - lower).hypot(upper - put_ask_level);
+        if gap <= 3. * spread_noise || !rejects_smooth_carry(chain, cfg, lower, put_ask_level) {
+            return None;
         }
     }
-    None
+    Some((s, p))
 }
 
 fn huber(x: f64) -> f64 {
@@ -756,14 +833,20 @@ pub(super) fn spot_seed(
             h[0] = spot - front;
             allowed[0] = true;
         }
-    } else if n > 1 && support[0] && !cfg.allow_negative_rates {
-        if let Some((before, after)) =
-            front_window_unanchored(chain, f[0], cfg.max_rate * pilot.times[0], &selected)
-        {
+    } else if support[0]
+        && ((n > 1 && !cfg.allow_negative_rates)
+            || (n == 1 && chain.expiries[0].declared_dividend.is_some()))
+    {
+        // A declared ex-date identifies the window even at a single expiry.
+        // Both exercise plateaus must still support the spot and cash amount.
+        if let Some((before, after)) = front_window_unanchored(chain, fit_cfg, f[0], &selected) {
             let front_excess = before * (yield_rate * pilot.times[0]).exp() - after;
             if front_excess > (4. * tick).max(0.0005 * before) {
                 spot = before;
                 h[0] = before - after;
+                // Call exercise can bias the parity slope toward negative rates.
+                // Start at nonnegative financing and keep the configured fit bounds.
+                d[0] = d[0].min(1.);
                 f[0] = after / d[0];
                 allowed[0] = true;
             }
@@ -884,7 +967,9 @@ pub(super) fn spot_seed(
         let Some(cash_amount) = decl.amount else {
             continue;
         };
-        if allowed[j] {
+        // With neither spot nor another expiry, the declaration cannot
+        // independently reopen a window that lacked exercise evidence.
+        if allowed[j] || (n == 1 && chain.spot_ref.is_none()) {
             continue;
         }
         let left_d = j.checked_sub(1).map_or(1.0, |i| base.d[i]);
