@@ -107,21 +107,31 @@ impl Condition {
 #[derive(Clone, Copy, Debug)]
 pub(super) struct PowerWing {
     end: Ratio,
+    // A contraction can round end to one while the log join is still distinct.
+    log_end: f64,
     k: f64,
     weight: f64,
 }
 
 impl PowerWing {
-    fn below(self, x: Ratio) -> f64 {
-        self.weight * (x.0 / self.end.0).powf(self.k)
+    fn below_log(self, log_x: f64) -> f64 {
+        if log_x == f64::NEG_INFINITY {
+            return 0.;
+        }
+        self.weight * (self.k * (log_x - self.log_end)).exp()
     }
 
     fn piece(self, low: Ratio, high: Ratio) -> Option<Piece> {
-        let b = Ratio(high.0.min(self.end.0));
-        (low < b).then(|| Piece {
+        let high_log = high.0.ln();
+        let log_b = high_log.min(self.log_end);
+        (low.0.ln() < log_b).then(|| Piece {
             a: low,
-            b,
-            shape: Shape::Power(self.k, self.below(b)),
+            b: if high_log < self.log_end {
+                high
+            } else {
+                self.end
+            },
+            shape: Shape::Power(self.k, self.below_log(log_b), log_b),
         })
     }
 }
@@ -177,7 +187,7 @@ impl<'a> Contraction<'a> {
         }
         let w = self.wing.weight / self.total;
         let log_x = if p <= w {
-            self.wing.end.0.ln() + (p / w).ln() / self.wing.k
+            self.wing.log_end + (p / w).ln() / self.wing.k
         } else {
             self.log_ratio(self.expiry.quantile_at(p, None))
         };
@@ -188,10 +198,11 @@ impl<'a> Contraction<'a> {
     // the join exactly also prevents a spurious sliver of the original wing.
     fn spline_bound(self, x: Ratio) -> Ratio {
         let left = Ratio(self.expiry.surface.curve(self.expiry.index).breaks()[0]);
-        if x <= self.wing.end {
+        let log_x = x.0.ln();
+        if log_x <= self.wing.log_end {
             return left;
         }
-        Ratio(((x.0.ln() + self.log_mean) / self.s).exp().max(left.0))
+        Ratio(((log_x + self.log_mean) / self.s).exp().max(left.0))
     }
 
     fn log_ratio(self, Ratio(z): Ratio) -> f64 {
@@ -205,8 +216,9 @@ impl<'a> Contraction<'a> {
                 above: x.0,
             };
         }
-        if x <= self.wing.end {
-            let below = self.wing.below(Ratio(x.0.max(0.))) / self.total;
+        let log_x = x.0.max(0.).ln();
+        if log_x <= self.wing.log_end {
+            let below = self.wing.below_log(log_x) / self.total;
             return Tails {
                 below,
                 above: 1. - below,
@@ -224,15 +236,18 @@ impl<'a> Contraction<'a> {
     }
 
     fn density_at(self, x: Ratio, coordinate: Coordinate) -> f64 {
-        if x <= self.wing.end {
-            let PowerWing { end, k, weight } = self.wing;
+        let log_x = x.0.ln();
+        if log_x <= self.wing.log_end {
+            let PowerWing {
+                log_end, k, weight, ..
+            } = self.wing;
             if weight == 0. {
                 return 0.;
             }
             if coordinate == Coordinate::LogMoneyness {
-                return weight * k * (x.0 / end.0).powf(k);
+                return weight * k * (k * (log_x - log_end)).exp();
             }
-            return weight * (k / end.0) * (x.0 / end.0).powf(k - 1.);
+            return weight * k * ((k - 1.) * (log_x - log_end) - log_end).exp();
         }
         let z = self.spline_bound(x);
         if !z.0.is_finite() {
@@ -647,6 +662,7 @@ impl<'a> Expiry<'a> {
         let alpha = curve.tails().0;
         PowerWing {
             end,
+            log_end: end.0.ln(),
             k: alpha - 1.,
             weight: alpha * self.surface.resolve_zero(curve.put) / end.0,
         }
@@ -915,7 +931,7 @@ impl Cumulative {
 #[derive(Clone, Copy)]
 enum Shape {
     Line(f64, f64),
-    Power(f64, f64),
+    Power(f64, f64, f64), // exponent, weight, log of the upper bound
     Exponential(f64, f64),
 }
 
@@ -930,7 +946,7 @@ impl Piece {
     fn checked_mass(self) -> Result<f64> {
         let valid = match self.shape {
             Shape::Line(l, r) => l >= 0. && r >= 0.,
-            Shape::Power(k, w) | Shape::Exponential(k, w) => k > 0. && w >= 0.,
+            Shape::Power(k, w, _) | Shape::Exponential(k, w) => k > 0. && w >= 0.,
         };
         if !valid {
             bail!(UnfoldError::solver_failure(
@@ -944,17 +960,18 @@ impl Piece {
         let (a, b) = (self.a.0, self.b.0);
         match self.shape {
             Shape::Line(l, r) => (b - a) * 0.5 * (l + r),
-            Shape::Power(k, w) => -w * (k * self.log_ratio()).exp_m1(),
+            Shape::Power(k, w, log_b) => -w * (k * self.log_ratio(log_b)).exp_m1(),
             Shape::Exponential(k, w) => -w * (k * (a - b)).exp_m1(),
         }
     }
 
-    fn log_ratio(self) -> f64 {
+    fn log_ratio(self, log_b: f64) -> f64 {
         let (a, b) = (self.a.0, self.b.0);
-        if a < 0.5 * b {
-            (a / b).ln()
-        } else {
+        // Use the local difference only when b retains the full log boundary.
+        if a >= 0.5 * b && log_b == b.ln() {
             ((a - b) / b).ln_1p()
+        } else {
+            a.ln() - log_b
         }
     }
 }
@@ -1026,6 +1043,12 @@ fn invert_from<'a>(
             continue;
         }
         if target == 0. || target == mass {
+            if let Shape::Power(_, _, log_b) = piece.shape {
+                return Root::Power {
+                    ratio: piece.b,
+                    log: log_b,
+                };
+            }
             return domain.root(piece.b);
         }
         let fraction = target / mass;
@@ -1036,20 +1059,20 @@ fn invert_from<'a>(
                 Direction::Forward => a + (b - a) * linear_quantile(l, r, fraction),
                 Direction::Backward => b - (b - a) * linear_quantile(r, l, fraction),
             },
-            Shape::Power(k, w) => {
+            Shape::Power(k, w, log_b) => {
                 return match direction {
                     Direction::Forward => {
-                        let arg = (a / b).powf(k) + wing_fraction(w);
+                        let arg = (k * piece.log_ratio(log_b)).exp() + wing_fraction(w);
                         Root::Power {
                             ratio: Ratio(b * arg.powf(1. / k)),
-                            log: b.ln() + arg.ln() / k,
+                            log: log_b + arg.ln() / k,
                         }
                     }
                     Direction::Backward => {
                         let offset = (-wing_fraction(w)).ln_1p() / k;
                         Root::Power {
                             ratio: Ratio(b * offset.exp()),
-                            log: b.ln() + offset,
+                            log: log_b + offset,
                         }
                     }
                 };
@@ -1066,7 +1089,51 @@ fn invert_from<'a>(
 
 #[cfg(test)]
 mod tests {
+    use super::Coordinate;
+    use super::PowerWing;
+    use super::Ratio;
+    use super::Segment;
+    use super::invert;
     use super::linear_quantile;
+
+    #[test]
+    fn power_piece_can_have_coincident_displayed_bounds() {
+        let wing = PowerWing {
+            end: Ratio(1.),
+            log_end: 1e-17,
+            k: 1e17,
+            weight: 1.,
+        };
+        let piece = wing.piece(Ratio(1.), Ratio::INFINITY).unwrap();
+        assert_eq!(piece.a, piece.b);
+        let mass = -(-1_f64).exp_m1();
+        assert_eq!(piece.mass(), mass);
+        for p in [0.25, 0.75] {
+            let root = invert(std::iter::once(Segment::displayed(piece)), mass, p);
+            let y = root.output(Coordinate::LogMoneyness, 1.);
+            let expected = 1. + (-(1. - p) * mass).ln_1p();
+            assert!((y * wing.k - expected).abs() < 1e-15);
+        }
+    }
+
+    #[test]
+    fn fitted_power_mass_preserves_one_ulp_width() {
+        let b = 0.2_f64;
+        let a = f64::from_bits(b.to_bits() - 1);
+        let wing = PowerWing {
+            end: Ratio(b),
+            log_end: b.ln(),
+            k: 1.,
+            weight: 1.,
+        };
+        let piece = wing.piece(Ratio(a), Ratio(b)).unwrap();
+        approx::assert_relative_eq!(
+            piece.mass(),
+            (b - a) / b,
+            epsilon = 0.,
+            max_relative = 1e-14
+        );
+    }
 
     #[test]
     fn linear_quantile_extreme_scales() {

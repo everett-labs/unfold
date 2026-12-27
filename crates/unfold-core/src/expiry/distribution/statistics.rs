@@ -52,32 +52,37 @@ pub struct Moments {
 impl<'a> Contraction<'a> {
     pub(in crate::expiry) fn new(expiry: Expiry<'a>, maturity: f64, forward: f64) -> Result<Self> {
         let s = (maturity / expiry.maturity()).sqrt();
-        let mut total = 0.;
-        let mut moment = 0.;
-        for piece in expiry.pieces(Ratio::ZERO, Ratio::INFINITY) {
-            let mass = piece.checked_mass()?;
-            if mass > 0. {
-                let power_mean = match piece.shape {
-                    Shape::Power(k, _) => piece.b.0.powf(s) * (k / (k + s)),
-                    _ => Segment::displayed(piece)
-                        .centered(Center::log(Ratio(1.)), |y| (s * y).exp())?,
-                };
-                moment += mass * power_mean;
-            }
-            total += mass;
-        }
-        let mean = moment / total;
-        if !(s > 0. && total.is_finite() && total > 0. && mean.is_finite() && mean > 0.) {
+        // Keep the O(s) shift when the mean rounds to one.
+        let (delta_sum, total) = Self::power_sum(expiry, s, f64::exp_m1)?;
+        let delta = delta_sum / total;
+        let log_mean = if delta > -0.5 {
+            delta.ln_1p()
+        } else {
+            // Near -1 the difference loses precision instead.
+            let (sum, _) = Self::power_sum(expiry, s, f64::exp)?;
+            (sum / total).ln()
+        };
+        let wing = expiry.wing();
+        let log_end = s * wing.log_end - log_mean;
+        let end = log_end.exp();
+        let k = wing.k / s;
+        let positive = |x: f64| x.is_finite() && x > 0.;
+        if !(positive(s)
+            && positive(total)
+            && log_mean.is_finite()
+            && log_end.is_finite()
+            && positive(end)
+            && positive(k))
+        {
             bail!(UnfoldError::solver_failure(
                 "invalid contracted distribution"
             ));
         }
-        let log_mean = mean.ln();
-        let wing = expiry.wing();
         Ok(Self {
             wing: PowerWing {
-                end: Ratio((s * wing.end.0.ln() - log_mean).exp()),
-                k: wing.k / s,
+                end: Ratio(end),
+                log_end,
+                k,
                 weight: wing.weight,
             },
             expiry,
@@ -88,11 +93,30 @@ impl<'a> Contraction<'a> {
         })
     }
 
+    fn power_sum(expiry: Expiry<'_>, s: f64, exp: impl Fn(f64) -> f64) -> Result<(f64, f64)> {
+        let mut total = 0.;
+        let mut sum = 0.;
+        for piece in expiry.pieces(Ratio::ZERO, Ratio::INFINITY) {
+            let mass = piece.checked_mass()?;
+            if mass > 0. {
+                let mean = match piece.shape {
+                    Shape::Power(k, _, log_b) => exp(s * log_b - (s / k).ln_1p()),
+                    _ => Segment::displayed(piece)
+                        .centered(Center::log(Ratio(1.)), |y| exp(s * y))?,
+                };
+                sum += mass * mean;
+            }
+            total += mass;
+        }
+        Ok((sum, total))
+    }
+
     // Integrate only the OTM side. Relative to the inverse strike the
     // absolute payoff is x |exp(s log(z / h(x))) - 1|.
     pub(in crate::expiry) fn time_value(self, x: Ratio) -> Result<f64> {
-        if x <= self.wing.end {
-            let put = self.wing.below(x) / self.total * (x.0 / (self.wing.k + 1.));
+        let log_x = x.0.ln();
+        if log_x <= self.wing.log_end {
+            let put = self.wing.below_log(log_x) / self.total * (x.0 / (self.wing.k + 1.));
             return Ok(put - (x.0 - 1.).max(0.));
         }
         let strike = self.spline_bound(x);
@@ -305,9 +329,15 @@ impl<'a> Distribution<'a> {
                     }
                     consider(b, b.0.powf(power) * r);
                 }
-                Shape::Power(k, w) => {
-                    let x = if k > s { b } else { a };
-                    consider(x, w * k / b.0.powf(s) * (x.0 / b.0).powf(k - s));
+                Shape::Power(k, w, log_b) => {
+                    let height = w * k / b.0.powf(s);
+                    if k > s {
+                        consider(b, height);
+                    } else if k == s {
+                        consider(a, height);
+                    } else {
+                        consider(a, height * ((k - s) * segment.piece.log_ratio(log_b)).exp());
+                    }
                 }
                 Shape::Exponential(k, w) => {
                     let x = Ratio((power / k).clamp(a.0, b.0));
@@ -351,11 +381,30 @@ enum Peak {
     OpenPlateau,
 }
 
+impl Peak {
+    // An interior peak can round onto an excluded displayed endpoint.
+    fn displayed(view: &Distribution, value: f64) -> Self {
+        if view.contains(value) {
+            Self::Attained(value)
+        } else {
+            Self::Unattained
+        }
+    }
+}
+
 impl Segment<'_> {
     fn origin(self, axis: Axis) -> Ratio {
         let a = self.piece.a;
+        // Center a rising wing near the forward at one to retain sub-ULP
+        // linear offsets. A falling wing can have its mean very near zero.
+        let near_forward =
+            matches!(self.piece.shape, Shape::Power(k, _, _) if k > 1. && self.piece.b.0 > 0.5);
         match self.domain {
-            Domain::Displayed if a == Ratio::ZERO && matches!(axis, Axis::Log) => Ratio(1.),
+            Domain::Displayed
+                if a == Ratio::ZERO && (matches!(axis, Axis::Log) || near_forward) =>
+            {
+                Ratio(1.)
+            }
             Domain::Displayed => a,
             Domain::Spline(t) => Ratio(t.log_ratio(a).exp()),
         }
@@ -371,12 +420,19 @@ impl Segment<'_> {
     }
 
     fn peak(self, view: &Distribution, s: f64, x: Ratio) -> Peak {
+        // A rounded join lies inside the segment bounds even if its ratio
+        // coincides with an open endpoint. Test its actual displayed value.
+        if let Shape::Power(k, _, log_b) = self.piece.shape {
+            if k > s && view.coordinate == Coordinate::LogMoneyness && log_b != x.0.ln() {
+                return Peak::displayed(view, log_b);
+            }
+        }
         let mut bounds = (Bound::Unbounded, Bound::Unbounded);
         if let Some(c) = view.condition {
             let ratio = |bound| view.projected_bound(bound).map(|e| e.ratio);
             bounds = (ratio(c.low), ratio(c.high));
             if let Domain::Spline(t) = self.domain {
-                bounds.0 = if c.low_x() < t.wing.end {
+                bounds.0 = if c.low_x().0.ln() < t.wing.log_end {
                     Bound::Unbounded
                 } else {
                     bounds.0.map(|r| t.spline_bound(r))
@@ -387,7 +443,7 @@ impl Segment<'_> {
         if !(x > Ratio::ZERO && bounds.contains(&x)) {
             return match self.piece.shape {
                 Shape::Line(l, r) if s == 1. && l == r => Peak::OpenPlateau,
-                Shape::Power(k, _) if k == s => Peak::OpenPlateau,
+                Shape::Power(k, _, _) if k == s => Peak::OpenPlateau,
                 _ => Peak::Unattained,
             };
         }
@@ -400,12 +456,7 @@ impl Segment<'_> {
                 .root(x)
                 .output(view.coordinate, view.source.forward()),
         });
-        // An interior peak can round onto an excluded displayed endpoint.
-        if view.contains(projected) {
-            Peak::Attained(projected)
-        } else {
-            Peak::Unattained
-        }
+        Peak::displayed(view, projected)
     }
 }
 
@@ -444,6 +495,14 @@ impl Center {
         };
         relative - self.displacement
     }
+
+    fn offset_from_log(self, x: Ratio, log_x: f64) -> f64 {
+        match self.axis {
+            Axis::Log => log_x - self.origin.0.ln() - self.displacement,
+            Axis::Linear if self.origin == Ratio(1.) => log_x.exp_m1() - self.displacement,
+            Axis::Linear => self.offset(x),
+        }
+    }
 }
 
 impl Piece {
@@ -454,7 +513,9 @@ impl Piece {
         let b = if self.b < other.b { self.b } else { other.b };
         let blend = |l: f64, r: f64| (1. - weight) * l + weight * r;
         let shape = match (self.shape, other.shape) {
-            (Shape::Power(k, l), Shape::Power(_, r)) => Shape::Power(k, blend(l, r)),
+            (Shape::Power(k, l, log_l), Shape::Power(_, r, log_r)) => {
+                Shape::Power(k, blend(l, r), log_l.min(log_r))
+            }
             (Shape::Exponential(k, l), Shape::Exponential(_, r)) => {
                 Shape::Exponential(k, blend(l, r))
             }
@@ -485,9 +546,18 @@ impl Segment<'_> {
                     moment(offset(dx)) * (l * (1. - u) + r * u) / ((l + r) / 2.)
                 })
             }
-            Shape::Power(k, _) => {
-                let offset = center.offset(self.piece.b);
-                let limit = -k * self.piece.log_ratio();
+            Shape::Power(k, _, log_b) => {
+                let log_ratio = self.piece.log_ratio(log_b);
+                let offset = if center.origin == self.piece.a && a > 0. && a >= 0.5 * b {
+                    let delta = match center.axis {
+                        Axis::Log => -log_ratio,
+                        Axis::Linear => a * (-log_ratio).exp_m1(),
+                    };
+                    delta - center.displacement
+                } else {
+                    center.offset_from_log(self.piece.b, log_b)
+                };
+                let limit = -k * log_ratio;
                 match center.axis {
                     Axis::Linear => exponential(limit, k, |t| {
                         let z = -t / k;
@@ -522,8 +592,10 @@ impl Domain<'_> {
                 offset + t.s * (dx / a.0).ln_1p()
             }
             Self::Spline(t) => {
-                let start = Ratio(t.log_ratio(a).exp());
-                center.offset(start) + start.0 * (t.s * (dx / a.0).ln_1p()).exp_m1()
+                let log_start = t.log_ratio(a);
+                let start = Ratio(log_start.exp());
+                center.offset_from_log(start, log_start)
+                    + start.0 * (t.s * (dx / a.0).ln_1p()).exp_m1()
             }
         }
     }
