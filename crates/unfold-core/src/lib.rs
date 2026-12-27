@@ -200,6 +200,7 @@ pub use expiry::InterpolatedExpiry;
 pub use expiry::ModelFreeVariance;
 pub use expiry::Moments;
 pub use expiry::Pricer;
+pub use expiry::SurfaceGreeks;
 pub use expiry::VarianceBreakdown;
 pub use spline_qp::Surface;
 pub use spline_qp::SurfaceSnapshot;
