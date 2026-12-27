@@ -13,10 +13,39 @@
 // limitations under the License.
 
 use std::borrow::Cow;
+use std::ops::Range;
 
 use super::*;
 use crate::chain::Row;
 use crate::statistics::median;
+
+pub(super) fn selected_min_tick(chain: &PreparedChain<'_>, selected: &[bool]) -> f64 {
+    (0..chain.rows.len())
+        .filter(|&i| selected[i])
+        .map(|i| chain.rows[i].tick)
+        .reduce(f64::min)
+        .unwrap_or_else(|| chain.min_tick())
+}
+
+pub(super) fn reliable_min_tick(
+    chain: &PreparedChain<'_>,
+    selected: &[bool],
+    reliability: &[f64],
+    rows: Range<usize>,
+) -> Option<f64> {
+    rows.filter(|&i| selected[i] && reliability[i] > 0.)
+        .map(|i| chain.rows[i].tick)
+        .reduce(f64::min)
+}
+
+pub(super) fn effective_min_tick(
+    chain: &PreparedChain<'_>,
+    selected: &[bool],
+    reliability: &[f64],
+) -> f64 {
+    reliable_min_tick(chain, selected, reliability, 0..chain.rows.len())
+        .unwrap_or_else(|| selected_min_tick(chain, selected))
+}
 
 pub(crate) fn prepare<'a>(
     chain: &'a PreparedChain<'a>,

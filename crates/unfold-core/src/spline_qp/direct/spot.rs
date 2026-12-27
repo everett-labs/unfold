@@ -88,6 +88,7 @@ struct Driver<'a> {
     selected: Vec<bool>,
     standalone_smoothing: Option<quotes::Smoothing>,
     reliability: Vec<f64>,
+    tick: f64,
     contrast: Vec<Vec<book::Contrast>>,
     plateau_expiries: &'a [bool],
 }
@@ -152,6 +153,7 @@ impl<'a> Driver<'a> {
             selection,
             bounds,
             anchor,
+            tick: book::effective_min_tick(chain, &selected, &reliability),
             selected,
             standalone_smoothing,
             reliability,
@@ -231,7 +233,7 @@ impl<'a> Driver<'a> {
                     .collect::<Vec<_>>();
                 let mut f = at.f.clone();
                 seed::clamp_feasible(at.s0, &mut f, &mut d, &at.times, self.bounds, true);
-                let uncertainty = (0.001 * at.s0).max(4. * self.probe.chain.min_tick());
+                let uncertainty = (0.001 * at.s0).max(4. * self.tick);
                 let pv = recover_cash(cash, &support, &at.times, at.s0, &f, &d, uncertainty);
                 if pv.iter().zip(cash).any(|(&p, &v)| p > 0. && v == 0.) {
                     if self.cfg.american.max_iterations - *spent < 2 {
@@ -379,7 +381,7 @@ impl<'a> Driver<'a> {
                 if let Ok((s, c)) = warm_result {
                     let candidate = make(s, c);
                     if priceable(&candidate, self.probe.chain) {
-                        let tick = self.probe.chain.min_tick();
+                        let tick = self.tick;
                         if let Some((seed, trial)) = self
                             .probe
                             .carry

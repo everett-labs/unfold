@@ -95,6 +95,8 @@ struct Accepted {
     basis: f64,
 }
 
+const RATE_INFO_THRESHOLD: f64 = 1.0;
+
 #[expect(clippy::too_many_arguments)]
 pub(crate) fn fit(
     listed: &PreparedChain<'_>,
@@ -138,8 +140,18 @@ pub(crate) fn fit(
     let policy = cfg.quote_selection;
     let groups = chain.calendar.groups();
     if groups.len() == 1 {
+        let fixed_curve_shift = chain
+            .rate_curve
+            .as_ref()
+            .filter(|_| {
+                !groups[0]
+                    .expiries()
+                    .iter()
+                    .any(|&j| expiry_rate_info(chain, j, raw.d[j]) > RATE_INFO_THRESHOLD)
+            })
+            .map(|_| 0.0);
         let probe = Probe::fit(chain, raw, policy, &cfg.spline, selection)?;
-        let (mut fit, passes) = block(probe, cfg, bounds, None, anchor, cuts, make)?;
+        let (mut fit, passes) = block(probe, cfg, bounds, fixed_curve_shift, anchor, cuts, make)?;
         fit.surface.quoted_strike_ranges =
             quotes::listed_ranges(fit.surface.carry(), listed, selection);
         return Ok((fit.surface, fit.status, fit.cache, passes));
@@ -202,9 +214,13 @@ pub(crate) fn fit(
         let info: Vec<f64> = (0..chain.expiries.len())
             .map(|j| expiry_rate_info(chain, j, raw.d[j]))
             .collect();
-        let (well_identified, under_identified): (Vec<_>, Vec<_>) = groups
-            .iter()
-            .partition(|group| group.expiries().iter().any(|&j| info[j] > 1.0));
+        let (well_identified, under_identified): (Vec<_>, Vec<_>) =
+            groups.iter().partition(|group| {
+                group
+                    .expiries()
+                    .iter()
+                    .any(|&j| info[j] > RATE_INFO_THRESHOLD)
+            });
         // Pass 1: solve well-identified deliveries first so any parallel rate-curve
         // offset is measured from unbiased American-fitted discounts.
         let mut votes = [0usize; 2];
@@ -213,7 +229,7 @@ pub(crate) fn fit(
             let indices = group.expiries();
             let solved = solve_group(indices, None)?;
             for (&j, s) in indices.iter().zip(solved) {
-                if info[j] <= 1.0 || s.d <= s.lo + 1e-7 || s.d >= s.hi - 1e-7 {
+                if info[j] <= RATE_INFO_THRESHOLD || s.d <= s.lo + 1e-7 || s.d >= s.hi - 1e-7 {
                     continue;
                 }
                 let t = chain.expiries[j].maturity;

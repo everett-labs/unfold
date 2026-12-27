@@ -25,6 +25,7 @@ use serde::Deserialize;
 use unfold_core::CalibrationConfidence;
 use unfold_core::Fit;
 use unfold_core::OptionChain;
+use unfold_core::OptionKind;
 
 /// Convenience result alias for integration tests that mix error types.
 pub type TestResult<T = ()> = std::result::Result<T, Box<dyn std::error::Error>>;
@@ -112,4 +113,30 @@ pub fn reference_call(x: f64, w: f64) -> f64 {
     let cdf = |z: f64| 0.5 * libm::erfc(-z / SQRT_2);
     let d1 = (0.5 * w - x.ln()) / w.sqrt();
     cdf(d1) - x * cdf(d1 - w.sqrt())
+}
+
+/// Independent binomial rollback for upfront American options on driftless futures.
+pub fn reference_american_futures(
+    kind: OptionKind,
+    level: f64,
+    strike: f64,
+    rate: f64,
+    vol: f64,
+    dt: f64,
+    steps: usize,
+) -> f64 {
+    let sign = if kind == OptionKind::Call { 1. } else { -1. };
+    let up = (vol * dt.sqrt()).exp();
+    let p = 1. / (1. + up);
+    let discount = (-rate * dt).exp();
+    let mut values = vec![0.; steps + 2];
+    for n in (0..=steps).rev() {
+        let mut f = level * up.powi(-(n as i32));
+        for i in 0..=n {
+            let hold = discount * ((1. - p) * values[i] + p * values[i + 1]);
+            values[i] = hold.max(sign * (f - strike));
+            f *= up * up;
+        }
+    }
+    values[0]
 }

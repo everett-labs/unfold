@@ -16,6 +16,7 @@
 
 use approx::assert_abs_diff_eq;
 use tests_integration::assert_audit_passed;
+use tests_integration::reference_american_futures;
 use tests_integration::reference_call;
 use tests_integration::spot::DT;
 use tests_integration::spot::RATE;
@@ -51,23 +52,12 @@ const UPFRONT: ContractSpec = ContractSpec::linear_futures(American, Upfront);
 // Independent binomial rollback with zero futures drift and exercise at every node.
 fn expiry((id, level, r): (&str, f64, f64), steps: usize) -> ExpiryQuotes {
     const DT: f64 = 1. / 800.;
-    let up = (0.09 * DT.sqrt()).exp();
-    let p = 1. / (1. + up);
-    let discount = (-r * DT).exp();
     let mut quotes = vec![];
     for k in (-8..=8).map(|i| level + 2. * f64::from(i)) {
-        for (kind, sign) in [(Call, 1.), (Put, -1.)] {
-            let mut values = vec![0.; steps + 2];
-            for n in (0..=steps).rev() {
-                let mut f = level * up.powi(-(n as i32));
-                for i in 0..=n {
-                    let hold = discount * ((1. - p) * values[i] + p * values[i + 1]);
-                    values[i] = hold.max(sign * (f - k));
-                    f *= up * up;
-                }
-            }
-            let mut q = Quote::ask_only(kind, k, values[0] + 0.03);
-            q.bid = (values[0] > 0.03).then_some(values[0] - 0.03);
+        for kind in [Call, Put] {
+            let value = reference_american_futures(kind, level, k, r, 0.09, DT, steps);
+            let mut q = Quote::ask_only(kind, k, value + 0.03);
+            q.bid = (value > 0.03).then_some(value - 0.03);
             quotes.push(q);
         }
     }
