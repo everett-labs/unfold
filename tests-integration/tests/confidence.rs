@@ -27,6 +27,7 @@ use unfold_core::ConfidenceReason;
 use unfold_core::ContractSpec;
 use unfold_core::DeclaredDividend;
 use unfold_core::Diagnostics;
+use unfold_core::ExerciseStyle::American;
 use unfold_core::ExerciseStyle::European;
 use unfold_core::ExpiryQuotes;
 use unfold_core::FitConfig;
@@ -916,5 +917,251 @@ fn adjusted_strike_spacing_does_not_amplify_chord_noise_or_hide_cheap_ask() -> R
     assert_eq!(suspect.expiry_index, 0, "{suspect:?}");
     assert_eq!(suspect.strike, 100.0, "{suspect:?}");
     assert!(suspect.score >= 2.0, "{suspect:?}");
+    Ok(())
+}
+
+// Clean mids satisfy C - P = 100 - K. Changing just one leg leaves the other as a parity reference.
+const NINE_STRIKES: [(f64, f64); 9] = [
+    (80.0, 20.25),
+    (85.0, 15.5),
+    (90.0, 11.0),
+    (95.0, 7.0),
+    (100.0, 4.0),
+    (105.0, 2.0),
+    (110.0, 1.0),
+    (115.0, 0.5),
+    (120.0, 0.25),
+];
+
+fn parity_expiry(book: &[(f64, f64)]) -> ExpiryQuotes {
+    let mut quotes = Vec::with_capacity(2 * book.len());
+    for &(strike, call) in book {
+        let put = call + strike - 100.0;
+        quotes.push(Quote::call(strike, call - 0.01, call + 0.01));
+        quotes.push(Quote::put(strike, put - 0.01, put + 0.01));
+    }
+    ExpiryQuotes::new(0.25, quotes)
+}
+
+fn replace_front_quote(chain: &mut OptionChain, replacement: Quote) {
+    let target = chain.expiries[0]
+        .quotes
+        .iter_mut()
+        .find(|quote| quote.strike == replacement.strike && quote.kind == replacement.kind)
+        .expect("front quote");
+    *target = replacement;
+}
+
+// A second spot expiry lets interior neighbors pass the single-expiry bracket guard.
+fn two_expiry_spot_chain(book: &[(f64, f64)]) -> OptionChain {
+    let strikes = book.iter().map(|&(strike, _)| strike).collect::<Vec<_>>();
+    let back = european_expiry(0.50, 100.0, 0.0, 0.25, &strikes, 0.01);
+    OptionChain::new(
+        ContractSpec::linear_spot(European),
+        0.01,
+        vec![parity_expiry(book), back],
+    )
+}
+
+fn check_center_conflicts(chain: OptionChain) -> Result<()> {
+    let spec = chain.spec;
+    let clean = unfold(&chain)?;
+    assert_audit_passed(&clean);
+    let conf = &clean.diagnostics.confidence;
+    assert_confidence_invariants(conf);
+    assert_eq!(
+        conf.level,
+        ConfidenceLevel::Informational,
+        "{spec:?} {conf:?}"
+    );
+    assert!(!conf.reasons.contains(&ConfidenceReason::QuoteConflict));
+    assert_eq!(conf.suspect_strike, None);
+    assert_eq!(conf.sensitivity, None);
+
+    // On the uniform grid 5.0 puts the center bid 0.48 above its chord, while
+    // 2.5 puts the neighboring bids 0.23 above chords anchored at the center.
+    // Widen only the poisoned leg by one tick in each direction of the price error.
+    for (bid, ask) in [(4.99, 5.01), (2.49, 2.51), (4.98, 5.01), (2.49, 2.52)] {
+        for quote in [Quote::call(100.0, bid, ask), Quote::put(100.0, bid, ask)] {
+            let kind = quote.kind;
+            let mut poisoned = chain.clone();
+            replace_front_quote(&mut poisoned, quote);
+            let fit = unfold(&poisoned)?;
+            assert_audit_passed(&fit);
+            let conf = &fit.diagnostics.confidence;
+            assert_confidence_invariants(conf);
+            assert!(
+                conf.level >= ConfidenceLevel::Investigate,
+                "{spec:?} {kind:?} {bid}/{ask}: {conf:?}"
+            );
+            assert!(conf.reasons.contains(&ConfidenceReason::QuoteConflict));
+            let suspect = conf.suspect_strike.expect("poisoned center");
+            assert_eq!(suspect.expiry_index, 0);
+            assert_eq!(
+                suspect.strike, 100.0,
+                "{spec:?} {kind:?} {bid}/{ask}: {conf:?}"
+            );
+            assert!(suspect.score >= 2.0, "{suspect:?}");
+            if spec.is_american() {
+                assert!(conf.sensitivity.is_some(), "{spec:?} {conf:?}");
+            } else {
+                assert_eq!(conf.level, ConfidenceLevel::Investigate, "{conf:?}");
+                assert_eq!(conf.sensitivity, None);
+            }
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn five_strike_conflict_outranks_non_actionable_neighbors() -> Result<()> {
+    // Only the center has two live pairs on each side, so a ranking inversion hides the conflict.
+    let mut asymmetric = NINE_STRIKES;
+    asymmetric[5] = (103.0, 2.8);
+    for book in [NINE_STRIKES, asymmetric] {
+        for spec in [
+            ContractSpec::linear_futures(European, FuturesStyle),
+            ContractSpec::linear_futures(American, Upfront),
+            ContractSpec::linear_spot(American),
+        ] {
+            check_center_conflicts(OptionChain::new(
+                spec,
+                0.01,
+                vec![parity_expiry(&book[2..7])],
+            ))?;
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn nine_strike_conflict_outranks_actionable_neighbors() -> Result<()> {
+    let mut asymmetric = NINE_STRIKES;
+    asymmetric[5] = (103.0, 2.8);
+    for book in [NINE_STRIKES, asymmetric] {
+        check_center_conflicts(two_expiry_spot_chain(&book))?;
+    }
+    Ok(())
+}
+
+#[test]
+fn vertical_conflicts_without_parity_need_multiple_peers_or_a_larger_gap() -> Result<()> {
+    // With exact parity, the score is the executable gap in two-tick units.
+    // Only K=100 has two live strikes on either side. K=110 can corroborate K=105.
+    for (call_105, call_110, expected) in [
+        (4.05, 4.05, None),      // 1.5, two peers
+        (4.07, 4.00, None),      // 2.5, one peer
+        (4.07, 4.07, Some(2.5)), // 2.5, two peers
+        (4.09, 4.00, Some(3.5)), // 3.5, one peer
+    ] {
+        let book = [
+            (90.0, 11.0),
+            (95.0, 7.0),
+            (100.0, 4.0),
+            (105.0, call_105),
+            (110.0, call_110),
+        ];
+        let chain = two_expiry_spot_chain(&book);
+        let conf = &unfold(&chain)?.diagnostics.confidence;
+        assert_confidence_invariants(conf);
+        assert_eq!(
+            conf.reasons.contains(&ConfidenceReason::QuoteConflict),
+            expected.is_some(),
+            "{conf:?}"
+        );
+        assert_eq!(
+            conf.suspect_strike.map(|s| s.strike),
+            expected.map(|_| 100.0)
+        );
+        if let Some(score) = expected {
+            assert!(
+                (conf.suspect_strike.unwrap().score - score).abs() < 1e-10,
+                "{conf:?}"
+            );
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn wide_wing_conflict_does_not_implicate_tight_interior_strike() -> Result<()> {
+    let book = [
+        (80.0, 20.25),
+        (85.0, 15.50),
+        (90.0, 11.00),
+        (95.0, 7.00),
+        (100.0, 4.00),
+        (106.0, 1.80),
+        (114.0, 0.60),
+        (116.0, 0.40),
+    ];
+    let base = two_expiry_spot_chain(&book);
+    for wing in [
+        Quote::call(114.0, 3.08, 3.12),
+        Quote::bid_only(Call, 114.0, 3.08),
+        Quote::bid_only(Call, 114.0, 2.30),
+    ] {
+        let mut chain = base.clone();
+        if wing.ask.is_none() {
+            // Without a live pair at 114, keep two live strikes beyond 106.
+            // Only the number of broken verticals distinguishes the tied scores.
+            chain.expiries[0]
+                .quotes
+                .extend(parity_expiry(&[(118.0, 0.25)]).quotes);
+        }
+        replace_front_quote(&mut chain, wing);
+        let conf = &unfold(&chain)?.diagnostics.confidence;
+        assert_confidence_invariants(conf);
+        assert_eq!(conf.level, ConfidenceLevel::Informational, "{conf:?}");
+        assert!(!conf.reasons.contains(&ConfidenceReason::QuoteConflict));
+        assert_eq!(conf.suspect_strike, None);
+    }
+    Ok(())
+}
+
+#[test]
+fn dense_adjusted_strikes_do_not_amplify_tick_rounding() -> Result<()> {
+    // Round the call bid and put ask at 100, and the opposite edges elsewhere.
+    // The bid at 100 then clears the 98.006–105.01 chord by only 0.00643.
+    let forward = 100.012;
+    let tick = 0.01_f64;
+    let mut quotes = Vec::new();
+    for strike in [
+        98.006, 98.007, 98.008, 98.009, 98.010, 100.0, 101.01, 103.01, 105.01,
+    ] {
+        let call = 4.006 - 0.5 * (strike - 100.0);
+        let put = call + strike - forward;
+        let c = (call / tick).round() * tick;
+        let p = (put / tick).round() * tick;
+        if strike == 100.0 {
+            quotes.push(Quote::call(strike, c, c + tick));
+            quotes.push(Quote::put(strike, p - tick, p));
+        } else {
+            quotes.push(Quote::call(strike, c - tick, c));
+            quotes.push(Quote::put(strike, p, p + tick));
+        }
+    }
+    let mut expiry = ExpiryQuotes::new(0.25, quotes);
+    expiry.public_forward = Some(forward);
+    let mut chain = OptionChain::new(
+        ContractSpec::linear_futures(European, FuturesStyle),
+        tick,
+        vec![expiry],
+    );
+    let conf = &unfold(&chain)?.diagnostics.confidence;
+    assert_confidence_invariants(conf);
+    assert_eq!(conf.level, ConfidenceLevel::Informational, "{conf:?}");
+    assert!(!conf.reasons.contains(&ConfidenceReason::QuoteConflict));
+    assert_eq!(conf.suspect_strike, None);
+
+    // The same grid should still identify a real bid ten ticks higher.
+    replace_front_quote(&mut chain, Quote::call(100.0, 4.11, 4.12));
+    let conf = &unfold(&chain)?.diagnostics.confidence;
+    assert_confidence_invariants(conf);
+    assert!(
+        conf.reasons.contains(&ConfidenceReason::QuoteConflict),
+        "{conf:?}"
+    );
+    assert_eq!(conf.suspect_strike.map(|s| s.strike), Some(100.0));
     Ok(())
 }
