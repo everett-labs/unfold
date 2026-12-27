@@ -1,6 +1,11 @@
 import assert from "node:assert/strict";
 
 export function close(actual, expected, label, tolerance = 1e-7) {
+  if (expected && typeof expected === "object" && !Array.isArray(expected)) {
+    assert.deepEqual(Object.keys(actual).sort(), Object.keys(expected).sort(), label);
+    for (const [key, value] of Object.entries(expected)) close(actual[key], value, `${label}.${key}`, tolerance);
+    return;
+  }
   if (typeof expected !== "number") return assert.deepEqual(actual, expected, label);
   assert.ok(Number.isFinite(actual) && Math.abs(actual - expected) <= tolerance,
     `${label}: got ${actual}, expected ${expected} ± ${tolerance}`);

@@ -4,7 +4,7 @@ import { execFileSync } from "node:child_process";
 import { fileURLToPath } from "node:url";
 import { checkSummary, checkNative } from "../wasm/tests/limits.mjs";
 import { comparePricing } from "../wasm/tests/pricing.mjs";
-import { collect, compare, compareSnapshots, nativeReference, snapshotInputs } from "../wasm/tests/parity.mjs";
+import { collect, compare, compareSnapshots, nativeReference, snapshotInputs, variancePoints } from "../wasm/tests/parity.mjs";
 
 const python = process.env.PYTHON || fileURLToPath(new URL("../python/.venv/bin/python", import.meta.url));
 const native = nativeReference();
@@ -34,8 +34,9 @@ const py = collectPython({
   point: native.pricing.point,
   sparse: native.sparse.map(item => item.input),
   rejected: native.rejected.map(item => item.spec),
-  fixtures: native.fixtures.map(({ input, expiries }) => ({
-    input, strikes: expiries.map(e => e.values.forward), points: expiries.map(e => e.pricing.point),
+  fixtures: native.fixtures.map(item => ({
+    input: item.input, strikes: item.expiries.map(e => e.values.forward),
+    points: item.expiries.map(e => e.pricing.point), variancePoints: variancePoints(item),
   })),
 });
 assert.deepEqual(py.errors, native.checks.errors, "Python error kind, message, causes and expiry indices");
@@ -47,6 +48,7 @@ assert.equal(py.fixtures.length, native.fixtures.length);
 for (const [i, item] of native.fixtures.entries()) {
   const actual = py.fixtures[i];
   checkSummary(actual, item, item.file);
+  checkNative(actual.interpolatedVariance, item.interpolatedVariance, item.file + ".interpolatedVariance");
   assert.equal(actual.expiries.length, item.expiries.length);
   item.expiries.forEach(({ label, maturity, values }, j) => {
     const e = actual.expiries[j];

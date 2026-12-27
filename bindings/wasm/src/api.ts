@@ -98,8 +98,37 @@ export interface Surface {
   expiries(): readonly Expiry[];
 }
 
+/** Annualized variance contributions inside and outside the quoted strike span. */
+export interface VarianceBreakdown {
+  quoted: number;
+  left_tail: number;
+  right_tail: number;
+}
+
+/** Copied model-free implied variance from the European-equivalent distribution. */
+export interface ModelFreeVariance {
+  /** Full annualized variance in decimal squared units. */
+  variance: number;
+  /** Annualized decimal volatility. */
+  vol: number;
+  /** Square root of the quoted contribution, or null without a breakdown. */
+  quoted_vol: number | null;
+  /** Fraction outside the quoted span, or null without a breakdown or at zero variance. */
+  tail_share: number | null;
+  /** Exact listed maturities retain coverage. Blends and contractions have no quoted span. */
+  breakdown: VarianceBreakdown | null;
+}
+
+interface VarianceQueries {
+  /** Copy annualized model-free implied variance and any quoted-span breakdown. */
+  modelFreeVariance(): ModelFreeVariance;
+  /** Return the annualized contribution between nonnegative strikes in price units.
+   * Omitted endpoints extend to zero and infinity. Equal strikes give zero. */
+  modelFreeVarianceIn(bounds?: { low?: number; high?: number }): number;
+}
+
 /** Price contracts and query the fitted curve for one maturity in strike units. */
-export interface Expiry extends Pricing {
+export interface Expiry extends Pricing, VarianceQueries {
   /** Return the supplied expiry label, or `null` if omitted. */
   label(): string | null;
   /** Return the futures delivery identifier, or `null` if omitted. */
@@ -148,7 +177,7 @@ export interface Expiry extends Pricing {
 }
 
 /** A borrowed European view. Its immutable carry point survives `fit.free()`. */
-export interface InterpolatedExpiry {
+export interface InterpolatedExpiry extends VarianceQueries {
   /** Futures delivery name, or null for spot or an unnamed delivery. */
   delivery(): string | null;
   /** Copy of the carry values that remains usable after release. */
@@ -236,21 +265,36 @@ function points(values: StrikeGrid): number[] {
   return rows;
 }
 
+function parseBounds(range: { low?: number; high?: number } = {}) {
+  record(range, "bounds");
+  const endpoints: [number | undefined, number | undefined] = [undefined, undefined];
+  for (const key of Reflect.ownKeys(range)) {
+    if (key !== "low" && key !== "high") invalid("bounds only accept low and high");
+    if (!Object.hasOwn(range, key)) continue;
+    const value = range[key];
+    if (value !== undefined && !Number.isFinite(value)) invalid("bounds must be finite numbers");
+    endpoints[key === "low" ? 0 : 1] = value;
+  }
+  return endpoints;
+}
+
+function varianceQueries(query: Query): VarianceQueries {
+  return {
+    modelFreeVariance: () => query.ask("modelFreeVariance"),
+    modelFreeVarianceIn(bounds) {
+      query.check();
+      return query.ask({ modelFreeVarianceIn: parseBounds(bounds) });
+    },
+  };
+}
+
 function distribution(query: Query, coordinate = "price", bounds: unknown = null): Distribution {
   query.check();
   const ask = <T>(op: object | string): T => query.ask({ distribution: [coordinate, bounds, op] });
   return {
-    condition: (range = {}) => {
+    condition: range => {
       query.check();
-      record(range, "bounds");
-      const endpoints: (number | undefined)[] = [undefined, undefined];
-      for (const key of Reflect.ownKeys(range)) {
-        if (key !== "low" && key !== "high") invalid("bounds only accept low and high");
-        const value = range[key];
-        if (value !== undefined && !Number.isFinite(value)) invalid("bounds must be finite numbers");
-        endpoints[key === "low" ? 0 : 1] = value;
-      }
-      const next = query.ask({ condition: [coordinate, bounds, ...endpoints] });
+      const next = query.ask({ condition: [coordinate, bounds, ...parseBounds(range)] });
       return distribution(query, coordinate, next);
     },
     mean: () => ask("mean"),
@@ -358,6 +402,7 @@ function interpolatedExpiry(id: number, check: () => void, args: ReturnType<type
       if (typeof strike !== "number") invalid("strike must be a number");
       return query.ask({ iv: strike });
     },
+    ...varianceQueries(query),
     distribution: () => distribution(query),
   };
 }
@@ -517,6 +562,7 @@ function createSurface({ id, expiries, spec, quote_selection, carry }: SurfaceSu
       iv: k => query.ask({ iv: k }),
       ivSmoothed: k => query.ask({ ivSmoothed: k }),
       totalVariance: k => query.ask({ totalVariance: k }),
+      ...varianceQueries(query),
       distribution: () => distribution(query),
       evaluate,
     };

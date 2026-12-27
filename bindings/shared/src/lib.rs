@@ -34,6 +34,29 @@ pub use evaluate::DEFAULT_FIELDS;
 pub use evaluate::EVALUATION_FIELDS;
 pub use evaluate::evaluate;
 pub use evaluate::validate_fields;
+pub use unfold_core::VarianceBreakdown;
+
+/// Annualized variance and the derived measures exposed as binding fields.
+#[derive(Clone, Copy, Debug, PartialEq, serde::Serialize)]
+pub struct ModelFreeVariance {
+    pub variance: f64,
+    pub vol: f64,
+    pub quoted_vol: Option<f64>,
+    pub tail_share: Option<f64>,
+    pub breakdown: Option<VarianceBreakdown>,
+}
+
+impl From<unfold_core::ModelFreeVariance> for ModelFreeVariance {
+    fn from(value: unfold_core::ModelFreeVariance) -> Self {
+        Self {
+            variance: value.variance,
+            vol: value.vol(),
+            quoted_vol: value.quoted_vol(),
+            tail_share: value.tail_share(),
+            breakdown: value.breakdown,
+        }
+    }
+}
 
 /// A mixed surface preserves the per-delivery contract default.
 pub fn quote_selection(surface: &unfold_core::Surface) -> &'static str {
@@ -176,6 +199,14 @@ impl Coordinate {
     }
 }
 
+/// Convert optional strike prices to inclusive range bounds.
+pub fn strike_bounds(
+    low: Option<f64>,
+    high: Option<f64>,
+) -> (std::ops::Bound<f64>, std::ops::Bound<f64>) {
+    bounds(low, high)
+}
+
 /// Binding endpoints are inclusive when supplied.
 fn bounds(low: Option<f64>, high: Option<f64>) -> (std::ops::Bound<f64>, std::ops::Bound<f64>) {
     use std::ops::Bound::Included;
@@ -188,6 +219,9 @@ fn bounds(low: Option<f64>, high: Option<f64>) -> (std::ops::Bound<f64>, std::op
 
 #[cfg(test)]
 mod tests {
+    use std::ops::Bound::Included;
+    use std::ops::Bound::Unbounded;
+
     use unfold_core::ContractSpec;
     use unfold_core::ExerciseStyle::European;
     use unfold_core::ExpiryQuotes;
@@ -198,6 +232,60 @@ mod tests {
 
     use super::Coordinate::LogReturns;
     use super::Coordinate::Normalized;
+    use super::ModelFreeVariance;
+    use super::VarianceBreakdown;
+    use super::strike_bounds;
+
+    #[test]
+    fn optional_strike_bounds_are_inclusive() {
+        assert_eq!(strike_bounds(None, None), (Unbounded, Unbounded));
+        assert_eq!(strike_bounds(Some(0.), None), (Included(0.), Unbounded));
+        assert_eq!(strike_bounds(None, Some(3.)), (Unbounded, Included(3.)));
+        assert_eq!(
+            strike_bounds(Some(1.), Some(2.)),
+            (Included(1.), Included(2.))
+        );
+    }
+
+    #[test]
+    fn variance_fields_preserve_optional_measures() {
+        let breakdown = Some(VarianceBreakdown {
+            quoted: 0.0625,
+            left_tail: 0.125,
+            right_tail: 0.0625,
+        });
+        let convert = |variance, breakdown| {
+            ModelFreeVariance::from(unfold_core::ModelFreeVariance {
+                variance,
+                breakdown,
+            })
+        };
+        assert_eq!(
+            convert(0.25, breakdown),
+            ModelFreeVariance {
+                variance: 0.25,
+                vol: 0.5,
+                quoted_vol: Some(0.25),
+                tail_share: Some(0.75),
+                breakdown,
+            }
+        );
+        let full = convert(0.25, None);
+        assert_eq!(full.vol, 0.5);
+        assert_eq!(full.breakdown, None);
+        assert_eq!(full.quoted_vol, None);
+        assert_eq!(full.tail_share, None);
+        let zero = convert(
+            0.,
+            Some(VarianceBreakdown {
+                quoted: 0.,
+                left_tail: 0.,
+                right_tail: 0.,
+            }),
+        );
+        assert_eq!(zero.quoted_vol, Some(0.));
+        assert_eq!(zero.tail_share, None);
+    }
 
     #[test]
     fn mixed_bounds_survive_rebuilding_the_view() -> unfold_core::Result<()> {

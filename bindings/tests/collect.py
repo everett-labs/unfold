@@ -18,10 +18,31 @@ def target():
     return f"{arch}-{system}"
 
 
+def variance(e):
+    mf = e.model_free_variance()
+    b = mf.breakdown
+    f = e.forward
+    return {
+        "modelFreeVariance": {
+            "variance": mf.variance, "vol": mf.vol,
+            "quoted_vol": mf.quoted_vol, "tail_share": mf.tail_share,
+            "breakdown": None if b is None else {
+                "quoted": b.quoted, "left_tail": b.left_tail, "right_tail": b.right_tail,
+            },
+        },
+        "modelFreeVarianceIn": {
+            "puts": e.model_free_variance_in(high=f),
+            "central": e.model_free_variance_in(low=0.9 * f, high=1.1 * f),
+            "full": e.model_free_variance_in(),
+        },
+    }
+
+
 def values(e, k):
     c, p = e.prices([("call", k), ("put", k)])
     d = e.distribution
     return {
+        "variance": variance(e),
         "forward": e.forward, "zeroRate": e.zero_rate, "atmIv": e.atm_iv,
         "quotedStrikeRange": e.quoted_strike_range, "quotedMass": d.quoted_mass,
         "call": c, "put": p, "iv": e.iv(k), "totalVariance": e.total_variance(k),
@@ -86,6 +107,10 @@ def restore(data):
 def read_surface(surface, data):
     return {
         "carry": asdict(surface.carry),
+        "interpolatedVariance": [
+            {**point, "variance": variance(surface.interpolate_expiry(**point))}
+            for point in data["variancePoints"]
+        ],
         "expiries": [
             {
                 "label": e.label, "maturity": e.maturity, "values": values(e, data["strikes"][i]),
@@ -198,6 +223,7 @@ def collect(data):
     # Construct non-finite inputs and signed zero inside each runtime.
     normalized = e.pricer().normalized()
     log = e.pricer().log_moneyness()
+    listed = fit.surface.interpolate_expiry(e.maturity)
     errors = {
         "zeroMaturity": error(lambda: fit.surface.carry.interpolate(0)),
         "nanMaturity": error(lambda: fit.surface.interpolate_expiry(math.nan)),
@@ -232,6 +258,10 @@ def collect(data):
         "negativeZeroIv": error(lambda: e.iv(-0.0)),
         "nanIv": error(lambda: e.iv(math.nan)),
         "badVariance": error(lambda: e.total_variance(-1)),
+        "negativeVarianceLow": error(lambda: e.model_free_variance_in(low=-1)),
+        "negativeVarianceHigh": error(lambda: listed.model_free_variance_in(high=-1)),
+        "reversedVariance": error(lambda: e.model_free_variance_in(110, 90)),
+        "reversedListedVariance": error(lambda: listed.model_free_variance_in(110, 90)),
         "tinyStrike": error(lambda: e.iv(math.ulp(0.0))),
     }
     boundary = {

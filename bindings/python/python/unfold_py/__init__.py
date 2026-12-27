@@ -7,7 +7,16 @@ from dataclasses import dataclass
 from typing import Literal, Optional, Union, final
 
 from . import _native, _reports
-from ._native import Distribution, Expiry, InterpolatedExpiry, Moments, Pricer, Surface
+from ._native import (
+    Distribution,
+    Expiry,
+    InterpolatedExpiry,
+    ModelFreeVariance,
+    Moments,
+    Pricer,
+    Surface,
+    VarianceBreakdown,
+)
 from ._reports import (
     AmericanCalendarAudit,
     AmericanCalendarWorst,
@@ -83,6 +92,7 @@ __all__ = [
     "InsufficientQuotesError",
     "InterpolatedExpiry",
     "InvalidInputError",
+    "ModelFreeVariance",
     "Moments",
     "OptionChain",
     "OptionKind",
@@ -100,6 +110,7 @@ __all__ = [
     "SuspectStrike",
     "Timing",
     "UnfoldError",
+    "VarianceBreakdown",
     "audit_surface",
     "call",
     "put",
