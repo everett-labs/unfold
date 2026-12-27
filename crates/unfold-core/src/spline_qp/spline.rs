@@ -14,6 +14,8 @@
 
 //! Clamped cubic calls on K/F. The second derivative interpolates its
 //! knot values linearly, so a single inequality per knot covers all K.
+use std::cmp::Ordering;
+
 use super::qp::Qp;
 use super::qp::Row;
 use super::quotes::LocalWidth;
@@ -492,6 +494,32 @@ impl Curve {
         (self.axis.power, self.axis.rate)
     }
 
+    pub(crate) fn nests_within(&self, late: &Self) -> bool {
+        let (l, r) = self.axis.bounds();
+        let (outer_l, outer_r) = late.axis.bounds();
+        let (alpha, rate) = self.tails();
+        let (power, decay) = late.tails();
+        0. < outer_l
+            && outer_l <= l
+            && l < 1.
+            && 1. < r
+            && r <= outer_r
+            && alpha >= power
+            && power > 1.
+            && rate >= decay
+            && decay > 0.
+            && [self, late].into_iter().all(|curve| {
+                curve.pieces.len() + 1 == curve.breaks().len()
+                    && [curve.put, curve.right, curve.axis.power, curve.axis.rate]
+                        .into_iter()
+                        .all(f64::is_finite)
+                    && curve
+                        .breaks()
+                        .windows(2)
+                        .all(|p| p[0] < p[1] && p[1].is_finite())
+            })
+    }
+
     pub(crate) fn normalized_call(&self, x: f64) -> NormalizedCall {
         NormalizedCall::new(self.call(x))
     }
@@ -571,190 +599,381 @@ pub(crate) fn stationary(a: f64, b: f64, c: f64) -> [f64; 2] {
     [q / a, c / q]
 }
 
-/// All violating stationary points and knots in one pass.
-/// Since both normalized tails have identical shape and joins, each
-/// tail difference is monotone from the common limit zero to its join.
-pub fn violations(early: &Curve, late: &Curve, tol: f64) -> Vec<(f64, f64)> {
-    if early.axis.bounds() != late.axis.bounds() || early.tails() != late.tails() {
-        return vec![(f64::NAN, f64::NAN)];
+fn finite(x: f64) -> Option<f64> {
+    x.is_finite().then_some(x)
+}
+
+// A common binary scale preserves rounding while keeping tiny
+// coefficients from vanishing in products and discriminants.
+fn scaled_coefficients([a, b, c]: [f64; 3]) -> Option<[f64; 3]> {
+    let peak = finite(a)?.abs().max(finite(b)?.abs()).max(finite(c)?.abs());
+    if peak == 0. {
+        return Some([0.; 3]);
     }
+    let scale = libm::scalbn(1., libm::ilogb(peak));
+    Some([a / scale, b / scale, c / scale])
+}
+
+// An overflowing quotient lies outside (0, 1) and says nothing
+// about the other root. Only NaN makes a root indeterminate.
+fn roots(a: f64, b: f64, c: f64) -> Option<[f64; 2]> {
+    let [a, b, c] = scaled_coefficients([a, b, c])?;
+    let roots = stationary(a, b, c);
+    roots.iter().all(|r| !r.is_nan()).then_some(roots)
+}
+
+// Preserve relative differences between adjacent values, including when
+// their individual logarithms round to the same number.
+fn log_ratio(a: f64, b: f64) -> f64 {
+    if (a - b).abs() <= 0.5 * b {
+        ((a - b) / b).ln_1p()
+    } else {
+        a.ln() - b.ln()
+    }
+}
+
+// The exponent is nonpositive. A product overflowing to -infinity is
+// complete decay, but a subnormal factor may still scale a large amount.
+fn decayed(amount: f64, exponent: f64) -> f64 {
+    let factor = exponent.exp();
+    if factor.is_normal() {
+        amount * factor
+    } else {
+        (amount.abs().ln() + exponent).exp().copysign(amount)
+    }
+}
+
+#[derive(Clone, Copy)]
+enum Tail {
+    Power { put: f64, join: f64, alpha: f64 },
+    Exponential { call: f64, join: f64, rate: f64 },
+}
+
+impl Tail {
+    // Keep the distance to the join in local coordinates. Rounding a
+    // strike to the join first can erase most of a steep tail's decay.
+    fn log_base(self, start: f64, end: f64, u: f64) -> f64 {
+        let h = end - start;
+        match self {
+            Self::Power { join, .. } => {
+                let x = if u == 1. { end } else { start + h * u };
+                if u == 0. || x < 0.5 * join {
+                    log_ratio(x, join)
+                } else {
+                    (((end - join) - h * (1. - u)) / join).ln_1p()
+                }
+            }
+            Self::Exponential { join, .. } => {
+                if u == 1. {
+                    join - end
+                } else {
+                    (join - start) - h * u
+                }
+            }
+        }
+    }
+
+    fn value(self, start: f64, end: f64, u: f64) -> f64 {
+        match self {
+            Self::Power { put, join, alpha } => {
+                // Away from the join, retain exact powers without a log round trip.
+                let x = if u == 1. {
+                    end
+                } else {
+                    start + (end - start) * u
+                };
+                if x <= 0.5 * join {
+                    let factor = (x / join).powf(alpha);
+                    if factor.is_normal() {
+                        return put * factor;
+                    }
+                }
+                decayed(put, alpha * self.log_base(start, end, u))
+            }
+            Self::Exponential { call, rate, .. } => {
+                decayed(call, rate * self.log_base(start, end, u))
+            }
+        }
+    }
+
+    // After dividing G' by the positive analytical slope factor, its
+    // turns solve Q = w P' + (v + m u) P'' = 0. Keep P' intact here:
+    // expanding Q can round a turn onto a zero of P' on steep wings.
+    fn partitions(self, x: f64, h: f64, coefficients: [f64; 3]) -> Option<[[f64; 2]; 7]> {
+        let [b, c, d] = scaled_coefficients(coefficients)?;
+        let mut split = [[0.; 2]; 7];
+        if [b, c, d] == [0.; 3] {
+            return Some(split);
+        }
+        let (w, v, m, denom) = match self {
+            Self::Power { alpha, .. } => {
+                // Divide by h first, then normalize. Form w + 2m before
+                // scaling to preserve the cancellation at alpha = 3.
+                let start = x / h;
+                let scale = (alpha - 1.).max(start).max(1.);
+                (
+                    (alpha - 1.) / scale,
+                    -start / scale,
+                    -1. / scale,
+                    (alpha - 3.) / scale,
+                )
+            }
+            Self::Exponential { rate, .. } => {
+                let k = rate * h;
+                if k > 1. {
+                    let v = if k.is_finite() {
+                        k.recip()
+                    } else {
+                        rate.recip() / h
+                    };
+                    (1., v, 0., 1.)
+                } else {
+                    (k, 1., 0., k)
+                }
+            }
+        };
+        let q = |u: f64| {
+            let first = cubic_slope([b, c, d], u)?;
+            let second = finite((6. * d).mul_add(u, 2. * c))?;
+            if first == 0. {
+                // Even if the reciprocal scale underflows, its sign is known.
+                return (v.signum() * second).partial_cmp(&0.);
+            }
+            w.mul_add(first, m.mul_add(u, v) * second).partial_cmp(&0.)
+        };
+        // Q and P' can turn less than one ulp apart. Probe both sides
+        // of each rounded vertex to catch a one-float sign change.
+        let neighbors = |u| {
+            [
+                libm::nextafter(u, f64::NEG_INFINITY),
+                u,
+                libm::nextafter(u, f64::INFINITY),
+            ]
+        };
+        let mut points = [0.; 6];
+        if d != 0. {
+            let p_vertex = -c / (3. * d);
+            points[..3].copy_from_slice(&neighbors(p_vertex));
+            if denom != 0. {
+                // Keep the small vertex displacement separate. For a distant
+                // P' vertex use the coefficient form to avoid cancellation.
+                let vertex = if p_vertex.abs() <= 2. {
+                    p_vertex - m.mul_add(p_vertex, v) / denom
+                } else {
+                    -c.mul_add(w + m, 3. * d * v) / (3. * d) / denom
+                };
+                points[3..].copy_from_slice(&neighbors(vertex));
+            }
+            points.sort_unstable_by(f64::total_cmp);
+        }
+        let (mut lo, mut left) = (0., q(0.)?);
+        for (pair, hi) in split.iter_mut().zip(points.into_iter().chain([1.])) {
+            if !(hi > lo && hi <= 1.) {
+                continue;
+            }
+            let right = q(hi)?;
+            if left != right {
+                // Approach a zero at a boundary from the nonzero side.
+                let sign = if left.is_eq() { right.reverse() } else { left };
+                *pair = bisect(lo, hi, sign, q)?;
+            }
+            (lo, left) = (hi, right);
+        }
+        Some(split)
+    }
+}
+
+// Compensated Horner evaluation of P'. Near a double root even the
+// rounding of the inner multiply-add can reverse the slope. Recover
+// the product residual and the sum residual (TwoSum) before scaling.
+fn cubic_slope([b, c, d]: [f64; 3], u: f64) -> Option<f64> {
+    let a = 3. * d;
+    let product = a * u;
+    let sum = product + 2. * c;
+    let shift = sum - product;
+    let error = (product - (sum - shift)) + (2. * c - shift) + a.mul_add(u, -product);
+    finite(error.mul_add(u, sum.mul_add(u, b)))
+}
+
+// A steep tail can decay across the final pair of adjacent floats.
+// Retain both candidates when no representable midpoint remains.
+fn bisect(
+    mut lo: f64,
+    mut hi: f64,
+    left: Ordering,
+    slope: impl Fn(f64) -> Option<Ordering>,
+) -> Option<[f64; 2]> {
+    loop {
+        let mid = lo.midpoint(hi);
+        if mid == lo || mid == hi {
+            return Some([lo, hi]);
+        }
+        let value = slope(mid)?;
+        if value.is_eq() {
+            return Some([mid; 2]);
+        }
+        if value == left {
+            lo = mid;
+        } else {
+            hi = mid;
+        }
+    }
+}
+
+fn mixed_gaps(
+    tail: Tail,
+    x: f64,
+    end: f64,
+    late: [f64; 4],
+    mut record: impl FnMut((f64, f64)),
+) -> Option<()> {
+    let h = end - x;
+    let [mut a, mut b, c, d] = late;
+    // The analytical slope is amplitude * exp(scale + power * log_base).
+    // Compare magnitudes in log space so neither rate*h overflow nor a
+    // vanishing premium can erase a sign change.
+    let (amplitude, scale, power) = match tail {
+        Tail::Power { put, join, alpha } => {
+            a -= 1. - x;
+            b += h;
+            (put, alpha.ln() + (h / join).ln(), alpha - 1.)
+        }
+        Tail::Exponential { call, rate, .. } => (-call, rate.ln() + h.ln(), rate),
+    };
+    let gap = |u| {
+        let strike = if u == 1. { end } else { x + h * u };
+        let v = tail.value(x, end, u);
+        Some((strike, finite(v - (((d * u + c) * u + b) * u + a))?))
+    };
+    let slope = |u| {
+        let p = cubic_slope([b, c, d], u)?;
+        if amplitude == 0. || p == 0. || amplitude.is_sign_positive() != p.is_sign_positive() {
+            return amplitude.partial_cmp(&p);
+        }
+        let ratio = log_ratio(amplitude.abs(), p.abs()) + scale + power * tail.log_base(x, end, u);
+        (amplitude.signum() * ratio).partial_cmp(&0.)
+    };
+    let split = tail.partitions(x, h, [b, c, d])?;
+    record(gap(0.)?);
+    let (mut lo, mut left) = (0., slope(0.)?);
+    for hi in split
+        .into_iter()
+        .flatten()
+        .filter(|&u| u > 0. && u < 1.)
+        .chain([1.])
+    {
+        let right = slope(hi)?;
+        if !left.is_eq() && right == left.reverse() {
+            for u in bisect(lo, hi, left, slope)? {
+                record(gap(u)?);
+            }
+        }
+        record(gap(hi)?);
+        (lo, left) = (hi, right);
+    }
+    Some(())
+}
+
+/// Check both sides of every join, including analytical premiums that
+/// may differ from the polynomial endpoint by a solver residual.
+/// Return the largest gap per strike above a finite, nonnegative tolerance,
+/// or a single NaN pair if separation cannot be certified.
+pub fn violations(early: &Curve, late: &Curve, tol: f64) -> Vec<(f64, f64)> {
+    calendar_cuts(early, late, tol).unwrap_or_else(|| vec![(f64::NAN, f64::NAN)])
+}
+
+fn calendar_cuts(early: &Curve, late: &Curve, tol: f64) -> Option<Vec<(f64, f64)>> {
+    let (l, r) = early.axis.bounds();
+    let (outer_l, outer_r) = late.axis.bounds();
+    let (alpha, rate) = early.tails();
+    if !early.nests_within(late) || !tol.is_finite() || tol < 0. {
+        return None;
+    }
+    let left = Tail::Power {
+        put: early.put,
+        join: l,
+        alpha,
+    };
+    let right = Tail::Exponential {
+        call: early.right,
+        join: r,
+        rate,
+    };
+    let mut cuts = Vec::new();
+    let mut record = |(x, gap): (f64, f64)| {
+        if gap > tol {
+            cuts.push((x, gap));
+        }
+    };
+    // In outward distance t = log(join/x) or x-join, the gap is
+    // A exp(-fast t) - B exp(-slow t). Any positive maximum is at
+    // the join unless both premiums are negative (solver residuals).
+    for (tail, join, fast, b, slow) in [
+        (left, outer_l, alpha, late.put, late.axis.power),
+        (right, outer_r, rate, late.right, late.axis.rate),
+    ] {
+        let a = finite(tail.value(join, join, 0.))?;
+        record((join, finite(a - b)?));
+        if a >= 0. || b >= 0. || fast == slow {
+            continue;
+        }
+        let log = log_ratio(-a, -b) + log_ratio(fast, slow);
+        if log <= 0. {
+            continue;
+        }
+        let delta = fast - slow;
+        let gap = decayed(-b, -log * (slow / delta)) * (delta / fast);
+        if gap > tol {
+            let t = finite(log / delta)?;
+            let x = match tail {
+                Tail::Power { .. } => join * (-t).exp(),
+                Tail::Exponential { .. } => finite(join + t)?,
+            };
+            if x == 0. {
+                return None;
+            }
+            record((x, gap));
+        }
+    }
+
     let mut grid = early.breaks().to_vec();
     grid.extend_from_slice(late.breaks());
     grid.sort_unstable_by(f64::total_cmp);
     grid.dedup();
-    let put = early.put - late.put;
-    let right = early.right - late.right;
-    if !put.is_finite() || !right.is_finite() {
-        return vec![(f64::NAN, f64::NAN)];
-    }
-    let mut cuts = Vec::new();
-    for (i, p) in grid.windows(2).enumerate() {
+    for p in grid.windows(2) {
         let local = |c: &Curve| {
             let i = c.axis.span(p[0]);
             let x = c.breaks()[i];
             let h = c.breaks()[i + 1] - x;
             restricted(c.pieces[i], (p[0] - x) / h, (p[1] - p[0]) / h)
         };
-        let early = local(early);
-        let late = local(late);
-        let gap: [f64; 4] = std::array::from_fn(|i| early[i] - late[i]);
-        if gap.iter().any(|v| !v.is_finite()) {
-            return vec![(f64::NAN, f64::NAN)];
+        let later = local(late);
+        if p[1] <= l || p[0] >= r {
+            let tail = if p[1] <= l { left } else { right };
+            mixed_gaps(tail, p[0], p[1], later, &mut record)?;
+            continue;
         }
-        let [a, b, c, d] = gap;
-        if i == 0 && a.max(put) > tol {
-            cuts.push((grid[0], a.max(put)));
-        }
-        for u in stationary(3. * d, 2. * c, b)
+        let earlier = local(early);
+        let [a, b, c, d] = std::array::from_fn(|i| earlier[i] - later[i]);
+        record((p[0], finite(a)?));
+        for u in roots(3. * d, 2. * c, b)?
             .into_iter()
             .filter(|u| *u > 0. && *u < 1.)
             .chain([1.])
         {
-            let value = ((d * u + c) * u + b) * u + a;
-            let value = if i + 2 == grid.len() && u == 1. {
-                value.max(right)
+            let value = finite(((d * u + c) * u + b) * u + a)?;
+            let x = if u == 1. {
+                p[1]
             } else {
-                value
+                p[0] + (p[1] - p[0]) * u
             };
-            if !value.is_finite() {
-                return vec![(f64::NAN, f64::NAN)];
-            }
-            if value > tol {
-                let x = if u == 1. {
-                    p[1]
-                } else {
-                    p[0] + (p[1] - p[0]) * u
-                };
-                cuts.push((x, value));
-            }
+            record((x, value));
         }
     }
-    cuts
+    cuts.sort_unstable_by(|a, b| a.0.total_cmp(&b.0).then(b.1.total_cmp(&a.1)));
+    cuts.dedup_by(|a, b| a.0 == b.0);
+    Some(cuts)
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn singular_left_power_scales_before_overflow() {
-        let curve = |put| Curve::from_pieces(vec![0.5, 1.5], vec![[0.; 4]], put, 0., 1.01, 4.);
-        let x = 5e-321;
-        assert_eq!(curve(0.).density(x), 0.);
-        // Split x^-0.99 into a bounded power and a ratio of similar small numbers.
-        let expected = 1.01 * 0.01 * (1e-320 / x) * (x / 0.5_f64).powf(0.01) / 0.5;
-        assert!((curve(1e-320).density(x) / expected - 1.).abs() < 1e-12);
-    }
-
-    #[test]
-    fn tiny_right_premium_keeps_density_finite() {
-        let curve = Curve::from_pieces(vec![0.5, 1.5], vec![[0.; 4]], 0., 1e-320, 2., 1e155);
-        assert!(curve.density(2.).is_finite());
-    }
-
-    #[test]
-    fn wing_guide_enforces_outer_floor_only_when_wing_is_quoted() -> crate::Result<()> {
-        let w = 0.15;
-        let knots: Vec<f64> = (-6..=6).map(|k| (k as f64 * 0.6 * w).exp()).collect();
-        let local = LocalWidth::flat(w);
-        let guide = WingGuide {
-            left: w,
-            right: w,
-            power: 6.0,
-            grade: 1.0,
-            coarse: false,
-        };
-        let solve_with_quoted = |quoted: (f64, f64)| -> crate::Result<Curve> {
-            let mut pilot_qp = Qp::default();
-            let pilot_basis = Basis::new(&mut pilot_qp, knots.clone(), 6.0, 6.0);
-            pilot_basis.regularize(&mut pilot_qp, &local, 0.05, 0.002);
-            let (psol, _) = pilot_qp.solve(1e-10)?;
-            let pilot = pilot_basis.solve(&psol);
-
-            let mut qp = Qp::default();
-            let basis = Basis::around(&mut qp, &pilot, 1e-4, 0.);
-            basis.regularize(&mut qp, &local, 0.05, 0.002);
-            basis.density_smooth(&mut qp, &local, 0.1, quoted, Some(guide));
-            // Push outer right-wing call price down to test whether the
-            // advisory outer lower-bound deficit prevents a density cliff to zero.
-            let x_mid = (1.5 * w).exp();
-            let c_mid = crate::black::normalized_call_from_w(x_mid, w * w);
-            qp.penalty((basis.call(x_mid) - Row::constant(c_mid)) * 1e3, 1.0);
-            qp.penalty(basis.call(*knots.last().unwrap()) * 1e4, 1.0);
-            let (sol, _) = qp.solve(1e-10)?;
-            Ok(basis.solve(&sol))
-        };
-
-        // Quoted right wing (> w): outer deficit prevents the far right tail from collapsing to 0.
-        let quoted_curve = solve_with_quoted((-1.8 * w, 1.8 * w))?;
-        let far_right = *knots.last().unwrap();
-        let inner_right = knots[knots.len() - 3];
-        assert!(
-            quoted_curve.density(far_right) > 1e-8 * quoted_curve.density(inner_right),
-            "expected WingGuide outer floor to keep quoted wing density positive: far={}, inner={}",
-            quoted_curve.density(far_right),
-            quoted_curve.density(inner_right)
-        );
-        // Unquoted right wing (<= w): outer deficit is inactive so the harsh upper
-        // penalty can drive the unquoted outer tail arbitrarily close to zero.
-        let unquoted_curve = solve_with_quoted((-0.5 * w, 0.5 * w))?;
-        assert!(
-            unquoted_curve.density(far_right) < 0.25 * quoted_curve.density(far_right),
-            "unquoted wing should not inherit quoted-wing outer floor: unquoted={}, quoted={}",
-            unquoted_curve.density(far_right),
-            quoted_curve.density(far_right)
-        );
-        Ok(())
-    }
-
-    #[test]
-    fn wing_guide_yields_to_hard_calendar_cut_without_infeasibility() -> crate::Result<()> {
-        // Two expiries sharing a wide delivery grid where a hard outer-wing
-        // density floor on the earlier expiry conflicts with a hard calendar
-        // cut capping its outer call price below the later expiry.
-        let w = 0.06;
-        let knots: Vec<f64> = (-6..=10).map(|k| (k as f64 * 0.6 * w).exp()).collect();
-        let local = LocalWidth::flat(w);
-        let guide = WingGuide {
-            left: w,
-            right: w,
-            power: 4.0,
-            grade: 1.0,
-            coarse: false,
-        };
-        let mut pilot_qp = Qp::default();
-        let pilot_basis = Basis::new(&mut pilot_qp, knots.clone(), 4.0, 4.0);
-        pilot_basis.regularize(&mut pilot_qp, &local, 0.05, 0.002);
-        let (psol, _) = pilot_qp.solve(1e-10)?;
-        let pilot = pilot_basis.solve(&psol);
-
-        let mut qp = Qp::default();
-        let basis = Basis::around(&mut qp, &pilot, 1e-4, 0.);
-        basis.regularize(&mut qp, &local, 0.05, 0.002);
-        basis.density_smooth(&mut qp, &local, 0.1, (-2.4 * w, 2.4 * w), Some(guide));
-        // Anchor positive time value at the outer edge of the quoted core
-        // while imposing a hard upper bound at the next outer knot (emulating
-        // a binding calendar / early-exercise cut). A hard outer-wing density
-        // floor (`outer >= inner * r_min`) conflicts with this bound and goes
-        // PrimalInfeasible, whereas the advisory inequality yields cleanly.
-        let x_edge = (2.4 * w).exp();
-        let c_edge = crate::black::normalized_call_from_w(x_edge, w * w);
-        qp.le(Row::constant(c_edge), basis.call(x_edge));
-        let x_far = (3.6 * w).exp();
-        qp.le(basis.call(x_far), Row::constant(1e-12));
-
-        let (sol, _) = qp.solve(1e-10)?;
-        let curve = basis.solve(&sol);
-        assert!(
-            curve.call(x_far) <= 1e-7,
-            "hard upper calendar bound must hold: call({x_far:.4}) = {}",
-            curve.call(x_far)
-        );
-        assert!(
-            curve.call(x_edge) >= c_edge - 1e-7,
-            "quoted edge lower bound must hold: call({x_edge:.4}) = {} < {c_edge}",
-            curve.call(x_edge)
-        );
-        Ok(())
-    }
-}
+mod tests;
