@@ -52,6 +52,10 @@ e.prices([("call", k), ("put", k)])          # [2.88, 5.36]
 e.iv(k)                                      # 0.2014
 e.total_variance(k)                          # 0.01000
 
+mf = e.model_free_variance()
+mf.vol                                       # 0.2018
+mf.tail_share                                # 0.1536
+
 d = e.distribution
 d.density(e.forward)                         # 0.0396
 d.cdf(90)                                    # 0.1591
@@ -63,6 +67,7 @@ d.condition(high=90).mean()                  # 85.56
 
 short = fit.surface.interpolate_expiry(45 / 365)
 short.forward                                # 99.50
+short.model_free_variance().vol              # 0.2017
 
 grid = e.evaluate([95, 100, 105], fields=["iv", "density"])
 grid["iv"]                                   # [0.2015, 0.2015, 0.2012]
@@ -81,6 +86,7 @@ Run [quickstart.py](https://github.com/everett-labs/unfold/blob/main/bindings/py
   `premium_style` defaults to `"upfront"`. Maturities are in years, rates and IVs are decimals, and unavailable values are `None`.
   One-sided quotes such as `call(90, bid=10.55)` are supported.
 - **Quote coverage** — `e.quoted_strike_range` spans the strikes with selected two-sided quotes, and `d.quoted_mass` gives the fitted probability of finishing in that range.
+- **Model-free variance** — `e.model_free_variance()` computes annualized continuous-strike log-contract variance (`variance`, `vol`, `quoted_vol`, `tail_share`, and `breakdown` with `quoted`, `left_tail`, `right_tail`) from the European-equivalent distribution; `e.model_free_variance_in(low=..., high=...)` restricts the strike strip. Both methods also work on `surface.interpolate_expiry(t)` (e.g. `30 / 365` for a 30-day VIX-style measure under the surface's variance clock).
 - **Futures deliveries** — Set `delivery` to the same nonblank string on expiries for the same futures contract. Each omitted or `None` delivery is independent. Read `e.delivery` or `surface.carry.deliveries` in maturity order.
   For multiple expiries, `fit.audit.calendar.checked_pairs` counts comparisons within deliveries and `skipped_pairs` counts adjacent transitions between them. With no comparisons, `passed` and `max_violation` are `None`.
 - **Carry & American options** — See [carry.py](https://github.com/everett-labs/unfold/blob/main/bindings/python/examples/carry.py) for `surface.carry.dividends`, `early_exercise_premium`, and `pricer(min_tree_steps=...)`.

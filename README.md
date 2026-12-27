@@ -60,6 +60,10 @@ fn main() -> unfold_core::Result<()> {
         expiry.iv(k)?;                             // 20.14%
         expiry.total_variance(k)?;                 // 0.01000
 
+        let mf = expiry.model_free_variance()?;
+        mf.vol();                                  // 20.18%
+        mf.tail_share();                           // 15.36%
+
         let dist = expiry.distribution();
         dist.density(f);                           // 0.0396
         dist.cdf(90.0);                            // 15.91%
@@ -72,6 +76,7 @@ fn main() -> unfold_core::Result<()> {
 
     let short = fit.surface.interpolate_expiry(45.0 / 365.0)?;
     short.forward();                               // 99.50
+    short.model_free_variance()?.vol();            // 20.17%
     Ok(())
 }
 ```

@@ -59,6 +59,10 @@ try {
   e.totalVariance(k);                    // 0.01000
   e.evaluate([95, 100, 105]).iv;         // [0.2015, 0.2015, 0.2012]
 
+  const mf = e.modelFreeVariance();
+  mf.vol;                                // 0.2018
+  mf.tail_share;                         // 0.1536
+
   const d = e.distribution();
   d.density(f);                          // 0.0396
   d.cdf(90);                             // 0.1591
@@ -70,6 +74,7 @@ try {
 
   const short = fit.surface.interpolateExpiry(45 / 365);
   short.forward();                       // 99.50
+  short.modelFreeVariance().vol;         // 0.2017
 } finally {
   fit.free();
 }
@@ -98,6 +103,7 @@ Call `fit.free()` in `finally`. The call is idempotent, and `FinalizationRegistr
 - **Contracts** are plain `ContractSpec` objects. Use `snake_case` strings for the combinations in the [supported contracts table](https://github.com/everett-labs/unfold#supported-contracts). `premium_style` defaults to `"upfront"`.
 - **Inputs** use years for maturities and decimals for rates and IVs. Unavailable values are `null`. One-sided quotes such as `put(95, null, 1.92)` are valid.
 - **Quote coverage** — `e.quotedStrikeRange()` spans the strikes with selected two-sided quotes, and `d.quotedMass()` gives the fitted probability of finishing in that range.
+- **Model-free variance** — `e.modelFreeVariance()` returns copied annualized continuous-strike log-contract variance (`variance`, `vol`, `quoted_vol`, `tail_share`, and `breakdown` with `quoted`, `left_tail`, `right_tail`) from the European-equivalent distribution; `e.modelFreeVarianceIn({ low, high })` restricts the strike strip. Both methods also work on `surface.interpolateExpiry(t)` (e.g. `30 / 365` for a 30-day VIX-style measure under the surface's variance clock).
 - **Futures deliveries** use the same nonblank `delivery` string for expiries on one futures contract. Each omitted or `null` delivery is independent. Read `e.delivery()` or `surface.carry().deliveries` in maturity order.
   For multiple expiries, `fit.audit.calendar.checked_pairs` counts comparisons within deliveries and `skipped_pairs` counts adjacent transitions between them. With no comparisons, `passed` and `max_violation` are `null`.
 - **Carry and American options** are covered in [carry.ts](https://github.com/everett-labs/unfold/blob/main/bindings/wasm/examples/carry.ts), including `surface.carry().dividends`, `earlyExercisePremium` and `pricer({ min_tree_steps })`.
