@@ -603,7 +603,7 @@ fn observation_uncertainty(rows: &[Observation], w: f64, scale: f64) -> (f64, f6
     // Fade the *increment* after scoring, so a coverage change cannot
     // be amplified by the steep activation of the curvature penalty.
     let fade = 1. - smoothstep(coverage / (3. * area), 2.5, 3.25);
-    if fade == 0. || mass == 0. {
+    if fade == 0. || mass == 0. || groups.len() < 2 {
         return (1., 0.);
     }
     let mass = mass.max(1.);
@@ -613,12 +613,11 @@ fn observation_uncertainty(rows: &[Observation], w: f64, scale: f64) -> (f64, f6
     let mut score = 0.;
     for (j, &(group, z, k, gap)) in groups.iter().enumerate() {
         // Half the geometric neighbor spacing, floored at 0.1 widths.
+        // `groups.len() >= 2` is guaranteed above.
         let left = if j > 0 {
             z - groups[j - 1].1
-        } else if groups.len() > 1 {
-            groups[1].1 - z
         } else {
-            0.
+            groups[1].1 - z
         };
         let right = groups.get(j + 1).map_or(left, |g| g.1 - z);
         let s = signal * (left * right / 0.04).max(1.);
@@ -653,6 +652,7 @@ fn atm_width(samples: &[Sample]) -> Option<(f64, f64)> {
                 s.quote.x,
                 s.time_value?,
                 s.quote.midpoint.map_or(0., |(_, w)| w),
+                s.quote.has_smile_spread(),
             ))
         })
         .collect::<Vec<_>>();
@@ -663,14 +663,15 @@ fn atm_width(samples: &[Sample]) -> Option<(f64, f64)> {
             .then_with(|| a.0.total_cmp(&b.0))
             .then_with(|| a.1.total_cmp(&b.1))
             .then_with(|| a.2.total_cmp(&b.2))
+            .then_with(|| a.3.cmp(&b.3))
     });
     // Select eight distinct strikes before testing confidence. When a bid
     // crosses exercise, its midpoint cannot bring a new strike into the
     // sample. Search farther only if this whole neighborhood has no price.
     let mut strikes = near.chunk_by(|a, b| a.0 == b.0);
-    let usable = |&(x, tv, weight): &(f64, f64, f64)| {
+    let usable = |&(x, tv, weight, smile): &(f64, f64, f64, bool)| {
         let w = implied_s_from_time_value(x, tv);
-        (weight > 0. && w.is_finite() && w > 0.).then_some((w, weight))
+        (weight > 0. && w.is_finite() && w > 0.).then_some((w, weight, smile))
     };
     let mut points = strikes
         .by_ref()
@@ -685,7 +686,23 @@ fn atm_width(samples: &[Sample]) -> Option<(f64, f64)> {
     }
     // A single median order statistic can jump when the closest strikes
     // change. Average the central half for both unit and fractional weights.
-    crate::statistics::central_half(points)
+    let all = crate::statistics::central_half(
+        points.iter().map(|&(w, weight, _)| (w, weight)).collect(),
+    )?;
+    // Within the ATM neighborhood, prefer quotes whose bid proves positive time
+    // value over wide ITM spreads straddling intrinsic, without letting a
+    // distant wing quote inflate the neighborhood width.
+    let smile_points: Vec<(f64, f64)> = points
+        .into_iter()
+        .filter(|&(_, _, smile)| smile)
+        .map(|(w, weight, _)| (w, weight))
+        .collect();
+    if let Some(smile) = crate::statistics::central_half(smile_points) {
+        if smile.0 < all.0 {
+            return Some(smile);
+        }
+    }
+    Some(all)
 }
 
 // Pool decreasing total variances independently for each delivery.
@@ -867,6 +884,18 @@ pub(super) enum SparseSmoothing {
     Coupled,
 }
 
+impl SparseSmoothing {
+    pub(super) fn for_expiry(cfg: &SplineConfig, carry: &CarryCurve, expiry: usize) -> Self {
+        if cfg.density_smooth == 0. {
+            Self::Off
+        } else if carry.calendar.group_of(expiry).expiries().len() > 1 {
+            Self::Coupled
+        } else {
+            Self::Standalone
+        }
+    }
+}
+
 pub(super) fn nearest_four<T>(groups: &[T], i: usize, strike: impl Fn(&T) -> f64) -> Vec<&T> {
     let x = strike(&groups[i]);
     let mut nearby = groups[i.saturating_sub(4)..(i + 5).min(groups.len())]
@@ -977,13 +1006,45 @@ pub(super) fn local_weights(
     result
 }
 
+#[derive(Clone, Copy)]
 pub(super) struct Smoothing {
     pub curvature: f64,
     pub slope: f64,
 }
 
+pub(super) struct SmoothingSample {
+    pub x: f64,
+    pub residual: f64,
+    pub noise: f64,
+    pub probe_noise: f64,
+    pub has_spread: bool,
+    pub tick: f64,
+}
+
 pub(super) fn weights(
     rows: &[Observation],
+    probe: &Curve,
+    price_scale: f64,
+    w: f64,
+    density_smooth: f64,
+    sparse: SparseSmoothing,
+) -> (Vec<f64>, Smoothing) {
+    let samples = rows
+        .iter()
+        .map(|o| SmoothingSample {
+            x: o.x,
+            residual: o.residual(probe.normalized_call(o.x).to_contract_call(price_scale)),
+            noise: o.noise,
+            probe_noise: o.probe_noise(),
+            has_spread: o.has_spread(),
+            tick: o.tick,
+        })
+        .collect::<Vec<_>>();
+    weights_from_samples(&samples, probe, price_scale, w, density_smooth, sparse)
+}
+
+pub(super) fn weights_from_samples(
+    rows: &[SmoothingSample],
     probe: &Curve,
     price_scale: f64,
     w: f64,
@@ -1002,12 +1063,7 @@ pub(super) fn weights(
     }
     let residuals = rows
         .iter()
-        .map(|o| {
-            (
-                o.residual(probe.normalized_call(o.x).to_contract_call(price_scale)),
-                o.noise,
-            )
-        })
+        .map(|o| (o.residual, o.noise))
         .collect::<Vec<_>>();
     let mut groups = Vec::new();
     let mut start = 0;
@@ -1017,7 +1073,7 @@ pub(super) fn weights(
         groups.push((x, start..end));
         start = end;
     }
-    let result = local_weights(&groups, &residuals, |i| rows[i].probe_noise());
+    let result = local_weights(&groups, &residuals, |i| rows[i].probe_noise);
     // Only same-direction misses at *distinct* adjacent strikes can
     // support releasing curvature. Opposing parity errors cancel.
     let signed = groups
@@ -1070,7 +1126,7 @@ pub(super) fn weights(
         let mut resolved_sum = 0_f64;
         for i in range.clone() {
             let o = &rows[i];
-            if o.has_spread() {
+            if o.has_spread {
                 trust = trust.max(result[i]);
                 let precision = result[i] / (1. + (o.noise / signal).powi(2));
                 quality = quality.max(precision);

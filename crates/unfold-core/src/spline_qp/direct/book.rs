@@ -734,6 +734,139 @@ pub(super) fn reliability(
     Ok(weights)
 }
 
+// Compute standalone sparse smoothing from an EEP-stripped stiff probe over the
+// exact screened American book (`reliability`'s rules), so early-exercise
+// premia cannot trigger false standalone releases while valid lone ITM
+// substitutes are seen without polluting `Probe::fit`, `DeliveryGrid`, or
+// `smile_core`.
+pub(super) fn standalone_smoothing(
+    chain: &PreparedChain<'_>,
+    obs: &quotes::ExpiryObservations,
+    cfg: &SplineConfig,
+    pilot: &Surface,
+    selected: &[bool],
+    plateau: bool,
+) -> Result<quotes::Smoothing> {
+    let carry = pilot.carry();
+    let (f, d, t) = (carry.f[0], carry.d[0], carry.times[0]);
+    let scale = carry.premium_scale(0);
+    let pricer = pilot.expiry(0).unwrap().pricer();
+    let mut indices = chain.expiries[0]
+        .rows
+        .clone()
+        .filter(|&i| selected[i])
+        .collect::<Vec<_>>();
+    indices.sort_unstable_by_key(|&i| {
+        let r = &chain.rows[i];
+        (r.strike.to_bits(), r.kind == OptionKind::Put)
+    });
+    let skip_unpaired_deep_itm = !chain.spec.is_futures_style_margin() && !plateau;
+    struct Stripped {
+        x: f64,
+        bid: Option<crate::prices::EuropeanCall>,
+        ask: Option<crate::prices::EuropeanCall>,
+        midpoint: Option<crate::prices::EuropeanCall>,
+        noise: f64,
+        has_spread: bool,
+        tick: f64,
+    }
+    let mut stripped = Vec::with_capacity(indices.len());
+    for &i in &indices {
+        let r = &chain.rows[i];
+        let k = r.strike;
+        let x = k / f;
+        if skip_unpaired_deep_itm && r.opposite.is_none() && r.kind.is_itm_beyond(x, 0.03) {
+            continue;
+        }
+        let spread = r.raw_spread();
+        if spread.is_none() && !r.kind.is_otm(x) {
+            continue;
+        }
+        let sigma = pilot.exercise_iv_status(0, k).0;
+        let vega = normalized_vega_sigma(x, sigma * sigma * t, t) * scale;
+        let floor = cfg.noise_floor_vp * 0.01 * vega;
+        let half = spread.map_or(0., |s| s.width() / 2.);
+        let base_noise = r.tick.hypot(half).hypot(floor);
+        let value = pricer.price(r.kind, k)?;
+        let eep = value - pricer.european_price(r.kind, k)?;
+        let mut screen = opposite_weight(r, &indices, chain, f, d, base_noise);
+        if chain.spec.is_futures()
+            && !chain.has_parity_pair(r)
+            && r.kind.is_otm(x)
+            && r.bid.is_some_and(|b| b.value() > value)
+            && crossed_bid(r, indices.iter().map(|&u| &chain.rows[u]), d.max(1.))
+        {
+            let miss = r.bid.map_or(0., |b| (b.value() - value).max(0.));
+            screen /= 1. + (miss / r.tick.hypot(half)).powi(2);
+        }
+        if !(screen.is_finite() && screen > 0.) {
+            continue;
+        }
+        let noise = base_noise / screen.sqrt();
+        let to_call = |p: crate::prices::RawPrice| {
+            crate::prices::RawPrice::new(p.value() - eep)
+                .pilot_call(r.kind, scale, x)
+                .to_contract_call(scale)
+        };
+        stripped.push(Stripped {
+            x,
+            bid: r.bid.map(to_call),
+            ask: r.ask.map(to_call),
+            midpoint: spread.map(|s| to_call(s.midpoint())),
+            noise,
+            has_spread: spread.is_some(),
+            tick: r.tick,
+        });
+    }
+    let mut qp = Qp::default();
+    let basis = Basis::probe_like(&mut qp, pilot.curve(0));
+    basis.regularize(&mut qp, &obs.local, 1., LOGNORMAL);
+    let mut loss = Vec::new();
+    for q in &stripped {
+        let price = basis.call(q.x) * (scale / q.noise);
+        if let Some(b) = q.bid {
+            loss.push((qp::Row::constant(b.value() / q.noise) - price.clone(), 1.));
+        }
+        if let Some(a) = q.ask {
+            loss.push((price.clone() - qp::Row::constant(a.value() / q.noise), 1.));
+        }
+        if let Some(m) = q.midpoint {
+            let r = price - qp::Row::constant(m.value() / q.noise);
+            loss.push((r.clone(), 0.5));
+            loss.push((r * -1., 0.5));
+        }
+    }
+    let curve = qp
+        .probe(loss)
+        .map(|sol| basis.solve(&sol))
+        .unwrap_or_else(|_| pilot.curve(0).clone());
+    let samples = stripped
+        .iter()
+        .map(|q| {
+            let call = curve.normalized_call(q.x).to_contract_call(scale);
+            let residual = q.ask.map_or(0., |a| (call.value() - a.value()).max(0.))
+                - q.bid.map_or(0., |b| (b.value() - call.value()).max(0.));
+            quotes::SmoothingSample {
+                x: q.x,
+                residual,
+                noise: q.noise,
+                probe_noise: q.noise,
+                has_spread: q.has_spread,
+                tick: q.tick,
+            }
+        })
+        .collect::<Vec<_>>();
+    Ok(quotes::weights_from_samples(
+        &samples,
+        &curve,
+        scale,
+        obs.width,
+        cfg.density_smooth * obs.noise_multiplier,
+        quotes::SparseSmoothing::Standalone,
+    )
+    .1)
+}
+
 fn opposite_weight(
     r: &Row,
     indices: &[usize],

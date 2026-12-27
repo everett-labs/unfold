@@ -260,7 +260,8 @@ fn coupled_calendar_repairs_broad_inversions() -> Result<()> {
         let mut step = spot_step(&probe, &current, SUPPORT);
         step.damping = 0.8;
         step.spot.as_mut().unwrap().refresh = refresh;
-        let (trial, _, mut cache) = probe.program(None, &mut vec![], &make, Some(&mut step))?;
+        let (trial, _, mut cache) =
+            probe.program(None, &mut vec![], &make, Some(&mut step), None)?;
         if budget > 0 {
             let cached = step.verify(&trial, &mut cache)?;
             assert_eq!(cached, step.verify(&trial, &mut TerminalPrices::default())?);
@@ -272,6 +273,54 @@ fn coupled_calendar_repairs_broad_inversions() -> Result<()> {
     for refresh in [true, false] {
         assert!(gaps(&run(16, refresh)?, &STRIKES)?.is_empty());
     }
+    Ok(())
+}
+
+#[test]
+fn fixed_strike_cuts_clears_uncertified_put_inversions_within_budget() -> Result<()> {
+    // Start from an uncertified pilot where expiry 0 is inflated relative to
+    // expiry 1 on ITM puts while moving down toward the true quotes on step 1
+    // (origin >= 0 in Branch 2). Pure-smile clearance must certify within a
+    // modest refinement budget instead of oscillating via premature carry cuts.
+    let (mut input, reference) = fixture()?;
+    // Keep only calls at K >= 110 on expiry 0 so `calendar_move` is absent for
+    // those puts and fixed-strike certification exercises Branch 2 directly.
+    input.expiries[0]
+        .quotes
+        .retain(|q| !(q.kind == Put && q.strike >= 110.));
+    let chain = input.prepare()?;
+    let base = reference.carry();
+    let mut solution = reference.clone().into_solution();
+    // Inflate expiry 0 to expiry 1's curve and shift expiry 0 forward down so
+    // the initial iterate has put calendar inversions at K = 110, 115, 120.
+    solution.curves[0] = reference.curve(1).clone();
+    let mut raw = DecodedCarry::from_curve(base);
+    raw.forward[0] -= 0.4;
+    let current = make(solution, raw.trial(base, &chain)?);
+    assert!(
+        !gaps(&current, &[110., 115., 120.])?.is_empty(),
+        "expected uncertified starting iterate with ITM put inversions"
+    );
+
+    let run = |budget: usize| -> Result<Surface> {
+        let mut cfg = FitConfig::default();
+        cfg.spline.max_cal_refinements = budget;
+        let probe = fit(&chain, base, &cfg)?;
+        let selected = vec![true; chain.rows.len()];
+        let reliability = vec![1.; chain.rows.len()];
+        let mut step = spot_step(&probe, &current, SUPPORT);
+        step.selected = &selected;
+        step.reliability = &reliability;
+        step.damping = 0.5;
+        step.spot.as_mut().unwrap().refresh = false;
+        let (trial, _, _) = probe.program(None, &mut vec![], &make, Some(&mut step), None)?;
+        Ok(trial)
+    };
+    assert!(
+        !gaps(&run(0)?, &[110., 115., 120.])?.is_empty(),
+        "expected unconstrained step 1 to retain ITM put inversions so Branch 2 runs"
+    );
+    assert!(gaps(&run(8)?, &STRIKES)?.is_empty());
     Ok(())
 }
 
@@ -484,7 +533,7 @@ fn coupled_calendar_handles_missing_slopes() -> Result<()> {
     let mut step = spot_step(&probe, &current, Debias(&[None, Some(10.), None]));
     step.selected = &[false; ROWS + 2];
     step.damping = 1e4;
-    let (trial, _, _) = probe.program(None, &mut vec![], &make, Some(&mut step))?;
+    let (trial, _, _) = probe.program(None, &mut vec![], &make, Some(&mut step), None)?;
     assert!(gaps(&trial, &[k])?.is_empty());
     Ok(())
 }

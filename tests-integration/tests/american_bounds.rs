@@ -460,8 +460,8 @@ fn american_lower_bound_constrains_futures_with_a_spot_reference() -> Result<()>
         vec![ExpiryQuotes::new(
             0.25,
             vec![
-                Quote::bid_only(Call, 100., 7.),
-                Quote::ask_only(Put, 100., 4.),
+                Quote::bid_only(Call, 100., 5.5),
+                Quote::ask_only(Put, 100., 2.5),
                 Quote::call(102., 4., 4.1),
             ],
         )],
@@ -482,8 +482,8 @@ fn american_lower_bound_constrains_futures_with_a_spot_reference() -> Result<()>
         ErrorKind::InsufficientQuotes
     );
     input.expiries[0].quotes = vec![
-        Quote::ask_only(Call, 100., 4.),
-        Quote::bid_only(Put, 100., 7.),
+        Quote::ask_only(Call, 100., 2.5),
+        Quote::bid_only(Put, 100., 5.5),
         Quote::put(98., 4., 4.1),
     ];
     let mirrored = unfold(&input)?;
