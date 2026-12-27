@@ -14,11 +14,14 @@
 
 //! Borrowed views of fitted expiries.
 
+mod delta;
 mod distribution;
 mod pricer;
 
 use std::fmt;
 
+pub use delta::DeltaBasis;
+pub use delta::DeltaPoint;
 pub(crate) use distribution::Cumulative;
 pub use distribution::Distribution;
 pub use distribution::ModelFreeVariance;
@@ -502,4 +505,66 @@ impl<'a> InterpolatedExpiry<'a> {
     pub fn distribution(&self) -> Distribution<'a> {
         Distribution::new(self.source)
     }
+}
+
+// Keep the listed and interpolated query APIs identical, including which
+// strict IV implementation is used for the final strike.
+macro_rules! delta_queries {
+    ($this:ident, $source:expr, $surface:expr) => {
+        /// Resolve a signed, undiscounted Black forward delta using strict European-equivalent IV.
+        /// See [`Self::smile_at_delta_with`] for the supported conventions and error cases.
+        pub fn smile_at_delta(&self, kind: OptionKind, delta: f64) -> Result<Option<DeltaPoint>> {
+            self.smile_at_delta_with(kind, delta, DeltaBasis::Forward)
+        }
+
+        /// Resolve a signed Black delta at this maturity. Calls require a positive delta
+        /// and puts a negative one, strictly inside the chosen [`DeltaBasis`] multiplier.
+        /// Returns `None` if the strike or its strict [IV](Self::iv) is unavailable.
+        ///
+        /// # Errors
+        ///
+        /// Invalid inputs and unsupported bases return [`InvalidInput`](crate::ErrorKind::InvalidInput).
+        /// Ambiguous strikes or failed numerical convergence return [`SolverFailure`](crate::ErrorKind::SolverFailure).
+        pub fn smile_at_delta_with(
+            &$this,
+            kind: OptionKind,
+            delta: f64,
+            basis: DeltaBasis,
+        ) -> Result<Option<DeltaPoint>> {
+            let multiplier = basis.multiplier($surface, $this.discount_factor(), $this.prepaid_forward())?;
+            delta::resolve($source, $this.maturity(), kind, delta, basis, multiplier, |strike| $this.iv(strike))
+        }
+
+        /// Strike from [`Self::smile_at_delta`].
+        pub fn strike_for_delta(&self, kind: OptionKind, delta: f64) -> Result<Option<f64>> {
+            Ok(self.smile_at_delta(kind, delta)?.map(|p| p.strike))
+        }
+
+        /// Strike from [`Self::smile_at_delta_with`].
+        pub fn strike_for_delta_with(
+            &self, kind: OptionKind, delta: f64, basis: DeltaBasis,
+        ) -> Result<Option<f64>> {
+            Ok(self.smile_at_delta_with(kind, delta, basis)?.map(|p| p.strike))
+        }
+
+        /// Strict IV from [`Self::smile_at_delta`].
+        pub fn iv_at_delta(&self, kind: OptionKind, delta: f64) -> Result<Option<f64>> {
+            Ok(self.smile_at_delta(kind, delta)?.map(|p| p.iv))
+        }
+
+        /// Strict IV from [`Self::smile_at_delta_with`].
+        pub fn iv_at_delta_with(
+            &self, kind: OptionKind, delta: f64, basis: DeltaBasis,
+        ) -> Result<Option<f64>> {
+            Ok(self.smile_at_delta_with(kind, delta, basis)?.map(|p| p.iv))
+        }
+    };
+}
+
+impl Expiry<'_> {
+    delta_queries!(self, Source::Mixture(Mixture::Fitted(*self)), self.surface);
+}
+
+impl InterpolatedExpiry<'_> {
+    delta_queries!(self, self.source, self.representative().surface);
 }

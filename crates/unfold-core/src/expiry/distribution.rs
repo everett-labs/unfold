@@ -112,7 +112,7 @@ impl Condition {
 pub(super) struct PowerWing {
     end: Ratio,
     // A contraction can round end to one while the log join is still distinct.
-    log_end: f64,
+    pub(super) log_end: f64,
     k: f64,
     weight: f64,
 }
