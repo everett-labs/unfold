@@ -16,7 +16,10 @@
 
 use exn::bail;
 
-use super::Expiry;
+use super::Mixture;
+use super::Ratio;
+use super::Source;
+use super::Surface;
 use crate::OptionKind;
 use crate::OptionKind::Call;
 use crate::Result;
@@ -50,16 +53,21 @@ pub struct DeltaPoint {
 }
 
 impl DeltaBasis {
-    fn multiplier(self, e: Expiry<'_>) -> Result<f64> {
-        let spec = e.surface.spec();
-        let spot = e.surface.carry().spot();
+    pub(super) fn multiplier(
+        self,
+        surface: &Surface,
+        discount: Option<f64>,
+        prepaid: Option<f64>,
+    ) -> Result<f64> {
+        let spec = surface.spec();
+        let spot = surface.carry().spot();
         let m = match self {
             Self::Forward => Some(1.),
             Self::DiscountedForward if spec.is_inverse() => None,
             Self::DiscountedForward if spec.is_futures_style_margin() => Some(1.),
-            Self::DiscountedForward => e.discount_factor(),
+            Self::DiscountedForward => discount,
             Self::Spot if spec.is_inverse() || spec.is_futures() => None,
-            Self::Spot => e.prepaid_forward().zip(spot).map(|(a, s)| a / s),
+            Self::Spot => prepaid.zip(spot).map(|(a, s)| a / s),
         };
         let Some(m) = m else {
             bail!(UnfoldError::invalid_input("unsupported delta basis"));
@@ -95,13 +103,17 @@ fn representable(f: f64, strike: f64) -> bool {
 
 // Nonnegative floats have ordered bits. Return the last valid float toward b.
 fn bisect(a: f64, b: f64, valid: impl Fn(f64) -> bool) -> f64 {
+    try_bisect(a, b, |x| Ok(valid(x))).expect("infallible predicate")
+}
+
+fn try_bisect(a: f64, b: f64, valid: impl Fn(f64) -> Result<bool>) -> Result<f64> {
     let (mut a, mut b) = (a.to_bits(), b.to_bits());
     while a.abs_diff(b) > 1 {
         let mid = (a + b) / 2;
-        let inside = valid(f64::from_bits(mid));
+        let inside = valid(f64::from_bits(mid))?;
         (a, b) = if inside { (mid, b) } else { (a, mid) };
     }
-    f64::from_bits(a)
+    Ok(f64::from_bits(a))
 }
 
 fn crosses(a: f64, b: f64) -> bool {
@@ -157,15 +169,41 @@ fn abs_d2(z: f64, turn: f64, x: f64) -> f64 {
     }
 }
 
+impl<'a> Mixture<'a> {
+    fn active(self) -> impl Iterator<Item = (f64, &'a Curve)> {
+        self.components()
+            .filter(|(w, _)| *w != 0.)
+            .map(|(w, e)| (w, e.surface.curve(e.index)))
+    }
+
+    // Match the one-sided limit of the full call, including negative component wings.
+    fn wing_limit(self, j: f64) -> f64 {
+        let intrinsic = (1. - j).max(0.);
+        let call = self.blend(|e| {
+            let curve = e.surface.curve(e.index);
+            let wing = if j < 1. { curve.put } else { curve.right };
+            intrinsic + wing
+        });
+        (call - intrinsic).max(0.)
+    }
+
+    // Components of one delivery share the outer joins and tail exponents.
+    fn joins(self) -> [f64; 2] {
+        let grid = self.active().next().unwrap().1.breaks();
+        [grid[0], grid[grid.len() - 1]]
+    }
+}
+
 // On the power tail c' increases, so G for d2 < 0 strictly decreases.
 // The other branch has 1 + c' >= 0 throughout.
-fn left_tail_cut(curve: &Curve, z: f64) -> Option<f64> {
-    if z <= 0. || curve.put <= 0. {
+fn left_tail_cut(mix: Mixture<'_>, z: f64) -> Option<f64> {
+    if z <= 0. {
         return None;
     }
+    let (_, curve) = mix.active().next()?;
     let left = curve.breaks()[0];
     let (alpha, _) = curve.tails();
-    let scale = alpha * curve.put / left;
+    let scale = mix.blend(|e| alpha * e.surface.curve(e.index).put / left);
     if scale <= 1. {
         return None;
     }
@@ -241,6 +279,46 @@ fn stationary_cuts(
     }
 }
 
+// Restrict each cubic to the common span before blending its derivatives.
+// This keeps the width-scaled third derivative even on very narrow spans.
+fn blended_piece(mix: Mixture<'_>, a: f64, b: f64) -> [f64; 4] {
+    let mut piece = [0.; 4];
+    for (w, curve) in mix.active() {
+        let grid = curve.breaks();
+        let i = grid.partition_point(|&x| x <= a) - 1;
+        let h = grid[i + 1] - grid[i];
+        let u = (a - grid[i]) / h;
+        let r = (b - a) / h;
+        let [_, l, q, c] = curve.pieces[i];
+        piece[1] += w * (((3. * c * u + 2. * q) * u + l) * r);
+        piece[2] += w * ((3. * c * u + q) * r * r);
+        piece[3] += w * (c * r * r * r);
+    }
+    piece
+}
+
+fn spline_cuts(mix: Mixture<'_>, z: f64, mut split: impl FnMut(f64, bool)) {
+    for (_, curve) in mix.active() {
+        for (span, &piece) in curve.breaks().windows(2).zip(&curve.pieces) {
+            let (a, b) = (span[0], span[1]);
+            if !violates_slope_bounds(piece, b - a) {
+                continue;
+            }
+            // Only the other component can have knots strictly inside this span.
+            let mut l = a;
+            for (_, component) in mix.active() {
+                let grid = component.breaks();
+                let first = grid.partition_point(|&x| x <= a);
+                for &r in grid[first..].iter().take_while(|&&x| x < b) {
+                    stationary_cuts(blended_piece(mix, l, r), l, r, z, &mut split);
+                    l = r;
+                }
+            }
+            stationary_cuts(blended_piece(mix, l, b), l, b, z, &mut split);
+        }
+    }
+}
+
 fn intervals(f: f64, z: f64) -> Vec<(f64, f64)> {
     // |z| < 39 even for subnormal tails, so k(128) > 1024.
     let max = bisect(0., 1024., |k| representable(f, f * k.exp()));
@@ -255,8 +333,13 @@ fn intervals(f: f64, z: f64) -> Vec<(f64, f64)> {
     vec![(0., end)]
 }
 
+// Equality belongs to the spline at both outer joins.
+fn below_join(x: f64, j: f64) -> bool {
+    if j < 1. { x < j } else { x <= j }
+}
+
 struct Query<'a> {
-    e: Expiry<'a>,
+    source: Source<'a>,
     z: f64,
 }
 
@@ -265,19 +348,17 @@ struct Candidate(f64, f64, Option<f64>, bool);
 
 impl Query<'_> {
     // A join ratio marks the first float after a join, even if another cut coincides.
-    fn cuts(&self, a: f64, b: f64) -> Vec<(f64, Option<f64>)> {
-        let (e, z) = (self.e, self.z);
+    fn cuts(&self, a: f64, b: f64, hint: f64) -> Vec<(f64, Option<f64>)> {
+        let z = self.z;
         let turn = z.clamp(a, b);
-        let hint = e.atm_iv().unwrap_or_default() * e.maturity().sqrt();
         let mut cuts = Vec::from([a, turn, 2. * z, hint, b].map(|s| (s, None)));
-        let curve = e.surface.curve(e.index);
-        let grid = curve.breaks();
         // Bracket each ratio on the actual s grid, including near s = z where
         // inverting the quadratic via ln(x) can lose the discriminant.
-        let mut split = |lo, hi, ratio, join| {
-            let below = |s| {
-                let x = log_ratio(z, s).exp();
-                if ratio < 1. { x < ratio } else { x <= ratio }
+        let mut split = |lo, hi, boundary, join| {
+            let below = |s| match self.source {
+                Source::Mixture(_) => below_join(log_ratio(z, s).exp(), boundary),
+                // The continuous wing end can round to one in ratio space.
+                Source::Contracted(_) => log_ratio(z, s) <= boundary,
             };
             let side = below(lo);
             if below(hi) != side {
@@ -285,22 +366,24 @@ impl Query<'_> {
                 cuts.extend([(s, None), (f64::from_bits(s.to_bits() + 1), join)]);
             }
         };
-        for join in [grid[0], grid[grid.len() - 1]] {
-            for (lo, hi) in [(a, turn), (turn, b)] {
-                split(lo, hi, join, Some(join));
+        for (lo, hi) in [(a, turn), (turn, b)] {
+            match self.source {
+                Source::Mixture(mix) => {
+                    for j in mix.joins() {
+                        split(lo, hi, j, Some(j));
+                    }
+                }
+                Source::Contracted(c) => split(lo, hi, c.wing.log_end, None),
             }
         }
-        if let Some(x) = left_tail_cut(curve, z) {
-            split(turn, b, x, None);
-        }
-        for (span, &piece) in grid.windows(2).zip(&curve.pieces) {
-            let (l, r) = (span[0], span[1]);
-            if violates_slope_bounds(piece, r - l) {
-                stationary_cuts(piece, l, r, z, |x, positive_d2| {
-                    let (lo, hi) = if positive_d2 { (a, turn) } else { (turn, b) };
-                    split(lo, hi, x, None);
-                });
+        if let Source::Mixture(mix) = self.source {
+            if let Some(x) = left_tail_cut(mix, z) {
+                split(turn, b, x, None);
             }
+            spline_cuts(mix, z, |x, positive_d2| {
+                let (lo, hi) = if positive_d2 { (a, turn) } else { (turn, b) };
+                split(lo, hi, x, None);
+            });
         }
         cuts.retain(|&(s, _)| a <= s && s <= b);
         cuts.sort_by_key(|(s, join)| (s.to_bits(), join.is_none()));
@@ -308,37 +391,43 @@ impl Query<'_> {
         cuts
     }
 
-    fn price(&self, x: f64) -> f64 {
+    fn price(&self, x: f64) -> Result<f64> {
         // Match strict IV, including loss of put time value in the rounded full call.
-        let call = self.e.surface.curve(self.e.index).call(x);
-        (call - (1. - x).max(0.)).max(0.)
+        match self.source {
+            Source::Mixture(mix) => {
+                let c = mix.blend(|e| e.surface.curve(e.index).call(x));
+                let tv = if x < 1. { c - (1. - x) } else { c };
+                Ok(tv.max(0.))
+            }
+            Source::Contracted(c) => c.time_value(Ratio(x)),
+        }
     }
 
-    fn candidates(&self) -> Result<Vec<Candidate>> {
+    fn candidates(&self, hint: f64) -> Result<Vec<Candidate>> {
         let black = |s| black::black_otm_price_at_fixed_d1(self.z, s);
-        let residual = |s| black(s) - self.price(log_ratio(self.z, s).exp());
+        let residual = |s| {
+            let h = black(s) - self.price(log_ratio(self.z, s).exp())?;
+            if !h.is_finite() {
+                bail!(UnfoldError::solver_failure("nonfinite delta residual"));
+            }
+            Ok(h)
+        };
         let mut roots = Vec::new();
-        for (a, b) in intervals(self.e.forward(), self.z) {
+        for (a, b) in intervals(self.source.forward(), self.z) {
             let (mut lo, mut left) = (a, 0.);
-            for (hi, join) in self.cuts(a, b) {
-                let right = residual(hi);
-                if !right.is_finite() {
-                    bail!(UnfoldError::solver_failure("nonfinite delta residual"));
-                }
+            for (hi, join) in self.cuts(a, b, hint) {
+                let right = residual(hi)?;
                 // Downward jumps at joins are discontinuities, not interior roots.
                 let crossing = crosses(left, right) && (join.is_none() || left < 0.);
-                let near = join.is_some_and(|j| {
-                    let curve = self.e.surface.curve(self.e.index);
+                let near = if let (Some(j), Source::Mixture(mix)) = (join, self.source) {
                     let intrinsic = (1. - j).max(0.);
-                    let wing = if j < 1. { curve.put } else { curve.right };
-                    let call = intrinsic + self.e.surface.resolve_zero(wing);
-                    let mut limits = [self.price(j), (call - intrinsic).max(0.)];
+                    let mut limits = [self.price(j)?, mix.wing_limit(j)];
                     if (hi <= self.z) != (j < 1.) {
                         limits.reverse();
                     }
                     // Bound Black rounding and cancellation of the intrinsic value on either side.
                     let [before, after] = limits;
-                    let pad = |p| f64::EPSILON * (32. * p + 2. * intrinsic);
+                    let pad = |p| f64::EPSILON * (32. * p + 8. * intrinsic);
                     let (pb, pa) = (pad(before), pad(after));
                     let (low, high) = (black(lo), black(hi));
                     // Black at the join lies in [low, high]. Either side can cross in either
@@ -347,9 +436,14 @@ impl Query<'_> {
                         || (left >= -pb && low <= before + pb)
                         || (low <= after + pa && right >= -pa)
                         || (high >= after - pa && right <= pa)
-                });
+                } else {
+                    false
+                };
                 if crossing || near {
-                    let s_lo = bisect_crossing(lo, hi, left, residual);
+                    let s_lo = try_bisect(lo, hi, |s| {
+                        let y = residual(s)?;
+                        Ok(if left < 0. { y <= 0. } else { y >= 0. })
+                    })?;
                     let s_hi = f64::from_bits(s_lo.to_bits() + 1);
                     roots.push(Candidate(s_lo, s_hi, join, crossing && join.is_some()));
                 }
@@ -398,21 +492,26 @@ fn probe_strikes(
 }
 
 pub(super) fn resolve(
-    e: Expiry<'_>,
+    source: Source<'_>,
+    maturity: f64,
     kind: OptionKind,
     target: f64,
     basis: DeltaBasis,
+    m: f64,
+    iv: impl Fn(f64) -> Result<Option<f64>>,
 ) -> Result<Option<DeltaPoint>> {
-    let m = basis.multiplier(e)?;
     let Some(z) = fixed_d1(kind, target, m)? else {
         return Ok(None);
     };
-    let candidates = Query { e, z }.candidates()?;
-    let (f, sqrt_t) = (e.forward(), e.maturity().sqrt());
+    let (f, sqrt_t) = (source.forward(), maturity.sqrt());
+    let hint = iv(f)?.unwrap_or_default() * sqrt_t;
+    let candidates = Query { source, z }.candidates(hint)?;
     let d = target.abs();
     let tolerance = 1e-9_f64.min(1e-5 * d.min(m - d));
-    let grid = e.surface.curve(e.index).breaks();
-    let joins = [grid[0], grid[grid.len() - 1]].map(|x| (f * x).to_bits());
+    let joins = match source {
+        Source::Mixture(mix) => mix.joins().map(|x| (f * x).to_bits()),
+        Source::Contracted(_) => [u64::MAX; 2],
+    };
     // For deltas indistinguishable at rounding precision, prefer the closest join strike.
     let rank = |p: DeltaPoint| {
         let [a, b] = joins.map(|k| k.abs_diff(p.strike.to_bits()));
@@ -430,12 +529,24 @@ pub(super) fn resolve(
         for k in centers {
             probes.extend((-2..=2).filter_map(|i| k.checked_add_signed(i)));
         }
-        for pair in centers.windows(2) {
-            probe_strikes(&mut probes, pair[0], pair[1], target, |bits| {
+        let [mut lo, _, hi] = centers;
+        let mut probe = |a, b| {
+            probe_strikes(&mut probes, a, b, target, |bits| {
                 let k = f64::from_bits(bits);
-                Ok(e.iv(k)?.map(|iv| delta_at(k, iv)))
-            })?;
+                Ok(iv(k)?.map(|vol| delta_at(k, vol)))
+            })
+        };
+        // Rounding K / F decides which adjacent strikes straddle the jump.
+        if let Some(j) = join {
+            let below = |k| below_join(k / f, j);
+            let (l, h) = (f64::from_bits(lo), f64::from_bits(hi));
+            if below(l) && !below(h) {
+                let before = bisect(l, h, below).to_bits();
+                probe(lo, before)?;
+                lo = before + 1;
+            }
         }
+        probe(lo, hi)?;
         probes.sort_unstable();
         probes.dedup();
         probes.retain(|&bits| representable(f, f64::from_bits(bits)));
@@ -443,7 +554,7 @@ pub(super) fn resolve(
         let (mut all_strict, mut bracket) = (true, false);
         for bits in probes {
             let strike = f64::from_bits(bits);
-            let Some(iv) = e.iv(strike)? else {
+            let Some(iv) = iv(strike)? else {
                 all_strict = false;
                 prev = None;
                 continue;
@@ -496,14 +607,66 @@ pub(super) fn resolve(
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use super::Candidate;
+    use super::Mixture;
+    use super::Query;
+    use super::Source;
+    use super::fixed_d1;
+    use super::intervals;
+    use super::log_ratio;
+    use super::probe_strikes;
+    use super::representable;
+    use super::stationary_cuts;
+    use super::violates_slope_bounds;
+    use crate::OptionKind;
+    use crate::OptionKind::Call;
+    use crate::OptionKind::Put;
+    use crate::Result;
     use crate::Surface;
+    use crate::black;
+    use crate::spline_qp::Curve;
     use crate::test_support::load_fixture;
 
     fn test_surface(curve: Curve) -> Surface {
         let mut chain = load_fixture("ext_bimodal_event");
         chain.expiries.truncate(1);
         Surface::from_test_curves(&chain, vec![curve], 1e-8)
+    }
+
+    #[test]
+    fn blended_wing_keeps_the_strict_put_next_to_the_join() -> Result<()> {
+        let curve = |put, lift| {
+            let controls = [0.75, 2. / 3., 5. / 12., 0., 0., 0., 0.];
+            Curve::from_controls(
+                &[0.25, 0.5, 1., 1.5, 1.75],
+                controls.map(|c| c + lift).to_vec(),
+                put,
+                2.,
+                0.1,
+            )
+        };
+        let chain = load_fixture("ext_bimodal_event");
+        let curves = vec![curve(-1e-9, 0.), curve(1e-7, 1.2e-7)];
+        let snapshot = Surface::from_test_curves(&chain, curves, 1e-8).to_snapshot();
+        let surface = Surface::from_snapshot(snapshot)?;
+        let t = surface.maturities();
+        let e = surface.interpolate_expiry((t[0] + t[1]) / 2.)?;
+        let source = e.source;
+        let Source::Mixture(mix) = source else {
+            unreachable!()
+        };
+        let k = f64::from_bits((0.25 * e.forward()).to_bits() - 1);
+        let x = k / e.forward();
+        assert!(x < 0.25);
+        let vol = e.iv(k)?.unwrap();
+        let d = black::black_forward_delta(Put, x, vol * e.maturity().sqrt());
+        let z = fixed_d1(Put, d, 1.)?.unwrap();
+        let query = Query { source, z };
+        // Both ratios round to the same intrinsic. Clamping first inflates the wing limit.
+        assert_eq!(mix.wing_limit(0.25), query.price(x)?);
+        assert!(query.candidates(0.)?.iter().any(|c| c.2 == Some(0.25)));
+        assert_eq!(e.strike_for_delta(Put, d)?, Some(k));
+        Ok(())
     }
 
     #[test]
@@ -518,8 +681,9 @@ mod tests {
         let surface = test_surface(curve);
         let e = surface.expiry(0).unwrap();
         let z = black::norm_cdf_inv(1.32e-4);
-        let query = Query { e, z };
-        let roots = query.candidates()?;
+        let source = Source::Mixture(Mixture::Fitted(e));
+        let query = Query { source, z };
+        let roots = query.candidates(e.atm_iv().unwrap_or_default() * e.maturity().sqrt())?;
         assert_eq!(roots.len(), 3);
         let expected = [1.495124056872, 1.667784013444, 1.818866054416];
         for (Candidate(s, _, _, _), expected) in roots.into_iter().zip(expected) {
@@ -546,11 +710,13 @@ mod tests {
         let surface = test_surface(curve);
         let e = surface.expiry(0).unwrap();
         let z = -4.957167309482986;
-        let query = Query { e, z };
-        let roots = query.candidates()?;
+        let source = Source::Mixture(Mixture::Fitted(e));
+        let query = Query { source, z };
+        let roots = query.candidates(e.atm_iv().unwrap_or_default() * e.maturity().sqrt())?;
         let Candidate(lo, hi, _, jump) = roots.iter().find(|c| c.2 == Some(5.)).unwrap();
-        let residual =
-            |s| black::black_otm_price_at_fixed_d1(z, s) - query.price(log_ratio(z, s).exp());
+        let residual = |s| {
+            black::black_otm_price_at_fixed_d1(z, s) - query.price(log_ratio(z, s).exp()).unwrap()
+        };
         assert!(!jump && residual(*lo) > 0. && residual(*hi) < 0.);
         Ok(())
     }
