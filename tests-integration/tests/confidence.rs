@@ -22,6 +22,7 @@ use tests_integration::spot::DT;
 use tests_integration::spot::RATE;
 use tests_integration::spot::spot_book;
 use unfold_core::CalibrationConfidence;
+use unfold_core::CarrySource;
 use unfold_core::ConfidenceLevel;
 use unfold_core::ConfidenceReason;
 use unfold_core::ContractSpec;
@@ -211,6 +212,90 @@ fn sparse_parity_flags_weak_carry_while_staying_informational() -> Result<()> {
         "{margin_pub_conf:?}"
     );
     assert!(margin_pub_conf.reasons.is_empty(), "{margin_pub_conf:?}");
+    Ok(())
+}
+
+#[test]
+fn only_an_active_public_forward_clears_weak_forward() -> Result<()> {
+    // Both wide pairs imply 100 but lie outside the parity screen for a disabled publication.
+    let quotes = vec![
+        Quote::call(90.0, 10.5, 11.5),
+        Quote::put(90.0, 0.5, 1.5),
+        Quote::call(110.0, 0.5, 1.5),
+        Quote::put(110.0, 10.5, 11.5),
+    ];
+    let mut chain = OptionChain::new(
+        ContractSpec::linear_futures(European, FuturesStyle),
+        0.01,
+        vec![ExpiryQuotes::new(0.25, quotes)],
+    );
+    chain.spot_ref = Some(101.0);
+    chain.expiries[0].public_forward = Some(100.0);
+    let accepted = unfold(&chain)?;
+    assert!(matches!(
+        accepted.surface.carry().sources()[0],
+        CarrySource::JointFit { public_forward_weight: Some(w), .. } if w > 0.0
+    ));
+    let conf = &accepted.diagnostics.confidence;
+    assert_confidence_invariants(conf);
+    assert!(conf.weak_forwards.is_empty());
+    assert!(!conf.reasons.contains(&ConfidenceReason::WeakForward));
+
+    chain.expiries[0].public_forward = Some(120.0);
+    let rejected = unfold(&chain)?;
+    assert_eq!(
+        rejected.surface.carry().sources(),
+        &[CarrySource::SpotReference]
+    );
+    let conf = &rejected.diagnostics.confidence;
+    assert_confidence_invariants(conf);
+    assert_eq!(conf.weak_forwards, [0]);
+    assert!(conf.reasons.contains(&ConfidenceReason::WeakForward));
+
+    // A single ATM pair restores the joint fit but leaves the publication disabled.
+    chain.expiries[0]
+        .quotes
+        .extend(parity_expiry(&[(100.0, 4.0)]).quotes);
+    let disabled = unfold(&chain)?;
+    assert!(matches!(
+        disabled.surface.carry().sources()[0],
+        CarrySource::JointFit {
+            public_forward_weight: Some(0.0),
+            ..
+        }
+    ));
+    let conf = &disabled.diagnostics.confidence;
+    assert_confidence_invariants(conf);
+    assert_eq!(conf.weak_forwards, [0]);
+    assert!(conf.reasons.contains(&ConfidenceReason::WeakForward));
+    Ok(())
+}
+
+#[test]
+fn screened_tight_pairs_cannot_clear_weak_forward_on_spot_fallback() -> Result<()> {
+    // Both tight pairs imply 100 and would each contribute a full unit of information.
+    let mut chain = OptionChain::new(
+        ContractSpec::linear_futures(European, FuturesStyle),
+        0.01,
+        vec![parity_expiry(&[(90.0, 11.0), (110.0, 1.0)])],
+    );
+    chain.spot_ref = Some(101.0);
+    chain.expiries[0].public_forward = Some(100.0);
+    let accepted = unfold(&chain)?;
+    let conf = &accepted.diagnostics.confidence;
+    assert_confidence_invariants(conf);
+    assert!(conf.weak_forwards.is_empty());
+    assert!(!conf.reasons.contains(&ConfidenceReason::WeakForward));
+
+    chain.expiries[0].public_forward = Some(120.0);
+    let rejected = unfold(&chain)?;
+    let carry = rejected.surface.carry();
+    assert_eq!(carry.sources(), &[CarrySource::SpotReference]);
+    assert_eq!(carry.forwards(), &[101.0]);
+    let conf = &rejected.diagnostics.confidence;
+    assert_confidence_invariants(conf);
+    assert_eq!(conf.weak_forwards, [0]);
+    assert!(conf.reasons.contains(&ConfidenceReason::WeakForward));
     Ok(())
 }
 
@@ -1031,6 +1116,29 @@ fn five_strike_conflict_outranks_non_actionable_neighbors() -> Result<()> {
             ))?;
         }
     }
+    Ok(())
+}
+
+#[test]
+fn stronger_put_wing_conflict_does_not_mask_atm_call() -> Result<()> {
+    let mut chain = OptionChain::new(
+        ContractSpec::linear_futures(European, FuturesStyle),
+        0.01,
+        vec![parity_expiry(&NINE_STRIKES[2..7])],
+    );
+    replace_front_quote(&mut chain, Quote::put(110.0, 12.99, 13.01));
+    let wing = &unfold(&chain)?.diagnostics.confidence;
+    assert_confidence_invariants(wing);
+    assert_eq!(wing.level, ConfidenceLevel::Informational);
+    assert!(!wing.reasons.contains(&ConfidenceReason::QuoteConflict));
+    assert_eq!(wing.suspect_strike, None);
+
+    replace_front_quote(&mut chain, Quote::call(100.0, 4.99, 5.01));
+    let both = &unfold(&chain)?.diagnostics.confidence;
+    assert_confidence_invariants(both);
+    assert_eq!(both.level, ConfidenceLevel::Investigate);
+    assert!(both.reasons.contains(&ConfidenceReason::QuoteConflict));
+    assert_eq!(both.suspect_strike.map(|s| s.strike), Some(100.0));
     Ok(())
 }
 
