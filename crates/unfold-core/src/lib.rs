@@ -95,6 +95,7 @@
 //! | Change fit settings | [`unfold_with`], [`FitConfig`], [`QuoteSelection`], [`config`] |
 //! | Fit successive snapshots | [`Engine::fit`], [`Engine::fit_anchored`] |
 //! | Price options and read IV | [`Expiry::prices`], [`Expiry::iv`], [`Pricer`] |
+//! | Measure log-contract variance | [`Expiry::model_free_variance`], [`Expiry::model_free_variance_in`], [`ModelFreeVariance`] |
 //! | Query probabilities and quantiles | [`Expiry::distribution`], [`Distribution`] |
 //! | Summarize a tail | [`Distribution::condition`], [`Distribution::moments`], [`Moments`] |
 //! | Compare forwards and rates | [`Surface::carry`], [`CarryCurve::interpolate`] |
@@ -192,8 +193,10 @@ pub use error::UnfoldError;
 pub use expiry::Distribution;
 pub use expiry::Expiry;
 pub use expiry::InterpolatedExpiry;
+pub use expiry::ModelFreeVariance;
 pub use expiry::Moments;
 pub use expiry::Pricer;
+pub use expiry::VarianceBreakdown;
 pub use spline_qp::Surface;
 pub use spline_qp::SurfaceSnapshot;
 
