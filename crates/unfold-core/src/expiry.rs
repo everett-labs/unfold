@@ -16,6 +16,7 @@
 
 mod delta;
 mod distribution;
+mod greeks;
 mod pricer;
 
 use std::fmt;
@@ -28,6 +29,7 @@ pub use distribution::ModelFreeVariance;
 pub use distribution::Moments;
 pub use distribution::VarianceBreakdown;
 pub(crate) use distribution::resolve_density;
+pub use greeks::BlackGreeks;
 pub(crate) use pricer::CalendarPricers;
 pub use pricer::Pricer;
 
@@ -142,9 +144,32 @@ impl Surface {
     }
 }
 
-// Use each view's target carry and strict IV for the same six queries.
-macro_rules! delta_queries {
+// Use each view's target carry and strict IV for all smile queries.
+macro_rules! smile_queries {
     ($this:ident, $source:expr, $surface:expr) => {
+        /// European-equivalent Black Greeks on the undiscounted forward basis.
+        /// See [`Self::black_greeks_with`] for strike and IV requirements.
+        pub fn black_greeks(&self, kind: OptionKind, strike: f64) -> Result<Option<BlackGreeks>> {
+            self.black_greeks_with(kind, strike, DeltaBasis::Forward)
+        }
+
+        /// Fixed-volatility [`BlackGreeks`] at the strict [IV](Self::iv).
+        /// Returns `None` when that IV is unavailable. Unsupported bases are
+        /// rejected before checking the strike or looking up IV.
+        pub fn black_greeks_with(
+            &$this,
+            kind: OptionKind,
+            strike: f64,
+            basis: DeltaBasis,
+        ) -> Result<Option<BlackGreeks>> {
+            let scale = greeks::scale(
+                basis, $surface, $this.forward(), $this.discount_factor(),
+                $this.prepaid_forward(), $this.zero_rate(), $this.implied_yield(),
+            )?;
+            let Some(iv) = $this.iv(strike)? else { return Ok(None) };
+            greeks::black(scale, kind, strike, $this.forward(), $this.maturity(), iv).map(Some)
+        }
+
         /// [`Self::smile_at_delta_with`] using undiscounted Black forward delta.
         pub fn smile_at_delta(&self, kind: OptionKind, delta: f64) -> Result<Option<DeltaPoint>> {
             self.smile_at_delta_with(kind, delta, DeltaBasis::Forward)
@@ -331,7 +356,7 @@ impl<'a> Expiry<'a> {
         self.surface.iv_at_ratio(self.index, 1.0)
     }
 
-    delta_queries!(self, Source::Mixture(Mixture::Fitted(*self)), self.surface);
+    smile_queries!(self, Source::Mixture(Mixture::Fitted(*self)), self.surface);
 
     /// Total implied variance to expiry, `iv(strike)² × maturity`.
     /// Uses the strict European-equivalent [IV](Self::iv), including for American
@@ -559,7 +584,7 @@ impl<'a> InterpolatedExpiry<'a> {
         })
     }
 
-    delta_queries!(self, self.source, self.representative().surface);
+    smile_queries!(self, self.source, self.representative().surface);
 
     /// Terminal distribution in price units.
     pub fn distribution(&self) -> Distribution<'a> {

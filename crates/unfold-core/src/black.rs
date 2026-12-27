@@ -19,6 +19,8 @@
 use std::f64::consts::FRAC_1_SQRT_2;
 use std::f64::consts::PI;
 
+use crate::BlackGreeks;
+use crate::DeltaBasis;
 use crate::chain::OptionKind;
 use crate::prices::NormalizedCall;
 
@@ -309,145 +311,104 @@ pub(crate) fn implied_vol_from_normalized_call(x: f64, c: NormalizedCall, t: f64
     implied_s_from_normalized_call(x, c.value()) / t.sqrt()
 }
 
-#[cfg(test)]
-mod tests {
-    use approx::abs_diff_eq;
-
-    use super::*;
-
-    #[test]
-    fn scaled_erfc_preserves_relative_accuracy_into_the_asymptotic_tail() {
-        assert!((erfcx(3.) / 0.17900115118138996 - 1.).abs() < 5e-16);
-        assert!((erfcx(1e150) / 5.641895835477563e-151 - 1.).abs() < 5e-16);
-        assert!(erfcx(f64::MAX) > 0.);
+// Keep the ordinary arithmetic path for typical scales. If an intermediate
+// leaves the normal range, combine binary exponents before rounding to f64.
+pub(crate) fn scaled_product(numerators: &[f64], denominators: &[f64]) -> f64 {
+    let mut value = 1.;
+    let mut normal = true;
+    for &factor in numerators {
+        value *= factor;
+        normal &= value.is_normal();
     }
-
-    #[test]
-    fn normal_quantile_resolves_central_and_subnormal_probabilities() {
-        let p = f64::from_bits(0.5_f64.to_bits() - 1);
-        // The first neglected term of the inverse CDF is cubic in p - 1/2.
-        let expected = (p - 0.5) * (2. * PI).sqrt();
-        assert!((norm_cdf_inv(p) / expected - 1.).abs() <= f64::EPSILON);
-        for p in [0.9, 0.5, 0.1, 1e-50, 1e-300, 1e-315, f64::from_bits(1)] {
-            let z = norm_cdf_inv(p);
-            assert!((norm_cdf(z) / p - 1.).abs() < 5e-13, "p={p}, z={z}");
-        }
+    for &factor in denominators {
+        value /= factor;
+        normal &= value.is_normal();
     }
-
-    #[test]
-    fn fixed_d1_premiums_resolve_both_put_branches_and_tiny_widths() {
-        // Direct high-precision evaluations of the Black CDF differences.
-        for (z, s, expected) in [
-            (-10., 1e-12, 7.474560254588601e-37),
-            (-2., 1e-9, 8.490702613945274e-12),
-            (0., 1e-6, 3.9894203040156567e-7),
-            (2., 1e-4, 8.490991062238884e-7),
-            (10., 1e-9, 7.474560255315792e-34),
-            (-2., 0.2, 0.0015896193420728358),
-            (2., 0.2, 0.001821226713835877),
-            (2., 3., 0.1649792559821348),
-            (2., 50., 0.9761255438147285),
-        ] {
-            let price = black_otm_price_at_fixed_d1(z, s);
-            assert!((price / expected - 1.).abs() < 1e-13, "z={z}, s={s}");
-        }
+    if normal {
+        return value;
     }
-
-    // Evaluate the call directly on both wings, independently of BlackTerms.
-    fn reference_call(x: f64, s: f64) -> f64 {
-        let cdf = |z: f64| 0.5 * (1.0 + libm::erf(z / std::f64::consts::SQRT_2));
-        let z = (1.0 / x).ln() / s;
-        cdf(z + s / 2.0) - x * cdf(z - s / 2.0)
+    let mut fraction = 1.;
+    let mut exponent = 0;
+    for &factor in numerators {
+        let (m, e) = libm::frexp(factor);
+        fraction *= m;
+        exponent += e;
     }
-
-    #[test]
-    fn inversion_distinguishes_intrinsic_from_invalid_quotes() {
-        assert_eq!(implied_s_from_normalized_call(0.5, 0.5 - 1e-15), 0.0);
-        assert!(implied_s_from_normalized_call(0.5, 0.49).is_nan());
-        assert!(implied_s_from_normalized_call(1.2, 1.0).is_nan());
-        assert!(implied_s_from_normalized_call(0.0, 1.0).is_nan());
+    for &factor in denominators {
+        let (m, e) = libm::frexp(factor);
+        fraction /= m;
+        exponent -= e;
     }
+    libm::scalbn(fraction, exponent)
+}
 
-    #[test]
-    fn inversion_preserves_tiny_time_values_on_either_wing_and_at_the_forward() {
-        let price = 1e-30;
-        let atm = implied_s_from_time_value(1., price);
-        // The ATM expansion starts with s / sqrt(2 pi).
-        assert!((atm / price - (2. * PI).sqrt()).abs() < 1e-12);
-        for x in [0.5_f64, 2.] {
-            let s = implied_s_from_time_value(x, price);
-            let z = x.ln().abs() / s;
-            let tail = |d: f64| 0.5 * libm::erfc(d * FRAC_1_SQRT_2);
-            let expected = x.min(1.) * tail(z - s / 2.) - x.max(1.) * tail(z + s / 2.);
-            assert!(
-                (expected / price - 1.).abs() < 1e-8,
-                "x={x}, s={s}, price={expected}"
-            );
-        }
-    }
+/// Validated carry for the target maturity. The differentiated underlying
+/// is the spot for BSM and the forward for both Black-76 conventions.
+#[derive(Clone, Copy)]
+pub(crate) struct GreekScale {
+    pub basis: DeltaBasis,
+    pub multiplier: f64,
+    pub underlying: f64,
+    pub discount: f64,
+    pub rate: f64,
+    pub yield_rate: Option<f64>,
+}
 
-    #[test]
-    fn implied_deviation_round_trips_resolvable_time_values() {
-        let deviations = [0.01, 0.05, 0.25, 0.8, 2.2];
-        for &x in &[0.35, 0.7, 0.99, 1.0, 1.01, 1.5, 2.5, 5.0] {
-            let mut checked = 0;
-            for s in deviations {
-                let tv = reference_call(x, s) - (1.0 - x).max(0.0);
-                if tv > 1e-13 {
-                    let c = normalized_call_from_w(x, s * s);
-                    let s_inv = implied_s_from_normalized_call(x, c);
-                    assert!(
-                        abs_diff_eq!(s_inv, s, epsilon = 1e-9),
-                        "x={x} s={s} c={c} s_inv={s_inv}"
-                    );
-                    checked += 1;
-                }
-            }
-            // Near the forward even the two smallest deviations are resolvable.
-            let expected = if (0.99..=1.01).contains(&x) {
-                deviations.len()
+impl GreekScale {
+    pub(crate) fn black(
+        self,
+        kind: OptionKind,
+        forward: f64,
+        x: f64,
+        t: f64,
+        iv: f64,
+    ) -> BlackGreeks {
+        let sqrt_t = t.sqrt();
+        let s = iv * sqrt_t;
+        let terms = BlackTerms::new(x.ln(), s);
+        let BlackTerms { d1, d2 } = terms;
+        let eta = if kind == OptionKind::Call { 1. } else { -1. };
+        let phi = norm_pdf(d1);
+        let delta = eta * norm_cdf(eta * d1);
+        // x phi(d2) = phi(d1). Scale the small tail before it can underflow.
+        let adjusted = eta
+            * if eta * d2 <= 0. {
+                0.5 * (-0.5 * d1 * d1).exp() * erfcx(d2.abs() * FRAC_1_SQRT_2)
             } else {
-                3
+                x * norm_cdf(eta * d2)
             };
-            assert_eq!(checked, expected, "x={x}");
-        }
-    }
-
-    #[test]
-    fn black_prices_inversion_and_vega_match_the_direct_call_formula() {
-        let (forward, discount, t, sigma) = (100.0, 0.97, 0.5_f64, 0.3);
-        let s = sigma * t.sqrt();
-        for x in [0.8_f64, 1.0, 1.2] {
-            let reference = |vol: f64| reference_call(x, vol * t.sqrt());
-            let call = reference(sigma);
-            assert!(
-                abs_diff_eq!(normalized_call_from_w(x, s * s), call, epsilon = 1e-12),
-                "x={x}"
-            );
-            assert!(
-                abs_diff_eq!(implied_s_from_normalized_call(x, call), s, epsilon = 1e-9),
-                "x={x}"
-            );
-
-            let strike = forward * x;
-            let price = |kind| black_price(kind, forward, strike, t, sigma, discount);
-            let call_price = price(OptionKind::Call);
-            assert!(
-                abs_diff_eq!(call_price, discount * forward * call, epsilon = 1e-10),
-                "x={x}"
-            );
-            let spread = call_price - price(OptionKind::Put);
-            assert!(
-                abs_diff_eq!(spread, discount * (forward - strike), epsilon = 1e-10),
-                "x={x}"
-            );
-
-            let h = 1e-5;
-            let slope = (reference(sigma + h) - reference(sigma - h)) / (2.0 * h);
-            assert!(
-                abs_diff_eq!(normalized_vega_sigma(x, s * s, t), slope, epsilon = 1e-8),
-                "x={x}"
-            );
+        let m = self.multiplier;
+        let d = self.discount;
+        let r = self.rate;
+        let carry = match self.yield_rate {
+            Some(q) if q != r => {
+                scaled_product(&[d, forward, q, delta], &[])
+                    - scaled_product(&[d, forward, r, adjusted], &[])
+            }
+            _ if r == 0. => 0.,
+            _ => {
+                // Strict IV can resolve widths below the pricing cutoff.
+                let otm = if x == 1. {
+                    terms.otm_price(x, kind)
+                } else {
+                    black_otm_price_at_fixed_d1(d1, s)
+                };
+                scaled_product(&[d, forward, r, kind.intrinsic(1., x) + otm], &[])
+            }
+        };
+        BlackGreeks {
+            basis: self.basis,
+            iv,
+            delta: m * delta,
+            premium_adjusted_delta: m * adjusted,
+            gamma: scaled_product(&[m, phi], &[self.underlying, s]),
+            vega: scaled_product(&[d, forward, sqrt_t, phi], &[]),
+            theta: scaled_product(&[d, forward, -0.5, phi, iv], &[sqrt_t]) + carry,
+            vanna: scaled_product(&[-phi, d2, m], &[iv]),
+            volga: scaled_product(&[phi, d1, d2, d, forward, sqrt_t], &[iv]),
         }
     }
 }
+
+#[cfg(test)]
+mod tests;

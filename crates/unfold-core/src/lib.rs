@@ -190,6 +190,7 @@ pub use error::ErrorKind;
 pub use error::Exn;
 pub use error::Result;
 pub use error::UnfoldError;
+pub use expiry::BlackGreeks;
 pub use expiry::DeltaBasis;
 pub use expiry::DeltaPoint;
 pub use expiry::Distribution;
