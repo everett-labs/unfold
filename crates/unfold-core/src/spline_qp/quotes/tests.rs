@@ -578,3 +578,122 @@ fn daily_conflict_conserves_probe_variance_and_upfront_attenuates_itm_parity() -
     );
     Ok(())
 }
+
+#[test]
+fn single_strike_book_keeps_neutral_observation_uncertainty() -> Result<()> {
+    // One wide two-sided strike has no neighboring strikes to establish a
+    // curvature spacing scale, so observation uncertainty stays neutral (1.0).
+    let one = build_european_chain(0.25, 0.20, &[0.0], 0.50, |_| (0.0, 0.0));
+    let (_, obs_one) = prepare_european_obs(&one)?;
+    assert_abs_diff_eq!(obs_one[0].noise_multiplier, 1.0, epsilon = 1e-12);
+
+    // Positive control: adding wide neighboring strikes activates uncertainty scaling.
+    let multi = build_european_chain(0.25, 0.20, &[-0.25, 0.0, 0.25], 0.50, |_| (0.0, 0.0));
+    let (_, obs_multi) = prepare_european_obs(&multi)?;
+    assert!(
+        obs_multi[0].noise_multiplier > 1.5,
+        "expected multi-strike wide book to scale uncertainty, got {}",
+        obs_multi[0].noise_multiplier
+    );
+    Ok(())
+}
+
+#[test]
+fn atm_width_ignores_intrinsic_straddling_wide_itm_quotes() -> Result<()> {
+    let t: f64 = 1.0 / 8760.0;
+    let sigma = 0.30;
+    let true_w = sigma * t.sqrt();
+    let c100 = 100.0 * crate::black::normalized_call_from_w(1.0, true_w * true_w);
+    let mut quotes = vec![
+        Quote::call(100.0, c100 - 0.01, c100 + 0.01),
+        Quote::put(100.0, c100 - 0.01, c100 + 0.01),
+    ];
+    // Surrounding wide ITM quotes whose bids sit below intrinsic carry fake
+    // midpoint time value and must not inflate the near-0DTE ATM width.
+    for k in [96.0, 97.0, 98.0, 99.0] {
+        let intrinsic = 100.0 - k;
+        quotes.push(Quote::call(k, intrinsic - 0.05, intrinsic + 0.15));
+        quotes.push(Quote::ask_only(Put, k, 0.01));
+    }
+    for k in [101.0, 102.0, 103.0, 104.0] {
+        let intrinsic = k - 100.0;
+        quotes.push(Quote::put(k, intrinsic - 0.05, intrinsic + 0.15));
+        quotes.push(Quote::ask_only(Call, k, 0.01));
+    }
+    let mut chain = OptionChain::new(
+        ContractSpec::linear_spot(European),
+        0.01,
+        vec![ExpiryQuotes::new(t, quotes)],
+    );
+    chain.spot_ref = Some(100.0);
+    let (_, obs) = prepare_european_obs(&chain)?;
+    assert_abs_diff_eq!(obs[0].width, true_w, epsilon = 5e-4);
+
+    // Fallback: when only intrinsic-straddling ITM quotes exist, width estimation
+    // still succeeds instead of failing.
+    let mut fallback = OptionChain::new(
+        ContractSpec::linear_futures(European, FuturesStyle),
+        0.01,
+        vec![ExpiryQuotes::new(
+            t,
+            chain.expiries[0]
+                .quotes
+                .iter()
+                .filter(|q| q.strike != 100.0)
+                .cloned()
+                .collect(),
+        )],
+    );
+    fallback.expiries[0].public_forward = Some(100.0);
+    let (_, fallback_obs) = prepare_european_obs(&fallback)?;
+    assert!(fallback_obs[0].width.is_finite() && fallback_obs[0].width > 0.0);
+    Ok(())
+}
+
+#[test]
+fn atm_width_is_not_hijacked_by_far_wing_otm_when_near_atm_is_wide_itm() -> Result<()> {
+    let t: f64 = 1.0 / 365.0;
+    for (label, near_strikes) in [
+        (
+            "full 8-strike neighborhood",
+            &[96.0, 97.0, 98.0, 99.0, 101.0, 102.0, 103.0, 104.0][..],
+        ),
+        (
+            "small 4-strike neighborhood",
+            &[98.0, 99.0, 101.0, 102.0][..],
+        ),
+    ] {
+        let mut base_quotes = Vec::new();
+        for &k in near_strikes {
+            if k < 100.0 {
+                let intrinsic = 100.0 - k;
+                base_quotes.push(Quote::call(k, intrinsic - 0.05, intrinsic + 0.15));
+            } else {
+                let intrinsic = k - 100.0;
+                base_quotes.push(Quote::put(k, intrinsic - 0.05, intrinsic + 0.15));
+            }
+        }
+        let build = |quotes: Vec<Quote>| {
+            let mut expiry = ExpiryQuotes::new(t, quotes);
+            expiry.public_forward = Some(100.0);
+            OptionChain::new(
+                ContractSpec::linear_futures(European, FuturesStyle),
+                0.01,
+                vec![expiry],
+            )
+        };
+        let (_, base_obs) = prepare_european_obs(&build(base_quotes.clone()))?;
+        let mut with_far = base_quotes;
+        // A 1-tick OTM call far in the wing has `has_smile_spread() == true`
+        // and huge implied width (~4x near-ATM); it must not hijack `atm_width`.
+        with_far.push(Quote::call(120.0, 0.01, 0.02));
+        let (_, far_obs) = prepare_european_obs(&build(with_far))?;
+        assert!(
+            far_obs[0].width <= base_obs[0].width * 1.15,
+            "{label}: far wing hijacked atm_width: base={}, with_far={}",
+            base_obs[0].width,
+            far_obs[0].width
+        );
+    }
+    Ok(())
+}

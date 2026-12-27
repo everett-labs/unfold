@@ -338,6 +338,18 @@ fn block(
     }
     let selected = quotes::selected_rows(chain, probe.carry, cfg.quote_selection);
     let pilot = make(probe.solution(), probe.carry.clone());
+    let standalone_smoothing = (chain.expiries.len() == 1 && cfg.spline.density_smooth > 0.)
+        .then(|| {
+            book::standalone_smoothing(
+                chain,
+                &probe.observations[0],
+                &cfg.spline,
+                &pilot,
+                &selected,
+                false,
+            )
+        })
+        .transpose()?;
     let reliability = book::reliability(chain, &cfg.spline, &pilot, &selected, &[])?;
     let tol = cfg.american.tolerance_ticks;
     let n = selected.iter().filter(|&&s| s).count() as f64;
@@ -376,7 +388,8 @@ fn block(
                 model: Default::default(),
             };
             let saved_cuts = cuts.len();
-            let proposal = probe.program(anchor, cuts, &make, Some(&mut step));
+            let proposal =
+                probe.program(anchor, cuts, &make, Some(&mut step), standalone_smoothing);
             predict = step.predict;
             let trial = match proposal {
                 Err(e) if e.kind() == SolverFailure && *spent < budget && trust.damping < 1. => {

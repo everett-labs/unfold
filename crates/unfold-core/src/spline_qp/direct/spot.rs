@@ -86,6 +86,7 @@ struct Driver<'a> {
     bounds: &'a [(f64, f64)],
     anchor: Option<&'a Surface>,
     selected: Vec<bool>,
+    standalone_smoothing: Option<quotes::Smoothing>,
     reliability: Vec<f64>,
     contrast: Vec<Vec<book::Contrast>>,
     plateau_expiries: &'a [bool],
@@ -111,6 +112,18 @@ impl<'a> Driver<'a> {
             cfg.spline.solver_tol,
         );
         let selected = quotes::selected_rows(chain, base, cfg.quote_selection);
+        let standalone_smoothing = (chain.expiries.len() == 1 && cfg.spline.density_smooth > 0.)
+            .then(|| {
+                book::standalone_smoothing(
+                    chain,
+                    &probe.observations[0],
+                    &cfg.spline,
+                    &pilot,
+                    &selected,
+                    seed.plateau_expiries[0],
+                )
+            })
+            .transpose()?;
         let unanchored_long = chain.expiries.len() > 5
             && chain.spot_ref.is_none()
             && selection
@@ -140,6 +153,7 @@ impl<'a> Driver<'a> {
             bounds,
             anchor,
             selected,
+            standalone_smoothing,
             reliability,
             contrast,
             plateau_expiries: &seed.plateau_expiries,
@@ -393,9 +407,13 @@ impl<'a> Driver<'a> {
             };
             let mut step = self.step(mode, plateau, refresh, predict, current, &trust, basis);
             let saved_cuts = cuts.len();
-            let proposal = self
-                .probe
-                .program(self.anchor, cuts, &make, Some(&mut step));
+            let proposal = self.probe.program(
+                self.anchor,
+                cuts,
+                &make,
+                Some(&mut step),
+                self.standalone_smoothing,
+            );
             let trial = match proposal {
                 Err(_)
                     if *spent < budget

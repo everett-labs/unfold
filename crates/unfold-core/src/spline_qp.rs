@@ -254,7 +254,7 @@ impl<'a> Probe<'a> {
         anchor: Option<&Surface>,
         surface: impl Fn(SplineSolution, CarryCurve) -> Surface,
     ) -> Result<(Surface, SolverStatus)> {
-        let (surface, status, _) = self.program(anchor, &mut Vec::new(), &surface, None)?;
+        let (surface, status, _) = self.program(anchor, &mut Vec::new(), &surface, None, None)?;
         Ok((surface, status))
     }
 
@@ -264,6 +264,7 @@ impl<'a> Probe<'a> {
         calendar_cuts: &mut Vec<CalendarCut>,
         surface: &impl Fn(SplineSolution, CarryCurve) -> Surface,
         mut step: Option<&mut direct::Step<'_>>,
+        standalone_smoothing: Option<quotes::Smoothing>,
     ) -> Result<(Surface, SolverStatus, TerminalPrices)> {
         let probe = &self.curves;
         let obs = &self.observations;
@@ -314,21 +315,17 @@ impl<'a> Probe<'a> {
                 let start = qp.num_vars();
                 let center = step.as_ref().map_or(pilot, |s| s.current.curve(j));
                 let basis = Basis::around(&mut qp, center, tick, margin);
-                let sparse = if self.chain.spec.is_american() || cfg.density_smooth == 0. {
-                    SparseSmoothing::Off
-                } else if carry.calendar.group_of(j).expiries().len() > 1 {
-                    SparseSmoothing::Coupled
-                } else {
-                    SparseSmoothing::Standalone
+                let (quote_weights, smoothing) = match standalone_smoothing {
+                    Some(smoothing) if j == 0 => (Vec::new(), smoothing),
+                    _ => weights(
+                        &obs[j].rows,
+                        &probe[j],
+                        carry.premium_scale(j),
+                        obs[j].width,
+                        cfg.density_smooth * obs[j].noise_multiplier,
+                        SparseSmoothing::for_expiry(cfg, carry, j),
+                    ),
                 };
-                let (weights, smoothing) = weights(
-                    &obs[j].rows,
-                    &probe[j],
-                    carry.premium_scale(j),
-                    obs[j].width,
-                    cfg.density_smooth * obs[j].noise_multiplier,
-                    sparse,
-                );
                 let wing_widths = (cfg.density_smooth > 0.).then(|| {
                     let w = obs[j].width;
                     let xl = core[j].0.min(-1.5 * w * w).min(-w).exp();
@@ -385,7 +382,7 @@ impl<'a> Probe<'a> {
                 if step.is_some() {
                     return basis;
                 }
-                for (o, weight) in obs[j].rows.iter().zip(weights) {
+                for (o, weight) in obs[j].rows.iter().zip(quote_weights) {
                     o.loss(
                         &mut qp,
                         &mut pending,
@@ -673,7 +670,18 @@ impl<'a> Probe<'a> {
                     (bases[j].call(x) - Row::constant(candidate.curve(j).call(x)))
                         * (carry.a[j] * slope / tick)
                 };
-                qp.le(movement(i, a) + Row::constant(gap / tick), movement(j, b));
+                let diff = movement(i, a) - movement(j, b);
+                let origin = diff.constant_term();
+                // Keep the accepted iterate (x = 0) feasible when the smile step
+                // moved near - far up by less than the full gap, matching Branch 1.
+                // When origin >= 0 (e.g. an uncertified initial pilot), keep the
+                // pure-smile clearance cut and let `stalled` escalate if needed.
+                let rhs = if origin < 0. {
+                    (-gap / tick).max(origin)
+                } else {
+                    -gap / tick
+                };
+                qp.le(diff, Row::constant(rhs));
             }
         }
         if !coupled.is_empty() {

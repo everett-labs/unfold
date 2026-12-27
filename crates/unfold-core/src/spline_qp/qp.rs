@@ -80,6 +80,9 @@ impl Row {
             .iter()
             .fold(self.const_term, |sum, &(j, v)| sum + v * x[j])
     }
+    pub fn constant_term(&self) -> f64 {
+        self.const_term
+    }
 }
 
 impl Add for Row {

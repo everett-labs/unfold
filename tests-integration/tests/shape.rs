@@ -14,9 +14,11 @@
 
 //! Distribution shape, sparse quote influence and strike order.
 
+use tests_integration::assert_audit_passed;
 use tests_integration::load_fixture;
 use tests_integration::reference_call;
 use unfold_core::ContractSpec;
+use unfold_core::ExerciseStyle::American;
 use unfold_core::ExerciseStyle::European;
 use unfold_core::Expiry;
 use unfold_core::ExpiryQuotes;
@@ -25,6 +27,7 @@ use unfold_core::OptionChain;
 use unfold_core::OptionKind::Call;
 use unfold_core::OptionKind::Put;
 use unfold_core::PremiumStyle::FuturesStyle;
+use unfold_core::PremiumStyle::Upfront;
 use unfold_core::Quote;
 use unfold_core::QuoteSelection;
 use unfold_core::Result;
@@ -1269,6 +1272,587 @@ fn coupled_short_dated_inverse_front_with_ask_only_wings_stays_unimodal_includin
             1,
             "mid k={k}"
         );
+    }
+    Ok(())
+}
+
+// Independent CRR binomial pricer for American spot options.
+fn crr_american_spot_price(
+    kind: unfold_core::OptionKind,
+    spot: f64,
+    strike: f64,
+    maturity: f64,
+    rate: f64,
+    sigma: f64,
+) -> f64 {
+    let steps = 250usize;
+    let dt = maturity / steps as f64;
+    let up = (sigma * dt.sqrt()).exp();
+    let down = up.recip();
+    let disc = (-rate * dt).exp();
+    let p = ((rate * dt).exp() - down) / (up - down);
+    let sign = if kind == Call { 1.0 } else { -1.0 };
+    let mut values = vec![0.0; steps + 1];
+    let mut node = spot * down.powi(steps as i32);
+    for v in &mut values {
+        *v = (sign * (node - strike)).max(0.0);
+        node *= up * up;
+    }
+    for i in (0..steps).rev() {
+        let mut s = spot * down.powi(i as i32);
+        for j in 0..=i {
+            let hold = disc * ((1.0 - p) * values[j] + p * values[j + 1]);
+            values[j] = hold.max(sign * (s - strike));
+            s *= up * up;
+        }
+    }
+    values[0]
+}
+
+// Independent CRR binomial pricer for upfront American futures options.
+fn crr_american_futures_price(
+    kind: unfold_core::OptionKind,
+    forward: f64,
+    strike: f64,
+    maturity: f64,
+    rate: f64,
+    sigma: f64,
+) -> f64 {
+    let steps = 250usize;
+    let dt = maturity / steps as f64;
+    let up = (sigma * dt.sqrt()).exp();
+    let down = up.recip();
+    let disc = (-rate * dt).exp();
+    let p = 1.0 / (1.0 + up);
+    let sign = if kind == Call { 1.0 } else { -1.0 };
+    let mut values = vec![0.0; steps + 1];
+    let mut node = forward * down.powi(steps as i32);
+    for v in &mut values {
+        *v = (sign * (node - strike)).max(0.0);
+        node *= up * up;
+    }
+    for i in (0..steps).rev() {
+        let mut f = forward * down.powi(i as i32);
+        for j in 0..=i {
+            let hold = disc * ((1.0 - p) * values[j] + p * values[j + 1]);
+            values[j] = hold.max(sign * (f - strike));
+            f *= up * up;
+        }
+    }
+    values[0]
+}
+
+// Arbitrage-free American price under a 50/50 martingale binary jump immediately
+// after valuation followed by CRR diffusion on each branch.
+fn bimodal_american_spot_price(
+    kind: unfold_core::OptionKind,
+    spot: f64,
+    strike: f64,
+    maturity: f64,
+    rate: f64,
+    jump: f64,
+    branch_vol: f64,
+) -> f64 {
+    let sign = if kind == Call { 1.0 } else { -1.0 };
+    let up = crr_american_spot_price(
+        kind,
+        spot * (1.0 + jump),
+        strike,
+        maturity,
+        rate,
+        branch_vol,
+    );
+    let dn = crr_american_spot_price(
+        kind,
+        spot * (1.0 - jump),
+        strike,
+        maturity,
+        rate,
+        branch_vol,
+    );
+    (0.5 * (up + dn)).max(sign * (spot - strike))
+}
+
+fn crr_american_expiry(
+    maturity: f64,
+    strikes: &[f64],
+    half_spread: f64,
+    bump: f64,
+    price: impl Fn(unfold_core::OptionKind, f64) -> f64,
+) -> ExpiryQuotes {
+    let tick = 0.01;
+    let mut quotes = Vec::with_capacity(2 * strikes.len());
+    for (idx, &k) in strikes.iter().enumerate() {
+        let shift = if idx % 2 == 0 { bump } else { -bump };
+        for kind in [Call, Put] {
+            let mid = (price(kind, k) + shift).max(0.0);
+            if mid > half_spread + tick {
+                let make = if kind == Call {
+                    Quote::call
+                } else {
+                    Quote::put
+                };
+                quotes.push(make(k, mid - half_spread, mid + half_spread));
+            } else {
+                quotes.push(Quote::ask_only(kind, k, (mid + half_spread).max(tick)));
+            }
+        }
+    }
+    ExpiryQuotes::new(maturity, quotes)
+}
+
+#[test]
+fn sparse_american_expiries_stay_unimodal_and_respect_density_smooth_zero() -> Result<()> {
+    let (rate, sigma, tick) = (0.04, 0.25, 0.01);
+    let dense: Vec<f64> = (70..=135).step_by(5).map(f64::from).collect();
+    // Sparse expiry with wide unquoted gaps (e.g. 75->95 and 105->130) plus small
+    // convexity-preserving quote jitter that splits the density without smoothing.
+    let sparse_strikes = [75.0, 95.0, 100.0, 105.0, 130.0];
+    let crr_slice = |t: f64, strikes: &[f64], half: f64, bump: f64| {
+        crr_american_expiry(t, strikes, half, bump, |kind, k| {
+            crr_american_spot_price(kind, 100.0, k, t, rate, sigma)
+        })
+    };
+
+    // 1. Coupled multi-expiry American spot chain with a sparse middle expiry.
+    let coupled = {
+        let mut chain = OptionChain::new(
+            ContractSpec::linear_spot(American),
+            tick,
+            vec![
+                crr_slice(0.20, &dense, 0.02, 0.0),
+                crr_slice(0.40, &sparse_strikes, 0.02, 0.01),
+                crr_slice(0.60, &dense, 0.02, 0.0),
+            ],
+        );
+        chain.spot_ref = Some(100.0);
+        chain
+    };
+    let smoothed = unfold(&coupled)?;
+    assert_audit_passed(&smoothed);
+    let mid_smoothed = smoothed.surface.expiry(1).unwrap();
+    let w_mid = mid_smoothed.atm_total_variance().map(f64::sqrt).unwrap();
+    assert_eq!(
+        adaptive_modes(&mid_smoothed.distribution().normalized(), w_mid),
+        1,
+        "coupled sparse American spot expiry should stay unimodal"
+    );
+    // Density across the wide unquoted right gap [105, 130] must not collapse to 0.
+    let mid_dist = mid_smoothed.distribution();
+    let mid_peak = mid_dist.density(mid_dist.mode()?.unwrap());
+    assert!(
+        mid_dist.density(117.5) > 0.15 * mid_peak,
+        "coupled sparse gap collapsed: d(117.5)={} vs peak={mid_peak}",
+        mid_dist.density(117.5)
+    );
+
+    // Positive/negative control: disabling density_smooth turns off sparse smoothing
+    // on American chains as well, fitting the jittered sparse quotes tightly and
+    // letting the unsmoothed density fracture into multiple modes.
+    let mut off_cfg = FitConfig::default();
+    off_cfg.spline.density_smooth = 0.0;
+    let unsmoothed = unfold_with(&coupled, &off_cfg)?;
+    assert_audit_passed(&unsmoothed);
+    let mid_unsmoothed = unsmoothed.surface.expiry(1).unwrap();
+    let unsmoothed_modes = adaptive_modes(
+        &mid_unsmoothed.distribution().normalized(),
+        mid_unsmoothed.atm_total_variance().map(f64::sqrt).unwrap(),
+    );
+    assert!(
+        unsmoothed_modes > 1,
+        "expected density_smooth=0.0 control to lose unimodality, got {unsmoothed_modes}"
+    );
+    let sparse_only = OptionChain::new(coupled.spec, tick, vec![coupled.expiries[1].clone()]);
+    let off_score = score_quotes(&unsmoothed.surface, &sparse_only, 0.0)?;
+    assert!(off_score.max_outside_ticks <= 1.0, "{off_score:?}");
+
+    // 2. Standalone single-expiry American spot chain with wide gaps and small
+    // convexity-preserving quote noise stays unimodal under default smoothing,
+    // while disabling density_smooth fractures it into multiple peaks.
+    let mut standalone_spot = OptionChain::new(
+        ContractSpec::linear_spot(American),
+        tick,
+        vec![crr_slice(0.40, &sparse_strikes, 0.01, 0.02)],
+    );
+    standalone_spot.spot_ref = Some(100.0);
+    let standalone_fit = unfold(&standalone_spot)?;
+    assert_audit_passed(&standalone_fit);
+    let standalone_expiry = standalone_fit.surface.expiry(0).unwrap();
+    let w_standalone = standalone_expiry
+        .atm_total_variance()
+        .map(f64::sqrt)
+        .unwrap();
+    assert_eq!(
+        adaptive_modes(&standalone_expiry.distribution().normalized(), w_standalone),
+        1,
+        "standalone sparse American spot expiry should stay unimodal"
+    );
+    let s_dist = standalone_expiry.distribution();
+    let s_peak = s_dist.density(s_dist.mode()?.unwrap());
+    assert!(
+        s_dist.density(117.5) > 0.15 * s_peak,
+        "standalone sparse gap collapsed: d(117.5)={} vs peak={s_peak}",
+        s_dist.density(117.5)
+    );
+    let standalone_off = unfold_with(&standalone_spot, &off_cfg)?;
+    assert_audit_passed(&standalone_off);
+    let standalone_off_e = standalone_off.surface.expiry(0).unwrap();
+    let standalone_off_modes = adaptive_modes(
+        &standalone_off_e.distribution().normalized(),
+        standalone_off_e
+            .atm_total_variance()
+            .map(f64::sqrt)
+            .unwrap(),
+    );
+    assert!(
+        standalone_off_modes > 1,
+        "expected standalone density_smooth=0.0 control to lose unimodality, got {standalone_off_modes}"
+    );
+
+    // 3. Standalone upfront American futures expiry with positive interest rate,
+    // wide gaps, and small quote jitter stays unimodal and fills the gap under
+    // default smoothing, while density_smooth=0.0 fractures it.
+    let fut_quotes: Vec<Quote> = sparse_strikes
+        .iter()
+        .enumerate()
+        .map(|(idx, &k)| {
+            let kind = if k < 100.0 { Put } else { Call };
+            let shift = if idx % 2 == 0 { 0.02 } else { -0.02 };
+            let mid =
+                (crr_american_futures_price(kind, 100.0, k, 0.40, rate, sigma) + shift).max(0.02);
+            let make = if kind == Call {
+                Quote::call
+            } else {
+                Quote::put
+            };
+            make(k, mid - 0.01, mid + 0.01)
+        })
+        .collect();
+    let mut fut_expiry = ExpiryQuotes::new(0.40, fut_quotes);
+    fut_expiry.public_forward = Some(100.0);
+    let fut_chain = OptionChain::new(
+        ContractSpec::linear_futures(American, Upfront),
+        tick,
+        vec![fut_expiry],
+    );
+    let fut_fit = unfold(&fut_chain)?;
+    assert_audit_passed(&fut_fit);
+    let fut_e = fut_fit.surface.expiry(0).unwrap();
+    let w_fut = fut_e.atm_total_variance().map(f64::sqrt).unwrap();
+    assert_eq!(
+        adaptive_modes(&fut_e.distribution().normalized(), w_fut),
+        1,
+        "standalone sparse upfront American futures expiry should stay unimodal"
+    );
+    let fut_dist = fut_e.distribution();
+    let fut_peak = fut_dist.density(fut_dist.mode()?.unwrap());
+    assert!(
+        fut_dist.density(117.5) > 0.15 * fut_peak,
+        "upfront futures sparse gap collapsed: d(117.5)={} vs peak={fut_peak}",
+        fut_dist.density(117.5)
+    );
+    let fut_off = unfold_with(&fut_chain, &off_cfg)?;
+    assert_audit_passed(&fut_off);
+    let fut_off_e = fut_off.surface.expiry(0).unwrap();
+    let fut_off_modes = adaptive_modes(
+        &fut_off_e.distribution().normalized(),
+        fut_off_e.atm_total_variance().map(f64::sqrt).unwrap(),
+    );
+    assert!(
+        fut_off_modes > 1,
+        "expected upfront futures density_smooth=0.0 control to lose unimodality, got {fut_off_modes}"
+    );
+    Ok(())
+}
+
+#[test]
+fn standalone_sparse_american_keeps_smoothing_with_clean_near_itm_put() -> Result<()> {
+    let (rate, sigma, t, tick) = (0.06_f64, 0.25_f64, 0.40_f64, 0.01_f64);
+    let mut off_cfg = FitConfig::default();
+    off_cfg.spline.density_smooth = 0.0;
+
+    // 1. Standalone American spot (F ≈ 102.43) with a clean lone 2.5% ITM put
+    // at K = 105 whose real early-exercise premium exceeds its bid-ask noise.
+    let spot_f = 100.0 * (rate * t).exp();
+    let spot_disc = (-rate * t).exp();
+    let near_itm_spot_k = 105.0;
+    assert!(
+        (near_itm_spot_k / spot_f - 1.0) > 0.02 && (near_itm_spot_k / spot_f - 1.0) < 0.03,
+        "expected ~2.5% ITM put relative to spot forward {spot_f}"
+    );
+    let eur_spot_put =
+        spot_disc * spot_f * reference_call(near_itm_spot_k / spot_f, sigma * sigma * t)
+            - spot_disc * (spot_f - near_itm_spot_k);
+    let am_spot_put = crr_american_spot_price(Put, 100.0, near_itm_spot_k, t, rate, sigma);
+    assert!(
+        am_spot_put - eur_spot_put > 0.04,
+        "expected meaningful spot EEP on near-ITM put, got {}",
+        am_spot_put - eur_spot_put
+    );
+    let mut spot_expiry =
+        crr_american_expiry(t, &[75.0, 95.0, 100.0, 130.0], 0.01, 0.015, |kind, k| {
+            crr_american_spot_price(kind, 100.0, k, t, rate, sigma)
+        });
+    spot_expiry.quotes.push(Quote::put(
+        near_itm_spot_k,
+        am_spot_put - 0.01,
+        am_spot_put + 0.01,
+    ));
+    let mut spot_chain = OptionChain::new(
+        ContractSpec::linear_spot(American),
+        tick,
+        vec![spot_expiry.clone()],
+    );
+    spot_chain.spot_ref = Some(100.0);
+    let spot_fit = unfold(&spot_chain)?;
+    assert_audit_passed(&spot_fit);
+    let spot_e = spot_fit.surface.expiry(0).unwrap();
+    let spot_w = spot_e.atm_total_variance().map(f64::sqrt).unwrap();
+    assert_eq!(
+        adaptive_modes(&spot_e.distribution().normalized(), spot_w),
+        1,
+        "clean near-ITM put EEP must not disable standalone American spot smoothing"
+    );
+    let spot_dist = spot_e.distribution();
+    let spot_peak = spot_dist.density(spot_dist.mode()?.unwrap());
+    assert!(
+        spot_dist.density(117.5) > 0.15 * spot_peak,
+        "spot gap collapsed with near-ITM put: d(117.5)={} vs peak={spot_peak}",
+        spot_dist.density(117.5)
+    );
+    let spot_off = unfold_with(&spot_chain, &off_cfg)?;
+    assert_audit_passed(&spot_off);
+    let spot_off_e = spot_off.surface.expiry(0).unwrap();
+    assert!(
+        adaptive_modes(
+            &spot_off_e.distribution().normalized(),
+            spot_off_e.atm_total_variance().map(f64::sqrt).unwrap(),
+        ) > 1,
+        "expected density_smooth=0.0 control with near-ITM put to lose unimodality"
+    );
+
+    // Adding an ask-only opposite call at the same 2.5% ITM strike must not
+    // cause a step jump on American spot (`All`).
+    let am_spot_call = crr_american_spot_price(Call, 100.0, near_itm_spot_k, t, rate, sigma);
+    spot_expiry
+        .quotes
+        .push(Quote::ask_only(Call, near_itm_spot_k, am_spot_call + 0.05));
+    let mut with_opp =
+        OptionChain::new(ContractSpec::linear_spot(American), tick, vec![spot_expiry]);
+    with_opp.spot_ref = Some(100.0);
+    let with_opp_fit = unfold(&with_opp)?;
+    assert_audit_passed(&with_opp_fit);
+    let with_opp_e = with_opp_fit.surface.expiry(0).unwrap();
+    assert_eq!(
+        adaptive_modes(
+            &with_opp_e.distribution().normalized(),
+            with_opp_e.atm_total_variance().map(f64::sqrt).unwrap(),
+        ),
+        1
+    );
+    for &k in &[90.0, 100.0, near_itm_spot_k, 110.0, 117.5] {
+        let a = spot_e.price(Put, k)?;
+        let b = with_opp_e.price(Put, k)?;
+        assert!(
+            (a - b).abs() <= tick,
+            "ask-only opposite call jumped Put({k}) from {a} to {b}"
+        );
+    }
+
+    // 2. Standalone upfront American futures (F = 100) with a clean lone 2.5% ITM put.
+    let near_itm_fut_k = 102.5;
+    let eur_fut_put = spot_disc * 100.0 * reference_call(near_itm_fut_k / 100.0, sigma * sigma * t)
+        - spot_disc * (100.0 - near_itm_fut_k);
+    let am_fut_put = crr_american_futures_price(Put, 100.0, near_itm_fut_k, t, rate, sigma);
+    assert!(
+        am_fut_put - eur_fut_put > 0.04,
+        "expected meaningful futures EEP on near-ITM put, got {}",
+        am_fut_put - eur_fut_put
+    );
+    let mut fut_quotes: Vec<Quote> = [75.0, 95.0, 100.0, 105.0, 130.0]
+        .iter()
+        .enumerate()
+        .map(|(idx, &k)| {
+            let kind = if k < 100.0 { Put } else { Call };
+            let shift = if idx % 2 == 0 { 0.015 } else { -0.015 };
+            let mid =
+                (crr_american_futures_price(kind, 100.0, k, t, rate, sigma) + shift).max(0.02);
+            let make = if kind == Call {
+                Quote::call
+            } else {
+                Quote::put
+            };
+            make(k, mid - 0.01, mid + 0.01)
+        })
+        .collect();
+    fut_quotes.push(Quote::put(
+        near_itm_fut_k,
+        am_fut_put - 0.01,
+        am_fut_put + 0.01,
+    ));
+    let mut fut_expiry = ExpiryQuotes::new(t, fut_quotes);
+    fut_expiry.public_forward = Some(100.0);
+    let fut_chain = OptionChain::new(
+        ContractSpec::linear_futures(American, Upfront),
+        tick,
+        vec![fut_expiry],
+    );
+    let fut_fit = unfold(&fut_chain)?;
+    assert_audit_passed(&fut_fit);
+    let fut_e = fut_fit.surface.expiry(0).unwrap();
+    assert_eq!(
+        adaptive_modes(
+            &fut_e.distribution().normalized(),
+            fut_e.atm_total_variance().map(f64::sqrt).unwrap(),
+        ),
+        1,
+        "clean near-ITM put EEP must not disable standalone upfront American futures smoothing"
+    );
+    let fut_dist = fut_e.distribution();
+    let fut_peak = fut_dist.density(fut_dist.mode()?.unwrap());
+    assert!(
+        fut_dist.density(117.5) > 0.15 * fut_peak,
+        "upfront futures gap collapsed with near-ITM put: d(117.5)={} vs peak={fut_peak}",
+        fut_dist.density(117.5)
+    );
+    let fut_off = unfold_with(&fut_chain, &off_cfg)?;
+    assert_audit_passed(&fut_off);
+    let fut_off_e = fut_off.surface.expiry(0).unwrap();
+    assert!(
+        adaptive_modes(
+            &fut_off_e.distribution().normalized(),
+            fut_off_e.atm_total_variance().map(f64::sqrt).unwrap(),
+        ) > 1,
+        "expected upfront futures density_smooth=0.0 control with near-ITM put to lose unimodality"
+    );
+    Ok(())
+}
+
+#[test]
+fn daily_american_futures_ignores_stale_deep_itm_call() -> Result<()> {
+    let (sigma, t, tick) = (0.25, 0.25, 0.01);
+    let strikes = [80.0, 90.0, 95.0, 100.0, 105.0, 110.0, 120.0];
+    let base_quotes: Vec<Quote> = strikes
+        .iter()
+        .map(|&k| {
+            let kind = if k < 100.0 { Put } else { Call };
+            // Daily-margined American futures have zero interest-rate carry on premium.
+            let mid = crr_american_futures_price(kind, 100.0, k, t, 0.0, sigma);
+            let make = if kind == Call {
+                Quote::call
+            } else {
+                Quote::put
+            };
+            make(k, (mid - 0.02).max(tick), mid + 0.02)
+        })
+        .collect();
+    let build = |extra: Option<Quote>| {
+        let mut quotes = base_quotes.clone();
+        if let Some(q) = extra {
+            quotes.push(q);
+        }
+        let mut expiry = ExpiryQuotes::new(t, quotes);
+        expiry.public_forward = Some(100.0);
+        OptionChain::new(
+            ContractSpec::linear_futures(American, FuturesStyle),
+            tick,
+            vec![expiry],
+        )
+    };
+    let clean = unfold(&build(None))?;
+    assert_audit_passed(&clean);
+    let clean_e = clean.surface.expiry(0).unwrap();
+
+    for (label, stale) in [
+        (
+            "stale one-sided deep ITM bid",
+            Quote::bid_only(Call, 50.0, 52.0),
+        ),
+        (
+            "stale one-sided deep ITM ask",
+            Quote::ask_only(Call, 50.0, 49.5),
+        ),
+        (
+            "stale two-sided deep ITM call",
+            Quote::call(50.0, 52.0, 53.0),
+        ),
+    ] {
+        let fit = unfold(&build(Some(stale)))?;
+        assert_audit_passed(&fit);
+        let e = fit.surface.expiry(0).unwrap();
+        let w = e.atm_total_variance().map(f64::sqrt).unwrap();
+        assert_eq!(
+            adaptive_modes(&e.distribution().normalized(), w),
+            1,
+            "{label}"
+        );
+        for &k in &strikes {
+            let kind = if k < 100.0 { Put } else { Call };
+            let a = clean_e.price(kind, k)?;
+            let b = e.price(kind, k)?;
+            assert!(
+                (a - b).abs() <= 2.0 * tick,
+                "{label}: K={k} shifted from {a} to {b}"
+            );
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn bimodal_american_event_preserves_both_peaks_on_dense_and_sparse_grids() -> Result<()> {
+    let (rate, branch_vol, tick) = (0.01, 0.12, 0.01);
+    let jump = 0.15;
+    let dense_strikes: Vec<f64> = (74..=130).step_by(2).map(f64::from).collect();
+    let sparse_strikes = [78.0, 86.0, 94.0, 102.0, 110.0, 118.0, 126.0];
+    let later_strikes: Vec<f64> = (70..=134).step_by(4).map(f64::from).collect();
+    let event_slice = |t: f64, vol: f64, strikes: &[f64]| {
+        crr_american_expiry(t, strikes, 0.02, 0.0, |kind, k| {
+            bimodal_american_spot_price(kind, 100.0, k, t, rate, jump, vol)
+        })
+    };
+
+    for (label, coupled, strikes) in [
+        ("standalone dense", false, dense_strikes.as_slice()),
+        ("standalone sparse", false, sparse_strikes.as_slice()),
+        ("coupled sparse", true, sparse_strikes.as_slice()),
+    ] {
+        let mut expiries = vec![event_slice(0.25, branch_vol, strikes)];
+        if coupled {
+            expiries.push(event_slice(0.50, 0.15, &later_strikes));
+        }
+        let mut chain = OptionChain::new(ContractSpec::linear_spot(American), tick, expiries);
+        chain.spot_ref = Some(100.0);
+        let result = unfold(&chain)?;
+        assert_audit_passed(&result);
+        let e = result.surface.expiry(0).unwrap();
+        let w = e.atm_total_variance().map(f64::sqrt).unwrap();
+        assert_eq!(
+            adaptive_modes(&e.distribution().normalized(), w),
+            2,
+            "{label}: bimodal American event should retain both peaks"
+        );
+        let dist = e.distribution();
+        let f = e.forward();
+        assert!(
+            dist.density(0.85 * f).min(dist.density(1.15 * f)) > 1.5 * dist.density(f),
+            "{label}: lost central dip: left={}, mid={}, right={}",
+            dist.density(0.85 * f),
+            dist.density(f),
+            dist.density(1.15 * f)
+        );
+        // Check OTM quotes (unaffected by the early-jump vs diffusion EEP model gap
+        // on deep ITM puts) stay tightly fitted within one tick.
+        for q in &chain.expiries[0].quotes {
+            let is_otm = (q.kind == Put && q.strike < f) || (q.kind == Call && q.strike >= f);
+            if let (true, Some(bid), Some(ask)) = (is_otm, q.bid, q.ask) {
+                let price = e.price(q.kind, q.strike)?;
+                assert!(
+                    (bid - tick..=ask + tick).contains(&price),
+                    "{label} {q:?}: price={price}"
+                );
+            }
+        }
     }
     Ok(())
 }
