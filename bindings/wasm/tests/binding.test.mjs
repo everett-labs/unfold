@@ -193,6 +193,28 @@ test("futures calendars compare only expiries on the same delivery", async () =>
   }
 });
 
+test("American futures compare both rights only within an explicit delivery", async () => {
+  await init();
+  const spec = { ...input.spec, underlying: "futures", exercise: "american", premium_style: "upfront" };
+  const expiries = [0.5, 0.75, 0.25].map(maturity => ({ ...input.expiries[0], maturity }));
+  const chain = { ...input, spec, expiries };
+  const independent = unfold(chain);
+  assert.equal(independent.audit.american_calendar, null);
+  independent.free();
+
+  expiries.forEach((e, i) => { e.delivery = i === 0 ? "B" : "A"; });
+  const fit = unfold(chain);
+  try {
+    const check = fit.audit.american_calendar;
+    assert.deepEqual([check.total_pairs, check.checked_pairs, check.passed], [1, 1, true]);
+    assert.equal(check.comparisons, 2 * new Set(expiries[1].quotes.map(q => q.strike)).size);
+    assert.deepEqual(auditSurface(fit.surface, { chain }), fit.audit);
+    assert.equal(auditSurface(fit.surface).american_calendar.passed, null);
+  } finally {
+    fit.free();
+  }
+});
+
 test("typed helpers, one-sided quotes, labels, missing fields and unknown variants", async () => {
   await init();
   const c = structuredClone(input);

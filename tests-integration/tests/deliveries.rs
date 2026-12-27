@@ -522,7 +522,11 @@ fn margined_delivery_has_no_exercise_premium() -> unfold_core::Result<()> {
         expiry(0.5, 4., Some("A")),
     ]);
     margin.spec = ContractSpec::linear_futures(American, FuturesStyle);
-    let surface = unfold(&margin)?.surface;
+    let fit = unfold(&margin)?;
+    let check = fit.audit.unwrap().american_calendar.unwrap();
+    assert_eq!((check.total_pairs, check.checked_pairs), (1, 1));
+    assert_eq!(check.passed, Some(true));
+    let surface = fit.surface;
     for e in surface.expiries() {
         for k in [95., 100., 105.] {
             for kind in [Call, Put] {

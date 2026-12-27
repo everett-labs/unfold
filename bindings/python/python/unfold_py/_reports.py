@@ -225,7 +225,8 @@ class AuditReport:
     """Independent checks of the fitted surface.
 
     The overall verdict covers only checks that ran. Calendar checks require
-    multiple expiries, and the fixed-strike check applies only to American spot options.
+    multiple expiries. The fixed-strike report covers American spot options and
+    American futures options with multiple expiries on the same explicit delivery.
     """
 
     passed: bool
@@ -285,7 +286,10 @@ class CalendarAudit:
 
 @dataclass(frozen=True)
 class AmericanCalendarAudit:
-    """Compares American spot calls and puts at strikes shared by adjacent expiries.
+    """Compares American calls and puts at shared listed strikes.
+
+    Pairs are consecutive spot expiries or consecutive expiries on the same
+    explicit futures delivery. Other deliveries may lie between them.
 
     If no pairs share a strike, passed and max_violation are None. The worst
     inversion is recorded even when it falls within tolerance.
@@ -302,7 +306,7 @@ class AmericanCalendarAudit:
 
 @dataclass(frozen=True)
 class AmericanCalendarWorst:
-    """The largest positive drop in American premium between adjacent expiries.
+    """The largest positive drop in American premium between comparable expiries.
 
     Indices are zero-based in maturity order. The inversion is price_lo minus
     price_hi for the same option kind and strike.

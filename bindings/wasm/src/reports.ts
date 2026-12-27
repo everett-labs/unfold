@@ -125,8 +125,10 @@ export interface AuditReport {
   /** Null for a single expiry. */
   calendar: CalendarAudit | null;
   /**
-   * Compares American spot premiums at shared strikes across adjacent expiries.
-   * The report requires multiple expiries. Its verdict is `null` if no strikes overlap.
+   * Compares American calls and puts at shared strikes for consecutive spot
+   * expiries or consecutive expiries on the same explicit futures delivery.
+   * The report is `null` without a comparable American pair. Its verdict is
+   * `null` without a chain or shared listed strikes.
    */
   american_calendar: {
     passed: boolean | null; tolerance: number; max_violation: number | null;

@@ -24,7 +24,10 @@ pub(crate) use seed::supported_term;
 
 use super::*;
 use crate::ErrorKind::SolverFailure;
+use crate::audit::audit_american_calendar;
 use crate::carry::CarryConfig;
+use crate::chain::DeliveryGroup;
+use crate::chain::DeliveryGroupId;
 use crate::engine::FitConfig;
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -56,7 +59,51 @@ struct DynamicWeights<'a> {
     plateau_expiries: &'a [bool],
 }
 
+// A delivery block must respect the full chain's audit even if its own
+// strikes trade at a larger tick or its forward is much higher.
+#[derive(Clone, Copy)]
+struct CalendarLimit {
+    tick: f64,
+    scale: f64,
+}
+
+impl CalendarLimit {
+    fn for_futures(
+        chain: &PreparedChain<'_>,
+        raw: &CarryCurve,
+        cfg: &SplineConfig,
+    ) -> Option<Self> {
+        let groups = chain.calendar.groups();
+        if groups.len() == 1 || chain.calendar.pairs().is_empty() || cfg.max_cal_refinements == 0 {
+            return None;
+        }
+        // A lone comparable delivery needs only the global tick. Its fitted
+        // forward sets the scale even when it rises above the seed.
+        let comparable = groups.iter().filter(|g| g.expiries().len() > 1).count();
+        Some(Self {
+            tick: chain.min_tick(),
+            scale: if comparable == 1 {
+                f64::INFINITY
+            } else {
+                CalendarPricers::scale(raw)
+            },
+        })
+    }
+
+    fn including(self, carry: &CarryCurve) -> Self {
+        Self {
+            scale: self.scale.min(CalendarPricers::scale(carry)),
+            ..self
+        }
+    }
+
+    fn tolerance(self) -> f64 {
+        CalendarPricers::tolerance(self.scale, self.tick, CalendarPricers::DEFAULT_TOLERANCE)
+    }
+}
+
 pub(super) struct Step<'a> {
+    calendar_limit: Option<CalendarLimit>,
     spot: Option<SpotMode<'a>>,
     pub(super) predict: bool,
     pub(super) exhausted: bool,
@@ -119,9 +166,6 @@ pub(crate) fn fit(
     if !cfg.carry.allow_negative_rates {
         propagate_bounds(&mut bounds);
     }
-    let steps = cfg.american.min_tree_steps;
-    let tol = cfg.spline.solver_tol;
-    let make = |s, c| Surface::new(s, c, chain.spec, selection.to_vec(), steps, tol);
     if !chain.spec.is_futures() {
         let (mut fit, passes) = spot::fit(
             chain,
@@ -137,8 +181,8 @@ pub(crate) fn fit(
             quotes::listed_ranges(fit.surface.carry(), listed, selection);
         return Ok((fit.surface, fit.status, fit.cache, passes));
     }
-    let policy = cfg.quote_selection;
     let groups = chain.calendar.groups();
+    let calendar_limit = CalendarLimit::for_futures(chain, raw, &cfg.spline);
     if groups.len() == 1 {
         let fixed_curve_shift = chain
             .rate_curve
@@ -150,66 +194,143 @@ pub(crate) fn fit(
                     .any(|&j| expiry_rate_info(chain, j, raw.d[j]) > RATE_INFO_THRESHOLD)
             })
             .map(|_| 0.0);
-        let probe = Probe::fit(chain, raw, policy, &cfg.spline, selection)?;
-        let (mut fit, passes) = block(probe, cfg, bounds, fixed_curve_shift, anchor, cuts, make)?;
+        let probe = Probe::fit(chain, raw, cfg.quote_selection, &cfg.spline, selection)?;
+        let steps = cfg.american.min_tree_steps;
+        let tol = cfg.spline.solver_tol;
+        let make = |s, c| Surface::new(s, c, chain.spec, selection.to_vec(), steps, tol);
+        let (mut fit, passes) = block(
+            probe,
+            cfg,
+            bounds,
+            fixed_curve_shift,
+            calendar_limit,
+            anchor,
+            cuts,
+            make,
+        )?;
         fit.surface.quoted_strike_ranges =
             quotes::listed_ranges(fit.surface.carry(), listed, selection);
         return Ok((fit.surface, fit.status, fit.cache, passes));
     }
 
-    // Solve each delivery independently, then restore global maturity order for audit.
-    let (mut f, mut d) = (raw.f.clone(), raw.d.clone());
-    let mut cache = TerminalPrices::default();
-    let mut slices = vec![None; f.len()];
-    let (mut status, mut passes) = (SolverStatus::Solved, 0);
+    fit_deliveries(
+        listed,
+        chain,
+        raw,
+        cfg,
+        selection,
+        anchor,
+        &bounds,
+        calendar_limit,
+    )
+}
+
+struct SolvedDelivery {
+    group: DeliveryGroupId,
+    fit: Accepted,
+    spent: usize,
+    fixed_curve_shift: Option<f64>,
+    certified_tolerance: Option<f64>,
+}
+
+#[expect(clippy::too_many_arguments)]
+fn fit_deliveries(
+    listed: &PreparedChain<'_>,
+    chain: &PreparedChain<'_>,
+    raw: &CarryCurve,
+    cfg: &FitConfig,
+    selection: &[ResolvedQuoteSelection],
+    anchor: Option<&Surface>,
+    initial_bounds: &[(f64, f64)],
+    mut calendar_limit: Option<CalendarLimit>,
+) -> Result<(Surface, SolverStatus, TerminalPrices, usize)> {
+    let groups = chain.calendar.groups();
+    let policy = cfg.quote_selection;
+    let steps = cfg.american.min_tree_steps;
+    let tol = cfg.spline.solver_tol;
+    let make = |s, c| Surface::new(s, c, chain.spec, selection.to_vec(), steps, tol);
+    let mut bounds = initial_bounds.to_vec();
+    let mut deliveries = Vec::with_capacity(groups.len());
     struct SolvedDiscount {
         d: f64,
         lo: f64,
         hi: f64,
     }
-    let mut solve_group =
-        |indices: &[usize], fixed_curve_shift: Option<f64>| -> Result<Vec<SolvedDiscount>> {
-            let local = chain.delivery_block(indices);
-            let initial = raw.delivery_block(&local, indices);
-            let select = indices.iter().map(|&j| selection[j]).collect::<Vec<_>>();
-            let limits: Vec<(f64, f64)> = indices.iter().map(|&j| bounds[j]).collect();
-            let probe = Probe::fit(&local, &initial, policy, &cfg.spline, &select)?;
-            let build = |s, c| Surface::new(s, c, local.spec, select.clone(), steps, tol);
-            let (fit, n) = block(
-                probe,
-                cfg,
-                limits.clone(),
-                fixed_curve_shift,
-                anchor,
-                &mut vec![],
-                build,
-            )?;
-            passes = passes.max(n);
-            if fit.status == SolverStatus::AlmostSolved {
-                status = fit.status;
-            }
-            let carry = fit.surface.carry();
-            let solved: Vec<SolvedDiscount> = carry
-                .d
-                .iter()
-                .zip(limits)
-                .map(|(&dj, (lo, hi))| SolvedDiscount { d: dj, lo, hi })
-                .collect();
-            for (i, &j) in indices.iter().enumerate() {
-                f[j] = carry.f[i];
-                d[j] = solved[i].d;
-                bounds[j] = (d[j], d[j]);
+    let mut solve_group = |group: &DeliveryGroup,
+                           fixed_curve_shift: Option<f64>,
+                           spent: usize,
+                           limit: &mut Option<CalendarLimit>|
+     -> Result<(SolvedDelivery, Vec<SolvedDiscount>)> {
+        let indices = group.expiries();
+        let mut remaining = cfg.clone();
+        remaining.american.max_iterations -= spent;
+        if remaining.american.max_iterations < 2 {
+            bail!(
+                UnfoldError::solver_failure("insufficient updates for American SQP convergence")
+                    .with_expiry_indices(group.input_indices(chain))
+            );
+        }
+        if spent > 0 {
+            // Free only this delivery. The other fitted discounts still
+            // constrain it on both sides, including interleaved expiries.
+            for &j in indices {
+                bounds[j] = initial_bounds[j];
             }
             if !cfg.carry.allow_negative_rates {
                 propagate_bounds(&mut bounds);
             }
-            cache.extend_delivery(indices, fit.cache);
-            let sol = fit.surface.into_solution();
-            for (&j, slice) in indices.iter().zip(sol.curves.into_iter().zip(sol.widths)) {
-                slices[j] = Some(slice);
-            }
-            Ok(solved)
+        }
+        let local = chain.delivery_block(indices);
+        let initial = raw.delivery_block(&local, indices);
+        let select = indices.iter().map(|&j| selection[j]).collect::<Vec<_>>();
+        let limits: Vec<(f64, f64)> = indices.iter().map(|&j| bounds[j]).collect();
+        let probe = Probe::fit(&local, &initial, policy, &cfg.spline, &select)?;
+        let build = |s, c| Surface::new(s, c, local.spec, select.clone(), steps, tol);
+        let (fit, n) = block(
+            probe,
+            &remaining,
+            limits.clone(),
+            fixed_curve_shift,
+            *limit,
+            anchor,
+            &mut vec![],
+            build,
+        )?;
+        let carry = fit.surface.carry();
+        let certified_tolerance = if indices.len() > 1 {
+            *limit = limit.map(|current| current.including(carry));
+            limit.map(CalendarLimit::tolerance)
+        } else {
+            None
         };
+        let solved: Vec<SolvedDiscount> = carry
+            .d
+            .iter()
+            .zip(limits)
+            .map(|(&dj, (lo, hi))| SolvedDiscount { d: dj, lo, hi })
+            .collect();
+        for (&j, &d) in indices.iter().zip(&carry.d) {
+            bounds[j] = (d, d);
+        }
+        if !cfg.carry.allow_negative_rates {
+            propagate_bounds(&mut bounds);
+        }
+        Ok((
+            SolvedDelivery {
+                group: group.id(),
+                fit,
+                spent: spent + n,
+                fixed_curve_shift,
+                certified_tolerance,
+            },
+            solved,
+        ))
+    };
+    let mut first_solve = |group: &DeliveryGroup, shift| -> Result<_> {
+        let (delivery, discounts) = solve_group(group, shift, 0, &mut calendar_limit)?;
+        deliveries.push(delivery);
+        Ok(discounts)
+    };
     if let Some(curve) = chain.rate_curve.as_ref() {
         let info: Vec<f64> = (0..chain.expiries.len())
             .map(|j| expiry_rate_info(chain, j, raw.d[j]))
@@ -227,7 +348,7 @@ pub(crate) fn fit(
         let mut gaps = Vec::new();
         for group in well_identified {
             let indices = group.expiries();
-            let solved = solve_group(indices, None)?;
+            let solved = first_solve(group, None)?;
             for (&j, s) in indices.iter().zip(solved) {
                 if info[j] <= RATE_INFO_THRESHOLD || s.d <= s.lo + 1e-7 || s.d >= s.hi - 1e-7 {
                     continue;
@@ -251,11 +372,69 @@ pub(crate) fn fit(
         // Pass 2: anchor under-identified deliveries directly to the shifted curve
         // (including Some(0.0) when Pass 1 agreed with the external curve).
         for group in under_identified {
-            solve_group(group.expiries(), Some(chain_shift))?;
+            first_solve(group, Some(chain_shift))?;
         }
     } else {
         for group in groups {
-            solve_group(group.expiries(), None)?;
+            first_solve(group, None)?;
+        }
+    }
+    // A later solve can tighten an earlier delivery's tolerance. Check
+    // its cached prices first and spend only its own budget on a violation.
+    'certify: while let Some(limit) = calendar_limit {
+        let tolerance = limit.tolerance();
+        for delivery in &mut deliveries {
+            if delivery
+                .certified_tolerance
+                .is_none_or(|prior| tolerance >= prior)
+            {
+                continue;
+            }
+            let group = chain.calendar.group(delivery.group);
+            let local = listed.delivery_block(group.expiries());
+            let check = audit_american_calendar(
+                &delivery.fit.surface,
+                Some(&local),
+                tolerance,
+                Some(&mut delivery.fit.cache),
+            )?;
+            if check.passed == Some(false) {
+                let (updated, _) = solve_group(
+                    group,
+                    delivery.fixed_curve_shift,
+                    delivery.spent,
+                    &mut calendar_limit,
+                )?;
+                *delivery = updated;
+                // The refitted forward may itself have tightened the limit.
+                continue 'certify;
+            }
+            delivery.certified_tolerance = Some(tolerance);
+        }
+        break;
+    }
+
+    // Merge only final solutions and their matching terminal trees.
+    let (mut f, mut d) = (raw.f.clone(), raw.d.clone());
+    let mut cache = TerminalPrices::default();
+    let mut slices = vec![None; f.len()];
+    let (mut status, mut passes) = (SolverStatus::Solved, 0);
+    for delivery in deliveries {
+        let indices = chain.calendar.group(delivery.group).expiries();
+        let fit = delivery.fit;
+        passes = passes.max(delivery.spent);
+        if fit.status == SolverStatus::AlmostSolved {
+            status = fit.status;
+        }
+        let carry = fit.surface.carry();
+        for (i, &j) in indices.iter().enumerate() {
+            f[j] = carry.f[i];
+            d[j] = carry.d[i];
+        }
+        cache.extend_delivery(indices, fit.cache);
+        let sol = fit.surface.into_solution();
+        for (&j, slice) in indices.iter().zip(sol.curves.into_iter().zip(sol.widths)) {
+            slices[j] = Some(slice);
         }
     }
     let carry = raw.trial(chain, raw.s0, f, d, vec![])?;
@@ -318,11 +497,13 @@ pub(super) fn shifted_curve_rate(
     (curve.zero_rate(t).clamp(min_r, max_r) + shift).clamp(min_r, max_r)
 }
 
+#[expect(clippy::too_many_arguments)]
 fn block(
     probe: Probe<'_>,
     cfg: &FitConfig,
     mut bounds: Vec<(f64, f64)>,
     fixed_curve_shift: Option<f64>,
+    calendar_limit: Option<CalendarLimit>,
     anchor: Option<&Surface>,
     cuts: &mut Vec<CalendarCut>,
     make: impl Fn(SplineSolution, CarryCurve) -> Surface,
@@ -383,6 +564,7 @@ fn block(
             let current = trust.accepted.as_ref().map_or(&pilot, |a| &a.surface);
             let basis = trust.accepted.as_ref().map_or(0.0, |a| a.basis);
             let mut step = Step {
+                calendar_limit,
                 spot: None,
                 predict,
                 exhausted: false,
@@ -496,7 +678,7 @@ impl Trial {
         if step.damping > 1e-5
             || self.predicted >= 0.
             || self.change >= 1.15 * self.predicted
-            || (!chain.spec.is_futures() && chain.expiries.len() > 1)
+            || !chain.calendar.pairs().is_empty()
         {
             return;
         }

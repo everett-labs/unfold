@@ -108,6 +108,21 @@ class FixtureTests(unittest.TestCase):
             with self.assertRaisesRegex(error, "delivery"):
                 unfold(chain)
 
+    def test_american_futures_calendar_follows_delivery(self):
+        chain = read("syn_futures_style_margin.json")["input"]
+        chain["spec"]["exercise"] = "american"
+        self.assertIsNone(unfold(chain).audit.american_calendar)
+        a, b, _ = chain["expiries"]
+        a["delivery"], b["delivery"] = "A", "B"
+        chain["expiries"] = [dict(a, maturity=0.6, label="late"), a, b]
+        fit = unfold(chain)
+        check = fit.audit.american_calendar
+        self.assertEqual((check.total_pairs, check.checked_pairs), (1, 1))
+        self.assertIs(check.passed, True)
+        self.assertEqual(check.comparisons, 2 * len({q["strike"] for q in a["quotes"]}))
+        self.assertEqual(audit_surface(fit.surface, chain), fit.audit)
+        self.assertIsNone(audit_surface(fit.surface).american_calendar.passed)
+
     def test_unordered_error_indices_refer_to_input(self):
         chain = read("syn_american_discrete_div.json")["input"]
         chain["expiries"].reverse()

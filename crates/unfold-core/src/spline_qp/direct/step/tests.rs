@@ -221,6 +221,183 @@ enum StepCase {
     ExcludedCall,
 }
 
+fn futures_step<'a>(
+    probe: &'a Probe<'a>,
+    cfg: &'a FitConfig,
+    current: &'a Surface,
+    bounds: &'a [(f64, f64)],
+    selected: &'a [bool],
+    reliability: &'a [f64],
+) -> Step<'a> {
+    Step {
+        calendar_limit: None,
+        spot: None,
+        predict: false,
+        exhausted: false,
+        widespread: false,
+        current,
+        reliability,
+        dynamic_weights: None,
+        probe,
+        bounds,
+        carry: &cfg.carry,
+        selected,
+        damping: 0.1,
+        scaled: false,
+        basis: 0.0,
+        basis_active: false,
+        funding_prior: None,
+        dividend_prior: None,
+        fixed_curve_shift: None,
+        model: Variables::default(),
+    }
+}
+
+fn calendar_book() -> OptionChain {
+    let spec =
+        ContractSpec::linear_futures(crate::ExerciseStyle::American, crate::PremiumStyle::Upfront);
+    let books = [(0.25, 4.), (1., 8.)].map(|(t, mid)| {
+        let quotes = vec![
+            Quote::call(100., mid - 0.01, mid + 0.01),
+            Quote::put(100., mid - 0.01, mid + 0.01),
+        ];
+        let mut e = ExpiryQuotes::new(t, quotes);
+        e.delivery = Some("A".into());
+        e
+    });
+    OptionChain::new(spec, 0.01, books.into())
+}
+
+#[test]
+fn single_comparable_delivery_tracks_the_trial_forward_on_both_sides_of_the_seed()
+-> crate::Result<()> {
+    let mut input = calendar_book();
+    // The tick is large enough that the forward sets the tolerance cap.
+    input.tick = 0.02;
+    let chain = input.prepare()?;
+    let cfg = FitConfig::default();
+    let base = crate::carry::estimate_carry(&chain, &cfg.carry)?;
+    let selection = [ResolvedQuoteSelection::All; 2];
+    let probe = Probe::fit(
+        &chain,
+        &base,
+        crate::QuoteSelection::All,
+        &cfg.spline,
+        &selection,
+    )?;
+    let current = Surface::new(
+        probe.solution(),
+        base.clone(),
+        input.spec,
+        selection.to_vec(),
+        cfg.american.min_tree_steps,
+        cfg.spline.solver_tol,
+    );
+    let mut step = futures_step(
+        &probe,
+        &cfg,
+        &current,
+        &[(0.9, 1.); 2],
+        &[true; 4],
+        &[1.; 4],
+    );
+
+    let mut mixed = input.clone();
+    let mut other = ExpiryQuotes::new(0.5, vec![Quote::call(25., 1.98, 2.02)]);
+    other.delivery = Some("B".into());
+    other.public_forward = Some(25.);
+    mixed.expiries.push(other);
+    let mixed = mixed.prepare()?;
+    let seed = CarryCurve::direct_seed(&mixed, &cfg.carry, false, None)?;
+    for (full, raw) in [(&chain, &base), (&mixed, &seed)] {
+        step.calendar_limit = CalendarLimit::for_futures(full, raw, &cfg.spline);
+        for forward in [95., 105.] {
+            let trial = base.trial(&chain, base.s0, vec![forward; 2], base.d.clone(), vec![])?;
+            approx::assert_abs_diff_eq!(
+                step.calendar_tolerance(&trial),
+                1e-4 * forward,
+                epsilon = 1e-12
+            );
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn futures_calendar_moves_both_legs_with_one_forward() -> crate::Result<()> {
+    use crate::OptionKind::Call;
+    use crate::QuoteSelection;
+
+    let input = calendar_book();
+    let spec = input.spec;
+    let chain = input.prepare()?;
+    let cfg = FitConfig::default();
+    let base = crate::carry::estimate_carry(&chain, &cfg.carry)?;
+    let carry = base.trial(&chain, base.s0, vec![100.; 2], vec![1.; 2], vec![])?;
+    let selection = [ResolvedQuoteSelection::All; 2];
+    let probe = Probe::fit(&chain, &carry, QuoteSelection::All, &cfg.spline, &selection)?;
+    let current = Surface::new(
+        probe.solution(),
+        carry.clone(),
+        spec,
+        selection.to_vec(),
+        cfg.american.min_tree_steps,
+        cfg.spline.solver_tol,
+    );
+    let mut step = futures_step(
+        &probe,
+        &cfg,
+        &current,
+        &[(0.9, 1.); 2],
+        &[true; 4],
+        &[1.; 4],
+    );
+    let mut qp = Qp::default();
+    let bases = [0, 1].map(|j| {
+        let tick = input.tick / carry.a[j];
+        Basis::around(&mut qp, current.curve(j), tick, f64::EPSILON.sqrt() * tick)
+    });
+    step.build(&mut qp, &bases, &mut vec![])?;
+    let movement = step
+        .calendar_move(0, 1, Call, 100.)
+        .expect("both legs quoted");
+    assert!(step.calendar_move(0, 1, Call, 110.).is_none());
+
+    let columns = step.calendar_columns(&current, &bases)?;
+    let (_, shifted) = columns
+        .iter()
+        .find(|(_, s)| s.carry().forwards()[0] > 100.)
+        .expect("shared forward perturbation");
+    let forwards = shifted.carry().forwards();
+    assert_eq!(forwards[0], forwards[1]);
+    for j in [0, 1] {
+        assert!(
+            columns.iter().any(|(_, s)| s.carry().d[j] < 1.),
+            "missing discount perturbation at expiry {j}"
+        );
+    }
+
+    // At zero rates, direct repricing isolates the shared forward derivative.
+    let gap = |s: &Surface| -> Result<f64> {
+        Ok(s.expiry(0).unwrap().price(Call, 100.)? - s.expiry(1).unwrap().price(Call, 100.)?)
+    };
+    let delta = gap(shifted)? - gap(&current)?;
+    assert!(
+        delta.abs() > 1e-7,
+        "forward displacement changed gap by {delta}"
+    );
+    let mut x = vec![0.; qp.num_vars()];
+    let &(_, col, scale) = step
+        .model
+        .free_carry
+        .iter()
+        .find(|(var, _, _)| matches!(var, CarryVar::Forward(_)))
+        .unwrap();
+    x[col] = (forwards[0] - 100.) / scale;
+    approx::assert_abs_diff_eq!(movement.eval(&x), delta, epsilon = 1e-7);
+    Ok(())
+}
+
 fn check_step(case: StepCase) -> Result<()> {
     use crate::ContractSpec;
     use crate::ExerciseStyle::American;
@@ -292,27 +469,8 @@ fn check_step(case: StepCase) -> Result<()> {
         .iter()
         .map(|r| if r.kind == OptionKind::Put { 0.5 } else { 1. })
         .collect::<Vec<_>>();
-    let mut step = Step {
-        spot: None,
-        predict: false,
-        exhausted: false,
-        widespread: false,
-        current: &current,
-        reliability: &reliability,
-        dynamic_weights: None,
-        probe: &probe,
-        bounds: &[(fixed, fixed)],
-        carry: &cfg.carry,
-        selected: &selected,
-        damping: 0.1,
-        scaled: false,
-        basis: 0.0,
-        basis_active: false,
-        funding_prior: None,
-        dividend_prior: None,
-        fixed_curve_shift: None,
-        model: Variables::default(),
-    };
+    let bounds = [(fixed, fixed)];
+    let mut step = futures_step(&probe, &cfg, &current, &bounds, &selected, &reliability);
     let mut qp = Qp::default();
     let tick = input.tick / carry.premium_scale(0);
     let basis = Basis::around(&mut qp, current.curve(0), tick, f64::EPSILON.sqrt() * tick);
@@ -506,6 +664,7 @@ fn rate_prior_predicted_and_verified_merit_match_huber_deadband() -> Result<()> 
         let bounds = times.map(|t| cfg.carry.discount_bounds(spec, t, false));
         let reliability = vec![1.; chain.rows.len()];
         let mut step = Step {
+            calendar_limit: None,
             spot: None,
             predict: false,
             exhausted: false,
@@ -566,6 +725,7 @@ fn rate_prior_predicted_and_verified_merit_match_huber_deadband() -> Result<()> 
             // High trust-region damping must shrink the basis move and report
             // a positive KKT gradient without inspecting metric internals.
             let mut high_step = Step {
+                calendar_limit: None,
                 spot: None,
                 predict: false,
                 exhausted: false,
@@ -660,6 +820,7 @@ fn rate_prior_predicted_and_verified_merit_match_huber_deadband() -> Result<()> 
         // step.predicted_rate_change(&x) so any factor-of-2 or sign mismatch fails.
         let linear = step.linearize()?;
         let mut fund_step = Step {
+            calendar_limit: None,
             spot: None,
             predict: false,
             exhausted: false,
@@ -773,6 +934,7 @@ fn rate_prior_predicted_and_verified_merit_match_huber_deadband() -> Result<()> 
             let agreed_surface = make(probe.solution(), agreed_carry);
             for basis_active in [false, true] {
                 let mut latch_step = Step {
+                    calendar_limit: None,
                     spot: None,
                     predict: false,
                     exhausted: false,
@@ -891,6 +1053,7 @@ fn single_expiry_funding_prior_freeze_preserves_potential_and_converges() -> Res
     macro_rules! build_step {
         ($surface:expr, $prior:expr) => {{
             let mut step = Step {
+                calendar_limit: None,
                 spot: None,
                 predict: false,
                 exhausted: false,
@@ -952,6 +1115,7 @@ fn single_expiry_funding_prior_freeze_preserves_potential_and_converges() -> Res
     let predicted = step_above_frozen.predicted_rate_change(&x);
     let linear = step_above_frozen.linearize()?;
     let mut fund_step = Step {
+        calendar_limit: None,
         spot: None,
         predict: false,
         exhausted: false,

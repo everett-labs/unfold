@@ -86,6 +86,7 @@ fn fixture() -> Result<(OptionChain, Surface)> {
 
 fn spot_step<'a>(probe: &'a Probe<'a>, current: &'a Surface, mode: DividendMode<'a>) -> Step<'a> {
     Step {
+        calendar_limit: None,
         spot: Some(SpotMode {
             mode,
             plateau: false,
