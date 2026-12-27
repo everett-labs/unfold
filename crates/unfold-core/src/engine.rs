@@ -225,19 +225,12 @@ fn evaluate_validated(
 ) -> Result<QuoteFitMetrics> {
     let selection = surface.resolved_quote_selection();
     let mut errors = SpreadErrors::default();
-    let calendar = &surface.carry().calendar;
     // Accumulate errors and report the first failed quote in caller order.
     let mut expiries: Vec<_> = chain.expiries.iter().collect();
     expiries.sort_unstable_by_key(|expiry| expiry.input_index);
     for expiry in expiries {
         let i = expiry.input_index;
-        let Some((j, fitted)) = surface.expiries().enumerate().find(|(j, e)| {
-            expiry.matches_maturity(e.maturity())
-                && calendar
-                    .group_of(*j)
-                    .key()
-                    .matches_contract(surface.spec(), expiry)
-        }) else {
+        let Some((j, fitted)) = surface.matching_expiry(expiry) else {
             continue;
         };
         let pricer = fitted.pricer();

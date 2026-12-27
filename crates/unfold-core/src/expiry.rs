@@ -31,6 +31,7 @@ use crate::CarryQuery;
 use crate::black::implied_s_from_time_value;
 use crate::carry::CarrySource;
 use crate::chain::OptionKind;
+use crate::chain::PreparedExpiry;
 use crate::error::Result;
 use crate::prices::NormalizedCall;
 use crate::spline_qp::Surface;
@@ -94,6 +95,22 @@ impl Surface {
         (index < self.n_expiries()).then_some(Expiry {
             surface: self,
             index,
+        })
+    }
+
+    /// Scoring and calendar coverage must identify the same listed contract.
+    pub(crate) fn matching_expiry(
+        &self,
+        expiry: &PreparedExpiry<'_>,
+    ) -> Option<(usize, Expiry<'_>)> {
+        self.expiries().enumerate().find(|(j, e)| {
+            expiry.matches_maturity(e.maturity())
+                && self
+                    .carry()
+                    .calendar
+                    .group_of(*j)
+                    .key()
+                    .matches_contract(self.spec(), expiry)
         })
     }
 

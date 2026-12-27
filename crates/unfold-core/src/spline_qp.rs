@@ -87,7 +87,7 @@ pub struct SplineConfig {
     /// enforce calendar constraints (default 16). Exhausting a positive limit
     /// returns [`ErrorKind::SolverFailure`](crate::ErrorKind::SolverFailure).
     /// Zero expands all quote penalties up front and skips iterative calendar
-    /// refinement, including fixed-strike checks during American spot fitting.
+    /// refinement, including American fixed-strike checks for spot and same-delivery futures.
     pub max_cal_refinements: usize,
     /// Left-tail put exponent, greater than one. Larger values make put prices
     /// decay faster as the strike approaches zero. `None` estimates the exponent
@@ -544,10 +544,10 @@ impl<'a> Probe<'a> {
             let candidate = surface(SplineSolution::new(curves, obs), next);
             // Exercise depends on the final smile and ATM variance clock.
             // Reprice only after the quote and continuous-calendar cuts settle.
-            let Some(active) = step.as_deref().filter(|_| !self.chain.spec.is_futures()) else {
+            let Some(active) = step.as_deref() else {
                 return Ok((candidate, status, TerminalPrices::default()));
             };
-            if cfg.max_cal_refinements == 0 || self.chain.expiries.len() == 1 {
+            if cfg.max_cal_refinements == 0 || candidate.carry().calendar.pairs().is_empty() {
                 return Ok((candidate, status, TerminalPrices::default()));
             }
             let iterate = (active, solution.as_slice());
@@ -574,13 +574,12 @@ impl<'a> Probe<'a> {
         bases: &[Basis],
         candidate: &Surface,
         (step, solution): (&direct::Step<'_>, &[f64]),
-        history: &mut BTreeMap<(usize, bool, u64), f64>,
+        history: &mut BTreeMap<(usize, usize, bool, u64), f64>,
     ) -> Result<(usize, TerminalPrices)> {
         let carry = candidate.carry();
         // Match the audit, which covers every listed contract on both rights.
-        let tick = self.chain.min_tick();
-        let tolerance =
-            CalendarPricers::tolerance(carry.s0, tick, CalendarPricers::DEFAULT_TOLERANCE);
+        let pairs = carry.calendar.pairs();
+        let tolerance = step.calendar_tolerance(carry);
         let pricers = candidate
             .expiries()
             .enumerate()
@@ -597,13 +596,11 @@ impl<'a> Probe<'a> {
                     .collect::<BTreeSet<_>>()
             })
             .collect::<Vec<_>>();
-        let checks = self.chain.map_expiries(|i| {
+        let checks = self.chain.map_indices(pairs.len(), |index| {
+            let pair = pairs[index];
+            let (i, j) = (pair.earlier(), pair.later());
             let mut cache = TerminalPrices::default();
             let mut violations = Vec::new();
-            let j = i + 1;
-            if j == listed.len() {
-                return Ok((violations, cache));
-            }
             for &bits in listed[i].intersection(&listed[j]) {
                 let k = f64::from_bits(bits);
                 for kind in [OptionKind::Call, OptionKind::Put] {
@@ -619,11 +616,11 @@ impl<'a> Probe<'a> {
         })?;
         let mut cache = TerminalPrices::default();
         let cuts = checks.iter().map(|(v, _)| v.len()).sum::<usize>();
-        let broad = step.refresh_calendar() && cuts > 2 * checks.len();
+        let broad = step.refresh_calendar() && cuts > 2 * pairs.len();
         let mut coupled = Vec::new();
-        for (i, (violations, prices)) in checks.into_iter().enumerate() {
+        for (&pair, (violations, prices)) in pairs.iter().zip(checks) {
             cache.merge(prices);
-            let j = i + 1;
+            let (i, j) = (pair.earlier(), pair.later());
             if violations.is_empty() {
                 continue;
             }
@@ -631,11 +628,11 @@ impl<'a> Probe<'a> {
             let tick = self.ticks[i].min(self.ticks[j]);
             for (kind, k, near, far) in violations {
                 let gap = near.value() - far.value();
-                let key = (i, kind == OptionKind::Put, k.to_bits());
+                let key = (i, j, kind == OptionKind::Put, k.to_bits());
                 let stalled = history.insert(key, gap).is_some_and(|old| gap >= old);
                 let refresh = broad || stalled;
                 let local = (!refresh).then_some(step);
-                if let Some(row) = local.and_then(|s| s.calendar_move(i, kind, k)) {
+                if let Some(row) = local.and_then(|s| s.calendar_move(i, j, kind, k)) {
                     let movement = row.eval(solution);
                     if movement > 0. {
                         let rhs = (movement - gap).max(0.) / tick;
@@ -662,7 +659,7 @@ impl<'a> Probe<'a> {
                     if b != 0. {
                         row = row - bases[j].call(k / carry.f[j]) * (carry.a[j] * b);
                     }
-                    coupled.push((row, i, kind, k, gap));
+                    coupled.push((row, pair, kind, k, gap));
                     continue;
                 }
                 let movement = |j: usize, slope: f64| {
@@ -686,10 +683,10 @@ impl<'a> Probe<'a> {
         }
         if !coupled.is_empty() {
             let columns = step.calendar_columns(candidate, bases)?;
-            // Reuse each shifted pricer across strikes and adjacent pairs.
+            // Reuse each shifted pricer across strikes and delivery pairs.
             let mut shifted = BTreeMap::new();
-            for (mut row, i, kind, k, gap) in coupled {
-                let j = i + 1;
+            for (mut row, pair, kind, k, gap) in coupled {
+                let (i, j) = (pair.earlier(), pair.later());
                 let tick = self.ticks[i].min(self.ticks[j]);
                 for (col, (direction, surface)) in columns.iter().enumerate() {
                     let mut leg = |expiry| -> Result<f64> {

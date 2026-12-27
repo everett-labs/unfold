@@ -1047,11 +1047,18 @@ impl PreparedChain<'_> {
         &self,
         f: impl Fn(usize) -> Result<T> + Sync,
     ) -> Result<Vec<T>> {
+        self.map_indices(self.expiries.len(), f)
+    }
+
+    pub(crate) fn map_indices<T: Send>(
+        &self,
+        n: usize,
+        f: impl Fn(usize) -> Result<T> + Sync,
+    ) -> Result<Vec<T>> {
         use std::sync::atomic::AtomicUsize;
         use std::sync::atomic::Ordering;
         use std::thread;
 
-        let n = self.expiries.len();
         if n < 4 || !self.spec.is_american() || cfg!(target_family = "wasm") {
             return (0..n).map(f).collect();
         }

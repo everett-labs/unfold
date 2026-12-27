@@ -1764,20 +1764,31 @@ impl<'a> Step<'a> {
         self.spot.is_some_and(|s| s.refresh)
     }
 
+    pub(in crate::spline_qp) fn calendar_tolerance(&self, carry: &CarryCurve) -> f64 {
+        match self.calendar_limit {
+            Some(limit) => limit.including(carry).tolerance(),
+            None => CalendarPricers::surface_tolerance(
+                carry,
+                self.probe.chain.min_tick(),
+                CalendarPricers::DEFAULT_TOLERANCE,
+            ),
+        }
+    }
+
     pub(in crate::spline_qp) fn calendar_move(
         &self,
-        i: usize,
+        earlier: usize,
+        later: usize,
         kind: OptionKind,
         k: f64,
     ) -> Option<Row> {
-        self.spot?;
         let leg = |j: usize| {
             self.model.quotes[j]
                 .iter()
                 .find(|m| m.row.strike == k && m.row.kind == kind)
                 .map(|m| m.movement.clone())
         };
-        Some(leg(i)? - leg(i + 1)?)
+        Some(leg(earlier)? - leg(later)?)
     }
 
     pub(in crate::spline_qp) fn calendar_columns(
@@ -1811,6 +1822,13 @@ impl<'a> Step<'a> {
                 continue;
             };
             *value = next;
+            if let CarryVar::Forward(j) = var {
+                if chain.spec.is_futures() {
+                    for &k in at.calendar.group_of(j).expiries() {
+                        f[k] = next;
+                    }
+                }
+            }
             let carry = at.trial_published(chain, s, f, d, pv)?;
             columns.push((row.clone() * inverse, trial.clone().with_carry(carry)));
         }

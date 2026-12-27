@@ -20,6 +20,7 @@ use serde::Deserialize;
 use serde::Serialize;
 
 use crate::american::TerminalPrices;
+use crate::chain::DeliveryPair;
 use crate::chain::OptionChain;
 use crate::chain::OptionKind;
 use crate::chain::PreparedChain;
@@ -51,7 +52,8 @@ pub struct AuditReport {
     pub distribution: DistributionAudit,
     /// Normalized calls at fixed `K / F`. Absent for a single expiry.
     pub calendar: Option<CalendarAudit>,
-    /// Present only for American spot options with multiple expiries.
+    /// Present for American options with multiple spot expiries or at least
+    /// two futures expiries on the same explicit delivery.
     /// The inner verdict is `None` if no strikes could be compared.
     pub american_calendar: Option<AmericanCalendarAudit>,
 }
@@ -118,9 +120,11 @@ pub struct CalendarAudit {
     pub skipped_pairs: usize,
 }
 
-/// Fixed-strike calendar check for American spot options.
+/// Fixed-strike calendar check for American spot and futures options.
 ///
-/// For each adjacent pair, the audit reprices calls and puts at every shared strike.
+/// The audit reprices calls and puts at every shared listed strike for consecutive
+/// spot expiries or consecutive expiries within each explicit futures delivery.
+/// Other deliveries may lie between the two expiries on the surface.
 ///
 /// | Comparisons | `passed` | `max_violation` |
 /// | --- | --- | --- |
@@ -132,13 +136,13 @@ pub struct CalendarAudit {
 pub struct AmericanCalendarAudit {
     /// Verdict for the comparisons actually made. Absent when none were possible.
     pub passed: Option<bool>,
-    /// Effective tolerance in premium units, including the spot and tick floors.
+    /// Effective tolerance in premium units, including price-scale and tick floors.
     pub tolerance: f64,
     /// Largest price inversion in premium units, if any comparisons ran.
     pub max_violation: Option<f64>,
-    /// Adjacent expiry pairs with at least one common listed strike.
+    /// Comparable pairs with at least one common listed strike.
     pub checked_pairs: usize,
-    /// All adjacent expiry pairs on the fitted surface.
+    /// All comparable pairs on the fitted surface, including those without shared strikes.
     pub total_pairs: usize,
     /// One comparison per pair, common strike and option kind. Tree refinements do not count
     /// twice.
@@ -147,7 +151,7 @@ pub struct AmericanCalendarAudit {
     pub worst: Option<AmericanCalendarWorst>,
 }
 
-/// The largest observed drop in American premium from one expiry to the next.
+/// The largest observed drop in American premium between comparable expiries.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct AmericanCalendarWorst {
     /// Zero-based index of the earlier expiry on the fitted surface.
@@ -175,12 +179,12 @@ pub struct AmericanCalendarWorst {
 /// `tol` applies to shape (including price, slope and density at the joins) and normalized
 /// calendar checks. The mass and first moment each have a fixed absolute tolerance of `1e-4`.
 ///
-/// For American spot options, `american_tol` sets a minimum tolerance in premium
-/// units. The tick floor uses the smallest quote tick across the input chain.
-/// Quotes without a tick inherit the chain default. Measure maturities from the same
-/// valuation time. The fixed-strike check skips maturities that do not match the
-/// surface within `1e-12` years. Without shared listed strikes at adjacent
-/// maturities, the fixed-strike check has no verdict.
+/// For American options, `american_tol` sets a minimum tolerance in premium units.
+/// The price scale is spot or the smallest forward among comparable futures pairs.
+/// The tick floor uses the smallest quote tick across the chain, including inherited
+/// defaults. Measure maturities from the same valuation time. Quotes must match
+/// maturity within `1e-12` years and, for futures, the explicit delivery ID.
+/// Without a chain or shared strikes the fixed-strike check has no verdict.
 ///
 /// # Errors
 ///
@@ -212,9 +216,15 @@ pub(crate) fn audit_validated(
     let multiple = surface.n_expiries() > 1;
     let calendar = multiple.then(|| audit_calendar(surface, tol));
     let spec = surface.spec();
-    let american_calendar = (multiple && spec.is_american() && !spec.is_futures())
-        .then(|| audit_american_calendar(surface, chain, american_tol, cache))
-        .transpose()?;
+    let american_calendar = (multiple
+        && spec.is_american()
+        && !surface.carry().calendar.pairs().is_empty())
+    .then(|| {
+        let tick = chain.map_or(0.0, PreparedChain::min_tick);
+        let tolerance = CalendarPricers::surface_tolerance(surface.carry(), tick, american_tol);
+        audit_american_calendar(surface, chain, tolerance, cache)
+    })
+    .transpose()?;
 
     let passed = shape.passed
         && distribution.passed
@@ -437,20 +447,19 @@ fn audit_calendar(surface: &Surface, tolerance: f64) -> CalendarAudit {
 }
 
 /// Compare American prices at fixed listed strikes, in contract units.
-fn audit_american_calendar(
+pub(crate) fn audit_american_calendar(
     surface: &Surface,
     chain: Option<&PreparedChain<'_>>,
-    american_tol: f64,
+    tolerance: f64,
     mut cache: Option<&mut TerminalPrices>,
 ) -> Result<AmericanCalendarAudit> {
-    let spot = surface.carry().s0;
-    let tick = chain.map_or(0.0, PreparedChain::min_tick);
+    let pairs = surface.carry().calendar.pairs();
     let mut report = AmericanCalendarAudit {
         passed: None,
-        tolerance: CalendarPricers::tolerance(spot, tick, american_tol),
+        tolerance,
         max_violation: None,
         checked_pairs: 0,
-        total_pairs: surface.n_expiries() - 1,
+        total_pairs: pairs.len(),
         comparisons: 0,
         worst: None,
     };
@@ -458,16 +467,11 @@ fn audit_american_calendar(
         return Ok(report);
     };
 
-    // Match maturity, never the optional display label. Positive finite
-    // strikes have the same ordering as their unsigned bit patterns.
+    // Positive finite strikes have the same ordering as their unsigned bit patterns.
     let mut listed = vec![BTreeSet::new(); surface.n_expiries()];
     let mut inputs = vec![Vec::new(); surface.n_expiries()];
     for expiry in &chain.expiries {
-        if let Some(j) = surface
-            .maturities()
-            .iter()
-            .position(|&t| expiry.matches_maturity(t))
-        {
+        if let Some((j, _)) = surface.matching_expiry(expiry) {
             inputs[j].push(expiry.input_index);
             listed[j].extend(
                 chain.rows[expiry.rows.clone()]
@@ -476,18 +480,18 @@ fn audit_american_calendar(
             );
         }
     }
-    let adjacent = surface.expiries().zip(surface.expiries().skip(1));
-    for (j, (earlier, later)) in adjacent.enumerate() {
-        let common: Vec<_> = listed[j]
-            .intersection(&listed[j + 1])
+    for &pair in pairs {
+        let (lo, hi) = (pair.earlier(), pair.later());
+        let common: Vec<_> = listed[lo]
+            .intersection(&listed[hi])
             .map(|&bits| f64::from_bits(bits))
             .collect();
         if !common.is_empty() {
             report.check_pair(
-                j,
-                earlier,
-                later,
-                [&inputs[j], &inputs[j + 1]],
+                pair,
+                surface.expiry(lo).unwrap(),
+                surface.expiry(hi).unwrap(),
+                [&inputs[lo], &inputs[hi]],
                 &common,
                 cache.as_deref_mut(),
             )?;
@@ -502,7 +506,7 @@ fn audit_american_calendar(
 impl AmericanCalendarAudit {
     fn check_pair(
         &mut self,
-        j: usize,
+        pair: DeliveryPair,
         earlier: Expiry<'_>,
         later: Expiry<'_>,
         inputs: [&[usize]; 2],
@@ -530,8 +534,8 @@ impl AmericanCalendarAudit {
                 if inversion > *maximum {
                     *maximum = inversion;
                     self.worst = Some(AmericanCalendarWorst {
-                        expiry_lo_index: j,
-                        expiry_hi_index: j + 1,
+                        expiry_lo_index: pair.earlier(),
+                        expiry_hi_index: pair.later(),
                         expiry_lo: earlier.label().map(str::to_owned),
                         expiry_hi: later.label().map(str::to_owned),
                         strike,

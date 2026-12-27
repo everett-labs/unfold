@@ -26,6 +26,7 @@ use crate::american::ExerciseTree;
 use crate::american::TerminalPrices;
 use crate::american::TreeMarket;
 use crate::american::validate_tree_steps;
+use crate::carry::CarryCurve;
 use crate::chain::OptionKind;
 use crate::error::Result;
 use crate::error::ResultContextExt;
@@ -375,6 +376,23 @@ impl<'a> CalendarPricers<'a> {
     }
 
     pub(crate) const DEFAULT_TOLERANCE: f64 = 1e-3;
+
+    // Only deliveries contributing a comparison can set the premium scale.
+    pub(crate) fn scale(carry: &CarryCurve) -> f64 {
+        if !carry.is_futures() {
+            return carry.s0;
+        }
+        let pairs = carry.calendar.pairs();
+        debug_assert!(!pairs.is_empty());
+        pairs
+            .iter()
+            .map(|pair| carry.f[pair.earlier()].min(carry.f[pair.later()]))
+            .fold(f64::INFINITY, f64::min)
+    }
+
+    pub(crate) fn surface_tolerance(carry: &CarryCurve, tick: f64, minimum: f64) -> f64 {
+        Self::tolerance(Self::scale(carry), tick, minimum)
+    }
 
     pub(crate) fn tolerance(spot: f64, tick: f64, minimum: f64) -> f64 {
         minimum.max(2e-5 * spot).max((0.75 * tick).min(1e-4 * spot))

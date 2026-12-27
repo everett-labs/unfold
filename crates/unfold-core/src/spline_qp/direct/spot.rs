@@ -291,6 +291,7 @@ impl<'a> Driver<'a> {
         basis: f64,
     ) -> Step<'b> {
         Step {
+            calendar_limit: None,
             spot: Some(SpotMode {
                 mode,
                 plateau,
