@@ -15,6 +15,7 @@
 //! Listed delta queries invert the strict European-equivalent smile.
 
 use approx::assert_abs_diff_eq;
+use serde_json::Value;
 use serde_json::json;
 use tests_integration::TestResult;
 use tests_integration::load_fixture;
@@ -25,6 +26,7 @@ use unfold_core::DeltaBasis::Spot;
 use unfold_core::ErrorKind::InvalidInput;
 use unfold_core::ErrorKind::SolverFailure;
 use unfold_core::Expiry;
+use unfold_core::OptionKind;
 use unfold_core::OptionKind::Call;
 use unfold_core::OptionKind::Put;
 use unfold_core::Surface;
@@ -139,9 +141,90 @@ fn join_surface(put: f64, lift: f64, t: f64) -> TestResult<Surface> {
     Ok(Surface::from_snapshot(serde_json::from_value(wire)?)?)
 }
 
-fn put_delta(e: Expiry<'_>, x: f64) -> TestResult<f64> {
+fn reference_delta(e: Expiry<'_>, kind: OptionKind, x: f64) -> TestResult<f64> {
     let s = e.iv(x * e.forward())?.unwrap() * e.maturity().sqrt();
-    Ok(-0.5 * libm::erfc((0.5 * s - x.ln() / s) / std::f64::consts::SQRT_2))
+    let sign = if kind == Call { 1. } else { -1. };
+    Ok(sign * 0.5 * libm::erfc(-sign * (0.5 * s - x.ln() / s) / std::f64::consts::SQRT_2))
+}
+
+fn put_delta(e: Expiry<'_>, x: f64) -> TestResult<f64> {
+    reference_delta(e, Put, x)
+}
+
+fn triangle() -> TestResult<Value> {
+    let mut wire = json!(join_surface(0., 0., 0.5)?.to_snapshot());
+    let row = &mut wire["expiries"][0];
+    row["breakpoints"] = json!([0.25, 0.5, 1., 1.5, 1.75]);
+    row["left_tail_alpha"] = json!(2.);
+    row["right_tail_lambda"] = json!(4.);
+    Ok(wire)
+}
+
+fn check_three_strikes(
+    wire: Value,
+    kind: OptionKind,
+    target: f64,
+    strikes: [f64; 3],
+) -> TestResult {
+    let surface = Surface::from_snapshot(serde_json::from_value(wire)?)?;
+    let e = surface.expiry(0).unwrap();
+    for strike in strikes {
+        let delta = reference_delta(e, kind, strike / e.forward())?;
+        assert_abs_diff_eq!(delta, target, epsilon = 1e-12);
+    }
+    assert_eq!(
+        e.smile_at_delta(kind, target).unwrap_err().kind(),
+        SolverFailure
+    );
+    Ok(())
+}
+
+#[test]
+fn positive_call_slope_exposes_two_spline_roots_and_a_right_tail_root() -> TestResult {
+    let mut wire = triangle()?;
+    let row = &mut wire["expiries"][0];
+    // The last spline span ends with a slope of +9e-6.
+    row["controls"] = json!([0.75, 2. / 3., 5. / 12., 7e-6, 2e-6, 4.25e-6, 5e-6]);
+    row["right_tail_lambda"] = json!(0.1);
+    check_three_strikes(
+        wire,
+        Call,
+        1.32e-4,
+        [1.495124056872, 1.667784013444, 1.818866054416],
+    )
+}
+
+#[test]
+fn negative_put_slope_exposes_two_spline_roots_and_a_left_tail_root() -> TestResult {
+    let mut wire = triangle()?;
+    let row = &mut wire["expiries"][0];
+    // At the left join the put is continuous and its spline slope is -5e-6.
+    row["controls"] = json!([0.7500006, 0.66666685, 0.41666785, 5e-6, 0., 0., 0.]);
+    row["left_tail_alpha"] = json!(1.1);
+    row["left_tail_put"] = json!(6e-7);
+    check_three_strikes(
+        wire,
+        Put,
+        -7.3e-6,
+        [0.23856809762079, 0.26940308207707, 0.34180570543437],
+    )
+}
+
+#[test]
+fn positive_left_tail_call_slope_exposes_two_tail_roots_and_a_spline_root() -> TestResult {
+    let mut wire = json!(join_surface(0., 0., 1.)?.to_snapshot());
+    let row = &mut wire["expiries"][0];
+    row["breakpoints"] = json!([0.5, 0.75, 1., 1.5, 2.]);
+    row["controls"] = json!(vec![0.9999931269; 7]);
+    row["left_tail_alpha"] = json!(1.00002175);
+    row["left_tail_put"] = json!(0.4999931269);
+    row["right_tail_lambda"] = json!(1e-7);
+    check_three_strikes(
+        wire,
+        Put,
+        -3.3976731247e-6,
+        [0.23017362178096, 0.49543223393543, 0.61438865379281],
+    )
 }
 
 #[test]
