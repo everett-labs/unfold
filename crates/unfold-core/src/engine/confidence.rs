@@ -98,7 +98,8 @@ pub struct SuspectStrike {
     pub expiry_index: usize,
     /// Quoted strike price in chain units.
     pub strike: f64,
-    /// Non-negative conflict score in spread/tick units (`0.0` for sparse concentration).
+    /// Non-negative conflict score in tick units after accounting for spreads (`0.0` for sparse
+    /// concentration).
     pub score: f64,
 }
 
@@ -192,17 +193,19 @@ struct LivePair {
     strike: f64,
     call: RawSpread,
     put: RawSpread,
+    tick: f64,
     parity_low: f64,
     parity_high: f64,
 }
 
 impl LivePair {
-    fn from_spreads(strike: f64, call: RawSpread, put: RawSpread) -> Self {
+    fn from_spreads(strike: f64, call: RawSpread, put: RawSpread, tick: f64) -> Self {
         let diff = call.minus(put);
         Self {
             strike,
             call,
             put,
+            tick,
             parity_low: diff.bid,
             parity_high: diff.ask,
         }
@@ -237,7 +240,12 @@ fn live_pairs(chain: &PreparedChain<'_>, expiry_index: usize) -> Vec<LivePair> {
         .filter_map(|pair| {
             let call = chain.rows[pair.call].raw_spread()?;
             let put = chain.rows[pair.put].raw_spread()?;
-            Some(LivePair::from_spreads(pair.strike, call, put))
+            Some(LivePair::from_spreads(
+                pair.strike,
+                call,
+                put,
+                chain.pair_tick(*pair),
+            ))
         })
         .collect()
 }
@@ -946,6 +954,7 @@ fn find_actionable_suspects(
     let mut suspects = Vec::new();
     for expiry_index in 0..chain.expiries.len() {
         let live = live_pairs(chain, expiry_index);
+        // Rank before checking actionability: a rejected wing can also implicate interior strikes.
         if let Some(candidate) = rank_expiry(chain, expiry_index, cfg, &live) {
             if candidate.strength >= 2.0
                 && is_actionable(chain, candidate, carry.forwards()[expiry_index])
@@ -978,42 +987,22 @@ fn excess_bid_over_ask(bid: Option<RawPrice>, ask: Option<RawPrice>, slack: f64)
     }
 }
 
-fn vertical_gaps(
-    is_inverse: bool,
-    max_discount: f64,
-    side: OptionKind,
-    row: &Row,
-    neighbor: &Row,
-) -> (f64, f64) {
-    if !is_inverse {
-        let sign = if side == OptionKind::Call { -1.0 } else { 1.0 };
-        let strike_diff = max_discount * sign * (row.strike - neighbor.strike);
-        let upper = excess_bid_over_ask(row.bid, neighbor.ask, strike_diff.max(0.0));
-        let lower = excess_bid_over_ask(neighbor.bid, row.ask, (-strike_diff).max(0.0));
-        return (upper, lower);
-    }
-    match side {
-        OptionKind::Call => {
-            if row.strike < neighbor.strike {
-                let slack = (neighbor.strike - row.strike) / row.strike;
-                let upper = excess_bid_over_ask(row.bid, neighbor.ask, slack);
-                let lower = excess_bid_over_ask(neighbor.bid, row.ask, 0.0);
-                (upper, lower)
-            } else {
-                let slack = (row.strike - neighbor.strike) / neighbor.strike;
-                let upper = excess_bid_over_ask(row.bid, neighbor.ask, 0.0);
-                let lower = excess_bid_over_ask(neighbor.bid, row.ask, slack);
-                (upper, lower)
-            }
+// Rows are strike-ordered. Inverse puts have only the monotonicity bound.
+fn vertical_violation(left: &Row, right: &Row, is_inverse: bool, max_discount: f64) -> f64 {
+    let (rich, cheap) = match left.kind {
+        OptionKind::Call => (left, right),
+        OptionKind::Put => (right, left),
+    };
+    let monotonicity = excess_bid_over_ask(cheap.bid, rich.ask, 0.0);
+    let distance = right.strike - left.strike;
+    let slope = match (is_inverse, left.kind) {
+        (false, _) => excess_bid_over_ask(rich.bid, cheap.ask, max_discount * distance),
+        (true, OptionKind::Call) => {
+            excess_bid_over_ask(rich.bid, cheap.ask, distance / left.strike)
         }
-        OptionKind::Put => {
-            if row.strike < neighbor.strike {
-                (excess_bid_over_ask(row.bid, neighbor.ask, 0.0), 0.0)
-            } else {
-                (0.0, excess_bid_over_ask(neighbor.bid, row.ask, 0.0))
-            }
-        }
-    }
+        (true, OptionKind::Put) => 0.0,
+    };
+    saturating_non_neg(monotonicity.max(slope) / (left.tick + right.tick))
 }
 
 fn bracket_parity_violation(live: &[LivePair], position: usize, offset: usize) -> f64 {
@@ -1029,15 +1018,75 @@ fn bracket_parity_violation(live: &[LivePair], position: usize, offset: usize) -
     }
     let interp_low = left.parity_low * (1.0 - weight) + right.parity_low * weight;
     let interp_high = left.parity_high * (1.0 - weight) + right.parity_high * weight;
+    // The parity band is itself a call-minus-put spread at each strike.
+    let unit = center.tick + (left.tick * (1.0 - weight) + right.tick * weight);
     let above = center.parity_low - interp_high;
     if above.is_finite() && above > 0.0 {
-        return above;
+        return saturating_non_neg(above / unit);
     }
     let below = interp_low - center.parity_high;
     if below.is_finite() && below > 0.0 {
-        return -below;
+        return -saturating_non_neg(below / unit);
     }
     0.0
+}
+
+const NEIGHBOR_RADIUS: usize = 6;
+
+// Executable bid/ask gaps already exclude the quoted spreads. Propagate a tick
+// of rounding on each side of the trade, including the weights of a synthetic
+// ask. Every participant receives the same violation, even at a tiny weight.
+#[derive(Clone, Copy, Default)]
+struct StructuralConflict {
+    violation: f64,
+    peers: usize,
+}
+
+fn structural_conflicts(
+    chain: &PreparedChain<'_>,
+    rows: &[usize],
+    max_discount: f64,
+) -> Vec<StructuralConflict> {
+    let mut conflicts = vec![StructuralConflict::default(); rows.len()];
+    for (pos, &index) in rows.iter().enumerate() {
+        let row = &chain.rows[index];
+        let start = pos.saturating_sub(NEIGHBOR_RADIUS);
+        let end = (pos + 1 + NEIGHBOR_RADIUS).min(rows.len());
+        for (right, &right_index) in rows.iter().enumerate().take(end).skip(pos + 1) {
+            let neighbor = &chain.rows[right_index];
+            let violation =
+                vertical_violation(row, neighbor, chain.spec.is_inverse(), max_discount);
+            if violation > 1.0 {
+                for participant in [pos, right] {
+                    let conflict = &mut conflicts[participant];
+                    conflict.violation = conflict.violation.max(violation);
+                    conflict.peers += 1;
+                }
+            }
+        }
+
+        let Some(bid) = row.bid else { continue };
+        for (left, &left_index) in rows.iter().enumerate().take(pos).skip(start) {
+            let lower = &chain.rows[left_index];
+            let Some(left_ask) = lower.ask else { continue };
+            for (right, &right_index) in rows.iter().enumerate().take(end).skip(pos + 1) {
+                let upper = &chain.rows[right_index];
+                let Some(right_ask) = upper.ask else { continue };
+                let weight = (row.strike - lower.strike) / (upper.strike - lower.strike);
+                let chord = left_ask.value() * (1.0 - weight) + right_ask.value() * weight;
+                let gap = bid.value() - chord;
+                if gap > 0.0 {
+                    let unit = row.tick + (lower.tick * (1.0 - weight) + upper.tick * weight);
+                    let violation = saturating_non_neg(gap / unit);
+                    for participant in [left, pos, right] {
+                        let conflict = &mut conflicts[participant];
+                        conflict.violation = conflict.violation.max(violation);
+                    }
+                }
+            }
+        }
+    }
+    conflicts
 }
 
 fn rank_expiry(
@@ -1054,7 +1103,7 @@ fn rank_expiry(
         .1
         .max(1.0);
     let parity_scores = (!is_inverse).then(|| contrast_scores(chain, expiry_index));
-    let mut best: Option<Suspect> = None;
+    let mut best: Option<(Suspect, bool)> = None;
 
     for side in [OptionKind::Call, OptionKind::Put] {
         let mut rows: Vec<usize> = expiry
@@ -1068,114 +1117,25 @@ fn rank_expiry(
                 .total_cmp(&chain.rows[second].strike)
         });
 
-        for (pos, &row_index) in rows.iter().enumerate() {
-            let row = &chain.rows[row_index];
-            let strike = row.strike;
-            let width = row.raw_spread().map_or(row.tick, RawSpread::width);
-            let unit = width.max(2.0 * row.tick);
-            if !unit.is_finite() || unit <= 0.0 {
+        let conflicts = structural_conflicts(chain, &rows, max_discount);
+        for (row_index, conflict) in rows.into_iter().zip(conflicts) {
+            let StructuralConflict { violation, peers } = conflict;
+            if violation <= 1.0 {
                 continue;
             }
-
-            let mut high = 0.0_f64;
-            let mut low = 0.0_f64;
-            let mut peers = 0usize;
-            let mut left_anchor: Option<(f64, RawPrice)> = None;
-            let mut right_anchor: Option<(f64, RawPrice)> = None;
-
-            let start = pos.saturating_sub(6);
-            let end = (pos + 7).min(rows.len());
-            for (neighbor_pos, &neighbor_index) in rows.iter().enumerate().take(end).skip(start) {
-                if neighbor_pos == pos {
-                    continue;
-                }
-                let neighbor = &chain.rows[neighbor_index];
-                let (upper, lower) = vertical_gaps(is_inverse, max_discount, side, row, neighbor);
-                let gap = upper.max(lower);
-                if gap > unit {
-                    peers += 1;
-                }
-                high = high.max(upper);
-                low = low.max(lower);
-                if let Some(ask) = neighbor.ask {
-                    if neighbor_pos < pos {
-                        left_anchor = Some((neighbor.strike, ask));
-                    } else if right_anchor.is_none() {
-                        right_anchor = Some((neighbor.strike, ask));
-                    }
-                }
-            }
-
-            if let (Some(row_bid), Some((left_strike, left_ask)), Some((right_strike, right_ask))) =
-                (row.bid, left_anchor, right_anchor)
-            {
-                if right_strike > left_strike {
-                    let weight = (strike - left_strike) / (right_strike - left_strike);
-                    let chord = left_ask.value() * (1.0 - weight) + right_ask.value() * weight;
-                    high = high.max(saturating_non_neg(row_bid.value() - chord));
-                }
-            }
-
-            if let Some(row_ask) = row.ask {
-                for dir in [-1_isize, 1] {
-                    let Some(inner_pos) = pos.checked_add_signed(dir) else {
-                        continue;
-                    };
-                    if inner_pos >= rows.len() {
-                        continue;
-                    }
-                    let inner = &chain.rows[rows[inner_pos]];
-                    let Some(inner_bid) = inner.bid else {
-                        continue;
-                    };
-                    // Scan past near-duplicate adjusted strikes so 1 / (1 - weight) cannot amplify
-                    // tick rounding between closely spaced neighbors.
-                    for step in 2_isize..=6 {
-                        let Some(outer_pos) = pos.checked_add_signed(step * dir) else {
-                            break;
-                        };
-                        if outer_pos >= rows.len() {
-                            break;
-                        }
-                        let outer = &chain.rows[rows[outer_pos]];
-                        let Some(outer_ask) = outer.ask else {
-                            continue;
-                        };
-                        let denom = outer.strike - strike;
-                        if denom == 0.0 {
-                            continue;
-                        }
-                        let weight = (inner.strike - strike) / denom;
-                        if !weight.is_finite() || weight <= 0.0 || weight > 0.8 {
-                            continue;
-                        }
-                        let one_minus_weight = 1.0 - weight;
-                        let excess = inner_bid.value()
-                            - one_minus_weight * row_ask.value()
-                            - weight * outer_ask.value()
-                            - (inner.tick + weight * outer.tick);
-                        if excess > 0.0 {
-                            low = low.max(saturating_non_neg(excess / one_minus_weight));
-                        }
-                        break;
-                    }
-                }
-            }
-
+            let strike = chain.rows[row_index].strike;
             let mut parity = parity_scores.as_ref().map_or(0.0, |scores| {
                 saturating_non_neg(scores[row_index - expiry.rows.start])
             });
             if let Ok(live_pos) = live.binary_search_by(|pair| pair.strike.total_cmp(&strike)) {
                 if live_pos > 0 && live_pos + 1 < live.len() {
                     let outside = bracket_parity_violation(live, live_pos, 1).abs();
-                    parity = parity.max(saturating_non_neg(outside / unit));
+                    parity = parity.max(outside);
                 }
             }
 
-            let violation = saturating_non_neg(high.max(low) / unit);
-            let strength = saturating_non_neg(
-                violation.min(violation.sqrt() * (1.0 + parity).sqrt()) + parity.min(violation),
-            );
+            // At fixed v > 0 the score increases with parity but stays below 2v.
+            let strength = saturating_non_neg(violation * (1.0 + parity / (violation + parity)));
             let candidate = Suspect {
                 expiry_index,
                 strike,
@@ -1183,13 +1143,18 @@ fn rank_expiry(
                 peers,
                 parity,
             };
-            if best.is_none_or(|current| candidate.strength > current.strength) {
-                best = Some(candidate);
+            let one_sided = chain.rows[row_index].raw_spread().is_none();
+            // Broken verticals and one-sidedness distinguish tied scores without a live pair.
+            if best.is_none_or(|(current, current_one_sided)| {
+                (candidate.strength, candidate.peers, one_sided)
+                    > (current.strength, current.peers, current_one_sided)
+            }) {
+                best = Some((candidate, one_sided));
             }
         }
     }
 
-    best
+    best.map(|(suspect, _)| suspect)
 }
 
 fn find_thin_suspect(chain: &PreparedChain<'_>, carry: &CarryCurve) -> Option<Suspect> {
