@@ -70,6 +70,7 @@ struct ExpirySamples {
 }
 
 pub(super) struct ExpiryObservations {
+    pub premium_scale: f64,
     pub noise_multiplier: f64,
     pub quoted_strike_range: Option<(f64, f64)>,
     pub width: f64,
@@ -527,6 +528,7 @@ pub(super) fn observations(
                 }
             }
             ExpiryObservations {
+                premium_scale: carry.premium_scale(j),
                 noise_multiplier,
                 local,
                 width,

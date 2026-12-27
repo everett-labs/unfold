@@ -12,7 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//! Expiry-local resolution, with one pair of joins and tail laws per delivery.
+//! Expiry-local grids with nested joins and ordered tail decay within each delivery.
 use exn::bail;
 
 use super::SplineConfig;
@@ -45,61 +45,37 @@ impl DeliveryGrid {
         group: DeliverySlice<'a, ExpiryObservations>,
         ticks: DeliverySlice<'a, f64>,
         cfg: &SplineConfig,
+        carry: &crate::carry::CarryCurve,
     ) -> Result<impl Iterator<Item = Result<(usize, Grid, f64)>> + use<'a>> {
         assert!(std::ptr::eq(group.group(), ticks.group()));
-        // The widest of the robust near-forward widths anchors both wings.
-        // Retain the core's wing margins, but never truncate a selected strike.
-        let w = group
-            .iter()
-            .map(|(_, expiry)| expiry.width)
-            .fold(0., f64::max);
-        let mut left = -(2.5 * w).max(1.5 * w * w).clamp(0.45, 4.6);
-        let mut right = (2.2 * w).clamp(0.45, 2.);
+        // Extend the body only outward with maturity. A later wide expiry
+        // must not spend an earlier expiry's knot budget on empty wings.
+        let mut members: Vec<Self> = Vec::with_capacity(group.len());
+        let mut joins = (0., 0.);
         for (index, expiry) in group.iter() {
-            for q in &expiry.rows {
-                let k = q.x.ln();
-                if !k.is_finite() {
-                    let input_index = chain.expiries[index].input_index;
-                    bail!(
-                        UnfoldError::invalid_input(format!(
-                            "invalid log strike at expiry {input_index}"
-                        ))
-                        .with_expiry_indices([input_index])
-                    );
-                }
-                left = left.min(k - 0.12);
-                right = right.max(k + 0.14);
-            }
+            let input_index = chain.expiries[index].input_index;
+            joins = nested_joins(joins, expiry, input_index).at_expiries([input_index])?;
+            // An expiry with no selected quotes contributes no evidence for
+            // steeper decay. Carry forward the preceding slopes before the
+            // backward pass so only later observations can raise them.
+            let member = match members.last() {
+                Some(prev) if expiry.rows.is_empty() => Self {
+                    left: joins.0,
+                    right: joins.1,
+                    power: prev.power,
+                    rate: prev.rate,
+                },
+                _ => Self::estimate(joins, expiry, cfg).at_expiries([input_index])?,
+            };
+            members.push(member);
         }
-        // Estimate the power-law slope directly from log premiums.
-        // A fixed ATM volatility can make a deep put nearly worthless,
-        // forcing its actual price into a density spike at the join.
-        // For a common tail use the longest expiry of this delivery.
-        let (_, last) = group.last();
-        let power = cfg.left_tail_alpha.unwrap_or_else(|| {
-            put_power(&last.rows)
-                .unwrap_or_else(|| tail_elasticity(-left, w))
-                .clamp(2., 35.)
-        });
-        let rate = cfg.right_tail_lambda.unwrap_or_else(|| {
-            let join = right.exp();
-            let reference = ((tail_elasticity(right, w) - 1.) / join).clamp(2., 35.);
-            // The exponential call tail has log-strike elasticity lambda * join.
-            // Match a slower observed wing without steepening the reference.
-            call_elasticity(&last.rows, w).map_or(reference, |e| reference.min(e / join))
-        });
-        if !power.is_finite() || !rate.is_finite() {
-            bail!(
-                UnfoldError::invalid_input("unresolved tail slopes")
-                    .with_expiry_indices(group.group().input_indices(chain))
-            );
+        // Beyond both joins a faster-decaying later tail would eventually
+        // cross the earlier one. Raise only the earlier slopes as needed.
+        for i in (1..members.len()).rev() {
+            members[i - 1].power = members[i - 1].power.max(members[i].power);
+            members[i - 1].rate = members[i - 1].rate.max(members[i].rate);
         }
-        let delivery = Self {
-            left,
-            right,
-            power,
-            rate,
-        };
+
         // Width estimation guarantees a usable midpoint in every delivery.
         // Empty maturities borrow only their own delivery's finest tick.
         let finest_tick = ticks
@@ -107,13 +83,12 @@ impl DeliveryGrid {
             .map(|(_, &tick)| tick)
             .fold(f64::INFINITY, f64::min);
         let max_intervals = cfg.max_intervals;
-        Ok(group
-            .iter()
-            .zip(ticks.iter())
-            .map(move |((index, expiry), (_, &tick))| {
+        let shared_tree = carry.shares_futures_tree(group.group());
+        Ok(group.iter().zip(ticks.iter()).zip(members).map(
+            move |(((index, expiry), (_, &tick)), member)| {
                 let input_index = chain.expiries[index].input_index;
-                let grid = delivery
-                    .grid(input_index, expiry, max_intervals)
+                let grid = member
+                    .grid(input_index, expiry, max_intervals, shared_tree)
                     .at_expiries([input_index])?;
                 let tick = if expiry.rows.is_empty() {
                     finest_tick
@@ -121,7 +96,37 @@ impl DeliveryGrid {
                     tick
                 };
                 Ok((index, grid, tick))
-            }))
+            },
+        ))
+    }
+
+    fn estimate(
+        (left, right): (f64, f64),
+        expiry: &ExpiryObservations,
+        cfg: &SplineConfig,
+    ) -> Result<Self> {
+        // A fixed ATM volatility can make a deep put nearly worthless,
+        // forcing its actual price into a density spike at the join.
+        let w = expiry.width;
+        let power = cfg
+            .left_tail_alpha
+            .unwrap_or_else(|| put_power(expiry, -left).clamp(2., 35.));
+        let rate = cfg.right_tail_lambda.unwrap_or_else(|| {
+            let join = right.exp();
+            let reference = ((tail_elasticity(right, w) - 1.) / join).clamp(2., 35.);
+            // The exponential call tail has log-strike elasticity lambda * join.
+            // Match a slower observed wing without steepening the reference.
+            call_elasticity(&expiry.rows, w).map_or(reference, |e| reference.min(e / join))
+        });
+        if !power.is_finite() || !rate.is_finite() {
+            bail!(UnfoldError::invalid_input("unresolved tail slopes"));
+        }
+        Ok(Self {
+            left,
+            right,
+            power,
+            rate,
+        })
     }
 
     fn grid(
@@ -129,6 +134,7 @@ impl DeliveryGrid {
         input_index: usize,
         expiry: &ExpiryObservations,
         max_intervals: usize,
+        shared_tree: bool,
     ) -> Result<Grid> {
         let quotes = &expiry.rows;
         let paired = Observation::has_spread;
@@ -148,6 +154,11 @@ impl DeliveryGrid {
             max_intervals,
             expiry.coarse_body(),
         );
+        let knots = if shared_tree && knots.len() <= max_intervals {
+            resolve_smile(knots, expiry, max_intervals)
+        } else {
+            knots
+        };
         if knots[0] <= 0.
             || !knots.last().unwrap().is_finite()
             || !knots.windows(2).all(|p| p[0] < p[1])
@@ -164,18 +175,138 @@ impl DeliveryGrid {
     }
 }
 
+// A shared futures tree couples early exercise to the smile at preceding
+// maturities. Give sparse two-sided strikes a local control so a price
+// update need not move the whole unquoted wing.
+fn resolve_smile(knots: Vec<f64>, expiry: &ExpiryObservations, limit: usize) -> Vec<f64> {
+    let strikes = expiry.smile_strikes();
+    if strikes.is_empty() || strikes.len() > limit - (knots.len() - 1) {
+        return knots;
+    }
+    // Only refine isolated strikes, leaving the join cells unchanged.
+    // Adjacent quotes are already covered by the grid's strike kernel.
+    let cells = strikes
+        .iter()
+        .map(|s| {
+            let x = s.exp();
+            (knots.partition_point(|&k| k <= x), x)
+        })
+        .collect::<Vec<_>>();
+    let mut refined = Vec::with_capacity(knots.len() + cells.len());
+    let mut start = 0;
+    for (j, &(i, strike)) in cells.iter().enumerate() {
+        if i <= 1
+            || i >= knots.len() - 1
+            || (j > 0 && cells[j - 1].0 + 1 >= i)
+            || cells.get(j + 1).is_some_and(|next| next.0 <= i + 1)
+        {
+            continue;
+        }
+        // Keep the close pair centred as a quote crosses a knot. Reserve
+        // a quarter of the smaller neighbouring span to avoid sliver cells.
+        let nearest = if strike < knots[i - 1].midpoint(knots[i]) {
+            i - 1
+        } else {
+            i
+        };
+        let mid = strike.midpoint(knots[nearest]);
+        let gap = (mid - knots[nearest - 1]).min(knots[nearest + 1] - mid) / 4.;
+        let span = (strike - knots[nearest]).abs().max(gap);
+        refined.extend_from_slice(&knots[start..nearest]);
+        refined.extend([mid - span / 2., mid + span / 2.]);
+        start = nearest + 1;
+    }
+    refined.extend_from_slice(&knots[start..]);
+    refined
+}
+
+fn nested_joins(
+    (earlier_left, earlier_right): (f64, f64),
+    expiry: &ExpiryObservations,
+    input_index: usize,
+) -> Result<(f64, f64)> {
+    let w = expiry.width;
+    let mut left = -(2.5 * w).max(1.5 * w * w).clamp(0.45, 4.6);
+    let mut right = (2.2 * w).clamp(0.45, 2.);
+    for q in &expiry.rows {
+        let k = q.x.ln();
+        if !k.is_finite() {
+            bail!(UnfoldError::invalid_input(format!(
+                "invalid log strike at expiry {input_index}"
+            )));
+        }
+        left = left.min(k - 0.12);
+        right = right.max(k + 0.14);
+    }
+    Ok((left.min(earlier_left), right.max(earlier_right)))
+}
+
 const OUTER_STRIKES: usize = 8;
 
-fn put_power(quotes: &[Observation]) -> Option<f64> {
-    let mut prices = quotes
+fn put_power(expiry: &ExpiryObservations, distance: f64) -> f64 {
+    // Observations arrive in strike order. Distinct strikes can still
+    // round to the same log strike, so count only one price per abscissa.
+    let mut puts = Vec::with_capacity(OUTER_STRIKES);
+    for q in &expiry.rows {
+        let Some(p) = q.otm_put else { continue };
+        let k = q.x.ln();
+        if p.value() > 0. && puts.last().is_none_or(|&(prev, _, _)| prev != k) {
+            puts.push((k, q.x, p.value()));
+        }
+        if puts.len() == OUTER_STRIKES {
+            break;
+        }
+    }
+    let prices = puts
         .iter()
-        .filter_map(|q| Some((q.x.ln(), q.otm_put?.value().ln())))
-        .filter(|(_, y)| y.is_finite())
+        .map(|&(k, _, p)| (k, p.ln()))
         .collect::<Vec<_>>();
-    prices.sort_unstable_by(|a, b| a.0.total_cmp(&b.0).then(a.1.total_cmp(&b.1)));
-    prices.dedup_by(|a, b| a.0 == b.0);
-    prices.truncate(OUTER_STRIKES);
-    median_log_slope(&prices)
+    let power = median_log_slope(&prices).unwrap_or_else(|| {
+        // Too few puts for a robust slope. Broaden the flat reference only
+        // when at least two distinct strikes support the wider smile.
+        let mut widths = puts
+            .iter()
+            .map(|&(_, x, p)| crate::black::implied_s_from_time_value(x, p / expiry.premium_scale))
+            .filter(|w| w.is_finite() && *w > expiry.width)
+            .collect::<Vec<_>>();
+        widths.sort_unstable_by(|a, b| b.total_cmp(a));
+        tail_elasticity(distance, widths.get(1).copied().unwrap_or(expiry.width))
+    });
+    // Measure the edge where the data end. Require a full secant
+    // outside the central width before extrapolating the wing.
+    if prices.len() >= 7 && prices[1].0 < -expiry.width {
+        return power.min(outer_log_slope(&prices[..7]));
+    }
+    // The body can be much steeper than the edge. With three outer puts,
+    // at least one pair survives a single bad quote. The steepest secant
+    // bounds every such pair (longer secants average adjacent slopes).
+    if prices.len() >= 3 && prices[2].0 < -expiry.width {
+        let steepest = prices[..3]
+            .windows(2)
+            .map(|p| (p[1].1 - p[0].1) / (p[1].0 - p[0].0))
+            .fold(f64::NEG_INFINITY, f64::max);
+        return power.min(steepest);
+    }
+    power
+}
+
+// Fit a quadratic in log price vs log strike to each triple, evaluating
+// its derivative at the outermost strike. Seven is the smallest sample
+// where a bad quote affects fewer than half the triples (15 of 35).
+fn outer_log_slope(prices: &[(f64, f64)]) -> f64 {
+    let edge = prices[0].0;
+    let mut slopes = Vec::with_capacity(35);
+    for (i, &(x, y)) in prices.iter().enumerate() {
+        for (j, &(u, v)) in prices.iter().enumerate().skip(i + 1) {
+            let outer = (v - y) / (u - x);
+            for &(a, b) in &prices[j + 1..] {
+                // A quadratic's secants are derivatives at their midpoints.
+                let inner = (b - v) / (a - u);
+                slopes.push(outer + (inner - outer) * ((edge - x) + (edge - u)) / (a - x));
+            }
+        }
+    }
+    median(&mut slopes)
 }
 
 fn call_elasticity(quotes: &[Observation], width: f64) -> Option<f64> {
@@ -321,6 +452,45 @@ mod tests {
     use crate::unfold;
 
     #[test]
+    fn one_bad_put_does_not_steer_a_curved_wing() -> Result<()> {
+        // The log-price slope is 5 + 2 log(K/F). A single stale price
+        // anywhere on the wing must leave its outer slope intact.
+        let tick = 0.001;
+        for stale in [None, Some(30), Some(35), Some(45)] {
+            let quotes = (30..=150)
+                .step_by(5)
+                .map(|k| {
+                    let x = f64::from(k) / 100.;
+                    if k < 100 {
+                        let put = 10. * x.powf(5. + x.ln());
+                        let mid = if stale == Some(k) { put * 1.5 } else { put };
+                        Quote::put(100. * x, mid - tick, mid + tick)
+                    } else {
+                        let call = 10. * (-5. * (x - 1.)).exp();
+                        Quote::call(100. * x, call - tick, call + tick)
+                    }
+                })
+                .collect();
+            let mut expiry = ExpiryQuotes::new(0.25, quotes);
+            expiry.public_forward = Some(100.);
+            let chain = OptionChain::new(
+                ContractSpec::linear_futures(European, crate::PremiumStyle::FuturesStyle),
+                tick,
+                vec![expiry],
+            );
+            let fit = unfold(&chain)?;
+            assert!(fit.audit.unwrap().passed);
+            // Compare prices beyond the join so the fitted level cancels.
+            let e = fit.surface.expiry(0).unwrap();
+            let ratio = e.european_price(crate::OptionKind::Put, 15.)?
+                / e.european_price(crate::OptionKind::Put, 20.)?;
+            let expected = 0.75_f64.powf(5. + 2. * 0.3_f64.ln());
+            assert!((ratio - expected).abs() < 1e-8, "{stale:?}: {ratio}");
+        }
+        Ok(())
+    }
+
+    #[test]
     fn separated_wing_needs_resolution_in_the_body() {
         let active = [-0.4, -0.06, -0.04, -0.02, -0.01, 0.01, 0.02, 0.04, 0.06];
         let w = 0.03;
@@ -341,26 +511,88 @@ mod tests {
         assert_eq!(breakpoints(-0.6, 0.45, w, &active, 24, true).len(), 25);
     }
 
+    fn make_expiry(vol: f64, maturity: f64, half: f64, strikes: &[f64]) -> ExpiryQuotes {
+        let f = 100.0;
+        let var = vol * vol * maturity;
+        let mut quotes = Vec::with_capacity(2 * strikes.len());
+        for &k in strikes {
+            let x = k / f;
+            let call = f * normalized_call_from_w(x, var);
+            let put = call - (f - k);
+            if call > half + 0.01 {
+                quotes.push(Quote::call(k, call - half, call + half));
+            }
+            if put > half + 0.01 {
+                quotes.push(Quote::put(k, put - half, put + half));
+            }
+        }
+        ExpiryQuotes::new(maturity, quotes)
+    }
+
+    #[test]
+    fn sparse_later_expiry_inherits_joins_and_can_steepen_earlier_tails() -> Result<()> {
+        // Only the first expiry quotes both wings. The later one estimates
+        // decay at the inherited joins, farther out than the observed slopes.
+        let strikes = [
+            55., 60., 65., 70., 75., 80., 85., 90., 95., 100., 105., 110., 115., 120., 125., 130.,
+            135., 140., 145., 150., 155., 160.,
+        ];
+        let mut chain = OptionChain::new(
+            ContractSpec::linear_spot(European),
+            0.001,
+            vec![make_expiry(0.2, 1., 0.001, &strikes)],
+        );
+        let standalone = unfold(&chain)?;
+        let (power, rate) = standalone.surface.curve(0).tails();
+        chain
+            .expiries
+            .push(make_expiry(0.2, 1.1, 0.001, &[95., 100., 105.]));
+        let fit = unfold(&chain)?;
+        assert!(fit.audit.as_ref().unwrap().passed, "{:?}", fit.audit);
+        let near = fit.surface.curve(0);
+        let far = fit.surface.curve(1);
+        assert_eq!(near.breaks().first(), far.breaks().first());
+        assert_eq!(near.breaks().last(), far.breaks().last());
+        assert!(
+            far.tails().0 > power && far.tails().1 > rate,
+            "{:?} vs {:?}",
+            far.tails(),
+            (power, rate)
+        );
+        assert_eq!(near.tails(), far.tails());
+        Ok(())
+    }
+
+    #[test]
+    fn later_expiry_without_selected_quotes_cannot_steepen_observed_tails() -> Result<()> {
+        let strikes = (50..=160).step_by(5).map(f64::from).collect::<Vec<_>>();
+        let mut near = make_expiry(0.3, 1., 0.001, &strikes);
+        near.delivery = Some("A".into());
+        near.public_forward = Some(100.);
+        let mut chain = OptionChain::new(
+            ContractSpec::linear_futures(European, crate::PremiumStyle::FuturesStyle),
+            0.001,
+            vec![near],
+        );
+        let standalone = unfold(&chain)?;
+        let mut empty = ExpiryQuotes::new(
+            1.01,
+            vec![Quote::ask_only(crate::OptionKind::Put, 180., 80.1)],
+        );
+        empty.delivery = Some("A".into());
+        empty.public_forward = Some(100.);
+        chain.expiries.push(empty);
+        let joint = unfold(&chain)?;
+        assert!(joint.audit.as_ref().unwrap().passed);
+        let (power, rate) = standalone.surface.curve(0).tails();
+        let (new_power, new_rate) = joint.surface.curve(0).tails();
+        assert!((power - new_power).abs() < f64::EPSILON.sqrt());
+        assert!((rate - new_rate).abs() < f64::EPSILON.sqrt());
+        Ok(())
+    }
+
     #[test]
     fn high_vol_leaps_extends_left_join_past_mode_while_keeping_bounded_modes() -> Result<()> {
-        let make_expiry = |vol: f64, maturity: f64, half: f64, strikes: &[f64]| {
-            let f = 100.0;
-            let var = vol * vol * maturity;
-            let mut quotes = Vec::with_capacity(2 * strikes.len());
-            for &k in strikes {
-                let x = k / f;
-                let call = f * normalized_call_from_w(x, var);
-                let put = call - (f - k);
-                if call > half + 0.01 {
-                    quotes.push(Quote::call(k, call - half, call + half));
-                }
-                if put > half + 0.01 {
-                    quotes.push(Quote::put(k, put - half, put + half));
-                }
-            }
-            ExpiryQuotes::new(maturity, quotes)
-        };
-
         // Shared delivery with a razor-sharp 3.6-day expiry and a 2Y high-vol LEAPS
         // (w = 1.05 * sqrt(2) ~ 1.485, lognormal mode at -1.5 * w^2 ~ -3.31).
         let short_strikes = [94., 96., 98., 100., 102., 104., 106.];
@@ -377,6 +609,38 @@ mod tests {
         );
         let fit = unfold(&chain)?;
         assert!(fit.audit.as_ref().unwrap().passed, "{:?}", fit.audit);
+
+        // Adding a wide, shallow long expiry must leave the short expiry's
+        // joins and decay intact, including the variance contributed by both wings.
+        let short_only = unfold(&OptionChain::new(
+            chain.spec,
+            chain.tick,
+            vec![chain.expiries[0].clone()],
+        ))?;
+        assert!(short_only.audit.as_ref().unwrap().passed);
+        let near = fit.surface.curve(0);
+        let far = fit.surface.curve(1);
+        let standalone = short_only.surface.curve(0);
+        assert_eq!(near.breaks().first(), standalone.breaks().first());
+        assert_eq!(near.breaks().last(), standalone.breaks().last());
+        assert_eq!(near.tails(), standalone.tails());
+        assert!(near.tails().0 > far.tails().0 && near.tails().1 > far.tails().1);
+        let variance = fit
+            .surface
+            .expiry(0)
+            .unwrap()
+            .model_free_variance()?
+            .variance;
+        let baseline = short_only
+            .surface
+            .expiry(0)
+            .unwrap()
+            .model_free_variance()?
+            .variance;
+        assert!(
+            (variance - baseline).abs() < 0.01 * baseline,
+            "{variance} vs {baseline}"
+        );
 
         // Default tail exponent stays >= 2 so density remains bounded at 0+ and
         // every expiry in the shared delivery keeps a well-defined mode.

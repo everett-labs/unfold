@@ -492,6 +492,26 @@ impl Curve {
         (self.axis.power, self.axis.rate)
     }
 
+    pub(crate) fn nests_within(&self, late: &Self) -> bool {
+        let (l, r) = self.axis.bounds();
+        let (outer_l, outer_r) = late.axis.bounds();
+        let (alpha, rate) = self.tails();
+        let (power, decay) = late.tails();
+        0. < outer_l
+            && outer_l <= l
+            && l < 1.
+            && 1. < r
+            && r <= outer_r
+            && alpha >= power
+            && power > 1.
+            && rate >= decay
+            && decay > 0.
+            && [alpha, rate, outer_r].into_iter().all(f64::is_finite)
+            && [self, late]
+                .into_iter()
+                .all(|curve| curve.breaks().windows(2).all(|p| p[0] < p[1]))
+    }
+
     pub(crate) fn normalized_call(&self, x: f64) -> NormalizedCall {
         NormalizedCall::new(self.call(x))
     }
@@ -571,70 +591,341 @@ pub(crate) fn stationary(a: f64, b: f64, c: f64) -> [f64; 2] {
     [q / a, c / q]
 }
 
-/// All violating stationary points and knots in one pass.
-/// Since both normalized tails have identical shape and joins, each
-/// tail difference is monotone from the common limit zero to its join.
-pub fn violations(early: &Curve, late: &Curve, tol: f64) -> Vec<(f64, f64)> {
-    if early.axis.bounds() != late.axis.bounds() || early.tails() != late.tails() {
-        return vec![(f64::NAN, f64::NAN)];
+fn finite(x: f64) -> Option<f64> {
+    x.is_finite().then_some(x)
+}
+
+// Check before filtering roots: a nonfinite discriminant or solution
+// must not silently disappear as an out-of-interval extremum.
+fn roots(a: f64, b: f64, c: f64) -> Option<[f64; 2]> {
+    if a == 0. {
+        finite(b)?;
+        finite(c)?;
+    } else {
+        finite(b.mul_add(b, -4. * a * c))?;
     }
+    let roots = stationary(a, b, c);
+    roots.iter().all(|r| r.is_finite()).then_some(roots)
+}
+
+// Normalize only the mixed-tail partition quadratic. The original
+// cubic-overlap solve keeps its local coefficients and rounding.
+fn partition_roots(a: f64, b: f64, c: f64) -> Option<[f64; 2]> {
+    let scale = finite(a)?.abs().max(finite(b)?.abs()).max(finite(c)?.abs());
+    if scale == 0. {
+        return Some([0.; 2]);
+    }
+    roots(a / scale, b / scale, c / scale)
+}
+
+#[derive(Clone, Copy)]
+enum Tail {
+    Power { put: f64, join: f64, alpha: f64 },
+    Exponential { call: f64, join: f64, rate: f64 },
+}
+
+impl Tail {
+    // Premium and derivative in the local coordinate u. Never multiply
+    // by a growing exponential or divide by a vanishing tail premium.
+    fn value(self, x: f64, h: f64) -> Option<(f64, f64)> {
+        match self {
+            Self::Power { put, join, alpha } => {
+                let z = x / join;
+                Some((
+                    finite(put * z.powf(alpha))?,
+                    finite(put * (h / join) * alpha * z.powf(alpha - 1.))?,
+                ))
+            }
+            Self::Exponential { call, join, rate } => {
+                let v = finite(call * finite(-rate * (x - join))?.exp())?;
+                Some((v, finite(-v * rate * h)?))
+            }
+        }
+    }
+
+    // Divide G' by the positive tail slope factor x^(alpha-1) or
+    // exp(-rate*x). Its derivative has the sign of the quadratic
+    // (alpha-1) h p' - x p'' or -(c'' + rate h c'), respectively.
+    fn partitions(self, x: f64, h: f64, [_, b, c, d]: [f64; 4]) -> Option<[f64; 2]> {
+        match self {
+            Self::Power { alpha, .. } => partition_roots(
+                3. * d * (alpha - 3.) * h,
+                2. * c * (alpha - 2.) * h - 6. * d * x,
+                b * (alpha - 1.) * h - 2. * c * x,
+            ),
+            Self::Exponential { rate, .. } => {
+                let k = rate * h;
+                partition_roots(3. * d * k, 6. * d + 2. * c * k, 2. * c + b * k)
+            }
+        }
+    }
+}
+
+// A strictly positive divisor preserves signs. On each monotone piece
+// bisect G' directly until the bracket has no representable midpoint.
+fn bisect(mut lo: f64, mut hi: f64, left: f64, slope: impl Fn(f64) -> Option<f64>) -> Option<f64> {
+    loop {
+        let mid = lo.midpoint(hi);
+        if mid == lo || mid == hi {
+            return Some(mid);
+        }
+        let value = slope(mid)?;
+        if value == 0. {
+            return Some(mid);
+        }
+        if value.is_sign_positive() == left.is_sign_positive() {
+            lo = mid;
+        } else {
+            hi = mid;
+        }
+    }
+}
+
+fn mixed_gaps(
+    tail: Tail,
+    x: f64,
+    end: f64,
+    late: [f64; 4],
+    mut record: impl FnMut((f64, f64)),
+) -> Option<()> {
+    let h = end - x;
+    let [a, b, c, d] = match tail {
+        Tail::Power { .. } => [late[0] - (1. - x), late[1] + h, late[2], late[3]],
+        Tail::Exponential { .. } => late,
+    };
+    let strike = |u| if u == 1. { end } else { x + h * u };
+    let gap = |u| {
+        let k = strike(u);
+        let (v, _) = tail.value(k, h)?;
+        Some((k, finite(v - (((d * u + c) * u + b) * u + a))?))
+    };
+    let slope = |u| {
+        let (_, s) = tail.value(strike(u), h)?;
+        finite(s - ((3. * d * u + 2. * c) * u + b))
+    };
+    let mut split = tail.partitions(x, h, [a, b, c, d])?;
+    split.sort_unstable_by(f64::total_cmp);
+    record(gap(0.)?);
+    let (mut lo, mut left) = (0., slope(0.)?);
+    for hi in split.into_iter().filter(|&u| u > 0. && u < 1.).chain([1.]) {
+        let right = slope(hi)?;
+        if left != 0. && right != 0. && left.is_sign_positive() != right.is_sign_positive() {
+            record(gap(bisect(lo, hi, left, slope)?)?);
+        }
+        record(gap(hi)?);
+        (lo, left) = (hi, right);
+    }
+    Some(())
+}
+
+/// Check both sides of every join, including analytical premiums that
+/// may differ from the polynomial endpoint by a solver residual.
+pub fn violations(early: &Curve, late: &Curve, tol: f64) -> Vec<(f64, f64)> {
+    calendar_cuts(early, late, tol).unwrap_or_else(|| vec![(f64::NAN, f64::NAN)])
+}
+
+fn calendar_cuts(early: &Curve, late: &Curve, tol: f64) -> Option<Vec<(f64, f64)>> {
+    let (l, r) = early.axis.bounds();
+    let (outer_l, outer_r) = late.axis.bounds();
+    let (alpha, rate) = early.tails();
+    if !early.nests_within(late) || !tol.is_finite() {
+        return None;
+    }
+    let left = Tail::Power {
+        put: early.put,
+        join: l,
+        alpha,
+    };
+    let right = Tail::Exponential {
+        call: early.right,
+        join: r,
+        rate,
+    };
+    let mut cuts = Vec::new();
+    let mut record = |(x, gap): (f64, f64)| {
+        if gap > tol {
+            cuts.push((x, gap));
+        }
+    };
+    // In outward distance t = log(join/x) or x-join, the gap is
+    // A exp(-fast t) - B exp(-slow t). Any positive maximum is at
+    // the join unless both premiums are negative (solver residuals).
+    for (tail, join, fast, b, slow) in [
+        (left, outer_l, alpha, late.put, late.axis.power),
+        (right, outer_r, rate, late.right, late.axis.rate),
+    ] {
+        let a = tail.value(join, 0.)?.0;
+        record((join, finite(a - b)?));
+        if a < 0. && b < 0. && fast > slow {
+            let log_ratio = ((-a).ln() - (-b).ln()) + (fast.ln() - slow.ln());
+            if log_ratio > 0. {
+                let t = finite(log_ratio / (fast - slow))?;
+                let x = match tail {
+                    Tail::Power { .. } => join * (-t).exp(),
+                    Tail::Exponential { .. } => finite(join + t)?,
+                };
+                let gap = -b * finite(-slow * t)?.exp() * ((fast - slow) / fast);
+                record((x, finite(gap)?));
+            }
+        }
+    }
+
     let mut grid = early.breaks().to_vec();
     grid.extend_from_slice(late.breaks());
     grid.sort_unstable_by(f64::total_cmp);
     grid.dedup();
-    let put = early.put - late.put;
-    let right = early.right - late.right;
-    if !put.is_finite() || !right.is_finite() {
-        return vec![(f64::NAN, f64::NAN)];
-    }
-    let mut cuts = Vec::new();
-    for (i, p) in grid.windows(2).enumerate() {
+    for p in grid.windows(2) {
         let local = |c: &Curve| {
             let i = c.axis.span(p[0]);
             let x = c.breaks()[i];
             let h = c.breaks()[i + 1] - x;
             restricted(c.pieces[i], (p[0] - x) / h, (p[1] - p[0]) / h)
         };
-        let early = local(early);
-        let late = local(late);
-        let gap: [f64; 4] = std::array::from_fn(|i| early[i] - late[i]);
-        if gap.iter().any(|v| !v.is_finite()) {
-            return vec![(f64::NAN, f64::NAN)];
+        let later = local(late);
+        if p[1] <= l || p[0] >= r {
+            let tail = if p[1] <= l { left } else { right };
+            mixed_gaps(tail, p[0], p[1], later, &mut record)?;
+            continue;
         }
-        let [a, b, c, d] = gap;
-        if i == 0 && a.max(put) > tol {
-            cuts.push((grid[0], a.max(put)));
-        }
-        for u in stationary(3. * d, 2. * c, b)
+        let earlier = local(early);
+        let [a, b, c, d] = std::array::from_fn(|i| earlier[i] - later[i]);
+        record((p[0], finite(a)?));
+        for u in roots(3. * d, 2. * c, b)?
             .into_iter()
             .filter(|u| *u > 0. && *u < 1.)
             .chain([1.])
         {
-            let value = ((d * u + c) * u + b) * u + a;
-            let value = if i + 2 == grid.len() && u == 1. {
-                value.max(right)
+            let value = finite(((d * u + c) * u + b) * u + a)?;
+            let x = if u == 1. {
+                p[1]
             } else {
-                value
+                p[0] + (p[1] - p[0]) * u
             };
-            if !value.is_finite() {
-                return vec![(f64::NAN, f64::NAN)];
-            }
-            if value > tol {
-                let x = if u == 1. {
-                    p[1]
-                } else {
-                    p[0] + (p[1] - p[0]) * u
-                };
-                cuts.push((x, value));
-            }
+            record((x, value));
         }
     }
-    cuts
+    cuts.sort_unstable_by(|a, b| a.0.total_cmp(&b.0).then(b.1.total_cmp(&a.1)));
+    cuts.dedup_by(|a, b| a.0 == b.0);
+    Some(cuts)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn mixed_spans_isolate_hidden_maxima_even_with_matching_endpoint_slope_signs() {
+        // Tangent plus 4 v² (1 - 1.2 v), v = u - 1/4, has a second
+        // turn before the right endpoint. Moving it down a tiny amount
+        // makes a narrow breach around the original contact.
+        let tangent = |value, slope, shift| {
+            let u = 0.25;
+            let v = value - shift - u * slope;
+            [
+                v + 4. * u * u * (1. + 1.2 * u),
+                slope - 8. * u - 14.4 * u * u,
+                4. + 14.4 * u,
+                -4.8,
+            ]
+        };
+        let width = 1. / 128.;
+        for (alpha, premium, h) in [
+            (1. + f64::EPSILON, 0.01, width),
+            (2., 0.01, width),
+            (3., 0.01, width),
+            (35., 0.01, width),
+            (2., 0., 16. * f64::EPSILON),
+        ] {
+            let x: f64 = 0.5 - 0.75 * h;
+            let y: f64 = 1.5 + 0.25 * h;
+            let early =
+                Curve::from_pieces(vec![0.5, 1.5], vec![[0.; 4]], premium, premium, alpha, 2.);
+            let put = premium * (x / 0.5).powf(alpha);
+            let call = premium * (-2. * (y - 1.5)).exp();
+            let late = |shift| {
+                Curve::from_pieces(
+                    vec![0.5 - h, 0.5, 1.5, 1.5 + h],
+                    vec![
+                        tangent(1. - x + put, h * (alpha * put / x - 1.), shift),
+                        [0.; 4],
+                        tangent(call, -2. * h * call, shift),
+                    ],
+                    0.01,
+                    0.01,
+                    1. + f64::EPSILON,
+                    1.,
+                )
+            };
+            assert!(violations(&early, &late(0.), 1e-14).is_empty());
+            let cuts = violations(&early, &late(1e-10), 1e-14);
+            assert_eq!(cuts.len(), 2, "{cuts:?}");
+            for ((k, gap), peak) in cuts.into_iter().zip([x, y]) {
+                assert!((k - peak).abs() < 1e-14 && (gap - 1e-10).abs() < 1e-14);
+            }
+        }
+    }
+
+    #[test]
+    fn outer_joins_compare_premiums_even_when_polynomials_are_ordered() {
+        let early = Curve::from_pieces(vec![0.5, 1.5], vec![[0.; 4]], 0.125, 0.125, 3., 2.);
+        let late = |put, call| {
+            Curve::from_pieces(vec![0.25, 2.], vec![[1., 0., 0., 0.]], put, call, 2., 1.)
+        };
+        let left = 0.125 / 8.;
+        let right = 0.125 / std::f64::consts::E;
+        assert!(violations(&early, &late(left, right), 1e-15).is_empty());
+        let cuts = violations(&early, &late(0., 0.), 0.);
+        assert_eq!(cuts.len(), 2);
+        assert_eq!(cuts[0], (0.25, left));
+        assert_eq!(cuts[1].0, 2.);
+        assert!((cuts[1].1 - right).abs() < 1e-15);
+    }
+
+    #[test]
+    fn signed_roundoff_in_outer_tails_preserves_the_true_maximum() {
+        let residual = -1e-14;
+        let curve = |power, rate| {
+            Curve::from_pieces(
+                vec![0.5, 1.5],
+                vec![[0.; 4]],
+                residual,
+                residual,
+                power,
+                rate,
+            )
+        };
+        let early = curve(4., 2.);
+        assert!(violations(&early, &early, 0.).is_empty());
+        // On each wing the gap is |residual| z(1-z), with z = (x/L)^2
+        // or exp(-(x-R)). Equal join values hide both interior peaks.
+        let cuts = violations(&early, &curve(2., 1.), 0.);
+        assert_eq!(cuts.len(), 2);
+        for ((x, gap), peak) in cuts.into_iter().zip([0.5 / 2_f64.sqrt(), 1.5 + 2_f64.ln()]) {
+            assert!((x - peak).abs() < 1e-14);
+            assert!((gap / -residual - 0.25).abs() < 1e-14);
+        }
+    }
+
+    #[test]
+    fn uncertifiable_calendar_pairs_fail_closed() {
+        let curve =
+            |l, r, a, k| Curve::from_pieces(vec![l, r], vec![[1., 0., 0., 0.]], 0., 0., a, k);
+        let early = curve(0.5, 1.5, 3., 2.);
+        assert!(violations(&early, &early, 0.).is_empty());
+        for late in [
+            curve(0.6, 1.5, 3., 2.),
+            curve(0.5, 1.4, 3., 2.),
+            curve(0.5, 1.5, 4., 2.),
+            curve(0.5, 1.5, 3., 3.),
+            curve(0.5, f64::INFINITY, 3., 2.),
+        ] {
+            let cuts = violations(&early, &late, 0.);
+            assert!(cuts[0].1.is_nan());
+        }
+        let mut overflow = curve(0.25, 1.5, 3., 2.);
+        overflow.pieces[0][3] = f64::MAX;
+        assert!(violations(&early, &overflow, 0.)[0].1.is_nan());
+    }
 
     #[test]
     fn singular_left_power_scales_before_overflow() {

@@ -657,8 +657,8 @@ fn finite_inputs_must_also_produce_usable_interpolation() {
 }
 
 #[test]
-fn spline_structure_and_delivery_boundaries() {
-    let mut value = wire(load_fixture("ext_bimodal_event"));
+fn spline_structure() {
+    let value = wire(load_fixture("ext_bimodal_event"));
     reject_fields(
         &value,
         &[
@@ -676,21 +676,45 @@ fn spline_structure_and_delivery_boundaries() {
             ("/expiries/0/right_tail_lambda", json!(0)),
         ],
     );
-    for field in ["left_tail_alpha", "right_tail_lambda"] {
-        let x = value["expiries"][0][field].as_f64().unwrap();
-        reject_fields(
-            &value,
-            &[(
-                &format!("/expiries/0/{field}"),
-                json!(f64::from_bits(x.to_bits() + 1)),
-            )],
-        );
+}
+
+#[test]
+fn delivery_accepts_equal_or_nested_tails_only() -> TestResult {
+    let mut value = wire(interleaved());
+    // Reuse the same curve on both dates to model the legacy shared joins.
+    for key in [
+        "breakpoints",
+        "controls",
+        "left_tail_put",
+        "left_tail_alpha",
+        "right_tail_lambda",
+    ] {
+        value["expiries"][3][key] = value["expiries"][0][key].clone();
     }
-    let left = value["expiries"][0]["breakpoints"][0].as_f64().unwrap();
-    value["expiries"][0]["breakpoints"][0] = json!(f64::from_bits(left.to_bits() + 1));
-    reject(&value);
-    value["expiries"].as_array_mut().unwrap().truncate(1);
-    restore(&value).unwrap();
+    restore(&value)?;
+    let last = value["expiries"][3]["breakpoints"]
+        .as_array()
+        .unwrap()
+        .len()
+        - 1;
+    // One representable step leaves each individual curve safe to restore.
+    // Change just the later date in delivery A, skipping intervening books.
+    for (key, increasing) in [
+        ("breakpoints/0", false),
+        (&format!("breakpoints/{last}"), true),
+        ("left_tail_alpha", false),
+        ("right_tail_lambda", false),
+    ] {
+        let path = format!("/expiries/3/{key}");
+        let bits = value.pointer(&path).unwrap().as_f64().unwrap().to_bits();
+        let down = json!(f64::from_bits(bits - 1));
+        let up = json!(f64::from_bits(bits + 1));
+        let (valid, reversed) = if increasing { (up, down) } else { (down, up) };
+        reject_fields(&value, &[(&path, reversed)]);
+        *value.pointer_mut(&path).unwrap() = valid;
+        restore(&value)?;
+    }
+    Ok(())
 }
 
 fn triangle() -> Value {
@@ -704,6 +728,125 @@ fn triangle() -> Value {
     row["right_tail_lambda"] = json!(4.);
     row["left_tail_put"] = json!(0.);
     value
+}
+
+#[test]
+fn mode_distinguishes_tail_limits_from_join_values() -> TestResult {
+    let mut value = triangle();
+    let early = &mut value["expiries"][0];
+    early["right_tail_lambda"] = json!(16.);
+    early["controls"][6] = json!(1e-9);
+    early["left_tail_alpha"] = json!(4.);
+    early["left_tail_put"] = json!(1e-9);
+    let t = early["maturity"].as_f64().unwrap();
+    let mut late = early.clone();
+    late["label"] = Value::Null;
+    late["maturity"] = json!(2. * t);
+    late["breakpoints"][4] = json!(2.);
+    late["controls"][6] = json!(0.);
+    value["expiries"].as_array_mut().unwrap().push(late);
+    let surface = restore(&value)?;
+    // The variance clock rounds back to the first expiry just above t.
+    for dist in [
+        surface.expiry(0).unwrap().distribution(),
+        surface
+            .interpolate_expiry(f64::from_bits(t.to_bits() + 1))?
+            .distribution(),
+        surface.interpolate_expiry(1.5 * t)?.distribution(),
+    ] {
+        let dist = dist.normalized();
+        // Both wings rise toward the spline but drop at the join itself.
+        let right = dist.condition(1.75..)?;
+        assert!(right.density(1.751) > right.density(1.75));
+        assert_eq!(right.mode()?, None);
+        assert_eq!(right.log_returns().mode()?, None);
+        let left = dist.condition(..=0.25)?;
+        assert!(left.density(0.249) > left.density(0.25));
+        assert_eq!(left.mode()?, None);
+        assert_eq!(dist.condition(1.751..)?.mode()?, Some(1.751));
+        assert_eq!(dist.condition(..=0.249)?.mode()?, Some(0.249));
+        assert_eq!(dist.mode()?, Some(1.));
+    }
+
+    // Immediately below the last expiry the clock rounds to its upper endpoint.
+    let last = surface.interpolate_expiry(f64::from_bits((2. * t).to_bits() - 1))?;
+    assert_eq!(
+        last.distribution()
+            .normalized()
+            .condition(..=0.25)?
+            .mode()?,
+        None
+    );
+
+    // A slower decay puts the spline value above the right-hand limit.
+    for row in value["expiries"].as_array_mut().unwrap() {
+        row["right_tail_lambda"] = json!(4.);
+    }
+    let surface = restore(&value)?;
+    let dist = surface
+        .interpolate_expiry(1.5 * t)?
+        .distribution()
+        .normalized();
+    let right = dist.condition(1.75..)?;
+    assert!(right.density(1.75) > right.density(1.751));
+    assert_eq!(right.mode()?, Some(1.75));
+    assert_eq!(
+        dist.condition((std::ops::Bound::Excluded(1.75), std::ops::Bound::Unbounded))?
+            .mode()?,
+        None
+    );
+    Ok(())
+}
+
+#[test]
+fn blended_mode_follows_both_exponential_wings() -> TestResult {
+    let mut value = triangle();
+    let early = &mut value["expiries"][0];
+    early["right_tail_lambda"] = json!(0.4);
+    early["controls"][6] = json!(1e-9);
+    let t = early["maturity"].as_f64().unwrap();
+    let mut late = early.clone();
+    late["label"] = Value::Null;
+    late["maturity"] = json!(2. * t);
+    late["breakpoints"][4] = json!(2.);
+    late["right_tail_lambda"] = json!(0.04);
+    late["controls"][6] = json!(2e-8);
+    value["expiries"].as_array_mut().unwrap().push(late);
+    let surface = restore(&value)?;
+    let dist = surface
+        .interpolate_expiry(1.5 * t)?
+        .distribution()
+        .normalized();
+    // The full view crosses the mixed spline/tail interval. In log units
+    // each wing contributes a peak, and conditioning can exclude the first.
+    assert_eq!(dist.mode()?, Some(1.));
+    for start in [2.1, 15.] {
+        let tail = dist.condition(start..)?.log_returns();
+        let mode = tail.mode()?.unwrap();
+        let peak = (0..=4096)
+            .map(|i| tail.density((start + i as f64 / 100.).ln()))
+            .fold(0., f64::max);
+        assert!(tail.density(mode) >= peak);
+    }
+
+    // Only the later wing remains. Its single peak at 1/rate can be excluded.
+    value["expiries"][0]["controls"][6] = json!(0.);
+    let surface = restore(&value)?;
+    let tail = surface
+        .interpolate_expiry(1.5 * t)?
+        .distribution()
+        .normalized();
+    assert_eq!(
+        tail.condition(3.0..)?.log_returns().mode()?,
+        Some(25_f64.ln())
+    );
+    assert_eq!(
+        tail.condition((std::ops::Bound::Excluded(25.), std::ops::Bound::Unbounded))?
+            .log_returns()
+            .mode()?,
+        None
+    );
+    Ok(())
 }
 
 #[test]

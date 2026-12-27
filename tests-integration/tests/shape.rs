@@ -1856,3 +1856,148 @@ fn bimodal_american_event_preserves_both_peaks_on_dense_and_sparse_grids() -> Re
     }
     Ok(())
 }
+
+#[test]
+fn steep_smile_keeps_its_shallow_outer_puts_inside_the_spread() -> Result<()> {
+    let tick = 0.005;
+    // Convex puts flatten in log price toward the edge. Match both value
+    // and slope at the forward to a decreasing exponential call.
+    let expiry = |days: f64, atm: f64, power: f64| {
+        let mut quotes = Vec::new();
+        for k in [30., 34., 42., 50., 55., 75., 80., 85., 90., 95., 100.] {
+            let x: f64 = k / 100.;
+            let put = atm * (0.35 * x.powf(power) + 0.65 * x.powi(7));
+            quotes.push(Quote::put(k, put - tick, put + tick));
+        }
+        let decay = 100. / atm - (0.35 * power + 0.65 * 7.);
+        for k in [105., 110., 115., 120., 130., 140., 150., 160.] {
+            let call = atm * (-decay * (k / 100. - 1.)).exp();
+            quotes.push(Quote::call(k, call - tick, call + tick));
+        }
+        let mut expiry = ExpiryQuotes::new(days / 365., quotes);
+        expiry.public_forward = Some(100.);
+        expiry.delivery = Some("D".into());
+        expiry
+    };
+    let spec = ContractSpec::linear_futures(European, FuturesStyle);
+    let chain = OptionChain::new(
+        spec,
+        tick,
+        vec![
+            expiry(21., 7., 3.5),
+            expiry(50., 9., 2.3),
+            expiry(75., 10., 2.25),
+            expiry(106., 11., 2.2),
+            expiry(288., 14., 2.1),
+        ],
+    );
+    let surface = fit(&chain)?;
+    for (j, book) in chain.expiries.iter().enumerate() {
+        let e = surface.expiry(j).unwrap();
+        for q in &book.quotes[..2] {
+            let put = e.european_price(Put, q.strike)?;
+            assert!(
+                q.bid.unwrap() < put && put < q.ask.unwrap(),
+                "expiry {j}: {q:?} priced at {put}"
+            );
+        }
+    }
+    // The near puts decay more rapidly. Adding the shallow long wing
+    // must preserve that rate even outside the listed strikes.
+    let short = fit(&OptionChain::new(
+        spec,
+        tick,
+        vec![chain.expiries[0].clone()],
+    ))?;
+    let ratio = |s: &Surface| -> Result<f64> {
+        let e = s.expiry(0).unwrap();
+        Ok(e.european_price(Put, 15.)? / e.european_price(Put, 20.)?)
+    };
+    assert!((ratio(&surface)? - ratio(&short)?).abs() < f64::EPSILON.sqrt());
+    Ok(())
+}
+
+#[test]
+fn inverse_chain_keeps_shallow_outer_puts_and_short_variance() -> Result<()> {
+    let tick = 0.0001;
+    let forward = 100.;
+    let spec = ContractSpec::inverse_spot();
+    let short_vol = 0.625;
+    let short = synthetic_inverse_expiry(
+        21. / 365.,
+        forward,
+        short_vol,
+        tick,
+        &(65..=145).step_by(2).map(f64::from).collect::<Vec<_>>(),
+        0.,
+        1.,
+    );
+    let solo = fit(&OptionChain::new(spec, tick, vec![short.clone()]))?;
+    let mut expiries = vec![short];
+    // Three sparse puts specify two log-price slopes. The much denser
+    // body steepens toward the forward. Match put and call slopes
+    // by parity there so the join carries no atom.
+    let put_slope = 0.62;
+    for (days, width, [a, b, c], [s, t]) in [
+        (50., 0.27, [0.338_f64, 0.474, 0.575], [2.49, 2.79]),
+        (78., 0.33, [0.406, 0.542, 0.609], [2.75, 3.06]),
+        (106., 0.38, [0.336, 0.542, 0.609], [2.52, 2.96]),
+        (197., 0.50, [0.334, 0.542, 0.609], [2.39, 2.58]),
+        (288., 0.60, [0.265, 0.474, 0.677], [2.18, 2.40]),
+    ] {
+        let atm = reference_call(1., width * width);
+        // A quadratic in log strike matches both secants. Continue it
+        // smoothly with a cubic term above c to reach P'(1) = 0.62.
+        let quadratic = (t - s) / (c / a).ln();
+        let linear = t + quadratic * (c / b).ln();
+        let z = -c.ln();
+        let cubic = (put_slope / atm - linear - 2. * quadratic * z) / (3. * z * z);
+        let log_put = |u: f64| linear * u + quadratic * u * u + cubic * u.max(0.).powi(3);
+        let put = |x: f64| atm * (log_put((x / c).ln()) - log_put(z)).exp();
+        let mut quotes = [a, b, c]
+            .into_iter()
+            .chain((70..=100).step_by(2).map(|i| f64::from(i) / 100.))
+            .map(|x| {
+                let mid = put(x);
+                Quote::put(forward * x, mid - tick, mid + tick)
+            })
+            .collect::<Vec<_>>();
+        for i in (105..=200).step_by(5) {
+            let x = f64::from(i) / 100.;
+            let call = atm * ((put_slope - 1.) * (x - 1.) / atm).exp();
+            quotes.push(Quote::call(forward * x, call - tick, call + tick));
+        }
+        let mut expiry = ExpiryQuotes::new(days / 365., quotes);
+        expiry.public_forward = Some(forward);
+        expiries.push(expiry);
+    }
+    let chain = OptionChain::new(spec, tick, expiries);
+    let surface = fit(&chain)?;
+    let variance = |surface: &Surface| -> Result<f64> {
+        Ok(surface.expiry(0).unwrap().model_free_variance()?.variance)
+    };
+    let before = variance(&solo)?;
+    let after = variance(&surface)?;
+    // The short lognormal slice has known annualized variance. Check
+    // both its level and its stability under calendar coupling to 0.1%.
+    let expected = short_vol * short_vol;
+    assert!(
+        (before / expected - 1.).abs() < 0.001,
+        "21D variance {before}"
+    );
+    assert!(
+        (after / before - 1.).abs() < 0.001,
+        "21D variance {before} -> {after}"
+    );
+    for (j, book) in chain.expiries.iter().enumerate().skip(1) {
+        let e = surface.expiry(j).unwrap();
+        for q in &book.quotes[..3] {
+            let p = e.european_price(Put, q.strike)?;
+            assert!(
+                q.bid.unwrap() < p && p < q.ask.unwrap(),
+                "expiry {j}: {q:?} priced at {p}"
+            );
+        }
+    }
+    Ok(())
+}

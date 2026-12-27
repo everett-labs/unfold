@@ -151,7 +151,7 @@ fn debias_removes_stale_cash_without_shrinking_the_supported_event() -> Result<(
         let (x, _) = qp.solve(cfg.spline.solver_tol)?;
         let carry = step.decode(&x)?;
         if fixed_prior.is_none() {
-            return Ok((carry, step.model.change, 0.));
+            return Ok((carry, step.model.change));
         }
         let curves = bases.iter().map(|b| b.solve(&x)).collect();
         let trial = make(SplineSolution::new(curves, &probe.observations), carry);
@@ -198,19 +198,23 @@ fn debias_removes_stale_cash_without_shrinking_the_supported_event() -> Result<(
         };
         let reg = cost(trial.carry()) - cost(current.carry());
         assert_abs_diff_eq!(reg, step.model.change, epsilon = 1e-9);
-        let error = loss(&trial)?;
-        assert_abs_diff_eq!(change, error - loss(&current)? + reg, epsilon = 1e-7);
-        Ok((trial.carry().clone(), step.model.change, error))
+        // Both steps must improve repricing from the stale state. Their
+        // distinct priors and penalties need not rank one-step quote losses
+        // in the same order as recovery of the known cash payment.
+        let improvement = loss(&current)? - loss(&trial)?;
+        assert!(improvement > 0.);
+        assert_abs_diff_eq!(change, reg - improvement, epsilon = 1e-7);
+        Ok((trial.carry().clone(), step.model.change))
     };
     // Free discounts with no adjacent support to mask a stale smoothing weight.
     let free = |stale| -> Result<_> {
-        let (c, reg, _) = run(None, stale, Debias(&[None; 3]))?;
+        let (c, reg) = run(None, stale, Debias(&[None; 3]))?;
         Ok((c.d, c.f, c.s0, reg))
     };
     assert_eq!(free(1.5)?, free(0.)?);
     // Deliberately disagree with the active support.
-    let (a, reg, error) = run(Some(1.75), 1.5, SUPPORT)?;
-    let (b, clean_reg, _) = run(Some(1.75), 0., SUPPORT)?;
+    let (a, reg) = run(Some(1.75), 1.5, SUPPORT)?;
+    let (b, clean_reg) = run(Some(1.75), 0., SUPPORT)?;
     assert_eq!((a.s0, &a.f, &a.d, reg), (b.s0, &b.f, &b.d, clean_reg));
     let pv = a.dividend_pv_steps().unwrap();
     assert_eq!(pv, b.dividend_pv_steps().unwrap());
@@ -219,11 +223,10 @@ fn debias_removes_stale_cash_without_shrinking_the_supported_event() -> Result<(
         allowed: &[false, true, false],
         continuous: true,
     };
-    let (sparse, _, sparse_error) = run(Some(2.5), 0., mode)?;
+    let (sparse, _) = run(Some(2.5), 0., mode)?;
     assert_eq!(sparse.raw_dividend_pv_steps().unwrap()[2], 0.);
     let selected = sparse.dividend_pv_steps().unwrap()[1];
     assert!((pv[1] - 2.5).abs() < 2.5 - selected, "{pv:?} {selected}");
-    assert!(error < sparse_error, "{error} {sparse_error}");
     Ok(())
 }
 

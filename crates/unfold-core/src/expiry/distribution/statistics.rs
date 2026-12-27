@@ -283,37 +283,64 @@ impl<'a> Distribution<'a> {
     pub fn mode(&self) -> Result<Option<f64>> {
         let (low, high) = self.bounds();
         match self.source {
-            Source::Mixture(Mixture::Fitted(e)) => {
-                self.mode_of(e.pieces(low, high).map(|p| Ok(Segment::displayed(p))))
-            }
-            Source::Contracted(t) => self.mode_of(t.segments(low, high).map(Ok)),
+            // Clock interpolation may round to an endpoint. Exclude the
+            // inactive component before evaluating an unbounded density.
+            Source::Mixture(
+                Mixture::Fitted(e)
+                | Mixture::Blended {
+                    lo: e, weight: 0., ..
+                }
+                | Mixture::Blended {
+                    hi: e, weight: 1., ..
+                },
+            ) => self.mode_of(e.pieces(low, high).map(Segment::displayed), Some(e)),
+            Source::Contracted(t) => self.mode_of(t.segments(low, high), None),
             Source::Mixture(Mixture::Blended { lo, hi, weight, .. }) => {
-                self.mode_of(merged_segments(lo, hi, weight, low, high))
+                self.blended_mode(lo, hi, weight)
             }
         }
     }
 
-    fn mode_of(&self, segments: impl Iterator<Item = Result<Segment<'a>>>) -> Result<Option<f64>> {
+    fn mode_of(
+        &self,
+        segments: impl Iterator<Item = Segment<'a>>,
+        fitted: Option<Expiry<'a>>,
+    ) -> Result<Option<f64>> {
         let mut best = 0.;
         let mut peak = Peak::Unattained;
         for segment in segments {
-            let segment = segment?;
             if segment.piece.checked_mass()? == 0. {
                 continue;
             }
             let (s, factor) = segment.projection(self);
             let Piece { a, b, shape } = segment.piece;
+            let power = 1. - s;
+            // The tail limit and the spline value at its join can differ.
+            // Keep the point even if conditioning removed the spline span.
+            let join = fitted.and_then(|e| {
+                let x = segment.piece.tail_join(e)?;
+                matches!(segment.peak(self, s, x), Peak::Attained(_))
+                    .then(|| (x, x.0.powf(power) * e.density_at(x)))
+            });
             // Visit candidates from left to right. An excluded peak still
             // sets the height that a later, attained peak must match.
-            let mut consider = |x: Ratio, height: f64| {
-                let height = height * factor;
+            let mut consider = |x: Ratio, limit: f64| {
+                let limit = limit * factor;
+                let point = match join {
+                    Some((at, y)) if x == at => y,
+                    _ => limit,
+                };
+                let height = limit.max(point);
                 if height < best || (height == best && !matches!(peak, Peak::Unattained)) {
                     return;
                 }
                 best = height;
-                peak = segment.peak(self, s, x);
+                peak = if point == height {
+                    segment.peak(self, s, x)
+                } else {
+                    Peak::Unattained
+                };
             };
-            let power = 1. - s;
             match shape {
                 Shape::Line(l, r) => {
                     consider(a, a.0.powf(power) * l);
@@ -331,14 +358,23 @@ impl<'a> Distribution<'a> {
                     let height = w * k / b.0.powf(s);
                     if k > s {
                         consider(b, height);
-                    } else if k == s {
-                        consider(a, height);
                     } else {
-                        consider(a, height * ((k - s) * segment.piece.log_ratio(log_b)).exp());
+                        let scale = if k == s {
+                            1.
+                        } else {
+                            ((k - s) * segment.piece.log_ratio(log_b)).exp()
+                        };
+                        consider(a, height * scale);
+                        if join.is_some() {
+                            consider(b, height);
+                        }
                     }
                 }
                 Shape::Exponential(k, w) => {
                     let x = Ratio((power / k).clamp(a.0, b.0));
+                    if x != a && join.is_some() {
+                        consider(a, a.0.powf(power) * k * w);
+                    }
                     consider(x, x.0.powf(power) * k * w * (-k * (x.0 - a.0)).exp());
                 }
             }
@@ -348,16 +384,74 @@ impl<'a> Distribution<'a> {
             Peak::Unattained | Peak::OpenPlateau => None,
         })
     }
+
+    fn blended_mode(&self, lo: Expiry<'_>, hi: Expiry<'_>, weight: f64) -> Result<Option<f64>> {
+        let (low, high) = self.bounds();
+        let log = matches!(self.axis(), Axis::Log);
+        let mut best = 0.;
+        let mut peak = Peak::Unattained;
+        for (l, r) in overlaps(lo, hi, low, high) {
+            l.checked_mass()?;
+            r.checked_mass()?;
+            let a = l.a.0.max(r.a.0);
+            let b = l.b.0.min(r.b.0);
+            let joins = [l.tail_join(lo), r.tail_join(hi)];
+            let blend = |x: f64| {
+                let left = l.mode_terms(x, log);
+                let right = r.mode_terms(x, log);
+                std::array::from_fn::<_, 3, _>(|i| (1. - weight) * left[i] + weight * right[i])
+            };
+            let plateau = !log && blend(a)[1] == 0. && blend(b)[1] == 0.;
+            let mut consider = |x| {
+                let limit = blend(x)[0];
+                let value = self.output(Ratio(x));
+                let included = x > 0. && self.contains(value);
+                // Tails are open at the spline joins. Conditioning can remove
+                // the entire spline span while retaining its endpoint.
+                let point = if !included {
+                    0.
+                } else if joins.contains(&Some(Ratio(x))) {
+                    let density =
+                        (1. - weight) * lo.density_at(Ratio(x)) + weight * hi.density_at(Ratio(x));
+                    if log { x * density } else { density }
+                } else {
+                    limit
+                };
+                let height = limit.max(point);
+                if height <= 0.
+                    || height < best
+                    || (height == best && !matches!(peak, Peak::Unattained))
+                {
+                    return;
+                }
+                best = height;
+                peak = if point == height {
+                    Peak::Attained(value)
+                } else if plateau {
+                    Peak::OpenPlateau
+                } else {
+                    Peak::Unattained
+                };
+            };
+            consider(a);
+            visit_stationary_points(l.shape, r.shape, a, b, log, blend, &mut consider);
+            if b.is_finite() {
+                consider(b);
+            }
+        }
+        Ok(match peak {
+            Peak::Attained(x) => Some(x),
+            Peak::Unattained | Peak::OpenPlateau => None,
+        })
+    }
 }
 
-fn merged_segments<'a>(
+fn overlaps<'a>(
     lo: Expiry<'a>,
     hi: Expiry<'a>,
-    weight: f64,
     low: Ratio,
     high: Ratio,
-) -> impl Iterator<Item = Result<Segment<'a>>> {
-    // The delivery grid fixes both wing joins and exponents.
+) -> impl Iterator<Item = (Piece, Piece)> + 'a {
     let mut left = lo.pieces(low, high).peekable();
     let mut right = hi.pieces(low, high).peekable();
     std::iter::from_fn(move || {
@@ -369,8 +463,160 @@ fn merged_segments<'a>(
         if r.b <= l.b {
             right.next();
         }
-        Some(l.merge(r, weight).map(Segment::displayed))
+        Some((l, r))
     })
+}
+
+impl Piece {
+    fn tail_join(self, expiry: Expiry<'_>) -> Option<Ratio> {
+        let grid = expiry.surface.curve(expiry.index).breaks();
+        match self.shape {
+            Shape::Power(..) if self.b.0 == grid[0] => Some(self.b),
+            Shape::Exponential(..) if self.a.0 == grid[grid.len() - 1] => Some(self.a),
+            _ => None,
+        }
+    }
+
+    // Density, first and second derivatives with respect to forward ratio.
+    // On a log axis the displayed density includes the Jacobian x.
+    fn mode_terms(self, x: f64, log: bool) -> [f64; 3] {
+        let a = self.a.0;
+        let b = self.b.0;
+        match self.shape {
+            Shape::Line(l, r) => {
+                let slope = (r - l) / (b - a);
+                let y = l + (r - l) * ((x - a) / (b - a));
+                if log {
+                    [x * y, y + x * slope, 2. * slope]
+                } else {
+                    [y, slope, 0.]
+                }
+            }
+            Shape::Power(k, w, _) => {
+                let p = if log { k } else { k - 1. };
+                let scale = if log { w * k } else { w * k / b };
+                if scale == 0. || p == 0. {
+                    return [scale, 0., 0.];
+                }
+                let y = scale * (x / b).powf(p);
+                // A zero endpoint only occurs on two power wings, where
+                // convexity in log strike leaves only the values relevant.
+                if x == 0. {
+                    return [y, 0., 0.];
+                }
+                let slope = p * y / x;
+                [y, slope, (p - 1.) * slope / x]
+            }
+            Shape::Exponential(k, w) => {
+                let y = w * k * (-k * (x - a)).exp();
+                if log {
+                    [x * y, (1. - k * x) * y, (k * x - 2.) * k * y]
+                } else {
+                    [y, -k * y, k * k * y]
+                }
+            }
+        }
+    }
+}
+
+// The early wing may overlap a later line or a slower wing. Split the
+// overlap into intervals containing at most one maximum, in strike order.
+fn visit_stationary_points(
+    early: Shape,
+    late: Shape,
+    a: f64,
+    b: f64,
+    log: bool,
+    terms: impl Fn(f64) -> [f64; 3],
+    mut visit: impl FnMut(f64),
+) {
+    use Shape::*;
+    let mut cuts = [a, a, b, b];
+    match (early, late) {
+        // A sum of powers is convex in log strike. On a linear price axis
+        // a sum of exponentials is decreasing.
+        (Power(..), Power(..)) => return,
+        (Exponential(..), Exponential(..)) if !log => return,
+        (Line(..), Line(..)) => {
+            if log {
+                let [_, slope, curvature] = terms(a);
+                if curvature < 0. {
+                    let x = a - slope / curvature;
+                    if a < x && x < b {
+                        visit(x);
+                    }
+                }
+            }
+            return;
+        }
+        (Exponential(k, _), Exponential(h, _)) => {
+            // Between the individual peaks u <= v, the ratio of opposing
+            // slopes turns where (x-u)(v-x) = uv. Outside, slopes agree.
+            let (u, v) = (1. / k, 1. / h);
+            if u >= b || v <= a {
+                return;
+            }
+            if u == v {
+                visit(u);
+                return;
+            }
+            // Either component can have zero mass, so keep both endpoints.
+            cuts = [a.max(u), a.max(u), b.min(v), b.min(v)];
+            let d = 1. - u / v;
+            let disc = d * d - 4. * (u / v);
+            if disc > 0. {
+                let offset = (d + disc.sqrt()) / 2.;
+                cuts[1] = (u + u / offset).clamp(cuts[0], cuts[3]);
+                cuts[2] = (u + v * offset).clamp(cuts[1], cuts[3]);
+            }
+        }
+        (tail, Line(..)) if log => {
+            // A log-weighted line has constant curvature. A power's
+            // curvature is monotone, an exponential's turns once at 3/k.
+            let split = match tail {
+                Exponential(k, _) => (3. / k).clamp(a, b),
+                _ => b,
+            };
+            cuts[1] = crossing(a, split, |x| terms(x)[2]).unwrap_or(a);
+            cuts[2] = crossing(split, b, |x| terms(x)[2]).unwrap_or(b);
+        }
+        _ => {}
+    }
+    if cuts[0] > a {
+        visit(cuts[0]);
+    }
+    for pair in cuts.windows(2) {
+        if let Some(x) = crossing(pair[0], pair[1], |x| terms(x)[1]) {
+            visit(x);
+        }
+    }
+    if cuts[3] < b {
+        visit(cuts[3]);
+    }
+}
+
+fn crossing(mut a: f64, mut b: f64, f: impl Fn(f64) -> f64) -> Option<f64> {
+    if a >= b {
+        return None;
+    }
+    let (left, right) = (f(a), f(b));
+    let sign = left > 0.;
+    if left == 0. || right == 0. || sign == (right > 0.) {
+        return None;
+    }
+    while b.to_bits() - a.to_bits() > 1 {
+        let mid = f64::from_bits((a.to_bits() + b.to_bits()) / 2);
+        let value = f(mid);
+        if value == 0. {
+            return Some(mid);
+        }
+        if (value > 0.) == sign {
+            a = mid;
+        } else {
+            b = mid;
+        }
+    }
+    Some(b)
 }
 
 enum Peak {
@@ -455,33 +701,5 @@ impl Segment<'_> {
                 .output(view.coordinate, view.source.forward()),
         });
         Peak::displayed(view, projected)
-    }
-}
-
-impl Piece {
-    fn merge(self, other: Self, weight: f64) -> Result<Self> {
-        self.checked_mass()?;
-        other.checked_mass()?;
-        let a = if self.a > other.a { self.a } else { other.a };
-        let b = if self.b < other.b { self.b } else { other.b };
-        let blend = |l: f64, r: f64| (1. - weight) * l + weight * r;
-        let shape = match (self.shape, other.shape) {
-            (Shape::Power(k, l, log_l), Shape::Power(_, r, log_r)) => {
-                Shape::Power(k, blend(l, r), log_l.min(log_r))
-            }
-            (Shape::Exponential(k, l), Shape::Exponential(_, r)) => {
-                Shape::Exponential(k, blend(l, r))
-            }
-            (Shape::Line(l0, l1), Shape::Line(r0, r1)) => {
-                let at = |x: Ratio| {
-                    let line =
-                        |p: Piece, l: f64, r: f64| l + (r - l) * ((x.0 - p.a.0) / (p.b.0 - p.a.0));
-                    blend(line(self, l0, l1), line(other, r0, r1))
-                };
-                Shape::Line(at(a), at(b))
-            }
-            _ => unreachable!("delivery curves share wing boundaries"),
-        };
-        Ok(Self { a, b, shape })
     }
 }

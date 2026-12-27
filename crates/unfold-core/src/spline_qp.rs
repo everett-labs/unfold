@@ -90,11 +90,12 @@ pub struct SplineConfig {
     /// refinement, including American fixed-strike checks for spot and same-delivery futures.
     pub max_cal_refinements: usize,
     /// Left-tail put exponent, greater than one. Larger values make put prices
-    /// decay faster as the strike approaches zero. `None` estimates the exponent
-    /// per delivery.
+    /// decay faster as the strike approaches zero. `None` estimates it per expiry
+    /// subject to a nonincreasing exponent within each delivery.
     pub left_tail_alpha: Option<f64>,
     /// Positive right-tail call decay rate. Larger values make call prices
-    /// decay faster as the strike increases. `None` estimates the rate per delivery.
+    /// decay faster as the strike increases. `None` estimates it per expiry
+    /// subject to a nonincreasing rate within each delivery.
     pub right_tail_lambda: Option<f64>,
 }
 
@@ -195,9 +196,13 @@ impl<'a> Probe<'a> {
             .collect::<Vec<_>>();
         let mut grids = vec![None; obs.len()];
         for delivery in chain.calendar.groups() {
-            for member in
-                DeliveryGrid::build(chain, delivery.slice(&obs), delivery.slice(&ticks), cfg)?
-            {
+            for member in DeliveryGrid::build(
+                chain,
+                delivery.slice(&obs),
+                delivery.slice(&ticks),
+                cfg,
+                carry,
+            )? {
                 let (index, grid, tick) = member?;
                 grids[index] = Some((grid, tick));
             }
