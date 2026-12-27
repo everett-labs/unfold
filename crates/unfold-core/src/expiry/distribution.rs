@@ -14,7 +14,9 @@
 
 //! Distribution queries for one fitted expiry.
 
+mod integration;
 mod statistics;
+mod variance;
 
 use std::ops::Bound;
 use std::ops::Bound::Excluded;
@@ -24,6 +26,8 @@ use std::ops::RangeBounds;
 
 use exn::bail;
 pub use statistics::Moments;
+pub use variance::ModelFreeVariance;
+pub use variance::VarianceBreakdown;
 
 use super::Contraction;
 use super::Coordinate;
