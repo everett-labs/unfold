@@ -951,6 +951,34 @@ impl CarryCurve {
         (yield_rate, cash_flows)
     }
 
+    pub(crate) fn shares_futures_tree(&self, group: &DeliveryGroup) -> bool {
+        self.spec.is_american()
+            && self.spec.is_futures()
+            && !self.spec.is_futures_style_margin()
+            && group.expiries().len() > 1
+    }
+
+    /// A delivery block must see the same discount path before and after merging.
+    pub(crate) fn futures_discount_schedule<'a>(
+        &self,
+        group: &DeliveryGroup,
+        times: &'a [f64],
+    ) -> TreeSchedule<'a> {
+        debug_assert_eq!(times.len(), group.expiries().len() + 1);
+        debug_assert_eq!(times[0], 0.0);
+        let mut log_discounts = Vec::with_capacity(times.len());
+        log_discounts.push(0.0);
+        for (k, &j) in group.expiries().iter().enumerate() {
+            debug_assert_eq!(times[k + 1], self.times[j]);
+            log_discounts.push(self.d[j].ln());
+        }
+        TreeSchedule {
+            times,
+            log_discounts,
+            log_prepaid: Vec::new(),
+        }
+    }
+
     /// Include t = 0 and add back the inferred dividend steps before log
     /// interpolation. The tree will escrow its own pre-expiry cash flows.
     pub(crate) fn tree_schedule<'a>(&self, times: &'a [f64]) -> TreeSchedule<'a> {

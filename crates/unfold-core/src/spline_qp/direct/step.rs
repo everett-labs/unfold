@@ -731,7 +731,8 @@ struct LinearQuote<'a> {
     value: f64,
     slope: f64,
     df: f64,
-    dd: f64,
+    parallel_dd: f64,
+    discount_move: Row,
     dspot: f64,
     dpay: f64,
     target: f64,
@@ -781,7 +782,7 @@ fn expiry_discount_information(rows: &[LinearQuote<'_>], public_forward_prec: f6
             .max(1e-12);
         let weight = 1.0 / noise;
         let x = (a.df * b.slope - b.df * a.slope) * weight;
-        let y = (a.dd * b.slope - b.dd * a.slope) * weight;
+        let y = (a.parallel_dd * b.slope - b.parallel_dd * a.slope) * weight;
         ff += x * x;
         fd += x * y;
         dd += y * y;
@@ -1318,6 +1319,24 @@ impl<'a> Step<'a> {
                 } else {
                     None
                 };
+                // A parallel shift moves every earlier discount in the delivery.
+                // Use this direction for funding evidence and independent columns in the QP.
+                let mut discount_move = self.model.discounts[j].clone() * dd;
+                let mut parallel_dd = dd;
+                let earlier = at
+                    .calendar
+                    .group_of(j)
+                    .expiries()
+                    .iter()
+                    .take_while(|&&i| i < j);
+                // A zero sensitivity vector is represented by an empty slice.
+                if !price.earlier_discounts.is_empty() {
+                    debug_assert_eq!(earlier.clone().count(), price.earlier_discounts.len());
+                }
+                for (&i, slope) in earlier.zip(price.earlier_discounts) {
+                    parallel_dd += slope * (at.d[i] * at.times[i]) / (at.d[j] * t);
+                    discount_move = discount_move + self.model.discounts[i].clone() * slope;
+                }
                 priced.push((i, value, noise));
                 out.push(LinearQuote {
                     row: r,
@@ -1327,7 +1346,8 @@ impl<'a> Step<'a> {
                     value,
                     slope,
                     df,
-                    dd,
+                    parallel_dd,
+                    discount_move,
                     dspot: g.spot,
                     dpay: g.payment_pv,
                     target,
@@ -1371,8 +1391,7 @@ impl<'a> Step<'a> {
         self.add_funding(&mut qp, &linear, None);
         self.add_dividend_prior(&mut qp, &linear, None);
         let carry_move = |j: usize, q: &LinearQuote<'_>| {
-            let mut m =
-                self.model.forwards[j].clone() * q.df + self.model.discounts[j].clone() * q.dd;
+            let mut m = self.model.forwards[j].clone() * q.df + q.discount_move.clone();
             if self.model.spot.has_terms() {
                 m = m + self.model.spot.clone() * q.dspot;
             }
@@ -1551,7 +1570,7 @@ impl<'a> Step<'a> {
                 let smile = (basis.call(q.x) - Row::constant(curve.call(q.x))) * at.a[j];
                 let mut movement = smile.clone() * q.slope
                     + self.model.forwards[j].clone() * q.df
-                    + self.model.discounts[j].clone() * q.dd;
+                    + q.discount_move;
                 if self.model.spot.has_terms() {
                     movement = movement + self.model.spot.clone() * q.dspot;
                 }

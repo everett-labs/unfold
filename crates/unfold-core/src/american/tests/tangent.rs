@@ -16,6 +16,9 @@ use approx::abs_diff_eq;
 use approx::assert_abs_diff_eq;
 use serde_json::json;
 
+use super::delivery_carry;
+use super::fixed_delivery;
+use super::futures_surface;
 use super::quoted_pair;
 use crate::CarryCurve;
 use crate::ContractSpec;
@@ -28,8 +31,10 @@ use crate::OptionKind::Put;
 use crate::PremiumStyle;
 use crate::PremiumStyle::FuturesStyle;
 use crate::PremiumStyle::Upfront;
+use crate::american::DeliverySchedule;
 use crate::american::ExerciseTree;
 use crate::american::TreeMarket;
+use crate::american::grid::TerminalKnot;
 use crate::american::tangent::ExerciseGradient;
 use crate::american::tangent::Tangent;
 use crate::black::black_price;
@@ -74,7 +79,13 @@ const SPOT: Case = Case {
     ..FUTURES
 };
 
-fn row(t: f64, f: f64, d: f64, payment_pv: Option<f64>, ex_time: Option<f64>) -> ExpirySnapshot {
+pub(super) fn row(
+    t: f64,
+    f: f64,
+    d: f64,
+    payment_pv: Option<f64>,
+    ex_time: Option<f64>,
+) -> ExpirySnapshot {
     // Restore all dependent carry columns after each bump. Spline fields are unused.
     serde_json::from_value(json!({
         "maturity": t, "forward": f, "prepaid_forward": f * d, "discount_factor": d,
@@ -84,6 +95,21 @@ fn row(t: f64, f: f64, d: f64, payment_pv: Option<f64>, ex_time: Option<f64>) ->
         "left_tail_alpha": 2.0, "right_tail_lambda": 1.0, "left_tail_put": 0.0
     }))
     .unwrap()
+}
+
+fn build_tangent(
+    carry: &CarryCurve,
+    expiry: usize,
+    clock: Option<(&[f64], &[f64])>,
+    steps: usize,
+) -> Tangent {
+    let group = carry.calendar.group_of(expiry);
+    let times: Vec<_> = std::iter::once(0.0)
+        .chain(group.expiries().iter().map(|&j| carry.times[j]))
+        .collect();
+    let schedule = DeliverySchedule::new(carry, group, &times);
+    let tree = ExerciseTree::from_carry(carry, expiry, &schedule, clock, steps);
+    Tangent::from_carry(carry, expiry, &schedule, tree)
 }
 
 impl Case {
@@ -113,7 +139,7 @@ impl Case {
         let times = [0.0, 0.25, self.maturity];
         let variances = [0.0, self.earlier_variance, 0.04];
         let clock = (expiry > 0).then_some((&times[..], &variances[..]));
-        Tangent::from_carry(&carry, expiry, clock, self.steps)
+        build_tangent(&carry, expiry, clock, self.steps)
     }
 
     fn check(self, kind: OptionKind, strike: f64) -> ExerciseGradient {
@@ -200,6 +226,80 @@ impl Case {
                 self.check(kind, strike);
             }
         }
+    }
+}
+
+#[test]
+fn delivery_gradients_match_fixed_clock_repricing() {
+    for (near_rate, increment, european, floor_active) in [
+        (0.02, 0.08, 20.0, false),
+        // Keep the discount bump away from the zero-rate exercise tie.
+        (0.01, 0.0, 20.0, false),
+        (-0.04, 0.08, 0.0, true),
+    ] {
+        let surface = futures_surface(near_rate, 0.05, increment);
+        let carry = surface.carry();
+        let market = TreeMarket::new(carry, &surface);
+        let tangent = market.tangent_for_expiry(1, 75);
+        for (kind, k) in [(Call, 92.0), (Put, 108.0)] {
+            let sigma = 0.37;
+            let result = tangent.price(kind, k, sigma, european);
+            let context = format!("{kind:?} K={k} rate={near_rate} increment={increment}");
+            assert_eq!(result.floor_active, floor_active, "{context}");
+            // Hold the spline price and ATM clock fixed. Move both forwards
+            // together and each discount independently.
+            let reprice = |f, discounts, vol| {
+                let bumped = delivery_carry(f, [super::NEAR, super::FAR], discounts);
+                let tree = TreeMarket::new(&bumped, &surface).for_expiry(1, 75);
+                let premium = tree.price(kind, k, vol).premium().value();
+                (european + premium).max(tree.floor.value(kind, k))
+            };
+            let price = |f, d, vol| reprice(f, [carry.d[0], d], vol);
+            let f = carry.f[1];
+            let d = carry.d[1];
+            assert_abs_diff_eq!(result.price, price(f, d, sigma), epsilon = 1e-12);
+            let g = result.gradient;
+            let check = |field: &str, actual: f64, h: f64, bump: &dyn Fn(f64) -> f64| {
+                let fd = (bump(h) - bump(-h)) / (2.0 * h);
+                assert!(
+                    abs_diff_eq!(actual, fd, epsilon = 2e-7),
+                    "{context} {field} tangent={actual} difference={fd}"
+                );
+            };
+            check("forward", g.forward, 1e-5, &|h| price(f + h, d, sigma));
+            check("discount", g.discount, 1e-6, &|h| price(f, d + h, sigma));
+            check(
+                "earlier discount",
+                result.earlier_discounts[0],
+                1e-6,
+                &|h| reprice(f, [carry.d[0] + h, d], sigma),
+            );
+            check("volatility", g.volatility, 1e-6, &|h| {
+                price(f, d, sigma + h)
+            });
+        }
+    }
+    // The two-year discount peak exceeds the step bound. The best policy
+    // exercises on that date and has no exposure to the final discount.
+    let times = [super::NEAR, 2., 3.];
+    let surface = fixed_delivery(times, [0., -0.04, 0.05], [super::VARIANCE; 3]);
+    let carry = surface.carry();
+    let tangent = TreeMarket::new(carry, &surface).tangent_for_expiry(2, 75);
+    let sigma = (super::VARIANCE / times[2]).sqrt();
+    let european = 20.;
+    for kind in [Call, Put] {
+        let result = tangent.price(kind, 100., sigma, european);
+        assert!(!result.floor_active, "{kind:?} {result:?}");
+        assert_eq!(result.earlier_discounts.len(), 2, "{kind:?} {result:?}");
+        let value = black_price(kind, 100., 100., times[2], sigma, 1.);
+        assert_abs_diff_eq!(
+            result.price,
+            european + (carry.d[1] - carry.d[2]) * value,
+            epsilon = 1e-6
+        );
+        assert_abs_diff_eq!(result.earlier_discounts[0], 0., epsilon = 1e-12);
+        assert_abs_diff_eq!(result.earlier_discounts[1], value, epsilon = 1e-6);
+        assert_abs_diff_eq!(result.gradient.discount, -value, epsilon = 1e-12);
     }
 }
 
@@ -411,7 +511,8 @@ fn tangent_uses_the_same_fitted_variance_clock_as_pricing() -> crate::Result<()>
             CarryCurve::from_snapshot(spec, spot, &[row(t, 100.0 / d, d, Some(0.0), None)])?;
         let times = [0.0, t];
         let schedule = carry.tree_schedule(&times);
-        let tree = ExerciseTree::from_carry(&carry, 0, Some(&schedule), None, 120);
+        let tree =
+            ExerciseTree::from_carry(&carry, 0, &DeliverySchedule::Spot(schedule), None, 120);
         let quotes = (80..=120)
             .step_by(5)
             .flat_map(|k| quoted_pair(&tree, f64::from(k), sigma, 0.01, 0.4, 0.5))
@@ -434,7 +535,7 @@ fn tangent_uses_the_same_fitted_variance_clock_as_pricing() -> crate::Result<()>
             assert_abs_diff_eq!(result.price, ordinary.american, epsilon = 1e-12);
         }
     }
-    let calendar = Tangent::from_carry(surface.carry(), 2, None, 12);
+    let calendar = build_tangent(surface.carry(), 2, None, 12);
     let iv = surface.expiry(2).unwrap().iv(110.0)?.unwrap();
     let fitted = market.for_expiry(2, 12).price(Put, 110.0, iv);
     assert!((calendar.tree().price(Put, 110.0, iv).american - fitted.american).abs() > 1e-8);
@@ -499,7 +600,7 @@ fn merged_drop_keeps_the_current_payment_sensitivity() {
         // Both payments arrive after the last exercise node at t = 0.2.
         let times = [0.0, 0.25, 0.5, 1.0];
         let variances = [0.0, 0.025, 0.03, 0.04];
-        Tangent::from_carry(&carry, 2, Some((&times, &variances)), 2)
+        build_tangent(&carry, 2, Some((&times, &variances)), 2)
     }
 
     let premium = |pv| build(pv).tree().price(Call, 90.0, 0.08).premium().value();
@@ -587,5 +688,70 @@ fn off_midpoint_dividend_sensitivities_match_rebuilt_trees() {
         for kind in [Call, Put] {
             assert!(case.check(kind, 101.0).payment_pv.abs() > 1e-4);
         }
+    }
+}
+
+#[test]
+fn tiny_futures_clocks_use_calendar_time_for_every_exercise_date() {
+    // The 0.9 expiry falls inside the last calendar step. An almost exhausted
+    // variance clock and a barely started one must both give that same date.
+    let times = [0., 0.9, 1.];
+    for rate in [-0.04_f64, 0.05] {
+        let carry = delivery_carry(
+            100.,
+            [times[1], times[2]],
+            [(-rate * times[1]).exp(), (-0.14_f64).exp()],
+        );
+        let build = |vars: &[f64]| build_tangent(&carry, 1, Some((&times, vars)), 4);
+        let calendar = build(&times);
+        let usable = build(&[0., 2e-13, 2e-12]);
+        for kind in [Call, Put] {
+            let price = |t: &Tangent| t.tree().price(kind, 100., 0.20).american;
+            let expected = price(&calendar);
+            for near in [1e-13, 9.9e-13] {
+                let tiny = build(&[0., near, 1e-12]);
+                let actual = price(&tiny);
+                assert!(
+                    abs_diff_eq!(actual, expected, epsilon = 1e-12),
+                    "{kind:?} rate={rate} near={near} calendar={expected} actual={actual}"
+                );
+            }
+            assert!(
+                price(&usable) + 0.01 < expected,
+                "{kind:?} rate={rate} calendar={expected} usable={}",
+                price(&usable)
+            );
+        }
+    }
+}
+
+#[test]
+fn terminal_knot_slopes_follow_black_variance_cutoff() {
+    let knot = TerminalKnot {
+        time: 0.9,
+        discount: 0.98,
+        var_fraction: 0.6,
+    };
+    // Just in the money, a spurious Black tangent has substantial time value sensitivity.
+    let spot = 100.;
+    for (kind, sign) in [(Call, 1.), (Put, -1.)] {
+        let strike = spot - sign * 2.5e-7;
+        let value = |s| knot.value(kind, strike, spot, s);
+        let (delta, vega) = knot.slopes(sign, strike, spot, 5e-9);
+        assert_eq!(
+            value(5e-9),
+            knot.discount * kind.intrinsic(spot, strike),
+            "{kind:?}"
+        );
+        assert_abs_diff_eq!(delta, sign * knot.discount, epsilon = 1e-14);
+        assert_eq!(vega, 0., "{kind:?}");
+        let s = 2e-8;
+        let h = 1e-10;
+        let (_, vega) = knot.slopes(sign, strike, spot, s);
+        let fd = (value(s + h) - value(s - h)) / (2. * h);
+        assert!(
+            fd > 0. && abs_diff_eq!(vega, fd, epsilon = 1e-4),
+            "{kind:?} vega={vega} difference={fd}"
+        );
     }
 }

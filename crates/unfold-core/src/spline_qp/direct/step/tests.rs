@@ -645,11 +645,14 @@ fn rate_prior_predicted_and_verified_merit_match_huber_deadband() -> Result<()> 
             .iter()
             .map(|(r, w)| step.damping * w * r.eval(&x).powi(2))
             .sum();
-        let full_qp_delta = qp.eval_objective(&x) - qp_zero.eval_objective(&x_zero);
+        let candidate = qp.eval_objective(&x);
+        let baseline = qp_zero.eval_objective(&x_zero);
+        // Both independent solves contribute their relative objective gap.
+        let gap = tol.max(1e-9);
         approx::assert_abs_diff_eq!(
-            full_qp_delta,
+            candidate - baseline,
             step.model.predicted + damping_cost,
-            epsilon = 1e-7
+            epsilon = gap * (candidate.abs().max(1.) + baseline.abs().max(1.))
         );
 
         // Independently build a funding-only QP using add_funding and compare

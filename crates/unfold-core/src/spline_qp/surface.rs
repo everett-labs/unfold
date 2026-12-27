@@ -25,6 +25,7 @@ use super::SplineSolution;
 use crate::black::implied_vol_from_normalized_call;
 use crate::carry::CarryCurve;
 use crate::chain::ContractSpec;
+use crate::chain::DeliveryGroup;
 use crate::chain::DeliveryGroupId;
 use crate::chain::OptionKind;
 use crate::chain::PreparedChain;
@@ -62,9 +63,14 @@ pub struct Surface {
     anchor_clocks: Vec<OnceLock<Pchip>>,
     tail_delta_l: Vec<f64>,
     tail_delta_r: Vec<f64>,
-    /// Cumulative variances for the spot exercise tree, starting at zero.
-    tree_variances: Vec<f64>,
-    pub(crate) t_knots_all: Vec<f64>,
+    tree_clocks: Vec<TreeClock>,
+}
+
+/// Calendar time and cumulative ATM variance from the valuation date.
+#[derive(Debug, Clone, Default)]
+pub(crate) struct TreeClock {
+    pub(crate) times: Vec<f64>,
+    pub(crate) variances: Vec<f64>,
 }
 
 /// A fixed pair of previous slices and their ATM variance interpolation weight.
@@ -139,12 +145,17 @@ impl Surface {
             cumulative: vec![OnceLock::new(); n],
             tail_delta_l: vec![0.0; n],
             tail_delta_r: vec![0.0; n],
-            tree_variances: vec![0.0; n + 1],
-            t_knots_all: Vec::with_capacity(n + 1),
+            tree_clocks: Vec::new(),
         };
 
-        if spec.is_american() && !spec.is_futures() {
-            surface.prepare_tree_clock();
+        if spec.is_american() {
+            surface.tree_clocks = surface
+                .carry
+                .calendar
+                .groups()
+                .iter()
+                .map(|group| surface.tree_clock(group, None))
+                .collect();
         }
         surface.match_tail_volatility();
         surface
@@ -218,27 +229,12 @@ impl Surface {
     /// The anchor interpolates in increasing ATM variance. If inversion
     /// fails, use the reference width. This never enters strict IV queries.
     fn increasing_atm_variances(&self, indices: impl Iterator<Item = usize>) -> Vec<f64> {
-        self.shifted_variances(indices, None)
+        Self::increasing_variances(self.shifted_variances(indices, None))
     }
-    fn shifted_variances(
-        &self,
-        indices: impl Iterator<Item = usize>,
-        shift: Option<(usize, NormalizedCall)>,
-    ) -> Vec<f64> {
-        let mut variances = Vec::with_capacity(indices.size_hint().0);
-        for j in indices {
-            let t = self.maturities()[j];
-            let call = self.curve(j).normalized_call(1.0);
-            let call = match shift {
-                Some((i, shifted)) if j == i => shifted,
-                _ => call,
-            };
-            let iv = implied_vol_from_normalized_call(1.0, call, t);
-            let variance = if iv.is_finite() {
-                iv * iv * t
-            } else {
-                self.widths[j].powi(2)
-            };
+
+    fn increasing_variances(values: impl Iterator<Item = f64>) -> Vec<f64> {
+        let mut variances = Vec::with_capacity(values.size_hint().0);
+        for variance in values {
             variances.push(match variances.last() {
                 Some(&last) if variance <= last => last + 1e-9,
                 _ => variance,
@@ -247,43 +243,77 @@ impl Surface {
         variances
     }
 
+    fn shifted_variances(
+        &self,
+        indices: impl Iterator<Item = usize>,
+        shift: Option<(usize, NormalizedCall)>,
+    ) -> impl Iterator<Item = f64> {
+        indices.map(move |j| {
+            let t = self.maturities()[j];
+            let call = self.curve(j).normalized_call(1.0);
+            let call = match shift {
+                Some((i, shifted)) if j == i => shifted,
+                _ => call,
+            };
+            let iv = implied_vol_from_normalized_call(1.0, call, t);
+            if iv.is_finite() {
+                iv * iv * t
+            } else {
+                self.widths[j].powi(2)
+            }
+        })
+    }
+
     /// The normalized smile and clock depend only on the curves and maturities.
     pub(crate) fn with_carry(self, carry: CarryCurve) -> Self {
         debug_assert_eq!(self.maturities(), carry.maturities());
         Self { carry, ..self }
     }
 
-    fn prepare_tree_clock(&mut self) {
-        self.clock(None);
-    }
     pub(super) fn shift_clock(mut self, j: usize, call: NormalizedCall) -> Self {
-        assert!(
-            j < self.n_expiries(),
-            "shift_clock expiry index {j} out of range"
-        );
-        self.t_knots_all.clear();
-        self.clock(Some((j, call)));
+        let group = self.carry.calendar.group_of(j);
+        self.tree_clocks[group.id().index()] = self.tree_clock(group, Some((j, call)));
         self
     }
-    fn clock(&mut self, shift: Option<(usize, NormalizedCall)>) {
-        let variances = self.shifted_variances(0..self.n_expiries(), shift);
 
-        // Use one ATM clock for every strike in an American tree. Bound each
-        // interval's variance rate relative to the median annualized variance.
-        self.t_knots_all.push(0.0);
-        self.t_knots_all.extend_from_slice(self.carry.maturities());
+    fn tree_clock(
+        &self,
+        group: &DeliveryGroup,
+        shift: Option<(usize, NormalizedCall)>,
+    ) -> TreeClock {
+        if self.spec.is_futures() && !self.carry.shares_futures_tree(group) {
+            return TreeClock::default();
+        }
+        let indices = group.expiries();
+        let times = std::iter::once(0.0)
+            .chain(indices.iter().map(|&j| self.maturities()[j]))
+            .collect::<Vec<_>>();
+        let variances = self.shifted_variances(indices.iter().copied(), shift);
+        if self.spec.is_futures() {
+            // A flat segment can put an entire expiry inside the analytic last step.
+            let variances = Self::increasing_variances(std::iter::once(0.0).chain(variances));
+            return TreeClock { times, variances };
+        }
+
+        // Bound the spot variance rate relative to the median annualized variance.
+        let variances = Self::increasing_variances(variances);
         let mut rates: Vec<_> = variances
             .iter()
-            .zip(self.maturities())
+            .zip(&times[1..])
             .map(|(&variance, &t)| variance / t.max(1e-8))
             .collect();
         let reference = median(&mut rates).max(1e-4);
-        for (j, times) in self.t_knots_all.windows(2).enumerate() {
+        let mut bounded = vec![0.0; times.len()];
+        for (j, times) in times.windows(2).enumerate() {
             let dt = (times[1] - times[0]).max(1e-9);
-            let previous = self.tree_variances[j];
+            let previous = bounded[j];
             let increment = variances[j] - previous;
-            self.tree_variances[j + 1] =
+            bounded[j + 1] =
                 previous + increment.clamp(0.25 * reference * dt, 3.50 * reference * dt);
+        }
+        TreeClock {
+            times,
+            variances: bounded,
         }
     }
 
@@ -471,13 +501,20 @@ impl Surface {
         blend * spline_iv + (1.0 - blend) * iv_tail
     }
 
-    /// Calendar times and cumulative ATM variances from zero through expiry j.
-    #[inline]
-    pub(crate) fn atm_var_schedule(&self, j: usize) -> (&[f64], &[f64]) {
-        (
-            &self.t_knots_all[..(j + 2)],
-            &self.tree_variances[..(j + 2)],
-        )
+    pub(crate) fn delivery_tree_times(&self, group: DeliveryGroupId) -> &[f64] {
+        debug_assert!(self.spec.is_american());
+        &self.tree_clocks[group.index()].times
+    }
+
+    /// The first expiry has uniform variance steps even on a shared delivery.
+    pub(crate) fn atm_var_schedule(&self, j: usize) -> Option<(&[f64], &[f64])> {
+        let group = self.carry.calendar.group_of(j);
+        let clock = self.tree_clocks.get(group.id().index())?;
+        if clock.times.is_empty() || j == group.first_expiry() {
+            return None;
+        }
+        let local = group.expiries().partition_point(|&i| i < j);
+        Some((&clock.times[..local + 2], &clock.variances[..local + 2]))
     }
 }
 
@@ -523,12 +560,12 @@ mod tests {
         let controls = [0.01, 0.05, 0.11].map(|c| [0.001, c, 0.002]);
         let curves = controls.iter().map(|c| basis.solve(c)).collect();
         let surface = Surface::from_test_curves(&chain, curves, 1e-9);
-        let (times, vars) = surface.atm_var_schedule(2);
+        let (times, vars) = surface.atm_var_schedule(2).unwrap();
         let (times, mut expected) = (times.to_vec(), vars.to_vec());
         expected[2] += 0.005;
         let call = crate::black::normalized_call_from_w(1., expected[2]);
         let shifted = surface.shift_clock(1, NormalizedCall::new(call));
-        let (knots, vars) = shifted.atm_var_schedule(2);
+        let (knots, vars) = shifted.atm_var_schedule(2).unwrap();
         assert_eq!(knots, times);
         approx::assert_abs_diff_eq!(vars, expected.as_slice(), epsilon = 1e-10);
         let solution = shifted.into_solution();

@@ -16,6 +16,7 @@
 
 use std::ops;
 
+use super::DeliverySchedule;
 use super::ExerciseTree;
 use super::grid;
 use super::rollback;
@@ -36,11 +37,13 @@ pub(crate) struct ExerciseGradient {
     pub volatility: f64,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq)]
+#[derive(Debug, PartialEq)]
 pub(crate) struct TangentPrice {
     pub price: f64,
     /// Derivative of the premium, or of the binding exercise floor.
     pub gradient: ExerciseGradient,
+    /// Separate columns for earlier discounts on this delivery, in expiry order.
+    pub earlier_discounts: Vec<f64>,
     pub floor_active: bool,
 }
 
@@ -189,9 +192,19 @@ impl ops::Div for Jet {
 
 impl ExerciseTree {
     fn reference(&self, kind: OptionKind, strike: f64, sigma: f64, sign: f64) -> Jet {
+        self.black_tangent(kind, strike, sigma, sign, self.maturity, self.discount)
+    }
+
+    fn black_tangent(
+        &self,
+        kind: OptionKind,
+        strike: f64,
+        sigma: f64,
+        sign: f64,
+        maturity: f64,
+        discount: f64,
+    ) -> Jet {
         let forward = self.forward;
-        let discount = self.discount;
-        let maturity = self.maturity;
         let variance = sigma * sigma * maturity;
         let moneyness = strike / forward;
         let mut price = Jet::constant(black::black_price(
@@ -225,20 +238,16 @@ enum Underlying {
 }
 
 impl Tangent {
-    pub(crate) fn from_carry(
+    pub(super) fn from_carry(
         carry: &CarryCurve,
         expiry: usize,
-        variance_clock: Option<(&[f64], &[f64])>,
-        steps: usize,
+        schedule: &DeliverySchedule<'_>,
+        tree: ExerciseTree,
     ) -> Self {
         debug_assert!(carry.is_futures() || carry.dividends().is_some());
-        let times = (!carry.is_futures()).then(|| [&[0.0][..], &carry.times].concat());
-        let schedule = times.as_ref().map(|times| carry.tree_schedule(times));
-        let tree =
-            ExerciseTree::from_carry(carry, expiry, schedule.as_ref(), variance_clock, steps);
         let grid = tree.lattice.as_ref();
         let (underlying, lattice) = match schedule {
-            Some(schedule) => {
+            DeliverySchedule::Spot(schedule) => {
                 let events = carry.dividends().unwrap_or_default();
                 let published = &events[..events.partition_point(|e| e.latest <= tree.maturity)];
                 let spot = SpotSchedule {
@@ -257,9 +266,14 @@ impl Tangent {
                     grid.map(|grid| TangentLattice::spot(grid, spot)),
                 )
             }
-            None => (
+            DeliverySchedule::Futures(curve) => (
                 Underlying::Futures,
-                grid.map(|grid| TangentLattice::futures(grid, &tree)),
+                grid.map(|grid| match curve {
+                    Some(schedule) => {
+                        TangentLattice::futures_scheduled(grid, &tree, schedule, carry.d[expiry])
+                    }
+                    None => TangentLattice::futures(grid, &tree),
+                }),
             ),
         };
         Self {
@@ -288,7 +302,21 @@ impl Tangent {
             Underlying::Futures => Jet::forward(tree.floor.underlying),
         };
         let intrinsic = underlying.payoff(sign, strike);
-        let floor = intrinsic.max(Jet::constant(tree.floor.value(kind, strike)));
+        let mut floor_source = None;
+        let floor = match self.underlying {
+            Underlying::Spot => intrinsic.max(Jet::constant(tree.floor.value(kind, strike))),
+            Underlying::Futures => {
+                // All earlier dates share the forward. Keep the first maximizing date.
+                let mut max_d = 1.0;
+                for (i, &(_, d)) in tree.floor.earlier.iter().enumerate() {
+                    if d > max_d {
+                        max_d = d;
+                        floor_source = Some(i);
+                    }
+                }
+                intrinsic.scale(max_d)
+            }
+        };
 
         // The taper kinks at spot, while the Black fallback kinks at the forward.
         let immediate = if underlying.value == strike {
@@ -299,17 +327,41 @@ impl Tangent {
         let reference = tree.reference(kind, strike, sigma, sign);
         let fallback = reference.max(intrinsic);
         let lattice = self.lattice.as_ref().zip(tree.lattice.as_ref());
-        let american = if let Some((lattice, grid)) = lattice {
+        let mut earlier_discounts = Vec::new();
+        let mut american = if let Some((lattice, grid)) = lattice {
             let volatility = Jet::volatility(sigma).clamp(rollback::MIN_VOL, rollback::MAX_VOL);
-            let root = lattice.rollback(grid, kind, sign, strike, volatility);
-            let continuation_excess = (root.american - immediate).max(Jet::default());
-            let sum = continuation_excess + (root.american - root.european).max(Jet::default());
-            let weight = if sum.value > rollback::TAPER_TOL {
-                continuation_excess / sum
-            } else {
-                Jet::constant(1.0)
+            let (root, slopes) = lattice.rollback(grid, kind, sign, strike, volatility);
+            let corrected = |american: Jet, european: Jet, immediate: Jet, reference: Jet| {
+                let continuation_excess = (american - immediate).max(Jet::default());
+                let sum = continuation_excess + (american - european).max(Jet::default());
+                let weight = if sum.value > rollback::TAPER_TOL {
+                    continuation_excess / sum
+                } else {
+                    Jet::constant(1.0)
+                };
+                american + weight * (reference - european)
             };
-            fallback.max(root.american + weight * (reference - root.european))
+            let value = corrected(root.american, root.european, immediate, reference);
+            if value.value > fallback.value {
+                earlier_discounts = slopes
+                    .into_iter()
+                    .zip(&lattice.earlier)
+                    .map(|(slope, path)| {
+                        corrected(
+                            Jet::with_discount(root.american.value, slope),
+                            Jet::with_discount(
+                                root.european.value,
+                                root.european.value * path.control,
+                            ),
+                            Jet::constant(immediate.value),
+                            Jet::constant(reference.value),
+                        )
+                        .grad
+                        .discount
+                    })
+                    .collect();
+            }
+            fallback.max(value)
         } else if underlying.value == strike && reference.value == 0.0 {
             // Spot and forward bump independently. Futures share one coordinate.
             match self.underlying {
@@ -321,11 +373,31 @@ impl Tangent {
             fallback
         };
 
+        for (i, (time, exercise)) in tree.earlier_exercises(kind, strike, sigma).enumerate() {
+            if exercise > american.value {
+                let discount = tree.floor.earlier[i].1;
+                american = tree.black_tangent(kind, strike, sigma, sign, time, discount);
+                earlier_discounts.clear();
+                earlier_discounts.resize(tree.floor.earlier.len(), 0.);
+                earlier_discounts[i] = american.grad.discount;
+                american.grad.discount = 0.;
+            }
+        }
         let premium = american.max(floor) - reference;
         let total = european + premium.value;
         let floor_active = floor.value > total;
         let chosen = if floor_active { floor } else { premium };
+        if matches!(self.underlying, Underlying::Futures)
+            && (floor_active || floor.value > american.value)
+        {
+            earlier_discounts.clear();
+            if let Some(i) = floor_source {
+                earlier_discounts.resize(tree.floor.earlier.len(), 0.);
+                earlier_discounts[i] = intrinsic.value;
+            }
+        }
         TangentPrice {
+            earlier_discounts,
             price: total.max(floor.value),
             gradient: chosen.grad,
             floor_active,
@@ -337,6 +409,15 @@ struct TangentLattice {
     escrowed_spot: Jet,
     min_log_jump: Jet,
     steps: Vec<TangentStep>,
+    earlier: Vec<DiscountPath>,
+}
+
+/// Log-discount slopes for one independent earlier delivery knot.
+/// Separate from Jet so its size stays fixed for every tree.
+struct DiscountPath {
+    steps: Vec<f64>,
+    knots: Vec<f64>,
+    control: f64,
 }
 
 struct TangentStep {
@@ -401,6 +482,18 @@ struct Node {
     european: Jet,
 }
 
+impl grid::TerminalKnot {
+    /// Discounted sensitivities to the forward and standard deviation.
+    pub(super) fn slopes(&self, sign: f64, strike: f64, spot: f64, s: f64) -> (f64, f64) {
+        if s * s <= black::MIN_VARIANCE {
+            let payoff = Jet::forward(spot).payoff(sign, strike);
+            return (self.discount * payoff.grad.forward, 0.0);
+        }
+        let (delta, density) = black::black_slopes(sign, strike / spot, s);
+        (self.discount * delta, spot * self.discount * density)
+    }
+}
+
 impl TangentLattice {
     fn futures(grid: &grid::Lattice, tree: &ExerciseTree) -> Self {
         let mut steps = Vec::with_capacity(grid.steps.len());
@@ -419,6 +512,73 @@ impl TangentLattice {
         Self {
             escrowed_spot: Jet::forward(tree.floor.underlying),
             steps,
+            min_log_jump: Jet::constant(grid.min_log_jump),
+            earlier: Vec::new(),
+        }
+    }
+
+    fn futures_scheduled(
+        grid: &grid::Lattice,
+        tree: &ExerciseTree,
+        schedule: &TreeSchedule<'_>,
+        expiry_discount: f64,
+    ) -> Self {
+        let times = &schedule.times()[1..];
+        let local = times.partition_point(|&t| t < tree.maturity);
+        let interval = |i, d, start, end| {
+            let discount = |time| {
+                let value = schedule.discount(time);
+                Jet::with_discount(value, value * knot_weight(times, i, time) / d)
+            };
+            (discount(end) / discount(start).max(Jet::constant(grid::MIN_SCALE)))
+                .clamp(grid::MIN_STEP_DISCOUNT, grid::MAX_STEP_DISCOUNT)
+        };
+        let intervals = |i, d| {
+            let ends = grid.steps[1..]
+                .iter()
+                .map(|s| s.time)
+                .chain([grid.end_time]);
+            grid.steps
+                .iter()
+                .zip(ends)
+                .map(move |(step, end)| interval(i, d, step.time, end))
+        };
+        let steps = intervals(local, expiry_discount)
+            .map(|discount| TangentStep {
+                node: Factors {
+                    discount,
+                    growth: Jet::constant(1.0),
+                    ..Factors::default()
+                },
+                events: Vec::new(),
+            })
+            .collect();
+        let last = grid.steps.last().unwrap().time;
+        let log_slope = |factor: Jet| factor.grad.discount / factor.value;
+        let earlier = tree
+            .floor
+            .earlier
+            .iter()
+            .enumerate()
+            .map(|(i, &(_, d))| {
+                let steps: Vec<_> = intervals(i, d).map(log_slope).collect();
+                let control = steps.iter().sum();
+                let knots = grid
+                    .last_knots
+                    .iter()
+                    .map(|k| log_slope(interval(i, d, last, k.time)))
+                    .collect();
+                DiscountPath {
+                    steps,
+                    knots,
+                    control,
+                }
+            })
+            .collect();
+        Self {
+            escrowed_spot: Jet::forward(tree.floor.underlying),
+            steps,
+            earlier,
             min_log_jump: Jet::constant(grid.min_log_jump),
         }
     }
@@ -469,6 +629,7 @@ impl TangentLattice {
         Self {
             escrowed_spot,
             steps,
+            earlier: Vec::new(),
             min_log_jump: max_log.map(grid.min_log_jump, grid::JUMP_DRIFT_MARGIN),
         }
     }
@@ -480,7 +641,7 @@ impl TangentLattice {
         sign: f64,
         strike: f64,
         sigma: Jet,
-    ) -> Node {
+    ) -> (Node, Vec<f64>) {
         let scale = grid.variance_dt.sqrt();
         let jump = sigma.scale(scale).max(self.min_log_jump);
         let up = jump.exp();
@@ -493,6 +654,8 @@ impl TangentLattice {
         let discount = terminal.discount;
         let volatility = sigma.value * (grid.variance_dt / grid.last_dt).sqrt();
         let mut nodes = Vec::with_capacity(last + 1);
+        let n = self.earlier.len();
+        let mut slopes = vec![0.; (last + 1) * n];
         for index in 0..=last {
             let moves = 2.0 * index as f64 - last as f64;
             let ratio = (moves * jump.value).exp();
@@ -508,7 +671,26 @@ impl TangentLattice {
             let european = forward.map(value, discount.value * delta)
                 + discount.map(0.0, value / discount.value)
                 + sigma.map(0.0, forward.value * discount.value * density * scale);
-            let american = european.max((spot + cash).payoff(sign, strike));
+            let mut continuation = european;
+            let mut chosen = None;
+            for (k, knot) in grid.last_knots.iter().enumerate() {
+                let scale = (knot.var_fraction * grid.variance_dt).sqrt();
+                let s = sigma.value * scale;
+                let value = knot.value(kind, strike, spot.value, s);
+                let (delta, vega) = knot.slopes(sign, strike, spot.value, s);
+                let exercise = spot.map(value, delta) + sigma.map(0.0, vega * scale);
+                if exercise.value > continuation.value {
+                    continuation = exercise;
+                    chosen = Some(k);
+                }
+            }
+            let american = continuation.max((spot + cash).payoff(sign, strike));
+            if american.value == continuation.value {
+                for (i, path) in self.earlier.iter().enumerate() {
+                    slopes[index * n + i] =
+                        continuation.value * chosen.map_or(path.steps[last], |k| path.knots[k]);
+                }
+            }
             nodes.push(Node {
                 spot,
                 american,
@@ -529,6 +711,16 @@ impl TangentLattice {
                 let continuation = up_weight * high.american + down_weight * low.american;
                 let american = continuation.max((spot + cash).payoff(sign, strike));
                 let european = up_weight * high.european + down_weight * low.european;
+                for (i, path) in self.earlier.iter().enumerate() {
+                    let slot = index * n + i;
+                    slopes[slot] = if american.value > continuation.value {
+                        0.
+                    } else {
+                        up_weight.value * slopes[slot + n]
+                            + down_weight.value * slopes[slot]
+                            + continuation.value * path.steps[level]
+                    };
+                }
                 nodes[index] = Node {
                     spot,
                     american,
@@ -544,14 +736,28 @@ impl TangentLattice {
                 }
             }
         }
-        nodes[0]
+        slopes.truncate(n);
+        (nodes[0], slopes)
+    }
+}
+
+fn knot_weight(times: &[f64], expiry: usize, time: f64) -> f64 {
+    let maturity = times[expiry];
+    if time <= maturity {
+        let previous = times[..expiry].last().copied().unwrap_or(0.0);
+        ((time - previous) / (maturity - previous)).clamp(0.0, 1.0)
+    } else if let Some(&next) = times.get(expiry + 1) {
+        // The grid endpoint can round into the next interpolation span.
+        ((next - time) / (next - maturity)).clamp(0.0, 1.0)
+    } else {
+        1.0
     }
 }
 
 struct SpotSchedule<'a> {
     carry: &'a CarryCurve,
     expiry: usize,
-    schedule: TreeSchedule<'a>,
+    schedule: &'a TreeSchedule<'a>,
     spot: Jet,
     published_pv: f64,
     has_published_payment: bool,
@@ -591,24 +797,10 @@ impl SpotSchedule<'_> {
         (payments, has_escrowed_payment)
     }
 
-    fn knot_weight(&self, time: f64) -> f64 {
-        let times = &self.carry.times;
-        let maturity = times[self.expiry];
-        if time <= maturity {
-            let previous = times[..self.expiry].last().copied().unwrap_or(0.0);
-            ((time - previous) / (maturity - previous)).clamp(0.0, 1.0)
-        } else if let Some(&next) = times.get(self.expiry + 1) {
-            // The grid endpoint can round into the next interpolation span.
-            ((next - time) / (next - maturity)).clamp(0.0, 1.0)
-        } else {
-            1.0
-        }
-    }
-
     fn discount(&self, time: f64) -> Jet {
         let discount = self.schedule.discount(time);
         let expiry_discount = self.carry.d[self.expiry];
-        let slope = discount * self.knot_weight(time) / expiry_discount;
+        let slope = discount * knot_weight(&self.carry.times, self.expiry, time) / expiry_discount;
         Jet::with_discount(discount, slope)
     }
 
@@ -616,7 +808,7 @@ impl SpotSchedule<'_> {
         let mut prepaid = Jet::constant(self.schedule.prepaid_with_dividends(time));
         let prepaid_end = self.carry.a[self.expiry] + self.published_pv;
         if prepaid_end >= grid::MIN_SCALE {
-            let left_weight = self.knot_weight(time);
+            let left_weight = knot_weight(&self.carry.times, self.expiry, time);
             let scale = prepaid.value * left_weight / prepaid_end;
             prepaid.grad.forward = scale * self.carry.d[self.expiry];
             prepaid.grad.discount = scale * self.carry.f[self.expiry];

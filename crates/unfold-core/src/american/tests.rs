@@ -19,8 +19,11 @@ mod tangent;
 use approx::abs_diff_eq;
 use approx::assert_abs_diff_eq;
 
+use super::DriftModel;
 use super::ExerciseTree;
 use super::TreeInputs;
+use super::TreeMarket;
+use crate::CarryCurve;
 use crate::ContractSpec;
 use crate::ExerciseStyle::American;
 use crate::ExpiryQuotes;
@@ -29,11 +32,200 @@ use crate::OptionChain;
 use crate::OptionKind;
 use crate::PremiumStyle::Upfront;
 use crate::Quote;
+use crate::Surface;
 use crate::black::black_price;
 use crate::carry::CashDividend;
 use crate::carry::TreeSchedule;
+use crate::spline_qp::Curve;
 use crate::unfold;
 use crate::unfold_with;
+
+const NEAR: f64 = 0.25;
+const FAR: f64 = 1.0;
+const VARIANCE: f64 = 0.20;
+
+fn delivery_carry<const N: usize>(
+    forward: f64,
+    times: [f64; N],
+    discounts: [f64; N],
+) -> CarryCurve {
+    let rows = times
+        .into_iter()
+        .zip(discounts)
+        .map(|(t, d)| {
+            let mut row = tangent::row(t, forward, d, None, None);
+            row.delivery = Some("A".into());
+            row
+        })
+        .collect::<Vec<_>>();
+    CarryCurve::from_snapshot(ContractSpec::linear_futures(American, Upfront), None, &rows).unwrap()
+}
+
+fn futures_surface(near_rate: f64, far_rate: f64, increment: f64) -> Surface {
+    fixed_delivery(
+        [NEAR, FAR],
+        [near_rate, far_rate],
+        [VARIANCE, VARIANCE + increment],
+    )
+}
+
+fn fixed_delivery<const N: usize>(
+    times: [f64; N],
+    rates: [f64; N],
+    variances: [f64; N],
+) -> Surface {
+    let spec = ContractSpec::linear_futures(American, Upfront);
+    let books = times.map(|t| {
+        let mut book = ExpiryQuotes::new(t, vec![Quote::call(100., 17., 18.)]);
+        book.public_forward = Some(100.);
+        book.delivery = Some("A".into());
+        book
+    });
+    let chain = OptionChain::new(spec, 0.01, books.into());
+    // Uniform density on [1-h, 1+h] gives an ATM call of h/4.
+    let curves = variances.map(|w| {
+        let h = 4.0 * crate::black::normalized_call_from_w(1.0, w);
+        Curve::from_pieces(
+            vec![1.0 - h, 1.0 + h],
+            vec![[h, -2.0 * h, h, 0.0]],
+            0.0,
+            0.0,
+            2.0,
+            4.0,
+        )
+    });
+    let discounts = std::array::from_fn(|i| (-rates[i] * times[i]).exp());
+    Surface::from_test_curves(&chain, curves.into(), 1e-9)
+        .with_carry(delivery_carry(100., times, discounts))
+}
+
+// With no further variance and positive interest after the near date,
+// all remaining time value is realized by exercising no later than NEAR.
+fn near_binomial(kind: OptionKind, rate: f64, n: usize) -> f64 {
+    let up = (VARIANCE / n as f64).sqrt().exp();
+    let p = 1.0 / (1.0 + up);
+    let discount = (-rate * NEAR / n as f64).exp();
+    let mut values = vec![0.0; n + 2];
+    for level in (0..=n).rev() {
+        let mut f = 100.0 * up.powi(-(level as i32));
+        for j in 0..=level {
+            let hold = discount * (p * values[j + 1] + (1.0 - p) * values[j]);
+            values[j] = hold.max(kind.intrinsic(f, 100.0));
+            f *= up * up;
+        }
+    }
+    values[0]
+}
+
+fn check_flat_calendar(near_rate: f64) {
+    let surface = futures_surface(near_rate, 0.05, 0.0);
+    for kind in [OptionKind::Call, OptionKind::Put] {
+        let reference =
+            near_binomial(kind, near_rate, 4096).midpoint(near_binomial(kind, near_rate, 4097));
+        for steps in [75, 200, 201] {
+            for refine in [false, true] {
+                let [near, far] = [0, 1].map(|j| {
+                    let tree = TreeMarket::pricing_tree(&surface, j, steps, refine);
+                    tree.price(kind, 100., (VARIANCE / tree.maturity).sqrt())
+                        .american
+                });
+                let context = format!(
+                    "{kind:?} rate={near_rate} steps={steps} refined={refine} near={near} far={far} reference={reference}"
+                );
+                assert!(far >= near, "{context}");
+                assert!(abs_diff_eq!(near, reference, epsilon = 0.01), "{context}");
+                assert!(abs_diff_eq!(far, reference, epsilon = 0.01), "{context}");
+            }
+        }
+    }
+}
+
+#[test]
+fn rising_rates_preserve_the_near_futures_exercise_right() {
+    check_flat_calendar(0.0);
+}
+
+#[test]
+fn flat_rates_preserve_futures_prices_when_variance_stops() {
+    check_flat_calendar(0.05);
+}
+
+#[test]
+fn futures_exercise_survives_both_sides_of_the_final_step() {
+    // At 200 steps a coarse interval spends about 0.001 variance.
+    for increment in [0.0001, 0.0015] {
+        let surface = futures_surface(0.05, 0.14, increment);
+        let near = TreeMarket::pricing_tree(&surface, 0, 200, true);
+        let far = TreeMarket::pricing_tree(&surface, 1, 200, true);
+        for kind in [OptionKind::Call, OptionKind::Put] {
+            let near_price = near.price(kind, 100., (VARIANCE / NEAR).sqrt());
+            assert!(
+                near_price.premium().value() > 0.,
+                "{kind:?} increment={increment}"
+            );
+            let a = near_price.american;
+            let b = far
+                .price(kind, 100., ((VARIANCE + increment) / FAR).sqrt())
+                .american;
+            assert!(b >= a, "{kind:?} increment={increment} near={a} far={b}");
+        }
+    }
+}
+
+#[test]
+fn futures_keep_the_value_of_an_intermediate_discount_peak() {
+    // The two-year peak exceeds the step discount bound. The one-year peak
+    // falls between ordinary nodes before the final analytic interval.
+    for (peak, end, w) in [(2., 3., VARIANCE), (1., 4., VARIANCE + 0.004)] {
+        let surface = fixed_delivery(
+            [NEAR, peak, end],
+            [0., -0.04, 0.05],
+            [VARIANCE, VARIANCE, w],
+        );
+        for refine in [false, true] {
+            let tree = TreeMarket::pricing_tree(&surface, 2, 75, refine);
+            for kind in [OptionKind::Call, OptionKind::Put] {
+                let price = tree.price(kind, 100., (w / end).sqrt()).american;
+                let bound = black_price(kind, 100., 100., 1., VARIANCE.sqrt(), (0.04 * peak).exp());
+                // The strictly increasing clock separates equal variances by 1e-9.
+                assert!(
+                    price + 1e-6 >= bound,
+                    "{kind:?} peak={peak} refined={refine} price={price} bound={bound}"
+                );
+            }
+        }
+    }
+    // Hold the dates and clock fixed and remove only the off-grid discount peak.
+    for rate in [-0.04, 0.] {
+        let w = VARIANCE + 0.004;
+        let surface = fixed_delivery([NEAR, 1., 4.], [0., rate, 0.05], [VARIANCE, VARIANCE, w]);
+        for kind in [OptionKind::Call, OptionKind::Put] {
+            let [coarse, refined] = [false, true].map(|refine| {
+                TreeMarket::pricing_tree(&surface, 2, 75, refine)
+                    .price(kind, 100., (w / 4.).sqrt())
+                    .american
+            });
+            let context = format!("{kind:?} rate={rate} coarse={coarse} refined={refined}");
+            let tick = 0.01;
+            if rate < 0. {
+                assert!(refined > coarse + tick, "{context}");
+            } else {
+                assert!(abs_diff_eq!(refined, coarse, epsilon = tick), "{context}");
+            }
+        }
+    }
+}
+
+#[test]
+fn negative_rates_guarantee_discounted_intrinsic_on_the_same_delivery() {
+    let surface = futures_surface(-0.04, 0.05, 0.08);
+    let tree = TreeMarket::pricing_tree(&surface, 1, 75, false);
+    for (kind, k) in [(OptionKind::Call, 50.0), (OptionKind::Put, 150.0)] {
+        let price = tree.price(kind, k, 0.01).american;
+        let bound = (0.04 * NEAR).exp() * 50.0;
+        assert!(price >= bound, "{kind:?} K={k} price={price} bound={bound}");
+    }
+}
 
 #[test]
 fn american_calls_keep_their_price_when_a_nearby_bid_disappears() -> crate::Result<()> {
@@ -88,7 +280,13 @@ fn american_calls_keep_their_price_when_a_nearby_bid_disappears() -> crate::Resu
             rate: 0.05,
             yield_rate: q,
             dividends: Vec::new(),
-            schedule: None,
+            drift: if spec.is_futures() {
+                DriftModel::Futures {
+                    discount_schedule: None,
+                }
+            } else {
+                DriftModel::ContinuousSpot
+            },
             variance_clock: None,
             steps: 600,
         }
@@ -181,7 +379,7 @@ fn american_deep_itm_put_no_calendar_ratchet() -> crate::Result<()> {
             rate: r,
             yield_rate: q,
             dividends: Vec::new(),
-            schedule: None,
+            drift: DriftModel::ContinuousSpot,
             variance_clock: None,
             steps: 120,
         }
@@ -262,7 +460,7 @@ fn american_long_itm_put_immune_to_short_wing_skew() -> crate::Result<()> {
             rate: r,
             yield_rate: q,
             dividends: Vec::new(),
-            schedule: None,
+            drift: DriftModel::ContinuousSpot,
             variance_clock: None,
             steps: 150,
         }
@@ -377,7 +575,7 @@ fn spot_tree(
             .iter()
             .map(|&(time, amount)| CashDividend { time, amount })
             .collect(),
-        schedule: Some(schedule),
+        drift: DriftModel::Spot(schedule),
         variance_clock,
         steps,
     }
@@ -550,7 +748,7 @@ fn low_volatility_dividend_wings_survive_wide_spreads() -> crate::Result<()> {
             } else {
                 vec![]
             },
-            schedule: None,
+            drift: DriftModel::ContinuousSpot,
             variance_clock: None,
             steps: 400,
         }
