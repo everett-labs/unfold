@@ -31,7 +31,7 @@ export class UnfoldError extends Error {
 /** @internal */
 export interface Query {
   check(): void;
-  ask<T>(operation: object): T;
+  ask<T>(operation: object | string): T;
 }
 
 type Exports = WebAssembly.Exports & {

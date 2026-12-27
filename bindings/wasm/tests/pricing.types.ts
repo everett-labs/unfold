@@ -1,7 +1,8 @@
 import { surfaceFromSnapshot } from "@everett-labs/unfold-js";
 import type {
   CalendarAudit, CarryCurve, CarryPoint, CarrySource, DividendPolicy, ImpliedDividend,
-  InterpolatedExpiry, InterpolationOptions, OwnedSurface, Pricer, PricerOptions, Surface, SurfaceSnapshot,
+  InterpolatedExpiry, InterpolationOptions, ModelFreeVariance, OwnedSurface, Pricer, PricerOptions,
+  Surface, SurfaceSnapshot, VarianceBreakdown,
 } from "@everett-labs/unfold-js";
 
 declare const surface: Surface;
@@ -63,6 +64,19 @@ view.pricer();
 view.earlyExercisePremium("put", 100);
 // @ts-expect-error Interpolation has no quoted strikes.
 view.quotedStrikeRange();
+
+for (const expiry of [e, view]) {
+  const mf: ModelFreeVariance = expiry.modelFreeVariance();
+  const breakdown: VarianceBreakdown | null = mf.breakdown;
+  const total: number = expiry.modelFreeVarianceIn();
+  const partial: number = expiry.modelFreeVarianceIn({ low: 95, high: 105 });
+  // @ts-expect-error A quoted span may be unavailable.
+  const quoted: number = mf.quoted_vol;
+  // @ts-expect-error Bounds accept only low and high.
+  expiry.modelFreeVarianceIn({ lower: 95 });
+  // @ts-expect-error Omit the endpoint to leave it unbounded.
+  expiry.modelFreeVarianceIn({ high: null });
+}
 
 const snapshot: SurfaceSnapshot = surface.toSnapshot();
 const restored: OwnedSurface = surfaceFromSnapshot(snapshot);

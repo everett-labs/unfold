@@ -164,6 +164,42 @@ impl Surface {
     }
 }
 
+/// Annualized variance contributions inside and outside the quoted strike span.
+#[pyclass(frozen, get_all, module = "unfold_py")]
+#[derive(Clone)]
+pub(crate) struct VarianceBreakdown {
+    quoted: f64,
+    left_tail: f64,
+    right_tail: f64,
+}
+
+/// Annualized model-free implied variance from the European-equivalent distribution.
+#[pyclass(frozen, get_all, module = "unfold_py")]
+pub(crate) struct ModelFreeVariance {
+    variance: f64,
+    vol: f64,
+    quoted_vol: Option<f64>,
+    tail_share: Option<f64>,
+    breakdown: Option<VarianceBreakdown>,
+}
+
+impl From<unfold_core::ModelFreeVariance> for ModelFreeVariance {
+    fn from(value: unfold_core::ModelFreeVariance) -> Self {
+        let value = unfold_bindings::ModelFreeVariance::from(value);
+        Self {
+            variance: value.variance,
+            vol: value.vol,
+            quoted_vol: value.quoted_vol,
+            tail_share: value.tail_share,
+            breakdown: value.breakdown.map(|b| VarianceBreakdown {
+                quoted: b.quoted,
+                left_tail: b.left_tail,
+                right_tail: b.right_tail,
+            }),
+        }
+    }
+}
+
 /// Prices, implied volatility and distribution at one fitted maturity.
 #[pyclass(frozen, module = "unfold_py")]
 #[derive(Clone)]
@@ -307,6 +343,23 @@ impl Expiry {
         self.view().total_variance(strike.0).map_err(python_error)
     }
 
+    /// Return annualized model-free implied variance and any quoted-span breakdown.
+    fn model_free_variance(&self) -> PyResult<ModelFreeVariance> {
+        self.view()
+            .model_free_variance()
+            .map(ModelFreeVariance::from)
+            .map_err(python_error)
+    }
+
+    /// Return the annualized variance contribution between optional nonnegative strikes.
+    #[pyo3(signature = (low=None, high=None))]
+    fn model_free_variance_in(&self, low: Option<Number>, high: Option<Number>) -> PyResult<f64> {
+        let bounds = unfold_bindings::strike_bounds(low.map(|v| v.0), high.map(|v| v.0));
+        self.view()
+            .model_free_variance_in(bounds)
+            .map_err(python_error)
+    }
+
     /// Evaluate positive strikes in order. By default return strike, call, put,
     /// iv and density. Other selectable fields are cdf, prob_above and total_variance.
     #[pyo3(signature = (strikes, *, fields=None))]
@@ -401,6 +454,23 @@ impl InterpolatedExpiry {
 
     fn iv(&self, strike: Number) -> PyResult<Option<f64>> {
         self.view().iv(strike.0).map_err(python_error)
+    }
+
+    /// Return annualized model-free implied variance and any quoted-span breakdown.
+    fn model_free_variance(&self) -> PyResult<ModelFreeVariance> {
+        self.view()
+            .model_free_variance()
+            .map(ModelFreeVariance::from)
+            .map_err(python_error)
+    }
+
+    /// Return the annualized variance contribution between optional nonnegative strikes.
+    #[pyo3(signature = (low=None, high=None))]
+    fn model_free_variance_in(&self, low: Option<Number>, high: Option<Number>) -> PyResult<f64> {
+        let bounds = unfold_bindings::strike_bounds(low.map(|v| v.0), high.map(|v| v.0));
+        self.view()
+            .model_free_variance_in(bounds)
+            .map_err(python_error)
     }
 
     fn distribution(&self) -> Distribution {

@@ -14,6 +14,23 @@ from ._types import (
     SurfaceSnapshot,
 )
 
+__all__ = [
+    "unfold",
+    "audit_surface",
+    "score_quotes",
+    "SHAPE_TOL",
+    "AMERICAN_TOL",
+    "TOL_TICKS",
+    "Surface",
+    "Expiry",
+    "InterpolatedExpiry",
+    "ModelFreeVariance",
+    "VarianceBreakdown",
+    "Pricer",
+    "Distribution",
+    "Moments",
+]
+
 SHAPE_TOL: float
 AMERICAN_TOL: float
 TOL_TICKS: float
@@ -80,6 +97,46 @@ class Surface:
         """The fitting and scoring rule. ``contract_default`` means deliveries use different rules."""
 
 @final
+class VarianceBreakdown:
+    """Annualized variance contributions relative to the quoted strike span."""
+
+    @property
+    def quoted(self) -> float:
+        """Contribution from strikes inside the quoted span."""
+
+    @property
+    def left_tail(self) -> float:
+        """Contribution from strikes below the lowest quoted strike."""
+
+    @property
+    def right_tail(self) -> float:
+        """Contribution from strikes above the highest quoted strike."""
+
+@final
+class ModelFreeVariance:
+    """Annualized model-free implied variance from the European-equivalent distribution."""
+
+    @property
+    def variance(self) -> float:
+        """Full annualized variance in decimal squared units."""
+
+    @property
+    def vol(self) -> float:
+        """Annualized decimal volatility, the square root of variance."""
+
+    @property
+    def quoted_vol(self) -> float | None:
+        """Square root of the quoted contribution, or None without a breakdown."""
+
+    @property
+    def tail_share(self) -> float | None:
+        """Fraction outside the quoted span, or None without a breakdown or at zero variance."""
+
+    @property
+    def breakdown(self) -> VarianceBreakdown | None:
+        """Contributions by strike region, or None without a usable quoted span."""
+
+@final
 class InterpolatedExpiry:
     """A European-equivalent view at a listed or interpolated maturity."""
 
@@ -104,6 +161,20 @@ class InterpolatedExpiry:
 
     def iv(self, strike: float) -> float | None:
         """Return European implied volatility as a decimal, or None if unavailable."""
+
+    def model_free_variance(self) -> ModelFreeVariance:
+        """Return annualized model-free implied variance.
+
+        Only exact listed maturities retain a quoted-span breakdown.
+        """
+
+    def model_free_variance_in(
+        self, low: float | None = None, high: float | None = None
+    ) -> float:
+        """Return the annualized contribution between nonnegative strikes in price units.
+
+        Omitted endpoints extend to zero and infinity. Equal strikes give zero.
+        """
 
     def distribution(self) -> Distribution:
         """Call this method for the terminal distribution. Expiry uses a property."""
@@ -199,6 +270,20 @@ class Expiry:
 
     def total_variance(self, strike: float) -> float | None:
         """Return iv(strike) squared times maturity, or None if IV is unavailable."""
+
+    def model_free_variance(self) -> ModelFreeVariance:
+        """Return annualized model-free implied variance.
+
+        Includes a breakdown when a usable quoted strike span is available.
+        """
+
+    def model_free_variance_in(
+        self, low: float | None = None, high: float | None = None
+    ) -> float:
+        """Return the annualized contribution between nonnegative strikes in price units.
+
+        Omitted endpoints extend to zero and infinity. Equal strikes give zero.
+        """
 
     @overload
     def evaluate(self, strikes: Iterable[float], *, fields: None = None) -> DefaultEvaluation:

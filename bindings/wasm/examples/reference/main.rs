@@ -26,6 +26,7 @@ use unfold_core::ExerciseStyle::European;
 use unfold_core::Expiry;
 use unfold_core::ExpiryQuotes;
 use unfold_core::Fit;
+use unfold_core::ModelFreeVariance;
 use unfold_core::OptionChain;
 use unfold_core::OptionKind::Call;
 use unfold_core::OptionKind::Put;
@@ -52,6 +53,56 @@ fn quickstart() -> OptionChain {
     )
 }
 
+// Read the derived fields independently of the shared binding conversion.
+fn variance(value: ModelFreeVariance, puts: f64, central: f64, full: f64) -> Value {
+    json!({
+        "modelFreeVariance": {
+            "variance": value.variance, "vol": value.vol(), "quoted_vol": value.quoted_vol(),
+            "tail_share": value.tail_share(), "breakdown": value.breakdown,
+        },
+        "modelFreeVarianceIn": { "puts": puts, "central": central, "full": full },
+    })
+}
+
+fn interpolated_variance(surface: &Surface) -> unfold_core::Result<Vec<Value>> {
+    let mut samples = Vec::new();
+    let mut sample = |maturity, delivery| -> unfold_core::Result<()> {
+        let query = CarryQuery {
+            delivery,
+            ..Default::default()
+        };
+        let e = surface.interpolate_expiry_with(maturity, query)?;
+        let f = e.forward();
+        samples.push(json!({
+            "maturity": maturity, "delivery": delivery,
+            "variance": variance(
+                e.model_free_variance()?, e.model_free_variance_in(..f)?,
+                e.model_free_variance_in(0.9 * f..1.1 * f)?, e.model_free_variance_in(..)?,
+            ),
+        }));
+        Ok(())
+    };
+    // Sample listed maturities, midpoints within a delivery and the anchored short end.
+    for (i, e) in surface.expiries().enumerate() {
+        sample(e.maturity(), e.delivery())?;
+        if i == 0 && surface.carry().spot().is_some() {
+            sample(e.maturity() / 2., None)?;
+        }
+        // Each unnamed futures expiry is a separate delivery with no midpoint.
+        if surface.spec().is_futures() && e.delivery().is_none() {
+            continue;
+        }
+        if let Some(next) = surface
+            .expiries()
+            .skip(i + 1)
+            .find(|n| n.delivery() == e.delivery())
+        {
+            sample((e.maturity() + next.maturity()) / 2., e.delivery())?;
+        }
+    }
+    Ok(samples)
+}
+
 fn values(e: Expiry<'_>, k: f64) -> unfold_core::Result<Value> {
     let f = e.forward();
     let prices = e.prices(&[(Call, k), (Put, k)])?;
@@ -66,6 +117,10 @@ fn values(e: Expiry<'_>, k: f64) -> unfold_core::Result<Value> {
         "put": prices[1],
         "iv": e.iv(k)?,
         "totalVariance": e.total_variance(k)?,
+        "variance": variance(
+            e.model_free_variance()?, e.model_free_variance_in(..f)?,
+            e.model_free_variance_in(0.9 * f..1.1 * f)?, e.model_free_variance_in(..)?,
+        ),
         "density": d.density(f),
         "cdf90": d.cdf(90.0),
         "probAbove": d.prob_above(k),
@@ -123,6 +178,7 @@ fn checks(chain: &OptionChain, original: &Fit) -> unfold_core::Result<Value> {
         change(&mut input);
         error(unfold(&input))
     };
+    let listed = original.surface.interpolate_expiry(e.maturity())?;
     let mut errors = json!({
         "zeroMaturity": error(original.surface.carry().interpolate(0.0)),
         "nanMaturity": error(original.surface.interpolate_expiry(f64::NAN)),
@@ -169,6 +225,10 @@ fn checks(chain: &OptionChain, original: &Fit) -> unfold_core::Result<Value> {
         "negativeZeroIv": error(e.iv(-0.0)),
         "nanIv": error(e.iv(f64::NAN)),
         "badVariance": error(e.total_variance(-1.0)),
+        "negativeVarianceLow": error(e.model_free_variance_in(-1.0..)),
+        "negativeVarianceHigh": error(listed.model_free_variance_in(..-1.0)),
+        "reversedVariance": error(e.model_free_variance_in(110.0..90.0)),
+        "reversedListedVariance": error(listed.model_free_variance_in(110.0..90.0)),
         "tinyStrike": error(e.iv(f64::from_bits(1))),
     });
     errors
@@ -278,6 +338,7 @@ fn scenario(name: &str, chain: &OptionChain) -> unfold_core::Result<Value> {
     out["file"] = json!(name);
     out["carry"] = pricing::carry(fit.surface.carry());
     out["expiries"] = Value::Array(expiries);
+    out["interpolatedVariance"] = json!(interpolated_variance(&fit.surface)?);
     Ok(out)
 }
 
@@ -421,6 +482,7 @@ fn main() {
         ));
         oracle["restore"] = snapshot_checks(&fit.surface, &chain).unwrap();
         oracle["summary"] = summary(&fit);
+        oracle["interpolatedVariance"] = json!(interpolated_variance(&fit.surface).unwrap());
         oracle["checks"] = checks(&chain, &fit).unwrap();
         oracle["carry"] = pricing::carry(fit.surface.carry());
         oracle["pricing"] = pricing::queries(e, 102.5).unwrap();

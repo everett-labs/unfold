@@ -387,11 +387,90 @@ class InterpolationTests(unittest.TestCase):
             view.iv(-1)
 
 
+class ModelFreeVarianceTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.surface = unfold(read("syn_american_discrete_div.json")["input"]).surface
+        first, second = cls.surface.expiries[:2]
+        cls.views = (
+            first,
+            cls.surface.interpolate_expiry(first.maturity),
+            cls.surface.interpolate_expiry((first.maturity + second.maturity) / 2),
+            cls.surface.interpolate_expiry(first.maturity / 2),
+        )
+
+    def test_quoted_span_and_frozen_results(self):
+        first, listed, blended, short = self.views
+        low, high = first.quoted_strike_range
+        for view in (first, listed):
+            mf = view.model_free_variance()
+            self.assertIsInstance(mf, unfold_py.ModelFreeVariance)
+            self.assertEqual(mf.variance, first.model_free_variance().variance)
+            b = mf.breakdown
+            self.assertIsInstance(b, unfold_py.VarianceBreakdown)
+            self.assertEqual(b.quoted, view.model_free_variance_in(low=low, high=high))
+            self.assertEqual(b.left_tail, view.model_free_variance_in(high=low))
+            self.assertEqual(b.right_tail, view.model_free_variance_in(low=high))
+            self.assertEqual(mf.variance, b.left_tail + b.quoted + b.right_tail)
+            self.assertEqual(mf.quoted_vol, math.sqrt(b.quoted))
+            self.assertEqual(mf.tail_share, (b.left_tail + b.right_tail) / mf.variance)
+            with self.assertRaises(AttributeError):
+                mf.vol = 0
+            with self.assertRaises(AttributeError):
+                b.quoted = 0
+        for view in (blended, short):
+            mf = view.model_free_variance()
+            self.assertIsNone(mf.breakdown)
+            self.assertIsNone(mf.quoted_vol)
+            self.assertIsNone(mf.tail_share)
+
+    def test_strike_contributions(self):
+        for view in self.views:
+            mf = view.model_free_variance()
+            self.assertGreater(mf.variance, 0)
+            self.assertEqual(mf.vol, math.sqrt(mf.variance))
+            part = view.model_free_variance_in
+            self.assertAlmostEqual(part(), mf.variance, delta=1e-14)
+            self.assertEqual(part(low=0), part())
+            self.assertEqual(part(high=0), 0)
+            self.assertEqual(part(view.forward, view.forward), 0)
+            lo, hi = 0.9 * view.forward, 1.1 * view.forward
+            total = part(high=lo) + part(low=lo, high=hi) + part(low=hi)
+            self.assertAlmostEqual(total, mf.variance, delta=1e-14)
+
+    def test_invalid_bounds(self):
+        for view in self.views:
+            part = view.model_free_variance_in
+            for key in ("low", "high"):
+                for value in (-1, math.nan, math.inf, -math.inf):
+                    with self.assertRaises(InvalidInputError):
+                        part(**{key: value})
+                for value in (True, False, "1", []):
+                    with self.assertRaises(TypeError):
+                        part(**{key: value})
+            with self.assertRaises(InvalidInputError):
+                part(110, 90)
+            # Distinct positive strikes round to the same positive forward ratio.
+            lo, hi = 100 * math.ulp(0.0), 101 * math.ulp(0.0)
+            self.assertEqual(lo / view.forward, hi / view.forward)
+            self.assertGreater(lo / view.forward, 0)
+            with self.assertRaises(InvalidInputError):
+                part(lo, hi)
+
+
 def expiry_queries(expiry):
     strike = expiry.forward * 1.05
     dist = expiry.distribution
     moments = dist.moments()
+    mf = expiry.model_free_variance()
+    b = mf.breakdown
     return (
+        mf.variance,
+        mf.vol,
+        mf.quoted_vol,
+        mf.tail_share,
+        None if b is None else (b.quoted, b.left_tail, b.right_tail),
+        expiry.model_free_variance_in(high=strike),
         expiry.price("put", strike),
         expiry.european_price("put", strike),
         expiry.early_exercise_premium("put", strike),

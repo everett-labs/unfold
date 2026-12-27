@@ -20,27 +20,35 @@ export function nativeReference() {
 }
 
 function snapshotCases(native) {
-  const { input, pricing, values, strike, carry, restore } = native;
+  const { input, pricing, values, strike, carry, restore, interpolatedVariance } = native;
   const expiries = [{ label: null, maturity: input.expiries[0].maturity, pricing, values }];
-  return [{ file: "Quick start", input, carry, restore, expiries, strike }, ...native.fixtures];
+  return [{ file: "Quick start", input, carry, restore, expiries, strike, interpolatedVariance }, ...native.fixtures];
+}
+
+export function variancePoints(item) {
+  return item.interpolatedVariance.map(({ maturity, delivery }) => ({ maturity, delivery }));
 }
 
 export function snapshotInputs(native) {
-  return snapshotCases(native).map(({ input, expiries, restore, strike }) => ({
-    input, snapshot: structuredClone(restore.snapshot),
-    strikes: expiries.map(e => strike ?? e.values.forward),
-    points: expiries.map(e => e.pricing.point),
-  }));
+  return snapshotCases(native).map(item => {
+    const { input, expiries, restore, strike } = item;
+    return {
+      input, snapshot: structuredClone(restore.snapshot),
+      strikes: expiries.map(e => strike ?? e.values.forward),
+      points: expiries.map(e => e.pricing.point),
+      variancePoints: variancePoints(item),
+    };
+  });
 }
 
 export function compareSnapshots(actual, native, runtime) {
   const cases = snapshotCases(native);
   assert.equal(actual.length, cases.length);
-  cases.forEach(({ file, carry, expiries, restore }, i) => {
+  cases.forEach(({ file, carry, expiries, restore, interpolatedVariance }, i) => {
     const label = runtime + " " + file;
     const { snapshot, ...queries } = actual[i];
     assert.deepEqual(snapshot, restore.snapshot, label + " snapshot");
-    checkNative(queries, { carry, expiries, audit: restore.audit, score: restore.score }, label);
+    checkNative(queries, { carry, expiries, interpolatedVariance, audit: restore.audit, score: restore.score }, label);
   });
   assert.ok(actual.some(({ audit }) => audit.american_calendar?.comparisons > 0),
     runtime + " restored audits ran no American calendar comparisons");
@@ -51,12 +59,23 @@ export function compareSnapshots(actual, native, runtime) {
 export async function collect({ input, strike, fixtures, rejected, sparse, pricing, interpolationInputs, snapshots }) {
   const { init, unfold, surfaceFromSnapshot, auditSurface, scoreQuotes, call, put, UnfoldError } = await import("@everett-labs/unfold-js");
   await Promise.all([init(), init()]);
+  function variance(e) {
+    const f = e.forward();
+    return {
+      modelFreeVariance: e.modelFreeVariance(),
+      modelFreeVarianceIn: {
+        puts: e.modelFreeVarianceIn({ high: f }),
+        central: e.modelFreeVarianceIn({ low: 0.9 * f, high: 1.1 * f }),
+        full: e.modelFreeVarianceIn(),
+      },
+    };
+  }
   function values(e, k) {
     const forward = e.forward();
     const [call, put] = e.prices([["call", k], ["put", k]]);
     const d = e.distribution();
     return {
-      forward, zeroRate: e.zeroRate(), atmIv: e.atmIv(), call, put, iv: e.iv(k),
+      variance: variance(e), forward, zeroRate: e.zeroRate(), atmIv: e.atmIv(), call, put, iv: e.iv(k),
       quotedStrikeRange: e.quotedStrikeRange(), quotedMass: d.quotedMass(),
       totalVariance: e.totalVariance(k), density: d.density(forward), cdf90: d.cdf(90),
       probAbove: d.probAbove(k), central: d.normalized().probBetween(0.9, 1.1),
@@ -93,9 +112,12 @@ export async function collect({ input, strike, fixtures, rejected, sparse, prici
       atmTotalVariance: expiry.atmTotalVariance(), ivSmoothed: expiry.ivSmoothed(point.strike),
     };
   }
-  function readSurface(surface, strikes, points) {
+  function readSurface(surface, strikes, points, variancePoints) {
     return {
       carry: surface.carry(),
+      interpolatedVariance: variancePoints.map(({ maturity, delivery }) => ({
+        maturity, delivery, variance: variance(surface.interpolateExpiry(maturity, { delivery })),
+      })),
       expiries: surface.expiries().map((expiry, i) => ({
         label: expiry.label(), maturity: expiry.maturity(),
         pricing: queries(expiry, points[i]), values: values(expiry, strikes[i]),
@@ -103,11 +125,11 @@ export async function collect({ input, strike, fixtures, rejected, sparse, prici
     };
   }
   if (snapshots) {
-    return snapshots.map(({ input, snapshot, strikes, points }) => {
+    return snapshots.map(({ input, snapshot, strikes, points, variancePoints }) => {
       const surface = surfaceFromSnapshot(snapshot);
       try {
         return {
-          ...readSurface(surface, strikes, points), snapshot: surface.toSnapshot(),
+          ...readSurface(surface, strikes, points, variancePoints), snapshot: surface.toSnapshot(),
           audit: auditSurface(surface, { chain: input }), score: scoreQuotes(surface, input),
         };
       } finally {
@@ -134,6 +156,7 @@ export async function collect({ input, strike, fixtures, rejected, sparse, prici
   });
   const normalized = e.pricer().normalized();
   const log = e.pricer().logMoneyness();
+  const listed = fit.surface.interpolateExpiry(e.maturity());
   const errors = {
     zeroMaturity: attempt(() => fit.surface.carry().interpolate(0)),
     nanMaturity: attempt(() => fit.surface.interpolateExpiry(NaN)),
@@ -177,6 +200,10 @@ export async function collect({ input, strike, fixtures, rejected, sparse, prici
     negativeZeroIv: attempt(() => e.iv(-0)),
     nanIv: attempt(() => e.iv(NaN)),
     badVariance: attempt(() => e.totalVariance(-1)),
+    negativeVarianceLow: attempt(() => e.modelFreeVarianceIn({ low: -1 })),
+    negativeVarianceHigh: attempt(() => listed.modelFreeVarianceIn({ high: -1 })),
+    reversedVariance: attempt(() => e.modelFreeVarianceIn({ low: 110, high: 90 })),
+    reversedListedVariance: attempt(() => listed.modelFreeVarianceIn({ low: 110, high: 90 })),
     tinyStrike: attempt(() => e.iv(Number.MIN_VALUE)),
   };
   // These malformed JS values have no typed equivalent in the Rust API.
@@ -332,7 +359,7 @@ export async function collect({ input, strike, fixtures, rejected, sparse, prici
       quotes: f.diagnostics.n_quotes, evaluated: f.diagnostics.quote_fit.n_evaluated_quotes,
     };
   }
-  const scenarioResults = fixtures.map(({ input, expiries }) => {
+  const scenarioResults = fixtures.map(({ input, expiries, interpolatedVariance }) => {
     const f = unfold(input);
     try {
       for (const expiry of f.surface.expiries()) {
@@ -343,7 +370,8 @@ export async function collect({ input, strike, fixtures, rejected, sparse, prici
       }
       return {
         ...summary(f),
-        ...readSurface(f.surface, expiries.map(e => e.values.forward), expiries.map(e => e.pricing.point)),
+        ...readSurface(f.surface, expiries.map(e => e.values.forward),
+          expiries.map(e => e.pricing.point), interpolatedVariance),
       };
     } finally {
       f.free();
@@ -488,9 +516,12 @@ export function compare(actual, native) {
   assert.equal(actual.fixtures.length, native.fixtures.length);
   comparePricing(actual, native);
   let count = 0;
+  let interpolated = 0;
   for (const [i, { file, expiries, input }] of native.fixtures.entries()) {
     const result = actual.fixtures[i];
     checkSummary(result, native.fixtures[i], file);
+    interpolated += result.interpolatedVariance.length;
+    compareInterpolation(result.interpolatedVariance, native.fixtures[i].interpolatedVariance, file + ".interpolatedVariance");
     assert.equal(result.expiries.length, expiries.length, file);
     for (const [j, { label, maturity, values }] of expiries.entries()) {
       count++;
@@ -513,5 +544,5 @@ export function compare(actual, native) {
   }
   const specs = new Set(actual.fixtures.map(item => JSON.stringify(item.spec)));
   assert.equal(specs.size, 7, "All supported contract combinations should be covered");
-  console.log(`Wasm passed against Rust ${native.target} · ${count} expiries · ${Object.keys(native.checks.errors).length} Rust errors · ${Object.keys(boundary).length} input checks`);
+  console.log(`Wasm passed against Rust ${native.target} · ${count} expiries · ${interpolated} interpolated variance queries · ${Object.keys(native.checks.errors).length} Rust errors · ${Object.keys(boundary).length} input checks`);
 }

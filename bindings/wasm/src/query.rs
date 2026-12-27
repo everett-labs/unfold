@@ -21,9 +21,11 @@ use serde::Serialize;
 use unfold_bindings::CarryPoint;
 use unfold_bindings::Coordinate;
 use unfold_bindings::Failure;
+use unfold_bindings::ModelFreeVariance;
 use unfold_bindings::OwnedCarryQuery;
 use unfold_bindings::Restriction;
 use unfold_bindings::evaluate;
+use unfold_bindings::strike_bounds;
 use unfold_core::Expiry;
 use unfold_core::InterpolatedExpiry;
 use unfold_core::OptionKind;
@@ -44,6 +46,8 @@ enum Operation {
     Iv(f64),
     IvSmoothed(f64),
     TotalVariance(f64),
+    ModelFreeVariance,
+    ModelFreeVarianceIn(Option<f64>, Option<f64>),
     Distribution(Coordinate, Option<Restriction>, Probability),
     Condition(Coordinate, Option<Restriction>, Option<f64>, Option<f64>),
     Evaluate {
@@ -58,6 +62,8 @@ pub(super) enum InterpolatedOperation {
     Summary,
     EuropeanPrice(OptionKind, f64),
     Iv(f64),
+    ModelFreeVariance,
+    ModelFreeVarianceIn(Option<f64>, Option<f64>),
     Distribution(Coordinate, Option<Restriction>, Probability),
     Condition(Coordinate, Option<Restriction>, Option<f64>, Option<f64>),
 }
@@ -197,6 +203,12 @@ impl CachedSurface {
                     }
                 }
                 Operation::Iv(k) => encode(e.iv(k)?),
+                Operation::ModelFreeVariance => {
+                    encode(ModelFreeVariance::from(e.model_free_variance()?))
+                }
+                Operation::ModelFreeVarianceIn(low, high) => {
+                    encode(e.model_free_variance_in(strike_bounds(low, high))?)
+                }
                 Operation::IvSmoothed(k) => encode(e.iv_smoothed(k)?),
                 Operation::TotalVariance(k) => encode(e.total_variance(k)?),
                 Operation::Evaluate { strikes, fields } => encode(evaluate(e, &strikes, &fields)?),
@@ -238,6 +250,12 @@ impl CachedSurface {
                     encode(interp.european_price(kind, k)?)
                 }
                 InterpolatedOperation::Iv(k) => encode(interp.iv(k)?),
+                InterpolatedOperation::ModelFreeVariance => {
+                    encode(ModelFreeVariance::from(interp.model_free_variance()?))
+                }
+                InterpolatedOperation::ModelFreeVarianceIn(low, high) => {
+                    encode(interp.model_free_variance_in(strike_bounds(low, high))?)
+                }
                 InterpolatedOperation::Distribution(coordinate, bounds, op) => {
                     let d = coordinate.distribution_of(
                         interp.distribution(),

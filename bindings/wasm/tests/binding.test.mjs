@@ -428,6 +428,94 @@ test("tree validation happens at construction and never truncates or changes a l
   }
 });
 
+function varianceViews(surface) {
+  const [first, second] = surface.expiries();
+  return [
+    first,
+    surface.interpolateExpiry(first.maturity()),
+    surface.interpolateExpiry((first.maturity() + second.maturity()) / 2),
+    surface.interpolateExpiry(first.maturity() / 2),
+  ];
+}
+
+test("model-free variance splits the quoted span only at listed maturities", async t => {
+  await init();
+  const fit = unfold(native.interpolationInputs.spot);
+  t.after(fit.free);
+  const [first, listed, blended, short] = varianceViews(fit.surface);
+  const [low, high] = first.quotedStrikeRange();
+  const mf = first.modelFreeVariance();
+  assert.deepEqual(listed.modelFreeVariance(), mf);
+  assert.deepEqual(mf.breakdown, {
+    quoted: first.modelFreeVarianceIn({ low, high }),
+    left_tail: first.modelFreeVarianceIn({ high: low }),
+    right_tail: first.modelFreeVarianceIn({ low: high }),
+  });
+  const { quoted, left_tail, right_tail } = mf.breakdown;
+  assert.equal(mf.variance, left_tail + quoted + right_tail);
+  assert.equal(mf.quoted_vol, Math.sqrt(quoted));
+  assert.equal(mf.tail_share, (left_tail + right_tail) / mf.variance);
+  for (const e of [blended, short]) {
+    const value = e.modelFreeVariance();
+    assert.equal(value.breakdown, null);
+    assert.equal(value.quoted_vol, null);
+    assert.equal(value.tail_share, null);
+  }
+});
+
+test("variance ranges partition the full result and copied data survives release", async t => {
+  await init();
+  const fit = unfold(native.interpolationInputs.spot);
+  t.after(fit.free);
+  const views = varianceViews(fit.surface);
+  const results = views.map(e => {
+    const mf = e.modelFreeVariance();
+    const part = e.modelFreeVarianceIn;
+    assert.ok(mf.variance > 0);
+    assert.equal(mf.vol, Math.sqrt(mf.variance));
+    close(part(), mf.variance, "unbounded", 1e-14);
+    assert.equal(part({ low: undefined, high: undefined }), part());
+    assert.equal(part({ low: 0 }), part());
+    assert.equal(part({ high: 0 }), 0);
+    const low = e.forward() * 0.9, high = e.forward() * 1.1;
+    assert.equal(part({ low, high: low }), 0);
+    const sum = part({ high: low }) + part({ low, high }) + part({ low: high });
+    close(sum, mf.variance, "partition", 1e-14);
+    return mf;
+  });
+  const expected = structuredClone(results);
+  results[0].breakdown.quoted = -1;
+  assert.deepEqual(views[0].modelFreeVariance(), expected[0]);
+  results[0] = views[0].modelFreeVariance();
+  fit.free();
+  assert.deepEqual(results, expected);
+  for (const e of views) {
+    assert.throws(() => e.modelFreeVariance(), ReferenceError);
+    assert.throws(() => e.modelFreeVarianceIn(), ReferenceError);
+  }
+});
+
+test("variance bounds reject malformed objects, invalid strikes and collapsed ratios", async t => {
+  await init();
+  const fit = unfold(native.interpolationInputs.spot);
+  t.after(fit.free);
+  for (const e of varianceViews(fit.surface)) {
+    const part = e.modelFreeVarianceIn;
+    for (const bounds of [null, 1, [], { lo: 90 }, { typo: undefined }, { [Symbol()]: 1 },
+                          { low: 110, high: 90 }]) {
+      assert.throws(() => part(bounds), invalidInput);
+    }
+    for (const value of [null, true, false, "1", -1, NaN, Infinity, -Infinity]) {
+      assert.throws(() => part({ low: value }), invalidInput);
+      assert.throws(() => part({ high: value }), invalidInput);
+    }
+    const low = 100 * Number.MIN_VALUE, high = 101 * Number.MIN_VALUE;
+    assert.equal(low / e.forward(), high / e.forward());
+    assert.ok(low / e.forward() > 0);
+    assert.throws(() => part({ low, high }), invalidInput);
+  }
+});
+
 test("conditional views validate bounds and preserve typed grid order", async () => {
   await init();
   const fit = unfold(input);
@@ -495,6 +583,7 @@ function snapshotQueries(surface, chain, perturbed) {
         premium: e.earlyExercisePremium("put", k),
         tree: e.pricer({ min_tree_steps: 300 }).price("put", k),
         iv: e.iv(k), smoothed: e.ivSmoothed(k),
+        variance: e.modelFreeVariance(), partial: e.modelFreeVarianceIn({ high: k }),
         density: d.density(k), cdf: d.cdf(k), quantile: d.quantile(0.75),
         conditional: d.condition({ low: k }).mean(),
         mean: d.mean(), moments: d.moments(), mode: d.mode(),
