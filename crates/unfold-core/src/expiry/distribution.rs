@@ -35,6 +35,7 @@ use super::Expiry;
 use super::Mixture;
 use super::Ratio;
 use super::Source;
+use crate::OptionKind;
 use crate::Result;
 use crate::UnfoldError;
 use crate::audit::DEFAULT_SHAPE_TOLERANCE;
@@ -117,12 +118,31 @@ pub(super) struct PowerWing {
     weight: f64,
 }
 
+// Weights on the density of X = K/F. The log-return density is x f(x)
+// and sticky-moneyness curvature needs x² f(x).
+#[derive(Clone, Copy)]
+enum DensityWeight {
+    Unit,
+    Ratio,
+    SquaredRatio,
+}
+
 impl PowerWing {
     fn below_log(self, log_x: f64) -> f64 {
         if log_x == f64::NEG_INFINITY {
             return 0.;
         }
         self.weight * (self.k * (log_x - self.log_end)).exp()
+    }
+
+    fn log_density(self, log_x: f64, weight: DensityWeight, mass: f64) -> f64 {
+        let distance = log_x - self.log_end;
+        let power = match weight {
+            DensityWeight::Unit => (self.k - 1.) * distance - self.log_end,
+            DensityWeight::Ratio => self.k * distance,
+            DensityWeight::SquaredRatio => (self.k + 1.) * distance + self.log_end,
+        };
+        self.weight.ln() + self.k.ln() - mass.ln() + power
     }
 
     fn piece(self, low: Ratio, high: Ratio) -> Option<Piece> {
@@ -232,35 +252,91 @@ impl<'a> Contraction<'a> {
     }
 
     fn density(self, x: Ratio, coordinate: Coordinate, condition: Option<Condition>) -> f64 {
-        let density = self.density_at(x, coordinate) / condition.map_or(self.total, |c| c.mass);
+        let weight = match coordinate {
+            Coordinate::LogMoneyness => DensityWeight::Ratio,
+            Coordinate::Normalized | Coordinate::Price => DensityWeight::Unit,
+        };
+        let density = self.density_at(x, weight, condition.map_or(self.total, |c| c.mass));
         match coordinate {
             Coordinate::Price => density / self.forward,
             _ => density,
         }
     }
 
-    fn density_at(self, x: Ratio, coordinate: Coordinate) -> f64 {
+    pub(super) fn strike_slope(self, x: Ratio, kind: OptionKind) -> f64 {
+        let tails = self.tails(x);
+        match kind {
+            OptionKind::Call => -tails.above,
+            OptionKind::Put => tails.below,
+        }
+    }
+
+    pub(super) fn normalized_density(self, x: Ratio) -> f64 {
+        self.density_at(x, DensityWeight::Unit, self.total)
+    }
+
+    pub(super) fn sticky_density(self, x: Ratio) -> f64 {
+        self.density_at(x, DensityWeight::SquaredRatio, self.total)
+    }
+
+    // On the power wing, p - x p' = -x² f(x) / (k + 1). This avoids
+    // cancellation as k approaches zero and works even above the forward.
+    pub(super) fn power_sticky_greeks(self, x: Ratio, kind: OptionKind) -> Option<(f64, f64)> {
+        let log_x = x.0.ln();
+        if log_x > self.wing.log_end {
+            return None;
+        }
+        let (put, gamma) = if self.wing.weight == 0. {
+            (0., 0.)
+        } else {
+            let log_gamma = self
+                .wing
+                .log_density(log_x, DensityWeight::SquaredRatio, self.total);
+            (-(log_gamma - self.wing.k.ln_1p()).exp(), log_gamma.exp())
+        };
+        let delta = match kind {
+            OptionKind::Call => 1. + put,
+            OptionKind::Put => put,
+        };
+        Some((delta, gamma))
+    }
+
+    fn density_at(self, x: Ratio, weight: DensityWeight, mass: f64) -> f64 {
         let log_x = x.0.ln();
         if log_x <= self.wing.log_end {
-            let PowerWing {
-                log_end, k, weight, ..
-            } = self.wing;
-            if weight == 0. {
+            if self.wing.weight == 0. {
                 return 0.;
             }
-            if coordinate == Coordinate::LogMoneyness {
-                return weight * k * (k * (log_x - log_end)).exp();
-            }
-            return weight * k * ((k - 1.) * (log_x - log_end) - log_end).exp();
+            return self.wing.log_density(log_x, weight, mass).exp();
         }
         let z = self.spline_bound(x);
         if !z.0.is_finite() {
             return 0.;
         }
+        let curve = self.expiry.surface.curve(self.expiry.index);
+        let right = curve.breaks()[curve.breaks().len() - 1];
+        if z.0 > right {
+            let call = self.expiry.surface.resolve_zero(curve.right);
+            if call <= 0. || !call.is_finite() {
+                return call;
+            }
+            // The original exponential density can underflow before the
+            // change of variables supplies the factors z and x.
+            let lambda = curve.tails().1;
+            let log_call = call.ln() - lambda * (z.0 - right);
+            let log_factor = match weight {
+                DensityWeight::Unit => -log_x,
+                DensityWeight::Ratio => 0.,
+                DensityWeight::SquaredRatio => log_x,
+            };
+            return (log_call + 2. * lambda.ln() + z.0.ln() + log_factor - self.s.ln() - mass.ln())
+                .exp();
+        }
         let density = self.expiry.density_at(z) * z.0 / self.s;
-        match coordinate {
-            Coordinate::LogMoneyness => density,
-            _ => density / x.0,
+        match weight {
+            DensityWeight::Unit => density / x.0 / mass,
+            DensityWeight::Ratio => density / mass,
+            DensityWeight::SquaredRatio => x.0 * density / mass,
         }
     }
 }
@@ -701,7 +777,7 @@ impl<'a> Expiry<'a> {
         spans.chain(exponential)
     }
 
-    fn density_at(self, Ratio(x): Ratio) -> f64 {
+    pub(super) fn density_at(self, Ratio(x): Ratio) -> f64 {
         let surface = self.surface;
         let curve = surface.curve(self.index);
         let grid = curve.breaks();

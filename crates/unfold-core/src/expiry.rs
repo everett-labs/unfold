@@ -16,6 +16,7 @@
 
 mod delta;
 mod distribution;
+mod greeks;
 mod pricer;
 
 use std::fmt;
@@ -28,6 +29,9 @@ pub use distribution::ModelFreeVariance;
 pub use distribution::Moments;
 pub use distribution::VarianceBreakdown;
 pub(crate) use distribution::resolve_density;
+pub use greeks::BlackGreeks;
+pub use greeks::DualGreeks;
+pub use greeks::SurfaceGreeks;
 pub(crate) use pricer::CalendarPricers;
 pub use pricer::Pricer;
 
@@ -509,8 +513,53 @@ impl<'a> InterpolatedExpiry<'a> {
 
 // Keep the listed and interpolated query APIs identical, including which
 // strict IV implementation is used for the final strike.
-macro_rules! delta_queries {
+macro_rules! expiry_queries {
     ($this:ident, $source:expr, $surface:expr) => {
+        fn greek_scale(&$this, basis: DeltaBasis) -> Result<crate::black::GreekScale> {
+            greeks::scale(
+                basis, $surface, $this.forward(), $this.discount_factor(),
+                $this.prepaid_forward(), $this.zero_rate(), $this.implied_yield(),
+            )
+        }
+
+        /// European-equivalent Black Greeks on the undiscounted forward basis.
+        /// See [`Self::black_greeks_with`] for strike and IV requirements.
+        pub fn black_greeks(&self, kind: OptionKind, strike: f64) -> Result<Option<BlackGreeks>> {
+            self.black_greeks_with(kind, strike, DeltaBasis::Forward)
+        }
+
+        /// Fixed-volatility [`BlackGreeks`] at the strict [IV](Self::iv).
+        /// Returns `None` when that IV is unavailable. Unsupported bases are
+        /// rejected before checking the strike or looking up IV.
+        pub fn black_greeks_with(
+            &$this, kind: OptionKind, strike: f64, basis: DeltaBasis,
+        ) -> Result<Option<BlackGreeks>> {
+            let scale = $this.greek_scale(basis)?;
+            let Some(iv) = $this.iv(strike)? else { return Ok(None) };
+            greeks::black(scale, kind, strike, $this.forward(), $this.maturity(), iv).map(Some)
+        }
+
+        /// Sticky-moneyness [`SurfaceGreeks`] on the undiscounted forward basis.
+        pub fn surface_greeks(&self, kind: OptionKind, strike: f64) -> Result<SurfaceGreeks> {
+            self.surface_greeks_with(kind, strike, DeltaBasis::Forward)
+        }
+
+        /// Differentiate the European-equivalent curve at fixed shape in K/F.
+        /// Requires a supported basis and a finite positive strike and K/F.
+        /// Does not require a resolvable IV.
+        pub fn surface_greeks_with(
+            &$this, kind: OptionKind, strike: f64, basis: DeltaBasis,
+        ) -> Result<SurfaceGreeks> {
+            let scale = $this.greek_scale(basis)?;
+            greeks::surface($source, kind, strike, scale)
+        }
+
+        /// Strike derivatives of [`Self::european_price`] in native premium units.
+        /// Requires a finite positive strike and K/F, even at the zero-strike limit.
+        pub fn dual_greeks(&$this, kind: OptionKind, strike: f64) -> Result<DualGreeks> {
+            greeks::dual($source, kind, strike, $this.prepaid_forward())
+        }
+
         /// Resolve a signed, undiscounted Black forward delta using strict European-equivalent IV.
         /// See [`Self::smile_at_delta_with`] for the supported conventions and error cases.
         pub fn smile_at_delta(&self, kind: OptionKind, delta: f64) -> Result<Option<DeltaPoint>> {
@@ -562,9 +611,9 @@ macro_rules! delta_queries {
 }
 
 impl Expiry<'_> {
-    delta_queries!(self, Source::Mixture(Mixture::Fitted(*self)), self.surface);
+    expiry_queries!(self, Source::Mixture(Mixture::Fitted(*self)), self.surface);
 }
 
 impl InterpolatedExpiry<'_> {
-    delta_queries!(self, self.source, self.representative().surface);
+    expiry_queries!(self, self.source, self.representative().surface);
 }

@@ -30,7 +30,8 @@ use crate::black::norm_cdf_inv;
 use crate::black::norm_pdf;
 use crate::validation::positive;
 
-/// Underlying coordinate and discounting convention for Delta queries.
+/// Underlying coordinate and discounting convention for Delta queries, Black Greeks, and
+/// sticky-moneyness surface Greeks.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum DeltaBasis {
