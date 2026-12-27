@@ -136,21 +136,128 @@ fn endpoint_membership_uses_the_active_coordinate() -> Result<()> {
         assert!(closed.density(x) > 0.);
         // Both neighbors exponentiate to 1.
         assert!(open.log_returns().density(1e-17) > 0.);
+        let chained = open.log_returns().condition(1e-17..)?;
+        assert_eq!(chained.normalized().density(1.), 0.);
+        assert_eq!(chained.density(5e-18), 0.);
+        assert!(chained.density(1e-17) > 0.);
+        let repeated = chained.normalized().condition((Excluded(1.), Unbounded))?;
+        assert!(repeated.log_returns().density(1e-17) > 0.);
         assert_eq!(closed.log_returns().density(1e-17), 0.);
         assert!(source.condition(..x)?.log_returns().density(-1e-17) > 0.);
         assert_eq!(source.condition(x..)?.log_returns().density(-1e-17), 0.);
     }
     let tail = d.condition(3.0..)?.log_returns();
     let z = 3.0_f64.ln();
+    assert_eq!(tail.cdf(z), 0.);
     assert!(tail.condition(z..z).is_err());
     assert!(tail.condition(..z).is_err());
     tail.condition(z..3.01_f64.ln())?;
 
     let log = 3.06_f64.ln();
-    assert!(d.condition(..=3.06)?.log_returns().density(log) > 0.);
+    let left = d.condition(..=3.06)?.log_returns();
+    assert!(left.density(log) > 0.);
+    assert_eq!(left.prob_above(log), 0.);
     let chained = d.condition(..3.06)?.condition(1.0..=3.06)?;
     assert_eq!(chained.log_returns().density(log), 0.);
     assert!(chained.condition(..1.).is_err());
+    Ok(())
+}
+
+#[test]
+fn distinct_ratios_can_share_one_log_quantile() -> Result<()> {
+    let surface = event()?;
+    let d = surface.expiry(0).unwrap().distribution().normalized();
+    let narrow = d.condition(3.0..=3.0000000000000004)?.log_returns();
+    let q = narrow.quantile(0.99).unwrap();
+    assert_eq!(q, 3.0_f64.ln());
+    let below = f64::from_bits(q.to_bits() - 1);
+    assert_eq!(narrow.cdf(below), 0.);
+    assert_eq!(narrow.prob_between(below, q), 1.);
+    assert_eq!(narrow.cdf(q), 1.);
+    assert_eq!(narrow.prob_above(q), 0.);
+    assert!(narrow.density(q) > 0.);
+    Ok(())
+}
+
+#[test]
+fn conditioned_endpoints_keep_their_input_precision() -> Result<()> {
+    let surface = event()?;
+    let price = surface.expiry(0).unwrap().distribution();
+    let log = price.log_returns();
+    for (view, x) in [
+        (log, 0.1_f64),
+        (log, 0.01),
+        (price, 105.),
+        (price.normalized(), 1.05),
+    ] {
+        let below = f64::from_bits(x.to_bits() - 1);
+        let above = f64::from_bits(x.to_bits() + 1);
+        let right = view.condition(x..)?;
+        let left = view.condition(..=x)?;
+        assert!(view.density(x) > 0.);
+        assert_abs_diff_eq!(
+            right.density(x),
+            view.density(x) / view.prob_above(x),
+            epsilon = 1e-9
+        );
+        assert_abs_diff_eq!(
+            left.density(x),
+            view.density(x) / view.cdf(x),
+            epsilon = 1e-9
+        );
+        assert_eq!(right.density(below), 0.);
+        assert_eq!(left.density(above), 0.);
+        assert_eq!(right.cdf(x), 0.);
+        assert_eq!(left.prob_above(x), 0.);
+        assert_eq!(right.quantile(0.), None);
+        assert_eq!(left.quantile(1.), None);
+        assert!(right.quantile(1e-20).unwrap() >= x);
+        assert!(left.quantile(1. - f64::EPSILON).unwrap() <= x);
+        let open = view.condition((Excluded(x), Unbounded))?;
+        assert_eq!(open.density(x), 0.);
+        assert!(open.density(above) > 0.);
+        assert_eq!(view.condition(..x)?.density(x), 0.);
+    }
+    Ok(())
+}
+
+#[test]
+fn chained_bounds_distinguish_neighbors_with_the_same_ratio() -> Result<()> {
+    let surface = event()?;
+    let log = surface.expiry(0).unwrap().distribution().log_returns();
+    let x = 0.1_f64;
+    let next = f64::from_bits(x.to_bits() + 1);
+    assert_eq!(x.exp(), next.exp());
+    let lower = log.condition(x..)?;
+    for closed in [
+        log.condition(x..=0.3)?,
+        lower.condition(..=0.3)?,
+        lower
+            .normalized()
+            .condition(x.exp()..)?
+            .log_returns()
+            .condition(..=0.3)?,
+    ] {
+        assert!(closed.density(x) > 0.);
+        assert!(closed.density(0.3) > 0.);
+        assert_eq!(closed.prob_between(x, 0.3), 1.);
+        let open = closed.condition((Excluded(x), Excluded(0.3)))?;
+        assert_eq!(open.density(x), 0.);
+        assert_eq!(open.density(0.3), 0.);
+        assert!(open.density(next) > 0.);
+        let tighter = open.condition(next..)?;
+        assert_eq!(tighter.density(x), 0.);
+        assert!(tighter.density(next) > 0.);
+    }
+    Ok(())
+}
+
+#[test]
+fn conditioned_modes_respect_closed_log_bounds() -> Result<()> {
+    let surface = unfold(&load_fixture("syn_american_discrete_div"))?.surface;
+    let log = surface.expiry(0).unwrap().distribution().log_returns();
+    assert_eq!(log.condition(0.01..)?.mode()?, Some(0.01));
+    assert_eq!(log.condition(..=-0.01)?.mode()?, Some(-0.01));
     Ok(())
 }
 
@@ -389,6 +496,9 @@ fn log_density_can_peak_inside_the_exponential_wing() -> Result<()> {
         10f64.ln(),
         epsilon = 1e-12
     );
+    let open = tail.condition(..10.000000000000002)?.log_returns();
+    assert_eq!(open.density(10f64.ln()), 0.);
+    assert_eq!(open.mode()?, None);
     let blend = surface
         .interpolate_expiry(0.04)?
         .distribution()

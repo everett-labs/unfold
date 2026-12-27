@@ -46,7 +46,7 @@ pub fn quote_selection(surface: &unfold_core::Surface) -> &'static str {
 }
 
 /// Coordinate changes on a borrowed distribution survive across binding calls.
-#[derive(Clone, Copy, serde::Deserialize)]
+#[derive(Clone, Copy, PartialEq, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub enum Coordinate {
     Price,
@@ -54,28 +54,46 @@ pub enum Coordinate {
     LogReturns,
 }
 
-/// Price bounds stay in their original units until a ratio or log view
-/// tightens them. Log bounds are stored as ratios to avoid repeated exp/ln.
-#[derive(Clone, Copy, serde::Serialize, serde::Deserialize)]
-pub enum Restriction {
-    Price(Option<f64>, Option<f64>),
-    Normalized(Option<f64>, Option<f64>),
+/// Each end can come from a different view after successive conditions.
+#[derive(Clone, Copy, Default, serde::Serialize, serde::Deserialize)]
+pub struct Restriction {
+    low: Option<Endpoint>,
+    high: Option<Endpoint>,
 }
 
-impl Restriction {
-    fn endpoints(self, coordinate: Coordinate, forward: f64) -> (Option<f64>, Option<f64>) {
-        match (self, coordinate) {
-            (Self::Price(a, b), Coordinate::Price) => (a, b),
-            (Self::Price(a, b), _) => (a.map(|x| x / forward), b.map(|x| x / forward)),
-            (Self::Normalized(a, b), Coordinate::Price) => {
-                (a.map(|x| x * forward), b.map(|x| x * forward))
-            }
-            (Self::Normalized(a, b), _) => (a, b),
+#[derive(Clone, Copy, serde::Serialize, serde::Deserialize)]
+struct Endpoint {
+    coordinate: Coordinate,
+    value: f64,
+}
+
+impl Endpoint {
+    fn display(self, coordinate: Coordinate, forward: f64) -> f64 {
+        if self.coordinate == coordinate {
+            return self.value;
+        }
+        let ratio = match self.coordinate {
+            Coordinate::Price => self.value / forward,
+            Coordinate::Normalized => self.value,
+            Coordinate::LogReturns => self.value.exp(),
+        };
+        match coordinate {
+            Coordinate::Price => ratio * forward,
+            Coordinate::Normalized => ratio,
+            Coordinate::LogReturns => ratio.ln(),
         }
     }
 }
 
 impl Coordinate {
+    fn view(self, base: unfold_core::Distribution<'_>) -> unfold_core::Distribution<'_> {
+        match self {
+            Self::Price => base,
+            Self::Normalized => base.normalized(),
+            Self::LogReturns => base.log_returns(),
+        }
+    }
+
     pub fn distribution(
         self,
         expiry: unfold_core::Expiry<'_>,
@@ -90,21 +108,28 @@ impl Coordinate {
         forward: f64,
         restriction: Option<Restriction>,
     ) -> unfold_core::Result<unfold_core::Distribution<'_>> {
-        let base = match self {
-            Self::Price => price,
-            Self::Normalized | Self::LogReturns => price.normalized(),
+        let Some(r) = restriction else {
+            return Ok(self.view(price));
         };
-        let view = match restriction {
-            None => base,
-            Some(r) => {
-                let (lo, hi) = r.endpoints(self, forward);
-                base.condition(bounds(lo, hi))?
+        if r.low.is_none() && r.high.is_none() {
+            return self.view(price).condition(..);
+        }
+        if self == Self::Price {
+            let price_value = |end: Endpoint| end.display(self, forward);
+            return price.condition(bounds(r.low.map(price_value), r.high.map(price_value)));
+        }
+        // Apply each endpoint in its original units before selecting the output view.
+        let mut view = price;
+        // Apply ratios last so distinct ratios with the same logarithm stay distinct.
+        for coordinate in [Self::Price, Self::LogReturns, Self::Normalized] {
+            let select = |end: Endpoint| (end.coordinate == coordinate).then_some(end.value);
+            let low = r.low.and_then(select);
+            let high = r.high.and_then(select);
+            if low.is_some() || high.is_some() {
+                view = coordinate.view(view).condition(bounds(low, high))?;
             }
-        };
-        Ok(match self {
-            Self::LogReturns => view.log_returns(),
-            _ => view,
-        })
+        }
+        Ok(self.view(view))
     }
 
     pub fn condition(
@@ -129,27 +154,24 @@ impl Coordinate {
         // infinity, or an unrepresentable coordinate conversion.
         self.distribution_of(price, forward, previous)?
             .condition(bounds(low, high))?;
-        let (start, end) = previous
-            .map(|r| r.endpoints(self, forward))
-            .unwrap_or_default();
-        // Match core's exact endpoint projection before applying exp.
-        let endpoint = |value: f64| match self {
-            Self::LogReturns => [start, end]
-                .into_iter()
-                .flatten()
-                .find(|x| x.ln() == value)
-                .unwrap_or_else(|| value.exp()),
-            _ => value,
-        };
-        let lo = start
-            .into_iter()
-            .chain(low.map(endpoint))
-            .filter(|x| *x > 0.)
-            .reduce(f64::max);
-        let hi = end.into_iter().chain(high.map(endpoint)).reduce(f64::min);
-        Ok(match self {
-            Self::Price => Restriction::Price(lo, hi),
-            Self::Normalized | Self::LogReturns => Restriction::Normalized(lo, hi),
+        let previous = previous.unwrap_or_default();
+        let intersect =
+            |old: Option<Endpoint>, new: Option<f64>, tighter: fn(f64, f64) -> bool| match new {
+                Some(value) if old.is_none_or(|end| tighter(value, end.display(self, forward))) => {
+                    Some(Endpoint {
+                        coordinate: self,
+                        value,
+                    })
+                }
+                _ => old,
+            };
+        Ok(Restriction {
+            low: intersect(
+                previous.low,
+                low.filter(|&x| self == Self::LogReturns || x > 0.),
+                |x, y| x > y,
+            ),
+            high: intersect(previous.high, high, |x, y| x < y),
         })
     }
 }
@@ -162,4 +184,34 @@ fn bounds(low: Option<f64>, high: Option<f64>) -> (std::ops::Bound<f64>, std::op
         low.map_or(Unbounded, Included),
         high.map_or(Unbounded, Included),
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use unfold_core::ContractSpec;
+    use unfold_core::ExerciseStyle::European;
+    use unfold_core::ExpiryQuotes;
+    use unfold_core::OptionChain;
+    use unfold_core::PremiumStyle::FuturesStyle;
+    use unfold_core::Quote;
+    use unfold_core::unfold;
+
+    use super::Coordinate::LogReturns;
+    use super::Coordinate::Normalized;
+
+    #[test]
+    fn mixed_bounds_survive_rebuilding_the_view() -> unfold_core::Result<()> {
+        let mut book = ExpiryQuotes::new(0.25, vec![Quote::call(100., 3.9, 4.1)]);
+        book.public_forward = Some(100.);
+        let spec = ContractSpec::linear_futures(European, FuturesStyle);
+        let fit = unfold(&OptionChain::new(spec, 0.01, vec![book]))?;
+        let expiry = fit.surface.expiry(0).unwrap();
+        let log = LogReturns.condition(expiry, None, Some(0.1), None)?;
+        let mixed = Normalized.condition(expiry, Some(log), Some(1.), Some(1.3))?;
+        let view = LogReturns.distribution(expiry, Some(mixed))?;
+        assert!(view.density(0.1) > 0.);
+        assert_eq!(view.density(f64::from_bits(0.1_f64.to_bits() - 1)), 0.);
+        assert_eq!(view.normalized().prob_above(1.3), 0.);
+        Ok(())
+    }
 }
