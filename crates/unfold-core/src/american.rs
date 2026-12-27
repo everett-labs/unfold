@@ -170,6 +170,27 @@ impl<'a> TreeMarket<'a> {
 }
 
 impl ExerciseTree {
+    pub(crate) fn continuous_spot(
+        spot: f64,
+        forward: f64,
+        maturity: f64,
+        rate: f64,
+        steps: usize,
+    ) -> Self {
+        TreeInputs {
+            underlying: spot,
+            forward,
+            maturity,
+            rate,
+            yield_rate: rate - (forward / spot).ln() / maturity,
+            dividends: Vec::new(),
+            schedule: None,
+            variance_clock: None,
+            steps: spot_tree_steps(steps, maturity),
+        }
+        .prepare()
+    }
+
     fn from_carry(
         carry: &CarryCurve,
         j: usize,

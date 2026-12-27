@@ -21,6 +21,7 @@ use tests_integration::reference_call;
 use tests_integration::spot::DT;
 use tests_integration::spot::RATE;
 use tests_integration::spot::spot_book;
+use tests_integration::spot::spot_book_at_rate;
 use unfold_core::ConfidenceLevel;
 use unfold_core::ConfidenceReason;
 use unfold_core::ContractSpec;
@@ -1286,6 +1287,100 @@ fn excluded_and_unreliable_futures_ticks_leave_funding_unchanged() -> Result<()>
             rate(&baseline),
             rate(&selected)
         );
+    }
+    Ok(())
+}
+
+#[test]
+fn unanchored_single_expiry_recovers_declared_dividend_from_exercise() -> Result<()> {
+    let ex = 2. * DT;
+    for rate in [0., RATE] {
+        let mut chain = spot_book_at_rate(&[40], &[(2, 1.5)], 0., rate);
+        assert!(chain.spot_ref.is_none());
+        for declaration in [
+            DeclaredDividend::cash(ex, 1.5),
+            DeclaredDividend::date_only(ex),
+        ] {
+            chain.declared_dividends = vec![declaration];
+            for allow_negative in [false, true] {
+                let mut cfg = FitConfig::default();
+                cfg.carry.allow_negative_rates = allow_negative;
+                let fit = unfold_with(&chain, &cfg)?;
+                assert_audit_passed(&fit);
+                let carry = fit.surface.carry();
+                let events = carry.dividends().unwrap();
+                assert_eq!(events.len(), 1, "{rate} {allow_negative} {declaration:?}");
+                assert_eq!(events[0].estimated_time, ex);
+                assert_abs_diff_eq!(events[0].estimated_cash, 1.5, epsilon = chain.tick);
+                assert_abs_diff_eq!(carry.spot().unwrap(), 100., epsilon = chain.tick);
+                let score = &fit.diagnostics.quote_fit;
+                assert!(score.max_outside_ticks < 1., "{score:?}");
+            }
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn unanchored_single_expiry_rejects_cash_without_exercise_evidence() -> Result<()> {
+    for rate in [0., RATE] {
+        for yield_rate in [0., 0.025] {
+            for allow_negative in [false, true] {
+                let mut cfg = FitConfig::default();
+                cfg.carry.allow_negative_rates = allow_negative;
+                let mut chain = spot_book_at_rate(&[40], &[], yield_rate, rate);
+                let baseline = unfold_with(&chain, &cfg)?;
+                assert_audit_passed(&baseline);
+                assert!(baseline.surface.carry().dividends().unwrap().is_empty());
+                for cash in [1.5, 15.] {
+                    chain.declared_dividends = vec![DeclaredDividend::cash(2. * DT, cash)];
+                    let fit = unfold_with(&chain, &cfg)?;
+                    assert_audit_passed(&fit);
+                    assert!(fit.surface.carry().dividends().unwrap().is_empty());
+                    assert_same_discount_and_prices(&baseline, &fit, 0, &[84., 100., 116.])?;
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn unanchored_single_expiry_rejects_wide_spread_time_value() -> Result<()> {
+    let strikes = (0..=16).map(|i| 92.5 + f64::from(i)).collect::<Vec<_>>();
+    // With no carry, American and European prices coincide.
+    let expiry = european_expiry(0.05, 100., 0., 0.30, &strikes, 0.25, 0.);
+    let chain = OptionChain::new(ContractSpec::linear_spot(American), 0.01, vec![expiry]);
+    assert_no_front_dividend(chain, &FitConfig::default())
+}
+
+#[test]
+fn unanchored_single_expiry_rejects_continuous_yield_at_negative_rates() -> Result<()> {
+    let chain = spot_book_at_rate(&[40], &[], 0.03, -0.01);
+    let mut cfg = FitConfig::default();
+    cfg.carry.allow_negative_rates = true;
+    cfg.carry.max_rate = 0.03;
+    assert_no_front_dividend(chain, &cfg)
+}
+
+fn assert_no_front_dividend(mut chain: OptionChain, cfg: &FitConfig) -> Result<()> {
+    assert!(chain.spot_ref.is_none());
+    let baseline = unfold_with(&chain, cfg)?;
+    assert_audit_passed(&baseline);
+    assert!(baseline.surface.carry().dividends().unwrap().is_empty());
+    let ex = 2. * DT;
+    for declaration in [
+        DeclaredDividend::date_only(ex),
+        DeclaredDividend::cash(ex, 0.30),
+        DeclaredDividend::cash(ex, 1.5),
+    ] {
+        chain.declared_dividends = vec![declaration];
+        let fit = unfold_with(&chain, cfg)?;
+        assert_audit_passed(&fit);
+        let events = fit.surface.carry().dividends().unwrap();
+        assert!(events.is_empty(), "{declaration:?}: {events:?}");
+        assert_eq!(fit.diagnostics.quote_fit.max_outside_ticks, 0.);
+        assert_same_discount_and_prices(&baseline, &fit, 0, &[94., 100., 106.])?;
     }
     Ok(())
 }
