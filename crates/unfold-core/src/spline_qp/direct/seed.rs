@@ -304,15 +304,15 @@ fn front_window_unanchored(
     chain: &PreparedChain<'_>,
     forward: f64,
     financing: f64,
+    selected: &[bool],
 ) -> Option<(f64, f64)> {
-    let tick = chain.rows[chain.expiries[0].rows.clone()]
-        .iter()
-        .map(|r| r.tick)
-        .fold(f64::INFINITY, f64::min);
+    let rows = chain.expiries[0].rows.clone().filter(|&i| selected[i]);
+    let tick = rows.clone().map(|i| chain.rows[i].tick).reduce(f64::min)?;
     let edge = |kind: OptionKind| -> Option<(f64, f64)> {
-        let book = chain.rows[chain.expiries[0].rows.clone()]
-            .iter()
-            .filter_map(|r| {
+        let book = rows
+            .clone()
+            .filter_map(|i| {
+                let r = &chain.rows[i];
                 if r.kind != kind || kind.intrinsic(forward, r.strike) < 0.03 * forward {
                     return None;
                 }
@@ -533,6 +533,7 @@ fn crossings(
     raw: &CarryCurve,
     cfg: &CarryConfig,
     books: &[Vec<Parity>],
+    tick: f64,
 ) -> Result<(CarryCurve, Vec<bool>)> {
     let n = raw.f.len();
     let mut f = raw.f.clone();
@@ -578,14 +579,14 @@ fn crossings(
     let front = f[0] * d[0];
     let t0 = raw.times[0];
     let (ac0, _) = CarryCurve::caps(t0);
-    let slack = (0.002 * front).max(4. * chain.min_tick());
+    let slack = (0.002 * front).max(4. * tick);
     let up = (cfg.max_rate * t0).exp().max(ac0);
     let spot = chain
         .spot_ref
         .filter(|&s| {
             n == 1
                 || !support[0]
-                || (s - front > (4. * chain.min_tick()).max(0.003 * s)
+                || (s - front > (4. * tick).max(0.003 * s)
                     && front_window_anchored(chain, &books[0], s, front))
                 || (front <= s * up + slack && s <= front * (0.5 * t0).exp() + slack)
         })
@@ -624,9 +625,10 @@ pub(super) fn spot_seed(
 ) -> Result<Seed> {
     let cfg = &fit_cfg.carry;
     let n = raw.f.len();
-    let tick = chain.min_tick();
+    let selected = quotes::selected_rows(chain, raw, fit_cfg.quote_selection);
+    let tick = book::selected_min_tick(chain, &selected);
     let books = (0..n).map(|j| book::parity(chain, j)).collect::<Vec<_>>();
-    let (pilot, support) = crossings(chain, raw, cfg, &books)?;
+    let (pilot, support) = crossings(chain, raw, cfg, &books, tick)?;
     if cash_policy == CashPolicy::NoPayments {
         let mut forwards = pilot.f;
         let mut discounts = pilot.d;
@@ -756,7 +758,7 @@ pub(super) fn spot_seed(
         }
     } else if n > 1 && support[0] && !cfg.allow_negative_rates {
         if let Some((before, after)) =
-            front_window_unanchored(chain, f[0], cfg.max_rate * pilot.times[0])
+            front_window_unanchored(chain, f[0], cfg.max_rate * pilot.times[0], &selected)
         {
             let front_excess = before * (yield_rate * pilot.times[0]).exp() - after;
             if front_excess > (4. * tick).max(0.0005 * before) {

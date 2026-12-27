@@ -16,11 +16,13 @@
 
 use approx::assert_abs_diff_eq;
 use tests_integration::assert_audit_passed;
+use tests_integration::reference_american_futures;
 use tests_integration::reference_call;
 use tests_integration::spot::DT;
 use tests_integration::spot::RATE;
 use tests_integration::spot::spot_book;
 use unfold_core::ContractSpec;
+use unfold_core::DeclaredDividend;
 use unfold_core::Engine;
 use unfold_core::ErrorKind;
 use unfold_core::ExerciseStyle::American;
@@ -34,6 +36,7 @@ use unfold_core::OptionKind::Put;
 use unfold_core::PremiumStyle::FuturesStyle;
 use unfold_core::PremiumStyle::Upfront;
 use unfold_core::Quote;
+use unfold_core::QuoteSelection;
 use unfold_core::RatePoint;
 use unfold_core::Result;
 use unfold_core::unfold;
@@ -72,7 +75,6 @@ fn european_expiry(
     ExpiryQuotes::new(t, quotes)
 }
 
-// Independent binomial rollback for American upfront futures (zero futures drift).
 fn american_futures_expiry(
     delivery: &str,
     level: f64,
@@ -81,22 +83,10 @@ fn american_futures_expiry(
     half_spread: f64,
 ) -> ExpiryQuotes {
     const DT: f64 = 1. / 800.;
-    let up = (0.20 * DT.sqrt()).exp();
-    let p = 1. / (1. + up);
-    let discount = (-rate * DT).exp();
     let mut quotes = Vec::new();
     for k in (-8..=8).map(|i| level + 2. * f64::from(i)) {
-        for (kind, sign) in [(Call, 1.), (Put, -1.)] {
-            let mut values = vec![0.; steps + 2];
-            for n in (0..=steps).rev() {
-                let mut f = level * up.powi(-(n as i32));
-                for i in 0..=n {
-                    let hold = discount * ((1. - p) * values[i] + p * values[i + 1]);
-                    values[i] = hold.max(sign * (f - k));
-                    f *= up * up;
-                }
-            }
-            let mid = values[0];
+        for kind in [Call, Put] {
+            let mid = reference_american_futures(kind, level, k, rate, 0.20, DT, steps);
             quotes.push(if mid > half_spread + 1e-4 {
                 if kind == Call {
                     Quote::call(k, mid - half_spread, mid + half_spread)
@@ -1083,5 +1073,259 @@ fn anchored_refit_with_american_rate_curve_tracks_anchor_and_curve() -> Result<(
         err_with < 0.006 && err_with < err_without * 0.5,
         "anchored short-end rate did not stabilize with rate_curve: {err_without} -> {err_with}"
     );
+    Ok(())
+}
+
+fn assert_same_discount_and_prices(a: &Fit, b: &Fit, j: usize, strikes: &[f64]) -> Result<()> {
+    assert_abs_diff_eq!(
+        a.surface.carry().discount_factors().unwrap()[j],
+        b.surface.carry().discount_factors().unwrap()[j],
+        epsilon = 1e-12
+    );
+    let a = a.surface.expiry(j).unwrap();
+    let b = b.surface.expiry(j).unwrap();
+    for &k in strikes {
+        assert_abs_diff_eq!(a.price(Call, k)?, b.price(Call, k)?, epsilon = 1e-9);
+    }
+    Ok(())
+}
+
+#[test]
+fn single_and_multi_delivery_unpaired_american_futures_pin_external_curve() -> Result<()> {
+    let spec = ContractSpec::linear_futures(American, Upfront);
+    let unpaired_otm_calls = |delivery: &str, level: f64, rate: f64, years: f64| {
+        let steps = (years * 200.0).round() as usize;
+        let dt = years / steps as f64;
+        let quotes = [0.0, 4.0, 8.0, 12.0, 16.0]
+            .into_iter()
+            .map(|offset| {
+                let k = level + offset;
+                let mid = reference_american_futures(Call, level, k, rate, 0.20, dt, steps);
+                Quote::call(k, (mid - 0.05).max(0.01), mid + 0.05)
+            })
+            .collect();
+        let mut expiry = ExpiryQuotes::new(years, quotes);
+        expiry.delivery = Some(delivery.into());
+        expiry.public_forward = Some(level);
+        expiry
+    };
+
+    // Steep 2% -> 5% external curve on a single delivery with two unpaired expiries:
+    // without Pass-2 curve pinning, initial carry-QP curvature pulls 1Y/2Y ~48bp off.
+    let delivery_a = vec![
+        unpaired_otm_calls("A", 100.0, 0.02, 1.0),
+        unpaired_otm_calls("A", 100.0, 0.05, 2.0),
+    ];
+    let curve = vec![RatePoint::new(1.0, 0.02), RatePoint::new(2.0, 0.05)];
+
+    let mut single_chain = OptionChain::new(spec, 0.01, delivery_a.clone());
+    single_chain.rate_curve = curve.clone();
+    let single = unfold(&single_chain)?;
+    assert_audit_passed(&single);
+
+    let single_rates = single.surface.carry().zero_rates().unwrap();
+    assert_abs_diff_eq!(single_rates[0], 0.02, epsilon = 1e-9);
+    assert_abs_diff_eq!(single_rates[1], 0.05, epsilon = 1e-9);
+
+    // Appending an independent unpaired 3Y delivery B must leave delivery A identical.
+    let mut multi_expiries = delivery_a.clone();
+    multi_expiries.push(unpaired_otm_calls("B", 105.0, 0.05, 3.0));
+    let mut multi_chain = OptionChain::new(spec, 0.01, multi_expiries);
+    multi_chain.rate_curve = curve;
+    let multi = unfold(&multi_chain)?;
+    assert_audit_passed(&multi);
+
+    let strikes = [100., 104., 108., 112., 116.];
+    for j in 0..2 {
+        assert_abs_diff_eq!(
+            single.surface.expiry(j).unwrap().forward(),
+            multi.surface.expiry(j).unwrap().forward(),
+            epsilon = 1e-12
+        );
+        assert_same_discount_and_prices(&single, &multi, j, &strikes)?;
+    }
+
+    // Tight front parity identifies A as a whole. Its unpaired back expiry
+    // keeps the initial carry estimate in both the single- and multi-delivery fits.
+    let tight = american_futures_expiry("A", 100., 0.04, 800, 0.01);
+    single_chain.expiries[0] = tight.clone();
+    multi_chain.expiries[0] = tight;
+    let mixed = unfold(&single_chain)?;
+    let extended = unfold(&multi_chain)?;
+    assert_audit_passed(&mixed);
+    assert_audit_passed(&extended);
+    let back = mixed.surface.carry().zero_rates().unwrap()[1];
+    let extended_back = extended.surface.carry().zero_rates().unwrap()[1];
+    assert!(
+        (back - 0.05).abs() > 1e-4,
+        "back rate pinned to curve: {back}"
+    );
+    assert_abs_diff_eq!(back, extended_back, epsilon = 1e-9);
+    assert_same_discount_and_prices(&mixed, &extended, 1, &strikes)?;
+
+    // Inverted external curve on a single delivery still enforces discount monotonicity.
+    let mut inverted_chain = OptionChain::new(spec, 0.01, delivery_a.clone());
+    inverted_chain.rate_curve = vec![RatePoint::new(1.0, 0.05), RatePoint::new(2.0, 0.02)];
+    let inverted = unfold(&inverted_chain)?;
+    assert_audit_passed(&inverted);
+    let inv_d = inverted.surface.carry().discount_factors().unwrap();
+    assert_abs_diff_eq!(inv_d[0], (-0.05_f64).exp(), epsilon = 1e-9);
+    assert_abs_diff_eq!(inv_d[1], inv_d[0], epsilon = 1e-9);
+
+    // Negative and extreme external curves on a single delivery clamp to legal bounds.
+    for (curve_rate, expected_rate) in [(-0.03, 0.0), (0.50, 0.06)] {
+        let mut clamped_chain = OptionChain::new(spec, 0.01, delivery_a.clone());
+        clamped_chain.rate_curve = vec![
+            RatePoint::new(1.0, curve_rate),
+            RatePoint::new(2.0, curve_rate),
+        ];
+        let clamped = unfold(&clamped_chain)?;
+        assert_audit_passed(&clamped);
+        let rates = clamped.surface.carry().zero_rates().unwrap();
+        assert_abs_diff_eq!(rates[0], expected_rate, epsilon = 1e-9);
+        assert_abs_diff_eq!(rates[1], expected_rate, epsilon = 1e-9);
+    }
+
+    // Negative external curve with explicit opt-in pins to negative zero rates cleanly.
+    let mut neg_cfg = FitConfig::default();
+    neg_cfg.carry.allow_negative_rates = true;
+    let mut neg_chain = OptionChain::new(
+        spec,
+        0.01,
+        vec![
+            unpaired_otm_calls("A", 100.0, -0.02, 1.0),
+            unpaired_otm_calls("A", 100.0, -0.03, 2.0),
+        ],
+    );
+    neg_chain.rate_curve = vec![RatePoint::new(1.0, -0.02), RatePoint::new(2.0, -0.03)];
+    let neg = unfold_with(&neg_chain, &neg_cfg)?;
+    assert_audit_passed(&neg);
+    let neg_r = neg.surface.carry().zero_rates().unwrap();
+    assert_abs_diff_eq!(neg_r[0], -0.02, epsilon = 1e-9);
+    assert_abs_diff_eq!(neg_r[1], -0.03, epsilon = 1e-9);
+
+    Ok(())
+}
+
+#[test]
+fn excluded_and_unreliable_futures_ticks_leave_funding_unchanged() -> Result<()> {
+    let t = 0.1;
+    let forward = 100.;
+    let quote = |kind, k, half: f64| {
+        let mid = reference_american_futures(kind, forward, k, 0.02, 0.25, t / 200., 200);
+        let mut q = Quote::ask_only(kind, k, mid + half);
+        q.bid = Some((mid - half).max(0.05));
+        q
+    };
+    let mut expiry = ExpiryQuotes::new(
+        t,
+        vec![
+            quote(Put, 92., 0.25),
+            quote(Put, 96., 0.25),
+            quote(Call, 100., 0.25),
+            quote(Call, 108., 0.05),
+            quote(Put, 108., 0.05),
+            quote(Call, 112., 0.25),
+        ],
+    );
+    expiry.public_forward = Some(forward);
+    let mut chain = OptionChain::new(
+        ContractSpec::linear_futures(American, Upfront),
+        0.25,
+        vec![expiry],
+    );
+    chain.rate_curve = vec![RatePoint::new(t, 0.055)];
+    let mut with_itm = chain.clone();
+    let mut itm = quote(Call, 80., 0.25);
+    itm.tick = Some(0.01);
+    with_itm.expiries[0].quotes.push(itm);
+    let mut fine = chain.clone();
+    fine.expiries[0].quotes[0].tick = Some(0.01);
+
+    for quote_selection in [
+        QuoteSelection::OtmOnly,
+        QuoteSelection::ContractDefault,
+        QuoteSelection::All,
+    ] {
+        let cfg = FitConfig {
+            quote_selection,
+            ..Default::default()
+        };
+        let baseline = unfold_with(&chain, &cfg)?;
+        let rejected = unfold_with(&with_itm, &cfg)?;
+        let selected = unfold_with(&fine, &cfg)?;
+        for fit in [&baseline, &rejected, &selected] {
+            assert_audit_passed(fit);
+        }
+        let rate = |fit: &Fit| fit.surface.carry().zero_rates().unwrap()[0];
+        if quote_selection == QuoteSelection::OtmOnly {
+            assert_abs_diff_eq!(rate(&rejected), rate(&baseline), epsilon = 1e-10);
+            assert_same_discount_and_prices(
+                &baseline,
+                &rejected,
+                0,
+                &[92., 96., 100., 108., 112.],
+            )?;
+        } else {
+            // Under ContractDefault/All, the zero-reliability ITM quote stays in the
+            // listed convergence check (Step::verify), which can add one polish iteration
+            // (~1e-6 drift) while keeping the funding prior invariant (vs >50bp shift).
+            assert_abs_diff_eq!(rate(&rejected), rate(&baseline), epsilon = 1e-4);
+            let a = baseline.surface.expiry(0).unwrap();
+            let b = rejected.surface.expiry(0).unwrap();
+            for &k in &[92., 96., 100., 108., 112.] {
+                assert_abs_diff_eq!(a.price(Call, k)?, b.price(Call, k)?, epsilon = 1e-4);
+            }
+        }
+        // A reliable fine tick reduces the deadband from 250bp to 25bp.
+        assert!(
+            rate(&selected) > rate(&baseline) + 0.005,
+            "{quote_selection:?}: coarse={}, fine={}",
+            rate(&baseline),
+            rate(&selected)
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn otm_only_excluded_tick_preserves_declared_spot_dividend_decision() -> Result<()> {
+    let mut chain = spot_book(&[40], &[(10, 0.9)], 0.);
+    // Remove deep call exercise evidence so only the declaration can open the cash window.
+    chain.expiries[0]
+        .quotes
+        .retain(|q| q.strike >= 98. || q.kind == Put);
+    chain.spot_ref = Some(100.);
+    chain.tick = 0.25;
+    chain.declared_dividends = vec![DeclaredDividend::cash(10. * DT, 0.9)];
+    let cfg = FitConfig {
+        quote_selection: QuoteSelection::OtmOnly,
+        ..Default::default()
+    };
+    let baseline = unfold_with(&chain, &cfg)?;
+
+    let mut with_itm = chain.clone();
+    let mut itm = Quote::call(80., 19.75, 20.25);
+    itm.tick = Some(0.01);
+    with_itm.expiries[0].quotes.push(itm);
+    let excluded = unfold_with(&with_itm, &cfg)?;
+
+    // Four coarse ticks exceed the payment. A fine tick on an admitted put resolves it.
+    chain.expiries[0]
+        .quotes
+        .iter_mut()
+        .find(|q| q.kind == Put && q.strike == 96.)
+        .unwrap()
+        .tick = Some(0.01);
+    let selected = unfold_with(&chain, &cfg)?;
+    for fit in [&baseline, &excluded, &selected] {
+        assert_audit_passed(fit);
+    }
+    assert_eq!(baseline.surface.carry().dividends().unwrap().len(), 0);
+    assert_eq!(excluded.surface.carry().dividends().unwrap().len(), 0);
+    assert_same_discount_and_prices(&baseline, &excluded, 0, &[96., 100., 104.])?;
+    let dividends = selected.surface.carry().dividends().unwrap();
+    assert_eq!(dividends.len(), 1);
+    assert_abs_diff_eq!(dividends[0].estimated_cash, 0.9, epsilon = 0.02);
     Ok(())
 }

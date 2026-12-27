@@ -377,6 +377,20 @@ fn perturb(base: f64, h: f64) -> Option<(f64, f64)> {
 }
 
 impl Step<'_> {
+    fn expiry_min_tick(&self, j: usize) -> Option<f64> {
+        let chain = self.probe.chain;
+        book::reliable_min_tick(
+            chain,
+            self.selected,
+            self.reliability,
+            chain.expiries[j].rows.clone(),
+        )
+    }
+
+    fn effective_min_tick(&self) -> f64 {
+        book::effective_min_tick(self.probe.chain, self.selected, self.reliability)
+    }
+
     fn variables(&mut self, qp: &mut Qp) -> Result<()> {
         let monotone = !self.carry.allow_negative_rates;
         let chain = self.probe.chain;
@@ -406,16 +420,7 @@ impl Step<'_> {
             None
         };
         let selected = self.selected;
-        let min_tick = |rows: std::ops::Range<usize>| {
-            rows.filter(|&i| selected[i] && (spot.is_none() || self.reliability[i] > 0.))
-                .map(|i| chain.rows[i].tick)
-                .reduce(f64::min)
-        };
-        let tick = match min_tick(0..chain.rows.len()) {
-            Some(tick) => tick,
-            None if spot.is_some() => chain.min_tick(),
-            None => f64::INFINITY,
-        };
+        let tick = self.effective_min_tick();
         let fixed = at.f.len() == 1 && chain.spot_ref.is_some();
         if spot.is_some() && !fixed {
             let ds = self.model.free(qp, CarryVar::Spot, tick);
@@ -464,9 +469,7 @@ impl Step<'_> {
         let (mut prev, mut last_slope, mut time) = (Row::constant(1.), None::<Row>, 0.);
         for (j, &t) in at.times.iter().enumerate() {
             let f = at.f[j];
-            let tick = spot
-                .and_then(|_| min_tick(chain.expiries[j].rows.clone()))
-                .unwrap_or(tick);
+            let tick = spot.and_then(|_| self.expiry_min_tick(j)).unwrap_or(tick);
             let unit = tick.max(f * 1e-5);
             let prec = precision(chain, j);
             let unanchored = unanchored_term(chain, j);
@@ -658,7 +661,7 @@ impl Step<'_> {
                 && chain.expiries[j].public_forward.is_some()
                 && radius > 0.
             {
-                let local_tick = min_tick(chain.expiries[j].rows.clone()).unwrap_or(f64::INFINITY);
+                let local_tick = self.expiry_min_tick(j).unwrap_or(f64::INFINITY);
                 let information = chain.pairs[j]
                     .iter()
                     .filter(|p| self.selected[p.call] && self.selected[p.put])
@@ -855,7 +858,7 @@ impl<'a> Step<'a> {
     fn compute_funding_prior(&self, linear: &[Vec<LinearQuote<'_>>]) -> FundingPrior {
         let chain = self.probe.chain;
         let at = self.current.carry();
-        let tick = chain.min_tick();
+        let tick = self.effective_min_tick();
         let rate_info: Vec<f64> = linear
             .iter()
             .enumerate()
@@ -889,7 +892,11 @@ impl<'a> Step<'a> {
             .times
             .iter()
             .zip(&at.f)
-            .map(|(&t, &f)| (RATE_DEADBAND * t).max(tick / f))
+            .enumerate()
+            .map(|(j, (&t, &f))| {
+                let expiry_tick = self.expiry_min_tick(j).unwrap_or(tick);
+                (RATE_DEADBAND * t).max(expiry_tick / f)
+            })
             .collect();
         // Scale the basis ridge from well-identified free expiries only so a
         // wide uninformative expiry cannot freeze `basis` against tight voters.
@@ -1064,7 +1071,7 @@ impl<'a> Step<'a> {
     fn compute_dividend_prior(&self, linear: &[Vec<LinearQuote<'_>>]) -> DividendPrior {
         let chain = self.probe.chain;
         let at = self.current.carry();
-        let min_tick = chain.min_tick();
+        let min_tick = self.effective_min_tick();
         let mut windows = Vec::new();
         for (j, expiry) in chain.expiries.iter().enumerate() {
             if !self.model.payments.get(j).is_some_and(Row::has_terms) {
@@ -1085,13 +1092,7 @@ impl<'a> Step<'a> {
             } else {
                 pv_cap
             };
-            let local_tick = expiry
-                .rows
-                .clone()
-                .filter(|&i| self.selected[i] && self.reliability[i] > 0.)
-                .map(|i| chain.rows[i].tick)
-                .reduce(f64::min)
-                .unwrap_or(min_tick);
+            let local_tick = self.expiry_min_tick(j).unwrap_or(min_tick);
             let mut near_noises: Vec<f64> = linear[j]
                 .iter()
                 .filter(|q| q.weight > 0.0 && (q.row.strike - at.f[j]).abs() <= 0.15 * at.f[j])
