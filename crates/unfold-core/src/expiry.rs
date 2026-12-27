@@ -30,6 +30,7 @@ pub use distribution::Moments;
 pub use distribution::VarianceBreakdown;
 pub(crate) use distribution::resolve_density;
 pub use greeks::BlackGreeks;
+pub use greeks::DualGreeks;
 pub(crate) use pricer::CalendarPricers;
 pub use pricer::Pricer;
 
@@ -144,9 +145,16 @@ impl Surface {
     }
 }
 
-// Use each view's target carry and strict IV for all smile queries.
+// Use each view's target carry for all smile queries.
 macro_rules! smile_queries {
     ($this:ident, $source:expr, $surface:expr) => {
+        /// Strike derivatives of [European price](Self::european_price) in native
+        /// premium units. Both the strike and its ratio to the forward must be
+        /// finite and positive. No implied volatility or exercise tree is needed.
+        pub fn dual_greeks(&$this, kind: OptionKind, strike: f64) -> Result<DualGreeks> {
+            greeks::dual($source, kind, strike, $this.prepaid_forward())
+        }
+
         /// European-equivalent Black Greeks on the undiscounted forward basis.
         /// See [`Self::black_greeks_with`] for strike and IV requirements.
         pub fn black_greeks(&self, kind: OptionKind, strike: f64) -> Result<Option<BlackGreeks>> {
@@ -422,6 +430,20 @@ enum Source<'a> {
 }
 
 impl Source<'_> {
+    fn premium_scale(self, prepaid: Option<f64>) -> f64 {
+        let expiry = match self {
+            // Preserve the stored solver scale even for futures-style margin.
+            Self::Mixture(Mixture::Fitted(e)) => return e.surface.carry().premium_scale(e.index),
+            Self::Mixture(Mixture::Blended { lo, .. }) => lo,
+            Self::Contracted(c) => c.expiry,
+        };
+        if expiry.surface.spec().is_inverse() {
+            1.
+        } else {
+            prepaid.unwrap_or_else(|| self.forward())
+        }
+    }
+
     fn forward(self) -> f64 {
         match self {
             Self::Mixture(Mixture::Fitted(e)) => e.forward(),
@@ -558,11 +580,7 @@ impl<'a> InterpolatedExpiry<'a> {
                 kind.intrinsic(1., x.0) + c.time_value(x)?
             }
         };
-        let scale = if self.representative().surface.spec().is_inverse() {
-            1.
-        } else {
-            self.prepaid_forward().unwrap_or(self.forward())
-        };
+        let scale = self.source.premium_scale(self.prepaid_forward());
         let price = scale * normalized;
         non_negative("European price", price)?;
         Ok(price)
