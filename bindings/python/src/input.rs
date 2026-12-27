@@ -112,6 +112,10 @@ pub(crate) fn carry_query(delivery: Option<String>, dividends: &str) -> PyResult
     OwnedCarryQuery::new(delivery, dividends).map_err(|msg| invalid(msg.into()))
 }
 
+pub(crate) fn delta_basis(value: &str) -> PyResult<unfold_core::DeltaBasis> {
+    unfold_bindings::delta_basis(value).map_err(|msg| invalid(msg.into()))
+}
+
 pub(crate) fn kind(value: &str, path: &str) -> PyResult<OptionKind> {
     match value {
         "call" => Ok(OptionKind::Call),

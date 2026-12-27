@@ -36,6 +36,25 @@ pub use evaluate::evaluate;
 pub use evaluate::validate_fields;
 pub use unfold_core::VarianceBreakdown;
 
+/// Parse a binding delta-basis name into the core convention.
+pub fn delta_basis(name: &str) -> Result<unfold_core::DeltaBasis, &'static str> {
+    match name {
+        "forward" => Ok(unfold_core::DeltaBasis::Forward),
+        "discounted_forward" => Ok(unfold_core::DeltaBasis::DiscountedForward),
+        "spot" => Ok(unfold_core::DeltaBasis::Spot),
+        _ => Err("basis must be 'forward', 'discounted_forward' or 'spot'"),
+    }
+}
+
+/// Canonical binding name for a core delta basis.
+pub fn delta_basis_name(basis: unfold_core::DeltaBasis) -> &'static str {
+    match basis {
+        unfold_core::DeltaBasis::Forward => "forward",
+        unfold_core::DeltaBasis::DiscountedForward => "discounted_forward",
+        unfold_core::DeltaBasis::Spot => "spot",
+    }
+}
+
 /// Annualized variance and the derived measures exposed as binding fields.
 #[derive(Clone, Copy, Debug, PartialEq, serde::Serialize)]
 pub struct ModelFreeVariance {
@@ -223,6 +242,7 @@ mod tests {
     use std::ops::Bound::Unbounded;
 
     use unfold_core::ContractSpec;
+    use unfold_core::DeltaBasis;
     use unfold_core::ExerciseStyle::European;
     use unfold_core::ExpiryQuotes;
     use unfold_core::OptionChain;
@@ -234,7 +254,24 @@ mod tests {
     use super::Coordinate::Normalized;
     use super::ModelFreeVariance;
     use super::VarianceBreakdown;
+    use super::delta_basis;
+    use super::delta_basis_name;
     use super::strike_bounds;
+
+    #[test]
+    fn delta_bases_round_trip_only_canonical_names() {
+        for (name, basis) in [
+            ("forward", DeltaBasis::Forward),
+            ("discounted_forward", DeltaBasis::DiscountedForward),
+            ("spot", DeltaBasis::Spot),
+        ] {
+            assert_eq!(delta_basis(name), Ok(basis));
+            assert_eq!(delta_basis_name(basis), name);
+        }
+        for name in ["unknown", "FORWARD", ""] {
+            assert!(delta_basis(name).is_err(), "{name:?}");
+        }
+    }
 
     #[test]
     fn optional_strike_bounds_are_inclusive() {

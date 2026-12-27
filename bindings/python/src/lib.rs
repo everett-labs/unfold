@@ -43,6 +43,10 @@ fn _native(module: &Bound<'_, PyModule>) -> PyResult<()> {
     module.add_class::<Surface>()?;
     module.add_class::<Expiry>()?;
     module.add_class::<InterpolatedExpiry>()?;
+    module.add_class::<surface::DeltaPoint>()?;
+    module.add_class::<surface::BlackGreeks>()?;
+    module.add_class::<surface::SurfaceGreeks>()?;
+    module.add_class::<surface::DualGreeks>()?;
     module.add_class::<surface::ModelFreeVariance>()?;
     module.add_class::<surface::VarianceBreakdown>()?;
     module.add_class::<Pricer>()?;
