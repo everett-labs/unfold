@@ -51,26 +51,56 @@ impl Ratio {
     const INFINITY: Self = Self(f64::INFINITY);
 }
 
+// Integration uses the ratio. Membership and attained extrema need the
+// original value because neither exponentiation nor division is injective.
+#[derive(Clone, Copy, Debug)]
+struct Endpoint {
+    ratio: Ratio,
+    coordinate: Coordinate,
+    value: f64,
+    // A tighter input can be included while its ratio is already excluded.
+    exclude_projection: bool,
+}
+
+impl Endpoint {
+    fn display(self, view: &Distribution) -> f64 {
+        if self.coordinate == view.coordinate {
+            self.value
+        } else {
+            Root::Ratio(self.ratio).output(view.coordinate, view.source.forward())
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug)]
 struct Condition {
-    low: Bound<Ratio>,
-    high: Bound<Ratio>,
+    low: Bound<Endpoint>,
+    high: Bound<Endpoint>,
     mass: f64,
 }
 
 impl Condition {
     fn low_x(self) -> Ratio {
         match self.low {
-            Included(x) | Excluded(x) => x,
+            Included(x) | Excluded(x) => x.ratio,
             Unbounded => Ratio::ZERO,
         }
     }
 
     fn high_x(self) -> Ratio {
         match self.high {
-            Included(x) | Excluded(x) => x,
+            Included(x) | Excluded(x) => x.ratio,
             Unbounded => Ratio::INFINITY,
         }
+    }
+
+    fn endpoints(self) -> impl DoubleEndedIterator<Item = Endpoint> {
+        [self.low, self.high]
+            .into_iter()
+            .filter_map(|bound| match bound {
+                Included(x) | Excluded(x) => Some(x),
+                Unbounded => None,
+            })
     }
 }
 
@@ -274,11 +304,88 @@ impl<'a> Distribution<'a> {
     }
 
     fn ratio(&self, value: f64) -> Ratio {
+        // A projected endpoint can drift on conversion back to a ratio.
+        // If both display identically, the CDF includes the entire interval
+        // at that value and the strict upper tail contains none of it.
+        if let Some(c) = self.condition {
+            if let Some(end) = c.endpoints().rev().find(|end| end.display(self) == value) {
+                return end.ratio;
+            }
+        }
         Ratio(self.coordinate.ratio(value, self.source.forward()))
     }
 
     fn output(&self, x: Ratio) -> f64 {
+        if let Some(c) = self.condition {
+            if let Some(end) = c.endpoints().find(|end| end.ratio == x) {
+                return end.display(self);
+            }
+        }
         Root::Ratio(x).output(self.coordinate, self.source.forward())
+    }
+
+    fn clamp(&self, value: f64) -> f64 {
+        self.condition.map_or(value, |c| {
+            value.clamp(self.output(c.low_x()), self.output(c.high_x()))
+        })
+    }
+
+    fn projected_bound(&self, bound: Bound<Endpoint>) -> Bound<Endpoint> {
+        match bound {
+            Included(end) if end.coordinate != self.coordinate && end.exclude_projection => {
+                Excluded(end)
+            }
+            _ => bound,
+        }
+    }
+
+    fn contains(&self, value: f64) -> bool {
+        // Test before converting the query. Nearby log returns can round to the same ratio.
+        self.condition.is_none_or(|c| {
+            let display = |bound| self.projected_bound(bound).map(|end| end.display(self));
+            (display(c.low), display(c.high)).contains(&value)
+        })
+    }
+
+    fn intersect(
+        &self,
+        bound: Bound<&f64>,
+        old: Bound<Endpoint>,
+        limit: Ratio,
+        tighter: fn(f64, f64) -> bool,
+    ) -> Result<Bound<Endpoint>> {
+        let (Included(&value) | Excluded(&value)) = bound else {
+            return Ok(old);
+        };
+        let ratio = self.ratio(value);
+        if !value.is_finite()
+            || !ratio.0.is_finite()
+            || (ratio == Ratio::ZERO && (value > 0. || self.coordinate == Coordinate::LogMoneyness))
+        {
+            bail!(UnfoldError::invalid_input(
+                "unrepresentable distribution bound"
+            ));
+        }
+        let displayed = self.output(limit);
+        if tighter(value, displayed) {
+            let exclude_projection = ratio == limit
+                && match old {
+                    Excluded(_) => true,
+                    Included(end) => end.exclude_projection,
+                    Unbounded => false,
+                };
+            return Ok(bound.map(|_| Endpoint {
+                ratio,
+                coordinate: self.coordinate,
+                value,
+                exclude_projection,
+            }));
+        }
+        // On a tie keep the original projection, even when opening the bound.
+        Ok(match (self.projected_bound(old), bound) {
+            (Included(end), Excluded(_)) if value == displayed => Excluded(end),
+            _ => old,
+        })
     }
 
     /// Restrict this view in its current units. Open endpoints have zero
@@ -296,35 +403,8 @@ impl<'a> Distribution<'a> {
             high: Unbounded,
             mass: 1.,
         });
-        let endpoints = [c.low_x(), c.high_x()];
-        let intersect =
-            |bound: Bound<&f64>, old, limit, tighter: fn(Ratio, Ratio) -> bool| -> Result<_> {
-                let (Included(&v) | Excluded(&v)) = bound else {
-                    return Ok(old);
-                };
-                let x = self.ratio(v);
-                if !v.is_finite()
-                    || !x.0.is_finite()
-                    || (x == Ratio::ZERO && (v > 0. || self.coordinate == Coordinate::LogMoneyness))
-                {
-                    bail!(UnfoldError::invalid_input(
-                        "unrepresentable distribution bound"
-                    ));
-                }
-                // Reapplying a displayed endpoint must preserve its ratio and
-                // exclusion even when exp(ln(x)) or (x * forward) / forward drifts.
-                let x = endpoints
-                    .into_iter()
-                    .find(|&end| v == self.output(end))
-                    .unwrap_or(x);
-                if tighter(x, limit) || (x == limit && matches!(bound, Excluded(_))) {
-                    Ok(bound.map(|_| x))
-                } else {
-                    Ok(old)
-                }
-            };
-        c.low = intersect(start, c.low, c.low_x(), |x, y| x > y)?;
-        c.high = intersect(end, c.high, c.high_x(), |x, y| x < y)?;
+        c.low = self.intersect(start, c.low, c.low_x(), |x, y| x > y)?;
+        c.high = self.intersect(end, c.high, c.high_x(), |x, y| x < y)?;
         if c.low_x() >= c.high_x() {
             bail!(UnfoldError::invalid_input("empty distribution interval"));
         }
@@ -382,12 +462,8 @@ impl<'a> Distribution<'a> {
         if value.is_nan() {
             return value;
         }
-        if let Some(c) = self.condition {
-            // Test before converting the query. Nearby log returns can round to the same ratio.
-            let output = |x| self.output(x);
-            if !(c.low.map(output), c.high.map(output)).contains(&value) {
-                return 0.;
-            }
+        if !self.contains(value) {
+            return 0.;
         }
         let x = self.ratio(value);
         if x.0 <= 0. || !x.0.is_finite() {
@@ -484,16 +560,15 @@ impl<'a> Distribution<'a> {
         if !(0.0 < p && p < 1.0) {
             return None;
         }
-        match self.source {
-            Source::Mixture(Mixture::Fitted(e)) => {
-                Some(self.output(e.quantile_at(p, self.condition)))
-            }
-            Source::Contracted(t) => Some(t.quantile(p, self.condition, self.coordinate)),
+        let value = match self.source {
+            Source::Mixture(Mixture::Fitted(e)) => self.output(e.quantile_at(p, self.condition)),
+            Source::Contracted(t) => t.quantile(p, self.condition, self.coordinate),
             Source::Mixture(mix @ Mixture::Blended { .. }) => {
                 let (low, high) = self.quantile_bracket(mix, p)?;
-                Some(self.output(self.blended_quantile(mix, p, low, high)))
+                self.output(self.blended_quantile(mix, p, low, high))
             }
-        }
+        };
+        Some(self.clamp(value))
     }
 
     fn quantile_bracket(&self, mix: Mixture<'a>, p: f64) -> Option<(Ratio, Ratio)> {

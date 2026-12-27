@@ -21,7 +21,6 @@ use ricemath_quad::Pair;
 use ricemath_quad::Workspace;
 use ricemath_quad::qag;
 
-use super::Condition;
 use super::Contraction;
 use super::Coordinate;
 use super::Distribution;
@@ -87,18 +86,6 @@ impl<'a> Contraction<'a> {
             total,
             log_mean,
         })
-    }
-
-    fn bounds(self, c: Condition) -> Condition {
-        Condition {
-            low: if c.low_x() < self.wing.end {
-                Bound::Unbounded
-            } else {
-                c.low.map(|x| self.spline_bound(x))
-            },
-            high: c.high.map(|x| self.spline_bound(x)),
-            mass: c.mass,
-        }
     }
 
     // Integrate only the OTM side. Relative to the inverse strike the
@@ -292,7 +279,7 @@ impl<'a> Distribution<'a> {
             if segment.piece.checked_mass()? == 0. {
                 continue;
             }
-            let (s, factor, condition) = segment.projection(self);
+            let (s, factor) = segment.projection(self);
             let Piece { a, b, shape } = segment.piece;
             // Visit candidates from left to right. An excluded peak still
             // sets the height that a later, attained peak must match.
@@ -302,7 +289,7 @@ impl<'a> Distribution<'a> {
                     return;
                 }
                 best = height;
-                peak = segment.peak(self, condition, s, x);
+                peak = segment.peak(self, s, x);
             };
             let power = 1. - s;
             match shape {
@@ -374,23 +361,30 @@ impl Segment<'_> {
         }
     }
 
-    fn projection(self, view: &Distribution) -> (f64, f64, Option<Condition>) {
+    fn projection(self, view: &Distribution) -> (f64, f64) {
         match self.domain {
-            Domain::Displayed if matches!(view.axis(), Axis::Log) => (0., 1., view.condition),
-            Domain::Displayed => (1., 1., view.condition),
-            Domain::Spline(t) if matches!(view.axis(), Axis::Log) => {
-                (0., 1. / t.s, view.condition.map(|c| t.bounds(c)))
-            }
-            Domain::Spline(t) => (
-                t.s,
-                t.log_mean.exp() / t.s,
-                view.condition.map(|c| t.bounds(c)),
-            ),
+            Domain::Displayed if matches!(view.axis(), Axis::Log) => (0., 1.),
+            Domain::Displayed => (1., 1.),
+            Domain::Spline(t) if matches!(view.axis(), Axis::Log) => (0., 1. / t.s),
+            Domain::Spline(t) => (t.s, t.log_mean.exp() / t.s),
         }
     }
 
-    fn peak(self, view: &Distribution, condition: Option<Condition>, s: f64, x: Ratio) -> Peak {
-        if !(x > Ratio::ZERO && condition.is_none_or(|c| (c.low, c.high).contains(&x))) {
+    fn peak(self, view: &Distribution, s: f64, x: Ratio) -> Peak {
+        let mut bounds = (Bound::Unbounded, Bound::Unbounded);
+        if let Some(c) = view.condition {
+            let ratio = |bound| view.projected_bound(bound).map(|e| e.ratio);
+            bounds = (ratio(c.low), ratio(c.high));
+            if let Domain::Spline(t) = self.domain {
+                bounds.0 = if c.low_x() < t.wing.end {
+                    Bound::Unbounded
+                } else {
+                    bounds.0.map(|r| t.spline_bound(r))
+                };
+                bounds.1 = bounds.1.map(|r| t.spline_bound(r));
+            }
+        }
+        if !(x > Ratio::ZERO && bounds.contains(&x)) {
             return match self.piece.shape {
                 Shape::Line(l, r) if s == 1. && l == r => Peak::OpenPlateau,
                 Shape::Power(k, _) if k == s => Peak::OpenPlateau,
@@ -398,14 +392,20 @@ impl Segment<'_> {
             };
         }
         let (low, high) = view.bounds();
-        Peak::Attained(match condition {
-            Some(c) if x == c.low_x() => view.output(low),
-            Some(c) if x == c.high_x() => view.output(high),
+        let projected = view.clamp(match bounds {
+            (Bound::Included(a), _) if x == a => view.output(low),
+            (_, Bound::Included(b)) if x == b => view.output(high),
             _ => self
                 .domain
                 .root(x)
                 .output(view.coordinate, view.source.forward()),
-        })
+        });
+        // An interior peak can round onto an excluded displayed endpoint.
+        if view.contains(projected) {
+            Peak::Attained(projected)
+        } else {
+            Peak::Unattained
+        }
     }
 }
 
