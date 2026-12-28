@@ -78,9 +78,10 @@
 //!    with early exercise and check both price movements and stationarity of the joint fit against
 //!    the [configured tolerance](config::AmericanConfig::tolerance_ticks). Exhausting the update
 //!    budget returns [`ErrorKind::SolverFailure`].
-//! 4. Derive the distribution of `S_T/F` from the final European-equivalent call curve. The slope
-//!    gives the upper tail `P(S_T/F > x) = −c′(x)` and the curvature `c″(x)` gives the density.
-//!    Both derivatives match the analytic tails at the ends of the spline.
+//! 4. Derive the distribution of `S_T/F` from the final European-equivalent call curve. For an
+//!    exact fit, `−c′(x)` gives the upper tail and `c″(x)` gives the density. [`Distribution`]
+//!    resolves small negative densities within tolerance and normalizes each fitted component to
+//!    unit mass, including its analytic tails.
 //!
 //! Check [quote errors](Diagnostics::quote_fit) and [surface invariants](AuditReport)
 //! separately. A smooth, arbitrage-free fit can still miss an observed spread.

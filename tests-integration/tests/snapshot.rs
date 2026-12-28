@@ -953,6 +953,38 @@ fn physical_strikes_and_density_must_fit_in_f64() {
 }
 
 #[test]
+fn raw_and_normalized_price_densities_must_both_fit_in_f64() -> unfold_core::Result<()> {
+    // Scaling the triangle changes its raw peak to 2 * mass while its
+    // normalized peak stays at 2. Place the forward between the two limits.
+    for mass in [1. - 1e-6, 1. + 1e-6] {
+        let mut value = triangle();
+        value["spot"] = json!(1.);
+        // A lighter triangle needs a right shift to cover intrinsic.
+        let shift = if mass < 1. { 0.75 * (1. - mass) } else { 0. };
+        for knot in value["expiries"][0]["breakpoints"].as_array_mut().unwrap() {
+            *knot = json!(knot.as_f64().unwrap() + shift);
+        }
+        for control in value["expiries"][0]["controls"].as_array_mut().unwrap() {
+            *control = json!(control.as_f64().unwrap() * mass);
+        }
+        let between = (1. + mass) / f64::MAX;
+        linear(&mut value["expiries"][0], between, 1.);
+        reject(&value);
+
+        let safe = (2. * mass.max(1.) + 1e-6) / f64::MAX;
+        linear(&mut value["expiries"][0], safe, 1.);
+        let surface = restore(&value)?;
+        let peak = surface
+            .expiry(0)
+            .unwrap()
+            .distribution()
+            .density(safe * (1. + shift));
+        assert!(peak.is_finite() && peak > 0., "mass={mass}, peak={peak}");
+    }
+    Ok(())
+}
+
+#[test]
 fn subnormal_discount_preserves_log_forward_and_listed_rates() {
     let mut v = triangle();
     v["spot"] = json!(1.);

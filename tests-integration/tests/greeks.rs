@@ -485,6 +485,31 @@ fn interpolated_inverse_strike_derivatives_remain_in_coins() -> TestResult {
 }
 
 #[test]
+fn fitted_gammas_keep_the_pricing_mass_when_density_is_normalized() -> TestResult {
+    let (forward, discount, spot) = (4., 0.75, 3.5);
+    let mut wire = triangle_snapshot(forward, discount, spot);
+    // A uniform left wing adds mass without changing the spline curvature.
+    let put = 5e-7;
+    wire["expiries"][0]["left_tail_put"] = json!(put);
+    let mass = 1. + 2. * put / 0.25;
+    let surface = restore(wire)?;
+    let e = surface.expiry(0).unwrap();
+    let k = 0.75 * forward;
+    // The unit triangle has height one at this strike ratio.
+    let density = e.distribution().density(k);
+    assert_relative_eq!(density, 1. / (mass * forward), max_relative = 1e-13);
+    assert_eq!(e.distribution().condition(..)?.density(k), density);
+    let gamma = discount * mass * density;
+    assert_relative_eq!(e.dual_greeks(Call, k)?.gamma, gamma, max_relative = 1e-13);
+    assert_relative_eq!(
+        e.surface_greeks_with(Call, k, Spot)?.sticky_moneyness_gamma,
+        gamma * (k / spot).powi(2),
+        max_relative = 1e-13
+    );
+    Ok(())
+}
+
+#[test]
 fn blended_slope_retains_the_price_effect_of_unequal_component_masses() -> TestResult {
     let mut wire = triangle_snapshot(1., 1., 1.);
     let rows = wire["expiries"].as_array_mut().unwrap();

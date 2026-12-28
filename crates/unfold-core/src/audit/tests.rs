@@ -380,6 +380,36 @@ fn a_negative_singular_put_tail_fails_even_when_the_join_passes() -> crate::Resu
 }
 
 #[test]
+fn a_failed_fit_with_nonpositive_mass_keeps_negative_density_visible() {
+    // The left wing contributes four times its put to the unit triangle.
+    for put in [-0.25, -0.5] {
+        let surface = single(triangle_with_put(2., put));
+        let d = surface.expiry(0).unwrap().distribution().normalized();
+        assert!(d.density(0.25) < 0., "put={put}");
+        assert!(d.density(1.) > 0., "put={put}");
+    }
+}
+
+#[test]
+fn opposite_unaudited_densities_cancel_even_when_rescaling_overflows() -> crate::Result<()> {
+    let mut chain = load_fixture("ext_bimodal_event");
+    chain.expiries[0].maturity = 0.25;
+    chain.expiries[1].maturity = 0.5;
+    let curve = |a: f64| {
+        let mut c = triangle();
+        // Opposite endpoint densities give this span zero net mass.
+        c.pieces[0] = [0., 0., 1.5 * a, -a];
+        c.pieces[1][0] = 0.;
+        c
+    };
+    let a = 2_f64.powi(1000);
+    let surface = Surface::from_test_curves(&chain, vec![curve(a), curve(-a)], SOLVER_TOL);
+    let mid = surface.interpolate_expiry(0.375)?;
+    assert_eq!(mid.distribution().normalized().density(0.5), 0.);
+    Ok(())
+}
+
+#[test]
 fn fitted_density_meets_both_analytic_tail_limits() -> crate::Result<()> {
     let mut cfg = FitConfig::default();
     let (alpha, lambda) = (1.5, 8.0);
@@ -408,7 +438,9 @@ fn fitted_density_meets_both_analytic_tail_limits() -> crate::Result<()> {
         }
     }
     let pricer = expiry.pricer().normalized();
-    let grid = fit.surface.curve(j).breaks();
+    let curve = fit.surface.curve(j);
+    let grid = curve.breaks();
+    let total = expiry.checked_total_mass()?;
     let last = grid.len() - 1;
     let (left, right) = (grid[0], grid[last]);
     let put = pricer.european_price(Put, left)?;
@@ -419,11 +451,12 @@ fn fitted_density_meets_both_analytic_tail_limits() -> crate::Result<()> {
     ] {
         // Extrapolate from within the actual first and last intervals.
         let h = (neighbor - x) / 4.0;
-        let inside = 2.0 * dist.density(x + h) - dist.density(x + 2.0 * h);
+        let inside = 2.0 * curve.density(x + h) - curve.density(x + 2.0 * h);
         assert!(
             limit > 1e-8 && (inside - limit).abs() < 1e-9,
             "x={x}: {inside} vs {limit}"
         );
+        assert_eq!(dist.density(x), curve.density(x) / total);
     }
     Ok(())
 }

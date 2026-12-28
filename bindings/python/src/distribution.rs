@@ -117,6 +117,8 @@ impl Distribution {
     }
 
     /// Probability density per unit of the current coordinate.
+    ///
+    /// Each fitted component is normalized by its total resolved mass before blending.
     fn density(&self, value: Number) -> f64 {
         self.view().density(value.0)
     }

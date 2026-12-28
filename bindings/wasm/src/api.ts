@@ -294,7 +294,10 @@ export interface Distribution {
   probsAbove(values: StrikeGrid): Float64Array;
   /** Return quantiles in input order, with null for probabilities outside (0, 1). */
   quantiles(probs: StrikeGrid): (number | null)[];
-  /** Return the probability density per unit of the current coordinate. */
+  /**
+   * Return the probability density per unit of the current coordinate.
+   * Each fitted component is normalized by its total resolved mass before blending.
+   */
   density(value: number): number;
   /** Return the probability of finishing at or below `value`. */
   cdf(value: number): number;

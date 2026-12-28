@@ -122,7 +122,8 @@ pub(super) fn black(
 /// IV-independent Sticky-Moneyness sensitivities derived directly from the
 /// fitted European-equivalent price curve `c(K / F)`.
 ///
-/// Uses the same numerical tolerance resolution as the terminal distribution.
+/// For fitted and blended expiries, gamma measures price curvature using the
+/// terminal distribution's density tolerance without normalizing by total mass.
 /// Away from tolerance clipping or join residuals, it matches finite differences
 /// under a sticky-moneyness shift of the fitted curve.
 #[derive(Debug, Clone, Copy, PartialEq, serde::Serialize)]
@@ -295,7 +296,8 @@ fn log_distance(x: f64, left: f64) -> f64 {
 /// strike squared — quote currency for linear contracts, underlying coin units for
 /// inverse contracts). Independent of [`DeltaBasis`].
 ///
-/// Uses the same numerical tolerance resolution as the terminal distribution.
+/// For fitted and blended expiries, gamma measures price curvature using the
+/// terminal distribution's density tolerance without normalizing by total mass.
 /// Away from tolerance clipping or join residuals, it matches finite differences
 /// of `european_price`.
 #[derive(Debug, Clone, Copy, PartialEq, serde::Serialize)]
