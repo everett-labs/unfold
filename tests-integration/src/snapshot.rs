@@ -1,0 +1,53 @@
+// Copyright 2026 Everett Labs Developers
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+//! Shared helpers for building and restoring synthetic surface snapshots.
+
+use serde_json::Value;
+use serde_json::json;
+use unfold_core::OptionChain;
+use unfold_core::Surface;
+use unfold_core::unfold;
+
+use crate::load_fixture;
+
+pub fn wire(chain: OptionChain) -> Value {
+    let snapshot = unfold(&chain).unwrap().surface.to_snapshot();
+    let value = serde_json::to_value(snapshot).unwrap();
+    restore(&value).unwrap();
+    value
+}
+
+pub fn restore(value: &Value) -> unfold_core::Result<Surface> {
+    Surface::from_snapshot(serde_json::from_value(value.clone()).unwrap())
+}
+
+pub fn linear(row: &mut Value, forward: f64, discount: f64) {
+    row["forward"] = json!(forward);
+    row["discount_factor"] = json!(discount);
+    row["prepaid_forward"] = json!(forward * discount);
+}
+
+pub fn triangle() -> Value {
+    let mut value = wire(load_fixture("ext_bimodal_event"));
+    value["expiries"].as_array_mut().unwrap().truncate(1);
+    // A triangular density on [0.5, 1.5], with flat zero-density outer spans.
+    let row = &mut value["expiries"][0];
+    row["breakpoints"] = json!([0.25, 0.5, 1., 1.5, 1.75]);
+    row["controls"] = json!([0.75, 2. / 3., 5. / 12., 0., 0., 0., 0.]);
+    row["left_tail_alpha"] = json!(2.);
+    row["right_tail_lambda"] = json!(4.);
+    row["left_tail_put"] = json!(0.);
+    value
+}

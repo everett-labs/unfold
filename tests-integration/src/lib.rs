@@ -14,6 +14,7 @@
 
 //! Workspace integration test harness for `unfold-core`.
 
+pub mod snapshot;
 pub mod spot;
 
 use std::f64::consts::SQRT_2;
