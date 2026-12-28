@@ -37,12 +37,14 @@ use crate::interpolation::smoothstep;
 use crate::prices::ContinuationEvidence;
 use crate::prices::EuropeanCall;
 use crate::prices::RawPrice;
+use crate::prices::RawSpread;
 
 pub(super) struct Observation {
     pub x: f64,
     pub tick: f64,
-    pub otm_put: Option<RawPrice>,
-    pub otm_call: Option<RawPrice>,
+    pub otm_put: Option<RawSpread>,
+    pub otm_call: Option<RawSpread>,
+    pub call_bid_only: Option<RawPrice>,
     raw_bid: bool,
     smile_spread: bool,
     smile_ask_only: bool,
@@ -70,6 +72,7 @@ struct ExpirySamples {
 }
 
 pub(super) struct ExpiryObservations {
+    pub premium_scale: f64,
     pub noise_multiplier: f64,
     pub quoted_strike_range: Option<(f64, f64)>,
     pub width: f64,
@@ -77,11 +80,10 @@ pub(super) struct ExpiryObservations {
     pub rows: Vec<Observation>,
 }
 
-impl ExpiryObservations {
-    pub fn coarse_body(&self) -> bool {
-        super::grid::coarse_body(self.width, &self.smile_strikes())
-    }
+// Use the same strike resolution for local grid detail and independent wing prices.
+pub(super) const LOG_STRIKE_TOLERANCE: f64 = 1e-12;
 
+impl ExpiryObservations {
     pub fn smile_strikes(&self) -> Vec<f64> {
         let mut two_sided: Vec<f64> = self
             .rows
@@ -89,7 +91,7 @@ impl ExpiryObservations {
             .filter(|o| o.has_smile_spread())
             .map(|o| o.x.ln())
             .collect();
-        two_sided.dedup_by(|a, b| (*a - *b).abs() <= 1e-12);
+        two_sided.dedup_by(|a, b| (*a - *b).abs() <= LOG_STRIKE_TOLERANCE);
         two_sided
     }
 
@@ -108,11 +110,13 @@ impl ExpiryObservations {
             .filter(|o| o.smile_ask_only)
             .map(|o| o.x.ln())
             .filter(|k| {
-                let i = two_sided.partition_point(|t| *k - *t > 1e-12);
-                two_sided.get(i).is_none_or(|t| *t - *k > 1e-12)
+                let i = two_sided.partition_point(|t| *k - *t > LOG_STRIKE_TOLERANCE);
+                two_sided
+                    .get(i)
+                    .is_none_or(|t| *t - *k > LOG_STRIKE_TOLERANCE)
             })
             .collect();
-        ask_only.dedup_by(|a, b| (*a - *b).abs() <= 1e-12);
+        ask_only.dedup_by(|a, b| (*a - *b).abs() <= LOG_STRIKE_TOLERANCE);
         let base_step = if two_sided.len() >= 2 {
             let mut diffs: Vec<f64> = two_sided.windows(2).map(|p| p[1] - p[0]).collect();
             crate::statistics::median(&mut diffs).max(0.25 * w)
@@ -125,9 +129,11 @@ impl ExpiryObservations {
             for k in pts {
                 let gap = (k - bound).abs();
                 let (lo, hi) = if bound < k { (bound, k) } else { (k, bound) };
-                let start = ask_only.partition_point(|&a| a <= lo + 1e-12);
+                let start = ask_only.partition_point(|&a| a <= lo + LOG_STRIKE_TOLERANCE);
                 let desert = gap > (0.5 * w).max(2.5 * step)
-                    && ask_only.get(start + 1).is_some_and(|&a| a < hi - 1e-12);
+                    && ask_only
+                        .get(start + 1)
+                        .is_some_and(|&a| a < hi - LOG_STRIKE_TOLERANCE);
                 let max_gap = (3.5 * w).max(6. * step);
                 if k.abs() > 1.5 * w && (gap > max_gap || desert) {
                     break;
@@ -374,18 +380,22 @@ pub(super) fn observations(
                             tick: row.tick,
                             // Keep the put itself. Recovering a deep put from the
                             // normalized call can erase its entire premium.
-                            otm_put: mid.filter(|_| {
+                            otm_put: evidence.spread.filter(|_| {
                                 tail_informative
                                     && row.kind == OptionKind::Put
                                     && x < 1.
                                     && bid.is_some()
                             }),
                             // A parity-converted ITM put is not a quoted right-wing call.
-                            otm_call: mid
-                                .filter(|_| {
-                                    tail_informative && row.kind == OptionKind::Call && x > 1.
-                                })
-                                .filter(|_| bid.is_some_and(|b| b.value() > 0.)),
+                            otm_call: evidence.spread.filter(|_| {
+                                tail_informative
+                                    && row.kind == OptionKind::Call
+                                    && x > 1.
+                                    && bid.is_some_and(|b| b.value() > 0.)
+                            }),
+                            call_bid_only: evidence.bid.filter(|_| {
+                                row.kind == OptionKind::Call && x > 1. && ask.is_none()
+                            }),
                             raw_bid: evidence.raw_bid,
                             smile_spread: evidence.raw_bid
                                 && ask.is_some()
@@ -527,6 +537,7 @@ pub(super) fn observations(
                 }
             }
             ExpiryObservations {
+                premium_scale: carry.premium_scale(j),
                 noise_multiplier,
                 local,
                 width,

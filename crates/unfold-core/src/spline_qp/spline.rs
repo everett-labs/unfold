@@ -160,8 +160,19 @@ impl Basis {
             let x = axis.t[i + 1..=i + 3].iter().sum::<f64>() / 3.;
             control(pilot.map_or((1. - x).max(0.), |p| p.controls[i]))
         }));
-        let call = control(pilot.map_or(0., |p| p.right));
         let hr = r - knots[n - 2];
+        // Matching exponential value, slope and curvature amplifies the
+        // endpoint premium most at the third control from the right.
+        // Measure both American steps and their roundoff reserve in ticks
+        // of that control, even when the last cell spans many decay lengths.
+        let amplification =
+            1. + rate * hr / 3. + rate * (1. + rate * hr / 2.) * (r - knots[n - 3]) / 3.;
+        let call_unit = if margin > 0. {
+            unit / amplification
+        } else {
+            unit
+        };
+        let call = qp.var() * call_unit + Row::constant(pilot.map_or(0., |p| p.right));
         let dr = call.clone() * -rate;
         let fr = call.clone() * (rate * rate);
         let right1 = call.clone() - dr.clone() * (hr / 3.);
@@ -184,7 +195,8 @@ impl Basis {
         // right call is bounded by both unit prepaid and unit delta.
         let left_margin = (margin * (put_unit / unit))
             .min(0.25 * l / power / (1. + (power - 1.) * hl / (2. * l)));
-        let right_margin = margin.min(0.25 / (rate * (1. + rate * hr / 2.)).max(1.));
+        let right_margin =
+            (margin * (call_unit / unit)).min(0.25 / (rate * (1. + rate * hr / 2.)).max(1.));
         qp.nonnegative(put.clone() - Row::constant(left_margin), min_norm);
         qp.le(put.clone(), Row::constant(l / power));
         qp.nonnegative(
