@@ -1,8 +1,9 @@
 import { surfaceFromSnapshot } from "@everett-labs/unfold-js";
 import type {
-  CalendarAudit, CarryCurve, CarryPoint, CarrySource, DividendPolicy, ImpliedDividend,
+  BlackGreeks, CalendarAudit, CarryCurve, CarryPoint, CarrySource, DeltaBasis, DeltaBasisOptions,
+  DeltaPoint, DividendPolicy, DualGreeks, ImpliedDividend,
   InterpolatedExpiry, InterpolationOptions, ModelFreeVariance, OwnedSurface, Pricer, PricerOptions,
-  Surface, SurfaceSnapshot, VarianceBreakdown,
+  Surface, SurfaceGreeks, SurfaceSnapshot, VarianceBreakdown,
 } from "@everett-labs/unfold-js";
 
 declare const surface: Surface;
@@ -66,6 +67,25 @@ view.earlyExercisePremium("put", 100);
 view.quotedStrikeRange();
 
 for (const expiry of [e, view]) {
+  const basis: DeltaBasis = "discounted_forward";
+  const opts: DeltaBasisOptions = { basis };
+  const smile: DeltaPoint | null = expiry.smileAtDelta("put", -0.25, opts);
+  const strike: number | null = expiry.strikeForDelta("call", 0.25);
+  const vol: number | null = expiry.ivAtDelta("put", -0.25, { basis: "spot" });
+  const black: BlackGreeks | null = expiry.blackGreeks("call", 100, opts);
+  const sticky: SurfaceGreeks = expiry.surfaceGreeks("call", 100, { basis: "forward" });
+  const dual: DualGreeks = expiry.dualGreeks("put", 100);
+  // @ts-expect-error Strict IV may be unavailable.
+  const delta: number = black.delta;
+  // @ts-expect-error Only canonical basis names are accepted.
+  expiry.smileAtDelta("call", 0.25, { basis: "discountedForward" });
+  // @ts-expect-error The option key is basis.
+  expiry.strikeForDelta("call", 0.25, { deltaBasis: "spot" });
+  // @ts-expect-error Omit basis to use forward delta.
+  expiry.surfaceGreeks("put", 100, { basis: null });
+  // @ts-expect-error Strike derivatives are independent of the delta basis.
+  expiry.dualGreeks("call", 100, { basis: "forward" });
+
   const mf: ModelFreeVariance = expiry.modelFreeVariance();
   const breakdown: VarianceBreakdown | null = mf.breakdown;
   const total: number = expiry.modelFreeVarianceIn();

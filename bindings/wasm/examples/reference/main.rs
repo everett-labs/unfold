@@ -20,14 +20,20 @@ use serde_json::Value;
 use serde_json::json;
 use unfold_core::CarryQuery;
 use unfold_core::ContractSpec;
+use unfold_core::DeltaBasis;
+use unfold_core::DeltaBasis::DiscountedForward;
+use unfold_core::DeltaBasis::Forward;
+use unfold_core::DeltaBasis::Spot;
 use unfold_core::DividendPolicy;
 use unfold_core::ExerciseStyle::American;
 use unfold_core::ExerciseStyle::European;
+use unfold_core::Exn;
 use unfold_core::Expiry;
 use unfold_core::ExpiryQuotes;
 use unfold_core::Fit;
 use unfold_core::ModelFreeVariance;
 use unfold_core::OptionChain;
+use unfold_core::OptionKind;
 use unfold_core::OptionKind::Call;
 use unfold_core::OptionKind::Put;
 use unfold_core::PremiumStyle;
@@ -35,6 +41,7 @@ use unfold_core::Quote;
 use unfold_core::SettlementKind;
 use unfold_core::Surface;
 use unfold_core::UnderlyingKind;
+use unfold_core::UnfoldError;
 use unfold_core::unfold;
 
 fn quickstart() -> OptionChain {
@@ -62,6 +69,52 @@ fn variance(value: ModelFreeVariance, puts: f64, central: f64, full: f64) -> Val
         },
         "modelFreeVarianceIn": { "puts": puts, "central": central, "full": full },
     })
+}
+
+fn bases(spec: ContractSpec) -> &'static [DeltaBasis] {
+    if spec.is_inverse() {
+        &[Forward]
+    } else if spec.is_futures() {
+        &[Forward, DiscountedForward]
+    } else {
+        &[Forward, DiscountedForward, Spot]
+    }
+}
+
+// Exercise both inherent APIs directly, independently of Wasm dispatch.
+macro_rules! greeks {
+    ($e:ident, $spec:expr) => {{
+        let f = $e.forward();
+        let mut probes = json!({});
+        for (side, kind, delta, otm) in [
+            ("call", Call, 0.25, 1.025 * f),
+            ("put", Put, -0.25, 0.975 * f),
+        ] {
+            let mut sample = json!({
+                "dual": {
+                    "atm": $e.dual_greeks(kind, f)?,
+                    "otm": $e.dual_greeks(kind, otm)?,
+                },
+            });
+            for &basis in bases($spec) {
+                let at = |k| -> unfold_core::Result<Value> {
+                    Ok(json!({
+                        "black": $e.black_greeks_with(kind, k, basis)?,
+                        "surface": $e.surface_greeks_with(kind, k, basis)?,
+                    }))
+                };
+                sample[unfold_bindings::delta_basis_name(basis)] = json!({
+                    "smile": $e.smile_at_delta_with(kind, delta, basis)?,
+                    "strike": $e.strike_for_delta_with(kind, delta, basis)?,
+                    "iv": $e.iv_at_delta_with(kind, delta, basis)?,
+                    "atm": at(f)?,
+                    "otm": at(otm)?,
+                });
+            }
+            probes[side] = sample;
+        }
+        probes
+    }};
 }
 
 fn interpolated_variance(surface: &Surface) -> unfold_core::Result<Vec<Value>> {
@@ -179,7 +232,15 @@ fn checks(chain: &OptionChain, original: &Fit) -> unfold_core::Result<Value> {
         error(unfold(&input))
     };
     let listed = original.surface.interpolate_expiry(e.maturity())?;
+    // Invalid strings cannot reach typed core methods. Normalize the parser
+    // failures to the public binding error shape.
+    let invalid = |msg| Exn::new(UnfoldError::invalid_input(msg));
     let mut errors = json!({
+        "badBasis": error(unfold_bindings::delta_basis("unknown").map_err(invalid)),
+        "badKind": error(serde_json::from_value::<OptionKind>(json!("CALL"))
+            .map_err(|_| invalid("kind must be 'call' or 'put'"))),
+        "badDelta": error(e.smile_at_delta(Put, 0.25)),
+        "zeroDualStrike": error(listed.dual_greeks(Call, 0.0)),
         "zeroMaturity": error(original.surface.carry().interpolate(0.0)),
         "nanMaturity": error(original.surface.interpolate_expiry(f64::NAN)),
         "pastLast": error(original.surface.interpolate_expiry(e.maturity() + 1.0)),
@@ -294,6 +355,13 @@ fn checks(chain: &OptionChain, original: &Fit) -> unfold_core::Result<Value> {
     let first = engine.fit(chain)?;
     let next = engine.fit_anchored(&edited, &first.surface)?;
     Ok(json!({
+        "greeks": greeks!(e, original.surface.spec()),
+        "greekWings": {
+            "black": e.black_greeks(Call, 1e100)?,
+            "smile": e.smile_at_delta(Call, 1e-300)?,
+            "strike": e.strike_for_delta(Call, 1e-300)?,
+            "iv": e.iv_at_delta(Call, 1e-300)?,
+        },
         "overrides": {
             "audit": next.audit,
             "standalone": unfold_core::audit_surface(&next.surface, None, 1e-6, 1e-3)?.shape,
@@ -329,6 +397,7 @@ fn scenario(name: &str, chain: &OptionChain) -> unfold_core::Result<Value> {
             _ => e.forward() * 0.975,
         };
         expiries.push(json!({
+            "greeks": greeks!(e, fit.surface.spec()),
             "pricing": pricing::queries(e, strike)?,
             "maturity":e.maturity(), "label":e.label(), "values":values(e, e.forward())?,
         }));
@@ -357,6 +426,7 @@ fn interpolation(spot: &Surface, futures: &Surface) -> unfold_core::Result<Value
         let log = d.log_returns().condition(-0.05..0.1)?;
         let k = 100.0;
         Ok(json!({
+            "greeks": greeks!(e, spot.spec()),
             "carry": point, "call": e.european_price(Call, k)?, "put": e.european_price(Put, k)?,
             "iv": e.iv(k)?, "mean": d.mean()?, "moments": d.moments()?, "mode": d.mode()?,
             "cdf": d.cdf(k), "median": d.quantile(0.5), "quotedMass": d.quoted_mass(),
@@ -386,6 +456,8 @@ fn interpolation(spot: &Surface, futures: &Surface) -> unfold_core::Result<Value
         "discrete": sample(between, DividendPolicy::DiscreteAtEstimatedTime)?,
         "short": sample(spot.carry().maturities()[0] / 2.0, DividendPolicy::Smooth)?,
         "futures": {
+            "greeks": greeks!(e, futures.spec()),
+            "unsupportedBasis": error(e.black_greeks_with(Call, 1e100, Spot)),
             "delivery": e.delivery(), "carry": futures.carry().interpolate_with(t, query)?,
             "expiry": e.carry(), "missing": rejected(None), "unknown": rejected(Some("unknown")),
         },

@@ -127,8 +127,80 @@ interface VarianceQueries {
   modelFreeVarianceIn(bounds?: { low?: number; high?: number }): number;
 }
 
+/**
+ * All contracts support forward delta. Linear contracts also support
+ * discounted forward delta, identical to forward for daily margining.
+ * Spot delta uses the total implied yield of a linear spot contract.
+ */
+export type DeltaBasis = "forward" | "discounted_forward" | "spot";
+
+export interface DeltaBasisOptions {
+  /** Defaults to undiscounted forward delta. */
+  basis?: DeltaBasis;
+}
+
+/** A strict IV and the signed delta achieved at the resolved strike. */
+export interface DeltaPoint {
+  basis: DeltaBasis;
+  /** Strike in contract units. */
+  strike: number;
+  /** Annualized decimal volatility at this strike. */
+  iv: number;
+  /** Signed Black delta recomputed at the returned strike and IV. */
+  delta: number;
+}
+
+/**
+ * European-equivalent sensitivities in decimal volatility and years.
+ * Inverse contracts use the quote-currency equivalent of the premium.
+ * Gamma, vanna and volga differentiate the ordinary option value.
+ */
+export interface BlackGreeks {
+  basis: DeltaBasis;
+  iv: number;
+  delta: number;
+  gamma: number;
+  /** Price change per unit of decimal volatility. */
+  vega: number;
+  /** Negative maturity derivative at fixed volatility and strike. */
+  theta: number;
+  /** Volatility derivative of delta. */
+  vanna: number;
+  /** Volatility derivative of vega. */
+  volga: number;
+  /** Delta less premium divided by the underlying price in this basis. */
+  premium_adjusted_delta: number;
+}
+
+export interface SurfaceGreeks {
+  basis: DeltaBasis;
+  sticky_moneyness_delta: number;
+  sticky_moneyness_gamma: number;
+}
+
+/** Strike derivatives in native premium units, including coins for inverse contracts. */
+export interface DualGreeks {
+  delta: number;
+  gamma: number;
+}
+
+interface SmileQueries {
+  /** Resolve positive call or negative put delta. Returns null if strict IV is unavailable. */
+  smileAtDelta(kind: OptionKind, delta: number, options?: DeltaBasisOptions): DeltaPoint | null;
+  /** Return the strike of the resolved smile point, or null. */
+  strikeForDelta(kind: OptionKind, delta: number, options?: DeltaBasisOptions): number | null;
+  /** Return the strict IV of the resolved smile point, or null. */
+  ivAtDelta(kind: OptionKind, delta: number, options?: DeltaBasisOptions): number | null;
+  /** Evaluate analytic Black Greeks at a positive strike, or null without strict IV. */
+  blackGreeks(kind: OptionKind, strike: number, options?: DeltaBasisOptions): BlackGreeks | null;
+  /** Hold the normalized smile fixed and differentiate at a fixed strike, without requiring IV. */
+  surfaceGreeks(kind: OptionKind, strike: number, options?: DeltaBasisOptions): SurfaceGreeks;
+  /** Differentiate the European-equivalent premium with respect to strike. */
+  dualGreeks(kind: OptionKind, strike: number): DualGreeks;
+}
+
 /** Price contracts and query the fitted curve for one maturity in strike units. */
-export interface Expiry extends Pricing, VarianceQueries {
+export interface Expiry extends Pricing, VarianceQueries, SmileQueries {
   /** Return the supplied expiry label, or `null` if omitted. */
   label(): string | null;
   /** Return the futures delivery identifier, or `null` if omitted. */
@@ -177,7 +249,7 @@ export interface Expiry extends Pricing, VarianceQueries {
 }
 
 /** A borrowed European view. Its immutable carry point survives `fit.free()`. */
-export interface InterpolatedExpiry extends VarianceQueries {
+export interface InterpolatedExpiry extends VarianceQueries, SmileQueries {
   /** Futures delivery name, or null for spot or an unnamed delivery. */
   delivery(): string | null;
   /** Copy of the carry values that remains usable after release. */
@@ -284,6 +356,43 @@ function varianceQueries(query: Query): VarianceQueries {
     modelFreeVarianceIn(bounds) {
       query.check();
       return query.ask({ modelFreeVarianceIn: parseBounds(bounds) });
+    },
+  };
+}
+
+function parseBasis(options: DeltaBasisOptions = {}) {
+  record(options, "options");
+  let basis: DeltaBasis | undefined;
+  for (const key of Reflect.ownKeys(options)) {
+    if (key !== "basis") invalid("options only accept basis");
+    if (Object.hasOwn(options, key)) basis = options[key];
+  }
+  if (basis !== undefined && typeof basis !== "string") invalid("basis must be a string");
+  return basis;
+}
+
+function smileQueries(query: Query): SmileQueries {
+  function check(kind: OptionKind, value: number, name: "delta" | "strike") {
+    query.check();
+    if (kind !== "call" && kind !== "put") invalid("kind must be 'call' or 'put'");
+    if (typeof value !== "number") invalid(`${name} must be a number`);
+  }
+  function scalar<K extends Exclude<keyof SmileQueries, "dualGreeks">>(
+    op: K, kind: OptionKind, value: number, options?: DeltaBasisOptions,
+  ): ReturnType<SmileQueries[K]> {
+    check(kind, value, op === "blackGreeks" || op === "surfaceGreeks" ? "strike" : "delta");
+    return query.ask({ smile: { [op]: [kind, value, parseBasis(options)] } });
+  }
+  return {
+    smileAtDelta: (kind, d, options) => scalar("smileAtDelta", kind, d, options),
+    strikeForDelta: (kind, d, options) => scalar("strikeForDelta", kind, d, options),
+    ivAtDelta: (kind, d, options) => scalar("ivAtDelta", kind, d, options),
+    blackGreeks: (kind, k, options) => scalar("blackGreeks", kind, k, options),
+    surfaceGreeks: (kind, k, options) => scalar("surfaceGreeks", kind, k, options),
+    dualGreeks(kind, strike) {
+      check(kind, strike, "strike");
+      if (arguments.length > 2) invalid("dualGreeks does not accept options");
+      return query.ask({ smile: { dualGreeks: [kind, strike] } });
     },
   };
 }
@@ -403,6 +512,7 @@ function interpolatedExpiry(id: number, check: () => void, args: ReturnType<type
       return query.ask({ iv: strike });
     },
     ...varianceQueries(query),
+    ...smileQueries(query),
     distribution: () => distribution(query),
   };
 }
@@ -563,6 +673,7 @@ function createSurface({ id, expiries, spec, quote_selection, carry }: SurfaceSu
       ivSmoothed: k => query.ask({ ivSmoothed: k }),
       totalVariance: k => query.ask({ totalVariance: k }),
       ...varianceQueries(query),
+      ...smileQueries(query),
       distribution: () => distribution(query),
       evaluate,
     };

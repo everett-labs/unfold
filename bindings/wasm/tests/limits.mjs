@@ -25,17 +25,29 @@ export function wasmCarryTolerance(field, expected) {
   return carryAmounts.has(field) ? wasmAmountTolerance(expected) : WASM_FACTOR_TOLERANCE;
 }
 
-// The Python wheel and native reference must run on the same target.
-export function checkNative(actual, expected, label) {
+function checkScalars(actual, expected, label, tolerance) {
   if (typeof expected === "number") {
-    close(actual, expected, label, 1e-12 + 1e-10 * Math.abs(expected));
+    close(actual, expected, label, tolerance(expected));
   } else if (expected && typeof expected === "object") {
+    assert.ok(actual && typeof actual === "object", label);
     assert.equal(Array.isArray(actual), Array.isArray(expected), label);
     assert.deepEqual(Object.keys(actual).sort(), Object.keys(expected).sort(), label);
-    for (const [key, value] of Object.entries(expected)) checkNative(actual[key], value, `${label}.${key}`);
+    for (const [key, value] of Object.entries(expected)) {
+      checkScalars(actual[key], value, `${label}.${key}`, tolerance);
+    }
   } else {
     assert.equal(actual, expected, label);
   }
+}
+
+// The Python wheel and native reference must run on the same target.
+export function checkNative(actual, expected, label) {
+  checkScalars(actual, expected, label, x => 1e-12 + 1e-10 * Math.abs(x));
+}
+
+// Scale up for large strikes and vegas, and down for coin-denominated strike derivatives.
+export function checkWasmGreeks(actual, expected, label) {
+  checkScalars(actual, expected, label, x => 1e-12 + 1e-7 * Math.abs(x));
 }
 
 export function checkSummary(actual, expected, name) {

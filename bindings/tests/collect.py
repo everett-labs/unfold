@@ -38,6 +38,61 @@ def variance(e):
     }
 
 
+def delta_point(p):
+    if p is None:
+        return None
+    return dict(basis=p.basis, strike=p.strike, iv=p.iv, delta=p.delta)
+
+
+def black_greeks(g):
+    if g is None:
+        return None
+    return dict(
+        basis=g.basis, iv=g.iv, delta=g.delta, gamma=g.gamma, vega=g.vega, theta=g.theta,
+        vanna=g.vanna, volga=g.volga, premium_adjusted_delta=g.premium_adjusted_delta,
+    )
+
+
+def greeks(e, spec):
+    bases = ["forward"]
+    if spec["settlement"] == "linear":
+        bases.append("discounted_forward")
+        if spec["underlying"] == "spot":
+            bases.append("spot")
+
+    def sample(kind, delta, otm):
+        def dual(strike):
+            g = e.dual_greeks(kind, strike)
+            return dict(delta=g.delta, gamma=g.gamma)
+
+        def at(strike, basis):
+            surface = e.surface_greeks(kind, strike, basis=basis)
+            return {
+                "black": black_greeks(e.black_greeks(kind, strike, basis=basis)),
+                "surface": dict(
+                    basis=surface.basis,
+                    sticky_moneyness_delta=surface.sticky_moneyness_delta,
+                    sticky_moneyness_gamma=surface.sticky_moneyness_gamma,
+                ),
+            }
+
+        result = {"dual": {"atm": dual(e.forward), "otm": dual(otm)}}
+        for basis in bases:
+            result[basis] = {
+                "smile": delta_point(e.smile_at_delta(kind, delta, basis=basis)),
+                "strike": e.strike_for_delta(kind, delta, basis=basis),
+                "iv": e.iv_at_delta(kind, delta, basis=basis),
+                "atm": at(e.forward, basis),
+                "otm": at(otm, basis),
+            }
+        return result
+
+    return {
+        "call": sample("call", 0.25, 1.025 * e.forward),
+        "put": sample("put", -0.25, 0.975 * e.forward),
+    }
+
+
 def values(e, k):
     c, p = e.prices([("call", k), ("put", k)])
     d = e.distribution
@@ -115,6 +170,7 @@ def read_surface(surface, data):
             {
                 "label": e.label, "maturity": e.maturity, "values": values(e, data["strikes"][i]),
                 "pricing": queries(e, data["points"][i]),
+                "greeks": greeks(e, surface.spec),
             }
             for i, e in enumerate(surface.expiries)
         ],
@@ -155,6 +211,7 @@ def interpolation(inputs):
         log = d.log_returns().condition(-0.05, 0.1)
         m = d.moments()
         return {
+            "greeks": greeks(view, spot.spec),
             "carry": asdict(point), "call": view.european_price("call", 100),
             "put": view.european_price("put", 100), "iv": view.iv(100), "mean": d.mean(),
             "moments": dict(mean=m.mean, variance=m.variance, skewness=m.skewness, excess_kurtosis=m.excess_kurtosis),
@@ -175,6 +232,8 @@ def interpolation(inputs):
         "smooth": sample(between), "discrete": sample(between, "discrete_at_estimated_time"),
         "short": sample(spot.carry.maturities[0] / 2),
         "futures": {
+            "greeks": greeks(view, futures.spec),
+            "unsupportedBasis": error(lambda: view.black_greeks("call", 1e100, basis="spot")),
             "delivery": view.delivery, "carry": asdict(futures.carry.interpolate(t, delivery="A")),
             "expiry": asdict(view.carry), "missing": rejected(None), "unknown": rejected("unknown"),
         },
@@ -225,6 +284,10 @@ def collect(data):
     log = e.pricer().log_moneyness()
     listed = fit.surface.interpolate_expiry(e.maturity)
     errors = {
+        "badBasis": error(lambda: e.black_greeks("call", 1e100, basis="unknown")),
+        "badKind": error(lambda: e.surface_greeks("CALL", k)),
+        "badDelta": error(lambda: e.smile_at_delta("put", 0.25)),
+        "zeroDualStrike": error(lambda: listed.dual_greeks("call", 0)),
         "zeroMaturity": error(lambda: fit.surface.carry.interpolate(0)),
         "nanMaturity": error(lambda: fit.surface.interpolate_expiry(math.nan)),
         "pastLast": error(lambda: fit.surface.interpolate_expiry(e.maturity + 1)),
@@ -282,6 +345,13 @@ def collect(data):
     grid = [0.05, -0.03, 0.05]
     return {
         "interpolation": interpolation(data["interpolationInputs"]),
+        "greeks": greeks(e, fit.surface.spec),
+        "greekWings": {
+            "black": black_greeks(e.black_greeks("call", 1e100)),
+            "smile": delta_point(e.smile_at_delta("call", 1e-300)),
+            "strike": e.strike_for_delta("call", 1e-300),
+            "iv": e.iv_at_delta("call", 1e-300),
+        },
         "statistics": [view.mean(), view.mode(), m.mean, m.variance, m.skewness, m.excess_kurtosis,
                        *view.densities(grid), *view.cdfs(grid), *view.probs_above(grid), *view.quantiles(grid)],
         "python": sys.version.split()[0], "target": target(), **summary(fit),

@@ -428,7 +428,7 @@ test("tree validation happens at construction and never truncates or changes a l
   }
 });
 
-function varianceViews(surface) {
+function expiryViews(surface) {
   const [first, second] = surface.expiries();
   return [
     first,
@@ -442,7 +442,7 @@ test("model-free variance splits the quoted span only at listed maturities", asy
   await init();
   const fit = unfold(native.interpolationInputs.spot);
   t.after(fit.free);
-  const [first, listed, blended, short] = varianceViews(fit.surface);
+  const [first, listed, blended, short] = expiryViews(fit.surface);
   const [low, high] = first.quotedStrikeRange();
   const mf = first.modelFreeVariance();
   assert.deepEqual(listed.modelFreeVariance(), mf);
@@ -467,7 +467,7 @@ test("variance ranges partition the full result and copied data survives release
   await init();
   const fit = unfold(native.interpolationInputs.spot);
   t.after(fit.free);
-  const views = varianceViews(fit.surface);
+  const views = expiryViews(fit.surface);
   const results = views.map(e => {
     const mf = e.modelFreeVariance();
     const part = e.modelFreeVarianceIn;
@@ -499,7 +499,7 @@ test("variance bounds reject malformed objects, invalid strikes and collapsed ra
   await init();
   const fit = unfold(native.interpolationInputs.spot);
   t.after(fit.free);
-  for (const e of varianceViews(fit.surface)) {
+  for (const e of expiryViews(fit.surface)) {
     const part = e.modelFreeVarianceIn;
     for (const bounds of [null, 1, [], { lo: 90 }, { typo: undefined }, { [Symbol()]: 1 },
                           { low: 110, high: 90 }]) {
@@ -559,6 +559,111 @@ test("conditional views validate bounds and preserve typed grid order", async ()
 const fixture = file => native.fixtures.find(x => x.file === file).input;
 const margin = fixture("syn_futures_style_margin.json");
 const inverse = fixture("syn_crypto_inverse_pure.json");
+
+test("signed quarter deltas round-trip on listed, exact, blended and contracted expiries", async t => {
+  await init();
+  const fit = unfold(native.interpolationInputs.spot);
+  t.after(fit.free);
+  for (const e of expiryViews(fit.surface)) {
+    const f = e.forward();
+    for (const [basis, multiplier] of [
+      ["forward", 1], ["discounted_forward", e.discountFactor()],
+      ["spot", e.prepaidForward() / fit.surface.carry().spot],
+    ]) {
+      const options = { basis };
+      for (const [kind, target] of [["call", 0.25], ["put", -0.25]]) {
+        const point = e.smileAtDelta(kind, target, options);
+        assert.equal(point.basis, basis);
+        close(point.delta, target, "achieved delta", 1e-9);
+        assert.equal(point.iv, e.iv(point.strike));
+        assert.equal(e.strikeForDelta(kind, target, options), point.strike);
+        assert.equal(e.ivAtDelta(kind, target, options), point.iv);
+        const black = e.blackGreeks(kind, point.strike, options);
+        assert.equal(black.basis, basis);
+        close(black.delta, target, "Black delta", 1e-9);
+      }
+      const call = e.surfaceGreeks("call", f, options);
+      const put = e.surfaceGreeks("put", f, options);
+      assert.equal(call.basis, basis);
+      close(call.sticky_moneyness_delta - put.sticky_moneyness_delta, multiplier, basis, 1e-13);
+      assert.equal(call.sticky_moneyness_gamma, put.sticky_moneyness_gamma);
+    }
+    const far = f * 1e100;
+    assert.equal(e.iv(far), null);
+    assert.equal(e.blackGreeks("put", far), null);
+    close(e.surfaceGreeks("put", far).sticky_moneyness_delta, -1, "far put", 1e-12);
+    close(e.dualGreeks("put", far).delta, e.discountFactor(), "far put strike slope", 1e-12);
+  }
+});
+
+test("inverse dual Greeks differentiate coin premiums even with a spot reference", async t => {
+  await init();
+  const fit = unfold(inverse);
+  t.after(fit.free);
+  for (const e of expiryViews(fit.surface)) {
+    const f = e.forward();
+    const call = e.dualGreeks("call", f);
+    const put = e.dualGreeks("put", f);
+    close(f * (put.delta - call.delta), 1, "inverse put-call slope", 1e-12);
+    assert.ok(call.gamma > 0);
+    assert.equal(put.gamma, call.gamma);
+  }
+  const tiny = fit.surface.interpolateExpiry(1e-34);
+  assert.equal(tiny.strikeForDelta("call", 0.5), tiny.forward());
+  assert.equal(tiny.smileAtDelta("call", 0.25), null);
+  assert.equal(tiny.strikeForDelta("call", 0.25), null);
+  assert.equal(tiny.ivAtDelta("call", 0.25), null);
+});
+
+test("unsupported bases take precedence over invalid coordinates and unavailable wing IV", async t => {
+  await init();
+  for (const [chain, bases] of [[margin, ["spot"]], [inverse, ["spot", "discounted_forward"]]]) {
+    const fit = unfold(chain);
+    t.after(fit.free);
+    const first = fit.surface.expiry(0);
+    for (const e of [first, fit.surface.interpolateExpiry(first.maturity())]) {
+      const f = e.forward();
+      assert.equal(e.blackGreeks("call", f * 1e100), null);
+      for (const basis of bases) {
+        const unsupported = err => invalidInput(err) && err.message === native.interpolation.futures.unsupportedBasis.message;
+        assert.throws(() => e.blackGreeks("call", f * 1e100, { basis }), unsupported);
+        for (const [query, valid] of [
+          [e.smileAtDelta, 0.25], [e.strikeForDelta, 0.25], [e.ivAtDelta, 0.25],
+          [e.blackGreeks, f], [e.surfaceGreeks, f],
+        ]) {
+          assert.throws(() => query("call", valid, { basis }), unsupported);
+          assert.throws(() => query("call", 0, { basis }), unsupported);
+        }
+      }
+    }
+  }
+});
+
+test("smile queries validate own options and arguments only while the fit is live", async t => {
+  await init();
+  const fit = unfold(input);
+  t.after(fit.free);
+  const e = fit.surface.expiry(0);
+  const views = [e, fit.surface.interpolateExpiry(e.maturity())];
+  for (const view of views) {
+    for (const options of [null, 1, [], { deltaBasis: "spot" }, { [Symbol()]: undefined },
+                           { basis: null }, { basis: true }, { basis: "unknown" }]) {
+      assert.throws(() => view.smileAtDelta("call", 0.25, options), invalidInput);
+    }
+    for (const options of [undefined, { basis: undefined }, Object.create({ basis: "spot" })]) {
+      assert.equal(view.blackGreeks("call", 100, options).basis, "forward");
+    }
+    assert.throws(() => view.ivAtDelta("CALL", 0.25), invalidInput);
+    assert.throws(() => view.strikeForDelta("put", "-0.25"), invalidInput);
+    assert.throws(() => view.surfaceGreeks("put", true), invalidInput);
+    assert.throws(() => view.dualGreeks("call", 100, { basis: "forward" }), invalidInput);
+  }
+  assert.throws(() => e.blackGreeks("call", 100, { get basis() { fit.free(); return "spot"; } }), ReferenceError);
+  for (const view of views) {
+    assert.throws(() => view.smileAtDelta("CALL", false, null), ReferenceError);
+    assert.throws(() => view.dualGreeks("put", "100"), ReferenceError);
+  }
+});
 
 function snapshotOf(chain, options) {
   const fit = unfold(chain, options);
