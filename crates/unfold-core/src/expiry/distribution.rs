@@ -562,6 +562,95 @@ enum ContractedPoint {
     Invalid(f64),
 }
 
+impl<'a> Mixture<'a> {
+    fn distribution_components(self) -> impl Iterator<Item = (f64, Expiry<'a>)> {
+        self.components().filter(|(w, _)| *w > 0.)
+    }
+
+    fn distribution_sum(self, f: impl Fn(Expiry<'a>) -> f64) -> f64 {
+        self.distribution_components().map(|(w, e)| w * f(e)).sum()
+    }
+
+    // A single fitted law keeps raw units throughout conditioning. In a
+    // blend each expiry must contribute its clock weight at full support.
+    fn measure_components(self) -> impl Iterator<Item = (ComponentScale, Expiry<'a>)> {
+        self.distribution_components().map(move |(weight, e)| {
+            let scale = match self {
+                Self::Fitted(_) => ComponentScale::raw(weight),
+                Self::Blended { .. } => ComponentScale::blended(weight, e),
+            };
+            (scale, e)
+        })
+    }
+
+    fn conditioned(self, c: Condition, f: impl Fn(Expiry<'a>) -> f64) -> f64 {
+        // Match condition's sum before dividing so the full interval is exactly one.
+        let sum = self
+            .measure_components()
+            .map(|(scale, e)| scale.weighted(f(e)))
+            .sum::<Option<f64>>();
+        if let Some(sum) = sum {
+            return sum / c.mass;
+        }
+        // Subnormal contributions may already have rounded in c.mass.
+        // Scale both sums identically so full mass stays exact across gaps.
+        let mut sum = 0.;
+        let mut retained = 0.;
+        for (scale, e) in self.measure_components() {
+            sum += scale.apply(f(e), c.mass);
+            retained += scale.apply(e.raw_mass(c.low_x(), c.high_x()), c.mass);
+        }
+        sum / retained
+    }
+}
+
+#[derive(Clone, Copy)]
+struct ComponentScale {
+    weight: f64,
+    total: f64,
+    valid: bool,
+}
+
+impl ComponentScale {
+    fn raw(weight: f64) -> Self {
+        Self {
+            weight,
+            total: 1.,
+            valid: true,
+        }
+    }
+
+    fn blended(weight: f64, expiry: Expiry<'_>) -> Self {
+        let cumulative = expiry.cumulative();
+        Self {
+            weight,
+            total: cumulative.total,
+            valid: cumulative.valid,
+        }
+    }
+
+    fn checked(self) -> Result<Self> {
+        if !self.valid || !self.total.is_finite() || self.total <= 0. {
+            bail!(UnfoldError::solver_failure("invalid distribution mass"));
+        }
+        Ok(self)
+    }
+
+    fn weighted(self, value: f64) -> Option<f64> {
+        // Match the CDF's order: one ULP can move a quantile across a gap.
+        let weighted = self.weight * (value / self.total);
+        (weighted.is_normal() || value == 0.).then_some(weighted)
+    }
+
+    fn apply(self, value: f64, mass: f64) -> f64 {
+        if let Some(weighted) = self.weighted(value) {
+            weighted / mass
+        } else {
+            scaled_product(&[self.weight, value], &[self.total, mass])
+        }
+    }
+}
+
 /// Risk-neutral distribution of the terminal underlying price for one expiry.
 ///
 /// Queries start in price units. Use [`normalized()`](Self::normalized) for
@@ -704,6 +793,31 @@ impl<'a> Distribution<'a> {
         })
     }
 
+    fn bounds(&self) -> (Ratio, Ratio) {
+        self.condition
+            .map_or((Ratio::ZERO, Ratio::INFINITY), |c| (c.low_x(), c.high_x()))
+    }
+
+    fn for_each_segment(
+        &self,
+        mut visit: impl FnMut(f64, Segment<'a>) -> Result<()>,
+    ) -> Result<()> {
+        let (low, high) = self.bounds();
+        // Normalize before multiplying by small offsets in remote wings.
+        let mass = self.condition.map_or(1., |c| c.mass);
+        match self.source {
+            Source::Contracted(t) => t
+                .segments(low, high)
+                .try_for_each(|s| visit(s.piece.checked_mass()? / mass, s)),
+            Source::Mixture(mix) => mix.measure_components().try_for_each(|(scale, e)| {
+                let scale = scale.checked()?;
+                e.pieces(low, high).try_for_each(|p| {
+                    visit(scale.apply(p.checked_mass()?, mass), Segment::displayed(p))
+                })
+            }),
+        }
+    }
+
     /// Restrict this view in its current units. Open endpoints have zero
     /// density. Further restrictions intersect this one. Explicit bounds
     /// must be finite and the retained mass must be positive and normal.
@@ -724,7 +838,7 @@ impl<'a> Distribution<'a> {
         if c.low_x() >= c.high_x() {
             bail!(UnfoldError::invalid_input("empty distribution interval"));
         }
-        // Sum each component before weighting, in the same order as interval_mass.
+        // Sum each component before weighting, in the same order as raw_mass.
         let (low, high) = (c.low_x(), c.high_x());
         c.mass = match self.source {
             Source::Contracted(t) => t
@@ -732,13 +846,13 @@ impl<'a> Distribution<'a> {
                 .map(|s| s.piece.checked_mass())
                 .sum::<Result<f64>>()?,
             Source::Mixture(mix) => mix
-                .components()
-                .map(|(w, e)| {
+                .measure_components()
+                .map(|(scale, e)| {
                     let mass = e
                         .pieces(low, high)
                         .map(Piece::checked_mass)
                         .sum::<Result<f64>>()?;
-                    Ok(w * mass)
+                    Ok(scale.checked()?.apply(mass, 1.))
                 })
                 .sum::<Result<f64>>()?,
         };
@@ -792,8 +906,10 @@ impl<'a> Distribution<'a> {
     }
 
     fn mixture_density(&self, mix: Mixture<'a>, x: Ratio) -> f64 {
-        let density = mix.blend(|e| e.density_at(x));
-        let density = density / self.condition.map_or(1., |c| c.mass);
+        let density = match self.condition {
+            None => mix.distribution_sum(|e| e.density_at(x)),
+            Some(c) => mix.conditioned(c, |e| e.density_at(x)),
+        };
         match self.coordinate {
             Coordinate::Price => density / self.source.forward(),
             Coordinate::Normalized => density,
@@ -812,7 +928,7 @@ impl<'a> Distribution<'a> {
         }
         match self.source {
             Source::Contracted(t) => t.tails(x).below,
-            Source::Mixture(mix) => mix.blend(|e| e.tails(x).below),
+            Source::Mixture(mix) => mix.distribution_sum(|e| e.tails(x).below),
         }
     }
 
@@ -827,7 +943,7 @@ impl<'a> Distribution<'a> {
         }
         match self.source {
             Source::Contracted(t) => t.tails(x).above,
-            Source::Mixture(mix) => mix.blend(|e| e.tails(x).above),
+            Source::Mixture(mix) => mix.distribution_sum(|e| e.tails(x).above),
         }
     }
 
@@ -851,7 +967,10 @@ impl<'a> Distribution<'a> {
         }
         match self.source {
             Source::Contracted(t) => t.interval_mass(a, b, self.condition),
-            Source::Mixture(mix) => mix.blend(|e| e.interval_mass(a, b, self.condition)),
+            Source::Mixture(mix) => match self.condition {
+                None => mix.distribution_sum(|e| e.interval_mass(a, b)),
+                Some(c) => mix.conditioned(c, |e| e.raw_mass(a, b)),
+            },
         }
     }
 
@@ -890,19 +1009,16 @@ impl<'a> Distribution<'a> {
     fn quantile_bracket(&self, mix: Mixture<'a>, p: f64) -> Option<(Ratio, Ratio)> {
         // Drop inactive components before inversion. Conditioning can also
         // leave just one component with support inside the retained interval.
-        let mut endpoints = mix
-            .components()
-            .filter(|(w, _)| *w > 0.)
-            .filter_map(|(_, e)| {
-                let mut condition = self.condition;
-                if let Some(c) = &mut condition {
-                    c.mass = e.pieces(c.low_x(), c.high_x()).map(Piece::mass).sum();
-                    if c.mass == 0. {
-                        return None;
-                    }
+        let mut endpoints = mix.distribution_components().filter_map(|(_, e)| {
+            let mut condition = self.condition;
+            if let Some(c) = &mut condition {
+                c.mass = e.raw_mass(c.low_x(), c.high_x());
+                if c.mass == 0. {
+                    return None;
                 }
-                Some(e.quantile_at(p, condition))
-            });
+            }
+            Some(e.quantile_at(p, condition))
+        });
         let a = endpoints.next()?;
         let b = endpoints.next().unwrap_or(a);
         Some(if a < b { (a, b) } else { (b, a) })
@@ -915,7 +1031,9 @@ impl<'a> Distribution<'a> {
             let mid = Ratio(f64::from_bits((low.0.to_bits() + high.0.to_bits()) / 2));
             // At zero density only the CDF defines the plateau boundary.
             // Independently accumulated survival can disagree by one ULP.
-            let empty = mix.blend(|e| e.density_at(mid)) == 0.;
+            let empty = mix
+                .distribution_components()
+                .all(|(_, e)| e.density_at(mid) == 0.);
             let before = if empty || p <= 0.5 {
                 let below = self.below(mid);
                 if empty && below == p {
@@ -937,7 +1055,7 @@ impl<'a> Distribution<'a> {
     // Stop at the last occupied span, even when the CDF rounds to the
     // plateau probability slightly before the exact boundary.
     fn plateau_start(mix: Mixture<'a>, low: Ratio, mid: Ratio) -> Ratio {
-        mix.components()
+        mix.distribution_components()
             .filter_map(|(_, e)| e.pieces(low, mid).rev().find(|p| p.mass() > 0.))
             .fold(low, |start, p| if p.b > start { p.b } else { start })
     }
@@ -1018,15 +1136,14 @@ impl<'a> Expiry<'a> {
         }
     }
 
-    fn interval_mass(self, lo: Ratio, hi: Ratio, condition: Option<Condition>) -> f64 {
-        let total = if let Some(c) = condition {
-            c.mass
-        } else if let Some(mass) = self.tails(lo).interval(self.tails(hi)) {
-            return mass;
-        } else {
-            self.cumulative().total
-        };
-        self.pieces(lo, hi).map(Piece::mass).sum::<f64>() / total
+    fn raw_mass(self, lo: Ratio, hi: Ratio) -> f64 {
+        self.pieces(lo, hi).map(Piece::mass).sum()
+    }
+
+    fn interval_mass(self, lo: Ratio, hi: Ratio) -> f64 {
+        self.tails(lo)
+            .interval(self.tails(hi))
+            .unwrap_or_else(|| self.raw_mass(lo, hi) / self.cumulative().total)
     }
 
     fn quantile_at(self, p: f64, condition: Option<Condition>) -> Ratio {
@@ -1196,6 +1313,7 @@ fn linear_quantile(l: f64, r: f64, p: f64) -> f64 {
 pub(crate) struct Cumulative {
     nodes: Vec<Tails>,
     total: f64,
+    valid: bool,
 }
 
 impl Cumulative {
@@ -1203,12 +1321,16 @@ impl Cumulative {
         let len = expiry.surface.curve(expiry.index).breaks().len();
         let mut nodes = vec![Tails::default(); len];
         let mut total = 0.;
-        for (node, piece) in nodes
-            .iter_mut()
-            .zip(expiry.pieces(Ratio::ZERO, Ratio::INFINITY))
-        {
-            total += piece.mass();
-            node.below = total;
+        let mut valid = true;
+        // The final right wing contributes to the total but has no following knot.
+        for (i, piece) in expiry.pieces(Ratio::ZERO, Ratio::INFINITY).enumerate() {
+            total += piece.checked_mass().unwrap_or_else(|_| {
+                valid = false;
+                piece.mass()
+            });
+            if let Some(node) = nodes.get_mut(i) {
+                node.below = total;
+            }
         }
         let mut above = 0.;
         for (node, piece) in nodes
@@ -1219,12 +1341,15 @@ impl Cumulative {
             above += piece.mass();
             node.above = above;
         }
-        total += nodes[len - 1].above;
         for node in &mut nodes {
             node.below = (node.below / total).min(1.0);
             node.above = (node.above / total).min(1.0);
         }
-        Self { nodes, total }
+        Self {
+            nodes,
+            total,
+            valid,
+        }
     }
 }
 

@@ -24,19 +24,9 @@ use serde_json::json;
 use tests_integration::snapshot::linear;
 use tests_integration::snapshot::restore;
 use tests_integration::snapshot::triangle;
+use tests_integration::snapshot::triangle_pair;
 use unfold_core::Distribution;
 use unfold_core::Surface;
-
-fn triangle_pair() -> (Value, f64) {
-    let mut value = triangle();
-    let mut late = value["expiries"][0].clone();
-    let t = late["maturity"].as_f64().unwrap();
-    late["label"] = Value::Null;
-    late["maturity"] = json!(2. * t);
-    late["breakpoints"][4] = json!(2.);
-    value["expiries"].as_array_mut().unwrap().push(late);
-    (value, t)
-}
 
 fn normalized_at(surface: &Surface, t: f64) -> unfold_core::Result<Distribution<'_>> {
     Ok(surface.interpolate_expiry(t)?.distribution().normalized())
@@ -395,10 +385,14 @@ fn blended_exponential_wings_follow_nested_tails_and_valleys() -> unfold_core::R
     // Cancel the two log-density slopes at x. At the critical rate ratio
     // the two maxima coalesce. Away from it the left peak can win outright.
     let (base, _) = wings(0.4, 0.04, 0.)?;
-    let early = normalized_at(&base, 1.5 * t)?.density(3.) / normalized_at(&base, t)?.density(3.);
+    let early =
+        normalized_at(&base, 1.5 * t)?.prob_above(3.) / normalized_at(&base, t)?.prob_above(3.);
     let balanced = |k: f64, h: f64, x: f64| {
-        1e-9 * early / (1. - early) * (k / h).powi(2) * (k * x - 1.) / (1. - h * x)
-            * (h * (x - 2.) - k * (x - 1.75)).exp()
+        let raw = 1e-9 * early / (1. - early) * (k / h).powi(2) * (k * x - 1.) / (1. - h * x)
+            * (h * (x - 2.) - k * (x - 1.75)).exp();
+        // The last control p adds (3 / width + rate) * p to total mass.
+        // Solve p / M_late(p) = raw / M_early for the normalized slopes.
+        raw / (1. + (12. + k) * 1e-9 - (6. + h) * raw)
     };
     let k = 0.25;
     let h = k * (3. - 2. * 2_f64.sqrt());

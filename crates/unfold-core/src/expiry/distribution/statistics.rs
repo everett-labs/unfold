@@ -17,6 +17,7 @@ use std::ops::RangeBounds;
 
 use exn::bail;
 
+use super::ComponentScale;
 use super::Contraction;
 use super::Coordinate;
 use super::Distribution;
@@ -173,25 +174,6 @@ impl<'a> Distribution<'a> {
         }
     }
 
-    fn bounds(&self) -> (Ratio, Ratio) {
-        self.condition
-            .map_or((Ratio::ZERO, Ratio::INFINITY), |c| (c.low_x(), c.high_x()))
-    }
-
-    fn for_each_segment(
-        &self,
-        mut visit: impl FnMut(f64, Segment<'a>) -> Result<()>,
-    ) -> Result<()> {
-        let (low, high) = self.bounds();
-        match self.source {
-            Source::Contracted(t) => t.segments(low, high).try_for_each(|s| visit(1., s)),
-            Source::Mixture(mix) => mix.components().try_for_each(|(w, e)| {
-                e.pieces(low, high)
-                    .try_for_each(|p| visit(w, Segment::displayed(p)))
-            }),
-        }
-    }
-
     fn first_pass(&self) -> Result<(f64, Center, f64)> {
         let mut center = Center {
             axis: self.axis(),
@@ -199,12 +181,9 @@ impl<'a> Distribution<'a> {
             displacement: 0.,
             unit: 1.,
         };
-        // Normalize before multiplying by small offsets in remote wings.
-        let normalizer = self.condition.map_or(1., |c| c.mass);
         let mut mass = 0.;
         let mut sum = 0.;
-        self.for_each_segment(|w, p| {
-            let weight = w * p.piece.checked_mass()?;
+        self.for_each_segment(|weight, p| {
             if weight == 0. {
                 return Ok(());
             }
@@ -212,10 +191,10 @@ impl<'a> Distribution<'a> {
                 center.origin = p.origin(center.axis);
             }
             mass += weight;
-            sum += (weight / normalizer) * p.centered(center, |x| x)?;
+            sum += weight * p.centered(center, |x| x)?;
             Ok(())
         })?;
-        center.displacement = sum / (mass / normalizer);
+        center.displacement = sum / mass;
         let origin = match center.axis {
             Axis::Linear => center.origin.0,
             Axis::Log => center.origin.0.ln(),
@@ -233,8 +212,8 @@ impl<'a> Distribution<'a> {
         let mean = self.known_mean().unwrap_or_else(|| mean * self.scale());
         let expectation = |center, f: fn(f64) -> f64| -> Result<f64> {
             let mut sum = 0.;
-            self.for_each_segment(|w, p| {
-                let weight = w * p.piece.mass() / total;
+            self.for_each_segment(|mass, p| {
+                let weight = mass / total;
                 if weight > 0. {
                     sum += weight * p.centered(center, f)?;
                 }
@@ -338,7 +317,10 @@ impl<'a> Distribution<'a> {
                 segment.piece.checked_mass()?;
             }
             let (s, weight) = segment.projection(self);
-            let scale = ModeScale { weight, denom };
+            let scale = ModeScale {
+                component: ComponentScale::raw(weight),
+                denom,
+            };
             let power = 1. - s;
             let project = |x: Ratio, y| scale.density(y, x.0.powf(power));
             // Even an interior maximum can round across a wing join when
@@ -445,21 +427,24 @@ impl<'a> Distribution<'a> {
         let (low, high) = self.bounds();
         let log = matches!(self.axis(), Axis::Log);
         let denom = self.mode_denominator();
+        let left = ComponentScale::blended(1. - weight, lo).checked()?;
+        let right = ComponentScale::blended(weight, hi).checked()?;
         let early = ModeScale {
-            weight: 1. - weight,
+            component: left,
             denom,
         };
-        let late = ModeScale { weight, denom };
+        let late = ModeScale {
+            component: right,
+            denom,
+        };
+        let log_ratio =
+            log_quotient(left.weight, right.weight) + log_quotient(right.total, left.total);
         let early_joins = lo.mode_joins();
         let late_joins = hi.mode_joins();
         let mut best = 0.;
         let mut peak = Peak::Unattained;
         let mut interior = Vec::new();
         for (l, r) in overlaps(lo, hi, low, high) {
-            if self.condition.is_none() {
-                l.checked_mass()?;
-                r.checked_mass()?;
-            }
             let a = l.a.0.max(r.a.0).max(low.0);
             let b = l.b.0.min(r.b.0).min(high.0);
             let blend = |x: f64, log| {
@@ -470,7 +455,7 @@ impl<'a> Distribution<'a> {
             let affine = if log {
                 None
             } else {
-                l.affine_direction(r, weight)
+                l.affine_direction(r, log_ratio)
             };
             let plateau = affine == Some(0.);
             let candidate = |x| {
@@ -533,7 +518,7 @@ impl<'a> Distribution<'a> {
                             // Nesting puts the increasing power on the early wing.
                             let relative = log_quotient(p, -q)
                                 + log_quotient(w, v)
-                                + log_quotient(early.weight, late.weight)
+                                + log_ratio
                                 + log_quotient(k, h)
                                 + (log_r - log_l);
                             ModeSlopes::new([a, b].map(|x| {
@@ -568,7 +553,7 @@ impl<'a> Distribution<'a> {
                     {
                         ModeSlopes::new([-1.; 2])
                     }
-                    _ => visit_stationary_points(l, r, [a, b], log, weight, blend, |x| {
+                    _ => visit_stationary_points(l, r, [a, b], log, log_ratio, blend, |x| {
                         interior.push(x);
                     }),
                 }
@@ -679,18 +664,22 @@ fn overlaps<'a>(
 // large average density can round to zero even for a divergent wing.
 #[derive(Clone, Copy)]
 struct ModeScale {
-    weight: f64,
+    component: ComponentScale,
     denom: f64,
 }
 
 impl ModeScale {
+    fn multiplier(self) -> f64 {
+        self.component.apply(1., self.denom)
+    }
+
     fn log(self) -> f64 {
-        self.weight.ln() - self.denom.ln()
+        self.component.weight.ln() - self.component.total.ln() - self.denom.ln()
     }
 
     fn density(self, y: f64, jacobian: f64) -> f64 {
         let projected = y * jacobian;
-        let scale = self.weight / self.denom;
+        let scale = self.multiplier();
         if projected.is_normal() && scale.is_normal() {
             projected * scale
         } else if y == 0. || jacobian == 0. {
@@ -727,7 +716,7 @@ impl Piece {
     // A small but positive premium can still give an infinite limit at zero.
     // Combine the exponents when either factor loses its range in isolation.
     fn power_height(self, x: Ratio, k: f64, w: f64, log_b: f64, s: f64, scale: ModeScale) -> f64 {
-        if w == 0. || scale.weight == 0. {
+        if w == 0. || scale.component.weight == 0. {
             return 0.;
         }
         if x == Ratio::ZERO && k < s {
@@ -741,7 +730,7 @@ impl Piece {
         // Scale after evaluating the join, as on the adjacent spline.
         let density = w * k;
         let projected = density / self.b.0.powf(s);
-        let multiplier = scale.weight / scale.denom;
+        let multiplier = scale.multiplier();
         let height = projected * multiplier;
         let factor = exponent.exp();
         if density.is_normal()
@@ -757,7 +746,7 @@ impl Piece {
     }
 
     fn exponential_height(self, x: Ratio, k: f64, w: f64, power: f64, scale: ModeScale) -> f64 {
-        if w == 0. || scale.weight == 0. {
+        if w == 0. || scale.component.weight == 0. {
             return 0.;
         }
         // Apply the rate to the tail mass before projecting the density.
@@ -769,7 +758,7 @@ impl Piece {
         // before scaling so rounding does not break a tie at adjacent ratios.
         let projection = x.0.powf(power) * factor;
         let projected = density * projection;
-        let multiplier = scale.weight / scale.denom;
+        let multiplier = scale.multiplier();
         let height = projected * multiplier;
         if density.is_normal()
             && factor.is_normal()
@@ -795,7 +784,7 @@ impl Piece {
 
     // Compare weighted affine slopes before dividing by knot spacing.
     // A nonconstant line may have a derivative smaller than one subnormal.
-    fn affine_direction(self, other: Self, weight: f64) -> Option<f64> {
+    fn affine_direction(self, other: Self, log_ratio: f64) -> Option<f64> {
         let slope = |piece: Self| match piece.shape {
             Shape::Line(l, r) => Some((r - l, (piece.b.0 - piece.a.0).ln())),
             Shape::Power(2., w, log_b) => Some((2. * w, 2. * log_b)),
@@ -812,8 +801,7 @@ impl Piece {
         if r == 0. || l.signum() == r.signum() {
             return Some(l);
         }
-        let relative =
-            log_quotient(1. - weight, weight) + log_quotient(l.abs(), r.abs()) + (right - left);
+        let relative = log_ratio + log_quotient(l.abs(), r.abs()) + (right - left);
         Some(l.signum() * relative)
     }
 
@@ -830,7 +818,10 @@ impl Piece {
                 if log {
                     let height = scale.density(y, x);
                     let change = x * scale.density(r - l, x / width);
-                    [height, height + change, 2. * change]
+                    // For an affine f, (x f(x))' = f(2x). Combine before
+                    // scaling so a vertex at an excluded bound stays there.
+                    let slope = (l - r).mul_add((b - x - x) / width, r);
+                    [height, scale.density(slope, x), 2. * change]
                 } else {
                     [
                         scale.density(y, 1.),
@@ -903,7 +894,7 @@ fn visit_stationary_points(
     late: Piece,
     [a, b]: [f64; 2],
     log: bool,
-    weight: f64,
+    log_ratio: f64,
     blend: impl Fn(f64, bool) -> [f64; 3],
     mut visit: impl FnMut(f64),
 ) -> ModeSlopes {
@@ -969,7 +960,7 @@ fn visit_stationary_points(
             // Balance it against the line's constant curvature before
             // scaling by x², which can erase both terms near zero.
             let width = late.b.0 - late.a.0;
-            let relative = log_quotient(weight, 1. - weight)
+            let relative = -log_ratio
                 + log_quotient(l - r, w)
                 + log_quotient(2., k - 1.)
                 + 2. * (log_b - k.ln())

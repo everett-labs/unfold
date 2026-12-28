@@ -51,3 +51,14 @@ pub fn triangle() -> Value {
     row["left_tail_put"] = json!(0.);
     value
 }
+
+pub fn triangle_pair() -> (Value, f64) {
+    let mut value = triangle();
+    let mut late = value["expiries"][0].clone();
+    let t = late["maturity"].as_f64().unwrap();
+    late["label"] = Value::Null;
+    late["maturity"] = json!(2. * t);
+    late["breakpoints"][4] = json!(2.);
+    value["expiries"].as_array_mut().unwrap().push(late);
+    (value, t)
+}
