@@ -200,6 +200,60 @@ impl From<unfold_core::ModelFreeVariance> for ModelFreeVariance {
     }
 }
 
+// Keep each numeric getter paired with the same-named core field.
+macro_rules! basis_result {
+    (#[doc = $doc:literal] $name:ident { $($field:ident),+ $(,)? }) => {
+        #[doc = $doc]
+        #[pyclass(frozen, get_all, module = "unfold_py")]
+        #[derive(Clone)]
+        pub(crate) struct $name {
+            basis: &'static str,
+            $($field: f64,)+
+        }
+
+        impl From<unfold_core::$name> for $name {
+            fn from(value: unfold_core::$name) -> Self {
+                Self {
+                    basis: unfold_bindings::delta_basis_name(value.basis),
+                    $($field: value.$field,)+
+                }
+            }
+        }
+    };
+}
+
+basis_result! {
+    /// A strict smile point with the signed Black delta achieved at its strike.
+    DeltaPoint { strike, iv, delta }
+}
+
+basis_result! {
+    /// Fixed-IV Black Greeks in decimal volatility and years. Inverse contracts use quote value.
+    BlackGreeks { iv, delta, gamma, vega, theta, vanna, volga, premium_adjusted_delta }
+}
+
+basis_result! {
+    /// Sticky-moneyness sensitivities of the fitted European-equivalent curve.
+    SurfaceGreeks { sticky_moneyness_delta, sticky_moneyness_gamma }
+}
+
+/// Strike derivatives in native premium units, including coin units for inverse contracts.
+#[pyclass(frozen, get_all, module = "unfold_py")]
+#[derive(Clone)]
+pub(crate) struct DualGreeks {
+    delta: f64,
+    gamma: f64,
+}
+
+impl From<unfold_core::DualGreeks> for DualGreeks {
+    fn from(value: unfold_core::DualGreeks) -> Self {
+        Self {
+            delta: value.delta,
+            gamma: value.gamma,
+        }
+    }
+}
+
 /// Prices, implied volatility and distribution at one fitted maturity.
 #[pyclass(frozen, module = "unfold_py")]
 #[derive(Clone)]
@@ -343,6 +397,73 @@ impl Expiry {
         self.view().total_variance(strike.0).map_err(python_error)
     }
 
+    /// Resolve a signed Black delta to a smile point, or None if strict IV is unavailable.
+    #[pyo3(signature = (kind, delta, *, basis="forward"))]
+    fn smile_at_delta(
+        &self,
+        kind: &str,
+        delta: Number,
+        basis: &str,
+    ) -> PyResult<Option<DeltaPoint>> {
+        let kind = input::kind(kind, "kind")?;
+        self.view()
+            .smile_at_delta_with(kind, delta.0, input::delta_basis(basis)?)
+            .map(|value| value.map(DeltaPoint::from))
+            .map_err(python_error)
+    }
+
+    /// Return the strike at a signed Black delta, or None if strict IV is unavailable.
+    #[pyo3(signature = (kind, delta, *, basis="forward"))]
+    fn strike_for_delta(&self, kind: &str, delta: Number, basis: &str) -> PyResult<Option<f64>> {
+        let kind = input::kind(kind, "kind")?;
+        self.view()
+            .strike_for_delta_with(kind, delta.0, input::delta_basis(basis)?)
+            .map_err(python_error)
+    }
+
+    /// Return strict annualized IV at a signed Black delta, or None if unavailable.
+    #[pyo3(signature = (kind, delta, *, basis="forward"))]
+    fn iv_at_delta(&self, kind: &str, delta: Number, basis: &str) -> PyResult<Option<f64>> {
+        let kind = input::kind(kind, "kind")?;
+        self.view()
+            .iv_at_delta_with(kind, delta.0, input::delta_basis(basis)?)
+            .map_err(python_error)
+    }
+
+    /// Return fixed-volatility Black Greeks, or None if strict IV is unavailable.
+    #[pyo3(signature = (kind, strike, *, basis="forward"))]
+    fn black_greeks(
+        &self,
+        kind: &str,
+        strike: Number,
+        basis: &str,
+    ) -> PyResult<Option<BlackGreeks>> {
+        let kind = input::kind(kind, "kind")?;
+        self.view()
+            .black_greeks_with(kind, strike.0, input::delta_basis(basis)?)
+            .map(|value| value.map(BlackGreeks::from))
+            .map_err(python_error)
+    }
+
+    /// Return sticky-moneyness delta and gamma without requiring IV.
+    #[pyo3(signature = (kind, strike, *, basis="forward"))]
+    fn surface_greeks(&self, kind: &str, strike: Number, basis: &str) -> PyResult<SurfaceGreeks> {
+        let kind = input::kind(kind, "kind")?;
+        self.view()
+            .surface_greeks_with(kind, strike.0, input::delta_basis(basis)?)
+            .map(SurfaceGreeks::from)
+            .map_err(python_error)
+    }
+
+    /// Return the first and second strike derivatives of european_price in premium units.
+    fn dual_greeks(&self, kind: &str, strike: Number) -> PyResult<DualGreeks> {
+        let kind = input::kind(kind, "kind")?;
+        self.view()
+            .dual_greeks(kind, strike.0)
+            .map(DualGreeks::from)
+            .map_err(python_error)
+    }
+
     /// Return annualized model-free implied variance and any quoted-span breakdown.
     fn model_free_variance(&self) -> PyResult<ModelFreeVariance> {
         self.view()
@@ -454,6 +575,73 @@ impl InterpolatedExpiry {
 
     fn iv(&self, strike: Number) -> PyResult<Option<f64>> {
         self.view().iv(strike.0).map_err(python_error)
+    }
+
+    /// Resolve a signed Black delta to a smile point, or None if strict IV is unavailable.
+    #[pyo3(signature = (kind, delta, *, basis="forward"))]
+    fn smile_at_delta(
+        &self,
+        kind: &str,
+        delta: Number,
+        basis: &str,
+    ) -> PyResult<Option<DeltaPoint>> {
+        let kind = input::kind(kind, "kind")?;
+        self.view()
+            .smile_at_delta_with(kind, delta.0, input::delta_basis(basis)?)
+            .map(|value| value.map(DeltaPoint::from))
+            .map_err(python_error)
+    }
+
+    /// Return the strike at a signed Black delta, or None if strict IV is unavailable.
+    #[pyo3(signature = (kind, delta, *, basis="forward"))]
+    fn strike_for_delta(&self, kind: &str, delta: Number, basis: &str) -> PyResult<Option<f64>> {
+        let kind = input::kind(kind, "kind")?;
+        self.view()
+            .strike_for_delta_with(kind, delta.0, input::delta_basis(basis)?)
+            .map_err(python_error)
+    }
+
+    /// Return strict annualized IV at a signed Black delta, or None if unavailable.
+    #[pyo3(signature = (kind, delta, *, basis="forward"))]
+    fn iv_at_delta(&self, kind: &str, delta: Number, basis: &str) -> PyResult<Option<f64>> {
+        let kind = input::kind(kind, "kind")?;
+        self.view()
+            .iv_at_delta_with(kind, delta.0, input::delta_basis(basis)?)
+            .map_err(python_error)
+    }
+
+    /// Return fixed-volatility Black Greeks, or None if strict IV is unavailable.
+    #[pyo3(signature = (kind, strike, *, basis="forward"))]
+    fn black_greeks(
+        &self,
+        kind: &str,
+        strike: Number,
+        basis: &str,
+    ) -> PyResult<Option<BlackGreeks>> {
+        let kind = input::kind(kind, "kind")?;
+        self.view()
+            .black_greeks_with(kind, strike.0, input::delta_basis(basis)?)
+            .map(|value| value.map(BlackGreeks::from))
+            .map_err(python_error)
+    }
+
+    /// Return sticky-moneyness delta and gamma without requiring IV.
+    #[pyo3(signature = (kind, strike, *, basis="forward"))]
+    fn surface_greeks(&self, kind: &str, strike: Number, basis: &str) -> PyResult<SurfaceGreeks> {
+        let kind = input::kind(kind, "kind")?;
+        self.view()
+            .surface_greeks_with(kind, strike.0, input::delta_basis(basis)?)
+            .map(SurfaceGreeks::from)
+            .map_err(python_error)
+    }
+
+    /// Return the first and second strike derivatives of european_price in premium units.
+    fn dual_greeks(&self, kind: &str, strike: Number) -> PyResult<DualGreeks> {
+        let kind = input::kind(kind, "kind")?;
+        self.view()
+            .dual_greeks(kind, strike.0)
+            .map(DualGreeks::from)
+            .map_err(python_error)
     }
 
     /// Return annualized model-free implied variance and any quoted-span breakdown.

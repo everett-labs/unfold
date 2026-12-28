@@ -5,6 +5,7 @@ from ._reports import CarryCurve, CarryPoint, CarrySource
 from ._types import (
     ContractSpec,
     DefaultEvaluation,
+    DeltaBasis,
     DividendPolicy,
     EvaluationField,
     FitConfig,
@@ -24,6 +25,10 @@ __all__ = [
     "Surface",
     "Expiry",
     "InterpolatedExpiry",
+    "DeltaPoint",
+    "BlackGreeks",
+    "SurfaceGreeks",
+    "DualGreeks",
     "ModelFreeVariance",
     "VarianceBreakdown",
     "Pricer",
@@ -137,6 +142,66 @@ class ModelFreeVariance:
         """Contributions by strike region, or None without a usable quoted span."""
 
 @final
+class DeltaPoint:
+    """A strict smile point with the signed Black delta achieved at its strike."""
+
+    @property
+    def basis(self) -> DeltaBasis: ...
+    @property
+    def strike(self) -> float: ...
+    @property
+    def iv(self) -> float: ...
+    @property
+    def delta(self) -> float: ...
+
+@final
+class BlackGreeks:
+    """Fixed-IV Black Greeks per unit of decimal volatility and year of elapsed time.
+
+    For inverse contracts the value is the coin premium times the forward.
+    Gamma, vanna and volga refer to the ordinary option value before premium adjustment.
+    """
+
+    @property
+    def basis(self) -> DeltaBasis: ...
+    @property
+    def iv(self) -> float: ...
+    @property
+    def delta(self) -> float: ...
+    @property
+    def gamma(self) -> float: ...
+    @property
+    def vega(self) -> float: ...
+    @property
+    def theta(self) -> float: ...
+    @property
+    def vanna(self) -> float: ...
+    @property
+    def volga(self) -> float: ...
+    @property
+    def premium_adjusted_delta(self) -> float: ...
+
+@final
+class SurfaceGreeks:
+    """Sticky-moneyness sensitivities of the fitted European-equivalent curve."""
+
+    @property
+    def basis(self) -> DeltaBasis: ...
+    @property
+    def sticky_moneyness_delta(self) -> float: ...
+    @property
+    def sticky_moneyness_gamma(self) -> float: ...
+
+@final
+class DualGreeks:
+    """Strike derivatives in native premium units, including coin units for inverse contracts."""
+
+    @property
+    def delta(self) -> float: ...
+    @property
+    def gamma(self) -> float: ...
+
+@final
 class InterpolatedExpiry:
     """A European-equivalent view at a listed or interpolated maturity."""
 
@@ -161,6 +226,34 @@ class InterpolatedExpiry:
 
     def iv(self, strike: float) -> float | None:
         """Return European implied volatility as a decimal, or None if unavailable."""
+
+    def smile_at_delta(
+        self, kind: OptionKind, delta: float, *, basis: DeltaBasis = "forward"
+    ) -> DeltaPoint | None:
+        """Resolve a signed Black delta to a smile point, or None if strict IV is unavailable."""
+
+    def strike_for_delta(
+        self, kind: OptionKind, delta: float, *, basis: DeltaBasis = "forward"
+    ) -> float | None:
+        """Return the strike at a signed Black delta, or None if strict IV is unavailable."""
+
+    def iv_at_delta(
+        self, kind: OptionKind, delta: float, *, basis: DeltaBasis = "forward"
+    ) -> float | None:
+        """Return strict annualized IV at a signed Black delta, or None if unavailable."""
+
+    def black_greeks(
+        self, kind: OptionKind, strike: float, *, basis: DeltaBasis = "forward"
+    ) -> BlackGreeks | None:
+        """Return fixed-volatility Black Greeks, or None if strict IV is unavailable."""
+
+    def surface_greeks(
+        self, kind: OptionKind, strike: float, *, basis: DeltaBasis = "forward"
+    ) -> SurfaceGreeks:
+        """Return sticky-moneyness delta and gamma without requiring IV."""
+
+    def dual_greeks(self, kind: OptionKind, strike: float) -> DualGreeks:
+        """Return the first and second strike derivatives of european_price in premium units."""
 
     def model_free_variance(self) -> ModelFreeVariance:
         """Return annualized model-free implied variance.
@@ -270,6 +363,34 @@ class Expiry:
 
     def total_variance(self, strike: float) -> float | None:
         """Return iv(strike) squared times maturity, or None if IV is unavailable."""
+
+    def smile_at_delta(
+        self, kind: OptionKind, delta: float, *, basis: DeltaBasis = "forward"
+    ) -> DeltaPoint | None:
+        """Resolve a signed Black delta to a smile point, or None if strict IV is unavailable."""
+
+    def strike_for_delta(
+        self, kind: OptionKind, delta: float, *, basis: DeltaBasis = "forward"
+    ) -> float | None:
+        """Return the strike at a signed Black delta, or None if strict IV is unavailable."""
+
+    def iv_at_delta(
+        self, kind: OptionKind, delta: float, *, basis: DeltaBasis = "forward"
+    ) -> float | None:
+        """Return strict annualized IV at a signed Black delta, or None if unavailable."""
+
+    def black_greeks(
+        self, kind: OptionKind, strike: float, *, basis: DeltaBasis = "forward"
+    ) -> BlackGreeks | None:
+        """Return fixed-volatility Black Greeks, or None if strict IV is unavailable."""
+
+    def surface_greeks(
+        self, kind: OptionKind, strike: float, *, basis: DeltaBasis = "forward"
+    ) -> SurfaceGreeks:
+        """Return sticky-moneyness delta and gamma without requiring IV."""
+
+    def dual_greeks(self, kind: OptionKind, strike: float) -> DualGreeks:
+        """Return the first and second strike derivatives of european_price in premium units."""
 
     def model_free_variance(self) -> ModelFreeVariance:
         """Return annualized model-free implied variance.

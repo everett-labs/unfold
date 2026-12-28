@@ -8,6 +8,7 @@ from typing import Literal, Optional, TypedDict, Union
 # Keep the runtime alias a union, matching mypy's representation in stubtest.
 DividendPolicy = Literal["smooth", "discrete_at_estimated_time"]
 OptionKind = Union[Literal["call"], Literal["put"]]  # noqa: PYI030
+DeltaBasis = Union[Literal["forward"], Literal["discounted_forward"], Literal["spot"]]  # noqa: PYI030
 EvaluationField = Union[OptionKind, Literal["iv", "density", "cdf", "prob_above", "total_variance"]]
 
 
