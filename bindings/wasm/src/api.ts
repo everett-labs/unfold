@@ -264,6 +264,12 @@ export interface InterpolatedExpiry extends VarianceQueries, SmileQueries {
   europeanPrice(kind: OptionKind, strike: number): number;
   /** European implied volatility as a decimal, or null if unavailable. */
   iv(strike: number): number | null;
+  /** Evaluate `iv()` at the forward strike. */
+  atmIv(): number | null;
+  /** Return `iv(strike) ** 2 * maturity()`, or `null` when IV is unavailable. */
+  totalVariance(strike: number): number | null;
+  /** Evaluate `totalVariance()` at the forward strike. */
+  atmTotalVariance(): number | null;
   /** Borrow the terminal distribution for this maturity. */
   distribution(): Distribution;
 }
@@ -494,6 +500,11 @@ function interpolatedExpiry(id: number, check: () => void, args: ReturnType<type
       return invoke({ interpolated: { ...args, op } }, id);
     },
   };
+  function implied(op: "iv" | "totalVariance", strike: number): number | null {
+    check();
+    if (typeof strike !== "number") invalid("strike must be a number");
+    return query.ask({ [op]: strike });
+  }
   return {
     delivery() { check(); return delivery; },
     carry() { check(); return carry; },
@@ -509,11 +520,10 @@ function interpolatedExpiry(id: number, check: () => void, args: ReturnType<type
       if (typeof strike !== "number") invalid("strike must be a number");
       return query.ask({ europeanPrice: [kind, strike] });
     },
-    iv(strike) {
-      check();
-      if (typeof strike !== "number") invalid("strike must be a number");
-      return query.ask({ iv: strike });
-    },
+    iv: strike => implied("iv", strike),
+    atmIv: () => query.ask("atmIv"),
+    totalVariance: strike => implied("totalVariance", strike),
+    atmTotalVariance: () => query.ask("atmTotalVariance"),
     ...varianceQueries(query),
     ...smileQueries(query),
     distribution: () => distribution(query),

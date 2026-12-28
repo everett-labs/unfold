@@ -381,6 +381,7 @@ test("immutable carry snapshots outlive the fit, borrowed views share its lifeti
       interp.carry, interp.delivery, interp.maturity, interp.forward, interp.discountFactor,
       interp.prepaidForward, interp.zeroRate, interp.impliedYield, interp.distribution,
       () => interp.europeanPrice("put", k), () => interp.iv(k),
+      interp.atmIv, interp.atmTotalVariance, () => interp.totalVariance(k),
       short.normalized, short.logReturns, () => short.condition({ low: k }), conditioned.mean,
       () => fit.surface.carry(), () => e.carrySource(), () => e.discountFactor(), () => e.impliedYield(),
       () => e.prepaidForward(), () => e.atmTotalVariance(), () => e.ivSmoothed(k), () => e.pricer(),
@@ -437,6 +438,28 @@ function expiryViews(surface) {
     surface.interpolateExpiry(first.maturity() / 2),
   ];
 }
+
+test("interpolated total variance uses strict IV at the forward and requested strike", async t => {
+  await init();
+  const fit = unfold(native.interpolationInputs.spot);
+  t.after(fit.free);
+  const [first, listed, blended, short] = expiryViews(fit.surface);
+  assert.equal(listed.atmIv(), first.atmIv());
+  assert.equal(listed.atmTotalVariance(), first.atmTotalVariance());
+  assert.equal(listed.totalVariance(105), first.totalVariance(105));
+  for (const view of [blended, short]) {
+    const f = view.forward(), k = 1.02 * f;
+    const atm = view.iv(f), iv = view.iv(k);
+    assert.ok(atm > 0 && iv > 0);
+    assert.equal(view.atmIv(), atm);
+    assert.equal(view.atmTotalVariance(), atm ** 2 * view.maturity());
+    assert.equal(view.totalVariance(k), iv ** 2 * view.maturity());
+    assert.equal(view.totalVariance(f * 1e100), null);
+  }
+  for (const strike of ["100", 100n, 0, -1, NaN, Infinity, Number.MIN_VALUE]) {
+    assert.throws(() => blended.totalVariance(strike), invalidInput);
+  }
+});
 
 test("model-free variance splits the quoted span only at listed maturities", async t => {
   await init();

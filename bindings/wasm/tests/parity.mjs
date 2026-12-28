@@ -147,9 +147,14 @@ export async function collect({ input, strike, fixtures, rejected, sparse, prici
   function readSurface(surface, strikes, points, variancePoints) {
     return {
       carry: surface.carry(),
-      interpolatedVariance: variancePoints.map(({ maturity, delivery }) => ({
-        maturity, delivery, variance: variance(surface.interpolateExpiry(maturity, { delivery })),
-      })),
+      interpolatedVariance: variancePoints.map(({ maturity, delivery }) => {
+        const e = surface.interpolateExpiry(maturity, { delivery });
+        return {
+          maturity, delivery, variance: variance(e),
+          atmIv: e.atmIv(), atmTotalVariance: e.atmTotalVariance(),
+          totalVariance: e.totalVariance(1.025 * e.forward()),
+        };
+      }),
       expiries: surface.expiries().map((expiry, i) => ({
         label: expiry.label(), maturity: expiry.maturity(),
         pricing: queries(expiry, points[i]), values: values(expiry, strikes[i]),
@@ -474,7 +479,7 @@ function compareInterpolation(actual, expected, path = "interpolation") {
     }
   } else if (typeof expected !== "number" || /\.maturity$/.test(path)) {
     assert.equal(actual, expected, path);
-  } else if (/\.iv$/.test(path)) {
+  } else if (/\.(iv|atmIv)$/.test(path)) {
     close(actual, expected, path, WASM_IV_TOLERANCE);
   } else if (/\.(discount_factor|zero_rate|implied_yield)$/.test(path)) {
     close(actual, expected, path, WASM_FACTOR_TOLERANCE);

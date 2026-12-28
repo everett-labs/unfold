@@ -65,6 +65,9 @@ pub(super) enum InterpolatedOperation {
     Summary,
     EuropeanPrice(OptionKind, f64),
     Iv(f64),
+    AtmIv,
+    TotalVariance(f64),
+    AtmTotalVariance,
     Smile(SmileOp),
     ModelFreeVariance,
     ModelFreeVarianceIn(Option<f64>, Option<f64>),
@@ -297,6 +300,9 @@ impl CachedSurface {
                     encode(interp.european_price(kind, k)?)
                 }
                 InterpolatedOperation::Iv(k) => encode(interp.iv(k)?),
+                InterpolatedOperation::AtmIv => encode(interp.atm_iv()?),
+                InterpolatedOperation::TotalVariance(k) => encode(interp.total_variance(k)?),
+                InterpolatedOperation::AtmTotalVariance => encode(interp.atm_total_variance()?),
                 InterpolatedOperation::Smile(op) => dispatch_smile!(interp, op),
                 InterpolatedOperation::ModelFreeVariance => {
                     encode(ModelFreeVariance::from(interp.model_free_variance()?))

@@ -286,7 +286,26 @@ class InterpolationTests(unittest.TestCase):
         k = listed.forward
         self.assertEqual(view.european_price("put", k), listed.european_price("put", k))
         self.assertEqual(view.iv(k), listed.iv(k))
-        self.assertEqual(view.distribution().cdf(k), listed.distribution.cdf(k))
+        self.assertEqual(view.atm_iv, listed.atm_iv)
+        self.assertEqual(view.atm_total_variance, listed.atm_total_variance)
+        self.assertEqual(view.total_variance(1.05 * k), listed.total_variance(1.05 * k))
+        self.assertEqual(view.distribution.cdf(k), listed.distribution.cdf(k))
+
+    def test_unlisted_variance_reprices_calls_at_and_away_from_forward(self):
+        lo, hi = self.surface.expiries[:2]
+        for t in (lo.maturity / 2, (lo.maturity + hi.maturity) / 2):
+            with self.subTest(maturity=t):
+                view = self.surface.interpolate_expiry(t)
+                f = view.forward
+                self.assertEqual(view.atm_iv, view.iv(f))
+                self.assertAlmostEqual(view.atm_total_variance, view.atm_iv**2 * t)
+                k = 1.05 * f
+                for strike, variance in (
+                    (f, view.atm_total_variance),
+                    (k, view.total_variance(k)),
+                ):
+                    call = black76(view, strike, math.sqrt(variance / t))[0]
+                    self.assertAlmostEqual(call, view.european_price("call", strike))
 
     def test_dividend_step_and_smooth_midpoint(self):
         curve = self.surface.carry
@@ -300,13 +319,11 @@ class InterpolationTests(unittest.TestCase):
         a, b = curve.prepaid_forwards[:2]
         self.assertAlmostEqual(curve.interpolate(t).prepaid_forward, math.sqrt(a * b))
 
-    def test_blended_prices_and_distribution(self):
+    def test_blended_distribution(self):
         lo, hi = self.surface.expiries[:2]
         view = self.surface.interpolate_expiry((lo.maturity + hi.maturity) / 2)
         f = view.forward
-        call = view.european_price("call", f)
-        self.assertAlmostEqual(call, black76(view, f, view.iv(f))[0])
-        d = view.distribution()
+        d = view.distribution
         self.assertIsNone(d.quoted_mass)
         self.assertAlmostEqual(d.mean(), f)
         self.assertGreater(d.mode(), 0)
@@ -333,9 +350,9 @@ class InterpolationTests(unittest.TestCase):
             short = surface.interpolate_expiry(t)
             self.assertEqual(short.carry, surface.carry.interpolate(t))
             self.assertTrue(surface.carry.spot < short.forward < first.forward)
-            self.assertAlmostEqual(short.distribution().mean(), short.forward)
+            self.assertAlmostEqual(short.distribution.mean(), short.forward)
             self.assertAlmostEqual(
-                short.distribution().log_returns().moments().variance,
+                short.distribution.log_returns().moments().variance,
                 first.distribution.log_returns().moments().variance / 2,
             )
         unanchored = unfold(dict(chain, spot_ref=None)).surface
@@ -381,10 +398,12 @@ class InterpolationTests(unittest.TestCase):
             view.european_price("CALL", 100)
         with self.assertRaises(TypeError):
             view.european_price("call", True)
-        with self.assertRaises(TypeError):
-            view.iv(False)
-        with self.assertRaises(InvalidInputError):
-            view.iv(-1)
+        for query in (view.iv, view.total_variance):
+            with self.assertRaises(TypeError):
+                query(False)
+            for strike in (-1, 0, math.nan, math.inf):
+                with self.assertRaises(InvalidInputError):
+                    query(strike)
 
 
 class ModelFreeVarianceTests(unittest.TestCase):

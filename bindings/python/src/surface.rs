@@ -568,6 +568,18 @@ impl InterpolatedExpiry {
         self.view().implied_yield()
     }
 
+    /// Annualized implied volatility at the forward as a decimal, or None.
+    #[getter]
+    fn atm_iv(&self) -> PyResult<Option<f64>> {
+        self.view().atm_iv().map_err(python_error)
+    }
+
+    /// Total implied variance at the forward, or None if strict IV is unavailable.
+    #[getter]
+    fn atm_total_variance(&self) -> PyResult<Option<f64>> {
+        self.view().atm_total_variance().map_err(python_error)
+    }
+
     fn european_price(&self, kind: &str, strike: Number) -> PyResult<f64> {
         self.view()
             .european_price(input::kind(kind, "kind")?, strike.0)
@@ -576,6 +588,11 @@ impl InterpolatedExpiry {
 
     fn iv(&self, strike: Number) -> PyResult<Option<f64>> {
         self.view().iv(strike.0).map_err(python_error)
+    }
+
+    /// Implied variance to expiry, or None if IV is unavailable.
+    fn total_variance(&self, strike: Number) -> PyResult<Option<f64>> {
+        self.view().total_variance(strike.0).map_err(python_error)
     }
 
     /// Resolve a signed Black delta to a smile point, or None if strict IV is unavailable.
@@ -662,6 +679,8 @@ impl InterpolatedExpiry {
             .map_err(python_error)
     }
 
+    /// Risk-neutral distribution in terminal price units.
+    #[getter]
     fn distribution(&self) -> Distribution {
         Distribution::new(Source::Interpolated(self.clone()))
     }

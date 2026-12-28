@@ -160,12 +160,17 @@ def restore(data):
 
 
 def read_surface(surface, data):
+    def interpolated_variance(point):
+        e = surface.interpolate_expiry(**point)
+        return {
+            **point, "variance": variance(e),
+            "atmIv": e.atm_iv, "atmTotalVariance": e.atm_total_variance,
+            "totalVariance": e.total_variance(1.025 * e.forward),
+        }
+
     return {
         "carry": asdict(surface.carry),
-        "interpolatedVariance": [
-            {**point, "variance": variance(surface.interpolate_expiry(**point))}
-            for point in data["variancePoints"]
-        ],
+        "interpolatedVariance": [interpolated_variance(point) for point in data["variancePoints"]],
         "expiries": [
             {
                 "label": e.label, "maturity": e.maturity, "values": values(e, data["strikes"][i]),
@@ -207,7 +212,7 @@ def interpolation(inputs):
         view = spot.interpolate_expiry(t, dividends=dividends)
         if point != view.carry:
             raise AssertionError("Interpolated carry mismatch")
-        d = view.distribution()
+        d = view.distribution
         log = d.log_returns().condition(-0.05, 0.1)
         m = d.moments()
         return {

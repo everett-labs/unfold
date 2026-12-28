@@ -294,6 +294,10 @@ fn missing_atm_iv_does_not_hide_resolvable_wings() -> TestResult {
     assert_eq!(e.iv_at_delta(Put, -1e-300)?, None);
     assert_eq!(e.atm_iv(), None);
     assert!(e.iv_smoothed(1.)?.is_finite());
+    let listed = surface.interpolate_expiry(e.maturity())?;
+    assert_eq!(listed.atm_iv()?, None);
+    assert_eq!(listed.atm_total_variance()?, None);
+    assert_eq!(listed.total_variance(e.forward())?, None);
     let p = e.smile_at_delta(Put, put_delta(e, 0.1)?)?.unwrap();
     assert_abs_diff_eq!(p.strike, 0.1, epsilon = 1e-10);
     assert_eq!(e.iv(p.strike)?, Some(p.iv));

@@ -128,6 +128,8 @@ fn interpolated_variance(surface: &Surface) -> unfold_core::Result<Vec<Value>> {
         let f = e.forward();
         samples.push(json!({
             "maturity": maturity, "delivery": delivery,
+            "atmIv": e.atm_iv()?, "atmTotalVariance": e.atm_total_variance()?,
+            "totalVariance": e.total_variance(1.025 * f)?,
             "variance": variance(
                 e.model_free_variance()?, e.model_free_variance_in(..f)?,
                 e.model_free_variance_in(0.9 * f..1.1 * f)?, e.model_free_variance_in(..)?,

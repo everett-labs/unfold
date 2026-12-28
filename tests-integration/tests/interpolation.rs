@@ -88,6 +88,8 @@ fn interpolation_preserves_listed_carry_columns() -> Result<()> {
                 },
             )?;
             assert_eq!(view.carry(), expected);
+            assert_eq!(view.atm_iv()?, listed.atm_iv());
+            assert_eq!(view.atm_total_variance()?, listed.atm_total_variance());
             let actual = view.distribution();
             let reference = listed.distribution();
             for k in [
@@ -104,6 +106,7 @@ fn interpolation_preserves_listed_carry_columns() -> Result<()> {
                 }
                 if k > 0. {
                     assert_eq!(view.iv(k)?, listed.iv(k)?);
+                    assert_eq!(view.total_variance(k)?, listed.total_variance(k)?);
                 }
                 assert_eq!(actual.density(k), reference.density(k));
                 assert_eq!(actual.cdf(k), reference.cdf(k));
@@ -124,6 +127,57 @@ fn interpolation_preserves_listed_carry_columns() -> Result<()> {
                 assert_eq!(curve.interpolate_with(maturity, query)?, expected);
             }
         }
+    }
+    Ok(())
+}
+
+#[test]
+fn interpolated_variance_tracks_strict_iv_across_maturities() -> Result<()> {
+    let surface = unfold(&load_fixture("syn_crypto_inverse_pure"))?.surface;
+    let lo = surface.maturities()[0];
+    let hi = surface.maturities()[1];
+    let mut previous = 0.;
+    for t in [lo / 2., lo, (lo + hi) / 2., hi] {
+        let view = surface.interpolate_expiry(t)?;
+        let f = view.forward();
+        let atm = view.atm_iv()?.expect("ATM IV");
+        assert_eq!(view.iv(f)?, Some(atm));
+        let variance = view.atm_total_variance()?.expect("ATM variance");
+        assert_eq!(variance, atm * atm * t);
+        assert!(variance > previous, "T={t}, {variance} <= {previous}");
+        previous = variance;
+
+        let k = 1.02 * f;
+        let iv = view.iv(k)?.expect("active strike IV");
+        let w = view.total_variance(k)?.expect("active strike variance");
+        assert_eq!(w, iv * iv * t);
+        // Inverse premiums are already in normalized units.
+        assert_abs_diff_eq!(
+            reference_call(k / f, w),
+            view.european_price(Call, k)?,
+            epsilon = 1e-9
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn interpolated_variance_distinguishes_invalid_strikes_from_unavailable_iv() -> Result<()> {
+    let surface = unfold(&load_fixture("syn_american_discrete_div"))?.surface;
+    let listed = surface.expiry_by_label("2027-01-29").unwrap();
+    let view = surface.interpolate_expiry(listed.maturity())?;
+    let far = 1e6 * listed.forward();
+    assert_eq!(listed.total_variance(far)?, None);
+    assert_eq!(view.total_variance(far)?, listed.total_variance(far)?);
+    // The smallest positive strike underflows when divided by this forward.
+    for k in [0., -1., f64::NAN, f64::INFINITY, f64::from_bits(1)] {
+        let expected = listed.total_variance(k).unwrap_err().kind();
+        assert_eq!(expected, ErrorKind::InvalidInput);
+        assert_eq!(
+            view.total_variance(k).unwrap_err().kind(),
+            expected,
+            "strike={k}"
+        );
     }
     Ok(())
 }
