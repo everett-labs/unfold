@@ -26,6 +26,7 @@ use unfold_bindings::OwnedCarryQuery;
 use unfold_bindings::Restriction;
 use unfold_bindings::evaluate;
 use unfold_bindings::strike_bounds;
+use unfold_core::DeltaBasis;
 use unfold_core::Expiry;
 use unfold_core::InterpolatedExpiry;
 use unfold_core::OptionKind;
@@ -46,6 +47,7 @@ enum Operation {
     Iv(f64),
     IvSmoothed(f64),
     TotalVariance(f64),
+    Smile(SmileOp),
     ModelFreeVariance,
     ModelFreeVarianceIn(Option<f64>, Option<f64>),
     Distribution(Coordinate, Option<Restriction>, Probability),
@@ -62,10 +64,49 @@ pub(super) enum InterpolatedOperation {
     Summary,
     EuropeanPrice(OptionKind, f64),
     Iv(f64),
+    Smile(SmileOp),
     ModelFreeVariance,
     ModelFreeVarianceIn(Option<f64>, Option<f64>),
     Distribution(Coordinate, Option<Restriction>, Probability),
     Condition(Coordinate, Option<Restriction>, Option<f64>, Option<f64>),
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(super) enum SmileOp {
+    SmileAtDelta(OptionKind, f64, Option<String>),
+    StrikeForDelta(OptionKind, f64, Option<String>),
+    IvAtDelta(OptionKind, f64, Option<String>),
+    BlackGreeks(OptionKind, f64, Option<String>),
+    SurfaceGreeks(OptionKind, f64, Option<String>),
+    DualGreeks(OptionKind, f64),
+}
+
+fn basis(name: Option<String>) -> Result<DeltaBasis, Failure> {
+    match name {
+        None => Ok(DeltaBasis::Forward),
+        Some(name) => unfold_bindings::delta_basis(&name).map_err(invalid),
+    }
+}
+
+// Both views expose the same inherent methods, without a shared core trait.
+macro_rules! dispatch_smile {
+    ($e:ident, $op:ident) => {
+        match $op {
+            SmileOp::SmileAtDelta(kind, d, b) => {
+                encode($e.smile_at_delta_with(kind, d, basis(b)?)?)
+            }
+            SmileOp::StrikeForDelta(kind, d, b) => {
+                encode($e.strike_for_delta_with(kind, d, basis(b)?)?)
+            }
+            SmileOp::IvAtDelta(kind, d, b) => encode($e.iv_at_delta_with(kind, d, basis(b)?)?),
+            SmileOp::BlackGreeks(kind, k, b) => encode($e.black_greeks_with(kind, k, basis(b)?)?),
+            SmileOp::SurfaceGreeks(kind, k, b) => {
+                encode($e.surface_greeks_with(kind, k, basis(b)?)?)
+            }
+            SmileOp::DualGreeks(kind, k) => encode($e.dual_greeks(kind, k)?),
+        }
+    };
 }
 
 #[derive(Serialize)]
@@ -203,6 +244,7 @@ impl CachedSurface {
                     }
                 }
                 Operation::Iv(k) => encode(e.iv(k)?),
+                Operation::Smile(op) => dispatch_smile!(e, op),
                 Operation::ModelFreeVariance => {
                     encode(ModelFreeVariance::from(e.model_free_variance()?))
                 }
@@ -250,6 +292,7 @@ impl CachedSurface {
                     encode(interp.european_price(kind, k)?)
                 }
                 InterpolatedOperation::Iv(k) => encode(interp.iv(k)?),
+                InterpolatedOperation::Smile(op) => dispatch_smile!(interp, op),
                 InterpolatedOperation::ModelFreeVariance => {
                     encode(ModelFreeVariance::from(interp.model_free_variance()?))
                 }

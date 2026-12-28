@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { checkSummary, checkNative, wasmCarryTolerance } from "./limits.mjs";
+import { checkSummary, checkNative, checkWasmGreeks, wasmCarryTolerance } from "./limits.mjs";
 
 test("Wasm carry tolerances scale only amounts in underlying units", () => {
   for (const field of ["spot", "forwards", "prepaid_forwards", "present_value", "estimated_cash"]) {
@@ -11,6 +11,18 @@ test("Wasm carry tolerances scale only amounts in underlying units", () => {
   for (const field of ["discount_factors", "zero_rates", "implied_yields"]) {
     assert.equal(wasmCarryTolerance(field, 0.25), 1e-8, field);
     assert.equal(wasmCarryTolerance(field, 50_000), 1e-8, field);
+  }
+});
+
+test("Wasm Greeks tolerate scaled rounding but preserve coin gamma and missing IV", () => {
+  const reference = { smile: { strike: 50_000 }, black: null, dual: { gamma: 2e-9 } };
+  const rounded = { ...reference, smile: { strike: 50_000.001 } };
+  checkWasmGreeks(rounded, reference, "inverse");
+  for (const change of [
+    { smile: { strike: 50_001 } }, { black: 0 }, { black: undefined },
+    { dual: { gamma: 0 } }, { dual: { gamma: null } },
+  ]) {
+    assert.throws(() => checkWasmGreeks({ ...rounded, ...change }, reference, "inverse"), assert.AssertionError);
   }
 });
 

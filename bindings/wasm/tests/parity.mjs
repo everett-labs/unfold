@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
 import { readFileSync } from "node:fs";
 import { fileURLToPath } from "node:url";
-import { checkNative, checkSummary, close, wasmAmountTolerance, WASM_FACTOR_TOLERANCE, WASM_IV_TOLERANCE } from "./limits.mjs";
+import { checkNative, checkSummary, checkWasmGreeks, close, wasmAmountTolerance, WASM_FACTOR_TOLERANCE, WASM_IV_TOLERANCE } from "./limits.mjs";
 import { comparePricing } from "./pricing.mjs";
 
 export function nativeReference() {
@@ -21,7 +21,7 @@ export function nativeReference() {
 
 function snapshotCases(native) {
   const { input, pricing, values, strike, carry, restore, interpolatedVariance } = native;
-  const expiries = [{ label: null, maturity: input.expiries[0].maturity, pricing, values }];
+  const expiries = [{ label: null, maturity: input.expiries[0].maturity, pricing, values, greeks: native.checks.greeks }];
   return [{ file: "Quick start", input, carry, restore, expiries, strike, interpolatedVariance }, ...native.fixtures];
 }
 
@@ -68,6 +68,38 @@ export async function collect({ input, strike, fixtures, rejected, sparse, prici
         central: e.modelFreeVarianceIn({ low: 0.9 * f, high: 1.1 * f }),
         full: e.modelFreeVarianceIn(),
       },
+    };
+  }
+  function greeks(e, spec) {
+    const bases = ["forward"];
+    if (spec.settlement === "linear") {
+      bases.push("discounted_forward");
+      if (spec.underlying === "spot") bases.push("spot");
+    }
+    const f = e.forward();
+    function sample(kind, delta, otm) {
+      const result = {
+        dual: { atm: e.dualGreeks(kind, f), otm: e.dualGreeks(kind, otm) },
+      };
+      for (const basis of bases) {
+        const options = basis === "forward" ? undefined : { basis };
+        const at = strike => ({
+          black: e.blackGreeks(kind, strike, options),
+          surface: e.surfaceGreeks(kind, strike, options),
+        });
+        result[basis] = {
+          smile: e.smileAtDelta(kind, delta, options),
+          strike: e.strikeForDelta(kind, delta, options),
+          iv: e.ivAtDelta(kind, delta, options),
+          atm: at(f),
+          otm: at(otm),
+        };
+      }
+      return result;
+    }
+    return {
+      call: sample("call", 0.25, 1.025 * f),
+      put: sample("put", -0.25, 0.975 * f),
     };
   }
   function values(e, k) {
@@ -121,6 +153,7 @@ export async function collect({ input, strike, fixtures, rejected, sparse, prici
       expiries: surface.expiries().map((expiry, i) => ({
         label: expiry.label(), maturity: expiry.maturity(),
         pricing: queries(expiry, points[i]), values: values(expiry, strikes[i]),
+        greeks: greeks(expiry, surface.spec()),
       })),
     };
   }
@@ -158,6 +191,10 @@ export async function collect({ input, strike, fixtures, rejected, sparse, prici
   const log = e.pricer().logMoneyness();
   const listed = fit.surface.interpolateExpiry(e.maturity());
   const errors = {
+    badBasis: attempt(() => e.blackGreeks("call", 1e100, { basis: "unknown" })),
+    badKind: attempt(() => e.surfaceGreeks("CALL", strike)),
+    badDelta: attempt(() => e.smileAtDelta("put", 0.25)),
+    zeroDualStrike: attempt(() => listed.dualGreeks("call", 0)),
     zeroMaturity: attempt(() => fit.surface.carry().interpolate(0)),
     nanMaturity: attempt(() => fit.surface.interpolateExpiry(NaN)),
     pastLast: attempt(() => fit.surface.interpolateExpiry(e.maturity() + 1)),
@@ -325,6 +362,7 @@ export async function collect({ input, strike, fixtures, rejected, sparse, prici
         const d = view.distribution();
         const log = d.logReturns().condition({ low: -0.05, high: 0.1 });
         return {
+          greeks: greeks(view, spotFit.surface.spec()),
           carry, call: view.europeanPrice("call", 100), put: view.europeanPrice("put", 100),
           iv: view.iv(100), mean: d.mean(), moments: d.moments(), mode: d.mode(),
           cdf: d.cdf(100), median: d.quantile(0.5), quotedMass: d.quotedMass(),
@@ -343,6 +381,8 @@ export async function collect({ input, strike, fixtures, rejected, sparse, prici
         discrete: sample(between, "discrete_at_estimated_time"),
         short: sample(curve.maturities[0] / 2),
         futures: {
+          greeks: greeks(view, futuresFit.surface.spec()),
+          unsupportedBasis: attempt(() => view.blackGreeks("call", 1e100, { basis: "spot" })),
           delivery: view.delivery(), carry: futuresFit.surface.carry().interpolate(t, options),
           expiry: view.carry(), missing: rejected(), unknown: rejected("unknown"),
         },
@@ -390,6 +430,13 @@ export async function collect({ input, strike, fixtures, rejected, sparse, prici
     oneSided: [call(90, 10.55), put(90, null, 0.75, { label: "90P", tick: 0.01 })],
     values: values(e, strike), ...summary(fit),
     checks: {
+      greeks: greeks(e, fit.surface.spec()),
+      greekWings: {
+        black: e.blackGreeks("call", 1e100),
+        smile: e.smileAtDelta("call", 1e-300),
+        strike: e.strikeForDelta("call", 1e-300),
+        iv: e.ivAtDelta("call", 1e-300),
+      },
       overrides: {
         audit: next.audit,
         standalone: auditSurface(next.surface).shape,
@@ -410,7 +457,9 @@ export async function collect({ input, strike, fixtures, rejected, sparse, prici
 }
 
 function compareInterpolation(actual, expected, path = "interpolation") {
-  if (expected && typeof expected === "object") {
+  if (path.endsWith(".greeks")) {
+    checkWasmGreeks(actual, expected, path);
+  } else if (expected && typeof expected === "object") {
     assert.deepEqual(Object.keys(actual).sort(), Object.keys(expected).sort(), path);
     for (const [key, value] of Object.entries(expected)) {
       compareInterpolation(actual[key], value, path + "." + key);
@@ -431,6 +480,9 @@ export function compare(actual, native) {
   assert.notEqual(actual.interpolation.smooth.carry.forward, actual.interpolation.discrete.carry.forward);
   for (const key of ["smooth", "discrete", "short"]) assert.equal(actual.interpolation[key].quotedMass, null);
   checkSummary(actual, native.summary, "Quick start");
+  checkWasmGreeks(actual.checks.greeks, native.checks.greeks, "Quick start Greeks");
+  assert.deepEqual(native.checks.greekWings, { black: null, smile: null, strike: null, iv: null });
+  assert.deepEqual(actual.checks.greekWings, native.checks.greekWings);
   checkSummary(actual.checks.editedSummary, native.checks.editedSummary, "Edited quotes");
   const overrides = actual.checks.overrides;
   const expected = native.checks.overrides;
@@ -523,11 +575,12 @@ export function compare(actual, native) {
     interpolated += result.interpolatedVariance.length;
     compareInterpolation(result.interpolatedVariance, native.fixtures[i].interpolatedVariance, file + ".interpolatedVariance");
     assert.equal(result.expiries.length, expiries.length, file);
-    for (const [j, { label, maturity, values }] of expiries.entries()) {
+    for (const [j, { label, maturity, values, greeks }] of expiries.entries()) {
       count++;
       const e = result.expiries[j];
       assert.equal(e.label, label, file);
       assert.equal(e.maturity, maturity, file);
+      checkWasmGreeks(e.greeks, greeks, `${file}[${j}].greeks`);
       // Fixture scales range from FX to BTC. Use premium ticks for prices,
       // decimal volatility for IV, and relative bounds for scale-dependent units.
       const tolerance = {

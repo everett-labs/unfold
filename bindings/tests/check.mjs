@@ -43,6 +43,8 @@ assert.deepEqual(py.errors, native.checks.errors, "Python error kind, message, c
 assert.deepEqual(py.rejected, native.rejected.map(item => item.error), "Unsupported contract combinations");
 checkNative(py.overrides, native.checks.overrides, "Configured fit and score_quotes");
 checkSummary(py, native.summary, "Quick start");
+checkNative(py.greeks, native.checks.greeks, "Quick start Greeks");
+checkNative(py.greekWings, native.checks.greekWings, "Quick start wings");
 checkSummary(py.editedSummary, native.checks.editedSummary, "Edited quotes");
 assert.equal(py.fixtures.length, native.fixtures.length);
 for (const [i, item] of native.fixtures.entries()) {
@@ -50,11 +52,12 @@ for (const [i, item] of native.fixtures.entries()) {
   checkSummary(actual, item, item.file);
   checkNative(actual.interpolatedVariance, item.interpolatedVariance, item.file + ".interpolatedVariance");
   assert.equal(actual.expiries.length, item.expiries.length);
-  item.expiries.forEach(({ label, maturity, values }, j) => {
+  item.expiries.forEach(({ label, maturity, values, greeks }, j) => {
     const e = actual.expiries[j];
     assert.equal(e.label, label, item.file);
     assert.equal(e.maturity, maturity, item.file);
     checkNative(e.values, values, `${item.file}[${j}]`);
+    checkNative(e.greeks, greeks, `${item.file}[${j}].greeks`);
   });
 }
 checkNative(py.interpolation, native.interpolation, "interpolation");
