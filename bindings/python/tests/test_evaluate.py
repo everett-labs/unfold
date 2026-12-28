@@ -9,12 +9,19 @@ from unfold_py import InvalidInputError, call, unfold
 
 from _helpers import black76
 from examples.quickstart import chain
+from test_fixtures import read
+
+
+def unreadable():
+    raise AssertionError("strike generator unexpectedly consumed")
+    yield
 
 
 class EvaluationTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
         cls.e = unfold(chain).surface.expiry(0)
+        cls.inverse = unfold(read("syn_crypto_inverse_pure.json")["input"]).surface.expiry(0)
 
     def test_default_columns_own_their_data(self):
         points = [102.5, 1, 400, 102.5]
@@ -47,6 +54,51 @@ class EvaluationTests(unittest.TestCase):
         for name, values in e.evaluate(points).items():
             self.assertEqual(table[name], values)
 
+    def test_greek_columns_match_scalars_and_only_black_needs_iv(self):
+        for e, basis in (
+            (self.e, "forward"),
+            (self.e, "discounted_forward"),
+            (self.e, "spot"),
+            (self.inverse, "forward"),
+        ):
+            k, far = e.forward * 1.012, e.forward * 1e100
+            self.assertIsNone(e.iv(far))
+            c = e.black_greeks("call", k, basis=basis)
+            p = e.black_greeks("put", k, basis=basis)
+            sc = e.surface_greeks("call", k, basis=basis)
+            sp = e.surface_greeks("put", k, basis=basis)
+            dc, dp = e.dual_greeks("call", k), e.dual_greeks("put", k)
+            expected = {
+                "black_call_delta": c.delta,
+                "black_put_delta": p.delta,
+                "black_gamma": c.gamma,
+                "black_vega": c.vega,
+                "black_call_theta": c.theta,
+                "black_put_theta": p.theta,
+                "black_vanna": c.vanna,
+                "black_volga": c.volga,
+                "black_call_premium_adjusted_delta": c.premium_adjusted_delta,
+                "black_put_premium_adjusted_delta": p.premium_adjusted_delta,
+                "sticky_moneyness_call_delta": sc.sticky_moneyness_delta,
+                "sticky_moneyness_put_delta": sp.sticky_moneyness_delta,
+                "sticky_moneyness_gamma": sc.sticky_moneyness_gamma,
+                "dual_call_delta": dc.delta,
+                "dual_put_delta": dp.delta,
+                "dual_gamma": dc.gamma,
+            }
+            table = e.evaluate([k, far], fields=list(expected), basis=basis)
+            if basis == "forward":
+                self.assertEqual(table, e.evaluate([k, far], fields=list(expected)))
+            for name, value in expected.items():
+                with self.subTest(basis=basis, field=name, forward=e.forward):
+                    actual, wing = table[name]
+                    self.assertEqual(actual, value)
+                    if name.startswith("black_"):
+                        self.assertIsNone(wing)
+                    else:
+                        self.assertIsInstance(wing, float)
+                        self.assertTrue(math.isfinite(wing), wing)
+
     def test_empty_grid_and_empty_selection(self):
         self.assertEqual(self.e.evaluate([], fields=["cdf"]), {"strike": [], "cdf": []})
         self.assertEqual(self.e.evaluate([95, 100], fields=[]), {"strike": [95, 100]})
@@ -70,10 +122,6 @@ class EvaluationTests(unittest.TestCase):
             self.e.evaluate([100, "5", -2])
 
     def test_invalid_selection_precedes_reading_the_grid(self):
-        def unreadable():
-            raise AssertionError("strike generator unexpectedly consumed")
-            yield
-
         for fields, i in [(["iv", "calls"], 1), (["put", "put"], 1), (["strike"], 0)]:
             with self.assertRaisesRegex(InvalidInputError, rf"fields\[{i}\]"):
                 self.e.evaluate(unreadable(), fields=fields)
@@ -83,6 +131,29 @@ class EvaluationTests(unittest.TestCase):
         for bad in ["", 100, {}, b""]:
             with self.assertRaisesRegex(TypeError, "strikes"):
                 self.e.evaluate(bad)
+
+    def test_basis_validation_precedes_reading_the_grid(self):
+        self.assertRaises(TypeError, self.e.evaluate, [], "spot")
+        for fields in (None, [], ["dual_call_delta"]):
+            for strikes in ([], unreadable()):
+                with self.assertRaises(InvalidInputError):
+                    self.e.evaluate(strikes, fields=fields, basis="unknown")
+
+        futures = unfold(read("syn_futures_style_margin.json")["input"]).surface.expiry(0)
+        for e, basis in (
+            (futures, "spot"),
+            (self.inverse, "spot"),
+            (self.inverse, "discounted_forward"),
+        ):
+            for name in ("black_call_delta", "sticky_moneyness_gamma"):
+                for strikes in ([], unreadable()):
+                    with self.assertRaises(InvalidInputError):
+                        e.evaluate(strikes, fields=["iv", name], basis=basis)
+            for fields in (None, [], ["dual_call_delta"], ["dual_gamma", "cdf"]):
+                self.assertEqual(
+                    e.evaluate([e.forward], fields=fields, basis=basis),
+                    e.evaluate([e.forward], fields=fields),
+                )
 
     def test_first_error_when_a_generator_raises(self):
         def interrupted(*rows):

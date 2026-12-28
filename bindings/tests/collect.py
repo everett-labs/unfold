@@ -234,6 +234,9 @@ def interpolation(inputs):
         "futures": {
             "greeks": greeks(view, futures.spec),
             "unsupportedBasis": error(lambda: view.black_greeks("call", 1e100, basis="spot")),
+            "unsupportedEvaluateBasis": error(
+                lambda: futures.expiry(0).evaluate([], fields=["black_call_delta"], basis="spot")
+            ),
             "delivery": view.delivery, "carry": asdict(futures.carry.interpolate(t, delivery="A")),
             "expiry": asdict(view.carry), "missing": rejected(None), "unknown": rejected("unknown"),
         },
@@ -285,6 +288,7 @@ def collect(data):
     listed = fit.surface.interpolate_expiry(e.maturity)
     errors = {
         "badBasis": error(lambda: e.black_greeks("call", 1e100, basis="unknown")),
+        "badEvaluateBasis": error(lambda: e.evaluate([], fields=["dual_gamma"], basis="unknown")),
         "badKind": error(lambda: e.surface_greeks("CALL", k)),
         "badDelta": error(lambda: e.smile_at_delta("put", 0.25)),
         "zeroDualStrike": error(lambda: listed.dual_greeks("call", 0)),
@@ -346,6 +350,10 @@ def collect(data):
     return {
         "interpolation": interpolation(data["interpolationInputs"]),
         "greeks": greeks(e, fit.surface.spec),
+        "greekGrid": e.evaluate(
+            [1, k, 400, k], basis="spot",
+            fields=["black_call_delta", "black_put_theta", "sticky_moneyness_put_delta", "dual_gamma"],
+        ),
         "greekWings": {
             "black": black_greeks(e.black_greeks("call", 1e100)),
             "smile": delta_point(e.smile_at_delta("call", 1e-300)),

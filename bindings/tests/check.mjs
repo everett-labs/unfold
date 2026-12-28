@@ -2,7 +2,7 @@
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
 import { fileURLToPath } from "node:url";
-import { checkSummary, checkNative } from "../wasm/tests/limits.mjs";
+import { checkSummary, checkNative, checkWasmGreeks } from "../wasm/tests/limits.mjs";
 import { comparePricing } from "../wasm/tests/pricing.mjs";
 import { collect, compare, compareSnapshots, nativeReference, snapshotInputs, variancePoints } from "../wasm/tests/parity.mjs";
 
@@ -44,6 +44,7 @@ assert.deepEqual(py.rejected, native.rejected.map(item => item.error), "Unsuppor
 checkNative(py.overrides, native.checks.overrides, "Configured fit and score_quotes");
 checkSummary(py, native.summary, "Quick start");
 checkNative(py.greeks, native.checks.greeks, "Quick start Greeks");
+checkNative(py.greekGrid, native.checks.greekGrid, "Quick start Greek columns");
 checkNative(py.greekWings, native.checks.greekWings, "Quick start wings");
 checkSummary(py.editedSummary, native.checks.editedSummary, "Edited quotes");
 assert.equal(py.fixtures.length, native.fixtures.length);
@@ -65,6 +66,7 @@ comparePricing(py, native, { python: true });
 
 const wasm = await collect(native);
 compare(wasm, native);
+checkWasmGreeks(wasm.checks.greekGrid, py.greekGrid, "Python and Wasm Greek columns");
 checkNative(py.statistics, native.checks.edges.statistics, "conditional statistics");
 for (const [name, err] of Object.entries(py.boundary)) {
   assert.deepEqual(err, wasm.checks.boundary[name], name);

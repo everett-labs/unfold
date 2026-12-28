@@ -19,8 +19,9 @@ use pyo3::prelude::*;
 use pyo3::types::PyDict;
 use unfold_bindings::DEFAULT_FIELDS;
 use unfold_bindings::evaluate as columns;
+use unfold_bindings::validate_evaluation;
 use unfold_bindings::validate_fields;
-use unfold_core::Expiry;
+use unfold_core::Surface;
 
 use crate::error::python_error;
 use crate::input;
@@ -42,12 +43,16 @@ fn select(fields: Option<&Bound<'_, PyAny>>) -> PyResult<Vec<String>> {
 }
 
 pub(crate) fn evaluate<'py>(
-    e: Expiry<'_>,
+    surface: &Surface,
+    index: usize,
     strikes: &Bound<'py, PyAny>,
     fields: Option<&Bound<'py, PyAny>>,
+    basis: &str,
 ) -> PyResult<Bound<'py, PyDict>> {
     let py = strikes.py();
+    let basis = input::delta_basis(basis)?;
     let selected = select(fields)?;
+    validate_evaluation(surface, index, &selected, basis).map_err(python_error)?;
     if let Some(ndim) = strikes.getattr_opt("ndim")? {
         if !ndim.eq(1)? {
             return Err(PyTypeError::new_err("strikes must be one-dimensional"));
@@ -58,14 +63,14 @@ pub(crate) fn evaluate<'py>(
         match row.and_then(|row| input::number(&row, &format!("strikes[{i}]"))) {
             Ok(k) => points.push(k),
             Err(error) => {
-                py.detach(|| columns(e, &points, &selected))
+                py.detach(|| columns(surface, index, &points, &selected, basis))
                     .map_err(python_error)?;
                 return Err(error);
             }
         }
     }
     let data = py
-        .detach(|| columns(e, &points, &selected))
+        .detach(|| columns(surface, index, &points, &selected, basis))
         .map_err(python_error)?;
     let result = PyDict::new(py);
     result.set_item("strike", points)?;

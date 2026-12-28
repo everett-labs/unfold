@@ -33,6 +33,7 @@ pub use error::Failure;
 pub use evaluate::DEFAULT_FIELDS;
 pub use evaluate::EVALUATION_FIELDS;
 pub use evaluate::evaluate;
+pub use evaluate::validate_evaluation;
 pub use evaluate::validate_fields;
 pub use unfold_core::VarianceBreakdown;
 

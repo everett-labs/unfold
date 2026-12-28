@@ -237,6 +237,7 @@ fn checks(chain: &OptionChain, original: &Fit) -> unfold_core::Result<Value> {
     let invalid = |msg| Exn::new(UnfoldError::invalid_input(msg));
     let mut errors = json!({
         "badBasis": error(unfold_bindings::delta_basis("unknown").map_err(invalid)),
+        "badEvaluateBasis": error(unfold_bindings::delta_basis("unknown").map_err(invalid)),
         "badKind": error(serde_json::from_value::<OptionKind>(json!("CALL"))
             .map_err(|_| invalid("kind must be 'call' or 'put'"))),
         "badDelta": error(e.smile_at_delta(Put, 0.25)),
@@ -340,6 +341,16 @@ fn checks(chain: &OptionChain, original: &Fit) -> unfold_core::Result<Value> {
         "cdf": strikes.map(|k| d.cdf(k)),
         "iv": strikes.map(|k| e.iv(k)).into_iter().collect::<unfold_core::Result<Vec<_>>>()?,
     });
+    let mut delta = Vec::new();
+    let mut theta = Vec::new();
+    let mut sticky = Vec::new();
+    let mut dual = Vec::new();
+    for k in strikes {
+        delta.push(e.black_greeks_with(Call, k, Spot)?.map(|g| g.delta));
+        theta.push(e.black_greeks_with(Put, k, Spot)?.map(|g| g.theta));
+        sticky.push(e.surface_greeks_with(Put, k, Spot)?.sticky_moneyness_delta);
+        dual.push(e.dual_greeks(Call, k)?.gamma);
+    }
     let mut edited = chain.clone();
     edited.expiries[0].quotes[4] = Quote::call(100.0, 4.30, 4.40);
     let fit = unfold(&edited)?;
@@ -356,6 +367,10 @@ fn checks(chain: &OptionChain, original: &Fit) -> unfold_core::Result<Value> {
     let next = engine.fit_anchored(&edited, &first.surface)?;
     Ok(json!({
         "greeks": greeks!(e, original.surface.spec()),
+        "greekGrid": {
+            "strike": strikes, "black_call_delta": delta, "black_put_theta": theta,
+            "sticky_moneyness_put_delta": sticky, "dual_gamma": dual,
+        },
         "greekWings": {
             "black": e.black_greeks(Call, 1e100)?,
             "smile": e.smile_at_delta(Call, 1e-300)?,
@@ -458,6 +473,7 @@ fn interpolation(spot: &Surface, futures: &Surface) -> unfold_core::Result<Value
         "futures": {
             "greeks": greeks!(e, futures.spec()),
             "unsupportedBasis": error(e.black_greeks_with(Call, 1e100, Spot)),
+            "unsupportedEvaluateBasis": error(futures.expiry(0).unwrap().black_greeks_with(Call, 1., Spot)),
             "delivery": e.delivery(), "carry": futures.carry().interpolate_with(t, query)?,
             "expiry": e.carry(), "missing": rejected(None), "unknown": rejected(Some("unknown")),
         },

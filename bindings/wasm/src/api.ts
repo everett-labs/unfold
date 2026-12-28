@@ -242,10 +242,10 @@ export interface Expiry extends Pricing, VarianceQueries, SmileQueries {
   totalVariance(strike: number): number | null;
   /** Query the risk-neutral terminal distribution in price units. */
   distribution(): Distribution;
+  /** Copy the selected columns once each. Basis affects only Black and sticky-moneyness Greeks. */
+  evaluate<const F extends readonly EvaluationField[]>(strikes: StrikeGrid, options: { fields: F; basis?: DeltaBasis }): Evaluation<F>;
   /** Copy positive strikes and their call, put, IV and density columns in input order. */
-  evaluate(strikes: StrikeGrid): Evaluation;
-  /** Copy positive strikes and only the requested columns. List each field at most once. */
-  evaluate<const F extends readonly EvaluationField[]>(strikes: StrikeGrid, options: { fields: F }): Evaluation<F>;
+  evaluate(strikes: StrikeGrid, options?: DeltaBasisOptions & { fields?: undefined }): Evaluation;
 }
 
 /** A borrowed European view. Its immutable carry point survives `fit.free()`. */
@@ -643,9 +643,9 @@ function createSurface({ id, expiries, spec, quote_selection, carry }: SurfaceSu
       },
     };
     const base = pricer(query);
-    function evaluate(strikes: StrikeGrid): Evaluation;
-    function evaluate<const F extends readonly EvaluationField[]>(strikes: StrikeGrid, options: { fields: F }): Evaluation<F>;
-    function evaluate(strikes: StrikeGrid, options?: { fields: readonly EvaluationField[] }) {
+    function evaluate<const F extends readonly EvaluationField[]>(strikes: StrikeGrid, options: { fields: F; basis?: DeltaBasis }): Evaluation<F>;
+    function evaluate(strikes: StrikeGrid, options?: DeltaBasisOptions & { fields?: undefined }): Evaluation;
+    function evaluate(strikes: StrikeGrid, options?: { fields?: readonly EvaluationField[]; basis?: DeltaBasis }) {
       return evaluateGrid(query, strikes, options);
     }
     return {
