@@ -494,6 +494,14 @@ impl Curve {
         (self.axis.power, self.axis.rate)
     }
 
+    // Both ends must lie in a single spline span.
+    pub(crate) fn restricted_piece(&self, a: f64, b: f64) -> [f64; 4] {
+        let i = self.axis.span(a);
+        let x = self.breaks()[i];
+        let h = self.breaks()[i + 1] - x;
+        restricted(self.pieces[i], (a - x) / h, (b - a) / h)
+    }
+
     pub(crate) fn nests_within(&self, late: &Self) -> bool {
         let (l, r) = self.axis.bounds();
         let (outer_l, outer_r) = late.axis.bounds();
@@ -941,19 +949,13 @@ fn calendar_cuts(early: &Curve, late: &Curve, tol: f64) -> Option<Vec<(f64, f64)
     grid.sort_unstable_by(f64::total_cmp);
     grid.dedup();
     for p in grid.windows(2) {
-        let local = |c: &Curve| {
-            let i = c.axis.span(p[0]);
-            let x = c.breaks()[i];
-            let h = c.breaks()[i + 1] - x;
-            restricted(c.pieces[i], (p[0] - x) / h, (p[1] - p[0]) / h)
-        };
-        let later = local(late);
+        let later = late.restricted_piece(p[0], p[1]);
         if p[1] <= l || p[0] >= r {
             let tail = if p[1] <= l { left } else { right };
             mixed_gaps(tail, p[0], p[1], later, &mut record)?;
             continue;
         }
-        let earlier = local(early);
+        let earlier = early.restricted_piece(p[0], p[1]);
         let [a, b, c, d] = std::array::from_fn(|i| earlier[i] - later[i]);
         record((p[0], finite(a)?));
         for u in roots(3. * d, 2. * c, b)?
