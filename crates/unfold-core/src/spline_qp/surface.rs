@@ -45,8 +45,9 @@ use crate::statistics::median;
 /// with [`Self::to_snapshot`] and restore it with [`Self::from_snapshot`].
 ///
 /// Each expiry has its own cubic call spline. At each boundary the analytic
-/// tail matches the price, slope and density. Comparable expiries share
-/// their tail parameters and joins, but may have different interior knots.
+/// tail matches the price, slope and density. Within a delivery, later splines
+/// cover at least the earlier normalized strike range and their tails decay
+/// at the same rate or more slowly.
 #[derive(Debug, Clone)]
 pub struct Surface {
     pub(crate) refine_exercise: bool,

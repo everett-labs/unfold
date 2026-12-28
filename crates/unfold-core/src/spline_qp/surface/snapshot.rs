@@ -85,7 +85,8 @@ fn deserialize_spec<'de, D: serde::Deserializer<'de>>(
 /// without repeated clamped endpoints. `controls` contains all `breakpoints.len() + 2`
 /// normalized call cubic B-spline controls. `left_tail_put` is the normalized put
 /// premium at the left join. `left_tail_alpha` and `right_tail_lambda` parameterize
-/// the tails in normalized strike coordinates.
+/// the tails in normalized strike coordinates. Within a delivery the spline
+/// interval may widen with maturity and neither tail parameter may increase.
 ///
 /// Enable `serde_json`'s `float_roundtrip` feature for exact decimal round trips.
 /// Rust and Python support full `u64` counts. For JavaScript JSON numbers keep
@@ -446,17 +447,17 @@ impl Surface {
     }
 
     fn validate_delivery_clocks_and_tails(&self) -> Result<()> {
-        let tails = |j| {
-            let curve = self.curve(j);
-            let grid = curve.breaks();
-            (grid[0], grid[grid.len() - 1], curve.tails())
-        };
-        for group in self.carry.calendar.groups() {
-            let signature = |j| (self.quote_selection[j], tails(j));
-            let first = signature(group.first_expiry());
-            if group.tail_expiries().iter().any(|&j| signature(j) != first) {
-                bail!(UnfoldError::invalid_input("inconsistent delivery"));
+        for pair in self.carry.calendar.pairs() {
+            let (i, j) = (pair.earlier(), pair.later());
+            if self.quote_selection[i] != self.quote_selection[j]
+                || !self.curve(i).nests_within(self.curve(j))
+            {
+                bail!(
+                    UnfoldError::invalid_input("inconsistent delivery").with_expiry_indices([i, j])
+                );
             }
+        }
+        for group in self.carry.calendar.groups() {
             let indices = group.expiries();
             let clock = self.increasing_atm_variances(indices.iter().copied());
             if !clock.iter().all(|v| v.is_finite())
