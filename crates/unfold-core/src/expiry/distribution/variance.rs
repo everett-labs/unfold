@@ -254,7 +254,7 @@ fn annualize(integral: f64, maturity: f64) -> Result<f64> {
 }
 
 impl Expiry<'_> {
-    fn checked_right_premium(self) -> Result<f64> {
+    pub(super) fn checked_right_premium(self) -> Result<f64> {
         let curve = self.surface.curve(self.index);
         let premium = self.surface.resolve_zero(curve.right);
         if premium < 0. || (premium > 0. && curve.tails().1 * premium == 0.) {
