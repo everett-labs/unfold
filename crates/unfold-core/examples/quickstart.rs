@@ -55,6 +55,25 @@ fn main() -> unfold_core::Result<()> {
         if let Some(variance) = expiry.total_variance(k)? {
             println!("Total variance at {k} = {variance:.5}");
         }
+        if let Some(pt) = expiry.smile_at_delta(Call, 0.25)? {
+            println!("25D call = K {:.2}, IV {:.2}%", pt.strike, 100.0 * pt.iv);
+        }
+        if let Some(bg) = expiry.black_greeks(Call, k)? {
+            println!(
+                "Black call Greeks at {k} = delta {:.4}, gamma {:.4}, vega {:.2}",
+                bg.delta, bg.gamma, bg.vega
+            );
+        }
+        let sg = expiry.surface_greeks(Call, k)?;
+        println!(
+            "Surface call Greeks at {k} = sticky delta {:.4}, gamma {:.4}",
+            sg.sticky_moneyness_delta, sg.sticky_moneyness_gamma
+        );
+        let dg = expiry.dual_greeks(Call, k)?;
+        println!(
+            "Dual call Greeks at {k} = delta {:.4}, gamma {:.4}",
+            dg.delta, dg.gamma
+        );
         let mf = expiry.model_free_variance()?;
         println!("Model-free vol = {:.2}%", 100.0 * mf.vol());
         if let Some(share) = mf.tail_share() {
@@ -79,6 +98,13 @@ fn main() -> unfold_core::Result<()> {
 
     let short = fit.surface.interpolate_expiry(45.0 / 365.0)?;
     println!("45-day forward = {:.2}", short.forward());
+    if let Some(pt) = short.smile_at_delta(Call, 0.25)? {
+        println!(
+            "45-day 25D call = K {:.2}, IV {:.2}%",
+            pt.strike,
+            100.0 * pt.iv
+        );
+    }
     println!(
         "45-day model-free vol = {:.2}%",
         100.0 * short.model_free_variance()?.vol()

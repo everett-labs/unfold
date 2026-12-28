@@ -25,6 +25,10 @@ try {
   const d = e.distribution();
   const mf = e.modelFreeVariance();
   const short = fit.surface.interpolateExpiry(45 / 365);
+  const grid = e.evaluate([95, 100, 105], {
+    fields: ["iv", "black_call_delta"],
+    basis: "spot",
+  });
   console.log({
     forward: e.forward(),
     zeroRate: e.zeroRate(),
@@ -33,9 +37,14 @@ try {
     put: putPrice,
     iv: e.iv(k),
     totalVariance: e.totalVariance(k),
+    call25d: e.smileAtDelta("call", 0.25),
+    blackGreeks: e.blackGreeks("call", k),
+    surfaceGreeks: e.surfaceGreeks("call", k),
+    dualGreeks: e.dualGreeks("call", k),
     modelFreeVol: mf.vol,
     tailShare: mf.tail_share,
-    gridIv: e.evaluate([95, 100, 105]).iv,
+    gridIv: grid.iv,
+    gridDelta: grid.black_call_delta,
     density: d.density(e.forward()),
     cdf90: d.cdf(90),
     probAbove: d.probAbove(k),
@@ -44,6 +53,7 @@ try {
     mode: d.mode(),
     meanAtOrBelow90: d.condition({ high: 90 }).mean(),
     forward45d: short.forward(),
+    call25d45d: short.smileAtDelta("call", 0.25),
     modelFreeVol45d: short.modelFreeVariance().vol,
   });
 } finally {
