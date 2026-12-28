@@ -221,11 +221,26 @@ class InterpolatedExpiry:
     def zero_rate(self) -> float | None: ...
     @property
     def implied_yield(self) -> float | None: ...
+    @property
+    def atm_iv(self) -> float | None:
+        """Annualized Black-76 volatility at the forward as a decimal, or None if unavailable."""
+
+    @property
+    def atm_total_variance(self) -> float | None:
+        """Squared at-the-money IV times maturity, or None if atm_iv is unavailable."""
+
+    @property
+    def distribution(self) -> Distribution:
+        """The risk-neutral distribution of the terminal price in strike units."""
+
     def european_price(self, kind: OptionKind, strike: float) -> float:
         """Price without an early exercise premium."""
 
     def iv(self, strike: float) -> float | None:
         """Return European implied volatility as a decimal, or None if unavailable."""
+
+    def total_variance(self, strike: float) -> float | None:
+        """Return iv(strike) squared times maturity, or None if IV is unavailable."""
 
     def smile_at_delta(
         self, kind: OptionKind, delta: float, *, basis: DeltaBasis = "forward"
@@ -268,9 +283,6 @@ class InterpolatedExpiry:
 
         Omitted endpoints extend to zero and infinity. Equal strikes give zero.
         """
-
-    def distribution(self) -> Distribution:
-        """Call this method for the terminal distribution. Expiry uses a property."""
 
 @final
 class Expiry:

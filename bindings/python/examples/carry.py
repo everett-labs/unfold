@@ -29,7 +29,7 @@ def main() -> None:
     if len(curve.maturities) >= 2 and surface.spec["underlying"] == "spot":
         t = (curve.maturities[0] + curve.maturities[1]) / 2
         forward = curve.interpolate(t).forward
-        median = surface.interpolate_expiry(t).distribution().quantile(0.5)
+        median = surface.interpolate_expiry(t).distribution.quantile(0.5)
         print(f"Between expiries at {t:.4f} years: forward {forward:.6f}, median {median}")
 
     e = surface.expiries[0]

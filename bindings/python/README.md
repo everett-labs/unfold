@@ -102,7 +102,8 @@ Run [quickstart.py](https://github.com/everett-labs/unfold/blob/main/bindings/py
   For multiple expiries, `fit.audit.calendar.checked_pairs` counts comparisons within deliveries and `skipped_pairs` counts adjacent transitions between them. With no comparisons, `passed` and `max_violation` are `None`.
 - **Carry & American options** — See [carry.py](https://github.com/everett-labs/unfold/blob/main/bindings/python/examples/carry.py) for `surface.carry.dividends`, `early_exercise_premium`, and `pricer(min_tree_steps=...)`.
   Supply optional `rate_curve` (`[{"maturity": ..., "zero_rate": ...}]`) on upfront linear chains and `declared_dividends` (`[{"ex_time": ..., "amount": ...}]`) on linear American spot chains as soft carry priors; omit or pass `None` / `[]` for reference-free calibration.
-  Between expiries, use `surface.carry.interpolate(t)` for forwards and rates or `surface.interpolate_expiry(t)` for prices and the `InterpolatedExpiry.distribution()` method.
+  Between expiries, use `surface.carry.interpolate(t)` for forwards and rates or `surface.interpolate_expiry(t)` for European prices.
+  Both `Expiry` and `InterpolatedExpiry` expose `distribution`, `atm_iv`, and `atm_total_variance` as properties and support `iv(strike)` and `total_variance(strike)`.
 - **Fit config, confidence & checks** — `config={...}` overrides defaults. `anchor=prev.surface` requires the same underlying, a matching contract spec, and a positive `spline.anchor_weight`.
   Read `fit.diagnostics.confidence` (`level`, `reasons`, `suspect_strike`, `sensitivity`) alongside `fit.audit` to distinguish weak carry identification or raw-quote conflicts from arbitrage checks.
   Use `audit_surface(surface, chain)` and `score_quotes(surface, chain)` to recheck any surface.

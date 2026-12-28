@@ -96,9 +96,12 @@
 //! | Change fit settings | [`unfold_with`], [`FitConfig`], [`QuoteSelection`], [`config`] |
 //! | Fit successive snapshots | [`Engine::fit`], [`Engine::fit_anchored`] |
 //! | Price options and read IV | [`Expiry::prices`], [`Expiry::iv`], [`Pricer`] |
+//! | Query smiles by delta | [`Expiry::smile_at_delta`], [`Expiry::strike_for_delta`], [`Expiry::iv_at_delta`], [`DeltaBasis`] |
+//! | Read European Greeks | [`Expiry::black_greeks`], [`Expiry::surface_greeks`], [`Expiry::dual_greeks`] |
 //! | Measure log-contract variance | [`Expiry::model_free_variance`], [`Expiry::model_free_variance_in`], [`ModelFreeVariance`] |
 //! | Query probabilities and quantiles | [`Expiry::distribution`], [`Distribution`] |
 //! | Summarize a tail | [`Distribution::condition`], [`Distribution::moments`], [`Moments`] |
+//! | Value custom terminal payoffs | [`Distribution::expectation`], [`Distribution::expectation_with`], [`ExpectationOptions`] |
 //! | Compare forwards and rates | [`Surface::carry`], [`CarryCurve::interpolate`] |
 //! | Choose a delivery or dividend treatment | [`CarryQuery`], [`DividendPolicy`] |
 //! | Price between expiries | [`Surface::interpolate_expiry`], [`InterpolatedExpiry`] |

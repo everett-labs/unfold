@@ -54,7 +54,14 @@ const interpolation: InterpolationOptions = { dividends, delivery: null };
 const point: CarryPoint = curve.interpolate(0.1, interpolation);
 const view: InterpolatedExpiry = surface.interpolateExpiry(0.1, interpolation);
 const price: number = view.europeanPrice("call", point.forward);
+const atmIv: number | null = view.atmIv();
+const atmVariance: number | null = view.atmTotalVariance();
+const strikeVariance: number | null = view.totalVariance(105);
 const median: number | null = view.distribution().quantile(0.5);
+// @ts-expect-error Total variance requires a numeric strike.
+view.totalVariance("105");
+// @ts-expect-error Total variance is unavailable when strict IV is missing.
+const guaranteedVariance: number = view.totalVariance(105);
 // @ts-expect-error Carry points are immutable.
 point.forward = 1;
 // @ts-expect-error Interpolation has no contract-style price.

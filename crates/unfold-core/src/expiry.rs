@@ -262,6 +262,13 @@ macro_rules! smile_queries {
         ) -> Result<Option<f64>> {
             Ok(self.smile_at_delta_with(kind, delta, basis)?.map(|p| p.iv))
         }
+
+        /// Total implied variance to expiry, `iv(strike)² × maturity`.
+        /// Uses the strict European-equivalent [IV](Self::iv), including for American
+        /// options. Preserves both the errors and the `Ok(None)` result of [`Self::iv`].
+        pub fn total_variance(&self, strike: f64) -> Result<Option<f64>> {
+            Ok(self.iv(strike)?.map(|iv| iv * iv * self.maturity()))
+        }
     };
 }
 
@@ -399,13 +406,6 @@ impl<'a> Expiry<'a> {
     }
 
     smile_queries!(self, Source::Mixture(Mixture::Fitted(*self)), self.surface);
-
-    /// Total implied variance to expiry, `iv(strike)² × maturity`.
-    /// Uses the strict European-equivalent [IV](Self::iv), including for American
-    /// options. Preserves both the errors and the `Ok(None)` result of [`Self::iv`].
-    pub fn total_variance(&self, strike: f64) -> Result<Option<f64>> {
-        Ok(self.iv(strike)?.map(|iv| iv * iv * self.maturity()))
-    }
 
     /// [Total implied variance](Self::total_variance) at the forward strike.
     /// Uses the fitted IV without the adjustments applied for maturity interpolation.
@@ -622,21 +622,35 @@ impl<'a> InterpolatedExpiry<'a> {
 
     /// Annualized Black IV at a positive strike, if invertible.
     pub fn iv(&self, strike: f64) -> Result<Option<f64>> {
-        let Ratio(x) = Ratio::from_positive_strike(strike, self.forward())?;
+        self.iv_at_ratio(Ratio::from_positive_strike(strike, self.forward())?)
+    }
+
+    /// Strict [implied volatility](Self::iv) at the forward strike.
+    /// Propagates errors from computing time value before the first listed expiry.
+    pub fn atm_iv(&self) -> Result<Option<f64>> {
+        self.iv_at_ratio(Ratio(1.0))
+    }
+
+    fn iv_at_ratio(&self, x: Ratio) -> Result<Option<f64>> {
         Ok(match self.source {
             Source::Mixture(mix) => {
-                let call = mix.blend(|e| e.surface.curve(e.index).call(x));
-                Surface::usable_iv(x, NormalizedCall::new(call), self.maturity())
+                let call = mix.blend(|e| e.surface.curve(e.index).call(x.0));
+                Surface::usable_iv(x.0, NormalizedCall::new(call), self.maturity())
             }
             Source::Contracted(c) => {
-                let iv =
-                    implied_s_from_time_value(x, c.time_value(Ratio(x))?) / self.maturity().sqrt();
+                let iv = implied_s_from_time_value(x.0, c.time_value(x)?) / self.maturity().sqrt();
                 Surface::filter_iv(iv)
             }
         })
     }
 
     smile_queries!(self, self.source, self.representative().surface);
+
+    /// [Total implied variance](Self::total_variance) at the forward strike.
+    /// Uses [`Self::atm_iv`] at the requested maturity, preserving errors and `Ok(None)`.
+    pub fn atm_total_variance(&self) -> Result<Option<f64>> {
+        Ok(self.atm_iv()?.map(|iv| iv * iv * self.maturity()))
+    }
 
     /// Terminal distribution in price units.
     pub fn distribution(&self) -> Distribution<'a> {
