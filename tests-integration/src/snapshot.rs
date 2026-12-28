@@ -52,6 +52,20 @@ pub fn triangle() -> Value {
     value
 }
 
+pub fn power(k: f64) -> unfold_core::Result<Surface> {
+    let mut wire = triangle();
+    let row = &mut wire["expiries"][0];
+    row["left_tail_alpha"] = json!(1. + k);
+    row["left_tail_put"] = json!(1e-8);
+    restore(&wire)
+}
+
+pub fn tiny_exponential() -> unfold_core::Result<Surface> {
+    let mut wire = triangle();
+    wire["expiries"][0]["controls"][6] = json!(1e-20 / 4.);
+    restore(&wire)
+}
+
 pub fn triangle_pair() -> (Value, f64) {
     let mut value = triangle();
     let mut late = value["expiries"][0].clone();

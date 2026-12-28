@@ -196,6 +196,8 @@ pub use expiry::DeltaBasis;
 pub use expiry::DeltaPoint;
 pub use expiry::Distribution;
 pub use expiry::DualGreeks;
+pub use expiry::ExpectationEstimate;
+pub use expiry::ExpectationOptions;
 pub use expiry::Expiry;
 pub use expiry::InterpolatedExpiry;
 pub use expiry::ModelFreeVariance;
