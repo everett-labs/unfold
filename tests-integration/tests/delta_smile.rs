@@ -12,17 +12,20 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//! Listed delta queries invert the strict European-equivalent smile.
+//! Listed and interpolated delta queries invert the strict European-equivalent smile.
 
 use approx::assert_abs_diff_eq;
 use serde_json::Value;
 use serde_json::json;
 use tests_integration::TestResult;
 use tests_integration::load_fixture;
+use tests_integration::reference_call;
+use unfold_core::CarryQuery;
 use unfold_core::DeltaBasis;
 use unfold_core::DeltaBasis::DiscountedForward;
 use unfold_core::DeltaBasis::Forward;
 use unfold_core::DeltaBasis::Spot;
+use unfold_core::DividendPolicy;
 use unfold_core::ErrorKind::InvalidInput;
 use unfold_core::ErrorKind::SolverFailure;
 use unfold_core::Expiry;
@@ -32,7 +35,8 @@ use unfold_core::OptionKind::Put;
 use unfold_core::Surface;
 use unfold_core::unfold;
 
-fn check_pillars(e: Expiry<'_>, basis: DeltaBasis, m: f64) -> TestResult {
+fn check_pillars(surface: &Surface, e: Expiry<'_>, basis: DeltaBasis, m: f64) -> TestResult {
+    let listed = surface.interpolate_expiry(e.maturity())?;
     for (kind, sign) in [(Call, 1.), (Put, -1.)] {
         let query = |d| e.smile_at_delta_with(kind, d, basis);
         for d in [0., -0., -0.1, m, 2. * m, f64::NAN, f64::INFINITY] {
@@ -42,6 +46,7 @@ fn check_pillars(e: Expiry<'_>, basis: DeltaBasis, m: f64) -> TestResult {
         for q in [0.05, 0.10, 0.25, 0.50, 0.75, 0.90, 0.95] {
             let d = m * if kind == Call { q } else { q - 1. };
             let p = query(d)?.unwrap();
+            assert_eq!(listed.smile_at_delta_with(kind, d, basis)?, Some(p));
             let w = p.iv * p.iv * e.maturity();
             let d1 = (0.5 * w - (p.strike / e.forward()).ln()) / w.sqrt();
             let expected = m * sign * 0.5 * libm::erfc(-sign * d1 / std::f64::consts::SQRT_2);
@@ -90,9 +95,12 @@ fn contract_bases_validate_before_inversion_and_round_trip_pillars() -> TestResu
             surface = Surface::from_snapshot(serde_json::from_value(wire)?)?;
         }
         for e in surface.expiries() {
+            let listed = surface.interpolate_expiry(e.maturity())?;
             for &basis in &bases[supported..] {
                 for d in [0.25, 1e-300] {
                     let err = e.smile_at_delta_with(Call, d, basis).unwrap_err();
+                    assert_eq!(err.kind(), InvalidInput);
+                    let err = listed.smile_at_delta_with(Call, d, basis).unwrap_err();
                     assert_eq!(err.kind(), InvalidInput);
                 }
             }
@@ -103,7 +111,7 @@ fn contract_bases_validate_before_inversion_and_round_trip_pillars() -> TestResu
                     DiscountedForward => e.discount_factor().unwrap(),
                     Spot => e.prepaid_forward().unwrap() / surface.carry().spot().unwrap(),
                 };
-                check_pillars(e, basis, m)?;
+                check_pillars(&surface, e, basis, m)?;
                 assert!(discount != Some(1.1) || basis == Forward || 0.95 * m > 1.);
             }
         }
@@ -355,6 +363,132 @@ fn extreme_calls_beyond_strict_iv_precision_are_unavailable() -> TestResult {
     for e in surface.expiries() {
         assert_eq!(e.smile_at_delta(Call, 1e-300)?, None);
         assert_eq!(e.smile_at_delta(Call, 1e-298)?, None);
+    }
+    Ok(())
+}
+
+#[test]
+fn blended_smile_finds_three_roots_with_different_interior_knots() -> TestResult {
+    let mut wire = triangle()?;
+    let lo = &mut wire["expiries"][0];
+    lo["controls"] = json!([0.75, 2. / 3., 5. / 12., 7e-6, 2e-6, 4.25e-6, 5e-6]);
+    lo["right_tail_lambda"] = json!(0.1);
+    let mut hi = lo.clone();
+    hi["label"] = json!("later");
+    hi["maturity"] = json!(1.5);
+    hi["breakpoints"] = json!([0.25, 0.5, 1., 1.5, 1.55, 1.75]);
+    hi["controls"] = json!([0.75, 2. / 3., 5. / 12., 3e-5, 2e-6, 2e-6, 2e-6, 2e-6]);
+    wire["expiries"].as_array_mut().unwrap().push(hi);
+    let surface = Surface::from_snapshot(serde_json::from_value(wire)?)?;
+    let e = surface.interpolate_expiry(1.)?;
+    // The high curve is flat after 1.55. Two crossings lie in the final
+    // common span and a third lies in the right wing.
+    let d = 1.009e-4;
+    for (x, above) in [(1.55_f64, true), (1.625, false), (1.75, true), (2., false)] {
+        let s = e.iv(x * e.forward())?.unwrap() * e.maturity().sqrt();
+        let delta = 0.5 * libm::erfc((x.ln() / s - 0.5 * s) / std::f64::consts::SQRT_2);
+        assert_eq!(delta > d, above);
+    }
+    assert_eq!(e.smile_at_delta(Call, d).unwrap_err().kind(), SolverFailure);
+    Ok(())
+}
+
+#[test]
+fn nonlisted_expiries_reject_unsupported_bases_before_inversion() -> TestResult {
+    let mut chain = load_fixture("syn_futures_style_margin");
+    for row in &mut chain.expiries {
+        row.delivery = Some("A".into());
+    }
+    let futures = unfold(&chain)?.surface;
+    let t = futures.maturities();
+    let blend = futures.interpolate_expiry((t[0] + t[1]) / 2.)?;
+    let inverse = unfold(&load_fixture("syn_crypto_inverse_pure"))?.surface;
+    let short = inverse.interpolate_expiry(inverse.maturities()[0] / 2.)?;
+    for (e, basis) in [(blend, Spot), (short, Spot), (short, DiscountedForward)] {
+        for d in [0.25, 1e-300] {
+            let err = e.smile_at_delta_with(Call, d, basis).unwrap_err();
+            assert_eq!(err.kind(), InvalidInput);
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn blended_smiles_use_target_forwards_and_dividend_policy() -> TestResult {
+    let surface = unfold(&load_fixture("syn_american_discrete_div"))?.surface;
+    let carry = surface.carry();
+    let t = carry.dividends().unwrap()[0].estimated_time;
+    assert_ne!(carry.forwards()[0], carry.forwards()[1]);
+    let at = |dividends| {
+        let query = CarryQuery {
+            dividends,
+            delivery: None,
+        };
+        surface.interpolate_expiry_with(t, query)
+    };
+    let smooth = at(DividendPolicy::Smooth)?;
+    let stepped = at(DividendPolicy::DiscreteAtEstimatedTime)?;
+    assert_ne!(smooth.forward(), stepped.forward());
+    assert_ne!(smooth.prepaid_forward(), stepped.prepaid_forward());
+    for e in [smooth, stepped] {
+        let a = e.prepaid_forward().unwrap();
+        for (basis, m) in [
+            (Forward, 1.),
+            (DiscountedForward, e.discount_factor().unwrap()),
+            (Spot, a / carry.spot().unwrap()),
+        ] {
+            for (kind, d) in [(Put, -0.25), (Call, 0.25)] {
+                let p = e.smile_at_delta_with(kind, d, basis)?.unwrap();
+                let x = p.strike / e.forward();
+                let w = p.iv * p.iv * t;
+                let d1 = (0.5 * w - x.ln()) / w.sqrt();
+                let sign = d.signum();
+                let expected = m * sign * 0.5 * libm::erfc(-sign * d1 / std::f64::consts::SQRT_2);
+                assert_eq!(p.basis, basis);
+                assert_abs_diff_eq!(p.delta, expected, epsilon = 2e-15);
+                assert_abs_diff_eq!(p.delta, d, epsilon = 1e-9);
+                assert_eq!(e.iv(p.strike)?, Some(p.iv));
+                assert_eq!(e.strike_for_delta_with(kind, d, basis)?, Some(p.strike));
+                assert_eq!(e.iv_at_delta_with(kind, d, basis)?, Some(p.iv));
+                let call = e.european_price(Call, p.strike)? / a;
+                assert_abs_diff_eq!(call, reference_call(x, w), epsilon = 1e-11);
+            }
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn contracted_smiles_resolve_power_wings_and_handle_rounded_joins() -> TestResult {
+    let targets = [(Put, -0.005), (Put, -0.15), (Call, 0.25), (Put, -0.25)];
+    for join in [0.25, 31. / 32.] {
+        let surface = power_triangle(join, 0., 1.)?;
+        let e = surface.interpolate_expiry(0.25)?;
+        assert_eq!(e.smile_at_delta(Call, 1e-300)?, None);
+        assert_eq!(e.smile_at_delta(Put, -1e-300)?, None);
+        for (kind, d) in targets {
+            let p = e.smile_at_delta(kind, d)?.unwrap();
+            assert_abs_diff_eq!(p.delta, d, epsilon = 1e-9);
+            assert_eq!(e.iv(p.strike)?, Some(p.iv));
+            assert_eq!(e.iv_at_delta(kind, d)?, Some(p.iv));
+        }
+        if join > 0.9 {
+            let mean = (4. * std::f64::consts::SQRT_2 - 2.) / 3.75;
+            let end = join.sqrt() / mean;
+            let x = (1. + end) / 2.;
+            assert!(1. < x && x < end);
+            let s = e.iv(x * e.forward())?.unwrap() * e.maturity().sqrt();
+            let d = 0.5 * libm::erfc((x.ln() / s - 0.5 * s) / std::f64::consts::SQRT_2);
+            let k = e.strike_for_delta(Call, d)?.unwrap();
+            assert_abs_diff_eq!(k / e.forward(), x, epsilon = 1e-11);
+        }
+        for scale in [1e-17, 1e-16] {
+            let tiny = surface.interpolate_expiry(scale * scale)?;
+            assert_eq!(tiny.strike_for_delta(Call, 0.5)?, Some(tiny.forward()));
+            for (kind, d) in targets {
+                assert_eq!(tiny.smile_at_delta(kind, d)?, None);
+            }
+        }
     }
     Ok(())
 }
