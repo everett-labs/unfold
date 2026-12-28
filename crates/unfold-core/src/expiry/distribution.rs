@@ -262,12 +262,21 @@ impl<'a> Contraction<'a> {
     }
 
     fn density(self, x: Ratio, coordinate: Coordinate, condition: Option<Condition>) -> f64 {
+        let mass = condition.map_or(self.total, |c| c.mass);
+        let density = self.density_at(x, coordinate, mass);
+        match coordinate {
+            Coordinate::Price => density / self.forward,
+            _ => density,
+        }
+    }
+
+    // Density in ratio or log units, before conversion to contract prices.
+    fn density_at(self, x: Ratio, coordinate: Coordinate, mass: f64) -> f64 {
         let weight = match coordinate {
             Coordinate::Normalized | Coordinate::Price => DensityWeight::Unit,
             Coordinate::LogMoneyness => DensityWeight::Ratio,
         };
-        let mass = condition.map_or(self.total, |c| c.mass);
-        let density = match self.point(x, weight, mass) {
+        match self.point(x, weight, mass) {
             ContractedPoint::Wing(_, _, log_density) => log_density.exp(),
             ContractedPoint::Spline(z) => {
                 let density = self.expiry.density_at(z);
@@ -279,10 +288,6 @@ impl<'a> Contraction<'a> {
                 }
             }
             ContractedPoint::Invalid(value) => value,
-        };
-        match coordinate {
-            Coordinate::Price => density / self.forward,
-            _ => density,
         }
     }
 

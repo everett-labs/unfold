@@ -15,7 +15,11 @@
 //! Surface snapshot serialization, schema validation and round-trip invariants.
 
 use std::fs;
+use std::ops::Bound::Excluded;
+use std::ops::Bound::Included;
+use std::ops::Bound::Unbounded;
 
+use approx::assert_abs_diff_eq;
 use serde_json::Value;
 use serde_json::json;
 use tests_integration::TestResult;
@@ -24,6 +28,7 @@ use tests_integration::load_fixture;
 use unfold_core::CarryQuery;
 use unfold_core::CarrySource;
 use unfold_core::ContractSpec;
+use unfold_core::Distribution;
 use unfold_core::DividendPolicy;
 use unfold_core::Engine;
 use unfold_core::ErrorKind;
@@ -704,6 +709,695 @@ fn triangle() -> Value {
     row["right_tail_lambda"] = json!(4.);
     row["left_tail_put"] = json!(0.);
     value
+}
+
+fn normalized_at(surface: &Surface, t: f64) -> unfold_core::Result<Distribution<'_>> {
+    Ok(surface.interpolate_expiry(t)?.distribution().normalized())
+}
+
+#[test]
+fn mode_distinguishes_tail_limits_from_join_values() -> unfold_core::Result<()> {
+    let mut value = triangle();
+    let row = &mut value["expiries"][0];
+    row["right_tail_lambda"] = json!(16.);
+    row["left_tail_alpha"] = json!(4.);
+    row["left_tail_put"] = json!(1e-9);
+    row["controls"][6] = json!(1e-9);
+    let surface = restore(&value)?;
+    let dist = surface.expiry(0).unwrap().distribution().normalized();
+    // Both wings rise toward the spline but drop at the join itself.
+    let right = dist.condition(1.75..)?;
+    assert!(right.density(1.751) > right.density(1.75), "{right:?}");
+    assert_eq!(right.mode()?, None);
+    assert_eq!(right.log_returns().mode()?, None);
+    let left = dist.condition(..=0.25)?;
+    assert!(left.density(0.249) > left.density(0.25), "{left:?}");
+    assert_eq!(left.mode()?, None);
+    assert_eq!(dist.condition(1.751..)?.mode()?, Some(1.751));
+    assert_eq!(dist.condition(..=0.249)?.mode()?, Some(0.249));
+    assert_eq!(dist.mode()?, Some(1.));
+
+    // A closed bound just below the join can have the same rounded log.
+    let join = f64::from_bits(0.25_f64.to_bits() - 1);
+    let high = f64::from_bits(join.to_bits() - 1);
+    let mut shifted = value.clone();
+    shifted["expiries"][0]["breakpoints"][0] = json!(join);
+    let shifted = restore(&shifted)?;
+    let dist = shifted.expiry(0).unwrap().distribution().normalized();
+    assert_eq!(dist.condition(..=high)?.mode()?, Some(high));
+    assert_eq!(dist.condition(..high)?.mode()?, None);
+
+    // A slower decay puts the spline value above the right-hand limit.
+    value["expiries"][0]["right_tail_lambda"] = json!(4.);
+    let surface = restore(&value)?;
+    let dist = surface.expiry(0).unwrap().distribution().normalized();
+    let right = dist.condition(1.75..)?;
+    assert!(right.density(1.75) > right.density(1.751), "{right:?}");
+    assert_eq!(right.mode()?, Some(1.75));
+    assert_eq!(dist.condition((Excluded(1.75), Unbounded))?.mode()?, None);
+    Ok(())
+}
+
+#[test]
+fn tiny_power_premiums_preserve_the_zero_limit_and_finite_peaks() -> unfold_core::Result<()> {
+    let mut value = triangle();
+    for (alpha, put) in [(1. + f64::EPSILON, 1e-320), (1.01, 1e-315)] {
+        let row = &mut value["expiries"][0];
+        row["left_tail_alpha"] = json!(alpha);
+        row["left_tail_put"] = json!(put);
+        let surface = restore(&value)?;
+        let dist = surface.expiry(0).unwrap().distribution().normalized();
+        assert_eq!(dist.mode()?, None);
+        let low = 1e-317;
+        assert!(dist.density(low) < dist.density(1.), "{alpha}");
+        assert_eq!(dist.condition(low..)?.mode()?, Some(1.));
+        // Even a wing with vanishing integrated mass can beat the very
+        // start of the rising spline when the central peak is removed.
+        let first = f64::from_bits(1);
+        assert_eq!(dist.condition(first..=0.5 + 1e-13)?.mode()?, Some(first));
+    }
+    Ok(())
+}
+
+#[test]
+fn fitted_modes_require_the_displayed_join_to_reach_the_spline() -> unfold_core::Result<()> {
+    let mut value = triangle();
+    let row = &mut value["expiries"][0];
+    let forward = 3.;
+    linear(row, forward, 1.);
+    // Both outer spans peak against an empty tail. Converting through
+    // price rounds outward on both sides, through log only on the left.
+    let left = 0.35_f64;
+    let right = 1.75 + 2. * f64::EPSILON;
+    row["breakpoints"] = json!([left, 0.5, 1., 1.5, right]);
+    row["controls"] = json!([
+        1. - left + 1e-9,
+        1. - (2. * left + 0.5) / 3.,
+        1. - (left + 1.5) / 3.,
+        2e-9,
+        1e-9,
+        0.,
+        0.
+    ]);
+    let surface = restore(&value)?;
+    let d = surface.expiry(0).unwrap().distribution();
+    let low = d.condition(..0.4 * forward)?;
+    let high = d.condition(1.6 * forward..)?;
+    assert_eq!(low.normalized().mode()?, Some(left));
+    assert_eq!(high.normalized().mode()?, Some(right));
+    assert_eq!(low.density(left * forward), 0.);
+    assert_eq!(high.density(right * forward), 0.);
+    assert_eq!(high.log_returns().mode()?, Some(right.ln()));
+    assert_eq!(low.log_returns().mode()?, None);
+    assert_eq!(low.mode()?, None);
+    assert_eq!(high.mode()?, None);
+
+    // Match the power wing to the spline at the left peak. Rounding
+    // one step into the wing now preserves the displayed maximum.
+    let height = d.normalized().density(left);
+    let row = &mut value["expiries"][0];
+    row["left_tail_alpha"] = json!(3.);
+    row["left_tail_put"] = json!(height * left * left / 6.);
+    let surface = restore(&value)?;
+    let d = surface.expiry(0).unwrap().distribution();
+    let low = d.condition(..0.4 * forward)?;
+    assert_eq!(
+        [low.mode()?, low.log_returns().mode()?],
+        [Some(left * forward), Some(left.ln())]
+    );
+    Ok(())
+}
+
+#[test]
+fn a_contracted_interior_knot_can_round_onto_an_empty_tail() -> unfold_core::Result<()> {
+    let mut value = triangle();
+    let row = &mut value["expiries"][0];
+    let t = row["maturity"].as_f64().unwrap();
+    // Split the triangle into equal peaks at 0.5 and 1.5. Contraction
+    // favors the right peak, which rounds to the first ratio above one.
+    row["controls"][3] = json!(5. / 24.);
+    let surface = restore(&value)?;
+    let at = |s: f64| normalized_at(&surface, t * s.powi(2));
+    let ratio = 1. + f64::EPSILON;
+    let inside = at(2. * f64::EPSILON)?;
+    assert!(inside.density(ratio) > 0., "{inside:?}");
+    assert_eq!(inside.mode()?, Some(ratio));
+    let outside = at(2.62e-16)?;
+    assert_eq!(outside.density(ratio), 0.);
+    assert_eq!(outside.mode()?, None);
+    Ok(())
+}
+
+#[test]
+fn a_log_interior_knot_can_round_onto_an_empty_tail() -> unfold_core::Result<()> {
+    let mut value = triangle();
+    let peak = 100_f64;
+    let mut at = |last: f64| -> unfold_core::Result<_> {
+        let row = &mut value["expiries"][0];
+        row["breakpoints"] = json!([0.25, 0.5, 1., 1.5, peak, last]);
+        // Equal call slopes give zero density at 1.5. The density rises
+        // to 100 and falls to zero at the last knot.
+        let scale = 2_f64.powi(-32);
+        let c4 = (last - 1.) * scale;
+        let c3 = c4 + (peak - 0.5) * scale;
+        row["controls"] = json!([0.75, 2. / 3., 5. / 12., c3, c4, 0., 0., 0.]);
+        let surface = restore(&value)?;
+        let d = surface.expiry(0).unwrap().distribution().normalized();
+        let log = d.condition(2.0..)?.log_returns();
+        Ok((log.mode()?, log.density(peak.ln())))
+    };
+    // The log round trip moves 100 three ULPs to the right.
+    let (mode, density) = at(f64::from_bits(peak.to_bits() + 4))?;
+    assert!(density > 0., "{density}");
+    assert_eq!(mode, Some(peak.ln()));
+    assert_eq!(at(f64::from_bits(peak.to_bits() + 2))?, (None, 0.));
+    Ok(())
+}
+
+#[test]
+fn interior_log_vertex_must_stay_inside_the_final_span() -> unfold_core::Result<()> {
+    let mut value = triangle();
+    let last = f64::from_bits(100.0_f64.to_bits() + 2);
+    let width = last - 1.5;
+    let mut at = |vertex: f64| -> unfold_core::Result<_> {
+        // For a line proportional to 2 * vertex - x, the log density
+        // peaks at vertex. Integrate twice from zero call and slope at last.
+        let r = (2. * vertex - last) / (2. * vertex - 1.5);
+        let c4 = (last - 1.) * width * r / 6.;
+        let c3 = c4 + (last - 0.5) * (last - 1. + width * r) / 6.;
+        let scale = 2_f64.powi(-32);
+        let row = &mut value["expiries"][0];
+        row["breakpoints"][4] = json!(last);
+        row["controls"][3] = json!(scale * c3);
+        row["controls"][4] = json!(scale * c4);
+        let surface = restore(&value)?;
+        let d = surface.expiry(0).unwrap().distribution().normalized();
+        let log = d.condition(2.0..)?.log_returns();
+        Ok((log.mode()?, log.density(vertex.ln())))
+    };
+    // The log of 100 maps back beyond the last knot, two ULPs above 100.
+    assert_eq!(at(100.)?, (None, 0.));
+    let (mode, density) = at(99.)?;
+    assert_abs_diff_eq!(mode.unwrap(), 99_f64.ln(), epsilon = 1e-14);
+    assert!(density > 0., "{density}");
+    Ok(())
+}
+
+#[test]
+fn interior_contracted_vertex_must_stay_inside_the_first_span() -> unfold_core::Result<()> {
+    let mut value = triangle();
+    let row = &mut value["expiries"][0];
+    let t = row["maturity"].as_f64().unwrap();
+    // Set the first two slope increments in a 1:0.3 ratio. With knot
+    // widths 0.25 and 0.75 the density falls to a tenth of its initial
+    // value. Shortening the second width puts the vertex one ULP past 0.25.
+    let c0 = 0.75 + 1e-8;
+    let c1 = 2. / 3.;
+    let c2 = c1 - 0.25 + f64::EPSILON;
+    let slope = -1. + 0.3 * (12. * (c0 - c1) - 1.);
+    let c3 = c2 + slope * 1.25 / 3.;
+    row["breakpoints"][2] = json!(1. - 3. * f64::EPSILON);
+    row["controls"] = json!([c0, c1, c2, c3, 0., 0., 0.]);
+    let surface = restore(&value)?;
+    let first = |s: f64| normalized_at(&surface, t * s.powi(2))?.condition(..0.9);
+    assert_eq!(first(0.1)?.mode()?, None);
+    let inside = first(0.099)?;
+    let mode = inside.mode()?.unwrap();
+    assert!(inside.density(mode) > 0., "{mode}");
+    Ok(())
+}
+
+#[test]
+fn a_continuous_right_peak_survives_rounding_into_the_wing() -> unfold_core::Result<()> {
+    let mut value = triangle();
+    let row = &mut value["expiries"][0];
+    // Both price and log round one step beyond this join.
+    let forward = 1.2;
+    let join = f64::from_bits(3.5_f64.to_bits() + 5);
+    linear(row, forward, 1.);
+    row["breakpoints"][4] = json!(join);
+    // The final span rises from zero to the exponential density 8² p.
+    let p = 2_f64.powi(-42);
+    let width = join - 1.5;
+    let slope = 8. * p + width * 32. * p;
+    let c5 = p + width * 8. * p / 3.;
+    let c4 = c5 + (join - 1.) * slope / 3.;
+    let c3 = c4 + (join - 0.5) * slope / 3.;
+    row["right_tail_lambda"] = json!(8.);
+    row["controls"] = json!([0.75, 2. / 3., 5. / 12., c3, c4, c5, p]);
+    let surface = restore(&value)?;
+    let d = surface.expiry(0).unwrap().distribution();
+    let tail = d.condition(1.6 * forward..)?;
+    assert_eq!(
+        [tail.mode()?, tail.log_returns().mode()?],
+        [Some(join * forward), Some(join.ln())]
+    );
+    Ok(())
+}
+
+#[test]
+fn an_open_left_plateau_precedes_a_tied_isolated_peak() -> unfold_core::Result<()> {
+    let mut value = triangle();
+    let row = &mut value["expiries"][0];
+    let forward = 0.7;
+    linear(row, forward, 1.);
+    // Knot densities [1, 1, 0, 0, 1, 0]. The power wing is just below
+    // the plateau, so rounding the first knot outward opens its left end.
+    let left = 3. / 8.;
+    row["breakpoints"] = json!([left, 3. / 4., 9. / 8., 33. / 16., 37. / 16., 41. / 16.]);
+    row["controls"] = json!([
+        83. / 128.,
+        35. / 64.,
+        25. / 64.,
+        1. / 4.,
+        23. / 192.,
+        0.,
+        0.,
+        0.
+    ]);
+    row["left_tail_alpha"] = json!(3.);
+    row["left_tail_put"] = json!(3. / 128. - 1e-9);
+    let surface = restore(&value)?;
+    let d = surface.expiry(0).unwrap().distribution();
+    assert_eq!(d.normalized().mode()?, Some(left));
+    assert_eq!(d.condition(forward..)?.mode()?, Some(37. / 16. * forward));
+    let open = d.condition((Excluded(left * forward), Unbounded))?;
+    assert_eq!([d.mode()?, open.mode()?], [None, None]);
+    Ok(())
+}
+
+#[test]
+fn rounded_heights_preserve_monotone_spline_and_wing_modes() -> unfold_core::Result<()> {
+    let mut value = triangle();
+    let row = &mut value["expiries"][0];
+    let t = row["maturity"].as_f64().unwrap();
+    row["controls"][0] = json!(0.75 + 1e-9);
+    row["controls"][3] = json!(2.5e-8);
+    row["right_tail_lambda"] = json!(1e-16);
+    row["controls"][6] = json!(1e-9);
+    let surface = restore(&value)?;
+    // Adjacent heights tie after scaling at the first pair of strikes
+    // and already during clipping at the second.
+    let dist = surface.expiry(0).unwrap().distribution().normalized();
+    for a in [0.253_f64, 0.49] {
+        let b = f64::from_bits(a.to_bits() + 1);
+        assert_eq!(dist.condition(a..=b)?.mode()?, Some(b));
+        assert_eq!(dist.condition(a..b)?.mode()?, None);
+    }
+    let open = dist.condition((Excluded(1.8), Included(1.9)))?;
+    assert_eq!(open.mode()?, None);
+
+    // A gently falling line still falls after a small contraction, even
+    // when its clipped heights would round to the same value.
+    value["expiries"][0]["controls"][0] = json!(0.75 + 2e-9);
+    value["expiries"][0]["controls"][3] = json!(2.99e-8);
+    let surface = restore(&value)?;
+    let short = normalized_at(&surface, t * 0.999_f64.powi(2))?;
+    assert_eq!(short.condition(0.35..=0.35 + 1e-15)?.mode()?, Some(0.35));
+    Ok(())
+}
+
+#[test]
+fn a_continuous_exponential_join_keeps_its_log_mode() -> unfold_core::Result<()> {
+    let mut value = triangle();
+    let row = &mut value["expiries"][0];
+    let join = 3.5;
+    let p = 1e-13;
+    row["breakpoints"][4] = json!(join);
+    row["right_tail_lambda"] = json!(9.);
+    // Three times the control differences divided by knot widths 3, 2.5, 2
+    // gives slopes (-90, -90, -9) * p. Density rises from zero to 9² * p,
+    // exactly matching the decreasing exponential at the join.
+    for (i, factor) in (3..=6).zip([172., 82., 7., 1.]) {
+        row["controls"][i] = json!(factor * p);
+    }
+    let surface = restore(&value)?;
+    let d = surface.expiry(0).unwrap().distribution().normalized();
+    let tail = d.condition(join..)?;
+    assert_eq!(tail.mode()?, Some(join));
+    assert_eq!(tail.log_returns().mode()?, Some(join.ln()));
+    Ok(())
+}
+
+#[test]
+fn log_peak_just_past_a_join_beats_the_tail_limit() -> unfold_core::Result<()> {
+    let mut value = triangle();
+    let row = &mut value["expiries"][0];
+    row["breakpoints"][4] = json!(2.);
+    let peak = f64::from_bits(2_f64.to_bits() + 6);
+    row["right_tail_lambda"] = json!(1. / peak);
+    for i in 4..=6 {
+        row["controls"][i] = json!(1e-9);
+    }
+    let surface = restore(&value)?;
+    let dist = surface.expiry(0).unwrap().distribution().normalized();
+    let closed = dist.condition(2.0..=peak)?.log_returns();
+    assert_eq!(closed.mode()?, Some(peak.ln()));
+    assert_eq!(dist.condition(2.0..peak)?.log_returns().mode()?, None);
+    Ok(())
+}
+
+#[test]
+fn contracted_joins_keep_the_density_on_the_owned_side() -> unfold_core::Result<()> {
+    let mut value = triangle();
+    let row = &mut value["expiries"][0];
+    let t = row["maturity"].as_f64().unwrap();
+    row["right_tail_lambda"] = json!(16.);
+    for i in 4..=6 {
+        row["controls"][i] = json!(1e-9);
+    }
+    for (fraction, mut lo, mut hi) in [(0.25, 1.28_f64, 1.4_f64), (0.05, 0.7, 0.8)] {
+        if fraction == 0.05 {
+            value["expiries"][0]["controls"][0] = json!(0.75 + 5e-7);
+        }
+        let surface = restore(&value)?;
+        let d = normalized_at(&surface, fraction * t)?;
+        // Isolate the jump from zero to the decreasing branch in displayed units.
+        let end = hi;
+        while hi.to_bits() - lo.to_bits() > 1 {
+            let mid = f64::from_bits((lo.to_bits() + hi.to_bits()) / 2);
+            if d.density(mid) == 0. {
+                lo = mid;
+            } else {
+                hi = mid;
+            }
+        }
+        assert_eq!(d.density(lo), 0.);
+        assert!(d.density(hi) > d.density(end), "{fraction} {hi}");
+        assert_eq!(d.condition(lo..=end)?.mode()?, None, "{fraction}");
+        assert_eq!(d.condition(hi..=end)?.mode()?, Some(hi));
+    }
+    Ok(())
+}
+
+#[test]
+fn a_contracted_right_join_can_round_onto_an_empty_tail() -> unfold_core::Result<()> {
+    let mut value = triangle();
+    value["spot"] = json!(3.);
+    let row = &mut value["expiries"][0];
+    linear(row, 3., 1.);
+    row["maturity"] = json!(0.5);
+    row["controls"][3] = json!(2e-9);
+    row["controls"][4] = json!(1e-9);
+    let surface = restore(&value)?;
+    let fraction = 0.01098_f64;
+    let expiry = surface.interpolate_expiry(0.5 * fraction)?;
+    let low = 1.55_f64.powf(fraction.sqrt());
+    let price = expiry.distribution().condition(low * expiry.forward()..)?;
+    let ratio = expiry.distribution().normalized().condition(low..)?;
+    // Inside the rising span the closed upper endpoint still wins.
+    let high = 1.68_f64.powf(fraction.sqrt());
+    assert_eq!(ratio.condition(..=high)?.mode()?, Some(high));
+    for view in [ratio, price, ratio.log_returns()] {
+        assert_eq!(view.mode()?, None, "{view:?}");
+    }
+    Ok(())
+}
+
+#[test]
+fn a_contracted_wing_owns_the_join_before_an_empty_span() -> unfold_core::Result<()> {
+    let mut value = triangle();
+    let row = &mut value["expiries"][0];
+    let t = row["maturity"].as_f64().unwrap();
+    row["breakpoints"] = json!([0.25, 0.625, 1., 1.375, 1.75]);
+    row["controls"] = json!([0.75, 0.625, 0.375, 0., 0., 0., 0.]);
+    row["left_tail_alpha"] = json!(101.);
+    row["left_tail_put"] = json!(1e-11);
+    let surface = restore(&value)?;
+    // Rounding the join upward places it on the empty spline instead.
+    let rounded = normalized_at(&surface, t * 0.2501)?.condition(..0.7)?;
+    assert_eq!(rounded.mode()?, None);
+    assert_eq!(rounded.log_returns().mode()?, None);
+    // Inside the rising wing, only a closed upper bound attains the peak.
+    let log = rounded.log_returns();
+    let high = 0.49_f64.ln();
+    assert_eq!(log.condition(..=high)?.mode()?, Some(high));
+    assert_eq!(log.condition(..high)?.mode()?, None);
+
+    for fraction in [0.25_f64, 0.6] {
+        let d = normalized_at(&surface, t * fraction)?;
+        // Find the last positive density before the empty span. At 0.6
+        // this ratio and its predecessor have the same rounded logarithm.
+        let (mut join, mut empty) = (0.3_f64, 0.6_f64);
+        while empty.to_bits() - join.to_bits() > 1 {
+            let mid = f64::from_bits((join.to_bits() + empty.to_bits()) / 2);
+            if d.density(mid) > 0. {
+                join = mid;
+            } else {
+                empty = mid;
+            }
+        }
+        assert_eq!(d.condition(..0.6)?.mode()?, Some(join));
+        let prev = f64::from_bits(join.to_bits() - 1);
+        let end = join * (0.625_f64 / 0.25 + 1e-9).powf(fraction.sqrt());
+        assert!(
+            d.density(join) > d.density(end) && d.density(end) > 0.,
+            "{join} {end}"
+        );
+        assert_eq!(d.condition(join..=end)?.mode()?, Some(join));
+        assert_eq!(
+            d.condition((Excluded(join), Included(end)))?.mode()?,
+            Some(end)
+        );
+        assert_eq!(
+            d.condition((Excluded(prev), Included(end)))?.mode()?,
+            Some(join)
+        );
+    }
+
+    // Converting the join to price and back can change which side owns it.
+    value["spot"] = json!(3.);
+    linear(&mut value["expiries"][0], 3., 1.);
+    value["expiries"][0]["maturity"] = json!(0.5);
+    let surface = restore(&value)?;
+    let wing = |fraction| {
+        surface
+            .interpolate_expiry(0.5 * fraction)?
+            .distribution()
+            .condition(..0.7 * 3.)
+    };
+    let d = wing(0.366)?;
+    assert!(d.normalized().mode()?.is_some(), "{d:?}");
+    assert_eq!(d.mode()?, None);
+    // Two steps above sqrt(0.074), the price rounds back onto the wing.
+    let scale = f64::from_bits(0.074_f64.sqrt().to_bits() + 2);
+    let d = wing(scale * scale)?;
+    assert_eq!(d.normalized().mode()?, None);
+    let price = d.mode()?.unwrap();
+    assert!(d.density(price) > 0., "{price}");
+    assert_eq!(d.density(f64::from_bits(price.to_bits() + 1)), 0.);
+    Ok(())
+}
+
+#[test]
+fn a_rounded_power_join_cannot_displace_the_contracted_spline_peak() -> unfold_core::Result<()> {
+    let mut value = triangle();
+    let row = &mut value["expiries"][0];
+    let t = row["maturity"].as_f64().unwrap();
+    row["left_tail_alpha"] = json!(101.);
+    row["left_tail_put"] = json!(1e-11);
+    let surface = restore(&value)?;
+    let log = normalized_at(&surface, t * 1e-34)?.log_returns();
+    // The triangle peaks at one, strictly above its geometric mean.
+    let mode = log.mode()?.unwrap();
+    assert!(mode > 0., "{mode}");
+
+    // The upper bound lies inside the rising wing but rounds to the
+    // same ratio as the join. Its inclusion still decides the log mode.
+    let log = normalized_at(&surface, t * 2.5e-33)?.log_returns();
+    let high = -1e-16;
+    assert!(log.density(high) > 0., "{high}");
+    assert_eq!(log.condition(..=high)?.mode()?, Some(high));
+    assert_eq!(log.condition(..high)?.mode()?, None);
+    Ok(())
+}
+
+#[test]
+fn a_falling_span_keeps_its_last_positive_mode_candidate() -> unfold_core::Result<()> {
+    let mut value = triangle();
+    let row = &mut value["expiries"][0];
+    // The last interior point and the end of the ramp have the same
+    // rounded distance from its apex. A much smaller tail follows.
+    let apex = 0.375 - f64::EPSILON;
+    let end = 2.5_f64;
+    row["breakpoints"] = json!([0.0625, 0.125, apex, end, 3.]);
+    row["controls"] = json!([15. / 16., 11. / 12., 13. / 16., 0., 0., 0., 1e-20]);
+    let surface = restore(&value)?;
+    let dist = surface.expiry(0).unwrap().distribution().normalized();
+    let last = f64::from_bits(end.to_bits() - 1);
+    assert_eq!(dist.condition(last..)?.mode()?, Some(last));
+    Ok(())
+}
+
+#[test]
+fn wide_spline_spans_preserve_the_direction_of_density() -> unfold_core::Result<()> {
+    let mut value = triangle();
+    let row = &mut value["expiries"][0];
+    let c = 1e-260 * 1e140 / 6.;
+    row["breakpoints"][4] = json!(1e70);
+    row["controls"] = json!([0.75, 2. / 3., 5. / 12., 2. * c, c, 0., 0.]);
+    let surface = restore(&value)?;
+    let d = surface.expiry(0).unwrap().distribution().normalized();
+    assert_eq!(d.condition(1.6..=1e70)?.mode()?, Some(1e70));
+    assert_eq!(d.condition(1.6..1e70)?.mode()?, None);
+    Ok(())
+}
+
+#[test]
+fn a_nonincreasing_join_cannot_replace_an_excluded_peak() -> unfold_core::Result<()> {
+    let mut value = triangle();
+    let row = &mut value["expiries"][0];
+    let alpha = 2. - 1e-12;
+    let join = 0.25_f64;
+    row["controls"][0] = json!(0.75 + 1e-8);
+    row["left_tail_alpha"] = json!(alpha);
+    let density = restore(&value)?
+        .expiry(0)
+        .unwrap()
+        .distribution()
+        .normalized()
+        .density(join);
+    let put = density * join * join / (alpha * (alpha - 1.));
+    value["expiries"][0]["left_tail_put"] = json!(put);
+    let surface = restore(&value)?;
+    let prev = f64::from_bits(join.to_bits() - 1);
+    let d = surface.expiry(0).unwrap().distribution().normalized();
+    let open = d.condition((Excluded(prev), Included(join)))?;
+    assert_eq!(open.mode()?, None);
+    assert_eq!(d.condition(prev..=join)?.mode()?, Some(prev));
+    Ok(())
+}
+
+#[test]
+fn a_contracted_mode_must_fit_in_the_displayed_units() -> unfold_core::Result<()> {
+    let mut value = triangle();
+    value["spot"] = json!(1e10);
+    let row = &mut value["expiries"][0];
+    linear(row, 1e10, 1.);
+    row["maturity"] = json!(1.);
+    row["breakpoints"] = json!([0.125, 0.25, 0.5, 0.75, 0.875, 1.25]);
+    let (c1, c2) = (1. / 3. + 0.5, 5. / 24. + 0.5);
+    row["controls"] = json!([0.875, c1, c2, 0.5, 0.5, 0.5, 0.5, 0.5]);
+    row["right_tail_lambda"] = json!(1e-305);
+    let surface = restore(&value)?;
+    let expiry = surface.interpolate_expiry(0.99_f64.powi(2))?;
+    let tail = expiry.distribution().condition(3e10..)?;
+    let ratio = tail.normalized().mode()?.unwrap();
+    assert!(ratio.is_finite() && ratio > f64::MAX / 1e10, "{ratio}");
+    assert_eq!(tail.mode()?, None);
+    Ok(())
+}
+
+#[test]
+fn contraction_preserves_a_remote_exponential_peak() -> unfold_core::Result<()> {
+    let mut value = triangle();
+    let row = &mut value["expiries"][0];
+    row["maturity"] = json!(1.);
+    row["right_tail_lambda"] = json!(1e-180);
+    for i in 4..=6 {
+        row["controls"][i] = json!(1e-9);
+    }
+    let surface = restore(&value)?;
+    let tail = normalized_at(&surface, 0.81)?.condition(3.0..)?;
+    // In original strike units the two peaks are at (1-s)/rate and
+    // 1/rate. Taking their ratio cancels the contraction's recentering.
+    let linear = tail.mode()?.unwrap();
+    let log = tail.log_returns().mode()?.unwrap();
+    assert_abs_diff_eq!(linear.ln() - log, 0.9 * 0.1_f64.ln(), epsilon = 1e-12);
+    Ok(())
+}
+
+#[test]
+fn a_log_peak_rounding_back_onto_an_empty_spline_is_unattained() -> unfold_core::Result<()> {
+    let mut value = triangle();
+    let row = &mut value["expiries"][0];
+    let join = 3.25_f64;
+    let peak = f64::from_bits(join.to_bits() + 1);
+    row["breakpoints"][4] = json!(join);
+    row["right_tail_lambda"] = json!(1. / peak);
+    for i in 4..=6 {
+        row["controls"][i] = json!(1e-9);
+    }
+    let surface = restore(&value)?;
+    let dist = surface.expiry(0).unwrap().distribution().normalized();
+    // The first ratio inside the wing has the same log as the empty knot.
+    let log = dist.condition(2.0..)?.log_returns();
+    assert_eq!(log.density(peak.ln()), 0.);
+    assert_eq!(log.mode()?, None);
+    assert_eq!(
+        dist.condition(peak..)?.log_returns().mode()?,
+        Some(peak.ln())
+    );
+    Ok(())
+}
+
+#[test]
+fn interior_contracted_exponential_peaks_must_reach_the_tail() -> unfold_core::Result<()> {
+    let mut value = triangle();
+    let row = &mut value["expiries"][0];
+    let t = row["maturity"].as_f64().unwrap();
+    let join = 3.25_f64;
+    row["breakpoints"][4] = json!(join);
+    for i in 3..=6 {
+        row["controls"][i] = json!(1e-9);
+    }
+    let mut with_rate = |rate: f64| {
+        value["expiries"][0]["right_tail_lambda"] = json!(rate);
+        restore(&value)
+    };
+    // At s = 0.5 the two rates put the normalized and log peaks at
+    // the same original strike. Only the first step maps back to the knot.
+    for steps in [1, 8] {
+        let peak = f64::from_bits(join.to_bits() + steps);
+        let linear = with_rate(0.5 / peak)?;
+        let log = with_rate(1. / peak)?;
+        let linear = normalized_at(&linear, t * 0.25)?.condition(1.5..)?;
+        let log = normalized_at(&log, t * 0.25)?
+            .condition(1.5..)?
+            .log_returns();
+        if steps == 1 {
+            assert_eq!([linear.mode()?, log.mode()?], [None, None]);
+        } else {
+            for view in [linear, log] {
+                let mode = view.mode()?.unwrap();
+                assert!(view.density(mode) > 0., "{view:?} {mode}");
+            }
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn remote_exponential_modes_survive_density_underflow() -> unfold_core::Result<()> {
+    let mut value = triangle();
+    let row = &mut value["expiries"][0];
+    row["breakpoints"][4] = json!(2.);
+    // The surviving wing has normal mass but rate squared rounds to zero.
+    row["right_tail_lambda"] = json!(1e-180);
+    for i in 4..=6 {
+        row["controls"][i] = json!(1e-9);
+    }
+    let surface = restore(&value)?;
+    let dist = surface.expiry(0).unwrap().distribution().normalized();
+    // Flat final controls give zero spline density at the open tail join.
+    assert_eq!(dist.condition(2.0..)?.mode()?, None);
+    // Decay across the interval rounds to one, but the wing still falls.
+    let open = dist.condition((Excluded(3.), Included(1e80)))?;
+    assert_eq!(open.mode()?, None);
+    let tail = dist.condition(3.0..)?;
+    assert_eq!(tail.mode()?, Some(3.));
+    assert_abs_diff_eq!(tail.log_returns().mode()?.unwrap(), 1e180_f64.ln());
+    // A reciprocal rate beyond f64 must not erase the main spline peak.
+    value["expiries"][0]["right_tail_lambda"] = json!(1e-310);
+    let surface = restore(&value)?;
+    let log = surface
+        .expiry(0)
+        .unwrap()
+        .distribution()
+        .normalized()
+        .log_returns();
+    assert_eq!(log.mode()?, Some(0.));
+    Ok(())
 }
 
 #[test]
