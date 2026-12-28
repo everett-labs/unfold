@@ -14,6 +14,7 @@
 
 use unfold_core::ContractSpec;
 use unfold_core::ExerciseStyle::European;
+use unfold_core::ExpectationOptions;
 use unfold_core::ExpiryQuotes;
 use unfold_core::OptionChain;
 use unfold_core::OptionKind::Call;
@@ -94,6 +95,15 @@ fn main() -> unfold_core::Result<()> {
         }
         let downside = dist.condition(..=90.0)?.mean()?;
         println!("Mean given S_T <= 90 = {downside:.2}");
+        let call_payoff = dist.expectation(|s| (s - k).max(0.0))?;
+        println!("Undiscounted {k} call payoff = {call_payoff:.2}");
+        let opts = ExpectationOptions {
+            breaks: &[100.0, 105.0],
+            ..Default::default()
+        };
+        let spread = |s: f64| (s - 100.0).clamp(0.0, 5.0);
+        let spread = dist.expectation_with(opts, spread)?;
+        println!("Undiscounted 100/105 call spread = {:.2}", spread.value);
     }
 
     let short = fit.surface.interpolate_expiry(45.0 / 365.0)?;

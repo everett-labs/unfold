@@ -34,7 +34,7 @@ All three packages use the same Rust engine. The JavaScript package runs in Node
 ```rust
 use unfold_core::ExerciseStyle::European;
 use unfold_core::OptionKind::{Call, Put};
-use unfold_core::{ContractSpec, ExpiryQuotes, OptionChain, Quote, unfold};
+use unfold_core::{ContractSpec, ExpectationOptions, ExpiryQuotes, OptionChain, Quote, unfold};
 
 fn main() -> unfold_core::Result<()> {
     let quotes = vec![
@@ -76,6 +76,11 @@ fn main() -> unfold_core::Result<()> {
         dist.quantile(0.50);                       // 99.51
         dist.mode()?;                              // 98.11
         dist.condition(..=90.0)?.mean()?;          // 85.56
+        dist.expectation(|s| (s - k).max(0.0))?;   // 2.91
+
+        let opts = ExpectationOptions { breaks: &[100.0, 105.0], ..Default::default() };
+        let spread = |s: f64| (s - 100.0).clamp(0.0, 5.0);
+        dist.expectation_with(opts, spread)?;      // value = 1.93
     }
 
     let short = fit.surface.interpolate_expiry(45.0 / 365.0)?;
