@@ -22,6 +22,7 @@ use crate::OptionKind::Call;
 use crate::Result;
 use crate::UnfoldError;
 use crate::black;
+use crate::spline_qp::Curve;
 
 /// Basis for Delta queries, Black Greeks, and sticky-moneyness surface Greeks.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, serde::Serialize, serde::Deserialize)]
@@ -103,6 +104,143 @@ fn bisect(a: f64, b: f64, valid: impl Fn(f64) -> bool) -> f64 {
     f64::from_bits(a)
 }
 
+fn crosses(a: f64, b: f64) -> bool {
+    (a < 0. && b > 0.) || (a > 0. && b < 0.)
+}
+
+fn bisect_crossing(a: f64, b: f64, left: f64, f: impl Fn(f64) -> f64) -> f64 {
+    bisect(a, b, |x| {
+        let y = f(x);
+        if left < 0. { y <= 0. } else { y >= 0. }
+    })
+}
+
+// In u = (x - a) / width the slope is quadratic. Its only possible
+// interior extremum is where the density vanishes.
+fn violates_slope_bounds([_, b, c, d]: [f64; 4], width: f64) -> bool {
+    let outside = |u: f64| {
+        let slope = ((3. * d * u + 2. * c) * u + b) / width;
+        !(-1. ..=0.).contains(&slope)
+    };
+    if outside(0.) || outside(1.) {
+        return true;
+    }
+    if d == 0. {
+        return false;
+    }
+    let vertex = -c / (3. * d);
+    vertex > 0. && vertex < 1. && outside(vertex)
+}
+
+// Each input interval is monotone for f. Keep existing cuts too, since
+// a zero at an extremum need not change sign.
+fn split_at_zeros(points: &mut Vec<f64>, f: impl Fn(f64) -> f64) {
+    let mut roots = Vec::new();
+    for pair in points.windows(2) {
+        let (a, b) = (pair[0], pair[1]);
+        let left = f(a);
+        if crosses(left, f(b)) {
+            roots.push(bisect_crossing(a, b, left, &f));
+        }
+    }
+    points.extend(roots);
+    points.sort_by(f64::total_cmp);
+    points.dedup();
+}
+
+fn abs_d2(z: f64, turn: f64, x: f64) -> f64 {
+    if z > 0. && x - turn < turn {
+        // Avoid cancellation of z² and 2 ln x near the minimum.
+        (2. * ((x - turn) / turn).ln_1p()).sqrt()
+    } else {
+        z.mul_add(z, 2. * x.ln()).sqrt()
+    }
+}
+
+// On the power tail c' increases, so G for d2 < 0 strictly decreases.
+// The other branch has 1 + c' >= 0 throughout.
+fn left_tail_cut(curve: &Curve, z: f64) -> Option<f64> {
+    if z <= 0. || curve.put <= 0. {
+        return None;
+    }
+    let left = curve.breaks()[0];
+    let (alpha, _) = curve.tails();
+    let scale = alpha * curve.put / left;
+    if scale <= 1. {
+        return None;
+    }
+    let turn = log_ratio(z, z).exp();
+    if turn >= left {
+        return None;
+    }
+    let scaled_g = |x| {
+        let q = abs_d2(z, turn, x);
+        // Use the power law up to and including its one-sided limit at the join.
+        let slope = scale * (x / left).powf(alpha - 1.) - 1.;
+        black::norm_pdf(q) - q * (black::norm_cdf(-q) + slope)
+    };
+    (scaled_g(left) < 0.).then(|| bisect_crossing(turn, left, black::norm_pdf(0.), scaled_g))
+}
+
+// For the price residual H(s), H'/x = phi(d2) + d2 (Phi(d2) + c'(x)).
+// The normal tail bound makes this positive whenever -1 <= c' <= 0.
+fn stationary_cuts(
+    [_, linear, quadratic, cubic]: [f64; 4],
+    a: f64,
+    b: f64,
+    z: f64,
+    mut split: impl FnMut(f64, bool),
+) {
+    let width = b - a;
+    let slope = |x: f64| {
+        let u = (x - a) / width;
+        ((3. * cubic * u + 2. * quadratic) * u + linear) / width
+    };
+    let density = |x: f64| {
+        let u = (x - a) / width;
+        (6. * cubic * u + 2. * quadratic) / width / width
+    };
+    // Scale G'' by the span width to avoid overflowing the third derivative.
+    let scaled_third = 6. * cubic / width / width;
+
+    // On each branch q = |d2| = sqrt(z² + 2 ln x). Divide H' by x q:
+    // G = phi(q)/q - Phi(-q) plus either 1 + c' (d2 > 0) or -c' (d2 < 0).
+    // The normal term has derivative -phi(q)/(x q³) and strictly decreasing
+    // second derivative. The cubic adds a constant to G'', so splitting at
+    // zeros of G'', G', then G isolates even a pair of turns in one span.
+    let turn = if z > 0. { log_ratio(z, z).exp() } else { 1. };
+    let q = |x| abs_d2(z, turn, x);
+    let weight = |x: f64, t: f64| {
+        if t == 0. {
+            return f64::INFINITY;
+        }
+        let pdf = black::norm_pdf(t);
+        if pdf == 0. { 0. } else { pdf / t.powi(3) / x }
+    };
+    for sign in [-1., 1.] {
+        let lo = a.max(turn);
+        let hi = if sign > 0. { b.min(1.) } else { b };
+        if lo >= hi {
+            continue;
+        }
+        let mut points = vec![lo, hi];
+        split_at_zeros(&mut points, |x| {
+            let t = q(x);
+            weight(x, t) * (width / x) * (2. + 3. / (t * t)) + sign * scaled_third
+        });
+        split_at_zeros(&mut points, |x| sign * density(x) - weight(x, q(x)));
+        split_at_zeros(&mut points, |x| {
+            let t = q(x);
+            let adjustment = if sign > 0. { 1. + slope(x) } else { -slope(x) };
+            // Multiply G by q to evaluate its finite scaled limit at the turn.
+            black::norm_pdf(t) + t * (adjustment - black::norm_cdf(-t))
+        });
+        for x in points {
+            split(x, sign > 0.);
+        }
+    }
+}
+
 fn intervals(f: f64, z: f64) -> Vec<(f64, f64)> {
     // |z| < 39 even for subnormal tails, so k(128) > 1024.
     let max = bisect(0., 1024., |k| representable(f, f * k.exp()));
@@ -132,18 +270,36 @@ impl Query<'_> {
         let turn = z.clamp(a, b);
         let hint = e.atm_iv().unwrap_or_default() * e.maturity().sqrt();
         let mut cuts = Vec::from([a, turn, 2. * z, hint, b].map(|s| (s, None)));
-        let grid = e.surface.curve(e.index).breaks();
-        for join in [grid[0], grid[grid.len() - 1]] {
+        let curve = e.surface.curve(e.index);
+        let grid = curve.breaks();
+        // Bracket each ratio on the actual s grid, including near s = z where
+        // inverting the quadratic via ln(x) can lose the discriminant.
+        let mut split = |lo, hi, ratio, join| {
             let below = |s| {
                 let x = log_ratio(z, s).exp();
-                if join < 1. { x < join } else { x <= join }
+                if ratio < 1. { x < ratio } else { x <= ratio }
             };
+            let side = below(lo);
+            if below(hi) != side {
+                let s = bisect(lo, hi, |s| below(s) == side);
+                cuts.extend([(s, None), (f64::from_bits(s.to_bits() + 1), join)]);
+            }
+        };
+        for join in [grid[0], grid[grid.len() - 1]] {
             for (lo, hi) in [(a, turn), (turn, b)] {
-                let side = below(lo);
-                if below(hi) != side {
-                    let s = bisect(lo, hi, |s| below(s) == side);
-                    cuts.extend([(s, None), (f64::from_bits(s.to_bits() + 1), Some(join))]);
-                }
+                split(lo, hi, join, Some(join));
+            }
+        }
+        if let Some(x) = left_tail_cut(curve, z) {
+            split(turn, b, x, None);
+        }
+        for (span, &piece) in grid.windows(2).zip(&curve.pieces) {
+            let (l, r) = (span[0], span[1]);
+            if violates_slope_bounds(piece, r - l) {
+                stationary_cuts(piece, l, r, z, |x, positive_d2| {
+                    let (lo, hi) = if positive_d2 { (a, turn) } else { (turn, b) };
+                    split(lo, hi, x, None);
+                });
             }
         }
         cuts.retain(|&(s, _)| a <= s && s <= b);
@@ -169,7 +325,8 @@ impl Query<'_> {
                 if !right.is_finite() {
                     bail!(UnfoldError::solver_failure("nonfinite delta residual"));
                 }
-                let crosses = left < 0. && right > 0.;
+                // Downward jumps at joins are discontinuities, not interior roots.
+                let crossing = crosses(left, right) && (join.is_none() || left < 0.);
                 let near = join.is_some_and(|j| {
                     let curve = self.e.surface.curve(self.e.index);
                     let intrinsic = (1. - j).max(0.);
@@ -182,13 +339,19 @@ impl Query<'_> {
                     // Bound Black rounding and cancellation of the intrinsic value on either side.
                     let [before, after] = limits;
                     let pad = |p| f64::EPSILON * (32. * p + 2. * intrinsic);
-                    (left <= pad(before) && black(hi) >= before - pad(before))
-                        || (black(lo) <= after + pad(after) && right >= -pad(after))
+                    let (pb, pa) = (pad(before), pad(after));
+                    let (low, high) = (black(lo), black(hi));
+                    // Black at the join lies in [low, high]. Either side can cross in either
+                    // direction.
+                    (left <= pb && high >= before - pb)
+                        || (left >= -pb && low <= before + pb)
+                        || (low <= after + pa && right >= -pa)
+                        || (high >= after - pa && right <= pa)
                 });
-                if crosses || near {
-                    let s_lo = bisect(lo, hi, |s| residual(s) <= 0.);
+                if crossing || near {
+                    let s_lo = bisect_crossing(lo, hi, left, residual);
                     let s_hi = f64::from_bits(s_lo.to_bits() + 1);
-                    roots.push(Candidate(s_lo, s_hi, join, crosses && join.is_some()));
+                    roots.push(Candidate(s_lo, s_hi, join, crossing && join.is_some()));
                 }
                 if hi > 0. && right == 0. {
                     roots.push(Candidate(hi, hi, None, false));
@@ -198,6 +361,40 @@ impl Query<'_> {
         }
         Ok(roots)
     }
+}
+
+// Adjacent s values can map many strike ULPs apart on either side of a join.
+fn probe_strikes(
+    probes: &mut Vec<u64>,
+    mut lo: u64,
+    mut hi: u64,
+    target: f64,
+    delta: impl Fn(u64) -> Result<Option<f64>>,
+) -> Result<()> {
+    if hi - lo <= 32 {
+        probes.extend(lo..=hi);
+        return Ok(());
+    }
+    // A slope violation can make signed delta increase with strike.
+    let (low, high) = (delta(lo)?, delta(hi)?);
+    let increasing = match (low, high) {
+        (Some(l), Some(h)) => l < h,
+        (Some(l), None) => l < target,
+        (None, Some(h)) => target < h,
+        (None, None) => false,
+    };
+    while hi - lo > 32 {
+        let mid = (lo + hi) / 2;
+        let right = match delta(mid)? {
+            Some(d) if increasing => d < target,
+            Some(d) => d > target,
+            None if low.is_some() != high.is_some() => high.is_some(),
+            None => return Ok(()), // No direction to follow. Keep the endpoint probes.
+        };
+        (lo, hi) = if right { (mid, hi) } else { (lo, mid) };
+    }
+    probes.extend(lo.saturating_sub(2)..=hi.saturating_add(2));
+    Ok(())
 }
 
 pub(super) fn resolve(
@@ -226,7 +423,6 @@ pub(super) fn resolve(
     let delta_at = |k: f64, iv: f64| m * black::black_forward_delta(kind, k / f, iv * sqrt_t);
     let mut failed = false;
     let mut verify = |Candidate(s_lo, s_hi, join, upward_jump)| -> Result<Option<DeltaPoint>> {
-        // Adjacent s values can map many strike ULPs apart on either side of a join.
         let [a, b] = [s_lo, s_hi].map(|s| log_ratio(z, s).exp());
         let mut centers = [a, b, join.unwrap_or(a)].map(|x| (f * x).to_bits());
         centers.sort_unstable();
@@ -234,26 +430,11 @@ pub(super) fn resolve(
         for k in centers {
             probes.extend((-2..=2).filter_map(|i| k.checked_add_signed(i)));
         }
-        // Signed delta decreases with strike on each continuous branch.
-        'pairs: for pair in centers.windows(2) {
-            let (mut lo, mut hi) = (pair[0], pair[1]);
-            if hi - lo <= 32 {
-                probes.extend(lo..=hi);
-                continue;
-            }
-            let lo_has_iv = e.iv(f64::from_bits(lo))?.is_some();
-            let hi_has_iv = e.iv(f64::from_bits(hi))?.is_some();
-            while hi - lo > 32 {
-                let mid = (lo + hi) / 2;
-                let k = f64::from_bits(mid);
-                let right = match e.iv(k)? {
-                    Some(iv) => delta_at(k, iv) > target,
-                    None if lo_has_iv != hi_has_iv => hi_has_iv,
-                    None => continue 'pairs, // No direction to follow. Keep the endpoint probes.
-                };
-                (lo, hi) = if right { (mid, hi) } else { (lo, mid) };
-            }
-            probes.extend(lo.saturating_sub(2)..=hi.saturating_add(2));
+        for pair in centers.windows(2) {
+            probe_strikes(&mut probes, pair[0], pair[1], target, |bits| {
+                let k = f64::from_bits(bits);
+                Ok(e.iv(k)?.map(|iv| delta_at(k, iv)))
+            })?;
         }
         probes.sort_unstable();
         probes.dedup();
@@ -270,8 +451,7 @@ pub(super) fn resolve(
             let delta = delta_at(strike, iv);
             let error = delta - target;
             if let Some((last, err)) = prev {
-                let crosses = (err < 0. && error > 0.) || (err > 0. && error < 0.);
-                bracket |= bits == last + 1 && crosses;
+                bracket |= bits == last + 1 && crosses(err, error);
             }
             prev = Some((bits, error));
             let point = DeltaPoint {
@@ -317,6 +497,119 @@ pub(super) fn resolve(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::Surface;
+    use crate::test_support::load_fixture;
+
+    fn test_surface(curve: Curve) -> Surface {
+        let mut chain = load_fixture("ext_bimodal_event");
+        chain.expiries.truncate(1);
+        Surface::from_test_curves(&chain, vec![curve], 1e-8)
+    }
+
+    #[test]
+    fn candidate_search_finds_all_three_crossings_including_the_decreasing_one() -> Result<()> {
+        let curve = Curve::from_controls(
+            &[0.25, 0.5, 1., 1.5, 1.75],
+            vec![0.75, 2. / 3., 5. / 12., 7e-6, 2e-6, 4.25e-6, 5e-6],
+            0.,
+            2.,
+            0.1,
+        );
+        let surface = test_surface(curve);
+        let e = surface.expiry(0).unwrap();
+        let z = black::norm_cdf_inv(1.32e-4);
+        let query = Query { e, z };
+        let roots = query.candidates()?;
+        assert_eq!(roots.len(), 3);
+        let expected = [1.495124056872, 1.667784013444, 1.818866054416];
+        for (Candidate(s, _, _, _), expected) in roots.into_iter().zip(expected) {
+            let x = log_ratio(z, s).exp();
+            assert!((x - expected).abs() < 1e-10);
+            let iv = e.iv(x * e.forward())?.unwrap();
+            let delta = black::black_forward_delta(Call, x, iv * e.maturity().sqrt());
+            assert!((delta - 1.32e-4).abs() < 1e-12);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn decreasing_crossing_at_a_continuous_right_join_is_kept() -> Result<()> {
+        // The final span has slope +6e-6 at the join. Adjacent s values
+        // skip x = 5, with a positive residual before and a negative one after.
+        let curve = Curve::from_controls(
+            &[0.25, 0.5, 1., 5. - 1. / 128., 5.],
+            vec![0.75, 2. / 3., 5. / 12., 0.01, 0., 4.375e-9, 2e-8],
+            0.,
+            2.,
+            1e-3,
+        );
+        let surface = test_surface(curve);
+        let e = surface.expiry(0).unwrap();
+        let z = -4.957167309482986;
+        let query = Query { e, z };
+        let roots = query.candidates()?;
+        let Candidate(lo, hi, _, jump) = roots.iter().find(|c| c.2 == Some(5.)).unwrap();
+        let residual =
+            |s| black::black_otm_price_at_fixed_d1(z, s) - query.price(log_ratio(z, s).exp());
+        assert!(!jump && residual(*lo) > 0. && residual(*hi) < 0.);
+        Ok(())
+    }
+
+    #[test]
+    fn slope_check_includes_interior_extrema_of_both_signs() {
+        // Both endpoint slopes are -0.5. The vertex is at u = 0.5.
+        for sign in [-1., 1.] {
+            let piece = [0., -0.5, 1.5 * sign, -sign];
+            assert!(violates_slope_bounds(piece, 1.));
+            assert!(!violates_slope_bounds(
+                [0., -0.5, sign, -2. * sign / 3.],
+                1.
+            ));
+        }
+    }
+
+    #[test]
+    fn stationary_cuts_isolate_three_turns_in_one_span() {
+        // At z = 0 the span starts at q = 0. G' is negative at both ends
+        // but positive in the middle, so finding all turns requires G''.
+        let mut cuts = Vec::new();
+        let piece = [0., 0.61, -0.9, 1.45 / 3.];
+        stationary_cuts(piece, 1., 2., 0., |x, _| cuts.push(x));
+        for root in [1.13273451332208, 1.33559499673896, 1.73898533149943] {
+            assert!(cuts.iter().any(|x| (x - root).abs() < 1e-12));
+        }
+    }
+
+    #[test]
+    fn tiny_span_preserves_the_zero_of_the_scaled_second_derivative() {
+        let z = 27.;
+        let a = log_ratio(z, z).exp();
+        // With width a, c''' = 0.6 / a² overflows while a * c''' is finite.
+        let piece = [0., 0., 0., 0.1 * a];
+        let mut cuts = Vec::new();
+        stationary_cuts(piece, a, 2. * a, z, |x, positive_d2| {
+            if !positive_d2 {
+                cuts.push(x / a);
+            }
+        });
+        assert!(cuts.iter().any(|y| (y - 1.583502896657097).abs() < 1e-12));
+    }
+
+    #[test]
+    fn wide_strike_search_follows_both_delta_directions() -> Result<()> {
+        let lo = 1_f64.to_bits();
+        for sign in [-1., 1.] {
+            for missing in [None, Some(lo), Some(lo + 512)] {
+                let mut probes = Vec::new();
+                probe_strikes(&mut probes, lo, lo + 512, 0.5, |bits| {
+                    let d = 0.5 + sign * ((bits - lo) as f64 - 115.) / 1024.;
+                    Ok((Some(bits) != missing).then_some(d))
+                })?;
+                assert!(probes.contains(&(lo + 115)), "{sign} {missing:?}");
+            }
+        }
+        Ok(())
+    }
 
     #[test]
     fn normalization_preserves_the_smaller_tail_before_division() -> Result<()> {

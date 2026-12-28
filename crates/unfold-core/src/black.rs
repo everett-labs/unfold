@@ -28,7 +28,7 @@ const INV_SQRT_2PI: f64 = 0.3989422804014327; // 1 / sqrt(2 * pi)
 
 /// Standard normal probability density function `phi(x)`.
 #[inline]
-fn norm_pdf(x: f64) -> f64 {
+pub(crate) fn norm_pdf(x: f64) -> f64 {
     INV_SQRT_2PI * (-0.5 * x * x).exp()
 }
 
