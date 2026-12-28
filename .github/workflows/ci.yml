@@ -41,6 +41,12 @@ jobs:
         with:
           components: rustfmt,clippy
       - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: |
+            .
+            bindings/shared
+            bindings/python
+            bindings/wasm
       - uses: taiki-e/install-action@v2
         with:
           tool: typos-cli,taplo-cli,hawkeye
@@ -69,11 +75,11 @@ jobs:
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v6
-      - uses: Swatinem/rust-cache@v2
       - name: Install toolchain
         uses: dtolnay/rust-toolchain@master
         with:
           toolchain: ${{ matrix.rust-version }}
+      - uses: Swatinem/rust-cache@v2
       - name: Run unit and golden tests
         run: cargo x test --release --no-capture
         shell: bash
@@ -121,12 +127,12 @@ jobs:
     runs-on: ${{ fromJSON(needs.resolve-macos-runner.outputs.runs-on) }}
     steps:
       - uses: actions/checkout@v6
-      - uses: Swatinem/rust-cache@v2
-        if: needs.resolve-macos-runner.outputs.use-self-hosted != 'true'
       - name: Install toolchain
         uses: dtolnay/rust-toolchain@master
         with:
           toolchain: stable
+      - uses: Swatinem/rust-cache@v2
+        if: needs.resolve-macos-runner.outputs.use-self-hosted != 'true'
       - name: Run unit and golden tests
         run: cargo x test --release --no-capture
         shell: bash
@@ -217,6 +223,8 @@ jobs:
       - uses: actions/setup-node@v6
         with:
           node-version: 24
+          cache: npm
+          cache-dependency-path: ${{ env.BINDINGS }}/wasm/package-lock.json
       - if: github.event_name == 'workflow_dispatch'
         run: npm pkg delete private
       - run: npm ci
