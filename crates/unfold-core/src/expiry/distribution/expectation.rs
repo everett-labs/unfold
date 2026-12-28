@@ -67,16 +67,21 @@ pub struct ExpectationOptions<'a> {
 
 impl Default for ExpectationOptions<'_> {
     fn default() -> Self {
+        Self::with_breaks(&[])
+    }
+}
+
+impl<'a> ExpectationOptions<'a> {
+    /// Default options with explicit payoff breakpoints in the active coordinate.
+    pub const fn with_breaks(breaks: &'a [f64]) -> Self {
         Self {
-            breaks: &[],
+            breaks,
             rel_tol: DEFAULT_REL_TOL,
             abs_tol: None,
             max_evaluations: DEFAULT_MAX_EVALUATIONS,
         }
     }
-}
 
-impl ExpectationOptions<'_> {
     /// Check finite breakpoints, nonnegative finite tolerances and a positive
     /// budget. Without a positive absolute tolerance, the minimum relative
     /// tolerance is `50 * f64::EPSILON`.

@@ -81,7 +81,7 @@ fn main() -> unfold_core::Result<()> {
         dist.condition(..=90.0)?.mean()?;          // 85.56
         dist.expectation(|s| (s - k).max(0.0))?;   // 2.91
 
-        let opts = ExpectationOptions { breaks: &[100.0, 105.0], ..Default::default() };
+        let opts = ExpectationOptions::with_breaks(&[100.0, 105.0]);
         let spread = |s: f64| (s - 100.0).clamp(0.0, 5.0);
         dist.expectation_with(opts, spread)?;      // value = 1.93
     }
