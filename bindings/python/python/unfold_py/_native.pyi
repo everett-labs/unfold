@@ -407,16 +407,23 @@ class Expiry:
         """
 
     @overload
-    def evaluate(self, strikes: Iterable[float], *, fields: None = None) -> DefaultEvaluation:
+    def evaluate(
+        self, strikes: Iterable[float], *, fields: None = None, basis: DeltaBasis = "forward"
+    ) -> DefaultEvaluation:
         """Evaluate positive strikes in input order and return strike, call, put, iv and density."""
 
     @overload
     def evaluate(
-        self, strikes: Iterable[float], *, fields: Sequence[EvaluationField]
+        self,
+        strikes: Iterable[float],
+        *,
+        fields: Sequence[EvaluationField],
+        basis: DeltaBasis = "forward",
     ) -> SelectedEvaluation:
         """Return strike and the requested columns in input order for positive strikes.
 
         Select each field at most once. The strike column is always included.
+        The basis applies only to Black and sticky-moneyness Greeks.
         """
 
 @final

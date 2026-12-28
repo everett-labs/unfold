@@ -559,6 +559,93 @@ test("conditional views validate bounds and preserve typed grid order", async ()
 const fixture = file => native.fixtures.find(x => x.file === file).input;
 const margin = fixture("syn_futures_style_margin.json");
 const inverse = fixture("syn_crypto_inverse_pure.json");
+const unsupported = err => invalidInput(err) && err.message === native.interpolation.futures.unsupportedBasis.message;
+
+test("evaluation matches scalar Greeks and preserves unavailable Black columns as null", async t => {
+  await init();
+  for (const [chain, bases] of [[input, ["forward", "discounted_forward", "spot"]], [inverse, ["forward"]]]) {
+    const fit = unfold(chain);
+    t.after(fit.free);
+    const e = fit.surface.expiry(0);
+    const k = e.forward();
+    const far = k * 1e100;
+    assert.equal(e.iv(far), null);
+    for (const basis of bases) {
+      const c = e.blackGreeks("call", k, { basis });
+      const p = e.blackGreeks("put", k, { basis });
+      const expected = {
+        black_call_delta: c.delta, black_put_delta: p.delta, black_gamma: c.gamma, black_vega: c.vega,
+        black_call_theta: c.theta, black_put_theta: p.theta, black_vanna: c.vanna, black_volga: c.volga,
+        black_call_premium_adjusted_delta: c.premium_adjusted_delta,
+        black_put_premium_adjusted_delta: p.premium_adjusted_delta,
+        sticky_moneyness_call_delta: e.surfaceGreeks("call", k, { basis }).sticky_moneyness_delta,
+        sticky_moneyness_put_delta: e.surfaceGreeks("put", k, { basis }).sticky_moneyness_delta,
+        sticky_moneyness_gamma: e.surfaceGreeks("call", k, { basis }).sticky_moneyness_gamma,
+        dual_call_delta: e.dualGreeks("call", k).delta, dual_put_delta: e.dualGreeks("put", k).delta,
+        dual_gamma: e.dualGreeks("call", k).gamma,
+      };
+      const fields = Object.keys(expected);
+      const grid = e.evaluate([k, far], { fields, basis });
+      assert.deepEqual(Object.keys(grid), ["strike", ...fields]);
+      for (const field of fields) {
+        const column = grid[field];
+        assert.equal(column[0], expected[field], field);
+        if (field.startsWith("black_")) {
+          assert.ok(Array.isArray(column), field);
+          assert.equal(column[1], null, field);
+        } else {
+          assert.ok(column instanceof Float64Array, field);
+          assert.ok(Number.isFinite(column[1]), field);
+        }
+      }
+    }
+  }
+});
+
+test("evaluation validates own options and basis before the first malformed strike", async t => {
+  await init();
+  const fit = unfold(inverse);
+  t.after(fit.free);
+  const e = fit.surface.expiry(0);
+  const k = e.forward();
+  for (const options of [{ basis: "spot" }, { fields: undefined }, Object.create({ fields: [], basis: "bad" })]) {
+    assert.deepEqual(e.evaluate([k], options), e.evaluate([k]));
+  }
+  for (const options of [{ typo: undefined }, { [Symbol()]: 1 }, { fields: null }, { fields: 123 },
+                         { basis: null }, { basis: false }]) {
+    assert.throws(() => e.evaluate([], options), invalidInput);
+  }
+  const fields = ["dual_call_delta"];
+  assert.deepEqual(e.evaluate([k], { fields, basis: "spot" }), e.evaluate([k], { fields }));
+  const unreadable = Object.defineProperty([], 0, { get() { throw Error("unexpected strike read"); } });
+  for (const strikes of [[], null, unreadable, ["bad"], [k, "bad"]]) {
+    assert.throws(() => e.evaluate(strikes, { fields: ["unknown"] }), /fields\[0\]/);
+    for (const selection of [undefined, [], fields]) {
+      assert.throws(() => e.evaluate(strikes, { fields: selection, basis: "bad" }), /basis/);
+    }
+    for (const field of ["black_call_delta", "sticky_moneyness_gamma"]) {
+      assert.throws(() => e.evaluate(strikes, { fields: [field], basis: "spot" }), unsupported);
+    }
+  }
+  assert.throws(() => e.evaluate(["bad"], { fields }), /strikes\[0\]/);
+  fit.free();
+  assert.throws(() => e.evaluate([], { basis: null }), ReferenceError);
+});
+
+test("evaluation reports a freed surface before validating values returned by getters", async () => {
+  await init();
+  for (const args of [
+    fit => [["bad"], { get basis() { fit.free(); return undefined; } }],
+    fit => [[], { get basis() { fit.free(); return null; } }],
+    fit => [null, { get fields() { fit.free(); return undefined; } }],
+    fit => [[], { fields: Object.defineProperty([], 0, { get() { fit.free(); return null; } }) }],
+    fit => [Object.defineProperty([], 0, { get() { fit.free(); return "bad"; } })],
+  ]) {
+    const fit = unfold(input);
+    const e = fit.surface.expiry(0);
+    assert.throws(() => e.evaluate(...args(fit)), ReferenceError);
+  }
+});
 
 test("signed quarter deltas round-trip on listed, exact, blended and contracted expiries", async t => {
   await init();
@@ -625,7 +712,6 @@ test("unsupported bases take precedence over invalid coordinates and unavailable
       const f = e.forward();
       assert.equal(e.blackGreeks("call", f * 1e100), null);
       for (const basis of bases) {
-        const unsupported = err => invalidInput(err) && err.message === native.interpolation.futures.unsupportedBasis.message;
         assert.throws(() => e.blackGreeks("call", f * 1e100, { basis }), unsupported);
         for (const [query, valid] of [
           [e.smileAtDelta, 0.25], [e.strikeForDelta, 0.25], [e.ivAtDelta, 0.25],

@@ -9,7 +9,32 @@ from typing import Literal, Optional, TypedDict, Union
 DividendPolicy = Literal["smooth", "discrete_at_estimated_time"]
 OptionKind = Union[Literal["call"], Literal["put"]]  # noqa: PYI030
 DeltaBasis = Union[Literal["forward"], Literal["discounted_forward"], Literal["spot"]]  # noqa: PYI030
-EvaluationField = Union[OptionKind, Literal["iv", "density", "cdf", "prob_above", "total_variance"]]
+EvaluationField = Union[
+    OptionKind,
+    Literal[
+        "iv",
+        "density",
+        "cdf",
+        "prob_above",
+        "total_variance",
+        "black_call_delta",
+        "black_put_delta",
+        "black_gamma",
+        "black_vega",
+        "black_call_theta",
+        "black_put_theta",
+        "black_vanna",
+        "black_volga",
+        "black_call_premium_adjusted_delta",
+        "black_put_premium_adjusted_delta",
+        "sticky_moneyness_call_delta",
+        "sticky_moneyness_put_delta",
+        "sticky_moneyness_gamma",
+        "dual_call_delta",
+        "dual_put_delta",
+        "dual_gamma",
+    ],
+]
 
 
 class _Spec(TypedDict):
@@ -176,7 +201,7 @@ class DefaultEvaluation(_Grid):
 class SelectedEvaluation(_Grid, total=False):
     """The strike list and one aligned list per field requested from Expiry.evaluate.
 
-    Unavailable IV and total variance entries are None.
+    IV, total variance and Black Greeks are None where strict IV is unavailable.
     """
 
     call: list[float]
@@ -186,6 +211,22 @@ class SelectedEvaluation(_Grid, total=False):
     cdf: list[float]
     prob_above: list[float]
     total_variance: list[Optional[float]]
+    black_call_delta: list[Optional[float]]
+    black_put_delta: list[Optional[float]]
+    black_gamma: list[Optional[float]]
+    black_vega: list[Optional[float]]
+    black_call_theta: list[Optional[float]]
+    black_put_theta: list[Optional[float]]
+    black_vanna: list[Optional[float]]
+    black_volga: list[Optional[float]]
+    black_call_premium_adjusted_delta: list[Optional[float]]
+    black_put_premium_adjusted_delta: list[Optional[float]]
+    sticky_moneyness_call_delta: list[float]
+    sticky_moneyness_put_delta: list[float]
+    sticky_moneyness_gamma: list[float]
+    dual_call_delta: list[float]
+    dual_put_delta: list[float]
+    dual_gamma: list[float]
 
 
 Evaluation = Union[DefaultEvaluation, SelectedEvaluation]

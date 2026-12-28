@@ -482,14 +482,15 @@ impl Expiry {
     }
 
     /// Evaluate positive strikes in order. By default return strike, call, put,
-    /// iv and density. Other selectable fields are cdf, prob_above and total_variance.
-    #[pyo3(signature = (strikes, *, fields=None))]
+    /// iv and density. The basis applies only to Black and sticky-moneyness Greeks.
+    #[pyo3(signature = (strikes, *, fields=None, basis="forward"))]
     fn evaluate<'py>(
         &self,
         strikes: &Bound<'py, PyAny>,
         fields: Option<&Bound<'py, PyAny>>,
+        basis: &str,
     ) -> PyResult<Bound<'py, PyDict>> {
-        evaluate::evaluate(self.view(), strikes, fields)
+        evaluate::evaluate(&self.surface.0, self.index, strikes, fields, basis)
     }
 
     /// Risk-neutral distribution in terminal price units.

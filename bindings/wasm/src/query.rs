@@ -55,6 +55,7 @@ enum Operation {
     Evaluate {
         strikes: Vec<f64>,
         fields: Vec<String>,
+        basis: Option<String>,
     },
 }
 
@@ -253,7 +254,11 @@ impl CachedSurface {
                 }
                 Operation::IvSmoothed(k) => encode(e.iv_smoothed(k)?),
                 Operation::TotalVariance(k) => encode(e.total_variance(k)?),
-                Operation::Evaluate { strikes, fields } => encode(evaluate(e, &strikes, &fields)?),
+                Operation::Evaluate {
+                    strikes,
+                    fields,
+                    basis: b,
+                } => encode(evaluate(surface, index, &strikes, &fields, basis(b)?)?),
                 Operation::Condition(coordinate, bounds, low, high) => {
                     encode(coordinate.condition(e, bounds, low, high)?)
                 }

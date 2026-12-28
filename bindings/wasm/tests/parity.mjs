@@ -192,6 +192,7 @@ export async function collect({ input, strike, fixtures, rejected, sparse, prici
   const listed = fit.surface.interpolateExpiry(e.maturity());
   const errors = {
     badBasis: attempt(() => e.blackGreeks("call", 1e100, { basis: "unknown" })),
+    badEvaluateBasis: attempt(() => e.evaluate([], { fields: ["dual_gamma"], basis: "unknown" })),
     badKind: attempt(() => e.surfaceGreeks("CALL", strike)),
     badDelta: attempt(() => e.smileAtDelta("put", 0.25)),
     zeroDualStrike: attempt(() => listed.dualGreeks("call", 0)),
@@ -383,6 +384,9 @@ export async function collect({ input, strike, fixtures, rejected, sparse, prici
         futures: {
           greeks: greeks(view, futuresFit.surface.spec()),
           unsupportedBasis: attempt(() => view.blackGreeks("call", 1e100, { basis: "spot" })),
+          unsupportedEvaluateBasis: attempt(() => futuresFit.surface.expiry(0).evaluate([], {
+            fields: ["black_call_delta"], basis: "spot",
+          })),
           delivery: view.delivery(), carry: futuresFit.surface.carry().interpolate(t, options),
           expiry: view.carry(), missing: rejected(), unknown: rejected("unknown"),
         },
@@ -417,7 +421,10 @@ export async function collect({ input, strike, fixtures, rejected, sparse, prici
       f.free();
     }
   });
-  const selected = e.evaluate([1, strike, 400, strike], { fields: ["prob_above", "total_variance", "cdf", "iv"] });
+  function evaluate(fields, basis) {
+    const table = e.evaluate([1, strike, 400, strike], { fields, basis });
+    return Object.fromEntries(Object.entries(table).map(([k, v]) => [k, Array.from(v)]));
+  }
   const result = {
     interpolation: interpolation(interpolationInputs),
     carry: fit.surface.carry(), pricing: queries(e, pricing.point),
@@ -426,11 +433,12 @@ export async function collect({ input, strike, fixtures, rejected, sparse, prici
       try { return f.surface.carry(); } finally { f.free(); }
     }),
     rejected: rejected.map(({ spec }) => fail(c => { c.spec = spec; })),
-    selected: Object.fromEntries(Object.entries(selected).map(([k, v]) => [k, Array.from(v)])),
+    selected: evaluate(["prob_above", "total_variance", "cdf", "iv"]),
     oneSided: [call(90, 10.55), put(90, null, 0.75, { label: "90P", tick: 0.01 })],
     values: values(e, strike), ...summary(fit),
     checks: {
       greeks: greeks(e, fit.surface.spec()),
+      greekGrid: evaluate(["black_call_delta", "black_put_theta", "sticky_moneyness_put_delta", "dual_gamma"], "spot"),
       greekWings: {
         black: e.blackGreeks("call", 1e100),
         smile: e.smileAtDelta("call", 1e-300),
@@ -481,6 +489,9 @@ export function compare(actual, native) {
   for (const key of ["smooth", "discrete", "short"]) assert.equal(actual.interpolation[key].quotedMass, null);
   checkSummary(actual, native.summary, "Quick start");
   checkWasmGreeks(actual.checks.greeks, native.checks.greeks, "Quick start Greeks");
+  assert.equal(native.checks.greekGrid.black_call_delta[0], null);
+  assert.equal(native.checks.greekGrid.black_put_theta[0], null);
+  checkWasmGreeks(actual.checks.greekGrid, native.checks.greekGrid, "Quick start Greek columns");
   assert.deepEqual(native.checks.greekWings, { black: null, smile: null, strike: null, iv: null });
   assert.deepEqual(actual.checks.greekWings, native.checks.greekWings);
   checkSummary(actual.checks.editedSummary, native.checks.editedSummary, "Edited quotes");
