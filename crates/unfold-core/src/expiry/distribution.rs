@@ -14,6 +14,7 @@
 
 //! Distribution queries for one fitted expiry.
 
+mod expectation;
 mod integration;
 mod statistics;
 mod variance;
