@@ -64,8 +64,6 @@ jobs:
             rust-version: stable
           - os: ubuntu-24.04
             rust-version: nightly
-          - os: macos-15
-            rust-version: stable
           - os: windows-2022
             rust-version: stable
     runs-on: ${{ matrix.os }}
@@ -76,6 +74,59 @@ jobs:
         uses: dtolnay/rust-toolchain@master
         with:
           toolchain: ${{ matrix.rust-version }}
+      - name: Run unit and golden tests
+        run: cargo x test --release --no-capture
+        shell: bash
+
+  resolve-macos-runner:
+    name: Resolve macOS runner
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    outputs:
+      runs-on: ${{ steps.resolve.outputs.runs-on }}
+      use-self-hosted: ${{ steps.resolve.outputs.use-self-hosted }}
+    steps:
+      - id: resolve
+        env:
+          TRUSTED_EVENT: ${{ github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository }}
+          RUNNER_STATUS_TOKEN: ${{ secrets.RUNNER_STATUS_TOKEN }}
+        run: |
+          runs_on='["macos-15"]'
+          use_self_hosted=false
+          if [[ "$TRUSTED_EVENT" == "true" && -n "$RUNNER_STATUS_TOKEN" ]]; then
+            if ! runners=$(curl -fsS --max-time 10 \
+              -H "Authorization: Bearer $RUNNER_STATUS_TOKEN" \
+              -H "Accept: application/vnd.github+json" \
+              -H "X-GitHub-Api-Version: 2022-11-28" \
+              "https://api.github.com/repos/${GITHUB_REPOSITORY}/actions/runners?per_page=100"); then
+              echo "::warning::Failed to fetch macOS runner status. Falling back to macos-15."
+            elif ! online=$(jq -r '
+              any(.runners[];
+                .status == "online" and
+                (["self-hosted", "macos", "arm64", "unfold-macos"] - [.labels[].name | ascii_downcase] == [])
+              )
+            ' <<< "$runners") || [[ -z "$online" ]]; then
+              echo "::warning::Failed to parse macOS runner status. Falling back to macos-15."
+            elif [[ "$online" == "true" ]]; then
+              runs_on='["self-hosted","macOS","ARM64","unfold-macos"]'
+              use_self_hosted=true
+            fi
+          fi
+          echo "runs-on=$runs_on" >> "$GITHUB_OUTPUT"
+          echo "use-self-hosted=$use_self_hosted" >> "$GITHUB_OUTPUT"
+
+  test-macos:
+    name: Run tests (macOS, stable)
+    needs: resolve-macos-runner
+    runs-on: ${{ fromJSON(needs.resolve-macos-runner.outputs.runs-on) }}
+    steps:
+      - uses: actions/checkout@v6
+      - uses: Swatinem/rust-cache@v2
+        if: needs.resolve-macos-runner.outputs.use-self-hosted != 'true'
+      - name: Install toolchain
+        uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: stable
       - name: Run unit and golden tests
         run: cargo x test --release --no-capture
         shell: bash
@@ -203,6 +254,7 @@ jobs:
     needs:
       - check
       - test
+      - test-macos
       - sdist
       - wheel
       - wasm
@@ -212,6 +264,7 @@ jobs:
           if [[ ! ( \
                  "${{ needs.check.result }}" == "success" \
               && "${{ needs.test.result }}" == "success" \
+              && "${{ needs.test-macos.result }}" == "success" \
               && "${{ needs.sdist.result }}" == "success" \
               && "${{ needs.wheel.result }}" == "success" \
               && "${{ needs.wasm.result }}" == "success" \
