@@ -23,11 +23,12 @@ use approx::assert_ulps_eq;
 use serde_json::json;
 use tests_integration::load_fixture;
 use tests_integration::snapshot::linear;
+use tests_integration::snapshot::power;
 use tests_integration::snapshot::restore;
+use tests_integration::snapshot::tiny_exponential;
 use tests_integration::snapshot::triangle;
 use tests_integration::snapshot::triangle_pair;
 use unfold_core::ErrorKind::SolverFailure;
-use unfold_core::Surface;
 use unfold_core::unfold;
 
 fn close(actual: f64, expected: f64) {
@@ -85,14 +86,6 @@ fn interpolated_expiries_recenter_contractions_and_normalize_blends() -> unfold_
     let d = mid.distribution().normalized();
     close(d.expectation(|x| x * x)?, (second(0.5) + later) / 2.);
     Ok(())
-}
-
-fn power(k: f64) -> unfold_core::Result<Surface> {
-    let mut wire = triangle();
-    let row = &mut wire["expiries"][0];
-    row["left_tail_alpha"] = json!(1. + k);
-    row["left_tail_put"] = json!(1e-8);
-    restore(&wire)
 }
 
 #[test]
@@ -253,12 +246,6 @@ fn power_wing_distinguishes_integrable_and_divergent_singularities() -> unfold_c
         close(d.condition(b / 4. ..b)?.expectation(f64::recip)?, expected);
     }
     Ok(())
-}
-
-fn tiny_exponential() -> unfold_core::Result<Surface> {
-    let mut wire = triangle();
-    wire["expiries"][0]["controls"][6] = json!(1e-20 / 4.);
-    restore(&wire)
 }
 
 #[test]

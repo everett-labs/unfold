@@ -25,6 +25,8 @@ pub use delta::DeltaBasis;
 pub use delta::DeltaPoint;
 pub(crate) use distribution::Cumulative;
 pub use distribution::Distribution;
+pub use distribution::ExpectationEstimate;
+pub use distribution::ExpectationOptions;
 pub use distribution::ModelFreeVariance;
 pub use distribution::Moments;
 pub use distribution::VarianceBreakdown;

@@ -14,6 +14,8 @@
 
 //! Open quadrature of terminal payoffs under the component probability measure.
 
+mod breaks;
+
 use exn::bail;
 use ricemath_quad::Integral;
 use ricemath_quad::Options;
@@ -35,15 +37,82 @@ use super::Shape;
 use super::Source;
 use crate::Result;
 use crate::UnfoldError;
+use crate::validation::non_negative;
 
 const DEFAULT_REL_TOL: f64 = 1e-10;
+const TOL_FLOOR: f64 = 50. * f64::EPSILON;
 const RESIDUAL_ROUNDOFF: f64 = 1024. * f64::EPSILON;
 const DEFAULT_MAX_EVALUATIONS: usize = 100_000;
 const RULE_NODES: usize = 15;
 const TAIL: [(f64, f64); 4] = [(0.5, 1.), (0.25, 0.5), (0.125, 0.25), (0., 0.125)];
 
+/// Configuration for [`Distribution::expectation_with`].
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ExpectationOptions<'a> {
+    /// Known kinks, discontinuities or narrow feature boundaries in the active
+    /// coordinate. Finite points are sorted and deduplicated. Points outside
+    /// the active support are ignored.
+    pub breaks: &'a [f64],
+    /// Relative error tolerance (default `1e-10`). With no absolute tolerance
+    /// the stopping threshold is `rel_tol * E[|f|]`, even for zero-mean payoffs,
+    /// with a floor of one subnormal step (the smallest positive `f64`).
+    pub rel_tol: f64,
+    /// Absolute tolerance in payoff units (default `None`). Supplying `Some(a)`,
+    /// including `Some(0.)`, requests `max(a, rel_tol * |E[f]|)` accuracy.
+    /// This threshold is never relaxed to machine roundoff.
+    pub abs_tol: Option<f64>,
+    /// Maximum number of payoff callback evaluations (default `100_000`).
+    pub max_evaluations: usize,
+}
+
+impl Default for ExpectationOptions<'_> {
+    fn default() -> Self {
+        Self {
+            breaks: &[],
+            rel_tol: DEFAULT_REL_TOL,
+            abs_tol: None,
+            max_evaluations: DEFAULT_MAX_EVALUATIONS,
+        }
+    }
+}
+
+impl ExpectationOptions<'_> {
+    /// Check finite breakpoints, nonnegative finite tolerances and a positive
+    /// budget. Without a positive absolute tolerance, the minimum relative
+    /// tolerance is `50 * f64::EPSILON`.
+    pub fn validate(&self) -> Result<()> {
+        non_negative("rel_tol", self.rel_tol)?;
+        if let Some(a) = self.abs_tol {
+            non_negative("abs_tol", a)?;
+        }
+        if self.abs_tol.is_none_or(|a| a == 0.) && self.rel_tol < TOL_FLOOR {
+            bail!(UnfoldError::invalid_input(
+                "relative tolerance below roundoff"
+            ));
+        }
+        if self.max_evaluations == 0 {
+            bail!(UnfoldError::invalid_input("empty evaluation budget"));
+        }
+        if !self.breaks.iter().all(|x| x.is_finite()) {
+            bail!(UnfoldError::invalid_input("non-finite payoff breakpoint"));
+        }
+        Ok(())
+    }
+}
+
+/// Numerical result and diagnostics from [`Distribution::expectation_with`].
+#[derive(Debug, Clone, Copy, PartialEq, serde::Serialize)]
+pub struct ExpectationEstimate {
+    /// Estimated undiscounted expectation `E[f(X)]`.
+    pub value: f64,
+    /// Accumulated upper estimate of absolute quadrature error.
+    pub estimated_abs_error: f64,
+    /// Exact number of payoff callback evaluations performed.
+    pub evaluations: usize,
+}
+
 impl<'a> Distribution<'a> {
-    /// Undiscounted expectation `E[f(X)]` of a terminal payoff in the active coordinate.
+    /// Undiscounted expectation `E[f(X)]` using [`ExpectationOptions::default`].
     ///
     /// The argument is a price, a [normalized ratio](Self::normalized), or
     /// [log moneyness](Self::log_returns). Fitted, blended and contracted views use
@@ -53,7 +122,7 @@ impl<'a> Distribution<'a> {
     /// The payoff must be deterministic in its argument and absolutely integrable.
     /// Evaluation order and count are unspecified. Open quadrature avoids excluded
     /// boundaries. Sharp kinks, discontinuities and narrow pulses may need explicit
-    /// breakpoints or higher precision and can escape adaptive sampling.
+    /// [breakpoints](Self::expectation_with) or higher precision and can escape adaptive sampling.
     /// Finite samples can detect some divergent tails but cannot prove integrability.
     ///
     /// Returns [`SolverFailure`](crate::ErrorKind::SolverFailure) for non-finite
@@ -62,6 +131,24 @@ impl<'a> Distribution<'a> {
     /// representable strict interior (even closed one-ULP intervals). For very
     /// shallow power tails, try [log returns](Self::log_returns) to avoid underflow.
     pub fn expectation(&self, f: impl FnMut(f64) -> f64) -> Result<f64> {
+        self.expectation_with(ExpectationOptions::default(), f)
+            .map(|estimate| estimate.value)
+    }
+
+    /// Undiscounted [expectation](Self::expectation) with explicit breakpoints,
+    /// tolerances, evaluation budget and integration diagnostics.
+    ///
+    /// The payoff is never sampled on a declared breakpoint. Invalid options
+    /// and distinct active breaks that collapse in the integration coordinate
+    /// return [`InvalidInput`](crate::ErrorKind::InvalidInput). An insufficient
+    /// budget or unattainable tolerance returns [`SolverFailure`](crate::ErrorKind::SolverFailure).
+    pub fn expectation_with(
+        &self,
+        options: ExpectationOptions<'_>,
+        f: impl FnMut(f64) -> f64,
+    ) -> Result<ExpectationEstimate> {
+        options.validate()?;
+        let breaks = self.active_breaks(options.breaks);
         let (low, high) = self.bounds();
         let total = if let Some(c) = self.condition {
             c.mass
@@ -72,7 +159,8 @@ impl<'a> Distribution<'a> {
                 Source::Mixture(Mixture::Blended { .. }) => 1.,
             }
         };
-        let mut maps = Vec::new();
+        let mut parents = Vec::new();
+        let mut missing = Vec::new();
         let mut add = |e: Expiry, scale: ComponentScale, segment: Segment<'a>| {
             let piece = segment.piece;
             let weight = scale.apply(piece.checked_mass()?, total);
@@ -92,8 +180,12 @@ impl<'a> Distribution<'a> {
                 }
                 Shape::Line(..) => false,
             };
-            if weight != 0. || unbounded {
-                maps.extend(Map::split(segment, weight));
+            if weight > 0. && weight.is_finite() {
+                parents.push((segment, weight));
+            } else if weight != 0. {
+                bail!(UnfoldError::solver_failure("invalid component probability"));
+            } else if unbounded {
+                missing.push(piece.shape);
             }
             Result::Ok(())
         };
@@ -115,16 +207,35 @@ impl<'a> Distribution<'a> {
         // An underflowed infinite tail can still determine integrability.
         // Only a surviving tail on the same side with at least as slow a
         // decay can stand in for it, regardless of component order.
-        for m in maps
-            .iter()
-            .filter(|m| m.weight == 0. && m.span.is_infinite())
-        {
-            if !maps.iter().any(|other| other.covers_tail(*m)) {
+        for shape in missing {
+            if !parents.iter().any(|(s, _)| s.covers_tail(shape)) {
                 bail!(UnfoldError::solver_failure("unrepresented unbounded tail"));
             }
         }
-        maps.retain(|m| m.weight != 0.);
-        solve(self, maps, f, DEFAULT_MAX_EVALUATIONS)
+        let mut maps = Vec::new();
+        for (segment, weight) in parents {
+            for map in Map::split(self, segment, weight, &breaks) {
+                let map = map?;
+                if !matches!(map.weight, Weight::Direct(0.)) {
+                    maps.push(map);
+                }
+            }
+        }
+        solve(self, maps, f, options)
+    }
+}
+
+impl Segment<'_> {
+    fn covers_tail(self, other: Shape) -> bool {
+        match (self.piece.shape, other) {
+            (Shape::Power(k, ..), Shape::Power(limit, ..)) => {
+                self.piece.a == Ratio::ZERO && k <= limit
+            }
+            (Shape::Exponential(k, ..), Shape::Exponential(limit, ..)) => {
+                self.piece.b == Ratio::INFINITY && k <= limit
+            }
+            _ => false,
+        }
     }
 }
 
@@ -134,10 +245,12 @@ impl<'a> Distribution<'a> {
 #[derive(Clone, Copy)]
 struct Map<'a> {
     segment: Segment<'a>,
-    weight: f64,
+    weight: Weight,
     offset: f64,
     span: f64,
     q: i32,
+    lower_break: Option<f64>,
+    upper_break: Option<f64>,
 }
 
 fn log_add_exp(a: f64, b: f64) -> f64 {
@@ -145,66 +258,18 @@ fn log_add_exp(a: f64, b: f64) -> f64 {
 }
 
 impl<'a> Map<'a> {
-    fn covers_tail(self, other: Self) -> bool {
-        if self.weight <= 0. || !self.span.is_infinite() {
-            return false;
-        }
-        match (self.segment.piece.shape, other.segment.piece.shape) {
-            (Shape::Power(k, ..), Shape::Power(limit, ..))
-            | (Shape::Exponential(k, ..), Shape::Exponential(limit, ..)) => k <= limit,
-            _ => false,
-        }
-    }
-
-    fn split(segment: Segment<'a>, weight: f64) -> impl Iterator<Item = Self> {
-        let p = segment.piece;
-        let (limit, step) = match p.shape {
-            Shape::Power(k, _, log_b) => (-k * p.log_ratio(log_b), k),
-            Shape::Exponential(rate, _) => (rate * (p.b.0 - p.a.0), f64::INFINITY),
-            Shape::Line(..) => (0., f64::INFINITY),
-        };
-        let mut start = Some(0_f64);
-        std::iter::from_fn(move || {
-            let offset = start?;
-            let near_join = step < 0.5 && offset < 0.5;
-            let end = if near_join {
-                step.max(2. * offset).min(limit)
-            } else {
-                limit
-            };
-            start = (end < limit).then_some(end);
-            let span = end - offset;
-            let fraction = if offset == 0. && end == limit {
-                1.
-            } else {
-                (-offset).exp() * (-span).exp_m1() / (-limit).exp_m1()
-            };
-            Some(Self {
-                segment,
-                weight: weight * fraction,
-                offset,
-                span,
-                // On an infinite tail, sample survival probabilities below
-                // machine epsilon. Degree seven is still exact for both rules.
-                q: if near_join {
-                    1
-                } else if span.is_infinite() {
-                    8
-                } else {
-                    4
-                },
-            })
-        })
-    }
-
-    fn panels(self) -> impl ExactSizeIterator<Item = Panel<'a>> {
+    fn panels(self, tol: Tolerances) -> impl ExactSizeIterator<Item = Panel<'a>> {
         let grid: &[_] = if self.span.is_infinite() {
             &TAIL
         } else {
             &[(0., 1.)]
         };
-        grid.iter()
-            .map(move |&(lo, hi)| Panel { map: self, lo, hi })
+        grid.iter().map(move |&(lo, hi)| Panel {
+            map: self,
+            lo,
+            hi,
+            tol,
+        })
     }
 
     fn time(self, u: f64) -> f64 {
@@ -272,6 +337,14 @@ struct Panel<'a> {
     map: Map<'a>,
     lo: f64,
     hi: f64,
+    tol: Tolerances,
+}
+
+#[derive(Clone, Copy)]
+struct Tolerances {
+    wing: f64,
+    rel: f64,
+    abs: Option<f64>,
 }
 
 #[derive(Clone, Copy)]
@@ -281,10 +354,17 @@ enum Weight {
 }
 
 impl Weight {
+    fn valid_probability(self) -> bool {
+        match self {
+            Self::Direct(w) => w.is_finite() && w > 0.,
+            Self::Log(log_w) => log_w.is_finite(),
+        }
+    }
+
     fn weighted(self, value: f64) -> f64 {
         match self {
-            Self::Direct(jacobian) => value * jacobian,
-            Self::Log(log_jacobian) => (value.abs().ln() + log_jacobian).exp().copysign(value),
+            Self::Direct(w) => value * w,
+            Self::Log(log_w) => (value.abs().ln() + log_w).exp().copysign(value),
         }
     }
 }
@@ -375,6 +455,8 @@ impl<'a> Panel<'a> {
                 && left < x
                 && x < right
                 && (view.coordinate == Coordinate::LogMoneyness || x > 0.)
+                && self.map.lower_break.is_none_or(|k| x > k)
+                && self.map.upper_break.is_none_or(|k| x < k)
                 && view.contains(x)
         }
     }
@@ -427,17 +509,32 @@ impl<'a> Panel<'a> {
         };
         let width = self.hi - self.lo;
         let scaled_anchor = anchor / scale;
+        // QAGS sees the scaled residual in conditional units. The global
+        // absolute tolerance is in payoff units, after weighting this map.
+        let panel_abs = self.tol.abs.map_or(f64::INFINITY, |a| {
+            let denominator = self.map.weight.weighted(scale);
+            if denominator == 0. {
+                f64::INFINITY
+            } else {
+                a / denominator
+            }
+        });
         // Both the sample and its anchor have already been rounded.
         let mut options = Options::default();
-        options.epsabs = (DEFAULT_REL_TOL * resabs).max(anchor_ulp(anchor, scale) * width);
-        options.epsrel = DEFAULT_REL_TOL;
+        options.epsabs = panel_abs
+            .min(self.tol.wing * resabs)
+            .max(anchor_ulp(anchor, scale) * width);
+        options.epsrel = self.tol.rel.min(self.tol.wing);
+        if options.epsabs == 0. {
+            options.epsrel = options.epsrel.max(TOL_FLOOR);
+        }
         options.max_evaluations = u32::try_from(budget).unwrap_or(u32::MAX);
         let mut work = Workspace::<_, 128>::new();
         let mut result = qags(sample, self.lo, self.hi, &options, &mut work)
             .map_err(|e| UnfoldError::solver_failure(e.to_string()))?;
         // At the anchor noise floor, a growing harmonic tail can still be
         // wholly unresolved on the subinterval touching the endpoint.
-        let unresolved = result.abserr > DEFAULT_REL_TOL * result.value.abs().max(resabs)
+        let unresolved = result.abserr > self.tol.wing * result.value.abs().max(resabs)
             && work
                 .segments()
                 .iter()
@@ -581,7 +678,7 @@ impl<'a> Panel<'a> {
                 if !delta.resabs.is_finite() || !delta.abserr.is_finite() {
                     bail!(UnfoldError::solver_failure("non-finite payoff residual"));
                 }
-                let resolved = delta.abserr <= DEFAULT_REL_TOL * delta.resabs && !saturated;
+                let resolved = delta.abserr <= self.tol.wing * delta.resabs && !saturated;
                 let ulp = anchor_ulp(anchor, scale);
                 let roundoff = !estimate.steep_tail
                     && (!saturated || nodes().all(|&(_, y, _)| deviation(y) / scale <= 64. * ulp))
@@ -599,7 +696,7 @@ impl<'a> Panel<'a> {
                     && estimate.decay
                     && (estimate.unresolved_residual
                         || estimate.unresolved
-                        || rule.abserr > DEFAULT_REL_TOL * rule.resabs)
+                        || rule.abserr > self.tol.wing * rule.resabs)
                 {
                     let refined =
                         self.refine_endpoint(view, f, extra_budget, scale, anchor, delta.resabs)?;
@@ -659,7 +756,7 @@ impl Estimate<'_> {
     }
 
     fn error(&self) -> f64 {
-        self.panel.map.weight * self.rule.abserr
+        self.panel.map.weight.weighted(self.rule.abserr)
     }
 }
 
@@ -688,7 +785,7 @@ impl Guard {
         let accepted = total.is_finite()
             && !end.unresolved
             && !end.unresolved_residual
-            && end.rule.abserr <= DEFAULT_REL_TOL * total
+            && end.rule.abserr <= end.panel.tol.wing * total
             && decaying;
         let failures = if accepted { 0 } else { self.failures + 1 };
         if failures >= 64 {
@@ -708,11 +805,23 @@ fn solve<'a>(
     view: &Distribution,
     mut maps: Vec<Map<'a>>,
     mut f: impl FnMut(f64) -> f64,
-    budget: usize,
-) -> Result<f64> {
+    options: ExpectationOptions<'_>,
+) -> Result<ExpectationEstimate> {
+    let budget = options.max_evaluations;
+    // Guard integrability independently of the global payoff scale, including
+    // when the caller requests absolute accuracy alone.
+    let tol = Tolerances {
+        wing: if options.abs_tol.is_none_or(|a| a == 0.) {
+            options.rel_tol.min(DEFAULT_REL_TOL)
+        } else {
+            DEFAULT_REL_TOL
+        },
+        rel: options.rel_tol,
+        abs: options.abs_tol,
+    };
     let mut evaluations = maps
         .iter()
-        .map(|m| RULE_NODES * m.panels().len())
+        .map(|m| RULE_NODES * m.panels(tol).len())
         .sum::<usize>();
     let exhausted = || UnfoldError::solver_failure("expectation evaluation budget exhausted");
     if evaluations > budget {
@@ -726,23 +835,23 @@ fn solve<'a>(
     };
     gauss_kronrod(locate, 0., 1., Pair::Gk15).unwrap();
     for map in &mut maps {
-        if !map.weight.is_finite() || map.weight <= 0. {
+        if !map.weight.valid_probability() {
             bail!(UnfoldError::solver_failure("invalid panel probability"));
         }
         // Both outer nodes must be strictly inside each displayed panel.
         // This also rejects adjacent floats before calling the payoff.
         while !map
-            .panels()
+            .panels(tol)
             .all(|p| p.representable(view, edge, Grid::SINGLE))
         {
-            if map.q == 1 || view.coordinate == Coordinate::LogMoneyness {
+            if map.q == 1 {
                 bail!(UnfoldError::solver_failure("unrepresentable payoff nodes"));
             }
             map.q /= 2;
         }
     }
     let mut active = Vec::<Estimate>::with_capacity(evaluations / RULE_NODES);
-    for panel in maps.into_iter().flat_map(Map::panels) {
+    for panel in maps.into_iter().flat_map(|m| m.panels(tol)) {
         let mut estimate = panel.evaluate(view, &mut f, Grid::SINGLE, budget - evaluations)?;
         evaluations = evaluations - RULE_NODES + estimate.rule.evaluations as usize;
         if panel.lo == 0. && panel.map.span.is_infinite() {
@@ -760,18 +869,19 @@ fn solve<'a>(
     let mut stagnant = 0;
     loop {
         // Rebuild from live panels so removing a large error cannot erase
-        // smaller errors elsewhere. Scale the tolerance by E[|f|].
+        // smaller errors elsewhere.
         let (mut value, mut absolute, mut error) = (0., 0., 0.);
         let mut scaled_sum = 0_f64;
         let (mut pending, mut unresolved) = (None, None);
         let mut worst = 0;
         for (i, e) in active.iter().enumerate() {
+            let weight = e.panel.map.weight;
             if let Some(scaled) = e.scaled_result {
-                scaled_sum += e.panel.map.weight * scaled;
+                scaled_sum += weight.weighted(scaled);
             } else {
-                value += e.panel.map.weight * e.rule.result;
+                value += weight.weighted(e.rule.result);
             }
-            absolute += e.panel.map.weight * e.rule.resabs;
+            absolute += weight.weighted(e.rule.resabs);
             error += e.error();
             if e.needs_tail_split(edge) {
                 pending = Some(i);
@@ -792,11 +902,17 @@ fn solve<'a>(
         if !value.is_finite() || !absolute.is_finite() || !error.is_finite() || active.is_empty() {
             bail!(UnfoldError::solver_failure("invalid expectation totals"));
         }
-        // The relative budget can round to zero for subnormal payoffs.
-        let tolerance = (DEFAULT_REL_TOL * absolute).max(f64::from_bits(1));
+        let tolerance = match tol.abs {
+            None => (tol.rel * absolute).max(f64::from_bits(1)),
+            Some(a) => a.max(tol.rel * value.abs()),
+        };
         let worst = (error > tolerance).then_some(worst);
         let Some(i) = pending.or(worst).or(unresolved) else {
-            return Ok(value);
+            return Ok(ExpectationEstimate {
+                value,
+                estimated_abs_error: error,
+                evaluations,
+            });
         };
         if evaluations + 2 * RULE_NODES > budget {
             bail!(exhausted());
@@ -850,34 +966,61 @@ mod tests {
     use crate::expiry::distribution::PowerWing;
     use crate::test_support::load_fixture;
 
+    const K: f64 = 1e17;
+
+    fn coincident_segment() -> Segment<'static> {
+        let wing = PowerWing {
+            end: Ratio(1.),
+            log_end: 1e-17,
+            k: K,
+            weight: 1.,
+        };
+        Segment::displayed(wing.piece(Ratio(1.), Ratio::INFINITY).unwrap())
+    }
+
     #[test]
     fn coincident_power_bounds_retain_a_log_interior() -> crate::Result<()> {
         let surface = crate::unfold(&load_fixture("ext_bimodal_event"))?.surface;
         let d = surface.expiry(0).unwrap().distribution();
-        let wing = PowerWing {
-            end: Ratio(1.),
-            log_end: 1e-17,
-            k: 1e17,
-            weight: 1.,
+        let maps = |view: &Distribution| {
+            Map::split(view, coincident_segment(), 1., &[]).collect::<Result<_>>()
         };
-        let piece = wing.piece(Ratio(1.), Ratio::INFINITY).unwrap();
-        let maps = || Map::split(Segment::displayed(piece), 1.).collect();
+        let budget = |max_evaluations| ExpectationOptions {
+            max_evaluations,
+            ..Default::default()
+        };
         for view in [d, d.normalized()] {
-            let err = solve(&view, maps(), |_| panic!("no interior"), 1000).unwrap_err();
+            let err =
+                solve(&view, maps(&view)?, |_| panic!("no interior"), budget(1000)).unwrap_err();
             assert_eq!(err.kind(), SolverFailure);
         }
         let log = d.log_returns();
-        let err = solve(&log, maps(), |_| panic!("over budget"), 14).unwrap_err();
+        let err = solve(&log, maps(&log)?, |_| panic!("over budget"), budget(14)).unwrap_err();
         assert_eq!(err.kind(), SolverFailure);
         let mut calls = 0;
         let kink = |y: f64| {
             calls += 1;
-            (y * wing.k - 0.5).abs()
+            (y * K - 0.5).abs()
         };
-        let err = solve(&log, maps(), kink, 44).unwrap_err();
+        let err = solve(&log, maps(&log)?, kink, budget(44)).unwrap_err();
         assert_eq!((err.kind(), calls), (SolverFailure, 15));
-        let mean = solve(&log, maps(), |y| y * wing.k, 1000)?;
-        approx::assert_abs_diff_eq!(mean, 1. / 1_f64.exp_m1(), epsilon = 1e-11);
+        let mean = solve(&log, maps(&log)?, |y| y * K, budget(1000))?;
+        approx::assert_abs_diff_eq!(mean.value, 1. / 1_f64.exp_m1(), epsilon = 1e-11);
+        Ok(())
+    }
+
+    #[test]
+    fn coincident_power_bounds_split_at_the_log_break() -> crate::Result<()> {
+        let surface = crate::unfold(&load_fixture("ext_bimodal_event"))?.surface;
+        let log = surface.expiry(0).unwrap().distribution().log_returns();
+        let cut = 5e-18;
+        let maps = Map::split(&log, coincident_segment(), 1., &[cut]).collect::<Result<_>>()?;
+        let estimate = solve(&log, maps, |y| f64::from(y > cut), Default::default())?;
+        approx::assert_abs_diff_eq!(
+            estimate.value,
+            1. / (1. + (-0.5_f64).exp()),
+            epsilon = 1e-13
+        );
         Ok(())
     }
 }

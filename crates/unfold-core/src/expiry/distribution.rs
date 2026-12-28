@@ -26,6 +26,8 @@ use std::ops::Bound::Unbounded;
 use std::ops::RangeBounds;
 
 use exn::bail;
+pub use expectation::ExpectationEstimate;
+pub use expectation::ExpectationOptions;
 use integration::Center;
 pub use statistics::Moments;
 pub use variance::ModelFreeVariance;
