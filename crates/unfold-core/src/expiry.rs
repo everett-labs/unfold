@@ -31,6 +31,7 @@ pub use distribution::VarianceBreakdown;
 pub(crate) use distribution::resolve_density;
 pub use greeks::BlackGreeks;
 pub use greeks::DualGreeks;
+pub use greeks::SurfaceGreeks;
 pub(crate) use pricer::CalendarPricers;
 pub use pricer::Pricer;
 
@@ -51,6 +52,14 @@ use crate::validation::positive;
 struct Ratio(f64);
 
 impl Ratio {
+    fn otm_side(self) -> OptionKind {
+        if self.0 >= 1. {
+            OptionKind::Call
+        } else {
+            OptionKind::Put
+        }
+    }
+
     fn from_positive_strike(strike: f64, forward: f64) -> Result<Self> {
         positive("strike", strike)?;
         let x = strike / forward;
@@ -148,6 +157,32 @@ impl Surface {
 // Use each view's target carry for all smile queries.
 macro_rules! smile_queries {
     ($this:ident, $source:expr, $surface:expr) => {
+        fn greek_scale(&$this, basis: DeltaBasis) -> Result<crate::black::GreekScale> {
+            greeks::scale(
+                basis, $surface, $this.forward(), $this.discount_factor(),
+                $this.prepaid_forward(), $this.zero_rate(), $this.implied_yield(),
+            )
+        }
+
+        /// Sticky-moneyness sensitivities on the undiscounted forward basis.
+        /// For inverse contracts these differentiate the quote equivalent `F * V_coin`.
+        pub fn surface_greeks(&self, kind: OptionKind, strike: f64) -> Result<SurfaceGreeks> {
+            self.surface_greeks_with(kind, strike, DeltaBasis::Forward)
+        }
+
+        /// [`SurfaceGreeks`] at fixed strike with the normalized smile held fixed.
+        /// Unsupported bases are rejected before checking that the strike and
+        /// its forward ratio are finite and positive. No IV or exercise tree is needed.
+        pub fn surface_greeks_with(
+            &$this,
+            kind: OptionKind,
+            strike: f64,
+            basis: DeltaBasis,
+        ) -> Result<SurfaceGreeks> {
+            let scale = $this.greek_scale(basis)?;
+            greeks::surface($source, kind, strike, scale)
+        }
+
         /// Strike derivatives of [European price](Self::european_price) in native
         /// premium units. Both the strike and its ratio to the forward must be
         /// finite and positive. No implied volatility or exercise tree is needed.
@@ -170,10 +205,7 @@ macro_rules! smile_queries {
             strike: f64,
             basis: DeltaBasis,
         ) -> Result<Option<BlackGreeks>> {
-            let scale = greeks::scale(
-                basis, $surface, $this.forward(), $this.discount_factor(),
-                $this.prepaid_forward(), $this.zero_rate(), $this.implied_yield(),
-            )?;
+            let scale = $this.greek_scale(basis)?;
             let Some(iv) = $this.iv(strike)? else { return Ok(None) };
             greeks::black(scale, kind, strike, $this.forward(), $this.maturity(), iv).map(Some)
         }

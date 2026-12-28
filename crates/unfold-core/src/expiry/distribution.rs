@@ -25,6 +25,7 @@ use std::ops::Bound::Unbounded;
 use std::ops::RangeBounds;
 
 use exn::bail;
+use integration::Center;
 pub use statistics::Moments;
 pub use variance::ModelFreeVariance;
 pub use variance::VarianceBreakdown;
@@ -36,7 +37,9 @@ use super::Mixture;
 use super::Ratio;
 use super::Source;
 use super::greeks::DualGreeks;
+use super::greeks::StickyScale;
 use super::greeks::StrikeScale;
+use super::greeks::SurfaceGreeks;
 use super::greeks::check_resolved;
 use crate::OptionKind;
 use crate::Result;
@@ -122,11 +125,12 @@ pub(super) struct PowerWing {
     weight: f64,
 }
 
-// The log-return coordinate needs x f(x) instead of f(x).
+// Log returns require x f(x) and sticky gamma requires x² f(x).
 #[derive(Clone, Copy)]
 enum DensityWeight {
     Unit,
     Ratio,
+    SquaredRatio,
 }
 
 impl PowerWing {
@@ -135,6 +139,7 @@ impl PowerWing {
         let power = match weight {
             DensityWeight::Unit => (self.k - 1.) * distance - self.log_end,
             DensityWeight::Ratio => self.k * distance,
+            DensityWeight::SquaredRatio => (self.k + 1.) * distance + self.log_end,
         };
         log_weight + self.k.ln() + power
     }
@@ -227,7 +232,11 @@ impl<'a> Contraction<'a> {
         if log_x <= self.wing.log_end {
             return left;
         }
-        Ratio(((log_x + self.log_mean) / self.s).exp().max(left.0))
+        Ratio(self.log_z(log_x).exp().max(left.0))
+    }
+
+    fn log_z(self, log_x: f64) -> f64 {
+        (log_x + self.log_mean) / self.s
     }
 
     fn log_ratio(self, Ratio(z): Ratio) -> f64 {
@@ -262,9 +271,11 @@ impl<'a> Contraction<'a> {
             ContractedPoint::Wing(_, _, log_density) => log_density.exp(),
             ContractedPoint::Spline(z) => {
                 let density = self.expiry.density_at(z);
-                match weight {
-                    DensityWeight::Unit => scaled_product(&[density, z.0], &[x.0, self.s, mass]),
-                    DensityWeight::Ratio => scaled_product(&[density, z.0], &[self.s, mass]),
+                match coordinate {
+                    Coordinate::Normalized | Coordinate::Price => {
+                        scaled_product(&[density, z.0], &[x.0, self.s, mass])
+                    }
+                    Coordinate::LogMoneyness => scaled_product(&[density, z.0], &[self.s, mass]),
                 }
             }
             ContractedPoint::Invalid(value) => value,
@@ -299,7 +310,139 @@ impl<'a> Contraction<'a> {
         }
     }
 
-    // Distribution and strike derivatives share the same joins and Jacobian.
+    pub(super) fn scaled_sticky(self, x: Ratio, scale: StickyScale) -> Result<SurfaceGreeks> {
+        let m = scale.multiplier;
+        let underlying = scale.underlying;
+        // A density gap can put almost the entire first moment on either
+        // side. Integrate the smaller side when parity would lose precision.
+        let needs_direct = |side, delta: f64| side != scale.kind && delta.abs() > 0.5 * m;
+        match self.point(x, DensityWeight::SquaredRatio, self.total) {
+            ContractedPoint::Invalid(_) => bail!(UnfoldError::solver_failure(
+                "invalid contracted wing premium"
+            )),
+            ContractedPoint::Wing(OptionKind::Put, _, log_density) => {
+                // p - x p' = -x² f(x) / (k + 1) throughout the power wing,
+                // including the part that can extend above the forward.
+                if log_density == f64::NEG_INFINITY {
+                    return Ok(scale.parity(OptionKind::Put, 0., 0.));
+                }
+                let delta = -(log_density - self.wing.k.ln_1p() + m.ln()).exp();
+                let gamma = (log_density + m.ln() - underlying.ln()).exp();
+                if needs_direct(OptionKind::Put, delta) {
+                    // The partial power moment scales as (x / end)^(k + 1).
+                    let log_fraction = (self.wing.k + 1.) * (x.0.ln() - self.wing.log_end);
+                    let slice = self.left_power_moment(m)? * -log_fraction.exp_m1();
+                    let left = self.expiry.surface.curve(self.expiry.index).breaks()[0];
+                    let upper = self.spline_delta(Ratio(left), OptionKind::Call, m)?;
+                    return Ok(scale.parity(OptionKind::Call, slice + upper, gamma));
+                }
+                Ok(scale.parity(OptionKind::Put, delta, gamma))
+            }
+            ContractedPoint::Wing(OptionKind::Call, log_tail, log_density) => {
+                let gamma = (log_density + m.ln() - underlying.ln()).exp();
+                let log_z = self.log_z(x.0.ln());
+                let delta = self.right_moment(log_z, log_tail, m)?;
+                if needs_direct(OptionKind::Call, delta) {
+                    let z = log_z.exp();
+                    if z.is_finite() {
+                        let direct = -self.lower_moment(Ratio(z), m)?;
+                        return Ok(scale.parity(OptionKind::Put, direct, gamma));
+                    }
+                }
+                Ok(scale.parity(OptionKind::Call, delta, gamma))
+            }
+            ContractedPoint::Spline(z) => {
+                let density = self.expiry.density_at(z);
+                check_resolved(density)?;
+                let gamma =
+                    scaled_product(&[m, density, z.0, x.0], &[underlying, self.s, self.total]);
+                let side = x.otm_side();
+                let delta = self.spline_delta(z, side, m)?;
+                if needs_direct(side, delta) {
+                    let direct = self.spline_delta(z, scale.kind, m)?;
+                    return Ok(scale.parity(scale.kind, direct, gamma));
+                }
+                Ok(scale.parity(side, delta, gamma))
+            }
+        }
+    }
+
+    // Sticky delta is a signed truncated first moment. Sum only positive
+    // contributions, keeping both analytic wings out of the spline quadrature.
+    fn spline_delta(self, z: Ratio, side: OptionKind, m: f64) -> Result<f64> {
+        if side == OptionKind::Put {
+            return Ok(-self.lower_moment(z, m)?);
+        }
+        let curve = self.expiry.surface.curve(self.expiry.index);
+        let grid = curve.breaks();
+        let right = Ratio(grid[grid.len() - 1]);
+        let call = self.expiry.surface.resolve_zero(curve.right);
+        check_resolved(call)?;
+        let log_tail = call.ln() + curve.tails().1.ln() - self.total.ln();
+        Ok(self.spline_moment(z, right, m)? + self.right_moment(right.0.ln(), log_tail, m)?)
+    }
+
+    fn spline_moment(self, low: Ratio, high: Ratio, m: f64) -> Result<f64> {
+        let mut sum = 0.;
+        for piece in self.expiry.spline(low, high) {
+            let mass = piece.checked_mass()?;
+            if mass > 0. {
+                let mean = Segment::displayed(piece).centered(Center::log(Ratio(1.)), |y| {
+                    (self.s * y - self.log_mean).exp()
+                })?;
+                sum += scaled_product(&[m, mass, mean], &[self.total]);
+            }
+        }
+        Ok(sum)
+    }
+
+    fn left_power_moment(self, m: f64) -> Result<f64> {
+        let curve = self.expiry.surface.curve(self.expiry.index);
+        let left = curve.breaks()[0];
+        let alpha = curve.tails().0;
+        let put = self.expiry.surface.resolve_zero(curve.put);
+        check_resolved(put)?;
+        // On the power wing E[X | Z <= left] = X(left) k / (k + s),
+        // where k = alpha - 1. A tiny k concentrates the mass near zero.
+        let log_mass = put.ln() + alpha.ln() - left.ln() - self.total.ln();
+        let log_mean = self.wing.log_end - (self.s / (alpha - 1.)).ln_1p();
+        Ok((log_mass + log_mean + m.ln()).exp())
+    }
+
+    fn lower_moment(self, z: Ratio, m: f64) -> Result<f64> {
+        let curve = self.expiry.surface.curve(self.expiry.index);
+        let grid = curve.breaks();
+        let (left, right) = (grid[0], grid[grid.len() - 1]);
+        let power = self.left_power_moment(m)?;
+        let body = self.spline_moment(Ratio(left), Ratio(z.0.min(right)), m)?;
+        if z.0 <= right {
+            return Ok(power + body);
+        }
+        let call = self.expiry.surface.resolve_zero(curve.right);
+        check_resolved(call)?;
+        if call == 0. {
+            return Ok(power + body);
+        }
+        let lambda = curve.tails().1;
+        let tail = bounded_exponential_moment(z.0 - right, lambda, call, m, self.total, |t| {
+            self.log_ratio(Ratio(right + t)).exp()
+        })?;
+        Ok(power + body + tail)
+    }
+
+    // Given Z > z, Z = z + Exp(1) / lambda. Use this same expression at
+    // the join and beyond it, even if the tail mass itself rounds to zero.
+    fn right_moment(self, log_z: f64, log_tail: f64, m: f64) -> Result<f64> {
+        if log_tail == f64::NEG_INFINITY {
+            return Ok(0.);
+        }
+        let lambda = self.expiry.surface.curve(self.expiry.index).tails().1;
+        let log_factor = log_exponential_moment(lambda.ln() + log_z, self.s)?;
+        let log_x = self.s * log_z - self.log_mean;
+        Ok((log_tail + log_x + m.ln() + log_factor).exp())
+    }
+
+    // Distribution and Greeks share the same joins and Jacobian.
     // Defer exponentiation until the caller has applied its native scale.
     fn point(self, x: Ratio, weight: DensityWeight, mass: f64) -> ContractedPoint {
         let log_x = x.0.ln();
@@ -308,6 +451,16 @@ impl<'a> Contraction<'a> {
         if log_x <= self.wing.log_end {
             // Reconstruct the log mass before alpha * put can round in the subnormal range.
             let put = self.expiry.surface.resolve_zero(curve.put);
+            if put < 0. || !put.is_finite() {
+                return ContractedPoint::Invalid(put);
+            }
+            if put == 0. {
+                return ContractedPoint::Wing(
+                    OptionKind::Put,
+                    f64::NEG_INFINITY,
+                    f64::NEG_INFINITY,
+                );
+            }
             let log_weight = put.ln() + curve.tails().0.ln() - grid[0].ln() - mass.ln();
             let tail = log_weight + self.wing.k * (log_x - self.wing.log_end);
             let density = self.wing.log_density(log_x, weight, log_weight);
@@ -326,7 +479,7 @@ impl<'a> Contraction<'a> {
             return ContractedPoint::Wing(OptionKind::Call, f64::NEG_INFINITY, f64::NEG_INFINITY);
         }
         let lambda = curve.tails().1;
-        let log_z = (log_x + self.log_mean) / self.s;
+        let log_z = self.log_z(log_x);
         let decay = if z.0.is_finite() {
             lambda * (z.0 - right)
         } else {
@@ -337,10 +490,64 @@ impl<'a> Contraction<'a> {
         let factor = match weight {
             DensityWeight::Unit => -log_x,
             DensityWeight::Ratio => 0.,
+            DensityWeight::SquaredRatio => log_x,
         };
         let log_density = log_tail + lambda.ln() + log_z + factor - self.s.ln();
         ContractedPoint::Wing(OptionKind::Call, log_tail, log_density)
     }
+}
+
+// Integrate the bounded part of the right wing directly. For short intervals
+// keep the width separate, even when lambda * width is subnormal. For long
+// intervals use exponential coordinates to resolve mass close to the join.
+fn bounded_exponential_moment(
+    width: f64,
+    lambda: f64,
+    call: f64,
+    m: f64,
+    total: f64,
+    value: impl Fn(f64) -> f64,
+) -> Result<f64> {
+    let decay = lambda * width;
+    if decay < 0.5 {
+        let mean = integration::integrate(|u| value(u * width) * (-decay * u).exp())?;
+        return Ok(scaled_product(
+            &[m, call, lambda, lambda, width, mean],
+            &[total],
+        ));
+    }
+    let mean = integration::exponential(decay, 1., |t| value(t / lambda))?;
+    let mass = -(-decay).exp_m1();
+    Ok(scaled_product(&[m, call, lambda, mass, mean], &[total]))
+}
+
+// Log of E[(1 + T/u)^s] for T ~ Exp(1), u = lambda*z and 0 < s < 1.
+fn log_exponential_moment(log_u: f64, s: f64) -> Result<f64> {
+    if log_u <= 0. {
+        // I = u^(-s) exp(u) Gamma(1+s, u). Subtract the alternating
+        // lower-gamma series where the upper gamma stays bounded away from zero.
+        let u = log_u.exp();
+        let a = 1. + s;
+        let mut series = 1. / a;
+        let mut term = 1.;
+        // The first omitted term is at most 1 / (19! * 20).
+        for n in 1..=18 {
+            let n = f64::from(n);
+            term *= -u / n;
+            series += term / (a + n);
+        }
+        let upper = libm::tgamma(a) - u.powf(a) * series;
+        return Ok(-s * log_u + (u.exp() * upper).ln());
+    }
+
+    // Integrate I - 1 to retain small corrections. Once 1/u is below
+    // machine precision the next term is negligible relative to s/u.
+    let inv_u = (-log_u).exp();
+    if inv_u <= f64::EPSILON {
+        return Ok((s * inv_u).ln_1p());
+    }
+    integration::exponential(f64::INFINITY, 1., |t| (s * (t * inv_u).ln_1p()).exp_m1())
+        .map(f64::ln_1p)
 }
 
 enum ContractedPoint {
@@ -1182,8 +1389,37 @@ mod tests {
     use super::PowerWing;
     use super::Ratio;
     use super::Segment;
+    use super::bounded_exponential_moment;
     use super::invert;
     use super::linear_quantile;
+    use super::log_exponential_moment;
+
+    #[test]
+    fn bounded_exponential_moment_agrees_at_half_decay() -> crate::Result<()> {
+        // With lambda = 2 the prefactors give unit mass before truncation.
+        // Integrate sqrt(1 + t/2) exp(-t) over [0, 1/2] by parts.
+        let at = |width| bounded_exponential_moment(width, 2., 0.25, 3., 1.5, |x| (1. + x).sqrt());
+        let edge = 0.25_f64;
+        let left = at(f64::from_bits(edge.to_bits() - 1))?;
+        let right = at(edge)?;
+        let expected = 1. - (-0.5_f64).exp() * 1.25_f64.sqrt()
+            + (std::f64::consts::PI / 8.).sqrt()
+                * 2_f64.exp()
+                * (libm::erfc(2_f64.sqrt()) - libm::erfc(2.5_f64.sqrt()));
+        approx::assert_relative_eq!(left, right, epsilon = 0., max_relative = 1e-14);
+        approx::assert_relative_eq!(right, expected, epsilon = 0., max_relative = 1e-14);
+        Ok(())
+    }
+
+    #[test]
+    fn exponential_moment_is_continuous_at_unit_decay() -> crate::Result<()> {
+        for s in [1e-17, 1e-6, 0.25, 0.5, 0.75, 1. - 1e-9] {
+            let series = log_exponential_moment(0., s)?.exp();
+            let integral = log_exponential_moment(f64::EPSILON, s)?.exp();
+            approx::assert_relative_eq!(series, integral, max_relative = 1e-13);
+        }
+        Ok(())
+    }
 
     #[test]
     fn power_piece_can_have_coincident_displayed_bounds() {
