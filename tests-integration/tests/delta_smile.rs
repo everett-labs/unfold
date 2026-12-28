@@ -18,9 +18,11 @@ use approx::assert_abs_diff_eq;
 use serde_json::Value;
 use serde_json::json;
 use tests_integration::TestResult;
+use tests_integration::assert_audit_passed;
 use tests_integration::load_fixture;
 use tests_integration::reference_call;
 use unfold_core::CarryQuery;
+use unfold_core::ContractSpec;
 use unfold_core::DeltaBasis;
 use unfold_core::DeltaBasis::DiscountedForward;
 use unfold_core::DeltaBasis::Forward;
@@ -28,10 +30,16 @@ use unfold_core::DeltaBasis::Spot;
 use unfold_core::DividendPolicy;
 use unfold_core::ErrorKind::InvalidInput;
 use unfold_core::ErrorKind::SolverFailure;
+use unfold_core::ExerciseStyle::European;
 use unfold_core::Expiry;
+use unfold_core::ExpiryQuotes;
+use unfold_core::InterpolatedExpiry;
+use unfold_core::OptionChain;
 use unfold_core::OptionKind;
 use unfold_core::OptionKind::Call;
 use unfold_core::OptionKind::Put;
+use unfold_core::PremiumStyle::FuturesStyle;
+use unfold_core::Quote;
 use unfold_core::Surface;
 use unfold_core::unfold;
 
@@ -367,6 +375,31 @@ fn extreme_calls_beyond_strict_iv_precision_are_unavailable() -> TestResult {
     Ok(())
 }
 
+fn check_nested_delta_round_trips(
+    e: InterpolatedExpiry<'_>,
+    joins: [f64; 4],
+    [left, right]: [f64; 2],
+) -> unfold_core::Result<()> {
+    let delta = |x: f64, iv: f64| {
+        let sign = if x < 1. { -1. } else { 1. };
+        let s = iv * e.maturity().sqrt();
+        sign * 0.5 * libm::erfc(sign * (x.ln() / s - 0.5 * s) / std::f64::consts::SQRT_2)
+    };
+    let near_joins = joins
+        .into_iter()
+        .flat_map(|j| [j * (1. - 1e-8), j * (1. + 1e-8)]);
+    for x in near_joins.chain([left, 0.95, 1.05, right]) {
+        let kind = if x < 1. { Put } else { Call };
+        let target = delta(x, e.iv(x * e.forward())?.unwrap());
+        let k = e.strike_for_delta(kind, target)?.unwrap();
+        let iv = e.iv_at_delta(kind, target)?.unwrap();
+        assert_eq!(e.iv(k)?, Some(iv));
+        assert_abs_diff_eq!(k / e.forward(), x, epsilon = 1e-10);
+        assert_abs_diff_eq!(delta(k / e.forward(), iv), target, epsilon = 1e-12);
+    }
+    Ok(())
+}
+
 #[test]
 fn blended_delta_round_trips_across_nested_snapshot_joins() -> TestResult {
     let mut wire = triangle()?;
@@ -393,24 +426,59 @@ fn blended_delta_round_trips_across_nested_snapshot_joins() -> TestResult {
     wire["expiries"].as_array_mut().unwrap().push(late);
     let surface = Surface::from_snapshot(serde_json::from_value(wire)?)?;
     let e = surface.interpolate_expiry(1.)?;
-    let delta = |x: f64, iv: f64| {
-        let sign = if x < 1. { -1. } else { 1. };
-        let s = iv * e.maturity().sqrt();
-        sign * 0.5 * libm::erfc(sign * (x.ln() / s - 0.5 * s) / std::f64::consts::SQRT_2)
-    };
-    let near_joins = [0.25, 0.5, 1.5, 1.75]
-        .into_iter()
-        .flat_map(|j| [j * (1. - 1e-8), j * (1. + 1e-8)]);
-    for x in near_joins.chain([0.2, 0.95, 1.05, 2.1]) {
-        let kind = if x < 1. { Put } else { Call };
-        let target = delta(x, e.iv(x * e.forward())?.unwrap());
-        let k = e.strike_for_delta(kind, target)?.unwrap();
-        let iv = e.iv_at_delta(kind, target)?.unwrap();
-        assert_eq!(e.iv(k)?, Some(iv));
-        assert_abs_diff_eq!(k / e.forward(), x, epsilon = 1e-10);
-        assert_abs_diff_eq!(delta(k / e.forward(), iv), target, epsilon = 1e-12);
-    }
+    check_nested_delta_round_trips(e, [0.25, 0.5, 1.5, 1.75], [0.2, 2.1])?;
     Ok(())
+}
+
+#[test]
+fn interpolated_delta_round_trips_across_nested_joins() -> unfold_core::Result<()> {
+    let expiry = |t, strikes: std::ops::RangeInclusive<i32>| {
+        let quotes = strikes
+            .step_by(5)
+            .map(|k| {
+                let k = f64::from(k);
+                let call = 100. * reference_call(k / 100., 0.3 * 0.3 * t);
+                if k < 100. {
+                    let put = call - (100. - k);
+                    Quote::put(k, put - 0.001, put + 0.001)
+                } else {
+                    Quote::call(k, call - 0.001, call + 0.001)
+                }
+            })
+            .collect();
+        let mut row = ExpiryQuotes::new(t, quotes);
+        row.public_forward = Some(100.);
+        row.delivery = Some("A".into());
+        row
+    };
+    let chain = OptionChain::new(
+        ContractSpec::linear_futures(European, FuturesStyle),
+        0.001,
+        vec![expiry(0.25, 75..=125), expiry(1.5, 45..=200)],
+    );
+    let fit = unfold(&chain)?;
+    assert_audit_passed(&fit);
+    let snapshot = json!(fit.surface.to_snapshot());
+    let rows = &snapshot["expiries"];
+    let joins = |i: usize| {
+        let knots = rows[i]["breakpoints"].as_array().unwrap();
+        (
+            knots[0].as_f64().unwrap(),
+            knots.last().unwrap().as_f64().unwrap(),
+        )
+    };
+    let (l, r) = joins(0);
+    let (outer_l, outer_r) = joins(1);
+    assert!(outer_l < l && r < outer_r, "{outer_l}, {l}, {r}, {outer_r}");
+    for key in ["left_tail_alpha", "right_tail_lambda"] {
+        assert!(
+            rows[0][key].as_f64().unwrap() > rows[1][key].as_f64().unwrap(),
+            "{key}: {rows}"
+        );
+    }
+
+    let e = fit.surface.interpolate_expiry(0.875)?;
+    check_nested_delta_round_trips(e, [outer_l, l, r, outer_r], [0.8 * outer_l, 1.2 * outer_r])
 }
 
 #[test]
