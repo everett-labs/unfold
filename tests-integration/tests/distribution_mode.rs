@@ -26,6 +26,7 @@ use tests_integration::snapshot::restore;
 use tests_integration::snapshot::triangle;
 use tests_integration::snapshot::triangle_pair;
 use unfold_core::Distribution;
+use unfold_core::OptionKind::Call;
 use unfold_core::Surface;
 
 fn normalized_at(surface: &Surface, t: f64) -> unfold_core::Result<Distribution<'_>> {
@@ -91,7 +92,17 @@ fn displayed_join_rounding_follows_density_ownership() -> unfold_core::Result<()
         row["controls"] = json!([1. - left + 1e-9, c1, c2, 2e-9, 1e-9, 0., 0.]);
     }
     let empty = restore(&value)?;
-    let height = normalized_at(&empty, t)?.density(left);
+    // At unit forward and discount, strike gamma gives the raw spline
+    // height at the exact join without a round trip through price units.
+    let mut unit = value.clone();
+    for row in rows(&mut unit) {
+        linear(row, 1., 1.);
+    }
+    let height = restore(&unit)?
+        .expiry(0)
+        .unwrap()
+        .dual_greeks(Call, left)?
+        .gamma;
     // Match the rising power and falling exponential to the spline peaks.
     let p = 2_f64.powi(-42);
     let width = right - 1.5;

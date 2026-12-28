@@ -490,7 +490,10 @@ class Distribution:
         """
 
     def density(self, value: float) -> float:
-        """Return the probability density per unit of this view's coordinate."""
+        """Return the probability density per unit of this view's coordinate.
+
+        Each fitted component is normalized by its total resolved mass before blending.
+        """
 
     def cdf(self, value: float) -> float:
         """Return the probability of finishing at or below value."""

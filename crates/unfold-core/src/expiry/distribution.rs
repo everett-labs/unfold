@@ -594,13 +594,17 @@ impl<'a> Mixture<'a> {
         }
         // Subnormal contributions may already have rounded in c.mass.
         // Scale both sums identically so full mass stays exact across gaps.
-        let mut sum = 0.;
-        let mut retained = 0.;
-        for (scale, e) in self.measure_components() {
-            sum += scale.apply(f(e), c.mass);
-            retained += scale.apply(e.raw_mass(c.low_x(), c.high_x()), c.mass);
-        }
-        sum / retained
+        let sum = self
+            .measure_components()
+            .map(|(scale, e)| scale.apply(f(e), c.mass))
+            .sum::<f64>();
+        sum / self.scaled_retained(c)
+    }
+
+    fn scaled_retained(self, c: Condition) -> f64 {
+        self.measure_components()
+            .map(|(scale, e)| scale.apply(e.raw_mass(c.low_x(), c.high_x()), c.mass))
+            .sum()
     }
 }
 
@@ -660,10 +664,10 @@ impl ComponentScale {
 /// describes the price of one coin in the quote currency. Probabilities use the
 /// quote currency's forward measure, assuming no discounting in coins.
 ///
-/// Density follows the fitted spline, treating negative knot values within
-/// the default shape tolerance (1e-6 in forward ratios) as zero. Probability and quantile queries
-/// integrate that density analytically, correcting for small deviations from unit mass due
-/// to solver tolerances.
+/// Density, probabilities and quantiles use the same unit-mass distribution.
+/// Each fitted component treats negative knot densities within the default
+/// shape tolerance (1e-6 in forward ratios) as zero and divides the density
+/// by its total resolved mass before blending.
 ///
 /// ```
 /// # fn example(expiry: unfold_core::Expiry<'_>) -> unfold_core::Result<()> {
@@ -887,7 +891,9 @@ impl<'a> Distribution<'a> {
         probs.iter().map(|&p| self.quantile(p)).collect()
     }
 
-    /// Fitted probability density per unit of the active coordinate.
+    /// Probability density per unit of the active coordinate. Integrating it
+    /// over an interval gives [`prob_between`](Self::prob_between), including
+    /// after conditioning.
     pub fn density(&self, value: f64) -> f64 {
         if value.is_nan() {
             return value;
@@ -906,14 +912,60 @@ impl<'a> Distribution<'a> {
     }
 
     fn mixture_density(&self, mix: Mixture<'a>, x: Ratio) -> f64 {
-        let density = match self.condition {
-            None => mix.distribution_sum(|e| e.density_at(x)),
-            Some(c) => mix.conditioned(c, |e| e.density_at(x)),
+        let mass = self.condition.map_or(1., |c| c.mass);
+        let (jacobian, forward) = match self.coordinate {
+            Coordinate::Price => (1., self.source.forward()),
+            Coordinate::Normalized => (1., 1.),
+            Coordinate::LogMoneyness => (x.0, 1.),
         };
-        match self.coordinate {
-            Coordinate::Price => density / self.source.forward(),
-            Coordinate::Normalized => density,
-            Coordinate::LogMoneyness => density * x.0,
+        let sum = |unit: f64| {
+            let mut rounded = false;
+            let mut occupied = false;
+            let mut density = 0.;
+            for (weight, e) in mix.distribution_components() {
+                // A fitted condition already stores the raw retained mass.
+                let scale = match (mix, self.condition) {
+                    (Mixture::Fitted(_), Some(_)) => ComponentScale::raw(weight),
+                    _ => ComponentScale::blended(weight, e),
+                };
+                // A failed fit can have nonpositive mass. Keep its signed
+                // density visible instead of reversing or erasing the defect.
+                let total = if scale.total > 0. && scale.total.is_finite() {
+                    scale.total
+                } else {
+                    1.
+                };
+                let y = e.density_at(x);
+                rounded |= self.condition.is_some() && scale.weighted(y).is_none();
+                if !y.is_normal() {
+                    if let Some((log_y, premium)) = e.log_wing_density(x, self.coordinate) {
+                        occupied = true;
+                        let log =
+                            log_y + weight.ln() - total.ln() - mass.ln() - forward.ln() - unit.ln();
+                        density += log.exp().copysign(premium);
+                        continue;
+                    }
+                    if y == 0. {
+                        continue;
+                    }
+                }
+                occupied = true;
+                density += scaled_product(&[weight, y, jacobian], &[total, mass, forward, unit]);
+            }
+            occupied.then(|| match self.condition {
+                Some(c) if rounded => density / mix.scaled_retained(c),
+                _ => density,
+            })
+        };
+        // Add tiny contributions before rounding to subnormal units.
+        match sum(1.) {
+            None => 0.,
+            Some(y) if matches!(mix, Mixture::Blended { .. }) && y.abs() < f64::MIN_POSITIVE => {
+                // Large signed contributions can cancel before rescaling overflows.
+                let wide = sum(f64::EPSILON).expect("same occupied components") * f64::EPSILON;
+                if wide.is_finite() { wide } else { y }
+            }
+            Some(y) => y,
         }
     }
 
@@ -1133,6 +1185,40 @@ impl<'a> Expiry<'a> {
             let i = grid[1..grid.len() - 1].partition_point(|&k| k <= x);
             let span = LinearDensity::new(self, i);
             span.value(x - grid[i], grid[i + 1] - x)
+        }
+    }
+
+    // A ratio density outside floating-point range may still be finite in
+    // the requested units. Keep the resolved premium for its sign.
+    fn log_wing_density(self, Ratio(x): Ratio, coordinate: Coordinate) -> Option<(f64, f64)> {
+        let curve = self.surface.curve(self.index);
+        let grid = curve.breaks();
+        let right = grid[grid.len() - 1];
+        let (alpha, rate) = curve.tails();
+        if x < grid[0] {
+            let put = self.surface.resolve_zero(curve.put);
+            if put == 0. {
+                return None;
+            }
+            let log_mass = put.abs().ln() + alpha.ln() - grid[0].ln();
+            let weight = match coordinate {
+                Coordinate::Normalized | Coordinate::Price => DensityWeight::Unit,
+                Coordinate::LogMoneyness => DensityWeight::Ratio,
+            };
+            let log_y = self.wing().log_density(x.ln(), weight, log_mass);
+            Some((log_y, put))
+        } else if x > right {
+            let call = self.surface.resolve_zero(curve.right);
+            (call != 0.).then(|| {
+                let log_y = call.abs().ln() + 2. * rate.ln() - rate * (x - right);
+                let log_y = match coordinate {
+                    Coordinate::Normalized | Coordinate::Price => log_y,
+                    Coordinate::LogMoneyness => log_y + x.ln(),
+                };
+                (log_y, call)
+            })
+        } else {
+            None
         }
     }
 

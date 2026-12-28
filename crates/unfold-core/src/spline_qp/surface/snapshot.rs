@@ -417,7 +417,10 @@ impl Surface {
             let distribution = expiry.distribution();
             let representable = |u: f64| {
                 let strike = u * forward;
-                strike > 0. && strike.is_finite() && (curve.density(u) / forward).is_finite()
+                strike > 0.
+                    && strike.is_finite()
+                    && (curve.density(u) / forward).is_finite()
+                    && (distribution.normalized().density(u) / forward).is_finite()
             };
             if !m.all_finite
                 || m.unbounded_negative_left_tail

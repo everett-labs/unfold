@@ -17,6 +17,7 @@
 use approx::assert_abs_diff_eq;
 use approx::assert_relative_eq;
 use serde_json::json;
+use tests_integration::snapshot::linear;
 use tests_integration::snapshot::restore;
 use tests_integration::snapshot::triangle_pair;
 use unfold_core::Moments;
@@ -84,13 +85,24 @@ fn unequal_masses_preserve_the_variance_clock_weights() -> unfold_core::Result<(
     let mass = blend(a.prob_between(0.6, 1.2), b.prob_between(0.6, 1.2));
     let p = blend(a.prob_between(0.6, x), b.prob_between(0.6, x)) / mass;
     // Both triangles are on their rising spans at x.
-    let density = blend(4. * (x - 0.5), 2. * (x - 0.4) / (1.3 * 0.5 * (1. + extra)));
-    assert_abs_diff_eq!(
-        d.density(x),
-        blend(a.density(x), b.density(x)),
-        epsilon = 1e-13
-    );
-    assert_abs_diff_eq!(full.density(x), density, epsilon = 1e-13);
+    let late_density = 2. * (x - 0.4) / (1.3 * 0.5 * (1. + extra));
+    let density = blend(4. * (x - 0.5), late_density);
+    assert_abs_diff_eq!(b.density(x), late_density, epsilon = 1e-13);
+    assert_abs_diff_eq!(d.density(x), density, epsilon = 1e-13);
+    for view in [b, d] {
+        let full = view.condition(..)?;
+        assert_eq!(view.density(x), full.density(x));
+        assert_eq!(
+            view.log_returns().density(x.ln()),
+            full.log_returns().density(x.ln())
+        );
+        // The midpoint rule is exact on this linear span.
+        assert_abs_diff_eq!(
+            view.density(x) * 0.1,
+            view.prob_between(x - 0.05, x + 0.05),
+            epsilon = 1e-13
+        );
+    }
     assert_abs_diff_eq!(band.cdf(x), p, epsilon = 1e-13);
     assert_abs_diff_eq!(band.prob_above(x), 1. - p, epsilon = 1e-13);
     assert_abs_diff_eq!(band.density(x), density / mass, epsilon = 1e-13);
@@ -133,6 +145,23 @@ fn subnormal_components_preserve_exact_conditional_mass() -> unfold_core::Result
 }
 
 #[test]
+fn tiny_component_densities_add_before_rounding_to_price_units() -> unfold_core::Result<()> {
+    let (mut value, t) = dyadic_triangle_pair();
+    // Each half-weighted wing has density 16 times the smallest positive
+    // float. Dividing by 48 too early rounds both contributions to zero.
+    let tiny = f64::from_bits(1);
+    for row in value["expiries"].as_array_mut().unwrap() {
+        linear(row, 48., 1.);
+        row["left_tail_put"] = json!(tiny);
+    }
+    let surface = restore(&value)?;
+    let d = surface.interpolate_expiry(2.5 * t)?.distribution();
+    assert_eq!(d.density(6.), tiny);
+    assert_eq!(d.condition(..)?.density(6.), tiny);
+    Ok(())
+}
+
+#[test]
 fn conditioning_recovers_a_remote_exponential_tail_after_weighting() -> unfold_core::Result<()> {
     let (mut value, t) = triangle_pair();
     let late = &mut value["expiries"][1];
@@ -151,6 +180,21 @@ fn conditioning_recovers_a_remote_exponential_tail_after_weighting() -> unfold_c
     let late = surface.expiry(1).unwrap().distribution().normalized();
     assert!(late.density(x) > 0., "{late:?}");
     assert_eq!(d.density(x), 0.);
+    // The log Jacobian makes this same contribution representable.
+    // Only one exponential remains, so its hazard is the known rate.
+    // Farther out, even the unweighted ratio density rounds to zero.
+    let far = x + 25. / rate;
+    assert_eq!(late.density(far), 0.);
+    for z in [x, far] {
+        let log_density = d.log_returns().density(z.ln());
+        assert_relative_eq!(
+            log_density,
+            (z * rate) * d.prob_above(z),
+            epsilon = 0.,
+            max_relative = 2e-6
+        );
+        assert_eq!(log_density, d.condition(..)?.log_returns().density(z.ln()));
+    }
     let tail = d.condition(low..)?;
     let decay = rate * (x - low);
     assert_relative_eq!(
@@ -182,7 +226,8 @@ fn conditioning_recovers_a_remote_exponential_tail_after_weighting() -> unfold_c
 fn rounded_clock_excludes_a_singular_wing_and_an_unrepresentable_tail() -> unfold_core::Result<()> {
     let (mut value, t) = triangle_pair();
     let late = &mut value["expiries"][1];
-    late["left_tail_alpha"] = json!(1.0001);
+    let alpha = 1.0001;
+    late["left_tail_alpha"] = json!(alpha);
     late["left_tail_put"] = json!(1e-8);
     late["right_tail_lambda"] = json!(1e-320);
     late["controls"][6] = json!(1e-9);
@@ -200,6 +245,15 @@ fn rounded_clock_excludes_a_singular_wing_and_an_unrepresentable_tail() -> unfol
     assert_eq!(
         last.distribution().normalized().density(tiny),
         f64::INFINITY
+    );
+    // For a power wing the log density is its exponent times the CDF,
+    // even when the corresponding ratio density has overflowed.
+    let wing = last.distribution().log_returns();
+    assert_relative_eq!(
+        wing.density(tiny.ln()),
+        (alpha - 1.) * wing.cdf(tiny.ln()),
+        epsilon = 0.,
+        max_relative = 1e-14
     );
     assert_eq!(b.density(tiny), a.density(tiny));
     for (expected, actual) in [(a, b), (a.condition(0.7..1.1)?, b.condition(0.7..1.1)?)] {
