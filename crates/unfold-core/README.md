@@ -37,7 +37,7 @@ unfold-core = "0.4"
 ```rust
 use unfold_core::ExerciseStyle::European;
 use unfold_core::OptionKind::{Call, Put};
-use unfold_core::{ContractSpec, ExpiryQuotes, OptionChain, Quote, unfold};
+use unfold_core::{ContractSpec, ExpectationOptions, ExpiryQuotes, OptionChain, Quote, unfold};
 
 fn main() -> unfold_core::Result<()> {
     let quotes = vec![
@@ -79,6 +79,11 @@ fn main() -> unfold_core::Result<()> {
         dist.quantile(0.50);                       // 99.51
         dist.mode()?;                              // 98.11
         dist.condition(..=90.0)?.mean()?;          // 85.56
+        dist.expectation(|s| (s - k).max(0.0))?;   // 2.91
+
+        let opts = ExpectationOptions { breaks: &[100.0, 105.0], ..Default::default() };
+        let spread = |s: f64| (s - 100.0).clamp(0.0, 5.0);
+        dist.expectation_with(opts, spread)?;      // value = 1.93
     }
 
     let short = fit.surface.interpolate_expiry(45.0 / 365.0)?;
@@ -93,7 +98,7 @@ Run [the example](https://github.com/everett-labs/unfold/blob/main/crates/unfold
 
 ## Documentation
 
-- [API reference on docs.rs][docs-url] — `ContractSpec`, `RatePoint`, `DeclaredDividend`, `DeltaBasis`, `DeltaPoint`, `BlackGreeks`, `SurfaceGreeks`, `DualGreeks`, `ModelFreeVariance`, `Distribution`, `CarryCurve`, `CalibrationConfidence`, `SurfaceSnapshot`, `FitConfig`, `Engine::fit_anchored`, `audit_surface`, and `score_quotes`.
+- [API reference on docs.rs][docs-url] — `ContractSpec`, `RatePoint`, `DeclaredDividend`, `DeltaBasis`, `DeltaPoint`, `BlackGreeks`, `SurfaceGreeks`, `DualGreeks`, `ModelFreeVariance`, `Distribution`, `ExpectationOptions`, `ExpectationEstimate`, `CarryCurve`, `CalibrationConfidence`, `SurfaceSnapshot`, `FitConfig`, `Engine::fit_anchored`, `audit_surface`, and `score_quotes`.
 - [Project overview on GitHub](https://github.com/everett-labs/unfold) — supported contracts, carry and dividends across expiries, and how Unfold works.
 - Other languages — [`unfold-py`](https://pypi.org/project/unfold-py/) (Python) and [`@everett-labs/unfold-js`](https://www.npmjs.com/package/@everett-labs/unfold-js) (JavaScript / TypeScript).
 
