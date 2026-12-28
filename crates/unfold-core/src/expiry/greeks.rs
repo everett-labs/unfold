@@ -17,11 +17,17 @@
 use exn::bail;
 
 use super::DeltaBasis;
+use super::Expiry;
+use super::Ratio;
+use super::Source;
 use crate::OptionKind;
+use crate::OptionKind::Call;
+use crate::OptionKind::Put;
 use crate::Result;
 use crate::Surface;
 use crate::UnfoldError;
 use crate::black::GreekScale;
+use crate::black::scaled_product;
 use crate::validation::positive;
 
 /// Analytic European-equivalent Black/BSM Greeks evaluated at the strict `iv(strike)`.
@@ -110,4 +116,146 @@ pub(super) fn black(
         bail!(UnfoldError::solver_failure("non-finite Black Greek"));
     }
     Ok(g)
+}
+
+/// First and second strike derivatives of [`european_price`](super::Expiry::european_price)
+/// in native contract premium units (`delta`: premium per strike, `gamma`: premium per
+/// strike squared — quote currency for linear contracts, underlying coin units for
+/// inverse contracts). Independent of [`DeltaBasis`].
+///
+/// Uses the same numerical tolerance resolution as the terminal distribution.
+/// Away from tolerance clipping or join residuals, it matches finite differences
+/// of `european_price`.
+#[derive(Debug, Clone, Copy, PartialEq, serde::Serialize)]
+pub struct DualGreeks {
+    pub delta: f64,
+    pub gamma: f64,
+}
+
+pub(super) fn dual(
+    source: Source<'_>,
+    kind: OptionKind,
+    strike: f64,
+    prepaid: Option<f64>,
+) -> Result<DualGreeks> {
+    let forward = source.forward();
+    let x = Ratio::from_positive_strike(strike, forward)?;
+    let scale = StrikeScale {
+        kind,
+        forward,
+        premium: source.premium_scale(prepaid),
+        weight: 1.,
+    };
+    let g = match source {
+        Source::Mixture(mix) => {
+            let mut sum = DualGreeks {
+                delta: 0.,
+                gamma: 0.,
+            };
+            for (weight, e) in mix.components().filter(|(w, _)| *w != 0.) {
+                let g = StrikeScale { weight, ..scale }.fitted(e, x)?;
+                sum.delta += g.delta;
+                sum.gamma += g.gamma;
+            }
+            sum
+        }
+        Source::Contracted(c) => c.scaled_dual(x, scale)?,
+    };
+    if !g.delta.is_finite() || !g.gamma.is_finite() {
+        bail!(UnfoldError::solver_failure("non-finite dual Greek"));
+    }
+    Ok(g)
+}
+
+// Keep the mixture weight separate: even weight * premium can underflow.
+#[derive(Clone, Copy)]
+pub(super) struct StrikeScale {
+    pub(super) kind: OptionKind,
+    pub(super) premium: f64,
+    forward: f64,
+    weight: f64,
+}
+
+impl StrikeScale {
+    fn wing(self, side: OptionKind, magnitude: f64, gamma: f64) -> DualGreeks {
+        let unit = scaled_product(&[self.weight, self.premium], &[self.forward]);
+        let delta = match (side, self.kind) {
+            (Put, Put) => magnitude,
+            (Put, Call) => magnitude - unit,
+            (Call, Call) => -magnitude,
+            (Call, Put) => unit - magnitude,
+        };
+        DualGreeks { delta, gamma }
+    }
+
+    pub(super) fn log_wing(self, side: OptionKind, slope: f64, density: f64) -> DualGreeks {
+        let f = self.forward.ln();
+        let log_unit = self.weight.ln() + (self.premium.ln() - f);
+        let gamma = (density + log_unit - f).exp();
+        self.wing(side, (slope + log_unit).exp(), gamma)
+    }
+
+    fn fitted(self, e: Expiry<'_>, ratio: Ratio) -> Result<DualGreeks> {
+        let x = ratio.0;
+        let curve = e.surface.curve(e.index);
+        let grid = curve.breaks();
+        let left = grid[0];
+        let right = grid[grid.len() - 1];
+        let (alpha, lambda) = curve.tails();
+        let (w, p, f) = (self.weight, self.premium, self.forward);
+        if x < left {
+            let put = e.surface.resolve_zero(curve.put);
+            check_resolved(put)?;
+            if put == 0. {
+                return Ok(self.wing(Put, 0., 0.));
+            }
+            // Keep the distance accurate both near the join and for subnormal x / left.
+            let distance = if x > left * 0.5 {
+                ((x - left) / left).ln_1p()
+            } else {
+                x.ln() - left.ln()
+            };
+            let base = put.ln() + alpha.ln() - left.ln();
+            let slope = base + (alpha - 1.) * distance;
+            let density = base + (alpha - 1.).ln() - left.ln() + (alpha - 2.) * distance;
+            return Ok(self.log_wing(Put, slope, density));
+        }
+        if x > right {
+            let call = e.surface.resolve_zero(curve.right);
+            check_resolved(call)?;
+            if call == 0. {
+                return Ok(self.wing(Call, 0., 0.));
+            }
+            let decay = lambda * (x - right);
+            let c = call * (-decay).exp();
+            if c.is_normal() && lambda.is_finite() {
+                let magnitude = scaled_product(&[w, p, lambda, c], &[f]);
+                let gamma = scaled_product(&[w, p, lambda, lambda, c], &[f, f]);
+                return Ok(self.wing(Call, magnitude, gamma));
+            }
+            let log_c = call.ln() - decay;
+            return Ok(self.log_wing(Call, log_c + lambda.ln(), log_c + 2. * lambda.ln()));
+        }
+
+        // Both joins belong to the spline. Its slope is independent of total mass.
+        let density = e.density_at(ratio);
+        check_resolved(density)?;
+        let slope = match self.kind {
+            Call => curve.slope(x),
+            Put => curve.slope(x) + 1.,
+        };
+        Ok(DualGreeks {
+            delta: scaled_product(&[w, p, slope], &[f]),
+            gamma: scaled_product(&[w, p, density], &[f, f]),
+        })
+    }
+}
+
+pub(super) fn check_resolved(value: f64) -> Result<()> {
+    if !value.is_finite() || value < 0. {
+        bail!(UnfoldError::solver_failure(
+            "invalid density or wing premium"
+        ));
+    }
+    Ok(())
 }

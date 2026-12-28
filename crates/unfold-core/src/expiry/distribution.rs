@@ -35,9 +35,14 @@ use super::Expiry;
 use super::Mixture;
 use super::Ratio;
 use super::Source;
+use super::greeks::DualGreeks;
+use super::greeks::StrikeScale;
+use super::greeks::check_resolved;
+use crate::OptionKind;
 use crate::Result;
 use crate::UnfoldError;
 use crate::audit::DEFAULT_SHAPE_TOLERANCE;
+use crate::black::scaled_product;
 
 /// Differentiation amplifies small price errors. Use the same boundary
 /// as the shape audit for knot densities, before any interpolation or
@@ -117,7 +122,23 @@ pub(super) struct PowerWing {
     weight: f64,
 }
 
+// The log-return coordinate needs x f(x) instead of f(x).
+#[derive(Clone, Copy)]
+enum DensityWeight {
+    Unit,
+    Ratio,
+}
+
 impl PowerWing {
+    fn log_density(self, log_x: f64, weight: DensityWeight, log_weight: f64) -> f64 {
+        let distance = log_x - self.log_end;
+        let power = match weight {
+            DensityWeight::Unit => (self.k - 1.) * distance - self.log_end,
+            DensityWeight::Ratio => self.k * distance,
+        };
+        log_weight + self.k.ln() + power
+    }
+
     fn below_log(self, log_x: f64) -> f64 {
         if log_x == f64::NEG_INFINITY {
             return 0.;
@@ -232,37 +253,101 @@ impl<'a> Contraction<'a> {
     }
 
     fn density(self, x: Ratio, coordinate: Coordinate, condition: Option<Condition>) -> f64 {
-        let density = self.density_at(x, coordinate) / condition.map_or(self.total, |c| c.mass);
+        let weight = match coordinate {
+            Coordinate::Normalized | Coordinate::Price => DensityWeight::Unit,
+            Coordinate::LogMoneyness => DensityWeight::Ratio,
+        };
+        let mass = condition.map_or(self.total, |c| c.mass);
+        let density = match self.point(x, weight, mass) {
+            ContractedPoint::Wing(_, _, log_density) => log_density.exp(),
+            ContractedPoint::Spline(z) => {
+                let density = self.expiry.density_at(z);
+                match weight {
+                    DensityWeight::Unit => scaled_product(&[density, z.0], &[x.0, self.s, mass]),
+                    DensityWeight::Ratio => scaled_product(&[density, z.0], &[self.s, mass]),
+                }
+            }
+            ContractedPoint::Invalid(value) => value,
+        };
         match coordinate {
             Coordinate::Price => density / self.forward,
             _ => density,
         }
     }
 
-    fn density_at(self, x: Ratio, coordinate: Coordinate) -> f64 {
-        let log_x = x.0.ln();
-        if log_x <= self.wing.log_end {
-            let PowerWing {
-                log_end, k, weight, ..
-            } = self.wing;
-            if weight == 0. {
-                return 0.;
+    pub(super) fn scaled_dual(self, x: Ratio, scale: StrikeScale) -> Result<DualGreeks> {
+        match self.point(x, DensityWeight::Unit, self.total) {
+            ContractedPoint::Wing(side, tail, density) => Ok(scale.log_wing(side, tail, density)),
+            ContractedPoint::Spline(z) => {
+                let density = self.expiry.density_at(z);
+                check_resolved(density)?;
+                let tails = self.expiry.tails(z);
+                let slope = match scale.kind {
+                    OptionKind::Call => -tails.above,
+                    OptionKind::Put => tails.below,
+                };
+                let (p, f) = (scale.premium, self.forward);
+                let gamma = scaled_product(&[p, density, z.0], &[f, f, x.0, self.s, self.total]);
+                Ok(DualGreeks {
+                    delta: scaled_product(&[p, slope], &[f]),
+                    gamma,
+                })
             }
-            if coordinate == Coordinate::LogMoneyness {
-                return weight * k * (k * (log_x - log_end)).exp();
-            }
-            return weight * k * ((k - 1.) * (log_x - log_end) - log_end).exp();
-        }
-        let z = self.spline_bound(x);
-        if !z.0.is_finite() {
-            return 0.;
-        }
-        let density = self.expiry.density_at(z) * z.0 / self.s;
-        match coordinate {
-            Coordinate::LogMoneyness => density,
-            _ => density / x.0,
+            ContractedPoint::Invalid(_) => bail!(UnfoldError::solver_failure(
+                "invalid contracted wing premium"
+            )),
         }
     }
+
+    // Distribution and strike derivatives share the same joins and Jacobian.
+    // Defer exponentiation until the caller has applied its native scale.
+    fn point(self, x: Ratio, weight: DensityWeight, mass: f64) -> ContractedPoint {
+        let log_x = x.0.ln();
+        let curve = self.expiry.surface.curve(self.expiry.index);
+        let grid = curve.breaks();
+        if log_x <= self.wing.log_end {
+            // Reconstruct the log mass before alpha * put can round in the subnormal range.
+            let put = self.expiry.surface.resolve_zero(curve.put);
+            let log_weight = put.ln() + curve.tails().0.ln() - grid[0].ln() - mass.ln();
+            let tail = log_weight + self.wing.k * (log_x - self.wing.log_end);
+            let density = self.wing.log_density(log_x, weight, log_weight);
+            return ContractedPoint::Wing(OptionKind::Put, tail, density);
+        }
+        let z = self.spline_bound(x);
+        let right = grid[grid.len() - 1];
+        if z.0 <= right {
+            return ContractedPoint::Spline(z);
+        }
+        let call = self.expiry.surface.resolve_zero(curve.right);
+        if call < 0. || !call.is_finite() {
+            return ContractedPoint::Invalid(call);
+        }
+        if call == 0. {
+            return ContractedPoint::Wing(OptionKind::Call, f64::NEG_INFINITY, f64::NEG_INFINITY);
+        }
+        let lambda = curve.tails().1;
+        let log_z = (log_x + self.log_mean) / self.s;
+        let decay = if z.0.is_finite() {
+            lambda * (z.0 - right)
+        } else {
+            // The inverse map can overflow even when lambda * z is small.
+            (lambda.ln() + log_z).exp() * (1. - right * (-log_z).exp())
+        };
+        let log_tail = call.ln() - decay + lambda.ln() - mass.ln();
+        let factor = match weight {
+            DensityWeight::Unit => -log_x,
+            DensityWeight::Ratio => 0.,
+        };
+        let log_density = log_tail + lambda.ln() + log_z + factor - self.s.ln();
+        ContractedPoint::Wing(OptionKind::Call, log_tail, log_density)
+    }
+}
+
+enum ContractedPoint {
+    Spline(Ratio),
+    // Option side, log tail mass, log density.
+    Wing(OptionKind, f64, f64),
+    Invalid(f64),
 }
 
 /// Risk-neutral distribution of the terminal underlying price for one expiry.
@@ -701,7 +786,7 @@ impl<'a> Expiry<'a> {
         spans.chain(exponential)
     }
 
-    fn density_at(self, Ratio(x): Ratio) -> f64 {
+    pub(super) fn density_at(self, Ratio(x): Ratio) -> f64 {
         let surface = self.surface;
         let curve = surface.curve(self.index);
         let grid = curve.breaks();
