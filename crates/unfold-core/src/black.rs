@@ -38,6 +38,107 @@ pub(crate) fn norm_cdf(x: f64) -> f64 {
     0.5 * libm::erfc(-x * FRAC_1_SQRT_2)
 }
 
+/// Scaled complementary error function for nonnegative arguments.
+fn erfcx(x: f64) -> f64 {
+    if x < 3. {
+        let square = x * x;
+        return square.exp() * libm::erfc(x) * x.mul_add(x, -square).exp();
+    }
+    // Laplace's continued fraction, evaluated backwards. Forming x² or
+    // multiplying by sqrt(pi) in the denominator could overflow.
+    let mut tail = 0.;
+    for n in (1..=48).rev() {
+        tail = (0.5 * f64::from(n)) / (x + tail);
+    }
+    (1. / PI.sqrt()) / (x + tail)
+}
+
+/// Inverse standard normal CDF for 0 < p < 1.
+pub(crate) fn norm_cdf_inv(p: f64) -> f64 {
+    if p == 0.5 {
+        return 0.;
+    }
+    let tail = p.min(1. - p);
+    let log_p = tail.ln();
+    let t = (-2. * log_p).sqrt();
+    // Abramowitz & Stegun 26.2.23, then Halley iterations on the smaller tail.
+    let mut x = t
+        - (2.515517 + t * (0.802853 + t * 0.010328))
+            / (1. + t * (1.432788 + t * (0.189269 + t * 0.001308)));
+    for _ in 0..3 {
+        let step = if tail < f64::MIN_POSITIVE {
+            // Newton on log Phi(-x) avoids a quantized subnormal residual.
+            let scaled = 0.5 * erfcx(x * FRAC_1_SQRT_2);
+            ((-0.5 * x).mul_add(x, -log_p) + scaled.ln()) * scaled / INV_SQRT_2PI
+        } else {
+            let residual = if tail > 0.25 {
+                // Preserve the displacement from half down to its last bit.
+                (0.5 - tail) - 0.5 * libm::erf(x * FRAC_1_SQRT_2)
+            } else {
+                norm_cdf(-x) - tail
+            };
+            let newton = residual / norm_pdf(x);
+            newton / (1. - 0.5 * x * newton)
+        };
+        x += step;
+    }
+    if p < 0.5 { -x } else { x }
+}
+
+pub(crate) fn black_forward_delta(kind: OptionKind, x: f64, s: f64) -> f64 {
+    let sign = if kind == OptionKind::Call { 1. } else { -1. };
+    black_slopes(sign, x, s).0
+}
+
+/// R(a) - R(a+s) for small s or large a, where R(a) = Phi(-a) / phi(a).
+fn mills_difference(a: f64, s: f64) -> f64 {
+    if a >= 4. {
+        // Difference the two continued fractions before rounding their values.
+        // Each level has the form 1 / (a + n * next).
+        let (mut left, mut right, mut diff) = (0., 0., 0.);
+        for n in (1..=48).rev() {
+            let n = f64::from(n);
+            left = 1. / (a + n * left);
+            right = 1. / (a + s + n * right);
+            diff = (s - n * diff) * left * right;
+        }
+        return diff;
+    }
+    // Taylor coefficients from R' = a R - 1. Here -s/2 <= a < 4.
+    let mut prev = norm_cdf(-a) / norm_pdf(a);
+    let mut term = s * a.mul_add(prev, -1.);
+    let mut sum = term;
+    for n in 2..=14 {
+        let next = s * (a * term + s * prev) / f64::from(n);
+        (prev, term) = (term, next);
+        sum += term;
+    }
+    -sum
+}
+
+/// OTM premium at fixed d1 = z and standard deviation s >= 0.
+/// The scaled tail equals exp(k) Phi(-|d2|), even when exp(k) overflows.
+pub(crate) fn black_otm_price_at_fixed_d1(z: f64, s: f64) -> f64 {
+    if s == 0. {
+        return 0.;
+    }
+    let k = s * (0.5 * s - z);
+    // For closely spaced tails factor out phi(z) before differencing.
+    // This also avoids subtracting rounded subnormal probabilities.
+    let a = if k >= 0. { -z } else { z - s };
+    if s < 0.1 || a >= 4. {
+        return norm_pdf(z) * mills_difference(a, s);
+    }
+    let scaled = 0.5 * (-0.5 * z * z).exp() * erfcx((s - z).abs() * FRAC_1_SQRT_2);
+    if k >= 0. {
+        norm_cdf(z) - scaled
+    } else if s <= z {
+        scaled - norm_cdf(-z)
+    } else {
+        k.exp() - scaled - norm_cdf(-z)
+    }
+}
+
 struct BlackTerms {
     d1: f64,
     d2: f64,
@@ -213,6 +314,44 @@ mod tests {
     use approx::abs_diff_eq;
 
     use super::*;
+
+    #[test]
+    fn scaled_erfc_preserves_relative_accuracy_into_the_asymptotic_tail() {
+        assert!((erfcx(3.) / 0.17900115118138996 - 1.).abs() < 5e-16);
+        assert!((erfcx(1e150) / 5.641895835477563e-151 - 1.).abs() < 5e-16);
+        assert!(erfcx(f64::MAX) > 0.);
+    }
+
+    #[test]
+    fn normal_quantile_resolves_central_and_subnormal_probabilities() {
+        let p = f64::from_bits(0.5_f64.to_bits() - 1);
+        // The first neglected term of the inverse CDF is cubic in p - 1/2.
+        let expected = (p - 0.5) * (2. * PI).sqrt();
+        assert!((norm_cdf_inv(p) / expected - 1.).abs() <= f64::EPSILON);
+        for p in [0.9, 0.5, 0.1, 1e-50, 1e-300, 1e-315, f64::from_bits(1)] {
+            let z = norm_cdf_inv(p);
+            assert!((norm_cdf(z) / p - 1.).abs() < 5e-13, "p={p}, z={z}");
+        }
+    }
+
+    #[test]
+    fn fixed_d1_premiums_resolve_both_put_branches_and_tiny_widths() {
+        // Direct high-precision evaluations of the Black CDF differences.
+        for (z, s, expected) in [
+            (-10., 1e-12, 7.474560254588601e-37),
+            (-2., 1e-9, 8.490702613945274e-12),
+            (0., 1e-6, 3.9894203040156567e-7),
+            (2., 1e-4, 8.490991062238884e-7),
+            (10., 1e-9, 7.474560255315792e-34),
+            (-2., 0.2, 0.0015896193420728358),
+            (2., 0.2, 0.001821226713835877),
+            (2., 3., 0.1649792559821348),
+            (2., 50., 0.9761255438147285),
+        ] {
+            let price = black_otm_price_at_fixed_d1(z, s);
+            assert!((price / expected - 1.).abs() < 1e-13, "z={z}, s={s}");
+        }
+    }
 
     // Evaluate the call directly on both wings, independently of BlackTerms.
     fn reference_call(x: f64, s: f64) -> f64 {

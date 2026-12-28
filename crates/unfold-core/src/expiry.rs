@@ -14,11 +14,14 @@
 
 //! Borrowed views of fitted expiries.
 
+mod delta;
 mod distribution;
 mod pricer;
 
 use std::fmt;
 
+pub use delta::DeltaBasis;
+pub use delta::DeltaPoint;
 pub(crate) use distribution::Cumulative;
 pub use distribution::Distribution;
 pub use distribution::ModelFreeVariance;
@@ -270,6 +273,56 @@ impl<'a> Expiry<'a> {
     /// Strict implied volatility at the forward strike.
     pub fn atm_iv(&self) -> Option<f64> {
         self.surface.iv_at_ratio(self.index, 1.0)
+    }
+
+    /// [`Self::smile_at_delta_with`] using undiscounted Black forward delta.
+    pub fn smile_at_delta(&self, kind: OptionKind, delta: f64) -> Result<Option<DeltaPoint>> {
+        self.smile_at_delta_with(kind, delta, DeltaBasis::Forward)
+    }
+
+    /// Resolve a signed Black delta using strict European-equivalent [IV](Self::iv).
+    /// Calls require positive and puts negative delta, with magnitude below the
+    /// [basis](DeltaBasis) multiplier. Returns `None` for unavailable strikes or IV.
+    /// Invalid inputs or unsupported bases return [`InvalidInput`](crate::ErrorKind::InvalidInput).
+    /// Ambiguity or failed convergence returns [`SolverFailure`](crate::ErrorKind::SolverFailure).
+    pub fn smile_at_delta_with(
+        &self,
+        kind: OptionKind,
+        delta: f64,
+        basis: DeltaBasis,
+    ) -> Result<Option<DeltaPoint>> {
+        delta::resolve(*self, kind, delta, basis)
+    }
+
+    /// Strike from [`Self::smile_at_delta`].
+    pub fn strike_for_delta(&self, kind: OptionKind, delta: f64) -> Result<Option<f64>> {
+        Ok(self.smile_at_delta(kind, delta)?.map(|p| p.strike))
+    }
+
+    /// Strike from [`Self::smile_at_delta_with`].
+    pub fn strike_for_delta_with(
+        &self,
+        kind: OptionKind,
+        delta: f64,
+        basis: DeltaBasis,
+    ) -> Result<Option<f64>> {
+        let point = self.smile_at_delta_with(kind, delta, basis)?;
+        Ok(point.map(|p| p.strike))
+    }
+
+    /// Strict IV from [`Self::smile_at_delta`].
+    pub fn iv_at_delta(&self, kind: OptionKind, delta: f64) -> Result<Option<f64>> {
+        Ok(self.smile_at_delta(kind, delta)?.map(|p| p.iv))
+    }
+
+    /// Strict IV from [`Self::smile_at_delta_with`].
+    pub fn iv_at_delta_with(
+        &self,
+        kind: OptionKind,
+        delta: f64,
+        basis: DeltaBasis,
+    ) -> Result<Option<f64>> {
+        Ok(self.smile_at_delta_with(kind, delta, basis)?.map(|p| p.iv))
     }
 
     /// Total implied variance to expiry, `iv(strike)² × maturity`.
