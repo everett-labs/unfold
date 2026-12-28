@@ -368,6 +368,52 @@ fn extreme_calls_beyond_strict_iv_precision_are_unavailable() -> TestResult {
 }
 
 #[test]
+fn blended_delta_round_trips_across_nested_snapshot_joins() -> TestResult {
+    let mut wire = triangle()?;
+    wire["spec"]["underlying"] = json!("futures");
+    wire["spot"] = Value::Null;
+    let early = &mut wire["expiries"][0];
+    early["delivery"] = json!("A");
+    early["dividend_pv_step"] = Value::Null;
+    let mut late = early.clone();
+    // Lift both triangular call curves so neither wing has zero time value.
+    let narrow = [0.5, 5. / 12., 0.25, 0., 0., 0., 0.];
+    early["breakpoints"] = json!([0.5, 0.75, 1., 1.25, 1.5]);
+    early["controls"] = json!(narrow.map(|c| c + 1e-7));
+    early["left_tail_put"] = json!(1e-7);
+    early["left_tail_alpha"] = json!(4.);
+    early["right_tail_lambda"] = json!(8.);
+    // A small positive slope on the last span requires a search where
+    // the early curve is already exponential and the late one is cubic.
+    let wide = [0.75, 2. / 3., 5. / 12., 0., 0., 0., 1e-8];
+    late["label"] = json!("later");
+    late["maturity"] = json!(1.5);
+    late["controls"] = json!(wide.map(|c| c + 1e-6));
+    late["left_tail_put"] = json!(1e-6);
+    wire["expiries"].as_array_mut().unwrap().push(late);
+    let surface = Surface::from_snapshot(serde_json::from_value(wire)?)?;
+    let e = surface.interpolate_expiry(1.)?;
+    let delta = |x: f64, iv: f64| {
+        let sign = if x < 1. { -1. } else { 1. };
+        let s = iv * e.maturity().sqrt();
+        sign * 0.5 * libm::erfc(sign * (x.ln() / s - 0.5 * s) / std::f64::consts::SQRT_2)
+    };
+    let near_joins = [0.25, 0.5, 1.5, 1.75]
+        .into_iter()
+        .flat_map(|j| [j * (1. - 1e-8), j * (1. + 1e-8)]);
+    for x in near_joins.chain([0.2, 0.95, 1.05, 2.1]) {
+        let kind = if x < 1. { Put } else { Call };
+        let target = delta(x, e.iv(x * e.forward())?.unwrap());
+        let k = e.strike_for_delta(kind, target)?.unwrap();
+        let iv = e.iv_at_delta(kind, target)?.unwrap();
+        assert_eq!(e.iv(k)?, Some(iv));
+        assert_abs_diff_eq!(k / e.forward(), x, epsilon = 1e-10);
+        assert_abs_diff_eq!(delta(k / e.forward(), iv), target, epsilon = 1e-12);
+    }
+    Ok(())
+}
+
+#[test]
 fn blended_smile_finds_three_roots_with_different_interior_knots() -> TestResult {
     let mut wire = triangle()?;
     let lo = &mut wire["expiries"][0];

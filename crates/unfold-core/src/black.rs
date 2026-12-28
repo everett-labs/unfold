@@ -41,7 +41,7 @@ pub(crate) fn norm_cdf(x: f64) -> f64 {
 }
 
 /// Scaled complementary error function for nonnegative arguments.
-fn erfcx(x: f64) -> f64 {
+pub(crate) fn erfcx(x: f64) -> f64 {
     if x < 3. {
         let square = x * x;
         return square.exp() * libm::erfc(x) * x.mul_add(x, -square).exp();

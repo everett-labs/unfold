@@ -179,81 +179,269 @@ impl<'a> Mixture<'a> {
     // Match the one-sided limit of the full call, including negative component wings.
     fn wing_limit(self, j: f64) -> f64 {
         let intrinsic = (1. - j).max(0.);
-        let call = self.blend(|e| {
-            let curve = e.surface.curve(e.index);
-            let wing = if j < 1. { curve.put } else { curve.right };
-            intrinsic + wing
-        });
+        let call: f64 = self
+            .active()
+            .map(|(w, curve)| {
+                let grid = curve.breaks();
+                let price = if j == grid[0] {
+                    intrinsic + curve.put
+                } else if j == *grid.last().unwrap() {
+                    curve.right
+                } else {
+                    curve.call(j)
+                };
+                w * price
+            })
+            .sum();
         (call - intrinsic).max(0.)
     }
 
-    // Components of one delivery share the outer joins and tail exponents.
-    fn joins(self) -> [f64; 2] {
-        let grid = self.active().next().unwrap().1.breaks();
-        [grid[0], grid[grid.len() - 1]]
+    fn joins(self) -> Vec<f64> {
+        let mut joins = self
+            .active()
+            .flat_map(|(_, c)| {
+                let grid = c.breaks();
+                [grid[0], *grid.last().unwrap()]
+            })
+            .collect::<Vec<_>>();
+        joins.sort_unstable_by(f64::total_cmp);
+        joins.dedup();
+        joins
     }
 }
 
-// On the power tail c' increases, so G for d2 < 0 strictly decreases.
-// The other branch has 1 + c' >= 0 throughout.
-fn left_tail_cut(mix: Mixture<'_>, z: f64) -> Option<f64> {
-    if z <= 0. {
-        return None;
+// On each branch q = |d2| = sqrt(z² + 2 ln x). For the price residual H,
+// G = H'/(x q) = N + (1 + c') for d2 > 0, N - c' otherwise, where
+// N = phi(q)/q - Phi(-q) > 0. Thus only slopes outside [-1, 0] need cuts.
+// Keep the normal term and its derivatives in logs: both the normal and
+// the analytic wing can underflow at the same strike.
+fn log_normal(q: f64) -> f64 {
+    let mills =
+        (std::f64::consts::PI / 2.).sqrt() * black::erfcx(q * std::f64::consts::FRAC_1_SQRT_2);
+    black::norm_pdf(0.).ln() - 0.5 * q * q - q.ln() + (-q * mills).ln_1p()
+}
+
+// log(-x N') = log(phi(q)/q³).
+fn log_weight(q: f64) -> f64 {
+    black::norm_pdf(0.).ln() - 0.5 * q * q - 3. * q.ln()
+}
+
+// Only signs matter for bisection. Factor out the largest magnitude
+// before adding terms a * exp(b), including the singular limit at q = 0.
+fn scaled_sum<const N: usize>(terms: [(f64, f64); N]) -> f64 {
+    let logs = terms.map(|(a, b)| a.abs().ln() + b);
+    let peak = logs.into_iter().fold(f64::NEG_INFINITY, f64::max);
+    if peak == f64::NEG_INFINITY {
+        return 0.;
     }
-    let (_, curve) = mix.active().next()?;
-    let left = curve.breaks()[0];
-    let (alpha, _) = curve.tails();
-    let scale = mix.blend(|e| alpha * e.surface.curve(e.index).put / left);
-    if scale <= 1. {
-        return None;
+    logs.into_iter()
+        .zip(terms)
+        .map(|(log, (a, _))| {
+            let size = if log == peak { 1. } else { (log - peak).exp() };
+            size.copysign(a)
+        })
+        .sum()
+}
+
+#[derive(Clone, Copy)]
+struct Power {
+    join: f64,
+    alpha: f64,
+    put: f64,
+}
+
+impl Power {
+    fn new(curve: &Curve) -> Self {
+        Self {
+            join: curve.breaks()[0],
+            alpha: curve.tails().0,
+            put: curve.put,
+        }
+    }
+
+    // Log magnitude of the put slope, excluding the intrinsic call slope.
+    fn log_slope(self, x: f64) -> f64 {
+        let log_x = if x > 0.5 * self.join {
+            ((x - self.join) / self.join).ln_1p()
+        } else {
+            x.ln() - self.join.ln()
+        };
+        self.put.abs().ln() + self.alpha.ln() - self.join.ln() + (self.alpha - 1.) * log_x
+    }
+}
+
+#[derive(Clone, Copy)]
+struct Exponential {
+    join: f64,
+    rate: f64,
+    call: f64,
+}
+
+impl Exponential {
+    fn new(curve: &Curve) -> Self {
+        Self {
+            join: *curve.breaks().last().unwrap(),
+            rate: curve.tails().1,
+            call: curve.right,
+        }
+    }
+
+    fn log_slope(self, x: f64) -> f64 {
+        self.call.abs().ln() + self.rate.ln() - self.rate * (x - self.join)
+    }
+}
+
+fn left_tail_cuts(mix: Mixture<'_>, end: f64, z: f64, mut split: impl FnMut(f64, bool)) {
+    if z <= 0. {
+        return;
     }
     let turn = log_ratio(z, z).exp();
-    if turn >= left {
-        return None;
+    if turn >= end {
+        return;
     }
-    let scaled_g = |x| {
-        let q = abs_d2(z, turn, x);
-        // Use the power law up to and including its one-sided limit at the join.
-        let slope = scale * (x / left).powf(alpha - 1.) - 1.;
-        black::norm_pdf(q) - q * (black::norm_cdf(-q) + slope)
-    };
-    (scaled_g(left) < 0.).then(|| bisect_crossing(turn, left, black::norm_pdf(0.), scaled_g))
+    let mut powers = mix.active().map(|(w, c)| (w, Power::new(c)));
+    let (w, a) = powers.next().unwrap();
+    let (v, b) = powers.next().unwrap_or((0., a));
+    let (p, r) = (a.alpha - 1., b.alpha - 1.);
+    let q = |x| abs_d2(z, turn, x);
+    for sign in [-1., 1.] {
+        if sign > 0. && a.put >= 0. && b.put >= 0. {
+            continue;
+        }
+        if sign < 0. && a.log_slope(end) <= 0. && b.log_slope(end) <= 0. {
+            continue;
+        }
+        let u = sign * w.copysign(a.put);
+        let t = sign * v.copysign(b.put);
+        let mut points = vec![turn, end];
+        // With D = x d/dx, (D-p)DG removes the first power. Its normal
+        // term is positive and decreasing, the remaining power grows in
+        // magnitude. Its one possible zero splits DG / x^p into monotone
+        // intervals, even for opposite signs and nearly equal powers.
+        if t > 0. && r < p {
+            split_at_zeros(&mut points, |x| {
+                let h = q(x);
+                scaled_sum([
+                    (1., log_weight(h) + (1. + p + 3. / h.powi(2)).ln()),
+                    (-v, b.log_slope(x) + r.ln() + (r - p).abs().ln()),
+                ])
+            });
+        }
+        split_at_zeros(&mut points, |x| {
+            scaled_sum([
+                (-1., log_weight(q(x))),
+                (u, a.log_slope(x) + p.ln()),
+                (t, b.log_slope(x) + r.ln()),
+            ])
+        });
+        split_at_zeros(&mut points, |x| {
+            scaled_sum([
+                (if sign < 0. { 1. } else { 0. }, 0.),
+                (u, a.log_slope(x)),
+                (t, b.log_slope(x)),
+                (1., log_normal(q(x))),
+            ])
+        });
+        for x in points {
+            split(x, sign > 0.);
+        }
+    }
 }
 
-// For the price residual H(s), H'/x = phi(d2) + d2 (Phi(d2) + c'(x)).
-// The normal tail bound makes this positive whenever -1 <= c' <= 0.
+fn right_tail_cuts(mix: Mixture<'_>, start: f64, z: f64, mut split: impl FnMut(f64, bool)) {
+    // Only d2 < 0 is reachable here, so even c' < -1 is harmless.
+    // At a positive blended call, c' can be positive only if the faster
+    // exponential is negative. Nonpositive calls have no strict IV.
+    let mut wings = mix.active().map(|(w, c)| (w, Exponential::new(c)));
+    let (w, fast) = wings.next().unwrap();
+    let Some((v, slow)) = wings.next() else {
+        return;
+    };
+    if fast.call >= 0. || slow.call <= 0. || fast.rate <= slow.rate {
+        return;
+    }
+    // G times exp(fast.rate * x) is strictly convex: the negative term
+    // becomes constant, the other exponential grows, and N is log-convex
+    // (the integral from x to infinity of log-convex phi(q)/(x q³)).
+    let q = |x| abs_d2(z, 0., x);
+    let mut points = vec![start, f64::MAX];
+    split_at_zeros(&mut points, |x| {
+        scaled_sum([
+            (fast.rate, log_normal(q(x))),
+            (-1., log_weight(q(x)) - x.ln()),
+            (v, (fast.rate - slow.rate).ln() + slow.log_slope(x)),
+        ])
+    });
+    split_at_zeros(&mut points, |x| {
+        scaled_sum([
+            (1., log_normal(q(x))),
+            (v, slow.log_slope(x)),
+            (-w, fast.log_slope(x)),
+        ])
+    });
+    for x in points {
+        split(x, false);
+    }
+}
+
+#[derive(Clone, Copy)]
+enum Wing {
+    Power(Power),
+    Exponential(Exponential),
+}
+
+impl Wing {
+    // Signed log magnitude of derivative n, excluding intrinsic value.
+    fn derivative(self, x: f64, n: i32) -> (f64, f64) {
+        match self {
+            Self::Power(p) => {
+                if p.put == 0. {
+                    return (0., 0.);
+                }
+                let mut sign = p.put.signum();
+                let mut log = p.log_slope(x);
+                for i in 1..n {
+                    let factor = p.alpha - f64::from(i);
+                    if factor == 0. {
+                        return (0., 0.);
+                    }
+                    sign *= factor.signum();
+                    log += factor.abs().ln() - x.ln();
+                }
+                (sign, log)
+            }
+            Self::Exponential(e) => {
+                if e.call == 0. {
+                    return (0., 0.);
+                }
+                let sign = if n % 2 == 0 {
+                    e.call.signum()
+                } else {
+                    -e.call.signum()
+                };
+                (sign, e.log_slope(x) + f64::from(n - 1) * e.rate.ln())
+            }
+        }
+    }
+}
+
 fn stationary_cuts(
     [_, linear, quadratic, cubic]: [f64; 4],
+    wing: Option<(f64, Wing)>,
     a: f64,
     b: f64,
     z: f64,
     mut split: impl FnMut(f64, bool),
 ) {
     let width = b - a;
-    let slope = |x: f64| {
-        let u = (x - a) / width;
-        ((3. * cubic * u + 2. * quadratic) * u + linear) / width
-    };
-    let density = |x: f64| {
-        let u = (x - a) / width;
-        (6. * cubic * u + 2. * quadratic) / width / width
-    };
-    // Scale G'' by the span width to avoid overflowing the third derivative.
-    let scaled_third = 6. * cubic / width / width;
-
-    // On each branch q = |d2| = sqrt(z² + 2 ln x). Divide H' by x q:
-    // G = phi(q)/q - Phi(-q) plus either 1 + c' (d2 > 0) or -c' (d2 < 0).
-    // The normal term has derivative -phi(q)/(x q³) and strictly decreasing
-    // second derivative. The cubic adds a constant to G'', so splitting at
-    // zeros of G'', G', then G isolates even a pair of turns in one span.
+    let u = |x: f64| (x - a) / width;
     let turn = if z > 0. { log_ratio(z, z).exp() } else { 1. };
     let q = |x| abs_d2(z, turn, x);
-    let weight = |x: f64, t: f64| {
-        if t == 0. {
-            return f64::INFINITY;
-        }
-        let pdf = black::norm_pdf(t);
-        if pdf == 0. { 0. } else { pdf / t.powi(3) / x }
+    let derivative = |x, n| {
+        wing.map_or((0., 0.), |(w, tail)| {
+            let (sign, log) = tail.derivative(x, n);
+            (w * sign, log)
+        })
     };
     for sign in [-1., 1.] {
         let lo = a.max(turn);
@@ -262,16 +450,63 @@ fn stationary_cuts(
             continue;
         }
         let mut points = vec![lo, hi];
+        // G''' = sign * c'''' - N3. A positive power contribution
+        // grows after multiplication by x^4, while x^4 N3 decreases.
+        // For an exponential, log(N3 / |c''''|) has increasing derivative.
+        // Split there first so both possible zeros of G''' are bracketed.
+        let (fourth, _) = derivative(lo, 4);
+        if sign * fourth > 0. {
+            if let Some((_, Wing::Exponential(e))) = wing {
+                split_at_zeros(&mut points, |x| {
+                    let v = 1. / q(x).powi(2);
+                    let ratio = (18. + v * (75. + 105. * v)) / (6. + v * (15. + 15. * v));
+                    e.rate - (4. + v * ratio) / x
+                });
+            }
+            split_at_zeros(&mut points, |x| {
+                let h = q(x);
+                let v = 1. / h.powi(2);
+                let n3 = log_weight(h) - 3. * x.ln() + (6. + v * (15. + 15. * v)).ln();
+                n3 - fourth.abs().ln() - derivative(x, 4).1
+            });
+        }
+        // The cubic contributes a constant to G''. Keep its derivatives
+        // in local coordinates: even width^-3 alone can overflow.
         split_at_zeros(&mut points, |x| {
-            let t = q(x);
-            weight(x, t) * (width / x) * (2. + 3. / (t * t)) + sign * scaled_third
+            let h = q(x);
+            let (s, log) = derivative(x, 3);
+            scaled_sum([
+                (1., log_weight(h) - 2. * x.ln() + (2. + 3. / h.powi(2)).ln()),
+                (sign * 6. * cubic, -3. * width.ln()),
+                (sign * s, log),
+            ])
         });
-        split_at_zeros(&mut points, |x| sign * density(x) - weight(x, q(x)));
         split_at_zeros(&mut points, |x| {
-            let t = q(x);
-            let adjustment = if sign > 0. { 1. + slope(x) } else { -slope(x) };
-            // Multiply G by q to evaluate its finite scaled limit at the turn.
-            black::norm_pdf(t) + t * (adjustment - black::norm_cdf(-t))
+            let (s, log) = derivative(x, 2);
+            scaled_sum([
+                (-1., log_weight(q(x)) - x.ln()),
+                (
+                    sign * (6. * cubic * u(x) + 2. * quadratic),
+                    -2. * width.ln(),
+                ),
+                (sign * s, log),
+            ])
+        });
+        split_at_zeros(&mut points, |x| {
+            let (s, log) = derivative(x, 1);
+            let intrinsic = match wing {
+                Some((w, Wing::Power(_))) => w,
+                _ => 0.,
+            };
+            let adjustment = if sign > 0. { 1. - intrinsic } else { intrinsic };
+            let t = u(x);
+            let slope = (3. * cubic * t + 2. * quadratic) * t + linear;
+            scaled_sum([
+                (adjustment, 0.),
+                (sign * slope, -width.ln()),
+                (sign * s, log),
+                (1., log_normal(q(x))),
+            ])
         });
         for x in points {
             split(x, sign > 0.);
@@ -279,42 +514,43 @@ fn stationary_cuts(
     }
 }
 
-// Restrict each cubic to the common span before blending its derivatives.
-// This keeps the width-scaled third derivative even on very narrow spans.
-fn blended_piece(mix: Mixture<'_>, a: f64, b: f64) -> [f64; 4] {
-    let mut piece = [0.; 4];
-    for (w, curve) in mix.active() {
-        let grid = curve.breaks();
-        let i = grid.partition_point(|&x| x <= a) - 1;
-        let h = grid[i + 1] - grid[i];
-        let u = (a - grid[i]) / h;
-        let r = (b - a) / h;
-        let [_, l, q, c] = curve.pieces[i];
-        piece[1] += w * (((3. * c * u + 2. * q) * u + l) * r);
-        piece[2] += w * ((3. * c * u + q) * r * r);
-        piece[3] += w * (c * r * r * r);
-    }
-    piece
-}
-
 fn spline_cuts(mix: Mixture<'_>, z: f64, mut split: impl FnMut(f64, bool)) {
-    for (_, curve) in mix.active() {
-        for (span, &piece) in curve.breaks().windows(2).zip(&curve.pieces) {
-            let (a, b) = (span[0], span[1]);
-            if !violates_slope_bounds(piece, b - a) {
-                continue;
-            }
-            // Only the other component can have knots strictly inside this span.
-            let mut l = a;
-            for (_, component) in mix.active() {
-                let grid = component.breaks();
-                let first = grid.partition_point(|&x| x <= a);
-                for &r in grid[first..].iter().take_while(|&&x| x < b) {
-                    stationary_cuts(blended_piece(mix, l, r), l, r, z, &mut split);
-                    l = r;
+    let mut knots = mix
+        .active()
+        .flat_map(|(_, c)| c.breaks().iter().copied())
+        .collect::<Vec<_>>();
+    knots.sort_unstable_by(f64::total_cmp);
+    knots.dedup();
+    left_tail_cuts(mix, knots[0], z, &mut split);
+    right_tail_cuts(mix, *knots.last().unwrap(), z, &mut split);
+
+    // Nested joins leave at least one spline and at most one analytic
+    // wing on every elementary interval of the union.
+    for span in knots.windows(2) {
+        let (a, b) = (span[0], span[1]);
+        let mut piece = [0.; 4];
+        let mut wing = None;
+        let mut check = false;
+        for (w, curve) in mix.active() {
+            let grid = curve.breaks();
+            if b <= grid[0] {
+                let p = Power::new(curve);
+                check |= p.put < 0. || p.log_slope(b) > 0.;
+                wing = Some((w, Wing::Power(p)));
+            } else if a >= *grid.last().unwrap() {
+                let e = Exponential::new(curve);
+                check |= e.call < 0. || e.log_slope(a) > 0.;
+                wing = Some((w, Wing::Exponential(e)));
+            } else {
+                let local = curve.restricted_piece(a, b);
+                check |= violates_slope_bounds(local, b - a);
+                for (out, coefficient) in piece.iter_mut().zip(local) {
+                    *out += w * coefficient;
                 }
             }
-            stationary_cuts(blended_piece(mix, l, b), l, b, z, &mut split);
+        }
+        if check {
+            stationary_cuts(piece, wing, a, b, z, &mut split);
         }
     }
 }
@@ -366,24 +602,21 @@ impl Query<'_> {
                 cuts.extend([(s, None), (f64::from_bits(s.to_bits() + 1), join)]);
             }
         };
-        for (lo, hi) in [(a, turn), (turn, b)] {
-            match self.source {
-                Source::Mixture(mix) => {
-                    for j in mix.joins() {
-                        split(lo, hi, j, Some(j));
-                    }
+        match self.source {
+            Source::Mixture(mix) => {
+                for j in mix.joins() {
+                    split(a, turn, j, Some(j));
+                    split(turn, b, j, Some(j));
                 }
-                Source::Contracted(c) => split(lo, hi, c.wing.log_end, None),
+                spline_cuts(mix, z, |x, positive_d2| {
+                    let (lo, hi) = if positive_d2 { (a, turn) } else { (turn, b) };
+                    split(lo, hi, x, None);
+                });
             }
-        }
-        if let Source::Mixture(mix) = self.source {
-            if let Some(x) = left_tail_cut(mix, z) {
-                split(turn, b, x, None);
+            Source::Contracted(c) => {
+                split(a, turn, c.wing.log_end, None);
+                split(turn, b, c.wing.log_end, None);
             }
-            spline_cuts(mix, z, |x, positive_d2| {
-                let (lo, hi) = if positive_d2 { (a, turn) } else { (turn, b) };
-                split(lo, hi, x, None);
-            });
         }
         cuts.retain(|&(s, _)| a <= s && s <= b);
         cuts.sort_by_key(|(s, join)| (s.to_bits(), join.is_none()));
@@ -509,15 +742,21 @@ pub(super) fn resolve(
     let d = target.abs();
     let tolerance = 1e-9_f64.min(1e-5 * d.min(m - d));
     let joins = match source {
-        Source::Mixture(mix) => mix.joins().map(|x| (f * x).to_bits()),
-        Source::Contracted(_) => [u64::MAX; 2],
+        Source::Mixture(mix) => mix
+            .joins()
+            .into_iter()
+            .map(|x| (f * x).to_bits())
+            .collect::<Vec<_>>(),
+        Source::Contracted(_) => Vec::new(),
     };
     // For deltas indistinguishable at rounding precision, prefer the closest join strike.
     let rank = |p: DeltaPoint| {
-        let [a, b] = joins.map(|k| k.abs_diff(p.strike.to_bits()));
+        let distance = joins
+            .iter()
+            .fold(33, |d, k| d.min(k.abs_diff(p.strike.to_bits())));
         let floor = tolerance.min(16. * f64::EPSILON * d);
         let err = (p.delta - target).abs();
-        (err.max(floor), a.min(b).min(33), err)
+        (err.max(floor), distance, err)
     };
     let delta_at = |k: f64, iv: f64| m * black::black_forward_delta(kind, k / f, iv * sqrt_t);
     let mut failed = false;
@@ -606,199 +845,4 @@ pub(super) fn resolve(
 }
 
 #[cfg(test)]
-mod tests {
-    use super::Candidate;
-    use super::Mixture;
-    use super::Query;
-    use super::Source;
-    use super::fixed_d1;
-    use super::intervals;
-    use super::log_ratio;
-    use super::probe_strikes;
-    use super::representable;
-    use super::stationary_cuts;
-    use super::violates_slope_bounds;
-    use crate::OptionKind;
-    use crate::OptionKind::Call;
-    use crate::OptionKind::Put;
-    use crate::Result;
-    use crate::Surface;
-    use crate::black;
-    use crate::spline_qp::Curve;
-    use crate::test_support::load_fixture;
-
-    fn test_surface(curve: Curve) -> Surface {
-        let mut chain = load_fixture("ext_bimodal_event");
-        chain.expiries.truncate(1);
-        Surface::from_test_curves(&chain, vec![curve], 1e-8)
-    }
-
-    #[test]
-    fn blended_wing_keeps_the_strict_put_next_to_the_join() -> Result<()> {
-        let curve = |put, lift| {
-            let controls = [0.75, 2. / 3., 5. / 12., 0., 0., 0., 0.];
-            Curve::from_controls(
-                &[0.25, 0.5, 1., 1.5, 1.75],
-                controls.map(|c| c + lift).to_vec(),
-                put,
-                2.,
-                0.1,
-            )
-        };
-        let chain = load_fixture("ext_bimodal_event");
-        let curves = vec![curve(-1e-9, 0.), curve(1e-7, 1.2e-7)];
-        let snapshot = Surface::from_test_curves(&chain, curves, 1e-8).to_snapshot();
-        let surface = Surface::from_snapshot(snapshot)?;
-        let t = surface.maturities();
-        let e = surface.interpolate_expiry((t[0] + t[1]) / 2.)?;
-        let source = e.source;
-        let Source::Mixture(mix) = source else {
-            unreachable!()
-        };
-        let k = f64::from_bits((0.25 * e.forward()).to_bits() - 1);
-        let x = k / e.forward();
-        assert!(x < 0.25);
-        let vol = e.iv(k)?.unwrap();
-        let d = black::black_forward_delta(Put, x, vol * e.maturity().sqrt());
-        let z = fixed_d1(Put, d, 1.)?.unwrap();
-        let query = Query { source, z };
-        // Both ratios round to the same intrinsic. Clamping first inflates the wing limit.
-        assert_eq!(mix.wing_limit(0.25), query.price(x)?);
-        assert!(query.candidates(0.)?.iter().any(|c| c.2 == Some(0.25)));
-        assert_eq!(e.strike_for_delta(Put, d)?, Some(k));
-        Ok(())
-    }
-
-    #[test]
-    fn candidate_search_finds_all_three_crossings_including_the_decreasing_one() -> Result<()> {
-        let curve = Curve::from_controls(
-            &[0.25, 0.5, 1., 1.5, 1.75],
-            vec![0.75, 2. / 3., 5. / 12., 7e-6, 2e-6, 4.25e-6, 5e-6],
-            0.,
-            2.,
-            0.1,
-        );
-        let surface = test_surface(curve);
-        let e = surface.expiry(0).unwrap();
-        let z = black::norm_cdf_inv(1.32e-4);
-        let source = Source::Mixture(Mixture::Fitted(e));
-        let query = Query { source, z };
-        let roots = query.candidates(e.atm_iv().unwrap_or_default() * e.maturity().sqrt())?;
-        assert_eq!(roots.len(), 3);
-        let expected = [1.495124056872, 1.667784013444, 1.818866054416];
-        for (Candidate(s, _, _, _), expected) in roots.into_iter().zip(expected) {
-            let x = log_ratio(z, s).exp();
-            assert!((x - expected).abs() < 1e-10);
-            let iv = e.iv(x * e.forward())?.unwrap();
-            let delta = black::black_forward_delta(Call, x, iv * e.maturity().sqrt());
-            assert!((delta - 1.32e-4).abs() < 1e-12);
-        }
-        Ok(())
-    }
-
-    #[test]
-    fn decreasing_crossing_at_a_continuous_right_join_is_kept() -> Result<()> {
-        // The final span has slope +6e-6 at the join. Adjacent s values
-        // skip x = 5, with a positive residual before and a negative one after.
-        let curve = Curve::from_controls(
-            &[0.25, 0.5, 1., 5. - 1. / 128., 5.],
-            vec![0.75, 2. / 3., 5. / 12., 0.01, 0., 4.375e-9, 2e-8],
-            0.,
-            2.,
-            1e-3,
-        );
-        let surface = test_surface(curve);
-        let e = surface.expiry(0).unwrap();
-        let z = -4.957167309482986;
-        let source = Source::Mixture(Mixture::Fitted(e));
-        let query = Query { source, z };
-        let roots = query.candidates(e.atm_iv().unwrap_or_default() * e.maturity().sqrt())?;
-        let Candidate(lo, hi, _, jump) = roots.iter().find(|c| c.2 == Some(5.)).unwrap();
-        let residual = |s| {
-            black::black_otm_price_at_fixed_d1(z, s) - query.price(log_ratio(z, s).exp()).unwrap()
-        };
-        assert!(!jump && residual(*lo) > 0. && residual(*hi) < 0.);
-        Ok(())
-    }
-
-    #[test]
-    fn slope_check_includes_interior_extrema_of_both_signs() {
-        // Both endpoint slopes are -0.5. The vertex is at u = 0.5.
-        for sign in [-1., 1.] {
-            let piece = [0., -0.5, 1.5 * sign, -sign];
-            assert!(violates_slope_bounds(piece, 1.));
-            assert!(!violates_slope_bounds(
-                [0., -0.5, sign, -2. * sign / 3.],
-                1.
-            ));
-        }
-    }
-
-    #[test]
-    fn stationary_cuts_isolate_three_turns_in_one_span() {
-        // At z = 0 the span starts at q = 0. G' is negative at both ends
-        // but positive in the middle, so finding all turns requires G''.
-        let mut cuts = Vec::new();
-        let piece = [0., 0.61, -0.9, 1.45 / 3.];
-        stationary_cuts(piece, 1., 2., 0., |x, _| cuts.push(x));
-        for root in [1.13273451332208, 1.33559499673896, 1.73898533149943] {
-            assert!(cuts.iter().any(|x| (x - root).abs() < 1e-12));
-        }
-    }
-
-    #[test]
-    fn tiny_span_preserves_the_zero_of_the_scaled_second_derivative() {
-        let z = 27.;
-        let a = log_ratio(z, z).exp();
-        // With width a, c''' = 0.6 / a² overflows while a * c''' is finite.
-        let piece = [0., 0., 0., 0.1 * a];
-        let mut cuts = Vec::new();
-        stationary_cuts(piece, a, 2. * a, z, |x, positive_d2| {
-            if !positive_d2 {
-                cuts.push(x / a);
-            }
-        });
-        assert!(cuts.iter().any(|y| (y - 1.583502896657097).abs() < 1e-12));
-    }
-
-    #[test]
-    fn wide_strike_search_follows_both_delta_directions() -> Result<()> {
-        let lo = 1_f64.to_bits();
-        for sign in [-1., 1.] {
-            for missing in [None, Some(lo), Some(lo + 512)] {
-                let mut probes = Vec::new();
-                probe_strikes(&mut probes, lo, lo + 512, 0.5, |bits| {
-                    let d = 0.5 + sign * ((bits - lo) as f64 - 115.) / 1024.;
-                    Ok((Some(bits) != missing).then_some(d))
-                })?;
-                assert!(probes.contains(&(lo + 115)), "{sign} {missing:?}");
-            }
-        }
-        Ok(())
-    }
-
-    #[test]
-    fn normalization_preserves_the_smaller_tail_before_division() -> Result<()> {
-        let m = 1.3_f64;
-        let d = f64::from_bits(m.to_bits() - 1);
-        let z = -black::norm_cdf_inv((m - d) / m);
-        assert_eq!(fixed_d1(Call, d, m)?, Some(z));
-        assert_eq!(fixed_d1(OptionKind::Put, -d, m)?, Some(-z));
-        assert_eq!(fixed_d1(Call, f64::from_bits(1), 3.)?, None);
-        Ok(())
-    }
-
-    #[test]
-    fn feasible_intervals_exclude_unrepresentable_strikes_on_both_branches() {
-        for (f, z, count) in [(1., -38., 1), (f64::MAX, 3., 1), (1e-300, 20., 2)] {
-            let ranges = intervals(f, z);
-            assert_eq!(ranges.len(), count);
-            for (a, b) in ranges {
-                let valid = |s| representable(f, f * log_ratio(z, s).exp());
-                assert!(a < b && valid(a) && valid(b));
-                assert!(a == 0. || !valid(f64::from_bits(a.to_bits() - 1)));
-                assert!(!valid(f64::from_bits(b.to_bits() + 1)));
-            }
-        }
-    }
-}
+mod tests;
