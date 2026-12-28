@@ -57,7 +57,14 @@ try {
   e.prices([["call", k], ["put", k]]);   // [2.88, 5.36]
   e.iv(k);                               // 0.2014
   e.totalVariance(k);                    // 0.01000
-  e.evaluate([95, 100, 105]).iv;         // [0.2015, 0.2015, 0.2012]
+  e.smileAtDelta("call", 0.25);          // { strike: 107.50, iv: 0.2011, ... }
+  e.blackGreeks("call", k);              // { delta: 0.4219, gamma: 0.0391, vega: 19.43, ... }
+  e.surfaceGreeks("call", k);            // { sticky_moneyness_delta: 0.4232, ... }
+  e.dualGreeks("call", k);               // { delta: -0.3806, gamma: 0.0368 }
+  e.evaluate([95, 100, 105], {
+    fields: ["iv", "black_call_delta"],
+    basis: "spot",
+  }).black_call_delta;                   // [0.7132, 0.5199, 0.3305]
 
   const mf = e.modelFreeVariance();
   mf.vol;                                // 0.2018
@@ -74,6 +81,7 @@ try {
 
   const short = fit.surface.interpolateExpiry(45 / 365);
   short.forward();                       // 99.50
+  short.smileAtDelta("call", 0.25);      // { strike: 104.61, iv: 0.2010, ... }
   short.modelFreeVariance().vol;         // 0.2017
 } finally {
   fit.free();
@@ -104,6 +112,7 @@ Call `fit.free()` in `finally`. The call is idempotent, and `FinalizationRegistr
 - **Inputs** use years for maturities and decimals for rates and IVs. Unavailable values are `null`. One-sided quotes such as `put(95, null, 1.92)` are valid.
 - **Quote coverage** — `e.quotedStrikeRange()` spans the strikes with selected two-sided quotes, and `d.quotedMass()` gives the fitted probability of finishing in that range.
 - **Model-free variance** — `e.modelFreeVariance()` returns copied annualized continuous-strike log-contract variance (`variance`, `vol`, `quoted_vol`, `tail_share`, and `breakdown` with `quoted`, `left_tail`, `right_tail`) from the European-equivalent distribution; `e.modelFreeVarianceIn({ low, high })` restricts the strike strip. Both methods also work on `surface.interpolateExpiry(t)` (e.g. `30 / 365` for a 30-day VIX-style measure under the surface's variance clock).
+- **Delta smiles and Greeks** — `smileAtDelta`, `strikeForDelta`, and `ivAtDelta` invert signed Black deltas (positive for calls, negative for puts) against strict European-equivalent IV. `blackGreeks` returns fixed-IV Black/BSM sensitivities (`delta`, `gamma`, `vega`, `theta`, `vanna`, `volga`, `premium_adjusted_delta`); `surfaceGreeks` returns IV-independent sticky-moneyness `sticky_moneyness_delta` and `sticky_moneyness_gamma`; `dualGreeks` returns strike derivatives of `europeanPrice` in native contract units. Pass `{ basis: "forward" | "discounted_forward" | "spot" }` (default `"forward"`) where supported by the contract. All six scalar methods work on both `Expiry` and `InterpolatedExpiry`, and `e.evaluate(strikes, { fields, basis })` adds 16 optional Greek columns (Black columns are `(number | null)[]`).
 - **Futures deliveries** use the same nonblank `delivery` string for expiries on one futures contract. Each omitted or `null` delivery is independent. Read `e.delivery()` or `surface.carry().deliveries` in maturity order.
   For multiple expiries, `fit.audit.calendar.checked_pairs` counts comparisons within deliveries and `skipped_pairs` counts adjacent transitions between them. With no comparisons, `passed` and `max_violation` are `null`.
 - **Carry and American options** are covered in [carry.ts](https://github.com/everett-labs/unfold/blob/main/bindings/wasm/examples/carry.ts), including `surface.carry().dividends`, `earlyExercisePremium` and `pricer({ min_tree_steps })`.

@@ -37,6 +37,14 @@ def main() -> None:
         print(f"IV at {k} = {iv:.2%}")
     if (variance := e.total_variance(k)) is not None:
         print(f"Total variance at {k} = {variance:.5f}")
+    if (c25 := e.smile_at_delta("call", 0.25)) is not None:
+        print(f"25D call = K {c25.strike:.2f}, IV {c25.iv:.2%}")
+    if (bg := e.black_greeks("call", k)) is not None:
+        print(f"Black call Greeks at {k} = delta {bg.delta:.4f}, gamma {bg.gamma:.4f}, vega {bg.vega:.2f}")
+    sg = e.surface_greeks("call", k)
+    print(f"Surface call Greeks at {k} = sticky delta {sg.sticky_moneyness_delta:.4f}, gamma {sg.sticky_moneyness_gamma:.4f}")
+    dg = e.dual_greeks("call", k)
+    print(f"Dual call Greeks at {k} = delta {dg.delta:.4f}, gamma {dg.gamma:.4f}")
     mf = e.model_free_variance()
     print(f"Model-free vol = {mf.vol:.2%}")
     if (share := mf.tail_share) is not None:
@@ -56,10 +64,16 @@ def main() -> None:
 
     short = fit.surface.interpolate_expiry(45 / 365)
     print(f"45-day forward = {short.forward:.2f}")
+    if (short25 := short.smile_at_delta("call", 0.25)) is not None:
+        print(f"45-day 25D call = K {short25.strike:.2f}, IV {short25.iv:.2%}")
     print(f"45-day model-free vol = {short.model_free_variance().vol:.2%}")
 
-    grid = e.evaluate([95, 100, 105], fields=["iv", "density"])
-    for field, column in (("iv", grid["iv"]), ("density", grid["density"])):
+    grid = e.evaluate([95, 100, 105], fields=["iv", "black_call_delta", "density"], basis="spot")
+    for field, column in (
+        ("iv", grid["iv"]),
+        ("black_call_delta", grid["black_call_delta"]),
+        ("density", grid["density"]),
+    ):
         values = ", ".join("None" if x is None else f"{x:.4f}" for x in column)
         print(f"{field} at [95, 100, 105] = [{values}]")
 

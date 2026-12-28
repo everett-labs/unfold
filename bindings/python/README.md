@@ -51,6 +51,10 @@ k = 102.5
 e.prices([("call", k), ("put", k)])          # [2.88, 5.36]
 e.iv(k)                                      # 0.2014
 e.total_variance(k)                          # 0.01000
+c25 = e.smile_at_delta("call", 0.25)         # strike=107.50, iv=0.2011
+bg = e.black_greeks("call", k)               # delta=0.4219, gamma=0.0391, vega=19.43
+sg = e.surface_greeks("call", k)             # sticky_moneyness_delta=0.4232
+dg = e.dual_greeks("call", k)                # delta=-0.3806, gamma=0.0368
 
 mf = e.model_free_variance()
 mf.vol                                       # 0.2018
@@ -67,10 +71,16 @@ d.condition(high=90).mean()                  # 85.56
 
 short = fit.surface.interpolate_expiry(45 / 365)
 short.forward                                # 99.50
+short.smile_at_delta("call", 0.25).strike    # 104.61
 short.model_free_variance().vol              # 0.2017
 
-grid = e.evaluate([95, 100, 105], fields=["iv", "density"])
+grid = e.evaluate(
+    [95, 100, 105],
+    fields=["iv", "black_call_delta", "density"],
+    basis="spot",
+)
 grid["iv"]                                   # [0.2015, 0.2015, 0.2012]
+grid["black_call_delta"]                     # [0.7132, 0.5199, 0.3305]
 grid["density"]                              # [0.0375, 0.0396, 0.0331]
 
 fit.audit.passed                             # True
@@ -87,6 +97,7 @@ Run [quickstart.py](https://github.com/everett-labs/unfold/blob/main/bindings/py
   One-sided quotes such as `call(90, bid=10.55)` are supported.
 - **Quote coverage** — `e.quoted_strike_range` spans the strikes with selected two-sided quotes, and `d.quoted_mass` gives the fitted probability of finishing in that range.
 - **Model-free variance** — `e.model_free_variance()` computes annualized continuous-strike log-contract variance (`variance`, `vol`, `quoted_vol`, `tail_share`, and `breakdown` with `quoted`, `left_tail`, `right_tail`) from the European-equivalent distribution; `e.model_free_variance_in(low=..., high=...)` restricts the strike strip. Both methods also work on `surface.interpolate_expiry(t)` (e.g. `30 / 365` for a 30-day VIX-style measure under the surface's variance clock).
+- **Delta smiles & Greeks** — `smile_at_delta`, `strike_for_delta`, and `iv_at_delta` invert signed Black deltas (positive for calls, negative for puts) against strict European-equivalent IV. `black_greeks` returns fixed-IV Black/BSM sensitivities (`delta`, `gamma`, `vega`, `theta`, `vanna`, `volga`, `premium_adjusted_delta`); `surface_greeks` returns IV-independent sticky-moneyness `sticky_moneyness_delta` and `sticky_moneyness_gamma`; `dual_greeks` returns strike derivatives of `european_price` in native contract units. Pass keyword-only `basis="forward"` (default), `"discounted_forward"`, or `"spot"` where supported by the contract. All six scalar methods work on both `Expiry` and `InterpolatedExpiry`, and `Expiry.evaluate(..., fields=[...], basis=...)` adds 16 optional Greek columns.
 - **Futures deliveries** — Set `delivery` to the same nonblank string on expiries for the same futures contract. Each omitted or `None` delivery is independent. Read `e.delivery` or `surface.carry.deliveries` in maturity order.
   For multiple expiries, `fit.audit.calendar.checked_pairs` counts comparisons within deliveries and `skipped_pairs` counts adjacent transitions between them. With no comparisons, `passed` and `max_violation` are `None`.
 - **Carry & American options** — See [carry.py](https://github.com/everett-labs/unfold/blob/main/bindings/python/examples/carry.py) for `surface.carry.dividends`, `early_exercise_premium`, and `pricer(min_tree_steps=...)`.

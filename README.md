@@ -59,6 +59,10 @@ fn main() -> unfold_core::Result<()> {
         expiry.prices(&[(Call, k), (Put, k)])?;    // [2.88, 5.36]
         expiry.iv(k)?;                             // 20.14%
         expiry.total_variance(k)?;                 // 0.01000
+        expiry.smile_at_delta(Call, 0.25)?;        // K = 107.50, IV = 20.11%
+        expiry.black_greeks(Call, k)?;             // Δ = 0.4219, Γ = 0.0391, ν = 19.43
+        expiry.surface_greeks(Call, k)?;           // sticky Δ = 0.4232, Γ = 0.0390
+        expiry.dual_greeks(Call, k)?;              // ∂C/∂K = -0.3806, ∂²C/∂K² = 0.0368
 
         let mf = expiry.model_free_variance()?;
         mf.vol();                                  // 20.18%
@@ -76,6 +80,7 @@ fn main() -> unfold_core::Result<()> {
 
     let short = fit.surface.interpolate_expiry(45.0 / 365.0)?;
     short.forward();                               // 99.50
+    short.smile_at_delta(Call, 0.25)?;             // K = 104.61, IV = 20.10%
     short.model_free_variance()?.vol();            // 20.17%
     Ok(())
 }
