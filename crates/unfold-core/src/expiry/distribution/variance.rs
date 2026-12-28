@@ -222,7 +222,7 @@ impl Source<'_> {
             }
             // CDF mixtures weight probabilities, so normalize before blending.
             Self::Mixture(mix) => mix
-                .components()
+                .distribution_components()
                 .map(|(w, e)| {
                     let mass = e.checked_total_mass()?;
                     Ok(w * normalize(e.fitted_strip(a.0, b.0)?, mass)?)

@@ -506,6 +506,24 @@ fn condition_checks_density_only_on_retained_spans() -> crate::Result<()> {
 }
 
 #[test]
+fn conditioning_a_blend_checks_the_wing_outside_the_retained_range() -> crate::Result<()> {
+    let chain = load_fixture("ext_bimodal_event");
+    for dip in [SOLVER_TOL, f64::from_bits(SOLVER_TOL.to_bits() + 1)] {
+        let mut late = triangle();
+        // The triangle keeps total mass positive even with a negative right wing.
+        late.right = -dip;
+        let surface = Surface::from_test_curves(&chain, vec![triangle(), late], SOLVER_TOL);
+        let blend = surface
+            .interpolate_expiry(0.04)?
+            .distribution()
+            .normalized();
+        assert_eq!(blend.condition(0.75..1.25).is_ok(), dip <= SOLVER_TOL);
+        assert_eq!(blend.mode().is_ok(), dip <= SOLVER_TOL);
+    }
+    Ok(())
+}
+
+#[test]
 fn conditional_quantiles_cross_both_wings() -> crate::Result<()> {
     // Constant density 3/4 between joins, with 1/8 in each wing.
     let surface = single(Curve::from_pieces(
