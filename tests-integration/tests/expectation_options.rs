@@ -34,14 +34,12 @@ fn normalized(surface: &Surface) -> Distribution<'_> {
 }
 
 fn options(breaks: &[f64]) -> Options<'_> {
-    Options {
-        breaks,
-        ..Default::default()
-    }
+    Options::with_breaks(breaks)
 }
 
 #[test]
 fn invalid_controls_and_collapsed_log_breaks_reject_before_sampling() -> unfold_core::Result<()> {
+    assert_eq!(Options::with_breaks(&[]), Options::default());
     let surface = restore(&triangle())?;
     let log = normalized(&surface).log_returns().condition(-1. ..=1.)?;
     let base = options(&[]);

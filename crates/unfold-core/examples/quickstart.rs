@@ -97,10 +97,7 @@ fn main() -> unfold_core::Result<()> {
         println!("Mean given S_T <= 90 = {downside:.2}");
         let call_payoff = dist.expectation(|s| (s - k).max(0.0))?;
         println!("Undiscounted {k} call payoff = {call_payoff:.2}");
-        let opts = ExpectationOptions {
-            breaks: &[100.0, 105.0],
-            ..Default::default()
-        };
+        let opts = ExpectationOptions::with_breaks(&[100.0, 105.0]);
         let spread = |s: f64| (s - 100.0).clamp(0.0, 5.0);
         let spread = dist.expectation_with(opts, spread)?;
         println!("Undiscounted 100/105 call spread = {:.2}", spread.value);
