@@ -37,6 +37,7 @@ const ROWS: usize = TIMES.len() * STRIKES.len() * 2;
 const TICK: f64 = 0.01;
 const ACTIVE: DividendMode<'static> = Select {
     allowed: &[false, true, true],
+    smoothed: &[false, true, true],
     continuous: true,
 };
 const SUPPORT: DividendMode<'static> = Debias(&[None, Some(2.5), None]);
@@ -55,8 +56,12 @@ fn fit<'a>(c: &'a PreparedChain<'a>, at: &'a CarryCurve, cfg: &'a FitConfig) -> 
 
 // Fit Black smiles, then reprice the book with the American cash event.
 fn fixture() -> Result<(OptionChain, Surface)> {
+    fixture_with_cash(2.5)
+}
+
+fn fixture_with_cash(cash: f64) -> Result<(OptionChain, Surface)> {
     let d = TIMES.map(|t| (-0.05 * t).exp());
-    let f = [100. / d[0], 97.5 / d[1], 97.5 / d[2]];
+    let f = [100. / d[0], (100. - cash) / d[1], (100. - cash) / d[2]];
     let mut expiries = vec![];
     for (j, t) in TIMES.into_iter().enumerate() {
         let mut quotes = vec![];
@@ -72,7 +77,7 @@ fn fixture() -> Result<(OptionChain, Surface)> {
     input.spot_ref = Some(100.);
     let chain = input.prepare()?;
     let base = estimate_carry(&chain, &CONFIG.carry)?;
-    let carry = base.trial(&chain, 100., f.to_vec(), d.to_vec(), vec![0., 2.5, 0.])?;
+    let carry = base.trial(&chain, 100., f.to_vec(), d.to_vec(), vec![0., cash, 0.])?;
     let reference = make(fit(&chain, &carry, &CONFIG)?.solution(), carry);
     for (expiry, slice) in input.expiries.iter_mut().zip(reference.expiries()) {
         let pricer = slice.pricer();
@@ -124,6 +129,79 @@ fn build(step: &mut Step<'_>) -> Result<(Qp, [Basis; 3])> {
     step.build(&mut qp, &bases, &mut pending)?;
     pending.into_iter().for_each(|loss| loss.expand(&mut qp));
     Ok((qp, bases))
+}
+
+// Move only cash and discount in the middle window. With fixed forwards
+// the prepaid-forward linearization is exact in both directions.
+fn middle_move(mut step: Step<'_>, dh: f64, dd: f64) -> Result<(CarryCurve, f64)> {
+    let (qp, _) = build(&mut step)?;
+    let mut x = vec![0.; qp.num_vars()];
+    for &(var, column, scale) in &step.model.free_carry {
+        x[column] = match var {
+            CarryVar::Payment(1) => dh / scale,
+            CarryVar::Discount(1) => dd / scale,
+            _ => 0.,
+        };
+    }
+    Ok((step.decode(&x)?, step.model.change))
+}
+
+#[test]
+fn selection_has_zero_round_trip_cost_across_cash_publication() -> Result<()> {
+    let (input, reference) = fixture()?;
+    let listed = input.prepare()?;
+    let (chain, raw) = prepare(&listed, &CONFIG)?;
+    let seed = seed::spot_seed(&chain, &raw, &CONFIG, &BOUNDS, CashPolicy::Joint)?;
+    let probe = fit(&chain, &seed.base, &CONFIG)?;
+    let mut cashless = DecodedCarry::from_curve(reference.carry());
+    cashless.payments[1] = 0.;
+    let a = reference
+        .clone()
+        .with_carry(cashless.trial(reference.carry(), &chain)?);
+    let (b, up) = middle_move(spot_step(&probe, &a, seed.select()), 0.051, -0.01)?;
+    assert_abs_diff_eq!(b.dividend_pv_steps().unwrap()[1], 0.051, epsilon = 1e-12);
+    let b = reference.with_carry(b);
+    let (back, down) = middle_move(spot_step(&probe, &b, seed.select()), -0.051, 0.01)?;
+    assert_eq!(back.dividend_pv_steps().unwrap()[1], 0.);
+    assert_abs_diff_eq!(up + down, 0., epsilon = 1e-10);
+    Ok(())
+}
+
+#[test]
+fn declared_cash_alone_unlocks_payment_without_changing_discount_curvature_cost() -> Result<()> {
+    let (mut input, reference) = fixture_with_cash(0.)?;
+    let measure = |input: &OptionChain| -> Result<_> {
+        let listed = input.prepare()?;
+        let (chain, raw) = prepare(&listed, &CONFIG)?;
+        let seed = seed::spot_seed(&chain, &raw, &CONFIG, &BOUNDS, CashPolicy::Joint)?;
+        let probe = fit(&chain, &seed.base, &CONFIG)?;
+        let step = || spot_step(&probe, &reference, seed.select());
+        let (moved, _) = middle_move(step(), 0.06, 0.)?;
+        let (_, cost) = middle_move(step(), 0., -0.01)?;
+        Ok((moved.dividend_pv_steps().unwrap()[1], cost))
+    };
+    let (closed, baseline) = measure(&input)?;
+    input.declared_dividends = vec![DeclaredDividend::cash(0.375, 0.02)];
+    let (open, with_hint) = measure(&input)?;
+    assert_eq!(closed, 0.);
+    assert_abs_diff_eq!(open, 0.06, epsilon = 1e-12);
+    assert_abs_diff_eq!(with_hint, baseline, epsilon = 1e-12);
+    Ok(())
+}
+
+#[test]
+fn debias_prices_solver_roundoff_below_the_floor_but_rejects_a_real_breach() -> Result<()> {
+    let (input, reference) = fixture()?;
+    let chain = input.prepare()?;
+    let probe = fit(&chain, reference.carry(), &CONFIG)?;
+    let move_to = |pv| middle_move(spot_step(&probe, &reference, SUPPORT), pv - 2.5, 0.);
+    let (trial, _) = move_to(0.05 - 1e-11)?;
+    let [event] = trial.dividends().unwrap() else {
+        panic!("roundoff removed an active payment");
+    };
+    assert_abs_diff_eq!(event.present_value, 0.05 - 1e-11, epsilon = 1e-14);
+    assert!(move_to(0.049).is_err_and(|e| e.kind() == SolverFailure));
+    Ok(())
 }
 
 #[test]
@@ -221,6 +299,7 @@ fn debias_removes_stale_cash_without_shrinking_the_supported_event() -> Result<(
     assert_eq!(pv[2], 0.);
     let mode = Select {
         allowed: &[false, true, false],
+        smoothed: &[false, true, false],
         continuous: true,
     };
     let (sparse, _) = run(Some(2.5), 0., mode)?;
@@ -490,6 +569,7 @@ fn spot_build_rejects_misaligned_windows_and_invalid_priors() -> Result<()> {
         &BOUNDS,
         Select {
             allowed: &[true; 2],
+            smoothed: &[true; 2],
             continuous: false,
         },
     );
@@ -562,6 +642,7 @@ fn dividend_prior_freezes_potential_and_matches_qp_objective() -> Result<()> {
     let probe = fit(&chain, &carry_a, &cfg)?;
     let mode = Select {
         allowed: &[false, true, false],
+        smoothed: &[false, true, false],
         continuous: false,
     };
 

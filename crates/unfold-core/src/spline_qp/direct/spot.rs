@@ -33,17 +33,7 @@ pub(super) fn fit(
     let mut spent = 0;
     let attempt = |seed: &Seed, restart, cuts: &mut Vec<CalendarCut>, spent: &mut usize| {
         let driver = Driver::new(chain, cfg, selection, seed, bounds, anchor)?;
-        let selected = driver.stage(
-            DividendMode::Select {
-                allowed: &seed.allowed,
-                continuous: seed.continuous,
-            },
-            seed.plateau,
-            None,
-            restart,
-            cuts,
-            spent,
-        )?;
+        let selected = driver.stage(seed.select(), seed.plateau, None, restart, cuts, spent)?;
         let has_selected_dividends = selected
             .surface
             .carry()
@@ -54,7 +44,7 @@ pub(super) fn fit(
         {
             return Ok(selected);
         }
-        driver.polish(selected, seed.plateau, restart, cuts, spent)
+        driver.polish(selected, seed, restart, cuts, spent)
     };
     let result = match attempt(&seed, false, cuts, &mut spent) {
         Err(e) if e.kind() == SolverFailure && cfg.american.max_iterations - spent >= 2 => {
@@ -165,14 +155,25 @@ impl<'a> Driver<'a> {
     fn polish(
         &self,
         selected: Accepted,
-        plateau: bool,
+        seed: &Seed,
         mut restart: bool,
         cuts: &mut Vec<CalendarCut>,
         spent: &mut usize,
     ) -> Result<Accepted> {
+        let plateau = seed.plateau;
         let at = selected.surface.carry();
         let mut kept = at.dividend_pv_steps().unwrap().to_vec();
         if kept.len() >= 4 && !self.cfg.carry.allow_negative_rates && !plateau {
+            // A prepaid-only candidate can absorb a discount adjustment from
+            // smoothing. Before estimating drift, recheck that the payment or
+            // the prepaid drop still clears the original pair noise.
+            let prior = seed.base.dividend_pv_steps().unwrap();
+            for (j, v) in kept.iter_mut().enumerate().skip(1) {
+                let noise = seed.selection_noise[j];
+                if prior[j] == 0. && *v <= noise && at.a[j - 1] - at.a[j] <= noise {
+                    *v = 0.;
+                }
+            }
             let mut slopes = seed::slopes(at)
                 .into_iter()
                 .zip(&kept[1..])
@@ -209,14 +210,17 @@ impl<'a> Driver<'a> {
                 spent,
             )?;
             let at = fit.surface.carry();
+            let floor = (MIN_PUBLISHED_DIVIDEND_RATIO + DIVIDEND_FLOOR_TOL) * at.s0;
             let cash = at.dividend_pv_steps().unwrap();
-            // A flat discount curve can absorb one of several jumps. Before
-            // pruning, retry once from the financing implied by clean windows.
+            // A flat discount curve can absorb a jump. A rejected step at
+            // the floor can leave the accepted payment just above it. Check
+            // unresolved payments against clean financing before pruning.
+            let uncertainty = (0.001 * at.s0).max(4. * self.tick);
             if retry
                 && support
                     .iter()
                     .zip(cash)
-                    .any(|(event, &v)| event.is_some() && v == 0.)
+                    .any(|(event, &v)| event.is_some() && v <= uncertainty)
             {
                 retry = false;
                 let mut slopes = seed::slopes(at)
@@ -233,9 +237,13 @@ impl<'a> Driver<'a> {
                     .collect::<Vec<_>>();
                 let mut f = at.f.clone();
                 seed::clamp_feasible(at.s0, &mut f, &mut d, &at.times, self.bounds, true);
-                let uncertainty = (0.001 * at.s0).max(4. * self.tick);
-                let pv = recover_cash(cash, &support, &at.times, at.s0, &f, &d, uncertainty);
-                if pv.iter().zip(cash).any(|(&p, &v)| p > 0. && v == 0.) {
+                // Do not reserve cap space for payments about to be dropped.
+                let cash = cash
+                    .iter()
+                    .map(|&v| if v <= floor { 0. } else { v })
+                    .collect::<Vec<_>>();
+                let pv = recover_cash(&cash, &support, &at.times, at.s0, &f, &d, uncertainty);
+                if pv.iter().zip(&cash).any(|(&p, &v)| p > v) {
                     if self.cfg.american.max_iterations - *spent < 2 {
                         bail!(UnfoldError::solver_failure(
                             "American spot financing retry requires two passes"
@@ -252,22 +260,12 @@ impl<'a> Driver<'a> {
                 }
             }
             let mut changed = false;
-            for (event, &v) in support
-                .iter_mut()
-                .zip(fit.surface.carry().dividend_pv_steps().unwrap())
-            {
-                if v == 0. && event.take().is_some() {
+            for (event, &pv) in support.iter_mut().zip(cash) {
+                if pv <= floor && event.take().is_some() {
                     changed = true;
                 }
             }
             if !changed {
-                #[cfg(test)]
-                assert!(
-                    support
-                        .iter()
-                        .zip(fit.surface.carry().raw_dividend_pv_steps().unwrap())
-                        .all(|(event, &v)| event.is_some() || v == 0.)
-                );
                 return Ok(fit);
             }
             if self.cfg.american.max_iterations - *spent < 2 {
@@ -321,6 +319,17 @@ impl<'a> Driver<'a> {
         }
     }
 
+    fn surface(&self, solution: SplineSolution, carry: CarryCurve) -> Surface {
+        Surface::new(
+            solution,
+            carry,
+            self.probe.chain.spec,
+            self.selection.to_vec(),
+            self.cfg.american.min_tree_steps,
+            self.cfg.spline.solver_tol,
+        )
+    }
+
     fn stage(
         &self,
         mode: DividendMode<'_>,
@@ -334,16 +343,7 @@ impl<'a> Driver<'a> {
         let budget = cfg.american.max_iterations;
         let tol = cfg.american.tolerance_ticks;
         let n = self.selected.iter().filter(|&&v| v).count() as f64;
-        let make = |s, c| {
-            Surface::new(
-                s,
-                c,
-                self.probe.chain.spec,
-                self.selection.to_vec(),
-                cfg.american.min_tree_steps,
-                cfg.spline.solver_tol,
-            )
-        };
+        let make = |s, c| self.surface(s, c);
         let mut trust = Trust::new(restart && initial.is_none());
         trust.scaled = restart;
         // A warm start can carry cash outside the new support. Require a
@@ -432,11 +432,15 @@ impl<'a> Driver<'a> {
                     cuts.truncate(stage_cuts);
                     continue;
                 }
-                Err(e) if e.kind() == SolverFailure && *spent < budget && trust.damping < 1. => {
-                    predict = false;
-                    refresh |= step.exhausted;
-                    trust.dampen();
-                    continue;
+                Err(e) => {
+                    cuts.truncate(saved_cuts);
+                    if e.kind() == SolverFailure && *spent < budget && trust.damping < 1. {
+                        predict = false;
+                        refresh |= step.exhausted;
+                        trust.dampen();
+                        continue;
+                    }
+                    return Err(e);
                 }
                 Ok(proposal) => match Trial::verify(&step, proposal) {
                     Err(_) if predict && *spent < budget => {
@@ -446,7 +450,6 @@ impl<'a> Driver<'a> {
                     }
                     result => result?,
                 },
-                Err(err) => return Err(err),
             };
             predict = step.predict;
             refresh = false;
@@ -555,8 +558,11 @@ fn recover_cash(
     let mut total = pv[0];
     for j in 1..pv.len() {
         let implied = d[j - 1] * f[j - 1] - d[j] * f[j];
-        if support[j].is_some() && cash[j] == 0. && implied > uncertainty {
-            pv[j] = implied.min((caps[j] - total).max(0.));
+        if support[j].is_some() && cash[j] <= uncertainty && implied > cash[j] + uncertainty {
+            let rescued = implied.min(caps[j] - total);
+            if rescued > MIN_PUBLISHED_DIVIDEND_RATIO * spot && rescued > cash[j] {
+                pv[j] = rescued;
+            }
         }
         total += pv[j];
     }
@@ -569,20 +575,63 @@ mod tests {
     use super::*;
 
     #[test]
-    fn financing_retry_reserves_cash_even_when_implied_drop_is_small() {
+    fn financing_retry_reserves_later_cash_and_only_recovers_publishable_amounts() {
         let times = [0.1, 0.3, 0.31, 0.5];
-        let pv = recover_cash(
-            &[0., 0., 0.4, 0.],
-            &[None, Some(3.), Some(0.4), None],
-            &times,
-            100.,
-            &[100., 85., 84.95, 83.],
-            &[1.; 4],
-            0.1,
-        );
-        assert_eq!(pv[2], 0.4);
-        assert_eq!(pv[3], 0.);
-        assert!((pv[1] + pv[2] - CarryCurve::caps(times[2]).1 * 100.).abs() < 1e-12);
+        let cap = CarryCurve::caps(times[2]).1 * 100.;
+        // The later payment must survive even though its implied drop is small.
+        for (later, expected) in [(0.4, cap - 0.4), (cap - 0.049, 0.), (cap - 0.051, 0.051)] {
+            let pv = recover_cash(
+                &[0., 0., later, 0.],
+                &[None, Some(3.), Some(later), None],
+                &times,
+                100.,
+                &[100., 85., 84.95, 83.],
+                &[1.; 4],
+                0.1,
+            );
+            approx::assert_abs_diff_eq!(pv[1], expected, epsilon = 1e-12);
+            assert_eq!(pv[2], later);
+            assert_eq!(pv[3], 0.);
+        }
+    }
+
+    #[test]
+    fn failed_calendar_refinements_leave_no_cuts_for_damped_retries() -> Result<()> {
+        // Invert the term structure so a single refinement cannot clear
+        // all the moving calendar extrema.
+        let times = [0.25, 0.5];
+        let mut input = spot::chain_at_rate(&times, 0., &[], 0.);
+        input.expiries.swap(0, 1);
+        for (expiry, t) in input.expiries.iter_mut().zip(times) {
+            expiry.maturity = t;
+        }
+        let mut cfg = FitConfig::default();
+        cfg.spline.max_cal_refinements = 1;
+        cfg.american.max_iterations = 2;
+        let listed = input.prepare()?;
+        let (chain, raw) = prepare(&listed, &cfg)?;
+        let bounds = times.map(|t| cfg.carry.discount_bounds(chain.spec, t, false));
+        let seed = seed::spot_seed(&chain, &raw, &cfg, &bounds, CashPolicy::Joint)?;
+        let selection = [ResolvedQuoteSelection::All; 2];
+        let driver = Driver::new(&chain, &cfg, &selection, &seed, &bounds, None)?;
+        let mode = seed.select();
+        let trust = Trust::new(false);
+        let mut step = driver.step(mode, seed.plateau, true, true, &driver.pilot, &trust, 0.);
+        let make = |s, c| driver.surface(s, c);
+        let mut proposed = vec![];
+        let first = driver
+            .probe
+            .program(None, &mut proposed, &make, Some(&mut step), None);
+        assert!(first.is_err_and(|e| e.kind() == SolverFailure));
+        assert!(!proposed.is_empty(), "expected cuts before exhaustion");
+
+        let mut cuts = vec![];
+        let mut spent = 0;
+        let result = driver.stage(mode, seed.plateau, None, false, &mut cuts, &mut spent);
+        assert!(result.is_err_and(|e| e.kind() == SolverFailure));
+        assert_eq!(spent, cfg.american.max_iterations);
+        assert!(cuts.is_empty(), "leaked {} cuts after retry", cuts.len());
+        Ok(())
     }
 
     #[test]
@@ -598,19 +647,10 @@ mod tests {
         let driver = Driver::new(&chain, &cfg, &selection, &seed, &bounds, None)?;
         let mut cuts = vec![];
         let mut spent = 0;
-        let selected = driver.stage(
-            DividendMode::Select {
-                allowed: &seed.allowed,
-                continuous: seed.continuous,
-            },
-            seed.plateau,
-            None,
-            false,
-            &mut cuts,
-            &mut spent,
-        )?;
+        let mode = seed.select();
+        let selected = driver.stage(mode, seed.plateau, None, false, &mut cuts, &mut spent)?;
         let before = spot::cash_error(&selected.surface);
-        let full = driver.polish(selected, seed.plateau, false, &mut cuts, &mut spent)?;
+        let full = driver.polish(selected, &seed, false, &mut cuts, &mut spent)?;
         let after = spot::cash_error(&full.surface);
         assert!(after < 0.05 && after < before, "{before} -> {after}");
         spot::check_prices(&input, &full.surface)
@@ -632,31 +672,23 @@ mod tests {
             plateau: false,
             plateau_expiries: vec![false; 3],
             allowed: vec![false, true, false],
+            endogenous_allowed: vec![false, true, false],
+            selection_noise: vec![0.; 3],
             continuous: false,
         };
         let run = |cfg: &FitConfig, recertify: bool| -> Result<_> {
             let driver = Driver::new(&chain, cfg, &selection, &seed, &bounds, None)?;
             let mut cuts = vec![];
             let mut spent = 0;
-            let selected = driver.stage(
-                DividendMode::Select {
-                    allowed: &seed.allowed,
-                    continuous: seed.continuous,
-                },
-                seed.plateau,
-                None,
-                false,
-                &mut cuts,
-                &mut spent,
-            )?;
+            let mode = seed.select();
+            let selected = driver.stage(mode, seed.plateau, None, false, &mut cuts, &mut spent)?;
             let events = selected.surface.carry().dividends().unwrap();
             assert_eq!(events.len(), 1);
             assert_eq!(events[0].latest, times[1]);
             let fit = if recertify {
-                driver.polish(selected, seed.plateau, false, &mut cuts, &mut spent)?
+                driver.polish(selected, &seed, false, &mut cuts, &mut spent)?
             } else {
-                // Control: stop when the event first disappears, while the
-                // optimization still permits a payment in that window.
+                // Control: stop on the original support before pruning.
                 let support = [None, Some(events[0].present_value), None];
                 driver.stage(
                     DividendMode::Debias(&support),
@@ -667,11 +699,23 @@ mod tests {
                     &mut spent,
                 )?
             };
-            assert!(fit.surface.carry().dividends().unwrap().is_empty());
+            let carry = fit.surface.carry();
+            assert_eq!(carry.raw_dividend_pv_steps(), carry.dividend_pv_steps());
             Ok((fit.surface, spent))
         };
-        let (_, pruned) = run(&cfg, false)?;
+        let (constrained, pruned) = run(&cfg, false)?;
+        let carry = constrained.carry();
+        let [event] = carry.dividends().unwrap() else {
+            panic!("fixed support lost its payment");
+        };
+        approx::assert_abs_diff_eq!(
+            event.present_value,
+            MIN_PUBLISHED_DIVIDEND_RATIO * carry.s0,
+            epsilon = DIVIDEND_FLOOR_TOL * carry.s0
+        );
         let (surface, passes) = run(&cfg, true)?;
+        let events = surface.carry().dividends().unwrap();
+        assert!(events.is_empty(), "{events:?}");
         // The reduced model needs two feasible trials of its own.
         assert!(passes >= pruned + 2);
         let audit = crate::audit_surface(&surface, Some(&input), 1e-4, 0.)?;
@@ -706,17 +750,8 @@ mod tests {
         let driver = Driver::new(&chain, &cfg, &selection, &seed, &bounds, None)?;
         let mut cuts = vec![];
         let mut spent = 0;
-        let fit = driver.stage(
-            DividendMode::Select {
-                allowed: &seed.allowed,
-                continuous: seed.continuous,
-            },
-            seed.plateau,
-            None,
-            true,
-            &mut cuts,
-            &mut spent,
-        )?;
+        let mode = seed.select();
+        let fit = driver.stage(mode, seed.plateau, None, true, &mut cuts, &mut spent)?;
         assert!(
             spent <= 15,
             "scaled restart on 200-tick wide chain took {spent} iterations"
