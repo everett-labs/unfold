@@ -15,6 +15,7 @@
 //! American early-exercise bounds, spot/futures anchors, wing margins and dividend onset.
 
 use approx::assert_abs_diff_eq;
+use tests_integration::assert_audit_passed;
 use tests_integration::reference_call;
 use tests_integration::spot;
 use unfold_core::CarrySource;
@@ -247,6 +248,72 @@ fn isolated_american_spot_respects_paired_asks_without_an_external_reference() -
     chain.expiries[0].quotes.push(Quote::call(80., 15.9, 16.));
     let changed = unfold(&chain)?.surface.carry().spot().unwrap();
     assert_abs_diff_eq!(changed, spot, epsilon = chain.tick);
+    Ok(())
+}
+
+#[test]
+fn minute_american_spot_wings_preserve_time_value_and_calendar_order() -> Result<()> {
+    // With zero carry and no dividends the Black reference also prices early exercise.
+    let tick = 0.001;
+    let vol = 0.2;
+    let books = [1. / (365. * 24. * 60.), 7. / 365., 0.25].map(|time: f64| {
+        let width = vol * time.sqrt();
+        let mut quotes = Vec::new();
+        for z in -2..=2 {
+            let k = 100. * (f64::from(z) * width / 2.).exp();
+            let call = 100. * reference_call(k / 100., width * width);
+            let put = call + (k - 100.);
+            quotes.push(Quote::call(k, call - tick, call + tick));
+            quotes.push(Quote::put(k, put - tick, put + tick));
+        }
+        ExpiryQuotes::new(time, quotes)
+    });
+    let mut chain = OptionChain::new(ContractSpec::linear_spot(American), tick, books.into());
+    chain.spot_ref = Some(100.);
+    chain.expiries[0].quotes.extend([
+        Quote::call(75., 24.95, 25.05),
+        Quote::ask_only(Put, 75., tick),
+        Quote::put(125., 24.95, 25.05),
+        Quote::ask_only(Call, 125., tick),
+    ]);
+
+    let fit = unfold(&chain)?;
+    assert_audit_passed(&fit);
+    let audit = fit.audit.as_ref().unwrap();
+    let pairs = chain.expiries.len() - 1;
+    assert_eq!(audit.calendar.unwrap().checked_pairs, pairs);
+    let american = audit.american_calendar.as_ref().unwrap();
+    assert_eq!(american.checked_pairs, pairs);
+    assert_eq!(american.passed, Some(true), "{american:?}");
+    for expiry in fit.surface.expiries() {
+        let pricer = expiry.pricer().normalized();
+        let distribution = expiry.distribution().normalized();
+        for (kind, x) in [(Put, 0.75), (Call, 1.25)] {
+            let value = pricer.european_price(kind, x)?;
+            let density = distribution.density(x);
+            assert!(
+                value > 0. && density.is_finite() && density >= 0.,
+                "T={}, {kind:?} at {x}: {value}, density={density}",
+                expiry.maturity()
+            );
+        }
+        let width = vol * expiry.maturity().sqrt();
+        let grid: Vec<_> = (-80..=80)
+            .map(|i| (f64::from(i) * width / 10.).exp())
+            .collect();
+        let pdf = distribution.densities(&grid);
+        let peak = pdf.iter().copied().fold(0_f64, f64::max);
+        let modes = pdf
+            .windows(3)
+            .filter(|p| p[1] > p[0] && p[1] >= p[2] && p[1] > 1e-4 * peak)
+            .count();
+        assert!(
+            pdf.iter().all(|d| d.is_finite() && *d >= 0.),
+            "T={}, {pdf:?}",
+            expiry.maturity()
+        );
+        assert_eq!(modes, 1, "T={}, {pdf:?}", expiry.maturity());
+    }
     Ok(())
 }
 
