@@ -16,6 +16,7 @@ use approx::assert_abs_diff_eq;
 use approx::assert_relative_eq;
 
 use super::*;
+use crate::engine::SolverStatus;
 
 fn single_span(piece: [f64; 4], put: f64, call: f64, power: f64, rate: f64) -> Curve {
     Curve::from_pieces(vec![0.5, 1.5], vec![piece], put, call, power, rate)
@@ -417,5 +418,132 @@ fn wing_guide_yields_to_hard_calendar_cut_without_infeasibility() -> crate::Resu
         "quoted edge lower bound must hold: call({x_edge:.4}) = {} < {c_edge}",
         curve.call(x_edge)
     );
+    Ok(())
+}
+
+fn intrinsic_pilot(knots: Vec<f64>, power: f64, rate: f64) -> Curve {
+    let mut qp = Qp::default();
+    let basis = Basis::new(&mut qp, knots, power, rate);
+    basis.solve(&vec![0.; qp.num_vars()])
+}
+
+fn assert_wing_distribution(curve: &Curve, power: f64, rate: f64) {
+    let knots = curve.breaks();
+    let (l, r) = (knots[0], knots[knots.len() - 1]);
+    let put = curve.call(l) - (1. - l);
+    let call = curve.call(r);
+    assert!(put > 0. && call > 0., "{knots:?}, put={put}, call={call}");
+
+    // Integrate both analytical tails and each linear density segment.
+    let mut mass = put * power / l + call * rate;
+    let mut moment = put * (power - 1.) + call * (1. + r * rate);
+    for pair in knots.windows(2) {
+        let (a, b) = (pair[0], pair[1]);
+        let (fa, fb) = (curve.density(a), curve.density(b));
+        assert!(fa >= 0. && fb >= 0., "{pair:?}, {fa}, {fb}");
+        mass += (b - a) * (fa + fb) / 2.;
+        moment += (b - a) * ((2. * a + b) * fa + (a + 2. * b) * fb) / 6.;
+    }
+    assert_abs_diff_eq!(mass, 1., epsilon = 1e-10);
+    assert_abs_diff_eq!(moment, 1., epsilon = 1e-10);
+}
+
+#[test]
+fn american_tail_floors_survive_wide_cells_and_decay_underflow() -> crate::Result<()> {
+    let (l, r) = ((-0.45_f64).exp(), 0.45_f64.exp());
+    let left = [0.99, 0.96, 0.9, l];
+    let right = [1.01, 1.04, 1.1, r];
+    let knots = left.into_iter().rev().chain([1.]).chain(right).collect();
+    let (power, rate) = (4., 4.);
+    let pilot = intrinsic_pilot(knots, power, rate);
+    // At the smaller width both end cells span over 20,000 widths,
+    // so exponential decay underflows on both sides.
+    for w in [5e-4, 1e-5] {
+        let mut qp = Qp::default();
+        // Magnify the reserve to separate it from solver residuals.
+        let basis = Basis::around(&mut qp, &pilot, 0.001, 1e-4);
+        basis.density_smooth(&mut qp, &LocalWidth::flat(w), 0.1, (-0.02, 0.02), None);
+        // Pull both wings toward intrinsic, including the knots just
+        // inside the joins where unshifted decay would require huge mass.
+        qp.cost(&basis.call(0.96), 1.);
+        qp.cost(&basis.call(1.04), 1.);
+        let (sol, status) = qp.solve(1e-12)?;
+        assert_eq!(status, SolverStatus::Solved, "w={w}");
+        let curve = basis.solve(&sol);
+        assert_wing_distribution(&curve, power, rate);
+        for wing in [left, right] {
+            for pair in wing.windows(2) {
+                let inner = curve.density(pair[0]);
+                let outer = curve.density(pair[1]);
+                assert!(outer <= inner + 1e-8, "w={w}, {pair:?}, {outer} > {inner}");
+            }
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn american_tail_decay_still_binds_above_the_floor() -> crate::Result<()> {
+    let knots = vec![0.5, 0.75, 0.875, 1., 1.125, 1.25, 1.5];
+    let pilot = intrinsic_pilot(knots, 4., 4.);
+    let tick = 0.001;
+    let decay_ratio = |margin| -> crate::Result<f64> {
+        let mut qp = Qp::default();
+        let basis = Basis::around(&mut qp, &pilot, tick, margin);
+        // Maximize the join premium within the quoted range to push
+        // the last cell against its decay bound.
+        basis.density_smooth(&mut qp, &LocalWidth::flat(0.025), 0.1, (-0.5, 0.5), None);
+        qp.cost(&basis.call(1.5), -1.);
+        let (sol, status) = qp.solve(1e-11)?;
+        assert_eq!(status, SolverStatus::Solved, "margin={margin}");
+        let curve = basis.solve(&sol);
+        let outer = curve.density(1.5);
+        let inner = curve.density(1.25);
+        assert!(
+            outer > 0. && outer < 0.75 * inner,
+            "margin={margin}, outer={outer}, inner={inner}"
+        );
+        Ok(outer / inner)
+    };
+    let baseline = decay_ratio(0.)?;
+    let ordinary = decay_ratio(f64::EPSILON.sqrt() * tick)?;
+    let raised = decay_ratio(0.01)?;
+    assert_relative_eq!(ordinary, baseline, max_relative = 1e-5);
+    assert!(
+        raised > 1.01 * baseline,
+        "baseline={baseline}, raised={raised}"
+    );
+    Ok(())
+}
+
+#[test]
+fn american_join_reserves_fit_both_wing_budgets() -> crate::Result<()> {
+    for (knots, power, rate, margin) in [
+        // Tiny end cells leave almost all the floor mass farther inward.
+        (
+            vec![0.5, 0.51, 0.52, 0.9, 1., 1.1, 1.98, 1.99, 2.],
+            50.,
+            100.,
+            1e-3,
+        ),
+        // The last cell straddles 1. Its triangle consumes more first
+        // moment than the short flat extension, with little room on the
+        // left to compensate for an excessive right reserve.
+        (
+            vec![0.9, 0.902, 0.904, 0.906, 0.908, 0.91, 1.005],
+            500.,
+            2.,
+            0.1,
+        ),
+    ] {
+        let pilot = intrinsic_pilot(knots, power, rate);
+        let mut qp = Qp::default();
+        let basis = Basis::around(&mut qp, &pilot, 1e-4, margin);
+        basis.density_smooth(&mut qp, &LocalWidth::flat(5e-4), 0.1, (-0.11, 0.1), None);
+        let (sol, status) = qp.solve(1e-11)?;
+        assert_eq!(status, SolverStatus::Solved, "{:?}", pilot.breaks());
+        let curve = basis.solve(&sol);
+        assert_wing_distribution(&curve, power, rate);
+    }
     Ok(())
 }

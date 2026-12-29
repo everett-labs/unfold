@@ -83,6 +83,8 @@ pub struct Basis {
     calls: Vec<Row>,
     densities: Vec<Row>,
     put: Row,
+    left_min_density: f64,
+    right_min_density: f64,
 }
 
 impl Basis {
@@ -125,6 +127,7 @@ impl Basis {
         assert!(n >= 5 && knots[0] > 0. && knots.windows(2).all(|p| p[0] < p[1]));
         assert!(power > 1. && rate > 0.);
         let (l, r) = (knots[0], knots[n - 1]);
+        assert!(l < 1. && 1. < r);
         let axis = Axis::new(&knots, power, rate);
 
         // The probe stays in normalized prices with unscaled shape rows.
@@ -191,12 +194,29 @@ impl Basis {
         densities.push(fr);
         // Endpoint densities are positive multiples of the wing prices.
         // The upper bound on the put also enforces the left call slope.
-        // Reserve at most a quarter of each tail's slope budget. The
-        // right call is bounded by both unit prepaid and unit delta.
-        let left_margin = (margin * (put_unit / unit))
-            .min(0.25 * l / power / (1. + (power - 1.) * hl / (2. * l)));
-        let right_margin =
-            (margin * (call_unit / unit)).min(0.25 / (rate * (1. + rate * hr / 2.)).max(1.));
+        // Reserve at most a quarter per wing for the analytical tail plus
+        // either a flat floor to 1 or the triangle forced by the end cell.
+        // A cell can straddle 1. Its triangle contributes half the join
+        // density times the span, centered one third of the way inward.
+        let (left_margin, right_margin, left_min_density, right_min_density) = if margin > 0. {
+            let left_mass = power / l + curvature * (1. - l).max(hl / 2.);
+            let right_tail_moment = 1. + rate * r + (rate * (r - 1.)) * (rate * (r + 1.) / 2.);
+            let right_cell_mass = rate * (1. + rate * hr / 2.);
+            let right_cell_moment = 1. + rate * r + (rate * hr / 2.) * (rate * (r - hr / 3.));
+            let right_budget = right_tail_moment
+                .max(right_cell_mass)
+                .max(right_cell_moment);
+            let left_margin = (margin * (put_unit / unit)).min(0.25 / left_mass);
+            let right_margin = (margin * (call_unit / unit)).min(0.25 / right_budget);
+            (
+                left_margin,
+                right_margin,
+                left_margin * curvature,
+                right_margin * (rate * rate),
+            )
+        } else {
+            (0., 0., 0., 0.)
+        };
         qp.nonnegative(put.clone() - Row::constant(left_margin), min_norm);
         qp.le(put.clone(), Row::constant(l / power));
         qp.nonnegative(
@@ -211,6 +231,8 @@ impl Basis {
             calls,
             densities,
             put,
+            left_min_density,
+            right_min_density,
         }
     }
 
@@ -347,11 +369,23 @@ impl Basis {
             // saturated meshes. Only its additional decay target fades.
             let decay = 0.05 + guide.map_or(0., |g| g.grade) * (rate - 0.05);
             let r_upper = (-decay * delta).exp();
-            let excess = (outer.clone() - inner.clone() * r_upper) * w;
+            let mut excess = outer.clone() - inner.clone() * r_upper;
             if is_outer || i == 0 || i + 2 == x.len() {
-                qp.le(excess, Row::default());
+                let floor = if mid > 1. {
+                    self.right_min_density
+                } else {
+                    self.left_min_density
+                };
+                // Decay only the excess over the mandatory join density.
+                // Below the floor or when r_upper underflows, that alone
+                // would allow an outward increase.
+                if floor > 0. {
+                    qp.le((outer.clone() - inner.clone()) * w, Row::default());
+                    excess = excess - Row::constant((1. - r_upper) * floor);
+                }
+                qp.le(excess * w, Row::default());
             } else if distance > 0. {
-                qp.wing_penalty(excess, (distance / 0.005).powi(2) / delta);
+                qp.wing_penalty(excess * w, (distance / 0.005).powi(2) / delta);
             }
             let wing_quoted = if mid < 1. {
                 quoted.0 < -w
