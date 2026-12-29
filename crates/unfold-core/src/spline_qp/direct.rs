@@ -26,6 +26,7 @@ use super::*;
 use crate::ErrorKind::SolverFailure;
 use crate::audit::audit_american_calendar;
 use crate::carry::CarryConfig;
+use crate::carry::MIN_PUBLISHED_DIVIDEND_RATIO;
 use crate::chain::DeliveryGroup;
 use crate::chain::DeliveryGroupId;
 use crate::engine::FitConfig;
@@ -37,10 +38,15 @@ pub(crate) enum CashPolicy {
     NoPayments,
 }
 
+// Allow one part per million of spot for solver error at the publication floor.
+// Keep payments in this band priced during debiasing, then prune them.
+const DIVIDEND_FLOOR_TOL: f64 = 1e-6;
+
 #[derive(Clone, Copy)]
 enum DividendMode<'a> {
     Select {
         allowed: &'a [bool],
+        smoothed: &'a [bool],
         continuous: bool,
     },
     Debias(&'a [Option<f64>]),

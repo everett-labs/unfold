@@ -15,9 +15,11 @@
 //! Black-box integration tests for declared discrete cash dividends on linear American spot chains.
 
 use approx::assert_abs_diff_eq;
+use tests_integration::assert_audit_passed;
 use tests_integration::spot::DT;
 use tests_integration::spot::RATE;
 use tests_integration::spot::spot_book;
+use tests_integration::spot::spot_book_at_rate;
 use unfold_core::CarryQuery;
 use unfold_core::ContractSpec;
 use unfold_core::DeclaredDividend;
@@ -515,6 +517,46 @@ fn widen_spreads(chain: &mut OptionChain, half_spread: f64) {
             }
         }
     }
+}
+
+#[test]
+fn near_threshold_cash_is_pruned_or_retained_independently_of_input_order() -> Result<()> {
+    // Zero rates make the two cash amounts straddle the PV threshold exactly.
+    let steps = [80, 160, 240, 320];
+    let (real, small, skipped) = (120, 200, 280);
+    for (amount, keep) in [(0.049, false), (0.051, true)] {
+        let mut chain = spot_book_at_rate(&steps, &[(real, 2.), (small, amount)], 0., 0.);
+        widen_spreads(&mut chain, 0.08);
+        chain.spot_ref = Some(100.);
+        chain.rate_curve = vec![RatePoint::new(0.05, 0.), RatePoint::new(1., 0.)];
+        chain.declared_dividends = vec![
+            DeclaredDividend::cash(real as f64 * DT, 2.),
+            DeclaredDividend::cash(small as f64 * DT, amount),
+            DeclaredDividend::cash(skipped as f64 * DT, 0.03),
+        ];
+        let fit = unfold(&chain)?;
+        assert_audit_passed(&fit);
+        let events = fit.surface.carry().dividends().unwrap();
+        assert_eq!(
+            events.len(),
+            if keep { 2 } else { 1 },
+            "{amount}: {events:?}"
+        );
+        assert_eq!(events[0].estimated_time, real as f64 * DT);
+        assert_abs_diff_eq!(events[0].present_value, 2., epsilon = 0.05);
+        if keep {
+            assert_eq!(events[1].estimated_time, small as f64 * DT);
+            assert!(events[1].present_value > 0.05, "{events:?}");
+            assert_abs_diff_eq!(events[1].present_value, amount, epsilon = 0.001);
+        }
+
+        chain.expiries.reverse();
+        chain.declared_dividends.reverse();
+        let reversed = unfold(&chain)?;
+        assert_audit_passed(&reversed);
+        assert_eq!(reversed.surface.carry().dividends().unwrap(), events);
+    }
+    Ok(())
 }
 
 #[test]

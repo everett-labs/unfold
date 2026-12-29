@@ -402,8 +402,12 @@ impl Step<'_> {
                 bail!(UnfoldError::invalid_input("missing spot dividend schedule"));
             };
             let valid = match mode {
-                Select { allowed, .. } => {
-                    allowed.len() == n && base.raw_dividend_pv_steps().is_some_and(|v| v.len() == n)
+                Select {
+                    allowed, smoothed, ..
+                } => {
+                    allowed.len() == n
+                        && smoothed.len() == n
+                        && base.raw_dividend_pv_steps().is_some_and(|v| v.len() == n)
                 }
                 Debias(support) => {
                     support.len() == n
@@ -483,7 +487,7 @@ impl Step<'_> {
                     || pairs == 0
                     || (fixed && chain.pairs[j].len() <= 3);
                 let active = match mode {
-                    Select { allowed, .. } => allowed[j] && at.dividend_pv_steps().unwrap()[j] > 0.,
+                    Select { smoothed, .. } => smoothed[j],
                     Debias(support) => support[j].is_some(),
                 };
                 let weight = if anchored {
@@ -508,7 +512,8 @@ impl Step<'_> {
                 (shared.clone(), 0, false)
             };
 
-            // Smooth discount slopes more strongly on either side of a cash event.
+            // Keep slope weights fixed throughout a stage, even when a
+            // selection step crosses the cash publication threshold.
             let (lo, hi) = self.bounds[j];
             let dd = if lo == hi && lo == at.d[j] {
                 Row::default()
@@ -583,7 +588,7 @@ impl Step<'_> {
             self.model.forwards.push(df.clone());
             self.model.discounts.push(dd.clone());
             if let Some((mode, pv)) = spot {
-                let dh = self.payment(qp, mode, j, pv[j], tick);
+                let dh = self.payment(qp, mode, j, pv[j], tick, &s);
                 total = total + (Row::constant(pv[j]) + dh.clone());
                 let (ac, hc) = CarryCurve::caps(t);
                 qp.le(total.clone(), s.clone() * hc);
@@ -684,7 +689,15 @@ impl Step<'_> {
         Ok(())
     }
 
-    fn payment(&mut self, qp: &mut Qp, mode: DividendMode, j: usize, pv: f64, tick: f64) -> Row {
+    fn payment(
+        &mut self,
+        qp: &mut Qp,
+        mode: DividendMode,
+        j: usize,
+        pv: f64,
+        tick: f64,
+        spot: &Row,
+    ) -> Row {
         let prior = match mode {
             Select { allowed, .. } => {
                 allowed[j].then(|| self.probe.carry.dividend_pv_steps().unwrap()[j])
@@ -700,10 +713,10 @@ impl Step<'_> {
         };
         let dh = self.model.free(qp, CarryVar::Payment(j), tick);
         let h = Row::constant(pv) + dh.clone();
-        qp.le(Row::default(), h.clone());
         let declared = self.probe.chain.expiries[j].declared_dividend;
         let ridge = match mode {
             Select { .. } => {
+                qp.le(Row::default(), h.clone());
                 let l1 = if prior > 0. && declared.is_some() {
                     0.001
                 } else {
@@ -716,7 +729,10 @@ impl Step<'_> {
                     0.0005
                 }
             }
-            Debias(_) => 5e-6,
+            Debias(_) => {
+                qp.le(spot.clone() * MIN_PUBLISHED_DIVIDEND_RATIO, h.clone());
+                5e-6
+            }
         };
         qp.penalty((h - Row::constant(prior)) * (1. / tick), ridge);
         dh
@@ -1757,7 +1773,37 @@ impl<'a> Step<'a> {
         self.model.evaluate(x, self.damping, &before, &carry);
         self.model.next_basis = self.basis + self.model.basis_move.eval(x);
         self.model.predicted += self.predicted_rate_change(x) + self.predicted_dividend_change(x);
-        carry.trial(at, self.probe.chain)
+        self.trial(carry)
+    }
+
+    fn trial(&self, carry: DecodedCarry) -> Result<CarryCurve> {
+        let at = self.current.carry();
+        let chain = self.probe.chain;
+        let Some(Debias(support)) = self.spot.map(|s| s.mode) else {
+            return carry.trial(at, chain);
+        };
+        // Keep the tree on the fixed support even if the QP lands a few
+        // ulps below the floor. Reject larger violations, including extrapolations.
+        let lower = (MIN_PUBLISHED_DIVIDEND_RATIO - DIVIDEND_FLOOR_TOL) * carry.spot;
+        for (event, &pv) in support.iter().zip(&carry.payments) {
+            let valid = if event.is_some() {
+                pv >= lower
+            } else {
+                pv == 0.
+            };
+            if !valid {
+                bail!(UnfoldError::solver_failure(
+                    "dividend outside debias support"
+                ));
+            }
+        }
+        at.trial_published(
+            chain,
+            carry.spot,
+            carry.forward,
+            carry.discount,
+            carry.payments,
+        )
     }
 
     pub(in crate::spline_qp) fn refresh_calendar(&self) -> bool {
@@ -1896,7 +1942,7 @@ impl<'a> Step<'a> {
             }
         }
         let reg_change = self.model.eval_regularizer(&x_ext, &before, &bounded);
-        let Ok(carry) = bounded.trial(at, chain) else {
+        let Ok(carry) = self.trial(bounded) else {
             return Ok(None);
         };
         let next_basis = self.basis + alpha * (self.model.next_basis - self.basis);

@@ -22,7 +22,19 @@ pub(super) struct Seed {
     pub plateau: bool,
     pub plateau_expiries: Vec<bool>,
     pub allowed: Vec<bool>,
+    pub endogenous_allowed: Vec<bool>,
+    pub selection_noise: Vec<f64>,
     pub continuous: bool,
+}
+
+impl Seed {
+    pub(super) fn select(&self) -> DividendMode<'_> {
+        DividendMode::Select {
+            allowed: &self.allowed,
+            smoothed: &self.endogenous_allowed,
+            continuous: self.continuous,
+        }
+    }
 }
 
 fn elapsed(times: &[f64], j: usize) -> f64 {
@@ -722,6 +734,8 @@ pub(super) fn spot_seed(
             plateau: false,
             plateau_expiries: vec![false; n],
             allowed: vec![false; n],
+            endogenous_allowed: vec![false; n],
+            selection_noise: vec![0.; n],
             continuous: true,
         });
     }
@@ -736,6 +750,13 @@ pub(super) fn spot_seed(
     let plateau = plateau_expiries.iter().any(|&p| p);
     let mut h = vec![0_f64; n];
     let mut allowed = vec![false; n];
+    let is_declared_cash = |k: usize| {
+        chain.expiries[k]
+            .declared_dividend
+            .and_then(|decl| decl.amount)
+            .is_some()
+    };
+    let mut selection_noise = vec![0.; n];
     let pair_uncertainty = (0..n)
         .map(|j| {
             let mut near = books[j]
@@ -788,6 +809,8 @@ pub(super) fn spot_seed(
                     let raw_drop = pilot.d[j] * (pilot.f[j - 1] - pilot.f[j]);
                     if raw_drop > floor {
                         h[j] = drop.min(excess.max(0.));
+                    } else if !is_declared_cash(j) {
+                        selection_noise[j] = pair_noise;
                     }
                 }
             }
@@ -922,12 +945,6 @@ pub(super) fn spot_seed(
     let base_h = h.clone();
     let a_now = |k: usize| d[k] * f[k];
     let front_now = a_now(0);
-    let is_declared_cash = |k: usize| {
-        chain.expiries[k]
-            .declared_dividend
-            .and_then(|decl| decl.amount)
-            .is_some()
-    };
     let min_growth = -cfg.max_rate.max(0.5);
     let mut clean_a_slopes: Vec<f64> = (1..n)
         .filter(|&k| {
@@ -1095,6 +1112,8 @@ pub(super) fn spot_seed(
         plateau,
         plateau_expiries,
         allowed,
+        endogenous_allowed,
+        selection_noise,
         continuous,
     })
 }

@@ -157,6 +157,8 @@ pub struct ImpliedDividend {
     pub estimated_cash: f64,
 }
 
+pub(crate) const MIN_PUBLISHED_DIVIDEND_RATIO: f64 = 5e-4;
+
 /// Discrete dividends inferred from a linear spot option chain.
 #[derive(Debug, Clone)]
 pub(crate) struct DividendSchedule {
@@ -223,7 +225,7 @@ impl DividendSchedule {
         // threshold only to the schedule used for pricing and yields.
         let raw_steps = pv_steps.clone();
         for step in &mut pv_steps {
-            if *step < 5e-4 * spot {
+            if *step < MIN_PUBLISHED_DIVIDEND_RATIO * spot {
                 *step = 0.;
             }
         }
