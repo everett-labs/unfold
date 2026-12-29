@@ -63,7 +63,7 @@ impl Row {
     }
     // Derivatives and put parity reuse variables. Combine like terms
     // before the outer product so a cancelled term leaves no matrix entry.
-    fn canonical(mut self) -> Self {
+    pub(super) fn canonical(mut self) -> Self {
         self.terms.sort_by_key(|&(j, _)| j);
         self.terms.dedup_by(|next, prev| {
             if next.0 != prev.0 {

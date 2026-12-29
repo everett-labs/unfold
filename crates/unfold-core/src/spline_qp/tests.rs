@@ -18,6 +18,7 @@ use approx::assert_abs_diff_eq;
 use approx::assert_abs_diff_ne;
 
 use super::SplineSolution;
+use super::coupled_cut;
 use super::qp::Qp;
 use super::qp::Row;
 use super::quotes::LocalWidth;
@@ -40,6 +41,26 @@ use crate::score_quotes;
 use crate::test_support::load_fixture;
 use crate::unfold;
 use crate::unfold_with;
+
+#[test]
+fn coupled_cut_retains_full_clearance_across_the_calendar_boundary() {
+    // The gap rose from 0.99 to 1.01 times the limit. Reaching 0.25
+    // requires moving 0.74 below the starting point in units of the limit.
+    let tick = 0.25;
+    let limit = 0.5 * tick;
+    let cut = |row, trial| coupled_cut(row, &[trial], 1.01 * limit, limit, tick);
+    let slope = Row::var(0) * limit;
+    for base in [0., 1e16] {
+        let excess = cut(Row::constant(base) + slope.clone(), 0.02).unwrap();
+        assert_abs_diff_eq!(excess.eval(&[0.02]), 0.38, epsilon = 1e-12);
+        assert_abs_diff_eq!(excess.eval(&[-0.74]), 0., epsilon = 1e-12);
+    }
+    // A repeat at zero projected movement still needs the full correction.
+    let repeat = cut(slope.clone(), 0.).unwrap();
+    assert_abs_diff_eq!(repeat.eval(&[0.]), 0.38, epsilon = 1e-12);
+    assert!(cut(slope.clone() - slope.clone(), 0.02).is_none());
+    assert!(cut(slope * f64::NAN, 0.02).is_none());
+}
 
 fn assert_same_prices_and_densities(
     chain: &OptionChain,

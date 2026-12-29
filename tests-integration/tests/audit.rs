@@ -16,6 +16,7 @@
 
 use approx::assert_abs_diff_eq;
 use tests_integration::TestResult;
+use tests_integration::assert_audit_passed;
 use tests_integration::load_fixture;
 use tests_integration::reference_call;
 use unfold_core::AuditReport;
@@ -44,10 +45,9 @@ fn assert_invalid_query<T: std::fmt::Debug>(query: Result<T>) {
     assert_eq!(err.kind(), ErrorKind::InvalidInput, "{err}");
 }
 
-fn disjoint_american_chain(early_forward: f64, later_forward: f64) -> OptionChain {
+fn disjoint_american_chain(early_forward: f64, later_forward: f64, tick: f64) -> OptionChain {
     // With the same total variance, increasing the forward pushes the
     // later put below the earlier one. The grids start disjoint.
-    let tick = 0.01;
     let expiry = |time, forward: f64, start: i32| {
         let mut quotes = Vec::new();
         for index in 0..=10 {
@@ -236,7 +236,7 @@ fn calendar_checks_follow_expiry_count_and_contract_spec()
 
 #[test]
 fn american_calendar_refines_nearly_tied_prices_before_passing() -> Result<()> {
-    let mut chain = disjoint_american_chain(100., 104.);
+    let mut chain = disjoint_american_chain(100., 104., 0.01);
     // The default update budget must remain available through repeated certification.
     let separate = unfold(&chain)?.surface;
     let strike = 99.;
@@ -274,7 +274,7 @@ fn american_calendar_refines_nearly_tied_prices_before_passing() -> Result<()> {
 
 #[test]
 fn american_calendar_reprices_the_unquoted_right_on_the_final_surface() -> Result<()> {
-    let mut chain = disjoint_american_chain(100., 103.);
+    let mut chain = disjoint_american_chain(100., 103., 0.01);
     let separate = unfold(&chain)?.surface;
 
     // A nonbinding call ask creates a shared strike. The put is still
@@ -353,7 +353,7 @@ fn american_calendar_distinguishes_partial_coverage_from_no_comparisons() -> Res
 
 #[test]
 fn american_put_keeps_earlier_exercise_dates_between_tree_nodes() -> Result<()> {
-    let surface = unfold(&disjoint_american_chain(99., 104.))?.surface;
+    let surface = unfold(&disjoint_american_chain(99., 104., 0.01))?.surface;
     let near = surface.expiry(0).unwrap();
     let far = surface.expiry(1).unwrap();
     let strike = 200.;
@@ -418,6 +418,64 @@ fn other_delivery(t: f64, f: f64, tick: f64) -> ExpiryQuotes {
     e.delivery = Some("B".into());
     e.public_forward = Some(f);
     e
+}
+
+#[test]
+fn fixed_strike_refinement_clears_inversions_in_either_quote_order() -> Result<()> {
+    // Equal total variances and a rising forward invert the unquoted spot put.
+    let mut spot = disjoint_american_chain(100., 112., 0.02);
+    for expiry in &mut spot.expiries {
+        expiry.quotes.push(Quote::ask_only(Call, 102., 100.));
+    }
+    // The intervening delivery tightens the tick for the skewed outer pair.
+    let mut futures = skewed_futures(0.194);
+    futures.expiries.insert(1, other_delivery(0.5, 25., 0.004));
+
+    for (mut chain, right) in [(spot, Put), (futures, Call)] {
+        let mut cfg = FitConfig::default();
+        cfg.spline.max_cal_refinements = 0;
+        let unchecked = unfold_with(&chain, &cfg)?;
+        let before = unchecked.audit.unwrap().american_calendar.unwrap();
+        assert_eq!(before.passed, Some(false), "{before:?}");
+        assert_eq!(before.worst.unwrap().kind, right);
+
+        let fit = unfold(&chain)?;
+        assert_audit_passed(&fit);
+        for expiry in &mut chain.expiries {
+            expiry.quotes.reverse();
+        }
+        let reversed = unfold(&chain)?;
+        assert_audit_passed(&reversed);
+        let far = chain.expiries.len() - 1;
+        let calendar = fit.audit.unwrap().american_calendar.unwrap();
+        assert_eq!(calendar.passed, Some(true), "{calendar:?}");
+        let mut comparisons = 0;
+        for quote in &chain.expiries[0].quotes {
+            let k = quote.strike;
+            if !chain.expiries[far].quotes.iter().any(|q| q.strike == k) {
+                continue;
+            }
+            for kind in [Call, Put] {
+                // Reprice both rights independently of the audit's cached trees.
+                let price = |surface: &Surface, j| -> Result<f64> {
+                    let slice = surface.expiry(j).unwrap();
+                    let at = |n| slice.pricer().with_min_tree_steps(n)?.price(kind, k);
+                    Ok(at(400)?.midpoint(at(401)?))
+                };
+                let near = price(&fit.surface, 0)?;
+                let later = price(&fit.surface, far)?;
+                assert!(
+                    near <= later + calendar.tolerance,
+                    "{kind:?} K={k}: {near} vs {later}, {calendar:?}"
+                );
+                assert_abs_diff_eq!(near, price(&reversed.surface, 0)?, epsilon = 1e-7);
+                assert_abs_diff_eq!(later, price(&reversed.surface, far)?, epsilon = 1e-7);
+                comparisons += 1;
+            }
+        }
+        assert_eq!(comparisons, before.comparisons);
+    }
+    Ok(())
 }
 
 #[test]

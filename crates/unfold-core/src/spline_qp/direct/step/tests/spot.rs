@@ -360,6 +360,63 @@ fn coupled_calendar_repairs_broad_inversions() -> Result<()> {
 }
 
 #[test]
+fn shrinking_put_inversion_moves_carry_only_on_repeat() -> Result<()> {
+    let (mut input, reference) = fixture()?;
+    // Only 110 is shared. The missing put forces a smile-only first cut.
+    for q in &mut input.expiries[1].quotes {
+        if q.strike != 110. || q.kind == Put {
+            q.strike += 0.5;
+        }
+    }
+    let chain = input.prepare()?;
+    let mut solution = reference.clone().into_solution();
+    solution.curves[0] = reference.curve(1).clone();
+    let mut raw = DecodedCarry::from_curve(reference.carry());
+    raw.forward[0] -= 4.;
+    let current = make(solution, raw.trial(reference.carry(), &chain)?);
+    let probe = fit(&chain, current.carry(), &CONFIG)?;
+    let mut step = spot_step(&probe, &current, SUPPORT);
+    let (qp, bases) = build(&mut step)?;
+    let mut history = HashSet::new();
+    let mut previous = f64::INFINITY;
+    for round in 0..3 {
+        let mut x = vec![0.; qp.num_vars()];
+        for &(var, column, scale) in &step.model.free_carry {
+            if matches!(var, CarryVar::Forward(0)) {
+                x[column] = f64::from(round) * TICK / 10. / scale;
+            }
+        }
+        let trial = current.clone().with_carry(step.decode(&x)?);
+        let inversions = gaps(&trial, &[110.])?;
+        let [gap] = inversions[..] else {
+            panic!("{inversions:?}")
+        };
+        assert!(gap < previous, "{previous} -> {gap}");
+        previous = gap;
+
+        // Project onto this round's cut alone. A smile-only cut cannot
+        // change the optimal forward, whereas the coupled tangent can.
+        let mut cuts = Qp::default();
+        for &target in &x {
+            let delta = cuts.var() - Row::constant(target);
+            cuts.penalty(delta, 1.);
+        }
+        let (count, _) =
+            probe.fixed_strike_cuts(&mut cuts, &bases, &trial, (&step, &x), &mut history)?;
+        assert_eq!(count, 1);
+        let (projected, _) = cuts.solve(CONFIG.spline.solver_tol)?;
+        let forward = step.decode(&projected)?.f[0];
+        let change = forward - trial.carry().f[0];
+        if round == 0 {
+            assert_abs_diff_eq!(change, 0., epsilon = 1e-9);
+        } else {
+            assert!(change > 1e-9, "round {round}, forward change {change}");
+        }
+    }
+    Ok(())
+}
+
+#[test]
 fn fixed_strike_cuts_clears_uncertified_put_inversions_within_budget() -> Result<()> {
     // Start from an uncertified pilot where expiry 0 is inflated relative to
     // expiry 1 on ITM puts while moving down toward the true quotes on step 1
