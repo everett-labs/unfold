@@ -20,6 +20,7 @@ mod step;
 pub(super) use book::contrast;
 pub(crate) use book::contrast_scores;
 pub(crate) use book::prepare;
+use seed::SpotAnchor;
 pub(crate) use seed::supported_term;
 
 use super::*;
@@ -54,6 +55,7 @@ enum DividendMode<'a> {
 
 #[derive(Clone, Copy)]
 struct SpotMode<'a> {
+    anchor: SpotAnchor,
     mode: DividendMode<'a>,
     plateau: bool,
     refresh: bool,

@@ -19,6 +19,9 @@ use super::*;
 use crate::chain::Row;
 use crate::statistics::median;
 
+// Allow for small timing differences between feeds when two ticks are tiny relative to spot.
+const EXERCISE_REFUTATION_REL_TOL: f64 = 2e-4;
+
 pub(super) fn selected_min_tick(chain: &PreparedChain<'_>, selected: &[bool]) -> f64 {
     (0..chain.rows.len())
         .filter(|&i| selected[i])
@@ -47,6 +50,23 @@ pub(super) fn effective_min_tick(
         .unwrap_or_else(|| selected_min_tick(chain, selected))
 }
 
+// A single bad strike can recur across expiries. Require independent
+// immediate-exercise violations in the same direction.
+fn exercise_refutes(chain: &PreparedChain<'_>, spot: f64) -> bool {
+    [OptionKind::Call, OptionKind::Put].into_iter().any(|kind| {
+        let mut breaches = chain.rows.iter().filter(|r| {
+            r.kind == kind
+                && r.raw_spread().is_some_and(|q| {
+                    let tolerance = (2. * r.tick).max(EXERCISE_REFUTATION_REL_TOL * spot);
+                    kind.intrinsic(spot, r.strike) > q.ask.value() + tolerance
+                })
+        });
+        breaches
+            .next()
+            .is_some_and(|first| breaches.any(|r| r.strike != first.strike))
+    })
+}
+
 pub(crate) fn prepare<'a>(
     chain: &'a PreparedChain<'a>,
     cfg: &FitConfig,
@@ -60,6 +80,16 @@ pub(crate) fn prepare<'a>(
     let otm = cfg.quote_selection == crate::QuoteSelection::OtmOnly;
     let eligible = |i: usize| !otm || chain.has_parity_pair(&chain.rows[i]);
     let mut book = screened(chain.clone(), &cfg.carry, eligible);
+    if book.spec.is_american() && !book.spec.is_futures() && book.expiries.len() > 1 {
+        book.spot_ref = book.spot_ref.filter(|&s| {
+            // Unpaired ITM quotes can refute spot even when excluded from parity.
+            if otm {
+                !exercise_refutes(&screened(chain.clone(), &cfg.carry, |_| true), s)
+            } else {
+                !exercise_refutes(&book, s)
+            }
+        });
+    }
     let mut carry = CarryCurve::direct_seed(&book, &cfg.carry, otm, None)?;
     // Each broken pair can exclude an ask that shielded another bid.
     if otm && book.rows.iter().any(|r| !book.has_parity_pair(r)) {

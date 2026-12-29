@@ -160,11 +160,14 @@ pub(super) fn precision(chain: &PreparedChain<'_>, j: usize) -> f64 {
         .sum()
 }
 
-fn unanchored_term(chain: &PreparedChain<'_>, j: usize) -> bool {
-    !chain.spec.is_futures()
-        && chain.expiries.len() > 5
-        && chain.spot_ref.is_none()
-        && chain.expiries[j].public_forward.is_none()
+impl SpotAnchor {
+    fn penalty(self) -> Option<f64> {
+        match self {
+            Self::Fixed => None,
+            Self::Anchored => Some(0.1),
+            Self::Unanchored => Some(1e-4),
+        }
+    }
 }
 
 pub(super) fn pilot_support(unit: f64, base: &CarryCurve) -> f64 {
@@ -377,6 +380,14 @@ fn perturb(base: f64, h: f64) -> Option<(f64, f64)> {
 }
 
 impl Step<'_> {
+    fn unanchored_term(&self, j: usize) -> bool {
+        let chain = self.probe.chain;
+        self.spot
+            .is_some_and(|s| s.anchor == SpotAnchor::Unanchored)
+            && chain.expiries.len() > 5
+            && chain.expiries[j].public_forward.is_none()
+    }
+
     fn expiry_min_tick(&self, j: usize) -> Option<f64> {
         let chain = self.probe.chain;
         book::reliable_min_tick(
@@ -425,12 +436,11 @@ impl Step<'_> {
         };
         let selected = self.selected;
         let tick = self.effective_min_tick();
-        let fixed = at.f.len() == 1 && chain.spot_ref.is_some();
-        if spot.is_some() && !fixed {
+        let anchor = self.spot.map(|s| s.anchor);
+        if let Some(weight) = anchor.and_then(SpotAnchor::penalty) {
             let ds = self.model.free(qp, CarryVar::Spot, tick);
-            let anchored = chain.spot_ref == Some(base.s0);
             let delta = ds.clone() + Row::constant(at.s0 - base.s0);
-            qp.penalty(delta * (1. / tick), if anchored { 0.1 } else { 1e-4 });
+            qp.penalty(delta * (1. / tick), weight);
             self.model.carry_metric(&ds, 1. / tick, 1.);
             self.model.spot = ds;
         }
@@ -476,7 +486,7 @@ impl Step<'_> {
             let tick = spot.and_then(|_| self.expiry_min_tick(j)).unwrap_or(tick);
             let unit = tick.max(f * 1e-5);
             let prec = precision(chain, j);
-            let unanchored = unanchored_term(chain, j);
+            let unanchored = self.unanchored_term(j);
             // Spot has one forward per expiry. Futures use the shared delivery forward.
             let (df, pairs, active) = if let Some((mode, _)) = spot {
                 let pairs = chain.pairs[j]
@@ -485,7 +495,7 @@ impl Step<'_> {
                     .count();
                 let anchored = matches!(at.sources()[j], crate::carry::CarrySource::SpotReference)
                     || pairs == 0
-                    || (fixed && chain.pairs[j].len() <= 3);
+                    || (anchor == Some(SpotAnchor::Fixed) && chain.pairs[j].len() <= 3);
                 let active = match mode {
                     Select { smoothed, .. } => smoothed[j],
                     Debias(support) => support[j].is_some(),
@@ -1269,7 +1279,7 @@ impl<'a> Step<'a> {
             let tangent = market.tangent_for_expiry(j, self.current.default_min_tree_steps);
             let curve = self.current.curve(j);
             let pricer = self.current.expiry(j).unwrap().pricer();
-            let transfer_wide = unanchored_term(chain, j)
+            let transfer_wide = self.unanchored_term(j)
                 && self.current.resolved_quote_selection()[j] == ResolvedQuoteSelection::All;
             let mut rows = chain.expiries[j]
                 .rows

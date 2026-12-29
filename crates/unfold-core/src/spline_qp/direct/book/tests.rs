@@ -12,6 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+use super::super::tests::spot::chain_at_rate;
 use super::*;
 use crate::ContractSpec;
 use crate::ExerciseStyle::American;
@@ -22,6 +23,7 @@ use crate::OptionKind::Put;
 use crate::PremiumStyle::FuturesStyle;
 use crate::PremiumStyle::Upfront;
 use crate::Quote;
+use crate::QuoteSelection::All;
 use crate::QuoteSelection::OtmOnly;
 
 fn input(style: crate::PremiumStyle, tick: f64, quotes: Vec<Quote>) -> OptionChain {
@@ -29,6 +31,131 @@ fn input(style: crate::PremiumStyle, tick: f64, quotes: Vec<Quote>) -> OptionCha
     expiry.public_forward = Some(100.);
     let spec = ContractSpec::linear_futures(American, style);
     OptionChain::new(spec, tick, vec![expiry])
+}
+
+fn spot_book(spot: f64, wings: [Vec<Quote>; 2]) -> OptionChain {
+    let expiries = [0.25, 0.5]
+        .into_iter()
+        .zip(wings)
+        .map(|(t, mut quotes)| {
+            quotes.extend([Quote::call(100., 3.99, 4.), Quote::put(100., 3.99, 4.)]);
+            ExpiryQuotes::new(t, quotes)
+        })
+        .collect();
+    let mut data = OptionChain::new(ContractSpec::linear_spot(American), 0.01, expiries);
+    data.spot_ref = Some(spot);
+    data
+}
+
+fn assert_reference(data: &OptionChain, expected: Option<f64>) -> Result<()> {
+    let chain = data.prepare()?;
+    for quote_selection in [All, OtmOnly] {
+        let cfg = FitConfig {
+            quote_selection,
+            ..FitConfig::default()
+        };
+        let (book, _) = prepare(&chain, &cfg)?;
+        assert_eq!(book.spot_ref, expected, "{quote_selection:?} {data:?}");
+    }
+    Ok(())
+}
+
+#[test]
+fn unpaired_exercise_breaches_must_exceed_two_local_ticks_on_the_same_right() -> Result<()> {
+    for (sign, first, mut second) in [
+        (
+            1.,
+            Quote::call(80., 19.99, 20.),
+            Quote::call(90., 9.875, 10.),
+        ),
+        (
+            -1.,
+            Quote::put(120., 19.99, 20.),
+            Quote::put(110., 9.875, 10.),
+        ),
+    ] {
+        second.tick = Some(0.125);
+        let mut data = spot_book(100. + sign * 0.25, [vec![first], vec![second.clone()]]);
+        assert_reference(&data, data.spot_ref)?;
+        data.spot_ref = Some(100. + sign * 0.375);
+        assert_reference(&data, None)?;
+        data.expiries.truncate(1);
+        data.expiries[0].quotes.push(second);
+        assert_reference(&data, data.spot_ref)?;
+    }
+    Ok(())
+}
+
+#[test]
+fn penny_tick_exercise_breaches_must_exceed_two_basis_points_of_spot() -> Result<()> {
+    let spot = 700.;
+    for (bps, expected) in [(1.5, Some(spot)), (3., None)] {
+        let expiries = [(0.25, 600.), (0.5, 650.)].map(|(t, k)| {
+            let ask = spot - k - spot * bps / 10_000.;
+            let quotes = vec![
+                Quote::call(k, ask - 0.01, ask),
+                Quote::call(spot, 3.99, 4.),
+                Quote::put(spot, 3.99, 4.),
+            ];
+            ExpiryQuotes::new(t, quotes)
+        });
+        let mut data = OptionChain::new(ContractSpec::linear_spot(American), 0.01, expiries.into());
+        data.spot_ref = Some(spot);
+        assert_reference(&data, expected)?;
+    }
+    Ok(())
+}
+
+#[test]
+fn repeated_strikes_opposite_rights_and_one_sided_asks_cannot_corroborate() -> Result<()> {
+    let call = Quote::call(80., 18.99, 19.);
+    for other in [
+        call.clone(),
+        Quote::put(110., 8.99, 9.),
+        Quote::ask_only(Call, 90., 9.),
+    ] {
+        let data = spot_book(100., [vec![call.clone()], vec![other]]);
+        assert_reference(&data, data.spot_ref)?;
+    }
+    Ok(())
+}
+
+#[test]
+fn screened_vertical_and_butterfly_violations_cannot_refute_spot() -> Result<()> {
+    let wings = vec![Quote::call(80., 18.99, 19.), Quote::call(90., 8.99, 9.)];
+    let data = spot_book(100., [wings, vec![]]);
+    assert_reference(&data, None)?;
+    // Either pair of asks removes the bid at 80, leaving just one live breach.
+    for witnesses in [[(85., 11.), (87., 10.)], [(78., 19.125), (82., 17.125)]] {
+        let mut quotes = data.clone();
+        quotes.expiries[0]
+            .quotes
+            .extend(witnesses.map(|(k, a)| Quote::ask_only(Call, k, a)));
+        assert_reference(&quotes, data.spot_ref)?;
+    }
+    Ok(())
+}
+
+#[test]
+fn synchronized_spot_survives_front_cash_yield_and_rate_changes() -> Result<()> {
+    let times = [0.1, 0.5];
+    let mut rising = chain_at_rate(&times[..1], 0., &[], 0.01);
+    rising
+        .expiries
+        .extend(chain_at_rate(&times[1..], 0., &[], 0.06).expiries);
+    for data in [
+        rising,
+        chain_at_rate(&times, 0., &[(0.05, 3.)], 0.04),
+        chain_at_rate(&times, 0.08, &[], 0.04),
+        chain_at_rate(&times, 0., &[], -0.02),
+    ] {
+        let mut cfg = FitConfig::default();
+        cfg.carry.allow_negative_rates = true;
+        let chain = data.prepare()?;
+        let (book, _) = prepare(&chain, &cfg)?;
+        assert_eq!(book.spot_ref, Some(100.), "{data:?}");
+    }
+    Ok(())
 }
 
 #[test]
