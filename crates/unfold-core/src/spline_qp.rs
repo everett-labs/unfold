@@ -24,6 +24,7 @@ mod surface;
 
 use std::collections::BTreeMap;
 use std::collections::BTreeSet;
+use std::collections::HashSet;
 use std::collections::btree_map::Entry;
 
 use exn::bail;
@@ -168,6 +169,25 @@ impl SplineSolution {
 pub(crate) struct CalendarCut {
     pair: DeliveryPair,
     x: f64,
+}
+
+#[derive(PartialEq, Eq, Hash)]
+struct FixedStrike {
+    earlier: usize,
+    later: usize,
+    kind: OptionKind,
+    strike_bits: u64,
+}
+
+// Remove the common premium before scaling so a small correction survives
+// even when it is below the spacing of representable prices at that premium.
+fn coupled_cut(row: Row, solution: &[f64], gap: f64, tolerance: f64, tick: f64) -> Option<Row> {
+    let origin = row.constant_term();
+    let movement = ((row - Row::constant(origin)) * (1. / tick)).canonical();
+    // An iterate near the calendar limit may need a negative bound to
+    // restore clearance. Keep the full correction across refinement rounds.
+    let rhs = movement.eval(solution) - (gap - 0.25 * tolerance) / tick;
+    (movement.has_terms() && rhs.is_finite()).then(|| movement - Row::constant(rhs))
 }
 
 pub(crate) struct Probe<'a> {
@@ -477,7 +497,7 @@ impl<'a> Probe<'a> {
                 loss.expand(&mut qp);
             }
         }
-        let mut history = BTreeMap::new();
+        let mut history = HashSet::new();
         for round in 0..=cfg.max_cal_refinements {
             let (solution, status) = qp
                 .solve(cfg.solver_tol)
@@ -587,7 +607,7 @@ impl<'a> Probe<'a> {
         bases: &[Basis],
         candidate: &Surface,
         (step, solution): (&direct::Step<'_>, &[f64]),
-        history: &mut BTreeMap<(usize, usize, bool, u64), f64>,
+        history: &mut HashSet<FixedStrike>,
     ) -> Result<(usize, TerminalPrices)> {
         let carry = candidate.carry();
         // Match the audit, which covers every listed contract on both rights.
@@ -641,9 +661,15 @@ impl<'a> Probe<'a> {
             let tick = self.ticks[i].min(self.ticks[j]);
             for (kind, k, near, far) in violations {
                 let gap = near.value() - far.value();
-                let key = (i, j, kind == OptionKind::Put, k.to_bits());
-                let stalled = history.insert(key, gap).is_some_and(|old| gap >= old);
-                let refresh = broad || stalled;
+                // A shrinking gap can still outlast the refinement budget.
+                // Rebuild the coupled tangent on every repeat of this contract.
+                let repeated = !history.insert(FixedStrike {
+                    earlier: i,
+                    later: j,
+                    kind,
+                    strike_bits: k.to_bits(),
+                });
+                let refresh = broad || repeated;
                 let local = (!refresh).then_some(step);
                 if let Some(row) = local.and_then(|s| s.calendar_move(i, j, kind, k)) {
                     let movement = row.eval(solution);
@@ -685,7 +711,7 @@ impl<'a> Probe<'a> {
                 // Keep the accepted iterate (x = 0) feasible when the smile step
                 // moved near - far up by less than the full gap, matching Branch 1.
                 // When origin >= 0 (e.g. an uncertified initial pilot), keep the
-                // pure-smile clearance cut and let `stalled` escalate if needed.
+                // pure-smile clearance cut and escalate on recurrence.
                 let rhs = if origin < 0. {
                     (-gap / tick).max(origin)
                 } else {
@@ -718,13 +744,12 @@ impl<'a> Probe<'a> {
                         row = row + direction.clone() * dg;
                     }
                 }
-                if !row.has_terms() {
-                    let msg = "fixed-strike prices are insensitive to the step";
+                let Some(cut) = coupled_cut(row, solution, gap, tolerance, tick) else {
+                    let msg = "empty or nonfinite fixed-strike tangent";
                     let pair = [self.input_index(i), self.input_index(j)];
                     bail!(UnfoldError::solver_failure(msg).with_expiry_indices(pair));
-                }
-                let rhs = row.eval(solution) - gap + 0.25 * tolerance;
-                qp.le(row * (1. / tick), Row::constant(rhs / tick));
+                };
+                qp.le(cut, Row::default());
             }
         }
         Ok((cuts, cache))
