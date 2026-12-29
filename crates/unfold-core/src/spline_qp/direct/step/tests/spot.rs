@@ -93,6 +93,7 @@ fn spot_step<'a>(probe: &'a Probe<'a>, current: &'a Surface, mode: DividendMode<
     Step {
         calendar_limit: None,
         spot: Some(SpotMode {
+            anchor: SpotAnchor::Anchored,
             mode,
             plateau: false,
             refresh: true,

@@ -17,7 +17,15 @@ use book::Parity;
 use super::*;
 use crate::statistics::median;
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum SpotAnchor {
+    Fixed,
+    Anchored,
+    Unanchored,
+}
+
 pub(super) struct Seed {
+    pub anchor: SpotAnchor,
     pub base: CarryCurve,
     pub plateau: bool,
     pub plateau_expiries: Vec<bool>,
@@ -158,6 +166,7 @@ fn crossing(points: &[Parity], fallback: f64, zero_cross: bool) -> Option<(f64, 
 
 // Local forward growth includes dividend jumps. Use a median and allow
 // the long-end cross-strike slope to corroborate faster growth.
+#[expect(clippy::too_many_arguments)]
 fn crossing_rate(
     chain: &PreparedChain<'_>,
     raw: &CarryCurve,
@@ -166,6 +175,7 @@ fn crossing_rate(
     f: &[f64],
     support: &[bool],
     rates: &mut [f64],
+    reference: Option<f64>,
 ) -> f64 {
     let n = f.len();
     if n > 5 && !cfg.allow_negative_rates {
@@ -258,7 +268,7 @@ fn crossing_rate(
             continue;
         }
         let prev = match j {
-            0 => chain.spot_ref,
+            0 => reference,
             _ => support[j - 1].then(|| f[j - 1]),
         };
         if let Some(prev) = prev {
@@ -623,7 +633,7 @@ fn crossings(
     cfg: &CarryConfig,
     books: &[Vec<Parity>],
     tick: f64,
-) -> Result<(CarryCurve, Vec<bool>)> {
+) -> Result<(CarryCurve, Vec<bool>, SpotAnchor)> {
     let n = raw.f.len();
     let mut f = raw.f.clone();
     let mut rates = vec![];
@@ -640,9 +650,40 @@ fn crossings(
         .zip(&f)
         .map(|(b, &f)| supported(b, f))
         .collect::<Vec<_>>();
-    let rate = crossing_rate(chain, raw, cfg, books, &f, &support, &mut rates);
+    let mut rate_for =
+        |reference| crossing_rate(chain, raw, cfg, books, &f, &support, &mut rates, reference);
+    let mut rate = rate_for(chain.spot_ref);
+    let discount = |j: usize, rate: f64| {
+        let t = raw.times[j];
+        let (lo, hi) = cfg.discount_bounds(chain.spec, t, false);
+        if rate.is_finite() {
+            (-rate * t).exp().clamp(lo, hi)
+        } else {
+            raw.d[j]
+        }
+    };
+    let front = f[0] * discount(0, rate);
+    let t0 = raw.times[0];
+    let (ac0, _) = CarryCurve::caps(t0);
+    let slack = (0.002 * front).max(4. * tick);
+    let up = (cfg.max_rate * t0).exp().max(ac0);
+    let plausible = |s: f64| {
+        !support[0]
+            || (s - front > (4. * tick).max(0.003 * s)
+                && front_window_anchored(chain, &books[0], s, front))
+            || (front <= s * up + slack && s <= front * (0.5 * t0).exp() + slack)
+    };
+    let (anchor, reference) = match chain.spot_ref {
+        Some(s) if n == 1 => (SpotAnchor::Fixed, Some(s)),
+        Some(s) if plausible(s) => (SpotAnchor::Anchored, Some(s)),
+        _ => (SpotAnchor::Unanchored, None),
+    };
+    // A rejected reference must not contribute to front-expiry growth.
+    if reference != chain.spot_ref {
+        rate = rate_for(reference);
+    }
     let curve_seed = chain.rate_curve.as_ref().filter(|_| {
-        chain.spot_ref.is_none()
+        anchor == SpotAnchor::Unanchored
             && (0..n).filter(|&j| step::precision(chain, j) >= 2.0).count() * 2 < n
     });
     let mut d = raw
@@ -650,13 +691,11 @@ fn crossings(
         .iter()
         .enumerate()
         .map(|(j, &t)| {
-            let (lo, hi) = cfg.discount_bounds(chain.spec, t, false);
             if let Some(curve) = curve_seed {
+                let (lo, hi) = cfg.discount_bounds(chain.spec, t, false);
                 curve.discount(t).clamp(lo, hi)
-            } else if rate.is_finite() {
-                (-rate * t).exp().clamp(lo, hi)
             } else {
-                raw.d[j]
+                discount(j, rate)
             }
         })
         .collect::<Vec<_>>();
@@ -665,23 +704,13 @@ fn crossings(
             d[j] = d[j].min(d[j - 1]);
         }
     }
-    let front = f[0] * d[0];
-    let t0 = raw.times[0];
-    let (ac0, _) = CarryCurve::caps(t0);
-    let slack = (0.002 * front).max(4. * tick);
-    let up = (cfg.max_rate * t0).exp().max(ac0);
-    let spot = chain
-        .spot_ref
-        .filter(|&s| {
-            n == 1
-                || !support[0]
-                || (s - front > (4. * tick).max(0.003 * s)
-                    && front_window_anchored(chain, &books[0], s, front))
-                || (front <= s * up + slack && s <= front * (0.5 * t0).exp() + slack)
-        })
-        .unwrap_or(if n > 1 && support[0] { front } else { raw.s0 });
+    let spot = reference.unwrap_or(if n > 1 && support[0] {
+        f[0] * d[0]
+    } else {
+        raw.s0
+    });
     let pilot = raw.trial(chain, spot, f, d, vec![0.; raw.f.len()])?;
-    Ok((pilot, support))
+    Ok((pilot, support, anchor))
 }
 
 // Bounds have already been propagated across maturities. Reduce the
@@ -717,7 +746,7 @@ pub(super) fn spot_seed(
     let selected = quotes::selected_rows(chain, raw, fit_cfg.quote_selection);
     let tick = book::selected_min_tick(chain, &selected);
     let books = (0..n).map(|j| book::parity(chain, j)).collect::<Vec<_>>();
-    let (pilot, support) = crossings(chain, raw, cfg, &books, tick)?;
+    let (pilot, support, anchor) = crossings(chain, raw, cfg, &books, tick)?;
     if cash_policy == CashPolicy::NoPayments {
         let mut forwards = pilot.f;
         let mut discounts = pilot.d;
@@ -730,6 +759,7 @@ pub(super) fn spot_seed(
             !cfg.allow_negative_rates,
         );
         return Ok(Seed {
+            anchor,
             base: raw.trial(chain, pilot.s0, forwards, discounts, vec![0.0; n])?,
             plateau: false,
             plateau_expiries: vec![false; n],
@@ -742,7 +772,11 @@ pub(super) fn spot_seed(
     let mut spot = pilot.s0;
     let front = pilot.a[0];
     let paired_only = fit_cfg.quote_selection == crate::QuoteSelection::OtmOnly;
-    let windows = CarryCurve::plateaus(chain, cfg, paired_only)?;
+    let windows = if anchor == SpotAnchor::Unanchored {
+        vec![]
+    } else {
+        CarryCurve::plateaus(chain, cfg, paired_only)?
+    };
     let mut plateau_expiries = vec![false; n];
     for &(j, _, _) in &windows {
         plateau_expiries[j - 1..=(j + 1).min(n - 1)].fill(true);
@@ -775,7 +809,7 @@ pub(super) fn spot_seed(
     for j in 1..n {
         let pair_noise = pair_uncertainty[j].hypot(pair_uncertainty[j - 1]);
         let two_wings = n <= 5
-            && chain.spot_ref.is_some()
+            && anchor != SpotAnchor::Unanchored
             && pair_noise > 0.001 * spot
             && j + 1 < n
             && [OptionKind::Call, OptionKind::Put].into_iter().all(|kind| {
@@ -848,7 +882,7 @@ pub(super) fn spot_seed(
         .collect::<Vec<_>>();
     later.sort_by(f64::total_cmp);
     let yield_rate = later.get(later.len() / 2).copied().unwrap_or(0.).min(0.);
-    if chain.spot_ref.is_some() {
+    if anchor != SpotAnchor::Unanchored {
         let front_excess = spot * (yield_rate * pilot.times[0]).exp() - front;
         if front_excess > (4. * tick).max(0.003 * spot)
             && front_window_anchored(chain, &books[0], spot, front)
@@ -986,7 +1020,7 @@ pub(super) fn spot_seed(
         };
         // With neither spot nor another expiry, the declaration cannot
         // independently reopen a window that lacked exercise evidence.
-        if allowed[j] || (n == 1 && chain.spot_ref.is_none()) {
+        if allowed[j] || (n == 1 && anchor == SpotAnchor::Unanchored) {
             continue;
         }
         let left_d = j.checked_sub(1).map_or(1.0, |i| base.d[i]);
@@ -1015,14 +1049,13 @@ pub(super) fn spot_seed(
                     })
                     .map(f_growth)
                     .collect();
-                if let Some(s) = chain.spot_ref.filter(|&s| {
-                    s == base.s0
-                        && base.times[0] >= MIN_GROWTH_SPAN
-                        && support[0]
-                        && base_h[0] == 0.
-                        && !is_declared_cash(0)
-                }) {
-                    ref_growths.push((base.f[0] / s).ln() / base.times[0]);
+                if anchor != SpotAnchor::Unanchored
+                    && base.times[0] >= MIN_GROWTH_SPAN
+                    && support[0]
+                    && base_h[0] == 0.
+                    && !is_declared_cash(0)
+                {
+                    ref_growths.push((base.f[0] / base.s0).ln() / base.times[0]);
                 }
                 if ref_growths.is_empty() {
                     ref_growths = (1..n)
@@ -1094,7 +1127,7 @@ pub(super) fn spot_seed(
                 false
             }
         } else if support[0] && pair_uncertainty[0] < 0.5 * pv_decl {
-            if chain.spot_ref == Some(base.s0) {
+            if anchor != SpotAnchor::Unanchored {
                 let front_excess = spot * (clean_yield_rate * base.times[0]).exp() - front_now;
                 front_excess <= base_uncertainty.max(pair_uncertainty[0])
             } else {
@@ -1108,6 +1141,7 @@ pub(super) fn spot_seed(
         }
     }
     Ok(Seed {
+        anchor,
         base,
         plateau,
         plateau_expiries,
@@ -1120,9 +1154,47 @@ pub(super) fn spot_seed(
 
 #[cfg(test)]
 mod tests {
+    use super::super::tests::spot::chain_at_rate;
     use super::*;
     use crate::DeclaredDividend;
+    use crate::RatePoint;
     use crate::unfold;
+
+    fn joint_seed(input: &crate::OptionChain) -> Result<Seed> {
+        let cfg = FitConfig::default();
+        let listed = input.prepare()?;
+        let (chain, raw) = book::prepare(&listed, &cfg)?;
+        let bounds = raw
+            .times
+            .iter()
+            .map(|&t| cfg.carry.discount_bounds(chain.spec, t, false))
+            .collect::<Vec<_>>();
+        spot_seed(&chain, &raw, &cfg, &bounds, CashPolicy::Joint)
+    }
+
+    #[test]
+    fn narrow_book_uses_the_rate_curve_when_crossings_reject_spot() -> Result<()> {
+        let times = [0.04, 0.1];
+        let mut input = chain_at_rate(&times, 0., &[], 0.04);
+        for e in &mut input.expiries {
+            e.quotes.retain(|q| matches!(q.strike, 100. | 102.));
+        }
+        input.rate_curve = vec![RatePoint::new(0.1, 0.07)];
+        assert_eq!(joint_seed(&input)?.anchor, SpotAnchor::Anchored);
+        // Only the 100 call breaches. The crossing still rules out this spot.
+        input.spot_ref = Some(102.5);
+        let listed = input.prepare()?;
+        assert_eq!(
+            book::prepare(&listed, &FitConfig::default())?.0.spot_ref,
+            input.spot_ref
+        );
+        let seed = joint_seed(&input)?;
+        assert_eq!(seed.anchor, SpotAnchor::Unanchored);
+        assert_eq!(seed.base.d, times.map(|t| (-0.07 * t).exp()));
+        input.expiries.truncate(1);
+        assert_eq!(joint_seed(&input)?.anchor, SpotAnchor::Fixed);
+        Ok(())
+    }
 
     #[test]
     fn mixed_spreads_require_corroboration_without_the_largest_gain() {
@@ -1161,7 +1233,7 @@ mod tests {
     #[test]
     fn uncorroborated_cash_declaration_on_borrow_term_keeps_continuous_seed() -> Result<()> {
         let times = [0.25, 0.50, 0.75];
-        let mut input = super::super::tests::spot::chain_at_rate(&times, 0.025, &[], 0.04);
+        let mut input = chain_at_rate(&times, 0.025, &[], 0.04);
         input.spot_ref = None;
         for expiry in &mut input.expiries {
             for q in &mut expiry.quotes {
@@ -1173,11 +1245,7 @@ mod tests {
             }
         }
         input.declared_dividends = vec![DeclaredDividend::cash(0.28, 0.25)];
-        let cfg = FitConfig::default();
-        let listed = input.prepare()?;
-        let (chain, raw) = super::super::prepare(&listed, &cfg)?;
-        let bounds = times.map(|t| cfg.carry.discount_bounds(chain.spec, t, false));
-        let seed = spot_seed(&chain, &raw, &cfg, &bounds, CashPolicy::Joint)?;
+        let seed = joint_seed(&input)?;
         // `seed.base` and `seed.continuous` remain 100% market-derived even when
         // an uncorroborated cash declaration unlocks `allowed[1]`.
         assert!(seed.allowed[1], "declared window must remain allowed");
@@ -1185,14 +1253,7 @@ mod tests {
             seed.continuous,
             "uncorroborated declaration on continuous-borrow term must keep continuous = true"
         );
-        assert!(
-            seed.base
-                .dividend_pv_steps()
-                .unwrap()
-                .iter()
-                .all(|&v| v == 0.0),
-            "seed.base must remain 100% market-derived without synthetic declared PV"
-        );
+        assert_eq!(seed.base.dividend_pv_steps().unwrap(), &[0.; 3]);
         let fit = unfold(&input)?;
         let audit = fit.audit.as_ref().unwrap();
         assert!(audit.passed, "{audit:?}");
@@ -1201,32 +1262,23 @@ mod tests {
 
     #[test]
     fn zero_dte_and_stale_spot_ref_do_not_poison_declared_cash_ref_growths() -> Result<()> {
-        // 0.0025 < 1/365 (~0.00274) is a supported 0DTE front expiry (98, 100, 102
-        // all carry two-sided quotes so `support[0] == true`).
         let times = [0.0025, 0.25, 0.50];
-        let cfg = FitConfig::default();
-
-        // 1. Decoy + stale low spot_ref on 0DTE front at window j = 1: without the
-        // accepted-spot_ref and MIN_GROWTH_SPAN guards, `ref_growths` would take only
-        // `ln(F_0 / 50) / 0.0025` (skipping the `k = 2` fallback), overflow
-        // `observed_drop`, and falsely unlock `allowed[1]`.
-        let mut decoy = super::super::tests::spot::chain_at_rate(&times, 0.0, &[], 0.04);
-        decoy.spot_ref = Some(50.0);
+        // A small shift survives screening, but annualizing it over less than
+        // a day would make the decoy look like a real payment.
+        let mut decoy = chain_at_rate(&times, 0.0, &[], 0.04);
+        decoy.expiries[0]
+            .quotes
+            .retain(|q| (98.0..=102.0).contains(&q.strike));
         decoy.declared_dividends = vec![DeclaredDividend::cash(0.10, 1.0)];
-        let decoy_listed = decoy.prepare()?;
-        let (decoy_chain, decoy_raw) = super::super::prepare(&decoy_listed, &cfg)?;
-        let bounds = times.map(|t| cfg.carry.discount_bounds(decoy_chain.spec, t, false));
-        let decoy_seed = spot_seed(&decoy_chain, &decoy_raw, &cfg, &bounds, CashPolicy::Joint)?;
-        assert!(
-            !decoy_seed.allowed[1],
-            "stale low spot_ref on 0DTE front must not unlock a decoy window"
-        );
+        for (s, anchor) in [(50., SpotAnchor::Unanchored), (99.9, SpotAnchor::Anchored)] {
+            decoy.spot_ref = Some(s);
+            let seed = joint_seed(&decoy)?;
+            assert_eq!(seed.anchor, anchor);
+            assert!(!seed.allowed[1], "0DTE spot {s} unlocked a decoy window");
+        }
 
-        // 2. Real dividend on last window j = 2 + disjoint strikes between expiry 1 and 2
-        // + stale high spot_ref on 0DTE front: disjoint strikes on the last expiry keep
-        // endogenous detection at `h[2] == 0.0`, so `ref_growths` itself is exercised and
-        // must ignore the stale `spot_ref` and unlock `allowed[2]`.
-        let mut real = super::super::tests::spot::chain_at_rate(&times, 0.0, &[(0.35, 1.5)], 0.04);
+        // Disjoint strikes keep the real dividend dependent on its declaration.
+        let mut real = chain_at_rate(&times, 0.0, &[(0.35, 1.5)], 0.04);
         real.spot_ref = Some(500.0);
         real.expiries[1]
             .quotes
@@ -1235,9 +1287,7 @@ mod tests {
             .quotes
             .retain(|q| (q.strike.round() as i64) % 4 == 2);
         real.declared_dividends = vec![DeclaredDividend::cash(0.35, 1.5)];
-        let real_listed = real.prepare()?;
-        let (real_chain, real_raw) = super::super::prepare(&real_listed, &cfg)?;
-        let real_seed = spot_seed(&real_chain, &real_raw, &cfg, &bounds, CashPolicy::Joint)?;
+        let real_seed = joint_seed(&real)?;
         assert_eq!(real_seed.base.dividend_pv_steps().unwrap()[2], 0.0);
         assert!(
             real_seed.allowed[2],
@@ -1252,12 +1302,7 @@ mod tests {
     #[test]
     fn disjoint_strikes_on_last_expiry_after_preceding_dividend_keeps_allowed() -> Result<()> {
         let times = [0.25, 0.50, 0.75];
-        let mut input = super::super::tests::spot::chain_at_rate(
-            &times,
-            0.0,
-            &[(0.35, 2.0), (0.62, 1.5)],
-            0.04,
-        );
+        let mut input = chain_at_rate(&times, 0.0, &[(0.35, 2.0), (0.62, 1.5)], 0.04);
         // Make expiry 1 (strikes mod 4 == 0) and expiry 2 (strikes mod 4 == 2)
         // completely disjoint so `j == n - 1` has 0 matched strikes with `j - 1`;
         // `eep_decay_only` must not lock out window 2.
@@ -1271,11 +1316,7 @@ mod tests {
             DeclaredDividend::cash(0.35, 2.0),
             DeclaredDividend::cash(0.62, 1.5),
         ];
-        let cfg = FitConfig::default();
-        let listed = input.prepare()?;
-        let (chain, raw) = super::super::prepare(&listed, &cfg)?;
-        let bounds = times.map(|t| cfg.carry.discount_bounds(chain.spec, t, false));
-        let seed = spot_seed(&chain, &raw, &cfg, &bounds, CashPolicy::Joint)?;
+        let seed = joint_seed(&input)?;
         assert!(seed.allowed[1], "preceding dividend window must be allowed");
         assert!(
             seed.allowed[2],
@@ -1307,14 +1348,11 @@ mod tests {
         let cfg = FitConfig::default();
         let listed = input.prepare()?;
         let (chain, raw) = super::super::prepare(&listed, &cfg)?;
-        let bounds: Vec<(f64, f64)> = chain
-            .expiries
+        let bounds = raw
+            .times
             .iter()
-            .map(|expiry| {
-                cfg.carry
-                    .discount_bounds(chain.spec, expiry.maturity, false)
-            })
-            .collect();
+            .map(|&t| cfg.carry.discount_bounds(chain.spec, t, false))
+            .collect::<Vec<_>>();
 
         // Control: Joint policy detects the early-exercise plateau and opens a cash window.
         let joint_seed = spot_seed(&chain, &raw, &cfg, &bounds, CashPolicy::Joint)?;
@@ -1331,14 +1369,7 @@ mod tests {
         assert!(smooth_seed.plateau_expiries.iter().all(|&flag| !flag));
         assert!(smooth_seed.allowed.iter().all(|&flag| !flag));
         assert!(smooth_seed.continuous);
-        assert!(
-            smooth_seed
-                .base
-                .dividend_pv_steps()
-                .unwrap()
-                .iter()
-                .all(|&pv| pv == 0.0)
-        );
+        assert_eq!(smooth_seed.base.dividend_pv_steps().unwrap(), &[0.; 3]);
 
         let selection = vec![ResolvedQuoteSelection::All; chain.expiries.len()];
         let (surface, _, _, _) = super::super::fit(

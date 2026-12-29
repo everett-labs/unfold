@@ -75,6 +75,7 @@ struct Driver<'a> {
     selection: &'a [ResolvedQuoteSelection],
     bounds: &'a [(f64, f64)],
     anchor: Option<&'a Surface>,
+    spot_anchor: SpotAnchor,
     selected: Vec<bool>,
     standalone_smoothing: Option<quotes::Smoothing>,
     reliability: Vec<f64>,
@@ -116,7 +117,7 @@ impl<'a> Driver<'a> {
             })
             .transpose()?;
         let unanchored_long = chain.expiries.len() > 5
-            && chain.spot_ref.is_none()
+            && seed.anchor == SpotAnchor::Unanchored
             && selection
                 .iter()
                 .zip(&chain.expiries)
@@ -143,6 +144,7 @@ impl<'a> Driver<'a> {
             selection,
             bounds,
             anchor,
+            spot_anchor: seed.anchor,
             tick: book::effective_min_tick(chain, &selected, &reliability),
             selected,
             standalone_smoothing,
@@ -291,6 +293,7 @@ impl<'a> Driver<'a> {
         Step {
             calendar_limit: None,
             spot: Some(SpotMode {
+                anchor: self.spot_anchor,
                 mode,
                 plateau,
                 refresh,
@@ -668,6 +671,7 @@ mod tests {
         // Seed a small payment on a flat book. Its prior influences selection,
         // but the quotes alone cannot support it during debiasing.
         let seed = Seed {
+            anchor: SpotAnchor::Anchored,
             base: raw.trial(&chain, 100., vec![100.; 3], vec![1.; 3], vec![0., 0.2, 0.])?,
             plateau: false,
             plateau_expiries: vec![false; 3],
