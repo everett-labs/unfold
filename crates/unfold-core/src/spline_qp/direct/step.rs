@@ -2118,6 +2118,12 @@ impl<'a> Step<'a> {
         let curves = (0..chain.expiries.len())
             .map(|j| self.current.curve(j).extrapolate(trial.curve(j), alpha))
             .collect::<Vec<_>>();
+        if curves
+            .iter()
+            .any(|c| !c.valid_controls(self.probe.cfg.solver_tol))
+        {
+            return Ok(None);
+        }
         for &pair in self.probe.carry.calendar.pairs() {
             let (i, j) = (pair.earlier(), pair.later());
             if !violations(&curves[i], &curves[j], GAP).is_empty() {
