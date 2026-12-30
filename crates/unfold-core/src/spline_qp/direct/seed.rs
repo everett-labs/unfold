@@ -82,6 +82,29 @@ pub(super) fn slopes(at: &CarryCurve) -> Vec<f64> {
         .collect()
 }
 
+// Sort exactly and return the prefix length including ties. Apply a price-relative
+// tolerance only at the cutoff so changing units cannot select just one wing.
+fn sort_nearest<T>(
+    items: &mut [T],
+    limit: usize,
+    scale: f64,
+    distance: impl Fn(&T) -> f64,
+    strike: impl Fn(&T) -> f64,
+) -> usize {
+    const TIE_TOL: f64 = 1e-12;
+    items.sort_by(|a, b| {
+        distance(a)
+            .total_cmp(&distance(b))
+            .then_with(|| strike(a).total_cmp(&strike(b)))
+    });
+    if items.len() <= limit {
+        return items.len();
+    }
+    let cutoff = distance(&items[limit - 1]);
+    let tol = TIE_TOL * cutoff.max(scale);
+    items.partition_point(|p| distance(p) <= cutoff + tol)
+}
+
 fn crossing(points: &[Parity], fallback: f64, zero_cross: bool) -> Option<(f64, Option<f64>)> {
     let mut candidates = points
         .iter()
@@ -94,18 +117,17 @@ fn crossing(points: &[Parity], fallback: f64, zero_cross: bool) -> Option<(f64, 
         }
         candidates = points.to_vec();
     }
-    candidates.sort_by(|a, b| {
-        if zero_cross {
-            (a.pair.strike - fallback)
-                .abs()
-                .total_cmp(&(b.pair.strike - fallback).abs())
-        } else {
-            (a.y - a.pair.strike)
-                .abs()
-                .total_cmp(&(b.y - b.pair.strike).abs())
-        }
-    });
-    let near = &candidates[..candidates.len().min(9)];
+    let count = sort_nearest(
+        &mut candidates,
+        9,
+        fallback,
+        |p| {
+            let centre = if zero_cross { fallback } else { p.y };
+            (p.pair.strike - centre).abs()
+        },
+        |p| p.pair.strike,
+    );
+    let near = &candidates[..count];
     let (line_centre, raw_slope, _) = book::line(near, fallback);
     let f = if zero_cross {
         let slope = raw_slope.clamp(-0.3, 0.3);
@@ -235,8 +257,8 @@ fn crossing_rate(
                     Some((p.strike, y))
                 })
                 .collect::<Vec<_>>();
-            pairs.sort_by(|a, b| a.1.abs().total_cmp(&b.1.abs()));
-            pairs.truncate(15);
+            let count = sort_nearest(&mut pairs, 15, f[j], |p| p.1.abs(), |p| p.0);
+            pairs.truncate(count);
             let mut slopes = vec![];
             for a in &pairs {
                 for b in &pairs {
@@ -457,12 +479,14 @@ fn local_crossing(points: &[Parity], f: f64) -> Option<(f64, f64)> {
         .copied()
         .filter(|p| p.width <= (0.02 * f).max(4. * p.tick))
         .collect::<Vec<_>>();
-    near.sort_by(|a, b| {
-        (a.pair.strike - f)
-            .abs()
-            .total_cmp(&(b.pair.strike - f).abs())
-    });
-    near.truncate(9);
+    let count = sort_nearest(
+        &mut near,
+        9,
+        f,
+        |p| (p.pair.strike - f).abs(),
+        |p| p.pair.strike,
+    );
+    near.truncate(count);
     if near.len() < 3 {
         return None;
     }
@@ -793,15 +817,19 @@ pub(super) fn spot_seed(
     let mut selection_noise = vec![0.; n];
     let pair_uncertainty = (0..n)
         .map(|j| {
-            let mut near = books[j]
-                .iter()
-                .map(|p| ((p.pair.strike - pilot.f[j]).abs(), p.width))
-                .collect::<Vec<_>>();
-            near.sort_by(|a, b| a.0.total_cmp(&b.0));
+            let f = pilot.f[j];
+            let mut near = books[j].iter().collect::<Vec<_>>();
+            let count = sort_nearest(
+                &mut near,
+                5,
+                f,
+                |p| (p.pair.strike - f).abs(),
+                |p| p.pair.strike,
+            );
             if near.len() < 3 {
                 return f64::INFINITY;
             }
-            let mut widths = near.iter().take(5).map(|x| x.1).collect::<Vec<_>>();
+            let mut widths = near[..count].iter().map(|p| p.width).collect::<Vec<_>>();
             0.5 * median(&mut widths)
         })
         .collect::<Vec<_>>();
@@ -1159,6 +1187,18 @@ mod tests {
     use crate::DeclaredDividend;
     use crate::RatePoint;
     use crate::unfold;
+
+    #[test]
+    fn ninth_pair_keeps_both_wings_across_price_units() {
+        let grid = [106., 105., 104., 103., 102., 101., 99., 98., 97., 96., 95.];
+        for scale in [1., 10., 0.01, 1. + 1e-15] {
+            let f = 100. * scale;
+            let mut strikes = grid.map(|k| k * scale);
+            let count = sort_nearest(&mut strikes, 9, f, |k| (k - f).abs(), |&k| k);
+            assert_eq!(count, 10);
+            assert_eq!(strikes[count], 106. * scale);
+        }
+    }
 
     fn joint_seed(input: &crate::OptionChain) -> Result<Seed> {
         let cfg = FitConfig::default();

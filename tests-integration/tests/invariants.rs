@@ -133,6 +133,22 @@ fn american_spot_fit_is_scale_invariant_across_the_first_dividend() -> TestResul
 }
 
 #[test]
+fn tied_parity_pairs_preserve_the_american_spot_fit_across_price_units() -> TestResult {
+    let mut chain = spot_book(&[200, 320], &[(250, 0.8)], 0.0);
+    // Eight pairs have smaller |C - P|. Tie the next two on opposite wings.
+    for pair in chain.expiries[0].quotes.chunks_exact_mut(2) {
+        let (itm, otm) = match pair[0].strike {
+            92.0 => (0, 1),
+            110.0 => (1, 0),
+            _ => continue,
+        };
+        pair[itm].bid = pair[otm].bid.map(|p| p + 8.9);
+        pair[itm].ask = pair[otm].ask.map(|p| p + 8.9);
+    }
+    check_price_units(chain)
+}
+
+#[test]
 fn explicit_quote_ticks_make_the_chain_default_irrelevant() -> TestResult {
     for (name, american_futures) in CASES {
         let mut chain = fixture(name, american_futures)?;
