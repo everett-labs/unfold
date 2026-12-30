@@ -13,6 +13,7 @@
 // limitations under the License.
 
 use book::Parity;
+use quotes::sort_nearest;
 
 use super::*;
 use crate::statistics::median;
@@ -80,29 +81,6 @@ pub(super) fn slopes(at: &CarryCurve) -> Vec<f64> {
     (1..at.f.len())
         .map(|j| (at.f[j] / at.f[j - 1]).ln() / elapsed(&at.times, j))
         .collect()
-}
-
-// Sort exactly and return the prefix length including ties. Apply a price-relative
-// tolerance only at the cutoff so changing units cannot select just one wing.
-fn sort_nearest<T>(
-    items: &mut [T],
-    limit: usize,
-    scale: f64,
-    distance: impl Fn(&T) -> f64,
-    strike: impl Fn(&T) -> f64,
-) -> usize {
-    const TIE_TOL: f64 = 1e-12;
-    items.sort_by(|a, b| {
-        distance(a)
-            .total_cmp(&distance(b))
-            .then_with(|| strike(a).total_cmp(&strike(b)))
-    });
-    if items.len() <= limit {
-        return items.len();
-    }
-    let cutoff = distance(&items[limit - 1]);
-    let tol = TIE_TOL * cutoff.max(scale);
-    items.partition_point(|p| distance(p) <= cutoff + tol)
 }
 
 fn crossing(points: &[Parity], fallback: f64, zero_cross: bool) -> Option<(f64, Option<f64>)> {
