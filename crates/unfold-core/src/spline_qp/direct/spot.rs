@@ -817,13 +817,15 @@ fn compare_steps(
         return None;
     }
     let cosine = dot / (before * after).sqrt();
-    let outer = (cosine > 0.92 && after <= 1.15 * before).then(|| {
-        if after < before {
+    let outer = if cosine > 0.92 && after <= 1.15 * before {
+        Some(if after < before {
             before / (before - dot)
         } else {
             Trial::OUTER_FACTOR
-        }
-    });
+        })
+    } else {
+        None
+    };
     Some((cosine < -0.5, outer))
 }
 
