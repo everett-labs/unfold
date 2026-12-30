@@ -345,7 +345,7 @@ fn config_defaults_are_valid() {
     cfg.validate().unwrap();
     assert!(!cfg.carry.allow_negative_rates);
     assert_eq!(cfg.carry.max_rate, 0.15);
-    assert_eq!(cfg.american.max_iterations, 40);
+    assert_eq!(cfg.american.max_iterations, 60);
     assert_eq!(cfg.american.tolerance_ticks, 0.1);
     assert_eq!(cfg.american.min_tree_steps, 75);
     assert_eq!(cfg.spline.max_intervals, 48);

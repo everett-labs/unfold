@@ -44,7 +44,7 @@ use crate::validation::positive;
 /// [`Pricer::with_min_tree_steps`](crate::Pricer::with_min_tree_steps).
 #[derive(Debug, Clone)]
 pub struct AmericanConfig {
-    /// Maximum joint updates per delivery after the initial fit (default `40`).
+    /// Maximum joint updates per delivery after the initial fit (default `60`).
     /// Retries, dividend debiasing and recertification share this budget.
     /// Must be positive and less than `usize::MAX`. Convergence requires at
     /// least two updates. Exhaustion returns a solver failure.
@@ -64,7 +64,7 @@ pub struct AmericanConfig {
 impl Default for AmericanConfig {
     fn default() -> Self {
         Self {
-            max_iterations: 40,
+            max_iterations: 60,
             tolerance_ticks: 0.1,
             min_tree_steps: 75,
         }

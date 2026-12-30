@@ -364,9 +364,10 @@ impl<'a> Driver<'a> {
             current = fit;
         };
 
-        // A funding kink can mask continuous yield in the raw forwards.
-        // Refit each uncertain, undeclared window on the nested support.
-        if plateau || self.spot_anchor != SpotAnchor::Anchored || chain.rate_curve.is_some() {
+        // A funding kink or curve mismatch can mask continuous yield in the
+        // raw forwards. Refit each uncertain, undeclared window on the nested
+        // support.
+        if plateau || self.spot_anchor != SpotAnchor::Anchored {
             return Ok(fit);
         }
         let mut base_loss = None;
