@@ -694,6 +694,12 @@ pub(super) fn reliability(
         let (f, d, t) = (carry.f[j], carry.d[j], carry.times[j]);
         let selection = pilot.resolved_quote_selection()[j];
         let pricer = pilot.expiry(j).unwrap().pricer();
+        // On a funded spot term with no pairs, discarding every deep ITM
+        // quote would leave a whole wing without any price observations.
+        let funded_wing = !chain.spec.is_futures()
+            && chain.expiries.len() > 5
+            && chain.rate_curve.is_some()
+            && chain.pairs[j].is_empty();
         let scores = contrast(chain, j);
         let start_row = rows.start;
         let mut indices = rows.filter(|&i| selected[i]).collect::<Vec<_>>();
@@ -746,6 +752,7 @@ pub(super) fn reliability(
                 }
                 if !chain.spec.is_futures_style_margin()
                     && !plateau_expiries.get(j).copied().unwrap_or(false)
+                    && !funded_wing
                     && r.opposite.is_none()
                     && r.kind.is_itm_beyond(k / f, 0.03)
                 {
