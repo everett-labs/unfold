@@ -18,12 +18,17 @@ use std::borrow::Cow;
 use std::ops::Add;
 use std::ops::Mul;
 use std::ops::Sub;
+use std::sync::Arc;
+use std::sync::OnceLock;
 
 use clarabel::algebra::CscMatrix;
+use clarabel::solver::DefaultInfo;
 use clarabel::solver::DefaultSettings;
+use clarabel::solver::DefaultSolution;
 use clarabel::solver::DefaultSolver;
 use clarabel::solver::IPSolver;
 use clarabel::solver::NonnegativeConeT;
+use clarabel::solver::SolverStatus as ClarabelStatus;
 use exn::ResultExt;
 use exn::bail;
 
@@ -264,6 +269,47 @@ impl Hessian {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum SolveMode {
+    Standard,
+    Predictor,
+}
+
+// Stage-local policy. A capped program and the next accepted Standard
+// program both have to finish before another predictor can be tried.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum PredictorPolicy {
+    Enabled,
+    RecoveringFromCap,
+    ReArmed,
+    StandardOnly,
+}
+
+impl PredictorPolicy {
+    pub(super) fn mode(self) -> SolveMode {
+        match self {
+            Self::Enabled | Self::ReArmed => SolveMode::Predictor,
+            Self::RecoveringFromCap | Self::StandardOnly => SolveMode::Standard,
+        }
+    }
+
+    fn fallback(self, failure: SolveOutcome) -> Self {
+        if self == Self::Enabled && matches!(failure, SolveOutcome::PredictorCap) {
+            Self::RecoveringFromCap
+        } else {
+            Self::StandardOnly
+        }
+    }
+
+    pub(super) fn next_program(self, end: Self, accepted: bool) -> Self {
+        if accepted && self == Self::RecoveringFromCap && end == self {
+            Self::ReArmed
+        } else {
+            end
+        }
+    }
+}
+
 #[derive(Default, Clone)]
 pub struct Qp {
     linear: Vec<f64>,
@@ -278,7 +324,6 @@ pub struct Qp {
     // Mandatory moves contribute even when the solver direction is zero.
     reference_gradient: Vec<f64>,
     fixed_slope: f64,
-    pub(super) coupled: bool,
 }
 
 impl Qp {
@@ -550,30 +595,36 @@ impl Qp {
     // For joint solves only, retry a failed predictor with the standard
     // factorization before falling back to a column-equilibrated solve.
     pub(super) fn solve_joint(
-        &mut self,
+        &self,
         tol: f64,
         origin: Option<&[f64]>,
-    ) -> Result<(Vec<f64>, SolverStatus)> {
-        let mut shifted = origin.map(|x| self.centered(x)).transpose()?;
-        let qp = shifted.as_mut().unwrap_or(self);
-        let result = qp.solve(tol).or_else(|_| {
-            if qp.coupled {
-                qp.coupled = false;
+        mut predictor: PredictorPolicy,
+    ) -> Result<(Vec<f64>, SolverStatus, PredictorPolicy)> {
+        let shifted = origin.map(|x| self.centered(x)).transpose()?;
+        let qp = shifted.as_ref().unwrap_or(self);
+        let mode = predictor.mode();
+        let (mut solution, status) = qp.attempt(tol, mode).or_else(|failure| {
+            if mode == SolveMode::Predictor {
+                predictor = predictor.fallback(failure);
                 if let Ok(solution) = qp.solve(tol) {
                     return Ok(solution);
                 }
             }
+            predictor = PredictorPolicy::StandardOnly;
             qp.equilibrated(tol)
-        });
-        self.coupled = qp.coupled;
-        let (mut solution, status) = result?;
+        })?;
+        // A reduced-accuracy Standard exit still supplies a valid solution,
+        // but is not evidence that the predictor is safe to try again.
+        if predictor == PredictorPolicy::RecoveringFromCap && status == SolverStatus::AlmostSolved {
+            predictor = PredictorPolicy::StandardOnly;
+        }
         if let Some(x) = origin {
             for (delta, &value) in solution.iter_mut().zip(x) {
                 *delta += value;
             }
             self.check_coordinates(&solution)?;
         }
-        Ok((solution, status))
+        Ok((solution, status, predictor))
     }
 
     // A second coordinate system for ill-conditioned joint problems.
@@ -625,13 +676,21 @@ impl Qp {
     }
 
     pub fn solve(&self, tol: f64) -> Result<(Vec<f64>, SolverStatus)> {
+        self.attempt(tol, SolveMode::Standard)
+            .map_err(SolveOutcome::into_err)
+    }
+
+    fn attempt(
+        &self,
+        tol: f64,
+        mode: SolveMode,
+    ) -> std::result::Result<(Vec<f64>, SolverStatus), SolveOutcome> {
         let p = self.hessian.matrix();
-        match self.solve_with(&p, tol, true) {
-            Ok(solution) => Ok(solution),
-            Err(SolveOutcome::PrimalInfeasible(_)) if !self.advisory.is_empty() => self
-                .solve_with(&p, tol, false)
-                .map_err(SolveOutcome::into_err),
-            Err(outcome) => Err(outcome.into_err()),
+        match self.solve_with(&p, tol, mode, true) {
+            Err(SolveOutcome::PrimalInfeasible(_)) if !self.advisory.is_empty() => {
+                self.solve_with(&p, tol, mode, false)
+            }
+            result => result,
         }
     }
 
@@ -639,6 +698,7 @@ impl Qp {
         &self,
         p: &CscMatrix<f64>,
         tol: f64,
+        mode: SolveMode,
         include_advisory: bool,
     ) -> std::result::Result<(Vec<f64>, SolverStatus), SolveOutcome> {
         let n = self.linear.len();
@@ -681,7 +741,7 @@ impl Qp {
         // Coupled SQP blocks are already in local tick coordinates. A
         // smaller static perturbation needs less iterative refinement of
         // each KKT factorization. This never changes a stopping tolerance.
-        let settings = if self.coupled {
+        let settings = if mode == SolveMode::Predictor {
             DefaultSettings {
                 // Bound speculative work. Even a reduced-accuracy exit
                 // at this cap must defer to the standard factorization.
@@ -697,20 +757,34 @@ impl Qp {
         let mut solver = DefaultSolver::new(p, &self.linear, &constraints, &rhs, &cones, settings)
             .or_raise(|| UnfoldError::solver_failure("spline QP initialization failed"))
             .map_err(SolveOutcome::Other)?;
-        solver.solve();
-        let s = solver.solution;
-        if self.coupled && s.iterations >= limit {
-            return Err(SolveOutcome::Other(
-                UnfoldError::solver_failure("predictor solve budget exhausted").into(),
-            ));
+        if mode == SolveMode::Predictor {
+            // Observe the completed last step before Clarabel tests for
+            // insufficient progress. Never request early termination.
+            let at_limit = Arc::new(OnceLock::new());
+            let record = Arc::clone(&at_limit);
+            solver.set_termination_callback(move |info: &DefaultInfo<f64>| {
+                if info.iterations == limit {
+                    record.get_or_init(|| [info.res_primal, info.res_dual]);
+                }
+                false
+            });
+            solver.solve();
+            if solver.solution.iterations >= limit {
+                return Err(SolveOutcome::at_limit(
+                    &solver.solution,
+                    at_limit.get().copied(),
+                ));
+            }
+        } else {
+            solver.solve();
         }
+        let s = solver.solution;
         match SolverStatus::checked("spline QP", s.status, s.iterations, &s.x) {
             Ok(status) => Ok((s.x, status)),
             Err(err)
                 if matches!(
                     s.status,
-                    clarabel::solver::SolverStatus::PrimalInfeasible
-                        | clarabel::solver::SolverStatus::AlmostPrimalInfeasible
+                    ClarabelStatus::PrimalInfeasible | ClarabelStatus::AlmostPrimalInfeasible
                 ) =>
             {
                 Err(SolveOutcome::PrimalInfeasible(err))
@@ -721,13 +795,36 @@ impl Qp {
 }
 
 enum SolveOutcome {
+    PredictorCap,
     PrimalInfeasible(exn::Exn<UnfoldError>),
     Other(exn::Exn<UnfoldError>),
 }
 
 impl SolveOutcome {
+    fn at_limit(s: &DefaultSolution<f64>, observed: Option<[f64; 2]>) -> Self {
+        // Clarabel can promote either a failed KKT step (no observation)
+        // or insufficient progress to AlmostSolved. The latter restores
+        // the previous residuals after at least one strictly increased.
+        // An ordinary cap copies the observed pair unchanged.
+        let reported = [s.r_prim, s.r_dual];
+        if matches!(
+            s.status,
+            ClarabelStatus::MaxIterations | ClarabelStatus::AlmostSolved | ClarabelStatus::Solved
+        ) && observed == Some(reported)
+            && reported.into_iter().all(f64::is_finite)
+            && s.x.iter().all(|v| v.is_finite())
+        {
+            Self::PredictorCap
+        } else {
+            Self::Other(UnfoldError::solver_failure("predictor failed at iteration limit").into())
+        }
+    }
+
     fn into_err(self) -> exn::Exn<UnfoldError> {
         match self {
+            Self::PredictorCap => {
+                UnfoldError::solver_failure("predictor solve budget exhausted").into()
+            }
             Self::PrimalInfeasible(err) | Self::Other(err) => err,
         }
     }
@@ -960,6 +1057,35 @@ mod tests {
     use super::*;
 
     #[test]
+    fn only_a_clean_accepted_program_after_a_cap_rearms_the_predictor_once() {
+        use PredictorPolicy::*;
+        let mut s = DefaultSolution::new(1, 0);
+        s.status = ClarabelStatus::AlmostSolved;
+        s.r_prim = 1e-8;
+        s.r_dual = 1e-9;
+        let completed = Some([s.r_prim, s.r_dual]);
+        let capped = Enabled.fallback(SolveOutcome::at_limit(&s, completed));
+        let waiting = Enabled.next_program(capped, true);
+        assert_eq!(waiting.mode(), SolveMode::Standard);
+        assert_eq!(waiting.next_program(waiting, false), waiting);
+        let retry = waiting.next_program(waiting, true);
+        assert_eq!(retry.mode(), SolveMode::Predictor);
+        let locked = retry.fallback(SolveOutcome::at_limit(&s, completed));
+        assert_eq!(locked.next_program(locked, true), StandardOnly);
+        // Equilibration or invalid controls in the recovery program veto the retry.
+        assert_eq!(waiting.next_program(StandardOnly, true), StandardOnly);
+
+        // A failed update and a rolled-back iterate can both report AlmostSolved.
+        for observed in [None, Some([1e-7, s.r_dual]), Some([s.r_prim, 1e-7])] {
+            let locked = Enabled.fallback(SolveOutcome::at_limit(&s, observed));
+            assert_eq!(locked.next_program(locked, true), StandardOnly);
+        }
+        s.status = ClarabelStatus::NumericalError;
+        let failed = Enabled.fallback(SolveOutcome::at_limit(&s, completed));
+        assert_eq!(failed, StandardOnly);
+    }
+
+    #[test]
     fn regularizer_measures_change_from_before_mandatory_moves() {
         let mut qp = Qp::default();
         let (x, y) = (qp.var(), qp.var());
@@ -1063,13 +1189,12 @@ mod tests {
         qp.penalty(a.clone() - b.clone() - Row::constant(0.5), 2.);
         qp.le(a + b * 3., Row::constant(5.));
         // At (2, 1) the gradient is -2 times the active constraint normal.
-        let mut coupled = qp.clone();
-        coupled.coupled = true;
         for x in [
             qp.solve(1e-9)?.0,
-            coupled.solve(1e-9)?.0,
+            qp.solve_joint(1e-9, None, PredictorPolicy::Enabled)?.0,
             qp.equilibrated(1e-9)?.0,
-            qp.solve_joint(1e-9, Some(&[1e-3, -1e3]))?.0,
+            qp.solve_joint(1e-9, Some(&[1e-3, -1e3]), PredictorPolicy::StandardOnly)?
+                .0,
         ] {
             approx::assert_abs_diff_eq!(x[0] * 1e3, 2., epsilon = 1e-6);
             approx::assert_abs_diff_eq!(x[1] * 1e-3, 1., epsilon = 1e-6);

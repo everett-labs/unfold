@@ -859,34 +859,37 @@ impl PendingLoss {
     }
 }
 
-pub(super) fn expand_outside(qp: &mut Qp, pending: &mut Vec<PendingLoss>, x: &[f64]) -> usize {
-    let before = pending.len();
-    // Only speculate when we already owe a solve. A near miss alone
-    // must never consume another refinement.
-    let guard = if qp.coupled {
-        if !pending.iter().any(|q| match q {
-            PendingLoss::Quadratic { row, .. } => row.eval(x).abs() > 1.,
-            PendingLoss::Inactive { row, .. } => row.eval(x) > 0.,
-        }) {
-            return 0;
-        }
-        GUARD
-    } else {
-        0.
+// Count only crossings for trust-region exhaustion. Promote nearby losses
+// in their original order if another solve is already necessary.
+pub(super) fn expand_outside(
+    qp: &mut Qp,
+    pending: &mut Vec<PendingLoss>,
+    x: &[f64],
+    cont_cal: usize,
+    guard: f64,
+) -> usize {
+    let distance = |loss: &PendingLoss| match loss {
+        PendingLoss::Quadratic { row, .. } => row.eval(x).abs() - 1.,
+        PendingLoss::Inactive { row, .. } => row.eval(x),
     };
-    pending.retain(|q| {
-        match q {
-            PendingLoss::Quadratic { row, weight } if row.eval(x).abs() > 1. - guard => {
-                qp.expand(row, *weight)
+    if cont_cal == 0 && !pending.iter().any(|loss| distance(loss) > 0.) {
+        return 0;
+    }
+    let mut mandatory = 0;
+    pending.retain(|loss| {
+        let d = distance(loss);
+        if d > -guard {
+            mandatory += usize::from(d > 0.);
+            match loss {
+                PendingLoss::Quadratic { row, weight } => qp.expand(row, *weight),
+                PendingLoss::Inactive { row, weight } => qp.hinge(row.clone(), *weight),
             }
-            PendingLoss::Inactive { row, weight } if row.eval(x) > -guard => {
-                qp.hinge(row.clone(), *weight)
-            }
-            _ => return true,
+            false
+        } else {
+            true
         }
-        false
     });
-    before - pending.len()
+    mandatory
 }
 
 pub(super) enum SparseSmoothing {

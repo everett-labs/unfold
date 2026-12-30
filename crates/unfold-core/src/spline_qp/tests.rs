@@ -21,7 +21,9 @@ use super::SplineSolution;
 use super::coupled_cut;
 use super::qp::Qp;
 use super::qp::Row;
+use super::quotes::GUARD;
 use super::quotes::LocalWidth;
+use super::quotes::PendingLoss;
 use super::spline::Basis;
 use crate::ContractSpec;
 use crate::Engine;
@@ -683,7 +685,7 @@ fn deferred_midpoint_and_ask_losses_match_the_full_problem() -> crate::Result<()
         }
         let deferred = loop {
             let (solution, _) = qp.solve(1e-10)?;
-            if super::expand_outside(&mut qp, &mut pending, &solution) == 0 {
+            if super::expand_outside(&mut qp, &mut pending, &solution, 0, GUARD) == 0 {
                 break price.eval(&solution);
             }
         };
@@ -699,6 +701,79 @@ fn deferred_midpoint_and_ask_losses_match_the_full_problem() -> crate::Result<()
         let (solution, _) = full.solve(1e-10)?;
         assert_abs_diff_eq!(deferred, x.eval(&solution), epsilon = 1e-6);
         assert_abs_diff_eq!(deferred, expected, epsilon = 1e-6);
+    }
+    Ok(())
+}
+
+#[test]
+fn guarded_and_sparse_retries_count_only_crossings_and_match_eager_losses() -> crate::Result<()> {
+    // A mandatory move leaves the midpoint just inside its quadratic
+    // band and the ask just inactive. The accepted point is farther inside.
+    for (trial, calendar, crossings, guard) in [
+        ([0., 2.], 1, 0, GUARD),
+        ([0.025, 2.], 0, 1, GUARD),
+        ([0., 2.], 1, 0, 0.),
+        ([0.025, 2.], 0, 1, 0.),
+    ] {
+        let mut qp = Qp::default();
+        let x = qp.var();
+        let y = qp.var();
+        let movement = x.clone() + Row::fixed_step(0.25);
+        let mid = movement.clone() + Row::constant(0.72);
+        let ask = movement - Row::constant(0.27);
+        qp.penalty(mid.clone(), 0.5);
+        qp.penalty(y.clone() - Row::constant(2.), 2.);
+        let mut eager = qp.clone();
+        eager.expand(&mid, 1.);
+        eager.hinge(ask.clone(), 1.);
+        let mut pending = vec![
+            PendingLoss::Quadratic {
+                row: mid,
+                weight: 1.,
+            },
+            PendingLoss::Inactive {
+                row: ask,
+                weight: 1.,
+            },
+        ];
+        // A near miss alone must leave both losses deferred. Moving by
+        // 0.025 then crosses only the ask and still counts as one crossing.
+        assert_eq!(
+            super::expand_outside(&mut qp, &mut pending, &[0., 2.], 0, guard),
+            0
+        );
+        assert_eq!(
+            super::expand_outside(&mut qp, &mut pending, &trial, calendar, guard),
+            crossings
+        );
+        // The next solve crosses both nearby boundaries. Guarded retries
+        // have covered both, sparse retries owe every remaining crossing.
+        for problem in [&mut qp, &mut eager] {
+            problem.le(y.clone(), x.clone());
+        }
+        let (mut actual, _) = qp.solve(1e-10)?;
+        assert!(x.eval(&actual) > 0.03, "{actual:?}");
+        let remaining = super::expand_outside(&mut qp, &mut pending, &actual, 0, guard);
+        assert_eq!(remaining, if guard == 0. { 2 - crossings } else { 0 });
+        if remaining > 0 {
+            actual = qp.solve(1e-10)?.0;
+        }
+        let (expected, _) = eager.solve(1e-10)?;
+        assert_abs_diff_eq!(x.eval(&actual), x.eval(&expected), epsilon = 1e-7);
+        assert_abs_diff_eq!(
+            qp.regularizer()(&actual),
+            eager.regularizer()(&expected),
+            epsilon = 1e-7
+        );
+        assert_abs_diff_eq!(
+            qp.directional_derivative(&actual),
+            eager.directional_derivative(&expected),
+            epsilon = 1e-7
+        );
+        assert_eq!(
+            super::expand_outside(&mut qp, &mut pending, &actual, 0, guard),
+            0
+        );
     }
     Ok(())
 }

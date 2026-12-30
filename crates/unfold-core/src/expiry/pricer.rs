@@ -15,6 +15,7 @@
 //! Contract pricing at one fitted expiry.
 
 use std::fmt;
+use std::sync::Arc;
 use std::sync::OnceLock;
 
 use exn::bail;
@@ -72,7 +73,7 @@ pub struct Pricer<'a> {
     coordinate: Coordinate,
     min_tree_steps: usize,
     refine: bool,
-    tree: OnceLock<ExerciseTree>,
+    tree: OnceLock<Arc<ExerciseTree>>,
 }
 
 impl Expiry<'_> {
@@ -134,10 +135,15 @@ impl<'a> Pricer<'a> {
         self.with_coordinate(Coordinate::LogMoneyness)
     }
 
-    fn exercise_tree(&self) -> &ExerciseTree {
+    fn exercise_tree(&self) -> &Arc<ExerciseTree> {
         self.tree.get_or_init(|| {
             let surface = self.expiry.surface;
-            TreeMarket::pricing_tree(surface, self.expiry.index, self.min_tree_steps, self.refine)
+            Arc::new(TreeMarket::pricing_tree(
+                surface,
+                self.expiry.index,
+                self.min_tree_steps,
+                self.refine,
+            ))
         })
     }
 
@@ -171,12 +177,11 @@ impl<'a> Pricer<'a> {
         let Some(cache) = cache else {
             return self.contract_price(kind, strike, None);
         };
-        let entry = cache.for_audit(
-            self.expiry.surface,
-            self.expiry.index,
-            self.min_tree_steps,
-            self.refine,
-        );
+        // Calendar workers share the same immutable exercise grid while
+        // owning disjoint prices. Each cache acquires a grid only on demand.
+        let entry = cache.for_audit(self.expiry.index, self.min_tree_steps, self.refine, || {
+            Arc::clone(self.exercise_tree())
+        });
         if let Some(price) = entry.get(kind, strike) {
             return Ok(price);
         }

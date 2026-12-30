@@ -15,6 +15,7 @@
 //! Fit a stiff single-expiry distribution, then jointly estimate smooth
 //! densities with continuous calendar constraints on each delivery.
 
+mod calendar;
 pub(crate) mod direct;
 mod grid;
 mod qp;
@@ -29,6 +30,7 @@ use std::collections::btree_map::Entry;
 
 use exn::bail;
 use grid::DeliveryGrid;
+use qp::PredictorPolicy;
 use qp::Qp;
 use qp::Row;
 use quotes::ExpiryObservations;
@@ -180,6 +182,12 @@ struct FixedStrike {
     strike_bits: u64,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+struct ListedComparison {
+    pair_index: usize,
+    strike_bits: u64,
+}
+
 struct Inversion {
     pair: DeliveryPair,
     kind: OptionKind,
@@ -206,8 +214,18 @@ fn coupled_cut(row: Row, solution: &[f64], gap: f64, tolerance: f64, tick: f64) 
     (movement.has_terms() && rhs.is_finite()).then(|| movement - Row::constant(rhs))
 }
 
+struct PilotShape {
+    quoted: (f64, f64),
+    core: (f64, f64),
+    smoothing: quotes::Smoothing,
+    wings: Option<spline::WingGuide>,
+    quote_weights: Vec<f64>,
+}
+
 pub(crate) struct Probe<'a> {
-    listed: Vec<BTreeSet<u64>>,
+    calendar_batches: Vec<Vec<ListedComparison>>,
+    prepared: Vec<PilotShape>,
+    pilot_cuts: Vec<CalendarCut>,
     chain: &'a PreparedChain<'a>,
     carry: &'a CarryCurve,
     ticks: Vec<f64>,
@@ -280,19 +298,128 @@ impl<'a> Probe<'a> {
                 .with_context(|| format!("distribution probe failed at expiry {input_index}"))?;
             Ok((basis.solve(&x), *tick))
         })?;
-        let (curves, ticks) = fitted.into_iter().unzip();
-        let listed = chain
-            .expiries
+        let (curves, ticks): (Vec<_>, Vec<_>) = fitted.into_iter().unzip();
+        let prepared = obs
             .iter()
-            .map(|expiry| {
-                chain.rows[expiry.rows.clone()]
+            .zip(&curves)
+            .enumerate()
+            .map(|(j, (expiry, pilot))| {
+                // One-sided bounds do not establish smile support. Tenor coupling
+                // uses both wings and the forward, density decay only the contiguous core.
+                let strikes = expiry.smile_strikes();
+                let core = expiry.smile_core(&strikes);
+                let quoted = expiry
+                    .rows
                     .iter()
-                    .map(|q| q.strike.to_bits())
-                    .collect::<BTreeSet<_>>()
+                    .filter(|o| o.has_spread())
+                    .map(|o| o.x.ln())
+                    .fold((0_f64, 0_f64), |(lo, hi), x| (lo.min(x), hi.max(x)));
+                let (quote_weights, smoothing) = weights(
+                    &expiry.rows,
+                    pilot,
+                    carry.premium_scale(j),
+                    expiry.width,
+                    cfg.density_smooth * expiry.noise_multiplier,
+                    SparseSmoothing::for_expiry(cfg, carry, j),
+                );
+                let wing_widths = (cfg.density_smooth > 0.).then(|| {
+                    let w = expiry.width;
+                    let xl = core.0.min(-1.5 * w * w).min(-w).exp();
+                    let xr = core.1.max(w).exp();
+                    let pl = (pilot.call(xl) - (1. - xl)).max(0.);
+                    let cr = pilot.call(xr).max(0.);
+                    let wl = crate::black::implied_s_from_time_value(xl, pl);
+                    let wr = crate::black::implied_s_from_time_value(xr, cr);
+                    let wl = if wl.is_finite() && wl > 0. {
+                        wl.max(expiry.local.at(xl))
+                    } else {
+                        w
+                    };
+                    let wr = if wr.is_finite() && wr > 0. {
+                        wr.max(expiry.local.right_at(xr))
+                    } else {
+                        w
+                    };
+                    let (p_tail, _) = pilot.tails();
+                    // As the mesh saturates, the relative strike spacing
+                    // controls the error of a linear density approximation.
+                    // Its squared interpolation error is fourth order.
+                    let count = strikes.len().max(1);
+                    let coverage = ((pilot.breaks().len() - 1) as f64 / count as f64).min(1.);
+                    spline::WingGuide {
+                        left: wl,
+                        right: wr,
+                        power: p_tail,
+                        grade: coverage.powi(4),
+                        coarse: grid::coarse_body(w, &strikes),
+                    }
+                });
+                PilotShape {
+                    quoted,
+                    core,
+                    smoothing,
+                    wings: wing_widths,
+                    quote_weights,
+                }
             })
-            .collect::<Vec<_>>();
+            .collect();
+        let mut pilot_cuts = Vec::new();
+        for &pair in carry.calendar.pairs() {
+            let (i, j) = (pair.earlier(), pair.later());
+            for (x, gap) in violations(&curves[i], &curves[j], GAP) {
+                if !gap.is_finite() {
+                    bail!(
+                        UnfoldError::solver_failure("nonfinite pilot calendar extremum")
+                            .with_expiry_indices([
+                                chain.expiries[i].input_index,
+                                chain.expiries[j].input_index
+                            ])
+                    );
+                }
+                pilot_cuts.push(CalendarCut { pair, x });
+            }
+        }
+        let calendar_batches = if chain.spec.is_american() {
+            let listed = chain
+                .expiries
+                .iter()
+                .map(|expiry| {
+                    chain.rows[expiry.rows.clone()]
+                        .iter()
+                        .map(|q| q.strike.to_bits())
+                        .collect::<BTreeSet<_>>()
+                })
+                .collect::<Vec<_>>();
+            // Spread adjacent strikes across batches but always price
+            // one strike in the same batch across all delivery pairs.
+            let pairs = carry.calendar.pairs();
+            let mut jobs = BTreeMap::<_, Vec<_>>::new();
+            for (pair_index, pair) in pairs.iter().enumerate() {
+                for &strike_bits in listed[pair.earlier()].intersection(&listed[pair.later()]) {
+                    jobs.entry(strike_bits).or_default().push(pair_index);
+                }
+            }
+            let count = chain.worker_count(pairs.len()).min(jobs.len());
+            let mut batches = vec![Vec::new(); count];
+            for (rank, (strike_bits, indices)) in jobs.into_iter().enumerate() {
+                batches[rank % count].extend(indices.into_iter().map(|pair_index| {
+                    ListedComparison {
+                        pair_index,
+                        strike_bits,
+                    }
+                }));
+            }
+            for batch in &mut batches {
+                batch.sort_unstable();
+            }
+            batches
+        } else {
+            Vec::new()
+        };
         Ok(Self {
-            listed,
+            calendar_batches,
+            prepared,
+            pilot_cuts,
             chain,
             carry,
             ticks,
@@ -334,32 +461,6 @@ impl<'a> Probe<'a> {
         let targets = surface::AnchorTarget::resolve(anchor, self.chain);
         let mut qp = Qp::default();
         let mut pending = vec![];
-        // One-sided bounds constrain price but do not establish two-sided
-        // smile support. Keep the full two-sided range for tenor coupling,
-        // and use the contiguous two-sided core around the forward for
-        // density wing regularization so isolated far-wing quotes cannot
-        // disable outer-wing decay.
-        let strikes = obs
-            .iter()
-            .map(ExpiryObservations::smile_strikes)
-            .collect::<Vec<_>>();
-        let quoted = obs
-            .iter()
-            .map(|expiry| {
-                // Include the forward even if only one wing is quoted.
-                expiry
-                    .rows
-                    .iter()
-                    .filter(|o| o.has_spread())
-                    .map(|o| o.x.ln())
-                    .fold((0_f64, 0_f64), |(lo, hi), x| (lo.min(x), hi.max(x)))
-            })
-            .collect::<Vec<_>>();
-        let core = obs
-            .iter()
-            .zip(&strikes)
-            .map(|(expiry, ks)| expiry.smile_core(ks))
-            .collect::<Vec<_>>();
         let bases = probe
             .iter()
             .enumerate()
@@ -376,56 +477,17 @@ impl<'a> Probe<'a> {
                 let start = qp.num_vars();
                 let center = step.as_ref().map_or(pilot, |s| s.current.curve(j));
                 let basis = Basis::around(&mut qp, center, tick, margin);
-                let (quote_weights, smoothing) = match standalone_smoothing {
-                    Some(smoothing) if j == 0 => (Vec::new(), smoothing),
-                    _ => weights(
-                        &obs[j].rows,
-                        &probe[j],
-                        carry.premium_scale(j),
-                        obs[j].width,
-                        cfg.density_smooth * obs[j].noise_multiplier,
-                        SparseSmoothing::for_expiry(cfg, carry, j),
-                    ),
-                };
-                let wing_widths = (cfg.density_smooth > 0.).then(|| {
-                    let w = obs[j].width;
-                    let xl = core[j].0.min(-1.5 * w * w).min(-w).exp();
-                    let xr = core[j].1.max(w).exp();
-                    let pl = (pilot.call(xl) - (1. - xl)).max(0.);
-                    let cr = pilot.call(xr).max(0.);
-                    let wl = crate::black::implied_s_from_time_value(xl, pl);
-                    let wr = crate::black::implied_s_from_time_value(xr, cr);
-                    let wl = if wl.is_finite() && wl > 0. {
-                        wl.max(obs[j].local.at(xl))
-                    } else {
-                        w
-                    };
-                    let wr = if wr.is_finite() && wr > 0. {
-                        wr.max(obs[j].local.right_at(xr))
-                    } else {
-                        w
-                    };
-                    let (p_tail, _) = pilot.tails();
-                    // As the mesh saturates, the relative strike spacing
-                    // controls the error of a linear density approximation.
-                    // Its squared interpolation error is fourth order.
-                    let count = strikes[j].len().max(1);
-                    let coverage = ((pilot.breaks().len() - 1) as f64 / count as f64).min(1.);
-                    spline::WingGuide {
-                        left: wl,
-                        right: wr,
-                        power: p_tail,
-                        grade: coverage.powi(4),
-                        coarse: grid::coarse_body(w, &strikes[j]),
-                    }
-                });
+                let shape = &self.prepared[j];
+                let smoothing = standalone_smoothing
+                    .filter(|_| j == 0)
+                    .unwrap_or(shape.smoothing);
                 basis.regularize(&mut qp, &obs[j].local, smoothing.curvature, LOGNORMAL);
                 basis.density_smooth(
                     &mut qp,
                     &obs[j].local,
                     smoothing.slope,
-                    core[j],
-                    wing_widths,
+                    shape.core,
+                    shape.wings,
                 );
                 qp.tag_vars(start, self.input_index(j));
                 if let Some(target) = targets[j] {
@@ -443,7 +505,7 @@ impl<'a> Probe<'a> {
                 if step.is_some() {
                     return basis;
                 }
-                for (o, weight) in obs[j].rows.iter().zip(quote_weights) {
+                for (o, &weight) in obs[j].rows.iter().zip(&shape.quote_weights) {
                     o.loss(
                         &mut qp,
                         &mut pending,
@@ -458,9 +520,10 @@ impl<'a> Probe<'a> {
             })
             .collect::<Vec<_>>();
         let pairs = carry.calendar.pairs();
+        let calendar_scale = |i: usize| carry.premium_scale(i) / self.ticks[i];
         let compare = |qp: &mut Qp, pair: DeliveryPair, x| {
             let (i, j) = (pair.earlier(), pair.later());
-            let scale = carry.premium_scale(i) / self.ticks[i];
+            let scale = calendar_scale(i);
             qp.le(bases[i].call(x) * scale, bases[j].call(x) * scale);
         };
         for &pair in pairs {
@@ -479,7 +542,7 @@ impl<'a> Probe<'a> {
                 let a = adjustment(i, z);
                 let b = adjustment(j, z);
                 let gap = |j: usize| {
-                    let (lo, hi) = quoted[j];
+                    let (lo, hi) = self.prepared[j].quoted;
                     (lo / obs[j].width - z).max(z - hi / obs[j].width).max(0.)
                 };
                 // When neither expiry observes this part of the smile,
@@ -497,26 +560,19 @@ impl<'a> Probe<'a> {
                     qp.penalty(b, weight * (1. - shared));
                 }
             }
-            // Seed with the pilot's active cuts only. Each solve below
-            // rechecks every knot, tail join and interior extremum.
-            for (x, gap) in violations(&probe[i], &probe[j], GAP) {
-                if !gap.is_finite() {
-                    bail!(
-                        UnfoldError::solver_failure("nonfinite pilot calendar extremum")
-                            .with_expiry_indices([self.input_index(i), self.input_index(j)])
-                    );
-                }
-                compare(&mut qp, pair, x);
-            }
         }
 
-        // Each normalized strike is a valid constraint on every grid.
-        // Take only its coordinate, never coefficients or a prior verdict.
-        for cut in calendar_cuts.iter() {
-            compare(&mut qp, cut.pair, cut.x);
+        // Each normalized strike is valid on every grid. Rebuild its row
+        // here, retaining first occurrence order across both sources.
+        let guard = step.as_ref().map_or(quotes::GUARD, |s| s.loss_guard());
+        let mut calendar =
+            calendar::Refinement::new(step.as_ref().is_some_and(|s| s.refresh_calendar()));
+        for cut in self.pilot_cuts.iter().chain(calendar_cuts.iter()) {
+            if calendar.insert(cut) {
+                compare(&mut qp, cut.pair, cut.x);
+            }
         }
         if let Some(s) = step.as_mut() {
-            qp.coupled = s.predict;
             s.build(&mut qp, &bases, &mut pending)?;
         }
         if cfg.max_cal_refinements == 0 {
@@ -525,6 +581,7 @@ impl<'a> Probe<'a> {
                 loss.expand(&mut qp);
             }
         }
+        let mut discovered = Vec::new();
         let mut history = HashSet::new();
         let mut origin: Option<Vec<f64>> = None;
         for round in 0..=cfg.max_cal_refinements {
@@ -534,17 +591,24 @@ impl<'a> Probe<'a> {
                     // Later cuts can introduce new quote slacks.
                     x.resize(qp.num_vars(), 0.);
                 }
-                let solved = qp.solve_joint(cfg.solver_tol, origin.as_deref());
-                if let Some(s) = step.as_mut() {
-                    s.predict = qp.coupled;
-                }
-                let (solution, status) =
-                    solved.with_context(|| format!("joint distribution solve {round}"))?;
+                let predictor = step
+                    .as_ref()
+                    .map_or(PredictorPolicy::StandardOnly, |s| s.predictor);
+                let (solution, status, predictor) = qp
+                    .solve_joint(cfg.solver_tol, origin.as_deref(), predictor)
+                    .with_context(|| format!("joint distribution solve {round}"))?;
                 let curves = bases.iter().map(|b| b.solve(&solution)).collect::<Vec<_>>();
-                let Some(j) = curves
+                let invalid = curves
                     .iter()
-                    .position(|c| !c.valid_controls(cfg.solver_tol))
-                else {
+                    .position(|c| !c.valid_controls(cfg.solver_tol));
+                if let Some(s) = step.as_mut() {
+                    s.predictor = if invalid.is_some() {
+                        PredictorPolicy::StandardOnly
+                    } else {
+                        predictor
+                    };
+                }
+                let Some(j) = invalid else {
                     break (solution, status, curves);
                 };
                 // Small density residuals can accumulate across a wide wing.
@@ -564,38 +628,24 @@ impl<'a> Probe<'a> {
                 }
                 origin = Some(solution);
             };
-            let exp_cuts = expand_outside(&mut qp, &mut pending, &solution);
             let mut cont_cal = 0usize;
+            let start = discovered.len();
             for &pair in pairs {
                 let (i, j) = (pair.earlier(), pair.later());
-                for (x, gap) in violations(&curves[i], &curves[j], GAP) {
-                    if !gap.is_finite() {
-                        bail!(
-                            UnfoldError::solver_failure("nonfinite calendar extremum")
-                                .with_expiry_indices([self.input_index(i), self.input_index(j)])
-                        );
-                    }
-                    compare(&mut qp, pair, x);
-                    // Repeated moving extrema can spend a full solve per
-                    // bisection. Bracket this peak at the local quadratic
-                    // zero distance around an already-certified surface.
-                    if qp.coupled
-                        && round > 0
-                        && step.as_ref().is_some_and(|s| !s.refresh_calendar())
-                    {
-                        let curvature = curves[j].density(x) - curves[i].density(x);
-                        if curvature > 0. {
-                            let radius = (2. * gap / curvature).sqrt().min(0.01 * x);
-                            for t in [-1., -0.5, -0.25, 0.25, 0.5, 1.] {
-                                compare(&mut qp, pair, x + t * radius);
-                            }
-                        }
-                    }
-                    if step.is_some() && cfg.max_cal_refinements > 0 {
-                        calendar_cuts.push(CalendarCut { pair, x });
-                    }
-                    cont_cal += 1;
+                let Some(separation) = calendar.separate(pair, &curves, round) else {
+                    bail!(
+                        UnfoldError::solver_failure("nonfinite calendar extremum")
+                            .with_expiry_indices([self.input_index(i), self.input_index(j)])
+                    );
+                };
+                cont_cal += separation.violations;
+                if cfg.max_cal_refinements > 0 {
+                    discovered.extend(separation.additions);
                 }
+            }
+            let exp_cuts = expand_outside(&mut qp, &mut pending, &solution, cont_cal, guard);
+            for cut in &discovered[start..] {
+                compare(&mut qp, cut.pair, cut.x);
             }
             let cuts = exp_cuts + cont_cal;
             if cuts > 0 && cfg.max_cal_refinements > 0 {
@@ -637,6 +687,14 @@ impl<'a> Probe<'a> {
                 s.widespread |= cuts > 2 * self.chain.expiries.len();
             }
             if cuts == 0 {
+                // Keep every observed peak. Extra samples only predict future
+                // contacts when binding in the same tick units as the QP.
+                // Carrying slack rows can perturb the next SQP direction.
+                calendar_cuts.extend(calendar.seeds(discovered, |cut| {
+                    let (i, j) = (cut.pair.earlier(), cut.pair.later());
+                    let gap = candidate.curve(i).call(cut.x) - candidate.curve(j).call(cut.x);
+                    gap * calendar_scale(i) >= -cfg.solver_tol
+                }));
                 return Ok((candidate, status, cache));
             }
         }
@@ -668,40 +726,58 @@ impl<'a> Probe<'a> {
             .enumerate()
             .map(|(j, expiry)| CalendarPricers::new(expiry).at_expiries([self.input_index(j)]))
             .collect::<Result<Vec<_>>>()?;
-        let listed = &self.listed;
-        let checks = self.chain.map_indices(pairs.len(), |index| {
-            let pair = pairs[index];
-            let (i, j) = (pair.earlier(), pair.later());
+        // The pair count already determined how much work can run in parallel.
+        // Applying the threshold again to the batches would serialize large
+        // calendars on machines with two or three workers.
+        let n = self.calendar_batches.len();
+        let checks = PreparedChain::map_indices(n, n, |batch| {
             let mut cache = TerminalPrices::default();
-            let mut violations = Vec::new();
-            for &bits in listed[i].intersection(&listed[j]) {
-                let k = f64::from_bits(bits);
+            let mut issues = Vec::new();
+            'listed: for &job in &self.calendar_batches[batch] {
+                let pair = pairs[job.pair_index];
+                let (i, j) = (pair.earlier(), pair.later());
+                let strike = f64::from_bits(job.strike_bits);
                 for kind in [OptionKind::Call, OptionKind::Put] {
-                    let Some((near, far)) = pricers[i]
-                        .compare(&pricers[j], kind, k, tolerance, 0., Some(&mut cache))
-                        .at_expiries([self.input_index(i), self.input_index(j)])?
-                    else {
-                        continue;
-                    };
-                    if near.value() - far.value() > tolerance {
-                        violations.push(Inversion {
-                            pair,
-                            kind,
-                            strike: k,
-                            near,
-                            far,
-                        });
+                    let result = pricers[i]
+                        .compare(&pricers[j], kind, strike, tolerance, 0., Some(&mut cache))
+                        .at_expiries([self.input_index(i), self.input_index(j)]);
+                    match result {
+                        Ok(Some((near, far))) if near.value() - far.value() > tolerance => {
+                            issues.push((
+                                job,
+                                Ok(Inversion {
+                                    pair,
+                                    kind,
+                                    strike,
+                                    near,
+                                    far,
+                                }),
+                            ));
+                        }
+                        Ok(_) => {}
+                        Err(error) => {
+                            issues.push((job, Err(error)));
+                            break 'listed;
+                        }
                     }
                 }
             }
-            Ok((violations, cache))
+            Ok((issues, cache))
         })?;
         let mut cache = TerminalPrices::default();
-        let mut violations = Vec::new();
-        for (inversions, prices) in checks {
+        let mut issues = Vec::new();
+        for (part, prices) in checks {
+            issues.extend(part);
             cache.merge(prices);
-            violations.extend(inversions);
         }
+        // Restore pair then strike order before propagating the first
+        // error. Each strike belongs to one batch, so stable sorting
+        // preserves the original call-before-put order.
+        issues.sort_by_key(|(job, _)| *job);
+        let violations = issues
+            .into_iter()
+            .map(|(_, issue)| issue)
+            .collect::<Result<_>>()?;
         Ok(CalendarCheck {
             tolerance,
             pricers,
@@ -781,7 +857,7 @@ impl<'a> Probe<'a> {
                 if b != 0. {
                     row = row - bases[j].call(k / carry.f[j]) * (carry.a[j] * b);
                 }
-                coupled.push((row, pair, kind, k, near, far));
+                coupled.push((Ok(row), pair, kind, k, near, far));
                 continue;
             }
             let movement = |j: usize, slope: f64| {
@@ -803,31 +879,46 @@ impl<'a> Probe<'a> {
             qp.le(diff, Row::constant(rhs));
         }
         if !coupled.is_empty() {
-            let columns = step.calendar_columns(candidate, bases)?;
-            // Reuse each shifted pricer across strikes and delivery pairs.
-            let mut shifted = BTreeMap::new();
-            for (mut row, pair, kind, k, near, far) in coupled {
-                let gap = near.value() - far.value();
-                let (i, j) = (pair.earlier(), pair.later());
-                let tick = self.ticks[i].min(self.ticks[j]);
-                for (col, (direction, surface)) in columns.iter().enumerate() {
+            step.calendar_columns(candidate, bases, |direction, surface| {
+                // Reuse each shifted pricer across strikes and delivery pairs.
+                let mut shifted = BTreeMap::new();
+                // Finish constructing every column before reporting pricing
+                // failures. Earlier inversions can still fail on later columns
+                // or have an empty tangent, so keep visiting that prefix.
+                for (row, pair, kind, k, near, far) in &mut coupled {
+                    let Ok(tangent) = row else { break };
+                    let (i, j) = (pair.earlier(), pair.later());
+                    let tick = self.ticks[i].min(self.ticks[j]);
                     let mut leg = |expiry, price: CalendarPrice| -> Result<f64> {
                         let index = [self.input_index(expiry)];
-                        let pricer = match shifted.entry((col, expiry)) {
+                        let pricer = match shifted.entry(expiry) {
                             Entry::Occupied(e) => e.into_mut(),
                             Entry::Vacant(e) => {
                                 let slice = surface.expiry(expiry).unwrap();
                                 e.insert(CalendarPricers::new(slice).at_expiries(index)?)
                             }
                         };
-                        Ok(price.shifted(pricer, kind, k).at_expiries(index)?.value())
+                        Ok(price.shifted(pricer, *kind, *k).at_expiries(index)?.value())
                     };
-                    let dg = leg(i, near)? - leg(j, far)? - gap;
+                    let gap = near.value() - far.value();
+                    let moved = leg(i, *near).and_then(|a| leg(j, *far).map(|b| a - b));
+                    let dg = match moved {
+                        Ok(value) => value - gap,
+                        Err(error) => {
+                            *row = Err(error);
+                            break;
+                        }
+                    };
                     if dg.abs() > tick * 1e-9 {
-                        row = row + direction.clone() * dg;
+                        tangent.add_scaled(&direction, dg);
                     }
                 }
-                let Some(cut) = coupled_cut(row, solution, gap, tolerance, tick) else {
+            })?;
+            for (row, pair, _, _, near, far) in coupled {
+                let gap = near.value() - far.value();
+                let (i, j) = (pair.earlier(), pair.later());
+                let tick = self.ticks[i].min(self.ticks[j]);
+                let Some(cut) = coupled_cut(row?, solution, gap, tolerance, tick) else {
                     let msg = "empty or nonfinite fixed-strike tangent";
                     let pair = [self.input_index(i), self.input_index(j)];
                     bail!(UnfoldError::solver_failure(msg).with_expiry_indices(pair));

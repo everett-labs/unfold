@@ -1047,25 +1047,29 @@ impl PreparedChain<'_> {
         &self,
         f: impl Fn(usize) -> Result<T> + Sync,
     ) -> Result<Vec<T>> {
-        self.map_indices(self.expiries.len(), f)
+        let n = self.expiries.len();
+        Self::map_indices(n, self.worker_count(n), f)
+    }
+
+    pub(crate) fn worker_count(&self, n: usize) -> usize {
+        if n < 4 || !self.spec.is_american() || cfg!(target_family = "wasm") {
+            return 1;
+        }
+        std::thread::available_parallelism()
+            .map_or(1, usize::from)
+            .min(n)
     }
 
     pub(crate) fn map_indices<T: Send>(
-        &self,
         n: usize,
+        workers: usize,
         f: impl Fn(usize) -> Result<T> + Sync,
     ) -> Result<Vec<T>> {
         use std::sync::atomic::AtomicUsize;
         use std::sync::atomic::Ordering;
         use std::thread;
 
-        if n < 4 || !self.spec.is_american() || cfg!(target_family = "wasm") {
-            return (0..n).map(f).collect();
-        }
-        let workers = thread::available_parallelism()
-            .map_or(1, usize::from)
-            .min(n);
-        if workers == 1 {
+        if workers <= 1 {
             return (0..n).map(f).collect();
         }
         let index = AtomicUsize::new(0);

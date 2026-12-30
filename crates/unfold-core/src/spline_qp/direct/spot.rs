@@ -452,21 +452,23 @@ impl<'a> Driver<'a> {
         &'b self,
         mode: DividendMode<'b>,
         plateau: bool,
-        refresh: bool,
-        predict: bool,
-        current: &'b Surface,
+        phase: SpotPhase,
+        predictor: PredictorPolicy,
+        initial: &'b Surface,
         trust: &'b Trust,
         basis: f64,
     ) -> Step<'b> {
+        let (current, basis, tangents) = trust.center(initial, basis);
         Step {
             calendar_limit: None,
             spot: Some(SpotMode {
                 anchor: self.spot_anchor,
                 mode,
                 plateau,
-                refresh,
+                phase,
             }),
-            predict,
+            predictor,
+            tangents,
             exhausted: false,
             widespread: false,
             current,
@@ -530,8 +532,8 @@ impl<'a> Driver<'a> {
         let mut warm_basis = initial_basis;
         let mut warm_passes = 0usize;
         let start = initial.map_or(&self.pilot, |a| &a.surface);
-        let mut predict = !restart && !self.probe.chain.calendar.pairs().is_empty();
-        let mut refresh = true;
+        let mut predictor = initial_predictor(self.probe.chain, restart);
+        let mut phase = SpotPhase::First;
         let large_chain = self.probe.chain.rows.len() > 1200;
         let mut best = f64::INFINITY;
         let mut prev_move = f64::INFINITY;
@@ -557,7 +559,7 @@ impl<'a> Driver<'a> {
                 let (warm_result, next_basis) = {
                     let current = warm_surface.as_ref().unwrap_or(start);
                     let mut step =
-                        self.step(mode, plateau, refresh, predict, current, &trust, warm_basis);
+                        self.step(mode, plateau, phase, predictor, current, &trust, warm_basis);
                     let result = step.warm();
                     (result, step.model.next_basis)
                 };
@@ -565,16 +567,19 @@ impl<'a> Driver<'a> {
                     let candidate = make(s, c);
                     if priceable(&candidate, self.probe.chain) {
                         let tick = self.tick;
-                        if let Some((seed, trial)) = self
+                        let changed = self
                             .probe
                             .carry
                             .dividend_pv_steps()
                             .zip(candidate.carry().dividend_pv_steps())
-                        {
-                            predict &= !seed
-                                .iter()
-                                .zip(trial)
-                                .any(|(&a, &b)| (a > tick) != (b > tick));
+                            .is_some_and(|(seed, trial)| {
+                                seed.iter()
+                                    .zip(trial)
+                                    .any(|(&a, &b)| (a > tick) != (b > tick))
+                            });
+                        if changed {
+                            phase = SpotPhase::ChangedSupport;
+                            predictor = PredictorPolicy::StandardOnly;
                         }
                         warm_passes += 1;
                         warm_basis = next_basis;
@@ -582,15 +587,21 @@ impl<'a> Driver<'a> {
                         continue;
                     }
                 }
+                predictor = PredictorPolicy::StandardOnly;
                 warm_passes = 2;
                 warm_basis = initial_basis;
                 warm_surface = None;
+                phase = SpotPhase::First;
             }
-            let (current, basis) = match &trust.accepted {
-                Some(a) => (&a.surface, a.basis),
-                None => (warm_surface.as_ref().unwrap_or(start), warm_basis),
-            };
-            let mut step = self.step(mode, plateau, refresh, predict, current, &trust, basis);
+            let mut step = self.step(
+                mode,
+                plateau,
+                phase,
+                predictor,
+                warm_surface.as_ref().unwrap_or(start),
+                &trust,
+                warm_basis,
+            );
             let saved_cuts = cuts.len();
             let proposal = self.probe.program(
                 self.anchor,
@@ -607,35 +618,37 @@ impl<'a> Driver<'a> {
                         && warm_surface.is_some()
                         && trust.accepted.is_none() =>
                 {
-                    predict = false;
+                    predictor = PredictorPolicy::StandardOnly;
                     warm_passes = 2;
                     warm_basis = initial_basis;
                     warm_surface = None;
+                    phase = SpotPhase::First;
                     cuts.truncate(stage_cuts);
                     continue;
                 }
                 Err(e) => {
                     cuts.truncate(saved_cuts);
                     if e.kind() == SolverFailure && *spent < budget && trust.damping < 1. {
-                        predict = false;
-                        refresh |= step.exhausted;
+                        predictor = PredictorPolicy::StandardOnly;
+                        if step.exhausted && phase == SpotPhase::Certified {
+                            phase = SpotPhase::First;
+                        }
                         trust.dampen();
                         continue;
                     }
                     return Err(e);
                 }
                 Ok(proposal) => match Trial::verify(&step, proposal) {
-                    Err(_) if predict && *spent < budget => {
+                    Err(_) if predictor.mode() == SolveMode::Predictor && *spent < budget => {
                         cuts.truncate(saved_cuts);
-                        predict = false;
+                        predictor = PredictorPolicy::StandardOnly;
                         trust.restore_floor();
                         continue;
                     }
                     result => result?,
                 },
             };
-            predict = step.predict;
-            refresh = false;
+            phase = SpotPhase::Certified;
             // Both gradients belong to the full QP steps, even when only
             // an interior point was accepted. Check before shortening either.
             let small = trust.scaled && trust.accepted.is_some() && trial.small_step(tol, n);
@@ -667,12 +680,13 @@ impl<'a> Driver<'a> {
                     outer.filter(|_| step.dynamic_weights.is_some()),
                 );
             }
-            let accepted = trust.accepted.is_none() || trial.change <= 0.;
+            let accepted = trust.accepts(&trial);
+            predictor = predictor.next_program(step.predictor, accepted);
             // Only return an unfinished fit when the entire support is
             // binding. Other payments can still move above the noise floor.
             // Polish must recertify the reduced support before publication.
             if accepted && trust.accepted.is_some() && pruning {
-                let old = current.carry();
+                let old = step.current.carry();
                 let new = trial.candidate.surface.carry();
                 if let DividendMode::Debias(support) = mode {
                     if support_at_floor(support, old, new) {
@@ -729,7 +743,7 @@ impl<'a> Driver<'a> {
                 trust.damping = trust.damping.max(factor * damping);
             }
             if trust.checked >= 2 && converged {
-                return Ok(trust.accepted.expect("first feasible trial is accepted"));
+                return Ok(trust.finish());
             }
             // Scalar damping can shrink steps below tolerance while high-weight
             // quotes still carry a large KKT gradient. If even that small step

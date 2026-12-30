@@ -160,6 +160,12 @@ fn butterfly_audit_passes_after_calendar_refinement() -> Result<()> {
     assert_eq!(calendar.passed, Some(false));
     assert!(calendar.max_violation.expect("maximum violation") > tol);
 
+    // Unlike zero, a positive limit requires certification. The first
+    // correction moves the crossing and leaves another peak to resolve.
+    cfg.spline.max_cal_refinements = 1;
+    let err = unfold_with(&chain, &cfg).expect_err("calendar still crosses after one correction");
+    assert_eq!(err.kind(), ErrorKind::SolverFailure, "{err}");
+
     let fit = unfold(&chain)?;
     let refined = audit_surface(&fit.surface, Some(&chain), tol, 0.0)?;
     assert!(refined.passed);
