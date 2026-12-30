@@ -16,6 +16,7 @@
 //! knot values linearly, so a single inequality per knot covers all K.
 use std::cmp::Ordering;
 
+use super::qp::COEFFICIENT_LIMIT;
 use super::qp::Qp;
 use super::qp::Row;
 use super::quotes::LocalWidth;
@@ -42,6 +43,12 @@ impl Axis {
 
     fn bounds(&self) -> (f64, f64) {
         (self.t[0], self.t[self.t.len() - 1])
+    }
+
+    // Greville abscissae reproduce the affine call-put difference exactly.
+    fn intrinsic(&self, i: usize) -> f64 {
+        let x = self.t[i + 1..=i + 3].iter().sum::<f64>() / 3.;
+        (1. - x).max(0.)
     }
 
     fn span(&self, x: f64) -> usize {
@@ -83,6 +90,7 @@ pub struct Basis {
     calls: Vec<Row>,
     densities: Vec<Row>,
     put: Row,
+    left_margin: f64,
     left_min_density: f64,
     right_min_density: f64,
 }
@@ -144,7 +152,15 @@ impl Basis {
         // enormous density. Express that variable in density units when
         // a tick would already exceed one unit of curvature.
         let curvature = power * (power - 1.) / (l * l);
-        let put_unit = if margin > 0. {
+        // A subquadratic power turns even a roundoff-sized negative
+        // put into unbounded negative density. Give that join the same
+        // budgeted reserve as an American put, even for European fits.
+        let left_reserve = if power < 2. && pilot.is_some() {
+            margin.max(f64::EPSILON.sqrt() * unit)
+        } else {
+            margin
+        };
+        let put_unit = if left_reserve > 0. {
             unit.min(1. / curvature)
         } else {
             unit
@@ -158,11 +174,9 @@ impl Basis {
         let left1 = left.clone() + dl.clone() * (hl / 3.);
         let left2 = left1.clone() + (dl + fl.clone() * (hl / 2.)) * ((knots[2] - l) / 3.);
         let mut calls = vec![left, left1, left2];
-        // Greville abscissae reproduce the affine intrinsic wing exactly.
-        calls.extend((3..n - 1).map(|i| {
-            let x = axis.t[i + 1..=i + 3].iter().sum::<f64>() / 3.;
-            control(pilot.map_or((1. - x).max(0.), |p| p.controls[i]))
-        }));
+        calls.extend(
+            (3..n - 1).map(|i| control(pilot.map_or_else(|| axis.intrinsic(i), |p| p.controls[i]))),
+        );
         let hr = r - knots[n - 2];
         // Matching exponential value, slope and curvature amplifies the
         // endpoint premium most at the third control from the right.
@@ -198,7 +212,8 @@ impl Basis {
         // either a flat floor to 1 or the triangle forced by the end cell.
         // A cell can straddle 1. Its triangle contributes half the join
         // density times the span, centered one third of the way inward.
-        let (left_margin, right_margin, left_min_density, right_min_density) = if margin > 0. {
+        let (left_margin, right_margin, left_min_density, right_min_density) = if left_reserve > 0.
+        {
             let left_mass = power / l + curvature * (1. - l).max(hl / 2.);
             let right_tail_moment = 1. + rate * r + (rate * (r - 1.)) * (rate * (r + 1.) / 2.);
             let right_cell_mass = rate * (1. + rate * hr / 2.);
@@ -206,7 +221,7 @@ impl Basis {
             let right_budget = right_tail_moment
                 .max(right_cell_mass)
                 .max(right_cell_moment);
-            let left_margin = (margin * (put_unit / unit)).min(0.25 / left_mass);
+            let left_margin = (left_reserve * (put_unit / unit)).min(0.25 / left_mass);
             let right_margin = (margin * (call_unit / unit)).min(0.25 / right_budget);
             (
                 left_margin,
@@ -231,8 +246,24 @@ impl Basis {
             calls,
             densities,
             put,
+            left_margin,
             left_min_density,
             right_min_density,
+        }
+    }
+
+    // Convexity and the tail slopes keep all slope controls in [-1, 0].
+    // Call controls therefore decrease to the right call and put controls
+    // increase from the left put. Give all binding bounds the same
+    // weight on the centered retry, independent of tick and tail scale.
+    pub(super) fn bound_controls(&self, qp: &mut Qp) {
+        qp.nonnegative(
+            self.put.clone() - Row::constant(self.left_margin),
+            COEFFICIENT_LIMIT,
+        );
+        for i in 1..self.calls.len() {
+            let value = self.calls[i].clone() - Row::constant(self.axis.intrinsic(i));
+            qp.nonnegative(value, COEFFICIENT_LIMIT);
         }
     }
 
@@ -448,6 +479,20 @@ pub struct Curve {
 }
 
 impl Curve {
+    pub(super) fn valid_controls(&self, tol: f64) -> bool {
+        // Converting to local cubics and subtracting intrinsic can round
+        // the actual minimum below a control sitting at the tolerance.
+        let m = crate::audit::measure_curve(self);
+        m.all_finite
+            && !m.unbounded_negative_left_tail
+            && m.min_premium >= -tol
+            && self
+                .controls
+                .iter()
+                .enumerate()
+                .all(|(i, &c)| c.is_finite() && c - self.axis.intrinsic(i) >= -tol)
+    }
+
     pub(crate) fn controls(&self) -> &[f64] {
         &self.controls
     }

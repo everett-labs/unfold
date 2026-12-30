@@ -498,25 +498,44 @@ impl<'a> Probe<'a> {
             }
         }
         let mut history = HashSet::new();
+        let mut origin: Option<Vec<f64>> = None;
         for round in 0..=cfg.max_cal_refinements {
-            let (solution, status) = qp
-                .solve(cfg.solver_tol)
-                .or_else(|_| {
-                    if let Some(s) = step.as_mut() {
-                        s.predict = false;
-                        if qp.coupled {
-                            qp.coupled = false;
-                            if let Ok(solution) = qp.solve(cfg.solver_tol) {
-                                return Ok(solution);
-                            }
-                        }
+            let mut refreshed = false;
+            let (solution, status, curves) = loop {
+                if let Some(x) = &mut origin {
+                    // Later cuts can introduce new quote slacks.
+                    x.resize(qp.num_vars(), 0.);
+                }
+                let solved = qp.solve_joint(cfg.solver_tol, origin.as_deref());
+                if let Some(s) = step.as_mut() {
+                    s.predict = qp.coupled;
+                }
+                let (solution, status) =
+                    solved.with_context(|| format!("joint distribution solve {round}"))?;
+                let curves = bases.iter().map(|b| b.solve(&solution)).collect::<Vec<_>>();
+                let Some(j) = curves
+                    .iter()
+                    .position(|c| !c.valid_controls(cfg.solver_tol))
+                else {
+                    break (solution, status, curves);
+                };
+                // Small density residuals can accumulate across a wide wing.
+                // Add the implied price bounds once. If the active set moves,
+                // refresh their origin once at the newly binding controls.
+                if origin.is_none() {
+                    for basis in &bases {
+                        basis.bound_controls(&mut qp);
                     }
-                    // The joint distribution problem can be ill-conditioned
-                    // with or without a coupled American carry step.
-                    qp.equilibrated(cfg.solver_tol)
-                })
-                .with_context(|| format!("joint distribution solve {round}"))?;
-            let curves = bases.iter().map(|b| b.solve(&solution)).collect::<Vec<_>>();
+                } else if refreshed {
+                    bail!(
+                        UnfoldError::solver_failure("unsafe spline premiums")
+                            .with_expiry_indices([self.input_index(j)])
+                    );
+                } else {
+                    refreshed = true;
+                }
+                origin = Some(solution);
+            };
             let exp_cuts = expand_outside(&mut qp, &mut pending, &solution);
             let mut cont_cal = 0usize;
             for &pair in pairs {

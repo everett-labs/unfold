@@ -30,6 +30,9 @@ use crate::engine::SolverStatus;
 use crate::error::Result;
 use crate::error::UnfoldError;
 
+// Limit each contribution to AᵀA to 1e6, even for steep density rows.
+pub(super) const COEFFICIENT_LIMIT: f64 = 1e3;
+
 #[derive(Clone, Debug, Default)]
 pub struct Row {
     const_term: f64,
@@ -74,6 +77,13 @@ impl Row {
         });
         self.terms.retain(|&(_, v)| v != 0.);
         self
+    }
+    fn norm(&self) -> f64 {
+        self.terms.iter().map(|(_, v)| v.abs()).fold(0., f64::max)
+    }
+    fn solver_scale(&self) -> f64 {
+        let rhs = self.const_term.abs().max(1.);
+        rhs.max(self.norm() / COEFFICIENT_LIMIT).recip()
     }
     pub fn eval(&self, x: &[f64]) -> f64 {
         self.terms
@@ -296,7 +306,7 @@ impl Qp {
     // one price in ticks, preserving stronger narrow-interval rows.
     pub fn nonnegative(&mut self, row: Row, min_norm: f64) {
         let row = row.canonical();
-        let norm = row.terms.iter().map(|(_, v)| v.abs()).fold(0., f64::max);
+        let norm = row.norm();
         let scale = if norm > 0. && norm < min_norm {
             min_norm / norm
         } else {
@@ -374,9 +384,67 @@ impl Qp {
             .with_expiry_indices(vars.filter_map(|j| self.owner(j)))
     }
 
+    fn check_coordinates(&self, x: &[f64]) -> Result<()> {
+        if x.iter().any(|v| !v.is_finite()) {
+            let invalid = (0..x.len()).filter(|&j| !x[j].is_finite());
+            let owners = invalid.filter_map(|j| self.owner(j));
+            bail!(UnfoldError::solver_failure("nonfinite coordinates").with_expiry_indices(owners));
+        }
+        Ok(())
+    }
+
+    // Solve for the correction d in x = origin + d. Near an active
+    // price bound its RHS is now the residual, even when the pilot was
+    // far from intrinsic. The Hessian stays fixed and q becomes q + P x.
+    fn centered(&self, origin: &[f64]) -> Result<Self> {
+        self.check_coordinates(origin)?;
+        let mut qp = self.clone();
+        let h = &self.hessian;
+        for ((&i, &j), &v) in h.rows.iter().zip(&h.cols).zip(&h.values) {
+            qp.linear[i] += v * origin[j];
+            if i != j {
+                qp.linear[j] += v * origin[i];
+            }
+        }
+        for row in qp.inequalities.iter_mut().chain(&mut qp.advisory) {
+            row.const_term = row.eval(origin);
+        }
+        Ok(qp)
+    }
+
+    // For joint solves only, retry a failed predictor with the standard
+    // factorization before falling back to a column-equilibrated solve.
+    pub(super) fn solve_joint(
+        &mut self,
+        tol: f64,
+        origin: Option<&[f64]>,
+    ) -> Result<(Vec<f64>, SolverStatus)> {
+        let mut shifted = origin.map(|x| self.centered(x)).transpose()?;
+        let qp = shifted.as_mut().unwrap_or(self);
+        let result = qp.solve(tol).or_else(|_| {
+            if qp.coupled {
+                qp.coupled = false;
+                if let Ok(solution) = qp.solve(tol) {
+                    return Ok(solution);
+                }
+            }
+            qp.equilibrated(tol)
+        });
+        self.coupled = qp.coupled;
+        let (mut solution, status) = result?;
+        if let Some(x) = origin {
+            for (delta, &value) in solution.iter_mut().zip(x) {
+                *delta += value;
+            }
+            self.check_coordinates(&solution)?;
+        }
+        Ok((solution, status))
+    }
+
     // A second coordinate system for ill-conditioned joint problems.
     // With x = S y transform the complete objective and every inequality.
-    // RHS scaling and the physical feasibility tolerances are unchanged.
+    // Check absolute control bounds after mapping back to x, since the
+    // variable norm in Clarabel's relative feasibility test changes.
     pub fn equilibrated(&self, tol: f64) -> Result<(Vec<f64>, SolverStatus)> {
         let mut norm = vec![0_f64; self.linear.len()];
         let mut qp = self.clone();
@@ -387,8 +455,9 @@ impl Qp {
             }
         }
         for row in qp.inequalities.iter().chain(&qp.advisory) {
+            let scale = row.solver_scale();
             for &(i, v) in &row.terms {
-                norm[i] += (v / row.const_term.abs().max(1.)).powi(2);
+                norm[i] += (v * scale).powi(2);
             }
         }
         let scales = norm
@@ -442,9 +511,9 @@ impl Qp {
             &[]
         };
         for row in self.inequalities.iter().chain(extra) {
-            // Scale by RHS magnitude so relative feasibility on a large
-            // premium does not relax absolute shape constraints.
-            let scale = 1. / row.const_term.abs().max(1.);
+            // Bound the RHS norm. Clarabel's relative feasibility test
+            // also depends on the norms of the solution and slacks.
+            let scale = row.solver_scale();
             for &(j, v) in &row.terms {
                 a.push(rhs.len(), j, v * scale);
             }
@@ -805,6 +874,7 @@ mod tests {
             qp.solve(1e-9)?.0,
             coupled.solve(1e-9)?.0,
             qp.equilibrated(1e-9)?.0,
+            qp.solve_joint(1e-9, Some(&[1e-3, -1e3]))?.0,
         ] {
             approx::assert_abs_diff_eq!(x[0] * 1e3, 2., epsilon = 1e-6);
             approx::assert_abs_diff_eq!(x[1] * 1e-3, 1., epsilon = 1e-6);

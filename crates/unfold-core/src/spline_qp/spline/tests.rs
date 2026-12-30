@@ -547,3 +547,49 @@ fn american_join_reserves_fit_both_wing_budgets() -> crate::Result<()> {
     }
     Ok(())
 }
+
+#[test]
+fn wing_controls_allow_only_bounded_roundoff_in_call_and_put_prices() {
+    let knots: Vec<_> = (0..=8).map(|i| f64::from(4 + 3 * i) / 16.).collect();
+    let tol = 2_f64.powi(-32);
+    // On this uniform grid the two tested Greville points are 5/8 and 11/8.
+    let pilot = intrinsic_pilot(knots.clone(), 2., 2.);
+    for (i, floor) in [(3, 3. / 8.), (7, 0.)] {
+        let valid = |shortfall| {
+            let mut calls = pilot.controls().to_vec();
+            calls[i] = floor - shortfall;
+            Curve::from_controls(&knots, calls, 0., 2., 2.).valid_controls(tol)
+        };
+        assert!(valid(tol), "control {i} at tolerance");
+        assert!(!valid(tol + f64::EPSILON), "control {i} beyond tolerance");
+    }
+
+    let tail =
+        |power| Curve::from_controls(&knots, pilot.controls().to_vec(), -tol / 16., power, 2.);
+    assert!(tail(2.).valid_controls(tol), "bounded left density");
+    assert!(
+        !tail(1.5).valid_controls(tol),
+        "unbounded negative left density"
+    );
+}
+
+#[test]
+fn put_roundoff_beyond_tolerance_is_rejected_even_when_controls_pass() {
+    let knots: Vec<_> = (1..=15).map(|i| f64::from(i) * 0.1).collect();
+    let pilot = intrinsic_pilot(knots.clone(), 2., 2.);
+    let tol = 2_f64.powi(-32);
+    let mut calls = pilot.controls().to_vec();
+    // Three adjacent puts exactly at the floor. At the shared knot the
+    // cubic rounds one call ulp lower when converted to the power basis.
+    for call in &mut calls[3..=5] {
+        let intrinsic = *call;
+        *call -= tol;
+        assert_eq!(*call - intrinsic, -tol, "put control at the boundary");
+    }
+    let curve = Curve::from_controls(&knots, calls, 0., 2., 2.);
+    let put = curve.call(knots[3]) - (1. - knots[3]);
+    let minimum = crate::audit::measure_curve(&curve).min_premium;
+    assert!(put < -tol, "put at the shared knot: {put}");
+    assert!(!curve.valid_controls(tol), "minimum put: {minimum}");
+    assert!(curve.valid_controls(-minimum), "minimum put: {minimum}");
+}
