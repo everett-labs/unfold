@@ -18,6 +18,7 @@ use approx::assert_relative_eq;
 use tests_integration::TestResult;
 use tests_integration::load_fixture;
 use tests_integration::reference_call;
+use tests_integration::spot::spot_book;
 use unfold_core::ContractSpec;
 use unfold_core::ExerciseStyle::American;
 use unfold_core::ExerciseStyle::European;
@@ -104,22 +105,31 @@ fn shuffle<T: PartialEq + Clone>(items: &mut [T]) {
     );
 }
 
+fn check_price_units(chain: OptionChain) -> TestResult {
+    let base = unfold(&chain)?;
+    for factor in [10.0, 0.01] {
+        let changed = unfold(&scaled(chain.clone(), factor))?;
+        compare_fit(
+            &base,
+            &changed,
+            chain.expiries.len(),
+            Comparison::Scale(factor),
+        )?;
+    }
+    Ok(())
+}
+
 #[test]
 fn changing_price_units_preserves_the_fit() -> TestResult {
     for (name, american_futures) in CASES {
-        let chain = fixture(name, american_futures)?;
-        let base = unfold(&chain)?;
-        for factor in [10.0, 0.01] {
-            let changed = unfold(&scaled(chain.clone(), factor))?;
-            compare_fit(
-                &base,
-                &changed,
-                chain.expiries.len(),
-                Comparison::Scale(factor),
-            )?;
-        }
+        check_price_units(fixture(name, american_futures)?)?;
     }
     Ok(())
+}
+
+#[test]
+fn american_spot_fit_is_scale_invariant_across_the_first_dividend() -> TestResult {
+    check_price_units(spot_book(&[100, 200, 300], &[(150, 1.5)], 0.0))
 }
 
 #[test]

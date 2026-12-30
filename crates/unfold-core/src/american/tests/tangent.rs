@@ -414,6 +414,32 @@ fn default_tree_matches_rebuilt_trees() {
 }
 
 #[test]
+fn flat_carry_call_keeps_the_continuation_gradient_across_price_units() {
+    for factor in [1.0, 10.0, 0.01, 1.0 + 1e-15] {
+        let spot = 100.0 * factor;
+        let case = Case {
+            spot: Some(spot),
+            forward: spot,
+            discount: 1.0,
+            maturity: 0.25,
+            steps: 75,
+            ..SPOT
+        };
+        let tangent = case.build();
+        for strike in [90.0 * factor, 30.0 * factor, 0.0] {
+            let european = black_price(Call, spot, strike, case.maturity, case.sigma, 1.0);
+            let result = tangent.price(Call, strike, case.sigma, european);
+            assert!(!result.floor_active);
+            assert_eq!(
+                result.gradient,
+                ExerciseGradient::default(),
+                "scale={factor} K={strike}"
+            );
+        }
+    }
+}
+
+#[test]
 fn spot_premiums_match_rebuilt_trees() {
     let strikes = [90.0, 100.0, 102.0, 110.0];
     SPOT.check_strikes(&strikes);
