@@ -37,6 +37,7 @@ use crate::american::TreeMarket;
 use crate::american::grid::TerminalKnot;
 use crate::american::tangent::ExerciseGradient;
 use crate::american::tangent::Tangent;
+use crate::american::tangent::TangentPrice;
 use crate::black::black_price;
 use crate::spline_qp::ExpirySnapshot;
 use crate::unfold;
@@ -153,7 +154,7 @@ impl Case {
             self.sigma,
             self.discount,
         );
-        let price = |european| tangent.price(kind, strike, self.sigma, european);
+        let price = |european| tangent.price(kind, strike, self.sigma, european).unwrap();
         let ordinary = price(black);
         assert!(
             abs_diff_eq!(ordinary.price, reference, epsilon = 1e-12),
@@ -243,7 +244,7 @@ fn delivery_gradients_match_fixed_clock_repricing() {
         let tangent = market.tangent_for_expiry(1, 75);
         for (kind, k) in [(Call, 92.0), (Put, 108.0)] {
             let sigma = 0.37;
-            let result = tangent.price(kind, k, sigma, european);
+            let result = tangent.price(kind, k, sigma, european).unwrap();
             let context = format!("{kind:?} K={k} rate={near_rate} increment={increment}");
             assert_eq!(result.floor_active, floor_active, "{context}");
             // Hold the spline price and ATM clock fixed. Move both forwards
@@ -288,7 +289,7 @@ fn delivery_gradients_match_fixed_clock_repricing() {
     let sigma = (super::VARIANCE / times[2]).sqrt();
     let european = 20.;
     for kind in [Call, Put] {
-        let result = tangent.price(kind, 100., sigma, european);
+        let result = tangent.price(kind, 100., sigma, european).unwrap();
         assert!(!result.floor_active, "{kind:?} {result:?}");
         assert_eq!(result.earlier_discounts.len(), 2, "{kind:?} {result:?}");
         let value = black_price(kind, 100., 100., times[2], sigma, 1.);
@@ -329,7 +330,7 @@ fn exercise_floor_replaces_the_premium_gradient() {
 
     for (kind, k, forward) in [(Call, 90.0, 1.0), (Put, 110.0, -1.0)] {
         for sigma in [0.0, FUTURES.sigma] {
-            let result = tangent.price(kind, k, sigma, 0.0);
+            let result = tangent.price(kind, k, sigma, 0.0).unwrap();
             assert_eq!((result.floor_active, result.price), (true, 10.0));
             let g = result.gradient;
             assert_eq!(g.spot, 0.0);
@@ -339,7 +340,7 @@ fn exercise_floor_replaces_the_premium_gradient() {
 
         let sigma = FUTURES.sigma;
         let premium = tangent.tree().price(kind, k, sigma).premium().value();
-        let tie = tangent.price(kind, k, sigma, 10.0 - premium);
+        let tie = tangent.price(kind, k, sigma, 10.0 - premium).unwrap();
         assert_eq!((tie.floor_active, tie.price), (false, 10.0));
         assert_eq!(tie.gradient, FUTURES.check(kind, k));
     }
@@ -417,24 +418,21 @@ fn default_tree_matches_rebuilt_trees() {
 fn flat_carry_call_keeps_the_continuation_gradient_across_price_units() {
     for factor in [1.0, 10.0, 0.01, 1.0 + 1e-15] {
         let spot = 100.0 * factor;
-        let case = Case {
-            spot: Some(spot),
-            forward: spot,
-            discount: 1.0,
-            maturity: 0.25,
-            steps: 75,
-            ..SPOT
-        };
-        let tangent = case.build();
-        for strike in [90.0 * factor, 30.0 * factor, 0.0] {
-            let european = black_price(Call, spot, strike, case.maturity, case.sigma, 1.0);
-            let result = tangent.price(Call, strike, case.sigma, european);
-            assert!(!result.floor_active);
-            assert_eq!(
-                result.gradient,
-                ExerciseGradient::default(),
-                "scale={factor} K={strike}"
-            );
+        let rows = [0.25, 0.5, 1.].map(|t| row(t, spot, 1., Some(0.), None));
+        let spec = ContractSpec::linear_spot(American);
+        let carry = CarryCurve::from_snapshot(spec, Some(spot), &rows).unwrap();
+        for (j, r) in rows.iter().enumerate() {
+            let tangent = build_tangent(&carry, j, None, 75);
+            for strike in [90.0 * factor, 30.0 * factor, 0.0] {
+                let european = black_price(Call, spot, strike, r.maturity, SPOT.sigma, 1.0);
+                let result = tangent.price(Call, strike, SPOT.sigma, european).unwrap();
+                let context = format!("scale={factor} K={strike} expiry={j}");
+                assert!(!result.floor_active, "{context} {result:?}");
+                assert_eq!(result.gradient, ExerciseGradient::default(), "{context}");
+                for i in 0..j {
+                    assert_eq!(earlier_slopes(&result, i), [0.; 3], "{context} i={i}");
+                }
+            }
         }
     }
 }
@@ -488,6 +486,210 @@ fn bounded_step_factors_match_rebuilt_trees() {
     }
 }
 
+fn earlier_slopes(result: &TangentPrice, i: usize) -> [f64; 3] {
+    let slope = |column: &[f64]| if column.is_empty() { 0. } else { column[i] };
+    [
+        slope(&result.earlier_forwards),
+        slope(&result.earlier_discounts),
+        slope(&result.earlier_payments),
+    ]
+}
+
+fn check_earlier(
+    rows: &[ExpirySnapshot],
+    expiry: usize,
+    steps: usize,
+    clock: Option<(&[f64], &[f64])>,
+    kind: OptionKind,
+    strike: f64,
+    sigma: f64,
+) -> TangentPrice {
+    let spec = ContractSpec::linear_spot(American);
+    let carry =
+        |rows: &[ExpirySnapshot]| CarryCurve::from_snapshot(spec, Some(100.), rows).unwrap();
+    let base = carry(rows);
+    let tangent = build_tangent(&base, expiry, clock, steps);
+    let tree = tangent.tree();
+    let scalar = tree.price(kind, strike, sigma);
+    let black = black_price(
+        kind,
+        tree.forward,
+        strike,
+        tree.maturity,
+        sigma,
+        tree.discount,
+    );
+    let result = tangent.price(kind, strike, sigma, black + 1.).unwrap();
+    let context = format!("{kind:?} K={strike} sigma={sigma} steps={steps} expiry={expiry}");
+    assert!(!result.floor_active, "{context} {result:?}");
+    assert_abs_diff_eq!(result.price, scalar.american + 1., epsilon = 1e-12);
+
+    // The target Black price and supplied European stay fixed. Rebuild the
+    // scalar tree, including its dividends and exercise floor, after every bump.
+    let times: Vec<_> = std::iter::once(0.)
+        .chain(base.times.iter().copied())
+        .collect();
+    for (i, r) in rows[..=expiry].iter().enumerate() {
+        let pv = r.dividend_pv_step.unwrap();
+        let reprice = |df: f64, dd: f64, dp: f64| {
+            let mut bumped = rows.to_vec();
+            bumped[i] = row(
+                r.maturity,
+                r.forward + df,
+                r.discount_factor.unwrap() + dd,
+                Some(pv + dp),
+                r.dividend_ex_time,
+            );
+            let carry = carry(&bumped);
+            let schedule = DeliverySchedule::Spot(carry.tree_schedule(&times));
+            let tree = ExerciseTree::from_carry(&carry, expiry, &schedule, clock, steps);
+            tree.price(kind, strike, sigma).american
+        };
+        let check = |name: &str, actual: f64, h: f64, bump: &dyn Fn(f64) -> f64| {
+            let fd = (bump(h) - bump(-h)) / (2. * h);
+            assert!(
+                (actual - fd).abs() < 2e-7,
+                "{context} {name}[{i}] tangent={actual} difference={fd} rows={rows:?}"
+            );
+        };
+        let payment = if i < expiry {
+            let [forward, discount, payment] = earlier_slopes(&result, i);
+            check("forward", forward, 1e-5, &|h| reprice(h, 0., 0.));
+            check("discount", discount, 1e-6, &|h| reprice(0., h, 0.));
+            payment
+        } else {
+            result.gradient.payment_pv
+        };
+        if pv > 0. {
+            check("payment", payment, 1e-5, &|h| reprice(0., 0., h));
+        } else {
+            assert_eq!(payment, 0., "{context} unpublished payment[{i}]");
+        }
+    }
+    result
+}
+
+#[test]
+fn earlier_spot_carry_matches_rebuilt_trees() {
+    // The current ex-date lies between nodes. Its cash conversion uses both
+    // the previous and current discount factors.
+    for payments in [[0., 0., 0.], [3., 0., 0.], [1., 2., 5.]] {
+        let rows = [
+            row(0.25, 101., 0.99, Some(payments[0]), None),
+            row(0.5, 98., 0.97, Some(payments[1]), None),
+            row(
+                1.,
+                100.,
+                0.94,
+                Some(payments[2]),
+                (payments[2] > 0.).then_some(0.7),
+            ),
+        ];
+        for kind in [Call, Put] {
+            for strike in [90., 100., 110.] {
+                check_earlier(&rows, 2, 12, None, kind, strike, 0.23);
+            }
+        }
+    }
+}
+
+#[test]
+fn earlier_payments_affect_prepaid_carry_on_both_sides_of_the_escrow_limit() {
+    for second in [34., 36.] {
+        let rows = [
+            row(0.25, 101., 0.99, Some(45.), None),
+            row(0.5, 98., 0.97, Some(second), None),
+            row(1., 100., 0.94, Some(0.), None),
+        ];
+        let result = check_earlier(&rows, 2, 12, None, Call, 90., 0.23);
+        for i in 0..2 {
+            assert!(
+                earlier_slopes(&result, i)[2].abs() > 1e-4,
+                "i={i} {result:?}"
+            );
+        }
+    }
+}
+
+#[test]
+fn earlier_carry_sets_the_minimum_jump() {
+    // The 101 to 98 move spans one step and dominates both halves of the recovery.
+    let rows = [
+        row(0.25, 101., 0.99, Some(0.), None),
+        row(0.5, 98., 0.97, Some(0.), None),
+        row(1., 100., 0.94, Some(0.), None),
+    ];
+    let result = check_earlier(&rows, 2, 4, None, Put, 97., 0.005);
+    assert!(earlier_slopes(&result, 0)[0].abs() > 1e-4, "{result:?}");
+}
+
+#[test]
+fn earlier_payment_reaches_the_rounded_grid_endpoint() {
+    for next in [f64::from_bits(0.2_f64.to_bits() + 1), 0.2 + 2e-12] {
+        let rows = [
+            row(0.05, 101., 0.99, Some(1.), None),
+            row(0.1, 98., 0.97, Some(2.), None),
+            row(0.2, 100., 0.94, Some(0.), None),
+            row(next, 102., 0.93, Some(0.), None),
+        ];
+        check_earlier(&rows, 2, 75, None, Put, 103., 0.23);
+    }
+}
+
+#[test]
+fn earlier_spot_floor_keeps_only_the_winning_expiry() {
+    // The two-step lattice skips the low forward at the first expiry.
+    let rows = [
+        row(0.25, 90., 0.99, Some(1.), None),
+        row(0.5, 101., 0.97, Some(2.), None),
+        row(1., 104., 0.94, Some(0.), None),
+    ];
+    let embedded = check_earlier(&rows, 2, 2, None, Put, 110., 0.005);
+    let spec = ContractSpec::linear_spot(American);
+    let carry = CarryCurve::from_snapshot(spec, Some(100.), &rows).unwrap();
+    let active = build_tangent(&carry, 2, None, 2)
+        .price(Put, 110., 0.005, 0.)
+        .unwrap();
+    assert!(active.floor_active, "{active:?}");
+    for result in [embedded, active] {
+        assert_eq!(earlier_slopes(&result, 0), [-0.99, 20., 0.]);
+        assert_eq!(earlier_slopes(&result, 1), [0.; 3]);
+    }
+}
+
+#[test]
+fn earlier_carry_drops_out_when_the_black_reference_wins() {
+    let rows = [
+        row(0.25, 110., 0.99, Some(1.), None),
+        row(0.5, 118., 0.97, Some(0.), None),
+        row(1., 130., 0.94, Some(0.), None),
+    ];
+    let result = check_earlier(&rows, 2, 12, None, Call, 90., 0.23);
+    assert_eq!(result.gradient, ExerciseGradient::default());
+    for i in 0..2 {
+        assert_eq!(earlier_slopes(&result, i), [0.; 3]);
+    }
+}
+
+#[test]
+fn earlier_carry_respects_step_bounds() {
+    // Both earlier maturities are grid dates. Only the last interval is bounded.
+    for (kind, f, d) in [
+        (Put, 105., 1.2),
+        (Put, 100., 1e-7),
+        (Call, 35., 0.95),
+        (Put, 310., 0.95),
+    ] {
+        let rows = [
+            row(1. / 3., 101., 0.99, Some(0.), None),
+            row(2. / 3., 98., 0.97, Some(0.), None),
+            row(1., f, d, Some(0.), None),
+        ];
+        let result = check_earlier(&rows, 2, 3, None, kind, 100., 0.23);
+        assert!(earlier_slopes(&result, 1)[0].abs() > 1e-4, "{result:?}");
+    }
+}
+
 #[test]
 fn spot_exercise_floors_replace_the_premium_gradient() {
     let earlier = Case {
@@ -500,26 +702,32 @@ fn spot_exercise_floors_replace_the_premium_gradient() {
         payment_pv: 5.0,
         ..SPOT
     };
-    for (case, kind, k, floor, spot) in [
-        (SPOT, Call, 90.0, 10.0, 1.0),
-        (dividend, Call, 90.0, 10.0, 1.0),
-        (SPOT, Put, 110.0, 10.0, -1.0),
-        (earlier, Call, 90.0, 0.98 * 10.0, 0.0),
+    for (case, kind, k, floor, spot, slopes) in [
+        (SPOT, Call, 90.0, 10.0, 1.0, [0.; 3]),
+        (dividend, Call, 90.0, 10.0, 1.0, [0.; 3]),
+        (SPOT, Put, 110.0, 10.0, -1.0, [0.; 3]),
+        (earlier, Call, 90.0, 0.98 * 10.0, 0.0, [0.98, 10., 0.]),
     ] {
         let tangent = case.build();
         let sigma = case.sigma;
-        let active = tangent.price(kind, k, sigma, 0.0);
+        let active = tangent.price(kind, k, sigma, 0.0).unwrap();
         assert_eq!((active.floor_active, active.price), (true, floor));
+        assert_eq!(earlier_slopes(&active, 0), slopes);
         let g = active.gradient;
         assert_eq!(g.spot, spot);
         assert_eq!(g.payment_pv, 0.0);
         assert_eq!((g.forward, g.discount, g.volatility), (0.0, 0.0, 0.0));
         let premium = tangent.tree().price(kind, k, sigma).premium().value();
-        let tie = tangent.price(kind, k, sigma, floor - premium);
+        let tie = tangent.price(kind, k, sigma, floor - premium).unwrap();
         assert_eq!((tie.floor_active, tie.price), (false, floor));
         assert_eq!(tie.gradient, case.check(kind, k));
     }
-    let g = earlier.check(Call, 90.0);
+    // The floor binds inside the premium even when the supplied European
+    // leaves the total above the floor. Only the Black control is subtracted.
+    let result = earlier.build().price(Call, 90., earlier.sigma, 5.).unwrap();
+    assert!(!result.floor_active, "{result:?}");
+    assert_eq!(earlier_slopes(&result, 0), [0.98, 10., 0.]);
+    let g = result.gradient;
     assert_eq!(g.spot, 0.0);
     assert_abs_diff_eq!(g.forward, -0.94, epsilon = 1e-12);
     assert_abs_diff_eq!(g.discount, -4.0, epsilon = 1e-12);
@@ -556,7 +764,7 @@ fn tangent_uses_the_same_fitted_variance_clock_as_pricing() -> crate::Result<()>
         for (kind, k) in [(Call, 95.0), (Put, 110.0)] {
             let sigma = surface.expiry(j).unwrap().iv(k)?.unwrap();
             let black = black_price(kind, tree.forward, k, tree.maturity, sigma, tree.discount);
-            let result = tangent.price(kind, k, sigma, black);
+            let result = tangent.price(kind, k, sigma, black).unwrap();
             let ordinary = tree.price(kind, k, sigma);
             assert_abs_diff_eq!(result.price, ordinary.american, epsilon = 1e-12);
         }
@@ -566,6 +774,41 @@ fn tangent_uses_the_same_fitted_variance_clock_as_pricing() -> crate::Result<()>
     let fitted = market.for_expiry(2, 12).price(Put, 110.0, iv);
     assert!((calendar.tree().price(Put, 110.0, iv).american - fitted.american).abs() > 1e-8);
     Ok(())
+}
+
+#[test]
+fn scaling_the_entire_variance_clock_preserves_exercise_prices() {
+    let times = [0., 0.25, 0.5, 1.];
+    let vars = [0., 0.009, 0.019, 0.04];
+    // At 12 steps the ninth node is just before 0.762. The later payment
+    // must follow the last exercise date. Rejected escrow leaves a nontrivial
+    // terminal correction, and at low volatility the drift sets the jump.
+    for (payment, date, kind, strike, sigma, steps) in [
+        (5., Some(0.762), Call, 95., 0.2, 12),
+        (5., Some(0.99), Call, 95., 0.2, 12),
+        (81., None, Put, 110., 0.23, 12),
+        (0., None, Put, 97., 0.005, 4),
+    ] {
+        let rows = [
+            row(0.25, 101., 0.99, Some(0.), None),
+            row(0.5, 98., 0.97, Some(0.), None),
+            row(1., 100., 0.94, Some(payment), date),
+        ];
+        let carry =
+            CarryCurve::from_snapshot(ContractSpec::linear_spot(American), Some(100.), &rows)
+                .unwrap();
+        let schedule = DeliverySchedule::Spot(carry.tree_schedule(&times));
+        let reprice = |w: &[f64]| {
+            ExerciseTree::from_carry(&carry, 2, &schedule, Some((&times, w)), steps)
+                .price(kind, strike, sigma)
+                .american
+        };
+        assert_abs_diff_eq!(
+            reprice(&vars),
+            reprice(&vars.map(|w| 2. * w)),
+            epsilon = 1e-12
+        );
+    }
 }
 
 #[test]
@@ -614,28 +857,19 @@ fn only_the_current_expiry_payment_is_a_local_variable() {
 }
 
 #[test]
-fn merged_drop_keeps_the_current_payment_sensitivity() {
-    fn build(payment_pv: f64) -> Tangent {
-        let rows = [
-            row(0.25, 100.0, 0.98, Some(0.0), None),
-            row(0.5, 99.0, 0.96, Some(1.0), None),
-            row(1.0, 94.0, 0.94, Some(payment_pv), None),
-        ];
-        let spec = ContractSpec::linear_spot(American);
-        let carry = CarryCurve::from_snapshot(spec, Some(100.0), &rows).unwrap();
-        // Both payments arrive after the last exercise node at t = 0.2.
-        let times = [0.0, 0.25, 0.5, 1.0];
-        let variances = [0.0, 0.025, 0.03, 0.04];
-        build_tangent(&carry, 2, Some((&times, &variances)), 2)
-    }
-
-    let premium = |pv| build(pv).tree().price(Call, 90.0, 0.08).premium().value();
-    let h = 1e-5;
-    let fd = (premium(5.0 + h) - premium(5.0 - h)) / (2.0 * h);
-    let above_floor = 100.0 - 90.0 + 1.0;
-    let result = build(5.0).price(Call, 90.0, 0.08, above_floor);
-    assert!(fd.abs() > 1e-4);
-    assert!((result.gradient.payment_pv - fd).abs() < 2e-7);
+fn merged_drop_keeps_each_payment_sensitivity() {
+    let rows = [
+        row(0.25, 100.0, 0.98, Some(0.0), None),
+        row(0.5, 99.0, 0.96, Some(1.0), None),
+        row(1.0, 94.0, 0.94, Some(5.0), None),
+    ];
+    // Both payments arrive after the last exercise node at t = 0.2.
+    let times = [0.0, 0.25, 0.5, 1.0];
+    let variances = [0.0, 0.025, 0.03, 0.04];
+    let clock = Some((&times[..], &variances[..]));
+    let result = check_earlier(&rows, 2, 2, clock, Call, 90., 0.08);
+    assert!(earlier_slopes(&result, 1)[2].abs() > 1e-4, "{result:?}");
+    assert!(result.gradient.payment_pv.abs() > 1e-4, "{result:?}");
 }
 
 #[test]
@@ -673,7 +907,7 @@ fn fitted_dividend_surface_matches_scalar_pricing() -> crate::Result<()> {
             let k = if kind == Call { 95.0 } else { 110.0 };
             let sigma = surface.expiry(j).unwrap().iv(k)?.unwrap();
             let black = black_price(kind, tree.forward, k, tree.maturity, sigma, tree.discount);
-            let result = tangent.price(kind, k, sigma, black);
+            let result = tangent.price(kind, k, sigma, black).unwrap();
             let ordinary = tree.price(kind, k, sigma);
             assert_abs_diff_eq!(result.price, ordinary.american, epsilon = 1e-12);
         }
@@ -779,5 +1013,13 @@ fn terminal_knot_slopes_follow_black_variance_cutoff() {
             fd > 0. && abs_diff_eq!(vega, fd, epsilon = 1e-4),
             "{kind:?} vega={vega} difference={fd}"
         );
+    }
+}
+
+#[test]
+fn rejects_tree_sizes_with_unrepresentable_triangular_storage() {
+    let rows = 1usize << (usize::BITS / 2);
+    for steps in [rows / 2, rows, usize::MAX] {
+        assert!(super::super::validate_trace(steps).is_err());
     }
 }

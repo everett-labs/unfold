@@ -34,6 +34,7 @@ pub(crate) use distribution::resolve_density;
 pub use greeks::BlackGreeks;
 pub use greeks::DualGreeks;
 pub use greeks::SurfaceGreeks;
+pub(crate) use pricer::CalendarPrice;
 pub(crate) use pricer::CalendarPricers;
 pub use pricer::Pricer;
 

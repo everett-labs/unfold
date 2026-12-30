@@ -23,6 +23,39 @@ use crate::PremiumStyle::Upfront;
 use crate::Quote;
 use crate::black::black_price;
 
+#[test]
+fn only_a_damping_limited_step_releases_a_binding_floor() {
+    let mut trust = Trust::new(false);
+    trust.accepted_step(true, false);
+    assert_eq!(trust.floor, Trust::NORMAL_FLOOR);
+    trust.damping = trust.floor;
+    trust.accepted_step(false, false);
+    assert_eq!(trust.damping, Trust::NORMAL_FLOOR);
+    trust.accepted_step(true, false);
+    assert!(trust.floor < Trust::NORMAL_FLOOR);
+    assert_eq!(trust.damping, trust.floor);
+
+    // A stability floor can be below the initial numerical floor.
+    let low = trust.damping;
+    trust.rejected = 2;
+    trust.accepted_step(true, true);
+    assert_eq!(trust.damping, low);
+    trust.dampen();
+    trust.floor = trust.damping;
+    let stable = trust.damping;
+    trust.accepted_step(true, true);
+    assert_eq!(trust.damping, stable);
+    trust.accepted_step(true, false);
+    assert!(trust.damping < stable, "{}", trust.damping);
+    trust.dampen();
+    trust.accepted_step(false, false);
+    assert!(
+        trust.damping < 30. * stable && trust.damping >= stable,
+        "{}",
+        trust.damping
+    );
+}
+
 fn fit_book(
     chain: &PreparedChain<'_>,
     cfg: &FitConfig,

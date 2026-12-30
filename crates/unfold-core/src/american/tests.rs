@@ -69,6 +69,19 @@ fn futures_surface(near_rate: f64, far_rate: f64, increment: f64) -> Surface {
     )
 }
 
+fn uniform_curve(w: f64) -> Curve {
+    // Uniform density on [1-h, 1+h] gives an ATM call of h/4.
+    let h = 4.0 * crate::black::normalized_call_from_w(1.0, w);
+    Curve::from_pieces(
+        vec![1.0 - h, 1.0 + h],
+        vec![[h, -2.0 * h, h, 0.0]],
+        0.0,
+        0.0,
+        2.0,
+        4.0,
+    )
+}
+
 fn fixed_delivery<const N: usize>(
     times: [f64; N],
     rates: [f64; N],
@@ -82,18 +95,7 @@ fn fixed_delivery<const N: usize>(
         book
     });
     let chain = OptionChain::new(spec, 0.01, books.into());
-    // Uniform density on [1-h, 1+h] gives an ATM call of h/4.
-    let curves = variances.map(|w| {
-        let h = 4.0 * crate::black::normalized_call_from_w(1.0, w);
-        Curve::from_pieces(
-            vec![1.0 - h, 1.0 + h],
-            vec![[h, -2.0 * h, h, 0.0]],
-            0.0,
-            0.0,
-            2.0,
-            4.0,
-        )
-    });
+    let curves = variances.map(uniform_curve);
     let discounts = std::array::from_fn(|i| (-rates[i] * times[i]).exp());
     Surface::from_test_curves(&chain, curves.into(), 1e-9)
         .with_carry(delivery_carry(100., times, discounts))

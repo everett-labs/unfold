@@ -163,6 +163,7 @@ pub(crate) fn fit(
     cash_policy: CashPolicy,
     cuts: &mut Vec<CalendarCut>,
 ) -> Result<(Surface, SolverStatus, TerminalPrices, usize)> {
+    crate::american::validate_trace(cfg.american.min_tree_steps)?;
     let mut bounds = chain
         .expiries
         .iter()
@@ -611,9 +612,9 @@ fn block(
             let converged = trial.converged(tol, n);
             let mut trial = trial;
             if trust.accepted.is_some() && !converged {
-                trial.accelerate(&step, &make);
+                trial.accelerate(&step, &make, None);
             }
-            trust.consider(trial);
+            trust.consider(trial, tol, n);
             if trust.checked >= 2 && converged {
                 return Ok(trust.accepted.expect("first feasible trial is accepted"));
             }
@@ -640,9 +641,17 @@ struct Trial {
     residual: f64,
     predicted: f64,
     gradient: f64,
+    // Measured on the ordinary step, before any secant extrapolation.
+    damping_limited: bool,
 }
 
 impl Trial {
+    // A quadratic retains this share of its maximum reduction within
+    // half a minimizer of the optimum.
+    const AGREEMENT: f64 = 0.75;
+    // Stay inside the 1.5 boundary so even an exact quadratic clears the strict agreement test.
+    const OUTER_FACTOR: f64 = 1.45;
+
     fn verify(
         step: &Step<'_>,
         (surface, status, mut cache): (Surface, SolverStatus, TerminalPrices),
@@ -669,48 +678,143 @@ impl Trial {
             residual,
             predicted,
             gradient,
+            damping_limited: predicted < 0.
+                && change <= Self::AGREEMENT * predicted
+                && step.model.damping_work > -0.5 * predicted,
         })
     }
 
-    // When Gauss-Newton under-steps (actual objective decrease strictly exceeds
-    // the quadratic prediction because exact second-order curvature is smaller
-    // than H_GN), take the optimal 1D secant step inside the feasible polytope.
-    // Never mark an accelerated step converged: an unmodified QP step always
-    // certifies final convergence.
+    // Fit a line quadratic to the slope and repriced change. With
+    // nonpositive curvature only the feasibility and step caps bound
+    // the search. Always reprice before adopting a different step.
     fn accelerate(
         &mut self,
         step: &Step<'_>,
         make: &impl Fn(SplineSolution, CarryCurve) -> Surface,
+        outer: Option<f64>,
     ) {
-        let chain = step.probe.chain;
-        if step.damping > 1e-5
+        let slope = step.model.slope;
+        if step.damping > Trust::INITIAL
             || self.predicted >= 0.
-            || self.change >= 1.15 * self.predicted
-            || !chain.calendar.pairs().is_empty()
+            || self.change >= 0.
+            || !slope.is_finite()
+            || slope >= self.predicted
         {
             return;
         }
-        let ratio = self.change / self.predicted;
-        let target = (1. / (2. - ratio).max(0.25)).clamp(1., 4.);
-        let alpha = target.min(0.98 * step.model.max_extrapolation);
-        if !alpha.is_finite() || alpha <= 1.05 {
-            return;
-        }
+        let curvature = 1. - self.change / slope;
+        let optimum = if curvature <= f64::EPSILON.sqrt() {
+            4.
+        } else {
+            (0.5 / curvature).min(4.)
+        };
+        // The outer weights can keep moving even when the frozen QP is exact.
+        let outer = outer.filter(|_| self.change <= Self::AGREEMENT * self.predicted);
+        // A futures block can oscillate across a minimum while
+        // decreasing the loss on every pass. Only shorten the step
+        // if it improves on the feasible full step.
+        let (alpha, limit) = if step.spot.is_none()
+            && optimum < 1.
+            && self.change > Self::AGREEMENT * self.predicted
+        {
+            (optimum, self.change)
+        } else {
+            let (target, limit) = match outer {
+                Some(a) => (
+                    a.min(Self::OUTER_FACTOR * optimum),
+                    Self::AGREEMENT * self.change,
+                ),
+                None => {
+                    let ratio = self.change / self.predicted;
+                    if !(ratio > 1.15 || (self.damping_limited && ratio >= 0.85)) {
+                        return;
+                    }
+                    (optimum, self.change)
+                }
+            };
+            let alpha = target.min(4.).min(0.98 * step.model.max_extrapolation);
+            if alpha <= 1.05 {
+                return;
+            }
+            (alpha, limit)
+        };
         if let Ok(Some(ext)) = step.extrapolate(&self.candidate.surface, alpha, make) {
-            if ext.change.is_finite() && ext.residual.is_finite() && ext.change < self.change {
-                self.candidate.surface = ext.surface;
-                self.candidate.basis = ext.basis;
-                self.candidate.cache = ext.cache;
-                self.change = ext.change;
-                self.residual = ext.residual;
+            if ext.change.is_finite() && ext.residual.is_finite() && ext.change < limit {
+                self.adopt(ext);
             }
         }
     }
 
+    fn adopt(&mut self, ext: step::Extrapolated) {
+        self.candidate.surface = ext.surface;
+        self.candidate.basis = ext.basis;
+        self.candidate.cache = ext.cache;
+        self.change = ext.change;
+        self.residual = ext.residual;
+    }
+
+    // A genuine stopping-policy switch can leave a nonzero one-sided
+    // gradient at a minimum. Bisect a rejected direction until an interior
+    // feasible point beats both endpoints under the same frozen weights.
+    // Success means progress along this line only, never stationarity.
+    fn bracket(
+        &mut self,
+        step: &Step<'_>,
+        make: &impl Fn(SplineSolution, CarryCurve) -> Surface,
+        tol: f64,
+        n: f64,
+    ) -> bool {
+        // Bisection can make the improvement along any one direction
+        // arbitrarily small. Keep the full QP's improvement check.
+        let budget = 0.5 * tol.powi(2) * n;
+        if !step.model.slope.is_finite()
+            || !self.small_step(tol, n)
+            || self.gradient < tol * n.sqrt()
+            || self.predicted >= 0.
+            || self.change <= 0.
+        {
+            return false;
+        }
+        let (mut alpha, mut right, mut distance) = (1., self.change, self.residual);
+        loop {
+            alpha *= 0.5;
+            let Ok(Some(mid)) = step.extrapolate(&self.candidate.surface, alpha, make) else {
+                break;
+            };
+            if !mid.change.is_finite() || !mid.residual.is_finite() {
+                break;
+            }
+            if mid.change < 0. {
+                if right - mid.change > budget
+                    || alpha * step.model.slope.abs() > budget
+                    || distance + mid.residual >= tol
+                {
+                    break;
+                }
+                self.adopt(mid);
+                return true;
+            }
+            if mid.residual <= step.probe.cfg.solver_tol
+                || alpha * self.residual <= step.probe.cfg.solver_tol
+            {
+                break;
+            }
+            right = mid.change;
+            distance = mid.residual;
+        }
+        false
+    }
+
+    fn small_step(&self, tol: f64, n: f64) -> bool {
+        self.residual < tol && self.predicted.abs() <= 0.5 * tol.powi(2) * n
+    }
+
     fn converged(&self, tol: f64, n: f64) -> bool {
-        self.residual < tol
-            && self.predicted.abs() <= 0.5 * tol.powi(2) * n
-            && self.gradient < tol * n.sqrt()
+        self.residual < tol && self.stationary(tol, n)
+    }
+
+    fn stationary(&self, tol: f64, n: f64) -> bool {
+        self.predicted.abs() <= 0.5 * tol.powi(2) * n && self.gradient < tol * n.sqrt()
     }
 }
 
@@ -728,14 +832,18 @@ struct Trust {
 }
 
 impl Trust {
+    const INITIAL: f64 = 1e-5;
+    const NORMAL_FLOOR: f64 = 1e-7;
+    const NUMERICAL_FLOOR: f64 = 1e-12;
+
     fn new(restart: bool) -> Self {
         Self {
             accepted: None,
             funding_prior: None,
             dividend_prior: None,
             basis_active: false,
-            damping: if restart { 0.001 } else { 0.00001 },
-            floor: 1e-7,
+            damping: if restart { 0.001 } else { Self::INITIAL },
+            floor: Self::NORMAL_FLOOR,
             scaled: restart,
             uphill: false,
             checked: 0,
@@ -743,17 +851,35 @@ impl Trust {
         }
     }
 
-    fn dampen(&mut self) {
-        self.damping = (self.damping * 30.).max(0.001);
+    fn restore_floor(&mut self) {
+        self.floor = self.floor.max(Self::NORMAL_FLOOR);
+        self.damping = self.damping.max(self.floor);
     }
 
-    fn consider(&mut self, trial: Trial) {
+    fn dampen(&mut self) {
+        self.damping = (self.damping * 30.).max(0.001);
+        self.restore_floor();
+    }
+
+    // After repeated rejections, retain the stability floor while the
+    // model is stationary. Only repriced movement prevents convergence
+    // then, and releasing the floor would enlarge that movement again.
+    fn accepted_step(&mut self, limited: bool, stationary: bool) {
+        let next = self.damping * 0.4;
+        if limited && self.damping == self.floor && (self.rejected < 2 || !stationary) {
+            self.floor = next.max(Self::NUMERICAL_FLOOR);
+        }
+        self.damping = next.max(self.floor);
+    }
+
+    fn consider(&mut self, trial: Trial, tol: f64, n: f64) {
         self.checked += 1;
         self.scaled |= self.uphill && trial.predicted > 0.;
         self.uphill = trial.predicted > 0.;
         // The pilot may violate calendar constraints. After the first feasible
         // step, require improvement under exact tree repricing.
         if self.accepted.is_none() || trial.change <= 0. {
+            self.accepted_step(trial.damping_limited, trial.stationary(tol, n));
             if self.funding_prior.is_none() {
                 self.funding_prior = trial.funding_prior;
             }
@@ -762,7 +888,6 @@ impl Trust {
             }
             self.basis_active |= trial.active_basis;
             self.accepted = Some(trial.candidate);
-            self.damping = (self.damping * 0.4).max(self.floor);
         } else {
             self.rejected += 1;
             if self.rejected >= 2 {

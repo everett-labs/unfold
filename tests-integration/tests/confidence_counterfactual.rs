@@ -20,6 +20,7 @@ use tests_integration::assert_confidence_invariants;
 use tests_integration::reference_call;
 use tests_integration::spot::RATE;
 use tests_integration::spot::spot_book;
+use unfold_core::CarryCurve;
 use unfold_core::ConfidenceLevel;
 use unfold_core::ConfidenceReason;
 use unfold_core::ContractSpec;
@@ -487,9 +488,7 @@ fn competing_carry_model_check_distinguishes_genuine_declared_and_ambiguous_divi
 
 #[test]
 fn simultaneous_benign_conflict_and_competing_carry_merge_sensitivity_across_paths() -> Result<()> {
-    // Combine a local call conflict on expiry 3 (Path A) with the competing smooth-carry drop
-    // on window 1 (Path B -> large dividend/discount shift) and verify confidence.sensitivity
-    // merges Path B's shift rather than dropping it because Path A already produced a value.
+    // The local call conflict triggers a strike deletion alongside the no-payment refit.
     let mut combined = smooth_drop_chain();
     poison_call(&mut combined, 3, 100.0, 2.50);
 
@@ -504,39 +503,94 @@ fn simultaneous_benign_conflict_and_competing_carry_merge_sensitivity_across_pat
             .contains(&ConfidenceReason::CompetingCarryModel)
     );
 
-    // Measure Path A's deletion sensitivity alone for direct comparison.
-    let mut without_suspect = combined.clone();
-    without_suspect.expiries[3]
-        .quotes
-        .retain(|quote| quote.strike != 100.0);
-    let path_a_alt = unfold(&without_suspect)?;
-    let path_a_discount_bp = fit
-        .surface
-        .carry()
-        .discount_factors()
-        .unwrap()
-        .iter()
-        .zip(path_a_alt.surface.carry().discount_factors().unwrap())
-        .map(|(left, right)| (left - right).abs() * 1e4)
-        .fold(0.0_f64, f64::max);
-    let path_a_div_ticks = fit
-        .surface
-        .carry()
-        .dividends()
-        .unwrap()
-        .iter()
-        .zip(path_a_alt.surface.carry().dividends().unwrap())
-        .map(|(left, right)| (left.present_value - right.present_value).abs() / combined.tick)
-        .fold(0.0_f64, f64::max);
+    assert!(
+        !conf.reasons.contains(&ConfidenceReason::IncompleteCheck),
+        "{conf:?}"
+    );
+    let suspect = conf.suspect_strike.expect("local call conflict");
+    assert_eq!(suspect.expiry_index, 3);
+    assert_eq!(suspect.strike, 100.0);
 
+    let mut without_suspect = combined.clone();
+    without_suspect.expiries[suspect.expiry_index]
+        .quotes
+        .retain(|quote| quote.strike != suspect.strike);
+    let deletion = unfold(&without_suspect)?;
+    assert_audit_passed(&deletion);
+    let base = fit.surface.carry();
+    let reduced = deletion.surface.carry();
+    assert_eq!(base.maturities(), reduced.maturities());
+
+    // Dividend schedules omit empty windows. Compare PVs on the common maturity grid,
+    // including windows that appear or disappear when the strike is removed.
+    let window_pv = |carry: &CarryCurve, maturity: f64| {
+        carry
+            .dividends()
+            .unwrap()
+            .iter()
+            .filter(|dividend| dividend.latest == maturity)
+            .map(|dividend| dividend.present_value)
+            .sum::<f64>()
+    };
+    let mut deletion_dividend_ticks = 0.0_f64;
+    let mut no_payment_dividend_ticks = 0.0_f64;
+    for &maturity in base.maturities() {
+        let base_pv = window_pv(base, maturity);
+        let reduced_pv = window_pv(reduced, maturity);
+        deletion_dividend_ticks =
+            deletion_dividend_ticks.max((base_pv - reduced_pv).abs() / combined.tick);
+        no_payment_dividend_ticks = no_payment_dividend_ticks.max(base_pv.abs() / combined.tick);
+    }
     let sensitivity = conf.sensitivity.expect("merged sensitivity");
     assert!(
-        sensitivity.discount_bp > path_a_discount_bp + 10.0,
-        "Path B discount sensitivity must merge above Path A alone ({path_a_discount_bp}): {sensitivity:?}"
+        no_payment_dividend_ticks > 0.0,
+        "expected an active dividend window"
+    );
+    assert!(sensitivity.unstable_dividends, "{sensitivity:?}");
+    assert_abs_diff_eq!(
+        sensitivity.dividend_ticks,
+        deletion_dividend_ticks.max(no_payment_dividend_ticks),
+        epsilon = 1e-9
+    );
+
+    // Only the deletion surface can be reconstructed publicly. Every component must
+    // retain its deletion shift and at least one must reflect the competing model.
+    let max_shift = |original: &[f64], alternative: &[f64]| {
+        assert_eq!(original.len(), alternative.len());
+        (0..original.len())
+            .map(|index| (original[index] - alternative[index]).abs())
+            .fold(0.0_f64, f64::max)
+    };
+    let deletion_forward_ticks = max_shift(base.forwards(), reduced.forwards()) / combined.tick;
+    let deletion_spot_ticks =
+        (base.spot().unwrap() - reduced.spot().unwrap()).abs() / combined.tick;
+    let deletion_discount_bp = max_shift(
+        base.discount_factors().unwrap(),
+        reduced.discount_factors().unwrap(),
+    ) * 1e4;
+    let shifts = [
+        (sensitivity.forward_ticks, deletion_forward_ticks),
+        (sensitivity.spot_ticks, deletion_spot_ticks),
+        (sensitivity.discount_bp, deletion_discount_bp),
+        (sensitivity.dividend_ticks, deletion_dividend_ticks),
+    ];
+    // The deletion moves the discount by more than ten basis points.
+    // The no-payment fit supplies the materially larger dividend shift.
+    assert!(deletion_discount_bp > 10., "{shifts:?}");
+    assert_abs_diff_eq!(
+        sensitivity.discount_bp,
+        deletion_discount_bp,
+        epsilon = 1e-9
     );
     assert!(
-        sensitivity.dividend_ticks > path_a_div_ticks + 5.0 && sensitivity.unstable_dividends,
-        "Path B dividend sensitivity must merge above Path A alone ({path_a_div_ticks}): {sensitivity:?}"
+        no_payment_dividend_ticks > deletion_dividend_ticks + 1.,
+        "{shifts:?}"
+    );
+    assert!(
+        shifts
+            .iter()
+            .all(|&(merged, deleted)| merged + 1e-9 >= deleted),
+        "{shifts:?}"
     );
     Ok(())
 }

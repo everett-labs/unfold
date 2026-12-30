@@ -14,6 +14,7 @@
 
 //! Black-box integration tests for static calibration confidence diagnostics.
 
+use approx::assert_abs_diff_eq;
 use tests_integration::assert_audit_passed;
 use tests_integration::assert_confidence_invariants;
 use tests_integration::load_fixture;
@@ -304,13 +305,21 @@ fn external_rate_curve_disagreement_escalates_by_severity() -> Result<()> {
     let base_chains = [
         ("european_spot", clean_european_spot_chain()),
         ("american_spot", spot_book(&[120, 280], &[], 0.0)),
+        (
+            "american_cash",
+            spot_book(&[120, 280, 440, 600], &[(360, 1.)], 0.0),
+        ),
     ];
 
     for (name, base) in base_chains {
         // Positive control: matching 4% curve stays Informational with small rate gap.
         let mut matched = base.clone();
         matched.rate_curve = vec![RatePoint::new(0.25, RATE), RatePoint::new(0.50, RATE)];
-        let matched_conf = &unfold(&matched)?.diagnostics.confidence;
+        let fit = unfold(&matched)?;
+        if name == "american_cash" {
+            assert_eq!(fit.surface.carry().dividends().unwrap().len(), 1);
+        }
+        let matched_conf = &fit.diagnostics.confidence;
         assert_confidence_invariants(matched_conf);
         assert_eq!(
             matched_conf.level,
@@ -408,87 +417,50 @@ fn external_rate_curve_disagreement_escalates_by_severity() -> Result<()> {
     );
     assert!(oob_conf.max_rate_gap_bp.unwrap() >= 200.0, "{oob_conf:?}");
 
-    // Short-tenor negative control: an in-bounds rate curve with >= 200 bp annualized gap on a
-    // weak-discount short expiry (|Δr| * T < 0.01) stays Informational instead of escalating.
-    let short_maturity = 0.05;
-    let mut weak_short = OptionChain::new(
-        ContractSpec::linear_spot(European),
-        0.01,
-        vec![european_expiry(
-            short_maturity,
-            100.0,
+    // Keep the in-bounds curve and the sparse parity book fixed. A single weak discount
+    // isolates the log-discount threshold from escalation at any other expiry.
+    for (maturity, expected_level) in [
+        (0.05, ConfidenceLevel::Informational),
+        (0.25, ConfidenceLevel::Investigate),
+    ] {
+        let mut chain = OptionChain::new(
+            ContractSpec::linear_spot(European),
             0.01,
-            0.50,
-            &[85.0, 100.0, 115.0],
-            0.04,
-        )],
-    );
-    weak_short.rate_curve = vec![RatePoint::new(short_maturity, 0.14)];
-    let weak_short_conf = &unfold(&weak_short)?.diagnostics.confidence;
-    assert_confidence_invariants(weak_short_conf);
-    assert_eq!(
-        weak_short_conf.weak_discounts,
-        vec![0],
-        "{weak_short_conf:?}"
-    );
-    assert_eq!(
-        weak_short_conf.level,
-        ConfidenceLevel::Informational,
-        "{weak_short_conf:?}"
-    );
-    assert!(
-        weak_short_conf
-            .reasons
-            .contains(&ConfidenceReason::WeakDiscount)
-    );
-    assert!(
-        weak_short_conf
-            .reasons
-            .contains(&ConfidenceReason::RateDisagreement)
-    );
-    let short_gap_bp = weak_short_conf.max_rate_gap_bp.unwrap();
-    assert!(short_gap_bp >= 200.0, "{weak_short_conf:?}");
-    assert!(
-        (short_gap_bp * 1e-4) * short_maturity < 0.01,
-        "expected sub-100bp log-discount gap on short expiry: {weak_short_conf:?}"
-    );
-
-    // Long-tenor positive control: on `syn_american_discrete_div` with an in-bounds 12% curve,
-    // every expiry with >= 200 bp rate gap has weak discount leverage, yet the long expiry's
-    // log-discount discrepancy (|Δr| * T >= 0.01) still escalates to Investigate.
-    let mut weak_long = load_fixture("syn_american_discrete_div");
-    weak_long.rate_curve = vec![RatePoint::new(0.10, 0.12), RatePoint::new(1.00, 0.12)];
-    let weak_long_fit = unfold(&weak_long)?;
-    let weak_long_conf = &weak_long_fit.diagnostics.confidence;
-    assert_confidence_invariants(weak_long_conf);
-    for (index, expiry) in weak_long_fit.surface.expiries().enumerate() {
-        let gap = (expiry.zero_rate().unwrap() - 0.12).abs();
-        if !weak_long_conf.weak_discounts.contains(&index) {
-            assert!(
-                gap < 0.02,
-                "non-weak expiry {index} should not independently trigger severe rate gap: {gap}"
-            );
-        }
+            vec![european_expiry(
+                maturity,
+                100.0,
+                0.01,
+                0.50,
+                &[85.0, 100.0, 115.0],
+                0.04,
+            )],
+        );
+        chain.rate_curve = vec![RatePoint::new(maturity, 0.14)];
+        let fit = unfold(&chain)?;
+        assert_audit_passed(&fit);
+        let conf = &fit.diagnostics.confidence;
+        assert_confidence_invariants(conf);
+        assert_eq!(conf.weak_discounts, [0], "{maturity}: {conf:?}");
+        assert_eq!(conf.rate_disagreement, [0], "{maturity}: {conf:?}");
+        assert!(conf.reasons.contains(&ConfidenceReason::WeakDiscount));
+        assert!(conf.reasons.contains(&ConfidenceReason::RateDisagreement));
+        assert_eq!(conf.suspect_strike, None, "{maturity}: {conf:?}");
+        let fitted_rate = fit.surface.carry().zero_rates().unwrap()[0];
+        let rate_gap = (fitted_rate - chain.rate_curve[0].zero_rate).abs();
+        assert!(rate_gap >= 0.02, "{maturity}: {conf:?}");
+        assert_abs_diff_eq!(
+            conf.max_rate_gap_bp.unwrap(),
+            rate_gap * 1e4,
+            epsilon = 1e-9
+        );
+        let log_discount_gap = rate_gap * maturity;
+        assert_eq!(
+            log_discount_gap >= 0.01,
+            expected_level == ConfidenceLevel::Investigate,
+            "{maturity}: {log_discount_gap} log-discount gap"
+        );
+        assert_eq!(conf.level, expected_level, "{maturity}: {conf:?}");
     }
-    assert_eq!(
-        weak_long_conf.level,
-        ConfidenceLevel::Investigate,
-        "{weak_long_conf:?}"
-    );
-    assert!(
-        weak_long_conf
-            .reasons
-            .contains(&ConfidenceReason::WeakDiscount)
-    );
-    assert!(
-        weak_long_conf
-            .reasons
-            .contains(&ConfidenceReason::RateDisagreement)
-    );
-    assert!(
-        weak_long_conf.max_rate_gap_bp.unwrap() >= 200.0,
-        "{weak_long_conf:?}"
-    );
     Ok(())
 }
 

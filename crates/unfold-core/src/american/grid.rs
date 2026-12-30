@@ -20,7 +20,6 @@ use super::ExerciseTree;
 use super::TreeInputs;
 use crate::carry::CashDividend;
 use crate::carry::TreeSchedule;
-use crate::interpolation::interp_clamped;
 
 // Shared bounds for the scalar grid and its tangent.
 pub(super) const MIN_STEP_DISCOUNT: f64 = 1e-6;
@@ -112,6 +111,40 @@ impl<'a> DriftModel<'a> {
     }
 }
 
+#[derive(Clone, Copy)]
+struct VarianceClock<'a> {
+    times: &'a [f64],
+    variances: &'a [f64],
+    total: f64,
+}
+
+impl<'a> VarianceClock<'a> {
+    /// All exercise dates use calendar time when variance is too small to invert.
+    fn usable(clock: Option<(&'a [f64], &'a [f64])>) -> Option<Self> {
+        let (times, variances) = clock?;
+        let total = *variances.last()?;
+        (times.len() >= 2 && total > 1e-12).then_some(Self {
+            times,
+            variances,
+            total,
+        })
+    }
+
+    /// Interior node of the inverse clock. At a knot take the right span,
+    /// matching the log-linear carry interpolation at the resulting date.
+    fn time(self, i: usize, n: usize) -> f64 {
+        debug_assert!(i > 0 && i < n);
+        let q = i as f64 / n as f64;
+        let target = q * self.total;
+        let left =
+            (self.variances.partition_point(|&v| v <= target) - 1).min(self.variances.len() - 2);
+        let dv = self.variances[left + 1] - self.variances[left];
+        let dt = self.times[left + 1] - self.times[left];
+        let u = (target - self.variances[left]) / dv;
+        self.times[left] + u * dt
+    }
+}
+
 impl TreeInputs<'_> {
     pub(super) fn prepare(self) -> ExerciseTree {
         self.build(false)
@@ -151,10 +184,10 @@ impl TreeInputs<'_> {
         let earlier_variance_times = match self.drift {
             DriftModel::Futures {
                 discount_schedule: Some(curve),
-            } => match self.usable_variance_clock() {
-                Some((_, vars, total)) => vars[1..vars.len() - 1]
+            } => match VarianceClock::usable(self.variance_clock) {
+                Some(clock) => clock.variances[1..clock.variances.len() - 1]
                     .iter()
-                    .map(|v| t * (v / total))
+                    .map(|v| t * (v / clock.total))
                     .collect(),
                 None => {
                     let times = curve.times();
@@ -273,14 +306,6 @@ impl TreeInputs<'_> {
         }
     }
 
-    /// Every exercise date must use the same clock as the grid, including
-    /// when cumulative variance is too small to invert reliably.
-    fn usable_variance_clock(&self) -> Option<(&[f64], &[f64], f64)> {
-        let (times, variances) = self.variance_clock?;
-        let total = *variances.last()?;
-        (times.len() >= 2 && total > 1e-12).then_some((times, variances, total))
-    }
-
     fn terminal_knots(&self, start: &Level, n_coarse: usize, last_dt: f64) -> Vec<TerminalKnot> {
         let DriftModel::Futures {
             discount_schedule: Some(curve),
@@ -288,7 +313,7 @@ impl TreeInputs<'_> {
         else {
             return Vec::new();
         };
-        let clock = self.usable_variance_clock();
+        let clock = VarianceClock::usable(self.variance_clock);
         let times = curve.times();
         let first = times.partition_point(|&t| t <= start.time + EX_DATE_TOL);
         times
@@ -298,7 +323,9 @@ impl TreeInputs<'_> {
             .take_while(|&(_, &t)| t < self.maturity - EX_DATE_TOL)
             .map(|(i, &time)| {
                 let fraction = match clock {
-                    Some((_, variances, total)) => {
+                    Some(VarianceClock {
+                        variances, total, ..
+                    }) => {
                         // Front refinement leaves one full coarse variance step at the back.
                         let previous = total * (1.0 - 1.0 / n_coarse as f64);
                         (variances[i] - previous) / (total - previous)
@@ -320,13 +347,13 @@ impl TreeInputs<'_> {
         if i == 0 {
             return 0.0;
         }
-        let Some((times, variances, total)) = self.usable_variance_clock() else {
+        let Some(clock) = VarianceClock::usable(self.variance_clock) else {
             return i as f64 * dt;
         };
         if i == n {
             return self.maturity;
         }
-        interp_clamped((i as f64 / n as f64) * total, variances, times)
+        clock.time(i, n)
     }
 
     fn escrowed_forward(&self, curve: &TreeSchedule<'_>, time: f64, discount: f64, pv: f64) -> f64 {
@@ -380,7 +407,10 @@ impl TreeInputs<'_> {
     }
 
     fn add_dividends(&mut self, levels: &[Level], steps: &mut [Step], pv: f64) {
-        group_dividends(steps, &mut self.dividends);
+        for d in &mut self.dividends {
+            d.time = effective_drop(steps, d.time);
+        }
+        group_dividends(&mut self.dividends, |a, b| *a += *b);
         let nodes = &levels[..self.steps];
         for (step, point) in steps.iter_mut().zip(nodes) {
             step.remaining_pv = self.remaining_pv(point.time, point.discount);
@@ -482,24 +512,27 @@ impl TreeInputs<'_> {
     }
 }
 
-pub(super) fn group_dividends<T: Copy + std::ops::Add<Output = T>>(
-    steps: &[Step],
-    dividends: &mut Vec<CashDividend<T>>,
-) {
-    // Escrow was computed at the original dates. Only the exercise
-    // schedule moves jumps out of the analytic last interval.
+/// Escrow uses original dates. Move jumps out of the analytic last interval
+/// for exercise, then snap from either side using the actual calendar grid.
+pub(super) fn effective_drop(steps: &[Step], time: f64) -> f64 {
     let cutoff = steps[steps.len() - 1].time;
-    for d in dividends.iter_mut() {
-        if d.time > cutoff + EX_DATE_TOL {
-            d.time = (cutoff - 1e-9).max(0.5 * cutoff);
-        }
-        // Snap from either side using the actual calendar grid. This
-        // also preserves exercise at the start of analytic continuation.
-        let i = steps.partition_point(|p| p.time <= d.time + EX_DATE_TOL) - 1;
-        if d.time <= steps[i].time + EX_DATE_TOL {
-            d.time = steps[i].time;
-        }
+    let time = if time <= cutoff + EX_DATE_TOL {
+        time
+    } else {
+        (cutoff - 1e-9).max(0.5 * cutoff)
+    };
+    let i = steps.partition_point(|p| p.time <= time + EX_DATE_TOL) - 1;
+    if time <= steps[i].time + EX_DATE_TOL {
+        steps[i].time
+    } else {
+        time
     }
+}
+
+pub(super) fn group_dividends<T>(
+    dividends: &mut Vec<CashDividend<T>>,
+    merge: impl Fn(&mut T, &mut T),
+) {
     // All payments at one effective date form a single jump. Group
     // before valuing remaining cash so neither side sees a partial drop.
     dividends.sort_by(|a, b| a.time.total_cmp(&b.time));
@@ -507,7 +540,7 @@ pub(super) fn group_dividends<T: Copy + std::ops::Add<Output = T>>(
         if next.time > first.time + EX_DATE_TOL {
             return false;
         }
-        first.amount = first.amount + next.amount;
+        merge(&mut first.amount, &mut next.amount);
         true
     });
 }

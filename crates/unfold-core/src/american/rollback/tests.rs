@@ -138,14 +138,18 @@ fn cash_at_a_front_substep_or_join_is_paid_exactly_once() {
 
 #[test]
 fn off_grid_carry_schedule_knot_preserves_exercise_value() {
-    // At steps = 75, t = 0.5 falls strictly halfway between coarse nodes 37/75 and 38/75.
-    // A rate reversal peaking in discount at t = 0.5 makes exercise at the interior knot optimal.
+    // A rate reversal makes exercise at the discount peak optimal for a deep ITM put.
     let times = [0.0, 0.5, 1.0];
     let log_discounts = vec![0.0, 0.10, -0.10];
     let schedule = TreeSchedule::zero_yield_for_test(&times, log_discounts, 100.0);
     let discount_end = schedule.discount(1.0);
-    let make = |refine: bool| {
-        let inputs = TreeInputs {
+    let strike = 180.0;
+    let expected = schedule.discount(0.5) * strike - 100.0;
+    // Move the peak from just before a coarse node to just after it.
+    // Without a variance clock it lies halfway between nodes 37 and 38.
+    for index in [None, Some(35.5), Some(36.), Some(36.5)] {
+        let variances = index.map(|i| [0., 0.04 * i / 75., 0.04]);
+        let inputs = || TreeInputs {
             underlying: 100.0,
             forward: 100.0 / discount_end,
             maturity: 1.0,
@@ -153,28 +157,21 @@ fn off_grid_carry_schedule_knot_preserves_exercise_value() {
             yield_rate: 0.0,
             dividends: vec![],
             drift: DriftModel::Spot(&schedule),
-            variance_clock: None,
+            variance_clock: variances.as_ref().map(|vars| (&times[..], &vars[..])),
             steps: 75,
         };
-        if refine {
-            inputs.prepare_refined()
+        let refined = inputs().prepare_refined().price(Put, strike, 0.01).american;
+        let coarse = inputs().prepare().price(Put, strike, 0.01).american;
+        assert_abs_diff_eq!(refined, expected, epsilon = 1e-8);
+        if index == Some(36.) {
+            assert_abs_diff_eq!(coarse, expected, epsilon = 1e-8);
         } else {
-            inputs.prepare()
+            assert!(
+                expected - coarse > 0.20,
+                "peak at {index:?}, coarse={coarse:.6}, expected={expected:.6}"
+            );
         }
-    };
-    let refined = make(true);
-    let coarse = make(false);
-    // Deep-ITM put exercises everywhere at the interior knot t = 0.5 with zero
-    // European time value: discounted payoff = D(0.5) * (K - F(0.5)) = D(0.5) * K - S0.
-    let strike = 180.0;
-    let expected = schedule.discount(0.5) * strike - 100.0;
-    let refined_px = refined.price(Put, strike, 0.01).american;
-    let coarse_px = coarse.price(Put, strike, 0.01).american;
-    assert_abs_diff_eq!(refined_px, expected, epsilon = 1e-8);
-    assert!(
-        expected - coarse_px > 0.20,
-        "coarse tree unexpectedly matched off-grid knot: coarse={coarse_px:.6}, expected={expected:.6}"
-    );
+    }
 }
 
 #[test]

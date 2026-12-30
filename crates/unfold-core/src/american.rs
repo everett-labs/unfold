@@ -103,6 +103,17 @@ pub(crate) fn validate_tree_steps(steps: usize) -> Result<()> {
     Ok(())
 }
 
+// European surfaces can carry this setting through a snapshot without
+// ever allocating a tree. Check the triangular layout before calibration.
+pub(crate) fn validate_trace(steps: usize) -> Result<()> {
+    if !tangent::trace_fits(steps) {
+        bail!(UnfoldError::invalid_input(format!(
+            "american.min_tree_steps is too large for the adjoint trace, got {steps}"
+        )));
+    }
+    Ok(())
+}
+
 fn spot_tree_steps(min_steps: usize, maturity: f64) -> usize {
     if maturity > 1.0 {
         min_steps.max((75.0 * maturity).round().min(150.0) as usize)

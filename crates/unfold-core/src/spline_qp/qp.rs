@@ -14,6 +14,7 @@
 
 //! Affine rows are expressed in the caller's physical coordinates. Only this
 //! boundary knows Clarabel's sign convention and upper triangular Hessian.
+use std::borrow::Cow;
 use std::ops::Add;
 use std::ops::Mul;
 use std::ops::Sub;
@@ -44,6 +45,19 @@ pub struct Row {
 impl Row {
     pub fn has_terms(&self) -> bool {
         !self.terms.is_empty()
+    }
+    /// Append a scaled column without allocating a temporary row for each knot.
+    pub(super) fn add_scaled(&mut self, column: &Self, slope: f64) {
+        // A mandatory step can move the price even without a free variable.
+        if slope == 0.
+            || (!column.has_terms() && column.const_term == 0. && column.reference_delta == 0.)
+        {
+            return;
+        }
+        self.const_term += column.const_term * slope;
+        self.reference_delta += column.reference_delta * slope;
+        self.terms
+            .extend(column.terms.iter().map(|&(i, v)| (i, v * slope)));
     }
     pub fn constant(value: f64) -> Self {
         Self {
@@ -77,6 +91,15 @@ impl Row {
         });
         self.terms.retain(|&(_, v)| v != 0.);
         self
+    }
+    // Reused price directions usually arrive sorted and unique. Other
+    // callers (notably parity epigraphs) may still supply repeated terms.
+    fn canonical_terms(&self) -> Cow<'_, [(usize, f64)]> {
+        if self.terms.windows(2).all(|pair| pair[0].0 < pair[1].0) {
+            Cow::Borrowed(&self.terms)
+        } else {
+            Cow::Owned(self.clone().canonical().terms)
+        }
     }
     fn norm(&self) -> f64 {
         self.terms.iter().map(|(_, v)| v.abs()).fold(0., f64::max)
@@ -136,9 +159,7 @@ impl Entries {
             self.values.push(v);
         }
     }
-    // Aggregate in insertion order. Quote outer products repeatedly hit
-    // the same small spline and carry blocks. Bucket by column first,
-    // then sort only the distinct row indices in each column.
+    // Bucket constraint coefficients by column, then sort distinct rows.
     fn matrix(&self, m: usize, n: usize) -> CscMatrix<f64> {
         let mut offsets = vec![0usize; n + 1];
         for &j in &self.cols {
@@ -168,7 +189,16 @@ impl Entries {
                 *sums[i].get_or_insert(0.) += v;
             }
             rows[first..].sort_unstable();
-            values.extend(rows[first..].iter().map(|&i| sums[i].take().unwrap()));
+            // Compact the sorted column in place after exact cancellation.
+            for k in first..rows.len() {
+                let i = rows[k];
+                let v = sums[i].take().unwrap();
+                if v != 0. {
+                    rows[values.len()] = i;
+                    values.push(v);
+                }
+            }
+            rows.truncate(values.len());
             start = *end;
             *end = first;
         }
@@ -177,16 +207,77 @@ impl Entries {
     }
 }
 
+// Each upper-triangular column owns one slot per touched row. A quote
+// visits rows in order, so the dense carry block needs only a linear walk.
+// Sparse spline and epigraph columns need no storage for intervening zeros.
+#[derive(Default, Clone)]
+struct Hessian {
+    columns: Vec<Vec<(usize, f64)>>,
+}
+
+impl Hessian {
+    fn add_column(&mut self, j: usize, terms: &[(usize, f64)], scale: f64) {
+        let column = &mut self.columns[j];
+        let mut next = 0;
+        for &(i, a) in terms {
+            debug_assert!(i <= j);
+            let value = scale * a;
+            if value == 0. {
+                continue;
+            }
+            if next < column.len() && column[next].0 < i {
+                next += column[next..].partition_point(|&(row, _)| row < i);
+            }
+            if next < column.len() && column[next].0 == i {
+                column[next].1 += value;
+            } else {
+                column.insert(next, (i, value));
+            }
+            next += 1;
+        }
+    }
+
+    fn entries(&self) -> impl Iterator<Item = (usize, usize, f64)> + '_ {
+        self.columns
+            .iter()
+            .enumerate()
+            .flat_map(|(j, column)| column.iter().map(move |&(i, v)| (i, j, v)))
+    }
+
+    fn matrix(&self) -> CscMatrix<f64> {
+        let n = self.columns.len();
+        let nnz = self.columns.iter().map(Vec::len).sum();
+        let mut offsets = Vec::with_capacity(n + 1);
+        let mut rows = Vec::with_capacity(nnz);
+        let mut values = Vec::with_capacity(nnz);
+        for column in &self.columns {
+            offsets.push(rows.len());
+            for &(i, v) in column {
+                if v != 0. {
+                    rows.push(i);
+                    values.push(v);
+                }
+            }
+        }
+        offsets.push(rows.len());
+        CscMatrix::new(n, n, offsets, rows, values)
+    }
+}
+
 #[derive(Default, Clone)]
 pub struct Qp {
     linear: Vec<f64>,
     var_expiry: Vec<Option<usize>>,
-    hessian: Entries,
+    hessian: Hessian,
     inequalities: Vec<Row>,
     physical_inequalities: Vec<usize>,
     wing_slacks: Vec<(usize, Row)>,
     advisory: Vec<Row>,
     reference_cost: f64,
+    // Derivative at the accepted point after minimizing over loss slacks.
+    // Mandatory moves contribute even when the solver direction is zero.
+    reference_gradient: Vec<f64>,
+    fixed_slope: f64,
     pub(super) coupled: bool,
 }
 
@@ -198,11 +289,8 @@ impl Qp {
         let reference = self.reference_cost;
         let h = self
             .hessian
-            .rows
-            .iter()
-            .zip(&self.hessian.cols)
-            .zip(&self.hessian.values)
-            .map(|((&i, &j), &v)| (i, j, if i == j { v * 0.5 } else { v }))
+            .entries()
+            .map(|(i, j, v)| (i, j, if i == j { v * 0.5 } else { v }))
             .collect::<Vec<_>>();
         move |x| {
             -reference
@@ -215,6 +303,7 @@ impl Qp {
     pub fn wing_penalty(&mut self, excess: Row, weight: f64) {
         let accepted = excess.const_term + excess.reference_delta;
         self.reference_cost += weight * accepted.max(0.).powi(2);
+        self.add_slope(&excess, 2. * weight * accepted.max(0.));
         let idx = self.num_vars();
         let u = self.var();
         self.wing_slacks.push((idx, excess.clone().canonical()));
@@ -251,11 +340,8 @@ impl Qp {
         let linear: f64 = self.linear.iter().zip(x).map(|(a, b)| a * b).sum();
         let quad: f64 = self
             .hessian
-            .rows
-            .iter()
-            .zip(&self.hessian.cols)
-            .zip(&self.hessian.values)
-            .map(|((&i, &j), &v)| (if i == j { 0.5 * v } else { v }) * x[i] * x[j])
+            .entries()
+            .map(|(i, j, v)| (if i == j { 0.5 * v } else { v }) * x[i] * x[j])
             .sum();
         linear + quad
     }
@@ -285,11 +371,18 @@ impl Qp {
         vars
     }
     pub fn var(&mut self) -> Row {
+        self.hessian.columns.push(Vec::new());
+        self.reference_gradient.push(0.);
         self.linear.push(0.);
         Row::var(self.linear.len() - 1)
     }
     fn slack_le(&mut self, l: Row, r: Row) {
         self.inequalities.push((l - r).canonical());
+    }
+    // Normalize the gap before both solver scaling and the extrapolation
+    // feasibility check, whose tolerances are independent of price units.
+    pub(super) fn le_in_ticks(&mut self, l: Row, r: Row, tick: f64) {
+        self.le((l - r) * tick.recip(), Row::default());
     }
     pub fn le(&mut self, l: Row, r: Row) {
         self.physical_inequalities.push(self.inequalities.len());
@@ -315,7 +408,27 @@ impl Qp {
         self.physical_inequalities.push(self.inequalities.len());
         self.inequalities.push(row * -scale);
     }
+    pub(super) fn directional_derivative(&self, x: &[f64]) -> f64 {
+        self.fixed_slope
+            + self
+                .reference_gradient
+                .iter()
+                .zip(x)
+                .map(|(a, b)| a * b)
+                .sum::<f64>()
+    }
+
+    fn add_slope(&mut self, row: &Row, slope: f64) {
+        if slope != 0. {
+            self.fixed_slope -= slope * row.reference_delta;
+            for &(j, v) in &row.terms {
+                self.reference_gradient[j] += slope * v;
+            }
+        }
+    }
+
     pub fn cost(&mut self, row: &Row, w: f64) {
+        self.add_slope(row, w);
         self.reference_cost += w * row.reference_delta;
         self.add_linear_terms(row, w);
     }
@@ -325,14 +438,27 @@ impl Qp {
         }
     }
     pub fn penalty(&mut self, row: Row, w: f64) {
-        let row = row.canonical();
-        let delta = row.reference_delta;
-        self.reference_cost += w * delta * (2. * row.const_term + delta);
-        self.add_linear_terms(&row, 2. * w * row.const_term);
-        for (start, &(i, a)) in row.terms.iter().enumerate() {
-            for &(j, b) in &row.terms[start..] {
-                self.hessian.push(i, j, 2. * w * a * b);
-            }
+        self.penalty_with_damping(&row.canonical(), 0., w, 0.);
+    }
+
+    // w * (movement + error)² + damping * movement². Only the first
+    // square is eligible for Huber expansion. Both see mandatory moves.
+    pub(super) fn penalty_with_damping(
+        &mut self,
+        movement: &Row,
+        error: f64,
+        w: f64,
+        damping: f64,
+    ) {
+        let weight = w + damping;
+        let linear = 2. * (weight * movement.const_term + w * error);
+        let delta = movement.reference_delta;
+        self.add_slope(movement, 2. * w * (movement.const_term + delta + error));
+        self.reference_cost += delta * (linear + weight * delta);
+        self.add_linear_terms(movement, linear);
+        let terms = movement.canonical_terms();
+        for (end, &(j, b)) in terms.iter().enumerate() {
+            self.hessian.add_column(j, &terms[..=end], 2. * weight * b);
         }
     }
     // Extend an existing w*r²/2 to min_t w*((r-t)²/2 + |t|).
@@ -340,21 +466,23 @@ impl Qp {
     pub fn expand(&mut self, r: &Row, w: f64) {
         let index = self.linear.len();
         let (t, v) = self.loss_vars(r);
-        self.cost(&t, -w * r.const_term);
-        self.hessian.push(index, index, w);
-        for &(i, a) in &r.terms {
-            self.hessian.push(i, index, -w * a);
-        }
+        let accepted = r.const_term + r.reference_delta;
+        self.add_slope(r, w * (accepted.clamp(-1., 1.) - accepted));
+        self.add_linear_terms(&t, -w * r.const_term);
+        let column = &mut self.hessian.columns[index];
+        column.extend(r.canonical_terms().iter().map(|&(i, a)| (i, -w * a)));
+        column.push((index, w));
         self.slack_le(t.clone(), v.clone());
         self.slack_le(t * -1., v.clone());
-        self.cost(&v, w);
+        self.add_linear_terms(&v, w);
     }
     pub fn hinge(&mut self, r: Row, w: f64) {
+        self.add_slope(&r, w * (r.const_term + r.reference_delta).clamp(0., 1.));
         let (u, v) = self.loss_vars(&r);
         self.slack_le(r - u.clone(), v.clone());
         self.slack_le(Row::default(), v.clone());
         self.penalty(u, w / 2.);
-        self.cost(&v, w);
+        self.add_linear_terms(&v, w);
     }
 
     #[cold]
@@ -371,8 +499,10 @@ impl Qp {
                 .get(i)
                 .or_else(|| include_advisory.then(|| &self.advisory[i - self.inequalities.len()]))
         };
-        let vars = invalid(&h.values)
-            .flat_map(|k| [h.rows[k], h.cols[k]])
+        let vars = h
+            .entries()
+            .filter(|&(_, _, v)| !v.is_finite())
+            .flat_map(|(i, j, _)| [i, j])
             .chain(invalid(&self.linear))
             .chain(invalid(&a.values).map(|k| a.cols[k]))
             .chain(
@@ -400,7 +530,7 @@ impl Qp {
         self.check_coordinates(origin)?;
         let mut qp = self.clone();
         let h = &self.hessian;
-        for ((&i, &j), &v) in h.rows.iter().zip(&h.cols).zip(&h.values) {
+        for (i, j, v) in h.entries() {
             qp.linear[i] += v * origin[j];
             if i != j {
                 qp.linear[j] += v * origin[i];
@@ -449,7 +579,7 @@ impl Qp {
         let mut norm = vec![0_f64; self.linear.len()];
         let mut qp = self.clone();
         let h = &mut qp.hessian;
-        for ((&i, &j), &v) in h.rows.iter().zip(&h.cols).zip(&h.values) {
+        for (i, j, v) in h.entries() {
             if i == j {
                 norm[i] += v.abs();
             }
@@ -464,8 +594,10 @@ impl Qp {
             .iter()
             .map(|v| v.sqrt().clamp(1e-4, 1e4).recip())
             .collect::<Vec<_>>();
-        for ((&i, &j), v) in h.rows.iter().zip(&h.cols).zip(&mut h.values) {
-            *v *= scales[i] * scales[j];
+        for (j, column) in h.columns.iter_mut().enumerate() {
+            for (i, v) in column {
+                *v *= scales[*i] * scales[j];
+            }
         }
         for row in qp.inequalities.iter_mut().chain(&mut qp.advisory) {
             for (i, v) in &mut row.terms {
@@ -488,17 +620,19 @@ impl Qp {
     }
 
     pub fn solve(&self, tol: f64) -> Result<(Vec<f64>, SolverStatus)> {
-        match self.solve_with(tol, true) {
+        let p = self.hessian.matrix();
+        match self.solve_with(&p, tol, true) {
             Ok(solution) => Ok(solution),
-            Err(SolveOutcome::PrimalInfeasible(_)) if !self.advisory.is_empty() => {
-                self.solve_with(tol, false).map_err(SolveOutcome::into_err)
-            }
+            Err(SolveOutcome::PrimalInfeasible(_)) if !self.advisory.is_empty() => self
+                .solve_with(&p, tol, false)
+                .map_err(SolveOutcome::into_err),
             Err(outcome) => Err(outcome.into_err()),
         }
     }
 
     fn solve_with(
         &self,
+        p: &CscMatrix<f64>,
         tol: f64,
         include_advisory: bool,
     ) -> std::result::Result<(Vec<f64>, SolverStatus), SolveOutcome> {
@@ -519,9 +653,7 @@ impl Qp {
             }
             rhs.push(-row.const_term * scale);
         }
-        if self
-            .hessian
-            .values
+        if p.nzval
             .iter()
             .chain(&a.values)
             .chain(&self.linear)
@@ -532,7 +664,6 @@ impl Qp {
                 self.nonfinite_error(&a, &rhs, include_advisory).into(),
             ));
         }
-        let p = self.hessian.matrix(n, n);
         let constraints = a.matrix(rhs.len(), n);
         let cones = [NonnegativeConeT(rhs.len())];
         let settings = DefaultSettings {
@@ -558,7 +689,7 @@ impl Qp {
             settings
         };
         let limit = settings.max_iter;
-        let mut solver = DefaultSolver::new(&p, &self.linear, &constraints, &rhs, &cones, settings)
+        let mut solver = DefaultSolver::new(p, &self.linear, &constraints, &rhs, &cones, settings)
             .or_raise(|| UnfoldError::solver_failure("spline QP initialization failed"))
             .map_err(SolveOutcome::Other)?;
         solver.solve();
@@ -681,13 +812,7 @@ impl Qp {
     pub fn probe(self, huber: Vec<(Row, f64)>) -> Result<Vec<f64>> {
         let n = self.linear.len();
         let mut base = vec![[0.; BAND]; n];
-        for ((i, j), v) in self
-            .hessian
-            .rows
-            .into_iter()
-            .zip(self.hessian.cols)
-            .zip(self.hessian.values)
-        {
+        for (i, j, v) in self.hessian.entries() {
             base[i][j - i] += v;
         }
         let count = (self.inequalities.len() + 2 * huber.len()) as f64;
@@ -861,6 +986,71 @@ mod tests {
     }
 
     #[test]
+    fn merged_losses_match_dense_objective_gradient_and_curvature() -> Result<()> {
+        // m = 2x - y + 1/2, with a mandatory move. The center is in the
+        // linear tail at the accepted point. A zero-confidence second
+        // quote still damps x+y and a bid-only quote adds a hinge.
+        let mut qp = Qp::default();
+        let (x, y) = (qp.var(), qp.var());
+        let movement = (x.clone() - y.clone() + Row::fixed_step(0.5) + x.clone()).canonical();
+        qp.penalty_with_damping(&movement, 2., 1.5, 0.25);
+        qp.penalty_with_damping(&(x.clone() + y.clone()), -3., 0., 0.5);
+        let change = qp.regularizer();
+        qp.expand(&(movement + Row::constant(2.)), 3.);
+        qp.hinge(Row::constant(0.25) - x + y, 2.);
+
+        // Independently expand the four squares in (x, y, t, |t|, u, v).
+        // The one-sided residual is constrained by 1/4 - x + y <= u + v.
+        let mut h = [[0.; 6]; 6];
+        let mut q = [0., 0., 0., 3., 0., 2.];
+        for (row, offset, weight) in [
+            ([2., -1., -1., 0., 0., 0.], 2.5, 1.5),
+            ([2., -1., 0., 0., 0., 0.], 0.5, 0.25),
+            ([1., 1., 0., 0., 0., 0.], 0., 0.5),
+            ([0., 0., 0., 0., 1., 0.], 0., 1.),
+        ] {
+            for i in 0..6 {
+                q[i] += 2. * weight * offset * row[i];
+                for j in 0..6 {
+                    h[i][j] += 2. * weight * row[i] * row[j];
+                }
+            }
+        }
+        let dot = |a: &[f64; 6], b: &[f64; 6]| a.iter().zip(b).map(|(x, y)| x * y).sum::<f64>();
+        for (a, b) in [(0_f64, 0_f64), (1., -0.5), (-1., 0.5), (-2., 2.)] {
+            let m = 2. * a - b + 0.5;
+            let r = 2. + m;
+            let t = r - r.clamp(-1., 1.);
+            let bid = (0.25 - a + b).max(0.);
+            let z = [a, b, t, t.abs(), bid.min(1.), (bid - 1.).max(0.)];
+            let hz = h.map(|row| dot(&row, &z));
+            let gradient = qp.centered(&z)?.linear;
+            let matrix = qp.hessian.matrix();
+            let mut product = [0.; 6];
+            for j in 0..6 {
+                for k in matrix.colptr[j]..matrix.colptr[j + 1] {
+                    let i = matrix.rowval[k];
+                    product[i] += matrix.nzval[k] * z[j];
+                    if i != j {
+                        product[j] += matrix.nzval[k] * z[i];
+                    }
+                }
+            }
+            for i in 0..6 {
+                approx::assert_abs_diff_eq!(gradient[i], q[i] + hz[i], epsilon = 1e-12);
+                approx::assert_abs_diff_eq!(product[i], hz[i], epsilon = 1e-12);
+            }
+            let cost = dot(&q, &z) + 0.5 * dot(&hz, &z);
+            approx::assert_abs_diff_eq!(qp.eval_objective(&z), cost, epsilon = 1e-12);
+            let expected = 1.5 * (r * r - 4.) + 0.25 * m * m + 0.5 * (a + b).powi(2);
+            approx::assert_abs_diff_eq!(change(&z), expected, epsilon = 1e-12);
+            let slope = 3. * m + 0.5 * (b - a);
+            approx::assert_abs_diff_eq!(qp.directional_derivative(&z), slope, epsilon = 1e-12);
+        }
+        Ok(())
+    }
+
+    #[test]
     fn equilibrated_solve_preserves_constrained_optimum() -> Result<()> {
         let mut qp = Qp::default();
         let (a, b) = (qp.var() * 1e3, qp.var() * 1e-3);
@@ -886,7 +1076,8 @@ mod tests {
     fn sparse_assembly_matches_clarabel_triplets() {
         let compare = |m, n, entries: &Entries| {
             let Entries { rows, cols, values } = entries.clone();
-            let expected = CscMatrix::new_from_triplets(m, n, rows, cols, values);
+            let mut expected = CscMatrix::new_from_triplets(m, n, rows, cols, values);
+            expected.dropzeros();
             assert_eq!(entries.matrix(m, n), expected);
         };
         let mut shuffled = Entries {
@@ -905,6 +1096,24 @@ mod tests {
         for (m, n) in [(0, 0), (0, 3), (3, 0), (3, 4)] {
             compare(m, n, &Entries::default());
         }
+    }
+
+    #[test]
+    fn sparse_matrices_drop_only_exact_cancellations() {
+        let mut entries = Entries::default();
+        let mut hessian = Hessian {
+            columns: vec![vec![]; 2],
+        };
+        let tiny = f64::from_bits(1);
+        for v in [1., -1.] {
+            entries.push(0, 1, v);
+            hessian.add_column(1, &[(0, v)], 1.);
+        }
+        entries.push(1, 1, tiny);
+        hessian.add_column(1, &[(1, tiny)], 1.);
+        let expected = CscMatrix::new(2, 2, vec![0, 0, 1], vec![1], vec![tiny]);
+        assert_eq!(entries.matrix(2, 2), expected);
+        assert_eq!(hessian.matrix(), expected);
     }
 
     #[test]

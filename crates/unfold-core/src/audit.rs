@@ -520,7 +520,7 @@ impl AmericanCalendarAudit {
         for kind in [OptionKind::Call, OptionKind::Put] {
             for &strike in strikes {
                 self.comparisons += 1;
-                let (price_lo, price_hi) = near
+                let Some((price_lo, price_hi)) = near
                     .compare(
                         &far,
                         kind,
@@ -529,7 +529,10 @@ impl AmericanCalendarAudit {
                         *maximum,
                         cache.as_deref_mut(),
                     )
-                    .at_expiries(inputs.into_iter().flatten().copied())?;
+                    .at_expiries(inputs.into_iter().flatten().copied())?
+                else {
+                    continue;
+                };
                 let inversion = price_lo.value() - price_hi.value();
                 if inversion > *maximum {
                     *maximum = inversion;

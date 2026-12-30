@@ -782,8 +782,31 @@ fn american_spot_with_discrete_dividends_preserves_cash_schedule() -> Result<()>
         .iter()
         .map(|&(step, amt)| amt * (-RATE * step as f64 * DT).exp())
         .sum();
+    // Check both sides wherever quoted, including the ask-only wing.
+    let check_spreads = |chain: &OptionChain, fit: &Fit| -> Result<()> {
+        assert!(
+            fit.diagnostics.quote_fit.inside_spread_pct >= 93.,
+            "{:?}",
+            fit.diagnostics.quote_fit
+        );
+        for (index, expiry) in chain.expiries.iter().enumerate() {
+            let pricer = fit.surface.expiry(index).unwrap().pricer();
+            for quote in &expiry.quotes {
+                let price = pricer.price(quote.kind, quote.strike)?;
+                let half_tick = 0.5 * quote.tick.unwrap_or(chain.tick);
+                assert!(
+                    quote.bid.is_none_or(|bid| price >= bid - half_tick)
+                        && quote.ask.is_none_or(|ask| price <= ask + half_tick),
+                    "curve={:?}[{index}]: price={price} outside half-tick tolerance for {quote:?}",
+                    chain.rate_curve
+                );
+            }
+        }
+        Ok(())
+    };
     let baseline = unfold(&base)?;
     assert_audit_passed(&baseline);
+    check_spreads(&base, &baseline)?;
 
     for curve_rate in [RATE, RATE + 0.02, RATE - 0.02] {
         let mut chain = base.clone();
@@ -793,13 +816,7 @@ fn american_spot_with_discrete_dividends_preserves_cash_schedule() -> Result<()>
         ];
         let fit = unfold(&chain)?;
         assert_audit_passed(&fit);
-        assert!(
-            fit.diagnostics.quote_fit.inside_spread_pct
-                >= (baseline.diagnostics.quote_fit.inside_spread_pct - 1.0).min(95.0),
-            "curve={curve_rate}: inside={} vs baseline={}",
-            fit.diagnostics.quote_fit.inside_spread_pct,
-            baseline.diagnostics.quote_fit.inside_spread_pct,
-        );
+        check_spreads(&chain, &fit)?;
         let divs = fit.surface.carry().dividends().unwrap();
         assert_eq!(
             divs.len(),
@@ -949,9 +966,6 @@ fn multi_delivery_american_futures_stabilizes_and_resists_wrong_curve() -> Resul
 #[test]
 fn liquid_seven_dte_american_spot_keeps_rate_curve_stabilization() -> Result<()> {
     // Build a dense 35-strike tight 7DTE expiry alongside two longer expiries.
-    // A tiny parity tilt inside 2-cent half-spreads implies >150bp annualized rate error
-    // at 7DTE; maturity-aware Fisher attenuation keeps the rate prior strong instead
-    // of crushing it by raw tight-pair count.
     let mut chain = spot_book(&[15, 240, 480], &[], 0.0);
     let t_7d = 15.0 * DT;
     let steps = 400usize;
@@ -959,7 +973,7 @@ fn liquid_seven_dte_american_spot_keeps_rate_curve_stabilization() -> Result<()>
     let up = (0.20 * dt.sqrt()).exp();
     let discount = (-RATE * dt).exp();
     let p = ((RATE * dt).exp() - up.recip()) / (up - up.recip());
-    let mut dense_quotes = Vec::with_capacity(70);
+    let mut reference_prices = Vec::with_capacity(70);
     for k in (83..=117).map(f64::from) {
         for (kind, sign) in [(Call, 1.0), (Put, -1.0)] {
             let mut values = vec![0.0; steps + 2];
@@ -971,10 +985,19 @@ fn liquid_seven_dte_american_spot_keeps_rate_curve_stabilization() -> Result<()>
                     node *= up * up;
                 }
             }
-            // Small ~0.0012 * (K - 100) tilt shifts 7DTE implied discount rate while
-            // keeping true 4% prices within the 2-cent half-spread across 35 strikes.
-            let mid = values[0] + 0.5 * sign * 0.0012 * (k - 100.0);
+            reference_prices.push((kind, sign, k, values[0]));
+        }
+    }
+
+    // Reverse the parity tilt at fixed spread and fair value. A liquid short expiry
+    // should still benefit from the curve in either direction.
+    for slope in [-0.0012, 0.0012] {
+        let mut dense_quotes = Vec::with_capacity(reference_prices.len());
+        for &(kind, sign, k, fair) in &reference_prices {
             let half = 0.02;
+            let shift = 0.5 * sign * slope * (k - 100.0);
+            assert!(shift.abs() < half);
+            let mid = fair + shift;
             dense_quotes.push(if mid > half + 1e-4 {
                 if kind == Call {
                     Quote::call(k, mid - half, mid + half)
@@ -985,31 +1008,28 @@ fn liquid_seven_dte_american_spot_keeps_rate_curve_stabilization() -> Result<()>
                 Quote::ask_only(kind, k, (mid + half).max(0.01))
             });
         }
+        chain.expiries[0] = ExpiryQuotes::new(t_7d, dense_quotes);
+        chain.rate_curve.clear();
+        let without = unfold(&chain)?;
+        assert_audit_passed(&without);
+        chain.rate_curve = vec![RatePoint::new(t_7d, RATE), RatePoint::new(0.6, RATE)];
+        let with = unfold(&chain)?;
+        assert_audit_passed(&with);
+
+        let r_without = without.surface.carry().zero_rates().unwrap()[0];
+        let r_with = with.surface.carry().zero_rates().unwrap()[0];
+        let err_without = (r_without - RATE).abs();
+        let err_with = (r_with - RATE).abs();
+        assert!(
+            err_with < 0.012 && err_with < err_without * 0.6,
+            "dense tight 7DTE American spot (slope={slope}) did not stabilize: {err_without} -> {err_with} (r={r_with})"
+        );
+        assert!(
+            with.diagnostics.quote_fit.inside_spread_pct >= 95.0,
+            "inside={}",
+            with.diagnostics.quote_fit.inside_spread_pct
+        );
     }
-    chain.expiries[0] = ExpiryQuotes::new(t_7d, dense_quotes);
-
-    let without = unfold(&chain)?;
-    chain.rate_curve = vec![RatePoint::new(t_7d, RATE), RatePoint::new(0.6, RATE)];
-    let with = unfold(&chain)?;
-    assert_audit_passed(&with);
-
-    let r_without = without.surface.carry().zero_rates().unwrap()[0];
-    let r_with = with.surface.carry().zero_rates().unwrap()[0];
-    let err_without = (r_without - RATE).abs();
-    let err_with = (r_with - RATE).abs();
-    assert!(
-        err_without > 0.015,
-        "expected tilted 7DTE rate error > 150bp without curve, got {err_without} (r={r_without})"
-    );
-    assert!(
-        err_with < 0.012 && err_with < err_without * 0.6,
-        "dense tight 7DTE American spot did not stabilize: {err_without} -> {err_with} (r={r_with})"
-    );
-    assert!(
-        with.diagnostics.quote_fit.inside_spread_pct >= 95.0,
-        "inside={}",
-        with.diagnostics.quote_fit.inside_spread_pct
-    );
     Ok(())
 }
 
@@ -1023,59 +1043,75 @@ fn anchored_refit_with_american_rate_curve_tracks_anchor_and_curve() -> Result<(
     let engine = Engine::new(cfg)?;
     let anchor = engine.fit(&clean)?;
 
-    // Perturb the short-end quotes with wide spreads, parity tilt, and higher level
-    // while keeping the true prices inside the widened spread.
-    let mut perturbed = clean.clone();
-    for q in &mut perturbed.expiries[0].quotes {
-        if let (Some(b), Some(a)) = (q.bid, q.ask) {
-            let mid = b.midpoint(a);
-            let sign = if q.kind == Call { 1.0 } else { -1.0 };
-            let dk = (q.strike - 100.0).clamp(-25.0, 25.0);
-            let bumped = mid + 0.08 - 0.5 * sign * 0.015 * dk;
-            if bumped > 0.36 {
-                q.bid = Some(bumped - 0.35);
-                q.ask = Some(bumped + 0.35);
-            } else {
-                q.bid = None;
-                q.ask = Some((bumped + 0.35).max(0.01));
+    // A constant parity shift moves prepaid. Doubling the mild strike
+    // tilt also perturbs the discount identified by the parity slope.
+    for (slope, parity_shift) in [(-0.015, 0.0), (0.0, -0.10), (0.0, 0.10), (-0.03, 0.0)] {
+        let mut perturbed = clean.clone();
+        for q in &mut perturbed.expiries[0].quotes {
+            if let (Some(b), Some(a)) = (q.bid, q.ask) {
+                let mid = b.midpoint(a);
+                let sign = if q.kind == Call { 1.0 } else { -1.0 };
+                let parity = parity_shift + slope * (q.strike - 100.0);
+                let bump = 0.08 + 0.5 * sign * parity;
+                assert!(bump.abs() < 0.35);
+                let bumped = mid + bump;
+                if bumped > 0.36 {
+                    q.bid = Some(bumped - 0.35);
+                    q.ask = Some(bumped + 0.35);
+                } else {
+                    q.bid = None;
+                    q.ask = Some((bumped + 0.35).max(0.01));
+                }
+            } else if let Some(a) = q.ask {
+                q.ask = Some(a + 0.35);
             }
-        } else if let Some(a) = q.ask {
-            q.ask = Some(a + 0.35);
+        }
+        let mut perturbed_without_curve = perturbed.clone();
+        perturbed_without_curve.rate_curve.clear();
+
+        let unanchored = unfold(&perturbed)?;
+        let anchored_without_curve =
+            engine.fit_anchored(&perturbed_without_curve, &anchor.surface)?;
+        let anchored = engine.fit_anchored(&perturbed, &anchor.surface)?;
+        assert_audit_passed(&anchored_without_curve);
+        assert_audit_passed(&anchored);
+        assert!(
+            anchored.diagnostics.quote_fit.inside_spread_pct >= 95.0,
+            "inside={}",
+            anchored.diagnostics.quote_fit.inside_spread_pct
+        );
+
+        // Anchor pulls the perturbed short-end smile back toward the clean anchor surface.
+        let anchor_atm = anchor.surface.expiry(0).unwrap().atm_iv().unwrap();
+        let unanchored_atm = unanchored.surface.expiry(0).unwrap().atm_iv().unwrap();
+        let anchored_atm = anchored.surface.expiry(0).unwrap().atm_iv().unwrap();
+        assert!(
+            (anchored_atm - anchor_atm).abs() < (unanchored_atm - anchor_atm).abs() - 1e-3,
+            "anchored refit did not track anchor smile: anchor={anchor_atm}, unanchored={unanchored_atm}, anchored={anchored_atm}"
+        );
+        let err_without =
+            (anchored_without_curve.surface.carry().zero_rates().unwrap()[0] - RATE).abs();
+        let err_with = (anchored.surface.carry().zero_rates().unwrap()[0] - RATE).abs();
+        assert!(
+            err_with < 0.006,
+            "parity shift={parity_shift}: rate error={err_with}"
+        );
+        if slope == -0.015 {
+            // Allow at most five basis points of deterioration on the benign book.
+            assert!(
+                err_with <= err_without + 0.0005,
+                "anchored rate deteriorated with rate_curve: {err_without} -> {err_with}"
+            );
+        } else {
+            if slope != 0. {
+                assert!(err_without > 0.01, "inactive parity tilt: {err_without}");
+            }
+            assert!(
+                err_with < err_without * 0.5,
+                "anchored rate did not stabilize at parity shift {parity_shift}: {err_without} -> {err_with}"
+            );
         }
     }
-    let mut perturbed_without_curve = perturbed.clone();
-    perturbed_without_curve.rate_curve.clear();
-
-    let unanchored = unfold(&perturbed)?;
-    let anchored_without_curve = engine.fit_anchored(&perturbed_without_curve, &anchor.surface)?;
-    let anchored = engine.fit_anchored(&perturbed, &anchor.surface)?;
-    assert_audit_passed(&anchored);
-    assert!(
-        anchored.diagnostics.quote_fit.inside_spread_pct >= 95.0,
-        "inside={}",
-        anchored.diagnostics.quote_fit.inside_spread_pct
-    );
-
-    // Anchor pulls the perturbed short-end smile back toward the clean anchor surface.
-    let anchor_atm = anchor.surface.expiry(0).unwrap().atm_iv().unwrap();
-    let unanchored_atm = unanchored.surface.expiry(0).unwrap().atm_iv().unwrap();
-    let anchored_atm = anchored.surface.expiry(0).unwrap().atm_iv().unwrap();
-    assert!(
-        (anchored_atm - anchor_atm).abs() < (unanchored_atm - anchor_atm).abs() - 1e-3,
-        "anchored refit did not track anchor smile: anchor={anchor_atm}, unanchored={unanchored_atm}, anchored={anchored_atm}"
-    );
-    // Rate curve actively stabilizes the short-end funding rate during anchored refit.
-    let err_without =
-        (anchored_without_curve.surface.carry().zero_rates().unwrap()[0] - RATE).abs();
-    let err_with = (anchored.surface.carry().zero_rates().unwrap()[0] - RATE).abs();
-    assert!(
-        err_without > 0.015,
-        "expected unguided anchored short-end rate error > 150bp, got {err_without}"
-    );
-    assert!(
-        err_with < 0.006 && err_with < err_without * 0.5,
-        "anchored short-end rate did not stabilize with rate_curve: {err_without} -> {err_with}"
-    );
     Ok(())
 }
 

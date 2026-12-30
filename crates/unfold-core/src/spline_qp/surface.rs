@@ -69,9 +69,28 @@ pub struct Surface {
 
 /// Calendar time and cumulative ATM variance from the valuation date.
 #[derive(Debug, Clone, Default)]
-pub(crate) struct TreeClock {
-    pub(crate) times: Vec<f64>,
-    pub(crate) variances: Vec<f64>,
+struct TreeClock {
+    times: Vec<f64>,
+    variances: Vec<f64>,
+}
+
+impl TreeClock {
+    /// Bound the spot variance rate relative to the median annualized variance.
+    fn bound_spot_rates(&mut self) {
+        let mut rates: Vec<_> = self.variances[1..]
+            .iter()
+            .zip(&self.times[1..])
+            .map(|(&v, &t)| v / t.max(1e-8))
+            .collect();
+        let reference = median(&mut rates).max(1e-4);
+        for (i, times) in self.times.windows(2).enumerate() {
+            let dt = (times[1] - times[0]).max(1e-9);
+            let start = self.variances[i];
+            let increment = self.variances[i + 1] - start;
+            self.variances[i + 1] =
+                start + increment.clamp(0.25 * reference * dt, 3.5 * reference * dt);
+        }
+    }
 }
 
 /// A fixed pair of previous slices and their ATM variance interpolation weight.
@@ -230,38 +249,32 @@ impl Surface {
     /// The anchor interpolates in increasing ATM variance. If inversion
     /// fails, use the reference width. This never enters strict IV queries.
     fn increasing_atm_variances(&self, indices: impl Iterator<Item = usize>) -> Vec<f64> {
-        Self::increasing_variances(self.shifted_variances(indices, None))
+        self.increasing_variances(indices, None, None).collect()
     }
 
-    fn increasing_variances(values: impl Iterator<Item = f64>) -> Vec<f64> {
-        let mut variances = Vec::with_capacity(values.size_hint().0);
-        for variance in values {
-            variances.push(match variances.last() {
-                Some(&last) if variance <= last => last + 1e-9,
-                _ => variance,
-            });
-        }
-        variances
-    }
-
-    fn shifted_variances(
+    fn increasing_variances(
         &self,
         indices: impl Iterator<Item = usize>,
         shift: Option<(usize, NormalizedCall)>,
+        origin: Option<f64>,
     ) -> impl Iterator<Item = f64> {
-        indices.map(move |j| {
+        indices.scan(origin, move |previous, j| {
             let t = self.maturities()[j];
-            let call = self.curve(j).normalized_call(1.0);
             let call = match shift {
                 Some((i, shifted)) if j == i => shifted,
-                _ => call,
+                _ => self.curve(j).normalized_call(1.0),
             };
             let iv = implied_vol_from_normalized_call(1.0, call, t);
-            if iv.is_finite() {
+            let value = if iv.is_finite() {
                 iv * iv * t
             } else {
                 self.widths[j].powi(2)
-            }
+            };
+            *previous = Some(match *previous {
+                Some(last) if value <= last => last + 1e-9,
+                _ => value,
+            });
+            *previous
         })
     }
 
@@ -289,33 +302,16 @@ impl Surface {
         let times = std::iter::once(0.0)
             .chain(indices.iter().map(|&j| self.maturities()[j]))
             .collect::<Vec<_>>();
-        let variances = self.shifted_variances(indices.iter().copied(), shift);
-        if self.spec.is_futures() {
-            // A flat segment can put an entire expiry inside the analytic last step.
-            let variances = Self::increasing_variances(std::iter::once(0.0).chain(variances));
-            return TreeClock { times, variances };
+        // Shared futures include the fixed origin in the monotonicity pass.
+        let origin = self.spec.is_futures().then_some(0.);
+        let mut variances = Vec::with_capacity(times.len());
+        variances.push(0.);
+        variances.extend(self.increasing_variances(indices.iter().copied(), shift, origin));
+        let mut clock = TreeClock { times, variances };
+        if !self.spec.is_futures() {
+            clock.bound_spot_rates();
         }
-
-        // Bound the spot variance rate relative to the median annualized variance.
-        let variances = Self::increasing_variances(variances);
-        let mut rates: Vec<_> = variances
-            .iter()
-            .zip(&times[1..])
-            .map(|(&variance, &t)| variance / t.max(1e-8))
-            .collect();
-        let reference = median(&mut rates).max(1e-4);
-        let mut bounded = vec![0.0; times.len()];
-        for (j, times) in times.windows(2).enumerate() {
-            let dt = (times[1] - times[0]).max(1e-9);
-            let previous = bounded[j];
-            let increment = variances[j] - previous;
-            bounded[j + 1] =
-                previous + increment.clamp(0.25 * reference * dt, 3.50 * reference * dt);
-        }
-        TreeClock {
-            times,
-            variances: bounded,
-        }
+        clock
     }
 
     fn match_tail_volatility(&mut self) {
@@ -500,6 +496,12 @@ impl Surface {
             iv_tail
         };
         blend * spline_iv + (1.0 - blend) * iv_tail
+    }
+
+    pub(super) fn shares_tree_clock(&self, j: usize) -> bool {
+        let group = self.carry.calendar.group_of(j);
+        // A shared clock has at least two expiries in addition to the origin.
+        self.tree_clocks[group.id().index()].times.len() > 2
     }
 
     pub(crate) fn delivery_tree_times(&self, group: DeliveryGroupId) -> &[f64] {

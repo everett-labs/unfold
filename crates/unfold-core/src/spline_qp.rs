@@ -55,6 +55,7 @@ use crate::engine::SolverStatus;
 use crate::error::Result;
 use crate::error::ResultContextExt;
 use crate::error::UnfoldError;
+use crate::expiry::CalendarPrice;
 use crate::expiry::CalendarPricers;
 use crate::validation::non_negative;
 use crate::validation::positive;
@@ -179,6 +180,21 @@ struct FixedStrike {
     strike_bits: u64,
 }
 
+struct Inversion {
+    pair: DeliveryPair,
+    kind: OptionKind,
+    strike: f64,
+    near: CalendarPrice,
+    far: CalendarPrice,
+}
+
+struct CalendarCheck<'a> {
+    tolerance: f64,
+    pricers: Vec<CalendarPricers<'a>>,
+    violations: Vec<Inversion>,
+    cache: TerminalPrices,
+}
+
 // Remove the common premium before scaling so a small correction survives
 // even when it is below the spacing of representable prices at that premium.
 fn coupled_cut(row: Row, solution: &[f64], gap: f64, tolerance: f64, tick: f64) -> Option<Row> {
@@ -191,6 +207,7 @@ fn coupled_cut(row: Row, solution: &[f64], gap: f64, tolerance: f64, tick: f64) 
 }
 
 pub(crate) struct Probe<'a> {
+    listed: Vec<BTreeSet<u64>>,
     chain: &'a PreparedChain<'a>,
     carry: &'a CarryCurve,
     ticks: Vec<f64>,
@@ -264,7 +281,18 @@ impl<'a> Probe<'a> {
             Ok((basis.solve(&x), *tick))
         })?;
         let (curves, ticks) = fitted.into_iter().unzip();
+        let listed = chain
+            .expiries
+            .iter()
+            .map(|expiry| {
+                chain.rows[expiry.rows.clone()]
+                    .iter()
+                    .map(|q| q.strike.to_bits())
+                    .collect::<BTreeSet<_>>()
+            })
+            .collect::<Vec<_>>();
         Ok(Self {
+            listed,
             chain,
             carry,
             ticks,
@@ -599,7 +627,7 @@ impl<'a> Probe<'a> {
             let Some(active) = step.as_deref() else {
                 return Ok((candidate, status, TerminalPrices::default()));
             };
-            if cfg.max_cal_refinements == 0 || candidate.carry().calendar.pairs().is_empty() {
+            if !self.checks_fixed_strikes(&candidate) {
                 return Ok((candidate, status, TerminalPrices::default()));
             }
             let iterate = (active, solution.as_slice());
@@ -620,14 +648,17 @@ impl<'a> Probe<'a> {
         ))
     }
 
-    fn fixed_strike_cuts(
+    fn checks_fixed_strikes(&self, candidate: &Surface) -> bool {
+        self.cfg.max_cal_refinements > 0 && !candidate.carry().calendar.pairs().is_empty()
+    }
+
+    // Verification owns all candidate trees. A speculative check cannot
+    // add cuts, update repetition history or pollute another surface's cache.
+    fn check_calendar<'s>(
         &self,
-        qp: &mut Qp,
-        bases: &[Basis],
-        candidate: &Surface,
-        (step, solution): (&direct::Step<'_>, &[f64]),
-        history: &mut HashSet<FixedStrike>,
-    ) -> Result<(usize, TerminalPrices)> {
+        candidate: &'s Surface,
+        step: &direct::Step<'_>,
+    ) -> Result<CalendarCheck<'s>> {
         let carry = candidate.carry();
         // Match the audit, which covers every listed contract on both rights.
         let pairs = carry.calendar.pairs();
@@ -637,17 +668,7 @@ impl<'a> Probe<'a> {
             .enumerate()
             .map(|(j, expiry)| CalendarPricers::new(expiry).at_expiries([self.input_index(j)]))
             .collect::<Result<Vec<_>>>()?;
-        let listed = self
-            .chain
-            .expiries
-            .iter()
-            .map(|expiry| {
-                self.chain.rows[expiry.rows.clone()]
-                    .iter()
-                    .map(|q| q.strike.to_bits())
-                    .collect::<BTreeSet<_>>()
-            })
-            .collect::<Vec<_>>();
+        let listed = &self.listed;
         let checks = self.chain.map_indices(pairs.len(), |index| {
             let pair = pairs[index];
             let (i, j) = (pair.earlier(), pair.later());
@@ -656,98 +677,141 @@ impl<'a> Probe<'a> {
             for &bits in listed[i].intersection(&listed[j]) {
                 let k = f64::from_bits(bits);
                 for kind in [OptionKind::Call, OptionKind::Put] {
-                    let (near, far) = pricers[i]
+                    let Some((near, far)) = pricers[i]
                         .compare(&pricers[j], kind, k, tolerance, 0., Some(&mut cache))
-                        .at_expiries([self.input_index(i), self.input_index(j)])?;
+                        .at_expiries([self.input_index(i), self.input_index(j)])?
+                    else {
+                        continue;
+                    };
                     if near.value() - far.value() > tolerance {
-                        violations.push((kind, k, near, far));
+                        violations.push(Inversion {
+                            pair,
+                            kind,
+                            strike: k,
+                            near,
+                            far,
+                        });
                     }
                 }
             }
             Ok((violations, cache))
         })?;
         let mut cache = TerminalPrices::default();
-        let cuts = checks.iter().map(|(v, _)| v.len()).sum::<usize>();
-        let broad = step.refresh_calendar() && cuts > 2 * pairs.len();
-        let mut coupled = Vec::new();
-        for (&pair, (violations, prices)) in pairs.iter().zip(checks) {
+        let mut violations = Vec::new();
+        for (inversions, prices) in checks {
             cache.merge(prices);
-            let (i, j) = (pair.earlier(), pair.later());
-            if violations.is_empty() {
-                continue;
-            }
+            violations.extend(inversions);
+        }
+        Ok(CalendarCheck {
+            tolerance,
+            pricers,
+            violations,
+            cache,
+        })
+    }
 
+    fn fixed_strike_cuts(
+        &self,
+        qp: &mut Qp,
+        bases: &[Basis],
+        candidate: &Surface,
+        (step, solution): (&direct::Step<'_>, &[f64]),
+        history: &mut HashSet<FixedStrike>,
+    ) -> Result<(usize, TerminalPrices)> {
+        let carry = candidate.carry();
+        let CalendarCheck {
+            tolerance,
+            pricers,
+            violations,
+            cache,
+        } = self.check_calendar(candidate, step)?;
+        let cuts = violations.len();
+        let broad = step.refresh_calendar() && cuts > 2 * carry.calendar.pairs().len();
+        let mut coupled = Vec::new();
+        for Inversion {
+            pair,
+            kind,
+            strike: k,
+            near,
+            far,
+        } in violations
+        {
+            let (i, j) = (pair.earlier(), pair.later());
             let tick = self.ticks[i].min(self.ticks[j]);
-            for (kind, k, near, far) in violations {
-                let gap = near.value() - far.value();
-                // A shrinking gap can still outlast the refinement budget.
-                // Rebuild the coupled tangent on every repeat of this contract.
-                let repeated = !history.insert(FixedStrike {
-                    earlier: i,
-                    later: j,
-                    kind,
-                    strike_bits: k.to_bits(),
-                });
-                let refresh = broad || repeated;
-                let local = (!refresh).then_some(step);
-                if let Some(row) = local.and_then(|s| s.calendar_move(i, j, kind, k)) {
-                    let movement = row.eval(solution);
-                    if movement > 0. {
-                        let rhs = (movement - gap).max(0.) / tick;
-                        qp.le(row * (1. / tick), Row::constant(rhs));
-                        continue;
-                    }
-                }
-                // A change in the European price also changes the exercise
-                // premium. Estimate that response over the gap to close.
-                let slope = |index: usize, price| -> Result<_> {
-                    let expiry = [self.input_index(index)];
-                    pricers[index]
-                        .slope(kind, k, price, gap)
-                        .at_expiries(expiry)
-                };
-                let (a, b) = (slope(i, near)?, slope(j, far)?);
-                let missing = a.is_none() || b.is_none();
-                let (a, b) = (a.unwrap_or_default(), b.unwrap_or_default());
-                if refresh || missing || (a == 0. && b == 0.) {
-                    let mut row = Row::default();
-                    if a != 0. {
-                        row = bases[i].call(k / carry.f[i]) * (carry.a[i] * a);
-                    }
-                    if b != 0. {
-                        row = row - bases[j].call(k / carry.f[j]) * (carry.a[j] * b);
-                    }
-                    coupled.push((row, pair, kind, k, gap));
+            let gap = near.value() - far.value();
+            // A shrinking gap can still outlast the refinement budget.
+            // Rebuild the coupled tangent on every repeat of this contract.
+            let repeated = !history.insert(FixedStrike {
+                earlier: i,
+                later: j,
+                kind,
+                strike_bits: k.to_bits(),
+            });
+            let local = step.calendar_move(i, j, kind, k);
+            // On a certified spot surface an unselected right has no quote
+            // tangent. Independent forward moves can invert it even with
+            // unchanged smiles, so include carry on the first cut.
+            let refresh = broad
+                || repeated
+                || (local.is_none() && !self.chain.spec.is_futures() && !step.refresh_calendar());
+            if let Some(row) = local.filter(|_| !refresh) {
+                let movement = row.eval(solution);
+                if movement > 0. {
+                    let rhs = (movement - gap).max(0.) / tick;
+                    qp.le(row * (1. / tick), Row::constant(rhs));
                     continue;
                 }
-                let movement = |j: usize, slope: f64| {
-                    let x = k / carry.f[j];
-                    (bases[j].call(x) - Row::constant(candidate.curve(j).call(x)))
-                        * (carry.a[j] * slope / tick)
-                };
-                let diff = movement(i, a) - movement(j, b);
-                let origin = diff.constant_term();
-                // Keep the accepted iterate (x = 0) feasible when the smile step
-                // moved near - far up by less than the full gap, matching Branch 1.
-                // When origin >= 0 (e.g. an uncertified initial pilot), keep the
-                // pure-smile clearance cut and escalate on recurrence.
-                let rhs = if origin < 0. {
-                    (-gap / tick).max(origin)
-                } else {
-                    -gap / tick
-                };
-                qp.le(diff, Row::constant(rhs));
             }
+            // A change in the European price also changes the exercise
+            // premium. Estimate that response over the gap to close.
+            let slope = |index: usize, price| -> Result<_> {
+                let expiry = [self.input_index(index)];
+                pricers[index]
+                    .slope(kind, k, price, gap)
+                    .at_expiries(expiry)
+            };
+            let (a, b) = (slope(i, near)?, slope(j, far)?);
+            let missing = a.is_none() || b.is_none();
+            let (a, b) = (a.unwrap_or_default(), b.unwrap_or_default());
+            if refresh || missing || (a == 0. && b == 0.) {
+                let mut row = Row::default();
+                if a != 0. {
+                    row = bases[i].call(k / carry.f[i]) * (carry.a[i] * a);
+                }
+                if b != 0. {
+                    row = row - bases[j].call(k / carry.f[j]) * (carry.a[j] * b);
+                }
+                coupled.push((row, pair, kind, k, near, far));
+                continue;
+            }
+            let movement = |j: usize, slope: f64| {
+                let x = k / carry.f[j];
+                (bases[j].call(x) - Row::constant(candidate.curve(j).call(x)))
+                    * (carry.a[j] * slope / tick)
+            };
+            let diff = movement(i, a) - movement(j, b);
+            let origin = diff.constant_term();
+            // Keep the accepted iterate (x = 0) feasible when the smile step
+            // moved near - far up by less than the full gap, matching Branch 1.
+            // When origin >= 0 (e.g. an uncertified initial pilot), keep the
+            // pure-smile clearance cut and escalate on recurrence.
+            let rhs = if origin < 0. {
+                (-gap / tick).max(origin)
+            } else {
+                -gap / tick
+            };
+            qp.le(diff, Row::constant(rhs));
         }
         if !coupled.is_empty() {
             let columns = step.calendar_columns(candidate, bases)?;
             // Reuse each shifted pricer across strikes and delivery pairs.
             let mut shifted = BTreeMap::new();
-            for (mut row, pair, kind, k, gap) in coupled {
+            for (mut row, pair, kind, k, near, far) in coupled {
+                let gap = near.value() - far.value();
                 let (i, j) = (pair.earlier(), pair.later());
                 let tick = self.ticks[i].min(self.ticks[j]);
                 for (col, (direction, surface)) in columns.iter().enumerate() {
-                    let mut leg = |expiry| -> Result<f64> {
+                    let mut leg = |expiry, price: CalendarPrice| -> Result<f64> {
                         let index = [self.input_index(expiry)];
                         let pricer = match shifted.entry((col, expiry)) {
                             Entry::Occupied(e) => e.into_mut(),
@@ -756,9 +820,9 @@ impl<'a> Probe<'a> {
                                 e.insert(CalendarPricers::new(slice).at_expiries(index)?)
                             }
                         };
-                        Ok(pricer.refined(kind, k, None).at_expiries(index)?.value())
+                        Ok(price.shifted(pricer, kind, k).at_expiries(index)?.value())
                     };
-                    let dg = leg(i)? - leg(j)? - gap;
+                    let dg = leg(i, near)? - leg(j, far)? - gap;
                     if dg.abs() > tick * 1e-9 {
                         row = row + direction.clone() * dg;
                     }

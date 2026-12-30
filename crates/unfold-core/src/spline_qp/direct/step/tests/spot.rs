@@ -148,6 +148,97 @@ fn middle_move(mut step: Step<'_>, dh: f64, dd: f64) -> Result<(CarryCurve, f64)
 }
 
 #[test]
+fn common_discount_matches_a_parallel_rate_shift_at_fixed_prepaid() -> Result<()> {
+    let (input, reference) = fixture()?;
+    let chain = input.prepare()?;
+    let at = reference.carry();
+    let probe = fit(&chain, at, &CONFIG)?;
+    let quotes = spot_step(&probe, &reference, SUPPORT).prepare(&mut Qp::default())?;
+    let shifted = |rate: f64| -> Result<_> {
+        let mut raw = DecodedCarry::from_curve(at);
+        for (i, &t) in at.times.iter().enumerate() {
+            raw.discount[i] *= (-rate * t).exp();
+            raw.forward[i] = at.a[i] / raw.discount[i];
+        }
+        Ok(reference.clone().with_carry(raw.trial(at, &chain)?))
+    };
+    let h = 1e-6;
+    let (up, down) = (shifted(h)?, shifted(-h)?);
+    for (j, kind, strike) in [(1, Call, 90.), (2, Put, 110.), (2, Call, 100.)] {
+        let q = quotes[j]
+            .iter()
+            .find(|q| q.row.kind == kind && q.row.strike == strike)
+            .unwrap();
+        let price = |s: &Surface| s.expiry(j).unwrap().pricer().price(kind, strike);
+        let rate_slope = (price(&up)? - price(&down)?) / (2. * h);
+        assert_abs_diff_eq!(
+            -at.times[j] * at.d[j] * q.common_dd,
+            rate_slope,
+            epsilon = 1e-5
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn spot_discount_information_projects_out_the_terminal_forward() -> Result<()> {
+    let (input, reference) = fixture()?;
+    let chain = input.prepare()?;
+    let at = reference.carry();
+    let probe = fit(&chain, at, &CONFIG)?;
+    let mut quotes = spot_step(&probe, &reference, SUPPORT).prepare(&mut Qp::default())?;
+    let rows = &mut quotes[2];
+    let (local, common) = expiry_discount_information(rows, 0.);
+    assert!(local > 0. && common > 0., "information {local}, {common}");
+    for q in rows.iter_mut() {
+        let shift = at.f[2] / at.d[2] * q.df;
+        q.local_dd -= shift;
+        q.common_dd -= shift;
+    }
+    let (a, b) = expiry_discount_information(rows, 0.);
+    approx::assert_relative_eq!(a, local, max_relative = 1e-12);
+    approx::assert_relative_eq!(b, common, max_relative = 1e-12);
+    Ok(())
+}
+
+#[test]
+fn earlier_put_exercise_identifies_funding_without_a_terminal_discount() -> Result<()> {
+    let (input, reference) = fixture_with_cash(0.)?;
+    let chain = input.prepare()?;
+    let mut raw = DecodedCarry::from_curve(reference.carry());
+    // The deep puts are exercised at the prepaid trough, before the
+    // terminal discount can affect the payoff.
+    raw.forward[0] = 85.;
+    let carry = raw.trial(reference.carry(), &chain)?;
+    let current = reference
+        .with_carry(carry)
+        .shift_clock(0, NormalizedCall::new(0.01));
+    let at = current.carry();
+    let probe = fit(&chain, at, &CONFIG)?;
+    let mut quotes = spot_step(&probe, &current, ACTIVE).prepare(&mut Qp::default())?;
+    let rows = &mut quotes[1];
+    rows.retain(|q| q.row.strike >= 115.);
+    assert_eq!(rows.len(), 4);
+    let (local, common) = expiry_discount_information(rows, 0.);
+    let scale = (at.times[1] * at.d[1] * RATE_DEADBAND).powi(2);
+    assert!(
+        common * scale > 1. && local * scale < 1.,
+        "information {local}, {common}"
+    );
+    for strike in [115., 120.] {
+        let put = rows
+            .iter()
+            .find(|q| q.row.kind == Put && q.row.strike == strike)
+            .unwrap();
+        let exercise = at.d[0] * (strike - at.f[0]);
+        assert_abs_diff_eq!(put.value, exercise, epsilon = TICK);
+        let expected = at.times[0] * strike * at.d[0] / (at.times[1] * at.d[1]);
+        assert_abs_diff_eq!(put.common_dd, expected, epsilon = TICK);
+    }
+    Ok(())
+}
+
+#[test]
 fn selection_has_zero_round_trip_cost_across_cash_publication() -> Result<()> {
     let (input, reference) = fixture()?;
     let listed = input.prepare()?;
@@ -217,10 +308,10 @@ fn debias_removes_stale_cash_without_shrinking_the_supported_event() -> Result<(
         target.trial(&chain, 100., f, d, vec![0., pv, stale])
     };
     let current = reference.clone().with_carry(with_cash(2.45, 1.5)?);
-    let run = |fixed_prior: Option<f64>, stale, mode| -> Result<_> {
+    let run = |current: &Surface, fixed_prior: Option<f64>, stale, mode| -> Result<_> {
         let base = with_cash(fixed_prior.unwrap_or_default(), stale)?;
         let probe = fit(&chain, &base, &cfg)?;
-        let mut step = spot_step(&probe, &current, mode);
+        let mut step = spot_step(&probe, current, mode);
         step.bounds = if fixed_prior.is_some() {
             &bounds
         } else {
@@ -230,12 +321,16 @@ fn debias_removes_stale_cash_without_shrinking_the_supported_event() -> Result<(
         let (x, _) = qp.solve(cfg.spline.solver_tol)?;
         let carry = step.decode(&x)?;
         if fixed_prior.is_none() {
-            return Ok((carry, step.model.change));
+            return Ok((carry, step.model.change, None));
         }
         let curves = bases.iter().map(|b| b.solve(&x)).collect();
         let trial = make(SplineSolution::new(curves, &probe.observations), carry);
         let (change, _) = step.verify(&trial, &mut TerminalPrices::default())?;
-        assert!(step.model.predicted < 0. && change < 0.);
+        assert!(
+            step.model.predicted < 0.,
+            "prediction {}",
+            step.model.predicted
+        );
         let loss = |s: &Surface| -> Result<f64> {
             let mut sum = 0.;
             let huber = |r: f64| {
@@ -259,7 +354,7 @@ fn debias_removes_stale_cash_without_shrinking_the_supported_event() -> Result<(
             let mut value = 0.1 * ((c.s0 - 100.) / TICK).powi(2);
             let delta = (h[1] - 2.5) / TICK;
             value += match mode {
-                Select { .. } => 0.002 * h[1] / TICK + 0.05 * delta * delta,
+                Select { .. } => 0.002 * h[1] / TICK + 0.0005 * delta * delta,
                 Debias(_) => 5e-6 * delta * delta,
             };
             let (mut prev, mut slope) = (c.s0, 0.);
@@ -277,23 +372,25 @@ fn debias_removes_stale_cash_without_shrinking_the_supported_event() -> Result<(
         };
         let reg = cost(trial.carry()) - cost(current.carry());
         assert_abs_diff_eq!(reg, step.model.change, epsilon = 1e-9);
-        // Both steps must improve repricing from the stale state. Their
-        // distinct priors and penalties need not rank one-step quote losses
-        // in the same order as recovery of the known cash payment.
-        let improvement = loss(&current)? - loss(&trial)?;
-        assert!(improvement > 0., "quote loss improvement {improvement}");
+        // Removing stale support is mandatory even if the first feasible
+        // step reprices worse. Check the exact loss accounting in both cases.
+        let improvement = loss(current)? - loss(&trial)?;
         assert_abs_diff_eq!(change, reg - improvement, epsilon = 1e-7);
-        Ok((trial.carry().clone(), step.model.change))
+        Ok((
+            trial.carry().clone(),
+            step.model.change,
+            Some((change, improvement)),
+        ))
     };
     // Free discounts with no adjacent support to mask a stale smoothing weight.
     let free = |stale| -> Result<_> {
-        let (c, reg) = run(None, stale, Debias(&[None; 3]))?;
+        let (c, reg, _) = run(&current, None, stale, Debias(&[None; 3]))?;
         Ok((c.d, c.f, c.s0, reg))
     };
     assert_eq!(free(1.5)?, free(0.)?);
     // Deliberately disagree with the active support.
-    let (a, reg) = run(Some(1.75), 1.5, SUPPORT)?;
-    let (b, clean_reg) = run(Some(1.75), 0., SUPPORT)?;
+    let (a, reg, _) = run(&current, Some(1.75), 1.5, SUPPORT)?;
+    let (b, clean_reg, _) = run(&current, Some(1.75), 0., SUPPORT)?;
     assert_eq!((a.s0, &a.f, &a.d, reg), (b.s0, &b.f, &b.d, clean_reg));
     let pv = a.dividend_pv_steps().unwrap();
     assert_eq!(pv, b.dividend_pv_steps().unwrap());
@@ -303,10 +400,32 @@ fn debias_removes_stale_cash_without_shrinking_the_supported_event() -> Result<(
         smoothed: &[false, true, false],
         continuous: true,
     };
-    let (sparse, _) = run(Some(2.5), 0., mode)?;
+    // Isolate shrinkage from the mandatory removal of the stale payment.
+    let clean = reference.clone().with_carry(with_cash(2.45, 0.)?);
+    let improve = |mode| -> Result<_> {
+        let (carry, _, losses) = run(&clean, Some(2.5), 0., mode)?;
+        let (change, improvement) = losses.unwrap();
+        assert!(
+            change < 0. && improvement > 0.,
+            "change {change}, improvement {improvement}"
+        );
+        Ok(carry)
+    };
+    // Reprice and relinearize after the initial correction: truncation
+    // error in a single tangent step can exceed the shrinkage itself.
+    let refine = |mode| -> Result<_> {
+        let first = reference.clone().with_carry(improve(mode)?);
+        Ok(run(&first, Some(2.5), 0., mode)?.0)
+    };
+    let debias = refine(SUPPORT)?;
+    let sparse = refine(mode)?;
     assert_eq!(sparse.raw_dividend_pv_steps().unwrap()[2], 0.);
     let selected = sparse.dividend_pv_steps().unwrap()[1];
-    assert!((pv[1] - 2.5).abs() < 2.5 - selected, "{pv:?} {selected}");
+    let polished = debias.dividend_pv_steps().unwrap()[1];
+    assert!(
+        (polished - 2.5).abs() < (selected - 2.5).abs(),
+        "{polished} {selected}"
+    );
     Ok(())
 }
 
@@ -769,8 +888,10 @@ fn dividend_prior_freezes_potential_and_matches_qp_objective() -> Result<()> {
     div_at_zero.le(Row::constant(0.0), dh_row.clone());
     div_at_x.le(dh_row.clone(), Row::constant(target_dh));
     div_at_x.le(Row::constant(target_dh), dh_row);
-    let x0 = div_at_zero.solve(cfg.spline.solver_tol)?.0;
-    let x1 = div_at_x.solve(cfg.spline.solver_tol)?.0;
+    // Resolve both constrained reference objectives more tightly than
+    // the tolerance on their difference.
+    let x0 = div_at_zero.solve(1e-12)?.0;
+    let x1 = div_at_x.solve(1e-12)?.0;
     let qp_div_delta = div_at_x.eval_objective(&x1) - div_at_zero.eval_objective(&x0);
     assert_abs_diff_eq!(qp_div_delta, predicted_div, epsilon = 1e-10);
 
@@ -837,5 +958,176 @@ fn dividend_prior_freezes_potential_and_matches_qp_objective() -> Result<()> {
     let frozen_cycle = step_a.exact_dividend_change(surface_b.carry())
         + step_b_frozen.exact_dividend_change(surface_a.carry());
     assert_abs_diff_eq!(frozen_cycle, 0.0, epsilon = 1e-12);
+    Ok(())
+}
+
+#[test]
+fn spot_extrapolation_measures_prepaid_and_dividend_slack_in_ticks() -> Result<()> {
+    let (input, reference) = fixture()?;
+    let chain = input.prepare()?;
+    let base = reference.carry();
+    let probe = fit(&chain, base, &CONFIG)?;
+    let tol = CONFIG.spline.solver_tol;
+    let room = 4. * tol * TICK;
+    let mut raw = DecodedCarry::from_curve(base);
+    raw.forward[0] = (raw.spot * CarryCurve::caps(TIMES[0]).0 - room) / raw.discount[0];
+    raw.payments[1] = room;
+    let current = reference.clone().with_carry(raw.trial(base, &chain)?);
+    let mut step = spot_step(&probe, &current, ACTIVE);
+    let mut qp = Qp::default();
+    step.variables(&mut qp)?;
+
+    // Each direction consumes half the available room. Doubling it is
+    // feasible, tripling it exceeds the allowance by one solver tolerance.
+    let mut forward = vec![0.; qp.num_vars()];
+    let mut dividend = forward.clone();
+    for &(var, col, scale) in &step.model.free_carry {
+        match var {
+            CarryVar::Forward(0) => forward[col] = room / (2. * base.d[0] * scale),
+            CarryVar::Payment(1) => dividend[col] = -room / (2. * scale),
+            _ => {}
+        }
+    }
+    for (name, direction) in [("prepaid", forward), ("dividend", dividend)] {
+        let limit = qp.max_extrapolation(&direction, tol);
+        assert!((2.0..3.0).contains(&limit), "{name} limit={limit}");
+    }
+    Ok(())
+}
+
+#[test]
+fn acceleration_rejects_only_the_candidate_with_a_listed_inversion() -> Result<()> {
+    let (input, reference) = fixture()?;
+    let base = reference.carry();
+    // Equal normalized smiles leave the front call calendar sensitive to
+    // F0. The last two expiries always share K=100. Only the second book
+    // also lists the vulnerable K=110 on the first two expiries.
+    let mut solution = reference.clone().into_solution();
+    solution.curves[0] = reference.curve(1).clone();
+    let target = make(solution, base.clone());
+    for shared in [false, true] {
+        let mut input = input.clone();
+        for q in &mut input.expiries[0].quotes {
+            if q.strike == 100. {
+                q.strike += 0.5;
+            }
+        }
+        for q in &mut input.expiries[1].quotes {
+            if q.strike != 100. && !(shared && q.strike == 110.) {
+                q.strike += 0.25;
+            }
+        }
+        for (expiry, slice) in input.expiries.iter_mut().zip(target.expiries()) {
+            let pricer = slice.pricer();
+            for q in &mut expiry.quotes {
+                let v = pricer.price(q.kind, q.strike)?;
+                q.bid = Some(v - TICK / 2.);
+                q.ask = Some(v + TICK / 2.);
+            }
+        }
+        let chain = input.prepare()?;
+        let probe = fit(&chain, base, &CONFIG)?;
+        let mut raw = DecodedCarry::from_curve(base);
+        raw.forward[0] -= 0.75;
+        let current = target.clone().with_carry(raw.trial(base, &chain)?);
+        let mut step = spot_step(&probe, &current, SUPPORT);
+        step.reliability = &[1e-5; ROWS];
+        let (qp, _) = build(&mut step)?;
+        // Isolate a quarter-unit forward move along the frozen model.
+        let mut x = vec![0.; qp.num_vars()];
+        for &(var, col, scale) in &step.model.free_carry {
+            if matches!(var, CarryVar::Forward(0)) {
+                x[col] = 0.25 / scale;
+            }
+        }
+        step.record_extrapolation(&qp, &x, CONFIG.spline.solver_tol);
+        let ordinary = current.clone().with_carry(step.decode(&x)?);
+        assert!(gaps(&ordinary, &[110.])?.is_empty());
+        let check = probe.check_calendar(&ordinary, &step)?;
+        assert!(check.violations.is_empty());
+        let mut trial =
+            Trial::verify(&step, (ordinary.clone(), SolverStatus::Solved, check.cache))?;
+        // The predicted improvement cannot exceed the initial linear
+        // decrease of a convex QP, even on an aligned outer step.
+        let slope = step.model.slope;
+        step.model.slope = trial.change * 0.5;
+        trial.accelerate(&step, &|_, _| panic!("inconsistent QP slope"), Some(2.));
+        step.model.slope = slope;
+        let before = trial.change;
+        let proposed = std::cell::OnceCell::new();
+        // The target is three quarter-unit steps away. Supply that aligned
+        // outer step so the calendar check sees the extrapolated candidate.
+        trial.accelerate(
+            &step,
+            &|s, c| {
+                let candidate = make(s, c);
+                assert!(proposed.set(candidate.clone()).is_ok());
+                candidate
+            },
+            Some(3.),
+        );
+        let candidate = proposed.get().expect("expected a secant step");
+        assert!(!gaps(candidate, &[110.])?.is_empty());
+        let accepted = &trial.candidate.surface;
+        if shared {
+            assert_eq!(accepted.carry().f, ordinary.carry().f);
+            assert_eq!(trial.change, before);
+        } else {
+            assert_eq!(accepted.carry().f, candidate.carry().f);
+            assert!(trial.change < before, "{} >= {before}", trial.change);
+        }
+        let cached = audit_american_calendar(
+            accepted,
+            Some(&chain),
+            step.calendar_tolerance(accepted.carry()),
+            Some(&mut trial.candidate.cache),
+        )?;
+        assert_eq!(cached.passed, Some(true), "{cached:?}");
+        let audit = crate::audit_surface(accepted, Some(&input), 1e-4, 0.)?;
+        assert!(audit.passed, "{audit:?}");
+    }
+    Ok(())
+}
+
+#[test]
+fn unquoted_atm_motion_is_damped_with_unmoved_wings() -> Result<()> {
+    let (mut input, reference) = fixture()?;
+    input.expiries[0]
+        .quotes
+        .retain(|q| q.strike == 80. || q.strike == 120.);
+    let chain = input.prepare()?;
+    let carry = reference.carry();
+    let probe = fit(&chain, carry, &CONFIG)?;
+    let unit = TICK / carry.a[0];
+    let atm = reference.curve(0).call(1.);
+
+    // A linear load of one tick on the unquoted center has an analytic
+    // response when only the first expiry's wings enter the quote metric.
+    let front: Vec<_> = (0..chain.rows.len())
+        .map(|i| chain.expiries[0].rows.contains(&i))
+        .collect();
+    let solve = |damping| -> Result<_> {
+        let mut step = spot_step(&probe, &reference, SUPPORT);
+        step.selected = &front;
+        step.damping = damping;
+        let (mut qp, bases) = build(&mut step)?;
+        let ticks = (bases[0].call(1.) - Row::constant(atm)) * unit.recip();
+        qp.cost(&ticks, -1.);
+        let (x, _) = qp.solve(CONFIG.spline.solver_tol)?;
+        let moved = bases[0].solve(&x);
+        for k in [80., 120.] {
+            let ratio = k / carry.f[0];
+            assert_abs_diff_eq!(
+                moved.call(ratio),
+                reference.curve(0).call(ratio),
+                epsilon = 1e-9
+            );
+        }
+        Ok((moved.call(1.) - atm) / unit)
+    };
+    for damping in [1e4, 1e5] {
+        let ticks = solve(damping)?;
+        assert_abs_diff_eq!(2. * damping * 0.001 * ticks, 1., epsilon = 1e-4);
+    }
     Ok(())
 }
