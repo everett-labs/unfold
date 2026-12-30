@@ -47,7 +47,6 @@ fn tiny_bend_clip_preserves_loss_and_slope_with_bounded_slacks() -> Result<()> {
         area: 1.,
         resolution: 1e-4,
         rate_share: 1.,
-        short_weight: 0.,
         linked: true,
         resolved: false,
     };

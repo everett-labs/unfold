@@ -324,7 +324,6 @@ struct BendScale {
     area: f64,
     resolution: f64,
     rate_share: f64,
-    short_weight: f64,
     linked: bool,
     resolved: bool,
 }
@@ -364,11 +363,7 @@ impl BendScale {
             target,
             scale: width / self.distance,
             clip,
-            weight: if self.linked {
-                strength + self.short_weight
-            } else {
-                0.
-            },
+            weight: if self.linked { strength } else { 0. },
             ridge,
         }
     }
@@ -881,10 +876,11 @@ impl Step<'_> {
                         let resolved = event && joint;
                         let linked = resolved || regularize_term && (!has_rate_curve || prec > 0.);
                         // With spot and a curve, a short, unresolved bend in
-                        // either slope can mimic the entire cash jump. Halve
-                        // the rate tolerance as its price signal vanishes.
+                        // funding can mimic a cash jump. Halve the rate
+                        // tolerance as its price signal vanishes, attenuated
+                        // by parity precision like the base funding weight.
                         let short_weight = if has_rate_curve && !unanchored {
-                            4. * short_share(distance, price).powi(2)
+                            4. * short_share(distance, price).powi(2) / (1. + prec)
                         } else {
                             0.
                         };
@@ -901,7 +897,6 @@ impl Step<'_> {
                             area,
                             resolution: price,
                             rate_share,
-                            short_weight,
                             linked,
                             resolved,
                         };
@@ -935,7 +930,7 @@ impl Step<'_> {
                             reference_bend,
                             self.carry.max_rate,
                             limit,
-                            shared,
+                            shared + short_weight,
                             ridge.min(ridge_limit),
                         );
                         let yield_bend = scale.penalty(

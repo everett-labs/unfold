@@ -257,6 +257,42 @@ fn stale_funding_levels_leave_the_market_rate_visible() -> unfold_core::Result<(
 }
 
 #[test]
+fn weekly_funding_cut_preserves_quotes_and_cash_windows() -> unfold_core::Result<()> {
+    let steps = [8, 24, 40, 56, 72, 88, 104, 152, 216, 280];
+    // Short-interval funding dips below a flat reference curve must attenuate
+    // with parity precision rather than pulling liquid quotes outside spread
+    // or distorting cash windows.
+    let default_budget = FitConfig::default().american.max_iterations;
+    for (cut, payments) in [(0.035, &[][..]), (0.045, &[(48, 0.30), (184, 0.30)][..])] {
+        let integral = |t: f64| 0.055 * t - cut * (t - 24. * DT).clamp(0., 32. * DT);
+        let mut chain = funding_book(&steps, payments, integral);
+        chain.rate_curve = vec![RatePoint::new(1., 0.055)];
+        let fit = unfold(&chain)?;
+        check_confidence(&fit);
+        assert!(
+            fit.diagnostics.american_iterations <= default_budget,
+            "{payments:?} {:?}",
+            fit.diagnostics
+        );
+        let quotes = fit.diagnostics.quote_fit;
+        assert!(quotes.max_outside_ticks <= 1., "{payments:?} {quotes:?}");
+        let carry = fit.surface.carry();
+        let events = carry.dividends().unwrap();
+        assert_eq!(events.len(), payments.len(), "{payments:?} {events:?}");
+        for (event, &(step, amount)) in events.iter().zip(payments) {
+            let ex = step as f64 * DT;
+            assert!(event.earliest < ex && ex < event.latest, "{event:?}");
+            assert_abs_diff_eq!(
+                event.present_value,
+                amount * (-integral(ex)).exp(),
+                epsilon = 4. * chain.tick
+            );
+        }
+    }
+    Ok(())
+}
+
+#[test]
 fn flat_reference_does_not_turn_a_funding_jump_into_cash() -> unfold_core::Result<()> {
     for flat in [0.04, 0.05] {
         let mut chain = funding_book(&YEAR, &[], |t| 0.02 * t + 0.06 * t.min(0.25));
