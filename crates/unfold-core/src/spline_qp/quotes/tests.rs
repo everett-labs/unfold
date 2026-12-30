@@ -82,6 +82,27 @@ fn count_interior_peaks(values: &[f64]) -> usize {
 }
 
 #[test]
+fn zero_limit_selects_no_neighbors() {
+    let mut strikes = [1., 2.];
+    assert_eq!(sort_nearest(&mut strikes, 0, 1., |&k| k, |&k| k), 0);
+}
+
+#[test]
+fn nearest_four_keeps_both_wings_at_the_cutoff_across_price_units() {
+    let grid = [84., 88., 92., 96., 104., 108., 112., 116.];
+    for scale in [1., 10., 0.01, 0.7, 1. + 1e-15] {
+        let strikes = grid.map(|k| k * scale);
+        let mut nearby = nearest_four(&strikes, 3, |&k| k);
+        nearby.sort_unstable_by(|a, b| a.total_cmp(b));
+        assert_eq!(
+            nearby,
+            [0, 1, 2, 4, 5].map(|i| &strikes[i]),
+            "scale={scale}"
+        );
+    }
+}
+
+#[test]
 fn conflict_limits_neighbor_influence_even_with_a_subnormal_tick() {
     let errors = [(1., 1.), (20., f64::from_bits(1))];
     let weights = local_weights(&[(90., 0..1), (100., 1..2)], &errors, |i| [1., 10.][i]);

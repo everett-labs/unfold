@@ -107,7 +107,7 @@ fn shuffle<T: PartialEq + Clone>(items: &mut [T]) {
 
 fn check_price_units(chain: OptionChain) -> TestResult {
     let base = unfold(&chain)?;
-    for factor in [10.0, 0.01] {
+    for factor in [10.0, 0.01, 0.7] {
         let changed = unfold(&scaled(chain.clone(), factor))?;
         compare_fit(
             &base,
@@ -130,6 +130,19 @@ fn changing_price_units_preserves_the_fit() -> TestResult {
 #[test]
 fn american_spot_fit_is_scale_invariant_across_the_first_dividend() -> TestResult {
     check_price_units(spot_book(&[100, 200, 300], &[(150, 1.5)], 0.0))
+}
+
+#[test]
+fn american_spot_fit_is_scale_invariant_with_tied_strike_neighbors() -> TestResult {
+    let mut chain = spot_book(&[100, 200, 300], &[(150, 1.5)], 0.0);
+    // Omitting 100 ties 84 and 108 for the fourth neighbor of 96.
+    for (i, expiry) in chain.expiries.iter_mut().enumerate() {
+        expiry.quotes.retain(|q| match i {
+            1 => q.strike % 4.0 == 2.0,
+            _ => q.strike % 4.0 == 0.0 && q.strike != 100.0,
+        });
+    }
+    check_price_units(chain)
 }
 
 #[test]

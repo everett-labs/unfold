@@ -907,14 +907,43 @@ impl SparseSmoothing {
     }
 }
 
+// Sort exactly and return the prefix length including ties. Apply a price-relative
+// tolerance only at the cutoff so changing units cannot select just one wing.
+pub(super) fn sort_nearest<T>(
+    items: &mut [T],
+    limit: usize,
+    scale: f64,
+    distance: impl Fn(&T) -> f64,
+    strike: impl Fn(&T) -> f64,
+) -> usize {
+    const TIE_TOL: f64 = 1e-12;
+    items.sort_by(|a, b| {
+        distance(a)
+            .total_cmp(&distance(b))
+            .then_with(|| strike(a).total_cmp(&strike(b)))
+    });
+    if limit == 0 || items.len() <= limit {
+        return limit.min(items.len());
+    }
+    let cutoff = distance(&items[limit - 1]);
+    let tol = TIE_TOL * cutoff.max(scale);
+    items.partition_point(|p| distance(p) <= cutoff + tol)
+}
+
 pub(super) fn nearest_four<T>(groups: &[T], i: usize, strike: impl Fn(&T) -> f64) -> Vec<&T> {
     let x = strike(&groups[i]);
     let mut nearby = groups[i.saturating_sub(4)..(i + 5).min(groups.len())]
         .iter()
         .filter(|g| strike(g) != x)
         .collect::<Vec<_>>();
-    nearby.sort_unstable_by(|a, b| (strike(a) - x).abs().total_cmp(&(strike(b) - x).abs()));
-    nearby.truncate(4);
+    let count = sort_nearest(
+        &mut nearby,
+        4,
+        x.abs(),
+        |g| (strike(g) - x).abs(),
+        |g| strike(g),
+    );
+    nearby.truncate(count);
     nearby
 }
 
@@ -945,7 +974,7 @@ fn strike_mean(r: &Range<usize>, error: impl Fn(usize) -> f64) -> f64 {
     r.clone().map(error).sum::<f64>() / r.len() as f64
 }
 
-// Leave room for two legs per strike, four neighbors and the scale factor.
+// Leave room for two legs per strike, up to eight neighbors including ties, and the scale factor.
 fn safe_ratios(errors: &[(f64, f64)]) -> bool {
     errors
         .iter()

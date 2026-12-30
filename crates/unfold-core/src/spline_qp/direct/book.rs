@@ -387,7 +387,8 @@ fn apply_tight_parity_weights(
     }
     for (i, &(k, residual, legs)) in pairs.iter().enumerate() {
         let nearby = quotes::nearest_four(pairs, i, |p| p.0);
-        let mut slopes = Vec::with_capacity(6);
+        let n = nearby.len();
+        let mut slopes = Vec::with_capacity(n * (n - 1) / 2);
         for (j, a) in nearby.iter().enumerate() {
             for b in &nearby[..j] {
                 slopes.push((a.1 - b.1) / (a.0 - b.0));
