@@ -37,27 +37,66 @@ pub fn spot_book_at_rate(
     yield_rate: f64,
     rate: f64,
 ) -> OptionChain {
+    spot_book_with_rates(steps, payments, yield_rate, |_, _| rate, |_| 100.)
+}
+
+/// Price each tree interval at its continuously compounded forward rate.
+pub fn spot_book_with_rates(
+    steps: &[usize],
+    payments: &[(usize, f64)],
+    yield_rate: f64,
+    forward_rate: impl Fn(f64, f64) -> f64,
+    strike_center: impl Fn(f64) -> f64,
+) -> OptionChain {
+    spot_book_with_strikes(steps, payments, yield_rate, forward_rate, |t| {
+        let center = strike_center(t);
+        (-16..=16).step_by(2).map(move |i| center + f64::from(i))
+    })
+}
+
+/// Use an explicit strike grid to vary the discount leverage of parity pairs.
+pub fn spot_book_with_strikes<I: IntoIterator<Item = f64>>(
+    steps: &[usize],
+    payments: &[(usize, f64)],
+    yield_rate: f64,
+    forward_rate: impl Fn(f64, f64) -> f64,
+    strikes: impl Fn(f64) -> I,
+) -> OptionChain {
     let expiry = |&steps: &usize| {
         let subdivisions = 400_usize.div_ceil(steps);
         let n = steps * subdivisions;
         let dt = DT / subdivisions as f64;
         let up = (0.20 * dt.sqrt()).exp();
-        let discount = (-rate * dt).exp();
-        let p = (((rate - yield_rate) * dt).exp() - up.recip()) / (up - up.recip());
+        let rate = |i: usize, j: usize| forward_rate(i as f64 * dt, j as f64 * dt);
+        let rollback = (0..n)
+            .map(|i| {
+                let r = rate(i, i + 1);
+                let p = (((r - yield_rate) * dt).exp() - up.recip()) / (up - up.recip());
+                ((-r * dt).exp(), p)
+            })
+            .chain([(0., 0.)]) // No continuation value at expiry.
+            .collect::<Vec<_>>();
         let cash = |i: usize| {
             payments
                 .iter()
                 .filter(|&&(n, _)| n * subdivisions >= i)
-                .map(|&(n, amount)| amount * discount.powi((n * subdivisions - i) as i32))
+                .map(|&(n, amount)| {
+                    let end = n * subdivisions;
+                    if i == end {
+                        amount
+                    } else {
+                        amount * (-rate(i, end) * dt).exp().powi((end - i) as i32)
+                    }
+                })
                 .sum::<f64>()
         };
         let initial = 100. - cash(0);
 
         let mut quotes = vec![];
-        for k in (84..=116).step_by(2).map(f64::from) {
+        for k in strikes(steps as f64 * DT) {
             for (kind, sign) in [(Call, 1.), (Put, -1.)] {
                 let mut values = vec![0.; n + 2];
-                for i in (0..=n).rev() {
+                for (i, &(discount, p)) in rollback.iter().enumerate().rev() {
                     let mut node = initial * up.powi(-(i as i32));
                     let escrow = cash(i + usize::from(kind == Put));
                     for j in 0..=i {

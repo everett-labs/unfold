@@ -361,7 +361,7 @@ pub struct CarryCurve {
     pub(crate) s0: f64,
     spot: Option<f64>,
     pub(crate) dividends: Option<DividendSchedule>,
-    q_cont: Vec<f64>,
+    pub(crate) q_cont: Vec<f64>,
     sources: Vec<CarrySource>,
 }
 

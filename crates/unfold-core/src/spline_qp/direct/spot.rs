@@ -165,27 +165,75 @@ impl<'a> Driver<'a> {
         let plateau = seed.plateau;
         let at = selected.surface.carry();
         let mut kept = at.dividend_pv_steps().unwrap().to_vec();
+        for pv in &mut kept {
+            if *pv < at.s0 * MIN_PUBLISHED_DIVIDEND_RATIO {
+                *pv = 0.;
+            }
+        }
         if kept.len() >= 4 && !self.cfg.carry.allow_negative_rates && !plateau {
-            // A prepaid-only candidate can absorb a discount adjustment from
-            // smoothing. Before estimating drift, recheck that the payment or
-            // the prepaid drop still clears the original pair noise.
+            // A prepaid drop can reflect a discount adjustment. On linked
+            // terms require the payment itself to clear the full width of
+            // the paired quotes. Selection noise is measured in half-widths.
+            let long = kept.len() > 5;
             let prior = seed.base.dividend_pv_steps().unwrap();
             for (j, v) in kept.iter_mut().enumerate().skip(1) {
                 let noise = seed.selection_noise[j];
-                if prior[j] == 0. && *v <= noise && at.a[j - 1] - at.a[j] <= noise {
+                let indistinct = if long {
+                    *v <= 2. * noise
+                } else {
+                    *v <= noise && at.a[j - 1] - at.a[j] <= noise
+                };
+                if prior[j] == 0.
+                    && indistinct
+                    && self.probe.chain.expiries[j].declared_dividend.is_none()
+                {
                     *v = 0.;
                 }
             }
-            let mut slopes = seed::slopes(at)
-                .into_iter()
-                .zip(&kept[1..])
-                .filter_map(|(s, &v)| (v == 0.).then_some(s))
-                .collect::<Vec<_>>();
-            if !slopes.is_empty() {
-                let drift = median(&mut slopes);
-                for (j, v) in kept.iter_mut().enumerate().skip(1) {
-                    let dt = at.times[j] - at.times[j - 1];
-                    if *v > 0. && at.d[j] * (at.f[j - 1] * (dt * drift).exp() - at.f[j]) < 0.5 * *v
+            // A smooth inversion can itself look like a final payment.
+            // Keep all windows in the drift fit if their forward differences
+            // agree to within the noise of two independent price levels.
+            // Selection noise is recorded only for candidates. Each other
+            // window still has uncertainty from its two parity estimates.
+            let half_width = |j| {
+                book::parity(self.probe.chain, j)
+                    .iter()
+                    .map(|p| p.width * 0.5)
+                    .reduce(f64::min)
+                    .unwrap_or(0.)
+            };
+            let floor = self.tick * std::f64::consts::SQRT_2;
+            let all_windows = long
+                .then(|| forward_drift(at, None))
+                .flatten()
+                .filter(|implied| {
+                    let mut prev = half_width(0);
+                    (1..kept.len()).all(|j| {
+                        let width = half_width(j);
+                        let noise = prev.hypot(width).max(seed.selection_noise[j]).max(floor);
+                        prev = width;
+                        implied(j).abs() <= noise
+                    })
+                });
+            // Only the fit excluding payments can lack earlier observations.
+            let skip_leading = long && all_windows.is_none();
+            if let Some(implied) = all_windows.or_else(|| forward_drift(at, Some(&kept))) {
+                for (j, v) in kept
+                    .iter_mut()
+                    .enumerate()
+                    .skip(1)
+                    .skip_while(|(_, v)| skip_leading && **v > 0.)
+                {
+                    // Selection can overstate a payment when yield is present.
+                    // Keep a drop that still clears the same quote noise above.
+                    let threshold = if long && self.probe.chain.rate_curve.is_some() {
+                        (0.5 * *v).min(2. * seed.selection_noise[j].max(floor))
+                    } else {
+                        0.5 * *v
+                    };
+                    if *v > 0.
+                        && self.probe.chain.expiries[j].declared_dividend.is_none()
+                        && implied(j) < threshold
                     {
                         *v = 0.;
                     }
@@ -262,7 +310,15 @@ impl<'a> Driver<'a> {
                 }
             }
             let mut changed = false;
-            for (event, &pv) in support.iter_mut().zip(cash) {
+            // Debias can shrink a tentative payment below the same quote
+            // noise used to select it. Recheck the support before publishing.
+            for (j, (event, &pv)) in support.iter_mut().zip(cash).enumerate() {
+                let floor =
+                    if cash.len() > 5 && self.probe.chain.expiries[j].declared_dividend.is_none() {
+                        floor.max(seed.selection_noise[j])
+                    } else {
+                        floor
+                    };
                 if pv <= floor && event.take().is_some() {
                     changed = true;
                 }
@@ -360,6 +416,9 @@ impl<'a> Driver<'a> {
         let mut predict = !restart && !self.probe.chain.calendar.pairs().is_empty();
         let mut refresh = true;
         let mut prev_move = f64::INFINITY;
+        let mut prev_discount_step = vec![0_f64; start.carry().d.len()];
+        let mut reversed = false;
+        let linked = prev_discount_step.len() > 5 && !cfg.carry.allow_negative_rates;
         let mut best = f64::INFINITY;
         while *spent < budget {
             if !restart && trust.scaled && trust.damping > 1. / f64::EPSILON.sqrt() {
@@ -462,19 +521,39 @@ impl<'a> Driver<'a> {
                 trial.accelerate(&step, &make);
             }
             let accepted = trust.accepted.is_none() || trial.change <= 0.;
+            let reversal = accepted && trust.damping <= 1e-6 && trial.residual > 2. * prev_move;
             // Avoid expanding into a reversal near the tree's exercise boundary.
-            if accepted
-                && trust.rejected == 0
-                && trust.damping <= 1e-6
-                && prev_move < 10. * tol
-                && trial.residual > 2. * prev_move
-            {
+            if reversal && trust.rejected == 0 && prev_move < 10. * tol {
                 let floor = if self.probe.chain.rows.len() > 1200 {
                     0.0001
                 } else {
                     1e-6
                 };
                 trust.floor = trust.floor.max(trust.damping * 2.).max(floor);
+            }
+            // Reweighting can alternate between two locally improving
+            // discount curves. Detect two successive reversals by comparing
+            // the net two-step displacement to each individual step.
+            let mut dampen = linked && reversal && prev_move >= 10. * tol;
+            if linked && accepted && !converged {
+                let (mut before, mut after, mut net) = (0_f64, 0_f64, 0_f64);
+                let next = trial.candidate.surface.carry();
+                for ((old, &x), &y) in prev_discount_step
+                    .iter_mut()
+                    .zip(&current.carry().d)
+                    .zip(&next.d)
+                {
+                    let delta = y - x;
+                    before += old.powi(2);
+                    after += delta.powi(2);
+                    net += (*old + delta).powi(2);
+                    *old = delta;
+                }
+                let opposite = net < before.min(after);
+                dampen |= reversed && opposite;
+                reversed = opposite;
+            } else {
+                reversed = false;
             }
             if accepted {
                 prev_move = trial.residual;
@@ -501,6 +580,9 @@ impl<'a> Driver<'a> {
                 trust.floor = trust.floor.max(damping * 2.);
             }
             trust.consider(trial);
+            if dampen {
+                trust.dampen();
+            }
             if cautious {
                 let factor = if self.probe.chain.rows.len() > 1200 {
                     0.8
@@ -527,6 +609,60 @@ impl<'a> Driver<'a> {
             "American spot SQP did not converge"
         ))
     }
+}
+
+// For an affine zero rate the log forward growth over [s, t] is
+// affine in s + t. Estimate that trend robustly from cash-free windows
+// so a smooth inversion is not mistaken for an isolated payment.
+// The returned function measures the implied payment in present-value units.
+fn forward_drift<'a>(
+    at: &'a CarryCurve,
+    payments: Option<&[f64]>,
+) -> Option<impl Fn(usize) -> f64 + use<'a>> {
+    let clean = seed::slopes(at)
+        .into_iter()
+        .enumerate()
+        .filter(|(j, _)| payments.is_none_or(|pv| pv[j + 1] == 0.))
+        .map(|(j, slope)| (at.times[j] + at.times[j + 1], slope))
+        .collect::<Vec<_>>();
+    let &(start, first) = clean.first()?;
+    let end = clean.last()?.0;
+    let (low, high) = clean.iter().fold((first, first), |(lo, hi), &(_, rate)| {
+        (lo.min(rate), hi.max(rate))
+    });
+    let mut changes = Vec::new();
+    if at.times.len() > 5 {
+        for (i, &(t, slope)) in clean.iter().enumerate() {
+            for &(s, old) in &clean[..i] {
+                changes.push((slope - old) / (t - s));
+            }
+        }
+    }
+    let trend = if changes.is_empty() {
+        0.
+    } else {
+        median(&mut changes)
+    };
+    // Missed payments depress growth in longer windows. Once candidates
+    // are excluded, only a declining trend can explain a later drop.
+    let trend = if payments.is_some() {
+        trend.min(0.)
+    } else {
+        trend
+    };
+    let mut levels = clean
+        .into_iter()
+        .map(|(t, slope)| slope - trend * t)
+        .collect::<Vec<_>>();
+    let level = median(&mut levels);
+    // The payment check can interpolate observed growth, but extrapolating
+    // the trend past either end can erase a genuine cash drop.
+    Some(move |j: usize| {
+        let dt = at.times[j] - at.times[j - 1];
+        let u = (at.times[j] + at.times[j - 1]).clamp(start, end);
+        let drift = (level + trend * u).clamp(low, high);
+        at.d[j] * (at.f[j - 1] * (dt * drift).exp() - at.f[j])
+    })
 }
 
 fn priceable(surface: &Surface, chain: &PreparedChain<'_>) -> bool {
