@@ -74,7 +74,7 @@ impl DecodedCarry {
         }
         let cash_tol = TOL * self.spot;
         let (mut previous, mut raw_previous) = (1., 1.);
-        let (mut total, mut raw_total) = (0., 0.);
+        let (mut total, mut accepted_total) = (0., 0.);
         for (j, d) in self.discount.iter_mut().enumerate() {
             let f = &mut self.forward[j];
             if !valid(*f) || !valid(*d) {
@@ -97,10 +97,10 @@ impl DecodedCarry {
             let (max_a, max_h) = (ac * self.spot, hc * self.spot);
             // Check both paths so successive roundoff corrections cannot hide a breach.
             let h = &mut self.payments[j];
-            raw_total += *h;
+            accepted_total += *h;
             if !h.is_finite()
                 || *h < -cash_tol
-                || raw_total > max_h + cash_tol
+                || accepted_total > max_h + cash_tol
                 || total + h.max(0.) > max_h + cash_tol
             {
                 bail!(UnfoldError::solver_failure("dividend outside bounds"));
@@ -254,28 +254,8 @@ impl PairModel {
 #[derive(Clone, Debug, PartialEq)]
 pub(super) struct FundingPrior {
     rate_weights: Vec<f64>,
-    scales: Vec<FundingScale>,
+    scales: Vec<f64>,
     basis_ridge: f64,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq)]
-struct FundingScale {
-    deadband: f64,
-    cap: Option<f64>,
-}
-
-impl FundingScale {
-    // Linked discounts share a slope. Bound the loss from a stale curve so
-    // weak front expiries cannot pull the entire term structure off the book.
-    // For a Huber cost h, h / (1 + h/c) has derivative 1 / (1 + h/c)^2 in h.
-    fn value_and_weight(self, residual: f64) -> (f64, f64) {
-        let h = huber((residual.abs() - 1.).max(0.));
-        let Some(cap) = self.cap else {
-            return (h, 1.);
-        };
-        let influence = cap / (cap + h);
-        (h * influence, influence.powi(2))
-    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -289,6 +269,113 @@ struct DividendWindowPrior {
 #[derive(Clone, Debug, PartialEq)]
 pub(super) struct DividendPrior {
     windows: Vec<DividendWindowPrior>,
+}
+
+// Fraction of the combined price and rate variance due to price resolution.
+fn short_share(dt: f64, resolution: f64) -> f64 {
+    1. / (1. + (RATE_DEADBAND * dt / resolution).powi(2))
+}
+
+// Slopes are in years^-1. The reference is subtracted only from the
+// structural term, leaving the weak raw-slope ridge on both curves.
+struct Bend {
+    row: Row,
+    target: f64,
+    scale: f64,
+    clip: f64,
+    weight: f64,
+    ridge: f64,
+}
+
+impl Bend {
+    fn add(&self, qp: &mut Qp) {
+        qp.penalty(self.row.clone(), self.ridge);
+        if self.weight > 0. && self.clip > 0. {
+            let residual =
+                ((self.row.clone() - Row::constant(self.target)) * self.scale.recip()).canonical();
+            qp.penalty(residual.clone(), self.weight / 2.);
+            qp.expand_clipped(&residual, self.weight, self.clip);
+        }
+    }
+
+    fn loss(&self, change: f64) -> f64 {
+        let mut loss = self.ridge * change.powi(2);
+        if self.weight > 0. && self.clip > 0. {
+            let a = ((change - self.target) / self.scale).abs();
+            let h = if a <= self.clip {
+                0.5 * a * a
+            } else {
+                self.clip * (a - 0.5 * self.clip)
+            };
+            loss += self.weight * h;
+        }
+        loss
+    }
+}
+
+// Shape in middle-node log-price units. The interpolation error for two
+// interval slopes differs from their jump by the harmonic time factor.
+struct BendScale {
+    distance: f64,
+    span: f64,
+    area: f64,
+    resolution: f64,
+    rate_share: f64,
+    short_weight: f64,
+    linked: bool,
+    resolved: bool,
+}
+
+impl BendScale {
+    fn penalty(
+        &self,
+        row: Row,
+        target: f64,
+        rate: f64,
+        influence: f64,
+        strength: f64,
+        ridge: f64,
+    ) -> Bend {
+        let price = self.resolution;
+        if self.resolved {
+            return Bend {
+                row,
+                target,
+                scale: price / self.distance,
+                clip: 1.,
+                weight: 1.,
+                ridge,
+            };
+        }
+        let curvature = 0.5 * rate.powi(2) * self.area;
+        // A resolved term limits the local rate error as well as the price
+        // error. Otherwise use the price-only quadratic in Huber units
+        // (Huber starts at half a square). Neither scale uses cash noise.
+        let rate_width = price.min(RATE_DEADBAND * self.span).hypot(curvature);
+        let price_width = std::f64::consts::FRAC_1_SQRT_2 * price.hypot(curvature);
+        let width = rate_width * self.rate_share + price_width * (1. - self.rate_share);
+        // Shrink the linear tail without changing the Hessian at zero.
+        let clip = (1. - self.rate_share) + self.rate_share * (price / width).min(influence);
+        Bend {
+            row,
+            target,
+            scale: width / self.distance,
+            clip,
+            weight: if self.linked {
+                strength + self.short_weight
+            } else {
+                0.
+            },
+            ridge,
+        }
+    }
+}
+
+struct CarryShape {
+    dt: f64,
+    prev_dt: f64,
+    funding: Bend,
+    yield_bend: Bend,
 }
 
 type Regularizer = Box<dyn Fn(&[f64]) -> f64 + Send + Sync>;
@@ -311,6 +398,7 @@ pub(super) struct Variables<'a> {
     quotes: Vec<Vec<QuoteModel<'a>>>,
     pairs: Vec<Vec<PairModel>>,
     regularizer: Option<Regularizer>,
+    shapes: Vec<CarryShape>,
     reg_len: usize,
     wing_slacks: Vec<(usize, Row)>,
     reg_solution: Vec<f64>,
@@ -329,6 +417,49 @@ pub(super) struct Variables<'a> {
 }
 
 impl Variables<'_> {
+    fn add_shape(&self, qp: &mut Qp) {
+        for shape in &self.shapes {
+            shape.funding.add(qp);
+            shape.yield_bend.add(qp);
+        }
+    }
+
+    // Compute the actual change in the same log-slope loss used by the
+    // tangent QP, including mandatory removals and bounded trial steps.
+    fn shape_cost(&self, carry: &DecodedCarry) -> f64 {
+        let Some(first) = self.shapes.first() else {
+            return 0.;
+        };
+        let mut previous = (1., carry.spot);
+        let mut slopes = (0., 0.);
+        let mut total = 0.;
+        let mut cost = 0.;
+        let intervals = std::iter::once(first.prev_dt).chain(self.shapes.iter().map(|s| s.dt));
+        for (j, dt) in intervals.enumerate() {
+            total += carry.payments[j];
+            let d = carry.discount[j];
+            let b = carry.forward[j] * d + total;
+            let r = (d / previous.0).ln() / dt;
+            let q = (b / previous.1).ln() / dt;
+            if j > 0 {
+                let shape = &self.shapes[j - 1];
+                cost += shape.funding.loss(r - slopes.0) + shape.yield_bend.loss(q - slopes.1);
+            }
+            previous = (d, b);
+            slopes = (r, q);
+        }
+        cost
+    }
+
+    fn predicted_shape_cost(&self, x: &[f64]) -> f64 {
+        self.shapes
+            .iter()
+            .map(|s| {
+                s.funding.loss(s.funding.row.eval(x)) + s.yield_bend.loss(s.yield_bend.row.eval(x))
+            })
+            .sum()
+    }
+
     fn free(&mut self, qp: &mut Qp, var: CarryVar, scale: f64) -> Row {
         self.free_carry.push((var, qp.num_vars(), scale));
         qp.var() * scale
@@ -354,7 +485,7 @@ impl Variables<'_> {
     fn eval_regularizer(&self, x: &[f64], at: &DecodedCarry, carry: &DecodedCarry) -> f64 {
         let regularizer = self.regularizer.as_ref().unwrap();
         if self.free_carry.is_empty() {
-            return regularizer(x);
+            return regularizer(x) + self.shape_cost(carry) - self.shape_cost(at);
         }
         // Reprice the regularizer at the same physical carry as the quotes.
         let mut actual = x.to_vec();
@@ -371,12 +502,12 @@ impl Variables<'_> {
             };
             actual[column] = delta / scale;
         }
-        regularizer(&actual)
+        regularizer(&actual) + self.shape_cost(carry) - self.shape_cost(at)
     }
 
     fn evaluate(&mut self, x: &[f64], damping: f64, at: &DecodedCarry, carry: &DecodedCarry) {
         let regularizer = self.regularizer.as_ref().unwrap();
-        self.change = regularizer(x);
+        self.change = regularizer(x) + self.predicted_shape_cost(x) - self.shape_cost(at);
         self.predicted = self.change;
         for m in self.quotes.iter().flatten() {
             self.predicted += m.change(m.value + m.movement.eval(x));
@@ -393,7 +524,7 @@ impl Variables<'_> {
         }
         self.gradient = 2. * damping * norm2.sqrt();
         self.damping_work = 2. * damping * norm2;
-        if !self.free_carry.is_empty() {
+        if !self.free_carry.is_empty() || !self.shapes.is_empty() {
             self.change = self.eval_regularizer(x, at, carry);
         }
     }
@@ -477,6 +608,7 @@ impl Step<'_> {
         let s = Row::constant(at.s0) + self.model.spot.clone();
         let (mut total, mut prev_a, mut last_da) = (Row::default(), s.clone(), None::<Row>);
         let mut last_event = false;
+        let mut accepted_total = 0.;
         let quoted = |i: usize| selected[i] && chain.rows[i].raw_spread().is_some();
         let forward = |model: &mut Variables<'_>, qp: &mut Qp, j: usize, tick, weight| {
             let df = model.free(qp, CarryVar::Forward(j), tick);
@@ -517,20 +649,20 @@ impl Step<'_> {
         // carry across expiries even when spot is known or payments are disabled.
         let regularize_term = monotone && term.is_some() && trend > 0.;
         let reference = chain.rate_curve.as_ref().filter(|_| regularize_term);
-        // With fixed cash support and a known spot, only changes in the
-        // two log slopes separate a payment from yield and free funding.
         let plateau = self.spot.is_some_and(|s| s.plateau);
-        let joint = matches!(spot, Some((Debias(_), _)))
+        // With no term reference, short books only identify local slopes
+        // around a fixed payment with an observed spot and free discounts.
+        let joint = !regularize_term
+            && matches!(spot, Some((Debias(_), _)))
             && !plateau
             && anchor == Some(SpotAnchor::Anchored)
             && !has_rate_curve
             && monotone
             && self.bounds.iter().any(|(lo, hi)| lo != hi);
-        let mut prev_noise = 0_f64;
+        let log_slopes = regularize_term || joint;
         let mut prev_ref_slope = 0.;
         let (mut prev_ref, mut prev_dt) = (1., 0.);
         let mut prev_projected = false;
-        let mut prev_gap = 0.;
         let (mut prev, mut last_slope, mut time) = (Row::constant(1.), None::<Row>, 0.);
         for (j, &t) in at.times.iter().enumerate() {
             let f = at.f[j];
@@ -596,112 +728,36 @@ impl Step<'_> {
             if j > 0 && monotone && (d.has_terms() || prev.has_terms()) {
                 qp.le(d.clone(), prev.clone());
             }
-            let dt = (t - time).max(1. / 365.);
-            // Convert a slope change to the middle node's interpolation error.
-            // Allow for smooth curvature as well as the book's price resolution.
-            let resolution = tick.max(base.s0 * 1e-4);
-            // Precision is measured in inverse squared ticks. Pool the
-            // quoted pairs for the discount estimate. An undeclared cash
-            // candidate with no pilot payment has only spread resolution.
-            let spread = if prec > 0. {
-                tick * (pairs as f64 / prec).sqrt()
-            } else {
-                0.
-            };
-            let noise = if active && pilot[j] == 0. && chain.expiries[j].declared_dividend.is_none()
-            {
-                // The difference of two prepaid levels has twice the
-                // variance of one level at the local spread.
-                spread * std::f64::consts::SQRT_2
-            } else {
-                0.
-            };
-            // Each cash increment enters just one of the adjacent slopes.
-            let cash_noise = (noise * prev_dt).hypot(prev_noise * dt) / (dt + prev_dt);
-            prev_noise = noise;
-            let area = dt * prev_dt;
-            let curvature_weight = move |bend_rate: f64, information: f64, noise: f64| {
-                let distance = area / (dt + prev_dt);
-                let width = resolution.hypot(noise).hypot(f * bend_rate * area);
-                trend * (f * distance / width).powi(2) / (1. + information)
-            };
-            // Use the same observations for both curvature estimates.
-            let linked = regularize_term && (!has_rate_curve || prec > 0.);
-            // Only use the feasible shape here. add_funding handles the level
-            // and the common basis shift against the supplied curve.
+            // A constant log slope must stay constant even across intraday
+            // expiries. Floor only the uncertainty horizon for linked slopes.
+            let horizon = (t - time).max(1. / 365.);
+            let dt = if log_slopes { t - time } else { horizon };
+            // Project onto feasible discounts. A common basis cancels from
+            // differences of adjacent log slopes.
             let target = reference.map_or(1., |curve| curve.discount(t).clamp(lo, hi));
             let ref_d = target.min(prev_ref);
             let projected = target > prev_ref;
-            // Compare in log-discount units, as in the funding prior.
-            // Combine the two legs' half-spreads in quadrature.
-            let parity_noise = spread / std::f64::consts::SQRT_2;
-            let gap = (at.d[j] / ref_d).ln().abs()
-                / (RATE_DEADBAND * t).max(tick / f).hypot(parity_noise / f);
-            let log = |x: Row| {
-                let value = x.constant_term();
-                x * value.recip() + Row::constant(value.ln() - 1.)
-            };
-            let slope = if joint {
-                log(d.clone()) - log(prev)
+            let ref_slope = (ref_d / prev_ref).ln() / dt;
+            // Linearize at the accepted curve, before mandatory support changes.
+            let log = |x: Row, value: f64| x * value.recip() + Row::constant(value.ln() - 1.);
+            let slope = if log_slopes {
+                log(d.clone(), at.d[j]) - log(prev, if j == 0 { 1. } else { at.d[j - 1] })
             } else {
                 d.clone() - prev
-            } * (1. / dt);
-            let ref_slope = (ref_d - prev_ref) / dt;
+            } * dt.recip();
             let event = monotone && !plateau && (active || last_event);
-            let bend =
-                move |rate: f64, delta: f64| (0.5 * rate.powi(2)).hypot(delta / (dt + prev_dt));
-            if let Some(old) = last_slope {
-                let change = slope.clone() - old;
-                if event && joint && cash_noise == 0. {
-                    // A resolved jump leaves a locally exponential discount.
-                    // Use its observed log bend for robust reweighting.
-                    let width = change.constant_term() / (dt + prev_dt);
-                    qp.penalty(change.clone(), curvature_weight(width, 0., cash_noise));
-                } else if linked {
-                    // Comparing market and reference shapes costs the pooled
-                    // quote uncertainty. Without a reference, parity also
-                    // inherits uncertainty from the inferred cash increments.
-                    let pooled = if has_rate_curve {
-                        tick / prec.sqrt()
-                    } else {
-                        cash_noise
-                    };
-                    // A projected plateau carries no information about curvature.
-                    // Otherwise use both endpoints so crossing the curve at one
-                    // expiry does not restore full confidence in its shape.
-                    let weight = if has_rate_curve && !projected && !prev_projected {
-                        1. / (1. + gap.max(prev_gap).powi(2))
-                    } else {
-                        0.
-                    };
-                    if weight > 0. {
-                        let residual = change.clone() - Row::constant(ref_slope - prev_ref_slope);
-                        let width = bend(
-                            self.carry.max_rate,
-                            (1. - weight) * residual.constant_term(),
-                        );
-                        // Pair precision already enters the pooled noise.
-                        qp.penalty(residual, weight * curvature_weight(width, 0., pooled));
-                    }
-                    // As the reference loses support, recover the same robust
-                    // slope penalty used when no curve was supplied.
-                    if weight < 1. {
-                        let width = bend(self.carry.max_rate, change.constant_term());
-                        // The market estimate of a raw slope competes with
-                        // the remaining information in the supplied curve.
-                        let share = if weight > 0. {
-                            prec / (prec + weight)
-                        } else {
-                            1.
-                        };
-                        qp.penalty(
-                            change.clone(),
-                            (1. - weight) * share * curvature_weight(width, prec, pooled),
-                        );
-                    }
+            let discount_change = last_slope.map(|old| slope.clone() - old);
+            let ridge = if event { 2000. } else { 100. } * dt;
+            if !log_slopes {
+                if let Some(change) = &discount_change {
+                    qp.penalty(change.clone(), ridge);
                 }
-                qp.penalty(change, if event { 2000. } else { 100. } * dt);
             }
+            let reference_bend = if projected || prev_projected {
+                0.
+            } else {
+                ref_slope - prev_ref_slope
+            };
             if !has_rate_curve && spot.is_some() && !plateau && monotone && base.d[j] < 1. {
                 if at.f.len() > 5 {
                     if unanchored && !cash && trend < 1. {
@@ -737,16 +793,15 @@ impl Step<'_> {
 
             last_event = active;
             prev_projected = projected;
-            prev_gap = gap;
             prev_ref_slope = ref_slope;
-            (prev_ref, prev_dt) = (ref_d, dt);
+            prev_ref = ref_d;
             (prev, last_slope, time) = (d.clone(), Some(slope), t);
             self.model.carry_metric(&df, 1. / unit, 1.);
             self.model.carry_metric(&dd, f / unit, 0.01);
             self.model.forwards.push(df.clone());
             self.model.discounts.push(dd.clone());
             if let Some((mode, pv)) = spot {
-                let dh = self.payment(qp, mode, j, pv[j], tick, &s);
+                let dh = self.payment(qp, mode, j, pv[j], tick, regularize_term);
                 total = total + (Row::constant(pv[j]) + dh.clone());
                 let (ac, hc) = CarryCurve::caps(t);
                 qp.le_in_ticks(total.clone(), s.clone() * hc, tick);
@@ -754,7 +809,8 @@ impl Step<'_> {
                 if monotone {
                     qp.le_in_ticks(a.clone(), s.clone() * ac, tick);
                 }
-                if at.f.len() > 5
+                if !has_rate_curve
+                    && at.f.len() > 5
                     && matches!(mode, Select { allowed, .. } if allowed[j])
                     && pilot[j] > 0.
                     && chain.expiries[j]
@@ -771,6 +827,8 @@ impl Step<'_> {
                     );
                 }
                 let smooth = a + total.clone();
+                // With a curve, let yield have the same free level in both
+                // stages. Only the shape identifies a transient cash jump.
                 let discrete = matches!(
                     mode,
                     Select {
@@ -783,68 +841,119 @@ impl Step<'_> {
                 } else {
                     1.
                 };
-                let carry_rate = self.carry.max_rate.max(base.q_cont[j].abs());
-                let smooth_bend = 0.5 * carry_rate.powi(2);
-                // A change in curvature below price resolution is indistinguishable
-                // from quote noise. Use the same variance split for both stages.
-                let width = f * smooth_bend * area;
-                let bend_share = if has_rate_curve && !unanchored {
-                    let variance = (width / resolution).powi(2);
-                    variance / (1. + variance)
-                } else {
-                    0.
-                };
+                let pin = 30000. / (1. + t.powi(4)) / anchor_variance;
                 let weight = if plateau {
                     (base.s0 / tick).powi(2) * t.max(0.05)
+                } else if monotone && discrete && reference.is_none() {
+                    if pairs <= 2 { 1000. } else { pin }
                 } else {
-                    let pin = 30000. / (1. + t.powi(4)) / anchor_variance;
-                    match (monotone && discrete, pairs) {
-                        (false, _) => 1.,
-                        // A reference lets selection estimate yield alongside
-                        // cash. Interpolate in log weight from the unit yield
-                        // prior to the zero-yield pin as pair precision rises.
-                        (true, _) if term.is_some() && has_rate_curve => {
-                            let pooled = prec / (1. + prec);
-                            // When curvature dominates, only market precision
-                            // identifies the payment independent of funding.
-                            pin.powf(pooled + bend_share * (prec.min(1.) - pooled))
-                        }
-                        (true, 0..=2) => 1000.,
-                        _ => pin,
-                    }
+                    1.
                 };
                 let gap = (smooth.clone() - s.clone()) * (1. / base.s0);
                 qp.penalty(gap, weight / t.max(0.05));
-                let da = if regularize_term || joint {
-                    // Constant continuous yield gives a straight line in log prepaid.
-                    (log(smooth.clone()) - log(prev_a)) * dt.recip()
+                let da = if log_slopes {
+                    let before = if j == 0 {
+                        at.s0
+                    } else {
+                        at.a[j - 1] + accepted_total
+                    };
+                    accepted_total += pv[j];
+                    (log(smooth.clone(), at.a[j] + accepted_total) - log(prev_a, before))
+                        * dt.recip()
                 } else {
-                    (smooth.clone() - prev_a) * (1. / (dt * base.s0))
+                    (smooth.clone() - prev_a) * (1. / (base.s0 * dt))
                 };
-                if let Some(old) = last_da {
-                    if linked || event && joint {
-                        let change = da.clone() - old.clone();
-                        // Once support is fixed, a missed payment in a long
-                        // gap cannot be fitted as cash. Limit its influence
-                        // on adjacent windows as we do for funding.
-                        let width = match mode {
-                            Debias(_) if event && joint => 0.,
-                            Debias(_) if !active => {
-                                bend(carry_rate, bend_share * change.constant_term())
-                            }
-                            _ => smooth_bend,
+                if let (Some(old), Some(change)) = (last_da, discount_change) {
+                    let yield_change = da.clone() - old;
+                    if log_slopes {
+                        let price = (tick / base.s0).max(1e-4);
+                        let distance = dt * prev_dt / (dt + prev_dt);
+                        let prev_horizon = prev_dt.max(1. / 365.);
+                        let area = horizon * prev_horizon;
+                        let span = area / (horizon + prev_horizon);
+                        // Keep the raw slope ridge per unit of elapsed time.
+                        // At nearly coincident maturities bound its precision
+                        // by one tick of middle-node interpolation error.
+                        let ridge_limit = (distance * base.s0 / tick).powi(2);
+                        let resolved = event && joint;
+                        let linked = resolved || regularize_term && (!has_rate_curve || prec > 0.);
+                        // With spot and a curve, a short, unresolved bend in
+                        // either slope can mimic the entire cash jump. Halve
+                        // the rate tolerance as its price signal vanishes.
+                        let short_weight = if has_rate_curve && !unanchored {
+                            4. * short_share(distance, price).powi(2)
+                        } else {
+                            0.
                         };
-                        // Prepaid and funding use the same pairs. The price
-                        // resolution and cash noise already set the width.
-                        let information = if has_rate_curve || event && joint {
+                        let rate_share = if has_rate_curve {
+                            1.
+                        } else if unanchored {
                             0.
                         } else {
-                            prec
+                            prec.min(1.)
                         };
-                        qp.penalty(change, curvature_weight(width, information, cash_noise));
+                        let scale = BendScale {
+                            distance,
+                            span,
+                            area,
+                            resolution: price,
+                            rate_share,
+                            short_weight,
+                            linked,
+                            resolved,
+                        };
+                        // With anchored cash and no funding curve, the two
+                        // slopes share a single prepaid observation. Split
+                        // its price-only weight equally. Resolved parity
+                        // supplies independent discount information.
+                        let share = if reference.is_some() {
+                            1.
+                        } else if unanchored && !cash {
+                            // With only forward drift to locate the trend,
+                            // compare tick precision with the structural
+                            // price resolution in the same variance units.
+                            (tick / base.s0 / price).powi(2)
+                        } else if cash && !unanchored {
+                            0.5 * (1. + rate_share)
+                        } else {
+                            1.
+                        };
+                        let shared = share * trend / (1. + prec);
+                        // A short interval or precise parity supports the
+                        // supplied shape. In long gaps bound its influence,
+                        // leaving room for a repriced funding curve.
+                        let limit = if has_rate_curve {
+                            (prec / (1. + prec)).max(short_share(dt, price)).powi(2)
+                        } else {
+                            1.
+                        };
+                        let funding = scale.penalty(
+                            change,
+                            reference_bend,
+                            self.carry.max_rate,
+                            limit,
+                            shared,
+                            ridge.min(ridge_limit),
+                        );
+                        let yield_bend = scale.penalty(
+                            yield_change,
+                            0.,
+                            self.carry.max_rate.max(base.q_cont[j].abs()),
+                            1.,
+                            if has_rate_curve { 1. } else { shared },
+                            (100. * dt).min(ridge_limit),
+                        );
+                        self.model.shapes.push(CarryShape {
+                            dt,
+                            prev_dt,
+                            funding,
+                            yield_bend,
+                        });
+                    } else {
+                        qp.penalty(yield_change, 100. * dt);
                     }
-                    qp.penalty(da.clone() - old, 100. * dt);
                 }
+                prev_dt = dt;
                 (prev_a, last_da) = (smooth, Some(da));
                 self.model.carry_metric(&dh, 1. / unit, 1.);
                 self.model.payments.push(dh);
@@ -889,7 +998,7 @@ impl Step<'_> {
         j: usize,
         pv: f64,
         tick: f64,
-        spot: &Row,
+        regularize_term: bool,
     ) -> Row {
         let prior = match mode {
             Select { allowed, .. } => {
@@ -923,12 +1032,17 @@ impl Step<'_> {
                     && declared.and_then(|d| d.amount).is_none()
                 {
                     0.05
+                } else if regularize_term {
+                    // Keep only the debias ridge on a linked term. The
+                    // selection cost already charges for extra cash.
+                    5e-6
                 } else {
                     0.0005
                 }
             }
             Debias(_) => {
-                qp.le_in_ticks(spot.clone() * MIN_PUBLISHED_DIVIDEND_RATIO, h.clone(), tick);
+                let spot = Row::constant(self.current.carry().s0) + self.model.spot.clone();
+                qp.le_in_ticks(spot * MIN_PUBLISHED_DIVIDEND_RATIO, h.clone(), tick);
                 5e-6
             }
         };
@@ -1128,30 +1242,42 @@ impl<'a> Step<'a> {
         } else {
             &common_info
         };
+        // When discounts are linked the curve already supplies a shape.
+        // Budget its level separately, retaining leverage where the basis
+        // is below price resolution or parity cannot locate spot.
+        let term = self
+            .long_spot_anchor()
+            .filter(|_| chain.rate_curve.is_some() && !self.carry.allow_negative_rates);
         let rate_weights: Vec<f64> = attenuation
             .iter()
-            .map(|&raw_info| {
+            .enumerate()
+            .map(|(j, &raw_info)| {
+                let prec = precision(chain, j);
+                let level = if term.is_some() && prec > 0. {
+                    let budget = RATE_DEADBAND / self.carry.max_rate.hypot(RATE_DEADBAND);
+                    let dt = at.times[j] - if j > 0 { at.times[j - 1] } else { 0. };
+                    let resolution =
+                        (self.expiry_min_tick(j).unwrap_or(tick) / self.probe.carry.s0).max(1e-4);
+                    let share = match term {
+                        Some(SpotAnchor::Anchored) => short_share(dt, resolution).powi(2),
+                        Some(SpotAnchor::Unanchored) => budget / (budget + prec.sqrt()),
+                        _ => 0.,
+                    };
+                    budget.max(share).powi(2)
+                } else {
+                    1.
+                };
                 let info = raw_info.min(10.0);
-                RATE_PRIOR_BASE_WEIGHT / (1.0 + info + 0.5 * info * info)
+                level * RATE_PRIOR_BASE_WEIGHT / (1.0 + info + 0.5 * info * info)
             })
             .collect();
-        let linked = self.long_spot_anchor().is_some() && !self.carry.allow_negative_rates;
         let scales = at
             .times
             .iter()
             .zip(&at.f)
             .enumerate()
             .map(|(j, (&t, &f))| {
-                let expiry_tick = self.expiry_min_tick(j).unwrap_or(tick);
-                let deadband = (RATE_DEADBAND * t).max(expiry_tick / f);
-                // Scale the cap by inverse standard error up to unit precision.
-                // Without pairs there is no parity evidence against funding.
-                let prec = precision(chain, j);
-                let cap = (linked && prec > 0.).then(|| {
-                    let resolution = expiry_tick.max(self.probe.carry.s0 * 1e-4);
-                    (prec.sqrt() * resolution / expiry_tick).min(1.)
-                });
-                FundingScale { deadband, cap }
+                (RATE_DEADBAND * t).max(self.expiry_min_tick(j).unwrap_or(tick) / f)
             })
             .collect();
         // Scale the basis ridge from well-identified free expiries only so a
@@ -1296,10 +1422,9 @@ impl<'a> Step<'a> {
                 continue;
             }
             let z = self.clamped_curve_rate(j).unwrap();
-            let funding = prior.scales[j];
-            let scale = funding.deadband;
+            let scale = prior.scales[j];
             let r0 = (-at.d[j].ln() - (z + self.basis) * t) / scale;
-            let weight = prior.rate_weights[j] * funding.value_and_weight(r0).1;
+            let weight = prior.rate_weights[j];
             if weight <= 0.0 {
                 continue;
             }
@@ -1358,10 +1483,9 @@ impl<'a> Step<'a> {
                 continue;
             }
             let z = self.clamped_curve_rate(j).unwrap();
-            let funding = prior.scales[j];
-            let scale = funding.deadband;
+            let scale = prior.scales[j];
             let loss =
-                |log_d: f64, b: f64| funding.value_and_weight((log_d + (z + b) * t) / scale).0;
+                |log_d: f64, b: f64| huber((((log_d + (z + b) * t) / scale).abs() - 1.).max(0.));
             change += weight * (loss(next_log_d(j), next_basis) - loss(at.d[j].ln(), self.basis));
         }
         change
@@ -1700,6 +1824,7 @@ impl<'a> Step<'a> {
         let linear = self.prepare(&mut qp)?;
         let chain = self.probe.chain;
         let at = self.current.carry();
+        self.model.add_shape(&mut qp);
         self.add_funding(&mut qp, &linear, None);
         self.add_dividend_prior(&mut qp, &linear, None);
         for (j, rows) in linear.iter().enumerate() {
@@ -1853,6 +1978,7 @@ impl<'a> Step<'a> {
         self.model.regularizer = Some(Box::new(qp.regularizer()));
 
         let guard = if qp.coupled { quotes::GUARD } else { 0. };
+        self.model.add_shape(qp);
         self.add_funding(qp, &linear, Some(pending));
         self.add_dividend_prior(qp, &linear, Some(pending));
         for (row, w) in &self.model.metric {

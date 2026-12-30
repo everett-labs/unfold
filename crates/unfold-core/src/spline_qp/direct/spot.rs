@@ -684,7 +684,8 @@ impl<'a> Driver<'a> {
             let scaled = trust.scaled;
             let damping = trust.damping;
             // Avoid expanding into a reversal near the tree's exercise boundary.
-            let reversal = accepted && !bracketed && damping <= 1e-6 && movement > 2. * prev_move;
+            let reversal =
+                accepted && !bracketed && damping <= 1e-6 && opposite && movement > 2. * prev_move;
             if reversal && trust.rejected == 0 && prev_move < 10. * tol {
                 let floor = if large_chain { 0.0001 } else { 1e-6 };
                 trust.floor = trust.floor.max(2. * damping).max(floor);

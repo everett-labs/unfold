@@ -40,6 +40,53 @@ fn bounded(raw: DecodedCarry, monotone: bool) -> Result<DecodedCarry> {
 }
 
 #[test]
+fn tiny_bend_clip_preserves_loss_and_slope_with_bounded_slacks() -> Result<()> {
+    let scale = BendScale {
+        distance: 0.5,
+        span: 0.5,
+        area: 1.,
+        resolution: 1e-4,
+        rate_share: 1.,
+        short_weight: 0.,
+        linked: true,
+        resolved: false,
+    };
+    // A mandatory move takes the standardized bend from -1 to +1.
+    let unit = scale.resolution / scale.distance;
+    let clip = 1e-7;
+    let bend = scale.penalty(Row::fixed_step(2. * unit), unit, 0., clip, 2., 0.);
+    let mut qp = Qp::default();
+    bend.add(&mut qp);
+    let (x, _) = qp.solve(1e-10)?;
+    let s = 1. - clip;
+    let loss = 2. * clip * (1. - 0.5 * clip);
+    assert!(x.iter().all(|v| v.abs() < 2.), "slacks {x:?}");
+    approx::assert_abs_diff_eq!(x[0], s, epsilon = 1e-9);
+    // The solver omits the constant half-weighted square at zero slack.
+    approx::assert_abs_diff_eq!(qp.eval_objective(&x) + 1., loss, epsilon = 1e-9);
+    approx::assert_abs_diff_eq!(qp.eval_objective(&[s, s]) + 1., loss, epsilon = 1e-15);
+    approx::assert_abs_diff_eq!(qp.regularizer()(&[s, s]), 0., epsilon = 1e-15);
+    approx::assert_abs_diff_eq!(qp.directional_derivative(&x), -4. * clip, epsilon = 1e-15);
+    approx::assert_abs_diff_eq!(bend.loss(2. * unit), loss, epsilon = 1e-15);
+    Ok(())
+}
+
+#[test]
+fn disabled_bend_skips_overflowing_residual_and_keeps_ridge() {
+    for (weight, clip) in [(0., 1.), (1., 0.)] {
+        let bend = Bend {
+            row: Row::constant(2.),
+            target: f64::MAX,
+            scale: 0.5,
+            clip,
+            weight,
+            ridge: 3.,
+        };
+        assert_eq!(bend.loss(2.), 12.);
+    }
+}
+
+#[test]
 fn spot_bounds_check_raw_and_snapped_cash() -> Result<()> {
     let max_h = CarryCurve::caps(SPOT_TIMES[1]).1 * 100.;
     let max_a = CarryCurve::caps(SPOT_TIMES[0]).0 * 100.;

@@ -196,6 +196,34 @@ fn check_funding_mismatch(mut chain: OptionChain, spread: f64) -> unfold_core::R
 }
 
 #[test]
+fn intraday_front_preserves_a_flat_basis_and_continuous_yield() -> unfold_core::Result<()> {
+    let mut chain = spot_book_at_rate(&[1, 16, 32, 48, 64, 80, 96, 112], &[], 0.02, 0.05);
+    chain.spot_ref = Some(100.);
+    chain.rate_curve = vec![RatePoint::new(1., 0.01)];
+    let fit = unfold(&chain)?;
+    assert_audit_passed(&fit);
+    let carry = fit.surface.carry();
+    let events = carry.dividends().unwrap();
+    assert!(events.is_empty(), "{events:?}");
+    // A parallel shift can change the level, but a sub-day first interval
+    // must not introduce a kink relative to the following weekly expiry.
+    for curve in [carry.zero_rates().unwrap(), carry.implied_yields().unwrap()] {
+        assert_abs_diff_eq!(curve[0], curve[1], epsilon = 0.001);
+    }
+    Ok(())
+}
+
+#[test]
+fn unanchored_weeklies_converge_with_wide_spreads_and_stale_funding() -> unfold_core::Result<()> {
+    let mut chain = spot_book_at_rate(&WEEKS, &[], 0., 0.05);
+    chain.rate_curve = vec![RatePoint::new(1., 0.01)];
+    let fit = check_funding_mismatch(chain, 0.30)?;
+    let iterations = fit.diagnostics.american_iterations;
+    assert!(iterations < 20, "{iterations} iterations");
+    Ok(())
+}
+
+#[test]
 fn stale_funding_levels_leave_the_market_rate_visible() -> unfold_core::Result<()> {
     for (stale, spread) in [
         (0.02, 0.10),
@@ -742,6 +770,44 @@ fn declining_funding_preserves_recurring_cash_through_maturity() -> unfold_core:
         }
         let quotes = fit.diagnostics.quote_fit;
         assert!(quotes.max_outside_ticks <= 1., "{quotes:?}");
+    }
+    Ok(())
+}
+
+#[test]
+fn wide_quotes_preserve_a_single_payment_and_smooth_yield() -> unfold_core::Result<()> {
+    let steps = [80, 160, 240, 320, 400, 480, 560, 640, 720, 800];
+    let (step, amount) = (360, 0.65);
+    let rate = 0.05;
+    let yield_rate = 0.02;
+    let mut chain = spot_book_at_rate(&steps, &[(step, amount)], yield_rate, rate);
+    chain.spot_ref = Some(100.);
+    chain.rate_curve = vec![RatePoint::new(1., rate)];
+    widen(&mut chain, 0.20);
+    let fit = unfold(&chain)?;
+    check_confidence(&fit);
+    let carry = fit.surface.carry();
+    let events = carry.dividends().unwrap();
+    assert_eq!(events.len(), 1, "{events:?}");
+    let event = &events[0];
+    let ex = step as f64 * DT;
+    assert!(event.earliest < ex && ex < event.latest, "{event:?}");
+    assert_abs_diff_eq!(
+        event.present_value,
+        amount * (-rate * ex).exp(),
+        epsilon = 5. * chain.tick
+    );
+
+    // Remove the escrowed cash before the payment. At constant yield the
+    // remaining stock value decays exponentially across the entire term.
+    let prepaid = carry.prepaid_forwards().unwrap();
+    let decay = (-yield_rate * steps[0] as f64 * DT).exp();
+    let pv = event.present_value;
+    let mut previous = 100. - pv;
+    for (j, &expiry) in steps.iter().enumerate() {
+        let stock = prepaid[j] - if expiry < step { pv } else { 0. };
+        assert_abs_diff_eq!(stock, previous * decay, epsilon = 3. * chain.tick);
+        previous = stock;
     }
     Ok(())
 }
