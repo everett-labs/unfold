@@ -702,6 +702,15 @@ fn spot_recovers_distinct_payments_in_either_order() -> Result<()> {
 }
 
 #[test]
+fn spot_discount_reversals_settle_while_refitting_cash() -> Result<()> {
+    let payments = [(200, 1.)];
+    let mut chain = spot_book(&[150, 250, 350], &payments, 0.);
+    chain.spot_ref = Some(100.);
+    let fit = unfold(&chain)?;
+    check_spot(&chain, &fit, &payments, 0.)
+}
+
+#[test]
 fn spot_rich_wings_cannot_turn_yield_into_cash() -> Result<()> {
     let chain = spot_book(&[100, 200, 300, 400], &[], 0.02);
     let clean = unfold(&chain)?;

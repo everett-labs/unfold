@@ -418,7 +418,6 @@ impl<'a> Driver<'a> {
         let mut prev_move = f64::INFINITY;
         let mut prev_discount_step = vec![0_f64; start.carry().d.len()];
         let mut reversed = false;
-        let linked = prev_discount_step.len() > 5 && !cfg.carry.allow_negative_rates;
         let mut best = f64::INFINITY;
         while *spent < budget {
             if !restart && trust.scaled && trust.damping > 1. / f64::EPSILON.sqrt() {
@@ -531,11 +530,11 @@ impl<'a> Driver<'a> {
                 };
                 trust.floor = trust.floor.max(trust.damping * 2.).max(floor);
             }
-            // Reweighting can alternate between two locally improving
-            // discount curves. Detect two successive reversals by comparing
-            // the net two-step displacement to each individual step.
-            let mut dampen = linked && reversal && prev_move >= 10. * tol;
-            if linked && accepted && !converged {
+            let mut dampen = reversal && prev_move >= 10. * tol;
+            // Even a single discount factor can oscillate on improving steps.
+            // Detect two successive reversals by comparing the net two-step
+            // displacement to each individual step.
+            if accepted && !converged {
                 let (mut before, mut after, mut net) = (0_f64, 0_f64, 0_f64);
                 let next = trial.candidate.surface.carry();
                 for ((old, &x), &y) in prev_discount_step
@@ -549,7 +548,9 @@ impl<'a> Driver<'a> {
                     net += (*old + delta).powi(2);
                     *old = delta;
                 }
-                let opposite = net < before.min(after);
+                // At a binding discount bound, solver noise can alternate signs.
+                let shorter = before.min(after);
+                let opposite = shorter > cfg.spline.solver_tol.powi(2) && net < shorter;
                 dampen |= reversed && opposite;
                 reversed = opposite;
             } else {
