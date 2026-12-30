@@ -136,6 +136,19 @@ impl Jet {
         if rhs.value > self.value { rhs } else { self }
     }
 
+    // Match the scalar price exactly, but keep the continuation gradient
+    // on roundoff ties. Include the strike to scale near-zero payoffs.
+    fn try_exercise(&mut self, exercise: Self, strike: f64) -> bool {
+        const EXERCISE_TIE_TOL: f64 = 1e-12;
+        let scale = strike.max(self.value).max(exercise.value);
+        let exercised = exercise.value > self.value + EXERCISE_TIE_TOL * scale;
+        self.value = self.value.max(exercise.value);
+        if exercised {
+            self.grad = exercise.grad;
+        }
+        exercised
+    }
+
     fn clamp(self, low: f64, high: f64) -> Self {
         if (low..=high).contains(&self.value) {
             self
@@ -325,7 +338,8 @@ impl Tangent {
             intrinsic
         };
         let reference = tree.reference(kind, strike, sigma, sign);
-        let fallback = reference.max(intrinsic);
+        let mut fallback = reference;
+        fallback.try_exercise(intrinsic, strike);
         let lattice = self.lattice.as_ref().zip(tree.lattice.as_ref());
         let mut earlier_discounts = Vec::new();
         let mut american = if let Some((lattice, grid)) = lattice {
@@ -342,7 +356,7 @@ impl Tangent {
                 american + weight * (reference - european)
             };
             let value = corrected(root.american, root.european, immediate, reference);
-            if value.value > fallback.value {
+            if fallback.try_exercise(value, strike) {
                 earlier_discounts = slopes
                     .into_iter()
                     .zip(&lattice.earlier)
@@ -361,7 +375,7 @@ impl Tangent {
                     })
                     .collect();
             }
-            fallback.max(value)
+            fallback
         } else if underlying.value == strike && reference.value == 0.0 {
             // Spot and forward bump independently. Futures share one coordinate.
             match self.underlying {
@@ -374,7 +388,7 @@ impl Tangent {
         };
 
         for (i, (time, exercise)) in tree.earlier_exercises(kind, strike, sigma).enumerate() {
-            if exercise > american.value {
+            if american.try_exercise(Jet::constant(exercise), strike) {
                 let discount = tree.floor.earlier[i].1;
                 american = tree.black_tangent(kind, strike, sigma, sign, time, discount);
                 earlier_discounts.clear();
@@ -383,13 +397,10 @@ impl Tangent {
                 american.grad.discount = 0.;
             }
         }
-        let premium = american.max(floor) - reference;
-        let total = european + premium.value;
-        let floor_active = floor.value > total;
-        let chosen = if floor_active { floor } else { premium };
-        if matches!(self.underlying, Underlying::Futures)
-            && (floor_active || floor.value > american.value)
-        {
+        let exercise_floor = american.try_exercise(floor, strike);
+        let mut total = Jet::constant(european) + (american - reference);
+        let floor_active = total.try_exercise(floor, strike);
+        if matches!(self.underlying, Underlying::Futures) && (floor_active || exercise_floor) {
             earlier_discounts.clear();
             if let Some(i) = floor_source {
                 earlier_discounts.resize(tree.floor.earlier.len(), 0.);
@@ -398,8 +409,8 @@ impl Tangent {
         }
         TangentPrice {
             earlier_discounts,
-            price: total.max(floor.value),
-            gradient: chosen.grad,
+            price: total.value,
+            gradient: total.grad,
             floor_active,
         }
     }
@@ -679,13 +690,12 @@ impl TangentLattice {
                 let value = knot.value(kind, strike, spot.value, s);
                 let (delta, vega) = knot.slopes(sign, strike, spot.value, s);
                 let exercise = spot.map(value, delta) + sigma.map(0.0, vega * scale);
-                if exercise.value > continuation.value {
-                    continuation = exercise;
+                if continuation.try_exercise(exercise, strike) {
                     chosen = Some(k);
                 }
             }
-            let american = continuation.max((spot + cash).payoff(sign, strike));
-            if american.value == continuation.value {
+            let mut american = continuation;
+            if !american.try_exercise((spot + cash).payoff(sign, strike), strike) {
                 for (i, path) in self.earlier.iter().enumerate() {
                     slopes[index * n + i] =
                         continuation.value * chosen.map_or(path.steps[last], |k| path.knots[k]);
@@ -709,11 +719,12 @@ impl TangentLattice {
                 let high = nodes[index + 1];
                 let spot = high.spot * down;
                 let continuation = up_weight * high.american + down_weight * low.american;
-                let american = continuation.max((spot + cash).payoff(sign, strike));
+                let mut american = continuation;
+                let exercised = american.try_exercise((spot + cash).payoff(sign, strike), strike);
                 let european = up_weight * high.european + down_weight * low.european;
                 for (i, path) in self.earlier.iter().enumerate() {
                     let slot = index * n + i;
-                    slopes[slot] = if american.value > continuation.value {
+                    slopes[slot] = if exercised {
                         0.
                     } else {
                         up_weight.value * slopes[slot + n]
@@ -732,7 +743,7 @@ impl TangentLattice {
                 for node in &mut nodes[..=level] {
                     let at_event = node.spot * event.growth + cash;
                     let exercise = event.discount * at_event.payoff(sign, strike);
-                    node.american = node.american.max(exercise);
+                    node.american.try_exercise(exercise, strike);
                 }
             }
         }
