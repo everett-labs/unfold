@@ -461,20 +461,25 @@ impl Qp {
             self.hessian.add_column(j, &terms[..=end], 2. * weight * b);
         }
     }
-    // Extend an existing w*r²/2 to min_t w*((r-t)²/2 + |t|).
-    // The r² block already exists. New variables have higher indices.
     pub fn expand(&mut self, r: &Row, w: f64) {
+        self.expand_clipped(r, w, 1.);
+    }
+    // Extend w*r²/2 to min_t w*((r-t)²/2 + clip*|t|) in the original
+    // residual units so a small clip never inflates the slack variables.
+    pub(super) fn expand_clipped(&mut self, r: &Row, w: f64, clip: f64) {
         let index = self.linear.len();
         let (t, v) = self.loss_vars(r);
         let accepted = r.const_term + r.reference_delta;
-        self.add_slope(r, w * (accepted.clamp(-1., 1.) - accepted));
+        let excess = accepted - accepted.clamp(-clip, clip);
+        self.reference_cost -= 0.5 * w * excess.powi(2);
+        self.add_slope(r, -w * excess);
         self.add_linear_terms(&t, -w * r.const_term);
         let column = &mut self.hessian.columns[index];
         column.extend(r.canonical_terms().iter().map(|&(i, a)| (i, -w * a)));
         column.push((index, w));
         self.slack_le(t.clone(), v.clone());
         self.slack_le(t * -1., v.clone());
-        self.add_linear_terms(&v, w);
+        self.add_linear_terms(&v, w * clip);
     }
     pub fn hinge(&mut self, r: Row, w: f64) {
         self.add_slope(&r, w * (r.const_term + r.reference_delta).clamp(0., 1.));
