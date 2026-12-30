@@ -33,7 +33,14 @@ pub(super) fn fit(
     let mut spent = 0;
     let attempt = |seed: &Seed, restart, cuts: &mut Vec<CalendarCut>, spent: &mut usize| {
         let driver = Driver::new(chain, cfg, selection, seed, bounds, anchor)?;
-        let selected = driver.stage(seed.select(), seed.plateau, None, restart, cuts, spent)?;
+        let selected = driver.stage(
+            seed.select(),
+            seed.plateau,
+            Start::Pilot,
+            restart,
+            cuts,
+            spent,
+        )?;
         let has_selected_dividends = selected
             .surface
             .carry()
@@ -66,6 +73,26 @@ pub(super) fn fit(
         other => other?,
     };
     Ok((result, spent))
+}
+
+fn publication_floor(spot: f64) -> f64 {
+    (MIN_PUBLISHED_DIVIDEND_RATIO + DIVIDEND_FLOOR_TOL) * spot
+}
+
+fn support_at_floor(support: &[Option<f64>], old: &CarryCurve, new: &CarryCurve) -> bool {
+    let before = old.dividend_pv_steps().unwrap();
+    let after = new.dividend_pv_steps().unwrap();
+    support.iter().any(Option::is_some)
+        && support.iter().enumerate().all(|(j, event)| {
+            event.is_none()
+                || (before[j] <= publication_floor(old.s0) && after[j] <= publication_floor(new.s0))
+        })
+}
+
+enum Start<'a> {
+    Pilot,
+    Prune(&'a Accepted),
+    Fixed(&'a Accepted),
 }
 
 struct Driver<'a> {
@@ -154,6 +181,14 @@ impl<'a> Driver<'a> {
         })
     }
 
+    fn parity_half_width(&self, j: usize) -> f64 {
+        book::parity(self.probe.chain, j)
+            .iter()
+            .map(|p| p.width * 0.5)
+            .reduce(f64::min)
+            .unwrap_or(0.)
+    }
+
     fn polish(
         &self,
         selected: Accepted,
@@ -195,21 +230,14 @@ impl<'a> Driver<'a> {
             // agree to within the noise of two independent price levels.
             // Selection noise is recorded only for candidates. Each other
             // window still has uncertainty from its two parity estimates.
-            let half_width = |j| {
-                book::parity(self.probe.chain, j)
-                    .iter()
-                    .map(|p| p.width * 0.5)
-                    .reduce(f64::min)
-                    .unwrap_or(0.)
-            };
             let floor = self.tick * std::f64::consts::SQRT_2;
             let all_windows = long
                 .then(|| forward_drift(at, None))
                 .flatten()
                 .filter(|implied| {
-                    let mut prev = half_width(0);
+                    let mut prev = self.parity_half_width(0);
                     (1..kept.len()).all(|j| {
-                        let width = half_width(j);
+                        let width = self.parity_half_width(j);
                         let noise = prev.hypot(width).max(seed.selection_noise[j]).max(floor);
                         prev = width;
                         implied(j).abs() <= noise
@@ -249,18 +277,26 @@ impl<'a> Driver<'a> {
             && support[0].is_none()
             && !plateau
             && !self.cfg.carry.allow_negative_rates;
+        let chain = self.probe.chain;
+        let weak = |j: usize, pv: f64, spot: f64| {
+            let mut floor = publication_floor(spot);
+            if chain.expiries.len() > 5 && chain.expiries[j].declared_dividend.is_none() {
+                floor = floor.max(seed.selection_noise[j]);
+            }
+            pv <= floor
+        };
         let mut current = selected;
-        loop {
+        let (mut fit, uncertainty) = loop {
             let mut fit = self.stage(
                 DividendMode::Debias(&support),
                 plateau,
-                Some(current),
+                Start::Prune(&current),
                 restart,
                 cuts,
                 spent,
             )?;
             let at = fit.surface.carry();
-            let floor = (MIN_PUBLISHED_DIVIDEND_RATIO + DIVIDEND_FLOOR_TOL) * at.s0;
+            let floor = publication_floor(at.s0);
             let cash = at.dividend_pv_steps().unwrap();
             // A flat discount curve can absorb a jump. A rejected step at
             // the floor can leave the accepted payment just above it. Check
@@ -313,18 +349,12 @@ impl<'a> Driver<'a> {
             // Debias can shrink a tentative payment below the same quote
             // noise used to select it. Recheck the support before publishing.
             for (j, (event, &pv)) in support.iter_mut().zip(cash).enumerate() {
-                let floor =
-                    if cash.len() > 5 && self.probe.chain.expiries[j].declared_dividend.is_none() {
-                        floor.max(seed.selection_noise[j])
-                    } else {
-                        floor
-                    };
-                if pv <= floor && event.take().is_some() {
+                if weak(j, pv, at.s0) && event.take().is_some() {
                     changed = true;
                 }
             }
             if !changed {
-                return Ok(fit);
+                break (fit, uncertainty);
             }
             if self.cfg.american.max_iterations - *spent < 2 {
                 bail!(UnfoldError::solver_failure(
@@ -332,7 +362,89 @@ impl<'a> Driver<'a> {
                 ));
             }
             current = fit;
+        };
+
+        // A funding kink can mask continuous yield in the raw forwards.
+        // Refit each uncertain, undeclared window on the nested support.
+        if plateau || self.spot_anchor != SpotAnchor::Anchored || chain.rate_curve.is_some() {
+            return Ok(fit);
         }
+        let mut base_loss = None;
+        for (j, expiry) in chain.expiries.iter().enumerate() {
+            let h = fit.surface.carry().dividend_pv_steps().unwrap()[j];
+            if h > uncertainty
+                || support[j].is_none()
+                || seed.selection_noise[j] == 0.
+                || expiry.declared_dividend.is_some()
+            {
+                continue;
+            }
+            if self.cfg.american.max_iterations - *spent < 2 {
+                break;
+            }
+            let saved = cuts.len();
+            let original = support[j].take();
+            match self.stage(
+                DividendMode::Debias(&support),
+                false,
+                Start::Fixed(&fit),
+                restart,
+                cuts,
+                spent,
+            ) {
+                Ok(alt) => {
+                    let tick = book::reliable_min_tick(
+                        chain,
+                        &self.selected,
+                        &self.reliability,
+                        expiry.rows.clone(),
+                    )
+                    .unwrap_or(self.tick);
+                    // A nested refit tests exactly one removal. It cannot
+                    // certify another payment that fell below the same floor.
+                    let at = alt.surface.carry();
+                    let cash = at.dividend_pv_steps().unwrap();
+                    let stable = support
+                        .iter()
+                        .enumerate()
+                        .all(|(i, event)| event.is_none() || !weak(i, cash[i], at.s0));
+                    if stable {
+                        let alt_loss = self.spread_loss(&alt.surface)?;
+                        let loss = match base_loss {
+                            Some(loss) => loss,
+                            None => self.spread_loss(&fit.surface)?,
+                        };
+                        if alt_loss <= loss + step::CASH_L1 * h / tick {
+                            fit = alt;
+                            base_loss = Some(alt_loss);
+                            continue;
+                        }
+                        base_loss = Some(loss);
+                    }
+                }
+                Err(e) if e.kind() != SolverFailure => return Err(e),
+                Err(_) => {}
+            }
+            support[j] = original;
+            cuts.truncate(saved);
+        }
+        Ok(fit)
+    }
+
+    fn spread_loss(&self, s: &Surface) -> Result<f64> {
+        let chain = self.probe.chain;
+        let mut loss = 0.;
+        for (j, rows) in chain.expiry_rows().enumerate() {
+            let pricer = s.expiry(j).unwrap().pricer();
+            for i in rows.filter(|&i| self.selected[i] && self.reliability[i] > 0.) {
+                let r = &chain.rows[i];
+                let v = pricer.price(r.kind, r.strike)?;
+                let miss = r.bid.map_or(0., |b| (b.value() - v).max(0.))
+                    + r.ask.map_or(0., |a| (v - a.value()).max(0.));
+                loss += step::huber(miss / r.tick);
+            }
+        }
+        Ok(loss)
     }
 
     #[expect(clippy::too_many_arguments)]
@@ -393,7 +505,7 @@ impl<'a> Driver<'a> {
         &self,
         mode: DividendMode<'_>,
         plateau: bool,
-        initial: Option<Accepted>,
+        start: Start<'_>,
         restart: bool,
         cuts: &mut Vec<CalendarCut>,
         spent: &mut usize,
@@ -403,23 +515,32 @@ impl<'a> Driver<'a> {
         let tol = cfg.american.tolerance_ticks;
         let n = self.selected.iter().filter(|&&v| v).count() as f64;
         let make = |s, c| self.surface(s, c);
+        let initial = match start {
+            Start::Pilot => None,
+            Start::Fixed(fit) | Start::Prune(fit) => Some(fit),
+        };
+        let pruning = matches!(start, Start::Prune(_));
         let mut trust = Trust::new(restart && initial.is_none());
         trust.scaled = restart;
         // A warm start can carry cash outside the new support. Require a
         // feasible step on this support before accepting a certificate.
         let stage_cuts = cuts.len();
-        let initial_basis = initial.as_ref().map_or(0.0, |a| a.basis);
+        let initial_basis = initial.map_or(0.0, |a| a.basis);
         let mut warm_surface: Option<Surface> = None;
         let mut warm_basis = initial_basis;
         let mut warm_passes = 0usize;
-        let start = initial.as_ref().map_or(&self.pilot, |a| &a.surface);
+        let start = initial.map_or(&self.pilot, |a| &a.surface);
         let mut predict = !restart && !self.probe.chain.calendar.pairs().is_empty();
         let mut refresh = true;
-        let mut prev_move = f64::INFINITY;
-        let mut prev_discount_step = vec![0_f64; start.carry().d.len()];
-        let mut reversed = false;
+        let large_chain = self.probe.chain.rows.len() > 1200;
         let mut best = f64::INFINITY;
+        let mut prev_move = f64::INFINITY;
+        let mut previous_direction = Vec::new();
+        let mut previous_damping = None;
+        let mut reversed = false;
         while *spent < budget {
+            // A retry or rejection breaks the pair of consecutive iterates.
+            let prev_damping = previous_damping.take();
             if !restart && trust.scaled && trust.damping > 1. / f64::EPSILON.sqrt() {
                 break;
             }
@@ -430,7 +551,7 @@ impl<'a> Driver<'a> {
                 && trust.accepted.is_none()
                 && warm_passes < 2
                 && budget - *spent >= 2
-                && self.probe.chain.rows.len() > 1200
+                && large_chain
                 && !self.probe.chain.calendar.pairs().is_empty()
             {
                 let (warm_result, next_basis) = {
@@ -478,7 +599,7 @@ impl<'a> Driver<'a> {
                 Some(&mut step),
                 self.standalone_smoothing,
             );
-            let trial = match proposal {
+            let mut trial = match proposal {
                 Err(_)
                     if *spent < budget
                         && step.exhausted
@@ -507,6 +628,7 @@ impl<'a> Driver<'a> {
                     Err(_) if predict && *spent < budget => {
                         cuts.truncate(saved_cuts);
                         predict = false;
+                        trust.restore_floor();
                         continue;
                     }
                     result => result?,
@@ -514,62 +636,76 @@ impl<'a> Driver<'a> {
             };
             predict = step.predict;
             refresh = false;
-            let converged = trial.converged(tol, n);
-            let mut trial = trial;
-            if trust.accepted.is_some() && !converged {
-                trial.accelerate(&step, &make);
+            // Both gradients belong to the full QP steps, even when only
+            // an interior point was accepted. Check before shortening either.
+            let small = trust.scaled && trust.accepted.is_some() && trial.small_step(tol, n);
+            let converged = trial.converged(tol, n)
+                || small
+                    && prev_damping.is_some_and(|d| {
+                        kink_stationary(
+                            &previous_direction,
+                            d,
+                            &step.model.direction,
+                            step.damping,
+                            tol * n.sqrt(),
+                        )
+                    });
+            let bracketed = small && !converged && trial.bracket(&step, &make, tol, n);
+            // Compare successive ordinary moves in the same coordinates.
+            // An intentional extrapolation is not evidence of a reversal.
+            let movement = trial.residual;
+            let comparison = compare_steps(
+                &previous_direction,
+                &step.model.direction,
+                cfg.spline.solver_tol,
+            );
+            let (opposite, outer) = comparison.unwrap_or_default();
+            if trust.accepted.is_some() && !converged && !bracketed && !opposite {
+                trial.accelerate(
+                    &step,
+                    &make,
+                    outer.filter(|_| step.dynamic_weights.is_some()),
+                );
             }
             let accepted = trust.accepted.is_none() || trial.change <= 0.;
-            let reversal = accepted && trust.damping <= 1e-6 && trial.residual > 2. * prev_move;
+            // Only return an unfinished fit when the entire support is
+            // binding. Other payments can still move above the noise floor.
+            // Polish must recertify the reduced support before publication.
+            if accepted && trust.accepted.is_some() && pruning {
+                let old = current.carry();
+                let new = trial.candidate.surface.carry();
+                if let DividendMode::Debias(support) = mode {
+                    if support_at_floor(support, old, new) {
+                        return Ok(trial.candidate);
+                    }
+                }
+            }
+            let direction = step.model.direction;
+            let scaled = trust.scaled;
+            let damping = trust.damping;
             // Avoid expanding into a reversal near the tree's exercise boundary.
+            let reversal = accepted && !bracketed && damping <= 1e-6 && movement > 2. * prev_move;
             if reversal && trust.rejected == 0 && prev_move < 10. * tol {
-                let floor = if self.probe.chain.rows.len() > 1200 {
-                    0.0001
-                } else {
-                    1e-6
-                };
-                trust.floor = trust.floor.max(trust.damping * 2.).max(floor);
+                let floor = if large_chain { 0.0001 } else { 1e-6 };
+                trust.floor = trust.floor.max(2. * damping).max(floor);
             }
             let mut dampen = reversal && prev_move >= 10. * tol;
-            // Even a single discount factor can oscillate on improving steps.
-            // Detect two successive reversals by comparing the net two-step
-            // displacement to each individual step.
-            if accepted && !converged {
-                let (mut before, mut after, mut net) = (0_f64, 0_f64, 0_f64);
-                let next = trial.candidate.surface.carry();
-                for ((old, &x), &y) in prev_discount_step
-                    .iter_mut()
-                    .zip(&current.carry().d)
-                    .zip(&next.d)
-                {
-                    let delta = y - x;
-                    before += old.powi(2);
-                    after += delta.powi(2);
-                    net += (*old + delta).powi(2);
-                    *old = delta;
-                }
-                // At a binding discount bound, solver noise can alternate signs.
-                let shorter = before.min(after);
-                let opposite = shorter > cfg.spline.solver_tol.powi(2) && net < shorter;
-                dampen |= reversed && opposite;
-                reversed = opposite;
-            } else {
-                reversed = false;
-            }
+            dampen |= accepted && !bracketed && reversed && opposite;
             if accepted {
-                prev_move = trial.residual;
+                prev_move = movement;
+                previous_direction = direction;
+                previous_damping = small.then_some(damping);
             }
-            let stalled = accepted
-                && trust.rejected >= 2
-                && self.probe.chain.rows.len() > 1200
+            reversed = accepted && opposite;
+
+            let after_rejections = accepted && trust.rejected >= 2;
+            let stalled = after_rejections
+                && large_chain
                 && trial.residual > best * 0.9
                 && trial.gradient < tol * n.sqrt();
-            let cautious = accepted
-                && trust.rejected >= 2
-                && (self.probe.chain.rows.len() > 1200 && trial.predicted >= 0.
-                    || trial.change > 0.25 * trial.predicted);
-            let damping = trust.damping;
-            if accepted && trust.rejected >= 2 {
+            let cautious = after_rejections
+                && (large_chain && trial.predicted >= 0. || trial.change > 0.25 * trial.predicted);
+            if after_rejections {
                 best = best.min(trial.residual);
             }
             let precondition = !self.contrast.is_empty()
@@ -578,38 +714,119 @@ impl<'a> Driver<'a> {
                 && trial.residual < tol
                 && trial.gradient >= tol * n.sqrt();
             if stalled {
-                trust.floor = trust.floor.max(damping * 2.);
+                trust.floor = trust.floor.max(2. * damping);
             }
-            trust.consider(trial);
+            trust.consider(trial, tol, n);
+            if opposite {
+                trust.restore_floor();
+            }
             if dampen {
                 trust.dampen();
             }
             if cautious {
-                let factor = if self.probe.chain.rows.len() > 1200 {
-                    0.8
-                } else {
-                    0.9
-                };
+                let factor = if large_chain { 0.8 } else { 0.9 };
                 trust.damping = trust.damping.max(factor * damping);
             }
             if trust.checked >= 2 && converged {
                 return Ok(trust.accepted.expect("first feasible trial is accepted"));
             }
             // Scalar damping can shrink steps below tolerance while high-weight
-            // quotes still carry a large KKT gradient. Switch once to curvature
-            // preconditioning in place instead of grinding damping to overflow.
+            // quotes still carry a large KKT gradient. If even that small step
+            // was rejected on the pilot pass, restart in the scaled metric
+            // before spending the remaining budget on the same exercise policy.
             if precondition {
+                if !accepted && initial.is_none() {
+                    break;
+                }
                 trust.scaled = true;
                 trust.damping = 0.001;
-                trust.floor = 1e-7;
+                trust.floor = Trust::NORMAL_FLOOR;
                 trust.rejected = 0;
+                prev_move = f64::INFINITY;
                 best = f64::INFINITY;
+            }
+            if trust.scaled != scaled || (!accepted && comparison.is_none()) {
+                previous_direction.clear();
+                previous_damping = None;
+                reversed = false;
             }
         }
         bail!(UnfoldError::solver_failure(
             "American spot SQP did not converge"
         ))
     }
+}
+
+// Both the reversal heuristic and the stationarity test require one metric.
+fn step_products(previous: &[(f64, f64)], next: &[(f64, f64)]) -> Option<(f64, f64, f64)> {
+    if previous.len() != next.len() {
+        return None;
+    }
+    let (mut before, mut after, mut dot) = (0., 0., 0.);
+    for (&(a, w), &(b, v)) in previous.iter().zip(next) {
+        if w != v {
+            return None;
+        }
+        before += w * a * a;
+        after += w * b * b;
+        dot += w * a * b;
+    }
+    Some((before, after, dot))
+}
+
+// Project zero onto the segment between opposing one-sided gradients.
+// Evaluate the norm directly to avoid cancellation near a perfect reversal.
+fn kink_stationary(
+    previous: &[(f64, f64)],
+    prev_damping: f64,
+    next: &[(f64, f64)],
+    damping: f64,
+    limit: f64,
+) -> bool {
+    let Some((before, after, dot)) = step_products(previous, next) else {
+        return false;
+    };
+    if dot >= 0. {
+        return false;
+    }
+    // A negative dot product puts the projection strictly inside the segment.
+    let a = 2. * prev_damping;
+    let b = 2. * damping;
+    let left = b * b * after - a * b * dot;
+    let right = a * a * before - a * b * dot;
+    let t = right / (left + right);
+    let norm2 = previous
+        .iter()
+        .zip(next)
+        .map(|(&(x, w), &(y, _))| w * ((1. - t) * a * x + t * b * y).powi(2))
+        .sum::<f64>();
+    norm2.sqrt() < limit
+}
+
+// Compare undilated fixed-point steps in one metric. Reversals past
+// 120 degrees signal oscillation. For nearly collinear contractions,
+// project p_next onto p_previous and sum the geometric tail. At nearly
+// constant speed, use a bounded step instead of summing a divergent tail.
+fn compare_steps(
+    previous: &[(f64, f64)],
+    next: &[(f64, f64)],
+    tol: f64,
+) -> Option<(bool, Option<f64>)> {
+    let (before, after, dot) = step_products(previous, next)?;
+    if before.min(after) <= tol * tol {
+        return None;
+    }
+    let cosine = dot / (before * after).sqrt();
+    let outer = if cosine > 0.92 && after <= 1.15 * before {
+        Some(if after < before {
+            before / (before - dot)
+        } else {
+            Trial::OUTER_FACTOR
+        })
+    } else {
+        None
+    };
+    Some((cosine < -0.5, outer))
 }
 
 // For an affine zero rate the log forward growth over [s, t] is
@@ -710,236 +927,4 @@ fn recover_cash(
 }
 
 #[cfg(test)]
-mod tests {
-    use super::super::tests::spot;
-    use super::*;
-
-    #[test]
-    fn financing_retry_reserves_later_cash_and_only_recovers_publishable_amounts() {
-        let times = [0.1, 0.3, 0.31, 0.5];
-        let cap = CarryCurve::caps(times[2]).1 * 100.;
-        // The later payment must survive even though its implied drop is small.
-        for (later, expected) in [(0.4, cap - 0.4), (cap - 0.049, 0.), (cap - 0.051, 0.051)] {
-            let pv = recover_cash(
-                &[0., 0., later, 0.],
-                &[None, Some(3.), Some(later), None],
-                &times,
-                100.,
-                &[100., 85., 84.95, 83.],
-                &[1.; 4],
-                0.1,
-            );
-            approx::assert_abs_diff_eq!(pv[1], expected, epsilon = 1e-12);
-            assert_eq!(pv[2], later);
-            assert_eq!(pv[3], 0.);
-        }
-    }
-
-    #[test]
-    fn failed_calendar_refinements_leave_no_cuts_for_damped_retries() -> Result<()> {
-        // Invert the term structure so a single refinement cannot clear
-        // all the moving calendar extrema.
-        let times = [0.25, 0.5];
-        let mut input = spot::chain_at_rate(&times, 0., &[], 0.);
-        input.expiries.swap(0, 1);
-        for (expiry, t) in input.expiries.iter_mut().zip(times) {
-            expiry.maturity = t;
-        }
-        let mut cfg = FitConfig::default();
-        cfg.spline.max_cal_refinements = 1;
-        cfg.american.max_iterations = 2;
-        let listed = input.prepare()?;
-        let (chain, raw) = prepare(&listed, &cfg)?;
-        let bounds = times.map(|t| cfg.carry.discount_bounds(chain.spec, t, false));
-        let seed = seed::spot_seed(&chain, &raw, &cfg, &bounds, CashPolicy::Joint)?;
-        let selection = [ResolvedQuoteSelection::All; 2];
-        let driver = Driver::new(&chain, &cfg, &selection, &seed, &bounds, None)?;
-        let mode = seed.select();
-        let trust = Trust::new(false);
-        let mut step = driver.step(mode, seed.plateau, true, true, &driver.pilot, &trust, 0.);
-        let make = |s, c| driver.surface(s, c);
-        let mut proposed = vec![];
-        let first = driver
-            .probe
-            .program(None, &mut proposed, &make, Some(&mut step), None);
-        assert!(first.is_err_and(|e| e.kind() == SolverFailure));
-        assert!(!proposed.is_empty(), "expected cuts before exhaustion");
-
-        let mut cuts = vec![];
-        let mut spent = 0;
-        let result = driver.stage(mode, seed.plateau, None, false, &mut cuts, &mut spent);
-        assert!(result.is_err_and(|e| e.kind() == SolverFailure));
-        assert_eq!(spent, cfg.american.max_iterations);
-        assert!(cuts.is_empty(), "leaked {} cuts after retry", cuts.len());
-        Ok(())
-    }
-
-    #[test]
-    fn cash_polish_recovers_the_jump_without_shrinkage() -> Result<()> {
-        let times = [0.1, 0.3, 0.5, 0.8];
-        let input = spot::chain_at_rate(&times, 0., &[(0.2, 4.)], 0.05);
-        let cfg = FitConfig::default();
-        let listed = input.prepare()?;
-        let (chain, raw) = prepare(&listed, &cfg)?;
-        let bounds = times.map(|t| cfg.carry.discount_bounds(chain.spec, t, false));
-        let seed = seed::spot_seed(&chain, &raw, &cfg, &bounds, CashPolicy::Joint)?;
-        let selection = [ResolvedQuoteSelection::All; 4];
-        let driver = Driver::new(&chain, &cfg, &selection, &seed, &bounds, None)?;
-        let mut cuts = vec![];
-        let mut spent = 0;
-        let mode = seed.select();
-        let selected = driver.stage(mode, seed.plateau, None, false, &mut cuts, &mut spent)?;
-        let before = spot::cash_error(&selected.surface);
-        let full = driver.polish(selected, &seed, false, &mut cuts, &mut spent)?;
-        let after = spot::cash_error(&full.surface);
-        assert!(after < 0.05 && after < before, "{before} -> {after}");
-        spot::check_prices(&input, &full.surface)
-    }
-
-    #[test]
-    fn debias_recertifies_after_removing_a_spurious_payment() -> Result<()> {
-        let times = [0.25, 0.5, 0.75];
-        let input = spot::chain_at_rate(&times, 0., &[], 0.);
-        let listed = input.prepare()?;
-        let mut cfg = FitConfig::default();
-        let (chain, raw) = prepare(&listed, &cfg)?;
-        let bounds = times.map(|t| cfg.carry.discount_bounds(chain.spec, t, false));
-        let selection = [ResolvedQuoteSelection::All; 3];
-        // Seed a small payment on a flat book. Its prior influences selection,
-        // but the quotes alone cannot support it during debiasing.
-        let seed = Seed {
-            anchor: SpotAnchor::Anchored,
-            base: raw.trial(&chain, 100., vec![100.; 3], vec![1.; 3], vec![0., 0.2, 0.])?,
-            plateau: false,
-            plateau_expiries: vec![false; 3],
-            allowed: vec![false, true, false],
-            endogenous_allowed: vec![false, true, false],
-            selection_noise: vec![0.; 3],
-            continuous: false,
-        };
-        let run = |cfg: &FitConfig, recertify: bool| -> Result<_> {
-            let driver = Driver::new(&chain, cfg, &selection, &seed, &bounds, None)?;
-            let mut cuts = vec![];
-            let mut spent = 0;
-            let mode = seed.select();
-            let selected = driver.stage(mode, seed.plateau, None, false, &mut cuts, &mut spent)?;
-            let events = selected.surface.carry().dividends().unwrap();
-            assert_eq!(events.len(), 1);
-            assert_eq!(events[0].latest, times[1]);
-            let fit = if recertify {
-                driver.polish(selected, &seed, false, &mut cuts, &mut spent)?
-            } else {
-                // Control: stop on the original support before pruning.
-                let support = [None, Some(events[0].present_value), None];
-                driver.stage(
-                    DividendMode::Debias(&support),
-                    seed.plateau,
-                    Some(selected),
-                    false,
-                    &mut cuts,
-                    &mut spent,
-                )?
-            };
-            let carry = fit.surface.carry();
-            assert_eq!(carry.raw_dividend_pv_steps(), carry.dividend_pv_steps());
-            Ok((fit.surface, spent))
-        };
-        let (constrained, pruned) = run(&cfg, false)?;
-        let carry = constrained.carry();
-        let [event] = carry.dividends().unwrap() else {
-            panic!("fixed support lost its payment");
-        };
-        approx::assert_abs_diff_eq!(
-            event.present_value,
-            MIN_PUBLISHED_DIVIDEND_RATIO * carry.s0,
-            epsilon = DIVIDEND_FLOOR_TOL * carry.s0
-        );
-        let (surface, passes) = run(&cfg, true)?;
-        let events = surface.carry().dividends().unwrap();
-        assert!(events.is_empty(), "{events:?}");
-        // The reduced model needs two feasible trials of its own.
-        assert!(passes >= pruned + 2);
-        let audit = crate::audit_surface(&surface, Some(&input), 1e-4, 0.)?;
-        assert!(audit.passed, "{audit:?}");
-        cfg.american.max_iterations = passes - 1;
-        assert!(run(&cfg, true).is_err_and(|e| e.kind() == SolverFailure));
-        Ok(())
-    }
-
-    #[test]
-    fn wide_spread_chain_converges_promptly_under_scaled_restart() -> Result<()> {
-        // A 200-tick wide book forced onto scaled coordinates (restart = true)
-        // must keep noise-scaled trust damping and converge well within 15 passes.
-        let times = [0.1, 0.25, 0.45, 0.7, 1.0, 1.35];
-        let mut input = spot::chain_at_rate(&times, 0.01, &[], 0.04);
-        input.spot_ref = None;
-        for expiry in &mut input.expiries {
-            for q in &mut expiry.quotes {
-                if let (Some(b), Some(a)) = (q.bid, q.ask) {
-                    let mid = b.midpoint(a);
-                    q.bid = Some((mid - 1.).max(0.01));
-                    q.ask = Some(mid + 1.);
-                }
-            }
-        }
-        let listed = input.prepare()?;
-        let cfg = FitConfig::default();
-        let (chain, raw) = prepare(&listed, &cfg)?;
-        let bounds = times.map(|t| cfg.carry.discount_bounds(chain.spec, t, false));
-        let seed = seed::spot_seed(&chain, &raw, &cfg, &bounds, CashPolicy::Joint)?;
-        let selection = [ResolvedQuoteSelection::All; 6];
-        let driver = Driver::new(&chain, &cfg, &selection, &seed, &bounds, None)?;
-        let mut cuts = vec![];
-        let mut spent = 0;
-        let mode = seed.select();
-        let fit = driver.stage(mode, seed.plateau, None, true, &mut cuts, &mut spent)?;
-        assert!(
-            spent <= 15,
-            "scaled restart on 200-tick wide chain took {spent} iterations"
-        );
-        let audit = crate::audit_surface(&fit.surface, Some(&input), 1e-4, 0.)?;
-        assert!(audit.passed, "{audit:?}");
-        Ok(())
-    }
-
-    #[test]
-    fn warm_probe_path_never_crashes_with_invalid_input_on_steep_wings() -> Result<()> {
-        // Exercise the >1200-row warm-probe path on a steep short-vol multi-expiry
-        // book and ensure any unpriceable warm candidate falls back cleanly.
-        let times = [0.05, 0.1, 0.2, 0.35, 0.55, 0.8, 1.1];
-        let expiries = times
-            .iter()
-            .map(|&t| {
-                let d = (-0.04_f64 * t).exp();
-                let f = 100. / d;
-                let mut quotes = Vec::new();
-                for i in 0..95 {
-                    let k = 60. + f64::from(i);
-                    for kind in [OptionKind::Call, OptionKind::Put] {
-                        let v = crate::black::black_price(kind, f, k, t, 0.12, d);
-                        let quote = if kind == OptionKind::Call {
-                            crate::Quote::call
-                        } else {
-                            crate::Quote::put
-                        };
-                        quotes.push(if v > 0.01 {
-                            quote(k, v - 0.005, v + 0.005)
-                        } else {
-                            crate::Quote::ask_only(kind, k, v + 0.01)
-                        });
-                    }
-                }
-                crate::ExpiryQuotes::new(t, quotes)
-            })
-            .collect::<Vec<_>>();
-        let input = crate::OptionChain::new(
-            crate::ContractSpec::linear_spot(crate::ExerciseStyle::American),
-            0.01,
-            expiries,
-        );
-        assert!(input.expiries.iter().map(|e| e.quotes.len()).sum::<usize>() > 1200);
-        let fit = crate::unfold(&input)?;
-        assert!(fit.audit.as_ref().unwrap().passed);
-        Ok(())
-    }
-}
+mod tests;

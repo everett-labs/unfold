@@ -148,8 +148,8 @@ fn engine_anchors_only_the_requested_fit() -> crate::Result<()> {
     let target = atm_call(&previous)?;
     let fresh = atm_call(&plain)?;
     let adjusted = atm_call(&anchored)?;
-    assert!((adjusted - target).abs() < (fresh - target).abs());
-    println!(
+    assert!(
+        (adjusted - target).abs() < (fresh - target).abs(),
         "ATM normalized call, previous={target:.10}, plain={fresh:.10}, anchored={adjusted:.10}"
     );
     Ok(())
@@ -190,7 +190,6 @@ fn quote_selection_contract_default_resolves_per_chain() -> crate::Result<()> {
             base.diagnostics.quote_fit.n_evaluated_quotes,
             explicit.diagnostics.quote_fit.n_evaluated_quotes
         );
-        println!("{name} ContractDefault -> {expected:?}, prices and densities match");
     }
     Ok(())
 }

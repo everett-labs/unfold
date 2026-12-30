@@ -337,42 +337,76 @@ impl fmt::Debug for Pricer<'_> {
     }
 }
 
-/// Each resolution has its own lazy tree. Reprice the candidates that could
-/// set the maximum on adjacent even and odd grids to reduce lattice oscillation.
-pub(crate) struct CalendarPricers<'a> {
-    coarse: Pricer<'a>,
+/// Adjacent even and odd grids reduce lattice oscillation. Each pricer
+/// builds its own tree lazily, or borrows the corresponding terminal tree.
+struct CalendarGrid<'a> {
     even: Pricer<'a>,
     odd: Pricer<'a>,
 }
 
+#[derive(Clone, Copy)]
+enum CalendarResolution {
+    Refined,
+    Doubled,
+}
+
+/// Preserve the grid when repricing a leg to differentiate a calendar gap.
+#[derive(Clone, Copy)]
+pub(crate) struct CalendarPrice {
+    price: ContractPrice,
+    resolution: CalendarResolution,
+}
+
+impl CalendarPrice {
+    pub fn value(self) -> f64 {
+        self.price.value()
+    }
+
+    pub fn shifted(
+        self,
+        pricers: &CalendarPricers<'_>,
+        kind: OptionKind,
+        strike: f64,
+    ) -> Result<ContractPrice> {
+        pricers
+            .price(self.resolution, kind, strike, None)
+            .map(|p| p.price)
+    }
+}
+
+pub(crate) struct CalendarPricers<'a> {
+    coarse: Pricer<'a>,
+    refined: CalendarGrid<'a>,
+    doubled: CalendarGrid<'a>,
+}
+
 impl<'a> CalendarPricers<'a> {
     pub(crate) fn new(expiry: Expiry<'a>) -> Result<Self> {
-        // Certify and audit American calendars on the same refined exercise grid.
+        const REFINED: usize = 200;
+        let pricer = |n| {
+            expiry
+                .pricer()
+                .with_refined_exercise()
+                .with_min_tree_steps(n)
+        };
+        let grid = |n| -> Result<_> {
+            Ok(CalendarGrid {
+                even: pricer(n)?,
+                odd: pricer(n + 1)?,
+            })
+        };
         Ok(Self {
-            coarse: expiry
-                .pricer()
-                .with_refined_exercise()
-                .with_min_tree_steps(75)?,
-            even: expiry
-                .pricer()
-                .with_refined_exercise()
-                .with_min_tree_steps(200)?,
-            odd: expiry
-                .pricer()
-                .with_refined_exercise()
-                .with_min_tree_steps(201)?,
+            coarse: pricer(75)?,
+            refined: grid(REFINED)?,
+            doubled: grid(2 * REFINED)?,
         })
     }
 
-    pub(crate) fn refined(
-        &self,
-        kind: OptionKind,
-        strike: f64,
-        mut cache: Option<&mut TerminalPrices>,
-    ) -> Result<ContractPrice> {
-        let even = self.even.audit_price(kind, strike, cache.as_deref_mut())?;
-        let odd = self.odd.audit_price(kind, strike, cache)?;
-        Ok(ContractPrice::new(even.value().midpoint(odd.value())))
+    fn grid(&self, resolution: CalendarResolution) -> &CalendarGrid<'a> {
+        match resolution {
+            CalendarResolution::Refined => &self.refined,
+            CalendarResolution::Doubled => &self.doubled,
+        }
     }
 
     pub(crate) const DEFAULT_TOLERANCE: f64 = 1e-3;
@@ -406,7 +440,7 @@ impl<'a> CalendarPricers<'a> {
         tolerance: f64,
         maximum: f64,
         mut cache: Option<&mut TerminalPrices>,
-    ) -> Result<(ContractPrice, ContractPrice)> {
+    ) -> Result<Option<(CalendarPrice, CalendarPrice)>> {
         let near = self
             .coarse
             .audit_price(kind, strike, cache.as_deref_mut())?;
@@ -416,13 +450,49 @@ impl<'a> CalendarPricers<'a> {
         // A coarse tree can reverse the sign of a small inversion. Allow
         // one tolerance of lattice error on each leg before screening out
         // a pair that could cross the limit or beat an existing violation.
-        if near.value() - far.value() >= maximum.max(tolerance) - 2. * tolerance {
-            return Ok((
-                self.refined(kind, strike, cache.as_deref_mut())?,
-                later.refined(kind, strike, cache)?,
-            ));
+        if near.value() - far.value() < maximum.max(tolerance) - 2. * tolerance {
+            return Ok(None);
         }
-        Ok((near, far))
+        let near = self.refined(kind, strike, cache.as_deref_mut())?;
+        let far = later.refined(kind, strike, cache.as_deref_mut())?;
+        let gap = near.value() - far.value();
+        // Even a confirmed violation may require a larger correction
+        // at double resolution. Select one grid for both legs of the cut.
+        // Allow a quarter of the coarse margin on each refined leg.
+        if gap >= maximum.max(tolerance) - 0.5 * tolerance {
+            let grid = CalendarResolution::Doubled;
+            let a = self.price(grid, kind, strike, cache.as_deref_mut())?;
+            let b = later.price(grid, kind, strike, cache)?;
+            if a.value() - b.value() > gap {
+                return Ok(Some((a, b)));
+            }
+        }
+        Ok(Some((near, far)))
+    }
+
+    pub(crate) fn refined(
+        &self,
+        kind: OptionKind,
+        strike: f64,
+        cache: Option<&mut TerminalPrices>,
+    ) -> Result<CalendarPrice> {
+        self.price(CalendarResolution::Refined, kind, strike, cache)
+    }
+
+    fn price(
+        &self,
+        resolution: CalendarResolution,
+        kind: OptionKind,
+        strike: f64,
+        mut cache: Option<&mut TerminalPrices>,
+    ) -> Result<CalendarPrice> {
+        let grid = self.grid(resolution);
+        let even = grid.even.audit_price(kind, strike, cache.as_deref_mut())?;
+        let odd = grid.odd.audit_price(kind, strike, cache)?;
+        Ok(CalendarPrice {
+            price: ContractPrice::new(even.value().midpoint(odd.value())),
+            resolution,
+        })
     }
 
     /// Reprice over the observed inversion, using the actual change in
@@ -431,13 +501,14 @@ impl<'a> CalendarPricers<'a> {
         &self,
         kind: OptionKind,
         strike: f64,
-        price: ContractPrice,
+        price: CalendarPrice,
         gap: f64,
     ) -> Result<Option<f64>> {
-        let expiry = self.even.expiry;
-        let scale = self.even.premium_scale();
-        let call = self.even.european_price(OptionKind::Call, strike)?;
-        let european = self.even.european_price(kind, strike)?;
+        let grid = self.grid(price.resolution);
+        let expiry = grid.even.expiry;
+        let scale = grid.even.premium_scale();
+        let call = grid.even.european_price(OptionKind::Call, strike)?;
+        let european = grid.even.european_price(kind, strike)?;
         let x = strike / expiry.forward();
         let Some((step, sigma)) = calendar_step(call, scale, x, expiry.maturity(), gap) else {
             return Ok(None);
@@ -445,7 +516,7 @@ impl<'a> CalendarPricers<'a> {
         let bumped = |p: &Pricer<'_>| {
             Pricer::exercise_price(p.exercise_tree(), kind, strike, sigma, european + step, 1.)
         };
-        let moved = bumped(&self.even)?.midpoint(bumped(&self.odd)?);
+        let moved = bumped(&grid.even)?.midpoint(bumped(&grid.odd)?);
         let slope = (moved - price.value()) / step;
         if !slope.is_finite() {
             bail!(UnfoldError::solver_failure(

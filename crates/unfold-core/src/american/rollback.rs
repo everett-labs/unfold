@@ -100,10 +100,20 @@ impl super::ExerciseFloor {
     // Convexity bounds its discounted payoff from below even without
     // knowing the distribution at that date.
     pub(crate) fn value(&self, kind: OptionKind, strike: f64) -> f64 {
-        self.earlier
-            .iter()
-            .map(|&(forward, discount)| discount * kind.intrinsic(forward, strike))
-            .fold(kind.intrinsic(self.underlying, strike), f64::max)
+        self.maximum(kind, strike).0
+    }
+
+    pub(super) fn maximum(&self, kind: OptionKind, strike: f64) -> (f64, Option<usize>) {
+        let mut value = kind.intrinsic(self.underlying, strike);
+        let mut source = None;
+        for (i, &(forward, discount)) in self.earlier.iter().enumerate() {
+            let exercise = discount * kind.intrinsic(forward, strike);
+            if exercise > value {
+                value = exercise;
+                source = Some(i);
+            }
+        }
+        (value, source)
     }
 }
 

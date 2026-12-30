@@ -269,6 +269,130 @@ fn calendar_book() -> OptionChain {
 }
 
 #[test]
+fn line_search_checks_repriced_gain_and_full_step_convergence() -> crate::Result<()> {
+    use crate::QuoteSelection::All;
+
+    let mut input = calendar_book();
+    input.expiries.truncate(1);
+    let chain = input.prepare()?;
+    let cfg = FitConfig::default();
+    let base = crate::carry::estimate_carry(&chain, &cfg.carry)?;
+    let selection = [ResolvedQuoteSelection::All];
+    let probe = Probe::fit(&chain, &base, All, &cfg.spline, &selection)?;
+    let steps = cfg.american.min_tree_steps;
+    let tol = cfg.spline.solver_tol;
+    let make = |s, c| Surface::new(s, c, input.spec, selection.to_vec(), steps, tol);
+    let current = make(probe.solution(), base.clone());
+    let mut step = futures_step(&probe, &cfg, &current, &[(0.9, 1.)], &[false; 2], &[1.; 2]);
+    step.damping = Trust::INITIAL;
+    // Isolate a quadratic loss on a one-unit forward move.
+    let start = base.f[0];
+    let moved = base.trial(&chain, base.s0, vec![start + 1.], base.d.clone(), vec![])?;
+    step.model.quotes.push(vec![]);
+    step.model.pairs.push(vec![]);
+    step.model.reg_solution = vec![1.];
+    step.model.max_extrapolation = 4.;
+    let mut advance =
+        |loss: fn(f64) -> f64, slope, ratio, damping_work, outer| -> crate::Result<f64> {
+            step.model.regularizer = Some(Box::new(move |x| loss(x[0])));
+            step.model.change = loss(1.);
+            step.model.slope = slope;
+            step.model.predicted = step.model.change / ratio;
+            step.model.damping_work = damping_work;
+            let candidate = make(probe.solution(), moved.clone());
+            let mut trial = Trial::verify(
+                &step,
+                (candidate, SolverStatus::Solved, TerminalPrices::default()),
+            )?;
+            trial.accelerate(&step, &make, outer);
+            Ok(trial.candidate.surface.carry().forwards()[0])
+        };
+
+    // The minimum at 1.5 is feasible and improves the loss in every case.
+    let short = |x: f64| 0.4 * x * (x - 3.);
+    for (ratio, work) in [(0.8, 0.), (1.15, 0.), (0.8, 0.6)] {
+        assert_eq!(
+            advance(short, -1.2, ratio, work, None)?,
+            start + 1.,
+            "ratio={ratio}, work={work}"
+        );
+    }
+    for (ratio, work) in [(1.16, 0.), (0.85, 0.6)] {
+        let alpha = advance(short, -1.2, ratio, work, None)? - start;
+        assert!(
+            alpha > 1. && short(alpha) < short(1.),
+            "ratio={ratio}, work={work}, alpha={alpha}"
+        );
+    }
+
+    // Overshooting a minimum at 0.6 still decreases the loss, so an
+    // accept/reject-only policy would keep crossing it.
+    let overshoot = |x: f64| x * (x - 1.2);
+    let forward = advance(overshoot, -1.2, 1. / 3., 0., None)?;
+    approx::assert_abs_diff_eq!(forward, start + 0.6, epsilon = 1e-12);
+
+    // A proposal for a longer move may use a relaxed gain check,
+    // but that cannot justify contracting an already accurate step.
+    let steep = |x: f64| x * (0.9 * x - 1.);
+    assert_eq!(advance(steep, -1., 0.8, 0., Some(1.45))?, start + 1.);
+
+    let concave = |x: f64| -x * (1. + x);
+    let forward = advance(concave, -1., 4., 0., None)?;
+    assert!(concave(forward - start) < concave(1.), "forward={forward}");
+
+    let exact = |x: f64| (x - 1.).powi(2) - 1.;
+    let forward = advance(exact, -2., 1., 0., Some(2.))?;
+    assert!(
+        forward > start + 1. && forward <= start + 1.45,
+        "forward={forward}, start={start}"
+    );
+    assert!(
+        exact(forward - start) < 0.75 * exact(1.),
+        "forward={forward}, start={start}"
+    );
+
+    // Cross the kink of 200 |x| + 50 y + y²/2 a quarter of the way
+    // along a heavily damped step. Halving improves the loss, but the
+    // remaining y gradient alone rules out convergence.
+    step.scaled = true;
+    step.damping = 5e6;
+    let dx = 200. / (2. * step.damping);
+    let dy = -50. / (2. * step.damping);
+    let loss = move |p: &[f64]| {
+        200. * ((p[0] - dx / 4.).abs() - dx / 4.) + 50. * p[1] + 0.5 * p[1].powi(2)
+    };
+    step.model.reg_solution = vec![dx, dy];
+    step.model.regularizer = Some(Box::new(loss));
+    step.model.change = loss(&[dx, dy]);
+    step.model.gradient = 200_f64.hypot(50.);
+    let slope = -200. * dx + 50. * dy;
+    let predicted = slope + 0.5 * dy.powi(2);
+    for (slope, predicted, adopted) in [
+        (slope, -0.006, false),
+        (f64::NAN, predicted, false),
+        (slope, predicted, true),
+    ] {
+        step.model.slope = slope;
+        step.model.predicted = predicted;
+        let mut trial = Trial::verify(
+            &step,
+            (
+                make(probe.solution(), moved.clone()),
+                SolverStatus::Solved,
+                TerminalPrices::default(),
+            ),
+        )?;
+        assert_eq!(trial.bracket(&step, &make, 0.1, 1.), adopted);
+        assert_eq!(trial.change < 0., adopted);
+        assert!(
+            !trial.converged(0.1, 1.),
+            "slope={slope}, predicted={predicted}"
+        );
+    }
+    Ok(())
+}
+
+#[test]
 fn single_comparable_delivery_tracks_the_trial_forward_on_both_sides_of_the_seed()
 -> crate::Result<()> {
     let mut input = calendar_book();

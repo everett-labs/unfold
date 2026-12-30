@@ -623,9 +623,12 @@ fn check_spot(
     assert_eq!(events.len(), payments.len());
     let pv = |n: usize, amount: f64| amount * (-RATE * n as f64 * DT).exp();
     for (event, &(n, cash)) in events.iter().zip(payments) {
+        let j = input
+            .expiries
+            .partition_point(|e| e.maturity < n as f64 * DT);
         assert_eq!(
             (event.earliest, event.latest),
-            ((n - 50) as f64 * DT, (n + 50) as f64 * DT)
+            (input.expiries[j - 1].maturity, input.expiries[j].maturity)
         );
         assert_abs_diff_eq!(event.present_value, pv(n, cash), epsilon = 5. * tick);
         assert_abs_diff_eq!(event.estimated_cash, cash, epsilon = 5. * tick);
@@ -699,6 +702,15 @@ fn spot_recovers_distinct_payments_in_either_order() -> Result<()> {
         same_spot_prices(&chain, &fit, &other, 1e-6)?;
     }
     Ok(())
+}
+
+#[test]
+fn spot_chain_with_an_early_dividend_converges_within_the_default_budget() -> Result<()> {
+    // Calls at all eight later expiries can exercise just before the same payment.
+    let steps: [usize; 10] = std::array::from_fn(|i| (i + 1) * 40);
+    let payments = [(100, 2.)];
+    let chain = spot_book(&steps, &payments, 0.);
+    check_spot(&chain, &unfold(&chain)?, &payments, 0.)
 }
 
 #[test]

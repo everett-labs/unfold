@@ -54,10 +54,11 @@ fn disjoint_american_chain(early_forward: f64, later_forward: f64, tick: f64) ->
             let k = f64::from(start + 4 * index);
             let call = 100. * reference_call(k / forward, 0.15_f64.powi(2));
             let put = call - 100. * (1. - k / forward);
-            // A quoted American midpoint must cover exercise today even
-            // when the European generator discounts a deep put below it.
-            let call = call.max(100. - k);
-            let put = put.max(k - 100.);
+            // Retain pairs whose midpoints both cover exercise. Clipping a
+            // single leg would break parity and the common variance premise.
+            if call < 100. - k || put < k - 100. {
+                continue;
+            }
             quotes.push(Quote::call(k, call - tick, call + tick));
             quotes.push(Quote::put(k, put - tick, put + tick));
         }
@@ -240,7 +241,7 @@ fn american_calendar_refines_nearly_tied_prices_before_passing() -> Result<()> {
     // The default update budget must remain available through repeated certification.
     let separate = unfold(&chain)?.surface;
     let strike = 99.;
-    let gap = |surface: &Surface| -> Result<f64> {
+    let gap = |surface: &Surface, n| -> Result<f64> {
         let refined = |index| -> Result<f64> {
             let expiry = surface.expiry(index).unwrap();
             let price = |steps| {
@@ -249,7 +250,7 @@ fn american_calendar_refines_nearly_tied_prices_before_passing() -> Result<()> {
                     .with_min_tree_steps(steps)?
                     .price(Put, strike)
             };
-            Ok(price(200)?.midpoint(price(201)?))
+            Ok(price(n)?.midpoint(price(n + 1)?))
         };
         Ok(refined(0)? - refined(1)?)
     };
@@ -257,14 +258,23 @@ fn american_calendar_refines_nearly_tied_prices_before_passing() -> Result<()> {
         expiry.quotes.push(Quote::ask_only(Call, strike, 100.));
     }
     let tolerance = 0.75 * chain.tick;
-    assert!(gap(&separate)? > tolerance);
-    let before = audit_surface(&separate, Some(&chain), 1e-6, 1e-3)?
-        .american_calendar
-        .expect("spot calendar");
+    let (low, high) = (gap(&separate, 200)?, gap(&separate, 400)?);
+    assert!(high > low && low > tolerance, "gaps {low}, {high}");
+    let audit = |limit| -> Result<_> {
+        Ok(audit_surface(&separate, Some(&chain), 1e-6, limit)?
+            .american_calendar
+            .expect("spot calendar"))
+    };
+    // Only the doubled grid sees a violation at the intermediate limit.
+    let between = audit(low.midpoint(high))?;
+    assert_eq!(between.passed, Some(false), "{between:?}");
+    assert_eq!(between.max_violation, Some(high));
+    assert_eq!(audit(high)?.passed, Some(true));
+    let before = audit(1e-3)?;
     assert_eq!(before.passed, Some(false));
     assert_eq!(before.worst.unwrap().kind, Put);
     let fit = unfold(&chain)?;
-    assert!(gap(&fit.surface)? <= tolerance);
+    assert!(gap(&fit.surface, 200)?.max(gap(&fit.surface, 400)?) <= tolerance);
     assert_eq!(
         fit.audit.unwrap().american_calendar.unwrap().passed,
         Some(true)
@@ -645,7 +655,13 @@ fn fitted_forward_can_tighten_another_delivery_after_the_first_solve() -> Result
         "initial gap {gap} must exceed {final_limit}"
     );
     let mut short = FitConfig::default();
-    short.american.max_iterations = first_pass + 1;
+    // A must solve twice. Leave it one update for a retry that needs at
+    // least two, while still allowing B to finish its independent pass.
+    short.american.max_iterations = baseline.diagnostics.american_iterations + 1;
+    assert!(
+        short.american.max_iterations >= first_pass,
+        "first pass needs {first_pass}"
+    );
     let error = unfold_with(&input, &short).expect_err("too few updates to recertify A");
     assert_eq!(error.kind(), ErrorKind::SolverFailure);
     assert_eq!(error.expiry_indices(), &[0, 1]);
@@ -676,7 +692,9 @@ fn recertification_preserves_an_expensive_delivery_and_its_budget() -> Result<()
     );
     slow.delivery = Some("C".into());
     let mut cfg = FitConfig::default();
-    let budget = 9;
+    // Isolate C's fit from monotone discount bounds propagated from A and B.
+    cfg.carry.allow_negative_rates = true;
+    let budget = 7;
     cfg.american.max_iterations = budget;
     let mut single = input.clone();
     single.expiries = vec![slow.clone()];

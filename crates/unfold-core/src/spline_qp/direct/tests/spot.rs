@@ -33,6 +33,34 @@ struct Market<'a> {
 }
 
 impl Market<'_> {
+    fn expiries(
+        &self,
+        times: &[f64],
+        strikes: impl Iterator<Item = f64> + Clone,
+        half: f64,
+        wing: f64,
+    ) -> Vec<ExpiryQuotes> {
+        times
+            .iter()
+            .map(|&t| {
+                let mut quotes = vec![];
+                for k in strikes.clone() {
+                    for (kind, quote) in
+                        [(Call, Quote::call as fn(_, _, _) -> _), (Put, Quote::put)]
+                    {
+                        let v = self.price(kind, k, t);
+                        quotes.push(if v > half {
+                            quote(k, v - half, v + half)
+                        } else {
+                            Quote::ask_only(kind, k, v + wing)
+                        });
+                    }
+                }
+                ExpiryQuotes::new(t, quotes)
+            })
+            .collect()
+    }
+
     // Recombining CRR tree on spot less the escrowed cash. Restore the
     // remaining cash before exercise, including at the ex-date node.
     fn price(&self, kind: OptionKind, k: f64, t: f64) -> f64 {
@@ -86,28 +114,8 @@ pub(in super::super) fn chain_at_rate(
         sigma: 0.2,
         cash,
     };
-    let expiries = times
-        .iter()
-        .map(|&t| {
-            let mut quotes = vec![];
-            for k in (88..=112).step_by(2) {
-                let k = f64::from(k);
-                for kind in [Call, Put] {
-                    let v = market.price(kind, k, t);
-                    let quote = match kind {
-                        Call => Quote::call,
-                        Put => Quote::put,
-                    };
-                    quotes.push(if v > 0.005 {
-                        quote(k, v - 0.005, v + 0.005)
-                    } else {
-                        Quote::ask_only(kind, k, v + 0.01)
-                    });
-                }
-            }
-            ExpiryQuotes::new(t, quotes)
-        })
-        .collect();
+    let strikes = (88..=112).step_by(2).map(f64::from);
+    let expiries = market.expiries(times, strikes, 0.005, 0.01);
     let mut input = OptionChain::new(ContractSpec::linear_spot(American), 0.01, expiries);
     input.spot_ref = Some(market.spot);
     input
@@ -1117,6 +1125,36 @@ fn discrete_dividend_spot_converges_cleanly_under_shifted_rate_curves() -> Resul
                 "shift={shift:+.2} expiry[{j}] rate {r} drifted from {true_rate} (rates={rates:?})"
             );
         }
+    }
+    Ok(())
+}
+
+#[test]
+fn sparse_unanchored_wings_converge_across_an_exercise_switch() -> Result<()> {
+    // Tighten the long chain to resolve the stopping switch in the
+    // last expiry's upper-wing put at the first down node.
+    let years = [0.79, 1.24, 1.83, 2.35, 2.89, 3.47, 4.03, 4.61];
+    let minutes = [6.9, 15., 37., 85., 160., 318.].map(|m| m / (365. * 1440.));
+    for (spot, tick, sigma, times, spacing, tol) in [
+        (24352., 4.346, 0.119, &years[..], 0.1, 0.001),
+        (20224., 0.256, 0.39, &minutes[..], 0.001, 0.1),
+    ] {
+        let half = tick * 3.;
+        let market = Market {
+            spot,
+            rate: 0.04,
+            yield_rate: 0.02,
+            sigma,
+            cash: &[],
+        };
+        let strikes = [-4, -3, -2, -1, 1, 2, 3, 4]
+            .into_iter()
+            .map(|i| spot * (1. + spacing * f64::from(i)));
+        let expiries = market.expiries(times, strikes, half, half);
+        let input = OptionChain::new(ContractSpec::linear_spot(American), tick, expiries);
+        let mut cfg = FitConfig::default();
+        cfg.american.tolerance_ticks = tol;
+        fit_spot_direct(&input, &cfg)?;
     }
     Ok(())
 }

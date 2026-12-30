@@ -915,39 +915,37 @@ pub(super) fn spot_seed(
             }
         }
     }
-    // With several drops, the median growth can miss even the front
-    // financing rate. Preserve a supported, cash-free front crossing.
-    if !plateau
-        && !cfg.allow_negative_rates
-        && n <= 5
-        && support[0]
-        && h[0] == 0.
-        && h.iter().any(|&v| v > 0.)
-    {
-        let rate = ((f[0] / spot).ln() / pilot.times[0]).clamp(0., cfg.max_rate);
-        for (v, &t) in d.iter_mut().zip(&pilot.times) {
-            *v = v.min((-rate * t).exp());
-        }
-    }
-    // When multiple drops drag the initial financing rate to zero (d == 1),
-    // use the remaining supported intervals to restore financing to their sizes.
+    // At the zero-rate boundary a jump can consume all of the median
+    // growth. Estimate drift on supported cash-free windows only.
     if !cfg.allow_negative_rates
         && !plateau
-        && n >= 4
         && h[0] == 0.
         && d.iter().all(|&v| v >= 1. - 1e-9)
-        && h.iter().filter(|&&v| v > 0.).count() > 1
+        && h.iter().any(|&v| v > 0.)
     {
         let mut clean = (1..n)
             .filter(|&j| support[j - 1] && support[j] && h[j] == 0.)
             .map(|j| (f[j] / f[j - 1]).ln() / elapsed(&pilot.times, j))
             .collect::<Vec<_>>();
         if !clean.is_empty() {
-            let growth = median(&mut clean).clamp(0., cfg.max_rate);
-            for (j, v) in h.iter_mut().enumerate().skip(1) {
-                if *v > 0. {
-                    let dt = elapsed(&pilot.times, j);
-                    *v = d[j] * (f[j - 1] * (growth * dt).exp() - f[j]);
+            let growth = median(&mut clean);
+            // Without a spot reference the front crossing identifies the
+            // initial prepaid level. Seed both unknowns from the same drift.
+            if anchor == SpotAnchor::Unanchored
+                && support[0]
+                && (0. ..=cfg.max_rate).contains(&growth)
+            {
+                for (v, &t) in d.iter_mut().zip(&pilot.times) {
+                    *v = (-growth * t).exp();
+                }
+                spot = f[0] * d[0];
+            } else {
+                let growth = growth.clamp(0., cfg.max_rate);
+                for (j, v) in h.iter_mut().enumerate().skip(1) {
+                    if *v > 0. {
+                        let dt = elapsed(&pilot.times, j);
+                        *v = d[j] * (f[j - 1] * (growth * dt).exp() - f[j]);
+                    }
                 }
             }
         }

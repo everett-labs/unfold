@@ -27,6 +27,8 @@ const PILOT_DISCOUNT_WEIGHT: f64 = 15000.;
 const DIVIDEND_PRIOR_BASE_WEIGHT: f64 = 0.5;
 const BASIS_RIDGE: f64 = 0.005;
 const BASIS_LIMIT: f64 = 0.25;
+pub(super) const CASH_L1: f64 = 0.002;
+const SMILE_MOVE_WEIGHT: f64 = 0.001;
 
 #[derive(Clone, Copy)]
 enum CarryVar {
@@ -143,7 +145,7 @@ fn other_right(kind: OptionKind) -> OptionKind {
     }
 }
 
-fn huber(r: f64) -> f64 {
+pub(super) fn huber(r: f64) -> f64 {
     let a = r.abs();
     if a <= 1. { 0.5 * a * a } else { a - 0.5 }
 }
@@ -251,7 +253,6 @@ impl PairModel {
 
 #[derive(Clone, Debug, PartialEq)]
 pub(super) struct FundingPrior {
-    rate_info: Vec<f64>,
     rate_weights: Vec<f64>,
     scales: Vec<FundingScale>,
     basis_ridge: f64,
@@ -321,6 +322,9 @@ pub(super) struct Variables<'a> {
     pub(super) next_basis: f64,
     change: f64,
     pub(super) predicted: f64,
+    pub(super) slope: f64,
+    pub(super) damping_work: f64,
+    pub(super) direction: Vec<(f64, f64)>,
     pub(super) gradient: f64,
 }
 
@@ -342,6 +346,7 @@ impl Variables<'_> {
         solution: &[f64],
         tol: f64,
     ) {
+        self.slope = qp.directional_derivative(solution);
         self.max_extrapolation = qp.max_extrapolation(solution, tol);
         self.reg_solution = solution[..self.reg_len.min(solution.len())].to_vec();
     }
@@ -379,9 +384,15 @@ impl Variables<'_> {
         for p in self.pairs.iter().flatten() {
             self.predicted += p.change(p.value + p.movement.eval(x));
         }
-        let metric = self.metric.iter();
-        let norm2 = metric.map(|(r, w)| w * r.eval(x).powi(2)).sum::<f64>();
+        self.direction.clear();
+        let mut norm2 = 0.;
+        for (row, weight) in &self.metric {
+            let movement = row.eval(x);
+            norm2 += weight * movement.powi(2);
+            self.direction.push((movement, *weight));
+        }
         self.gradient = 2. * damping * norm2.sqrt();
+        self.damping_work = 2. * damping * norm2;
         if !self.free_carry.is_empty() {
             self.change = self.eval_regularizer(x, at, carry);
         }
@@ -471,8 +482,8 @@ impl Step<'_> {
             let df = model.free(qp, CarryVar::Forward(j), tick);
             let delta = df.clone() + Row::constant(at.f[j] - base.f[j]);
             qp.penalty(delta.clone() * (1. / tick), weight);
-            qp.le(Row::constant(-0.1 * base.f[j]), delta.clone());
-            qp.le(delta, Row::constant(0.1 * base.f[j]));
+            qp.le_in_ticks(Row::constant(-0.1 * base.f[j]), delta.clone(), tick);
+            qp.le_in_ticks(delta, Row::constant(0.1 * base.f[j]), tick);
             df
         };
         // Futures share one forward across the delivery block.
@@ -506,6 +517,15 @@ impl Step<'_> {
         // carry across expiries even when spot is known or payments are disabled.
         let regularize_term = monotone && term.is_some() && trend > 0.;
         let reference = chain.rate_curve.as_ref().filter(|_| regularize_term);
+        // With fixed cash support and a known spot, only changes in the
+        // two log slopes separate a payment from yield and free funding.
+        let plateau = self.spot.is_some_and(|s| s.plateau);
+        let joint = matches!(spot, Some((Debias(_), _)))
+            && !plateau
+            && anchor == Some(SpotAnchor::Anchored)
+            && !has_rate_curve
+            && monotone
+            && self.bounds.iter().any(|(lo, hi)| lo != hi);
         let mut prev_noise = 0_f64;
         let mut prev_ref_slope = 0.;
         let (mut prev_ref, mut prev_dt) = (1., 0.);
@@ -617,15 +637,27 @@ impl Step<'_> {
             let parity_noise = spread / std::f64::consts::SQRT_2;
             let gap = (at.d[j] / ref_d).ln().abs()
                 / (RATE_DEADBAND * t).max(tick / f).hypot(parity_noise / f);
-            let slope = (d.clone() - prev) * (1. / dt);
+            let log = |x: Row| {
+                let value = x.constant_term();
+                x * value.recip() + Row::constant(value.ln() - 1.)
+            };
+            let slope = if joint {
+                log(d.clone()) - log(prev)
+            } else {
+                d.clone() - prev
+            } * (1. / dt);
             let ref_slope = (ref_d - prev_ref) / dt;
-            let plateau = self.spot.is_some_and(|s| s.plateau);
             let event = monotone && !plateau && (active || last_event);
             let bend =
                 move |rate: f64, delta: f64| (0.5 * rate.powi(2)).hypot(delta / (dt + prev_dt));
             if let Some(old) = last_slope {
                 let change = slope.clone() - old;
-                if linked {
+                if event && joint && cash_noise == 0. {
+                    // A resolved jump leaves a locally exponential discount.
+                    // Use its observed log bend for robust reweighting.
+                    let width = change.constant_term() / (dt + prev_dt);
+                    qp.penalty(change.clone(), curvature_weight(width, 0., cash_noise));
+                } else if linked {
                     // Comparing market and reference shapes costs the pooled
                     // quote uncertainty. Without a reference, parity also
                     // inherits uncertainty from the inferred cash increments.
@@ -648,7 +680,8 @@ impl Step<'_> {
                             self.carry.max_rate,
                             (1. - weight) * residual.constant_term(),
                         );
-                        qp.penalty(residual, weight * curvature_weight(width, prec, pooled));
+                        // Pair precision already enters the pooled noise.
+                        qp.penalty(residual, weight * curvature_weight(width, 0., pooled));
                     }
                     // As the reference loses support, recover the same robust
                     // slope penalty used when no curve was supplied.
@@ -716,10 +749,10 @@ impl Step<'_> {
                 let dh = self.payment(qp, mode, j, pv[j], tick, &s);
                 total = total + (Row::constant(pv[j]) + dh.clone());
                 let (ac, hc) = CarryCurve::caps(t);
-                qp.le(total.clone(), s.clone() * hc);
+                qp.le_in_ticks(total.clone(), s.clone() * hc, tick);
                 let a = Row::constant(at.a[j]) + df * at.d[j] + dd * f;
                 if monotone {
-                    qp.le(a.clone(), s.clone() * ac);
+                    qp.le_in_ticks(a.clone(), s.clone() * ac, tick);
                 }
                 if at.f.len() > 5
                     && matches!(mode, Select { allowed, .. } if allowed[j])
@@ -731,9 +764,10 @@ impl Step<'_> {
                     && !plateau
                     && monotone
                 {
-                    qp.le(
+                    qp.le_in_ticks(
                         a.clone() + total.clone() + Row::constant(tick * 0.01),
                         prev_a.clone(),
+                        tick,
                     );
                 }
                 let smooth = a + total.clone();
@@ -781,39 +815,33 @@ impl Step<'_> {
                 };
                 let gap = (smooth.clone() - s.clone()) * (1. / base.s0);
                 qp.penalty(gap, weight / t.max(0.05));
-                let da = if regularize_term {
+                let da = if regularize_term || joint {
                     // Constant continuous yield gives a straight line in log prepaid.
-                    let log = |x: Row| {
-                        let value = x.constant_term();
-                        x * value.recip() + Row::constant(value.ln() - 1.)
-                    };
                     (log(smooth.clone()) - log(prev_a)) * dt.recip()
                 } else {
                     (smooth.clone() - prev_a) * (1. / (dt * base.s0))
                 };
                 if let Some(old) = last_da {
-                    if linked {
+                    if linked || event && joint {
                         let change = da.clone() - old.clone();
-                        let variance = if !has_rate_curve {
-                            1.
-                        } else if unanchored {
-                            anchor_variance
-                        } else {
-                            // Funding and prepaid share the same quote noise.
-                            // Attenuate precision only by its share of the
-                            // variance. Over long gaps the bend dominates.
-                            1. + prec * (1. - bend_share)
-                        };
                         // Once support is fixed, a missed payment in a long
                         // gap cannot be fitted as cash. Limit its influence
                         // on adjacent windows as we do for funding.
                         let width = match mode {
+                            Debias(_) if event && joint => 0.,
                             Debias(_) if !active => {
                                 bend(carry_rate, bend_share * change.constant_term())
                             }
                             _ => smooth_bend,
                         };
-                        qp.penalty(change, curvature_weight(width, prec / variance, cash_noise));
+                        // Prepaid and funding use the same pairs. The price
+                        // resolution and cash noise already set the width.
+                        let information = if has_rate_curve || event && joint {
+                            0.
+                        } else {
+                            prec
+                        };
+                        qp.penalty(change, curvature_weight(width, information, cash_noise));
                     }
                     qp.penalty(da.clone() - old, 100. * dt);
                 }
@@ -881,25 +909,26 @@ impl Step<'_> {
         let declared = self.probe.chain.expiries[j].declared_dividend;
         let ridge = match mode {
             Select { .. } => {
-                qp.le(Row::default(), h.clone());
+                qp.le_in_ticks(Row::default(), h.clone(), tick);
                 let l1 = if prior > 0. && declared.is_some() {
                     0.001
                 } else {
-                    0.002
+                    CASH_L1
                 };
                 qp.cost(&h, l1 / tick);
-                // With both a spot anchor and term smoothing, let the fit size the
-                // payment. A strong pull to the pilot can survive when polishing is skipped.
-                let anchored_term = !self.carry.allow_negative_rates
-                    && self.long_spot_anchor() == Some(SpotAnchor::Anchored);
-                if !anchored_term && prior > 0. && declared.and_then(|d| d.amount).is_none() {
+                // Only an unanchored term structure needs the pilot to
+                // distinguish cash from a persistent change in drift.
+                if self.long_spot_anchor() == Some(SpotAnchor::Unanchored)
+                    && prior > 0.
+                    && declared.and_then(|d| d.amount).is_none()
+                {
                     0.05
                 } else {
                     0.0005
                 }
             }
             Debias(_) => {
-                qp.le(spot.clone() * MIN_PUBLISHED_DIVIDEND_RATIO, h.clone());
+                qp.le_in_ticks(spot.clone() * MIN_PUBLISHED_DIVIDEND_RATIO, h.clone(), tick);
                 5e-6
             }
         };
@@ -916,9 +945,9 @@ struct LinearQuote<'a> {
     value: f64,
     slope: f64,
     df: f64,
-    parallel_dd: f64,
-    discount_move: Row,
-    dspot: f64,
+    local_dd: f64,
+    common_dd: f64,
+    carry_move: Row,
     dpay: f64,
     target: f64,
     sign: f64,
@@ -930,9 +959,13 @@ struct LinearQuote<'a> {
 
 // Project paired call/put Jacobians perpendicular to their common European
 // smile response to measure the expiry's Fisher information on the discount.
-fn expiry_discount_information(rows: &[LinearQuote<'_>], public_forward_prec: f64) -> f64 {
-    let (mut ff, mut fd, mut dd) = (public_forward_prec, 0.0, 0.0);
-    let mut pairs = 0usize;
+fn expiry_discount_information(rows: &[LinearQuote<'_>], public_forward_prec: f64) -> (f64, f64) {
+    // Stream the two discount columns through the same Givens rotations.
+    // Subtracting the squared projection from the unprojected information
+    // would lose precision when the funding column is nearly parallel to F.
+    let mut forward_norm = public_forward_prec.sqrt();
+    let mut projected = [0.; 2];
+    let mut information = [0.; 2];
     for w in rows.windows(2) {
         let (a, b) = (&w[0], &w[1]);
         if a.row.strike != b.row.strike
@@ -967,16 +1000,26 @@ fn expiry_discount_information(rows: &[LinearQuote<'_>], public_forward_prec: f6
             .max(1e-12);
         let weight = 1.0 / noise;
         let x = (a.df * b.slope - b.df * a.slope) * weight;
-        let y = (a.parallel_dd * b.slope - b.parallel_dd * a.slope) * weight;
-        ff += x * x;
-        fd += x * y;
-        dd += y * y;
-        pairs += 1;
+        let norm = forward_norm.hypot(x);
+        // A pair with zero forward sensitivity already lies in the
+        // orthogonal complement, even before the first nonzero pivot.
+        let (cos, sin) = if norm == 0. {
+            (1., 0.)
+        } else {
+            (forward_norm / norm, x / norm)
+        };
+        forward_norm = norm;
+        for (i, (da, db)) in [(a.local_dd, b.local_dd), (a.common_dd, b.common_dd)]
+            .into_iter()
+            .enumerate()
+        {
+            let y = (da * b.slope - db * a.slope) * weight;
+            let residual = cos * y - sin * projected[i];
+            information[i] += residual * residual;
+            projected[i] = cos * projected[i] + sin * y;
+        }
     }
-    if ff <= 0.0 || (pairs < 2 && public_forward_prec <= 0.0) {
-        return 0.0;
-    }
-    (dd - fd * fd / ff).max(0.0)
+    (information[0], information[1])
 }
 
 // Measure near-ATM put-call parity precision at one expiry using raw quote
@@ -1041,39 +1084,51 @@ impl<'a> Step<'a> {
         self.funding_prior.or(self.model.funding_prior.as_ref())
     }
 
+    fn funding_information(&self, j: usize, rows: &[LinearQuote<'_>], tick: f64) -> (f64, f64) {
+        let chain = self.probe.chain;
+        let at = self.current.carry();
+        let pub_prec = if self.spot.is_none() {
+            match at.sources()[j] {
+                JointFit {
+                    public_forward_weight: Some(w),
+                    ..
+                } if w > 0.0 => chain.expiries[j].public_forward.map_or(0.0, |price| {
+                    let sigma = tick.max(0.0005 * price);
+                    (w / 10000.0) / (sigma * sigma)
+                }),
+                _ => 0.0,
+            }
+        } else {
+            0.0
+        };
+        // Compare quote information to the prior in its own units.
+        // The pilot penalty acts directly on D with Hessian 2w.
+        let scale = if chain.rate_curve.is_some() {
+            at.times[j] * RATE_DEADBAND * at.d[j]
+        } else {
+            (2. * PILOT_DISCOUNT_WEIGHT).sqrt().recip()
+        };
+        let (local, common) = expiry_discount_information(rows, pub_prec);
+        (local * scale * scale, common * scale * scale)
+    }
+
     fn compute_funding_prior(&self, linear: &[Vec<LinearQuote<'_>>]) -> FundingPrior {
         let chain = self.probe.chain;
         let at = self.current.carry();
         let tick = self.effective_min_tick();
-        let rate_info: Vec<f64> = linear
+        let (local_info, common_info): (Vec<_>, Vec<_>) = linear
             .iter()
             .enumerate()
-            .map(|(j, rows)| {
-                let pub_prec = if self.spot.is_none() {
-                    match at.sources()[j] {
-                        JointFit {
-                            public_forward_weight: Some(w),
-                            ..
-                        } if w > 0.0 => chain.expiries[j].public_forward.map_or(0.0, |price| {
-                            let sigma = tick.max(0.0005 * price);
-                            (w / 10000.0) / (sigma * sigma)
-                        }),
-                        _ => 0.0,
-                    }
-                } else {
-                    0.0
-                };
-                // Compare quote information to the prior in its own units.
-                // The pilot penalty acts directly on D with Hessian 2w.
-                let scale = if chain.rate_curve.is_some() {
-                    at.times[j] * RATE_DEADBAND * at.d[j]
-                } else {
-                    (2. * PILOT_DISCOUNT_WEIGHT).sqrt().recip()
-                };
-                expiry_discount_information(rows, pub_prec) * scale * scale
-            })
-            .collect();
-        let rate_weights: Vec<f64> = rate_info
+            .map(|(j, rows)| self.funding_information(j, rows, tick))
+            .unzip();
+        // A shared futures delivery retains its parallel discount convention.
+        // Spot has a separate forward and discount at each maturity.
+        let attenuation = if self.spot.is_some() {
+            &local_info
+        } else {
+            &common_info
+        };
+        let rate_weights: Vec<f64> = attenuation
             .iter()
             .map(|&raw_info| {
                 let info = raw_info.min(10.0);
@@ -1102,7 +1157,7 @@ impl<'a> Step<'a> {
         // Scale the basis ridge from well-identified free expiries only so a
         // wide uninformative expiry cannot freeze `basis` against tight voters.
         let well_identified_weight: f64 = (0..self.model.discounts.len())
-            .filter(|&j| self.model.discounts[j].has_terms() && rate_info[j] > 1.0)
+            .filter(|&j| self.model.discounts[j].has_terms() && common_info[j] > 1.0)
             .map(|j| rate_weights[j])
             .sum();
         let ridge_scale = if well_identified_weight > 0.0 {
@@ -1119,7 +1174,6 @@ impl<'a> Step<'a> {
         };
         let basis_ridge = BASIS_RIDGE * ridge_scale.min(1.0);
         FundingPrior {
-            rate_info,
             rate_weights,
             scales,
             basis_ridge,
@@ -1147,7 +1201,16 @@ impl<'a> Step<'a> {
                         .funding_prior()
                         .map_or(1., |p| p.rate_weights[j] / RATE_PRIOR_BASE_WEIGHT);
                     let delta = self.model.discounts[j].clone() + Row::constant(at.d[j] - d);
-                    qp.penalty(delta, PILOT_DISCOUNT_WEIGHT * influence);
+                    // The pilot estimates one flat rate. Bound its influence
+                    // on a resolved term structure with a pseudo-Huber loss
+                    // in the same standard-error units as the Fisher ratio.
+                    let weight = if anchored {
+                        let z = delta.constant_term() * (2. * PILOT_DISCOUNT_WEIGHT).sqrt();
+                        influence / z.hypot(1.)
+                    } else {
+                        influence
+                    };
+                    qp.penalty(delta, PILOT_DISCOUNT_WEIGHT * weight);
                 }
             }
         }
@@ -1176,7 +1239,12 @@ impl<'a> Step<'a> {
                 .expect("funding prior initialized above");
             let activate = if self.basis_active || self.basis != 0.0 {
                 true
+            } else if self.spot.is_some() && self.funding_prior.is_none() {
+                // A spot pilot infers discounts before jointly fitting exercise.
+                // Let only repriced expiries vote for a persistent basis.
+                false
             } else {
+                let tick = self.effective_min_tick();
                 let mut votes = [0usize; 2];
                 let mut voting_info = [0.0_f64; 2];
                 for (j, &t) in at.times.iter().enumerate() {
@@ -1185,7 +1253,11 @@ impl<'a> Step<'a> {
                     }
                     let z = self.clamped_curve_rate(j).unwrap();
                     let gap = -at.d[j].ln() / t - z;
-                    let info = prior.rate_info[j];
+                    // A spot expiry votes from its own discount evidence.
+                    // A parallel shift also moves earlier exercise dates
+                    // and would count their evidence at later maturities.
+                    let (local, common) = self.funding_information(j, &linear[j], tick);
+                    let info = if self.spot.is_some() { local } else { common };
                     if gap.abs() > RATE_DEADBAND && info > 1.0 {
                         let side = usize::from(gap > 0.0);
                         votes[side] += 1;
@@ -1481,6 +1553,13 @@ impl<'a> Step<'a> {
         chain.map_expiries(|j| {
             let (f, t) = (at.f[j], at.times[j]);
             let tangent = market.tangent_for_expiry(j, self.current.default_min_tree_steps);
+            let group = at.calendar.group_of(j).expiries();
+            let earlier = &group[..group.partition_point(|&i| i < j)];
+            let earlier_slopes = |slopes: Vec<f64>| {
+                // Empty vectors represent zero sensitivity across the delivery.
+                debug_assert!(slopes.is_empty() || slopes.len() == earlier.len());
+                earlier.iter().copied().zip(slopes)
+            };
             let curve = self.current.curve(j);
             let pricer = self.current.expiry(j).unwrap().pricer();
             let transfer_wide = self.long_spot_anchor() == Some(SpotAnchor::Unanchored)
@@ -1498,7 +1577,7 @@ impl<'a> Step<'a> {
                 let (k, x) = (r.strike, r.strike / f);
                 let (sigma, inverted) = self.current.exercise_iv_status(j, k);
                 let eu = pricer.european_price(r.kind, k)?;
-                let price = tangent.price(r.kind, k, sigma, eu);
+                let price = tangent.price(r.kind, k, sigma, eu)?;
                 let (g, value) = (price.gradient, price.price);
                 let vega = normalized_vega_sigma(x, sigma * sigma * t, t) * at.a[j];
                 let ratio = if inverted && vega > 1e-10 * f {
@@ -1549,23 +1628,27 @@ impl<'a> Step<'a> {
                 } else {
                     None
                 };
-                // A parallel shift moves every earlier discount in the delivery.
-                // Use this direction for funding evidence and independent columns in the QP.
-                let mut discount_move = self.model.discounts[j].clone() * dd;
-                let mut parallel_dd = dd;
-                let earlier = at
-                    .calendar
-                    .group_of(j)
-                    .expiries()
-                    .iter()
-                    .take_while(|&&i| i < j);
-                // A zero sensitivity vector is represented by an empty slice.
-                if !price.earlier_discounts.is_empty() {
-                    debug_assert_eq!(earlier.clone().count(), price.earlier_discounts.len());
+                let mut carry_move = Row::default();
+                carry_move.add_scaled(&self.model.forwards[j], df);
+                carry_move.add_scaled(&self.model.discounts[j], dd);
+                // For spot a common rate shift holds every prepaid forward
+                // fixed: dF/d(log D) = -F. Futures share a fixed forward.
+                let spot = self.spot.is_some();
+                let mut common_dd = if spot { dd - f / at.d[j] * df } else { dd };
+                for (i, slope) in earlier_slopes(price.earlier_forwards) {
+                    carry_move.add_scaled(&self.model.forwards[i], slope);
+                    common_dd -= slope * (at.f[i] * at.times[i]) / (at.d[j] * t);
                 }
-                for (&i, slope) in earlier.zip(price.earlier_discounts) {
-                    parallel_dd += slope * (at.d[i] * at.times[i]) / (at.d[j] * t);
-                    discount_move = discount_move + self.model.discounts[i].clone() * slope;
+                for (i, slope) in earlier_slopes(price.earlier_discounts) {
+                    carry_move.add_scaled(&self.model.discounts[i], slope);
+                    common_dd += slope * (at.d[i] * at.times[i]) / (at.d[j] * t);
+                }
+                carry_move.add_scaled(&self.model.spot, g.spot);
+                if let Some(payment) = self.model.payments.get(j) {
+                    carry_move.add_scaled(payment, g.payment_pv);
+                    for (i, slope) in earlier_slopes(price.earlier_payments) {
+                        carry_move.add_scaled(&self.model.payments[i], slope);
+                    }
                 }
                 priced.push((i, value, noise));
                 out.push(LinearQuote {
@@ -1576,9 +1659,9 @@ impl<'a> Step<'a> {
                     value,
                     slope,
                     df,
-                    parallel_dd,
-                    discount_move,
-                    dspot: g.spot,
+                    local_dd: dd,
+                    common_dd,
+                    carry_move,
                     dpay: g.payment_pv,
                     target,
                     sign,
@@ -1619,26 +1702,11 @@ impl<'a> Step<'a> {
         let at = self.current.carry();
         self.add_funding(&mut qp, &linear, None);
         self.add_dividend_prior(&mut qp, &linear, None);
-        let carry_move = |j: usize, q: &LinearQuote<'_>| {
-            let mut m = self.model.forwards[j].clone() * q.df + q.discount_move.clone();
-            if self.model.spot.has_terms() {
-                m = m + self.model.spot.clone() * q.dspot;
-            }
-            if let Some(payment) = self.model.payments.get(j) {
-                m = m + payment.clone() * q.dpay;
-            }
-            m
-        };
-        let moves = linear
-            .iter()
-            .enumerate()
-            .map(|(j, rows)| rows.iter().map(|q| carry_move(j, q)).collect::<Vec<_>>())
-            .collect::<Vec<_>>();
-        for (j, (rows, cmoves)) in linear.iter().zip(&moves).enumerate() {
+        for (j, rows) in linear.iter().enumerate() {
             let unit = self.probe.ticks[j].max(0.0001 * at.f[j]);
             qp.penalty(self.model.forwards[j].clone() * (1. / unit), 0.01);
             qp.penalty(self.model.discounts[j].clone() * (at.f[j] / unit), 0.0001);
-            for (u, w) in rows.windows(2).enumerate() {
+            for w in rows.windows(2) {
                 let (a, b) = (w[0].row, w[1].row);
                 if a.strike != b.strike || a.kind != OptionKind::Call || b.kind != OptionKind::Put {
                     continue;
@@ -1661,7 +1729,7 @@ impl<'a> Step<'a> {
                     continue;
                 }
                 let err = w[0].value - w[1].value - mid;
-                let movement = cmoves[u].clone() - cmoves[u + 1].clone();
+                let movement = w[0].carry_move.clone() - w[1].carry_move.clone();
                 for (gap, wt) in [(err, PairModel::CENTER), (err - err.clamp(-half, half), 1.)] {
                     if gap != 0. || wt == PairModel::CENTER {
                         let row = (movement.clone() + Row::constant(gap)) * (1. / noise);
@@ -1669,12 +1737,12 @@ impl<'a> Step<'a> {
                     }
                 }
             }
-            for (q, cm) in rows.iter().zip(cmoves) {
+            for q in rows {
                 let res = q.row.bid.map_or(0., |b| (b.value() - q.value).max(0.))
                     - q.row.ask.map_or(0., |a| (q.value - a.value()).max(0.));
                 let w = (1. - q.slope).powi(2) * q.weight;
                 if w > 0. && res != 0. {
-                    let row = (cm.clone() + Row::constant(-res)) * (1. / q.noise);
+                    let row = (q.carry_move.clone() + Row::constant(-res)) * (1. / q.noise);
                     qp.penalty(row, 0.5 * w / (res.abs() / q.noise).max(1.));
                 }
             }
@@ -1710,10 +1778,9 @@ impl<'a> Step<'a> {
             basis.regularize(&mut qp, &self.probe.observations[j].local, 1., LOGNORMAL);
             let mut loss = vec![];
             let rows = &linear[j];
-            let cmoves = &moves[j];
             let mut values = Vec::with_capacity(rows.len());
-            for (q, cm) in rows.iter().zip(cmoves) {
-                let v = Row::constant(q.value + cm.eval(&x))
+            for q in rows {
+                let v = Row::constant(q.value + q.carry_move.eval(&x))
                     + (basis.call(q.x) - Row::constant(curve.call(q.x))) * (at.a[j] * q.slope);
                 values.push(v.clone());
                 if q.weight < 1e-10 || q.slope == 0. {
@@ -1788,36 +1855,55 @@ impl<'a> Step<'a> {
         let guard = if qp.coupled { quotes::GUARD } else { 0. };
         self.add_funding(qp, &linear, Some(pending));
         self.add_dividend_prior(qp, &linear, Some(pending));
+        for (row, w) in &self.model.metric {
+            qp.penalty_with_damping(row, 0., 0., self.damping * w);
+        }
         let at = self.current.carry();
         for (j, (basis, rows)) in bases.iter().zip(linear).enumerate() {
             let f = at.f[j];
             let curve = self.current.curve(j);
+            // Even the first maturity sets later exercise dates. Control its
+            // unquoted ATM direction independently of today's exercise policy.
+            if self.current.shares_tree_clock(j) {
+                let unit = self.probe.ticks[j].max(f * 1e-5);
+                // Center in the basis itself. Re-evaluating the spline at
+                // the same point can differ by a rounding unit.
+                let center = basis.call(1.);
+                let origin = center.constant_term();
+                let atm = (center - Row::constant(origin)).canonical() * (at.a[j] / unit);
+                qp.penalty_with_damping(&atm, 0., 0., self.damping * SMILE_MOVE_WEIGHT);
+                self.model.metric.push((atm, SMILE_MOVE_WEIGHT));
+            }
             let mut result = Vec::with_capacity(rows.len());
             for q in rows {
                 let r = q.row;
                 let smile = (basis.call(q.x) - Row::constant(curve.call(q.x))) * at.a[j];
-                let mut movement = smile.clone() * q.slope
-                    + self.model.forwards[j].clone() * q.df
-                    + q.discount_move;
-                if self.model.spot.has_terms() {
-                    movement = movement + self.model.spot.clone() * q.dspot;
-                }
-                if let Some(payment) = self.model.payments.get(j) {
-                    movement = movement + payment.clone() * q.dpay;
-                }
+                let movement = (smile.clone() * q.slope + q.carry_move).canonical();
                 let unit = r.tick.max(f * 1e-5);
                 let move_weight = if self.scaled { q.weight.max(1.) } else { 1. };
-                let metric = &mut self.model.metric;
-                metric.push((smile * (1. / unit), 0.001));
-                metric.push((movement.clone() * (1. / q.noise), move_weight));
+                let smile = (smile * (1. / unit)).canonical();
+                qp.penalty_with_damping(&smile, 0., 0., self.damping * SMILE_MOVE_WEIGHT);
+                self.model.metric.push((smile, SMILE_MOVE_WEIGHT));
+
                 let scale = q.sign / q.noise;
                 let error = (q.value - q.target) * scale;
-                let row = movement.clone() * scale + Row::constant(error);
+                let spread = r.raw_spread();
+                let mid_weight = if spread.is_some() {
+                    q.center * q.weight
+                } else {
+                    0.
+                };
+                let normalized = movement.clone() * (1. / q.noise);
+                qp.penalty_with_damping(
+                    &normalized,
+                    error,
+                    mid_weight / 2.,
+                    self.damping * move_weight,
+                );
                 if q.weight > 0. {
-                    if let Some(spread) = r.raw_spread() {
-                        let mid_weight = q.center * q.weight;
+                    if let Some(spread) = spread {
                         if mid_weight > 0. {
-                            qp.penalty(row.clone(), mid_weight / 2.);
+                            let row = normalized.clone() + Row::constant(error);
                             let loss = PendingLoss::Quadratic {
                                 row,
                                 weight: mid_weight,
@@ -1850,7 +1936,7 @@ impl<'a> Step<'a> {
                         }
                     } else {
                         let loss = PendingLoss::Inactive {
-                            row,
+                            row: normalized.clone() * q.sign + Row::constant(error),
                             weight: q.weight,
                         };
                         if error > -guard {
@@ -1860,6 +1946,7 @@ impl<'a> Step<'a> {
                         }
                     }
                 }
+                self.model.metric.push((normalized, move_weight));
                 let model = QuoteModel {
                     row: r,
                     value: q.value,
@@ -1903,11 +1990,12 @@ impl<'a> Step<'a> {
                         continue;
                     }
                     let value = w[0].value - w[1].value;
-                    let movement = w[0].movement.clone() - w[1].movement.clone();
+                    let movement = (w[0].movement.clone() - w[1].movement.clone()).canonical();
                     let center_err = (value - mid) / noise;
-                    let center_row = movement.clone() * (1. / noise) + Row::constant(center_err);
+                    let normalized = movement.clone() * (1. / noise);
                     let center_weight = PairModel::CENTER * weight;
-                    qp.penalty(center_row.clone(), center_weight / 2.);
+                    qp.penalty_with_damping(&normalized, center_err, center_weight / 2., 0.);
+                    let center_row = normalized + Row::constant(center_err);
                     let center_loss = PendingLoss::Quadratic {
                         row: center_row,
                         weight: center_weight,
@@ -1944,9 +2032,6 @@ impl<'a> Step<'a> {
             }
             self.model.quotes.push(result);
             self.model.pairs.push(pairs);
-        }
-        for (row, w) in &self.model.metric {
-            qp.penalty(row.clone(), self.damping * w);
         }
         Ok(())
     }
@@ -2171,7 +2256,15 @@ impl<'a> Step<'a> {
         };
         let next_basis = self.basis + alpha * (self.model.next_basis - self.basis);
         let candidate = make(SplineSolution::new(curves, &self.probe.observations), carry);
-        let mut cache = TerminalPrices::default();
+        let mut cache = if !self.probe.checks_fixed_strikes(&candidate) {
+            TerminalPrices::default()
+        } else {
+            let check = self.probe.check_calendar(&candidate, self)?;
+            if !check.violations.is_empty() {
+                return Ok(None);
+            }
+            check.cache
+        };
         let (change, residual) =
             self.verify_with(&candidate, reg_change, next_basis, &mut cache)?;
         Ok(Some(Extrapolated {
@@ -2230,7 +2323,6 @@ impl<'a> Step<'a> {
                     let (value, eep, opposite) = if let Ok(index) = selected {
                         let m = &quotes[index];
                         repriced[index] = price;
-                        local_change += m.change(price);
                         (m.value, m.premium, m.opposite)
                     } else {
                         let prev = previous
@@ -2254,6 +2346,11 @@ impl<'a> Step<'a> {
                         movement = movement.max((after - before).abs());
                     }
                     local_res = local_res.max(movement / tick);
+                }
+                // The loss sets the acceleration factor. Sum in strike/right
+                // order so permuting the book cannot change the next step.
+                for (m, &price) in quotes.iter().zip(&repriced) {
+                    local_change += m.change(price);
                 }
                 for p in &self.model.pairs[j] {
                     local_change += p.change(repriced[p.call] - repriced[p.put]);
