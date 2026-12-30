@@ -32,7 +32,6 @@ static CONFIG: std::sync::LazyLock<FitConfig> = std::sync::LazyLock::new(FitConf
 const SPEC: ContractSpec = ContractSpec::linear_spot(American);
 const TIMES: [f64; 3] = [0.25, 0.5, 0.75];
 const STRIKES: [f64; 9] = [80., 85., 90., 95., 100., 105., 110., 115., 120.];
-const SELECTION: [ResolvedQuoteSelection; 3] = [ResolvedQuoteSelection::All; 3];
 const ROWS: usize = TIMES.len() * STRIKES.len() * 2;
 const TICK: f64 = 0.01;
 const ACTIVE: DividendMode<'static> = Select {
@@ -46,24 +45,29 @@ const BOUNDS: [(f64, f64); 3] = [(0.9, 1.); 3];
 fn make(solution: SplineSolution, carry: CarryCurve) -> Surface {
     let steps = CONFIG.american.min_tree_steps;
     let tol = CONFIG.spline.solver_tol;
-    Surface::new(solution, carry, SPEC, SELECTION.to_vec(), steps, tol)
+    let selection = vec![ResolvedQuoteSelection::All; carry.maturities().len()];
+    Surface::new(solution, carry, SPEC, selection, steps, tol)
 }
 
 fn fit<'a>(c: &'a PreparedChain<'a>, at: &'a CarryCurve, cfg: &'a FitConfig) -> Result<Probe<'a>> {
     let pilot = QuoteSelection::All;
-    Probe::fit(c, at, pilot, &cfg.spline, &SELECTION)
+    let selection = vec![ResolvedQuoteSelection::All; c.expiries.len()];
+    Probe::fit(c, at, pilot, &cfg.spline, &selection)
 }
 
 // Fit Black smiles, then reprice the book with the American cash event.
 fn fixture() -> Result<(OptionChain, Surface)> {
-    fixture_with_cash(2.5)
+    fixture_with_cash(TIMES, 2.5)
 }
 
-fn fixture_with_cash(cash: f64) -> Result<(OptionChain, Surface)> {
-    let d = TIMES.map(|t| (-0.05 * t).exp());
-    let f = [100. / d[0], (100. - cash) / d[1], (100. - cash) / d[2]];
+fn fixture_with_cash<const N: usize>(times: [f64; N], cash: f64) -> Result<(OptionChain, Surface)> {
+    let d = times.map(|t| (-0.05 * t).exp());
+    let mut f = d.map(|discount| (100. - cash) / discount);
+    f[0] = 100. / d[0];
+    let mut payments = vec![0.; N];
+    payments[1] = cash;
     let mut expiries = vec![];
-    for (j, t) in TIMES.into_iter().enumerate() {
+    for (j, t) in times.into_iter().enumerate() {
         let mut quotes = vec![];
         for k in STRIKES {
             let price = |kind| black_price(kind, f[j], k, t, 0.24, d[j]);
@@ -77,7 +81,7 @@ fn fixture_with_cash(cash: f64) -> Result<(OptionChain, Surface)> {
     input.spot_ref = Some(100.);
     let chain = input.prepare()?;
     let base = estimate_carry(&chain, &CONFIG.carry)?;
-    let carry = base.trial(&chain, 100., f.to_vec(), d.to_vec(), vec![0., cash, 0.])?;
+    let carry = base.trial(&chain, 100., f.to_vec(), d.to_vec(), payments)?;
     let reference = make(fit(&chain, &carry, &CONFIG)?.solution(), carry);
     for (expiry, slice) in input.expiries.iter_mut().zip(reference.expiries()) {
         let pricer = slice.pricer();
@@ -96,9 +100,10 @@ fn spot_step<'a>(probe: &'a Probe<'a>, current: &'a Surface, mode: DividendMode<
             anchor: SpotAnchor::Anchored,
             mode,
             plateau: false,
-            refresh: true,
+            phase: SpotPhase::First,
         }),
-        predict: false,
+        predictor: PredictorPolicy::StandardOnly,
+        tangents: None,
         exhausted: false,
         widespread: false,
         current,
@@ -145,6 +150,63 @@ fn middle_move(mut step: Step<'_>, dh: f64, dd: f64) -> Result<(CarryCurve, f64)
         };
     }
     Ok((step.decode(&x)?, step.model.change))
+}
+
+#[test]
+fn retry_rebuilds_calendar_moves_and_quote_loss_independent_of_book_order() -> crate::Result<()> {
+    let (mut input, current) = fixture()?;
+    let at = current.carry();
+    let run = |input: &OptionChain, retry: bool| -> Result<_> {
+        let chain = input.prepare()?;
+        let probe = fit(&chain, at, &CONFIG)?;
+        let tangents = Tangents::new(&current);
+        if retry {
+            // Price once with the carry-only layout and different weights.
+            // Neither the column numbers nor the loss can survive this change.
+            let mut first = spot_step(&probe, &current, SUPPORT);
+            first.tangents = Some(&tangents);
+            first.reliability = &[0.25; ROWS];
+            first.prepare(&mut Qp::default())?;
+        }
+        let mut step = spot_step(&probe, &current, SUPPORT);
+        step.tangents = retry.then_some(&tangents);
+        let (qp, _) = build(&mut step)?;
+        let &(_, col, scale) = step
+            .model
+            .free_carry
+            .iter()
+            .find(|(var, _, _)| matches!(var, CarryVar::Forward(2)))
+            .unwrap();
+        let mut x = vec![0.; qp.num_vars()];
+        let h = TICK * 0.001;
+        x[col] = h / scale;
+        let shifted = |df| -> Result<_> {
+            let mut raw = DecodedCarry::from_curve(at);
+            raw.forward[2] += df;
+            Ok(current.clone().with_carry(raw.trial(at, &chain)?))
+        };
+        let (up, down) = (shifted(h)?, shifted(-h)?);
+        for kind in [Call, Put] {
+            let gap = |s: &Surface| -> Result<f64> {
+                Ok(s.expiry(0).unwrap().price(kind, 95.)?
+                    - s.expiry(2).unwrap().price(kind, 95.)?)
+            };
+            let expected = (gap(&up)? - gap(&down)?) / (2. * h);
+            let movement = step.calendar_move(0, 2, kind, 95.).unwrap();
+            let slope = (movement.eval(&x) - movement.constant_term()) / h;
+            assert_abs_diff_eq!(slope, expected, epsilon = 1e-5);
+        }
+        let (loss, _) = step.verify(&up, &mut TerminalPrices::default())?;
+        Ok(loss)
+    };
+    let fresh = run(&input, false)?;
+    assert!(fresh > 0., "forward displacement produced loss {fresh}");
+    assert_eq!(run(&input, true)?, fresh);
+    for expiry in &mut input.expiries {
+        expiry.quotes.reverse();
+    }
+    assert_eq!(run(&input, true)?, fresh);
+    Ok(())
 }
 
 #[test]
@@ -203,7 +265,7 @@ fn spot_discount_information_projects_out_the_terminal_forward() -> Result<()> {
 
 #[test]
 fn earlier_put_exercise_identifies_funding_without_a_terminal_discount() -> Result<()> {
-    let (input, reference) = fixture_with_cash(0.)?;
+    let (input, reference) = fixture_with_cash(TIMES, 0.)?;
     let chain = input.prepare()?;
     let mut raw = DecodedCarry::from_curve(reference.carry());
     // The deep puts are exercised at the prepaid trough, before the
@@ -261,7 +323,7 @@ fn selection_has_zero_round_trip_cost_across_cash_publication() -> Result<()> {
 
 #[test]
 fn declared_cash_alone_unlocks_payment_without_changing_discount_curvature_cost() -> Result<()> {
-    let (mut input, reference) = fixture_with_cash(0.)?;
+    let (mut input, reference) = fixture_with_cash(TIMES, 0.)?;
     let measure = |input: &OptionChain| -> Result<_> {
         let listed = input.prepare()?;
         let (chain, raw) = prepare(&listed, &CONFIG)?;
@@ -446,23 +508,130 @@ fn gaps(surface: &Surface, strikes: &[f64]) -> Result<Vec<f64>> {
     Ok(result)
 }
 
-#[test]
-fn coupled_calendar_repairs_broad_inversions() -> Result<()> {
-    let (input, reference) = fixture()?;
-    let (chain, base) = (input.prepare()?, reference.carry());
+fn inverted_middle(reference: &Surface, chain: &PreparedChain<'_>) -> Result<Surface> {
+    let base = reference.carry();
     let mut raw = DecodedCarry::from_curve(base);
     // Equal normalized smiles leave no cushion when the middle forward drops.
     raw.forward[1] -= 4.;
     let mut solution = reference.clone().into_solution();
     solution.curves.fill(reference.curve(1).clone());
-    let current = make(solution, raw.trial(base, &chain)?);
-    let run = |budget, refresh: bool| -> Result<Surface> {
+    Ok(make(solution, raw.trial(base, chain)?))
+}
+
+#[test]
+fn adjacent_pairs_price_each_candidate_like_an_independent_audit_and_scorer() -> crate::Result<()> {
+    // Four adjacent pairs allow the comparisons to run in parallel.
+    const MATURITIES: [f64; 5] = [0.25, 0.5, 0.75, 1., 1.25];
+    const QUOTES: usize = MATURITIES.len() * STRIKES.len() * 2;
+    let (input, mut reference) = fixture_with_cash(MATURITIES, 2.5)?;
+    // Published scoring uses the refined exercise policy of the calendar trees.
+    reference.refine_exercise = true;
+    let (chain, base) = (input.prepare()?, reference.carry());
+    let probe = fit(&chain, base, &CONFIG)?;
+    let mode = Debias(&[None, Some(2.5), None, None, None]);
+    let step = Step {
+        bounds: &[(0.9, 1.); MATURITIES.len()],
+        selected: &[true; QUOTES],
+        reliability: &[1.; QUOTES],
+        ..spot_step(&probe, &reference, mode)
+    };
+    // Neighboring pairs request the same middle contracts. First check an
+    // inverted trial, then return to the original accepted prices.
+    let mut trial = inverted_middle(&reference, &chain)?;
+    trial.refine_exercise = true;
+    for (surface, passes) in [(&trial, false), (&reference, true)] {
+        let mut check = probe.check_calendar(surface, &step)?;
+        let audit = crate::audit_surface(surface, Some(&input), 1e-6, 1e-3)?;
+        let calendar = audit.american_calendar.as_ref().unwrap();
+        assert_eq!(calendar.passed, Some(passes), "{calendar:?}");
+        assert_eq!(
+            calendar.comparisons,
+            (MATURITIES.len() - 1) * STRIKES.len() * 2
+        );
+        assert_eq!(check.violations.is_empty(), passes);
+
+        // The audit alone reports the maximum. Compare every cut with a
+        // serial scan in delivery order, without reusing any cached prices.
+        let pricers = surface
+            .expiries()
+            .map(CalendarPricers::new)
+            .collect::<Result<Vec<_>>>()?;
+        let mut expected = Vec::new();
+        for &pair in surface.carry().calendar.pairs() {
+            for strike in STRIKES {
+                for kind in [Call, Put] {
+                    let prices = pricers[pair.earlier()].compare(
+                        &pricers[pair.later()],
+                        kind,
+                        strike,
+                        check.tolerance,
+                        0.,
+                        None,
+                    )?;
+                    if let Some((near, far)) =
+                        prices.filter(|(a, b)| a.value() - b.value() > check.tolerance)
+                    {
+                        expected.push((
+                            pair,
+                            strike,
+                            kind,
+                            near.value().to_bits(),
+                            far.value().to_bits(),
+                        ));
+                    }
+                }
+            }
+        }
+        let actual = check
+            .violations
+            .iter()
+            .map(|v| {
+                (
+                    v.pair,
+                    v.strike,
+                    v.kind,
+                    v.near.value().to_bits(),
+                    v.far.value().to_bits(),
+                )
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(actual, expected);
+        for expiry in surface.expiries() {
+            let pricer = expiry.pricer().with_min_tree_steps(75)?;
+            for k in STRIKES {
+                for kind in [Call, Put] {
+                    let price = pricer.scoring_price(kind, k, Some(&check.cache))?;
+                    assert_eq!(price.value(), pricer.price(kind, k)?);
+                }
+            }
+        }
+        let cached = crate::audit::audit_validated(
+            surface,
+            Some(&chain),
+            1e-6,
+            1e-3,
+            Some(&mut check.cache),
+        )?;
+        assert_eq!(
+            serde_json::to_string(&cached).unwrap(),
+            serde_json::to_string(&audit).unwrap()
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn coupled_calendar_repairs_broad_inversions() -> Result<()> {
+    let (input, reference) = fixture()?;
+    let (chain, base) = (input.prepare()?, reference.carry());
+    let current = inverted_middle(&reference, &chain)?;
+    let run = |budget, phase| -> Result<Surface> {
         let mut cfg = FitConfig::default();
         cfg.spline.max_cal_refinements = budget;
         let probe = fit(&chain, base, &cfg)?;
         let mut step = spot_step(&probe, &current, SUPPORT);
         step.damping = 0.8;
-        step.spot.as_mut().unwrap().refresh = refresh;
+        step.spot.as_mut().unwrap().phase = phase;
         let (trial, _, mut cache) =
             probe.program(None, &mut vec![], &make, Some(&mut step), None)?;
         if budget > 0 {
@@ -471,10 +640,10 @@ fn coupled_calendar_repairs_broad_inversions() -> Result<()> {
         }
         Ok(trial)
     };
-    let violations = gaps(&run(0, true)?, &STRIKES)?;
+    let violations = gaps(&run(0, SpotPhase::First)?, &STRIKES)?;
     assert!(violations.len() > 2 * TIMES.len(), "{violations:?}");
-    for refresh in [true, false] {
-        assert!(gaps(&run(16, refresh)?, &STRIKES)?.is_empty());
+    for phase in [SpotPhase::First, SpotPhase::Certified] {
+        assert!(gaps(&run(16, phase)?, &STRIKES)?.is_empty());
     }
     Ok(())
 }
@@ -572,7 +741,7 @@ fn fixed_strike_cuts_clears_uncertified_put_inversions_within_budget() -> Result
         step.selected = &selected;
         step.reliability = &reliability;
         step.damping = 0.5;
-        step.spot.as_mut().unwrap().refresh = false;
+        step.spot.as_mut().unwrap().phase = SpotPhase::Certified;
         let (trial, _, _) = probe.program(None, &mut vec![], &make, Some(&mut step), None)?;
         Ok(trial)
     };
@@ -651,7 +820,10 @@ fn calendar_differences_freeze_publication_at_the_threshold() -> Result<()> {
     let mut raw = DecodedCarry::from_curve(base);
     raw.payments = vec![0., 0.05, 0.0499];
     let trial = reference.clone().with_carry(raw.trial(base, &chain)?);
-    let columns = step.calendar_columns(&trial, &bases)?;
+    let mut columns = Vec::new();
+    step.calendar_columns(&trial, &bases, |direction, surface| {
+        columns.push((direction, surface.clone()));
+    })?;
     let zero = vec![0.; qp.num_vars()];
     let mut x = zero.clone();
     for &(var, col, _) in &step.model.free_carry {
@@ -929,7 +1101,13 @@ fn dividend_prior_freezes_potential_and_matches_qp_objective() -> Result<()> {
         core_moved.le(dh_row.clone(), Row::constant(dh_move));
         core_moved.le(Row::constant(dh_move), dh_row);
         let mut x_core = core_moved.solve(cfg.spline.solver_tol)?.0;
-        let expanded = quotes::expand_outside(&mut core_moved, &mut core_pending, &x_core);
+        let expanded = quotes::expand_outside(
+            &mut core_moved,
+            &mut core_pending,
+            &x_core,
+            0,
+            core_step.loss_guard(),
+        );
         if expanded > 0 {
             x_core = core_moved.solve(cfg.spline.solver_tol)?.0;
         }

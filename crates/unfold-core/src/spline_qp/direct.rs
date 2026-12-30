@@ -23,6 +23,7 @@ pub(crate) use book::prepare;
 use seed::SpotAnchor;
 pub(crate) use seed::supported_term;
 
+use super::qp::SolveMode;
 use super::*;
 use crate::ErrorKind::SolverFailure;
 use crate::audit::audit_american_calendar;
@@ -53,12 +54,19 @@ enum DividendMode<'a> {
     Debias(&'a [Option<f64>]),
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum SpotPhase {
+    First,
+    ChangedSupport,
+    Certified,
+}
+
 #[derive(Clone, Copy)]
 struct SpotMode<'a> {
     anchor: SpotAnchor,
     mode: DividendMode<'a>,
     plateau: bool,
-    refresh: bool,
+    phase: SpotPhase,
 }
 
 #[derive(Clone, Copy)]
@@ -113,7 +121,8 @@ impl CalendarLimit {
 pub(super) struct Step<'a> {
     calendar_limit: Option<CalendarLimit>,
     spot: Option<SpotMode<'a>>,
-    pub(super) predict: bool,
+    pub(super) predictor: PredictorPolicy,
+    tangents: Option<&'a step::Tangents>,
     pub(super) exhausted: bool,
     pub(super) widespread: bool,
     pub(super) current: &'a Surface,
@@ -564,18 +573,18 @@ fn block(
     let mut spent = 0;
     let attempt = |restart, cuts: &mut Vec<CalendarCut>, spent: &mut usize| -> Result<Accepted> {
         let mut trust = Trust::new(restart);
-        let mut predict = !restart && !chain.calendar.pairs().is_empty();
+        let mut predictor = initial_predictor(chain, restart);
         while *spent < budget {
             if !restart && trust.scaled && trust.damping > 1. / f64::EPSILON.sqrt() {
                 break;
             }
             *spent += 1;
-            let current = trust.accepted.as_ref().map_or(&pilot, |a| &a.surface);
-            let basis = trust.accepted.as_ref().map_or(0.0, |a| a.basis);
+            let (current, basis, tangents) = trust.center(&pilot, 0.);
             let mut step = Step {
                 calendar_limit,
                 spot: None,
-                predict,
+                predictor,
+                tangents,
                 exhausted: false,
                 widespread: false,
                 current,
@@ -597,11 +606,10 @@ fn block(
             let saved_cuts = cuts.len();
             let proposal =
                 probe.program(anchor, cuts, &make, Some(&mut step), standalone_smoothing);
-            predict = step.predict;
             let trial = match proposal {
                 Err(e) if e.kind() == SolverFailure && *spent < budget && trust.damping < 1. => {
                     cuts.truncate(saved_cuts);
-                    predict = false;
+                    predictor = PredictorPolicy::StandardOnly;
                     trust.dampen();
                     continue;
                 }
@@ -614,9 +622,10 @@ fn block(
             if trust.accepted.is_some() && !converged {
                 trial.accelerate(&step, &make, None);
             }
+            predictor = predictor.next_program(step.predictor, trust.accepts(&trial));
             trust.consider(trial, tol, n);
             if trust.checked >= 2 && converged {
-                return Ok(trust.accepted.expect("first feasible trial is accepted"));
+                return Ok(trust.finish());
             }
         }
         bail!(UnfoldError::solver_failure("American SQP did not converge"))
@@ -818,8 +827,23 @@ impl Trial {
     }
 }
 
+fn initial_predictor(chain: &PreparedChain<'_>, restart: bool) -> PredictorPolicy {
+    if restart || chain.calendar.pairs().is_empty() {
+        PredictorPolicy::StandardOnly
+    } else {
+        PredictorPolicy::Enabled
+    }
+}
+
+// Replacing the accepted surface drops all of its tangents, including
+// after a line search or extrapolation. Warm probes share no state.
+struct Iterate {
+    fit: Accepted,
+    tangents: step::Tangents,
+}
+
 struct Trust {
-    accepted: Option<Accepted>,
+    accepted: Option<Iterate>,
     funding_prior: Option<step::FundingPrior>,
     dividend_prior: Option<step::DividendPrior>,
     basis_active: bool,
@@ -851,6 +875,21 @@ impl Trust {
         }
     }
 
+    fn center<'a>(
+        &'a self,
+        initial: &'a Surface,
+        basis: f64,
+    ) -> (&'a Surface, f64, Option<&'a step::Tangents>) {
+        match &self.accepted {
+            Some(a) => (&a.fit.surface, a.fit.basis, Some(&a.tangents)),
+            None => (initial, basis, None),
+        }
+    }
+
+    fn finish(self) -> Accepted {
+        self.accepted.expect("first feasible trial is accepted").fit
+    }
+
     fn restore_floor(&mut self) {
         self.floor = self.floor.max(Self::NORMAL_FLOOR);
         self.damping = self.damping.max(self.floor);
@@ -872,13 +911,17 @@ impl Trust {
         self.damping = next.max(self.floor);
     }
 
+    // The pilot may violate calendar constraints. After the first feasible
+    // step, require improvement under exact tree repricing.
+    fn accepts(&self, trial: &Trial) -> bool {
+        self.accepted.is_none() || trial.change <= 0.
+    }
+
     fn consider(&mut self, trial: Trial, tol: f64, n: f64) {
         self.checked += 1;
         self.scaled |= self.uphill && trial.predicted > 0.;
         self.uphill = trial.predicted > 0.;
-        // The pilot may violate calendar constraints. After the first feasible
-        // step, require improvement under exact tree repricing.
-        if self.accepted.is_none() || trial.change <= 0. {
+        if self.accepts(&trial) {
             self.accepted_step(trial.damping_limited, trial.stationary(tol, n));
             if self.funding_prior.is_none() {
                 self.funding_prior = trial.funding_prior;
@@ -887,7 +930,10 @@ impl Trust {
                 self.dividend_prior = trial.dividend_prior;
             }
             self.basis_active |= trial.active_basis;
-            self.accepted = Some(trial.candidate);
+            self.accepted = Some(Iterate {
+                tangents: step::Tangents::new(&trial.candidate.surface),
+                fit: trial.candidate,
+            });
         } else {
             self.rejected += 1;
             if self.rejected >= 2 {

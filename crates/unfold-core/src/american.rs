@@ -22,6 +22,7 @@ mod tangent;
 
 use std::alloc::Layout;
 use std::collections::BTreeMap;
+use std::sync::Arc;
 
 use exn::bail;
 
@@ -329,14 +330,14 @@ impl TerminalPrices {
 
     pub fn for_audit(
         &mut self,
-        surface: &Surface,
         j: usize,
         min_steps: usize,
         refine: bool,
+        tree: impl FnOnce() -> Arc<ExerciseTree>,
     ) -> &mut TerminalTree {
-        self.trees.entry((j, min_steps, refine)).or_insert_with(|| {
-            TerminalTree::new(TreeMarket::pricing_tree(surface, j, min_steps, refine))
-        })
+        self.trees
+            .entry((j, min_steps, refine))
+            .or_insert_with(|| TerminalTree::new(tree()))
     }
 
     // Each validated quote occurs once. No need to retain scoring-only trees or prices.
@@ -346,12 +347,12 @@ impl TerminalPrices {
 }
 
 pub(crate) struct TerminalTree {
-    pub tree: ExerciseTree,
+    pub tree: Arc<ExerciseTree>,
     prices: BTreeMap<(u64, bool), ContractPrice>,
 }
 
 impl TerminalTree {
-    pub fn new(tree: ExerciseTree) -> Self {
+    pub fn new(tree: Arc<ExerciseTree>) -> Self {
         Self {
             tree,
             prices: BTreeMap::new(),

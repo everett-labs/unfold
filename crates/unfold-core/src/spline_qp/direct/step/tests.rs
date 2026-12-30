@@ -279,7 +279,8 @@ fn futures_step<'a>(
     Step {
         calendar_limit: None,
         spot: None,
-        predict: false,
+        predictor: PredictorPolicy::StandardOnly,
+        tangents: None,
         exhausted: false,
         widespread: false,
         current,
@@ -534,7 +535,10 @@ fn futures_calendar_moves_both_legs_with_one_forward() -> crate::Result<()> {
         .expect("both legs quoted");
     assert!(step.calendar_move(0, 1, Call, 110.).is_none());
 
-    let columns = step.calendar_columns(&current, &bases)?;
+    let mut columns = Vec::new();
+    step.calendar_columns(&current, &bases, |direction, surface| {
+        columns.push((direction, surface.clone()));
+    })?;
     let (_, shifted) = columns
         .iter()
         .find(|(_, s)| s.carry().forwards()[0] > 100.)
@@ -837,7 +841,8 @@ fn rate_prior_predicted_and_verified_merit_match_huber_deadband() -> Result<()> 
         let mut step = Step {
             calendar_limit: None,
             spot: None,
-            predict: false,
+            predictor: PredictorPolicy::StandardOnly,
+            tangents: None,
             exhausted: false,
             widespread: false,
             current: &current,
@@ -898,7 +903,8 @@ fn rate_prior_predicted_and_verified_merit_match_huber_deadband() -> Result<()> 
             let mut high_step = Step {
                 calendar_limit: None,
                 spot: None,
-                predict: false,
+                predictor: PredictorPolicy::StandardOnly,
+                tangents: None,
                 exhausted: false,
                 widespread: false,
                 current: &current,
@@ -993,7 +999,8 @@ fn rate_prior_predicted_and_verified_merit_match_huber_deadband() -> Result<()> 
         let mut fund_step = Step {
             calendar_limit: None,
             spot: None,
-            predict: false,
+            predictor: PredictorPolicy::StandardOnly,
+            tangents: None,
             exhausted: false,
             widespread: false,
             current: &current,
@@ -1107,7 +1114,8 @@ fn rate_prior_predicted_and_verified_merit_match_huber_deadband() -> Result<()> 
                 let mut latch_step = Step {
                     calendar_limit: None,
                     spot: None,
-                    predict: false,
+                    predictor: PredictorPolicy::StandardOnly,
+                    tangents: None,
                     exhausted: false,
                     widespread: false,
                     current: &agreed_surface,
@@ -1226,7 +1234,8 @@ fn single_expiry_funding_prior_freeze_preserves_potential_and_converges() -> Res
             let mut step = Step {
                 calendar_limit: None,
                 spot: None,
-                predict: false,
+                predictor: PredictorPolicy::StandardOnly,
+                tangents: None,
                 exhausted: false,
                 widespread: false,
                 current: $surface,
@@ -1288,7 +1297,8 @@ fn single_expiry_funding_prior_freeze_preserves_potential_and_converges() -> Res
     let mut fund_step = Step {
         calendar_limit: None,
         spot: None,
-        predict: false,
+        predictor: PredictorPolicy::StandardOnly,
+        tangents: None,
         exhausted: false,
         widespread: false,
         current: &surface_above,

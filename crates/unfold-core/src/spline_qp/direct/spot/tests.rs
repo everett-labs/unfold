@@ -98,18 +98,38 @@ fn failed_calendar_refinements_leave_no_cuts_for_damped_retries() -> Result<()> 
     let bounds = times.map(|t| cfg.carry.discount_bounds(chain.spec, t, false));
     let seed = seed::spot_seed(&chain, &raw, &cfg, &bounds, CashPolicy::Joint)?;
     let selection = [ResolvedQuoteSelection::All; 2];
-    let driver = Driver::new(&chain, &cfg, &selection, &seed, &bounds, None)?;
     let mode = seed.select();
-    let trust = Trust::new(false);
-    let mut step = driver.step(mode, seed.plateau, true, true, &driver.pilot, &trust, 0.);
-    let make = |s, c| driver.surface(s, c);
+    let certify = |config: &FitConfig, proposed: &mut Vec<CalendarCut>| -> Result<()> {
+        let driver = Driver::new(&chain, config, &selection, &seed, &bounds, None)?;
+        let trust = Trust::new(false);
+        let mut step = driver.step(
+            mode,
+            seed.plateau,
+            SpotPhase::First,
+            PredictorPolicy::Enabled,
+            &driver.pilot,
+            &trust,
+            0.,
+        );
+        let make = |s, c| driver.surface(s, c);
+        driver
+            .probe
+            .program(None, proposed, &make, Some(&mut step), None)?;
+        Ok(())
+    };
+    // The same first step discovers persistent cuts with enough budget.
+    // An exhausted program must publish none of its provisional rows.
+    let mut complete = cfg.clone();
+    complete.spline.max_cal_refinements = SplineConfig::default().max_cal_refinements;
+    let mut certified = vec![];
+    certify(&complete, &mut certified)?;
+    assert!(!certified.is_empty(), "expected a moving calendar peak");
     let mut proposed = vec![];
-    let first = driver
-        .probe
-        .program(None, &mut proposed, &make, Some(&mut step), None);
+    let first = certify(&cfg, &mut proposed);
     assert!(first.is_err_and(|e| e.kind() == SolverFailure));
-    assert!(!proposed.is_empty(), "expected cuts before exhaustion");
+    assert!(proposed.is_empty(), "cuts leaked before certification");
 
+    let driver = Driver::new(&chain, &cfg, &selection, &seed, &bounds, None)?;
     let mut cuts = vec![];
     let mut spent = 0;
     let result = driver.stage(
