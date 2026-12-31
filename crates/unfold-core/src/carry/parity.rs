@@ -99,6 +99,9 @@ impl ParitySlice {
             upper = upper.min(b);
         }
         let projected = project_discount(prior, lower, upper);
+        if !projected.is_finite() {
+            return prior;
+        }
         prior + (anchor.weight / FULL_WEIGHT) * (projected - prior)
     }
 
@@ -128,14 +131,25 @@ fn implied_discounts(
     width_floor: f64,
     reliability: f64,
 ) -> (f64, f64) {
+    if distance == 0.0 || lo == hi {
+        return (lo, hi);
+    }
     let leverage = distance.abs() * (hi - lo);
     let weight = reliability * smoothstep(leverage, 0.0, spread.spread.max(width_floor));
-    if weight == 0.0 {
+    if weight == 0.0 || !weight.is_finite() {
         return (lo, hi);
     }
     let a = project_discount(spread.lo() / distance, lo, hi);
     let b = project_discount(spread.hi() / distance, lo, hi);
-    (lo + weight * (a.min(b) - lo), hi + weight * (a.max(b) - hi))
+    let low = lo + weight * (a.min(b) - lo);
+    let high = if hi.is_finite() {
+        hi + weight * (a.max(b) - hi)
+    } else if weight >= 1.0 {
+        a.max(b)
+    } else {
+        hi
+    };
+    (low, high)
 }
 
 #[derive(Clone, Copy)]
@@ -1026,7 +1040,11 @@ struct DiscountScreen {
 impl DiscountScreen {
     fn new(chain: &PreparedChain<'_>, j: usize, bounds: (f64, f64)) -> Self {
         let american = chain.spec.is_american() && !chain.spec.is_futures_style_margin();
-        let uncertainty = if american { bounds.1 - bounds.0 } else { 0. };
+        let uncertainty = if american {
+            (bounds.1 - bounds.0).clamp(0., 1e6)
+        } else {
+            0.
+        };
         let max_discount = bounds.1;
         let t = chain.expiries[j].maturity;
         let mut impossible = false;
@@ -1086,13 +1104,17 @@ impl DiscountScreen {
             .iter()
             .zip(&points[points.len().div_ceil(2)..])
             .map(|(&(a, x), &(b, y))| (x - y) / (b - a));
-        let slope = (points.len() >= 2).then(|| sample_median(slopes));
+        let slope = (points.len() >= 2)
+            .then(|| sample_median(slopes))
+            .filter(|d| d.is_finite());
         let discount = slope
             .unwrap_or_else(|| {
                 chain
                     .rate_curve
                     .as_ref()
-                    .map_or_else(|| futures_discount_prior(chain.spec, t), |c| c.discount(t))
+                    .map(|c| c.discount(t))
+                    .filter(|d| d.is_finite())
+                    .unwrap_or_else(|| futures_discount_prior(chain.spec, t))
             })
             .clamp(bounds.0, bounds.1);
         Self {
@@ -1272,7 +1294,10 @@ fn futures_weight(published: f64, rough: f64, screen: &DiscountScreen) -> f64 {
             let (lo, hi) = implied_discounts(distance, interval, screen.bounds, pair_tick, 1.0);
             project_discount(screen.discount, lo, hi)
         });
-        discrepancy = discrepancy.min(discrepancy_at(sample_median(votes)));
+        let voted = sample_median(votes);
+        if voted.is_finite() {
+            discrepancy = discrepancy.min(discrepancy_at(voted));
+        }
     }
     if discrepancy <= 0.012 {
         FULL_WEIGHT

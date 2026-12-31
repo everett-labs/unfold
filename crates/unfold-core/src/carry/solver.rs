@@ -76,6 +76,15 @@ impl Program {
     }
 
     pub fn solve(&self, stage: &str, q: &[f64]) -> Result<Vec<f64>> {
+        let finite = self.p.nzval.iter().all(|v| v.is_finite())
+            && self.a.nzval.iter().all(|v| v.is_finite())
+            && self.b.iter().all(|v| v.is_finite())
+            && q.iter().all(|v| v.is_finite());
+        if !finite {
+            exn::bail!(UnfoldError::solver_failure(format!(
+                "non-finite {stage} program"
+            )));
+        }
         let settings = DefaultSettingsBuilder::default()
             .verbose(false)
             .tol_gap_abs(1e-10)
@@ -136,7 +145,9 @@ fn minimax_conflict(pairs: &[Interval], (d_min, d_max): (f64, f64)) -> Result<f6
     }
     constraints.push_inequality([(PREPAID, -1.0)], 0.0);
     constraints.push_inequality([(DISCOUNT, -1.0)], -d_min);
-    constraints.push_inequality([(DISCOUNT, 1.0)], d_max);
+    if d_max.is_finite() {
+        constraints.push_inequality([(DISCOUNT, 1.0)], d_max);
+    }
     constraints.push_inequality([(EPSILON, -1.0)], 0.0);
 
     let lp = Program::new(CscMatrix::zeros((3, 3)), constraints);

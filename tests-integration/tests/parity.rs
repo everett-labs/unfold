@@ -35,6 +35,7 @@ use unfold_core::PremiumStyle::FuturesStyle;
 use unfold_core::PremiumStyle::Upfront;
 use unfold_core::Quote;
 use unfold_core::QuoteSelection;
+use unfold_core::RatePoint;
 use unfold_core::Result;
 use unfold_core::Surface;
 use unfold_core::score_quotes;
@@ -969,4 +970,237 @@ fn inverse_partial_public_forward_uses_parity_for_missing_expiries() {
             f_base[j]
         );
     }
+}
+
+#[test]
+fn negative_rate_long_maturity_chains_keep_finite_carry_and_bounds() -> Result<()> {
+    let maturity = 15_000.0;
+    let mut cfg = FitConfig::default();
+    cfg.carry.allow_negative_rates = true;
+
+    // Three strikes centered at public_forward = 100 hit distance == 0.0 with
+    // bounds.1 == +inf (exp(0.05 * 15_000)) in DiscountScreen::implied_discounts.
+    let make_quotes = |d: f64| {
+        [95.0, 100.0, 105.0]
+            .into_iter()
+            .flat_map(|k| {
+                let c = d * 100.0 * reference_call(k / 100.0, 0.25);
+                let p = c - d * (100.0 - k);
+                [
+                    Quote::call(k, (c - 0.05).max(0.01), c + 0.05),
+                    Quote::put(k, (p - 0.05).max(0.01), p + 0.05),
+                ]
+            })
+            .collect::<Vec<_>>()
+    };
+
+    let mut fut_expiry = ExpiryQuotes::new(maturity, make_quotes(1.0));
+    fut_expiry.public_forward = Some(100.0);
+    let fut_chain = OptionChain::new(
+        ContractSpec::linear_futures(European, Upfront),
+        0.01,
+        vec![fut_expiry],
+    );
+    let fut_fit = unfold_with(&fut_chain, &cfg)?;
+    let fut_carry = fut_fit.surface.carry();
+    assert!(
+        fut_carry
+            .forwards()
+            .iter()
+            .all(|f| f.is_finite() && *f > 0.0)
+    );
+    assert!(
+        fut_carry
+            .zero_rates()
+            .is_some_and(|r| r.iter().all(|v| v.is_finite()))
+    );
+    Surface::from_snapshot(fut_fit.surface.to_snapshot())?;
+
+    // American chains with allow_negative_rates = true at t = 15_000 exercise
+    // infinite bounds.1 in DiscountScreen uncertainty, rate_curve fallback, and
+    // book monotonicity screening.
+    let mut am_chain = OptionChain::new(
+        ContractSpec::linear_spot(American),
+        0.01,
+        vec![ExpiryQuotes::new(maturity, make_quotes(1.0))],
+    );
+    am_chain.spot_ref = Some(100.0);
+    am_chain.rate_curve = vec![RatePoint::new(1.0, -0.05)];
+    let am_fit = unfold_with(&am_chain, &cfg)?;
+    let am_carry = am_fit.surface.carry();
+    assert!(
+        am_carry
+            .forwards()
+            .iter()
+            .all(|f| f.is_finite() && *f > 0.0)
+    );
+    assert!(
+        am_carry
+            .zero_rates()
+            .is_some_and(|r| r.iter().all(|v| v.is_finite()))
+    );
+    Surface::from_snapshot(am_fit.surface.to_snapshot())?;
+
+    // Single-pair American chain forces the points.len() < 2 rate_curve fallback
+    // in DiscountScreen::new when flat extrapolation overflows c.discount(15_000).
+    let mut single_pair_chain = OptionChain::new(
+        ContractSpec::linear_spot(American),
+        0.01,
+        vec![ExpiryQuotes::new(
+            maturity,
+            vec![
+                Quote::put(95.0, 4.95, 5.05),
+                Quote::call(100.0, 9.95, 10.05),
+                Quote::put(100.0, 9.95, 10.05),
+                Quote::call(105.0, 4.95, 5.05),
+            ],
+        )],
+    );
+    single_pair_chain.spot_ref = Some(100.0);
+    single_pair_chain.rate_curve = vec![RatePoint::new(1.0, -0.05)];
+    let single_fit = unfold_with(&single_pair_chain, &cfg)?;
+    assert!(
+        single_fit
+            .surface
+            .carry()
+            .zero_rates()
+            .is_some_and(|r| r.iter().all(|v| v.is_finite()))
+    );
+    Surface::from_snapshot(single_fit.surface.to_snapshot())?;
+    Ok(())
+}
+
+#[test]
+fn long_maturity_spot_and_shared_delivery_futures_keep_finite_carry_qp() -> Result<()> {
+    let spot_quotes = vec![
+        Quote::call(90.0, 15.0, 15.2),
+        Quote::put(90.0, 5.0, 5.2),
+        Quote::call(100.0, 10.0, 10.2),
+        Quote::put(100.0, 10.0, 10.2),
+        Quote::call(110.0, 6.0, 6.2),
+        Quote::put(110.0, 16.0, 16.2),
+    ];
+    let mut spot_chain = OptionChain::new(
+        ContractSpec::linear_spot(European),
+        0.01,
+        vec![ExpiryQuotes::new(40_000.0, spot_quotes)],
+    );
+    spot_chain.spot_ref = Some(100.0);
+    let spot_fit = unfold(&spot_chain)?;
+    assert!(
+        spot_fit
+            .surface
+            .carry()
+            .zero_rates()
+            .is_some_and(|r| r.iter().all(|v| v.is_finite()))
+    );
+    Surface::from_snapshot(spot_fit.surface.to_snapshot())?;
+
+    // Two expiries on one delivery where futures_discount_prior(40_000) underflows to 0
+    // even though max_rate = 1e-5 keeps legal discounts near exp(-0.4).
+    let make_expiry = |t: f64, d: f64, v: f64| {
+        let mut quotes = Vec::new();
+        for k in [90.0, 100.0, 110.0] {
+            let c = d * 100.0 * reference_call(k / 100.0, v);
+            let p = c - d * (100.0 - k);
+            quotes.push(Quote::call(k, (c - 0.05).max(0.01), c + 0.05));
+            quotes.push(Quote::put(k, (p - 0.05).max(0.01), p + 0.05));
+        }
+        let mut expiry = ExpiryQuotes::new(t, quotes);
+        expiry.delivery = Some("D1".into());
+        expiry
+    };
+    let fut_chain = OptionChain::new(
+        ContractSpec::linear_futures(European, Upfront),
+        0.01,
+        vec![
+            make_expiry(1.0, (-1e-5_f64).exp(), 0.25),
+            make_expiry(40_000.0, (-0.4_f64).exp(), 0.45),
+        ],
+    );
+    let mut cfg = FitConfig::default();
+    cfg.carry.max_rate = 1e-5;
+    let fut_fit = unfold_with(&fut_chain, &cfg)?;
+    let carry = fut_fit.surface.carry();
+    assert_abs_diff_eq!(carry.forwards()[0], carry.forwards()[1], epsilon = 1e-6);
+    assert!(
+        carry
+            .zero_rates()
+            .is_some_and(|r| r.iter().all(|v| v.is_finite()))
+    );
+    Surface::from_snapshot(fut_fit.surface.to_snapshot())?;
+    Ok(())
+}
+
+#[test]
+fn tiny_maturity_carry_never_leaks_infinite_rates() -> Result<()> {
+    let make_chain = |maturity: f64, spot_ref: f64| {
+        let quotes = vec![
+            Quote::call(95.0, 10.0, 10.2),
+            Quote::put(95.0, 5.0, 5.2),
+            Quote::call(100.0, 7.5, 7.7),
+            Quote::put(100.0, 7.5, 7.7),
+            Quote::call(105.0, 5.5, 5.7),
+            Quote::put(105.0, 10.5, 10.7),
+        ];
+        // American linear spot pins S0 = spot_ref, so an inconsistent spot_ref
+        // makes log(S0 / F) / maturity overflow deterministically on subnormal T.
+        let mut chain = OptionChain::new(
+            ContractSpec::linear_spot(American),
+            0.01,
+            vec![ExpiryQuotes::new(maturity, quotes)],
+        );
+        chain.spot_ref = Some(spot_ref);
+        chain
+    };
+
+    let err = unfold(&make_chain(1e-316, 105.0)).unwrap_err();
+    assert_eq!(err.kind(), ErrorKind::SolverFailure);
+
+    // Matching spot stays finite, clamps the discount factor to the zero-rate
+    // ceiling on subnormal maturity, and round-trips cleanly.
+    let fit = unfold(&make_chain(1e-308, 100.0))?;
+    let carry = fit.surface.carry();
+    assert_eq!(carry.zero_rates(), Some(&[0.0][..]));
+    assert!(
+        carry
+            .implied_yields()
+            .is_some_and(|q| q.iter().all(|v| v.is_finite()))
+    );
+    assert!(carry.interpolate(1e-308).is_ok());
+    Surface::from_snapshot(fit.surface.to_snapshot())?;
+    Ok(())
+}
+
+#[test]
+fn inverse_parity_recovers_forwards_above_one_trillion() -> Result<()> {
+    let forward = 1e13;
+    let quotes: Vec<_> = [0.9, 1.0, 1.1]
+        .into_iter()
+        .flat_map(|m| {
+            let k = m * forward;
+            let call = reference_call(m, 0.30);
+            let put = call - (1.0 - m);
+            [
+                Quote::call(k, (call - 1e-4).max(1e-5), call + 1e-4),
+                Quote::put(k, (put - 1e-4).max(1e-5), put + 1e-4),
+            ]
+        })
+        .collect();
+    let chain = OptionChain::new(
+        ContractSpec::inverse_spot(),
+        1e-5,
+        vec![ExpiryQuotes::new(0.5, quotes)],
+    );
+    let fit = unfold(&chain)?;
+    let carry = fit.surface.carry();
+    assert_eq!(carry.sources(), &[CarrySource::InverseParity]);
+    let rel = (carry.forwards()[0] - forward).abs() / forward;
+    assert!(
+        rel < 1e-3,
+        "got F={}, expected {forward}",
+        carry.forwards()[0]
+    );
+    Surface::from_snapshot(fit.surface.to_snapshot())?;
+    Ok(())
 }

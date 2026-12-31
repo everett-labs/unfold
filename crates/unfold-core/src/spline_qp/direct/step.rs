@@ -1001,7 +1001,9 @@ impl<'a> Step<'a> {
         let d = Row::constant(at.d[j]) + dd.clone();
         if d.has_terms() {
             qp.le(Row::constant(lo), d.clone());
-            qp.le(d.clone(), Row::constant(hi));
+            if hi.is_finite() {
+                qp.le(d.clone(), Row::constant(hi));
+            }
         }
         if j > 0 && monotone && (d.has_terms() || state.prev.has_terms()) {
             qp.le(d.clone(), state.prev.clone());
@@ -1014,8 +1016,14 @@ impl<'a> Step<'a> {
         // differences of adjacent log slopes.
         let target = reference.map_or(1., |curve| curve.discount(t).clamp(lo, hi));
         let ref_d = target.min(state.prev_ref);
-        let projected = target > state.prev_ref;
-        let ref_slope = (ref_d / state.prev_ref).ln() / dt;
+        let ref_slope = if ref_d > 0. && state.prev_ref > 0. {
+            (ref_d / state.prev_ref).ln() / dt
+        } else {
+            0.
+        };
+        let projected = target > state.prev_ref
+            || !(ref_d > 0. && state.prev_ref > 0.)
+            || !ref_slope.is_finite();
         let prev = mem::replace(&mut state.prev, d.clone());
         let slope = if log_slopes {
             log_linearize(d.clone(), at.d[j], 1.)
@@ -1244,7 +1252,7 @@ impl<'a> Step<'a> {
         let (ac, hc) = CarryCurve::caps(t);
         qp.le_in_ticks(state.total.clone(), s.clone() * hc, tick);
         let a = Row::constant(at.a[j]) + df * at.d[j] + d_step.dd.clone() * f;
-        if monotone {
+        if monotone && ac.is_finite() {
             qp.le_in_ticks(a.clone(), s.clone() * ac, tick);
         }
         if !has_rate_curve
@@ -1339,6 +1347,7 @@ impl<'a> Step<'a> {
         if chain.rate_curve.is_some()
             || !monotone
             || chain.expiries[j].public_forward.is_none()
+            || !radius.is_finite()
             || radius <= 0.
         {
             return;

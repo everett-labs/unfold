@@ -113,13 +113,12 @@ impl<'a> SharedForwardState<'a> {
                 .iter()
                 .enumerate()
                 .map(|(j, &t)| {
-                    chain.rate_curve.as_ref().map_or_else(
+                    let (lo, hi) = data.slices[j].discount_bounds;
+                    let prior = chain.rate_curve.as_ref().map_or_else(
                         || futures_discount_prior(chain.spec, t),
-                        |curve| {
-                            let (lo, hi) = data.slices[j].discount_bounds;
-                            curve.discount(t).clamp(lo, hi)
-                        },
-                    )
+                        |curve| curve.discount(t),
+                    );
+                    prior.clamp(lo, hi)
                 })
                 .collect(),
         }
@@ -130,13 +129,19 @@ impl<'a> SharedForwardState<'a> {
         for &DeliveryForward { group, forward: f } in &self.deliveries {
             let j = group.first_expiry();
             for &k in group.tail_expiries() {
-                let ratio = self.discounts[j] / self.discounts[k];
+                let (d_j, d_k) = (self.discounts[j], self.discounts[k]);
+                let scale = d_j.max(d_k);
+                let (w_j, w_k) = if scale > 0.0 && scale.is_finite() {
+                    (d_k / scale, d_j / scale)
+                } else {
+                    (1.0, 1.0)
+                };
                 rows.push_equality(
                     [
-                        (cols.prepaid(j), 1.0),
-                        (cols.discount(j), -f),
-                        (cols.prepaid(k), -ratio),
-                        (cols.discount(k), ratio * f),
+                        (cols.prepaid(j), w_j),
+                        (cols.discount(j), -w_j * f),
+                        (cols.prepaid(k), -w_k),
+                        (cols.discount(k), w_k * f),
                     ],
                     0.0,
                 );
@@ -292,7 +297,10 @@ impl Columns {
                 .map(|j| solution[self.prepaid(j)] * data.prepaid_scale(j))
                 .collect(),
             discounts: (0..self.expiries)
-                .map(|j| solution[self.discount(j)])
+                .map(|j| {
+                    let (lo, hi) = data.slices[j].discount_bounds;
+                    solution[self.discount(j)].clamp(lo, hi)
+                })
                 .collect(),
             spot,
             dividend_steps,
@@ -373,6 +381,9 @@ impl RatePrior {
             let z = curve.zero_rate(t).clamp(min_r, max_r);
             let target = (-z * t).exp().clamp(lo, hi);
             let basis_coeff = RATE_DEADBAND * t * target;
+            if !target.is_finite() || !basis_coeff.is_finite() {
+                continue;
+            }
             let deadband = basis_coeff.max(1e-6);
             let [info_d, s_ky] = centered[j];
             let info_rate = (info_d * basis_coeff * basis_coeff).min(1e12);
@@ -1012,7 +1023,9 @@ fn curve_constraints(
         let h = cols.dividends(j);
         let (lower, upper) = data.slices[j].discount_bounds;
         rows.push_inequality([(d, -1.0)], -lower);
-        rows.push_inequality([(d, 1.0)], upper);
+        if upper.is_finite() {
+            rows.push_inequality([(d, 1.0)], upper);
+        }
         rows.push_inequality([(a, -1.0)], -prices.floor());
 
         // H starts at zero and cannot decrease or exceed the dividend cap.
@@ -1028,7 +1041,10 @@ fn curve_constraints(
                 rows.push_inequality([(d, 1.0), (cols.discount(j - 1), -1.0)], 0.0);
             }
             if !spec.is_futures() {
-                rows.push_inequality([(a, 1.0), (spot, -prepaid_cap(t))], 0.0);
+                let prepaid_limit = prepaid_cap(t);
+                if prepaid_limit.is_finite() {
+                    rows.push_inequality([(a, 1.0), (spot, -prepaid_limit)], 0.0);
+                }
             }
         }
     }

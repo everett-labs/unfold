@@ -592,7 +592,7 @@ impl CarryCurve {
             .iter()
             .map(|e| e.delivery.map(str::to_owned))
             .collect();
-        Ok(CarryInputs {
+        CarryInputs {
             spec: chain.spec,
             calendar: chain.calendar.clone(),
             expiries: chain
@@ -604,7 +604,8 @@ impl CarryCurve {
             forwards,
             sources,
         }
-        .linear(deliveries, discounts, prepaid, initial, None))
+        .linear(deliveries, discounts, prepaid, initial, None)
+        .checked(chain)
     }
 
     pub(crate) fn delivery_block(&self, local: &PreparedChain<'_>, indices: &[usize]) -> Self {
@@ -1193,7 +1194,7 @@ fn linear_curve(
         .iter()
         .map(|e| e.delivery.map(str::to_owned))
         .collect();
-    Ok(CarryInputs {
+    CarryInputs {
         spec,
         calendar: chain.calendar.clone(),
         expiries,
@@ -1201,7 +1202,8 @@ fn linear_curve(
         forwards,
         sources,
     }
-    .linear(deliveries, discounts, prepaid, spot, dividends))
+    .linear(deliveries, discounts, prepaid, spot, dividends)
+    .checked(chain)
 }
 
 struct CarryInputs {
@@ -1229,7 +1231,7 @@ impl CarryInputs {
         let yields: Vec<_> = forwards
             .iter()
             .zip(&times)
-            .map(|(&forward, &t)| (s0.ln() - forward.ln()) / t.max(1e-8))
+            .map(|(&forward, &t)| log_price_ratio(s0, forward) / t.max(1e-8))
             .collect();
         CarryCurve {
             deliveries: vec![None; n],
@@ -1301,6 +1303,30 @@ impl CarryInputs {
 }
 
 impl CarryCurve {
+    pub(super) fn checked(self, chain: &PreparedChain<'_>) -> Result<Self> {
+        let positive = |x: f64| x.is_finite() && x > 0.0;
+        if !positive(self.s0) || self.spot.is_some_and(|s| !positive(s)) {
+            exn::bail!(UnfoldError::solver_failure("non-finite carry spot"));
+        }
+        let bad: Vec<_> = (0..self.times.len())
+            .filter(|&j| {
+                !positive(self.f[j])
+                    || !positive(self.d[j])
+                    || !positive(self.a[j])
+                    || !self.r[j].is_finite()
+                    || !self.q[j].is_finite()
+                    || !self.q_cont[j].is_finite()
+            })
+            .map(|j| chain.expiries[j].input_index)
+            .collect();
+        if !bad.is_empty() {
+            exn::bail!(
+                UnfoldError::solver_failure("non-finite carry rates").with_expiry_indices(bad)
+            );
+        }
+        Ok(self)
+    }
+
     pub(crate) fn raw_dividend_pv_steps(&self) -> Option<&[f64]> {
         self.dividends.as_ref().map(|s| s.raw_steps.as_slice())
     }

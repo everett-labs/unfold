@@ -911,9 +911,17 @@ fn single_corrupt_left_ask_cannot_collapse_local_smoothing() -> Result<()> {
     // Duplicate contracts are invalid. Distinct listed strikes can still
     // round to the same normalized strike and must count only once.
     let f = single.expiry(0).unwrap().forward();
-    let twin = f64::from_bits(56.0_f64.to_bits() + 1);
-    assert_eq!(56.0 / f, twin / f);
-    fit_with(&[bad, Quote::ask_only(Put, twin, tick)])?;
+    let bits = 56.0_f64.to_bits();
+    let (k1, k2) = (0..4)
+        .map(|i| (f64::from_bits(bits + i), f64::from_bits(bits + i + 1)))
+        .find(|&(a, b)| a / f == b / f)
+        .expect("adjacent strikes near 56 share a normalized strike");
+    assert_ne!(k1, k2);
+    assert_eq!(k1 / f, k2 / f);
+    fit_with(&[
+        Quote::ask_only(Put, k1, tick),
+        Quote::ask_only(Put, k2, tick),
+    ])?;
     Ok(())
 }
 

@@ -42,19 +42,26 @@ pub(super) fn estimate(
             sources[j] = CarrySource::PublicForward;
             continue;
         }
-        let bounds: Vec<_> = chain.pairs[j]
-            .iter()
-            .filter_map(|&pair| Bound::from_pair(chain, pair))
-            .collect();
-        if !bounds.is_empty() {
-            let theta = fit_reciprocal(bounds);
-            forwards[j] = 1.0 / theta.max(1e-12);
-            sources[j] = CarrySource::InverseParity;
+        let mut strikes: Vec<_> = chain.pairs[j].iter().map(|pair| pair.strike).collect();
+        if !strikes.is_empty() {
+            let scale = median(&mut strikes);
+            let bounds: Vec<_> = chain.pairs[j]
+                .iter()
+                .filter_map(|&pair| Bound::from_pair(chain, pair, scale))
+                .collect();
+            if !bounds.is_empty() {
+                let scaled_theta = fit_reciprocal(bounds);
+                let forward = scale / scaled_theta;
+                if scaled_theta > 0.0 && forward.is_finite() && forward > 0.0 {
+                    forwards[j] = forward;
+                    sources[j] = CarrySource::InverseParity;
+                }
+            }
         }
     }
     fill_missing(&times, &mut forwards, &mut sources, chain.spot_ref)?;
 
-    Ok(CarryInputs {
+    CarryInputs {
         spec: chain.spec,
         calendar: chain.calendar.clone(),
         expiries,
@@ -62,12 +69,13 @@ pub(super) fn estimate(
         forwards,
         sources,
     }
-    .inverse(chain.spot_ref))
+    .inverse(chain.spot_ref)
+    .checked(chain)
 }
 
 #[derive(Clone, Copy)]
 struct Bound {
-    strike: f64,
+    ratio: f64,
     lower: f64,
     upper: f64,
     midpoint: f64,
@@ -75,25 +83,33 @@ struct Bound {
 }
 
 impl Bound {
-    fn from_pair(chain: &PreparedChain<'_>, pair: StrikePair) -> Option<Self> {
+    fn from_pair(chain: &PreparedChain<'_>, pair: StrikePair, scale: f64) -> Option<Self> {
+        let ratio = pair.strike / scale;
+        if !(ratio > 0.0 && ratio.is_finite()) {
+            return None;
+        }
         let call = chain.rows[pair.call].raw_spread()?;
         let put = chain.rows[pair.put].raw_spread()?;
         let difference = call.minus(put);
-        let lower = ((1.0 - difference.ask) / pair.strike).max(1e-12);
-        let upper = (1.0 - difference.bid) / pair.strike;
-        if upper <= 0.0 {
+        let lower = ((1.0 - difference.ask) / ratio).max(0.0);
+        let upper = (1.0 - difference.bid) / ratio;
+        if !(upper > 0.0 && upper.is_finite() && lower.is_finite()) {
             return None;
         }
 
         let pair_tick = chain.pair_tick(pair);
         let width = difference.width().max(pair_tick);
         let gap = (call.midpoint().value() - put.midpoint().value()).abs();
+        let weight = (-4.0 * gap * gap).exp() / width;
+        if !(weight > 0.0 && weight.is_finite()) {
+            return None;
+        }
         Some(Self {
-            strike: pair.strike,
+            ratio,
             lower,
             upper,
-            midpoint: 0.5 * (lower + upper),
-            weight: (-4.0 * gap * gap).exp() / width,
+            midpoint: lower.midpoint(upper),
+            weight,
         })
     }
 
@@ -105,13 +121,14 @@ impl Bound {
 fn fit_reciprocal(mut bounds: Vec<Bound>) -> f64 {
     let mut midpoints: Vec<_> = bounds.iter().map(|b| b.midpoint).collect();
     let initial = median(&mut midpoints);
-    let forward = 1.0 / initial.max(1e-12);
-    let near = |b: &Bound| (b.strike / forward).ln().abs() <= 0.45;
-    if bounds.iter().filter(|b| near(b)).take(2).count() == 2 {
-        bounds.retain(near);
+    if initial > 0.0 {
+        let near = |b: &Bound| (b.ratio * initial).ln().abs() <= 0.45;
+        if bounds.iter().filter(|b| near(b)).take(2).count() == 2 {
+            bounds.retain(near);
+        }
     }
     let mut weights: Vec<_> = bounds.iter().map(|b| b.weight).collect();
-    let cap = (median(&mut weights) * 1.5).max(1e-12);
+    let cap = (median(&mut weights) * 1.5).max(f64::MIN_POSITIVE);
     for b in &mut bounds {
         b.weight = b.weight.min(cap);
     }
@@ -124,7 +141,10 @@ fn fit_reciprocal(mut bounds: Vec<Bound>) -> f64 {
     if lower <= upper {
         let weight: f64 = bounds.iter().map(|b| b.weight).sum();
         let weighted_sum: f64 = bounds.iter().map(|b| b.midpoint * b.weight).sum();
-        return (weighted_sum / weight.max(1e-12)).clamp(lower, upper);
+        if weight > 0.0 && (weighted_sum / weight).is_finite() {
+            return (weighted_sum / weight).clamp(lower, upper);
+        }
+        return lower.midpoint(upper);
     }
 
     least_conflict(&bounds, initial)
@@ -145,9 +165,9 @@ fn least_conflict(bounds: &[Bound], initial: f64) -> f64 {
     for theta in candidates {
         let mut loss = 0.0;
         for b in bounds {
-            // Multiplication by K converts a reciprocal-forward error to a premium.
+            // Multiplication by K / scale converts a scaled reciprocal error to a premium.
             let deviation = (b.midpoint - theta).abs();
-            loss += b.weight * b.strike * (b.distance(theta) + 0.15 * deviation);
+            loss += b.weight * b.ratio * (b.distance(theta) + 0.15 * deviation);
         }
         if loss < best_loss {
             best = theta;
@@ -183,7 +203,7 @@ pub(super) fn fill_missing(
     let first = known_times[0];
     let last = known_times[known_times.len() - 1];
     for (j, forward) in forwards.iter_mut().enumerate() {
-        if !forward.is_finite() {
+        if !(forward.is_finite() && *forward > 0.0) {
             *forward = interp_clamped(times[j], &known_times, &log_forwards).exp();
             sources[j] = if times[j] < first || times[j] > last {
                 CarrySource::FlatExtrapolation
@@ -197,11 +217,13 @@ pub(super) fn fill_missing(
 
 #[cfg(test)]
 mod tests {
+    use approx::assert_abs_diff_eq;
+
     use super::*;
 
     fn interval(lower: f64, upper: f64) -> Bound {
         Bound {
-            strike: 1.0,
+            ratio: 1.0,
             lower,
             upper,
             midpoint: 0.5 * (lower + upper),
@@ -220,19 +242,42 @@ mod tests {
         // Strike or weight alone selects the middle point. Their product
         // gives high a strict majority (1.25 * 1.25 > 0.75 * 0.5 + 1.125 * 1.0).
         let low = Bound {
-            strike: 0.75,
+            ratio: 0.75,
             weight: 0.5,
             ..interval(1.0, 1.0)
         };
         let middle = Bound {
-            strike: 1.125,
+            ratio: 1.125,
             ..interval(1.125, 1.125)
         };
         let high = Bound {
-            strike: 1.25,
+            ratio: 1.25,
             weight: 1.25,
             ..interval(1.25, 1.25)
         };
         assert_eq!(fit_reciprocal(vec![low, middle, high]), 1.25);
+    }
+
+    #[test]
+    fn fill_missing_replaces_zero_and_nonfinite_forwards() -> crate::Result<()> {
+        let mut forwards = [100.0, 0.0, f64::NAN];
+        let mut sources = [
+            CarrySource::PublicForward,
+            CarrySource::InverseParity,
+            CarrySource::SpotReference,
+        ];
+        fill_missing(&[0.5, 1.0, 1.5], &mut forwards, &mut sources, None)?;
+        for actual in forwards {
+            assert_abs_diff_eq!(actual, 100.0, epsilon = 1e-12);
+        }
+        assert_eq!(
+            sources,
+            [
+                CarrySource::PublicForward,
+                CarrySource::FlatExtrapolation,
+                CarrySource::FlatExtrapolation,
+            ]
+        );
+        Ok(())
     }
 }

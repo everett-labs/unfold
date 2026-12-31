@@ -234,7 +234,9 @@ fn impossible_ask<'a>(r: &Row, others: impl Iterator<Item = &'a Row>, max_d: f64
             q.kind == r.kind
                 && q.strike != r.strike
                 && q.bid.is_some_and(|bid| {
-                    ask + slack < bid.value() - max_d * r.kind.intrinsic(r.strike, q.strike)
+                    let step = r.kind.intrinsic(r.strike, q.strike);
+                    let slope = if step == 0. { 0. } else { max_d * step };
+                    ask + slack < bid.value() - slope
                 })
         })
         .nth(1)
@@ -256,7 +258,8 @@ fn impossible_bid<'a>(r: &Row, others: impl Iterator<Item = &'a Row>, max_d: f64
         if q.kind != r.kind || q.strike == r.strike {
             continue;
         }
-        let bound = ask + max_d * r.kind.intrinsic(q.strike, r.strike);
+        let step = r.kind.intrinsic(q.strike, r.strike);
+        let bound = ask + if step == 0. { 0. } else { max_d * step };
         second = second.min(first.max(bound));
         first = first.min(bound);
         if q.strike < r.strike {
