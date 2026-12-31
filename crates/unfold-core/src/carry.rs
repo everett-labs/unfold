@@ -20,6 +20,8 @@ mod joint;
 mod parity;
 mod solver;
 
+use std::f64::consts::LN_2;
+
 use parity::ForwardReference;
 
 use crate::chain::ContractSpec;
@@ -158,6 +160,7 @@ pub struct ImpliedDividend {
 }
 
 pub(crate) const MIN_PUBLISHED_DIVIDEND_RATIO: f64 = 5e-4;
+const MIN_PREPAID_RATIO: f64 = 1e-12;
 
 /// Discrete dividends inferred from a linear spot option chain.
 #[derive(Debug, Clone)]
@@ -168,6 +171,18 @@ pub(crate) struct DividendSchedule {
     cumulative: Vec<f64>,
     published: Vec<f64>,
     events: Vec<ImpliedDividend>,
+}
+
+// Divide before taking logs so a common change of price units cancels.
+// For extreme ratios, keep the powers of two outside the division.
+pub(crate) fn log_price_ratio(numerator: f64, denominator: f64) -> f64 {
+    let ratio = numerator / denominator;
+    if ratio.is_normal() {
+        return ratio.ln();
+    }
+    let (n, i) = libm::frexp(numerator);
+    let (d, j) = libm::frexp(denominator);
+    f64::from(i - j).mul_add(LN_2, (n / d).ln())
 }
 
 // Take logs before blending so tiny adjacent discounts never need to be multiplied.
@@ -413,7 +428,7 @@ impl CarryInterval {
     }
 
     fn smooth_log_ratio(left: f64, right: f64, spot: f64, weight: f64) -> f64 {
-        (1. - weight) * (left.ln() - spot.ln()) + weight * (right.ln() - spot.ln())
+        (1. - weight) * log_price_ratio(left, spot) + weight * log_price_ratio(right, spot)
     }
 
     fn dividend_ratio(left: f64, right: f64, pv: f64) -> f64 {
@@ -428,11 +443,11 @@ impl CarryInterval {
     /// Solve `(a * z).exp_m1() - ((a - 1) * z).exp_m1() = pv / M` for `z >= 0`,
     /// where `M = exp((1 - a) ln(left) + a ln(right))` and `a in (0, 1)`.
     fn off_midpoint_log_jump(left: f64, right: f64, pv: f64, a: f64) -> f64 {
-        if !(a > 0.0 && a < 1.0 && pv > 0.0 && pv.is_finite()) {
+        if !(a > 0.0 && a < 1.0 && [left, right, pv].iter().all(|&x| x > 0.0 && x.is_finite())) {
             return f64::NAN;
         }
-        let smooth_at = blend_log_discount(left.ln(), right.ln(), a).exp();
-        let target = pv / smooth_at;
+        let target =
+            blend_log_discount(log_price_ratio(pv, left), log_price_ratio(pv, right), a).exp();
         if !target.is_finite() || target < 0.0 {
             return f64::NAN;
         }
@@ -976,9 +991,21 @@ impl CarryCurve {
         }
         TreeSchedule {
             times,
+            spot: 1.0,
+            max_prepaid: 1.0,
             log_discounts,
             log_prepaid: Vec::new(),
         }
+    }
+
+    fn prepaid_with_published_dividends(&self, j: usize) -> f64 {
+        self.a[j] + self.dividends.as_ref().map_or(0., |s| s.published[j])
+    }
+
+    /// A knot below the tree floor has no sensitivity to its prepaid input.
+    pub(crate) fn unfloored_prepaid(&self, j: usize) -> Option<f64> {
+        let prepaid = self.prepaid_with_published_dividends(j);
+        (prepaid / self.s0 >= MIN_PREPAID_RATIO).then_some(prepaid)
     }
 
     /// Include t = 0 and add back the inferred dividend steps before log
@@ -987,18 +1014,19 @@ impl CarryCurve {
         debug_assert_eq!(&times[1..], self.maturities());
         let mut log_discounts = Vec::with_capacity(times.len());
         let mut log_prepaid = Vec::with_capacity(times.len());
+        let mut max_prepaid = self.s0;
         log_discounts.push(0.0);
-        log_prepaid.push(self.s0.max(1e-12).ln());
+        log_prepaid.push(0.0);
         for j in 0..self.times.len() {
-            let cumulative_pv = self
-                .dividends
-                .as_ref()
-                .map_or(0., |schedule| schedule.published[j]);
             log_discounts.push(self.d[j].ln());
-            log_prepaid.push((self.a[j] + cumulative_pv).max(1e-12).ln());
+            let prepaid = self.prepaid_with_published_dividends(j);
+            max_prepaid = max_prepaid.max(prepaid);
+            log_prepaid.push(log_price_ratio(prepaid, self.s0).max(MIN_PREPAID_RATIO.ln()));
         }
         TreeSchedule {
             times,
+            spot: self.s0,
+            max_prepaid,
             log_discounts,
             log_prepaid,
         }
@@ -1023,6 +1051,8 @@ pub(crate) fn cash_events_before(
 
 pub(crate) struct TreeSchedule<'a> {
     times: &'a [f64],
+    spot: f64,
+    max_prepaid: f64,
     log_discounts: Vec<f64>,
     log_prepaid: Vec<f64>,
 }
@@ -1037,7 +1067,23 @@ impl<'a> TreeSchedule<'a> {
     }
 
     pub fn prepaid_with_dividends(&self, time: f64) -> f64 {
-        interp_clamped(time, self.times, &self.log_prepaid).exp()
+        let log_ratio = interp_clamped(time, self.times, &self.log_prepaid);
+        let ratio = log_ratio.exp();
+        let price = if ratio.is_finite() {
+            self.spot * ratio
+        } else {
+            // Even the largest finite price divided by the smallest positive
+            // spot fits in three factors when multiplied from spot.
+            let factor = (log_ratio / 3.).exp();
+            self.spot * factor * factor * factor
+        };
+        // Log-linear interpolation cannot exceed the largest knot, but
+        // rounding the reconstructed price near f64::MAX can overflow.
+        if price > self.max_prepaid {
+            self.max_prepaid
+        } else {
+            price
+        }
     }
 }
 
@@ -1497,7 +1543,7 @@ fn implied_yields(
     let mut continuous = Vec::with_capacity(times.len());
     for (j, &time) in times.iter().enumerate() {
         cumulative += steps[j];
-        let yield_rate = |a: f64| (spot.ln() - a.ln()) / time;
+        let yield_rate = |a: f64| log_price_ratio(spot, a) / time;
         total.push(yield_rate(prepaid[j]));
         continuous.push(yield_rate(prepaid[j] + cumulative));
     }
@@ -1605,8 +1651,10 @@ mod tests {
         ) -> Self {
             Self {
                 times,
+                spot,
+                max_prepaid: spot,
                 log_discounts,
-                log_prepaid: vec![spot.ln(); times.len()],
+                log_prepaid: vec![0.; times.len()],
             }
         }
     }
@@ -1642,6 +1690,85 @@ mod tests {
                 .all(|v| v.abs() < 0.001)
         );
         assert!(below.changes(&schedule(0.04), 0)[0] > 0.001);
+    }
+
+    #[test]
+    fn american_carry_preserves_yields_and_scales_tree_prices_exactly() -> crate::Result<()> {
+        let books = [0.25, 0.75].map(|t| {
+            ExpiryQuotes::new(t, vec![Quote::call(100., 4., 5.), Quote::put(100., 4., 5.)])
+        });
+        let mut input = OptionChain::new(ContractSpec::linear_spot(American), 0.01, books.into());
+        input.spot_ref = Some(100.);
+        input.declared_dividends = vec![crate::DeclaredDividend::date_only(0.4)];
+        let chain = input.prepare()?;
+        let seed = estimate_carry(&chain, &CarryConfig::default())?;
+        let trial = |scale| {
+            seed.trial(
+                &chain,
+                100. * scale,
+                vec![99. * scale, 96. * scale],
+                vec![1., 1.],
+                vec![0., 2. * scale],
+            )
+        };
+        let base = trial(1.)?;
+        let times = [0., 0.25, 0.75];
+        let tree = base.tree_schedule(&times);
+        for scale in [1. / 128., 1024.] {
+            let scaled = trial(scale)?;
+            let scaled_tree = scaled.tree_schedule(&times);
+            for t in [0., 0.1, 0.25, 0.4, 0.75] {
+                assert_eq!(
+                    scaled_tree.prepaid_with_dividends(t),
+                    scale * tree.prepaid_with_dividends(t),
+                    "scale={scale}, t={t}"
+                );
+            }
+            assert_eq!(
+                scaled.implied_yields().unwrap(),
+                base.implied_yields().unwrap()
+            );
+            assert_eq!(scaled.tree_dividends(1).0, base.tree_dividends(1).0);
+            for dividends in [
+                DividendPolicy::Smooth,
+                DividendPolicy::DiscreteAtEstimatedTime,
+            ] {
+                let query = CarryQuery {
+                    delivery: None,
+                    dividends,
+                };
+                assert_eq!(
+                    scaled.interpolate_with(0.4, query)?.implied_yield.unwrap(),
+                    base.interpolate_with(0.4, query)?.implied_yield.unwrap(),
+                    "scale={scale}, dividends={dividends:?}"
+                );
+            }
+        }
+
+        // The final prepaid is finite even though its ratio to spot overflows.
+        let extreme = seed.trial(&chain, 0.25, vec![0.25, 1e308], vec![1.; 2], vec![0.; 2])?;
+        let tree = extreme.tree_schedule(&times);
+        for (t, expected) in [(0.25, 0.25), (0.5, 5e153), (0.75, 1e308)] {
+            approx::assert_relative_eq!(
+                tree.prepaid_with_dividends(t),
+                expected,
+                max_relative = 1e-12
+            );
+        }
+
+        for spot in [2., 2_f64.powi(-30)] {
+            let flat = seed.trial(
+                &chain,
+                spot,
+                vec![f64::MAX / 2.; 2],
+                vec![2.; 2],
+                vec![0.; 2],
+            )?;
+            let midpoint = flat.tree_schedule(&times).prepaid_with_dividends(0.5);
+            assert!(midpoint.is_finite(), "spot={spot}, midpoint={midpoint}");
+            approx::assert_relative_eq!(midpoint, f64::MAX, max_relative = 1e-12);
+        }
+        Ok(())
     }
 
     #[test]
@@ -1745,6 +1872,13 @@ mod tests {
 
     #[test]
     fn off_midpoint_log_jump_matches_midpoint_formula_and_exact_pv_step() {
+        // At these weights the smooth prepaid is 1e150 in either direction,
+        // even though dividing the PV by the smaller endpoint overflows.
+        for (left, right, a) in [(1e-200, 1e200, 0.875), (1e200, 1e-200, 0.125)] {
+            let z = CarryInterval::off_midpoint_log_jump(left, right, 1e150, a);
+            assert_abs_diff_eq!((a * z).exp() - ((a - 1.) * z).exp(), 1., epsilon = 1e-12);
+        }
+
         for (left, right, pv) in [
             (100.0, 98.5, 1.5),
             (100.0, 96.0, 0.001),

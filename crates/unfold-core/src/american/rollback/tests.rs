@@ -16,6 +16,7 @@
 
 use approx::assert_abs_diff_eq;
 
+use super::TreePrices;
 use super::refine;
 use crate::american::DriftModel;
 use crate::american::ExerciseTree;
@@ -25,6 +26,27 @@ use crate::carry::CashDividend;
 use crate::carry::TreeSchedule;
 use crate::chain::OptionKind::Call;
 use crate::chain::OptionKind::Put;
+
+#[test]
+fn immediate_exercise_tapers_the_correction_relative_to_contract_value() {
+    // At immediate exercise the correction vanishes unless the premium
+    // is indistinguishable from roundoff. The Black price ties intrinsic.
+    for unit in [1.0, 2_f64.powi(20)] {
+        let gap = 64.0 * f64::EPSILON * unit;
+        for (strike, intrinsic, correction) in [(1., 0.5, 0.), (2., 0.5, gap), (1., 2., gap)] {
+            let intrinsic = intrinsic * unit;
+            let prices = TreePrices {
+                american: intrinsic,
+                european: intrinsic - gap,
+            };
+            assert_eq!(
+                prices.corrected(intrinsic, intrinsic, strike * unit),
+                intrinsic + correction,
+                "unit={unit} strike={strike} intrinsic={intrinsic}"
+            );
+        }
+    }
+}
 
 #[test]
 fn join_reproduces_affine_payoffs_at_every_fine_node() {

@@ -28,7 +28,13 @@ use crate::prices::ExercisePremium;
 pub(super) const MIN_VOL: f64 = 1e-3;
 pub(super) const MAX_VOL: f64 = 5.0;
 pub(super) const MIN_PROB: f64 = 1e-6;
-pub(super) const TAPER_TOL: f64 = 1e-14;
+
+// The taper denominator adds two price differences. Scale its roundoff
+// threshold with the contract, including the strike for small payoffs.
+pub(super) fn taper_threshold(strike: f64, american: f64, intrinsic: f64) -> f64 {
+    const TAPER_TOL: f64 = 1e-14;
+    TAPER_TOL * strike.max(american).max(intrinsic)
+}
 
 pub(crate) struct TreePrices {
     pub american: f64,
@@ -42,10 +48,10 @@ impl TreePrices {
 
     /// Correct the lattice's European pricing error. Taper the correction
     /// as immediate exercise becomes optimal.
-    fn corrected(&self, black: f64, intrinsic: f64) -> f64 {
+    fn corrected(&self, black: f64, intrinsic: f64, strike: f64) -> f64 {
         let continuation_excess = (self.american - intrinsic).max(0.0);
         let sum = continuation_excess + self.premium().value();
-        let weight = if sum > TAPER_TOL {
+        let weight = if sum > taper_threshold(strike, self.american, intrinsic) {
             continuation_excess / sum
         } else {
             1.0
@@ -83,7 +89,7 @@ impl ExerciseTree {
         let american = match &self.lattice {
             Some(lattice) => lattice
                 .rollback(kind, strike, sigma.clamp(MIN_VOL, MAX_VOL))
-                .corrected(european, intrinsic),
+                .corrected(european, intrinsic, strike),
             None => european.max(intrinsic),
         };
         let american = self

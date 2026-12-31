@@ -182,6 +182,47 @@ fn a_cheaper_outer_put_does_not_relax_flat_smile_decay() -> Result<()> {
 }
 
 #[test]
+fn quoted_tail_slopes_are_invariant_to_currency_units() -> crate::Result<()> {
+    // Keep the outermost strike fixed so only the second bid can slow decay.
+    let tails = |unit: f64, both_bids: bool| -> crate::Result<(f64, f64)> {
+        let tick = 0.001 * unit;
+        let mut quotes = Vec::new();
+        for k in (70..=160).step_by(5) {
+            let x = f64::from(k) / 100.;
+            let strike = f64::from(k) * unit;
+            quotes.push(if k < 100 {
+                let mid = 8. * x.powi(6) * unit;
+                Quote::put(strike, mid - tick, mid + tick)
+            } else {
+                let mid = 8. * x.powi(-6) * unit;
+                Quote::call(strike, mid - tick, mid + tick)
+            });
+        }
+        let bid = |k, price| Quote::bid_only(crate::OptionKind::Call, k * unit, price * unit);
+        if both_bids {
+            quotes.push(bid(190., 0.30));
+        }
+        quotes.push(bid(220., 0.20));
+        let mut expiry = ExpiryQuotes::new(1., quotes);
+        expiry.public_forward = Some(100. * unit);
+        let chain = OptionChain::new(
+            ContractSpec::linear_futures(European, crate::PremiumStyle::FuturesStyle),
+            tick,
+            vec![expiry],
+        );
+        Ok(unfold(&chain)?.surface.curve(0).tails())
+    };
+    let spreads = tails(1., false)?;
+    let bids = tails(1., true)?;
+    assert!(bids.1 < spreads.1, "{bids:?} vs {spreads:?}");
+    for unit in [2_f64.powi(-7), 2_f64.powi(10)] {
+        assert_eq!(tails(unit, false)?, spreads, "spreads, unit={unit}");
+        assert_eq!(tails(unit, true)?, bids, "bids, unit={unit}");
+    }
+    Ok(())
+}
+
+#[test]
 fn a_fifth_call_spread_cannot_override_two_slower_outer_bids() -> Result<()> {
     // The spreads follow K^-8. Beyond the last ask, each 30 strike
     // units halve the bid, implying slower exponential decay.

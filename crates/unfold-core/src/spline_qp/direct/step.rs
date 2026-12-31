@@ -23,6 +23,7 @@ use crate::american::TreeMarket;
 use crate::black::norm_cdf;
 use crate::black::total_variance;
 use crate::carry::CarrySource::JointFit;
+use crate::carry::log_price_ratio;
 use crate::chain::RATE_DEADBAND;
 use crate::prices::NormalizedCall;
 
@@ -738,9 +739,11 @@ impl Step<'_> {
             let projected = target > prev_ref;
             let ref_slope = (ref_d / prev_ref).ln() / dt;
             // Linearize at the accepted curve, before mandatory support changes.
-            let log = |x: Row, value: f64| x * value.recip() + Row::constant(value.ln() - 1.);
+            let log = |x: Row, value: f64, scale: f64| {
+                x * value.recip() + Row::constant(log_price_ratio(value, scale) - 1.)
+            };
             let slope = if log_slopes {
-                log(d.clone(), at.d[j]) - log(prev, if j == 0 { 1. } else { at.d[j - 1] })
+                log(d.clone(), at.d[j], 1.) - log(prev, if j == 0 { 1. } else { at.d[j - 1] }, 1.)
             } else {
                 d.clone() - prev
             } * dt.recip();
@@ -857,7 +860,9 @@ impl Step<'_> {
                         at.a[j - 1] + accepted_total
                     };
                     accepted_total += pv[j];
-                    (log(smooth.clone(), at.a[j] + accepted_total) - log(prev_a, before))
+                    // Remove the common price unit before subtracting the two logs.
+                    (log(smooth.clone(), at.a[j] + accepted_total, at.s0)
+                        - log(prev_a, before, at.s0))
                         * dt.recip()
                 } else {
                     (smooth.clone() - prev_a) * (1. / (base.s0 * dt))
