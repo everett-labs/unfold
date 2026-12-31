@@ -17,21 +17,34 @@ mod seed;
 mod spot;
 mod step;
 
-pub(super) use book::contrast;
-pub(crate) use book::contrast_scores;
-pub(crate) use book::prepare;
-use seed::SpotAnchor;
-pub(crate) use seed::supported_term;
+use exn::bail;
 
-use super::qp::SolveMode;
-use super::*;
+pub(super) use self::book::contrast;
+pub(crate) use self::book::contrast_scores;
+pub(crate) use self::book::prepare;
+use self::seed::SpotAnchor;
+pub(crate) use self::seed::supported_term;
+use super::CalendarCut;
+use super::Probe;
+use super::SplineConfig;
+use super::SplineSolution;
+use super::Surface;
+use super::qp::PredictorPolicy;
+use super::quotes;
 use crate::ErrorKind::SolverFailure;
+use crate::american::TerminalPrices;
 use crate::audit::audit_american_calendar;
 use crate::carry::CarryConfig;
-use crate::carry::MIN_PUBLISHED_DIVIDEND_RATIO;
+use crate::carry::CarryCurve;
 use crate::chain::DeliveryGroup;
 use crate::chain::DeliveryGroupId;
+use crate::chain::PreparedChain;
 use crate::engine::FitConfig;
+use crate::engine::ResolvedQuoteSelection;
+use crate::engine::SolverStatus;
+use crate::error::Result;
+use crate::error::UnfoldError;
+use crate::expiry::CalendarPricers;
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub(crate) enum CashPolicy {
@@ -161,7 +174,10 @@ struct Accepted {
 
 const RATE_INFO_THRESHOLD: f64 = 1.0;
 
-#[expect(clippy::too_many_arguments)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "Listed and screened chains serve different roles in the fit"
+)]
 pub(crate) fn fit(
     listed: &PreparedChain<'_>,
     chain: &PreparedChain<'_>,
@@ -249,7 +265,16 @@ struct SolvedDelivery {
     certified_tolerance: Option<f64>,
 }
 
-#[expect(clippy::too_many_arguments)]
+struct SolvedDiscount {
+    d: f64,
+    lo: f64,
+    hi: f64,
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "Delivery solves share the fit inputs but have separate discount and calendar limits"
+)]
 fn fit_deliveries(
     listed: &PreparedChain<'_>,
     chain: &PreparedChain<'_>,
@@ -267,11 +292,6 @@ fn fit_deliveries(
     let make = |s, c| Surface::new(s, c, chain.spec, selection.to_vec(), steps, tol);
     let mut bounds = initial_bounds.to_vec();
     let mut deliveries = Vec::with_capacity(groups.len());
-    struct SolvedDiscount {
-        d: f64,
-        lo: f64,
-        hi: f64,
-    }
     let mut solve_group = |group: &DeliveryGroup,
                            fixed_curve_shift: Option<f64>,
                            spent: usize,
@@ -510,7 +530,10 @@ pub(super) fn shifted_curve_rate(
     (curve.zero_rate(t).clamp(min_r, max_r) + shift).clamp(min_r, max_r)
 }
 
-#[expect(clippy::too_many_arguments)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "Each block needs its own bounds, rate shift, calendar limit and surface builder"
+)]
 fn block(
     probe: Probe<'_>,
     cfg: &FitConfig,
@@ -601,7 +624,7 @@ fn block(
             let saved_cuts = cuts.len();
             let proposal =
                 probe.program(anchor, cuts, &make, Some(&mut step), standalone_smoothing);
-            let trial = match proposal {
+            let mut trial = match proposal {
                 Err(e) if e.kind() == SolverFailure && *spent < budget && trust.damping < 1. => {
                     cuts.truncate(saved_cuts);
                     predictor = PredictorPolicy::StandardOnly;
@@ -613,7 +636,6 @@ fn block(
             // A near-stationary step can raise the repriced loss slightly. It still
             // certifies convergence at the accepted surface even if we reject the step.
             let converged = trial.converged(tol, n);
-            let mut trial = trial;
             if trust.accepted.is_some() && !converged {
                 trial.accelerate(&step, &make, None);
             }

@@ -19,6 +19,7 @@ use crate::ContractSpec;
 use crate::ExerciseStyle::American;
 use crate::ExpiryQuotes;
 use crate::OptionChain;
+use crate::OptionKind;
 use crate::PremiumStyle::Upfront;
 use crate::Quote;
 use crate::black::black_price;

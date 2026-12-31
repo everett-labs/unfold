@@ -330,8 +330,9 @@ fn unpaired_itm_quotes_need_a_conflicting_opposite_vertical() -> Result<()> {
     let pilot = pilot()?;
     let pricer = pilot.expiry(0).unwrap().pricer();
     for (kind, k) in [(Call, 99.), (Put, 101.)] {
-        let p = pricer.price(kind, k)?;
         type Spread = fn(f64, f64, f64) -> Quote;
+
+        let p = pricer.price(kind, k)?;
         let (itm, opposite): (Spread, Spread) = match kind {
             Call => (Quote::call, Quote::put),
             Put => (Quote::put, Quote::call),

@@ -111,6 +111,7 @@
 //! | Locate affected inputs | [`UnfoldError::expiry_indices`] |
 
 #![cfg_attr(not(test), deny(clippy::panic, clippy::todo, clippy::unimplemented))]
+#![deny(clippy::tests_outside_test_module)]
 
 mod american;
 mod audit;

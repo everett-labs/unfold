@@ -14,6 +14,10 @@
 
 use super::super::tests::spot;
 use super::*;
+use crate::american::TerminalPrices;
+use crate::engine::SolverStatus;
+use crate::spline_qp::SplineConfig;
+use crate::spline_qp::direct::prepare;
 
 #[test]
 fn step_comparison_distinguishes_reversals_and_aligned_progress_above_noise() {

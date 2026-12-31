@@ -1109,7 +1109,7 @@ fn estimate_carry_with(
     }
 
     let data = parity::collect_with(chain, cfg, paired_only)?;
-    let estimates = joint::fit(&data, &times, chain, cfg)?;
+    let mut estimates = joint::fit(&data, &times, chain, cfg)?;
     let sources = data
         .slices
         .iter()
@@ -1127,7 +1127,6 @@ fn estimate_carry_with(
         .zip(&estimates.discounts)
         .map(|(a, d)| a / d)
         .collect();
-    let mut estimates = estimates;
     if spec.is_futures() {
         for group in chain.calendar.groups() {
             let first = group.first_expiry();
@@ -1317,6 +1316,8 @@ impl CarryCurve {
         spot: Option<f64>,
         rows: &[ExpirySnapshot],
     ) -> Result<Self> {
+        use CarryStrategy::*;
+
         if let Some(value) = spot {
             positive("spot", value)?;
         }
@@ -1333,7 +1334,6 @@ impl CarryCurve {
             forwards: rows.iter().map(|e| e.forward).collect(),
             sources: sources.collect::<Result<_>>()?,
         };
-        use CarryStrategy::*;
         let curve = match CarryStrategy::from(spec) {
             InverseSpot => inputs.restore_inverse(spot, rows)?,
             LinearSpot => inputs.restore_spot(spot, rows)?,

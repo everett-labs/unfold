@@ -419,6 +419,8 @@ fn bid_decay_bound(quotes: &[Observation], width: f64) -> Option<f64> {
 }
 
 fn call_elasticity(quotes: &[Observation], width: f64, premium_scale: f64) -> Option<f64> {
+    const MAX_SAMPLE: usize = 32;
+
     let mut wing = Vec::new();
     for q in quotes.iter().rev() {
         let Some(call) = q.otm_call else { continue };
@@ -439,7 +441,6 @@ fn call_elasticity(quotes: &[Observation], width: f64, premium_scale: f64) -> Op
     // Keep the local estimate on decaying wings. A tick floor can obscure
     // the decline, so widen until the inner bid clears either outer ask.
     // One inflated ask should not force the window into the body.
-    const MAX_SAMPLE: usize = 32;
     let mut n = OUTER_STRIKES.min(wing.len());
     loop {
         if n <= OUTER_STRIKES
