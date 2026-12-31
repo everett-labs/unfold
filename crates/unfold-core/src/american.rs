@@ -20,7 +20,6 @@ mod grid;
 mod rollback;
 mod tangent;
 
-use std::alloc::Layout;
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
@@ -36,6 +35,9 @@ use crate::error::UnfoldError;
 use crate::prices::ContractPrice;
 use crate::spline_qp::Surface;
 use crate::validation::positive;
+
+/// Bound the quadratic work of tree rollback and storage of the adjoint trace.
+pub(crate) const MAX_TREE_STEPS: usize = 4_096;
 
 /// Joint calibration and tree pricing for American contracts.
 ///
@@ -54,7 +56,7 @@ pub struct AmericanConfig {
     /// of the joint fit. Spot also checks carry and both exercise premiums
     /// at every listed strike.
     pub tolerance_ticks: f64,
-    /// Minimum binomial tree size (default `75`, minimum `2`).
+    /// Minimum binomial tree size in `2..=4096` steps (default `75`).
     /// Long-dated spot contracts may use more steps. After joint calibration,
     /// reported prices, quote scores and audits use a locally refined exercise
     /// grid to reduce discretization error near the exercise boundary.
@@ -91,14 +93,9 @@ impl AmericanConfig {
 }
 
 pub(crate) fn validate_tree_steps(steps: usize) -> Result<()> {
-    if steps < 2 {
+    if !(2..=MAX_TREE_STEPS).contains(&steps) {
         bail!(UnfoldError::invalid_input(format!(
-            "american.min_tree_steps must be at least 2, got {steps}"
-        )));
-    }
-    if Layout::array::<f64>(steps.saturating_add(1)).is_err() {
-        bail!(UnfoldError::invalid_input(format!(
-            "american.min_tree_steps is too large for the time grid, got {steps}"
+            "american.min_tree_steps must be in 2..={MAX_TREE_STEPS}, got {steps}"
         )));
     }
     Ok(())

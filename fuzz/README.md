@@ -24,7 +24,9 @@ cargo x fuzz run all --timeout 60 --max-len 2048
 cargo x fuzz repro snapshot_json fuzz/artifacts/snapshot_json/crash-HASH
 ```
 
-The default target for `run`, `merge` and `coverage` is `structured_surface`. Use `all` to process all four in sequence. The run time budget applies to each target. Empty corpora get starter inputs unless you pass `--no-seed`. Worker logs stay in `fuzz/target/logs/<target>/`. Replace `crash-HASH` with the saved artifact filename.
+The default target for `run`, `merge` and `coverage` is `structured_surface`. Use `all` to process all four in sequence. The run time budget applies to each target. Use `--rss-limit-mb` to set a positive resident memory limit per worker (default 2048 MB).
+
+Empty corpora get starter inputs unless you pass `--no-seed`. Worker logs stay in `fuzz/target/logs/<target>/`. Replace `crash-HASH` with the saved artifact filename.
 
 ## Minimize and measure
 

@@ -198,9 +198,9 @@ fn pricer_inherits_fit_steps_and_overrides_only_its_own_tree() -> Result<()> {
         assert_abs_diff_eq!(european, black, epsilon = 1e-8);
     }
     assert_eq!(expiry.prices(&contracts)?, original);
-    for steps in [0, 1, usize::MAX] {
-        let error = expiry.pricer().with_min_tree_steps(steps).unwrap_err();
-        assert_eq!(error.kind(), ErrorKind::InvalidInput);
+    expiry.pricer().with_min_tree_steps(4_096)?;
+    for steps in [0, 1, 4_097, usize::MAX] {
+        assert_invalid_query(expiry.pricer().with_min_tree_steps(steps));
     }
     Ok(())
 }

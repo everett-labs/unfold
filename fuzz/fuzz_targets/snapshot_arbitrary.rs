@@ -157,7 +157,7 @@ fn generate(u: &mut Unstructured<'_>) -> Result<Value> {
         1 => val["version"] = json!(u.arbitrary::<u32>()?),
         2 => val["spot"] = Value::Null,
         3 => val["spot"] = json!(arb_f64(u, f)?),
-        4 => val["default_min_tree_steps"] = json!(u.choose(&[0, 1, u64::MAX])?),
+        4 => val["default_min_tree_steps"] = json!(u.choose(&[0, 1, 4_097, u64::MAX])?),
         5 => val["solver_tol"] = json!(arb_f64(u, 1e-10)?),
         _ => {}
     }

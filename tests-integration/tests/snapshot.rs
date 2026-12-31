@@ -328,21 +328,32 @@ fn futures_delivery_rules_and_publication_weights() -> TestResult {
     Ok(())
 }
 
+#[test]
+fn american_snapshot_bounds_tree_steps_before_pricing() -> TestResult {
+    let mut value = triangle();
+    value["spec"]["exercise"] = json!(American);
+    value["default_min_tree_steps"] = json!(4_096);
+    let surface = restore(&value)?;
+    assert_eq!(serde_json::to_value(surface.to_snapshot())?, value);
+    let expiry = surface.expiry(0).unwrap();
+    expiry.price(Put, expiry.forward())?;
+    let audit = audit_surface(&surface, None, 1e-6, 1e-4)?;
+    assert!(audit.passed, "{audit:?}");
+    reject_fields(
+        &value,
+        &[
+            ("/default_min_tree_steps", json!(4_097)),
+            ("/default_min_tree_steps", json!(794_154_521_512_425_u64)),
+        ],
+    );
+    Ok(())
+}
+
 #[cfg(target_pointer_width = "64")]
 #[test]
-fn native_counts_above_u32_round_trip() -> TestResult {
-    let steps = u32::MAX as usize + 1;
-    let mut config = FitConfig::default();
-    config.american.min_tree_steps = steps;
-    let fit = unfold_with(&load_fixture("ext_bimodal_event"), &config)?;
-    let snapshot = fit.surface.to_snapshot();
-    let value = serde_json::to_value(&snapshot)?;
-    assert_eq!(value["default_min_tree_steps"], json!(steps));
-    assert_eq!(serde_json::from_value::<SurfaceSnapshot>(value)?, snapshot);
-    let restored = Surface::from_snapshot(snapshot)?;
-    let mut value = serde_json::to_value(restored.to_snapshot())?;
-    assert_eq!(value["default_min_tree_steps"], json!(steps));
-    value["expiries"][0]["carry_source"]["parity_pairs"] = json!(steps);
+fn parity_pair_counts_above_u32_round_trip() -> TestResult {
+    let mut value = wire(load_fixture("ext_bimodal_event"));
+    value["expiries"][0]["carry_source"]["parity_pairs"] = json!(u32::MAX as usize + 1);
     assert_eq!(serde_json::to_value(restore(&value)?.to_snapshot())?, value);
     Ok(())
 }

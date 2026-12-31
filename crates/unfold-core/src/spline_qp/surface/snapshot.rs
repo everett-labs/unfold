@@ -89,9 +89,9 @@ fn deserialize_spec<'de, D: serde::Deserializer<'de>>(
 /// interval may widen with maturity and neither tail parameter may increase.
 ///
 /// Enable `serde_json`'s `float_roundtrip` feature for exact decimal round trips.
-/// Rust and Python support full `u64` counts. For JavaScript JSON numbers keep
-/// `default_min_tree_steps` and `parity_pairs` in `0..=2^53 - 1`.
-/// On 32-bit Wasm both counts must also fit in `u32::MAX`.
+/// [`Surface::from_snapshot`] requires `default_min_tree_steps` in `2..=4096`.
+/// Rust and Python support full `u64` counts for `parity_pairs`. For JavaScript
+/// JSON numbers keep it in `0..=2^53 - 1`. On 32-bit Wasm it must fit in a `u32`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct SurfaceSnapshot {
