@@ -19,9 +19,9 @@
 use std::f64::consts::FRAC_1_SQRT_2;
 use std::f64::consts::PI;
 
-use crate::BlackGreeks;
-use crate::DeltaBasis;
 use crate::chain::OptionKind;
+use crate::expiry::BlackGreeks;
+use crate::expiry::DeltaBasis;
 use crate::prices::NormalizedCall;
 
 pub(crate) const MIN_VARIANCE: f64 = 1e-16;

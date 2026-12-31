@@ -55,6 +55,7 @@ pub(super) struct WalkInput<'a> {
     pub scope: SourceScope,
     pub module_path: Vec<String>,
     pub crate_modules: &'a BTreeSet<Vec<String>>,
+    pub root_reexports: &'a BTreeSet<String>,
     pub source: &'a str,
     pub rules: &'a [&'a dyn Rule],
 }
@@ -69,6 +70,7 @@ pub(super) fn walk_file(file: &File, input: WalkInput<'_>, diagnostics: &mut Dia
             .any(|rule| rule.applies_to(SourceScope::Test)),
         module_path: input.module_path,
         crate_modules: input.crate_modules,
+        root_reexports: input.root_reexports,
         source: input.source,
         rules: input.rules,
         diagnostics,
@@ -82,6 +84,7 @@ struct AstWalker<'a, 'b> {
     has_test_rules: bool,
     module_path: Vec<String>,
     crate_modules: &'a BTreeSet<Vec<String>>,
+    root_reexports: &'a BTreeSet<String>,
     source: &'a str,
     rules: &'a [&'a dyn Rule],
     diagnostics: &'a mut Diagnostics<'b>,
@@ -107,6 +110,7 @@ impl AstWalker<'_, '_> {
             in_block: self.in_block,
             module_path: &self.module_path,
             crate_modules: self.crate_modules,
+            root_reexports: self.root_reexports,
             source: self.source,
         };
         for rule in self.rules {
@@ -232,6 +236,7 @@ impl<'ast> Visit<'ast> for AstWalker<'_, '_> {
             in_block: self.in_block,
             module_path: &self.module_path,
             crate_modules: self.crate_modules,
+            root_reexports: self.root_reexports,
             source: self.source,
         };
         for rule in self.rules {
@@ -248,6 +253,7 @@ impl<'ast> Visit<'ast> for AstWalker<'_, '_> {
             in_block: self.in_block,
             module_path: &self.module_path,
             crate_modules: self.crate_modules,
+            root_reexports: self.root_reexports,
             source: self.source,
         };
         for rule in self.rules {

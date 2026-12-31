@@ -27,11 +27,11 @@ use std::ops::RangeBounds;
 
 use exn::bail;
 
-use crate::OptionKind;
-use crate::Result;
-use crate::UnfoldError;
 use crate::audit::DEFAULT_SHAPE_TOLERANCE;
 use crate::black::scaled_product;
+use crate::chain::OptionKind;
+use crate::error::Result;
+use crate::error::UnfoldError;
 use crate::expiry::Contraction;
 use crate::expiry::Coordinate;
 use crate::expiry::Expiry;

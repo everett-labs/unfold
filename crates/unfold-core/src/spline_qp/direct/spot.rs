@@ -16,13 +16,13 @@ use std::f64::consts::SQRT_2;
 
 use exn::bail;
 
-use crate::ErrorKind::SolverFailure;
 use crate::carry::CarryCurve;
 use crate::carry::MIN_PUBLISHED_DIVIDEND_RATIO;
 use crate::chain::OptionKind;
 use crate::chain::PreparedChain;
 use crate::engine::FitConfig;
 use crate::engine::ResolvedQuoteSelection;
+use crate::error::ErrorKind::SolverFailure;
 use crate::error::Result;
 use crate::error::UnfoldError;
 use crate::spline_qp::CalendarCut;

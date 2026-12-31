@@ -16,8 +16,8 @@
 
 use std::iter;
 
-use crate::Result;
-use crate::UnfoldError;
+use crate::error::Result;
+use crate::error::UnfoldError;
 use crate::expiry::Coordinate;
 use crate::expiry::Ratio;
 use crate::expiry::distribution::Distribution;

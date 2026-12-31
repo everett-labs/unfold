@@ -21,20 +21,20 @@ use std::result;
 
 use exn::bail;
 
-use crate::OptionKind;
-use crate::OptionKind::Call;
-use crate::Result;
-use crate::Surface;
-use crate::UnfoldError;
 use crate::black::black_forward_delta;
 use crate::black::black_otm_price_at_fixed_d1;
 use crate::black::erfcx;
 use crate::black::norm_cdf_inv;
 use crate::black::norm_pdf;
+use crate::chain::OptionKind;
+use crate::chain::OptionKind::Call;
+use crate::error::Result;
+use crate::error::UnfoldError;
 use crate::expiry::Mixture;
 use crate::expiry::Ratio;
 use crate::expiry::Source;
 use crate::spline_qp::Curve;
+use crate::spline_qp::Surface;
 use crate::validation::positive;
 
 /// Basis for Delta queries, Black Greeks, and sticky-moneyness surface Greeks.

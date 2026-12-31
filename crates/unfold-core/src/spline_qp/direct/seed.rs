@@ -20,6 +20,7 @@ use crate::carry::log_discount_between;
 use crate::chain::OptionKind;
 use crate::chain::PreparedChain;
 use crate::engine::FitConfig;
+use crate::engine::QuoteSelection;
 use crate::error::Result;
 use crate::spline_qp::direct::CashPolicy;
 use crate::spline_qp::direct::DividendMode;
@@ -1107,7 +1108,7 @@ pub(super) fn spot_seed(
     }
     let mut spot = pilot.s0;
     let front = pilot.a[0];
-    let paired_only = fit_cfg.quote_selection == crate::QuoteSelection::OtmOnly;
+    let paired_only = fit_cfg.quote_selection == QuoteSelection::OtmOnly;
     let windows = if anchor == SpotAnchor::Unanchored {
         vec![]
     } else {

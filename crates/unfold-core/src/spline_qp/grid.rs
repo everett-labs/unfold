@@ -23,6 +23,7 @@ use crate::black::implied_s_from_time_value;
 use crate::carry::CarryCurve;
 use crate::carry::log_price_ratio;
 use crate::chain::DeliverySlice;
+use crate::chain::OptionKind;
 use crate::chain::PreparedChain;
 use crate::error::Result;
 use crate::error::ResultContextExt;
@@ -322,16 +323,8 @@ fn put_power(expiry: &ExpiryObservations, distance: f64) -> f64 {
         // A secant across flat-volatility prices is naturally shallower
         // than the derivative farther out at the join. Keep the reference
         // if the spreads admit a price ratio at least as steep as Black's.
-        let flat = |strike| {
-            black_price(
-                crate::OptionKind::Put,
-                1.,
-                strike,
-                1.,
-                width,
-                expiry.premium_scale,
-            )
-        };
+        let flat =
+            |strike| black_price(OptionKind::Put, 1., strike, 1., width, expiry.premium_scale);
         let flat_outer = flat(*x);
         // Overlapping spreads do not establish a rise. Convex puts
         // through zero also require P/K to increase with strike.

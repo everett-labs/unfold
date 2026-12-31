@@ -38,6 +38,7 @@ use crate::carry::CarryCurve;
 use crate::chain::DeliveryPair;
 use crate::chain::OptionKind;
 use crate::chain::PreparedChain;
+use crate::engine::QuoteSelection;
 use crate::engine::ResolvedQuoteSelection;
 use crate::engine::SolverStatus;
 use crate::error::Result;
@@ -250,7 +251,7 @@ impl<'a> Probe<'a> {
     pub(crate) fn fit(
         chain: &'a PreparedChain<'a>,
         carry: &'a CarryCurve,
-        pilot: crate::QuoteSelection,
+        pilot: QuoteSelection,
         cfg: &'a SplineConfig,
         selection: &[ResolvedQuoteSelection],
     ) -> Result<Self> {

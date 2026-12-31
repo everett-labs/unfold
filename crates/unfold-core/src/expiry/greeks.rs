@@ -16,19 +16,19 @@
 
 use exn::bail;
 
-use crate::OptionKind;
-use crate::OptionKind::Call;
-use crate::OptionKind::Put;
-use crate::Result;
-use crate::Surface;
-use crate::UnfoldError;
 use crate::black::GreekScale;
 use crate::black::scaled_product;
+use crate::chain::OptionKind;
+use crate::chain::OptionKind::Call;
+use crate::chain::OptionKind::Put;
+use crate::error::Result;
+use crate::error::UnfoldError;
 use crate::expiry::DeltaBasis;
 use crate::expiry::Expiry;
 use crate::expiry::Mixture;
 use crate::expiry::Ratio;
 use crate::expiry::Source;
+use crate::spline_qp::Surface;
 use crate::validation::positive;
 
 /// Analytic European-equivalent Black/BSM Greeks evaluated at the strict `iv(strike)`.

@@ -19,8 +19,8 @@ use std::ops::RangeBounds;
 
 use exn::bail;
 
-use crate::Result;
-use crate::UnfoldError;
+use crate::error::Result;
+use crate::error::UnfoldError;
 use crate::expiry::Contraction;
 use crate::expiry::Coordinate;
 use crate::expiry::Expiry;

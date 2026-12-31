@@ -16,6 +16,8 @@
 //! - Production code must use `crate::...` rather than relative `super::` / `self::` paths or
 //!   unqualified child-module imports (including `pub use`, `pub(crate) use`, and `pub(super) use`
 //!   re-exports).
+//! - Production code outside the crate root must import items from their defining modules rather
+//!   than through crate-root re-exports (`use crate::Reexport;` or inline `crate::Reexport::...`).
 //! - Production code must not bare-import local modules in private or restricted `use` items (`use
 //!   crate::foo::bar;`, `pub(crate) use crate::foo::bar;`) or hide non-enum `use` statements inside
 //!   function/block bodies (`pub use crate::foo::bar;` public module re-exports remain allowed).
@@ -81,6 +83,16 @@ impl Rule for ImportPaths {
                 first.ident.span(),
                 "use `crate::...` instead of relative `self::...` path",
             ),
+            (SourceScope::Production, "crate") => {
+                if let Some(second) = path.segments.get(1) {
+                    report_root_reexport(
+                        &second.ident.to_string(),
+                        second.ident.span(),
+                        ctx,
+                        diagnostics,
+                    );
+                }
+            }
             (SourceScope::Test, "super") => diagnostics.report(
                 first.ident.span(),
                 "use `crate::...` or `use super::*;` instead of `super::...` path",
@@ -120,17 +132,18 @@ fn check_production_use(item: &ItemUse, ctx: &FileContext<'_>, diagnostics: &mut
                 "use `crate::...` instead of relative `self::...` import",
             ),
             "crate" => {
-                if !is_public && !leaf.is_glob {
-                    let rel = &leaf.segments[1..];
-                    if !rel.is_empty() && ctx.crate_modules.contains(rel) {
-                        diagnostics.report(
-                            leaf.span,
-                            format_args!(
-                                "do not bare-import local module `crate::{}`; import specific items instead",
-                                rel.join("::")
-                            ),
-                        );
-                    }
+                let rel = &leaf.segments[1..];
+                if !is_public && !leaf.is_glob && !rel.is_empty() && ctx.crate_modules.contains(rel)
+                {
+                    diagnostics.report(
+                        leaf.span,
+                        format_args!(
+                            "do not bare-import local module `crate::{}`; import specific items instead",
+                            rel.join("::")
+                        ),
+                    );
+                } else if let Some(name) = rel.first() {
+                    report_root_reexport(name, leaf.span, ctx, diagnostics);
                 }
             }
             _ => {
@@ -148,6 +161,22 @@ fn check_production_use(item: &ItemUse, ctx: &FileContext<'_>, diagnostics: &mut
                 }
             }
         }
+    }
+}
+
+fn report_root_reexport(
+    name: &str,
+    span: Span,
+    ctx: &FileContext<'_>,
+    diagnostics: &mut Diagnostics<'_>,
+) {
+    if !ctx.module_path.is_empty() && ctx.root_reexports.contains(name) {
+        diagnostics.report(
+            span,
+            format_args!(
+                "import `{name}` from its defining module instead of crate-root re-export `crate::{name}`"
+            ),
+        );
     }
 }
 
