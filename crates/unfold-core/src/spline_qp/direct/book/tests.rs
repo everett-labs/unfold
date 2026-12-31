@@ -25,6 +25,7 @@ use crate::PremiumStyle::Upfront;
 use crate::Quote;
 use crate::QuoteSelection::All;
 use crate::QuoteSelection::OtmOnly;
+use crate::carry::estimate_carry;
 
 fn input(style: crate::PremiumStyle, tick: f64, quotes: Vec<Quote>) -> OptionChain {
     let mut expiry = ExpiryQuotes::new(1., quotes);
@@ -248,7 +249,7 @@ fn only_a_tradable_pair_admits_the_itm_ask_for_otm_screening() -> Result<()> {
         assert_eq!(book.rows[2].bid.is_some(), survives);
         let margined = input(FuturesStyle, 0.01, quotes);
         let chain = margined.prepare()?;
-        let unscreened = crate::carry::estimate_carry(&chain, &cfg.carry)?;
+        let unscreened = estimate_carry(&chain, &cfg.carry)?;
         let (book, carry) = prepare(&chain, &cfg)?;
         assert_eq!(book.rows[2].bid.unwrap().value(), 5.);
         assert_eq!(carry.interpolate(1.)?, unscreened.interpolate(1.)?);

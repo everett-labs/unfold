@@ -14,6 +14,9 @@
 
 //! Standalone surface audits, quote scoring and butterfly/calendar checks.
 
+use std::fmt::Debug;
+use std::mem;
+
 use approx::assert_abs_diff_eq;
 use tests_integration::TestResult;
 use tests_integration::assert_audit_passed;
@@ -40,7 +43,7 @@ use unfold_core::unfold;
 use unfold_core::unfold_with;
 
 #[track_caller]
-fn assert_invalid_query<T: std::fmt::Debug>(query: Result<T>) {
+fn assert_invalid_query<T: Debug>(query: Result<T>) {
     let err = query.expect_err("invalid query input");
     assert_eq!(err.kind(), ErrorKind::InvalidInput, "{err}");
 }
@@ -146,7 +149,7 @@ fn butterfly_audit_passes_after_calendar_refinement() -> Result<()> {
     let [_, near, far] = chain.expiries.as_mut_slice() else {
         unreachable!()
     };
-    std::mem::swap(&mut near.quotes, &mut far.quotes);
+    mem::swap(&mut near.quotes, &mut far.quotes);
     let mut cfg = FitConfig::default();
     // Compare the unrefined surface to the default certified fit.
     let tol = 1e-7;
@@ -192,8 +195,7 @@ fn butterfly_audit_passes_after_two_american_iterations() -> Result<()> {
 }
 
 #[test]
-fn audit_reports_the_tolerance_used_by_each_check()
--> std::result::Result<(), Box<dyn std::error::Error>> {
+fn audit_reports_the_tolerance_used_by_each_check() -> TestResult {
     let fit = unfold(&load_fixture("ext_bimodal_event"))?;
     let tol = 2e-7;
     let report = audit_surface(&fit.surface, None, tol, 0.05)?;
@@ -216,8 +218,7 @@ fn audit_reports_the_tolerance_used_by_each_check()
 }
 
 #[test]
-fn calendar_checks_follow_expiry_count_and_contract_spec()
--> std::result::Result<(), Box<dyn std::error::Error>> {
+fn calendar_checks_follow_expiry_count_and_contract_spec() -> TestResult {
     let mut single = load_fixture("syn_american_discrete_div");
     single.expiries.truncate(1);
     let report = unfold(&single)?.audit.ok_or("missing audit")?;

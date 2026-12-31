@@ -14,6 +14,8 @@
 
 mod spot;
 
+use std::slice;
+
 use super::*;
 use crate::ContractSpec;
 use crate::ErrorKind::SolverFailure;
@@ -22,6 +24,7 @@ use crate::FitConfig;
 use crate::OptionChain;
 use crate::Quote;
 use crate::carry::CarryConfig;
+use crate::carry::estimate_carry;
 use crate::engine::SolverStatus;
 use crate::spline_qp::Probe;
 use crate::spline_qp::direct::CalendarLimit;
@@ -137,7 +140,7 @@ fn spot_bounds_check_raw_and_snapped_cash() -> Result<()> {
             .collect(),
     );
     let prev_chain = prev_input.prepare()?;
-    let base = crate::carry::estimate_carry(&prev_chain, &CarryConfig::default())?;
+    let base = estimate_carry(&prev_chain, &CarryConfig::default())?;
     let at = base.trial(&prev_chain, 100., vec![100.; 3], vec![0.95; 3], vec![0.; 3])?;
     let df = 5.;
     let dd = (max_a - at.a[0] - at.d[0] * df) / at.f[0];
@@ -333,7 +336,7 @@ fn line_search_checks_repriced_gain_and_full_step_convergence() -> crate::Result
     input.expiries.truncate(1);
     let chain = input.prepare()?;
     let cfg = FitConfig::default();
-    let base = crate::carry::estimate_carry(&chain, &cfg.carry)?;
+    let base = estimate_carry(&chain, &cfg.carry)?;
     let selection = [ResolvedQuoteSelection::All];
     let probe = Probe::fit(&chain, &base, All, &cfg.spline, &selection)?;
     let steps = cfg.american.min_tree_steps;
@@ -457,7 +460,7 @@ fn single_comparable_delivery_tracks_the_trial_forward_on_both_sides_of_the_seed
     input.tick = 0.02;
     let chain = input.prepare()?;
     let cfg = FitConfig::default();
-    let base = crate::carry::estimate_carry(&chain, &cfg.carry)?;
+    let base = estimate_carry(&chain, &cfg.carry)?;
     let selection = [ResolvedQuoteSelection::All; 2];
     let probe = Probe::fit(
         &chain,
@@ -513,7 +516,7 @@ fn futures_calendar_moves_both_legs_with_one_forward() -> crate::Result<()> {
     let spec = input.spec;
     let chain = input.prepare()?;
     let cfg = FitConfig::default();
-    let base = crate::carry::estimate_carry(&chain, &cfg.carry)?;
+    let base = estimate_carry(&chain, &cfg.carry)?;
     let carry = base.trial(&chain, base.s0, vec![100.; 2], vec![1.; 2], vec![])?;
     let selection = [ResolvedQuoteSelection::All; 2];
     let probe = Probe::fit(&chain, &carry, QuoteSelection::All, &cfg.spline, &selection)?;
@@ -625,7 +628,7 @@ fn check_step(case: StepCase) -> Result<()> {
     let chain = input.prepare()?;
     let mut cfg = FitConfig::default();
     cfg.spline.noise_floor_vp = 0.;
-    let carry = crate::carry::estimate_carry(&chain, &cfg.carry)?;
+    let carry = estimate_carry(&chain, &cfg.carry)?;
     let policy = QuoteSelection::OtmOnly;
     let selected = quotes::selected_rows(&chain, &carry, policy);
     let selection = [ResolvedQuoteSelection::OtmOnly];
@@ -659,7 +662,7 @@ fn check_step(case: StepCase) -> Result<()> {
     let basis = Basis::around(&mut qp, current.curve(0), tick, f64::EPSILON.sqrt() * tick);
     let spline_vars = qp.num_vars();
     let mut pending = vec![];
-    step.build(&mut qp, std::slice::from_ref(&basis), &mut pending)?;
+    step.build(&mut qp, slice::from_ref(&basis), &mut pending)?;
     if mixed {
         let trial = surface(probe.solution(), discount(fixed)?);
         let before = current.expiry(0).unwrap().pricer();
@@ -832,7 +835,7 @@ fn rate_prior_predicted_and_verified_merit_match_huber_deadband() -> Result<()> 
         let chain = input.prepare()?;
         let mut cfg = FitConfig::default();
         cfg.spline.noise_floor_vp = 0.;
-        let carry = crate::carry::estimate_carry(&chain, &cfg.carry)?;
+        let carry = estimate_carry(&chain, &cfg.carry)?;
         let at_d = times.iter().map(|&t| (-true_rate * t).exp()).collect();
         let at_carry = carry.trial(&chain, carry.s0, vec![100.; 4], at_d, vec![])?;
         let policy = QuoteSelection::OtmOnly;
@@ -1265,7 +1268,7 @@ fn single_expiry_funding_prior_freeze_preserves_potential_and_converges() -> Res
                 f64::EPSILON.sqrt() * base_tick,
             );
             let mut pending = vec![];
-            step.build(&mut qp, std::slice::from_ref(&basis), &mut pending)?;
+            step.build(&mut qp, slice::from_ref(&basis), &mut pending)?;
             for loss in pending {
                 loss.expand(&mut qp);
             }

@@ -33,18 +33,22 @@ use super::qp::PredictorPolicy;
 use super::quotes;
 use crate::ErrorKind::SolverFailure;
 use crate::american::TerminalPrices;
+use crate::american::validate_trace;
 use crate::audit::audit_american_calendar;
 use crate::carry::CarryConfig;
 use crate::carry::CarryCurve;
 use crate::chain::DeliveryGroup;
 use crate::chain::DeliveryGroupId;
 use crate::chain::PreparedChain;
+use crate::chain::PreparedRateCurve;
+use crate::chain::RATE_DEADBAND;
 use crate::engine::FitConfig;
 use crate::engine::ResolvedQuoteSelection;
 use crate::engine::SolverStatus;
 use crate::error::Result;
 use crate::error::UnfoldError;
 use crate::expiry::CalendarPricers;
+use crate::statistics::median;
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub(crate) enum CashPolicy {
@@ -207,7 +211,7 @@ pub(crate) fn fit(
     anchor: Option<&Surface>,
     cash_policy: CashPolicy,
 ) -> Result<DirectFit> {
-    crate::american::validate_trace(cfg.american.min_tree_steps)?;
+    validate_trace(cfg.american.min_tree_steps)?;
     let mut bounds = chain
         .expiries
         .iter()
@@ -322,7 +326,7 @@ impl DeliverySolver<'_> {
 
     fn solve_well_identified(
         &mut self,
-        curve: &crate::chain::PreparedRateCurve,
+        curve: &PreparedRateCurve,
         info: &[f64],
         groups: &[&DeliveryGroup],
     ) -> Result<f64> {
@@ -340,14 +344,14 @@ impl DeliverySolver<'_> {
                 let rate_bounds = self.cfg.carry.rate_bounds(self.chain.spec, published);
                 let z = shifted_curve_rate(curve, t, rate_bounds, 0.0);
                 let gap = -s.d.ln() / t - z;
-                if gap.abs() > crate::chain::RATE_DEADBAND {
+                if gap.abs() > RATE_DEADBAND {
                     votes[usize::from(gap > 0.0)] += 1;
                     gaps.push(gap);
                 }
             }
         }
         if votes[0].max(votes[1]) >= 3 && votes[0].min(votes[1]) == 0 {
-            Ok(crate::statistics::median(&mut gaps))
+            Ok(median(&mut gaps))
         } else {
             Ok(0.0)
         }
@@ -582,7 +586,7 @@ fn expiry_rate_info(chain: &PreparedChain<'_>, j: usize, raw_d: f64) -> f64 {
         .iter()
         .map(|&(k, prec)| prec * (k - k_bar).powi(2))
         .sum();
-    let dt = t * crate::chain::RATE_DEADBAND * raw_d;
+    let dt = t * RATE_DEADBAND * raw_d;
     info_d * dt * dt
 }
 
@@ -590,7 +594,7 @@ fn expiry_rate_info(chain: &PreparedChain<'_>, j: usize, raw_d: f64) -> f64 {
 // Clamping before shifting keeps Pass 1 shift measurement and Pass 2 / Step
 // shifted targets consistent even when the external curve lies outside rate_bounds.
 pub(super) fn shifted_curve_rate(
-    curve: &crate::chain::PreparedRateCurve,
+    curve: &PreparedRateCurve,
     t: f64,
     (min_r, max_r): (f64, f64),
     shift: f64,

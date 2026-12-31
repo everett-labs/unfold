@@ -17,6 +17,7 @@ mod markdown;
 use std::fs;
 use std::io::ErrorKind;
 use std::path::Path;
+use std::process;
 
 use markdown::Item;
 
@@ -49,7 +50,7 @@ pub fn check() {
         for error in errors {
             eprintln!("{error}");
         }
-        std::process::exit(1);
+        process::exit(1);
     }
     println!("README checks passed");
 }

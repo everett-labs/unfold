@@ -14,6 +14,8 @@
 
 //! Option pricing views, batch queries, implied volatility and total variance.
 
+use std::fmt::Debug;
+
 use approx::abs_diff_eq;
 use approx::assert_abs_diff_eq;
 use approx::assert_abs_diff_ne;
@@ -38,7 +40,7 @@ use unfold_core::unfold;
 use unfold_core::unfold_with;
 
 #[track_caller]
-fn assert_invalid_query<T: std::fmt::Debug>(query: Result<T>) {
+fn assert_invalid_query<T: Debug>(query: Result<T>) {
     let err = query.expect_err("invalid query input");
     assert_eq!(err.kind(), ErrorKind::InvalidInput, "{err}");
 }

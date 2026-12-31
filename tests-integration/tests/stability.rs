@@ -27,6 +27,8 @@
 //! * Each ±0.25 tick jitter seed must retain 90% coverage and keep median/max shifts within
 //!   0.20/1.00 vp at every expiry.
 
+use std::array;
+
 use tests_integration::TestResult;
 use tests_integration::load_fixture;
 use tests_integration::reference_call;
@@ -84,7 +86,7 @@ fn active_strikes(clean: Expiry<'_>) -> TestResult<Grid> {
     if !width.is_finite() || width <= 0.0 {
         return Err("invalid ATM width".into());
     }
-    Ok(std::array::from_fn(|i| {
+    Ok(array::from_fn(|i| {
         clean.forward() * ((i as f64 - 15.0) * width / 10.0).exp()
     }))
 }
@@ -107,7 +109,7 @@ struct Shift {
 }
 
 fn shift(before: &Grid, after: &Grid) -> Shift {
-    let mut delta: Grid = std::array::from_fn(|i| (after[i] - before[i]).abs());
+    let mut delta: Grid = array::from_fn(|i| (after[i] - before[i]).abs());
     delta.sort_by(f64::total_cmp);
     Shift {
         median: delta[15],

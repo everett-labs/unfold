@@ -14,12 +14,16 @@
 
 //! Clamped cubic calls on K/F. The second derivative interpolates its
 //! knot values linearly, so a single inequality per knot covers all K.
+use std::array;
 use std::cmp::Ordering;
+use std::f64::consts::PI;
 
 use super::qp::COEFFICIENT_LIMIT;
 use super::qp::Qp;
 use super::qp::Row;
 use super::quotes::LocalWidth;
+use crate::audit::measure_curve;
+use crate::interpolation::smoothstep;
 use crate::prices::NormalizedCall;
 
 #[derive(Clone, Debug)]
@@ -306,7 +310,7 @@ impl Basis {
             // Trapezoidal lognormal anchor for weakly quoted wings.
             if r0 > 0. {
                 let z = x[i].ln() / width + width / 2.;
-                let target = (-0.5 * z * z).exp() / ((2. * std::f64::consts::PI).sqrt() * x[i]);
+                let target = (-0.5 * z * z).exp() / ((2. * PI).sqrt() * x[i]);
                 qp.penalty(f.clone() * width - Row::constant(target), r0 * cell);
             }
         }
@@ -339,7 +343,7 @@ impl Basis {
         let target = |k: f64| {
             let width = local.at(k);
             let z = k.ln() / width + width / 2.;
-            (-0.5 * z * z).exp() / ((2. * std::f64::consts::PI).sqrt() * k) * (w / width)
+            (-0.5 * z * z).exp() / ((2. * PI).sqrt() * k) * (w / width)
         };
         for (i, pair) in self.densities.windows(2).enumerate() {
             let delta = (x[i + 1] - x[i]) / w;
@@ -372,7 +376,7 @@ impl Basis {
             let body = if mid > 1. {
                 base_body
             } else {
-                let high_vol = crate::interpolation::smoothstep(w, 0.9, 1.1);
+                let high_vol = smoothstep(w, 0.9, 1.1);
                 base_body.max(1.5 * w * w * high_vol)
             };
             let distance = ((mid.ln().abs() - body) / w).max(0.);
@@ -483,7 +487,7 @@ impl Curve {
     pub(super) fn valid_controls(&self, tol: f64) -> bool {
         // Converting to local cubics and subtracting intrinsic can round
         // the actual minimum below a control sitting at the tolerance.
-        let m = crate::audit::measure_curve(self);
+        let m = measure_curve(self);
         m.all_finite
             && !m.unbounded_negative_left_tail
             && m.min_premium >= -tol
@@ -1052,7 +1056,7 @@ fn calendar_cuts(early: &Curve, late: &Curve, tol: f64) -> Option<Vec<(f64, f64)
             continue;
         }
         let earlier = early.restricted_piece(p[0], p[1]);
-        let [a, b, c, d] = std::array::from_fn(|i| earlier[i] - later[i]);
+        let [a, b, c, d] = array::from_fn(|i| earlier[i] - later[i]);
         record((p[0], finite(a)?));
         for u in roots(3. * d, 2. * c, b)?
             .into_iter()

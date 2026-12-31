@@ -15,6 +15,7 @@
 //! Read-only calibration confidence and structural evidence diagnostics.
 
 use std::collections::BTreeMap;
+use std::panic;
 
 use serde::Deserialize;
 use serde::Serialize;
@@ -28,6 +29,7 @@ use crate::chain::OptionKind;
 use crate::chain::PreparedChain;
 use crate::chain::RATE_DEADBAND;
 use crate::chain::Row;
+use crate::chain::StrikePair;
 use crate::engine::Engine;
 use crate::engine::FitConfig;
 use crate::prices::RawPrice;
@@ -524,7 +526,7 @@ fn run_parallel<J: Sync, T: Send>(jobs: &[J], work: impl Fn(&J) -> T + Sync) -> 
         for handle in handles {
             match handle.join() {
                 Ok(batch) => results.extend(batch),
-                Err(payload) => std::panic::resume_unwind(payload),
+                Err(payload) => panic::resume_unwind(payload),
             }
         }
         results
@@ -1240,8 +1242,7 @@ fn find_thin_suspect(chain: &PreparedChain<'_>, carry: &CarryCurve) -> Option<Su
         return None;
     }
     for expiry_index in 0..chain.expiries.len() {
-        let mut live: Vec<(crate::chain::StrikePair, RawSpread, RawSpread)> = chain.pairs
-            [expiry_index]
+        let mut live: Vec<(StrikePair, RawSpread, RawSpread)> = chain.pairs[expiry_index]
             .iter()
             .filter_map(|&pair| {
                 let call = chain.rows[pair.call].raw_spread()?;

@@ -18,11 +18,13 @@
 
 use std::alloc::Layout;
 use std::collections::BTreeSet;
+use std::result;
 
 use exn::bail;
 use serde::Deserialize;
 use serde::Serialize;
 use serde::Serializer;
+use serde::de::Error as DeError;
 use serde::ser::Error;
 
 use super::Curve;
@@ -41,14 +43,16 @@ use crate::chain::MAX_EXPIRIES;
 use crate::chain::same_maturity;
 use crate::chain::serialize_finite;
 use crate::engine::ResolvedQuoteSelection as SnapshotQuoteSelection;
+use crate::engine::allows_delivery_fallback;
 use crate::expiry::resolve_density;
 use crate::spline_qp::quotes::valid_width;
+use crate::validation::non_negative;
 use crate::validation::positive;
 
 // ContractSpec already serializes all four fields. Only chain inputs may omit a style.
 fn deserialize_spec<'de, D: serde::Deserializer<'de>>(
     d: D,
-) -> std::result::Result<ContractSpec, D::Error> {
+) -> result::Result<ContractSpec, D::Error> {
     #[derive(Deserialize)]
     #[serde(deny_unknown_fields)]
     struct SnapshotContractSpec {
@@ -64,7 +68,7 @@ fn deserialize_spec<'de, D: serde::Deserializer<'de>>(
         spec.settlement,
         spec.premium_style,
     )
-    .map_err(|err| serde::de::Error::custom(err.message()))
+    .map_err(|err| DeError::custom(err.message()))
 }
 
 /// Versioned fitted surface without derived values or query caches.
@@ -149,7 +153,7 @@ pub(crate) struct ExpirySnapshot {
 fn serialize_range<S: Serializer>(
     range: &Option<(f64, f64)>,
     serializer: S,
-) -> std::result::Result<S::Ok, S::Error> {
+) -> result::Result<S::Ok, S::Error> {
     if range.is_some_and(|(lo, hi)| !lo.is_finite() || !hi.is_finite()) {
         return Err(S::Error::custom("non-finite strike range"));
     }
@@ -159,7 +163,7 @@ fn serialize_range<S: Serializer>(
 fn serialize_values<S: Serializer>(
     values: &[f64],
     serializer: S,
-) -> std::result::Result<S::Ok, S::Error> {
+) -> result::Result<S::Ok, S::Error> {
     if !values.iter().all(|v| v.is_finite()) {
         return Err(S::Error::custom("non-finite spline value"));
     }
@@ -212,7 +216,7 @@ impl ExpirySnapshot {
                 public_forward_weight,
             } if !inverse && (spec.is_futures() || public_forward_weight.is_none()) => {
                 if let Some(w) = public_forward_weight {
-                    crate::validation::non_negative("public_forward_weight", w)?;
+                    non_negative("public_forward_weight", w)?;
                 }
                 let parity_pairs = usize::try_from(parity_pairs).map_err(|_| {
                     UnfoldError::invalid_input("parity_pairs exceeds platform size")
@@ -331,7 +335,7 @@ impl SurfaceSnapshot {
         if !(1..=MAX_EXPIRIES).contains(&self.expiries.len()) {
             bail!(UnfoldError::invalid_input("invalid snapshot expiry count"));
         }
-        if !crate::engine::allows_delivery_fallback(self.spec)
+        if !allows_delivery_fallback(self.spec)
             && self
                 .expiries
                 .iter()

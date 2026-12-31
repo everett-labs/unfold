@@ -17,6 +17,7 @@
 use std::collections::BTreeSet;
 use std::f64::consts::FRAC_1_SQRT_2;
 use std::fmt::Debug;
+use std::panic::catch_unwind;
 
 use unfold_core::AuditReport;
 use unfold_core::CarryQuery;
@@ -416,7 +417,7 @@ pub fn check_adversarial_fit(chain: &OptionChain, config: &FitConfig, ctx: &str)
 
 pub fn assert_confidence(fit: &Fit, ctx: &str) {
     let confidence = &fit.diagnostics.confidence;
-    std::panic::catch_unwind(|| crate::assert_confidence_invariants(confidence))
+    catch_unwind(|| crate::assert_confidence_invariants(confidence))
         .unwrap_or_else(|_| panic!("{ctx} invalid confidence {confidence:?}"));
     let n = fit.surface.n_expiries();
     for indices in [

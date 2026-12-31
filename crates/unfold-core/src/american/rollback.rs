@@ -20,6 +20,7 @@ use super::grid::ExerciseEvent;
 use super::grid::Lattice;
 use super::grid::Step;
 use super::grid::TerminalKnot;
+use crate::black::MIN_VARIANCE;
 use crate::black::black_price;
 use crate::black::norm_cdf;
 use crate::chain::OptionKind;
@@ -188,7 +189,7 @@ fn refine(v: &mut [f64], r: f64) {
 
 impl TerminalKnot {
     pub(super) fn value(&self, kind: OptionKind, strike: f64, spot: f64, s: f64) -> f64 {
-        let payoff = if s * s <= crate::black::MIN_VARIANCE {
+        let payoff = if s * s <= MIN_VARIANCE {
             kind.intrinsic(spot, strike)
         } else {
             black_price(kind, spot, strike, 1.0, s, 1.0)

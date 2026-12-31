@@ -23,6 +23,7 @@ use crate::OptionKind::Put;
 use crate::Quote;
 use crate::QuoteSelection;
 use crate::audit_surface;
+use crate::black::black_price;
 
 struct Market<'a> {
     spot: f64,
@@ -742,8 +743,8 @@ fn near_zero_dte_wide_itm_call_does_not_spike_atm_iv() -> Result<()> {
             let mut quotes = vec![];
             if j == 0 {
                 for k in (96..=104).map(f64::from) {
-                    let c = crate::black::black_price(Call, f, k, t, sigma, d);
-                    let p = crate::black::black_price(Put, f, k, t, sigma, d);
+                    let c = black_price(Call, f, k, t, sigma, d);
+                    let p = black_price(Put, f, k, t, sigma, d);
                     if k == 99. {
                         // 20-tick wide ITM call: bracket contains true price,
                         // midpoint is +0.08 above true value.
@@ -763,7 +764,7 @@ fn near_zero_dte_wide_itm_call_does_not_spike_atm_iv() -> Result<()> {
             } else {
                 for k in (88..=112).step_by(2).map(f64::from) {
                     for kind in [Call, Put] {
-                        let v = crate::black::black_price(kind, f, k, t, sigma, d);
+                        let v = black_price(kind, f, k, t, sigma, d);
                         let make = if kind == Call {
                             Quote::call
                         } else {

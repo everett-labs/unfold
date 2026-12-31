@@ -12,6 +12,8 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+use std::array;
+use std::iter;
 use std::ops::Bound;
 use std::ops::RangeBounds;
 
@@ -472,7 +474,7 @@ impl<'a> Distribution<'a> {
             let blend = |x: f64, log| {
                 let left = l.mode_terms(x, log, early);
                 let right = r.mode_terms(x, log, late);
-                std::array::from_fn::<_, 3, _>(|i| left[i] + right[i])
+                array::from_fn::<_, 3, _>(|i| left[i] + right[i])
             };
             let affine = if log {
                 None
@@ -689,7 +691,7 @@ fn overlaps<'a>(
     };
     let mut left = pieces(lo);
     let mut right = pieces(hi);
-    std::iter::from_fn(move || {
+    iter::from_fn(move || {
         let l = *left.peek()?;
         let r = *right.peek()?;
         if l.b <= r.b {

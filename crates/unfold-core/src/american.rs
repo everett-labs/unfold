@@ -21,6 +21,7 @@ mod rollback;
 mod tangent;
 
 use std::collections::BTreeMap;
+use std::collections::btree_map::Entry;
 use std::sync::Arc;
 
 use exn::bail;
@@ -315,12 +316,10 @@ impl TerminalPrices {
     pub fn merge(&mut self, other: Self) {
         for (key, tree) in other.trees {
             match self.trees.entry(key) {
-                std::collections::btree_map::Entry::Vacant(v) => {
+                Entry::Vacant(v) => {
                     v.insert(tree);
                 }
-                std::collections::btree_map::Entry::Occupied(mut e) => {
-                    e.get_mut().prices.extend(tree.prices)
-                }
+                Entry::Occupied(mut e) => e.get_mut().prices.extend(tree.prices),
             }
         }
     }

@@ -14,6 +14,7 @@
 
 //! Preserve the common error payload and Python's catch hierarchy.
 
+use pyo3::exceptions::PyRuntimeError;
 use pyo3::prelude::*;
 use unfold_bindings::Failure;
 use unfold_core::ErrorKind;
@@ -36,6 +37,6 @@ pub(crate) fn python_error(err: Exn<UnfoldError>) -> PyErr {
         ErrorKind::InvalidInput => InvalidInputError::new_err(args),
         ErrorKind::InsufficientQuotes => InsufficientQuotesError::new_err(args),
         ErrorKind::SolverFailure => SolverError::new_err(args),
-        _ => pyo3::exceptions::PyRuntimeError::new_err(args),
+        _ => PyRuntimeError::new_err(args),
     }
 }

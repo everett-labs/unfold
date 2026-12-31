@@ -14,6 +14,8 @@
 
 //! Distribution shape, sparse quote influence and strike order.
 
+use std::slice;
+
 use approx::assert_abs_diff_eq;
 use tests_integration::assert_audit_passed;
 use tests_integration::load_fixture;
@@ -901,7 +903,7 @@ fn single_corrupt_left_ask_cannot_collapse_local_smoothing() -> Result<()> {
     // ask to suggest that the left wing has narrowed.
     let control = fit_with(&[Quote::ask_only(Call, 56.0, 44.0 + tick)])?;
     let bad = Quote::ask_only(Put, 56.0, tick);
-    let single = fit_with(std::slice::from_ref(&bad))?;
+    let single = fit_with(slice::from_ref(&bad))?;
     let p = |s: &Surface| s.expiry(0).unwrap().european_price(Put, 56.0);
     let shift = (p(&control)? - p(&single)?).abs();
     assert!(shift < 1e-8, "K=56 shift={shift}");

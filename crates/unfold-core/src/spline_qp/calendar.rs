@@ -118,6 +118,8 @@ impl Refinement {
 
 #[cfg(test)]
 mod tests {
+    use std::array;
+
     use super::*;
     use crate::ContractSpec;
     use crate::ExerciseStyle;
@@ -135,7 +137,7 @@ mod tests {
     // put the peak and the two contacts exactly on representable strikes.
     fn smiles(center: f64, r: f64) -> [Curve; 3] {
         let u = center - 0.5;
-        std::array::from_fn(|i| {
+        array::from_fn(|i| {
             let weight = i as f64 / 16.;
             let put = 0.0625 + weight * (u * u - r * r);
             let call = 0.0625 + weight * ((1. - u).powi(2) - r * r);

@@ -27,13 +27,13 @@ use crate::OptionKind::Put;
 use crate::PremiumStyle::FuturesStyle;
 use crate::PremiumStyle::Upfront;
 use crate::Quote;
+use crate::black::normalized_call_from_w;
+use crate::carry::estimate_carry;
 use crate::unfold;
 
-fn prepare_european_obs(
-    chain: &OptionChain,
-) -> Result<(crate::carry::CarryCurve, Vec<ExpiryObservations>)> {
+fn prepare_european_obs(chain: &OptionChain) -> Result<(CarryCurve, Vec<ExpiryObservations>)> {
     let prepared = chain.prepare()?;
-    let carry = crate::carry::estimate_carry(&prepared, &Default::default())?;
+    let carry = estimate_carry(&prepared, &Default::default())?;
     let obs = observations(
         &prepared,
         &carry,
@@ -56,7 +56,7 @@ fn build_european_chain(
     let mut quotes = Vec::with_capacity(2 * z_grid.len());
     for (idx, &z) in z_grid.iter().enumerate() {
         let k = spot * (z * w).exp();
-        let c = spot * crate::black::normalized_call_from_w(k / spot, w * w);
+        let c = spot * normalized_call_from_w(k / spot, w * w);
         let p = c - (spot - k);
         let (dc, dp) = shifts(idx);
         let (c_mid, p_mid) = (c + dc, p + dp);
@@ -134,7 +134,7 @@ fn direct_selection_keeps_executable_pairs_outside_the_listed_otm_range() -> Res
         let spec = ContractSpec::linear_futures(American, style);
         let input = OptionChain::new(spec, 0.01, vec![expiry.clone()]);
         let chain = input.prepare()?;
-        let carry = crate::carry::estimate_carry(&chain, &Default::default())?;
+        let carry = estimate_carry(&chain, &Default::default())?;
         let upfront = style == Upfront;
         assert_eq!(
             selected_rows(&chain, &carry, QuoteSelection::OtmOnly),
@@ -167,7 +167,7 @@ fn smile_core_stops_at_wide_gaps_and_deserts_without_chopping_half_strikes() -> 
     let w = 0.08;
     // Contiguous core around F = 100 from 90 to 112 in steps of 2 (w = 0.08, 1.5*w = 0.12).
     for k in (90..=112).step_by(2).map(f64::from) {
-        let c = 100.0 * crate::black::normalized_call_from_w(k / 100.0, w * w);
+        let c = 100.0 * normalized_call_from_w(k / 100.0, w * w);
         let p = c - (100.0 - k);
         quotes.push(Quote::call(k, (c - 0.05).max(0.05), c + 0.05));
         quotes.push(Quote::put(k, (p - 0.05).max(0.05), p + 0.05));
@@ -194,7 +194,7 @@ fn smile_core_stops_at_wide_gaps_and_deserts_without_chopping_half_strikes() -> 
         vec![expiry],
     );
     let chain = input.prepare()?;
-    let carry = crate::carry::estimate_carry(&chain, &Default::default())?;
+    let carry = estimate_carry(&chain, &Default::default())?;
     let obs = observations(
         &chain,
         &carry,
@@ -240,7 +240,7 @@ fn tail_informative_filters_placeholder_asks_while_keeping_normal_wings() -> Res
         vec![expiry],
     );
     let chain = input.prepare()?;
-    let carry = crate::carry::estimate_carry(&chain, &Default::default())?;
+    let carry = estimate_carry(&chain, &Default::default())?;
     let obs = observations(
         &chain,
         &carry,
@@ -357,16 +357,14 @@ fn corroborated_parity_conflict_scales_smoothing_and_only_conflicting_pair_noise
     let (_, clean_obs) = prepare_european_obs(&clean_chain)?;
     assert_abs_diff_eq!(clean_obs[0].noise_multiplier, 1.0, epsilon = 1e-12);
 
-    let expected_base_noise = |carry: &crate::carry::CarryCurve,
-                               obs: &ExpiryObservations,
-                               o: &Observation,
-                               half_spread: f64| {
-        let vega = carry.premium_scale(0)
-            * crate::black::normalized_vega_sigma(o.x, obs.width.powi(2), carry.times[0]);
-        o.tick
-            .hypot(half_spread)
-            .hypot((SplineConfig::default().noise_floor_vp / 100.0) * vega)
-    };
+    let expected_base_noise =
+        |carry: &CarryCurve, obs: &ExpiryObservations, o: &Observation, half_spread: f64| {
+            let vega = carry.premium_scale(0)
+                * normalized_vega_sigma(o.x, obs.width.powi(2), carry.times[0]);
+            o.tick
+                .hypot(half_spread)
+                .hypot((SplineConfig::default().noise_floor_vp / 100.0) * vega)
+        };
 
     // Negative case: isolated single-strike parity dislocation must NOT trigger trust.
     let single_chain = build_european_chain(0.10, w, &z_grid, 0.005, |idx| {
@@ -488,7 +486,7 @@ fn daily_conflict_conserves_probe_variance_and_upfront_attenuates_itm_parity() -
         let mut quotes = Vec::with_capacity(2 * z_grid.len());
         for (idx, &z) in z_grid.iter().enumerate() {
             let k = 100.0 * (z * w).exp();
-            let c = 100.0 * crate::black::normalized_call_from_w(k / 100.0, w * w);
+            let c = 100.0 * normalized_call_from_w(k / 100.0, w * w);
             let p = c - (100.0 - k);
             let dc = shift(idx);
             quotes.push(Quote::call(
@@ -515,7 +513,7 @@ fn daily_conflict_conserves_probe_variance_and_upfront_attenuates_itm_parity() -
         _ => 0.0,
     });
     let prepared = daily_chain.prepare()?;
-    let carry = crate::carry::estimate_carry(&prepared, &Default::default())?;
+    let carry = estimate_carry(&prepared, &Default::default())?;
     let obs = observations(
         &prepared,
         &carry,
@@ -542,7 +540,7 @@ fn daily_conflict_conserves_probe_variance_and_upfront_attenuates_itm_parity() -
     );
     for row in pair {
         let vega = carry.premium_scale(0)
-            * crate::black::normalized_vega_sigma(row.x, obs[0].width.powi(2), carry.times[0]);
+            * normalized_vega_sigma(row.x, obs[0].width.powi(2), carry.times[0]);
         let base_noise = tick
             .hypot(half_spread)
             .hypot((SplineConfig::default().noise_floor_vp / 100.0) * vega);
@@ -567,7 +565,7 @@ fn daily_conflict_conserves_probe_variance_and_upfront_attenuates_itm_parity() -
     // early-exercise allowance is not misclassified as executable parity error.
     let upfront_chain = build_futures(Upfront, &|_| 0.0);
     let prepared = upfront_chain.prepare()?;
-    let carry = crate::carry::estimate_carry(&prepared, &Default::default())?;
+    let carry = estimate_carry(&prepared, &Default::default())?;
     let obs = observations(
         &prepared,
         &carry,
@@ -624,7 +622,7 @@ fn atm_width_ignores_intrinsic_straddling_wide_itm_quotes() -> Result<()> {
     let t: f64 = 1.0 / 8760.0;
     let sigma = 0.30;
     let true_w = sigma * t.sqrt();
-    let c100 = 100.0 * crate::black::normalized_call_from_w(1.0, true_w * true_w);
+    let c100 = 100.0 * normalized_call_from_w(1.0, true_w * true_w);
     let mut quotes = vec![
         Quote::call(100.0, c100 - 0.01, c100 + 0.01),
         Quote::put(100.0, c100 - 0.01, c100 + 0.01),

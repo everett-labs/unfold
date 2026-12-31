@@ -14,6 +14,8 @@
 
 //! Check fit invariants under input reordering, unit changes, serialization and anchored refits.
 
+use std::iter;
+
 use serde_json::json;
 use tests_integration::harness::Rng;
 use tests_integration::harness::Stream;
@@ -358,7 +360,7 @@ fn snapshot_roundtrip_preserves_surface_and_discrete_carry() {
         let (mut rng, ctx) = case(Stream::RoundTrip, i + 1);
         (paired_chain(&mut rng, Comparison::Snapshot), ctx)
     });
-    for (i, (chain, ctx)) in std::iter::once(control).chain(randomized).enumerate() {
+    for (i, (chain, ctx)) in iter::once(control).chain(randomized).enumerate() {
         let original = checked(fit_surface(&chain, &ctx), &ctx);
         let bytes = checked(serde_json::to_vec(&original.to_snapshot()), &ctx);
         let restored = checked(

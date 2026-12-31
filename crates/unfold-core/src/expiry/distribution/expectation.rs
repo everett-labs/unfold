@@ -16,6 +16,9 @@
 
 mod breaks;
 
+use std::mem;
+use std::result;
+
 use exn::bail;
 use ricemath_quad::Integral;
 use ricemath_quad::Options;
@@ -419,9 +422,9 @@ impl Grid {
             if i == self.depth {
                 (lo, hi)
             } else if self.power > 1. {
-                (std::mem::replace(&mut lo, mid), mid)
+                (mem::replace(&mut lo, mid), mid)
             } else {
-                (mid, std::mem::replace(&mut hi, mid))
+                (mid, mem::replace(&mut hi, mid))
             }
         })
     }
@@ -431,7 +434,7 @@ impl Grid {
         panel: Panel,
         saturation_floor: f64,
         mut sample: impl FnMut(f64) -> f64,
-    ) -> std::result::Result<(RuleEstimate<f64>, bool), ricemath_quad::Error<f64>> {
+    ) -> result::Result<(RuleEstimate<f64>, bool), ricemath_quad::Error<f64>> {
         let mut sum = RuleEstimate {
             result: 0.,
             abserr: 0.,

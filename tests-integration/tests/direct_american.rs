@@ -14,6 +14,9 @@
 
 //! Direct American spot and futures joint-fit integration tests.
 
+use std::array;
+use std::mem;
+
 use approx::assert_abs_diff_eq;
 use tests_integration::assert_audit_passed;
 use tests_integration::reference_american_futures;
@@ -284,7 +287,7 @@ fn anchoring_recovers_missing_put_prices() -> Result<()> {
 fn calendar_refinements_are_optional() -> Result<()> {
     let mut chain = skewed(0.45);
     let (near, far) = chain.expiries.split_at_mut(1);
-    std::mem::swap(&mut near[0].quotes, &mut far[0].quotes);
+    mem::swap(&mut near[0].quotes, &mut far[0].quotes);
     let mut cfg = FitConfig::default();
     let tol = 1e-7;
     let default_limit = cfg.spline.max_cal_refinements;
@@ -707,7 +710,7 @@ fn spot_recovers_distinct_payments_in_either_order() -> Result<()> {
 #[test]
 fn spot_chain_with_an_early_dividend_converges_within_the_default_budget() -> Result<()> {
     // Calls at all eight later expiries can exercise just before the same payment.
-    let steps: [usize; 10] = std::array::from_fn(|i| (i + 1) * 40);
+    let steps: [usize; 10] = array::from_fn(|i| (i + 1) * 40);
     let payments = [(100, 2.)];
     let chain = spot_book(&steps, &payments, 0.);
     check_spot(&chain, &unfold(&chain)?, &payments, 0.)
@@ -794,7 +797,7 @@ fn spot_steep_front_passes_both_calendars() -> Result<()> {
     let mut chain = spot_book(&[2, 4, 200], &[], 0.);
     check_spot(&chain, &unfold(&chain)?, &[], 0.)?;
     let (front, later) = chain.expiries.split_at_mut(1);
-    std::mem::swap(&mut front[0].quotes, &mut later[0].quotes);
+    mem::swap(&mut front[0].quotes, &mut later[0].quotes);
     let fit = unfold(&chain)?;
     assert_audit_passed(&fit);
     let american = fit.audit.unwrap().american_calendar.unwrap();

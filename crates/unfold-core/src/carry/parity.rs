@@ -1367,6 +1367,7 @@ mod tests {
     use crate::PremiumStyle::FuturesStyle;
     use crate::PremiumStyle::Upfront;
     use crate::Quote;
+    use crate::carry::CarryCurve;
     use crate::carry::estimate_carry;
 
     #[test]
@@ -1474,7 +1475,7 @@ mod tests {
         let prepared = chain.prepare()?;
         let cfg = CarryConfig::default();
         assert!(
-            crate::carry::CarryCurve::plateaus(&prepared, &cfg, false)?.is_empty(),
+            CarryCurve::plateaus(&prepared, &cfg, false)?.is_empty(),
             "dropped opposite quotes with live outer OTM bids must not fabricate an exercise window"
         );
         let fit = crate::unfold(&chain)?;
@@ -1564,7 +1565,7 @@ mod tests {
         chain.spot_ref = Some(spot);
         let prepared = chain.prepare()?;
         let cfg = CarryConfig::default();
-        let plateaus = crate::carry::CarryCurve::plateaus(&prepared, &cfg, false)?;
+        let plateaus = CarryCurve::plateaus(&prepared, &cfg, false)?;
         assert!(
             !plateaus.is_empty(),
             "genuine $2.00 dividend window with r=5% was wrongly suppressed"

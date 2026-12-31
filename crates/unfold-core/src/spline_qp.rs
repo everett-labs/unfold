@@ -23,6 +23,7 @@ mod quotes;
 mod spline;
 mod surface;
 
+use std::alloc::Layout;
 use std::collections::BTreeMap;
 use std::collections::BTreeSet;
 use std::collections::HashSet;
@@ -46,6 +47,7 @@ pub(crate) use surface::snapshot::ExpirySnapshot;
 pub use surface::snapshot::SurfaceSnapshot;
 
 use crate::american::TerminalPrices;
+use crate::black::implied_s_from_time_value;
 use crate::black::normalized_call_from_w;
 use crate::black::normalized_vega_sigma;
 use crate::carry::CarryCurve;
@@ -122,9 +124,7 @@ impl Default for SplineConfig {
 impl SplineConfig {
     /// Check grid resolution, penalty weights, solver tolerance and tail parameters.
     pub fn validate(&self) -> Result<()> {
-        if self.max_intervals < 8
-            || std::alloc::Layout::array::<[f64; 4]>(self.max_intervals).is_err()
-        {
+        if self.max_intervals < 8 || Layout::array::<[f64; 4]>(self.max_intervals).is_err() {
             bail!(UnfoldError::invalid_input(
                 "spline.max_intervals must be at least 8 and fit in memory"
             ));
@@ -329,8 +329,8 @@ impl<'a> Probe<'a> {
                     let xr = core.1.max(w).exp();
                     let pl = (pilot.call(xl) - (1. - xl)).max(0.);
                     let cr = pilot.call(xr).max(0.);
-                    let wl = crate::black::implied_s_from_time_value(xl, pl);
-                    let wr = crate::black::implied_s_from_time_value(xr, cr);
+                    let wl = implied_s_from_time_value(xl, pl);
+                    let wr = implied_s_from_time_value(xr, cr);
                     let wl = if wl.is_finite() && wl > 0. {
                         wl.max(expiry.local.at(xl))
                     } else {

@@ -12,6 +12,8 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+use std::f64::consts::SQRT_2;
+
 use approx::abs_diff_eq;
 use approx::assert_abs_diff_eq;
 
@@ -57,7 +59,7 @@ fn fixed_d1_premiums_resolve_both_put_branches_and_tiny_widths() {
 
 // Evaluate the call directly on both wings, independently of BlackTerms.
 fn reference_call(x: f64, s: f64) -> f64 {
-    let cdf = |z: f64| 0.5 * (1.0 + libm::erf(z / std::f64::consts::SQRT_2));
+    let cdf = |z: f64| 0.5 * (1.0 + libm::erf(z / SQRT_2));
     let z = (1.0 / x).ln() / s;
     cdf(z + s / 2.0) - x * cdf(z - s / 2.0)
 }

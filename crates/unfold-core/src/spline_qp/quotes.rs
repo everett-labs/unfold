@@ -15,6 +15,9 @@
 //! Resolve quote selection, early exercise and price units before fitting.
 //! A single ordered set of observations drives both stages of the solve.
 
+use std::cmp::Ordering;
+use std::f64::consts::PI;
+use std::iter;
 use std::ops::Range;
 
 use exn::bail;
@@ -24,9 +27,11 @@ use super::SplineConfig;
 use super::qp::Qp;
 use super::qp::Row;
 use crate::QuoteSelection;
+use crate::american::ExerciseFloor;
 use crate::black::implied_s_from_time_value;
 use crate::black::normalized_vega_sigma;
 use crate::carry::CarryCurve;
+use crate::chain;
 use crate::chain::DeliverySlice;
 use crate::chain::OptionKind;
 use crate::chain::PreparedChain;
@@ -38,6 +43,8 @@ use crate::prices::ContinuationEvidence;
 use crate::prices::EuropeanCall;
 use crate::prices::RawPrice;
 use crate::prices::RawSpread;
+use crate::statistics::central_half;
+use crate::statistics::median;
 
 pub(super) struct Observation {
     pub x: f64,
@@ -119,7 +126,7 @@ impl ExpiryObservations {
         ask_only.dedup_by(|a, b| (*a - *b).abs() <= LOG_STRIKE_TOLERANCE);
         let base_step = if two_sided.len() >= 2 {
             let mut diffs: Vec<f64> = two_sided.windows(2).map(|p| p[1] - p[0]).collect();
-            crate::statistics::median(&mut diffs).max(0.25 * w)
+            median(&mut diffs).max(0.25 * w)
         } else {
             w
         };
@@ -247,7 +254,7 @@ impl LocalWidth {
 // Keep both legs of executable carry pairs even for an OTM-only fit.
 fn is_selected(
     chain: &PreparedChain<'_>,
-    row: &crate::chain::Row,
+    row: &chain::Row,
     f: f64,
     selection: QuoteSelection,
 ) -> bool {
@@ -310,7 +317,7 @@ pub(super) fn observations(
             let contrast =
                 (american && !chain.spec.is_futures()).then(|| super::direct::contrast(chain, j));
             let scale = carry.premium_scale(j);
-            let floor = daily.then(|| crate::american::ExerciseFloor::new(carry, j));
+            let floor = daily.then(|| ExerciseFloor::new(carry, j));
             let mut samples = expiry
                 .rows
                 .clone()
@@ -437,21 +444,13 @@ pub(super) fn observations(
             samples.sort_unstable_by(|a, b| {
                 let (a, b) = (&a.quote, &b.quote);
                 a.x.total_cmp(&b.x)
-                    .then_with(|| {
-                        a.bid
-                            .partial_cmp(&b.bid)
-                            .unwrap_or(std::cmp::Ordering::Equal)
-                    })
-                    .then_with(|| {
-                        a.ask
-                            .partial_cmp(&b.ask)
-                            .unwrap_or(std::cmp::Ordering::Equal)
-                    })
+                    .then_with(|| a.bid.partial_cmp(&b.bid).unwrap_or(Ordering::Equal))
+                    .then_with(|| a.ask.partial_cmp(&b.ask).unwrap_or(Ordering::Equal))
                     .then_with(|| a.noise.total_cmp(&b.noise))
                     .then_with(|| {
                         a.midpoint
                             .partial_cmp(&b.midpoint)
-                            .unwrap_or(std::cmp::Ordering::Equal)
+                            .unwrap_or(Ordering::Equal)
                     })
             });
             ExpirySamples {
@@ -580,7 +579,7 @@ fn observation_uncertainty(rows: &[Observation], w: f64, scale: f64) -> (f64, f6
     if !valid_width(w) || !scale.is_finite() || scale <= 0. {
         return (1., 0.);
     }
-    let area = (2. * std::f64::consts::PI).sqrt();
+    let area = (2. * PI).sqrt();
     let signal = 0.5 * 0.1_f64.powi(2) * scale * w / area;
     if !signal.is_finite() || signal <= 0. {
         return (1., 0.);
@@ -697,9 +696,7 @@ fn atm_width(samples: &[Sample]) -> Option<(f64, f64)> {
     }
     // A single median order statistic can jump when the closest strikes
     // change. Average the central half for both unit and fractional weights.
-    let all = crate::statistics::central_half(
-        points.iter().map(|&(w, weight, _)| (w, weight)).collect(),
-    )?;
+    let all = central_half(points.iter().map(|&(w, weight, _)| (w, weight)).collect())?;
     // Within the ATM neighborhood, prefer quotes whose bid proves positive time
     // value over wide ITM spreads straddling intrinsic, without letting a
     // distant wing quote inflate the neighborhood width.
@@ -708,7 +705,7 @@ fn atm_width(samples: &[Sample]) -> Option<(f64, f64)> {
         .filter(|&(_, _, smile)| smile)
         .map(|(w, weight, _)| (w, weight))
         .collect();
-    if let Some(smile) = crate::statistics::central_half(smile_points) {
+    if let Some(smile) = central_half(smile_points) {
         if smile.0 < all.0 {
             return Some(smile);
         }
@@ -1029,7 +1026,7 @@ pub(super) fn local_weights(
             continue;
         }
         for j in range.clone() {
-            let indices = std::iter::once(j).chain(nearby.iter().flat_map(|g| g.1.clone()));
+            let indices = iter::once(j).chain(nearby.iter().flat_map(|g| g.1.clone()));
             let pair = |i: usize| {
                 if i == j {
                     errors[i]
@@ -1221,7 +1218,7 @@ pub(super) fn weights_from_samples(
     // Density curvature is the fourth price derivative, so its squared
     // penalty scales with the eighth power of inverse spacing. Wide
     // spreads provide less reason to relax that penalty on sparse books.
-    let kernel_area = 2. * (2. * std::f64::consts::PI).sqrt();
+    let kernel_area = 2. * (2. * PI).sqrt();
     let resolution = if liquid > 0. {
         let spacing = kernel_area / support;
         1. / (1. + (2. * spacing).powi(8) * (liquid / support))

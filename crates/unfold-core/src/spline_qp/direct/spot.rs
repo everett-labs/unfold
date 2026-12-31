@@ -12,6 +12,8 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+use std::f64::consts::SQRT_2;
+
 use exn::bail;
 
 use super::Accepted;
@@ -256,7 +258,7 @@ impl<'a> Driver<'a> {
             // agree to within the noise of two independent price levels.
             // Selection noise is recorded only for candidates. Each other
             // window still has uncertainty from its two parity estimates.
-            let floor = self.tick * std::f64::consts::SQRT_2;
+            let floor = self.tick * SQRT_2;
             let all_windows = long
                 .then(|| forward_drift(at, None))
                 .flatten()

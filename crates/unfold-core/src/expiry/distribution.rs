@@ -1815,6 +1815,9 @@ fn invert_from<'a>(
 
 #[cfg(test)]
 mod tests {
+    use std::f64::consts::PI;
+    use std::iter;
+
     use super::Coordinate;
     use super::PowerWing;
     use super::Ratio;
@@ -1833,7 +1836,7 @@ mod tests {
         let left = at(f64::from_bits(edge.to_bits() - 1))?;
         let right = at(edge)?;
         let expected = 1. - (-0.5_f64).exp() * 1.25_f64.sqrt()
-            + (std::f64::consts::PI / 8.).sqrt()
+            + (PI / 8.).sqrt()
                 * 2_f64.exp()
                 * (libm::erfc(2_f64.sqrt()) - libm::erfc(2.5_f64.sqrt()));
         approx::assert_relative_eq!(left, right, epsilon = 0., max_relative = 1e-14);
@@ -1866,7 +1869,7 @@ mod tests {
         let mass = -(-1_f64).exp_m1();
         assert_eq!(piece.mass(), mass);
         for p in [0.25, 0.75] {
-            let root = invert(std::iter::once(Segment::displayed(piece)), mass, p).unwrap();
+            let root = invert(iter::once(Segment::displayed(piece)), mass, p).unwrap();
             let y = root.output(Coordinate::LogMoneyness, 1.);
             let expected = 1. + (-(1. - p) * mass).ln_1p();
             assert!((y * wing.k - expected).abs() < 1e-15);

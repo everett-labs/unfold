@@ -15,6 +15,7 @@
 use super::super::tests::spot;
 use super::*;
 use crate::american::TerminalPrices;
+use crate::black::black_price;
 use crate::engine::SolverStatus;
 use crate::spline_qp::SplineConfig;
 use crate::spline_qp::direct::prepare;
@@ -475,7 +476,7 @@ fn warm_probe_path_never_crashes_with_invalid_input_on_steep_wings() -> Result<(
             for i in 0..95 {
                 let k = 60. + f64::from(i);
                 for kind in [OptionKind::Call, OptionKind::Put] {
-                    let v = crate::black::black_price(kind, f, k, t, 0.12, d);
+                    let v = black_price(kind, f, k, t, 0.12, d);
                     let quote = if kind == OptionKind::Call {
                         crate::Quote::call
                     } else {

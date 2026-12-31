@@ -29,6 +29,7 @@ use crate::error::ResultContextExt;
 use crate::expiry::CalendarPricers;
 use crate::expiry::Expiry;
 use crate::expiry::resolve_density;
+use crate::spline_qp::Curve;
 use crate::spline_qp::Surface;
 use crate::spline_qp::stationary;
 use crate::spline_qp::violations;
@@ -256,7 +257,7 @@ pub(crate) struct CurveMeasurement {
     pub mean: f64,
 }
 
-pub(crate) fn measure_curve(curve: &crate::spline_qp::Curve) -> CurveMeasurement {
+pub(crate) fn measure_curve(curve: &Curve) -> CurveMeasurement {
     let mut all_finite = true;
     let mut join_price_error = 0.0_f64;
     let mut join_slope_error = 0.0_f64;

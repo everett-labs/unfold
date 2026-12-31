@@ -17,8 +17,11 @@ use super::DividendMode;
 use super::book;
 use super::book::Parity;
 use super::step;
+use crate::american::ExerciseTree;
+use crate::black::implied_s_from_time_value;
 use crate::carry::CarryConfig;
 use crate::carry::CarryCurve;
+use crate::carry::log_discount_between;
 use crate::chain::OptionKind;
 use crate::chain::PreparedChain;
 use crate::engine::FitConfig;
@@ -351,13 +354,7 @@ fn rejects_smooth_carry(
     }
     let t = chain.expiries[0].maturity;
     let max_discount = cfg.carry.discount_bounds(chain.spec, t, false).1;
-    let tree = crate::american::ExerciseTree::continuous_spot(
-        spot,
-        forward,
-        t,
-        0.,
-        cfg.american.min_tree_steps,
-    );
+    let tree = ExerciseTree::continuous_spot(spot, forward, t, 0., cfg.american.min_tree_steps);
     chain.pairs[0].iter().any(|pair| {
         let k = pair.strike;
         if k > forward {
@@ -369,7 +366,7 @@ fn rejects_smooth_carry(
             return false;
         };
         let time_value = p.bid.value() / (max_discount * forward);
-        let sigma = crate::black::implied_s_from_time_value(k / forward, time_value) / t.sqrt();
+        let sigma = implied_s_from_time_value(k / forward, time_value) / t.sqrt();
         // The call must be cheaper than smooth continuation even across
         // the executable spread and three ticks of combined quote noise.
         sigma.is_finite()
@@ -1053,7 +1050,7 @@ pub(super) fn spot_seed(
             continue;
         }
         let left_d = j.checked_sub(1).map_or(1.0, |i| base.d[i]);
-        let d_ex = crate::carry::log_discount_between(left_d, base.d[j], decl.weight).exp();
+        let d_ex = log_discount_between(left_d, base.d[j], decl.weight).exp();
         let pv_cap = CarryCurve::caps(base.times[j]).1 * base.s0;
         let raw_pv = cash_amount * d_ex;
         let pv_decl = if raw_pv.is_finite() {

@@ -18,6 +18,7 @@ pub mod harness;
 pub mod snapshot;
 pub mod spot;
 
+use std::error::Error;
 use std::f64::consts::SQRT_2;
 use std::fs;
 use std::path::Path;
@@ -30,7 +31,7 @@ use unfold_core::OptionChain;
 use unfold_core::OptionKind;
 
 /// Convenience result alias for integration tests that mix error types.
-pub type TestResult<T = ()> = std::result::Result<T, Box<dyn std::error::Error>>;
+pub type TestResult<T = ()> = Result<T, Box<dyn Error>>;
 
 /// Path to the workspace `fixtures/` directory.
 pub fn fixtures_dir() -> PathBuf {

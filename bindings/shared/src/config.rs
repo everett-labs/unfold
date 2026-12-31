@@ -15,6 +15,8 @@
 //! Deserialize partial records directly into the core's defaulted configuration.
 
 use serde::Deserialize;
+#[cfg(any(target_arch = "wasm32", test))]
+use serde::de::Error as DeError;
 use unfold_core::Engine;
 use unfold_core::Fit;
 use unfold_core::FitConfig;
@@ -119,9 +121,7 @@ struct Spline {
 fn count<'de, D: serde::Deserializer<'de>>(input: D) -> Result<usize, D::Error> {
     let value = f64::deserialize(input)?;
     if !(0.0..=u32::MAX as f64).contains(&value) || value.fract() != 0.0 {
-        return Err(serde::de::Error::custom(
-            "expected a nonnegative 32-bit integer",
-        ));
+        return Err(DeError::custom("expected a nonnegative 32-bit integer"));
     }
     Ok(value as usize)
 }

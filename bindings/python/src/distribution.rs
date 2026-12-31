@@ -14,6 +14,7 @@
 
 //! Coordinate views over an expiry's risk-neutral terminal distribution.
 
+use pyo3::exceptions::PyTypeError;
 use pyo3::prelude::*;
 use unfold_bindings::Coordinate;
 use unfold_bindings::Restriction;
@@ -35,7 +36,7 @@ pub(crate) struct Moments {
 fn grid(values: &Bound<'_, PyAny>, name: &str) -> PyResult<Vec<f64>> {
     if let Some(ndim) = values.getattr_opt("ndim")? {
         if !ndim.eq(1)? {
-            return Err(pyo3::exceptions::PyTypeError::new_err(format!(
+            return Err(PyTypeError::new_err(format!(
                 "{name} must be one-dimensional"
             )));
         }

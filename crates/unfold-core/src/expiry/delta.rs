@@ -14,6 +14,9 @@
 
 //! Invert signed Black delta by matching OTM prices at fixed d1.
 
+use std::f64::consts::FRAC_1_SQRT_2;
+use std::f64::consts::PI;
+
 use exn::bail;
 
 use super::Mixture;
@@ -26,6 +29,7 @@ use crate::Result;
 use crate::UnfoldError;
 use crate::black;
 use crate::spline_qp::Curve;
+use crate::validation::positive;
 
 /// Basis for Delta queries, Black Greeks, and sticky-moneyness surface Greeks.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, serde::Serialize, serde::Deserialize)]
@@ -72,7 +76,7 @@ impl DeltaBasis {
         let Some(m) = m else {
             bail!(UnfoldError::invalid_input("unsupported delta basis"));
         };
-        crate::validation::positive("delta multiplier", m)?;
+        positive("delta multiplier", m)?;
         Ok(m)
     }
 }
@@ -216,8 +220,7 @@ impl<'a> Mixture<'a> {
 // Keep the normal term and its derivatives in logs: both the normal and
 // the analytic wing can underflow at the same strike.
 fn log_normal(q: f64) -> f64 {
-    let mills =
-        (std::f64::consts::PI / 2.).sqrt() * black::erfcx(q * std::f64::consts::FRAC_1_SQRT_2);
+    let mills = (PI / 2.).sqrt() * black::erfcx(q * FRAC_1_SQRT_2);
     black::norm_pdf(0.).ln() - 0.5 * q * q - q.ln() + (-q * mills).ln_1p()
 }
 
