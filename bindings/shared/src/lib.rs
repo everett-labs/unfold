@@ -14,6 +14,8 @@
 
 //! Shared conversions for the local bindings. No interpreter or Wasm runtime required.
 
+#![cfg_attr(not(test), deny(clippy::panic, clippy::todo, clippy::unimplemented))]
+
 mod carry;
 mod config;
 mod error;

@@ -59,7 +59,7 @@ pub(crate) fn interp_clamped_by(
 
 /// Piecewise cubic Hermite interpolant with a shared slope at each knot.
 #[derive(Debug, Clone)]
-pub struct Pchip {
+pub(crate) struct Pchip {
     x: Vec<f64>,
     y: Vec<f64>,
     d: Vec<f64>,
@@ -67,25 +67,31 @@ pub struct Pchip {
 
 impl Pchip {
     /// Construct a shape-preserving PCHIP interpolator on strictly increasing knots `x`.
-    pub fn new(x: Vec<f64>, y: Vec<f64>) -> Self {
+    pub(crate) fn try_new(points: impl IntoIterator<Item = (f64, f64)>) -> Option<Self> {
+        let (x, y): (Vec<_>, Vec<_>) = points.into_iter().unzip();
         let n = x.len();
-        assert_eq!(n, y.len());
-        assert!(n >= 2);
-
-        if n == 2 {
-            let slope = (y[1] - y[0]) / (x[1] - x[0]).max(1e-18);
-            return Self {
-                x,
-                y,
-                d: vec![slope, slope],
-            };
+        if n < 2 || !x.iter().chain(&y).all(|v| v.is_finite()) {
+            return None;
         }
 
         let mut h = vec![0.0; n - 1];
         let mut delta = vec![0.0; n - 1];
         for i in 0..(n - 1) {
             h[i] = x[i + 1] - x[i];
-            delta[i] = (y[i + 1] - y[i]) / h[i].max(1e-18);
+            if !(h[i] > 0.0 && h[i].is_finite()) {
+                return None;
+            }
+            delta[i] = (y[i + 1] - y[i]) / h[i];
+            if !delta[i].is_finite() {
+                return None;
+            }
+        }
+        if n == 2 {
+            return Some(Self {
+                x,
+                y,
+                d: vec![delta[0]; 2],
+            });
         }
 
         // A local extremum needs a horizontal tangent. Between secants of
@@ -102,12 +108,7 @@ impl Pchip {
         d[0] = edge_slope(h[0], h[1], delta[0], delta[1]);
         d[n - 1] = edge_slope(h[n - 2], h[n - 3], delta[n - 2], delta[n - 3]);
 
-        Self { x, y, d }
-    }
-
-    pub(crate) fn is_finite(&self) -> bool {
-        let mut values = self.x.iter().chain(&self.y).chain(&self.d);
-        values.all(|v| v.is_finite())
+        d.iter().all(|v| v.is_finite()).then_some(Self { x, y, d })
     }
 
     pub(crate) fn values(&self) -> &[f64] {
@@ -115,7 +116,7 @@ impl Pchip {
     }
 
     /// Beyond the knot range, continue the first or last cubic segment.
-    pub fn eval(&self, xq: f64) -> f64 {
+    pub(crate) fn eval(&self, xq: f64) -> f64 {
         let i = self
             .x
             .partition_point(|&x| x <= xq)
@@ -136,6 +137,9 @@ impl Pchip {
 /// Limit the one-sided quadratic estimate to preserve the end interval's shape.
 fn edge_slope(h0: f64, h1: f64, m0: f64, m1: f64) -> f64 {
     let mut d = ((2.0 * h0 + h1) * m0 - h0 * m1) / (h0 + h1);
+    if !d.is_finite() {
+        return d;
+    }
     if d.signum() != m0.signum() {
         d = 0.0;
     } else if m0.signum() != m1.signum() && d.abs() > (3.0 * m0).abs() {
@@ -154,7 +158,7 @@ mod tests {
     fn linear_and_cubic_extensions_have_different_endpoint_rules() {
         let times = [0.0, 0.5, 1.0];
         let levels = [1.0, 2.0, 3.0];
-        let cubic = Pchip::new(times.to_vec(), levels.to_vec());
+        let cubic = Pchip::try_new(times.into_iter().zip(levels)).expect("valid knots");
         assert_eq!(interp_clamped(0.25, &times, &levels), 1.5);
         assert_eq!(cubic.eval(0.25), 1.5);
         assert_eq!(interp_clamped(1.5, &times, &levels), 3.0);
@@ -170,7 +174,7 @@ mod tests {
             // A steep middle segment must not bend the flat start or overshoot the end.
             [0.0, 0.0, 4.0, 3.75],
         ] {
-            let curve = Pchip::new(x.to_vec(), y.to_vec());
+            let curve = Pchip::try_new(x.into_iter().zip(y)).expect("valid knots");
             for i in 0..3 {
                 let mut prev = y[i];
                 let end = y[i + 1];
@@ -199,8 +203,37 @@ mod tests {
 
     #[test]
     fn two_knots_define_a_straight_line() {
-        let line = Pchip::new(vec![1.0, 3.0], vec![5.0, 1.0]);
+        let line = Pchip::try_new([(1.0, 5.0), (3.0, 1.0)]).expect("valid knots");
         assert_eq!(line.eval(1.5), 4.0);
         assert_eq!(line.eval(4.0), -1.0);
+    }
+
+    #[test]
+    fn pchip_uses_the_actual_spacing_of_close_knots() {
+        let line = Pchip::try_new([(0.0, 0.0), (1e-20, 1.0)]).expect("distinct knots");
+        assert_abs_diff_eq!(line.eval(2.5e-21), 0.25, epsilon = 1e-15);
+    }
+
+    #[test]
+    fn pchip_requires_at_least_two_strictly_increasing_knots() {
+        assert!(Pchip::try_new([]).is_none());
+        assert!(Pchip::try_new([(0.0, 1.0)]).is_none());
+        assert!(Pchip::try_new([(0.0, 1.0), (0.0, 2.0)]).is_none());
+        assert!(Pchip::try_new([(1.0, 1.0), (0.0, 2.0)]).is_none());
+    }
+
+    #[test]
+    fn pchip_rejects_non_finite_coordinates_spacings_and_slopes() {
+        for v in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+            assert!(Pchip::try_new([(0.0, 0.0), (v, 1.0)]).is_none());
+            assert!(Pchip::try_new([(0.0, v), (1.0, 1.0)]).is_none());
+        }
+        assert!(Pchip::try_new([(-f64::MAX, 0.0), (f64::MAX, 1.0)]).is_none());
+        assert!(Pchip::try_new([(0.0, 0.0), (0.5, f64::MAX)]).is_none());
+        // Both secants are finite, but the one-sided slope overflows.
+        assert!(Pchip::try_new([(0.0, 0.0), (1.0, f64::MAX), (2.0, 0.0)]).is_none());
+        // Both products at the left endpoint overflow, giving infinity minus infinity.
+        let points = [(0.0, -1e308), (4.0, 0.0), (5.0, 5e307), (6.0, 5e307)];
+        assert!(Pchip::try_new(points).is_none());
     }
 }

@@ -45,11 +45,10 @@ impl DeliveryGrid {
     pub(super) fn build<'a>(
         chain: &'a PreparedChain<'_>,
         group: DeliverySlice<'a, ExpiryObservations>,
-        ticks: DeliverySlice<'a, f64>,
+        ticks: &'a [f64],
         cfg: &SplineConfig,
         carry: &crate::carry::CarryCurve,
     ) -> Result<impl Iterator<Item = Result<(usize, Grid, f64)>> + use<'a>> {
-        assert!(std::ptr::eq(group.group(), ticks.group()));
         // Extend the body only outward with maturity. A later wide expiry
         // must not spend an earlier expiry's knot budget on empty wings.
         let mut members: Vec<Self> = Vec::with_capacity(group.len());
@@ -78,14 +77,16 @@ impl DeliveryGrid {
 
         // Width estimation guarantees a usable midpoint in every delivery.
         // Empty maturities borrow only their own delivery's finest tick.
-        let finest_tick = ticks
+        let finest_tick = group
             .iter()
-            .map(|(_, &tick)| tick)
+            .map(|(index, _)| ticks[index])
             .fold(f64::INFINITY, f64::min);
         let max_intervals = cfg.max_intervals;
         let shared_tree = carry.shares_futures_tree(group.group());
-        Ok(group.iter().zip(ticks.iter()).zip(members).map(
-            move |(((index, expiry), (_, &tick)), member)| {
+        Ok(group
+            .iter()
+            .zip(members)
+            .map(move |((index, expiry), member)| {
                 let input_index = chain.expiries[index].input_index;
                 let grid = member
                     .grid(input_index, expiry, max_intervals, shared_tree)
@@ -93,11 +94,10 @@ impl DeliveryGrid {
                 let tick = if expiry.rows.is_empty() {
                     finest_tick
                 } else {
-                    tick
+                    ticks[index]
                 };
                 Ok((index, grid, tick))
-            },
-        ))
+            }))
     }
 
     fn estimate(
@@ -166,10 +166,11 @@ impl DeliveryGrid {
         } else {
             knots
         };
-        if knots[0] <= 0.
-            || !knots.last().unwrap().is_finite()
-            || !knots.windows(2).all(|p| p[0] < p[1])
-        {
+        let spans_atm = matches!(
+            (knots.first(), knots.last()),
+            (Some(&first), Some(&last)) if first > 0. && first < 1. && 1. < last && last.is_finite()
+        );
+        if knots.len() < 5 || !spans_atm || !knots.windows(2).all(|p| p[0] < p[1]) {
             bail!(UnfoldError::invalid_input(format!(
                 "unresolved spline intervals at expiry {input_index}"
             )));

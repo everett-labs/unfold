@@ -999,15 +999,11 @@ impl PreparedChain<'_> {
     }
 
     /// Compact a delivery's row indices without losing original error indices.
-    pub(crate) fn delivery_block(&self, members: &[usize]) -> Self {
-        assert!(
-            !members.is_empty(),
-            "delivery_block requires at least one expiry"
-        );
+    pub(crate) fn delivery_block(&self, group: &DeliveryGroup) -> Self {
         let mut rows = vec![];
         let mut pairs = vec![];
         let mut expiries = vec![];
-        for &j in members {
+        for &j in group.expiries() {
             let e = &self.expiries[j];
             let start = rows.len();
             let index = |i| start + (i - e.rows.start);
@@ -1183,8 +1179,10 @@ mod tests {
         });
         let input = OptionChain::new(spec, 0.01, books.into());
         let chain = input.prepare()?;
-        for (members, indices) in [([0, 2], [1, 2]), ([1, 3], [3, 0])] {
-            let block = chain.delivery_block(&members);
+        let groups = chain.calendar.groups();
+        assert_eq!(groups.len(), 2);
+        for (group, indices) in groups.iter().zip([[1, 2], [3, 0]]) {
+            let block = chain.delivery_block(group);
             assert_eq!(block.rows.len(), 6);
             assert_eq!(block.calendar.groups().len(), 1);
             assert_eq!(block.calendar.group_of(0).expiries(), &[0, 1]);

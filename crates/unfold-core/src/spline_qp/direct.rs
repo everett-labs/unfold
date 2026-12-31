@@ -195,8 +195,7 @@ pub(crate) fn fit(
             cash_policy,
             cuts,
         )?;
-        fit.surface.quoted_strike_ranges =
-            quotes::listed_ranges(fit.surface.carry(), listed, selection);
+        fit.surface.set_listed_ranges(listed);
         return Ok((fit.surface, fit.status, fit.cache, passes));
     }
     let groups = chain.calendar.groups();
@@ -226,8 +225,7 @@ pub(crate) fn fit(
             cuts,
             make,
         )?;
-        fit.surface.quoted_strike_ranges =
-            quotes::listed_ranges(fit.surface.carry(), listed, selection);
+        fit.surface.set_listed_ranges(listed);
         return Ok((fit.surface, fit.status, fit.cache, passes));
     }
 
@@ -298,7 +296,7 @@ fn fit_deliveries(
                 propagate_bounds(&mut bounds);
             }
         }
-        let local = chain.delivery_block(indices);
+        let local = chain.delivery_block(group);
         let initial = raw.delivery_block(&local, indices);
         let select = indices.iter().map(|&j| selection[j]).collect::<Vec<_>>();
         let limits: Vec<(f64, f64)> = indices.iter().map(|&j| bounds[j]).collect();
@@ -409,7 +407,7 @@ fn fit_deliveries(
                 continue;
             }
             let group = chain.calendar.group(delivery.group);
-            let local = listed.delivery_block(group.expiries());
+            let local = listed.delivery_block(group);
             let check = audit_american_calendar(
                 &delivery.fit.surface,
                 Some(&local),
@@ -451,21 +449,18 @@ fn fit_deliveries(
         }
         cache.extend_delivery(indices, fit.cache);
         let sol = fit.surface.into_solution();
-        for (&j, slice) in indices.iter().zip(sol.curves.into_iter().zip(sol.widths)) {
+        for (&j, slice) in indices.iter().zip(sol.slices) {
             slices[j] = Some(slice);
         }
     }
     let carry = raw.trial(chain, raw.s0, f, d, vec![])?;
-    let (curves, widths) = slices
+    let slices = slices
         .into_iter()
         .map(|s| s.expect("every expiry belongs to a delivery"))
-        .unzip();
-    let out = SplineSolution {
-        curves,
-        widths,
-        quoted_strike_ranges: quotes::listed_ranges(&carry, listed, selection),
-    };
-    Ok((make(out, carry), status, cache, passes))
+        .collect();
+    let mut surface = make(SplineSolution { slices }, carry);
+    surface.set_listed_ranges(listed);
+    Ok((surface, status, cache, passes))
 }
 
 // Measure an expiry's discount-rate Fisher information strictly from strike spans

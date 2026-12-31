@@ -629,7 +629,7 @@ fn check_step(case: StepCase) -> Result<()> {
         // A convex spline with zero call value beyond 1.08 forwards.
         let mut qp = Qp::default();
         let basis = Basis::new(&mut qp, vec![0.92, 0.96, 1., 1.04, 1.08], 2., 2.);
-        solution.curves[0] = basis.solve(&vec![0.; qp.num_vars()]);
+        solution.slices[0].curve = basis.solve(&vec![0.; qp.num_vars()]);
         carry.d[0]
     } else if mixed {
         0.59

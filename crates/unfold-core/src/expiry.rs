@@ -334,7 +334,7 @@ impl<'a> Expiry<'a> {
     /// One-sided bounds do not extend the range. A single strike gives equal
     /// endpoints. Returns `None` if no selected quote has both a bid and an ask.
     pub fn quoted_strike_range(&self) -> Option<(f64, f64)> {
-        self.surface.quoted_strike_ranges[self.index]
+        self.surface.quoted_strike_range(self.index)
     }
 
     /// Risk-neutral distribution of the terminal price at this expiry.

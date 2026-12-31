@@ -21,6 +21,7 @@ use unfold_core::ContractSpec;
 use unfold_core::DeclaredDividend;
 use unfold_core::DividendPolicy;
 use unfold_core::Engine;
+use unfold_core::ErrorKind;
 use unfold_core::ExerciseStyle::American;
 use unfold_core::ExerciseStyle::European;
 use unfold_core::ExpiryQuotes;
@@ -340,6 +341,177 @@ fn adversarial_query_probes_never_panic() {
             assert_invalid(interpolated, &ctx);
         }
     }
+}
+
+#[test]
+fn close_maturities_reject_tiny_gaps_and_interpolate_above_tolerance() {
+    let (mut rng, ctx) = case(Stream::Magnitudes, 1);
+    let spec = ContractSpec::linear_spot(European);
+    let config = FitConfig::default();
+    let t0 = 0.25;
+    let t1 = t0 + 2e-12;
+    let params = SynthParams::new(spec, vec![t0, 0.5, 0.75]);
+    let base = build_synthetic_chain(&params, &mut rng).chain;
+    let fit = checked(unfold_with(&base, &config), &ctx);
+    // Flat carry stays consistent even when the first maturity is subnormal.
+    let mut valid = checked(serde_json::to_value(fit.surface.to_snapshot()), &ctx);
+    let spot = valid["spot"].clone();
+    for row in valid["expiries"].as_array_mut().expect(&ctx) {
+        row["forward"] = spot.clone();
+        row["prepaid_forward"] = spot.clone();
+        row["discount_factor"] = json!(1.);
+        row["dividend_pv_step"] = json!(0.);
+    }
+    let restore = |first: f64, second: f64, ctx: &str| {
+        let mut payload = valid.clone();
+        payload["expiries"][0]["maturity"] = json!(first);
+        payload["expiries"][1]["maturity"] = json!(second);
+        Surface::from_snapshot(checked(serde_json::from_value(payload), ctx))
+    };
+
+    let params = SynthParams::new(spec, vec![t0, t1]);
+    let chain = build_synthetic_chain(&params, &mut rng).chain;
+    assert!(
+        check_adversarial_fit(&chain, &config, &ctx),
+        "{ctx} expected close-maturity fit to succeed"
+    );
+
+    let reject = |first: f64, second: f64| {
+        let ctx = format!("{ctx} first={first:e} second={second:e}");
+        let mut invalid = chain.clone();
+        invalid.expiries[0].maturity = first;
+        invalid.expiries[1].maturity = second;
+        assert_invalid(unfold_with(&invalid, &config), &ctx);
+        assert_invalid(restore(first, second, &ctx), &ctx);
+    };
+    reject(t0, t0 + 5e-13);
+    // Start at the gap itself so even the smallest pair has distinct dates.
+    for gap in [1e-12, 1e-20, 1e-308, f64::from_bits(1)] {
+        reject(gap, 2. * gap);
+    }
+
+    let surface = checked(restore(t0, t1, &ctx), &ctx);
+    let mid = t0.midpoint(t1);
+    let expiry = checked(surface.interpolate_expiry(mid), &ctx);
+    assert_eq!(expiry.maturity(), mid, "{ctx}");
+    let forward = expiry.forward();
+    let discount = expiry.discount_factor().expect(&ctx);
+    assert!(
+        forward.is_finite() && forward > 0.,
+        "{ctx} forward={forward}"
+    );
+    assert!(
+        discount.is_finite() && discount > 0.,
+        "{ctx} discount={discount}"
+    );
+
+    // A genuine blend must have strictly intermediate ATM total variance.
+    let [lo, hi] = [0, 1].map(|i| {
+        surface
+            .expiry(i)
+            .expect(&ctx)
+            .atm_total_variance()
+            .expect(&ctx)
+    });
+    let variance = checked(expiry.atm_total_variance(), &ctx).expect(&ctx);
+    assert!(
+        lo < variance && variance < hi,
+        "{ctx} variance={variance} endpoints={lo},{hi}"
+    );
+
+    let dist = expiry.distribution();
+    let mut previous = (0., discount * forward, 1.);
+    for ratio in [0.8, 1., 1.2] {
+        let k = ratio * forward;
+        let ctx = format!("{ctx} T={mid} K={k}");
+        let call = checked(expiry.european_price(Call, k), &ctx);
+        let put = checked(expiry.european_price(Put, k), &ctx);
+        let parity = discount * (forward - k);
+        let tol = 1e-12 * forward * discount;
+        assert!(
+            (0.0..=discount * forward).contains(&call)
+                && (0.0..=discount * k).contains(&put)
+                && (call - put - parity).abs() <= tol,
+            "{ctx} call={call} put={put} parity={parity}"
+        );
+        // A call spread per unit strike lies between the two discounted digitals.
+        let (prev_k, prev_call, prev_above) = previous;
+        let spread = (prev_call - call) / (discount * (k - prev_k));
+        let cdf = dist.cdf(k);
+        let above = dist.prob_above(k);
+        assert!(
+            (0.0..=1.).contains(&cdf)
+                && (0.0..=1.).contains(&above)
+                && (above..=prev_above).contains(&spread)
+                && (cdf + above - 1.).abs() <= 1e-12,
+            "{ctx} cdf={cdf} above={above} spread={spread} previous={previous:?}"
+        );
+        previous = (k, call, above);
+    }
+}
+
+#[test]
+fn extreme_strike_ratios_preserve_invariants() {
+    // A public forward fixes K/F even for adjacent floating-point strikes.
+    let chain = |forward, left, right, bid, ask| {
+        let quotes = vec![
+            Quote::put(left, bid, ask),
+            Quote::put(forward, 0.049, 0.051),
+            Quote::call(forward, 0.049, 0.051),
+            Quote::call(right, bid, ask),
+        ];
+        let mut expiry = ExpiryQuotes::new(0.25, quotes);
+        expiry.public_forward = Some(forward);
+        OptionChain::new(ContractSpec::inverse_spot(), 1e-4, vec![expiry])
+    };
+    let wide_ctx = "left=1e-6 right=1e6";
+    let wide = chain(1., 1e-6, 1e6, 1e-8, 1e-7);
+    let mut wide_solved = false;
+    let mut coarse = FitConfig::default();
+    coarse.spline.max_intervals = 8;
+    for config in [FitConfig::default(), coarse] {
+        let ctx = format!("max_intervals={}", config.spline.max_intervals);
+        // K/F rounds to zero on the left, or the right tail overflows beyond K/F.
+        for (forward, wing) in [
+            (2., Quote::put(f64::from_bits(1), 1e-8, 1e-7)),
+            (1., Quote::call(f64::MAX, 1e-8, 1e-7)),
+        ] {
+            let ctx = format!("{ctx} F={forward} K={:e}", wing.strike);
+            let mut chain = chain(forward, 0.8 * forward, 1.2 * forward, 1e-3, 2e-3);
+            assert!(
+                check_adversarial_fit(&chain, &config, &ctx),
+                "{ctx} expected baseline fit to succeed before adding wing"
+            );
+            chain.expiries[0].quotes.push(wing);
+            checked(chain.validate(), &ctx);
+            assert_invalid(unfold_with(&chain, &config), &ctx);
+        }
+
+        // Both joins are representable here, but the solve can be singular.
+        let pair = chain(1., 1e-300, 1e300, 1e-8, 1e-7);
+        checked(pair.validate(), &ctx);
+        match unfold_with(&pair, &config) {
+            Ok(fit) => assert_fit_invariants(&pair, &config, &fit, false, &ctx),
+            Err(err) => assert!(
+                matches!(
+                    err.kind(),
+                    ErrorKind::InvalidInput | ErrorKind::SolverFailure
+                ),
+                "{ctx} left=1e-300 right=1e300 {err:?}"
+            ),
+        }
+
+        for gap in [1e-12, f64::EPSILON] {
+            let tight = chain(1., 1. - gap, 1. + gap, 0.049, 0.051);
+            let ctx = format!("{ctx} gap={gap:e}");
+            assert!(
+                check_adversarial_fit(&tight, &config, &ctx),
+                "{ctx} expected tight-strike fit to succeed"
+            );
+        }
+        wide_solved |= check_adversarial_fit(&wide, &config, &format!("{ctx} {wide_ctx}"));
+    }
+    assert!(wide_solved, "{wide_ctx} failed at both grid sizes");
 }
 
 #[test]
