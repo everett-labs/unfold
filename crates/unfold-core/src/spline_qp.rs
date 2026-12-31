@@ -55,14 +55,16 @@ use crate::spline_qp::quotes::SparseSmoothing;
 use crate::spline_qp::quotes::expand_outside;
 use crate::spline_qp::quotes::weights;
 use crate::spline_qp::spline::Basis;
+use crate::validation::non_negative;
+use crate::validation::positive;
+
+pub use crate::spline_qp::surface::Surface;
+pub use crate::spline_qp::surface::snapshot::SurfaceSnapshot;
+
 pub(crate) use crate::spline_qp::spline::Curve;
 pub(crate) use crate::spline_qp::spline::stationary;
 pub(crate) use crate::spline_qp::spline::violations;
-pub use crate::spline_qp::surface::Surface;
 pub(crate) use crate::spline_qp::surface::snapshot::ExpirySnapshot;
-pub use crate::spline_qp::surface::snapshot::SurfaceSnapshot;
-use crate::validation::non_negative;
-use crate::validation::positive;
 
 const GAP: f64 = 1e-8;
 const LOGNORMAL: f64 = 0.002;

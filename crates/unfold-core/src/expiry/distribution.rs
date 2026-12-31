@@ -38,17 +38,18 @@ use crate::expiry::Expiry;
 use crate::expiry::Mixture;
 use crate::expiry::Ratio;
 use crate::expiry::Source;
-pub use crate::expiry::distribution::expectation::ExpectationEstimate;
-pub use crate::expiry::distribution::expectation::ExpectationOptions;
 use crate::expiry::distribution::integration::Center;
-pub use crate::expiry::distribution::statistics::Moments;
-pub use crate::expiry::distribution::variance::ModelFreeVariance;
-pub use crate::expiry::distribution::variance::VarianceBreakdown;
 use crate::expiry::greeks::DualGreeks;
 use crate::expiry::greeks::StickyScale;
 use crate::expiry::greeks::StrikeScale;
 use crate::expiry::greeks::SurfaceGreeks;
 use crate::expiry::greeks::check_resolved;
+
+pub use crate::expiry::distribution::expectation::ExpectationEstimate;
+pub use crate::expiry::distribution::expectation::ExpectationOptions;
+pub use crate::expiry::distribution::statistics::Moments;
+pub use crate::expiry::distribution::variance::ModelFreeVariance;
+pub use crate::expiry::distribution::variance::VarianceBreakdown;
 
 /// Differentiation amplifies small price errors. Use the same boundary
 /// as the shape audit for knot densities, before any interpolation or

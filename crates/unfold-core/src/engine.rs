@@ -34,6 +34,15 @@ use crate::chain::OptionKind;
 use crate::chain::PreparedChain;
 use crate::engine::calibration::Calibrated;
 use crate::engine::calibration::Calibration;
+use crate::error::Result;
+use crate::error::ResultContextExt;
+use crate::error::UnfoldError;
+use crate::expiry::CalendarPricers;
+use crate::spline_qp::SplineConfig;
+use crate::spline_qp::Surface;
+use crate::spline_qp::direct::CashPolicy;
+use crate::validation::non_negative;
+
 pub use crate::engine::confidence::CalibrationConfidence;
 pub use crate::engine::confidence::ConfidenceLevel;
 pub use crate::engine::confidence::ConfidenceReason;
@@ -43,14 +52,6 @@ pub use crate::engine::diagnostics::Diagnostics;
 pub use crate::engine::diagnostics::QuoteFitMetrics;
 pub use crate::engine::diagnostics::SolverStatus;
 pub use crate::engine::diagnostics::Timing;
-use crate::error::Result;
-use crate::error::ResultContextExt;
-use crate::error::UnfoldError;
-use crate::expiry::CalendarPricers;
-use crate::spline_qp::SplineConfig;
-use crate::spline_qp::Surface;
-use crate::spline_qp::direct::CashPolicy;
-use crate::validation::non_negative;
 
 /// Which quotes to use for surface calibration and quote-fit metrics.
 ///

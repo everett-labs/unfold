@@ -41,15 +41,16 @@ use crate::spline_qp::Probe;
 use crate::spline_qp::SplineConfig;
 use crate::spline_qp::SplineSolution;
 use crate::spline_qp::Surface;
-pub(super) use crate::spline_qp::direct::book::contrast;
-pub(crate) use crate::spline_qp::direct::book::contrast_scores;
-pub(crate) use crate::spline_qp::direct::book::prepare;
 use crate::spline_qp::direct::seed::SpotAnchor;
-pub(crate) use crate::spline_qp::direct::seed::supported_term;
 use crate::spline_qp::qp::PredictorPolicy;
 use crate::spline_qp::quotes::Smoothing;
 use crate::spline_qp::quotes::selected_rows;
 use crate::statistics::median;
+
+pub(super) use crate::spline_qp::direct::book::contrast;
+pub(crate) use crate::spline_qp::direct::book::contrast_scores;
+pub(crate) use crate::spline_qp::direct::book::prepare;
+pub(crate) use crate::spline_qp::direct::seed::supported_term;
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub(crate) enum CashPolicy {

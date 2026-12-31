@@ -30,26 +30,28 @@ use crate::chain::OptionKind;
 use crate::chain::PreparedExpiry;
 use crate::error::Result;
 use crate::error::UnfoldError;
+use crate::prices::NormalizedCall;
+use crate::spline_qp::Surface;
+use crate::validation::non_negative;
+use crate::validation::positive;
+
 pub use crate::expiry::delta::DeltaBasis;
 pub use crate::expiry::delta::DeltaPoint;
-pub(crate) use crate::expiry::distribution::Cumulative;
 pub use crate::expiry::distribution::Distribution;
 pub use crate::expiry::distribution::ExpectationEstimate;
 pub use crate::expiry::distribution::ExpectationOptions;
 pub use crate::expiry::distribution::ModelFreeVariance;
 pub use crate::expiry::distribution::Moments;
 pub use crate::expiry::distribution::VarianceBreakdown;
-pub(crate) use crate::expiry::distribution::resolve_density;
 pub use crate::expiry::greeks::BlackGreeks;
 pub use crate::expiry::greeks::DualGreeks;
 pub use crate::expiry::greeks::SurfaceGreeks;
+pub use crate::expiry::pricer::Pricer;
+
+pub(crate) use crate::expiry::distribution::Cumulative;
+pub(crate) use crate::expiry::distribution::resolve_density;
 pub(crate) use crate::expiry::pricer::CalendarPrice;
 pub(crate) use crate::expiry::pricer::CalendarPricers;
-pub use crate::expiry::pricer::Pricer;
-use crate::prices::NormalizedCall;
-use crate::spline_qp::Surface;
-use crate::validation::non_negative;
-use crate::validation::positive;
 
 /// Terminal price divided by the forward, independent of the active coordinate.
 #[derive(Clone, Copy, Debug, PartialEq, PartialOrd)]
