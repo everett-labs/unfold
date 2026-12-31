@@ -55,6 +55,7 @@ pub(super) struct WalkInput<'a> {
     pub scope: SourceScope,
     pub module_path: Vec<String>,
     pub crate_modules: &'a BTreeSet<Vec<String>>,
+    pub source: &'a str,
     pub rules: &'a [&'a dyn Rule],
 }
 
@@ -68,6 +69,7 @@ pub(super) fn walk_file(file: &File, input: WalkInput<'_>, diagnostics: &mut Dia
             .any(|rule| rule.applies_to(SourceScope::Test)),
         module_path: input.module_path,
         crate_modules: input.crate_modules,
+        source: input.source,
         rules: input.rules,
         diagnostics,
     }
@@ -80,6 +82,7 @@ struct AstWalker<'a, 'b> {
     has_test_rules: bool,
     module_path: Vec<String>,
     crate_modules: &'a BTreeSet<Vec<String>>,
+    source: &'a str,
     rules: &'a [&'a dyn Rule],
     diagnostics: &'a mut Diagnostics<'b>,
 }
@@ -95,6 +98,21 @@ impl AstWalker<'_, '_> {
             self.scope = SourceScope::Production;
         } else {
             visit_node(self);
+        }
+    }
+
+    fn check_items(&mut self, items: &[Item]) {
+        let ctx = FileContext {
+            scope: self.scope,
+            in_block: self.in_block,
+            module_path: &self.module_path,
+            crate_modules: self.crate_modules,
+            source: self.source,
+        };
+        for rule in self.rules {
+            if rule.applies_to(ctx.scope) {
+                rule.check_items(items, &ctx, self.diagnostics);
+            }
         }
     }
 
@@ -159,7 +177,6 @@ macro_rules! visit_verbatim {
 
 impl<'ast> Visit<'ast> for AstWalker<'_, '_> {
     visit_cfg_nodes!(
-        visit_file(File),
         visit_field(Field),
         visit_variant(Variant),
         visit_arm(Arm),
@@ -183,6 +200,13 @@ impl<'ast> Visit<'ast> for AstWalker<'_, '_> {
         visit_type_param_bound(TypeParamBound),
     );
 
+    fn visit_file(&mut self, file: &'ast File) {
+        self.in_cfg_scope(&file.attrs, |this| {
+            this.check_items(&file.items);
+            visit::visit_file(this, file);
+        });
+    }
+
     fn visit_block(&mut self, block: &'ast Block) {
         let prev = self.in_block;
         self.in_block = true;
@@ -194,6 +218,9 @@ impl<'ast> Visit<'ast> for AstWalker<'_, '_> {
         let prev_in_block = self.in_block;
         self.in_block = false;
         self.module_path.push(item.ident.to_string());
+        if let Some((_, items)) = &item.content {
+            self.check_items(items);
+        }
         visit::visit_item_mod(self, item);
         self.module_path.pop();
         self.in_block = prev_in_block;
@@ -205,6 +232,7 @@ impl<'ast> Visit<'ast> for AstWalker<'_, '_> {
             in_block: self.in_block,
             module_path: &self.module_path,
             crate_modules: self.crate_modules,
+            source: self.source,
         };
         for rule in self.rules {
             if rule.applies_to(ctx.scope) {
@@ -220,6 +248,7 @@ impl<'ast> Visit<'ast> for AstWalker<'_, '_> {
             in_block: self.in_block,
             module_path: &self.module_path,
             crate_modules: self.crate_modules,
+            source: self.source,
         };
         for rule in self.rules {
             if rule.applies_to(ctx.scope) {

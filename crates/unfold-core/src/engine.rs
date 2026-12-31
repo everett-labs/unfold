@@ -20,15 +20,6 @@ mod diagnostics;
 
 use std::time::Instant;
 
-pub use confidence::CalibrationConfidence;
-pub use confidence::ConfidenceLevel;
-pub use confidence::ConfidenceReason;
-pub use confidence::CounterfactualSensitivity;
-pub use confidence::SuspectStrike;
-pub use diagnostics::Diagnostics;
-pub use diagnostics::QuoteFitMetrics;
-pub use diagnostics::SolverStatus;
-pub use diagnostics::Timing;
 use exn::bail;
 
 use crate::american::AmericanConfig;
@@ -51,6 +42,16 @@ use crate::spline_qp::SplineConfig;
 use crate::spline_qp::Surface;
 use crate::spline_qp::direct::CashPolicy;
 use crate::validation::non_negative;
+
+pub use crate::engine::confidence::CalibrationConfidence;
+pub use crate::engine::confidence::ConfidenceLevel;
+pub use crate::engine::confidence::ConfidenceReason;
+pub use crate::engine::confidence::CounterfactualSensitivity;
+pub use crate::engine::confidence::SuspectStrike;
+pub use crate::engine::diagnostics::Diagnostics;
+pub use crate::engine::diagnostics::QuoteFitMetrics;
+pub use crate::engine::diagnostics::SolverStatus;
+pub use crate::engine::diagnostics::Timing;
 
 /// Which quotes to use for surface calibration and quote-fit metrics.
 ///

@@ -30,12 +30,6 @@ use std::collections::HashSet;
 use std::collections::btree_map::Entry;
 
 use exn::bail;
-pub(crate) use spline::Curve;
-pub(crate) use spline::stationary;
-pub(crate) use spline::violations;
-pub use surface::Surface;
-pub(crate) use surface::snapshot::ExpirySnapshot;
-pub use surface::snapshot::SurfaceSnapshot;
 
 use crate::american::TerminalPrices;
 use crate::black::implied_s_from_time_value;
@@ -63,6 +57,14 @@ use crate::spline_qp::quotes::weights;
 use crate::spline_qp::spline::Basis;
 use crate::validation::non_negative;
 use crate::validation::positive;
+
+pub use crate::spline_qp::surface::Surface;
+pub use crate::spline_qp::surface::snapshot::SurfaceSnapshot;
+
+pub(crate) use crate::spline_qp::spline::Curve;
+pub(crate) use crate::spline_qp::spline::stationary;
+pub(crate) use crate::spline_qp::spline::violations;
+pub(crate) use crate::spline_qp::surface::snapshot::ExpirySnapshot;
 
 const GAP: f64 = 1e-8;
 const LOGNORMAL: f64 = 0.002;

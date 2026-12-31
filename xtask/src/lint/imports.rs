@@ -12,15 +12,23 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//! Policy enforcing canonical `crate::...` import paths:
+//! Policy enforcing canonical `crate::...` import paths and `use` grouping:
 //! - Production code must use `crate::...` rather than relative `super::` / `self::` paths or
-//!   unqualified private child-module imports.
-//! - Production code must not bare-import local modules (`use crate::foo::bar;`) or hide non-enum
-//!   `use` statements inside function/block bodies.
+//!   unqualified child-module imports (including `pub use`, `pub(crate) use`, and `pub(super) use`
+//!   re-exports).
+//! - Production code must not bare-import local modules in private or restricted `use` items (`use
+//!   crate::foo::bar;`, `pub(crate) use crate::foo::bar;`) or hide non-enum `use` statements inside
+//!   function/block bodies (`pub use crate::foo::bar;` public module re-exports remain allowed).
 //! - Test code may use `use super::*;` to access tested private items, but must use `crate::...`
 //!   for all other local imports and paths (no `super::super`).
+//! - Contiguous `use` runs must be grouped and blank-line separated by `(visibility, origin)`:
+//!   private `use`, then `pub use`, then restricted `pub(...) use`, each ordered `std`/`core`/
+//!   `alloc`, external crates, then local (`crate`/`super`/`self`).
+
+use std::cmp::Ordering;
 
 use proc_macro2::Span;
+use syn::Item;
 use syn::ItemUse;
 use syn::Path;
 use syn::UseTree;
@@ -31,12 +39,22 @@ use super::Diagnostics;
 use super::FileContext;
 use super::Rule;
 use super::SourceScope;
+use super::walk::is_test_only;
 
 pub(super) struct ImportPaths;
 
 impl Rule for ImportPaths {
     fn applies_to(&self, _scope: SourceScope) -> bool {
         true
+    }
+
+    fn check_items(
+        &self,
+        items: &[Item],
+        ctx: &FileContext<'_>,
+        diagnostics: &mut Diagnostics<'_>,
+    ) {
+        check_use_groups(items, ctx, diagnostics);
     }
 
     fn check_use(&self, item: &ItemUse, ctx: &FileContext<'_>, diagnostics: &mut Diagnostics<'_>) {
@@ -84,7 +102,7 @@ fn check_production_use(item: &ItemUse, ctx: &FileContext<'_>, diagnostics: &mut
         );
     }
 
-    let is_private = matches!(item.vis, Visibility::Inherited);
+    let is_public = matches!(item.vis, Visibility::Public(_));
     let mut leaves = Vec::new();
     flatten_use_tree(&item.tree, &mut Vec::new(), &mut leaves);
 
@@ -102,7 +120,7 @@ fn check_production_use(item: &ItemUse, ctx: &FileContext<'_>, diagnostics: &mut
                 "use `crate::...` instead of relative `self::...` import",
             ),
             "crate" => {
-                if is_private && !leaf.is_glob {
+                if !is_public && !leaf.is_glob {
                     let rel = &leaf.segments[1..];
                     if !rel.is_empty() && ctx.crate_modules.contains(rel) {
                         diagnostics.report(
@@ -116,7 +134,7 @@ fn check_production_use(item: &ItemUse, ctx: &FileContext<'_>, diagnostics: &mut
                 }
             }
             _ => {
-                if is_private && item.leading_colon.is_none() {
+                if item.leading_colon.is_none() {
                     let mut candidate = ctx.module_path.to_vec();
                     candidate.push(first.to_owned());
                     if ctx.crate_modules.contains(&candidate) {
@@ -179,6 +197,162 @@ fn is_local_enum_use(item: &ItemUse) -> bool {
             .is_some_and(|ch| ch.is_ascii_uppercase()),
         _ => false,
     }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+enum VisibilityGroup {
+    Private,
+    Public,
+    Restricted,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+enum OriginGroup {
+    Std,
+    External,
+    Local,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+struct ImportGroup {
+    visibility: VisibilityGroup,
+    origin: OriginGroup,
+}
+
+struct PrevUse {
+    group: ImportGroup,
+    end_line: usize,
+}
+
+fn check_use_groups(items: &[Item], ctx: &FileContext<'_>, diagnostics: &mut Diagnostics<'_>) {
+    let mut prev: Option<PrevUse> = None;
+
+    for item in items {
+        let Item::Use(item_use) = item else {
+            prev = None;
+            continue;
+        };
+        if ctx.scope == SourceScope::Production && is_test_only(&item_use.attrs) {
+            prev = None;
+            continue;
+        }
+
+        let origin = match item_origin_group(item_use) {
+            Ok(origin) => origin,
+            Err(span) => {
+                diagnostics.report(
+                    span,
+                    "do not mix `std`, external, and local imports in a single `use` item",
+                );
+                prev = None;
+                continue;
+            }
+        };
+        let group = ImportGroup {
+            visibility: visibility_group(&item_use.vis),
+            origin,
+        };
+        let (cur_start, cur_end) = item_use_line_range(item_use);
+
+        if let Some(prev_use) = &prev {
+            match group.cmp(&prev_use.group) {
+                Ordering::Less => {
+                    if group.visibility < prev_use.group.visibility {
+                        diagnostics.report(
+                            item_use.span(),
+                            "`use` groups must be ordered: private (`std`, external, `crate`), then `pub use`, then restricted `pub(...) use`",
+                        );
+                    } else {
+                        diagnostics.report(
+                            item_use.span(),
+                            "`use` origin groups must be ordered: `std`/`core`/`alloc`, external, then `crate`/`super`/`self`",
+                        );
+                    }
+                }
+                Ordering::Greater => {
+                    let has_blank_line =
+                        intervening_lines(ctx.source, prev_use.end_line, cur_start)
+                            .any(|line| line.trim().is_empty());
+                    if !has_blank_line {
+                        diagnostics.report(
+                            item_use.span(),
+                            "separate distinct `use` groups with a blank line",
+                        );
+                    }
+                }
+                Ordering::Equal => {
+                    let has_doc = item_use
+                        .attrs
+                        .iter()
+                        .any(|attr| attr.path().is_ident("doc"));
+                    if !has_doc
+                        && cur_start > prev_use.end_line + 1
+                        && intervening_lines(ctx.source, prev_use.end_line, cur_start)
+                            .all(|line| line.trim().is_empty())
+                    {
+                        diagnostics.report(
+                            item_use.span(),
+                            "remove blank line splitting a single `use` group",
+                        );
+                    }
+                }
+            }
+        }
+
+        prev = Some(PrevUse {
+            group,
+            end_line: cur_end,
+        });
+    }
+}
+
+fn visibility_group(vis: &Visibility) -> VisibilityGroup {
+    match vis {
+        Visibility::Inherited => VisibilityGroup::Private,
+        Visibility::Public(_) => VisibilityGroup::Public,
+        Visibility::Restricted(_) => VisibilityGroup::Restricted,
+    }
+}
+
+fn item_origin_group(item: &ItemUse) -> Result<OriginGroup, Span> {
+    let mut leaves = Vec::new();
+    flatten_use_tree(&item.tree, &mut Vec::new(), &mut leaves);
+    let mut origin = None;
+    for leaf in &leaves {
+        let leaf_origin = match leaf.segments.first().map(String::as_str) {
+            Some("std" | "core" | "alloc") => OriginGroup::Std,
+            Some("crate" | "super" | "self") if item.leading_colon.is_none() => OriginGroup::Local,
+            _ => OriginGroup::External,
+        };
+        if let Some(prev) = origin {
+            if prev != leaf_origin {
+                return Err(leaf.span);
+            }
+        } else {
+            origin = Some(leaf_origin);
+        }
+    }
+    Ok(origin.unwrap_or(OriginGroup::External))
+}
+
+fn item_use_line_range(item: &ItemUse) -> (usize, usize) {
+    let span = item.span();
+    let start = item.attrs.iter().fold(span.start().line, |min_line, attr| {
+        min_line.min(attr.span().start().line)
+    });
+    let end = span.end().line.max(item.semi_token.span.end().line);
+    (start, end)
+}
+
+fn intervening_lines(
+    source: &str,
+    prev_end_line: usize,
+    cur_start_line: usize,
+) -> impl Iterator<Item = &str> {
+    source
+        .lines()
+        .skip(prev_end_line)
+        .take(cur_start_line.saturating_sub(prev_end_line.saturating_add(1)))
 }
 
 struct UseLeaf {

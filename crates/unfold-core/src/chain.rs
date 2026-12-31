@@ -26,11 +26,6 @@ use std::sync::atomic::AtomicUsize;
 use std::sync::atomic::Ordering;
 use std::thread;
 
-pub(crate) use delivery::DeliveryCalendar;
-pub(crate) use delivery::DeliveryGroup;
-pub(crate) use delivery::DeliveryGroupId;
-pub(crate) use delivery::DeliveryPair;
-pub(crate) use delivery::DeliverySlice;
 use serde::Deserialize;
 use serde::Deserializer;
 use serde::Serialize;
@@ -43,6 +38,12 @@ use crate::error::ResultContextExt;
 use crate::error::UnfoldError;
 use crate::prices::RawPrice;
 use crate::prices::RawSpread;
+
+pub(crate) use crate::chain::delivery::DeliveryCalendar;
+pub(crate) use crate::chain::delivery::DeliveryGroup;
+pub(crate) use crate::chain::delivery::DeliveryGroupId;
+pub(crate) use crate::chain::delivery::DeliveryPair;
+pub(crate) use crate::chain::delivery::DeliverySlice;
 
 /// Maximum number of distinct expiries accepted in a single option chain.
 pub(crate) const MAX_EXPIRIES: usize = 256;

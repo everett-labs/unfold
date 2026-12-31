@@ -26,11 +26,6 @@ use std::ops::Bound::Unbounded;
 use std::ops::RangeBounds;
 
 use exn::bail;
-pub use expectation::ExpectationEstimate;
-pub use expectation::ExpectationOptions;
-pub use statistics::Moments;
-pub use variance::ModelFreeVariance;
-pub use variance::VarianceBreakdown;
 
 use crate::OptionKind;
 use crate::Result;
@@ -49,6 +44,12 @@ use crate::expiry::greeks::StickyScale;
 use crate::expiry::greeks::StrikeScale;
 use crate::expiry::greeks::SurfaceGreeks;
 use crate::expiry::greeks::check_resolved;
+
+pub use crate::expiry::distribution::expectation::ExpectationEstimate;
+pub use crate::expiry::distribution::expectation::ExpectationOptions;
+pub use crate::expiry::distribution::statistics::Moments;
+pub use crate::expiry::distribution::variance::ModelFreeVariance;
+pub use crate::expiry::distribution::variance::VarianceBreakdown;
 
 /// Differentiation amplifies small price errors. Use the same boundary
 /// as the shape audit for knot densities, before any interpolation or

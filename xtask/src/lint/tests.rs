@@ -279,10 +279,15 @@ fn syntax_errors_fail_loudly_instead_of_skipping_file() {
 }
 
 #[test]
-fn production_accepts_crate_imports_pub_child_reexports_and_local_enum_use() {
+fn production_accepts_crate_imports_pub_reexports_and_local_enum_use() {
     let source = r#"
 mod child;
-pub use child::Exported;
+pub use crate::sample::child;
+pub use crate::sample::child::Exported;
+
+pub(crate) use crate::sample::child::Internal;
+pub(super) use crate::sample::child::ParentOnly;
+pub(in crate::sample) use crate::sample::child::Scoped;
 pub(super) struct VisibleToParent;
 
 use crate::black::erfcx;
@@ -306,12 +311,54 @@ fn run() {
 }
 
 #[test]
+fn production_rejects_unqualified_child_and_restricted_bare_module_reexports() {
+    let source = r#"
+mod child;
+pub use child;
+pub use child::Exported;
+pub use child::{self, Grouped};
+
+pub(crate) use child::Internal;
+pub(super) use child::ParentOnly;
+pub(in crate::sample) use child::Scoped;
+
+pub(crate) use crate::sample::child;
+pub(super) use crate::sample::child as alias;
+pub(self) use crate::sample::child;
+"#;
+    let errors = scan_module(
+        SourceScope::Production,
+        &["sample"],
+        &[&["sample", "child"]],
+        source,
+    );
+    assert_eq!(
+        errors
+            .iter()
+            .filter(|e| e.contains("bare child module `child`"))
+            .count(),
+        7,
+        "{errors:?}"
+    );
+    assert_eq!(
+        errors
+            .iter()
+            .filter(|e| e.contains("bare-import local module `crate::sample::child`"))
+            .count(),
+        3,
+        "{errors:?}"
+    );
+    assert_eq!(errors.len(), 10, "{errors:?}");
+}
+
+#[test]
 fn production_rejects_relative_bare_module_unqualified_child_and_block_use() {
     let source = r#"
+use child::Baz;
+
 use super::Foo;
 use self::child::Bar;
 use self as me;
-use child::Baz;
 use crate::black;
 use crate::black::{self};
 use crate::black::{self as blk};
@@ -441,4 +488,189 @@ mod helper {}
     collect_inline_mods(&file.items, &["sample".to_owned()], &mut modules);
     assert!(modules.contains(&vec!["sample".to_owned(), "live_mod".to_owned()]));
     assert!(!modules.contains(&vec!["sample".to_owned(), "helper".to_owned()]));
+}
+
+#[test]
+fn import_groups_accept_ordered_separated_attributed_and_commented_blocks() {
+    let source = r#"
+use alloc::vec::Vec;
+use core::fmt;
+use ::std::collections::BTreeMap;
+#[cfg(unix)]
+use std::io;
+// Comment-separated import in the same group.
+use std::path::Path;
+
+use ::ext::Item;
+use serde::Serialize;
+
+use crate::a::Alpha;
+use crate::b::Beta;
+
+pub use serde::Deserialize;
+
+/// Re-export of Alpha.
+pub use crate::a::Exported;
+
+/// Re-export of Beta.
+pub use crate::b::Other;
+
+pub(crate) use crate::a::Internal;
+pub(super) use crate::b::ParentOnly;
+
+#[cfg(test)]
+use std::collections::HashMap;
+
+mod inner {
+    use std::fmt;
+
+    use crate::a::Alpha;
+
+    pub use crate::a::Exported;
+}
+
+#[cfg(test)]
+mod tests {
+    use std::fmt;
+
+    use serde::Serialize;
+
+    use super::*;
+    use crate::a::Alpha;
+}
+"#;
+    let errors = scan_module(
+        SourceScope::Production,
+        &["sample"],
+        &[&["a"], &["b"]],
+        source,
+    );
+    assert!(errors.is_empty(), "{errors:?}");
+}
+
+#[test]
+fn import_groups_reject_out_of_order_visibility_and_origin() {
+    let source = r#"
+use crate::a::Alpha;
+
+use std::io;
+
+pub use crate::a::Exported;
+
+use crate::b::Beta;
+
+pub(crate) use crate::a::Internal;
+
+pub use crate::b::Other;
+"#;
+    let errors = scan_module(
+        SourceScope::Production,
+        &["sample"],
+        &[&["a"], &["b"]],
+        source,
+    );
+    assert_eq!(
+        errors
+            .iter()
+            .filter(|e| e.contains("`use` origin groups must be ordered"))
+            .count(),
+        1,
+        "{errors:?}"
+    );
+    assert_eq!(
+        errors
+            .iter()
+            .filter(|e| e.contains("`use` groups must be ordered"))
+            .count(),
+        2,
+        "{errors:?}"
+    );
+    assert_eq!(errors.len(), 3, "{errors:?}");
+}
+
+#[test]
+fn import_groups_reject_missing_and_spurious_blank_lines_and_mixed_origins() {
+    let source = r#"
+use std::fmt;
+
+use std::io;
+use serde::Serialize;
+#[cfg(unix)]
+use crate::a::Alpha;
+// Comment alone does not replace the blank line between groups.
+pub use crate::a::Exported;
+/// Doc comment alone does not replace the blank line between groups.
+pub(crate) use crate::a::Internal;
+
+const SEP: usize = 0;
+
+use {std::path::Path, crate::b::Beta};
+use ::{std::io as std_io, serde::Deserialize};
+"#;
+    let errors = scan_module(
+        SourceScope::Production,
+        &["sample"],
+        &[&["a"], &["b"]],
+        source,
+    );
+    assert_eq!(
+        errors
+            .iter()
+            .filter(|e| e.contains("remove blank line splitting a single `use` group"))
+            .count(),
+        1,
+        "{errors:?}"
+    );
+    assert_eq!(
+        errors
+            .iter()
+            .filter(|e| e.contains("separate distinct `use` groups with a blank line"))
+            .count(),
+        4,
+        "{errors:?}"
+    );
+    assert_eq!(
+        errors
+            .iter()
+            .filter(|e| e.contains("do not mix `std`, external, and local imports"))
+            .count(),
+        2,
+        "{errors:?}"
+    );
+    assert_eq!(errors.len(), 7, "{errors:?}");
+}
+
+#[test]
+fn import_groups_are_enforced_inside_inline_and_test_modules() {
+    let source = r#"
+mod inner {
+    use std::io;
+    use crate::a::Alpha;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    use std::fmt;
+}
+"#;
+    let errors = scan_module(SourceScope::Production, &["sample"], &[&["a"]], source);
+    assert_eq!(
+        errors
+            .iter()
+            .filter(|e| e.contains("separate distinct `use` groups with a blank line"))
+            .count(),
+        1,
+        "{errors:?}"
+    );
+    assert_eq!(
+        errors
+            .iter()
+            .filter(|e| e.contains("`use` origin groups must be ordered"))
+            .count(),
+        1,
+        "{errors:?}"
+    );
+    assert_eq!(errors.len(), 2, "{errors:?}");
 }

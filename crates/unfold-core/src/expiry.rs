@@ -21,23 +21,6 @@ mod pricer;
 
 use std::fmt;
 
-pub use delta::DeltaBasis;
-pub use delta::DeltaPoint;
-pub(crate) use distribution::Cumulative;
-pub use distribution::Distribution;
-pub use distribution::ExpectationEstimate;
-pub use distribution::ExpectationOptions;
-pub use distribution::ModelFreeVariance;
-pub use distribution::Moments;
-pub use distribution::VarianceBreakdown;
-pub(crate) use distribution::resolve_density;
-pub use greeks::BlackGreeks;
-pub use greeks::DualGreeks;
-pub use greeks::SurfaceGreeks;
-pub(crate) use pricer::CalendarPrice;
-pub(crate) use pricer::CalendarPricers;
-pub use pricer::Pricer;
-
 use crate::CarryPoint;
 use crate::CarryQuery;
 use crate::black::implied_s_from_time_value;
@@ -51,6 +34,24 @@ use crate::prices::NormalizedCall;
 use crate::spline_qp::Surface;
 use crate::validation::non_negative;
 use crate::validation::positive;
+
+pub use crate::expiry::delta::DeltaBasis;
+pub use crate::expiry::delta::DeltaPoint;
+pub use crate::expiry::distribution::Distribution;
+pub use crate::expiry::distribution::ExpectationEstimate;
+pub use crate::expiry::distribution::ExpectationOptions;
+pub use crate::expiry::distribution::ModelFreeVariance;
+pub use crate::expiry::distribution::Moments;
+pub use crate::expiry::distribution::VarianceBreakdown;
+pub use crate::expiry::greeks::BlackGreeks;
+pub use crate::expiry::greeks::DualGreeks;
+pub use crate::expiry::greeks::SurfaceGreeks;
+pub use crate::expiry::pricer::Pricer;
+
+pub(crate) use crate::expiry::distribution::Cumulative;
+pub(crate) use crate::expiry::distribution::resolve_density;
+pub(crate) use crate::expiry::pricer::CalendarPrice;
+pub(crate) use crate::expiry::pricer::CalendarPricers;
 
 /// Terminal price divided by the forward, independent of the active coordinate.
 #[derive(Clone, Copy, Debug, PartialEq, PartialOrd)]

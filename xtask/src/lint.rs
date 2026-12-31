@@ -71,12 +71,14 @@ pub(super) struct FileContext<'a> {
     pub in_block: bool,
     pub module_path: &'a [String],
     pub crate_modules: &'a BTreeSet<Vec<String>>,
+    pub source: &'a str,
 }
 
 struct ParsedSource {
     relative: PathBuf,
     scope: SourceScope,
     module_path: Vec<String>,
+    source: String,
     file: File,
 }
 
@@ -140,6 +142,7 @@ impl<'a> CrateScan<'a> {
                     relative,
                     scope,
                     module_path,
+                    source: source.to_owned(),
                     file,
                 });
             }
@@ -168,6 +171,7 @@ impl<'a> CrateScan<'a> {
                     scope: entry.scope,
                     module_path: entry.module_path,
                     crate_modules: &self.crate_modules,
+                    source: &entry.source,
                     rules: RULES,
                 },
                 &mut diagnostics,
@@ -249,6 +253,13 @@ impl Diagnostics<'_> {
 
 trait Rule {
     fn applies_to(&self, scope: SourceScope) -> bool;
+    fn check_items(
+        &self,
+        _items: &[Item],
+        _ctx: &FileContext<'_>,
+        _diagnostics: &mut Diagnostics<'_>,
+    ) {
+    }
     fn check_macro(&self, _mac: &Macro, _diagnostics: &mut Diagnostics<'_>) {}
     fn check_verbatim(&self, _tokens: &TokenStream, _diagnostics: &mut Diagnostics<'_>) {}
     fn check_use(
