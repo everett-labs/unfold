@@ -19,8 +19,8 @@ use crate::carry::CarryCurve;
 use crate::carry::log_discount_between;
 use crate::chain::OptionKind;
 use crate::chain::PreparedChain;
+use crate::chain::QuoteSelection;
 use crate::engine::FitConfig;
-use crate::engine::QuoteSelection;
 use crate::error::Result;
 use crate::spline_qp::direct::CashPolicy;
 use crate::spline_qp::direct::DividendMode;
@@ -1309,7 +1309,7 @@ mod tests {
     use super::*;
     use crate::DeclaredDividend;
     use crate::RatePoint;
-    use crate::engine::ResolvedQuoteSelection;
+    use crate::chain::ResolvedQuoteSelection;
     use crate::spline_qp::direct::fit;
     use crate::spline_qp::direct::prepare;
     use crate::spline_qp::direct::tests::spot::chain_at_rate;

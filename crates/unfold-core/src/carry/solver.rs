@@ -19,18 +19,53 @@ use clarabel::algebra::CscMatrix;
 use clarabel::solver::DefaultSettingsBuilder;
 use clarabel::solver::DefaultSolver;
 use clarabel::solver::IPSolver;
+use clarabel::solver::SolverStatus as ClarabelStatus;
 use clarabel::solver::SupportedConeT;
 use exn::ResultExt;
+use exn::bail;
+use serde::Deserialize;
+use serde::Serialize;
 
 use crate::carry::parity::Interval;
 use crate::carry::parity::ParitySlice;
 use crate::carry::parity::active_pairs;
 use crate::carry::parity::slice_tick;
-use crate::engine::SolverStatus;
 use crate::error::Result;
 use crate::error::UnfoldError;
 use crate::sparse::ConstraintRows;
 use crate::statistics::median;
+
+/// Convergence status of the final spline solve.
+///
+/// Both variants require a finite solution. Other outcomes return a fit error.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[non_exhaustive]
+pub enum SolverStatus {
+    /// Met the requested tolerances.
+    Solved,
+    /// Met the solver's relaxed tolerances.
+    AlmostSolved,
+}
+
+impl SolverStatus {
+    pub(crate) fn checked(
+        stage: &str,
+        status: ClarabelStatus,
+        iterations: u32,
+        solution: &[f64],
+    ) -> Result<Self> {
+        if solution.iter().all(|v| v.is_finite()) {
+            match status {
+                ClarabelStatus::Solved => return Ok(Self::Solved),
+                ClarabelStatus::AlmostSolved => return Ok(Self::AlmostSolved),
+                _ => {}
+            }
+        }
+        bail!(UnfoldError::solver_failure(format!(
+            "{stage} solver failed (status={status:?}, iterations={iterations})"
+        )))
+    }
+}
 
 /// Collect each cone's rows independently so callers can add constraints in any order.
 pub(super) struct Constraints {
@@ -148,17 +183,44 @@ fn minimax_conflict(pairs: &[Interval], (d_min, d_max): (f64, f64)) -> Result<f6
 mod tests {
     use approx::abs_diff_eq;
     use approx::assert_abs_diff_eq;
+    use clarabel::solver::SolverStatus as ClarabelStatus;
 
     use crate::ContractSpec;
+    use crate::ErrorKind;
     use crate::ExerciseStyle::European;
     use crate::ExpiryQuotes;
     use crate::OptionChain;
     use crate::PremiumStyle;
     use crate::Quote;
     use crate::carry::CarryConfig;
+    use crate::carry::SolverStatus;
     use crate::carry::estimate_carry;
     use crate::carry::parity;
     use crate::carry::solver::minimax_conflict;
+
+    #[test]
+    fn solver_status_requires_convergence_and_finite_values() {
+        let checked =
+            |status, x: &[f64]| SolverStatus::checked("test", status, 1, x).map_err(|e| e.kind());
+        let failure = Err(ErrorKind::SolverFailure);
+        for (status, expected) in [
+            (ClarabelStatus::Solved, SolverStatus::Solved),
+            (ClarabelStatus::AlmostSolved, SolverStatus::AlmostSolved),
+        ] {
+            assert_eq!(checked(status, &[0.0, -1.0, 2.0]), Ok(expected));
+            for bad in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+                assert_eq!(checked(status, &[bad]), failure);
+                assert_eq!(checked(status, &[0.0, bad, 2.0]), failure);
+            }
+        }
+        for status in [
+            ClarabelStatus::MaxIterations,
+            ClarabelStatus::PrimalInfeasible,
+            ClarabelStatus::NumericalError,
+        ] {
+            assert_eq!(checked(status, &[0.0]), failure);
+        }
+    }
 
     #[test]
     fn a_shifted_block_needs_a_majority_to_identify_it() -> crate::Result<()> {

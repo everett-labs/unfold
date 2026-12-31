@@ -29,10 +29,10 @@ use crate::chain::DeliveryGroup;
 use crate::chain::MIN_DIVIDEND_EX_TIME;
 use crate::chain::PremiumStyle;
 use crate::chain::PreparedChain;
+use crate::chain::ResolvedQuoteSelection;
 use crate::chain::SettlementKind;
 use crate::chain::UnderlyingKind;
 use crate::chain::same_maturity;
-use crate::engine::ResolvedQuoteSelection;
 use crate::error::Result;
 use crate::error::UnfoldError;
 use crate::interpolation::interp_clamped;
@@ -40,6 +40,8 @@ use crate::interpolation::interp_clamped_by;
 use crate::spline_qp::ExpirySnapshot;
 use crate::validation::non_negative;
 use crate::validation::positive;
+
+pub use crate::carry::solver::SolverStatus;
 
 /// Bounds on fitted zero rates for linear contracts with upfront premiums.
 /// American futures enforce these bounds across deliveries in maturity order.

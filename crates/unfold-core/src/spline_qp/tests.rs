@@ -35,7 +35,7 @@ use crate::american::TerminalPrices;
 use crate::audit_surface;
 use crate::black::black_price;
 use crate::carry::estimate_carry;
-use crate::engine::ResolvedQuoteSelection;
+use crate::chain::ResolvedQuoteSelection;
 use crate::prices::NormalizedCall;
 use crate::score_quotes;
 use crate::spline_qp::ExpirySpline;
