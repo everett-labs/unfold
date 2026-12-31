@@ -20,11 +20,7 @@ use std::collections::BTreeMap;
 use std::collections::HashMap;
 use std::collections::HashSet;
 use std::ops::Range;
-use std::panic;
 use std::result;
-use std::sync::atomic::AtomicUsize;
-use std::sync::atomic::Ordering;
-use std::thread;
 
 use serde::Deserialize;
 use serde::Deserializer;
@@ -36,6 +32,9 @@ use serde::ser::Error;
 use crate::error::Result;
 use crate::error::ResultContextExt;
 use crate::error::UnfoldError;
+use crate::parallel::ScheduleOrder;
+use crate::parallel::available_workers;
+use crate::parallel::try_map_indices;
 use crate::prices::RawPrice;
 use crate::prices::RawSpread;
 
@@ -1047,55 +1046,14 @@ impl PreparedChain<'_> {
         f: impl Fn(usize) -> Result<T> + Sync,
     ) -> Result<Vec<T>> {
         let n = self.expiries.len();
-        Self::map_indices(n, self.worker_count(n), f)
+        try_map_indices(n, self.worker_count(n), ScheduleOrder::Reverse, f)
     }
 
     pub(crate) fn worker_count(&self, n: usize) -> usize {
-        if n < 4 || !self.spec.is_american() || cfg!(target_family = "wasm") {
+        if n < 4 || !self.spec.is_american() {
             return 1;
         }
-        thread::available_parallelism()
-            .map_or(1, usize::from)
-            .min(n)
-    }
-
-    pub(crate) fn map_indices<T: Send>(
-        n: usize,
-        workers: usize,
-        f: impl Fn(usize) -> Result<T> + Sync,
-    ) -> Result<Vec<T>> {
-        if workers <= 1 {
-            return (0..n).map(f).collect();
-        }
-        let index = AtomicUsize::new(0);
-        let run = || {
-            let mut batch = Vec::new();
-            loop {
-                let i = index.fetch_add(1, Ordering::Relaxed);
-                if i >= n {
-                    return batch;
-                }
-                let j = n - 1 - i;
-                batch.push((j, f(j)));
-            }
-        };
-        let mut rows = thread::scope(|scope| {
-            // The caller drains the same queue even when the host limits
-            // thread creation. No work is skipped or reordered on output.
-            let handles = (1..workers)
-                .map_while(|_| thread::Builder::new().spawn_scoped(scope, run).ok())
-                .collect::<Vec<_>>();
-            let mut rows = run();
-            for h in handles {
-                match h.join() {
-                    Ok(batch) => rows.extend(batch),
-                    Err(payload) => panic::resume_unwind(payload),
-                }
-            }
-            rows
-        });
-        rows.sort_unstable_by_key(|r| r.0);
-        rows.into_iter().map(|(_, result)| result).collect()
+        available_workers(n)
     }
 
     /// Contiguous row ranges in maturity order, before any stage filters quotes.
