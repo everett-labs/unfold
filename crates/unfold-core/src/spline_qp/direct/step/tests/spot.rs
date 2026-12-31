@@ -35,6 +35,7 @@ use crate::carry::estimate_carry;
 use crate::engine::SolverStatus;
 use crate::spline_qp::Probe;
 use crate::spline_qp::direct::CashPolicy;
+use crate::spline_qp::direct::CutStatus;
 use crate::spline_qp::direct::Trial;
 use crate::spline_qp::direct::prepare;
 use crate::spline_qp::direct::seed;
@@ -116,8 +117,7 @@ fn spot_step<'a>(probe: &'a Probe<'a>, current: &'a Surface, mode: DividendMode<
         }),
         predictor: PredictorPolicy::StandardOnly,
         tangents: None,
-        exhausted: false,
-        widespread: false,
+        cuts: CutStatus::default(),
         current,
         probe,
         bounds: &BOUNDS,

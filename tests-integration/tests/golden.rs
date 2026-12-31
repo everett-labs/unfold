@@ -54,6 +54,10 @@ struct Expected {
     extra_assertions: ExtraAssertions,
 }
 
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "Flat serde schema for golden fixture assertion flags"
+)]
 #[derive(Default, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 struct ExtraAssertions {

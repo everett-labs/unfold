@@ -16,6 +16,7 @@ use exn::bail;
 
 use super::Accepted;
 use super::CashPolicy;
+use super::CutStatus;
 use super::DIVIDEND_FLOOR_TOL;
 use super::DividendMode;
 use super::DynamicWeights;
@@ -62,14 +63,7 @@ pub(super) fn fit(
     let mut spent = 0;
     let attempt = |seed: &Seed, restart, cuts: &mut Vec<CalendarCut>, spent: &mut usize| {
         let driver = Driver::new(chain, cfg, selection, seed, bounds, anchor)?;
-        let selected = driver.stage(
-            seed.select(),
-            seed.plateau,
-            Start::Pilot,
-            restart,
-            cuts,
-            spent,
-        )?;
+        let selected = driver.stage(seed.select(), Start::Pilot, restart, cuts, spent)?;
         let has_selected_dividends = selected
             .surface
             .carry()
@@ -137,6 +131,7 @@ struct Driver<'a> {
     reliability: Vec<f64>,
     tick: f64,
     contrast: Vec<Vec<book::Contrast>>,
+    plateau: bool,
     plateau_expiries: &'a [bool],
 }
 
@@ -206,6 +201,7 @@ impl<'a> Driver<'a> {
             standalone_smoothing,
             reliability,
             contrast,
+            plateau: seed.plateau,
             plateau_expiries: &seed.plateau_expiries,
         })
     }
@@ -318,7 +314,6 @@ impl<'a> Driver<'a> {
         let (mut fit, uncertainty) = loop {
             let mut fit = self.stage(
                 DividendMode::Debias(&support),
-                plateau,
                 Start::Prune(&current),
                 restart,
                 cuts,
@@ -423,7 +418,6 @@ impl<'a> Driver<'a> {
             let original = support[j].take();
             match self.stage(
                 DividendMode::Debias(&support),
-                false,
                 Start::Fixed(&fit),
                 restart,
                 cuts,
@@ -493,14 +487,9 @@ impl<'a> Driver<'a> {
         Ok(loss)
     }
 
-    #[expect(
-        clippy::too_many_arguments,
-        reason = "The step combines the current spot phase and dividend mode with the solver state"
-    )]
     fn step<'b>(
         &'b self,
         mode: DividendMode<'b>,
-        plateau: bool,
         phase: SpotPhase,
         predictor: PredictorPolicy,
         initial: &'b Surface,
@@ -513,13 +502,12 @@ impl<'a> Driver<'a> {
             spot: Some(SpotMode {
                 anchor: self.spot_anchor,
                 mode,
-                plateau,
+                plateau: self.plateau,
                 phase,
             }),
             predictor,
             tangents,
-            exhausted: false,
-            widespread: false,
+            cuts: CutStatus::default(),
             current,
             reliability: &self.reliability,
             dynamic_weights: (!self.contrast.is_empty()).then_some(DynamicWeights {
@@ -555,7 +543,6 @@ impl<'a> Driver<'a> {
     fn stage(
         &self,
         mode: DividendMode<'_>,
-        plateau: bool,
         start: Start<'_>,
         restart: bool,
         cuts: &mut Vec<CalendarCut>,
@@ -607,8 +594,7 @@ impl<'a> Driver<'a> {
             {
                 let (warm_result, next_basis) = {
                     let current = warm_surface.as_ref().unwrap_or(start);
-                    let mut step =
-                        self.step(mode, plateau, phase, predictor, current, &trust, warm_basis);
+                    let mut step = self.step(mode, phase, predictor, current, &trust, warm_basis);
                     let result = step.warm();
                     (result, step.model.next_basis)
                 };
@@ -644,7 +630,6 @@ impl<'a> Driver<'a> {
             }
             let mut step = self.step(
                 mode,
-                plateau,
                 phase,
                 predictor,
                 warm_surface.as_ref().unwrap_or(start),
@@ -662,8 +647,8 @@ impl<'a> Driver<'a> {
             let mut trial = match proposal {
                 Err(_)
                     if *spent < budget
-                        && step.exhausted
-                        && step.widespread
+                        && step.cuts.exhausted
+                        && step.cuts.widespread
                         && warm_surface.is_some()
                         && trust.accepted.is_none() =>
                 {
@@ -679,7 +664,7 @@ impl<'a> Driver<'a> {
                     cuts.truncate(saved_cuts);
                     if e.kind() == SolverFailure && *spent < budget && trust.damping < 1. {
                         predictor = PredictorPolicy::StandardOnly;
-                        if step.exhausted && phase == SpotPhase::Certified {
+                        if step.cuts.exhausted && phase == SpotPhase::Certified {
                             phase = SpotPhase::First;
                         }
                         trust.dampen();

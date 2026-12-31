@@ -131,13 +131,18 @@ impl CalendarLimit {
     }
 }
 
+#[derive(Clone, Copy, Default)]
+pub(super) struct CutStatus {
+    pub(super) exhausted: bool,
+    pub(super) widespread: bool,
+}
+
 pub(super) struct Step<'a> {
     calendar_limit: Option<CalendarLimit>,
     spot: Option<SpotMode<'a>>,
     pub(super) predictor: PredictorPolicy,
     tangents: Option<&'a step::Tangents>,
-    pub(super) exhausted: bool,
-    pub(super) widespread: bool,
+    pub(super) cuts: CutStatus,
     pub(super) current: &'a Surface,
     reliability: &'a [f64],
     dynamic_weights: Option<DynamicWeights<'a>>,
@@ -681,8 +686,7 @@ impl<'a> FuturesBlock<'a> {
             spot: None,
             predictor,
             tangents,
-            exhausted: false,
-            widespread: false,
+            cuts: CutStatus::default(),
             current,
             reliability: &self.reliability,
             dynamic_weights: None,
@@ -1002,6 +1006,12 @@ struct Iterate {
     tangents: step::Tangents,
 }
 
+#[derive(Clone, Copy)]
+enum AcceptedStep {
+    Unconstrained,
+    Limited { stationary: bool },
+}
+
 struct Trust {
     accepted: Option<Iterate>,
     funding_prior: Option<step::FundingPrior>,
@@ -1063,9 +1073,13 @@ impl Trust {
     // After repeated rejections, retain the stability floor while the
     // model is stationary. Only repriced movement prevents convergence
     // then, and releasing the floor would enlarge that movement again.
-    fn accepted_step(&mut self, limited: bool, stationary: bool) {
+    fn accepted_step(&mut self, step: AcceptedStep) {
         let next = self.damping * 0.4;
-        if limited && self.damping == self.floor && (self.rejected < 2 || !stationary) {
+        if matches!(
+            step,
+            AcceptedStep::Limited { stationary }
+                if self.damping == self.floor && (self.rejected < 2 || !stationary)
+        ) {
             self.floor = next.max(Self::NUMERICAL_FLOOR);
         }
         self.damping = next.max(self.floor);
@@ -1082,7 +1096,14 @@ impl Trust {
         self.scaled |= self.uphill && trial.predicted > 0.;
         self.uphill = trial.predicted > 0.;
         if self.accepts(&trial) {
-            self.accepted_step(trial.damping_limited, trial.stationary(tol, n));
+            let step = if trial.damping_limited {
+                AcceptedStep::Limited {
+                    stationary: trial.stationary(tol, n),
+                }
+            } else {
+                AcceptedStep::Unconstrained
+            };
+            self.accepted_step(step);
             if self.funding_prior.is_none() {
                 self.funding_prior = trial.funding_prior;
             }

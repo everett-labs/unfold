@@ -657,8 +657,8 @@ impl<'a> Probe<'a> {
                     .as_mut()
                     .filter(|s| s.damping < 1. && round >= 2 && exp_cuts > 500 && cont_cal > 50)
                 {
-                    s.exhausted = true;
-                    s.widespread = true;
+                    s.cuts.exhausted = true;
+                    s.cuts.widespread = true;
                     bail!(UnfoldError::solver_failure(
                         "distribution step left local trust region"
                     ));
@@ -685,7 +685,7 @@ impl<'a> Probe<'a> {
             let (cuts, cache) =
                 self.fixed_strike_cuts(&mut qp, &bases, &candidate, iterate, &mut history)?;
             if let Some(s) = step.as_mut() {
-                s.widespread |= cuts > 2 * self.chain.expiries.len();
+                s.cuts.widespread |= cuts > 2 * self.chain.expiries.len();
             }
             if cuts == 0 {
                 // Keep every observed peak. Extra samples only predict future
@@ -700,7 +700,7 @@ impl<'a> Probe<'a> {
             }
         }
         if let Some(s) = step {
-            s.exhausted = true;
+            s.cuts.exhausted = true;
         }
         bail!(UnfoldError::solver_failure(
             "distribution certification limit reached"
