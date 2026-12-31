@@ -19,12 +19,14 @@ use serde_json::json;
 use tests_integration::load_fixture;
 use tests_integration::reference_call;
 use tests_integration::spot;
+use unfold_core::CarryCurve;
 use unfold_core::CarryPoint;
 use unfold_core::CarryQuery;
 use unfold_core::ContractSpec;
 use unfold_core::DividendPolicy;
 use unfold_core::ErrorKind;
 use unfold_core::ExerciseStyle::European;
+use unfold_core::Expiry;
 use unfold_core::ExpiryQuotes;
 use unfold_core::OptionChain;
 use unfold_core::OptionKind::Call;
@@ -468,6 +470,40 @@ fn spot_interpolation_anchors_at_spot_and_steps_only_at_the_dividend_midpoint() 
     Ok(())
 }
 
+fn assert_expiry_matches_carry(
+    expiry: Expiry<'_>,
+    expected: &ExpiryQuotes,
+    curve: &CarryCurve,
+    j: usize,
+) {
+    assert_eq!(expiry.label(), expected.label.as_deref());
+    assert_eq!(expiry.maturity(), expected.maturity);
+    assert_eq!(expiry.forward(), curve.forwards()[j]);
+    assert_eq!(
+        expiry.discount_factor(),
+        curve.discount_factors().map(|d| d[j])
+    );
+    assert_eq!(
+        expiry.prepaid_forward(),
+        curve.prepaid_forwards().map(|a| a[j])
+    );
+    assert_eq!(expiry.zero_rate(), curve.zero_rates().map(|r| r[j]));
+    assert_eq!(expiry.implied_yield(), curve.implied_yields().map(|q| q[j]));
+    assert_eq!(expiry.carry_source(), curve.sources()[j]);
+    if let Some(d) = curve.discount_factors() {
+        let a = curve.prepaid_forwards().unwrap()[j];
+        assert_eq!(curve.forwards()[j], a / d[j]);
+        assert_eq!(
+            curve.zero_rates().unwrap()[j],
+            -d[j].ln() / expected.maturity
+        );
+        if let Some(q) = curve.implied_yields() {
+            let ratio = (-q[j] * expected.maturity).exp();
+            assert_abs_diff_eq!(ratio, a / curve.spot().unwrap(), epsilon = 1e-14);
+        }
+    }
+}
+
 #[test]
 fn carry_columns_follow_contract_and_maturity_order() {
     for (name, has_discount, has_yield, has_spot) in [
@@ -492,30 +528,7 @@ fn carry_columns_follow_contract_and_maturity_order() {
         assert_eq!(curve.implied_yields().is_some(), has_yield);
         assert_eq!(curve.dividends().is_some(), has_yield);
         for (j, e) in chain.expiries.iter().rev().enumerate() {
-            let expiry = fit.surface.expiry(j).unwrap();
-            assert_eq!(expiry.label(), e.label.as_deref());
-            assert_eq!(expiry.maturity(), e.maturity);
-            assert_eq!(expiry.forward(), curve.forwards()[j]);
-            assert_eq!(
-                expiry.discount_factor(),
-                curve.discount_factors().map(|d| d[j])
-            );
-            assert_eq!(
-                expiry.prepaid_forward(),
-                curve.prepaid_forwards().map(|a| a[j])
-            );
-            assert_eq!(expiry.zero_rate(), curve.zero_rates().map(|r| r[j]));
-            assert_eq!(expiry.implied_yield(), curve.implied_yields().map(|q| q[j]));
-            assert_eq!(expiry.carry_source(), curve.sources()[j]);
-            if let Some(d) = curve.discount_factors() {
-                let a = curve.prepaid_forwards().unwrap()[j];
-                assert_eq!(curve.forwards()[j], a / d[j]);
-                assert_eq!(curve.zero_rates().unwrap()[j], -d[j].ln() / e.maturity);
-                if let Some(q) = curve.implied_yields() {
-                    let ratio = (-q[j] * e.maturity).exp();
-                    assert_abs_diff_eq!(ratio, a / curve.spot().unwrap(), epsilon = 1e-14);
-                }
-            }
+            assert_expiry_matches_carry(fit.surface.expiry(j).unwrap(), e, curve, j);
         }
     }
 }

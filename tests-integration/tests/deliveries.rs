@@ -703,6 +703,48 @@ fn deliveries_share_the_listed_zero_rate_at_short_maturities() -> TestResult {
     Ok(())
 }
 
+fn assert_delivery_interpolation_point(
+    surface: &Surface,
+    query: CarryQuery<'_>,
+    f: f64,
+    t: f64,
+    discount: f64,
+) -> TestResult {
+    let point = surface.carry().interpolate_with(t, query)?;
+    let view = surface.interpolate_expiry_with(t, query)?;
+    assert_eq!(view.delivery(), Some("A"));
+    assert_eq!(view.carry(), point);
+    let call = |j| {
+        surface
+            .expiry(j)
+            .unwrap()
+            .pricer()
+            .normalized()
+            .european_price(Call, 1.)
+            .unwrap()
+    };
+    let w = (t - 0.25) / 0.25;
+    assert_abs_diff_eq!(
+        view.european_price(Call, f)?,
+        f * discount * ((1. - w) * call(0) + w * call(2)),
+        epsilon = 1e-10
+    );
+    assert_eq!(point.forward, f);
+    assert_abs_diff_eq!(point.discount_factor.unwrap(), discount, epsilon = 1e-12);
+    assert_abs_diff_eq!(
+        point.prepaid_forward.unwrap(),
+        f * discount,
+        epsilon = 1e-10
+    );
+    assert_abs_diff_eq!(
+        point.zero_rate.unwrap(),
+        -discount.ln() / t,
+        epsilon = 1e-12
+    );
+    assert_eq!(point.implied_yield, None);
+    Ok(())
+}
+
 #[test]
 fn carry_interpolation_respects_delivery_ranges_and_shared_discounts() -> TestResult {
     let mut input = chain(vec![
@@ -748,38 +790,7 @@ fn carry_interpolation_respects_delivery_ranges_and_shared_discounts() -> TestRe
     assert_abs_diff_ne!(f, curve.forwards()[1], epsilon = 1.0);
     assert_abs_diff_ne!(d[0], d[1], epsilon = 0.001);
     for (t, discount) in [(0.375, d[1]), (0.3125, (d[0] * d[1]).sqrt())] {
-        let point = curve.interpolate_with(t, a)?;
-        let view = fit.surface.interpolate_expiry_with(t, a)?;
-        assert_eq!(view.delivery(), Some("A"));
-        assert_eq!(view.carry(), point);
-        let call = |j| {
-            fit.surface
-                .expiry(j)
-                .unwrap()
-                .pricer()
-                .normalized()
-                .european_price(Call, 1.)
-                .unwrap()
-        };
-        let w = (t - 0.25) / 0.25;
-        assert_abs_diff_eq!(
-            view.european_price(Call, f)?,
-            f * discount * ((1. - w) * call(0) + w * call(2)),
-            epsilon = 1e-10
-        );
-        assert_eq!(point.forward, f);
-        assert_abs_diff_eq!(point.discount_factor.unwrap(), discount, epsilon = 1e-12);
-        assert_abs_diff_eq!(
-            point.prepaid_forward.unwrap(),
-            f * discount,
-            epsilon = 1e-10
-        );
-        assert_abs_diff_eq!(
-            point.zero_rate.unwrap(),
-            -discount.ln() / t,
-            epsilon = 1e-12
-        );
-        assert_eq!(point.implied_yield, None);
+        assert_delivery_interpolation_point(&fit.surface, a, f, t, discount)?;
     }
 
     input.expiries[1].delivery = None;

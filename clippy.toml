@@ -12,6 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+cognitive-complexity-threshold = 25
 excessive-nesting-threshold = 7
 
 max-fn-params-bools = 1

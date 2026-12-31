@@ -446,26 +446,19 @@ fn apply_tight_parity_weights(
     }
 }
 
-// Recompute robust quote weights at the current iterate for unanchored
-// long-term books where wide-spread edge transfer interacts with pilot carry
-// offsets, keeping them frozen across that step's QP solve and verification.
-pub(super) fn dynamic_expiry_weights(
+struct DynamicBook {
+    errors: Vec<(f64, f64)>,
+    pairs: Vec<(f64, f64, [Leg; 2])>,
+    all_pairs: Vec<(f64, f64, [Leg; 2], bool)>,
+    contrast_pairs: Vec<(f64, f64, Leg, Leg)>,
+}
+
+fn collect_dynamic_book(
     chain: &PreparedChain<'_>,
-    j: usize,
-    current: &Surface,
-    plateau: bool,
+    start_row: usize,
     scores: &[Contrast],
     priced: &[(usize, f64, f64)],
-    support: (&CarryCurve, f64),
-) -> Vec<(f64, f64, f64)> {
-    let at = current.carry();
-    let (f, d) = (at.f[j], at.d[j]);
-    let (base, unresolved) = support;
-    let start_row = chain.expiries[j].rows.start;
-    let indices = priced.iter().map(|&(i, _, _)| i).collect::<Vec<_>>();
-    let mut weights = vec![1.; priced.len()];
-    let mut center_scales = vec![1.; priced.len()];
-    let mut insets = vec![0.; priced.len()];
+) -> DynamicBook {
     let mut errors = Vec::with_capacity(priced.len());
     let mut pairs = Vec::new();
     let mut all_pairs = Vec::new();
@@ -514,8 +507,22 @@ pub(super) fn dynamic_expiry_weights(
         }
         pos = end;
     }
-    // Compare residuals within each option right separately so a systematic
-    // carry offset on one side does not shrink the neighbor scale for the other.
+    DynamicBook {
+        errors,
+        pairs,
+        all_pairs,
+        contrast_pairs,
+    }
+}
+
+// Compare residuals within each option right separately so a systematic
+// carry offset on one side does not shrink the neighbor scale for the other.
+fn apply_side_residual_weights(
+    chain: &PreparedChain<'_>,
+    priced: &[(usize, f64, f64)],
+    errors: &[(f64, f64)],
+    weights: &mut [f64],
+) {
     for kind in [OptionKind::Call, OptionKind::Put] {
         let mut kind_indices = Vec::new();
         let mut kind_errors = Vec::new();
@@ -560,38 +567,119 @@ pub(super) fn dynamic_expiry_weights(
             }
         }
     }
-    apply_tight_parity_weights(&pairs, |u| chain.rows[priced[u].0].tick, &mut weights);
-    if all_pairs.len() >= 5 {
-        for (l, &(k, p, legs, tight)) in all_pairs.iter().enumerate() {
-            if tight && pairs.len() >= 5 {
-                continue;
-            }
-            let near = &all_pairs[l.saturating_sub(4)..(l + 5).min(all_pairs.len())];
-            let mut offsets = near
+}
+
+fn apply_broad_parity_weights(
+    chain: &PreparedChain<'_>,
+    priced: &[(usize, f64, f64)],
+    all_pairs: &[(f64, f64, [Leg; 2], bool)],
+    tight_count: usize,
+    weights: &mut [f64],
+) {
+    if all_pairs.len() < 5 {
+        return;
+    }
+    for (l, &(k, p, legs, tight)) in all_pairs.iter().enumerate() {
+        if tight && tight_count >= 5 {
+            continue;
+        }
+        let near = &all_pairs[l.saturating_sub(4)..(l + 5).min(all_pairs.len())];
+        let mut offsets = near
+            .iter()
+            .enumerate()
+            .filter(|&(offset, _)| l.saturating_sub(4) + offset != l)
+            .map(|(_, q)| q.1)
+            .collect::<Vec<_>>();
+        let centre = median(&mut offsets);
+        let mad = median(
+            &mut offsets
                 .iter()
-                .enumerate()
-                .filter(|&(offset, _)| l.saturating_sub(4) + offset != l)
-                .map(|(_, q)| q.1)
-                .collect::<Vec<_>>();
-            let centre = median(&mut offsets);
-            let mad = median(
-                &mut offsets
-                    .iter()
-                    .map(|v| (v - centre).abs())
-                    .collect::<Vec<_>>(),
-            );
-            let gap = (p - centre).abs();
-            for leg in legs {
-                let r = &chain.rows[priced[leg.index].0];
-                let scale = mad.hypot(2. * r.tick).hypot(0.0003 * k);
-                if gap > 3. * scale {
-                    let miss = leg.miss.min(gap);
-                    weights[leg.index] /= 1. + (miss / (3. * scale)).powi(4);
-                }
+                .map(|v| (v - centre).abs())
+                .collect::<Vec<_>>(),
+        );
+        let gap = (p - centre).abs();
+        for leg in legs {
+            let r = &chain.rows[priced[leg.index].0];
+            let scale = mad.hypot(2. * r.tick).hypot(0.0003 * k);
+            if gap > 3. * scale {
+                let miss = leg.miss.min(gap);
+                weights[leg.index] /= 1. + (miss / (3. * scale)).powi(4);
             }
         }
     }
-    for (k, score, call, put) in contrast_pairs {
+}
+
+// Integrate evidence from a subdivided one-sided vertical in strike space.
+fn apply_vertical_spacing_weights(
+    chain: &PreparedChain<'_>,
+    j: usize,
+    priced: &[(usize, f64, f64)],
+    weights: &mut [f64],
+) {
+    let live = chain.pairs[j]
+        .iter()
+        .filter(|p| {
+            chain.rows[p.call].raw_spread().is_some() && chain.rows[p.put].raw_spread().is_some()
+        })
+        .map(|p| p.strike)
+        .collect::<Vec<_>>();
+    if live.len() < 3 {
+        return;
+    }
+    let unit = median(&mut live.windows(2).map(|w| w[1] - w[0]).collect::<Vec<_>>());
+    if unit <= 0. {
+        return;
+    }
+    for kind in [OptionKind::Call, OptionKind::Put] {
+        let mut last = None::<f64>;
+        for (u, &(i, _, _)) in priced.iter().enumerate() {
+            let r = &chain.rows[i];
+            if r.kind != kind || r.raw_spread().is_none() {
+                continue;
+            }
+            if let Some(prev) = last {
+                if r.opposite
+                    .is_some_and(|o| chain.rows[o].raw_spread().is_none())
+                {
+                    weights[u] *= ((r.strike - prev) / unit).min(1.);
+                }
+            }
+            last = Some(r.strike);
+        }
+    }
+}
+
+// Recompute robust quote weights at the current iterate for unanchored
+// long-term books where wide-spread edge transfer interacts with pilot carry
+// offsets, keeping them frozen across that step's QP solve and verification.
+pub(super) fn dynamic_expiry_weights(
+    chain: &PreparedChain<'_>,
+    j: usize,
+    current: &Surface,
+    plateau: bool,
+    scores: &[Contrast],
+    priced: &[(usize, f64, f64)],
+    support: (&CarryCurve, f64),
+) -> Vec<(f64, f64, f64)> {
+    let at = current.carry();
+    let (f, d) = (at.f[j], at.d[j]);
+    let (base, unresolved) = support;
+    let start_row = chain.expiries[j].rows.start;
+    let indices = priced.iter().map(|&(i, _, _)| i).collect::<Vec<_>>();
+    let mut weights = vec![1.; priced.len()];
+    let mut center_scales = vec![1.; priced.len()];
+    let mut insets = vec![0.; priced.len()];
+    let book = collect_dynamic_book(chain, start_row, scores, priced);
+    apply_side_residual_weights(chain, priced, &book.errors, &mut weights);
+    apply_tight_parity_weights(&book.pairs, |u| chain.rows[priced[u].0].tick, &mut weights);
+    apply_broad_parity_weights(
+        chain,
+        priced,
+        &book.all_pairs,
+        book.pairs.len(),
+        &mut weights,
+    );
+    for (k, score, call, put) in book.contrast_pairs {
         weights[call.index] *= call.contrast_weight(put, score, (f - k).max(0.) / f);
         weights[put.index] *= put.contrast_weight(call, score, (k - f).max(0.) / f);
     }
@@ -636,36 +724,7 @@ pub(super) fn dynamic_expiry_weights(
             weights[u] /= (1. - (2. / 3.) * share).sqrt();
         }
     }
-    // Integrate evidence from a subdivided one-sided vertical in strike space.
-    let live = chain.pairs[j]
-        .iter()
-        .filter(|p| {
-            chain.rows[p.call].raw_spread().is_some() && chain.rows[p.put].raw_spread().is_some()
-        })
-        .map(|p| p.strike)
-        .collect::<Vec<_>>();
-    if live.len() >= 3 {
-        let unit = median(&mut live.windows(2).map(|w| w[1] - w[0]).collect::<Vec<_>>());
-        if unit > 0. {
-            for kind in [OptionKind::Call, OptionKind::Put] {
-                let mut last = None::<f64>;
-                for (u, &(i, _, _)) in priced.iter().enumerate() {
-                    let r = &chain.rows[i];
-                    if r.kind != kind || r.raw_spread().is_none() {
-                        continue;
-                    }
-                    if let Some(prev) = last {
-                        if r.opposite
-                            .is_some_and(|o| chain.rows[o].raw_spread().is_none())
-                        {
-                            weights[u] *= ((r.strike - prev) / unit).min(1.);
-                        }
-                    }
-                    last = Some(r.strike);
-                }
-            }
-        }
-    }
+    apply_vertical_spacing_weights(chain, j, priced, &mut weights);
     weights
         .into_iter()
         .zip(center_scales)

@@ -73,6 +73,49 @@ fn minimal_expiry(maturity: f64) -> ExpiryQuotes {
     )
 }
 
+fn assert_declared_dividend_serde(spec: ContractSpec, base_expiries: &[ExpiryQuotes]) {
+    let empty_chain = OptionChain::new(spec, 0.01, base_expiries.to_vec());
+    let serialized = serde_json::to_string(&empty_chain).unwrap();
+    assert!(!serialized.contains("declared_dividends"));
+    let from_omitted: OptionChain = serde_json::from_str(&serialized).unwrap();
+    assert!(from_omitted.declared_dividends.is_empty());
+
+    let mut as_value: serde_json::Value = serde_json::from_str(&serialized).unwrap();
+    for empty_val in [serde_json::Value::Null, serde_json::json!([])] {
+        as_value
+            .as_object_mut()
+            .unwrap()
+            .insert("declared_dividends".into(), empty_val);
+        let decoded: OptionChain = serde_json::from_value(as_value.clone()).unwrap();
+        assert!(decoded.declared_dividends.is_empty());
+    }
+
+    let date_only_json = serde_json::to_string(&DeclaredDividend::date_only(0.47)).unwrap();
+    assert!(!date_only_json.contains("amount"));
+    assert_eq!(
+        serde_json::from_str::<DeclaredDividend>(&date_only_json).unwrap(),
+        DeclaredDividend::date_only(0.47)
+    );
+    assert_eq!(
+        serde_json::from_str::<DeclaredDividend>(r#"{"ex_time": 0.47, "amount": null}"#).unwrap(),
+        DeclaredDividend::date_only(0.47)
+    );
+    let cash_json = serde_json::to_string(&DeclaredDividend::cash(0.47, 1.25)).unwrap();
+    assert_eq!(
+        serde_json::from_str::<DeclaredDividend>(&cash_json).unwrap(),
+        DeclaredDividend::cash(0.47, 1.25)
+    );
+    assert!(serde_json::from_str::<DeclaredDividend>(r#"{"ex_time": 0.47, "extra": 1}"#).is_err());
+    for bad in [
+        DeclaredDividend::date_only(f64::NAN),
+        DeclaredDividend::date_only(f64::INFINITY),
+        DeclaredDividend::cash(0.47, f64::NAN),
+        DeclaredDividend::cash(0.47, f64::INFINITY),
+    ] {
+        assert!(serde_json::to_string(&bad).is_err());
+    }
+}
+
 #[test]
 fn declared_dividends_validation_serde_and_order_invariance() -> Result<()> {
     let base_expiries = vec![minimal_expiry(0.25), minimal_expiry(0.50)];
@@ -175,46 +218,7 @@ fn declared_dividends_validation_serde_and_order_invariance() -> Result<()> {
 
     // Serde compatibility: omitted, null, [], unknown fields, and non-finite rejection on
     // serialize.
-    let empty_chain = OptionChain::new(spec, 0.01, base_expiries.clone());
-    let serialized = serde_json::to_string(&empty_chain).unwrap();
-    assert!(!serialized.contains("declared_dividends"));
-    let from_omitted: OptionChain = serde_json::from_str(&serialized).unwrap();
-    assert!(from_omitted.declared_dividends.is_empty());
-
-    let mut as_value: serde_json::Value = serde_json::from_str(&serialized).unwrap();
-    for empty_val in [serde_json::Value::Null, serde_json::json!([])] {
-        as_value
-            .as_object_mut()
-            .unwrap()
-            .insert("declared_dividends".into(), empty_val);
-        let decoded: OptionChain = serde_json::from_value(as_value.clone()).unwrap();
-        assert!(decoded.declared_dividends.is_empty());
-    }
-
-    let date_only_json = serde_json::to_string(&DeclaredDividend::date_only(0.47)).unwrap();
-    assert!(!date_only_json.contains("amount"));
-    assert_eq!(
-        serde_json::from_str::<DeclaredDividend>(&date_only_json).unwrap(),
-        DeclaredDividend::date_only(0.47)
-    );
-    assert_eq!(
-        serde_json::from_str::<DeclaredDividend>(r#"{"ex_time": 0.47, "amount": null}"#).unwrap(),
-        DeclaredDividend::date_only(0.47)
-    );
-    let cash_json = serde_json::to_string(&DeclaredDividend::cash(0.47, 1.25)).unwrap();
-    assert_eq!(
-        serde_json::from_str::<DeclaredDividend>(&cash_json).unwrap(),
-        DeclaredDividend::cash(0.47, 1.25)
-    );
-    assert!(serde_json::from_str::<DeclaredDividend>(r#"{"ex_time": 0.47, "extra": 1}"#).is_err());
-    for bad in [
-        DeclaredDividend::date_only(f64::NAN),
-        DeclaredDividend::date_only(f64::INFINITY),
-        DeclaredDividend::cash(0.47, f64::NAN),
-        DeclaredDividend::cash(0.47, f64::INFINITY),
-    ] {
-        assert!(serde_json::to_string(&bad).is_err());
-    }
+    assert_declared_dividend_serde(spec, &base_expiries);
 
     // Out-of-order expiries + out-of-order declared_dividends preserve caller-index diagnostics
     // on collision and produce bit-identical fits when valid.

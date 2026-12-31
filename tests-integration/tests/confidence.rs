@@ -300,6 +300,60 @@ fn screened_tight_pairs_cannot_clear_weak_forward_on_spot_fallback() -> Result<(
     Ok(())
 }
 
+fn assert_rate_offset_regimes(name: &str, base: &OptionChain) -> Result<()> {
+    // Positive control: matching 4% curve stays Informational with small rate gap.
+    let mut matched = base.clone();
+    matched.rate_curve = vec![RatePoint::new(0.25, RATE), RatePoint::new(0.50, RATE)];
+    let fit = unfold(&matched)?;
+    if name == "american_cash" {
+        assert_eq!(fit.surface.carry().dividends().unwrap().len(), 1);
+    }
+    let matched_conf = &fit.diagnostics.confidence;
+    assert_confidence_invariants(matched_conf);
+    assert_eq!(
+        matched_conf.level,
+        ConfidenceLevel::Informational,
+        "{name}: {matched_conf:?}"
+    );
+    assert!(
+        matched_conf.rate_disagreement.is_empty(),
+        "{name}: {matched_conf:?}"
+    );
+    assert!(
+        !matched_conf
+            .reasons
+            .contains(&ConfidenceReason::RateDisagreement)
+    );
+    let gap = matched_conf
+        .max_rate_gap_bp
+        .expect("rate_curve populates max_rate_gap_bp");
+    assert!(gap < 25.0, "{name}: expected < 25 bp, got {gap}");
+
+    // Mild (+60 bp) and severe (+350 bp) offsets both flag RateDisagreement,
+    // while only the severe offset escalates to Investigate.
+    for (offset, expected_level, min_gap, max_gap) in [
+        (0.006, ConfidenceLevel::Informational, 25.0, 200.0),
+        (0.035, ConfidenceLevel::Investigate, 200.0, f64::INFINITY),
+    ] {
+        let mut shifted = base.clone();
+        shifted.rate_curve = vec![
+            RatePoint::new(0.25, RATE + offset),
+            RatePoint::new(0.50, RATE + offset),
+        ];
+        let conf = &unfold(&shifted)?.diagnostics.confidence;
+        assert_confidence_invariants(conf);
+        assert_eq!(conf.level, expected_level, "{name}: {conf:?}");
+        assert!(!conf.rate_disagreement.is_empty(), "{name}: {conf:?}");
+        assert!(conf.reasons.contains(&ConfidenceReason::RateDisagreement));
+        let shifted_gap = conf.max_rate_gap_bp.unwrap();
+        assert!(
+            shifted_gap >= min_gap && shifted_gap < max_gap,
+            "{name}: {conf:?}"
+        );
+    }
+    Ok(())
+}
+
 #[test]
 fn external_rate_curve_disagreement_escalates_by_severity() -> Result<()> {
     let base_chains = [
@@ -312,83 +366,7 @@ fn external_rate_curve_disagreement_escalates_by_severity() -> Result<()> {
     ];
 
     for (name, base) in base_chains {
-        // Positive control: matching 4% curve stays Informational with small rate gap.
-        let mut matched = base.clone();
-        matched.rate_curve = vec![RatePoint::new(0.25, RATE), RatePoint::new(0.50, RATE)];
-        let fit = unfold(&matched)?;
-        if name == "american_cash" {
-            assert_eq!(fit.surface.carry().dividends().unwrap().len(), 1);
-        }
-        let matched_conf = &fit.diagnostics.confidence;
-        assert_confidence_invariants(matched_conf);
-        assert_eq!(
-            matched_conf.level,
-            ConfidenceLevel::Informational,
-            "{name}: {matched_conf:?}"
-        );
-        assert!(
-            matched_conf.rate_disagreement.is_empty(),
-            "{name}: {matched_conf:?}"
-        );
-        assert!(
-            !matched_conf
-                .reasons
-                .contains(&ConfidenceReason::RateDisagreement)
-        );
-        let gap = matched_conf
-            .max_rate_gap_bp
-            .expect("rate_curve populates max_rate_gap_bp");
-        assert!(gap < 25.0, "{name}: expected < 25 bp, got {gap}");
-
-        // Mild offset (+60 bp): flags RateDisagreement but stays Informational.
-        let mut mild = base.clone();
-        mild.rate_curve = vec![
-            RatePoint::new(0.25, RATE + 0.006),
-            RatePoint::new(0.50, RATE + 0.006),
-        ];
-        let mild_conf = &unfold(&mild)?.diagnostics.confidence;
-        assert_confidence_invariants(mild_conf);
-        assert_eq!(
-            mild_conf.level,
-            ConfidenceLevel::Informational,
-            "{name}: {mild_conf:?}"
-        );
-        assert!(
-            !mild_conf.rate_disagreement.is_empty(),
-            "{name}: {mild_conf:?}"
-        );
-        assert!(
-            mild_conf
-                .reasons
-                .contains(&ConfidenceReason::RateDisagreement)
-        );
-        let mild_gap = mild_conf.max_rate_gap_bp.unwrap();
-        assert!(mild_gap > 25.0 && mild_gap < 200.0, "{name}: {mild_conf:?}");
-
-        // Severe offset (+350 bp): escalates to Investigate on well-identified quotes.
-        let mut severe = base.clone();
-        severe.rate_curve = vec![
-            RatePoint::new(0.25, RATE + 0.035),
-            RatePoint::new(0.50, RATE + 0.035),
-        ];
-        let severe_conf = &unfold(&severe)?.diagnostics.confidence;
-        assert_confidence_invariants(severe_conf);
-        assert_eq!(
-            severe_conf.level,
-            ConfidenceLevel::Investigate,
-            "{name}: {severe_conf:?}"
-        );
-        assert!(
-            !severe_conf.rate_disagreement.is_empty(),
-            "{name}: {severe_conf:?}"
-        );
-        assert!(
-            severe_conf
-                .reasons
-                .contains(&ConfidenceReason::RateDisagreement)
-        );
-        let severe_gap = severe_conf.max_rate_gap_bp.unwrap();
-        assert!(severe_gap >= 200.0, "{name}: {severe_conf:?}");
+        assert_rate_offset_regimes(name, &base)?;
     }
 
     // Out-of-bounds rate curve (> max_rate 15%) escalates even on a weak-discount expiry.
