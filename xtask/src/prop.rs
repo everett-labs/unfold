@@ -26,6 +26,7 @@ use std::thread;
 use std::time::SystemTime;
 
 use clap::Args;
+use serde::Deserialize;
 
 use crate::ROOT;
 use crate::find_command;
@@ -53,67 +54,36 @@ pub(crate) struct CommandProp {
     no_build: bool,
 }
 
-// Cargo emits one object per line. Split fields only at the current object depth,
-// so nested target metadata and strings containing punctuation cannot spoof keys.
-fn field<'a>(object: &'a str, key: &str) -> Option<&'a str> {
-    let body = object.trim().strip_prefix('{')?.strip_suffix('}')?;
-    let mut depth = 0usize;
-    let mut quoted = false;
-    let mut escaped = false;
-    let mut start = 0;
-    for (end, ch) in body.char_indices().chain([(body.len(), ',')]) {
-        match ch {
-            _ if escaped => escaped = false,
-            '\\' if quoted => escaped = true,
-            '"' => quoted = !quoted,
-            _ if quoted => {}
-            '{' | '[' => depth += 1,
-            '}' | ']' => depth = depth.checked_sub(1)?,
-            ',' if depth == 0 => {
-                let (k, v) = body[start..end].split_once(':')?;
-                if k.trim().strip_prefix('"')?.strip_suffix('"')? == key {
-                    return Some(v.trim());
-                }
-                start = end + 1;
-            }
-            _ => {}
-        }
-    }
-    None
+#[derive(Deserialize)]
+#[serde(tag = "reason")]
+enum CargoMessage {
+    #[serde(rename = "compiler-artifact")]
+    CompilerArtifact {
+        target: CargoTarget,
+        executable: Option<PathBuf>,
+    },
+    #[serde(other)]
+    Other,
 }
 
-fn json_string(value: &str) -> Option<String> {
-    let mut chars = value.strip_prefix('"')?.strip_suffix('"')?.chars();
-    let mut result = String::new();
-    while let Some(c) = chars.next() {
-        if c != '\\' {
-            result.push(c);
-            continue;
-        }
-        result.push(match chars.next()? {
-            c @ ('"' | '\\' | '/') => c,
-            't' => '\t',
-            'n' => '\n',
-            'r' => '\r',
-            'b' => '\x08',
-            'f' => '\x0c',
-            'u' => char::from_u32(
-                u32::from_str_radix(&chars.by_ref().take(4).collect::<String>(), 16).ok()?,
-            )?,
-            _ => return None,
-        });
-    }
-    Some(result)
+#[derive(Deserialize)]
+struct CargoTarget {
+    name: String,
+    kind: Vec<String>,
 }
 
 fn cargo_executable(messages: &str) -> Option<PathBuf> {
     messages.lines().find_map(|line| {
-        if field(line, "reason")? != r#""compiler-artifact""#
-            || field(field(line, "target")?, "name")? != r#""properties""#
-        {
+        let CargoMessage::CompilerArtifact { target, executable } =
+            serde_json::from_str(line).ok()?
+        else {
             return None;
+        };
+        if target.name == "properties" && target.kind.iter().any(|kind| kind == "test") {
+            executable
+        } else {
+            None
         }
-        json_string(field(line, "executable")?).map(PathBuf::from)
     })
 }
 
@@ -239,17 +209,34 @@ mod tests {
     use super::*;
 
     #[test]
-    fn extracts_only_properties_executable() {
+    fn extracts_only_properties_test_executable() {
         let messages = r#"
-{"reason":"compiler-artifact","target":{"name":"properties"},"executable":null}
-{"reason":"compiler-artifact","target":{"name":"other"},"executable":"/tmp/wrong"}
-{"reason":"compiler-artifact","target":{"kind":["test"], "name": "properties"},"executable":"C:\\build, dir\\properties-123.exe"}
+not JSON
+{"reason":"build-finished","success":true}
+{"reason":"compiler-artifact","target":{"kind":["test"],"name":"properties"},"executable":null}
+{"reason":"compiler-artifact","target":{"kind":["test"],"name":"properties"}}
+{"reason":"compiler-artifact","target":{"kind":["bin"],"name":"properties"},"executable":"/tmp/wrong-bin"}
+{"reason":"compiler-artifact","target":{"kind":["test"],"name":"other"},"executable":"/tmp/wrong-test"}
+{"reason":"compiler-artifact","target":{"kind":["test"],"name":"properties"},"executable":"C:\\build, \"dir\"\\caf\u00e9-\uD83D\uDE00\\properties-123.exe"}
 {"reason":"build-finished","success":true}"#;
         assert_eq!(
             cargo_executable(messages),
-            Some(PathBuf::from(r"C:\build, dir\properties-123.exe"))
+            Some(PathBuf::from(
+                "C:\\build, \"dir\"\\café-😀\\properties-123.exe"
+            ))
         );
-        assert_eq!(cargo_executable("not JSON"), None);
+    }
+
+    #[test]
+    fn ignores_non_matching_or_missing_executables() {
+        let messages = r#"
+not JSON
+{"reason":"build-finished","success":true}
+{"reason":"compiler-artifact","target":{"kind":["bin"],"name":"properties"},"executable":"/tmp/wrong-bin"}
+{"reason":"compiler-artifact","target":{"kind":["test"],"name":"other"},"executable":"/tmp/wrong-test"}
+{"reason":"compiler-artifact","target":{"kind":["test"],"name":"properties"},"executable":null}
+{"reason":"compiler-artifact","target":{"kind":["test"],"name":"properties"}}"#;
+        assert_eq!(cargo_executable(messages), None);
     }
 
     #[test]
