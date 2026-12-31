@@ -876,9 +876,9 @@ impl Step<'_> {
                         let resolved = event && joint;
                         let linked = resolved || regularize_term && (!has_rate_curve || prec > 0.);
                         // With spot and a curve, a short, unresolved bend in
-                        // funding can mimic a cash jump. Halve the rate
-                        // tolerance as its price signal vanishes, attenuated
-                        // by parity precision like the base funding weight.
+                        // either log slope can mimic cash. Attenuate both by
+                        // parity precision symmetrically so neither curve
+                        // dumps bends onto the other on liquid books.
                         let short_weight = if has_rate_curve && !unanchored {
                             4. * short_share(distance, price).powi(2) / (1. + prec)
                         } else {
@@ -933,12 +933,17 @@ impl Step<'_> {
                             shared + short_weight,
                             ridge.min(ridge_limit),
                         );
+                        let yield_strength = if has_rate_curve {
+                            1. + short_weight
+                        } else {
+                            shared
+                        };
                         let yield_bend = scale.penalty(
                             yield_change,
                             0.,
                             self.carry.max_rate.max(base.q_cont[j].abs()),
                             1.,
-                            if has_rate_curve { 1. } else { shared },
+                            yield_strength,
                             (100. * dt).min(ridge_limit),
                         );
                         self.model.shapes.push(CarryShape {

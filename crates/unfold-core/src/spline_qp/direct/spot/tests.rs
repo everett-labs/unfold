@@ -147,6 +147,111 @@ fn failed_calendar_refinements_leave_no_cuts_for_damped_retries() -> Result<()> 
 }
 
 #[test]
+fn nested_loss_discounts_wide_spread_and_low_reliability_misses() -> Result<()> {
+    let times = [0.25, 0.5, 0.75];
+    let input = spot::chain_at_rate(&times, 0., &[], 0.05);
+    let cfg = FitConfig::default();
+    let bounds = times.map(|t| cfg.carry.discount_bounds(input.spec, t, false));
+    let selection = [ResolvedQuoteSelection::All; 3];
+    let score =
+        |input: &crate::OptionChain, surface: Option<&Surface>, reliability: f64| -> Result<_> {
+            let listed = input.prepare()?;
+            let (chain, raw) = prepare(&listed, &cfg)?;
+            let seed = seed::spot_seed(&chain, &raw, &cfg, &bounds, CashPolicy::Joint)?;
+            let mut driver = Driver::new(&chain, &cfg, &selection, &seed, &bounds, None)?;
+            let i = chain.expiries[0]
+                .rows
+                .clone()
+                .find(|&i| {
+                    let r = &chain.rows[i];
+                    r.strike == 100. && r.kind == OptionKind::Call
+                })
+                .unwrap();
+            driver.reliability.fill(0.);
+            driver.reliability[i] = reliability;
+            let loss = driver.spread_loss(surface.unwrap_or(&driver.pilot))?;
+            Ok((driver.pilot, loss))
+        };
+    let (reference, _) = score(&input, None, 1.)?;
+    let price = reference
+        .expiry(0)
+        .unwrap()
+        .pricer()
+        .price(OptionKind::Call, 100.)?;
+    let measure = |half: f64, reliability: f64| -> Result<f64> {
+        let mut shifted = input.clone();
+        let q = shifted.expiries[0]
+            .quotes
+            .iter_mut()
+            .find(|q| q.strike == 100. && q.kind == OptionKind::Call)
+            .unwrap();
+        q.bid = Some(price + 0.03);
+        q.ask = Some(price + 0.03 + 2. * half);
+        Ok(score(&shifted, Some(&reference), reliability)?.1)
+    };
+    // The same three-tick miss must carry far less penalty on a wide spread
+    // than on a tight spread, and must scale linearly with quote reliability.
+    let wide = measure(0.04, 1.)?;
+    let tight = measure(0.005, 1.)?;
+    let half_rel = measure(0.005, 0.5)?;
+    assert!(wide > 0. && wide < 0.5 * tight, "wide={wide} tight={tight}");
+    approx::assert_abs_diff_eq!(half_rel, 0.5 * tight, epsilon = 1e-12);
+    Ok(())
+}
+
+#[test]
+fn short_term_prepaid_dividend_above_spot_uncertainty_survives_nested_pruning() -> Result<()> {
+    // On <= 5-expiry chains regularize_term is disabled, so nested pruning must
+    // not widen its eligibility threshold to 2 * selection_noise and delete a
+    // genuine prepaid-only payment above the base spot uncertainty.
+    let times = [0.10, 0.25, 0.50, 0.75];
+    let cash = 0.45;
+    let pv = cash * (-0.05 * 0.375_f64).exp();
+    let mut input = spot::chain_at_rate(&times, 0., &[(0.375, cash)], 0.05);
+    for expiry in &mut input.expiries {
+        for q in &mut expiry.quotes {
+            if let (Some(b), Some(a)) = (q.bid, q.ask) {
+                let mid = b.midpoint(a);
+                q.bid = Some((mid - 0.12).max(input.tick));
+                q.ask = Some(mid + 0.12);
+            }
+        }
+    }
+    let listed = input.prepare()?;
+    let cfg = FitConfig::default();
+    let (chain, raw) = prepare(&listed, &cfg)?;
+    let bounds = times.map(|t| cfg.carry.discount_bounds(chain.spec, t, false));
+    let mut seed = seed::spot_seed(&chain, &raw, &cfg, &bounds, CashPolicy::Joint)?;
+    assert!(
+        2. * seed.selection_noise[2] > pv && pv > 0.001 * seed.base.s0,
+        "expected pv={pv} inside (uncertainty, 2 * selection_noise]: {:?}",
+        seed.selection_noise
+    );
+    let d: Vec<f64> = times.iter().map(|&t| (-0.05 * t).exp()).collect();
+    let f: Vec<f64> = d
+        .iter()
+        .enumerate()
+        .map(|(j, &dj)| (100. - if j >= 2 { pv } else { 0. }) / dj)
+        .collect();
+    seed.base = raw.trial(&chain, 100., f, d, vec![0., 0., pv, 0.])?;
+    let selection = [ResolvedQuoteSelection::All; 4];
+    let driver = Driver::new(&chain, &cfg, &selection, &seed, &bounds, None)?;
+    let selected = Accepted {
+        surface: driver.pilot.clone(),
+        cache: TerminalPrices::default(),
+        status: SolverStatus::Solved,
+        basis: 0.,
+    };
+    let mut cuts = vec![];
+    let mut spent = 0;
+    let fit = driver.polish(selected, &seed, false, &mut cuts, &mut spent)?;
+    let divs = fit.surface.carry().dividends().unwrap();
+    assert_eq!(divs.len(), 1, "{divs:?}");
+    approx::assert_abs_diff_eq!(divs[0].present_value, pv, epsilon = 0.08);
+    Ok(())
+}
+
+#[test]
 fn cash_polish_recovers_the_jump_without_shrinkage() -> Result<()> {
     let times = [0.1, 0.3, 0.5, 0.8];
     let input = spot::chain_at_rate(&times, 0., &[(0.2, 4.)], 0.05);
