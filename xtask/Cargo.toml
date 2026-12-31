@@ -23,6 +23,8 @@ release = false
 
 [dependencies]
 clap = { workspace = true }
+proc-macro2 = { version = "1", features = ["span-locations"] }
+syn = { version = "2", features = ["full", "visit"] }
 which = { workspace = true }
 
 [lints]

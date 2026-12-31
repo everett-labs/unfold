@@ -14,9 +14,9 @@
 
 #![deny(clippy::tests_outside_test_module)]
 
-mod asserts;
 mod docs;
 mod fuzz;
+mod lint;
 mod prop;
 
 use std::process::Command as StdCommand;
@@ -99,7 +99,7 @@ struct CommandLint {
 impl CommandLint {
     fn run(self) {
         docs::check();
-        asserts::check().expect("failed to read production sources");
+        lint::check().expect("failed to read production sources");
         run_command(make_clippy_cmd(self.fix));
         run_command(make_format_cmd(self.fix));
         run_command(make_taplo_cmd(self.fix));
