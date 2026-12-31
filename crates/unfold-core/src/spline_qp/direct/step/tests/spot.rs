@@ -12,21 +12,33 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+use std::collections::HashSet;
+
 use approx::assert_abs_diff_eq;
 
 use super::super::*;
 use crate::ContractSpec;
 use crate::DeclaredDividend;
 use crate::ErrorKind;
+use crate::ErrorKind::SolverFailure;
 use crate::ExerciseStyle::American;
 use crate::ExpiryQuotes;
+use crate::FitConfig;
 use crate::OptionChain;
 use crate::OptionKind::Call;
 use crate::OptionKind::Put;
 use crate::Quote;
 use crate::QuoteSelection;
+use crate::audit::audit_american_calendar;
 use crate::black::black_price;
 use crate::carry::estimate_carry;
+use crate::engine::SolverStatus;
+use crate::spline_qp::Probe;
+use crate::spline_qp::direct::CashPolicy;
+use crate::spline_qp::direct::Trial;
+use crate::spline_qp::direct::prepare;
+use crate::spline_qp::direct::seed;
+use crate::spline_qp::qp::PredictorPolicy;
 
 static CONFIG: std::sync::LazyLock<FitConfig> = std::sync::LazyLock::new(FitConfig::default);
 const SPEC: ContractSpec = ContractSpec::linear_spot(American);

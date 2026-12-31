@@ -12,10 +12,19 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use book::Parity;
-use quotes::sort_nearest;
-
-use super::*;
+use super::CashPolicy;
+use super::DividendMode;
+use super::book;
+use super::book::Parity;
+use super::step;
+use crate::carry::CarryConfig;
+use crate::carry::CarryCurve;
+use crate::chain::OptionKind;
+use crate::chain::PreparedChain;
+use crate::engine::FitConfig;
+use crate::error::Result;
+use crate::spline_qp::quotes;
+use crate::spline_qp::quotes::sort_nearest;
 use crate::statistics::median;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -166,7 +175,10 @@ fn crossing(points: &[Parity], fallback: f64, zero_cross: bool) -> Option<(f64, 
 
 // Local forward growth includes dividend jumps. Use a median and allow
 // the long-end cross-strike slope to corroborate faster growth.
-#[expect(clippy::too_many_arguments)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "The rate estimate combines parity books, forward support and an optional reference"
+)]
 fn crossing_rate(
     chain: &PreparedChain<'_>,
     raw: &CarryCurve,
@@ -367,6 +379,13 @@ fn rejects_smooth_carry(
     })
 }
 
+struct Level {
+    strike: f64,
+    bid: f64,
+    mid: f64,
+    ask: f64,
+}
+
 // Without a spot reference, infer a front cash window directly from opposite
 // deep-ITM exercise plateaus: call K + C_bid versus put K - P_bid.
 fn front_window_unanchored(
@@ -379,12 +398,6 @@ fn front_window_unanchored(
     let single = chain.expiries.len() == 1;
     let rows = chain.expiries[0].rows.clone().filter(|&i| selected[i]);
     let tick = rows.clone().map(|i| chain.rows[i].tick).reduce(f64::min)?;
-    struct Level {
-        strike: f64,
-        bid: f64,
-        mid: f64,
-        ask: f64,
-    }
     let plateau = |book: &[Level]| {
         let bid = median(&mut book.iter().map(|x| x.bid).collect::<Vec<_>>());
         let mid = median(&mut book.iter().map(|x| x.mid).collect::<Vec<_>>());
@@ -749,6 +762,8 @@ pub(super) fn spot_seed(
     bounds: &[(f64, f64)],
     cash_policy: CashPolicy,
 ) -> Result<Seed> {
+    const MIN_GROWTH_SPAN: f64 = 1. / 365.;
+
     let cfg = &fit_cfg.carry;
     let n = raw.f.len();
     let selected = quotes::selected_rows(chain, raw, fit_cfg.quote_selection);
@@ -989,7 +1004,6 @@ pub(super) fn spot_seed(
         bounds,
         !cfg.allow_negative_rates,
     );
-    const MIN_GROWTH_SPAN: f64 = 1. / 365.;
     let base_h = h.clone();
     let a_now = |k: usize| d[k] * f[k];
     let front_now = a_now(0);
@@ -1172,6 +1186,7 @@ mod tests {
     use super::*;
     use crate::DeclaredDividend;
     use crate::RatePoint;
+    use crate::engine::ResolvedQuoteSelection;
     use crate::unfold;
 
     #[test]

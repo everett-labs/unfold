@@ -324,6 +324,11 @@ impl Basis {
         quoted: (f64, f64),
         guide: Option<WingGuide>,
     ) {
+        // Two-point Gauss-Legendre nodes on [0, 1] integrate squared error of
+        // the piecewise-linear density exactly without a midpoint sawtooth nullspace.
+        const GAUSS_HI: f64 = 0.5 + 0.288_675_134_594_812_9;
+        const GAUSS_LO: f64 = 1. - GAUSS_HI;
+
         let w = local.atm;
         let x = self.axis.breaks();
         // Apply both wing rules outside the same one-width body. A short
@@ -336,10 +341,6 @@ impl Basis {
             let z = k.ln() / width + width / 2.;
             (-0.5 * z * z).exp() / ((2. * std::f64::consts::PI).sqrt() * k) * (w / width)
         };
-        // Two-point Gauss-Legendre nodes on [0, 1] integrate squared error of
-        // the piecewise-linear density exactly without a midpoint sawtooth nullspace.
-        const GAUSS_HI: f64 = 0.5 + 0.288_675_134_594_812_9;
-        const GAUSS_LO: f64 = 1. - GAUSS_HI;
         for (i, pair) in self.densities.windows(2).enumerate() {
             let delta = (x[i + 1] - x[i]) / w;
             let change = (pair[1].clone() - pair[0].clone()) * w;

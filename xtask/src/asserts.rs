@@ -148,16 +148,17 @@ impl Tokens<'_> {
     }
 
     fn skip_item(&mut self) {
+        enum Target {
+            Semicolon,
+            Item,
+            Entry,
+        }
+
         while self.eat("#") && self.eat("[") {
             self.skip_group();
         }
         if self.eat("pub") && self.eat("(") {
             self.skip_group();
-        }
-        enum Target {
-            Semicolon,
-            Item,
-            Entry,
         }
 
         // Look ahead without consuming the first token, which may itself open a group.

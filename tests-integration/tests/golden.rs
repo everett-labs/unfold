@@ -122,6 +122,8 @@ fn verify_distribution(
     strikes: &[f64],
     extra: &ExtraAssertions,
 ) -> TestResult<f64> {
+    const STEPS: usize = 512;
+
     let f = expiry.forward();
     let lo = strikes[0] / f;
     let hi = strikes[strikes.len() - 1] / f;
@@ -132,7 +134,6 @@ fn verify_distribution(
     let dist = expiry.distribution().normalized();
     // Sample densely between quoted strikes to catch interior peaks.
     // Integrate in x, using the actual widths of the log-spaced intervals.
-    const STEPS: usize = 512;
     let step = (hi / lo).ln() / STEPS as f64;
     let mut density = [0.0; STEPS + 1];
     density[0] = dist.density(lo);

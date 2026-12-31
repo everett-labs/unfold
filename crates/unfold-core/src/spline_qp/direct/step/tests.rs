@@ -16,9 +16,19 @@ mod spot;
 
 use super::*;
 use crate::ContractSpec;
+use crate::ErrorKind::SolverFailure;
 use crate::ExpiryQuotes;
+use crate::FitConfig;
 use crate::OptionChain;
 use crate::Quote;
+use crate::carry::CarryConfig;
+use crate::engine::SolverStatus;
+use crate::spline_qp::Probe;
+use crate::spline_qp::direct::CalendarLimit;
+use crate::spline_qp::direct::Trial;
+use crate::spline_qp::direct::Trust;
+use crate::spline_qp::direct::propagate_bounds;
+use crate::spline_qp::qp::PredictorPolicy;
 
 fn levels(spot: f64, f: f64, discount: Vec<f64>, payments: Vec<f64>) -> DecodedCarry {
     DecodedCarry {
@@ -576,7 +586,6 @@ fn check_step(case: StepCase) -> Result<()> {
     use crate::ContractSpec;
     use crate::ExerciseStyle::American;
     use crate::ExpiryQuotes;
-    use crate::FitConfig;
     use crate::OptionChain;
     use crate::PremiumStyle::Upfront;
     use crate::Quote;
@@ -743,7 +752,6 @@ fn rate_prior_predicted_and_verified_merit_match_huber_deadband() -> Result<()> 
     use crate::ContractSpec;
     use crate::ExerciseStyle::American;
     use crate::ExpiryQuotes;
-    use crate::FitConfig;
     use crate::OptionChain;
     use crate::PremiumStyle::Upfront;
     use crate::Quote;
@@ -1159,7 +1167,6 @@ fn single_expiry_funding_prior_freeze_preserves_potential_and_converges() -> Res
     use crate::ContractSpec;
     use crate::ExerciseStyle::American;
     use crate::ExpiryQuotes;
-    use crate::FitConfig;
     use crate::OptionChain;
     use crate::PremiumStyle::Upfront;
     use crate::Quote;

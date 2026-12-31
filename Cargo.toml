@@ -49,5 +49,9 @@ unused_must_use = "deny"
 
 [workspace.lints.clippy]
 allow_attributes = "deny"
+allow_attributes_without_reason = "deny"
 dbg_macro = "deny"
+items_after_statements = "deny"
 missing_safety_doc = "deny"
+shadow_same = "deny"
+wildcard_imports = "deny"

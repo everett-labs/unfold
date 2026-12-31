@@ -12,14 +12,14 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use OptionKind::Call;
-use OptionKind::Put;
-
 use super::super::*;
 use crate::ContractSpec;
 use crate::ExerciseStyle::American;
 use crate::ExpiryQuotes;
 use crate::OptionChain;
+use crate::OptionKind;
+use crate::OptionKind::Call;
+use crate::OptionKind::Put;
 use crate::Quote;
 use crate::QuoteSelection;
 use crate::audit_surface;

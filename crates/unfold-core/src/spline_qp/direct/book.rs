@@ -15,9 +15,23 @@
 use std::borrow::Cow;
 use std::ops::Range;
 
-use super::*;
+use super::step;
+use crate::black::normalized_vega_sigma;
 use crate::black::total_variance;
+use crate::carry::CarryConfig;
+use crate::carry::CarryCurve;
+use crate::chain::OptionKind;
+use crate::chain::PreparedChain;
 use crate::chain::Row;
+use crate::engine::FitConfig;
+use crate::error::Result;
+use crate::spline_qp::LOGNORMAL;
+use crate::spline_qp::SplineConfig;
+use crate::spline_qp::Surface;
+use crate::spline_qp::qp;
+use crate::spline_qp::qp::Qp;
+use crate::spline_qp::quotes;
+use crate::spline_qp::spline::Basis;
 use crate::statistics::median;
 
 // Allow for small timing differences between feeds when two ticks are tiny relative to spot.
@@ -802,6 +816,16 @@ pub(super) fn reliability(
     Ok(weights)
 }
 
+struct Stripped {
+    x: f64,
+    bid: Option<crate::prices::EuropeanCall>,
+    ask: Option<crate::prices::EuropeanCall>,
+    midpoint: Option<crate::prices::EuropeanCall>,
+    noise: f64,
+    has_spread: bool,
+    tick: f64,
+}
+
 // Compute standalone sparse smoothing from an EEP-stripped stiff probe over the
 // exact screened American book (`reliability`'s rules), so early-exercise
 // premia cannot trigger false standalone releases while valid lone ITM
@@ -829,15 +853,6 @@ pub(super) fn standalone_smoothing(
         (r.strike.to_bits(), r.kind == OptionKind::Put)
     });
     let skip_unpaired_deep_itm = !chain.spec.is_futures_style_margin() && !plateau;
-    struct Stripped {
-        x: f64,
-        bid: Option<crate::prices::EuropeanCall>,
-        ask: Option<crate::prices::EuropeanCall>,
-        midpoint: Option<crate::prices::EuropeanCall>,
-        noise: f64,
-        has_spread: bool,
-        tick: f64,
-    }
     let mut stripped = Vec::with_capacity(indices.len());
     for &i in &indices {
         let r = &chain.rows[i];

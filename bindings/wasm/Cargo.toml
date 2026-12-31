@@ -44,4 +44,15 @@ lto = true
 strip = "symbols"
 
 [lints.rust]
+unknown_lints = "deny"
 unsafe_op_in_unsafe_fn = "deny"
+
+[lints.clippy]
+allow_attributes = "deny"
+allow_attributes_without_reason = "deny"
+dbg_macro = "deny"
+items_after_statements = "deny"
+missing_safety_doc = "deny"
+shadow_same = "deny"
+tests_outside_test_module = "deny"
+wildcard_imports = "deny"

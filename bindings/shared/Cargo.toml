@@ -30,4 +30,15 @@ serde = { version = "1", features = ["derive"] }
 unfold-core = { path = "../../crates/unfold-core" }
 
 [lints.rust]
+unknown_lints = "deny"
 unsafe_code = "forbid"
+
+[lints.clippy]
+allow_attributes = "deny"
+allow_attributes_without_reason = "deny"
+dbg_macro = "deny"
+items_after_statements = "deny"
+missing_safety_doc = "deny"
+shadow_same = "deny"
+tests_outside_test_module = "deny"
+wildcard_imports = "deny"

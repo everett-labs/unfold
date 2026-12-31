@@ -12,12 +12,46 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use seed::Seed;
+use exn::bail;
 
-use super::*;
+use super::Accepted;
+use super::CashPolicy;
+use super::DIVIDEND_FLOOR_TOL;
+use super::DividendMode;
+use super::DynamicWeights;
+use super::SpotMode;
+use super::SpotPhase;
+use super::Step;
+use super::Trial;
+use super::Trust;
+use super::book;
+use super::initial_predictor;
+use super::seed;
+use super::seed::Seed;
+use super::seed::SpotAnchor;
+use super::step;
+use crate::ErrorKind::SolverFailure;
+use crate::carry::CarryCurve;
+use crate::carry::MIN_PUBLISHED_DIVIDEND_RATIO;
+use crate::chain::OptionKind;
+use crate::chain::PreparedChain;
+use crate::engine::FitConfig;
+use crate::engine::ResolvedQuoteSelection;
+use crate::error::Result;
+use crate::error::UnfoldError;
+use crate::spline_qp::CalendarCut;
+use crate::spline_qp::Probe;
+use crate::spline_qp::SplineSolution;
+use crate::spline_qp::Surface;
+use crate::spline_qp::qp::PredictorPolicy;
+use crate::spline_qp::qp::SolveMode;
+use crate::spline_qp::quotes;
 use crate::statistics::median;
 
-#[expect(clippy::too_many_arguments)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "Spot fitting needs discount bounds and cash policy alongside the common fit inputs"
+)]
 pub(super) fn fit(
     chain: &PreparedChain<'_>,
     raw: &CarryCurve,
@@ -464,7 +498,10 @@ impl<'a> Driver<'a> {
         Ok(loss)
     }
 
-    #[expect(clippy::too_many_arguments)]
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "The step combines the current spot phase and dividend mode with the solver state"
+    )]
     fn step<'b>(
         &'b self,
         mode: DividendMode<'b>,

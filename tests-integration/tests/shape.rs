@@ -956,6 +956,8 @@ fn bounded_left_tail_is_invariant_to_quote_order_and_respects_density_smooth_zer
 // Count substantial peaks over an expiry's own distribution support so narrow
 // short-dated distributions are never under-sampled.
 fn adaptive_modes(dist: &unfold_core::Distribution<'_>, width: f64) -> usize {
+    const GRID: usize = 4096;
+
     let q_lo = dist.quantile(1e-4).filter(|&v| v > 0.0 && v.is_finite());
     let q_hi = dist
         .quantile(1.0 - 1e-4)
@@ -970,7 +972,6 @@ fn adaptive_modes(dist: &unfold_core::Distribution<'_>, width: f64) -> usize {
         .unwrap_or(6.0 * width)
         .max(6.0 * width)
         .min(12.0);
-    const GRID: usize = 4096;
     let ys: Vec<f64> = (0..GRID)
         .map(|i| {
             let u = u_lo + (u_hi - u_lo) * (i as f64 / (GRID - 1) as f64);
