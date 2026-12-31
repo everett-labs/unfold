@@ -386,6 +386,17 @@ pub fn dividend_chain() -> OptionChain {
     chain
 }
 
+/// Four-expiry synthetic parameters with alternating deliveries for anchored-refit tests.
+pub fn anchor_book(spec: ContractSpec, spot: f64, r: f64) -> SynthParams {
+    SynthParams {
+        spot,
+        r,
+        deliveries: ["A", "B", "A", "B"].map(|name| Some(name.into())).into(),
+        delivery_forwards: vec![spot, spot * 1.02, spot, spot * 1.02],
+        ..SynthParams::new(spec, vec![0.10, 0.25, 0.50, 0.85])
+    }
+}
+
 #[track_caller]
 pub fn assert_invalid<T>(result: unfold_core::Result<T>, ctx: &str) {
     assert_eq!(

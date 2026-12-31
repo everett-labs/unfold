@@ -16,14 +16,15 @@
 
 use approx::assert_abs_diff_eq;
 use tests_integration::assert_audit_passed;
+use tests_integration::paired_expiry;
 use tests_integration::reference_call;
+use tests_integration::retained_pairs;
 use tests_integration::spot;
 use unfold_core::CarrySource;
 use unfold_core::ContractSpec;
 use unfold_core::ErrorKind;
 use unfold_core::ExerciseStyle::American;
 use unfold_core::ExerciseStyle::European;
-use unfold_core::Expiry;
 use unfold_core::ExpiryQuotes;
 use unfold_core::FitConfig;
 use unfold_core::OptionChain;
@@ -39,22 +40,6 @@ use unfold_core::Surface;
 use unfold_core::score_quotes;
 use unfold_core::unfold;
 use unfold_core::unfold_with;
-
-fn paired_expiry(time: f64, pairs: &[(f64, [f64; 2], [f64; 2])]) -> ExpiryQuotes {
-    let mut quotes = Vec::new();
-    for &(k, [call_bid, call_ask], [put_bid, put_ask]) in pairs {
-        quotes.push(Quote::call(k, call_bid, call_ask));
-        quotes.push(Quote::put(k, put_bid, put_ask));
-    }
-    ExpiryQuotes::new(time, quotes)
-}
-
-fn retained_pairs(expiry: Expiry<'_>) -> usize {
-    match expiry.carry_source() {
-        CarrySource::JointFit { parity_pairs, .. } => parity_pairs,
-        other => panic!("expected joint fit, got {other:?}"),
-    }
-}
 
 // Independent CRR rollback of the ex-dividend stock, including both
 // exercise opportunities immediately before and after the cash payment.

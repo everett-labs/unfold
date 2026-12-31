@@ -28,6 +28,8 @@ use serde_json::json;
 use tests_integration::TestResult;
 use tests_integration::load_fixture;
 use tests_integration::reference_call;
+use tests_integration::snapshot::restore;
+use tests_integration::snapshot::triangle_snapshot;
 use tests_integration::spot::spot_book;
 use unfold_core::ContractSpec;
 use unfold_core::DeclaredDividend;
@@ -45,26 +47,12 @@ use unfold_core::OptionKind::Put;
 use unfold_core::PremiumStyle::FuturesStyle;
 use unfold_core::Quote;
 use unfold_core::Surface;
-use unfold_core::SurfaceSnapshot;
 use unfold_core::VarianceBreakdown;
 use unfold_core::unfold;
 use unfold_core::unfold_with;
 
 fn triangle(forward: f64) -> Value {
-    json!({
-        "version": 1, "spot": forward, "default_min_tree_steps": 75, "solver_tol": 1e-8,
-        "spec": {"exercise":"european", "premium_style":"upfront",
-                 "settlement":"linear", "underlying":"spot"},
-        "expiries": [{
-            "maturity": 0.5, "quote_selection": "all", "forward": forward,
-            "prepaid_forward": forward, "discount_factor": 1., "dividend_pv_step": 0.,
-            "carry_source": {"kind":"joint_fit", "parity_pairs": 3},
-            "width": 0.2, "quoted_strike_range": [0.8 * forward, 1.2 * forward],
-            "breakpoints": [0.25, 0.5, 1., 1.5, 1.75],
-            "controls": [0.75, 2. / 3., 5. / 12., 0., 0., 0., 0.],
-            "left_tail_alpha": 2., "right_tail_lambda": 4., "left_tail_put": 0.
-        }]
-    })
+    triangle_snapshot(forward, 1., forward, [0.8 * forward, 1.2 * forward])
 }
 
 fn triangle_with_power_wing(join: f64) -> TestResult<Surface> {
@@ -85,12 +73,7 @@ fn triangle_with_power_wing(join: f64) -> TestResult<Surface> {
     ]);
     row["left_tail_alpha"] = json!(3.);
     row["left_tail_put"] = json!(put);
-    restore(wire)
-}
-
-fn restore(wire: Value) -> TestResult<Surface> {
-    let snapshot: SurfaceSnapshot = serde_json::from_value(wire)?;
-    Ok(Surface::from_snapshot(snapshot)?)
+    Ok(restore(&wire)?)
 }
 
 // Integrating the triangular density against (K-X)+ and (X-K)+ gives
@@ -107,7 +90,7 @@ fn triangle_strip(a: f64, b: f64) -> f64 {
 
 #[test]
 fn triangular_density_matches_exact_strips_and_partitions_at_knots() -> TestResult {
-    let surface = restore(triangle(1.))?;
+    let surface = restore(&triangle(1.))?;
     let e = surface.expiry(0).unwrap();
     let full = e.model_free_variance()?;
     assert_abs_diff_eq!(
@@ -146,7 +129,7 @@ fn triangular_density_matches_exact_strips_and_partitions_at_knots() -> TestResu
 
 #[test]
 fn strip_beyond_the_last_unsplit_quadrature_node_remains_visible() -> TestResult {
-    let surface = restore(triangle(1.))?;
+    let surface = restore(&triangle(1.))?;
     let e = surface.expiry(0).unwrap();
     let actual = e.model_free_variance_in(1.499..)?;
     assert!(actual > 0., "lost the final 0.001 of support, got {actual}");
@@ -166,7 +149,7 @@ fn quoted_boundaries_can_lie_on_either_side_or_coincide() -> TestResult {
     for (lo, hi) in [(60., 90.), (110., 140.), (95., 95.), (85., 126.)] {
         let mut wire = triangle(100.);
         wire["expiries"][0]["quoted_strike_range"] = json!([lo, hi]);
-        let surface = restore(wire)?;
+        let surface = restore(&wire)?;
         let e = surface.expiry(0).unwrap();
         let value: ModelFreeVariance = e.model_free_variance()?;
         let VarianceBreakdown {
@@ -202,7 +185,7 @@ fn unavailable_or_unrepresentable_metadata_preserves_full_variance() -> TestResu
     ] {
         let mut wire = triangle(forward);
         wire["expiries"][0]["quoted_strike_range"] = span;
-        let surface = restore(wire)?;
+        let surface = restore(&wire)?;
         let e = surface.expiry(0).unwrap();
         let value = e.model_free_variance()?;
         assert_eq!(value.breakdown, None);
@@ -220,7 +203,7 @@ fn next_up(x: f64) -> f64 {
 
 #[test]
 fn range_validation_precedes_empty_interval_handling() -> TestResult {
-    let surface = restore(triangle(100.))?;
+    let surface = restore(&triangle(100.))?;
     let e = surface.expiry(0).unwrap();
     let listed = surface.interpolate_expiry(e.maturity())?;
     let full = e.model_free_variance_in(..)?;
@@ -260,7 +243,7 @@ fn range_validation_precedes_empty_interval_handling() -> TestResult {
         (0.5, f64::MAX, f64::MAX),
         (0.5, 1., f64::MAX),
     ] {
-        let surface = restore(triangle(f))?;
+        let surface = restore(&triangle(f))?;
         let e = surface.expiry(0).unwrap();
         assert_eq!(
             e.model_free_variance_in(a..b).unwrap_err().kind(),
@@ -272,7 +255,7 @@ fn range_validation_precedes_empty_interval_handling() -> TestResult {
             ErrorKind::InvalidInput
         );
     }
-    let surface = restore(triangle(1.))?;
+    let surface = restore(&triangle(1.))?;
     for k in [0.8, 1., 1.2] {
         let value = surface
             .expiry(0)
@@ -295,7 +278,7 @@ fn power_wings_match_closed_form_even_near_the_log_singularity() -> TestResult {
         let row = &mut wire["expiries"][0];
         row["left_tail_alpha"] = json!(alpha);
         row["left_tail_put"] = json!(premium);
-        let surface = restore(wire)?;
+        let surface = restore(&wire)?;
         let e = surface.expiry(0).unwrap();
         let weight = alpha * premium / 0.25;
         let tiny = f64::from_bits(1);
@@ -340,7 +323,7 @@ fn exponential_wings_cover_slow_and_fast_decay_without_overflow() -> TestResult 
         (100., 0.0032286138531671792, 0.0032286138531328014),
     ] {
         let premium = 5e-9;
-        let surface = restore(with_right_wing(k, premium))?;
+        let surface = restore(&with_right_wing(k, premium))?;
         let e = surface.expiry(0).unwrap();
         let scale = 2. / e.maturity() * premium / (1. + k * premium);
         assert_relative_eq!(
@@ -374,7 +357,7 @@ fn exponential_wings_cover_slow_and_fast_decay_without_overflow() -> TestResult 
 
 #[test]
 fn positive_premium_with_unrepresentable_mass_fails_explicitly() -> TestResult {
-    let surface = restore(with_right_wing(1e-320, 1e-7))?;
+    let surface = restore(&with_right_wing(1e-320, 1e-7))?;
     let e = surface.expiry(0).unwrap();
     assert_eq!(
         e.model_free_variance().unwrap_err().kind(),
@@ -407,7 +390,7 @@ fn blending_normalizes_unequal_component_masses_before_weighting() -> TestResult
         row["left_tail_alpha"] = json!(1.0001);
     }
     wire["expiries"].as_array_mut().unwrap().push(second);
-    let surface = restore(wire)?;
+    let surface = restore(&wire)?;
     let first = surface.expiry(0).unwrap();
     let last = surface.expiry(1).unwrap();
     // With two knots the ATM variance clock is linear.
@@ -699,7 +682,7 @@ fn fitted_american_variance_is_independent_of_pricing_tree_and_round_trips() -> 
     // Keep calibration fixed and change only the pricing floor.
     let mut wire = serde_json::to_value(fit.surface.to_snapshot())?;
     wire["default_min_tree_steps"] = json!(400);
-    let repriced = restore(wire)?;
+    let repriced = restore(&wire)?;
     for (i, e) in fit.surface.expiries().enumerate() {
         let listed = fit.surface.interpolate_expiry(e.maturity())?;
         let value = e.model_free_variance()?;
@@ -748,10 +731,10 @@ fn total_variance_increases_with_maturity_at_matching_forward_ratios() -> TestRe
 
 #[test]
 fn rescaling_a_fixed_surface_preserves_normalized_strips() -> TestResult {
-    let base = restore(triangle(1.))?;
+    let base = restore(&triangle(1.))?;
     let e = base.expiry(0).unwrap();
     for f in [0.001, 1000.] {
-        let scaled = restore(triangle(f))?;
+        let scaled = restore(&triangle(f))?;
         let other = scaled.expiry(0).unwrap();
         assert_eq!(e.model_free_variance()?, other.model_free_variance()?);
         for (a, b) in BANDS {

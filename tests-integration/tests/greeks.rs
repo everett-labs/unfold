@@ -19,15 +19,17 @@ use std::f64::consts::LN_2;
 use std::f64::consts::PI;
 use std::f64::consts::SQRT_2;
 use std::f64::consts::TAU;
-use std::fmt::Debug;
 
 use approx::assert_abs_diff_eq;
 use approx::assert_relative_eq;
 use serde_json::Value;
 use serde_json::json;
 use tests_integration::TestResult;
+use tests_integration::assert_invalid_query;
 use tests_integration::load_fixture;
 use tests_integration::reference_call;
+use tests_integration::snapshot::restore;
+use tests_integration::snapshot::triangle_snapshot as linear_triangle_snapshot;
 use unfold_core::CarryQuery;
 use unfold_core::ContractSpec;
 use unfold_core::DeltaBasis;
@@ -52,33 +54,12 @@ use unfold_core::SurfaceGreeks;
 use unfold_core::unfold;
 use unfold_core::unfold_with;
 
-fn restore(wire: Value) -> TestResult<Surface> {
-    Ok(Surface::from_snapshot(serde_json::from_value(wire)?)?)
-}
-
 fn triangle(f: f64, d: f64, spot: f64) -> TestResult<Surface> {
-    restore(triangle_snapshot(f, d, spot))
+    Ok(restore(&triangle_snapshot(f, d, spot))?)
 }
 
 fn triangle_snapshot(f: f64, d: f64, spot: f64) -> Value {
-    json!({
-        "version": 1, "spot": spot, "default_min_tree_steps": 75, "solver_tol": 1e-8,
-        "spec": {"exercise":"european", "premium_style":"upfront",
-                 "settlement":"linear", "underlying":"spot"},
-        "expiries": [{
-            "maturity": 0.5, "quote_selection": "all", "forward": f,
-            "prepaid_forward": d * f, "discount_factor": d, "dividend_pv_step": 0.,
-            "carry_source": {"kind":"joint_fit", "parity_pairs": 3},
-            "width": 0.2, "quoted_strike_range": [0.8, 1.2],
-            "breakpoints": [0.25, 0.5, 1., 1.5, 1.75],
-            "controls": [0.75, 2. / 3., 5. / 12., 0., 0., 0., 0.],
-            "left_tail_alpha": 2., "right_tail_lambda": 4., "left_tail_put": 0.
-        }]
-    })
-}
-
-fn invalid<T: Debug>(result: unfold_core::Result<T>) {
-    assert_eq!(result.unwrap_err().kind(), ErrorKind::InvalidInput);
+    linear_triangle_snapshot(f, d, spot, [0.8, 1.2])
 }
 
 fn assert_basis_validation_for_strike(
@@ -90,15 +71,15 @@ fn assert_basis_validation_for_strike(
     supported: usize,
 ) -> TestResult {
     for &basis in &bases[supported..] {
-        invalid(e.black_greeks_with(kind, k, basis));
-        invalid(node.black_greeks_with(kind, k, basis));
+        assert_invalid_query(e.black_greeks_with(kind, k, basis));
+        assert_invalid_query(node.black_greeks_with(kind, k, basis));
         // Both errors are InvalidInput. The basis error must win even at zero.
         let err = e.surface_greeks_with(kind, k, basis).unwrap_err();
         assert_eq!(err.kind(), ErrorKind::InvalidInput);
         assert_eq!(*err, *e.surface_greeks_with(kind, 0., basis).unwrap_err());
         let zero = node.surface_greeks_with(kind, 0., basis).unwrap_err();
         assert_eq!(*err, *zero);
-        invalid(node.surface_greeks_with(kind, k, basis));
+        assert_invalid_query(node.surface_greeks_with(kind, k, basis));
     }
     for &basis in &bases[..supported] {
         let g = e.black_greeks_with(kind, k, basis)?;
@@ -138,13 +119,13 @@ fn contracts_validate_basis_before_iv_and_require_strictly_positive_ratios() -> 
             assert_eq!(e.iv(far)?, None);
             assert_eq!(tiny / f, 0.);
             for k in [0., -0., -1., f64::NAN, inf, -inf, tiny] {
-                invalid(e.dual_greeks(Call, k));
-                invalid(node.dual_greeks(Call, k));
+                assert_invalid_query(e.dual_greeks(Call, k));
+                assert_invalid_query(node.dual_greeks(Call, k));
                 for basis in bases {
-                    invalid(e.black_greeks_with(Call, k, basis));
-                    invalid(node.black_greeks_with(Call, k, basis));
-                    invalid(e.surface_greeks_with(Call, k, basis));
-                    invalid(node.surface_greeks_with(Call, k, basis));
+                    assert_invalid_query(e.black_greeks_with(Call, k, basis));
+                    assert_invalid_query(node.black_greeks_with(Call, k, basis));
+                    assert_invalid_query(e.surface_greeks_with(Call, k, basis));
+                    assert_invalid_query(node.surface_greeks_with(Call, k, basis));
                 }
             }
             for kind in [Call, Put] {
@@ -267,7 +248,7 @@ fn margin_roundoff_affects_only_listed_and_exact_node_strike_derivatives() -> Te
         row["discount_factor"] = json!(d);
         row["prepaid_forward"] = json!(d * row["forward"].as_f64().unwrap());
     }
-    let restored = restore(wire)?;
+    let restored = restore(&wire)?;
     let e = restored.expiry(0).unwrap();
     let k = e.forward();
     let node = restored.interpolate_expiry(e.maturity())?;
@@ -321,7 +302,7 @@ fn repeated_smile(surface: Surface) -> TestResult<Surface> {
     let mut second = rows[0].clone();
     second["maturity"] = json!(1.);
     rows.push(second);
-    restore(wire)
+    Ok(restore(&wire)?)
 }
 
 #[test]
@@ -361,9 +342,9 @@ fn subnormal_discounts_and_extreme_forwards_preserve_representable_greeks() -> T
 
     let tiny = triangle(2e-308, 2.5, 1.)?;
     let e = tiny.expiry(0).unwrap();
-    invalid(e.black_greeks(Call, f64::MAX));
-    invalid(e.dual_greeks(Call, f64::MAX));
-    invalid(e.surface_greeks(Call, f64::MAX));
+    assert_invalid_query(e.black_greeks(Call, f64::MAX));
+    assert_invalid_query(e.dual_greeks(Call, f64::MAX));
+    assert_invalid_query(e.surface_greeks(Call, f64::MAX));
     let err = e.dual_greeks(Call, e.forward()).unwrap_err();
     assert_eq!(err.kind(), ErrorKind::SolverFailure);
     let k = e.forward();
@@ -386,7 +367,7 @@ fn american_tree_resolution_does_not_affect_european_equivalent_greeks() -> Test
     let bits =
         |g: SurfaceGreeks| [g.sticky_moneyness_delta, g.sticky_moneyness_gamma].map(f64::to_bits);
     wire["default_min_tree_steps"] = json!(300);
-    let restored = restore(wire)?;
+    let restored = restore(&wire)?;
     for (a, b) in surface.expiries().zip(restored.expiries()) {
         for kind in [Call, Put] {
             for x in [0.95, 1., 1.05] {
@@ -510,7 +491,7 @@ fn fitted_gammas_keep_the_pricing_mass_when_density_is_normalized() -> TestResul
     let put = 5e-7;
     wire["expiries"][0]["left_tail_put"] = json!(put);
     let mass = 1. + 2. * put / 0.25;
-    let surface = restore(wire)?;
+    let surface = restore(&wire)?;
     let e = surface.expiry(0).unwrap();
     let k = 0.75 * forward;
     // The unit triangle has height one at this strike ratio.
@@ -541,7 +522,7 @@ fn blended_slope_retains_the_price_effect_of_unequal_component_masses() -> TestR
     second["controls"] = json!([0.75, 0.7, 0.45, 0., 0., 0., 0.]);
     second["left_tail_put"] = json!(8e-7);
     rows.push(second);
-    let surface = restore(wire)?;
+    let surface = restore(&wire)?;
     let mid = surface.interpolate_expiry(0.75)?;
     let k = 0.91 * mid.forward();
     let call = check_dual(mid, Call, k, 1e-3)?;
@@ -563,11 +544,11 @@ fn singular_power_wing_accepts_positive_strikes_and_leaves_the_join_to_the_splin
     row["left_tail_put"] = json!(5e-7);
     let mut scaled = wire.clone();
     scaled["spot"] = json!(1e-200);
-    let scaled = restore(scaled)?;
-    let surface = restore(wire)?;
+    let scaled = restore(&scaled)?;
+    let surface = restore(&wire)?;
     let e = surface.expiry(0).unwrap();
-    invalid(e.dual_greeks(Put, 0.));
-    invalid(e.surface_greeks(Put, 0.));
+    assert_invalid_query(e.dual_greeks(Put, 0.));
+    assert_invalid_query(e.surface_greeks(Put, 0.));
     check_sticky(surface.interpolate_expiry(0.5)?, Put, 0.125)?;
     let g = check_dual(surface.interpolate_expiry(0.5)?, Put, 0.125, 1e-3)?;
     let x = f64::from_bits(1);
@@ -610,7 +591,7 @@ fn exponential_wing(mut wire: Value, lambda: f64, call: f64) -> TestResult<Surfa
     for c in row["controls"].as_array_mut().unwrap() {
         *c = json!(c.as_f64().unwrap() + call);
     }
-    restore(wire)
+    Ok(restore(&wire)?)
 }
 
 #[test]
@@ -752,7 +733,7 @@ fn contracted_put_delta_retains_the_power_moment_across_a_density_gap() -> TestR
     let c1 = c - mass * (a - left) / 3.;
     let c2 = mass * (b - left) / 3.;
     row["controls"] = json!([c, c1, c2, 0., 0., 0., 0.]);
-    let surface = restore(wire)?;
+    let surface = restore(&wire)?;
     let short = surface.interpolate_expiry(0.125)?;
     let power = weight * left.sqrt() * k / (k + 0.5);
     let triangle = (16. / 15.) * (a.powf(2.5) + b.powf(2.5) - 2. * center.powf(2.5));
@@ -775,7 +756,7 @@ fn contracted_atm_put_retains_a_tiny_moment_in_a_density_gap() -> TestResult {
     row["left_tail_put"] = json!(0.0625 / (1. + k));
     row["breakpoints"] = json!([0.125, 2. - h, 2., 2. + h, 3.]);
     row["controls"] = json!([0.9375, 0.65625, 0.34375, 0., 0., 0., 0.]);
-    let surface = restore(wire)?;
+    let surface = restore(&wire)?;
     let short = surface.interpolate_expiry(0.125)?;
     let power = 0.125_f64.sqrt() * k / (k + 0.5);
     let triangle =
@@ -801,7 +782,7 @@ fn dominant_right_wing_preserves_tiny_put_deltas_above_the_forward() -> TestResu
     // A linear call between the wings has zero spline density.
     let controls = [33., 30., 23., 14., 6., 2., 0.].map(|i| call + lambda * call * i / 24.);
     row["controls"] = json!(controls);
-    let surface = restore(wire)?;
+    let surface = restore(&wire)?;
     let short = surface.interpolate_expiry(0.405)?;
     let k = alpha - 1.;
     let power = (1. - lambda * call) * left.powf(0.9) * k / (k + 0.9);
@@ -839,7 +820,7 @@ fn dominant_power_wing_preserves_tiny_call_deltas_at_the_join() -> TestResult {
     row["left_tail_put"] = json!(put);
     row["right_tail_lambda"] = json!(1e-50);
     row["controls"] = json!([call + increment, call, call, call, call, call, call]);
-    let surface = restore(wire)?;
+    let surface = restore(&wire)?;
     let short = surface.interpolate_expiry(0.125)?;
     let mass = 3. * increment / h;
     let weight = 3. * put / left;
@@ -913,7 +894,7 @@ fn contracted_power_wing_covers_the_forward_even_at_tiny_maturities() -> TestRes
     row["controls"] = json!([1. - j + put, w * w / 6., w / 8., 1. / 16., 0., 0., 0.]);
     row["left_tail_alpha"] = json!(3.);
     row["left_tail_put"] = json!(put);
-    let surface = restore(wire)?;
+    let surface = restore(&wire)?;
     let short = surface.interpolate_expiry(0.125)?;
     let mean = (4. * SQRT_2 - 2.) / 3.75;
     let end = j.sqrt() / mean;
@@ -946,7 +927,7 @@ fn contracted_density_keeps_precision_when_wing_mass_times_exponent_is_subnormal
     let row = &mut wire["expiries"][0];
     row["left_tail_alpha"] = json!(1.0001);
     row["left_tail_put"] = json!(1e-312);
-    let surface = restore(wire)?;
+    let surface = restore(&wire)?;
     let short = surface.interpolate_expiry(0.125)?;
     let k = 1e-310;
     let expected = (short.distribution().cdf(k) / k) * (2. * (1.0001 - 1.));
@@ -1013,7 +994,7 @@ fn power_wing_scales_before_the_ratio_derivatives_leave_float_range() -> TestRes
     let mut wire = triangle_snapshot(1e307, 1., 1e307);
     wire["expiries"][0]["left_tail_alpha"] = json!(1.0001);
     wire["expiries"][0]["left_tail_put"] = json!(5e-7);
-    let large = restore(wire)?;
+    let large = restore(&wire)?;
     for (t, exponent) in [(0.5, 1.0001 - 1.), (0.125, 2. * (1.0001 - 1.))] {
         let e = large.interpolate_expiry(t)?;
         let x = 1e-16 / e.forward();
@@ -1030,7 +1011,7 @@ fn power_wing_scales_before_the_ratio_derivatives_leave_float_range() -> TestRes
     let mut wire = tiny_inverse();
     wire["expiries"][0]["left_tail_alpha"] = json!(10.);
     wire["expiries"][0]["left_tail_put"] = json!(5e-8);
-    let small = restore(wire)?;
+    let small = restore(&wire)?;
     let short = small.interpolate_expiry(0.125)?;
     // The contracted power exponent is 18. Anchor the CDF where it is normal.
     let delta = short.distribution().cdf(1e-210) / short.forward() * 1e-234;
@@ -1060,7 +1041,7 @@ fn tiny_conditioned_mass_does_not_collapse_the_contracted_spline_denominator() -
     row["breakpoints"] = json!([0.25, 0.5, 1., 1.5, 1.75, 64., 128.]);
     row["controls"] = json!([0.75, 2. / 3., 5. / 12., 0., 0., 0., 0., 0., 1e-307]);
     row["right_tail_lambda"] = json!(0.2);
-    let surface = restore(wire)?;
+    let surface = restore(&wire)?;
     let s = 1e-16;
     let e = surface.interpolate_expiry(0.5 * s * s)?;
     let low = 1. + f64::EPSILON;
@@ -1100,7 +1081,7 @@ fn flat_vol_recovers_black_sensitivities_with_negative_rates_and_yields() -> Tes
     row["forward"] = json!(100.);
     row["discount_factor"] = json!(1.02);
     row["prepaid_forward"] = json!(102.);
-    let surface = restore(wire)?;
+    let surface = restore(&wire)?;
     let e = surface.expiry(0).unwrap();
     for (basis, m) in [(Forward, 1.), (DiscountedForward, 1.02), (Spot, 102. / 96.)] {
         for k in [90., 100., 110.] {
@@ -1185,7 +1166,7 @@ fn spot_gamma_keeps_the_multiplier_and_underlying_separate() -> TestResult {
     // The normalized put underflows, but both spot sensitivities survive.
     let mut wire = triangle_snapshot(1., 1., 1e-200);
     wire["expiries"][0]["left_tail_put"] = json!(5e-8);
-    let surface = restore(wire)?;
+    let surface = restore(&wire)?;
     let e = surface.expiry(0).unwrap();
     let k = 1e-200;
     assert_eq!(e.european_price(Put, k)?, 0.);

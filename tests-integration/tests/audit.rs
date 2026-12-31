@@ -14,12 +14,12 @@
 
 //! Standalone surface audits, quote scoring and butterfly/calendar checks.
 
-use std::fmt::Debug;
 use std::mem;
 
 use approx::assert_abs_diff_eq;
 use tests_integration::TestResult;
 use tests_integration::assert_audit_passed;
+use tests_integration::assert_invalid_query;
 use tests_integration::load_fixture;
 use tests_integration::reference_call;
 use unfold_core::AuditReport;
@@ -41,12 +41,6 @@ use unfold_core::audit_surface;
 use unfold_core::score_quotes;
 use unfold_core::unfold;
 use unfold_core::unfold_with;
-
-#[track_caller]
-fn assert_invalid_query<T: Debug>(query: Result<T>) {
-    let err = query.expect_err("invalid query input");
-    assert_eq!(err.kind(), ErrorKind::InvalidInput, "{err}");
-}
 
 fn disjoint_american_chain(early_forward: f64, later_forward: f64, tick: f64) -> OptionChain {
     // With the same total variance, increasing the forward pushes the

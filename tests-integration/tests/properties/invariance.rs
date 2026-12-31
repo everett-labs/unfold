@@ -20,12 +20,14 @@ use serde_json::json;
 use tests_integration::harness::Rng;
 use tests_integration::harness::Stream;
 use tests_integration::harness::SynthParams;
+use tests_integration::harness::anchor_book;
 use tests_integration::harness::assert_fit_invariants;
 use tests_integration::harness::assert_invalid;
 use tests_integration::harness::audit;
 use tests_integration::harness::build_synthetic_chain;
 use tests_integration::harness::checked;
 use tests_integration::harness::dividend_chain;
+use tests_integration::scale_chain;
 use unfold_core::CarryQuery;
 use unfold_core::ContractSpec;
 use unfold_core::DeclaredDividend;
@@ -272,35 +274,16 @@ fn permutation_invariance_holds_across_randomized_chains() {
     }
 }
 
-fn rescale(chain: &mut OptionChain, scale: f64) {
-    // Inverse quotes are already expressed in units of the underlying.
-    let premium = if chain.spec.is_inverse() { 1.0 } else { scale };
-    chain.tick *= premium;
-    chain.spot_ref = chain.spot_ref.map(|s| s * scale);
-    for dividend in &mut chain.declared_dividends {
-        dividend.amount = dividend.amount.map(|cash| cash * scale);
-    }
-    for expiry in &mut chain.expiries {
-        expiry.public_forward = expiry.public_forward.map(|f| f * scale);
-        for quote in &mut expiry.quotes {
-            quote.strike *= scale;
-            quote.bid = quote.bid.map(|price| price * premium);
-            quote.ask = quote.ask.map(|price| price * premium);
-            quote.tick = quote.tick.map(|tick| tick * premium);
-        }
-    }
-}
-
 #[test]
 fn scale_invariance_holds_across_randomized_chains() {
     let mut failures = Vec::new();
     for i in 0..property_case_count(24) {
         let (mut rng, ctx) = case(Stream::Scale, i);
-        let mut chain = paired_chain(&mut rng, Comparison::Scale);
+        let chain = paired_chain(&mut rng, Comparison::Scale);
         let original = checked(fit_surface(&chain, &ctx), &ctx);
         let scale = *rng.choose(&[10.0, 100.0, 1000.0, 0.01]);
         let ctx = format!("{ctx} {:?} scale={scale}", chain.spec);
-        rescale(&mut chain, scale);
+        let chain = scale_chain(chain, scale);
         let changed = checked(fit_surface(&chain, &ctx), &ctx);
         let diff = drift(&original, &changed, scale, &ctx);
         if !diff.within(1e-4) {
@@ -413,16 +396,6 @@ fn snapshot_roundtrip_preserves_surface_and_discrete_carry() {
                 }
             }
         }
-    }
-}
-
-fn anchor_book(spec: ContractSpec, spot: f64, r: f64) -> SynthParams {
-    SynthParams {
-        spot,
-        r,
-        deliveries: ["A", "B", "A", "B"].map(|name| Some(name.into())).into(),
-        delivery_forwards: vec![spot, spot * 1.02, spot, spot * 1.02],
-        ..SynthParams::new(spec, vec![0.10, 0.25, 0.50, 0.85])
     }
 }
 

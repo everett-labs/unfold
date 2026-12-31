@@ -17,6 +17,7 @@
 use serde_json::Value;
 use serde_json::json;
 use tests_integration::harness::SynthParams;
+use tests_integration::harness::anchor_book;
 use tests_integration::harness::assert_fit_invariants;
 use tests_integration::harness::assert_invalid;
 use tests_integration::harness::audit;
@@ -41,16 +42,6 @@ use unfold_core::RatePoint;
 use unfold_core::Surface;
 use unfold_core::SurfaceSnapshot;
 use unfold_core::unfold_with;
-
-fn book(spec: ContractSpec, spot: f64, r: f64) -> SynthParams {
-    SynthParams {
-        spot,
-        r,
-        deliveries: ["A", "B", "A", "B"].map(|name| Some(name.into())).into(),
-        delivery_forwards: vec![spot, spot * 1.02, spot, spot * 1.02],
-        ..SynthParams::new(spec, vec![0.10, 0.25, 0.50, 0.85])
-    }
-}
 
 fn dividend_surface(ctx: &str) -> Surface {
     let chain = dividend_chain();
@@ -441,7 +432,7 @@ fn extreme_strike_ratios_preserve_invariants() {
 #[test]
 fn extreme_magnitude_inputs_preserve_invariants() {
     let ctx = "extreme_magnitude";
-    let params = book(ContractSpec::linear_spot(American), 100., 0.04);
+    let params = anchor_book(ContractSpec::linear_spot(American), 100., 0.04);
     let base = build_deterministic_chain(&params).chain;
     let config = FitConfig::default();
     let mut ok_count = 0;

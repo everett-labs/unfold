@@ -17,13 +17,16 @@
 use approx::abs_diff_eq;
 use approx::assert_abs_diff_eq;
 use approx::assert_abs_diff_ne;
+use tests_integration::audited_surface;
+use tests_integration::european_futures_chain;
+use tests_integration::iv_shifts;
 use tests_integration::load_fixture;
+use tests_integration::parity_chain;
 use tests_integration::reference_call;
 use unfold_core::ContractSpec;
 use unfold_core::ErrorKind;
 use unfold_core::ExerciseStyle::American;
 use unfold_core::ExerciseStyle::European;
-use unfold_core::Expiry;
 use unfold_core::ExpiryQuotes;
 use unfold_core::FitConfig;
 use unfold_core::OptionChain;
@@ -39,26 +42,6 @@ use unfold_core::Surface;
 use unfold_core::score_quotes;
 use unfold_core::unfold;
 use unfold_core::unfold_with;
-
-// Compare IVs in volatility points at 31 fixed clean strikes, even when carry moves.
-fn iv_shifts(clean: Expiry<'_>, before: Expiry<'_>, after: Expiry<'_>) -> Result<(f64, f64)> {
-    let width = clean.atm_total_variance().unwrap().sqrt();
-    assert!(width.is_finite() && width > 0.0);
-    let mut shifts = [0.0; 31];
-    for (i, step) in (-15..=15).enumerate() {
-        let k = clean.forward() * (f64::from(step) * width / 10.0).exp();
-        shifts[i] = 100.0 * (after.iv(k)?.unwrap() - before.iv(k)?.unwrap()).abs();
-        assert!(shifts[i].is_finite());
-    }
-    shifts.sort_by(f64::total_cmp);
-    Ok((shifts[15], shifts[30]))
-}
-
-fn audited_surface(chain: &OptionChain) -> Result<Surface> {
-    let fit = unfold(chain)?;
-    assert!(fit.audit.as_ref().is_some_and(|a| a.passed));
-    Ok(fit.surface)
-}
 
 #[derive(Clone, Copy, Debug)]
 enum QuoteChange {
@@ -172,13 +155,6 @@ fn check_change(
     Ok(())
 }
 
-fn european_futures_chain(forward: f64, tick: f64, quotes: Vec<Quote>) -> OptionChain {
-    let mut expiry = ExpiryQuotes::new(1.0, quotes);
-    expiry.public_forward = Some(forward);
-    let spec = ContractSpec::linear_futures(European, FuturesStyle);
-    OptionChain::new(spec, tick, vec![expiry])
-}
-
 fn max_price_gap(actual: &[f64], reference: &[f64]) -> f64 {
     assert!(!actual.is_empty() && actual.len() == reference.len());
     actual
@@ -189,20 +165,6 @@ fn max_price_gap(actual: &[f64], reference: &[f64]) -> f64 {
             (a - b).abs()
         })
         .fold(0.0, f64::max)
-}
-
-// No published forward. Each pair implies F = 100 minus the shift on its put.
-fn parity_chain(strikes: &[f64], terms: impl Fn(f64) -> (f64, f64)) -> OptionChain {
-    let mut quotes = Vec::new();
-    for &k in strikes {
-        let (half, shift) = terms(k);
-        let call = 100.0 * reference_call(k / 100.0, 0.04);
-        let put = call + k - 100.0 + shift;
-        quotes.push(Quote::call(k, call - half, call + half));
-        quotes.push(Quote::put(k, put - half, put + half));
-    }
-    let spec = ContractSpec::linear_futures(European, FuturesStyle);
-    OptionChain::new(spec, 0.01, vec![ExpiryQuotes::new(1.0, quotes)])
 }
 
 fn check_quote_selection(

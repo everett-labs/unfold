@@ -18,6 +18,8 @@ use std::time::Duration;
 
 use approx::abs_diff_eq;
 use approx::assert_abs_diff_eq;
+use tests_integration::assert_same_fit;
+use tests_integration::european_futures_chain;
 use tests_integration::load_fixture;
 use tests_integration::reference_call;
 use unfold_core::ContractSpec;
@@ -28,7 +30,6 @@ use unfold_core::ExerciseStyle::American;
 use unfold_core::ExerciseStyle::European;
 use unfold_core::Expiry;
 use unfold_core::ExpiryQuotes;
-use unfold_core::Fit;
 use unfold_core::FitConfig;
 use unfold_core::OptionChain;
 use unfold_core::OptionKind;
@@ -68,37 +69,6 @@ fn check_float(field: &str, get: fn(&mut FitConfig) -> &mut f64, zero_allowed: b
     } else {
         assert_invalid_config(&cfg, field);
     }
-}
-
-fn assert_same_fit(chain: &OptionChain, changed: &OptionChain) -> (Fit, Fit) {
-    let base = unfold(chain).expect("original fit");
-    let other = unfold(changed).expect("modified fit");
-    let (a, b) = (base.surface.carry(), other.surface.carry());
-    assert_eq!(a.forwards(), b.forwards());
-    assert_eq!(a.discount_factors(), b.discount_factors());
-    assert_eq!(a.spot(), b.spot());
-    assert_eq!(a.sources(), b.sources());
-    assert_eq!(a.dividends(), b.dividends());
-    assert_eq!(base.diagnostics.quote_fit, other.diagnostics.quote_fit);
-    let pairs = base.surface.expiries().zip(other.surface.expiries());
-    assert_eq!(pairs.len(), chain.expiries.len());
-    let mut expiries: Vec<_> = chain.expiries.iter().collect();
-    expiries.sort_by(|a, b| a.maturity.total_cmp(&b.maturity));
-    for (expiry, (a, b)) in expiries.into_iter().zip(pairs) {
-        let contracts: Vec<_> = expiry.quotes.iter().map(|r| (r.kind, r.strike)).collect();
-        assert_eq!(
-            a.prices(&contracts).expect("original prices"),
-            b.prices(&contracts).expect("modified prices")
-        );
-    }
-    (base, other)
-}
-
-fn european_futures_chain(forward: f64, tick: f64, quotes: Vec<Quote>) -> OptionChain {
-    let mut expiry = ExpiryQuotes::new(1.0, quotes);
-    expiry.public_forward = Some(forward);
-    let spec = ContractSpec::linear_futures(European, FuturesStyle);
-    OptionChain::new(spec, tick, vec![expiry])
 }
 
 #[test]

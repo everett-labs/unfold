@@ -16,6 +16,7 @@
 
 use approx::assert_abs_diff_eq;
 use serde_json::json;
+use tests_integration::audited_surface;
 use tests_integration::load_fixture;
 use tests_integration::reference_call;
 use tests_integration::spot;
@@ -35,12 +36,6 @@ use unfold_core::Quote;
 use unfold_core::Result;
 use unfold_core::Surface;
 use unfold_core::unfold;
-
-fn audited_surface(chain: &OptionChain) -> Result<Surface> {
-    let fit = unfold(chain)?;
-    assert!(fit.audit.as_ref().is_some_and(|a| a.passed));
-    Ok(fit.surface)
-}
 
 fn dividend_expiry(t: f64, prepaid: f64, rate: f64, tick: f64, count: usize) -> ExpiryQuotes {
     let discount = (-rate * t).exp();
