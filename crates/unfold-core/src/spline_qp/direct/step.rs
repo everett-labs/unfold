@@ -43,6 +43,7 @@ use crate::error::Result;
 use crate::error::UnfoldError;
 use crate::expiry::CalendarPricers;
 use crate::prices::NormalizedCall;
+use crate::prices::RawSpread;
 use crate::spline_qp::GAP;
 use crate::spline_qp::LOGNORMAL;
 use crate::spline_qp::SplineSolution;
@@ -2140,52 +2141,24 @@ impl<'a> Step<'a> {
                     mid_weight / 2.,
                     self.damping * move_weight,
                 );
-                if q.weight > 0. {
-                    if let Some(spread) = spread {
-                        if mid_weight > 0. {
-                            let row = normalized.clone() + Row::constant(error);
-                            let loss = PendingLoss::Quadratic {
-                                row,
-                                weight: mid_weight,
-                            };
-                            if error.abs() > 1. - guard {
-                                loss.expand(qp);
-                            } else {
-                                pending.push(loss);
-                            }
-                        }
-                        let edge_weight = (1. - q.center) * q.weight;
-                        if edge_weight > 0. {
-                            for (limit, side) in [
-                                (spread.bid.value() + q.inset, -1.),
-                                (spread.ask.value() - q.inset, 1.),
-                            ] {
-                                let edge_err = side * (q.value - limit) / q.noise;
-                                let edge_row =
-                                    movement.clone() * (side / q.noise) + Row::constant(edge_err);
-                                let loss = PendingLoss::Inactive {
-                                    row: edge_row,
-                                    weight: edge_weight,
-                                };
-                                if edge_err > -guard {
-                                    loss.expand(qp);
-                                } else {
-                                    pending.push(loss);
-                                }
-                            }
-                        }
-                    } else {
-                        let loss = PendingLoss::Inactive {
-                            row: normalized.clone() * q.sign + Row::constant(error),
-                            weight: q.weight,
-                        };
-                        if error > -guard {
-                            loss.expand(qp);
-                        } else {
-                            pending.push(loss);
-                        }
-                    }
-                }
+                add_quote_losses(
+                    qp,
+                    pending,
+                    &QuoteLossTerms {
+                        movement: &movement,
+                        normalized: &normalized,
+                        spread,
+                        weight: q.weight,
+                        center: q.center,
+                        inset: q.inset,
+                        value: q.value,
+                        noise: q.noise,
+                        sign: q.sign,
+                        mid_weight,
+                        error,
+                        guard,
+                    },
+                );
                 self.model.metric.push((normalized, move_weight));
                 let model = QuoteModel {
                     row: r,
@@ -2659,6 +2632,65 @@ impl<'a> Step<'a> {
             cache.merge(local_cache);
         }
         Ok((change, res))
+    }
+}
+
+fn record_loss(qp: &mut Qp, pending: &mut Vec<PendingLoss>, loss: PendingLoss, active: bool) {
+    if active {
+        loss.expand(qp);
+    } else {
+        pending.push(loss);
+    }
+}
+
+struct QuoteLossTerms<'a> {
+    movement: &'a Row,
+    normalized: &'a Row,
+    spread: Option<RawSpread>,
+    weight: f64,
+    center: f64,
+    inset: f64,
+    value: f64,
+    noise: f64,
+    sign: f64,
+    mid_weight: f64,
+    error: f64,
+    guard: f64,
+}
+
+fn add_quote_losses(qp: &mut Qp, pending: &mut Vec<PendingLoss>, terms: &QuoteLossTerms<'_>) {
+    if terms.weight.is_nan() || terms.weight <= 0. {
+        return;
+    }
+    let Some(spread) = terms.spread else {
+        let loss = PendingLoss::Inactive {
+            row: terms.normalized.clone() * terms.sign + Row::constant(terms.error),
+            weight: terms.weight,
+        };
+        record_loss(qp, pending, loss, terms.error > -terms.guard);
+        return;
+    };
+    if terms.mid_weight > 0. {
+        let loss = PendingLoss::Quadratic {
+            row: terms.normalized.clone() + Row::constant(terms.error),
+            weight: terms.mid_weight,
+        };
+        record_loss(qp, pending, loss, terms.error.abs() > 1. - terms.guard);
+    }
+    let edge_weight = (1. - terms.center) * terms.weight;
+    if edge_weight > 0. {
+        for (limit, side) in [
+            (spread.bid.value() + terms.inset, -1.),
+            (spread.ask.value() - terms.inset, 1.),
+        ] {
+            let edge_err = side * (terms.value - limit) / terms.noise;
+            let edge_row = terms.movement.clone() * (side / terms.noise) + Row::constant(edge_err);
+            let loss = PendingLoss::Inactive {
+                row: edge_row,
+                weight: edge_weight,
+            };
+            record_loss(qp, pending, loss, edge_err > -terms.guard);
+        }
     }
 }
 

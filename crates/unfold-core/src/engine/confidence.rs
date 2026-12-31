@@ -293,7 +293,7 @@ pub(crate) fn assess(
     }
 
     let mut candidates = find_actionable_suspects(chain, carry, cfg);
-    let mut suspect_strike = candidates.first().copied().map(Suspect::to_public);
+    let suspect_strike = candidates.first().copied().map(Suspect::to_public);
     if suspect_strike.is_some() {
         reasons.push(ConfidenceReason::QuoteConflict);
         level = level.max(ConfidenceLevel::Investigate);
@@ -301,141 +301,192 @@ pub(crate) fn assess(
 
     candidates.truncate(2);
     let run_smooth = smooth_candidate(chain, surface);
-    let mut sensitivity = None;
+    let mut outcome = CounterfactualOutcome {
+        level,
+        reasons,
+        suspect_strike,
+        sensitivity: None,
+    };
 
     if chain.spec.is_american() && (!candidates.is_empty() || run_smooth) {
         if !(cfg.run_audit && audit.is_some_and(|report| report.passed)) {
             if run_smooth {
-                reasons.push(ConfidenceReason::CompetingCarryModel);
-                level = level.max(ConfidenceLevel::Investigate);
+                outcome.reasons.push(ConfidenceReason::CompetingCarryModel);
+                outcome.level = outcome.level.max(ConfidenceLevel::Investigate);
             }
-            reasons.push(ConfidenceReason::IncompleteCheck);
-            level = level.max(ConfidenceLevel::Investigate);
+            outcome.reasons.push(ConfidenceReason::IncompleteCheck);
+            outcome.level = outcome.level.max(ConfidenceLevel::Investigate);
         } else {
-            let mut jobs = Vec::with_capacity(candidates.len() + usize::from(run_smooth));
-            for candidate in &candidates {
-                jobs.push(CounterfactualJob::DropStrike {
-                    expiry_index: candidate.expiry_index,
-                    strike: candidate.strike,
-                });
-            }
-            if run_smooth {
-                jobs.push(CounterfactualJob::NoPayments);
-            }
-
-            let outcomes = run_parallel(&jobs, |job| match *job {
-                CounterfactualJob::DropStrike {
-                    expiry_index,
-                    strike,
-                } => {
-                    let reduced = chain_without_strikes(input, chain, &[(expiry_index, strike)]);
-                    Engine::solve_counterfactual(&reduced, cfg, anchor, CashPolicy::Joint)
-                }
-                CounterfactualJob::NoPayments => {
-                    Engine::solve_counterfactual(input, cfg, anchor, CashPolicy::NoPayments)
-                }
-            });
-
-            let mut outcomes = outcomes.into_iter();
-            let mut best_deletion: Option<(Suspect, CounterfactualSensitivity)> = None;
-            let mut incomplete = false;
-            for candidate in candidates {
-                match outcomes.next().flatten() {
-                    Some(alt) => {
-                        let candidate_sensitivity =
-                            measure_sensitivity(surface, &alt, chain.min_tick());
-                        let better = best_deletion.is_none_or(|(_, prev)| {
-                            let (prev_tier, prev_mag) = sensitivity_rank(&prev);
-                            let (cur_tier, cur_mag) = sensitivity_rank(&candidate_sensitivity);
-                            cur_tier > prev_tier || (cur_tier == prev_tier && cur_mag > prev_mag)
-                        });
-                        if better {
-                            best_deletion = Some((candidate, candidate_sensitivity));
-                        }
-                    }
-                    None => incomplete = true,
-                }
-            }
-
-            if let Some((best_candidate, best_sensitivity)) = best_deletion {
-                sensitivity = Some(best_sensitivity);
-                if is_excessive(&best_sensitivity) {
-                    suspect_strike = Some(best_candidate.to_public());
-                    reasons.push(ConfidenceReason::ExcessiveStrikeInfluence);
-                }
-                if is_material(&best_sensitivity) {
-                    level = level.max(ConfidenceLevel::Unresolved);
-                }
-            }
-            if incomplete {
-                reasons.push(ConfidenceReason::IncompleteCheck);
-            }
-
-            if run_smooth {
-                reasons.push(ConfidenceReason::CompetingCarryModel);
-                level = level.max(ConfidenceLevel::Investigate);
-                match outcomes.next().flatten() {
-                    None => reasons.push(ConfidenceReason::IncompleteCheck),
-                    Some(smooth_surface) => {
-                        let smooth_sensitivity =
-                            measure_sensitivity(surface, &smooth_surface, chain.min_tick());
-                        sensitivity = Some(match sensitivity {
-                            Some(existing) => merge_sensitivity(existing, smooth_sensitivity),
-                            None => smooth_sensitivity,
-                        });
-                        match evidence(chain, &smooth_surface, surface) {
-                            None => reasons.push(ConfidenceReason::IncompleteCheck),
-                            Some((cash_gain, supporter, support_count)) => {
-                                if cash_gain <= 0.01 || support_count < 3 {
-                                    level = level.max(ConfidenceLevel::Unresolved);
-                                } else {
-                                    let check_chain =
-                                        chain_without_strikes(input, chain, &[supporter]);
-                                    match Engine::solve_counterfactual(
-                                        &check_chain,
-                                        cfg,
-                                        anchor,
-                                        CashPolicy::Joint,
-                                    ) {
-                                        None => reasons.push(ConfidenceReason::IncompleteCheck),
-                                        Some(check_surface) => {
-                                            let check_sensitivity = measure_sensitivity(
-                                                surface,
-                                                &check_surface,
-                                                chain.min_tick(),
-                                            );
-                                            let has_div = check_surface
-                                                .carry()
-                                                .dividends()
-                                                .is_some_and(|divs| !divs.is_empty());
-                                            if check_sensitivity.unstable_dividends || !has_div {
-                                                level = level.max(ConfidenceLevel::Unresolved);
-                                            }
-                                        }
-                                    }
-                                }
-                            }
-                        }
-                    }
-                }
-            }
+            let ctx = CounterfactualContext {
+                input,
+                chain,
+                surface,
+                cfg,
+                anchor,
+            };
+            ctx.assess(candidates, run_smooth, &mut outcome);
         }
     }
 
-    reasons.sort();
-    reasons.dedup();
+    outcome.reasons.sort();
+    outcome.reasons.dedup();
 
     CalibrationConfidence {
-        level,
-        reasons,
+        level: outcome.level,
+        reasons: outcome.reasons,
         weak_forwards,
         weak_discounts,
         rate_disagreement,
         max_rate_gap_bp,
         dividend_disagreement,
         max_dividend_gap_ticks,
-        suspect_strike,
-        sensitivity,
+        suspect_strike: outcome.suspect_strike,
+        sensitivity: outcome.sensitivity,
+    }
+}
+
+struct CounterfactualContext<'a> {
+    input: &'a OptionChain,
+    chain: &'a PreparedChain<'a>,
+    surface: &'a Surface,
+    cfg: &'a FitConfig,
+    anchor: Option<&'a Surface>,
+}
+
+struct CounterfactualOutcome {
+    level: ConfidenceLevel,
+    reasons: Vec<ConfidenceReason>,
+    suspect_strike: Option<SuspectStrike>,
+    sensitivity: Option<CounterfactualSensitivity>,
+}
+
+impl CounterfactualContext<'_> {
+    fn assess(
+        &self,
+        candidates: Vec<Suspect>,
+        run_smooth: bool,
+        outcome: &mut CounterfactualOutcome,
+    ) {
+        let mut jobs = Vec::with_capacity(candidates.len() + usize::from(run_smooth));
+        for candidate in &candidates {
+            jobs.push(CounterfactualJob::DropStrike {
+                expiry_index: candidate.expiry_index,
+                strike: candidate.strike,
+            });
+        }
+        if run_smooth {
+            jobs.push(CounterfactualJob::NoPayments);
+        }
+
+        let outcomes = run_parallel(&jobs, |job| match *job {
+            CounterfactualJob::DropStrike {
+                expiry_index,
+                strike,
+            } => {
+                let reduced =
+                    chain_without_strikes(self.input, self.chain, &[(expiry_index, strike)]);
+                Engine::solve_counterfactual(&reduced, self.cfg, self.anchor, CashPolicy::Joint)
+            }
+            CounterfactualJob::NoPayments => Engine::solve_counterfactual(
+                self.input,
+                self.cfg,
+                self.anchor,
+                CashPolicy::NoPayments,
+            ),
+        });
+
+        let mut outcomes = outcomes.into_iter();
+        self.assess_deletions(candidates, &mut outcomes, outcome);
+        if run_smooth {
+            self.assess_smooth_carry(outcomes.next().flatten(), outcome);
+        }
+    }
+
+    fn assess_deletions(
+        &self,
+        candidates: Vec<Suspect>,
+        outcomes: &mut impl Iterator<Item = Option<Surface>>,
+        outcome: &mut CounterfactualOutcome,
+    ) {
+        let mut best_deletion: Option<(Suspect, CounterfactualSensitivity)> = None;
+        let mut incomplete = false;
+        for candidate in candidates {
+            let Some(alt) = outcomes.next().flatten() else {
+                incomplete = true;
+                continue;
+            };
+            let candidate_sensitivity =
+                measure_sensitivity(self.surface, &alt, self.chain.min_tick());
+            let better = best_deletion.is_none_or(|(_, prev)| {
+                let (prev_tier, prev_mag) = sensitivity_rank(&prev);
+                let (cur_tier, cur_mag) = sensitivity_rank(&candidate_sensitivity);
+                cur_tier > prev_tier || (cur_tier == prev_tier && cur_mag > prev_mag)
+            });
+            if better {
+                best_deletion = Some((candidate, candidate_sensitivity));
+            }
+        }
+
+        if let Some((best_candidate, best_sensitivity)) = best_deletion {
+            outcome.sensitivity = Some(best_sensitivity);
+            if is_excessive(&best_sensitivity) {
+                outcome.suspect_strike = Some(best_candidate.to_public());
+                outcome
+                    .reasons
+                    .push(ConfidenceReason::ExcessiveStrikeInfluence);
+            }
+            if is_material(&best_sensitivity) {
+                outcome.level = outcome.level.max(ConfidenceLevel::Unresolved);
+            }
+        }
+        if incomplete {
+            outcome.reasons.push(ConfidenceReason::IncompleteCheck);
+        }
+    }
+
+    fn assess_smooth_carry(
+        &self,
+        smooth_outcome: Option<Surface>,
+        outcome: &mut CounterfactualOutcome,
+    ) {
+        outcome.reasons.push(ConfidenceReason::CompetingCarryModel);
+        outcome.level = outcome.level.max(ConfidenceLevel::Investigate);
+        let Some(smooth_surface) = smooth_outcome else {
+            outcome.reasons.push(ConfidenceReason::IncompleteCheck);
+            return;
+        };
+        let smooth_sensitivity =
+            measure_sensitivity(self.surface, &smooth_surface, self.chain.min_tick());
+        outcome.sensitivity = Some(match outcome.sensitivity {
+            Some(existing) => merge_sensitivity(existing, smooth_sensitivity),
+            None => smooth_sensitivity,
+        });
+        let Some((cash_gain, supporter, support_count)) =
+            evidence(self.chain, &smooth_surface, self.surface)
+        else {
+            outcome.reasons.push(ConfidenceReason::IncompleteCheck);
+            return;
+        };
+        if cash_gain <= 0.01 || support_count < 3 {
+            outcome.level = outcome.level.max(ConfidenceLevel::Unresolved);
+            return;
+        }
+        let check_chain = chain_without_strikes(self.input, self.chain, &[supporter]);
+        let Some(check_surface) =
+            Engine::solve_counterfactual(&check_chain, self.cfg, self.anchor, CashPolicy::Joint)
+        else {
+            outcome.reasons.push(ConfidenceReason::IncompleteCheck);
+            return;
+        };
+        let check_sensitivity =
+            measure_sensitivity(self.surface, &check_surface, self.chain.min_tick());
+        let has_div = check_surface
+            .carry()
+            .dividends()
+            .is_some_and(|divs| !divs.is_empty());
+        if check_sensitivity.unstable_dividends || !has_div {
+            outcome.level = outcome.level.max(ConfidenceLevel::Unresolved);
+        }
     }
 }
 

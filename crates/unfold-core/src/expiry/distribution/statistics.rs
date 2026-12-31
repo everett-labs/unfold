@@ -526,58 +526,8 @@ impl<'a> Distribution<'a> {
             };
             // Partition before comparing heights. A nonzero slope on
             // a monotone span resolves a rounded tie.
-            let slopes = if let Some(direction) = affine {
-                ModeSlopes::new([direction; 2])
-            } else {
-                match (l.shape, r.shape) {
-                    // The density is convex in log strike. Opposing powers
-                    // can have a minimum, but never an interior maximum.
-                    (Shape::Power(k, w, log_l, _), Shape::Power(h, v, log_r, _)) => {
-                        let s = if log { 0. } else { 1. };
-                        let p = if w == 0. { 0. } else { k - s };
-                        let q = if v == 0. { 0. } else { h - s };
-                        if p > 0. && q < 0. {
-                            // Compare magnitudes of x f'(x) before underflow.
-                            // Nesting puts the increasing power on the early wing.
-                            let relative = log_quotient(p, -q)
-                                + log_quotient(w, v)
-                                + log_ratio
-                                + log_quotient(k, h)
-                                + (log_r - log_l);
-                            ModeSlopes::new([a, b].map(|x| {
-                                if x == 0. {
-                                    return -1.;
-                                }
-                                relative + p * Ratio(x).log_relative_to(l.b, log_l)
-                                    - q * Ratio(x).log_relative_to(r.b, log_r)
-                            }))
-                        } else {
-                            ModeSlopes::new([p, q])
-                        }
-                    }
-                    // Use the direction shared by both pieces even when
-                    // the power underflows against a constant line.
-                    (Shape::Power(k, w, _, _), Shape::Line(y, z))
-                        if !log && w > 0. && k > 1. && y <= z =>
-                    {
-                        ModeSlopes::new([1.; 2])
-                    }
-                    (Shape::Power(k, w, _, _), Shape::Line(y, z))
-                        if !log && w > 0. && k < 1. && y >= z =>
-                    {
-                        ModeSlopes::new([-1.; 2])
-                    }
-                    (_, Shape::Exponential(..)) if !log => ModeSlopes::new([-1.; 2]),
-                    (Shape::Exponential(_, w), Shape::Line(y, z))
-                        if !log && (w > 0. || y > z) && y >= z =>
-                    {
-                        ModeSlopes::new([-1.; 2])
-                    }
-                    _ => visit_stationary_points(l, r, [a, b], log, log_ratio, blend, |x| {
-                        interior.push(x);
-                    }),
-                }
-            };
+            let slopes =
+                blended_mode_slopes((l, r), [a, b], log, log_ratio, affine, blend, &mut interior);
             // Match each bound to its own endpoint. A knot strictly inside
             // the interval can share a rounded ratio with either bound.
             let start = if Ratio(a) != low.ratio()
@@ -626,6 +576,62 @@ impl<'a> Distribution<'a> {
             Peak::Attained(x) => Some(x),
             Peak::Unattained | Peak::OpenPlateau => None,
         })
+    }
+}
+
+fn blended_mode_slopes(
+    (l, r): (Piece, Piece),
+    [a, b]: [f64; 2],
+    log: bool,
+    log_ratio: f64,
+    affine: Option<f64>,
+    blend: impl Fn(f64, bool) -> [f64; 3],
+    interior: &mut Vec<f64>,
+) -> ModeSlopes {
+    if let Some(direction) = affine {
+        return ModeSlopes::new([direction; 2]);
+    }
+    match (l.shape, r.shape) {
+        // The density is convex in log strike. Opposing powers
+        // can have a minimum, but never an interior maximum.
+        (Shape::Power(k, w, log_l, _), Shape::Power(h, v, log_r, _)) => {
+            let s = if log { 0. } else { 1. };
+            let p = if w == 0. { 0. } else { k - s };
+            let q = if v == 0. { 0. } else { h - s };
+            if p > 0. && q < 0. {
+                // Compare magnitudes of x f'(x) before underflow.
+                // Nesting puts the increasing power on the early wing.
+                let relative = log_quotient(p, -q)
+                    + log_quotient(w, v)
+                    + log_ratio
+                    + log_quotient(k, h)
+                    + (log_r - log_l);
+                ModeSlopes::new([a, b].map(|x| {
+                    if x == 0. {
+                        return -1.;
+                    }
+                    relative + p * Ratio(x).log_relative_to(l.b, log_l)
+                        - q * Ratio(x).log_relative_to(r.b, log_r)
+                }))
+            } else {
+                ModeSlopes::new([p, q])
+            }
+        }
+        // Use the direction shared by both pieces even when
+        // the power underflows against a constant line.
+        (Shape::Power(k, w, _, _), Shape::Line(y, z)) if !log && w > 0. && k > 1. && y <= z => {
+            ModeSlopes::new([1.; 2])
+        }
+        (Shape::Power(k, w, _, _), Shape::Line(y, z)) if !log && w > 0. && k < 1. && y >= z => {
+            ModeSlopes::new([-1.; 2])
+        }
+        (_, Shape::Exponential(..)) if !log => ModeSlopes::new([-1.; 2]),
+        (Shape::Exponential(_, w), Shape::Line(y, z)) if !log && (w > 0. || y > z) && y >= z => {
+            ModeSlopes::new([-1.; 2])
+        }
+        _ => visit_stationary_points(l, r, [a, b], log, log_ratio, blend, |x| {
+            interior.push(x);
+        }),
     }
 }
 
