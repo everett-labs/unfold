@@ -192,19 +192,21 @@ fn host() -> String {
         .to_owned()
 }
 
-fn cargo_fuzz(action: &str, name: &str, triple: &str) -> Command {
+fn cargo_fuzz(action: &str, name: &str, triple: &str, target_dir: &Path) -> Command {
     let mut cmd = find_command("cargo");
     cmd.args(["+nightly", "fuzz", action, "--fuzz-dir"])
         .arg(fuzz_dir())
         .args(["--target", triple])
+        .arg("--target-dir")
+        .arg(target_dir)
         .arg(name);
     cmd
 }
 
 fn build(name: &str) -> Command {
     let triple = host();
-    run_command(cargo_fuzz("build", name, &triple));
     let target = fuzz_dir().join("target");
+    run_command(cargo_fuzz("build", name, &triple, &target));
     let logs = target.join("logs").join(name);
     fs::create_dir_all(&logs).expect("create fuzz log directory");
     let mut cmd = Command::new(
@@ -267,19 +269,13 @@ fn coverage(target: TargetArg, badge: Option<PathBuf>) {
     seed_empty(target);
 
     let coverage = fuzz_dir().join("coverage");
-    // cargo-fuzz builds coverage binaries in a separate target directory under its working
-    // directory.
-    let binaries = Path::new(ROOT)
-        .join("target")
-        .join(&triple)
-        .join("coverage")
-        .join(&triple)
-        .join("release");
+    let target_dir = fuzz_dir().join("target/coverage");
+    let binaries = target_dir.join(&triple).join("release");
     let mut profiles = Vec::new();
     let mut report = Command::new(cov);
     report.arg("report");
     for name in target.names() {
-        let mut cmd = cargo_fuzz("coverage", name, &triple);
+        let mut cmd = cargo_fuzz("coverage", name, &triple, &target_dir);
         cmd.arg(corpus(name));
         run_command(cmd);
         if !profiles.is_empty() {
