@@ -14,9 +14,11 @@
 
 //! Policy enforcing canonical `crate::...` import paths:
 //! - Production code must use `crate::...` rather than relative `super::` / `self::` paths or
-//!   unqualified private child-module imports.
-//! - Production code must not bare-import local modules (`use crate::foo::bar;`) or hide non-enum
-//!   `use` statements inside function/block bodies.
+//!   unqualified child-module imports (including `pub use`, `pub(crate) use`, and `pub(super) use`
+//!   re-exports).
+//! - Production code must not bare-import local modules in private or restricted `use` items (`use
+//!   crate::foo::bar;`, `pub(crate) use crate::foo::bar;`) or hide non-enum `use` statements inside
+//!   function/block bodies (`pub use crate::foo::bar;` public module re-exports remain allowed).
 //! - Test code may use `use super::*;` to access tested private items, but must use `crate::...`
 //!   for all other local imports and paths (no `super::super`).
 
@@ -84,7 +86,7 @@ fn check_production_use(item: &ItemUse, ctx: &FileContext<'_>, diagnostics: &mut
         );
     }
 
-    let is_private = matches!(item.vis, Visibility::Inherited);
+    let is_public = matches!(item.vis, Visibility::Public(_));
     let mut leaves = Vec::new();
     flatten_use_tree(&item.tree, &mut Vec::new(), &mut leaves);
 
@@ -102,7 +104,7 @@ fn check_production_use(item: &ItemUse, ctx: &FileContext<'_>, diagnostics: &mut
                 "use `crate::...` instead of relative `self::...` import",
             ),
             "crate" => {
-                if is_private && !leaf.is_glob {
+                if !is_public && !leaf.is_glob {
                     let rel = &leaf.segments[1..];
                     if !rel.is_empty() && ctx.crate_modules.contains(rel) {
                         diagnostics.report(
@@ -116,7 +118,7 @@ fn check_production_use(item: &ItemUse, ctx: &FileContext<'_>, diagnostics: &mut
                 }
             }
             _ => {
-                if is_private && item.leading_colon.is_none() {
+                if item.leading_colon.is_none() {
                     let mut candidate = ctx.module_path.to_vec();
                     candidate.push(first.to_owned());
                     if ctx.crate_modules.contains(&candidate) {

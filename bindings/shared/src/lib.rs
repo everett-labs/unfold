@@ -32,24 +32,25 @@ mod evaluate;
 
 use std::ops::Bound;
 
-pub use carry::CarryCurve;
-pub use carry::CarryPoint;
-pub use carry::CarrySource;
-pub use carry::DividendPolicy;
-pub use carry::ImpliedDividend;
-pub use carry::OwnedCarryQuery;
-pub use config::AMERICAN_TOL;
-pub use config::Config;
-pub use config::SHAPE_TOL;
-pub use config::TOL_TICKS;
-pub use error::Failure;
-pub use evaluate::DEFAULT_FIELDS;
-pub use evaluate::EVALUATION_FIELDS;
-pub use evaluate::evaluate;
-pub use evaluate::validate_evaluation;
-pub use evaluate::validate_fields;
 use unfold_core::QuoteSelection;
 pub use unfold_core::VarianceBreakdown;
+
+pub use crate::carry::CarryCurve;
+pub use crate::carry::CarryPoint;
+pub use crate::carry::CarrySource;
+pub use crate::carry::DividendPolicy;
+pub use crate::carry::ImpliedDividend;
+pub use crate::carry::OwnedCarryQuery;
+pub use crate::config::AMERICAN_TOL;
+pub use crate::config::Config;
+pub use crate::config::SHAPE_TOL;
+pub use crate::config::TOL_TICKS;
+pub use crate::error::Failure;
+pub use crate::evaluate::DEFAULT_FIELDS;
+pub use crate::evaluate::EVALUATION_FIELDS;
+pub use crate::evaluate::evaluate;
+pub use crate::evaluate::validate_evaluation;
+pub use crate::evaluate::validate_fields;
 
 /// Parse a binding delta-basis name into the core convention.
 pub fn delta_basis(name: &str) -> Result<unfold_core::DeltaBasis, &'static str> {

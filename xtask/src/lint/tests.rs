@@ -279,10 +279,14 @@ fn syntax_errors_fail_loudly_instead_of_skipping_file() {
 }
 
 #[test]
-fn production_accepts_crate_imports_pub_child_reexports_and_local_enum_use() {
+fn production_accepts_crate_imports_pub_reexports_and_local_enum_use() {
     let source = r#"
 mod child;
-pub use child::Exported;
+pub use crate::sample::child;
+pub use crate::sample::child::Exported;
+pub(crate) use crate::sample::child::Internal;
+pub(super) use crate::sample::child::ParentOnly;
+pub(in crate::sample) use crate::sample::child::Scoped;
 pub(super) struct VisibleToParent;
 
 use crate::black::erfcx;
@@ -303,6 +307,45 @@ fn run() {
         source,
     );
     assert!(errors.is_empty(), "{errors:?}");
+}
+
+#[test]
+fn production_rejects_unqualified_child_and_restricted_bare_module_reexports() {
+    let source = r#"
+mod child;
+pub use child;
+pub use child::Exported;
+pub use child::{self, Grouped};
+pub(crate) use child::Internal;
+pub(super) use child::ParentOnly;
+pub(in crate::sample) use child::Scoped;
+pub(crate) use crate::sample::child;
+pub(super) use crate::sample::child as alias;
+pub(self) use crate::sample::child;
+"#;
+    let errors = scan_module(
+        SourceScope::Production,
+        &["sample"],
+        &[&["sample", "child"]],
+        source,
+    );
+    assert_eq!(
+        errors
+            .iter()
+            .filter(|e| e.contains("bare child module `child`"))
+            .count(),
+        7,
+        "{errors:?}"
+    );
+    assert_eq!(
+        errors
+            .iter()
+            .filter(|e| e.contains("bare-import local module `crate::sample::child`"))
+            .count(),
+        3,
+        "{errors:?}"
+    );
+    assert_eq!(errors.len(), 10, "{errors:?}");
 }
 
 #[test]

@@ -26,11 +26,6 @@ use std::sync::atomic::AtomicUsize;
 use std::sync::atomic::Ordering;
 use std::thread;
 
-pub(crate) use delivery::DeliveryCalendar;
-pub(crate) use delivery::DeliveryGroup;
-pub(crate) use delivery::DeliveryGroupId;
-pub(crate) use delivery::DeliveryPair;
-pub(crate) use delivery::DeliverySlice;
 use serde::Deserialize;
 use serde::Deserializer;
 use serde::Serialize;
@@ -38,6 +33,11 @@ use serde::Serializer;
 use serde::de::Error as DeError;
 use serde::ser::Error;
 
+pub(crate) use crate::chain::delivery::DeliveryCalendar;
+pub(crate) use crate::chain::delivery::DeliveryGroup;
+pub(crate) use crate::chain::delivery::DeliveryGroupId;
+pub(crate) use crate::chain::delivery::DeliveryPair;
+pub(crate) use crate::chain::delivery::DeliverySlice;
 use crate::error::Result;
 use crate::error::ResultContextExt;
 use crate::error::UnfoldError;

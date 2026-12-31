@@ -20,15 +20,6 @@ mod diagnostics;
 
 use std::time::Instant;
 
-pub use confidence::CalibrationConfidence;
-pub use confidence::ConfidenceLevel;
-pub use confidence::ConfidenceReason;
-pub use confidence::CounterfactualSensitivity;
-pub use confidence::SuspectStrike;
-pub use diagnostics::Diagnostics;
-pub use diagnostics::QuoteFitMetrics;
-pub use diagnostics::SolverStatus;
-pub use diagnostics::Timing;
 use exn::bail;
 
 use crate::american::AmericanConfig;
@@ -43,6 +34,15 @@ use crate::chain::OptionKind;
 use crate::chain::PreparedChain;
 use crate::engine::calibration::Calibrated;
 use crate::engine::calibration::Calibration;
+pub use crate::engine::confidence::CalibrationConfidence;
+pub use crate::engine::confidence::ConfidenceLevel;
+pub use crate::engine::confidence::ConfidenceReason;
+pub use crate::engine::confidence::CounterfactualSensitivity;
+pub use crate::engine::confidence::SuspectStrike;
+pub use crate::engine::diagnostics::Diagnostics;
+pub use crate::engine::diagnostics::QuoteFitMetrics;
+pub use crate::engine::diagnostics::SolverStatus;
+pub use crate::engine::diagnostics::Timing;
 use crate::error::Result;
 use crate::error::ResultContextExt;
 use crate::error::UnfoldError;

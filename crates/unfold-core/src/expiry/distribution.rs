@@ -26,11 +26,6 @@ use std::ops::Bound::Unbounded;
 use std::ops::RangeBounds;
 
 use exn::bail;
-pub use expectation::ExpectationEstimate;
-pub use expectation::ExpectationOptions;
-pub use statistics::Moments;
-pub use variance::ModelFreeVariance;
-pub use variance::VarianceBreakdown;
 
 use crate::OptionKind;
 use crate::Result;
@@ -43,7 +38,12 @@ use crate::expiry::Expiry;
 use crate::expiry::Mixture;
 use crate::expiry::Ratio;
 use crate::expiry::Source;
+pub use crate::expiry::distribution::expectation::ExpectationEstimate;
+pub use crate::expiry::distribution::expectation::ExpectationOptions;
 use crate::expiry::distribution::integration::Center;
+pub use crate::expiry::distribution::statistics::Moments;
+pub use crate::expiry::distribution::variance::ModelFreeVariance;
+pub use crate::expiry::distribution::variance::VarianceBreakdown;
 use crate::expiry::greeks::DualGreeks;
 use crate::expiry::greeks::StickyScale;
 use crate::expiry::greeks::StrikeScale;
