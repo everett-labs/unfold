@@ -47,6 +47,7 @@ pub use evaluate::EVALUATION_FIELDS;
 pub use evaluate::evaluate;
 pub use evaluate::validate_evaluation;
 pub use evaluate::validate_fields;
+use unfold_core::QuoteSelection;
 pub use unfold_core::VarianceBreakdown;
 
 /// Parse a binding delta-basis name into the core convention.
@@ -92,7 +93,6 @@ impl From<unfold_core::ModelFreeVariance> for ModelFreeVariance {
 
 /// A mixed surface preserves the per-delivery contract default.
 pub fn quote_selection(surface: &unfold_core::Surface) -> &'static str {
-    use unfold_core::QuoteSelection;
     match surface.quote_selection() {
         QuoteSelection::All => "all",
         QuoteSelection::OtmOnly => "otm_only",
@@ -260,13 +260,9 @@ mod tests {
     use unfold_core::Quote;
     use unfold_core::unfold;
 
-    use super::Coordinate::LogReturns;
-    use super::Coordinate::Normalized;
-    use super::ModelFreeVariance;
-    use super::VarianceBreakdown;
-    use super::delta_basis;
-    use super::delta_basis_name;
-    use super::strike_bounds;
+    use super::*;
+    use crate::Coordinate::LogReturns;
+    use crate::Coordinate::Normalized;
 
     #[test]
     fn delta_bases_round_trip_only_canonical_names() {

@@ -28,11 +28,16 @@ use crate::carry::estimate_carry;
 use crate::engine::SolverStatus;
 use crate::spline_qp::Probe;
 use crate::spline_qp::direct::CalendarLimit;
+use crate::spline_qp::direct::CashPolicy;
 use crate::spline_qp::direct::CutStatus;
+use crate::spline_qp::direct::DirectFit;
 use crate::spline_qp::direct::Trial;
 use crate::spline_qp::direct::Trust;
+use crate::spline_qp::direct::fit;
+use crate::spline_qp::direct::prepare;
 use crate::spline_qp::direct::propagate_bounds;
 use crate::spline_qp::qp::PredictorPolicy;
+use crate::spline_qp::quotes::selected_rows;
 
 fn levels(spot: f64, f: f64, discount: Vec<f64>, payments: Vec<f64>) -> DecodedCarry {
     DecodedCarry {
@@ -630,7 +635,7 @@ fn check_step(case: StepCase) -> Result<()> {
     cfg.spline.noise_floor_vp = 0.;
     let carry = estimate_carry(&chain, &cfg.carry)?;
     let policy = QuoteSelection::OtmOnly;
-    let selected = quotes::selected_rows(&chain, &carry, policy);
+    let selected = selected_rows(&chain, &carry, policy);
     let selection = [ResolvedQuoteSelection::OtmOnly];
     let probe = Probe::fit(&chain, &carry, policy, &cfg.spline, &selection)?;
     let tol = cfg.spline.solver_tol;
@@ -839,7 +844,7 @@ fn rate_prior_predicted_and_verified_merit_match_huber_deadband() -> Result<()> 
         let at_d = times.iter().map(|&t| (-true_rate * t).exp()).collect();
         let at_carry = carry.trial(&chain, carry.s0, vec![100.; 4], at_d, vec![])?;
         let policy = QuoteSelection::OtmOnly;
-        let selected = quotes::selected_rows(&chain, &at_carry, policy);
+        let selected = selected_rows(&chain, &at_carry, policy);
         let selection = vec![ResolvedQuoteSelection::OtmOnly; 4];
         let probe = Probe::fit(&chain, &at_carry, policy, &cfg.spline, &selection)?;
         let tol = cfg.spline.solver_tol;
@@ -1220,8 +1225,8 @@ fn single_expiry_funding_prior_freeze_preserves_potential_and_converges() -> Res
         quote_selection: QuoteSelection::OtmOnly,
         ..Default::default()
     };
-    let (book, raw) = super::super::book::prepare(&chain, &cfg)?;
-    let selected = quotes::selected_rows(&book, &raw, cfg.quote_selection);
+    let (book, raw) = prepare(&chain, &cfg)?;
+    let selected = selected_rows(&book, &raw, cfg.quote_selection);
     let selection = [ResolvedQuoteSelection::OtmOnly];
     let probe = Probe::fit(&book, &raw, cfg.quote_selection, &cfg.spline, &selection)?;
     let tol = cfg.spline.solver_tol;
@@ -1343,16 +1348,16 @@ fn single_expiry_funding_prior_freeze_preserves_potential_and_converges() -> Res
 
     // Part 2: End-to-end direct fit converges cleanly well within max_iterations
     // and passes audit without 2-cycling.
-    let super::super::DirectFit {
+    let DirectFit {
         surface, passes, ..
-    } = super::super::fit(
+    } = fit(
         &chain,
         &book,
         &raw,
         &cfg,
         &selection,
         None,
-        super::super::CashPolicy::Joint,
+        CashPolicy::Joint,
     )?;
     assert!(
         passes <= 20,

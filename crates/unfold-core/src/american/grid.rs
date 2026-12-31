@@ -15,9 +15,10 @@
 //! Build the recombining grid for S* = spot minus the value of remaining
 //! cash dividends. Restore those dividends whenever exercise is considered.
 
-use super::DriftModel;
-use super::ExerciseTree;
-use super::TreeInputs;
+use crate::american::DriftModel;
+use crate::american::ExerciseFloor;
+use crate::american::ExerciseTree;
+use crate::american::TreeInputs;
 use crate::carry::CashDividend;
 use crate::carry::TreeSchedule;
 
@@ -200,7 +201,7 @@ impl TreeInputs<'_> {
         };
         ExerciseTree {
             earlier_variance_times,
-            floor: super::ExerciseFloor::immediate(self.underlying),
+            floor: ExerciseFloor::immediate(self.underlying),
             forward: self.forward,
             maturity: t,
             discount,

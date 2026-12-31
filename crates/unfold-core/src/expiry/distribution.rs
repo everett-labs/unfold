@@ -28,27 +28,27 @@ use std::ops::RangeBounds;
 use exn::bail;
 pub use expectation::ExpectationEstimate;
 pub use expectation::ExpectationOptions;
-use integration::Center;
 pub use statistics::Moments;
 pub use variance::ModelFreeVariance;
 pub use variance::VarianceBreakdown;
 
-use super::Contraction;
-use super::Coordinate;
-use super::Expiry;
-use super::Mixture;
-use super::Ratio;
-use super::Source;
-use super::greeks::DualGreeks;
-use super::greeks::StickyScale;
-use super::greeks::StrikeScale;
-use super::greeks::SurfaceGreeks;
-use super::greeks::check_resolved;
 use crate::OptionKind;
 use crate::Result;
 use crate::UnfoldError;
 use crate::audit::DEFAULT_SHAPE_TOLERANCE;
 use crate::black::scaled_product;
+use crate::expiry::Contraction;
+use crate::expiry::Coordinate;
+use crate::expiry::Expiry;
+use crate::expiry::Mixture;
+use crate::expiry::Ratio;
+use crate::expiry::Source;
+use crate::expiry::distribution::integration::Center;
+use crate::expiry::greeks::DualGreeks;
+use crate::expiry::greeks::StickyScale;
+use crate::expiry::greeks::StrikeScale;
+use crate::expiry::greeks::SurfaceGreeks;
+use crate::expiry::greeks::check_resolved;
 
 /// Differentiation amplifies small price errors. Use the same boundary
 /// as the shape audit for knot densities, before any interpolation or
@@ -1818,14 +1818,7 @@ mod tests {
     use std::f64::consts::PI;
     use std::iter;
 
-    use super::Coordinate;
-    use super::PowerWing;
-    use super::Ratio;
-    use super::Segment;
-    use super::bounded_exponential_moment;
-    use super::invert;
-    use super::linear_quantile;
-    use super::log_exponential_moment;
+    use super::*;
 
     #[test]
     fn bounded_exponential_moment_agrees_at_half_decay() -> crate::Result<()> {

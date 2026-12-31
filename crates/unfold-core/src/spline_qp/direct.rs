@@ -17,20 +17,12 @@ mod seed;
 mod spot;
 mod step;
 
+pub(super) use book::contrast;
+pub(crate) use book::contrast_scores;
+pub(crate) use book::prepare;
 use exn::bail;
+pub(crate) use seed::supported_term;
 
-pub(super) use self::book::contrast;
-pub(crate) use self::book::contrast_scores;
-pub(crate) use self::book::prepare;
-use self::seed::SpotAnchor;
-pub(crate) use self::seed::supported_term;
-use super::CalendarCut;
-use super::Probe;
-use super::SplineConfig;
-use super::SplineSolution;
-use super::Surface;
-use super::qp::PredictorPolicy;
-use super::quotes;
 use crate::ErrorKind::SolverFailure;
 use crate::american::TerminalPrices;
 use crate::american::validate_trace;
@@ -48,6 +40,15 @@ use crate::engine::SolverStatus;
 use crate::error::Result;
 use crate::error::UnfoldError;
 use crate::expiry::CalendarPricers;
+use crate::spline_qp::CalendarCut;
+use crate::spline_qp::Probe;
+use crate::spline_qp::SplineConfig;
+use crate::spline_qp::SplineSolution;
+use crate::spline_qp::Surface;
+use crate::spline_qp::direct::seed::SpotAnchor;
+use crate::spline_qp::qp::PredictorPolicy;
+use crate::spline_qp::quotes::Smoothing;
+use crate::spline_qp::quotes::selected_rows;
 use crate::statistics::median;
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -617,7 +618,7 @@ struct FuturesBlock<'a> {
     options: BlockOptions<'a>,
     selected: Vec<bool>,
     pilot: Surface,
-    standalone_smoothing: Option<quotes::Smoothing>,
+    standalone_smoothing: Option<Smoothing>,
     reliability: Vec<f64>,
 }
 
@@ -637,7 +638,7 @@ impl<'a> FuturesBlock<'a> {
             options.fixed_curve_shift,
             &mut bounds,
         );
-        let selected = quotes::selected_rows(chain, probe.carry, cfg.quote_selection);
+        let selected = selected_rows(chain, probe.carry, cfg.quote_selection);
         let pilot = Surface::new(
             probe.solution(),
             probe.carry.clone(),

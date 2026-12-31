@@ -66,7 +66,7 @@ pub(crate) fn central_half(mut points: Vec<(f64, f64)>) -> Option<(f64, f64)> {
 
 #[cfg(test)]
 mod tests {
-    use super::median;
+    use super::*;
 
     #[test]
     fn median_survives_overflow_of_the_middle_pair_sum() {

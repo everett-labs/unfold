@@ -19,15 +19,6 @@ use std::array;
 use approx::assert_abs_diff_eq;
 use approx::assert_abs_diff_ne;
 
-use super::ExpirySpline;
-use super::SplineSolution;
-use super::coupled_cut;
-use super::qp::Qp;
-use super::qp::Row;
-use super::quotes::GUARD;
-use super::quotes::LocalWidth;
-use super::quotes::PendingLoss;
-use super::spline::Basis;
 use crate::ContractSpec;
 use crate::Engine;
 use crate::ExerciseStyle::American;
@@ -44,8 +35,22 @@ use crate::american::TerminalPrices;
 use crate::audit_surface;
 use crate::black::black_price;
 use crate::carry::estimate_carry;
+use crate::engine::ResolvedQuoteSelection;
 use crate::prices::NormalizedCall;
 use crate::score_quotes;
+use crate::spline_qp::ExpirySpline;
+use crate::spline_qp::SplineConfig;
+use crate::spline_qp::SplineSolution;
+use crate::spline_qp::coupled_cut;
+use crate::spline_qp::qp::Qp;
+use crate::spline_qp::qp::Row;
+use crate::spline_qp::quotes::ExpiryObservations;
+use crate::spline_qp::quotes::GUARD;
+use crate::spline_qp::quotes::LocalWidth;
+use crate::spline_qp::quotes::PendingLoss;
+use crate::spline_qp::quotes::expand_outside;
+use crate::spline_qp::quotes::observations;
+use crate::spline_qp::spline::Basis;
 use crate::test_support::load_fixture;
 use crate::unfold;
 use crate::unfold_with;
@@ -648,7 +653,7 @@ fn exercise_covered_bid_cannot_hide_a_conflicting_ask() -> crate::Result<()> {
     Ok(())
 }
 
-fn selected_futures(expiries: Vec<ExpiryQuotes>) -> crate::Result<Vec<super::ExpiryObservations>> {
+fn selected_futures(expiries: Vec<ExpiryQuotes>) -> crate::Result<Vec<ExpiryObservations>> {
     let chain = OptionChain::new(
         ContractSpec::linear_futures(crate::ExerciseStyle::European, FuturesStyle),
         0.04,
@@ -657,12 +662,12 @@ fn selected_futures(expiries: Vec<ExpiryQuotes>) -> crate::Result<Vec<super::Exp
     let prepared = chain.prepare()?;
     let cfg = FitConfig::default();
     let carry = estimate_carry(&prepared, &cfg.carry)?;
-    super::quotes::observations(
+    observations(
         &prepared,
         &carry,
         crate::QuoteSelection::OtmOnly,
-        &vec![super::ResolvedQuoteSelection::OtmOnly; prepared.expiries.len()],
-        &super::SplineConfig {
+        &vec![ResolvedQuoteSelection::OtmOnly; prepared.expiries.len()],
+        &SplineConfig {
             noise_floor_vp: 0.,
             ..cfg.spline
         },
@@ -695,7 +700,7 @@ fn deferred_midpoint_and_ask_losses_match_the_full_problem() -> crate::Result<()
         }
         let deferred = loop {
             let (solution, _) = qp.solve(1e-10)?;
-            if super::expand_outside(&mut qp, &mut pending, &solution, 0, GUARD) == 0 {
+            if expand_outside(&mut qp, &mut pending, &solution, 0, GUARD) == 0 {
                 break price.eval(&solution);
             }
         };
@@ -749,11 +754,11 @@ fn guarded_and_sparse_retries_count_only_crossings_and_match_eager_losses() -> c
         // A near miss alone must leave both losses deferred. Moving by
         // 0.025 then crosses only the ask and still counts as one crossing.
         assert_eq!(
-            super::expand_outside(&mut qp, &mut pending, &[0., 2.], 0, guard),
+            expand_outside(&mut qp, &mut pending, &[0., 2.], 0, guard),
             0
         );
         assert_eq!(
-            super::expand_outside(&mut qp, &mut pending, &trial, calendar, guard),
+            expand_outside(&mut qp, &mut pending, &trial, calendar, guard),
             crossings
         );
         // The next solve crosses both nearby boundaries. Guarded retries
@@ -763,7 +768,7 @@ fn guarded_and_sparse_retries_count_only_crossings_and_match_eager_losses() -> c
         }
         let (mut actual, _) = qp.solve(1e-10)?;
         assert!(x.eval(&actual) > 0.03, "{actual:?}");
-        let remaining = super::expand_outside(&mut qp, &mut pending, &actual, 0, guard);
+        let remaining = expand_outside(&mut qp, &mut pending, &actual, 0, guard);
         assert_eq!(remaining, if guard == 0. { 2 - crossings } else { 0 });
         if remaining > 0 {
             actual = qp.solve(1e-10)?.0;
@@ -780,10 +785,7 @@ fn guarded_and_sparse_retries_count_only_crossings_and_match_eager_losses() -> c
             eager.directional_derivative(&expected),
             epsilon = 1e-7
         );
-        assert_eq!(
-            super::expand_outside(&mut qp, &mut pending, &actual, 0, guard),
-            0
-        );
+        assert_eq!(expand_outside(&mut qp, &mut pending, &actual, 0, guard), 0);
     }
     Ok(())
 }

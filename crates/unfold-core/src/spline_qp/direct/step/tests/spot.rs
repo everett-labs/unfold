@@ -18,7 +18,6 @@ use std::sync::LazyLock;
 
 use approx::assert_abs_diff_eq;
 
-use super::super::*;
 use crate::ContractSpec;
 use crate::DeclaredDividend;
 use crate::ErrorKind;
@@ -31,18 +30,46 @@ use crate::OptionKind::Call;
 use crate::OptionKind::Put;
 use crate::Quote;
 use crate::QuoteSelection;
+use crate::american::TerminalPrices;
 use crate::audit::audit_american_calendar;
 use crate::audit::audit_validated;
 use crate::black::black_price;
+use crate::carry::CarryCurve;
 use crate::carry::estimate_carry;
+use crate::chain::PreparedChain;
+use crate::chain::RATE_DEADBAND;
+use crate::engine::ResolvedQuoteSelection;
 use crate::engine::SolverStatus;
+use crate::error::Result;
+use crate::expiry::CalendarPricers;
+use crate::prices::NormalizedCall;
 use crate::spline_qp::Probe;
+use crate::spline_qp::SplineSolution;
+use crate::spline_qp::Surface;
 use crate::spline_qp::direct::CashPolicy;
 use crate::spline_qp::direct::CutStatus;
+use crate::spline_qp::direct::DividendMode;
+use crate::spline_qp::direct::DividendMode::Debias;
+use crate::spline_qp::direct::DividendMode::Select;
+use crate::spline_qp::direct::SpotMode;
+use crate::spline_qp::direct::SpotPhase;
+use crate::spline_qp::direct::Step;
 use crate::spline_qp::direct::Trial;
 use crate::spline_qp::direct::prepare;
-use crate::spline_qp::direct::seed;
+use crate::spline_qp::direct::seed::SpotAnchor;
+use crate::spline_qp::direct::seed::spot_seed;
+use crate::spline_qp::direct::step::CarryVar;
+use crate::spline_qp::direct::step::DecodedCarry;
+use crate::spline_qp::direct::step::Tangents;
+use crate::spline_qp::direct::step::Variables;
+use crate::spline_qp::direct::step::expiry_discount_information;
+use crate::spline_qp::direct::step::perturb;
+use crate::spline_qp::direct::step::precision;
 use crate::spline_qp::qp::PredictorPolicy;
+use crate::spline_qp::qp::Qp;
+use crate::spline_qp::qp::Row;
+use crate::spline_qp::quotes::expand_outside;
+use crate::spline_qp::spline::Basis;
 
 static CONFIG: LazyLock<FitConfig> = LazyLock::new(FitConfig::default);
 const SPEC: ContractSpec = ContractSpec::linear_spot(American);
@@ -356,7 +383,7 @@ fn selection_has_zero_round_trip_cost_across_cash_publication() -> Result<()> {
     let (input, reference) = fixture()?;
     let listed = input.prepare()?;
     let (chain, raw) = prepare(&listed, &CONFIG)?;
-    let seed = seed::spot_seed(&chain, &raw, &CONFIG, &BOUNDS, CashPolicy::Joint)?;
+    let seed = spot_seed(&chain, &raw, &CONFIG, &BOUNDS, CashPolicy::Joint)?;
     let probe = fit(&chain, &seed.base, &CONFIG)?;
     let mut cashless = DecodedCarry::from_curve(reference.carry());
     cashless.payments[1] = 0.;
@@ -378,7 +405,7 @@ fn declared_cash_alone_unlocks_payment_without_changing_discount_curvature_cost(
     let measure = |input: &OptionChain| -> Result<_> {
         let listed = input.prepare()?;
         let (chain, raw) = prepare(&listed, &CONFIG)?;
-        let seed = seed::spot_seed(&chain, &raw, &CONFIG, &BOUNDS, CashPolicy::Joint)?;
+        let seed = spot_seed(&chain, &raw, &CONFIG, &BOUNDS, CashPolicy::Joint)?;
         let probe = fit(&chain, &seed.base, &CONFIG)?;
         let step = || spot_step(&probe, &reference, seed.select());
         let (moved, _) = middle_move(step(), 0.06, 0.)?;
@@ -1148,7 +1175,7 @@ fn dividend_prior_freezes_potential_and_matches_qp_objective() -> Result<()> {
         core_moved.le(dh_row.clone(), Row::constant(dh_move));
         core_moved.le(Row::constant(dh_move), dh_row);
         let mut x_core = core_moved.solve(cfg.spline.solver_tol)?.0;
-        let expanded = quotes::expand_outside(
+        let expanded = expand_outside(
             &mut core_moved,
             &mut core_pending,
             &x_core,

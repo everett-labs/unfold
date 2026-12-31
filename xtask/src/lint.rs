@@ -17,20 +17,26 @@
 //! Runs before macro expansion so checks inspect user-written calls without
 //! flagging assertions generated inside `debug_assert*!` or `self_cell!`.
 
+mod imports;
 mod macros;
 mod walk;
 
+use std::collections::BTreeSet;
 use std::fmt;
 use std::fs;
 use std::io;
 use std::path::Path;
+use std::path::PathBuf;
 use std::process;
 
 use proc_macro2::Span;
 use proc_macro2::TokenStream;
+use syn::File;
+use syn::Item;
+use syn::ItemUse;
 use syn::Macro;
 
-const RULES: &[&dyn Rule] = &[&macros::ForbiddenMacros];
+const RULES: &[&dyn Rule] = &[&macros::ForbiddenMacros, &imports::ImportPaths];
 
 pub fn check() -> io::Result<()> {
     let mut errors = Vec::new();
@@ -39,7 +45,7 @@ pub fn check() -> io::Result<()> {
         for entry in fs::read_dir(dir)? {
             let src = entry?.path().join("src");
             if src.is_dir() {
-                visit_dir(&src, SourceScope::Production, &mut errors)?;
+                check_crate(&src, &mut errors)?;
             }
         }
     }
@@ -60,7 +66,56 @@ pub(super) enum SourceScope {
     Test,
 }
 
-fn visit_dir(dir: &Path, inherited: SourceScope, errors: &mut Vec<String>) -> io::Result<()> {
+pub(super) struct FileContext<'a> {
+    pub scope: SourceScope,
+    pub in_block: bool,
+    pub module_path: &'a [String],
+    pub crate_modules: &'a BTreeSet<Vec<String>>,
+}
+
+struct ParsedSource {
+    relative: PathBuf,
+    scope: SourceScope,
+    module_path: Vec<String>,
+    file: File,
+}
+
+fn check_crate(src: &Path, errors: &mut Vec<String>) -> io::Result<()> {
+    let mut parsed = Vec::new();
+    let mut crate_modules = BTreeSet::new();
+    collect_dir(
+        src,
+        src,
+        SourceScope::Production,
+        &mut crate_modules,
+        &mut parsed,
+        errors,
+    )?;
+    for entry in parsed {
+        let mut diagnostics = Diagnostics {
+            path: &entry.relative,
+            errors,
+        };
+        walk::walk_file(
+            &entry.file,
+            entry.scope,
+            entry.module_path,
+            &crate_modules,
+            RULES,
+            &mut diagnostics,
+        );
+    }
+    Ok(())
+}
+
+fn collect_dir(
+    src_root: &Path,
+    dir: &Path,
+    inherited: SourceScope,
+    crate_modules: &mut BTreeSet<Vec<String>>,
+    parsed: &mut Vec<ParsedSource>,
+    errors: &mut Vec<String>,
+) -> io::Result<()> {
     for entry in fs::read_dir(dir)? {
         let entry = entry?;
         let path = entry.path();
@@ -68,18 +123,78 @@ fn visit_dir(dir: &Path, inherited: SourceScope, errors: &mut Vec<String>) -> io
         let name = name.to_string_lossy();
         let scope = classify_entry(inherited, &name);
         if entry.file_type()?.is_dir() {
-            visit_dir(&path, scope, errors)?;
+            collect_dir(src_root, &path, scope, crate_modules, parsed, errors)?;
         } else if name.ends_with(".rs") {
-            let relative = path.strip_prefix(super::ROOT).unwrap_or(&path);
-            let rules = active_rules(scope);
-            if rules.is_empty() {
-                continue;
-            }
+            let relative = path
+                .strip_prefix(super::ROOT)
+                .unwrap_or(&path)
+                .to_path_buf();
+            let module_path = module_path_for(src_root, &path);
             let source = fs::read_to_string(&path)?;
-            scan_with_rules(relative, scope, &source, &rules, errors);
+            match syn::parse_file(&source) {
+                Ok(file) => {
+                    if scope == SourceScope::Production && !walk::is_test_only(&file.attrs) {
+                        if !module_path.is_empty() {
+                            crate_modules.insert(module_path.clone());
+                        }
+                        collect_inline_mods(&file.items, &module_path, crate_modules);
+                    }
+                    parsed.push(ParsedSource {
+                        relative,
+                        scope,
+                        module_path,
+                        file,
+                    });
+                }
+                Err(err) => {
+                    let mut diagnostics = Diagnostics {
+                        path: &relative,
+                        errors,
+                    };
+                    diagnostics.report(
+                        err.span(),
+                        format_args!("failed to parse Rust source: {err}"),
+                    );
+                }
+            }
         }
     }
     Ok(())
+}
+
+fn module_path_for(src_root: &Path, file: &Path) -> Vec<String> {
+    let rel = file.strip_prefix(src_root).unwrap_or(file);
+    let mut parts: Vec<String> = rel
+        .components()
+        .map(|c| c.as_os_str().to_string_lossy().into_owned())
+        .collect();
+    if let Some(last) = parts.pop() {
+        let stem = last.strip_suffix(".rs").unwrap_or(&last);
+        if !matches!(stem, "lib" | "main" | "mod") {
+            parts.push(stem.to_owned());
+        }
+    }
+    parts
+}
+
+fn collect_inline_mods(
+    items: &[Item],
+    prefix: &[String],
+    crate_modules: &mut BTreeSet<Vec<String>>,
+) {
+    for item in items {
+        if let Item::Mod(item_mod) = item {
+            if walk::is_test_only(&item_mod.attrs) {
+                continue;
+            }
+            let mut path = prefix.to_vec();
+            path.push(item_mod.ident.to_string());
+            crate_modules.insert(path.clone());
+            if let Some((_, nested)) = &item_mod.content {
+                collect_inline_mods(nested, &path, crate_modules);
+            }
+        }
+    }
 }
 
 fn classify_entry(parent: SourceScope, name: &str) -> SourceScope {
@@ -94,24 +209,26 @@ fn is_test_entry(name: &str) -> bool {
     matches!(name, "tests" | "tests.rs" | "test_support.rs") || name.ends_with("_tests.rs")
 }
 
-fn active_rules(scope: SourceScope) -> Vec<&'static dyn Rule> {
-    RULES
-        .iter()
-        .copied()
-        .filter(|rule| rule.applies_to(scope))
-        .collect()
-}
-
+#[cfg(test)]
 fn scan_with_rules(
     path: &Path,
     scope: SourceScope,
+    module_path: Vec<String>,
+    crate_modules: &BTreeSet<Vec<String>>,
     source: &str,
     rules: &[&dyn Rule],
     errors: &mut Vec<String>,
 ) {
     let mut diagnostics = Diagnostics { path, errors };
     match syn::parse_file(source) {
-        Ok(file) => walk::walk_file(&file, scope, rules, &mut diagnostics),
+        Ok(file) => walk::walk_file(
+            &file,
+            scope,
+            module_path,
+            crate_modules,
+            rules,
+            &mut diagnostics,
+        ),
         Err(err) => diagnostics.report(
             err.span(),
             format_args!("failed to parse Rust source: {err}"),
@@ -140,6 +257,20 @@ trait Rule {
     fn applies_to(&self, scope: SourceScope) -> bool;
     fn check_macro(&self, _mac: &Macro, _diagnostics: &mut Diagnostics<'_>) {}
     fn check_verbatim(&self, _tokens: &TokenStream, _diagnostics: &mut Diagnostics<'_>) {}
+    fn check_use(
+        &self,
+        _item: &ItemUse,
+        _ctx: &FileContext<'_>,
+        _diagnostics: &mut Diagnostics<'_>,
+    ) {
+    }
+    fn check_path(
+        &self,
+        _path: &syn::Path,
+        _ctx: &FileContext<'_>,
+        _diagnostics: &mut Diagnostics<'_>,
+    ) {
+    }
 }
 
 #[cfg(test)]
@@ -147,11 +278,17 @@ mod tests {
     use super::*;
 
     fn diagnostics_in(scope: SourceScope, source: &str) -> Vec<String> {
-        let rules = active_rules(scope);
+        let modules = BTreeSet::new();
         let mut errors = Vec::new();
-        if !rules.is_empty() {
-            scan_with_rules(Path::new("src/lib.rs"), scope, source, &rules, &mut errors);
-        }
+        scan_with_rules(
+            Path::new("src/lib.rs"),
+            scope,
+            Vec::new(),
+            &modules,
+            source,
+            RULES,
+            &mut errors,
+        );
         errors
     }
 

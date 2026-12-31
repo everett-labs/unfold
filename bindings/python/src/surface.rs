@@ -32,11 +32,14 @@ use unfold_core::InterpolatedExpiry as CoreExpiry;
 use crate::distribution::Distribution;
 use crate::distribution::Source;
 use crate::error::python_error;
-use crate::evaluate;
-use crate::input;
+use crate::evaluate::evaluate as evaluate_columns;
 use crate::input::Number;
-use crate::pricer;
+use crate::input::carry_query;
+use crate::input::delta_basis;
+use crate::input::kind as parse_kind;
+use crate::input::snapshot as parse_snapshot;
 use crate::pricer::Pricer;
+use crate::pricer::prices;
 
 /// The fitted surface, with expiries in increasing maturity order.
 #[pyclass(frozen, module = "unfold_py")]
@@ -70,7 +73,7 @@ impl Surface {
         py: Python<'_>,
         snapshot: &Bound<'_, PyAny>,
     ) -> PyResult<Self> {
-        let snapshot = input::snapshot(snapshot)?;
+        let snapshot = parse_snapshot(snapshot)?;
         py.detach(|| unfold_core::Surface::from_snapshot(snapshot))
             .map(Self::new)
             .map_err(python_error)
@@ -124,7 +127,7 @@ impl Surface {
         delivery: Option<String>,
         dividends: &str,
     ) -> PyResult<Bound<'py, PyAny>> {
-        let query = input::carry_query(delivery, dividends)?;
+        let query = carry_query(delivery, dividends)?;
         let point = self
             .0
             .carry()
@@ -141,7 +144,7 @@ impl Surface {
         delivery: Option<String>,
         dividends: &str,
     ) -> PyResult<InterpolatedExpiry> {
-        let query = input::carry_query(delivery, dividends)?;
+        let query = carry_query(delivery, dividends)?;
         let cell = ExpiryCell::try_new(self.clone(), |surface| {
             surface
                 .0
@@ -357,26 +360,26 @@ impl Expiry {
 
     /// Premium in contract units under the fitted exercise convention.
     fn price(&self, py: Python<'_>, kind: &str, strike: Number) -> PyResult<f64> {
-        let kind = input::kind(kind, "kind")?;
+        let kind = parse_kind(kind, "kind")?;
         py.detach(|| self.view().price(kind, strike.0))
             .map_err(python_error)
     }
 
     /// Price (kind, strike) tuples in input order, including repeated contracts.
     fn prices(&self, contracts: &Bound<'_, PyAny>) -> PyResult<Vec<f64>> {
-        pricer::prices(&self.view().pricer(), contracts)
+        prices(&self.view().pricer(), contracts)
     }
 
     /// Premium under European exercise, including for American contracts.
     fn european_price(&self, kind: &str, strike: Number) -> PyResult<f64> {
         self.view()
-            .european_price(input::kind(kind, "kind")?, strike.0)
+            .european_price(parse_kind(kind, "kind")?, strike.0)
             .map_err(python_error)
     }
 
     /// Price less the European price, including any intrinsic value floor.
     fn early_exercise_premium(&self, py: Python<'_>, kind: &str, strike: Number) -> PyResult<f64> {
-        let kind = input::kind(kind, "kind")?;
+        let kind = parse_kind(kind, "kind")?;
         py.detach(|| self.view().early_exercise_premium(kind, strike.0))
             .map_err(python_error)
     }
@@ -405,9 +408,9 @@ impl Expiry {
         delta: Number,
         basis: &str,
     ) -> PyResult<Option<DeltaPoint>> {
-        let kind = input::kind(kind, "kind")?;
+        let kind = parse_kind(kind, "kind")?;
         self.view()
-            .smile_at_delta_with(kind, delta.0, input::delta_basis(basis)?)
+            .smile_at_delta_with(kind, delta.0, delta_basis(basis)?)
             .map(|value| value.map(DeltaPoint::from))
             .map_err(python_error)
     }
@@ -415,18 +418,18 @@ impl Expiry {
     /// Return the strike at a signed Black delta, or None if strict IV is unavailable.
     #[pyo3(signature = (kind, delta, *, basis="forward"))]
     fn strike_for_delta(&self, kind: &str, delta: Number, basis: &str) -> PyResult<Option<f64>> {
-        let kind = input::kind(kind, "kind")?;
+        let kind = parse_kind(kind, "kind")?;
         self.view()
-            .strike_for_delta_with(kind, delta.0, input::delta_basis(basis)?)
+            .strike_for_delta_with(kind, delta.0, delta_basis(basis)?)
             .map_err(python_error)
     }
 
     /// Return strict annualized IV at a signed Black delta, or None if unavailable.
     #[pyo3(signature = (kind, delta, *, basis="forward"))]
     fn iv_at_delta(&self, kind: &str, delta: Number, basis: &str) -> PyResult<Option<f64>> {
-        let kind = input::kind(kind, "kind")?;
+        let kind = parse_kind(kind, "kind")?;
         self.view()
-            .iv_at_delta_with(kind, delta.0, input::delta_basis(basis)?)
+            .iv_at_delta_with(kind, delta.0, delta_basis(basis)?)
             .map_err(python_error)
     }
 
@@ -438,9 +441,9 @@ impl Expiry {
         strike: Number,
         basis: &str,
     ) -> PyResult<Option<BlackGreeks>> {
-        let kind = input::kind(kind, "kind")?;
+        let kind = parse_kind(kind, "kind")?;
         self.view()
-            .black_greeks_with(kind, strike.0, input::delta_basis(basis)?)
+            .black_greeks_with(kind, strike.0, delta_basis(basis)?)
             .map(|value| value.map(BlackGreeks::from))
             .map_err(python_error)
     }
@@ -448,16 +451,16 @@ impl Expiry {
     /// Return sticky-moneyness delta and gamma without requiring IV.
     #[pyo3(signature = (kind, strike, *, basis="forward"))]
     fn surface_greeks(&self, kind: &str, strike: Number, basis: &str) -> PyResult<SurfaceGreeks> {
-        let kind = input::kind(kind, "kind")?;
+        let kind = parse_kind(kind, "kind")?;
         self.view()
-            .surface_greeks_with(kind, strike.0, input::delta_basis(basis)?)
+            .surface_greeks_with(kind, strike.0, delta_basis(basis)?)
             .map(SurfaceGreeks::from)
             .map_err(python_error)
     }
 
     /// Return the first and second strike derivatives of european_price in premium units.
     fn dual_greeks(&self, kind: &str, strike: Number) -> PyResult<DualGreeks> {
-        let kind = input::kind(kind, "kind")?;
+        let kind = parse_kind(kind, "kind")?;
         self.view()
             .dual_greeks(kind, strike.0)
             .map(DualGreeks::from)
@@ -490,7 +493,7 @@ impl Expiry {
         fields: Option<&Bound<'py, PyAny>>,
         basis: &str,
     ) -> PyResult<Bound<'py, PyDict>> {
-        evaluate::evaluate(&self.surface.0, self.index, strikes, fields, basis)
+        evaluate_columns(&self.surface.0, self.index, strikes, fields, basis)
     }
 
     /// Risk-neutral distribution in terminal price units.
@@ -582,7 +585,7 @@ impl InterpolatedExpiry {
 
     fn european_price(&self, kind: &str, strike: Number) -> PyResult<f64> {
         self.view()
-            .european_price(input::kind(kind, "kind")?, strike.0)
+            .european_price(parse_kind(kind, "kind")?, strike.0)
             .map_err(python_error)
     }
 
@@ -603,9 +606,9 @@ impl InterpolatedExpiry {
         delta: Number,
         basis: &str,
     ) -> PyResult<Option<DeltaPoint>> {
-        let kind = input::kind(kind, "kind")?;
+        let kind = parse_kind(kind, "kind")?;
         self.view()
-            .smile_at_delta_with(kind, delta.0, input::delta_basis(basis)?)
+            .smile_at_delta_with(kind, delta.0, delta_basis(basis)?)
             .map(|value| value.map(DeltaPoint::from))
             .map_err(python_error)
     }
@@ -613,18 +616,18 @@ impl InterpolatedExpiry {
     /// Return the strike at a signed Black delta, or None if strict IV is unavailable.
     #[pyo3(signature = (kind, delta, *, basis="forward"))]
     fn strike_for_delta(&self, kind: &str, delta: Number, basis: &str) -> PyResult<Option<f64>> {
-        let kind = input::kind(kind, "kind")?;
+        let kind = parse_kind(kind, "kind")?;
         self.view()
-            .strike_for_delta_with(kind, delta.0, input::delta_basis(basis)?)
+            .strike_for_delta_with(kind, delta.0, delta_basis(basis)?)
             .map_err(python_error)
     }
 
     /// Return strict annualized IV at a signed Black delta, or None if unavailable.
     #[pyo3(signature = (kind, delta, *, basis="forward"))]
     fn iv_at_delta(&self, kind: &str, delta: Number, basis: &str) -> PyResult<Option<f64>> {
-        let kind = input::kind(kind, "kind")?;
+        let kind = parse_kind(kind, "kind")?;
         self.view()
-            .iv_at_delta_with(kind, delta.0, input::delta_basis(basis)?)
+            .iv_at_delta_with(kind, delta.0, delta_basis(basis)?)
             .map_err(python_error)
     }
 
@@ -636,9 +639,9 @@ impl InterpolatedExpiry {
         strike: Number,
         basis: &str,
     ) -> PyResult<Option<BlackGreeks>> {
-        let kind = input::kind(kind, "kind")?;
+        let kind = parse_kind(kind, "kind")?;
         self.view()
-            .black_greeks_with(kind, strike.0, input::delta_basis(basis)?)
+            .black_greeks_with(kind, strike.0, delta_basis(basis)?)
             .map(|value| value.map(BlackGreeks::from))
             .map_err(python_error)
     }
@@ -646,16 +649,16 @@ impl InterpolatedExpiry {
     /// Return sticky-moneyness delta and gamma without requiring IV.
     #[pyo3(signature = (kind, strike, *, basis="forward"))]
     fn surface_greeks(&self, kind: &str, strike: Number, basis: &str) -> PyResult<SurfaceGreeks> {
-        let kind = input::kind(kind, "kind")?;
+        let kind = parse_kind(kind, "kind")?;
         self.view()
-            .surface_greeks_with(kind, strike.0, input::delta_basis(basis)?)
+            .surface_greeks_with(kind, strike.0, delta_basis(basis)?)
             .map(SurfaceGreeks::from)
             .map_err(python_error)
     }
 
     /// Return the first and second strike derivatives of european_price in premium units.
     fn dual_greeks(&self, kind: &str, strike: Number) -> PyResult<DualGreeks> {
-        let kind = input::kind(kind, "kind")?;
+        let kind = parse_kind(kind, "kind")?;
         self.view()
             .dual_greeks(kind, strike.0)
             .map(DualGreeks::from)

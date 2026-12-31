@@ -31,9 +31,6 @@ mod query;
 use std::cell::RefCell;
 use std::collections::BTreeMap;
 
-use query::CachedSurface;
-use query::InterpolatedOperation;
-use query::Query;
 use serde::Deserialize;
 use serde::Serialize;
 use unfold_bindings::CarryCurve;
@@ -48,6 +45,10 @@ use unfold_core::Expiry;
 use unfold_core::OptionChain;
 use unfold_core::Surface;
 use unfold_core::SurfaceSnapshot;
+
+use crate::query::CachedSurface;
+use crate::query::InterpolatedOperation;
+use crate::query::Query;
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]

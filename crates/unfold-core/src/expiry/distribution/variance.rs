@@ -19,19 +19,19 @@ use std::ops::RangeBounds;
 
 use exn::bail;
 
-use super::Domain;
-use super::Expiry;
-use super::Mixture;
-use super::Ratio;
-use super::Segment;
-use super::Shape;
-use super::Source;
-use super::integration::Center;
-use super::integration::exponential;
-use super::integration::integrate;
 use crate::InterpolatedExpiry;
 use crate::Result;
 use crate::UnfoldError;
+use crate::expiry::Expiry;
+use crate::expiry::Mixture;
+use crate::expiry::Ratio;
+use crate::expiry::Source;
+use crate::expiry::distribution::Domain;
+use crate::expiry::distribution::Segment;
+use crate::expiry::distribution::Shape;
+use crate::expiry::distribution::integration::Center;
+use crate::expiry::distribution::integration::exponential;
+use crate::expiry::distribution::integration::integrate;
 
 /// Annualized model-free implied variance (continuous-strike log-contract
 /// variance) computed from the European-equivalent terminal distribution,
@@ -474,12 +474,7 @@ fn bregman_log_exp(y: f64) -> f64 {
 mod tests {
     use approx::assert_relative_eq;
 
-    use super::ModelFreeVariance;
-    use super::VarianceBreakdown;
-    use super::annualize;
-    use super::bregman_log_exp;
-    use super::bregman_log_linear;
-    use crate::Result;
+    use super::*;
 
     #[test]
     fn log_payoffs_retain_quadratic_scale_across_the_series_boundary() {

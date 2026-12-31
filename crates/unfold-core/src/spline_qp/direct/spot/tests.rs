@@ -12,13 +12,15 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use super::super::tests::spot;
 use super::*;
 use crate::american::TerminalPrices;
 use crate::black::black_price;
 use crate::engine::SolverStatus;
 use crate::spline_qp::SplineConfig;
 use crate::spline_qp::direct::prepare;
+use crate::spline_qp::direct::tests::spot::cash_error;
+use crate::spline_qp::direct::tests::spot::chain_at_rate;
+use crate::spline_qp::direct::tests::spot::check_prices;
 
 #[test]
 fn step_comparison_distinguishes_reversals_and_aligned_progress_above_noise() {
@@ -90,7 +92,7 @@ fn failed_calendar_refinements_leave_no_cuts_for_damped_retries() -> Result<()> 
     // Invert the term structure so a single refinement cannot clear
     // all the moving calendar extrema.
     let times = [0.25, 0.5];
-    let mut input = spot::chain_at_rate(&times, 0., &[], 0.);
+    let mut input = chain_at_rate(&times, 0., &[], 0.);
     input.expiries.swap(0, 1);
     for (expiry, t) in input.expiries.iter_mut().zip(times) {
         expiry.maturity = t;
@@ -101,7 +103,7 @@ fn failed_calendar_refinements_leave_no_cuts_for_damped_retries() -> Result<()> 
     let listed = input.prepare()?;
     let (chain, raw) = prepare(&listed, &cfg)?;
     let bounds = times.map(|t| cfg.carry.discount_bounds(chain.spec, t, false));
-    let seed = seed::spot_seed(&chain, &raw, &cfg, &bounds, CashPolicy::Joint)?;
+    let seed = spot_seed(&chain, &raw, &cfg, &bounds, CashPolicy::Joint)?;
     let selection = [ResolvedQuoteSelection::All; 2];
     let mode = seed.select();
     let certify = |config: &FitConfig, proposed: &mut Vec<CalendarCut>| -> Result<()> {
@@ -146,7 +148,7 @@ fn failed_calendar_refinements_leave_no_cuts_for_damped_retries() -> Result<()> 
 #[test]
 fn nested_loss_discounts_wide_spread_and_low_reliability_misses() -> Result<()> {
     let times = [0.25, 0.5, 0.75];
-    let input = spot::chain_at_rate(&times, 0., &[], 0.05);
+    let input = chain_at_rate(&times, 0., &[], 0.05);
     let cfg = FitConfig::default();
     let bounds = times.map(|t| cfg.carry.discount_bounds(input.spec, t, false));
     let selection = [ResolvedQuoteSelection::All; 3];
@@ -154,7 +156,7 @@ fn nested_loss_discounts_wide_spread_and_low_reliability_misses() -> Result<()> 
         |input: &crate::OptionChain, surface: Option<&Surface>, reliability: f64| -> Result<_> {
             let listed = input.prepare()?;
             let (chain, raw) = prepare(&listed, &cfg)?;
-            let seed = seed::spot_seed(&chain, &raw, &cfg, &bounds, CashPolicy::Joint)?;
+            let seed = spot_seed(&chain, &raw, &cfg, &bounds, CashPolicy::Joint)?;
             let mut driver = Driver::new(&chain, &cfg, &selection, &seed, &bounds, None)?;
             let i = chain.expiries[0]
                 .rows
@@ -204,7 +206,7 @@ fn short_term_prepaid_dividend_above_spot_uncertainty_survives_nested_pruning() 
     let times = [0.10, 0.25, 0.50, 0.75];
     let cash = 0.45;
     let pv = cash * (-0.05 * 0.375_f64).exp();
-    let mut input = spot::chain_at_rate(&times, 0., &[(0.375, cash)], 0.05);
+    let mut input = chain_at_rate(&times, 0., &[(0.375, cash)], 0.05);
     for expiry in &mut input.expiries {
         for q in &mut expiry.quotes {
             if let (Some(b), Some(a)) = (q.bid, q.ask) {
@@ -218,7 +220,7 @@ fn short_term_prepaid_dividend_above_spot_uncertainty_survives_nested_pruning() 
     let cfg = FitConfig::default();
     let (chain, raw) = prepare(&listed, &cfg)?;
     let bounds = times.map(|t| cfg.carry.discount_bounds(chain.spec, t, false));
-    let mut seed = seed::spot_seed(&chain, &raw, &cfg, &bounds, CashPolicy::Joint)?;
+    let mut seed = spot_seed(&chain, &raw, &cfg, &bounds, CashPolicy::Joint)?;
     assert!(
         2. * seed.selection_noise[2] > pv && pv > 0.001 * seed.base.s0,
         "expected pv={pv} inside (uncertainty, 2 * selection_noise]: {:?}",
@@ -254,7 +256,7 @@ fn nested_pruning_checks_tiny_undeclared_payment_even_without_selection_noise() 
     // (publication_floor, uncertainty] after debiasing; nested pruning must
     // still test removing it against the quote book.
     let times = [0.25, 0.5, 0.75];
-    let mut input = spot::chain_at_rate(&times, 0., &[], 0.05);
+    let mut input = chain_at_rate(&times, 0., &[], 0.05);
     let tiny = 0.08; // above publication_floor (0.05) and below uncertainty (0.10)
     input.spot_ref = Some(100. + tiny);
     let listed = input.prepare()?;
@@ -313,28 +315,28 @@ fn nested_pruning_checks_tiny_undeclared_payment_even_without_selection_noise() 
 #[test]
 fn cash_polish_recovers_the_jump_without_shrinkage() -> Result<()> {
     let times = [0.1, 0.3, 0.5, 0.8];
-    let input = spot::chain_at_rate(&times, 0., &[(0.2, 4.)], 0.05);
+    let input = chain_at_rate(&times, 0., &[(0.2, 4.)], 0.05);
     let cfg = FitConfig::default();
     let listed = input.prepare()?;
     let (chain, raw) = prepare(&listed, &cfg)?;
     let bounds = times.map(|t| cfg.carry.discount_bounds(chain.spec, t, false));
-    let seed = seed::spot_seed(&chain, &raw, &cfg, &bounds, CashPolicy::Joint)?;
+    let seed = spot_seed(&chain, &raw, &cfg, &bounds, CashPolicy::Joint)?;
     let selection = [ResolvedQuoteSelection::All; 4];
     let driver = Driver::new(&chain, &cfg, &selection, &seed, &bounds, None)?;
     let mut cuts = vec![];
     let mut spent = 0;
     let mode = seed.select();
     let selected = driver.stage(mode, Start::Pilot, false, &mut cuts, &mut spent)?;
-    let before = spot::cash_error(&selected.surface);
+    let before = cash_error(&selected.surface);
     let full = driver.polish(selected, &seed, false, &mut cuts, &mut spent)?;
-    let after = spot::cash_error(&full.surface);
+    let after = cash_error(&full.surface);
     assert!(after < 0.05 && after < before, "{before} -> {after}");
-    spot::check_prices(&input, &full.surface)
+    check_prices(&input, &full.surface)
 }
 
 #[test]
 fn one_binding_payment_cannot_end_a_refit_of_two_payments() -> Result<()> {
-    let input = spot::chain_at_rate(&[0.25, 0.5, 0.75], 0., &[], 0.);
+    let input = chain_at_rate(&[0.25, 0.5, 0.75], 0., &[], 0.);
     let listed = input.prepare()?;
     let (chain, raw) = prepare(&listed, &FitConfig::default())?;
     let floor = 100. * MIN_PUBLISHED_DIVIDEND_RATIO;
@@ -360,7 +362,7 @@ fn one_binding_payment_cannot_end_a_refit_of_two_payments() -> Result<()> {
 #[test]
 fn debias_recertifies_after_removing_a_spurious_payment() -> Result<()> {
     let times = [0.25, 0.5, 0.75];
-    let input = spot::chain_at_rate(&times, 0., &[], 0.);
+    let input = chain_at_rate(&times, 0., &[], 0.);
     let listed = input.prepare()?;
     let mut cfg = FitConfig::default();
     let (chain, raw) = prepare(&listed, &cfg)?;
@@ -431,7 +433,7 @@ fn wide_spread_chain_converges_promptly_under_scaled_restart() -> Result<()> {
     // A 200-tick wide book forced onto scaled coordinates (restart = true)
     // must keep noise-scaled trust damping and converge well within 15 passes.
     let times = [0.1, 0.25, 0.45, 0.7, 1.0, 1.35];
-    let mut input = spot::chain_at_rate(&times, 0.01, &[], 0.04);
+    let mut input = chain_at_rate(&times, 0.01, &[], 0.04);
     input.spot_ref = None;
     for expiry in &mut input.expiries {
         for q in &mut expiry.quotes {
@@ -446,7 +448,7 @@ fn wide_spread_chain_converges_promptly_under_scaled_restart() -> Result<()> {
     let cfg = FitConfig::default();
     let (chain, raw) = prepare(&listed, &cfg)?;
     let bounds = times.map(|t| cfg.carry.discount_bounds(chain.spec, t, false));
-    let seed = seed::spot_seed(&chain, &raw, &cfg, &bounds, CashPolicy::Joint)?;
+    let seed = spot_seed(&chain, &raw, &cfg, &bounds, CashPolicy::Joint)?;
     let selection = [ResolvedQuoteSelection::All; 6];
     let driver = Driver::new(&chain, &cfg, &selection, &seed, &bounds, None)?;
     let mut cuts = vec![];

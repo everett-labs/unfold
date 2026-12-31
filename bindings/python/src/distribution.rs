@@ -20,8 +20,9 @@ use unfold_bindings::Coordinate;
 use unfold_bindings::Restriction;
 
 use crate::error::python_error;
-use crate::input;
 use crate::input::Number;
+use crate::input::number;
+use crate::input::rows;
 use crate::surface::Expiry;
 use crate::surface::InterpolatedExpiry;
 
@@ -41,9 +42,9 @@ fn grid(values: &Bound<'_, PyAny>, name: &str) -> PyResult<Vec<f64>> {
             )));
         }
     }
-    input::rows(values, name)?
+    rows(values, name)?
         .enumerate()
-        .map(|(i, row)| input::number(&row?, &format!("{name}[{i}]")))
+        .map(|(i, row)| number(&row?, &format!("{name}[{i}]")))
         .collect()
 }
 

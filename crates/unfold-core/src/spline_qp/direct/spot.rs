@@ -16,23 +16,6 @@ use std::f64::consts::SQRT_2;
 
 use exn::bail;
 
-use super::Accepted;
-use super::CashPolicy;
-use super::CutStatus;
-use super::DIVIDEND_FLOOR_TOL;
-use super::DividendMode;
-use super::DynamicWeights;
-use super::SpotMode;
-use super::SpotPhase;
-use super::Step;
-use super::Trial;
-use super::Trust;
-use super::book;
-use super::initial_predictor;
-use super::seed;
-use super::seed::Seed;
-use super::seed::SpotAnchor;
-use super::step;
 use crate::ErrorKind::SolverFailure;
 use crate::carry::CarryCurve;
 use crate::carry::MIN_PUBLISHED_DIVIDEND_RATIO;
@@ -46,9 +29,37 @@ use crate::spline_qp::CalendarCut;
 use crate::spline_qp::Probe;
 use crate::spline_qp::SplineSolution;
 use crate::spline_qp::Surface;
+use crate::spline_qp::direct::Accepted;
+use crate::spline_qp::direct::CashPolicy;
+use crate::spline_qp::direct::CutStatus;
+use crate::spline_qp::direct::DIVIDEND_FLOOR_TOL;
+use crate::spline_qp::direct::DividendMode;
+use crate::spline_qp::direct::DynamicWeights;
+use crate::spline_qp::direct::SpotMode;
+use crate::spline_qp::direct::SpotPhase;
+use crate::spline_qp::direct::Step;
+use crate::spline_qp::direct::Trial;
+use crate::spline_qp::direct::Trust;
+use crate::spline_qp::direct::book::Contrast;
+use crate::spline_qp::direct::book::contrast as book_contrast;
+use crate::spline_qp::direct::book::effective_min_tick;
+use crate::spline_qp::direct::book::parity as book_parity;
+use crate::spline_qp::direct::book::reliability as book_reliability;
+use crate::spline_qp::direct::book::reliable_min_tick;
+use crate::spline_qp::direct::book::standalone_smoothing as book_standalone_smoothing;
+use crate::spline_qp::direct::initial_predictor;
+use crate::spline_qp::direct::seed::Seed;
+use crate::spline_qp::direct::seed::SpotAnchor;
+use crate::spline_qp::direct::seed::clamp_feasible;
+use crate::spline_qp::direct::seed::slopes as forward_slopes;
+use crate::spline_qp::direct::seed::spot_seed;
+use crate::spline_qp::direct::seed::supported_term;
+use crate::spline_qp::direct::step::CASH_L1;
+use crate::spline_qp::direct::step::huber;
 use crate::spline_qp::qp::PredictorPolicy;
 use crate::spline_qp::qp::SolveMode;
-use crate::spline_qp::quotes;
+use crate::spline_qp::quotes::Smoothing;
+use crate::spline_qp::quotes::selected_rows;
 use crate::statistics::median;
 
 pub(super) fn fit(
@@ -60,7 +71,7 @@ pub(super) fn fit(
     anchor: Option<&Surface>,
     cash_policy: CashPolicy,
 ) -> Result<(Accepted, usize)> {
-    let mut seed = seed::spot_seed(chain, raw, cfg, bounds, cash_policy)?;
+    let mut seed = spot_seed(chain, raw, cfg, bounds, cash_policy)?;
     let mut cuts = Vec::new();
     let mut spent = 0;
     let attempt = |seed: &Seed, restart, cuts: &mut Vec<CalendarCut>, spent: &mut usize| {
@@ -72,7 +83,7 @@ pub(super) fn fit(
             .dividend_pv_steps()
             .is_some_and(|steps| steps.iter().any(|&v| v > 0.));
         if (seed.continuous && !has_selected_dividends)
-            || (chain.expiries.len() > 5 && !seed::supported_term(chain, &seed.base))
+            || (chain.expiries.len() > 5 && !supported_term(chain, &seed.base))
         {
             return Ok(selected);
         }
@@ -84,7 +95,7 @@ pub(super) fn fit(
             let at = &seed.base;
             let mut d = raw.d.clone();
             let mut f = at.f.clone();
-            seed::clamp_feasible(
+            clamp_feasible(
                 at.s0,
                 &mut f,
                 &mut d,
@@ -130,10 +141,10 @@ struct Driver<'a> {
     anchor: Option<&'a Surface>,
     spot_anchor: SpotAnchor,
     selected: Vec<bool>,
-    standalone_smoothing: Option<quotes::Smoothing>,
+    standalone_smoothing: Option<Smoothing>,
     reliability: Vec<f64>,
     tick: f64,
-    contrast: Vec<Vec<book::Contrast>>,
+    contrast: Vec<Vec<Contrast>>,
     plateau: bool,
     plateau_expiries: &'a [bool],
 }
@@ -157,10 +168,10 @@ impl<'a> Driver<'a> {
             cfg.american.min_tree_steps,
             cfg.spline.solver_tol,
         );
-        let selected = quotes::selected_rows(chain, base, cfg.quote_selection);
+        let selected = selected_rows(chain, base, cfg.quote_selection);
         let standalone_smoothing = (chain.expiries.len() == 1 && cfg.spline.density_smooth > 0.)
             .then(|| {
-                book::standalone_smoothing(
+                book_standalone_smoothing(
                     chain,
                     &probe.observations[0],
                     &cfg.spline,
@@ -178,11 +189,11 @@ impl<'a> Driver<'a> {
                 .all(|(&s, e)| s == ResolvedQuoteSelection::All && e.public_forward.is_none());
         let (reliability, contrast) = if unanchored_long {
             let contrast = (0..chain.expiries.len())
-                .map(|j| book::contrast(chain, j))
+                .map(|j| book_contrast(chain, j))
                 .collect();
             (vec![1.; chain.rows.len()], contrast)
         } else {
-            let reliability = book::reliability(
+            let reliability = book_reliability(
                 chain,
                 &cfg.spline,
                 &pilot,
@@ -199,7 +210,7 @@ impl<'a> Driver<'a> {
             bounds,
             anchor,
             spot_anchor: seed.anchor,
-            tick: book::effective_min_tick(chain, &selected, &reliability),
+            tick: effective_min_tick(chain, &selected, &reliability),
             selected,
             standalone_smoothing,
             reliability,
@@ -210,7 +221,7 @@ impl<'a> Driver<'a> {
     }
 
     fn parity_half_width(&self, j: usize) -> f64 {
-        book::parity(self.probe.chain, j)
+        book_parity(self.probe.chain, j)
             .iter()
             .map(|p| p.width * 0.5)
             .reduce(f64::min)
@@ -336,7 +347,7 @@ impl<'a> Driver<'a> {
                     .any(|(event, &v)| event.is_some() && v <= uncertainty)
             {
                 retry = false;
-                let mut slopes = seed::slopes(at)
+                let mut slopes = forward_slopes(at)
                     .into_iter()
                     .zip(&support[1..])
                     .filter_map(|(s, v)| v.is_none().then_some(s))
@@ -349,7 +360,7 @@ impl<'a> Driver<'a> {
                     .map(|t| (-drift * t).exp())
                     .collect::<Vec<_>>();
                 let mut f = at.f.clone();
-                seed::clamp_feasible(at.s0, &mut f, &mut d, &at.times, self.bounds, true);
+                clamp_feasible(at.s0, &mut f, &mut d, &at.times, self.bounds, true);
                 // Do not reserve cap space for payments about to be dropped.
                 let cash = cash
                     .iter()
@@ -427,7 +438,7 @@ impl<'a> Driver<'a> {
                 spent,
             ) {
                 Ok(alt) => {
-                    let tick = book::reliable_min_tick(
+                    let tick = reliable_min_tick(
                         chain,
                         &self.selected,
                         &self.reliability,
@@ -452,7 +463,7 @@ impl<'a> Driver<'a> {
                         // noise. In the local quadratic model that saves half
                         // a unit of loss in expectation, on top of the L1
                         // cost waived during debiasing.
-                        if alt_loss <= loss + step::huber(1.) + step::CASH_L1 * h / tick {
+                        if alt_loss <= loss + huber(1.) + CASH_L1 * h / tick {
                             fit = alt;
                             base_loss = Some(alt_loss);
                             continue;
@@ -484,7 +495,7 @@ impl<'a> Driver<'a> {
                 // by many ticks while contributing little information.
                 let half = r.raw_spread().map_or(0., |q| 0.5 * q.width());
                 let noise = r.tick.hypot(half);
-                loss += self.reliability[i] * step::huber(miss / noise);
+                loss += self.reliability[i] * huber(miss / noise);
             }
         }
         Ok(loss)
@@ -889,7 +900,7 @@ fn forward_drift<'a>(
     at: &'a CarryCurve,
     payments: Option<&[f64]>,
 ) -> Option<impl Fn(usize) -> f64 + use<'a>> {
-    let clean = seed::slopes(at)
+    let clean = forward_slopes(at)
         .into_iter()
         .enumerate()
         .filter(|(j, _)| payments.is_none_or(|pv| pv[j + 1] == 0.))

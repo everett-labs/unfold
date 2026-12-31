@@ -22,19 +22,15 @@ use std::ops::Range;
 
 use exn::bail;
 
-use super::Curve;
-use super::SplineConfig;
-use super::qp::Qp;
-use super::qp::Row;
 use crate::QuoteSelection;
 use crate::american::ExerciseFloor;
 use crate::black::implied_s_from_time_value;
 use crate::black::normalized_vega_sigma;
 use crate::carry::CarryCurve;
-use crate::chain;
 use crate::chain::DeliverySlice;
 use crate::chain::OptionKind;
 use crate::chain::PreparedChain;
+use crate::chain::Row as ChainRow;
 use crate::engine::ResolvedQuoteSelection;
 use crate::error::Result;
 use crate::error::UnfoldError;
@@ -43,6 +39,11 @@ use crate::prices::ContinuationEvidence;
 use crate::prices::EuropeanCall;
 use crate::prices::RawPrice;
 use crate::prices::RawSpread;
+use crate::spline_qp::Curve;
+use crate::spline_qp::SplineConfig;
+use crate::spline_qp::direct::contrast as book_contrast;
+use crate::spline_qp::qp::Qp;
+use crate::spline_qp::qp::Row;
 use crate::statistics::central_half;
 use crate::statistics::median;
 
@@ -254,7 +255,7 @@ impl LocalWidth {
 // Keep both legs of executable carry pairs even for an OTM-only fit.
 fn is_selected(
     chain: &PreparedChain<'_>,
-    row: &chain::Row,
+    row: &ChainRow,
     f: f64,
     selection: QuoteSelection,
 ) -> bool {
@@ -314,8 +315,7 @@ pub(super) fn observations(
         .iter()
         .enumerate()
         .map(|(j, expiry)| {
-            let contrast =
-                (american && !chain.spec.is_futures()).then(|| super::direct::contrast(chain, j));
+            let contrast = (american && !chain.spec.is_futures()).then(|| book_contrast(chain, j));
             let scale = carry.premium_scale(j);
             let floor = daily.then(|| ExerciseFloor::new(carry, j));
             let mut samples = expiry

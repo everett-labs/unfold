@@ -15,11 +15,13 @@
 //! Broadie–Detemple binomial Black–Scholes rollback. The final interval is
 //! analytic. Earlier intervals compare continuation with available exercise.
 
-use super::ExerciseTree;
-use super::grid::ExerciseEvent;
-use super::grid::Lattice;
-use super::grid::Step;
-use super::grid::TerminalKnot;
+use crate::american::ExerciseFloor;
+use crate::american::ExerciseTree;
+use crate::american::grid::ExerciseEvent;
+use crate::american::grid::FINE;
+use crate::american::grid::Lattice;
+use crate::american::grid::Step;
+use crate::american::grid::TerminalKnot;
 use crate::black::MIN_VARIANCE;
 use crate::black::black_price;
 use crate::black::norm_cdf;
@@ -101,7 +103,7 @@ impl ExerciseTree {
     }
 }
 
-impl super::ExerciseFloor {
+impl ExerciseFloor {
     // A variance-spaced tree can skip an earlier maturity where carry
     // changes direction. Exercising only on that date is admissible.
     // Convexity bounds its discounted payoff from below even without
@@ -168,7 +170,6 @@ fn exercise(values: &mut [f64], gaps: &[f64]) {
 // the midpoint by monotonicity and the convex secant, using a guard on each
 // end so even the outermost intervals have a full stencil.
 fn refine(v: &mut [f64], r: f64) {
-    use super::grid::FINE;
     let r2 = r * r;
     let d = (r + 1.0).powi(3) * (r2 + 1.0);
     let w = (r2 + r + 1.0).powi(2) / d;

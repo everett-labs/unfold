@@ -22,10 +22,10 @@ use clarabel::solver::IPSolver;
 use clarabel::solver::SupportedConeT;
 use exn::ResultExt;
 
-use super::parity::Interval;
-use super::parity::ParitySlice;
-use super::parity::active_pairs;
-use super::parity::slice_tick;
+use crate::carry::parity::Interval;
+use crate::carry::parity::ParitySlice;
+use crate::carry::parity::active_pairs;
+use crate::carry::parity::slice_tick;
 use crate::engine::SolverStatus;
 use crate::error::Result;
 use crate::error::UnfoldError;
@@ -149,7 +149,6 @@ mod tests {
     use approx::abs_diff_eq;
     use approx::assert_abs_diff_eq;
 
-    use super::minimax_conflict;
     use crate::ContractSpec;
     use crate::ExerciseStyle::European;
     use crate::ExpiryQuotes;
@@ -159,6 +158,7 @@ mod tests {
     use crate::carry::CarryConfig;
     use crate::carry::estimate_carry;
     use crate::carry::parity;
+    use crate::carry::solver::minimax_conflict;
 
     #[test]
     fn a_shifted_block_needs_a_majority_to_identify_it() -> crate::Result<()> {

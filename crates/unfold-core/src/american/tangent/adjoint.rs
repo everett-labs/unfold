@@ -18,15 +18,21 @@
 use std::alloc::Layout;
 use std::iter;
 
-use super::Earlier;
-use super::Jet;
-use super::Node;
-use super::Payment;
-use super::SpotSchedule;
-use super::TangentLattice;
-use super::TangentStep;
-use super::grid;
-use super::rollback;
+use crate::american::grid::JUMP_DRIFT_MARGIN;
+use crate::american::grid::MAX_STEP_DISCOUNT;
+use crate::american::grid::MAX_STEP_GROWTH;
+use crate::american::grid::MIN_ESCROW_RATIO;
+use crate::american::grid::MIN_SCALE;
+use crate::american::grid::MIN_STEP_DISCOUNT;
+use crate::american::grid::MIN_STEP_GROWTH;
+use crate::american::rollback::MIN_PROB;
+use crate::american::tangent::Earlier;
+use crate::american::tangent::Jet;
+use crate::american::tangent::Node;
+use crate::american::tangent::Payment;
+use crate::american::tangent::SpotSchedule;
+use crate::american::tangent::TangentLattice;
+use crate::american::tangent::TangentStep;
 use crate::carry::ImpliedDividend;
 use crate::chain::OptionKind;
 
@@ -154,7 +160,7 @@ impl SpotAdjoint {
             let discount = node.discount.value;
             let growth = node.growth.value;
             let probability = (growth - trace.down) / spread;
-            let p = probability.clamp(rollback::MIN_PROB, 1. - rollback::MIN_PROB);
+            let p = probability.clamp(MIN_PROB, 1. - MIN_PROB);
             let mut prob_bar = 0.;
             let children = (level < last).then(|| trace.row(level + 1));
             let row = trace.row(level);
@@ -215,7 +221,7 @@ impl SpotAdjoint {
                 escrowed_spot += spot_bar * (spot / lattice.escrowed_spot.value);
                 jump += spot_bar * spot * (2. * i as f64 - level as f64);
             }
-            if (rollback::MIN_PROB..=1. - rollback::MIN_PROB).contains(&probability) {
+            if (MIN_PROB..=1. - MIN_PROB).contains(&probability) {
                 bars[offset].growth += prob_bar / spread;
                 jump += prob_bar * (trace.down - p * (trace.up + trace.down)) / spread;
             }
@@ -304,13 +310,12 @@ impl Raw {
         let prepaid = schedule.schedule.prepaid_with_dividends(time);
         let net = prepaid - schedule.escrow.value;
         // Jet::max keeps the raw forward on equality with the escrow floor.
-        let active =
-            net / discount.max(grid::MIN_SCALE) >= schedule.spot.value * grid::MIN_ESCROW_RATIO;
+        let active = net / discount.max(MIN_SCALE) >= schedule.spot.value * MIN_ESCROW_RATIO;
         Self {
             span: Span::new(schedule, time),
             prepaid,
             net: if active { net } else { 0. },
-            discount_active: discount >= grid::MIN_SCALE,
+            discount_active: discount >= MIN_SCALE,
         }
     }
 
@@ -416,7 +421,7 @@ impl SpotAdjoint {
             let from = &points[start];
             if Some(level) == max_log_step {
                 let growth = step.node.growth.value;
-                let slope = grid::JUMP_DRIFT_MARGIN * growth.ln().signum() / growth;
+                let slope = JUMP_DRIFT_MARGIN * growth.ln().signum() / growth;
                 jump_source = Some((start, slope));
             }
             for end in iter::once(next).chain(start + 1..next) {
@@ -424,18 +429,18 @@ impl SpotAdjoint {
                 // An event discount below MIN_SCALE is constant both as a
                 // numerator and as a cash divisor. Its payment PV still uses D(t).
                 let numerator = if to.event {
-                    to.discount.max(grid::MIN_SCALE)
+                    to.discount.max(MIN_SCALE)
                 } else {
                     to.discount
                 };
-                let d = numerator / from.discount.max(grid::MIN_SCALE);
+                let d = numerator / from.discount.max(MIN_SCALE);
                 let g = to.forward / from.forward.max(forward_floor);
-                let discount = if (grid::MIN_STEP_DISCOUNT..=grid::MAX_STEP_DISCOUNT).contains(&d) {
+                let discount = if (MIN_STEP_DISCOUNT..=MAX_STEP_DISCOUNT).contains(&d) {
                     d
                 } else {
                     0.
                 };
-                let growth = if (grid::MIN_STEP_GROWTH..=grid::MAX_STEP_GROWTH).contains(&g) {
+                let growth = if (MIN_STEP_GROWTH..=MAX_STEP_GROWTH).contains(&g) {
                     g
                 } else {
                     0.
@@ -539,7 +544,7 @@ impl SpotAdjoint {
                 }
             }
             raw.span.add(&mut curve.discount, discount);
-            remaining += cash / point.discount.max(grid::MIN_SCALE);
+            remaining += cash / point.discount.max(MIN_SCALE);
         }
         // Grid nodes and off-grid exercises have distinct terminal normalizations.
         if let Some(last) = self.points.last() {

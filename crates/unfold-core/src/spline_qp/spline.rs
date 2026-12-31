@@ -18,13 +18,14 @@ use std::array;
 use std::cmp::Ordering;
 use std::f64::consts::PI;
 
-use super::qp::COEFFICIENT_LIMIT;
-use super::qp::Qp;
-use super::qp::Row;
-use super::quotes::LocalWidth;
 use crate::audit::measure_curve;
 use crate::interpolation::smoothstep;
 use crate::prices::NormalizedCall;
+use crate::spline_qp::grid::tail_elasticity;
+use crate::spline_qp::qp::COEFFICIENT_LIMIT;
+use crate::spline_qp::qp::Qp;
+use crate::spline_qp::qp::Row;
+use crate::spline_qp::quotes::LocalWidth;
 
 #[derive(Clone, Debug)]
 struct Axis {
@@ -436,17 +437,17 @@ impl Basis {
                     let (a_base, mult, floor) = if abs_k >= 3. * w {
                         let a = if mid < 1. {
                             let xl = (-quoted.0).max(1.5 * w * w).max(3. * w);
-                            (super::grid::tail_elasticity(xl, wl) - 2.).max(p_tail - 2.)
+                            (tail_elasticity(xl, wl) - 2.).max(p_tail - 2.)
                         } else {
                             let xr = quoted.1.max(3. * w);
-                            (super::grid::tail_elasticity(xr, wr) + 1.).max(2.)
+                            (tail_elasticity(xr, wr) + 1.).max(2.)
                         };
                         (a, 1.5, 1e-4)
                     } else {
                         let a = if mid < 1. {
-                            (super::grid::tail_elasticity(abs_k, wl) - 2.).max(p_tail - 2.)
+                            (tail_elasticity(abs_k, wl) - 2.).max(p_tail - 2.)
                         } else {
-                            (super::grid::tail_elasticity(abs_k, wr) + 1.).max(2.)
+                            (tail_elasticity(abs_k, wr) + 1.).max(2.)
                         };
                         (a, 1.8, 1e-4)
                     };

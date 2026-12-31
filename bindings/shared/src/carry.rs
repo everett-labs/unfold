@@ -15,6 +15,7 @@
 //! Serializable carry data borrowed only while a host copies the result.
 
 use serde::Serialize;
+use unfold_core::CarrySource as Source;
 pub use unfold_core::DividendPolicy;
 
 /// Owned host arguments for both interpolation entry points.
@@ -136,8 +137,6 @@ pub struct CarrySource {
 
 impl From<unfold_core::CarrySource> for CarrySource {
     fn from(source: unfold_core::CarrySource) -> Self {
-        use unfold_core::CarrySource as Source;
-
         let kind = match source {
             Source::JointFit {
                 parity_pairs,
@@ -165,9 +164,7 @@ impl From<unfold_core::CarrySource> for CarrySource {
 
 #[cfg(test)]
 mod tests {
-    use unfold_core::CarrySource as Source;
-
-    use super::CarrySource;
+    use super::*;
 
     #[test]
     fn zero_is_distinct_from_an_absent_forward_weight() {

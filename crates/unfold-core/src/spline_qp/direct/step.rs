@@ -19,15 +19,6 @@ use std::sync::OnceLock;
 
 use exn::bail;
 
-use super::DIVIDEND_FLOOR_TOL;
-use super::DividendMode;
-use super::DividendMode::Debias;
-use super::DividendMode::Select;
-use super::SpotMode;
-use super::SpotPhase;
-use super::Step;
-use super::book;
-use super::seed::SpotAnchor;
 use crate::american::TerminalPrices;
 use crate::american::TreeMarket;
 use crate::black::norm_cdf;
@@ -39,11 +30,11 @@ use crate::carry::CarrySource::SpotReference;
 use crate::carry::MIN_PUBLISHED_DIVIDEND_RATIO;
 use crate::carry::log_discount_between;
 use crate::carry::log_price_ratio;
-use crate::chain;
 use crate::chain::OptionKind;
 use crate::chain::PreparedChain;
 use crate::chain::PreparedRateCurve;
 use crate::chain::RATE_DEADBAND;
+use crate::chain::Row as ChainRow;
 use crate::engine::ResolvedQuoteSelection;
 use crate::error::Result;
 use crate::error::UnfoldError;
@@ -54,9 +45,22 @@ use crate::spline_qp::GAP;
 use crate::spline_qp::LOGNORMAL;
 use crate::spline_qp::SplineSolution;
 use crate::spline_qp::Surface;
+use crate::spline_qp::direct::DIVIDEND_FLOOR_TOL;
+use crate::spline_qp::direct::DividendMode;
+use crate::spline_qp::direct::DividendMode::Debias;
+use crate::spline_qp::direct::DividendMode::Select;
+use crate::spline_qp::direct::SpotMode;
+use crate::spline_qp::direct::SpotPhase;
+use crate::spline_qp::direct::Step;
+use crate::spline_qp::direct::book::dynamic_expiry_weights;
+use crate::spline_qp::direct::book::effective_min_tick;
+use crate::spline_qp::direct::book::reliable_min_tick;
+use crate::spline_qp::direct::seed::SpotAnchor;
+use crate::spline_qp::direct::seed::supported_term;
+use crate::spline_qp::direct::shifted_curve_rate;
 use crate::spline_qp::qp::Qp;
 use crate::spline_qp::qp::Row;
-use crate::spline_qp::quotes;
+use crate::spline_qp::quotes::GUARD;
 use crate::spline_qp::quotes::PendingLoss;
 use crate::spline_qp::spline::Basis;
 use crate::spline_qp::violations;
@@ -174,7 +178,7 @@ impl DecodedCarry {
     }
 }
 
-fn quote_key(row: &chain::Row) -> (u64, bool) {
+fn quote_key(row: &ChainRow) -> (u64, bool) {
     (row.strike.to_bits(), row.kind == OptionKind::Put)
 }
 
@@ -219,7 +223,7 @@ pub(super) fn pilot_support(unit: f64, base: &CarryCurve) -> f64 {
 
 // Use midpoint information on tight books and transfer influence
 // to executable bounds as the quoted interval becomes imprecise.
-fn confidence(row: &chain::Row, confirmed: bool) -> f64 {
+fn confidence(row: &ChainRow, confirmed: bool) -> f64 {
     row.raw_spread().map_or(0., |q| {
         let width = q.width() / row.tick;
         let narrow = (12. / width).min(1.).powi(2);
@@ -232,7 +236,7 @@ fn confidence(row: &chain::Row, confirmed: bool) -> f64 {
 }
 
 struct QuoteModel<'a> {
-    row: &'a chain::Row,
+    row: &'a ChainRow,
     value: f64,
     premium: f64,
     opposite: Option<(OptionKind, f64)>,
@@ -602,7 +606,7 @@ impl Step<'_> {
 
     fn expiry_min_tick(&self, j: usize) -> Option<f64> {
         let chain = self.probe.chain;
-        book::reliable_min_tick(
+        reliable_min_tick(
             chain,
             self.selected,
             self.reliability,
@@ -611,7 +615,7 @@ impl Step<'_> {
     }
 
     fn effective_min_tick(&self) -> f64 {
-        book::effective_min_tick(self.probe.chain, self.selected, self.reliability)
+        effective_min_tick(self.probe.chain, self.selected, self.reliability)
     }
 
     fn variables(&mut self, qp: &mut Qp) -> Result<()> {
@@ -1153,7 +1157,7 @@ fn earlier_slopes<'a>(
 }
 
 struct LinearQuote<'a> {
-    row: &'a chain::Row,
+    row: &'a ChainRow,
     weight: f64,
     x: f64,
     call: f64,
@@ -1287,7 +1291,7 @@ impl<'a> Step<'a> {
         let rate_bounds = self
             .carry
             .rate_bounds(chain.spec, chain.expiries[j].public_forward.is_some());
-        super::shifted_curve_rate(curve, t, rate_bounds, self.fixed_curve_shift.unwrap_or(0.0))
+        shifted_curve_rate(curve, t, rate_bounds, self.fixed_curve_shift.unwrap_or(0.0))
     }
 
     fn funding_prior(&self) -> Option<&FundingPrior> {
@@ -1932,7 +1936,7 @@ impl<'a> Step<'a> {
                 });
             }
             if let Some(dyn_w) = self.dynamic_weights.filter(|_| transfer_wide) {
-                let weights = book::dynamic_expiry_weights(
+                let weights = dynamic_expiry_weights(
                     chain,
                     j,
                     self.current,
@@ -2325,9 +2329,7 @@ impl<'a> Step<'a> {
                     ));
                 }
             }
-        } else if self.long_spot_anchor().is_none()
-            || !super::seed::supported_term(chain, self.probe.carry)
-        {
+        } else if self.long_spot_anchor().is_none() || !supported_term(chain, self.probe.carry) {
             return carry.trial(at, chain);
         }
         // Selection optimizes continuous payments. On supported long terms
@@ -2356,7 +2358,7 @@ impl<'a> Step<'a> {
         {
             0.
         } else {
-            quotes::GUARD
+            GUARD
         }
     }
 

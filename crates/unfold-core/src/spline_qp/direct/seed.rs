@@ -12,11 +12,6 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use super::CashPolicy;
-use super::DividendMode;
-use super::book;
-use super::book::Parity;
-use super::step;
 use crate::american::ExerciseTree;
 use crate::black::implied_s_from_time_value;
 use crate::carry::CarryConfig;
@@ -26,7 +21,14 @@ use crate::chain::OptionKind;
 use crate::chain::PreparedChain;
 use crate::engine::FitConfig;
 use crate::error::Result;
-use crate::spline_qp::quotes;
+use crate::spline_qp::direct::CashPolicy;
+use crate::spline_qp::direct::DividendMode;
+use crate::spline_qp::direct::book::Parity;
+use crate::spline_qp::direct::book::line;
+use crate::spline_qp::direct::book::parity;
+use crate::spline_qp::direct::book::selected_min_tick;
+use crate::spline_qp::direct::step::precision;
+use crate::spline_qp::quotes::selected_rows;
 use crate::spline_qp::quotes::sort_nearest;
 use crate::statistics::median;
 
@@ -118,7 +120,7 @@ fn crossing(points: &[Parity], fallback: f64, zero_cross: bool) -> Option<(f64, 
         |p| p.pair.strike,
     );
     let near = &candidates[..count];
-    let (line_centre, raw_slope, _) = book::line(near, fallback);
+    let (line_centre, raw_slope, _) = line(near, fallback);
     let f = if zero_cross {
         let slope = raw_slope.clamp(-0.3, 0.3);
         let mut implied = near
@@ -482,7 +484,7 @@ fn local_crossing(points: &[Parity], f: f64) -> Option<(f64, f64)> {
     if near.len() < 3 {
         return None;
     }
-    let (centre, slope, scatter) = book::line(&near, f);
+    let (centre, slope, scatter) = line(&near, f);
     near.retain(|p| {
         let dx = p.pair.strike - f;
         (p.y - centre - slope * dx).abs() <= p.width.hypot(2. * p.tick).hypot(3. * scatter)
@@ -496,7 +498,7 @@ fn local_crossing(points: &[Parity], f: f64) -> Option<(f64, f64)> {
     if sides.contains(&0) || near.len() < 3 || !supported(points, f) {
         return None;
     }
-    let (centre, slope, scatter) = book::line(&near, f);
+    let (centre, slope, scatter) = line(&near, f);
     let price = f + (centre - f) / (1. - slope);
     let error = median(
         &mut near
@@ -703,7 +705,7 @@ fn crossings(
     }
     let curve_seed = chain.rate_curve.as_ref().filter(|_| {
         anchor == SpotAnchor::Unanchored
-            && (0..n).filter(|&j| step::precision(chain, j) >= 2.0).count() * 2 < n
+            && (0..n).filter(|&j| precision(chain, j) >= 2.0).count() * 2 < n
     });
     let mut d = raw
         .times
@@ -764,9 +766,9 @@ pub(super) fn spot_seed(
 
     let cfg = &fit_cfg.carry;
     let n = raw.f.len();
-    let selected = quotes::selected_rows(chain, raw, fit_cfg.quote_selection);
-    let tick = book::selected_min_tick(chain, &selected);
-    let books = (0..n).map(|j| book::parity(chain, j)).collect::<Vec<_>>();
+    let selected = selected_rows(chain, raw, fit_cfg.quote_selection);
+    let tick = selected_min_tick(chain, &selected);
+    let books = (0..n).map(|j| parity(chain, j)).collect::<Vec<_>>();
     let (pilot, support, anchor) = crossings(chain, raw, cfg, &books, tick)?;
     if cash_policy == CashPolicy::NoPayments {
         let mut forwards = pilot.f;
@@ -1180,11 +1182,13 @@ pub(super) fn spot_seed(
 
 #[cfg(test)]
 mod tests {
-    use super::super::tests::spot::chain_at_rate;
     use super::*;
     use crate::DeclaredDividend;
     use crate::RatePoint;
     use crate::engine::ResolvedQuoteSelection;
+    use crate::spline_qp::direct::fit;
+    use crate::spline_qp::direct::prepare;
+    use crate::spline_qp::direct::tests::spot::chain_at_rate;
     use crate::unfold;
 
     #[test]
@@ -1202,7 +1206,7 @@ mod tests {
     fn joint_seed(input: &crate::OptionChain) -> Result<Seed> {
         let cfg = FitConfig::default();
         let listed = input.prepare()?;
-        let (chain, raw) = book::prepare(&listed, &cfg)?;
+        let (chain, raw) = prepare(&listed, &cfg)?;
         let bounds = raw
             .times
             .iter()
@@ -1224,7 +1228,7 @@ mod tests {
         input.spot_ref = Some(102.5);
         let listed = input.prepare()?;
         assert_eq!(
-            book::prepare(&listed, &FitConfig::default())?.0.spot_ref,
+            prepare(&listed, &FitConfig::default())?.0.spot_ref,
             input.spot_ref
         );
         let seed = joint_seed(&input)?;
@@ -1386,7 +1390,7 @@ mod tests {
 
         let cfg = FitConfig::default();
         let listed = input.prepare()?;
-        let (chain, raw) = super::super::prepare(&listed, &cfg)?;
+        let (chain, raw) = prepare(&listed, &cfg)?;
         let bounds = raw
             .times
             .iter()
@@ -1411,7 +1415,7 @@ mod tests {
         assert_eq!(smooth_seed.base.dividend_pv_steps().unwrap(), &[0.; 3]);
 
         let selection = vec![ResolvedQuoteSelection::All; chain.expiries.len()];
-        let solved = super::super::fit(
+        let solved = fit(
             &listed,
             &chain,
             &raw,

@@ -17,12 +17,14 @@
 //! Discounts are unitless.
 //! A = D F is the prepaid forward and H is cumulative dividend PV.
 
-use super::CarryConfig;
-use super::futures_discount_prior;
-use super::parity::ParityData;
-use super::parity::active_pairs;
-use super::solver::Constraints;
-use super::solver::Program;
+use crate::carry::CarryConfig;
+use crate::carry::futures_discount_prior;
+use crate::carry::parity::ExerciseWing;
+use crate::carry::parity::FULL_WEIGHT;
+use crate::carry::parity::ParityData;
+use crate::carry::parity::active_pairs;
+use crate::carry::solver::Constraints;
+use crate::carry::solver::Program;
 use crate::chain::ContractSpec;
 use crate::chain::DeliveryGroup;
 use crate::chain::PreparedChain;
@@ -597,7 +599,7 @@ impl<'a> Problem<'a> {
             rows.push_inequality([(columns.spot(), 1.), (slack, -1.)], hi / scale);
             objective
                 .p
-                .add_quad(&[(slack, 1.)], super::parity::FULL_WEIGHT * reliability);
+                .add_quad(&[(slack, 1.)], FULL_WEIGHT * reliability);
         }
         objective.curve_anchors(self.data, self.times, self.chain, &mut rows, first_window);
         if let Some(prior) = rate_prior {
@@ -677,7 +679,7 @@ impl BoundedProgram<'_> {
 }
 
 struct ExerciseAnchor<'a> {
-    wing: &'a super::parity::ExerciseWing,
+    wing: &'a ExerciseWing,
     discount: f64,
     payment: f64,
     spot: f64,

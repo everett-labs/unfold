@@ -16,10 +16,10 @@
 
 use std::collections::BTreeMap;
 
-use super::ContractSpec;
-use super::PreparedChain;
-use super::PreparedExpiry;
-use super::UnderlyingKind;
+use crate::chain::ContractSpec;
+use crate::chain::PreparedChain;
+use crate::chain::PreparedExpiry;
+use crate::chain::UnderlyingKind;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub(crate) struct DeliveryGroupId(usize);

@@ -28,18 +28,18 @@ use ricemath_quad::Workspace;
 use ricemath_quad::gauss_kronrod;
 use ricemath_quad::qags;
 
-use super::ComponentScale;
-use super::Coordinate;
-use super::Distribution;
-use super::Domain;
-use super::Expiry;
-use super::Mixture;
-use super::Ratio;
-use super::Segment;
-use super::Shape;
-use super::Source;
 use crate::Result;
 use crate::UnfoldError;
+use crate::expiry::Coordinate;
+use crate::expiry::Expiry;
+use crate::expiry::Mixture;
+use crate::expiry::Ratio;
+use crate::expiry::Source;
+use crate::expiry::distribution::ComponentScale;
+use crate::expiry::distribution::Distribution;
+use crate::expiry::distribution::Domain;
+use crate::expiry::distribution::Segment;
+use crate::expiry::distribution::Shape;
 use crate::validation::non_negative;
 
 const DEFAULT_REL_TOL: f64 = 1e-10;

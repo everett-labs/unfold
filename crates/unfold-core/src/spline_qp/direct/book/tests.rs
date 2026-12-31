@@ -12,7 +12,6 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use super::super::tests::spot::chain_at_rate;
 use super::*;
 use crate::ContractSpec;
 use crate::ExerciseStyle::American;
@@ -26,6 +25,7 @@ use crate::Quote;
 use crate::QuoteSelection::All;
 use crate::QuoteSelection::OtmOnly;
 use crate::carry::estimate_carry;
+use crate::spline_qp::direct::tests::spot::chain_at_rate;
 
 fn input(style: crate::PremiumStyle, tick: f64, quotes: Vec<Quote>) -> OptionChain {
     let mut expiry = ExpiryQuotes::new(1., quotes);
