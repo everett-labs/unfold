@@ -27,7 +27,6 @@ use std::ops::RangeBounds;
 
 use exn::bail;
 
-use crate::audit::DEFAULT_SHAPE_TOLERANCE;
 use crate::black::scaled_product;
 use crate::chain::OptionKind;
 use crate::error::Result;
@@ -50,6 +49,8 @@ pub use crate::expiry::distribution::expectation::ExpectationOptions;
 pub use crate::expiry::distribution::statistics::Moments;
 pub use crate::expiry::distribution::variance::ModelFreeVariance;
 pub use crate::expiry::distribution::variance::VarianceBreakdown;
+
+pub(crate) const DEFAULT_SHAPE_TOLERANCE: f64 = 1e-6;
 
 /// Differentiation amplifies small price errors. Use the same boundary
 /// as the shape audit for knot densities, before any interpolation or

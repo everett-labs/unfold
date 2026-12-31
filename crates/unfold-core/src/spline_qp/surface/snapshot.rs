@@ -40,7 +40,6 @@ use crate::chain::UnderlyingKind;
 use crate::chain::same_maturity;
 use crate::chain::serialize_finite;
 use crate::engine::ResolvedQuoteSelection as SnapshotQuoteSelection;
-use crate::engine::allows_delivery_fallback;
 use crate::error::Exn;
 use crate::error::Result;
 use crate::error::UnfoldError;
@@ -339,7 +338,7 @@ impl SurfaceSnapshot {
         if !(1..=MAX_EXPIRIES).contains(&self.expiries.len()) {
             bail!(UnfoldError::invalid_input("invalid snapshot expiry count"));
         }
-        if !allows_delivery_fallback(self.spec)
+        if !self.spec.allows_delivery_fallback()
             && self
                 .expiries
                 .iter()
