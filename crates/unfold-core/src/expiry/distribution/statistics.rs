@@ -19,25 +19,25 @@ use std::ops::RangeBounds;
 
 use exn::bail;
 
-use super::ComponentScale;
-use super::Contraction;
-use super::Coordinate;
-use super::Distribution;
-use super::Domain;
-use super::Expiry;
-use super::Mixture;
-use super::Piece;
-use super::Point;
-use super::PowerWing;
-use super::Ratio;
-use super::Root;
-use super::Segment;
-use super::Shape;
-use super::Source;
-use super::integration::Axis;
-use super::integration::Center;
 use crate::Result;
 use crate::UnfoldError;
+use crate::expiry::Contraction;
+use crate::expiry::Coordinate;
+use crate::expiry::Expiry;
+use crate::expiry::Mixture;
+use crate::expiry::Ratio;
+use crate::expiry::Source;
+use crate::expiry::distribution::ComponentScale;
+use crate::expiry::distribution::Distribution;
+use crate::expiry::distribution::Domain;
+use crate::expiry::distribution::Piece;
+use crate::expiry::distribution::Point;
+use crate::expiry::distribution::PowerWing;
+use crate::expiry::distribution::Root;
+use crate::expiry::distribution::Segment;
+use crate::expiry::distribution::Shape;
+use crate::expiry::distribution::integration::Axis;
+use crate::expiry::distribution::integration::Center;
 
 /// Central statistics in the distribution's active units.
 #[derive(Clone, Copy, Debug, PartialEq, serde::Serialize)]

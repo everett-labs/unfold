@@ -20,9 +20,6 @@ use std::sync::OnceLock;
 
 use exn::bail;
 
-use super::Coordinate;
-use super::Expiry;
-use super::Ratio;
 use crate::american::ExerciseTree;
 use crate::american::TerminalPrices;
 use crate::american::TreeMarket;
@@ -32,6 +29,9 @@ use crate::chain::OptionKind;
 use crate::error::Result;
 use crate::error::ResultContextExt;
 use crate::error::UnfoldError;
+use crate::expiry::Coordinate;
+use crate::expiry::Expiry;
+use crate::expiry::Ratio;
 use crate::prices::ContractPrice;
 use crate::prices::NormalizedCall;
 use crate::spline_qp::Surface;
@@ -555,9 +555,9 @@ fn calendar_step(call: f64, scale: f64, x: f64, maturity: f64, gap: f64) -> Opti
 
 #[cfg(test)]
 mod tests {
-    use super::calendar_step;
     use crate::black::black_price;
     use crate::chain::OptionKind::Call;
+    use crate::expiry::pricer::calendar_step;
 
     #[test]
     fn calendar_step_skips_prices_below_the_exercise_trees_iv_floor() {

@@ -15,7 +15,6 @@
 use std::borrow::Cow;
 use std::ops::Range;
 
-use super::step;
 use crate::black::normalized_vega_sigma;
 use crate::black::total_variance;
 use crate::carry::CarryConfig;
@@ -31,9 +30,17 @@ use crate::prices::RawPrice;
 use crate::spline_qp::LOGNORMAL;
 use crate::spline_qp::SplineConfig;
 use crate::spline_qp::Surface;
-use crate::spline_qp::qp;
+use crate::spline_qp::direct::step::pilot_support;
 use crate::spline_qp::qp::Qp;
-use crate::spline_qp::quotes;
+use crate::spline_qp::qp::Row as QpRow;
+use crate::spline_qp::quotes::ExpiryObservations;
+use crate::spline_qp::quotes::Smoothing;
+use crate::spline_qp::quotes::SmoothingSample;
+use crate::spline_qp::quotes::SparseSmoothing;
+use crate::spline_qp::quotes::local_weights;
+use crate::spline_qp::quotes::nearest_four;
+use crate::spline_qp::quotes::selected_rows;
+use crate::spline_qp::quotes::weights_from_samples;
 use crate::spline_qp::spline::Basis;
 use crate::statistics::median;
 
@@ -114,7 +121,7 @@ pub(crate) fn prepare<'a>(
         let count = |book: &PreparedChain<'_>| book.pairs.iter().map(Vec::len).collect::<Vec<_>>();
         let mut pairs = count(&book);
         loop {
-            let selected = quotes::selected_rows(&book, &carry, cfg.quote_selection);
+            let selected = selected_rows(&book, &carry, cfg.quote_selection);
             book = screened(book, &cfg.carry, |i| selected[i]);
             let remaining = count(&book);
             if remaining == pairs {
@@ -404,7 +411,7 @@ fn apply_tight_parity_weights(
         return;
     }
     for (i, &(k, residual, legs)) in pairs.iter().enumerate() {
-        let nearby = quotes::nearest_four(pairs, i, |p| p.0);
+        let nearby = nearest_four(pairs, i, |p| p.0);
         let n = nearby.len();
         let mut slopes = Vec::with_capacity(n * (n - 1) / 2);
         for (j, a) in nearby.iter().enumerate() {
@@ -547,7 +554,7 @@ pub(super) fn dynamic_expiry_weights(
                 .enumerate()
                 .map(|(idx, &u)| (chain.rows[priced[u].0].strike, idx..idx + 1))
                 .collect::<Vec<_>>();
-            let local = quotes::local_weights(&kind_groups, &kind_errors, |i| kind_errors[i].1);
+            let local = local_weights(&kind_groups, &kind_errors, |i| kind_errors[i].1);
             for (&u, w) in kind_indices.iter().zip(local) {
                 weights[u] *= w;
             }
@@ -607,7 +614,7 @@ pub(super) fn dynamic_expiry_weights(
         let level = spread.midpoint().value() / r.tick;
         let l2 = level * level;
         if l2.is_finite() {
-            let support = step::pilot_support(r.tick, base);
+            let support = pilot_support(r.tick, base);
             let denom = l2 + support * unresolved;
             if denom > 0. {
                 weights[u] *= l2 / denom;
@@ -810,7 +817,7 @@ pub(super) fn reliability(
                 }
             }
         }
-        let local = quotes::local_weights(&groups, &errors, |i| errors[i].1);
+        let local = local_weights(&groups, &errors, |i| errors[i].1);
         for (&i, w) in indices.iter().zip(local) {
             weights[i] *= w;
         }
@@ -836,12 +843,12 @@ struct Stripped {
 // `smile_core`.
 pub(super) fn standalone_smoothing(
     chain: &PreparedChain<'_>,
-    obs: &quotes::ExpiryObservations,
+    obs: &ExpiryObservations,
     cfg: &SplineConfig,
     pilot: &Surface,
     selected: &[bool],
     plateau: bool,
-) -> Result<quotes::Smoothing> {
+) -> Result<Smoothing> {
     let carry = pilot.carry();
     let (f, d, t) = (carry.f[0], carry.d[0], carry.times[0]);
     let scale = carry.premium_scale(0);
@@ -911,13 +918,13 @@ pub(super) fn standalone_smoothing(
     for q in &stripped {
         let price = basis.call(q.x) * (scale / q.noise);
         if let Some(b) = q.bid {
-            loss.push((qp::Row::constant(b.value() / q.noise) - price.clone(), 1.));
+            loss.push((QpRow::constant(b.value() / q.noise) - price.clone(), 1.));
         }
         if let Some(a) = q.ask {
-            loss.push((price.clone() - qp::Row::constant(a.value() / q.noise), 1.));
+            loss.push((price.clone() - QpRow::constant(a.value() / q.noise), 1.));
         }
         if let Some(m) = q.midpoint {
-            let r = price - qp::Row::constant(m.value() / q.noise);
+            let r = price - QpRow::constant(m.value() / q.noise);
             loss.push((r.clone(), 0.5));
             loss.push((r * -1., 0.5));
         }
@@ -932,7 +939,7 @@ pub(super) fn standalone_smoothing(
             let call = curve.normalized_call(q.x).to_contract_call(scale);
             let residual = q.ask.map_or(0., |a| (call.value() - a.value()).max(0.))
                 - q.bid.map_or(0., |b| (b.value() - call.value()).max(0.));
-            quotes::SmoothingSample {
+            SmoothingSample {
                 x: q.x,
                 residual,
                 noise: q.noise,
@@ -942,13 +949,13 @@ pub(super) fn standalone_smoothing(
             }
         })
         .collect::<Vec<_>>();
-    Ok(quotes::weights_from_samples(
+    Ok(weights_from_samples(
         &samples,
         &curve,
         scale,
         obs.width,
         cfg.density_smooth * obs.noise_multiplier,
-        quotes::SparseSmoothing::Standalone,
+        SparseSmoothing::Standalone,
     )
     .1)
 }

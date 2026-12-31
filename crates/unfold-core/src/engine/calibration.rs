@@ -16,18 +16,23 @@
 
 use std::time::Instant;
 
-use super::FitConfig;
-use super::ResolvedQuoteSelection;
-use super::SolverStatus;
-use super::Timing;
 use crate::american::TerminalPrices;
 use crate::carry::estimate_carry;
 use crate::chain::PreparedChain;
+use crate::engine::FitConfig;
+use crate::engine::QuoteSelection;
+use crate::engine::ResolvedQuoteSelection;
+use crate::engine::SolverStatus;
+use crate::engine::Timing;
+use crate::engine::allows_delivery_fallback;
 use crate::error::Result;
 use crate::error::ResultContextExt;
 use crate::spline_qp::Probe;
 use crate::spline_qp::Surface;
 use crate::spline_qp::direct::CashPolicy;
+use crate::spline_qp::direct::DirectFit;
+use crate::spline_qp::direct::fit as direct_fit;
+use crate::spline_qp::direct::prepare as direct_prepare;
 
 pub(super) struct Calibration<'a> {
     pub chain: &'a PreparedChain<'a>,
@@ -95,15 +100,14 @@ impl Calibration<'_> {
     }
 
     fn direct(mut self) -> Result<Calibrated> {
-        use crate::spline_qp::direct;
         let start = Instant::now();
-        let (working, carry) = direct::prepare(self.chain, self.config)
+        let (working, carry) = direct_prepare(self.chain, self.config)
             .with_context(|| format!("carry estimation failed for `{}`", self.name))?;
         self.timing.carry += start.elapsed();
         // Freeze the default at each delivery's initial forward. Another
         // delivery's OTM quotes cannot supply this one's smile.
-        if self.config.quote_selection == super::QuoteSelection::ContractDefault
-            && super::allows_delivery_fallback(self.chain.spec)
+        if self.config.quote_selection == QuoteSelection::ContractDefault
+            && allows_delivery_fallback(self.chain.spec)
         {
             for group in working.calendar.groups() {
                 let has_otm = group.expiries().iter().any(|&j| {
@@ -122,12 +126,12 @@ impl Calibration<'_> {
             }
         }
         let start = Instant::now();
-        let direct::DirectFit {
+        let DirectFit {
             mut surface,
             status: solver_status,
             mut cache,
             passes: american_iterations,
-        } = direct::fit(
+        } = direct_fit(
             self.chain,
             &working,
             &carry,

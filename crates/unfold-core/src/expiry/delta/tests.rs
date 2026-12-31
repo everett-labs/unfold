@@ -14,23 +14,24 @@
 
 use approx::assert_abs_diff_eq;
 
-use super::Candidate;
-use super::Mixture;
-use super::Query;
-use super::Source;
-use super::fixed_d1;
-use super::intervals;
-use super::log_ratio;
-use super::probe_strikes;
-use super::representable;
-use super::stationary_cuts;
-use super::violates_slope_bounds;
 use crate::OptionKind;
 use crate::OptionKind::Call;
 use crate::OptionKind::Put;
 use crate::Result;
 use crate::Surface;
 use crate::black;
+use crate::expiry::Mixture;
+use crate::expiry::Source;
+use crate::expiry::delta::Candidate;
+use crate::expiry::delta::Query;
+use crate::expiry::delta::fixed_d1;
+use crate::expiry::delta::intervals;
+use crate::expiry::delta::log_ratio;
+use crate::expiry::delta::probe_strikes;
+use crate::expiry::delta::representable;
+use crate::expiry::delta::spline_cuts;
+use crate::expiry::delta::stationary_cuts;
+use crate::expiry::delta::violates_slope_bounds;
 use crate::spline_qp::Curve;
 use crate::test_support::load_fixture;
 
@@ -420,7 +421,7 @@ fn common_wing_turns_use_both_slopes_even_with_opposite_residuals() {
             residual(b)
         );
         let mut cuts = Vec::new();
-        super::spline_cuts(mix, z, |x, side| {
+        spline_cuts(mix, z, |x, side| {
             if positive == side && a < x && x < b {
                 cuts.push(x);
             }

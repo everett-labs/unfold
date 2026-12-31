@@ -20,12 +20,12 @@ use ricemath_quad::Pair;
 use ricemath_quad::Workspace;
 use ricemath_quad::qag;
 
-use super::Domain;
-use super::Ratio;
-use super::Segment;
-use super::Shape;
 use crate::Result;
 use crate::UnfoldError;
+use crate::expiry::Ratio;
+use crate::expiry::distribution::Domain;
+use crate::expiry::distribution::Segment;
+use crate::expiry::distribution::Shape;
 
 #[derive(Clone, Copy)]
 pub(super) enum Axis {
@@ -196,7 +196,7 @@ pub(super) fn integrate(f: impl Fn(f64) -> f64) -> Result<f64> {
 
 #[cfg(test)]
 mod tests {
-    use super::integrate;
+    use super::*;
 
     #[test]
     fn signed_integral_can_cancel_with_zero_left_density() {

@@ -33,8 +33,8 @@ use unfold_core::OptionKind;
 use unfold_core::Pricer;
 use unfold_core::Surface;
 
-use super::encode;
-use super::invalid;
+use crate::encode;
+use crate::invalid;
 
 #[derive(Deserialize)]
 #[serde(transparent)]

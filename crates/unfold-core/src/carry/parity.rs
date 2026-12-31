@@ -20,8 +20,8 @@ use std::collections::HashMap;
 
 use exn::bail;
 
-use super::CarryConfig;
-use super::futures_discount_prior;
+use crate::carry::CarryConfig;
+use crate::carry::futures_discount_prior;
 use crate::chain::DeliverySlice;
 use crate::chain::OptionKind;
 use crate::chain::PreparedChain;
@@ -1356,8 +1356,6 @@ fn usable_future(
 mod tests {
     use approx::abs_diff_eq;
 
-    use super::CarryConfig;
-    use super::near_forward;
     use crate::CarrySource;
     use crate::ContractSpec;
     use crate::ErrorKind;
@@ -1367,8 +1365,10 @@ mod tests {
     use crate::PremiumStyle::FuturesStyle;
     use crate::PremiumStyle::Upfront;
     use crate::Quote;
+    use crate::carry::CarryConfig;
     use crate::carry::CarryCurve;
     use crate::carry::estimate_carry;
+    use crate::carry::parity::near_forward;
 
     #[test]
     fn nonpositive_rough_forwards_do_not_hide_parity() -> crate::Result<()> {

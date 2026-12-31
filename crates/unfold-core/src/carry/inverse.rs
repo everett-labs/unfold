@@ -17,8 +17,9 @@
 
 use exn::bail;
 
-use super::CarryCurve;
-use super::CarrySource;
+use crate::carry::CarryCurve;
+use crate::carry::CarryInputs;
+use crate::carry::CarrySource;
 use crate::chain::PreparedChain;
 use crate::chain::StrikePair;
 use crate::error::Result;
@@ -53,7 +54,7 @@ pub(super) fn estimate(
     }
     fill_missing(&times, &mut forwards, &mut sources, chain.spot_ref)?;
 
-    Ok(super::CarryInputs {
+    Ok(CarryInputs {
         spec: chain.spec,
         calendar: chain.calendar.clone(),
         expiries,
@@ -196,8 +197,7 @@ pub(super) fn fill_missing(
 
 #[cfg(test)]
 mod tests {
-    use super::Bound;
-    use super::fit_reciprocal;
+    use super::*;
 
     fn interval(lower: f64, upper: f64) -> Bound {
         Bound {

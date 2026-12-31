@@ -12,11 +12,14 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//! AST traversal that dispatches live nodes to lint rules, pruning
-//! `#[cfg(test)]`-only subtrees when walking `SourceScope::Production`.
+//! AST traversal that dispatches live nodes to lint rules, switching
+//! `#[cfg(test)]`-only subtrees from `SourceScope::Production` to `SourceScope::Test`.
+
+use std::collections::BTreeSet;
 
 use syn::Arm;
 use syn::Attribute;
+use syn::Block;
 use syn::Expr;
 use syn::Field;
 use syn::FieldPat;
@@ -27,9 +30,12 @@ use syn::ForeignItem;
 use syn::GenericParam;
 use syn::ImplItem;
 use syn::Item;
+use syn::ItemMod;
+use syn::ItemUse;
 use syn::Macro;
 use syn::Meta;
 use syn::Pat;
+use syn::Path;
 use syn::Stmt;
 use syn::Token;
 use syn::TraitItem;
@@ -41,32 +47,64 @@ use syn::visit;
 use syn::visit::Visit;
 
 use super::Diagnostics;
+use super::FileContext;
 use super::Rule;
 use super::SourceScope;
 
-pub(super) fn walk_file(
-    file: &File,
-    scope: SourceScope,
-    rules: &[&dyn Rule],
-    diagnostics: &mut Diagnostics<'_>,
-) {
+pub(super) struct WalkInput<'a> {
+    pub scope: SourceScope,
+    pub module_path: Vec<String>,
+    pub crate_modules: &'a BTreeSet<Vec<String>>,
+    pub rules: &'a [&'a dyn Rule],
+}
+
+pub(super) fn walk_file(file: &File, input: WalkInput<'_>, diagnostics: &mut Diagnostics<'_>) {
     AstWalker {
-        prune_cfg_test: scope == SourceScope::Production,
-        rules,
+        scope: input.scope,
+        in_block: false,
+        has_test_rules: input
+            .rules
+            .iter()
+            .any(|rule| rule.applies_to(SourceScope::Test)),
+        module_path: input.module_path,
+        crate_modules: input.crate_modules,
+        rules: input.rules,
         diagnostics,
     }
     .visit_file(file);
 }
 
 struct AstWalker<'a, 'b> {
-    prune_cfg_test: bool,
+    scope: SourceScope,
+    in_block: bool,
+    has_test_rules: bool,
+    module_path: Vec<String>,
+    crate_modules: &'a BTreeSet<Vec<String>>,
     rules: &'a [&'a dyn Rule],
     diagnostics: &'a mut Diagnostics<'b>,
 }
 
 impl AstWalker<'_, '_> {
-    fn should_prune(&self, attrs: &[Attribute]) -> bool {
-        self.prune_cfg_test && is_test_only(attrs)
+    fn in_cfg_scope(&mut self, attrs: &[Attribute], visit_node: impl FnOnce(&mut Self)) {
+        if self.scope == SourceScope::Production && is_test_only(attrs) {
+            if !self.has_test_rules {
+                return;
+            }
+            self.scope = SourceScope::Test;
+            visit_node(self);
+            self.scope = SourceScope::Production;
+        } else {
+            visit_node(self);
+        }
+    }
+
+    fn check_verbatim_tokens(&mut self, tokens: &proc_macro2::TokenStream) {
+        let scope = self.scope;
+        for rule in self.rules {
+            if rule.applies_to(scope) {
+                rule.check_verbatim(tokens, self.diagnostics);
+            }
+        }
     }
 }
 
@@ -83,9 +121,7 @@ macro_rules! visit_cfg_nodes {
     ($($method:ident($ty:ident)),+ $(,)?) => {
         $(
             fn $method(&mut self, node: &'ast $ty) {
-                if !self.should_prune(&node.attrs) {
-                    visit::$method(self, node);
-                }
+                self.in_cfg_scope(&node.attrs, |this| visit::$method(this, node));
             }
         )+
     };
@@ -96,12 +132,10 @@ macro_rules! visit_cfg_enums {
         $(
             fn $method(&mut self, node: &'ast $enum) {
                 if let $enum::Verbatim(tokens) = node {
-                    for rule in self.rules {
-                        rule.check_verbatim(tokens, self.diagnostics);
-                    }
-                } else if !enum_attrs!(node, $enum::{ $($variant),+ })
-                    .is_some_and(|attrs| self.should_prune(attrs))
-                {
+                    self.check_verbatim_tokens(tokens);
+                } else if let Some(attrs) = enum_attrs!(node, $enum::{ $($variant),+ }) {
+                    self.in_cfg_scope(attrs, |this| visit::$method(this, node));
+                } else {
                     visit::$method(self, node);
                 }
             }
@@ -114,9 +148,7 @@ macro_rules! visit_verbatim {
         $(
             fn $method(&mut self, node: &'ast $enum) {
                 if let $enum::Verbatim(tokens) = node {
-                    for rule in self.rules {
-                        rule.check_verbatim(tokens, self.diagnostics);
-                    }
+                    self.check_verbatim_tokens(tokens);
                 } else {
                     visit::$method(self, node);
                 }
@@ -151,14 +183,58 @@ impl<'ast> Visit<'ast> for AstWalker<'_, '_> {
         visit_type_param_bound(TypeParamBound),
     );
 
+    fn visit_block(&mut self, block: &'ast Block) {
+        let prev = self.in_block;
+        self.in_block = true;
+        visit::visit_block(self, block);
+        self.in_block = prev;
+    }
+
+    fn visit_item_mod(&mut self, item: &'ast ItemMod) {
+        let prev_in_block = self.in_block;
+        self.in_block = false;
+        self.module_path.push(item.ident.to_string());
+        visit::visit_item_mod(self, item);
+        self.module_path.pop();
+        self.in_block = prev_in_block;
+    }
+
+    fn visit_item_use(&mut self, item: &'ast ItemUse) {
+        let ctx = FileContext {
+            scope: self.scope,
+            in_block: self.in_block,
+            module_path: &self.module_path,
+            crate_modules: self.crate_modules,
+        };
+        for rule in self.rules {
+            if rule.applies_to(ctx.scope) {
+                rule.check_use(item, &ctx, self.diagnostics);
+            }
+        }
+        visit::visit_item_use(self, item);
+    }
+
+    fn visit_path(&mut self, path: &'ast Path) {
+        let ctx = FileContext {
+            scope: self.scope,
+            in_block: self.in_block,
+            module_path: &self.module_path,
+            crate_modules: self.crate_modules,
+        };
+        for rule in self.rules {
+            if rule.applies_to(ctx.scope) {
+                rule.check_path(path, &ctx, self.diagnostics);
+            }
+        }
+        visit::visit_path(self, path);
+    }
+
     fn visit_fn_arg(&mut self, arg: &'ast FnArg) {
         let attrs = match arg {
             FnArg::Receiver(inner) => &inner.attrs,
             FnArg::Typed(inner) => &inner.attrs,
         };
-        if !self.should_prune(attrs) {
-            visit::visit_fn_arg(self, arg);
-        }
+        self.in_cfg_scope(attrs, |this| visit::visit_fn_arg(this, arg));
     }
 
     fn visit_generic_param(&mut self, param: &'ast GenericParam) {
@@ -167,37 +243,50 @@ impl<'ast> Visit<'ast> for AstWalker<'_, '_> {
             GenericParam::Type(inner) => &inner.attrs,
             GenericParam::Const(inner) => &inner.attrs,
         };
-        if !self.should_prune(attrs) {
-            visit::visit_generic_param(self, param);
-        }
+        self.in_cfg_scope(attrs, |this| visit::visit_generic_param(this, param));
     }
 
     fn visit_stmt(&mut self, stmt: &'ast Stmt) {
         match stmt {
-            Stmt::Local(local) if self.should_prune(&local.attrs) => return,
-            Stmt::Macro(mac) if self.should_prune(&mac.attrs) => return,
+            Stmt::Local(local) => {
+                self.in_cfg_scope(&local.attrs, |this| visit::visit_stmt(this, stmt));
+            }
+            Stmt::Macro(mac) => {
+                self.in_cfg_scope(&mac.attrs, |this| visit::visit_stmt(this, stmt));
+            }
             // `syn` pushes outer statement attributes on `Assign`/`Binary`/`Cast`
             // down onto the leftmost operand expression.
-            Stmt::Expr(expr, _) if self.prune_cfg_test && stmt_expr_is_test_only(expr) => return,
-            _ => {}
+            Stmt::Expr(expr, _)
+                if self.scope == SourceScope::Production && stmt_expr_is_test_only(expr) =>
+            {
+                if self.has_test_rules {
+                    self.scope = SourceScope::Test;
+                    visit::visit_stmt(self, stmt);
+                    self.scope = SourceScope::Production;
+                }
+            }
+            _ => visit::visit_stmt(self, stmt),
         }
-        visit::visit_stmt(self, stmt);
     }
 
     fn visit_expr(&mut self, expr: &'ast Expr) {
         if let Expr::Verbatim(tokens) = expr {
-            for rule in self.rules {
-                rule.check_verbatim(tokens, self.diagnostics);
-            }
-        } else if !expr_attrs(expr).is_some_and(|attrs| self.should_prune(attrs)) {
+            self.check_verbatim_tokens(tokens);
+        } else if let Some(attrs) = expr_attrs(expr) {
+            self.in_cfg_scope(attrs, |this| visit::visit_expr(this, expr));
+        } else {
             visit::visit_expr(self, expr);
         }
     }
 
     fn visit_macro(&mut self, mac: &'ast Macro) {
+        let scope = self.scope;
         for rule in self.rules {
-            rule.check_macro(mac, self.diagnostics);
+            if rule.applies_to(scope) {
+                rule.check_macro(mac, self.diagnostics);
+            }
         }
+        visit::visit_macro(self, mac);
     }
 }
 
@@ -228,7 +317,7 @@ fn expr_attrs(expr: &Expr) -> Option<&[Attribute]> {
 }
 
 // Only a required `test` predicate excludes an AST node from production builds.
-fn is_test_only(attrs: &[Attribute]) -> bool {
+pub(super) fn is_test_only(attrs: &[Attribute]) -> bool {
     attrs.iter().any(|attr| {
         attr.path().is_ident("cfg")
             && attr

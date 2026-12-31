@@ -19,15 +19,19 @@ use std::f64::consts::PI;
 
 use exn::bail;
 
-use super::Mixture;
-use super::Ratio;
-use super::Source;
-use super::Surface;
 use crate::OptionKind;
 use crate::OptionKind::Call;
 use crate::Result;
+use crate::Surface;
 use crate::UnfoldError;
-use crate::black;
+use crate::black::black_forward_delta;
+use crate::black::black_otm_price_at_fixed_d1;
+use crate::black::erfcx;
+use crate::black::norm_cdf_inv;
+use crate::black::norm_pdf;
+use crate::expiry::Mixture;
+use crate::expiry::Ratio;
+use crate::expiry::Source;
 use crate::spline_qp::Curve;
 use crate::validation::positive;
 
@@ -93,7 +97,7 @@ fn fixed_d1(kind: OptionKind, delta: f64, m: f64) -> Result<Option<f64>> {
     let tail = d.min(m - d) / m;
     let lower = (kind == Call) == (d <= m - d);
     let sign = if lower { 1. } else { -1. };
-    Ok((tail > 0.).then(|| sign * black::norm_cdf_inv(tail)))
+    Ok((tail > 0.).then(|| sign * norm_cdf_inv(tail)))
 }
 
 fn log_ratio(z: f64, s: f64) -> f64 {
@@ -220,13 +224,13 @@ impl<'a> Mixture<'a> {
 // Keep the normal term and its derivatives in logs: both the normal and
 // the analytic wing can underflow at the same strike.
 fn log_normal(q: f64) -> f64 {
-    let mills = (PI / 2.).sqrt() * black::erfcx(q * FRAC_1_SQRT_2);
-    black::norm_pdf(0.).ln() - 0.5 * q * q - q.ln() + (-q * mills).ln_1p()
+    let mills = (PI / 2.).sqrt() * erfcx(q * FRAC_1_SQRT_2);
+    norm_pdf(0.).ln() - 0.5 * q * q - q.ln() + (-q * mills).ln_1p()
 }
 
 // log(-x N') = log(phi(q)/q³).
 fn log_weight(q: f64) -> f64 {
-    black::norm_pdf(0.).ln() - 0.5 * q * q - 3. * q.ln()
+    norm_pdf(0.).ln() - 0.5 * q * q - 3. * q.ln()
 }
 
 // Only signs matter for bisection. Factor out the largest magnitude
@@ -647,7 +651,7 @@ impl Query<'_> {
     }
 
     fn candidates(&self, hint: f64) -> Result<Vec<Candidate>> {
-        let black = |s| black::black_otm_price_at_fixed_d1(self.z, s);
+        let black = |s| black_otm_price_at_fixed_d1(self.z, s);
         let residual = |s| {
             let h = black(s) - self.price(log_ratio(self.z, s).exp())?;
             if !h.is_finite() {
@@ -768,7 +772,7 @@ pub(super) fn resolve(
         let err = (p.delta - target).abs();
         (err.max(floor), distance, err)
     };
-    let delta_at = |k: f64, iv: f64| m * black::black_forward_delta(kind, k / f, iv * sqrt_t);
+    let delta_at = |k: f64, iv: f64| m * black_forward_delta(kind, k / f, iv * sqrt_t);
     let mut failed = false;
     let mut verify = |Candidate(s_lo, s_hi, join, upward_jump)| -> Result<Option<DeltaPoint>> {
         let [a, b] = [s_lo, s_hi].map(|s| log_ratio(z, s).exp());

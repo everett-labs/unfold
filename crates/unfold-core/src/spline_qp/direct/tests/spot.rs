@@ -12,8 +12,8 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use super::super::*;
 use crate::ContractSpec;
+use crate::ErrorKind::SolverFailure;
 use crate::ExerciseStyle::American;
 use crate::ExpiryQuotes;
 use crate::OptionChain;
@@ -24,6 +24,14 @@ use crate::Quote;
 use crate::QuoteSelection;
 use crate::audit_surface;
 use crate::black::black_price;
+use crate::engine::FitConfig;
+use crate::engine::ResolvedQuoteSelection;
+use crate::error::Result;
+use crate::spline_qp::Surface;
+use crate::spline_qp::direct::CashPolicy;
+use crate::spline_qp::direct::DirectFit;
+use crate::spline_qp::direct::fit;
+use crate::spline_qp::direct::prepare;
 
 struct Market<'a> {
     spot: f64,
@@ -102,7 +110,7 @@ fn chain(times: &[f64], q: f64, cash: &[(f64, f64)]) -> OptionChain {
     chain_at_rate(times, q, cash, 0.05)
 }
 
-pub(in super::super) fn chain_at_rate(
+pub(in crate::spline_qp::direct) fn chain_at_rate(
     times: &[f64],
     q: f64,
     cash: &[(f64, f64)],
@@ -155,7 +163,10 @@ fn fit_spot_direct_with_passes(input: &OptionChain, cfg: &FitConfig) -> Result<(
     Ok((surface, passes))
 }
 
-pub(in super::super) fn check_prices(input: &OptionChain, surface: &Surface) -> Result<()> {
+pub(in crate::spline_qp::direct) fn check_prices(
+    input: &OptionChain,
+    surface: &Surface,
+) -> Result<()> {
     for (j, e) in input.expiries.iter().enumerate() {
         let pricer = surface.expiry(j).unwrap().pricer();
         for q in &e.quotes {
@@ -172,7 +183,7 @@ pub(in super::super) fn check_prices(input: &OptionChain, surface: &Surface) -> 
 
 const TIMES: &[f64] = &[0.1, 0.3, 0.5, 0.8];
 
-pub(in super::super) fn cash_error(surface: &Surface) -> f64 {
+pub(in crate::spline_qp::direct) fn cash_error(surface: &Surface) -> f64 {
     let events = surface.carry().dividends().unwrap();
     assert_eq!(events.len(), 1, "{events:?}");
     let event = &events[0];

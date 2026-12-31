@@ -16,12 +16,12 @@
 
 use approx::assert_abs_diff_eq;
 
-use super::TreePrices;
-use super::refine;
 use crate::american::DriftModel;
 use crate::american::ExerciseTree;
 use crate::american::TreeInputs;
 use crate::american::grid::FINE;
+use crate::american::rollback::TreePrices;
+use crate::american::rollback::refine;
 use crate::carry::CashDividend;
 use crate::carry::TreeSchedule;
 use crate::chain::OptionKind::Call;

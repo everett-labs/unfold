@@ -17,11 +17,11 @@
 use std::collections::BTreeMap;
 use std::collections::btree_map::Entry;
 
-use super::CalendarCut;
-use super::Curve;
-use super::DeliveryPair;
-use super::GAP;
-use super::violations;
+use crate::chain::DeliveryPair;
+use crate::spline_qp::CalendarCut;
+use crate::spline_qp::Curve;
+use crate::spline_qp::GAP;
+use crate::spline_qp::violations;
 
 pub(super) struct Refinement {
     rows: BTreeMap<(DeliveryPair, u64), Source>,

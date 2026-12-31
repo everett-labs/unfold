@@ -24,14 +24,16 @@ use unfold_bindings::validate_fields;
 use unfold_core::Surface;
 
 use crate::error::python_error;
-use crate::input;
+use crate::input::delta_basis;
+use crate::input::number;
+use crate::input::rows;
 
 fn select(fields: Option<&Bound<'_, PyAny>>) -> PyResult<Vec<String>> {
     let Some(fields) = fields else {
         return Ok(DEFAULT_FIELDS.map(str::to_owned).into());
     };
     let mut selected = Vec::new();
-    for (i, field) in input::rows(fields, "fields")?.enumerate() {
+    for (i, field) in rows(fields, "fields")?.enumerate() {
         let name = field?
             .extract::<String>()
             .map_err(|_| PyTypeError::new_err(format!("fields[{i}] must be a string")))?;
@@ -50,7 +52,7 @@ pub(crate) fn evaluate<'py>(
     basis: &str,
 ) -> PyResult<Bound<'py, PyDict>> {
     let py = strikes.py();
-    let basis = input::delta_basis(basis)?;
+    let basis = delta_basis(basis)?;
     let selected = select(fields)?;
     validate_evaluation(surface, index, &selected, basis).map_err(python_error)?;
     if let Some(ndim) = strikes.getattr_opt("ndim")? {
@@ -59,8 +61,8 @@ pub(crate) fn evaluate<'py>(
         }
     }
     let mut points = Vec::new();
-    for (i, row) in input::rows(strikes, "strikes")?.enumerate() {
-        match row.and_then(|row| input::number(&row, &format!("strikes[{i}]"))) {
+    for (i, row) in rows(strikes, "strikes")?.enumerate() {
+        match row.and_then(|row| number(&row, &format!("strikes[{i}]"))) {
             Ok(k) => points.push(k),
             Err(error) => {
                 py.detach(|| columns(surface, index, &points, &selected, basis))

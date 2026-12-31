@@ -18,10 +18,6 @@ use approx::abs_diff_eq;
 use approx::assert_abs_diff_eq;
 use serde_json::json;
 
-use super::delivery_carry;
-use super::fixed_delivery;
-use super::futures_surface;
-use super::quoted_pair;
 use crate::CarryCurve;
 use crate::ContractSpec;
 use crate::ExerciseStyle::American;
@@ -40,6 +36,14 @@ use crate::american::grid::TerminalKnot;
 use crate::american::tangent::ExerciseGradient;
 use crate::american::tangent::Tangent;
 use crate::american::tangent::TangentPrice;
+use crate::american::tests::FAR;
+use crate::american::tests::NEAR;
+use crate::american::tests::VARIANCE;
+use crate::american::tests::delivery_carry;
+use crate::american::tests::fixed_delivery;
+use crate::american::tests::futures_surface;
+use crate::american::tests::quoted_pair;
+use crate::american::validate_trace;
 use crate::black::black_price;
 use crate::spline_qp::ExpirySnapshot;
 use crate::test_support::load_fixture;
@@ -253,7 +257,7 @@ fn delivery_gradients_match_fixed_clock_repricing() {
             // Hold the spline price and ATM clock fixed. Move both forwards
             // together and each discount independently.
             let reprice = |f, discounts, vol| {
-                let bumped = delivery_carry(f, [super::NEAR, super::FAR], discounts);
+                let bumped = delivery_carry(f, [NEAR, FAR], discounts);
                 let tree = TreeMarket::new(&bumped, &surface).for_expiry(1, 75);
                 let premium = tree.price(kind, k, vol).premium().value();
                 (european + premium).max(tree.floor.value(kind, k))
@@ -285,11 +289,11 @@ fn delivery_gradients_match_fixed_clock_repricing() {
     }
     // The two-year discount peak exceeds the step bound. The best policy
     // exercises on that date and has no exposure to the final discount.
-    let times = [super::NEAR, 2., 3.];
-    let surface = fixed_delivery(times, [0., -0.04, 0.05], [super::VARIANCE; 3]);
+    let times = [NEAR, 2., 3.];
+    let surface = fixed_delivery(times, [0., -0.04, 0.05], [VARIANCE; 3]);
     let carry = surface.carry();
     let tangent = TreeMarket::new(carry, &surface).tangent_for_expiry(2, 75);
-    let sigma = (super::VARIANCE / times[2]).sqrt();
+    let sigma = (VARIANCE / times[2]).sqrt();
     let european = 20.;
     for kind in [Call, Put] {
         let result = tangent.price(kind, 100., sigma, european).unwrap();
@@ -1094,6 +1098,6 @@ fn terminal_knot_slopes_follow_black_variance_cutoff() {
 fn rejects_tree_sizes_with_unrepresentable_triangular_storage() {
     let rows = 1usize << (usize::BITS / 2);
     for steps in [rows / 2, rows, usize::MAX] {
-        assert!(super::super::validate_trace(steps).is_err());
+        assert!(validate_trace(steps).is_err());
     }
 }

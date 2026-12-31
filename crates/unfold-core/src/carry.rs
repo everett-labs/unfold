@@ -22,8 +22,7 @@ mod solver;
 
 use std::f64::consts::LN_2;
 
-use parity::ForwardReference;
-
+use crate::carry::parity::ForwardReference;
 use crate::chain::ContractSpec;
 use crate::chain::DeliveryCalendar;
 use crate::chain::DeliveryGroup;
@@ -1640,7 +1639,7 @@ mod tests {
             assert_abs_diff_eq!(prepaid_cap, prepaid, epsilon = 1e-12);
             assert_abs_diff_eq!(dividend_cap, dividend, epsilon = 1e-12);
         }
-        let carry = super::estimate_carry(&chain, &cfg)?;
+        let carry = estimate_carry(&chain, &cfg)?;
         let forwards = vec![100., 98. / d, 98. / d];
         let trial = carry.trial(&chain, 100., forwards, vec![1., d, d], vec![0., pv, 0.])?;
         assert_abs_diff_eq!(trial.prepaid_forwards().unwrap()[1], 98., epsilon = 1e-12);
@@ -1820,11 +1819,8 @@ mod tests {
                 }))
                 .unwrap()
             });
-            let curve = super::CarryCurve::from_snapshot(
-                ContractSpec::linear_spot(American),
-                Some(100.),
-                &rows,
-            )?;
+            let curve =
+                CarryCurve::from_snapshot(ContractSpec::linear_spot(American), Some(100.), &rows)?;
             let tree = curve.tree_schedule(&times);
             let events = curve.dividends().unwrap();
             assert_eq!(events.len(), 2);

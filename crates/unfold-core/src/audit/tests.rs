@@ -17,11 +17,12 @@ use std::ops::Bound;
 
 use approx::assert_abs_diff_eq;
 
-use super::audit_surface;
 use crate::FitConfig;
 use crate::OptionKind::Call;
 use crate::OptionKind::Put;
 use crate::Surface;
+use crate::audit::DEFAULT_SHAPE_TOLERANCE;
+use crate::audit::audit_surface;
 use crate::spline_qp::Curve;
 use crate::test_support::load_fixture;
 use crate::unfold;
@@ -514,7 +515,7 @@ fn both_density_joins_are_audited_at_the_requested_tolerance() -> crate::Result<
 
 #[test]
 fn condition_checks_density_only_on_retained_spans() -> crate::Result<()> {
-    let tolerance = super::DEFAULT_SHAPE_TOLERANCE;
+    let tolerance = DEFAULT_SHAPE_TOLERANCE;
     let just_above = f64::from_bits(tolerance.to_bits() + 1);
     for dip in [tolerance, just_above] {
         let mut curve = triangle();

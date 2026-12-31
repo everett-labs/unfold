@@ -20,8 +20,6 @@ mod diagnostics;
 
 use std::time::Instant;
 
-use calibration::Calibrated;
-use calibration::Calibration;
 pub use confidence::CalibrationConfidence;
 pub use confidence::ConfidenceLevel;
 pub use confidence::ConfidenceReason;
@@ -43,6 +41,8 @@ use crate::chain::ContractSpec;
 use crate::chain::OptionChain;
 use crate::chain::OptionKind;
 use crate::chain::PreparedChain;
+use crate::engine::calibration::Calibrated;
+use crate::engine::calibration::Calibration;
 use crate::error::Result;
 use crate::error::ResultContextExt;
 use crate::error::UnfoldError;

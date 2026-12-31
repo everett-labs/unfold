@@ -16,18 +16,18 @@
 
 use std::iter;
 
-use super::Coordinate;
-use super::Distribution;
-use super::Domain;
-use super::Map;
-use super::Ratio;
-use super::Result;
-use super::Segment;
-use super::Shape;
-use super::UnfoldError;
-use super::Weight;
+use crate::Result;
+use crate::UnfoldError;
+use crate::expiry::Coordinate;
+use crate::expiry::Ratio;
+use crate::expiry::distribution::Distribution;
+use crate::expiry::distribution::Domain;
 use crate::expiry::distribution::Piece;
 use crate::expiry::distribution::Point;
+use crate::expiry::distribution::Segment;
+use crate::expiry::distribution::Shape;
+use crate::expiry::distribution::expectation::Map;
+use crate::expiry::distribution::expectation::Weight;
 
 impl Distribution<'_> {
     pub(super) fn active_breaks(&self, breaks: &[f64]) -> Vec<f64> {

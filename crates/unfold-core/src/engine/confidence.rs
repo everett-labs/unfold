@@ -16,6 +16,9 @@
 
 use std::collections::BTreeMap;
 use std::panic;
+use std::sync::atomic::AtomicUsize;
+use std::sync::atomic::Ordering;
+use std::thread;
 
 use serde::Deserialize;
 use serde::Serialize;
@@ -493,10 +496,6 @@ impl CounterfactualContext<'_> {
 }
 
 fn run_parallel<J: Sync, T: Send>(jobs: &[J], work: impl Fn(&J) -> T + Sync) -> Vec<T> {
-    use std::sync::atomic::AtomicUsize;
-    use std::sync::atomic::Ordering;
-    use std::thread;
-
     let count = jobs.len();
     if count <= 1 || cfg!(target_family = "wasm") {
         return jobs.iter().map(work).collect();

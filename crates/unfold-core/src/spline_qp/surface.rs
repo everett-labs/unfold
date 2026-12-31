@@ -21,10 +21,6 @@ pub(crate) mod snapshot;
 use std::iter;
 use std::sync::OnceLock;
 
-use super::Curve;
-use super::ExpirySpline;
-use super::SplineSolution;
-use super::quotes;
 use crate::black::implied_s_from_normalized_call;
 use crate::black::implied_vol_from_normalized_call;
 use crate::carry::CarryCurve;
@@ -39,6 +35,10 @@ use crate::expiry::Cumulative;
 use crate::interpolation::Pchip;
 use crate::interpolation::smoothstep;
 use crate::prices::NormalizedCall;
+use crate::spline_qp::Curve;
+use crate::spline_qp::ExpirySpline;
+use crate::spline_qp::SplineSolution;
+use crate::spline_qp::quotes::listed_ranges;
 use crate::statistics::median;
 
 /// Fitted option prices and risk-neutral distributions across maturities.
@@ -223,7 +223,7 @@ impl Surface {
     }
 
     pub(super) fn set_listed_ranges(&mut self, listed: &PreparedChain<'_>) {
-        let ranges = quotes::listed_ranges(&self.carry, listed, &self.quote_selection);
+        let ranges = listed_ranges(&self.carry, listed, &self.quote_selection);
         debug_assert_eq!(self.slices.len(), ranges.len());
         for (slice, range) in self.slices.iter_mut().zip(ranges) {
             slice.quoted_strike_range = range;
@@ -565,10 +565,10 @@ impl Surface {
 
 #[cfg(test)]
 mod tests {
-    use super::super::Basis;
-    use super::super::Qp;
     use super::*;
     use crate::black::normalized_call_from_w;
+    use crate::spline_qp::qp::Qp;
+    use crate::spline_qp::spline::Basis;
     use crate::test_support::load_fixture;
 
     #[test]

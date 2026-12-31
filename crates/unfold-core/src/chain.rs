@@ -22,6 +22,8 @@ use std::collections::HashSet;
 use std::ops::Range;
 use std::panic;
 use std::result;
+use std::sync::atomic::AtomicUsize;
+use std::sync::atomic::Ordering;
 use std::thread;
 
 pub(crate) use delivery::DeliveryCalendar;
@@ -1062,9 +1064,6 @@ impl PreparedChain<'_> {
         workers: usize,
         f: impl Fn(usize) -> Result<T> + Sync,
     ) -> Result<Vec<T>> {
-        use std::sync::atomic::AtomicUsize;
-        use std::sync::atomic::Ordering;
-
         if workers <= 1 {
             return (0..n).map(f).collect();
         }

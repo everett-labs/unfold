@@ -1058,6 +1058,7 @@ impl Qp {
 mod tests {
     use super::*;
     use crate::error::ErrorKind;
+    use crate::spline_qp::spline::Basis;
 
     #[test]
     fn only_a_clean_accepted_program_after_a_cap_rearms_the_predictor_once() {
@@ -1256,7 +1257,7 @@ mod tests {
         // negative interior European call or put price.
         let knots = vec![0.5, 0.7, 0.85, 0.95, 1.0, 1.05, 1.15, 1.3, 1.6];
         let mut qp = Qp::default();
-        let basis = super::super::spline::Basis::new(&mut qp, knots, 2., 2.);
+        let basis = Basis::new(&mut qp, knots, 2., 2.);
         let mut loss = vec![];
         for &(x, target) in &[
             (0.75, 0.25001),

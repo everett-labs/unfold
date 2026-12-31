@@ -21,7 +21,7 @@ use exn::bail;
 use serde::Deserialize;
 use serde::Serialize;
 
-use super::CalibrationConfidence;
+use crate::engine::CalibrationConfidence;
 use crate::error::Result;
 use crate::error::UnfoldError;
 

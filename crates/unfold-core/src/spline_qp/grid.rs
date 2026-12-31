@@ -17,10 +17,6 @@ use std::f64::consts::FRAC_1_SQRT_2;
 
 use exn::bail;
 
-use super::SplineConfig;
-use super::quotes::ExpiryObservations;
-use super::quotes::LOG_STRIKE_TOLERANCE;
-use super::quotes::Observation;
 use crate::black::black_price;
 use crate::black::erfcx;
 use crate::black::implied_s_from_time_value;
@@ -31,6 +27,10 @@ use crate::chain::PreparedChain;
 use crate::error::Result;
 use crate::error::ResultContextExt;
 use crate::error::UnfoldError;
+use crate::spline_qp::SplineConfig;
+use crate::spline_qp::quotes::ExpiryObservations;
+use crate::spline_qp::quotes::LOG_STRIKE_TOLERANCE;
+use crate::spline_qp::quotes::Observation;
 use crate::statistics::median;
 
 pub(super) struct DeliveryGrid {

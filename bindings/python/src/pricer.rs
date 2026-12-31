@@ -20,8 +20,10 @@ use self_cell::self_cell;
 use unfold_core::Pricer as CorePricer;
 
 use crate::error::python_error;
-use crate::input;
 use crate::input::Number;
+use crate::input::contract;
+use crate::input::kind as parse_kind;
+use crate::input::rows;
 use crate::surface::Expiry;
 
 self_cell!(
@@ -98,7 +100,7 @@ impl Pricer {
 
     /// Price under the fitted exercise convention, in the active view's units.
     fn price(&self, py: Python<'_>, kind: &str, strike: Number) -> PyResult<f64> {
-        let kind = input::kind(kind, "kind")?;
+        let kind = parse_kind(kind, "kind")?;
         py.detach(|| self.inner.with_dependent(|_, p| p.price(kind, strike.0)))
             .map_err(python_error)
     }
@@ -110,7 +112,7 @@ impl Pricer {
 
     /// Price under European exercise in the active view's units.
     fn european_price(&self, kind: &str, strike: Number) -> PyResult<f64> {
-        let kind = input::kind(kind, "kind")?;
+        let kind = parse_kind(kind, "kind")?;
         self.inner
             .with_dependent(|_, p| p.european_price(kind, strike.0))
             .map_err(python_error)
@@ -118,7 +120,7 @@ impl Pricer {
 
     /// Exercise premium in the current units, including any intrinsic value floor.
     fn early_exercise_premium(&self, py: Python<'_>, kind: &str, strike: Number) -> PyResult<f64> {
-        let kind = input::kind(kind, "kind")?;
+        let kind = parse_kind(kind, "kind")?;
         py.detach(|| {
             self.inner
                 .with_dependent(|_, p| p.early_exercise_premium(kind, strike.0))
@@ -131,8 +133,8 @@ impl Pricer {
 pub(crate) fn prices(pricer: &CorePricer<'_>, contracts: &Bound<'_, PyAny>) -> PyResult<Vec<f64>> {
     let py = contracts.py();
     let mut batch = Vec::new();
-    for (i, row) in input::rows(contracts, "contracts")?.enumerate() {
-        match row.and_then(|row| input::contract(&row, i)) {
+    for (i, row) in rows(contracts, "contracts")?.enumerate() {
+        match row.and_then(|row| contract(&row, i)) {
             Ok(pair) => batch.push(pair),
             Err(error) => {
                 // Rust may reject a strike before the malformed Python row.
