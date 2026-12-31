@@ -38,6 +38,7 @@ use unfold_core::DividendPolicy;
 use unfold_core::DualGreeks;
 use unfold_core::ErrorKind;
 use unfold_core::ExerciseStyle::European;
+use unfold_core::Expiry;
 use unfold_core::ExpiryQuotes;
 use unfold_core::FitConfig;
 use unfold_core::InterpolatedExpiry;
@@ -80,6 +81,42 @@ fn invalid<T: Debug>(result: unfold_core::Result<T>) {
     assert_eq!(result.unwrap_err().kind(), ErrorKind::InvalidInput);
 }
 
+fn assert_basis_validation_for_strike(
+    e: Expiry<'_>,
+    node: InterpolatedExpiry<'_>,
+    kind: OptionKind,
+    k: f64,
+    bases: &[DeltaBasis],
+    supported: usize,
+) -> TestResult {
+    for &basis in &bases[supported..] {
+        invalid(e.black_greeks_with(kind, k, basis));
+        invalid(node.black_greeks_with(kind, k, basis));
+        // Both errors are InvalidInput. The basis error must win even at zero.
+        let err = e.surface_greeks_with(kind, k, basis).unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::InvalidInput);
+        assert_eq!(*err, *e.surface_greeks_with(kind, 0., basis).unwrap_err());
+        let zero = node.surface_greeks_with(kind, 0., basis).unwrap_err();
+        assert_eq!(*err, *zero);
+        invalid(node.surface_greeks_with(kind, k, basis));
+    }
+    for &basis in &bases[..supported] {
+        let g = e.black_greeks_with(kind, k, basis)?;
+        assert_eq!(g, node.black_greeks_with(kind, k, basis)?);
+        assert_eq!(g.map(|g| (g.iv, g.basis)), e.iv(k)?.map(|v| (v, basis)));
+        let sticky = e.surface_greeks_with(kind, k, basis)?;
+        assert_eq!(sticky.basis, basis);
+        assert_eq!(sticky, node.surface_greeks_with(kind, k, basis)?);
+        if basis == Forward {
+            assert_eq!(sticky, e.surface_greeks(kind, k)?);
+            assert_eq!(sticky, node.surface_greeks(kind, k)?);
+            assert_eq!(g, e.black_greeks(kind, k)?);
+            assert_eq!(g, node.black_greeks(kind, k)?);
+        }
+    }
+    Ok(())
+}
+
 #[test]
 fn contracts_validate_basis_before_iv_and_require_strictly_positive_ratios() -> TestResult {
     let tiny = f64::from_bits(1);
@@ -115,31 +152,7 @@ fn contracts_validate_basis_before_iv_and_require_strictly_positive_ratios() -> 
                 assert_eq!(g, node.dual_greeks(kind, far)?);
                 assert_eq!(g.gamma, 0.);
                 for k in [f, far] {
-                    for &basis in &bases[supported..] {
-                        invalid(e.black_greeks_with(kind, k, basis));
-                        invalid(node.black_greeks_with(kind, k, basis));
-                        // Both errors are InvalidInput. The basis error must win even at zero.
-                        let err = e.surface_greeks_with(kind, k, basis).unwrap_err();
-                        assert_eq!(err.kind(), ErrorKind::InvalidInput);
-                        assert_eq!(*err, *e.surface_greeks_with(kind, 0., basis).unwrap_err());
-                        let zero = node.surface_greeks_with(kind, 0., basis).unwrap_err();
-                        assert_eq!(*err, *zero);
-                        invalid(node.surface_greeks_with(kind, k, basis));
-                    }
-                    for &basis in &bases[..supported] {
-                        let g = e.black_greeks_with(kind, k, basis)?;
-                        assert_eq!(g, node.black_greeks_with(kind, k, basis)?);
-                        assert_eq!(g.map(|g| (g.iv, g.basis)), e.iv(k)?.map(|v| (v, basis)));
-                        let sticky = e.surface_greeks_with(kind, k, basis)?;
-                        assert_eq!(sticky.basis, basis);
-                        assert_eq!(sticky, node.surface_greeks_with(kind, k, basis)?);
-                        if basis == Forward {
-                            assert_eq!(sticky, e.surface_greeks(kind, k)?);
-                            assert_eq!(sticky, node.surface_greeks(kind, k)?);
-                            assert_eq!(g, e.black_greeks(kind, k)?);
-                            assert_eq!(g, node.black_greeks(kind, k)?);
-                        }
-                    }
+                    assert_basis_validation_for_strike(e, node, kind, k, &bases, supported)?;
                 }
             }
         }

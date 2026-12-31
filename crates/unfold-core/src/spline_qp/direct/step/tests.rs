@@ -590,13 +590,85 @@ fn futures_calendar_moves_both_legs_with_one_forward() -> crate::Result<()> {
     Ok(())
 }
 
+fn verify_mixed_tick_step(
+    step: &Step<'_>,
+    current: &Surface,
+    trial: &Surface,
+    strike: f64,
+    fine: f64,
+    fine_call: bool,
+) -> Result<()> {
+    let before = current.expiry(0).unwrap().pricer();
+    let after = trial.expiry(0).unwrap().pricer();
+    let delta = |kind| -> Result<_> {
+        let price = before.price(kind, strike)? - after.price(kind, strike)?;
+        let old = before.early_exercise_premium(kind, strike)?;
+        let new = after.early_exercise_premium(kind, strike)?;
+        Ok((price.abs(), (old - new).abs()))
+    };
+    let (call, shared) = delta(OptionKind::Call)?;
+    let (put, premium) = delta(OptionKind::Put)?;
+    // The call price dominates only when the call has the finer tick.
+    assert!(call > shared && shared > put.max(premium).max(0.01 * (100. - strike)));
+    let (_, movement) = step.verify(trial, &mut TerminalPrices::default())?;
+    let expected = if fine_call { call } else { shared };
+    approx::assert_abs_diff_eq!(movement, expected / fine, epsilon = 1e-8);
+    Ok(())
+}
+
+fn verify_regularized_step(
+    chain: &PreparedChain<'_>,
+    carry: &CarryCurve,
+    reliability: &[f64],
+    step: &Step<'_>,
+    current: &Surface,
+    trial: &Surface,
+    fixed: f64,
+) -> Result<()> {
+    assert_eq!(trial.carry().d[0], fixed);
+    // One ATM pair leaves the published discount prior at full strength.
+    let radius = (1. - (-0.03_f64).exp()) / 2.;
+    let cost = |f: f64, d: f64| {
+        1e-6 * ((f - carry.f[0]) / 0.01).powi(2)
+            + 0.5 * ((f - 100.) / 0.05).powi(2)
+            + 2. * (d - 1.).powi(2)
+            + 0.08 * ((d - 1. + radius) / radius).powi(2)
+    };
+    let regularizer = cost(trial.carry().f[0], fixed) - cost(carry.f[0], carry.d[0]);
+    let (change, movement) = step.verify(trial, &mut TerminalPrices::default())?;
+    assert!(step.model.predicted < 0. && change < 0.);
+    let before = current.expiry(0).unwrap().pricer();
+    let after = trial.expiry(0).unwrap().pricer();
+    let (mut largest, mut loss_change) = (0_f64, 0.);
+    for (r, weight) in chain.rows.iter().zip(reliability) {
+        let mid = r.raw_spread().unwrap().midpoint().value();
+        let loss = |price: f64| {
+            let z = (price - mid).abs() / r.tick.hypot(0.1);
+            if z <= 1. { z * z / 2. } else { z - 0.5 }
+        };
+        let a = before.price(r.kind, r.strike)?;
+        let b = after.price(r.kind, r.strike)?;
+        loss_change += weight * (loss(b) - loss(a));
+        let parity = |c: &CarryCurve| c.d[0] * (c.f[0] - r.strike);
+        let new = trial.carry();
+        largest = largest
+            .max((new.f[0] - carry.f[0]).abs() / r.tick)
+            .max((parity(new) - parity(carry)).abs() / r.tick)
+            .max((b - a).abs() / r.tick);
+        for kind in [OptionKind::Call, OptionKind::Put] {
+            let old_eep = before.early_exercise_premium(kind, r.strike)?;
+            let new_eep = after.early_exercise_premium(kind, r.strike)?;
+            largest = largest.max((new_eep - old_eep).abs() / r.tick);
+        }
+    }
+    assert!((change - regularizer - loss_change).abs() < 1e-8);
+    assert!(largest > 0. && (movement - largest).abs() < 1e-8);
+    Ok(())
+}
+
 fn check_step(case: StepCase) -> Result<()> {
-    use crate::ContractSpec;
     use crate::ExerciseStyle::American;
-    use crate::ExpiryQuotes;
-    use crate::OptionChain;
     use crate::PremiumStyle::Upfront;
-    use crate::Quote;
     use crate::QuoteSelection;
 
     let spec = ContractSpec::linear_futures(American, Upfront);
@@ -670,22 +742,7 @@ fn check_step(case: StepCase) -> Result<()> {
     step.build(&mut qp, slice::from_ref(&basis), &mut pending)?;
     if mixed {
         let trial = surface(probe.solution(), discount(fixed)?);
-        let before = current.expiry(0).unwrap().pricer();
-        let after = trial.expiry(0).unwrap().pricer();
-        let delta = |kind| -> Result<_> {
-            let price = before.price(kind, k)? - after.price(kind, k)?;
-            let old = before.early_exercise_premium(kind, k)?;
-            let new = after.early_exercise_premium(kind, k)?;
-            Ok((price.abs(), (old - new).abs()))
-        };
-        let (call, shared) = delta(OptionKind::Call)?;
-        let (put, premium) = delta(OptionKind::Put)?;
-        // The call price dominates only when the call has the finer tick.
-        assert!(call > shared && shared > put.max(premium).max(0.01 * (100. - k)));
-        let (_, movement) = step.verify(&trial, &mut TerminalPrices::default())?;
-        let expected = if fine_call { call } else { shared };
-        approx::assert_abs_diff_eq!(movement, expected / fine, epsilon = 1e-8);
-        return Ok(());
+        return verify_mixed_tick_step(&step, &current, &trial, k, fine, fine_call);
     }
     if compact_support {
         let mut x = vec![0.; qp.num_vars()];
@@ -714,61 +771,10 @@ fn check_step(case: StepCase) -> Result<()> {
     let (x, _) = qp.solve(tol)?;
     let solution = SplineSolution::new(vec![basis.solve(&x)], &probe.observations);
     let trial = surface(solution, step.decode(&x)?);
-    assert_eq!(trial.carry().d[0], fixed);
-    // One ATM pair leaves the published discount prior at full strength.
-    let radius = (1. - (-0.03_f64).exp()) / 2.;
-    let cost = |f: f64, d: f64| {
-        1e-6 * ((f - carry.f[0]) / 0.01).powi(2)
-            + 0.5 * ((f - 100.) / 0.05).powi(2)
-            + 2. * (d - 1.).powi(2)
-            + 0.08 * ((d - 1. + radius) / radius).powi(2)
-    };
-    let regularizer = cost(trial.carry().f[0], fixed) - cost(carry.f[0], carry.d[0]);
-    let (change, movement) = step.verify(&trial, &mut TerminalPrices::default())?;
-    assert!(step.model.predicted < 0. && change < 0.);
-    let before = current.expiry(0).unwrap().pricer();
-    let after = trial.expiry(0).unwrap().pricer();
-    let (mut largest, mut loss_change) = (0_f64, 0.);
-    for (r, weight) in chain.rows.iter().zip(&reliability) {
-        let mid = r.raw_spread().unwrap().midpoint().value();
-        let loss = |price: f64| {
-            let z = (price - mid).abs() / r.tick.hypot(0.1);
-            if z <= 1. { z * z / 2. } else { z - 0.5 }
-        };
-        let a = before.price(r.kind, r.strike)?;
-        let b = after.price(r.kind, r.strike)?;
-        loss_change += weight * (loss(b) - loss(a));
-        let parity = |c: &CarryCurve| c.d[0] * (c.f[0] - r.strike);
-        let new = trial.carry();
-        largest = largest
-            .max((new.f[0] - carry.f[0]).abs() / r.tick)
-            .max((parity(new) - parity(&carry)).abs() / r.tick)
-            .max((b - a).abs() / r.tick);
-        for kind in [OptionKind::Call, OptionKind::Put] {
-            let old_eep = before.early_exercise_premium(kind, r.strike)?;
-            let new_eep = after.early_exercise_premium(kind, r.strike)?;
-            largest = largest.max((new_eep - old_eep).abs() / r.tick);
-        }
-    }
-    assert!((change - regularizer - loss_change).abs() < 1e-8);
-    assert!(largest > 0. && (movement - largest).abs() < 1e-8);
-    Ok(())
+    verify_regularized_step(&chain, &carry, &reliability, &step, &current, &trial, fixed)
 }
 
-#[test]
-fn rate_prior_predicted_and_verified_merit_match_huber_deadband() -> Result<()> {
-    use crate::ContractSpec;
-    use crate::ExerciseStyle::American;
-    use crate::ExpiryQuotes;
-    use crate::OptionChain;
-    use crate::PremiumStyle::Upfront;
-    use crate::Quote;
-    use crate::QuoteSelection;
-    use crate::RatePoint;
-
-    let spec = ContractSpec::linear_futures(American, Upfront);
-    let times: [f64; 4] = [0.5, 0.75, 1.0, 1.25];
-    let true_rate: f64 = 0.04;
+fn binomial_futures_expiries(times: [f64; 4], true_rate: f64) -> Vec<ExpiryQuotes> {
     // Independent binomial rollback for American upfront futures (zero futures drift).
     let binomial = |kind: OptionKind, k: f64, steps: usize| -> f64 {
         const DT: f64 = 1. / 400.;
@@ -787,7 +793,7 @@ fn rate_prior_predicted_and_verified_merit_match_huber_deadband() -> Result<()> 
         }
         values[0]
     };
-    let expiries: Vec<_> = [200usize, 300, 400, 500]
+    [200usize, 300, 400, 500]
         .into_iter()
         .zip(times)
         .map(|(steps, t)| {
@@ -810,7 +816,141 @@ fn rate_prior_predicted_and_verified_merit_match_huber_deadband() -> Result<()> 
             e.delivery = Some("A".into());
             e
         })
-        .collect();
+        .collect()
+}
+
+fn assert_funding_qp_matches_predicted(
+    step: &Step<'_>,
+    x: &[f64],
+    tick: f64,
+    tol: f64,
+    predicted_rate_change: f64,
+) -> Result<()> {
+    let linear = step.linearize()?;
+    let mut fund_step = Step {
+        calendar_limit: None,
+        spot: None,
+        predictor: PredictorPolicy::StandardOnly,
+        tangents: None,
+        cuts: CutStatus::default(),
+        current: step.current,
+        reliability: step.reliability,
+        dynamic_weights: None,
+        probe: step.probe,
+        bounds: step.bounds,
+        carry: step.carry,
+        selected: step.selected,
+        damping: 0.0,
+        scaled: false,
+        basis: step.basis,
+        basis_active: false,
+        funding_prior: None,
+        dividend_prior: None,
+        fixed_curve_shift: None,
+        model: Variables::default(),
+    };
+    let mut fund_qp = Qp::default();
+    for (j, &f) in step.current.carry().f.iter().enumerate() {
+        let scale = tick / f;
+        let dd = fund_step
+            .model
+            .free(&mut fund_qp, CarryVar::Discount(j), scale);
+        fund_step.model.discounts.push(dd);
+    }
+    fund_step.add_funding(&mut fund_qp, &linear, None);
+    let mut fund_at_zero = fund_qp.clone();
+    let mut fund_at_x = fund_qp;
+    for (dd_row, step_dd) in fund_step.model.discounts.iter().zip(&step.model.discounts) {
+        let target = step_dd.eval(x);
+        fund_at_zero.le(dd_row.clone(), Row::constant(0.0));
+        fund_at_zero.le(Row::constant(0.0), dd_row.clone());
+        fund_at_x.le(dd_row.clone(), Row::constant(target));
+        fund_at_x.le(Row::constant(target), dd_row.clone());
+    }
+    if fund_step.model.active_basis {
+        let db_row = fund_step.model.basis_move.clone();
+        let target = step.model.basis_move.eval(x);
+        fund_at_zero.le(db_row.clone(), Row::constant(0.0));
+        fund_at_zero.le(Row::constant(0.0), db_row.clone());
+        fund_at_x.le(db_row.clone(), Row::constant(target));
+        fund_at_x.le(Row::constant(target), db_row);
+    }
+    let x0 = fund_at_zero.solve(tol)?.0;
+    let x1 = fund_at_x.solve(tol)?.0;
+    let qp_funding_delta = fund_at_x.eval_objective(&x1) - fund_at_zero.eval_objective(&x0);
+    approx::assert_abs_diff_eq!(qp_funding_delta, predicted_rate_change, epsilon = 1e-9);
+    Ok(())
+}
+
+fn assert_high_damping_shrinks_basis(
+    step: &Step<'_>,
+    tick: f64,
+    tol: f64,
+    init_basis: f64,
+) -> Result<()> {
+    let mut high_step = Step {
+        calendar_limit: None,
+        spot: None,
+        predictor: PredictorPolicy::StandardOnly,
+        tangents: None,
+        cuts: CutStatus::default(),
+        current: step.current,
+        reliability: step.reliability,
+        dynamic_weights: None,
+        probe: step.probe,
+        bounds: step.bounds,
+        carry: step.carry,
+        selected: step.selected,
+        damping: 100.0,
+        scaled: false,
+        basis: init_basis,
+        basis_active: false,
+        funding_prior: None,
+        dividend_prior: None,
+        fixed_curve_shift: None,
+        model: Variables::default(),
+    };
+    let mut high_qp = Qp::default();
+    let high_bases = (0..4)
+        .map(|j| {
+            let scaled_tick = tick / step.current.carry().premium_scale(j);
+            Basis::around(
+                &mut high_qp,
+                step.current.curve(j),
+                scaled_tick,
+                f64::EPSILON.sqrt() * scaled_tick,
+            )
+        })
+        .collect::<Vec<_>>();
+    let mut high_pending = vec![];
+    high_step.build(&mut high_qp, &high_bases, &mut high_pending)?;
+    for loss in high_pending {
+        loss.expand(&mut high_qp);
+    }
+    let (x_high, _) = high_qp.solve(tol)?;
+    high_step.decode(&x_high)?;
+    assert!(
+        (high_step.model.next_basis - init_basis).abs()
+            < 0.5 * (step.model.next_basis - init_basis).abs(),
+        "high damping failed to damp basis_move: low={} high={} init={init_basis}",
+        step.model.next_basis,
+        high_step.model.next_basis
+    );
+    assert!(high_step.model.gradient > 0.0);
+    Ok(())
+}
+
+#[test]
+fn rate_prior_predicted_and_verified_merit_match_huber_deadband() -> Result<()> {
+    use crate::ExerciseStyle::American;
+    use crate::PremiumStyle::Upfront;
+    use crate::QuoteSelection;
+    use crate::RatePoint;
+
+    let spec = ContractSpec::linear_futures(American, Upfront);
+    let times: [f64; 4] = [0.5, 0.75, 1.0, 1.25];
+    let true_rate: f64 = 0.04;
+    let expiries = binomial_futures_expiries(times, true_rate);
 
     // Check all four regimes:
     // 1. Inside deadband (zero penalty, no basis)
@@ -914,55 +1054,7 @@ fn rate_prior_predicted_and_verified_merit_match_huber_deadband() -> Result<()> 
             );
             // High trust-region damping must shrink the basis move and report
             // a positive KKT gradient without inspecting metric internals.
-            let mut high_step = Step {
-                calendar_limit: None,
-                spot: None,
-                predictor: PredictorPolicy::StandardOnly,
-                tangents: None,
-                cuts: CutStatus::default(),
-                current: &current,
-                reliability: &reliability,
-                dynamic_weights: None,
-                probe: &probe,
-                bounds: &bounds,
-                carry: &cfg.carry,
-                selected: &selected,
-                damping: 100.0,
-                scaled: false,
-                basis: init_basis,
-                basis_active: false,
-                funding_prior: None,
-                dividend_prior: None,
-                fixed_curve_shift: None,
-                model: Variables::default(),
-            };
-            let mut high_qp = Qp::default();
-            let high_bases = (0..4)
-                .map(|j| {
-                    let tick = input.tick / at_carry.premium_scale(j);
-                    Basis::around(
-                        &mut high_qp,
-                        current.curve(j),
-                        tick,
-                        f64::EPSILON.sqrt() * tick,
-                    )
-                })
-                .collect::<Vec<_>>();
-            let mut high_pending = vec![];
-            high_step.build(&mut high_qp, &high_bases, &mut high_pending)?;
-            for loss in high_pending {
-                loss.expand(&mut high_qp);
-            }
-            let (x_high, _) = high_qp.solve(tol)?;
-            high_step.decode(&x_high)?;
-            assert!(
-                (high_step.model.next_basis - init_basis).abs()
-                    < 0.5 * (step.model.next_basis - init_basis).abs(),
-                "high damping failed to damp basis_move: low={} high={} init={init_basis}",
-                step.model.next_basis,
-                high_step.model.next_basis
-            );
-            assert!(high_step.model.gradient > 0.0);
+            assert_high_damping_shrinks_basis(&step, input.tick, tol, init_basis)?;
         }
 
         // Non-circular check on the full QP objective: pin every spline, carry,
@@ -1008,59 +1100,7 @@ fn rate_prior_predicted_and_verified_merit_match_huber_deadband() -> Result<()> 
         // Independently build a funding-only QP using add_funding and compare
         // Clarabel's optimal funding objective at (dd, db) vs at (0, 0) against
         // step.predicted_rate_change(&x) so any factor-of-2 or sign mismatch fails.
-        let linear = step.linearize()?;
-        let mut fund_step = Step {
-            calendar_limit: None,
-            spot: None,
-            predictor: PredictorPolicy::StandardOnly,
-            tangents: None,
-            cuts: CutStatus::default(),
-            current: &current,
-            reliability: &reliability,
-            dynamic_weights: None,
-            probe: &probe,
-            bounds: &bounds,
-            carry: &cfg.carry,
-            selected: &selected,
-            damping: 0.0,
-            scaled: false,
-            basis: init_basis,
-            basis_active: false,
-            funding_prior: None,
-            dividend_prior: None,
-            fixed_curve_shift: None,
-            model: Variables::default(),
-        };
-        let mut fund_qp = Qp::default();
-        for (j, &f) in at_carry.f.iter().enumerate() {
-            let scale = input.tick / f;
-            let dd = fund_step
-                .model
-                .free(&mut fund_qp, CarryVar::Discount(j), scale);
-            fund_step.model.discounts.push(dd);
-        }
-        fund_step.add_funding(&mut fund_qp, &linear, None);
-        let mut fund_at_zero = fund_qp.clone();
-        let mut fund_at_x = fund_qp;
-        for (dd_row, step_dd) in fund_step.model.discounts.iter().zip(&step.model.discounts) {
-            let target = step_dd.eval(&x);
-            fund_at_zero.le(dd_row.clone(), Row::constant(0.0));
-            fund_at_zero.le(Row::constant(0.0), dd_row.clone());
-            fund_at_x.le(dd_row.clone(), Row::constant(target));
-            fund_at_x.le(Row::constant(target), dd_row.clone());
-        }
-        if fund_step.model.active_basis {
-            let db_row = fund_step.model.basis_move.clone();
-            let target = step.model.basis_move.eval(&x);
-            fund_at_zero.le(db_row.clone(), Row::constant(0.0));
-            fund_at_zero.le(Row::constant(0.0), db_row.clone());
-            fund_at_x.le(db_row.clone(), Row::constant(target));
-            fund_at_x.le(Row::constant(target), db_row);
-        }
-        let x0 = fund_at_zero.solve(tol)?.0;
-        let x1 = fund_at_x.solve(tol)?.0;
-        let qp_funding_delta = fund_at_x.eval_objective(&x1) - fund_at_zero.eval_objective(&x0);
-        approx::assert_abs_diff_eq!(qp_funding_delta, predicted_rate_change, epsilon = 1e-9);
+        assert_funding_qp_matches_predicted(&step, &x, input.tick, tol, predicted_rate_change)?;
 
         // Verify both step.model.predicted (from decode) and verified_change
         // (from verify) actually include the funding term on top of the

@@ -755,6 +755,321 @@ pub(super) fn clamp_feasible(
     }
 }
 
+const MIN_GROWTH_SPAN: f64 = 1. / 365.;
+
+fn is_declared_cash(chain: &PreparedChain<'_>, k: usize) -> bool {
+    chain.expiries[k]
+        .declared_dividend
+        .and_then(|decl| decl.amount)
+        .is_some()
+}
+
+fn has_two_wings(chain: &PreparedChain<'_>, j: usize, spot: f64) -> bool {
+    [OptionKind::Call, OptionKind::Put].into_iter().all(|kind| {
+        chain.rows[chain.expiries[j].rows.clone()]
+            .iter()
+            .filter(|r| {
+                r.kind == kind
+                    && kind.intrinsic(spot, r.strike) > 0.
+                    && r.raw_spread().is_some()
+                    && r.opposite.is_none_or(|i| chain.rows[i].bid.is_none())
+            })
+            .count()
+            >= 2
+    }) && chain.rows[chain.expiries[j].rows.clone()].iter().any(|r| {
+        r.kind.intrinsic(spot, r.strike) > 0.
+            && chain.rows[chain.expiries[j + 1].rows.clone()]
+                .iter()
+                .any(|q| q.kind == r.kind && q.strike == r.strike)
+    })
+}
+
+struct InteriorDrops {
+    h: Vec<f64>,
+    allowed: Vec<bool>,
+    selection_noise: Vec<f64>,
+}
+
+struct DropScan<'a> {
+    chain: &'a PreparedChain<'a>,
+    books: &'a [Vec<Parity>],
+    pilot: &'a CarryCurve,
+    support: &'a [bool],
+    pair_uncertainty: &'a [f64],
+    anchor: SpotAnchor,
+    base_uncertainty: f64,
+    cfg: &'a CarryConfig,
+}
+
+impl DropScan<'_> {
+    fn detect(&self) -> InteriorDrops {
+        let chain = self.chain;
+        let books = self.books;
+        let pilot = self.pilot;
+        let support = self.support;
+        let pair_uncertainty = self.pair_uncertainty;
+        let n = pilot.f.len();
+        let spot = pilot.s0;
+        let mut h = vec![0_f64; n];
+        let mut allowed = vec![false; n];
+        let mut selection_noise = vec![0.; n];
+        for j in 1..n {
+            let pair_noise = pair_uncertainty[j].hypot(pair_uncertainty[j - 1]);
+            let two_wings = n <= 5
+                && self.anchor != SpotAnchor::Unanchored
+                && pair_noise > 0.001 * spot
+                && j + 1 < n
+                && has_two_wings(chain, j, spot);
+            let drop = pilot.a[j - 1] - pilot.a[j];
+            let floor = self.base_uncertainty.max(pair_noise).max(0.10 * h[j - 1]);
+            let supported_drop = !two_wings && support[j - 1] && support[j] && drop > floor;
+            if supported_drop {
+                if let Some(excess) = cash_evidence(chain, books, pilot, support, j) {
+                    if excess > floor {
+                        allowed[j] = true;
+                        // Only give a strong nonzero prior when the raw forward itself drops;
+                        // prepaid-only drops (H < r*F*dt) enter selection with zero prior
+                        // so sparse selection can separate true payments from exercise decay.
+                        let raw_drop = pilot.d[j] * (pilot.f[j - 1] - pilot.f[j]);
+                        if raw_drop > floor {
+                            h[j] = drop.min(excess.max(0.));
+                        } else if !is_declared_cash(chain, j) {
+                            selection_noise[j] = pair_noise;
+                        }
+                    }
+                }
+            }
+        }
+        if n >= 4 && !self.cfg.allow_negative_rates {
+            for j in 1..n - 2 {
+                if h[j] > 0.
+                    || h[j - 1] > 0.
+                    || !support[j - 1]
+                    || !support[j + 1]
+                    || !support[j + 2]
+                {
+                    continue;
+                }
+                if pilot.times[j + 2] - pilot.times[j - 1] > 0.05 {
+                    continue;
+                }
+                let post = pilot.a[j + 1].midpoint(pilot.a[j + 2]);
+                let drop = pilot.a[j - 1] - post;
+                let floor = self.base_uncertainty.max(
+                    pair_uncertainty[j - 1]
+                        .hypot(pair_uncertainty[j + 1].min(pair_uncertainty[j + 2])),
+                );
+                if drop > floor
+                    && pilot.a[j - 1] > pilot.a[j]
+                    && pilot.a[j - 1] > pilot.a[j + 1]
+                    && cash_evidence(chain, books, pilot, support, j)
+                        .is_some_and(|excess| excess > floor)
+                {
+                    allowed[j] = true;
+                    h[j] = drop.min(0.04 * spot);
+                }
+            }
+        }
+        InteriorDrops {
+            h,
+            allowed,
+            selection_noise,
+        }
+    }
+}
+
+struct DeclaredRefutation<'a> {
+    chain: &'a PreparedChain<'a>,
+    books: &'a [Vec<Parity>],
+    base: &'a CarryCurve,
+    base_h: &'a [f64],
+    support: &'a [bool],
+    endogenous_allowed: &'a [bool],
+    pair_uncertainty: &'a [f64],
+    anchor: SpotAnchor,
+    base_uncertainty: f64,
+    clean_yield_rate: f64,
+    min_growth: f64,
+    max_rate: f64,
+    spot: f64,
+    front_now: f64,
+}
+
+impl DeclaredRefutation<'_> {
+    fn reopen_allowed(&self, allowed: &mut [bool]) {
+        let n = self.base.f.len();
+        for (j, expiry) in self.chain.expiries.iter().enumerate() {
+            let Some(decl) = expiry.declared_dividend else {
+                continue;
+            };
+            let Some(cash_amount) = decl.amount else {
+                continue;
+            };
+            // With neither spot nor another expiry, the declaration cannot
+            // independently reopen a window that lacked exercise evidence.
+            if allowed[j] || (n == 1 && self.anchor == SpotAnchor::Unanchored) {
+                continue;
+            }
+            let left_d = j.checked_sub(1).map_or(1.0, |i| self.base.d[i]);
+            let d_ex = log_discount_between(left_d, self.base.d[j], decl.weight).exp();
+            let pv_cap = CarryCurve::caps(self.base.times[j]).1 * self.base.s0;
+            let raw_pv = cash_amount * d_ex;
+            let pv_decl = if raw_pv.is_finite() {
+                raw_pv.min(pv_cap)
+            } else {
+                pv_cap
+            };
+            if !self.is_refuted(j, pv_decl) {
+                allowed[j] = true;
+            }
+        }
+    }
+
+    fn is_refuted(&self, j: usize, pv_decl: f64) -> bool {
+        if j == 0 {
+            if !self.support[0] || self.pair_uncertainty[0] >= 0.5 * pv_decl {
+                return false;
+            }
+            return if self.anchor != SpotAnchor::Unanchored {
+                let front_excess =
+                    self.spot * (self.clean_yield_rate * self.base.times[0]).exp() - self.front_now;
+                front_excess <= self.base_uncertainty.max(self.pair_uncertainty[0])
+            } else {
+                self.base_h[0] <= 0.0
+            };
+        }
+        let pair_noise = self.pair_uncertainty[j].hypot(self.pair_uncertainty[j - 1]);
+        if !self.support[j - 1] || !self.support[j] || pair_noise >= 0.5 * pv_decl {
+            return false;
+        }
+        let observed_drop = self.observed_interior_drop(j);
+        let floor = self
+            .base_uncertainty
+            .max(pair_noise)
+            .max(0.10 * self.base_h[j - 1]);
+        let prev_has_div = self.base_h[j - 1] > 0.0 || self.endogenous_allowed[j - 1];
+        observed_drop <= floor || (prev_has_div && self.right_wing_shows_no_drop(j, floor))
+    }
+
+    fn observed_interior_drop(&self, j: usize) -> f64 {
+        let n = self.base.f.len();
+        let f_growth =
+            |k: usize| (self.base.f[k] / self.base.f[k - 1]).ln() / elapsed(&self.base.times, k);
+        let is_clean_interval = |k: usize| {
+            self.support[k - 1]
+                && self.support[k]
+                && self.base_h[k] == 0.
+                && !is_declared_cash(self.chain, k)
+                && elapsed(&self.base.times, k) >= MIN_GROWTH_SPAN
+        };
+        let mut ref_growths: Vec<f64> = (1..n)
+            .filter(|&k| k != j && k != j + 1 && is_clean_interval(k))
+            .map(f_growth)
+            .collect();
+        if self.anchor != SpotAnchor::Unanchored
+            && self.base.times[0] >= MIN_GROWTH_SPAN
+            && self.support[0]
+            && self.base_h[0] == 0.
+            && !is_declared_cash(self.chain, 0)
+        {
+            ref_growths.push((self.base.f[0] / self.base.s0).ln() / self.base.times[0]);
+        }
+        if ref_growths.is_empty() {
+            ref_growths = (1..n)
+                .filter(|&k| k != j && is_clean_interval(k))
+                .map(f_growth)
+                .collect();
+        }
+        if ref_growths.is_empty() {
+            return self.base.a[j - 1] - self.base.a[j];
+        }
+        let g = median(&mut ref_growths).clamp(self.min_growth, self.max_rate);
+        let d1 = self.base.d[j]
+            * (self.base.f[j - 1] * (g * elapsed(&self.base.times, j)).exp() - self.base.f[j]);
+        let d2 = if j + 1 < n
+            && self.support[j + 1]
+            && self.base_h[j + 1] == 0.
+            && !self.endogenous_allowed[j + 1]
+            && self.chain.expiries[j + 1].declared_dividend.is_none()
+        {
+            let span = self.base.times[j + 1] - self.base.times[j - 1];
+            self.base.d[j + 1] * (self.base.f[j - 1] * (g * span).exp() - self.base.f[j + 1])
+        } else {
+            f64::NEG_INFINITY
+        };
+        d1.max(d2)
+    }
+
+    // After a preceding dividend, call early-exercise decay can depress
+    // ITM call parity across (j - 1, j). Check matched right-wing strikes
+    // (K >= F_j, where calls are OTM); only refute when at least 2 matched
+    // right-wing strikes actively show no drop above `floor`.
+    fn right_wing_shows_no_drop(&self, j: usize, floor: f64) -> bool {
+        let dt = elapsed(&self.base.times, j);
+        let level = |idx: usize, p: &Parity| {
+            let c = self.chain.rows[p.pair.call].raw_spread()?;
+            let put = self.chain.rows[p.pair.put].raw_spread()?;
+            Some(self.base.d[idx] * p.pair.strike + c.midpoint().value() - put.midpoint().value())
+        };
+        let mut right_drops: Vec<f64> = self.books[j - 1]
+            .iter()
+            .filter(|p| {
+                p.pair.strike >= self.base.f[j]
+                    && (p.pair.strike - self.base.f[j - 1]).abs() <= 0.15 * self.base.f[j - 1]
+            })
+            .filter_map(|p| {
+                let a = level(j - 1, p)?;
+                let b_idx = self.books[j]
+                    .binary_search_by(|q| q.pair.strike.total_cmp(&p.pair.strike))
+                    .ok()?;
+                let b = level(j, &self.books[j][b_idx])?;
+                Some(a * (self.clean_yield_rate * dt).exp() - b)
+            })
+            .collect();
+        right_drops.len() >= 2 && median(&mut right_drops) <= floor
+    }
+}
+
+enum ZeroRateDrift {
+    Reanchor(f64),
+    Rescale(f64),
+}
+
+// At the zero-rate boundary a jump can consume all of the median
+// growth. Estimate drift on supported cash-free windows only.
+fn zero_rate_drift(
+    f: &[f64],
+    d: &[f64],
+    times: &[f64],
+    support: &[bool],
+    h: &[f64],
+    anchor: SpotAnchor,
+    cfg: &CarryConfig,
+) -> Option<ZeroRateDrift> {
+    if cfg.allow_negative_rates
+        || h[0] != 0.
+        || !d.iter().all(|&v| v >= 1. - 1e-9)
+        || !h.iter().any(|&v| v > 0.)
+    {
+        return None;
+    }
+    let mut clean = (1..f.len())
+        .filter(|&j| support[j - 1] && support[j] && h[j] == 0.)
+        .map(|j| (f[j] / f[j - 1]).ln() / elapsed(times, j))
+        .collect::<Vec<_>>();
+    if clean.is_empty() {
+        return None;
+    }
+    let growth = median(&mut clean);
+    // Without a spot reference the front crossing identifies the
+    // initial prepaid level. Seed both unknowns from the same drift.
+    if anchor == SpotAnchor::Unanchored && support[0] && (0. ..=cfg.max_rate).contains(&growth) {
+        Some(ZeroRateDrift::Reanchor(growth))
+    } else {
+        Some(ZeroRateDrift::Rescale(growth.clamp(0., cfg.max_rate)))
+    }
+}
+
 pub(super) fn spot_seed(
     chain: &PreparedChain<'_>,
     raw: &CarryCurve,
@@ -762,8 +1077,6 @@ pub(super) fn spot_seed(
     bounds: &[(f64, f64)],
     cash_policy: CashPolicy,
 ) -> Result<Seed> {
-    const MIN_GROWTH_SPAN: f64 = 1. / 365.;
-
     let cfg = &fit_cfg.carry;
     let n = raw.f.len();
     let selected = selected_rows(chain, raw, fit_cfg.quote_selection);
@@ -805,15 +1118,6 @@ pub(super) fn spot_seed(
         plateau_expiries[j - 1..=(j + 1).min(n - 1)].fill(true);
     }
     let plateau = plateau_expiries.iter().any(|&p| p);
-    let mut h = vec![0_f64; n];
-    let mut allowed = vec![false; n];
-    let is_declared_cash = |k: usize| {
-        chain.expiries[k]
-            .declared_dividend
-            .and_then(|decl| decl.amount)
-            .is_some()
-    };
-    let mut selection_noise = vec![0.; n];
     let pair_uncertainty = (0..n)
         .map(|j| {
             let f = pilot.f[j];
@@ -833,74 +1137,21 @@ pub(super) fn spot_seed(
         })
         .collect::<Vec<_>>();
     let base_uncertainty = (0.0005 * spot).max(4. * tick);
-    for j in 1..n {
-        let pair_noise = pair_uncertainty[j].hypot(pair_uncertainty[j - 1]);
-        let two_wings = n <= 5
-            && anchor != SpotAnchor::Unanchored
-            && pair_noise > 0.001 * spot
-            && j + 1 < n
-            && [OptionKind::Call, OptionKind::Put].into_iter().all(|kind| {
-                chain.rows[chain.expiries[j].rows.clone()]
-                    .iter()
-                    .filter(|r| {
-                        r.kind == kind
-                            && kind.intrinsic(spot, r.strike) > 0.
-                            && r.raw_spread().is_some()
-                            && r.opposite.is_none_or(|i| chain.rows[i].bid.is_none())
-                    })
-                    .count()
-                    >= 2
-            })
-            && chain.rows[chain.expiries[j].rows.clone()].iter().any(|r| {
-                r.kind.intrinsic(spot, r.strike) > 0.
-                    && chain.rows[chain.expiries[j + 1].rows.clone()]
-                        .iter()
-                        .any(|q| q.kind == r.kind && q.strike == r.strike)
-            });
-        let drop = pilot.a[j - 1] - pilot.a[j];
-        let floor = base_uncertainty.max(pair_noise).max(0.10 * h[j - 1]);
-        let supported_drop = !two_wings && support[j - 1] && support[j] && drop > floor;
-        if supported_drop {
-            if let Some(excess) = cash_evidence(chain, &books, &pilot, &support, j) {
-                if excess > floor {
-                    allowed[j] = true;
-                    // Only give a strong nonzero prior when the raw forward itself drops;
-                    // prepaid-only drops (H < r*F*dt) enter selection with zero prior
-                    // so sparse selection can separate true payments from exercise decay.
-                    let raw_drop = pilot.d[j] * (pilot.f[j - 1] - pilot.f[j]);
-                    if raw_drop > floor {
-                        h[j] = drop.min(excess.max(0.));
-                    } else if !is_declared_cash(j) {
-                        selection_noise[j] = pair_noise;
-                    }
-                }
-            }
-        }
+    let InteriorDrops {
+        mut h,
+        mut allowed,
+        selection_noise,
+    } = DropScan {
+        chain,
+        books: &books,
+        pilot: &pilot,
+        support: &support,
+        pair_uncertainty: &pair_uncertainty,
+        anchor,
+        base_uncertainty,
+        cfg,
     }
-    if n >= 4 && !cfg.allow_negative_rates {
-        for j in 1..n - 2 {
-            if h[j] > 0. || h[j - 1] > 0. || !support[j - 1] || !support[j + 1] || !support[j + 2] {
-                continue;
-            }
-            if pilot.times[j + 2] - pilot.times[j - 1] > 0.05 {
-                continue;
-            }
-            let post = pilot.a[j + 1].midpoint(pilot.a[j + 2]);
-            let drop = pilot.a[j - 1] - post;
-            let floor = base_uncertainty.max(
-                pair_uncertainty[j - 1].hypot(pair_uncertainty[j + 1].min(pair_uncertainty[j + 2])),
-            );
-            if drop > floor
-                && pilot.a[j - 1] > pilot.a[j]
-                && pilot.a[j - 1] > pilot.a[j + 1]
-                && cash_evidence(chain, &books, &pilot, &support, j)
-                    .is_some_and(|excess| excess > floor)
-            {
-                allowed[j] = true;
-                h[j] = drop.min(0.04 * spot);
-            }
-        }
-    }
+    .detect();
     let mut f = pilot.f;
     let mut d = pilot.d;
     let mut later = (1..n)
@@ -940,32 +1191,15 @@ pub(super) fn spot_seed(
             }
         }
     }
-    // At the zero-rate boundary a jump can consume all of the median
-    // growth. Estimate drift on supported cash-free windows only.
-    if !cfg.allow_negative_rates
-        && !plateau
-        && h[0] == 0.
-        && d.iter().all(|&v| v >= 1. - 1e-9)
-        && h.iter().any(|&v| v > 0.)
-    {
-        let mut clean = (1..n)
-            .filter(|&j| support[j - 1] && support[j] && h[j] == 0.)
-            .map(|j| (f[j] / f[j - 1]).ln() / elapsed(&pilot.times, j))
-            .collect::<Vec<_>>();
-        if !clean.is_empty() {
-            let growth = median(&mut clean);
-            // Without a spot reference the front crossing identifies the
-            // initial prepaid level. Seed both unknowns from the same drift.
-            if anchor == SpotAnchor::Unanchored
-                && support[0]
-                && (0. ..=cfg.max_rate).contains(&growth)
-            {
+    if !plateau {
+        match zero_rate_drift(&f, &d, &pilot.times, &support, &h, anchor, cfg) {
+            Some(ZeroRateDrift::Reanchor(growth)) => {
                 for (v, &t) in d.iter_mut().zip(&pilot.times) {
                     *v = (-growth * t).exp();
                 }
                 spot = f[0] * d[0];
-            } else {
-                let growth = growth.clamp(0., cfg.max_rate);
+            }
+            Some(ZeroRateDrift::Rescale(growth)) => {
                 for (j, v) in h.iter_mut().enumerate().skip(1) {
                     if *v > 0. {
                         let dt = elapsed(&pilot.times, j);
@@ -973,6 +1207,7 @@ pub(super) fn spot_seed(
                     }
                 }
             }
+            None => {}
         }
     }
     // Exercise wings can lack opposite bids, so paired parity cannot veto them.
@@ -1013,7 +1248,7 @@ pub(super) fn spot_seed(
             support[k - 1]
                 && support[k]
                 && base_h[k] == 0.
-                && !is_declared_cash(k)
+                && !is_declared_cash(chain, k)
                 && elapsed(&pilot.times, k) >= MIN_GROWTH_SPAN
         })
         .map(|k| (a_now(k) / a_now(k - 1)).ln() / elapsed(&pilot.times, k))
@@ -1039,135 +1274,23 @@ pub(super) fn spot_seed(
     // cash windows unless tight quotes clearly refute a drop there.
     let endogenous_allowed = allowed.clone();
     let continuous = !endogenous_allowed.iter().any(|&a| a);
-    for (j, expiry) in chain.expiries.iter().enumerate() {
-        let Some(decl) = expiry.declared_dividend else {
-            continue;
-        };
-        let Some(cash_amount) = decl.amount else {
-            continue;
-        };
-        // With neither spot nor another expiry, the declaration cannot
-        // independently reopen a window that lacked exercise evidence.
-        if allowed[j] || (n == 1 && anchor == SpotAnchor::Unanchored) {
-            continue;
-        }
-        let left_d = j.checked_sub(1).map_or(1.0, |i| base.d[i]);
-        let d_ex = log_discount_between(left_d, base.d[j], decl.weight).exp();
-        let pv_cap = CarryCurve::caps(base.times[j]).1 * base.s0;
-        let raw_pv = cash_amount * d_ex;
-        let pv_decl = if raw_pv.is_finite() {
-            raw_pv.min(pv_cap)
-        } else {
-            pv_cap
-        };
-        let refuted = if j > 0 {
-            let pair_noise = pair_uncertainty[j].hypot(pair_uncertainty[j - 1]);
-            if support[j - 1] && support[j] && pair_noise < 0.5 * pv_decl {
-                let f_growth =
-                    |k: usize| (base.f[k] / base.f[k - 1]).ln() / elapsed(&base.times, k);
-                let mut ref_growths: Vec<f64> = (1..n)
-                    .filter(|&k| {
-                        k != j
-                            && k != j + 1
-                            && support[k - 1]
-                            && support[k]
-                            && base_h[k] == 0.
-                            && !is_declared_cash(k)
-                            && elapsed(&base.times, k) >= MIN_GROWTH_SPAN
-                    })
-                    .map(f_growth)
-                    .collect();
-                if anchor != SpotAnchor::Unanchored
-                    && base.times[0] >= MIN_GROWTH_SPAN
-                    && support[0]
-                    && base_h[0] == 0.
-                    && !is_declared_cash(0)
-                {
-                    ref_growths.push((base.f[0] / base.s0).ln() / base.times[0]);
-                }
-                if ref_growths.is_empty() {
-                    ref_growths = (1..n)
-                        .filter(|&k| {
-                            k != j
-                                && support[k - 1]
-                                && support[k]
-                                && base_h[k] == 0.
-                                && !is_declared_cash(k)
-                                && elapsed(&base.times, k) >= MIN_GROWTH_SPAN
-                        })
-                        .map(f_growth)
-                        .collect();
-                }
-                let observed_drop = if ref_growths.is_empty() {
-                    base.a[j - 1] - base.a[j]
-                } else {
-                    let g = median(&mut ref_growths).clamp(min_growth, cfg.max_rate);
-                    let d1 = base.d[j]
-                        * (base.f[j - 1] * (g * elapsed(&base.times, j)).exp() - base.f[j]);
-                    let d2 = if j + 1 < n
-                        && support[j + 1]
-                        && base_h[j + 1] == 0.
-                        && !endogenous_allowed[j + 1]
-                        && chain.expiries[j + 1].declared_dividend.is_none()
-                    {
-                        let span = base.times[j + 1] - base.times[j - 1];
-                        base.d[j + 1] * (base.f[j - 1] * (g * span).exp() - base.f[j + 1])
-                    } else {
-                        f64::NEG_INFINITY
-                    };
-                    d1.max(d2)
-                };
-                let floor = base_uncertainty.max(pair_noise).max(0.10 * base_h[j - 1]);
-                let prev_has_div = base_h[j - 1] > 0.0 || endogenous_allowed[j - 1];
-                // After a preceding dividend, call early-exercise decay can depress
-                // ITM call parity across (j - 1, j). Check matched right-wing strikes
-                // (K >= F_j, where calls are OTM); only refute when at least 2 matched
-                // right-wing strikes actively show no drop above `floor`.
-                let eep_decay_only = prev_has_div && {
-                    let dt = elapsed(&base.times, j);
-                    let level = |idx: usize, p: &Parity| {
-                        let c = chain.rows[p.pair.call].raw_spread()?;
-                        let put = chain.rows[p.pair.put].raw_spread()?;
-                        Some(
-                            base.d[idx] * p.pair.strike + c.midpoint().value()
-                                - put.midpoint().value(),
-                        )
-                    };
-                    let mut right_drops: Vec<f64> = books[j - 1]
-                        .iter()
-                        .filter(|p| {
-                            p.pair.strike >= base.f[j]
-                                && (p.pair.strike - base.f[j - 1]).abs() <= 0.15 * base.f[j - 1]
-                        })
-                        .filter_map(|p| {
-                            let a = level(j - 1, p)?;
-                            let b_idx = books[j]
-                                .binary_search_by(|q| q.pair.strike.total_cmp(&p.pair.strike))
-                                .ok()?;
-                            let b = level(j, &books[j][b_idx])?;
-                            Some(a * (clean_yield_rate * dt).exp() - b)
-                        })
-                        .collect();
-                    right_drops.len() >= 2 && median(&mut right_drops) <= floor
-                };
-                observed_drop <= floor || eep_decay_only
-            } else {
-                false
-            }
-        } else if support[0] && pair_uncertainty[0] < 0.5 * pv_decl {
-            if anchor != SpotAnchor::Unanchored {
-                let front_excess = spot * (clean_yield_rate * base.times[0]).exp() - front_now;
-                front_excess <= base_uncertainty.max(pair_uncertainty[0])
-            } else {
-                base_h[0] <= 0.0
-            }
-        } else {
-            false
-        };
-        if !refuted {
-            allowed[j] = true;
-        }
-    }
+    let refutation = DeclaredRefutation {
+        chain,
+        books: &books,
+        base: &base,
+        base_h: &base_h,
+        support: &support,
+        endogenous_allowed: &endogenous_allowed,
+        pair_uncertainty: &pair_uncertainty,
+        anchor,
+        base_uncertainty,
+        clean_yield_rate,
+        min_growth,
+        max_rate: cfg.max_rate,
+        spot,
+        front_now,
+    };
+    refutation.reopen_allowed(&mut allowed);
     Ok(Seed {
         anchor,
         base,

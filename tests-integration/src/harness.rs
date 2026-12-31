@@ -20,6 +20,7 @@ use std::fmt::Debug;
 use std::panic::catch_unwind;
 
 use unfold_core::AuditReport;
+use unfold_core::CarryCurve;
 use unfold_core::CarryQuery;
 use unfold_core::ContractSpec;
 use unfold_core::DeclaredDividend;
@@ -553,6 +554,66 @@ pub fn assert_fit_invariants(
     checked(Surface::from_snapshot(decoded), ctx);
 }
 
+fn assert_upfront_carry_columns(carry: &CarryCurve, times: &[f64], config: &FitConfig, ctx: &str) {
+    let (Some(discounts), Some(prepaid), Some(rates)) = (
+        carry.discount_factors(),
+        carry.prepaid_forwards(),
+        carry.zero_rates(),
+    ) else {
+        return;
+    };
+    let min_rate = if config.carry.allow_negative_rates {
+        -0.05
+    } else {
+        0.0
+    };
+    let max_rate = config.carry.max_rate;
+    for (j, &t) in times.iter().enumerate() {
+        let d = discounts[j];
+        let lo = (-max_rate * t).exp();
+        let hi = (-min_rate * t).exp();
+        assert!(
+            positive(d) && d >= lo - 1e-6 && d <= hi + 1e-6,
+            "{ctx} T={t} discount={d} bounds=[{lo}, {hi}]"
+        );
+        assert!(positive(prepaid[j]), "{ctx} T={t} prepaid={}", prepaid[j]);
+        let slack = (1e-4 / t.max(1e-4)).max(1e-4);
+        assert!(
+            (min_rate - slack..=max_rate + slack).contains(&rates[j]),
+            "{ctx} T={t} rate={}",
+            rates[j]
+        );
+    }
+    if !config.carry.allow_negative_rates {
+        assert!(
+            discounts.windows(2).all(|w| w[1] <= w[0] + 1e-7),
+            "{ctx} {discounts:?}"
+        );
+    }
+}
+
+fn assert_carry_dividends(chain: &OptionChain, carry: &CarryCurve, ctx: &str) {
+    for event in carry.dividends().unwrap_or_default() {
+        assert!(
+            event.earliest.is_finite()
+                && event.latest.is_finite()
+                && event.earliest < event.estimated_time
+                && event.estimated_time < event.latest
+                && positive(event.present_value)
+                && positive(event.estimated_cash),
+            "{ctx} {event:?}"
+        );
+        for declared in &chain.declared_dividends {
+            if event.earliest < declared.ex_time && declared.ex_time < event.latest {
+                assert!(
+                    (event.estimated_time - declared.ex_time).abs() <= 1e-12,
+                    "{ctx} {event:?} {declared:?}"
+                );
+            }
+        }
+    }
+}
+
 fn assert_carry(chain: &OptionChain, config: &FitConfig, surface: &Surface, ctx: &str) {
     let carry = surface.carry();
     let times = carry.maturities();
@@ -589,62 +650,11 @@ fn assert_carry(chain: &OptionChain, config: &FitConfig, surface: &Surface, ctx:
             "{ctx}"
         );
     }
-    if let (Some(discounts), Some(prepaid), Some(rates)) = (
-        carry.discount_factors(),
-        carry.prepaid_forwards(),
-        carry.zero_rates(),
-    ) {
-        let min_rate = if config.carry.allow_negative_rates {
-            -0.05
-        } else {
-            0.0
-        };
-        let max_rate = config.carry.max_rate;
-        for (j, &t) in times.iter().enumerate() {
-            let d = discounts[j];
-            let lo = (-max_rate * t).exp();
-            let hi = (-min_rate * t).exp();
-            assert!(
-                positive(d) && d >= lo - 1e-6 && d <= hi + 1e-6,
-                "{ctx} T={t} discount={d} bounds=[{lo}, {hi}]"
-            );
-            assert!(positive(prepaid[j]), "{ctx} T={t} prepaid={}", prepaid[j]);
-            let slack = (1e-4 / t.max(1e-4)).max(1e-4);
-            assert!(
-                (min_rate - slack..=max_rate + slack).contains(&rates[j]),
-                "{ctx} T={t} rate={}",
-                rates[j]
-            );
-        }
-        if !config.carry.allow_negative_rates {
-            assert!(
-                discounts.windows(2).all(|w| w[1] <= w[0] + 1e-7),
-                "{ctx} {discounts:?}"
-            );
-        }
-    }
+    assert_upfront_carry_columns(carry, times, config, ctx);
     if let Some(yields) = carry.implied_yields() {
         assert!(yields.iter().all(|y| y.is_finite()), "{ctx} {yields:?}");
     }
-    for event in carry.dividends().unwrap_or_default() {
-        assert!(
-            event.earliest.is_finite()
-                && event.latest.is_finite()
-                && event.earliest < event.estimated_time
-                && event.estimated_time < event.latest
-                && positive(event.present_value)
-                && positive(event.estimated_cash),
-            "{ctx} {event:?}"
-        );
-        for declared in &chain.declared_dividends {
-            if event.earliest < declared.ex_time && declared.ex_time < event.latest {
-                assert!(
-                    (event.estimated_time - declared.ex_time).abs() <= 1e-12,
-                    "{ctx} {event:?} {declared:?}"
-                );
-            }
-        }
-    }
+    assert_carry_dividends(chain, carry, ctx);
 }
 
 fn assert_expiry(expiry: Expiry<'_>, ctx: &str) {

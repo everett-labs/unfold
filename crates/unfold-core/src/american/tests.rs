@@ -962,6 +962,58 @@ fn check_spread_errors(
     Ok(())
 }
 
+fn check_calendar_audit(audit: &crate::AuditReport, strikes: &[Vec<f64>]) {
+    assert_eq!(
+        audit.calendar.expect("multi-expiry calendar").passed,
+        Some(true)
+    );
+    let calendar = audit
+        .american_calendar
+        .as_ref()
+        .expect("multi-expiry calendar");
+    assert!(calendar.tolerance.is_finite() && calendar.tolerance > 0.);
+    // Each shared strike contributes both a call and a put comparison.
+    let expected_shared_comparisons: usize = strikes
+        .windows(2)
+        .map(|pair| 2 * pair[0].iter().filter(|k| pair[1].contains(k)).count())
+        .sum();
+    assert_eq!(calendar.comparisons, expected_shared_comparisons);
+    assert_eq!(
+        calendar.passed,
+        (expected_shared_comparisons > 0).then_some(true)
+    );
+}
+
+fn check_expiry_strikes(
+    pricer: crate::Pricer<'_>,
+    spot: f64,
+    discount: f64,
+    prepaid: f64,
+    strikes: &[f64],
+) -> crate::Result<()> {
+    for &k in strikes {
+        let call = pricer.european_price(OptionKind::Call, k)?;
+        let put = pricer.european_price(OptionKind::Put, k)?;
+        assert_abs_diff_eq!(
+            call - put,
+            prepaid - discount * k,
+            epsilon = 1e-8 * (spot + k)
+        );
+        for (kind, european, bound) in [(OptionKind::Call, call, spot), (OptionKind::Put, put, k)] {
+            assert!(european.is_finite() && european >= 0.);
+            let american = pricer.price(kind, k)?;
+            let premium = pricer.early_exercise_premium(kind, k)?;
+            assert!(american.is_finite() && premium.is_finite());
+            let eps = 1e-12 * (spot + k);
+            assert_abs_diff_eq!(american - european, premium, epsilon = eps);
+            assert!(premium >= -eps);
+            assert!(american >= kind.intrinsic(spot, k) - 1e-10 * (spot + k));
+            assert!(american <= bound + 1e-10 * bound);
+        }
+    }
+    Ok(())
+}
+
 fn check_spot_consistency(chain: &OptionChain, fit: &crate::Fit) -> crate::Result<()> {
     let surface = &fit.surface;
     let stored = fit.audit.as_ref().expect("default fit runs audit");
@@ -986,22 +1038,7 @@ fn check_spot_consistency(chain: &OptionChain, fit: &crate::Fit) -> crate::Resul
         })
         .collect();
     if books.len() > 1 {
-        assert_eq!(
-            audit.calendar.expect("multi-expiry calendar").passed,
-            Some(true)
-        );
-        let calendar = audit.american_calendar.expect("multi-expiry calendar");
-        assert!(calendar.tolerance.is_finite() && calendar.tolerance > 0.);
-        // Each shared strike contributes both a call and a put comparison.
-        let expected_shared_comparisons: usize = strikes
-            .windows(2)
-            .map(|pair| 2 * pair[0].iter().filter(|k| pair[1].contains(k)).count())
-            .sum();
-        assert_eq!(calendar.comparisons, expected_shared_comparisons);
-        assert_eq!(
-            calendar.passed,
-            (expected_shared_comparisons > 0).then_some(true)
-        );
+        check_calendar_audit(&audit, &strikes);
     }
 
     for (j, (expiry, book)) in surface.expiries().zip(&books).enumerate() {
@@ -1030,30 +1067,7 @@ fn check_spot_consistency(chain: &OptionChain, fit: &crate::Fit) -> crate::Resul
             spot * (-yield_rate * book.maturity).exp() - published,
             epsilon = 1e-9 * spot
         );
-
-        let pricer = expiry.pricer();
-        for &k in &strikes[j] {
-            let call = pricer.european_price(OptionKind::Call, k)?;
-            let put = pricer.european_price(OptionKind::Put, k)?;
-            assert_abs_diff_eq!(
-                call - put,
-                prepaid - discount * k,
-                epsilon = 1e-8 * (spot + k)
-            );
-            for (kind, european, bound) in
-                [(OptionKind::Call, call, spot), (OptionKind::Put, put, k)]
-            {
-                assert!(european.is_finite() && european >= 0.);
-                let american = pricer.price(kind, k)?;
-                let premium = pricer.early_exercise_premium(kind, k)?;
-                assert!(american.is_finite() && premium.is_finite());
-                let eps = 1e-12 * (spot + k);
-                assert_abs_diff_eq!(american - european, premium, epsilon = eps);
-                assert!(premium >= -eps);
-                assert!(american >= kind.intrinsic(spot, k) - 1e-10 * (spot + k));
-                assert!(american <= bound + 1e-10 * bound);
-            }
-        }
+        check_expiry_strikes(expiry.pricer(), spot, discount, prepaid, &strikes[j])?;
     }
     Ok(())
 }

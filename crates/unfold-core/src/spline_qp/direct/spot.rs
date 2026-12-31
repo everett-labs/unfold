@@ -554,6 +554,128 @@ impl<'a> Driver<'a> {
         )
     }
 
+    fn warm_probe(
+        &self,
+        mode: DividendMode<'_>,
+        phase: SpotPhase,
+        predictor: PredictorPolicy,
+        current: &Surface,
+        trust: &Trust,
+        basis: f64,
+    ) -> Option<(Surface, f64, bool)> {
+        let mut step = self.step(mode, phase, predictor, current, trust, basis);
+        let (s, c) = step.warm().ok()?;
+        let next_basis = step.model.next_basis;
+        let candidate = self.surface(s, c);
+        if !priceable(&candidate, self.probe.chain) {
+            return None;
+        }
+        let tick = self.tick;
+        let changed = self
+            .probe
+            .carry
+            .dividend_pv_steps()
+            .zip(candidate.carry().dividend_pv_steps())
+            .is_some_and(|(seed, trial)| {
+                seed.iter()
+                    .zip(trial)
+                    .any(|(&a, &b)| (a > tick) != (b > tick))
+            });
+        Some((candidate, next_basis, changed))
+    }
+
+    fn update_trust(
+        &self,
+        start: &Start<'_>,
+        trust: &mut Trust,
+        history: &mut StepHistory,
+        trial: Trial,
+        direction: Vec<(f64, f64)>,
+        summary: TrialSummary,
+    ) -> StageStep {
+        let tol = self.cfg.american.tolerance_ticks;
+        let n = self.selected.iter().filter(|&&v| v).count() as f64;
+        let large_chain = self.probe.chain.rows.len() > 1200;
+        let scaled = trust.scaled;
+        let damping = trust.damping;
+        let opposite = matches!(summary.alignment, StepAlignment::Opposite);
+        let accepted = summary.accepted;
+        // Avoid expanding into a reversal near the tree's exercise boundary.
+        let reversal = accepted
+            && !summary.bracketed
+            && damping <= 1e-6
+            && opposite
+            && summary.movement > 2. * history.prev_move;
+        if reversal && trust.rejected == 0 && history.prev_move < 10. * tol {
+            let floor = if large_chain { 0.0001 } else { 1e-6 };
+            trust.floor = trust.floor.max(2. * damping).max(floor);
+        }
+        let mut dampen = reversal && history.prev_move >= 10. * tol;
+        dampen |= accepted && !summary.bracketed && history.reversed && opposite;
+        if accepted {
+            history.prev_move = summary.movement;
+            history.direction = direction;
+            history.damping = summary.small_damping;
+        }
+        history.reversed = accepted && opposite;
+
+        let after_rejections = accepted && trust.rejected >= 2;
+        let stalled = after_rejections
+            && large_chain
+            && trial.residual > history.best * 0.9
+            && trial.gradient < tol * n.sqrt();
+        let cautious = after_rejections
+            && (large_chain && trial.predicted >= 0. || trial.change > 0.25 * trial.predicted);
+        if after_rejections {
+            history.best = history.best.min(trial.residual);
+        }
+        let precondition = !self.contrast.is_empty()
+            && !trust.scaled
+            && trust.rejected >= 3
+            && trial.residual < tol
+            && trial.gradient >= tol * n.sqrt();
+        if stalled {
+            trust.floor = trust.floor.max(2. * damping);
+        }
+        trust.consider(trial, tol, n);
+        if opposite {
+            trust.restore_floor();
+        }
+        if dampen {
+            trust.dampen();
+        }
+        if cautious {
+            let factor = if large_chain { 0.8 } else { 0.9 };
+            trust.damping = trust.damping.max(factor * damping);
+        }
+        if trust.checked >= 2 && summary.converged {
+            return StageStep::Finish;
+        }
+        // Scalar damping can shrink steps below tolerance while high-weight
+        // quotes still carry a large KKT gradient. If even that small step
+        // was rejected on the pilot pass, restart in the scaled metric
+        // before spending the remaining budget on the same exercise policy.
+        if precondition {
+            if !accepted && matches!(start, Start::Pilot) {
+                return StageStep::Break;
+            }
+            trust.scaled = true;
+            trust.damping = 0.001;
+            trust.floor = Trust::NORMAL_FLOOR;
+            trust.rejected = 0;
+            history.prev_move = f64::INFINITY;
+            history.best = f64::INFINITY;
+        }
+        if trust.scaled != scaled
+            || (!accepted && matches!(summary.alignment, StepAlignment::Incomparable))
+        {
+            history.direction.clear();
+            history.damping = None;
+            history.reversed = false;
+        }
+        StageStep::Continue
+    }
+
     fn stage(
         &self,
         mode: DividendMode<'_>,
@@ -581,18 +703,14 @@ impl<'a> Driver<'a> {
         let mut warm_surface: Option<Surface> = None;
         let mut warm_basis = initial_basis;
         let mut warm_passes = 0usize;
-        let start = initial.map_or(&self.pilot, |a| &a.surface);
+        let start_surface = initial.map_or(&self.pilot, |a| &a.surface);
         let mut predictor = initial_predictor(self.probe.chain, restart);
         let mut phase = SpotPhase::First;
         let large_chain = self.probe.chain.rows.len() > 1200;
-        let mut best = f64::INFINITY;
-        let mut prev_move = f64::INFINITY;
-        let mut previous_direction = Vec::new();
-        let mut previous_damping = None;
-        let mut reversed = false;
+        let mut history = StepHistory::new();
         while *spent < budget {
             // A retry or rejection breaks the pair of consecutive iterates.
-            let prev_damping = previous_damping.take();
+            let prev_damping = history.damping.take();
             if !restart && trust.scaled && trust.damping > 1. / f64::EPSILON.sqrt() {
                 break;
             }
@@ -606,35 +724,18 @@ impl<'a> Driver<'a> {
                 && large_chain
                 && !self.probe.chain.calendar.pairs().is_empty()
             {
-                let (warm_result, next_basis) = {
-                    let current = warm_surface.as_ref().unwrap_or(start);
-                    let mut step = self.step(mode, phase, predictor, current, &trust, warm_basis);
-                    let result = step.warm();
-                    (result, step.model.next_basis)
-                };
-                if let Ok((s, c)) = warm_result {
-                    let candidate = make(s, c);
-                    if priceable(&candidate, self.probe.chain) {
-                        let tick = self.tick;
-                        let changed = self
-                            .probe
-                            .carry
-                            .dividend_pv_steps()
-                            .zip(candidate.carry().dividend_pv_steps())
-                            .is_some_and(|(seed, trial)| {
-                                seed.iter()
-                                    .zip(trial)
-                                    .any(|(&a, &b)| (a > tick) != (b > tick))
-                            });
-                        if changed {
-                            phase = SpotPhase::ChangedSupport;
-                            predictor = PredictorPolicy::StandardOnly;
-                        }
-                        warm_passes += 1;
-                        warm_basis = next_basis;
-                        warm_surface = Some(candidate);
-                        continue;
+                let current = warm_surface.as_ref().unwrap_or(start_surface);
+                if let Some((candidate, next_basis, changed)) =
+                    self.warm_probe(mode, phase, predictor, current, &trust, warm_basis)
+                {
+                    if changed {
+                        phase = SpotPhase::ChangedSupport;
+                        predictor = PredictorPolicy::StandardOnly;
                     }
+                    warm_passes += 1;
+                    warm_basis = next_basis;
+                    warm_surface = Some(candidate);
+                    continue;
                 }
                 predictor = PredictorPolicy::StandardOnly;
                 warm_passes = 2;
@@ -646,7 +747,7 @@ impl<'a> Driver<'a> {
                 mode,
                 phase,
                 predictor,
-                warm_surface.as_ref().unwrap_or(start),
+                warm_surface.as_ref().unwrap_or(start_surface),
                 &trust,
                 warm_basis,
             );
@@ -704,7 +805,7 @@ impl<'a> Driver<'a> {
                 || small
                     && prev_damping.is_some_and(|d| {
                         kink_stationary(
-                            &previous_direction,
+                            &history.direction,
                             d,
                             &step.model.direction,
                             step.damping,
@@ -716,7 +817,7 @@ impl<'a> Driver<'a> {
             // An intentional extrapolation is not evidence of a reversal.
             let movement = trial.residual;
             let comparison = compare_steps(
-                &previous_direction,
+                &history.direction,
                 &step.model.direction,
                 cfg.spline.solver_tol,
             );
@@ -733,90 +834,88 @@ impl<'a> Driver<'a> {
             // Only return an unfinished fit when the entire support is
             // binding. Other payments can still move above the noise floor.
             // Polish must recertify the reduced support before publication.
-            if accepted && trust.accepted.is_some() && pruning {
-                let old = step.current.carry();
-                let new = trial.candidate.surface.carry();
-                if let DividendMode::Debias(support) = mode {
-                    if support_at_floor(support, old, new) {
-                        return Ok(trial.candidate);
-                    }
-                }
+            if accepted
+                && trust.accepted.is_some()
+                && pruning
+                && pruned_support_at_floor(
+                    mode,
+                    step.current.carry(),
+                    trial.candidate.surface.carry(),
+                )
+            {
+                return Ok(trial.candidate);
             }
             let direction = step.model.direction;
-            let scaled = trust.scaled;
-            let damping = trust.damping;
-            // Avoid expanding into a reversal near the tree's exercise boundary.
-            let reversal =
-                accepted && !bracketed && damping <= 1e-6 && opposite && movement > 2. * prev_move;
-            if reversal && trust.rejected == 0 && prev_move < 10. * tol {
-                let floor = if large_chain { 0.0001 } else { 1e-6 };
-                trust.floor = trust.floor.max(2. * damping).max(floor);
-            }
-            let mut dampen = reversal && prev_move >= 10. * tol;
-            dampen |= accepted && !bracketed && reversed && opposite;
-            if accepted {
-                prev_move = movement;
-                previous_direction = direction;
-                previous_damping = small.then_some(damping);
-            }
-            reversed = accepted && opposite;
-
-            let after_rejections = accepted && trust.rejected >= 2;
-            let stalled = after_rejections
-                && large_chain
-                && trial.residual > best * 0.9
-                && trial.gradient < tol * n.sqrt();
-            let cautious = after_rejections
-                && (large_chain && trial.predicted >= 0. || trial.change > 0.25 * trial.predicted);
-            if after_rejections {
-                best = best.min(trial.residual);
-            }
-            let precondition = !self.contrast.is_empty()
-                && !trust.scaled
-                && trust.rejected >= 3
-                && trial.residual < tol
-                && trial.gradient >= tol * n.sqrt();
-            if stalled {
-                trust.floor = trust.floor.max(2. * damping);
-            }
-            trust.consider(trial, tol, n);
-            if opposite {
-                trust.restore_floor();
-            }
-            if dampen {
-                trust.dampen();
-            }
-            if cautious {
-                let factor = if large_chain { 0.8 } else { 0.9 };
-                trust.damping = trust.damping.max(factor * damping);
-            }
-            if trust.checked >= 2 && converged {
-                return trust.finish();
-            }
-            // Scalar damping can shrink steps below tolerance while high-weight
-            // quotes still carry a large KKT gradient. If even that small step
-            // was rejected on the pilot pass, restart in the scaled metric
-            // before spending the remaining budget on the same exercise policy.
-            if precondition {
-                if !accepted && initial.is_none() {
-                    break;
-                }
-                trust.scaled = true;
-                trust.damping = 0.001;
-                trust.floor = Trust::NORMAL_FLOOR;
-                trust.rejected = 0;
-                prev_move = f64::INFINITY;
-                best = f64::INFINITY;
-            }
-            if trust.scaled != scaled || (!accepted && comparison.is_none()) {
-                previous_direction.clear();
-                previous_damping = None;
-                reversed = false;
+            let summary = TrialSummary {
+                movement,
+                accepted,
+                bracketed,
+                converged,
+                small_damping: small.then_some(trust.damping),
+                alignment: match comparison {
+                    None => StepAlignment::Incomparable,
+                    Some((true, _)) => StepAlignment::Opposite,
+                    Some((false, _)) => StepAlignment::Aligned,
+                },
+            };
+            match self.update_trust(&start, &mut trust, &mut history, trial, direction, summary) {
+                StageStep::Continue => {}
+                StageStep::Finish => return trust.finish(),
+                StageStep::Break => break,
             }
         }
         bail!(UnfoldError::solver_failure(
             "American spot SQP did not converge"
         ))
+    }
+}
+
+enum StageStep {
+    Continue,
+    Finish,
+    Break,
+}
+
+#[derive(Clone, Copy)]
+enum StepAlignment {
+    Aligned,
+    Opposite,
+    Incomparable,
+}
+
+struct TrialSummary {
+    movement: f64,
+    accepted: bool,
+    bracketed: bool,
+    converged: bool,
+    small_damping: Option<f64>,
+    alignment: StepAlignment,
+}
+
+struct StepHistory {
+    best: f64,
+    prev_move: f64,
+    direction: Vec<(f64, f64)>,
+    damping: Option<f64>,
+    reversed: bool,
+}
+
+impl StepHistory {
+    fn new() -> Self {
+        Self {
+            best: f64::INFINITY,
+            prev_move: f64::INFINITY,
+            direction: Vec::new(),
+            damping: None,
+            reversed: false,
+        }
+    }
+}
+
+fn pruned_support_at_floor(mode: DividendMode<'_>, old: &CarryCurve, new: &CarryCurve) -> bool {
+    match mode {
+        DividendMode::Debias(support) => support_at_floor(support, old, new),
+        DividendMode::Select { .. } => false,
     }
 }
 
