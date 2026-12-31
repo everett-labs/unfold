@@ -21,6 +21,7 @@ use std::result;
 
 use exn::bail;
 
+use crate::black::DeltaBasis;
 use crate::black::black_forward_delta;
 use crate::black::black_otm_price_at_fixed_d1;
 use crate::black::erfcx;
@@ -36,19 +37,6 @@ use crate::expiry::Source;
 use crate::spline_qp::Curve;
 use crate::spline_qp::Surface;
 use crate::validation::positive;
-
-/// Basis for Delta queries, Black Greeks, and sticky-moneyness surface Greeks.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, serde::Serialize, serde::Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum DeltaBasis {
-    /// Undiscounted Black-76 forward basis (multiplier 1) for all contracts.
-    #[default]
-    Forward,
-    /// D(T) for upfront linear, one for futures-style margin. Unavailable for inverse.
-    DiscountedForward,
-    /// Continuous-yield spot delta with multiplier A(T) / S0, only for linear spot.
-    Spot,
-}
 
 /// One resolved smile point in Delta coordinates.
 #[derive(Debug, Clone, Copy, PartialEq, serde::Serialize)]
