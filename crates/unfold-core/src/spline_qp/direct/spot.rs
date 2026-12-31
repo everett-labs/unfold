@@ -21,7 +21,6 @@ use crate::carry::MIN_PUBLISHED_DIVIDEND_RATIO;
 use crate::chain::OptionKind;
 use crate::chain::PreparedChain;
 use crate::chain::ResolvedQuoteSelection;
-use crate::engine::FitConfig;
 use crate::error::ErrorKind::SolverFailure;
 use crate::error::Result;
 use crate::error::UnfoldError;
@@ -33,6 +32,7 @@ use crate::spline_qp::direct::Accepted;
 use crate::spline_qp::direct::CashPolicy;
 use crate::spline_qp::direct::CutStatus;
 use crate::spline_qp::direct::DIVIDEND_FLOOR_TOL;
+use crate::spline_qp::direct::DirectConfig;
 use crate::spline_qp::direct::DividendMode;
 use crate::spline_qp::direct::DynamicWeights;
 use crate::spline_qp::direct::SpotMode;
@@ -65,7 +65,7 @@ use crate::statistics::median;
 pub(super) fn fit(
     chain: &PreparedChain<'_>,
     raw: &CarryCurve,
-    cfg: &FitConfig,
+    cfg: &DirectConfig,
     selection: &[ResolvedQuoteSelection],
     bounds: &[(f64, f64)],
     anchor: Option<&Surface>,
@@ -135,7 +135,7 @@ enum Start<'a> {
 struct Driver<'a> {
     probe: Probe<'a>,
     pilot: Surface,
-    cfg: &'a FitConfig,
+    cfg: &'a DirectConfig,
     selection: &'a [ResolvedQuoteSelection],
     bounds: &'a [(f64, f64)],
     anchor: Option<&'a Surface>,
@@ -152,7 +152,7 @@ struct Driver<'a> {
 impl<'a> Driver<'a> {
     fn new(
         chain: &'a PreparedChain<'a>,
-        cfg: &'a FitConfig,
+        cfg: &'a DirectConfig,
         selection: &'a [ResolvedQuoteSelection],
         seed: &'a Seed,
         bounds: &'a [(f64, f64)],

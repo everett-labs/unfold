@@ -19,6 +19,7 @@ mod step;
 
 use exn::bail;
 
+use crate::american::AmericanConfig;
 use crate::american::TerminalPrices;
 use crate::american::validate_trace;
 use crate::audit::audit_american_calendar;
@@ -29,9 +30,9 @@ use crate::chain::DeliveryGroup;
 use crate::chain::DeliveryGroupId;
 use crate::chain::PreparedChain;
 use crate::chain::PreparedRateCurve;
+use crate::chain::QuoteSelection;
 use crate::chain::RATE_DEADBAND;
 use crate::chain::ResolvedQuoteSelection;
-use crate::engine::FitConfig;
 use crate::error::ErrorKind::SolverFailure;
 use crate::error::Result;
 use crate::error::UnfoldError;
@@ -51,6 +52,14 @@ pub(super) use crate::spline_qp::direct::book::contrast;
 pub(crate) use crate::spline_qp::direct::book::contrast_scores;
 pub(crate) use crate::spline_qp::direct::book::prepare;
 pub(crate) use crate::spline_qp::direct::seed::supported_term;
+
+#[derive(Clone, Default)]
+pub(crate) struct DirectConfig {
+    pub quote_selection: QuoteSelection,
+    pub carry: CarryConfig,
+    pub american: AmericanConfig,
+    pub spline: SplineConfig,
+}
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub(crate) enum CashPolicy {
@@ -208,7 +217,7 @@ pub(crate) fn fit(
     listed: &PreparedChain<'_>,
     chain: &PreparedChain<'_>,
     raw: &CarryCurve,
-    cfg: &FitConfig,
+    cfg: &DirectConfig,
     selection: &[ResolvedQuoteSelection],
     anchor: Option<&Surface>,
     cash_policy: CashPolicy,
@@ -287,7 +296,7 @@ struct DeliverySolver<'a> {
     listed: &'a PreparedChain<'a>,
     chain: &'a PreparedChain<'a>,
     raw: &'a CarryCurve,
-    cfg: &'a FitConfig,
+    cfg: &'a DirectConfig,
     selection: &'a [ResolvedQuoteSelection],
     anchor: Option<&'a Surface>,
     initial_bounds: &'a [(f64, f64)],
@@ -393,7 +402,7 @@ impl DeliverySolver<'_> {
         self.solve_group_with(group, &remaining, fixed_curve_shift, spent)
     }
 
-    fn remaining_config(&self, group: &DeliveryGroup, spent: usize) -> Result<FitConfig> {
+    fn remaining_config(&self, group: &DeliveryGroup, spent: usize) -> Result<DirectConfig> {
         let mut remaining = self.cfg.clone();
         remaining.american.max_iterations -= spent;
         if remaining.american.max_iterations < 2 {
@@ -408,7 +417,7 @@ impl DeliverySolver<'_> {
     fn solve_group_with(
         &mut self,
         group: &DeliveryGroup,
-        remaining: &FitConfig,
+        remaining: &DirectConfig,
         fixed_curve_shift: Option<f64>,
         spent: usize,
     ) -> Result<(SolvedDelivery, Vec<SolvedDiscount>)> {
@@ -617,7 +626,7 @@ struct BlockOptions<'a> {
 
 struct FuturesBlock<'a> {
     probe: Probe<'a>,
-    cfg: &'a FitConfig,
+    cfg: &'a DirectConfig,
     selection: &'a [ResolvedQuoteSelection],
     bounds: Vec<(f64, f64)>,
     options: BlockOptions<'a>,
@@ -630,7 +639,7 @@ struct FuturesBlock<'a> {
 impl<'a> FuturesBlock<'a> {
     fn new(
         probe: Probe<'a>,
-        cfg: &'a FitConfig,
+        cfg: &'a DirectConfig,
         selection: &'a [ResolvedQuoteSelection],
         mut bounds: Vec<(f64, f64)>,
         options: BlockOptions<'a>,
@@ -788,7 +797,7 @@ impl<'a> FuturesBlock<'a> {
 fn pin_unpaired_published_discounts(
     chain: &PreparedChain<'_>,
     initial_discounts: &[f64],
-    cfg: &FitConfig,
+    cfg: &DirectConfig,
     fixed_curve_shift: Option<f64>,
     bounds: &mut [(f64, f64)],
 ) {

@@ -51,9 +51,9 @@ fn spot_book(spot: f64, wings: [Vec<Quote>; 2]) -> OptionChain {
 fn assert_reference(data: &OptionChain, expected: Option<f64>) -> Result<()> {
     let chain = data.prepare()?;
     for quote_selection in [All, OtmOnly] {
-        let cfg = FitConfig {
+        let cfg = DirectConfig {
             quote_selection,
-            ..FitConfig::default()
+            ..DirectConfig::default()
         };
         let (book, _) = prepare(&chain, &cfg)?;
         assert_eq!(book.spot_ref, expected, "{quote_selection:?} {data:?}");
@@ -150,7 +150,7 @@ fn synchronized_spot_survives_front_cash_yield_and_rate_changes() -> Result<()> 
         chain_at_rate(&times, 0.08, &[], 0.04),
         chain_at_rate(&times, 0., &[], -0.02),
     ] {
-        let mut cfg = FitConfig::default();
+        let mut cfg = DirectConfig::default();
         cfg.carry.allow_negative_rates = true;
         let chain = data.prepare()?;
         let (book, _) = prepare(&chain, &cfg)?;
@@ -199,7 +199,7 @@ fn screen_only_drops_bids_strictly_above_two_buffered_bounds() -> Result<()> {
         quotes.extend(asks.iter().map(|&(k, a)| Quote::ask_only(Call, k, a)));
         let data = input(Upfront, 0.125, quotes);
         let chain = data.prepare()?;
-        let mut cfg = FitConfig::default();
+        let mut cfg = DirectConfig::default();
         cfg.carry.allow_negative_rates = negative;
         let (book, _) = prepare(&chain, &cfg)?;
         assert_eq!(chain.rows[0].bid.unwrap().value(), bid);
@@ -229,9 +229,9 @@ fn screen_only_drops_bids_strictly_above_two_buffered_bounds() -> Result<()> {
 
 #[test]
 fn only_a_tradable_pair_admits_the_itm_ask_for_otm_screening() -> Result<()> {
-    let cfg = FitConfig {
+    let cfg = DirectConfig {
         quote_selection: OtmOnly,
-        ..FitConfig::default()
+        ..DirectConfig::default()
     };
     for (put, survives) in [
         (Quote::ask_only(Put, 99., 3.), true),
@@ -272,7 +272,7 @@ fn spot_screening_is_invariant_to_quote_order() -> Result<()> {
         Quote::call(102., 2., 2.02),
         Quote::put(102., 4., 4.02),
     ];
-    let cfg = FitConfig::default();
+    let cfg = DirectConfig::default();
     let run = |quotes: Vec<Quote>| -> Result<Vec<_>> {
         let mut data = OptionChain::new(
             ContractSpec::linear_spot(American),
@@ -367,9 +367,9 @@ fn adjacent_misses_retain_relative_weight_even_when_tick_ratios_overflow() -> Re
 #[test]
 fn parity_only_penalizes_the_rich_leg_outside_three_scales() -> Result<()> {
     let quotes = vec![Quote::call(100., 3.95, 4.05)];
-    let cfg = FitConfig {
+    let cfg = crate::FitConfig {
         quote_selection: crate::QuoteSelection::All,
-        ..FitConfig::default()
+        ..crate::FitConfig::default()
     };
     let pilot = crate::unfold_with(&input(Upfront, 0.01, quotes), &cfg)?.surface;
     let pricer = pilot.expiry(0).unwrap().pricer();
@@ -556,7 +556,7 @@ fn one_sided_penny_asks_are_screened_without_dropping_paired_bids() -> Result<()
     let mut poisoned_quotes = base_quotes;
     poisoned_quotes.push(Quote::ask_only(Call, 94.0, 0.01));
     poisoned_quotes.push(Quote::ask_only(Call, 102.0, 0.01));
-    let cfg = FitConfig::default();
+    let cfg = DirectConfig::default();
     for reverse in [false, true] {
         let mut quotes = poisoned_quotes.clone();
         if reverse {

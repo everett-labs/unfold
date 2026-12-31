@@ -24,14 +24,13 @@ use crate::chain::PreparedChain;
 use crate::chain::QuoteSelection;
 use crate::chain::Row;
 use crate::chain::StrikePair;
-use crate::engine::FitConfig;
 use crate::error::Result;
 use crate::prices::EuropeanCall;
 use crate::prices::RawPrice;
 use crate::spline_qp::LOGNORMAL;
 use crate::spline_qp::SplineConfig;
 use crate::spline_qp::Surface;
-use crate::spline_qp::direct::step::pilot_support;
+use crate::spline_qp::direct::DirectConfig;
 use crate::spline_qp::qp::Qp;
 use crate::spline_qp::qp::Row as QpRow;
 use crate::spline_qp::quotes::ExpiryObservations;
@@ -47,6 +46,23 @@ use crate::statistics::median;
 
 // Allow for small timing differences between feeds when two ticks are tiny relative to spot.
 const EXERCISE_REFUTATION_REL_TOL: f64 = 2e-4;
+
+// Effective precision before the first tree is available. A pair
+// contributes continuously, including fractional information from wide books.
+pub(super) fn precision(chain: &PreparedChain<'_>, j: usize) -> f64 {
+    chain.pairs[j]
+        .iter()
+        .filter_map(|p| {
+            let (c, y) = (&chain.rows[p.call], &chain.rows[p.put]);
+            let width = c.raw_spread()?.width() + y.raw_spread()?.width();
+            Some(1. / (1. + (width / (c.tick + y.tick)).powi(2)))
+        })
+        .sum()
+}
+
+pub(super) fn pilot_support(unit: f64, base: &CarryCurve) -> f64 {
+    (2. - base.s0 * 1e-4 / unit).clamp(0., 1.)
+}
 
 pub(super) fn selected_min_tick(chain: &PreparedChain<'_>, selected: &[bool]) -> f64 {
     (0..chain.rows.len())
@@ -95,7 +111,7 @@ fn exercise_refutes(chain: &PreparedChain<'_>, spot: f64) -> bool {
 
 pub(crate) fn prepare<'a>(
     chain: &'a PreparedChain<'a>,
-    cfg: &FitConfig,
+    cfg: &DirectConfig,
 ) -> Result<(Cow<'a, PreparedChain<'a>>, CarryCurve)> {
     if chain.spec.is_futures_style_margin() {
         let carry = CarryCurve::direct_seed(chain, &cfg.carry, false, None)?;
@@ -957,8 +973,8 @@ pub(super) fn standalone_smoothing(
         }
         let noise = base_noise / screen.sqrt();
         let to_call = |p: RawPrice| {
-            RawPrice::new(p.value() - eep)
-                .pilot_call(r.kind, scale, x)
+            r.kind
+                .pilot_call(RawPrice::new(p.value() - eep), scale, x)
                 .to_contract_call(scale)
         };
         stripped.push(Stripped {

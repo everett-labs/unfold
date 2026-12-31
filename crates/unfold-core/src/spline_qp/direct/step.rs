@@ -55,6 +55,8 @@ use crate::spline_qp::direct::SpotPhase;
 use crate::spline_qp::direct::Step;
 use crate::spline_qp::direct::book::dynamic_expiry_weights;
 use crate::spline_qp::direct::book::effective_min_tick;
+use crate::spline_qp::direct::book::pilot_support;
+use crate::spline_qp::direct::book::precision;
 use crate::spline_qp::direct::book::reliable_min_tick;
 use crate::spline_qp::direct::seed::SpotAnchor;
 use crate::spline_qp::direct::seed::supported_term;
@@ -195,19 +197,6 @@ pub(super) fn huber(r: f64) -> f64 {
     if a <= 1. { 0.5 * a * a } else { a - 0.5 }
 }
 
-// Effective precision before the first tree is available. A pair
-// contributes continuously, including fractional information from wide books.
-pub(super) fn precision(chain: &PreparedChain<'_>, j: usize) -> f64 {
-    chain.pairs[j]
-        .iter()
-        .filter_map(|p| {
-            let (c, y) = (&chain.rows[p.call], &chain.rows[p.put]);
-            let width = c.raw_spread()?.width() + y.raw_spread()?.width();
-            Some(1. / (1. + (width / (c.tick + y.tick)).powi(2)))
-        })
-        .sum()
-}
-
 impl SpotAnchor {
     fn penalty(self) -> Option<f64> {
         match self {
@@ -216,10 +205,6 @@ impl SpotAnchor {
             Self::Unanchored => Some(1e-4),
         }
     }
-}
-
-pub(super) fn pilot_support(unit: f64, base: &CarryCurve) -> f64 {
-    (2. - base.s0 * 1e-4 / unit).clamp(0., 1.)
 }
 
 // Use midpoint information on tight books and transfer influence

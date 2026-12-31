@@ -59,7 +59,7 @@ fn delivery_carry<const N: usize>(
         .zip(discounts)
         .map(|(t, d)| {
             let mut row = tangent::row(t, forward, d, None, None);
-            row.delivery = Some("A".into());
+            row.delivery = Some("A");
             row
         })
         .collect::<Vec<_>>();

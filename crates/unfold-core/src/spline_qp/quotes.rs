@@ -381,7 +381,7 @@ pub(super) fn observations(
                     }
                     let evidence = ContinuationEvidence::new(row, floor.as_ref());
                     let target = |price: RawPrice| {
-                        price.pilot_call(row.kind, scale, x).to_contract_call(scale)
+                        row.kind.pilot_call(price, scale, x).to_contract_call(scale)
                     };
                     let bid = evidence.bid.map(target);
                     let ask = evidence.ask.map(target);

@@ -20,7 +20,6 @@ use super::*;
 use crate::ContractSpec;
 use crate::ErrorKind::SolverFailure;
 use crate::ExpiryQuotes;
-use crate::FitConfig;
 use crate::OptionChain;
 use crate::Quote;
 use crate::carry::CarryConfig;
@@ -30,6 +29,7 @@ use crate::spline_qp::Probe;
 use crate::spline_qp::direct::CalendarLimit;
 use crate::spline_qp::direct::CashPolicy;
 use crate::spline_qp::direct::CutStatus;
+use crate::spline_qp::direct::DirectConfig;
 use crate::spline_qp::direct::DirectFit;
 use crate::spline_qp::direct::Trial;
 use crate::spline_qp::direct::Trust;
@@ -388,7 +388,7 @@ enum StepCase {
 
 fn futures_step<'a>(
     probe: &'a Probe<'a>,
-    cfg: &'a FitConfig,
+    cfg: &'a DirectConfig,
     current: &'a Surface,
     bounds: &'a [(f64, f64)],
     selected: &'a [bool],
@@ -440,7 +440,7 @@ fn line_search_checks_repriced_gain_and_full_step_convergence() -> crate::Result
     let mut input = calendar_book();
     input.expiries.truncate(1);
     let chain = input.prepare()?;
-    let cfg = FitConfig::default();
+    let cfg = DirectConfig::default();
     let base = estimate_carry(&chain, &cfg.carry)?;
     let selection = [ResolvedQuoteSelection::All];
     let probe = Probe::fit(&chain, &base, All, &cfg.spline, &selection)?;
@@ -564,7 +564,7 @@ fn single_comparable_delivery_tracks_the_trial_forward_on_both_sides_of_the_seed
     // The tick is large enough that the forward sets the tolerance cap.
     input.tick = 0.02;
     let chain = input.prepare()?;
-    let cfg = FitConfig::default();
+    let cfg = DirectConfig::default();
     let base = estimate_carry(&chain, &cfg.carry)?;
     let selection = [ResolvedQuoteSelection::All; 2];
     let probe = Probe::fit(
@@ -620,7 +620,7 @@ fn futures_calendar_moves_both_legs_with_one_forward() -> crate::Result<()> {
     let input = calendar_book();
     let spec = input.spec;
     let chain = input.prepare()?;
-    let cfg = FitConfig::default();
+    let cfg = DirectConfig::default();
     let base = estimate_carry(&chain, &cfg.carry)?;
     let carry = base.trial(&chain, base.s0, vec![100.; 2], vec![1.; 2], vec![])?;
     let selection = [ResolvedQuoteSelection::All; 2];
@@ -803,7 +803,7 @@ fn check_step(case: StepCase) -> Result<()> {
     expiry.public_forward = Some(100.);
     let input = OptionChain::new(spec, 0.01, vec![expiry]);
     let chain = input.prepare()?;
-    let mut cfg = FitConfig::default();
+    let mut cfg = DirectConfig::default();
     cfg.spline.noise_floor_vp = 0.;
     let carry = estimate_carry(&chain, &cfg.carry)?;
     let policy = QuoteSelection::OtmOnly;
@@ -1078,7 +1078,7 @@ fn rate_prior_predicted_and_verified_merit_match_huber_deadband() -> Result<()> 
         let mut input = OptionChain::new(spec, 0.01, expiries.clone());
         input.rate_curve = rate_curve;
         let chain = input.prepare()?;
-        let mut cfg = FitConfig::default();
+        let mut cfg = DirectConfig::default();
         cfg.spline.noise_floor_vp = 0.;
         let carry = estimate_carry(&chain, &cfg.carry)?;
         let at_d = times.iter().map(|&t| (-true_rate * t).exp()).collect();
@@ -1361,7 +1361,7 @@ fn single_expiry_funding_prior_freeze_preserves_potential_and_converges() -> Res
     // FundingPrior restores exact conservation (`== 0`) and matches the QP
     // funding objective delta.
     let chain = input.prepare()?;
-    let cfg = FitConfig {
+    let cfg = DirectConfig {
         quote_selection: QuoteSelection::OtmOnly,
         ..Default::default()
     };

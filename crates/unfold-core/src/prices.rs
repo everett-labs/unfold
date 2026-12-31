@@ -14,8 +14,6 @@
 
 //! Contract prices and normalized call coordinates for calibration.
 
-use crate::chain::OptionKind;
-
 #[derive(Clone, Copy)]
 pub(crate) struct ExercisePremium(f64);
 
@@ -39,15 +37,6 @@ impl RawPrice {
 
     pub fn value(self) -> f64 {
         self.0
-    }
-
-    /// The preliminary curve uses raw prices as European proxies.
-    /// Convert puts by put-call parity c - p = 1 - x.
-    pub fn pilot_call(self, kind: OptionKind, scale: f64, x: f64) -> NormalizedCall {
-        NormalizedCall(match kind {
-            OptionKind::Call => self.0 / scale,
-            OptionKind::Put => self.0 / scale + (1.0 - x),
-        })
     }
 }
 

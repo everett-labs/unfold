@@ -59,7 +59,7 @@ fn only_a_damping_limited_step_releases_a_binding_floor() {
 
 fn fit_book(
     chain: &PreparedChain<'_>,
-    cfg: &FitConfig,
+    cfg: &DirectConfig,
 ) -> Result<(CarryCurve, Surface, TerminalPrices)> {
     let (book, raw) = book::prepare(chain, cfg)?;
     let selection = vec![ResolvedQuoteSelection::OtmOnly; chain.expiries.len()];
@@ -67,8 +67,8 @@ fn fit_book(
     Ok((raw, solved.surface, solved.cache))
 }
 
-fn otm() -> FitConfig {
-    FitConfig {
+fn otm() -> DirectConfig {
+    DirectConfig {
         quote_selection: crate::QuoteSelection::OtmOnly,
         ..Default::default()
     }
