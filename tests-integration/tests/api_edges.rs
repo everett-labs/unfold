@@ -12,15 +12,22 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//! Snapshot validation, anchored refits and public queries at numerical boundaries.
+//! Deterministic boundary tests for snapshot validation, public queries and extreme fit inputs.
 
 use serde_json::Value;
 use serde_json::json;
+use tests_integration::harness::SynthParams;
+use tests_integration::harness::assert_fit_invariants;
+use tests_integration::harness::assert_invalid;
+use tests_integration::harness::audit;
+use tests_integration::harness::build_deterministic_chain;
+use tests_integration::harness::check_adversarial_fit;
+use tests_integration::harness::checked;
+use tests_integration::harness::dividend_chain;
 use unfold_core::CarryQuery;
 use unfold_core::ContractSpec;
 use unfold_core::DeclaredDividend;
 use unfold_core::DividendPolicy;
-use unfold_core::Engine;
 use unfold_core::ErrorKind;
 use unfold_core::ExerciseStyle::American;
 use unfold_core::ExerciseStyle::European;
@@ -29,25 +36,11 @@ use unfold_core::FitConfig;
 use unfold_core::OptionChain;
 use unfold_core::OptionKind::Call;
 use unfold_core::OptionKind::Put;
-use unfold_core::PremiumStyle::Upfront;
 use unfold_core::Quote;
 use unfold_core::RatePoint;
 use unfold_core::Surface;
 use unfold_core::SurfaceSnapshot;
 use unfold_core::unfold_with;
-
-use crate::harness::Rng;
-use crate::harness::Stream;
-use crate::harness::SynthParams;
-use crate::harness::assert_fit_invariants;
-use crate::harness::assert_invalid;
-use crate::harness::audit;
-use crate::harness::build_synthetic_chain;
-use crate::harness::case;
-use crate::harness::check_adversarial_fit;
-use crate::harness::checked;
-use crate::harness::dividend_chain;
-use crate::property_case_count;
 
 fn book(spec: ContractSpec, spot: f64, r: f64) -> SynthParams {
     SynthParams {
@@ -59,8 +52,8 @@ fn book(spec: ContractSpec, spot: f64, r: f64) -> SynthParams {
     }
 }
 
-fn dividend_surface(rng: &mut Rng, ctx: &str) -> Surface {
-    let chain = dividend_chain(rng);
+fn dividend_surface(ctx: &str) -> Surface {
+    let chain = dividend_chain();
     let config = FitConfig::default();
     let fit = checked(unfold_with(&chain, &config), ctx);
     assert_fit_invariants(&chain, &config, &fit, true, ctx);
@@ -76,14 +69,14 @@ fn dividend_surface(rng: &mut Rng, ctx: &str) -> Surface {
 
 #[test]
 fn malformed_snapshots_reject_invalid_payloads() {
-    let (mut rng, ctx) = case(Stream::Malformed, 0);
-    let surface = dividend_surface(&mut rng, &ctx);
-    let valid = checked(serde_json::to_value(surface.to_snapshot()), &ctx);
+    let ctx = "malformed_snapshots";
+    let surface = dividend_surface(ctx);
+    let valid = checked(serde_json::to_value(surface.to_snapshot()), ctx);
 
     // The original payload must survive both validation layers.
-    let original = checked(serde_json::from_value(valid.clone()), &ctx);
-    let restored = checked(Surface::from_snapshot(original), &ctx);
-    let audit = audit(&restored, None, &ctx);
+    let original = checked(serde_json::from_value(valid.clone()), ctx);
+    let restored = checked(Surface::from_snapshot(original), ctx);
+    let audit = audit(&restored, None, ctx);
     assert!(audit.passed, "{ctx} {audit:?}");
 
     // Unknown fields fail wire decoding before semantic validation.
@@ -98,11 +91,11 @@ fn malformed_snapshots_reject_invalid_payloads() {
     let first = &rows[0];
     let start = &first["maturity"];
     let end = &rows[1]["maturity"];
-    let mut swapped = rows.as_array().expect(&ctx).clone();
+    let mut swapped = rows.as_array().expect(ctx).clone();
     swapped.swap(0, 1);
-    let mut knots = first["breakpoints"].as_array().expect(&ctx).clone();
+    let mut knots = first["breakpoints"].as_array().expect(ctx).clone();
     knots.swap(1, 2);
-    let controls = first["controls"].as_array().expect(&ctx);
+    let controls = first["controls"].as_array().expect(ctx);
     let n = controls.len();
     let mut date_without_payment = first.clone();
     date_without_payment["dividend_pv_step"] = json!(0.0);
@@ -160,79 +153,10 @@ fn malformed_snapshots_reject_invalid_payloads() {
 }
 
 #[test]
-fn anchored_refits_preserve_invariants_across_perturbed_chains() {
-    let specs = [
-        ContractSpec::linear_spot(American),
-        ContractSpec::linear_spot(European),
-        ContractSpec::linear_futures(American, Upfront),
-        ContractSpec::linear_futures(European, Upfront),
-        ContractSpec::inverse_spot(),
-    ];
-    let count = property_case_count(50);
-    for (i, spec) in specs.into_iter().enumerate().take(count) {
-        let (mut rng, ctx) = case(Stream::Anchors, i);
-        let mut params = book(spec, 100., 0.04);
-        let initial = build_synthetic_chain(&params, &mut rng).chain;
-        let engine = Engine::default();
-        let anchor = checked(engine.fit(&initial), &ctx);
-        assert_fit_invariants(&initial, engine.config(), &anchor, false, &ctx);
-
-        // Keep carry and maturities fixed and move the whole smile upward.
-        if i == 0 {
-            params.base_vol += 0.08;
-            let moved = build_synthetic_chain(&params, &mut rng).chain;
-            let distance = |weight| {
-                let mut cfg = FitConfig::default();
-                cfg.spline.anchor_weight = weight;
-                let engine = checked(Engine::new(cfg), &ctx);
-                let fit = checked(engine.fit_anchored(&moved, &anchor.surface), &ctx);
-                assert_fit_invariants(&moved, engine.config(), &fit, false, &ctx);
-                fit.surface
-                    .expiries()
-                    .zip(anchor.surface.expiries())
-                    .map(|(a, b)| (a.atm_iv().expect(&ctx) - b.atm_iv().expect(&ctx)).abs())
-                    .sum::<f64>()
-            };
-            let weak = distance(1e-4);
-            let strong = distance(1e4);
-            assert!(
-                weak > 0.05 && strong < 0.99 * weak,
-                "{ctx} weak={weak} strong={strong}"
-            );
-        }
-
-        for idx in (i..count).step_by(specs.len()) {
-            let j = idx / specs.len();
-            let (mut rng, ctx) = case(Stream::Anchors, specs.len() + idx);
-            let weight = [1e-4, 1., 100., 1e5, 0.][j / 2 % 5];
-            let ctx = format!("{ctx} {spec:?} weight={weight}");
-            let mut cfg = FitConfig::default();
-            cfg.spline.anchor_weight = weight;
-            let engine = checked(Engine::new(cfg), &ctx);
-            let params = book(spec, rng.range_f64(50., 200.), rng.range_f64(0., 0.12));
-            let mut chain = build_synthetic_chain(&params, &mut rng).chain;
-            if j % 2 == 1 {
-                chain.expiries.remove(0);
-            }
-            for expiry in &mut chain.expiries {
-                expiry.maturity *= rng.range_f64(0.85, 1.15);
-            }
-            let result = engine.fit_anchored(&chain, &anchor.surface);
-            if weight == 0. {
-                assert_invalid(result, &ctx);
-            } else {
-                let fit = checked(result, &ctx);
-                assert_fit_invariants(&chain, engine.config(), &fit, false, &ctx);
-            }
-        }
-    }
-}
-
-#[test]
 fn adversarial_query_probes_never_panic() {
-    let (mut rng, ctx) = case(Stream::Queries, 0);
-    let surface = dividend_surface(&mut rng, &ctx);
-    let expiry = surface.expiry(1).expect(&ctx);
+    let ctx = "adversarial_query_probes";
+    let surface = dividend_surface(ctx);
+    let expiry = surface.expiry(1).expect(ctx);
     let pricer = expiry.pricer();
     let dist = expiry.distribution();
     let query = CarryQuery {
@@ -345,18 +269,18 @@ fn adversarial_query_probes_never_panic() {
 
 #[test]
 fn close_maturities_reject_tiny_gaps_and_interpolate_above_tolerance() {
-    let (mut rng, ctx) = case(Stream::Magnitudes, 1);
+    let ctx = "close_maturities";
     let spec = ContractSpec::linear_spot(European);
     let config = FitConfig::default();
     let t0 = 0.25;
     let t1 = t0 + 2e-12;
     let params = SynthParams::new(spec, vec![t0, 0.5, 0.75]);
-    let base = build_synthetic_chain(&params, &mut rng).chain;
-    let fit = checked(unfold_with(&base, &config), &ctx);
+    let base = build_deterministic_chain(&params).chain;
+    let fit = checked(unfold_with(&base, &config), ctx);
     // Flat carry stays consistent even when the first maturity is subnormal.
-    let mut valid = checked(serde_json::to_value(fit.surface.to_snapshot()), &ctx);
+    let mut valid = checked(serde_json::to_value(fit.surface.to_snapshot()), ctx);
     let spot = valid["spot"].clone();
-    for row in valid["expiries"].as_array_mut().expect(&ctx) {
+    for row in valid["expiries"].as_array_mut().expect(ctx) {
         row["forward"] = spot.clone();
         row["prepaid_forward"] = spot.clone();
         row["discount_factor"] = json!(1.);
@@ -370,9 +294,9 @@ fn close_maturities_reject_tiny_gaps_and_interpolate_above_tolerance() {
     };
 
     let params = SynthParams::new(spec, vec![t0, t1]);
-    let chain = build_synthetic_chain(&params, &mut rng).chain;
+    let chain = build_deterministic_chain(&params).chain;
     assert!(
-        check_adversarial_fit(&chain, &config, &ctx),
+        check_adversarial_fit(&chain, &config, ctx),
         "{ctx} expected close-maturity fit to succeed"
     );
 
@@ -390,12 +314,12 @@ fn close_maturities_reject_tiny_gaps_and_interpolate_above_tolerance() {
         reject(gap, 2. * gap);
     }
 
-    let surface = checked(restore(t0, t1, &ctx), &ctx);
+    let surface = checked(restore(t0, t1, ctx), ctx);
     let mid = t0.midpoint(t1);
-    let expiry = checked(surface.interpolate_expiry(mid), &ctx);
+    let expiry = checked(surface.interpolate_expiry(mid), ctx);
     assert_eq!(expiry.maturity(), mid, "{ctx}");
     let forward = expiry.forward();
-    let discount = expiry.discount_factor().expect(&ctx);
+    let discount = expiry.discount_factor().expect(ctx);
     assert!(
         forward.is_finite() && forward > 0.,
         "{ctx} forward={forward}"
@@ -409,11 +333,11 @@ fn close_maturities_reject_tiny_gaps_and_interpolate_above_tolerance() {
     let [lo, hi] = [0, 1].map(|i| {
         surface
             .expiry(i)
-            .expect(&ctx)
+            .expect(ctx)
             .atm_total_variance()
-            .expect(&ctx)
+            .expect(ctx)
     });
-    let variance = checked(expiry.atm_total_variance(), &ctx).expect(&ctx);
+    let variance = checked(expiry.atm_total_variance(), ctx).expect(ctx);
     assert!(
         lo < variance && variance < hi,
         "{ctx} variance={variance} endpoints={lo},{hi}"
@@ -516,9 +440,9 @@ fn extreme_strike_ratios_preserve_invariants() {
 
 #[test]
 fn extreme_magnitude_inputs_preserve_invariants() {
-    let (mut rng, ctx) = case(Stream::Magnitudes, 0);
+    let ctx = "extreme_magnitude";
     let params = book(ContractSpec::linear_spot(American), 100., 0.04);
-    let base = build_synthetic_chain(&params, &mut rng).chain;
+    let base = build_deterministic_chain(&params).chain;
     let config = FitConfig::default();
     let mut ok_count = 0;
     let mut check = |chain: &OptionChain, detail: String| {

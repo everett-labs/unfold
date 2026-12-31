@@ -14,6 +14,7 @@
 
 //! Workspace integration test harness for `unfold-core`.
 
+pub mod harness;
 pub mod snapshot;
 pub mod spot;
 

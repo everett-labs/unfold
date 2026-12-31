@@ -12,14 +12,12 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//! Property tests for adversarial option chains, invariants and API edge cases.
+//! Randomized property tests for adversarial option chains and invariants.
 //!
 //! Set UNFOLD_PROP_CASES to control the case count and UNFOLD_PROP_SEED to
 //! a numeric offset or "random". Replay a failure with its reported numeric offset.
 
-mod api_edges;
 mod contracts_and_tails;
-mod harness;
 mod invariance;
 mod rates_and_dividends;
 mod scale_and_poison;
@@ -30,6 +28,14 @@ use std::env;
 use std::hash::BuildHasher;
 use std::sync::OnceLock;
 use std::time::SystemTime;
+
+use tests_integration::harness::Rng;
+use tests_integration::harness::Stream;
+use tests_integration::harness::case_with_offset;
+
+pub(crate) fn case(stream: Stream, idx: usize) -> (Rng, String) {
+    case_with_offset(stream, idx, property_seed_offset())
+}
 
 fn property_case_count(default: usize) -> usize {
     env::var("UNFOLD_PROP_CASES")

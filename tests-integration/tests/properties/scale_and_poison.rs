@@ -14,6 +14,14 @@
 
 //! Numerical scale, contract conventions and outliers in synthetic quote books.
 
+use tests_integration::harness::Rng;
+use tests_integration::harness::Stream;
+use tests_integration::harness::SynthParams;
+use tests_integration::harness::assert_fit_invariants;
+use tests_integration::harness::assert_invalid;
+use tests_integration::harness::build_synthetic_chain;
+use tests_integration::harness::check_adversarial_fit;
+use tests_integration::harness::checked;
 use unfold_core::ContractSpec;
 use unfold_core::ExerciseStyle::American;
 use unfold_core::ExerciseStyle::European;
@@ -26,15 +34,7 @@ use unfold_core::QuoteSelection;
 use unfold_core::config::CarryConfig;
 use unfold_core::unfold_with;
 
-use crate::harness::Rng;
-use crate::harness::Stream;
-use crate::harness::SynthParams;
-use crate::harness::assert_fit_invariants;
-use crate::harness::assert_invalid;
-use crate::harness::build_synthetic_chain;
-use crate::harness::case;
-use crate::harness::check_adversarial_fit;
-use crate::harness::checked;
+use crate::case;
 use crate::property_case_count;
 
 fn extreme_params(rng: &mut Rng) -> (SynthParams, bool) {
