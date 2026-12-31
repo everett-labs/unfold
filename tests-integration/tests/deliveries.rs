@@ -14,6 +14,8 @@
 
 //! Delivery-level carry, smile and calendar regressions.
 
+use std::f64::consts::TAU;
+
 use approx::assert_abs_diff_eq;
 use approx::assert_abs_diff_ne;
 use tests_integration::TestResult;
@@ -42,7 +44,7 @@ use unfold_core::unfold_with;
 fn expiry(t: f64, atm: f64, delivery: Option<&str>) -> ExpiryQuotes {
     let mut e = ExpiryQuotes::new(t, Vec::new());
     e.delivery = delivery.map(str::to_owned);
-    let variance = std::f64::consts::TAU * (atm / 100.0).powi(2);
+    let variance = TAU * (atm / 100.0).powi(2);
     for k in [94.0, 96.0, 98.0, 100.0, 102.0, 104.0, 106.0] {
         let call = 100.0 * reference_call(k / 100.0, variance);
         let put = call + k - 100.0;

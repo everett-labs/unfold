@@ -14,6 +14,7 @@
 
 //! Surface snapshot serialization, schema validation and round-trip invariants.
 
+use std::collections::HashMap;
 use std::fs;
 
 use serde_json::Value;
@@ -132,7 +133,7 @@ fn check_round_trip(chain: OptionChain, checked: &mut usize) -> TestResult<Value
     assert_eq!(wire["spot"], json!(carry.spot()));
     let rows = wire["expiries"].as_array().unwrap();
     assert_eq!(rows.len(), chain.expiries.len());
-    let mut previous = std::collections::HashMap::new();
+    let mut previous = HashMap::new();
     for (j, e) in surface.expiries().enumerate() {
         let row = &rows[j];
         assert_eq!(row["maturity"], json!(surface.maturities()[j]));
@@ -219,7 +220,7 @@ fn compare(a: &Surface, b: &Surface, chain: &OptionChain) -> TestResult<usize> {
     same!(a.carry(), b.carry(); |c| c.spot(), c.forwards(), c.discount_factors(),
         c.prepaid_forwards(), c.zero_rates(), c.implied_yields(), c.dividends(),
         c.sources(), c.labels(), c.deliveries());
-    let mut previous = std::collections::HashMap::new();
+    let mut previous = HashMap::new();
     if !a.spec().is_futures() && a.carry().spot().is_some() {
         previous.insert(None, 0_f64);
     }

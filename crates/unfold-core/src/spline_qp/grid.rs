@@ -13,12 +13,18 @@
 // limitations under the License.
 
 //! Expiry-local grids with nested joins and ordered tail decay within each delivery.
+use std::f64::consts::FRAC_1_SQRT_2;
+
 use exn::bail;
 
 use super::SplineConfig;
 use super::quotes::ExpiryObservations;
 use super::quotes::LOG_STRIKE_TOLERANCE;
 use super::quotes::Observation;
+use crate::black::black_price;
+use crate::black::erfcx;
+use crate::black::implied_s_from_time_value;
+use crate::carry::CarryCurve;
 use crate::carry::log_price_ratio;
 use crate::chain::DeliverySlice;
 use crate::chain::PreparedChain;
@@ -47,7 +53,7 @@ impl DeliveryGrid {
         group: DeliverySlice<'a, ExpiryObservations>,
         ticks: &'a [f64],
         cfg: &SplineConfig,
-        carry: &crate::carry::CarryCurve,
+        carry: &CarryCurve,
     ) -> Result<impl Iterator<Item = Result<(usize, Grid, f64)>> + use<'a>> {
         // Extend the body only outward with maturity. A later wide expiry
         // must not spend an earlier expiry's knot budget on empty wings.
@@ -303,10 +309,7 @@ fn put_power(expiry: &ExpiryObservations, distance: f64) -> f64 {
         let mut widths = puts
             .iter()
             .map(|&(_, x, put)| {
-                crate::black::implied_s_from_time_value(
-                    x,
-                    put.midpoint().value() / expiry.premium_scale,
-                )
+                implied_s_from_time_value(x, put.midpoint().value() / expiry.premium_scale)
             })
             .filter(|w| w.is_finite() && *w > expiry.width)
             .collect::<Vec<_>>();
@@ -320,7 +323,7 @@ fn put_power(expiry: &ExpiryObservations, distance: f64) -> f64 {
         // than the derivative farther out at the join. Keep the reference
         // if the spreads admit a price ratio at least as steep as Black's.
         let flat = |strike| {
-            crate::black::black_price(
+            black_price(
                 crate::OptionKind::Put,
                 1.,
                 strike,
@@ -505,9 +508,9 @@ pub(super) fn tail_elasticity(k: f64, width: f64) -> f64 {
     }
     // Even with |z| <= 26, the exponential can overflow at z + width.
     let mills = |u: f64| {
-        let x = u * std::f64::consts::FRAC_1_SQRT_2;
+        let x = u * FRAC_1_SQRT_2;
         if x >= 0. {
-            crate::black::erfcx(x)
+            erfcx(x)
         } else {
             (u * u / 2.).exp() * libm::erfc(x)
         }

@@ -18,6 +18,7 @@
 
 pub(crate) mod snapshot;
 
+use std::iter;
 use std::sync::OnceLock;
 
 use super::Curve;
@@ -303,7 +304,7 @@ impl Surface {
             return TreeClock::default();
         }
         let indices = group.expiries();
-        let times = std::iter::once(0.0)
+        let times = iter::once(0.0)
             .chain(indices.iter().map(|&j| self.maturities()[j]))
             .collect::<Vec<_>>();
         // Shared futures include the fixed origin in the monotonicity pass.
@@ -539,8 +540,10 @@ impl Surface {
         curves: Vec<Curve>,
         solver_tol: f64,
     ) -> Self {
+        use crate::carry::estimate_carry;
+
         let input = chain.prepare().unwrap();
-        let carry = crate::carry::estimate_carry(&input, &Default::default()).unwrap();
+        let carry = estimate_carry(&input, &Default::default()).unwrap();
         let slices = curves
             .into_iter()
             .map(|curve| ExpirySpline {
@@ -565,6 +568,7 @@ mod tests {
     use super::super::Basis;
     use super::super::Qp;
     use super::*;
+    use crate::black::normalized_call_from_w;
     use crate::test_support::load_fixture;
 
     #[test]
@@ -595,7 +599,7 @@ mod tests {
         let (times, vars) = surface.atm_var_schedule(2).unwrap();
         let (times, mut expected) = (times.to_vec(), vars.to_vec());
         expected[2] += 0.005;
-        let call = crate::black::normalized_call_from_w(1., expected[2]);
+        let call = normalized_call_from_w(1., expected[2]);
         let shifted = surface.shift_clock(1, NormalizedCall::new(call));
         let (knots, vars) = shifted.atm_var_schedule(2).unwrap();
         assert_eq!(knots, times);

@@ -13,8 +13,12 @@
 // limitations under the License.
 
 use std::env::consts::EXE_SUFFIX;
+use std::ffi::c_int;
 use std::fs;
 use std::io;
+use std::iter;
+#[cfg(unix)]
+use std::os::unix::fs::symlink;
 use std::path::Path;
 use std::path::PathBuf;
 use std::process;
@@ -130,7 +134,7 @@ impl CommandFuzz {
                 assert!(options.workers > 0, "--workers must be positive");
                 assert!(options.rss_limit_mb > 0, "--rss-limit-mb must be positive");
                 assert!(
-                    std::ffi::c_int::try_from(options.rss_limit_mb).is_ok(),
+                    c_int::try_from(options.rss_limit_mb).is_ok(),
                     "--rss-limit-mb exceeds libFuzzer's integer range"
                 );
                 ensure_installed("cargo-fuzz", "cargo-fuzz");
@@ -336,7 +340,7 @@ fn coverage_table(output: &str) -> Option<(String, f64)> {
             .ok()?;
         if line.split_whitespace().next() == Some("TOTAL") {
             rows.sort_by(|(a, _): &(f64, &str), (b, _)| a.total_cmp(b));
-            let table = std::iter::once(header)
+            let table = iter::once(header)
                 .chain(rows.into_iter().map(|(_, line)| line))
                 .chain([line])
                 .collect::<Vec<_>>()
@@ -421,7 +425,7 @@ fn prepare_corpus(dir: &Path) -> io::Result<()> {
         let name = dir.file_name().unwrap().to_string_lossy();
         let initial = dir.with_file_name(format!(".{name}.initial"));
         fs::create_dir_all(&initial)?;
-        std::os::unix::fs::symlink(initial.file_name().unwrap(), dir)
+        symlink(initial.file_name().unwrap(), dir)
     }
     #[cfg(not(unix))]
     fs::create_dir_all(dir)
@@ -478,7 +482,7 @@ fn replace_corpus(dir: &Path, mut new: PendingCorpus) -> io::Result<()> {
     if dir.is_symlink() {
         let old = managed_target(dir)?;
         let link = dir.with_file_name(format!(".{name}.link-{suffix}"));
-        std::os::unix::fs::symlink(new.path.file_name().unwrap(), &link)?;
+        symlink(new.path.file_name().unwrap(), &link)?;
         if let Err(err) = fs::rename(&link, dir) {
             fs::remove_file(link)?;
             return Err(err);
@@ -522,11 +526,13 @@ fn merge(name: &str) {
 
 #[cfg(test)]
 mod tests {
+    use std::env;
+
     use super::*;
 
     #[test]
     fn failed_merge_discards_only_the_pending_directory() {
-        let root = PendingCorpus::create(&std::env::temp_dir().join("fuzz-test")).unwrap();
+        let root = PendingCorpus::create(&env::temp_dir().join("fuzz-test")).unwrap();
         let dir = root.path.join("sample");
         fs::create_dir(&dir).unwrap();
         fs::write(dir.join("original"), b"seed").unwrap();
@@ -547,7 +553,7 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn repairs_missing_managed_directory_and_replaces_link() {
-        let root = PendingCorpus::create(&std::env::temp_dir().join("fuzz-test")).unwrap();
+        let root = PendingCorpus::create(&env::temp_dir().join("fuzz-test")).unwrap();
         let dir = root.path.join("sample");
         prepare_corpus(&dir).unwrap();
         let old = managed_target(&dir).unwrap();
@@ -562,7 +568,7 @@ mod tests {
         assert_eq!(fs::read_dir(&root.path).unwrap().count(), 2);
 
         let other = root.path.join("other");
-        std::os::unix::fs::symlink("unmanaged", &other).unwrap();
+        symlink("unmanaged", &other).unwrap();
         assert!(prepare_corpus(&other).is_err());
         assert!(!root.path.join("unmanaged").exists());
     }

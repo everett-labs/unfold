@@ -14,6 +14,8 @@
 
 //! Spline fitting, pricing, and distribution regressions.
 
+use std::array;
+
 use approx::assert_abs_diff_eq;
 use approx::assert_abs_diff_ne;
 
@@ -40,6 +42,9 @@ use crate::QuoteSelection;
 use crate::Surface;
 use crate::american::TerminalPrices;
 use crate::audit_surface;
+use crate::black::black_price;
+use crate::carry::estimate_carry;
+use crate::prices::NormalizedCall;
 use crate::score_quotes;
 use crate::test_support::load_fixture;
 use crate::unfold;
@@ -478,7 +483,7 @@ fn zero_premium_margined_futures_still_verify_on_the_second_update() -> crate::R
 // of de Boor's triangle. This does not use the production basis recursion,
 // derivative controls, interval lookup or power-series conversion.
 fn de_boor(t: &[f64], prices: &[f64], span: usize, x: f64) -> [f64; 3] {
-    let mut d: [[f64; 3]; 4] = std::array::from_fn(|i| [prices[span + i], 0., 0.]);
+    let mut d: [[f64; 3]; 4] = array::from_fn(|i| [prices[span + i], 0., 0.]);
     for level in 1..=3 {
         for i in (level..=3).rev() {
             let left = t[span + i];
@@ -486,7 +491,7 @@ fn de_boor(t: &[f64], prices: &[f64], span: usize, x: f64) -> [f64; 3] {
             let u = (x - left) / h;
             let a = d[i - 1];
             let b = d[i];
-            d[i] = std::array::from_fn(|k| {
+            d[i] = array::from_fn(|k| {
                 let delta = if k == 0 {
                     0.
                 } else {
@@ -609,7 +614,7 @@ fn exercise_covered_bid_cannot_hide_a_conflicting_ask() -> crate::Result<()> {
             Quote::call(105., 1., 1.02),
         ];
         for k in [85., 90., 100., 110., 115.] {
-            let price = |side| crate::black::black_price(side, 100., k, 0.25, 0.2, 1.);
+            let price = |side| black_price(side, 100., k, 0.25, 0.2, 1.);
             let call = price(Call);
             let put = price(Put);
             quotes.push(Quote::call(k, call - tick, call + tick));
@@ -651,7 +656,7 @@ fn selected_futures(expiries: Vec<ExpiryQuotes>) -> crate::Result<Vec<super::Exp
     );
     let prepared = chain.prepare()?;
     let cfg = FitConfig::default();
-    let carry = crate::carry::estimate_carry(&prepared, &cfg.carry)?;
+    let carry = estimate_carry(&prepared, &cfg.carry)?;
     super::quotes::observations(
         &prepared,
         &carry,
@@ -675,7 +680,7 @@ fn deferred_midpoint_and_ask_losses_match_the_full_problem() -> crate::Result<()
     );
     expiry.public_forward = Some(100.);
     let quotes = selected_futures(vec![expiry])?;
-    let probe = crate::prices::NormalizedCall::new(0.04).to_contract_call(100.);
+    let probe = NormalizedCall::new(0.04).to_contract_call(100.);
     // Start on the midpoint and below the ask. A competing observation
     // then pulls the common price through both loss boundaries.
     // The quadratic pulls with slope 100. The saturated midpoint pushes

@@ -36,6 +36,7 @@ use exn::bail;
 use crate::american::AmericanConfig;
 use crate::american::TerminalPrices;
 use crate::audit::AuditReport;
+use crate::audit::DEFAULT_SHAPE_TOLERANCE;
 use crate::audit::audit_validated;
 use crate::carry::CarryConfig;
 use crate::chain::ContractSpec;
@@ -403,7 +404,7 @@ impl Engine {
             let report = audit_validated(
                 &surface,
                 Some(chain),
-                crate::audit::DEFAULT_SHAPE_TOLERANCE,
+                DEFAULT_SHAPE_TOLERANCE,
                 CalendarPricers::DEFAULT_TOLERANCE,
                 cache.as_mut(),
             )?;
@@ -461,7 +462,7 @@ impl Engine {
         let audit = audit_validated(
             &surface,
             Some(&chain),
-            crate::audit::DEFAULT_SHAPE_TOLERANCE,
+            DEFAULT_SHAPE_TOLERANCE,
             CalendarPricers::DEFAULT_TOLERANCE,
             cache.as_mut(),
         )

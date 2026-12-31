@@ -29,6 +29,8 @@ mod config;
 mod error;
 mod evaluate;
 
+use std::ops::Bound;
+
 pub use carry::CarryCurve;
 pub use carry::CarryPoint;
 pub use carry::CarrySource;
@@ -230,17 +232,14 @@ impl Coordinate {
 }
 
 /// Convert optional strike prices to inclusive range bounds.
-pub fn strike_bounds(
-    low: Option<f64>,
-    high: Option<f64>,
-) -> (std::ops::Bound<f64>, std::ops::Bound<f64>) {
+pub fn strike_bounds(low: Option<f64>, high: Option<f64>) -> (Bound<f64>, Bound<f64>) {
     bounds(low, high)
 }
 
 /// Binding endpoints are inclusive when supplied.
-fn bounds(low: Option<f64>, high: Option<f64>) -> (std::ops::Bound<f64>, std::ops::Bound<f64>) {
-    use std::ops::Bound::Included;
-    use std::ops::Bound::Unbounded;
+fn bounds(low: Option<f64>, high: Option<f64>) -> (Bound<f64>, Bound<f64>) {
+    use Bound::Included;
+    use Bound::Unbounded;
     (
         low.map_or(Unbounded, Included),
         high.map_or(Unbounded, Included),

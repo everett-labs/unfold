@@ -23,8 +23,11 @@ use crate::carry::CarryCurve;
 use crate::chain::OptionKind;
 use crate::chain::PreparedChain;
 use crate::chain::Row;
+use crate::chain::StrikePair;
 use crate::engine::FitConfig;
 use crate::error::Result;
+use crate::prices::EuropeanCall;
+use crate::prices::RawPrice;
 use crate::spline_qp::LOGNORMAL;
 use crate::spline_qp::SplineConfig;
 use crate::spline_qp::Surface;
@@ -265,7 +268,7 @@ fn impossible_bid<'a>(r: &Row, others: impl Iterator<Item = &'a Row>, max_d: f64
 
 #[derive(Clone, Copy)]
 pub(super) struct Parity {
-    pub pair: crate::chain::StrikePair,
+    pub pair: StrikePair,
     pub y: f64,
     pub width: f64,
     pub tick: f64,
@@ -818,9 +821,9 @@ pub(super) fn reliability(
 
 struct Stripped {
     x: f64,
-    bid: Option<crate::prices::EuropeanCall>,
-    ask: Option<crate::prices::EuropeanCall>,
-    midpoint: Option<crate::prices::EuropeanCall>,
+    bid: Option<EuropeanCall>,
+    ask: Option<EuropeanCall>,
+    midpoint: Option<EuropeanCall>,
     noise: f64,
     has_spread: bool,
     tick: f64,
@@ -886,8 +889,8 @@ pub(super) fn standalone_smoothing(
             continue;
         }
         let noise = base_noise / screen.sqrt();
-        let to_call = |p: crate::prices::RawPrice| {
-            crate::prices::RawPrice::new(p.value() - eep)
+        let to_call = |p: RawPrice| {
+            RawPrice::new(p.value() - eep)
                 .pilot_call(r.kind, scale, x)
                 .to_contract_call(scale)
         };

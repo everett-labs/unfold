@@ -12,10 +12,13 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+use std::f64::consts::E;
+
 use approx::assert_abs_diff_eq;
 use approx::assert_relative_eq;
 
 use super::*;
+use crate::black::normalized_call_from_w;
 use crate::engine::SolverStatus;
 
 fn single_span(piece: [f64; 4], put: f64, call: f64, power: f64, rate: f64) -> Curve {
@@ -80,7 +83,7 @@ fn outer_joins_compare_premiums_even_when_polynomials_are_ordered() {
     let late =
         |put, call| Curve::from_pieces(vec![0.25, 2.], vec![[1., 0., 0., 0.]], put, call, 2., 1.);
     let left = 0.125 / 8.;
-    let right = 0.125 / std::f64::consts::E;
+    let right = 0.125 / E;
     assert!(violations(&early, &late(left, right), 1e-15).is_empty());
     let cuts = violations(&early, &late(0., 0.), 0.);
     assert_eq!(cuts.len(), 2);
@@ -109,7 +112,7 @@ fn signed_roundoff_in_outer_tails_preserves_the_true_maximum() {
     assert_eq!(cuts.len(), 1, "{cuts:?}");
     assert_relative_eq!(
         cuts[0].1,
-        -residual * f64::EPSILON / std::f64::consts::E,
+        -residual * f64::EPSILON / E,
         max_relative = 1e-12
     );
 }
@@ -241,7 +244,7 @@ fn narrow_mixed_span_resolves_decay_before_rounding_the_strike() {
     // The early call is -exp(-2u), tangent to the late line at u=1/2.
     let h = 3. * f64::EPSILON;
     let early = single_span([0.; 4], 0., -1., 2., 2. / h);
-    let slope = 2. / std::f64::consts::E;
+    let slope = 2. / E;
     let late = |shift| {
         Curve::from_pieces(
             vec![0.5, 1.5, 1.5 + h],
@@ -341,7 +344,7 @@ fn wing_guide_enforces_outer_floor_only_when_wing_is_quoted() -> crate::Result<(
         // Push outer right-wing call price down to test whether the
         // advisory outer lower-bound deficit prevents a density cliff to zero.
         let x_mid = (1.5 * w).exp();
-        let c_mid = crate::black::normalized_call_from_w(x_mid, w * w);
+        let c_mid = normalized_call_from_w(x_mid, w * w);
         qp.penalty((basis.call(x_mid) - Row::constant(c_mid)) * 1e3, 1.0);
         qp.penalty(basis.call(*knots.last().unwrap()) * 1e4, 1.0);
         let (sol, _) = qp.solve(1e-10)?;
@@ -401,7 +404,7 @@ fn wing_guide_yields_to_hard_calendar_cut_without_infeasibility() -> crate::Resu
     // floor (`outer >= inner * r_min`) conflicts with this bound and goes
     // PrimalInfeasible, whereas the advisory inequality yields cleanly.
     let x_edge = (2.4 * w).exp();
-    let c_edge = crate::black::normalized_call_from_w(x_edge, w * w);
+    let c_edge = normalized_call_from_w(x_edge, w * w);
     qp.le(Row::constant(c_edge), basis.call(x_edge));
     let x_far = (3.6 * w).exp();
     qp.le(basis.call(x_far), Row::constant(1e-12));
@@ -588,7 +591,7 @@ fn put_roundoff_beyond_tolerance_is_rejected_even_when_controls_pass() {
     }
     let curve = Curve::from_controls(&knots, calls, 0., 2., 2.);
     let put = curve.call(knots[3]) - (1. - knots[3]);
-    let minimum = crate::audit::measure_curve(&curve).min_premium;
+    let minimum = measure_curve(&curve).min_premium;
     assert!(put < -tol, "put at the shared knot: {put}");
     assert!(!curve.valid_controls(tol), "minimum put: {minimum}");
     assert!(curve.valid_controls(-minimum), "minimum put: {minimum}");

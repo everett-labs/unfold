@@ -14,6 +14,8 @@
 
 //! Split the conditional measure locally, preserving the caller's open boundaries.
 
+use std::iter;
+
 use super::Coordinate;
 use super::Distribution;
 use super::Domain;
@@ -181,7 +183,7 @@ impl<'a> Map<'a> {
         // two grid points must not change the position of the next one.
         let mut join = step;
         let mut cut = next();
-        std::iter::from_fn(move || {
+        iter::from_fn(move || {
             if start >= limit {
                 return None;
             }

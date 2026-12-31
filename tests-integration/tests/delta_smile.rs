@@ -14,6 +14,9 @@
 
 //! Listed and interpolated delta queries invert the strict European-equivalent smile.
 
+use std::f64::consts::SQRT_2;
+use std::ops::RangeInclusive;
+
 use approx::assert_abs_diff_eq;
 use serde_json::Value;
 use serde_json::json;
@@ -57,7 +60,7 @@ fn check_pillars(surface: &Surface, e: Expiry<'_>, basis: DeltaBasis, m: f64) ->
             assert_eq!(listed.smile_at_delta_with(kind, d, basis)?, Some(p));
             let w = p.iv * p.iv * e.maturity();
             let d1 = (0.5 * w - (p.strike / e.forward()).ln()) / w.sqrt();
-            let expected = m * sign * 0.5 * libm::erfc(-sign * d1 / std::f64::consts::SQRT_2);
+            let expected = m * sign * 0.5 * libm::erfc(-sign * d1 / SQRT_2);
             assert_abs_diff_eq!(p.delta, expected, epsilon = 2e-15);
             assert_abs_diff_eq!(p.delta, d, epsilon = 1e-9);
             assert_eq!(p.basis, basis);
@@ -160,7 +163,7 @@ fn join_surface(put: f64, lift: f64, t: f64) -> TestResult<Surface> {
 fn reference_delta(e: Expiry<'_>, kind: OptionKind, x: f64) -> TestResult<f64> {
     let s = e.iv(x * e.forward())?.unwrap() * e.maturity().sqrt();
     let sign = if kind == Call { 1. } else { -1. };
-    Ok(sign * 0.5 * libm::erfc(-sign * (0.5 * s - x.ln() / s) / std::f64::consts::SQRT_2))
+    Ok(sign * 0.5 * libm::erfc(-sign * (0.5 * s - x.ln() / s) / SQRT_2))
 }
 
 fn put_delta(e: Expiry<'_>, x: f64) -> TestResult<f64> {
@@ -387,7 +390,7 @@ fn check_nested_delta_round_trips(
     let delta = |x: f64, iv: f64| {
         let sign = if x < 1. { -1. } else { 1. };
         let s = iv * e.maturity().sqrt();
-        sign * 0.5 * libm::erfc(sign * (x.ln() / s - 0.5 * s) / std::f64::consts::SQRT_2)
+        sign * 0.5 * libm::erfc(sign * (x.ln() / s - 0.5 * s) / SQRT_2)
     };
     let near_joins = joins
         .into_iter()
@@ -436,7 +439,7 @@ fn blended_delta_round_trips_across_nested_snapshot_joins() -> TestResult {
 
 #[test]
 fn interpolated_delta_round_trips_across_nested_joins() -> unfold_core::Result<()> {
-    let expiry = |t, strikes: std::ops::RangeInclusive<i32>| {
+    let expiry = |t, strikes: RangeInclusive<i32>| {
         let quotes = strikes
             .step_by(5)
             .map(|k| {
@@ -504,7 +507,7 @@ fn blended_smile_finds_three_roots_with_different_interior_knots() -> TestResult
     let d = 1.009e-4;
     for (x, above) in [(1.55_f64, true), (1.625, false), (1.75, true), (2., false)] {
         let s = e.iv(x * e.forward())?.unwrap() * e.maturity().sqrt();
-        let delta = 0.5 * libm::erfc((x.ln() / s - 0.5 * s) / std::f64::consts::SQRT_2);
+        let delta = 0.5 * libm::erfc((x.ln() / s - 0.5 * s) / SQRT_2);
         assert_eq!(delta > d, above);
     }
     assert_eq!(e.smile_at_delta(Call, d).unwrap_err().kind(), SolverFailure);
@@ -561,7 +564,7 @@ fn blended_smiles_use_target_forwards_and_dividend_policy() -> TestResult {
                 let w = p.iv * p.iv * t;
                 let d1 = (0.5 * w - x.ln()) / w.sqrt();
                 let sign = d.signum();
-                let expected = m * sign * 0.5 * libm::erfc(-sign * d1 / std::f64::consts::SQRT_2);
+                let expected = m * sign * 0.5 * libm::erfc(-sign * d1 / SQRT_2);
                 assert_eq!(p.basis, basis);
                 assert_abs_diff_eq!(p.delta, expected, epsilon = 2e-15);
                 assert_abs_diff_eq!(p.delta, d, epsilon = 1e-9);
@@ -591,12 +594,12 @@ fn contracted_smiles_resolve_power_wings_and_handle_rounded_joins() -> TestResul
             assert_eq!(e.iv_at_delta(kind, d)?, Some(p.iv));
         }
         if join > 0.9 {
-            let mean = (4. * std::f64::consts::SQRT_2 - 2.) / 3.75;
+            let mean = (4. * SQRT_2 - 2.) / 3.75;
             let end = join.sqrt() / mean;
             let x = (1. + end) / 2.;
             assert!(1. < x && x < end);
             let s = e.iv(x * e.forward())?.unwrap() * e.maturity().sqrt();
-            let d = 0.5 * libm::erfc((x.ln() / s - 0.5 * s) / std::f64::consts::SQRT_2);
+            let d = 0.5 * libm::erfc((x.ln() / s - 0.5 * s) / SQRT_2);
             let k = e.strike_for_delta(Call, d)?.unwrap();
             assert_abs_diff_eq!(k / e.forward(), x, epsilon = 1e-11);
         }

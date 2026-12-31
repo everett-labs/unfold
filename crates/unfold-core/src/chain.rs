@@ -20,6 +20,9 @@ use std::collections::BTreeMap;
 use std::collections::HashMap;
 use std::collections::HashSet;
 use std::ops::Range;
+use std::panic;
+use std::result;
+use std::thread;
 
 pub(crate) use delivery::DeliveryCalendar;
 pub(crate) use delivery::DeliveryGroup;
@@ -30,6 +33,7 @@ use serde::Deserialize;
 use serde::Deserializer;
 use serde::Serialize;
 use serde::Serializer;
+use serde::de::Error as DeError;
 use serde::ser::Error;
 
 use crate::error::Result;
@@ -105,7 +109,7 @@ pub struct ContractSpec {
 }
 
 impl<'de> Deserialize<'de> for ContractSpec {
-    fn deserialize<D: Deserializer<'de>>(d: D) -> std::result::Result<Self, D::Error> {
+    fn deserialize<D: Deserializer<'de>>(d: D) -> result::Result<Self, D::Error> {
         #[derive(Deserialize)]
         #[serde(rename = "ContractSpec", deny_unknown_fields)]
         struct Fields {
@@ -127,7 +131,7 @@ impl<'de> Deserialize<'de> for ContractSpec {
             fields.settlement,
             fields.premium_style,
         )
-        .map_err(|err| serde::de::Error::custom(err.message()))
+        .map_err(|err| DeError::custom(err.message()))
     }
 }
 
@@ -294,10 +298,7 @@ impl OptionKind {
 }
 
 // serde_json would encode NaN and infinity as null, indistinguishable from a missing quote.
-pub(crate) fn serialize_finite<T, S>(
-    value: &T,
-    serializer: S,
-) -> std::result::Result<S::Ok, S::Error>
+pub(crate) fn serialize_finite<T, S>(value: &T, serializer: S) -> result::Result<S::Ok, S::Error>
 where
     T: Copy + Into<Option<f64>> + Serialize,
     S: Serializer,
@@ -308,7 +309,7 @@ where
     value.serialize(serializer)
 }
 
-fn deserialize_null_default<'de, D, T>(deserializer: D) -> std::result::Result<T, D::Error>
+fn deserialize_null_default<'de, D, T>(deserializer: D) -> result::Result<T, D::Error>
 where
     D: Deserializer<'de>,
     T: Default + Deserialize<'de>,
@@ -1051,7 +1052,7 @@ impl PreparedChain<'_> {
         if n < 4 || !self.spec.is_american() || cfg!(target_family = "wasm") {
             return 1;
         }
-        std::thread::available_parallelism()
+        thread::available_parallelism()
             .map_or(1, usize::from)
             .min(n)
     }
@@ -1063,7 +1064,6 @@ impl PreparedChain<'_> {
     ) -> Result<Vec<T>> {
         use std::sync::atomic::AtomicUsize;
         use std::sync::atomic::Ordering;
-        use std::thread;
 
         if workers <= 1 {
             return (0..n).map(f).collect();
@@ -1090,7 +1090,7 @@ impl PreparedChain<'_> {
             for h in handles {
                 match h.join() {
                     Ok(batch) => rows.extend(batch),
-                    Err(payload) => std::panic::resume_unwind(payload),
+                    Err(payload) => panic::resume_unwind(payload),
                 }
             }
             rows

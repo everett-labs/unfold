@@ -14,7 +14,12 @@
 
 //! Fixed-IV, sticky-moneyness and strike derivatives of European-equivalent prices.
 
+use std::f64::consts::E;
+use std::f64::consts::LN_2;
 use std::f64::consts::PI;
+use std::f64::consts::SQRT_2;
+use std::f64::consts::TAU;
+use std::fmt::Debug;
 
 use approx::assert_abs_diff_eq;
 use approx::assert_relative_eq;
@@ -71,7 +76,7 @@ fn triangle_snapshot(f: f64, d: f64, spot: f64) -> Value {
     })
 }
 
-fn invalid<T: std::fmt::Debug>(result: unfold_core::Result<T>) {
+fn invalid<T: Debug>(result: unfold_core::Result<T>) {
     assert_eq!(result.unwrap_err().kind(), ErrorKind::InvalidInput);
 }
 
@@ -601,7 +606,7 @@ fn exponential_derivatives_survive_extreme_decay_rates_and_price_underflow() -> 
     let slow = exponential_wing(triangle_snapshot(1., 1., 1.), 1e-300, call)?;
     let e = slow.expiry(0).unwrap();
     let g = e.dual_greeks(Call, 1e300)?;
-    let expected = call / std::f64::consts::E;
+    let expected = call / E;
     let magnitude = -g.delta * 1e300;
     assert_relative_eq!(magnitude, expected, epsilon = 0., max_relative = 1e-14);
     assert_eq!(g.gamma, 0.);
@@ -897,7 +902,7 @@ fn contracted_power_wing_covers_the_forward_even_at_tiny_maturities() -> TestRes
     row["left_tail_put"] = json!(put);
     let surface = restore(wire)?;
     let short = surface.interpolate_expiry(0.125)?;
-    let mean = (4. * std::f64::consts::SQRT_2 - 2.) / 3.75;
+    let mean = (4. * SQRT_2 - 2.) / 3.75;
     let end = j.sqrt() / mean;
     let x = (1. + end) / 2.;
     assert!(1. < x && x < end, "x={x}, end={end}");
@@ -913,7 +918,7 @@ fn contracted_power_wing_covers_the_forward_even_at_tiny_maturities() -> TestRes
     let tiny = surface.interpolate_expiry(0.5 * s * s)?;
     let g = tiny.dual_greeks(Put, 1.)?;
     // E[log Z] = 2 log 2 - 3/2, and P(Z <= z) = z²/2 on the left.
-    let log_mean = 2. * std::f64::consts::LN_2 - 1.5;
+    let log_mean = 2. * LN_2 - 1.5;
     assert_relative_eq!(g.delta, (2. * log_mean).exp() / 2., max_relative = 1e-13);
     assert_relative_eq!(s * g.gamma, 2. * g.delta, max_relative = 1e-13);
     let sticky = tiny.surface_greeks(Put, 1.)?;
@@ -955,7 +960,7 @@ fn inverse_exponential_wing_scales_before_price_or_density_underflows() -> TestR
     let call = 5e-9;
     let slow = exponential_wing(tiny_inverse(), 1e-200, call)?;
     let g = check_dual(slow.interpolate_expiry(0.5)?, Call, 1., 1e-3)?;
-    let price = call / std::f64::consts::E;
+    let price = call / E;
     assert_relative_eq!(g.delta, -price, epsilon = 0., max_relative = 1e-14);
     assert_relative_eq!(g.gamma, price, epsilon = 0., max_relative = 1e-14);
 
@@ -965,13 +970,13 @@ fn inverse_exponential_wing_scales_before_price_or_density_underflows() -> TestR
     let short = extreme.interpolate_expiry(0.125)?;
     let k = short.forward() * 1e155 / triangle_sqrt_mean();
     let g = short.dual_greeks(Call, k)?;
-    let delta = -1e-127 / std::f64::consts::E;
+    let delta = -1e-127 / E;
     assert_relative_eq!(g.delta, delta, epsilon = 0., max_relative = 1e-10);
     assert_relative_eq!(g.gamma, -2. * delta / k, epsilon = 0., max_relative = 1e-10);
     // Include the conditional payoff even when the inverse strike overflows.
     let sticky = short.surface_greeks(Call, k)?;
     let tail = -k * delta;
-    let factor = 1. + 0.5 * PI.sqrt() * std::f64::consts::E * libm::erfc(1.);
+    let factor = 1. + 0.5 * PI.sqrt() * E * libm::erfc(1.);
     check_relative(sticky.sticky_moneyness_delta, tail * factor, 1e-10);
     let gamma = 2. * tail / short.forward();
     check_relative(sticky.sticky_moneyness_gamma, gamma, 1e-10);
@@ -1113,7 +1118,7 @@ fn skew_correction_uses_the_strict_iv_slope_in_log_strike() -> TestResult {
         let slope = (up - down) * e.maturity().sqrt() / (2. * h);
         let s = e.iv(k)?.unwrap() * e.maturity().sqrt();
         let d1 = 0.5 * s - (k / e.forward()).ln() / s;
-        let correction = (-0.5 * d1 * d1).exp() / std::f64::consts::TAU.sqrt() * slope;
+        let correction = (-0.5 * d1 * d1).exp() / TAU.sqrt() * slope;
         assert!(correction.abs() > 1e-3, "correction={correction}");
         for (basis, m) in [
             (Forward, 1.),

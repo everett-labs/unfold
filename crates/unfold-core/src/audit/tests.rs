@@ -12,6 +12,9 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+use std::f64::consts::PI;
+use std::ops::Bound;
+
 use approx::assert_abs_diff_eq;
 
 use super::audit_surface;
@@ -328,11 +331,7 @@ fn wing_quadrature_resolves_extreme_decay_rates() -> crate::Result<()> {
         let m = tail.log_returns().moments()?;
         if rate < 1. {
             assert_abs_diff_eq!(m.mean + rate.ln(), -0.5772156649015329, epsilon = 1e-10);
-            assert_abs_diff_eq!(
-                m.variance,
-                std::f64::consts::PI.powi(2) / 6.,
-                epsilon = 1e-9
-            );
+            assert_abs_diff_eq!(m.variance, PI.powi(2) / 6., epsilon = 1e-9);
         } else {
             assert_abs_diff_eq!(m.variance * (2. * rate).powi(2), 1., epsilon = 1e-11);
             assert_abs_diff_eq!(m.skewness.unwrap(), 2., epsilon = 1e-11);
@@ -426,7 +425,7 @@ fn fitted_density_meets_both_analytic_tail_limits() -> crate::Result<()> {
     assert!(dist.density(low) > dist.density(1.));
     assert_eq!(dist.condition(low..)?.mode()?, Some(low));
     assert_eq!(
-        dist.condition((std::ops::Bound::Excluded(low), std::ops::Bound::Unbounded))?
+        dist.condition((Bound::Excluded(low), Bound::Unbounded))?
             .mode()?,
         None
     );

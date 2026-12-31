@@ -16,6 +16,9 @@
 
 mod tangent;
 
+use std::array;
+use std::f64::consts::TAU;
+
 use approx::abs_diff_eq;
 use approx::assert_abs_diff_eq;
 
@@ -34,9 +37,11 @@ use crate::PremiumStyle::Upfront;
 use crate::Quote;
 use crate::Surface;
 use crate::black::black_price;
+use crate::black::normalized_call_from_w;
 use crate::carry::CashDividend;
 use crate::carry::TreeSchedule;
 use crate::spline_qp::Curve;
+use crate::test_support::load_fixture;
 use crate::unfold;
 use crate::unfold_with;
 
@@ -71,7 +76,7 @@ fn futures_surface(near_rate: f64, far_rate: f64, increment: f64) -> Surface {
 
 fn uniform_curve(w: f64) -> Curve {
     // Uniform density on [1-h, 1+h] gives an ATM call of h/4.
-    let h = 4.0 * crate::black::normalized_call_from_w(1.0, w);
+    let h = 4.0 * normalized_call_from_w(1.0, w);
     Curve::from_pieces(
         vec![1.0 - h, 1.0 + h],
         vec![[h, -2.0 * h, h, 0.0]],
@@ -96,7 +101,7 @@ fn fixed_delivery<const N: usize>(
     });
     let chain = OptionChain::new(spec, 0.01, books.into());
     let curves = variances.map(uniform_curve);
-    let discounts = std::array::from_fn(|i| (-rates[i] * times[i]).exp());
+    let discounts = array::from_fn(|i| (-rates[i] * times[i]).exp());
     Surface::from_test_curves(&chain, curves.into(), 1e-9)
         .with_carry(delivery_carry(100., times, discounts))
 }
@@ -244,10 +249,9 @@ fn american_calls_keep_their_price_when_a_nearby_bid_disappears() -> crate::Resu
         let price = expiry.price(OptionKind::Call, target)?;
         // The generating tree has 600 steps. Account for quote noise
         // in price units using the upper bound on Black vega.
-        let noise = expiry.forward()
-            * (expiry.maturity() / std::f64::consts::TAU).sqrt()
-            * config.spline.noise_floor_vp
-            / 100.0;
+        let noise =
+            expiry.forward() * (expiry.maturity() / TAU).sqrt() * config.spline.noise_floor_vp
+                / 100.0;
         let tolerance = chain.tick.hypot(noise);
         assert!(
             (quote.bid.unwrap() - tolerance..=quote.ask.unwrap() + tolerance).contains(&price),
@@ -824,7 +828,7 @@ fn low_volatility_dividend_wings_survive_wide_spreads() -> crate::Result<()> {
 
 #[test]
 fn american_convergence_respects_a_single_finer_contract_tick() -> crate::Result<()> {
-    let mut chain = crate::test_support::load_fixture("syn_american_discrete_div");
+    let mut chain = load_fixture("syn_american_discrete_div");
     // Unpaired and deep ITM, this put affects verification without supplying a smile target.
     let last = chain.expiries.len() - 1;
     chain.expiries[last]

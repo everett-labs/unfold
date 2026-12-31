@@ -18,6 +18,7 @@ use std::borrow::Cow;
 use std::ops::Add;
 use std::ops::Mul;
 use std::ops::Sub;
+use std::result;
 use std::sync::Arc;
 use std::sync::OnceLock;
 
@@ -685,7 +686,7 @@ impl Qp {
         &self,
         tol: f64,
         mode: SolveMode,
-    ) -> std::result::Result<(Vec<f64>, SolverStatus), SolveOutcome> {
+    ) -> result::Result<(Vec<f64>, SolverStatus), SolveOutcome> {
         let p = self.hessian.matrix();
         match self.solve_with(&p, tol, mode, true) {
             Err(SolveOutcome::PrimalInfeasible(_)) if !self.advisory.is_empty() => {
@@ -701,7 +702,7 @@ impl Qp {
         tol: f64,
         mode: SolveMode,
         include_advisory: bool,
-    ) -> std::result::Result<(Vec<f64>, SolverStatus), SolveOutcome> {
+    ) -> result::Result<(Vec<f64>, SolverStatus), SolveOutcome> {
         let n = self.linear.len();
         let mut a = Entries::default();
         let mut rhs = Vec::new();
@@ -1056,6 +1057,7 @@ impl Qp {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::error::ErrorKind;
 
     #[test]
     fn only_a_clean_accepted_program_after_a_cap_rearms_the_predictor_once() {
@@ -1299,7 +1301,7 @@ mod tests {
         // Truly infeasible hard constraints still fail with SolverFailure.
         qp.le(Row::constant(2.), x);
         let err = qp.solve(1e-9).unwrap_err();
-        assert_eq!(err.kind(), crate::error::ErrorKind::SolverFailure);
+        assert_eq!(err.kind(), ErrorKind::SolverFailure);
         Ok(())
     }
 }

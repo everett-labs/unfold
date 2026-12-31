@@ -12,7 +12,9 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+use std::cell::OnceCell;
 use std::collections::HashSet;
+use std::sync::LazyLock;
 
 use approx::assert_abs_diff_eq;
 
@@ -30,6 +32,7 @@ use crate::OptionKind::Put;
 use crate::Quote;
 use crate::QuoteSelection;
 use crate::audit::audit_american_calendar;
+use crate::audit::audit_validated;
 use crate::black::black_price;
 use crate::carry::estimate_carry;
 use crate::engine::SolverStatus;
@@ -41,7 +44,7 @@ use crate::spline_qp::direct::prepare;
 use crate::spline_qp::direct::seed;
 use crate::spline_qp::qp::PredictorPolicy;
 
-static CONFIG: std::sync::LazyLock<FitConfig> = std::sync::LazyLock::new(FitConfig::default);
+static CONFIG: LazyLock<FitConfig> = LazyLock::new(FitConfig::default);
 const SPEC: ContractSpec = ContractSpec::linear_spot(American);
 const TIMES: [f64; 3] = [0.25, 0.5, 0.75];
 const STRIKES: [f64; 9] = [80., 85., 90., 95., 100., 105., 110., 115., 120.];
@@ -655,13 +658,7 @@ fn adjacent_pairs_price_each_candidate_like_an_independent_audit_and_scorer() ->
                 }
             }
         }
-        let cached = crate::audit::audit_validated(
-            surface,
-            Some(&chain),
-            1e-6,
-            1e-3,
-            Some(&mut check.cache),
-        )?;
+        let cached = audit_validated(surface, Some(&chain), 1e-6, 1e-3, Some(&mut check.cache))?;
         assert_eq!(
             serde_json::to_string(&cached).unwrap(),
             serde_json::to_string(&audit).unwrap()
@@ -1282,7 +1279,7 @@ fn acceleration_rejects_only_the_candidate_with_a_listed_inversion() -> Result<(
         trial.accelerate(&step, &|_, _| panic!("inconsistent QP slope"), Some(2.));
         step.model.slope = slope;
         let before = trial.change;
-        let proposed = std::cell::OnceCell::new();
+        let proposed = OnceCell::new();
         // The target is three quarter-unit steps away. Supply that aligned
         // outer step so the calendar check sees the extrapolated candidate.
         trial.accelerate(

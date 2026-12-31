@@ -16,6 +16,13 @@
 
 mod pricing;
 
+use std::env;
+use std::env::consts::ARCH;
+use std::env::consts::OS;
+use std::error::Error;
+use std::fs;
+use std::path::Path;
+
 use serde_json::Value;
 use serde_json::json;
 use unfold_core::CarryQuery;
@@ -482,12 +489,11 @@ fn interpolation(spot: &Surface, futures: &Surface) -> unfold_core::Result<Value
     }))
 }
 
-fn fixtures(oracle: &mut Value) -> Result<(), Box<dyn std::error::Error>> {
-    let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../fixtures");
-    let read = |path| -> Result<Value, Box<dyn std::error::Error>> {
-        Ok(serde_json::from_slice(&std::fs::read(path)?)?)
-    };
-    let input = |name: &str| -> Result<OptionChain, Box<dyn std::error::Error>> {
+fn fixtures(oracle: &mut Value) -> Result<(), Box<dyn Error>> {
+    let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../fixtures");
+    let read =
+        |path| -> Result<Value, Box<dyn Error>> { Ok(serde_json::from_slice(&fs::read(path)?)?) };
+    let input = |name: &str| -> Result<OptionChain, Box<dyn Error>> {
         Ok(serde_json::from_value(
             read(dir.join(name))?["input"].take(),
         )?)
@@ -564,12 +570,8 @@ fn main() {
         "input":chain, "strike":102.5, "values":values(e, 102.5).unwrap(),
         "status":fit.diagnostics.solver_status, "passed":fit.audit.as_ref().unwrap().passed,
     });
-    if std::env::args().any(|arg| arg == "--checks") {
-        oracle["target"] = json!(format!(
-            "{}-{}",
-            std::env::consts::ARCH,
-            std::env::consts::OS
-        ));
+    if env::args().any(|arg| arg == "--checks") {
+        oracle["target"] = json!(format!("{ARCH}-{OS}"));
         oracle["restore"] = snapshot_checks(&fit.surface, &chain).unwrap();
         oracle["summary"] = summary(&fit);
         oracle["interpolatedVariance"] = json!(interpolated_variance(&fit.surface).unwrap());

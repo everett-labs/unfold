@@ -12,6 +12,8 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+use std::f64::consts::FRAC_1_SQRT_2;
+use std::iter;
 use std::sync::LazyLock;
 use std::sync::OnceLock;
 
@@ -33,8 +35,11 @@ use crate::black::normalized_vega_sigma;
 use crate::black::total_variance;
 use crate::carry::CarryCurve;
 use crate::carry::CarrySource::JointFit;
+use crate::carry::CarrySource::SpotReference;
 use crate::carry::MIN_PUBLISHED_DIVIDEND_RATIO;
+use crate::carry::log_discount_between;
 use crate::carry::log_price_ratio;
+use crate::chain;
 use crate::chain::OptionKind;
 use crate::chain::PreparedChain;
 use crate::chain::PreparedRateCurve;
@@ -55,6 +60,7 @@ use crate::spline_qp::quotes;
 use crate::spline_qp::quotes::PendingLoss;
 use crate::spline_qp::spline::Basis;
 use crate::spline_qp::violations;
+use crate::statistics::median;
 
 const RATE_PRIOR_BASE_WEIGHT: f64 = 0.5;
 const PILOT_DISCOUNT_WEIGHT: f64 = 15000.;
@@ -168,7 +174,7 @@ impl DecodedCarry {
     }
 }
 
-fn quote_key(row: &crate::chain::Row) -> (u64, bool) {
+fn quote_key(row: &chain::Row) -> (u64, bool) {
     (row.strike.to_bits(), row.kind == OptionKind::Put)
 }
 
@@ -213,7 +219,7 @@ pub(super) fn pilot_support(unit: f64, base: &CarryCurve) -> f64 {
 
 // Use midpoint information on tight books and transfer influence
 // to executable bounds as the quoted interval becomes imprecise.
-fn confidence(row: &crate::chain::Row, confirmed: bool) -> f64 {
+fn confidence(row: &chain::Row, confirmed: bool) -> f64 {
     row.raw_spread().map_or(0., |q| {
         let width = q.width() / row.tick;
         let narrow = (12. / width).min(1.).powi(2);
@@ -226,7 +232,7 @@ fn confidence(row: &crate::chain::Row, confirmed: bool) -> f64 {
 }
 
 struct QuoteModel<'a> {
-    row: &'a crate::chain::Row,
+    row: &'a chain::Row,
     value: f64,
     premium: f64,
     opposite: Option<(OptionKind, f64)>,
@@ -385,7 +391,7 @@ impl BendScale {
         // error. Otherwise use the price-only quadratic in Huber units
         // (Huber starts at half a square). Neither scale uses cash noise.
         let rate_width = price.min(RATE_DEADBAND * self.span).hypot(curvature);
-        let price_width = std::f64::consts::FRAC_1_SQRT_2 * price.hypot(curvature);
+        let price_width = FRAC_1_SQRT_2 * price.hypot(curvature);
         let width = rate_width * self.rate_share + price_width * (1. - self.rate_share);
         // Shrink the linear tail without changing the Hessian at zero.
         let clip = (1. - self.rate_share) + self.rate_share * (price / width).min(influence);
@@ -481,7 +487,7 @@ impl Variables<'_> {
         let mut slopes = (0., 0.);
         let mut total = 0.;
         let mut cost = 0.;
-        let intervals = std::iter::once(first.prev_dt).chain(self.shapes.iter().map(|s| s.dt));
+        let intervals = iter::once(first.prev_dt).chain(self.shapes.iter().map(|s| s.dt));
         for (j, dt) in intervals.enumerate() {
             total += carry.payments[j];
             let d = carry.discount[j];
@@ -725,7 +731,7 @@ impl Step<'_> {
                 let anchored = if pairs == 0 {
                     reference.is_none()
                 } else {
-                    matches!(at.sources()[j], crate::carry::CarrySource::SpotReference)
+                    matches!(at.sources()[j], SpotReference)
                         || (anchor == Some(SpotAnchor::Fixed) && chain.pairs[j].len() <= 3)
                 };
                 let active = match mode {
@@ -1147,7 +1153,7 @@ fn earlier_slopes<'a>(
 }
 
 struct LinearQuote<'a> {
-    row: &'a crate::chain::Row,
+    row: &'a chain::Row,
     weight: f64,
     x: f64,
     call: f64,
@@ -1600,7 +1606,7 @@ impl<'a> Step<'a> {
                 continue;
             };
             let left_d = j.checked_sub(1).map_or(1.0, |i| at.d[i]);
-            let d_ex = crate::carry::log_discount_between(left_d, at.d[j], decl.weight).exp();
+            let d_ex = log_discount_between(left_d, at.d[j], decl.weight).exp();
             let pv_cap = CarryCurve::caps(at.times[j]).1 * at.s0;
             let raw_pv = cash_amount * d_ex;
             let target_pv = if raw_pv.is_finite() {
@@ -1624,7 +1630,7 @@ impl<'a> Step<'a> {
             let local_noise = if near_noises.is_empty() {
                 local_tick
             } else {
-                crate::statistics::median(&mut near_noises)
+                median(&mut near_noises)
             };
             // Max Huber slope `weight / scale <= 0.5 / (0.5 * local_noise) = 1 / local_noise`
             // is strictly bounded by one single quote's spread violation slope.

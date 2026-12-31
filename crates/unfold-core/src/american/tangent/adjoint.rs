@@ -15,6 +15,9 @@
 //! Reverse the two value trees once, then project the resulting interval
 //! sensitivities onto the sparse log-linear spot schedule.
 
+use std::alloc::Layout;
+use std::iter;
+
 use super::Earlier;
 use super::Jet;
 use super::Node;
@@ -66,7 +69,7 @@ struct Sensitivity {
 impl Trace {
     pub(super) fn capacity(rows: usize) -> Option<usize> {
         let count = rows.checked_mul(rows.checked_add(1)?)? / 2;
-        std::alloc::Layout::array::<Visit>(count).ok()?;
+        Layout::array::<Visit>(count).ok()?;
         Some(count)
     }
 
@@ -416,7 +419,7 @@ impl SpotAdjoint {
                 let slope = grid::JUMP_DRIFT_MARGIN * growth.ln().signum() / growth;
                 jump_source = Some((start, slope));
             }
-            for end in std::iter::once(next).chain(start + 1..next) {
+            for end in iter::once(next).chain(start + 1..next) {
                 let to = &points[end];
                 // An event discount below MIN_SCALE is constant both as a
                 // numerator and as a cash divisor. Its payment PV still uses D(t).

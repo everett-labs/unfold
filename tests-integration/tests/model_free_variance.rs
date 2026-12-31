@@ -16,6 +16,7 @@
 //! terminal law, and preserve strike partitions across fits and interpolations.
 
 use std::f64::consts::SQRT_2;
+use std::f64::consts::TAU;
 use std::ops::Bound::Excluded;
 use std::ops::Bound::Included;
 use std::ops::Bound::Unbounded;
@@ -27,6 +28,7 @@ use serde_json::json;
 use tests_integration::TestResult;
 use tests_integration::load_fixture;
 use tests_integration::reference_call;
+use tests_integration::spot::spot_book;
 use unfold_core::ContractSpec;
 use unfold_core::DeclaredDividend;
 use unfold_core::ErrorKind;
@@ -632,7 +634,7 @@ fn black_strip(a: f64, b: f64, s: f64) -> f64 {
         let d1 = -x.ln() / s + 0.5 * s;
         let z = sign * (d1 - s);
         let price = sign * (cdf(sign * d1) - x * cdf(z));
-        let pdf = (-0.5 * z * z).exp() / std::f64::consts::TAU.sqrt();
+        let pdf = (-0.5 * z * z).exp() / TAU.sqrt();
         s * (z * cdf(z) + pdf) - price / x
     };
     boundary(b.min(1.), -1.) - boundary(a.min(1.), -1.) + boundary(b.max(1.), 1.)
@@ -765,7 +767,7 @@ fn rescaling_a_fixed_surface_preserves_normalized_strips() -> TestResult {
 
 #[test]
 fn changing_price_units_preserves_quoted_and_tail_contributions() -> TestResult {
-    let mut chain = tests_integration::spot::spot_book(&[800], &[(400, 1.)], 0.);
+    let mut chain = spot_book(&[800], &[(400, 1.)], 0.);
     chain.spot_ref = Some(100.);
     chain
         .declared_dividends

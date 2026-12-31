@@ -21,6 +21,7 @@ use std::collections::BTreeSet;
 use std::fs;
 use std::io;
 use std::path::Path;
+use std::process;
 
 use syn::AttrStyle;
 use syn::Meta;
@@ -76,7 +77,7 @@ pub fn check() -> io::Result<()> {
         for error in errors {
             eprintln!("{error}");
         }
-        std::process::exit(1);
+        process::exit(1);
     }
     println!("Lint config checks passed");
     Ok(())

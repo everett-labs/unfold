@@ -12,6 +12,8 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+use std::iter;
+
 use approx::abs_diff_eq;
 use approx::assert_abs_diff_eq;
 use serde_json::json;
@@ -40,6 +42,7 @@ use crate::american::tangent::Tangent;
 use crate::american::tangent::TangentPrice;
 use crate::black::black_price;
 use crate::spline_qp::ExpirySnapshot;
+use crate::test_support::load_fixture;
 use crate::unfold;
 
 #[derive(Clone, Copy, Debug)]
@@ -105,7 +108,7 @@ fn build_tangent(
     steps: usize,
 ) -> Tangent {
     let group = carry.calendar.group_of(expiry);
-    let times: Vec<_> = std::iter::once(0.0)
+    let times: Vec<_> = iter::once(0.0)
         .chain(group.expiries().iter().map(|&j| carry.times[j]))
         .collect();
     let schedule = DeliverySchedule::new(carry, group, &times);
@@ -562,9 +565,7 @@ fn check_earlier(
 
     // The target Black price and supplied European stay fixed. Rebuild the
     // scalar tree, including its dividends and exercise floor, after every bump.
-    let times: Vec<_> = std::iter::once(0.)
-        .chain(base.times.iter().copied())
-        .collect();
+    let times: Vec<_> = iter::once(0.).chain(base.times.iter().copied()).collect();
     for (i, r) in rows[..=expiry].iter().enumerate() {
         let pv = r.dividend_pv_step.unwrap();
         let reprice = |df: f64, dd: f64, dp: f64| {
@@ -967,7 +968,7 @@ fn midpoint_rounded_to_previous_expiry_still_belongs_to_current_payment() {
 
 #[test]
 fn fitted_dividend_surface_matches_scalar_pricing() -> crate::Result<()> {
-    let chain = crate::test_support::load_fixture("syn_american_discrete_div");
+    let chain = load_fixture("syn_american_discrete_div");
     let surface = unfold(&chain)?.surface;
     let maturity = surface.expiry(1).unwrap().maturity();
     let dividends = surface.carry().dividends().unwrap();

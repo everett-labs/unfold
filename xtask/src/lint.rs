@@ -24,6 +24,7 @@ use std::fmt;
 use std::fs;
 use std::io;
 use std::path::Path;
+use std::process;
 
 use proc_macro2::Span;
 use proc_macro2::TokenStream;
@@ -47,7 +48,7 @@ pub fn check() -> io::Result<()> {
         for error in errors {
             eprintln!("{error}");
         }
-        std::process::exit(1);
+        process::exit(1);
     }
     println!("AST checks passed");
     Ok(())
