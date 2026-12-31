@@ -22,14 +22,6 @@ on:
         description: Seconds per libFuzzer target
         type: string
         default: '90'
-      sweep_seeds:
-        description: Random seeds for the integration sweep
-        type: string
-        default: '2'
-      sweep_cases:
-        description: Cases per test and random seed
-        type: string
-        default: '100'
 
 concurrency:
   group: fuzz-${{ github.ref }}
@@ -62,23 +54,12 @@ jobs:
           key: fuzz-corpus-${{ runner.os }}-${{ github.run_id }}
           restore-keys: fuzz-corpus-${{ runner.os }}-
 
-      - name: Run Suite 2 (randomized integration tests)
-        id: sweep
-        env:
-          SEEDS: ${{ inputs.sweep_seeds || '2' }}
-          CASES: ${{ inputs.sweep_cases || '100' }}
-        run: |
-          mkdir -p fuzz/target/logs
-          status=0
-          cargo x fuzz sweep --random --seeds "$SEEDS" --cases "$CASES" --workers 4 \
-            2>&1 | tee fuzz/target/logs/sweep.log || status=$?
-          echo "status=$status" >> "$GITHUB_OUTPUT"
-
-      - name: Run Suite 1 (libFuzzer)
+      - name: Run libFuzzer targets
         id: targets
         env:
           DURATION: ${{ inputs.seconds || '90' }}
         run: |
+          mkdir -p fuzz/target/logs
           failed=()
           for target in structured_surface chain_arbitrary snapshot_arbitrary snapshot_json; do
             echo "::group::$target"
@@ -92,7 +73,6 @@ jobs:
         id: summary
         if: always()
         env:
-          SWEEP_STATUS: ${{ steps.sweep.outputs.status }}
           FAILED_TARGETS: ${{ steps.targets.outputs.failed }}
           TARGET_OUTCOME: ${{ steps.targets.outcome }}
         run: |
@@ -102,17 +82,6 @@ jobs:
           failure=false
           {
             echo '## Fuzz results'
-            if [[ "$SWEEP_STATUS" != 0 ]]; then
-              failure=true
-              echo '### Integration sweep failed'
-              echo '```sh'
-              if [[ -f fuzz/target/logs/sweep.log ]]; then
-                grep '^UNFOLD_FUZZ_SEED=' fuzz/target/logs/sweep.log || echo '# See target/logs/sweep.log for build or runner errors.'
-              else
-                echo '# No sweep log was produced. Check the setup steps in the job log.'
-              fi
-              echo '```'
-            fi
             if [[ -n "$FAILED_TARGETS" || "$TARGET_OUTCOME" != success ]]; then
               failure=true
               echo "### Failed libFuzzer targets"
@@ -140,7 +109,7 @@ jobs:
                 echo '```'
               done
             else
-              echo 'Both suites passed.'
+              echo 'All four libFuzzer targets passed.'
             fi
           } >> "$GITHUB_STEP_SUMMARY"
           echo "has_failure=$failure" >> "$GITHUB_OUTPUT"
@@ -159,13 +128,13 @@ jobs:
         if: steps.summary.outputs.has_failure != 'true'
         run: cargo x fuzz merge all
 
-      - name: Measure combined core coverage
+      - name: Measure core coverage from libFuzzer corpora
         if: steps.summary.outputs.has_failure != 'true'
         run: |
-          cargo x fuzz coverage all --include-sweep --badge-json fuzz/target/fuzz-coverage.json \
+          cargo x fuzz coverage all --badge-json fuzz/target/fuzz-coverage.json \
             | tee fuzz/target/coverage.log
           {
-            echo '## Combined line coverage'
+            echo '## Fuzz line coverage'
             echo '```text'
             sed -n '/^Filename /,/^TOTAL /p' fuzz/target/coverage.log
             echo '```'
@@ -194,6 +163,6 @@ jobs:
             git push origin badges
           fi
 
-      - name: Fail the job if either suite failed
+      - name: Fail the job on a target failure or crash artifact
         if: always() && steps.summary.outputs.has_failure == 'true'
         run: exit 1

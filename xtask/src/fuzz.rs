@@ -12,30 +12,26 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use std::collections::hash_map::RandomState;
 use std::env::consts::EXE_SUFFIX;
 use std::fs;
-use std::hash::BuildHasher;
 use std::io;
 use std::path::Path;
 use std::path::PathBuf;
 use std::process;
 use std::process::Command;
-use std::process::Stdio;
-use std::sync::atomic::AtomicUsize;
-use std::sync::atomic::Ordering;
-use std::thread;
 use std::time::SystemTime;
 
 use clap::Args;
 use clap::Subcommand;
 use clap::ValueEnum;
 
+use crate::ROOT;
 use crate::ensure_installed;
 use crate::find_command;
+use crate::parallelism;
 use crate::run_command;
+use crate::stdout;
 
-const ROOT: &str = env!("CARGO_WORKSPACE_DIR");
 const TARGETS: &[(&str, &str)] = &[
     (
         "structured_surface",
@@ -77,22 +73,14 @@ impl TargetArg {
 
 #[derive(Subcommand)]
 pub(crate) enum CommandFuzz {
-    /// List fuzz targets and the integration sweep.
+    /// List the libFuzzer targets.
     List,
     /// Run each selected target for a fixed time.
     Run(Run),
-    /// Run randomized integration tests concurrently.
-    Sweep(Sweep),
     /// Replay corpora and report source line coverage.
     Coverage {
         #[arg(value_enum, default_value = "structured_surface")]
         target: TargetArg,
-        /// Include a separate instrumented integration sweep with seed zero.
-        #[arg(long)]
-        include_sweep: bool,
-        /// Cases per integration test when --include-sweep is enabled.
-        #[arg(long, default_value_t = 20)]
-        sweep_cases: usize,
         /// Write a Shields endpoint file.
         #[arg(long)]
         badge_json: Option<PathBuf>,
@@ -127,31 +115,6 @@ pub(crate) struct Run {
     no_seed: bool,
 }
 
-#[derive(Args)]
-pub(crate) struct Sweep {
-    #[arg(long, default_value_t = 4)]
-    seeds: usize,
-    #[arg(long, default_value_t = 200)]
-    cases: usize,
-    #[arg(long, default_value_t = 0)]
-    seed_base: u64,
-    /// Mix the base sequence with OS randomness and the clock.
-    #[arg(long)]
-    random: bool,
-    #[arg(long, default_value_t = parallelism().saturating_sub(2).clamp(1, 32))]
-    workers: usize,
-    /// Only run test names containing this substring.
-    #[arg(long)]
-    filter: Option<String>,
-    /// Reuse the newest release fuzz test executable.
-    #[arg(long)]
-    no_build: bool,
-}
-
-fn parallelism() -> usize {
-    thread::available_parallelism().map_or(1, usize::from)
-}
-
 impl CommandFuzz {
     pub(crate) fn run(self) {
         match self {
@@ -159,9 +122,7 @@ impl CommandFuzz {
                 for (name, description) in TARGETS {
                     println!("{name:20} {description}");
                 }
-                println!("{:20} Run seeded randomized integration tests", "sweep");
             }
-            Self::Sweep(options) => options.run(),
             Self::Run(options) => {
                 assert!(options.workers > 0, "--workers must be positive");
                 ensure_installed("cargo-fuzz", "cargo-fuzz");
@@ -172,12 +133,7 @@ impl CommandFuzz {
                     options.run(name);
                 }
             }
-            Self::Coverage {
-                target,
-                include_sweep,
-                sweep_cases,
-                badge_json,
-            } => coverage(target, include_sweep.then_some(sweep_cases), badge_json),
+            Self::Coverage { target, badge_json } => coverage(target, badge_json),
             Self::Merge { target } => {
                 ensure_installed("cargo-fuzz", "cargo-fuzz");
                 for name in target.names() {
@@ -226,15 +182,6 @@ fn seed_empty(target: TargetArg) {
         .arg(fuzz_dir().join("corpus"));
         run_command(cmd);
     }
-}
-
-fn stdout(cmd: &mut Command) -> String {
-    let result = cmd
-        .stderr(Stdio::inherit())
-        .output()
-        .expect("failed to start command");
-    assert!(result.status.success(), "{cmd:?} failed: {}", result.status);
-    String::from_utf8(result.stdout).expect("expected UTF-8 command output")
 }
 
 fn host() -> String {
@@ -296,218 +243,6 @@ impl Run {
     }
 }
 
-// Cargo emits one object per line. Split fields only at the current object depth,
-// so nested target metadata and strings containing punctuation cannot spoof keys.
-fn field<'a>(object: &'a str, key: &str) -> Option<&'a str> {
-    let body = object.trim().strip_prefix('{')?.strip_suffix('}')?;
-    let mut depth = 0usize;
-    let mut quoted = false;
-    let mut escaped = false;
-    let mut start = 0;
-    for (end, ch) in body.char_indices().chain([(body.len(), ',')]) {
-        match ch {
-            _ if escaped => escaped = false,
-            '\\' if quoted => escaped = true,
-            '"' => quoted = !quoted,
-            _ if quoted => {}
-            '{' | '[' => depth += 1,
-            '}' | ']' => depth = depth.checked_sub(1)?,
-            ',' if depth == 0 => {
-                let (k, v) = body[start..end].split_once(':')?;
-                if k.trim().strip_prefix('"')?.strip_suffix('"')? == key {
-                    return Some(v.trim());
-                }
-                start = end + 1;
-            }
-            _ => {}
-        }
-    }
-    None
-}
-
-fn json_string(value: &str) -> Option<String> {
-    let mut chars = value.strip_prefix('"')?.strip_suffix('"')?.chars();
-    let mut result = String::new();
-    while let Some(c) = chars.next() {
-        if c != '\\' {
-            result.push(c);
-            continue;
-        }
-        result.push(match chars.next()? {
-            c @ ('"' | '\\' | '/') => c,
-            't' => '\t',
-            'n' => '\n',
-            'r' => '\r',
-            'b' => '\x08',
-            'f' => '\x0c',
-            'u' => char::from_u32(
-                u32::from_str_radix(&chars.by_ref().take(4).collect::<String>(), 16).ok()?,
-            )?,
-            _ => return None,
-        });
-    }
-    Some(result)
-}
-
-fn cargo_executable(messages: &str) -> Option<PathBuf> {
-    messages.lines().find_map(|line| {
-        if field(line, "reason")? != r#""compiler-artifact""#
-            || field(field(line, "target")?, "name")? != r#""fuzz""#
-        {
-            return None;
-        }
-        json_string(field(line, "executable")?).map(PathBuf::from)
-    })
-}
-
-fn test_names<'a>(listing: &'a str, filter: Option<&str>) -> Vec<&'a str> {
-    listing
-        .lines()
-        .filter_map(|line| line.strip_suffix(": test"))
-        .filter(|name| filter.is_none_or(|needle| name.contains(needle)))
-        .collect()
-}
-
-fn sweep_binary(no_build: bool) -> PathBuf {
-    if no_build {
-        return fs::read_dir(Path::new(ROOT).join("target/release/deps"))
-            .expect("build the release sweep first")
-            .flatten()
-            .filter_map(|entry| {
-                let path = entry.path();
-                let name = path.file_name()?.to_str()?.strip_prefix("fuzz-")?;
-                let hash = name.strip_suffix(EXE_SUFFIX)?;
-                let meta = entry.metadata().ok()?;
-                if !meta.is_file()
-                    || hash.is_empty()
-                    || !hash.bytes().all(|b| b.is_ascii_hexdigit())
-                {
-                    return None;
-                }
-                #[cfg(unix)]
-                {
-                    use std::os::unix::fs::PermissionsExt;
-                    if meta.permissions().mode() & 0o111 == 0 {
-                        return None;
-                    }
-                }
-                Some((meta.modified().ok()?, path))
-            })
-            .max()
-            .expect("no executable found, omit --no-build")
-            .1;
-    }
-    build_sweep(false)
-}
-
-fn build_sweep(instrument: bool) -> PathBuf {
-    let mut cmd = find_command("cargo");
-    if instrument {
-        cmd.arg("+nightly");
-    }
-    cmd.args([
-        "test",
-        "--release",
-        "-p",
-        "tests-integration",
-        "--test",
-        "fuzz",
-        "--no-run",
-        "--message-format=json",
-    ]);
-    if instrument {
-        let target = fuzz_dir().join("target/sweep-cov");
-        // Build scripts and proc macros can emit profiles too. Keep those out of the report.
-        cmd.arg("--target-dir")
-            .arg(&target)
-            .env("RUSTFLAGS", "-C instrument-coverage")
-            .env("LLVM_PROFILE_FILE", target.join("build-%p-%m.profraw"));
-    }
-    cargo_executable(&stdout(&mut cmd)).expect("missing fuzz test executable in cargo output")
-}
-
-impl Sweep {
-    fn run(&self) {
-        assert!(
-            self.seeds > 0 && self.cases > 0 && self.workers > 0,
-            "seeds, cases and workers must be positive"
-        );
-        let bin = sweep_binary(self.no_build);
-        let listing = stdout(Command::new(&bin).arg("--list"));
-        let names = test_names(&listing, self.filter.as_deref());
-        assert!(!names.is_empty(), "no matching fuzz tests");
-        let mut jobs = Vec::new();
-        for i in 0..self.seeds {
-            let mut seed = self.seed_base.wrapping_add(i as u64);
-            if self.random {
-                seed = RandomState::new().hash_one((seed, SystemTime::now(), process::id()));
-            }
-            for &name in &names {
-                if i == 0 || !name.starts_with("api_edges::") {
-                    jobs.push((name, seed));
-                }
-            }
-        }
-
-        run_tests(&bin, &jobs, self.cases, self.workers, None);
-    }
-}
-
-fn run_tests(
-    bin: &Path,
-    jobs: &[(&str, u64)],
-    cases: usize,
-    workers: usize,
-    profile_dir: Option<&Path>,
-) {
-    let next = AtomicUsize::new(0);
-    let failures = AtomicUsize::new(0);
-    thread::scope(|scope| {
-        for _ in 0..workers.min(jobs.len()) {
-            scope.spawn(|| {
-                loop {
-                    let idx = next.fetch_add(1, Ordering::Relaxed);
-                    let Some(&(name, seed)) = jobs.get(idx) else {
-                        break;
-                    };
-                    let profile =
-                        profile_dir.map(|dir| dir.join(format!("sweep-{idx}-%p-%m.profraw")));
-                    if !run_test(bin, name, seed, cases, profile.as_deref()) {
-                        failures.fetch_add(1, Ordering::Relaxed);
-                    }
-                }
-            });
-        }
-    });
-    if failures.into_inner() > 0 {
-        process::exit(1);
-    }
-}
-
-fn run_test(bin: &Path, name: &str, seed: u64, cases: usize, profile: Option<&Path>) -> bool {
-    let mut cmd = Command::new(bin);
-    cmd.current_dir(Path::new(ROOT).join("tests-integration"))
-        .args(["--exact", name])
-        .env("UNFOLD_FUZZ_SEED", seed.to_string())
-        .env("UNFOLD_FUZZ_CASES", cases.to_string());
-    if let Some(path) = profile {
-        cmd.arg("--test-threads=1").env("LLVM_PROFILE_FILE", path);
-    }
-    let output = cmd.output().expect("run fuzz test");
-    if output.status.success() {
-        println!("[PASS] {name} seed={seed} cases={cases}");
-    } else {
-        eprintln!(
-            "[FAIL] {name} seed={seed} cases={cases}\n{}{}\n\
-             UNFOLD_FUZZ_SEED={seed} UNFOLD_FUZZ_CASES={cases} \
-             cargo test --release -p tests-integration --test fuzz -- --exact {name}",
-            String::from_utf8_lossy(&output.stdout),
-            String::from_utf8_lossy(&output.stderr)
-        );
-    }
-    output.status.success()
-}
-
 fn llvm_tool(bin: &Path, name: &str) -> PathBuf {
     let path = bin.join(format!("{name}{EXE_SUFFIX}"));
     assert!(
@@ -517,41 +252,7 @@ fn llvm_tool(bin: &Path, name: &str) -> PathBuf {
     path
 }
 
-fn sweep_coverage(cases: usize, dir: &Path) -> (PathBuf, Vec<PathBuf>) {
-    let bin = build_sweep(true);
-    if dir.exists() {
-        fs::remove_dir_all(dir).expect("clear previous sweep profiles");
-    }
-    fs::create_dir_all(dir).expect("create sweep profile directory");
-    // Listing an instrumented binary also writes a profile. Keep it out of the merge.
-    let listing = stdout(Command::new(&bin).arg("--list").env(
-        "LLVM_PROFILE_FILE",
-        fuzz_dir().join("target/sweep-cov/list-%p-%m.profraw"),
-    ));
-    let jobs: Vec<_> = test_names(&listing, None)
-        .into_iter()
-        .map(|name| (name, 0))
-        .collect();
-    assert!(!jobs.is_empty(), "no integration tests found for coverage");
-
-    // Give each test its own LLVM counters to avoid contention across tests.
-    let workers = parallelism().saturating_sub(2).clamp(1, 8);
-    run_tests(&bin, &jobs, cases, workers, Some(dir));
-
-    let profiles: Vec<_> = fs::read_dir(dir)
-        .expect("read sweep profile directory")
-        .map(|entry| entry.expect("read sweep profile").path())
-        .filter(|path| path.extension().is_some_and(|ext| ext == "profraw") && path.is_file())
-        .collect();
-    assert!(
-        profiles.len() >= jobs.len(),
-        "missing sweep coverage profiles"
-    );
-    (bin, profiles)
-}
-
-fn coverage(target: TargetArg, sweep_cases: Option<usize>, badge: Option<PathBuf>) {
-    assert!(sweep_cases != Some(0), "--sweep-cases must be positive");
+fn coverage(target: TargetArg, badge: Option<PathBuf>) {
     let triple = host();
     let sysroot = stdout(find_command("rustc").args(["+nightly", "--print", "sysroot"]));
     let tools = Path::new(sysroot.trim())
@@ -584,11 +285,6 @@ fn coverage(target: TargetArg, sweep_cases: Option<usize>, badge: Option<PathBuf
         }
         report.arg(binaries.join(format!("{name}{EXE_SUFFIX}")));
         profiles.push(coverage.join(name).join("coverage.profdata"));
-    }
-    if let Some(cases) = sweep_cases {
-        let (bin, raw) = sweep_coverage(cases, &coverage.join("sweep"));
-        profiles.extend(raw);
-        report.arg("-object").arg(bin);
     }
     let profile = if profiles.len() == 1 {
         profiles.remove(0)
@@ -862,33 +558,6 @@ mod tests {
         std::os::unix::fs::symlink("unmanaged", &other).unwrap();
         assert!(prepare_corpus(&other).is_err());
         assert!(!root.path.join("unmanaged").exists());
-    }
-
-    #[test]
-    fn extracts_only_fuzz_executable() {
-        let messages = r#"
-{"reason":"compiler-artifact","target":{"name":"fuzz"},"executable":null}
-{"reason":"compiler-artifact","target":{"name":"other"},"executable":"/tmp/wrong"}
-{"reason":"compiler-artifact","target":{"kind":["test"], "name": "fuzz"},"executable":"C:\\build, dir\\fuzz-123.exe"}
-{"reason":"build-finished","success":true}"#;
-        assert_eq!(
-            cargo_executable(messages),
-            Some(PathBuf::from(r"C:\build, dir\fuzz-123.exe"))
-        );
-        assert_eq!(cargo_executable("not JSON"), None);
-    }
-
-    #[test]
-    fn lists_only_matching_tests() {
-        let listing = "api_edges::bad: test\ninvariance::scale: test\nother: benchmark\n\n2 tests, 1 benchmark";
-        assert_eq!(
-            test_names(listing, None),
-            ["api_edges::bad", "invariance::scale"]
-        );
-        assert_eq!(
-            test_names(listing, Some("invariance")),
-            ["invariance::scale"]
-        );
     }
 
     #[test]

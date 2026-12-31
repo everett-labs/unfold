@@ -12,9 +12,9 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//! Randomized adversarial chains, invariance checks and API edge cases for unfold-core.
+//! Property tests for adversarial option chains, invariants and API edge cases.
 //!
-//! Set UNFOLD_FUZZ_CASES to increase the per-test sweep and UNFOLD_FUZZ_SEED to
+//! Set UNFOLD_PROP_CASES to control the case count and UNFOLD_PROP_SEED to
 //! a numeric offset or "random". Replay a failure with its reported numeric offset.
 
 mod api_edges;
@@ -31,17 +31,17 @@ use std::hash::BuildHasher;
 use std::sync::OnceLock;
 use std::time::SystemTime;
 
-fn fuzz_case_count(default: usize) -> usize {
-    env::var("UNFOLD_FUZZ_CASES")
+fn property_case_count(default: usize) -> usize {
+    env::var("UNFOLD_PROP_CASES")
         .ok()
         .and_then(|value| value.parse().ok())
         .filter(|&count| count > 0)
         .unwrap_or(default)
 }
 
-fn fuzz_seed_offset() -> u64 {
+fn property_seed_offset() -> u64 {
     static OFFSET: OnceLock<u64> = OnceLock::new();
-    *OFFSET.get_or_init(|| match env::var("UNFOLD_FUZZ_SEED").as_deref() {
+    *OFFSET.get_or_init(|| match env::var("UNFOLD_PROP_SEED").as_deref() {
         Ok("random") => RandomState::new().hash_one(SystemTime::now()),
         Ok(value) => value.parse().unwrap_or(0),
         Err(_) => 0,

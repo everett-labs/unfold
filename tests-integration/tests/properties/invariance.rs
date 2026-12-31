@@ -31,7 +31,6 @@ use unfold_core::RatePoint;
 use unfold_core::Surface;
 use unfold_core::unfold_with;
 
-use crate::fuzz_case_count;
 use crate::harness::Rng;
 use crate::harness::Stream;
 use crate::harness::SynthParams;
@@ -41,6 +40,7 @@ use crate::harness::build_synthetic_chain;
 use crate::harness::case;
 use crate::harness::checked;
 use crate::harness::dividend_chain;
+use crate::property_case_count;
 
 #[derive(Clone, Copy, PartialEq)]
 enum Comparison {
@@ -238,7 +238,7 @@ fn permute<T: PartialEq + Clone>(rng: &mut Rng, items: &mut [T]) {
 
 #[test]
 fn permutation_invariance_holds_across_randomized_chains() {
-    for i in 0..fuzz_case_count(24) {
+    for i in 0..property_case_count(24) {
         let (mut rng, ctx) = case(Stream::Permutation, i);
         let mut chain = paired_chain(&mut rng, Comparison::Permutation);
         let original = checked(fit_surface(&chain, &ctx), &ctx);
@@ -290,7 +290,7 @@ fn rescale(chain: &mut OptionChain, scale: f64) {
 #[test]
 fn scale_invariance_holds_across_randomized_chains() {
     let mut failures = Vec::new();
-    for i in 0..fuzz_case_count(24) {
+    for i in 0..property_case_count(24) {
         let (mut rng, ctx) = case(Stream::Scale, i);
         let mut chain = paired_chain(&mut rng, Comparison::Scale);
         let original = checked(fit_surface(&chain, &ctx), &ctx);
@@ -312,7 +312,7 @@ fn scale_invariance_holds_across_randomized_chains() {
 
 #[test]
 fn empty_references_produce_bit_identical_fits() {
-    for i in 0..fuzz_case_count(16) {
+    for i in 0..property_case_count(16) {
         let (mut rng, ctx) = case(Stream::EmptyReferences, i);
         let chain = paired_chain(&mut rng, Comparison::Empty);
         let mut wire = checked(serde_json::to_value(chain), &ctx);
@@ -353,7 +353,7 @@ fn snapshot_roundtrip_preserves_surface_and_discrete_carry() {
     // A declared payment is a prior. Randomized fits need not publish it.
     let (mut rng, ctx) = case(Stream::RoundTrip, 0);
     let control = (dividend_chain(&mut rng), ctx);
-    let randomized = (0..fuzz_case_count(20)).map(|i| {
+    let randomized = (0..property_case_count(20)).map(|i| {
         let (mut rng, ctx) = case(Stream::RoundTrip, i + 1);
         (paired_chain(&mut rng, Comparison::Snapshot), ctx)
     });

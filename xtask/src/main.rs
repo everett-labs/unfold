@@ -14,11 +14,16 @@
 
 mod docs;
 mod fuzz;
+mod prop;
 
 use std::process::Command as StdCommand;
+use std::process::Stdio;
+use std::thread;
 
 use clap::Parser;
 use clap::Subcommand;
+
+const ROOT: &str = env!("CARGO_WORKSPACE_DIR");
 
 #[derive(Parser)]
 struct Command {
@@ -33,6 +38,7 @@ impl Command {
             SubCommand::CheckDocs => docs::check(),
             SubCommand::Fuzz(cmd) => cmd.run(),
             SubCommand::Lint(cmd) => cmd.run(),
+            SubCommand::Prop(cmd) => cmd.run(),
             SubCommand::Test(cmd) => cmd.run(),
         }
     }
@@ -44,10 +50,12 @@ enum SubCommand {
     Build(CommandBuild),
     #[clap(about = "Check README links and registry compatibility.")]
     CheckDocs,
-    #[command(subcommand, about = "Run fuzz targets and integration sweeps.")]
+    #[command(subcommand, about = "Run coverage-guided libFuzzer targets.")]
     Fuzz(fuzz::CommandFuzz),
     #[clap(about = "Run format, clippy, TOML, spellcheck, license, README, and rustdoc checks.")]
     Lint(CommandLint),
+    #[command(about = "Run randomized property tests across multiple seeds.")]
+    Prop(prop::CommandProp),
     #[clap(about = "Run workspace tests.")]
     Test(CommandTest),
 }
@@ -97,11 +105,24 @@ impl CommandLint {
     }
 }
 
+fn parallelism() -> usize {
+    thread::available_parallelism().map_or(1, usize::from)
+}
+
+fn stdout(cmd: &mut StdCommand) -> String {
+    let result = cmd
+        .stderr(Stdio::inherit())
+        .output()
+        .expect("failed to start command");
+    assert!(result.status.success(), "{cmd:?} failed: {}", result.status);
+    String::from_utf8(result.stdout).expect("expected UTF-8 command output")
+}
+
 fn find_command(cmd: &str) -> StdCommand {
     match which::which(cmd) {
         Ok(exe) => {
             let mut cmd = StdCommand::new(exe);
-            cmd.current_dir(env!("CARGO_WORKSPACE_DIR"));
+            cmd.current_dir(ROOT);
             cmd
         }
         Err(err) => {

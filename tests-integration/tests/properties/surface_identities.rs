@@ -36,7 +36,6 @@ use unfold_core::PremiumStyle::Upfront;
 use unfold_core::Surface;
 use unfold_core::unfold;
 
-use crate::fuzz_case_count;
 use crate::harness::Rng;
 use crate::harness::Stream;
 use crate::harness::SynthParams;
@@ -45,6 +44,7 @@ use crate::harness::black76;
 use crate::harness::build_synthetic_chain;
 use crate::harness::case;
 use crate::harness::checked;
+use crate::property_case_count;
 
 #[track_caller]
 fn close(a: f64, b: f64, tol: f64, ctx: &str) {
@@ -162,7 +162,7 @@ fn probabilities(s: &Surface, e: InterpolatedExpiry<'_>, ctx: &str) {
 
 #[test]
 fn distribution_expectation_and_variance_coherence() {
-    for i in 0..fuzz_case_count(16) {
+    for i in 0..property_case_count(16) {
         let (mut rng, ctx) = case(Stream::Distribution, i);
         let s = surface(i, &mut rng, &ctx);
         let factor = *rng.choose(&[0.125, 8., 64.]);
@@ -420,7 +420,7 @@ impl Probe<'_> {
 
 #[test]
 fn delta_smile_inversion_and_greeks_consistency() {
-    for i in 0..fuzz_case_count(16) {
+    for i in 0..property_case_count(16) {
         let (mut rng, ctx) = case(Stream::Greeks, i);
         let s = surface(i, &mut rng, &ctx);
         for (j, t) in maturities(&s, &mut rng, &ctx).into_iter().enumerate() {

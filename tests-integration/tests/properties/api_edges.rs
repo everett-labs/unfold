@@ -35,7 +35,6 @@ use unfold_core::Surface;
 use unfold_core::SurfaceSnapshot;
 use unfold_core::unfold_with;
 
-use crate::fuzz_case_count;
 use crate::harness::Rng;
 use crate::harness::Stream;
 use crate::harness::SynthParams;
@@ -47,6 +46,7 @@ use crate::harness::case;
 use crate::harness::check_adversarial_fit;
 use crate::harness::checked;
 use crate::harness::dividend_chain;
+use crate::property_case_count;
 
 fn book(spec: ContractSpec, spot: f64, r: f64) -> SynthParams {
     SynthParams {
@@ -167,7 +167,7 @@ fn anchored_refits_preserve_invariants_across_perturbed_chains() {
         ContractSpec::linear_futures(European, Upfront),
         ContractSpec::inverse_spot(),
     ];
-    let count = fuzz_case_count(50);
+    let count = property_case_count(50);
     for (i, spec) in specs.into_iter().enumerate().take(count) {
         let (mut rng, ctx) = case(Stream::Anchors, i);
         let mut params = book(spec, 100., 0.04);

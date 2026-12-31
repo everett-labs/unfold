@@ -12,7 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//! Reproducible sampling, independent option pricing and checks shared by the fuzz tests.
+//! Reproducible sampling, independent option pricing and checks shared by the property tests.
 
 use std::collections::BTreeSet;
 use std::f64::consts::FRAC_1_SQRT_2;
@@ -39,7 +39,7 @@ use unfold_core::audit_surface;
 use unfold_core::score_quotes;
 use unfold_core::unfold_with;
 
-use crate::fuzz_seed_offset;
+use crate::property_seed_offset;
 
 // Stable discriminants keep replay independent of the number of cases in other tests.
 pub enum Stream {
@@ -63,9 +63,9 @@ pub enum Stream {
 }
 
 pub fn case(stream: Stream, idx: usize) -> (Rng, String) {
-    let offset = fuzz_seed_offset();
+    let offset = property_seed_offset();
     let seed = Rng::case_seed(stream as u64, idx as u64) ^ offset;
-    let ctx = format!("case_idx={idx} seed={seed} UNFOLD_FUZZ_SEED={offset}");
+    let ctx = format!("case_idx={idx} seed={seed} UNFOLD_PROP_SEED={offset}");
     (Rng::from_seed(seed), ctx)
 }
 
