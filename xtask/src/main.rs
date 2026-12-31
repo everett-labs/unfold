@@ -13,6 +13,7 @@
 // limitations under the License.
 
 mod docs;
+mod fuzz;
 
 use std::process::Command as StdCommand;
 
@@ -30,6 +31,7 @@ impl Command {
         match self.sub {
             SubCommand::Build(cmd) => cmd.run(),
             SubCommand::CheckDocs => docs::check(),
+            SubCommand::Fuzz(cmd) => cmd.run(),
             SubCommand::Lint(cmd) => cmd.run(),
             SubCommand::Test(cmd) => cmd.run(),
         }
@@ -42,6 +44,8 @@ enum SubCommand {
     Build(CommandBuild),
     #[clap(about = "Check README links and registry compatibility.")]
     CheckDocs,
+    #[command(subcommand, about = "Run fuzz targets and integration sweeps.")]
+    Fuzz(fuzz::CommandFuzz),
     #[clap(about = "Run format, clippy, TOML, spellcheck, license, README, and rustdoc checks.")]
     Lint(CommandLint),
     #[clap(about = "Run workspace tests.")]

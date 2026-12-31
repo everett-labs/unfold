@@ -16,7 +16,16 @@
 builtin = "Apache-2.0"
 
 [files]
-excludes = ['Cargo.lock', 'fixtures/**', 'target/**']
+excludes = [
+  'Cargo.lock',
+  'fixtures/**',
+  'fuzz/Cargo.lock',
+  'fuzz/artifacts/**',
+  'fuzz/corpus/**',
+  'fuzz/coverage/**',
+  'fuzz/target/**',
+  'target/**',
+]
 includes = ['**/*.rs', '**/*.yml', '**/*.yaml', '**/*.toml']
 
 [props]
