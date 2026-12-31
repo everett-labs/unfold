@@ -419,7 +419,9 @@ fn config_counts_and_tolerances_validate_bounds() {
         assert_invalid_config(&cfg, "american.min_tree_steps");
     }
     cfg.american.min_tree_steps = 2;
-    for n in [7, usize::MAX] {
+    cfg.spline.max_intervals = 4_096;
+    cfg.validate().unwrap();
+    for n in [7, 4_097, usize::MAX] {
         cfg.spline.max_intervals = n;
         assert_invalid_config(&cfg, "spline.max_intervals");
     }

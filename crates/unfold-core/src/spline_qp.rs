@@ -23,7 +23,6 @@ mod quotes;
 mod spline;
 mod surface;
 
-use std::alloc::Layout;
 use std::collections::BTreeMap;
 use std::collections::BTreeSet;
 use std::collections::HashSet;
@@ -70,12 +69,13 @@ pub(crate) use crate::spline_qp::surface::snapshot::ExpirySnapshot;
 
 const GAP: f64 = 1e-8;
 const LOGNORMAL: f64 = 0.002;
+const MAX_SPLINE_INTERVALS: usize = 4_096;
 
 /// Controls grid resolution, smoothing, quote uncertainty, tail behavior,
 /// solver tolerances and anchoring to a previous fit.
 #[derive(Debug, Clone)]
 pub struct SplineConfig {
-    /// Maximum intervals per expiry (default 48, minimum 8).
+    /// Maximum intervals per expiry in `8..=4096` (default `48`).
     pub max_intervals: usize,
     /// Base penalty for density slope and curvature (default 0.2).
     /// Sparse, uncertain observations can increase this penalty up to fivefold.
@@ -128,10 +128,11 @@ impl Default for SplineConfig {
 impl SplineConfig {
     /// Check grid resolution, penalty weights, solver tolerance and tail parameters.
     pub fn validate(&self) -> Result<()> {
-        if self.max_intervals < 8 || Layout::array::<[f64; 4]>(self.max_intervals).is_err() {
-            bail!(UnfoldError::invalid_input(
-                "spline.max_intervals must be at least 8 and fit in memory"
-            ));
+        if !(8..=MAX_SPLINE_INTERVALS).contains(&self.max_intervals) {
+            bail!(UnfoldError::invalid_input(format!(
+                "spline.max_intervals must be in 8..={MAX_SPLINE_INTERVALS}, got {}",
+                self.max_intervals
+            )));
         }
         non_negative("spline.density_smooth", self.density_smooth)?;
         non_negative("spline.tenor_smooth", self.tenor_smooth)?;
