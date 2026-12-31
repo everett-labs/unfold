@@ -522,7 +522,10 @@ fn run_parallel<J: Sync, T: Send>(jobs: &[J], work: impl Fn(&J) -> T + Sync) -> 
             .collect::<Vec<_>>();
         let mut results = run();
         for handle in handles {
-            results.extend(handle.join().unwrap());
+            match handle.join() {
+                Ok(batch) => results.extend(batch),
+                Err(payload) => std::panic::resume_unwind(payload),
+            }
         }
         results
     });

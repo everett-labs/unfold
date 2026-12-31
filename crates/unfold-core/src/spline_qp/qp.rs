@@ -197,10 +197,11 @@ impl Entries {
             // Compact the sorted column in place after exact cancellation.
             for k in first..rows.len() {
                 let i = rows[k];
-                let v = sums[i].take().unwrap();
-                if v != 0. {
-                    rows[values.len()] = i;
-                    values.push(v);
+                if let Some(v) = sums[i].take() {
+                    if v != 0. {
+                        rows[values.len()] = i;
+                        values.push(v);
+                    }
                 }
             }
             rows.truncate(values.len());

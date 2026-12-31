@@ -46,6 +46,7 @@ use crate::carry::CarrySource;
 use crate::chain::OptionKind;
 use crate::chain::PreparedExpiry;
 use crate::error::Result;
+use crate::error::UnfoldError;
 use crate::prices::NormalizedCall;
 use crate::spline_qp::Surface;
 use crate::validation::non_negative;
@@ -116,6 +117,15 @@ impl Surface {
         (index < self.n_expiries()).then_some(Expiry {
             surface: self,
             index,
+        })
+    }
+
+    pub(crate) fn try_expiry(&self, index: usize) -> Result<Expiry<'_>> {
+        self.expiry(index).ok_or_else(|| {
+            exn::Exn::new(UnfoldError::solver_failure(format!(
+                "expiry index {index} out of range (len {})",
+                self.n_expiries()
+            )))
         })
     }
 

@@ -465,15 +465,14 @@ impl ParitySlice {
         }
         // Record which quotes define the screening line. Dropping distant
         // outliers need not move its centre if those quotes both survive.
-        let mut ranked = voters.clone();
-        ranked.sort_by(|&i, &j| {
-            pairs[i]
-                .prepaid(discount)
-                .unwrap()
-                .total_cmp(&pairs[j].prepaid(discount).unwrap())
-        });
-        let middle = [ranked[(n - 1) / 2], ranked[n / 2]];
-        let [a, b] = middle.map(|i| pairs[i].prepaid(discount).unwrap());
+        let mut ranked: Vec<(usize, f64)> = voters
+            .iter()
+            .filter_map(|&i| Some((i, pairs[i].prepaid(discount)?)))
+            .collect();
+        ranked.sort_by(|a, b| a.1.total_cmp(&b.1));
+        let m = ranked.len();
+        let [(i_lo, a), (i_hi, b)] = [ranked[(m - 1) / 2], ranked[m / 2]];
+        let middle = [i_lo, i_hi];
         let prepaid = a.midpoint(b);
         let mut widths: Vec<_> = voters.iter().map(|&i| pairs[i].spread).collect();
         let typical = median(&mut widths).max(2.0 * tick);
@@ -935,7 +934,7 @@ fn exercise_bounds(chain: &PreparedChain<'_>, slices: &[ParitySlice]) -> Vec<(f6
         .filter_map(|p| {
             let index = strikes
                 .binary_search_by(|pair| pair.strike.total_cmp(&p.strike))
-                .unwrap();
+                .ok()?;
             let pair = strikes[index];
             let call = chain.rows[pair.call].raw_spread()?;
             let put = chain.rows[pair.put].raw_spread()?;
@@ -1057,7 +1056,10 @@ impl DiscountScreen {
                 let spread = if american {
                     call.map_or(0., |s| s.width()) + put.map_or(0., |s| s.width())
                 } else {
-                    upper.unwrap() - lower.unwrap()
+                    let (Some(lo), Some(hi)) = (lower, upper) else {
+                        return None;
+                    };
+                    hi - lo
                 };
                 Some((
                     pair,

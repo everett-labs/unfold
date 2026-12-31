@@ -709,7 +709,7 @@ pub(super) fn reliability(
     for (j, rows) in chain.expiry_rows().enumerate() {
         let (f, d, t) = (carry.f[j], carry.d[j], carry.times[j]);
         let selection = pilot.resolved_quote_selection()[j];
-        let pricer = pilot.expiry(j).unwrap().pricer();
+        let pricer = pilot.try_expiry(j)?.pricer();
         // On a funded spot term with no pairs, discarding every deep ITM
         // quote would leave a whole wing without any price observations.
         let funded_wing = !chain.spec.is_futures()
@@ -842,7 +842,7 @@ pub(super) fn standalone_smoothing(
     let carry = pilot.carry();
     let (f, d, t) = (carry.f[0], carry.d[0], carry.times[0]);
     let scale = carry.premium_scale(0);
-    let pricer = pilot.expiry(0).unwrap().pricer();
+    let pricer = pilot.try_expiry(0)?.pricer();
     let mut indices = chain.expiries[0]
         .rows
         .clone()

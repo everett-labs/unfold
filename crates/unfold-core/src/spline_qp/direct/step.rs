@@ -37,6 +37,7 @@ use crate::carry::MIN_PUBLISHED_DIVIDEND_RATIO;
 use crate::carry::log_price_ratio;
 use crate::chain::OptionKind;
 use crate::chain::PreparedChain;
+use crate::chain::PreparedRateCurve;
 use crate::chain::RATE_DEADBAND;
 use crate::engine::ResolvedQuoteSelection;
 use crate::error::Result;
@@ -406,7 +407,25 @@ struct CarryShape {
     yield_bend: Bend,
 }
 
-type Regularizer = Box<dyn Fn(&[f64]) -> f64 + Send + Sync>;
+type RegularizerFn = Box<dyn Fn(&[f64]) -> f64 + Send + Sync>;
+
+struct Regularizer(RegularizerFn);
+
+impl Regularizer {
+    fn new(f: impl Fn(&[f64]) -> f64 + Send + Sync + 'static) -> Self {
+        Self(Box::new(f))
+    }
+
+    fn eval(&self, x: &[f64]) -> f64 {
+        (self.0)(x)
+    }
+}
+
+impl Default for Regularizer {
+    fn default() -> Self {
+        Self::new(|_| 0.)
+    }
+}
 pub(super) struct Extrapolated {
     pub surface: Surface,
     pub basis: f64,
@@ -425,7 +444,7 @@ pub(super) struct Variables<'a> {
     metric: Vec<(Row, f64)>,
     quotes: Vec<Vec<QuoteModel<'a>>>,
     pairs: Vec<Vec<PairModel>>,
-    regularizer: Option<Regularizer>,
+    regularizer: Regularizer,
     shapes: Vec<CarryShape>,
     reg_len: usize,
     wing_slacks: Vec<(usize, Row)>,
@@ -511,9 +530,8 @@ impl Variables<'_> {
     }
 
     fn eval_regularizer(&self, x: &[f64], at: &DecodedCarry, carry: &DecodedCarry) -> f64 {
-        let regularizer = self.regularizer.as_ref().unwrap();
         if self.free_carry.is_empty() {
-            return regularizer(x) + self.shape_cost(carry) - self.shape_cost(at);
+            return self.regularizer.eval(x) + self.shape_cost(carry) - self.shape_cost(at);
         }
         // Reprice the regularizer at the same physical carry as the quotes.
         let mut actual = x.to_vec();
@@ -530,12 +548,11 @@ impl Variables<'_> {
             };
             actual[column] = delta / scale;
         }
-        regularizer(&actual) + self.shape_cost(carry) - self.shape_cost(at)
+        self.regularizer.eval(&actual) + self.shape_cost(carry) - self.shape_cost(at)
     }
 
     fn evaluate(&mut self, x: &[f64], damping: f64, at: &DecodedCarry, carry: &DecodedCarry) {
-        let regularizer = self.regularizer.as_ref().unwrap();
-        self.change = regularizer(x) + self.predicted_shape_cost(x) - self.shape_cost(at);
+        self.change = self.regularizer.eval(x) + self.predicted_shape_cost(x) - self.shape_cost(at);
         self.predicted = self.change;
         for m in self.quotes.iter().flatten() {
             self.predicted += m.change(m.value + m.movement.eval(x));
@@ -1039,7 +1056,11 @@ impl Step<'_> {
     ) -> Row {
         let prior = match mode {
             Select { allowed, .. } => {
-                allowed[j].then(|| self.probe.carry.dividend_pv_steps().unwrap()[j])
+                if allowed[j] {
+                    self.probe.carry.dividend_pv_steps().map(|steps| steps[j])
+                } else {
+                    None
+                }
             }
             Debias(support) => support[j],
         };
@@ -1254,19 +1275,13 @@ fn expiry_parity_precision(rows: &[LinearQuote<'_>], forward: f64) -> f64 {
 }
 
 impl<'a> Step<'a> {
-    fn clamped_curve_rate(&self, j: usize) -> Option<f64> {
+    fn clamped_curve_rate(&self, curve: &PreparedRateCurve, j: usize) -> f64 {
         let chain = self.probe.chain;
-        let curve = chain.rate_curve.as_ref()?;
         let t = self.current.carry().times[j];
         let rate_bounds = self
             .carry
             .rate_bounds(chain.spec, chain.expiries[j].public_forward.is_some());
-        Some(super::shifted_curve_rate(
-            curve,
-            t,
-            rate_bounds,
-            self.fixed_curve_shift.unwrap_or(0.0),
-        ))
+        super::shifted_curve_rate(curve, t, rate_bounds, self.fixed_curve_shift.unwrap_or(0.0))
     }
 
     fn funding_prior(&self) -> Option<&FundingPrior> {
@@ -1425,9 +1440,9 @@ impl<'a> Step<'a> {
         mut pending: Option<&mut Vec<PendingLoss>>,
     ) {
         self.model.next_basis = self.basis;
-        if self.probe.chain.rate_curve.is_none() {
+        let Some(rate_curve) = self.probe.chain.rate_curve.as_ref() else {
             return;
-        }
+        };
         self.model.active_basis = false;
         self.model.basis_move = Row::default();
         if self.funding_prior.is_none() {
@@ -1452,7 +1467,7 @@ impl<'a> Step<'a> {
                     if !self.model.discounts[j].has_terms() {
                         continue;
                     }
-                    let z = self.clamped_curve_rate(j).unwrap();
+                    let z = self.clamped_curve_rate(rate_curve, j);
                     let gap = -at.d[j].ln() / t - z;
                     // A spot expiry votes from its own discount evidence.
                     // A parallel shift also moves earlier exercise dates
@@ -1495,7 +1510,7 @@ impl<'a> Step<'a> {
             if !self.model.discounts[j].has_terms() {
                 continue;
             }
-            let z = self.clamped_curve_rate(j).unwrap();
+            let z = self.clamped_curve_rate(rate_curve, j);
             let scale = prior.scales[j];
             let r0 = (-at.d[j].ln() - (z + self.basis) * t) / scale;
             let weight = prior.rate_weights[j];
@@ -1536,9 +1551,9 @@ impl<'a> Step<'a> {
     }
 
     fn rate_change_with(&self, next_basis: f64, next_log_d: impl Fn(usize) -> f64) -> f64 {
-        if self.probe.chain.rate_curve.is_none() {
+        let Some(rate_curve) = self.probe.chain.rate_curve.as_ref() else {
             return 0.0;
-        }
+        };
         let Some(prior) = self.funding_prior() else {
             return 0.0;
         };
@@ -1556,7 +1571,7 @@ impl<'a> Step<'a> {
             if weight <= 0.0 {
                 continue;
             }
-            let z = self.clamped_curve_rate(j).unwrap();
+            let z = self.clamped_curve_rate(rate_curve, j);
             let scale = prior.scales[j];
             let loss =
                 |log_d: f64, b: f64| huber((((log_d + (z + b) * t) / scale).abs() - 1.).max(0.));
@@ -1736,7 +1751,7 @@ impl<'a> Step<'a> {
         let (f, t) = (at.f[j], at.times[j]);
         let tangent = market.tangent_for_expiry(j, self.current.default_min_tree_steps);
         let curve = self.current.curve(j);
-        let pricer = self.current.expiry(j).unwrap().pricer();
+        let pricer = self.current.try_expiry(j)?.pricer();
         let mut rows = chain.expiries[j]
             .rows
             .clone()
@@ -1845,12 +1860,11 @@ impl<'a> Step<'a> {
             for q in rows {
                 let i = q.index;
                 let r = &chain.rows[i];
-                let (target, half, sign) = match r.raw_spread() {
-                    Some(s) => (s.midpoint().value(), s.width() / 2., 1.),
-                    None => match r.bid {
-                        Some(b) => (b.value(), 0., -1.),
-                        None => (r.ask.unwrap().value(), 0., 1.),
-                    },
+                let (target, half, sign) = match (r.raw_spread(), r.bid, r.ask) {
+                    (Some(s), _, _) => (s.midpoint().value(), s.width() / 2., 1.),
+                    (None, Some(b), _) => (b.value(), 0., -1.),
+                    (None, None, Some(a)) => (a.value(), 0., 1.),
+                    (None, None, None) => continue,
                 };
                 let floor = self.probe.cfg.noise_floor_vp * 0.01 * q.vega;
                 let noise = r.tick.hypot(half).hypot(floor);
@@ -2092,7 +2106,7 @@ impl<'a> Step<'a> {
         let linear = self.prepare(qp)?;
         self.model.reg_len = qp.num_vars();
         self.model.wing_slacks = qp.wing_slacks();
-        self.model.regularizer = Some(Box::new(qp.regularizer()));
+        self.model.regularizer = Regularizer::new(qp.regularizer());
 
         self.model.add_shape(qp);
         self.add_funding(qp, &linear, Some(pending));
@@ -2528,7 +2542,7 @@ impl<'a> Step<'a> {
         let chain = self.probe.chain;
         let batches = chain.map_expiries(|j| {
             let quotes = &self.model.quotes[j];
-            let pricer = trial.expiry(j).unwrap().pricer();
+            let pricer = trial.try_expiry(j)?.pricer();
             let mut local_cache = TerminalPrices::default();
             let mut reprice = |kind, k| -> Result<(f64, f64)> {
                 let price = pricer.audit_price(kind, k, Some(&mut local_cache))?.value();
@@ -2561,8 +2575,10 @@ impl<'a> Step<'a> {
                         repriced[index] = price;
                         (m.value, m.premium, m.opposite)
                     } else {
-                        let prev = previous
-                            .get_or_insert_with(|| self.current.expiry(j).unwrap().pricer());
+                        let prev = match previous {
+                            Some(ref prev) => prev,
+                            None => previous.insert(self.current.try_expiry(j)?.pricer()),
+                        };
                         let value = prev.price(r.kind, k)?;
                         let opposite = if r.opposite.is_none() {
                             let other = other_right(r.kind);

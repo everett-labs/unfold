@@ -895,7 +895,7 @@ impl<'a> Probe<'a> {
                         let pricer = match shifted.entry(expiry) {
                             Entry::Occupied(e) => e.into_mut(),
                             Entry::Vacant(e) => {
-                                let slice = surface.expiry(expiry).unwrap();
+                                let slice = surface.try_expiry(expiry)?;
                                 e.insert(CalendarPricers::new(slice).at_expiries(index)?)
                             }
                         };

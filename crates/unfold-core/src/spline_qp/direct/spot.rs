@@ -90,7 +90,7 @@ pub(super) fn fit(
                 bounds,
                 !cfg.carry.allow_negative_rates,
             );
-            seed.base = raw.trial(chain, at.s0, f, d, at.dividend_pv_steps().unwrap().to_vec())?;
+            seed.base = raw.trial(chain, at.s0, f, d, at.try_dividend_pv_steps()?.to_vec())?;
             attempt(&seed, true, &mut cuts, &mut spent)?
         }
         other => other?,
@@ -103,8 +103,9 @@ fn publication_floor(spot: f64) -> f64 {
 }
 
 fn support_at_floor(support: &[Option<f64>], old: &CarryCurve, new: &CarryCurve) -> bool {
-    let before = old.dividend_pv_steps().unwrap();
-    let after = new.dividend_pv_steps().unwrap();
+    let (Some(before), Some(after)) = (old.dividend_pv_steps(), new.dividend_pv_steps()) else {
+        return false;
+    };
     support.iter().any(Option::is_some)
         && support.iter().enumerate().all(|(j, event)| {
             event.is_none()
@@ -224,7 +225,7 @@ impl<'a> Driver<'a> {
     ) -> Result<Accepted> {
         let plateau = seed.plateau;
         let at = selected.surface.carry();
-        let mut kept = at.dividend_pv_steps().unwrap().to_vec();
+        let mut kept = at.try_dividend_pv_steps()?.to_vec();
         for pv in &mut kept {
             if *pv < at.s0 * MIN_PUBLISHED_DIVIDEND_RATIO {
                 *pv = 0.;
@@ -235,7 +236,7 @@ impl<'a> Driver<'a> {
             // terms require the payment itself to clear the full width of
             // the paired quotes. Selection noise is measured in half-widths.
             let long = kept.len() > 5;
-            let prior = seed.base.dividend_pv_steps().unwrap();
+            let prior = seed.base.try_dividend_pv_steps()?;
             for (j, v) in kept.iter_mut().enumerate().skip(1) {
                 let noise = seed.selection_noise[j];
                 let indistinct = if long {
@@ -321,7 +322,7 @@ impl<'a> Driver<'a> {
             )?;
             let at = fit.surface.carry();
             let floor = publication_floor(at.s0);
-            let cash = at.dividend_pv_steps().unwrap();
+            let cash = at.try_dividend_pv_steps()?;
             // A flat discount curve can absorb a jump. A rejected step at
             // the floor can leave the accepted payment just above it. Check
             // unresolved payments against clean financing before pruning.
@@ -396,7 +397,7 @@ impl<'a> Driver<'a> {
         }
         let mut base_loss = None;
         for (j, expiry) in chain.expiries.iter().enumerate() {
-            let h = fit.surface.carry().dividend_pv_steps().unwrap()[j];
+            let h = fit.surface.carry().try_dividend_pv_steps()?[j];
             // On linked long terms, a candidate can survive selection above two
             // half-widths and then shrink below that window's paired-quote
             // width during debiasing. Any undeclared payment that finishes
@@ -434,7 +435,7 @@ impl<'a> Driver<'a> {
                     // A nested refit tests exactly one removal. It cannot
                     // certify another payment that fell below the same floor.
                     let at = alt.surface.carry();
-                    let cash = at.dividend_pv_steps().unwrap();
+                    let cash = at.try_dividend_pv_steps()?;
                     let stable = support
                         .iter()
                         .enumerate()
@@ -470,7 +471,7 @@ impl<'a> Driver<'a> {
         let chain = self.probe.chain;
         let mut loss = 0.;
         for (j, rows) in chain.expiry_rows().enumerate() {
-            let pricer = s.expiry(j).unwrap().pricer();
+            let pricer = s.try_expiry(j)?.pricer();
             for i in rows.filter(|&i| self.selected[i] && self.reliability[i] > 0.) {
                 let r = &chain.rows[i];
                 let v = pricer.price(r.kind, r.strike)?;
@@ -934,11 +935,13 @@ fn forward_drift<'a>(
 
 fn priceable(surface: &Surface, chain: &PreparedChain<'_>) -> bool {
     chain.expiry_rows().enumerate().all(|(j, mut rows)| {
-        let pricer = surface.expiry(j).unwrap().pricer();
-        rows.all(|i| {
-            let k = chain.rows[i].strike;
-            pricer.european_price(OptionKind::Call, k).is_ok()
-                && pricer.european_price(OptionKind::Put, k).is_ok()
+        surface.expiry(j).is_some_and(|expiry| {
+            let pricer = expiry.pricer();
+            rows.all(|i| {
+                let k = chain.rows[i].strike;
+                pricer.european_price(OptionKind::Call, k).is_ok()
+                    && pricer.european_price(OptionKind::Put, k).is_ok()
+            })
         })
     })
 }

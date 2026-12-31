@@ -182,10 +182,10 @@ impl<'a> Mixture<'a> {
         let call: f64 = self
             .active()
             .map(|(w, curve)| {
-                let grid = curve.breaks();
-                let price = if j == grid[0] {
+                let (left, right) = curve.join_bounds();
+                let price = if j == left {
                     intrinsic + curve.put
-                } else if j == *grid.last().unwrap() {
+                } else if j == right {
                     curve.right
                 } else {
                     curve.call(j)
@@ -200,8 +200,8 @@ impl<'a> Mixture<'a> {
         let mut joins = self
             .active()
             .flat_map(|(_, c)| {
-                let grid = c.breaks();
-                [grid[0], *grid.last().unwrap()]
+                let (left, right) = c.join_bounds();
+                [left, right]
             })
             .collect::<Vec<_>>();
         joins.sort_unstable_by(f64::total_cmp);
@@ -280,7 +280,7 @@ struct Exponential {
 impl Exponential {
     fn new(curve: &Curve) -> Self {
         Self {
-            join: *curve.breaks().last().unwrap(),
+            join: curve.join_bounds().1,
             rate: curve.tails().1,
             call: curve.right,
         }
@@ -300,7 +300,9 @@ fn left_tail_cuts(mix: Mixture<'_>, end: f64, z: f64, mut split: impl FnMut(f64,
         return;
     }
     let mut powers = mix.active().map(|(w, c)| (w, Power::new(c)));
-    let (w, a) = powers.next().unwrap();
+    let Some((w, a)) = powers.next() else {
+        return;
+    };
     let (v, b) = powers.next().unwrap_or((0., a));
     let (p, r) = (a.alpha - 1., b.alpha - 1.);
     let q = |x| abs_d2(z, turn, x);
@@ -353,7 +355,9 @@ fn right_tail_cuts(mix: Mixture<'_>, start: f64, z: f64, mut split: impl FnMut(f
     // At a positive blended call, c' can be positive only if the faster
     // exponential is negative. Nonpositive calls have no strict IV.
     let mut wings = mix.active().map(|(w, c)| (w, Exponential::new(c)));
-    let (w, fast) = wings.next().unwrap();
+    let Some((w, fast)) = wings.next() else {
+        return;
+    };
     let Some((v, slow)) = wings.next() else {
         return;
     };
@@ -521,8 +525,11 @@ fn spline_cuts(mix: Mixture<'_>, z: f64, mut split: impl FnMut(f64, bool)) {
         .collect::<Vec<_>>();
     knots.sort_unstable_by(f64::total_cmp);
     knots.dedup();
-    left_tail_cuts(mix, knots[0], z, &mut split);
-    right_tail_cuts(mix, *knots.last().unwrap(), z, &mut split);
+    let (Some(&first), Some(&last)) = (knots.first(), knots.last()) else {
+        return;
+    };
+    left_tail_cuts(mix, first, z, &mut split);
+    right_tail_cuts(mix, last, z, &mut split);
 
     // Nested joins leave at least one spline and at most one analytic
     // wing on every elementary interval of the union.
@@ -532,12 +539,12 @@ fn spline_cuts(mix: Mixture<'_>, z: f64, mut split: impl FnMut(f64, bool)) {
         let mut wing = None;
         let mut check = false;
         for (w, curve) in mix.active() {
-            let grid = curve.breaks();
-            if b <= grid[0] {
+            let (left, right) = curve.join_bounds();
+            if b <= left {
                 let p = Power::new(curve);
                 check |= p.put < 0. || p.log_slope(b) > 0.;
                 wing = Some((w, Wing::Power(p)));
-            } else if a >= *grid.last().unwrap() {
+            } else if a >= right {
                 let e = Exponential::new(curve);
                 check |= e.call < 0. || e.log_slope(a) > 0.;
                 wing = Some((w, Wing::Exponential(e)));

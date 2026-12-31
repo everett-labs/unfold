@@ -149,6 +149,10 @@ impl DeliveryGroup {
         self.expiries[0]
     }
 
+    pub(crate) fn last_expiry(&self) -> usize {
+        self.expiries[self.expiries.len() - 1]
+    }
+
     pub(crate) fn tail_expiries(&self) -> &[usize] {
         &self.expiries[1..]
     }

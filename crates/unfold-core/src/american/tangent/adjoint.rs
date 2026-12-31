@@ -390,7 +390,8 @@ impl SpotAdjoint {
         let carry = schedule.carry;
         let expiry = schedule.expiry;
         let maturity = carry.times[expiry];
-        let published = carry.dividend_pv_steps().unwrap();
+        debug_assert!(carry.dividend_pv_steps().is_some());
+        let published = carry.dividend_pv_steps().unwrap_or(&[]);
         let knots: Vec<_> = published
             .iter()
             .take(expiry + 2)
@@ -521,8 +522,7 @@ impl SpotAdjoint {
             if raw.discount_active {
                 discount -= cash * point.remaining;
             }
-            if payments.peek().is_some_and(|p| p.time == point.time) {
-                let payment = payments.next().unwrap();
+            if let Some(payment) = payments.next_if(|p| p.time == point.time) {
                 let paid = if kind == OptionKind::Call { cash } else { 0. };
                 let amount = paid + remaining * point.discount;
                 discount += remaining * payment.pv.value;
@@ -539,11 +539,9 @@ impl SpotAdjoint {
             remaining += cash / point.discount.max(grid::MIN_SCALE);
         }
         // Grid nodes and off-grid exercises have distinct terminal normalizations.
-        self.points
-            .last()
-            .unwrap()
-            .raw
-            .project(-node_ratio, &mut curve);
+        if let Some(last) = self.points.last() {
+            last.raw.project(-node_ratio, &mut curve);
+        }
         self.event_anchor.project(-event_ratio, &mut curve);
         for payment in &self.payments {
             for original in &payment.originals {

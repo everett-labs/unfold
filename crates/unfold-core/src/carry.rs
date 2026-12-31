@@ -1301,6 +1301,12 @@ impl CarryCurve {
         self.dividends.as_ref().map(|s| s.pv_steps.as_slice())
     }
 
+    pub(crate) fn try_dividend_pv_steps(&self) -> Result<&[f64]> {
+        self.dividend_pv_steps().ok_or_else(|| {
+            exn::Exn::new(UnfoldError::invalid_input("missing spot dividend schedule"))
+        })
+    }
+
     pub(crate) fn dividend_ex_time(&self, j: usize) -> Option<f64> {
         let schedule = self.dividends.as_ref()?;
         if schedule.pv_steps[j] == 0.0 {
@@ -1486,7 +1492,7 @@ impl CarryInputs {
         }
         for group in self.calendar.groups() {
             let first = group.first_expiry();
-            let last = *group.expiries().last().unwrap();
+            let last = group.last_expiry();
             let forward = self.forwards[first];
             let rest = group.tail_expiries();
             if rest

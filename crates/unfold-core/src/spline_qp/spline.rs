@@ -235,7 +235,7 @@ impl Basis {
         qp.nonnegative(put.clone() - Row::constant(left_margin), min_norm);
         qp.le(put.clone(), Row::constant(l / power));
         qp.nonnegative(
-            calls.last().unwrap().clone() - Row::constant(right_margin),
+            calls[calls.len() - 1].clone() - Row::constant(right_margin),
             min_norm,
         );
         for f in &densities[1..n - 1] {
@@ -273,7 +273,7 @@ impl Basis {
             return Row::constant(1. - x) + self.put.clone() * (x / l).powf(self.axis.power);
         }
         if x > r {
-            return self.calls.last().unwrap().clone() * (-self.axis.rate * (x - r)).exp();
+            return self.calls[self.calls.len() - 1].clone() * (-self.axis.rate * (x - r)).exp();
         }
         let i = self.axis.span(x);
         self.axis
@@ -545,7 +545,7 @@ impl Curve {
             axis,
             pieces,
             put,
-            right: *controls.last().unwrap(),
+            right: controls[controls.len() - 1],
             controls,
         }
     }
@@ -581,6 +581,10 @@ impl Curve {
 
     pub fn breaks(&self) -> &[f64] {
         self.axis.breaks()
+    }
+
+    pub(crate) fn join_bounds(&self) -> (f64, f64) {
+        self.axis.bounds()
     }
     pub(crate) fn tails(&self) -> (f64, f64) {
         (self.axis.power, self.axis.rate)

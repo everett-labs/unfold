@@ -16,7 +16,15 @@
 //! Rust-owned buffer, then decodes its reply before the next call. No caller
 //! supplies a pointer, owns a Rust allocation, or borrows a surface across calls.
 
-#![cfg_attr(not(test), deny(clippy::panic, clippy::todo, clippy::unimplemented))]
+#![cfg_attr(
+    not(test),
+    deny(
+        clippy::panic,
+        clippy::todo,
+        clippy::unimplemented,
+        clippy::unwrap_used
+    )
+)]
 
 mod query;
 

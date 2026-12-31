@@ -178,7 +178,7 @@ fn realized_merit_uses_snapped_forward_and_payment() -> Result<()> {
     let df = model.free(&mut qp, CarryVar::Forward(0), TICK);
     let dh = model.free(&mut qp, CarryVar::Payment(1), 2. * TICK);
     qp.penalty(df + dh, 3.);
-    model.regularizer = Some(Box::new(qp.regularizer()));
+    model.regularizer = Regularizer::new(qp.regularizer());
     let (f, h) = (raw.forward[0] - at.forward[0], raw.payments[1]);
     let x = [f / TICK, h / (2. * TICK)];
     let predicted = 3. * (f + h).powi(2);
@@ -239,7 +239,7 @@ fn snapped_discount_uses_realized_carry_merit() -> Result<()> {
         model.metric.push((dd.clone(), 1.));
         qp.penalty(Row::constant(at[j] - 1.) + dd, 1.);
     }
-    model.regularizer = Some(Box::new(qp.regularizer()));
+    model.regularizer = Regularizer::new(qp.regularizer());
     let x = [0., -0.2, 0.25];
     let raw = futures(100., vec![0.97998, 0.98005]);
     let cost = |d: &[f64]| d.iter().map(|v| (1. - v).powi(2)).sum::<f64>();
@@ -351,7 +351,7 @@ fn line_search_checks_repriced_gain_and_full_step_convergence() -> crate::Result
     step.model.max_extrapolation = 4.;
     let mut advance =
         |loss: fn(f64) -> f64, slope, ratio, damping_work, outer| -> crate::Result<f64> {
-            step.model.regularizer = Some(Box::new(move |x| loss(x[0])));
+            step.model.regularizer = Regularizer::new(move |x| loss(x[0]));
             step.model.change = loss(1.);
             step.model.slope = slope;
             step.model.predicted = step.model.change / ratio;
@@ -419,7 +419,7 @@ fn line_search_checks_repriced_gain_and_full_step_convergence() -> crate::Result
         200. * ((p[0] - dx / 4.).abs() - dx / 4.) + 50. * p[1] + 0.5 * p[1].powi(2)
     };
     step.model.reg_solution = vec![dx, dy];
-    step.model.regularizer = Some(Box::new(loss));
+    step.model.regularizer = Regularizer::new(loss);
     step.model.change = loss(&[dx, dy]);
     step.model.gradient = 200_f64.hypot(50.);
     let slope = -200. * dx + 50. * dy;
@@ -1057,7 +1057,7 @@ fn rate_prior_predicted_and_verified_merit_match_huber_deadband() -> Result<()> 
         // Verify both step.model.predicted (from decode) and verified_change
         // (from verify) actually include the funding term on top of the
         // non-funding regularizer + quote/pair loss decomposition.
-        let non_funding_predicted = step.model.regularizer.as_ref().unwrap()(&x)
+        let non_funding_predicted = step.model.regularizer.eval(&x)
             + step
                 .model
                 .quotes
@@ -1105,10 +1105,11 @@ fn rate_prior_predicted_and_verified_merit_match_huber_deadband() -> Result<()> 
         // the paired negative control (basis_active = false) stays inactive.
         if expect_basis && init_basis == 0.0 {
             let frozen = step.funding_prior().unwrap().clone();
+            let rate_curve = chain.rate_curve.as_ref().unwrap();
             let curve_d = times
                 .iter()
                 .map(|&t| {
-                    let z = step.clamped_curve_rate(0).unwrap();
+                    let z = step.clamped_curve_rate(rate_curve, 0);
                     (-z * t).exp()
                 })
                 .collect();
