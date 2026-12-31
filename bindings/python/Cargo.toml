@@ -33,7 +33,7 @@ crate-type = ["cdylib"]
 name = "_native"
 
 [dependencies]
-pyo3 = { version = "0.30", features = ["abi3-py39"] }
+pyo3 = { version = "0.30", features = ["abi3-py39", "multiple-pymethods"] }
 pythonize = "0.30"
 self_cell = "1.3"
 unfold-bindings = { path = "../shared" }

@@ -58,6 +58,8 @@ futures-util 0.3.34 (Apache-2.0)
 Copyright (c) 2016 Alex Crichton
 Copyright (c) 2017 The Tokio Authors
 
+inventory 0.3.21 (Apache-2.0)
+
 itertools 0.11.0 (Apache-2.0)
 
 itoa 1.0.19 (Apache-2.0)
