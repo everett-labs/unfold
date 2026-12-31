@@ -35,8 +35,6 @@ use crate::spline_qp::stationary;
 use crate::spline_qp::violations;
 use crate::validation::non_negative;
 
-pub(crate) const DEFAULT_SHAPE_TOLERANCE: f64 = 1e-6;
-
 /// Shape, distribution and calendar checks returned in [`Fit::audit`](crate::Fit::audit).
 ///
 /// Missing calendar verdicts do not fail the report. See [`CalendarAudit::checked_pairs`]

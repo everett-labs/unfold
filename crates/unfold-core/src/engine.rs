@@ -25,7 +25,6 @@ use exn::bail;
 use crate::american::AmericanConfig;
 use crate::american::TerminalPrices;
 use crate::audit::AuditReport;
-use crate::audit::DEFAULT_SHAPE_TOLERANCE;
 use crate::audit::audit_validated;
 use crate::carry::CarryConfig;
 use crate::chain::ContractSpec;
@@ -38,6 +37,7 @@ use crate::error::Result;
 use crate::error::ResultContextExt;
 use crate::error::UnfoldError;
 use crate::expiry::CalendarPricers;
+use crate::expiry::DEFAULT_SHAPE_TOLERANCE;
 use crate::spline_qp::SplineConfig;
 use crate::spline_qp::Surface;
 use crate::spline_qp::direct::CashPolicy;
@@ -84,10 +84,6 @@ pub enum QuoteSelection {
     /// on the initial forward. Scoring and reported strike ranges use only
     /// quotes that are OTM at the fitted forward.
     OtmOnly,
-}
-
-pub(crate) fn allows_delivery_fallback(spec: ContractSpec) -> bool {
-    spec.is_american() && spec.is_futures() && !spec.is_futures_style_margin()
 }
 
 impl QuoteSelection {

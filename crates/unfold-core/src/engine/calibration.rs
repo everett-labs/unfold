@@ -24,7 +24,6 @@ use crate::engine::QuoteSelection;
 use crate::engine::ResolvedQuoteSelection;
 use crate::engine::SolverStatus;
 use crate::engine::Timing;
-use crate::engine::allows_delivery_fallback;
 use crate::error::Result;
 use crate::error::ResultContextExt;
 use crate::spline_qp::Probe;
@@ -107,7 +106,7 @@ impl Calibration<'_> {
         // Freeze the default at each delivery's initial forward. Another
         // delivery's OTM quotes cannot supply this one's smile.
         if self.config.quote_selection == QuoteSelection::ContractDefault
-            && allows_delivery_fallback(self.chain.spec)
+            && self.chain.spec.allows_delivery_fallback()
         {
             for group in working.calendar.groups() {
                 let has_otm = group.expiries().iter().any(|&j| {

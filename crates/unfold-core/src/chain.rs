@@ -261,6 +261,12 @@ impl ContractSpec {
     pub fn is_futures_style_margin(self) -> bool {
         self.premium_style == PremiumStyle::FuturesStyle
     }
+
+    /// Whether a delivery with no two-sided OTM quotes may fall back to `All`.
+    #[inline]
+    pub(crate) fn allows_delivery_fallback(self) -> bool {
+        self.is_american() && self.is_futures() && !self.is_futures_style_margin()
+    }
 }
 
 /// Whether the contract is a call or a put.

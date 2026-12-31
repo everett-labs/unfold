@@ -49,6 +49,7 @@ pub use crate::expiry::greeks::SurfaceGreeks;
 pub use crate::expiry::pricer::Pricer;
 
 pub(crate) use crate::expiry::distribution::Cumulative;
+pub(crate) use crate::expiry::distribution::DEFAULT_SHAPE_TOLERANCE;
 pub(crate) use crate::expiry::distribution::resolve_density;
 pub(crate) use crate::expiry::pricer::CalendarPrice;
 pub(crate) use crate::expiry::pricer::CalendarPricers;
