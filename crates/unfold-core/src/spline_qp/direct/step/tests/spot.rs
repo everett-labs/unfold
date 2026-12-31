@@ -301,6 +301,42 @@ fn earlier_put_exercise_identifies_funding_without_a_terminal_discount() -> Resu
 }
 
 #[test]
+fn short_bend_boost_attenuates_symmetrically_on_funding_and_yield() -> Result<()> {
+    let (mut input, reference) = fixture_with_cash([0.25, 0.26, 0.27, 0.28, 0.5, 0.75], 0.)?;
+    input.rate_curve = vec![crate::RatePoint::new(1., 0.05)];
+    let chain = input.prepare()?;
+    let probe = fit(&chain, reference.carry(), &CONFIG)?;
+    let select = Select {
+        allowed: &[false; 6],
+        smoothed: &[false; 6],
+        continuous: true,
+    };
+    let prec = precision(&chain, 2);
+    assert!(prec > 0.);
+    for mode in [select, Debias(&[None; 6])] {
+        let mut step = spot_step(&probe, &reference, mode);
+        step.bounds = &[(0.9, 1.); 6];
+        step.selected = &[true; 2 * ROWS];
+        step.reliability = &[1.; 2 * ROWS];
+        step.variables(&mut Qp::default())?;
+        let short = &step.model.shapes[1];
+        let long = &step.model.shapes[4];
+        // Both curves retain the precision-attenuated short-interval boost on
+        // top of their respective base weights (1/(1+prec) vs 1), avoiding an
+        // asymmetric stiffness jump while keeping continuous yield above 1.
+        assert!(short.yield_bend.weight > long.yield_bend.weight);
+        assert!(short.yield_bend.weight > 1.);
+        assert!(short.yield_bend.weight <= 1. + 4. / (1. + prec));
+        assert_abs_diff_eq!(
+            short.yield_bend.weight - short.funding.weight,
+            1. - 1. / (1. + prec),
+            epsilon = 1e-12
+        );
+    }
+    Ok(())
+}
+
+#[test]
 fn selection_has_zero_round_trip_cost_across_cash_publication() -> Result<()> {
     let (input, reference) = fixture()?;
     let listed = input.prepare()?;

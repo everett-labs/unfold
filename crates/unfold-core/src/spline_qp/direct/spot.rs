@@ -373,7 +373,16 @@ impl<'a> Driver<'a> {
         let mut base_loss = None;
         for (j, expiry) in chain.expiries.iter().enumerate() {
             let h = fit.surface.carry().dividend_pv_steps().unwrap()[j];
-            if h > uncertainty
+            // On linked long terms, a candidate can survive selection above two
+            // half-widths and then shrink below that window's paired-quote
+            // width during debiasing.
+            let window_uncertainty =
+                if chain.expiries.len() > 5 && !self.cfg.carry.allow_negative_rates {
+                    uncertainty.max(2. * seed.selection_noise[j])
+                } else {
+                    uncertainty
+                };
+            if h > window_uncertainty
                 || support[j].is_none()
                 || seed.selection_noise[j] == 0.
                 || expiry.declared_dividend.is_some()
@@ -415,7 +424,11 @@ impl<'a> Driver<'a> {
                             Some(loss) => loss,
                             None => self.spread_loss(&fit.surface)?,
                         };
-                        if alt_loss <= loss + step::CASH_L1 * h / tick {
+                        // One free payment can fit one direction of quote
+                        // noise. In the local quadratic model that saves half
+                        // a unit of loss in expectation, on top of the L1
+                        // cost waived during debiasing.
+                        if alt_loss <= loss + step::huber(1.) + step::CASH_L1 * h / tick {
                             fit = alt;
                             base_loss = Some(alt_loss);
                             continue;
@@ -442,7 +455,12 @@ impl<'a> Driver<'a> {
                 let v = pricer.price(r.kind, r.strike)?;
                 let miss = r.bid.map_or(0., |b| (b.value() - v).max(0.))
                     + r.ask.map_or(0., |a| (v - a.value()).max(0.));
-                loss += step::huber(miss / r.tick);
+                // Use the raw parity noise scale and the same pilot
+                // reliability on both supports. A wide quote can miss
+                // by many ticks while contributing little information.
+                let half = r.raw_spread().map_or(0., |q| 0.5 * q.width());
+                let noise = r.tick.hypot(half);
+                loss += self.reliability[i] * step::huber(miss / noise);
             }
         }
         Ok(loss)
