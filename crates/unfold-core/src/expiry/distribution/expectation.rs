@@ -642,9 +642,11 @@ impl<'a> Panel<'a> {
             panel: self,
             rule,
             scaled_result: None,
-            zero,
-            decay: false,
-            steep_tail: false,
+            tail: TailFlags {
+                zero,
+                decay: false,
+                steep_tail: false,
+            },
             unresolved_residual: false,
             next: Grid::SINGLE,
             guard: None,
@@ -686,8 +688,8 @@ impl<'a> Panel<'a> {
                 |u: f64, y: f64| f64::from(self.map.q) * u.ln() + (y - baseline).abs().ln();
             let (log0, log1) = (log_density(u0, y0), log_density(u1, y1));
             let slope = (log1 - log0) / (u1.ln() - u0.ln());
-            estimate.decay = log1.is_finite() && log0 <= log1 + 0.99_f64.ln();
-            estimate.steep_tail = growing && slope < 1.;
+            estimate.tail.decay = log1.is_finite() && log0 <= log1 + 0.99_f64.ln();
+            estimate.tail.steep_tail = growing && slope < 1.;
             if growing {
                 // The constant's roundoff floor can dwarf the option. Test the
                 // centered samples independently of the full panel and its siblings.
@@ -699,20 +701,24 @@ impl<'a> Panel<'a> {
                 }
                 let resolved = delta.abserr <= self.tol.wing * delta.resabs && !saturated;
                 let ulp = anchor_ulp(anchor, scale);
-                let roundoff = !estimate.steep_tail
+                let roundoff = !estimate.tail.steep_tail
                     && (!saturated || nodes().all(|&(_, y, _)| deviation(y) / scale <= 64. * ulp))
                     && deviation(y0) < 0.5 * anchor.abs()
                     && delta.abserr <= 100. * ulp * self.hi.powi(self.map.q);
                 estimate.unresolved_residual = !(resolved || roundoff);
-                if self.map.q > 1 && estimate.unresolved_residual && !saturated && estimate.decay {
+                if self.map.q > 1
+                    && estimate.unresolved_residual
+                    && !saturated
+                    && estimate.tail.decay
+                {
                     estimate.next.depth = depth + 1;
                 }
                 // At q = 1 even a bounded moment can look steep relative to
                 // its anchor. Bisection preserves the relative error of a power.
                 if self.map.q == 1
-                    && estimate.steep_tail
+                    && estimate.tail.steep_tail
                     && power == 1.
-                    && estimate.decay
+                    && estimate.tail.decay
                     && (estimate.unresolved_residual
                         || estimate.unresolved
                         || rule.abserr > self.tol.wing * rule.resabs)
@@ -729,7 +735,7 @@ impl<'a> Panel<'a> {
             // A slowly decaying singularity benefits from v^(1/s).
             // A power below one would pull samples away from the endpoint.
             if (estimate.unresolved || estimate.unresolved_residual)
-                && estimate.decay
+                && estimate.tail.decay
                 && 0. < slope
                 && slope < 1.
             {
@@ -747,13 +753,17 @@ impl<'a> Panel<'a> {
     }
 }
 
+struct TailFlags {
+    zero: bool,
+    decay: bool,
+    steep_tail: bool,
+}
+
 struct Estimate<'a> {
     panel: Panel<'a>,
     rule: RuleEstimate<f64>,
     scaled_result: Option<f64>,
-    zero: bool,
-    decay: bool,
-    steep_tail: bool,
+    tail: TailFlags,
     unresolved_residual: bool,
     next: Grid,
     guard: Option<Guard>,
@@ -797,9 +807,9 @@ impl Guard {
         // endpoint even if the body already meets the global tolerance.
         let decaying = if c == 0. && end.rule.resabs == 0. {
             // The Jacobian can erase a nonzero subnormal payoff.
-            end.zero || end.decay
+            end.tail.zero || end.tail.decay
         } else {
-            c > 0. && b <= 0.99 * a && c <= 0.99 * b && end.decay
+            c > 0. && b <= 0.99 * a && c <= 0.99 * b && end.tail.decay
         };
         let accepted = total.is_finite()
             && !end.unresolved
@@ -975,7 +985,7 @@ fn solve<'a>(
         let combined = left.rule.abserr + right.rule.abserr;
         let stalled = combined >= 0.99 * old.rule.abserr;
         if delta <= combined && !stalled {
-            if !left.steep_tail {
+            if !left.tail.steep_tail {
                 left.unresolved = false;
             }
             right.unresolved = false;

@@ -25,6 +25,7 @@ use crate::carry::CarryConfig;
 use crate::engine::SolverStatus;
 use crate::spline_qp::Probe;
 use crate::spline_qp::direct::CalendarLimit;
+use crate::spline_qp::direct::CutStatus;
 use crate::spline_qp::direct::Trial;
 use crate::spline_qp::direct::Trust;
 use crate::spline_qp::direct::propagate_bounds;
@@ -290,8 +291,7 @@ fn futures_step<'a>(
         spot: None,
         predictor: PredictorPolicy::StandardOnly,
         tangents: None,
-        exhausted: false,
-        widespread: false,
+        cuts: CutStatus::default(),
         current,
         reliability,
         dynamic_weights: None,
@@ -850,8 +850,7 @@ fn rate_prior_predicted_and_verified_merit_match_huber_deadband() -> Result<()> 
             spot: None,
             predictor: PredictorPolicy::StandardOnly,
             tangents: None,
-            exhausted: false,
-            widespread: false,
+            cuts: CutStatus::default(),
             current: &current,
             reliability: &reliability,
             dynamic_weights: None,
@@ -912,8 +911,7 @@ fn rate_prior_predicted_and_verified_merit_match_huber_deadband() -> Result<()> 
                 spot: None,
                 predictor: PredictorPolicy::StandardOnly,
                 tangents: None,
-                exhausted: false,
-                widespread: false,
+                cuts: CutStatus::default(),
                 current: &current,
                 reliability: &reliability,
                 dynamic_weights: None,
@@ -1008,8 +1006,7 @@ fn rate_prior_predicted_and_verified_merit_match_huber_deadband() -> Result<()> 
             spot: None,
             predictor: PredictorPolicy::StandardOnly,
             tangents: None,
-            exhausted: false,
-            widespread: false,
+            cuts: CutStatus::default(),
             current: &current,
             reliability: &reliability,
             dynamic_weights: None,
@@ -1123,8 +1120,7 @@ fn rate_prior_predicted_and_verified_merit_match_huber_deadband() -> Result<()> 
                     spot: None,
                     predictor: PredictorPolicy::StandardOnly,
                     tangents: None,
-                    exhausted: false,
-                    widespread: false,
+                    cuts: CutStatus::default(),
                     current: &agreed_surface,
                     reliability: &reliability,
                     dynamic_weights: None,
@@ -1242,8 +1238,7 @@ fn single_expiry_funding_prior_freeze_preserves_potential_and_converges() -> Res
                 spot: None,
                 predictor: PredictorPolicy::StandardOnly,
                 tangents: None,
-                exhausted: false,
-                widespread: false,
+                cuts: CutStatus::default(),
                 current: $surface,
                 reliability: &reliability,
                 dynamic_weights: None,
@@ -1305,8 +1300,7 @@ fn single_expiry_funding_prior_freeze_preserves_potential_and_converges() -> Res
         spot: None,
         predictor: PredictorPolicy::StandardOnly,
         tangents: None,
-        exhausted: false,
-        widespread: false,
+        cuts: CutStatus::default(),
         current: &surface_above,
         reliability: &reliability,
         dynamic_weights: None,

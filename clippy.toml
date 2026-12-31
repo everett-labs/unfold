@@ -1,4 +1,4 @@
-# Copyright 2026 Everett Labs Developers
+# Copyright 2027 Everett Labs Developers
 #
 # Licensed under the Apache License, Version 2.0 (the "License");
 # you may not use this file except in compliance with the License.
@@ -13,3 +13,6 @@
 # limitations under the License.
 
 excessive-nesting-threshold = 7
+
+max-fn-params-bools = 1
+max-struct-bools = 3

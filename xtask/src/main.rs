@@ -85,7 +85,19 @@ struct CommandTest {
 
 impl CommandTest {
     fn run(self) {
-        run_command(make_test_cmd(self.release, self.no_capture));
+        run_command(self.command());
+    }
+
+    fn command(&self) -> StdCommand {
+        let mut cmd = find_command("cargo");
+        cmd.args(["test", "--workspace"]);
+        if self.release {
+            cmd.arg("--release");
+        }
+        if self.no_capture {
+            cmd.args(["--", "--nocapture"]);
+        }
+        cmd
     }
 }
 
@@ -162,18 +174,6 @@ fn make_build_cmd(locked: bool) -> StdCommand {
     ]);
     if locked {
         cmd.arg("--locked");
-    }
-    cmd
-}
-
-fn make_test_cmd(release: bool, no_capture: bool) -> StdCommand {
-    let mut cmd = find_command("cargo");
-    cmd.args(["test", "--workspace"]);
-    if release {
-        cmd.arg("--release");
-    }
-    if no_capture {
-        cmd.args(["--", "--nocapture"]);
     }
     cmd
 }

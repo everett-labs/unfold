@@ -108,7 +108,6 @@ fn failed_calendar_refinements_leave_no_cuts_for_damped_retries() -> Result<()> 
         let trust = Trust::new(false);
         let mut step = driver.step(
             mode,
-            seed.plateau,
             SpotPhase::First,
             PredictorPolicy::Enabled,
             &driver.pilot,
@@ -136,14 +135,7 @@ fn failed_calendar_refinements_leave_no_cuts_for_damped_retries() -> Result<()> 
     let driver = Driver::new(&chain, &cfg, &selection, &seed, &bounds, None)?;
     let mut cuts = vec![];
     let mut spent = 0;
-    let result = driver.stage(
-        mode,
-        seed.plateau,
-        Start::Pilot,
-        false,
-        &mut cuts,
-        &mut spent,
-    );
+    let result = driver.stage(mode, Start::Pilot, false, &mut cuts, &mut spent);
     assert!(result.is_err_and(|e| e.kind() == SolverFailure));
     assert_eq!(spent, cfg.american.max_iterations);
     assert!(cuts.is_empty(), "leaked {} cuts after retry", cuts.len());
@@ -295,7 +287,6 @@ fn nested_pruning_checks_tiny_undeclared_payment_even_without_selection_noise() 
     let mut control_spent = 0;
     let debiased = driver.stage(
         DividendMode::Debias(&support),
-        seed.plateau,
         Start::Prune(&selected),
         false,
         &mut control_cuts,
@@ -332,14 +323,7 @@ fn cash_polish_recovers_the_jump_without_shrinkage() -> Result<()> {
     let mut cuts = vec![];
     let mut spent = 0;
     let mode = seed.select();
-    let selected = driver.stage(
-        mode,
-        seed.plateau,
-        Start::Pilot,
-        false,
-        &mut cuts,
-        &mut spent,
-    )?;
+    let selected = driver.stage(mode, Start::Pilot, false, &mut cuts, &mut spent)?;
     let before = spot::cash_error(&selected.surface);
     let full = driver.polish(selected, &seed, false, &mut cuts, &mut spent)?;
     let after = spot::cash_error(&full.surface);
@@ -413,7 +397,7 @@ fn debias_recertifies_after_removing_a_spurious_payment() -> Result<()> {
             let support = [None, Some(events[0].present_value), None];
             let mode = DividendMode::Debias(&support);
             let warm = Start::Fixed(&selected);
-            driver.stage(mode, seed.plateau, warm, false, &mut cuts, &mut spent)?
+            driver.stage(mode, warm, false, &mut cuts, &mut spent)?
         };
         let carry = fit.surface.carry();
         assert_eq!(carry.raw_dividend_pv_steps(), carry.dividend_pv_steps());
@@ -467,14 +451,7 @@ fn wide_spread_chain_converges_promptly_under_scaled_restart() -> Result<()> {
     let mut cuts = vec![];
     let mut spent = 0;
     let mode = seed.select();
-    let fit = driver.stage(
-        mode,
-        seed.plateau,
-        Start::Pilot,
-        true,
-        &mut cuts,
-        &mut spent,
-    )?;
+    let fit = driver.stage(mode, Start::Pilot, true, &mut cuts, &mut spent)?;
     assert!(
         spent <= 15,
         "scaled restart on 200-tick wide chain took {spent} iterations"
