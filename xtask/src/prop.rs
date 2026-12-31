@@ -186,9 +186,7 @@ impl CommandProp {
                 seed = RandomState::new().hash_one((seed, SystemTime::now(), process::id()));
             }
             for &name in &names {
-                if i == 0 || !name.starts_with("api_edges::") {
-                    jobs.push((name, seed));
-                }
+                jobs.push((name, seed));
             }
         }
 
@@ -256,10 +254,10 @@ mod tests {
 
     #[test]
     fn lists_only_matching_tests() {
-        let listing = "api_edges::bad: test\ninvariance::scale: test\nother: benchmark\n\n2 tests, 1 benchmark";
+        let listing = "contracts_and_tails::bad: test\ninvariance::scale: test\nother: benchmark\n\n2 tests, 1 benchmark";
         assert_eq!(
             test_names(listing, None),
-            ["api_edges::bad", "invariance::scale"]
+            ["contracts_and_tails::bad", "invariance::scale"]
         );
         assert_eq!(
             test_names(listing, Some("invariance")),

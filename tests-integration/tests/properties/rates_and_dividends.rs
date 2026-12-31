@@ -14,6 +14,12 @@
 
 //! Stress the separation between malformed references and valid ones that contradict option quotes.
 
+use tests_integration::harness::Rng;
+use tests_integration::harness::Stream;
+use tests_integration::harness::SynthParams;
+use tests_integration::harness::assert_invalid;
+use tests_integration::harness::build_synthetic_chain;
+use tests_integration::harness::check_adversarial_fit;
 use unfold_core::ContractSpec;
 use unfold_core::DeclaredDividend;
 use unfold_core::ExerciseStyle::American;
@@ -25,13 +31,7 @@ use unfold_core::PremiumStyle::Upfront;
 use unfold_core::RatePoint;
 use unfold_core::unfold_with;
 
-use crate::harness::Rng;
-use crate::harness::Stream;
-use crate::harness::SynthParams;
-use crate::harness::assert_invalid;
-use crate::harness::build_synthetic_chain;
-use crate::harness::case;
-use crate::harness::check_adversarial_fit;
+use crate::case;
 use crate::property_case_count;
 
 fn rate_curve(rng: &mut Rng, true_rate: f64) -> Vec<RatePoint> {

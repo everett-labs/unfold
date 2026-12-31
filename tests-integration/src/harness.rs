@@ -12,7 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//! Reproducible sampling, independent option pricing and checks shared by the property tests.
+//! Reproducible sampling, synthetic option chains and invariant checks for integration tests.
 
 use std::collections::BTreeSet;
 use std::f64::consts::FRAC_1_SQRT_2;
@@ -39,8 +39,6 @@ use unfold_core::audit_surface;
 use unfold_core::score_quotes;
 use unfold_core::unfold_with;
 
-use crate::property_seed_offset;
-
 // Stable discriminants keep replay independent of the number of cases in other tests.
 pub enum Stream {
     ExtremeScale = 1,
@@ -51,10 +49,7 @@ pub enum Stream {
     Scale = 6,
     EmptyReferences = 7,
     RoundTrip = 8,
-    Malformed = 10,
     Anchors = 11,
-    Queries = 12,
-    Magnitudes = 13,
     Distribution = 14,
     Greeks = 15,
     Deliveries = 16,
@@ -62,8 +57,8 @@ pub enum Stream {
     Tails = 18,
 }
 
-pub fn case(stream: Stream, idx: usize) -> (Rng, String) {
-    let offset = property_seed_offset();
+/// Generate a reproducible property case and its replay context.
+pub fn case_with_offset(stream: Stream, idx: usize, offset: u64) -> (Rng, String) {
     let seed = Rng::case_seed(stream as u64, idx as u64) ^ offset;
     let ctx = format!("case_idx={idx} seed={seed} UNFOLD_PROP_SEED={offset}");
     (Rng::from_seed(seed), ctx)
@@ -209,28 +204,31 @@ impl SynthParams {
         strike: f64,
         mid: f64,
         near_atm: bool,
-        rng: &mut Rng,
+        rng: Option<&mut Rng>,
     ) -> Quote {
         let tick = self.tick;
         let half = (self.half_spread_ticks * tick).max(self.rel_half_spread * mid);
         let ask = ((mid + half) / tick).ceil() * tick;
         let bid = (mid >= 0.5 * tick).then(|| ((mid - half) / tick).floor().max(1.0) * tick);
-        let thin = !near_atm && self.drop_side_prob > 0.0 && rng.bool_p(self.drop_side_prob);
-        let (bid, ask) = if !thin {
-            (bid, Some(ask))
-        } else if rng.bool_p(0.5) || bid.is_none() {
-            (None, Some(ask))
-        } else {
-            (bid, None)
-        };
-        Quote {
+        let mut quote = Quote {
             strike,
             kind,
             bid,
-            ask,
+            ask: Some(ask),
             tick: None,
             label: None,
+        };
+        if !near_atm && self.drop_side_prob > 0.0 {
+            let rng = rng.expect("random quote thinning requires an RNG");
+            if rng.bool_p(self.drop_side_prob) {
+                if rng.bool_p(0.5) || bid.is_none() {
+                    quote.bid = None;
+                } else {
+                    quote.ask = None;
+                }
+            }
         }
+        quote
     }
 }
 
@@ -302,6 +300,16 @@ pub fn black76(kind: OptionKind, forward: f64, strike: f64, discount: f64, std_d
 }
 
 pub fn build_synthetic_chain(params: &SynthParams, rng: &mut Rng) -> SynthGroundTruth {
+    build_chain(params, Some(rng))
+}
+
+/// Build a synthetic chain without randomly dropping quote sides.
+pub fn build_deterministic_chain(params: &SynthParams) -> SynthGroundTruth {
+    assert_eq!(params.drop_side_prob, 0.0);
+    build_chain(params, None)
+}
+
+fn build_chain(params: &SynthParams, mut rng: Option<&mut Rng>) -> SynthGroundTruth {
     let spec = params.spec;
     let mut true_forwards = Vec::new();
     let mut expiries = Vec::new();
@@ -342,7 +350,7 @@ pub fn build_synthetic_chain(params: &SynthParams, rng: &mut Rng) -> SynthGround
                     black76(kind, forward, strike, discount, std_dev)
                 };
                 if mid > 0.0 && mid.is_finite() {
-                    quotes.push(params.quote(kind, strike, mid, near_atm, rng));
+                    quotes.push(params.quote(kind, strike, mid, near_atm, rng.as_deref_mut()));
                 }
             }
         }
@@ -365,13 +373,13 @@ pub fn build_synthetic_chain(params: &SynthParams, rng: &mut Rng) -> SynthGround
 }
 
 /// A liquid American spot book with a visible payment away from the window midpoint.
-pub fn dividend_chain(rng: &mut Rng) -> OptionChain {
+pub fn dividend_chain() -> OptionChain {
     let mut params = SynthParams::new(
         ContractSpec::linear_spot(American),
         vec![0.10, 0.25, 0.50, 0.85],
     );
     params.divs = vec![(0.16, 1.2)];
-    let mut chain = build_synthetic_chain(&params, rng).chain;
+    let mut chain = build_deterministic_chain(&params).chain;
     chain.declared_dividends = vec![DeclaredDividend::cash(0.16, 1.2)];
     chain
 }
@@ -408,7 +416,7 @@ pub fn check_adversarial_fit(chain: &OptionChain, config: &FitConfig, ctx: &str)
 
 pub fn assert_confidence(fit: &Fit, ctx: &str) {
     let confidence = &fit.diagnostics.confidence;
-    std::panic::catch_unwind(|| tests_integration::assert_confidence_invariants(confidence))
+    std::panic::catch_unwind(|| crate::assert_confidence_invariants(confidence))
         .unwrap_or_else(|_| panic!("{ctx} invalid confidence {confidence:?}"));
     let n = fit.surface.n_expiries();
     for indices in [

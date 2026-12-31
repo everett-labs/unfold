@@ -12,13 +12,23 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//! Compare paired fits after input reordering, unit changes and serialization.
+//! Check fit invariants under input reordering, unit changes, serialization and anchored refits.
 
 use serde_json::json;
+use tests_integration::harness::Rng;
+use tests_integration::harness::Stream;
+use tests_integration::harness::SynthParams;
+use tests_integration::harness::assert_fit_invariants;
+use tests_integration::harness::assert_invalid;
+use tests_integration::harness::audit;
+use tests_integration::harness::build_synthetic_chain;
+use tests_integration::harness::checked;
+use tests_integration::harness::dividend_chain;
 use unfold_core::CarryQuery;
 use unfold_core::ContractSpec;
 use unfold_core::DeclaredDividend;
 use unfold_core::DividendPolicy;
+use unfold_core::Engine;
 use unfold_core::ExerciseStyle::American;
 use unfold_core::ExerciseStyle::European;
 use unfold_core::FitConfig;
@@ -31,15 +41,7 @@ use unfold_core::RatePoint;
 use unfold_core::Surface;
 use unfold_core::unfold_with;
 
-use crate::harness::Rng;
-use crate::harness::Stream;
-use crate::harness::SynthParams;
-use crate::harness::assert_fit_invariants;
-use crate::harness::audit;
-use crate::harness::build_synthetic_chain;
-use crate::harness::case;
-use crate::harness::checked;
-use crate::harness::dividend_chain;
+use crate::case;
 use crate::property_case_count;
 
 #[derive(Clone, Copy, PartialEq)]
@@ -351,8 +353,7 @@ fn empty_references_produce_bit_identical_fits() {
 #[test]
 fn snapshot_roundtrip_preserves_surface_and_discrete_carry() {
     // A declared payment is a prior. Randomized fits need not publish it.
-    let (mut rng, ctx) = case(Stream::RoundTrip, 0);
-    let control = (dividend_chain(&mut rng), ctx);
+    let control = (dividend_chain(), String::from("declared dividend control"));
     let randomized = (0..property_case_count(20)).map(|i| {
         let (mut rng, ctx) = case(Stream::RoundTrip, i + 1);
         (paired_chain(&mut rng, Comparison::Snapshot), ctx)
@@ -408,6 +409,85 @@ fn snapshot_roundtrip_preserves_surface_and_discrete_carry() {
                         "{ctx} {kind:?} K={strike} {before} vs {after}"
                     );
                 }
+            }
+        }
+    }
+}
+
+fn anchor_book(spec: ContractSpec, spot: f64, r: f64) -> SynthParams {
+    SynthParams {
+        spot,
+        r,
+        deliveries: ["A", "B", "A", "B"].map(|name| Some(name.into())).into(),
+        delivery_forwards: vec![spot, spot * 1.02, spot, spot * 1.02],
+        ..SynthParams::new(spec, vec![0.10, 0.25, 0.50, 0.85])
+    }
+}
+
+#[test]
+fn anchored_refits_preserve_invariants_across_perturbed_chains() {
+    let specs = [
+        ContractSpec::linear_spot(American),
+        ContractSpec::linear_spot(European),
+        ContractSpec::linear_futures(American, Upfront),
+        ContractSpec::linear_futures(European, Upfront),
+        ContractSpec::inverse_spot(),
+    ];
+    let count = property_case_count(50);
+    for (i, spec) in specs.into_iter().enumerate().take(count) {
+        let (mut rng, ctx) = case(Stream::Anchors, i);
+        let mut params = anchor_book(spec, 100., 0.04);
+        let initial = build_synthetic_chain(&params, &mut rng).chain;
+        let engine = Engine::default();
+        let anchor = checked(engine.fit(&initial), &ctx);
+        assert_fit_invariants(&initial, engine.config(), &anchor, false, &ctx);
+
+        // Keep carry and maturities fixed and move the whole smile upward.
+        if i == 0 {
+            params.base_vol += 0.08;
+            let moved = build_synthetic_chain(&params, &mut rng).chain;
+            let distance = |weight| {
+                let mut cfg = FitConfig::default();
+                cfg.spline.anchor_weight = weight;
+                let engine = checked(Engine::new(cfg), &ctx);
+                let fit = checked(engine.fit_anchored(&moved, &anchor.surface), &ctx);
+                assert_fit_invariants(&moved, engine.config(), &fit, false, &ctx);
+                fit.surface
+                    .expiries()
+                    .zip(anchor.surface.expiries())
+                    .map(|(a, b)| (a.atm_iv().expect(&ctx) - b.atm_iv().expect(&ctx)).abs())
+                    .sum::<f64>()
+            };
+            let weak = distance(1e-4);
+            let strong = distance(1e4);
+            assert!(
+                weak > 0.05 && strong < 0.99 * weak,
+                "{ctx} weak={weak} strong={strong}"
+            );
+        }
+
+        for idx in (i..count).step_by(specs.len()) {
+            let j = idx / specs.len();
+            let (mut rng, ctx) = case(Stream::Anchors, specs.len() + idx);
+            let weight = [1e-4, 1., 100., 1e5, 0.][j / 2 % 5];
+            let ctx = format!("{ctx} {spec:?} weight={weight}");
+            let mut cfg = FitConfig::default();
+            cfg.spline.anchor_weight = weight;
+            let engine = checked(Engine::new(cfg), &ctx);
+            let params = anchor_book(spec, rng.range_f64(50., 200.), rng.range_f64(0., 0.12));
+            let mut chain = build_synthetic_chain(&params, &mut rng).chain;
+            if j % 2 == 1 {
+                chain.expiries.remove(0);
+            }
+            for expiry in &mut chain.expiries {
+                expiry.maturity *= rng.range_f64(0.85, 1.15);
+            }
+            let result = engine.fit_anchored(&chain, &anchor.surface);
+            if weight == 0. {
+                assert_invalid(result, &ctx);
+            } else {
+                let fit = checked(result, &ctx);
+                assert_fit_invariants(&chain, engine.config(), &fit, false, &ctx);
             }
         }
     }

@@ -18,6 +18,13 @@ use std::f64::consts::SQRT_2;
 
 use serde_json::Value;
 use serde_json::json;
+use tests_integration::harness::Rng;
+use tests_integration::harness::Stream;
+use tests_integration::harness::SynthParams;
+use tests_integration::harness::assert_invalid;
+use tests_integration::harness::black76;
+use tests_integration::harness::build_synthetic_chain;
+use tests_integration::harness::checked;
 use unfold_core::ContractSpec;
 use unfold_core::DeltaBasis;
 use unfold_core::DeltaBasis::DiscountedForward;
@@ -36,14 +43,7 @@ use unfold_core::PremiumStyle::Upfront;
 use unfold_core::Surface;
 use unfold_core::unfold;
 
-use crate::harness::Rng;
-use crate::harness::Stream;
-use crate::harness::SynthParams;
-use crate::harness::assert_invalid;
-use crate::harness::black76;
-use crate::harness::build_synthetic_chain;
-use crate::harness::case;
-use crate::harness::checked;
+use crate::case;
 use crate::property_case_count;
 
 #[track_caller]
