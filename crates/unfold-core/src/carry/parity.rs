@@ -1167,10 +1167,16 @@ fn futures_references(
             references[j] = Some(reference);
         }
     }
-    Ok(references
+    references
         .into_iter()
-        .map(|slot| slot.expect("each expiry belongs to a delivery"))
-        .collect())
+        .map(|slot| {
+            slot.ok_or_else(|| {
+                exn::Exn::new(UnfoldError::solver_failure(
+                    "missing delivery forward reference",
+                ))
+            })
+        })
+        .collect()
 }
 
 fn price_scale(anchors: &mut [f64]) -> Result<f64> {

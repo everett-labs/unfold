@@ -51,11 +51,13 @@ impl Surface {
         Self(Arc::new(surface))
     }
 
-    fn at(&self, index: usize) -> Expiry {
-        Expiry {
-            surface: self.clone(),
-            index,
-        }
+    fn at(&self, index: usize) -> Option<Expiry> {
+        FittedExpiryCell::try_new(self.clone(), |surface| surface.0.expiry(index).ok_or(()))
+            .ok()
+            .map(|cell| Expiry {
+                cell: Arc::new(cell),
+                index,
+            })
     }
 }
 
@@ -93,7 +95,7 @@ impl Surface {
             }
             other => other?,
         };
-        Ok(self.0.expiry(i).map(|_| self.at(i)))
+        Ok(self.at(i))
     }
 
     /// Exact, case-sensitive lookup. Unlabelled expiries are skipped.
@@ -102,13 +104,15 @@ impl Surface {
         self.0
             .expiries()
             .position(|e| e.label() == Some(label))
-            .map(|i| self.at(i))
+            .and_then(|i| self.at(i))
     }
 
     /// A fresh list in increasing maturity order.
     #[getter]
     fn expiries(&self) -> Vec<Expiry> {
-        (0..self.0.n_expiries()).map(|i| self.at(i)).collect()
+        (0..self.0.n_expiries())
+            .filter_map(|i| self.at(i))
+            .collect()
     }
 
     /// An immutable snapshot of the carry columns and inferred dividend windows.
@@ -257,20 +261,27 @@ impl From<unfold_core::DualGreeks> for DualGreeks {
     }
 }
 
+type CoreFittedExpiry<'a> = unfold_core::Expiry<'a>;
+
+self_cell!(
+    struct FittedExpiryCell {
+        owner: Surface,
+        #[covariant]
+        dependent: CoreFittedExpiry,
+    }
+);
+
 /// Prices, implied volatility and distribution at one fitted maturity.
 #[pyclass(frozen, module = "unfold_py")]
 #[derive(Clone)]
 pub(crate) struct Expiry {
-    surface: Surface,
+    cell: Arc<FittedExpiryCell>,
     index: usize,
 }
 
 impl Expiry {
     pub(crate) fn view(&self) -> unfold_core::Expiry<'_> {
-        self.surface
-            .0
-            .expiry(self.index)
-            .expect("index from this immutable surface")
+        *self.cell.borrow_dependent()
     }
 }
 
@@ -493,7 +504,13 @@ impl Expiry {
         fields: Option<&Bound<'py, PyAny>>,
         basis: &str,
     ) -> PyResult<Bound<'py, PyDict>> {
-        evaluate_columns(&self.surface.0, self.index, strikes, fields, basis)
+        evaluate_columns(
+            &self.cell.borrow_owner().0,
+            self.index,
+            strikes,
+            fields,
+            basis,
+        )
     }
 
     /// Risk-neutral distribution in terminal price units.

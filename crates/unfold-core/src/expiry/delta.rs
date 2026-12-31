@@ -14,8 +14,10 @@
 
 //! Invert signed Black delta by matching OTM prices at fixed d1.
 
+use std::convert::Infallible;
 use std::f64::consts::FRAC_1_SQRT_2;
 use std::f64::consts::PI;
+use std::result;
 
 use exn::bail;
 
@@ -111,10 +113,21 @@ fn representable(f: f64, strike: f64) -> bool {
 
 // Nonnegative floats have ordered bits. Return the last valid float toward b.
 fn bisect(a: f64, b: f64, valid: impl Fn(f64) -> bool) -> f64 {
-    try_bisect(a, b, |x| Ok(valid(x))).expect("infallible predicate")
+    match bisect_with::<Infallible>(a, b, |x| Ok(valid(x))) {
+        Ok(value) => value,
+        Err(never) => match never {},
+    }
 }
 
 fn try_bisect(a: f64, b: f64, valid: impl Fn(f64) -> Result<bool>) -> Result<f64> {
+    bisect_with(a, b, valid)
+}
+
+fn bisect_with<E>(
+    a: f64,
+    b: f64,
+    valid: impl Fn(f64) -> result::Result<bool, E>,
+) -> result::Result<f64, E> {
     let (mut a, mut b) = (a.to_bits(), b.to_bits());
     while a.abs_diff(b) > 1 {
         let mid = (a + b) / 2;

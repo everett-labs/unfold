@@ -1066,8 +1066,10 @@ impl<'a> Distribution<'a> {
             None => 0.,
             Some(y) if matches!(mix, Mixture::Blended { .. }) && y.abs() < f64::MIN_POSITIVE => {
                 // Large signed contributions can cancel before rescaling overflows.
-                let wide = sum(f64::EPSILON).expect("same occupied components") * f64::EPSILON;
-                if wide.is_finite() { wide } else { y }
+                match sum(f64::EPSILON).map(|v| v * f64::EPSILON) {
+                    Some(wide) if wide.is_finite() => wide,
+                    _ => y,
+                }
             }
             Some(y) => y,
         }

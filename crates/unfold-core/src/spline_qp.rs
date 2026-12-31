@@ -264,7 +264,9 @@ impl<'a> Probe<'a> {
             }
         }
         let fitted = chain.map_expiries(|j| {
-            let (grid, tick) = grids[j].as_ref().expect("every expiry has a delivery");
+            let Some((grid, tick)) = grids[j].as_ref() else {
+                bail!(UnfoldError::solver_failure("missing delivery grid"));
+            };
             let mut qp = Qp::default();
             let basis = Basis::new(&mut qp, grid.knots.clone(), grid.power, grid.rate);
             basis.regularize(&mut qp, &obs[j].local, 1., LOGNORMAL);

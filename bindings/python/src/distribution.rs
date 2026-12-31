@@ -16,6 +16,7 @@
 
 use pyo3::exceptions::PyTypeError;
 use pyo3::prelude::*;
+use self_cell::self_cell;
 use unfold_bindings::Coordinate;
 use unfold_bindings::Restriction;
 
@@ -66,10 +67,20 @@ impl Source {
     }
 }
 
+type CoreDistribution<'a> = unfold_core::Distribution<'a>;
+
+self_cell!(
+    struct DistributionCell {
+        owner: Source,
+        #[covariant]
+        dependent: CoreDistribution,
+    }
+);
+
 /// Risk-neutral distribution in price, normalized or log-return coordinates.
 #[pyclass(frozen, module = "unfold_py")]
 pub(crate) struct Distribution {
-    source: Source,
+    cell: DistributionCell,
     coordinate: Coordinate,
     bounds: Option<Restriction>,
 }
@@ -77,38 +88,41 @@ pub(crate) struct Distribution {
 impl Distribution {
     pub(crate) fn new(source: Source) -> Self {
         Self {
-            source,
+            cell: DistributionCell::new(source, |s| s.base().0),
             coordinate: Coordinate::Price,
             bounds: None,
         }
     }
 
-    fn view(&self) -> unfold_core::Distribution<'_> {
-        let (base, forward) = self.source.base();
-        self.coordinate
-            .distribution_of(base, forward, self.bounds)
-            .expect("validated bounds on immutable expiry")
+    fn rebuild(&self, coordinate: Coordinate, bounds: Option<Restriction>) -> PyResult<Self> {
+        let cell = DistributionCell::try_new(self.cell.borrow_owner().clone(), |source| {
+            let (base, forward) = source.base();
+            coordinate
+                .distribution_of(base, forward, bounds)
+                .map_err(python_error)
+        })?;
+        Ok(Self {
+            cell,
+            coordinate,
+            bounds,
+        })
+    }
+
+    fn view(&self) -> &CoreDistribution<'_> {
+        self.cell.borrow_dependent()
     }
 }
 
 #[pymethods]
 impl Distribution {
     /// Return a view in units of the forward, leaving this view unchanged.
-    fn normalized(&self) -> Self {
-        Self {
-            source: self.source.clone(),
-            bounds: self.bounds,
-            coordinate: Coordinate::Normalized,
-        }
+    fn normalized(&self) -> PyResult<Self> {
+        self.rebuild(Coordinate::Normalized, self.bounds)
     }
 
     /// Return a view in natural log returns relative to the forward.
-    fn log_returns(&self) -> Self {
-        Self {
-            source: self.source.clone(),
-            bounds: self.bounds,
-            coordinate: Coordinate::LogReturns,
-        }
+    fn log_returns(&self) -> PyResult<Self> {
+        self.rebuild(Coordinate::LogReturns, self.bounds)
     }
 
     /// Fitted probability in the selected two-sided strike span, or None if absent.
@@ -148,7 +162,7 @@ impl Distribution {
     /// Intersect the current support with bounds in this view's units.
     #[pyo3(signature = (low=None, high=None))]
     fn condition(&self, low: Option<Number>, high: Option<Number>) -> PyResult<Self> {
-        let (base, forward) = self.source.base();
+        let (base, forward) = self.cell.borrow_owner().base();
         let bounds = self
             .coordinate
             .condition_of(
@@ -159,11 +173,7 @@ impl Distribution {
                 high.map(|v| v.0),
             )
             .map_err(python_error)?;
-        Ok(Self {
-            source: self.source.clone(),
-            coordinate: self.coordinate,
-            bounds: Some(bounds),
-        })
+        self.rebuild(self.coordinate, Some(bounds))
     }
 
     fn mean(&self) -> PyResult<f64> {

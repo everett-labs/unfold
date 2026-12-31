@@ -228,7 +228,7 @@ impl CachedSurface {
             let e = surface
                 .expiry(index)
                 .ok_or_else(|| invalid("invalid expiry"))?;
-            Ok(match op {
+            match op {
                 Operation::Pricing(settings, op) => {
                     let slot = &mut cache.pricers[index];
                     let pricer = match slot {
@@ -266,9 +266,9 @@ impl CachedSurface {
                     encode(coordinate.condition(e, bounds, low, high)?)
                 }
                 Operation::Distribution(coordinate, bounds, op) => {
-                    dispatch_distribution(coordinate.distribution(e, bounds)?, op)?
+                    dispatch_distribution(coordinate.distribution(e, bounds)?, op)
                 }
-            })
+            }
         })
     }
 
@@ -291,7 +291,7 @@ impl CachedSurface {
                     &mut slot.insert((key, expiry)).1
                 }
             };
-            Ok(match op {
+            match op {
                 InterpolatedOperation::Summary => encode(InterpolatedSummary {
                     delivery: interp.delivery(),
                     carry: interp.carry().into(),
@@ -316,7 +316,7 @@ impl CachedSurface {
                         interp.forward(),
                         bounds,
                     )?;
-                    dispatch_distribution(d, op)?
+                    dispatch_distribution(d, op)
                 }
                 InterpolatedOperation::Condition(coordinate, bounds, low, high) => {
                     encode(coordinate.condition_of(
@@ -327,7 +327,7 @@ impl CachedSurface {
                         high,
                     )?)
                 }
-            })
+            }
         })
     }
 }
@@ -335,8 +335,8 @@ impl CachedSurface {
 fn dispatch_distribution(
     d: unfold_core::Distribution<'_>,
     op: Probability,
-) -> unfold_core::Result<Vec<u8>> {
-    Ok(match op {
+) -> Result<Vec<u8>, Failure> {
+    match op {
         Probability::Mean => encode(d.mean()?),
         Probability::Moments => encode(d.moments()?),
         Probability::Mode => encode(d.mode()?),
@@ -350,5 +350,5 @@ fn dispatch_distribution(
         Probability::ProbBetween(lo, hi) => encode(d.prob_between(lo, hi)),
         Probability::QuotedMass => encode(d.quoted_mass()),
         Probability::Quantile(p) => encode(d.quantile(p)),
-    })
+    }
 }

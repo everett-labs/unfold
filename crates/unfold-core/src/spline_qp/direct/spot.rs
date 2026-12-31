@@ -791,7 +791,7 @@ impl<'a> Driver<'a> {
                 trust.damping = trust.damping.max(factor * damping);
             }
             if trust.checked >= 2 && converged {
-                return Ok(trust.finish());
+                return trust.finish();
             }
             // Scalar damping can shrink steps below tolerance while high-weight
             // quotes still carry a large KKT gradient. If even that small step

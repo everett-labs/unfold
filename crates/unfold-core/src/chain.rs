@@ -522,11 +522,10 @@ fn prepare_declared_dividends(
             "declared_dividends requires a linear American spot contract"
         ));
     }
-    let last_t = sorted
-        .last()
-        .expect("validated chain has at least one expiry")
-        .1
-        .maturity;
+    let Some((_, last)) = sorted.last() else {
+        exn::bail!(UnfoldError::invalid_input("chain has no expiries"));
+    };
+    let last_t = last.maturity;
     for (i, div) in dividends.iter().enumerate() {
         if !div.ex_time.is_finite() || div.ex_time <= MIN_DIVIDEND_EX_TIME {
             exn::bail!(UnfoldError::invalid_input(format!(
@@ -1118,21 +1117,12 @@ impl PreparedChain<'_> {
     pub(crate) fn min_tick(&self) -> f64 {
         self.rows
             .iter()
-            .map(|row| row.tick)
-            .reduce(f64::min)
-            .expect("validated chain has at least one quote")
+            .fold(f64::INFINITY, |min, row| min.min(row.tick))
     }
 
     /// Widening both legs by one tick widens their difference by this amount.
     pub(crate) fn pair_tick(&self, pair: StrikePair) -> f64 {
         self.rows[pair.call].tick + self.rows[pair.put].tick
-    }
-
-    /// Inverse parity matches only complete spreads.
-    pub(crate) fn raw_spread(&self, row: usize) -> RawSpread {
-        self.rows[row]
-            .raw_spread()
-            .expect("paired quote has both prices")
     }
 }
 
