@@ -48,10 +48,6 @@ use crate::spline_qp::qp::SolveMode;
 use crate::spline_qp::quotes;
 use crate::statistics::median;
 
-#[expect(
-    clippy::too_many_arguments,
-    reason = "Spot fitting needs discount bounds and cash policy alongside the common fit inputs"
-)]
 pub(super) fn fit(
     chain: &PreparedChain<'_>,
     raw: &CarryCurve,
@@ -60,10 +56,9 @@ pub(super) fn fit(
     bounds: &[(f64, f64)],
     anchor: Option<&Surface>,
     cash_policy: CashPolicy,
-    cuts: &mut Vec<CalendarCut>,
 ) -> Result<(Accepted, usize)> {
     let mut seed = seed::spot_seed(chain, raw, cfg, bounds, cash_policy)?;
-    let saved = cuts.len();
+    let mut cuts = Vec::new();
     let mut spent = 0;
     let attempt = |seed: &Seed, restart, cuts: &mut Vec<CalendarCut>, spent: &mut usize| {
         let driver = Driver::new(chain, cfg, selection, seed, bounds, anchor)?;
@@ -87,9 +82,9 @@ pub(super) fn fit(
         }
         driver.polish(selected, seed, restart, cuts, spent)
     };
-    let result = match attempt(&seed, false, cuts, &mut spent) {
+    let result = match attempt(&seed, false, &mut cuts, &mut spent) {
         Err(e) if e.kind() == SolverFailure && cfg.american.max_iterations - spent >= 2 => {
-            cuts.truncate(saved);
+            cuts.clear();
             let at = &seed.base;
             let mut d = raw.d.clone();
             let mut f = at.f.clone();
@@ -102,7 +97,7 @@ pub(super) fn fit(
                 !cfg.carry.allow_negative_rates,
             );
             seed.base = raw.trial(chain, at.s0, f, d, at.dividend_pv_steps().unwrap().to_vec())?;
-            attempt(&seed, true, cuts, &mut spent)?
+            attempt(&seed, true, &mut cuts, &mut spent)?
         }
         other => other?,
     };

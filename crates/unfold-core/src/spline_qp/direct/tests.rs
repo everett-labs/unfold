@@ -63,17 +63,8 @@ fn fit_book(
 ) -> Result<(CarryCurve, Surface, TerminalPrices)> {
     let (book, raw) = book::prepare(chain, cfg)?;
     let selection = vec![ResolvedQuoteSelection::OtmOnly; chain.expiries.len()];
-    let (surface, _, cache, _) = fit(
-        chain,
-        &book,
-        &raw,
-        cfg,
-        &selection,
-        None,
-        CashPolicy::Joint,
-        &mut vec![],
-    )?;
-    Ok((raw, surface, cache))
+    let solved = fit(chain, &book, &raw, cfg, &selection, None, CashPolicy::Joint)?;
+    Ok((raw, solved.surface, solved.cache))
 }
 
 fn otm() -> FitConfig {

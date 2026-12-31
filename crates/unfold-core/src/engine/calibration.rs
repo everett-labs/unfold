@@ -122,7 +122,12 @@ impl Calibration<'_> {
             }
         }
         let start = Instant::now();
-        let (mut surface, solver_status, mut cache, american_iterations) = direct::fit(
+        let direct::DirectFit {
+            mut surface,
+            status: solver_status,
+            mut cache,
+            passes: american_iterations,
+        } = direct::fit(
             self.chain,
             &working,
             &carry,
@@ -130,7 +135,6 @@ impl Calibration<'_> {
             &self.selection,
             self.anchor,
             self.cash_policy,
-            &mut Vec::new(),
         )
         .with_context(|| format!("direct American calibration failed for `{}`", self.name))?;
         self.timing.spline += start.elapsed();
