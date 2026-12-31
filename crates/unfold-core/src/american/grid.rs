@@ -93,9 +93,10 @@ impl Level {
     }
 
     /// The same one-step bounds apply at grid dates and off-grid ex-dates.
-    fn factors_to(&self, discount: f64, escrowed_forward: f64) -> (f64, f64) {
+    fn factors_to(&self, discount: f64, escrowed_forward: f64, spot: f64) -> (f64, f64) {
         let discount = self.discount_to(discount);
-        let growth = (escrowed_forward / self.escrowed_forward.max(MIN_SCALE))
+        // Anchoring to the terminal forward can lower the path below the raw escrow floor.
+        let growth = (escrowed_forward / self.escrowed_forward.max(spot * MIN_SCALE))
             .clamp(MIN_STEP_GROWTH, MAX_STEP_GROWTH);
         (discount, growth)
     }
@@ -240,7 +241,8 @@ impl TreeInputs<'_> {
             let dt = (end.time - start.time).max(1e-9 * self.maturity);
             let (discount, growth) = match self.drift {
                 DriftModel::Spot(_) => {
-                    let (discount, growth) = start.factors_to(end.discount, end.escrowed_forward);
+                    let (discount, growth) =
+                        start.factors_to(end.discount, end.escrowed_forward, self.underlying);
                     max_log_growth = max_log_growth.max(scale * growth.ln().abs());
                     (discount, growth)
                 }
@@ -430,7 +432,7 @@ impl TreeInputs<'_> {
                     let terminal = self.escrowed_forward(curve, t, curve.discount(t), pv);
                     forward *= (self.forward / terminal).powf(d.time / t);
                 }
-                start.factors_to(at_event, forward)
+                start.factors_to(at_event, forward, self.underlying)
             } else {
                 let dt = d.time - start.time;
                 (
@@ -491,7 +493,7 @@ impl TreeInputs<'_> {
                     if self.forward > 0.0 && terminal > 0.0 {
                         forward *= (self.forward / terminal).powf(time / self.maturity);
                     }
-                    start.factors_to(at_event, forward)
+                    start.factors_to(at_event, forward, self.underlying)
                 }
                 _ => (start.discount_to(at_event), 1.0),
             };

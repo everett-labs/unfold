@@ -128,6 +128,26 @@ fn changing_price_units_preserves_the_fit() -> TestResult {
 }
 
 #[test]
+fn binary_rescaling_preserves_the_american_fit_exactly() -> unfold_core::Result<()> {
+    let chain = load_fixture("syn_american_discrete_div");
+    let base = unfold(&chain)?;
+    assert_eq!(base.surface.expiries().len(), chain.expiries.len());
+    for factor in [1. / 128., 1024.] {
+        let changed = unfold(&scaled(chain.clone(), factor))?;
+        assert_eq!(changed.surface.expiries().len(), chain.expiries.len());
+        for (a, b) in base.surface.expiries().zip(changed.surface.expiries()) {
+            assert_eq!(a.forward() * factor, b.forward());
+            assert_eq!(a.discount_factor().unwrap(), b.discount_factor().unwrap());
+            assert_eq!(
+                a.distribution().normalized().prob_above(1.),
+                b.distribution().normalized().prob_above(1.)
+            );
+        }
+    }
+    Ok(())
+}
+
+#[test]
 fn american_spot_fit_is_scale_invariant_across_the_first_dividend() -> TestResult {
     check_price_units(spot_book(&[100, 200, 300], &[(150, 1.5)], 0.0))
 }

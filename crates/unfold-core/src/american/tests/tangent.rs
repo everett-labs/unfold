@@ -415,6 +415,42 @@ fn default_tree_matches_rebuilt_trees() {
 }
 
 #[test]
+fn exercise_taper_preserves_prices_and_gradients_across_price_units() -> crate::Result<()> {
+    // A two-step tree exercises this call immediately. The premium is
+    // distinguishable from roundoff only at the higher rate.
+    for (discount, sigma) in [(1.0 - 1e-6, 0.011), (1.0 - 1e-13, 0.008)] {
+        let price = |strike| -> crate::Result<_> {
+            let forward = 1.05 * strike;
+            let tangent = Case {
+                forward,
+                discount,
+                steps: 2,
+                ..FUTURES
+            }
+            .build();
+            let european = black_price(Call, forward, strike, 1.0, sigma, discount);
+            let scalar = tangent.tree().price(Call, strike, sigma).american;
+            let result = tangent.price(Call, strike, sigma, european)?;
+            assert_eq!(result.price, scalar, "strike={strike} discount={discount}");
+            let g = result.gradient;
+            let normalized = [
+                scalar / strike,
+                g.forward,
+                g.discount / strike,
+                g.volatility / strike,
+            ];
+            assert!(normalized.iter().all(|x| x.is_finite()), "{result:?}");
+            Ok(normalized)
+        };
+        let base = price(1.0)?;
+        for strike in [2_f64.powi(20), 2_f64.powi(-24)] {
+            assert_eq!(price(strike)?, base, "strike={strike} discount={discount}");
+        }
+    }
+    Ok(())
+}
+
+#[test]
 fn flat_carry_call_keeps_the_continuation_gradient_across_price_units() {
     for factor in [1.0, 10.0, 0.01, 1.0 + 1e-15] {
         let spot = 100.0 * factor;
@@ -567,6 +603,43 @@ fn check_earlier(
         }
     }
     result
+}
+
+#[test]
+fn prepaid_gradients_follow_the_same_relative_floor_across_price_units() -> crate::Result<()> {
+    let normalized = |unit| -> crate::Result<_> {
+        let forward = 1.25 * unit;
+        let rows = [
+            row(0.5, forward, 0.875, Some(0.), None),
+            row(1.0, forward, 0.75, Some(0.), None),
+        ];
+        let spec = ContractSpec::linear_spot(American);
+        let carry = CarryCurve::from_snapshot(spec, Some(forward), &rows)?;
+        let tangent = build_tangent(&carry, 1, None, 12);
+        let strike = 1.2 * unit;
+        let sigma = 0.35;
+        let black = black_price(Put, forward, strike, 1.0, sigma, 0.75);
+        let scalar = tangent.tree().price(Put, strike, sigma).american;
+        let result = tangent.price(Put, strike, sigma, black)?;
+        assert_eq!(result.price, scalar, "unit={unit}");
+        let g = result.gradient;
+        let [earlier_forward, earlier_discount, _] = earlier_slopes(&result, 0);
+        Ok([
+            scalar / unit,
+            g.forward,
+            g.spot,
+            g.volatility / unit,
+            g.discount / unit,
+            earlier_forward,
+            earlier_discount / unit,
+        ])
+    };
+    let base = normalized(1.0)?;
+    assert!(base.iter().all(|&x| x.is_finite() && x != 0.), "{base:?}");
+    for unit in [2_f64.powi(-50), 2_f64.powi(-40), 2_f64.powi(20)] {
+        assert_eq!(normalized(unit)?, base, "unit={unit}");
+    }
+    Ok(())
 }
 
 #[test]

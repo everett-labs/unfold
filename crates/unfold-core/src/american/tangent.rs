@@ -20,6 +20,7 @@ use std::ops;
 
 use adjoint::Original;
 use adjoint::Point;
+use adjoint::Span;
 use adjoint::SpotAdjoint;
 use adjoint::Trace;
 
@@ -274,13 +275,8 @@ impl Tangent {
         let grid = tree.lattice.as_ref();
         let (underlying, lattice) = match schedule {
             DeliverySchedule::Spot(schedule) => {
-                let events = carry.dividends().unwrap_or_default();
-                let published = &events[..events.partition_point(|e| e.latest <= tree.maturity)];
                 let spot = SpotSchedule {
-                    published_pv: published.iter().map(|e| e.present_value).sum(),
-                    has_published_payment: published
-                        .last()
-                        .is_some_and(|e| e.latest == tree.maturity),
+                    has_published_payment: carry.dividend_pv_steps().unwrap()[expiry] > 0.0,
                     escrow: Jet::default(),
                     carry,
                     expiry,
@@ -365,7 +361,8 @@ impl Tangent {
             let corrected = |american: Jet, european: Jet, immediate: Jet, reference: Jet| {
                 let continuation_excess = (american - immediate).max(Jet::default());
                 let sum = continuation_excess + (american - european).max(Jet::default());
-                let weight = if sum.value > rollback::TAPER_TOL {
+                let threshold = rollback::taper_threshold(strike, american.value, immediate.value);
+                let weight = if sum.value > threshold {
                     continuation_excess / sum
                 } else {
                     Jet::constant(1.0)
@@ -506,12 +503,11 @@ struct Factors {
 }
 
 impl Factors {
-    fn interval(start_d: Jet, start_f: Jet, end_d: Jet, end_f: Jet) -> Self {
-        let minimum = Jet::constant(grid::MIN_SCALE);
+    fn interval(start_d: Jet, start_f: Jet, end_d: Jet, end_f: Jet, forward_floor: Jet) -> Self {
         Self {
-            discount: (end_d / start_d.max(minimum))
+            discount: (end_d / start_d.max(Jet::constant(grid::MIN_SCALE)))
                 .clamp(grid::MIN_STEP_DISCOUNT, grid::MAX_STEP_DISCOUNT),
-            growth: (end_f / start_f.max(minimum))
+            growth: (end_f / start_f.max(forward_floor))
                 .clamp(grid::MIN_STEP_GROWTH, grid::MAX_STEP_GROWTH),
             ..Self::default()
         }
@@ -669,6 +665,7 @@ impl TangentLattice {
         // The rounded grid endpoint and the maturity can differ by one ulp.
         let node_ratio = schedule.ratio(grid.end_time);
         let event_ratio = schedule.ratio(schedule.carry.times[schedule.expiry]);
+        let forward_floor = schedule.forward_floor();
         let mut start_discount = schedule.discount(0.0);
         let mut start_forward = escrowed_spot;
         let mut max_log = Jet::default();
@@ -679,8 +676,13 @@ impl TangentLattice {
         for (step, time) in grid.steps.iter().zip(interior.chain([grid.end_time])) {
             let end_discount = schedule.discount(time);
             let end_forward = schedule.forward(time, end_discount, node_ratio);
-            let factors =
-                Factors::interval(start_discount, start_forward, end_discount, end_forward);
+            let factors = Factors::interval(
+                start_discount,
+                start_forward,
+                end_discount,
+                end_forward,
+                forward_floor,
+            );
             let drift = factors.growth.abs_ln();
             if drift.value > max_log.value {
                 max_log = drift;
@@ -717,7 +719,8 @@ impl TangentLattice {
                         true,
                     ));
                 }
-                let factors = Factors::interval(start_discount, start_forward, at, forward);
+                let factors =
+                    Factors::interval(start_discount, start_forward, at, forward, forward_floor);
                 let mut drop = factors.cash_at(time, at, &payments, true);
                 drop.before.value = event.pv_before;
                 drop.after.value = event.pv_after;
@@ -899,12 +902,16 @@ struct SpotSchedule<'a> {
     expiry: usize,
     schedule: &'a TreeSchedule<'a>,
     spot: Jet,
-    published_pv: f64,
     has_published_payment: bool,
     escrow: Jet,
 }
 
 impl SpotSchedule<'_> {
+    fn forward_floor(&self) -> Jet {
+        // A binding denominator floor still moves with spot.
+        self.spot.scale(grid::MIN_SCALE)
+    }
+
     fn payments(&self, grid: &grid::Lattice) -> (Vec<Payment>, bool) {
         if grid.escrow_pv == 0.0 {
             return (Vec::new(), false);
@@ -961,36 +968,25 @@ impl SpotSchedule<'_> {
 
     fn raw_forward(&self, time: f64, discount: Jet) -> Jet {
         let mut prepaid = Jet::constant(self.schedule.prepaid_with_dividends(time));
-        let prepaid_end = self.carry.a[self.expiry] + self.published_pv;
-        if prepaid_end >= grid::MIN_SCALE {
-            let left_weight = knot_weight(&self.carry.times, self.expiry, time);
-            let scale = prepaid.value * left_weight / prepaid_end;
-            prepaid.grad.forward = scale * self.carry.d[self.expiry];
-            prepaid.grad.discount = scale * self.carry.f[self.expiry];
-            if self.has_published_payment {
+        let expiry_knot = self.expiry + 1;
+        for (k, weight) in Span::new(self, time).weights() {
+            // The origin and any floored knots move proportionally to spot.
+            let knot = k
+                .checked_sub(1)
+                .and_then(|j| self.carry.unfloored_prepaid(j));
+            let Some(value) = knot else {
+                prepaid.grad.spot += prepaid.value * weight / self.spot.value;
+                continue;
+            };
+            let scale = prepaid.value * weight / value;
+            if k == expiry_knot {
+                prepaid.grad.forward = scale * self.carry.d[self.expiry];
+                prepaid.grad.discount = scale * self.carry.f[self.expiry];
+            }
+            // A rounded endpoint can reach the next knot, which also includes this payment.
+            if k >= expiry_knot && self.has_published_payment {
                 prepaid.grad.payment_pv += scale;
             }
-        }
-        // The next knot includes this payment but has its own prepaid floor.
-        let maturity = self.carry.times[self.expiry];
-        if self.has_published_payment && time > maturity {
-            if let Some(&next) = self.carry.times.get(self.expiry + 1) {
-                let right_weight = ((time - maturity) / (next - maturity)).clamp(0.0, 1.0);
-                let events = self.carry.dividends().unwrap_or_default();
-                let next_published_pv: f64 = events
-                    .iter()
-                    .take_while(|e| e.latest <= next)
-                    .map(|e| e.present_value)
-                    .sum();
-                let next_prepaid = self.carry.a[self.expiry + 1] + next_published_pv;
-                if next_prepaid >= grid::MIN_SCALE {
-                    prepaid.grad.payment_pv += prepaid.value * right_weight / next_prepaid;
-                }
-            }
-        }
-        if self.spot.value >= grid::MIN_SCALE {
-            let weight = (1.0 - time / self.carry.times[0]).max(0.0);
-            prepaid.grad.spot = prepaid.value * weight / self.spot.value;
         }
         ((prepaid - self.escrow) / discount.max(Jet::constant(grid::MIN_SCALE)))
             .max(self.spot * Jet::constant(grid::MIN_ESCROW_RATIO))

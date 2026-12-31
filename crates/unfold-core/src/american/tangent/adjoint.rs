@@ -230,13 +230,13 @@ impl SpotAdjoint {
 // The schedule includes the fixed origin. Only the two adjacent knots
 // receive a derivative, even at a rounded endpoint beyond maturity.
 #[derive(Clone, Copy)]
-struct Span {
+pub(super) struct Span {
     left: usize,
     right_weight: f64,
 }
 
 impl Span {
-    fn new(schedule: &SpotSchedule<'_>, time: f64) -> Self {
+    pub(super) fn new(schedule: &SpotSchedule<'_>, time: f64) -> Self {
         let times = schedule.schedule.times();
         // A rounded endpoint can reach the next expiry, but never goes beyond it.
         let right = times
@@ -249,9 +249,17 @@ impl Span {
         }
     }
 
+    pub(super) fn weights(self) -> [(usize, f64); 2] {
+        [
+            (self.left, 1. - self.right_weight),
+            (self.left + 1, self.right_weight),
+        ]
+    }
+
     fn add(self, bars: &mut [f64], value: f64) {
-        bars[self.left] += (1. - self.right_weight) * value;
-        bars[self.left + 1] += self.right_weight * value;
+        for (k, weight) in self.weights() {
+            bars[k] += weight * value;
+        }
     }
 }
 
@@ -276,7 +284,7 @@ impl Original {
 struct Knot {
     discount: f64,
     forward: f64,
-    prepaid_slope: f64,
+    unfloored_prepaid: Option<f64>,
     published: bool,
 }
 
@@ -362,6 +370,7 @@ struct Link {
 pub(super) struct SpotAdjoint {
     expiry: usize,
     maturity: f64,
+    forward_floor: f64,
     knots: Vec<Knot>,
     points: Vec<Point>,
     links: Vec<Link>,
@@ -382,27 +391,19 @@ impl SpotAdjoint {
         let expiry = schedule.expiry;
         let maturity = carry.times[expiry];
         let published = carry.dividend_pv_steps().unwrap();
-        let mut cumulative = 0.;
         let knots: Vec<_> = published
             .iter()
             .take(expiry + 2)
             .enumerate()
-            .map(|(k, &pv)| {
-                cumulative += pv;
-                let prepaid = carry.a[k] + cumulative;
-                Knot {
-                    discount: carry.d[k],
-                    forward: carry.f[k],
-                    prepaid_slope: if prepaid >= grid::MIN_SCALE {
-                        1. / prepaid
-                    } else {
-                        0.
-                    },
-                    published: pv > 0.,
-                }
+            .map(|(k, &pv)| Knot {
+                discount: carry.d[k],
+                forward: carry.f[k],
+                unfloored_prepaid: carry.unfloored_prepaid(k),
+                published: pv > 0.,
             })
             .collect();
 
+        let forward_floor = schedule.forward_floor().value;
         let mut links = Vec::with_capacity(points.len() - 1);
         let mut jump_source = None;
         for (level, step) in steps.iter().enumerate() {
@@ -424,7 +425,7 @@ impl SpotAdjoint {
                     to.discount
                 };
                 let d = numerator / from.discount.max(grid::MIN_SCALE);
-                let g = to.forward / from.forward.max(grid::MIN_SCALE);
+                let g = to.forward / from.forward.max(forward_floor);
                 let discount = if (grid::MIN_STEP_DISCOUNT..=grid::MAX_STEP_DISCOUNT).contains(&d) {
                     d
                 } else {
@@ -447,6 +448,7 @@ impl SpotAdjoint {
         Self {
             expiry,
             maturity,
+            forward_floor,
             knots,
             points,
             links,
@@ -471,7 +473,7 @@ impl SpotAdjoint {
             if start.raw.discount_active {
                 log[link.start].discount -= d;
             }
-            if start.forward >= grid::MIN_SCALE {
+            if start.forward >= self.forward_floor {
                 log[link.start].forward -= f;
             }
             if !end.event || end.raw.discount_active {
@@ -555,7 +557,9 @@ impl SpotAdjoint {
         // even when the tree rejected escrow or rounded past the target date.
         let mut suffix = 0.;
         for (k, knot) in self.knots.iter().enumerate().rev() {
-            let prepaid = curve.prepaid[k + 1] * knot.prepaid_slope;
+            let prepaid = knot
+                .unfloored_prepaid
+                .map_or(0., |value| curve.prepaid[k + 1] / value);
             suffix += prepaid;
             if k < self.expiry {
                 earlier.forwards[k] = prepaid * knot.discount;

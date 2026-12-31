@@ -19,6 +19,7 @@ use super::SplineConfig;
 use super::quotes::ExpiryObservations;
 use super::quotes::LOG_STRIKE_TOLERANCE;
 use super::quotes::Observation;
+use crate::carry::log_price_ratio;
 use crate::chain::DeliverySlice;
 use crate::chain::PreparedChain;
 use crate::error::Result;
@@ -116,7 +117,7 @@ impl DeliveryGrid {
             // The exponential call tail has log-strike elasticity lambda * join.
             // Both the quoted slope and farther bids can limit decay.
             [
-                call_elasticity(&expiry.rows, w).map(|e| e / join),
+                call_elasticity(&expiry.rows, w, expiry.premium_scale).map(|e| e / join),
                 bid_decay_bound(&expiry.rows, w),
             ]
             .into_iter()
@@ -288,7 +289,12 @@ fn put_power(expiry: &ExpiryObservations, distance: f64) -> f64 {
     }
     let prices = puts
         .iter()
-        .map(|&(k, _, put)| (k, put.midpoint().value().ln()))
+        .map(|&(k, _, put)| {
+            (
+                k,
+                log_price_ratio(put.midpoint().value(), expiry.premium_scale),
+            )
+        })
         .collect::<Vec<_>>();
     let Some(power) = median_log_slope(&prices) else {
         // Too few puts for a robust slope. Broaden the flat reference only
@@ -392,14 +398,14 @@ fn bid_decay_bound(quotes: &[Observation], width: f64) -> Option<f64> {
     if start <= width {
         return None;
     }
-    let ask = anchor.otm_call?.ask.value().ln();
+    let ask = anchor.otm_call?.ask.value();
     let mut first = f64::INFINITY;
     let mut second = f64::INFINITY;
     let mut last = start;
     for q in &quotes[index + 1..] {
         let Some(bid) = q.call_bid_only else { continue };
         let k = q.x.ln();
-        let drop = ask - bid.value().ln();
+        let drop = log_price_ratio(ask, bid.value());
         // As for two-sided calls, exclude signals flatter than inverse strike.
         if k - last > LOG_STRIKE_TOLERANCE && drop > k - start {
             let rate = drop / (q.x - anchor.x);
@@ -411,7 +417,7 @@ fn bid_decay_bound(quotes: &[Observation], width: f64) -> Option<f64> {
     second.is_finite().then_some(second)
 }
 
-fn call_elasticity(quotes: &[Observation], width: f64) -> Option<f64> {
+fn call_elasticity(quotes: &[Observation], width: f64, premium_scale: f64) -> Option<f64> {
     let mut wing = Vec::new();
     for q in quotes.iter().rev() {
         let Some(call) = q.otm_call else { continue };
@@ -419,7 +425,7 @@ fn call_elasticity(quotes: &[Observation], width: f64) -> Option<f64> {
         if k <= width {
             break;
         }
-        let y = call.midpoint().value().ln();
+        let y = log_price_ratio(call.midpoint().value(), premium_scale);
         if y.is_finite()
             && wing
                 .last()
