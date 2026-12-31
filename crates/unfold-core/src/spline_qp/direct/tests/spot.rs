@@ -134,7 +134,9 @@ fn fit_spot_direct_with_passes(input: &OptionChain, cfg: &FitConfig) -> Result<(
         QuoteSelection::OtmOnly => ResolvedQuoteSelection::OtmOnly,
     };
     let selection = vec![rule; listed.expiries.len()];
-    let (surface, _, _, passes) = fit(
+    let DirectFit {
+        surface, passes, ..
+    } = fit(
         &listed,
         &book,
         &raw,
@@ -142,7 +144,6 @@ fn fit_spot_direct_with_passes(input: &OptionChain, cfg: &FitConfig) -> Result<(
         &selection,
         None,
         CashPolicy::Joint,
-        &mut vec![],
     )?;
     let audit = audit_surface(&surface, Some(input), 1e-4, 0.)?;
     assert!(audit.passed, "{audit:?}");

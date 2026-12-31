@@ -1413,7 +1413,7 @@ mod tests {
         assert_eq!(smooth_seed.base.dividend_pv_steps().unwrap(), &[0.; 3]);
 
         let selection = vec![ResolvedQuoteSelection::All; chain.expiries.len()];
-        let (surface, _, _, _) = super::super::fit(
+        let solved = super::super::fit(
             &listed,
             &chain,
             &raw,
@@ -1421,10 +1421,9 @@ mod tests {
             &selection,
             None,
             CashPolicy::NoPayments,
-            &mut Vec::new(),
         )?;
-        assert!(surface.carry().dividends().unwrap().is_empty());
-        let audit = crate::audit_surface(&surface, Some(&input), 1e-4, 0.0)?;
+        assert!(solved.surface.carry().dividends().unwrap().is_empty());
+        let audit = crate::audit_surface(&solved.surface, Some(&input), 1e-4, 0.0)?;
         assert!(audit.passed, "{audit:?}");
         Ok(())
     }
