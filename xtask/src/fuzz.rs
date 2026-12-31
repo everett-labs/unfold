@@ -192,22 +192,24 @@ fn host() -> String {
         .to_owned()
 }
 
-fn cargo_fuzz(action: &str, name: &str) -> Command {
+fn cargo_fuzz(action: &str, name: &str, triple: &str) -> Command {
     let mut cmd = find_command("cargo");
     cmd.args(["+nightly", "fuzz", action, "--fuzz-dir"])
         .arg(fuzz_dir())
+        .args(["--target", triple])
         .arg(name);
     cmd
 }
 
 fn build(name: &str) -> Command {
-    run_command(cargo_fuzz("build", name));
+    let triple = host();
+    run_command(cargo_fuzz("build", name, &triple));
     let target = fuzz_dir().join("target");
     let logs = target.join("logs").join(name);
     fs::create_dir_all(&logs).expect("create fuzz log directory");
     let mut cmd = Command::new(
         target
-            .join(host())
+            .join(triple)
             .join("release")
             .join(format!("{name}{EXE_SUFFIX}")),
     );
@@ -277,7 +279,7 @@ fn coverage(target: TargetArg, badge: Option<PathBuf>) {
     let mut report = Command::new(cov);
     report.arg("report");
     for name in target.names() {
-        let mut cmd = cargo_fuzz("coverage", name);
+        let mut cmd = cargo_fuzz("coverage", name, &triple);
         cmd.arg(corpus(name));
         run_command(cmd);
         if !profiles.is_empty() {
