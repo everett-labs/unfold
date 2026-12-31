@@ -29,6 +29,7 @@ use crate::engine::FitConfig;
 use crate::error::Result;
 use crate::spline_qp::Surface;
 use crate::spline_qp::direct::CashPolicy;
+use crate::spline_qp::direct::DirectConfig;
 use crate::spline_qp::direct::DirectFit;
 use crate::spline_qp::direct::fit;
 use crate::spline_qp::direct::prepare;
@@ -135,8 +136,9 @@ fn fit_spot_direct(input: &OptionChain, cfg: &FitConfig) -> Result<Surface> {
 }
 
 fn fit_spot_direct_with_passes(input: &OptionChain, cfg: &FitConfig) -> Result<(Surface, usize)> {
+    let direct = DirectConfig::from(cfg);
     let listed = input.prepare()?;
-    let (book, raw) = prepare(&listed, cfg)?;
+    let (book, raw) = prepare(&listed, &direct)?;
     assert_eq!(listed.spec, ContractSpec::linear_spot(American));
     let rule = match cfg.quote_selection {
         QuoteSelection::ContractDefault | QuoteSelection::All => ResolvedQuoteSelection::All,
@@ -149,7 +151,7 @@ fn fit_spot_direct_with_passes(input: &OptionChain, cfg: &FitConfig) -> Result<(
         &listed,
         &book,
         &raw,
-        cfg,
+        &direct,
         &selection,
         None,
         CashPolicy::Joint,

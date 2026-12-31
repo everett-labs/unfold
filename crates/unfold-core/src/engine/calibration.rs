@@ -29,9 +29,21 @@ use crate::error::ResultContextExt;
 use crate::spline_qp::Probe;
 use crate::spline_qp::Surface;
 use crate::spline_qp::direct::CashPolicy;
+use crate::spline_qp::direct::DirectConfig;
 use crate::spline_qp::direct::DirectFit;
 use crate::spline_qp::direct::fit as direct_fit;
 use crate::spline_qp::direct::prepare as direct_prepare;
+
+impl From<&FitConfig> for DirectConfig {
+    fn from(cfg: &FitConfig) -> Self {
+        Self {
+            quote_selection: cfg.quote_selection,
+            carry: cfg.carry.clone(),
+            american: cfg.american.clone(),
+            spline: cfg.spline.clone(),
+        }
+    }
+}
 
 pub(super) struct Calibration<'a> {
     pub chain: &'a PreparedChain<'a>,
@@ -99,8 +111,9 @@ impl Calibration<'_> {
     }
 
     fn direct(mut self) -> Result<Calibrated> {
+        let direct_cfg = DirectConfig::from(self.config);
         let start = Instant::now();
-        let (working, carry) = direct_prepare(self.chain, self.config)
+        let (working, carry) = direct_prepare(self.chain, &direct_cfg)
             .with_context(|| format!("carry estimation failed for `{}`", self.name))?;
         self.timing.carry += start.elapsed();
         // Freeze the default at each delivery's initial forward. Another
@@ -134,7 +147,7 @@ impl Calibration<'_> {
             self.chain,
             &working,
             &carry,
-            self.config,
+            &direct_cfg,
             &self.selection,
             self.anchor,
             self.cash_policy,

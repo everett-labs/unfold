@@ -37,7 +37,6 @@ use crate::error::Result;
 use crate::error::UnfoldError;
 use crate::interpolation::interp_clamped;
 use crate::interpolation::interp_clamped_by;
-use crate::spline_qp::ExpirySnapshot;
 use crate::validation::non_negative;
 use crate::validation::positive;
 
@@ -1302,6 +1301,21 @@ impl CarryInputs {
     }
 }
 
+/// Borrowed expiry carry fields extracted from a serialized surface snapshot.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct SnapshotExpiry<'a> {
+    pub maturity: f64,
+    pub label: Option<&'a str>,
+    pub delivery: Option<&'a str>,
+    pub quote_selection: ResolvedQuoteSelection,
+    pub forward: f64,
+    pub prepaid_forward: Option<f64>,
+    pub discount_factor: Option<f64>,
+    pub dividend_pv_step: Option<f64>,
+    pub dividend_ex_time: Option<f64>,
+    pub source: CarrySource,
+}
+
 impl CarryCurve {
     pub(crate) fn raw_dividend_pv_steps(&self) -> Option<&[f64]> {
         self.dividends.as_ref().map(|s| s.raw_steps.as_slice())
@@ -1330,7 +1344,7 @@ impl CarryCurve {
     pub(crate) fn from_snapshot(
         spec: ContractSpec,
         spot: Option<f64>,
-        rows: &[ExpirySnapshot],
+        rows: &[SnapshotExpiry<'_>],
     ) -> Result<Self> {
         use CarryStrategy::*;
 
@@ -1340,15 +1354,14 @@ impl CarryCurve {
         let entries = rows
             .iter()
             .enumerate()
-            .map(|(j, e)| (j, e.maturity, e.label.as_deref(), e.delivery.as_deref()));
-        let sources = rows.iter().map(|e| e.source(spec, spot));
+            .map(|(j, e)| (j, e.maturity, e.label, e.delivery));
         let inputs = CarryInputs {
             spec,
             calendar: DeliveryCalendar::from_entries(spec, entries),
             times: rows.iter().map(|e| e.maturity).collect(),
-            expiries: rows.iter().map(|e| e.label.clone()).collect(),
+            expiries: rows.iter().map(|e| e.label.map(str::to_owned)).collect(),
             forwards: rows.iter().map(|e| e.forward).collect(),
-            sources: sources.collect::<Result<_>>()?,
+            sources: rows.iter().map(|e| e.source).collect(),
         };
         let curve = match CarryStrategy::from(spec) {
             InverseSpot => inputs.restore_inverse(spot, rows)?,
@@ -1364,7 +1377,7 @@ impl CarryCurve {
 }
 
 impl CarryInputs {
-    fn restore_inverse(self, spot: Option<f64>, rows: &[ExpirySnapshot]) -> Result<CarryCurve> {
+    fn restore_inverse(self, spot: Option<f64>, rows: &[SnapshotExpiry<'_>]) -> Result<CarryCurve> {
         // Replay the fit with only direct observations, ignoring all claimed fills.
         let mut sources = self.sources.clone();
         let mut expected = self.forwards.clone();
@@ -1393,7 +1406,7 @@ impl CarryInputs {
         Ok(self.inverse(spot))
     }
 
-    fn restore_spot(self, spot: Option<f64>, rows: &[ExpirySnapshot]) -> Result<CarryCurve> {
+    fn restore_spot(self, spot: Option<f64>, rows: &[SnapshotExpiry<'_>]) -> Result<CarryCurve> {
         let spot = spot.ok_or_else(|| UnfoldError::invalid_input("missing spot"))?;
         let (discounts, prepaid) = linear_columns(rows)?;
         let mut steps = Vec::with_capacity(rows.len());
@@ -1480,7 +1493,7 @@ impl CarryInputs {
         Ok(self.linear(names, discounts, prepaid, spot, Some(schedule)))
     }
 
-    fn restore_futures(self, spot: Option<f64>, rows: &[ExpirySnapshot]) -> Result<CarryCurve> {
+    fn restore_futures(self, spot: Option<f64>, rows: &[SnapshotExpiry<'_>]) -> Result<CarryCurve> {
         if spot.is_some()
             || rows
                 .iter()
@@ -1519,7 +1532,7 @@ impl CarryInputs {
         if self.spec.is_futures_style_margin() && discounts.iter().any(|d| (d - 1.).abs() > 1e-6) {
             exn::bail!(UnfoldError::invalid_input("invalid margin discount factor"));
         }
-        let deliveries = rows.iter().map(|e| e.delivery.clone()).collect();
+        let deliveries = rows.iter().map(|e| e.delivery.map(str::to_owned)).collect();
         Ok(self.linear(deliveries, discounts, prepaid, rows[0].forward, None))
     }
 }
@@ -1528,7 +1541,7 @@ fn same_forward(actual: f64, expected: f64) -> bool {
     expected.is_finite() && (actual - expected).abs() <= 1e-9 * expected
 }
 
-fn linear_columns(rows: &[ExpirySnapshot]) -> Result<(Vec<f64>, Vec<f64>)> {
+fn linear_columns(rows: &[SnapshotExpiry<'_>]) -> Result<(Vec<f64>, Vec<f64>)> {
     rows.iter()
         .map(|row| {
             let (Some(d), Some(a)) = (row.discount_factor, row.prepaid_forward) else {
@@ -1812,24 +1825,27 @@ mod tests {
     #[test]
     fn tree_and_dividends_follow_the_same_exponential_curve_across_gaps() -> crate::Result<()> {
         use approx::assert_relative_eq;
-        use serde_json::json;
 
         let times = [0., 1., 3., 4.];
         // The steep curve has two adjacent knots whose product underflows.
         for base in [0.5_f64, 1e-70] {
             let discount = |t| base.powf(t);
-            let rows = [(1., 90., 10.), (3., 90., 0.), (4., 85., 5.)].map(|(t, a, pv)| {
-                serde_json::from_value(json!({
-                    "maturity": t, "quote_selection": "all",
-                    "forward": a / discount(t), "prepaid_forward": a,
-                    "discount_factor": discount(t), "dividend_pv_step": pv,
-                    "carry_source": {"kind": "joint_fit", "parity_pairs": 2},
-                    "width": 0.2, "breakpoints": [0.25, 0.5, 1., 1.5, 1.75],
-                    "controls": [0.75, 2./3., 5./12., 0., 0., 0., 0.],
-                    "left_tail_alpha": 2., "right_tail_lambda": 4., "left_tail_put": 0.
-                }))
-                .unwrap()
-            });
+            let rows =
+                [(1., 90., 10.), (3., 90., 0.), (4., 85., 5.)].map(|(t, a, pv)| SnapshotExpiry {
+                    maturity: t,
+                    label: None,
+                    delivery: None,
+                    quote_selection: ResolvedQuoteSelection::All,
+                    forward: a / discount(t),
+                    prepaid_forward: Some(a),
+                    discount_factor: Some(discount(t)),
+                    dividend_pv_step: Some(pv),
+                    dividend_ex_time: None,
+                    source: CarrySource::JointFit {
+                        parity_pairs: 2,
+                        public_forward_weight: None,
+                    },
+                });
             let curve =
                 CarryCurve::from_snapshot(ContractSpec::linear_spot(American), Some(100.), &rows)?;
             let tree = curve.tree_schedule(&times);

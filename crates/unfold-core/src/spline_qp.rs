@@ -66,7 +66,6 @@ pub use crate::spline_qp::surface::snapshot::SurfaceSnapshot;
 pub(crate) use crate::spline_qp::spline::Curve;
 pub(crate) use crate::spline_qp::spline::stationary;
 pub(crate) use crate::spline_qp::spline::violations;
-pub(crate) use crate::spline_qp::surface::snapshot::ExpirySnapshot;
 
 const GAP: f64 = 1e-8;
 const LOGNORMAL: f64 = 0.002;

@@ -20,15 +20,15 @@ use crate::carry::log_discount_between;
 use crate::chain::OptionKind;
 use crate::chain::PreparedChain;
 use crate::chain::QuoteSelection;
-use crate::engine::FitConfig;
 use crate::error::Result;
 use crate::spline_qp::direct::CashPolicy;
+use crate::spline_qp::direct::DirectConfig;
 use crate::spline_qp::direct::DividendMode;
 use crate::spline_qp::direct::book::Parity;
 use crate::spline_qp::direct::book::line;
 use crate::spline_qp::direct::book::parity;
+use crate::spline_qp::direct::book::precision;
 use crate::spline_qp::direct::book::selected_min_tick;
-use crate::spline_qp::direct::step::precision;
 use crate::spline_qp::quotes::selected_rows;
 use crate::spline_qp::quotes::sort_nearest;
 use crate::statistics::median;
@@ -348,7 +348,7 @@ fn front_window_anchored(
 // at that same drift to avoid overstating the value of waiting on the call.
 fn rejects_smooth_carry(
     chain: &PreparedChain<'_>,
-    cfg: &FitConfig,
+    cfg: &DirectConfig,
     spot: f64,
     forward: f64,
 ) -> bool {
@@ -389,7 +389,7 @@ struct Level {
 // deep-ITM exercise plateaus: call K + C_bid versus put K - P_bid.
 fn front_window_unanchored(
     chain: &PreparedChain<'_>,
-    cfg: &FitConfig,
+    cfg: &DirectConfig,
     forward: f64,
     selected: &[bool],
 ) -> Option<(f64, f64)> {
@@ -1074,7 +1074,7 @@ fn zero_rate_drift(
 pub(super) fn spot_seed(
     chain: &PreparedChain<'_>,
     raw: &CarryCurve,
-    fit_cfg: &FitConfig,
+    fit_cfg: &DirectConfig,
     bounds: &[(f64, f64)],
     cash_policy: CashPolicy,
 ) -> Result<Seed> {
@@ -1328,7 +1328,7 @@ mod tests {
     }
 
     fn joint_seed(input: &crate::OptionChain) -> Result<Seed> {
-        let cfg = FitConfig::default();
+        let cfg = DirectConfig::default();
         let listed = input.prepare()?;
         let (chain, raw) = prepare(&listed, &cfg)?;
         let bounds = raw
@@ -1352,7 +1352,7 @@ mod tests {
         input.spot_ref = Some(102.5);
         let listed = input.prepare()?;
         assert_eq!(
-            prepare(&listed, &FitConfig::default())?.0.spot_ref,
+            prepare(&listed, &DirectConfig::default())?.0.spot_ref,
             input.spot_ref
         );
         let seed = joint_seed(&input)?;
@@ -1512,7 +1512,7 @@ mod tests {
         );
         input.spot_ref = Some(100.0);
 
-        let cfg = FitConfig::default();
+        let cfg = DirectConfig::default();
         let listed = input.prepare()?;
         let (chain, raw) = prepare(&listed, &cfg)?;
         let bounds = raw

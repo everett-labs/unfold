@@ -31,6 +31,7 @@ use crate::american::validate_tree_steps;
 use crate::audit::measure_curve;
 use crate::carry::CarryCurve;
 use crate::carry::CarrySource;
+use crate::carry::SnapshotExpiry;
 use crate::chain::ContractSpec;
 use crate::chain::ExerciseStyle;
 use crate::chain::MAX_EXPIRIES;
@@ -116,26 +117,26 @@ pub struct SurfaceSnapshot {
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-pub(crate) struct ExpirySnapshot {
+struct ExpirySnapshot {
     #[serde(serialize_with = "serialize_finite")]
-    pub(crate) maturity: f64,
-    pub(crate) label: Option<String>,
-    pub(crate) delivery: Option<String>,
-    pub(crate) quote_selection: SnapshotQuoteSelection,
+    maturity: f64,
+    label: Option<String>,
+    delivery: Option<String>,
+    quote_selection: SnapshotQuoteSelection,
     #[serde(serialize_with = "serialize_finite")]
-    pub(crate) forward: f64,
+    forward: f64,
     #[serde(serialize_with = "serialize_finite")]
-    pub(crate) prepaid_forward: Option<f64>,
+    prepaid_forward: Option<f64>,
     #[serde(serialize_with = "serialize_finite")]
-    pub(crate) discount_factor: Option<f64>,
+    discount_factor: Option<f64>,
     #[serde(serialize_with = "serialize_finite")]
-    pub(crate) dividend_pv_step: Option<f64>,
+    dividend_pv_step: Option<f64>,
     #[serde(
         default,
         skip_serializing_if = "Option::is_none",
         serialize_with = "serialize_finite"
     )]
-    pub(crate) dividend_ex_time: Option<f64>,
+    dividend_ex_time: Option<f64>,
     carry_source: SnapshotCarrySource,
     #[serde(serialize_with = "serialize_finite")]
     width: f64,
@@ -209,7 +210,7 @@ impl From<CarrySource> for SnapshotCarrySource {
 }
 
 impl ExpirySnapshot {
-    pub(crate) fn source(&self, spec: ContractSpec, spot: Option<f64>) -> Result<CarrySource> {
+    fn source(&self, spec: ContractSpec, spot: Option<f64>) -> Result<CarrySource> {
         use SnapshotCarrySource::*;
         let inverse = spec.is_inverse();
         let allow_spot = spec.is_futures() || (inverse && spot.is_some());
@@ -235,6 +236,21 @@ impl ExpirySnapshot {
             Interpolated {} if inverse => CarrySource::Interpolated,
             FlatExtrapolation {} if inverse => CarrySource::FlatExtrapolation,
             _ => bail!(UnfoldError::invalid_input("invalid carry source")),
+        })
+    }
+
+    fn carry_snapshot(&self, spec: ContractSpec, spot: Option<f64>) -> Result<SnapshotExpiry<'_>> {
+        Ok(SnapshotExpiry {
+            maturity: self.maturity,
+            label: self.label.as_deref(),
+            delivery: self.delivery.as_deref(),
+            quote_selection: self.quote_selection,
+            forward: self.forward,
+            prepaid_forward: self.prepaid_forward,
+            discount_factor: self.discount_factor,
+            dividend_pv_step: self.dividend_pv_step,
+            dividend_ex_time: self.dividend_ex_time,
+            source: self.source(spec, spot)?,
         })
     }
 
@@ -382,7 +398,11 @@ impl TryFrom<SurfaceSnapshot> for Surface {
         let steps = snapshot.validate_header()?;
         let spec = snapshot.spec;
         let expiries = snapshot.expiries;
-        let carry = CarryCurve::from_snapshot(spec, snapshot.spot, &expiries)?;
+        let carry_rows = expiries
+            .iter()
+            .map(|e| e.carry_snapshot(spec, snapshot.spot))
+            .collect::<Result<Vec<_>>>()?;
+        let carry = CarryCurve::from_snapshot(spec, snapshot.spot, &carry_rows)?;
         let selection = expiries.iter().map(|e| e.quote_selection).collect();
         let slices = expiries
             .into_iter()

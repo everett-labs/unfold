@@ -35,6 +35,7 @@ use crate::error::UnfoldError;
 use crate::parallel::ScheduleOrder;
 use crate::parallel::available_workers;
 use crate::parallel::try_map_indices;
+use crate::prices::NormalizedCall;
 use crate::prices::RawPrice;
 use crate::prices::RawSpread;
 
@@ -302,6 +303,15 @@ impl OptionKind {
             Self::Call => x < 1.0 - margin,
             Self::Put => x > 1.0 + margin,
         }
+    }
+
+    /// The preliminary curve uses raw prices as European proxies.
+    /// Convert puts by put-call parity c - p = 1 - x.
+    pub(crate) fn pilot_call(self, price: RawPrice, scale: f64, x: f64) -> NormalizedCall {
+        NormalizedCall::new(match self {
+            Self::Call => price.value() / scale,
+            Self::Put => price.value() / scale + (1.0 - x),
+        })
     }
 }
 

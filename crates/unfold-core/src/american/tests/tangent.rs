@@ -16,7 +16,6 @@ use std::iter;
 
 use approx::abs_diff_eq;
 use approx::assert_abs_diff_eq;
-use serde_json::json;
 
 use crate::CarryCurve;
 use crate::ContractSpec;
@@ -45,7 +44,9 @@ use crate::american::tests::futures_surface;
 use crate::american::tests::quoted_pair;
 use crate::american::validate_trace;
 use crate::black::black_price;
-use crate::spline_qp::ExpirySnapshot;
+use crate::carry::CarrySource;
+use crate::carry::SnapshotExpiry;
+use crate::chain::ResolvedQuoteSelection;
 use crate::test_support::load_fixture;
 use crate::unfold;
 
@@ -93,16 +94,22 @@ pub(super) fn row(
     d: f64,
     payment_pv: Option<f64>,
     ex_time: Option<f64>,
-) -> ExpirySnapshot {
-    // Restore all dependent carry columns after each bump. Spline fields are unused.
-    serde_json::from_value(json!({
-        "maturity": t, "forward": f, "prepaid_forward": f * d, "discount_factor": d,
-        "dividend_pv_step": payment_pv, "dividend_ex_time": ex_time,
-        "quote_selection": "all", "carry_source": {"kind": "joint_fit", "parity_pairs": 1},
-        "width": 0.2, "breakpoints": [], "controls": [],
-        "left_tail_alpha": 2.0, "right_tail_lambda": 1.0, "left_tail_put": 0.0
-    }))
-    .unwrap()
+) -> SnapshotExpiry<'static> {
+    SnapshotExpiry {
+        maturity: t,
+        label: None,
+        delivery: None,
+        quote_selection: ResolvedQuoteSelection::All,
+        forward: f,
+        prepaid_forward: Some(f * d),
+        discount_factor: Some(d),
+        dividend_pv_step: payment_pv,
+        dividend_ex_time: ex_time,
+        source: CarrySource::JointFit {
+            parity_pairs: 1,
+            public_forward_weight: None,
+        },
+    }
 }
 
 fn build_tangent(
@@ -539,7 +546,7 @@ fn earlier_slopes(result: &TangentPrice, i: usize) -> [f64; 3] {
 }
 
 fn check_earlier(
-    rows: &[ExpirySnapshot],
+    rows: &[SnapshotExpiry<'_>],
     expiry: usize,
     steps: usize,
     clock: Option<(&[f64], &[f64])>,
@@ -549,7 +556,7 @@ fn check_earlier(
 ) -> TangentPrice {
     let spec = ContractSpec::linear_spot(American);
     let carry =
-        |rows: &[ExpirySnapshot]| CarryCurve::from_snapshot(spec, Some(100.), rows).unwrap();
+        |rows: &[SnapshotExpiry<'_>]| CarryCurve::from_snapshot(spec, Some(100.), rows).unwrap();
     let base = carry(rows);
     let tangent = build_tangent(&base, expiry, clock, steps);
     let tree = tangent.tree();

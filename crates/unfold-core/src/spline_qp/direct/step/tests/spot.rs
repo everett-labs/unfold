@@ -24,7 +24,6 @@ use crate::ErrorKind;
 use crate::ErrorKind::SolverFailure;
 use crate::ExerciseStyle::American;
 use crate::ExpiryQuotes;
-use crate::FitConfig;
 use crate::OptionChain;
 use crate::OptionKind::Call;
 use crate::OptionKind::Put;
@@ -48,6 +47,7 @@ use crate::spline_qp::SplineSolution;
 use crate::spline_qp::Surface;
 use crate::spline_qp::direct::CashPolicy;
 use crate::spline_qp::direct::CutStatus;
+use crate::spline_qp::direct::DirectConfig;
 use crate::spline_qp::direct::DividendMode;
 use crate::spline_qp::direct::DividendMode::Debias;
 use crate::spline_qp::direct::DividendMode::Select;
@@ -55,6 +55,7 @@ use crate::spline_qp::direct::SpotMode;
 use crate::spline_qp::direct::SpotPhase;
 use crate::spline_qp::direct::Step;
 use crate::spline_qp::direct::Trial;
+use crate::spline_qp::direct::book::precision;
 use crate::spline_qp::direct::prepare;
 use crate::spline_qp::direct::seed::SpotAnchor;
 use crate::spline_qp::direct::seed::spot_seed;
@@ -64,14 +65,13 @@ use crate::spline_qp::direct::step::Tangents;
 use crate::spline_qp::direct::step::Variables;
 use crate::spline_qp::direct::step::expiry_discount_information;
 use crate::spline_qp::direct::step::perturb;
-use crate::spline_qp::direct::step::precision;
 use crate::spline_qp::qp::PredictorPolicy;
 use crate::spline_qp::qp::Qp;
 use crate::spline_qp::qp::Row;
 use crate::spline_qp::quotes::expand_outside;
 use crate::spline_qp::spline::Basis;
 
-static CONFIG: LazyLock<FitConfig> = LazyLock::new(FitConfig::default);
+static CONFIG: LazyLock<DirectConfig> = LazyLock::new(DirectConfig::default);
 const SPEC: ContractSpec = ContractSpec::linear_spot(American);
 const TIMES: [f64; 3] = [0.25, 0.5, 0.75];
 const STRIKES: [f64; 9] = [80., 85., 90., 95., 100., 105., 110., 115., 120.];
@@ -92,7 +92,11 @@ fn make(solution: SplineSolution, carry: CarryCurve) -> Surface {
     Surface::new(solution, carry, SPEC, selection, steps, tol)
 }
 
-fn fit<'a>(c: &'a PreparedChain<'a>, at: &'a CarryCurve, cfg: &'a FitConfig) -> Result<Probe<'a>> {
+fn fit<'a>(
+    c: &'a PreparedChain<'a>,
+    at: &'a CarryCurve,
+    cfg: &'a DirectConfig,
+) -> Result<Probe<'a>> {
     let pilot = QuoteSelection::All;
     let selection = vec![ResolvedQuoteSelection::All; c.expiries.len()];
     Probe::fit(c, at, pilot, &cfg.spline, &selection)
@@ -439,7 +443,7 @@ fn debias_prices_solver_roundoff_below_the_floor_but_rejects_a_real_breach() -> 
 #[test]
 fn debias_removes_stale_cash_without_shrinking_the_supported_event() -> Result<()> {
     let (input, reference) = fixture()?;
-    let (chain, mut cfg) = (input.prepare()?, FitConfig::default());
+    let (chain, mut cfg) = (input.prepare()?, DirectConfig::default());
     cfg.spline.noise_floor_vp = 0.;
     let target = reference.carry();
     let bounds = target.d.iter().map(|&d| (d, d)).collect::<Vec<_>>();
@@ -700,7 +704,7 @@ fn coupled_calendar_repairs_broad_inversions() -> Result<()> {
     let (chain, base) = (input.prepare()?, reference.carry());
     let current = inverted_middle(&reference, &chain)?;
     let run = |budget, phase| -> Result<Surface> {
-        let mut cfg = FitConfig::default();
+        let mut cfg = DirectConfig::default();
         cfg.spline.max_cal_refinements = budget;
         let probe = fit(&chain, base, &cfg)?;
         let mut step = spot_step(&probe, &current, SUPPORT);
@@ -806,7 +810,7 @@ fn fixed_strike_cuts_clears_uncertified_put_inversions_within_budget() -> Result
     );
 
     let run = |budget: usize| -> Result<Surface> {
-        let mut cfg = FitConfig::default();
+        let mut cfg = DirectConfig::default();
         cfg.spline.max_cal_refinements = budget;
         let probe = fit(&chain, base, &cfg)?;
         let selected = vec![true; chain.rows.len()];
@@ -1050,7 +1054,7 @@ fn dividend_prior_freezes_potential_and_matches_qp_objective() -> Result<()> {
     let (mut input, reference) = fixture()?;
     input.declared_dividends = vec![DeclaredDividend::cash(0.45, 2.5)];
     let chain = input.prepare()?;
-    let mut cfg = FitConfig::default();
+    let mut cfg = DirectConfig::default();
     cfg.spline.noise_floor_vp = 0.;
     let target = reference.carry();
     let carry_at = |pv, d1| {
