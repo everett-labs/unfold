@@ -413,9 +413,8 @@ test("tree validation happens at construction and never truncates or changes a l
     for (const options of [300, null, [], new Map([["min_tree_steps", 1]]), { minTreeSteps: 2 }]) {
       assert.throws(() => e.pricer(options), invalidInput);
     }
-    // Layout::array::<f64>(n + 1) on wasm32. Validate only, never price a huge tree.
-    assert.doesNotThrow(() => e.pricer({ min_tree_steps: 2**28 - 2 }));
-    assert.throws(() => e.pricer({ min_tree_steps: 2**28 - 1 }), invalidInput);
+    assert.doesNotThrow(() => e.pricer({ min_tree_steps: 4096 }));
+    assert.throws(() => e.pricer({ min_tree_steps: 4097 }), invalidInput);
     for (const options of [undefined, {}, { min_tree_steps: null }]) {
       assert.equal(e.pricer(options).price("call", 100), p.price("call", 100));
     }

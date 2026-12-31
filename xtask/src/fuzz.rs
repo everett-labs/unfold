@@ -110,6 +110,9 @@ pub(crate) struct Run {
     timeout: u64,
     #[arg(long, default_value_t = 2048)]
     max_len: usize,
+    /// Resident memory limit per libFuzzer worker in MB.
+    #[arg(long, default_value_t = 2048)]
+    rss_limit_mb: usize,
     /// Leave empty corpora unseeded.
     #[arg(long)]
     no_seed: bool,
@@ -125,6 +128,11 @@ impl CommandFuzz {
             }
             Self::Run(options) => {
                 assert!(options.workers > 0, "--workers must be positive");
+                assert!(options.rss_limit_mb > 0, "--rss-limit-mb must be positive");
+                assert!(
+                    std::ffi::c_int::try_from(options.rss_limit_mb).is_ok(),
+                    "--rss-limit-mb exceeds libFuzzer's integer range"
+                );
                 ensure_installed("cargo-fuzz", "cargo-fuzz");
                 if !options.no_seed {
                     seed_empty(options.target);
@@ -231,6 +239,7 @@ impl Run {
             .arg(format!("-max_total_time={}", self.seconds))
             .arg(format!("-timeout={}", self.timeout))
             .arg(format!("-max_len={}", self.max_len))
+            .arg(format!("-rss_limit_mb={}", self.rss_limit_mb))
             .arg("-print_final_stats=1");
         if self.workers > 1 {
             cmd.arg(format!("-workers={}", self.workers))

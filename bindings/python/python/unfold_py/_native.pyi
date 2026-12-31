@@ -355,7 +355,7 @@ class Expiry:
     def pricer(self, *, min_tree_steps: int | None = None) -> Pricer:
         """Create a reusable pricer in contract units without changing this expiry.
 
-        Set min_tree_steps to at least two to override the fitted American tree minimum.
+        Set min_tree_steps to an integer from 2 through 4096 to override the fitted American tree minimum.
         European prices are independent of the tree size.
         """
 

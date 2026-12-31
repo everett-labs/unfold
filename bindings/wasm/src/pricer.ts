@@ -4,7 +4,7 @@ import { batch, invalid, record } from "./validation.js";
 
 /** Settings for one pricing view. These do not change the fitted surface. */
 export interface PricerOptions {
-  /** Set an American tree minimum of at least 2 steps. Omit or pass `null` to inherit the fit's minimum. */
+  /** Set the American tree minimum to 2 through 4096 steps. Omit or pass `null` to inherit the fit's minimum. */
   min_tree_steps?: number | null;
 }
 
