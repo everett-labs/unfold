@@ -16,6 +16,7 @@ use std::borrow::Cow;
 use std::ops::Range;
 
 use super::*;
+use crate::black::total_variance;
 use crate::chain::Row;
 use crate::statistics::median;
 
@@ -714,7 +715,7 @@ pub(super) fn reliability(
         for group in indices.chunk_by(|&a, &b| chain.rows[a].strike == chain.rows[b].strike) {
             let k = chain.rows[group[0]].strike;
             let sigma = pilot.exercise_iv_status(j, k).0;
-            let vega = normalized_vega_sigma(k / f, sigma * sigma * t, t) * carry.a[j];
+            let vega = normalized_vega_sigma(k / f, total_variance(sigma, t), t) * carry.a[j];
             let floor = cfg.noise_floor_vp * 0.01 * vega;
             let start = errors.len();
             let mut legs = [None; 2];
@@ -850,7 +851,7 @@ pub(super) fn standalone_smoothing(
             continue;
         }
         let sigma = pilot.exercise_iv_status(0, k).0;
-        let vega = normalized_vega_sigma(x, sigma * sigma * t, t) * scale;
+        let vega = normalized_vega_sigma(x, total_variance(sigma, t), t) * scale;
         let floor = cfg.noise_floor_vp * 0.01 * vega;
         let half = spread.map_or(0., |s| s.width() / 2.);
         let base_noise = r.tick.hypot(half).hypot(floor);

@@ -17,11 +17,13 @@
 use approx::abs_diff_eq;
 use approx::assert_abs_diff_eq;
 use approx::assert_abs_diff_ne;
+use tests_integration::assert_audit_passed;
 use tests_integration::load_fixture;
 use tests_integration::reference_call;
 use unfold_core::ContractSpec;
 use unfold_core::ErrorKind;
 use unfold_core::ExerciseStyle::American;
+use unfold_core::ExerciseStyle::European;
 use unfold_core::ExpiryQuotes;
 use unfold_core::FitConfig;
 use unfold_core::OptionChain;
@@ -30,6 +32,8 @@ use unfold_core::OptionKind::Put;
 use unfold_core::PremiumStyle::Upfront;
 use unfold_core::Quote;
 use unfold_core::Result;
+use unfold_core::Surface;
+use unfold_core::audit_surface;
 use unfold_core::unfold;
 use unfold_core::unfold_with;
 
@@ -375,6 +379,34 @@ fn total_variance_reprices_european_equivalents_across_expiries() -> Result<()> 
                 );
             }
         }
+    }
+    Ok(())
+}
+
+#[test]
+fn subnormal_maturity_preserves_total_variance_through_snapshot_restore() -> Result<()> {
+    let spec = ContractSpec::linear_futures(European, Upfront);
+    let forward = 9.99;
+    let mut book = ExpiryQuotes::new(1.4e-309, vec![Quote::call(forward, 3.88, 3.883)]);
+    book.public_forward = Some(forward);
+    let chain = OptionChain::new(spec, 0.001, vec![book]);
+    let fit = unfold_with(&chain, &FitConfig::default())?;
+    assert_audit_passed(&fit);
+    let restored = Surface::from_snapshot(fit.surface.to_snapshot())?;
+    let audit = audit_surface(&restored, Some(&chain), 1e-6, 1e-3)?;
+    assert!(audit.passed, "{audit:?}");
+
+    for surface in [&fit.surface, &restored] {
+        let expiry = surface.expiry(0).expect("listed expiry");
+        let w = expiry
+            .total_variance(expiry.forward())?
+            .expect("ATM variance");
+        assert!(w.is_finite() && w > 0., "ATM variance = {w}");
+        assert_eq!(expiry.atm_total_variance(), Some(w));
+        let view = surface.interpolate_expiry(expiry.maturity())?;
+        assert_eq!(view.atm_total_variance()?, Some(w));
+        let call = expiry.pricer().normalized().european_price(Call, 1.)?;
+        assert_abs_diff_eq!(reference_call(1., w), call, epsilon = 1e-9);
     }
     Ok(())
 }

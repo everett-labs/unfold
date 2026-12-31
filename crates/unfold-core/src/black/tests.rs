@@ -13,6 +13,7 @@
 // limitations under the License.
 
 use approx::abs_diff_eq;
+use approx::assert_abs_diff_eq;
 
 use super::*;
 
@@ -63,10 +64,11 @@ fn reference_call(x: f64, s: f64) -> f64 {
 
 #[test]
 fn inversion_distinguishes_intrinsic_from_invalid_quotes() {
-    assert_eq!(implied_s_from_normalized_call(0.5, 0.5 - 1e-15), 0.0);
-    assert!(implied_s_from_normalized_call(0.5, 0.49).is_nan());
-    assert!(implied_s_from_normalized_call(1.2, 1.0).is_nan());
-    assert!(implied_s_from_normalized_call(0.0, 1.0).is_nan());
+    let invert = |x, c| implied_s_from_normalized_call(x, NormalizedCall::new(c));
+    assert_eq!(invert(0.5, 0.5 - 1e-15), 0.0);
+    assert!(invert(0.5, 0.49).is_nan());
+    assert!(invert(1.2, 1.0).is_nan());
+    assert!(invert(0.0, 1.0).is_nan());
 }
 
 #[test]
@@ -96,7 +98,7 @@ fn implied_deviation_round_trips_resolvable_time_values() {
             let tv = reference_call(x, s) - (1.0 - x).max(0.0);
             if tv > 1e-13 {
                 let c = normalized_call_from_w(x, s * s);
-                let s_inv = implied_s_from_normalized_call(x, c);
+                let s_inv = implied_s_from_normalized_call(x, NormalizedCall::new(c));
                 assert!(
                     abs_diff_eq!(s_inv, s, epsilon = 1e-9),
                     "x={x} s={s} c={c} s_inv={s_inv}"
@@ -125,10 +127,8 @@ fn black_prices_inversion_and_vega_match_the_direct_call_formula() {
             abs_diff_eq!(normalized_call_from_w(x, s * s), call, epsilon = 1e-12),
             "x={x}"
         );
-        assert!(
-            abs_diff_eq!(implied_s_from_normalized_call(x, call), s, epsilon = 1e-9),
-            "x={x}"
-        );
+        let implied = implied_s_from_normalized_call(x, NormalizedCall::new(call));
+        assert!(abs_diff_eq!(implied, s, epsilon = 1e-9), "x={x}");
 
         let strike = forward * x;
         let price = |kind| black_price(kind, forward, strike, t, sigma, discount);
@@ -150,6 +150,19 @@ fn black_prices_inversion_and_vega_match_the_direct_call_formula() {
             "x={x}"
         );
     }
+}
+
+#[test]
+fn black_price_preserves_total_variance_when_annual_variance_overflows() {
+    let s = 1.;
+    let t = 1e-309_f64;
+    let sigma = s / t.sqrt();
+    assert_abs_diff_eq!(total_variance(sigma, t), s * s, epsilon = 1e-15);
+    let call = black_price(OptionKind::Call, 1., 1., t, sigma, 1.);
+    assert_abs_diff_eq!(call, reference_call(1., s), epsilon = 1e-15);
+    assert_eq!(total_variance(0.25, 0.5), 1. / 32.);
+    assert_eq!(total_variance(sigma, 0.), 0.);
+    assert_eq!(total_variance(0., t), 0.);
 }
 
 #[test]

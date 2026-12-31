@@ -360,7 +360,7 @@ impl Lattice {
         let discount = (-r * dt).exp();
         let yield_discount = (-q * dt).exp();
         let s = sigma * dt.sqrt();
-        let d1 = ((spot / strike).ln() + (r - q + 0.5 * sigma * sigma) * dt) / s;
+        let d1 = ((spot / strike).ln() + (r - q) * dt) / s + 0.5 * s;
         let d2 = d1 - s;
         match kind {
             OptionKind::Call => {

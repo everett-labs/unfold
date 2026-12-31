@@ -227,7 +227,7 @@ impl ExerciseTree {
         discount: f64,
     ) -> Jet {
         let forward = self.forward;
-        let variance = sigma * sigma * maturity;
+        let variance = black::total_variance(sigma, maturity);
         let moneyness = strike / forward;
         let mut price = Jet::constant(black::black_price(
             kind, forward, strike, maturity, sigma, discount,

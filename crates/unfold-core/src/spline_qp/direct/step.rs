@@ -21,6 +21,7 @@ use super::DividendMode::*;
 use super::*;
 use crate::american::TreeMarket;
 use crate::black::norm_cdf;
+use crate::black::total_variance;
 use crate::carry::CarrySource::JointFit;
 use crate::chain::RATE_DEADBAND;
 use crate::prices::NormalizedCall;
@@ -1714,7 +1715,7 @@ impl<'a> Step<'a> {
             let k = chain.rows[group[0]].strike;
             let x = k / f;
             let (sigma, inverted) = self.current.exercise_iv_status(j, k);
-            let vega = normalized_vega_sigma(x, sigma * sigma * t, t) * at.a[j];
+            let vega = normalized_vega_sigma(x, total_variance(sigma, t), t) * at.a[j];
             let call = curve.call(x);
             let delta = call - x * curve.slope(x);
             let v = (sigma * t.sqrt()).max(1e-12);
