@@ -35,6 +35,8 @@ use syn::File;
 use syn::Item;
 use syn::ItemUse;
 use syn::Macro;
+use syn::UseTree;
+use syn::Visibility;
 
 const RULES: &[&dyn Rule] = &[&macros::ForbiddenMacros, &imports::ImportPaths];
 
@@ -71,6 +73,7 @@ pub(super) struct FileContext<'a> {
     pub in_block: bool,
     pub module_path: &'a [String],
     pub crate_modules: &'a BTreeSet<Vec<String>>,
+    pub root_reexports: &'a BTreeSet<String>,
     pub source: &'a str,
 }
 
@@ -85,6 +88,7 @@ struct ParsedSource {
 struct CrateScan<'a> {
     src_root: &'a Path,
     crate_modules: BTreeSet<Vec<String>>,
+    root_reexports: BTreeSet<String>,
     parsed: Vec<ParsedSource>,
     errors: &'a mut Vec<String>,
 }
@@ -94,6 +98,7 @@ impl<'a> CrateScan<'a> {
         Self {
             src_root,
             crate_modules: BTreeSet::new(),
+            root_reexports: BTreeSet::new(),
             parsed: Vec::new(),
             errors,
         }
@@ -133,7 +138,9 @@ impl<'a> CrateScan<'a> {
         match syn::parse_file(source) {
             Ok(file) => {
                 if scope == SourceScope::Production && !walk::is_test_only(&file.attrs) {
-                    if !module_path.is_empty() {
+                    if module_path.is_empty() {
+                        collect_root_reexports(&file.items, &mut self.root_reexports);
+                    } else {
                         self.crate_modules.insert(module_path.clone());
                     }
                     collect_inline_mods(&file.items, &module_path, &mut self.crate_modules);
@@ -159,7 +166,9 @@ impl<'a> CrateScan<'a> {
         }
     }
 
-    fn run(self) {
+    fn run(mut self) {
+        self.root_reexports
+            .retain(|name| !self.crate_modules.contains(&vec![name.clone()]));
         for entry in self.parsed {
             let mut diagnostics = Diagnostics {
                 path: &entry.relative,
@@ -171,6 +180,7 @@ impl<'a> CrateScan<'a> {
                     scope: entry.scope,
                     module_path: entry.module_path,
                     crate_modules: &self.crate_modules,
+                    root_reexports: &self.root_reexports,
                     source: &entry.source,
                     rules: RULES,
                 },
@@ -200,6 +210,51 @@ fn module_path_for(src_root: &Path, file: &Path) -> Vec<String> {
         }
     }
     parts
+}
+
+fn collect_root_reexports(items: &[Item], root_reexports: &mut BTreeSet<String>) {
+    for item in items {
+        if let Item::Use(item_use) = item {
+            if matches!(item_use.vis, Visibility::Inherited) || walk::is_test_only(&item_use.attrs)
+            {
+                continue;
+            }
+            collect_reexport_names(&item_use.tree, None, root_reexports);
+        }
+    }
+}
+
+fn collect_reexport_names(
+    tree: &UseTree,
+    parent: Option<&str>,
+    root_reexports: &mut BTreeSet<String>,
+) {
+    match tree {
+        UseTree::Path(path) => {
+            let ident = path.ident.to_string();
+            collect_reexport_names(&path.tree, Some(&ident), root_reexports);
+        }
+        UseTree::Group(group) => {
+            for item in &group.items {
+                collect_reexport_names(item, parent, root_reexports);
+            }
+        }
+        UseTree::Name(name) => {
+            if name.ident != "self" {
+                root_reexports.insert(name.ident.to_string());
+            } else if let Some(parent) =
+                parent.filter(|p| !matches!(*p, "crate" | "self" | "super"))
+            {
+                root_reexports.insert(parent.to_owned());
+            }
+        }
+        UseTree::Rename(rename) => {
+            if rename.rename != "self" && rename.rename != "_" {
+                root_reexports.insert(rename.rename.to_string());
+            }
+        }
+        UseTree::Glob(_) => {}
+    }
 }
 
 fn collect_inline_mods(

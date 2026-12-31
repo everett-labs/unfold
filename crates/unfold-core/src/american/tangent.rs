@@ -49,6 +49,7 @@ use crate::carry::CashDividend;
 use crate::carry::TreeSchedule;
 use crate::carry::cash_events_before;
 use crate::chain::OptionKind;
+use crate::error::Result;
 
 #[derive(Debug, Clone, Copy, Default, PartialEq)]
 pub(crate) struct ExerciseGradient {
@@ -334,7 +335,7 @@ impl Tangent {
         strike: f64,
         sigma: f64,
         european: f64,
-    ) -> crate::Result<TangentPrice> {
+    ) -> Result<TangentPrice> {
         let sign = if kind == OptionKind::Call { 1.0 } else { -1.0 };
         let tree = self.tree();
         let underlying = match self.underlying {
@@ -773,7 +774,7 @@ impl TangentLattice {
         sign: f64,
         strike: f64,
         sigma: Jet,
-    ) -> crate::Result<(Node, Vec<f64>, Option<Trace>)> {
+    ) -> Result<(Node, Vec<f64>, Option<Trace>)> {
         let scale = grid.variance_dt.sqrt();
         let jump = sigma.scale(scale).max(self.min_log_jump);
         let up = jump.exp();

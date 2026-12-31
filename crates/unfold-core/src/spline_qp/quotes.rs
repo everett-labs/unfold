@@ -22,7 +22,6 @@ use std::ops::Range;
 
 use exn::bail;
 
-use crate::QuoteSelection;
 use crate::american::ExerciseFloor;
 use crate::black::implied_s_from_time_value;
 use crate::black::normalized_vega_sigma;
@@ -31,6 +30,7 @@ use crate::chain::DeliverySlice;
 use crate::chain::OptionKind;
 use crate::chain::PreparedChain;
 use crate::chain::Row as ChainRow;
+use crate::engine::QuoteSelection;
 use crate::engine::ResolvedQuoteSelection;
 use crate::error::Result;
 use crate::error::UnfoldError;

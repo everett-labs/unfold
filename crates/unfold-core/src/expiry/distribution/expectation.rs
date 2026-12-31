@@ -28,8 +28,8 @@ use ricemath_quad::Workspace;
 use ricemath_quad::gauss_kronrod;
 use ricemath_quad::qags;
 
-use crate::Result;
-use crate::UnfoldError;
+use crate::error::Result;
+use crate::error::UnfoldError;
 use crate::expiry::Coordinate;
 use crate::expiry::Expiry;
 use crate::expiry::Mixture;

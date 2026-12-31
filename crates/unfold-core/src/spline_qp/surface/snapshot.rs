@@ -27,19 +27,23 @@ use serde::Serializer;
 use serde::de::Error as DeError;
 use serde::ser::Error;
 
-use crate::CarryCurve;
-use crate::CarrySource;
-use crate::ContractSpec;
-use crate::Exn;
-use crate::Result;
-use crate::UnfoldError;
 use crate::american::validate_tree_steps;
 use crate::audit::measure_curve;
+use crate::carry::CarryCurve;
+use crate::carry::CarrySource;
+use crate::chain::ContractSpec;
+use crate::chain::ExerciseStyle;
 use crate::chain::MAX_EXPIRIES;
+use crate::chain::PremiumStyle;
+use crate::chain::SettlementKind;
+use crate::chain::UnderlyingKind;
 use crate::chain::same_maturity;
 use crate::chain::serialize_finite;
 use crate::engine::ResolvedQuoteSelection as SnapshotQuoteSelection;
 use crate::engine::allows_delivery_fallback;
+use crate::error::Exn;
+use crate::error::Result;
+use crate::error::UnfoldError;
 use crate::expiry::resolve_density;
 use crate::spline_qp::Curve;
 use crate::spline_qp::ExpirySpline;
@@ -56,10 +60,10 @@ fn deserialize_spec<'de, D: serde::Deserializer<'de>>(
     #[derive(Deserialize)]
     #[serde(deny_unknown_fields)]
     struct SnapshotContractSpec {
-        exercise: crate::ExerciseStyle,
-        underlying: crate::UnderlyingKind,
-        settlement: crate::SettlementKind,
-        premium_style: crate::PremiumStyle,
+        exercise: ExerciseStyle,
+        underlying: UnderlyingKind,
+        settlement: SettlementKind,
+        premium_style: PremiumStyle,
     }
     let spec = SnapshotContractSpec::deserialize(d)?;
     ContractSpec::try_new(

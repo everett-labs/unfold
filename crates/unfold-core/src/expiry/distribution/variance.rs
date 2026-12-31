@@ -19,10 +19,10 @@ use std::ops::RangeBounds;
 
 use exn::bail;
 
-use crate::InterpolatedExpiry;
-use crate::Result;
-use crate::UnfoldError;
+use crate::error::Result;
+use crate::error::UnfoldError;
 use crate::expiry::Expiry;
+use crate::expiry::InterpolatedExpiry;
 use crate::expiry::Mixture;
 use crate::expiry::Ratio;
 use crate::expiry::Source;

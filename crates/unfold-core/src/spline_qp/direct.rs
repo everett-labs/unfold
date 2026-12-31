@@ -19,7 +19,6 @@ mod step;
 
 use exn::bail;
 
-use crate::ErrorKind::SolverFailure;
 use crate::american::TerminalPrices;
 use crate::american::validate_trace;
 use crate::audit::audit_american_calendar;
@@ -33,6 +32,7 @@ use crate::chain::RATE_DEADBAND;
 use crate::engine::FitConfig;
 use crate::engine::ResolvedQuoteSelection;
 use crate::engine::SolverStatus;
+use crate::error::ErrorKind::SolverFailure;
 use crate::error::Result;
 use crate::error::UnfoldError;
 use crate::expiry::CalendarPricers;

@@ -21,10 +21,10 @@ mod pricer;
 
 use std::fmt;
 
-use crate::CarryPoint;
-use crate::CarryQuery;
 use crate::black::implied_s_from_time_value;
 use crate::black::total_variance;
+use crate::carry::CarryPoint;
+use crate::carry::CarryQuery;
 use crate::carry::CarrySource;
 use crate::chain::OptionKind;
 use crate::chain::PreparedExpiry;

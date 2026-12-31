@@ -35,6 +35,8 @@ use crate::american::tangent::TangentLattice;
 use crate::american::tangent::TangentStep;
 use crate::carry::ImpliedDividend;
 use crate::chain::OptionKind;
+use crate::error::Result;
+use crate::error::UnfoldError;
 
 enum Decision {
     Continue,
@@ -79,8 +81,8 @@ impl Trace {
         Some(count)
     }
 
-    pub(super) fn new(last: usize, up: f64, down: f64, drift_bound: bool) -> crate::Result<Self> {
-        let unavailable = || crate::UnfoldError::solver_failure("American adjoint trace too large");
+    pub(super) fn new(last: usize, up: f64, down: f64, drift_bound: bool) -> Result<Self> {
+        let unavailable = || UnfoldError::solver_failure("American adjoint trace too large");
         let rows = last.checked_add(1).ok_or_else(unavailable)?;
         let count = Self::capacity(rows).ok_or_else(unavailable)?;
         let mut visits = Vec::new();

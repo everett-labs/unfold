@@ -674,3 +674,181 @@ mod tests {
     );
     assert_eq!(errors.len(), 2, "{errors:?}");
 }
+
+fn scan_crate(files: &[(&str, SourceScope, &[&str], &str)]) -> Vec<String> {
+    let mut errors = Vec::new();
+    let mut scan = CrateScan::new(Path::new("src"), &mut errors);
+    for (relative, scope, module_path, source) in files {
+        let path: Vec<String> = module_path.iter().map(|s| (*s).to_owned()).collect();
+        scan.collect_source(PathBuf::from(relative), *scope, path, source);
+    }
+    scan.run();
+    errors
+}
+
+#[test]
+fn production_rejects_imports_and_paths_through_crate_root_reexports() {
+    let root = r#"
+mod error;
+mod exported_mod;
+mod surface;
+
+pub use crate::error::ErrorKind::{self, SolverFailure};
+pub use crate::exported_mod::{self, ExportedItem};
+pub use crate::surface::Surface;
+pub use crate::surface::Trait as _;
+
+pub(crate) use crate::surface::Hidden as Aliased;
+
+#[cfg(test)]
+pub use crate::surface::TestOnlyReexport;
+
+pub fn defined_in_root() {}
+"#;
+    let consumer = r#"
+use crate::Aliased;
+use crate::ErrorKind::*;
+use crate::ErrorKind::SolverFailure;
+use crate::ExportedItem;
+use crate::SolverFailure;
+use crate::Surface;
+
+fn f(s: crate::Surface) {
+    let _ = (
+        crate::Surface::new(),
+        crate::ErrorKind::SolverFailure,
+        crate::Aliased::default(),
+        s,
+    );
+}
+"#;
+    // Collect consumer before lib.rs and module file after lib.rs to verify order independence.
+    let errors = scan_crate(&[
+        (
+            "src/consumer.rs",
+            SourceScope::Production,
+            &["consumer"],
+            consumer,
+        ),
+        ("src/lib.rs", SourceScope::Production, &[], root),
+        (
+            "src/exported_mod.rs",
+            SourceScope::Production,
+            &["exported_mod"],
+            "",
+        ),
+        ("src/surface.rs", SourceScope::Production, &["surface"], ""),
+        ("src/error.rs", SourceScope::Production, &["error"], ""),
+    ]);
+    assert_eq!(
+        errors
+            .iter()
+            .filter(|e| e.contains("crate-root re-export `crate::Surface`"))
+            .count(),
+        3,
+        "{errors:?}"
+    );
+    assert_eq!(
+        errors
+            .iter()
+            .filter(|e| e.contains("crate-root re-export `crate::ErrorKind`"))
+            .count(),
+        3,
+        "{errors:?}"
+    );
+    assert_eq!(
+        errors
+            .iter()
+            .filter(|e| e.contains("crate-root re-export `crate::Aliased`"))
+            .count(),
+        2,
+        "{errors:?}"
+    );
+    assert_eq!(
+        errors
+            .iter()
+            .filter(|e| e.contains("crate-root re-export `crate::ExportedItem`"))
+            .count(),
+        1,
+        "{errors:?}"
+    );
+    assert_eq!(
+        errors
+            .iter()
+            .filter(|e| e.contains("crate-root re-export `crate::SolverFailure`"))
+            .count(),
+        1,
+        "{errors:?}"
+    );
+    assert_eq!(errors.len(), 10, "{errors:?}");
+}
+
+#[test]
+fn production_accepts_defining_module_root_definitions_and_reexported_modules() {
+    let root = r#"
+mod error;
+mod exported_mod;
+mod surface;
+
+use crate::surface::PrivateRootUse;
+
+pub use crate::error::ErrorKind;
+pub use crate::exported_mod::{self, ExportedItem};
+pub use crate::surface::Hidden as Aliased;
+pub use crate::surface::Surface;
+pub use crate::surface::Trait as _;
+
+#[cfg(test)]
+pub use crate::surface::TestOnlyReexport;
+
+pub fn defined_in_root() {}
+"#;
+    let consumer = r#"
+use crate::Hidden;
+use crate::PrivateRootUse;
+use crate::TestOnlyReexport;
+use crate::Trait;
+use crate::defined_in_root;
+use crate::error::ErrorKind;
+use crate::exported_mod::ExportedItem;
+use crate::surface::Surface;
+
+fn f() {
+    crate::defined_in_root();
+    let _ = (
+        crate::exported_mod::helper(),
+        crate::surface::Surface::new(),
+        ErrorKind::SolverFailure,
+        Surface::new(),
+    );
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::Surface;
+
+    #[test]
+    fn tests_may_use_root_reexports() {
+        let _ = crate::Surface::new();
+    }
+}
+"#;
+    let errors = scan_crate(&[
+        ("src/lib.rs", SourceScope::Production, &[], root),
+        (
+            "src/consumer.rs",
+            SourceScope::Production,
+            &["consumer"],
+            consumer,
+        ),
+        (
+            "src/exported_mod.rs",
+            SourceScope::Production,
+            &["exported_mod"],
+            "",
+        ),
+        ("src/surface.rs", SourceScope::Production, &["surface"], ""),
+        ("src/error.rs", SourceScope::Production, &["error"], ""),
+    ]);
+    assert!(errors.is_empty(), "{errors:?}");
+}

@@ -24,6 +24,7 @@ use crate::chain::PreparedChain;
 use crate::chain::Row;
 use crate::chain::StrikePair;
 use crate::engine::FitConfig;
+use crate::engine::QuoteSelection;
 use crate::error::Result;
 use crate::prices::EuropeanCall;
 use crate::prices::RawPrice;
@@ -102,7 +103,7 @@ pub(crate) fn prepare<'a>(
     }
     // Before the forward is known, only pairs are unconditionally eligible
     // under explicit OTM selection. Unpaired asks must not bias that seed.
-    let otm = cfg.quote_selection == crate::QuoteSelection::OtmOnly;
+    let otm = cfg.quote_selection == QuoteSelection::OtmOnly;
     let eligible = |i: usize| !otm || chain.has_parity_pair(&chain.rows[i]);
     let mut book = screened(chain.clone(), &cfg.carry, eligible);
     if book.spec.is_american() && !book.spec.is_futures() && book.expiries.len() > 1 {
