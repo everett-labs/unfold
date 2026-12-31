@@ -199,20 +199,16 @@ pub fn evaluate(
             Ok(match field {
                 "call" => Some(pricer.price(Call, k)?),
                 "put" => Some(pricer.price(Put, k)?),
-                "iv" | "total_variance" => {
-                    let vol = if let Some(vol) = iv.get() {
+                "iv" => {
+                    if let Some(vol) = iv.get() {
                         vol
                     } else {
                         let vol = e.iv(k)?;
                         iv.set(Some(vol));
                         vol
-                    };
-                    if field == "iv" {
-                        vol
-                    } else {
-                        vol.map(|v| v * v * e.maturity())
                     }
                 }
+                "total_variance" => e.total_variance(k)?,
                 "density" => Some(dist.density(k)),
                 "cdf" => Some(dist.cdf(k)),
                 "prob_above" => Some(dist.prob_above(k)),
@@ -399,6 +395,40 @@ mod tests {
                 }
                 expected.reverse();
             }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn total_variance_stays_finite_when_annual_variance_overflows() -> unfold_core::Result<()> {
+        // A small forward keeps Black theta representable at this maturity.
+        let quotes = vec![
+            Quote::call(0.4, 0.225, 0.227),
+            Quote::put(0.4, 0.125, 0.127),
+            Quote::call(0.5, 0.190, 0.192),
+            Quote::put(0.5, 0.190, 0.192),
+            Quote::call(0.6, 0.163, 0.165),
+            Quote::put(0.6, 0.263, 0.265),
+        ];
+        let expiry = ExpiryQuotes::new(1e-309, quotes);
+        let chain = OptionChain::new(ContractSpec::linear_spot(European), 0.001, vec![expiry]);
+        let surface = unfold(&chain)?.surface;
+        let e = surface.expiry(0).unwrap();
+        let k = 0.5;
+        let iv = e.iv(k)?.unwrap();
+        let variance = e.total_variance(k)?.unwrap();
+        assert!(iv.is_finite() && (iv * iv).is_infinite(), "iv={iv}");
+        assert!(variance.is_finite() && variance > 0., "variance={variance}");
+
+        let grid = evaluate(&surface, 0, &[k], &["iv", "total_variance"], Forward)?;
+        assert_eq!(grid[0], [Some(iv)]);
+        assert_eq!(grid[1], [Some(variance)]);
+        for fields in [
+            &["total_variance"][..],
+            &["black_call_delta", "total_variance"],
+        ] {
+            let grid = evaluate(&surface, 0, &[k], fields, Forward)?;
+            assert_eq!(grid.last().unwrap(), &[Some(variance)], "{fields:?}");
         }
         Ok(())
     }
