@@ -9,7 +9,7 @@
 
 Unfold turns raw option bids and asks into an arbitrage-free price surface and a risk-neutral price distribution for each expiry. With paired calls and puts, it needs no external forward curve or quoted volatilities.
 
-[![CI][ci-badge]][ci-url] [![crates.io][crates-badge]][crates-url] [![npm][npm-badge]][npm-url] [![PyPI][pypi-badge]][pypi-url] [![docs.rs][docs-badge]][docs-url] [![Rust 1.85 or later][msrv-badge]][msrv-url] [![Apache-2.0 license][license-badge]][license-url]
+[![CI][ci-badge]][ci-url] [![Fuzz Coverage][fuzz-badge]][fuzz-url] [![crates.io][crates-badge]][crates-url] [![npm][npm-badge]][npm-url] [![PyPI][pypi-badge]][pypi-url] [![docs.rs][docs-badge]][docs-url] [![Rust 1.85 or later][msrv-badge]][msrv-url] [![Apache-2.0 license][license-badge]][license-url]
 
 </div>
 
@@ -138,6 +138,8 @@ Licensed under the [Apache License, Version 2.0](LICENSE).
 
 [ci-badge]: https://img.shields.io/github/actions/workflow/status/everett-labs/unfold/ci.yml?branch=main&style=flat-square&label=CI
 [ci-url]: https://github.com/everett-labs/unfold/actions/workflows/ci.yml
+[fuzz-badge]: https://img.shields.io/endpoint?url=https://raw.githubusercontent.com/everett-labs/unfold/badges/fuzz-coverage.json&style=flat-square
+[fuzz-url]: https://github.com/everett-labs/unfold/actions/workflows/fuzz.yml
 [crates-badge]: https://img.shields.io/crates/v/unfold-core?style=flat-square&label=crates.io
 [crates-url]: https://crates.io/crates/unfold-core
 [npm-badge]: https://img.shields.io/npm/v/@everett-labs/unfold-js?style=flat-square&label=npm

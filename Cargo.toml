@@ -13,6 +13,7 @@
 # limitations under the License.
 
 [workspace]
+exclude = ["fuzz"]
 members = ["crates/unfold-core", "tests-integration", "xtask"]
 resolver = "3"
 

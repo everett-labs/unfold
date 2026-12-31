@@ -36,7 +36,6 @@ use unfold_core::RatePoint;
 use unfold_core::Surface;
 use unfold_core::unfold;
 
-use crate::fuzz_case_count;
 use crate::harness::Rng;
 use crate::harness::Stream;
 use crate::harness::SynthParams;
@@ -45,10 +44,11 @@ use crate::harness::black76;
 use crate::harness::build_synthetic_chain;
 use crate::harness::case;
 use crate::harness::checked;
+use crate::property_case_count;
 
 #[test]
 fn same_delivery_american_futures_preserve_shared_carry_and_calendar() {
-    for i in 0..fuzz_case_count(16) {
+    for i in 0..property_case_count(16) {
         let (mut rng, ctx) = case(Stream::Deliveries, i);
         let style = if i % 2 == 0 { Upfront } else { FuturesStyle };
         let spec = ContractSpec::linear_futures(American, style);
@@ -165,7 +165,7 @@ fn permute(chain: &mut OptionChain, target: usize, rng: &mut Rng, ctx: &str) -> 
 
 #[test]
 fn confidence_and_error_attribution_preserve_ordering_and_invariants() {
-    for i in 0..fuzz_case_count(20) {
+    for i in 0..property_case_count(20) {
         let (mut rng, ctx) = case(Stream::Confidence, i);
         let target = rng.range_usize(1, 4);
         let exercise = if i % 3 == 2 { American } else { European };
@@ -368,7 +368,7 @@ fn remote_tails(d: Distribution<'_>, singular: bool, ctx: &str) {
 
 #[test]
 fn nested_tails_and_mode_match_independent_density_candidates() {
-    for i in 0..fuzz_case_count(20) {
+    for i in 0..property_case_count(20) {
         let (mut rng, ctx) = case(Stream::Tails, i);
         let singular = i % 2 == 0;
         let (s, knots) = nested_surface(&mut rng, singular, &ctx);

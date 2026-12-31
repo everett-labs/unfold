@@ -26,7 +26,6 @@ use unfold_core::QuoteSelection;
 use unfold_core::config::CarryConfig;
 use unfold_core::unfold_with;
 
-use crate::fuzz_case_count;
 use crate::harness::Rng;
 use crate::harness::Stream;
 use crate::harness::SynthParams;
@@ -36,6 +35,7 @@ use crate::harness::build_synthetic_chain;
 use crate::harness::case;
 use crate::harness::check_adversarial_fit;
 use crate::harness::checked;
+use crate::property_case_count;
 
 fn extreme_params(rng: &mut Rng) -> (SynthParams, bool) {
     let spec = *rng.choose(&[
@@ -129,7 +129,7 @@ fn extreme_params(rng: &mut Rng) -> (SynthParams, bool) {
 
 #[test]
 fn extreme_scale_chains_preserve_invariants() {
-    for i in 0..fuzz_case_count(25) {
+    for i in 0..property_case_count(25) {
         let (mut rng, ctx) = case(Stream::ExtremeScale, i);
         let (params, allow_negative_rates) = extreme_params(&mut rng);
         let mut chain = build_synthetic_chain(&params, &mut rng).chain;
@@ -229,7 +229,7 @@ fn poison_quotes(
 #[test]
 fn poisoned_quote_books_preserve_invariants() {
     let config = FitConfig::default();
-    for i in 0..fuzz_case_count(25) {
+    for i in 0..property_case_count(25) {
         let (mut rng, ctx) = case(Stream::Poison, i);
         let spec = *rng.choose(&[
             ContractSpec::linear_spot(American),

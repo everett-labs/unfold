@@ -1,0 +1,168 @@
+# Copyright 2026 Everett Labs Developers
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+name: Fuzz
+on:
+  schedule:
+    - cron: '0 3 * * 1,4'
+  workflow_dispatch:
+    inputs:
+      seconds:
+        description: Seconds per libFuzzer target
+        type: string
+        default: '90'
+
+concurrency:
+  group: fuzz-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  fuzz:
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v6
+      - uses: dtolnay/rust-toolchain@nightly
+        with:
+          components: llvm-tools
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: |
+            .
+            fuzz
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-fuzz
+      - uses: actions/cache@v4
+        with:
+          path: fuzz/corpus
+          key: fuzz-corpus-${{ runner.os }}-${{ github.run_id }}
+          restore-keys: fuzz-corpus-${{ runner.os }}-
+
+      - name: Run libFuzzer targets
+        id: targets
+        env:
+          DURATION: ${{ inputs.seconds || '90' }}
+        run: |
+          mkdir -p fuzz/target/logs
+          failed=()
+          for target in structured_surface chain_arbitrary snapshot_arbitrary snapshot_json; do
+            echo "::group::$target"
+            cargo x fuzz run "$target" --seconds "$DURATION" --workers 4 --timeout 60 \
+              2>&1 | tee "fuzz/target/logs/$target.log" || failed+=("$target")
+            echo "::endgroup::"
+          done
+          echo "failed=${failed[*]}" >> "$GITHUB_OUTPUT"
+
+      - name: Summarize failures and replay commands
+        id: summary
+        if: always()
+        env:
+          FAILED_TARGETS: ${{ steps.targets.outputs.failed }}
+          TARGET_OUTCOME: ${{ steps.targets.outcome }}
+        run: |
+          mkdir -p fuzz/artifacts fuzz/target/logs
+          shopt -s nullglob globstar
+          files=(fuzz/artifacts/**/{crash,timeout,oom,leak}-*)
+          failure=false
+          {
+            echo '## Fuzz results'
+            if [[ -n "$FAILED_TARGETS" || "$TARGET_OUTCOME" != success ]]; then
+              failure=true
+              echo "### Failed libFuzzer targets"
+              echo "${FAILED_TARGETS:-Target runner did not finish}. See target/logs for details."
+            fi
+            if (( ${#files[@]} )); then
+              failure=true
+            fi
+            if [[ "$failure" == true ]]; then
+              echo '### Download artifacts and logs'
+              echo 'Files from `fuzz/artifacts` and `fuzz/target/logs` are uploaded under `artifacts/` and `target/logs/`. Empty directories are omitted.'
+              echo '```sh'
+              echo "gh run download $GITHUB_RUN_ID -n fuzz-artifacts-$GITHUB_RUN_ID -D /tmp/fuzz-crash"
+              echo '```'
+              for file in "${files[@]}"; do
+                relative=${file#fuzz/artifacts/}
+                target=${relative%%/*}
+                echo '```sh'
+                printf 'cargo x fuzz repro %q %q\n' "$target" "/tmp/fuzz-crash/artifacts/$relative"
+                if (( $(stat -c %s "$file") <= 4096 )); then
+                  echo '# Or replay directly from base64'
+                  printf "echo '%s' | base64 -d > /tmp/fuzz-input\n" "$(base64 -w 0 "$file")"
+                  printf 'cargo x fuzz repro %q /tmp/fuzz-input\n' "$target"
+                fi
+                echo '```'
+              done
+            else
+              echo 'All four libFuzzer targets passed.'
+            fi
+          } >> "$GITHUB_STEP_SUMMARY"
+          echo "has_failure=$failure" >> "$GITHUB_OUTPUT"
+
+      - uses: actions/upload-artifact@v7
+        if: steps.summary.outputs.has_failure == 'true'
+        with:
+          name: fuzz-artifacts-${{ github.run_id }}
+          path: |
+            fuzz/artifacts
+            fuzz/target/logs
+          retention-days: 30
+          if-no-files-found: ignore
+
+      - name: Minimize corpora
+        if: steps.summary.outputs.has_failure != 'true'
+        run: cargo x fuzz merge all
+
+      - name: Measure core coverage from libFuzzer corpora
+        if: steps.summary.outputs.has_failure != 'true'
+        run: |
+          cargo x fuzz coverage all --badge-json fuzz/target/fuzz-coverage.json \
+            | tee fuzz/target/coverage.log
+          {
+            echo '## Fuzz line coverage'
+            echo '```text'
+            sed -n '/^Filename /,/^TOTAL /p' fuzz/target/coverage.log
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Publish fuzz coverage badge
+        if: github.ref == 'refs/heads/main' && steps.summary.outputs.has_failure != 'true'
+        run: |
+          work=$(mktemp -d)
+          remote=$(git ls-remote --heads origin refs/heads/badges)
+          if [[ -n "$remote" ]]; then
+            git fetch --no-tags origin refs/heads/badges:refs/heads/badges
+            git worktree add "$work" badges
+          else
+            git worktree add --detach --no-checkout "$work" HEAD
+            git -C "$work" checkout --orphan badges
+            git -C "$work" read-tree --empty
+          fi
+          trap 'git worktree remove --force "$work"' EXIT
+          cp fuzz/target/fuzz-coverage.json "$work/"
+          git -C "$work" add -- fuzz-coverage.json
+          if ! git -C "$work" diff --cached --quiet; then
+            git -C "$work" -c user.name='github-actions[bot]' \
+              -c user.email='41898282+github-actions[bot]@users.noreply.github.com' \
+              commit -m 'Update fuzz coverage badge'
+            git push origin badges
+          fi
+
+      - name: Fail the job on a target failure or crash artifact
+        if: always() && steps.summary.outputs.has_failure == 'true'
+        run: exit 1

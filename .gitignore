@@ -6,3 +6,9 @@
 .DS_Store
 *.swp
 *.swo
+
+# Fuzzing corpora, artifacts, coverage, and build outputs
+/fuzz/artifacts/
+/fuzz/corpus/
+/fuzz/coverage/
+/fuzz/target/

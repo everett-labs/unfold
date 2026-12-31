@@ -17,4 +17,10 @@
 Wakin = "Wakin"
 
 [files]
-extend-exclude = ["fixtures/**"]
+extend-exclude = [
+  "fixtures/**",
+  "fuzz/artifacts/**",
+  "fuzz/corpus/**",
+  "fuzz/coverage/**",
+  "fuzz/target/**",
+]

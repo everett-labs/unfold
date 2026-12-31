@@ -25,7 +25,6 @@ use unfold_core::PremiumStyle::Upfront;
 use unfold_core::RatePoint;
 use unfold_core::unfold_with;
 
-use crate::fuzz_case_count;
 use crate::harness::Rng;
 use crate::harness::Stream;
 use crate::harness::SynthParams;
@@ -33,6 +32,7 @@ use crate::harness::assert_invalid;
 use crate::harness::build_synthetic_chain;
 use crate::harness::case;
 use crate::harness::check_adversarial_fit;
+use crate::property_case_count;
 
 fn rate_curve(rng: &mut Rng, true_rate: f64) -> Vec<RatePoint> {
     let count = rng.range_usize(1, 31);
@@ -102,7 +102,7 @@ fn rate_book(rng: &mut Rng, index: usize) -> OptionChain {
 #[test]
 fn adversarial_rate_curves_preserve_invariants() {
     let mut ok_count = 0;
-    for i in 0..fuzz_case_count(30) {
+    for i in 0..property_case_count(30) {
         let (mut rng, ctx) = case(Stream::Rates, i);
         let mut chain = rate_book(&mut rng, i);
         let mut config = FitConfig::default();
@@ -220,7 +220,7 @@ fn dividend_book(rng: &mut Rng, index: usize) -> OptionChain {
 fn adversarial_dividends_preserve_invariants() {
     let config = FitConfig::default();
     let mut ok_count = 0;
-    for i in 0..fuzz_case_count(25) {
+    for i in 0..property_case_count(25) {
         let (mut rng, ctx) = case(Stream::Dividends, i);
         let mut chain = dividend_book(&mut rng, i);
         if check_adversarial_fit(&chain, &config, &ctx) {
