@@ -397,7 +397,7 @@ impl Segment<'_> {
                 let offset = (b - a) * ((l + 2. * r) / (3. * (l + r)));
                 tangent(edge, pivot, (a - edge) + offset)
             }
-            (Shape::Power(k, _, log_b), Payoff::Log { pivot }) => {
+            (Shape::Power(k, _, log_b, width), Payoff::Log { pivot }) => {
                 let log_end = log_b - pivot.ln();
                 if a == 0. {
                     // Split at the conditional mean. The Jensen gap is
@@ -410,11 +410,11 @@ impl Segment<'_> {
                     };
                     bregman_log_exp(log_end - d.ln_1p()) + gap
                 } else {
-                    let limit = -k * self.piece.log_ratio(log_b);
+                    let limit = k * width;
                     exponential(limit, k.min(1.), |t| bregman_log_exp(log_end - t / k))?
                 }
             }
-            (Shape::Power(k, _, log_b), Payoff::Tangent { edge, pivot }) => {
+            (Shape::Power(k, _, log_b, width), Payoff::Tangent { edge, pivot }) => {
                 if a == 0. {
                     let log_rel = log_b - edge.ln();
                     let distance = -log_rel.exp_m1() + log_rel.exp() / (k + 1.);
@@ -422,7 +422,7 @@ impl Segment<'_> {
                 } else {
                     // Here a = edge. In E[X/a - 1], cancel the linear terms
                     // of k expm1(-log) + expm1(k log) before rounding.
-                    let log = self.piece.log_ratio(log_b);
+                    let log = -width;
                     let excess = k * bregman_log_exp(-log) + bregman_log_exp(k * log);
                     let relative = excess / ((k + 1.) * -(k * log).exp_m1());
                     tangent(edge, pivot, edge * relative)

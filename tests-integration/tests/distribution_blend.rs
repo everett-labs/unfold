@@ -14,13 +14,20 @@
 
 //! Blended probabilities, statistics and option strips use the same component weights.
 
+use std::ops::Bound::Excluded;
+
 use approx::assert_abs_diff_eq;
 use approx::assert_relative_eq;
 use serde_json::json;
+use tests_integration::load_fixture;
 use tests_integration::snapshot::linear;
 use tests_integration::snapshot::restore;
 use tests_integration::snapshot::triangle_pair;
+use unfold_core::ErrorKind::SolverFailure;
+use unfold_core::ExpectationOptions;
+use unfold_core::FitConfig;
 use unfold_core::Moments;
+use unfold_core::unfold_with;
 
 #[test]
 fn unequal_masses_preserve_the_variance_clock_weights() -> unfold_core::Result<()> {
@@ -316,5 +323,244 @@ fn full_conditioning_preserves_the_left_edge_of_a_density_gap() -> unfold_core::
         assert_eq!(d.quantile(p), Some(1.375), "{time}");
         assert_eq!(d.condition(..)?.quantile(p), Some(1.375), "{time}");
     }
+    Ok(())
+}
+
+#[test]
+fn shallow_power_quantiles_survive_ratio_underflow() -> unfold_core::Result<()> {
+    let mut cfg = FitConfig::default();
+    cfg.spline.left_tail_alpha = Some(1.5);
+    let surface = unfold_with(&load_fixture("ext_crash_250iv"), &cfg)?.surface;
+    let first = surface.expiry(0).unwrap();
+    let next = surface.expiry(1).unwrap();
+    let mid = surface.interpolate_expiry((first.maturity() + next.maturity()) / 2.)?;
+    let a = first.distribution().normalized();
+    let b = next.distribution().normalized();
+    let blend = mid.distribution().normalized();
+    // On the common power wing, F(x) = 2 x f(x). Anchor the log quantiles
+    // with ratio densities evaluated well above underflow.
+    let x = 1e-4_f64;
+    let p = 1e-165_f64;
+    let [early, late, mixed] = [a, b, blend].map(|d| 2. * x * d.density(x));
+    assert!(
+        early.min(late) < mixed && mixed < early.max(late),
+        "{early} {mixed} {late}"
+    );
+    for (d, mass) in [(a, early), (blend, mixed), (a.condition(..x)?, 1.)] {
+        let log = d.log_returns();
+        let expected = x.ln() + 2. * (p / mass).ln();
+        assert_eq!(d.quantile(p), None);
+        let q = log.quantile(p).unwrap();
+        assert_abs_diff_eq!(q, expected, epsilon = 1e-11);
+        assert_relative_eq!(log.cdf(q), p, epsilon = 0., max_relative = 1e-12);
+    }
+    Ok(())
+}
+
+#[test]
+fn blend_quantiles_survive_one_component_underflow() -> unfold_core::Result<()> {
+    let (mut wire, t) = dyadic_triangle_pair();
+    let k = 0.01_f64;
+    let put = 1e-8;
+    for row in wire["expiries"].as_array_mut().unwrap() {
+        row["left_tail_alpha"] = json!(1. + k);
+    }
+    wire["expiries"][0]["left_tail_put"] = json!(put);
+    let surface = restore(&wire)?;
+    let first = surface.expiry(0).unwrap().distribution().normalized();
+    let mid = surface.interpolate_expiry(2.5 * t)?;
+    let price = mid.distribution();
+    // Only the first triangle has a power wing. Halving its mass shifts
+    // this log quantile from below -760 to above -700.
+    let wing = (1. + k) * put / 0.25;
+    let p = wing / (1. + wing) * (-760. * k).exp();
+    assert_eq!(first.quantile(p), None);
+    let log = price.log_returns().quantile(p).unwrap();
+    let expected = 0.25_f64.ln() - 760. + 2_f64.ln() / k;
+    assert_abs_diff_eq!(log, expected, epsilon = 1e-11);
+    for (view, scale) in [(price.normalized(), 1.), (price, mid.forward())] {
+        assert_relative_eq!(
+            view.quantile(p).unwrap(),
+            scale * log.exp(),
+            epsilon = 0.,
+            max_relative = 1e-12
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn increasing_log_wings_peak_only_at_a_closed_upper_endpoint() -> unfold_core::Result<()> {
+    let (mut wire, t) = triangle_pair();
+    for row in wire["expiries"].as_array_mut().unwrap() {
+        row["left_tail_alpha"] = json!(1.5);
+        row["left_tail_put"] = json!(1e-8);
+    }
+    let surface = restore(&wire)?;
+    let first = surface.expiry(0).unwrap().distribution();
+    let mid = surface.interpolate_expiry(1.5 * t)?.distribution();
+    for log in [first.log_returns(), mid.log_returns()] {
+        // Both bounds project to zero or to the same positive subnormal.
+        for (lo, hi) in [(-800., -746.), (-745., -744.8)] {
+            assert_eq!(log.condition(lo..=hi)?.mode()?, Some(hi));
+            assert_eq!(log.condition(lo..hi)?.mode()?, None);
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn log_conditions_distinguish_a_wing_from_its_rounded_spline_join() -> unfold_core::Result<()> {
+    let (mut wire, t) = triangle_pair();
+    let join = 0.9_f64;
+    let h = 1. - join;
+    let put = 1e-8;
+    for row in wire["expiries"].as_array_mut().unwrap() {
+        // A symmetric triangle plus a uniform wing. Raising the first control
+        // adds a falling triangle of height 6 put / h², above the wing limit.
+        row["breakpoints"] = json!([join, 1., 1. + h, 1.2, 1.3]);
+        row["controls"] = json!([h + put, 2. * h / 3., 0., 0., 0., 0., 0.]);
+        row["left_tail_put"] = json!(put);
+    }
+    let surface = restore(&wire)?;
+    let first = surface.expiry(0).unwrap().distribution();
+    let mid = surface.interpolate_expiry(1.5 * t)?.distribution();
+    let end = join.ln();
+    let lo = libm::nextafter(end, f64::NEG_INFINITY);
+    assert_eq!(lo.exp(), join);
+    let wing = -2. * put / join * (lo - end).exp_m1();
+    let spline = 0.5 + 3. * put / h;
+    let expected = wing / (wing + spline);
+    let breaks = [end];
+    let options = ExpectationOptions::with_breaks(&breaks);
+    for log in [first.log_returns(), mid.log_returns()] {
+        assert_eq!(log.condition(lo..=end)?.mode()?, Some(end));
+        assert_eq!(log.condition(lo..end)?.mode()?, None);
+        let past_join = libm::nextafter(end, f64::INFINITY);
+        assert_eq!(log.condition(lo..past_join)?.mode()?, Some(end));
+
+        // Inside the rising spline, the bound itself determines attainment.
+        let top = libm::nextafter(0.95_f64.ln(), f64::INFINITY);
+        assert_eq!(log.condition(end..=top)?.mode()?, Some(top));
+        assert_eq!(log.condition(end..top)?.mode()?, None);
+
+        // Only the included lower bound can sample the wing before the jump.
+        let band = log.condition(lo..0.)?;
+        let digital = band.expectation_with(options, |y| {
+            assert_ne!(y, end);
+            f64::from(y < end)
+        })?;
+        assert_relative_eq!(digital.value, expected, epsilon = 0., max_relative = 1e-12);
+        let open = log.condition((Excluded(lo), Excluded(0.)))?;
+        let err = open
+            .expectation_with(options, |_| unreachable!())
+            .unwrap_err();
+        assert_eq!(err.kind(), SolverFailure);
+    }
+    Ok(())
+}
+
+#[test]
+fn falling_log_density_peaks_at_the_join_above_a_rounded_lower_bound() -> unfold_core::Result<()> {
+    let (mut wire, t) = triangle_pair();
+    let join = 0.9_f64;
+    let h = 1. - join;
+    // The spline falls from just above the wing to zero at 1. A second
+    // triangle centered at 1 + b carries the remaining mass and mean.
+    // At this height the density recheck rounds down, so the spline
+    // must identify its own maximum independently of the wing.
+    let height = 13.6;
+    let alpha = 91.;
+    let wing = join * (height - 1e-5) / (alpha - 1.);
+    let put = join * wing / alpha;
+    let rest = 1. - wing - height * h / 2.;
+    let c0 = h + put;
+    let c1 = c0 - h * (1. - wing) / 3.;
+    let b = c1 / rest - 2. * h / 3.;
+    let c2 = rest * (h + 2. * b) / 3.;
+    for row in wire["expiries"].as_array_mut().unwrap() {
+        row["breakpoints"] = json!([join, 1., 1. + b, 1. + 2. * b, 1. + 3. * b]);
+        row["controls"] = json!([c0, c1, c2, 0., 0., 0., 0.]);
+        row["left_tail_alpha"] = json!(alpha);
+        row["left_tail_put"] = json!(put);
+    }
+    let surface = restore(&wire)?;
+    let first = surface.expiry(0).unwrap().distribution();
+    let mid = surface.interpolate_expiry(1.5 * t)?.distribution();
+    let end = join.ln();
+    let lo = libm::nextafter(end, f64::NEG_INFINITY);
+    assert_eq!(lo.exp(), join);
+    for log in [first.log_returns(), mid.log_returns()] {
+        assert_eq!(log.condition(lo..0.)?.mode()?, Some(end));
+        let open = log.condition((Excluded(lo), Excluded(0.)))?;
+        assert_eq!(open.mode()?, Some(end));
+
+        // Within the falling span the actual bound still owns the maximum.
+        let inside = libm::nextafter(0.95_f64.ln(), f64::NEG_INFINITY);
+        assert_eq!(log.condition(inside..0.)?.mode()?, Some(inside));
+        assert_eq!(
+            log.condition((Excluded(inside), Excluded(0.)))?.mode()?,
+            None
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn negative_density_invalidates_fitted_and_blended_quantiles() -> unfold_core::Result<()> {
+    let mut cfg = FitConfig {
+        run_audit: false,
+        ..FitConfig::default()
+    };
+    cfg.spline.solver_tol = 1.;
+    cfg.spline.density_smooth = 0.;
+    let surface = unfold_with(&load_fixture("ext_ultra_low_vol"), &cfg)?.surface;
+    let a = surface.expiry(0).unwrap();
+    let b = surface.expiry(1).unwrap();
+    let mid = surface.interpolate_expiry((a.maturity() + b.maturity()) / 2.)?;
+    let low = a.distribution().normalized().density(0.7);
+    assert!(low < 0., "{low}");
+    assert!(b.distribution().quantile(0.5).is_some(), "{b:?}");
+    for d in [a.distribution(), mid.distribution()] {
+        assert_eq!(d.quantile(0.5), None);
+    }
+    Ok(())
+}
+
+#[test]
+fn exponential_quantiles_reject_unrepresentable_ratios() -> unfold_core::Result<()> {
+    let (mut wire, t) = triangle_pair();
+    let call = 1e-9;
+    for row in wire["expiries"].as_array_mut().unwrap() {
+        row["controls"][6] = json!(call);
+    }
+    let rate = 1e-308;
+    wire["expiries"][1]["right_tail_lambda"] = json!(rate);
+    let surface = restore(&wire)?;
+    let d = surface
+        .interpolate_expiry(1.5 * t)?
+        .distribution()
+        .normalized();
+    // Retain a normal mass from the fast wing. The slower wing still has
+    // about 1e-11 of the conditional probability beyond f64::MAX.
+    let low = 1.75 + (4. * call / (8. * f64::MIN_POSITIVE)).ln() / 4.;
+    let tail = d.condition(low..)?;
+    // The slow component alone has no representable 90th percentile.
+    let q = tail.quantile(0.9).unwrap();
+    assert_abs_diff_eq!(tail.cdf(q), 0.9, epsilon = 1e-12);
+    assert_eq!(tail.quantile(1. - 1e-13), None);
+
+    // Keep more fast mass so the slow wing has a share near 1e-14.
+    // Its ratio density rounds to zero even as its survival halves.
+    let low = 1.75 + (4e-14_f64 / rate).ln() / 4.;
+    let tail = d.condition(low..)?;
+    let p = 1. - 5e-15;
+    let q = tail.quantile(p).unwrap();
+    assert_relative_eq!(
+        tail.prob_above(q),
+        1. - p,
+        epsilon = 0.,
+        max_relative = 2e-6
+    );
     Ok(())
 }

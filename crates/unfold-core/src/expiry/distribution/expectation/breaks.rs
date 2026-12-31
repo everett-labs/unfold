@@ -25,11 +25,12 @@ use super::Shape;
 use super::UnfoldError;
 use super::Weight;
 use crate::expiry::distribution::Piece;
+use crate::expiry::distribution::Point;
 
 impl Distribution<'_> {
     pub(super) fn active_breaks(&self, breaks: &[f64]) -> Vec<f64> {
-        let (low, high) = self.bounds();
-        let support = self.output(low)..=self.output(high);
+        let (low, high) = self.displayed_bounds();
+        let support = low..=high;
         let mut points = breaks
             .iter()
             .copied()
@@ -54,7 +55,7 @@ impl Segment<'_> {
             Coordinate::Normalized => x.ln(),
             Coordinate::Price => x.ln() - view.source.forward().ln(),
         };
-        if let Shape::Power(k, _, log_b) = p.shape {
+        if let Shape::Power(k, _, log_b, _) = p.shape {
             return k * (log_b - log_x());
         }
         let z = match self.domain {
@@ -92,6 +93,24 @@ impl Weight {
 }
 
 impl<'a> Map<'a> {
+    // Adjacent floats leave one possible sample only when the other
+    // endpoint of the slice is an included bound, never a second cut.
+    pub(super) fn endpoint_sample(self, view: &Distribution) -> Option<f64> {
+        let (low, high) = view.displayed_bounds();
+        let (bound, cut) = match (self.lower_break, self.upper_break) {
+            (None, Some(cut)) => (low, cut),
+            (Some(cut), None) => (high, cut),
+            _ => return None,
+        };
+        (low < cut
+            && cut < high
+            && bound.is_finite()
+            && (view.coordinate == Coordinate::LogMoneyness || bound > 0.)
+            && libm::nextafter(bound, cut) == cut
+            && view.contains(bound))
+        .then_some(bound)
+    }
+
     pub(super) fn split(
         view: &Distribution,
         segment: Segment<'a>,
@@ -99,19 +118,43 @@ impl<'a> Map<'a> {
         breaks: &[f64],
     ) -> impl Iterator<Item = Result<Self>> {
         let p = segment.piece;
-        // A contracted condition can drift on a round trip through the spline.
-        let display = |z, bound: Ratio| match segment.domain {
-            Domain::Displayed => view.output(z),
-            Domain::Spline(c) if bound.0.ln() > c.wing.log_end && c.spline_bound(bound) == z => {
-                view.output(bound)
+        // Match each boundary to its own displayed endpoint. Two log
+        // bounds can share a ratio, even on opposite sides of a break.
+        let display = |z, bound: Point, value: f64, clip: fn(f64, f64) -> f64| {
+            let root = segment
+                .domain
+                .root(z)
+                .output(view.coordinate, view.source.forward());
+            match segment.domain {
+                // A projected bound can shorten a spline span but cannot
+                // extend it across a join sharing the same rounded ratio.
+                Domain::Displayed if bound.ratio() == z => match p.shape {
+                    Shape::Power(..) => value,
+                    _ => clip(value, root),
+                },
+                Domain::Spline(c) if bound.log() > c.wing.log_end && c.spline_bound(bound) == z => {
+                    clip(value, root)
+                }
+                _ => root,
             }
-            Domain::Spline(c) => segment.domain.root(z).output(view.coordinate, c.forward),
         };
-        let (lo, hi) = view.bounds();
-        let low = display(p.a, lo);
-        let high = match (p.shape, view.coordinate) {
-            (Shape::Power(_, _, y), Coordinate::LogMoneyness) if y != p.b.0.ln() => y,
-            _ => display(p.b, hi),
+        let (lo, hi) = view.support();
+        let (lower, upper) = view.displayed_bounds();
+        let (low, high) = match (p.shape, view.coordinate) {
+            (Shape::Power(_, _, log_b, width), Coordinate::LogMoneyness) => {
+                // Subtracting the width can move an exact endpoint cut
+                // one float into the interval. Prefer the original bound.
+                let log_a = if p.a == lo.ratio() {
+                    lower
+                } else {
+                    log_b - width
+                };
+                (log_a, log_b)
+            }
+            _ => (
+                display(p.a, lo, lower, f64::max),
+                display(p.b, hi, upper, f64::min),
+            ),
         };
         let first = breaks.partition_point(|&x| x <= low);
         let last = breaks.partition_point(|&x| x < high).max(first);
@@ -130,7 +173,7 @@ impl<'a> Map<'a> {
             }
         };
         let (mut start, limit, step) = match p.shape {
-            Shape::Power(k, _, log_b) => (0., -k * p.log_ratio(log_b), k),
+            Shape::Power(k, _, _, width) => (0., k * width, k),
             Shape::Exponential(rate, _) => (0., rate * (p.b.0 - p.a.0), f64::INFINITY),
             Shape::Line(..) => (p.a.0, p.b.0, f64::INFINITY),
         };

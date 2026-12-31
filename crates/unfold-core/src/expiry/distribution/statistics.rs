@@ -25,8 +25,10 @@ use super::Domain;
 use super::Expiry;
 use super::Mixture;
 use super::Piece;
+use super::Point;
 use super::PowerWing;
 use super::Ratio;
+use super::Root;
 use super::Segment;
 use super::Shape;
 use super::Source;
@@ -99,7 +101,7 @@ impl<'a> Contraction<'a> {
             let mass = piece.checked_mass()?;
             if mass > 0. {
                 let mean = match piece.shape {
-                    Shape::Power(k, _, log_b) => exp(s * log_b - (s / k).ln_1p()),
+                    Shape::Power(k, _, log_b, _) => exp(s * log_b - (s / k).ln_1p()),
                     _ => Segment::displayed(piece)
                         .centered(Center::log(Ratio(1.)), |y| exp(s * y))?,
                 };
@@ -155,7 +157,7 @@ impl<'a> Distribution<'a> {
             Source::Mixture(_) => None,
             Source::Contracted(_) => (self.condition.is_none()
                 && self.coordinate != Coordinate::LogMoneyness)
-                .then(|| self.output(Ratio(1.))),
+                .then(|| self.scale()),
         }
     }
 
@@ -283,7 +285,7 @@ impl<'a> Distribution<'a> {
     // the average density so a tiny width cannot overflow every candidate.
     fn mode_denominator(&self) -> f64 {
         let Some(c) = self.condition else { return 1. };
-        let width = c.high_x().0 - c.low_x().0;
+        let width = c.high().ratio().0 - c.low().ratio().0;
         if matches!(self.axis(), Axis::Linear) && width < 1. {
             let average = c.mass / width;
             if average.is_finite() && average > 0. {
@@ -293,14 +295,25 @@ impl<'a> Distribution<'a> {
         c.mass
     }
 
+    // In log units every occupied power wing is strictly increasing.
+    // If the entire support precedes the first join, only the original
+    // upper endpoint can attain the maximum, even for a sum of wings.
+    fn log_wing_mode(&self) -> Option<f64> {
+        let (_, high) = self.displayed_bounds();
+        self.includes_mode(high).then_some(high)
+    }
+
     fn mode_of(&self, expiry: Expiry<'a>, domain: Domain<'a>) -> Result<Option<f64>> {
-        let (low, high) = self.bounds();
+        let (low, high) = self.support();
         // The contracted left wing is already in displayed ratios. Its
         // spline and exponential still use the original expiry's ratios.
         let (wing, start, end) = match domain {
-            Domain::Displayed => (expiry.wing(), low, high),
+            Domain::Displayed => (expiry.wing(), low.ratio(), high.ratio()),
             Domain::Spline(t) => (t.wing, t.spline_bound(low), t.spline_bound(high)),
         };
+        if self.coordinate == Coordinate::LogMoneyness && high.log() < wing.log_end {
+            return Ok(self.log_wing_mode());
+        }
         let wing = wing.mode_power(low);
         let spline = expiry
             .mode_spline(start, end)
@@ -329,30 +342,31 @@ impl<'a> Distribution<'a> {
                 let Peak::Attained(value) = *candidate else {
                     return None;
                 };
-                let ratio = self.ratio(value);
+                let point = self.point(value);
+                let ratio = point.ratio();
                 if ratio.0 <= 0. || !ratio.0.is_finite() {
                     return Some(0.);
                 }
                 let Domain::Spline(t) = domain else {
                     return segment
                         .piece
-                        .recheck_join(ratio, [first, last])
+                        .recheck_join(point, [first, last])
                         .then(|| project(ratio, expiry.density_at(ratio)));
                 };
                 // After contraction the power wing owns the left knot.
                 let other_side = match shape {
-                    Shape::Power(..) => ratio.0.ln() > t.wing.log_end,
+                    Shape::Power(..) => point.log() > t.wing.log_end,
                     Shape::Line(..) => {
-                        ratio.0.ln() <= t.wing.log_end || t.spline_bound(ratio) > last
+                        point.log() <= t.wing.log_end || t.spline_bound(point) > last
                     }
-                    Shape::Exponential(..) => t.spline_bound(ratio) <= last,
+                    Shape::Exponential(..) => t.spline_bound(point) <= last,
                 };
-                other_side.then(|| t.density_at(ratio, self.coordinate, denom))
+                other_side.then(|| t.density_at(point, self.coordinate, denom))
             };
             // Visit candidates from left to right. An excluded peak still
             // sets the height that a later, attained peak must match.
             let mut consider = |x: Ratio, limit: f64, pruned: bool| {
-                let candidate = segment.peak(self, s, x);
+                let candidate = segment.peak(self, s, x, last);
                 let point = join(&candidate).unwrap_or(limit);
                 if pruned && point <= limit {
                     return;
@@ -390,8 +404,12 @@ impl<'a> Distribution<'a> {
                         consider(b, project(b, r), true);
                     }
                 }
-                Shape::Power(k, w, log_b) => {
-                    let x = if k <= s { a } else { Ratio(b.0.min(high.0)) };
+                Shape::Power(k, w, log_b, _) => {
+                    let x = if k <= s {
+                        a
+                    } else {
+                        Ratio(b.0.min(high.ratio().0))
+                    };
                     let height = |x| segment.piece.power_height(x, k, w, log_b, s, scale);
                     consider(x, height(x), false);
                     if x != b {
@@ -424,8 +442,12 @@ impl<'a> Distribution<'a> {
     }
 
     fn blended_mode(&self, lo: Expiry<'_>, hi: Expiry<'_>, weight: f64) -> Result<Option<f64>> {
-        let (low, high) = self.bounds();
+        let (low, high) = self.support();
         let log = matches!(self.axis(), Axis::Log);
+        if log && high.log() < lo.wing().log_end.min(hi.wing().log_end) {
+            return Ok(self.log_wing_mode());
+        }
+        let (lower, upper) = self.displayed_bounds();
         let denom = self.mode_denominator();
         let left = ComponentScale::blended(1. - weight, lo).checked()?;
         let right = ComponentScale::blended(weight, hi).checked()?;
@@ -444,9 +466,9 @@ impl<'a> Distribution<'a> {
         let mut best = 0.;
         let mut peak = Peak::Unattained;
         let mut interior = Vec::new();
-        for (l, r) in overlaps(lo, hi, low, high) {
-            let a = l.a.0.max(r.a.0).max(low.0);
-            let b = l.b.0.min(r.b.0).min(high.0);
+        for (l, r) in overlaps(lo, hi, low, high.ratio()) {
+            let a = l.a.0.max(r.a.0).max(low.ratio().0);
+            let b = l.b.0.min(r.b.0).min(high.ratio().0);
             let blend = |x: f64, log| {
                 let left = l.mode_terms(x, log, early);
                 let right = r.mode_terms(x, log, late);
@@ -458,21 +480,22 @@ impl<'a> Distribution<'a> {
                 l.affine_direction(r, log_ratio)
             };
             let plateau = affine == Some(0.);
-            let candidate = |x| {
+            let display = |x| Root::Ratio(Ratio(x)).output(self.coordinate, self.source.forward());
+            let candidate = |x, value| {
                 let left = l.mode_terms(x, log, early)[0];
                 let right = r.mode_terms(x, log, late)[0];
                 let limit = left + right;
                 let x = Ratio(x);
-                let value = self.output(x);
                 let included = x > Ratio::ZERO && self.includes_mode(value);
                 // A single displayed value can round across both expiries' joins.
                 let displayed = included
-                    .then(|| self.ratio(value))
-                    .filter(|r| r.0 > 0. && r.0.is_finite());
-                let point = if let Some(ratio) = displayed {
+                    .then(|| self.point(value))
+                    .filter(|p| p.ratio().0 > 0. && p.ratio().0.is_finite());
+                let point = if let Some(displayed) = displayed {
+                    let ratio = displayed.ratio();
                     let jacobian = if log { ratio.0 } else { 1. };
                     let at = |piece: Piece, expiry: Expiry, scale: ModeScale, joins, height| {
-                        if piece.recheck_join(ratio, joins) {
+                        if piece.recheck_join(displayed, joins) {
                             scale.density(expiry.density_at(ratio), jacobian)
                         } else {
                             height
@@ -509,7 +532,7 @@ impl<'a> Distribution<'a> {
                 match (l.shape, r.shape) {
                     // The density is convex in log strike. Opposing powers
                     // can have a minimum, but never an interior maximum.
-                    (Shape::Power(k, w, log_l), Shape::Power(h, v, log_r)) => {
+                    (Shape::Power(k, w, log_l, _), Shape::Power(h, v, log_r, _)) => {
                         let s = if log { 0. } else { 1. };
                         let p = if w == 0. { 0. } else { k - s };
                         let q = if v == 0. { 0. } else { h - s };
@@ -525,11 +548,8 @@ impl<'a> Distribution<'a> {
                                 if x == 0. {
                                     return -1.;
                                 }
-                                let at = |piece: Piece| Piece {
-                                    a: Ratio(x),
-                                    ..piece
-                                };
-                                relative + p * at(l).log_ratio(log_l) - q * at(r).log_ratio(log_r)
+                                relative + p * Ratio(x).log_relative_to(l.b, log_l)
+                                    - q * Ratio(x).log_relative_to(r.b, log_r)
                             }))
                         } else {
                             ModeSlopes::new([p, q])
@@ -537,12 +557,12 @@ impl<'a> Distribution<'a> {
                     }
                     // Use the direction shared by both pieces even when
                     // the power underflows against a constant line.
-                    (Shape::Power(k, w, _), Shape::Line(y, z))
+                    (Shape::Power(k, w, _, _), Shape::Line(y, z))
                         if !log && w > 0. && k > 1. && y <= z =>
                     {
                         ModeSlopes::new([1.; 2])
                     }
-                    (Shape::Power(k, w, _), Shape::Line(y, z))
+                    (Shape::Power(k, w, _, _), Shape::Line(y, z))
                         if !log && w > 0. && k < 1. && y >= z =>
                     {
                         ModeSlopes::new([-1.; 2])
@@ -558,8 +578,25 @@ impl<'a> Distribution<'a> {
                     }),
                 }
             };
-            let start = candidate(a);
-            let end = b.is_finite().then(|| candidate(b));
+            // Match each bound to its own endpoint. A knot strictly inside
+            // the interval can share a rounded ratio with either bound.
+            let start = if Ratio(a) != low.ratio()
+                || l.starts_after(low, early_joins[1])
+                || r.starts_after(low, late_joins[1])
+            {
+                candidate(a, display(a))
+            } else {
+                candidate(a, lower)
+            };
+            let end = b.is_finite().then(|| {
+                let join = early_joins.contains(&Ratio(b)) || late_joins.contains(&Ratio(b));
+                let value = if Ratio(b) != high.ratio() || (log && join && b.ln() < upper) {
+                    display(b)
+                } else {
+                    upper
+                };
+                candidate(b, value)
+            });
             let [left, right] = slopes.endpoints;
             let [rising, falling] = if !interior.is_empty() {
                 [left > 0., right < 0.]
@@ -579,7 +616,7 @@ impl<'a> Distribution<'a> {
             };
             consider(start, rising);
             for x in interior.drain(..) {
-                consider(candidate(x), false);
+                consider(candidate(x, display(x)), false);
             }
             if let Some(end) = end {
                 consider(end, falling || plateau);
@@ -595,18 +632,17 @@ impl<'a> Distribution<'a> {
 impl PowerWing {
     // Distinct ratios can have the same log, and a contraction can
     // preserve a log boundary even when the ratios coincide.
-    fn extends_above(self, low: Ratio) -> bool {
-        low < self.end || low.0.ln() < self.log_end
+    fn extends_above(self, low: Point) -> bool {
+        match low {
+            Point::Log(y) => y < self.log_end,
+            Point::Ratio(x) => x < self.end || x.0.ln() < self.log_end,
+        }
     }
 
     // Retain the original power scale and clip only the search interval.
     // Clipping its mass first can erase a divergent density at zero.
-    fn mode_power(self, low: Ratio) -> Option<Piece> {
-        self.extends_above(low).then_some(Piece {
-            a: low,
-            b: self.end,
-            shape: Shape::Power(self.k, self.weight, self.log_end),
-        })
+    fn mode_power(self, low: Point) -> Option<Piece> {
+        self.piece(low, Ratio::INFINITY.into())
     }
 }
 
@@ -635,14 +671,14 @@ impl<'a> Expiry<'a> {
 fn overlaps<'a>(
     lo: Expiry<'a>,
     hi: Expiry<'a>,
-    low: Ratio,
+    low: Point,
     high: Ratio,
 ) -> impl Iterator<Item = (Piece, Piece)> + 'a {
     let pieces = |e: Expiry<'a>| {
         e.wing()
             .mode_power(low)
             .into_iter()
-            .chain(e.mode_spline(low, high))
+            .chain(e.mode_spline(low.ratio(), high))
             .peekable()
     };
     let mut left = pieces(lo);
@@ -703,12 +739,23 @@ fn log_quotient(num: f64, den: f64) -> f64 {
 }
 
 impl Piece {
+    // Lines retain their original knots. A power starts at the condition
+    // bound, and an exponential can also be clipped inside its wing.
+    fn starts_after(self, low: Point, last: Ratio) -> bool {
+        match self.shape {
+            Shape::Power(..) => false,
+            Shape::Line(..) => low.before(self.a.into()),
+            Shape::Exponential(..) => low.before(last.into()),
+        }
+    }
+
     // The spline owns both knots. Keep the analytic height while the
     // displayed point stays on the same side of the join.
-    fn recheck_join(self, ratio: Ratio, [first, last]: [Ratio; 2]) -> bool {
+    fn recheck_join(self, point: Point, [first, last]: [Ratio; 2]) -> bool {
+        let ratio = point.ratio();
         match self.shape {
             Shape::Line(..) => ratio < first || ratio > last,
-            Shape::Power(..) => ratio >= first,
+            Shape::Power(..) => ratio >= first && !point.before(first.into()),
             Shape::Exponential(..) => ratio <= last,
         }
     }
@@ -725,7 +772,7 @@ impl Piece {
         let exponent = if k == s || x == self.b {
             0.
         } else {
-            (k - s) * Self { a: x, ..self }.log_ratio(log_b)
+            (k - s) * x.log_relative_to(self.b, log_b)
         };
         // Scale after evaluating the join, as on the adjacent spline.
         let density = w * k;
@@ -787,8 +834,8 @@ impl Piece {
     fn affine_direction(self, other: Self, log_ratio: f64) -> Option<f64> {
         let slope = |piece: Self| match piece.shape {
             Shape::Line(l, r) => Some((r - l, (piece.b.0 - piece.a.0).ln())),
-            Shape::Power(2., w, log_b) => Some((2. * w, 2. * log_b)),
-            Shape::Power(1., _, _) | Shape::Power(_, 0., _) | Shape::Exponential(_, 0.) => {
+            Shape::Power(2., w, log_b, _) => Some((2. * w, 2. * log_b)),
+            Shape::Power(1., _, _, _) | Shape::Power(_, 0., _, _) | Shape::Exponential(_, 0.) => {
                 Some((0., 0.))
             }
             _ => None,
@@ -830,7 +877,7 @@ impl Piece {
                     ]
                 }
             }
-            Shape::Power(k, w, log_b) => {
+            Shape::Power(k, w, log_b, _) => {
                 let s = if log { 0. } else { 1. };
                 let p = k - s;
                 let y = self.power_height(Ratio(x), k, w, log_b, s, scale);
@@ -955,7 +1002,7 @@ fn visit_stationary_points(
                 }
             }
         }
-        (Power(k, w, log_b), Line(l, r)) if log && w > 0. && k > 1. && k != 2. && l > r => {
+        (Power(k, w, log_b, _), Line(l, r)) if log && w > 0. && k > 1. && k != 2. && l > r => {
             // The power's curvature at its join B is w k² (k-1) / B².
             // Balance it against the line's constant curvature before
             // scaling by x², which can erase both terms near zero.
@@ -1096,7 +1143,7 @@ impl Segment<'_> {
         // Center a rising wing near the forward at one to retain sub-ULP
         // linear offsets. A falling wing can have its mean very near zero.
         let near_forward =
-            matches!(self.piece.shape, Shape::Power(k, _, _) if k > 1. && self.piece.b.0 > 0.5);
+            matches!(self.piece.shape, Shape::Power(k, _, _, _) if k > 1. && self.piece.b.0 > 0.5);
         match self.domain {
             Domain::Displayed
                 if a == Ratio::ZERO && (matches!(axis, Axis::Log) || near_forward) =>
@@ -1120,19 +1167,18 @@ impl Segment<'_> {
     fn unattained(self, s: f64) -> Peak {
         match self.piece.shape {
             Shape::Line(l, r) if s == 1. && l == r => Peak::OpenPlateau,
-            Shape::Power(k, _, _) if k == s => Peak::OpenPlateau,
+            Shape::Power(k, _, _, _) if k == s => Peak::OpenPlateau,
             _ => Peak::Unattained,
         }
     }
 
-    fn peak(self, view: &Distribution, s: f64, x: Ratio) -> Peak {
+    fn peak(self, view: &Distribution, s: f64, x: Ratio, last: Ratio) -> Peak {
         // A log join and a bound can share a ratio. Prefer the join when
         // included, otherwise let the bound determine attainment below.
-        if let Shape::Power(k, _, log_b) = self.piece.shape {
+        if let Shape::Power(k, _, log_b, _) = self.piece.shape {
             if k > s
                 && view.coordinate == Coordinate::LogMoneyness
                 && x == self.piece.b
-                && log_b != self.piece.b.0.ln()
                 && view.includes_mode(log_b)
             {
                 return Peak::Attained(log_b);
@@ -1140,24 +1186,28 @@ impl Segment<'_> {
         }
         let mut bounds = (Bound::Unbounded, Bound::Unbounded);
         if let Some(c) = view.condition {
-            let ratio = |bound| view.projected_bound(bound).map(|e| e.ratio);
-            bounds = (ratio(c.low), ratio(c.high));
-            if let Domain::Spline(t) = self.domain {
-                bounds.0 = if t.wing.extends_above(c.low_x()) {
-                    Bound::Unbounded
-                } else {
-                    bounds.0.map(|r| t.spline_bound(r))
-                };
-                bounds.1 = bounds.1.map(|r| t.spline_bound(r));
+            let project = |bound| {
+                view.projected_bound(bound).map(|e| match self.domain {
+                    Domain::Displayed => e.ratio,
+                    Domain::Spline(t) => t.spline_bound(e.point()),
+                })
+            };
+            bounds = (project(c.low), project(c.high));
+            let starts_after = match self.domain {
+                Domain::Displayed => self.piece.starts_after(c.low(), last),
+                Domain::Spline(t) => t.wing.extends_above(c.low()),
+            };
+            if starts_after {
+                bounds.0 = Bound::Unbounded;
             }
         }
         if !(x > Ratio::ZERO && bounds.contains(&x)) {
             return self.unattained(s);
         }
-        let (low, high) = view.bounds();
+        let (low, high) = view.displayed_bounds();
         let projected = view.clamp(match bounds {
-            (Bound::Included(a), _) if x == a => view.output(low),
-            (_, Bound::Included(b)) if x == b => view.output(high),
+            (Bound::Included(a), _) if x == a => low,
+            (_, Bound::Included(b)) if x == b => high,
             _ => self
                 .domain
                 .root(x)

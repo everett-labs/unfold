@@ -143,10 +143,13 @@ impl<'a> Distribution<'a> {
     /// Undiscounted [expectation](Self::expectation) with explicit breakpoints,
     /// tolerances, evaluation budget and integration diagnostics.
     ///
-    /// The payoff is never sampled on a declared breakpoint. Invalid options
-    /// and distinct active breaks that collapse in the integration coordinate
-    /// return [`InvalidInput`](crate::ErrorKind::InvalidInput). An insufficient
-    /// budget or unattainable tolerance returns [`SolverFailure`](crate::ErrorKind::SolverFailure).
+    /// The payoff is never sampled on a declared breakpoint. If an interior
+    /// breakpoint is one float from an included condition endpoint, its
+    /// intervening mass uses the endpoint as the only available sample.
+    /// Invalid options and distinct active breaks that collapse in the
+    /// integration coordinate return [`InvalidInput`](crate::ErrorKind::InvalidInput). An
+    /// insufficient budget or unattainable tolerance returns
+    /// [`SolverFailure`](crate::ErrorKind::SolverFailure).
     pub fn expectation_with(
         &self,
         options: ExpectationOptions<'_>,
@@ -154,7 +157,7 @@ impl<'a> Distribution<'a> {
     ) -> Result<ExpectationEstimate> {
         options.validate()?;
         let breaks = self.active_breaks(options.breaks);
-        let (low, high) = self.bounds();
+        let (low, high) = self.support();
         let total = if let Some(c) = self.condition {
             c.mass
         } else {
@@ -178,10 +181,10 @@ impl<'a> Distribution<'a> {
                             "unrepresentable left-tail mass"
                         ));
                     }
-                    put > 0. && low == Ratio::ZERO
+                    put > 0. && low.log() == f64::NEG_INFINITY
                 }
                 Shape::Exponential(..) => {
-                    e.checked_right_premium()? > 0. && high == Ratio::INFINITY
+                    e.checked_right_premium()? > 0. && high.ratio() == Ratio::INFINITY
                 }
                 Shape::Line(..) => false,
             };
@@ -196,6 +199,17 @@ impl<'a> Distribution<'a> {
         };
         match self.source {
             Source::Contracted(t) => {
+                // Clipping a span at its knot can leave both cuts outside
+                // the span. Check distinct spline cuts before clipping.
+                for pair in breaks.windows(2) {
+                    let left = self.point(pair[0]);
+                    if left.log() >= t.wing.log_end {
+                        let z = t.spline_bound(left);
+                        if z.0.is_finite() && z == t.spline_bound(self.point(pair[1])) {
+                            bail!(UnfoldError::invalid_input("collapsed payoff breakpoint"));
+                        }
+                    }
+                }
                 for segment in t.segments(low, high) {
                     add(t.expiry, ComponentScale::raw(1.), segment)?;
                 }
@@ -313,7 +327,7 @@ impl<'a> Map<'a> {
                 let x = display(p.a.0 + (p.b.0 - p.a.0) * u);
                 return (x, 2. * ((1. - u) * l + u * r) / (l + r));
             }
-            Shape::Power(k, _, log_b) => log_b - self.time(u) / k,
+            Shape::Power(k, _, log_b, _) => log_b - self.time(u) / k,
             Shape::Exponential(rate, _) => {
                 let t = self.time(u);
                 let z = p.a.0 + t / rate;
@@ -824,10 +838,22 @@ fn solve<'a>(
         rel: options.rel_tol,
         abs: options.abs_tol,
     };
-    let mut evaluations = maps
-        .iter()
-        .map(|m| RULE_NODES * m.panels(tol).len())
-        .sum::<usize>();
+    if maps.is_empty() || maps.iter().any(|m| !m.weight.valid_probability()) {
+        bail!(UnfoldError::solver_failure("invalid panel probability"));
+    }
+    let mut endpoints = Vec::new();
+    maps.retain(|map| match map.endpoint_sample(view) {
+        Some(x) => {
+            endpoints.push((map.weight, x));
+            false
+        }
+        None => true,
+    });
+    let mut evaluations = endpoints.len()
+        + maps
+            .iter()
+            .map(|m| RULE_NODES * m.panels(tol).len())
+            .sum::<usize>();
     let exhausted = || UnfoldError::solver_failure("expectation evaluation budget exhausted");
     if evaluations > budget {
         bail!(exhausted());
@@ -840,9 +866,6 @@ fn solve<'a>(
     };
     gauss_kronrod(locate, 0., 1., Pair::Gk15).unwrap();
     for map in &mut maps {
-        if !map.weight.valid_probability() {
-            bail!(UnfoldError::solver_failure("invalid panel probability"));
-        }
         // Both outer nodes must be strictly inside each displayed panel.
         // This also rejects adjacent floats before calling the payoff.
         while !map
@@ -854,6 +877,15 @@ fn solve<'a>(
             }
             map.q /= 2;
         }
+    }
+    let (mut fixed, mut fixed_abs) = (0., 0.);
+    for (weight, x) in endpoints {
+        let value = weight.weighted(f(x));
+        if !value.is_finite() {
+            bail!(UnfoldError::solver_failure("non-finite payoff"));
+        }
+        fixed += value;
+        fixed_abs += value.abs();
     }
     let mut active = Vec::<Estimate>::with_capacity(evaluations / RULE_NODES);
     for panel in maps.into_iter().flat_map(|m| m.panels(tol)) {
@@ -875,7 +907,7 @@ fn solve<'a>(
     loop {
         // Rebuild from live panels so removing a large error cannot erase
         // smaller errors elsewhere.
-        let (mut value, mut absolute, mut error) = (0., 0., 0.);
+        let (mut value, mut absolute, mut error) = (fixed, fixed_abs, 0.);
         let mut scaled_sum = 0_f64;
         let (mut pending, mut unresolved) = (None, None);
         let mut worst = 0;
@@ -904,7 +936,7 @@ fn solve<'a>(
             }
         }
         let value = scaled_sum.mul_add(f64::MIN_POSITIVE, value);
-        if !value.is_finite() || !absolute.is_finite() || !error.is_finite() || active.is_empty() {
+        if !value.is_finite() || !absolute.is_finite() || !error.is_finite() {
             bail!(UnfoldError::solver_failure("invalid expectation totals"));
         }
         let tolerance = match tol.abs {
@@ -980,7 +1012,10 @@ mod tests {
             k: K,
             weight: 1.,
         };
-        Segment::displayed(wing.piece(Ratio(1.), Ratio::INFINITY).unwrap())
+        Segment::displayed(
+            wing.piece(Ratio(1.).into(), Ratio::INFINITY.into())
+                .unwrap(),
+        )
     }
 
     #[test]

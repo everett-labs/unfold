@@ -439,9 +439,9 @@ impl Surface {
                 || !expiry
                     .checked_total_mass()
                     .is_ok_and(|v| v.is_finite() && v > 0.)
-                || ![f64::from_bits(1), 1. - f64::EPSILON / 2.]
-                    .into_iter()
-                    .all(|p| distribution.quantile(p).is_some_and(f64::is_finite))
+                // The smallest quantile can be finite only in log units.
+                || distribution.log_returns().quantile(f64::from_bits(1)).is_none()
+                || distribution.quantile(1. - f64::EPSILON / 2.).is_none()
             {
                 bail!(UnfoldError::invalid_input("unsafe curve").with_expiry_indices(vec![j]));
             }

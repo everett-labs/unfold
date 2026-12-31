@@ -19,12 +19,18 @@ use std::ops::Bound::Included;
 use std::ops::Bound::Unbounded;
 
 use approx::assert_abs_diff_eq;
+use approx::assert_relative_eq;
 use tests_integration::load_fixture;
 use tests_integration::reference_call;
+use tests_integration::snapshot::power;
+use tests_integration::snapshot::restore;
+use tests_integration::snapshot::triangle;
 use unfold_core::ContractSpec;
 use unfold_core::Distribution;
+use unfold_core::ErrorKind::InvalidInput;
 use unfold_core::ExerciseStyle::American;
 use unfold_core::ExerciseStyle::European;
+use unfold_core::ExpectationOptions;
 use unfold_core::ExpiryQuotes;
 use unfold_core::FitConfig;
 use unfold_core::OptionChain;
@@ -970,6 +976,180 @@ fn inverse_parity_and_strike_density_moments() -> Result<()> {
         println!("Inverse expiry {j}, mass={mass:.8}, mean/F={mean:.8}");
         assert_abs_diff_eq!(mass, 1.0, epsilon = 1e-5);
         assert_abs_diff_eq!(mean, 1.0, epsilon = 1e-5);
+    }
+    Ok(())
+}
+
+#[test]
+fn log_power_probabilities_resolve_subnormal_and_zero_ratios() -> Result<()> {
+    let k = 0.01;
+    let surface = power(k)?;
+    let log = surface.expiry(0).unwrap().distribution().log_returns();
+    // The fixture adds this power wing to a triangle of unit mass.
+    let wing = (1. + k) * 1e-8 / 0.25;
+    let cdf = |y: f64| wing / (1. + wing) * (k * (y - 0.25_f64.ln())).exp();
+    for y in [-745., -746., -800.] {
+        assert_relative_eq!(log.cdf(y), cdf(y), epsilon = 0., max_relative = 1e-12);
+        assert_abs_diff_eq!(log.prob_above(y), 1. - cdf(y), epsilon = 1e-15);
+        assert_relative_eq!(
+            log.density(y),
+            k * cdf(y),
+            epsilon = 0.,
+            max_relative = 1e-12
+        );
+    }
+    for (lo, hi) in [(-746., -745.), (-800., -746.), (-800., -800. + 1e-9)] {
+        let mass = -cdf(hi) * (k * (lo - hi)).exp_m1();
+        assert_relative_eq!(
+            log.prob_between(lo, hi),
+            mass,
+            epsilon = 0.,
+            max_relative = 1e-12
+        );
+    }
+    let (lo, hi) = (-800., -746.);
+    let band = log.condition(lo..hi)?;
+    let median = hi + ((cdf(lo) / cdf(hi) + 1.) / 2.).ln() / k;
+    assert_abs_diff_eq!(band.quantile(0.5).unwrap(), median, epsilon = 1e-11);
+    assert_abs_diff_eq!(band.cdf(median), 0.5, epsilon = 1e-12);
+    assert_relative_eq!(
+        band.density(median),
+        k * cdf(median) / (cdf(hi) - cdf(lo)),
+        max_relative = 1e-12
+    );
+    let ratios = band.normalized();
+    assert_eq!(ratios.quantile(0.5), None);
+    // Both endpoints round to zero, but every retained ratio is positive.
+    assert!(ratios.condition(..0.).is_err(), "{ratios:?}");
+    assert!(ratios.condition(..=0.).is_err(), "{ratios:?}");
+    assert!(ratios.condition(-1. ..0.).is_err(), "{ratios:?}");
+    let positive = ratios.condition((Excluded(0.), Unbounded))?.log_returns();
+    assert_relative_eq!(
+        positive.density(lo),
+        k * cdf(lo) / (cdf(hi) - cdf(lo)),
+        max_relative = 1e-12
+    );
+    // Both ends project to the same nonzero subnormal ratio.
+    let narrow = log.condition(-745.0..-744.8)?;
+    assert_abs_diff_eq!(narrow.expectation(|y| y)?, narrow.mean()?, epsilon = 1e-10);
+
+    // Recomputing lo as hi - (hi - lo) moves it one float to the left.
+    // A cut at the conditioning endpoint must not create a new panel.
+    let (lo, hi) = (-3.9, -1.7);
+    let band = log.condition(lo..hi)?;
+    let whole = band.expectation_with(ExpectationOptions::with_breaks(&[lo]), |_| 1.)?;
+    assert_abs_diff_eq!(whole.value, 1., epsilon = 1e-12);
+
+    let (lo, cut, hi) = (-744.8, -744.6, f64::from_bits(1).ln());
+    let band = log.condition(lo..hi)?;
+    let digital = band.expectation_with(ExpectationOptions::with_breaks(&[cut]), |y| {
+        f64::from(y < cut)
+    })?;
+    let expected = (k * (cut - lo)).exp_m1() / (k * (hi - lo)).exp_m1();
+    assert_abs_diff_eq!(digital.value, expected, epsilon = 1e-12);
+    Ok(())
+}
+
+#[test]
+fn short_expiry_distinguishes_log_returns_that_exponentiate_to_one() -> Result<()> {
+    let surface = restore(&triangle())?;
+    let s = 1e-16;
+    let short = surface.interpolate_expiry(surface.maturities()[0] * s * s)?;
+    let log = short.distribution().log_returns();
+    // For the triangle Z, ln E[Z^s] / s equals E[ln Z] to working precision.
+    // Map Z = 1.25, where the remaining triangle has area 1/8 and height 1.
+    let mean = 0.5 * 0.5_f64.ln() + 4.5 * 1.5_f64.ln() - 1.5;
+    let y = s * (1.25_f64.ln() - mean);
+    assert_eq!(y.exp(), 1.);
+    assert_abs_diff_eq!(log.cdf(y), 0.875, epsilon = 1e-12);
+    assert_abs_diff_eq!(s * log.density(y), 1.25, epsilon = 1e-12);
+    let start = -s * mean;
+    assert_abs_diff_eq!(log.prob_between(start, y), 0.375, epsilon = 1e-12);
+    // The log density is proportional to Z (1.5 - Z) on this falling span.
+    let falling = s * (1.125_f64.ln() - mean);
+    assert_eq!(log.condition(falling..=y)?.mode()?, Some(falling));
+    let band = log.condition(start..y)?;
+    let q = band.quantile(0.5).unwrap();
+    assert_abs_diff_eq!(band.cdf(q), 0.5, epsilon = 1e-12);
+
+    // On the rising span, integrate the triangle up to a log payoff jump.
+    let (lo, cut, hi) = (-1e-17, -4e-18, 0.);
+    assert_eq!(log.condition(lo..=hi)?.mode()?, Some(hi));
+    let cdf = |x: f64| 2. * ((x / s + mean).exp() - 0.5).powi(2);
+    let band = log.condition(lo..hi)?;
+    let digital = band.expectation_with(ExpectationOptions::with_breaks(&[cut]), |x| {
+        f64::from(x < cut)
+    })?;
+    let expected = (cdf(cut) - cdf(lo)) / (cdf(hi) - cdf(lo));
+    assert_abs_diff_eq!(digital.value, expected, epsilon = 1e-12);
+    Ok(())
+}
+
+#[test]
+fn contracted_break_at_a_spline_knot_stays_between_spans() -> Result<()> {
+    let surface = restore(&triangle())?;
+    let s = 0.99;
+    let short = surface.interpolate_expiry(surface.maturities()[0] * s * s)?;
+    let log = short.distribution().log_returns();
+    // The log density peaks at the triangle's central knot. Both adjacent
+    // log values map back to the same spline coordinate as the knot.
+    let knot = log.mode()?.unwrap();
+    let above = libm::nextafter(knot, f64::INFINITY);
+    let breaks = [knot];
+    let options = ExpectationOptions::with_breaks(&breaks);
+    for (lo, hi, expected) in [
+        (-0.3, above, 1.),
+        (libm::nextafter(knot, f64::NEG_INFINITY), 0.3, 0.),
+    ] {
+        let digital = log.condition(lo..hi)?.expectation_with(options, |y| {
+            assert_ne!(y, knot);
+            f64::from(y < knot)
+        })?;
+        assert_abs_diff_eq!(digital.value, expected, epsilon = 1e-12);
+    }
+    // Clipping must still reject distinct cuts that project to the same knot.
+    let band = log.condition(-0.3..libm::nextafter(above, f64::INFINITY))?;
+    let error = band
+        .expectation_with(
+            ExpectationOptions::with_breaks(&[knot, above]),
+            |_| unreachable!(),
+        )
+        .unwrap_err();
+    assert_eq!(error.kind(), InvalidInput);
+    Ok(())
+}
+
+#[test]
+fn contracted_power_mean_stays_inside_the_log_condition() -> Result<()> {
+    let (k, s) = (0.01, 1e-16);
+    let surface = power(k)?;
+    let short = surface.interpolate_expiry(surface.maturities()[0] * s * s)?;
+    let (lo, hi) = (-2e-16, -1.5e-16);
+    let band = short.distribution().log_returns().condition(lo..=hi)?;
+    let mean = band.mean()?;
+    assert!(lo < mean && mean < hi, "{mean}");
+    // On this wing the distance below hi is a truncated exponential of rate k / s.
+    let width = hi - lo;
+    let expected = hi - s / k + width / (width * k / s).exp_m1();
+    assert_relative_eq!(mean, expected, epsilon = 0., max_relative = 1e-12);
+    Ok(())
+}
+
+#[test]
+fn narrow_log_condition_preserves_quantile_order() -> Result<()> {
+    let surface = power(1e-6)?;
+    let lo = -800_f64;
+    let hi = lo + 1e-11;
+    let band = surface
+        .expiry(0)
+        .unwrap()
+        .distribution()
+        .log_returns()
+        .condition(lo..hi)?;
+    // Over this width the power density is constant to working precision.
+    for p in [0.25, 0.5, 0.75] {
+        let q = band.quantile(p).unwrap();
+        assert_abs_diff_eq!(q, lo + p * (hi - lo), epsilon = f64::EPSILON * lo.abs());
     }
     Ok(())
 }

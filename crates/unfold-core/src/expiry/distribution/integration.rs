@@ -85,18 +85,20 @@ impl Segment<'_> {
                     moment(offset(dx)) * (l * (1. - u) + r * u) / ((l + r) / 2.)
                 })
             }
-            Shape::Power(k, _, log_b) => {
-                let log_ratio = self.piece.log_ratio(log_b);
-                let offset = if center.origin == self.piece.a && a > 0. && a >= 0.5 * b {
+            Shape::Power(k, _, log_b, width) => {
+                // The width starts at the original log bound. The center
+                // starts at its rounded ratio, which can differ.
+                let offset = if center.origin == self.piece.a && a.is_normal() && a >= 0.5 * b {
+                    let log_delta = -self.piece.a.log_relative_to(self.piece.b, log_b);
                     let delta = match center.axis {
-                        Axis::Log => -log_ratio,
-                        Axis::Linear => a * (-log_ratio).exp_m1(),
+                        Axis::Log => log_delta,
+                        Axis::Linear => a * log_delta.exp_m1(),
                     };
                     delta - center.displacement
                 } else {
                     center.offset_from_log(self.piece.b, log_b)
                 };
-                let limit = -k * log_ratio;
+                let limit = k * width;
                 match center.axis {
                     Axis::Linear => exponential(limit, k, |t| {
                         let z = -t / k;
