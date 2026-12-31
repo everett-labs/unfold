@@ -76,8 +76,8 @@ struct Bound {
 
 impl Bound {
     fn from_pair(chain: &PreparedChain<'_>, pair: StrikePair) -> Option<Self> {
-        let call = chain.raw_spread(pair.call);
-        let put = chain.raw_spread(pair.put);
+        let call = chain.rows[pair.call].raw_spread()?;
+        let put = chain.rows[pair.put].raw_spread()?;
         let difference = call.minus(put);
         let lower = ((1.0 - difference.ask) / pair.strike).max(1e-12);
         let upper = (1.0 - difference.bid) / pair.strike;

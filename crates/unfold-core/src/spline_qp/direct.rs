@@ -536,8 +536,12 @@ impl DeliverySolver<'_> {
         let carry = self.raw.trial(self.chain, self.raw.s0, f, d, vec![])?;
         let slices = slices
             .into_iter()
-            .map(|s| s.expect("every expiry belongs to a delivery"))
-            .collect();
+            .map(|s| {
+                s.ok_or_else(|| {
+                    exn::Exn::new(UnfoldError::solver_failure("missing delivery spline slice"))
+                })
+            })
+            .collect::<Result<Vec<_>>>()?;
         let mut surface = Surface::new(
             SplineSolution { slices },
             carry,
@@ -754,7 +758,7 @@ impl<'a> FuturesBlock<'a> {
             predictor = predictor.next_program(step.predictor, trust.accepts(&trial));
             trust.consider(trial, tol, n);
             if trust.checked >= 2 && converged {
-                return Ok(trust.finish());
+                return trust.finish();
             }
         }
         bail!(UnfoldError::solver_failure("American SQP did not converge"))
@@ -1061,8 +1065,10 @@ impl Trust {
         }
     }
 
-    fn finish(self) -> Accepted {
-        self.accepted.expect("first feasible trial is accepted").fit
+    fn finish(self) -> Result<Accepted> {
+        self.accepted
+            .map(|accepted| accepted.fit)
+            .ok_or_else(|| exn::Exn::new(UnfoldError::solver_failure("no feasible trial accepted")))
     }
 
     fn restore_floor(&mut self) {

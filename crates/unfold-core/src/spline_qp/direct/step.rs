@@ -1455,52 +1455,46 @@ impl<'a> Step<'a> {
         };
         self.model.active_basis = false;
         self.model.basis_move = Row::default();
-        if self.funding_prior.is_none() {
-            self.model.funding_prior = Some(self.compute_funding_prior(linear));
-        }
-        let at = self.current.carry();
-        let (basis_ridge, activate_basis) = {
-            let prior = self
-                .funding_prior()
-                .expect("funding prior initialized above");
-            let activate = if self.basis_active || self.basis != 0.0 {
-                true
-            } else if self.spot.is_some() && self.funding_prior.is_none() {
-                // A spot pilot infers discounts before jointly fitting exercise.
-                // Let only repriced expiries vote for a persistent basis.
-                false
-            } else {
-                let tick = self.effective_min_tick();
-                let mut votes = [0usize; 2];
-                let mut voting_info = [0.0_f64; 2];
-                for (j, &t) in at.times.iter().enumerate() {
-                    if !self.model.discounts[j].has_terms() {
-                        continue;
-                    }
-                    let z = self.clamped_curve_rate(rate_curve, j);
-                    let gap = -at.d[j].ln() / t - z;
-                    // A spot expiry votes from its own discount evidence.
-                    // A parallel shift also moves earlier exercise dates
-                    // and would count their evidence at later maturities.
-                    let (local, common) = self.funding_information(j, &linear[j], tick);
-                    let info = if self.spot.is_some() { local } else { common };
-                    if gap.abs() > RATE_DEADBAND && info > 1.0 {
-                        let side = usize::from(gap > 0.0);
-                        votes[side] += 1;
-                        voting_info[side] += info;
-                    }
-                }
-                let unanimous = votes[0].min(votes[1]) == 0;
-                let maj_side = usize::from(votes[1] > votes[0]);
-                let enough_votes = votes[maj_side] >= 3
-                    || (at.times.len() >= 4
-                        && votes[maj_side] >= 2
-                        && voting_info[maj_side] >= 4.0);
-                unanimous && enough_votes
-            };
-            (prior.basis_ridge, activate)
+        let mut owned_prior = None;
+        let prior = match self.funding_prior {
+            Some(prior) => prior,
+            None => owned_prior.insert(self.compute_funding_prior(linear)),
         };
-        if basis_ridge > 0.0 && activate_basis {
+        let at = self.current.carry();
+        let activate_basis = if self.basis_active || self.basis != 0.0 {
+            true
+        } else if self.spot.is_some() && self.funding_prior.is_none() {
+            // A spot pilot infers discounts before jointly fitting exercise.
+            // Let only repriced expiries vote for a persistent basis.
+            false
+        } else {
+            let tick = self.effective_min_tick();
+            let mut votes = [0usize; 2];
+            let mut voting_info = [0.0_f64; 2];
+            for (j, &t) in at.times.iter().enumerate() {
+                if !self.model.discounts[j].has_terms() {
+                    continue;
+                }
+                let z = self.clamped_curve_rate(rate_curve, j);
+                let gap = -at.d[j].ln() / t - z;
+                // A spot expiry votes from its own discount evidence.
+                // A parallel shift also moves earlier exercise dates
+                // and would count their evidence at later maturities.
+                let (local, common) = self.funding_information(j, &linear[j], tick);
+                let info = if self.spot.is_some() { local } else { common };
+                if gap.abs() > RATE_DEADBAND && info > 1.0 {
+                    let side = usize::from(gap > 0.0);
+                    votes[side] += 1;
+                    voting_info[side] += info;
+                }
+            }
+            let unanimous = votes[0].min(votes[1]) == 0;
+            let maj_side = usize::from(votes[1] > votes[0]);
+            let enough_votes = votes[maj_side] >= 3
+                || (at.times.len() >= 4 && votes[maj_side] >= 2 && voting_info[maj_side] >= 4.0);
+            unanimous && enough_votes
+        };
+        if prior.basis_ridge > 0.0 && activate_basis {
             let basis_move = qp.var() * RATE_DEADBAND;
             self.model.active_basis = true;
             self.model
@@ -1509,13 +1503,10 @@ impl<'a> Step<'a> {
             qp.le(basis_move.clone(), Row::constant(BASIS_LIMIT - self.basis));
             qp.penalty(
                 (basis_move.clone() + Row::constant(self.basis)) * (1.0 / RATE_DEADBAND),
-                basis_ridge,
+                prior.basis_ridge,
             );
             self.model.basis_move = basis_move;
         }
-        let prior = self
-            .funding_prior()
-            .expect("funding prior initialized above");
         for (j, &t) in at.times.iter().enumerate() {
             if !self.model.discounts[j].has_terms() {
                 continue;
@@ -1545,6 +1536,9 @@ impl<'a> Step<'a> {
                 }
                 qp.hinge(hinge_row, weight);
             }
+        }
+        if let Some(prior) = owned_prior {
+            self.model.funding_prior = Some(prior);
         }
     }
 
@@ -1687,35 +1681,37 @@ impl<'a> Step<'a> {
         {
             return;
         }
-        if self.dividend_prior.is_none() {
-            self.model.dividend_prior = Some(self.compute_dividend_prior(linear));
-        }
-        let Some(old_pv) = self.current.carry().raw_dividend_pv_steps() else {
-            return;
+        let mut owned_prior = None;
+        let prior = match self.dividend_prior {
+            Some(prior) => prior,
+            None => owned_prior.insert(self.compute_dividend_prior(linear)),
         };
-        let prior = self
-            .dividend_prior()
-            .expect("dividend prior initialized above");
-        for w in &prior.windows {
-            if w.weight <= 0.0 || !self.model.payments[w.expiry].has_terms() {
-                continue;
-            }
-            let r0 = (old_pv[w.expiry] - w.target_pv) / w.scale;
-            let row = self.model.payments[w.expiry].clone() * (1.0 / w.scale) + Row::constant(r0);
-            qp.penalty(row.clone(), w.weight / 2.0);
-            if let Some(pending) = pending.as_deref_mut() {
-                let loss = PendingLoss::Quadratic {
-                    row,
-                    weight: w.weight,
-                };
-                if r0.abs() > 1.0 - self.loss_guard() {
-                    loss.expand(qp);
-                } else {
-                    pending.push(loss);
+        if let Some(old_pv) = self.current.carry().raw_dividend_pv_steps() {
+            for w in &prior.windows {
+                if w.weight <= 0.0 || !self.model.payments[w.expiry].has_terms() {
+                    continue;
                 }
-            } else {
-                qp.expand(&row, w.weight);
+                let r0 = (old_pv[w.expiry] - w.target_pv) / w.scale;
+                let row =
+                    self.model.payments[w.expiry].clone() * (1.0 / w.scale) + Row::constant(r0);
+                qp.penalty(row.clone(), w.weight / 2.0);
+                if let Some(pending) = pending.as_deref_mut() {
+                    let loss = PendingLoss::Quadratic {
+                        row,
+                        weight: w.weight,
+                    };
+                    if r0.abs() > 1.0 - self.loss_guard() {
+                        loss.expand(qp);
+                    } else {
+                        pending.push(loss);
+                    }
+                } else {
+                    qp.expand(&row, w.weight);
+                }
             }
+        }
+        if let Some(prior) = owned_prior {
+            self.model.dividend_prior = Some(prior);
         }
     }
 

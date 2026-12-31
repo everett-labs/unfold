@@ -573,10 +573,19 @@ impl CarryCurve {
                 slots[j] = Some((seed.f[i], seed.d[i], seed.a[i], seed.sources[i]));
             }
         }
-        let (forwards, discounts, prepaid, sources) = slots
-            .into_iter()
-            .map(|slot| slot.expect("every expiry belongs to a delivery"))
-            .collect::<(Vec<_>, Vec<_>, Vec<_>, Vec<_>)>();
+        let mut forwards = Vec::with_capacity(slots.len());
+        let mut discounts = Vec::with_capacity(slots.len());
+        let mut prepaid = Vec::with_capacity(slots.len());
+        let mut sources = Vec::with_capacity(slots.len());
+        for slot in slots {
+            let Some((f, d, a, source)) = slot else {
+                exn::bail!(UnfoldError::solver_failure("missing delivery carry"));
+            };
+            forwards.push(f);
+            discounts.push(d);
+            prepaid.push(a);
+            sources.push(source);
+        }
         let initial = forwards[0];
         let deliveries = chain
             .expiries

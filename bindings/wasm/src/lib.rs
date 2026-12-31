@@ -19,6 +19,7 @@
 #![cfg_attr(
     not(test),
     deny(
+        clippy::expect_used,
         clippy::panic,
         clippy::todo,
         clippy::unimplemented,
@@ -128,13 +129,8 @@ impl From<Expiry<'_>> for ExpiryInfo {
     }
 }
 
-fn try_encode(value: impl Serialize) -> Result<Vec<u8>, Failure> {
+fn encode(value: impl Serialize) -> Result<Vec<u8>, Failure> {
     rmp_serde::to_vec_named(&value).map_err(invalid)
-}
-
-fn encode(value: impl Serialize) -> Vec<u8> {
-    // All replies are fixed schemas of MessagePack primitives and collections.
-    rmp_serde::to_vec_named(&value).expect("serializable binding response")
 }
 
 #[derive(Default)]
@@ -189,33 +185,32 @@ impl Runtime {
                 let anchor = (id != 0).then(surface).transpose()?;
                 let fit = config.fit(&chain, anchor)?;
                 self.register(fit.surface, |surface| {
-                    try_encode(FitSummary {
+                    encode(FitSummary {
                         surface,
                         diagnostics: &fit.diagnostics,
                         audit: &fit.audit,
                     })
                 })
             }
-            Request::ToSnapshot => try_encode(surface()?.to_snapshot()),
-            Request::FromSnapshot { snapshot } => self
-                .register(Surface::from_snapshot(snapshot)?, |summary| {
-                    try_encode(summary)
-                }),
+            Request::ToSnapshot => encode(surface()?.to_snapshot()),
+            Request::FromSnapshot { snapshot } => {
+                self.register(Surface::from_snapshot(snapshot)?, |summary| encode(summary))
+            }
             Request::Audit {
                 chain,
                 tol,
                 american_tol,
-            } => Ok(encode(unfold_core::audit_surface(
+            } => encode(unfold_core::audit_surface(
                 surface()?,
                 chain.as_ref(),
                 tol.unwrap_or(unfold_bindings::SHAPE_TOL),
                 american_tol.unwrap_or(unfold_bindings::AMERICAN_TOL),
-            )?)),
-            Request::ScoreQuotes { chain, tol_ticks } => Ok(encode(unfold_core::score_quotes(
+            )?),
+            Request::ScoreQuotes { chain, tol_ticks } => encode(unfold_core::score_quotes(
                 surface()?,
                 &chain,
                 tol_ticks.unwrap_or(unfold_bindings::TOL_TICKS),
-            )?)),
+            )?),
             Request::InterpolateCarry {
                 maturity,
                 delivery,
@@ -225,7 +220,7 @@ impl Runtime {
                 let point = surface()?
                     .carry()
                     .interpolate_with(maturity, query.as_query())?;
-                Ok(encode(CarryPoint::from(point)))
+                encode(CarryPoint::from(point))
             }
             Request::Interpolated {
                 maturity,
@@ -240,7 +235,7 @@ impl Runtime {
             Request::Query(op) => self.cached_surface(id)?.query(index, op),
             Request::Free => {
                 self.surfaces.remove(&id);
-                Ok(encode(()))
+                encode(())
             }
         }
     }
@@ -266,7 +261,7 @@ pub extern "C" fn unfold_execute(id: u32, index: usize) -> isize {
     RUNTIME.with_borrow_mut(|runtime| {
         let (buffer, sign) = match runtime.dispatch(id, index) {
             Ok(reply) => (reply, 1),
-            Err(error) => (encode(error), -1),
+            Err(error) => (rmp_serde::to_vec_named(&error).unwrap_or_default(), -1),
         };
         runtime.buffer = buffer;
         sign * runtime.buffer.len() as isize
