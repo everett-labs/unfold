@@ -18,6 +18,7 @@ use approx::assert_relative_eq;
 use tests_integration::TestResult;
 use tests_integration::load_fixture;
 use tests_integration::reference_call;
+use tests_integration::scale_chain;
 use tests_integration::spot::spot_book;
 use unfold_core::ContractSpec;
 use unfold_core::ExerciseStyle::American;
@@ -71,23 +72,6 @@ fn fixture(name: &str, american_futures: Option<PremiumStyle>) -> TestResult<Opt
     Ok(chain)
 }
 
-fn scaled(mut chain: OptionChain, factor: f64) -> OptionChain {
-    // Inverse premiums and ticks are denominated in coin.
-    let premium = if chain.spec.is_inverse() { 1.0 } else { factor };
-    chain.tick *= premium;
-    chain.spot_ref = chain.spot_ref.map(|s| s * factor);
-    for e in &mut chain.expiries {
-        e.public_forward = e.public_forward.map(|f| f * factor);
-        for q in &mut e.quotes {
-            q.strike *= factor;
-            q.bid = q.bid.map(|p| p * premium);
-            q.ask = q.ask.map(|p| p * premium);
-            q.tick = q.tick.map(|tick| tick * premium);
-        }
-    }
-    chain
-}
-
 fn shuffle<T: PartialEq + Clone>(items: &mut [T]) {
     assert!(items.len() >= 3);
     let original = items.to_vec();
@@ -108,7 +92,7 @@ fn shuffle<T: PartialEq + Clone>(items: &mut [T]) {
 fn check_price_units(chain: OptionChain) -> TestResult {
     let base = unfold(&chain)?;
     for factor in [10.0, 0.01, 0.7] {
-        let changed = unfold(&scaled(chain.clone(), factor))?;
+        let changed = unfold(&scale_chain(chain.clone(), factor))?;
         compare_fit(
             &base,
             &changed,
@@ -133,7 +117,7 @@ fn binary_rescaling_preserves_the_american_fit_exactly() -> unfold_core::Result<
     let base = unfold(&chain)?;
     assert_eq!(base.surface.expiries().len(), chain.expiries.len());
     for factor in [1. / 128., 1024.] {
-        let changed = unfold(&scaled(chain.clone(), factor))?;
+        let changed = unfold(&scale_chain(chain.clone(), factor))?;
         assert_eq!(changed.surface.expiries().len(), chain.expiries.len());
         for (a, b) in base.surface.expiries().zip(changed.surface.expiries()) {
             assert_eq!(a.forward() * factor, b.forward());

@@ -16,8 +16,8 @@
 
 use approx::assert_abs_diff_eq;
 use tests_integration::assert_audit_passed;
+use tests_integration::european_expiry;
 use tests_integration::reference_american_futures;
-use tests_integration::reference_call;
 use tests_integration::spot::DT;
 use tests_integration::spot::RATE;
 use tests_integration::spot::spot_book;
@@ -44,39 +44,6 @@ use unfold_core::RatePoint;
 use unfold_core::Result;
 use unfold_core::unfold;
 use unfold_core::unfold_with;
-
-fn european_expiry(
-    t: f64,
-    forward: f64,
-    rate: f64,
-    vol: f64,
-    strikes: &[f64],
-    half_spread: f64,
-    skew_per_strike: f64,
-) -> ExpiryQuotes {
-    let d = (-rate * t).exp();
-    let var = vol * vol * t;
-    let mut quotes = Vec::with_capacity(2 * strikes.len());
-    for &k in strikes {
-        let call = d * forward * reference_call(k / forward, var);
-        let put = (call - d * (forward - k)).max(0.0);
-        // Optional parity skew inside the spread to simulate noisy short-end quotes.
-        let bias = skew_per_strike * (k - forward);
-        let c_mid = call + 0.5 * bias;
-        let p_mid = put - 0.5 * bias;
-        quotes.push(if c_mid > half_spread + 1e-4 {
-            Quote::call(k, c_mid - half_spread, c_mid + half_spread)
-        } else {
-            Quote::ask_only(Call, k, (c_mid + half_spread).max(0.01))
-        });
-        quotes.push(if p_mid > half_spread + 1e-4 {
-            Quote::put(k, p_mid - half_spread, p_mid + half_spread)
-        } else {
-            Quote::ask_only(Put, k, (p_mid + half_spread).max(0.01))
-        });
-    }
-    ExpiryQuotes::new(t, quotes)
-}
 
 fn american_futures_expiry(
     delivery: &str,

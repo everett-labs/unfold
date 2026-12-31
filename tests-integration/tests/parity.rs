@@ -15,15 +15,20 @@
 //! Put-call parity estimation, carry sources, discount caps and tick weighting.
 
 use approx::assert_abs_diff_eq;
+use tests_integration::assert_same_fit;
+use tests_integration::audited_surface;
+use tests_integration::iv_shifts;
 use tests_integration::load_fixture;
+use tests_integration::paired_expiry;
+use tests_integration::parity_chain;
 use tests_integration::reference_call;
+use tests_integration::retained_pairs;
 use tests_integration::spot;
 use unfold_core::CarrySource;
 use unfold_core::ContractSpec;
 use unfold_core::ErrorKind;
 use unfold_core::ExerciseStyle::American;
 use unfold_core::ExerciseStyle::European;
-use unfold_core::Expiry;
 use unfold_core::ExpiryQuotes;
 use unfold_core::Fit;
 use unfold_core::FitConfig;
@@ -40,40 +45,6 @@ use unfold_core::Surface;
 use unfold_core::score_quotes;
 use unfold_core::unfold;
 use unfold_core::unfold_with;
-
-// Compare IVs in volatility points at 31 fixed clean strikes, even when carry moves.
-fn iv_shifts(clean: Expiry<'_>, before: Expiry<'_>, after: Expiry<'_>) -> Result<(f64, f64)> {
-    let width = clean.atm_total_variance().unwrap().sqrt();
-    assert!(width.is_finite() && width > 0.0);
-    let mut shifts = [0.0; 31];
-    for (i, step) in (-15..=15).enumerate() {
-        let k = clean.forward() * (f64::from(step) * width / 10.0).exp();
-        shifts[i] = 100.0 * (after.iv(k)?.unwrap() - before.iv(k)?.unwrap()).abs();
-        assert!(shifts[i].is_finite());
-    }
-    shifts.sort_by(f64::total_cmp);
-    Ok((shifts[15], shifts[30]))
-}
-
-fn audited_surface(chain: &OptionChain) -> Result<Surface> {
-    let fit = unfold(chain)?;
-    assert!(fit.audit.as_ref().is_some_and(|a| a.passed));
-    Ok(fit.surface)
-}
-
-// No published forward. Each pair implies F = 100 minus the shift on its put.
-fn parity_chain(strikes: &[f64], terms: impl Fn(f64) -> (f64, f64)) -> OptionChain {
-    let mut quotes = Vec::new();
-    for &k in strikes {
-        let (half, shift) = terms(k);
-        let call = 100.0 * reference_call(k / 100.0, 0.04);
-        let put = call + k - 100.0 + shift;
-        quotes.push(Quote::call(k, call - half, call + half));
-        quotes.push(Quote::put(k, put - half, put + half));
-    }
-    let spec = ContractSpec::linear_futures(European, FuturesStyle);
-    OptionChain::new(spec, 0.01, vec![ExpiryQuotes::new(1.0, quotes)])
-}
 
 fn check_clean_pairs(chain: &OptionChain, clean_strikes: &[f64]) -> Result<f64> {
     let surface = audited_surface(chain)?;
@@ -103,30 +74,6 @@ fn displaced_put_chain(clean: &[f64], displaced: &[f64]) -> OptionChain {
     })
 }
 
-fn assert_same_fit(chain: &OptionChain, changed: &OptionChain) -> (Fit, Fit) {
-    let base = unfold(chain).expect("original fit");
-    let other = unfold(changed).expect("modified fit");
-    let (a, b) = (base.surface.carry(), other.surface.carry());
-    assert_eq!(a.forwards(), b.forwards());
-    assert_eq!(a.discount_factors(), b.discount_factors());
-    assert_eq!(a.spot(), b.spot());
-    assert_eq!(a.sources(), b.sources());
-    assert_eq!(a.dividends(), b.dividends());
-    assert_eq!(base.diagnostics.quote_fit, other.diagnostics.quote_fit);
-    let pairs = base.surface.expiries().zip(other.surface.expiries());
-    assert_eq!(pairs.len(), chain.expiries.len());
-    let mut expiries: Vec<_> = chain.expiries.iter().collect();
-    expiries.sort_by(|a, b| a.maturity.total_cmp(&b.maturity));
-    for (expiry, (a, b)) in expiries.into_iter().zip(pairs) {
-        let contracts: Vec<_> = expiry.quotes.iter().map(|r| (r.kind, r.strike)).collect();
-        assert_eq!(
-            a.prices(&contracts).expect("original prices"),
-            b.prices(&contracts).expect("modified prices")
-        );
-    }
-    (base, other)
-}
-
 fn assert_unused_default(mut chain: OptionChain, new_tick: f64) -> Fit {
     for q in chain.expiries.iter_mut().flat_map(|e| &mut e.quotes) {
         q.tick.get_or_insert(chain.tick);
@@ -136,22 +83,6 @@ fn assert_unused_default(mut chain: OptionChain, new_tick: f64) -> Fit {
     let (base, other) = assert_same_fit(&chain, &changed);
     assert_eq!(base.audit, other.audit);
     base
-}
-
-fn paired_expiry(time: f64, pairs: &[(f64, [f64; 2], [f64; 2])]) -> ExpiryQuotes {
-    let mut quotes = Vec::new();
-    for &(k, [call_bid, call_ask], [put_bid, put_ask]) in pairs {
-        quotes.push(Quote::call(k, call_bid, call_ask));
-        quotes.push(Quote::put(k, put_bid, put_ask));
-    }
-    ExpiryQuotes::new(time, quotes)
-}
-
-fn retained_pairs(expiry: Expiry<'_>) -> usize {
-    match expiry.carry_source() {
-        CarrySource::JointFit { parity_pairs, .. } => parity_pairs,
-        other => panic!("expected joint fit, got {other:?}"),
-    }
 }
 
 fn check_spreads(chain: &OptionChain, clean: &[usize], noise: f64) -> Result<Surface> {

@@ -17,6 +17,7 @@
 use approx::assert_abs_diff_eq;
 use tests_integration::assert_audit_passed;
 use tests_integration::assert_confidence_invariants;
+use tests_integration::european_expiry as european_forward_expiry;
 use tests_integration::load_fixture;
 use tests_integration::reference_call;
 use tests_integration::spot::DT;
@@ -52,25 +53,15 @@ fn european_expiry(
     strikes: &[f64],
     half_spread: f64,
 ) -> ExpiryQuotes {
-    let discount = (-rate * maturity).exp();
-    let forward = spot / discount;
-    let variance = vol * vol * maturity;
-    let mut quotes = Vec::with_capacity(2 * strikes.len());
-    for &strike in strikes {
-        let call = discount * forward * reference_call(strike / forward, variance);
-        let put = (call - discount * (forward - strike)).max(0.0);
-        quotes.push(if call > half_spread + 1e-4 {
-            Quote::call(strike, call - half_spread, call + half_spread)
-        } else {
-            Quote::ask_only(Call, strike, (call + half_spread).max(0.01))
-        });
-        quotes.push(if put > half_spread + 1e-4 {
-            Quote::put(strike, put - half_spread, put + half_spread)
-        } else {
-            Quote::ask_only(Put, strike, (put + half_spread).max(0.01))
-        });
-    }
-    ExpiryQuotes::new(maturity, quotes)
+    european_forward_expiry(
+        maturity,
+        spot / (-rate * maturity).exp(),
+        rate,
+        vol,
+        strikes,
+        half_spread,
+        0.0,
+    )
 }
 
 fn clean_european_spot_chain() -> OptionChain {

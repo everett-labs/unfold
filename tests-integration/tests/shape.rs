@@ -18,7 +18,9 @@ use std::slice;
 
 use approx::assert_abs_diff_eq;
 use tests_integration::assert_audit_passed;
+use tests_integration::audited_surface;
 use tests_integration::load_fixture;
+use tests_integration::reference_american_futures;
 use tests_integration::reference_call;
 use unfold_core::ContractSpec;
 use unfold_core::ExerciseStyle::American;
@@ -44,12 +46,6 @@ fn book(quotes: Vec<Quote>, tick: f64) -> OptionChain {
     expiry.public_forward = Some(100.0);
     let spec = ContractSpec::linear_futures(European, FuturesStyle);
     OptionChain::new(spec, tick, vec![expiry])
-}
-
-fn fit(chain: &OptionChain) -> Result<Surface> {
-    let fit = unfold(chain)?;
-    assert!(fit.audit.unwrap().passed);
-    Ok(fit.surface)
 }
 
 // Count substantial peaks over the quoted region, including between strikes.
@@ -115,7 +111,7 @@ fn heavy_right_wing() -> OptionChain {
 #[test]
 fn a_heavy_call_wing_keeps_outer_bids_without_a_density_rebound() -> Result<()> {
     let chain = heavy_right_wing();
-    let surface = fit(&chain)?;
+    let surface = audited_surface(&chain)?;
     let expiry = surface.expiry(0).unwrap();
     for q in chain.expiries[0].quotes.iter().rev().take(8) {
         let k = q.strike;
@@ -253,7 +249,7 @@ fn two_independent_bids_beyond_the_last_call_spread_bound_decay() -> Result<()> 
             Quote::bid_only(Call, 210., 0.5),
         ];
         quotes.extend(extra);
-        tail_price_ratio(&fit(&book(quotes, 0.01))?)
+        tail_price_ratio(&audited_surface(&book(quotes, 0.01))?)
     };
     let single = ratio(None)?;
     let repeated = ratio(Some(Quote::bid_only(Call, 210. - 1e-12, 0.5)))?;
@@ -280,11 +276,11 @@ fn an_explicit_decay_rate_overrides_a_slower_quoted_wing() -> Result<()> {
 #[test]
 fn one_stale_outer_ask_cannot_flatten_the_call_tail() -> Result<()> {
     let mut chain = heavy_right_wing();
-    let clean = tail_price_ratio(&fit(&chain)?)?;
+    let clean = tail_price_ratio(&audited_surface(&chain)?)?;
     // Keep the clean price inside the spread but lift the midpoint
     // above every other outer call, reversing the endpoint slope.
     chain.expiries[0].quotes.last_mut().unwrap().ask = Some(5.0);
-    let stressed = tail_price_ratio(&fit(&chain)?)?;
+    let stressed = tail_price_ratio(&audited_surface(&chain)?)?;
     assert!((0.4..0.65).contains(&clean), "{clean}");
     assert!((stressed - clean).abs() < 0.01, "{clean} -> {stressed}");
     Ok(())
@@ -370,7 +366,7 @@ fn a_fine_tick_kink_does_not_split_a_single_peak() -> Result<()> {
             .windows(3)
             .all(|w| w[0] > w[1] && w[0] + w[2] > 2.0 * w[1])
     );
-    let surface = fit(&book(quotes, tick))?;
+    let surface = audited_surface(&book(quotes, tick))?;
     let expiry = surface.expiry(0).unwrap();
     assert_eq!(modes(expiry), 1);
     for k in [100.0, 108.75, 110.0, 111.25] {
@@ -408,7 +404,7 @@ fn a_stale_quote_inside_the_convex_bounds_does_not_create_an_event() -> Result<(
     let spec = ContractSpec::linear_spot(European);
     let mut chain = OptionChain::new(spec, 0.01, vec![ExpiryQuotes::new(t, quotes)]);
     chain.spot_ref = Some(100.0);
-    let clean = fit(&chain)?;
+    let clean = audited_surface(&chain)?;
     let call = chain.expiries[0]
         .quotes
         .iter_mut()
@@ -417,7 +413,7 @@ fn a_stale_quote_inside_the_convex_bounds_does_not_create_an_event() -> Result<(
     *call.bid.as_mut().unwrap() += 0.70;
     *call.ask.as_mut().unwrap() += 0.70;
     let stale_bid = call.bid.unwrap();
-    let stressed = fit(&chain)?;
+    let stressed = audited_surface(&chain)?;
     let before = clean.expiry(0).unwrap();
     let after = stressed.expiry(0).unwrap();
     assert_eq!(modes(before), 1);
@@ -513,14 +509,14 @@ fn standalone_normal_spread_book_fits_a_consistent_atm_quote_edit() -> Result<()
         Quote::put(110.0, 10.79, 10.89),
     ];
     let spec = ContractSpec::linear_spot(European);
-    let base = fit(&OptionChain::new(
+    let base = audited_surface(&OptionChain::new(
         spec,
         0.01,
         vec![ExpiryQuotes::new(90.0 / 365.0, quotes.clone())],
     ))?;
     quotes[4] = Quote::call(100.0, 4.30, 4.40);
     quotes[5].ask = None;
-    let edited = fit(&OptionChain::new(
+    let edited = audited_surface(&OptionChain::new(
         spec,
         0.01,
         vec![ExpiryQuotes::new(90.0 / 365.0, quotes.clone())],
@@ -538,7 +534,7 @@ fn standalone_normal_spread_book_fits_a_consistent_atm_quote_edit() -> Result<()
     let fit_with_put_ask = |ask: f64| -> Result<f64> {
         let mut wide = quotes.clone();
         wide[5].ask = Some(ask);
-        let surface = fit(&OptionChain::new(
+        let surface = audited_surface(&OptionChain::new(
             spec,
             0.01,
             vec![ExpiryQuotes::new(90.0 / 365.0, wide)],
@@ -591,7 +587,7 @@ fn sparse_calendar() -> OptionChain {
 
 #[test]
 fn sparse_quotes_between_liquid_expiries_do_not_split_the_density() -> Result<()> {
-    let surface = fit(&sparse_calendar())?;
+    let surface = audited_surface(&sparse_calendar())?;
     for i in 0..3 {
         assert_eq!(modes(surface.expiry(i).unwrap()), 1, "expiry={i}");
     }
@@ -611,7 +607,7 @@ fn wide_wing_quotes_do_not_split_a_sparse_density() -> Result<()> {
     for k in [134.0, 135.0, 136.0, 137.0] {
         quotes.push(Quote::call(k, chain.tick, 1.0));
     }
-    let surface = fit(&chain)?;
+    let surface = audited_surface(&chain)?;
     assert_eq!(modes(surface.expiry(1).unwrap()), 1);
     Ok(())
 }
@@ -619,7 +615,7 @@ fn wide_wing_quotes_do_not_split_a_sparse_density() -> Result<()> {
 #[test]
 fn disabling_density_smoothing_keeps_sparse_prices_within_one_tick() -> Result<()> {
     let chain = sparse_calendar();
-    let smoothed = fit(&chain)?;
+    let smoothed = audited_surface(&chain)?;
     let mut cfg = FitConfig::default();
     cfg.spline.density_smooth = 0.0;
     let unsmoothed = unfold_with(&chain, &cfg)?;
@@ -642,7 +638,7 @@ fn four_event_strikes_retain_the_dip_between_the_peaks() -> Result<()> {
     for k in strikes {
         assert!(quotes.iter().any(|q| q.strike == k), "missing K={k}");
     }
-    let surface = fit(&input)?;
+    let surface = audited_surface(&input)?;
     let expiry = surface.expiry(0).unwrap();
     let dist = expiry.distribution();
     assert_eq!(modes(expiry), 2);
@@ -692,9 +688,9 @@ fn event_quotes_keep_both_peaks_even_on_a_sparse_grid() -> Result<()> {
 #[test]
 fn swapping_adjacent_quotes_preserves_all_short_dated_prices() -> Result<()> {
     let mut input = load_fixture("ext_5min_0dte");
-    let original = fit(&input)?;
+    let original = audited_surface(&input)?;
     input.expiries[0].quotes.swap(17, 18);
-    let reordered = fit(&input)?;
+    let reordered = audited_surface(&input)?;
     for (j, slice) in input.expiries.iter().enumerate() {
         let a = original.expiry(j).unwrap().pricer();
         let b = reordered.expiry(j).unwrap().pricer();
@@ -713,7 +709,7 @@ fn swapping_adjacent_quotes_preserves_all_short_dated_prices() -> Result<()> {
 #[test]
 fn short_dated_wings_can_price_at_zero_without_losing_nearby_time_value() -> Result<()> {
     let input = load_fixture("ext_5min_0dte");
-    let surface = fit(&input)?;
+    let surface = audited_surface(&input)?;
     let expiry = surface.expiry(0).unwrap();
     let pricer = expiry.pricer();
     let normalized = pricer.normalized();
@@ -785,7 +781,7 @@ fn a_wide_wing_interval_keeps_time_value_nonnegative_between_quotes_and_tail() -
     let expiry = ExpiryQuotes::new(0.25 / 365.0, quotes);
     let mut chain = OptionChain::new(ContractSpec::linear_spot(European), tick, vec![expiry]);
     chain.spot_ref = Some(100.0);
-    let surface = fit(&chain)?;
+    let surface = audited_surface(&chain)?;
     let pricer = surface.expiry(0).unwrap().pricer();
     let at_last_quote = pricer.price(Call, forward + far)?;
     let beyond = pricer.price(Call, forward + far + near)?;
@@ -836,7 +832,7 @@ fn assert_left_puts(expiry: Expiry<'_>, quotes: &[Quote], tick: f64) -> Result<(
 fn a_bounded_left_tail_respects_put_asks_across_the_first_live_bid() -> Result<()> {
     let tick = 0.05;
     let chain = book(shifted_quotes(75.0, 0.9, tick), tick);
-    let surface = fit(&chain)?;
+    let surface = audited_surface(&chain)?;
     let expiry = surface.expiry(0).unwrap();
     assert_eq!(modes(expiry), 1);
     assert_left_puts(expiry, &chain.expiries[0].quotes, tick)
@@ -859,7 +855,7 @@ fn positive_skew_term_structure_keeps_far_right_shoulder_unimodal() -> Result<()
         .collect();
     let spec = ContractSpec::linear_futures(European, FuturesStyle);
     let chain = OptionChain::new(spec, tick, expiries);
-    let surface = fit(&chain)?;
+    let surface = audited_surface(&chain)?;
     let far = surface.expiry(1).unwrap();
     assert_eq!(modes(far), 1);
     assert_left_puts(far, &chain.expiries[1].quotes, tick)
@@ -1399,39 +1395,6 @@ fn crr_american_spot_price(
     values[0]
 }
 
-// Independent CRR binomial pricer for upfront American futures options.
-fn crr_american_futures_price(
-    kind: unfold_core::OptionKind,
-    forward: f64,
-    strike: f64,
-    maturity: f64,
-    rate: f64,
-    sigma: f64,
-) -> f64 {
-    let steps = 250usize;
-    let dt = maturity / steps as f64;
-    let up = (sigma * dt.sqrt()).exp();
-    let down = up.recip();
-    let disc = (-rate * dt).exp();
-    let p = 1.0 / (1.0 + up);
-    let sign = if kind == Call { 1.0 } else { -1.0 };
-    let mut values = vec![0.0; steps + 1];
-    let mut node = forward * down.powi(steps as i32);
-    for v in &mut values {
-        *v = (sign * (node - strike)).max(0.0);
-        node *= up * up;
-    }
-    for i in (0..steps).rev() {
-        let mut f = forward * down.powi(i as i32);
-        for j in 0..=i {
-            let hold = disc * ((1.0 - p) * values[j] + p * values[j + 1]);
-            values[j] = hold.max(sign * (f - strike));
-            f *= up * up;
-        }
-    }
-    values[0]
-}
-
 // Arbitrage-free American price under a 50/50 martingale binary jump immediately
 // after valuation followed by CRR diffusion on each branch.
 fn bimodal_american_spot_price(
@@ -1608,8 +1571,9 @@ fn sparse_american_expiries_stay_unimodal_and_respect_density_smooth_zero() -> R
         .map(|(idx, &k)| {
             let kind = if k < 100.0 { Put } else { Call };
             let shift = if idx % 2 == 0 { 0.02 } else { -0.02 };
-            let mid =
-                (crr_american_futures_price(kind, 100.0, k, 0.40, rate, sigma) + shift).max(0.02);
+            let mid = (reference_american_futures(kind, 100.0, k, rate, sigma, 0.40 / 250.0, 250)
+                + shift)
+                .max(0.02);
             let make = if kind == Call {
                 Quote::call
             } else {
@@ -1753,7 +1717,8 @@ fn standalone_sparse_american_keeps_smoothing_with_clean_near_itm_put() -> Resul
     let near_itm_fut_k = 102.5;
     let eur_fut_put = spot_disc * 100.0 * reference_call(near_itm_fut_k / 100.0, sigma * sigma * t)
         - spot_disc * (100.0 - near_itm_fut_k);
-    let am_fut_put = crr_american_futures_price(Put, 100.0, near_itm_fut_k, t, rate, sigma);
+    let am_fut_put =
+        reference_american_futures(Put, 100.0, near_itm_fut_k, rate, sigma, t / 250.0, 250);
     assert!(
         am_fut_put - eur_fut_put > 0.04,
         "expected meaningful futures EEP on near-ITM put, got {}",
@@ -1765,8 +1730,9 @@ fn standalone_sparse_american_keeps_smoothing_with_clean_near_itm_put() -> Resul
         .map(|(idx, &k)| {
             let kind = if k < 100.0 { Put } else { Call };
             let shift = if idx % 2 == 0 { 0.015 } else { -0.015 };
-            let mid =
-                (crr_american_futures_price(kind, 100.0, k, t, rate, sigma) + shift).max(0.02);
+            let mid = (reference_american_futures(kind, 100.0, k, rate, sigma, t / 250.0, 250)
+                + shift)
+                .max(0.02);
             let make = if kind == Call {
                 Quote::call
             } else {
@@ -1827,7 +1793,7 @@ fn daily_american_futures_ignores_stale_deep_itm_call() -> Result<()> {
         .map(|&k| {
             let kind = if k < 100.0 { Put } else { Call };
             // Daily-margined American futures have zero interest-rate carry on premium.
-            let mid = crr_american_futures_price(kind, 100.0, k, t, 0.0, sigma);
+            let mid = reference_american_futures(kind, 100.0, k, 0.0, sigma, t / 250.0, 250);
             let make = if kind == Call {
                 Quote::call
             } else {
@@ -1981,7 +1947,7 @@ fn steep_smile_keeps_its_shallow_outer_puts_inside_the_spread() -> Result<()> {
             expiry(288., 14., 2.1),
         ],
     );
-    let surface = fit(&chain)?;
+    let surface = audited_surface(&chain)?;
     for (j, book) in chain.expiries.iter().enumerate() {
         let e = surface.expiry(j).unwrap();
         for q in &book.quotes[..2] {
@@ -1994,7 +1960,7 @@ fn steep_smile_keeps_its_shallow_outer_puts_inside_the_spread() -> Result<()> {
     }
     // The near puts decay more rapidly. Adding the shallow long wing
     // must preserve that rate even outside the listed strikes.
-    let short = fit(&OptionChain::new(
+    let short = audited_surface(&OptionChain::new(
         spec,
         tick,
         vec![chain.expiries[0].clone()],
@@ -2026,7 +1992,7 @@ fn inverse_chain_keeps_shallow_outer_puts_and_short_variance() -> Result<()> {
         0.,
         1.,
     );
-    let solo = fit(&OptionChain::new(spec, tick, vec![short.clone()]))?;
+    let solo = audited_surface(&OptionChain::new(spec, tick, vec![short.clone()]))?;
     let mut expiries = vec![short];
     // Three sparse puts specify two log-price slopes. The much denser
     // body steepens toward the forward. Match put and call slopes
@@ -2066,7 +2032,7 @@ fn inverse_chain_keeps_shallow_outer_puts_and_short_variance() -> Result<()> {
         expiries.push(expiry);
     }
     let chain = OptionChain::new(spec, tick, expiries);
-    let surface = fit(&chain)?;
+    let surface = audited_surface(&chain)?;
     let variance = |surface: &Surface| -> Result<f64> {
         Ok(surface.expiry(0).unwrap().model_free_variance()?.variance)
     };

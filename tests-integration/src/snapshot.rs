@@ -39,6 +39,24 @@ pub fn linear(row: &mut Value, forward: f64, discount: f64) {
     row["prepaid_forward"] = json!(forward * discount);
 }
 
+/// Self-contained European spot snapshot for the symmetric triangular density on `[0.5, 1.5]`.
+pub fn triangle_snapshot(forward: f64, discount: f64, spot: f64, strike_range: [f64; 2]) -> Value {
+    json!({
+        "version": 1, "spot": spot, "default_min_tree_steps": 75, "solver_tol": 1e-8,
+        "spec": {"exercise":"european", "premium_style":"upfront",
+                 "settlement":"linear", "underlying":"spot"},
+        "expiries": [{
+            "maturity": 0.5, "quote_selection": "all", "forward": forward,
+            "prepaid_forward": discount * forward, "discount_factor": discount,
+            "dividend_pv_step": 0., "carry_source": {"kind":"joint_fit", "parity_pairs": 3},
+            "width": 0.2, "quoted_strike_range": strike_range,
+            "breakpoints": [0.25, 0.5, 1., 1.5, 1.75],
+            "controls": [0.75, 2. / 3., 5. / 12., 0., 0., 0., 0.],
+            "left_tail_alpha": 2., "right_tail_lambda": 4., "left_tail_put": 0.
+        }]
+    })
+}
+
 pub fn triangle() -> Value {
     let mut value = wire(load_fixture("ext_bimodal_event"));
     value["expiries"].as_array_mut().unwrap().truncate(1);

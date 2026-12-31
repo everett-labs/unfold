@@ -14,12 +14,11 @@
 
 //! Option pricing views, batch queries, implied volatility and total variance.
 
-use std::fmt::Debug;
-
 use approx::abs_diff_eq;
 use approx::assert_abs_diff_eq;
 use approx::assert_abs_diff_ne;
 use tests_integration::assert_audit_passed;
+use tests_integration::assert_invalid_query;
 use tests_integration::load_fixture;
 use tests_integration::reference_call;
 use unfold_core::ContractSpec;
@@ -38,12 +37,6 @@ use unfold_core::Surface;
 use unfold_core::audit_surface;
 use unfold_core::unfold;
 use unfold_core::unfold_with;
-
-#[track_caller]
-fn assert_invalid_query<T: Debug>(query: Result<T>) {
-    let err = query.expect_err("invalid query input");
-    assert_eq!(err.kind(), ErrorKind::InvalidInput, "{err}");
-}
 
 #[test]
 fn american_batch_preserves_order_and_repeated_contracts() -> Result<()> {

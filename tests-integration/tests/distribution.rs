@@ -21,7 +21,7 @@ use std::ops::Bound::Unbounded;
 use approx::assert_abs_diff_eq;
 use approx::assert_relative_eq;
 use tests_integration::load_fixture;
-use tests_integration::reference_call;
+use tests_integration::parity_chain;
 use tests_integration::snapshot::power;
 use tests_integration::snapshot::restore;
 use tests_integration::snapshot::triangle;
@@ -731,20 +731,6 @@ fn short_spot_preserves_log_shape_and_handles_unrepresentable_inverse_strikes() 
     let interior = d.condition(0.25..4.)?.prob_between(0.99999, 1.00001);
     assert!(interior > 0. && interior < 1.);
     Ok(())
-}
-
-// No published forward. Each pair implies F = 100 minus the shift on its put.
-fn parity_chain(strikes: &[f64], terms: impl Fn(f64) -> (f64, f64)) -> OptionChain {
-    let mut quotes = Vec::new();
-    for &k in strikes {
-        let (half, shift) = terms(k);
-        let call = 100.0 * reference_call(k / 100.0, 0.04);
-        let put = call + k - 100.0 + shift;
-        quotes.push(Quote::call(k, call - half, call + half));
-        quotes.push(Quote::put(k, put - half, put + half));
-    }
-    let spec = ContractSpec::linear_futures(European, FuturesStyle);
-    OptionChain::new(spec, 0.01, vec![ExpiryQuotes::new(1.0, quotes)])
 }
 
 #[test]
