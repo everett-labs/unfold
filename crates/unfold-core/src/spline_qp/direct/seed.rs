@@ -322,10 +322,9 @@ fn front_window_anchored(
             let k = p.pair.strike;
             let c = &chain.rows[p.pair.call];
             let put = &chain.rows[p.pair.put];
-            // SAFETY: `book::parity` only yields pairs where both legs have
-            // two-sided `raw_spread()` quotes.
-            let spread = c.raw_spread().unwrap();
-            let put_spread = put.raw_spread().unwrap();
+            let (Some(spread), Some(put_spread)) = (c.raw_spread(), put.raw_spread()) else {
+                return false;
+            };
             k < 0.97 * front
                 && spread.width() <= 0.01 * spot
                 && spread.bid.value() - put_spread.ask.value() + d0 * k > front + 4. * c.tick
@@ -637,9 +636,11 @@ fn corroborated(mut drops: Vec<(f64, f64)>) -> bool {
         return false;
     }
     let gain = |(v, w): (f64, f64), h: f64| huber(v / w) - huber((v - h) / w);
-    let strongest = (0..drops.len())
-        .max_by(|&a, &b| gain(drops[a], jump).total_cmp(&gain(drops[b], jump)))
-        .unwrap();
+    let Some(strongest) =
+        (0..drops.len()).max_by(|&a, &b| gain(drops[a], jump).total_cmp(&gain(drops[b], jump)))
+    else {
+        return false;
+    };
     drops.swap_remove(strongest);
     let h = median(&mut drops.iter().map(|p| p.0).collect::<Vec<_>>());
     h > 0.
@@ -1029,7 +1030,7 @@ pub(super) fn spot_seed(
         total += *v;
     }
     let base = raw.trial(chain, spot, f, d, h)?;
-    let cash = base.dividend_pv_steps().unwrap();
+    let cash = base.try_dividend_pv_steps()?;
     for (a, &pv) in allowed.iter_mut().zip(cash) {
         *a |= pv > 0.;
     }

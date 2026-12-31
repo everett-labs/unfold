@@ -489,8 +489,8 @@ pub(crate) fn audit_american_calendar(
         if !common.is_empty() {
             report.check_pair(
                 pair,
-                surface.expiry(lo).unwrap(),
-                surface.expiry(hi).unwrap(),
+                surface.try_expiry(lo)?,
+                surface.try_expiry(hi)?,
                 [&inputs[lo], &inputs[hi]],
                 &common,
                 cache.as_deref_mut(),

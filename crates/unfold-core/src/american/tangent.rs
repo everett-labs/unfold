@@ -276,7 +276,10 @@ impl Tangent {
         let (underlying, lattice) = match schedule {
             DeliverySchedule::Spot(schedule) => {
                 let spot = SpotSchedule {
-                    has_published_payment: carry.dividend_pv_steps().unwrap()[expiry] > 0.0,
+                    has_published_payment: carry
+                        .dividend_pv_steps()
+                        .and_then(|steps| steps.get(expiry))
+                        .is_some_and(|&pv| pv > 0.0),
                     escrow: Jet::default(),
                     carry,
                     expiry,

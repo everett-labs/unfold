@@ -14,7 +14,15 @@
 
 //! Native entry points for unfold_py. All numerical work stays in Rust.
 
-#![cfg_attr(not(test), deny(clippy::panic, clippy::todo, clippy::unimplemented))]
+#![cfg_attr(
+    not(test),
+    deny(
+        clippy::panic,
+        clippy::todo,
+        clippy::unimplemented,
+        clippy::unwrap_used
+    )
+)]
 
 mod distribution;
 mod error;

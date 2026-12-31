@@ -269,7 +269,7 @@ impl Expiry<'_> {
         let premium = self.checked_right_premium()?;
         let curve = self.surface.curve(self.index);
         let rate = curve.tails().1;
-        let join = *curve.breaks().last().unwrap();
+        let join = curve.join_bounds().1;
         // Split the call strikes at the join. Below it the entire exponential
         // wing sees a tangent payoff. Above it only the wing can contribute.
         let mut sum = 0.;

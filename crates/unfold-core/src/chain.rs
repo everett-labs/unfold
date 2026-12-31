@@ -1088,7 +1088,10 @@ impl PreparedChain<'_> {
                 .collect::<Vec<_>>();
             let mut rows = run();
             for h in handles {
-                rows.extend(h.join().unwrap());
+                match h.join() {
+                    Ok(batch) => rows.extend(batch),
+                    Err(payload) => std::panic::resume_unwind(payload),
+                }
             }
             rows
         });

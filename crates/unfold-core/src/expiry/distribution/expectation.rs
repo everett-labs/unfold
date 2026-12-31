@@ -615,7 +615,11 @@ impl<'a> Panel<'a> {
             };
             tiny &= !y.is_normal();
             if endpoint || tiny {
-                *slots.next().unwrap() = (u, y, weight);
+                let Some(slot) = slots.next() else {
+                    failure = Some("quadrature node buffer exhausted".to_owned());
+                    return f64::NAN;
+                };
+                *slot = (u, y, weight);
             }
             weight.weighted(y)
         };
@@ -628,8 +632,10 @@ impl<'a> Panel<'a> {
         let nodes = || first.iter().chain(&rest);
         let replay = |anchor: f64, saturation_floor| {
             let mut values = nodes().map(|&(_, y, weight)| weight.weighted((y - anchor) / scale));
-            grid.integrate(self, saturation_floor, |_| values.next().unwrap())
-                .map_err(|e| UnfoldError::solver_failure(e.to_string()))
+            grid.integrate(self, saturation_floor, |_| {
+                values.next().unwrap_or(f64::NAN)
+            })
+            .map_err(|e| UnfoldError::solver_failure(e.to_string()))
         };
         if scale != 1. {
             (rule, unresolved) = replay(0., 0.)?;
@@ -655,33 +661,44 @@ impl<'a> Panel<'a> {
         if endpoint {
             // A growing term can cross zero or initially cancel a constant.
             // Test its decay relative to the signed value nearest the join.
-            let &(_, anchor, _) = nodes().max_by(|a, b| a.0.total_cmp(&b.0)).unwrap();
+            let Some(&(_, anchor, _)) = nodes().max_by(|a, b| a.0.total_cmp(&b.0)) else {
+                bail!(UnfoldError::solver_failure("empty quadrature panel"));
+            };
             let deviation = |y: f64| (y - anchor).abs();
             let next = |u| {
                 nodes()
                     .filter(|n| n.0 > u)
                     .min_by(|a, b| a.0.total_cmp(&b.0))
                     .map(|&(u, y, _)| (u, y))
-                    .unwrap()
             };
-            let deepest = next(0.);
+            let Some(deepest) = next(0.) else {
+                bail!(UnfoldError::solver_failure(
+                    "missing endpoint quadrature node"
+                ));
+            };
             // A trough can hide growth. Follow the weighted residual peak
             // only if it would remain in the endpoint half after bisection.
             // Measure it in u, since the substitution in v deliberately
             // flattens singularities and can move the apparent peak.
-            let (u, y, _) = nodes()
+            let Some((u, y, _)) = nodes()
                 .map(|&(u, y, _)| {
                     let log_weight = f64::from(self.map.q - 1) * u.ln();
                     (u, y, log_weight + deviation(y).ln())
                 })
                 .max_by(|a, b| a.2.total_cmp(&b.2).then_with(|| b.0.total_cmp(&a.0)))
-                .unwrap();
+            else {
+                bail!(UnfoldError::solver_failure("empty quadrature panel"));
+            };
             let (u0, y0) = if u > deepest.0 && u < self.hi * 0.5 {
                 (u, y)
             } else {
                 deepest
             };
-            let (u1, y1) = next(u0);
+            let Some((u1, y1)) = next(u0) else {
+                bail!(UnfoldError::solver_failure(
+                    "missing adjacent endpoint quadrature node"
+                ));
+            };
             let growing = deviation(y0) > deviation(y1);
             let baseline = if growing { anchor } else { 0. };
             let log_density =
@@ -874,7 +891,8 @@ fn solve<'a>(
         edge = edge.min(u);
         u
     };
-    gauss_kronrod(locate, 0., 1., Pair::Gk15).unwrap();
+    gauss_kronrod(locate, 0., 1., Pair::Gk15)
+        .map_err(|e| UnfoldError::solver_failure(e.to_string()))?;
     for map in &mut maps {
         // Both outer nodes must be strictly inside each displayed panel.
         // This also rejects adjacent floats before calling the payoff.
@@ -902,7 +920,9 @@ fn solve<'a>(
         let mut estimate = panel.evaluate(view, &mut f, Grid::SINGLE, budget - evaluations)?;
         evaluations = evaluations - RULE_NODES + estimate.rule.evaluations as usize;
         if panel.lo == 0. && panel.map.span.is_infinite() {
-            let [a, b, c] = active.last_chunk::<3>().unwrap();
+            let Some([a, b, c]) = active.last_chunk::<3>() else {
+                bail!(UnfoldError::solver_failure("missing tail shell panels"));
+            };
             let guard = Guard {
                 previous: [a.rule.resabs, b.rule.resabs],
                 shells_resabs: a.rule.resabs + b.rule.resabs,
