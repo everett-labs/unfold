@@ -302,16 +302,21 @@ fn front_window_anchored(
     points: &[Parity],
     spot: f64,
     front: f64,
+    d0: f64,
 ) -> bool {
     points
         .iter()
         .filter(|p| {
             let k = p.pair.strike;
             let c = &chain.rows[p.pair.call];
+            let put = &chain.rows[p.pair.put];
+            // SAFETY: `book::parity` only yields pairs where both legs have
+            // two-sided `raw_spread()` quotes.
             let spread = c.raw_spread().unwrap();
+            let put_spread = put.raw_spread().unwrap();
             k < 0.97 * front
                 && spread.width() <= 0.01 * spot
-                && spread.bid.value() + k > front
+                && spread.bid.value() - put_spread.ask.value() + d0 * k > front + 4. * c.tick
                 && (spread.midpoint().value() + k - spot).abs()
                     <= 0.5 * spread.width() + 2. * c.tick
         })
@@ -664,15 +669,16 @@ fn crossings(
             raw.d[j]
         }
     };
-    let front = f[0] * discount(0, rate);
+    let d0 = discount(0, rate);
+    let front = f[0] * d0;
     let t0 = raw.times[0];
     let (ac0, _) = CarryCurve::caps(t0);
     let slack = (0.002 * front).max(4. * tick);
     let up = (cfg.max_rate * t0).exp().max(ac0);
     let plausible = |s: f64| {
         !support[0]
-            || (s - front > (4. * tick).max(0.003 * s)
-                && front_window_anchored(chain, &books[0], s, front))
+            || (s - front > (4. * tick).max(0.001 * s)
+                && front_window_anchored(chain, &books[0], s, front, d0))
             || (front <= s * up + slack && s <= front * (0.5 * t0).exp() + slack)
     };
     let (anchor, reference) = match chain.spot_ref {
@@ -890,8 +896,12 @@ pub(super) fn spot_seed(
     let yield_rate = later.get(later.len() / 2).copied().unwrap_or(0.).min(0.);
     if anchor != SpotAnchor::Unanchored {
         let front_excess = spot * (yield_rate * pilot.times[0]).exp() - front;
-        if front_excess > (4. * tick).max(0.003 * spot)
-            && front_window_anchored(chain, &books[0], spot, front)
+        // Multi-expiry books estimate continuous yield from later windows and
+        // verify small payments via nested pruning; keep the stricter floor on
+        // single-expiry books where neither guard is available.
+        let front_floor = if n > 1 { 0.001 } else { 0.003 };
+        if front_excess > (4. * tick).max(front_floor * spot)
+            && front_window_anchored(chain, &books[0], spot, front, d[0])
         {
             h[0] = spot - front;
             allowed[0] = true;

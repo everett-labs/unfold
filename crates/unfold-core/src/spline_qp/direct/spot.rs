@@ -375,17 +375,15 @@ impl<'a> Driver<'a> {
             let h = fit.surface.carry().dividend_pv_steps().unwrap()[j];
             // On linked long terms, a candidate can survive selection above two
             // half-widths and then shrink below that window's paired-quote
-            // width during debiasing.
+            // width during debiasing. Any undeclared payment that finishes
+            // within the window uncertainty is checked on the nested support.
             let window_uncertainty =
                 if chain.expiries.len() > 5 && !self.cfg.carry.allow_negative_rates {
                     uncertainty.max(2. * seed.selection_noise[j])
                 } else {
                     uncertainty
                 };
-            if h > window_uncertainty
-                || support[j].is_none()
-                || seed.selection_noise[j] == 0.
-                || expiry.declared_dividend.is_some()
+            if h > window_uncertainty || support[j].is_none() || expiry.declared_dividend.is_some()
             {
                 continue;
             }

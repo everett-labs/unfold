@@ -252,6 +252,69 @@ fn short_term_prepaid_dividend_above_spot_uncertainty_survives_nested_pruning() 
 }
 
 #[test]
+fn nested_pruning_checks_tiny_undeclared_payment_even_without_selection_noise() -> Result<()> {
+    // A candidate whose pilot seed had zero selection_noise can stabilize inside
+    // (publication_floor, uncertainty] after debiasing; nested pruning must
+    // still test removing it against the quote book.
+    let times = [0.25, 0.5, 0.75];
+    let mut input = spot::chain_at_rate(&times, 0., &[], 0.05);
+    let tiny = 0.08; // above publication_floor (0.05) and below uncertainty (0.10)
+    input.spot_ref = Some(100. + tiny);
+    let listed = input.prepare()?;
+    let cfg = FitConfig::default();
+    let (chain, raw) = prepare(&listed, &cfg)?;
+    let bounds = times.map(|t| cfg.carry.discount_bounds(chain.spec, t, false));
+    let d: Vec<f64> = times.iter().map(|&t| (-0.05 * t).exp()).collect();
+    let f: Vec<f64> = d.iter().map(|&dj| 100. / dj).collect();
+    let seed = Seed {
+        anchor: SpotAnchor::Anchored,
+        base: raw.trial(&chain, 100. + tiny, f, d, vec![tiny, 0., 0.])?,
+        plateau: false,
+        plateau_expiries: vec![false; 3],
+        allowed: vec![true, false, false],
+        endogenous_allowed: vec![true, false, false],
+        selection_noise: vec![0.; 3],
+        continuous: false,
+    };
+    let selection = [ResolvedQuoteSelection::All; 3];
+    let driver = Driver::new(&chain, &cfg, &selection, &seed, &bounds, None)?;
+    let selected = Accepted {
+        surface: driver.pilot.clone(),
+        cache: TerminalPrices::default(),
+        status: SolverStatus::Solved,
+        basis: 0.,
+    };
+    // Control: debias alone retains the tiny payment strictly above the
+    // publication floor, so only nested pruning removes it.
+    let support = [Some(tiny), None, None];
+    let mut control_cuts = vec![];
+    let mut control_spent = 0;
+    let debiased = driver.stage(
+        DividendMode::Debias(&support),
+        seed.plateau,
+        Start::Prune(&selected),
+        false,
+        &mut control_cuts,
+        &mut control_spent,
+    )?;
+    let debiased_pv = debiased.surface.carry().dividend_pv_steps().unwrap()[0];
+    assert!(
+        debiased_pv > publication_floor(debiased.surface.carry().s0),
+        "expected debias alone to retain tiny payment above floor, got {debiased_pv}"
+    );
+
+    let mut cuts = vec![];
+    let mut spent = 0;
+    let fit = driver.polish(selected, &seed, false, &mut cuts, &mut spent)?;
+    let divs = fit.surface.carry().dividends().unwrap();
+    assert!(
+        divs.is_empty(),
+        "expected nested pruning to remove tiny payment: {divs:?}"
+    );
+    Ok(())
+}
+
+#[test]
 fn cash_polish_recovers_the_jump_without_shrinkage() -> Result<()> {
     let times = [0.1, 0.3, 0.5, 0.8];
     let input = spot::chain_at_rate(&times, 0., &[(0.2, 4.)], 0.05);

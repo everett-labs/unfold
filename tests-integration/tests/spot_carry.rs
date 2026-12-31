@@ -92,6 +92,81 @@ fn anchored_weeklies_recover_monthly_cash_without_a_rate_curve() -> unfold_core:
 }
 
 #[test]
+fn anchored_front_window_recovers_modest_dividend_with_call_exercise_evidence()
+-> unfold_core::Result<()> {
+    // A 0.25% front-expiry dividend sits below 0.30% of spot (common on
+    // monthly bond ETFs and quarterly equity ETFs) yet leaves clear deep-ITM
+    // call exercise evidence above the prepaid forward.
+    let steps = [16, 32, 48, 64, 80, 128, 192, 256, 320, 384];
+    let payments = [(4, 0.25), (96, 0.30), (224, 0.30)];
+    let mut chain = spot_book_with_strikes(
+        &steps,
+        &payments,
+        0.,
+        |_, _| RATE,
+        |_| [86., 90., 94., 95., 96., 98., 100., 102., 104., 108., 112.],
+    );
+    chain.spot_ref = Some(100.);
+    chain.rate_curve = vec![RatePoint::new(1., RATE)];
+    let fit = unfold(&chain)?;
+    check_confidence(&fit);
+    let events = fit.surface.carry().dividends().unwrap();
+    assert_eq!(events.len(), payments.len(), "{events:?}");
+    for (event, (step, cash)) in events.iter().zip(payments) {
+        let ex = step as f64 * DT;
+        assert!(
+            event.earliest < ex && ex < event.latest,
+            "{event:?} at {ex}"
+        );
+        assert_abs_diff_eq!(
+            event.present_value,
+            cash * (-RATE * ex).exp(),
+            epsilon = 4. * chain.tick
+        );
+    }
+
+    // Negative controls:
+    // 1. A slightly stale spot reference on a zero-dividend multi-expiry book with two-sided
+    //    deep-ITM pairs whose call mids match spot_ref purely from discounting (r*K*t) must be
+    //    rejected by the parity-excess check.
+    let mut stale = spot_book_with_strikes(
+        &[40, 160, 320, 480],
+        &[],
+        0.,
+        |_, _| 0.05,
+        |_| [90., 91., 95., 100., 105., 110., 115.],
+    );
+    stale.spot_ref = Some(100.24);
+    let stale_fit = unfold(&stale)?;
+    check_confidence(&stale_fit);
+    assert!(
+        stale_fit.surface.carry().dividends().unwrap().is_empty(),
+        "{:?}",
+        stale_fit.surface.carry().dividends()
+    );
+
+    // 2. A single-expiry continuous-yield book with q > r produces genuine call early exercise
+    //    inside (0.10%, 0.30%] of spot; the stricter single-expiry front floor must keep it
+    //    cash-free.
+    let mut single = spot_book_with_strikes(
+        &[40],
+        &[],
+        0.05,
+        |_, _| 0.01,
+        |_| [89., 90., 91., 92., 96., 100., 104., 108., 112.],
+    );
+    single.spot_ref = Some(100.);
+    let single_fit = unfold(&single)?;
+    check_confidence(&single_fit);
+    assert!(
+        single_fit.surface.carry().dividends().unwrap().is_empty(),
+        "{:?}",
+        single_fit.surface.carry().dividends()
+    );
+    Ok(())
+}
+
+#[test]
 fn anchored_term_recovers_quarterly_cash_with_and_without_ex_dates() -> unfold_core::Result<()> {
     // Two-sided wings throughout, with weekly expiries giving way to monthly ones.
     let steps = [48, 64, 80, 96, 160, 224, 288, 352, 416, 480];
