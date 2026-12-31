@@ -33,7 +33,7 @@ use clarabel::solver::SolverStatus as ClarabelStatus;
 use exn::ResultExt;
 use exn::bail;
 
-use crate::engine::SolverStatus;
+use crate::carry::SolverStatus;
 use crate::error::Result;
 use crate::error::UnfoldError;
 

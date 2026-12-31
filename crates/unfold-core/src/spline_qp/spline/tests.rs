@@ -19,7 +19,7 @@ use approx::assert_relative_eq;
 
 use super::*;
 use crate::black::normalized_call_from_w;
-use crate::engine::SolverStatus;
+use crate::carry::SolverStatus;
 
 fn single_span(piece: [f64; 4], put: f64, call: f64, power: f64, rate: f64) -> Curve {
     Curve::from_pieces(vec![0.5, 1.5], vec![piece], put, call, power, rate)

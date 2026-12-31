@@ -16,14 +16,11 @@
 
 use std::time::Duration;
 
-use clarabel::solver::SolverStatus as ClarabelStatus;
-use exn::bail;
 use serde::Deserialize;
 use serde::Serialize;
 
+use crate::carry::SolverStatus;
 use crate::engine::CalibrationConfidence;
-use crate::error::Result;
-use crate::error::UnfoldError;
 
 /// Quote errors, timings and solver status for a completed [`Fit`](crate::Fit).
 ///
@@ -72,38 +69,6 @@ pub struct QuoteFitMetrics {
     pub max_outside_ticks: f64,
     /// Largest distance in premium units.
     pub max_outside_price: f64,
-}
-
-/// Convergence status of the final spline solve.
-///
-/// Both variants require a finite solution. Other outcomes return a fit error.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[non_exhaustive]
-pub enum SolverStatus {
-    /// Met the requested tolerances.
-    Solved,
-    /// Met the solver's relaxed tolerances.
-    AlmostSolved,
-}
-
-impl SolverStatus {
-    pub(crate) fn checked(
-        stage: &str,
-        status: ClarabelStatus,
-        iterations: u32,
-        solution: &[f64],
-    ) -> Result<Self> {
-        if solution.iter().all(|v| v.is_finite()) {
-            match status {
-                ClarabelStatus::Solved => return Ok(Self::Solved),
-                ClarabelStatus::AlmostSolved => return Ok(Self::AlmostSolved),
-                _ => {}
-            }
-        }
-        bail!(UnfoldError::solver_failure(format!(
-            "{stage} solver failed (status={status:?}, iterations={iterations})"
-        )))
-    }
 }
 
 /// Wall-clock time by stage across all fitting passes.
@@ -162,34 +127,5 @@ mod milliseconds {
             ));
         }
         Duration::try_from_secs_f64(ms / 1000.0).map_err(D::Error::custom)
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn solver_status_requires_convergence_and_finite_values() {
-        let checked =
-            |status, x: &[f64]| SolverStatus::checked("test", status, 1, x).map_err(|e| e.kind());
-        let failure = Err(crate::ErrorKind::SolverFailure);
-        for (status, expected) in [
-            (ClarabelStatus::Solved, SolverStatus::Solved),
-            (ClarabelStatus::AlmostSolved, SolverStatus::AlmostSolved),
-        ] {
-            assert_eq!(checked(status, &[0.0, -1.0, 2.0]), Ok(expected));
-            for bad in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
-                assert_eq!(checked(status, &[bad]), failure);
-                assert_eq!(checked(status, &[0.0, bad, 2.0]), failure);
-            }
-        }
-        for status in [
-            ClarabelStatus::MaxIterations,
-            ClarabelStatus::PrimalInfeasible,
-            ClarabelStatus::NumericalError,
-        ] {
-            assert_eq!(checked(status, &[0.0]), failure);
-        }
     }
 }

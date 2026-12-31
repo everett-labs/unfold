@@ -27,10 +27,9 @@ use crate::american::TerminalPrices;
 use crate::audit::AuditReport;
 use crate::audit::audit_validated;
 use crate::carry::CarryConfig;
-use crate::chain::ContractSpec;
 use crate::chain::OptionChain;
-use crate::chain::OptionKind;
 use crate::chain::PreparedChain;
+use crate::chain::QuoteSelection;
 use crate::engine::calibration::Calibrated;
 use crate::engine::calibration::Calibration;
 use crate::error::Result;
@@ -50,70 +49,7 @@ pub use crate::engine::confidence::CounterfactualSensitivity;
 pub use crate::engine::confidence::SuspectStrike;
 pub use crate::engine::diagnostics::Diagnostics;
 pub use crate::engine::diagnostics::QuoteFitMetrics;
-pub use crate::engine::diagnostics::SolverStatus;
 pub use crate::engine::diagnostics::Timing;
-
-/// Which quotes to use for surface calibration and quote-fit metrics.
-///
-/// Carry estimation still uses available call/put pairs.
-///
-/// | Contract | `ContractDefault` | `All` | `OtmOnly` |
-/// | --- | --- | --- | --- |
-/// | Linear spot | `All` | Allowed | Allowed |
-/// | Linear futures | `OtmOnly` | Allowed | Allowed |
-/// | Inverse spot | `OtmOnly` | Rejected | Allowed |
-///
-/// For American options, the table gives the default rule for reporting and
-/// scoring. An upfront futures delivery switches to `All` if no two-sided OTM
-/// quote survives screening at its initial forward.
-///
-/// With `ContractDefault`, the preliminary American fit follows the same rule
-/// and skips unpaired upfront quotes more than 3% in the money. The joint fit
-/// considers all listed quotes, subject to the usual quality filters.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-pub enum QuoteSelection {
-    /// Choose from the chain's [`ContractSpec`] on each fit.
-    #[default]
-    ContractDefault,
-    /// Consider both ITM and OTM quotes, subject to the usual quality filters.
-    All,
-    /// Use calls at or above the forward and puts below the forward.
-    ///
-    /// For American options, the joint fit retains both legs of executable
-    /// parity pairs and all OTM quotes, excluding unpaired ITM quotes based
-    /// on the initial forward. Scoring and reported strike ranges use only
-    /// quotes that are OTM at the fitted forward.
-    OtmOnly,
-}
-
-impl QuoteSelection {
-    fn resolve(self, spec: ContractSpec) -> Result<ResolvedQuoteSelection> {
-        Ok(match self {
-            Self::ContractDefault if spec.is_futures() || spec.is_inverse() => {
-                ResolvedQuoteSelection::OtmOnly
-            }
-            Self::All if spec.is_inverse() => bail!(UnfoldError::invalid_input(
-                "QuoteSelection::All is invalid for inverse settlement. Use ContractDefault or OtmOnly."
-            )),
-            Self::ContractDefault | Self::All => ResolvedQuoteSelection::All,
-            Self::OtmOnly => ResolvedQuoteSelection::OtmOnly,
-        })
-    }
-}
-
-/// Only concrete selections reach the solver and the fitted surface.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub(crate) enum ResolvedQuoteSelection {
-    All,
-    OtmOnly,
-}
-
-impl ResolvedQuoteSelection {
-    pub(crate) fn includes(self, kind: OptionKind, moneyness: f64) -> bool {
-        self == Self::All || kind.is_otm(moneyness)
-    }
-}
 
 /// Settings shared by [`unfold_with`] and [`Engine`].
 ///
@@ -164,7 +100,7 @@ impl Default for FitConfig {
 
 impl FitConfig {
     /// Check the carry, exercise and spline settings. Compatibility with the chain's
-    /// [`ContractSpec`] is checked when fitting.
+    /// [`ContractSpec`](crate::ContractSpec) is checked when fitting.
     pub fn validate(&self) -> Result<()> {
         self.american.validate()?;
         self.carry.validate()?;
@@ -348,8 +284,9 @@ impl Engine {
     /// (within `1e-12` years) applies only when both labels are absent. Unmatched
     /// futures receive no anchor penalty.
     ///
-    /// Requires a positive [`SplineConfig::anchor_weight`] and matching [`ContractSpec`].
-    /// The caller must supply a surface for the same underlying.
+    /// Requires a positive [`SplineConfig::anchor_weight`] and matching
+    /// [`ContractSpec`](crate::ContractSpec). The caller must supply a surface for the same
+    /// underlying.
     pub fn fit_anchored(&self, chain: &OptionChain, anchor: &Surface) -> Result<Fit> {
         if self.config.spline.anchor_weight == 0.0 {
             bail!(UnfoldError::invalid_input(

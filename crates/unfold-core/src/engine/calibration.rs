@@ -17,12 +17,12 @@
 use std::time::Instant;
 
 use crate::american::TerminalPrices;
+use crate::carry::SolverStatus;
 use crate::carry::estimate_carry;
 use crate::chain::PreparedChain;
+use crate::chain::QuoteSelection;
+use crate::chain::ResolvedQuoteSelection;
 use crate::engine::FitConfig;
-use crate::engine::QuoteSelection;
-use crate::engine::ResolvedQuoteSelection;
-use crate::engine::SolverStatus;
 use crate::engine::Timing;
 use crate::error::Result;
 use crate::error::ResultContextExt;
