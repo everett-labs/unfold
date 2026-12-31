@@ -29,7 +29,7 @@ Or add the dependency to `Cargo.toml`.
 
 ```toml
 [dependencies]
-unfold-core = "0.4"
+unfold-core = "0.5"
 ```
 
 ## Quick start
