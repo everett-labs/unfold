@@ -569,7 +569,7 @@ impl CarryCurve {
                 }
                 continue;
             }
-            let seed = estimate_carry(&chain.delivery_block(indices), cfg)?;
+            let seed = estimate_carry(&chain.delivery_block(group), cfg)?;
             for (i, &j) in indices.iter().enumerate() {
                 slots[j] = Some((seed.f[i], seed.d[i], seed.a[i], seed.sources[i]));
             }

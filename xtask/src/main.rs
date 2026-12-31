@@ -12,6 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+mod asserts;
 mod docs;
 mod fuzz;
 mod prop;
@@ -96,6 +97,7 @@ struct CommandLint {
 impl CommandLint {
     fn run(self) {
         docs::check();
+        asserts::check().expect("failed to read production sources");
         run_command(make_clippy_cmd(self.fix));
         run_command(make_format_cmd(self.fix));
         run_command(make_taplo_cmd(self.fix));

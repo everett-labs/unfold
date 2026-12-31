@@ -21,7 +21,9 @@ pub(crate) mod snapshot;
 use std::sync::OnceLock;
 
 use super::Curve;
+use super::ExpirySpline;
 use super::SplineSolution;
+use super::quotes;
 use crate::black::implied_s_from_normalized_call;
 use crate::black::implied_vol_from_normalized_call;
 use crate::carry::CarryCurve;
@@ -56,13 +58,11 @@ pub struct Surface {
     spec: ContractSpec,
     quote_selection: Vec<ResolvedQuoteSelection>,
     pub(crate) default_min_tree_steps: usize,
-    curves: Vec<Curve>,
-    widths: Vec<f64>,
-    pub(crate) quoted_strike_ranges: Vec<Option<(f64, f64)>>,
+    slices: Vec<ExpirySpline>,
     solver_tol: f64,
     pub(crate) cumulative: Vec<OnceLock<Cumulative>>,
     /// Interpolate each delivery on its own ATM variance clock.
-    anchor_clocks: Vec<OnceLock<Pchip>>,
+    anchor_clocks: Vec<OnceLock<Option<Pchip>>>,
     tail_delta_l: Vec<f64>,
     tail_delta_r: Vec<f64>,
     tree_clocks: Vec<TreeClock>,
@@ -143,15 +143,10 @@ impl Surface {
         default_min_tree_steps: usize,
         solver_tol: f64,
     ) -> Self {
-        let SplineSolution {
-            curves,
-            widths,
-            quoted_strike_ranges,
-        } = spline;
+        let SplineSolution { slices } = spline;
         let n = carry.maturities().len();
-        assert_eq!(curves.len(), n);
-        assert_eq!(widths.len(), n);
-        assert_eq!(quoted_strike_ranges.len(), n);
+        debug_assert_eq!(slices.len(), n);
+        debug_assert_eq!(quote_selection.len(), n);
         let mut surface = Self {
             refine_exercise: false,
             anchor_clocks: vec![OnceLock::new(); carry.calendar.groups().len()],
@@ -159,9 +154,7 @@ impl Surface {
             spec,
             quote_selection,
             default_min_tree_steps,
-            curves,
-            widths,
-            quoted_strike_ranges,
+            slices,
             solver_tol,
             cumulative: vec![OnceLock::new(); n],
             tail_delta_l: vec![0.0; n],
@@ -184,7 +177,7 @@ impl Surface {
 
     /// Number of distinct fitted maturities.
     pub fn n_expiries(&self) -> usize {
-        self.curves.len()
+        self.slices.len()
     }
 
     /// Times to expiry in years, in the same order as [`Self::expiries`].
@@ -224,13 +217,24 @@ impl Surface {
 
     pub(super) fn into_solution(self) -> SplineSolution {
         SplineSolution {
-            curves: self.curves,
-            widths: self.widths,
-            quoted_strike_ranges: self.quoted_strike_ranges,
+            slices: self.slices,
         }
     }
+
+    pub(super) fn set_listed_ranges(&mut self, listed: &PreparedChain<'_>) {
+        let ranges = quotes::listed_ranges(&self.carry, listed, &self.quote_selection);
+        debug_assert_eq!(self.slices.len(), ranges.len());
+        for (slice, range) in self.slices.iter_mut().zip(ranges) {
+            slice.quoted_strike_range = range;
+        }
+    }
+
+    pub(crate) fn quoted_strike_range(&self, j: usize) -> Option<(f64, f64)> {
+        self.slices[j].quoted_strike_range
+    }
+
     pub(crate) fn curve(&self, j: usize) -> &Curve {
-        &self.curves[j]
+        &self.slices[j].curve
     }
 
     /// Resolve normalized prices before premium scaling or tail integration.
@@ -244,7 +248,7 @@ impl Surface {
     }
 
     fn reference_iv(&self, j: usize) -> f64 {
-        self.widths[j] / self.maturities()[j].sqrt()
+        self.slices[j].width / self.maturities()[j].sqrt()
     }
 
     /// The anchor interpolates in increasing ATM variance. If inversion
@@ -268,7 +272,7 @@ impl Surface {
             let value = if s.is_finite() {
                 s * s
             } else {
-                self.widths[j].powi(2)
+                self.slices[j].width.powi(2)
             };
             *previous = Some(match *previous {
                 Some(last) if value <= last => last + 1e-9,
@@ -421,19 +425,24 @@ impl Surface {
         }
     }
 
-    fn variance_clock(&self, indices: &[usize], variances: Vec<f64>) -> Pchip {
-        Pchip::new(
-            indices.iter().map(|&j| self.maturities()[j]).collect(),
-            variances,
-        )
+    fn variance_clock(&self, indices: &[usize], variances: &[f64]) -> Option<Pchip> {
+        debug_assert_eq!(indices.len(), variances.len());
+        let times = indices.iter().map(|&j| self.maturities()[j]);
+        Pchip::try_new(times.zip(variances.iter().copied()))
     }
 
     pub(crate) fn variance_weight(&self, id: DeliveryGroupId, lo: usize, hi: usize, t: f64) -> f64 {
         let group = self.carry.calendar.group(id).expiries();
-        let clock = self.anchor_clocks[id.index()].get_or_init(|| {
+        debug_assert!(lo < hi && hi < group.len());
+        let Some(clock) = self.anchor_clocks[id.index()].get_or_init(|| {
             let variances = self.increasing_atm_variances(group.iter().copied());
-            self.variance_clock(group, variances)
-        });
+            self.variance_clock(group, &variances)
+        }) else {
+            // Extreme spacings can overflow the cubic slopes.
+            let t0 = self.maturities()[group[lo]];
+            let t1 = self.maturities()[group[hi]];
+            return ((t - t0) / (t1 - t0)).clamp(0.0, 1.0);
+        };
         let start = clock.values()[lo];
         let span = clock.values()[hi] - start;
         ((clock.eval(t) - start) / span).clamp(0.0, 1.0)
@@ -532,13 +541,16 @@ impl Surface {
     ) -> Self {
         let input = chain.prepare().unwrap();
         let carry = crate::carry::estimate_carry(&input, &Default::default()).unwrap();
-        let widths = vec![0.2; curves.len()];
+        let slices = curves
+            .into_iter()
+            .map(|curve| ExpirySpline {
+                curve,
+                width: 0.2,
+                quoted_strike_range: None,
+            })
+            .collect();
         Self::new(
-            SplineSolution {
-                quoted_strike_ranges: vec![None; curves.len()],
-                curves,
-                widths,
-            },
+            SplineSolution { slices },
             carry,
             chain.spec,
             vec![ResolvedQuoteSelection::All; input.expiries.len()],
@@ -554,6 +566,23 @@ mod tests {
     use super::super::Qp;
     use super::*;
     use crate::test_support::load_fixture;
+
+    #[test]
+    fn overflowing_variance_slopes_use_clamped_calendar_time() {
+        let mut chain = load_fixture("syn_american_discrete_div");
+        chain.expiries.truncate(2);
+        let basis = Basis::new(&mut Qp::default(), vec![0.5, 0.8, 1., 1.2, 1.5], 3., 5.);
+        let curves = [0.01, 0.05].map(|c| basis.solve(&[0.001, c, 0.002]));
+        let mut surface = Surface::from_test_curves(&chain, curves.into(), 1e-9);
+        // Force an overflowing secant without changing the fitted variances.
+        let step = f64::from_bits(1);
+        surface.carry.times = vec![step, 5. * step];
+        let id = surface.carry.calendar.group_of(0).id();
+        let weight = |t| surface.variance_weight(id, 0, 1, t);
+        assert_eq!(weight(2. * step), 0.25);
+        assert_eq!(weight(0.), 0.);
+        assert_eq!(weight(6. * step), 1.);
+    }
 
     #[test]
     fn shifting_tree_variance_preserves_spline_prices() {
@@ -573,7 +602,7 @@ mod tests {
         approx::assert_abs_diff_eq!(vars, expected.as_slice(), epsilon = 1e-10);
         let solution = shifted.into_solution();
         for (j, c) in controls.iter().enumerate() {
-            let curve = &solution.curves[j];
+            let curve = &solution.slices[j].curve;
             let probe = Basis::probe_like(&mut Qp::default(), curve);
             for x in [0.4, 0.9, 1., 1.7] {
                 let price = basis.call(x).eval(c);

@@ -149,23 +149,30 @@ impl SplineConfig {
     }
 }
 
+#[derive(Debug, Clone)]
+struct ExpirySpline {
+    curve: Curve,
+    width: f64,
+    quoted_strike_range: Option<(f64, f64)>,
+}
+
 pub(crate) struct SplineSolution {
-    curves: Vec<Curve>,
-    widths: Vec<f64>,
-    quoted_strike_ranges: Vec<Option<(f64, f64)>>,
+    slices: Vec<ExpirySpline>,
 }
 
 impl SplineSolution {
     fn new(curves: Vec<Curve>, observations: &[ExpiryObservations]) -> Self {
-        let (widths, quoted_strike_ranges) = observations
-            .iter()
-            .map(|expiry| (expiry.width, expiry.quoted_strike_range))
-            .unzip();
-        Self {
-            curves,
-            widths,
-            quoted_strike_ranges,
-        }
+        debug_assert_eq!(curves.len(), observations.len());
+        let slices = curves
+            .into_iter()
+            .zip(observations)
+            .map(|(curve, expiry)| ExpirySpline {
+                curve,
+                width: expiry.width,
+                quoted_strike_range: expiry.quoted_strike_range,
+            })
+            .collect();
+        Self { slices }
     }
 }
 
@@ -251,13 +258,7 @@ impl<'a> Probe<'a> {
             .collect::<Vec<_>>();
         let mut grids = vec![None; obs.len()];
         for delivery in chain.calendar.groups() {
-            for member in DeliveryGrid::build(
-                chain,
-                delivery.slice(&obs),
-                delivery.slice(&ticks),
-                cfg,
-                carry,
-            )? {
+            for member in DeliveryGrid::build(chain, delivery.slice(&obs), &ticks, cfg, carry)? {
                 let (index, grid, tick) = member?;
                 grids[index] = Some((grid, tick));
             }

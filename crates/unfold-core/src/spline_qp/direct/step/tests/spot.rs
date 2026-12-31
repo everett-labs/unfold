@@ -550,7 +550,9 @@ fn inverted_middle(reference: &Surface, chain: &PreparedChain<'_>) -> Result<Sur
     // Equal normalized smiles leave no cushion when the middle forward drops.
     raw.forward[1] -= 4.;
     let mut solution = reference.clone().into_solution();
-    solution.curves.fill(reference.curve(1).clone());
+    for slice in &mut solution.slices {
+        slice.curve = reference.curve(1).clone();
+    }
     Ok(make(solution, raw.trial(base, chain)?))
 }
 
@@ -695,7 +697,7 @@ fn shrinking_put_inversion_moves_carry_only_on_repeat() -> Result<()> {
     }
     let chain = input.prepare()?;
     let mut solution = reference.clone().into_solution();
-    solution.curves[0] = reference.curve(1).clone();
+    solution.slices[0].curve = reference.curve(1).clone();
     let mut raw = DecodedCarry::from_curve(reference.carry());
     raw.forward[0] -= 4.;
     let current = make(solution, raw.trial(reference.carry(), &chain)?);
@@ -758,7 +760,7 @@ fn fixed_strike_cuts_clears_uncertified_put_inversions_within_budget() -> Result
     let mut solution = reference.clone().into_solution();
     // Inflate expiry 0 to expiry 1's curve and shift expiry 0 forward down so
     // the initial iterate has put calendar inversions at K = 110, 115, 120.
-    solution.curves[0] = reference.curve(1).clone();
+    solution.slices[0].curve = reference.curve(1).clone();
     let mut raw = DecodedCarry::from_curve(base);
     raw.forward[0] -= 0.4;
     let current = make(solution, raw.trial(base, &chain)?);
@@ -924,7 +926,7 @@ fn verified_moves_include_unselected_premium_and_finer_tick_price() -> Result<()
         assert!(opposite > premium(Put)?);
 
         let mut sol = reference.clone().into_solution();
-        sol.curves[1] = reference.curve(2).clone();
+        sol.slices[1].curve = reference.curve(2).clone();
         let smile = make(sol, reference.carry().clone());
         let after = smile.expiry(1).unwrap().pricer();
         let change =
@@ -1217,7 +1219,7 @@ fn acceleration_rejects_only_the_candidate_with_a_listed_inversion() -> Result<(
     // F0. The last two expiries always share K=100. Only the second book
     // also lists the vulnerable K=110 on the first two expiries.
     let mut solution = reference.clone().into_solution();
-    solution.curves[0] = reference.curve(1).clone();
+    solution.slices[0].curve = reference.curve(1).clone();
     let target = make(solution, base.clone());
     for shared in [false, true] {
         let mut input = input.clone();

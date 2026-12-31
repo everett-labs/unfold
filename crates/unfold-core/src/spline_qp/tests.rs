@@ -17,6 +17,7 @@
 use approx::assert_abs_diff_eq;
 use approx::assert_abs_diff_ne;
 
+use super::ExpirySpline;
 use super::SplineSolution;
 use super::coupled_cut;
 use super::qp::Qp;
@@ -323,9 +324,13 @@ fn slightly_inverted_anchor() -> crate::Result<Surface> {
     }
     Ok(Surface::new(
         SplineSolution {
-            curves: vec![first, second],
-            widths: vec![0.1, 0.1],
-            quoted_strike_ranges: vec![None; 2],
+            slices: [first, second]
+                .map(|curve| ExpirySpline {
+                    curve,
+                    width: 0.1,
+                    quoted_strike_range: None,
+                })
+                .into(),
         },
         fit.carry().clone(),
         fit.spec(),

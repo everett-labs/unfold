@@ -110,6 +110,8 @@
 //! | Recheck an existing surface | [`audit_surface`], [`score_quotes`] |
 //! | Locate affected inputs | [`UnfoldError::expiry_indices`] |
 
+#![cfg_attr(not(test), deny(clippy::panic, clippy::todo, clippy::unimplemented))]
+
 mod american;
 mod audit;
 mod black;

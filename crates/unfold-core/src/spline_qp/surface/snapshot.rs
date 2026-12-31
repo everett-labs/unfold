@@ -26,6 +26,7 @@ use serde::Serializer;
 use serde::ser::Error;
 
 use super::Curve;
+use super::ExpirySpline;
 use super::SplineSolution;
 use super::Surface;
 use crate::CarryCurve;
@@ -230,7 +231,7 @@ impl ExpirySnapshot {
         })
     }
 
-    fn into_curve(self) -> Result<Curve> {
+    fn into_spline(self) -> Result<ExpirySpline> {
         let invalid_range = |(lo, hi): (f64, f64)| !(lo > 0. && lo <= hi && hi.is_finite());
         if !valid_width(self.width) || self.quoted_strike_range.is_some_and(invalid_range) {
             bail!(UnfoldError::invalid_input("invalid width or range"));
@@ -262,7 +263,11 @@ impl ExpirySnapshot {
         if !curve.pieces.iter().flatten().all(|x| x.is_finite()) {
             bail!(UnfoldError::invalid_input("non-finite spline coefficients"));
         }
-        Ok(curve)
+        Ok(ExpirySpline {
+            curve,
+            width: self.width,
+            quoted_strike_range: self.quoted_strike_range,
+        })
     }
 }
 
@@ -271,10 +276,11 @@ impl From<&Surface> for SurfaceSnapshot {
         let carry = surface.carry();
         let linear = !surface.spec.is_inverse();
         let expiries = surface
-            .curves
+            .slices
             .iter()
             .enumerate()
-            .map(|(j, curve)| {
+            .map(|(j, slice)| {
+                let curve = &slice.curve;
                 let (left_tail_alpha, right_tail_lambda) = curve.tails();
                 ExpirySnapshot {
                     maturity: carry.times[j],
@@ -288,8 +294,8 @@ impl From<&Surface> for SurfaceSnapshot {
                     dividend_pv_step: carry.dividend_pv_steps().map(|steps| steps[j]),
                     dividend_ex_time: carry.dividend_ex_time(j),
                     carry_source: carry.sources()[j].into(),
-                    width: surface.widths[j],
-                    quoted_strike_range: surface.quoted_strike_ranges[j],
+                    width: slice.width,
+                    quoted_strike_range: slice.quoted_strike_range,
                     breakpoints: curve.breaks().to_vec(),
                     left_tail_alpha,
                     right_tail_lambda,
@@ -371,14 +377,11 @@ impl TryFrom<SurfaceSnapshot> for Surface {
         let expiries = snapshot.expiries;
         let carry = CarryCurve::from_snapshot(spec, snapshot.spot, &expiries)?;
         let selection = expiries.iter().map(|e| e.quote_selection).collect();
-        let widths = expiries.iter().map(|e| e.width).collect();
-        let quoted_strike_ranges = expiries.iter().map(|e| e.quoted_strike_range).collect();
-        let curves = expiries.into_iter().map(ExpirySnapshot::into_curve);
-        let spline = SplineSolution {
-            curves: curves.collect::<Result<_>>()?,
-            widths,
-            quoted_strike_ranges,
-        };
+        let slices = expiries
+            .into_iter()
+            .map(ExpirySnapshot::into_spline)
+            .collect::<Result<_>>()?;
+        let spline = SplineSolution { slices };
         let mut surface = Self::new(spline, carry, spec, selection, steps, snapshot.solver_tol);
         surface.refine_exercise = spec.is_american();
         surface.validate_curves()?;
@@ -465,7 +468,7 @@ impl Surface {
             let clock = self.increasing_atm_variances(indices.iter().copied());
             if !clock.iter().all(|v| v.is_finite())
                 || !clock.windows(2).all(|p| p[0] < p[1])
-                || (indices.len() > 1 && !self.variance_clock(indices, clock).is_finite())
+                || (indices.len() > 1 && self.variance_clock(indices, &clock).is_none())
             {
                 bail!(UnfoldError::invalid_input("invalid variance clock"));
             }

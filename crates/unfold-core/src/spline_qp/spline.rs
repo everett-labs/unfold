@@ -132,10 +132,10 @@ impl Basis {
         margin: f64,
     ) -> Self {
         let n = knots.len();
-        assert!(n >= 5 && knots[0] > 0. && knots.windows(2).all(|p| p[0] < p[1]));
-        assert!(power > 1. && rate > 0.);
+        debug_assert!(n >= 5 && knots[0] > 0. && knots.windows(2).all(|p| p[0] < p[1]));
+        debug_assert!(power > 1. && rate > 0.);
         let (l, r) = (knots[0], knots[n - 1]);
-        assert!(l < 1. && 1. < r);
+        debug_assert!(l < 1. && 1. < r);
         let axis = Axis::new(&knots, power, rate);
 
         // The probe stays in normalized prices with unscaled shape rows.
