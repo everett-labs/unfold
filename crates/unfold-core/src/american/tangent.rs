@@ -34,6 +34,7 @@ use crate::american::grid::group_dividends;
 use crate::american::rollback::MAX_VOL;
 use crate::american::rollback::MIN_PROB;
 use crate::american::rollback::MIN_VOL;
+use crate::american::rollback::overflows_spot_scale;
 use crate::american::rollback::taper_threshold;
 use crate::american::tangent::adjoint::Original;
 use crate::american::tangent::adjoint::Point;
@@ -781,6 +782,12 @@ impl TangentLattice {
         let down = one / up;
 
         let last = grid.steps.len() - 1;
+        let anchor = self.escrowed_spot.value.max(strike);
+        if !up.value.is_finite() || overflows_spot_scale(anchor, last as f64, jump.value) {
+            exn::bail!(crate::UnfoldError::solver_failure(
+                "American tangent lattice spot overflow"
+            ));
+        }
         let terminal = &self.steps[last].node;
         let cash = terminal.cash(kind);
         let discount = terminal.discount;

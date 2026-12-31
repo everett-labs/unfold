@@ -1101,3 +1101,22 @@ fn rejects_tree_sizes_with_unrepresentable_triangular_storage() {
         assert!(validate_trace(steps).is_err());
     }
 }
+
+#[test]
+fn overflowing_tangent_lattice_returns_solver_failure() {
+    let maturity = 5.0_f64;
+    let discount = (-0.05 * maturity).exp();
+    let carry = delivery_carry(100.0, [maturity], [discount]);
+    let ok = build_tangent(&carry, 0, None, 200);
+    let black = black_price(Put, 100.0, 100.0, maturity, 5.0, discount);
+    let good = ok
+        .price(Put, 100.0, 5.0, black)
+        .expect("moderate steps stay finite");
+    assert!(good.price.is_finite() && good.gradient.volatility.is_finite());
+
+    let overflowing = build_tangent(&carry, 0, None, 4_096);
+    let err = overflowing
+        .price(Put, 100.0, 5.0, black)
+        .expect_err("overflowing tangent spots must fail cleanly");
+    assert_eq!(err.kind(), crate::ErrorKind::SolverFailure, "{err}");
+}

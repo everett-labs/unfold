@@ -33,6 +33,7 @@ use unfold_core::OptionKind::Call;
 use unfold_core::OptionKind::Put;
 use unfold_core::PremiumStyle::Upfront;
 use unfold_core::Quote;
+use unfold_core::RatePoint;
 use unfold_core::Result;
 use unfold_core::Surface;
 use unfold_core::audit_surface;
@@ -431,5 +432,86 @@ fn volatility_queries_distinguish_invalid_strikes_from_unavailable_iv() -> Resul
     assert!(expiry.iv_smoothed(far)?.is_finite());
     assert_eq!(expiry.iv(far)?, None);
     assert_eq!(expiry.total_variance(far)?, None);
+    Ok(())
+}
+
+#[test]
+fn negative_zero_strike_matches_positive_zero_on_american_dividend_chains() -> Result<()> {
+    let surface = unfold(&load_fixture("syn_american_discrete_div"))?.surface;
+    for expiry in surface.expiries() {
+        let pricer = expiry.pricer();
+        let norm = pricer.normalized();
+        for kind in [Call, Put] {
+            assert_eq!(pricer.price(kind, -0.0)?, pricer.price(kind, 0.0)?);
+            assert_eq!(
+                pricer.european_price(kind, -0.0)?,
+                pricer.european_price(kind, 0.0)?
+            );
+            assert_eq!(
+                pricer.early_exercise_premium(kind, -0.0)?,
+                pricer.early_exercise_premium(kind, 0.0)?
+            );
+            assert_eq!(norm.price(kind, -0.0)?, norm.price(kind, 0.0)?);
+            assert!(pricer.price(kind, -0.0)?.is_finite());
+        }
+        assert_eq!(
+            pricer.prices(&[(Call, -0.0), (Put, -0.0)])?,
+            pricer.prices(&[(Call, 0.0), (Put, 0.0)])?
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn american_pricer_preserves_exercise_premium_at_max_tree_steps() -> Result<()> {
+    // At forward = 1e270 (ln(F) ~ 621.7), T = 1.0, sigma = 1.5:
+    // - 200 steps stays well below f64::MAX (621.7 + 199 * 1.5 / sqrt(200) ~ 642.8 < 709.78),
+    // - 4096 steps overflows f64::MAX on an unscaled lattice (621.7 + 4081 * 1.5 / 64 ~ 717.3 >
+    //   709.78).
+    // Scaled rollback must preserve the full American early-exercise premium for both calls and
+    // puts.
+    let maturity = 1.0_f64;
+    let rate = 0.05_f64;
+    let forward = 1e270_f64;
+    let discount = (-rate * maturity).exp();
+    let sigma = 1.5_f64;
+    let w = sigma * sigma * maturity;
+    let mut quotes = Vec::new();
+    for m in [0.6, 0.8, 1.0, 1.25, 1.6] {
+        let k = m * forward;
+        let c = discount * forward * reference_call(m, w);
+        let p = c + discount * (k - forward);
+        quotes.push(Quote::call(k, c, c * 1.04));
+        quotes.push(Quote::put(k, p, p * 1.04));
+    }
+    let mut slice = ExpiryQuotes::new(maturity, quotes);
+    slice.public_forward = Some(forward);
+    let mut chain = OptionChain::new(
+        ContractSpec::linear_futures(American, Upfront),
+        forward * 1e-4,
+        vec![slice],
+    );
+    chain.rate_curve = vec![RatePoint::new(maturity, rate)];
+    let surface = unfold(&chain)?.surface;
+    let expiry = surface.expiry(0).expect("fitted expiry");
+    let fitted_sigma = expiry.iv_smoothed(forward)?;
+    assert!(
+        forward.ln() + 4_081.0 * fitted_sigma.min(5.0) * (maturity / 4_096.0).sqrt() > 710.0,
+        "expected unscaled f64::MAX overflow at 4096 steps, got sigma={fitted_sigma}"
+    );
+    let reference = expiry.pricer().with_min_tree_steps(200)?;
+    let max_steps = expiry.pricer().with_min_tree_steps(4_096)?;
+    for kind in [Call, Put] {
+        let p_ref = reference.price(kind, forward)?;
+        let p_max = max_steps.price(kind, forward)?;
+        let prem_ref = reference.early_exercise_premium(kind, forward)?;
+        let prem_max = max_steps.early_exercise_premium(kind, forward)?;
+        assert!(p_max.is_finite() && prem_max.is_finite());
+        assert!(
+            prem_ref > 1e-3 * forward && prem_max > 1e-3 * forward,
+            "{kind:?} prem_ref={prem_ref:e} prem_max={prem_max:e}"
+        );
+        assert_abs_diff_eq!(p_max / forward, p_ref / forward, epsilon = 1e-3);
+    }
     Ok(())
 }

@@ -382,3 +382,194 @@ fn refined_tree_smooths_strike_slopes_and_step_parity_across_regimes() {
         }
     }
 }
+
+#[test]
+fn scaled_rollback_matches_unscaled_for_coarse_and_refined_trees() {
+    let cases = [
+        (0.05_f64, 0.02_f64, Some((0.4_f64, 4.0_f64))),
+        (-0.04, 0.0, None),
+    ];
+    for (rate, yield_rate, dividend) in cases {
+        let pv = dividend.map_or(0.0, |(time, amount)| amount * (-rate * time).exp());
+        let inputs = |steps| TreeInputs {
+            underlying: 100.0,
+            forward: (100.0 - pv) * (rate - yield_rate).exp(),
+            maturity: 1.0,
+            rate,
+            yield_rate,
+            dividends: dividend
+                .into_iter()
+                .map(|(time, amount)| CashDividend { time, amount })
+                .collect(),
+            drift: DriftModel::ContinuousSpot,
+            variance_clock: None,
+            steps,
+        };
+        for refined in [false, true] {
+            let tree = if refined {
+                inputs(75).prepare_refined()
+            } else {
+                inputs(75).prepare()
+            };
+            let lattice = tree.lattice.as_ref().expect("non-degenerate lattice");
+            let sigma = 0.35;
+            let jump = (sigma * lattice.variance_dt.sqrt()).max(lattice.min_log_jump);
+            let up = jump.exp();
+            let down = (-jump).exp();
+            for kind in [Call, Put] {
+                for strike in [0.0, 80.0, 100.0, 125.0] {
+                    let unscaled = lattice.rollback(kind, strike, sigma);
+                    let scaled = if refined {
+                        lattice.refined_scaled(kind, strike, sigma, jump, up, down)
+                    } else {
+                        lattice.rollback_scaled(kind, strike, sigma, jump, up, down)
+                    };
+                    assert_abs_diff_eq!(scaled.american, unscaled.american, epsilon = 1e-12);
+                    assert_abs_diff_eq!(scaled.european, unscaled.european, epsilon = 1e-12);
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn scaled_rollback_handles_overflowing_steps_and_infinite_up_factor() {
+    let make = |maturity: f64, steps: usize, refined: bool| {
+        let rate = 0.05;
+        let yield_rate = 0.03;
+        let inputs = TreeInputs {
+            underlying: 100.0,
+            forward: 100.0 * ((rate - yield_rate) * maturity).exp(),
+            maturity,
+            rate,
+            yield_rate,
+            dividends: vec![],
+            drift: DriftModel::ContinuousSpot,
+            variance_clock: None,
+            steps,
+        };
+        if refined {
+            inputs.prepare_refined()
+        } else {
+            inputs.prepare()
+        }
+    };
+
+    // At T = 5, sigma = 5, steps = 4096, exp(4095 * 5 * sqrt(5/4096)) overflows f64::MAX.
+    for refined in [false, true] {
+        let fine = make(5.0, 4_096, refined);
+        let reference = make(5.0, 200, refined);
+        for (kind, strike) in [(Put, 100.0), (Call, 100.0)] {
+            let p_fine = fine.price(kind, strike, 5.0);
+            let p_ref = reference.price(kind, strike, 5.0);
+            assert!(
+                p_fine.american.is_finite() && p_fine.european.is_finite(),
+                "refined={refined} {kind:?} got non-finite prices"
+            );
+            assert!(
+                p_fine.premium().value() > 0.5,
+                "refined={refined} {kind:?} early-exercise premium collapsed: {}",
+                p_fine.premium().value()
+            );
+            assert_abs_diff_eq!(p_fine.american, p_ref.american, epsilon = 0.25);
+        }
+    }
+
+    // Intermediate large-jump regimes (jump in ~30..36 at T=4000..5000, steps=100)
+    // must stay scaled across the join so fine-step MIN_PROB clamping and cubic
+    // r^8 * v[j] never explode or overflow call/put prices.
+    for (maturity, steps) in [(4_000.0, 100), (5_000.0, 100)] {
+        let rate = 0.05;
+        for refined in [false, true] {
+            let inputs = TreeInputs {
+                underlying: 100.0,
+                forward: 100.0,
+                maturity,
+                rate,
+                yield_rate: rate,
+                dividends: vec![],
+                drift: DriftModel::ContinuousSpot,
+                variance_clock: None,
+                steps,
+            };
+            let tree = if refined {
+                inputs.prepare_refined()
+            } else {
+                inputs.prepare()
+            };
+            for (kind, strike) in [(Put, 100.0), (Call, 100.0)] {
+                let price = tree.price(kind, strike, 5.0);
+                assert!(
+                    price.american.is_finite()
+                        && price.european.is_finite()
+                        && price.american >= price.european
+                        && price.american <= 100.0 + 1e-9,
+                    "T={maturity} steps={steps} refined={refined} {kind:?}: american={} european={}",
+                    price.american,
+                    price.european
+                );
+            }
+        }
+        // Also test non-zero drift (r != q) where forward stays finite (q = 0.0499).
+        let inputs = TreeInputs {
+            underlying: 100.0,
+            forward: 100.0 * ((rate - 0.0499) * maturity).exp(),
+            maturity,
+            rate,
+            yield_rate: 0.0499,
+            dividends: vec![],
+            drift: DriftModel::ContinuousSpot,
+            variance_clock: None,
+            steps,
+        };
+        let tree = inputs.prepare_refined();
+        let price = tree.price(Call, 100.0, 5.0);
+        assert!(
+            price.american.is_finite() && price.american <= 100.0 + 1e-9,
+            "drift T={maturity} steps={steps} Call: american={}",
+            price.american
+        );
+    }
+
+    // Even when a single step jump exceeds ln(f64::MAX) (up = +inf), scaled rollback stays finite.
+    for refined in [false, true] {
+        let maturity = 2e6;
+        let rate = 1e-6;
+        let inputs = TreeInputs {
+            underlying: 100.0,
+            forward: 100.0,
+            maturity,
+            rate,
+            yield_rate: rate,
+            dividends: vec![],
+            drift: DriftModel::ContinuousSpot,
+            variance_clock: None,
+            steps: 75,
+        };
+        let extreme = if refined {
+            inputs.prepare_refined()
+        } else {
+            inputs.prepare()
+        };
+        for (kind, strike) in [(Put, 100.0), (Call, 100.0)] {
+            let price = extreme.price(kind, strike, 5.0);
+            assert!(
+                price.american.is_finite()
+                    && price.european.is_finite()
+                    && price.american >= price.european
+                    && price.american <= 100.0 + 1e-9,
+                "refined={refined} {kind:?} extreme maturity failed: american={} european={}",
+                price.american,
+                price.european
+            );
+        }
+    }
+
+    // Extreme strike (anchor >> s0) must not overflow unscaling or cubic refinement.
+    let extreme_strike = make(1.0, 75, true);
+    let huge_k = 1e306;
+    let put = extreme_strike.price(Put, huge_k, 0.25);
+    let call = extreme_strike.price(Call, huge_k, 0.25);
+    assert!(put.american.is_finite() && put.american >= huge_k - 100.0);
+    assert!(call.american.is_finite() && call.american >= 0.0 && call.american <= 100.0);
+}

@@ -237,7 +237,7 @@ impl<'a> Pricer<'a> {
             Coordinate::Price => Ratio::from_strike(strike, self.expiry.forward()),
             Coordinate::Normalized => {
                 non_negative("K / F", strike)?;
-                Ok(Ratio(strike))
+                Ok(Ratio(if strike == 0.0 { 0.0 } else { strike }))
             }
             Coordinate::LogMoneyness => {
                 let x = strike.exp();
@@ -296,9 +296,9 @@ impl<'a> Pricer<'a> {
         let forward = self.expiry.forward();
         // The tree, dividends and intrinsic-value floor all use contract units.
         let (strike, scale) = match coordinate {
-            Coordinate::Price => (strike, 1.0),
+            Coordinate::Price => (if strike == 0.0 { 0.0 } else { strike }, 1.0),
             _ => {
-                let k = x.0 * forward;
+                let k = if x.0 == 0.0 { 0.0 } else { x.0 * forward };
                 if x.0 > 0.0 {
                     positive("American tree strike", k)?;
                 }
