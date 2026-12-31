@@ -206,6 +206,12 @@ pub(crate) fn normalized_vega_sigma(x: f64, w: f64, t: f64) -> f64 {
     t.sqrt() * norm_pdf(terms.d1)
 }
 
+/// Compute σ²T even when σ² alone overflows or underflows.
+#[inline]
+pub(crate) fn total_variance(sigma: f64, t: f64) -> f64 {
+    scaled_product(&[sigma, sigma, t], &[])
+}
+
 /// Black-76 price in contract units.
 #[inline]
 pub(crate) fn black_price(
@@ -216,13 +222,14 @@ pub(crate) fn black_price(
     sigma: f64,
     discount: f64,
 ) -> f64 {
-    let normalized = normalized_price(kind, strike / forward, sigma * sigma * t);
+    let normalized = normalized_price(kind, strike / forward, total_variance(sigma, t));
     discount * forward * normalized
 }
 
 /// Invert a normalized call to s = σ√T. Allow rounding at intrinsic value.
 /// Return NaN outside the usable price range or too close to the upper bound.
-fn implied_s_from_normalized_call(x: f64, c: f64) -> f64 {
+pub(crate) fn implied_s_from_normalized_call(x: f64, c: NormalizedCall) -> f64 {
+    let c = c.value();
     if !(x.is_finite() && c.is_finite()) || x <= 0.0 {
         return f64::NAN;
     }
@@ -308,7 +315,7 @@ pub(crate) fn implied_vol_from_normalized_call(x: f64, c: NormalizedCall, t: f64
     if t <= 0.0 {
         return f64::NAN;
     }
-    implied_s_from_normalized_call(x, c.value()) / t.sqrt()
+    implied_s_from_normalized_call(x, c) / t.sqrt()
 }
 
 // Keep the ordinary arithmetic path for typical scales. If an intermediate

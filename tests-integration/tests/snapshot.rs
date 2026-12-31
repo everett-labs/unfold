@@ -630,12 +630,22 @@ fn finite_inputs_must_also_produce_usable_interpolation() {
         assert_eq!(near.prepaid_forward, Some(near.forward));
     }
 
-    // Inverse carry has no discount rate that could independently overflow.
+    // With no discount rate in inverse carry, the variance clock must remain
+    // usable even when the first expiry's annualized variance overflows.
     let mut inverse = wire(load_fixture("syn_crypto_inverse_pure"));
-    inverse["expiries"][0]["maturity"] = json!(1e-320);
-    reject(&inverse);
-    inverse["expiries"][0]["maturity"] = json!(1e-200);
-    restore(&inverse).unwrap();
+    for t in [1e-320, 1e-200] {
+        inverse["expiries"][0]["maturity"] = json!(t);
+        let surface = restore(&inverse).unwrap();
+        let times = surface.maturities();
+        let mid = surface
+            .interpolate_expiry(times[0].midpoint(times[1]))
+            .unwrap();
+        let w = mid.atm_total_variance().unwrap();
+        assert!(
+            w.is_some_and(|v| v.is_finite() && v > 0.),
+            "first maturity = {t:e}, midpoint ATM variance = {w:?}"
+        );
+    }
 }
 
 #[test]

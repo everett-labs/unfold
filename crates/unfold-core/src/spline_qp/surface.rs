@@ -22,6 +22,7 @@ use std::sync::OnceLock;
 
 use super::Curve;
 use super::SplineSolution;
+use crate::black::implied_s_from_normalized_call;
 use crate::black::implied_vol_from_normalized_call;
 use crate::carry::CarryCurve;
 use crate::chain::ContractSpec;
@@ -259,14 +260,13 @@ impl Surface {
         origin: Option<f64>,
     ) -> impl Iterator<Item = f64> {
         indices.scan(origin, move |previous, j| {
-            let t = self.maturities()[j];
             let call = match shift {
                 Some((i, shifted)) if j == i => shifted,
                 _ => self.curve(j).normalized_call(1.0),
             };
-            let iv = implied_vol_from_normalized_call(1.0, call, t);
-            let value = if iv.is_finite() {
-                iv * iv * t
+            let s = implied_s_from_normalized_call(1.0, call);
+            let value = if s.is_finite() {
+                s * s
             } else {
                 self.widths[j].powi(2)
             };

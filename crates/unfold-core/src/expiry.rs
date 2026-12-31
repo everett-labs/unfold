@@ -40,6 +40,7 @@ pub use pricer::Pricer;
 
 use crate::CarryPoint;
 use crate::CarryQuery;
+use crate::black;
 use crate::black::implied_s_from_time_value;
 use crate::carry::CarrySource;
 use crate::chain::OptionKind;
@@ -268,7 +269,7 @@ macro_rules! smile_queries {
         /// Uses the strict European-equivalent [IV](Self::iv), including for American
         /// options. Preserves both the errors and the `Ok(None)` result of [`Self::iv`].
         pub fn total_variance(&self, strike: f64) -> Result<Option<f64>> {
-            Ok(self.iv(strike)?.map(|iv| iv * iv * self.maturity()))
+            Ok(self.iv(strike)?.map(|iv| black::total_variance(iv, self.maturity())))
         }
     };
 }
@@ -411,7 +412,8 @@ impl<'a> Expiry<'a> {
     /// [Total implied variance](Self::total_variance) at the forward strike.
     /// Uses the fitted IV without the adjustments applied for maturity interpolation.
     pub fn atm_total_variance(&self) -> Option<f64> {
-        self.atm_iv().map(|iv| iv * iv * self.maturity())
+        self.atm_iv()
+            .map(|iv| black::total_variance(iv, self.maturity()))
     }
 
     /// European-equivalent IV for a positive strike. At low time value, it blends
@@ -650,7 +652,9 @@ impl<'a> InterpolatedExpiry<'a> {
     /// [Total implied variance](Self::total_variance) at the forward strike.
     /// Uses [`Self::atm_iv`] at the requested maturity, preserving errors and `Ok(None)`.
     pub fn atm_total_variance(&self) -> Result<Option<f64>> {
-        Ok(self.atm_iv()?.map(|iv| iv * iv * self.maturity()))
+        Ok(self
+            .atm_iv()?
+            .map(|iv| black::total_variance(iv, self.maturity())))
     }
 
     /// Terminal distribution in price units.
