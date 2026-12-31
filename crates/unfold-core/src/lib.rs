@@ -131,6 +131,7 @@ mod engine;
 mod error;
 mod expiry;
 mod interpolation;
+mod parallel;
 mod prices;
 mod sparse;
 mod spline_qp;

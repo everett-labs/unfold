@@ -15,10 +15,6 @@
 //! Read-only calibration confidence and structural evidence diagnostics.
 
 use std::collections::BTreeMap;
-use std::panic;
-use std::sync::atomic::AtomicUsize;
-use std::sync::atomic::Ordering;
-use std::thread;
 
 use serde::Deserialize;
 use serde::Serialize;
@@ -35,6 +31,7 @@ use crate::chain::Row;
 use crate::chain::StrikePair;
 use crate::engine::Engine;
 use crate::engine::FitConfig;
+use crate::parallel::map_slice;
 use crate::prices::RawPrice;
 use crate::prices::RawSpread;
 use crate::spline_qp::Surface;
@@ -383,7 +380,7 @@ impl CounterfactualContext<'_> {
             jobs.push(CounterfactualJob::NoPayments);
         }
 
-        let outcomes = run_parallel(&jobs, |job| match *job {
+        let outcomes = map_slice(&jobs, |job| match *job {
             CounterfactualJob::DropStrike {
                 expiry_index,
                 strike,
@@ -493,45 +490,6 @@ impl CounterfactualContext<'_> {
             outcome.level = outcome.level.max(ConfidenceLevel::Unresolved);
         }
     }
-}
-
-fn run_parallel<J: Sync, T: Send>(jobs: &[J], work: impl Fn(&J) -> T + Sync) -> Vec<T> {
-    let count = jobs.len();
-    if count <= 1 || cfg!(target_family = "wasm") {
-        return jobs.iter().map(work).collect();
-    }
-    let workers = thread::available_parallelism()
-        .map_or(1, usize::from)
-        .min(count);
-    if workers <= 1 {
-        return jobs.iter().map(work).collect();
-    }
-    let next_index = AtomicUsize::new(0);
-    let run = || {
-        let mut batch = Vec::new();
-        loop {
-            let idx = next_index.fetch_add(1, Ordering::Relaxed);
-            if idx >= count {
-                return batch;
-            }
-            batch.push((idx, work(&jobs[idx])));
-        }
-    };
-    let mut results = thread::scope(|scope| {
-        let handles = (1..workers)
-            .map_while(|_| thread::Builder::new().spawn_scoped(scope, run).ok())
-            .collect::<Vec<_>>();
-        let mut results = run();
-        for handle in handles {
-            match handle.join() {
-                Ok(batch) => results.extend(batch),
-                Err(payload) => panic::resume_unwind(payload),
-            }
-        }
-        results
-    });
-    results.sort_unstable_by_key(|entry| entry.0);
-    results.into_iter().map(|(_, value)| value).collect()
 }
 
 fn chain_without_strikes(

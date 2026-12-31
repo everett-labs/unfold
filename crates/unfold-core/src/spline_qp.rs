@@ -46,6 +46,8 @@ use crate::error::ResultContextExt;
 use crate::error::UnfoldError;
 use crate::expiry::CalendarPrice;
 use crate::expiry::CalendarPricers;
+use crate::parallel::ScheduleOrder;
+use crate::parallel::map_indices;
 use crate::spline_qp::grid::DeliveryGrid;
 use crate::spline_qp::qp::PredictorPolicy;
 use crate::spline_qp::qp::Qp;
@@ -735,7 +737,7 @@ impl<'a> Probe<'a> {
         // Applying the threshold again to the batches would serialize large
         // calendars on machines with two or three workers.
         let n = self.calendar_batches.len();
-        let checks = PreparedChain::map_indices(n, n, |batch| {
+        let checks = map_indices(n, n, ScheduleOrder::Reverse, |batch| {
             let mut cache = TerminalPrices::default();
             let mut issues = Vec::new();
             'listed: for &job in &self.calendar_batches[batch] {
@@ -767,8 +769,8 @@ impl<'a> Probe<'a> {
                     }
                 }
             }
-            Ok((issues, cache))
-        })?;
+            (issues, cache)
+        });
         let mut cache = TerminalPrices::default();
         let mut issues = Vec::new();
         for (part, prices) in checks {
