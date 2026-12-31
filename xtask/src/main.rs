@@ -17,6 +17,7 @@
 mod docs;
 mod fuzz;
 mod lint;
+mod lint_config;
 mod prop;
 
 use std::process::Command as StdCommand;
@@ -112,6 +113,7 @@ impl CommandLint {
     fn run(self) {
         docs::check();
         lint::check().expect("failed to read production sources");
+        lint_config::check().expect("failed to read lint configuration");
         run_command(make_clippy_cmd(self.fix));
         run_command(make_format_cmd(self.fix));
         run_command(make_taplo_cmd(self.fix));
