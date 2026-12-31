@@ -251,7 +251,15 @@ struct QuoteModel<'a> {
     scale: f64,
 }
 
-impl QuoteModel<'_> {
+impl<'a> QuoteModel<'a> {
+    fn pair_leg(&self) -> PairLeg<'a> {
+        PairLeg {
+            row: self.row,
+            noise: self.noise,
+            weight: self.weight,
+        }
+    }
+
     fn change(&self, value: f64) -> f64 {
         let loss = |price: f64| {
             if let Some(spread) = self.row.raw_spread() {
@@ -293,6 +301,91 @@ impl PairModel {
                 + Self::CENTER * huber(offset / self.noise)
         };
         self.weight * (loss(diff) - loss(self.value))
+    }
+}
+
+#[derive(Clone, Copy)]
+struct PairLeg<'a> {
+    row: &'a ChainRow,
+    noise: f64,
+    weight: f64,
+}
+
+#[derive(Clone, Copy)]
+struct PairInterval<'a> {
+    call: &'a ChainRow,
+    put: &'a ChainRow,
+    call_spread: RawSpread,
+    put_spread: RawSpread,
+    lower: f64,
+    upper: f64,
+    mid: f64,
+    half: f64,
+}
+
+impl<'a> PairInterval<'a> {
+    fn from_rows(call: &'a ChainRow, put: &'a ChainRow) -> Option<Self> {
+        if call.strike != put.strike || call.kind != OptionKind::Call || put.kind != OptionKind::Put
+        {
+            return None;
+        }
+        let (call_spread, put_spread) = (call.raw_spread()?, put.raw_spread()?);
+        let lower = call_spread.bid.value() - put_spread.ask.value();
+        let upper = call_spread.ask.value() - put_spread.bid.value();
+        if lower > upper {
+            return None;
+        }
+        Some(Self {
+            call,
+            put,
+            call_spread,
+            put_spread,
+            lower,
+            upper,
+            mid: lower.midpoint(upper),
+            half: 0.5 * (upper - lower),
+        })
+    }
+
+    fn raw_leg_noises(self) -> (f64, f64) {
+        (
+            self.call.tick.hypot(0.5 * self.call_spread.width()),
+            self.put.tick.hypot(0.5 * self.put_spread.width()),
+        )
+    }
+}
+
+#[derive(Clone, Copy)]
+struct PairTerms {
+    lower: f64,
+    upper: f64,
+    mid: f64,
+    half: f64,
+    noise: f64,
+    weight: f64,
+}
+
+impl PairTerms {
+    fn from_legs(call: PairLeg<'_>, put: PairLeg<'_>) -> Option<Self> {
+        let interval = PairInterval::from_rows(call.row, put.row)?;
+        let noise = call.noise.hypot(put.noise);
+        let spread_factor = 0.1
+            + 0.4
+                * (2. * (call.row.tick + put.row.tick) / (interval.upper - interval.lower))
+                    .min(1.)
+                    .powi(6);
+        let weight = spread_factor * call.weight.min(put.weight);
+        if weight <= 0. {
+            return None;
+        }
+        Some(Self {
+            lower: interval.lower,
+            upper: interval.upper,
+            mid: interval.mid,
+            half: interval.half,
+            noise,
+            weight,
+        })
     }
 }
 
@@ -1445,6 +1538,16 @@ struct LinearQuote<'a> {
     opposite: Option<(OptionKind, f64)>,
 }
 
+impl<'a> LinearQuote<'a> {
+    fn pair_leg(&self) -> PairLeg<'a> {
+        PairLeg {
+            row: self.row,
+            noise: self.noise,
+            weight: self.weight,
+        }
+    }
+}
+
 // Project paired call/put Jacobians perpendicular to their common European
 // smile response to measure the expiry's Fisher information on the discount.
 fn expiry_discount_information(rows: &[LinearQuote<'_>], public_forward_prec: f64) -> (f64, f64) {
@@ -1456,23 +1559,10 @@ fn expiry_discount_information(rows: &[LinearQuote<'_>], public_forward_prec: f6
     let mut information = [0.; 2];
     for w in rows.windows(2) {
         let (a, b) = (&w[0], &w[1]);
-        if a.row.strike != b.row.strike
-            || a.row.kind != OptionKind::Call
-            || b.row.kind != OptionKind::Put
-        {
-            continue;
-        }
-        let (Some(sa), Some(sb)) = (a.row.raw_spread(), b.row.raw_spread()) else {
+        let Some(pair) = PairInterval::from_rows(a.row, b.row) else {
             continue;
         };
-        let lower = sa.bid.value() - sb.ask.value();
-        let upper = sa.ask.value() - sb.bid.value();
-        if lower > upper {
-            continue;
-        }
-        let half = 0.5 * (upper - lower);
-        let pair_weight = a.weight.min(b.weight);
-        if pair_weight <= 0.0 {
+        if a.weight.min(b.weight) <= 0.0 {
             continue;
         }
         // Parity cancels smile vega, so use raw quote spread/tick uncertainty
@@ -1480,11 +1570,10 @@ fn expiry_discount_information(rows: &[LinearQuote<'_>], public_forward_prec: f6
         // Rely strictly on quote spread/tick precision and local Jacobians
         // (never current-iterate residuals) so freezing the prior on an
         // unconverged pilot iterate cannot attenuate clean tight pairs.
-        let sa_noise = a.row.tick.hypot(0.5 * sa.width());
-        let sb_noise = b.row.tick.hypot(0.5 * sb.width());
+        let (sa_noise, sb_noise) = pair.raw_leg_noises();
         let noise = (b.slope * sa_noise)
             .hypot(a.slope * sb_noise)
-            .max(half * (a.slope + b.slope) * 0.5)
+            .max(pair.half * (a.slope + b.slope) * 0.5)
             .max(1e-12);
         let weight = 1.0 / noise;
         let x = (a.df * b.slope - b.df * a.slope) * weight;
@@ -1517,32 +1606,20 @@ fn expiry_parity_precision(rows: &[LinearQuote<'_>], forward: f64) -> f64 {
     let mut prec = 0.0;
     for w in rows.windows(2) {
         let (a, b) = (&w[0], &w[1]);
-        if a.row.strike != b.row.strike
-            || a.row.kind != OptionKind::Call
-            || b.row.kind != OptionKind::Put
-            || (a.row.strike - forward).abs() > 0.15 * forward
-        {
+        if (a.row.strike - forward).abs() > 0.15 * forward {
             continue;
         }
-        let (Some(sa), Some(sb)) = (a.row.raw_spread(), b.row.raw_spread()) else {
+        let Some(pair) = PairInterval::from_rows(a.row, b.row) else {
             continue;
         };
-        let lower = sa.bid.value() - sb.ask.value();
-        let upper = sa.ask.value() - sb.bid.value();
-        if lower > upper {
-            continue;
-        }
         let pair_weight = a.weight.min(b.weight);
         if pair_weight <= 0.0 {
             continue;
         }
-        let half = 0.5 * (upper - lower);
-        let sa_noise = a.row.tick.hypot(0.5 * sa.width());
-        let sb_noise = b.row.tick.hypot(0.5 * sb.width());
-        let noise = sa_noise.hypot(sb_noise).max(half).max(1e-12);
-        let mid = lower.midpoint(upper);
-        let err = (a.value - b.value - mid).abs();
-        let inv_noise = if err > half + 2.0 * (a.row.tick + b.row.tick) {
+        let (sa_noise, sb_noise) = pair.raw_leg_noises();
+        let noise = sa_noise.hypot(sb_noise).max(pair.half).max(1e-12);
+        let err = (a.value - b.value - pair.mid).abs();
+        let inv_noise = if err > pair.half + 2.0 * (a.row.tick + b.row.tick) {
             pair_weight.sqrt() / noise
         } else {
             1.0 / noise
@@ -2236,33 +2313,21 @@ impl<'a> Step<'a> {
             qp.penalty(self.model.forwards[j].clone() * (1. / unit), 0.01);
             qp.penalty(self.model.discounts[j].clone() * (at.f[j] / unit), 0.0001);
             for w in rows.windows(2) {
-                let (a, b) = (w[0].row, w[1].row);
-                if a.strike != b.strike || a.kind != OptionKind::Call || b.kind != OptionKind::Put {
-                    continue;
-                }
-                let (Some(sa), Some(sb)) = (a.raw_spread(), b.raw_spread()) else {
+                let Some(pair) = PairTerms::from_legs(w[0].pair_leg(), w[1].pair_leg()) else {
                     continue;
                 };
-                let lower = sa.bid.value() - sb.ask.value();
-                let upper = sa.ask.value() - sb.bid.value();
-                if lower > upper {
-                    continue;
-                }
-                let mid = lower.midpoint(upper);
-                let half = 0.5 * (upper - lower);
-                let noise = w[0].noise.hypot(w[1].noise);
-                let weight = (0.1
-                    + 0.4 * (2. * (a.tick + b.tick) / (upper - lower)).min(1.).powi(6))
-                    * w[0].weight.min(w[1].weight);
-                if weight <= 0. {
-                    continue;
-                }
-                let err = w[0].value - w[1].value - mid;
+                let err = w[0].value - w[1].value - pair.mid;
                 let movement = w[0].carry_move.clone() - w[1].carry_move.clone();
-                for (gap, wt) in [(err, PairModel::CENTER), (err - err.clamp(-half, half), 1.)] {
+                for (gap, wt) in [
+                    (err, PairModel::CENTER),
+                    (err - err.clamp(-pair.half, pair.half), 1.),
+                ] {
                     if gap != 0. || wt == PairModel::CENTER {
-                        let row = (movement.clone() + Row::constant(gap)) * (1. / noise);
-                        qp.penalty(row, 0.5 * wt * weight / (gap.abs() / noise).max(1.));
+                        let row = (movement.clone() + Row::constant(gap)) * (1. / pair.noise);
+                        qp.penalty(
+                            row,
+                            0.5 * wt * pair.weight / (gap.abs() / pair.noise).max(1.),
+                        );
                     }
                 }
             }
@@ -2334,36 +2399,25 @@ impl<'a> Step<'a> {
                 }
             }
             for (u, w) in rows.windows(2).enumerate() {
-                let (a, b) = (w[0].row, w[1].row);
-                if a.strike != b.strike || a.kind != OptionKind::Call || b.kind != OptionKind::Put {
+                if w[0].slope == w[1].slope {
                     continue;
                 }
-                let (Some(sa), Some(sb)) = (a.raw_spread(), b.raw_spread()) else {
+                let Some(pair) = PairTerms::from_legs(w[0].pair_leg(), w[1].pair_leg()) else {
                     continue;
                 };
-                let lower = sa.bid.value() - sb.ask.value();
-                let upper = sa.ask.value() - sb.bid.value();
-                if lower > upper || w[0].slope == w[1].slope {
-                    continue;
-                }
-                let mid = lower.midpoint(upper);
-                let noise = w[0].noise.hypot(w[1].noise);
-                let weight = (0.1
-                    + 0.4 * (2. * (a.tick + b.tick) / (upper - lower)).min(1.).powi(6))
-                    * w[0].weight.min(w[1].weight);
-                if weight < 1e-10 {
+                if pair.weight < 1e-10 {
                     continue;
                 }
                 let diff = values[u].clone() - values[u + 1].clone();
-                for (limit, sign) in [(lower, -1.), (upper, 1.)] {
+                for (limit, sign) in [(pair.lower, -1.), (pair.upper, 1.)] {
                     loss.push((
-                        (diff.clone() - Row::constant(limit)) * (sign / noise),
-                        weight,
+                        (diff.clone() - Row::constant(limit)) * (sign / pair.noise),
+                        pair.weight,
                     ));
                 }
-                let r = (diff - Row::constant(mid)) * (1. / noise);
-                loss.push((r.clone(), weight * PairModel::CENTER));
-                loss.push((r * -1., weight * PairModel::CENTER));
+                let r = (diff - Row::constant(pair.mid)) * (1. / pair.noise);
+                loss.push((r.clone(), pair.weight * PairModel::CENTER));
+                loss.push((r * -1., pair.weight * PairModel::CENTER));
             }
             Ok(basis.solve(&qp.probe(loss)?))
         })?;
@@ -2466,68 +2520,39 @@ impl<'a> Step<'a> {
             let mut pairs = Vec::new();
             if at.f.len() > 5 {
                 for (u, w) in result.windows(2).enumerate() {
-                    let (a, b) = (w[0].row, w[1].row);
-                    if a.strike != b.strike
-                        || a.kind != OptionKind::Call
-                        || b.kind != OptionKind::Put
-                    {
-                        continue;
-                    }
-                    let (Some(sa), Some(sb)) = (a.raw_spread(), b.raw_spread()) else {
+                    let Some(pair) = PairTerms::from_legs(w[0].pair_leg(), w[1].pair_leg()) else {
                         continue;
                     };
-                    let lower = sa.bid.value() - sb.ask.value();
-                    let upper = sa.ask.value() - sb.bid.value();
-                    if lower > upper {
-                        continue;
-                    }
-                    let mid = lower.midpoint(upper);
-                    let half = 0.5 * (upper - lower);
-                    let noise = w[0].noise.hypot(w[1].noise);
-                    let weight = (0.1
-                        + 0.4 * (2. * (a.tick + b.tick) / (upper - lower)).min(1.).powi(6))
-                        * w[0].weight.min(w[1].weight);
-                    if weight <= 0. {
-                        continue;
-                    }
                     let value = w[0].value - w[1].value;
                     let movement = (w[0].movement.clone() - w[1].movement.clone()).canonical();
-                    let center_err = (value - mid) / noise;
-                    let normalized = movement.clone() * (1. / noise);
-                    let center_weight = PairModel::CENTER * weight;
+                    let center_err = (value - pair.mid) / pair.noise;
+                    let normalized = movement.clone() * (1. / pair.noise);
+                    let center_weight = PairModel::CENTER * pair.weight;
                     qp.penalty_with_damping(&normalized, center_err, center_weight / 2., 0.);
-                    let center_row = normalized + Row::constant(center_err);
                     let center_loss = PendingLoss::Quadratic {
-                        row: center_row,
+                        row: normalized + Row::constant(center_err),
                         weight: center_weight,
                     };
-                    if center_err.abs() > 1. - guard {
-                        center_loss.expand(qp);
-                    } else {
-                        pending.push(center_loss);
-                    }
-                    for (limit, side) in [(lower, -1.), (upper, 1.)] {
-                        let edge_err = side * (value - limit) / noise;
-                        let edge_row = movement.clone() * (side / noise) + Row::constant(edge_err);
+                    record_loss(qp, pending, center_loss, center_err.abs() > 1. - guard);
+                    for (limit, side) in [(pair.lower, -1.), (pair.upper, 1.)] {
+                        let edge_err = side * (value - limit) / pair.noise;
+                        let edge_row =
+                            movement.clone() * (side / pair.noise) + Row::constant(edge_err);
                         let loss = PendingLoss::Inactive {
                             row: edge_row,
-                            weight,
+                            weight: pair.weight,
                         };
-                        if edge_err > -guard {
-                            loss.expand(qp);
-                        } else {
-                            pending.push(loss);
-                        }
+                        record_loss(qp, pending, loss, edge_err > -guard);
                     }
                     pairs.push(PairModel {
                         call: u,
                         put: u + 1,
                         value,
                         movement,
-                        mid,
-                        half,
-                        noise,
-                        weight,
+                        mid: pair.mid,
+                        half: pair.half,
+                        noise: pair.noise,
+                        weight: pair.weight,
                     });
                 }
             }

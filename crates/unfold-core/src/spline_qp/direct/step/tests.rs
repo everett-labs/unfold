@@ -105,6 +105,106 @@ fn disabled_bend_skips_overflowing_residual_and_keeps_ridge() {
 }
 
 #[test]
+fn pair_terms_handle_locked_wide_and_invalid_pairs() -> Result<()> {
+    let tick = 0.05;
+    let input = OptionChain::new(
+        ContractSpec::linear_spot(crate::ExerciseStyle::American),
+        tick,
+        vec![ExpiryQuotes::new(
+            0.5,
+            vec![
+                // Locked two-sided pair: upper - lower == 0.0 must saturate without NaN.
+                Quote::call(95., 8.0, 8.0),
+                Quote::put(95., 3.0, 3.0),
+                // Tight pair: combined spread == 2 * (tick_c + tick_p) == 0.20 saturates at 0.5.
+                Quote::call(100., 4.95, 5.05),
+                Quote::put(100., 4.95, 5.05),
+                // Wide pair: combined spread == 4 * (tick_c + tick_p) == 0.40 attenuates by 0.5^6.
+                Quote::call(105., 2.90, 3.10),
+                Quote::put(105., 7.90, 8.10),
+                // One-sided put cannot form an executable parity interval.
+                Quote::call(110., 1.0, 1.1),
+                Quote::bid_only(OptionKind::Put, 110., 10.9),
+            ],
+        )],
+    );
+    let chain = input.prepare()?;
+    let row = |strike: f64, kind: OptionKind| {
+        chain
+            .rows
+            .iter()
+            .find(|r| r.strike == strike && r.kind == kind)
+            .unwrap()
+    };
+    let leg = |strike: f64, kind: OptionKind, noise: f64, weight: f64| PairLeg {
+        row: row(strike, kind),
+        noise,
+        weight,
+    };
+
+    let locked = PairTerms::from_legs(
+        leg(95., OptionKind::Call, 0.3, 0.8),
+        leg(95., OptionKind::Put, 0.4, 0.6),
+    )
+    .unwrap();
+    approx::assert_abs_diff_eq!(locked.lower, 5.0, epsilon = 1e-15);
+    approx::assert_abs_diff_eq!(locked.upper, 5.0, epsilon = 1e-15);
+    approx::assert_abs_diff_eq!(locked.mid, 5.0, epsilon = 1e-15);
+    approx::assert_abs_diff_eq!(locked.half, 0.0, epsilon = 1e-15);
+    approx::assert_abs_diff_eq!(locked.noise, 0.5, epsilon = 1e-15);
+    approx::assert_abs_diff_eq!(locked.weight, 0.5 * 0.6, epsilon = 1e-15);
+
+    let tight = PairTerms::from_legs(
+        leg(100., OptionKind::Call, 0.3, 0.8),
+        leg(100., OptionKind::Put, 0.4, 0.6),
+    )
+    .unwrap();
+    approx::assert_abs_diff_eq!(tight.weight, 0.5 * 0.6, epsilon = 1e-15);
+
+    let wide = PairTerms::from_legs(
+        leg(105., OptionKind::Call, 0.3, 0.8),
+        leg(105., OptionKind::Put, 0.4, 0.6),
+    )
+    .unwrap();
+    approx::assert_abs_diff_eq!(
+        wide.weight,
+        (0.1 + 0.4 * 0.5_f64.powi(6)) * 0.6,
+        epsilon = 1e-15
+    );
+
+    // Invalid ordering, mismatched strikes, one-sided legs, and zero weights are rejected.
+    assert!(
+        PairTerms::from_legs(
+            leg(100., OptionKind::Put, 0.3, 1.0),
+            leg(100., OptionKind::Call, 0.4, 1.0),
+        )
+        .is_none()
+    );
+    assert!(
+        PairTerms::from_legs(
+            leg(100., OptionKind::Call, 0.3, 1.0),
+            leg(105., OptionKind::Put, 0.4, 1.0),
+        )
+        .is_none()
+    );
+    assert!(
+        PairTerms::from_legs(
+            leg(110., OptionKind::Call, 0.3, 1.0),
+            leg(110., OptionKind::Put, 0.4, 1.0),
+        )
+        .is_none()
+    );
+    assert!(
+        PairTerms::from_legs(
+            leg(100., OptionKind::Call, 0.3, 1.0),
+            leg(100., OptionKind::Put, 0.4, 0.0),
+        )
+        .is_none()
+    );
+    Ok(())
+}
+
+#[test]
 fn spot_bounds_check_raw_and_snapped_cash() -> Result<()> {
     let max_h = CarryCurve::caps(SPOT_TIMES[1]).1 * 100.;
     let max_a = CarryCurve::caps(SPOT_TIMES[0]).0 * 100.;
