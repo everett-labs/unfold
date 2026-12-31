@@ -51,21 +51,24 @@ use super::FileContext;
 use super::Rule;
 use super::SourceScope;
 
-pub(super) fn walk_file(
-    file: &File,
-    scope: SourceScope,
-    module_path: Vec<String>,
-    crate_modules: &BTreeSet<Vec<String>>,
-    rules: &[&dyn Rule],
-    diagnostics: &mut Diagnostics<'_>,
-) {
+pub(super) struct WalkInput<'a> {
+    pub scope: SourceScope,
+    pub module_path: Vec<String>,
+    pub crate_modules: &'a BTreeSet<Vec<String>>,
+    pub rules: &'a [&'a dyn Rule],
+}
+
+pub(super) fn walk_file(file: &File, input: WalkInput<'_>, diagnostics: &mut Diagnostics<'_>) {
     AstWalker {
-        scope,
+        scope: input.scope,
         in_block: false,
-        has_test_rules: rules.iter().any(|rule| rule.applies_to(SourceScope::Test)),
-        module_path,
-        crate_modules,
-        rules,
+        has_test_rules: input
+            .rules
+            .iter()
+            .any(|rule| rule.applies_to(SourceScope::Test)),
+        module_path: input.module_path,
+        crate_modules: input.crate_modules,
+        rules: input.rules,
         diagnostics,
     }
     .visit_file(file);
