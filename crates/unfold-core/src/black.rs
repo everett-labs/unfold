@@ -20,8 +20,6 @@ use std::f64::consts::FRAC_1_SQRT_2;
 use std::f64::consts::PI;
 
 use crate::chain::OptionKind;
-use crate::expiry::BlackGreeks;
-use crate::expiry::DeltaBasis;
 use crate::prices::NormalizedCall;
 
 pub(crate) const MIN_VARIANCE: f64 = 1e-16;
@@ -347,6 +345,45 @@ pub(crate) fn scaled_product(numerators: &[f64], denominators: &[f64]) -> f64 {
         exponent -= e;
     }
     libm::scalbn(fraction, exponent)
+}
+
+/// Basis for Delta queries, Black Greeks, and sticky-moneyness surface Greeks.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DeltaBasis {
+    /// Undiscounted Black-76 forward basis (multiplier 1) for all contracts.
+    #[default]
+    Forward,
+    /// D(T) for upfront linear, one for futures-style margin. Unavailable for inverse.
+    DiscountedForward,
+    /// Continuous-yield spot delta with multiplier A(T) / S0, only for linear spot.
+    Spot,
+}
+
+/// Analytic European-equivalent Black/BSM Greeks evaluated at the strict `iv(strike)`.
+///
+/// Volatility is decimal (`1.0` = 100% vol), time is in years and
+/// `theta = -∂V/∂T` at fixed volatility, strike and basis-specific parameters.
+/// Forward bases hold the forward fixed. Discounted forward also holds the zero
+/// rate fixed. Spot holds spot, zero rate and total implied yield fixed.
+/// For inverse contracts, values differentiate the quote-currency equivalent
+/// `U = F * V_coin`. All higher-order Greeks (`gamma`, `vanna`, `volga`)
+/// differentiate the ordinary option value under `basis`.
+#[derive(Debug, Clone, Copy, PartialEq, serde::Serialize)]
+pub struct BlackGreeks {
+    pub basis: DeltaBasis,
+    pub iv: f64,
+    pub delta: f64,
+    pub gamma: f64,
+    /// Price sensitivity per unit of decimal volatility.
+    pub vega: f64,
+    pub theta: f64,
+    /// Volatility derivative of delta.
+    pub vanna: f64,
+    /// Volatility derivative of vega.
+    pub volga: f64,
+    /// Delta less premium divided by the differentiated underlying.
+    pub premium_adjusted_delta: f64,
 }
 
 /// Validated carry for the target maturity. The differentiated underlying

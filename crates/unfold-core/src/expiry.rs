@@ -21,6 +21,8 @@ mod pricer;
 
 use std::fmt;
 
+use crate::black::BlackGreeks;
+use crate::black::DeltaBasis;
 use crate::black::implied_s_from_time_value;
 use crate::black::total_variance;
 use crate::carry::CarryPoint;
@@ -35,7 +37,6 @@ use crate::spline_qp::Surface;
 use crate::validation::non_negative;
 use crate::validation::positive;
 
-pub use crate::expiry::delta::DeltaBasis;
 pub use crate::expiry::delta::DeltaPoint;
 pub use crate::expiry::distribution::Distribution;
 pub use crate::expiry::distribution::ExpectationEstimate;
@@ -43,7 +44,6 @@ pub use crate::expiry::distribution::ExpectationOptions;
 pub use crate::expiry::distribution::ModelFreeVariance;
 pub use crate::expiry::distribution::Moments;
 pub use crate::expiry::distribution::VarianceBreakdown;
-pub use crate::expiry::greeks::BlackGreeks;
 pub use crate::expiry::greeks::DualGreeks;
 pub use crate::expiry::greeks::SurfaceGreeks;
 pub use crate::expiry::pricer::Pricer;

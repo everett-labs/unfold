@@ -35,7 +35,6 @@ use crate::engine::ResolvedQuoteSelection;
 use crate::error::Result;
 use crate::error::UnfoldError;
 use crate::interpolation::smoothstep;
-use crate::prices::ContinuationEvidence;
 use crate::prices::EuropeanCall;
 use crate::prices::RawPrice;
 use crate::prices::RawSpread;
@@ -62,6 +61,43 @@ pub(super) struct Observation {
     conflict: f64,
     parity_weight: f64,
     pub midpoint: Option<(EuropeanCall, f64)>,
+}
+
+/// A covered bid gives no lower bound on continuation. Keep the original
+/// spread for precision and let its midpoint fade independently of the bid.
+struct ContinuationEvidence {
+    raw_bid: bool,
+    bid: Option<RawPrice>,
+    ask: Option<RawPrice>,
+    spread: Option<RawSpread>,
+    midpoint: Option<(RawPrice, f64)>,
+    noise: f64,
+}
+
+impl ContinuationEvidence {
+    fn new(row: &ChainRow, floor: Option<&ExerciseFloor>) -> Self {
+        let floor = floor.map(|f| f.value(row.kind, row.strike));
+        let spread = row.raw_spread();
+        let half = spread.map_or(0., |s| s.width() / 2.);
+        let midpoint = spread.and_then(|s| {
+            let mid = s.midpoint();
+            let confidence = floor.map_or(1., |f| {
+                let signal = (mid.value() - f).max(0.);
+                (signal / signal.hypot(row.tick.max(half))).powi(2)
+            });
+            (confidence.is_finite() && confidence > 0.).then_some((mid, confidence))
+        });
+        Self {
+            raw_bid: row.bid.is_some(),
+            bid: row.bid.filter(|b| floor.is_none_or(|f| b.value() > f)),
+            ask: row
+                .ask
+                .map(|a| floor.map_or(a, |f| RawPrice::new(a.value().max(f)))),
+            spread,
+            midpoint,
+            noise: row.tick.hypot(half),
+        }
+    }
 }
 
 // Keep time value separate until inversion: adding intrinsic to a tiny

@@ -16,6 +16,8 @@
 
 use exn::bail;
 
+use crate::black::BlackGreeks;
+use crate::black::DeltaBasis;
 use crate::black::GreekScale;
 use crate::black::scaled_product;
 use crate::chain::OptionKind;
@@ -23,39 +25,12 @@ use crate::chain::OptionKind::Call;
 use crate::chain::OptionKind::Put;
 use crate::error::Result;
 use crate::error::UnfoldError;
-use crate::expiry::DeltaBasis;
 use crate::expiry::Expiry;
 use crate::expiry::Mixture;
 use crate::expiry::Ratio;
 use crate::expiry::Source;
 use crate::spline_qp::Surface;
 use crate::validation::positive;
-
-/// Analytic European-equivalent Black/BSM Greeks evaluated at the strict `iv(strike)`.
-///
-/// Volatility is decimal (`1.0` = 100% vol), time is in years and
-/// `theta = -∂V/∂T` at fixed volatility, strike and basis-specific parameters.
-/// Forward bases hold the forward fixed. Discounted forward also holds the zero
-/// rate fixed. Spot holds spot, zero rate and total implied yield fixed.
-/// For inverse contracts, values differentiate the quote-currency equivalent
-/// `U = F * V_coin`. All higher-order Greeks (`gamma`, `vanna`, `volga`)
-/// differentiate the ordinary option value under `basis`.
-#[derive(Debug, Clone, Copy, PartialEq, serde::Serialize)]
-pub struct BlackGreeks {
-    pub basis: DeltaBasis,
-    pub iv: f64,
-    pub delta: f64,
-    pub gamma: f64,
-    /// Price sensitivity per unit of decimal volatility.
-    pub vega: f64,
-    pub theta: f64,
-    /// Volatility derivative of delta.
-    pub vanna: f64,
-    /// Volatility derivative of vega.
-    pub volga: f64,
-    /// Delta less premium divided by the differentiated underlying.
-    pub premium_adjusted_delta: f64,
-}
 
 pub(super) fn scale(
     basis: DeltaBasis,
