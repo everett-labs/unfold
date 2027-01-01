@@ -46,17 +46,17 @@ where
     value.serialize(serializer)
 }
 
+// Duplicate detection and snapshot matching must use the same tolerance.
+pub(crate) fn same_maturity(a: f64, b: f64) -> bool {
+    (a - b).abs() <= 1e-12
+}
+
 fn deserialize_null_default<'de, D, T>(deserializer: D) -> result::Result<T, D::Error>
 where
     D: Deserializer<'de>,
     T: Default + Deserialize<'de>,
 {
     Ok(Option::<T>::deserialize(deserializer)?.unwrap_or_default())
-}
-
-// Duplicate detection and snapshot matching must use the same tolerance.
-pub(crate) fn same_maturity(a: f64, b: f64) -> bool {
-    (a - b).abs() <= 1e-12
 }
 
 /// One tenor point on an external risk-free zero-rate curve.

@@ -12,6 +12,11 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+pub(super) fn huber(r: f64) -> f64 {
+    let a = r.abs();
+    if a <= 1. { 0.5 * a * a } else { a - 0.5 }
+}
+
 use std::f64::consts::FRAC_1_SQRT_2;
 use std::iter;
 use std::mem;
@@ -191,11 +196,6 @@ fn other_right(kind: OptionKind) -> OptionKind {
         OptionKind::Call => OptionKind::Put,
         OptionKind::Put => OptionKind::Call,
     }
-}
-
-pub(super) fn huber(r: f64) -> f64 {
-    let a = r.abs();
-    if a <= 1. { 0.5 * a * a } else { a - 0.5 }
 }
 
 impl SpotAnchor {

@@ -14,6 +14,35 @@
 
 //! Option chain validation, maturity sorting, strike pairing, and quote selection.
 
+// Keep both legs of executable carry pairs even for an OTM-only fit.
+pub(crate) fn is_selected(
+    chain: &PreparedChain<'_>,
+    row: &Row,
+    forward: f64,
+    selection: QuoteSelection,
+) -> bool {
+    (row.bid.is_some() || row.ask.is_some())
+        && (selection != QuoteSelection::OtmOnly
+            || row.kind.is_otm(row.strike / forward)
+            || chain.has_parity_pair(row))
+}
+
+pub(crate) fn selected_rows(
+    chain: &PreparedChain<'_>,
+    forwards: &[f64],
+    selection: QuoteSelection,
+) -> Vec<bool> {
+    chain
+        .expiry_rows()
+        .enumerate()
+        .flat_map(|(j, rows)| {
+            chain.rows[rows]
+                .iter()
+                .map(move |r| is_selected(chain, r, forwards[j], selection))
+        })
+        .collect()
+}
+
 use std::collections::BTreeMap;
 use std::collections::HashMap;
 use std::collections::HashSet;
@@ -256,35 +285,6 @@ impl PreparedChain<'_> {
         }
         available_workers(n)
     }
-}
-
-// Keep both legs of executable carry pairs even for an OTM-only fit.
-pub(crate) fn is_selected(
-    chain: &PreparedChain<'_>,
-    row: &Row,
-    forward: f64,
-    selection: QuoteSelection,
-) -> bool {
-    (row.bid.is_some() || row.ask.is_some())
-        && (selection != QuoteSelection::OtmOnly
-            || row.kind.is_otm(row.strike / forward)
-            || chain.has_parity_pair(row))
-}
-
-pub(crate) fn selected_rows(
-    chain: &PreparedChain<'_>,
-    forwards: &[f64],
-    selection: QuoteSelection,
-) -> Vec<bool> {
-    chain
-        .expiry_rows()
-        .enumerate()
-        .flat_map(|(j, rows)| {
-            chain.rows[rows]
-                .iter()
-                .map(move |r| is_selected(chain, r, forwards[j], selection))
-        })
-        .collect()
 }
 
 #[cfg(test)]

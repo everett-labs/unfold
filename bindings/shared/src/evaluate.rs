@@ -66,12 +66,6 @@ pub fn validate_fields(fields: &[impl AsRef<str>]) -> unfold_core::Result<()> {
     Ok(())
 }
 
-fn expiry(surface: &Surface, index: usize) -> unfold_core::Result<Expiry<'_>> {
-    surface
-        .expiry(index)
-        .ok_or_else(|| Exn::new(UnfoldError::invalid_input("invalid expiry")))
-}
-
 /// Check the same carry requirements as the scalar Greeks without probing a strike.
 pub fn validate_evaluation(
     surface: &Surface,
@@ -240,6 +234,12 @@ pub fn evaluate(
         }
     }
     Ok(columns)
+}
+
+fn expiry(surface: &Surface, index: usize) -> unfold_core::Result<Expiry<'_>> {
+    surface
+        .expiry(index)
+        .ok_or_else(|| Exn::new(UnfoldError::invalid_input("invalid expiry")))
 }
 
 #[cfg(test)]

@@ -557,226 +557,6 @@ pub(super) fn observations(
     Ok(observations)
 }
 
-fn half_gap(a: &Observation, b: &Observation) -> f64 {
-    let gap = |ask: Option<EuropeanCall>, bid: Option<EuropeanCall>| {
-        ask.zip(bid)
-            .map_or(0., |(a, b)| (b.value() - a.value()).max(0.))
-    };
-    gap(a.ask, b.bid).max(gap(b.ask, a.bid)) / 2.
-}
-
-fn two_sided(o: &Observation) -> bool {
-    o.bid.is_some() && o.ask.is_some()
-}
-
-fn pair_gap(group: &[Observation]) -> f64 {
-    match group {
-        [a, b] if two_sided(a) && two_sided(b) => {
-            half_gap(a, b) * a.parity_weight.min(b.parity_weight)
-        }
-        _ => 0.,
-    }
-}
-
-// Use the local width before pooling variance across expiries. All price
-// differences, including the curvature signal, are in contract units.
-fn observation_uncertainty(rows: &[Observation], w: f64, scale: f64) -> (f64, f64) {
-    if !valid_width(w) || !scale.is_finite() || scale <= 0. {
-        return (1., 0.);
-    }
-    let area = (2. * PI).sqrt();
-    let signal = 0.5 * 0.1_f64.powi(2) * scale * w / area;
-    if !signal.is_finite() || signal <= 0. {
-        return (1., 0.);
-    }
-    let mut mass = 0.;
-    let mut coverage = 0.;
-    let mut excess = 0.;
-    let mut support = 0.;
-    let mut pairs = 0.;
-    let groups = rows
-        .chunk_by(|a, b| a.x == b.x)
-        .filter(|g| g.iter().any(two_sided))
-        .map(|group| {
-            let z = group[0].x.ln() / w;
-            let k = (-0.5 * z * z).exp();
-            mass += k;
-            coverage += (-0.5 * (z / 3.).powi(2)).exp();
-            let gap = pair_gap(group);
-            // Require conflicts to exceed the precision already allowed
-            // for these legs. Bound the influence of any single stale pair.
-            if gap > 0. {
-                let noise = group.iter().map(|o| o.noise).fold(0., f64::max);
-                let tick = group.iter().map(|o| o.tick).fold(0., f64::max);
-                pairs += (gap / gap.hypot(tick)).powi(2);
-                support += k * (gap / gap.hypot(noise)).powi(2);
-                excess += k * gap.min(4. * signal);
-            }
-            (group, z, k, gap)
-        })
-        .collect::<Vec<_>>();
-    // Fade the *increment* after scoring, so a coverage change cannot
-    // be amplified by the steep activation of the curvature penalty.
-    let fade = 1. - smoothstep(coverage / (3. * area), 2.5, 3.25);
-    if fade == 0. || mass == 0. || groups.len() < 2 {
-        return (1., 0.);
-    }
-    let mass = mass.max(1.);
-    // A couple of isolated dislocations do not establish slice noise.
-    let trust = smoothstep(support / mass, 1. / 16., 3. / 16.) * smoothstep(pairs, 2., 3.);
-    let floor = excess / mass;
-    let mut score = 0.;
-    for (j, &(group, z, k, gap)) in groups.iter().enumerate() {
-        // Half the geometric neighbor spacing, floored at 0.1 widths.
-        // `groups.len() >= 2` is guaranteed above.
-        let left = if j > 0 {
-            z - groups[j - 1].1
-        } else {
-            groups[1].1 - z
-        };
-        let right = groups.get(j + 1).map_or(left, |g| g.1 - z);
-        let s = signal * (left * right / 0.04).max(1.);
-        if !s.is_finite() {
-            continue;
-        }
-        // A single leg could carry the entire disjoint interval.
-        // The clipped mean also accounts for hidden disagreement where
-        // a wide opposite leg masks the gap.
-        let asynchronous = 2. * trust * gap.max(floor);
-        let risk = group
-            .iter()
-            .filter_map(|o| {
-                let spread = (o.ask?.value() - o.bid?.value() - o.tick).max(0.) / 2.;
-                let u = spread.hypot(asynchronous);
-                Some((u / u.hypot(s)).powi(2) * (s / s.hypot(2. * o.tick)).powi(2))
-            })
-            .fold(1., f64::min);
-        score += k * risk;
-    }
-    (
-        1. + 4. * fade * smoothstep(score / mass, 0.25, 1. / 3.),
-        fade * trust,
-    )
-}
-
-fn atm_width(samples: &[Sample]) -> Option<(f64, f64)> {
-    let mut near = samples
-        .iter()
-        .filter_map(|s| {
-            Some((
-                s.quote.x,
-                s.time_value?,
-                s.quote.midpoint.map_or(0., |(_, w)| w),
-                s.quote.has_smile_spread(),
-            ))
-        })
-        .collect::<Vec<_>>();
-    near.sort_unstable_by(|a, b| {
-        a.0.ln()
-            .abs()
-            .total_cmp(&b.0.ln().abs())
-            .then_with(|| a.0.total_cmp(&b.0))
-            .then_with(|| a.1.total_cmp(&b.1))
-            .then_with(|| a.2.total_cmp(&b.2))
-            .then_with(|| a.3.cmp(&b.3))
-    });
-    // Select eight distinct strikes before testing confidence. When a bid
-    // crosses exercise, its midpoint cannot bring a new strike into the
-    // sample. Search farther only if this whole neighborhood has no price.
-    let mut strikes = near.chunk_by(|a, b| a.0 == b.0);
-    let usable = |&(x, tv, weight, smile): &(f64, f64, f64, bool)| {
-        let w = implied_s_from_time_value(x, tv);
-        (weight > 0. && w.is_finite() && w > 0.).then_some((w, weight, smile))
-    };
-    let mut points = strikes
-        .by_ref()
-        .take(8)
-        .flatten()
-        .filter_map(usable)
-        .collect::<Vec<_>>();
-    if points.is_empty() {
-        points = strikes
-            .map(|strike| strike.iter().filter_map(usable).collect::<Vec<_>>())
-            .find(|s| !s.is_empty())?;
-    }
-    // A single median order statistic can jump when the closest strikes
-    // change. Average the central half for both unit and fractional weights.
-    let all = central_half(points.iter().map(|&(w, weight, _)| (w, weight)).collect())?;
-    // Within the ATM neighborhood, prefer quotes whose bid proves positive time
-    // value over wide ITM spreads straddling intrinsic, without letting a
-    // distant wing quote inflate the neighborhood width.
-    let smile_points: Vec<(f64, f64)> = points
-        .into_iter()
-        .filter(|&(_, _, smile)| smile)
-        .map(|(w, weight, _)| (w, weight))
-        .collect();
-    if let Some(smile) = central_half(smile_points) {
-        if smile.0 < all.0 {
-            return Some(smile);
-        }
-    }
-    Some(all)
-}
-
-// Pool decreasing total variances independently for each delivery.
-// Interpolate missing maturities in variance and extend the closest
-// observed annualized volatility outside the observed range.
-fn delivery_widths(
-    chain: &PreparedChain<'_>,
-    local: &DeliverySlice<'_, ExpirySamples>,
-) -> Result<Vec<f64>> {
-    let mut widths = vec![0.; local.len()];
-    let mut pools: Vec<(usize, f64, f64)> = Vec::new();
-    let mut observed = Vec::new();
-    for (j, (_, samples)) in local.iter().enumerate() {
-        let Some((w, weight)) = samples.atm else {
-            continue;
-        };
-        observed.push(j);
-        pools.push((1, weight * w * w, weight));
-        while pools.len() > 1 {
-            let n = pools.len();
-            let (a, av, aw) = pools[n - 2];
-            let (b, bv, bw) = pools[n - 1];
-            if av / aw <= bv / bw {
-                break;
-            }
-            pools.truncate(n - 2);
-            pools.push((a + b, av + bv, aw + bw));
-        }
-    }
-    if observed.is_empty() {
-        bail!(
-            UnfoldError::insufficient_quotes(format!(
-                "no usable midpoint for {}",
-                local.group().display_name()
-            ))
-            .with_expiry_indices(local.group().input_indices(chain))
-        );
-    }
-    let mut known = observed.iter();
-    for (n, variance, weight) in pools {
-        for &j in known.by_ref().take(n) {
-            widths[j] = (variance / weight).sqrt();
-        }
-    }
-    let time = |i| local.get(i).1.time;
-    for (j, (_, samples)) in local.iter().enumerate() {
-        let t = samples.time;
-        let (left, right) = observed.split_at(observed.partition_point(|&k| k < j));
-        widths[j] = match (left.last(), right.first()) {
-            (_, Some(&b)) if b == j => widths[j],
-            (Some(&a), Some(&b)) => {
-                let u = (t - time(a)) / (time(b) - time(a));
-                ((1. - u) * widths[a].powi(2) + u * widths[b].powi(2)).sqrt()
-            }
-            (Some(&i), None) | (None, Some(&i)) => widths[i] * (t / time(i)).sqrt(),
-            (None, None) => unreachable!("at least one observed maturity"),
-        };
-    }
-    Ok(widths)
-}
-
 impl Observation {
     // Exercise changes executable bounds, not the listed strike grid.
     pub fn has_spread(&self) -> bool {
@@ -950,48 +730,6 @@ pub(super) fn nearest_four<T>(groups: &[T], i: usize, strike: impl Fn(&T) -> f64
     );
     nearby.truncate(count);
     nearby
-}
-
-// Only on overflow, divide the entire neighborhood by the same power
-// of two. Divide mantissas separately so even subnormal ticks are safe.
-fn rescale(
-    errors: impl Fn(usize) -> (f64, f64) + Copy,
-    indices: impl Iterator<Item = usize>,
-) -> (f64, impl Fn(usize) -> f64) {
-    let parts = move |i: usize| {
-        let (miss, noise) = errors(i);
-        let (m, a) = libm::frexp(miss);
-        let (n, b) = libm::frexp(noise);
-        (m / n, a - b)
-    };
-    let peak = indices
-        .map(parts)
-        .filter(|p| p.0 != 0.)
-        .map(|p| p.1)
-        .fold(0, i32::max);
-    (libm::scalbn(1., -peak), move |i| {
-        let (m, e) = parts(i);
-        libm::scalbn(m, e - peak)
-    })
-}
-
-fn strike_mean(r: &Range<usize>, error: impl Fn(usize) -> f64) -> f64 {
-    r.clone().map(error).sum::<f64>() / r.len() as f64
-}
-
-// Leave room for two legs per strike, up to eight neighbors including ties, and the scale factor.
-fn safe_ratios(errors: &[(f64, f64)]) -> bool {
-    errors
-        .iter()
-        .all(|&(m, n)| m.abs() <= (f64::MAX / 16.) * n.min(1.))
-}
-
-fn reliability(error: f64, scale: f64) -> f64 {
-    if error.abs() / f64::MAX.sqrt() >= scale {
-        (scale / error).powi(2)
-    } else {
-        1. / (1. + (error / scale).powi(2))
-    }
 }
 
 pub(super) fn local_weights(
@@ -1268,6 +1006,268 @@ pub(super) fn weights_from_samples(
             slope: baseline + slope_exposure * restored,
         },
     )
+}
+
+fn half_gap(a: &Observation, b: &Observation) -> f64 {
+    let gap = |ask: Option<EuropeanCall>, bid: Option<EuropeanCall>| {
+        ask.zip(bid)
+            .map_or(0., |(a, b)| (b.value() - a.value()).max(0.))
+    };
+    gap(a.ask, b.bid).max(gap(b.ask, a.bid)) / 2.
+}
+
+fn two_sided(o: &Observation) -> bool {
+    o.bid.is_some() && o.ask.is_some()
+}
+
+fn pair_gap(group: &[Observation]) -> f64 {
+    match group {
+        [a, b] if two_sided(a) && two_sided(b) => {
+            half_gap(a, b) * a.parity_weight.min(b.parity_weight)
+        }
+        _ => 0.,
+    }
+}
+
+// Use the local width before pooling variance across expiries. All price
+// differences, including the curvature signal, are in contract units.
+fn observation_uncertainty(rows: &[Observation], w: f64, scale: f64) -> (f64, f64) {
+    if !valid_width(w) || !scale.is_finite() || scale <= 0. {
+        return (1., 0.);
+    }
+    let area = (2. * PI).sqrt();
+    let signal = 0.5 * 0.1_f64.powi(2) * scale * w / area;
+    if !signal.is_finite() || signal <= 0. {
+        return (1., 0.);
+    }
+    let mut mass = 0.;
+    let mut coverage = 0.;
+    let mut excess = 0.;
+    let mut support = 0.;
+    let mut pairs = 0.;
+    let groups = rows
+        .chunk_by(|a, b| a.x == b.x)
+        .filter(|g| g.iter().any(two_sided))
+        .map(|group| {
+            let z = group[0].x.ln() / w;
+            let k = (-0.5 * z * z).exp();
+            mass += k;
+            coverage += (-0.5 * (z / 3.).powi(2)).exp();
+            let gap = pair_gap(group);
+            // Require conflicts to exceed the precision already allowed
+            // for these legs. Bound the influence of any single stale pair.
+            if gap > 0. {
+                let noise = group.iter().map(|o| o.noise).fold(0., f64::max);
+                let tick = group.iter().map(|o| o.tick).fold(0., f64::max);
+                pairs += (gap / gap.hypot(tick)).powi(2);
+                support += k * (gap / gap.hypot(noise)).powi(2);
+                excess += k * gap.min(4. * signal);
+            }
+            (group, z, k, gap)
+        })
+        .collect::<Vec<_>>();
+    // Fade the *increment* after scoring, so a coverage change cannot
+    // be amplified by the steep activation of the curvature penalty.
+    let fade = 1. - smoothstep(coverage / (3. * area), 2.5, 3.25);
+    if fade == 0. || mass == 0. || groups.len() < 2 {
+        return (1., 0.);
+    }
+    let mass = mass.max(1.);
+    // A couple of isolated dislocations do not establish slice noise.
+    let trust = smoothstep(support / mass, 1. / 16., 3. / 16.) * smoothstep(pairs, 2., 3.);
+    let floor = excess / mass;
+    let mut score = 0.;
+    for (j, &(group, z, k, gap)) in groups.iter().enumerate() {
+        // Half the geometric neighbor spacing, floored at 0.1 widths.
+        // `groups.len() >= 2` is guaranteed above.
+        let left = if j > 0 {
+            z - groups[j - 1].1
+        } else {
+            groups[1].1 - z
+        };
+        let right = groups.get(j + 1).map_or(left, |g| g.1 - z);
+        let s = signal * (left * right / 0.04).max(1.);
+        if !s.is_finite() {
+            continue;
+        }
+        // A single leg could carry the entire disjoint interval.
+        // The clipped mean also accounts for hidden disagreement where
+        // a wide opposite leg masks the gap.
+        let asynchronous = 2. * trust * gap.max(floor);
+        let risk = group
+            .iter()
+            .filter_map(|o| {
+                let spread = (o.ask?.value() - o.bid?.value() - o.tick).max(0.) / 2.;
+                let u = spread.hypot(asynchronous);
+                Some((u / u.hypot(s)).powi(2) * (s / s.hypot(2. * o.tick)).powi(2))
+            })
+            .fold(1., f64::min);
+        score += k * risk;
+    }
+    (
+        1. + 4. * fade * smoothstep(score / mass, 0.25, 1. / 3.),
+        fade * trust,
+    )
+}
+
+fn atm_width(samples: &[Sample]) -> Option<(f64, f64)> {
+    let mut near = samples
+        .iter()
+        .filter_map(|s| {
+            Some((
+                s.quote.x,
+                s.time_value?,
+                s.quote.midpoint.map_or(0., |(_, w)| w),
+                s.quote.has_smile_spread(),
+            ))
+        })
+        .collect::<Vec<_>>();
+    near.sort_unstable_by(|a, b| {
+        a.0.ln()
+            .abs()
+            .total_cmp(&b.0.ln().abs())
+            .then_with(|| a.0.total_cmp(&b.0))
+            .then_with(|| a.1.total_cmp(&b.1))
+            .then_with(|| a.2.total_cmp(&b.2))
+            .then_with(|| a.3.cmp(&b.3))
+    });
+    // Select eight distinct strikes before testing confidence. When a bid
+    // crosses exercise, its midpoint cannot bring a new strike into the
+    // sample. Search farther only if this whole neighborhood has no price.
+    let mut strikes = near.chunk_by(|a, b| a.0 == b.0);
+    let usable = |&(x, tv, weight, smile): &(f64, f64, f64, bool)| {
+        let w = implied_s_from_time_value(x, tv);
+        (weight > 0. && w.is_finite() && w > 0.).then_some((w, weight, smile))
+    };
+    let mut points = strikes
+        .by_ref()
+        .take(8)
+        .flatten()
+        .filter_map(usable)
+        .collect::<Vec<_>>();
+    if points.is_empty() {
+        points = strikes
+            .map(|strike| strike.iter().filter_map(usable).collect::<Vec<_>>())
+            .find(|s| !s.is_empty())?;
+    }
+    // A single median order statistic can jump when the closest strikes
+    // change. Average the central half for both unit and fractional weights.
+    let all = central_half(points.iter().map(|&(w, weight, _)| (w, weight)).collect())?;
+    // Within the ATM neighborhood, prefer quotes whose bid proves positive time
+    // value over wide ITM spreads straddling intrinsic, without letting a
+    // distant wing quote inflate the neighborhood width.
+    let smile_points: Vec<(f64, f64)> = points
+        .into_iter()
+        .filter(|&(_, _, smile)| smile)
+        .map(|(w, weight, _)| (w, weight))
+        .collect();
+    if let Some(smile) = central_half(smile_points) {
+        if smile.0 < all.0 {
+            return Some(smile);
+        }
+    }
+    Some(all)
+}
+
+// Pool decreasing total variances independently for each delivery.
+// Interpolate missing maturities in variance and extend the closest
+// observed annualized volatility outside the observed range.
+fn delivery_widths(
+    chain: &PreparedChain<'_>,
+    local: &DeliverySlice<'_, ExpirySamples>,
+) -> Result<Vec<f64>> {
+    let mut widths = vec![0.; local.len()];
+    let mut pools: Vec<(usize, f64, f64)> = Vec::new();
+    let mut observed = Vec::new();
+    for (j, (_, samples)) in local.iter().enumerate() {
+        let Some((w, weight)) = samples.atm else {
+            continue;
+        };
+        observed.push(j);
+        pools.push((1, weight * w * w, weight));
+        while pools.len() > 1 {
+            let n = pools.len();
+            let (a, av, aw) = pools[n - 2];
+            let (b, bv, bw) = pools[n - 1];
+            if av / aw <= bv / bw {
+                break;
+            }
+            pools.truncate(n - 2);
+            pools.push((a + b, av + bv, aw + bw));
+        }
+    }
+    if observed.is_empty() {
+        bail!(
+            UnfoldError::insufficient_quotes(format!(
+                "no usable midpoint for {}",
+                local.group().display_name()
+            ))
+            .with_expiry_indices(local.group().input_indices(chain))
+        );
+    }
+    let mut known = observed.iter();
+    for (n, variance, weight) in pools {
+        for &j in known.by_ref().take(n) {
+            widths[j] = (variance / weight).sqrt();
+        }
+    }
+    let time = |i| local.get(i).1.time;
+    for (j, (_, samples)) in local.iter().enumerate() {
+        let t = samples.time;
+        let (left, right) = observed.split_at(observed.partition_point(|&k| k < j));
+        widths[j] = match (left.last(), right.first()) {
+            (_, Some(&b)) if b == j => widths[j],
+            (Some(&a), Some(&b)) => {
+                let u = (t - time(a)) / (time(b) - time(a));
+                ((1. - u) * widths[a].powi(2) + u * widths[b].powi(2)).sqrt()
+            }
+            (Some(&i), None) | (None, Some(&i)) => widths[i] * (t / time(i)).sqrt(),
+            (None, None) => unreachable!("at least one observed maturity"),
+        };
+    }
+    Ok(widths)
+}
+
+// Only on overflow, divide the entire neighborhood by the same power
+// of two. Divide mantissas separately so even subnormal ticks are safe.
+fn rescale(
+    errors: impl Fn(usize) -> (f64, f64) + Copy,
+    indices: impl Iterator<Item = usize>,
+) -> (f64, impl Fn(usize) -> f64) {
+    let parts = move |i: usize| {
+        let (miss, noise) = errors(i);
+        let (m, a) = libm::frexp(miss);
+        let (n, b) = libm::frexp(noise);
+        (m / n, a - b)
+    };
+    let peak = indices
+        .map(parts)
+        .filter(|p| p.0 != 0.)
+        .map(|p| p.1)
+        .fold(0, i32::max);
+    (libm::scalbn(1., -peak), move |i| {
+        let (m, e) = parts(i);
+        libm::scalbn(m, e - peak)
+    })
+}
+
+fn strike_mean(r: &Range<usize>, error: impl Fn(usize) -> f64) -> f64 {
+    r.clone().map(error).sum::<f64>() / r.len() as f64
+}
+
+// Leave room for two legs per strike, up to eight neighbors including ties, and the scale factor.
+fn safe_ratios(errors: &[(f64, f64)]) -> bool {
+    errors
+        .iter()
+        .all(|&(m, n)| m.abs() <= (f64::MAX / 16.) * n.min(1.))
+}
+
+fn reliability(error: f64, scale: f64) -> f64 {
+    if error.abs() / f64::MAX.sqrt() >= scale {
+        (scale / error).powi(2)
+    } else {
+        1. / (1. + (error / scale).powi(2))
+    }
 }
 
 #[cfg(test)]

@@ -34,32 +34,6 @@ pub(crate) fn black_forward_delta(kind: OptionKind, x: f64, s: f64) -> f64 {
     black_slopes(sign, x, s).0
 }
 
-/// R(a) - R(a+s) for small s or large a, where R(a) = Phi(-a) / phi(a).
-fn mills_difference(a: f64, s: f64) -> f64 {
-    if a >= 4. {
-        // Difference the two continued fractions before rounding their values.
-        // Each level has the form 1 / (a + n * next).
-        let (mut left, mut right, mut diff) = (0., 0., 0.);
-        for n in (1..=48).rev() {
-            let n = f64::from(n);
-            left = 1. / (a + n * left);
-            right = 1. / (a + s + n * right);
-            diff = (s - n * diff) * left * right;
-        }
-        return diff;
-    }
-    // Taylor coefficients from R' = a R - 1. Here -s/2 <= a < 4.
-    let mut prev = norm_cdf(-a) / norm_pdf(a);
-    let mut term = s * a.mul_add(prev, -1.);
-    let mut sum = term;
-    for n in 2..=14 {
-        let next = s * (a * term + s * prev) / f64::from(n);
-        (prev, term) = (term, next);
-        sum += term;
-    }
-    -sum
-}
-
 /// OTM premium at fixed d1 = z and standard deviation s >= 0.
 /// The scaled tail equals exp(k) Phi(-|d2|), even when exp(k) overflows.
 pub(crate) fn black_otm_price_at_fixed_d1(z: f64, s: f64) -> f64 {
@@ -107,24 +81,6 @@ impl BlackTerms {
             OptionKind::Put => x * norm_cdf(-self.d2) - norm_cdf(-self.d1),
         }
     }
-}
-
-/// C / (D F) or P / (D F). At the forward, evaluate the requested side directly.
-#[inline]
-fn normalized_price(kind: OptionKind, x: f64, w: f64) -> f64 {
-    let intrinsic = kind.intrinsic(1.0, x);
-    if w <= MIN_VARIANCE || x <= 0.0 {
-        return intrinsic;
-    }
-    let side = if x > 1.0 {
-        OptionKind::Call
-    } else if x < 1.0 {
-        OptionKind::Put
-    } else {
-        kind
-    };
-    let time_value = BlackTerms::new(x.ln(), w.sqrt()).otm_price(x, side);
-    (intrinsic + time_value).max(intrinsic)
 }
 
 #[inline]
@@ -267,6 +223,50 @@ pub(crate) fn usable_iv(x: f64, call: NormalizedCall, maturity: f64) -> Option<f
 
 pub(crate) fn filter_iv(strict_iv: f64) -> Option<f64> {
     (strict_iv.is_finite() && strict_iv > 1e-4).then_some(strict_iv)
+}
+
+/// R(a) - R(a+s) for small s or large a, where R(a) = Phi(-a) / phi(a).
+fn mills_difference(a: f64, s: f64) -> f64 {
+    if a >= 4. {
+        // Difference the two continued fractions before rounding their values.
+        // Each level has the form 1 / (a + n * next).
+        let (mut left, mut right, mut diff) = (0., 0., 0.);
+        for n in (1..=48).rev() {
+            let n = f64::from(n);
+            left = 1. / (a + n * left);
+            right = 1. / (a + s + n * right);
+            diff = (s - n * diff) * left * right;
+        }
+        return diff;
+    }
+    // Taylor coefficients from R' = a R - 1. Here -s/2 <= a < 4.
+    let mut prev = norm_cdf(-a) / norm_pdf(a);
+    let mut term = s * a.mul_add(prev, -1.);
+    let mut sum = term;
+    for n in 2..=14 {
+        let next = s * (a * term + s * prev) / f64::from(n);
+        (prev, term) = (term, next);
+        sum += term;
+    }
+    -sum
+}
+
+/// C / (D F) or P / (D F). At the forward, evaluate the requested side directly.
+#[inline]
+fn normalized_price(kind: OptionKind, x: f64, w: f64) -> f64 {
+    let intrinsic = kind.intrinsic(1.0, x);
+    if w <= MIN_VARIANCE || x <= 0.0 {
+        return intrinsic;
+    }
+    let side = if x > 1.0 {
+        OptionKind::Call
+    } else if x < 1.0 {
+        OptionKind::Put
+    } else {
+        kind
+    };
+    let time_value = BlackTerms::new(x.ln(), w.sqrt()).otm_price(x, side);
+    (intrinsic + time_value).max(intrinsic)
 }
 
 /// Basis for Delta queries, Black Greeks, and sticky-moneyness surface Greeks.

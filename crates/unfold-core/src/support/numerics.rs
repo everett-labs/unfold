@@ -231,20 +231,6 @@ impl Pchip {
     }
 }
 
-/// Limit the one-sided quadratic estimate to preserve the end interval's shape.
-fn edge_slope(h0: f64, h1: f64, m0: f64, m1: f64) -> f64 {
-    let mut d = ((2.0 * h0 + h1) * m0 - h0 * m1) / (h0 + h1);
-    if !d.is_finite() {
-        return d;
-    }
-    if d.signum() != m0.signum() {
-        d = 0.0;
-    } else if m0.signum() != m1.signum() && d.abs() > (3.0 * m0).abs() {
-        d = 3.0 * m0;
-    }
-    d
-}
-
 /// Sort the sample in place and average the middle pair for even lengths.
 pub(crate) fn median(vals: &mut [f64]) -> f64 {
     vals.sort_by(f64::total_cmp);
@@ -320,6 +306,20 @@ pub(crate) fn monotone_lerp(left_log: f64, right_log: f64, weight: f64) -> f64 {
     } else {
         value.max(right_log)
     }
+}
+
+/// Limit the one-sided quadratic estimate to preserve the end interval's shape.
+fn edge_slope(h0: f64, h1: f64, m0: f64, m1: f64) -> f64 {
+    let mut d = ((2.0 * h0 + h1) * m0 - h0 * m1) / (h0 + h1);
+    if !d.is_finite() {
+        return d;
+    }
+    if d.signum() != m0.signum() {
+        d = 0.0;
+    } else if m0.signum() != m1.signum() && d.abs() > (3.0 * m0).abs() {
+        d = 3.0 * m0;
+    }
+    d
 }
 
 #[cfg(test)]

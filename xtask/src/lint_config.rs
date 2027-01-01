@@ -16,6 +16,21 @@
 //! workspace's `Cargo.toml` lint tables and `unfold-core`'s crate-level
 //! `#![cfg_attr(not(test), deny(...))]` production guards.
 
+pub fn check() -> io::Result<()> {
+    let root = Path::new(ROOT);
+    let mut errors = Vec::new();
+    collect_errors(root, &mut errors)?;
+    if !errors.is_empty() {
+        errors.sort();
+        for error in errors {
+            eprintln!("{error}");
+        }
+        process::exit(1);
+    }
+    println!("Lint config checks passed");
+    Ok(())
+}
+
 use std::collections::BTreeMap;
 use std::collections::BTreeSet;
 use std::fs;
@@ -68,21 +83,6 @@ fn rust_delta(binding: &str) -> TableDelta {
         },
         _ => EMPTY_DELTA,
     }
-}
-
-pub fn check() -> io::Result<()> {
-    let root = Path::new(ROOT);
-    let mut errors = Vec::new();
-    collect_errors(root, &mut errors)?;
-    if !errors.is_empty() {
-        errors.sort();
-        for error in errors {
-            eprintln!("{error}");
-        }
-        process::exit(1);
-    }
-    println!("Lint config checks passed");
-    Ok(())
 }
 
 fn collect_errors(root: &Path, errors: &mut Vec<String>) -> io::Result<()> {

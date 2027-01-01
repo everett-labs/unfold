@@ -162,6 +162,24 @@ macro_rules! enum_attrs {
     };
 }
 
+pub(super) fn item_attrs(item: &Item) -> &[Attribute] {
+    enum_attrs!(item, Item::{
+        Const, Enum, ExternCrate, Fn, ForeignMod, Impl, Macro, Mod, Static, Struct, Trait,
+        TraitAlias, Type, Union, Use,
+    })
+    .unwrap_or_default()
+}
+
+// Only a required `test` predicate excludes an AST node from production builds.
+pub(super) fn is_test_only(attrs: &[Attribute]) -> bool {
+    attrs.iter().any(|attr| {
+        attr.path().is_ident("cfg")
+            && attr
+                .parse_args::<Meta>()
+                .is_ok_and(|meta| requires_test(&meta))
+    })
+}
+
 macro_rules! visit_cfg_nodes {
     ($($method:ident($ty:ident)),+ $(,)?) => {
         $(
@@ -211,11 +229,15 @@ impl<'ast> Visit<'ast> for AstWalker<'_, '_> {
         visit_field_value(FieldValue),
     );
 
+    fn visit_item(&mut self, item: &'ast Item) {
+        if let Item::Verbatim(tokens) = item {
+            self.check_verbatim_tokens(tokens);
+        } else {
+            self.in_cfg_scope(item_attrs(item), |this| visit::visit_item(this, item));
+        }
+    }
+
     visit_cfg_enums!(
-        visit_item(Item) => {
-            Const, Enum, ExternCrate, Fn, ForeignMod, Impl, Macro, Mod, Static, Struct, Trait,
-            TraitAlias, Type, Union, Use,
-        },
         visit_impl_item(ImplItem) => { Const, Fn, Type, Macro },
         visit_trait_item(TraitItem) => { Const, Fn, Type, Macro },
         visit_foreign_item(ForeignItem) => { Fn, Static, Type, Macro },
@@ -353,16 +375,6 @@ fn expr_attrs(expr: &Expr) -> Option<&[Attribute]> {
             TryBlock, Tuple, Unary, Unsafe, While, Yield,
         }
     )
-}
-
-// Only a required `test` predicate excludes an AST node from production builds.
-pub(super) fn is_test_only(attrs: &[Attribute]) -> bool {
-    attrs.iter().any(|attr| {
-        attr.path().is_ident("cfg")
-            && attr
-                .parse_args::<Meta>()
-                .is_ok_and(|meta| requires_test(&meta))
-    })
 }
 
 fn requires_test(meta: &Meta) -> bool {

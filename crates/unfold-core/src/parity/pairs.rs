@@ -16,6 +16,126 @@
 //! C_bid - P_ask ≤ A - D K ≤ C_ask - P_bid. The joint fit scales these
 //! intervals only after filtering and estimating the reference forwards.
 
+pub(super) fn active_pairs(pairs: &[Interval]) -> impl Iterator<Item = &Interval> + Clone {
+    pairs.iter().filter(|p| p.is_active())
+}
+
+/// Representative per-leg tick for comparisons across active strikes.
+pub(super) fn slice_tick(pairs: &[Interval]) -> f64 {
+    sample_median(active_pairs(pairs).map(|p| 0.5 * p.pair_tick))
+}
+
+pub(super) fn collect_with(
+    chain: &PreparedChain<'_>,
+    cfg: &CarryConfig,
+    paired_only: bool,
+) -> Result<ParityData> {
+    let screens: Vec<_> = chain
+        .expiries
+        .iter()
+        .enumerate()
+        .map(|(j, expiry)| {
+            let bounds =
+                cfg.discount_bounds(chain.spec, expiry.maturity, expiry.public_forward.is_some());
+            DiscountScreen::new(chain, j, bounds)
+        })
+        .collect();
+    let references = initial_references(chain, &screens)?;
+    // Without another expiry there is no independent observation of
+    // spot. Use a supplied spot exactly at the exercise boundary.
+    let spot_prior = chain
+        .spot_ref
+        .filter(|_| chain.spec.is_american() && !chain.spec.is_futures());
+    let fixed_spot = spot_prior.filter(|_| chain.expiries.len() == 1);
+    let mut slices = Vec::with_capacity(chain.expiries.len());
+    let mut estimates = Vec::with_capacity(chain.expiries.len());
+
+    for (j, expiry) in chain.expiries.iter().enumerate() {
+        let reference = references[j];
+        let screen = &screens[j];
+        let published = expiry.public_forward.map(|price| ForwardAnchor {
+            price,
+            weight: futures_weight(price, reference.price(), screen),
+        });
+        let (slice, forward) = ParitySlice::from_screen(chain, screen, reference, published);
+        let active = active_pairs(&slice.pairs);
+        let near = |d| near_forward(active.clone().filter_map(|p| p.observed(d)));
+        let alternate =
+            (slice.overlap_discount != screen.discount).then_some(slice.overlap_discount);
+        let estimate = forward
+            .or_else(|| near(screen.discount))
+            .or_else(|| published.filter(ForwardAnchor::is_active).map(|a| a.price))
+            .or_else(|| alternate.and_then(near))
+            .or_else(|| edge_reference(active, screen.max_discount, chain.spot_ref));
+        estimates.push(estimate);
+        slices.push(slice);
+    }
+
+    let spot_scale = if chain.spec.is_futures() {
+        // Rebuild each delivery after screening. The raw seed may
+        // have come from a rejected quote.
+        let mut references = futures_references(chain, &estimates)?;
+        for group in chain.calendar.groups() {
+            let ForwardReference::SpotFallback(spot) = references[group.first_expiry()] else {
+                continue;
+            };
+            if group
+                .expiries()
+                .iter()
+                .any(|&j| slices[j].has_observation())
+            {
+                for &j in group.expiries() {
+                    references[j] = ForwardReference::SpotAnchor(spot);
+                }
+            }
+        }
+        for (j, (slice, reference)) in slices.iter_mut().zip(references).enumerate() {
+            if let ForwardReference::SpotFallback(_) = reference {
+                // An expiry with only impossible pairs needs a real anchor
+                // from its delivery, even though no pairs survived.
+                let all_impossible = screens[j].pairs.is_empty() && screens[j].impossible;
+                if all_impossible {
+                    let group = chain.calendar.group_of(j);
+                    bail!(
+                        UnfoldError::insufficient_quotes(format!(
+                            "{}: no active pair supports a positive forward",
+                            group.display_name()
+                        ))
+                        .with_expiry_indices([chain.expiries[j].input_index])
+                    );
+                }
+            }
+            slice.reference = reference;
+        }
+        // Futures have no spot or dividends. Leave those auxiliary
+        // columns in solver units.
+        1.0
+    } else {
+        let mut anchors: Vec<_> = estimates.iter().flatten().copied().collect();
+        if let Some(spot) = spot_prior.filter(|_| anchors.is_empty()) {
+            for slice in slices.iter_mut().filter(|s| s.has_observation()) {
+                anchors.push(spot);
+                slice.reference = ForwardReference::SpotAnchor(spot);
+            }
+        }
+        for (slice, estimate) in slices.iter_mut().zip(estimates) {
+            if let (ForwardReference::Spot { forward, .. }, Some(price)) =
+                (&mut slice.reference, estimate)
+            {
+                *forward = price;
+            }
+        }
+        price_scale(&mut anchors)?
+    };
+    Ok(ParityData {
+        exercise_bounds: exercise_bounds(chain, &slices),
+        exercise_windows: exercise_windows(chain, &slices, paired_only),
+        slices,
+        spot_scale,
+        fixed_spot,
+    })
+}
+
 use std::collections::HashMap;
 
 use exn::bail;
@@ -182,15 +302,6 @@ impl Interval {
     fn observed(&self, d: f64) -> Option<(f64, f64)> {
         Some((self.strike, self.midpoint? / d))
     }
-}
-
-pub(super) fn active_pairs(pairs: &[Interval]) -> impl Iterator<Item = &Interval> + Clone {
-    pairs.iter().filter(|p| p.is_active())
-}
-
-/// Representative per-leg tick for comparisons across active strikes.
-pub(super) fn slice_tick(pairs: &[Interval]) -> f64 {
-    sample_median(active_pairs(pairs).map(|p| 0.5 * p.pair_tick))
 }
 
 /// At a fixed discount all active intervals must share some A >= 0.
@@ -597,122 +708,6 @@ fn group_support(
         votes += vote;
     }
     left.min(right).min(smoothstep(votes, 2.0, 3.0))
-}
-
-#[cfg(test)]
-pub(super) fn collect(chain: &PreparedChain<'_>, cfg: &CarryConfig) -> Result<ParityData> {
-    collect_with(chain, cfg, false)
-}
-
-pub(super) fn collect_with(
-    chain: &PreparedChain<'_>,
-    cfg: &CarryConfig,
-    paired_only: bool,
-) -> Result<ParityData> {
-    let screens: Vec<_> = chain
-        .expiries
-        .iter()
-        .enumerate()
-        .map(|(j, expiry)| {
-            let bounds =
-                cfg.discount_bounds(chain.spec, expiry.maturity, expiry.public_forward.is_some());
-            DiscountScreen::new(chain, j, bounds)
-        })
-        .collect();
-    let references = initial_references(chain, &screens)?;
-    // Without another expiry there is no independent observation of
-    // spot. Use a supplied spot exactly at the exercise boundary.
-    let spot_prior = chain
-        .spot_ref
-        .filter(|_| chain.spec.is_american() && !chain.spec.is_futures());
-    let fixed_spot = spot_prior.filter(|_| chain.expiries.len() == 1);
-    let mut slices = Vec::with_capacity(chain.expiries.len());
-    let mut estimates = Vec::with_capacity(chain.expiries.len());
-
-    for (j, expiry) in chain.expiries.iter().enumerate() {
-        let reference = references[j];
-        let screen = &screens[j];
-        let published = expiry.public_forward.map(|price| ForwardAnchor {
-            price,
-            weight: futures_weight(price, reference.price(), screen),
-        });
-        let (slice, forward) = ParitySlice::from_screen(chain, screen, reference, published);
-        let active = active_pairs(&slice.pairs);
-        let near = |d| near_forward(active.clone().filter_map(|p| p.observed(d)));
-        let alternate =
-            (slice.overlap_discount != screen.discount).then_some(slice.overlap_discount);
-        let estimate = forward
-            .or_else(|| near(screen.discount))
-            .or_else(|| published.filter(ForwardAnchor::is_active).map(|a| a.price))
-            .or_else(|| alternate.and_then(near))
-            .or_else(|| edge_reference(active, screen.max_discount, chain.spot_ref));
-        estimates.push(estimate);
-        slices.push(slice);
-    }
-
-    let spot_scale = if chain.spec.is_futures() {
-        // Rebuild each delivery after screening. The raw seed may
-        // have come from a rejected quote.
-        let mut references = futures_references(chain, &estimates)?;
-        for group in chain.calendar.groups() {
-            let ForwardReference::SpotFallback(spot) = references[group.first_expiry()] else {
-                continue;
-            };
-            if group
-                .expiries()
-                .iter()
-                .any(|&j| slices[j].has_observation())
-            {
-                for &j in group.expiries() {
-                    references[j] = ForwardReference::SpotAnchor(spot);
-                }
-            }
-        }
-        for (j, (slice, reference)) in slices.iter_mut().zip(references).enumerate() {
-            if let ForwardReference::SpotFallback(_) = reference {
-                // An expiry with only impossible pairs needs a real anchor
-                // from its delivery, even though no pairs survived.
-                let all_impossible = screens[j].pairs.is_empty() && screens[j].impossible;
-                if all_impossible {
-                    let group = chain.calendar.group_of(j);
-                    bail!(
-                        UnfoldError::insufficient_quotes(format!(
-                            "{}: no active pair supports a positive forward",
-                            group.display_name()
-                        ))
-                        .with_expiry_indices([chain.expiries[j].input_index])
-                    );
-                }
-            }
-            slice.reference = reference;
-        }
-        // Futures have no spot or dividends. Leave those auxiliary
-        // columns in solver units.
-        1.0
-    } else {
-        let mut anchors: Vec<_> = estimates.iter().flatten().copied().collect();
-        if let Some(spot) = spot_prior.filter(|_| anchors.is_empty()) {
-            for slice in slices.iter_mut().filter(|s| s.has_observation()) {
-                anchors.push(spot);
-                slice.reference = ForwardReference::SpotAnchor(spot);
-            }
-        }
-        for (slice, estimate) in slices.iter_mut().zip(estimates) {
-            if let (ForwardReference::Spot { forward, .. }, Some(price)) =
-                (&mut slice.reference, estimate)
-            {
-                *forward = price;
-            }
-        }
-        price_scale(&mut anchors)?
-    };
-    Ok(ParityData {
-        exercise_bounds: exercise_bounds(chain, &slices),
-        exercise_windows: exercise_windows(chain, &slices, paired_only),
-        slices,
-        spot_scale,
-        fixed_spot,
-    })
 }
 
 // A deep call exercised just before a payment and a deep put exercised
@@ -1356,6 +1351,11 @@ fn usable_future(
             && row.raw_spread().is_none_or(|s| s.width() <= 0.04 * forward)
     };
     (pair.strike / forward).ln().abs() <= 0.08 && usable(pair.call) && usable(pair.put)
+}
+
+#[cfg(test)]
+pub(super) fn collect(chain: &PreparedChain<'_>, cfg: &CarryConfig) -> Result<ParityData> {
+    collect_with(chain, cfg, false)
 }
 
 #[cfg(test)]

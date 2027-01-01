@@ -108,252 +108,11 @@ impl Leg {
     }
 }
 
-// Remove the local Theil–Sen discount tilt before downweighting parity outliers.
-fn apply_tight_parity_weights(
-    pairs: &[(f64, f64, [Leg; 2])],
-    tick_of: impl Fn(usize) -> f64,
-    weights: &mut [f64],
-) {
-    if pairs.len() < 5 {
-        return;
-    }
-    for (i, &(k, residual, legs)) in pairs.iter().enumerate() {
-        let nearby = nearest_four(pairs, i, |p| p.0);
-        let n = nearby.len();
-        let mut slopes = Vec::with_capacity(n * (n - 1) / 2);
-        for (j, a) in nearby.iter().enumerate() {
-            for b in &nearby[..j] {
-                slopes.push((a.1 - b.1) / (a.0 - b.0));
-            }
-        }
-        let slope = median(&mut slopes);
-        let mut levels = nearby
-            .iter()
-            .map(|p| p.1 - slope * (p.0 - k))
-            .collect::<Vec<_>>();
-        let center = median(&mut levels);
-        let gap = (residual - center).abs();
-        for v in &mut levels {
-            *v = (*v - center).abs();
-        }
-        let mad = median(&mut levels);
-        let total = legs[0].miss + legs[1].miss;
-        let half_width = legs[0].half_width.max(legs[1].half_width);
-        for leg in legs {
-            let tick = tick_of(leg.index);
-            let scale = mad.hypot(2. * tick).hypot(0.0003 * k);
-            if gap > 3. * scale {
-                // Share the parity gap in proportion to each leg's miss.
-                // The wider spread limits how much a small miss can
-                // explain when the opposite midpoint is uncertain.
-                let share = leg.miss / total.hypot(half_width).hypot(tick);
-                weights[leg.index] /= 1. + (share * gap / scale).powi(2);
-            }
-        }
-    }
-}
-
 struct DynamicBook {
     errors: Vec<(f64, f64)>,
     pairs: Vec<(f64, f64, [Leg; 2])>,
     all_pairs: Vec<(f64, f64, [Leg; 2], bool)>,
     contrast_pairs: Vec<(f64, f64, Leg, Leg)>,
-}
-
-fn collect_dynamic_book(
-    chain: &PreparedChain<'_>,
-    start_row: usize,
-    scores: &[Contrast],
-    priced: &[(usize, f64, f64)],
-) -> DynamicBook {
-    let mut errors = Vec::with_capacity(priced.len());
-    let mut pairs = Vec::new();
-    let mut all_pairs = Vec::new();
-    let mut contrast_pairs = Vec::new();
-    let mut pos = 0;
-    while pos < priced.len() {
-        let k = chain.rows[priced[pos].0].strike;
-        let end = pos + priced[pos..].partition_point(|&(i, _, _)| chain.rows[i].strike == k);
-        let mut legs = [None; 2];
-        for (leg, (u, &(i, value, noise))) in legs.iter_mut().zip((pos..end).zip(&priced[pos..end]))
-        {
-            let r = &chain.rows[i];
-            let miss = r.bid.map_or(0., |b| (b.value() - value).max(0.))
-                + r.ask.map_or(0., |a| (value - a.value()).max(0.));
-            let spread = r.raw_spread();
-            let half = spread.map_or(0., |s| s.width() / 2.);
-            *leg = spread.map(|s| {
-                (
-                    s.midpoint().value(),
-                    value,
-                    Leg {
-                        index: u,
-                        miss,
-                        half_width: half,
-                        noise,
-                    },
-                )
-            });
-            errors.push((miss, noise));
-        }
-        // A validated strike has at most one call and one put, sorted call first.
-        if let [Some((c, cur_c, call)), Some((p, cur_p, put))] = legs {
-            let call_row = priced[call.index].0;
-            let put_row = priced[put.index].0;
-            let score = scores[call_row - start_row].score;
-            if score > 0. {
-                contrast_pairs.push((k, score, call, put));
-            }
-            let pair_tick = chain.rows[call_row].tick + chain.rows[put_row].tick;
-            let tight =
-                2. * call.half_width.hypot(put.half_width) <= (0.002 * k).max(4. * pair_tick);
-            if tight {
-                pairs.push((k, (c - p) - (cur_c - cur_p), [call, put]));
-            }
-            all_pairs.push((k, k + c - p, [call, put], tight));
-        }
-        pos = end;
-    }
-    DynamicBook {
-        errors,
-        pairs,
-        all_pairs,
-        contrast_pairs,
-    }
-}
-
-// Compare residuals within each option right separately so a systematic
-// carry offset on one side does not shrink the neighbor scale for the other.
-fn apply_side_residual_weights(
-    chain: &PreparedChain<'_>,
-    priced: &[(usize, f64, f64)],
-    errors: &[(f64, f64)],
-    weights: &mut [f64],
-) {
-    for kind in [OptionKind::Call, OptionKind::Put] {
-        let mut kind_indices = Vec::new();
-        let mut kind_errors = Vec::new();
-        for (u, &(i, _, _)) in priced.iter().enumerate() {
-            if chain.rows[i].kind == kind {
-                kind_indices.push(u);
-                kind_errors.push(errors[u]);
-            }
-        }
-        if kind_indices.is_empty() {
-            continue;
-        }
-        let safe = kind_errors
-            .iter()
-            .all(|&(m, n)| m.abs() <= (f64::MAX / 16.) * n.min(1.));
-        if safe {
-            let ratios = kind_errors
-                .iter()
-                .map(|&(m, n)| (m / n).abs())
-                .collect::<Vec<_>>();
-            for (l, (&u, &e)) in kind_indices.iter().zip(&ratios).enumerate() {
-                let mut near = ratios[l.saturating_sub(3)..(l + 4).min(ratios.len())]
-                    .iter()
-                    .enumerate()
-                    .filter(|&(offset, _)| l.saturating_sub(3) + offset != l)
-                    .map(|(_, &v)| v)
-                    .collect::<Vec<_>>();
-                if near.len() >= 2 {
-                    let scale = 2.5_f64.hypot(1.5 * median(&mut near));
-                    weights[u] *= 1. / (1. + (e / scale).powi(2));
-                }
-            }
-        } else {
-            let kind_groups = kind_indices
-                .iter()
-                .enumerate()
-                .map(|(idx, &u)| (chain.rows[priced[u].0].strike, idx..idx + 1))
-                .collect::<Vec<_>>();
-            let local = local_weights(&kind_groups, &kind_errors, |i| kind_errors[i].1);
-            for (&u, w) in kind_indices.iter().zip(local) {
-                weights[u] *= w;
-            }
-        }
-    }
-}
-
-fn apply_broad_parity_weights(
-    chain: &PreparedChain<'_>,
-    priced: &[(usize, f64, f64)],
-    all_pairs: &[(f64, f64, [Leg; 2], bool)],
-    tight_count: usize,
-    weights: &mut [f64],
-) {
-    if all_pairs.len() < 5 {
-        return;
-    }
-    for (l, &(k, p, legs, tight)) in all_pairs.iter().enumerate() {
-        if tight && tight_count >= 5 {
-            continue;
-        }
-        let near = &all_pairs[l.saturating_sub(4)..(l + 5).min(all_pairs.len())];
-        let mut offsets = near
-            .iter()
-            .enumerate()
-            .filter(|&(offset, _)| l.saturating_sub(4) + offset != l)
-            .map(|(_, q)| q.1)
-            .collect::<Vec<_>>();
-        let centre = median(&mut offsets);
-        let mad = median(
-            &mut offsets
-                .iter()
-                .map(|v| (v - centre).abs())
-                .collect::<Vec<_>>(),
-        );
-        let gap = (p - centre).abs();
-        for leg in legs {
-            let r = &chain.rows[priced[leg.index].0];
-            let scale = mad.hypot(2. * r.tick).hypot(0.0003 * k);
-            if gap > 3. * scale {
-                let miss = leg.miss.min(gap);
-                weights[leg.index] /= 1. + (miss / (3. * scale)).powi(4);
-            }
-        }
-    }
-}
-
-// Integrate evidence from a subdivided one-sided vertical in strike space.
-fn apply_vertical_spacing_weights(
-    chain: &PreparedChain<'_>,
-    j: usize,
-    priced: &[(usize, f64, f64)],
-    weights: &mut [f64],
-) {
-    let live = chain.pairs[j]
-        .iter()
-        .filter(|p| {
-            chain.rows[p.call].raw_spread().is_some() && chain.rows[p.put].raw_spread().is_some()
-        })
-        .map(|p| p.strike)
-        .collect::<Vec<_>>();
-    if live.len() < 3 {
-        return;
-    }
-    let unit = median(&mut live.windows(2).map(|w| w[1] - w[0]).collect::<Vec<_>>());
-    if unit <= 0. {
-        return;
-    }
-    for kind in [OptionKind::Call, OptionKind::Put] {
-        let mut last = None::<f64>;
-        for (u, &(i, _, _)) in priced.iter().enumerate() {
-            let r = &chain.rows[i];
-            if r.kind != kind || r.raw_spread().is_none() {
-                continue;
-            }
-            if let Some(prev) = last {
-                if r.opposite
-                    .is_some_and(|o| chain.rows[o].raw_spread().is_none())
-                {
-                    weights[u] *= ((r.strike - prev) / unit).min(1.);
-                }
-            }
-            last = Some(r.strike);
-        }
-    }
 }
 
 // Recompute robust quote weights at the current iterate for unanchored
@@ -438,37 +197,6 @@ pub(super) fn dynamic_expiry_weights(
         .zip(insets)
         .map(|((w, c), ins)| (w, c, ins))
         .collect()
-}
-
-// A convex price through the bid needs one supporting slope below
-// every same-right ask. Intersect those half-lines with the vertical
-// spread limits. One bad ask can implicate several good bids, so this
-// certificate alone must never discard a quote.
-fn crossed_bid<'a>(r: &Row, others: impl Iterator<Item = &'a Row>, max_d: f64) -> bool {
-    let Some(spread) = r.raw_spread() else {
-        return false;
-    };
-    let (mut lo, mut hi) = match r.kind {
-        OptionKind::Call => (-max_d, 0.),
-        OptionKind::Put => (0., max_d),
-    };
-    for q in others {
-        if q.kind != r.kind || q.strike == r.strike {
-            continue;
-        }
-        if let Some(a) = q.ask {
-            let slope = (a.value() - spread.bid.value()) / (q.strike - r.strike);
-            if q.strike < r.strike {
-                lo = lo.max(slope);
-            } else {
-                hi = hi.min(slope);
-            }
-            if lo > hi + 1e-12 * max_d {
-                return true;
-            }
-        }
-    }
-    false
 }
 
 // Freeze reliability at the pilot for futures and anchored/short spot books.
@@ -724,6 +452,278 @@ pub(super) fn standalone_smoothing(
         SparseSmoothing::Standalone,
     )
     .1)
+}
+
+// Remove the local Theil–Sen discount tilt before downweighting parity outliers.
+fn apply_tight_parity_weights(
+    pairs: &[(f64, f64, [Leg; 2])],
+    tick_of: impl Fn(usize) -> f64,
+    weights: &mut [f64],
+) {
+    if pairs.len() < 5 {
+        return;
+    }
+    for (i, &(k, residual, legs)) in pairs.iter().enumerate() {
+        let nearby = nearest_four(pairs, i, |p| p.0);
+        let n = nearby.len();
+        let mut slopes = Vec::with_capacity(n * (n - 1) / 2);
+        for (j, a) in nearby.iter().enumerate() {
+            for b in &nearby[..j] {
+                slopes.push((a.1 - b.1) / (a.0 - b.0));
+            }
+        }
+        let slope = median(&mut slopes);
+        let mut levels = nearby
+            .iter()
+            .map(|p| p.1 - slope * (p.0 - k))
+            .collect::<Vec<_>>();
+        let center = median(&mut levels);
+        let gap = (residual - center).abs();
+        for v in &mut levels {
+            *v = (*v - center).abs();
+        }
+        let mad = median(&mut levels);
+        let total = legs[0].miss + legs[1].miss;
+        let half_width = legs[0].half_width.max(legs[1].half_width);
+        for leg in legs {
+            let tick = tick_of(leg.index);
+            let scale = mad.hypot(2. * tick).hypot(0.0003 * k);
+            if gap > 3. * scale {
+                // Share the parity gap in proportion to each leg's miss.
+                // The wider spread limits how much a small miss can
+                // explain when the opposite midpoint is uncertain.
+                let share = leg.miss / total.hypot(half_width).hypot(tick);
+                weights[leg.index] /= 1. + (share * gap / scale).powi(2);
+            }
+        }
+    }
+}
+
+fn collect_dynamic_book(
+    chain: &PreparedChain<'_>,
+    start_row: usize,
+    scores: &[Contrast],
+    priced: &[(usize, f64, f64)],
+) -> DynamicBook {
+    let mut errors = Vec::with_capacity(priced.len());
+    let mut pairs = Vec::new();
+    let mut all_pairs = Vec::new();
+    let mut contrast_pairs = Vec::new();
+    let mut pos = 0;
+    while pos < priced.len() {
+        let k = chain.rows[priced[pos].0].strike;
+        let end = pos + priced[pos..].partition_point(|&(i, _, _)| chain.rows[i].strike == k);
+        let mut legs = [None; 2];
+        for (leg, (u, &(i, value, noise))) in legs.iter_mut().zip((pos..end).zip(&priced[pos..end]))
+        {
+            let r = &chain.rows[i];
+            let miss = r.bid.map_or(0., |b| (b.value() - value).max(0.))
+                + r.ask.map_or(0., |a| (value - a.value()).max(0.));
+            let spread = r.raw_spread();
+            let half = spread.map_or(0., |s| s.width() / 2.);
+            *leg = spread.map(|s| {
+                (
+                    s.midpoint().value(),
+                    value,
+                    Leg {
+                        index: u,
+                        miss,
+                        half_width: half,
+                        noise,
+                    },
+                )
+            });
+            errors.push((miss, noise));
+        }
+        // A validated strike has at most one call and one put, sorted call first.
+        if let [Some((c, cur_c, call)), Some((p, cur_p, put))] = legs {
+            let call_row = priced[call.index].0;
+            let put_row = priced[put.index].0;
+            let score = scores[call_row - start_row].score;
+            if score > 0. {
+                contrast_pairs.push((k, score, call, put));
+            }
+            let pair_tick = chain.rows[call_row].tick + chain.rows[put_row].tick;
+            let tight =
+                2. * call.half_width.hypot(put.half_width) <= (0.002 * k).max(4. * pair_tick);
+            if tight {
+                pairs.push((k, (c - p) - (cur_c - cur_p), [call, put]));
+            }
+            all_pairs.push((k, k + c - p, [call, put], tight));
+        }
+        pos = end;
+    }
+    DynamicBook {
+        errors,
+        pairs,
+        all_pairs,
+        contrast_pairs,
+    }
+}
+
+// Compare residuals within each option right separately so a systematic
+// carry offset on one side does not shrink the neighbor scale for the other.
+fn apply_side_residual_weights(
+    chain: &PreparedChain<'_>,
+    priced: &[(usize, f64, f64)],
+    errors: &[(f64, f64)],
+    weights: &mut [f64],
+) {
+    for kind in [OptionKind::Call, OptionKind::Put] {
+        let mut kind_indices = Vec::new();
+        let mut kind_errors = Vec::new();
+        for (u, &(i, _, _)) in priced.iter().enumerate() {
+            if chain.rows[i].kind == kind {
+                kind_indices.push(u);
+                kind_errors.push(errors[u]);
+            }
+        }
+        if kind_indices.is_empty() {
+            continue;
+        }
+        let safe = kind_errors
+            .iter()
+            .all(|&(m, n)| m.abs() <= (f64::MAX / 16.) * n.min(1.));
+        if safe {
+            let ratios = kind_errors
+                .iter()
+                .map(|&(m, n)| (m / n).abs())
+                .collect::<Vec<_>>();
+            for (l, (&u, &e)) in kind_indices.iter().zip(&ratios).enumerate() {
+                let mut near = ratios[l.saturating_sub(3)..(l + 4).min(ratios.len())]
+                    .iter()
+                    .enumerate()
+                    .filter(|&(offset, _)| l.saturating_sub(3) + offset != l)
+                    .map(|(_, &v)| v)
+                    .collect::<Vec<_>>();
+                if near.len() >= 2 {
+                    let scale = 2.5_f64.hypot(1.5 * median(&mut near));
+                    weights[u] *= 1. / (1. + (e / scale).powi(2));
+                }
+            }
+        } else {
+            let kind_groups = kind_indices
+                .iter()
+                .enumerate()
+                .map(|(idx, &u)| (chain.rows[priced[u].0].strike, idx..idx + 1))
+                .collect::<Vec<_>>();
+            let local = local_weights(&kind_groups, &kind_errors, |i| kind_errors[i].1);
+            for (&u, w) in kind_indices.iter().zip(local) {
+                weights[u] *= w;
+            }
+        }
+    }
+}
+
+fn apply_broad_parity_weights(
+    chain: &PreparedChain<'_>,
+    priced: &[(usize, f64, f64)],
+    all_pairs: &[(f64, f64, [Leg; 2], bool)],
+    tight_count: usize,
+    weights: &mut [f64],
+) {
+    if all_pairs.len() < 5 {
+        return;
+    }
+    for (l, &(k, p, legs, tight)) in all_pairs.iter().enumerate() {
+        if tight && tight_count >= 5 {
+            continue;
+        }
+        let near = &all_pairs[l.saturating_sub(4)..(l + 5).min(all_pairs.len())];
+        let mut offsets = near
+            .iter()
+            .enumerate()
+            .filter(|&(offset, _)| l.saturating_sub(4) + offset != l)
+            .map(|(_, q)| q.1)
+            .collect::<Vec<_>>();
+        let centre = median(&mut offsets);
+        let mad = median(
+            &mut offsets
+                .iter()
+                .map(|v| (v - centre).abs())
+                .collect::<Vec<_>>(),
+        );
+        let gap = (p - centre).abs();
+        for leg in legs {
+            let r = &chain.rows[priced[leg.index].0];
+            let scale = mad.hypot(2. * r.tick).hypot(0.0003 * k);
+            if gap > 3. * scale {
+                let miss = leg.miss.min(gap);
+                weights[leg.index] /= 1. + (miss / (3. * scale)).powi(4);
+            }
+        }
+    }
+}
+
+// Integrate evidence from a subdivided one-sided vertical in strike space.
+fn apply_vertical_spacing_weights(
+    chain: &PreparedChain<'_>,
+    j: usize,
+    priced: &[(usize, f64, f64)],
+    weights: &mut [f64],
+) {
+    let live = chain.pairs[j]
+        .iter()
+        .filter(|p| {
+            chain.rows[p.call].raw_spread().is_some() && chain.rows[p.put].raw_spread().is_some()
+        })
+        .map(|p| p.strike)
+        .collect::<Vec<_>>();
+    if live.len() < 3 {
+        return;
+    }
+    let unit = median(&mut live.windows(2).map(|w| w[1] - w[0]).collect::<Vec<_>>());
+    if unit <= 0. {
+        return;
+    }
+    for kind in [OptionKind::Call, OptionKind::Put] {
+        let mut last = None::<f64>;
+        for (u, &(i, _, _)) in priced.iter().enumerate() {
+            let r = &chain.rows[i];
+            if r.kind != kind || r.raw_spread().is_none() {
+                continue;
+            }
+            if let Some(prev) = last {
+                if r.opposite
+                    .is_some_and(|o| chain.rows[o].raw_spread().is_none())
+                {
+                    weights[u] *= ((r.strike - prev) / unit).min(1.);
+                }
+            }
+            last = Some(r.strike);
+        }
+    }
+}
+
+// A convex price through the bid needs one supporting slope below
+// every same-right ask. Intersect those half-lines with the vertical
+// spread limits. One bad ask can implicate several good bids, so this
+// certificate alone must never discard a quote.
+fn crossed_bid<'a>(r: &Row, others: impl Iterator<Item = &'a Row>, max_d: f64) -> bool {
+    let Some(spread) = r.raw_spread() else {
+        return false;
+    };
+    let (mut lo, mut hi) = match r.kind {
+        OptionKind::Call => (-max_d, 0.),
+        OptionKind::Put => (0., max_d),
+    };
+    for q in others {
+        if q.kind != r.kind || q.strike == r.strike {
+            continue;
+        }
+        if let Some(a) = q.ask {
+            let slope = (a.value() - spread.bid.value()) / (q.strike - r.strike);
+            if q.strike < r.strike {
+                lo = lo.max(slope);
+            } else {
+                hi = hi.min(slope);
+            }
+            if lo > hi + 1e-12 * max_d {
+                return true;
+            }
+        }
+    }
+    false
 }
 
 fn opposite_weight(

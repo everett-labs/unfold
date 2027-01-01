@@ -87,15 +87,6 @@ enum Request {
     Free,
 }
 
-fn invalid(message: impl ToString) -> Failure {
-    Failure {
-        kind: "InvalidInput".into(),
-        message: message.to_string(),
-        causes: vec![],
-        expiry_indices: vec![],
-    }
-}
-
 #[derive(Serialize)]
 struct FitSummary<'a> {
     surface: SurfaceSummary<'a>,
@@ -127,10 +118,6 @@ impl From<Expiry<'_>> for ExpiryInfo {
             atm_total_variance: e.atm_total_variance(),
         }
     }
-}
-
-fn encode(value: impl Serialize) -> Result<Vec<u8>, Failure> {
-    rmp_serde::to_vec_named(&value).map_err(invalid)
 }
 
 #[derive(Default)]
@@ -271,4 +258,17 @@ pub extern "C" fn unfold_execute(id: u32, index: usize) -> isize {
 #[unsafe(no_mangle)]
 pub extern "C" fn unfold_reply() -> *const u8 {
     RUNTIME.with_borrow(|runtime| runtime.buffer.as_ptr())
+}
+
+fn invalid(message: impl ToString) -> Failure {
+    Failure {
+        kind: "InvalidInput".into(),
+        message: message.to_string(),
+        causes: vec![],
+        expiry_indices: vec![],
+    }
+}
+
+fn encode(value: impl Serialize) -> Result<Vec<u8>, Failure> {
+    rmp_serde::to_vec_named(&value).map_err(invalid)
 }

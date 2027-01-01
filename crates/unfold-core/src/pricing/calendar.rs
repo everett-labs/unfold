@@ -493,27 +493,6 @@ impl<'a> CalendarPricers<'a> {
     }
 }
 
-// A deep ITM call has a narrow price interval even when its premium is
-// large. If neither full step is invertible, move halfway to the farther
-// bound. The Black inverse also rejects prices indistinguishable from a bound.
-fn calendar_step(call: f64, scale: f64, x: f64, maturity: f64, gap: f64) -> Option<(f64, f64)> {
-    let lower = scale * OptionKind::Call.intrinsic(1., x);
-    let farther = if scale - call >= call - lower {
-        scale
-    } else {
-        lower
-    };
-    [call + gap, call - gap, call.midpoint(farther)]
-        .into_iter()
-        .find_map(|trial| {
-            if !(lower < trial && trial < scale) || trial == call {
-                return None;
-            }
-            let sigma = usable_iv(x, NormalizedCall::new(trial / scale), maturity)?;
-            Some((trial - call, sigma))
-        })
-}
-
 #[derive(Debug)]
 pub(crate) struct AmericanCalendarCheck {
     pub passed: Option<bool>,
@@ -592,6 +571,27 @@ pub(crate) fn check_american_calendar(
         .max_violation
         .map(|violation| violation <= report.tolerance);
     Ok(report)
+}
+
+// A deep ITM call has a narrow price interval even when its premium is
+// large. If neither full step is invertible, move halfway to the farther
+// bound. The Black inverse also rejects prices indistinguishable from a bound.
+fn calendar_step(call: f64, scale: f64, x: f64, maturity: f64, gap: f64) -> Option<(f64, f64)> {
+    let lower = scale * OptionKind::Call.intrinsic(1., x);
+    let farther = if scale - call >= call - lower {
+        scale
+    } else {
+        lower
+    };
+    [call + gap, call - gap, call.midpoint(farther)]
+        .into_iter()
+        .find_map(|trial| {
+            if !(lower < trial && trial < scale) || trial == call {
+                return None;
+            }
+            let sigma = usable_iv(x, NormalizedCall::new(trial / scale), maturity)?;
+            Some((trial - call, sigma))
+        })
 }
 
 impl AmericanCalendarCheck {

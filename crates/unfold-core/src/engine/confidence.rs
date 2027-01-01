@@ -220,40 +220,6 @@ impl LivePair {
     }
 }
 
-fn saturating_non_neg(value: f64) -> f64 {
-    if value.is_nan() || value <= 0.0 {
-        0.0
-    } else {
-        value.min(f64::MAX)
-    }
-}
-
-fn live_pair_count(chain: &PreparedChain<'_>, expiry_index: usize) -> usize {
-    chain.pairs[expiry_index]
-        .iter()
-        .filter(|pair| {
-            chain.rows[pair.call].raw_spread().is_some()
-                && chain.rows[pair.put].raw_spread().is_some()
-        })
-        .count()
-}
-
-fn live_pairs(chain: &PreparedChain<'_>, expiry_index: usize) -> Vec<LivePair> {
-    chain.pairs[expiry_index]
-        .iter()
-        .filter_map(|pair| {
-            let call = chain.rows[pair.call].raw_spread()?;
-            let put = chain.rows[pair.put].raw_spread()?;
-            Some(LivePair::from_spreads(
-                pair.strike,
-                call,
-                put,
-                chain.pair_tick(*pair),
-            ))
-        })
-        .collect()
-}
-
 /// Compute read-only confidence diagnostics, running on-demand American
 /// counterfactual refits when cheap structural triggers fire.
 pub(crate) fn assess(
@@ -345,6 +311,40 @@ pub(crate) fn assess(
         suspect_strike: outcome.suspect_strike,
         sensitivity: outcome.sensitivity,
     }
+}
+
+fn saturating_non_neg(value: f64) -> f64 {
+    if value.is_nan() || value <= 0.0 {
+        0.0
+    } else {
+        value.min(f64::MAX)
+    }
+}
+
+fn live_pair_count(chain: &PreparedChain<'_>, expiry_index: usize) -> usize {
+    chain.pairs[expiry_index]
+        .iter()
+        .filter(|pair| {
+            chain.rows[pair.call].raw_spread().is_some()
+                && chain.rows[pair.put].raw_spread().is_some()
+        })
+        .count()
+}
+
+fn live_pairs(chain: &PreparedChain<'_>, expiry_index: usize) -> Vec<LivePair> {
+    chain.pairs[expiry_index]
+        .iter()
+        .filter_map(|pair| {
+            let call = chain.rows[pair.call].raw_spread()?;
+            let put = chain.rows[pair.put].raw_spread()?;
+            Some(LivePair::from_spreads(
+                pair.strike,
+                call,
+                put,
+                chain.pair_tick(*pair),
+            ))
+        })
+        .collect()
 }
 
 struct CounterfactualContext<'a> {

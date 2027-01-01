@@ -19,6 +19,7 @@
 
 mod imports;
 mod layers;
+mod layout;
 mod macros;
 mod tokens;
 mod walk;
@@ -44,13 +45,19 @@ use syn::spanned::Spanned;
 use crate::ROOT;
 use crate::lint::imports::ImportPaths;
 use crate::lint::layers::LayerBoundaries;
+use crate::lint::layout::ItemLayout;
 use crate::lint::macros::ForbiddenMacros;
 use crate::lint::tokens::normalize_ident;
 use crate::lint::walk::WalkInput;
 use crate::lint::walk::is_test_only;
 use crate::lint::walk::walk_file;
 
-const RULES: &[&dyn Rule] = &[&ForbiddenMacros, &ImportPaths, &LayerBoundaries];
+const RULES: &[&dyn Rule] = &[
+    &ForbiddenMacros,
+    &ImportPaths,
+    &LayerBoundaries,
+    &ItemLayout,
+];
 
 pub fn check() -> io::Result<()> {
     let mut errors = Vec::new();

@@ -257,15 +257,6 @@ impl StickyScale {
     }
 }
 
-// Keep the distance accurate both near the join and for subnormal x / left.
-fn log_distance(x: f64, left: f64) -> f64 {
-    if x > left * 0.5 {
-        ((x - left) / left).ln_1p()
-    } else {
-        x.ln() - left.ln()
-    }
-}
-
 /// First and second strike derivatives of [`european_price`](super::Expiry::european_price)
 /// in native contract premium units (`delta`: premium per strike, `gamma`: premium per
 /// strike squared — quote currency for linear contracts, underlying coin units for
@@ -402,4 +393,13 @@ pub(super) fn check_resolved(value: f64) -> Result<()> {
         ));
     }
     Ok(())
+}
+
+// Keep the distance accurate both near the join and for subnormal x / left.
+fn log_distance(x: f64, left: f64) -> f64 {
+    if x > left * 0.5 {
+        ((x - left) / left).ln_1p()
+    } else {
+        x.ln() - left.ln()
+    }
 }

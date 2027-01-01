@@ -326,6 +326,18 @@ pub(crate) fn fit(
     solver.into_fit()
 }
 
+// Apply an optional parallel shift to a legal-bounds-clamped external zero rate.
+// Clamping before shifting keeps Pass 1 shift measurement and Pass 2 / Step
+// shifted targets consistent even when the external curve lies outside rate_bounds.
+pub(super) fn shifted_curve_rate(
+    curve: &PreparedRateCurve,
+    t: f64,
+    (min_r, max_r): (f64, f64),
+    shift: f64,
+) -> f64 {
+    (curve.zero_rate(t).clamp(min_r, max_r) + shift).clamp(min_r, max_r)
+}
+
 struct SolvedDelivery {
     group: DeliveryGroupId,
     fit: Accepted,
@@ -656,18 +668,6 @@ fn expiry_rate_info(chain: &PreparedChain<'_>, j: usize, raw_d: f64) -> f64 {
         .sum();
     let dt = t * RATE_DEADBAND * raw_d;
     info_d * dt * dt
-}
-
-// Apply an optional parallel shift to a legal-bounds-clamped external zero rate.
-// Clamping before shifting keeps Pass 1 shift measurement and Pass 2 / Step
-// shifted targets consistent even when the external curve lies outside rate_bounds.
-pub(super) fn shifted_curve_rate(
-    curve: &PreparedRateCurve,
-    t: f64,
-    (min_r, max_r): (f64, f64),
-    shift: f64,
-) -> f64 {
-    (curve.zero_rate(t).clamp(min_r, max_r) + shift).clamp(min_r, max_r)
 }
 
 #[derive(Clone, Copy)]

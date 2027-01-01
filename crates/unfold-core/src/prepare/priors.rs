@@ -32,10 +32,6 @@ use crate::ir::input::same_maturity;
 use crate::support::error::Result;
 use crate::support::error::UnfoldError;
 
-fn positive(x: f64) -> bool {
-    x.is_finite() && x > 0.0
-}
-
 impl PreparedRateCurve {
     pub(crate) fn new(spec: ContractSpec, points: &[RatePoint]) -> Result<Option<Self>> {
         if points.is_empty() {
@@ -251,6 +247,10 @@ pub(crate) fn linear_curve(
         sources,
     }
     .linear(deliveries, discounts, prepaid, spot, dividends))
+}
+
+fn positive(x: f64) -> bool {
+    x.is_finite() && x > 0.0
 }
 
 impl CarryCurve {

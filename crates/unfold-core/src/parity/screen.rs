@@ -47,23 +47,6 @@ pub(crate) struct ScreenedCarry<'a> {
     pub plateaus: Vec<ExercisePlateau>,
 }
 
-// A single bad strike can recur across expiries. Require independent
-// immediate-exercise violations in the same direction.
-fn exercise_refutes(chain: &PreparedChain<'_>, spot: f64) -> bool {
-    [OptionKind::Call, OptionKind::Put].into_iter().any(|kind| {
-        let mut breaches = chain.rows.iter().filter(|r| {
-            r.kind == kind
-                && r.raw_spread().is_some_and(|q| {
-                    let tolerance = (2. * r.tick).max(EXERCISE_REFUTATION_REL_TOL * spot);
-                    kind.intrinsic(spot, r.strike) > q.ask.value() + tolerance
-                })
-        });
-        breaches
-            .next()
-            .is_some_and(|first| breaches.any(|r| r.strike != first.strike))
-    })
-}
-
 pub(crate) fn screen_american<'a>(
     chain: &'a PreparedChain<'a>,
     carry_cfg: &CarryConfig,
@@ -120,6 +103,23 @@ pub(crate) fn screen_american<'a>(
         working: Cow::Owned(book),
         carry,
         plateaus,
+    })
+}
+
+// A single bad strike can recur across expiries. Require independent
+// immediate-exercise violations in the same direction.
+fn exercise_refutes(chain: &PreparedChain<'_>, spot: f64) -> bool {
+    [OptionKind::Call, OptionKind::Put].into_iter().any(|kind| {
+        let mut breaches = chain.rows.iter().filter(|r| {
+            r.kind == kind
+                && r.raw_spread().is_some_and(|q| {
+                    let tolerance = (2. * r.tick).max(EXERCISE_REFUTATION_REL_TOL * spot);
+                    kind.intrinsic(spot, r.strike) > q.ask.value() + tolerance
+                })
+        });
+        breaches
+            .next()
+            .is_some_and(|first| breaches.any(|r| r.strike != first.strike))
     })
 }
 

@@ -13,6 +13,47 @@
 // limitations under the License.
 
 //! Expiry-local grids with nested joins and ordered tail decay within each delivery.
+// As in the production grid, match relative endpoint slopes. Use exact Black
+// slopes for a flat lognormal reference. By put-call symmetry the right call's
+// absolute elasticity at +k is the left put's elasticity at -k minus one.
+pub(super) fn tail_elasticity(k: f64, width: f64) -> f64 {
+    debug_assert!(k > 0. && width > 0.);
+    let z = k / width - width / 2.;
+    // Mills ratio N(-z)/n(z) cancels the common tiny normal density. At
+    // z > 26 the leading asymptote is enough even for far OTM short expiries.
+    if z > 26. {
+        return 1. + z / width;
+    }
+    // At very large extrapolated widths the first Mills ratio can overflow.
+    // For z < -26 the second is negligible and the quotient rounds to one.
+    if z < -26. {
+        return 1.;
+    }
+    // Even with |z| <= 26, the exponential can overflow at z + width.
+    let mills = |u: f64| {
+        let x = u * FRAC_1_SQRT_2;
+        if x >= 0. {
+            erfcx(x)
+        } else {
+            (u * u / 2.).exp() * libm::erfc(x)
+        }
+    };
+    let m = mills(z);
+    m / (m - mills(z + width))
+}
+
+// Require at least one sample per width across the six-width body.
+// A gap as wide as that whole body disconnects a wing, and a central
+// interval of half a width or more undersamples one-width features.
+pub(super) fn coarse_body(w: f64, strikes: &[f64]) -> bool {
+    strikes.windows(2).any(|p| p[1] - p[0] > 6. * w)
+        && strikes.iter().filter(|&&k| k.abs() < 3. * w).count() >= 6
+        && strikes.iter().filter(|&&k| k.abs() <= w).count() <= 4
+        && strikes
+            .windows(2)
+            .any(|p| p[0] <= 0. && p[1] >= 0. && p[1] - p[0] >= 0.5 * w)
+}
+
 use std::f64::consts::FRAC_1_SQRT_2;
 
 use exn::bail;
@@ -478,35 +519,6 @@ fn median_log_slope(prices: &[(f64, f64)]) -> Option<f64> {
     Some(median(&mut slopes))
 }
 
-// As in the production grid, match relative endpoint slopes. Use exact Black
-// slopes for a flat lognormal reference. By put-call symmetry the right call's
-// absolute elasticity at +k is the left put's elasticity at -k minus one.
-pub(super) fn tail_elasticity(k: f64, width: f64) -> f64 {
-    debug_assert!(k > 0. && width > 0.);
-    let z = k / width - width / 2.;
-    // Mills ratio N(-z)/n(z) cancels the common tiny normal density. At
-    // z > 26 the leading asymptote is enough even for far OTM short expiries.
-    if z > 26. {
-        return 1. + z / width;
-    }
-    // At very large extrapolated widths the first Mills ratio can overflow.
-    // For z < -26 the second is negligible and the quotient rounds to one.
-    if z < -26. {
-        return 1.;
-    }
-    // Even with |z| <= 26, the exponential can overflow at z + width.
-    let mills = |u: f64| {
-        let x = u * FRAC_1_SQRT_2;
-        if x >= 0. {
-            erfcx(x)
-        } else {
-            (u * u / 2.).exp() * libm::erfc(x)
-        }
-    };
-    let m = mills(z);
-    m / (m - mills(z + width))
-}
-
 fn breakpoints(
     left: f64,
     right: f64,
@@ -566,18 +578,6 @@ fn breakpoints(
     }
     knots.push(right.exp());
     knots
-}
-
-// Require at least one sample per width across the six-width body.
-// A gap as wide as that whole body disconnects a wing, and a central
-// interval of half a width or more undersamples one-width features.
-pub(super) fn coarse_body(w: f64, strikes: &[f64]) -> bool {
-    strikes.windows(2).any(|p| p[1] - p[0] > 6. * w)
-        && strikes.iter().filter(|&&k| k.abs() < 3. * w).count() >= 6
-        && strikes.iter().filter(|&&k| k.abs() <= w).count() <= 4
-        && strikes
-            .windows(2)
-            .any(|p| p[0] <= 0. && p[1] >= 0. && p[1] - p[0] >= 0.5 * w)
 }
 
 #[cfg(test)]

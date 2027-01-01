@@ -34,8 +34,6 @@ use crate::support::error::Result;
 use crate::support::error::UnfoldError;
 use crate::support::error::non_negative;
 use crate::support::error::positive;
-#[cfg(test)]
-use crate::support::testing::CarryRow;
 
 /// Borrowed expiry carry fields extracted from a serialized surface snapshot.
 #[derive(Debug, Clone, Copy)]
@@ -294,6 +292,9 @@ impl DividendSchedule {
         Ok(())
     }
 }
+
+#[cfg(test)]
+use crate::support::testing::CarryRow;
 
 #[cfg(test)]
 impl CarryCurve {

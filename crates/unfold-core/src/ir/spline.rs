@@ -37,6 +37,14 @@ pub(crate) fn valid_width(width: f64) -> bool {
     width.is_finite() && width > 0. && (4. * width).exp().is_finite()
 }
 
+/// Check both sides of every join, including analytical premiums that
+/// may differ from the polynomial endpoint by a solver residual.
+/// Return the largest gap per strike above a finite, nonnegative tolerance,
+/// or a single NaN pair if separation cannot be certified.
+pub fn violations(early: &CallSpline, late: &CallSpline, tol: f64) -> Vec<(f64, f64)> {
+    calendar_cuts(early, late, tol).unwrap_or_else(|| vec![(f64::NAN, f64::NAN)])
+}
+
 #[derive(Debug, Clone)]
 pub(crate) struct ExpirySpline {
     pub(crate) curve: CallSpline,
@@ -736,14 +744,6 @@ fn mixed_gaps(
         (lo, left) = (hi, right);
     }
     Some(())
-}
-
-/// Check both sides of every join, including analytical premiums that
-/// may differ from the polynomial endpoint by a solver residual.
-/// Return the largest gap per strike above a finite, nonnegative tolerance,
-/// or a single NaN pair if separation cannot be certified.
-pub fn violations(early: &CallSpline, late: &CallSpline, tol: f64) -> Vec<(f64, f64)> {
-    calendar_cuts(early, late, tol).unwrap_or_else(|| vec![(f64::NAN, f64::NAN)])
 }
 
 fn calendar_cuts(early: &CallSpline, late: &CallSpline, tol: f64) -> Option<Vec<(f64, f64)>> {

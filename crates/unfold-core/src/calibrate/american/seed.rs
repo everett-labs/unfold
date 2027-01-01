@@ -60,10 +60,6 @@ impl Seed {
     }
 }
 
-fn elapsed(times: &[f64], j: usize) -> f64 {
-    (times[j] - j.checked_sub(1).map_or(0., |i| times[i])).max(1e-9)
-}
-
 pub(crate) fn supported_term(chain: &PreparedChain<'_>, base: &CarryCurve) -> bool {
     let n = base.f.len();
     base.dividends.is_some()
@@ -95,6 +91,265 @@ pub(super) fn slopes(at: &CarryCurve) -> Vec<f64> {
     (1..at.f.len())
         .map(|j| (at.f[j] / at.f[j - 1]).ln() / elapsed(&at.times, j))
         .collect()
+}
+
+// Bounds have already been propagated across maturities. Reduce the
+// forward, never the discount, to satisfy the prepaid cap.
+pub(super) fn clamp_feasible(
+    spot: f64,
+    f: &mut [f64],
+    d: &mut [f64],
+    times: &[f64],
+    bounds: &[(f64, f64)],
+    monotone: bool,
+) {
+    let mut prev = f64::INFINITY;
+    for (j, value) in d.iter_mut().enumerate() {
+        let (lo, hi) = bounds[j];
+        *value = value.clamp(lo, hi.min(prev));
+        if monotone {
+            prev = *value;
+            f[j] = f[j].min(CarryCurve::caps(times[j]).0 * spot / *value);
+        }
+    }
+}
+
+pub(super) fn spot_seed(
+    chain: &PreparedChain<'_>,
+    seed: AmericanSeed<'_>,
+    cfg: &AmericanFitConfig,
+    bounds: &[(f64, f64)],
+    cash_policy: CashPolicy,
+) -> Result<Seed> {
+    let raw = seed.carry;
+    let n = raw.f.len();
+    let selected = selected_rows(chain, &raw.f, cfg.quote_selection);
+    let tick = selected_min_tick(chain, &selected);
+    let books = (0..n).map(|j| parity(chain, j)).collect::<Vec<_>>();
+    let (pilot, support, anchor) = crossings(chain, raw, cfg, &books, tick)?;
+    if cash_policy == CashPolicy::NoPayments {
+        let mut forwards = pilot.f;
+        let mut discounts = pilot.d;
+        clamp_feasible(
+            pilot.s0,
+            &mut forwards,
+            &mut discounts,
+            &pilot.times,
+            bounds,
+            !cfg.allow_negative_rates,
+        );
+        return Ok(Seed {
+            anchor,
+            base: raw.trial(chain, pilot.s0, forwards, discounts, vec![0.0; n])?,
+            plateau: false,
+            plateau_expiries: vec![false; n],
+            allowed: vec![false; n],
+            endogenous_allowed: vec![false; n],
+            selection_noise: vec![0.; n],
+            continuous: true,
+        });
+    }
+    let mut spot = pilot.s0;
+    let front = pilot.a[0];
+    let windows = if anchor == SpotAnchor::Unanchored {
+        &[][..]
+    } else {
+        &seed.plateaus
+    };
+    let mut plateau_expiries = vec![false; n];
+    for plateau in windows {
+        let j = plateau.expiry;
+        plateau_expiries[j - 1..=(j + 1).min(n - 1)].fill(true);
+    }
+    let plateau = plateau_expiries.iter().any(|&p| p);
+    let pair_uncertainty = (0..n)
+        .map(|j| {
+            let f = pilot.f[j];
+            let mut near = books[j].iter().collect::<Vec<_>>();
+            let count = sort_nearest(
+                &mut near,
+                5,
+                f,
+                |p| (p.pair.strike - f).abs(),
+                |p| p.pair.strike,
+            );
+            if near.len() < 3 {
+                return f64::INFINITY;
+            }
+            let mut widths = near[..count].iter().map(|p| p.width).collect::<Vec<_>>();
+            0.5 * median(&mut widths)
+        })
+        .collect::<Vec<_>>();
+    let base_uncertainty = (0.0005 * spot).max(4. * tick);
+    let InteriorDrops {
+        mut h,
+        mut allowed,
+        selection_noise,
+    } = DropScan {
+        chain,
+        books: &books,
+        pilot: &pilot,
+        support: &support,
+        pair_uncertainty: &pair_uncertainty,
+        anchor,
+        base_uncertainty,
+        cfg,
+    }
+    .detect();
+    let mut f = pilot.f;
+    let mut d = pilot.d;
+    let mut later = (1..n)
+        .filter(|&k| support[k - 1] && support[k])
+        .map(|k| (pilot.a[k] / pilot.a[k - 1]).ln() / elapsed(&pilot.times, k))
+        .collect::<Vec<_>>();
+    later.sort_by(f64::total_cmp);
+    let yield_rate = later.get(later.len() / 2).copied().unwrap_or(0.).min(0.);
+    if anchor != SpotAnchor::Unanchored {
+        let front_excess = spot * (yield_rate * pilot.times[0]).exp() - front;
+        // Multi-expiry books estimate continuous yield from later windows and
+        // verify small payments via nested pruning; keep the stricter floor on
+        // single-expiry books where neither guard is available.
+        let front_floor = if n > 1 { 0.001 } else { 0.003 };
+        if front_excess > (4. * tick).max(front_floor * spot)
+            && front_window_anchored(chain, &books[0], spot, front, d[0])
+        {
+            h[0] = spot - front;
+            allowed[0] = true;
+        }
+    } else if support[0]
+        && ((n > 1 && !cfg.allow_negative_rates)
+            || (n == 1 && chain.expiries[0].declared_dividend.is_some()))
+    {
+        // A declared ex-date identifies the window even at a single expiry.
+        // Both exercise plateaus must still support the spot and cash amount.
+        if let Some((before, after)) = front_window_unanchored(chain, cfg, f[0], &selected) {
+            let front_excess = before * (yield_rate * pilot.times[0]).exp() - after;
+            if front_excess > (4. * tick).max(0.0005 * before) {
+                spot = before;
+                h[0] = before - after;
+                // Call exercise can bias the parity slope toward negative rates.
+                // Start at nonnegative financing and keep the configured fit bounds.
+                d[0] = d[0].min(1.);
+                f[0] = after / d[0];
+                allowed[0] = true;
+            }
+        }
+    }
+    if !plateau {
+        match zero_rate_drift(&f, &d, &pilot.times, &support, &h, anchor, cfg) {
+            Some(ZeroRateDrift::Reanchor(growth)) => {
+                for (v, &t) in d.iter_mut().zip(&pilot.times) {
+                    *v = (-growth * t).exp();
+                }
+                spot = f[0] * d[0];
+            }
+            Some(ZeroRateDrift::Rescale(growth)) => {
+                for (j, v) in h.iter_mut().enumerate().skip(1) {
+                    if *v > 0. {
+                        let dt = elapsed(&pilot.times, j);
+                        *v = d[j] * (f[j - 1] * (growth * dt).exp() - f[j]);
+                    }
+                }
+            }
+            None => {}
+        }
+    }
+    // Exercise wings can lack opposite bids, so paired parity cannot veto them.
+    // Use each implied rate up to its window, extending the last to maturity.
+    let mut start = 0;
+    let mut windows = windows.iter().copied().peekable();
+    while let Some(window) = windows.next() {
+        let (j, discount, pv) = (window.expiry, window.discount, window.dividend_pv);
+        let t_ex = chain.expiries[j].declared_dividend.map_or_else(
+            || pilot.times[j].midpoint(pilot.times[j - 1]),
+            |d| d.ex_time,
+        );
+        let mut rate = -discount.ln() / t_ex;
+        if !cfg.allow_negative_rates {
+            rate = rate.clamp(0., cfg.max_rate);
+        }
+        let end = if windows.peek().is_some() { j + 1 } else { n };
+        for (v, &t) in d[start..end].iter_mut().zip(&pilot.times[start..end]) {
+            *v = (-rate * t).exp();
+        }
+        start = end;
+        h[j] = h[j].max(pv);
+        allowed[j] = true;
+    }
+    clamp_feasible(
+        spot,
+        &mut f,
+        &mut d,
+        &pilot.times,
+        bounds,
+        !cfg.allow_negative_rates,
+    );
+    let base_h = h.clone();
+    let a_now = |k: usize| d[k] * f[k];
+    let front_now = a_now(0);
+    let min_growth = -cfg.max_rate.max(0.5);
+    let mut clean_a_slopes: Vec<f64> = (1..n)
+        .filter(|&k| {
+            support[k - 1]
+                && support[k]
+                && base_h[k] == 0.
+                && !is_declared_cash(chain, k)
+                && elapsed(&pilot.times, k) >= MIN_GROWTH_SPAN
+        })
+        .map(|k| (a_now(k) / a_now(k - 1)).ln() / elapsed(&pilot.times, k))
+        .collect();
+    let clean_yield_rate = if clean_a_slopes.is_empty() {
+        yield_rate.clamp(min_growth, 0.)
+    } else {
+        median(&mut clean_a_slopes).clamp(min_growth, 0.)
+    };
+    let mut total = 0.;
+    for (v, &t) in h.iter_mut().zip(&pilot.times) {
+        *v = v.min((CarryCurve::caps(t).1 * spot - total).max(0.));
+        total += *v;
+    }
+    let base = raw.trial(chain, spot, f, d, h)?;
+    let cash = base.try_dividend_pv_steps()?;
+    for (a, &pv) in allowed.iter_mut().zip(cash) {
+        *a |= pv > 0.;
+    }
+    // Keep `seed.base` and `continuous` 100% market-derived so an uncorroborated
+    // external cash declaration never poisons `book::reliability` or activates
+    // the strong zero-yield `A + H = S_0` pin. Enable `allowed[j]` for declared
+    // cash windows unless tight quotes clearly refute a drop there.
+    let endogenous_allowed = allowed.clone();
+    let continuous = !endogenous_allowed.iter().any(|&a| a);
+    let refutation = DeclaredRefutation {
+        chain,
+        books: &books,
+        base: &base,
+        base_h: &base_h,
+        support: &support,
+        endogenous_allowed: &endogenous_allowed,
+        pair_uncertainty: &pair_uncertainty,
+        anchor,
+        base_uncertainty,
+        clean_yield_rate,
+        min_growth,
+        max_rate: cfg.max_rate,
+        spot,
+        front_now,
+    };
+    refutation.reopen_allowed(&mut allowed);
+    Ok(Seed {
+        anchor,
+        base,
+        plateau,
+        plateau_expiries,
+        allowed,
+        endogenous_allowed,
+        selection_noise,
+        continuous,
+    })
+}
+
+fn elapsed(times: &[f64], j: usize) -> f64 {
+    (times[j] - j.checked_sub(1).map_or(0., |i| times[i])).max(1e-9)
 }
 
 fn crossing(points: &[Parity], fallback: f64, zero_cross: bool) -> Option<(f64, Option<f64>)> {
@@ -734,27 +989,6 @@ fn crossings(
     Ok((pilot, support, anchor))
 }
 
-// Bounds have already been propagated across maturities. Reduce the
-// forward, never the discount, to satisfy the prepaid cap.
-pub(super) fn clamp_feasible(
-    spot: f64,
-    f: &mut [f64],
-    d: &mut [f64],
-    times: &[f64],
-    bounds: &[(f64, f64)],
-    monotone: bool,
-) {
-    let mut prev = f64::INFINITY;
-    for (j, value) in d.iter_mut().enumerate() {
-        let (lo, hi) = bounds[j];
-        *value = value.clamp(lo, hi.min(prev));
-        if monotone {
-            prev = *value;
-            f[j] = f[j].min(CarryCurve::caps(times[j]).0 * spot / *value);
-        }
-    }
-}
-
 const MIN_GROWTH_SPAN: f64 = 1. / 365.;
 
 fn is_declared_cash(chain: &PreparedChain<'_>, k: usize) -> bool {
@@ -1068,240 +1302,6 @@ fn zero_rate_drift(
     } else {
         Some(ZeroRateDrift::Rescale(growth.clamp(0., cfg.max_rate)))
     }
-}
-
-pub(super) fn spot_seed(
-    chain: &PreparedChain<'_>,
-    seed: AmericanSeed<'_>,
-    cfg: &AmericanFitConfig,
-    bounds: &[(f64, f64)],
-    cash_policy: CashPolicy,
-) -> Result<Seed> {
-    let raw = seed.carry;
-    let n = raw.f.len();
-    let selected = selected_rows(chain, &raw.f, cfg.quote_selection);
-    let tick = selected_min_tick(chain, &selected);
-    let books = (0..n).map(|j| parity(chain, j)).collect::<Vec<_>>();
-    let (pilot, support, anchor) = crossings(chain, raw, cfg, &books, tick)?;
-    if cash_policy == CashPolicy::NoPayments {
-        let mut forwards = pilot.f;
-        let mut discounts = pilot.d;
-        clamp_feasible(
-            pilot.s0,
-            &mut forwards,
-            &mut discounts,
-            &pilot.times,
-            bounds,
-            !cfg.allow_negative_rates,
-        );
-        return Ok(Seed {
-            anchor,
-            base: raw.trial(chain, pilot.s0, forwards, discounts, vec![0.0; n])?,
-            plateau: false,
-            plateau_expiries: vec![false; n],
-            allowed: vec![false; n],
-            endogenous_allowed: vec![false; n],
-            selection_noise: vec![0.; n],
-            continuous: true,
-        });
-    }
-    let mut spot = pilot.s0;
-    let front = pilot.a[0];
-    let windows = if anchor == SpotAnchor::Unanchored {
-        &[][..]
-    } else {
-        &seed.plateaus
-    };
-    let mut plateau_expiries = vec![false; n];
-    for plateau in windows {
-        let j = plateau.expiry;
-        plateau_expiries[j - 1..=(j + 1).min(n - 1)].fill(true);
-    }
-    let plateau = plateau_expiries.iter().any(|&p| p);
-    let pair_uncertainty = (0..n)
-        .map(|j| {
-            let f = pilot.f[j];
-            let mut near = books[j].iter().collect::<Vec<_>>();
-            let count = sort_nearest(
-                &mut near,
-                5,
-                f,
-                |p| (p.pair.strike - f).abs(),
-                |p| p.pair.strike,
-            );
-            if near.len() < 3 {
-                return f64::INFINITY;
-            }
-            let mut widths = near[..count].iter().map(|p| p.width).collect::<Vec<_>>();
-            0.5 * median(&mut widths)
-        })
-        .collect::<Vec<_>>();
-    let base_uncertainty = (0.0005 * spot).max(4. * tick);
-    let InteriorDrops {
-        mut h,
-        mut allowed,
-        selection_noise,
-    } = DropScan {
-        chain,
-        books: &books,
-        pilot: &pilot,
-        support: &support,
-        pair_uncertainty: &pair_uncertainty,
-        anchor,
-        base_uncertainty,
-        cfg,
-    }
-    .detect();
-    let mut f = pilot.f;
-    let mut d = pilot.d;
-    let mut later = (1..n)
-        .filter(|&k| support[k - 1] && support[k])
-        .map(|k| (pilot.a[k] / pilot.a[k - 1]).ln() / elapsed(&pilot.times, k))
-        .collect::<Vec<_>>();
-    later.sort_by(f64::total_cmp);
-    let yield_rate = later.get(later.len() / 2).copied().unwrap_or(0.).min(0.);
-    if anchor != SpotAnchor::Unanchored {
-        let front_excess = spot * (yield_rate * pilot.times[0]).exp() - front;
-        // Multi-expiry books estimate continuous yield from later windows and
-        // verify small payments via nested pruning; keep the stricter floor on
-        // single-expiry books where neither guard is available.
-        let front_floor = if n > 1 { 0.001 } else { 0.003 };
-        if front_excess > (4. * tick).max(front_floor * spot)
-            && front_window_anchored(chain, &books[0], spot, front, d[0])
-        {
-            h[0] = spot - front;
-            allowed[0] = true;
-        }
-    } else if support[0]
-        && ((n > 1 && !cfg.allow_negative_rates)
-            || (n == 1 && chain.expiries[0].declared_dividend.is_some()))
-    {
-        // A declared ex-date identifies the window even at a single expiry.
-        // Both exercise plateaus must still support the spot and cash amount.
-        if let Some((before, after)) = front_window_unanchored(chain, cfg, f[0], &selected) {
-            let front_excess = before * (yield_rate * pilot.times[0]).exp() - after;
-            if front_excess > (4. * tick).max(0.0005 * before) {
-                spot = before;
-                h[0] = before - after;
-                // Call exercise can bias the parity slope toward negative rates.
-                // Start at nonnegative financing and keep the configured fit bounds.
-                d[0] = d[0].min(1.);
-                f[0] = after / d[0];
-                allowed[0] = true;
-            }
-        }
-    }
-    if !plateau {
-        match zero_rate_drift(&f, &d, &pilot.times, &support, &h, anchor, cfg) {
-            Some(ZeroRateDrift::Reanchor(growth)) => {
-                for (v, &t) in d.iter_mut().zip(&pilot.times) {
-                    *v = (-growth * t).exp();
-                }
-                spot = f[0] * d[0];
-            }
-            Some(ZeroRateDrift::Rescale(growth)) => {
-                for (j, v) in h.iter_mut().enumerate().skip(1) {
-                    if *v > 0. {
-                        let dt = elapsed(&pilot.times, j);
-                        *v = d[j] * (f[j - 1] * (growth * dt).exp() - f[j]);
-                    }
-                }
-            }
-            None => {}
-        }
-    }
-    // Exercise wings can lack opposite bids, so paired parity cannot veto them.
-    // Use each implied rate up to its window, extending the last to maturity.
-    let mut start = 0;
-    let mut windows = windows.iter().copied().peekable();
-    while let Some(window) = windows.next() {
-        let (j, discount, pv) = (window.expiry, window.discount, window.dividend_pv);
-        let t_ex = chain.expiries[j].declared_dividend.map_or_else(
-            || pilot.times[j].midpoint(pilot.times[j - 1]),
-            |d| d.ex_time,
-        );
-        let mut rate = -discount.ln() / t_ex;
-        if !cfg.allow_negative_rates {
-            rate = rate.clamp(0., cfg.max_rate);
-        }
-        let end = if windows.peek().is_some() { j + 1 } else { n };
-        for (v, &t) in d[start..end].iter_mut().zip(&pilot.times[start..end]) {
-            *v = (-rate * t).exp();
-        }
-        start = end;
-        h[j] = h[j].max(pv);
-        allowed[j] = true;
-    }
-    clamp_feasible(
-        spot,
-        &mut f,
-        &mut d,
-        &pilot.times,
-        bounds,
-        !cfg.allow_negative_rates,
-    );
-    let base_h = h.clone();
-    let a_now = |k: usize| d[k] * f[k];
-    let front_now = a_now(0);
-    let min_growth = -cfg.max_rate.max(0.5);
-    let mut clean_a_slopes: Vec<f64> = (1..n)
-        .filter(|&k| {
-            support[k - 1]
-                && support[k]
-                && base_h[k] == 0.
-                && !is_declared_cash(chain, k)
-                && elapsed(&pilot.times, k) >= MIN_GROWTH_SPAN
-        })
-        .map(|k| (a_now(k) / a_now(k - 1)).ln() / elapsed(&pilot.times, k))
-        .collect();
-    let clean_yield_rate = if clean_a_slopes.is_empty() {
-        yield_rate.clamp(min_growth, 0.)
-    } else {
-        median(&mut clean_a_slopes).clamp(min_growth, 0.)
-    };
-    let mut total = 0.;
-    for (v, &t) in h.iter_mut().zip(&pilot.times) {
-        *v = v.min((CarryCurve::caps(t).1 * spot - total).max(0.));
-        total += *v;
-    }
-    let base = raw.trial(chain, spot, f, d, h)?;
-    let cash = base.try_dividend_pv_steps()?;
-    for (a, &pv) in allowed.iter_mut().zip(cash) {
-        *a |= pv > 0.;
-    }
-    // Keep `seed.base` and `continuous` 100% market-derived so an uncorroborated
-    // external cash declaration never poisons `book::reliability` or activates
-    // the strong zero-yield `A + H = S_0` pin. Enable `allowed[j]` for declared
-    // cash windows unless tight quotes clearly refute a drop there.
-    let endogenous_allowed = allowed.clone();
-    let continuous = !endogenous_allowed.iter().any(|&a| a);
-    let refutation = DeclaredRefutation {
-        chain,
-        books: &books,
-        base: &base,
-        base_h: &base_h,
-        support: &support,
-        endogenous_allowed: &endogenous_allowed,
-        pair_uncertainty: &pair_uncertainty,
-        anchor,
-        base_uncertainty,
-        clean_yield_rate,
-        min_growth,
-        max_rate: cfg.max_rate,
-        spot,
-        front_now,
-    };
-    refutation.reopen_allowed(&mut allowed);
-    Ok(Seed {
-        anchor,
-        base,
-        plateau,
-        plateau_expiries,
-        allowed,
-        endogenous_allowed,
-        selection_noise,
-        continuous,
-    })
 }
 
 #[cfg(test)]

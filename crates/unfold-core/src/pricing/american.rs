@@ -101,23 +101,6 @@ impl<'a> TreeSchedule<'a> {
     }
 }
 
-#[cfg(test)]
-impl<'a> TreeSchedule<'a> {
-    pub(crate) fn zero_yield_for_test(
-        times: &'a [f64],
-        log_discounts: Vec<f64>,
-        spot: f64,
-    ) -> Self {
-        Self {
-            times,
-            spot,
-            max_prepaid: spot,
-            log_discounts,
-            log_prepaid: vec![0.; times.len()],
-        }
-    }
-}
-
 impl DividendSchedule {
     fn cash_flows_before(&self, maturity: f64) -> Vec<CashDividend> {
         cash_events_before(&self.events, maturity)
@@ -598,6 +581,23 @@ impl ExerciseFloor {
                 .copied()
                 .zip(carry.d[..j].iter().copied())
                 .collect(),
+        }
+    }
+}
+
+#[cfg(test)]
+impl<'a> TreeSchedule<'a> {
+    pub(crate) fn zero_yield_for_test(
+        times: &'a [f64],
+        log_discounts: Vec<f64>,
+        spot: f64,
+    ) -> Self {
+        Self {
+            times,
+            spot,
+            max_prepaid: spot,
+            log_discounts,
+            log_prepaid: vec![0.; times.len()],
         }
     }
 }

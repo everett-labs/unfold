@@ -47,26 +47,6 @@ pub(super) fn lines<'a>(text: &'a str, language: Option<&str>) -> impl Iterator<
     })
 }
 
-fn run(text: &str, mark: char) -> usize {
-    text.len() - text.trim_start_matches(mark).len()
-}
-
-fn escaped(prefix: &str) -> bool {
-    (prefix.len() - prefix.trim_end_matches('\\').len()) % 2 == 1
-}
-
-fn span_end(text: &str, size: usize) -> Option<usize> {
-    let mut rest = text;
-    while let Some(pos) = rest.find('`') {
-        let len = run(&rest[pos..], '`');
-        rest = &rest[pos + len..];
-        if len == size {
-            return Some(text.len() - rest.len());
-        }
-    }
-    None
-}
-
 // Only hide a span if a matching run of backticks closes it. Keep newlines for diagnostics.
 pub(super) fn prose(text: &str) -> String {
     let text = lines(text, None).collect::<Vec<_>>().join("\n");
@@ -87,32 +67,6 @@ pub(super) fn prose(text: &str) -> String {
     }
     result.push_str(rest);
     result
-}
-
-fn destination(input: &str) -> &str {
-    let input = input.trim_start();
-    if let Some(path) = input.strip_prefix('<').and_then(|s| s.split_once('>')) {
-        return path.0;
-    }
-    let mut depth = 0;
-    for (i, c) in input.char_indices() {
-        match c {
-            '(' => depth += 1,
-            ')' if depth > 0 => depth -= 1,
-            ')' => return &input[..i],
-            _ if c.is_whitespace() => return &input[..i],
-            _ => (),
-        }
-    }
-    input
-}
-
-fn label_key(label: &str) -> String {
-    label
-        .split_whitespace()
-        .collect::<Vec<_>>()
-        .join(" ")
-        .to_lowercase()
 }
 
 pub(super) fn items(text: &str) -> Vec<(usize, Item<'_>)> {
@@ -188,6 +142,92 @@ pub(super) fn items(text: &str) -> Vec<(usize, Item<'_>)> {
     found
 }
 
+pub(super) fn after_scheme(url: &str) -> Option<&str> {
+    let (name, rest) = url.split_once(':')?;
+    let valid = name.starts_with(|c: char| c.is_ascii_alphabetic())
+        && name
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"+.-".contains(&b));
+    valid.then_some(rest)
+}
+
+pub(super) fn headings(text: &str) -> HashSet<String> {
+    let mut slugs = HashSet::new();
+    let mut previous = "";
+    for line in lines(text, None) {
+        let line = line.trim();
+        let hashes = run(line, '#');
+        let heading =
+            if (1..=6).contains(&hashes) && line[hashes..].starts_with(char::is_whitespace) {
+                Some(line[hashes..].trim())
+            } else if !previous.is_empty()
+                && !line.is_empty()
+                && (run(line, '=') == line.len() || run(line, '-') == line.len())
+            {
+                Some(previous)
+            } else {
+                None
+            };
+        previous = line;
+        if let Some(heading) = heading {
+            let slug = slug(heading);
+            let mut candidate = slug.clone();
+            let mut suffix = 0;
+            while !slugs.insert(candidate.clone()) {
+                suffix += 1;
+                candidate = format!("{slug}-{suffix}");
+            }
+        }
+    }
+    slugs
+}
+
+fn run(text: &str, mark: char) -> usize {
+    text.len() - text.trim_start_matches(mark).len()
+}
+
+fn escaped(prefix: &str) -> bool {
+    (prefix.len() - prefix.trim_end_matches('\\').len()) % 2 == 1
+}
+
+fn span_end(text: &str, size: usize) -> Option<usize> {
+    let mut rest = text;
+    while let Some(pos) = rest.find('`') {
+        let len = run(&rest[pos..], '`');
+        rest = &rest[pos + len..];
+        if len == size {
+            return Some(text.len() - rest.len());
+        }
+    }
+    None
+}
+
+fn destination(input: &str) -> &str {
+    let input = input.trim_start();
+    if let Some(path) = input.strip_prefix('<').and_then(|s| s.split_once('>')) {
+        return path.0;
+    }
+    let mut depth = 0;
+    for (i, c) in input.char_indices() {
+        match c {
+            '(' => depth += 1,
+            ')' if depth > 0 => depth -= 1,
+            ')' => return &input[..i],
+            _ if c.is_whitespace() => return &input[..i],
+            _ => (),
+        }
+    }
+    input
+}
+
+fn label_key(label: &str) -> String {
+    label
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+        .to_lowercase()
+}
+
 // A pair of prices such as $98.59 and $90 also has two unescaped dollar signs.
 fn latex(text: &str) -> Option<&str> {
     let (expr, _) = text[1..].lines().next()?.split_once('$')?;
@@ -202,15 +242,6 @@ fn is_url(text: &str) -> bool {
         text.get(..prefix.len())
             .is_some_and(|s| s.eq_ignore_ascii_case(prefix))
     })
-}
-
-pub(super) fn after_scheme(url: &str) -> Option<&str> {
-    let (name, rest) = url.split_once(':')?;
-    let valid = name.starts_with(|c: char| c.is_ascii_alphabetic())
-        && name
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || b"+.-".contains(&b));
-    valid.then_some(rest)
 }
 
 // A '>' in quoted alt text does not close the tag.
@@ -261,37 +292,6 @@ fn html<'a>(tag: &'a str, mut emit: impl FnMut(Item<'a>)) {
             _ => (),
         }
     }
-}
-
-pub(super) fn headings(text: &str) -> HashSet<String> {
-    let mut slugs = HashSet::new();
-    let mut previous = "";
-    for line in lines(text, None) {
-        let line = line.trim();
-        let hashes = run(line, '#');
-        let heading =
-            if (1..=6).contains(&hashes) && line[hashes..].starts_with(char::is_whitespace) {
-                Some(line[hashes..].trim())
-            } else if !previous.is_empty()
-                && !line.is_empty()
-                && (run(line, '=') == line.len() || run(line, '-') == line.len())
-            {
-                Some(previous)
-            } else {
-                None
-            };
-        previous = line;
-        if let Some(heading) = heading {
-            let slug = slug(heading);
-            let mut candidate = slug.clone();
-            let mut suffix = 0;
-            while !slugs.insert(candidate.clone()) {
-                suffix += 1;
-                candidate = format!("{slug}-{suffix}");
-            }
-        }
-    }
-    slugs
 }
 
 fn slug(heading: &str) -> String {

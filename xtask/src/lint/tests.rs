@@ -127,7 +127,7 @@ fn only_required_test_predicates_exclude_an_item() {
         "all(unix, all(test, windows))",
     ] {
         let source = format!(
-            "#[cfg({cfg})] #[inline] pub(crate) fn f() {{ panic!() }}\nfn g() {{ todo!() }}"
+            "fn g() {{ todo!() }}\n#[cfg({cfg})] #[inline] pub(crate) fn f() {{ panic!() }}"
         );
         let errors = diagnostics(&source);
         assert_eq!(errors.len(), 1, "{cfg}: {errors:?}");
@@ -223,7 +223,10 @@ fn gated_items_end_before_the_next_production_call() {
         let source = format!("#[cfg(test)] {item}\nfn live() {{\nassert!(live);\n}}");
         assert_eq!(
             diagnostics(&source),
-            ["src/lib.rs:3:1: forbidden macro assert!"],
+            [
+                "src/lib.rs:2:1: move #[cfg(test)] items to the end of the module",
+                "src/lib.rs:3:1: forbidden macro assert!",
+            ],
             "{item}"
         );
     }
@@ -518,9 +521,6 @@ pub use crate::b::Other;
 pub(crate) use crate::a::Internal;
 pub(super) use crate::b::ParentOnly;
 
-#[cfg(test)]
-use std::collections::HashMap;
-
 mod inner {
     use std::fmt;
 
@@ -528,6 +528,9 @@ mod inner {
 
     pub use crate::a::Exported;
 }
+
+#[cfg(test)]
+use std::collections::HashMap;
 
 #[cfg(test)]
 mod tests {
@@ -700,10 +703,10 @@ pub use crate::surface::Trait as _;
 
 pub(crate) use crate::surface::Hidden as Aliased;
 
+pub fn defined_in_root() {}
+
 #[cfg(test)]
 pub use crate::surface::TestOnlyReexport;
-
-pub fn defined_in_root() {}
 "#;
     let consumer = r#"
 use crate::Aliased;
@@ -798,10 +801,10 @@ pub use crate::surface::Hidden as Aliased;
 pub use crate::surface::Surface;
 pub use crate::surface::Trait as _;
 
+pub fn defined_in_root() {}
+
 #[cfg(test)]
 pub use crate::surface::TestOnlyReexport;
-
-pub fn defined_in_root() {}
 "#;
     let consumer = r#"
 use crate::Hidden;

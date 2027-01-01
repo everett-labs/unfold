@@ -14,6 +14,126 @@
 
 //! Invert signed Black delta by matching OTM prices at fixed d1.
 
+pub(super) fn resolve(
+    source: Source<'_>,
+    maturity: f64,
+    kind: OptionKind,
+    target: f64,
+    basis: DeltaBasis,
+    m: f64,
+    iv: impl Fn(f64) -> Result<Option<f64>>,
+) -> Result<Option<DeltaPoint>> {
+    let Some(z) = fixed_d1(kind, target, m)? else {
+        return Ok(None);
+    };
+    let (f, sqrt_t) = (source.forward(), maturity.sqrt());
+    let hint = iv(f)?.unwrap_or_default() * sqrt_t;
+    let candidates = Query { source, z }.candidates(hint)?;
+    let d = target.abs();
+    let tolerance = 1e-9_f64.min(1e-5 * d.min(m - d));
+    let joins = match source {
+        Source::Mixture(mix) => mix
+            .joins()
+            .into_iter()
+            .map(|x| (f * x).to_bits())
+            .collect::<Vec<_>>(),
+        Source::Contracted(_) => Vec::new(),
+    };
+    // For deltas indistinguishable at rounding precision, prefer the closest join strike.
+    let rank = |p: DeltaPoint| {
+        let distance = joins
+            .iter()
+            .fold(33, |d, k| d.min(k.abs_diff(p.strike.to_bits())));
+        let floor = tolerance.min(16. * f64::EPSILON * d);
+        let err = (p.delta - target).abs();
+        (err.max(floor), distance, err)
+    };
+    let delta_at = |k: f64, iv: f64| m * black_forward_delta(kind, k / f, iv * sqrt_t);
+    let mut failed = false;
+    let mut verify = |Candidate(s_lo, s_hi, join, upward_jump)| -> Result<Option<DeltaPoint>> {
+        let [a, b] = [s_lo, s_hi].map(|s| log_ratio(z, s).exp());
+        let mut centers = [a, b, join.unwrap_or(a)].map(|x| (f * x).to_bits());
+        centers.sort_unstable();
+        let mut probes = Vec::new();
+        for k in centers {
+            probes.extend((-2..=2).filter_map(|i| k.checked_add_signed(i)));
+        }
+        let [mut lo, _, hi] = centers;
+        let mut probe = |a, b| {
+            probe_strikes(&mut probes, a, b, target, |bits| {
+                let k = f64::from_bits(bits);
+                Ok(iv(k)?.map(|vol| delta_at(k, vol)))
+            })
+        };
+        // Rounding K / F decides which adjacent strikes straddle the jump.
+        if let Some(j) = join {
+            let below = |k| below_join(k / f, j);
+            let (l, h) = (f64::from_bits(lo), f64::from_bits(hi));
+            if below(l) && !below(h) {
+                let before = bisect(l, h, below).to_bits();
+                probe(lo, before)?;
+                lo = before + 1;
+            }
+        }
+        probe(lo, hi)?;
+        probes.sort_unstable();
+        probes.dedup();
+        probes.retain(|&bits| representable(f, f64::from_bits(bits)));
+        let (mut best, mut prev) = (None, None);
+        let (mut all_strict, mut bracket) = (true, false);
+        for bits in probes {
+            let strike = f64::from_bits(bits);
+            let Some(iv) = iv(strike)? else {
+                all_strict = false;
+                prev = None;
+                continue;
+            };
+            let delta = delta_at(strike, iv);
+            let error = delta - target;
+            if let Some((last, err)) = prev {
+                bracket |= bits == last + 1 && crosses(err, error);
+            }
+            prev = Some((bits, error));
+            let point = DeltaPoint {
+                basis,
+                strike,
+                iv,
+                delta,
+            };
+            if best.is_none_or(|p| rank(point) < rank(p)) {
+                best = Some(point);
+            }
+        }
+        if best.is_some_and(|p| (p.delta - target).abs() <= tolerance) {
+            Ok(best)
+        } else {
+            // A zero wing has no strict delta on the other side of the join.
+            let skipped = upward_jump && (all_strict || bracket);
+            failed |= best.is_some() && skipped;
+            Ok(None)
+        }
+    };
+    let mut found: Option<DeltaPoint> = None;
+    for c in candidates {
+        let Some(p) = verify(c)? else { continue };
+        if let Some(prev) = found {
+            if (p.strike - prev.strike).abs() > 1e-10 * prev.strike
+                && p.strike.to_bits().abs_diff(prev.strike.to_bits()) > 1
+            {
+                bail!(UnfoldError::solver_failure("multiple strikes match delta"));
+            }
+            if rank(p) >= rank(prev) {
+                continue;
+            }
+        }
+        found = Some(p);
+    }
+    if found.is_none() && failed {
+        bail!(UnfoldError::solver_failure("strict IV missed delta"));
+    }
+    Ok(found)
+}
+
 use std::convert::Infallible;
 use std::f64::consts::FRAC_1_SQRT_2;
 use std::f64::consts::PI;
@@ -737,126 +857,6 @@ fn probe_strikes(
     }
     probes.extend(lo.saturating_sub(2)..=hi.saturating_add(2));
     Ok(())
-}
-
-pub(super) fn resolve(
-    source: Source<'_>,
-    maturity: f64,
-    kind: OptionKind,
-    target: f64,
-    basis: DeltaBasis,
-    m: f64,
-    iv: impl Fn(f64) -> Result<Option<f64>>,
-) -> Result<Option<DeltaPoint>> {
-    let Some(z) = fixed_d1(kind, target, m)? else {
-        return Ok(None);
-    };
-    let (f, sqrt_t) = (source.forward(), maturity.sqrt());
-    let hint = iv(f)?.unwrap_or_default() * sqrt_t;
-    let candidates = Query { source, z }.candidates(hint)?;
-    let d = target.abs();
-    let tolerance = 1e-9_f64.min(1e-5 * d.min(m - d));
-    let joins = match source {
-        Source::Mixture(mix) => mix
-            .joins()
-            .into_iter()
-            .map(|x| (f * x).to_bits())
-            .collect::<Vec<_>>(),
-        Source::Contracted(_) => Vec::new(),
-    };
-    // For deltas indistinguishable at rounding precision, prefer the closest join strike.
-    let rank = |p: DeltaPoint| {
-        let distance = joins
-            .iter()
-            .fold(33, |d, k| d.min(k.abs_diff(p.strike.to_bits())));
-        let floor = tolerance.min(16. * f64::EPSILON * d);
-        let err = (p.delta - target).abs();
-        (err.max(floor), distance, err)
-    };
-    let delta_at = |k: f64, iv: f64| m * black_forward_delta(kind, k / f, iv * sqrt_t);
-    let mut failed = false;
-    let mut verify = |Candidate(s_lo, s_hi, join, upward_jump)| -> Result<Option<DeltaPoint>> {
-        let [a, b] = [s_lo, s_hi].map(|s| log_ratio(z, s).exp());
-        let mut centers = [a, b, join.unwrap_or(a)].map(|x| (f * x).to_bits());
-        centers.sort_unstable();
-        let mut probes = Vec::new();
-        for k in centers {
-            probes.extend((-2..=2).filter_map(|i| k.checked_add_signed(i)));
-        }
-        let [mut lo, _, hi] = centers;
-        let mut probe = |a, b| {
-            probe_strikes(&mut probes, a, b, target, |bits| {
-                let k = f64::from_bits(bits);
-                Ok(iv(k)?.map(|vol| delta_at(k, vol)))
-            })
-        };
-        // Rounding K / F decides which adjacent strikes straddle the jump.
-        if let Some(j) = join {
-            let below = |k| below_join(k / f, j);
-            let (l, h) = (f64::from_bits(lo), f64::from_bits(hi));
-            if below(l) && !below(h) {
-                let before = bisect(l, h, below).to_bits();
-                probe(lo, before)?;
-                lo = before + 1;
-            }
-        }
-        probe(lo, hi)?;
-        probes.sort_unstable();
-        probes.dedup();
-        probes.retain(|&bits| representable(f, f64::from_bits(bits)));
-        let (mut best, mut prev) = (None, None);
-        let (mut all_strict, mut bracket) = (true, false);
-        for bits in probes {
-            let strike = f64::from_bits(bits);
-            let Some(iv) = iv(strike)? else {
-                all_strict = false;
-                prev = None;
-                continue;
-            };
-            let delta = delta_at(strike, iv);
-            let error = delta - target;
-            if let Some((last, err)) = prev {
-                bracket |= bits == last + 1 && crosses(err, error);
-            }
-            prev = Some((bits, error));
-            let point = DeltaPoint {
-                basis,
-                strike,
-                iv,
-                delta,
-            };
-            if best.is_none_or(|p| rank(point) < rank(p)) {
-                best = Some(point);
-            }
-        }
-        if best.is_some_and(|p| (p.delta - target).abs() <= tolerance) {
-            Ok(best)
-        } else {
-            // A zero wing has no strict delta on the other side of the join.
-            let skipped = upward_jump && (all_strict || bracket);
-            failed |= best.is_some() && skipped;
-            Ok(None)
-        }
-    };
-    let mut found: Option<DeltaPoint> = None;
-    for c in candidates {
-        let Some(p) = verify(c)? else { continue };
-        if let Some(prev) = found {
-            if (p.strike - prev.strike).abs() > 1e-10 * prev.strike
-                && p.strike.to_bits().abs_diff(prev.strike.to_bits()) > 1
-            {
-                bail!(UnfoldError::solver_failure("multiple strikes match delta"));
-            }
-            if rank(p) >= rank(prev) {
-                continue;
-            }
-        }
-        found = Some(p);
-    }
-    if found.is_none() && failed {
-        bail!(UnfoldError::solver_failure("strict IV missed delta"));
-    }
-    Ok(found)
 }
 
 #[cfg(test)]

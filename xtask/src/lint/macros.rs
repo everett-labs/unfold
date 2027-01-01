@@ -50,14 +50,6 @@ impl Rule for ForbiddenMacros {
     }
 }
 
-fn check_macro_ident(ident: &Ident, diagnostics: &mut Diagnostics<'_>) {
-    let raw = ident.to_string();
-    let name = raw.strip_prefix("r#").unwrap_or(&raw);
-    if is_forbidden_macro(name) {
-        diagnostics.report(ident.span(), format_args!("forbidden macro {name}!"));
-    }
-}
-
 // Inspect unexpanded macro bodies (such as `macro_rules!` templates or
 // wrapper macros) for user-written forbidden macro invocations.
 pub(super) fn for_each_macro(tokens: &TokenStream, visit: &mut impl FnMut(&Ident)) {
@@ -75,6 +67,14 @@ pub(super) fn for_each_macro(tokens: &TokenStream, visit: &mut impl FnMut(&Ident
             TokenTree::Group(group) => for_each_macro(&group.stream(), visit),
             TokenTree::Punct(_) | TokenTree::Literal(_) => {}
         }
+    }
+}
+
+fn check_macro_ident(ident: &Ident, diagnostics: &mut Diagnostics<'_>) {
+    let raw = ident.to_string();
+    let name = raw.strip_prefix("r#").unwrap_or(&raw);
+    if is_forbidden_macro(name) {
+        diagnostics.report(ident.span(), format_args!("forbidden macro {name}!"));
     }
 }
 

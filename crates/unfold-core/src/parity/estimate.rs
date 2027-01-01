@@ -38,20 +38,6 @@ pub(super) fn futures_discount_prior(spec: ContractSpec, t: f64) -> f64 {
     }
 }
 
-fn extract_plateaus(data: &ParityData) -> Vec<ExercisePlateau> {
-    data.exercise_windows
-        .iter()
-        .map(|e| {
-            let discount = (e.spot - e.call.mid.value()) / e.call.strike;
-            ExercisePlateau {
-                expiry: e.expiry,
-                discount,
-                dividend_pv: e.put.mid.value() + e.spot - discount * e.put.strike,
-            }
-        })
-        .collect()
-}
-
 /// Estimate carry from raw quotes, seeding the direct fit for American contracts.
 pub(crate) fn estimate(chain: &PreparedChain<'_>, cfg: &CarryConfig) -> Result<CarryCurve> {
     estimate_with(chain, cfg, false).map(|(curve, _)| curve)
@@ -137,6 +123,20 @@ pub(super) fn plateaus(
     paired_only: bool,
 ) -> Result<Vec<ExercisePlateau>> {
     Ok(extract_plateaus(&collect_with(chain, cfg, paired_only)?))
+}
+
+fn extract_plateaus(data: &ParityData) -> Vec<ExercisePlateau> {
+    data.exercise_windows
+        .iter()
+        .map(|e| {
+            let discount = (e.spot - e.call.mid.value()) / e.call.strike;
+            ExercisePlateau {
+                expiry: e.expiry,
+                discount,
+                dividend_pv: e.put.mid.value() + e.spot - discount * e.put.strike,
+            }
+        })
+        .collect()
 }
 
 fn estimate_with(
