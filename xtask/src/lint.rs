@@ -19,6 +19,7 @@
 
 mod imports;
 mod macros;
+mod tokens;
 mod walk;
 
 use std::collections::BTreeSet;
@@ -38,12 +39,20 @@ use syn::Macro;
 use syn::UseTree;
 use syn::Visibility;
 
-const RULES: &[&dyn Rule] = &[&macros::ForbiddenMacros, &imports::ImportPaths];
+use crate::ROOT;
+use crate::lint::imports::ImportPaths;
+use crate::lint::macros::ForbiddenMacros;
+use crate::lint::tokens::normalize_ident;
+use crate::lint::walk::WalkInput;
+use crate::lint::walk::is_test_only;
+use crate::lint::walk::walk_file;
+
+const RULES: &[&dyn Rule] = &[&ForbiddenMacros, &ImportPaths];
 
 pub fn check() -> io::Result<()> {
     let mut errors = Vec::new();
     for parent in ["crates", "bindings"] {
-        let dir = Path::new(super::ROOT).join(parent);
+        let dir = Path::new(ROOT).join(parent);
         for entry in fs::read_dir(dir)? {
             let src = entry?.path().join("src");
             if src.is_dir() {
@@ -51,6 +60,7 @@ pub fn check() -> io::Result<()> {
             }
         }
     }
+    check_crate(&Path::new(ROOT).join("xtask/src"), &mut errors)?;
     if !errors.is_empty() {
         errors.sort();
         for error in errors {
@@ -71,6 +81,7 @@ pub(super) enum SourceScope {
 pub(super) struct FileContext<'a> {
     pub scope: SourceScope,
     pub in_block: bool,
+    pub in_visibility: bool,
     pub module_path: &'a [String],
     pub crate_modules: &'a BTreeSet<Vec<String>>,
     pub root_reexports: &'a BTreeSet<String>,
@@ -121,7 +132,7 @@ impl<'a> CrateScan<'a> {
     }
 
     fn collect_file(&mut self, path: &Path, scope: SourceScope) -> io::Result<()> {
-        let relative = path.strip_prefix(super::ROOT).unwrap_or(path).to_path_buf();
+        let relative = path.strip_prefix(ROOT).unwrap_or(path).to_path_buf();
         let module_path = module_path_for(self.src_root, path);
         let source = fs::read_to_string(path)?;
         self.collect_source(relative, scope, module_path, &source);
@@ -137,7 +148,7 @@ impl<'a> CrateScan<'a> {
     ) {
         match syn::parse_file(source) {
             Ok(file) => {
-                if scope == SourceScope::Production && !walk::is_test_only(&file.attrs) {
+                if scope == SourceScope::Production && !is_test_only(&file.attrs) {
                     if module_path.is_empty() {
                         collect_root_reexports(&file.items, &mut self.root_reexports);
                     } else {
@@ -174,9 +185,9 @@ impl<'a> CrateScan<'a> {
                 path: &entry.relative,
                 errors: self.errors,
             };
-            walk::walk_file(
+            walk_file(
                 &entry.file,
-                walk::WalkInput {
+                WalkInput {
                     scope: entry.scope,
                     module_path: entry.module_path,
                     crate_modules: &self.crate_modules,
@@ -215,8 +226,7 @@ fn module_path_for(src_root: &Path, file: &Path) -> Vec<String> {
 fn collect_root_reexports(items: &[Item], root_reexports: &mut BTreeSet<String>) {
     for item in items {
         if let Item::Use(item_use) = item {
-            if matches!(item_use.vis, Visibility::Inherited) || walk::is_test_only(&item_use.attrs)
-            {
+            if matches!(item_use.vis, Visibility::Inherited) || is_test_only(&item_use.attrs) {
                 continue;
             }
             collect_reexport_names(&item_use.tree, None, root_reexports);
@@ -264,11 +274,11 @@ fn collect_inline_mods(
 ) {
     for item in items {
         if let Item::Mod(item_mod) = item {
-            if walk::is_test_only(&item_mod.attrs) {
+            if is_test_only(&item_mod.attrs) {
                 continue;
             }
             let mut path = prefix.to_vec();
-            path.push(item_mod.ident.to_string());
+            path.push(normalize_ident(&item_mod.ident.to_string()).to_owned());
             crate_modules.insert(path.clone());
             if let Some((_, nested)) = &item_mod.content {
                 collect_inline_mods(nested, &path, crate_modules);
@@ -315,8 +325,20 @@ trait Rule {
         _diagnostics: &mut Diagnostics<'_>,
     ) {
     }
-    fn check_macro(&self, _mac: &Macro, _diagnostics: &mut Diagnostics<'_>) {}
-    fn check_verbatim(&self, _tokens: &TokenStream, _diagnostics: &mut Diagnostics<'_>) {}
+    fn check_macro(
+        &self,
+        _mac: &Macro,
+        _ctx: &FileContext<'_>,
+        _diagnostics: &mut Diagnostics<'_>,
+    ) {
+    }
+    fn check_verbatim(
+        &self,
+        _tokens: &TokenStream,
+        _ctx: &FileContext<'_>,
+        _diagnostics: &mut Diagnostics<'_>,
+    ) {
+    }
     fn check_use(
         &self,
         _item: &ItemUse,

@@ -19,7 +19,12 @@ use std::io::ErrorKind;
 use std::path::Path;
 use std::process;
 
-use markdown::Item;
+use crate::docs::markdown::Item;
+use crate::docs::markdown::after_scheme;
+use crate::docs::markdown::headings;
+use crate::docs::markdown::items;
+use crate::docs::markdown::lines;
+use crate::docs::markdown::prose;
 
 const REPO: &[&str] = &["README.md", "bindings/README.md"];
 const CORE: &str = "crates/unfold-core/README.md";
@@ -86,7 +91,7 @@ fn check_dependency(file: &str, text: &str, manifest: &str) -> Vec<String> {
         return vec!["Cargo.toml: missing or invalid workspace.package.version".into()];
     };
     let quoted = [format!("\"{expected}\""), format!("'{expected}'")];
-    let mut entries = markdown::lines(text, Some("toml"))
+    let mut entries = lines(text, Some("toml"))
         .enumerate()
         .filter_map(|(i, line)| Some((i + 1, assignment(line, "unfold-core")?)))
         .peekable();
@@ -104,9 +109,9 @@ fn check_dependency(file: &str, text: &str, manifest: &str) -> Vec<String> {
 }
 
 fn check_readme(file: &str, text: &str) -> Vec<String> {
-    let prose = markdown::prose(text);
+    let prose = prose(text);
     let mut errors = Vec::new();
-    for (line, item) in markdown::items(&prose) {
+    for (line, item) in items(&prose) {
         let message = match item {
             Item::Link(url) => match check_link(file, text, url) {
                 Ok(()) => continue,
@@ -125,7 +130,7 @@ fn check_readme(file: &str, text: &str) -> Vec<String> {
 fn check_link(file: &str, text: &str, url: &str) -> Result<(), String> {
     let registry = REGISTRY.contains(&file);
     let lower = url.to_ascii_lowercase();
-    let scheme = markdown::after_scheme(&lower);
+    let scheme = after_scheme(&lower);
     let remote = scheme.unwrap_or(&lower).strip_prefix("//");
     if let Some(remote) = remote {
         let authority = remote.split(['/', '?', '#']).next().unwrap();
@@ -183,9 +188,9 @@ fn check_local(file: &str, text: &str, url: &str) -> Result<(), String> {
         return Ok(());
     }
     let headings = if target == source {
-        markdown::headings(text)
+        headings(text)
     } else {
-        markdown::headings(&fs::read_to_string(target).map_err(|e| e.to_string())?)
+        headings(&fs::read_to_string(target).map_err(|e| e.to_string())?)
     };
     if !headings.contains(&decode(fragment)) {
         return Err("no matching Markdown heading".into());

@@ -22,7 +22,14 @@ mod solver;
 
 use std::f64::consts::LN_2;
 
+use crate::carry::inverse::estimate;
+use crate::carry::inverse::fill_missing;
+use crate::carry::joint::Estimates;
+use crate::carry::joint::dividend_cap;
+use crate::carry::joint::fit;
+use crate::carry::joint::prepaid_cap;
 use crate::carry::parity::ForwardReference;
+use crate::carry::parity::collect_with;
 use crate::chain::ContractSpec;
 use crate::chain::DeliveryCalendar;
 use crate::chain::DeliveryGroup;
@@ -672,7 +679,7 @@ impl CarryCurve {
             chain,
             self.times.clone(),
             self.expiries.clone(),
-            joint::Estimates {
+            Estimates {
                 spot,
                 prepaid,
                 discounts: d,
@@ -685,7 +692,7 @@ impl CarryCurve {
     }
 
     pub(crate) fn caps(t: f64) -> (f64, f64) {
-        (joint::prepaid_cap(t), joint::dividend_cap(t))
+        (prepaid_cap(t), dividend_cap(t))
     }
 
     pub(crate) fn plateaus(
@@ -693,7 +700,7 @@ impl CarryCurve {
         cfg: &CarryConfig,
         paired_only: bool,
     ) -> Result<Vec<(usize, f64, f64)>> {
-        Ok(parity::collect_with(chain, cfg, paired_only)?
+        Ok(collect_with(chain, cfg, paired_only)?
             .exercise_windows
             .into_iter()
             .map(|e| {
@@ -1114,11 +1121,11 @@ fn estimate_carry_with(
     let times: Vec<_> = chain.expiries.iter().map(|e| e.maturity).collect();
     let spec = chain.spec;
     if spec.is_inverse() {
-        return inverse::estimate(chain, expiries, times);
+        return estimate(chain, expiries, times);
     }
 
-    let data = parity::collect_with(chain, cfg, paired_only)?;
-    let mut estimates = joint::fit(&data, &times, chain, cfg)?;
+    let data = collect_with(chain, cfg, paired_only)?;
+    let mut estimates = fit(&data, &times, chain, cfg)?;
     let sources = data
         .slices
         .iter()
@@ -1162,13 +1169,13 @@ fn linear_curve(
     chain: &PreparedChain<'_>,
     times: Vec<f64>,
     expiries: Vec<Option<String>>,
-    estimates: joint::Estimates,
+    estimates: Estimates,
     forwards: Vec<f64>,
     sources: Vec<CarrySource>,
     publication: Publication,
 ) -> Result<CarryCurve> {
     let spec = chain.spec;
-    let joint::Estimates {
+    let Estimates {
         prepaid,
         spot,
         discounts,
@@ -1389,7 +1396,7 @@ impl CarryInputs {
                 *f = f64::NAN;
             }
         }
-        inverse::fill_missing(&self.times, &mut expected, &mut sources, spot)
+        fill_missing(&self.times, &mut expected, &mut sources, spot)
             .map_err(|_| UnfoldError::invalid_input("missing inverse anchor"))?;
         for (j, row) in rows.iter().enumerate() {
             if sources[j] != self.sources[j]

@@ -16,13 +16,15 @@
 //! - Production code must use `crate::...` rather than relative `super::` / `self::` paths or
 //!   unqualified child-module imports (including `pub use`, `pub(crate) use`, and `pub(super) use`
 //!   re-exports).
+//! - Import local items at module level. Inline paths through `crate` or a child module are
+//!   forbidden except in restricted visibility such as `pub(in crate::parent)`.
 //! - Production code outside the crate root must import items from their defining modules rather
 //!   than through crate-root re-exports (`use crate::Reexport;` or inline `crate::Reexport::...`).
 //! - Production code must not bare-import local modules in private or restricted `use` items (`use
 //!   crate::foo::bar;`, `pub(crate) use crate::foo::bar;`) or hide non-enum `use` statements inside
 //!   function/block bodies (`pub use crate::foo::bar;` public module re-exports remain allowed).
-//! - Test code may use `use super::*;` to access tested private items, but must use `crate::...`
-//!   for all other local imports and paths (no `super::super`).
+//! - Test code may use inline local paths and `use super::*;` to access tested private items. Other
+//!   relative `super::` and `self::` imports and paths are forbidden.
 //! - Contiguous `use` runs must be grouped and blank-line separated by `(visibility, origin)`:
 //!   private `use`, then `pub use`, then restricted `pub(...) use`, each ordered `std`/`core`/
 //!   `alloc`, external crates, then local (`crate`/`super`/`self`).
@@ -30,18 +32,23 @@
 use std::cmp::Ordering;
 
 use proc_macro2::Span;
+use proc_macro2::TokenStream;
 use syn::Item;
 use syn::ItemUse;
+use syn::Macro;
 use syn::Path;
 use syn::UseTree;
 use syn::Visibility;
 use syn::spanned::Spanned;
 
-use super::Diagnostics;
-use super::FileContext;
-use super::Rule;
-use super::SourceScope;
-use super::walk::is_test_only;
+use crate::lint::Diagnostics;
+use crate::lint::FileContext;
+use crate::lint::Rule;
+use crate::lint::SourceScope;
+use crate::lint::tokens::ScannedItem;
+use crate::lint::tokens::normalize_ident;
+use crate::lint::tokens::scan_tokens;
+use crate::lint::walk::is_test_only;
 
 pub(super) struct ImportPaths;
 
@@ -60,10 +67,7 @@ impl Rule for ImportPaths {
     }
 
     fn check_use(&self, item: &ItemUse, ctx: &FileContext<'_>, diagnostics: &mut Diagnostics<'_>) {
-        match ctx.scope {
-            SourceScope::Production => check_production_use(item, ctx, diagnostics),
-            SourceScope::Test => check_test_use(item, diagnostics),
-        }
+        check_use_item(item, ctx, diagnostics);
     }
 
     fn check_path(&self, path: &Path, ctx: &FileContext<'_>, diagnostics: &mut Diagnostics<'_>) {
@@ -73,37 +77,118 @@ impl Rule for ImportPaths {
         let Some(first) = path.segments.first() else {
             return;
         };
-        let ident = first.ident.to_string();
-        match (ctx.scope, ident.as_str()) {
-            (SourceScope::Production, "super") => diagnostics.report(
-                first.ident.span(),
-                "use `crate::...` instead of relative `super::...` path",
-            ),
-            (SourceScope::Production, "self") => diagnostics.report(
-                first.ident.span(),
-                "use `crate::...` instead of relative `self::...` path",
-            ),
-            (SourceScope::Production, "crate") => {
-                if let Some(second) = path.segments.get(1) {
-                    report_root_reexport(
-                        &second.ident.to_string(),
-                        second.ident.span(),
-                        ctx,
-                        diagnostics,
-                    );
-                }
-            }
-            (SourceScope::Test, "super") => diagnostics.report(
-                first.ident.span(),
-                "use `crate::...` or `use super::*;` instead of `super::...` path",
-            ),
-            (SourceScope::Test, "self") => diagnostics.report(
-                first.ident.span(),
-                "use `crate::...` instead of relative `self::...` path",
-            ),
-            _ => {}
-        }
+        let first_raw = first.ident.to_string();
+        let second_raw = path
+            .segments
+            .get(1)
+            .map(|seg| (seg.ident.to_string(), seg.ident.span()));
+        check_path_head(
+            normalize_ident(&first_raw),
+            first.ident.span(),
+            second_raw
+                .as_ref()
+                .map(|(name, span)| (normalize_ident(name), *span)),
+            ctx,
+            diagnostics,
+        );
     }
+
+    fn check_macro(&self, mac: &Macro, ctx: &FileContext<'_>, diagnostics: &mut Diagnostics<'_>) {
+        scan_import_tokens(&mac.tokens, ctx, diagnostics);
+    }
+
+    fn check_verbatim(
+        &self,
+        tokens: &TokenStream,
+        ctx: &FileContext<'_>,
+        diagnostics: &mut Diagnostics<'_>,
+    ) {
+        scan_import_tokens(tokens, ctx, diagnostics);
+    }
+}
+
+fn check_use_item(item: &ItemUse, ctx: &FileContext<'_>, diagnostics: &mut Diagnostics<'_>) {
+    match ctx.scope {
+        SourceScope::Production => check_production_use(item, ctx, diagnostics),
+        SourceScope::Test => check_test_use(item, diagnostics),
+    }
+}
+
+fn check_path_head(
+    first_name: &str,
+    first_span: Span,
+    second: Option<(&str, Span)>,
+    ctx: &FileContext<'_>,
+    diagnostics: &mut Diagnostics<'_>,
+) {
+    match (ctx.scope, first_name) {
+        (SourceScope::Production, "super") => diagnostics.report(
+            first_span,
+            "use `crate::...` instead of relative `super::...` path",
+        ),
+        (SourceScope::Production, "self") => diagnostics.report(
+            first_span,
+            "use `crate::...` instead of relative `self::...` path",
+        ),
+        (SourceScope::Production, _) if ctx.in_visibility => {}
+        (SourceScope::Production, "crate") => {
+            if let Some((name, span)) = second.filter(|(name, _)| is_root_reexport(name, ctx)) {
+                report_root_reexport(name, span, diagnostics);
+            } else {
+                diagnostics.report(
+                    first_span,
+                    "import items at module top level instead of using inline `crate::...` path",
+                );
+            }
+        }
+        (SourceScope::Production, first) if is_child_module(first, ctx) => diagnostics.report(
+            first_span,
+            format_args!(
+                "import items from `crate::...` at module top level instead of referencing child module `{first}::...` inline"
+            ),
+        ),
+        (SourceScope::Test, "super") => diagnostics.report(
+            first_span,
+            "use `crate::...` or `use super::*;` instead of `super::...` path",
+        ),
+        (SourceScope::Test, "self") => diagnostics.report(
+            first_span,
+            "use `crate::...` instead of relative `self::...` path",
+        ),
+        _ => {}
+    }
+}
+
+fn scan_import_tokens(
+    tokens: &TokenStream,
+    ctx: &FileContext<'_>,
+    diagnostics: &mut Diagnostics<'_>,
+) {
+    scan_tokens(tokens, &mut |scanned| match scanned {
+        ScannedItem::Use(item) => check_use_item(item, ctx, diagnostics),
+        ScannedItem::Path(path) => {
+            if path.leading_colon || path.preceded_by_dollar {
+                return;
+            }
+            let Some(first) = path.segments.first() else {
+                return;
+            };
+            let second = path
+                .segments
+                .get(1)
+                .map(|seg| (seg.name.as_str(), seg.span));
+            check_path_head(
+                &first.name,
+                first.span,
+                second,
+                &FileContext {
+                    in_visibility: path.in_visibility,
+                    ..*ctx
+                },
+                diagnostics,
+            );
+        }
+    });
 }
 
 fn check_production_use(item: &ItemUse, ctx: &FileContext<'_>, diagnostics: &mut Diagnostics<'_>) {
@@ -142,42 +227,41 @@ fn check_production_use(item: &ItemUse, ctx: &FileContext<'_>, diagnostics: &mut
                             rel.join("::")
                         ),
                     );
-                } else if let Some(name) = rel.first() {
-                    report_root_reexport(name, leaf.span, ctx, diagnostics);
+                } else if let Some(name) = rel.first().filter(|name| is_root_reexport(name, ctx)) {
+                    report_root_reexport(name, leaf.span, diagnostics);
                 }
             }
-            _ => {
-                if item.leading_colon.is_none() {
-                    let mut candidate = ctx.module_path.to_vec();
-                    candidate.push(first.to_owned());
-                    if ctx.crate_modules.contains(&candidate) {
-                        diagnostics.report(
-                            leaf.span,
-                            format_args!(
-                                "qualify local import with `crate::...` instead of bare child module `{first}`"
-                            ),
-                        );
-                    }
-                }
+            _ if item.leading_colon.is_none() && is_child_module(first, ctx) => {
+                diagnostics.report(
+                    leaf.span,
+                    format_args!(
+                        "qualify local import with `crate::...` instead of bare child module `{first}`"
+                    ),
+                );
             }
+            _ => {}
         }
     }
 }
 
-fn report_root_reexport(
-    name: &str,
-    span: Span,
-    ctx: &FileContext<'_>,
-    diagnostics: &mut Diagnostics<'_>,
-) {
-    if !ctx.module_path.is_empty() && ctx.root_reexports.contains(name) {
-        diagnostics.report(
-            span,
-            format_args!(
-                "import `{name}` from its defining module instead of crate-root re-export `crate::{name}`"
-            ),
-        );
-    }
+fn is_child_module(first: &str, ctx: &FileContext<'_>) -> bool {
+    let mut candidate = ctx.module_path.to_vec();
+    candidate.push(normalize_ident(first).to_owned());
+    ctx.crate_modules.contains(&candidate)
+}
+
+fn is_root_reexport(name: &str, ctx: &FileContext<'_>) -> bool {
+    !ctx.module_path.is_empty() && ctx.root_reexports.contains(normalize_ident(name))
+}
+
+fn report_root_reexport(name: &str, span: Span, diagnostics: &mut Diagnostics<'_>) {
+    let name = normalize_ident(name);
+    diagnostics.report(
+        span,
+        format_args!(
+            "import `{name}` from its defining module instead of crate-root re-export `crate::{name}`"
+        ),
+    );
 }
 
 fn check_test_use(item: &ItemUse, diagnostics: &mut Diagnostics<'_>) {

@@ -48,15 +48,23 @@ use crate::expiry::CalendarPrice;
 use crate::expiry::CalendarPricers;
 use crate::parallel::ScheduleOrder;
 use crate::parallel::map_indices;
+use crate::spline_qp::calendar::Refinement;
+use crate::spline_qp::direct::Step;
 use crate::spline_qp::grid::DeliveryGrid;
+use crate::spline_qp::grid::coarse_body;
 use crate::spline_qp::qp::PredictorPolicy;
 use crate::spline_qp::qp::Qp;
 use crate::spline_qp::qp::Row;
 use crate::spline_qp::quotes::ExpiryObservations;
+use crate::spline_qp::quotes::GUARD;
+use crate::spline_qp::quotes::Smoothing;
 use crate::spline_qp::quotes::SparseSmoothing;
 use crate::spline_qp::quotes::expand_outside;
+use crate::spline_qp::quotes::observations;
 use crate::spline_qp::quotes::weights;
 use crate::spline_qp::spline::Basis;
+use crate::spline_qp::spline::WingGuide;
+use crate::spline_qp::surface::AnchorTarget;
 use crate::validation::non_negative;
 use crate::validation::positive;
 
@@ -229,8 +237,8 @@ fn coupled_cut(row: Row, solution: &[f64], gap: f64, tolerance: f64, tick: f64) 
 struct PilotShape {
     quoted: (f64, f64),
     core: (f64, f64),
-    smoothing: quotes::Smoothing,
-    wings: Option<spline::WingGuide>,
+    smoothing: Smoothing,
+    wings: Option<WingGuide>,
     quote_weights: Vec<f64>,
 }
 
@@ -254,7 +262,7 @@ impl<'a> Probe<'a> {
         cfg: &'a SplineConfig,
         selection: &[ResolvedQuoteSelection],
     ) -> Result<Self> {
-        let obs = quotes::observations(chain, carry, pilot, selection, cfg)?;
+        let obs = observations(chain, carry, pilot, selection, cfg)?;
         // Validate every grid before probing, so a solver failure cannot
         // mask invalid intervals in a later delivery.
         let ticks = obs
@@ -354,12 +362,12 @@ impl<'a> Probe<'a> {
                     // Its squared interpolation error is fourth order.
                     let count = strikes.len().max(1);
                     let coverage = ((pilot.breaks().len() - 1) as f64 / count as f64).min(1.);
-                    spline::WingGuide {
+                    WingGuide {
                         left: wl,
                         right: wr,
                         power: p_tail,
                         grade: coverage.powi(4),
-                        coarse: grid::coarse_body(w, &strikes),
+                        coarse: coarse_body(w, &strikes),
                     }
                 });
                 PilotShape {
@@ -459,14 +467,14 @@ impl<'a> Probe<'a> {
         anchor: Option<&Surface>,
         calendar_cuts: &mut Vec<CalendarCut>,
         surface: &impl Fn(SplineSolution, CarryCurve) -> Surface,
-        mut step: Option<&mut direct::Step<'_>>,
-        standalone_smoothing: Option<quotes::Smoothing>,
+        mut step: Option<&mut Step<'_>>,
+        standalone_smoothing: Option<Smoothing>,
     ) -> Result<(Surface, SolverStatus, TerminalPrices)> {
         let probe = &self.curves;
         let obs = &self.observations;
         let carry = self.carry;
         let cfg = self.cfg;
-        let targets = surface::AnchorTarget::resolve(anchor, self.chain);
+        let targets = AnchorTarget::resolve(anchor, self.chain);
         let mut qp = Qp::default();
         let mut pending = vec![];
         let bases = probe
@@ -572,9 +580,8 @@ impl<'a> Probe<'a> {
 
         // Each normalized strike is valid on every grid. Rebuild its row
         // here, retaining first occurrence order across both sources.
-        let guard = step.as_ref().map_or(quotes::GUARD, |s| s.loss_guard());
-        let mut calendar =
-            calendar::Refinement::new(step.as_ref().is_some_and(|s| s.refresh_calendar()));
+        let guard = step.as_ref().map_or(GUARD, |s| s.loss_guard());
+        let mut calendar = Refinement::new(step.as_ref().is_some_and(|s| s.refresh_calendar()));
         for cut in self.pilot_cuts.iter().chain(calendar_cuts.iter()) {
             if calendar.insert(cut) {
                 compare(&mut qp, cut.pair, cut.x);
@@ -723,7 +730,7 @@ impl<'a> Probe<'a> {
     fn check_calendar<'s>(
         &self,
         candidate: &'s Surface,
-        step: &direct::Step<'_>,
+        step: &Step<'_>,
     ) -> Result<CalendarCheck<'s>> {
         let carry = candidate.carry();
         // Match the audit, which covers every listed contract on both rights.
@@ -799,7 +806,7 @@ impl<'a> Probe<'a> {
         qp: &mut Qp,
         bases: &[Basis],
         candidate: &Surface,
-        (step, solution): (&direct::Step<'_>, &[f64]),
+        (step, solution): (&Step<'_>, &[f64]),
         history: &mut HashSet<FixedStrike>,
     ) -> Result<(usize, TerminalPrices)> {
         let carry = candidate.carry();

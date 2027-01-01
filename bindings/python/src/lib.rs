@@ -37,11 +37,21 @@ use pyo3::types::PyDict;
 use pythonize::pythonize;
 
 use crate::distribution::Distribution;
+use crate::distribution::Moments;
 use crate::error::python_error;
+use crate::input::Number;
+use crate::input::chain as parse_chain;
+use crate::input::config as parse_config;
 use crate::pricer::Pricer;
+use crate::surface::BlackGreeks;
+use crate::surface::DeltaPoint;
+use crate::surface::DualGreeks;
 use crate::surface::Expiry;
 use crate::surface::InterpolatedExpiry;
+use crate::surface::ModelFreeVariance;
 use crate::surface::Surface;
+use crate::surface::SurfaceGreeks;
+use crate::surface::VarianceBreakdown;
 
 #[pymodule]
 fn _native(module: &Bound<'_, PyModule>) -> PyResult<()> {
@@ -54,15 +64,15 @@ fn _native(module: &Bound<'_, PyModule>) -> PyResult<()> {
     module.add_class::<Surface>()?;
     module.add_class::<Expiry>()?;
     module.add_class::<InterpolatedExpiry>()?;
-    module.add_class::<surface::DeltaPoint>()?;
-    module.add_class::<surface::BlackGreeks>()?;
-    module.add_class::<surface::SurfaceGreeks>()?;
-    module.add_class::<surface::DualGreeks>()?;
-    module.add_class::<surface::ModelFreeVariance>()?;
-    module.add_class::<surface::VarianceBreakdown>()?;
+    module.add_class::<DeltaPoint>()?;
+    module.add_class::<BlackGreeks>()?;
+    module.add_class::<SurfaceGreeks>()?;
+    module.add_class::<DualGreeks>()?;
+    module.add_class::<ModelFreeVariance>()?;
+    module.add_class::<VarianceBreakdown>()?;
     module.add_class::<Pricer>()?;
     module.add_class::<Distribution>()?;
-    module.add_class::<distribution::Moments>()?;
+    module.add_class::<Moments>()?;
     Ok(())
 }
 
@@ -73,8 +83,8 @@ fn unfold<'py>(
     config: Option<&Bound<'py, PyDict>>,
     anchor: Option<&Surface>,
 ) -> PyResult<(Surface, Bound<'py, PyAny>, Bound<'py, PyAny>)> {
-    let chain = input::chain(chain)?;
-    let config = config.map(input::config).transpose()?.unwrap_or_default();
+    let chain = parse_chain(chain)?;
+    let config = config.map(parse_config).transpose()?.unwrap_or_default();
     let fit = py
         .detach(|| config.fit(&chain, anchor.map(|s| s.0.as_ref())))
         .map_err(python_error)?;
@@ -90,10 +100,10 @@ fn audit_surface<'py>(
     py: Python<'py>,
     surface: &Surface,
     chain: Option<&Bound<'py, PyAny>>,
-    tol: input::Number,
-    american_tol: input::Number,
+    tol: Number,
+    american_tol: Number,
 ) -> PyResult<Bound<'py, PyAny>> {
-    let chain = chain.map(input::chain).transpose()?;
+    let chain = chain.map(parse_chain).transpose()?;
     let report = py
         .detach(|| unfold_core::audit_surface(&surface.0, chain.as_ref(), tol.0, american_tol.0))
         .map_err(python_error)?;
@@ -105,9 +115,9 @@ fn score_quotes<'py>(
     py: Python<'py>,
     surface: &Surface,
     chain: &Bound<'py, PyAny>,
-    tol_ticks: input::Number,
+    tol_ticks: Number,
 ) -> PyResult<Bound<'py, PyAny>> {
-    let chain = input::chain(chain)?;
+    let chain = parse_chain(chain)?;
     let metrics = py
         .detach(|| unfold_core::score_quotes(&surface.0, &chain, tol_ticks.0))
         .map_err(python_error)?;

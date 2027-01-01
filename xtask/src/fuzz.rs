@@ -17,6 +17,7 @@ use std::ffi::c_int;
 use std::fs;
 use std::io;
 use std::iter;
+use std::num::NonZeroUsize;
 #[cfg(unix)]
 use std::os::unix::fs::symlink;
 use std::path::Path;
@@ -131,12 +132,11 @@ impl CommandFuzz {
                 }
             }
             Self::Run(options) => {
-                assert!(options.workers > 0, "--workers must be positive");
-                assert!(options.rss_limit_mb > 0, "--rss-limit-mb must be positive");
-                assert!(
-                    c_int::try_from(options.rss_limit_mb).is_ok(),
-                    "--rss-limit-mb exceeds libFuzzer's integer range"
-                );
+                NonZeroUsize::new(options.workers).expect("--workers must be positive");
+                NonZeroUsize::new(options.rss_limit_mb).expect("--rss-limit-mb must be positive");
+                Some(options.rss_limit_mb)
+                    .filter(|&limit| c_int::try_from(limit).is_ok())
+                    .expect("--rss-limit-mb exceeds libFuzzer's integer range");
                 ensure_installed("cargo-fuzz", "cargo-fuzz");
                 if !options.no_seed {
                     seed_empty(options.target);
@@ -154,7 +154,10 @@ impl CommandFuzz {
             }
             Self::Repro { target, artifact } => {
                 let path = artifact.canonicalize().expect("cannot resolve artifact");
-                assert!(path.is_file(), "expected an artifact file");
+                let path = path
+                    .is_file()
+                    .then_some(path)
+                    .expect("expected an artifact file");
                 ensure_installed("cargo-fuzz", "cargo-fuzz");
                 let mut cmd = build(&target);
                 cmd.arg(path);
@@ -262,11 +265,9 @@ impl Run {
 
 fn llvm_tool(bin: &Path, name: &str) -> PathBuf {
     let path = bin.join(format!("{name}{EXE_SUFFIX}"));
-    assert!(
-        path.is_file(),
-        "Missing {name}. Run rustup component add --toolchain nightly llvm-tools"
-    );
-    path
+    let missing =
+        format!("Missing {name}. Run rustup component add --toolchain nightly llvm-tools");
+    path.is_file().then_some(path).expect(&missing)
 }
 
 fn coverage(target: TargetArg, badge: Option<PathBuf>) {
@@ -515,11 +516,8 @@ fn merge(name: &str) {
         .arg(&dir)
         .arg("-timeout=30");
     run_command(cmd);
-    let after = file_count(&new.path);
-    assert!(
-        after > 0,
-        "merge produced no inputs, original corpus retained"
-    );
+    let after = NonZeroUsize::new(file_count(&new.path))
+        .expect("merge produced no inputs, original corpus retained");
     replace_corpus(&dir, new).expect("replace corpus");
     println!("{name}: {before} -> {after} corpus files");
 }

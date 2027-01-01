@@ -32,6 +32,7 @@ use crate::chain::PreparedChain;
 use crate::chain::QuoteSelection;
 use crate::engine::calibration::Calibrated;
 use crate::engine::calibration::Calibration;
+use crate::engine::confidence::assess;
 use crate::error::Result;
 use crate::error::ResultContextExt;
 use crate::error::UnfoldError;
@@ -350,7 +351,7 @@ impl Engine {
         let t0 = Instant::now();
         let quote_fit = evaluate_validated(&surface, chain, 1e-4, cache.as_ref())?;
         timing.quote_fit = t0.elapsed();
-        let confidence = confidence::assess(input, chain, &surface, audit.as_ref(), cfg, anchor);
+        let confidence = assess(input, chain, &surface, audit.as_ref(), cfg, anchor);
         timing.total = start.elapsed();
 
         let diagnostics = Diagnostics {

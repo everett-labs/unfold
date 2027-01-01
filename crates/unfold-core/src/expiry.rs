@@ -23,6 +23,7 @@ use std::fmt;
 
 use crate::black::BlackGreeks;
 use crate::black::DeltaBasis;
+use crate::black::GreekScale;
 use crate::black::implied_s_from_time_value;
 use crate::black::total_variance;
 use crate::carry::CarryPoint;
@@ -32,6 +33,12 @@ use crate::chain::OptionKind;
 use crate::chain::PreparedExpiry;
 use crate::error::Result;
 use crate::error::UnfoldError;
+use crate::expiry::delta::resolve;
+use crate::expiry::distribution::PowerWing;
+use crate::expiry::greeks::black;
+use crate::expiry::greeks::dual;
+use crate::expiry::greeks::scale;
+use crate::expiry::greeks::surface;
 use crate::prices::NormalizedCall;
 use crate::spline_qp::Surface;
 use crate::validation::non_negative;
@@ -173,8 +180,8 @@ impl Surface {
 // Use each view's target carry for all smile queries.
 macro_rules! smile_queries {
     ($this:ident, $source:expr, $surface:expr) => {
-        fn greek_scale(&$this, basis: DeltaBasis) -> Result<crate::black::GreekScale> {
-            greeks::scale(
+        fn greek_scale(&$this, basis: DeltaBasis) -> Result<GreekScale> {
+            scale(
                 basis, $surface, $this.forward(), $this.discount_factor(),
                 $this.prepaid_forward(), $this.zero_rate(), $this.implied_yield(),
             )
@@ -196,14 +203,14 @@ macro_rules! smile_queries {
             basis: DeltaBasis,
         ) -> Result<SurfaceGreeks> {
             let scale = $this.greek_scale(basis)?;
-            greeks::surface($source, kind, strike, scale)
+            surface($source, kind, strike, scale)
         }
 
         /// Strike derivatives of [European price](Self::european_price) in native
         /// premium units. Both the strike and its ratio to the forward must be
         /// finite and positive. No implied volatility or exercise tree is needed.
         pub fn dual_greeks(&$this, kind: OptionKind, strike: f64) -> Result<DualGreeks> {
-            greeks::dual($source, kind, strike, $this.prepaid_forward())
+            dual($source, kind, strike, $this.prepaid_forward())
         }
 
         /// European-equivalent Black Greeks on the undiscounted forward basis.
@@ -223,7 +230,7 @@ macro_rules! smile_queries {
         ) -> Result<Option<BlackGreeks>> {
             let scale = $this.greek_scale(basis)?;
             let Some(iv) = $this.iv(strike)? else { return Ok(None) };
-            greeks::black(scale, kind, strike, $this.forward(), $this.maturity(), iv).map(Some)
+            black(scale, kind, strike, $this.forward(), $this.maturity(), iv).map(Some)
         }
 
         /// [`Self::smile_at_delta_with`] using undiscounted Black forward delta.
@@ -243,7 +250,7 @@ macro_rules! smile_queries {
             basis: DeltaBasis,
         ) -> Result<Option<DeltaPoint>> {
             let m = basis.multiplier($surface, $this.discount_factor(), $this.prepaid_forward())?;
-            delta::resolve($source, $this.maturity(), kind, delta, basis, m, |k| $this.iv(k))
+            resolve($source, $this.maturity(), kind, delta, basis, m, |k| $this.iv(k))
         }
 
         /// Strike from [`Self::smile_at_delta`].
@@ -456,7 +463,7 @@ struct Contraction<'a> {
     forward: f64,
     s: f64,
     log_mean: f64,
-    wing: distribution::PowerWing,
+    wing: PowerWing,
     total: f64,
 }
 

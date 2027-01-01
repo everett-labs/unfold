@@ -20,9 +20,10 @@ use proc_macro2::TokenStream;
 use proc_macro2::TokenTree;
 use syn::Macro;
 
-use super::Diagnostics;
-use super::Rule;
-use super::SourceScope;
+use crate::lint::Diagnostics;
+use crate::lint::FileContext;
+use crate::lint::Rule;
+use crate::lint::SourceScope;
 
 pub(super) struct ForbiddenMacros;
 
@@ -30,14 +31,19 @@ impl Rule for ForbiddenMacros {
     fn applies_to(&self, scope: SourceScope) -> bool {
         scope == SourceScope::Production
     }
-    fn check_macro(&self, mac: &Macro, diagnostics: &mut Diagnostics<'_>) {
+    fn check_macro(&self, mac: &Macro, _ctx: &FileContext<'_>, diagnostics: &mut Diagnostics<'_>) {
         if let Some(segment) = mac.path.segments.last() {
             check_macro_ident(&segment.ident, diagnostics);
         }
         scan_tokens(&mac.tokens, diagnostics);
     }
 
-    fn check_verbatim(&self, tokens: &TokenStream, diagnostics: &mut Diagnostics<'_>) {
+    fn check_verbatim(
+        &self,
+        tokens: &TokenStream,
+        _ctx: &FileContext<'_>,
+        diagnostics: &mut Diagnostics<'_>,
+    ) {
         scan_tokens(tokens, diagnostics);
     }
 }
