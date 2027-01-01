@@ -43,6 +43,7 @@ fn grid(values: &Bound<'_, PyAny>, name: &str) -> PyResult<Vec<f64>> {
             )));
         }
     }
+
     rows(values, name)?
         .enumerate()
         .map(|(i, row)| number(&row?, &format!("{name}[{i}]")))
@@ -66,8 +67,6 @@ impl Source {
         }
     }
 }
-
-type CoreDistribution<'a> = unfold_core::Distribution<'a>;
 
 self_cell!(
     struct DistributionCell {
@@ -210,3 +209,4 @@ impl Distribution {
         Ok(self.view().quantiles(&grid(probs, "probs")?))
     }
 }
+type CoreDistribution<'a> = unfold_core::Distribution<'a>;

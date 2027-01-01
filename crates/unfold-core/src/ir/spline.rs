@@ -318,24 +318,6 @@ impl CallSpline {
         }
     }
 
-    #[cfg(test)]
-    pub(crate) fn from_pieces(
-        knots: Vec<f64>,
-        pieces: Vec<[f64; 4]>,
-        put: f64,
-        right: f64,
-        power: f64,
-        rate: f64,
-    ) -> Self {
-        Self {
-            axis: Axis::new(&knots, power, rate),
-            controls: Vec::new(),
-            pieces,
-            put,
-            right,
-        }
-    }
-
     pub(crate) fn extrapolate(&self, other: &Self, alpha: f64) -> Self {
         let controls = self
             .controls
@@ -354,6 +336,7 @@ impl CallSpline {
     pub(crate) fn join_bounds(&self) -> (f64, f64) {
         self.axis.bounds()
     }
+
     pub(crate) fn tails(&self) -> (f64, f64) {
         (self.axis.power, self.axis.rate)
     }
@@ -399,9 +382,11 @@ impl CallSpline {
     pub(crate) fn call(&self, x: f64) -> f64 {
         self.eval(x, 0)
     }
+
     pub(crate) fn slope(&self, x: f64) -> f64 {
         self.eval(x, 1)
     }
+
     pub(crate) fn density(&self, x: f64) -> f64 {
         self.eval(x, 2)
     }
@@ -445,6 +430,24 @@ impl CallSpline {
             _ => (6. * d * u + 2. * c) / (h * h),
         }
     }
+
+    #[cfg(test)]
+    pub(crate) fn from_pieces(
+        knots: Vec<f64>,
+        pieces: Vec<[f64; 4]>,
+        put: f64,
+        right: f64,
+        power: f64,
+        rate: f64,
+    ) -> Self {
+        Self {
+            axis: Axis::new(&knots, power, rate),
+            controls: Vec::new(),
+            pieces,
+            put,
+            right,
+        }
+    }
 }
 
 // Compose a local polynomial with u = shift + scale * t.
@@ -463,10 +466,12 @@ fn stationary(a: f64, b: f64, c: f64) -> [f64; 2] {
     if a == 0. {
         return if b == 0. { [0., 0.] } else { [-c / b, 0.] };
     }
+
     let disc = b.mul_add(b, -4. * a * c);
     if disc <= 0. {
         return [0., 0.];
     }
+
     let q = -0.5 * (b + disc.sqrt().copysign(b));
     [q / a, c / q]
 }
@@ -482,6 +487,7 @@ fn scaled_coefficients([a, b, c]: [f64; 3]) -> Option<[f64; 3]> {
     if peak == 0. {
         return Some([0.; 3]);
     }
+
     let scale = libm::scalbn(1., libm::ilogb(peak));
     Some([a / scale, b / scale, c / scale])
 }
@@ -743,6 +749,7 @@ fn mixed_gaps(
         record(gap(hi)?);
         (lo, left) = (hi, right);
     }
+
     Some(())
 }
 
@@ -753,6 +760,7 @@ fn calendar_cuts(early: &CallSpline, late: &CallSpline, tol: f64) -> Option<Vec<
     if !early.nests_within(late) || !tol.is_finite() || tol < 0. {
         return None;
     }
+
     let left = Tail::Power {
         put: early.put,
         join: l,
@@ -828,6 +836,7 @@ fn calendar_cuts(early: &CallSpline, late: &CallSpline, tol: f64) -> Option<Vec<
             record((x, value));
         }
     }
+
     cuts.sort_unstable_by(|a, b| a.0.total_cmp(&b.0).then(b.1.total_cmp(&a.1)));
     cuts.dedup_by(|a, b| a.0 == b.0);
     Some(cuts)

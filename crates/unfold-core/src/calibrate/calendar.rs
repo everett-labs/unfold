@@ -28,14 +28,14 @@ pub(super) struct Refinement {
     refresh: bool,
 }
 
-enum Source {
-    Peak,
-    Bracket,
-}
-
 pub(super) struct Separation {
     pub violations: usize,
     pub additions: Vec<CalendarCut>,
+}
+
+enum Source {
+    Peak,
+    Bracket,
 }
 
 impl Refinement {

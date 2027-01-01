@@ -84,6 +84,7 @@ pub(crate) fn fill_missing_forwards(
             };
         }
     }
+
     Ok(())
 }
 
@@ -157,16 +158,6 @@ impl DividendSchedule {
         Self::build(times, discounts, pv_steps.clone(), pv_steps, ex_times)
     }
 
-    fn cumulative(steps: &[f64]) -> Vec<f64> {
-        steps
-            .iter()
-            .scan(0., |sum, &v| {
-                *sum += v;
-                Some(*sum)
-            })
-            .collect::<Vec<_>>()
-    }
-
     pub(crate) fn build(
         times: &[f64],
         discounts: &[f64],
@@ -199,6 +190,16 @@ impl DividendSchedule {
             ex_times,
             events,
         })
+    }
+
+    fn cumulative(steps: &[f64]) -> Vec<f64> {
+        steps
+            .iter()
+            .scan(0., |sum, &v| {
+                *sum += v;
+                Some(*sum)
+            })
+            .collect::<Vec<_>>()
     }
 }
 
@@ -443,5 +444,6 @@ fn implied_yields(
         total.push(yield_rate(prepaid[j]));
         continuous.push(yield_rate(prepaid[j] + cumulative));
     }
+
     (total, continuous)
 }

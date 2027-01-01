@@ -117,6 +117,62 @@ pub(crate) enum CashPolicy {
 // Keep payments in this band priced during debiasing, then prune them.
 const DIVIDEND_FLOOR_TOL: f64 = 1e-6;
 
+pub(super) struct Step<'a> {
+    calendar_limit: Option<CalendarLimit>,
+    spot: Option<SpotMode<'a>>,
+    predictor: PredictorPolicy,
+    tangents: Option<&'a Tangents>,
+    cuts: CutStatus,
+    current: &'a Surface,
+    reliability: &'a [f64],
+    dynamic_weights: Option<DynamicWeights<'a>>,
+    probe: &'a Probe<'a>,
+    bounds: &'a [(f64, f64)],
+    cfg: &'a AmericanFitConfig,
+    selected: &'a [bool],
+    damping: f64,
+    scaled: bool,
+    basis: f64,
+    basis_active: bool,
+    funding_prior: Option<&'a FundingPrior>,
+    dividend_prior: Option<&'a DividendPrior>,
+    fixed_curve_shift: Option<f64>,
+    model: Variables<'a>,
+}
+
+impl Step<'_> {
+    pub(super) fn current(&self) -> &Surface {
+        self.current
+    }
+
+    pub(super) fn predictor(&self) -> PredictorPolicy {
+        self.predictor
+    }
+
+    pub(super) fn set_predictor(&mut self, predictor: PredictorPolicy) {
+        self.predictor = predictor;
+    }
+
+    pub(super) fn damping(&self) -> f64 {
+        self.damping
+    }
+
+    pub(super) fn mark_cuts_exhausted(&mut self) {
+        self.cuts.exhausted = true;
+    }
+
+    pub(super) fn mark_widespread_cuts(&mut self) {
+        self.cuts.widespread = true;
+    }
+}
+
+pub(crate) struct AmericanFit {
+    pub(crate) surface: Surface,
+    pub(crate) status: SolverStatus,
+    pub(crate) cache: TerminalPrices,
+    pub(crate) passes: usize,
+}
+
 #[derive(Clone, Copy)]
 enum DividendMode<'a> {
     Select {
@@ -197,60 +253,12 @@ struct CutStatus {
     widespread: bool,
 }
 
-pub(super) struct Step<'a> {
-    calendar_limit: Option<CalendarLimit>,
-    spot: Option<SpotMode<'a>>,
-    predictor: PredictorPolicy,
-    tangents: Option<&'a Tangents>,
-    cuts: CutStatus,
-    current: &'a Surface,
-    reliability: &'a [f64],
-    dynamic_weights: Option<DynamicWeights<'a>>,
-    probe: &'a Probe<'a>,
-    bounds: &'a [(f64, f64)],
-    cfg: &'a AmericanFitConfig,
-    selected: &'a [bool],
-    damping: f64,
-    scaled: bool,
-    basis: f64,
-    basis_active: bool,
-    funding_prior: Option<&'a FundingPrior>,
-    dividend_prior: Option<&'a DividendPrior>,
-    fixed_curve_shift: Option<f64>,
-    model: Variables<'a>,
-}
-
-impl Step<'_> {
-    pub(super) fn current(&self) -> &Surface {
-        self.current
-    }
-
-    pub(super) fn predictor(&self) -> PredictorPolicy {
-        self.predictor
-    }
-
-    pub(super) fn set_predictor(&mut self, predictor: PredictorPolicy) {
-        self.predictor = predictor;
-    }
-
-    pub(super) fn damping(&self) -> f64 {
-        self.damping
-    }
-
-    pub(super) fn mark_cuts_exhausted(&mut self) {
-        self.cuts.exhausted = true;
-    }
-
-    pub(super) fn mark_widespread_cuts(&mut self) {
-        self.cuts.widespread = true;
-    }
-}
-
 // A nonincreasing curve must satisfy every earlier upper and later lower bound.
 pub(super) fn propagate_bounds(bounds: &mut [(f64, f64)]) {
     for i in 1..bounds.len() {
         bounds[i].1 = bounds[i].1.min(bounds[i - 1].1);
     }
+
     for i in (1..bounds.len()).rev() {
         bounds[i - 1].0 = bounds[i - 1].0.max(bounds[i].0);
     }
@@ -280,13 +288,6 @@ impl Accepted {
     }
 }
 
-pub(crate) struct AmericanFit {
-    pub(crate) surface: Surface,
-    pub(crate) status: SolverStatus,
-    pub(crate) cache: TerminalPrices,
-    pub(crate) passes: usize,
-}
-
 const RATE_INFO_THRESHOLD: f64 = 1.0;
 
 pub(crate) fn fit(
@@ -308,10 +309,12 @@ pub(crate) fn fit(
     if !cfg.allow_negative_rates {
         propagate_bounds(&mut bounds);
     }
+
     if !chain.spec.is_futures() {
         let (fit, passes) = spot_fit(chain, seed, cfg, selection, &bounds, anchor, cash_policy)?;
         return Ok(fit.into_american_fit(listed, passes));
     }
+
     let groups = chain.calendar.groups();
     let calendar_limit = CalendarLimit::for_futures(chain, raw, &cfg.spline);
     if groups.len() == 1 {
@@ -684,9 +687,11 @@ fn expiry_rate_info(chain: &PreparedChain<'_>, j: usize, raw_d: f64) -> f64 {
         sk += prec * p.strike;
         obs.push((p.strike, prec));
     }
+
     if obs.len() < 2 || s0 <= 0.0 {
         return 0.0;
     }
+
     let k_bar = sk / s0;
     let info_d: f64 = obs
         .iter()
@@ -1226,12 +1231,6 @@ impl Trust {
 }
 
 impl CarryCurve {
-    fn try_dividend_pv_steps(&self) -> Result<&[f64]> {
-        self.dividend_pv_steps().ok_or_else(|| {
-            exn::Exn::new(UnfoldError::invalid_input("missing spot dividend schedule"))
-        })
-    }
-
     pub(crate) fn delivery_block(&self, local: &PreparedChain<'_>, indices: &[usize]) -> Self {
         let select = |values: &[f64]| indices.iter().map(|&j| values[j]).collect();
         ForwardCurve {
@@ -1274,6 +1273,12 @@ impl CarryCurve {
         published_steps: Vec<f64>,
     ) -> Result<Self> {
         self.trial_curve(chain, spot, f, d, published_steps, Publication::Frozen)
+    }
+
+    fn try_dividend_pv_steps(&self) -> Result<&[f64]> {
+        self.dividend_pv_steps().ok_or_else(|| {
+            exn::Exn::new(UnfoldError::invalid_input("missing spot dividend schedule"))
+        })
     }
 
     fn trial_curve(

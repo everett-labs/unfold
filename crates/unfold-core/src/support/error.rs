@@ -121,18 +121,6 @@ impl UnfoldError {
         self
     }
 
-    fn attach_expiries(&self, indices: impl IntoIterator<Item = usize>) {
-        let mut indices = indices.into_iter().peekable();
-        if indices.peek().is_some() {
-            self.expiry_indices.get_or_init(|| {
-                let mut indices: Vec<_> = indices.collect();
-                indices.sort_unstable();
-                indices.dedup();
-                indices.into_boxed_slice()
-            });
-        }
-    }
-
     pub(crate) fn context(&self, kind: ErrorKind, message: impl Into<String>) -> Self {
         Self {
             kind,
@@ -144,6 +132,18 @@ impl UnfoldError {
     /// Returns the human-readable detail message of this error.
     pub fn message(&self) -> &str {
         &self.message
+    }
+
+    fn attach_expiries(&self, indices: impl IntoIterator<Item = usize>) {
+        let mut indices = indices.into_iter().peekable();
+        if indices.peek().is_some() {
+            self.expiry_indices.get_or_init(|| {
+                let mut indices: Vec<_> = indices.collect();
+                indices.sort_unstable();
+                indices.dedup();
+                indices.into_boxed_slice()
+            });
+        }
     }
 }
 
@@ -186,6 +186,7 @@ pub(crate) fn positive(field: &str, value: f64) -> Result<()> {
             "{field} must be finite and positive, got {value}"
         )));
     }
+
     Ok(())
 }
 
@@ -196,6 +197,7 @@ pub(crate) fn non_negative(field: &str, value: f64) -> Result<()> {
             "{field} must be finite and non-negative, got {value}"
         )));
     }
+
     Ok(())
 }
 

@@ -12,8 +12,9 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//! Keep visible free functions before helpers and test-only items last in each module.
+//! Order each category independently within modules and inherent impls.
 
+use syn::ImplItem;
 use syn::Item;
 use syn::Visibility;
 use syn::spanned::Spanned;
@@ -39,7 +40,9 @@ impl Rule for ItemLayout {
         diagnostics: &mut Diagnostics<'_>,
     ) {
         let mut saw_test = false;
-        let mut saw_private_fn = false;
+        let mut functions = VisibilityOrder::default();
+        let mut types = VisibilityOrder::default();
+        let mut constants = VisibilityOrder::default();
         for item in items {
             if is_test_only(item_attrs(item)) {
                 saw_test = true;
@@ -51,16 +54,74 @@ impl Rule for ItemLayout {
                     "move #[cfg(test)] items to the end of the module",
                 );
             }
-            if let Item::Fn(function) = item {
-                if matches!(function.vis, Visibility::Inherited) {
-                    saw_private_fn = true;
-                } else if saw_private_fn {
-                    diagnostics.report(
-                        function.span(),
-                        "place externally visible functions before private helpers (newspaper order)",
-                    );
+            let (order, vis, category) = match item {
+                Item::Fn(f) => (&mut functions, &f.vis, "functions"),
+                Item::Struct(t) => (&mut types, &t.vis, "types"),
+                Item::Enum(t) => (&mut types, &t.vis, "types"),
+                Item::Type(t) => (&mut types, &t.vis, "types"),
+                Item::Trait(t) => (&mut types, &t.vis, "types"),
+                Item::Const(c) => (&mut constants, &c.vis, "constants and statics"),
+                Item::Static(c) => (&mut constants, &c.vis, "constants and statics"),
+                Item::Impl(block) if block.trait_.is_none() => {
+                    check_inherent_impl(&block.items, diagnostics);
+                    continue;
                 }
-            }
+                _ => continue,
+            };
+            order.check(vis, item, category, diagnostics);
+        }
+    }
+}
+
+#[derive(Default)]
+struct VisibilityOrder {
+    saw_private: bool,
+}
+
+impl VisibilityOrder {
+    fn check(
+        &mut self,
+        vis: &Visibility,
+        item: &impl Spanned,
+        category: &str,
+        diagnostics: &mut Diagnostics<'_>,
+    ) {
+        if matches!(vis, Visibility::Inherited) {
+            self.saw_private = true;
+        } else if self.saw_private {
+            diagnostics.report(
+                item.span(),
+                format_args!(
+                    "place externally visible {category} before private helpers (newspaper order)"
+                ),
+            );
+        }
+    }
+}
+
+fn check_inherent_impl(items: &[ImplItem], diagnostics: &mut Diagnostics<'_>) {
+    let mut saw_test = false;
+    let mut methods = VisibilityOrder::default();
+    for item in items {
+        let attrs = match item {
+            ImplItem::Const(c) => &c.attrs,
+            ImplItem::Fn(f) => &f.attrs,
+            ImplItem::Type(t) => &t.attrs,
+            ImplItem::Macro(m) => &m.attrs,
+            _ => continue,
+        };
+        if is_test_only(attrs) {
+            saw_test = true;
+            continue;
+        }
+        if saw_test {
+            diagnostics.report(
+                item.span(),
+                "move #[cfg(test)] items to the end of the inherent impl",
+            );
+        }
+        if let ImplItem::Fn(f) = item {
+            methods.check(&f.vis, f, "methods", diagnostics);
         }
     }
 }
@@ -88,7 +149,7 @@ mod tests {
             pub fn entry() {}
             fn helper() {}
             struct Value;
-            impl Value { fn private() {} pub fn public() {} }
+            impl Value { pub fn public() {} fn private() {} }
             mod inner {
                 pub(super) fn entry() {}
                 fn helper() {}
@@ -140,5 +201,68 @@ mod tests {
         );
         assert!(check(SourceScope::Test, source).is_empty());
         assert!(check(SourceScope::Production, &format!("#![cfg(test)]\n{source}")).is_empty());
+    }
+
+    #[test]
+    fn type_and_constant_orders_are_independent_and_allow_paired_impls() {
+        let source = r#"
+            pub struct A;
+            impl A { fn helper() {} }
+            pub(crate) static B: u8 = 1;
+            const C: u8 = 2;
+            pub enum D {}
+            impl D { pub fn entry() {} }
+            type E = A;
+            trait F {}
+            #[cfg(test)] pub struct G;
+        "#;
+        assert!(check(SourceScope::Production, source).is_empty());
+    }
+
+    #[test]
+    fn all_type_kinds_share_one_order() {
+        for private in ["struct S;", "enum E {}", "type T = u8;", "trait A {}"] {
+            let source = format!(
+                "{private} pub struct B; pub(super) enum C {{}} pub type D = B; pub(crate) trait F {{}}"
+            );
+            assert_eq!(check(SourceScope::Production, &source).len(), 4);
+        }
+    }
+
+    #[test]
+    fn constants_and_statics_share_one_order() {
+        for source in [
+            "const A: u8 = 1; pub static B: u8 = 2;",
+            "static A: u8 = 1; pub(crate) const B: u8 = 2;",
+        ] {
+            let errors = check(SourceScope::Production, source);
+            assert_eq!(errors.len(), 1);
+            assert!(errors[0].contains("constants and statics"));
+        }
+    }
+
+    #[test]
+    fn inherent_impl_orders_methods_and_trails_all_test_items() {
+        let source = r#"impl S {
+            fn helper() {}
+            #[cfg(test)] const TEST: u8 = 1;
+            pub(crate) fn entry() {}
+            more!();
+        }"#;
+        let errors = check(SourceScope::Production, source);
+        assert_eq!(errors.len(), 3);
+        assert!(errors[0].contains("end of the inherent impl"));
+        assert!(errors[1].contains("visible methods"));
+        assert!(errors[2].contains("end of the inherent impl"));
+    }
+
+    #[test]
+    fn ignores_trait_impls_and_orders_each_inherent_impl_separately() {
+        let source = r#"
+            impl S { fn helper() {} #[cfg(test)] pub fn fixture() {} }
+            impl S { pub fn entry() {} fn helper2() {} #[cfg(test)] more!(); }
+            impl T for S { #[cfg(test)] fn fixture() {} fn entry() {} }
+        "#;
+        assert!(check(SourceScope::Production, source).is_empty());
     }
 }

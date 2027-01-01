@@ -196,10 +196,6 @@ impl ParitySlice {
         lower <= upper
     }
 
-    fn has_observation(&self) -> bool {
-        active_pairs(&self.pairs).next().is_some() || self.published.is_some_and(|a| a.is_active())
-    }
-
     /// A generic rate prior should not pull a clean publication out of
     /// its spreads. At fixed F each non-ATM pair brackets D = (C-P)/(F-K).
     pub(super) fn discount_prior(&self, prior: f64) -> f64 {
@@ -234,6 +230,10 @@ impl ParitySlice {
             }
         }
     }
+
+    fn has_observation(&self) -> bool {
+        active_pairs(&self.pairs).next().is_some() || self.published.is_some_and(|a| a.is_active())
+    }
 }
 
 pub(super) const FULL_WEIGHT: f64 = 5000.0;
@@ -253,6 +253,7 @@ fn implied_discounts(
     if weight == 0.0 {
         return (lo, hi);
     }
+
     let a = project_discount(spread.lo() / distance, lo, hi);
     let b = project_discount(spread.hi() / distance, lo, hi);
     (lo + weight * (a.min(b) - lo), hi + weight * (a.max(b) - hi))
@@ -293,12 +294,15 @@ impl Interval {
     fn lo(&self) -> f64 {
         self.lower.unwrap_or(f64::NEG_INFINITY)
     }
+
     fn hi(&self) -> f64 {
         self.upper.unwrap_or(f64::INFINITY)
     }
+
     fn prepaid(&self, discount: f64) -> Option<f64> {
         self.midpoint.map(|m| m + discount * self.strike)
     }
+
     fn observed(&self, d: f64) -> Option<(f64, f64)> {
         Some((self.strike, self.midpoint? / d))
     }
@@ -312,6 +316,7 @@ fn prepaid_bounds(pairs: &[Interval], discount: f64) -> (f64, f64) {
         lower = lower.max(p.lo() + offset);
         upper = upper.min(p.hi() + offset);
     }
+
     (lower, upper)
 }
 
@@ -361,6 +366,7 @@ fn consensus_gaps(
             }
         }
     }
+
     (discount, gaps, 1.0 - smoothstep(padding, 0.0, tick))
 }
 
@@ -396,6 +402,7 @@ fn majority_padding(pairs: &[Interval], voters: &[usize], discount: f64, depth: 
             }
         }
     }
+
     padding
 }
 
@@ -522,6 +529,7 @@ fn overlap_gaps(
             *gap = gap.min((lower - value).max(value - upper));
         }
     }
+
     (best > 0).then_some((d + overlap, gaps, best))
 }
 
@@ -707,6 +715,7 @@ fn group_support(
         right = right.max(vote * smoothstep(offset, 0.0, typical));
         votes += vote;
     }
+
     left.min(right).min(smoothstep(votes, 2.0, 3.0))
 }
 
@@ -729,6 +738,7 @@ fn exercise_windows(
     if chain.expiries.len() < 3 || !chain.spec.is_american() || chain.spec.is_futures() {
         return Vec::new();
     }
+
     let Some(spot) = chain.spot_ref else {
         return Vec::new();
     };
@@ -772,6 +782,7 @@ fn exercise_windows(
             });
         }
     }
+
     windows
 }
 
@@ -781,13 +792,6 @@ pub(super) struct ExerciseWing {
     pub mid: RawPrice,
     pub noise: f64,
     support: f64,
-}
-
-struct WingQuote<'a> {
-    row: &'a Row,
-    spread: RawSpread,
-    depth: f64,
-    strength: f64,
 }
 
 // Overlapping spreads agree. Only a gap beyond the executable interval
@@ -923,6 +927,7 @@ fn exercise_bounds(chain: &PreparedChain<'_>, slices: &[ParitySlice]) -> Vec<(f6
     {
         return Vec::new();
     }
+
     let slice = &slices[0];
     let strikes = &chain.pairs[0];
     active_pairs(&slice.pairs)
@@ -967,6 +972,13 @@ impl ForwardReference {
             | Self::SpotFallback(forward) => forward,
         }
     }
+}
+
+struct WingQuote<'a> {
+    row: &'a Row,
+    spread: RawSpread,
+    depth: f64,
+    strength: f64,
 }
 
 fn sample_median(values: impl Iterator<Item = f64>) -> f64 {
@@ -1132,15 +1144,18 @@ fn initial_references(
             });
         estimates.push(estimate);
     }
+
     if chain.spec.is_futures() {
         return futures_references(chain, &estimates);
     }
+
     let mut observed: Vec<_> = estimates.iter().flatten().copied().collect();
     if observed.is_empty() && chain.spot_ref.is_none() {
         bail!(UnfoldError::insufficient_quotes(
             "no two-sided C/P pairs or public_forward available to estimate carry",
         ));
     }
+
     let spot = chain.spot_ref.unwrap_or_else(|| median(&mut observed));
     Ok(estimates
         .into_iter()
@@ -1162,6 +1177,7 @@ fn futures_references(
             references[j] = Some(reference);
         }
     }
+
     references
         .into_iter()
         .map(|slot| {
@@ -1181,6 +1197,7 @@ fn price_scale(anchors: &mut [f64]) -> Result<f64> {
             "no valid positive forward anchor available to estimate carry",
         ));
     }
+
     Ok(scale)
 }
 
@@ -1224,9 +1241,11 @@ fn futures_weight(published: f64, rough: f64, screen: &DiscountScreen) -> f64 {
         }
         pairs.push((published - pair.strike, pair, pair.pair_tick));
     }
+
     if pairs.len() < 2 {
         return FULL_WEIGHT;
     }
+
     let two_sided = pairs
         .iter()
         .filter(|(_, p, _)| p.midpoint.is_some())
@@ -1269,6 +1288,7 @@ fn futures_weight(published: f64, rough: f64, screen: &DiscountScreen) -> f64 {
         });
         discrepancy = discrepancy.min(discrepancy_at(sample_median(votes)));
     }
+
     if discrepancy <= 0.012 {
         FULL_WEIGHT
     } else if discrepancy >= 0.030 {
@@ -1288,6 +1308,7 @@ fn select_pairs(
     if published.is_none() {
         return screen.pairs.iter().map(|p| p.1).collect();
     }
+
     let forward = published
         .filter(|a| a.weight >= 100.)
         .map_or(reference.price(), |a| a.price);
@@ -1307,6 +1328,7 @@ fn select_pairs(
             .map(|p| p.1)
             .collect();
     }
+
     let mut selected = screen
         .pairs
         .iter()
@@ -1334,6 +1356,7 @@ fn select_pairs(
         selected.truncate(5);
         selected.sort_by(|a, b| a.strike.total_cmp(&b.strike));
     }
+
     selected
 }
 

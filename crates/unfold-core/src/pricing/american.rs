@@ -45,8 +45,6 @@ use crate::support::numerics::interp_clamped_by;
 use crate::support::numerics::log_ratio;
 use crate::support::numerics::monotone_lerp;
 
-const MIN_PREPAID_RATIO: f64 = 1e-12;
-
 #[derive(Debug, PartialEq)]
 pub(crate) struct CashDividend<T = f64> {
     pub time: f64,
@@ -185,6 +183,8 @@ impl CarryCurve {
 /// Bound the quadratic work of tree rollback and storage of the adjoint trace.
 pub(crate) const MAX_TREE_STEPS: usize = 4_096;
 
+const MIN_PREPAID_RATIO: f64 = 1e-12;
+
 /// Joint calibration and tree pricing for American contracts.
 ///
 /// [`Expiry::price`](crate::Expiry::price) uses the same minimum tree size as
@@ -244,6 +244,7 @@ pub(crate) fn validate_tree_steps(steps: usize) -> Result<()> {
             "american.min_tree_steps must be in 2..={MAX_TREE_STEPS}, got {steps}"
         )));
     }
+
     Ok(())
 }
 
@@ -255,6 +256,7 @@ pub(crate) fn validate_trace(steps: usize) -> Result<()> {
             "american.min_tree_steps is too large for the adjoint trace, got {steps}"
         )));
     }
+
     Ok(())
 }
 
@@ -274,25 +276,6 @@ pub(crate) struct TreeMarket<'a> {
     schedules: Vec<DeliverySchedule<'a>>,
 }
 
-enum DeliverySchedule<'a> {
-    Spot(TreeSchedule<'a>),
-    Futures(Option<TreeSchedule<'a>>),
-}
-
-impl<'a> DeliverySchedule<'a> {
-    fn new(carry: &CarryCurve, group: &DeliveryGroup, times: &'a [f64]) -> Self {
-        if carry.is_futures() {
-            Self::Futures(
-                carry
-                    .shares_futures_tree(group)
-                    .then(|| carry.futures_discount_schedule(group, times)),
-            )
-        } else {
-            Self::Spot(carry.tree_schedule(times))
-        }
-    }
-}
-
 impl<'a> TreeMarket<'a> {
     pub(crate) fn new(carry: &'a CarryCurve, volatility: &'a Surface) -> Self {
         let schedules = carry
@@ -308,14 +291,6 @@ impl<'a> TreeMarket<'a> {
             volatility,
             schedules,
         }
-    }
-
-    fn schedule(&self, j: usize) -> &DeliverySchedule<'_> {
-        &self.schedules[self.carry.calendar.group_of(j).id().index()]
-    }
-
-    fn variance_clock(&self, j: usize) -> Option<(&[f64], &[f64])> {
-        self.volatility.atm_var_schedule(j)
     }
 
     // Calibration uses the same grid here and in tangent_for_expiry.
@@ -351,6 +326,14 @@ impl<'a> TreeMarket<'a> {
     pub(crate) fn tangent_for_expiry(&self, j: usize, min_steps: usize) -> Tangent {
         let tree = self.for_expiry(j, min_steps);
         Tangent::from_carry(self.carry, j, self.schedule(j), tree)
+    }
+
+    fn schedule(&self, j: usize) -> &DeliverySchedule<'_> {
+        &self.schedules[self.carry.calendar.group_of(j).id().index()]
+    }
+
+    fn variance_clock(&self, j: usize) -> Option<(&[f64], &[f64])> {
+        self.volatility.atm_var_schedule(j)
     }
 }
 
@@ -517,28 +500,6 @@ impl TerminalTree {
     }
 }
 
-#[derive(Clone, Copy)]
-enum DriftModel<'a> {
-    Spot(&'a TreeSchedule<'a>),
-    // Standalone continuous-yield pricing has no fitted carry curve.
-    ContinuousSpot,
-    Futures {
-        discount_schedule: Option<&'a TreeSchedule<'a>>,
-    },
-}
-
-struct TreeInputs<'a> {
-    underlying: f64,
-    forward: f64,
-    maturity: f64,
-    rate: f64,
-    yield_rate: f64,
-    dividends: Vec<CashDividend>,
-    drift: DriftModel<'a>,
-    variance_clock: Option<(&'a [f64], &'a [f64])>,
-    steps: usize,
-}
-
 /// Strike-independent data for one expiry and one choice of tree size.
 pub(crate) struct ExerciseTree {
     pub floor: ExerciseFloor,
@@ -563,6 +524,7 @@ impl ExerciseFloor {
             earlier: Vec::new(),
         }
     }
+
     pub(crate) fn new(carry: &CarryCurve, j: usize) -> Self {
         if carry.is_futures() {
             let group = carry.calendar.group_of(j);
@@ -588,6 +550,47 @@ impl ExerciseFloor {
                 .collect(),
         }
     }
+}
+
+enum DeliverySchedule<'a> {
+    Spot(TreeSchedule<'a>),
+    Futures(Option<TreeSchedule<'a>>),
+}
+
+impl<'a> DeliverySchedule<'a> {
+    fn new(carry: &CarryCurve, group: &DeliveryGroup, times: &'a [f64]) -> Self {
+        if carry.is_futures() {
+            Self::Futures(
+                carry
+                    .shares_futures_tree(group)
+                    .then(|| carry.futures_discount_schedule(group, times)),
+            )
+        } else {
+            Self::Spot(carry.tree_schedule(times))
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+enum DriftModel<'a> {
+    Spot(&'a TreeSchedule<'a>),
+    // Standalone continuous-yield pricing has no fitted carry curve.
+    ContinuousSpot,
+    Futures {
+        discount_schedule: Option<&'a TreeSchedule<'a>>,
+    },
+}
+
+struct TreeInputs<'a> {
+    underlying: f64,
+    forward: f64,
+    maturity: f64,
+    rate: f64,
+    yield_rate: f64,
+    dividends: Vec<CashDividend>,
+    drift: DriftModel<'a>,
+    variance_clock: Option<(&'a [f64], &'a [f64])>,
+    steps: usize,
 }
 
 #[cfg(test)]

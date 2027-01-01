@@ -279,6 +279,7 @@ impl Surface {
             None => (self.reference_iv(j), false),
         }
     }
+
     /// The anchor interpolates in increasing ATM variance. If inversion
     /// fails, use the reference width. This never enters strict IV queries.
     pub(crate) fn increasing_atm_variances(
@@ -286,55 +287,6 @@ impl Surface {
         indices: impl Iterator<Item = usize>,
     ) -> Vec<f64> {
         self.increasing_variances(indices, None, None).collect()
-    }
-
-    fn increasing_variances(
-        &self,
-        indices: impl Iterator<Item = usize>,
-        shift: Option<(usize, NormalizedCall)>,
-        origin: Option<f64>,
-    ) -> impl Iterator<Item = f64> {
-        indices.scan(origin, move |previous, j| {
-            let call = match shift {
-                Some((i, shifted)) if j == i => shifted,
-                _ => self.curve(j).normalized_call(1.0),
-            };
-            let s = implied_s_from_normalized_call(1.0, call);
-            let value = if s.is_finite() {
-                s * s
-            } else {
-                self.slice_width(j).powi(2)
-            };
-            *previous = Some(match *previous {
-                Some(last) if value <= last => last + 1e-9,
-                _ => value,
-            });
-            *previous
-        })
-    }
-
-    fn tree_clock(
-        &self,
-        group: &DeliveryGroup,
-        shift: Option<(usize, NormalizedCall)>,
-    ) -> TreeClock {
-        if self.spec().is_futures() && !self.carry().shares_futures_tree(group) {
-            return TreeClock::default();
-        }
-        let indices = group.expiries();
-        let times = iter::once(0.0)
-            .chain(indices.iter().map(|&j| self.maturities()[j]))
-            .collect::<Vec<_>>();
-        // Shared futures include the fixed origin in the monotonicity pass.
-        let origin = self.spec().is_futures().then_some(0.);
-        let mut variances = Vec::with_capacity(times.len());
-        variances.push(0.);
-        variances.extend(self.increasing_variances(indices.iter().copied(), shift, origin));
-        let mut clock = TreeClock { times, variances };
-        if !self.spec().is_futures() {
-            clock.bound_spot_rates();
-        }
-        clock
     }
 
     pub(crate) fn tree_clock_for(&self, id: DeliveryGroupId) -> &TreeClock {
@@ -391,10 +343,60 @@ impl Surface {
         let local = group.expiries().partition_point(|&i| i < j);
         Some((&clock.times[..local + 2], &clock.variances[..local + 2]))
     }
+
     pub(crate) fn variance_clock(&self, indices: &[usize], variances: &[f64]) -> Option<Pchip> {
         debug_assert_eq!(indices.len(), variances.len());
         let times = indices.iter().map(|&j| self.maturities()[j]);
         Pchip::try_new(times.zip(variances.iter().copied()))
+    }
+
+    fn increasing_variances(
+        &self,
+        indices: impl Iterator<Item = usize>,
+        shift: Option<(usize, NormalizedCall)>,
+        origin: Option<f64>,
+    ) -> impl Iterator<Item = f64> {
+        indices.scan(origin, move |previous, j| {
+            let call = match shift {
+                Some((i, shifted)) if j == i => shifted,
+                _ => self.curve(j).normalized_call(1.0),
+            };
+            let s = implied_s_from_normalized_call(1.0, call);
+            let value = if s.is_finite() {
+                s * s
+            } else {
+                self.slice_width(j).powi(2)
+            };
+            *previous = Some(match *previous {
+                Some(last) if value <= last => last + 1e-9,
+                _ => value,
+            });
+            *previous
+        })
+    }
+
+    fn tree_clock(
+        &self,
+        group: &DeliveryGroup,
+        shift: Option<(usize, NormalizedCall)>,
+    ) -> TreeClock {
+        if self.spec().is_futures() && !self.carry().shares_futures_tree(group) {
+            return TreeClock::default();
+        }
+        let indices = group.expiries();
+        let times = iter::once(0.0)
+            .chain(indices.iter().map(|&j| self.maturities()[j]))
+            .collect::<Vec<_>>();
+        // Shared futures include the fixed origin in the monotonicity pass.
+        let origin = self.spec().is_futures().then_some(0.);
+        let mut variances = Vec::with_capacity(times.len());
+        variances.push(0.);
+        variances.extend(self.increasing_variances(indices.iter().copied(), shift, origin));
+        let mut clock = TreeClock { times, variances };
+        if !self.spec().is_futures() {
+            clock.bound_spot_rates();
+        }
+        clock
     }
 }
 
@@ -428,13 +430,16 @@ pub(crate) fn off_midpoint_log_jump(left: f64, right: f64, pv: f64, a: f64) -> f
     if !(a > 0.0 && a < 1.0 && [left, right, pv].iter().all(|&x| x > 0.0 && x.is_finite())) {
         return f64::NAN;
     }
+
     let target = monotone_lerp(log_ratio(pv, left), log_ratio(pv, right), a).exp();
     if !target.is_finite() || target < 0.0 {
         return f64::NAN;
     }
+
     if target == 0.0 {
         return 0.0;
     }
+
     let u1 = target.ln_1p() / a;
     let mut hi = if target < 1.0 {
         u1.min(-(-target).ln_1p())
@@ -444,6 +449,7 @@ pub(crate) fn off_midpoint_log_jump(left: f64, right: f64, pv: f64, a: f64) -> f
     if !hi.is_finite() || hi <= 0.0 {
         return f64::NAN;
     }
+
     let eval = |z: f64| (a * z).exp_m1() - ((a - 1.0) * z).exp_m1() - target;
     while eval(hi) < 0.0 {
         hi *= 2.0;
@@ -451,6 +457,7 @@ pub(crate) fn off_midpoint_log_jump(left: f64, right: f64, pv: f64, a: f64) -> f
             return f64::NAN;
         }
     }
+
     let mut lo = 0.0_f64;
     let mut z = lo.midpoint(hi);
     for iter in 0..96 {
@@ -480,6 +487,7 @@ pub(crate) fn off_midpoint_log_jump(left: f64, right: f64, pv: f64, a: f64) -> f
         }
         z = mid;
     }
+
     z
 }
 

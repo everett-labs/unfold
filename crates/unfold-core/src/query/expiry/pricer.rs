@@ -80,14 +80,6 @@ impl<'a> Pricer<'a> {
         }
     }
 
-    fn with_coordinate(&self, coordinate: Coordinate) -> Self {
-        Self {
-            expiry: self.expiry,
-            coordinate,
-            inner: self.inner.clone_settings(),
-        }
-    }
-
     /// Accept `K / F` and return normalized premiums. Linear premiums are divided
     /// by the fitted `D * F`, with `D` constrained to one for futures-style margin.
     /// Inverse premiums are already normalized.
@@ -122,16 +114,6 @@ impl<'a> Pricer<'a> {
             .0)
     }
 
-    #[cfg(test)]
-    pub(crate) fn audit_price(
-        &self,
-        kind: OptionKind,
-        strike: f64,
-        cache: Option<&mut TerminalPrices>,
-    ) -> Result<ContractPrice> {
-        self.inner.audit_price(kind, strike, cache)
-    }
-
     pub(crate) fn scoring_price(
         &self,
         kind: OptionKind,
@@ -155,21 +137,6 @@ impl<'a> Pricer<'a> {
             .collect()
     }
 
-    fn price_input(&self, strike: f64) -> Result<PriceInput> {
-        match self.coordinate {
-            Coordinate::Price => Ok(PriceInput::ContractStrike(strike)),
-            Coordinate::Normalized => {
-                non_negative("K / F", strike)?;
-                Ok(PriceInput::NormalizedRatio(strike))
-            }
-            Coordinate::LogMoneyness => {
-                let x = strike.exp();
-                positive("exp(log_moneyness)", x)?;
-                Ok(PriceInput::NormalizedRatio(x))
-            }
-        }
-    }
-
     /// Price assuming European exercise, independent of the tree size.
     /// Uses the same strike checks as [`Self::price`].
     pub fn european_price(&self, kind: OptionKind, strike: f64) -> Result<f64> {
@@ -191,6 +158,39 @@ impl<'a> Pricer<'a> {
         }
         let (price, european) = self.inner.price_legs(kind, input, None)?;
         Ok(price - european)
+    }
+
+    fn with_coordinate(&self, coordinate: Coordinate) -> Self {
+        Self {
+            expiry: self.expiry,
+            coordinate,
+            inner: self.inner.clone_settings(),
+        }
+    }
+
+    fn price_input(&self, strike: f64) -> Result<PriceInput> {
+        match self.coordinate {
+            Coordinate::Price => Ok(PriceInput::ContractStrike(strike)),
+            Coordinate::Normalized => {
+                non_negative("K / F", strike)?;
+                Ok(PriceInput::NormalizedRatio(strike))
+            }
+            Coordinate::LogMoneyness => {
+                let x = strike.exp();
+                positive("exp(log_moneyness)", x)?;
+                Ok(PriceInput::NormalizedRatio(x))
+            }
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn audit_price(
+        &self,
+        kind: OptionKind,
+        strike: f64,
+        cache: Option<&mut TerminalPrices>,
+    ) -> Result<ContractPrice> {
+        self.inner.audit_price(kind, strike, cache)
     }
 }
 

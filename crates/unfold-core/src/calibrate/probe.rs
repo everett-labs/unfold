@@ -94,12 +94,6 @@ pub(super) struct FixedStrike {
     strike_bits: u64,
 }
 
-#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
-struct ListedComparison {
-    pair_index: usize,
-    strike_bits: u64,
-}
-
 pub(super) struct Inversion {
     pub(super) pair: DeliveryPair,
     pub(super) kind: OptionKind,
@@ -130,14 +124,6 @@ pub(super) fn coupled_cut(
     // restore clearance. Keep the full correction across refinement rounds.
     let rhs = movement.eval(solution) - (gap - 0.25 * tolerance) / tick;
     (movement.has_terms() && rhs.is_finite()).then(|| movement - Row::constant(rhs))
-}
-
-struct PilotShape {
-    quoted: (f64, f64),
-    core: (f64, f64),
-    smoothing: Smoothing,
-    wings: Option<WingGuide>,
-    quote_weights: Vec<f64>,
 }
 
 pub(crate) struct Probe<'a> {
@@ -341,10 +327,6 @@ impl<'a> Probe<'a> {
             observations: obs,
             curves,
         })
-    }
-
-    fn input_index(&self, j: usize) -> usize {
-        self.chain.expiries[j].input_index
     }
 
     pub(super) fn solution(&self) -> SplineSolution {
@@ -832,6 +814,24 @@ impl<'a> Probe<'a> {
         }
         Ok((cuts, cache))
     }
+
+    fn input_index(&self, j: usize) -> usize {
+        self.chain.expiries[j].input_index
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+struct ListedComparison {
+    pair_index: usize,
+    strike_bits: u64,
+}
+
+struct PilotShape {
+    quoted: (f64, f64),
+    core: (f64, f64),
+    smoothing: Smoothing,
+    wings: Option<WingGuide>,
+    quote_weights: Vec<f64>,
 }
 
 /// A fixed pair of previous slices and their ATM variance interpolation weight.

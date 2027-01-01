@@ -60,125 +60,6 @@ impl Ratio {
     const INFINITY: Self = Self(f64::INFINITY);
 }
 
-// Keep the caller's coordinate until the curve actually needs a ratio.
-// Two different log returns can project to the same ratio, even zero.
-#[derive(Clone, Copy, Debug)]
-enum Point {
-    Ratio(Ratio),
-    Log(f64),
-}
-
-impl From<Ratio> for Point {
-    fn from(x: Ratio) -> Self {
-        Self::Ratio(x)
-    }
-}
-
-impl Point {
-    fn ratio(self) -> Ratio {
-        match self {
-            Self::Ratio(x) => x,
-            Self::Log(y) => Ratio(y.exp()),
-        }
-    }
-
-    fn log(self) -> f64 {
-        match self {
-            Self::Ratio(x) if x.0 <= 0. => f64::NEG_INFINITY,
-            Self::Ratio(x) => x.0.ln(),
-            Self::Log(y) => y,
-        }
-    }
-
-    fn before(self, other: Self) -> bool {
-        match (self, other) {
-            (Self::Ratio(a), Self::Ratio(b)) => a < b,
-            _ => self.log() < other.log(),
-        }
-    }
-
-    // Quantile brackets contain finite log returns or positive finite
-    // ratios. Only the latter have the same ordering as their bit patterns.
-    fn midpoint(self, high: Self) -> Option<Self> {
-        if !self.before(high) {
-            return None;
-        }
-        let mid = match (self, high) {
-            (Self::Ratio(a), Self::Ratio(b)) => {
-                let bits = a.0.to_bits().midpoint(b.0.to_bits());
-                Self::Ratio(Ratio(f64::from_bits(bits)))
-            }
-            _ => Self::Log(self.log().midpoint(high.log())),
-        };
-        (self.before(mid) && mid.before(high)).then_some(mid)
-    }
-
-    fn is_nan(self) -> bool {
-        match self {
-            Self::Ratio(x) => x.0.is_nan(),
-            Self::Log(y) => y.is_nan(),
-        }
-    }
-}
-
-#[derive(Clone, Copy, Debug)]
-struct Endpoint {
-    ratio: Ratio,
-    coordinate: Coordinate,
-    value: f64,
-    // A tighter input can be included while its ratio is already excluded.
-    exclude_projection: bool,
-}
-
-impl Endpoint {
-    fn point(self) -> Point {
-        match self.coordinate {
-            Coordinate::LogMoneyness => Point::Log(self.value),
-            _ => Point::Ratio(self.ratio),
-        }
-    }
-
-    fn display(self, view: &Distribution) -> f64 {
-        if self.coordinate == view.coordinate {
-            self.value
-        } else {
-            Root::Ratio(self.ratio).output(view.coordinate, view.source.forward())
-        }
-    }
-}
-
-#[derive(Clone, Copy, Debug)]
-struct Condition {
-    low: Bound<Endpoint>,
-    high: Bound<Endpoint>,
-    mass: f64,
-}
-
-impl Condition {
-    fn low(self) -> Point {
-        match self.low {
-            Included(x) | Excluded(x) => x.point(),
-            Unbounded => Point::Ratio(Ratio::ZERO),
-        }
-    }
-
-    fn high(self) -> Point {
-        match self.high {
-            Included(x) | Excluded(x) => x.point(),
-            Unbounded => Point::Ratio(Ratio::INFINITY),
-        }
-    }
-
-    fn endpoints(self) -> impl DoubleEndedIterator<Item = Endpoint> {
-        [self.low, self.high]
-            .into_iter()
-            .filter_map(|bound| match bound {
-                Included(x) | Excluded(x) => Some(x),
-                Unbounded => None,
-            })
-    }
-}
-
 #[derive(Clone, Copy, Debug)]
 pub(super) struct PowerWing {
     end: Ratio,
@@ -186,14 +67,6 @@ pub(super) struct PowerWing {
     pub(super) log_end: f64,
     k: f64,
     weight: f64,
-}
-
-// Log returns require x f(x) and sticky gamma requires x² f(x).
-#[derive(Clone, Copy)]
-enum DensityWeight {
-    Unit,
-    Ratio,
-    SquaredRatio,
 }
 
 impl PowerWing {
@@ -234,28 +107,88 @@ impl PowerWing {
     }
 }
 
-#[derive(Clone, Copy)]
-enum Domain<'a> {
-    Displayed,
-    Spline(Contraction<'a>),
-}
-
-#[derive(Clone, Copy)]
-struct Segment<'a> {
-    piece: Piece,
-    domain: Domain<'a>,
-}
-
-impl Segment<'_> {
-    fn displayed(piece: Piece) -> Self {
-        Self {
-            piece,
-            domain: Domain::Displayed,
+impl<'a> Contraction<'a> {
+    pub(super) fn scaled_dual(self, x: Ratio, scale: StrikeScale) -> Result<DualGreeks> {
+        match self.point(x.0.ln(), DensityWeight::Unit, self.total) {
+            ContractedPoint::Wing(side, tail, density) => Ok(scale.log_wing(side, tail, density)),
+            ContractedPoint::Spline(z) => {
+                let density = self.expiry.density_at(z);
+                check_resolved(density)?;
+                let tails = self.expiry.tails(z.into());
+                let slope = match scale.kind {
+                    OptionKind::Call => -tails.above,
+                    OptionKind::Put => tails.below,
+                };
+                let (p, f) = (scale.premium, self.forward);
+                let gamma = scaled_product(&[p, density, z.0], &[f, f, x.0, self.s, self.total]);
+                Ok(DualGreeks {
+                    delta: scaled_product(&[p, slope], &[f]),
+                    gamma,
+                })
+            }
+            ContractedPoint::Invalid(_) => bail!(UnfoldError::solver_failure(
+                "invalid contracted wing premium"
+            )),
         }
     }
-}
 
-impl<'a> Contraction<'a> {
+    pub(super) fn scaled_sticky(self, x: Ratio, scale: StickyScale) -> Result<SurfaceGreeks> {
+        let m = scale.multiplier;
+        let underlying = scale.underlying;
+        // A density gap can put almost the entire first moment on either
+        // side. Integrate the smaller side when parity would lose precision.
+        let needs_direct = |side, delta: f64| side != scale.kind && delta.abs() > 0.5 * m;
+        match self.point(x.0.ln(), DensityWeight::SquaredRatio, self.total) {
+            ContractedPoint::Invalid(_) => bail!(UnfoldError::solver_failure(
+                "invalid contracted wing premium"
+            )),
+            ContractedPoint::Wing(OptionKind::Put, _, log_density) => {
+                // p - x p' = -x² f(x) / (k + 1) throughout the power wing,
+                // including the part that can extend above the forward.
+                if log_density == f64::NEG_INFINITY {
+                    return Ok(scale.parity(OptionKind::Put, 0., 0.));
+                }
+                let delta = -(log_density - self.wing.k.ln_1p() + m.ln()).exp();
+                let gamma = (log_density + m.ln() - underlying.ln()).exp();
+                if needs_direct(OptionKind::Put, delta) {
+                    // The partial power moment scales as (x / end)^(k + 1).
+                    let log_fraction = (self.wing.k + 1.) * (x.0.ln() - self.wing.log_end);
+                    let slice = self.left_power_moment(m)? * -log_fraction.exp_m1();
+                    let left = self.expiry.surface.curve(self.expiry.index).breaks()[0];
+                    let upper = self.spline_delta(Ratio(left), OptionKind::Call, m)?;
+                    return Ok(scale.parity(OptionKind::Call, slice + upper, gamma));
+                }
+                Ok(scale.parity(OptionKind::Put, delta, gamma))
+            }
+            ContractedPoint::Wing(OptionKind::Call, log_tail, log_density) => {
+                let gamma = (log_density + m.ln() - underlying.ln()).exp();
+                let log_z = self.log_z(x.0.ln());
+                let delta = self.right_moment(log_z, log_tail, m)?;
+                if needs_direct(OptionKind::Call, delta) {
+                    let z = log_z.exp();
+                    if z.is_finite() {
+                        let direct = -self.lower_moment(Ratio(z), m)?;
+                        return Ok(scale.parity(OptionKind::Put, direct, gamma));
+                    }
+                }
+                Ok(scale.parity(OptionKind::Call, delta, gamma))
+            }
+            ContractedPoint::Spline(z) => {
+                let density = self.expiry.density_at(z);
+                check_resolved(density)?;
+                let gamma =
+                    scaled_product(&[m, density, z.0, x.0], &[underlying, self.s, self.total]);
+                let side = x.otm_side();
+                let delta = self.spline_delta(z, side, m)?;
+                if needs_direct(side, delta) {
+                    let direct = self.spline_delta(z, scale.kind, m)?;
+                    return Ok(scale.parity(scale.kind, direct, gamma));
+                }
+                Ok(scale.parity(side, delta, gamma))
+            }
+        }
+    }
+
     fn segments(
         self,
         low: impl Into<Point>,
@@ -359,87 +292,6 @@ impl<'a> Contraction<'a> {
                 }
             }
             ContractedPoint::Invalid(value) => value,
-        }
-    }
-
-    pub(super) fn scaled_dual(self, x: Ratio, scale: StrikeScale) -> Result<DualGreeks> {
-        match self.point(x.0.ln(), DensityWeight::Unit, self.total) {
-            ContractedPoint::Wing(side, tail, density) => Ok(scale.log_wing(side, tail, density)),
-            ContractedPoint::Spline(z) => {
-                let density = self.expiry.density_at(z);
-                check_resolved(density)?;
-                let tails = self.expiry.tails(z.into());
-                let slope = match scale.kind {
-                    OptionKind::Call => -tails.above,
-                    OptionKind::Put => tails.below,
-                };
-                let (p, f) = (scale.premium, self.forward);
-                let gamma = scaled_product(&[p, density, z.0], &[f, f, x.0, self.s, self.total]);
-                Ok(DualGreeks {
-                    delta: scaled_product(&[p, slope], &[f]),
-                    gamma,
-                })
-            }
-            ContractedPoint::Invalid(_) => bail!(UnfoldError::solver_failure(
-                "invalid contracted wing premium"
-            )),
-        }
-    }
-
-    pub(super) fn scaled_sticky(self, x: Ratio, scale: StickyScale) -> Result<SurfaceGreeks> {
-        let m = scale.multiplier;
-        let underlying = scale.underlying;
-        // A density gap can put almost the entire first moment on either
-        // side. Integrate the smaller side when parity would lose precision.
-        let needs_direct = |side, delta: f64| side != scale.kind && delta.abs() > 0.5 * m;
-        match self.point(x.0.ln(), DensityWeight::SquaredRatio, self.total) {
-            ContractedPoint::Invalid(_) => bail!(UnfoldError::solver_failure(
-                "invalid contracted wing premium"
-            )),
-            ContractedPoint::Wing(OptionKind::Put, _, log_density) => {
-                // p - x p' = -x² f(x) / (k + 1) throughout the power wing,
-                // including the part that can extend above the forward.
-                if log_density == f64::NEG_INFINITY {
-                    return Ok(scale.parity(OptionKind::Put, 0., 0.));
-                }
-                let delta = -(log_density - self.wing.k.ln_1p() + m.ln()).exp();
-                let gamma = (log_density + m.ln() - underlying.ln()).exp();
-                if needs_direct(OptionKind::Put, delta) {
-                    // The partial power moment scales as (x / end)^(k + 1).
-                    let log_fraction = (self.wing.k + 1.) * (x.0.ln() - self.wing.log_end);
-                    let slice = self.left_power_moment(m)? * -log_fraction.exp_m1();
-                    let left = self.expiry.surface.curve(self.expiry.index).breaks()[0];
-                    let upper = self.spline_delta(Ratio(left), OptionKind::Call, m)?;
-                    return Ok(scale.parity(OptionKind::Call, slice + upper, gamma));
-                }
-                Ok(scale.parity(OptionKind::Put, delta, gamma))
-            }
-            ContractedPoint::Wing(OptionKind::Call, log_tail, log_density) => {
-                let gamma = (log_density + m.ln() - underlying.ln()).exp();
-                let log_z = self.log_z(x.0.ln());
-                let delta = self.right_moment(log_z, log_tail, m)?;
-                if needs_direct(OptionKind::Call, delta) {
-                    let z = log_z.exp();
-                    if z.is_finite() {
-                        let direct = -self.lower_moment(Ratio(z), m)?;
-                        return Ok(scale.parity(OptionKind::Put, direct, gamma));
-                    }
-                }
-                Ok(scale.parity(OptionKind::Call, delta, gamma))
-            }
-            ContractedPoint::Spline(z) => {
-                let density = self.expiry.density_at(z);
-                check_resolved(density)?;
-                let gamma =
-                    scaled_product(&[m, density, z.0, x.0], &[underlying, self.s, self.total]);
-                let side = x.otm_side();
-                let delta = self.spline_delta(z, side, m)?;
-                if needs_direct(side, delta) {
-                    let direct = self.spline_delta(z, scale.kind, m)?;
-                    return Ok(scale.parity(scale.kind, direct, gamma));
-                }
-                Ok(scale.parity(side, delta, gamma))
-            }
         }
     }
 
@@ -591,6 +443,7 @@ fn bounded_exponential_moment(
             &[total],
         ));
     }
+
     let mean = exponential(decay, 1., |t| value(t / lambda))?;
     let mass = -(-decay).exp_m1();
     Ok(scaled_product(&[m, call, lambda, mass, mean], &[total]))
@@ -621,14 +474,8 @@ fn log_exponential_moment(log_u: f64, s: f64) -> Result<f64> {
     if inv_u <= f64::EPSILON {
         return Ok((s * inv_u).ln_1p());
     }
-    exponential(f64::INFINITY, 1., |t| (s * (t * inv_u).ln_1p()).exp_m1()).map(f64::ln_1p)
-}
 
-enum ContractedPoint {
-    Spline(Ratio),
-    // Option side, log tail mass, log density.
-    Wing(OptionKind, f64, f64),
-    Invalid(f64),
+    exponential(f64::INFINITY, 1., |t| (s * (t * inv_u).ln_1p()).exp_m1()).map(f64::ln_1p)
 }
 
 impl<'a> Mixture<'a> {
@@ -674,53 +521,6 @@ impl<'a> Mixture<'a> {
         self.measure_components()
             .map(|(scale, e)| scale.apply(e.raw_mass(c.low(), c.high()), c.mass))
             .sum()
-    }
-}
-
-#[derive(Clone, Copy)]
-struct ComponentScale {
-    weight: f64,
-    total: f64,
-    valid: bool,
-}
-
-impl ComponentScale {
-    fn raw(weight: f64) -> Self {
-        Self {
-            weight,
-            total: 1.,
-            valid: true,
-        }
-    }
-
-    fn blended(weight: f64, expiry: Expiry<'_>) -> Self {
-        let cumulative = expiry.cumulative();
-        Self {
-            weight,
-            total: cumulative.total,
-            valid: cumulative.valid,
-        }
-    }
-
-    fn checked(self) -> Result<Self> {
-        if !self.valid || !self.total.is_finite() || self.total <= 0. {
-            bail!(UnfoldError::solver_failure("invalid distribution mass"));
-        }
-        Ok(self)
-    }
-
-    fn weighted(self, value: f64) -> Option<f64> {
-        // Match the CDF's order: one ULP can move a quantile across a gap.
-        let weighted = self.weight * (value / self.total);
-        (weighted.is_normal() || value == 0.).then_some(weighted)
-    }
-
-    fn apply(self, value: f64, mass: f64) -> f64 {
-        if let Some(weighted) = self.weighted(value) {
-            weighted / mass
-        } else {
-            scaled_product(&[self.weight, value], &[self.total, mass])
-        }
     }
 }
 
@@ -779,6 +579,143 @@ impl<'a> Distribution<'a> {
             coordinate: Coordinate::LogMoneyness,
             ..*self
         }
+    }
+
+    /// Restrict this view in its current units. Open endpoints have zero
+    /// density. Further restrictions intersect this one. Explicit bounds
+    /// must be finite and the retained mass must be positive and normal.
+    pub fn condition(&self, range: impl RangeBounds<f64>) -> Result<Self> {
+        let start = range.start_bound();
+        let end = range.end_bound();
+        if matches!((start, end), (Included(a) | Excluded(a), Included(b) | Excluded(b)) if a >= b)
+        {
+            bail!(UnfoldError::invalid_input("empty distribution interval"));
+        }
+        let mut c = self.condition.unwrap_or(Condition {
+            low: Unbounded,
+            high: Unbounded,
+            mass: 1.,
+        });
+        let (lo, hi) = self.displayed_bounds();
+        c.low = self.intersect(start, c.low, c.low(), lo, |x, y| x > y)?;
+        c.high = self.intersect(end, c.high, c.high(), hi, |x, y| x < y)?;
+        if !c.low().before(c.high()) {
+            bail!(UnfoldError::invalid_input("empty distribution interval"));
+        }
+        // Sum each component before weighting, in the same order as raw_mass.
+        let (low, high) = (c.low(), c.high());
+        c.mass = match self.source {
+            Source::Contracted(t) => t
+                .segments(low, high)
+                .map(|s| s.piece.checked_mass())
+                .sum::<Result<f64>>()?,
+            Source::Mixture(mix) => mix
+                .measure_components()
+                .map(|(scale, e)| {
+                    let mass = e
+                        .pieces(low, high)
+                        .map(Piece::checked_mass)
+                        .sum::<Result<f64>>()?;
+                    Ok(scale.checked()?.apply(mass, 1.))
+                })
+                .sum::<Result<f64>>()?,
+        };
+        if !c.mass.is_finite() || c.mass < f64::MIN_POSITIVE {
+            bail!(UnfoldError::invalid_input(
+                "distribution mass is too small or nonfinite"
+            ));
+        }
+        Ok(Self {
+            condition: Some(c),
+            ..*self
+        })
+    }
+
+    /// Densities in input order.
+    pub fn densities(&self, values: &[f64]) -> Vec<f64> {
+        values.iter().map(|&x| self.density(x)).collect()
+    }
+
+    /// Cumulative probabilities in input order.
+    pub fn cdfs(&self, values: &[f64]) -> Vec<f64> {
+        values.iter().map(|&x| self.cdf(x)).collect()
+    }
+
+    /// Survival probabilities in input order.
+    pub fn probs_above(&self, values: &[f64]) -> Vec<f64> {
+        values.iter().map(|&x| self.prob_above(x)).collect()
+    }
+
+    /// Invert probabilities in input order, including uniform samples in (0, 1).
+    pub fn quantiles(&self, probs: &[f64]) -> Vec<Option<f64>> {
+        probs.iter().map(|&p| self.quantile(p)).collect()
+    }
+
+    /// Probability density per unit of the active coordinate. Integrating it
+    /// over an interval gives [`prob_between`](Self::prob_between), including
+    /// after conditioning.
+    pub fn density(&self, value: f64) -> f64 {
+        if value.is_nan() {
+            return value;
+        }
+        if !value.is_finite() || !self.contains(value) {
+            return 0.;
+        }
+        let x = self.point(value);
+        if matches!(x, Point::Ratio(r) if r.0 <= 0. || !r.0.is_finite()) {
+            return 0.0;
+        }
+        match self.source {
+            Source::Contracted(t) => t.density(x, self.coordinate, self.condition),
+            Source::Mixture(mix) => self.mixture_density(mix, x),
+        }
+    }
+
+    /// Probability of finishing at or below `value` in the active coordinate.
+    pub fn cdf(&self, value: f64) -> f64 {
+        self.below(self.point(value))
+    }
+
+    /// Probability of finishing above `value`, retaining precision in the right tail.
+    pub fn prob_above(&self, value: f64) -> f64 {
+        self.above(self.point(value))
+    }
+
+    /// Probability of finishing in `(lo, hi]`. Empty or reversed intervals have zero mass.
+    pub fn prob_between(&self, lo: f64, hi: f64) -> f64 {
+        self.probability(self.point(lo), self.point(hi))
+    }
+
+    /// Fitted probability inside [the selected strike span](Expiry::quoted_strike_range)
+    /// in any coordinate view. Coverage includes gaps between strikes and does
+    /// not measure market confidence or how well quotes identify the density.
+    /// Returns zero for a single strike and `None` for blends, contractions or without a two-sided
+    /// quote.
+    pub fn quoted_mass(&self) -> Option<f64> {
+        let expiry = match self.source {
+            Source::Mixture(Mixture::Fitted(e)) => e,
+            Source::Mixture(Mixture::Blended { .. }) | Source::Contracted(_) => return None,
+        };
+        let (lo, hi) = expiry.quoted_strike_range()?;
+        let forward = expiry.forward();
+        Some(self.probability(Ratio(lo / forward).into(), Ratio(hi / forward).into()))
+    }
+
+    /// Smallest value whose CDF reaches `p`, in the active coordinate.
+    /// Returns `None` for probabilities outside (0, 1), invalid component
+    /// mass, or an unrepresentable quantile in the active coordinate.
+    pub fn quantile(&self, p: f64) -> Option<f64> {
+        if !(0.0 < p && p < 1.0) {
+            return None;
+        }
+        let root = match self.source {
+            Source::Mixture(Mixture::Fitted(e)) => e.quantile_at(p, self.condition)?,
+            Source::Contracted(t) => t.quantile(p, self.condition)?,
+            Source::Mixture(mix @ Mixture::Blended { .. }) => self.blended_quantile(mix, p)?,
+        };
+        // Check before projecting rounding drift back onto an input endpoint.
+        let value = root.checked_output(self.coordinate, self.source.forward())?;
+        Some(self.clamp(value))
     }
 
     fn point(&self, value: f64) -> Point {
@@ -908,96 +845,6 @@ impl<'a> Distribution<'a> {
         }
     }
 
-    /// Restrict this view in its current units. Open endpoints have zero
-    /// density. Further restrictions intersect this one. Explicit bounds
-    /// must be finite and the retained mass must be positive and normal.
-    pub fn condition(&self, range: impl RangeBounds<f64>) -> Result<Self> {
-        let start = range.start_bound();
-        let end = range.end_bound();
-        if matches!((start, end), (Included(a) | Excluded(a), Included(b) | Excluded(b)) if a >= b)
-        {
-            bail!(UnfoldError::invalid_input("empty distribution interval"));
-        }
-        let mut c = self.condition.unwrap_or(Condition {
-            low: Unbounded,
-            high: Unbounded,
-            mass: 1.,
-        });
-        let (lo, hi) = self.displayed_bounds();
-        c.low = self.intersect(start, c.low, c.low(), lo, |x, y| x > y)?;
-        c.high = self.intersect(end, c.high, c.high(), hi, |x, y| x < y)?;
-        if !c.low().before(c.high()) {
-            bail!(UnfoldError::invalid_input("empty distribution interval"));
-        }
-        // Sum each component before weighting, in the same order as raw_mass.
-        let (low, high) = (c.low(), c.high());
-        c.mass = match self.source {
-            Source::Contracted(t) => t
-                .segments(low, high)
-                .map(|s| s.piece.checked_mass())
-                .sum::<Result<f64>>()?,
-            Source::Mixture(mix) => mix
-                .measure_components()
-                .map(|(scale, e)| {
-                    let mass = e
-                        .pieces(low, high)
-                        .map(Piece::checked_mass)
-                        .sum::<Result<f64>>()?;
-                    Ok(scale.checked()?.apply(mass, 1.))
-                })
-                .sum::<Result<f64>>()?,
-        };
-        if !c.mass.is_finite() || c.mass < f64::MIN_POSITIVE {
-            bail!(UnfoldError::invalid_input(
-                "distribution mass is too small or nonfinite"
-            ));
-        }
-        Ok(Self {
-            condition: Some(c),
-            ..*self
-        })
-    }
-
-    /// Densities in input order.
-    pub fn densities(&self, values: &[f64]) -> Vec<f64> {
-        values.iter().map(|&x| self.density(x)).collect()
-    }
-
-    /// Cumulative probabilities in input order.
-    pub fn cdfs(&self, values: &[f64]) -> Vec<f64> {
-        values.iter().map(|&x| self.cdf(x)).collect()
-    }
-
-    /// Survival probabilities in input order.
-    pub fn probs_above(&self, values: &[f64]) -> Vec<f64> {
-        values.iter().map(|&x| self.prob_above(x)).collect()
-    }
-
-    /// Invert probabilities in input order, including uniform samples in (0, 1).
-    pub fn quantiles(&self, probs: &[f64]) -> Vec<Option<f64>> {
-        probs.iter().map(|&p| self.quantile(p)).collect()
-    }
-
-    /// Probability density per unit of the active coordinate. Integrating it
-    /// over an interval gives [`prob_between`](Self::prob_between), including
-    /// after conditioning.
-    pub fn density(&self, value: f64) -> f64 {
-        if value.is_nan() {
-            return value;
-        }
-        if !value.is_finite() || !self.contains(value) {
-            return 0.;
-        }
-        let x = self.point(value);
-        if matches!(x, Point::Ratio(r) if r.0 <= 0. || !r.0.is_finite()) {
-            return 0.0;
-        }
-        match self.source {
-            Source::Contracted(t) => t.density(x, self.coordinate, self.condition),
-            Source::Mixture(mix) => self.mixture_density(mix, x),
-        }
-    }
-
     fn mixture_density(&self, mix: Mixture<'a>, point: Point) -> f64 {
         let x = point.ratio();
         if !x.0.is_finite() {
@@ -1068,11 +915,6 @@ impl<'a> Distribution<'a> {
         }
     }
 
-    /// Probability of finishing at or below `value` in the active coordinate.
-    pub fn cdf(&self, value: f64) -> f64 {
-        self.below(self.point(value))
-    }
-
     fn below(&self, x: Point) -> f64 {
         if self.condition.is_some() {
             return self.probability(Ratio::ZERO.into(), x);
@@ -1083,11 +925,6 @@ impl<'a> Distribution<'a> {
         }
     }
 
-    /// Probability of finishing above `value`, retaining precision in the right tail.
-    pub fn prob_above(&self, value: f64) -> f64 {
-        self.above(self.point(value))
-    }
-
     fn above(&self, x: Point) -> f64 {
         if self.condition.is_some() {
             return self.probability(x, Ratio::INFINITY.into());
@@ -1096,11 +933,6 @@ impl<'a> Distribution<'a> {
             Source::Contracted(t) => t.tails(x).above,
             Source::Mixture(mix) => mix.distribution_sum(|e| e.tails(x).above),
         }
-    }
-
-    /// Probability of finishing in `(lo, hi]`. Empty or reversed intervals have zero mass.
-    pub fn prob_between(&self, lo: f64, hi: f64) -> f64 {
-        self.probability(self.point(lo), self.point(hi))
     }
 
     fn probability(&self, lo: Point, hi: Point) -> f64 {
@@ -1120,38 +952,6 @@ impl<'a> Distribution<'a> {
                 Some(c) => mix.conditioned(c, |e| e.raw_mass(a, b)),
             },
         }
-    }
-
-    /// Fitted probability inside [the selected strike span](Expiry::quoted_strike_range)
-    /// in any coordinate view. Coverage includes gaps between strikes and does
-    /// not measure market confidence or how well quotes identify the density.
-    /// Returns zero for a single strike and `None` for blends, contractions or without a two-sided
-    /// quote.
-    pub fn quoted_mass(&self) -> Option<f64> {
-        let expiry = match self.source {
-            Source::Mixture(Mixture::Fitted(e)) => e,
-            Source::Mixture(Mixture::Blended { .. }) | Source::Contracted(_) => return None,
-        };
-        let (lo, hi) = expiry.quoted_strike_range()?;
-        let forward = expiry.forward();
-        Some(self.probability(Ratio(lo / forward).into(), Ratio(hi / forward).into()))
-    }
-
-    /// Smallest value whose CDF reaches `p`, in the active coordinate.
-    /// Returns `None` for probabilities outside (0, 1), invalid component
-    /// mass, or an unrepresentable quantile in the active coordinate.
-    pub fn quantile(&self, p: f64) -> Option<f64> {
-        if !(0.0 < p && p < 1.0) {
-            return None;
-        }
-        let root = match self.source {
-            Source::Mixture(Mixture::Fitted(e)) => e.quantile_at(p, self.condition)?,
-            Source::Contracted(t) => t.quantile(p, self.condition)?,
-            Source::Mixture(mix @ Mixture::Blended { .. }) => self.blended_quantile(mix, p)?,
-        };
-        // Check before projecting rounding drift back onto an input endpoint.
-        let value = root.checked_output(self.coordinate, self.source.forward())?;
-        Some(self.clamp(value))
     }
 
     fn blended_quantile(&self, mix: Mixture<'a>, p: f64) -> Option<Root> {
@@ -1250,11 +1050,233 @@ impl<'a> Distribution<'a> {
     }
 }
 
+// Keep the caller's coordinate until the curve actually needs a ratio.
+// Two different log returns can project to the same ratio, even zero.
+#[derive(Clone, Copy, Debug)]
+enum Point {
+    Ratio(Ratio),
+    Log(f64),
+}
+
+impl From<Ratio> for Point {
+    fn from(x: Ratio) -> Self {
+        Self::Ratio(x)
+    }
+}
+
+impl Point {
+    fn ratio(self) -> Ratio {
+        match self {
+            Self::Ratio(x) => x,
+            Self::Log(y) => Ratio(y.exp()),
+        }
+    }
+
+    fn log(self) -> f64 {
+        match self {
+            Self::Ratio(x) if x.0 <= 0. => f64::NEG_INFINITY,
+            Self::Ratio(x) => x.0.ln(),
+            Self::Log(y) => y,
+        }
+    }
+
+    fn before(self, other: Self) -> bool {
+        match (self, other) {
+            (Self::Ratio(a), Self::Ratio(b)) => a < b,
+            _ => self.log() < other.log(),
+        }
+    }
+
+    // Quantile brackets contain finite log returns or positive finite
+    // ratios. Only the latter have the same ordering as their bit patterns.
+    fn midpoint(self, high: Self) -> Option<Self> {
+        if !self.before(high) {
+            return None;
+        }
+        let mid = match (self, high) {
+            (Self::Ratio(a), Self::Ratio(b)) => {
+                let bits = a.0.to_bits().midpoint(b.0.to_bits());
+                Self::Ratio(Ratio(f64::from_bits(bits)))
+            }
+            _ => Self::Log(self.log().midpoint(high.log())),
+        };
+        (self.before(mid) && mid.before(high)).then_some(mid)
+    }
+
+    fn is_nan(self) -> bool {
+        match self {
+            Self::Ratio(x) => x.0.is_nan(),
+            Self::Log(y) => y.is_nan(),
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+struct Endpoint {
+    ratio: Ratio,
+    coordinate: Coordinate,
+    value: f64,
+    // A tighter input can be included while its ratio is already excluded.
+    exclude_projection: bool,
+}
+
+impl Endpoint {
+    fn point(self) -> Point {
+        match self.coordinate {
+            Coordinate::LogMoneyness => Point::Log(self.value),
+            _ => Point::Ratio(self.ratio),
+        }
+    }
+
+    fn display(self, view: &Distribution) -> f64 {
+        if self.coordinate == view.coordinate {
+            self.value
+        } else {
+            Root::Ratio(self.ratio).output(view.coordinate, view.source.forward())
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+struct Condition {
+    low: Bound<Endpoint>,
+    high: Bound<Endpoint>,
+    mass: f64,
+}
+
+impl Condition {
+    fn low(self) -> Point {
+        match self.low {
+            Included(x) | Excluded(x) => x.point(),
+            Unbounded => Point::Ratio(Ratio::ZERO),
+        }
+    }
+
+    fn high(self) -> Point {
+        match self.high {
+            Included(x) | Excluded(x) => x.point(),
+            Unbounded => Point::Ratio(Ratio::INFINITY),
+        }
+    }
+
+    fn endpoints(self) -> impl DoubleEndedIterator<Item = Endpoint> {
+        [self.low, self.high]
+            .into_iter()
+            .filter_map(|bound| match bound {
+                Included(x) | Excluded(x) => Some(x),
+                Unbounded => None,
+            })
+    }
+}
+
+// Log returns require x f(x) and sticky gamma requires x² f(x).
+#[derive(Clone, Copy)]
+enum DensityWeight {
+    Unit,
+    Ratio,
+    SquaredRatio,
+}
+
+#[derive(Clone, Copy)]
+enum Domain<'a> {
+    Displayed,
+    Spline(Contraction<'a>),
+}
+
+#[derive(Clone, Copy)]
+struct Segment<'a> {
+    piece: Piece,
+    domain: Domain<'a>,
+}
+
+impl Segment<'_> {
+    fn displayed(piece: Piece) -> Self {
+        Self {
+            piece,
+            domain: Domain::Displayed,
+        }
+    }
+}
+
+enum ContractedPoint {
+    Spline(Ratio),
+    // Option side, log tail mass, log density.
+    Wing(OptionKind, f64, f64),
+    Invalid(f64),
+}
+
+#[derive(Clone, Copy)]
+struct ComponentScale {
+    weight: f64,
+    total: f64,
+    valid: bool,
+}
+
+impl ComponentScale {
+    fn raw(weight: f64) -> Self {
+        Self {
+            weight,
+            total: 1.,
+            valid: true,
+        }
+    }
+
+    fn blended(weight: f64, expiry: Expiry<'_>) -> Self {
+        let cumulative = expiry.cumulative();
+        Self {
+            weight,
+            total: cumulative.total,
+            valid: cumulative.valid,
+        }
+    }
+
+    fn checked(self) -> Result<Self> {
+        if !self.valid || !self.total.is_finite() || self.total <= 0. {
+            bail!(UnfoldError::solver_failure("invalid distribution mass"));
+        }
+        Ok(self)
+    }
+
+    fn weighted(self, value: f64) -> Option<f64> {
+        // Match the CDF's order: one ULP can move a quantile across a gap.
+        let weighted = self.weight * (value / self.total);
+        (weighted.is_normal() || value == 0.).then_some(weighted)
+    }
+
+    fn apply(self, value: f64, mass: f64) -> f64 {
+        if let Some(weighted) = self.weighted(value) {
+            weighted / mass
+        } else {
+            scaled_product(&[self.weight, value], &[self.total, mass])
+        }
+    }
+}
+
 impl<'a> Expiry<'a> {
     pub(crate) fn checked_total_mass(self) -> Result<f64> {
         self.pieces(Ratio::ZERO, Ratio::INFINITY)
             .map(Piece::checked_mass)
             .sum()
+    }
+
+    pub(super) fn density_at(self, Ratio(x): Ratio) -> f64 {
+        let surface = self.surface;
+        let curve = surface.curve(self.index);
+        let grid = curve.breaks();
+        if x < grid[0] || x > grid[grid.len() - 1] {
+            // Resolve the same tail premium as the cumulative integral.
+            // A steep tail can amplify even a tiny residual in its density.
+            let premium = if x < grid[0] { curve.put } else { curve.right };
+            if surface.resolve_zero(premium) == 0.0 {
+                0.0
+            } else {
+                curve.density(x)
+            }
+        } else {
+            let i = grid[1..grid.len() - 1].partition_point(|&k| k <= x);
+            let span = LinearDensity::new(self, i);
+            span.value(x - grid[i], grid[i + 1] - x)
+        }
     }
 
     fn pieces(
@@ -1308,26 +1330,6 @@ impl<'a> Expiry<'a> {
             Piece { a, b: high, shape }
         });
         spans.chain(exponential)
-    }
-
-    pub(super) fn density_at(self, Ratio(x): Ratio) -> f64 {
-        let surface = self.surface;
-        let curve = surface.curve(self.index);
-        let grid = curve.breaks();
-        if x < grid[0] || x > grid[grid.len() - 1] {
-            // Resolve the same tail premium as the cumulative integral.
-            // A steep tail can amplify even a tiny residual in its density.
-            let premium = if x < grid[0] { curve.put } else { curve.right };
-            if surface.resolve_zero(premium) == 0.0 {
-                0.0
-            } else {
-                curve.density(x)
-            }
-        } else {
-            let i = grid[1..grid.len() - 1].partition_point(|&k| k <= x);
-            let span = LinearDensity::new(self, i);
-            span.value(x - grid[i], grid[i + 1] - x)
-        }
     }
 
     // Throughout either analytic wing the premium determines support.
@@ -1539,6 +1541,7 @@ fn linear_quantile(l: f64, r: f64, p: f64) -> f64 {
     if p == 0. || p == 1. {
         return p;
     }
+
     let square = (1. - p) * l * l + p * r * r;
     let numerator = p * (l + r);
     if square.is_normal() && numerator.is_normal() {
@@ -1553,6 +1556,7 @@ fn linear_quantile(l: f64, r: f64, p: f64) -> f64 {
     if l == 0. {
         return p.sqrt();
     }
+
     // Density scale cancels. Weight before squaring and multiply by the
     // smaller probability last so even a subnormal target retains its bits.
     let scale = l.max(r);
@@ -1773,6 +1777,7 @@ fn invert_from<'a>(
         };
         return Some(domain.root(Ratio(x)));
     }
+
     None
 }
 

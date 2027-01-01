@@ -79,14 +79,6 @@ struct CarryInputs<'a> {
 }
 
 impl CarryCurve {
-    fn has_finite_rates(&self) -> bool {
-        self.r
-            .iter()
-            .chain(&self.q)
-            .chain(&self.q_cont)
-            .all(|x| x.is_finite())
-    }
-
     pub(super) fn from_snapshot(
         spec: ContractSpec,
         spot: Option<f64>,
@@ -119,6 +111,14 @@ impl CarryCurve {
             bail!(UnfoldError::invalid_input("non-finite carry rates"));
         }
         Ok(curve)
+    }
+
+    fn has_finite_rates(&self) -> bool {
+        self.r
+            .iter()
+            .chain(&self.q)
+            .chain(&self.q_cont)
+            .all(|x| x.is_finite())
     }
 }
 

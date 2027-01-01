@@ -179,6 +179,40 @@ impl Engine {
         Self::fit_validated(chain, &self.config, Some(anchor))
     }
 
+    pub(super) fn solve_counterfactual(
+        input: &OptionChain,
+        cfg: &FitConfig,
+        anchor: Option<&Surface>,
+        cash_policy: CashPolicy,
+    ) -> Option<Surface> {
+        let chain = input.prepare().ok()?;
+        let name = input.label.as_deref().unwrap_or("option chain");
+        let selection = cfg.quote_selection.resolve(chain.spec).ok()?;
+        let mut timing = Timing::default();
+        let Calibrated {
+            mut cache, surface, ..
+        } = Calibration {
+            chain: &chain,
+            name,
+            config: cfg,
+            selection: vec![selection; chain.expiries.len()],
+            anchor,
+            cash_policy,
+            timing: &mut timing,
+        }
+        .run()
+        .ok()?;
+        let audit = audit_validated(
+            &surface,
+            Some(&chain),
+            DEFAULT_SHAPE_TOLERANCE,
+            CalendarPricers::DEFAULT_TOLERANCE,
+            cache.as_mut(),
+        )
+        .ok()?;
+        audit.passed.then_some(surface)
+    }
+
     fn fit_validated(
         input: &OptionChain,
         cfg: &FitConfig,
@@ -246,40 +280,6 @@ impl Engine {
             audit,
             diagnostics,
         })
-    }
-
-    pub(super) fn solve_counterfactual(
-        input: &OptionChain,
-        cfg: &FitConfig,
-        anchor: Option<&Surface>,
-        cash_policy: CashPolicy,
-    ) -> Option<Surface> {
-        let chain = input.prepare().ok()?;
-        let name = input.label.as_deref().unwrap_or("option chain");
-        let selection = cfg.quote_selection.resolve(chain.spec).ok()?;
-        let mut timing = Timing::default();
-        let Calibrated {
-            mut cache, surface, ..
-        } = Calibration {
-            chain: &chain,
-            name,
-            config: cfg,
-            selection: vec![selection; chain.expiries.len()],
-            anchor,
-            cash_policy,
-            timing: &mut timing,
-        }
-        .run()
-        .ok()?;
-        let audit = audit_validated(
-            &surface,
-            Some(&chain),
-            DEFAULT_SHAPE_TOLERANCE,
-            CalendarPricers::DEFAULT_TOLERANCE,
-            cache.as_mut(),
-        )
-        .ok()?;
-        audit.passed.then_some(surface)
     }
 }
 

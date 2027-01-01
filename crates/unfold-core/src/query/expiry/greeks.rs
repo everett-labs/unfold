@@ -91,6 +91,7 @@ pub(super) fn black(
     if !values.into_iter().all(f64::is_finite) {
         bail!(UnfoldError::solver_failure("non-finite Black Greek"));
     }
+
     Ok(g)
 }
 
@@ -146,6 +147,7 @@ pub(super) fn surface(
     if !g.is_finite() {
         bail!(UnfoldError::solver_failure("non-finite surface Greek"));
     }
+
     Ok(g)
 }
 
@@ -161,6 +163,19 @@ pub(super) struct StickyScale {
 }
 
 impl StickyScale {
+    pub(super) fn parity(self, side: OptionKind, delta: f64, gamma: f64) -> SurfaceGreeks {
+        let unit = scaled_product(&[self.weight, self.multiplier], &[]);
+        SurfaceGreeks {
+            basis: self.basis,
+            sticky_moneyness_delta: match (side, self.kind) {
+                (Call, Put) => delta - unit,
+                (Put, Call) => delta + unit,
+                _ => delta,
+            },
+            sticky_moneyness_gamma: gamma,
+        }
+    }
+
     fn blend(self, mix: Mixture<'_>, x: Ratio, unit: f64) -> Result<SurfaceGreeks> {
         let mut sum = SurfaceGreeks {
             basis: self.basis,
@@ -179,19 +194,6 @@ impl StickyScale {
         sum.sticky_moneyness_delta *= unit;
         sum.sticky_moneyness_gamma *= unit;
         Ok(sum)
-    }
-
-    pub(super) fn parity(self, side: OptionKind, delta: f64, gamma: f64) -> SurfaceGreeks {
-        let unit = scaled_product(&[self.weight, self.multiplier], &[]);
-        SurfaceGreeks {
-            basis: self.basis,
-            sticky_moneyness_delta: match (side, self.kind) {
-                (Call, Put) => delta - unit,
-                (Put, Call) => delta + unit,
-                _ => delta,
-            },
-            sticky_moneyness_gamma: gamma,
-        }
     }
 
     fn fitted(self, e: Expiry<'_>, ratio: Ratio) -> Result<SurfaceGreeks> {
@@ -304,6 +306,7 @@ pub(super) fn dual(
     if !g.delta.is_finite() || !g.gamma.is_finite() {
         bail!(UnfoldError::solver_failure("non-finite dual Greek"));
     }
+
     Ok(g)
 }
 
@@ -317,6 +320,13 @@ pub(super) struct StrikeScale {
 }
 
 impl StrikeScale {
+    pub(super) fn log_wing(self, side: OptionKind, slope: f64, density: f64) -> DualGreeks {
+        let f = self.forward.ln();
+        let log_unit = self.weight.ln() + (self.premium.ln() - f);
+        let gamma = (density + log_unit - f).exp();
+        self.wing(side, (slope + log_unit).exp(), gamma)
+    }
+
     fn wing(self, side: OptionKind, magnitude: f64, gamma: f64) -> DualGreeks {
         let unit = scaled_product(&[self.weight, self.premium], &[self.forward]);
         let delta = match (side, self.kind) {
@@ -326,13 +336,6 @@ impl StrikeScale {
             (Call, Put) => unit - magnitude,
         };
         DualGreeks { delta, gamma }
-    }
-
-    pub(super) fn log_wing(self, side: OptionKind, slope: f64, density: f64) -> DualGreeks {
-        let f = self.forward.ln();
-        let log_unit = self.weight.ln() + (self.premium.ln() - f);
-        let gamma = (density + log_unit - f).exp();
-        self.wing(side, (slope + log_unit).exp(), gamma)
     }
 
     fn fitted(self, e: Expiry<'_>, ratio: Ratio) -> Result<DualGreeks> {
@@ -392,6 +395,7 @@ pub(super) fn check_resolved(value: f64) -> Result<()> {
             "invalid density or wing premium"
         ));
     }
+
     Ok(())
 }
 

@@ -53,67 +53,7 @@ use crate::lint::tokens::normalize_ident;
 use crate::lint::tokens::scan_tokens;
 use crate::lint::walk::is_test_only;
 
-enum PathKind {
-    Use { is_glob: bool },
-    Inline,
-}
-
-struct PathRef<'a> {
-    leading_colon: bool,
-    segments: &'a [String],
-    span: Span,
-    kind: PathKind,
-}
-
 const TARGET_CRATE: &str = "unfold-core";
-
-#[derive(Clone, Copy)]
-enum InternalTarget {
-    Module(&'static str),
-    Submodule(&'static str, &'static str),
-}
-
-impl InternalTarget {
-    fn matches(self, rel: &[String]) -> bool {
-        match self {
-            Self::Module(module) => rel.first().map(String::as_str) == Some(module),
-            Self::Submodule(module, sub) => {
-                rel.first().map(String::as_str) == Some(module)
-                    && rel.get(1).map(String::as_str) == Some(sub)
-            }
-        }
-    }
-}
-
-impl fmt::Display for InternalTarget {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::Module(module) => f.write_str(module),
-            Self::Submodule(module, sub) => write!(f, "{module}::{sub}"),
-        }
-    }
-}
-
-#[derive(Clone, Copy)]
-enum InternalOrder {
-    Unrestricted(&'static [&'static str]),
-    Independent(&'static [&'static str]),
-    Ordered(&'static [&'static str]),
-}
-
-#[derive(Clone, Copy)]
-enum ModuleKind {
-    Library(InternalOrder),
-    Facade,
-}
-
-struct LayerPolicy {
-    module: &'static str,
-    layer: &'static str,
-    allowed_internal: &'static [InternalTarget],
-    kind: ModuleKind,
-    forbidden_external: &'static [&'static str],
-}
 
 const LAYER_POLICIES: &[LayerPolicy] = &[
     LayerPolicy {
@@ -428,6 +368,66 @@ impl Rule for LayerBoundaries {
     }
 }
 
+enum PathKind {
+    Use { is_glob: bool },
+    Inline,
+}
+
+struct PathRef<'a> {
+    leading_colon: bool,
+    segments: &'a [String],
+    span: Span,
+    kind: PathKind,
+}
+
+#[derive(Clone, Copy)]
+enum InternalTarget {
+    Module(&'static str),
+    Submodule(&'static str, &'static str),
+}
+
+impl InternalTarget {
+    fn matches(self, rel: &[String]) -> bool {
+        match self {
+            Self::Module(module) => rel.first().map(String::as_str) == Some(module),
+            Self::Submodule(module, sub) => {
+                rel.first().map(String::as_str) == Some(module)
+                    && rel.get(1).map(String::as_str) == Some(sub)
+            }
+        }
+    }
+}
+
+impl fmt::Display for InternalTarget {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Module(module) => f.write_str(module),
+            Self::Submodule(module, sub) => write!(f, "{module}::{sub}"),
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+enum InternalOrder {
+    Unrestricted(&'static [&'static str]),
+    Independent(&'static [&'static str]),
+    Ordered(&'static [&'static str]),
+}
+
+#[derive(Clone, Copy)]
+enum ModuleKind {
+    Library(InternalOrder),
+    Facade,
+}
+
+struct LayerPolicy {
+    module: &'static str,
+    layer: &'static str,
+    allowed_internal: &'static [InternalTarget],
+    kind: ModuleKind,
+    forbidden_external: &'static [&'static str],
+}
+
 fn sets_path(meta: &Meta) -> bool {
     match meta {
         Meta::List(list) if list.path.is_ident("cfg_attr") => list
@@ -578,6 +578,7 @@ fn check_facade_access(
     {
         return;
     }
+
     let glob = matches!(path.kind, PathKind::Use { is_glob: true });
     if rel.len() >= 2
         && ctx.crate_modules.contains(&rel[..2])
@@ -597,6 +598,7 @@ fn active_policy(ctx: &FileContext<'_>) -> Option<&'static LayerPolicy> {
     if ctx.crate_name != TARGET_CRATE || ctx.is_crate_root {
         return None;
     }
+
     let top = ctx.module_path.first().map(String::as_str)?;
     policy_for(top)
 }
@@ -681,12 +683,14 @@ fn check_path_ref(path: PathRef<'_>, ctx: &FileContext<'_>, diagnostics: &mut Di
     if !path.leading_colon && first == "crate" {
         check_facade_access(&path, ctx, diagnostics);
     }
+
     let Some(policy) = active_policy(ctx) else {
         return;
     };
     for segment in path.segments {
         check_cache(policy, segment, path.span, ctx, diagnostics);
     }
+
     let (is_use, is_glob) = match path.kind {
         PathKind::Use { is_glob } => (true, is_glob),
         PathKind::Inline => (false, false),
@@ -770,6 +774,7 @@ fn format_forbidden_target(
     if let Some(sub) = target_sub.filter(|_| has_submodule_rule) {
         return format!("crate::{target_top}::{sub}");
     }
+
     format!("crate::{target_top}")
 }
 

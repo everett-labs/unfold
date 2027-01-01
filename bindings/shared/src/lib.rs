@@ -144,14 +144,6 @@ impl Endpoint {
 }
 
 impl Coordinate {
-    fn view(self, base: unfold_core::Distribution<'_>) -> unfold_core::Distribution<'_> {
-        match self {
-            Self::Price => base,
-            Self::Normalized => base.normalized(),
-            Self::LogReturns => base.log_returns(),
-        }
-    }
-
     pub fn distribution(
         self,
         expiry: unfold_core::Expiry<'_>,
@@ -231,6 +223,14 @@ impl Coordinate {
             ),
             high: intersect(previous.high, high, |x, y| x < y),
         })
+    }
+
+    fn view(self, base: unfold_core::Distribution<'_>) -> unfold_core::Distribution<'_> {
+        match self {
+            Self::Price => base,
+            Self::Normalized => base.normalized(),
+            Self::LogReturns => base.log_returns(),
+        }
     }
 }
 

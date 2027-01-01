@@ -65,58 +65,6 @@ pub(super) struct Observation {
     pub midpoint: Option<(EuropeanCall, f64)>,
 }
 
-/// A covered bid gives no lower bound on continuation. Keep the original
-/// spread for precision and let its midpoint fade independently of the bid.
-struct ContinuationEvidence {
-    raw_bid: bool,
-    bid: Option<RawPrice>,
-    ask: Option<RawPrice>,
-    spread: Option<RawSpread>,
-    midpoint: Option<(RawPrice, f64)>,
-    noise: f64,
-}
-
-impl ContinuationEvidence {
-    fn new(row: &ChainRow, floor: Option<&ExerciseFloor>) -> Self {
-        let floor = floor.map(|f| f.value(row.kind, row.strike));
-        let spread = row.raw_spread();
-        let half = spread.map_or(0., |s| s.width() / 2.);
-        let midpoint = spread.and_then(|s| {
-            let mid = s.midpoint();
-            let confidence = floor.map_or(1., |f| {
-                let signal = (mid.value() - f).max(0.);
-                (signal / signal.hypot(row.tick.max(half))).powi(2)
-            });
-            (confidence.is_finite() && confidence > 0.).then_some((mid, confidence))
-        });
-        Self {
-            raw_bid: row.bid.is_some(),
-            bid: row.bid.filter(|b| floor.is_none_or(|f| b.value() > f)),
-            ask: row
-                .ask
-                .map(|a| floor.map_or(a, |f| RawPrice::new(a.value().max(f)))),
-            spread,
-            midpoint,
-            noise: row.tick.hypot(half),
-        }
-    }
-}
-
-// Keep time value separate until inversion: adding intrinsic to a tiny
-// OTM put and subtracting it later can leave a false zero.
-struct Sample {
-    strike: f64,
-    quote: Observation,
-    time_value: Option<f64>,
-    wing_price: Option<f64>,
-}
-
-struct ExpirySamples {
-    atm: Option<(f64, f64)>,
-    time: f64,
-    rows: Vec<Sample>,
-}
-
 pub(super) struct ExpiryObservations {
     pub premium_scale: f64,
     pub noise_multiplier: f64,
@@ -204,48 +152,6 @@ pub(super) struct LocalWidth {
 }
 
 impl LocalWidth {
-    #[cfg(test)]
-    pub(super) fn flat(atm: f64) -> Self {
-        Self {
-            atm,
-            bounds: Vec::new(),
-            right_bounds: Vec::new(),
-        }
-    }
-
-    fn from_samples(atm: f64, rows: &[Sample]) -> Self {
-        // Rows are sorted by strike. Count even duplicate quotes only once.
-        let mut bounds = Vec::new();
-        let mut right_bounds = Vec::new();
-        for group in rows.chunk_by(|a, b| a.quote.x == b.quote.x) {
-            let x = group[0].quote.x;
-            let Some(w) = group
-                .iter()
-                .filter_map(|s| {
-                    let w = implied_s_from_time_value(x, s.wing_price?);
-                    (w.is_finite() && w < atm).then_some(w)
-                })
-                .reduce(f64::max)
-            else {
-                continue;
-            };
-            // A quote crossing the forward must cease influencing
-            // the whole wing before it leaves the OTM sample.
-            let k = x.ln();
-            let entry = (k, w.max(atm - k.abs()));
-            if k < 0. {
-                bounds.push(entry);
-            } else if k > 0. {
-                right_bounds.push(entry);
-            }
-        }
-        Self {
-            atm,
-            bounds,
-            right_bounds,
-        }
-    }
-
     // For a secant s(k) through (0, atm) and (k, s), the derivative
     // of k/s(k) is atm/s². Its reciprocal measures local spacing in
     // log-strike without taking noisy differences of neighboring widths.
@@ -287,6 +193,48 @@ impl LocalWidth {
         second
             .max(self.atm - k.abs())
             .max(f64::EPSILON.sqrt() * self.atm)
+    }
+
+    fn from_samples(atm: f64, rows: &[Sample]) -> Self {
+        // Rows are sorted by strike. Count even duplicate quotes only once.
+        let mut bounds = Vec::new();
+        let mut right_bounds = Vec::new();
+        for group in rows.chunk_by(|a, b| a.quote.x == b.quote.x) {
+            let x = group[0].quote.x;
+            let Some(w) = group
+                .iter()
+                .filter_map(|s| {
+                    let w = implied_s_from_time_value(x, s.wing_price?);
+                    (w.is_finite() && w < atm).then_some(w)
+                })
+                .reduce(f64::max)
+            else {
+                continue;
+            };
+            // A quote crossing the forward must cease influencing
+            // the whole wing before it leaves the OTM sample.
+            let k = x.ln();
+            let entry = (k, w.max(atm - k.abs()));
+            if k < 0. {
+                bounds.push(entry);
+            } else if k > 0. {
+                right_bounds.push(entry);
+            }
+        }
+        Self {
+            atm,
+            bounds,
+            right_bounds,
+        }
+    }
+
+    #[cfg(test)]
+    pub(super) fn flat(atm: f64) -> Self {
+        Self {
+            atm,
+            bounds: Vec::new(),
+            right_bounds: Vec::new(),
+        }
     }
 }
 
@@ -476,6 +424,7 @@ pub(super) fn observations(
             widths[j] = width;
         }
     }
+
     // Report missing evidence in any delivery before checking extrapolation.
     let invalid = widths
         .iter()
@@ -485,6 +434,7 @@ pub(super) fn observations(
     if !invalid.is_empty() {
         bail!(UnfoldError::invalid_input("invalid spline width").with_expiry_indices(invalid));
     }
+
     let observations = samples
         .into_iter()
         .zip(widths)
@@ -571,10 +521,6 @@ impl Observation {
         self.noise.hypot(self.conflict)
     }
 
-    fn residual(&self, call: EuropeanCall) -> f64 {
-        self.ask.map_or(0., |a| (call.value() - a.value()).max(0.))
-            - self.bid.map_or(0., |b| (b.value() - call.value()).max(0.))
-    }
     pub(super) fn loss(
         &self,
         qp: &mut Qp,
@@ -615,6 +561,11 @@ impl Observation {
                 qp.hinge(row, weight);
             }
         }
+    }
+
+    fn residual(&self, call: EuropeanCall) -> f64 {
+        self.ask.map_or(0., |a| (call.value() - a.value()).max(0.))
+            - self.bid.map_or(0., |b| (b.value() - call.value()).max(0.))
     }
 }
 
@@ -657,6 +608,7 @@ pub(super) fn expand_outside(
     if cont_cal == 0 && !pending.iter().any(|loss| distance(loss) > 0.) {
         return 0;
     }
+
     let mut mandatory = 0;
     pending.retain(|loss| {
         let d = distance(loss);
@@ -710,6 +662,7 @@ pub(super) fn sort_nearest<T>(
     if limit == 0 || items.len() <= limit {
         return limit.min(items.len());
     }
+
     let cutoff = distance(&items[limit - 1]);
     let tol = TIE_TOL * cutoff.max(scale);
     items.partition_point(|p| distance(p) <= cutoff + tol)
@@ -786,6 +739,7 @@ pub(super) fn local_weights(
             result.push(reliability(error(j), (2.5 * unit).hypot(1.5 * mean)));
         }
     }
+
     result
 }
 
@@ -802,6 +756,58 @@ pub(super) struct SmoothingSample {
     pub probe_noise: f64,
     pub has_spread: bool,
     pub tick: f64,
+}
+
+/// A covered bid gives no lower bound on continuation. Keep the original
+/// spread for precision and let its midpoint fade independently of the bid.
+struct ContinuationEvidence {
+    raw_bid: bool,
+    bid: Option<RawPrice>,
+    ask: Option<RawPrice>,
+    spread: Option<RawSpread>,
+    midpoint: Option<(RawPrice, f64)>,
+    noise: f64,
+}
+
+impl ContinuationEvidence {
+    fn new(row: &ChainRow, floor: Option<&ExerciseFloor>) -> Self {
+        let floor = floor.map(|f| f.value(row.kind, row.strike));
+        let spread = row.raw_spread();
+        let half = spread.map_or(0., |s| s.width() / 2.);
+        let midpoint = spread.and_then(|s| {
+            let mid = s.midpoint();
+            let confidence = floor.map_or(1., |f| {
+                let signal = (mid.value() - f).max(0.);
+                (signal / signal.hypot(row.tick.max(half))).powi(2)
+            });
+            (confidence.is_finite() && confidence > 0.).then_some((mid, confidence))
+        });
+        Self {
+            raw_bid: row.bid.is_some(),
+            bid: row.bid.filter(|b| floor.is_none_or(|f| b.value() > f)),
+            ask: row
+                .ask
+                .map(|a| floor.map_or(a, |f| RawPrice::new(a.value().max(f)))),
+            spread,
+            midpoint,
+            noise: row.tick.hypot(half),
+        }
+    }
+}
+
+// Keep time value separate until inversion: adding intrinsic to a tiny
+// OTM put and subtracting it later can leave a false zero.
+struct Sample {
+    strike: f64,
+    quote: Observation,
+    time_value: Option<f64>,
+    wing_price: Option<f64>,
+}
+
+struct ExpirySamples {
+    atm: Option<(f64, f64)>,
+    time: f64,
+    rows: Vec<Sample>,
 }
 
 pub(super) fn weights(
@@ -844,6 +850,7 @@ pub(super) fn weights_from_samples(
             },
         );
     }
+
     let residuals = rows
         .iter()
         .map(|o| (o.residual, o.noise))
@@ -856,6 +863,7 @@ pub(super) fn weights_from_samples(
         groups.push((x, start..end));
         start = end;
     }
+
     let result = local_weights(&groups, &residuals, |i| rows[i].probe_noise);
     // Only same-direction misses at *distinct* adjacent strikes can
     // support releasing curvature. Opposing parity errors cancel.
@@ -956,6 +964,7 @@ pub(super) fn weights_from_samples(
         liquid += quality * body;
         central += quality * (-0.5 * z.powi(2)).exp();
     }
+
     // Estimate strike spacing from the area of the two-width kernel.
     // Resolving a feature one width wide needs two samples per width.
     // Density curvature is the fourth price derivative, so its squared
@@ -1035,11 +1044,13 @@ fn observation_uncertainty(rows: &[Observation], w: f64, scale: f64) -> (f64, f6
     if !valid_width(w) || !scale.is_finite() || scale <= 0. {
         return (1., 0.);
     }
+
     let area = (2. * PI).sqrt();
     let signal = 0.5 * 0.1_f64.powi(2) * scale * w / area;
     if !signal.is_finite() || signal <= 0. {
         return (1., 0.);
     }
+
     let mut mass = 0.;
     let mut coverage = 0.;
     let mut excess = 0.;
@@ -1072,6 +1083,7 @@ fn observation_uncertainty(rows: &[Observation], w: f64, scale: f64) -> (f64, f6
     if fade == 0. || mass == 0. || groups.len() < 2 {
         return (1., 0.);
     }
+
     let mass = mass.max(1.);
     // A couple of isolated dislocations do not establish slice noise.
     let trust = smoothstep(support / mass, 1. / 16., 3. / 16.) * smoothstep(pairs, 2., 3.);
@@ -1104,6 +1116,7 @@ fn observation_uncertainty(rows: &[Observation], w: f64, scale: f64) -> (f64, f6
             .fold(1., f64::min);
         score += k * risk;
     }
+
     (
         1. + 4. * fade * smoothstep(score / mass, 0.25, 1. / 3.),
         fade * trust,
@@ -1150,6 +1163,7 @@ fn atm_width(samples: &[Sample]) -> Option<(f64, f64)> {
             .map(|strike| strike.iter().filter_map(usable).collect::<Vec<_>>())
             .find(|s| !s.is_empty())?;
     }
+
     // A single median order statistic can jump when the closest strikes
     // change. Average the central half for both unit and fractional weights.
     let all = central_half(points.iter().map(|&(w, weight, _)| (w, weight)).collect())?;
@@ -1166,6 +1180,7 @@ fn atm_width(samples: &[Sample]) -> Option<(f64, f64)> {
             return Some(smile);
         }
     }
+
     Some(all)
 }
 
@@ -1196,6 +1211,7 @@ fn delivery_widths(
             pools.push((a + b, av + bv, aw + bw));
         }
     }
+
     if observed.is_empty() {
         bail!(
             UnfoldError::insufficient_quotes(format!(
@@ -1205,12 +1221,14 @@ fn delivery_widths(
             .with_expiry_indices(local.group().input_indices(chain))
         );
     }
+
     let mut known = observed.iter();
     for (n, variance, weight) in pools {
         for &j in known.by_ref().take(n) {
             widths[j] = (variance / weight).sqrt();
         }
     }
+
     let time = |i| local.get(i).1.time;
     for (j, (_, samples)) in local.iter().enumerate() {
         let t = samples.time;
@@ -1225,6 +1243,7 @@ fn delivery_widths(
             (None, None) => unreachable!("at least one observed maturity"),
         };
     }
+
     Ok(widths)
 }
 

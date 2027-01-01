@@ -31,12 +31,13 @@ pub(super) const MIN_ESCROW_RATIO: f64 = 1e-6;
 pub(super) const MIN_SCALE: f64 = 1e-12;
 pub(super) const JUMP_DRIFT_MARGIN: f64 = 1.25;
 
+pub(super) const FINE: usize = 4 * FRONT;
+
 const EX_DATE_TOL: f64 = 1e-12;
 
 // Four quarter-steps have the variance of one coarse step with half
 // its log jump. Keep the analytic final interval on the coarse mesh.
 const FRONT: usize = 8;
-pub(super) const FINE: usize = 4 * FRONT;
 
 pub(super) struct Lattice {
     pub fine_steps: usize,

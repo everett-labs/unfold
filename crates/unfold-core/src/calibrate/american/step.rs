@@ -75,13 +75,185 @@ use crate::support::numerics::log_ratio;
 use crate::support::numerics::median;
 use crate::support::numerics::norm_cdf;
 
+pub(super) const CASH_L1: f64 = 0.002;
+
 const RATE_PRIOR_BASE_WEIGHT: f64 = 0.5;
 const PILOT_DISCOUNT_WEIGHT: f64 = 15000.;
 const DIVIDEND_PRIOR_BASE_WEIGHT: f64 = 0.5;
 const BASIS_RIDGE: f64 = 0.005;
 const BASIS_LIMIT: f64 = 0.25;
-pub(super) const CASH_L1: f64 = 0.002;
 const SMILE_MOVE_WEIGHT: f64 = 0.001;
+
+#[derive(Clone, Debug, PartialEq)]
+pub(super) struct FundingPrior {
+    rate_weights: Vec<f64>,
+    scales: Vec<f64>,
+    basis_ridge: f64,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub(super) struct DividendPrior {
+    windows: Vec<DividendWindowPrior>,
+}
+
+pub(super) struct Extrapolated {
+    pub surface: Surface,
+    pub basis: f64,
+    pub change: f64,
+    pub residual: f64,
+    pub cache: TerminalPrices,
+}
+
+#[derive(Default)]
+pub(super) struct Variables<'a> {
+    spot: Row,
+    forwards: Vec<Row>,
+    payments: Vec<Row>,
+    discounts: Vec<Row>,
+    free_carry: Vec<(CarryVar, usize, f64)>, // variable, QP column, scale
+    metric: Vec<(Row, f64)>,
+    quotes: Vec<Vec<QuoteModel<'a>>>,
+    pairs: Vec<Vec<PairModel>>,
+    regularizer: Regularizer,
+    shapes: Vec<CarryShape>,
+    reg_len: usize,
+    wing_slacks: Vec<(usize, Row)>,
+    reg_solution: Vec<f64>,
+    pub(super) max_extrapolation: f64,
+    pub(super) funding_prior: Option<FundingPrior>,
+    pub(super) dividend_prior: Option<DividendPrior>,
+    pub(super) active_basis: bool,
+    basis_move: Row,
+    pub(super) next_basis: f64,
+    change: f64,
+    pub(super) predicted: f64,
+    pub(super) slope: f64,
+    pub(super) damping_work: f64,
+    pub(super) direction: Vec<(f64, f64)>,
+    pub(super) gradient: f64,
+}
+
+impl Variables<'_> {
+    pub(in crate::calibrate) fn record_extrapolation(
+        &mut self,
+        qp: &Qp,
+        solution: &[f64],
+        tol: f64,
+    ) {
+        self.slope = qp.directional_derivative(solution);
+        self.max_extrapolation = qp.max_extrapolation(solution, tol);
+        self.reg_solution = solution[..self.reg_len.min(solution.len())].to_vec();
+    }
+
+    fn add_shape(&self, qp: &mut Qp) {
+        for shape in &self.shapes {
+            shape.funding.add(qp);
+            shape.yield_bend.add(qp);
+        }
+    }
+
+    // Compute the actual change in the same log-slope loss used by the
+    // tangent QP, including mandatory removals and bounded trial steps.
+    fn shape_cost(&self, carry: &DecodedCarry) -> f64 {
+        let Some(first) = self.shapes.first() else {
+            return 0.;
+        };
+        let mut previous = (1., carry.spot);
+        let mut slopes = (0., 0.);
+        let mut total = 0.;
+        let mut cost = 0.;
+        let intervals = iter::once(first.prev_dt).chain(self.shapes.iter().map(|s| s.dt));
+        for (j, dt) in intervals.enumerate() {
+            total += carry.payments[j];
+            let d = carry.discount[j];
+            let b = carry.forward[j] * d + total;
+            let r = (d / previous.0).ln() / dt;
+            let q = (b / previous.1).ln() / dt;
+            if j > 0 {
+                let shape = &self.shapes[j - 1];
+                cost += shape.funding.loss(r - slopes.0) + shape.yield_bend.loss(q - slopes.1);
+            }
+            previous = (d, b);
+            slopes = (r, q);
+        }
+        cost
+    }
+
+    fn predicted_shape_cost(&self, x: &[f64]) -> f64 {
+        self.shapes
+            .iter()
+            .map(|s| {
+                s.funding.loss(s.funding.row.eval(x)) + s.yield_bend.loss(s.yield_bend.row.eval(x))
+            })
+            .sum()
+    }
+
+    fn free(&mut self, qp: &mut Qp, var: CarryVar, scale: f64) -> Row {
+        self.free_carry.push((var, qp.num_vars(), scale));
+        qp.var() * scale
+    }
+
+    fn carry_metric(&mut self, row: &Row, scale: f64, weight: f64) {
+        if row.has_terms() {
+            self.metric.push((row.clone() * scale, weight));
+        }
+    }
+
+    fn eval_regularizer(&self, x: &[f64], at: &DecodedCarry, carry: &DecodedCarry) -> f64 {
+        if self.free_carry.is_empty() {
+            return self.regularizer.eval(x) + self.shape_cost(carry) - self.shape_cost(at);
+        }
+        // Reprice the regularizer at the same physical carry as the quotes.
+        let mut actual = x.to_vec();
+        for &(var, column, scale) in &self.free_carry {
+            let delta = match var {
+                CarryVar::Spot => continue, // Spot is never snapped.
+                // Keep the solver coordinate for unsnapped forwards, including shared delivery.
+                CarryVar::Forward(j) if at.forward[j] + x[column] * scale == carry.forward[j] => {
+                    continue;
+                }
+                CarryVar::Forward(j) => carry.forward[j] - at.forward[j],
+                CarryVar::Discount(j) => carry.discount[j] - at.discount[j],
+                CarryVar::Payment(j) => carry.payments[j] - at.payments[j],
+            };
+            actual[column] = delta / scale;
+        }
+        self.regularizer.eval(&actual) + self.shape_cost(carry) - self.shape_cost(at)
+    }
+
+    fn evaluate(&mut self, x: &[f64], damping: f64, at: &DecodedCarry, carry: &DecodedCarry) {
+        self.change = self.regularizer.eval(x) + self.predicted_shape_cost(x) - self.shape_cost(at);
+        self.predicted = self.change;
+        for m in self.quotes.iter().flatten() {
+            self.predicted += m.change(m.value + m.movement.eval(x));
+        }
+        for p in self.pairs.iter().flatten() {
+            self.predicted += p.change(p.value + p.movement.eval(x));
+        }
+        self.direction.clear();
+        let mut norm2 = 0.;
+        for (row, weight) in &self.metric {
+            let movement = row.eval(x);
+            norm2 += weight * movement.powi(2);
+            self.direction.push((movement, *weight));
+        }
+        self.gradient = 2. * damping * norm2.sqrt();
+        self.damping_work = 2. * damping * norm2;
+        if !self.free_carry.is_empty() || !self.shapes.is_empty() {
+            self.change = self.eval_regularizer(x, at, carry);
+        }
+    }
+}
+
+// The selected rows and their order are fixed for one solve. Keep only
+// prices and derivatives in physical units, independent of QP columns.
+pub(super) struct Tangents(Vec<OnceLock<Vec<QuoteTangent>>>);
+
+impl Tangents {
+    pub(super) fn new(surface: &Surface) -> Self {
+        Self((0..surface.n_expiries()).map(|_| OnceLock::new()).collect())
+    }
+}
 
 #[derive(Clone, Copy)]
 enum CarryVar {
@@ -375,24 +547,12 @@ impl PairTerms {
     }
 }
 
-#[derive(Clone, Debug, PartialEq)]
-pub(super) struct FundingPrior {
-    rate_weights: Vec<f64>,
-    scales: Vec<f64>,
-    basis_ridge: f64,
-}
-
 #[derive(Clone, Copy, Debug, PartialEq)]
 struct DividendWindowPrior {
     expiry: usize,
     target_pv: f64,
     scale: f64,
     weight: f64,
-}
-
-#[derive(Clone, Debug, PartialEq)]
-pub(super) struct DividendPrior {
-    windows: Vec<DividendWindowPrior>,
 }
 
 // Fraction of the combined price and rate variance due to price resolution.
@@ -516,154 +676,6 @@ impl Default for Regularizer {
         Self::new(|_| 0.)
     }
 }
-pub(super) struct Extrapolated {
-    pub surface: Surface,
-    pub basis: f64,
-    pub change: f64,
-    pub residual: f64,
-    pub cache: TerminalPrices,
-}
-
-#[derive(Default)]
-pub(super) struct Variables<'a> {
-    spot: Row,
-    forwards: Vec<Row>,
-    payments: Vec<Row>,
-    discounts: Vec<Row>,
-    free_carry: Vec<(CarryVar, usize, f64)>, // variable, QP column, scale
-    metric: Vec<(Row, f64)>,
-    quotes: Vec<Vec<QuoteModel<'a>>>,
-    pairs: Vec<Vec<PairModel>>,
-    regularizer: Regularizer,
-    shapes: Vec<CarryShape>,
-    reg_len: usize,
-    wing_slacks: Vec<(usize, Row)>,
-    reg_solution: Vec<f64>,
-    pub(super) max_extrapolation: f64,
-    pub(super) funding_prior: Option<FundingPrior>,
-    pub(super) dividend_prior: Option<DividendPrior>,
-    pub(super) active_basis: bool,
-    basis_move: Row,
-    pub(super) next_basis: f64,
-    change: f64,
-    pub(super) predicted: f64,
-    pub(super) slope: f64,
-    pub(super) damping_work: f64,
-    pub(super) direction: Vec<(f64, f64)>,
-    pub(super) gradient: f64,
-}
-
-impl Variables<'_> {
-    fn add_shape(&self, qp: &mut Qp) {
-        for shape in &self.shapes {
-            shape.funding.add(qp);
-            shape.yield_bend.add(qp);
-        }
-    }
-
-    // Compute the actual change in the same log-slope loss used by the
-    // tangent QP, including mandatory removals and bounded trial steps.
-    fn shape_cost(&self, carry: &DecodedCarry) -> f64 {
-        let Some(first) = self.shapes.first() else {
-            return 0.;
-        };
-        let mut previous = (1., carry.spot);
-        let mut slopes = (0., 0.);
-        let mut total = 0.;
-        let mut cost = 0.;
-        let intervals = iter::once(first.prev_dt).chain(self.shapes.iter().map(|s| s.dt));
-        for (j, dt) in intervals.enumerate() {
-            total += carry.payments[j];
-            let d = carry.discount[j];
-            let b = carry.forward[j] * d + total;
-            let r = (d / previous.0).ln() / dt;
-            let q = (b / previous.1).ln() / dt;
-            if j > 0 {
-                let shape = &self.shapes[j - 1];
-                cost += shape.funding.loss(r - slopes.0) + shape.yield_bend.loss(q - slopes.1);
-            }
-            previous = (d, b);
-            slopes = (r, q);
-        }
-        cost
-    }
-
-    fn predicted_shape_cost(&self, x: &[f64]) -> f64 {
-        self.shapes
-            .iter()
-            .map(|s| {
-                s.funding.loss(s.funding.row.eval(x)) + s.yield_bend.loss(s.yield_bend.row.eval(x))
-            })
-            .sum()
-    }
-
-    fn free(&mut self, qp: &mut Qp, var: CarryVar, scale: f64) -> Row {
-        self.free_carry.push((var, qp.num_vars(), scale));
-        qp.var() * scale
-    }
-
-    fn carry_metric(&mut self, row: &Row, scale: f64, weight: f64) {
-        if row.has_terms() {
-            self.metric.push((row.clone() * scale, weight));
-        }
-    }
-
-    pub(in crate::calibrate) fn record_extrapolation(
-        &mut self,
-        qp: &Qp,
-        solution: &[f64],
-        tol: f64,
-    ) {
-        self.slope = qp.directional_derivative(solution);
-        self.max_extrapolation = qp.max_extrapolation(solution, tol);
-        self.reg_solution = solution[..self.reg_len.min(solution.len())].to_vec();
-    }
-
-    fn eval_regularizer(&self, x: &[f64], at: &DecodedCarry, carry: &DecodedCarry) -> f64 {
-        if self.free_carry.is_empty() {
-            return self.regularizer.eval(x) + self.shape_cost(carry) - self.shape_cost(at);
-        }
-        // Reprice the regularizer at the same physical carry as the quotes.
-        let mut actual = x.to_vec();
-        for &(var, column, scale) in &self.free_carry {
-            let delta = match var {
-                CarryVar::Spot => continue, // Spot is never snapped.
-                // Keep the solver coordinate for unsnapped forwards, including shared delivery.
-                CarryVar::Forward(j) if at.forward[j] + x[column] * scale == carry.forward[j] => {
-                    continue;
-                }
-                CarryVar::Forward(j) => carry.forward[j] - at.forward[j],
-                CarryVar::Discount(j) => carry.discount[j] - at.discount[j],
-                CarryVar::Payment(j) => carry.payments[j] - at.payments[j],
-            };
-            actual[column] = delta / scale;
-        }
-        self.regularizer.eval(&actual) + self.shape_cost(carry) - self.shape_cost(at)
-    }
-
-    fn evaluate(&mut self, x: &[f64], damping: f64, at: &DecodedCarry, carry: &DecodedCarry) {
-        self.change = self.regularizer.eval(x) + self.predicted_shape_cost(x) - self.shape_cost(at);
-        self.predicted = self.change;
-        for m in self.quotes.iter().flatten() {
-            self.predicted += m.change(m.value + m.movement.eval(x));
-        }
-        for p in self.pairs.iter().flatten() {
-            self.predicted += p.change(p.value + p.movement.eval(x));
-        }
-        self.direction.clear();
-        let mut norm2 = 0.;
-        for (row, weight) in &self.metric {
-            let movement = row.eval(x);
-            norm2 += weight * movement.powi(2);
-            self.direction.push((movement, *weight));
-        }
-        self.gradient = 2. * damping * norm2.sqrt();
-        self.damping_work = 2. * damping * norm2;
-        if !self.free_carry.is_empty() || !self.shapes.is_empty() {
-            self.change = self.eval_regularizer(x, at, carry);
-        }
-    }
-}
 
 // Return the shifted coordinate and the inverse of its realized displacement.
 fn perturb(base: f64, h: f64) -> Option<(f64, f64)> {
@@ -673,6 +685,7 @@ fn perturb(base: f64, h: f64) -> Option<(f64, f64)> {
         shifted = base + base.abs().max(1.) * f64::EPSILON.sqrt() * h.signum();
         actual = shifted - base;
     }
+
     let inverse = actual.recip();
     (shifted > 0. && actual.is_finite() && inverse.is_finite()).then_some((shifted, inverse))
 }
@@ -1466,16 +1479,6 @@ impl<'a> Step<'a> {
     }
 }
 
-// The selected rows and their order are fixed for one solve. Keep only
-// prices and derivatives in physical units, independent of QP columns.
-pub(super) struct Tangents(Vec<OnceLock<Vec<QuoteTangent>>>);
-
-impl Tangents {
-    pub(super) fn new(surface: &Surface) -> Self {
-        Self((0..surface.n_expiries()).map(|_| OnceLock::new()).collect())
-    }
-}
-
 struct QuoteTangent {
     index: usize,
     x: f64,
@@ -1582,6 +1585,7 @@ fn expiry_discount_information(rows: &[LinearQuote<'_>], public_forward_prec: f6
             projected[i] = cos * projected[i] + sin * y;
         }
     }
+
     (information[0], information[1])
 }
 
@@ -1612,10 +1616,490 @@ fn expiry_parity_precision(rows: &[LinearQuote<'_>], forward: f64) -> f64 {
         };
         prec += inv_noise * inv_noise;
     }
+
     prec
 }
 
 impl<'a> Step<'a> {
+    pub(super) fn warm(&mut self) -> Result<(SplineSolution, CarryCurve)> {
+        let mut qp = Qp::default();
+        let linear = self.prepare(&mut qp)?;
+        let chain = self.probe.chain;
+        let at = self.current.carry();
+        self.model.add_shape(&mut qp);
+        self.add_funding(&mut qp, &linear, None);
+        self.add_dividend_prior(&mut qp, &linear, None);
+        for (j, rows) in linear.iter().enumerate() {
+            let unit = self.probe.ticks[j].max(0.0001 * at.f[j]);
+            qp.penalty(self.model.forwards[j].clone() * (1. / unit), 0.01);
+            qp.penalty(self.model.discounts[j].clone() * (at.f[j] / unit), 0.0001);
+            for w in rows.windows(2) {
+                let Some(pair) = PairTerms::from_legs(w[0].pair_leg(), w[1].pair_leg()) else {
+                    continue;
+                };
+                let err = w[0].value - w[1].value - pair.mid;
+                let movement = w[0].carry_move.clone() - w[1].carry_move.clone();
+                for (gap, wt) in [
+                    (err, PairModel::CENTER),
+                    (err - err.clamp(-pair.half, pair.half), 1.),
+                ] {
+                    if gap != 0. || wt == PairModel::CENTER {
+                        let row = (movement.clone() + Row::constant(gap)) * (1. / pair.noise);
+                        qp.penalty(
+                            row,
+                            0.5 * wt * pair.weight / (gap.abs() / pair.noise).max(1.),
+                        );
+                    }
+                }
+            }
+            for q in rows {
+                let res = q.row.bid.map_or(0., |b| (b.value() - q.value).max(0.))
+                    - q.row.ask.map_or(0., |a| (q.value - a.value()).max(0.));
+                let w = (1. - q.slope).powi(2) * q.weight;
+                if w > 0. && res != 0. {
+                    let row = (q.carry_move.clone() + Row::constant(-res)) * (1. / q.noise);
+                    qp.penalty(row, 0.5 * w / (res.abs() / q.noise).max(1.));
+                }
+            }
+        }
+        let x = if qp.num_vars() > 0 {
+            qp.solve(self.probe.cfg.solver_tol)?.0
+        } else {
+            vec![]
+        };
+        self.model.next_basis = self.basis + self.model.basis_move.eval(&x);
+        let mut raw = DecodedCarry::from_curve(at);
+        raw.spot += self.model.spot.eval(&x);
+        for (j, d) in raw.discount.iter_mut().enumerate() {
+            *d += self.model.discounts[j].eval(&x);
+            if self.spot.is_some() {
+                raw.forward[j] += self.model.forwards[j].eval(&x);
+                raw.payments[j] += self.model.payments[j].eval(&x);
+            }
+        }
+        let times = self.spot.map(|_| at.times.as_slice());
+        let carry = raw
+            .bounded(Some(at), times, !self.cfg.allow_negative_rates, self.bounds)?
+            .trial(at, chain)?;
+        let curves = chain.map_expiries(|j| {
+            let mut qp = Qp::default();
+            let curve = self.current.curve(j);
+            let basis = Basis::probe_like(&mut qp, curve);
+            basis.regularize(&mut qp, &self.probe.observations[j].local, 1., LOGNORMAL);
+            let mut loss = vec![];
+            let rows = &linear[j];
+            let mut values = Vec::with_capacity(rows.len());
+            for q in rows {
+                let v = Row::constant(q.value + q.carry_move.eval(&x))
+                    + (basis.call(q.x) - Row::constant(q.call)) * (at.a[j] * q.slope);
+                values.push(v.clone());
+                if q.weight < 1e-10 || q.slope == 0. {
+                    continue;
+                }
+                let w = q.center;
+                if let Some(s) = q.row.raw_spread() {
+                    let r = (v.clone() - Row::constant(s.midpoint().value())) * (1. / q.noise);
+                    loss.push((r.clone(), w * q.weight));
+                    loss.push((r * -1., w * q.weight));
+                }
+                if w < 1. {
+                    for (bound, sign) in [(q.row.bid, -1.), (q.row.ask, 1.)] {
+                        if let Some(b) = bound {
+                            loss.push((
+                                (v.clone() - Row::constant(b.value() - sign * q.inset))
+                                    * (sign / q.noise),
+                                (1. - w) * q.weight,
+                            ));
+                        }
+                    }
+                }
+            }
+            for (u, w) in rows.windows(2).enumerate() {
+                if w[0].slope == w[1].slope {
+                    continue;
+                }
+                let Some(pair) = PairTerms::from_legs(w[0].pair_leg(), w[1].pair_leg()) else {
+                    continue;
+                };
+                if pair.weight < 1e-10 {
+                    continue;
+                }
+                let diff = values[u].clone() - values[u + 1].clone();
+                for (limit, sign) in [(pair.lower, -1.), (pair.upper, 1.)] {
+                    loss.push((
+                        (diff.clone() - Row::constant(limit)) * (sign / pair.noise),
+                        pair.weight,
+                    ));
+                }
+                let r = (diff - Row::constant(pair.mid)) * (1. / pair.noise);
+                loss.push((r.clone(), pair.weight * PairModel::CENTER));
+                loss.push((r * -1., pair.weight * PairModel::CENTER));
+            }
+            Ok(basis.solve(&qp.probe(loss)?))
+        })?;
+        Ok((SplineSolution::new(curves, &self.probe.observations), carry))
+    }
+
+    pub(in crate::calibrate) fn build(
+        &mut self,
+        qp: &mut Qp,
+        bases: &[Basis],
+        pending: &mut Vec<PendingLoss>,
+    ) -> Result<()> {
+        let guard = self.loss_guard();
+        let linear = self.prepare(qp)?;
+        self.model.reg_len = qp.num_vars();
+        self.model.wing_slacks = qp.wing_slacks();
+        self.model.regularizer = Regularizer::new(qp.regularizer());
+
+        self.model.add_shape(qp);
+        self.add_funding(qp, &linear, Some(pending));
+        self.add_dividend_prior(qp, &linear, Some(pending));
+        for (row, w) in &self.model.metric {
+            qp.penalty_with_damping(row, 0., 0., self.damping * w);
+        }
+        let at = self.current.carry();
+        for (j, (basis, rows)) in bases.iter().zip(linear).enumerate() {
+            let f = at.f[j];
+            // Even the first maturity sets later exercise dates. Control its
+            // unquoted ATM direction independently of today's exercise policy.
+            if self.current.shares_tree_clock(j) {
+                let unit = self.probe.ticks[j].max(f * 1e-5);
+                // Center in the basis itself. Re-evaluating the spline at
+                // the same point can differ by a rounding unit.
+                let center = basis.call(1.);
+                let origin = center.constant_term();
+                let atm = (center - Row::constant(origin)).canonical() * (at.a[j] / unit);
+                qp.penalty_with_damping(&atm, 0., 0., self.damping * SMILE_MOVE_WEIGHT);
+                self.model.metric.push((atm, SMILE_MOVE_WEIGHT));
+            }
+            let mut result = Vec::with_capacity(rows.len());
+            for q in rows {
+                let r = q.row;
+                let smile = (basis.call(q.x) - Row::constant(q.call)) * at.a[j];
+                let movement = (smile.clone() * q.slope + q.carry_move).canonical();
+                let unit = r.tick.max(f * 1e-5);
+                let move_weight = if self.scaled { q.weight.max(1.) } else { 1. };
+                let smile = (smile * (1. / unit)).canonical();
+                qp.penalty_with_damping(&smile, 0., 0., self.damping * SMILE_MOVE_WEIGHT);
+                self.model.metric.push((smile, SMILE_MOVE_WEIGHT));
+
+                let scale = q.sign / q.noise;
+                let error = (q.value - q.target) * scale;
+                let spread = r.raw_spread();
+                let mid_weight = if spread.is_some() {
+                    q.center * q.weight
+                } else {
+                    0.
+                };
+                let normalized = movement.clone() * (1. / q.noise);
+                qp.penalty_with_damping(
+                    &normalized,
+                    error,
+                    mid_weight / 2.,
+                    self.damping * move_weight,
+                );
+                add_quote_losses(
+                    qp,
+                    pending,
+                    &QuoteLossTerms {
+                        movement: &movement,
+                        normalized: &normalized,
+                        spread,
+                        weight: q.weight,
+                        center: q.center,
+                        inset: q.inset,
+                        value: q.value,
+                        noise: q.noise,
+                        sign: q.sign,
+                        mid_weight,
+                        error,
+                        guard,
+                    },
+                );
+                self.model.metric.push((normalized, move_weight));
+                let model = QuoteModel {
+                    row: r,
+                    value: q.value,
+                    premium: q.value - q.eu,
+                    opposite: q.opposite,
+                    movement,
+                    target: q.target,
+                    center: q.center,
+                    inset: q.inset,
+                    noise: q.noise,
+                    weight: q.weight,
+                    scale,
+                };
+                result.push(model);
+            }
+            let mut pairs = Vec::new();
+            if at.f.len() > 5 {
+                for (u, w) in result.windows(2).enumerate() {
+                    let Some(pair) = PairTerms::from_legs(w[0].pair_leg(), w[1].pair_leg()) else {
+                        continue;
+                    };
+                    let value = w[0].value - w[1].value;
+                    let movement = (w[0].movement.clone() - w[1].movement.clone()).canonical();
+                    let center_err = (value - pair.mid) / pair.noise;
+                    let normalized = movement.clone() * (1. / pair.noise);
+                    let center_weight = PairModel::CENTER * pair.weight;
+                    qp.penalty_with_damping(&normalized, center_err, center_weight / 2., 0.);
+                    let center_loss = PendingLoss::Quadratic {
+                        row: normalized + Row::constant(center_err),
+                        weight: center_weight,
+                    };
+                    record_loss(qp, pending, center_loss, center_err.abs() > 1. - guard);
+                    for (limit, side) in [(pair.lower, -1.), (pair.upper, 1.)] {
+                        let edge_err = side * (value - limit) / pair.noise;
+                        let edge_row =
+                            movement.clone() * (side / pair.noise) + Row::constant(edge_err);
+                        let loss = PendingLoss::Inactive {
+                            row: edge_row,
+                            weight: pair.weight,
+                        };
+                        record_loss(qp, pending, loss, edge_err > -guard);
+                    }
+                    pairs.push(PairModel {
+                        call: u,
+                        put: u + 1,
+                        value,
+                        movement,
+                        mid: pair.mid,
+                        half: pair.half,
+                        noise: pair.noise,
+                        weight: pair.weight,
+                    });
+                }
+            }
+            self.model.quotes.push(result);
+            self.model.pairs.push(pairs);
+        }
+        Ok(())
+    }
+
+    pub(in crate::calibrate) fn record_extrapolation(
+        &mut self,
+        qp: &Qp,
+        solution: &[f64],
+        tol: f64,
+    ) {
+        self.model.record_extrapolation(qp, solution, tol);
+    }
+
+    pub(in crate::calibrate) fn decode(&mut self, x: &[f64]) -> Result<CarryCurve> {
+        let at = self.current.carry();
+        let before = DecodedCarry::from_curve(at);
+        let mut raw = before.clone();
+        raw.spot += self.model.spot.eval(x);
+        for (j, d) in raw.discount.iter_mut().enumerate() {
+            *d += self.model.discounts[j].eval(x);
+            if self.spot.is_some() {
+                raw.forward[j] += self.model.forwards[j].eval(x);
+                raw.payments[j] += self.model.payments[j].eval(x);
+            }
+        }
+        if self.spot.is_none() {
+            raw.forward.fill(at.f[0] + self.model.forwards[0].eval(x));
+        }
+        let times = self.spot.map(|_| at.times.as_slice());
+        let carry = raw.bounded(Some(at), times, !self.cfg.allow_negative_rates, self.bounds)?;
+        self.model.evaluate(x, self.damping, &before, &carry);
+        self.model.next_basis = self.basis + self.model.basis_move.eval(x);
+        self.model.predicted += self.predicted_rate_change(x) + self.predicted_dividend_change(x);
+        self.trial(carry)
+    }
+
+    pub(in crate::calibrate) fn refresh_calendar(&self) -> bool {
+        self.spot.is_some_and(|s| s.phase != SpotPhase::Certified)
+    }
+
+    pub(in crate::calibrate) fn loss_guard(&self) -> f64 {
+        // After a warm change in dividend support, proximity to an old
+        // breakpoint predicts little. Expand only actual crossings until
+        // the first certified proposal on this support.
+        if self
+            .spot
+            .is_some_and(|s| s.phase == SpotPhase::ChangedSupport)
+        {
+            0.
+        } else {
+            GUARD
+        }
+    }
+
+    pub(in crate::calibrate) fn calendar_tolerance(&self, carry: &CarryCurve) -> f64 {
+        match self.calendar_limit {
+            Some(limit) => limit.including(carry).tolerance(),
+            None => CalendarPricers::surface_tolerance(
+                carry,
+                self.probe.chain.min_tick(),
+                CalendarPricers::DEFAULT_TOLERANCE,
+            ),
+        }
+    }
+
+    pub(in crate::calibrate) fn calendar_move(
+        &self,
+        earlier: usize,
+        later: usize,
+        kind: OptionKind,
+        k: f64,
+    ) -> Option<Row> {
+        let key = (k.to_bits(), kind == OptionKind::Put);
+        let leg = |j: usize| {
+            let quotes = &self.model.quotes[j];
+            let i = quotes
+                .binary_search_by_key(&key, |m| quote_key(m.row))
+                .ok()?;
+            Some(quotes[i].movement.clone())
+        };
+        Some(leg(earlier)? - leg(later)?)
+    }
+
+    pub(in crate::calibrate) fn calendar_columns(
+        &self,
+        trial: &Surface,
+        bases: &[Basis],
+        mut visit: impl FnMut(Row, &Surface),
+    ) -> Result<()> {
+        let chain = self.probe.chain;
+        let bump = 0.1 * chain.min_tick();
+        let at = trial.carry();
+        let mut shifted = trial.clone();
+        // Local derivatives use exactly the events priced at the candidate.
+        let published = at.dividend_pv_steps().unwrap_or_default();
+        for &(var, _, _) in &self.model.free_carry {
+            if matches!(var, CarryVar::Payment(j) if published[j] <= 0.) {
+                continue;
+            }
+            let (mut s, mut f, mut d, mut pv) =
+                (at.s0, at.f.clone(), at.d.clone(), published.to_vec());
+            let (row, value, h) = match var {
+                CarryVar::Spot => (&self.model.spot, &mut s, bump),
+                CarryVar::Forward(j) => (&self.model.forwards[j], &mut f[j], bump),
+                CarryVar::Discount(j) => {
+                    let h = bump / f[j];
+                    let h = if d[j] > h { -h } else { h };
+                    (&self.model.discounts[j], &mut d[j], h)
+                }
+                CarryVar::Payment(j) => (&self.model.payments[j], &mut pv[j], bump),
+            };
+            let Some((next, inverse)) = perturb(*value, h) else {
+                continue;
+            };
+            *value = next;
+            if let CarryVar::Forward(j) = var {
+                if chain.spec.is_futures() {
+                    for &k in at.calendar.group_of(j).expiries() {
+                        f[k] = next;
+                    }
+                }
+            }
+            let carry = at.trial_published(chain, s, f, d, pv)?;
+            shifted = shifted.with_carry(carry);
+            visit(row.clone() * inverse, &shifted);
+        }
+        // Each shift rebuilds the entire delivery clock from the original
+        // curves, including the median used to bound spot variance rates.
+        for group in at.calendar.groups() {
+            let mut shifted = trial.clone();
+            for &j in group.expiries() {
+                let atm = trial.curve(j).call(1.);
+                let h = bump / at.a[j];
+                let h = if atm + h >= 1. { -h } else { h };
+                if let Some((next, inverse)) = perturb(atm, h).filter(|&(x, _)| x < 1.) {
+                    shifted = shifted.shift_clock(j, NormalizedCall::new(next));
+                    visit(bases[j].call(1.) * inverse, &shifted);
+                }
+            }
+        }
+        Ok(())
+    }
+
+    pub(super) fn extrapolate(
+        &self,
+        trial: &Surface,
+        alpha: f64,
+        make: &impl Fn(SplineSolution, CarryCurve) -> Surface,
+    ) -> Result<Option<Extrapolated>> {
+        let chain = self.probe.chain;
+        let curves = (0..chain.expiries.len())
+            .map(|j| self.current.curve(j).extrapolate(trial.curve(j), alpha))
+            .collect::<Vec<_>>();
+        if curves
+            .iter()
+            .any(|c| !c.valid_controls(self.probe.cfg.solver_tol))
+        {
+            return Ok(None);
+        }
+        for &pair in self.probe.carry.calendar.pairs() {
+            let (i, j) = (pair.earlier(), pair.later());
+            if !violations(&curves[i], &curves[j], GAP).is_empty() {
+                return Ok(None);
+            }
+        }
+        let at = self.current.carry();
+        let before = DecodedCarry::from_curve(at);
+        let after = DecodedCarry::from_curve(trial.carry());
+        let step_vec = |a: &[f64], b: &[f64]| -> Vec<f64> {
+            a.iter()
+                .zip(b)
+                .map(|(&u, &v)| u + alpha * (v - u))
+                .collect()
+        };
+        let raw = DecodedCarry {
+            spot: before.spot + alpha * (after.spot - before.spot),
+            forward: step_vec(&before.forward, &after.forward),
+            discount: step_vec(&before.discount, &after.discount),
+            payments: step_vec(&before.payments, &after.payments),
+        };
+        let times = self.spot.map(|_| at.times.as_slice());
+        let Ok(bounded) = raw.bounded(Some(at), times, !self.cfg.allow_negative_rates, self.bounds)
+        else {
+            return Ok(None);
+        };
+        let mut x_ext = self
+            .model
+            .reg_solution
+            .iter()
+            .map(|&v| v * alpha)
+            .collect::<Vec<_>>();
+        for (u, excess) in &self.model.wing_slacks {
+            if *u < x_ext.len() {
+                x_ext[*u] = excess.eval(&x_ext).max(0.);
+            }
+        }
+        let reg_change = self.model.eval_regularizer(&x_ext, &before, &bounded);
+        let Ok(carry) = self.trial(bounded) else {
+            return Ok(None);
+        };
+        let next_basis = self.basis + alpha * (self.model.next_basis - self.basis);
+        let candidate = make(SplineSolution::new(curves, &self.probe.observations), carry);
+        let mut cache = if !self.probe.checks_fixed_strikes(&candidate) {
+            TerminalPrices::default()
+        } else {
+            let check = self.probe.check_calendar(&candidate, self)?;
+            if !check.violations.is_empty() {
+                return Ok(None);
+            }
+            check.cache
+        };
+        let (change, residual) =
+            self.verify_with(&candidate, reg_change, next_basis, &mut cache)?;
+        Ok(Some(Extrapolated {
+            surface: candidate,
+            basis: next_basis,
+            change,
+            residual,
+            cache,
+        }))
+    }
+
+    pub(super) fn verify(&self, trial: &Surface, cache: &mut TerminalPrices) -> Result<(f64, f64)> {
+        self.verify_with(trial, self.model.change, self.model.next_basis, cache)
+    }
+
     fn clamped_curve_rate(&self, curve: &PreparedRateCurve, j: usize) -> f64 {
         let chain = self.probe.chain;
         let t = self.current.carry().times[j];
@@ -1878,11 +2362,6 @@ impl<'a> Step<'a> {
         self.rate_change_with(self.model.next_basis, |j| {
             at.d[j].ln() + self.model.discounts[j].eval(x) / at.d[j]
         })
-    }
-
-    #[cfg(test)]
-    fn exact_rate_change(&self, trial: &CarryCurve) -> f64 {
-        self.rate_change_with(self.model.next_basis, |j| trial.d[j].ln())
     }
 
     fn rate_change_with(&self, next_basis: f64, next_log_d: impl Fn(usize) -> f64) -> f64 {
@@ -2286,295 +2765,6 @@ impl<'a> Step<'a> {
         })
     }
 
-    pub(super) fn warm(&mut self) -> Result<(SplineSolution, CarryCurve)> {
-        let mut qp = Qp::default();
-        let linear = self.prepare(&mut qp)?;
-        let chain = self.probe.chain;
-        let at = self.current.carry();
-        self.model.add_shape(&mut qp);
-        self.add_funding(&mut qp, &linear, None);
-        self.add_dividend_prior(&mut qp, &linear, None);
-        for (j, rows) in linear.iter().enumerate() {
-            let unit = self.probe.ticks[j].max(0.0001 * at.f[j]);
-            qp.penalty(self.model.forwards[j].clone() * (1. / unit), 0.01);
-            qp.penalty(self.model.discounts[j].clone() * (at.f[j] / unit), 0.0001);
-            for w in rows.windows(2) {
-                let Some(pair) = PairTerms::from_legs(w[0].pair_leg(), w[1].pair_leg()) else {
-                    continue;
-                };
-                let err = w[0].value - w[1].value - pair.mid;
-                let movement = w[0].carry_move.clone() - w[1].carry_move.clone();
-                for (gap, wt) in [
-                    (err, PairModel::CENTER),
-                    (err - err.clamp(-pair.half, pair.half), 1.),
-                ] {
-                    if gap != 0. || wt == PairModel::CENTER {
-                        let row = (movement.clone() + Row::constant(gap)) * (1. / pair.noise);
-                        qp.penalty(
-                            row,
-                            0.5 * wt * pair.weight / (gap.abs() / pair.noise).max(1.),
-                        );
-                    }
-                }
-            }
-            for q in rows {
-                let res = q.row.bid.map_or(0., |b| (b.value() - q.value).max(0.))
-                    - q.row.ask.map_or(0., |a| (q.value - a.value()).max(0.));
-                let w = (1. - q.slope).powi(2) * q.weight;
-                if w > 0. && res != 0. {
-                    let row = (q.carry_move.clone() + Row::constant(-res)) * (1. / q.noise);
-                    qp.penalty(row, 0.5 * w / (res.abs() / q.noise).max(1.));
-                }
-            }
-        }
-        let x = if qp.num_vars() > 0 {
-            qp.solve(self.probe.cfg.solver_tol)?.0
-        } else {
-            vec![]
-        };
-        self.model.next_basis = self.basis + self.model.basis_move.eval(&x);
-        let mut raw = DecodedCarry::from_curve(at);
-        raw.spot += self.model.spot.eval(&x);
-        for (j, d) in raw.discount.iter_mut().enumerate() {
-            *d += self.model.discounts[j].eval(&x);
-            if self.spot.is_some() {
-                raw.forward[j] += self.model.forwards[j].eval(&x);
-                raw.payments[j] += self.model.payments[j].eval(&x);
-            }
-        }
-        let times = self.spot.map(|_| at.times.as_slice());
-        let carry = raw
-            .bounded(Some(at), times, !self.cfg.allow_negative_rates, self.bounds)?
-            .trial(at, chain)?;
-        let curves = chain.map_expiries(|j| {
-            let mut qp = Qp::default();
-            let curve = self.current.curve(j);
-            let basis = Basis::probe_like(&mut qp, curve);
-            basis.regularize(&mut qp, &self.probe.observations[j].local, 1., LOGNORMAL);
-            let mut loss = vec![];
-            let rows = &linear[j];
-            let mut values = Vec::with_capacity(rows.len());
-            for q in rows {
-                let v = Row::constant(q.value + q.carry_move.eval(&x))
-                    + (basis.call(q.x) - Row::constant(q.call)) * (at.a[j] * q.slope);
-                values.push(v.clone());
-                if q.weight < 1e-10 || q.slope == 0. {
-                    continue;
-                }
-                let w = q.center;
-                if let Some(s) = q.row.raw_spread() {
-                    let r = (v.clone() - Row::constant(s.midpoint().value())) * (1. / q.noise);
-                    loss.push((r.clone(), w * q.weight));
-                    loss.push((r * -1., w * q.weight));
-                }
-                if w < 1. {
-                    for (bound, sign) in [(q.row.bid, -1.), (q.row.ask, 1.)] {
-                        if let Some(b) = bound {
-                            loss.push((
-                                (v.clone() - Row::constant(b.value() - sign * q.inset))
-                                    * (sign / q.noise),
-                                (1. - w) * q.weight,
-                            ));
-                        }
-                    }
-                }
-            }
-            for (u, w) in rows.windows(2).enumerate() {
-                if w[0].slope == w[1].slope {
-                    continue;
-                }
-                let Some(pair) = PairTerms::from_legs(w[0].pair_leg(), w[1].pair_leg()) else {
-                    continue;
-                };
-                if pair.weight < 1e-10 {
-                    continue;
-                }
-                let diff = values[u].clone() - values[u + 1].clone();
-                for (limit, sign) in [(pair.lower, -1.), (pair.upper, 1.)] {
-                    loss.push((
-                        (diff.clone() - Row::constant(limit)) * (sign / pair.noise),
-                        pair.weight,
-                    ));
-                }
-                let r = (diff - Row::constant(pair.mid)) * (1. / pair.noise);
-                loss.push((r.clone(), pair.weight * PairModel::CENTER));
-                loss.push((r * -1., pair.weight * PairModel::CENTER));
-            }
-            Ok(basis.solve(&qp.probe(loss)?))
-        })?;
-        Ok((SplineSolution::new(curves, &self.probe.observations), carry))
-    }
-
-    pub(in crate::calibrate) fn build(
-        &mut self,
-        qp: &mut Qp,
-        bases: &[Basis],
-        pending: &mut Vec<PendingLoss>,
-    ) -> Result<()> {
-        let guard = self.loss_guard();
-        let linear = self.prepare(qp)?;
-        self.model.reg_len = qp.num_vars();
-        self.model.wing_slacks = qp.wing_slacks();
-        self.model.regularizer = Regularizer::new(qp.regularizer());
-
-        self.model.add_shape(qp);
-        self.add_funding(qp, &linear, Some(pending));
-        self.add_dividend_prior(qp, &linear, Some(pending));
-        for (row, w) in &self.model.metric {
-            qp.penalty_with_damping(row, 0., 0., self.damping * w);
-        }
-        let at = self.current.carry();
-        for (j, (basis, rows)) in bases.iter().zip(linear).enumerate() {
-            let f = at.f[j];
-            // Even the first maturity sets later exercise dates. Control its
-            // unquoted ATM direction independently of today's exercise policy.
-            if self.current.shares_tree_clock(j) {
-                let unit = self.probe.ticks[j].max(f * 1e-5);
-                // Center in the basis itself. Re-evaluating the spline at
-                // the same point can differ by a rounding unit.
-                let center = basis.call(1.);
-                let origin = center.constant_term();
-                let atm = (center - Row::constant(origin)).canonical() * (at.a[j] / unit);
-                qp.penalty_with_damping(&atm, 0., 0., self.damping * SMILE_MOVE_WEIGHT);
-                self.model.metric.push((atm, SMILE_MOVE_WEIGHT));
-            }
-            let mut result = Vec::with_capacity(rows.len());
-            for q in rows {
-                let r = q.row;
-                let smile = (basis.call(q.x) - Row::constant(q.call)) * at.a[j];
-                let movement = (smile.clone() * q.slope + q.carry_move).canonical();
-                let unit = r.tick.max(f * 1e-5);
-                let move_weight = if self.scaled { q.weight.max(1.) } else { 1. };
-                let smile = (smile * (1. / unit)).canonical();
-                qp.penalty_with_damping(&smile, 0., 0., self.damping * SMILE_MOVE_WEIGHT);
-                self.model.metric.push((smile, SMILE_MOVE_WEIGHT));
-
-                let scale = q.sign / q.noise;
-                let error = (q.value - q.target) * scale;
-                let spread = r.raw_spread();
-                let mid_weight = if spread.is_some() {
-                    q.center * q.weight
-                } else {
-                    0.
-                };
-                let normalized = movement.clone() * (1. / q.noise);
-                qp.penalty_with_damping(
-                    &normalized,
-                    error,
-                    mid_weight / 2.,
-                    self.damping * move_weight,
-                );
-                add_quote_losses(
-                    qp,
-                    pending,
-                    &QuoteLossTerms {
-                        movement: &movement,
-                        normalized: &normalized,
-                        spread,
-                        weight: q.weight,
-                        center: q.center,
-                        inset: q.inset,
-                        value: q.value,
-                        noise: q.noise,
-                        sign: q.sign,
-                        mid_weight,
-                        error,
-                        guard,
-                    },
-                );
-                self.model.metric.push((normalized, move_weight));
-                let model = QuoteModel {
-                    row: r,
-                    value: q.value,
-                    premium: q.value - q.eu,
-                    opposite: q.opposite,
-                    movement,
-                    target: q.target,
-                    center: q.center,
-                    inset: q.inset,
-                    noise: q.noise,
-                    weight: q.weight,
-                    scale,
-                };
-                result.push(model);
-            }
-            let mut pairs = Vec::new();
-            if at.f.len() > 5 {
-                for (u, w) in result.windows(2).enumerate() {
-                    let Some(pair) = PairTerms::from_legs(w[0].pair_leg(), w[1].pair_leg()) else {
-                        continue;
-                    };
-                    let value = w[0].value - w[1].value;
-                    let movement = (w[0].movement.clone() - w[1].movement.clone()).canonical();
-                    let center_err = (value - pair.mid) / pair.noise;
-                    let normalized = movement.clone() * (1. / pair.noise);
-                    let center_weight = PairModel::CENTER * pair.weight;
-                    qp.penalty_with_damping(&normalized, center_err, center_weight / 2., 0.);
-                    let center_loss = PendingLoss::Quadratic {
-                        row: normalized + Row::constant(center_err),
-                        weight: center_weight,
-                    };
-                    record_loss(qp, pending, center_loss, center_err.abs() > 1. - guard);
-                    for (limit, side) in [(pair.lower, -1.), (pair.upper, 1.)] {
-                        let edge_err = side * (value - limit) / pair.noise;
-                        let edge_row =
-                            movement.clone() * (side / pair.noise) + Row::constant(edge_err);
-                        let loss = PendingLoss::Inactive {
-                            row: edge_row,
-                            weight: pair.weight,
-                        };
-                        record_loss(qp, pending, loss, edge_err > -guard);
-                    }
-                    pairs.push(PairModel {
-                        call: u,
-                        put: u + 1,
-                        value,
-                        movement,
-                        mid: pair.mid,
-                        half: pair.half,
-                        noise: pair.noise,
-                        weight: pair.weight,
-                    });
-                }
-            }
-            self.model.quotes.push(result);
-            self.model.pairs.push(pairs);
-        }
-        Ok(())
-    }
-
-    pub(in crate::calibrate) fn record_extrapolation(
-        &mut self,
-        qp: &Qp,
-        solution: &[f64],
-        tol: f64,
-    ) {
-        self.model.record_extrapolation(qp, solution, tol);
-    }
-
-    pub(in crate::calibrate) fn decode(&mut self, x: &[f64]) -> Result<CarryCurve> {
-        let at = self.current.carry();
-        let before = DecodedCarry::from_curve(at);
-        let mut raw = before.clone();
-        raw.spot += self.model.spot.eval(x);
-        for (j, d) in raw.discount.iter_mut().enumerate() {
-            *d += self.model.discounts[j].eval(x);
-            if self.spot.is_some() {
-                raw.forward[j] += self.model.forwards[j].eval(x);
-                raw.payments[j] += self.model.payments[j].eval(x);
-            }
-        }
-        if self.spot.is_none() {
-            raw.forward.fill(at.f[0] + self.model.forwards[0].eval(x));
-        }
-        let times = self.spot.map(|_| at.times.as_slice());
-        let carry = raw.bounded(Some(at), times, !self.cfg.allow_negative_rates, self.bounds)?;
-        self.model.evaluate(x, self.damping, &before, &carry);
-        self.model.next_basis = self.basis + self.model.basis_move.eval(x);
-        self.model.predicted += self.predicted_rate_change(x) + self.predicted_dividend_change(x);
-        self.trial(carry)
-    }
-
     fn trial(&self, carry: DecodedCarry) -> Result<CarryCurve> {
         let at = self.current.carry();
         let chain = self.probe.chain;
@@ -2607,196 +2797,6 @@ impl<'a> Step<'a> {
             carry.discount,
             carry.payments,
         )
-    }
-
-    pub(in crate::calibrate) fn refresh_calendar(&self) -> bool {
-        self.spot.is_some_and(|s| s.phase != SpotPhase::Certified)
-    }
-
-    pub(in crate::calibrate) fn loss_guard(&self) -> f64 {
-        // After a warm change in dividend support, proximity to an old
-        // breakpoint predicts little. Expand only actual crossings until
-        // the first certified proposal on this support.
-        if self
-            .spot
-            .is_some_and(|s| s.phase == SpotPhase::ChangedSupport)
-        {
-            0.
-        } else {
-            GUARD
-        }
-    }
-
-    pub(in crate::calibrate) fn calendar_tolerance(&self, carry: &CarryCurve) -> f64 {
-        match self.calendar_limit {
-            Some(limit) => limit.including(carry).tolerance(),
-            None => CalendarPricers::surface_tolerance(
-                carry,
-                self.probe.chain.min_tick(),
-                CalendarPricers::DEFAULT_TOLERANCE,
-            ),
-        }
-    }
-
-    pub(in crate::calibrate) fn calendar_move(
-        &self,
-        earlier: usize,
-        later: usize,
-        kind: OptionKind,
-        k: f64,
-    ) -> Option<Row> {
-        let key = (k.to_bits(), kind == OptionKind::Put);
-        let leg = |j: usize| {
-            let quotes = &self.model.quotes[j];
-            let i = quotes
-                .binary_search_by_key(&key, |m| quote_key(m.row))
-                .ok()?;
-            Some(quotes[i].movement.clone())
-        };
-        Some(leg(earlier)? - leg(later)?)
-    }
-
-    pub(in crate::calibrate) fn calendar_columns(
-        &self,
-        trial: &Surface,
-        bases: &[Basis],
-        mut visit: impl FnMut(Row, &Surface),
-    ) -> Result<()> {
-        let chain = self.probe.chain;
-        let bump = 0.1 * chain.min_tick();
-        let at = trial.carry();
-        let mut shifted = trial.clone();
-        // Local derivatives use exactly the events priced at the candidate.
-        let published = at.dividend_pv_steps().unwrap_or_default();
-        for &(var, _, _) in &self.model.free_carry {
-            if matches!(var, CarryVar::Payment(j) if published[j] <= 0.) {
-                continue;
-            }
-            let (mut s, mut f, mut d, mut pv) =
-                (at.s0, at.f.clone(), at.d.clone(), published.to_vec());
-            let (row, value, h) = match var {
-                CarryVar::Spot => (&self.model.spot, &mut s, bump),
-                CarryVar::Forward(j) => (&self.model.forwards[j], &mut f[j], bump),
-                CarryVar::Discount(j) => {
-                    let h = bump / f[j];
-                    let h = if d[j] > h { -h } else { h };
-                    (&self.model.discounts[j], &mut d[j], h)
-                }
-                CarryVar::Payment(j) => (&self.model.payments[j], &mut pv[j], bump),
-            };
-            let Some((next, inverse)) = perturb(*value, h) else {
-                continue;
-            };
-            *value = next;
-            if let CarryVar::Forward(j) = var {
-                if chain.spec.is_futures() {
-                    for &k in at.calendar.group_of(j).expiries() {
-                        f[k] = next;
-                    }
-                }
-            }
-            let carry = at.trial_published(chain, s, f, d, pv)?;
-            shifted = shifted.with_carry(carry);
-            visit(row.clone() * inverse, &shifted);
-        }
-        // Each shift rebuilds the entire delivery clock from the original
-        // curves, including the median used to bound spot variance rates.
-        for group in at.calendar.groups() {
-            let mut shifted = trial.clone();
-            for &j in group.expiries() {
-                let atm = trial.curve(j).call(1.);
-                let h = bump / at.a[j];
-                let h = if atm + h >= 1. { -h } else { h };
-                if let Some((next, inverse)) = perturb(atm, h).filter(|&(x, _)| x < 1.) {
-                    shifted = shifted.shift_clock(j, NormalizedCall::new(next));
-                    visit(bases[j].call(1.) * inverse, &shifted);
-                }
-            }
-        }
-        Ok(())
-    }
-
-    pub(super) fn extrapolate(
-        &self,
-        trial: &Surface,
-        alpha: f64,
-        make: &impl Fn(SplineSolution, CarryCurve) -> Surface,
-    ) -> Result<Option<Extrapolated>> {
-        let chain = self.probe.chain;
-        let curves = (0..chain.expiries.len())
-            .map(|j| self.current.curve(j).extrapolate(trial.curve(j), alpha))
-            .collect::<Vec<_>>();
-        if curves
-            .iter()
-            .any(|c| !c.valid_controls(self.probe.cfg.solver_tol))
-        {
-            return Ok(None);
-        }
-        for &pair in self.probe.carry.calendar.pairs() {
-            let (i, j) = (pair.earlier(), pair.later());
-            if !violations(&curves[i], &curves[j], GAP).is_empty() {
-                return Ok(None);
-            }
-        }
-        let at = self.current.carry();
-        let before = DecodedCarry::from_curve(at);
-        let after = DecodedCarry::from_curve(trial.carry());
-        let step_vec = |a: &[f64], b: &[f64]| -> Vec<f64> {
-            a.iter()
-                .zip(b)
-                .map(|(&u, &v)| u + alpha * (v - u))
-                .collect()
-        };
-        let raw = DecodedCarry {
-            spot: before.spot + alpha * (after.spot - before.spot),
-            forward: step_vec(&before.forward, &after.forward),
-            discount: step_vec(&before.discount, &after.discount),
-            payments: step_vec(&before.payments, &after.payments),
-        };
-        let times = self.spot.map(|_| at.times.as_slice());
-        let Ok(bounded) = raw.bounded(Some(at), times, !self.cfg.allow_negative_rates, self.bounds)
-        else {
-            return Ok(None);
-        };
-        let mut x_ext = self
-            .model
-            .reg_solution
-            .iter()
-            .map(|&v| v * alpha)
-            .collect::<Vec<_>>();
-        for (u, excess) in &self.model.wing_slacks {
-            if *u < x_ext.len() {
-                x_ext[*u] = excess.eval(&x_ext).max(0.);
-            }
-        }
-        let reg_change = self.model.eval_regularizer(&x_ext, &before, &bounded);
-        let Ok(carry) = self.trial(bounded) else {
-            return Ok(None);
-        };
-        let next_basis = self.basis + alpha * (self.model.next_basis - self.basis);
-        let candidate = make(SplineSolution::new(curves, &self.probe.observations), carry);
-        let mut cache = if !self.probe.checks_fixed_strikes(&candidate) {
-            TerminalPrices::default()
-        } else {
-            let check = self.probe.check_calendar(&candidate, self)?;
-            if !check.violations.is_empty() {
-                return Ok(None);
-            }
-            check.cache
-        };
-        let (change, residual) =
-            self.verify_with(&candidate, reg_change, next_basis, &mut cache)?;
-        Ok(Some(Extrapolated {
-            surface: candidate,
-            basis: next_basis,
-            change,
-            residual,
-            cache,
-        }))
-    }
-
-    pub(super) fn verify(&self, trial: &Surface, cache: &mut TerminalPrices) -> Result<(f64, f64)> {
-        self.verify_with(trial, self.model.change, self.model.next_basis, cache)
     }
 
     fn verify_with(
@@ -2918,6 +2918,11 @@ impl<'a> Step<'a> {
         }
         Ok((change, res))
     }
+
+    #[cfg(test)]
+    fn exact_rate_change(&self, trial: &CarryCurve) -> f64 {
+        self.rate_change_with(self.model.next_basis, |j| trial.d[j].ln())
+    }
 }
 
 fn record_loss(qp: &mut Qp, pending: &mut Vec<PendingLoss>, loss: PendingLoss, active: bool) {
@@ -2947,6 +2952,7 @@ fn add_quote_losses(qp: &mut Qp, pending: &mut Vec<PendingLoss>, terms: &QuoteLo
     if terms.weight.is_nan() || terms.weight <= 0. {
         return;
     }
+
     let Some(spread) = terms.spread else {
         let loss = PendingLoss::Inactive {
             row: terms.normalized.clone() * terms.sign + Row::constant(terms.error),
@@ -2962,6 +2968,7 @@ fn add_quote_losses(qp: &mut Qp, pending: &mut Vec<PendingLoss>, terms: &QuoteLo
         };
         record_loss(qp, pending, loss, terms.error.abs() > 1. - terms.guard);
     }
+
     let edge_weight = (1. - terms.center) * terms.weight;
     if edge_weight > 0. {
         for (limit, side) in [

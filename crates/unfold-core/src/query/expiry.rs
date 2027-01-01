@@ -58,6 +58,26 @@ pub use crate::query::expiry::greeks::DualGreeks;
 pub use crate::query::expiry::greeks::SurfaceGreeks;
 pub use crate::query::expiry::pricer::Pricer;
 
+/// One fitted expiry, borrowed from a [`Surface`].
+///
+/// Use [`Surface::expiries`] to visit fitted expiries in ascending maturity order.
+/// [`Self::delivery`] identifies the underlying futures contract when supplied.
+/// For a single column across all maturities, use [`Surface::carry`].
+#[derive(Clone, Copy)]
+pub struct Expiry<'a> {
+    surface: &'a Surface,
+    index: usize,
+}
+
+/// European-equivalent prices and distribution from [`Surface::interpolate_expiry`].
+/// Before the first expiry, linear spot uses the fitted spot and inverse spot
+/// requires `spot_ref`. Futures cannot extrapolate there. No exercise tree is built.
+#[derive(Clone, Copy, Debug)]
+pub struct InterpolatedExpiry<'a> {
+    source: Source<'a>,
+    carry: CarryPoint,
+}
+
 /// Terminal price divided by the forward, independent of the active coordinate.
 #[derive(Clone, Copy, Debug, PartialEq, PartialOrd)]
 struct Ratio(f64);
@@ -103,17 +123,6 @@ impl Coordinate {
             Self::LogMoneyness => value.exp(),
         }
     }
-}
-
-/// One fitted expiry, borrowed from a [`Surface`].
-///
-/// Use [`Surface::expiries`] to visit fitted expiries in ascending maturity order.
-/// [`Self::delivery`] identifies the underlying futures contract when supplied.
-/// For a single column across all maturities, use [`Surface::carry`].
-#[derive(Clone, Copy)]
-pub struct Expiry<'a> {
-    surface: &'a Surface,
-    index: usize,
 }
 
 impl Surface {
@@ -167,6 +176,28 @@ impl Surface {
             iv_tail
         };
         blend * spline_iv + (1.0 - blend) * iv_tail
+    }
+
+    /// Find a fitted expiry by its exact, case-sensitive label.
+    /// Expiries without a label are skipped.
+    pub fn expiry_by_label(&self, label: &str) -> Option<Expiry<'_>> {
+        self.expiries().find(|expiry| expiry.label() == Some(label))
+    }
+
+    /// All fitted expiries in ascending maturity order, including unlabelled ones.
+    ///
+    /// ```
+    /// # fn example(surface: &unfold_core::Surface) {
+    /// for expiry in surface.expiries() {
+    ///     println!("T={} F={}", expiry.maturity(), expiry.forward());
+    /// }
+    /// # }
+    /// ```
+    pub fn expiries(&self) -> impl ExactSizeIterator<Item = Expiry<'_>> + DoubleEndedIterator {
+        (0..self.n_expiries()).map(|index| Expiry {
+            surface: self,
+            index,
+        })
     }
 
     fn tail_deltas(&self, j: usize) -> (f64, f64) {
@@ -240,28 +271,6 @@ impl Surface {
         } else {
             0.0
         }
-    }
-
-    /// Find a fitted expiry by its exact, case-sensitive label.
-    /// Expiries without a label are skipped.
-    pub fn expiry_by_label(&self, label: &str) -> Option<Expiry<'_>> {
-        self.expiries().find(|expiry| expiry.label() == Some(label))
-    }
-
-    /// All fitted expiries in ascending maturity order, including unlabelled ones.
-    ///
-    /// ```
-    /// # fn example(surface: &unfold_core::Surface) {
-    /// for expiry in surface.expiries() {
-    ///     println!("T={} F={}", expiry.maturity(), expiry.forward());
-    /// }
-    /// # }
-    /// ```
-    pub fn expiries(&self) -> impl ExactSizeIterator<Item = Expiry<'_>> + DoubleEndedIterator {
-        (0..self.n_expiries()).map(|index| Expiry {
-            surface: self,
-            index,
-        })
     }
 }
 
@@ -611,15 +620,6 @@ impl<'a> Mixture<'a> {
     }
 }
 
-/// European-equivalent prices and distribution from [`Surface::interpolate_expiry`].
-/// Before the first expiry, linear spot uses the fitted spot and inverse spot
-/// requires `spot_ref`. Futures cannot extrapolate there. No exercise tree is built.
-#[derive(Clone, Copy, Debug)]
-pub struct InterpolatedExpiry<'a> {
-    source: Source<'a>,
-    carry: CarryPoint,
-}
-
 impl Surface {
     /// Interpolate with default carry settings through the last listed expiry.
     /// Positive maturities before the first expiry require an available spot price:
@@ -661,13 +661,6 @@ impl Surface {
 }
 
 impl<'a> InterpolatedExpiry<'a> {
-    fn representative(&self) -> Expiry<'a> {
-        match self.source {
-            Source::Contracted(c) => c.expiry,
-            Source::Mixture(Mixture::Fitted(e) | Mixture::Blended { lo: e, .. }) => e,
-        }
-    }
-
     /// Supplied futures delivery, if any.
     pub fn delivery(&self) -> Option<&'a str> {
         self.representative().delivery()
@@ -740,6 +733,24 @@ impl<'a> InterpolatedExpiry<'a> {
         self.iv_at_ratio(Ratio(1.0))
     }
 
+    /// [Total implied variance](Self::total_variance) at the forward strike.
+    /// Uses [`Self::atm_iv`] at the requested maturity, preserving errors and `Ok(None)`.
+    pub fn atm_total_variance(&self) -> Result<Option<f64>> {
+        Ok(self.atm_iv()?.map(|iv| total_variance(iv, self.maturity())))
+    }
+
+    /// Terminal distribution in price units.
+    pub fn distribution(&self) -> Distribution<'a> {
+        Distribution::new(self.source)
+    }
+
+    fn representative(&self) -> Expiry<'a> {
+        match self.source {
+            Source::Contracted(c) => c.expiry,
+            Source::Mixture(Mixture::Fitted(e) | Mixture::Blended { lo: e, .. }) => e,
+        }
+    }
+
     fn iv_at_ratio(&self, x: Ratio) -> Result<Option<f64>> {
         Ok(match self.source {
             Source::Mixture(mix) => {
@@ -754,15 +765,4 @@ impl<'a> InterpolatedExpiry<'a> {
     }
 
     smile_queries!(self, self.source, self.representative().surface);
-
-    /// [Total implied variance](Self::total_variance) at the forward strike.
-    /// Uses [`Self::atm_iv`] at the requested maturity, preserving errors and `Ok(None)`.
-    pub fn atm_total_variance(&self) -> Result<Option<f64>> {
-        Ok(self.atm_iv()?.map(|iv| total_variance(iv, self.maturity())))
-    }
-
-    /// Terminal distribution in price units.
-    pub fn distribution(&self) -> Distribution<'a> {
-        Distribution::new(self.source)
-    }
 }

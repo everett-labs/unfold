@@ -70,139 +70,6 @@ impl Basis {
         )
     }
 
-    fn build(
-        qp: &mut Qp,
-        knots: Vec<f64>,
-        power: f64,
-        rate: f64,
-        reference: Option<(&CallSpline, f64)>,
-        margin: f64,
-    ) -> Self {
-        let n = knots.len();
-        debug_assert!(n >= 5 && knots[0] > 0. && knots.windows(2).all(|p| p[0] < p[1]));
-        debug_assert!(power > 1. && rate > 0.);
-        let (l, r) = (knots[0], knots[n - 1]);
-        debug_assert!(l < 1. && 1. < r);
-        let axis = Axis::new(&knots, power, rate);
-
-        // The probe stays in normalized prices with unscaled shape rows.
-        // In tick coordinates a unit row already moves by one tick.
-        let (pilot, unit, min_norm) = match reference {
-            None => (None, 1., 0.),
-            Some((curve, tick)) => (Some(curve), tick, 1.),
-        };
-
-        // At a clamped end the first three controls encode value, slope
-        // and density. Solve for them analytically in terms of the tail
-        // premium. Allocate from left to right to preserve the band.
-        // At very small joins a unit move in the put can produce an
-        // enormous density. Express that variable in density units when
-        // a tick would already exceed one unit of curvature.
-        let curvature = power * (power - 1.) / (l * l);
-        // A subquadratic power turns even a roundoff-sized negative
-        // put into unbounded negative density. Give that join the same
-        // budgeted reserve as an American put, even for European fits.
-        let left_reserve = if power < 2. && pilot.is_some() {
-            margin.max(f64::EPSILON.sqrt() * unit)
-        } else {
-            margin
-        };
-        let put_unit = if left_reserve > 0. {
-            unit.min(1. / curvature)
-        } else {
-            unit
-        };
-        let put = qp.var() * put_unit + Row::constant(pilot.map_or(0., |p| p.put));
-        let mut control = |center| qp.var() * unit + Row::constant(center);
-        let hl = knots[1] - l;
-        let dl = put.clone() * (power / l) - Row::constant(1.);
-        let fl = put.clone() * curvature;
-        let left = Row::constant(1. - l) + put.clone();
-        let left1 = left.clone() + dl.clone() * (hl / 3.);
-        let left2 = left1.clone() + (dl + fl.clone() * (hl / 2.)) * ((knots[2] - l) / 3.);
-        let mut calls = vec![left, left1, left2];
-        calls.extend(
-            (3..n - 1)
-                .map(|i| control(pilot.map_or_else(|| axis.intrinsic(i), |p| p.controls()[i]))),
-        );
-        let hr = r - knots[n - 2];
-        // Matching exponential value, slope and curvature amplifies the
-        // endpoint premium most at the third control from the right.
-        // Measure both American steps and their roundoff reserve in ticks
-        // of that control, even when the last cell spans many decay lengths.
-        let amplification =
-            1. + rate * hr / 3. + rate * (1. + rate * hr / 2.) * (r - knots[n - 3]) / 3.;
-        let call_unit = if margin > 0. {
-            unit / amplification
-        } else {
-            unit
-        };
-        let call = qp.var() * call_unit + Row::constant(pilot.map_or(0., |p| p.right));
-        let dr = call.clone() * -rate;
-        let fr = call.clone() * (rate * rate);
-        let right1 = call.clone() - dr.clone() * (hr / 3.);
-        let right2 = right1.clone() - (dr - fr.clone() * (hr / 2.)) * ((r - knots[n - 3]) / 3.);
-        calls.extend([right2, right1, call]);
-
-        let t = axis.knots();
-        let slopes = calls
-            .windows(2)
-            .enumerate()
-            .map(|(i, p)| (p[1].clone() - p[0].clone()) * (3. / (t[i + 4] - t[i + 1])))
-            .collect::<Vec<_>>();
-        let mut densities = vec![fl];
-        densities.extend(
-            (1..n - 1).map(|i| {
-                (slopes[i + 1].clone() - slopes[i].clone()) * (2. / (t[i + 4] - t[i + 2]))
-            }),
-        );
-        densities.push(fr);
-        // Endpoint densities are positive multiples of the wing prices.
-        // The upper bound on the put also enforces the left call slope.
-        // Reserve at most a quarter per wing for the analytical tail plus
-        // either a flat floor to 1 or the triangle forced by the end cell.
-        // A cell can straddle 1. Its triangle contributes half the join
-        // density times the span, centered one third of the way inward.
-        let (left_margin, right_margin, left_min_density, right_min_density) = if left_reserve > 0.
-        {
-            let left_mass = power / l + curvature * (1. - l).max(hl / 2.);
-            let right_tail_moment = 1. + rate * r + (rate * (r - 1.)) * (rate * (r + 1.) / 2.);
-            let right_cell_mass = rate * (1. + rate * hr / 2.);
-            let right_cell_moment = 1. + rate * r + (rate * hr / 2.) * (rate * (r - hr / 3.));
-            let right_budget = right_tail_moment
-                .max(right_cell_mass)
-                .max(right_cell_moment);
-            let left_margin = (left_reserve * (put_unit / unit)).min(0.25 / left_mass);
-            let right_margin = (margin * (call_unit / unit)).min(0.25 / right_budget);
-            (
-                left_margin,
-                right_margin,
-                left_margin * curvature,
-                right_margin * (rate * rate),
-            )
-        } else {
-            (0., 0., 0., 0.)
-        };
-        qp.nonnegative(put.clone() - Row::constant(left_margin), min_norm);
-        qp.le(put.clone(), Row::constant(l / power));
-        qp.nonnegative(
-            calls[calls.len() - 1].clone() - Row::constant(right_margin),
-            min_norm,
-        );
-        for f in &densities[1..n - 1] {
-            qp.nonnegative(f.clone(), min_norm);
-        }
-        Self {
-            axis,
-            calls,
-            densities,
-            put,
-            left_margin,
-            left_min_density,
-            right_min_density,
-        }
-    }
-
     // Convexity and the tail slopes keep all slope controls in [-1, 0].
     // Call controls therefore decrease to the right call and put controls
     // increase from the left put. Give all binding bounds the same
@@ -417,6 +284,139 @@ impl Basis {
         // constraints, including at the two polynomial/tail joins.
         let controls: Vec<_> = self.calls.iter().map(|r| r.eval(solution)).collect();
         CallSpline::build(self.axis.clone(), controls, self.put.eval(solution))
+    }
+
+    fn build(
+        qp: &mut Qp,
+        knots: Vec<f64>,
+        power: f64,
+        rate: f64,
+        reference: Option<(&CallSpline, f64)>,
+        margin: f64,
+    ) -> Self {
+        let n = knots.len();
+        debug_assert!(n >= 5 && knots[0] > 0. && knots.windows(2).all(|p| p[0] < p[1]));
+        debug_assert!(power > 1. && rate > 0.);
+        let (l, r) = (knots[0], knots[n - 1]);
+        debug_assert!(l < 1. && 1. < r);
+        let axis = Axis::new(&knots, power, rate);
+
+        // The probe stays in normalized prices with unscaled shape rows.
+        // In tick coordinates a unit row already moves by one tick.
+        let (pilot, unit, min_norm) = match reference {
+            None => (None, 1., 0.),
+            Some((curve, tick)) => (Some(curve), tick, 1.),
+        };
+
+        // At a clamped end the first three controls encode value, slope
+        // and density. Solve for them analytically in terms of the tail
+        // premium. Allocate from left to right to preserve the band.
+        // At very small joins a unit move in the put can produce an
+        // enormous density. Express that variable in density units when
+        // a tick would already exceed one unit of curvature.
+        let curvature = power * (power - 1.) / (l * l);
+        // A subquadratic power turns even a roundoff-sized negative
+        // put into unbounded negative density. Give that join the same
+        // budgeted reserve as an American put, even for European fits.
+        let left_reserve = if power < 2. && pilot.is_some() {
+            margin.max(f64::EPSILON.sqrt() * unit)
+        } else {
+            margin
+        };
+        let put_unit = if left_reserve > 0. {
+            unit.min(1. / curvature)
+        } else {
+            unit
+        };
+        let put = qp.var() * put_unit + Row::constant(pilot.map_or(0., |p| p.put));
+        let mut control = |center| qp.var() * unit + Row::constant(center);
+        let hl = knots[1] - l;
+        let dl = put.clone() * (power / l) - Row::constant(1.);
+        let fl = put.clone() * curvature;
+        let left = Row::constant(1. - l) + put.clone();
+        let left1 = left.clone() + dl.clone() * (hl / 3.);
+        let left2 = left1.clone() + (dl + fl.clone() * (hl / 2.)) * ((knots[2] - l) / 3.);
+        let mut calls = vec![left, left1, left2];
+        calls.extend(
+            (3..n - 1)
+                .map(|i| control(pilot.map_or_else(|| axis.intrinsic(i), |p| p.controls()[i]))),
+        );
+        let hr = r - knots[n - 2];
+        // Matching exponential value, slope and curvature amplifies the
+        // endpoint premium most at the third control from the right.
+        // Measure both American steps and their roundoff reserve in ticks
+        // of that control, even when the last cell spans many decay lengths.
+        let amplification =
+            1. + rate * hr / 3. + rate * (1. + rate * hr / 2.) * (r - knots[n - 3]) / 3.;
+        let call_unit = if margin > 0. {
+            unit / amplification
+        } else {
+            unit
+        };
+        let call = qp.var() * call_unit + Row::constant(pilot.map_or(0., |p| p.right));
+        let dr = call.clone() * -rate;
+        let fr = call.clone() * (rate * rate);
+        let right1 = call.clone() - dr.clone() * (hr / 3.);
+        let right2 = right1.clone() - (dr - fr.clone() * (hr / 2.)) * ((r - knots[n - 3]) / 3.);
+        calls.extend([right2, right1, call]);
+
+        let t = axis.knots();
+        let slopes = calls
+            .windows(2)
+            .enumerate()
+            .map(|(i, p)| (p[1].clone() - p[0].clone()) * (3. / (t[i + 4] - t[i + 1])))
+            .collect::<Vec<_>>();
+        let mut densities = vec![fl];
+        densities.extend(
+            (1..n - 1).map(|i| {
+                (slopes[i + 1].clone() - slopes[i].clone()) * (2. / (t[i + 4] - t[i + 2]))
+            }),
+        );
+        densities.push(fr);
+        // Endpoint densities are positive multiples of the wing prices.
+        // The upper bound on the put also enforces the left call slope.
+        // Reserve at most a quarter per wing for the analytical tail plus
+        // either a flat floor to 1 or the triangle forced by the end cell.
+        // A cell can straddle 1. Its triangle contributes half the join
+        // density times the span, centered one third of the way inward.
+        let (left_margin, right_margin, left_min_density, right_min_density) = if left_reserve > 0.
+        {
+            let left_mass = power / l + curvature * (1. - l).max(hl / 2.);
+            let right_tail_moment = 1. + rate * r + (rate * (r - 1.)) * (rate * (r + 1.) / 2.);
+            let right_cell_mass = rate * (1. + rate * hr / 2.);
+            let right_cell_moment = 1. + rate * r + (rate * hr / 2.) * (rate * (r - hr / 3.));
+            let right_budget = right_tail_moment
+                .max(right_cell_mass)
+                .max(right_cell_moment);
+            let left_margin = (left_reserve * (put_unit / unit)).min(0.25 / left_mass);
+            let right_margin = (margin * (call_unit / unit)).min(0.25 / right_budget);
+            (
+                left_margin,
+                right_margin,
+                left_margin * curvature,
+                right_margin * (rate * rate),
+            )
+        } else {
+            (0., 0., 0., 0.)
+        };
+        qp.nonnegative(put.clone() - Row::constant(left_margin), min_norm);
+        qp.le(put.clone(), Row::constant(l / power));
+        qp.nonnegative(
+            calls[calls.len() - 1].clone() - Row::constant(right_margin),
+            min_norm,
+        );
+        for f in &densities[1..n - 1] {
+            qp.nonnegative(f.clone(), min_norm);
+        }
+        Self {
+            axis,
+            calls,
+            densities,
+            put,
+            left_margin,
+            left_min_density,
+            right_min_density,
+        }
     }
 }
 

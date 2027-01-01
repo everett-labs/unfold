@@ -79,6 +79,7 @@ fn validate_terms(expiry: &ExpiryQuotes, j: usize, spec: ContractSpec) -> Result
             "expiries[{j}]: maturity and any supplied forward must be finite and positive"
         )));
     }
+
     if let Some(id) = &expiry.delivery {
         if !spec.is_futures() || id.trim().is_empty() {
             exn::bail!(UnfoldError::invalid_input(format!(
@@ -86,11 +87,13 @@ fn validate_terms(expiry: &ExpiryQuotes, j: usize, spec: ContractSpec) -> Result
             )));
         }
     }
+
     if expiry.public_forward.is_some() && !(spec.is_futures() || spec.is_inverse()) {
         exn::bail!(UnfoldError::invalid_input(format!(
             "expiries[{j}]: public_forward requires futures or inverse settlement"
         )));
     }
+
     Ok(())
 }
 
@@ -100,6 +103,7 @@ fn validate_quotes(expiry: &ExpiryQuotes, j: usize) -> Result<()> {
             "expiries[{j}]: no quotes"
         )));
     }
+
     let mut contracts = HashSet::with_capacity(expiry.quotes.len());
     for (i, quote) in expiry.quotes.iter().enumerate() {
         let invalid = |reason: &str| {
@@ -124,6 +128,7 @@ fn validate_quotes(expiry: &ExpiryQuotes, j: usize) -> Result<()> {
             exn::bail!(invalid("duplicate contract"));
         }
     }
+
     Ok(())
 }
 
@@ -145,57 +150,6 @@ impl OptionChain {
             ));
         }
         self.prepare()
-    }
-
-    fn validated_expiries(&self) -> Result<Vec<(usize, &ExpiryQuotes)>> {
-        if self.expiries.is_empty() {
-            exn::bail!(UnfoldError::insufficient_quotes("empty option chain"));
-        }
-        if self.expiries.len() > MAX_EXPIRIES {
-            exn::bail!(UnfoldError::invalid_input(format!(
-                "too many expiries (maximum {MAX_EXPIRIES})"
-            )));
-        }
-        if !positive(self.tick) || self.spot_ref.is_some_and(|v| !positive(v)) {
-            exn::bail!(UnfoldError::invalid_input(
-                "tick and any supplied spot_ref must be finite and positive"
-            ));
-        }
-
-        // Validate in input order. Carry the original indices through sorting
-        // so even duplicate maturities point back to the caller's snapshot.
-        let mut labels = HashMap::new();
-        let mut sorted = Vec::with_capacity(self.expiries.len());
-        for (j, expiry) in self.expiries.iter().enumerate() {
-            validate_terms(expiry, j, self.spec).at_expiries([j])?;
-            if let Some(label) = &expiry.label {
-                let first = labels.insert(label, j);
-                if label.trim().is_empty() || first.is_some() {
-                    exn::bail!(
-                        UnfoldError::invalid_input(format!(
-                            "expiries[{j}]: empty or repeated expiry label {label:?}"
-                        ))
-                        .with_expiry_indices(first.into_iter().chain([j]))
-                    );
-                }
-            }
-            validate_quotes(expiry, j).at_expiries([j])?;
-            sorted.push((j, expiry));
-        }
-        sorted.sort_by(|(_, a), (_, b)| a.maturity.total_cmp(&b.maturity));
-        for pair in sorted.windows(2) {
-            let (i, a) = pair[0];
-            let (j, b) = pair[1];
-            if same_maturity(a.maturity, b.maturity) {
-                exn::bail!(
-                    UnfoldError::invalid_input(format!(
-                        "expiries[{i}] and expiries[{j}] have indistinguishable maturities"
-                    ))
-                    .with_expiry_indices([i, j])
-                );
-            }
-        }
-        Ok(sorted)
     }
 
     pub(crate) fn prepare(&self) -> Result<PreparedChain<'_>> {
@@ -265,6 +219,57 @@ impl OptionChain {
             spot_ref: self.spot_ref,
             rate_curve,
         })
+    }
+
+    fn validated_expiries(&self) -> Result<Vec<(usize, &ExpiryQuotes)>> {
+        if self.expiries.is_empty() {
+            exn::bail!(UnfoldError::insufficient_quotes("empty option chain"));
+        }
+        if self.expiries.len() > MAX_EXPIRIES {
+            exn::bail!(UnfoldError::invalid_input(format!(
+                "too many expiries (maximum {MAX_EXPIRIES})"
+            )));
+        }
+        if !positive(self.tick) || self.spot_ref.is_some_and(|v| !positive(v)) {
+            exn::bail!(UnfoldError::invalid_input(
+                "tick and any supplied spot_ref must be finite and positive"
+            ));
+        }
+
+        // Validate in input order. Carry the original indices through sorting
+        // so even duplicate maturities point back to the caller's snapshot.
+        let mut labels = HashMap::new();
+        let mut sorted = Vec::with_capacity(self.expiries.len());
+        for (j, expiry) in self.expiries.iter().enumerate() {
+            validate_terms(expiry, j, self.spec).at_expiries([j])?;
+            if let Some(label) = &expiry.label {
+                let first = labels.insert(label, j);
+                if label.trim().is_empty() || first.is_some() {
+                    exn::bail!(
+                        UnfoldError::invalid_input(format!(
+                            "expiries[{j}]: empty or repeated expiry label {label:?}"
+                        ))
+                        .with_expiry_indices(first.into_iter().chain([j]))
+                    );
+                }
+            }
+            validate_quotes(expiry, j).at_expiries([j])?;
+            sorted.push((j, expiry));
+        }
+        sorted.sort_by(|(_, a), (_, b)| a.maturity.total_cmp(&b.maturity));
+        for pair in sorted.windows(2) {
+            let (i, a) = pair[0];
+            let (j, b) = pair[1];
+            if same_maturity(a.maturity, b.maturity) {
+                exn::bail!(
+                    UnfoldError::invalid_input(format!(
+                        "expiries[{i}] and expiries[{j}] have indistinguishable maturities"
+                    ))
+                    .with_expiry_indices([i, j])
+                );
+            }
+        }
+        Ok(sorted)
     }
 }
 

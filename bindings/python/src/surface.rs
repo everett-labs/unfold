@@ -445,8 +445,6 @@ macro_rules! impl_common_expiry_pymethods {
     };
 }
 
-type CoreFittedExpiry<'a> = unfold_core::Expiry<'a>;
-
 self_cell!(
     struct FittedExpiryCell {
         owner: Surface,
@@ -594,6 +592,8 @@ impl InterpolatedExpiry {
         Source::Interpolated(self.clone())
     }
 }
+
+type CoreFittedExpiry<'a> = unfold_core::Expiry<'a>;
 
 impl_common_expiry_pymethods!(InterpolatedExpiry);
 

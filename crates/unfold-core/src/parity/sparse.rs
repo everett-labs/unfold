@@ -64,6 +64,11 @@ impl CooBuilder {
         }
     }
 
+    /// Sum duplicate entries, retaining explicit zeros from cancellation.
+    pub(super) fn into_csc(self) -> CscMatrix<f64> {
+        CscMatrix::new_from_triplets(self.nrows, self.ncols, self.rows, self.cols, self.values)
+    }
+
     fn append_rows(&mut self, other: Self) {
         debug_assert_eq!(self.ncols, other.ncols);
         let offset = self.nrows;
@@ -72,11 +77,6 @@ impl CooBuilder {
             .extend(other.rows.into_iter().map(|row| offset + row));
         self.cols.extend(other.cols);
         self.values.extend(other.values);
-    }
-
-    /// Sum duplicate entries, retaining explicit zeros from cancellation.
-    pub(super) fn into_csc(self) -> CscMatrix<f64> {
-        CscMatrix::new_from_triplets(self.nrows, self.ncols, self.rows, self.cols, self.values)
     }
 }
 

@@ -124,29 +124,6 @@ impl<'a> ContractPricer<'a> {
         surface.resolve_zero(normalized)
     }
 
-    fn forward(&self) -> f64 {
-        self.surface.carry().f[self.index]
-    }
-
-    fn maturity(&self) -> f64 {
-        self.surface.carry().times[self.index]
-    }
-
-    fn premium_scale(&self) -> f64 {
-        self.surface.carry().premium_scale(self.index)
-    }
-
-    fn exercise_tree(&self) -> &Arc<ExerciseTree> {
-        self.tree.get_or_init(|| {
-            Arc::new(TreeMarket::pricing_tree(
-                self.surface,
-                self.index,
-                self.min_tree_steps,
-                self.refine,
-            ))
-        })
-    }
-
     pub(crate) fn validate_contract_strike(&self, strike: f64) -> Result<f64> {
         if strike == 0.0 {
             return Ok(0.0);
@@ -232,17 +209,6 @@ impl<'a> ContractPricer<'a> {
         self.contract_price(kind, strike, Some(&entry.tree))
     }
 
-    // Terminal prices are shared across views. Always use contract units.
-    fn contract_price(
-        &self,
-        kind: OptionKind,
-        strike: f64,
-        tree: Option<&ExerciseTree>,
-    ) -> Result<ContractPrice> {
-        let (price, _) = self.price_legs(kind, PriceInput::ContractStrike(strike), tree)?;
-        Ok(ContractPrice::new(price))
-    }
-
     pub(crate) fn price_legs(
         &self,
         kind: OptionKind,
@@ -277,6 +243,40 @@ impl<'a> ContractPricer<'a> {
         Ok((price, european))
     }
 
+    fn forward(&self) -> f64 {
+        self.surface.carry().f[self.index]
+    }
+
+    fn maturity(&self) -> f64 {
+        self.surface.carry().times[self.index]
+    }
+
+    fn premium_scale(&self) -> f64 {
+        self.surface.carry().premium_scale(self.index)
+    }
+
+    fn exercise_tree(&self) -> &Arc<ExerciseTree> {
+        self.tree.get_or_init(|| {
+            Arc::new(TreeMarket::pricing_tree(
+                self.surface,
+                self.index,
+                self.min_tree_steps,
+                self.refine,
+            ))
+        })
+    }
+
+    // Terminal prices are shared across views. Always use contract units.
+    fn contract_price(
+        &self,
+        kind: OptionKind,
+        strike: f64,
+        tree: Option<&ExerciseTree>,
+    ) -> Result<ContractPrice> {
+        let (price, _) = self.price_legs(kind, PriceInput::ContractStrike(strike), tree)?;
+        Ok(ContractPrice::new(price))
+    }
+
     fn exercise_price(
         tree: &ExerciseTree,
         kind: OptionKind,
@@ -296,19 +296,6 @@ impl<'a> ContractPricer<'a> {
         non_negative("exercise value", floor)?;
         Ok(price.max(floor))
     }
-}
-
-/// Adjacent even and odd grids reduce lattice oscillation. Each pricer
-/// builds its own tree lazily, or borrows the corresponding terminal tree.
-struct CalendarGrid<'a> {
-    even: ContractPricer<'a>,
-    odd: ContractPricer<'a>,
-}
-
-#[derive(Clone, Copy)]
-enum CalendarResolution {
-    Refined,
-    Doubled,
 }
 
 /// Preserve the grid when repricing a leg to differentiate a calendar gap.
@@ -361,15 +348,6 @@ impl<'a> CalendarPricers<'a> {
             doubled: grid(2 * REFINED)?,
         })
     }
-
-    fn grid(&self, resolution: CalendarResolution) -> &CalendarGrid<'a> {
-        match resolution {
-            CalendarResolution::Refined => &self.refined,
-            CalendarResolution::Doubled => &self.doubled,
-        }
-    }
-
-    pub(crate) const DEFAULT_TOLERANCE: f64 = 1e-3;
 
     // Only deliveries contributing a comparison can set the premium scale.
     pub(crate) fn scale(carry: &CarryCurve) -> f64 {
@@ -439,22 +417,6 @@ impl<'a> CalendarPricers<'a> {
         self.price(CalendarResolution::Refined, kind, strike, cache)
     }
 
-    fn price(
-        &self,
-        resolution: CalendarResolution,
-        kind: OptionKind,
-        strike: f64,
-        mut cache: Option<&mut TerminalPrices>,
-    ) -> Result<CalendarPrice> {
-        let grid = self.grid(resolution);
-        let even = grid.even.audit_price(kind, strike, cache.as_deref_mut())?;
-        let odd = grid.odd.audit_price(kind, strike, cache)?;
-        Ok(CalendarPrice {
-            price: ContractPrice::new(even.value().midpoint(odd.value())),
-            resolution,
-        })
-    }
-
     /// Reprice over the observed inversion, using the actual change in
     /// contract units when the Black price bounds require a shorter step.
     pub(crate) fn slope(
@@ -491,6 +453,31 @@ impl<'a> CalendarPricers<'a> {
         }
         Ok(Some(slope))
     }
+
+    fn grid(&self, resolution: CalendarResolution) -> &CalendarGrid<'a> {
+        match resolution {
+            CalendarResolution::Refined => &self.refined,
+            CalendarResolution::Doubled => &self.doubled,
+        }
+    }
+
+    pub(crate) const DEFAULT_TOLERANCE: f64 = 1e-3;
+
+    fn price(
+        &self,
+        resolution: CalendarResolution,
+        kind: OptionKind,
+        strike: f64,
+        mut cache: Option<&mut TerminalPrices>,
+    ) -> Result<CalendarPrice> {
+        let grid = self.grid(resolution);
+        let even = grid.even.audit_price(kind, strike, cache.as_deref_mut())?;
+        let odd = grid.odd.audit_price(kind, strike, cache)?;
+        Ok(CalendarPrice {
+            price: ContractPrice::new(even.value().midpoint(odd.value())),
+            resolution,
+        })
+    }
 }
 
 #[derive(Debug)]
@@ -515,6 +502,19 @@ pub(crate) struct CalendarInversion {
     pub price_lo: f64,
     pub price_hi: f64,
     pub inversion: f64,
+}
+
+/// Adjacent even and odd grids reduce lattice oscillation. Each pricer
+/// builds its own tree lazily, or borrows the corresponding terminal tree.
+struct CalendarGrid<'a> {
+    even: ContractPricer<'a>,
+    odd: ContractPricer<'a>,
+}
+
+#[derive(Clone, Copy)]
+enum CalendarResolution {
+    Refined,
+    Doubled,
 }
 
 /// Compare American prices at fixed listed strikes, in contract units.
@@ -551,6 +551,7 @@ pub(crate) fn check_american_calendar(
             );
         }
     }
+
     for &pair in pairs {
         let (lo, hi) = (pair.earlier(), pair.later());
         let common: Vec<_> = listed[lo]
@@ -567,6 +568,7 @@ pub(crate) fn check_american_calendar(
             )?;
         }
     }
+
     report.passed = report
         .max_violation
         .map(|violation| violation <= report.tolerance);

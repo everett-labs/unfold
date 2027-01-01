@@ -40,6 +40,7 @@ pub(crate) fn black_otm_price_at_fixed_d1(z: f64, s: f64) -> f64 {
     if s == 0. {
         return 0.;
     }
+
     let k = s * (0.5 * s - z);
     // For closely spaced tails factor out phi(z) before differencing.
     // This also avoids subtracting rounded subnormal probabilities.
@@ -47,6 +48,7 @@ pub(crate) fn black_otm_price_at_fixed_d1(z: f64, s: f64) -> f64 {
     if s < 0.1 || a >= 4. {
         return norm_pdf(z) * mills_difference(a, s);
     }
+
     let scaled = 0.5 * (-0.5 * z * z).exp() * erfcx((s - z).abs() * FRAC_1_SQRT_2);
     if k >= 0. {
         norm_cdf(z) - scaled
@@ -54,32 +56,6 @@ pub(crate) fn black_otm_price_at_fixed_d1(z: f64, s: f64) -> f64 {
         scaled - norm_cdf(-z)
     } else {
         k.exp() - scaled - norm_cdf(-z)
-    }
-}
-
-struct BlackTerms {
-    d1: f64,
-    d2: f64,
-}
-
-impl BlackTerms {
-    #[inline]
-    fn new(k: f64, s: f64) -> Self {
-        let d1 = -k / s + 0.5 * s;
-        Self { d1, d2: d1 - s }
-    }
-
-    #[inline]
-    fn otm_price(&self, x: f64, side: OptionKind) -> f64 {
-        if x == 1. {
-            // CDF(d1) - CDF(-d1) loses the entire ATM premium when the
-            // standard deviation is smaller than machine precision.
-            return libm::erf(self.d1 * FRAC_1_SQRT_2);
-        }
-        match side {
-            OptionKind::Call => norm_cdf(self.d1) - x * norm_cdf(self.d2),
-            OptionKind::Put => x * norm_cdf(-self.d2) - norm_cdf(-self.d1),
-        }
     }
 }
 
@@ -100,6 +76,7 @@ pub(crate) fn normalized_vega_sigma(x: f64, w: f64, t: f64) -> f64 {
     if w <= MIN_VARIANCE || x <= 0.0 || t <= 0.0 {
         return 0.0;
     }
+
     let terms = BlackTerms::new(x.ln(), w.sqrt());
     t.sqrt() * norm_pdf(terms.d1)
 }
@@ -131,6 +108,7 @@ pub(crate) fn implied_s_from_normalized_call(x: f64, c: NormalizedCall) -> f64 {
     if !(x.is_finite() && c.is_finite()) || x <= 0.0 {
         return f64::NAN;
     }
+
     implied_s_from_time_value(x, c - (1.0 - x).max(0.0))
 }
 
@@ -145,6 +123,7 @@ pub(crate) fn implied_s_from_time_value(x: f64, target: f64) -> f64 {
     if (-1e-14..=0.0).contains(&target) {
         return 0.0;
     }
+
     if !(target > 0.0 && target < upper - INVERSION_MARGIN) {
         return f64::NAN;
     }
@@ -181,6 +160,7 @@ pub(crate) fn implied_s_from_time_value(x: f64, target: f64) -> f64 {
             .filter(|&next| next > lo && next < hi)
             .unwrap_or(0.5 * (lo + hi));
     }
+
     s
 }
 
@@ -213,6 +193,7 @@ pub(crate) fn implied_vol_from_normalized_call(x: f64, c: NormalizedCall, t: f64
     if t <= 0.0 {
         return f64::NAN;
     }
+
     implied_s_from_normalized_call(x, c) / t.sqrt()
 }
 
@@ -239,6 +220,7 @@ fn mills_difference(a: f64, s: f64) -> f64 {
         }
         return diff;
     }
+
     // Taylor coefficients from R' = a R - 1. Here -s/2 <= a < 4.
     let mut prev = norm_cdf(-a) / norm_pdf(a);
     let mut term = s * a.mul_add(prev, -1.);
@@ -248,6 +230,7 @@ fn mills_difference(a: f64, s: f64) -> f64 {
         (prev, term) = (term, next);
         sum += term;
     }
+
     -sum
 }
 
@@ -258,6 +241,7 @@ fn normalized_price(kind: OptionKind, x: f64, w: f64) -> f64 {
     if w <= MIN_VARIANCE || x <= 0.0 {
         return intrinsic;
     }
+
     let side = if x > 1.0 {
         OptionKind::Call
     } else if x < 1.0 {
@@ -372,6 +356,32 @@ impl GreekScale {
             theta: scaled_product(&[d, forward, -0.5, phi, iv], &[sqrt_t]) + carry,
             vanna: scaled_product(&[-phi, d2, m], &[iv]),
             volga: scaled_product(&[phi, d1, d2, d, forward, sqrt_t], &[iv]),
+        }
+    }
+}
+
+struct BlackTerms {
+    d1: f64,
+    d2: f64,
+}
+
+impl BlackTerms {
+    #[inline]
+    fn new(k: f64, s: f64) -> Self {
+        let d1 = -k / s + 0.5 * s;
+        Self { d1, d2: d1 - s }
+    }
+
+    #[inline]
+    fn otm_price(&self, x: f64, side: OptionKind) -> f64 {
+        if x == 1. {
+            // CDF(d1) - CDF(-d1) loses the entire ATM premium when the
+            // standard deviation is smaller than machine precision.
+            return libm::erf(self.d1 * FRAC_1_SQRT_2);
+        }
+        match side {
+            OptionKind::Call => norm_cdf(self.d1) - x * norm_cdf(self.d2),
+            OptionKind::Put => x * norm_cdf(-self.d2) - norm_cdf(-self.d1),
         }
     }
 }

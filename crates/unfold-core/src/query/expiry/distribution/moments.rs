@@ -100,24 +100,6 @@ impl<'a> Contraction<'a> {
         })
     }
 
-    fn power_sum(expiry: Expiry<'_>, s: f64, exp: impl Fn(f64) -> f64) -> Result<(f64, f64)> {
-        let mut total = 0.;
-        let mut sum = 0.;
-        for piece in expiry.pieces(Ratio::ZERO, Ratio::INFINITY) {
-            let mass = piece.checked_mass()?;
-            if mass > 0. {
-                let mean = match piece.shape {
-                    Shape::Power(k, _, log_b, _) => exp(s * log_b - (s / k).ln_1p()),
-                    _ => Segment::displayed(piece)
-                        .centered(Center::log(Ratio(1.)), |y| exp(s * y))?,
-                };
-                sum += mass * mean;
-            }
-            total += mass;
-        }
-        Ok((sum, total))
-    }
-
     // Integrate only the OTM side. Relative to the inverse strike the
     // absolute payoff is x |exp(s log(z / h(x))) - 1|.
     pub(in crate::query::expiry) fn time_value(self, x: Ratio) -> Result<f64> {
@@ -146,6 +128,24 @@ impl<'a> Contraction<'a> {
         }
         Ok(x.0 * (premium / self.total))
     }
+
+    fn power_sum(expiry: Expiry<'_>, s: f64, exp: impl Fn(f64) -> f64) -> Result<(f64, f64)> {
+        let mut total = 0.;
+        let mut sum = 0.;
+        for piece in expiry.pieces(Ratio::ZERO, Ratio::INFINITY) {
+            let mass = piece.checked_mass()?;
+            if mass > 0. {
+                let mean = match piece.shape {
+                    Shape::Power(k, _, log_b, _) => exp(s * log_b - (s / k).ln_1p()),
+                    _ => Segment::displayed(piece)
+                        .centered(Center::log(Ratio(1.)), |y| exp(s * y))?,
+                };
+                sum += mass * mean;
+            }
+            total += mass;
+        }
+        Ok((sum, total))
+    }
 }
 
 impl<'a> Distribution<'a> {
@@ -156,62 +156,6 @@ impl<'a> Distribution<'a> {
         }
         let (mean, ..) = self.first_pass()?;
         Ok(mean * self.scale())
-    }
-
-    fn known_mean(&self) -> Option<f64> {
-        match self.source {
-            Source::Mixture(_) => None,
-            Source::Contracted(_) => (self.condition.is_none()
-                && self.coordinate != Coordinate::LogMoneyness)
-                .then(|| self.scale()),
-        }
-    }
-
-    fn scale(&self) -> f64 {
-        if self.coordinate == Coordinate::Price {
-            self.source.forward()
-        } else {
-            1.
-        }
-    }
-
-    fn axis(&self) -> Axis {
-        match self.coordinate {
-            Coordinate::Price | Coordinate::Normalized => Axis::Linear,
-            Coordinate::LogMoneyness => Axis::Log,
-        }
-    }
-
-    fn first_pass(&self) -> Result<(f64, Center, f64)> {
-        let mut center = Center {
-            axis: self.axis(),
-            origin: Ratio::ZERO,
-            displacement: 0.,
-            unit: 1.,
-        };
-        let mut mass = 0.;
-        let mut sum = 0.;
-        self.for_each_segment(|weight, p| {
-            if weight == 0. {
-                return Ok(());
-            }
-            if mass == 0. {
-                center.origin = p.origin(center.axis);
-            }
-            mass += weight;
-            sum += weight * p.centered(center, |x| x)?;
-            Ok(())
-        })?;
-        center.displacement = sum / mass;
-        let origin = match center.axis {
-            Axis::Linear => center.origin.0,
-            Axis::Log => center.origin.0.ln(),
-        };
-        let mean = origin + center.displacement;
-        if !(mean * self.scale()).is_finite() {
-            bail!(UnfoldError::solver_failure("non-finite distribution mean"));
-        }
-        Ok((mean, center, mass))
     }
 
     /// Integrate about the mean to avoid subtracting nearly equal raw moments.
@@ -285,6 +229,62 @@ impl<'a> Distribution<'a> {
                 self.blended_mode(lo, hi, weight)
             }
         }
+    }
+
+    fn known_mean(&self) -> Option<f64> {
+        match self.source {
+            Source::Mixture(_) => None,
+            Source::Contracted(_) => (self.condition.is_none()
+                && self.coordinate != Coordinate::LogMoneyness)
+                .then(|| self.scale()),
+        }
+    }
+
+    fn scale(&self) -> f64 {
+        if self.coordinate == Coordinate::Price {
+            self.source.forward()
+        } else {
+            1.
+        }
+    }
+
+    fn axis(&self) -> Axis {
+        match self.coordinate {
+            Coordinate::Price | Coordinate::Normalized => Axis::Linear,
+            Coordinate::LogMoneyness => Axis::Log,
+        }
+    }
+
+    fn first_pass(&self) -> Result<(f64, Center, f64)> {
+        let mut center = Center {
+            axis: self.axis(),
+            origin: Ratio::ZERO,
+            displacement: 0.,
+            unit: 1.,
+        };
+        let mut mass = 0.;
+        let mut sum = 0.;
+        self.for_each_segment(|weight, p| {
+            if weight == 0. {
+                return Ok(());
+            }
+            if mass == 0. {
+                center.origin = p.origin(center.axis);
+            }
+            mass += weight;
+            sum += weight * p.centered(center, |x| x)?;
+            Ok(())
+        })?;
+        center.displacement = sum / mass;
+        let origin = match center.axis {
+            Axis::Linear => center.origin.0,
+            Axis::Log => center.origin.0.ln(),
+        };
+        let mean = origin + center.displacement;
+        if !(mean * self.scale()).is_finite() {
+            bail!(UnfoldError::solver_failure("non-finite distribution mean"));
+        }
+        Ok((mean, center, mass))
     }
 
     // Only relative heights matter. On short linear intervals divide by
@@ -597,6 +597,7 @@ fn blended_mode_slopes(
     if let Some(direction) = affine {
         return ModeSlopes::new([direction; 2]);
     }
+
     match (l.shape, r.shape) {
         // The density is convex in log strike. Opposing powers
         // can have a minimum, but never an interior maximum.
@@ -1053,6 +1054,7 @@ fn visit_stationary_points(
         }
         _ => {}
     }
+
     // Follow the signs on either side of a zero cut. Only a transition
     // from rising to falling gives a maximum. Outside the two exponential
     // peaks the component slopes agree, even if both underflow.
@@ -1100,6 +1102,7 @@ fn visit_stationary_points(
             }
         }
     }
+
     slopes
 }
 
@@ -1110,11 +1113,13 @@ fn crossing(mut a: f64, mut b: f64, f: impl Fn(f64) -> f64) -> Option<[f64; 2]> 
     if a >= b {
         return None;
     }
+
     let (left, right) = (f(a), f(b));
     let sign = left > 0.;
     if left == 0. || right == 0. || sign == (right > 0.) {
         return None;
     }
+
     while b.to_bits() - a.to_bits() > 1 {
         let mid = f64::from_bits((a.to_bits() + b.to_bits()) / 2);
         let value = f(mid);
@@ -1127,6 +1132,7 @@ fn crossing(mut a: f64, mut b: f64, f: impl Fn(f64) -> f64) -> Option<[f64; 2]> 
             b = mid;
         }
     }
+
     Some([a, b])
 }
 

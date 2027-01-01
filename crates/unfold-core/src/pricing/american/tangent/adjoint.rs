@@ -38,19 +38,6 @@ use crate::pricing::american::tangent::TangentStep;
 use crate::support::error::Result;
 use crate::support::error::UnfoldError;
 
-enum Decision {
-    Continue,
-    Exercise,
-    Event(usize),
-}
-
-struct Visit {
-    spot: f64,
-    american: f64,
-    european: f64,
-    decision: Decision,
-}
-
 pub(super) struct Trace {
     // Appended in rollback order, starting with the longest row.
     visits: Vec<Visit>,
@@ -59,19 +46,6 @@ pub(super) struct Trace {
     down: f64,
     drift_bound: bool,
     exercised: bool,
-}
-
-#[derive(Clone, Copy, Default)]
-struct State {
-    american: f64,
-    european: f64,
-}
-
-#[derive(Clone, Copy, Default)]
-struct Sensitivity {
-    discount: f64,
-    growth: f64,
-    cash: f64,
 }
 
 impl Trace {
@@ -292,53 +266,6 @@ impl Original {
     }
 }
 
-struct Knot {
-    discount: f64,
-    forward: f64,
-    unfloored_prepaid: Option<f64>,
-    published: bool,
-}
-
-// The derivatives of log(raw forward) at one interpolation point.
-struct Raw {
-    span: Span,
-    prepaid: f64,
-    net: f64,
-    discount_active: bool,
-}
-
-impl Raw {
-    fn new(schedule: &SpotSchedule<'_>, time: f64, discount: f64) -> Self {
-        let prepaid = schedule.schedule.prepaid_with_dividends(time);
-        let net = prepaid - schedule.escrow.value;
-        // Jet::max keeps the raw forward on equality with the escrow floor.
-        let active = net / discount.max(MIN_SCALE) >= schedule.spot.value * MIN_ESCROW_RATIO;
-        Self {
-            span: Span::new(schedule, time),
-            prepaid,
-            net: if active { net } else { 0. },
-            discount_active: discount >= MIN_SCALE,
-        }
-    }
-
-    fn project(&self, weight: f64, bars: &mut CurveBars) {
-        if self.net > 0. {
-            let scale = weight / self.net;
-            self.span.add(&mut bars.prepaid, self.prepaid * scale);
-            bars.escrow -= scale;
-            if self.discount_active {
-                self.span.add(&mut bars.discount, -weight);
-            }
-        }
-    }
-}
-
-struct CurveBars {
-    discount: Vec<f64>,
-    prepaid: Vec<f64>,
-    escrow: f64,
-}
-
 pub(super) struct Point {
     time: f64,
     raw: Raw,
@@ -366,15 +293,6 @@ impl Point {
             event,
         }
     }
-}
-
-// A regular interval and its off-grid events share their starting point.
-// Slopes are with respect to the log of the end / start ratio.
-struct Link {
-    start: usize,
-    end: usize,
-    discount: f64,
-    growth: f64,
 }
 
 pub(super) struct SpotAdjoint {
@@ -580,4 +498,78 @@ impl SpotAdjoint {
         }
         earlier
     }
+}
+enum Decision {
+    Continue,
+    Exercise,
+    Event(usize),
+}
+struct Visit {
+    spot: f64,
+    american: f64,
+    european: f64,
+    decision: Decision,
+}
+#[derive(Clone, Copy, Default)]
+struct State {
+    american: f64,
+    european: f64,
+}
+#[derive(Clone, Copy, Default)]
+struct Sensitivity {
+    discount: f64,
+    growth: f64,
+    cash: f64,
+}
+struct Knot {
+    discount: f64,
+    forward: f64,
+    unfloored_prepaid: Option<f64>,
+    published: bool,
+}
+// The derivatives of log(raw forward) at one interpolation point.
+struct Raw {
+    span: Span,
+    prepaid: f64,
+    net: f64,
+    discount_active: bool,
+}
+
+impl Raw {
+    fn new(schedule: &SpotSchedule<'_>, time: f64, discount: f64) -> Self {
+        let prepaid = schedule.schedule.prepaid_with_dividends(time);
+        let net = prepaid - schedule.escrow.value;
+        // Jet::max keeps the raw forward on equality with the escrow floor.
+        let active = net / discount.max(MIN_SCALE) >= schedule.spot.value * MIN_ESCROW_RATIO;
+        Self {
+            span: Span::new(schedule, time),
+            prepaid,
+            net: if active { net } else { 0. },
+            discount_active: discount >= MIN_SCALE,
+        }
+    }
+
+    fn project(&self, weight: f64, bars: &mut CurveBars) {
+        if self.net > 0. {
+            let scale = weight / self.net;
+            self.span.add(&mut bars.prepaid, self.prepaid * scale);
+            bars.escrow -= scale;
+            if self.discount_active {
+                self.span.add(&mut bars.discount, -weight);
+            }
+        }
+    }
+}
+struct CurveBars {
+    discount: Vec<f64>,
+    prepaid: Vec<f64>,
+    escrow: f64,
+}
+// A regular interval and its off-grid events share their starting point.
+// Slopes are with respect to the log of the end / start ratio.
+struct Link {
+    start: usize,
+    end: usize,
+    discount: f64,
+    growth: f64,
 }

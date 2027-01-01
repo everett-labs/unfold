@@ -185,6 +185,7 @@ fn refine(v: &mut [f64], r: f64) {
             fine[2 * j + 1] = raw.max(l.min(h)).min(hi);
         }
     }
+
     v[..=FINE].copy_from_slice(&fine);
 }
 
@@ -200,6 +201,34 @@ impl TerminalKnot {
 }
 
 impl Lattice {
+    /// Black–Scholes over the last calendar interval, with volatility
+    /// rescaled to spend exactly one step's variance.
+    #[inline]
+    pub(super) fn last_continuation(
+        &self,
+        kind: OptionKind,
+        strike: f64,
+        spot: f64,
+        sigma: f64,
+    ) -> f64 {
+        let dt = self.last_dt;
+        let r = self.last_rate;
+        let q = self.last_yield;
+        let discount = (-r * dt).exp();
+        let yield_discount = (-q * dt).exp();
+        let s = sigma * dt.sqrt();
+        let d1 = ((spot / strike).ln() + (r - q) * dt) / s + 0.5 * s;
+        let d2 = d1 - s;
+        match kind {
+            OptionKind::Call => {
+                spot * yield_discount * norm_cdf(d1) - strike * discount * norm_cdf(d2)
+            }
+            OptionKind::Put => {
+                strike * discount * norm_cdf(-d2) - spot * yield_discount * norm_cdf(-d1)
+            }
+        }
+    }
+
     // Exercising at a listed expiry is available only to the American leg.
     fn with_terminal_exercise(
         &self,
@@ -349,34 +378,6 @@ impl Lattice {
         TreePrices {
             american: american[0],
             european: european[0],
-        }
-    }
-
-    /// Black–Scholes over the last calendar interval, with volatility
-    /// rescaled to spend exactly one step's variance.
-    #[inline]
-    pub(super) fn last_continuation(
-        &self,
-        kind: OptionKind,
-        strike: f64,
-        spot: f64,
-        sigma: f64,
-    ) -> f64 {
-        let dt = self.last_dt;
-        let r = self.last_rate;
-        let q = self.last_yield;
-        let discount = (-r * dt).exp();
-        let yield_discount = (-q * dt).exp();
-        let s = sigma * dt.sqrt();
-        let d1 = ((spot / strike).ln() + (r - q) * dt) / s + 0.5 * s;
-        let d2 = d1 - s;
-        match kind {
-            OptionKind::Call => {
-                spot * yield_discount * norm_cdf(d1) - strike * discount * norm_cdf(d2)
-            }
-            OptionKind::Put => {
-                strike * discount * norm_cdf(-d2) - spot * yield_discount * norm_cdf(-d1)
-            }
         }
     }
 }

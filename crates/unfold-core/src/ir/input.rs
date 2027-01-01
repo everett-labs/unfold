@@ -43,6 +43,7 @@ where
     if (*value).into().is_some_and(|x| !x.is_finite()) {
         return Err(S::Error::custom("non-finite floating-point value"));
     }
+
     value.serialize(serializer)
 }
 
@@ -167,17 +168,6 @@ pub struct Quote {
 }
 
 impl Quote {
-    fn new(kind: OptionKind, strike: f64, bid: Option<f64>, ask: Option<f64>) -> Self {
-        Self {
-            strike,
-            kind,
-            bid,
-            ask,
-            tick: None,
-            label: None,
-        }
-    }
-
     /// Quote both bid and ask for a call.
     pub fn call(strike: f64, bid: f64, ask: f64) -> Self {
         Self::new(OptionKind::Call, strike, Some(bid), Some(ask))
@@ -201,6 +191,17 @@ impl Quote {
     /// Whether this contract has both prices. Use [`OptionChain::validate`] to check their values.
     pub fn has_bid_and_ask(&self) -> bool {
         self.bid.is_some() && self.ask.is_some()
+    }
+
+    fn new(kind: OptionKind, strike: f64, bid: Option<f64>, ask: Option<f64>) -> Self {
+        Self {
+            strike,
+            kind,
+            bid,
+            ask,
+            tick: None,
+            label: None,
+        }
     }
 }
 

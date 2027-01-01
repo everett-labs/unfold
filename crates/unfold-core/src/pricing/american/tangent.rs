@@ -89,6 +89,12 @@ impl ExerciseGradient {
     }
 }
 
+pub(crate) struct Tangent {
+    tree: ExerciseTree,
+    underlying: Underlying,
+    lattice: Option<TangentLattice>,
+}
+
 #[derive(Clone, Copy, Default)]
 struct Jet {
     value: f64,
@@ -263,12 +269,6 @@ impl ExerciseTree {
         }
         price
     }
-}
-
-pub(crate) struct Tangent {
-    tree: ExerciseTree,
-    underlying: Underlying,
-    lattice: Option<TangentLattice>,
 }
 
 enum Underlying {

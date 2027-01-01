@@ -42,25 +42,6 @@ pub(super) struct Query(Operation);
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
-enum Operation {
-    Pricing(Settings, PriceQuery),
-    Iv(f64),
-    IvSmoothed(f64),
-    TotalVariance(f64),
-    Smile(SmileOp),
-    ModelFreeVariance,
-    ModelFreeVarianceIn(Option<f64>, Option<f64>),
-    Distribution(Coordinate, Option<Restriction>, Probability),
-    Condition(Coordinate, Option<Restriction>, Option<f64>, Option<f64>),
-    Evaluate {
-        strikes: Vec<f64>,
-        fields: Vec<String>,
-        basis: Option<String>,
-    },
-}
-
-#[derive(Deserialize)]
-#[serde(rename_all = "camelCase")]
 pub(super) enum InterpolatedOperation {
     Summary,
     EuropeanPrice(OptionKind, f64),
@@ -113,12 +94,6 @@ macro_rules! dispatch_smile {
     };
 }
 
-#[derive(Serialize)]
-struct InterpolatedSummary<'a> {
-    delivery: Option<&'a str>,
-    carry: CarryPoint,
-}
-
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub(super) enum Probability {
@@ -135,6 +110,31 @@ pub(super) enum Probability {
     ProbBetween(f64, f64),
     QuotedMass,
     Quantile(f64),
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+enum Operation {
+    Pricing(Settings, PriceQuery),
+    Iv(f64),
+    IvSmoothed(f64),
+    TotalVariance(f64),
+    Smile(SmileOp),
+    ModelFreeVariance,
+    ModelFreeVarianceIn(Option<f64>, Option<f64>),
+    Distribution(Coordinate, Option<Restriction>, Probability),
+    Condition(Coordinate, Option<Restriction>, Option<f64>, Option<f64>),
+    Evaluate {
+        strikes: Vec<f64>,
+        fields: Vec<String>,
+        basis: Option<String>,
+    },
+}
+
+#[derive(Serialize)]
+struct InterpolatedSummary<'a> {
+    delivery: Option<&'a str>,
+    carry: CarryPoint,
 }
 
 #[derive(Clone, Copy, Deserialize, PartialEq)]

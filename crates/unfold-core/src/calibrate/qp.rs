@@ -52,6 +52,7 @@ impl Row {
     pub(super) fn has_terms(&self) -> bool {
         !self.terms.is_empty()
     }
+
     /// Append a scaled column without allocating a temporary row for each knot.
     pub(super) fn add_scaled(&mut self, column: &Self, slope: f64) {
         // A mandatory step can move the price even without a free variable.
@@ -65,12 +66,14 @@ impl Row {
         self.terms
             .extend(column.terms.iter().map(|&(i, v)| (i, v * slope)));
     }
+
     pub(super) fn constant(value: f64) -> Self {
         Self {
             const_term: value,
             ..Self::default()
         }
     }
+
     pub(super) fn fixed_step(value: f64) -> Self {
         Self {
             const_term: value,
@@ -78,12 +81,14 @@ impl Row {
             terms: vec![],
         }
     }
+
     pub(super) fn var(index: usize) -> Self {
         Self {
             terms: vec![(index, 1.)],
             ..Self::default()
         }
     }
+
     // Derivatives and put parity reuse variables. Combine like terms
     // before the outer product so a cancelled term leaves no matrix entry.
     pub(super) fn canonical(mut self) -> Self {
@@ -98,6 +103,17 @@ impl Row {
         self.terms.retain(|&(_, v)| v != 0.);
         self
     }
+
+    pub(super) fn eval(&self, x: &[f64]) -> f64 {
+        self.terms
+            .iter()
+            .fold(self.const_term, |sum, &(j, v)| sum + v * x[j])
+    }
+
+    pub(super) fn constant_term(&self) -> f64 {
+        self.const_term
+    }
+
     // Reused price directions usually arrive sorted and unique. Other
     // callers (notably parity epigraphs) may still supply repeated terms.
     fn canonical_terms(&self) -> Cow<'_, [(usize, f64)]> {
@@ -107,20 +123,14 @@ impl Row {
             Cow::Owned(self.clone().canonical().terms)
         }
     }
+
     fn norm(&self) -> f64 {
         self.terms.iter().map(|(_, v)| v.abs()).fold(0., f64::max)
     }
+
     fn solver_scale(&self) -> f64 {
         let rhs = self.const_term.abs().max(1.);
         rhs.max(self.norm() / COEFFICIENT_LIMIT).recip()
-    }
-    pub(super) fn eval(&self, x: &[f64]) -> f64 {
-        self.terms
-            .iter()
-            .fold(self.const_term, |sum, &(j, v)| sum + v * x[j])
-    }
-    pub(super) fn constant_term(&self) -> f64 {
-        self.const_term
     }
 }
 
@@ -151,126 +161,6 @@ impl Mul<f64> for Row {
     }
 }
 
-#[derive(Default, Clone)]
-struct Entries {
-    rows: Vec<usize>,
-    cols: Vec<usize>,
-    values: Vec<f64>,
-}
-impl Entries {
-    fn push(&mut self, i: usize, j: usize, v: f64) {
-        if v != 0. {
-            self.rows.push(i);
-            self.cols.push(j);
-            self.values.push(v);
-        }
-    }
-    // Bucket constraint coefficients by column, then sort distinct rows.
-    fn matrix(&self, m: usize, n: usize) -> CscMatrix<f64> {
-        let mut offsets = vec![0usize; n + 1];
-        for &j in &self.cols {
-            offsets[j] += 1;
-        }
-        let mut next = 0;
-        for count in &mut offsets {
-            let len = *count;
-            *count = next;
-            next += len;
-        }
-        let mut entries = vec![(0, 0.); next];
-        for ((&i, &j), &v) in self.rows.iter().zip(&self.cols).zip(&self.values) {
-            entries[offsets[j]] = (i, v);
-            offsets[j] += 1;
-        }
-        let mut rows = Vec::new();
-        let mut values = Vec::new();
-        let mut sums = vec![None; m];
-        let mut start = 0;
-        for end in &mut offsets[..n] {
-            let first = rows.len();
-            for &(i, v) in &entries[start..*end] {
-                if sums[i].is_none() {
-                    rows.push(i);
-                }
-                *sums[i].get_or_insert(0.) += v;
-            }
-            rows[first..].sort_unstable();
-            // Compact the sorted column in place after exact cancellation.
-            for k in first..rows.len() {
-                let i = rows[k];
-                if let Some(v) = sums[i].take() {
-                    if v != 0. {
-                        rows[values.len()] = i;
-                        values.push(v);
-                    }
-                }
-            }
-            rows.truncate(values.len());
-            start = *end;
-            *end = first;
-        }
-        offsets[n] = rows.len();
-        CscMatrix::new(m, n, offsets, rows, values)
-    }
-}
-
-// Each upper-triangular column owns one slot per touched row. A quote
-// visits rows in order, so the dense carry block needs only a linear walk.
-// Sparse spline and epigraph columns need no storage for intervening zeros.
-#[derive(Default, Clone)]
-struct Hessian {
-    columns: Vec<Vec<(usize, f64)>>,
-}
-
-impl Hessian {
-    fn add_column(&mut self, j: usize, terms: &[(usize, f64)], scale: f64) {
-        let column = &mut self.columns[j];
-        let mut next = 0;
-        for &(i, a) in terms {
-            debug_assert!(i <= j);
-            let value = scale * a;
-            if value == 0. {
-                continue;
-            }
-            if next < column.len() && column[next].0 < i {
-                next += column[next..].partition_point(|&(row, _)| row < i);
-            }
-            if next < column.len() && column[next].0 == i {
-                column[next].1 += value;
-            } else {
-                column.insert(next, (i, value));
-            }
-            next += 1;
-        }
-    }
-
-    fn entries(&self) -> impl Iterator<Item = (usize, usize, f64)> + '_ {
-        self.columns
-            .iter()
-            .enumerate()
-            .flat_map(|(j, column)| column.iter().map(move |&(i, v)| (i, j, v)))
-    }
-
-    fn matrix(&self) -> CscMatrix<f64> {
-        let n = self.columns.len();
-        let nnz = self.columns.iter().map(Vec::len).sum();
-        let mut offsets = Vec::with_capacity(n + 1);
-        let mut rows = Vec::with_capacity(nnz);
-        let mut values = Vec::with_capacity(nnz);
-        for column in &self.columns {
-            offsets.push(rows.len());
-            for &(i, v) in column {
-                if v != 0. {
-                    rows.push(i);
-                    values.push(v);
-                }
-            }
-        }
-        offsets.push(rows.len());
-        CscMatrix::new(n, n, offsets, rows, values)
-    }
-}
-
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum SolveMode {
     Standard,
@@ -295,19 +185,19 @@ impl PredictorPolicy {
         }
     }
 
-    fn fallback(self, failure: SolveOutcome) -> Self {
-        if self == Self::Enabled && matches!(failure, SolveOutcome::PredictorCap) {
-            Self::RecoveringFromCap
-        } else {
-            Self::StandardOnly
-        }
-    }
-
     pub(super) fn next_program(self, end: Self, accepted: bool) -> Self {
         if accepted && self == Self::RecoveringFromCap && end == self {
             Self::ReArmed
         } else {
             end
+        }
+    }
+
+    fn fallback(self, failure: SolveOutcome) -> Self {
+        if self == Self::Enabled && matches!(failure, SolveOutcome::PredictorCap) {
+            Self::RecoveringFromCap
+        } else {
+            Self::StandardOnly
         }
     }
 }
@@ -345,6 +235,7 @@ impl Qp {
                 + h.iter().map(|&(i, j, v)| v * x[i] * x[j]).sum::<f64>()
         }
     }
+
     // Density wing slacks use absolute coordinates even when spline
     // controls are increments. Subtract the old positive-part cost.
     pub(super) fn wing_penalty(&mut self, excess: Row, weight: f64) {
@@ -357,9 +248,11 @@ impl Qp {
         self.slack_le(excess, u.clone());
         self.penalty(u, weight);
     }
+
     pub(super) fn wing_slacks(&self) -> Vec<(usize, Row)> {
         self.wing_slacks.clone()
     }
+
     /// Largest step multiplier `alpha >= 1` for which `alpha * x` preserves
     /// every physical inequality (plus any advisory inequality satisfied at `x`)
     /// within solver feasibility tolerance.
@@ -382,65 +275,41 @@ impl Qp {
         }
         max_alpha.max(1.)
     }
-    #[cfg(test)]
-    pub(super) fn eval_objective(&self, x: &[f64]) -> f64 {
-        let linear: f64 = self.linear.iter().zip(x).map(|(a, b)| a * b).sum();
-        let quad: f64 = self
-            .hessian
-            .entries()
-            .map(|(i, j, v)| (if i == j { 0.5 * v } else { v }) * x[i] * x[j])
-            .sum();
-        linear + quad
-    }
 
     pub(super) fn num_vars(&self) -> usize {
         self.linear.len()
     }
+
     pub(super) fn tag_vars(&mut self, start: usize, input_index: usize) {
         self.var_expiry.resize(self.num_vars(), None);
         self.var_expiry[start..].fill(Some(input_index));
     }
-    fn owner(&self, j: usize) -> Option<usize> {
-        self.var_expiry.get(j).copied().flatten()
-    }
-    fn row_owner(&self, row: &Row) -> Option<usize> {
-        let mut owners = row.terms.iter().map(|&(j, _)| self.owner(j));
-        let first = owners.next()??;
-        owners.all(|owner| owner == Some(first)).then_some(first)
-    }
-    // Pending quote losses can be expanded after all expiry blocks are built.
-    fn loss_vars(&mut self, row: &Row) -> (Row, Row) {
-        let start = self.num_vars();
-        let vars = (self.var(), self.var());
-        if let Some(owner) = self.row_owner(row) {
-            self.tag_vars(start, owner);
-        }
-        vars
-    }
+
     pub(super) fn var(&mut self) -> Row {
         self.hessian.columns.push(Vec::new());
         self.reference_gradient.push(0.);
         self.linear.push(0.);
         Row::var(self.linear.len() - 1)
     }
-    fn slack_le(&mut self, l: Row, r: Row) {
-        self.inequalities.push((l - r).canonical());
-    }
+
     // Normalize the gap before both solver scaling and the extrapolation
     // feasibility check, whose tolerances are independent of price units.
     pub(super) fn le_in_ticks(&mut self, l: Row, r: Row, tick: f64) {
         self.le((l - r) * tick.recip(), Row::default());
     }
+
     pub(super) fn le(&mut self, l: Row, r: Row) {
         self.physical_inequalities.push(self.inequalities.len());
         self.inequalities.push((l - r).canonical());
     }
+
     /// Advisory inequality (`l <= r`) that is enforced whenever compatible
     /// with the hard no-arbitrage constraints, and dropped automatically if
     /// Clarabel certifies primal infeasibility.
     pub(super) fn advisory_le(&mut self, l: Row, r: Row) {
         self.advisory.push((l - r).canonical());
     }
+
     // A fine-tick quote can dwarf both wing prices and curvature on
     // wide intervals. Give each shape row at least the sensitivity of
     // one price in ticks, preserving stronger narrow-interval rows.
@@ -455,6 +324,7 @@ impl Qp {
         self.physical_inequalities.push(self.inequalities.len());
         self.inequalities.push(row * -scale);
     }
+
     pub(super) fn directional_derivative(&self, x: &[f64]) -> f64 {
         self.fixed_slope
             + self
@@ -465,25 +335,12 @@ impl Qp {
                 .sum::<f64>()
     }
 
-    fn add_slope(&mut self, row: &Row, slope: f64) {
-        if slope != 0. {
-            self.fixed_slope -= slope * row.reference_delta;
-            for &(j, v) in &row.terms {
-                self.reference_gradient[j] += slope * v;
-            }
-        }
-    }
-
     pub(super) fn cost(&mut self, row: &Row, w: f64) {
         self.add_slope(row, w);
         self.reference_cost += w * row.reference_delta;
         self.add_linear_terms(row, w);
     }
-    fn add_linear_terms(&mut self, row: &Row, w: f64) {
-        for &(j, v) in &row.terms {
-            self.linear[j] += v * w;
-        }
-    }
+
     pub(super) fn penalty(&mut self, row: Row, w: f64) {
         self.penalty_with_damping(&row.canonical(), 0., w, 0.);
     }
@@ -508,9 +365,11 @@ impl Qp {
             self.hessian.add_column(j, &terms[..=end], 2. * weight * b);
         }
     }
+
     pub(super) fn expand(&mut self, r: &Row, w: f64) {
         self.expand_clipped(r, w, 1.);
     }
+
     // Extend w*r²/2 to min_t w*((r-t)²/2 + clip*|t|) in the original
     // residual units so a small clip never inflates the slack variables.
     pub(super) fn expand_clipped(&mut self, r: &Row, w: f64, clip: f64) {
@@ -528,6 +387,7 @@ impl Qp {
         self.slack_le(t * -1., v.clone());
         self.add_linear_terms(&v, w * clip);
     }
+
     pub(super) fn hinge(&mut self, r: Row, w: f64) {
         self.add_slope(&r, w * (r.const_term + r.reference_delta).clamp(0., 1.));
         let (u, v) = self.loss_vars(&r);
@@ -535,63 +395,6 @@ impl Qp {
         self.slack_le(Row::default(), v.clone());
         self.penalty(u, w / 2.);
         self.add_linear_terms(&v, w);
-    }
-
-    #[cold]
-    fn nonfinite_error(&self, a: &Entries, rhs: &[f64], include_advisory: bool) -> UnfoldError {
-        fn invalid(values: &[f64]) -> impl Iterator<Item = usize> + '_ {
-            values
-                .iter()
-                .enumerate()
-                .filter_map(|(i, v)| (!v.is_finite()).then_some(i))
-        }
-        let h = &self.hessian;
-        let row_at = |i: usize| {
-            self.inequalities
-                .get(i)
-                .or_else(|| include_advisory.then(|| &self.advisory[i - self.inequalities.len()]))
-        };
-        let vars = h
-            .entries()
-            .filter(|&(_, _, v)| !v.is_finite())
-            .flat_map(|(i, j, _)| [i, j])
-            .chain(invalid(&self.linear))
-            .chain(invalid(&a.values).map(|k| a.cols[k]))
-            .chain(
-                invalid(rhs)
-                    .filter_map(row_at)
-                    .flat_map(|row| row.terms.iter().map(|&(j, _)| j)),
-            );
-        UnfoldError::solver_failure("non-finite spline QP data")
-            .with_expiry_indices(vars.filter_map(|j| self.owner(j)))
-    }
-
-    fn check_coordinates(&self, x: &[f64]) -> Result<()> {
-        if x.iter().any(|v| !v.is_finite()) {
-            let invalid = (0..x.len()).filter(|&j| !x[j].is_finite());
-            let owners = invalid.filter_map(|j| self.owner(j));
-            bail!(UnfoldError::solver_failure("nonfinite coordinates").with_expiry_indices(owners));
-        }
-        Ok(())
-    }
-
-    // Solve for the correction d in x = origin + d. Near an active
-    // price bound its RHS is now the residual, even when the pilot was
-    // far from intrinsic. The Hessian stays fixed and q becomes q + P x.
-    fn centered(&self, origin: &[f64]) -> Result<Self> {
-        self.check_coordinates(origin)?;
-        let mut qp = self.clone();
-        let h = &self.hessian;
-        for (i, j, v) in h.entries() {
-            qp.linear[i] += v * origin[j];
-            if i != j {
-                qp.linear[j] += v * origin[i];
-            }
-        }
-        for row in qp.inequalities.iter_mut().chain(&mut qp.advisory) {
-            row.const_term = row.eval(origin);
-        }
-        Ok(qp)
     }
 
     // For joint solves only, retry a failed predictor with the standard
@@ -680,6 +483,102 @@ impl Qp {
     pub(super) fn solve(&self, tol: f64) -> Result<(Vec<f64>, SolverStatus)> {
         self.attempt(tol, SolveMode::Standard)
             .map_err(SolveOutcome::into_err)
+    }
+
+    fn owner(&self, j: usize) -> Option<usize> {
+        self.var_expiry.get(j).copied().flatten()
+    }
+
+    fn row_owner(&self, row: &Row) -> Option<usize> {
+        let mut owners = row.terms.iter().map(|&(j, _)| self.owner(j));
+        let first = owners.next()??;
+        owners.all(|owner| owner == Some(first)).then_some(first)
+    }
+
+    // Pending quote losses can be expanded after all expiry blocks are built.
+    fn loss_vars(&mut self, row: &Row) -> (Row, Row) {
+        let start = self.num_vars();
+        let vars = (self.var(), self.var());
+        if let Some(owner) = self.row_owner(row) {
+            self.tag_vars(start, owner);
+        }
+        vars
+    }
+
+    fn slack_le(&mut self, l: Row, r: Row) {
+        self.inequalities.push((l - r).canonical());
+    }
+
+    fn add_slope(&mut self, row: &Row, slope: f64) {
+        if slope != 0. {
+            self.fixed_slope -= slope * row.reference_delta;
+            for &(j, v) in &row.terms {
+                self.reference_gradient[j] += slope * v;
+            }
+        }
+    }
+
+    fn add_linear_terms(&mut self, row: &Row, w: f64) {
+        for &(j, v) in &row.terms {
+            self.linear[j] += v * w;
+        }
+    }
+
+    #[cold]
+    fn nonfinite_error(&self, a: &Entries, rhs: &[f64], include_advisory: bool) -> UnfoldError {
+        fn invalid(values: &[f64]) -> impl Iterator<Item = usize> + '_ {
+            values
+                .iter()
+                .enumerate()
+                .filter_map(|(i, v)| (!v.is_finite()).then_some(i))
+        }
+        let h = &self.hessian;
+        let row_at = |i: usize| {
+            self.inequalities
+                .get(i)
+                .or_else(|| include_advisory.then(|| &self.advisory[i - self.inequalities.len()]))
+        };
+        let vars = h
+            .entries()
+            .filter(|&(_, _, v)| !v.is_finite())
+            .flat_map(|(i, j, _)| [i, j])
+            .chain(invalid(&self.linear))
+            .chain(invalid(&a.values).map(|k| a.cols[k]))
+            .chain(
+                invalid(rhs)
+                    .filter_map(row_at)
+                    .flat_map(|row| row.terms.iter().map(|&(j, _)| j)),
+            );
+        UnfoldError::solver_failure("non-finite spline QP data")
+            .with_expiry_indices(vars.filter_map(|j| self.owner(j)))
+    }
+
+    fn check_coordinates(&self, x: &[f64]) -> Result<()> {
+        if x.iter().any(|v| !v.is_finite()) {
+            let invalid = (0..x.len()).filter(|&j| !x[j].is_finite());
+            let owners = invalid.filter_map(|j| self.owner(j));
+            bail!(UnfoldError::solver_failure("nonfinite coordinates").with_expiry_indices(owners));
+        }
+        Ok(())
+    }
+
+    // Solve for the correction d in x = origin + d. Near an active
+    // price bound its RHS is now the residual, even when the pilot was
+    // far from intrinsic. The Hessian stays fixed and q becomes q + P x.
+    fn centered(&self, origin: &[f64]) -> Result<Self> {
+        self.check_coordinates(origin)?;
+        let mut qp = self.clone();
+        let h = &self.hessian;
+        for (i, j, v) in h.entries() {
+            qp.linear[i] += v * origin[j];
+            if i != j {
+                qp.linear[j] += v * origin[i];
+            }
+        }
+        for row in qp.inequalities.iter_mut().chain(&mut qp.advisory) {
+            row.const_term = row.eval(origin);
+        }
+        Ok(qp)
     }
 
     fn attempt(
@@ -794,6 +693,138 @@ impl Qp {
             Err(err) => Err(SolveOutcome::Other(err)),
         }
     }
+
+    #[cfg(test)]
+    pub(super) fn eval_objective(&self, x: &[f64]) -> f64 {
+        let linear: f64 = self.linear.iter().zip(x).map(|(a, b)| a * b).sum();
+        let quad: f64 = self
+            .hessian
+            .entries()
+            .map(|(i, j, v)| (if i == j { 0.5 * v } else { v }) * x[i] * x[j])
+            .sum();
+        linear + quad
+    }
+}
+
+#[derive(Default, Clone)]
+struct Entries {
+    rows: Vec<usize>,
+    cols: Vec<usize>,
+    values: Vec<f64>,
+}
+impl Entries {
+    fn push(&mut self, i: usize, j: usize, v: f64) {
+        if v != 0. {
+            self.rows.push(i);
+            self.cols.push(j);
+            self.values.push(v);
+        }
+    }
+
+    // Bucket constraint coefficients by column, then sort distinct rows.
+    fn matrix(&self, m: usize, n: usize) -> CscMatrix<f64> {
+        let mut offsets = vec![0usize; n + 1];
+        for &j in &self.cols {
+            offsets[j] += 1;
+        }
+        let mut next = 0;
+        for count in &mut offsets {
+            let len = *count;
+            *count = next;
+            next += len;
+        }
+        let mut entries = vec![(0, 0.); next];
+        for ((&i, &j), &v) in self.rows.iter().zip(&self.cols).zip(&self.values) {
+            entries[offsets[j]] = (i, v);
+            offsets[j] += 1;
+        }
+        let mut rows = Vec::new();
+        let mut values = Vec::new();
+        let mut sums = vec![None; m];
+        let mut start = 0;
+        for end in &mut offsets[..n] {
+            let first = rows.len();
+            for &(i, v) in &entries[start..*end] {
+                if sums[i].is_none() {
+                    rows.push(i);
+                }
+                *sums[i].get_or_insert(0.) += v;
+            }
+            rows[first..].sort_unstable();
+            // Compact the sorted column in place after exact cancellation.
+            for k in first..rows.len() {
+                let i = rows[k];
+                if let Some(v) = sums[i].take() {
+                    if v != 0. {
+                        rows[values.len()] = i;
+                        values.push(v);
+                    }
+                }
+            }
+            rows.truncate(values.len());
+            start = *end;
+            *end = first;
+        }
+        offsets[n] = rows.len();
+        CscMatrix::new(m, n, offsets, rows, values)
+    }
+}
+
+// Each upper-triangular column owns one slot per touched row. A quote
+// visits rows in order, so the dense carry block needs only a linear walk.
+// Sparse spline and epigraph columns need no storage for intervening zeros.
+#[derive(Default, Clone)]
+struct Hessian {
+    columns: Vec<Vec<(usize, f64)>>,
+}
+
+impl Hessian {
+    fn add_column(&mut self, j: usize, terms: &[(usize, f64)], scale: f64) {
+        let column = &mut self.columns[j];
+        let mut next = 0;
+        for &(i, a) in terms {
+            debug_assert!(i <= j);
+            let value = scale * a;
+            if value == 0. {
+                continue;
+            }
+            if next < column.len() && column[next].0 < i {
+                next += column[next..].partition_point(|&(row, _)| row < i);
+            }
+            if next < column.len() && column[next].0 == i {
+                column[next].1 += value;
+            } else {
+                column.insert(next, (i, value));
+            }
+            next += 1;
+        }
+    }
+
+    fn entries(&self) -> impl Iterator<Item = (usize, usize, f64)> + '_ {
+        self.columns
+            .iter()
+            .enumerate()
+            .flat_map(|(j, column)| column.iter().map(move |&(i, v)| (i, j, v)))
+    }
+
+    fn matrix(&self) -> CscMatrix<f64> {
+        let n = self.columns.len();
+        let nnz = self.columns.iter().map(Vec::len).sum();
+        let mut offsets = Vec::with_capacity(n + 1);
+        let mut rows = Vec::with_capacity(nnz);
+        let mut values = Vec::with_capacity(nnz);
+        for column in &self.columns {
+            offsets.push(rows.len());
+            for &(i, v) in column {
+                if v != 0. {
+                    rows.push(i);
+                    values.push(v);
+                }
+            }
+        }
+        offsets.push(rows.len());
+        CscMatrix::new(n, n, offsets, rows, values)
+    }
 }
 
 enum SolveOutcome {
@@ -867,6 +898,7 @@ impl Dual {
             scale: 0.,
         }
     }
+
     fn gap(&self) -> f64 {
         self.lower * self.z
             + if self.curvature > 0. {
@@ -894,6 +926,7 @@ fn factor(matrix: &mut Band) -> Result<()> {
             }
         }
     }
+
     Ok(())
 }
 fn backsolve(matrix: &Band, mut x: Vec<f64>) -> Vec<f64> {
@@ -903,12 +936,14 @@ fn backsolve(matrix: &Band, mut x: Vec<f64>) -> Vec<f64> {
             x[i + j] -= x[i] * matrix[i][j];
         }
     }
+
     for i in (0..x.len()).rev() {
         for j in 1..(x.len() - i).min(BAND) {
             x[i] -= x[i + j] * matrix[i][j];
         }
         x[i] /= matrix[i][0];
     }
+
     x
 }
 
