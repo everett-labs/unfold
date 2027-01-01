@@ -20,8 +20,8 @@ use crate::calibrate::american::tests::spot::check_prices;
 use crate::engine::FitConfig;
 use crate::engine::Pipeline;
 use crate::parity::ParitySolver;
-use crate::pricing::american::TerminalPrices;
 use crate::pricing::black::black_price;
+use crate::pricing::pricer::TerminalPrices;
 use crate::query::expiry::listed_expiry;
 use crate::support::error::SolverStatus;
 

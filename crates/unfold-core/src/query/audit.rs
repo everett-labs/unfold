@@ -19,7 +19,6 @@ use serde::Serialize;
 
 use crate::contract::OptionKind;
 use crate::ir::chain::PreparedChain;
-use crate::pricing::american::TerminalPrices;
 use crate::pricing::calendar::AmericanCalendarCheck;
 use crate::pricing::calendar::CalendarInversion;
 use crate::pricing::calendar::CalendarPricers;
@@ -28,6 +27,7 @@ use crate::pricing::calendar::consistent_delivery;
 use crate::pricing::calendar::violations;
 use crate::pricing::clock::increasing_atm_variances;
 use crate::pricing::clock::variance_clock;
+use crate::pricing::pricer::TerminalPrices;
 use crate::pricing::shape::SplineMeasurement;
 use crate::query::cache::QuerySurface;
 use crate::query::expiry::listed_expiries;
@@ -390,12 +390,13 @@ fn audit_calendar(surface: QuerySurface<'_>, tolerance: f64) -> CalendarAudit {
     let pairs = calendar.pairs();
     let mut max_violation = 0.0_f64;
     for pair in pairs {
-        for (_, gap) in violations(surface.curve(pair.earlier), surface.curve(pair.later), 0.0) {
-            max_violation = if gap.is_finite() {
-                max_violation.max(gap)
-            } else {
-                f64::INFINITY
-            };
+        let Some(cuts) = violations(surface.curve(pair.earlier), surface.curve(pair.later), 0.0)
+        else {
+            max_violation = f64::INFINITY;
+            continue;
+        };
+        for (_, gap) in cuts {
+            max_violation = max_violation.max(gap);
         }
     }
     let max_violation = (!pairs.is_empty()).then_some(max_violation);

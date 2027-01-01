@@ -21,7 +21,7 @@ use serde::Deserialize;
 use serde::Serialize;
 
 use crate::ir::chain::PreparedChain;
-use crate::pricing::american::TerminalPrices;
+use crate::pricing::pricer::TerminalPrices;
 use crate::query::cache::QuerySurface;
 use crate::query::expiry::matching_expiry;
 use crate::support::error::Result;

@@ -148,6 +148,34 @@ impl SplineMeasurement {
     }
 }
 
+/// On a span of the combined knot grid, return the cubic in local coordinates
+/// or `None` if the span lies in an analytic tail.
+pub(crate) fn interior_piece(curve: &CallSpline, a: f64, b: f64) -> Option<[f64; 4]> {
+    let (left, right) = curve.join_bounds();
+    if b <= left || a >= right {
+        return None;
+    }
+    Some(restricted_piece(curve, a, b))
+}
+
+// Both ends must lie in a single spline span.
+pub(super) fn restricted_piece(curve: &CallSpline, a: f64, b: f64) -> [f64; 4] {
+    let breaks = curve.breaks();
+    let i = curve.span(a);
+    let x = breaks[i];
+    let h = breaks[i + 1] - x;
+    // Compose the local polynomial with u = shift + scale * t.
+    let shift = (a - x) / h;
+    let scale = (b - a) / h;
+    let [a, b, c, d] = curve.pieces[i];
+    [
+        ((d * shift + c) * shift + b) * shift + a,
+        ((3. * d * shift + 2. * c) * shift + b) * scale,
+        (3. * d * shift + c) * scale * scale,
+        d * scale * scale * scale,
+    ]
+}
+
 // Solve a*u² + b*u + c = 0 without subtracting near-equal roots.
 // A repeated root cannot be an interior extremum of the cubic.
 pub(super) fn stationary(a: f64, b: f64, c: f64) -> [f64; 2] {

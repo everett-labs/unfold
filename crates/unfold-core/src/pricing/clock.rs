@@ -31,7 +31,7 @@ use crate::support::numerics::median;
 #[derive(Debug, Clone, Default)]
 pub(crate) struct TreeClock {
     times: Vec<f64>,
-    pub(super) variances: Vec<f64>,
+    variances: Vec<f64>,
 }
 
 impl TreeClock {

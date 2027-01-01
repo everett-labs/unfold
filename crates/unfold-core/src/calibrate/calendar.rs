@@ -66,7 +66,7 @@ impl Refinement {
         round: usize,
     ) -> Option<Separation> {
         let (early, late) = (&curves[pair.earlier], &curves[pair.later]);
-        let peaks = violations(early, late, GAP);
+        let peaks = violations(early, late, GAP)?;
         // A repeated violation still needs another solve, even when its
         // comparison is already present. Count only violations from the scan.
         let mut result = Separation {
@@ -74,9 +74,6 @@ impl Refinement {
             additions: Vec::with_capacity(peaks.len()),
         };
         for (x, gap) in peaks {
-            if !gap.is_finite() {
-                return None;
-            }
             let cut = CalendarCut { pair, x };
             if self.insert(&cut) {
                 result.additions.push(cut);
@@ -150,6 +147,16 @@ mod tests {
             let piece = [0.5 + put, -0.875 - 2. * weight * u, 0.375 + weight, 0.];
             CallSpline::from_pieces(vec![0.5, 1.5], vec![piece], put, call, 2., 1.)
         })
+    }
+
+    #[test]
+    fn uncertifiable_pair_fails_separation_without_adding_rows() {
+        let [pair, _] = pairs(ExerciseStyle::European);
+        let mut curves = smiles(1., 1. / 128.);
+        curves[pair.later].right = f64::NAN;
+        let mut calendar = Refinement::new(false);
+        assert!(calendar.separate(pair, &curves, 0).is_none());
+        assert!(calendar.rows.is_empty());
     }
 
     #[test]

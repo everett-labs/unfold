@@ -41,7 +41,6 @@ use crate::parity::ParitySolver;
 use crate::pricing::american::CashDividend;
 use crate::pricing::american::DriftModel;
 use crate::pricing::american::ExerciseTree;
-use crate::pricing::american::TerminalPrices;
 use crate::pricing::american::TreeInputs;
 use crate::pricing::american::TreeMarket;
 use crate::pricing::american::TreeSchedule;
@@ -54,7 +53,6 @@ use crate::pricing::carry::published_dividend_schedule;
 use crate::pricing::clock::ExerciseGridMode;
 use crate::pricing::clock::ExerciseGridMode::Refined;
 use crate::pricing::clock::ExerciseGridMode::Uniform;
-use crate::pricing::clock::PricingSurface;
 use crate::query::carry::interpolate;
 use crate::query::carry::interpolate_with;
 use crate::support::testing::carry_row;
@@ -1242,20 +1240,4 @@ fn tree_discounts_follow_the_restored_exponential_curve_across_gaps() -> crate::
         }
     }
     Ok(())
-}
-
-impl TerminalPrices {
-    pub(crate) fn assert_scoring_price(
-        &self,
-        surface: PricingSurface<'_>,
-        j: usize,
-        kind: OptionKind,
-        strike: f64,
-        expected: f64,
-    ) {
-        let tree = self
-            .for_scoring(j, surface.min_tree_steps, surface.mode)
-            .unwrap();
-        assert_eq!(tree.get(kind, strike).unwrap().0, expected);
-    }
 }
