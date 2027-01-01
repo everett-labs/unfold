@@ -12,8 +12,6 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use crate::american::ExerciseTree;
-use crate::black::implied_s_from_time_value;
 use crate::carry::curve::CarryCurve;
 use crate::carry::curve::log_discount_between;
 use crate::chain::OptionKind;
@@ -22,6 +20,8 @@ use crate::chain::contrast::Parity;
 use crate::chain::contrast::line;
 use crate::chain::contrast::parity;
 use crate::chain::selected_rows;
+use crate::pricing::american::ExerciseTree;
+use crate::pricing::black::implied_s_from_time_value;
 use crate::spline_qp::direct::CashPolicy;
 use crate::spline_qp::direct::DirectConfig;
 use crate::spline_qp::direct::DirectSeed;

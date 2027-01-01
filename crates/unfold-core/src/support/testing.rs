@@ -19,6 +19,8 @@ use std::path::Path;
 
 use serde::Deserialize;
 
+use crate::carry::curve::CarryCurve;
+use crate::carry::curve::CarrySource;
 use crate::chain::ContractSpec;
 use crate::chain::ExerciseStyle::American;
 use crate::chain::ExpiryQuotes;
@@ -27,6 +29,9 @@ use crate::chain::OptionKind;
 use crate::chain::OptionKind::Call;
 use crate::chain::OptionKind::Put;
 use crate::chain::Quote;
+use crate::chain::ResolvedQuoteSelection;
+use crate::snapshot::SnapshotExpiry;
+use crate::support::error::Result;
 
 pub(crate) fn load_fixture(name: &str) -> OptionChain {
     #[derive(Deserialize)]
@@ -134,4 +139,38 @@ pub(crate) fn american_spot_chain_at_rate(
     let mut input = OptionChain::new(ContractSpec::linear_spot(American), 0.01, expiries);
     input.spot_ref = Some(market.spot);
     input
+}
+
+pub(crate) type CarryRow = SnapshotExpiry<'static>;
+
+pub(crate) fn carry_row(
+    t: f64,
+    f: f64,
+    d: f64,
+    payment_pv: Option<f64>,
+    ex_time: Option<f64>,
+) -> CarryRow {
+    SnapshotExpiry {
+        maturity: t,
+        label: None,
+        delivery: None,
+        quote_selection: ResolvedQuoteSelection::All,
+        forward: f,
+        prepaid_forward: Some(f * d),
+        discount_factor: Some(d),
+        dividend_pv_step: payment_pv,
+        dividend_ex_time: ex_time,
+        source: CarrySource::JointFit {
+            parity_pairs: 1,
+            public_forward_weight: None,
+        },
+    }
+}
+
+pub(crate) fn test_carry(
+    spec: ContractSpec,
+    spot: Option<f64>,
+    rows: &[CarryRow],
+) -> Result<CarryCurve> {
+    CarryCurve::from_snapshot(spec, spot, rows)
 }

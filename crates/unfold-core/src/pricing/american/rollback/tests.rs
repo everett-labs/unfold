@@ -1,4 +1,4 @@
-// Copyright 2026 Everett Labs Developers
+// Copyright 2027 Everett Labs Developers
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
@@ -16,16 +16,16 @@
 
 use approx::assert_abs_diff_eq;
 
-use crate::american::DriftModel;
-use crate::american::ExerciseTree;
-use crate::american::TreeInputs;
-use crate::american::grid::FINE;
-use crate::american::rollback::TreePrices;
-use crate::american::rollback::refine;
-use crate::carry::curve::CashDividend;
-use crate::carry::curve::TreeSchedule;
 use crate::chain::OptionKind::Call;
 use crate::chain::OptionKind::Put;
+use crate::pricing::american::CashDividend;
+use crate::pricing::american::DriftModel;
+use crate::pricing::american::ExerciseTree;
+use crate::pricing::american::TreeInputs;
+use crate::pricing::american::TreeSchedule;
+use crate::pricing::american::grid::FINE;
+use crate::pricing::american::rollback::TreePrices;
+use crate::pricing::american::rollback::refine;
 
 #[test]
 fn immediate_exercise_tapers_the_correction_relative_to_contract_value() {

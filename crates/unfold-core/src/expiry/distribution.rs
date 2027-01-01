@@ -42,6 +42,9 @@ use crate::expiry::greeks::StickyScale;
 use crate::expiry::greeks::StrikeScale;
 use crate::expiry::greeks::SurfaceGreeks;
 use crate::expiry::greeks::check_resolved;
+use crate::pricing::surface::Cumulative;
+use crate::pricing::surface::Tails;
+use crate::spline_qp::spline::resolve_density;
 use crate::support::error::Result;
 use crate::support::error::UnfoldError;
 use crate::support::numerics::scaled_product;
@@ -51,19 +54,6 @@ pub use crate::expiry::distribution::expectation::ExpectationOptions;
 pub use crate::expiry::distribution::statistics::Moments;
 pub use crate::expiry::distribution::variance::ModelFreeVariance;
 pub use crate::expiry::distribution::variance::VarianceBreakdown;
-
-pub(crate) const DEFAULT_SHAPE_TOLERANCE: f64 = 1e-6;
-
-/// Differentiation amplifies small price errors. Use the same boundary
-/// as the shape audit for knot densities, before any interpolation or
-/// integration. Tail premiums use the tighter price boundary instead.
-pub(crate) fn resolve_density(value: f64) -> f64 {
-    if (-DEFAULT_SHAPE_TOLERANCE..0.0).contains(&value) {
-        0.0
-    } else {
-        value
-    }
-}
 
 impl Ratio {
     const ZERO: Self = Self(0.);
@@ -1513,29 +1503,6 @@ impl<'a> Expiry<'a> {
     }
 }
 
-#[derive(Clone, Copy, Debug, Default)]
-struct Tails {
-    below: f64,
-    above: f64,
-}
-
-impl Tails {
-    const NAN: Self = Self {
-        below: f64::NAN,
-        above: f64::NAN,
-    };
-
-    // For small differences, integrate directly to avoid cancellation.
-    fn interval(self, right: Self) -> Option<f64> {
-        let mass = if self.below > right.above {
-            self.above - right.above
-        } else {
-            right.below - self.below
-        };
-        (mass >= 1e-6).then_some(mass)
-    }
-}
-
 /// On each cubic interval the second derivative interpolates its two
 /// endpoint values linearly. Use the same endpoints for every query.
 struct LinearDensity {
@@ -1596,15 +1563,6 @@ fn linear_quantile(l: f64, r: f64, p: f64) -> f64 {
     } else {
         1. - (1. - p) * ((l + r) / (r + root))
     }
-}
-
-/// Integrate from both wings once per expiry. Normalizing the accumulated
-/// mass keeps the CDF continuous across knots despite solver residuals.
-#[derive(Clone, Debug)]
-pub(crate) struct Cumulative {
-    nodes: Vec<Tails>,
-    total: f64,
-    valid: bool,
 }
 
 impl Cumulative {

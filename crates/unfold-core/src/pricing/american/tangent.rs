@@ -1,4 +1,4 @@
-// Copyright 2026 Everett Labs Developers
+// Copyright 2027 Everett Labs Developers
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
@@ -18,37 +18,37 @@ mod adjoint;
 
 use std::ops;
 
-use crate::american::DeliverySchedule;
-use crate::american::ExerciseTree;
-use crate::american::grid::JUMP_DRIFT_MARGIN;
-use crate::american::grid::Lattice;
-use crate::american::grid::MAX_STEP_DISCOUNT;
-use crate::american::grid::MAX_STEP_GROWTH;
-use crate::american::grid::MIN_ESCROW_RATIO;
-use crate::american::grid::MIN_SCALE;
-use crate::american::grid::MIN_STEP_DISCOUNT;
-use crate::american::grid::MIN_STEP_GROWTH;
-use crate::american::grid::TerminalKnot;
-use crate::american::grid::effective_drop;
-use crate::american::grid::group_dividends;
-use crate::american::rollback::MAX_VOL;
-use crate::american::rollback::MIN_PROB;
-use crate::american::rollback::MIN_VOL;
-use crate::american::rollback::taper_threshold;
-use crate::american::tangent::adjoint::Original;
-use crate::american::tangent::adjoint::Point;
-use crate::american::tangent::adjoint::Span;
-use crate::american::tangent::adjoint::SpotAdjoint;
-use crate::american::tangent::adjoint::Trace;
-use crate::black::MIN_VARIANCE;
-use crate::black::black_price;
-use crate::black::black_slopes;
-use crate::black::total_variance;
 use crate::carry::curve::CarryCurve;
-use crate::carry::curve::CashDividend;
-use crate::carry::curve::TreeSchedule;
-use crate::carry::curve::cash_events_before;
 use crate::chain::OptionKind;
+use crate::pricing::american::CashDividend;
+use crate::pricing::american::DeliverySchedule;
+use crate::pricing::american::ExerciseTree;
+use crate::pricing::american::TreeSchedule;
+use crate::pricing::american::cash_events_before;
+use crate::pricing::american::grid::JUMP_DRIFT_MARGIN;
+use crate::pricing::american::grid::Lattice;
+use crate::pricing::american::grid::MAX_STEP_DISCOUNT;
+use crate::pricing::american::grid::MAX_STEP_GROWTH;
+use crate::pricing::american::grid::MIN_ESCROW_RATIO;
+use crate::pricing::american::grid::MIN_SCALE;
+use crate::pricing::american::grid::MIN_STEP_DISCOUNT;
+use crate::pricing::american::grid::MIN_STEP_GROWTH;
+use crate::pricing::american::grid::TerminalKnot;
+use crate::pricing::american::grid::effective_drop;
+use crate::pricing::american::grid::group_dividends;
+use crate::pricing::american::rollback::MAX_VOL;
+use crate::pricing::american::rollback::MIN_PROB;
+use crate::pricing::american::rollback::MIN_VOL;
+use crate::pricing::american::rollback::taper_threshold;
+use crate::pricing::american::tangent::adjoint::Original;
+use crate::pricing::american::tangent::adjoint::Point;
+use crate::pricing::american::tangent::adjoint::Span;
+use crate::pricing::american::tangent::adjoint::SpotAdjoint;
+use crate::pricing::american::tangent::adjoint::Trace;
+use crate::pricing::black::MIN_VARIANCE;
+use crate::pricing::black::black_price;
+use crate::pricing::black::black_slopes;
+use crate::pricing::black::total_variance;
 use crate::support::error::Result;
 
 #[derive(Debug, Clone, Copy, Default, PartialEq)]

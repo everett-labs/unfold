@@ -16,9 +16,6 @@
 
 use exn::bail;
 
-use crate::black::BlackGreeks;
-use crate::black::DeltaBasis;
-use crate::black::GreekScale;
 use crate::chain::OptionKind;
 use crate::chain::OptionKind::Call;
 use crate::chain::OptionKind::Put;
@@ -26,7 +23,10 @@ use crate::expiry::Expiry;
 use crate::expiry::Mixture;
 use crate::expiry::Ratio;
 use crate::expiry::Source;
-use crate::spline_qp::Surface;
+use crate::pricing::black::BlackGreeks;
+use crate::pricing::black::DeltaBasis;
+use crate::pricing::black::GreekScale;
+use crate::pricing::surface::Surface;
 use crate::support::error::Result;
 use crate::support::error::UnfoldError;
 use crate::support::error::positive;

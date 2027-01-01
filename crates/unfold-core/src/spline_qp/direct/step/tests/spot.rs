@@ -29,21 +29,20 @@ use crate::OptionKind::Call;
 use crate::OptionKind::Put;
 use crate::Quote;
 use crate::QuoteSelection;
-use crate::american::TerminalPrices;
-use crate::audit::audit_american_calendar;
 use crate::audit::audit_validated;
-use crate::black::black_price;
 use crate::carry::curve::CarryCurve;
 use crate::carry::estimate_carry;
 use crate::carry::screen::prepare;
 use crate::chain::PreparedChain;
 use crate::chain::RATE_DEADBAND;
 use crate::chain::ResolvedQuoteSelection;
-use crate::expiry::CalendarPricers;
 use crate::prices::NormalizedCall;
+use crate::pricing::american::TerminalPrices;
+use crate::pricing::black::black_price;
+use crate::pricing::calendar::CalendarPricers;
+use crate::pricing::calendar::check_american_calendar;
+use crate::pricing::surface::Surface;
 use crate::spline_qp::Probe;
-use crate::spline_qp::SplineSolution;
-use crate::spline_qp::Surface;
 use crate::spline_qp::basis::Basis;
 use crate::spline_qp::direct::CashPolicy;
 use crate::spline_qp::direct::CutStatus;
@@ -68,6 +67,7 @@ use crate::spline_qp::qp::PredictorPolicy;
 use crate::spline_qp::qp::Qp;
 use crate::spline_qp::qp::Row;
 use crate::spline_qp::quotes::expand_outside;
+use crate::spline_qp::spline::SplineSolution;
 use crate::support::error::Result;
 use crate::support::error::SolverStatus;
 
@@ -588,7 +588,7 @@ fn debias_removes_stale_cash_without_shrinking_the_supported_event() -> Result<(
 }
 
 fn gaps(surface: &Surface, strikes: &[f64]) -> Result<Vec<f64>> {
-    let prices = surface.expiries().map(CalendarPricers::new);
+    let prices = (0..surface.n_expiries()).map(|j| CalendarPricers::new(surface, j));
     let tol = CalendarPricers::DEFAULT_TOLERANCE;
     let tolerance = CalendarPricers::tolerance(surface.carry().s0, TICK, tol);
     let mut result = vec![];
@@ -650,9 +650,8 @@ fn adjacent_pairs_price_each_candidate_like_an_independent_audit_and_scorer() ->
 
         // The audit alone reports the maximum. Compare every cut with a
         // serial scan in delivery order, without reusing any cached prices.
-        let pricers = surface
-            .expiries()
-            .map(CalendarPricers::new)
+        let pricers = (0..surface.n_expiries())
+            .map(|j| CalendarPricers::new(surface, j))
             .collect::<Result<Vec<_>>>()?;
         let mut expected = Vec::new();
         for &pair in surface.carry().calendar.pairs() {
@@ -1049,8 +1048,8 @@ fn coupled_calendar_handles_missing_slopes() -> Result<()> {
     let current = make(probe.solution(), carry.clone());
     let violations = gaps(&current, &[k])?;
     assert_eq!(violations.len(), 1);
-    for slice in current.expiries().skip(1) {
-        let pricer = CalendarPricers::new(slice)?;
+    for j in 1..current.n_expiries() {
+        let pricer = CalendarPricers::new(&current, j)?;
         let price = pricer.refined(Call, k, None)?;
         assert_eq!(pricer.slope(Call, k, price, violations[0])?, None);
     }
@@ -1346,7 +1345,7 @@ fn acceleration_rejects_only_the_candidate_with_a_listed_inversion() -> Result<(
             assert_eq!(accepted.carry().f, candidate.carry().f);
             assert!(trial.change < before, "{} >= {before}", trial.change);
         }
-        let cached = audit_american_calendar(
+        let cached = check_american_calendar(
             accepted,
             Some(&chain),
             step.calendar_tolerance(accepted.carry()),

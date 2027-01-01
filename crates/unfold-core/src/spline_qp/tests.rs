@@ -30,17 +30,16 @@ use crate::OptionKind::Put;
 use crate::PremiumStyle::FuturesStyle;
 use crate::Quote;
 use crate::QuoteSelection;
-use crate::Surface;
-use crate::american::TerminalPrices;
 use crate::audit_surface;
-use crate::black::black_price;
 use crate::carry::estimate_carry;
 use crate::chain::ResolvedQuoteSelection;
 use crate::prices::NormalizedCall;
+use crate::pricing::american::TerminalPrices;
+use crate::pricing::black::black_price;
+use crate::pricing::black::normalized_call_from_w;
+use crate::pricing::surface::Surface;
 use crate::score_quotes;
-use crate::spline_qp::ExpirySpline;
 use crate::spline_qp::SplineConfig;
-use crate::spline_qp::SplineSolution;
 use crate::spline_qp::basis::Basis;
 use crate::spline_qp::coupled_cut;
 use crate::spline_qp::qp::Qp;
@@ -51,6 +50,8 @@ use crate::spline_qp::quotes::LocalWidth;
 use crate::spline_qp::quotes::PendingLoss;
 use crate::spline_qp::quotes::expand_outside;
 use crate::spline_qp::quotes::observations;
+use crate::spline_qp::spline::ExpirySpline;
+use crate::spline_qp::spline::SplineSolution;
 use crate::support::testing::load_fixture;
 use crate::unfold;
 use crate::unfold_with;
@@ -788,4 +789,32 @@ fn guarded_and_sparse_retries_count_only_crossings_and_match_eager_losses() -> c
         assert_eq!(expand_outside(&mut qp, &mut pending, &actual, 0, guard), 0);
     }
     Ok(())
+}
+
+#[test]
+fn shifting_tree_variance_preserves_spline_prices() {
+    let mut chain = load_fixture("syn_american_discrete_div");
+    chain.expiries.truncate(3);
+    let basis = Basis::new(&mut Qp::default(), vec![0.5, 0.8, 1., 1.2, 1.5], 3., 5.);
+    let controls = [0.01, 0.05, 0.11].map(|c| [0.001, c, 0.002]);
+    let curves = controls.iter().map(|c| basis.solve(c)).collect();
+    let surface = Surface::from_test_curves(&chain, curves, 1e-9);
+    let (times, vars) = surface.atm_var_schedule(2).unwrap();
+    let (times, mut expected) = (times.to_vec(), vars.to_vec());
+    expected[2] += 0.005;
+    let call = normalized_call_from_w(1., expected[2]);
+    let shifted = surface.shift_clock(1, NormalizedCall::new(call));
+    let (knots, vars) = shifted.atm_var_schedule(2).unwrap();
+    assert_eq!(knots, times);
+    assert_abs_diff_eq!(vars, expected.as_slice(), epsilon = 1e-10);
+    let solution = shifted.into_solution();
+    for (j, c) in controls.iter().enumerate() {
+        let curve = &solution.slices[j].curve;
+        let probe = Basis::probe_like(&mut Qp::default(), curve);
+        for x in [0.4, 0.9, 1., 1.7] {
+            let price = basis.call(x).eval(c);
+            assert_abs_diff_eq!(curve.call(x), price, epsilon = 1e-12);
+            assert_abs_diff_eq!(probe.call(x).eval(c), price, epsilon = 1e-12);
+        }
+    }
 }

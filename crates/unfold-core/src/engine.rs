@@ -22,8 +22,6 @@ use std::time::Instant;
 
 use exn::bail;
 
-use crate::american::AmericanConfig;
-use crate::american::TerminalPrices;
 use crate::audit::AuditReport;
 use crate::audit::audit_validated;
 use crate::carry::CarryConfig;
@@ -33,11 +31,13 @@ use crate::chain::QuoteSelection;
 use crate::engine::calibration::Calibrated;
 use crate::engine::calibration::Calibration;
 use crate::engine::confidence::assess;
-use crate::expiry::CalendarPricers;
-use crate::expiry::DEFAULT_SHAPE_TOLERANCE;
+use crate::pricing::american::AmericanConfig;
+use crate::pricing::american::TerminalPrices;
+use crate::pricing::calendar::CalendarPricers;
+use crate::pricing::surface::Surface;
 use crate::spline_qp::SplineConfig;
-use crate::spline_qp::Surface;
 use crate::spline_qp::direct::CashPolicy;
+use crate::spline_qp::spline::DEFAULT_SHAPE_TOLERANCE;
 use crate::support::error::Result;
 use crate::support::error::ResultContextExt;
 use crate::support::error::UnfoldError;

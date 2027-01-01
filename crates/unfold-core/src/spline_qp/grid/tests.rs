@@ -21,7 +21,7 @@ use crate::ExerciseStyle::European;
 use crate::ExpiryQuotes;
 use crate::OptionChain;
 use crate::Quote;
-use crate::black::normalized_call_from_w;
+use crate::pricing::black::normalized_call_from_w;
 use crate::support::numerics::norm_cdf;
 use crate::unfold;
 

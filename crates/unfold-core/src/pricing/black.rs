@@ -1,4 +1,4 @@
-// Copyright 2026 Everett Labs Developers
+// Copyright 2027 Everett Labs Developers
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
@@ -258,6 +258,15 @@ pub(crate) fn implied_vol_from_normalized_call(x: f64, c: NormalizedCall, t: f64
         return f64::NAN;
     }
     implied_s_from_normalized_call(x, c) / t.sqrt()
+}
+
+#[inline]
+pub(crate) fn usable_iv(x: f64, call: NormalizedCall, maturity: f64) -> Option<f64> {
+    filter_iv(implied_vol_from_normalized_call(x, call, maturity))
+}
+
+pub(crate) fn filter_iv(strict_iv: f64) -> Option<f64> {
+    (strict_iv.is_finite() && strict_iv > 1e-4).then_some(strict_iv)
 }
 
 /// Basis for Delta queries, Black Greeks, and sticky-moneyness surface Greeks.

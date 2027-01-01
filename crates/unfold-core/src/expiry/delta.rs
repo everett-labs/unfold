@@ -21,16 +21,16 @@ use std::result;
 
 use exn::bail;
 
-use crate::black::DeltaBasis;
-use crate::black::black_forward_delta;
-use crate::black::black_otm_price_at_fixed_d1;
 use crate::chain::OptionKind;
 use crate::chain::OptionKind::Call;
 use crate::expiry::Mixture;
 use crate::expiry::Ratio;
 use crate::expiry::Source;
-use crate::spline_qp::CallSpline;
-use crate::spline_qp::Surface;
+use crate::pricing::black::DeltaBasis;
+use crate::pricing::black::black_forward_delta;
+use crate::pricing::black::black_otm_price_at_fixed_d1;
+use crate::pricing::surface::Surface;
+use crate::spline_qp::spline::CallSpline;
 use crate::support::error::Result;
 use crate::support::error::UnfoldError;
 use crate::support::error::positive;

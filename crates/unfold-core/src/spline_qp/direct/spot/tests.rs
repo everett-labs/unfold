@@ -13,9 +13,9 @@
 // limitations under the License.
 
 use super::*;
-use crate::american::TerminalPrices;
-use crate::black::black_price;
 use crate::carry::screen::prepare;
+use crate::pricing::american::TerminalPrices;
+use crate::pricing::black::black_price;
 use crate::spline_qp::SplineConfig;
 use crate::spline_qp::direct::tests::spot::cash_error;
 use crate::spline_qp::direct::tests::spot::chain_at_rate;

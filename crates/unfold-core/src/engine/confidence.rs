@@ -34,7 +34,7 @@ use crate::engine::Engine;
 use crate::engine::FitConfig;
 use crate::prices::RawPrice;
 use crate::prices::RawSpread;
-use crate::spline_qp::Surface;
+use crate::pricing::surface::Surface;
 use crate::spline_qp::direct::CashPolicy;
 use crate::spline_qp::direct::supported_term;
 use crate::support::numerics::median;

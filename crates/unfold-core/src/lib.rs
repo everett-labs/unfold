@@ -122,14 +122,14 @@
 )]
 #![deny(clippy::tests_outside_test_module)]
 
-mod american;
 mod audit;
-mod black;
 mod carry;
 mod chain;
 mod engine;
 mod expiry;
 mod prices;
+mod pricing;
+mod snapshot;
 mod spline_qp;
 mod support;
 
@@ -153,8 +153,8 @@ mod support;
 /// # assert!(config.validate().is_ok());
 /// ```
 pub mod config {
-    pub use crate::american::AmericanConfig;
     pub use crate::carry::CarryConfig;
+    pub use crate::pricing::american::AmericanConfig;
     pub use crate::spline_qp::SplineConfig;
 }
 
@@ -165,8 +165,6 @@ pub use crate::audit::CalendarAudit;
 pub use crate::audit::DistributionAudit;
 pub use crate::audit::ShapeAudit;
 pub use crate::audit::audit_surface;
-pub use crate::black::BlackGreeks;
-pub use crate::black::DeltaBasis;
 pub use crate::carry::curve::CarryCurve;
 pub use crate::carry::curve::CarryPoint;
 pub use crate::carry::curve::CarryQuery;
@@ -211,8 +209,10 @@ pub use crate::expiry::Moments;
 pub use crate::expiry::Pricer;
 pub use crate::expiry::SurfaceGreeks;
 pub use crate::expiry::VarianceBreakdown;
-pub use crate::spline_qp::Surface;
-pub use crate::spline_qp::SurfaceSnapshot;
+pub use crate::pricing::black::BlackGreeks;
+pub use crate::pricing::black::DeltaBasis;
+pub use crate::pricing::surface::Surface;
+pub use crate::snapshot::SurfaceSnapshot;
 pub use crate::support::error::ErrorKind;
 pub use crate::support::error::Exn;
 pub use crate::support::error::Result;

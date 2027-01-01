@@ -22,7 +22,6 @@ use serde::Serialize;
 use crate::chain::ContractSpec;
 use crate::chain::DeliveryCalendar;
 use crate::chain::DeliveryGroup;
-use crate::chain::MIN_DIVIDEND_EX_TIME;
 use crate::chain::PremiumStyle;
 use crate::chain::PreparedChain;
 use crate::chain::SettlementKind;
@@ -32,7 +31,6 @@ use crate::support::error::UnfoldError;
 use crate::support::error::non_negative;
 use crate::support::error::positive;
 use crate::support::numerics::interp_clamped;
-use crate::support::numerics::interp_clamped_by;
 
 pub(crate) fn rate_floor(allow_negative_rates: bool) -> f64 {
     if allow_negative_rates { -0.05 } else { 0.0 }
@@ -113,7 +111,6 @@ pub struct ImpliedDividend {
 }
 
 pub(crate) const MIN_PUBLISHED_DIVIDEND_RATIO: f64 = 5e-4;
-const MIN_PREPAID_RATIO: f64 = 1e-12;
 
 pub(super) fn dividend_cap(t: f64) -> f64 {
     (0.05 + 0.20 * t).min(0.25)
@@ -131,7 +128,7 @@ pub(crate) struct DividendSchedule {
     ex_times: Vec<Option<f64>>,
     cumulative: Vec<f64>,
     published: Vec<f64>,
-    events: Vec<ImpliedDividend>,
+    pub(crate) events: Vec<ImpliedDividend>,
 }
 
 // Divide before taking logs so a common change of price units cancels.
@@ -147,7 +144,7 @@ pub(crate) fn log_price_ratio(numerator: f64, denominator: f64) -> f64 {
 }
 
 // Take logs before blending so tiny adjacent discounts never need to be multiplied.
-fn blend_log_discount(left_log: f64, right_log: f64, weight: f64) -> f64 {
+pub(crate) fn blend_log_discount(left_log: f64, right_log: f64, weight: f64) -> f64 {
     // One rounded affine expression stays monotone even on nearly flat spans.
     // The rounded slope can overshoot the far endpoint by one ulp.
     if weight == 1. {
@@ -190,7 +187,7 @@ fn dividend_timing(
 }
 
 impl DividendSchedule {
-    fn new(
+    pub(crate) fn new(
         times: &[f64],
         discounts: &[f64],
         mut pv_steps: Vec<f64>,
@@ -319,15 +316,6 @@ impl DividendSchedule {
             self.published[j] - old.published[j],
         ]
     }
-
-    fn cash_flows_before(&self, maturity: f64) -> Vec<CashDividend> {
-        cash_events_before(&self.events, maturity)
-            .map(|event| CashDividend {
-                time: event.estimated_time,
-                amount: event.estimated_cash,
-            })
-            .collect()
-    }
 }
 
 /// Carry at one maturity in years. Optional values follow the columns of [`CarryCurve`].
@@ -382,7 +370,7 @@ pub struct CarryCurve {
     pub(crate) a: Vec<f64>,
     pub(crate) f: Vec<f64>,
     pub(crate) r: Vec<f64>,
-    q: Vec<f64>,
+    pub(crate) q: Vec<f64>,
     // Pricing schedules need a numeric starting value even when spot is unavailable.
     pub(crate) s0: f64,
     spot: Option<f64>,
@@ -992,21 +980,6 @@ impl CarryCurve {
         }
     }
 
-    /// Yield and cash flows for the American tree. Once a discrete payment is
-    /// included, use only the residual continuous yield to avoid double counting.
-    pub(crate) fn tree_dividends(&self, j: usize) -> (f64, Vec<CashDividend>) {
-        let Some(schedule) = self.dividends.as_ref() else {
-            return (self.q[j], Vec::new());
-        };
-        let cash_flows = schedule.cash_flows_before(self.times[j]);
-        let yield_rate = if cash_flows.is_empty() {
-            self.q[j]
-        } else {
-            self.q_cont[j]
-        };
-        (yield_rate, cash_flows)
-    }
-
     pub(crate) fn shares_futures_tree(&self, group: &DeliveryGroup) -> bool {
         self.spec.is_american()
             && self.spec.is_futures()
@@ -1014,61 +987,8 @@ impl CarryCurve {
             && group.expiries().len() > 1
     }
 
-    /// A delivery block must see the same discount path before and after merging.
-    pub(crate) fn futures_discount_schedule<'a>(
-        &self,
-        group: &DeliveryGroup,
-        times: &'a [f64],
-    ) -> TreeSchedule<'a> {
-        debug_assert_eq!(times.len(), group.expiries().len() + 1);
-        debug_assert_eq!(times[0], 0.0);
-        let mut log_discounts = Vec::with_capacity(times.len());
-        log_discounts.push(0.0);
-        for (k, &j) in group.expiries().iter().enumerate() {
-            debug_assert_eq!(times[k + 1], self.times[j]);
-            log_discounts.push(self.d[j].ln());
-        }
-        TreeSchedule {
-            times,
-            spot: 1.0,
-            max_prepaid: 1.0,
-            log_discounts,
-            log_prepaid: Vec::new(),
-        }
-    }
-
-    fn prepaid_with_published_dividends(&self, j: usize) -> f64 {
+    pub(crate) fn prepaid_with_published_dividends(&self, j: usize) -> f64 {
         self.a[j] + self.dividends.as_ref().map_or(0., |s| s.published[j])
-    }
-
-    /// A knot below the tree floor has no sensitivity to its prepaid input.
-    pub(crate) fn unfloored_prepaid(&self, j: usize) -> Option<f64> {
-        let prepaid = self.prepaid_with_published_dividends(j);
-        (prepaid / self.s0 >= MIN_PREPAID_RATIO).then_some(prepaid)
-    }
-
-    /// Include t = 0 and add back the inferred dividend steps before log
-    /// interpolation. The tree will escrow its own pre-expiry cash flows.
-    pub(crate) fn tree_schedule<'a>(&self, times: &'a [f64]) -> TreeSchedule<'a> {
-        debug_assert_eq!(&times[1..], self.maturities());
-        let mut log_discounts = Vec::with_capacity(times.len());
-        let mut log_prepaid = Vec::with_capacity(times.len());
-        let mut max_prepaid = self.s0;
-        log_discounts.push(0.0);
-        log_prepaid.push(0.0);
-        for j in 0..self.times.len() {
-            log_discounts.push(self.d[j].ln());
-            let prepaid = self.prepaid_with_published_dividends(j);
-            max_prepaid = max_prepaid.max(prepaid);
-            log_prepaid.push(log_price_ratio(prepaid, self.s0).max(MIN_PREPAID_RATIO.ln()));
-        }
-        TreeSchedule {
-            times,
-            spot: self.s0,
-            max_prepaid,
-            log_discounts,
-            log_prepaid,
-        }
     }
 
     pub(crate) fn raw_dividend_pv_steps(&self) -> Option<&[f64]> {
@@ -1101,77 +1021,6 @@ impl CarryCurve {
             .chain(&self.q)
             .chain(&self.q_cont)
             .all(|x| x.is_finite())
-    }
-}
-
-#[derive(Debug, PartialEq)]
-pub(crate) struct CashDividend<T = f64> {
-    pub time: f64,
-    pub amount: T,
-}
-
-pub(crate) fn cash_events_before(
-    events: &[ImpliedDividend],
-    maturity: f64,
-) -> impl Iterator<Item = &ImpliedDividend> {
-    events
-        .iter()
-        .take_while(move |event| event.estimated_time < maturity)
-        .filter(|event| event.estimated_time > MIN_DIVIDEND_EX_TIME)
-}
-
-pub(crate) struct TreeSchedule<'a> {
-    times: &'a [f64],
-    spot: f64,
-    max_prepaid: f64,
-    log_discounts: Vec<f64>,
-    log_prepaid: Vec<f64>,
-}
-
-impl<'a> TreeSchedule<'a> {
-    pub(crate) fn times(&self) -> &'a [f64] {
-        self.times
-    }
-
-    pub fn discount(&self, time: f64) -> f64 {
-        interp_clamped_by(time, self.times, &self.log_discounts, blend_log_discount).exp()
-    }
-
-    pub fn prepaid_with_dividends(&self, time: f64) -> f64 {
-        let log_ratio = interp_clamped(time, self.times, &self.log_prepaid);
-        let ratio = log_ratio.exp();
-        let price = if ratio.is_finite() {
-            self.spot * ratio
-        } else {
-            // Even the largest finite price divided by the smallest positive
-            // spot fits in three factors when multiplied from spot.
-            let factor = (log_ratio / 3.).exp();
-            self.spot * factor * factor * factor
-        };
-        // Log-linear interpolation cannot exceed the largest knot, but
-        // rounding the reconstructed price near f64::MAX can overflow.
-        if price > self.max_prepaid {
-            self.max_prepaid
-        } else {
-            price
-        }
-    }
-}
-
-#[cfg(test)]
-impl<'a> TreeSchedule<'a> {
-    pub(crate) fn zero_yield_for_test(
-        times: &'a [f64],
-        log_discounts: Vec<f64>,
-        spot: f64,
-    ) -> Self {
-        Self {
-            times,
-            spot,
-            max_prepaid: spot,
-            log_discounts,
-            log_prepaid: vec![0.; times.len()],
-        }
     }
 }
 
@@ -1329,54 +1178,6 @@ mod tests {
                 .all(|v| v.abs() < 0.001)
         );
         assert!(below.changes(&schedule(0.04), 0)[0] > 0.001);
-    }
-
-    #[test]
-    fn tree_discounts_stay_finite_and_nonincreasing_on_flat_and_falling_spans() {
-        let high = f64::MAX.ln();
-        let lower = f64::from_bits(high.to_bits() - 1);
-        let tree = TreeSchedule::zero_yield_for_test(
-            &[0., 1., 101., 1101.],
-            vec![0., high, high, lower],
-            1.,
-        );
-        let peak = tree.discount(1.);
-        assert!(peak.is_finite());
-        for time in 2..=101 {
-            assert_eq!(tree.discount(f64::from(time)), peak);
-        }
-        for time in 101..1101 {
-            let start = tree.discount(f64::from(time));
-            let end = tree.discount(f64::from(time + 1));
-            assert!(end > 0. && end / start <= 1.);
-        }
-        assert_eq!(tree.discount(1101.), lower.exp());
-    }
-
-    #[test]
-    fn dividend_windows_skip_gaps_and_reuse_cash_amounts_across_expiries() {
-        let schedule = DividendSchedule::new(
-            &[0.25, 0.50, 0.75, 1.0],
-            &[0.98, 0.96, 0.94, 0.92],
-            vec![0.98_f64.sqrt(), 0.0, 2. * (0.96_f64 * 0.94).sqrt(), 0.0],
-            vec![None; 4],
-            100.,
-        )
-        .unwrap();
-        let [first, second] = schedule.events.as_slice() else {
-            panic!("expected two events");
-        };
-        assert_eq!((first.earliest, first.latest), (0.0, 0.25));
-        assert_eq!((second.earliest, second.latest), (0.50, 0.75));
-        assert_eq!(first.estimated_time, 0.125);
-        assert_eq!(second.estimated_time, 0.625);
-        assert_abs_diff_eq!(first.estimated_cash, 1.0, epsilon = 1e-12);
-        assert_abs_diff_eq!(second.estimated_cash, 2.0, epsilon = 1e-12);
-        let all = schedule.cash_flows_before(1.0);
-        assert_eq!(all.len(), 2);
-        assert_eq!(schedule.cash_flows_before(0.25), all[..1]);
-        assert_eq!(schedule.cash_flows_before(0.50), all[..1]);
-        assert_eq!(schedule.cash_flows_before(0.75), all);
     }
 
     #[test]

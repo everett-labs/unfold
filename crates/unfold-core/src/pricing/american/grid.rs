@@ -1,4 +1,4 @@
-// Copyright 2026 Everett Labs Developers
+// Copyright 2027 Everett Labs Developers
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
@@ -15,12 +15,12 @@
 //! Build the recombining grid for S* = spot minus the value of remaining
 //! cash dividends. Restore those dividends whenever exercise is considered.
 
-use crate::american::DriftModel;
-use crate::american::ExerciseFloor;
-use crate::american::ExerciseTree;
-use crate::american::TreeInputs;
-use crate::carry::curve::CashDividend;
-use crate::carry::curve::TreeSchedule;
+use crate::pricing::american::CashDividend;
+use crate::pricing::american::DriftModel;
+use crate::pricing::american::ExerciseFloor;
+use crate::pricing::american::ExerciseTree;
+use crate::pricing::american::TreeInputs;
+use crate::pricing::american::TreeSchedule;
 
 // Shared bounds for the scalar grid and its tangent.
 pub(super) const MIN_STEP_DISCOUNT: f64 = 1e-6;

@@ -27,9 +27,9 @@ use crate::OptionKind::Put;
 use crate::PremiumStyle::FuturesStyle;
 use crate::PremiumStyle::Upfront;
 use crate::Quote;
-use crate::black::normalized_call_from_w;
 use crate::carry::estimate_carry;
 use crate::chain::selected_rows;
+use crate::pricing::black::normalized_call_from_w;
 use crate::unfold;
 
 fn prepare_european_obs(chain: &OptionChain) -> Result<(CarryCurve, Vec<ExpiryObservations>)> {

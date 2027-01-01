@@ -1,4 +1,4 @@
-// Copyright 2026 Everett Labs Developers
+// Copyright 2027 Everett Labs Developers
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
@@ -26,19 +26,178 @@ use std::sync::Arc;
 
 use exn::bail;
 
-use crate::american::grid::Lattice;
-use crate::american::tangent::Tangent;
-use crate::american::tangent::trace_fits;
 use crate::carry::curve::CarryCurve;
-use crate::carry::curve::CashDividend;
-use crate::carry::curve::TreeSchedule;
+use crate::carry::curve::DividendSchedule;
+use crate::carry::curve::ImpliedDividend;
+use crate::carry::curve::blend_log_discount;
+use crate::carry::curve::log_price_ratio;
 use crate::chain::DeliveryGroup;
+use crate::chain::MIN_DIVIDEND_EX_TIME;
 use crate::chain::OptionKind;
 use crate::prices::ContractPrice;
-use crate::spline_qp::Surface;
+use crate::pricing::american::grid::Lattice;
+use crate::pricing::american::tangent::Tangent;
+use crate::pricing::american::tangent::trace_fits;
+use crate::pricing::surface::Surface;
 use crate::support::error::Result;
 use crate::support::error::UnfoldError;
 use crate::support::error::positive;
+use crate::support::numerics::interp_clamped;
+use crate::support::numerics::interp_clamped_by;
+
+const MIN_PREPAID_RATIO: f64 = 1e-12;
+
+#[derive(Debug, PartialEq)]
+pub(crate) struct CashDividend<T = f64> {
+    pub time: f64,
+    pub amount: T,
+}
+
+pub(crate) fn cash_events_before(
+    events: &[ImpliedDividend],
+    maturity: f64,
+) -> impl Iterator<Item = &ImpliedDividend> {
+    events
+        .iter()
+        .take_while(move |event| event.estimated_time < maturity)
+        .filter(|event| event.estimated_time > MIN_DIVIDEND_EX_TIME)
+}
+
+pub(crate) struct TreeSchedule<'a> {
+    times: &'a [f64],
+    spot: f64,
+    max_prepaid: f64,
+    log_discounts: Vec<f64>,
+    log_prepaid: Vec<f64>,
+}
+
+impl<'a> TreeSchedule<'a> {
+    pub(crate) fn times(&self) -> &'a [f64] {
+        self.times
+    }
+
+    pub fn discount(&self, time: f64) -> f64 {
+        interp_clamped_by(time, self.times, &self.log_discounts, blend_log_discount).exp()
+    }
+
+    pub fn prepaid_with_dividends(&self, time: f64) -> f64 {
+        let log_ratio = interp_clamped(time, self.times, &self.log_prepaid);
+        let ratio = log_ratio.exp();
+        let price = if ratio.is_finite() {
+            self.spot * ratio
+        } else {
+            // Even the largest finite price divided by the smallest positive
+            // spot fits in three factors when multiplied from spot.
+            let factor = (log_ratio / 3.).exp();
+            self.spot * factor * factor * factor
+        };
+        // Log-linear interpolation cannot exceed the largest knot, but
+        // rounding the reconstructed price near f64::MAX can overflow.
+        if price > self.max_prepaid {
+            self.max_prepaid
+        } else {
+            price
+        }
+    }
+}
+
+#[cfg(test)]
+impl<'a> TreeSchedule<'a> {
+    pub(crate) fn zero_yield_for_test(
+        times: &'a [f64],
+        log_discounts: Vec<f64>,
+        spot: f64,
+    ) -> Self {
+        Self {
+            times,
+            spot,
+            max_prepaid: spot,
+            log_discounts,
+            log_prepaid: vec![0.; times.len()],
+        }
+    }
+}
+
+impl DividendSchedule {
+    fn cash_flows_before(&self, maturity: f64) -> Vec<CashDividend> {
+        cash_events_before(&self.events, maturity)
+            .map(|event| CashDividend {
+                time: event.estimated_time,
+                amount: event.estimated_cash,
+            })
+            .collect()
+    }
+}
+
+impl CarryCurve {
+    /// Yield and cash flows for the American tree. Once a discrete payment is
+    /// included, use only the residual continuous yield to avoid double counting.
+    pub(crate) fn tree_dividends(&self, j: usize) -> (f64, Vec<CashDividend>) {
+        let Some(schedule) = self.dividends.as_ref() else {
+            return (self.q[j], Vec::new());
+        };
+        let cash_flows = schedule.cash_flows_before(self.times[j]);
+        let yield_rate = if cash_flows.is_empty() {
+            self.q[j]
+        } else {
+            self.q_cont[j]
+        };
+        (yield_rate, cash_flows)
+    }
+
+    /// A delivery block must see the same discount path before and after merging.
+    pub(crate) fn futures_discount_schedule<'a>(
+        &self,
+        group: &DeliveryGroup,
+        times: &'a [f64],
+    ) -> TreeSchedule<'a> {
+        debug_assert_eq!(times.len(), group.expiries().len() + 1);
+        debug_assert_eq!(times[0], 0.0);
+        let mut log_discounts = Vec::with_capacity(times.len());
+        log_discounts.push(0.0);
+        for (k, &j) in group.expiries().iter().enumerate() {
+            debug_assert_eq!(times[k + 1], self.times[j]);
+            log_discounts.push(self.d[j].ln());
+        }
+        TreeSchedule {
+            times,
+            spot: 1.0,
+            max_prepaid: 1.0,
+            log_discounts,
+            log_prepaid: Vec::new(),
+        }
+    }
+
+    /// A knot below the tree floor has no sensitivity to its prepaid input.
+    pub(crate) fn unfloored_prepaid(&self, j: usize) -> Option<f64> {
+        let prepaid = self.prepaid_with_published_dividends(j);
+        (prepaid / self.s0 >= MIN_PREPAID_RATIO).then_some(prepaid)
+    }
+
+    /// Include t = 0 and add back the inferred dividend steps before log
+    /// interpolation. The tree will escrow its own pre-expiry cash flows.
+    pub(crate) fn tree_schedule<'a>(&self, times: &'a [f64]) -> TreeSchedule<'a> {
+        debug_assert_eq!(&times[1..], self.maturities());
+        let mut log_discounts = Vec::with_capacity(times.len());
+        let mut log_prepaid = Vec::with_capacity(times.len());
+        let mut max_prepaid = self.s0;
+        log_discounts.push(0.0);
+        log_prepaid.push(0.0);
+        for j in 0..self.times.len() {
+            log_discounts.push(self.d[j].ln());
+            let prepaid = self.prepaid_with_published_dividends(j);
+            max_prepaid = max_prepaid.max(prepaid);
+            log_prepaid.push(log_price_ratio(prepaid, self.s0).max(MIN_PREPAID_RATIO.ln()));
+        }
+        TreeSchedule {
+            times,
+            spot: self.s0,
+            max_prepaid,
+            log_discounts,
+            log_prepaid,
+        }
+    }
+}
 
 /// Bound the quadratic work of tree rollback and storage of the adjoint trace.
 pub(crate) const MAX_TREE_STEPS: usize = 4_096;

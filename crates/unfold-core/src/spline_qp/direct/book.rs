@@ -14,8 +14,6 @@
 
 use std::ops::Range;
 
-use crate::black::normalized_vega_sigma;
-use crate::black::total_variance;
 use crate::carry::curve::CarryCurve;
 use crate::chain::OptionKind;
 use crate::chain::PreparedChain;
@@ -24,9 +22,12 @@ use crate::chain::contrast::Contrast;
 use crate::chain::contrast::contrast;
 use crate::prices::EuropeanCall;
 use crate::prices::RawPrice;
+use crate::pricing::black::normalized_vega_sigma;
+use crate::pricing::black::total_variance;
+use crate::pricing::calendar::ContractPricer;
+use crate::pricing::surface::Surface;
 use crate::spline_qp::LOGNORMAL;
 use crate::spline_qp::SplineConfig;
-use crate::spline_qp::Surface;
 use crate::spline_qp::basis::Basis;
 use crate::spline_qp::qp::Qp;
 use crate::spline_qp::qp::Row as QpRow;
@@ -484,7 +485,7 @@ pub(super) fn reliability(
     for (j, rows) in chain.expiry_rows().enumerate() {
         let (f, d, t) = (carry.f[j], carry.d[j], carry.times[j]);
         let selection = pilot.resolved_quote_selection()[j];
-        let pricer = pilot.try_expiry(j)?.pricer();
+        let pricer = ContractPricer::try_new(pilot, j)?;
         // On a funded spot term with no pairs, discarding every deep ITM
         // quote would leave a whole wing without any price observations.
         let funded_wing = !chain.spec.is_futures()
@@ -617,7 +618,7 @@ pub(super) fn standalone_smoothing(
     let carry = pilot.carry();
     let (f, d, t) = (carry.f[0], carry.d[0], carry.times[0]);
     let scale = carry.premium_scale(0);
-    let pricer = pilot.try_expiry(0)?.pricer();
+    let pricer = ContractPricer::try_new(pilot, 0)?;
     let mut indices = chain.expiries[0]
         .rows
         .clone()

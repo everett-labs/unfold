@@ -1,4 +1,4 @@
-// Copyright 2026 Everett Labs Developers
+// Copyright 2027 Everett Labs Developers
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
@@ -18,23 +18,23 @@
 use std::alloc::Layout;
 use std::iter;
 
-use crate::american::grid::JUMP_DRIFT_MARGIN;
-use crate::american::grid::MAX_STEP_DISCOUNT;
-use crate::american::grid::MAX_STEP_GROWTH;
-use crate::american::grid::MIN_ESCROW_RATIO;
-use crate::american::grid::MIN_SCALE;
-use crate::american::grid::MIN_STEP_DISCOUNT;
-use crate::american::grid::MIN_STEP_GROWTH;
-use crate::american::rollback::MIN_PROB;
-use crate::american::tangent::Earlier;
-use crate::american::tangent::Jet;
-use crate::american::tangent::Node;
-use crate::american::tangent::Payment;
-use crate::american::tangent::SpotSchedule;
-use crate::american::tangent::TangentLattice;
-use crate::american::tangent::TangentStep;
 use crate::carry::curve::ImpliedDividend;
 use crate::chain::OptionKind;
+use crate::pricing::american::grid::JUMP_DRIFT_MARGIN;
+use crate::pricing::american::grid::MAX_STEP_DISCOUNT;
+use crate::pricing::american::grid::MAX_STEP_GROWTH;
+use crate::pricing::american::grid::MIN_ESCROW_RATIO;
+use crate::pricing::american::grid::MIN_SCALE;
+use crate::pricing::american::grid::MIN_STEP_DISCOUNT;
+use crate::pricing::american::grid::MIN_STEP_GROWTH;
+use crate::pricing::american::rollback::MIN_PROB;
+use crate::pricing::american::tangent::Earlier;
+use crate::pricing::american::tangent::Jet;
+use crate::pricing::american::tangent::Node;
+use crate::pricing::american::tangent::Payment;
+use crate::pricing::american::tangent::SpotSchedule;
+use crate::pricing::american::tangent::TangentLattice;
+use crate::pricing::american::tangent::TangentStep;
 use crate::support::error::Result;
 use crate::support::error::UnfoldError;
 

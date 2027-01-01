@@ -1,4 +1,4 @@
-// Copyright 2026 Everett Labs Developers
+// Copyright 2027 Everett Labs Developers
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
@@ -15,17 +15,17 @@
 //! Broadie–Detemple binomial Black–Scholes rollback. The final interval is
 //! analytic. Earlier intervals compare continuation with available exercise.
 
-use crate::american::ExerciseFloor;
-use crate::american::ExerciseTree;
-use crate::american::grid::ExerciseEvent;
-use crate::american::grid::FINE;
-use crate::american::grid::Lattice;
-use crate::american::grid::Step;
-use crate::american::grid::TerminalKnot;
-use crate::black::MIN_VARIANCE;
-use crate::black::black_price;
 use crate::chain::OptionKind;
 use crate::prices::ExercisePremium;
+use crate::pricing::american::ExerciseFloor;
+use crate::pricing::american::ExerciseTree;
+use crate::pricing::american::grid::ExerciseEvent;
+use crate::pricing::american::grid::FINE;
+use crate::pricing::american::grid::Lattice;
+use crate::pricing::american::grid::Step;
+use crate::pricing::american::grid::TerminalKnot;
+use crate::pricing::black::MIN_VARIANCE;
+use crate::pricing::black::black_price;
 use crate::support::numerics::norm_cdf;
 
 pub(super) const MIN_VOL: f64 = 1e-3;

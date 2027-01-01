@@ -22,9 +22,6 @@ use std::ops::Range;
 
 use exn::bail;
 
-use crate::american::ExerciseFloor;
-use crate::black::implied_s_from_time_value;
-use crate::black::normalized_vega_sigma;
 use crate::carry::curve::CarryCurve;
 use crate::chain::DeliverySlice;
 use crate::chain::OptionKind;
@@ -37,10 +34,14 @@ use crate::chain::is_selected;
 use crate::prices::EuropeanCall;
 use crate::prices::RawPrice;
 use crate::prices::RawSpread;
+use crate::pricing::american::ExerciseFloor;
+use crate::pricing::black::implied_s_from_time_value;
+use crate::pricing::black::normalized_vega_sigma;
 use crate::spline_qp::CallSpline;
 use crate::spline_qp::SplineConfig;
 use crate::spline_qp::qp::Qp;
 use crate::spline_qp::qp::Row;
+use crate::spline_qp::spline::valid_width;
 use crate::support::error::Result;
 use crate::support::error::UnfoldError;
 use crate::support::numerics::central_half;
@@ -554,10 +555,6 @@ pub(super) fn observations(
         })
         .collect();
     Ok(observations)
-}
-
-pub(super) fn valid_width(width: f64) -> bool {
-    width.is_finite() && width > 0. && (4. * width).exp().is_finite()
 }
 
 fn half_gap(a: &Observation, b: &Observation) -> f64 {

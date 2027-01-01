@@ -20,10 +20,6 @@ use std::sync::OnceLock;
 
 use exn::bail;
 
-use crate::american::TerminalPrices;
-use crate::american::TreeMarket;
-use crate::black::normalized_vega_sigma;
-use crate::black::total_variance;
 use crate::carry::curve::CarryCurve;
 use crate::carry::curve::CarrySource::JointFit;
 use crate::carry::curve::CarrySource::SpotReference;
@@ -36,13 +32,17 @@ use crate::chain::PreparedRateCurve;
 use crate::chain::RATE_DEADBAND;
 use crate::chain::ResolvedQuoteSelection;
 use crate::chain::Row as ChainRow;
-use crate::expiry::CalendarPricers;
 use crate::prices::NormalizedCall;
 use crate::prices::RawSpread;
+use crate::pricing::american::TerminalPrices;
+use crate::pricing::american::TreeMarket;
+use crate::pricing::black::normalized_vega_sigma;
+use crate::pricing::black::total_variance;
+use crate::pricing::calendar::CalendarPricers;
+use crate::pricing::calendar::ContractPricer;
+use crate::pricing::surface::Surface;
 use crate::spline_qp::GAP;
 use crate::spline_qp::LOGNORMAL;
-use crate::spline_qp::SplineSolution;
-use crate::spline_qp::Surface;
 use crate::spline_qp::basis::Basis;
 use crate::spline_qp::direct::DIVIDEND_FLOOR_TOL;
 use crate::spline_qp::direct::DividendMode;
@@ -63,7 +63,8 @@ use crate::spline_qp::qp::Qp;
 use crate::spline_qp::qp::Row;
 use crate::spline_qp::quotes::GUARD;
 use crate::spline_qp::quotes::PendingLoss;
-use crate::spline_qp::violations;
+use crate::spline_qp::spline::SplineSolution;
+use crate::spline_qp::spline::violations;
 use crate::support::error::Result;
 use crate::support::error::UnfoldError;
 use crate::support::numerics::median;
@@ -2087,7 +2088,7 @@ impl<'a> Step<'a> {
         let (f, t) = (at.f[j], at.times[j]);
         let tangent = market.tangent_for_expiry(j, self.current.default_min_tree_steps);
         let curve = self.current.curve(j);
-        let pricer = self.current.try_expiry(j)?.pricer();
+        let pricer = ContractPricer::try_new(self.current, j)?;
         let mut rows = chain.expiries[j]
             .rows
             .clone()
@@ -2810,7 +2811,7 @@ impl<'a> Step<'a> {
         let chain = self.probe.chain;
         let batches = chain.map_expiries(|j| {
             let quotes = &self.model.quotes[j];
-            let pricer = trial.try_expiry(j)?.pricer();
+            let pricer = ContractPricer::try_new(trial, j)?;
             let mut local_cache = TerminalPrices::default();
             let mut reprice = |kind, k| -> Result<(f64, f64)> {
                 let price = pricer.audit_price(kind, k, Some(&mut local_cache))?.value();
@@ -2845,7 +2846,7 @@ impl<'a> Step<'a> {
                     } else {
                         let prev = match previous {
                             Some(ref prev) => prev,
-                            None => previous.insert(self.current.try_expiry(j)?.pricer()),
+                            None => previous.insert(ContractPricer::try_new(self.current, j)?),
                         };
                         let value = prev.price(r.kind, k)?;
                         let opposite = if r.opposite.is_none() {

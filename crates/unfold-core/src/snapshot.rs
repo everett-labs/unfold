@@ -1,4 +1,4 @@
-// Copyright 2026 Everett Labs Developers
+// Copyright 2027 Everett Labs Developers
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
@@ -27,7 +27,6 @@ use serde::Serializer;
 use serde::de::Error as DeError;
 use serde::ser::Error;
 
-use crate::american::validate_tree_steps;
 use crate::carry::curve::CarryCurve;
 use crate::carry::curve::CarrySource;
 use crate::carry::curve::DividendSchedule;
@@ -44,12 +43,13 @@ use crate::chain::SettlementKind;
 use crate::chain::UnderlyingKind;
 use crate::chain::same_maturity;
 use crate::chain::serialize_finite;
-use crate::expiry::resolve_density;
-use crate::spline_qp::CallSpline;
-use crate::spline_qp::ExpirySpline;
-use crate::spline_qp::SplineSolution;
-use crate::spline_qp::Surface;
-use crate::spline_qp::quotes::valid_width;
+use crate::pricing::american::validate_tree_steps;
+use crate::pricing::surface::Surface;
+use crate::spline_qp::spline::CallSpline;
+use crate::spline_qp::spline::ExpirySpline;
+use crate::spline_qp::spline::SplineSolution;
+use crate::spline_qp::spline::resolve_density;
+use crate::spline_qp::spline::valid_width;
 use crate::support::error::Exn;
 use crate::support::error::Result;
 use crate::support::error::UnfoldError;
@@ -300,9 +300,9 @@ impl ExpirySnapshot {
 impl From<&Surface> for SurfaceSnapshot {
     fn from(surface: &Surface) -> Self {
         let carry = surface.carry();
-        let linear = !surface.spec.is_inverse();
+        let linear = !surface.spec().is_inverse();
         let expiries = surface
-            .slices
+            .slices()
             .iter()
             .enumerate()
             .map(|(j, slice)| {
@@ -312,7 +312,7 @@ impl From<&Surface> for SurfaceSnapshot {
                     maturity: carry.times[j],
                     label: carry.labels()[j].clone(),
                     delivery: carry.deliveries()[j].clone(),
-                    quote_selection: surface.quote_selection[j],
+                    quote_selection: surface.resolved_quote_selection()[j],
                     forward: carry.f[j],
                     // Margin contracts also price with the actual solver values.
                     prepaid_forward: linear.then(|| carry.a[j]),
@@ -332,10 +332,10 @@ impl From<&Surface> for SurfaceSnapshot {
             .collect();
         Self {
             version: Self::SCHEMA_VERSION,
-            spec: surface.spec,
+            spec: surface.spec(),
             spot: carry.spot(),
             default_min_tree_steps: surface.default_min_tree_steps as u64,
-            solver_tol: surface.solver_tol,
+            solver_tol: surface.solver_tol(),
             expiries,
         }
     }
@@ -683,17 +683,16 @@ impl Surface {
     }
 
     fn validate_delivery_clocks_and_tails(&self) -> Result<()> {
-        for pair in self.carry.calendar.pairs() {
+        let selection = self.resolved_quote_selection();
+        for pair in self.carry().calendar.pairs() {
             let (i, j) = (pair.earlier(), pair.later());
-            if self.quote_selection[i] != self.quote_selection[j]
-                || !self.curve(i).nests_within(self.curve(j))
-            {
+            if selection[i] != selection[j] || !self.curve(i).nests_within(self.curve(j)) {
                 bail!(
                     UnfoldError::invalid_input("inconsistent delivery").with_expiry_indices([i, j])
                 );
             }
         }
-        for group in self.carry.calendar.groups() {
+        for group in self.carry().calendar.groups() {
             let indices = group.expiries();
             let clock = self.increasing_atm_variances(indices.iter().copied());
             if !clock.iter().all(|v| v.is_finite())
@@ -703,11 +702,14 @@ impl Surface {
                 bail!(UnfoldError::invalid_input("invalid variance clock"));
             }
         }
-        for clock in &self.tree_clocks {
-            if !clock.variances.iter().all(|v| v.is_finite())
-                || !clock.variances.windows(2).all(|p| p[0] < p[1])
-            {
-                bail!(UnfoldError::invalid_input("invalid tree variance clock"));
+        if self.spec().is_american() {
+            for group in self.carry().calendar.groups() {
+                let clock = self.tree_clock_for(group.id());
+                if !clock.variances.iter().all(|v| v.is_finite())
+                    || !clock.variances.windows(2).all(|p| p[0] < p[1])
+                {
+                    bail!(UnfoldError::invalid_input("invalid tree variance clock"));
+                }
             }
         }
         Ok(())

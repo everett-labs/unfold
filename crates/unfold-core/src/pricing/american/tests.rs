@@ -1,4 +1,4 @@
-// Copyright 2026 Everett Labs Developers
+// Copyright 2027 Everett Labs Developers
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
@@ -31,17 +31,20 @@ use crate::OptionChain;
 use crate::OptionKind;
 use crate::PremiumStyle::Upfront;
 use crate::Quote;
-use crate::Surface;
-use crate::american::DriftModel;
-use crate::american::ExerciseTree;
-use crate::american::TreeInputs;
-use crate::american::TreeMarket;
-use crate::black::black_price;
-use crate::black::normalized_call_from_w;
-use crate::carry::curve::CashDividend;
-use crate::carry::curve::TreeSchedule;
-use crate::spline_qp::CallSpline;
+use crate::carry::curve::DividendSchedule;
+use crate::pricing::american::CashDividend;
+use crate::pricing::american::DriftModel;
+use crate::pricing::american::ExerciseTree;
+use crate::pricing::american::TreeInputs;
+use crate::pricing::american::TreeMarket;
+use crate::pricing::american::TreeSchedule;
+use crate::pricing::black::black_price;
+use crate::pricing::black::normalized_call_from_w;
+use crate::pricing::surface::Surface;
+use crate::spline_qp::spline::CallSpline;
+use crate::support::testing::carry_row;
 use crate::support::testing::load_fixture;
+use crate::support::testing::test_carry;
 use crate::unfold;
 use crate::unfold_with;
 
@@ -58,12 +61,12 @@ fn delivery_carry<const N: usize>(
         .into_iter()
         .zip(discounts)
         .map(|(t, d)| {
-            let mut row = tangent::row(t, forward, d, None, None);
+            let mut row = carry_row(t, forward, d, None, None);
             row.delivery = Some("A");
             row
         })
         .collect::<Vec<_>>();
-    CarryCurve::from_snapshot(ContractSpec::linear_futures(American, Upfront), None, &rows).unwrap()
+    test_carry(ContractSpec::linear_futures(American, Upfront), None, &rows).unwrap()
 }
 
 fn futures_surface(near_rate: f64, far_rate: f64, increment: f64) -> Surface {
@@ -1070,4 +1073,49 @@ fn check_spot_consistency(chain: &OptionChain, fit: &crate::Fit) -> crate::Resul
         check_expiry_strikes(expiry.pricer(), spot, discount, prepaid, &strikes[j])?;
     }
     Ok(())
+}
+
+#[test]
+fn tree_discounts_stay_finite_and_nonincreasing_on_flat_and_falling_spans() {
+    let high = f64::MAX.ln();
+    let lower = f64::from_bits(high.to_bits() - 1);
+    let tree =
+        TreeSchedule::zero_yield_for_test(&[0., 1., 101., 1101.], vec![0., high, high, lower], 1.);
+    let peak = tree.discount(1.);
+    assert!(peak.is_finite());
+    for time in 2..=101 {
+        assert_eq!(tree.discount(f64::from(time)), peak);
+    }
+    for time in 101..1101 {
+        let start = tree.discount(f64::from(time));
+        let end = tree.discount(f64::from(time + 1));
+        assert!(end > 0. && end / start <= 1.);
+    }
+    assert_eq!(tree.discount(1101.), lower.exp());
+}
+
+#[test]
+fn dividend_windows_skip_gaps_and_reuse_cash_amounts_across_expiries() {
+    let schedule = DividendSchedule::new(
+        &[0.25, 0.50, 0.75, 1.0],
+        &[0.98, 0.96, 0.94, 0.92],
+        vec![0.98_f64.sqrt(), 0.0, 2. * (0.96_f64 * 0.94).sqrt(), 0.0],
+        vec![None; 4],
+        100.,
+    )
+    .unwrap();
+    let [first, second] = schedule.events.as_slice() else {
+        panic!("expected two events");
+    };
+    assert_eq!((first.earliest, first.latest), (0.0, 0.25));
+    assert_eq!((second.earliest, second.latest), (0.50, 0.75));
+    assert_eq!(first.estimated_time, 0.125);
+    assert_eq!(second.estimated_time, 0.625);
+    assert_abs_diff_eq!(first.estimated_cash, 1.0, epsilon = 1e-12);
+    assert_abs_diff_eq!(second.estimated_cash, 2.0, epsilon = 1e-12);
+    let all = schedule.cash_flows_before(1.0);
+    assert_eq!(all.len(), 2);
+    assert_eq!(schedule.cash_flows_before(0.25), all[..1]);
+    assert_eq!(schedule.cash_flows_before(0.50), all[..1]);
+    assert_eq!(schedule.cash_flows_before(0.75), all);
 }

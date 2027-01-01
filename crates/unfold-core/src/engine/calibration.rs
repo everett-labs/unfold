@@ -16,7 +16,6 @@
 
 use std::time::Instant;
 
-use crate::american::TerminalPrices;
 use crate::carry::estimate_carry;
 use crate::carry::screen::ScreenedCarry;
 use crate::carry::screen::prepare as screen_carry;
@@ -25,8 +24,9 @@ use crate::chain::QuoteSelection;
 use crate::chain::ResolvedQuoteSelection;
 use crate::engine::FitConfig;
 use crate::engine::Timing;
+use crate::pricing::american::TerminalPrices;
+use crate::pricing::surface::Surface;
 use crate::spline_qp::Probe;
-use crate::spline_qp::Surface;
 use crate::spline_qp::direct::CashPolicy;
 use crate::spline_qp::direct::DirectConfig;
 use crate::spline_qp::direct::DirectFit;

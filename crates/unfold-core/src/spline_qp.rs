@@ -21,8 +21,7 @@ pub(crate) mod direct;
 mod grid;
 mod qp;
 mod quotes;
-mod spline;
-mod surface;
+pub(crate) mod spline;
 
 use std::collections::BTreeMap;
 use std::collections::BTreeSet;
@@ -31,18 +30,20 @@ use std::collections::btree_map::Entry;
 
 use exn::bail;
 
-use crate::american::TerminalPrices;
-use crate::black::implied_s_from_time_value;
-use crate::black::normalized_call_from_w;
-use crate::black::normalized_vega_sigma;
 use crate::carry::curve::CarryCurve;
+use crate::chain::DeliveryGroupId;
 use crate::chain::DeliveryPair;
 use crate::chain::OptionKind;
 use crate::chain::PreparedChain;
 use crate::chain::QuoteSelection;
 use crate::chain::ResolvedQuoteSelection;
-use crate::expiry::CalendarPrice;
-use crate::expiry::CalendarPricers;
+use crate::pricing::american::TerminalPrices;
+use crate::pricing::black::implied_s_from_time_value;
+use crate::pricing::black::normalized_call_from_w;
+use crate::pricing::black::normalized_vega_sigma;
+use crate::pricing::calendar::CalendarPrice;
+use crate::pricing::calendar::CalendarPricers;
+use crate::pricing::surface::Surface;
 use crate::spline_qp::basis::Basis;
 use crate::spline_qp::basis::WingGuide;
 use crate::spline_qp::calendar::Refinement;
@@ -59,7 +60,8 @@ use crate::spline_qp::quotes::SparseSmoothing;
 use crate::spline_qp::quotes::expand_outside;
 use crate::spline_qp::quotes::observations;
 use crate::spline_qp::quotes::weights;
-use crate::spline_qp::surface::AnchorTarget;
+use crate::spline_qp::spline::ExpirySpline;
+use crate::spline_qp::spline::SplineSolution;
 use crate::support::error::Result;
 use crate::support::error::ResultContextExt;
 use crate::support::error::SolverStatus;
@@ -69,13 +71,8 @@ use crate::support::error::positive;
 use crate::support::parallel::ScheduleOrder;
 use crate::support::parallel::map_indices;
 
-pub use crate::spline_qp::surface::Surface;
-pub use crate::spline_qp::surface::snapshot::SurfaceSnapshot;
-
 pub(crate) use crate::spline_qp::spline::CallSpline;
 pub(crate) use crate::spline_qp::spline::violations;
-#[cfg(test)]
-pub(crate) use crate::spline_qp::surface::snapshot::SnapshotExpiry;
 
 const GAP: f64 = 1e-8;
 const LOGNORMAL: f64 = 0.002;
@@ -162,17 +159,6 @@ impl SplineConfig {
         }
         Ok(())
     }
-}
-
-#[derive(Debug, Clone)]
-struct ExpirySpline {
-    curve: CallSpline,
-    width: f64,
-    quoted_strike_range: Option<(f64, f64)>,
-}
-
-pub(crate) struct SplineSolution {
-    slices: Vec<ExpirySpline>,
 }
 
 impl SplineSolution {
@@ -738,10 +724,8 @@ impl<'a> Probe<'a> {
         // Match the audit, which covers every listed contract on both rights.
         let pairs = carry.calendar.pairs();
         let tolerance = step.calendar_tolerance(carry);
-        let pricers = candidate
-            .expiries()
-            .enumerate()
-            .map(|(j, expiry)| CalendarPricers::new(expiry).at_expiries([self.input_index(j)]))
+        let pricers = (0..candidate.n_expiries())
+            .map(|j| CalendarPricers::new(candidate, j).at_expiries([self.input_index(j)]))
             .collect::<Result<Vec<_>>>()?;
         // The pair count already determined how much work can run in parallel.
         // Applying the threshold again to the batches would serialize large
@@ -911,8 +895,7 @@ impl<'a> Probe<'a> {
                         let pricer = match shifted.entry(expiry) {
                             Entry::Occupied(e) => e.into_mut(),
                             Entry::Vacant(e) => {
-                                let slice = surface.try_expiry(expiry)?;
-                                e.insert(CalendarPricers::new(slice).at_expiries(index)?)
+                                e.insert(CalendarPricers::new(surface, expiry).at_expiries(index)?)
                             }
                         };
                         Ok(price.shifted(pricer, *kind, *k).at_expiries(index)?.value())
@@ -944,6 +927,79 @@ impl<'a> Probe<'a> {
             }
         }
         Ok((cuts, cache))
+    }
+}
+
+/// A fixed pair of previous slices and their ATM variance interpolation weight.
+#[derive(Clone, Copy)]
+struct AnchorTarget<'a> {
+    surface: &'a Surface,
+    lo: usize,
+    hi: usize,
+    alpha: f64,
+}
+
+impl<'a> AnchorTarget<'a> {
+    fn resolve(previous: Option<&'a Surface>, chain: &PreparedChain<'_>) -> Vec<Option<Self>> {
+        let mut targets = vec![None; chain.expiries.len()];
+        let Some(surface) = previous else {
+            return targets;
+        };
+        let previous_calendar = &surface.carry().calendar;
+        for group in chain.calendar.groups() {
+            let first = &chain.expiries[group.first_expiry()];
+            let Some(id) = previous_calendar.matching_group(surface.spec(), first) else {
+                continue;
+            };
+            for &j in group.expiries() {
+                targets[j] = Some(Self::group_anchor(surface, id, chain.expiries[j].maturity));
+            }
+        }
+        targets
+    }
+
+    /// Clamp to the matching group's endpoints and interpolate only in its own ATM variance.
+    fn group_anchor(surface: &'a Surface, id: DeliveryGroupId, t: f64) -> Self {
+        let group = surface.carry().calendar.group(id).expiries();
+        let times = surface.maturities();
+        let hi = group.partition_point(|&j| times[j] < t);
+        let lo = hi.saturating_sub(1);
+        let hi = hi.min(group.len() - 1);
+        let (left, right) = (group[lo], group[hi]);
+        let nearest = if t - times[left] <= times[right] - t {
+            left
+        } else {
+            right
+        };
+        let distance = (times[nearest] - t).abs();
+        let exact = if surface.spec().is_futures() {
+            distance <= 1e-12
+        } else {
+            distance < 1e-12
+        };
+        if lo == hi || exact {
+            return Self {
+                surface,
+                lo: nearest,
+                hi: nearest,
+                alpha: 0.0,
+            };
+        }
+
+        Self {
+            surface,
+            lo: left,
+            hi: right,
+            alpha: surface.variance_weight(id, lo, hi, t),
+        }
+    }
+
+    fn call(self, x: f64) -> f64 {
+        let left = self.surface.curve(self.lo).call(x);
+        if self.lo == self.hi {
+            return left;
+        }
+        (1.0 - self.alpha) * left + self.alpha * self.surface.curve(self.hi).call(x)
     }
 }
 

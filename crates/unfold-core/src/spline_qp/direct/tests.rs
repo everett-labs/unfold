@@ -22,10 +22,10 @@ use crate::OptionChain;
 use crate::OptionKind;
 use crate::PremiumStyle::Upfront;
 use crate::Quote;
-use crate::black::black_price;
 use crate::carry::CarryConfig;
 use crate::carry::screen::prepare;
 use crate::engine::FitConfig;
+use crate::pricing::black::black_price;
 
 impl Default for DirectConfig {
     fn default() -> Self {

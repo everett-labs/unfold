@@ -21,11 +21,6 @@ mod pricer;
 
 use std::fmt;
 
-use crate::black::BlackGreeks;
-use crate::black::DeltaBasis;
-use crate::black::GreekScale;
-use crate::black::implied_s_from_time_value;
-use crate::black::total_variance;
 use crate::carry::curve::CarryPoint;
 use crate::carry::curve::CarryQuery;
 use crate::carry::curve::CarrySource;
@@ -38,11 +33,19 @@ use crate::expiry::greeks::dual;
 use crate::expiry::greeks::scale;
 use crate::expiry::greeks::surface;
 use crate::prices::NormalizedCall;
-use crate::spline_qp::Surface;
+use crate::pricing::black::BlackGreeks;
+use crate::pricing::black::DeltaBasis;
+use crate::pricing::black::GreekScale;
+use crate::pricing::black::filter_iv;
+use crate::pricing::black::implied_s_from_time_value;
+use crate::pricing::black::implied_vol_from_normalized_call;
+use crate::pricing::black::total_variance;
+use crate::pricing::black::usable_iv;
+use crate::pricing::surface::Surface;
 use crate::support::error::Result;
-use crate::support::error::UnfoldError;
 use crate::support::error::non_negative;
 use crate::support::error::positive;
+use crate::support::numerics::smoothstep;
 
 pub use crate::expiry::delta::DeltaPoint;
 pub use crate::expiry::distribution::Distribution;
@@ -54,12 +57,6 @@ pub use crate::expiry::distribution::VarianceBreakdown;
 pub use crate::expiry::greeks::DualGreeks;
 pub use crate::expiry::greeks::SurfaceGreeks;
 pub use crate::expiry::pricer::Pricer;
-
-pub(crate) use crate::expiry::distribution::Cumulative;
-pub(crate) use crate::expiry::distribution::DEFAULT_SHAPE_TOLERANCE;
-pub(crate) use crate::expiry::distribution::resolve_density;
-pub(crate) use crate::expiry::pricer::CalendarPrice;
-pub(crate) use crate::expiry::pricer::CalendarPricers;
 
 /// Terminal price divided by the forward, independent of the active coordinate.
 #[derive(Clone, Copy, Debug, PartialEq, PartialOrd)]
@@ -129,29 +126,120 @@ impl Surface {
         })
     }
 
-    pub(crate) fn try_expiry(&self, index: usize) -> Result<Expiry<'_>> {
-        self.expiry(index).ok_or_else(|| {
-            exn::Exn::new(UnfoldError::solver_failure(format!(
-                "expiry index {index} out of range (len {})",
-                self.n_expiries()
-            )))
-        })
-    }
-
     /// Scoring and calendar coverage must identify the same listed contract.
     pub(crate) fn matching_expiry(
         &self,
         expiry: &PreparedExpiry<'_>,
     ) -> Option<(usize, Expiry<'_>)> {
-        self.expiries().enumerate().find(|(j, e)| {
-            expiry.matches_maturity(e.maturity())
-                && self
-                    .carry()
-                    .calendar
-                    .group_of(*j)
-                    .key()
-                    .matches_contract(self.spec(), expiry)
+        self.matching_expiry_index(expiry).map(|index| {
+            (
+                index,
+                Expiry {
+                    surface: self,
+                    index,
+                },
+            )
         })
+    }
+
+    /// Tail-smoothed European implied volatility at expiry `j` and ratio `K / F`.
+    ///
+    /// As normalized time value falls from 6e−5 to 1.8e−5, move from the
+    /// Black inverse to the shifted reference IV. Wing IV may then diverge from
+    /// the implied volatility of [`Expiry::european_price`].
+    #[inline]
+    pub(crate) fn smoothed_iv_at_ratio(&self, j: usize, x: f64) -> f64 {
+        let call = self.curve(j).normalized_call(x);
+        let c = call.value();
+        let time_value = if x >= 1.0 { c } else { c - (1.0 - x) };
+        let strict_iv = implied_vol_from_normalized_call(x, call, self.maturities()[j]);
+        let reference_iv = self.reference_iv(j);
+        let (tail_delta_l, tail_delta_r) = self.tail_deltas(j);
+        let delta = if x >= 1.0 { tail_delta_r } else { tail_delta_l };
+        let iv_tail = (reference_iv + delta).max(1e-4);
+
+        let log_lo = 1.8e-5_f64.ln();
+        let log_hi = 6.0e-5_f64.ln();
+        let blend = smoothstep(time_value.max(1e-16).ln(), log_lo, log_hi);
+        let spline_iv = if strict_iv.is_finite() {
+            strict_iv
+        } else {
+            iv_tail
+        };
+        blend * spline_iv + (1.0 - blend) * iv_tail
+    }
+
+    fn tail_deltas(&self, j: usize) -> (f64, f64) {
+        *self.tail_deltas[j].get_or_init(|| {
+            let curve = self.curve(j);
+            let peak = curve
+                .breaks()
+                .iter()
+                .map(|&x| curve.density(x))
+                .fold(0.0_f64, f64::max);
+            let density_floor = 1e-5 * peak;
+            (
+                self.tail_offset(j, OptionKind::Put, density_floor),
+                self.tail_offset(j, OptionKind::Call, density_floor),
+            )
+        })
+    }
+
+    /// Match the reference IV to the spline at the outermost reliable time value.
+    /// A put measures time value on the left wing, a call on the right.
+    fn tail_offset(&self, j: usize, wing: OptionKind, density_floor: f64) -> f64 {
+        const TARGET: f64 = 5e-5;
+        let curve = self.curve(j);
+        let grid = curve.breaks();
+        let time_value = |x: f64, call: f64| match wing {
+            OptionKind::Put => call - (1.0 - x),
+            OptionKind::Call => call,
+        };
+        let reliable = |&i: &usize| {
+            let x = grid[i];
+            let on_wing = match wing {
+                OptionKind::Put => x <= 1.0,
+                OptionKind::Call => x >= 1.0,
+            };
+            on_wing && time_value(x, curve.call(x)) >= TARGET && curve.density(x) >= density_floor
+        };
+        let mut knots = 0..grid.len();
+        let inner = match wing {
+            OptionKind::Put => knots.find(reliable),
+            OptionKind::Call => knots.rfind(reliable),
+        };
+        let Some(i) = inner else {
+            return 0.0;
+        };
+        let outer = match wing {
+            OptionKind::Put => i.checked_sub(1),
+            OptionKind::Call => (i + 1 < grid.len()).then_some(i + 1),
+        };
+
+        let mut x = grid[i];
+        if let Some(next) = outer.filter(|&k| time_value(grid[k], curve.call(grid[k])) < TARGET) {
+            // Inside and outside refer to distance from the forward, so this
+            // bisection works in either direction.
+            let mut inside = x;
+            let mut outside = grid[next];
+            for _ in 0..8 {
+                let mid = 0.5 * (inside + outside);
+                if time_value(mid, curve.call(mid)) >= TARGET {
+                    inside = mid;
+                } else {
+                    outside = mid;
+                }
+            }
+            x = 0.5 * (inside + outside);
+        }
+        let call = curve.normalized_call(x);
+        let iv = implied_vol_from_normalized_call(x, call, self.maturities()[j]);
+        let reference = self.reference_iv(j);
+        if iv.is_finite() && reference.is_finite() {
+            (iv - reference).clamp(-0.50, 0.50)
+        } else {
+            0.0
+        }
     }
 
     /// Find a fitted expiry by its exact, case-sensitive label.
@@ -656,11 +744,11 @@ impl<'a> InterpolatedExpiry<'a> {
         Ok(match self.source {
             Source::Mixture(mix) => {
                 let call = mix.blend(|e| e.surface.curve(e.index).call(x.0));
-                Surface::usable_iv(x.0, NormalizedCall::new(call), self.maturity())
+                usable_iv(x.0, NormalizedCall::new(call), self.maturity())
             }
             Source::Contracted(c) => {
                 let iv = implied_s_from_time_value(x.0, c.time_value(x)?) / self.maturity().sqrt();
-                Surface::filter_iv(iv)
+                filter_iv(iv)
             }
         })
     }

@@ -19,10 +19,6 @@ mod step;
 
 use exn::bail;
 
-use crate::american::AmericanConfig;
-use crate::american::TerminalPrices;
-use crate::american::validate_trace;
-use crate::audit::audit_american_calendar;
 use crate::carry::curve::CarryCurve;
 use crate::carry::curve::discount_bounds;
 use crate::carry::curve::rate_bounds;
@@ -37,12 +33,15 @@ use crate::chain::RATE_DEADBAND;
 use crate::chain::ResolvedQuoteSelection;
 use crate::chain::contrast::Contrast;
 use crate::chain::selected_rows;
-use crate::expiry::CalendarPricers;
+use crate::pricing::american::AmericanConfig;
+use crate::pricing::american::TerminalPrices;
+use crate::pricing::american::validate_trace;
+use crate::pricing::calendar::CalendarPricers;
+use crate::pricing::calendar::check_american_calendar;
+use crate::pricing::surface::Surface;
 use crate::spline_qp::CalendarCut;
 use crate::spline_qp::Probe;
 use crate::spline_qp::SplineConfig;
-use crate::spline_qp::SplineSolution;
-use crate::spline_qp::Surface;
 use crate::spline_qp::direct::book::reliability;
 use crate::spline_qp::direct::book::standalone_smoothing;
 use crate::spline_qp::direct::seed::SpotAnchor;
@@ -54,6 +53,8 @@ use crate::spline_qp::direct::step::Tangents;
 use crate::spline_qp::direct::step::Variables;
 use crate::spline_qp::qp::PredictorPolicy;
 use crate::spline_qp::quotes::Smoothing;
+use crate::spline_qp::quotes::listed_ranges;
+use crate::spline_qp::spline::SplineSolution;
 use crate::support::error::ErrorKind::SolverFailure;
 use crate::support::error::Result;
 use crate::support::error::SolverStatus;
@@ -233,7 +234,12 @@ struct Accepted {
 
 impl Accepted {
     fn into_direct_fit(mut self, listed: &PreparedChain<'_>, passes: usize) -> DirectFit {
-        self.surface.set_listed_ranges(listed);
+        let ranges = listed_ranges(
+            self.surface.carry(),
+            listed,
+            self.surface.resolved_quote_selection(),
+        );
+        self.surface.set_listed_ranges(ranges);
         DirectFit {
             surface: self.surface,
             status: self.status,
@@ -536,7 +542,7 @@ impl DeliverySolver<'_> {
                 }
                 let group = self.chain.calendar.group(delivery.group);
                 let local = self.listed.delivery_block(group);
-                let check = audit_american_calendar(
+                let check = check_american_calendar(
                     &delivery.fit.surface,
                     Some(&local),
                     tolerance,
@@ -597,7 +603,12 @@ impl DeliverySolver<'_> {
             self.cfg.american.min_tree_steps,
             self.cfg.spline.solver_tol,
         );
-        surface.set_listed_ranges(self.listed);
+        let ranges = listed_ranges(
+            surface.carry(),
+            self.listed,
+            surface.resolved_quote_selection(),
+        );
+        surface.set_listed_ranges(ranges);
         Ok(DirectFit {
             surface,
             status,

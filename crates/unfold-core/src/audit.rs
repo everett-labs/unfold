@@ -14,24 +14,106 @@
 
 //! Shape, distribution and calendar checks on the fitted surface.
 
-use std::collections::BTreeSet;
-
 use serde::Deserialize;
 use serde::Serialize;
 
-use crate::american::TerminalPrices;
-use crate::chain::DeliveryPair;
 use crate::chain::OptionChain;
 use crate::chain::OptionKind;
 use crate::chain::PreparedChain;
-use crate::expiry::CalendarPricers;
-use crate::expiry::Expiry;
-use crate::expiry::resolve_density;
-use crate::spline_qp::Surface;
-use crate::spline_qp::violations;
+use crate::pricing::american::TerminalPrices;
+use crate::pricing::calendar::AmericanCalendarCheck;
+use crate::pricing::calendar::CalendarInversion;
+use crate::pricing::calendar::CalendarPricers;
+use crate::pricing::calendar::check_american_calendar;
+use crate::pricing::surface::Surface;
+use crate::spline_qp::spline::resolve_density;
+use crate::spline_qp::spline::violations;
 use crate::support::error::Result;
-use crate::support::error::ResultContextExt;
 use crate::support::error::non_negative;
+
+/// Fixed-strike calendar check for American spot and futures options.
+///
+/// The audit reprices calls and puts at every shared listed strike for consecutive
+/// spot expiries or consecutive expiries within each explicit futures delivery.
+/// Other deliveries may lie between the two expiries on the surface.
+///
+/// | Comparisons | `passed` | `max_violation` |
+/// | --- | --- | --- |
+/// | No chain or no common strikes | `None` | `None` |
+/// | Prices ordered | `Some(true)` | `Some(0.0)` |
+/// | Largest inversion within tolerance | `Some(true)` | `Some(inversion)` |
+/// | Largest inversion above tolerance | `Some(false)` | `Some(inversion)` |
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct AmericanCalendarAudit {
+    /// Verdict for the comparisons actually made. Absent when none were possible.
+    pub passed: Option<bool>,
+    /// Effective tolerance in premium units, including price-scale and tick floors.
+    pub tolerance: f64,
+    /// Largest price inversion in premium units, if any comparisons ran.
+    pub max_violation: Option<f64>,
+    /// Comparable pairs with at least one common listed strike.
+    pub checked_pairs: usize,
+    /// All comparable pairs on the fitted surface, including those without shared strikes.
+    pub total_pairs: usize,
+    /// One comparison per pair, common strike and option kind. Tree refinements do not count
+    /// twice.
+    pub comparisons: usize,
+    /// Largest positive inversion, even within tolerance. `None` if no inversion was observed.
+    pub worst: Option<AmericanCalendarWorst>,
+}
+
+/// The largest observed drop in American premium between comparable expiries.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct AmericanCalendarWorst {
+    /// Zero-based index of the earlier expiry on the fitted surface.
+    pub expiry_lo_index: usize,
+    /// Zero-based index of the later expiry on the fitted surface.
+    pub expiry_hi_index: usize,
+    /// Earlier expiry label, if supplied.
+    pub expiry_lo: Option<String>,
+    /// Later expiry label, if supplied.
+    pub expiry_hi: Option<String>,
+    /// Strike common to both expiries.
+    pub strike: f64,
+    /// Call or put used for both prices.
+    pub kind: OptionKind,
+    /// Audited American premium at the earlier expiry.
+    pub price_lo: f64,
+    /// Audited American premium at the later expiry.
+    pub price_hi: f64,
+    /// Positive difference `price_lo - price_hi` in premium units.
+    pub inversion: f64,
+}
+
+impl From<AmericanCalendarCheck> for AmericanCalendarAudit {
+    fn from(check: AmericanCalendarCheck) -> Self {
+        Self {
+            passed: check.passed,
+            tolerance: check.tolerance,
+            max_violation: check.max_violation,
+            checked_pairs: check.checked_pairs,
+            total_pairs: check.total_pairs,
+            comparisons: check.comparisons,
+            worst: check.worst.map(Into::into),
+        }
+    }
+}
+
+impl From<CalendarInversion> for AmericanCalendarWorst {
+    fn from(worst: CalendarInversion) -> Self {
+        Self {
+            expiry_lo_index: worst.expiry_lo_index,
+            expiry_hi_index: worst.expiry_hi_index,
+            expiry_lo: worst.expiry_lo,
+            expiry_hi: worst.expiry_hi,
+            strike: worst.strike,
+            kind: worst.kind,
+            price_lo: worst.price_lo,
+            price_hi: worst.price_hi,
+            inversion: worst.inversion,
+        }
+    }
+}
 
 /// Shape, distribution and calendar checks returned in [`Fit::audit`](crate::Fit::audit).
 ///
@@ -117,60 +199,6 @@ pub struct CalendarAudit {
     pub skipped_pairs: usize,
 }
 
-/// Fixed-strike calendar check for American spot and futures options.
-///
-/// The audit reprices calls and puts at every shared listed strike for consecutive
-/// spot expiries or consecutive expiries within each explicit futures delivery.
-/// Other deliveries may lie between the two expiries on the surface.
-///
-/// | Comparisons | `passed` | `max_violation` |
-/// | --- | --- | --- |
-/// | No chain or no common strikes | `None` | `None` |
-/// | Prices ordered | `Some(true)` | `Some(0.0)` |
-/// | Largest inversion within tolerance | `Some(true)` | `Some(inversion)` |
-/// | Largest inversion above tolerance | `Some(false)` | `Some(inversion)` |
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub struct AmericanCalendarAudit {
-    /// Verdict for the comparisons actually made. Absent when none were possible.
-    pub passed: Option<bool>,
-    /// Effective tolerance in premium units, including price-scale and tick floors.
-    pub tolerance: f64,
-    /// Largest price inversion in premium units, if any comparisons ran.
-    pub max_violation: Option<f64>,
-    /// Comparable pairs with at least one common listed strike.
-    pub checked_pairs: usize,
-    /// All comparable pairs on the fitted surface, including those without shared strikes.
-    pub total_pairs: usize,
-    /// One comparison per pair, common strike and option kind. Tree refinements do not count
-    /// twice.
-    pub comparisons: usize,
-    /// Largest positive inversion, even within tolerance. `None` if no inversion was observed.
-    pub worst: Option<AmericanCalendarWorst>,
-}
-
-/// The largest observed drop in American premium between comparable expiries.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub struct AmericanCalendarWorst {
-    /// Zero-based index of the earlier expiry on the fitted surface.
-    pub expiry_lo_index: usize,
-    /// Zero-based index of the later expiry on the fitted surface.
-    pub expiry_hi_index: usize,
-    /// Earlier expiry label, if supplied.
-    pub expiry_lo: Option<String>,
-    /// Later expiry label, if supplied.
-    pub expiry_hi: Option<String>,
-    /// Strike common to both expiries.
-    pub strike: f64,
-    /// Call or put used for both prices.
-    pub kind: OptionKind,
-    /// Audited American premium at the earlier expiry.
-    pub price_lo: f64,
-    /// Audited American premium at the later expiry.
-    pub price_hi: f64,
-    /// Positive difference `price_lo - price_hi` in premium units.
-    pub inversion: f64,
-}
-
 /// Check a fitted surface for shape, distribution and calendar violations.
 ///
 /// `tol` applies to shape (including price, slope and density at the joins) and normalized
@@ -219,7 +247,7 @@ pub(crate) fn audit_validated(
     .then(|| {
         let tick = chain.map_or(0.0, PreparedChain::min_tick);
         let tolerance = CalendarPricers::surface_tolerance(surface.carry(), tick, american_tol);
-        audit_american_calendar(surface, chain, tolerance, cache)
+        check_american_calendar(surface, chain, tolerance, cache).map(AmericanCalendarAudit::from)
     })
     .transpose()?;
 
@@ -324,114 +352,6 @@ fn audit_calendar(surface: &Surface, tolerance: f64) -> CalendarAudit {
         max_violation,
         checked_pairs: pairs.len(),
         skipped_pairs: calendar.skipped_pairs(),
-    }
-}
-
-/// Compare American prices at fixed listed strikes, in contract units.
-pub(crate) fn audit_american_calendar(
-    surface: &Surface,
-    chain: Option<&PreparedChain<'_>>,
-    tolerance: f64,
-    mut cache: Option<&mut TerminalPrices>,
-) -> Result<AmericanCalendarAudit> {
-    let pairs = surface.carry().calendar.pairs();
-    let mut report = AmericanCalendarAudit {
-        passed: None,
-        tolerance,
-        max_violation: None,
-        checked_pairs: 0,
-        total_pairs: pairs.len(),
-        comparisons: 0,
-        worst: None,
-    };
-    let Some(chain) = chain else {
-        return Ok(report);
-    };
-
-    // Positive finite strikes have the same ordering as their unsigned bit patterns.
-    let mut listed = vec![BTreeSet::new(); surface.n_expiries()];
-    let mut inputs = vec![Vec::new(); surface.n_expiries()];
-    for expiry in &chain.expiries {
-        if let Some((j, _)) = surface.matching_expiry(expiry) {
-            inputs[j].push(expiry.input_index);
-            listed[j].extend(
-                chain.rows[expiry.rows.clone()]
-                    .iter()
-                    .map(|q| q.strike.to_bits()),
-            );
-        }
-    }
-    for &pair in pairs {
-        let (lo, hi) = (pair.earlier(), pair.later());
-        let common: Vec<_> = listed[lo]
-            .intersection(&listed[hi])
-            .map(|&bits| f64::from_bits(bits))
-            .collect();
-        if !common.is_empty() {
-            report.check_pair(
-                pair,
-                surface.try_expiry(lo)?,
-                surface.try_expiry(hi)?,
-                [&inputs[lo], &inputs[hi]],
-                &common,
-                cache.as_deref_mut(),
-            )?;
-        }
-    }
-    report.passed = report
-        .max_violation
-        .map(|violation| violation <= report.tolerance);
-    Ok(report)
-}
-
-impl AmericanCalendarAudit {
-    fn check_pair(
-        &mut self,
-        pair: DeliveryPair,
-        earlier: Expiry<'_>,
-        later: Expiry<'_>,
-        inputs: [&[usize]; 2],
-        strikes: &[f64],
-        mut cache: Option<&mut TerminalPrices>,
-    ) -> Result<()> {
-        let near = CalendarPricers::new(earlier).at_expiries(inputs[0].iter().copied())?;
-        let far = CalendarPricers::new(later).at_expiries(inputs[1].iter().copied())?;
-        self.checked_pairs += 1;
-        let maximum = self.max_violation.get_or_insert(0.0);
-        for kind in [OptionKind::Call, OptionKind::Put] {
-            for &strike in strikes {
-                self.comparisons += 1;
-                let Some((price_lo, price_hi)) = near
-                    .compare(
-                        &far,
-                        kind,
-                        strike,
-                        self.tolerance,
-                        *maximum,
-                        cache.as_deref_mut(),
-                    )
-                    .at_expiries(inputs.into_iter().flatten().copied())?
-                else {
-                    continue;
-                };
-                let inversion = price_lo.value() - price_hi.value();
-                if inversion > *maximum {
-                    *maximum = inversion;
-                    self.worst = Some(AmericanCalendarWorst {
-                        expiry_lo_index: pair.earlier(),
-                        expiry_hi_index: pair.later(),
-                        expiry_lo: earlier.label().map(str::to_owned),
-                        expiry_hi: later.label().map(str::to_owned),
-                        strike,
-                        kind,
-                        price_lo: price_lo.value(),
-                        price_hi: price_hi.value(),
-                        inversion,
-                    });
-                }
-            }
-        }
-        Ok(())
     }
 }
 

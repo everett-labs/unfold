@@ -20,6 +20,34 @@ use std::cmp::Ordering;
 
 use crate::prices::NormalizedCall;
 
+pub(crate) const DEFAULT_SHAPE_TOLERANCE: f64 = 1e-6;
+
+pub(crate) fn valid_width(width: f64) -> bool {
+    width.is_finite() && width > 0. && (4. * width).exp().is_finite()
+}
+
+/// Differentiation amplifies small price errors. Use the same boundary
+/// as the shape audit for knot densities, before any interpolation or
+/// integration. Tail premiums use the tighter price boundary instead.
+pub(crate) fn resolve_density(value: f64) -> f64 {
+    if (-DEFAULT_SHAPE_TOLERANCE..0.0).contains(&value) {
+        0.0
+    } else {
+        value
+    }
+}
+
+#[derive(Debug, Clone)]
+pub(crate) struct ExpirySpline {
+    pub(crate) curve: CallSpline,
+    pub(crate) width: f64,
+    pub(crate) quoted_strike_range: Option<(f64, f64)>,
+}
+
+pub(crate) struct SplineSolution {
+    pub(crate) slices: Vec<ExpirySpline>,
+}
+
 #[derive(Clone, Debug)]
 pub(super) struct Axis {
     t: Vec<f64>,

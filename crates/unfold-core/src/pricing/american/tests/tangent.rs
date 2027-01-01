@@ -1,4 +1,4 @@
-// Copyright 2026 Everett Labs Developers
+// Copyright 2027 Everett Labs Developers
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
@@ -28,26 +28,26 @@ use crate::OptionKind::Put;
 use crate::PremiumStyle;
 use crate::PremiumStyle::FuturesStyle;
 use crate::PremiumStyle::Upfront;
-use crate::american::DeliverySchedule;
-use crate::american::ExerciseTree;
-use crate::american::TreeMarket;
-use crate::american::grid::TerminalKnot;
-use crate::american::tangent::ExerciseGradient;
-use crate::american::tangent::Tangent;
-use crate::american::tangent::TangentPrice;
-use crate::american::tests::FAR;
-use crate::american::tests::NEAR;
-use crate::american::tests::VARIANCE;
-use crate::american::tests::delivery_carry;
-use crate::american::tests::fixed_delivery;
-use crate::american::tests::futures_surface;
-use crate::american::tests::quoted_pair;
-use crate::american::validate_trace;
-use crate::black::black_price;
-use crate::carry::curve::CarrySource;
-use crate::chain::ResolvedQuoteSelection;
-use crate::spline_qp::SnapshotExpiry;
+use crate::pricing::american::DeliverySchedule;
+use crate::pricing::american::ExerciseTree;
+use crate::pricing::american::TreeMarket;
+use crate::pricing::american::grid::TerminalKnot;
+use crate::pricing::american::tangent::ExerciseGradient;
+use crate::pricing::american::tangent::Tangent;
+use crate::pricing::american::tangent::TangentPrice;
+use crate::pricing::american::tests::FAR;
+use crate::pricing::american::tests::NEAR;
+use crate::pricing::american::tests::VARIANCE;
+use crate::pricing::american::tests::delivery_carry;
+use crate::pricing::american::tests::fixed_delivery;
+use crate::pricing::american::tests::futures_surface;
+use crate::pricing::american::tests::quoted_pair;
+use crate::pricing::american::validate_trace;
+use crate::pricing::black::black_price;
+use crate::support::testing::CarryRow;
+use crate::support::testing::carry_row as row;
 use crate::support::testing::load_fixture;
+use crate::support::testing::test_carry;
 use crate::unfold;
 
 #[derive(Clone, Copy, Debug)]
@@ -88,30 +88,6 @@ const SPOT: Case = Case {
     ..FUTURES
 };
 
-pub(super) fn row(
-    t: f64,
-    f: f64,
-    d: f64,
-    payment_pv: Option<f64>,
-    ex_time: Option<f64>,
-) -> SnapshotExpiry<'static> {
-    SnapshotExpiry {
-        maturity: t,
-        label: None,
-        delivery: None,
-        quote_selection: ResolvedQuoteSelection::All,
-        forward: f,
-        prepaid_forward: Some(f * d),
-        discount_factor: Some(d),
-        dividend_pv_step: payment_pv,
-        dividend_ex_time: ex_time,
-        source: CarrySource::JointFit {
-            parity_pairs: 1,
-            public_forward_weight: None,
-        },
-    }
-}
-
 fn build_tangent(
     carry: &CarryCurve,
     expiry: usize,
@@ -150,7 +126,7 @@ impl Case {
             // Keep the neighboring expiry fixed when bumping the target.
             rows.push(row(next, 102.0, 0.94, self.spot.map(|_| 0.0), None));
         }
-        let carry = CarryCurve::from_snapshot(spec, self.spot, &rows).unwrap();
+        let carry = test_carry(spec, self.spot, &rows).unwrap();
         let times = [0.0, 0.25, self.maturity];
         let variances = [0.0, self.earlier_variance, 0.04];
         let clock = (expiry > 0).then_some((&times[..], &variances[..]));
@@ -470,7 +446,7 @@ fn flat_carry_call_keeps_the_continuation_gradient_across_price_units() {
         let spot = 100.0 * factor;
         let rows = [0.25, 0.5, 1.].map(|t| row(t, spot, 1., Some(0.), None));
         let spec = ContractSpec::linear_spot(American);
-        let carry = CarryCurve::from_snapshot(spec, Some(spot), &rows).unwrap();
+        let carry = test_carry(spec, Some(spot), &rows).unwrap();
         for (j, r) in rows.iter().enumerate() {
             let tangent = build_tangent(&carry, j, None, 75);
             for strike in [90.0 * factor, 30.0 * factor, 0.0] {
@@ -546,7 +522,7 @@ fn earlier_slopes(result: &TangentPrice, i: usize) -> [f64; 3] {
 }
 
 fn check_earlier(
-    rows: &[SnapshotExpiry<'_>],
+    rows: &[CarryRow],
     expiry: usize,
     steps: usize,
     clock: Option<(&[f64], &[f64])>,
@@ -555,8 +531,7 @@ fn check_earlier(
     sigma: f64,
 ) -> TangentPrice {
     let spec = ContractSpec::linear_spot(American);
-    let carry =
-        |rows: &[SnapshotExpiry<'_>]| CarryCurve::from_snapshot(spec, Some(100.), rows).unwrap();
+    let carry = |rows: &[CarryRow]| test_carry(spec, Some(100.), rows).unwrap();
     let base = carry(rows);
     let tangent = build_tangent(&base, expiry, clock, steps);
     let tree = tangent.tree();
@@ -626,7 +601,7 @@ fn prepaid_gradients_follow_the_same_relative_floor_across_price_units() -> crat
             row(1.0, forward, 0.75, Some(0.), None),
         ];
         let spec = ContractSpec::linear_spot(American);
-        let carry = CarryCurve::from_snapshot(spec, Some(forward), &rows)?;
+        let carry = test_carry(spec, Some(forward), &rows)?;
         let tangent = build_tangent(&carry, 1, None, 12);
         let strike = 1.2 * unit;
         let sigma = 0.35;
@@ -731,7 +706,7 @@ fn earlier_spot_floor_keeps_only_the_winning_expiry() {
     ];
     let embedded = check_earlier(&rows, 2, 2, None, Put, 110., 0.005);
     let spec = ContractSpec::linear_spot(American);
-    let carry = CarryCurve::from_snapshot(spec, Some(100.), &rows).unwrap();
+    let carry = test_carry(spec, Some(100.), &rows).unwrap();
     let active = build_tangent(&carry, 2, None, 2)
         .price(Put, 110., 0.005, 0.)
         .unwrap();
@@ -826,8 +801,7 @@ fn tangent_uses_the_same_fitted_variance_clock_as_pricing() -> crate::Result<()>
     let mut expiries = Vec::new();
     for (t, sigma) in [(0.25, 0.25), (0.5, 0.22), (1.5, 0.2)] {
         let d = (-0.04_f64 * t).exp();
-        let carry =
-            CarryCurve::from_snapshot(spec, spot, &[row(t, 100.0 / d, d, Some(0.0), None)])?;
+        let carry = test_carry(spec, spot, &[row(t, 100.0 / d, d, Some(0.0), None)])?;
         let times = [0.0, t];
         let schedule = carry.tree_schedule(&times);
         let tree =
@@ -879,9 +853,7 @@ fn scaling_the_entire_variance_clock_preserves_exercise_prices() {
             row(0.5, 98., 0.97, Some(0.), None),
             row(1., 100., 0.94, Some(payment), date),
         ];
-        let carry =
-            CarryCurve::from_snapshot(ContractSpec::linear_spot(American), Some(100.), &rows)
-                .unwrap();
+        let carry = test_carry(ContractSpec::linear_spot(American), Some(100.), &rows).unwrap();
         let schedule = DeliverySchedule::Spot(carry.tree_schedule(&times));
         let reprice = |w: &[f64]| {
             ExerciseTree::from_carry(&carry, 2, &schedule, Some((&times, w)), steps)

@@ -25,10 +25,10 @@ use crate::chain::contrast::Contrast;
 use crate::chain::contrast::contrast as book_contrast;
 use crate::chain::contrast::parity as book_parity;
 use crate::chain::selected_rows;
+use crate::pricing::calendar::ContractPricer;
+use crate::pricing::surface::Surface;
 use crate::spline_qp::CalendarCut;
 use crate::spline_qp::Probe;
-use crate::spline_qp::SplineSolution;
-use crate::spline_qp::Surface;
 use crate::spline_qp::direct::Accepted;
 use crate::spline_qp::direct::CashPolicy;
 use crate::spline_qp::direct::CutStatus;
@@ -58,6 +58,7 @@ use crate::spline_qp::direct::step::huber;
 use crate::spline_qp::qp::PredictorPolicy;
 use crate::spline_qp::qp::SolveMode;
 use crate::spline_qp::quotes::Smoothing;
+use crate::spline_qp::spline::SplineSolution;
 use crate::support::error::ErrorKind::SolverFailure;
 use crate::support::error::Result;
 use crate::support::error::UnfoldError;
@@ -485,7 +486,7 @@ impl<'a> Driver<'a> {
         let chain = self.probe.chain;
         let mut loss = 0.;
         for (j, rows) in chain.expiry_rows().enumerate() {
-            let pricer = s.try_expiry(j)?.pricer();
+            let pricer = ContractPricer::try_new(s, j)?;
             for i in rows.filter(|&i| self.selected[i] && self.reliability[i] > 0.) {
                 let r = &chain.rows[i];
                 let v = pricer.price(r.kind, r.strike)?;
@@ -1048,8 +1049,7 @@ fn forward_drift<'a>(
 
 fn priceable(surface: &Surface, chain: &PreparedChain<'_>) -> bool {
     chain.expiry_rows().enumerate().all(|(j, mut rows)| {
-        surface.expiry(j).is_some_and(|expiry| {
-            let pricer = expiry.pricer();
+        ContractPricer::try_new(surface, j).is_ok_and(|pricer| {
             rows.all(|i| {
                 let k = chain.rows[i].strike;
                 pricer.european_price(OptionKind::Call, k).is_ok()
