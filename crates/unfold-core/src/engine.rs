@@ -30,6 +30,7 @@ pub use crate::engine::metrics::Diagnostics;
 pub use crate::engine::metrics::QuoteFitMetrics;
 pub use crate::engine::metrics::Timing;
 
+pub(crate) use crate::engine::fit::FitResult;
 pub(crate) use crate::engine::fit::fit_validated;
 pub(crate) use crate::engine::metrics::evaluate_validated;
 

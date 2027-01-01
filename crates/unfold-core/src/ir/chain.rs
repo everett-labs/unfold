@@ -14,20 +14,16 @@
 
 //! Normalized quotes, rates, dividends and delivery calendars.
 
-mod delivery;
+pub(crate) mod delivery;
 
 use std::ops::Range;
 
+use crate::ir::chain::delivery::DeliveryCalendar;
+use crate::ir::chain::delivery::DeliveryGroup;
 use crate::ir::contract::ContractSpec;
 use crate::ir::contract::OptionKind;
 use crate::ir::prices::RawPrice;
 use crate::ir::prices::RawSpread;
-
-pub(crate) use crate::ir::chain::delivery::DeliveryCalendar;
-pub(crate) use crate::ir::chain::delivery::DeliveryGroup;
-pub(crate) use crate::ir::chain::delivery::DeliveryGroupId;
-pub(crate) use crate::ir::chain::delivery::DeliveryPair;
-pub(crate) use crate::ir::chain::delivery::DeliverySlice;
 
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct RateNode {
@@ -90,24 +86,24 @@ impl PreparedRateCurve {
 /// Validated declared dividend mapped to its enclosing expiry window.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub(crate) struct PreparedDividend {
-    pub ex_time: f64,
-    pub weight: f64,
-    pub amount: Option<f64>,
+    pub(crate) ex_time: f64,
+    pub(crate) weight: f64,
+    pub(crate) amount: Option<f64>,
 }
 
 #[derive(Clone)]
 pub(crate) struct PreparedExpiry<'a> {
-    pub maturity: f64,
-    pub label: Option<&'a str>,
-    pub delivery: Option<&'a str>,
-    pub public_forward: Option<f64>,
-    pub declared_dividend: Option<PreparedDividend>,
-    pub rows: Range<usize>,
-    pub input_index: usize,
+    pub(crate) maturity: f64,
+    pub(crate) label: Option<&'a str>,
+    pub(crate) delivery: Option<&'a str>,
+    pub(crate) public_forward: Option<f64>,
+    pub(crate) declared_dividend: Option<PreparedDividend>,
+    pub(crate) rows: Range<usize>,
+    pub(crate) input_index: usize,
 }
 
 impl PreparedExpiry<'_> {
-    pub(crate) fn matches_maturity(&self, years: f64) -> bool {
+    pub(super) fn matches_maturity(&self, years: f64) -> bool {
         same_maturity(self.maturity, years)
     }
 }
@@ -115,14 +111,14 @@ impl PreparedExpiry<'_> {
 /// Dense numerical inputs shared by all calibration passes. Labels never index rows.
 #[derive(Clone)]
 pub(crate) struct PreparedChain<'a> {
-    pub calendar: DeliveryCalendar,
-    pub expiries: Vec<PreparedExpiry<'a>>,
-    pub rows: Vec<Row>,
+    pub(crate) calendar: DeliveryCalendar,
+    pub(crate) expiries: Vec<PreparedExpiry<'a>>,
+    pub(crate) rows: Vec<Row>,
     /// Matched call/put rows in strike order within each expiry.
-    pub pairs: Vec<Vec<StrikePair>>,
-    pub spec: ContractSpec,
-    pub spot_ref: Option<f64>,
-    pub rate_curve: Option<PreparedRateCurve>,
+    pub(crate) pairs: Vec<Vec<StrikePair>>,
+    pub(crate) spec: ContractSpec,
+    pub(crate) spot_ref: Option<f64>,
+    pub(crate) rate_curve: Option<PreparedRateCurve>,
 }
 
 impl PreparedChain<'_> {
@@ -215,20 +211,20 @@ impl PreparedChain<'_> {
 /// Indices into the unfiltered row and exercise-premium arrays.
 #[derive(Clone, Copy)]
 pub(crate) struct StrikePair {
-    pub strike: f64,
-    pub call: usize,
-    pub put: usize,
+    pub(crate) strike: f64,
+    pub(crate) call: usize,
+    pub(crate) put: usize,
 }
 
 #[derive(Clone, Copy)]
 pub(crate) struct Row {
-    pub strike: f64,
-    pub kind: OptionKind,
-    pub bid: Option<RawPrice>,
-    pub ask: Option<RawPrice>,
-    pub tick: f64,
+    pub(crate) strike: f64,
+    pub(crate) kind: OptionKind,
+    pub(crate) bid: Option<RawPrice>,
+    pub(crate) ask: Option<RawPrice>,
+    pub(crate) tick: f64,
     /// Other listed American right, including contracts with only one side.
-    pub opposite: Option<usize>,
+    pub(crate) opposite: Option<usize>,
 }
 
 impl Row {

@@ -30,6 +30,7 @@ use crate::lint::SourceScope;
 use crate::lint::walk::is_test_only;
 use crate::lint::walk::item_attrs;
 use crate::lint::walk::nominal_path;
+use crate::lint::walk::type_declaration;
 
 pub(super) struct ItemLayout;
 
@@ -113,18 +114,6 @@ impl Section {
             Visibility::Inherited => Self::Private,
             _ => Self::Visible,
         }
-    }
-}
-
-fn type_declaration(item: &Item) -> Option<(&Ident, &Visibility)> {
-    match item {
-        Item::Struct(t) => Some((&t.ident, &t.vis)),
-        Item::Enum(t) => Some((&t.ident, &t.vis)),
-        Item::Union(t) => Some((&t.ident, &t.vis)),
-        Item::Trait(t) => Some((&t.ident, &t.vis)),
-        Item::TraitAlias(t) => Some((&t.ident, &t.vis)),
-        Item::Type(t) => Some((&t.ident, &t.vis)),
-        _ => None,
     }
 }
 

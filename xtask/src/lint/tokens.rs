@@ -23,20 +23,21 @@ use syn::ItemImpl;
 use syn::ItemUse;
 
 pub(super) struct ScannedSegment {
-    pub name: String,
-    pub span: Span,
+    pub(super) name: String,
+    pub(super) span: Span,
 }
 
 pub(super) struct ScannedPath {
-    pub in_visibility: bool,
-    pub leading_colon: bool,
-    pub preceded_by_dollar: bool,
-    pub segments: Vec<ScannedSegment>,
+    pub(super) in_visibility: bool,
+    pub(super) leading_colon: bool,
+    pub(super) preceded_by_dollar: bool,
+    pub(super) segments: Vec<ScannedSegment>,
 }
 
 pub(super) enum ScannedItem<'a> {
     Impl(&'a ItemImpl),
     Use(&'a ItemUse),
+    UnparsedExport(Span),
     Ident(&'a ScannedSegment),
     Path(&'a ScannedPath),
 }
@@ -81,16 +82,23 @@ fn scan_group(
             Some(TokenTree::Punct(p)) if p.as_char() == '$'
         );
 
-        if let Some(parsed) = (!preceded_by_dollar)
-            .then(|| try_parse_use_item(&trees, i))
+        if let Some((use_idx, vis_tokens)) = (!preceded_by_dollar)
+            .then(|| use_prefix(&trees, i))
             .flatten()
         {
-            if let Some(vis_tokens) = parsed.vis_group_tokens {
-                scan_group(&vis_tokens, true, on_item);
+            if let Some((item, next)) = try_parse_use_item(&trees, i, use_idx) {
+                if let Some(tokens) = vis_tokens {
+                    scan_group(&tokens, true, on_item);
+                }
+                on_item(ScannedItem::Use(&item));
+                i = next;
+                continue;
             }
-            on_item(ScannedItem::Use(&parsed.item));
-            i = parsed.next_idx;
-            continue;
+            // Metavariables in the path can prevent parsing the use tree.
+            // Report the literal export prefix and keep scanning its contents.
+            if use_idx != i {
+                on_item(ScannedItem::UnparsedExport(trees[i].span()));
+            }
         }
 
         if let Some(item) = try_parse_impl(&trees, i) {
@@ -176,14 +184,8 @@ fn try_parse_impl(trees: &[TokenTree], start: usize) -> Option<ItemImpl> {
     None
 }
 
-struct ParsedUseItem {
-    item: ItemUse,
-    vis_group_tokens: Option<TokenStream>,
-    next_idx: usize,
-}
-
-fn try_parse_use_item(trees: &[TokenTree], start: usize) -> Option<ParsedUseItem> {
-    let (use_idx, vis_group_tokens) = match trees.get(start) {
+fn use_prefix(trees: &[TokenTree], start: usize) -> Option<(usize, Option<TokenStream>)> {
+    Some(match trees.get(start) {
         Some(TokenTree::Ident(ident)) if ident == "use" => (start, None),
         Some(TokenTree::Ident(ident)) if ident == "pub" => match trees.get(start + 1) {
             Some(TokenTree::Ident(next)) if next == "use" => (start + 1, None),
@@ -199,8 +201,14 @@ fn try_parse_use_item(trees: &[TokenTree], start: usize) -> Option<ParsedUseItem
             _ => return None,
         },
         _ => return None,
-    };
+    })
+}
 
+fn try_parse_use_item(
+    trees: &[TokenTree],
+    start: usize,
+    use_idx: usize,
+) -> Option<(ItemUse, usize)> {
     // Skip precise-capturing `use<...>` and other non-`ItemUse` forms quickly.
     match trees.get(use_idx + 1) {
         Some(TokenTree::Ident(_)) => {}
@@ -219,11 +227,7 @@ fn try_parse_use_item(trees: &[TokenTree], start: usize) -> Option<ParsedUseItem
 
     let stream: TokenStream = trees[start..=semi_idx].iter().cloned().collect();
     let item = syn::parse2::<ItemUse>(stream).ok()?;
-    Some(ParsedUseItem {
-        item,
-        vis_group_tokens,
-        next_idx: semi_idx + 1,
-    })
+    Some((item, semi_idx + 1))
 }
 
 fn is_preceded_by_single_dot(trees: &[TokenTree], idx: usize) -> bool {

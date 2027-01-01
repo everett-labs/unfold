@@ -29,8 +29,8 @@ use exn::bail;
 use crate::ir::carry::Carry;
 use crate::ir::carry::DividendSchedule;
 use crate::ir::carry::ImpliedDividend;
-use crate::ir::chain::DeliveryGroup;
 use crate::ir::chain::MIN_DIVIDEND_EX_TIME;
+use crate::ir::chain::delivery::DeliveryGroup;
 use crate::ir::contract::OptionKind;
 use crate::ir::prices::ContractPrice;
 use crate::pricing::american::grid::Lattice;
@@ -56,18 +56,8 @@ impl ExercisePremium {
 
 #[derive(Debug, PartialEq)]
 pub(crate) struct CashDividend<T = f64> {
-    pub time: f64,
-    pub amount: T,
-}
-
-pub(crate) fn cash_events_before(
-    events: &[ImpliedDividend],
-    maturity: f64,
-) -> impl Iterator<Item = &ImpliedDividend> {
-    events
-        .iter()
-        .take_while(move |event| event.estimated_time < maturity)
-        .filter(|event| event.estimated_time > MIN_DIVIDEND_EX_TIME)
+    time: f64,
+    amount: T,
 }
 
 pub(crate) struct TreeSchedule<'a> {
@@ -79,10 +69,6 @@ pub(crate) struct TreeSchedule<'a> {
 }
 
 impl<'a> TreeSchedule<'a> {
-    pub(crate) fn times(&self) -> &'a [f64] {
-        self.times
-    }
-
     pub(crate) fn discount(&self, time: f64) -> f64 {
         interp_clamped_by(time, self.times, &self.log_discounts, monotone_lerp).exp()
     }
@@ -106,6 +92,10 @@ impl<'a> TreeSchedule<'a> {
             price
         }
     }
+
+    fn times(&self) -> &'a [f64] {
+        self.times
+    }
 }
 
 /// Yield and cash flows for the American tree. Once a discrete payment is
@@ -121,35 +111,6 @@ pub(crate) fn tree_dividends(carry: &Carry, j: usize) -> (f64, Vec<CashDividend>
         carry.q_cont[j]
     };
     (yield_rate, cash_flows)
-}
-
-/// A delivery block must see the same discount path before and after merging.
-pub(crate) fn futures_discount_schedule<'a>(
-    carry: &Carry,
-    group: &DeliveryGroup,
-    times: &'a [f64],
-) -> TreeSchedule<'a> {
-    debug_assert_eq!(times.len(), group.expiries().len() + 1);
-    debug_assert_eq!(times[0], 0.0);
-    let mut log_discounts = Vec::with_capacity(times.len());
-    log_discounts.push(0.0);
-    for (k, &j) in group.expiries().iter().enumerate() {
-        debug_assert_eq!(times[k + 1], carry.times[j]);
-        log_discounts.push(carry.d[j].ln());
-    }
-    TreeSchedule {
-        times,
-        spot: 1.0,
-        max_prepaid: 1.0,
-        log_discounts,
-        log_prepaid: Vec::new(),
-    }
-}
-
-/// A knot below the tree floor has no sensitivity to its prepaid input.
-pub(crate) fn unfloored_prepaid(carry: &Carry, j: usize) -> Option<f64> {
-    let prepaid = carry.prepaid_with_published_dividends(j);
-    (prepaid / carry.s0 >= MIN_PREPAID_RATIO).then_some(prepaid)
 }
 
 /// Include t = 0 and add back the inferred dividend steps before log
@@ -198,9 +159,6 @@ pub(crate) fn validate_trace(steps: usize) -> Result<()> {
     Ok(())
 }
 
-/// Bound the quadratic work of tree rollback and storage of the adjoint trace.
-pub(crate) const MAX_TREE_STEPS: usize = 4_096;
-
 /// Carry and volatility can come from different passes. All strikes and
 /// maturities on one delivery share its schedule.
 pub(crate) struct TreeMarket<'a> {
@@ -237,7 +195,7 @@ impl<'a> TreeMarket<'a> {
         )
     }
 
-    pub(crate) fn pricing_tree(surface: PricingSurface<'_>, j: usize) -> ExerciseTree {
+    pub(super) fn pricing_tree(surface: PricingSurface<'_>, j: usize) -> ExerciseTree {
         let carry = surface.carry();
         let group = carry.calendar.group_of(j);
         let schedule = DeliverySchedule::new(carry, group, surface.delivery_tree_times(group.id()));
@@ -388,7 +346,7 @@ impl TerminalPrices {
         }
     }
 
-    pub(crate) fn for_audit(
+    pub(super) fn for_audit(
         &mut self,
         j: usize,
         min_steps: usize,
@@ -412,33 +370,33 @@ impl TerminalPrices {
 }
 
 pub(crate) struct TerminalTree {
-    pub tree: Arc<ExerciseTree>,
+    pub(super) tree: Arc<ExerciseTree>,
     prices: BTreeMap<(u64, bool), ContractPrice>,
 }
 
 impl TerminalTree {
-    pub(crate) fn new(tree: Arc<ExerciseTree>) -> Self {
-        Self {
-            tree,
-            prices: BTreeMap::new(),
-        }
-    }
-
     pub(crate) fn get(&self, kind: OptionKind, strike: f64) -> Option<ContractPrice> {
         self.prices
             .get(&(strike.to_bits(), kind == OptionKind::Call))
             .copied()
     }
 
-    pub(crate) fn insert(&mut self, kind: OptionKind, strike: f64, price: ContractPrice) {
+    pub(super) fn insert(&mut self, kind: OptionKind, strike: f64, price: ContractPrice) {
         self.prices
             .insert((strike.to_bits(), kind == OptionKind::Call), price);
+    }
+
+    fn new(tree: Arc<ExerciseTree>) -> Self {
+        Self {
+            tree,
+            prices: BTreeMap::new(),
+        }
     }
 }
 
 /// Strike-independent data for one expiry and one choice of tree size.
 pub(crate) struct ExerciseTree {
-    pub floor: ExerciseFloor,
+    pub(crate) floor: ExerciseFloor,
     forward: f64,
     maturity: f64,
     discount: f64,
@@ -454,13 +412,6 @@ pub(crate) struct ExerciseFloor {
 }
 
 impl ExerciseFloor {
-    pub(crate) fn immediate(underlying: f64) -> Self {
-        Self {
-            underlying,
-            earlier: Vec::new(),
-        }
-    }
-
     pub(crate) fn new(carry: &Carry, j: usize) -> Self {
         if carry.is_futures() {
             let group = carry.calendar.group_of(j);
@@ -486,7 +437,56 @@ impl ExerciseFloor {
                 .collect(),
         }
     }
+
+    fn immediate(underlying: f64) -> Self {
+        Self {
+            underlying,
+            earlier: Vec::new(),
+        }
+    }
 }
+
+fn cash_events_before(
+    events: &[ImpliedDividend],
+    maturity: f64,
+) -> impl Iterator<Item = &ImpliedDividend> {
+    events
+        .iter()
+        .take_while(move |event| event.estimated_time < maturity)
+        .filter(|event| event.estimated_time > MIN_DIVIDEND_EX_TIME)
+}
+
+/// A delivery block must see the same discount path before and after merging.
+fn futures_discount_schedule<'a>(
+    carry: &Carry,
+    group: &DeliveryGroup,
+    times: &'a [f64],
+) -> TreeSchedule<'a> {
+    debug_assert_eq!(times.len(), group.expiries().len() + 1);
+    debug_assert_eq!(times[0], 0.0);
+    let mut log_discounts = Vec::with_capacity(times.len());
+    log_discounts.push(0.0);
+    for (k, &j) in group.expiries().iter().enumerate() {
+        debug_assert_eq!(times[k + 1], carry.times[j]);
+        log_discounts.push(carry.d[j].ln());
+    }
+    TreeSchedule {
+        times,
+        spot: 1.0,
+        max_prepaid: 1.0,
+        log_discounts,
+        log_prepaid: Vec::new(),
+    }
+}
+
+/// A knot below the tree floor has no sensitivity to its prepaid input.
+fn unfloored_prepaid(carry: &Carry, j: usize) -> Option<f64> {
+    let prepaid = carry.prepaid_with_published_dividends(j);
+    (prepaid / carry.s0 >= MIN_PREPAID_RATIO).then_some(prepaid)
+}
+
+/// Bound the quadratic work of tree rollback and storage of the adjoint trace.
+const MAX_TREE_STEPS: usize = 4_096;
 
 fn cash_flows_before(schedule: &DividendSchedule, maturity: f64) -> Vec<CashDividend> {
     cash_events_before(&schedule.events, maturity)
@@ -550,11 +550,7 @@ struct TreeInputs<'a> {
 
 #[cfg(test)]
 impl<'a> TreeSchedule<'a> {
-    pub(crate) fn zero_yield_for_test(
-        times: &'a [f64],
-        log_discounts: Vec<f64>,
-        spot: f64,
-    ) -> Self {
+    fn zero_yield_for_test(times: &'a [f64], log_discounts: Vec<f64>, spot: f64) -> Self {
         Self {
             times,
             spot,

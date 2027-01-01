@@ -19,7 +19,7 @@ use std::collections::btree_map::Entry;
 
 use crate::calibrate::config::GAP;
 use crate::calibrate::probe::CalendarCut;
-use crate::ir::chain::DeliveryPair;
+use crate::ir::chain::delivery::DeliveryPair;
 use crate::ir::spline::CallSpline;
 use crate::ir::spline::violations;
 
@@ -29,8 +29,8 @@ pub(super) struct Refinement {
 }
 
 pub(super) struct Separation {
-    pub violations: usize,
-    pub additions: Vec<CalendarCut>,
+    pub(super) violations: usize,
+    pub(super) additions: Vec<CalendarCut>,
 }
 
 impl Refinement {
@@ -123,7 +123,7 @@ mod tests {
     use super::*;
     use crate::ContractSpec;
     use crate::ExerciseStyle;
-    use crate::ir::chain::DeliveryCalendar;
+    use crate::ir::chain::delivery::DeliveryCalendar;
 
     fn pairs(style: ExerciseStyle) -> [DeliveryPair; 2] {
         let calendar = DeliveryCalendar::from_entries(

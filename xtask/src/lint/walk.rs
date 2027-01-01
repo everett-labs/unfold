@@ -29,6 +29,7 @@ use syn::File;
 use syn::FnArg;
 use syn::ForeignItem;
 use syn::GenericParam;
+use syn::Ident;
 use syn::ImplItem;
 use syn::Item;
 use syn::ItemMod;
@@ -44,6 +45,7 @@ use syn::Type;
 use syn::TypeParamBound;
 use syn::Variant;
 use syn::VisRestricted;
+use syn::Visibility;
 use syn::punctuated::Punctuated;
 use syn::visit;
 use syn::visit::Visit;
@@ -54,6 +56,7 @@ use crate::lint::FileContext;
 use crate::lint::Rule;
 use crate::lint::SourceScope;
 use crate::lint::tokens::normalize_ident;
+use crate::lint::visibility::VisibilityIndex;
 
 // References preserve locality. A local type nested in Vec<Local> does not
 // make Vec local, nor does an associated type inherit its owner's locality.
@@ -67,16 +70,29 @@ pub(super) fn nominal_path(ty: &Type) -> Option<&Path> {
     }
 }
 
+pub(super) fn type_declaration(item: &Item) -> Option<(&Ident, &Visibility)> {
+    match item {
+        Item::Struct(t) => Some((&t.ident, &t.vis)),
+        Item::Enum(t) => Some((&t.ident, &t.vis)),
+        Item::Union(t) => Some((&t.ident, &t.vis)),
+        Item::Trait(t) => Some((&t.ident, &t.vis)),
+        Item::TraitAlias(t) => Some((&t.ident, &t.vis)),
+        Item::Type(t) => Some((&t.ident, &t.vis)),
+        _ => None,
+    }
+}
+
 pub(super) struct WalkInput<'a> {
-    pub crate_name: &'a str,
-    pub scope: SourceScope,
-    pub module_path: Vec<String>,
-    pub value_reexports: &'a BTreeSet<Vec<String>>,
-    pub crate_modules: &'a BTreeSet<Vec<String>>,
-    pub definitions: &'a BTreeMap<String, Definitions>,
-    pub root_reexports: &'a BTreeSet<String>,
-    pub source: &'a str,
-    pub rules: &'a [&'a dyn Rule],
+    pub(super) crate_name: &'a str,
+    pub(super) scope: SourceScope,
+    pub(super) module_path: Vec<String>,
+    pub(super) value_reexports: &'a BTreeSet<Vec<String>>,
+    pub(super) crate_modules: &'a BTreeSet<Vec<String>>,
+    pub(super) visibility: &'a VisibilityIndex,
+    pub(super) definitions: &'a BTreeMap<String, Definitions>,
+    pub(super) root_reexports: &'a BTreeSet<String>,
+    pub(super) source: &'a str,
+    pub(super) rules: &'a [&'a dyn Rule],
 }
 
 pub(super) fn walk_file(file: &File, input: WalkInput<'_>, diagnostics: &mut Diagnostics<'_>) {
@@ -89,6 +105,7 @@ pub(super) fn walk_file(file: &File, input: WalkInput<'_>, diagnostics: &mut Dia
         module_path: input.module_path,
         value_reexports: input.value_reexports,
         crate_modules: input.crate_modules,
+        visibility: input.visibility,
         definitions: input.definitions,
         root_reexports: input.root_reexports,
         source: input.source,
@@ -134,6 +151,7 @@ struct AstWalker<'a, 'b> {
     module_path: Vec<String>,
     value_reexports: &'a BTreeSet<Vec<String>>,
     crate_modules: &'a BTreeSet<Vec<String>>,
+    visibility: &'a VisibilityIndex,
     definitions: &'a BTreeMap<String, Definitions>,
     root_reexports: &'a BTreeSet<String>,
     source: &'a str,
@@ -155,6 +173,7 @@ impl AstWalker<'_, '_> {
             is_crate_root: self.is_crate_root,
             value_reexports: self.value_reexports,
             crate_modules: self.crate_modules,
+            visibility: self.visibility,
             definitions: self.definitions,
             root_reexports: self.root_reexports,
             source: self.source,
@@ -251,7 +270,10 @@ impl<'ast> Visit<'ast> for AstWalker<'_, '_> {
         if let Item::Verbatim(tokens) = item {
             self.check_verbatim_tokens(tokens);
         } else {
-            self.in_cfg_scope(item_attrs(item), |this| visit::visit_item(this, item));
+            self.in_cfg_scope(item_attrs(item), |this| {
+                this.dispatch(|rule, ctx, diagnostics| rule.check_item(item, ctx, diagnostics));
+                visit::visit_item(this, item);
+            });
         }
     }
 
@@ -289,14 +311,21 @@ impl<'ast> Visit<'ast> for AstWalker<'_, '_> {
 
     fn visit_item_mod(&mut self, item: &'ast ItemMod) {
         self.dispatch(|rule, ctx, diagnostics| rule.check_mod(item, ctx, diagnostics));
+        // A module declaration's visibility is relative to the enclosing module.
+        for attr in &item.attrs {
+            self.visit_attribute(attr);
+        }
+        self.visit_visibility(&item.vis);
         let prev_in_block = self.in_block;
         self.in_block = false;
         self.module_path
             .push(normalize_ident(&item.ident.to_string()).to_owned());
         if let Some((_, items)) = &item.content {
             self.check_items(items);
+            for child in items {
+                self.visit_item(child);
+            }
         }
-        visit::visit_item_mod(self, item);
         self.module_path.pop();
         self.in_block = prev_in_block;
     }
@@ -307,6 +336,7 @@ impl<'ast> Visit<'ast> for AstWalker<'_, '_> {
     }
 
     fn visit_vis_restricted(&mut self, vis: &'ast VisRestricted) {
+        self.dispatch(|rule, ctx, diagnostics| rule.check_restricted(vis, ctx, diagnostics));
         let prev = self.in_visibility;
         self.in_visibility = true;
         visit::visit_vis_restricted(self, vis);

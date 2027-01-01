@@ -97,11 +97,11 @@ pub(super) struct DividendPrior {
 }
 
 pub(super) struct Extrapolated {
-    pub surface: Candidate,
-    pub basis: f64,
-    pub change: f64,
-    pub residual: f64,
-    pub cache: TerminalPrices,
+    pub(super) surface: Candidate,
+    pub(super) basis: f64,
+    pub(super) change: f64,
+    pub(super) residual: f64,
+    pub(super) cache: TerminalPrices,
 }
 
 #[derive(Default)]
@@ -134,12 +134,7 @@ pub(super) struct Variables<'a> {
 }
 
 impl Variables<'_> {
-    pub(in crate::calibrate) fn record_extrapolation(
-        &mut self,
-        qp: &Qp,
-        solution: &[f64],
-        tol: f64,
-    ) {
+    pub(super) fn record_extrapolation(&mut self, qp: &Qp, solution: &[f64], tol: f64) {
         self.slope = qp.directional_derivative(solution);
         self.max_extrapolation = qp.max_extrapolation(solution, tol);
         self.reg_solution = solution[..self.reg_len.min(solution.len())].to_vec();

@@ -22,6 +22,7 @@ mod layers;
 mod layout;
 mod macros;
 mod tokens;
+mod visibility;
 mod walk;
 
 use std::collections::BTreeMap;
@@ -49,6 +50,8 @@ use crate::lint::layers::LayerBoundaries;
 use crate::lint::layout::ItemLayout;
 use crate::lint::macros::ForbiddenMacros;
 use crate::lint::tokens::normalize_ident;
+use crate::lint::visibility::VisibilityHygiene;
+use crate::lint::visibility::VisibilityIndex;
 use crate::lint::walk::WalkInput;
 use crate::lint::walk::is_test_only;
 use crate::lint::walk::item_attrs;
@@ -87,17 +90,18 @@ pub(super) enum SourceScope {
 }
 
 pub(super) struct FileContext<'a> {
-    pub crate_name: &'a str,
-    pub scope: SourceScope,
-    pub in_block: bool,
-    pub in_visibility: bool,
-    pub module_path: &'a [String],
-    pub is_crate_root: bool,
-    pub value_reexports: &'a BTreeSet<Vec<String>>,
-    pub crate_modules: &'a BTreeSet<Vec<String>>,
+    crate_name: &'a str,
+    scope: SourceScope,
+    in_block: bool,
+    in_visibility: bool,
+    module_path: &'a [String],
+    is_crate_root: bool,
+    value_reexports: &'a BTreeSet<Vec<String>>,
+    crate_modules: &'a BTreeSet<Vec<String>>,
+    visibility: &'a VisibilityIndex,
     definitions: &'a BTreeMap<String, Definitions>,
-    pub root_reexports: &'a BTreeSet<String>,
-    pub source: &'a str,
+    root_reexports: &'a BTreeSet<String>,
+    source: &'a str,
 }
 
 const RULES: &[&dyn Rule] = &[
@@ -105,6 +109,7 @@ const RULES: &[&dyn Rule] = &[
     &ImportPaths,
     &LayerBoundaries,
     &ItemLayout,
+    &VisibilityHygiene,
 ];
 
 #[derive(Default)]
@@ -130,6 +135,7 @@ struct CrateScan<'a> {
     crate_modules: BTreeSet<Vec<String>>,
     value_reexports: BTreeSet<Vec<String>>,
     root_reexports: BTreeSet<String>,
+    visibility: VisibilityIndex,
     definitions: BTreeMap<String, Definitions>,
     parsed: Vec<ParsedSource>,
     errors: &'a mut Vec<String>,
@@ -143,6 +149,7 @@ impl<'a> CrateScan<'a> {
             crate_modules: BTreeSet::new(),
             value_reexports: BTreeSet::new(),
             root_reexports: BTreeSet::new(),
+            visibility: VisibilityIndex::default(),
             definitions: BTreeMap::new(),
             parsed: Vec::new(),
             errors,
@@ -193,7 +200,7 @@ impl<'a> CrateScan<'a> {
                             &mut self.value_reexports,
                         );
                     }
-                    collect_inline_mods(&file.items, &module_path, &mut self.crate_modules);
+                    self.collect_modules(&file.items, &module_path);
                     if self.crate_name == "unfold-core" {
                         collect_definitions(&file.items, &module_path, &mut self.definitions);
                     }
@@ -219,6 +226,23 @@ impl<'a> CrateScan<'a> {
         }
     }
 
+    fn collect_modules(&mut self, items: &[Item], prefix: &[String]) {
+        self.visibility.collect(self.crate_name, items, prefix);
+        for item in items {
+            if let Item::Mod(module) = item {
+                if is_test_only(&module.attrs) {
+                    continue;
+                }
+                let mut path = prefix.to_vec();
+                path.push(normalize_ident(&module.ident.to_string()).to_owned());
+                self.crate_modules.insert(path.clone());
+                if let Some((_, nested)) = &module.content {
+                    self.collect_modules(nested, &path);
+                }
+            }
+        }
+    }
+
     fn run(mut self, rules: &[&dyn Rule]) {
         self.root_reexports
             .retain(|name| !self.crate_modules.contains(&vec![name.clone()]));
@@ -235,6 +259,7 @@ impl<'a> CrateScan<'a> {
                     module_path: entry.module_path,
                     crate_modules: &self.crate_modules,
                     value_reexports: &self.value_reexports,
+                    visibility: &self.visibility,
                     definitions: &self.definitions,
                     root_reexports: &self.root_reexports,
                     source: &entry.source,
@@ -388,26 +413,6 @@ fn collect_bindings(import: &ItemUse, path: &[String], defs: &mut Definitions) {
     }
 }
 
-fn collect_inline_mods(
-    items: &[Item],
-    prefix: &[String],
-    crate_modules: &mut BTreeSet<Vec<String>>,
-) {
-    for item in items {
-        if let Item::Mod(item_mod) = item {
-            if is_test_only(&item_mod.attrs) {
-                continue;
-            }
-            let mut path = prefix.to_vec();
-            path.push(normalize_ident(&item_mod.ident.to_string()).to_owned());
-            crate_modules.insert(path.clone());
-            if let Some((_, nested)) = &item_mod.content {
-                collect_inline_mods(nested, &path, crate_modules);
-            }
-        }
-    }
-}
-
 fn classify_entry(parent: SourceScope, name: &str) -> SourceScope {
     if parent == SourceScope::Test || is_test_entry(name) {
         SourceScope::Test
@@ -498,6 +503,15 @@ fn flatten_use_tree(tree: &UseTree, prefix: &mut Vec<String>, out: &mut Vec<UseL
 trait Rule {
     fn applies_to(&self, scope: SourceScope) -> bool;
     fn check_file(&self, _file: &File, _ctx: &FileContext<'_>, _diagnostics: &mut Diagnostics<'_>) {
+    }
+    fn check_item(&self, _item: &Item, _ctx: &FileContext<'_>, _diagnostics: &mut Diagnostics<'_>) {
+    }
+    fn check_restricted(
+        &self,
+        _vis: &syn::VisRestricted,
+        _ctx: &FileContext<'_>,
+        _diagnostics: &mut Diagnostics<'_>,
+    ) {
     }
     fn check_items(
         &self,

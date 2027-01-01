@@ -18,6 +18,7 @@ use crate::api::surface::Surface;
 use crate::book::OptionChain;
 use crate::engine::Diagnostics;
 use crate::engine::FitConfig;
+use crate::engine::FitResult;
 use crate::engine::QuoteFitMetrics;
 use crate::engine::evaluate_validated;
 use crate::engine::fit_validated;
@@ -120,7 +121,7 @@ impl Engine {
         cfg: &FitConfig,
         anchor: Option<&Surface>,
     ) -> Result<Fit> {
-        let result = fit_validated(input, cfg, anchor.map(|s| s.view().anchor()))?;
+        let result: FitResult = fit_validated(input, cfg, anchor.map(|s| s.view().anchor()))?;
         Ok(Fit {
             surface: Surface::new(result.surface, result.cache, cfg.american.min_tree_steps),
             audit: result.audit,

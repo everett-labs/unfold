@@ -23,8 +23,8 @@ use crate::calibrate::quotes::ExpiryObservations;
 use crate::calibrate::quotes::LOG_STRIKE_TOLERANCE;
 use crate::calibrate::quotes::Observation;
 use crate::ir::carry::Carry;
-use crate::ir::chain::DeliverySlice;
 use crate::ir::chain::PreparedChain;
+use crate::ir::chain::delivery::DeliverySlice;
 use crate::ir::contract::OptionKind;
 use crate::pricing::black::black_price;
 use crate::pricing::black::implied_s_from_time_value;
@@ -85,9 +85,9 @@ pub(super) struct DeliveryGrid {
 
 #[derive(Clone)]
 pub(super) struct Grid {
-    pub knots: Vec<f64>,
-    pub power: f64,
-    pub rate: f64,
+    pub(super) knots: Vec<f64>,
+    pub(super) power: f64,
+    pub(super) rate: f64,
 }
 
 impl DeliveryGrid {

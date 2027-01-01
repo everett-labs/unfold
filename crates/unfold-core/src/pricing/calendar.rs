@@ -21,8 +21,8 @@ use std::sync::OnceLock;
 use exn::bail;
 
 use crate::ir::carry::Carry;
-use crate::ir::chain::DeliveryPair;
 use crate::ir::chain::PreparedChain;
+use crate::ir::chain::delivery::DeliveryPair;
 use crate::ir::contract::OptionKind;
 use crate::ir::prices::ContractPrice;
 use crate::ir::prices::NormalizedCall;
@@ -80,14 +80,6 @@ impl<'a> ContractPricer<'a> {
 
     pub(crate) fn min_tree_steps(&self) -> usize {
         self.surface.min_tree_steps
-    }
-
-    pub(crate) fn with_refined_exercise(mut self) -> Self {
-        if self.surface.mode == ExerciseGridMode::Uniform {
-            self.tree = OnceLock::new();
-            self.surface.mode = ExerciseGridMode::Refined;
-        }
-        self
     }
 
     pub(crate) fn with_min_tree_steps(mut self, steps: usize) -> Result<Self> {
@@ -237,6 +229,14 @@ impl<'a> ContractPricer<'a> {
         let sigma = exercise_iv(self.surface.data, self.index, strike);
         let price = Self::exercise_price(tree, kind, strike, sigma, european, scale)?;
         Ok((price, european))
+    }
+
+    fn with_refined_exercise(mut self) -> Self {
+        if self.surface.mode == ExerciseGridMode::Uniform {
+            self.tree = OnceLock::new();
+            self.surface.mode = ExerciseGridMode::Refined;
+        }
+        self
     }
 
     fn forward(&self) -> f64 {
@@ -472,26 +472,26 @@ impl<'a> CalendarPricers<'a> {
 
 #[derive(Debug)]
 pub(crate) struct AmericanCalendarCheck {
-    pub passed: Option<bool>,
-    pub tolerance: f64,
-    pub max_violation: Option<f64>,
-    pub checked_pairs: usize,
-    pub total_pairs: usize,
-    pub comparisons: usize,
-    pub worst: Option<CalendarInversion>,
+    pub(crate) passed: Option<bool>,
+    pub(crate) tolerance: f64,
+    pub(crate) max_violation: Option<f64>,
+    pub(crate) checked_pairs: usize,
+    pub(crate) total_pairs: usize,
+    pub(crate) comparisons: usize,
+    pub(crate) worst: Option<CalendarInversion>,
 }
 
 #[derive(Debug)]
 pub(crate) struct CalendarInversion {
-    pub expiry_lo_index: usize,
-    pub expiry_hi_index: usize,
-    pub expiry_lo: Option<String>,
-    pub expiry_hi: Option<String>,
-    pub strike: f64,
-    pub kind: OptionKind,
-    pub price_lo: f64,
-    pub price_hi: f64,
-    pub inversion: f64,
+    pub(crate) expiry_lo_index: usize,
+    pub(crate) expiry_hi_index: usize,
+    pub(crate) expiry_lo: Option<String>,
+    pub(crate) expiry_hi: Option<String>,
+    pub(crate) strike: f64,
+    pub(crate) kind: OptionKind,
+    pub(crate) price_lo: f64,
+    pub(crate) price_hi: f64,
+    pub(crate) inversion: f64,
 }
 
 /// Compare American prices at fixed listed strikes, in contract units.

@@ -28,9 +28,9 @@ use crate::calibrate::SplineConfig;
 use crate::calibrate::qp::Qp;
 use crate::calibrate::qp::Row;
 use crate::ir::carry::Carry;
-use crate::ir::chain::DeliverySlice;
 use crate::ir::chain::PreparedChain;
 use crate::ir::chain::Row as ChainRow;
+use crate::ir::chain::delivery::DeliverySlice;
 use crate::ir::contract::OptionKind;
 use crate::ir::contract::QuoteSelection;
 use crate::ir::contract::ResolvedQuoteSelection;
@@ -63,29 +63,29 @@ impl EuropeanCall {
 }
 
 pub(super) struct Observation {
-    pub x: f64,
-    pub tick: f64,
-    pub otm_put: Option<RawSpread>,
-    pub otm_call: Option<RawSpread>,
-    pub call_bid_only: Option<RawPrice>,
+    pub(super) x: f64,
+    pub(super) tick: f64,
+    pub(super) otm_put: Option<RawSpread>,
+    pub(super) otm_call: Option<RawSpread>,
+    pub(super) call_bid_only: Option<RawPrice>,
     raw_bid: bool,
     smile_spread: bool,
     smile_ask_only: bool,
-    pub bid: Option<EuropeanCall>,
-    pub ask: Option<EuropeanCall>,
-    pub noise: f64,
+    pub(super) bid: Option<EuropeanCall>,
+    pub(super) ask: Option<EuropeanCall>,
+    pub(super) noise: f64,
     conflict: f64,
     parity_weight: f64,
-    pub midpoint: Option<(EuropeanCall, f64)>,
+    pub(super) midpoint: Option<(EuropeanCall, f64)>,
 }
 
 pub(super) struct ExpiryObservations {
-    pub premium_scale: f64,
-    pub noise_multiplier: f64,
-    pub quoted_strike_range: Option<(f64, f64)>,
-    pub width: f64,
-    pub local: LocalWidth,
-    pub rows: Vec<Observation>,
+    pub(super) premium_scale: f64,
+    pub(super) noise_multiplier: f64,
+    pub(super) quoted_strike_range: Option<(f64, f64)>,
+    pub(super) width: f64,
+    pub(super) local: LocalWidth,
+    pub(super) rows: Vec<Observation>,
 }
 
 // Use the same strike resolution for local grid detail and independent wing prices.
@@ -160,7 +160,7 @@ impl ExpiryObservations {
 }
 
 pub(super) struct LocalWidth {
-    pub atm: f64,
+    pub(super) atm: f64,
     bounds: Vec<(f64, f64)>,
     right_bounds: Vec<(f64, f64)>,
 }
@@ -759,17 +759,17 @@ pub(super) fn local_weights(
 
 #[derive(Clone, Copy)]
 pub(super) struct Smoothing {
-    pub curvature: f64,
-    pub slope: f64,
+    pub(super) curvature: f64,
+    pub(super) slope: f64,
 }
 
 pub(super) struct SmoothingSample {
-    pub x: f64,
-    pub residual: f64,
-    pub noise: f64,
-    pub probe_noise: f64,
-    pub has_spread: bool,
-    pub tick: f64,
+    pub(super) x: f64,
+    pub(super) residual: f64,
+    pub(super) noise: f64,
+    pub(super) probe_noise: f64,
+    pub(super) has_spread: bool,
+    pub(super) tick: f64,
 }
 
 pub(super) fn weights(

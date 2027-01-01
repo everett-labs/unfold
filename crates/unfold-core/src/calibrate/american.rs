@@ -12,7 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-mod seed;
+pub(super) mod seed;
 mod spot;
 mod step;
 mod weights;
@@ -48,11 +48,11 @@ use crate::ir::carry::discount_bounds;
 use crate::ir::carry::linear_curve;
 use crate::ir::carry::rate_bounds;
 use crate::ir::carry::rate_floor;
-use crate::ir::chain::DeliveryGroup;
-use crate::ir::chain::DeliveryGroupId;
 use crate::ir::chain::PreparedChain;
 use crate::ir::chain::PreparedRateCurve;
 use crate::ir::chain::RATE_DEADBAND;
+use crate::ir::chain::delivery::DeliveryGroup;
+use crate::ir::chain::delivery::DeliveryGroupId;
 use crate::ir::contract::ContractSpec;
 use crate::ir::contract::QuoteSelection;
 use crate::ir::contract::ResolvedQuoteSelection;
@@ -69,15 +69,13 @@ use crate::support::error::SolverStatus;
 use crate::support::error::UnfoldError;
 use crate::support::numerics::median;
 
-pub(crate) use crate::calibrate::american::seed::supported_term;
-
 #[derive(Clone)]
 pub(crate) struct AmericanFitConfig {
-    pub quote_selection: QuoteSelection,
-    pub allow_negative_rates: bool,
-    pub max_rate: f64,
-    pub american: AmericanConfig,
-    pub spline: SplineConfig,
+    pub(crate) quote_selection: QuoteSelection,
+    pub(crate) allow_negative_rates: bool,
+    pub(crate) max_rate: f64,
+    pub(crate) american: AmericanConfig,
+    pub(crate) spline: SplineConfig,
 }
 
 impl AmericanFitConfig {
@@ -97,8 +95,8 @@ impl AmericanFitConfig {
 
 /// Borrowed initial carry curve and exercise plateaus passed into direct American calibration.
 pub(crate) struct AmericanSeed<'a> {
-    pub carry: &'a Carry,
-    pub plateaus: &'a [ExercisePlateau],
+    pub(crate) carry: &'a Carry,
+    pub(crate) plateaus: &'a [ExercisePlateau],
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]

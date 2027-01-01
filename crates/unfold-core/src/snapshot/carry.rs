@@ -25,8 +25,8 @@ use crate::ir::carry::dividend_timing;
 use crate::ir::carry::fill_missing_forwards;
 use crate::ir::carry::off_midpoint_log_jump;
 use crate::ir::carry::smooth_log_ratio;
-use crate::ir::chain::DeliveryCalendar;
 use crate::ir::chain::MIN_DIVIDEND_EX_TIME;
+use crate::ir::chain::delivery::DeliveryCalendar;
 use crate::ir::chain::same_maturity;
 use crate::ir::contract::ContractSpec;
 use crate::ir::contract::ResolvedQuoteSelection as SnapshotQuoteSelection;
@@ -38,16 +38,16 @@ use crate::support::error::positive;
 /// Borrowed expiry carry fields extracted from a serialized surface snapshot.
 #[derive(Debug, Clone, Copy)]
 pub(super) struct SnapshotExpiry<'a> {
-    pub maturity: f64,
-    pub label: Option<&'a str>,
-    pub delivery: Option<&'a str>,
-    pub quote_selection: SnapshotQuoteSelection,
-    pub forward: f64,
-    pub prepaid_forward: Option<f64>,
-    pub discount_factor: Option<f64>,
-    pub dividend_pv_step: Option<f64>,
-    pub dividend_ex_time: Option<f64>,
-    pub source: CarrySource,
+    pub(super) maturity: f64,
+    pub(super) label: Option<&'a str>,
+    pub(super) delivery: Option<&'a str>,
+    pub(super) quote_selection: SnapshotQuoteSelection,
+    pub(super) forward: f64,
+    pub(super) prepaid_forward: Option<f64>,
+    pub(super) discount_factor: Option<f64>,
+    pub(super) dividend_pv_step: Option<f64>,
+    pub(super) dividend_ex_time: Option<f64>,
+    pub(super) source: CarrySource,
 }
 
 pub(super) fn restore_carry(

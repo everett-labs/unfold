@@ -26,19 +26,19 @@ use crate::pricing::clock::TreeClocks;
 use crate::support::numerics::Pchip;
 
 #[derive(Clone, Copy, Debug, Default)]
-pub(crate) struct Tails {
-    pub(crate) below: f64,
-    pub(crate) above: f64,
+pub(super) struct Tails {
+    pub(super) below: f64,
+    pub(super) above: f64,
 }
 
 impl Tails {
-    pub(crate) const NAN: Self = Self {
+    pub(super) const NAN: Self = Self {
         below: f64::NAN,
         above: f64::NAN,
     };
 
     // For small differences, integrate directly to avoid cancellation.
-    pub(crate) fn interval(self, right: Self) -> Option<f64> {
+    pub(super) fn interval(self, right: Self) -> Option<f64> {
         let mass = if self.below > right.above {
             self.above - right.above
         } else {
@@ -51,10 +51,10 @@ impl Tails {
 /// Integrate from both wings once per expiry. Normalizing the accumulated
 /// mass keeps the CDF continuous across knots despite solver residuals.
 #[derive(Clone, Debug)]
-pub(crate) struct Cumulative {
-    pub(crate) nodes: Vec<Tails>,
-    pub(crate) total: f64,
-    pub(crate) valid: bool,
+pub(super) struct Cumulative {
+    pub(super) nodes: Vec<Tails>,
+    pub(super) total: f64,
+    pub(super) valid: bool,
 }
 
 #[derive(Debug, Clone)]

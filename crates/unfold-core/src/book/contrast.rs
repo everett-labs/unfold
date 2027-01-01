@@ -20,10 +20,10 @@ use crate::support::numerics::median;
 
 #[derive(Clone, Copy)]
 pub(crate) struct Parity {
-    pub pair: StrikePair,
-    pub y: f64,
-    pub width: f64,
-    pub tick: f64,
+    pub(crate) pair: StrikePair,
+    pub(crate) y: f64,
+    pub(crate) width: f64,
+    pub(crate) tick: f64,
 }
 
 pub(crate) fn parity(chain: &PreparedChain<'_>, j: usize) -> Vec<Parity> {
@@ -68,8 +68,8 @@ pub(crate) fn line(points: &[Parity], k: f64) -> (f64, f64, f64) {
 
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub(crate) struct Contrast {
-    pub score: f64,
-    pub excess: f64,
+    pub(crate) score: f64,
+    pub(crate) excess: f64,
 }
 
 pub(crate) fn contrast_scores(chain: &PreparedChain<'_>, expiry_index: usize) -> Vec<f64> {

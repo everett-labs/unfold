@@ -14,10 +14,10 @@
 
 //! Borrowed views of fitted expiries.
 
-mod delta;
-mod distribution;
-mod greeks;
-mod pricer;
+pub(crate) mod delta;
+pub(crate) mod distribution;
+pub(crate) mod greeks;
+pub(crate) mod pricer;
 
 use std::fmt;
 
@@ -38,29 +38,22 @@ use crate::query::cache::QuerySurface;
 use crate::query::carry::CarryPoint;
 use crate::query::carry::CarryQuery;
 use crate::query::carry::interpolate_in_group;
+use crate::query::expiry::delta::DeltaPoint;
 use crate::query::expiry::delta::multiplier;
 use crate::query::expiry::delta::resolve;
+use crate::query::expiry::distribution::DistributionView;
 use crate::query::expiry::distribution::PowerWing;
+use crate::query::expiry::greeks::DualGreeks;
+use crate::query::expiry::greeks::SurfaceGreeks;
 use crate::query::expiry::greeks::black;
 use crate::query::expiry::greeks::dual;
 use crate::query::expiry::greeks::scale;
 use crate::query::expiry::greeks::surface;
+use crate::query::expiry::pricer::PricerView;
 use crate::support::error::Result;
 use crate::support::error::non_negative;
 use crate::support::error::positive;
 use crate::support::numerics::smoothstep;
-
-pub use crate::query::expiry::delta::DeltaPoint;
-pub use crate::query::expiry::distribution::ExpectationEstimate;
-pub use crate::query::expiry::distribution::ExpectationOptions;
-pub use crate::query::expiry::distribution::ModelFreeVariance;
-pub use crate::query::expiry::distribution::Moments;
-pub use crate::query::expiry::distribution::VarianceBreakdown;
-pub use crate::query::expiry::greeks::DualGreeks;
-pub use crate::query::expiry::greeks::SurfaceGreeks;
-
-pub(crate) use crate::query::expiry::distribution::DistributionView;
-pub(crate) use crate::query::expiry::pricer::PricerView;
 
 #[derive(Clone, Copy)]
 pub(crate) struct ExpiryView<'a> {

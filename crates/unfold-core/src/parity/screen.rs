@@ -32,9 +32,9 @@ use crate::support::error::Result;
 
 /// Pre-screened chain, initial carry curve, and exercise-plateau windows for direct American fits.
 pub(crate) struct ScreenedCarry<'a> {
-    pub working: Cow<'a, PreparedChain<'a>>,
-    pub carry: Carry,
-    pub plateaus: Vec<ExercisePlateau>,
+    pub(crate) working: Cow<'a, PreparedChain<'a>>,
+    pub(crate) carry: Carry,
+    pub(crate) plateaus: Vec<ExercisePlateau>,
 }
 
 pub(crate) fn screen_american<'a>(

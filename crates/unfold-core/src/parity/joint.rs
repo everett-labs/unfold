@@ -20,9 +20,9 @@
 use crate::ir::carry::LinearCarry;
 use crate::ir::carry::dividend_cap;
 use crate::ir::carry::prepaid_cap;
-use crate::ir::chain::DeliveryGroup;
 use crate::ir::chain::PreparedChain;
 use crate::ir::chain::RATE_DEADBAND;
+use crate::ir::chain::delivery::DeliveryGroup;
 use crate::ir::contract::ContractSpec;
 use crate::parity::CarryConfig;
 use crate::parity::estimate::futures_discount_prior;

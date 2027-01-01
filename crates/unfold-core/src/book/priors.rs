@@ -75,7 +75,7 @@ pub(super) fn prepare_rates(
     )))
 }
 
-pub(crate) fn prepare_declared_dividends(
+pub(super) fn prepare_declared_dividends(
     spec: ContractSpec,
     sorted: &[(usize, &ExpiryQuotes)],
     dividends: &[DeclaredDividend],

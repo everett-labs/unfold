@@ -162,7 +162,7 @@ pub struct CalibrationConfidence {
 
 /// Compute read-only confidence diagnostics, running on-demand American
 /// counterfactual refits when cheap structural triggers fire.
-pub(crate) fn assess(
+pub(super) fn assess(
     input: &OptionChain,
     chain: &PreparedChain<'_>,
     surface: QuerySurface<'_>,

@@ -161,13 +161,6 @@ impl DeliveryGroup {
         DeliverySlice { group: self, all }
     }
 
-    pub(crate) fn calendar_pairs(&self) -> impl Iterator<Item = DeliveryPair> + '_ {
-        self.expiries.windows(2).map(|pair| DeliveryPair {
-            earlier: pair[0],
-            later: pair[1],
-        })
-    }
-
     pub(crate) fn display_name(&self) -> String {
         match self.key() {
             DeliveryKey::Spot => "spot".to_owned(),
@@ -180,6 +173,13 @@ impl DeliveryGroup {
                 format!("expiry {input_index} (maturity {maturity})")
             }
         }
+    }
+
+    fn calendar_pairs(&self) -> impl Iterator<Item = DeliveryPair> + '_ {
+        self.expiries.windows(2).map(|pair| DeliveryPair {
+            earlier: pair[0],
+            later: pair[1],
+        })
     }
 }
 

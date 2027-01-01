@@ -14,10 +14,10 @@
 
 //! Distribution queries for one fitted expiry.
 
-mod expectation;
+pub(crate) mod expectation;
 mod integration;
-mod moments;
-mod variance;
+pub(crate) mod moments;
+pub(crate) mod variance;
 
 use std::fmt;
 use std::ops::Bound;
@@ -49,12 +49,6 @@ use crate::query::expiry::greeks::check_resolved;
 use crate::support::error::Result;
 use crate::support::error::UnfoldError;
 use crate::support::numerics::scaled_product;
-
-pub use crate::query::expiry::distribution::expectation::ExpectationEstimate;
-pub use crate::query::expiry::distribution::expectation::ExpectationOptions;
-pub use crate::query::expiry::distribution::moments::Moments;
-pub use crate::query::expiry::distribution::variance::ModelFreeVariance;
-pub use crate::query::expiry::distribution::variance::VarianceBreakdown;
 
 impl Ratio {
     const ZERO: Self = Self(0.);
@@ -1745,7 +1739,7 @@ fn invert_from<'a>(
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use std::f64::consts::PI;
     use std::iter;
 

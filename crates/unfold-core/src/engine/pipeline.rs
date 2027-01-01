@@ -55,20 +55,20 @@ pub(crate) fn american_seed<'a>(screened: &'a ScreenedCarry<'_>) -> AmericanSeed
 }
 
 pub(super) struct Calibration<'a> {
-    pub chain: &'a PreparedChain<'a>,
-    pub name: &'a str,
-    pub config: &'a FitConfig,
-    pub selection: Vec<ResolvedQuoteSelection>,
-    pub anchor: Option<Anchor<'a>>,
-    pub cash_policy: CashPolicy,
-    pub timing: &'a mut Timing,
+    pub(super) chain: &'a PreparedChain<'a>,
+    pub(super) name: &'a str,
+    pub(super) config: &'a FitConfig,
+    pub(super) selection: Vec<ResolvedQuoteSelection>,
+    pub(super) anchor: Option<Anchor<'a>>,
+    pub(super) cash_policy: CashPolicy,
+    pub(super) timing: &'a mut Timing,
 }
 
 pub(super) struct Calibrated {
-    pub surface: FittedSurface,
-    pub cache: Option<TerminalPrices>,
-    pub solver_status: SolverStatus,
-    pub american_iterations: usize,
+    pub(super) surface: FittedSurface,
+    pub(super) cache: Option<TerminalPrices>,
+    pub(super) solver_status: SolverStatus,
+    pub(super) american_iterations: usize,
 }
 
 impl Calibration<'_> {

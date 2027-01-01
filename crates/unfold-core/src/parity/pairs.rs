@@ -20,10 +20,10 @@ use std::collections::HashMap;
 
 use exn::bail;
 
-use crate::ir::chain::DeliverySlice;
 use crate::ir::chain::PreparedChain;
 use crate::ir::chain::Row;
 use crate::ir::chain::StrikePair;
+use crate::ir::chain::delivery::DeliverySlice;
 use crate::ir::contract::OptionKind;
 use crate::ir::prices::RawPrice;
 use crate::ir::prices::RawSpread;
@@ -159,8 +159,8 @@ pub(super) fn collect_with(
 /// All feasible differences between two same-stage spreads, in contract units.
 #[derive(Clone, Copy)]
 pub(super) struct PriceDifference {
-    pub bid: f64,
-    pub ask: f64,
+    pub(super) bid: f64,
+    pub(super) ask: f64,
 }
 
 impl PriceDifference {
@@ -175,11 +175,11 @@ impl PriceDifference {
 }
 
 pub(super) struct ParityData {
-    pub slices: Vec<ParitySlice>,
-    pub spot_scale: f64,
-    pub fixed_spot: Option<f64>,
-    pub exercise_bounds: Vec<(f64, f64, f64)>,
-    pub exercise_windows: Vec<ExerciseWindow>,
+    pub(super) slices: Vec<ParitySlice>,
+    pub(super) spot_scale: f64,
+    pub(super) fixed_spot: Option<f64>,
+    pub(super) exercise_bounds: Vec<(f64, f64, f64)>,
+    pub(super) exercise_windows: Vec<ExerciseWindow>,
 }
 
 impl ParityData {
@@ -193,13 +193,13 @@ impl ParityData {
 }
 
 pub(super) struct ParitySlice {
-    pub pairs: Vec<Interval>,
+    pub(super) pairs: Vec<Interval>,
     precision_cap: f64,
     cap_support: f64,
-    pub discount_bounds: (f64, f64),
+    pub(super) discount_bounds: (f64, f64),
     overlap_discount: f64,
-    pub reference: ForwardReference,
-    pub published: Option<ForwardAnchor>,
+    pub(super) reference: ForwardReference,
+    pub(super) published: Option<ForwardAnchor>,
 }
 
 impl ParitySlice {
@@ -257,8 +257,8 @@ pub(super) const FULL_WEIGHT: f64 = 5000.0;
 
 #[derive(Clone, Copy)]
 pub(super) struct ForwardAnchor {
-    pub price: f64,
-    pub weight: f64,
+    pub(super) price: f64,
+    pub(super) weight: f64,
 }
 
 impl ForwardAnchor {
@@ -269,16 +269,16 @@ impl ForwardAnchor {
 
 #[derive(Clone, Copy)]
 pub(super) struct Interval {
-    pub pair_tick: f64,
-    pub strike: f64,
-    pub lower: Option<f64>,
-    pub upper: Option<f64>,
-    pub midpoint: Option<f64>,
-    pub spread: f64,
-    pub uncertainty: f64,
-    pub risk: f64,
-    pub time_value: f64,
-    pub reliability: f64,
+    pub(super) pair_tick: f64,
+    pub(super) strike: f64,
+    pub(super) lower: Option<f64>,
+    pub(super) upper: Option<f64>,
+    pub(super) midpoint: Option<f64>,
+    pub(super) spread: f64,
+    pub(super) uncertainty: f64,
+    pub(super) risk: f64,
+    pub(super) time_value: f64,
+    pub(super) reliability: f64,
 }
 
 impl Interval {
@@ -469,18 +469,18 @@ impl ParitySlice {
 // just after it can both stop gaining value with maturity. When the
 // opposite rights have only offers, ordinary parity sees only one edge.
 pub(super) struct ExerciseWindow {
-    pub spot: f64,
-    pub expiry: usize,
-    pub call: ExerciseWing,
-    pub put: ExerciseWing,
-    pub confidence: f64,
+    pub(super) spot: f64,
+    pub(super) expiry: usize,
+    pub(super) call: ExerciseWing,
+    pub(super) put: ExerciseWing,
+    pub(super) confidence: f64,
 }
 
 pub(super) struct ExerciseWing {
-    pub strike: f64,
-    pub interval: RawSpread,
-    pub mid: RawPrice,
-    pub noise: f64,
+    pub(super) strike: f64,
+    pub(super) interval: RawSpread,
+    pub(super) mid: RawPrice,
+    pub(super) noise: f64,
     support: f64,
 }
 
