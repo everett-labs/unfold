@@ -12,6 +12,10 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+use crate::book::Parity;
+use crate::book::line;
+use crate::book::parity;
+use crate::book::selected_rows;
 use crate::calibrate::american::AmericanFitConfig;
 use crate::calibrate::american::AmericanSeed;
 use crate::calibrate::american::CashPolicy;
@@ -26,10 +30,6 @@ use crate::ir::carry::carry_caps;
 use crate::ir::carry::log_discount_between;
 use crate::ir::chain::PreparedChain;
 use crate::ir::contract::OptionKind;
-use crate::prepare::Parity;
-use crate::prepare::line;
-use crate::prepare::parity;
-use crate::prepare::selected_rows;
 use crate::pricing::american::ExerciseTree;
 use crate::pricing::black::implied_s_from_time_value;
 use crate::support::error::Result;

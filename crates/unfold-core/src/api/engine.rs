@@ -15,12 +15,12 @@
 use exn::bail;
 
 use crate::api::surface::Surface;
+use crate::book::OptionChain;
 use crate::engine::Diagnostics;
 use crate::engine::FitConfig;
 use crate::engine::QuoteFitMetrics;
 use crate::engine::evaluate_validated;
 use crate::engine::fit_validated;
-use crate::prepare::OptionChain;
 use crate::query::audit::AuditReport;
 use crate::query::audit::audit_surface_ref;
 use crate::support::error::Result;

@@ -19,6 +19,8 @@ use std::collections::BTreeMap;
 use serde::Deserialize;
 use serde::Serialize;
 
+use crate::book::OptionChain;
+use crate::book::contrast_scores;
 use crate::calibrate::CashPolicy;
 use crate::calibrate::supported_term;
 use crate::engine::FitConfig;
@@ -34,8 +36,6 @@ use crate::ir::chain::StrikePair;
 use crate::ir::contract::OptionKind;
 use crate::ir::prices::RawPrice;
 use crate::ir::prices::RawSpread;
-use crate::prepare::OptionChain;
-use crate::prepare::contrast_scores;
 use crate::pricing::clock::Anchor;
 use crate::query::audit::AuditReport;
 use crate::query::cache::QuerySurface;

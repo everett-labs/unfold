@@ -14,6 +14,8 @@
 
 use std::ops::Range;
 
+use crate::book::Contrast;
+use crate::book::contrast;
 use crate::calibrate::SplineConfig;
 use crate::calibrate::basis::Basis;
 use crate::calibrate::candidate::Candidate;
@@ -33,8 +35,6 @@ use crate::ir::chain::PreparedChain;
 use crate::ir::chain::Row;
 use crate::ir::contract::OptionKind;
 use crate::ir::prices::RawPrice;
-use crate::prepare::Contrast;
-use crate::prepare::contrast;
 use crate::pricing::black::normalized_vega_sigma;
 use crate::pricing::black::total_variance;
 use crate::pricing::calendar::ContractPricer;

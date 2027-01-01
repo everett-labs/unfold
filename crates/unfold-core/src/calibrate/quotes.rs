@@ -22,6 +22,8 @@ use std::ops::Range;
 
 use exn::bail;
 
+use crate::book::contrast as book_contrast;
+use crate::book::is_selected;
 use crate::calibrate::SplineConfig;
 use crate::calibrate::qp::Qp;
 use crate::calibrate::qp::Row;
@@ -37,8 +39,6 @@ use crate::ir::prices::RawPrice;
 use crate::ir::prices::RawSpread;
 use crate::ir::spline::CallSpline;
 use crate::ir::spline::valid_width;
-use crate::prepare::contrast as book_contrast;
-use crate::prepare::is_selected;
 use crate::pricing::american::ExerciseFloor;
 use crate::pricing::black::implied_s_from_time_value;
 use crate::pricing::black::normalized_vega_sigma;

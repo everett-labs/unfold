@@ -343,13 +343,13 @@ const LAYER_POLICIES: &[LayerPolicy] = &[
         forbidden_external: &["clarabel"],
     },
     LayerPolicy {
-        module: "prepare",
+        module: "book",
         layer: "L3a",
         allowed_internal: &[
             Module("support"),
             Module("ir"),
             Module("pricing"),
-            Module("prepare"),
+            Module("book"),
         ],
         kind: Facade,
         forbidden_external: &["clarabel"],
@@ -361,7 +361,7 @@ const LAYER_POLICIES: &[LayerPolicy] = &[
             Module("support"),
             Module("ir"),
             Module("pricing"),
-            Module("prepare"),
+            Module("book"),
             Module("parity"),
         ],
         kind: Facade,
@@ -374,7 +374,7 @@ const LAYER_POLICIES: &[LayerPolicy] = &[
             Module("support"),
             Module("ir"),
             Module("pricing"),
-            Module("prepare"),
+            Module("book"),
             Module("calibrate"),
         ],
         kind: Facade,
@@ -411,7 +411,7 @@ const LAYER_POLICIES: &[LayerPolicy] = &[
             Module("support"),
             Module("ir"),
             Module("pricing"),
-            Module("prepare"),
+            Module("book"),
             Module("parity"),
             Module("calibrate"),
             Module("query"),
@@ -428,7 +428,7 @@ const LAYER_POLICIES: &[LayerPolicy] = &[
             Module("support"),
             Module("ir"),
             Module("pricing"),
-            Module("prepare"),
+            Module("book"),
             Module("parity"),
             Module("calibrate"),
             Module("query"),
@@ -1116,7 +1116,7 @@ use clarabel::algebra::CscMatrix;
 use clarabel::solver::DefaultSolver;
 
 use crate::ir::surface::SurfaceRef;
-use crate::prepare::Contrast;
+use crate::book::Contrast;
 use crate::pricing::american::ExerciseTree;
 use crate::support::parallel::map_indices;
 "#;
@@ -1128,7 +1128,7 @@ use crate::support::parallel::map_indices;
 use clarabel::solver::DefaultSolver;
 
 use crate::ir::carry::Carry;
-use crate::prepare::Contrast;
+use crate::book::Contrast;
 use crate::pricing::black::black_price;
 use crate::support::error::Result;
 "#;
@@ -1341,8 +1341,8 @@ pub mod config {
             ),
             (
                 &["query", "expiry"][..],
-                "use crate::prepare::Contrast;",
-                "crate::prepare",
+                "use crate::book::Contrast;",
+                "crate::book",
             ),
             (
                 &["snapshot", "codec"][..],
@@ -1387,7 +1387,7 @@ fn inline_uses() {
             &["support", "numerics"][..],
             &["ir", "spline"][..],
             &["pricing", "american"][..],
-            &["prepare", "quotes"][..],
+            &["book", "quotes"][..],
             &["query", "expiry"][..],
             &["snapshot", "codec"][..],
             &["engine", "pipeline"][..],
@@ -1538,14 +1538,7 @@ fn inline_uses() {
 
     #[test]
     fn facades_reject_implementation_items_even_in_test_scope() {
-        for facade in [
-            "prepare",
-            "parity",
-            "calibrate",
-            "snapshot",
-            "engine",
-            "api",
-        ] {
+        for facade in ["book", "parity", "calibrate", "snapshot", "engine", "api"] {
             for source in [
                 "fn run() {}",
                 "struct Data;",
@@ -1767,11 +1760,11 @@ fn inline_uses() {
         let mut scan = CrateScan::new("unfold-core", Path::new("src"), &mut errors);
         for (module, file, source) in [
             (
-                "prepare",
+                "book",
                 "quotes",
                 "impl Chain {} impl Local for Remote {} impl Remote {}",
             ),
-            ("prepare", "input", "struct Chain; trait Local {}"),
+            ("book", "input", "struct Chain; trait Local {}"),
             ("ir", "chain", "struct Remote; impl Remote {}"),
         ] {
             scan.collect_source(
@@ -1784,7 +1777,7 @@ fn inline_uses() {
         scan.run(&[&LayerBoundaries]);
         assert_eq!(errors.len(), 1, "{errors:?}");
         assert!(errors[0].contains(
-            "inherent impl for `Remote` must live in its defining top-level module, not `prepare`"
+            "inherent impl for `Remote` must live in its defining top-level module, not `book`"
         ));
     }
 

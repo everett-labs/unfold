@@ -14,15 +14,15 @@
 
 //! Validate external rates and declared dividends.
 
+use crate::book::DeclaredDividend;
+use crate::book::ExpiryQuotes;
+use crate::book::RatePoint;
 use crate::ir::chain::MIN_DIVIDEND_EX_TIME;
 use crate::ir::chain::PreparedDividend;
 use crate::ir::chain::PreparedRateCurve;
 use crate::ir::chain::RateNode;
 use crate::ir::chain::same_maturity;
 use crate::ir::contract::ContractSpec;
-use crate::prepare::DeclaredDividend;
-use crate::prepare::ExpiryQuotes;
-use crate::prepare::RatePoint;
 use crate::support::error::Result;
 use crate::support::error::UnfoldError;
 

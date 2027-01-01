@@ -27,8 +27,8 @@ use crate::OptionKind::Put;
 use crate::PremiumStyle::FuturesStyle;
 use crate::PremiumStyle::Upfront;
 use crate::Quote;
+use crate::book::selected_rows;
 use crate::parity::estimate;
-use crate::prepare::selected_rows;
 use crate::pricing::black::normalized_call_from_w;
 use crate::unfold;
 

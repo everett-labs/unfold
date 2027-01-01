@@ -22,6 +22,7 @@ use crate::ErrorKind::SolverFailure;
 use crate::ExpiryQuotes;
 use crate::OptionChain;
 use crate::Quote;
+use crate::book::selected_rows;
 use crate::calibrate::american::AmericanFit;
 use crate::calibrate::american::AmericanFitConfig;
 use crate::calibrate::american::CalendarLimit;
@@ -37,7 +38,6 @@ use crate::engine::american_seed;
 use crate::parity::CarryConfig;
 use crate::parity::estimate;
 use crate::parity::screen_american;
-use crate::prepare::selected_rows;
 use crate::query::expiry::listed_expiry;
 use crate::support::error::SolverStatus;
 

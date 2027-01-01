@@ -131,8 +131,8 @@ mod ir;
 // Layer 2: model pricing kernels
 mod pricing;
 
-// Layer 3a: chain normalization and quote screening
-mod prepare;
+// Layer 3a: option book inputs, normalization, and quote screening
+mod book;
 
 // Layer 3b: independent domain pipelines
 mod calibrate;
@@ -183,6 +183,11 @@ pub use crate::api::audit_surface;
 pub use crate::api::score_quotes;
 pub use crate::api::unfold;
 pub use crate::api::unfold_with;
+pub use crate::book::DeclaredDividend;
+pub use crate::book::ExpiryQuotes;
+pub use crate::book::OptionChain;
+pub use crate::book::Quote;
+pub use crate::book::RatePoint;
 pub use crate::engine::CalibrationConfidence;
 pub use crate::engine::ConfidenceLevel;
 pub use crate::engine::ConfidenceReason;
@@ -202,11 +207,6 @@ pub use crate::ir::contract::PremiumStyle;
 pub use crate::ir::contract::QuoteSelection;
 pub use crate::ir::contract::SettlementKind;
 pub use crate::ir::contract::UnderlyingKind;
-pub use crate::prepare::DeclaredDividend;
-pub use crate::prepare::ExpiryQuotes;
-pub use crate::prepare::OptionChain;
-pub use crate::prepare::Quote;
-pub use crate::prepare::RatePoint;
 pub use crate::pricing::black::BlackGreeks;
 pub use crate::query::audit::AmericanCalendarAudit;
 pub use crate::query::audit::AmericanCalendarWorst;

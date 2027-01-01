@@ -19,6 +19,8 @@ mod weights;
 
 use exn::bail;
 
+use crate::book::Contrast;
+use crate::book::selected_rows;
 use crate::calibrate::AmericanConfig;
 use crate::calibrate::SplineConfig;
 use crate::calibrate::american::seed::SpotAnchor;
@@ -56,8 +58,6 @@ use crate::ir::contract::QuoteSelection;
 use crate::ir::contract::ResolvedQuoteSelection;
 use crate::ir::spline::SplineSolution;
 use crate::ir::surface::FittedSurface;
-use crate::prepare::Contrast;
-use crate::prepare::selected_rows;
 use crate::pricing::american::TerminalPrices;
 use crate::pricing::american::validate_trace;
 use crate::pricing::calendar::CalendarPricers;

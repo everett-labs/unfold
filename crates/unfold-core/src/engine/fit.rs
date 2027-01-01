@@ -14,6 +14,7 @@
 
 use std::time::Instant;
 
+use crate::book::OptionChain;
 use crate::calibrate::CashPolicy;
 use crate::engine::FitConfig;
 use crate::engine::confidence::assess;
@@ -24,7 +25,6 @@ use crate::engine::pipeline::Calibrated;
 use crate::engine::pipeline::Calibration;
 use crate::ir::spline::DEFAULT_SHAPE_TOLERANCE;
 use crate::ir::surface::FittedSurface;
-use crate::prepare::OptionChain;
 use crate::pricing::calendar::CalendarPricers;
 use crate::pricing::clock::Anchor;
 use crate::query::audit::AuditReport;

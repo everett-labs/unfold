@@ -16,6 +16,8 @@
 
 use std::borrow::Cow;
 
+use crate::book::contrast;
+use crate::book::selected_rows;
 use crate::ir::carry::Carry;
 use crate::ir::carry::ExercisePlateau;
 use crate::ir::chain::PreparedChain;
@@ -26,8 +28,6 @@ use crate::parity::CarryConfig;
 use crate::parity::estimate::american_seed;
 use crate::parity::estimate::american_seed_with_plateaus;
 use crate::parity::estimate::plateaus as detect_plateaus;
-use crate::prepare::contrast;
-use crate::prepare::selected_rows;
 use crate::support::error::Result;
 
 /// Pre-screened chain, initial carry curve, and exercise-plateau windows for direct American fits.

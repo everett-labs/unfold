@@ -16,6 +16,10 @@ use std::f64::consts::SQRT_2;
 
 use exn::bail;
 
+use crate::book::Contrast;
+use crate::book::contrast as book_contrast;
+use crate::book::parity as book_parity;
+use crate::book::selected_rows;
 use crate::calibrate::american::Accepted;
 use crate::calibrate::american::AmericanFitConfig;
 use crate::calibrate::american::AmericanSeed;
@@ -57,10 +61,6 @@ use crate::ir::chain::PreparedChain;
 use crate::ir::contract::OptionKind;
 use crate::ir::contract::ResolvedQuoteSelection;
 use crate::ir::spline::SplineSolution;
-use crate::prepare::Contrast;
-use crate::prepare::contrast as book_contrast;
-use crate::prepare::parity as book_parity;
-use crate::prepare::selected_rows;
 use crate::pricing::calendar::ContractPricer;
 use crate::pricing::clock::Anchor;
 use crate::support::error::ErrorKind::SolverFailure;
