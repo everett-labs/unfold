@@ -17,7 +17,36 @@ use std::f64::consts::E;
 use approx::assert_abs_diff_eq;
 use approx::assert_relative_eq;
 
-use super::*;
+use crate::contract::OptionKind::Call;
+use crate::ir::spline::CallSpline;
+use crate::pricing::black::black_price;
+use crate::pricing::calendar::calendar_step;
+use crate::pricing::calendar::violations;
+
+#[test]
+fn calendar_step_skips_prices_below_the_exercise_trees_iv_floor() {
+    // With F=K=100 and one year left, a one-basis-point IV gives
+    // about 0.004 of time value. Only the larger bump is usable as is.
+    for gap in [0.003, 0.005] {
+        let (step, sigma) = calendar_step(0., 100., 1., 1., gap).expect("usable step");
+        assert!(sigma > 1e-4);
+        assert_eq!(step == gap, gap == 0.005);
+    }
+}
+
+#[test]
+fn calendar_step_stays_inside_both_call_bounds_in_contract_units() {
+    // F=100, K=10 and D=1 put the call between 90 and 100. From 95
+    // a six-unit inversion crosses both bounds. Either side alone
+    // still has room for a full step from 93 or 97.
+    for (call, full_step) in [(93., true), (95., false), (97., true)] {
+        let (step, sigma) = calendar_step(call, 100., 0.1, 1., 6.).expect("interior price");
+        let trial = black_price(Call, 100., 10., 1., sigma, 1.);
+        assert!(trial > 90. && trial < 100. && trial != call);
+        assert!((trial - call - step).abs() < 1e-9);
+        assert_eq!(step.abs() == 6., full_step);
+    }
+}
 
 fn single_span(piece: [f64; 4], put: f64, call: f64, power: f64, rate: f64) -> CallSpline {
     CallSpline::from_pieces(vec![0.5, 1.5], vec![piece], put, call, power, rate)
@@ -112,6 +141,24 @@ fn signed_roundoff_in_outer_tails_preserves_the_true_maximum() {
     assert_relative_eq!(
         cuts[0].1,
         -residual * f64::EPSILON / E,
+        max_relative = 1e-12
+    );
+}
+
+#[test]
+fn adjacent_tail_rates_preserve_the_peak_when_their_ratio_rounds_up() {
+    // The rates differ by one ulp, but dividing first overstates the
+    // relative spacing by 50% and moves the peak away from 1 / rate.
+    let rate = 1.5;
+    let early = single_span([0.; 4], 0., -1., 2., rate + f64::EPSILON);
+    let late = single_span([0.; 4], 0., -1., 2., rate);
+    let cuts = violations(&early, &late, 0.);
+    assert_eq!(cuts.len(), 1, "{cuts:?}");
+    assert_relative_eq!(cuts[0].0, 1.5 + 1. / rate, max_relative = 1e-12);
+    assert_relative_eq!(
+        cuts[0].1,
+        f64::EPSILON / rate / E,
+        epsilon = 0.,
         max_relative = 1e-12
     );
 }
@@ -300,69 +347,4 @@ fn uncertifiable_calendar_pairs_fail_closed() {
     let mut overflow = curve(0.25, 1.5, 3., 2.);
     overflow.pieces[0][3] = f64::MAX;
     assert!(violations(&early, &overflow, 0.)[0].1.is_nan());
-}
-
-#[test]
-fn singular_left_power_scales_before_overflow() {
-    let curve = |put| CallSpline::from_pieces(vec![0.5, 1.5], vec![[0.; 4]], put, 0., 1.01, 4.);
-    let x = 5e-321;
-    assert_eq!(curve(0.).density(x), 0.);
-    // Split x^-0.99 into a bounded power and a ratio of similar small numbers.
-    let expected = 1.01 * 0.01 * (1e-320 / x) * (x / 0.5_f64).powf(0.01) / 0.5;
-    assert!((curve(1e-320).density(x) / expected - 1.).abs() < 1e-12);
-}
-
-#[test]
-fn tiny_right_premium_keeps_density_finite() {
-    let curve = CallSpline::from_pieces(vec![0.5, 1.5], vec![[0.; 4]], 0., 1e-320, 2., 1e155);
-    assert!(curve.density(2.).is_finite());
-}
-
-fn intrinsic_controls(knots: &[f64], power: f64, rate: f64) -> Vec<f64> {
-    let axis = Axis::new(knots, power, rate);
-    (0..knots.len() + 2).map(|i| axis.intrinsic(i)).collect()
-}
-
-#[test]
-fn wing_controls_allow_only_bounded_roundoff_in_call_and_put_prices() {
-    let knots: Vec<_> = (0..=8).map(|i| f64::from(4 + 3 * i) / 16.).collect();
-    let tol = 2_f64.powi(-32);
-    // On this uniform grid the two tested Greville points are 5/8 and 11/8.
-    let base = intrinsic_controls(&knots, 2., 2.);
-    for (i, floor) in [(3, 3. / 8.), (7, 0.)] {
-        let valid = |shortfall| {
-            let mut calls = base.clone();
-            calls[i] = floor - shortfall;
-            CallSpline::from_controls(&knots, calls, 0., 2., 2.).valid_controls(tol)
-        };
-        assert!(valid(tol), "control {i} at tolerance");
-        assert!(!valid(tol + f64::EPSILON), "control {i} beyond tolerance");
-    }
-
-    let tail = |power| CallSpline::from_controls(&knots, base.clone(), -tol / 16., power, 2.);
-    assert!(tail(2.).valid_controls(tol), "bounded left density");
-    assert!(
-        !tail(1.5).valid_controls(tol),
-        "unbounded negative left density"
-    );
-}
-
-#[test]
-fn put_roundoff_beyond_tolerance_is_rejected_even_when_controls_pass() {
-    let knots: Vec<_> = (1..=15).map(|i| f64::from(i) * 0.1).collect();
-    let tol = 2_f64.powi(-32);
-    let mut calls = intrinsic_controls(&knots, 2., 2.);
-    // Three adjacent puts exactly at the floor. At the shared knot the
-    // cubic rounds one call ulp lower when converted to the power basis.
-    for call in &mut calls[3..=5] {
-        let intrinsic = *call;
-        *call -= tol;
-        assert_eq!(*call - intrinsic, -tol, "put control at the boundary");
-    }
-    let curve = CallSpline::from_controls(&knots, calls, 0., 2., 2.);
-    let put = curve.call(knots[3]) - (1. - knots[3]);
-    let minimum = curve.measure().min_premium;
-    assert!(put < -tol, "put at the shared knot: {put}");
-    assert!(!curve.valid_controls(tol), "minimum put: {minimum}");
-    assert!(curve.valid_controls(-minimum), "minimum put: {minimum}");
 }

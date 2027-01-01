@@ -16,10 +16,10 @@
 
 use exn::bail;
 
-use crate::ir::contract::DeltaBasis;
-use crate::ir::contract::OptionKind;
-use crate::ir::contract::OptionKind::Call;
-use crate::ir::contract::OptionKind::Put;
+use crate::contract::DeltaBasis;
+use crate::contract::OptionKind;
+use crate::contract::OptionKind::Call;
+use crate::contract::OptionKind::Put;
 use crate::pricing::black::BlackGreeks;
 use crate::pricing::black::GreekScale;
 use crate::query::cache::QuerySurface;

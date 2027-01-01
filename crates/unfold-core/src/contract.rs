@@ -21,8 +21,6 @@ use serde::Deserializer;
 use serde::Serialize;
 use serde::de::Error as DeError;
 
-use crate::ir::prices::NormalizedCall;
-use crate::ir::prices::RawPrice;
 use crate::support::error::Result;
 use crate::support::error::UnfoldError;
 
@@ -291,15 +289,6 @@ impl OptionKind {
             Self::Call => x < 1.0 - margin,
             Self::Put => x > 1.0 + margin,
         }
-    }
-
-    /// The preliminary curve uses raw prices as European proxies.
-    /// Convert puts by put-call parity c - p = 1 - x.
-    pub(crate) fn pilot_call(self, price: RawPrice, scale: f64, x: f64) -> NormalizedCall {
-        NormalizedCall::new(match self {
-            Self::Call => price.value() / scale,
-            Self::Put => price.value() / scale + (1.0 - x),
-        })
     }
 }
 

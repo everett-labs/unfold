@@ -14,9 +14,9 @@
 
 //! SQP trial state. Only exercise trees need a cache during calibration.
 
+use crate::contract::ContractSpec;
+use crate::contract::ResolvedQuoteSelection;
 use crate::ir::carry::Carry;
-use crate::ir::contract::ContractSpec;
-use crate::ir::contract::ResolvedQuoteSelection;
 use crate::ir::prices::NormalizedCall;
 use crate::ir::spline::CallSpline;
 use crate::ir::spline::SplineSolution;

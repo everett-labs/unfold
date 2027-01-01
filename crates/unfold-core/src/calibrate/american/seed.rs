@@ -22,11 +22,11 @@ use crate::calibrate::american::try_dividend_pv_steps;
 use crate::calibrate::american::weights::precision;
 use crate::calibrate::american::weights::selected_min_tick;
 use crate::calibrate::quotes::sort_nearest;
+use crate::contract::OptionKind;
 use crate::ir::carry::Carry;
 use crate::ir::carry::carry_caps;
 use crate::ir::carry::log_discount_between;
 use crate::ir::chain::PreparedChain;
-use crate::ir::contract::OptionKind;
 use crate::pricing::american::ExerciseTree;
 use crate::pricing::black::implied_s_from_time_value;
 use crate::support::error::Result;
@@ -1313,9 +1313,9 @@ mod tests {
     use crate::RatePoint;
     use crate::calibrate::american::AmericanSolver;
     use crate::calibrate::american::tests::spot::chain_at_rate;
+    use crate::contract::ResolvedQuoteSelection;
     use crate::engine::FitConfig;
     use crate::engine::Pipeline;
-    use crate::ir::contract::ResolvedQuoteSelection;
     use crate::parity::ParitySolver;
     use crate::unfold;
 

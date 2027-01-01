@@ -26,18 +26,18 @@ use crate::book::Contrast;
 use crate::calibrate::SplineConfig;
 use crate::calibrate::qp::Qp;
 use crate::calibrate::qp::Row;
+use crate::contract::OptionKind;
+use crate::contract::QuoteSelection;
+use crate::contract::ResolvedQuoteSelection;
 use crate::ir::carry::Carry;
 use crate::ir::chain::PreparedChain;
 use crate::ir::chain::Row as ChainRow;
 use crate::ir::chain::delivery::DeliverySlice;
-use crate::ir::contract::OptionKind;
-use crate::ir::contract::QuoteSelection;
-use crate::ir::contract::ResolvedQuoteSelection;
 use crate::ir::prices::NormalizedCall;
 use crate::ir::prices::RawPrice;
 use crate::ir::prices::RawSpread;
 use crate::ir::spline::CallSpline;
-use crate::ir::spline::valid_width;
+use crate::ir::spline::ExpirySpline;
 use crate::pricing::american::ExerciseFloor;
 use crate::pricing::black::implied_s_from_time_value;
 use crate::pricing::black::normalized_vega_sigma;
@@ -46,6 +46,15 @@ use crate::support::error::UnfoldError;
 use crate::support::numerics::central_half;
 use crate::support::numerics::median;
 use crate::support::numerics::smoothstep;
+
+/// The preliminary curve uses raw prices as European proxies.
+/// Convert puts by put-call parity c - p = 1 - x.
+pub(super) fn pilot_call(kind: OptionKind, price: RawPrice, scale: f64, x: f64) -> NormalizedCall {
+    NormalizedCall::new(match kind {
+        OptionKind::Call => price.value() / scale,
+        OptionKind::Put => price.value() / scale + (1.0 - x),
+    })
+}
 
 /// European-equivalent call premium in contract units.
 #[derive(Clone, Copy, PartialEq, PartialOrd)]
@@ -316,7 +325,7 @@ pub(super) fn observations(
                     }
                     let evidence = ContinuationEvidence::new(row, floor.as_ref());
                     let target = |price: RawPrice| {
-                        EuropeanCall::from_normalized(row.kind.pilot_call(price, scale, x), scale)
+                        EuropeanCall::from_normalized(pilot_call(row.kind, price, scale, x), scale)
                     };
                     let bid = evidence.bid.map(target);
                     let ask = evidence.ask.map(target);
@@ -443,7 +452,7 @@ pub(super) fn observations(
     let invalid = widths
         .iter()
         .zip(&chain.expiries)
-        .filter_map(|(&w, expiry)| (!valid_width(w)).then_some(expiry.input_index))
+        .filter_map(|(&w, expiry)| (!ExpirySpline::valid_width(w)).then_some(expiry.input_index))
         .collect::<Vec<_>>();
     if !invalid.is_empty() {
         bail!(UnfoldError::invalid_input("invalid spline width").with_expiry_indices(invalid));
@@ -487,7 +496,7 @@ pub(super) fn observations(
             }
             let (noise_multiplier, share) = samples
                 .atm
-                .filter(|&(w, _)| valid_width(w))
+                .filter(|&(w, _)| ExpirySpline::valid_width(w))
                 .map_or((1., 0.), |(w, _)| {
                     observation_uncertainty(&rows, w, carry.premium_scale(j))
                 });
@@ -1058,7 +1067,7 @@ fn pair_gap(group: &[Observation]) -> f64 {
 // Use the local width before pooling variance across expiries. All price
 // differences, including the curvature signal, are in contract units.
 fn observation_uncertainty(rows: &[Observation], w: f64, scale: f64) -> (f64, f64) {
-    if !valid_width(w) || !scale.is_finite() || scale <= 0. {
+    if !ExpirySpline::valid_width(w) || !scale.is_finite() || scale <= 0. {
         return (1., 0.);
     }
 
@@ -1233,9 +1242,9 @@ fn delivery_widths(
         bail!(
             UnfoldError::insufficient_quotes(format!(
                 "no usable midpoint for {}",
-                local.group().display_name()
+                local.group.display_name()
             ))
-            .with_expiry_indices(local.group().input_indices(chain))
+            .with_expiry_indices(local.group.input_indices(chain))
         );
     }
 

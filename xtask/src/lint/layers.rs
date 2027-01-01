@@ -51,6 +51,7 @@ use crate::lint::layers::InternalOrder::Unrestricted;
 use crate::lint::layers::InternalTarget::Module;
 use crate::lint::layers::InternalTarget::Submodule;
 use crate::lint::layers::ModuleKind::Facade;
+use crate::lint::layers::ModuleKind::Leaf;
 use crate::lint::layers::ModuleKind::Library;
 use crate::lint::macros::for_each_macro;
 use crate::lint::tokens::ScannedItem;
@@ -99,6 +100,8 @@ impl Rule for LayerBoundaries {
         // Check the entire entry before the walker skips test-only items.
         for item in &file.items {
             match policy.kind {
+                // Leaf definitions are checked by the normal item walker.
+                Leaf => return,
                 Library(_) => check_library_item(policy, item, diagnostics),
                 Facade => check_facade_item(policy, item, ctx, diagnostics),
             }
@@ -154,6 +157,12 @@ impl Rule for LayerBoundaries {
     }
 
     fn check_mod(&self, item: &ItemMod, ctx: &FileContext<'_>, diagnostics: &mut Diagnostics<'_>) {
+        if active_policy(ctx).is_some_and(|policy| matches!(policy.kind, Leaf)) {
+            diagnostics.report(
+                item.ident.span(),
+                "leaf modules cannot declare production submodules",
+            );
+        }
         if ctx.crate_name == TARGET_CRATE {
             for attr in &item.attrs {
                 if sets_path(&attr.meta) {
@@ -163,23 +172,28 @@ impl Rule for LayerBoundaries {
         }
     }
 
-    fn check_items(
-        &self,
-        items: &[Item],
-        ctx: &FileContext<'_>,
-        diagnostics: &mut Diagnostics<'_>,
-    ) {
+    fn check_item(&self, item: &Item, ctx: &FileContext<'_>, diagnostics: &mut Diagnostics<'_>) {
+        let Item::ExternCrate(ext) = item else {
+            return;
+        };
         let Some(policy) = active_policy(ctx) else {
             return;
         };
-        for item in items {
-            if let Item::ExternCrate(ext) = item {
-                let raw = ext.ident.to_string();
-                let name = normalize_ident(&raw);
-                if !is_test_only(&ext.attrs) && policy.forbidden_external.contains(&name) {
-                    report_forbidden_external(policy, ctx, name, ext.ident.span(), diagnostics);
-                }
+        let raw = ext.ident.to_string();
+        let name = normalize_ident(&raw);
+        if matches!(policy.kind, Leaf) {
+            if !matches!(ext.vis, Visibility::Inherited) {
+                check_export_location(ext.vis.span(), ctx, diagnostics);
             }
+            if name == "self" {
+                diagnostics.report(
+                    ext.ident.span(),
+                    "leaf modules must use `crate::` for internal dependencies",
+                );
+            }
+        }
+        if policy.forbidden_external.contains(&name) {
+            report_forbidden_external(policy, ctx, name, ext.ident.span(), diagnostics);
         }
     }
 
@@ -335,23 +349,36 @@ const LAYER_POLICIES: &[LayerPolicy] = &[
         forbidden_external: &["clarabel"],
     },
     LayerPolicy {
+        module: "contract",
+        layer: "L1a",
+        allowed_internal: &[Submodule("support", "error"), Module("contract")],
+        kind: Leaf,
+        forbidden_external: &["clarabel"],
+    },
+    LayerPolicy {
         module: "ir",
-        layer: "L1",
+        layer: "L1b",
         allowed_internal: &[
             Submodule("support", "error"),
             Submodule("support", "numerics"),
+            Module("contract"),
             Module("ir"),
         ],
-        kind: Library(Ordered(&[
-            "prices", "contract", "chain", "carry", "spline", "surface",
-        ])),
+        kind: Library(Ordered(&["prices", "chain", "carry", "spline", "surface"])),
         forbidden_external: &["clarabel"],
     },
     LayerPolicy {
         module: "pricing",
         layer: "L2",
-        allowed_internal: &[Module("support"), Module("ir"), Module("pricing")],
-        kind: Library(Ordered(&["black", "clock", "american", "calendar"])),
+        allowed_internal: &[
+            Module("support"),
+            Module("contract"),
+            Module("ir"),
+            Module("pricing"),
+        ],
+        kind: Library(Ordered(&[
+            "black", "shape", "clock", "american", "calendar",
+        ])),
         forbidden_external: &["clarabel"],
     },
     LayerPolicy {
@@ -359,6 +386,7 @@ const LAYER_POLICIES: &[LayerPolicy] = &[
         layer: "L3a",
         allowed_internal: &[
             Module("support"),
+            Module("contract"),
             Module("ir"),
             Module("pricing"),
             Module("book"),
@@ -371,6 +399,7 @@ const LAYER_POLICIES: &[LayerPolicy] = &[
         layer: "L3b",
         allowed_internal: &[
             Module("support"),
+            Module("contract"),
             Module("ir"),
             Module("pricing"),
             Module("book"),
@@ -384,6 +413,7 @@ const LAYER_POLICIES: &[LayerPolicy] = &[
         layer: "L3b",
         allowed_internal: &[
             Module("support"),
+            Module("contract"),
             Module("ir"),
             Module("pricing"),
             Module("book"),
@@ -397,6 +427,7 @@ const LAYER_POLICIES: &[LayerPolicy] = &[
         layer: "L3b",
         allowed_internal: &[
             Module("support"),
+            Module("contract"),
             Module("ir"),
             Module("pricing"),
             Module("query"),
@@ -409,6 +440,7 @@ const LAYER_POLICIES: &[LayerPolicy] = &[
         layer: "L3b",
         allowed_internal: &[
             Module("support"),
+            Module("contract"),
             Module("ir"),
             Module("pricing"),
             Module("snapshot"),
@@ -421,6 +453,7 @@ const LAYER_POLICIES: &[LayerPolicy] = &[
         layer: "L4",
         allowed_internal: &[
             Module("support"),
+            Module("contract"),
             Module("ir"),
             Module("pricing"),
             Module("book"),
@@ -438,6 +471,7 @@ const LAYER_POLICIES: &[LayerPolicy] = &[
         layer: "L5",
         allowed_internal: &[
             Module("support"),
+            Module("contract"),
             Module("ir"),
             Module("pricing"),
             Module("book"),
@@ -501,6 +535,7 @@ enum InternalOrder {
 
 #[derive(Clone, Copy)]
 enum ModuleKind {
+    Leaf,
     Library(InternalOrder),
     Facade,
 }
@@ -800,8 +835,9 @@ fn check_registered_submodule(
     span: Span,
     diagnostics: &mut Diagnostics<'_>,
 ) {
-    let declared = match policy.kind {
+    let declared: &[&str] = match policy.kind {
         Facade => return,
+        Leaf => &[],
         Library(Independent(subs) | Ordered(subs) | Unrestricted(subs)) => subs,
     };
     if !declared.contains(&sub) {
@@ -858,8 +894,9 @@ fn check_ir_name(
         diagnostics.report(
             span,
             format_args!(
-                "layer violation in `{}` (L1): `{name}` is forbidden in `ir`",
-                source_label(ctx)
+                "layer violation in `{}` ({}): `{name}` is forbidden in `ir`",
+                source_label(ctx),
+                policy.layer
             ),
         );
     }
@@ -884,8 +921,9 @@ fn check_path_ref(path: PathRef<'_>, ctx: &FileContext<'_>, diagnostics: &mut Di
         diagnostics.report(
             path.span,
             format_args!(
-                "layer violation in `{}` (L1): `{first}::{module}` is forbidden in `ir`",
-                source_label(ctx)
+                "layer violation in `{}` ({}): `{first}::{module}` is forbidden in `ir`",
+                source_label(ctx),
+                policy.layer
             ),
         );
         return;
@@ -1113,8 +1151,8 @@ mod tests {
     #[test]
     fn valid_downward_edges_and_test_exemptions_pass() {
         let ir_carry = r#"
+use crate::contract::ContractSpec;
 use crate::ir::chain::PreparedChain;
-use crate::ir::contract::ContractSpec;
 use crate::ir::prices::RawPrice;
 use crate::support::error::Result;
 use crate::support::numerics::interp_clamped;
@@ -1184,6 +1222,55 @@ pub mod config {
 }
 "#;
         assert!(scan_unfold(SourceScope::Production, &[], lib_root).is_empty());
+    }
+
+    #[test]
+    fn contract_depends_only_on_support_errors_and_itself() {
+        accepts(&["contract"], "use serde::Serialize;");
+        accepts(
+            &["contract"],
+            "use crate::support::error::Result; use crate::contract::OptionKind::Call; pub enum OptionKind { Call }",
+        );
+        for source in [
+            "use crate::ir::prices::RawPrice;",
+            "use crate::support::numerics::log_ratio;",
+            "use crate::support::parallel::map_indices;",
+        ] {
+            rejects(&["contract"], source, "not an allowed dependency");
+        }
+        for source in [
+            "extern crate self as local; use local::ir::prices::RawPrice;",
+            "fn f() { extern crate self as local; let _: Option<local::ir::prices::RawPrice> = None; }",
+        ] {
+            rejects(&["contract"], source, "must use `crate::`");
+        }
+        accepts(&["ir", "chain"], "use crate::contract::ContractSpec;");
+        rejects(
+            &["support", "error"],
+            "use crate::contract::ContractSpec;",
+            "not an allowed dependency",
+        );
+    }
+
+    #[test]
+    fn leaf_modules_allow_definitions_but_no_production_children_or_reexports() {
+        accepts(&[], "mod contract; pub use crate::contract::ContractSpec;");
+        accepts(
+            &["contract"],
+            "pub struct ContractSpec; impl ContractSpec {} #[cfg(test)] mod tests {}",
+        );
+        for source in ["mod child;", "pub(crate) mod child {}"] {
+            rejects(&["contract"], source, "leaf modules cannot declare");
+        }
+        rejects(&["contract", "child"], "", "unregistered submodule");
+        for source in [
+            "pub use crate::support::error::Result;",
+            "pub(crate) use crate::support::error::Result;",
+            "pub extern crate serde;",
+            "pub(crate) extern crate serde;",
+        ] {
+            rejects(&["contract"], source, "re-exports are only allowed");
+        }
     }
 
     #[test]
@@ -1285,11 +1372,11 @@ pub mod config {
     #[test]
     fn ordered_layers_only_allow_dependencies_on_current_or_earlier_modules() {
         for (layer, modules) in [
+            ("ir", &["prices", "chain", "carry", "spline", "surface"][..]),
             (
-                "ir",
-                &["prices", "contract", "chain", "carry", "spline", "surface"][..],
+                "pricing",
+                &["black", "shape", "clock", "american", "calendar"][..],
             ),
-            ("pricing", &["black", "clock", "american", "calendar"][..]),
         ] {
             for (i, src) in modules.iter().enumerate() {
                 for (j, dst) in modules.iter().enumerate() {
@@ -1412,6 +1499,7 @@ fn inline_uses() {
 "#;
         for module_path in [
             &["support", "numerics"][..],
+            &["contract"][..],
             &["ir", "spline"][..],
             &["pricing", "american"][..],
             &["book", "quotes"][..],

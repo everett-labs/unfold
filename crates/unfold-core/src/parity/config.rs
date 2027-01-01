@@ -12,10 +12,10 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+use crate::contract::ContractSpec;
 use crate::ir::carry::discount_bounds;
 use crate::ir::carry::rate_bounds;
 use crate::ir::carry::rate_floor;
-use crate::ir::contract::ContractSpec;
 use crate::support::error::Result;
 use crate::support::error::positive;
 

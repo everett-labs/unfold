@@ -42,17 +42,16 @@ use crate::calibrate::quotes::SparseSmoothing;
 use crate::calibrate::quotes::expand_outside;
 use crate::calibrate::quotes::observations;
 use crate::calibrate::quotes::weights;
+use crate::contract::OptionKind;
+use crate::contract::QuoteSelection;
+use crate::contract::ResolvedQuoteSelection;
 use crate::ir::carry::Carry;
 use crate::ir::chain::PreparedChain;
 use crate::ir::chain::delivery::DeliveryGroupId;
 use crate::ir::chain::delivery::DeliveryPair;
-use crate::ir::contract::OptionKind;
-use crate::ir::contract::QuoteSelection;
-use crate::ir::contract::ResolvedQuoteSelection;
 use crate::ir::spline::CallSpline;
 use crate::ir::spline::ExpirySpline;
 use crate::ir::spline::SplineSolution;
-use crate::ir::spline::violations;
 use crate::ir::surface::SurfaceRef;
 use crate::pricing::american::TerminalPrices;
 use crate::pricing::black::implied_s_from_time_value;
@@ -60,7 +59,9 @@ use crate::pricing::black::normalized_call_from_w;
 use crate::pricing::black::normalized_vega_sigma;
 use crate::pricing::calendar::CalendarPrice;
 use crate::pricing::calendar::CalendarPricers;
+use crate::pricing::calendar::violations;
 use crate::pricing::clock::Anchor;
+use crate::pricing::shape::SplineMeasurement;
 use crate::support::error::Result;
 use crate::support::error::ResultContextExt;
 use crate::support::error::SolverStatus;
@@ -478,7 +479,7 @@ impl<'a> Probe<'a> {
                 let curves = bases.iter().map(|b| b.solve(&solution)).collect::<Vec<_>>();
                 let invalid = curves
                     .iter()
-                    .position(|c| !c.valid_controls(cfg.solver_tol));
+                    .position(|c| !SplineMeasurement::valid_controls(c, cfg.solver_tol));
                 if let Some(s) = step.as_mut() {
                     s.set_predictor(if invalid.is_some() {
                         PredictorPolicy::StandardOnly

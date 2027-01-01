@@ -21,9 +21,9 @@ use std::result;
 
 use exn::bail;
 
-use crate::ir::contract::DeltaBasis;
-use crate::ir::contract::OptionKind;
-use crate::ir::contract::OptionKind::Call;
+use crate::contract::DeltaBasis;
+use crate::contract::OptionKind;
+use crate::contract::OptionKind::Call;
 use crate::ir::spline::CallSpline;
 use crate::pricing::black::black_forward_delta;
 use crate::pricing::black::black_otm_price_at_fixed_d1;

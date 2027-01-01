@@ -48,6 +48,8 @@ use crate::calibrate::qp::Qp;
 use crate::calibrate::qp::Row;
 use crate::calibrate::quotes::GUARD;
 use crate::calibrate::quotes::PendingLoss;
+use crate::contract::OptionKind;
+use crate::contract::ResolvedQuoteSelection;
 use crate::ir::carry::Carry;
 use crate::ir::carry::CarrySource::JointFit;
 use crate::ir::carry::CarrySource::SpotReference;
@@ -58,19 +60,18 @@ use crate::ir::chain::PreparedChain;
 use crate::ir::chain::PreparedRateCurve;
 use crate::ir::chain::RATE_DEADBAND;
 use crate::ir::chain::Row as ChainRow;
-use crate::ir::contract::OptionKind;
-use crate::ir::contract::ResolvedQuoteSelection;
 use crate::ir::prices::NormalizedCall;
 use crate::ir::prices::RawSpread;
 use crate::ir::spline::SplineSolution;
-use crate::ir::spline::violations;
 use crate::pricing::american::TerminalPrices;
 use crate::pricing::american::TreeMarket;
 use crate::pricing::black::normalized_vega_sigma;
 use crate::pricing::black::total_variance;
 use crate::pricing::calendar::CalendarPricers;
 use crate::pricing::calendar::ContractPricer;
+use crate::pricing::calendar::violations;
 use crate::pricing::clock::exercise_iv_status;
+use crate::pricing::shape::SplineMeasurement;
 use crate::support::error::Result;
 use crate::support::error::UnfoldError;
 use crate::support::numerics::log_ratio;
@@ -1360,7 +1361,7 @@ impl<'a> Step<'a> {
             .collect::<Vec<_>>();
         if curves
             .iter()
-            .any(|c| !c.valid_controls(self.probe.cfg.solver_tol))
+            .any(|c| !SplineMeasurement::valid_controls(c, self.probe.cfg.solver_tol))
         {
             return Ok(None);
         }

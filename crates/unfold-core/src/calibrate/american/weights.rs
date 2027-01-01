@@ -28,11 +28,12 @@ use crate::calibrate::quotes::SmoothingSample;
 use crate::calibrate::quotes::SparseSmoothing;
 use crate::calibrate::quotes::local_weights;
 use crate::calibrate::quotes::nearest_four;
+use crate::calibrate::quotes::pilot_call;
 use crate::calibrate::quotes::weights_from_samples;
+use crate::contract::OptionKind;
 use crate::ir::carry::Carry;
 use crate::ir::chain::PreparedChain;
 use crate::ir::chain::Row;
-use crate::ir::contract::OptionKind;
 use crate::ir::prices::RawPrice;
 use crate::pricing::black::normalized_vega_sigma;
 use crate::pricing::black::total_variance;
@@ -353,7 +354,7 @@ pub(super) fn standalone_smoothing(
         let noise = base_noise / screen.sqrt();
         let to_call = |p: RawPrice| {
             EuropeanCall::from_normalized(
-                r.kind.pilot_call(RawPrice::new(p.value() - eep), scale, x),
+                pilot_call(r.kind, RawPrice::new(p.value() - eep), scale, x),
                 scale,
             )
         };

@@ -22,12 +22,12 @@ use serde::Deserialize;
 use crate::book::ExpiryQuotes;
 use crate::book::OptionChain;
 use crate::book::Quote;
+use crate::contract::ContractSpec;
+use crate::contract::ExerciseStyle::American;
+use crate::contract::OptionKind;
+use crate::contract::OptionKind::Call;
+use crate::contract::OptionKind::Put;
 use crate::ir::carry::Carry;
-use crate::ir::contract::ContractSpec;
-use crate::ir::contract::ExerciseStyle::American;
-use crate::ir::contract::OptionKind;
-use crate::ir::contract::OptionKind::Call;
-use crate::ir::contract::OptionKind::Put;
 use crate::support::error::Result;
 
 pub(crate) fn load_fixture(name: &str) -> OptionChain {

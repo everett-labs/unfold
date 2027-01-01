@@ -16,10 +16,10 @@
 
 use std::collections::BTreeMap;
 
+use crate::contract::ContractSpec;
+use crate::contract::UnderlyingKind;
 use crate::ir::chain::PreparedChain;
 use crate::ir::chain::PreparedExpiry;
-use crate::ir::contract::ContractSpec;
-use crate::ir::contract::UnderlyingKind;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub(crate) struct DeliveryGroupId(usize);
@@ -81,15 +81,11 @@ pub(crate) struct DeliveryPair {
 
 /// A nonempty view of expiry data in one delivery, retaining chain indices.
 pub(crate) struct DeliverySlice<'a, T> {
-    group: &'a DeliveryGroup,
+    pub(crate) group: &'a DeliveryGroup,
     all: &'a [T],
 }
 
 impl<'a, T> DeliverySlice<'a, T> {
-    pub(crate) fn group(&self) -> &'a DeliveryGroup {
-        self.group
-    }
-
     pub(crate) fn len(&self) -> usize {
         self.group.expiries.len()
     }

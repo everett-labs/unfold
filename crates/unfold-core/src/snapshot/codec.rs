@@ -27,19 +27,18 @@ use serde::Serializer;
 use serde::de::Error as DeError;
 use serde::ser::Error;
 
+use crate::contract::ContractSpec;
+use crate::contract::ExerciseStyle;
+use crate::contract::PremiumStyle;
+use crate::contract::ResolvedQuoteSelection as SnapshotQuoteSelection;
+use crate::contract::SettlementKind;
+use crate::contract::UnderlyingKind;
 use crate::ir::carry::CarrySource;
-use crate::ir::chain::MAX_EXPIRIES;
+use crate::ir::chain::PreparedChain;
 use crate::ir::chain::same_maturity;
-use crate::ir::contract::ContractSpec;
-use crate::ir::contract::ExerciseStyle;
-use crate::ir::contract::PremiumStyle;
-use crate::ir::contract::ResolvedQuoteSelection as SnapshotQuoteSelection;
-use crate::ir::contract::SettlementKind;
-use crate::ir::contract::UnderlyingKind;
 use crate::ir::spline::CallSpline;
 use crate::ir::spline::ExpirySpline;
 use crate::ir::spline::SplineSolution;
-use crate::ir::spline::valid_width;
 use crate::ir::surface::FittedSurface;
 use crate::ir::surface::SurfaceRef;
 use crate::pricing::american::validate_tree_steps;
@@ -167,7 +166,7 @@ impl SurfaceSnapshot {
         if self.version != Self::SCHEMA_VERSION {
             bail!(UnfoldError::invalid_input("unsupported version"));
         }
-        if !(1..=MAX_EXPIRIES).contains(&self.expiries.len()) {
+        if !(1..=PreparedChain::MAX_EXPIRIES).contains(&self.expiries.len()) {
             bail!(UnfoldError::invalid_input("invalid snapshot expiry count"));
         }
         if !self.spec.allows_delivery_fallback()
@@ -371,7 +370,9 @@ impl ExpirySnapshot {
 
     fn into_spline(self) -> Result<ExpirySpline> {
         let invalid_range = |(lo, hi): (f64, f64)| !(lo > 0. && lo <= hi && hi.is_finite());
-        if !valid_width(self.width) || self.quoted_strike_range.is_some_and(invalid_range) {
+        if !ExpirySpline::valid_width(self.width)
+            || self.quoted_strike_range.is_some_and(invalid_range)
+        {
             bail!(UnfoldError::invalid_input("invalid width or range"));
         }
         let grid = &self.breakpoints;

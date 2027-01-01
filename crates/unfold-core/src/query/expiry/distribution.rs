@@ -28,8 +28,8 @@ use std::ops::RangeBounds;
 
 use exn::bail;
 
-use crate::ir::contract::OptionKind;
-use crate::ir::spline::resolve_density;
+use crate::contract::OptionKind;
+use crate::query::audit::resolve_density;
 use crate::query::cache::Cumulative;
 use crate::query::cache::Tails;
 use crate::query::expiry::Contraction;

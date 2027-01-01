@@ -44,7 +44,7 @@ use crate::calibrate::quotes::LocalWidth;
 use crate::calibrate::quotes::PendingLoss;
 use crate::calibrate::quotes::expand_outside;
 use crate::calibrate::quotes::observations;
-use crate::ir::contract::ResolvedQuoteSelection;
+use crate::contract::ResolvedQuoteSelection;
 use crate::ir::prices::NormalizedCall;
 use crate::ir::spline::ExpirySpline;
 use crate::ir::spline::SplineSolution;
