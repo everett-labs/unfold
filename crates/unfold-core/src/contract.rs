@@ -24,59 +24,6 @@ use serde::de::Error as DeError;
 use crate::support::error::Result;
 use crate::support::error::UnfoldError;
 
-/// When the holder may exercise an option.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum ExerciseStyle {
-    /// Only at expiry.
-    European,
-    /// At or before expiry.
-    American,
-}
-
-/// Basis for Delta queries, Black Greeks, and sticky-moneyness surface Greeks.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum DeltaBasis {
-    /// Undiscounted Black-76 forward basis (multiplier 1) for all contracts.
-    #[default]
-    Forward,
-    /// D(T) for upfront linear, one for futures-style margin. Unavailable for inverse.
-    DiscountedForward,
-    /// Continuous-yield spot delta with multiplier A(T) / S0, only for linear spot.
-    Spot,
-}
-
-/// Whether the chain shares a spot price or uses separate futures prices.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum UnderlyingKind {
-    /// All expiries share a single spot price.
-    Spot,
-    /// Each delivery has its own futures price.
-    Futures,
-}
-
-/// Units for option premiums and payoffs.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum SettlementKind {
-    /// Linear settlement in quote currency (USD, CNY, USDC, ...).
-    Linear,
-    /// Coin-margined inverse settlement in underlying units (Deribit / OKX BTC & ETH).
-    Inverse,
-}
-
-/// How premiums are paid and discounted.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum PremiumStyle {
-    /// Standard upfront premium discounted by D(T) = exp(-r T).
-    Upfront,
-    /// Daily mark-to-market margining with a discount factor of one.
-    FuturesStyle,
-}
-
 /// Exercise, underlying, settlement and premium conventions shared by an entire chain.
 ///
 /// Choose [`Self::linear_spot`], [`Self::linear_futures`] or [`Self::inverse_spot`].
@@ -256,6 +203,46 @@ impl ContractSpec {
     }
 }
 
+/// When the holder may exercise an option.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ExerciseStyle {
+    /// Only at expiry.
+    European,
+    /// At or before expiry.
+    American,
+}
+
+/// Whether the chain shares a spot price or uses separate futures prices.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum UnderlyingKind {
+    /// All expiries share a single spot price.
+    Spot,
+    /// Each delivery has its own futures price.
+    Futures,
+}
+
+/// Units for option premiums and payoffs.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SettlementKind {
+    /// Linear settlement in quote currency (USD, CNY, USDC, ...).
+    Linear,
+    /// Coin-margined inverse settlement in underlying units (Deribit / OKX BTC & ETH).
+    Inverse,
+}
+
+/// How premiums are paid and discounted.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PremiumStyle {
+    /// Standard upfront premium discounted by D(T) = exp(-r T).
+    Upfront,
+    /// Daily mark-to-market margining with a discount factor of one.
+    FuturesStyle,
+}
+
 /// Whether the contract is a call or a put.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -275,7 +262,7 @@ impl OptionKind {
         }
     }
 
-    // At the forward, use the call. Keep the same tolerance for fitting and scoring.
+    /// At the forward, use the call. Keep the same tolerance for fitting and scoring.
     pub(crate) fn is_otm(self, x: f64) -> bool {
         match self {
             Self::Call => x >= 1.0 - 1e-12,
@@ -290,6 +277,19 @@ impl OptionKind {
             Self::Put => x > 1.0 + margin,
         }
     }
+}
+
+/// Basis for Delta queries, Black Greeks, and sticky-moneyness surface Greeks.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DeltaBasis {
+    /// Undiscounted Black-76 forward basis (multiplier 1) for all contracts.
+    #[default]
+    Forward,
+    /// D(T) for upfront linear, one for futures-style margin. Unavailable for inverse.
+    DiscountedForward,
+    /// Continuous-yield spot delta with multiplier A(T) / S0, only for linear spot.
+    Spot,
 }
 
 /// Which quotes to use for surface calibration and quote-fit metrics.
@@ -309,7 +309,7 @@ impl OptionKind {
 /// With `ContractDefault`, the preliminary American fit follows the same rule
 /// and skips unpaired upfront quotes more than 3% in the money. The joint fit
 /// considers all listed quotes, subject to the usual quality filters.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum QuoteSelection {
     /// Choose from the chain's [`ContractSpec`] on each fit.
     #[default]
