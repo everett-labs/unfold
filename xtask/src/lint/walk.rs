@@ -55,6 +55,7 @@ use crate::lint::Diagnostics;
 use crate::lint::FileContext;
 use crate::lint::Rule;
 use crate::lint::SourceScope;
+use crate::lint::WorkspaceModules;
 use crate::lint::tokens::normalize_ident;
 use crate::lint::visibility::VisibilityIndex;
 
@@ -87,6 +88,7 @@ pub(super) struct WalkInput<'a> {
     pub(super) scope: SourceScope,
     pub(super) module_path: Vec<String>,
     pub(super) crate_modules: &'a BTreeSet<Vec<String>>,
+    pub(super) workspace_modules: &'a WorkspaceModules,
     pub(super) visibility: &'a VisibilityIndex,
     pub(super) definitions: &'a BTreeMap<String, Definitions>,
     pub(super) root_reexports: &'a BTreeSet<String>,
@@ -103,6 +105,7 @@ pub(super) fn walk_file(file: &File, input: WalkInput<'_>, diagnostics: &mut Dia
         is_crate_root: input.module_path.is_empty(),
         module_path: input.module_path,
         crate_modules: input.crate_modules,
+        workspace_modules: input.workspace_modules,
         visibility: input.visibility,
         definitions: input.definitions,
         root_reexports: input.root_reexports,
@@ -148,6 +151,7 @@ struct AstWalker<'a, 'b> {
     is_crate_root: bool,
     module_path: Vec<String>,
     crate_modules: &'a BTreeSet<Vec<String>>,
+    workspace_modules: &'a WorkspaceModules,
     visibility: &'a VisibilityIndex,
     definitions: &'a BTreeMap<String, Definitions>,
     root_reexports: &'a BTreeSet<String>,
@@ -169,6 +173,7 @@ impl AstWalker<'_, '_> {
             module_path: &self.module_path,
             is_crate_root: self.is_crate_root,
             crate_modules: self.crate_modules,
+            workspace_modules: self.workspace_modules,
             visibility: self.visibility,
             definitions: self.definitions,
             root_reexports: self.root_reexports,

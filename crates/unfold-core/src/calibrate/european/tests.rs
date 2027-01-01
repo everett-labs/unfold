@@ -18,7 +18,7 @@ use std::array;
 
 use approx::assert_abs_diff_eq;
 use approx::assert_abs_diff_ne;
-use unfold_pricing::black::normalized_call_from_w;
+use unfold_pricing::normalized_call_from_w;
 
 use crate::ContractSpec;
 use crate::Engine;

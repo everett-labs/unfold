@@ -20,8 +20,7 @@ fn scan_module(
     crate_modules: &[&[&str]],
     source: &str,
 ) -> Vec<String> {
-    let mut errors = Vec::new();
-    let mut scan = CrateScan::new("sample", Path::new("src"), &mut errors);
+    let mut scan = CrateScan::new("sample", Path::new("src"));
     scan.crate_modules.extend(
         crate_modules
             .iter()
@@ -29,8 +28,7 @@ fn scan_module(
     );
     let path: Vec<String> = module_path.iter().map(|s| (*s).to_owned()).collect();
     scan.collect_source(PathBuf::from("src/lib.rs"), scope, path, source);
-    scan.run(RULES);
-    errors
+    scan.run(RULES, &Default::default())
 }
 
 fn diagnostics_in(scope: SourceScope, source: &str) -> Vec<String> {
@@ -404,6 +402,72 @@ pub(self) use crate::sample::child;
     assert_eq!(errors.len(), 12, "{errors:?}");
 }
 
+fn workspace_import_diagnostics(source: &str) -> Vec<String> {
+    let workspace_modules = WorkspaceModules::from([
+        (
+            "unfold_core".into(),
+            BTreeSet::from([vec!["config".into()]]),
+        ),
+        ("unfold_math".into(), BTreeSet::new()),
+        (
+            "unfold_pricing".into(),
+            BTreeSet::from([
+                vec!["american".into()],
+                vec!["american".into(), "tangent".into()],
+            ]),
+        ),
+    ]);
+    let mut scan = CrateScan::new("sample", Path::new("src"));
+    scan.collect_source("src/lib.rs".into(), SourceScope::Production, vec![], source);
+    scan.run(&[&ImportPaths], &workspace_modules)
+}
+
+#[test]
+fn production_rejects_bare_workspace_crates_and_modules() {
+    for source in [
+        "use unfold_pricing;",
+        "use unfold_math as math;",
+        "use unfold_core::{self, OptionKind};",
+        "use unfold_pricing::american;",
+        "use unfold_pricing::american::tangent;",
+        "use ::r#unfold_pricing::r#american::{self as tree, ExerciseTree};",
+        "pub(crate) use unfold_core::config;",
+        "macro_rules! imports { () => { use unfold_pricing::american::tangent as t; } }",
+        "fn f() { use unfold_core::config; }",
+    ] {
+        let errors = workspace_import_diagnostics(source);
+        assert_eq!(
+            errors
+                .iter()
+                .filter(|e| e.contains("bare-import workspace"))
+                .count(),
+            1,
+            "{source}: {errors:?}"
+        );
+    }
+}
+
+#[test]
+fn workspace_items_public_reexports_and_non_workspace_modules_remain_available() {
+    let errors = workspace_import_diagnostics(
+        r#"
+use std::fmt;
+
+use unfold_core::config::AmericanConfig;
+use unfold_math::norm_cdf;
+use unfold_pricing::american::ExerciseTree;
+use unfold_pricing::american::tangent::Tangent as KernelTangent;
+use unfold_pricing::black_price as kernel_black_price;
+
+pub use unfold_pricing::american;
+
+fn convert(kind: unfold_pricing::OptionKind) {}
+macro_rules! imports { () => { use unfold_pricing::BlackTerms; } }
+"#,
+    );
+    assert!(errors.is_empty(), "{errors:?}");
+}
+
 #[test]
 fn production_rejects_relative_bare_module_unqualified_child_and_block_use() {
     let source = r#"
@@ -537,8 +601,7 @@ mod helper {}
 "#,
     )
     .unwrap();
-    let mut errors = Vec::new();
-    let mut scan = CrateScan::new("sample", Path::new("src"), &mut errors);
+    let mut scan = CrateScan::new("sample", Path::new("src"));
     scan.collect_modules(&file.items, &["sample".to_owned()]);
     let modules = scan.crate_modules;
     assert!(modules.contains(&vec!["sample".to_owned(), "live_mod".to_owned()]));
@@ -733,14 +796,12 @@ fn scan_crate(files: &[(&str, SourceScope, &[&str], &str)]) -> Vec<String> {
 }
 
 fn scan_named_crate(name: &str, files: &[(&str, SourceScope, &[&str], &str)]) -> Vec<String> {
-    let mut errors = Vec::new();
-    let mut scan = CrateScan::new(name, Path::new("src"), &mut errors);
+    let mut scan = CrateScan::new(name, Path::new("src"));
     for (relative, scope, module_path, source) in files {
         let path: Vec<String> = module_path.iter().map(|s| (*s).to_owned()).collect();
         scan.collect_source(PathBuf::from(relative), *scope, path, source);
     }
-    scan.run(RULES);
-    errors
+    scan.run(RULES, &Default::default())
 }
 
 #[test]
@@ -991,10 +1052,9 @@ fn restricted_visibility_still_checks_relative_paths_and_following_inline_paths(
             items.clone(),
             format!("macro_rules! m {{ () => {{ {items} }} }}"),
         ] {
-            let mut errors = Vec::new();
-            let mut scan = CrateScan::new("sample", Path::new("src"), &mut errors);
+            let mut scan = CrateScan::new("sample", Path::new("src"));
             scan.collect_source("lib.rs".into(), SourceScope::Production, vec![], &source);
-            scan.run(&[&ImportPaths]);
+            let errors = scan.run(&[&ImportPaths], &Default::default());
             assert_eq!(errors.len(), 3, "{source}: {errors:?}");
             assert_eq!(
                 errors.iter().filter(|e| e.contains("relative")).count(),

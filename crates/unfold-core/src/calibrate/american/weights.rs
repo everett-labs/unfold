@@ -15,8 +15,8 @@
 use std::ops::Range;
 
 use unfold_math::median;
-use unfold_pricing::black::normalized_vega_sigma;
-use unfold_pricing::black::total_variance;
+use unfold_pricing::normalized_vega_sigma;
+use unfold_pricing::total_variance;
 
 use crate::book::Contrast;
 use crate::calibrate::SplineConfig;

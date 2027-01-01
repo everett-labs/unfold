@@ -22,11 +22,11 @@ pub(crate) mod pricer;
 use std::fmt;
 
 use unfold_math::smoothstep;
-use unfold_pricing::black::filter_iv;
-use unfold_pricing::black::implied_s_from_time_value;
-use unfold_pricing::black::implied_vol_from_normalized_call;
-use unfold_pricing::black::total_variance;
-use unfold_pricing::black::usable_iv;
+use unfold_pricing::filter_iv;
+use unfold_pricing::implied_s_from_time_value;
+use unfold_pricing::implied_vol_from_normalized_call;
+use unfold_pricing::total_variance;
+use unfold_pricing::usable_iv;
 
 use crate::contract::DeltaBasis;
 use crate::contract::OptionKind;

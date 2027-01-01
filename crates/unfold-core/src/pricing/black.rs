@@ -21,9 +21,9 @@ use unfold_math::erfcx;
 use unfold_math::norm_cdf;
 use unfold_math::norm_pdf;
 use unfold_math::scaled_product;
-use unfold_pricing::black;
-use unfold_pricing::black::BlackTerms;
-use unfold_pricing::black::black_otm_price_at_fixed_d1;
+use unfold_pricing::BlackTerms;
+use unfold_pricing::black_otm_price_at_fixed_d1;
+use unfold_pricing::black_price as kernel_black_price;
 
 use crate::contract::DeltaBasis;
 use crate::contract::OptionKind;
@@ -42,7 +42,7 @@ pub(crate) fn black_price(
     sigma: f64,
     discount: f64,
 ) -> f64 {
-    black::black_price(kind.pricing(), forward, strike, t, sigma, discount)
+    kernel_black_price(kind.pricing(), forward, strike, t, sigma, discount)
 }
 
 /// Convert a forward delta to the requested hedge basis. Spot and discounted

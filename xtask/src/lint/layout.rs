@@ -178,11 +178,9 @@ mod tests {
     use crate::lint::layout::ItemLayout;
 
     fn check(scope: SourceScope, source: &str) -> Vec<String> {
-        let mut errors = Vec::new();
-        let mut scan = CrateScan::new("sample", Path::new("src"), &mut errors);
+        let mut scan = CrateScan::new("sample", Path::new("src"));
         scan.collect_source("src/lib.rs".into(), scope, vec![], source);
-        scan.run(&[&ItemLayout]);
-        errors
+        scan.run(&[&ItemLayout], &Default::default())
     }
 
     #[test]

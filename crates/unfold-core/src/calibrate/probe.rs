@@ -20,9 +20,9 @@ use std::collections::HashSet;
 use std::collections::btree_map::Entry;
 
 use exn::bail;
-use unfold_pricing::black::implied_s_from_time_value;
-use unfold_pricing::black::normalized_call_from_w;
-use unfold_pricing::black::normalized_vega_sigma;
+use unfold_pricing::implied_s_from_time_value;
+use unfold_pricing::normalized_call_from_w;
+use unfold_pricing::normalized_vega_sigma;
 
 use crate::calibrate::SplineConfig;
 use crate::calibrate::american::Step;

@@ -16,7 +16,9 @@ use approx::assert_abs_diff_eq;
 use unfold_math::norm_cdf;
 use unfold_math::norm_cdf_inv;
 use unfold_math::norm_pdf;
-use unfold_pricing::black;
+use unfold_pricing::black_forward_delta;
+use unfold_pricing::black_otm_price_at_fixed_d1;
+use unfold_pricing::implied_s_from_time_value;
 
 use crate::OptionKind;
 use crate::OptionKind::Call;
@@ -72,7 +74,7 @@ fn blended_wing_keeps_the_strict_put_next_to_the_join() -> Result<()> {
     let x = k / e.forward();
     assert!(x < 0.25);
     let vol = e.iv(k)?.unwrap();
-    let d = black::black_forward_delta(Put.pricing(), x, vol * e.maturity().sqrt());
+    let d = black_forward_delta(Put.pricing(), x, vol * e.maturity().sqrt());
     let z = fixed_d1(Put, d, 1.)?.unwrap();
     let query = Query { source, z };
     // Both ratios round to the same intrinsic. Clamping first inflates the wing limit.
@@ -103,7 +105,7 @@ fn candidate_search_finds_all_three_crossings_including_the_decreasing_one() -> 
         let x = log_ratio(z, s).exp();
         assert!((x - expected).abs() < 1e-10);
         let iv = e.iv(x * e.forward())?.unwrap();
-        let delta = black::black_forward_delta(Call.pricing(), x, iv * e.maturity().sqrt());
+        let delta = black_forward_delta(Call.pricing(), x, iv * e.maturity().sqrt());
         assert!((delta - 1.32e-4).abs() < 1e-12);
     }
     Ok(())
@@ -128,7 +130,7 @@ fn decreasing_crossing_at_a_continuous_right_join_is_kept() -> Result<()> {
     let roots = query.candidates(e.atm_iv().unwrap_or_default() * e.maturity().sqrt())?;
     let Candidate(lo, hi, _, jump) = roots.iter().find(|c| c.2 == Some(5.)).unwrap();
     let residual =
-        |s| black::black_otm_price_at_fixed_d1(z, s) - query.price(log_ratio(z, s).exp()).unwrap();
+        |s| black_otm_price_at_fixed_d1(z, s) - query.price(log_ratio(z, s).exp()).unwrap();
     assert!(!jump && residual(*lo) > 0. && residual(*hi) < 0.);
     Ok(())
 }
@@ -230,7 +232,7 @@ fn mixed_spans_find_three_crossings_on_each_side_of_the_short_spline() -> Result
     // (u - 0.2)(u - 0.5)(u - 0.8) alternates across the three thirds.
     let span = |x: f64, z: f64| {
         let q = (z * z + 2. * x.ln()).sqrt();
-        let level = 2. * black::black_otm_price_at_fixed_d1(z, (z.abs() - q).abs());
+        let level = 2. * black_otm_price_at_fixed_d1(z, (z.abs() - q).abs());
         let scale = 6. * level;
         let mut piece = [level - 0.08 * scale, 0.66 * scale, -1.5 * scale, scale];
         if x < 1. {
@@ -276,8 +278,8 @@ fn mixed_spans_find_three_crossings_on_each_side_of_the_short_spline() -> Result
                 i,
                 "{kind:?}: {x}"
             );
-            let s = black::implied_s_from_time_value(x, query.price(x)?);
-            let d = black::black_forward_delta(kind.pricing(), x, s);
+            let s = implied_s_from_time_value(x, query.price(x)?);
+            let d = black_forward_delta(kind.pricing(), x, s);
             assert_abs_diff_eq!(d.abs(), norm_cdf(-4.), epsilon = 1e-12);
         }
     }
@@ -340,8 +342,8 @@ fn inner_wings_create_crossings_even_with_bounded_outer_slopes() -> Result<()> {
                 .map(|c| log_ratio(z, c.0).exp())
                 .find(|&x| a < x && x < b)
                 .unwrap_or_else(|| panic!("missing crossing for {kind:?} in {pair:?}"));
-            let s = black::implied_s_from_time_value(x, query.price(x)?);
-            let delta = black::black_forward_delta(kind.pricing(), x, s);
+            let s = implied_s_from_time_value(x, query.price(x)?);
+            let delta = black_forward_delta(kind.pricing(), x, s);
             assert_abs_diff_eq!(delta.abs(), norm_cdf(-z.abs()), epsilon = 1e-12);
         }
     }
@@ -372,7 +374,7 @@ fn nested_wing_limits_recover_strikes_adjacent_to_all_four_joins() -> Result<()>
         let tv = e.european_price(kind, k)? / e.prepaid_forward().unwrap();
         assert_abs_diff_eq!(mix.wing_limit(j), tv, epsilon = 1e-14);
         let s = e.iv(k)?.unwrap() * e.maturity().sqrt();
-        let d = black::black_forward_delta(kind.pricing(), x, s);
+        let d = black_forward_delta(kind.pricing(), x, s);
         assert_abs_diff_eq!(
             e.strike_for_delta(kind, d)?.unwrap() / e.forward(),
             x,

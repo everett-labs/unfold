@@ -24,8 +24,8 @@ use exn::bail;
 use unfold_math::central_half;
 use unfold_math::median;
 use unfold_math::smoothstep;
-use unfold_pricing::black::implied_s_from_time_value;
-use unfold_pricing::black::normalized_vega_sigma;
+use unfold_pricing::implied_s_from_time_value;
+use unfold_pricing::normalized_vega_sigma;
 
 use crate::book::Contrast;
 use crate::calibrate::SplineConfig;

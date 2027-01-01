@@ -21,8 +21,8 @@ use std::sync::OnceLock;
 
 use unfold_math::Pchip;
 use unfold_math::median;
-use unfold_pricing::black::implied_s_from_normalized_call;
-use unfold_pricing::black::usable_iv;
+use unfold_pricing::implied_s_from_normalized_call;
+use unfold_pricing::usable_iv;
 
 use crate::ir::chain::DeliveryGroup;
 use crate::ir::chain::DeliveryGroupId;
