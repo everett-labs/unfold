@@ -14,15 +14,18 @@
 
 use std::time::Instant;
 
+use serde::Deserialize;
+use serde::Serialize;
+
 use crate::book::OptionChain;
 use crate::calibrate::CashPolicy;
+use crate::engine::confidence::CalibrationConfidence;
 use crate::engine::confidence::assess;
 use crate::engine::config::FitConfig;
-use crate::engine::metrics::Diagnostics;
 use crate::engine::metrics::QuoteFitMetrics;
+use crate::engine::metrics::Timing;
 use crate::engine::pipeline::Calibrated;
 use crate::engine::pipeline::CalibrationRun;
-use crate::engine::pipeline::Timing;
 use crate::ir::spline::DEFAULT_SHAPE_TOLERANCE;
 use crate::ir::surface::FittedSurface;
 use crate::pricing::calendar::CalendarPricers;
@@ -31,6 +34,33 @@ use crate::query::audit::AuditReport;
 use crate::query::audit::audit_surface_ref;
 use crate::query::cache::QueryCache;
 use crate::support::error::Result;
+use crate::support::error::SolverStatus;
+
+/// Quote errors, timings and solver status for a completed [`Fit`](crate::Fit).
+///
+/// A completed fit can still fail the checks in [`Fit::audit`](crate::Fit::audit).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Diagnostics {
+    /// Number of fitted maturities.
+    pub n_expiries: usize,
+    /// Input quotes before quote selection, including rows without both prices.
+    pub n_quotes: usize,
+    /// Repricing errors against selected spreads. Percentages allow `1e-4` ticks of slack.
+    pub quote_fit: QuoteFitMetrics,
+    /// Elapsed time by stage, summed across fitting passes.
+    pub timing: Timing,
+    /// Final spline status. American fits report [`SolverStatus::AlmostSolved`]
+    /// if any delivery's accepted solve used relaxed tolerances.
+    pub solver_status: SolverStatus,
+    /// Joint updates after the preliminary fit, zero for European exercise.
+    /// Includes retries, dividend debiasing and recertification. Futures report
+    /// the maximum across deliveries.
+    pub american_iterations: usize,
+    /// Economic evidence and sensitivity diagnostics, separate from
+    /// [`AuditReport`](crate::AuditReport).
+    #[serde(default)]
+    pub confidence: CalibrationConfidence,
+}
 
 pub(crate) struct Calibration {
     pub(crate) surface: FittedSurface,

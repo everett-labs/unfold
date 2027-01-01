@@ -14,11 +14,7 @@
 
 //! Fit European curves at fixed carry or jointly calibrate American prices and carry.
 
-use std::time::Duration;
 use std::time::Instant;
-
-use serde::Deserialize;
-use serde::Serialize;
 
 use crate::book::OptionChain;
 use crate::calibrate::AmericanFit;
@@ -28,6 +24,7 @@ use crate::calibrate::AmericanSolver;
 use crate::calibrate::CashPolicy;
 use crate::calibrate::Probe;
 use crate::engine::config::FitConfig;
+use crate::engine::metrics::Timing;
 use crate::ir::chain::PreparedChain;
 use crate::ir::contract::QuoteSelection;
 use crate::ir::contract::ResolvedQuoteSelection;
@@ -44,42 +41,6 @@ use crate::query::cache::QuerySurface;
 use crate::support::error::Result;
 use crate::support::error::ResultContextExt;
 use crate::support::error::SolverStatus;
-
-/// Wall-clock time by stage across all fitting passes.
-///
-/// Rust fields use [`Duration`]. Serde encodes fractional milliseconds under
-/// field names ending in `_ms`, such as `total_ms`.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
-pub struct Timing {
-    /// From input preparation through quote evaluation, including overhead between stages.
-    #[serde(rename = "total_ms", with = "milliseconds")]
-    pub total: Duration,
-    /// Preparing the option chain and resolving quote selection.
-    #[serde(rename = "prepare_ms", with = "milliseconds")]
-    pub prepare: Duration,
-    /// Estimating initial carry from parity, including American quote screening.
-    #[serde(rename = "carry_ms", with = "milliseconds")]
-    pub carry: Duration,
-    /// Estimating widths, building grids and fitting preliminary European curves.
-    /// Zero for American fits, which include this work in [`Self::spline`].
-    #[serde(rename = "probe_ms", with = "milliseconds")]
-    pub probe: Duration,
-    /// Solving the spline and building the surface. For American options this
-    /// includes spot dividend seeding, preliminary curves, tree
-    /// pricing, carry updates and calendar checks.
-    #[serde(rename = "spline_ms", with = "milliseconds")]
-    pub spline: Duration,
-    /// Reserved for separate early exercise updates. Always zero. American
-    /// tree pricing during fitting is included in [`Self::spline`].
-    #[serde(rename = "early_exercise_ms", with = "milliseconds")]
-    pub early_exercise: Duration,
-    /// Auditing the final surface. Zero when the audit is disabled.
-    #[serde(rename = "audit_ms", with = "milliseconds")]
-    pub audit: Duration,
-    /// Repricing input quotes to compute [`QuoteFitMetrics`](crate::QuoteFitMetrics).
-    #[serde(rename = "quote_fit_ms", with = "milliseconds")]
-    pub quote_fit: Duration,
-}
 
 pub(super) struct CalibrationRun<'a> {
     pub(super) chain: &'a PreparedChain<'a>,
@@ -266,32 +227,4 @@ pub(super) fn solve_counterfactual(
         cache: query_cache,
         steps: cfg.american.min_tree_steps,
     })
-}
-
-mod milliseconds {
-    use std::time::Duration;
-
-    use serde::Deserialize;
-    use serde::Deserializer;
-    use serde::Serializer;
-    use serde::de::Error;
-
-    pub(super) fn serialize<S: Serializer>(
-        duration: &Duration,
-        serializer: S,
-    ) -> Result<S::Ok, S::Error> {
-        serializer.serialize_f64(duration.as_nanos() as f64 / 1_000_000.0)
-    }
-
-    pub(super) fn deserialize<'de, D: Deserializer<'de>>(
-        deserializer: D,
-    ) -> Result<Duration, D::Error> {
-        let ms = f64::deserialize(deserializer)?;
-        if !ms.is_finite() || ms < 0.0 {
-            return Err(D::Error::custom(
-                "expected finite, non-negative milliseconds",
-            ));
-        }
-        Duration::try_from_secs_f64(ms / 1000.0).map_err(D::Error::custom)
-    }
 }
