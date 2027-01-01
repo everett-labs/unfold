@@ -34,11 +34,11 @@ use crate::carry::CashDividend;
 use crate::carry::TreeSchedule;
 use crate::chain::DeliveryGroup;
 use crate::chain::OptionKind;
-use crate::error::Result;
-use crate::error::UnfoldError;
 use crate::prices::ContractPrice;
 use crate::spline_qp::Surface;
-use crate::validation::positive;
+use crate::support::error::Result;
+use crate::support::error::UnfoldError;
+use crate::support::error::positive;
 
 /// Bound the quadratic work of tree rollback and storage of the adjoint trace.
 pub(crate) const MAX_TREE_STEPS: usize = 4_096;

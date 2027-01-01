@@ -24,8 +24,6 @@ use crate::chain::DeliveryPair;
 use crate::chain::OptionChain;
 use crate::chain::OptionKind;
 use crate::chain::PreparedChain;
-use crate::error::Result;
-use crate::error::ResultContextExt;
 use crate::expiry::CalendarPricers;
 use crate::expiry::Expiry;
 use crate::expiry::resolve_density;
@@ -33,7 +31,9 @@ use crate::spline_qp::Curve;
 use crate::spline_qp::Surface;
 use crate::spline_qp::stationary;
 use crate::spline_qp::violations;
-use crate::validation::non_negative;
+use crate::support::error::Result;
+use crate::support::error::ResultContextExt;
+use crate::support::error::non_negative;
 
 /// Shape, distribution and calendar checks returned in [`Fit::audit`](crate::Fit::audit).
 ///

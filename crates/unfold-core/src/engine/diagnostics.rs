@@ -19,8 +19,8 @@ use std::time::Duration;
 use serde::Deserialize;
 use serde::Serialize;
 
-use crate::carry::SolverStatus;
 use crate::engine::CalibrationConfidence;
+use crate::support::error::SolverStatus;
 
 /// Quote errors, timings and solver status for a completed [`Fit`](crate::Fit).
 ///

@@ -19,18 +19,18 @@ use exn::bail;
 use crate::black::BlackGreeks;
 use crate::black::DeltaBasis;
 use crate::black::GreekScale;
-use crate::black::scaled_product;
 use crate::chain::OptionKind;
 use crate::chain::OptionKind::Call;
 use crate::chain::OptionKind::Put;
-use crate::error::Result;
-use crate::error::UnfoldError;
 use crate::expiry::Expiry;
 use crate::expiry::Mixture;
 use crate::expiry::Ratio;
 use crate::expiry::Source;
 use crate::spline_qp::Surface;
-use crate::validation::positive;
+use crate::support::error::Result;
+use crate::support::error::UnfoldError;
+use crate::support::error::positive;
+use crate::support::numerics::scaled_product;
 
 pub(super) fn scale(
     basis: DeltaBasis,

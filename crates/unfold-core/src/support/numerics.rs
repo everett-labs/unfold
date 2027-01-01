@@ -1,4 +1,4 @@
-// Copyright 2026 Everett Labs Developers
+// Copyright 2027 Everett Labs Developers
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
@@ -12,7 +12,103 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//! Linear and shape-preserving cubic interpolation on a nonuniform grid.
+//! Pure numeric helpers: Gaussian special functions, overflow-safe products,
+//! interpolation on nonuniform grids, and robust order statistics.
+
+use std::f64::consts::FRAC_1_SQRT_2;
+use std::f64::consts::PI;
+
+const INV_SQRT_2PI: f64 = 0.3989422804014327; // 1 / sqrt(2 * pi)
+
+/// Standard normal probability density function `phi(x)`.
+#[inline]
+pub(crate) fn norm_pdf(x: f64) -> f64 {
+    INV_SQRT_2PI * (-0.5 * x * x).exp()
+}
+
+/// Standard normal cumulative distribution function Φ(x).
+#[inline]
+pub(crate) fn norm_cdf(x: f64) -> f64 {
+    0.5 * libm::erfc(-x * FRAC_1_SQRT_2)
+}
+
+/// Scaled complementary error function for nonnegative arguments.
+pub(crate) fn erfcx(x: f64) -> f64 {
+    if x < 3. {
+        let square = x * x;
+        return square.exp() * libm::erfc(x) * x.mul_add(x, -square).exp();
+    }
+    // Laplace's continued fraction, evaluated backwards. Forming x² or
+    // multiplying by sqrt(pi) in the denominator could overflow.
+    let mut tail = 0.;
+    for n in (1..=48).rev() {
+        tail = (0.5 * f64::from(n)) / (x + tail);
+    }
+    (1. / PI.sqrt()) / (x + tail)
+}
+
+/// Inverse standard normal CDF for 0 < p < 1.
+pub(crate) fn norm_cdf_inv(p: f64) -> f64 {
+    if p == 0.5 {
+        return 0.;
+    }
+    let tail = p.min(1. - p);
+    let log_p = tail.ln();
+    let t = (-2. * log_p).sqrt();
+    // Abramowitz & Stegun 26.2.23, then Halley iterations on the smaller tail.
+    let mut x = t
+        - (2.515517 + t * (0.802853 + t * 0.010328))
+            / (1. + t * (1.432788 + t * (0.189269 + t * 0.001308)));
+    for _ in 0..3 {
+        let step = if tail < f64::MIN_POSITIVE {
+            // Newton on log Phi(-x) avoids a quantized subnormal residual.
+            let scaled = 0.5 * erfcx(x * FRAC_1_SQRT_2);
+            ((-0.5 * x).mul_add(x, -log_p) + scaled.ln()) * scaled / INV_SQRT_2PI
+        } else {
+            let residual = if tail > 0.25 {
+                // Preserve the displacement from half down to its last bit.
+                (0.5 - tail) - 0.5 * libm::erf(x * FRAC_1_SQRT_2)
+            } else {
+                norm_cdf(-x) - tail
+            };
+            let newton = residual / norm_pdf(x);
+            newton / (1. - 0.5 * x * newton)
+        };
+        x += step;
+    }
+    if p < 0.5 { -x } else { x }
+}
+
+// Keep the ordinary arithmetic path for typical scales. If an intermediate
+// leaves the normal range, combine binary exponents before rounding to f64.
+pub(crate) fn scaled_product(numerators: &[f64], denominators: &[f64]) -> f64 {
+    let mut value = 1.;
+    let mut normal = true;
+    for &factor in numerators {
+        value *= factor;
+        normal &= value.is_normal();
+    }
+    for &factor in denominators {
+        value /= factor;
+        normal &= value.is_normal();
+    }
+    if normal {
+        return value;
+    }
+    let mut fraction = 1.;
+    let mut exponent = 0;
+    for &factor in numerators {
+        let (m, e) = libm::frexp(factor);
+        fraction *= m;
+        exponent += e;
+    }
+    for &factor in denominators {
+        let (m, e) = libm::frexp(factor);
+        fraction /= m;
+        exponent -= e;
+    }
+    libm::scalbn(fraction, exponent)
+}
 
 /// Smooth transition with zero slope at both ends.
 pub(crate) fn smoothstep(value: f64, low: f64, high: f64) -> f64 {
@@ -148,11 +244,90 @@ fn edge_slope(h0: f64, h1: f64, m0: f64, m1: f64) -> f64 {
     d
 }
 
+/// Sort the sample in place and average the middle pair for even lengths.
+pub(crate) fn median(vals: &mut [f64]) -> f64 {
+    vals.sort_by(f64::total_cmp);
+    let n = vals.len();
+    if n == 0 {
+        return f64::NAN;
+    }
+    if n % 2 == 1 {
+        vals[n / 2]
+    } else {
+        vals[n / 2 - 1].midpoint(vals[n / 2])
+    }
+}
+
+/// Linearly interpolate a percentile (0 to 100) of an already sorted sample.
+pub(crate) fn percentile_sorted(sorted: &[f64], p: f64) -> f64 {
+    let n = sorted.len();
+    if n == 0 {
+        return f64::NAN;
+    }
+    if n == 1 {
+        return sorted[0];
+    }
+    let pos = (p / 100.0) * (n - 1) as f64;
+    let lo = pos.floor() as usize;
+    let hi = (lo + 1).min(n - 1);
+    let frac = pos - lo as f64;
+    sorted[lo] * (1.0 - frac) + sorted[hi] * frac
+}
+
+/// Mean of the central half of the weight, splitting boundary observations.
+pub(crate) fn central_half(mut points: Vec<(f64, f64)>) -> Option<(f64, f64)> {
+    points.sort_unstable_by(|a, b| a.0.total_cmp(&b.0));
+    let total = points.iter().map(|p| p.1).sum::<f64>();
+    if total <= 0. {
+        return None;
+    }
+    let mut sum = 0.;
+    let mut value = 0.;
+    for (w, weight) in points {
+        let next = sum + weight;
+        let overlap = next.min(0.75 * total) - sum.max(0.25 * total);
+        if overlap > 0. {
+            value += w * overlap;
+        }
+        sum = next;
+    }
+    Some((value / (0.5 * total), total))
+}
+
 #[cfg(test)]
 mod tests {
     use approx::assert_abs_diff_eq;
 
     use super::*;
+
+    #[test]
+    fn scaled_erfc_preserves_relative_accuracy_into_the_asymptotic_tail() {
+        assert!((erfcx(3.) / 0.17900115118138996 - 1.).abs() < 5e-16);
+        assert!((erfcx(1e150) / 5.641895835477563e-151 - 1.).abs() < 5e-16);
+        assert!(erfcx(f64::MAX) > 0.);
+    }
+
+    #[test]
+    fn normal_quantile_resolves_central_and_subnormal_probabilities() {
+        let p = f64::from_bits(0.5_f64.to_bits() - 1);
+        // The first neglected term of the inverse CDF is cubic in p - 1/2.
+        let expected = (p - 0.5) * (2. * PI).sqrt();
+        assert!((norm_cdf_inv(p) / expected - 1.).abs() <= f64::EPSILON);
+        for p in [0.9, 0.5, 0.1, 1e-50, 1e-300, 1e-315, f64::from_bits(1)] {
+            let z = norm_cdf_inv(p);
+            assert!((norm_cdf(z) / p - 1.).abs() < 5e-13, "p={p}, z={z}");
+        }
+    }
+
+    #[test]
+    fn scaled_product_recovers_after_overflow_and_underflow() {
+        let tiny = f64::from_bits(1);
+        let large = f64::MAX;
+        assert_eq!(scaled_product(&[large, 2.], &[large]), 2.);
+        assert_eq!(scaled_product(&[tiny, -0.5], &[tiny]), -0.5);
+        assert_eq!(scaled_product(&[1.], &[tiny, large]), 1. / (tiny * large));
+        assert_eq!(scaled_product(&[large, large, 0.], &[]), 0.);
+    }
 
     #[test]
     fn linear_and_cubic_extensions_have_different_endpoint_rules() {
@@ -235,5 +410,10 @@ mod tests {
         // Both products at the left endpoint overflow, giving infinity minus infinity.
         let points = [(0.0, -1e308), (4.0, 0.0), (5.0, 5e307), (6.0, 5e307)];
         assert!(Pchip::try_new(points).is_none());
+    }
+
+    #[test]
+    fn median_survives_overflow_of_the_middle_pair_sum() {
+        assert_eq!(median(&mut [1e308, 1e308]), 1e308);
     }
 }

@@ -20,7 +20,6 @@ use crate::carry::log_discount_between;
 use crate::chain::OptionKind;
 use crate::chain::PreparedChain;
 use crate::chain::QuoteSelection;
-use crate::error::Result;
 use crate::spline_qp::direct::CashPolicy;
 use crate::spline_qp::direct::DirectConfig;
 use crate::spline_qp::direct::DividendMode;
@@ -31,7 +30,8 @@ use crate::spline_qp::direct::book::precision;
 use crate::spline_qp::direct::book::selected_min_tick;
 use crate::spline_qp::quotes::selected_rows;
 use crate::spline_qp::quotes::sort_nearest;
-use crate::statistics::median;
+use crate::support::error::Result;
+use crate::support::numerics::median;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum SpotAnchor {

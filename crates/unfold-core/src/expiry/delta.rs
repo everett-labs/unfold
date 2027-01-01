@@ -24,19 +24,19 @@ use exn::bail;
 use crate::black::DeltaBasis;
 use crate::black::black_forward_delta;
 use crate::black::black_otm_price_at_fixed_d1;
-use crate::black::erfcx;
-use crate::black::norm_cdf_inv;
-use crate::black::norm_pdf;
 use crate::chain::OptionKind;
 use crate::chain::OptionKind::Call;
-use crate::error::Result;
-use crate::error::UnfoldError;
 use crate::expiry::Mixture;
 use crate::expiry::Ratio;
 use crate::expiry::Source;
 use crate::spline_qp::Curve;
 use crate::spline_qp::Surface;
-use crate::validation::positive;
+use crate::support::error::Result;
+use crate::support::error::UnfoldError;
+use crate::support::error::positive;
+use crate::support::numerics::erfcx;
+use crate::support::numerics::norm_cdf_inv;
+use crate::support::numerics::norm_pdf;
 
 /// One resolved smile point in Delta coordinates.
 #[derive(Debug, Clone, Copy, PartialEq, serde::Serialize)]

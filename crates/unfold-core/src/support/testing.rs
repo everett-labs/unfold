@@ -1,4 +1,4 @@
-// Copyright 2026 Everett Labs Developers
+// Copyright 2027 Everett Labs Developers
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
@@ -19,7 +19,7 @@ use std::path::Path;
 
 use serde::Deserialize;
 
-use crate::OptionChain;
+use crate::chain::OptionChain;
 
 pub(crate) fn load_fixture(name: &str) -> OptionChain {
     #[derive(Deserialize)]

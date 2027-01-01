@@ -41,7 +41,7 @@ use crate::black::normalized_call_from_w;
 use crate::carry::CashDividend;
 use crate::carry::TreeSchedule;
 use crate::spline_qp::Curve;
-use crate::test_support::load_fixture;
+use crate::support::testing::load_fixture;
 use crate::unfold;
 use crate::unfold_with;
 

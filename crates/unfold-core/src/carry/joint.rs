@@ -25,15 +25,15 @@ use crate::carry::parity::ParityData;
 use crate::carry::parity::active_pairs;
 use crate::carry::solver::Constraints;
 use crate::carry::solver::Program;
+use crate::carry::sparse::CooBuilder;
 use crate::chain::ContractSpec;
 use crate::chain::DeliveryGroup;
 use crate::chain::PreparedChain;
 use crate::chain::RATE_DEADBAND;
-use crate::error::Result;
-use crate::error::ResultContextExt;
-use crate::error::UnfoldError;
-use crate::interpolation::smoothstep;
-use crate::sparse::CooBuilder;
+use crate::support::error::Result;
+use crate::support::error::ResultContextExt;
+use crate::support::error::UnfoldError;
+use crate::support::numerics::smoothstep;
 
 /// Fitted quantities in contract units, before deriving forwards and yields.
 pub(super) struct Estimates {

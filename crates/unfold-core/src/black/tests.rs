@@ -20,25 +20,6 @@ use approx::assert_abs_diff_eq;
 use super::*;
 
 #[test]
-fn scaled_erfc_preserves_relative_accuracy_into_the_asymptotic_tail() {
-    assert!((erfcx(3.) / 0.17900115118138996 - 1.).abs() < 5e-16);
-    assert!((erfcx(1e150) / 5.641895835477563e-151 - 1.).abs() < 5e-16);
-    assert!(erfcx(f64::MAX) > 0.);
-}
-
-#[test]
-fn normal_quantile_resolves_central_and_subnormal_probabilities() {
-    let p = f64::from_bits(0.5_f64.to_bits() - 1);
-    // The first neglected term of the inverse CDF is cubic in p - 1/2.
-    let expected = (p - 0.5) * (2. * PI).sqrt();
-    assert!((norm_cdf_inv(p) / expected - 1.).abs() <= f64::EPSILON);
-    for p in [0.9, 0.5, 0.1, 1e-50, 1e-300, 1e-315, f64::from_bits(1)] {
-        let z = norm_cdf_inv(p);
-        assert!((norm_cdf(z) / p - 1.).abs() < 5e-13, "p={p}, z={z}");
-    }
-}
-
-#[test]
 fn fixed_d1_premiums_resolve_both_put_branches_and_tiny_widths() {
     // Direct high-precision evaluations of the Black CDF differences.
     for (z, s, expected) in [
@@ -165,16 +146,6 @@ fn black_price_preserves_total_variance_when_annual_variance_overflows() {
     assert_eq!(total_variance(0.25, 0.5), 1. / 32.);
     assert_eq!(total_variance(sigma, 0.), 0.);
     assert_eq!(total_variance(0., t), 0.);
-}
-
-#[test]
-fn scaled_product_recovers_after_overflow_and_underflow() {
-    let tiny = f64::from_bits(1);
-    let large = f64::MAX;
-    assert_eq!(scaled_product(&[large, 2.], &[large]), 2.);
-    assert_eq!(scaled_product(&[tiny, -0.5], &[tiny]), -0.5);
-    assert_eq!(scaled_product(&[1.], &[tiny, large]), 1. / (tiny * large));
-    assert_eq!(scaled_product(&[large, large, 0.], &[]), 0.);
 }
 
 const FORWARD: GreekScale = GreekScale {

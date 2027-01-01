@@ -32,9 +32,6 @@ use crate::chain::PreparedChain;
 use crate::chain::QuoteSelection;
 use crate::chain::ResolvedQuoteSelection;
 use crate::chain::Row as ChainRow;
-use crate::error::Result;
-use crate::error::UnfoldError;
-use crate::interpolation::smoothstep;
 use crate::prices::EuropeanCall;
 use crate::prices::RawPrice;
 use crate::prices::RawSpread;
@@ -43,8 +40,11 @@ use crate::spline_qp::SplineConfig;
 use crate::spline_qp::direct::contrast as book_contrast;
 use crate::spline_qp::qp::Qp;
 use crate::spline_qp::qp::Row;
-use crate::statistics::central_half;
-use crate::statistics::median;
+use crate::support::error::Result;
+use crate::support::error::UnfoldError;
+use crate::support::numerics::central_half;
+use crate::support::numerics::median;
+use crate::support::numerics::smoothstep;
 
 pub(super) struct Observation {
     pub x: f64,

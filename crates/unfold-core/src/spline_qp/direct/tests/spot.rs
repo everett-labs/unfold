@@ -26,13 +26,13 @@ use crate::audit_surface;
 use crate::black::black_price;
 use crate::chain::ResolvedQuoteSelection;
 use crate::engine::FitConfig;
-use crate::error::Result;
 use crate::spline_qp::Surface;
 use crate::spline_qp::direct::CashPolicy;
 use crate::spline_qp::direct::DirectConfig;
 use crate::spline_qp::direct::DirectFit;
 use crate::spline_qp::direct::fit;
 use crate::spline_qp::direct::prepare;
+use crate::support::error::Result;
 
 struct Market<'a> {
     spot: f64,

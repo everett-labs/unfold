@@ -128,15 +128,10 @@ mod black;
 mod carry;
 mod chain;
 mod engine;
-mod error;
 mod expiry;
-mod interpolation;
-mod parallel;
 mod prices;
-mod sparse;
 mod spline_qp;
-mod statistics;
-mod validation;
+mod support;
 
 /// Settings for individual stages of a fit.
 ///
@@ -178,7 +173,6 @@ pub use crate::carry::CarryQuery;
 pub use crate::carry::CarrySource;
 pub use crate::carry::DividendPolicy;
 pub use crate::carry::ImpliedDividend;
-pub use crate::carry::SolverStatus;
 pub use crate::chain::ContractSpec;
 pub use crate::chain::DeclaredDividend;
 pub use crate::chain::ExerciseStyle;
@@ -205,10 +199,6 @@ pub use crate::engine::Timing;
 pub use crate::engine::score_quotes;
 pub use crate::engine::unfold;
 pub use crate::engine::unfold_with;
-pub use crate::error::ErrorKind;
-pub use crate::error::Exn;
-pub use crate::error::Result;
-pub use crate::error::UnfoldError;
 pub use crate::expiry::DeltaPoint;
 pub use crate::expiry::Distribution;
 pub use crate::expiry::DualGreeks;
@@ -223,6 +213,8 @@ pub use crate::expiry::SurfaceGreeks;
 pub use crate::expiry::VarianceBreakdown;
 pub use crate::spline_qp::Surface;
 pub use crate::spline_qp::SurfaceSnapshot;
-
-#[cfg(test)]
-pub(crate) mod test_support;
+pub use crate::support::error::ErrorKind;
+pub use crate::support::error::Exn;
+pub use crate::support::error::Result;
+pub use crate::support::error::SolverStatus;
+pub use crate::support::error::UnfoldError;

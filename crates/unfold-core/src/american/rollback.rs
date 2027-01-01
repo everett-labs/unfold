@@ -24,9 +24,9 @@ use crate::american::grid::Step;
 use crate::american::grid::TerminalKnot;
 use crate::black::MIN_VARIANCE;
 use crate::black::black_price;
-use crate::black::norm_cdf;
 use crate::chain::OptionKind;
 use crate::prices::ExercisePremium;
+use crate::support::numerics::norm_cdf;
 
 pub(super) const MIN_VOL: f64 = 1e-3;
 pub(super) const MAX_VOL: f64 = 5.0;

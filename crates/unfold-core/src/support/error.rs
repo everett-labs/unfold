@@ -1,4 +1,4 @@
-// Copyright 2026 Everett Labs Developers
+// Copyright 2027 Everett Labs Developers
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
@@ -12,7 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//! Error types and [`exn`]-backed result aliases for `unfold-core`.
+//! Error types, scalar validation helpers, and [`exn`]-backed result aliases for `unfold-core`.
 //!
 //! Public APIs return [`Result<T>`] (`exn::Result<T, UnfoldError>`), preserving both a flat,
 //! machine-readable [`ErrorKind`] at the crate boundary and the full causal context tree with
@@ -22,10 +22,26 @@ use core::error::Error;
 use core::fmt;
 use std::sync::OnceLock;
 
+use exn::bail;
+use serde::Deserialize;
+use serde::Serialize;
+
 pub use exn::Exn;
 
 /// A value or an [`UnfoldError`] with its chain of causes.
 pub type Result<T> = exn::Result<T, UnfoldError>;
+
+/// Convergence status of the final spline solve.
+///
+/// Both variants require a finite solution. Other outcomes return a fit error.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[non_exhaustive]
+pub enum SolverStatus {
+    /// Met the requested tolerances.
+    Solved,
+    /// Met the solver's relaxed tolerances.
+    AlmostSolved,
+}
 
 /// Machine-readable classification of an [`UnfoldError`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -163,10 +179,28 @@ impl<T> ResultContextExt<T> for Result<T> {
     }
 }
 
+#[track_caller]
+pub(crate) fn positive(field: &str, value: f64) -> Result<()> {
+    if !value.is_finite() || value <= 0.0 {
+        bail!(UnfoldError::invalid_input(format!(
+            "{field} must be finite and positive, got {value}"
+        )));
+    }
+    Ok(())
+}
+
+#[track_caller]
+pub(crate) fn non_negative(field: &str, value: f64) -> Result<()> {
+    if !value.is_finite() || value < 0.0 {
+        bail!(UnfoldError::invalid_input(format!(
+            "{field} must be finite and non-negative, got {value}"
+        )));
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
-    use exn::bail;
-
     use super::*;
 
     fn inner() -> Result<()> {

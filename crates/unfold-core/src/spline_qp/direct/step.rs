@@ -22,7 +22,6 @@ use exn::bail;
 
 use crate::american::TerminalPrices;
 use crate::american::TreeMarket;
-use crate::black::norm_cdf;
 use crate::black::normalized_vega_sigma;
 use crate::black::total_variance;
 use crate::carry::CarryCurve;
@@ -37,8 +36,6 @@ use crate::chain::PreparedRateCurve;
 use crate::chain::RATE_DEADBAND;
 use crate::chain::ResolvedQuoteSelection;
 use crate::chain::Row as ChainRow;
-use crate::error::Result;
-use crate::error::UnfoldError;
 use crate::expiry::CalendarPricers;
 use crate::prices::NormalizedCall;
 use crate::prices::RawSpread;
@@ -67,7 +64,10 @@ use crate::spline_qp::quotes::GUARD;
 use crate::spline_qp::quotes::PendingLoss;
 use crate::spline_qp::spline::Basis;
 use crate::spline_qp::violations;
-use crate::statistics::median;
+use crate::support::error::Result;
+use crate::support::error::UnfoldError;
+use crate::support::numerics::median;
+use crate::support::numerics::norm_cdf;
 
 const RATE_PRIOR_BASE_WEIGHT: f64 = 0.5;
 const PILOT_DISCOUNT_WEIGHT: f64 = 15000.;

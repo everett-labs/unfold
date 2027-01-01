@@ -27,10 +27,7 @@ use std::ops::RangeBounds;
 
 use exn::bail;
 
-use crate::black::scaled_product;
 use crate::chain::OptionKind;
-use crate::error::Result;
-use crate::error::UnfoldError;
 use crate::expiry::Contraction;
 use crate::expiry::Coordinate;
 use crate::expiry::Expiry;
@@ -45,6 +42,9 @@ use crate::expiry::greeks::StickyScale;
 use crate::expiry::greeks::StrikeScale;
 use crate::expiry::greeks::SurfaceGreeks;
 use crate::expiry::greeks::check_resolved;
+use crate::support::error::Result;
+use crate::support::error::UnfoldError;
+use crate::support::numerics::scaled_product;
 
 pub use crate::expiry::distribution::expectation::ExpectationEstimate;
 pub use crate::expiry::distribution::expectation::ExpectationOptions;

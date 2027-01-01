@@ -24,7 +24,6 @@ use crate::chain::PreparedChain;
 use crate::chain::QuoteSelection;
 use crate::chain::Row;
 use crate::chain::StrikePair;
-use crate::error::Result;
 use crate::prices::EuropeanCall;
 use crate::prices::RawPrice;
 use crate::spline_qp::LOGNORMAL;
@@ -42,7 +41,8 @@ use crate::spline_qp::quotes::nearest_four;
 use crate::spline_qp::quotes::selected_rows;
 use crate::spline_qp::quotes::weights_from_samples;
 use crate::spline_qp::spline::Basis;
-use crate::statistics::median;
+use crate::support::error::Result;
+use crate::support::numerics::median;
 
 // Allow for small timing differences between feeds when two ticks are tiny relative to spot.
 const EXERCISE_REFUTATION_REL_TOL: f64 = 2e-4;

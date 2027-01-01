@@ -19,8 +19,6 @@ use std::ops::RangeBounds;
 
 use exn::bail;
 
-use crate::error::Result;
-use crate::error::UnfoldError;
 use crate::expiry::Contraction;
 use crate::expiry::Coordinate;
 use crate::expiry::Expiry;
@@ -38,6 +36,8 @@ use crate::expiry::distribution::Segment;
 use crate::expiry::distribution::Shape;
 use crate::expiry::distribution::integration::Axis;
 use crate::expiry::distribution::integration::Center;
+use crate::support::error::Result;
+use crate::support::error::UnfoldError;
 
 /// Central statistics in the distribution's active units.
 #[derive(Clone, Copy, Debug, PartialEq, serde::Serialize)]

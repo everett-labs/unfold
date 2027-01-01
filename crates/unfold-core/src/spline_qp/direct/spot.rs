@@ -21,9 +21,6 @@ use crate::carry::MIN_PUBLISHED_DIVIDEND_RATIO;
 use crate::chain::OptionKind;
 use crate::chain::PreparedChain;
 use crate::chain::ResolvedQuoteSelection;
-use crate::error::ErrorKind::SolverFailure;
-use crate::error::Result;
-use crate::error::UnfoldError;
 use crate::spline_qp::CalendarCut;
 use crate::spline_qp::Probe;
 use crate::spline_qp::SplineSolution;
@@ -60,7 +57,10 @@ use crate::spline_qp::qp::PredictorPolicy;
 use crate::spline_qp::qp::SolveMode;
 use crate::spline_qp::quotes::Smoothing;
 use crate::spline_qp::quotes::selected_rows;
-use crate::statistics::median;
+use crate::support::error::ErrorKind::SolverFailure;
+use crate::support::error::Result;
+use crate::support::error::UnfoldError;
+use crate::support::numerics::median;
 
 pub(super) fn fit(
     chain: &PreparedChain<'_>,

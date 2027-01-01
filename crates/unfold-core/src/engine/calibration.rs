@@ -17,15 +17,12 @@
 use std::time::Instant;
 
 use crate::american::TerminalPrices;
-use crate::carry::SolverStatus;
 use crate::carry::estimate_carry;
 use crate::chain::PreparedChain;
 use crate::chain::QuoteSelection;
 use crate::chain::ResolvedQuoteSelection;
 use crate::engine::FitConfig;
 use crate::engine::Timing;
-use crate::error::Result;
-use crate::error::ResultContextExt;
 use crate::spline_qp::Probe;
 use crate::spline_qp::Surface;
 use crate::spline_qp::direct::CashPolicy;
@@ -33,6 +30,9 @@ use crate::spline_qp::direct::DirectConfig;
 use crate::spline_qp::direct::DirectFit;
 use crate::spline_qp::direct::fit as direct_fit;
 use crate::spline_qp::direct::prepare as direct_prepare;
+use crate::support::error::Result;
+use crate::support::error::ResultContextExt;
+use crate::support::error::SolverStatus;
 
 impl From<&FitConfig> for DirectConfig {
     fn from(cfg: &FitConfig) -> Self {

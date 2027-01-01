@@ -19,8 +19,6 @@ use std::ops::RangeBounds;
 
 use exn::bail;
 
-use crate::error::Result;
-use crate::error::UnfoldError;
 use crate::expiry::Expiry;
 use crate::expiry::InterpolatedExpiry;
 use crate::expiry::Mixture;
@@ -32,6 +30,8 @@ use crate::expiry::distribution::Shape;
 use crate::expiry::distribution::integration::Center;
 use crate::expiry::distribution::integration::exponential;
 use crate::expiry::distribution::integration::integrate;
+use crate::support::error::Result;
+use crate::support::error::UnfoldError;
 
 /// Annualized model-free implied variance (continuous-strike log-contract
 /// variance) computed from the European-equivalent terminal distribution,

@@ -16,8 +16,6 @@
 
 use std::iter;
 
-use crate::error::Result;
-use crate::error::UnfoldError;
 use crate::expiry::Coordinate;
 use crate::expiry::Ratio;
 use crate::expiry::distribution::Distribution;
@@ -28,6 +26,8 @@ use crate::expiry::distribution::Segment;
 use crate::expiry::distribution::Shape;
 use crate::expiry::distribution::expectation::Map;
 use crate::expiry::distribution::expectation::Weight;
+use crate::support::error::Result;
+use crate::support::error::UnfoldError;
 
 impl Distribution<'_> {
     pub(super) fn active_breaks(&self, breaks: &[f64]) -> Vec<f64> {

@@ -31,14 +31,14 @@ use crate::chain::Row;
 use crate::chain::StrikePair;
 use crate::engine::Engine;
 use crate::engine::FitConfig;
-use crate::parallel::map_slice;
 use crate::prices::RawPrice;
 use crate::prices::RawSpread;
 use crate::spline_qp::Surface;
 use crate::spline_qp::direct::CashPolicy;
 use crate::spline_qp::direct::contrast_scores;
 use crate::spline_qp::direct::supported_term;
-use crate::statistics::median;
+use crate::support::numerics::median;
+use crate::support::parallel::map_slice;
 
 /// Annualized rate gap (200 bp) above which external rate-curve disagreement
 /// escalates from informational to investigate.

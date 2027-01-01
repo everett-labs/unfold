@@ -1,4 +1,4 @@
-// Copyright 2026 Everett Labs Developers
+// Copyright 2027 Everett Labs Developers
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
@@ -19,7 +19,7 @@ use clarabel::algebra::CscMatrix;
 
 /// Sparse matrix entries in (row, column, value) order.
 #[derive(Debug, Clone)]
-pub struct CooBuilder {
+pub(super) struct CooBuilder {
     nrows: usize,
     ncols: usize,
     rows: Vec<usize>,
@@ -28,7 +28,7 @@ pub struct CooBuilder {
 }
 
 impl CooBuilder {
-    pub fn with_capacity(nrows: usize, ncols: usize, cap: usize) -> Self {
+    pub(super) fn with_capacity(nrows: usize, ncols: usize, cap: usize) -> Self {
         Self {
             nrows,
             ncols,
@@ -39,7 +39,7 @@ impl CooBuilder {
     }
 
     #[inline]
-    pub fn push(&mut self, row: usize, col: usize, val: f64) {
+    pub(super) fn push(&mut self, row: usize, col: usize, val: f64) {
         if val != 0.0 {
             debug_assert!(row < self.nrows && col < self.ncols);
             self.rows.push(row);
@@ -50,7 +50,7 @@ impl CooBuilder {
 
     /// Add symmetric quadratic form `weight * (sum_k c_k x_{i_k})^2` directly into upper triangle
     /// of Hessian `P` (`0.5 x^T P x` convention => adds `2 * weight * c_a * c_b` for `i_a <= i_b`).
-    pub fn add_quad(&mut self, terms: &[(usize, f64)], weight: f64) {
+    pub(super) fn add_quad(&mut self, terms: &[(usize, f64)], weight: f64) {
         if weight == 0.0 {
             return;
         }
@@ -75,31 +75,31 @@ impl CooBuilder {
     }
 
     /// Sum duplicate entries, retaining explicit zeros from cancellation.
-    pub fn into_csc(self) -> CscMatrix<f64> {
+    pub(super) fn into_csc(self) -> CscMatrix<f64> {
         CscMatrix::new_from_triplets(self.nrows, self.ncols, self.rows, self.cols, self.values)
     }
 }
 
 /// Append the coefficients and right-hand side together. The number of
 /// constraints need not be known before filtering quotes or refining the grid.
-pub(crate) struct ConstraintRows {
+pub(super) struct ConstraintRows {
     matrix: CooBuilder,
     rhs: Vec<f64>,
 }
 
 impl ConstraintRows {
-    pub fn with_capacity(columns: usize, rows: usize, entries: usize) -> Self {
+    pub(super) fn with_capacity(columns: usize, rows: usize, entries: usize) -> Self {
         Self {
             matrix: CooBuilder::with_capacity(0, columns, entries),
             rhs: Vec::with_capacity(rows),
         }
     }
 
-    pub fn rhs(&self) -> &[f64] {
+    pub(super) fn rhs(&self) -> &[f64] {
         &self.rhs
     }
 
-    pub fn push(&mut self, terms: impl IntoIterator<Item = (usize, f64)>, rhs: f64) {
+    pub(super) fn push(&mut self, terms: impl IntoIterator<Item = (usize, f64)>, rhs: f64) {
         let row = self.rhs.len();
         self.matrix.nrows += 1;
         for (column, coefficient) in terms {
@@ -109,12 +109,12 @@ impl ConstraintRows {
     }
 
     /// Stack another block of constraints below these rows before converting to CSC.
-    pub fn append(&mut self, other: Self) {
+    pub(super) fn append(&mut self, other: Self) {
         self.matrix.append_rows(other.matrix);
         self.rhs.extend(other.rhs);
     }
 
-    pub fn into_parts(self) -> (CscMatrix<f64>, Vec<f64>) {
+    pub(super) fn into_parts(self) -> (CscMatrix<f64>, Vec<f64>) {
         (self.matrix.into_csc(), self.rhs)
     }
 }

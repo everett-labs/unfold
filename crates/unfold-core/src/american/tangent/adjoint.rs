@@ -35,8 +35,8 @@ use crate::american::tangent::TangentLattice;
 use crate::american::tangent::TangentStep;
 use crate::carry::ImpliedDividend;
 use crate::chain::OptionKind;
-use crate::error::Result;
-use crate::error::UnfoldError;
+use crate::support::error::Result;
+use crate::support::error::UnfoldError;
 
 enum Decision {
     Continue,

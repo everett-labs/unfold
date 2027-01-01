@@ -21,69 +21,13 @@ use std::f64::consts::PI;
 
 use crate::chain::OptionKind;
 use crate::prices::NormalizedCall;
+use crate::support::numerics::erfcx;
+use crate::support::numerics::norm_cdf;
+use crate::support::numerics::norm_pdf;
+use crate::support::numerics::scaled_product;
 
 pub(crate) const MIN_VARIANCE: f64 = 1e-16;
 pub(crate) const INVERSION_MARGIN: f64 = 1e-14;
-const INV_SQRT_2PI: f64 = 0.3989422804014327; // 1 / sqrt(2 * pi)
-
-/// Standard normal probability density function `phi(x)`.
-#[inline]
-pub(crate) fn norm_pdf(x: f64) -> f64 {
-    INV_SQRT_2PI * (-0.5 * x * x).exp()
-}
-
-/// Standard normal cumulative distribution function Φ(x).
-#[inline]
-pub(crate) fn norm_cdf(x: f64) -> f64 {
-    0.5 * libm::erfc(-x * FRAC_1_SQRT_2)
-}
-
-/// Scaled complementary error function for nonnegative arguments.
-pub(crate) fn erfcx(x: f64) -> f64 {
-    if x < 3. {
-        let square = x * x;
-        return square.exp() * libm::erfc(x) * x.mul_add(x, -square).exp();
-    }
-    // Laplace's continued fraction, evaluated backwards. Forming x² or
-    // multiplying by sqrt(pi) in the denominator could overflow.
-    let mut tail = 0.;
-    for n in (1..=48).rev() {
-        tail = (0.5 * f64::from(n)) / (x + tail);
-    }
-    (1. / PI.sqrt()) / (x + tail)
-}
-
-/// Inverse standard normal CDF for 0 < p < 1.
-pub(crate) fn norm_cdf_inv(p: f64) -> f64 {
-    if p == 0.5 {
-        return 0.;
-    }
-    let tail = p.min(1. - p);
-    let log_p = tail.ln();
-    let t = (-2. * log_p).sqrt();
-    // Abramowitz & Stegun 26.2.23, then Halley iterations on the smaller tail.
-    let mut x = t
-        - (2.515517 + t * (0.802853 + t * 0.010328))
-            / (1. + t * (1.432788 + t * (0.189269 + t * 0.001308)));
-    for _ in 0..3 {
-        let step = if tail < f64::MIN_POSITIVE {
-            // Newton on log Phi(-x) avoids a quantized subnormal residual.
-            let scaled = 0.5 * erfcx(x * FRAC_1_SQRT_2);
-            ((-0.5 * x).mul_add(x, -log_p) + scaled.ln()) * scaled / INV_SQRT_2PI
-        } else {
-            let residual = if tail > 0.25 {
-                // Preserve the displacement from half down to its last bit.
-                (0.5 - tail) - 0.5 * libm::erf(x * FRAC_1_SQRT_2)
-            } else {
-                norm_cdf(-x) - tail
-            };
-            let newton = residual / norm_pdf(x);
-            newton / (1. - 0.5 * x * newton)
-        };
-        x += step;
-    }
-    if p < 0.5 { -x } else { x }
-}
 
 pub(crate) fn black_forward_delta(kind: OptionKind, x: f64, s: f64) -> f64 {
     let sign = if kind == OptionKind::Call { 1. } else { -1. };
@@ -314,37 +258,6 @@ pub(crate) fn implied_vol_from_normalized_call(x: f64, c: NormalizedCall, t: f64
         return f64::NAN;
     }
     implied_s_from_normalized_call(x, c) / t.sqrt()
-}
-
-// Keep the ordinary arithmetic path for typical scales. If an intermediate
-// leaves the normal range, combine binary exponents before rounding to f64.
-pub(crate) fn scaled_product(numerators: &[f64], denominators: &[f64]) -> f64 {
-    let mut value = 1.;
-    let mut normal = true;
-    for &factor in numerators {
-        value *= factor;
-        normal &= value.is_normal();
-    }
-    for &factor in denominators {
-        value /= factor;
-        normal &= value.is_normal();
-    }
-    if normal {
-        return value;
-    }
-    let mut fraction = 1.;
-    let mut exponent = 0;
-    for &factor in numerators {
-        let (m, e) = libm::frexp(factor);
-        fraction *= m;
-        exponent += e;
-    }
-    for &factor in denominators {
-        let (m, e) = libm::frexp(factor);
-        fraction /= m;
-        exponent -= e;
-    }
-    libm::scalbn(fraction, exponent)
 }
 
 /// Basis for Delta queries, Black Greeks, and sticky-moneyness surface Greeks.

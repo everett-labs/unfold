@@ -33,7 +33,10 @@ use crate::expiry::delta::spline_cuts;
 use crate::expiry::delta::stationary_cuts;
 use crate::expiry::delta::violates_slope_bounds;
 use crate::spline_qp::Curve;
-use crate::test_support::load_fixture;
+use crate::support::numerics::norm_cdf;
+use crate::support::numerics::norm_cdf_inv;
+use crate::support::numerics::norm_pdf;
+use crate::support::testing::load_fixture;
 
 fn test_surface(curve: Curve) -> Surface {
     let mut chain = load_fixture("ext_bimodal_event");
@@ -88,7 +91,7 @@ fn candidate_search_finds_all_three_crossings_including_the_decreasing_one() -> 
     );
     let surface = test_surface(curve);
     let e = surface.expiry(0).unwrap();
-    let z = black::norm_cdf_inv(1.32e-4);
+    let z = norm_cdf_inv(1.32e-4);
     let source = Source::Mixture(Mixture::Fitted(e));
     let query = Query { source, z };
     let roots = query.candidates(e.atm_iv().unwrap_or_default() * e.maturity().sqrt())?;
@@ -188,7 +191,7 @@ fn wide_strike_search_follows_both_delta_directions() -> Result<()> {
 fn normalization_preserves_the_smaller_tail_before_division() -> Result<()> {
     let m = 1.3_f64;
     let d = f64::from_bits(m.to_bits() - 1);
-    let z = -black::norm_cdf_inv((m - d) / m);
+    let z = -norm_cdf_inv((m - d) / m);
     assert_eq!(fixed_d1(Call, d, m)?, Some(z));
     assert_eq!(fixed_d1(OptionKind::Put, -d, m)?, Some(-z));
     assert_eq!(fixed_d1(Call, f64::from_bits(1), 3.)?, None);
@@ -273,7 +276,7 @@ fn mixed_spans_find_three_crossings_on_each_side_of_the_short_spline() -> Result
             );
             let s = black::implied_s_from_time_value(x, query.price(x)?);
             let d = black::black_forward_delta(kind, x, s);
-            assert_abs_diff_eq!(d.abs(), black::norm_cdf(-4.), epsilon = 1e-12);
+            assert_abs_diff_eq!(d.abs(), norm_cdf(-4.), epsilon = 1e-12);
         }
     }
     Ok(())
@@ -324,7 +327,7 @@ fn inner_wings_create_crossings_even_with_bounded_outer_slopes() -> Result<()> {
         let roots = query.candidates(0.)?;
         let residual = |x: f64| {
             let q = (z * z + 2. * x.ln()).sqrt();
-            let premium = (black::norm_cdf(-z.abs()) - x * black::norm_cdf(-q)).abs();
+            let premium = (norm_cdf(-z.abs()) - x * norm_cdf(-q)).abs();
             premium - query.price(x).unwrap()
         };
         for pair in bounds.windows(2) {
@@ -337,7 +340,7 @@ fn inner_wings_create_crossings_even_with_bounded_outer_slopes() -> Result<()> {
                 .unwrap_or_else(|| panic!("missing crossing for {kind:?} in {pair:?}"));
             let s = black::implied_s_from_time_value(x, query.price(x)?);
             let delta = black::black_forward_delta(kind, x, s);
-            assert_abs_diff_eq!(delta.abs(), black::norm_cdf(-z.abs()), epsilon = 1e-12);
+            assert_abs_diff_eq!(delta.abs(), norm_cdf(-z.abs()), epsilon = 1e-12);
         }
     }
     Ok(())
@@ -412,7 +415,7 @@ fn common_wing_turns_use_both_slopes_even_with_opposite_residuals() {
             let q = (z * z + 2. * x.ln()).sqrt();
             let d2 = if positive { q } else { -q };
             let slope = 0.5 * (surface.curve(0).slope(x) + surface.curve(1).slope(x));
-            black::norm_pdf(d2) + d2 * (black::norm_cdf(d2) + slope)
+            norm_pdf(d2) + d2 * (norm_cdf(d2) + slope)
         };
         assert!(
             residual(a) * residual(b) < 0.,

@@ -28,8 +28,6 @@ use ricemath_quad::Workspace;
 use ricemath_quad::gauss_kronrod;
 use ricemath_quad::qags;
 
-use crate::error::Result;
-use crate::error::UnfoldError;
 use crate::expiry::Coordinate;
 use crate::expiry::Expiry;
 use crate::expiry::Mixture;
@@ -40,7 +38,9 @@ use crate::expiry::distribution::Distribution;
 use crate::expiry::distribution::Domain;
 use crate::expiry::distribution::Segment;
 use crate::expiry::distribution::Shape;
-use crate::validation::non_negative;
+use crate::support::error::Result;
+use crate::support::error::UnfoldError;
+use crate::support::error::non_negative;
 
 const DEFAULT_REL_TOL: f64 = 1e-10;
 const TOL_FLOOR: f64 = 50. * f64::EPSILON;
@@ -1034,7 +1034,7 @@ mod tests {
     use super::*;
     use crate::ErrorKind::SolverFailure;
     use crate::expiry::distribution::PowerWing;
-    use crate::test_support::load_fixture;
+    use crate::support::testing::load_fixture;
 
     const K: f64 = 1e17;
 

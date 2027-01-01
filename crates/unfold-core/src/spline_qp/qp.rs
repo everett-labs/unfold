@@ -33,9 +33,9 @@ use clarabel::solver::SolverStatus as ClarabelStatus;
 use exn::ResultExt;
 use exn::bail;
 
-use crate::carry::SolverStatus;
-use crate::error::Result;
-use crate::error::UnfoldError;
+use crate::support::error::Result;
+use crate::support::error::SolverStatus;
+use crate::support::error::UnfoldError;
 
 // Limit each contribution to AᵀA to 1e6, even for steep density rows.
 pub(super) const COEFFICIENT_LIMIT: f64 = 1e3;
@@ -1057,8 +1057,8 @@ impl Qp {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::error::ErrorKind;
     use crate::spline_qp::spline::Basis;
+    use crate::support::error::ErrorKind;
 
     #[test]
     fn only_a_clean_accepted_program_after_a_cap_rearms_the_predictor_once() {

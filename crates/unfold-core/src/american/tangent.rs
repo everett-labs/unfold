@@ -49,7 +49,7 @@ use crate::carry::CashDividend;
 use crate::carry::TreeSchedule;
 use crate::carry::cash_events_before;
 use crate::chain::OptionKind;
-use crate::error::Result;
+use crate::support::error::Result;
 
 #[derive(Debug, Clone, Copy, Default, PartialEq)]
 pub(crate) struct ExerciseGradient {

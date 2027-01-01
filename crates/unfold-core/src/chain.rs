@@ -29,15 +29,15 @@ use serde::Serializer;
 use serde::de::Error as DeError;
 use serde::ser::Error;
 
-use crate::error::Result;
-use crate::error::ResultContextExt;
-use crate::error::UnfoldError;
-use crate::parallel::ScheduleOrder;
-use crate::parallel::available_workers;
-use crate::parallel::try_map_indices;
 use crate::prices::NormalizedCall;
 use crate::prices::RawPrice;
 use crate::prices::RawSpread;
+use crate::support::error::Result;
+use crate::support::error::ResultContextExt;
+use crate::support::error::UnfoldError;
+use crate::support::parallel::ScheduleOrder;
+use crate::support::parallel::available_workers;
+use crate::support::parallel::try_map_indices;
 
 pub(crate) use crate::chain::delivery::DeliveryCalendar;
 pub(crate) use crate::chain::delivery::DeliveryGroup;

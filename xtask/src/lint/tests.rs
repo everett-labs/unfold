@@ -43,7 +43,7 @@ fn diagnostics(source: &str) -> Vec<String> {
 
 #[test]
 fn only_conventional_test_entries_route_to_test_scope() {
-    for name in ["tests", "tests.rs", "price_tests.rs", "test_support.rs"] {
+    for name in ["tests", "tests.rs", "price_tests.rs", "testing.rs"] {
         assert_eq!(
             classify_entry(SourceScope::Production, name),
             SourceScope::Test

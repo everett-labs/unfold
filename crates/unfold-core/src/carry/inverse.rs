@@ -22,10 +22,10 @@ use crate::carry::CarryInputs;
 use crate::carry::CarrySource;
 use crate::chain::PreparedChain;
 use crate::chain::StrikePair;
-use crate::error::Result;
-use crate::error::UnfoldError;
-use crate::interpolation::interp_clamped;
-use crate::statistics::median;
+use crate::support::error::Result;
+use crate::support::error::UnfoldError;
+use crate::support::numerics::interp_clamped;
+use crate::support::numerics::median;
 
 pub(super) fn estimate(
     chain: &PreparedChain<'_>,

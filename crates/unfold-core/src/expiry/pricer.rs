@@ -26,17 +26,17 @@ use crate::american::TreeMarket;
 use crate::american::validate_tree_steps;
 use crate::carry::CarryCurve;
 use crate::chain::OptionKind;
-use crate::error::Result;
-use crate::error::ResultContextExt;
-use crate::error::UnfoldError;
 use crate::expiry::Coordinate;
 use crate::expiry::Expiry;
 use crate::expiry::Ratio;
 use crate::prices::ContractPrice;
 use crate::prices::NormalizedCall;
 use crate::spline_qp::Surface;
-use crate::validation::non_negative;
-use crate::validation::positive;
+use crate::support::error::Result;
+use crate::support::error::ResultContextExt;
+use crate::support::error::UnfoldError;
+use crate::support::error::non_negative;
+use crate::support::error::positive;
 
 /// A reusable pricer for one [`Expiry`]. The first American price request
 /// prepares the exercise grid for all strikes in this view.

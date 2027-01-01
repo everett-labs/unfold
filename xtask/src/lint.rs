@@ -296,7 +296,7 @@ fn classify_entry(parent: SourceScope, name: &str) -> SourceScope {
 }
 
 fn is_test_entry(name: &str) -> bool {
-    matches!(name, "tests" | "tests.rs" | "test_support.rs") || name.ends_with("_tests.rs")
+    matches!(name, "tests" | "tests.rs" | "testing.rs") || name.ends_with("_tests.rs")
 }
 
 struct Diagnostics<'a> {

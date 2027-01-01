@@ -27,15 +27,15 @@ use crate::chain::OptionKind;
 use crate::chain::PreparedChain;
 use crate::chain::Row;
 use crate::chain::StrikePair;
-use crate::error::Result;
-use crate::error::ResultContextExt;
-use crate::error::UnfoldError;
-use crate::interpolation::smoothstep;
 use crate::prices::PriceDifference;
 use crate::prices::RawPrice;
 use crate::prices::RawSpread;
-use crate::statistics::median;
-use crate::statistics::percentile_sorted;
+use crate::support::error::Result;
+use crate::support::error::ResultContextExt;
+use crate::support::error::UnfoldError;
+use crate::support::numerics::median;
+use crate::support::numerics::percentile_sorted;
+use crate::support::numerics::smoothstep;
 
 pub(super) struct ParityData {
     pub slices: Vec<ParitySlice>,

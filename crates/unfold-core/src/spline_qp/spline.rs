@@ -19,13 +19,13 @@ use std::cmp::Ordering;
 use std::f64::consts::PI;
 
 use crate::audit::measure_curve;
-use crate::interpolation::smoothstep;
 use crate::prices::NormalizedCall;
 use crate::spline_qp::grid::tail_elasticity;
 use crate::spline_qp::qp::COEFFICIENT_LIMIT;
 use crate::spline_qp::qp::Qp;
 use crate::spline_qp::qp::Row;
 use crate::spline_qp::quotes::LocalWidth;
+use crate::support::numerics::smoothstep;
 
 #[derive(Clone, Debug)]
 struct Axis {

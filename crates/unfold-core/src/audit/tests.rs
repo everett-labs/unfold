@@ -24,7 +24,7 @@ use crate::Surface;
 use crate::audit::audit_surface;
 use crate::expiry::DEFAULT_SHAPE_TOLERANCE;
 use crate::spline_qp::Curve;
-use crate::test_support::load_fixture;
+use crate::support::testing::load_fixture;
 use crate::unfold;
 use crate::unfold_with;
 

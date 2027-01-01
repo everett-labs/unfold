@@ -19,6 +19,7 @@ mod inverse;
 mod joint;
 mod parity;
 mod solver;
+mod sparse;
 
 use std::f64::consts::LN_2;
 
@@ -40,14 +41,12 @@ use crate::chain::ResolvedQuoteSelection;
 use crate::chain::SettlementKind;
 use crate::chain::UnderlyingKind;
 use crate::chain::same_maturity;
-use crate::error::Result;
-use crate::error::UnfoldError;
-use crate::interpolation::interp_clamped;
-use crate::interpolation::interp_clamped_by;
-use crate::validation::non_negative;
-use crate::validation::positive;
-
-pub use crate::carry::solver::SolverStatus;
+use crate::support::error::Result;
+use crate::support::error::UnfoldError;
+use crate::support::error::non_negative;
+use crate::support::error::positive;
+use crate::support::numerics::interp_clamped;
+use crate::support::numerics::interp_clamped_by;
 
 /// Bounds on fitted zero rates for linear contracts with upfront premiums.
 /// American futures enforce these bounds across deliveries in maturity order.

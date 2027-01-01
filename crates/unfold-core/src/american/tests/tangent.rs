@@ -47,7 +47,7 @@ use crate::black::black_price;
 use crate::carry::CarrySource;
 use crate::carry::SnapshotExpiry;
 use crate::chain::ResolvedQuoteSelection;
-use crate::test_support::load_fixture;
+use crate::support::testing::load_fixture;
 use crate::unfold;
 
 #[derive(Clone, Copy, Debug)]

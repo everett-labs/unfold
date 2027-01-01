@@ -23,7 +23,6 @@ use crate::ExpiryQuotes;
 use crate::OptionChain;
 use crate::Quote;
 use crate::carry::CarryConfig;
-use crate::carry::SolverStatus;
 use crate::carry::estimate_carry;
 use crate::spline_qp::Probe;
 use crate::spline_qp::direct::CalendarLimit;
@@ -38,6 +37,7 @@ use crate::spline_qp::direct::prepare;
 use crate::spline_qp::direct::propagate_bounds;
 use crate::spline_qp::qp::PredictorPolicy;
 use crate::spline_qp::quotes::selected_rows;
+use crate::support::error::SolverStatus;
 
 fn levels(spot: f64, f: f64, discount: Vec<f64>, payments: Vec<f64>) -> DecodedCarry {
     DecodedCarry {

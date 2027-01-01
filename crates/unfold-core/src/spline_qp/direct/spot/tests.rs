@@ -15,12 +15,12 @@
 use super::*;
 use crate::american::TerminalPrices;
 use crate::black::black_price;
-use crate::carry::SolverStatus;
 use crate::spline_qp::SplineConfig;
 use crate::spline_qp::direct::prepare;
 use crate::spline_qp::direct::tests::spot::cash_error;
 use crate::spline_qp::direct::tests::spot::chain_at_rate;
 use crate::spline_qp::direct::tests::spot::check_prices;
+use crate::support::error::SolverStatus;
 
 #[test]
 fn step_comparison_distinguishes_reversals_and_aligned_progress_above_noise() {

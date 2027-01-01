@@ -23,29 +23,16 @@ use clarabel::solver::SolverStatus as ClarabelStatus;
 use clarabel::solver::SupportedConeT;
 use exn::ResultExt;
 use exn::bail;
-use serde::Deserialize;
-use serde::Serialize;
 
 use crate::carry::parity::Interval;
 use crate::carry::parity::ParitySlice;
 use crate::carry::parity::active_pairs;
 use crate::carry::parity::slice_tick;
-use crate::error::Result;
-use crate::error::UnfoldError;
-use crate::sparse::ConstraintRows;
-use crate::statistics::median;
-
-/// Convergence status of the final spline solve.
-///
-/// Both variants require a finite solution. Other outcomes return a fit error.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[non_exhaustive]
-pub enum SolverStatus {
-    /// Met the requested tolerances.
-    Solved,
-    /// Met the solver's relaxed tolerances.
-    AlmostSolved,
-}
+use crate::carry::sparse::ConstraintRows;
+use crate::support::error::Result;
+use crate::support::error::SolverStatus;
+use crate::support::error::UnfoldError;
+use crate::support::numerics::median;
 
 impl SolverStatus {
     pub(crate) fn checked(
@@ -193,10 +180,10 @@ mod tests {
     use crate::PremiumStyle;
     use crate::Quote;
     use crate::carry::CarryConfig;
-    use crate::carry::SolverStatus;
     use crate::carry::estimate_carry;
     use crate::carry::parity;
     use crate::carry::solver::minimax_conflict;
+    use crate::support::error::SolverStatus;
 
     #[test]
     fn solver_status_requires_convergence_and_finite_values() {

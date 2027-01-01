@@ -20,12 +20,12 @@ use ricemath_quad::Pair;
 use ricemath_quad::Workspace;
 use ricemath_quad::qag;
 
-use crate::error::Result;
-use crate::error::UnfoldError;
 use crate::expiry::Ratio;
 use crate::expiry::distribution::Domain;
 use crate::expiry::distribution::Segment;
 use crate::expiry::distribution::Shape;
+use crate::support::error::Result;
+use crate::support::error::UnfoldError;
 
 #[derive(Clone, Copy)]
 pub(super) enum Axis {

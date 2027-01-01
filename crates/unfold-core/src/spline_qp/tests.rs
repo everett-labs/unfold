@@ -51,7 +51,7 @@ use crate::spline_qp::quotes::PendingLoss;
 use crate::spline_qp::quotes::expand_outside;
 use crate::spline_qp::quotes::observations;
 use crate::spline_qp::spline::Basis;
-use crate::test_support::load_fixture;
+use crate::support::testing::load_fixture;
 use crate::unfold;
 use crate::unfold_with;
 

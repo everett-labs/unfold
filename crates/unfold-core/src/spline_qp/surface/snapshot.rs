@@ -41,17 +41,17 @@ use crate::chain::SettlementKind;
 use crate::chain::UnderlyingKind;
 use crate::chain::same_maturity;
 use crate::chain::serialize_finite;
-use crate::error::Exn;
-use crate::error::Result;
-use crate::error::UnfoldError;
 use crate::expiry::resolve_density;
 use crate::spline_qp::Curve;
 use crate::spline_qp::ExpirySpline;
 use crate::spline_qp::SplineSolution;
 use crate::spline_qp::Surface;
 use crate::spline_qp::quotes::valid_width;
-use crate::validation::non_negative;
-use crate::validation::positive;
+use crate::support::error::Exn;
+use crate::support::error::Result;
+use crate::support::error::UnfoldError;
+use crate::support::error::non_negative;
+use crate::support::error::positive;
 
 // ContractSpec already serializes all four fields. Only chain inputs may omit a style.
 fn deserialize_spec<'de, D: serde::Deserializer<'de>>(
@@ -514,7 +514,7 @@ impl Surface {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::test_support::load_fixture;
+    use crate::support::testing::load_fixture;
 
     #[test]
     fn nonfinite_values_never_become_json_null() -> crate::Result<()> {
