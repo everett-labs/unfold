@@ -32,11 +32,27 @@ pub(super) const MIN_VOL: f64 = 1e-3;
 pub(super) const MAX_VOL: f64 = 5.0;
 pub(super) const MIN_PROB: f64 = 1e-6;
 
-// The taper denominator adds two price differences. Scale its roundoff
-// threshold with the contract, including the strike for small payoffs.
-pub(super) fn taper_threshold(strike: f64, american: f64, intrinsic: f64) -> f64 {
-    const TAPER_TOL: f64 = 1e-14;
-    TAPER_TOL * strike.max(american).max(intrinsic)
+pub(super) enum Taper {
+    Weighted { excess: f64, sum: f64 },
+    Full,
+    Invalid,
+}
+
+impl Taper {
+    pub(super) fn new(strike: f64, american: f64, european: f64, intrinsic: f64) -> Self {
+        // Scale the denominator's roundoff threshold with the contract,
+        // including the strike for small payoffs.
+        const TAPER_TOL: f64 = 1e-14;
+        let excess = finite_max(american - intrinsic, 0.0);
+        let sum = excess + finite_max(american - european, 0.0);
+        if !sum.is_finite() || !strike.is_finite() {
+            Self::Invalid
+        } else if sum > TAPER_TOL * strike.max(american).max(intrinsic) {
+            Self::Weighted { excess, sum }
+        } else {
+            Self::Full
+        }
+    }
 }
 
 pub struct TreePrices {
@@ -45,22 +61,25 @@ pub struct TreePrices {
 }
 
 impl TreePrices {
+    const INVALID: Self = Self {
+        american: f64::NAN,
+        european: f64::NAN,
+    };
+
     pub fn premium(&self) -> ExercisePremium {
-        ExercisePremium((self.american - self.european).max(0.0))
+        ExercisePremium(finite_max(self.american - self.european, 0.0))
     }
 
     /// Correct the lattice's European pricing error. Taper the correction
     /// as immediate exercise becomes optimal.
     fn corrected(&self, black: f64, intrinsic: f64, strike: f64) -> f64 {
-        let continuation_excess = (self.american - intrinsic).max(0.0);
-        let sum = continuation_excess + self.premium().value();
-        let weight = if sum > taper_threshold(strike, self.american, intrinsic) {
-            continuation_excess / sum
-        } else {
-            1.0
+        let weight = match Taper::new(strike, self.american, self.european, intrinsic) {
+            Taper::Weighted { excess, sum } => excess / sum,
+            Taper::Full => 1.0,
+            Taper::Invalid => return f64::NAN,
         };
         let corrected = self.american + weight * (black - self.european);
-        corrected.max(intrinsic.max(black))
+        finite_max(corrected, finite_max(intrinsic, black))
     }
 }
 
@@ -88,17 +107,17 @@ impl ExerciseTree {
             sigma,
             self.discount,
         );
-        let intrinsic = kind.intrinsic(self.floor.underlying, strike);
+        let intrinsic = payoff(kind, self.floor.underlying, strike);
         let american = match &self.lattice {
             Some(lattice) => lattice
                 .rollback(kind, strike, sigma.clamp(MIN_VOL, MAX_VOL))
                 .corrected(european, intrinsic, strike),
-            None => european.max(intrinsic),
+            None => finite_max(european, intrinsic),
         };
         let american = self
             .earlier_exercises(kind, strike, sigma)
-            .fold(american, |value, (_, exercise)| value.max(exercise))
-            .max(self.exercise_floor(kind, strike));
+            .fold(american, |value, (_, exercise)| finite_max(value, exercise));
+        let american = finite_max(american, self.exercise_floor(kind, strike));
         TreePrices { american, european }
     }
 }
@@ -124,7 +143,7 @@ impl ExerciseEvent {
 impl TerminalKnot {
     pub(super) fn value(&self, kind: OptionKind, strike: f64, spot: f64, s: f64) -> f64 {
         let payoff = if s * s <= MIN_VARIANCE {
-            kind.intrinsic(spot, strike)
+            payoff(kind, spot, strike)
         } else {
             black_price(kind, spot, strike, 1.0, s, 1.0)
         };
@@ -148,6 +167,14 @@ impl Lattice {
         let q = self.last_yield;
         let discount = (-r * dt).exp();
         let yield_discount = (-q * dt).exp();
+        // Both signs of zero have the same payoff. Dividing by -0.0
+        // would send a negative infinity into the logarithm.
+        if strike == 0.0 {
+            return match kind {
+                OptionKind::Call => spot * yield_discount,
+                OptionKind::Put => 0.0,
+            };
+        }
         let s = sigma * dt.sqrt();
         let d1 = ((spot / strike).ln() + (r - q) * dt) / s + 0.5 * s;
         let d2 = d1 - s;
@@ -172,7 +199,7 @@ impl Lattice {
     ) -> f64 {
         self.last_knots.iter().fold(continuation, |value, knot| {
             let s = sigma * (knot.var_fraction * self.variance_dt).sqrt();
-            value.max(knot.value(kind, strike, spot, s))
+            finite_max(value, knot.value(kind, strike, spot, s))
         })
     }
 
@@ -180,7 +207,7 @@ impl Lattice {
         if self.fine_steps > 0 {
             return self.refined(kind, strike, sigma);
         }
-        let log_up = (sigma * self.variance_dt.sqrt()).max(self.min_log_jump);
+        let log_up = finite_max(sigma * self.variance_dt.sqrt(), self.min_log_jump);
         let up = log_up.exp();
         let down = 1.0 / up;
         let n = self.steps.len();
@@ -195,13 +222,17 @@ impl Lattice {
         let cash = self.steps[last].exercise_cash(kind);
         for j in 0..n {
             let spot = self.escrowed_spot * ((2.0 * j as f64 - last as f64) * log_up).exp();
+            if !spot.is_finite() {
+                return TreePrices::INVALID;
+            }
             let continuation = self.last_continuation(kind, strike, spot, last_vol);
-            let exercise = kind.intrinsic(spot + cash, strike);
+            let exercise = payoff(kind, spot + cash, strike);
             spots[j] = spot;
             european[j] = continuation;
-            american[j] = self
-                .with_terminal_exercise(kind, strike, spot, sigma, continuation)
-                .max(exercise);
+            american[j] = finite_max(
+                self.with_terminal_exercise(kind, strike, spot, sigma, continuation),
+                exercise,
+            );
         }
 
         // Visit nodes from low to high so both children are still available
@@ -218,17 +249,15 @@ impl Lattice {
                 spots[j] = spot;
                 european[j] = discounted_up * european[j + 1] + discounted_down * european[j];
                 let value = discounted_up * american[j + 1] + discounted_down * american[j];
-                let exercise = kind.intrinsic(spot + cash, strike);
-                american[j] = if exercise > value { exercise } else { value };
+                let exercise = payoff(kind, spot + cash, strike);
+                american[j] = finite_max(value, exercise);
             }
             for event in &step.events {
                 let cash = event.exercise_cash(kind);
                 for j in 0..=i {
                     let at_event = spots[j] * event.growth + cash;
-                    let exercise = event.discount * kind.intrinsic(at_event, strike);
-                    if exercise > american[j] {
-                        american[j] = exercise;
-                    }
+                    let exercise = event.discount * payoff(kind, at_event, strike);
+                    american[j] = finite_max(american[j], exercise);
                 }
             }
         }
@@ -241,7 +270,7 @@ impl Lattice {
     // Resolve the first exercise decisions on a finer grid. At the
     // join 4J fine moves span 2J coarse moves, plus two cubic guards.
     fn refined(&self, kind: OptionKind, strike: f64, sigma: f64) -> TreePrices {
-        let jump = (sigma * self.variance_dt.sqrt()).max(self.min_log_jump);
+        let jump = finite_max(sigma * self.variance_dt.sqrt(), self.min_log_jump);
         let mut up = jump.exp();
         let mut down = 1.0 / up;
         let last = self.steps.len() - 1;
@@ -256,9 +285,12 @@ impl Lattice {
         for j in 0..width {
             let moves = 2.0 * j as f64 - (width - 1) as f64;
             spots[j] = self.escrowed_spot * (moves * jump).exp();
+            if !spots[j].is_finite() {
+                return TreePrices::INVALID;
+            }
             european[j] = self.last_continuation(kind, strike, spots[j], last_vol);
             american[j] = self.with_terminal_exercise(kind, strike, spots[j], sigma, european[j]);
-            gaps[j] = kind.intrinsic(spots[j] + cash, strike) - american[j];
+            gaps[j] = payoff(kind, spots[j] + cash, strike) - american[j];
         }
         exercise(&mut american, &gaps);
         for (i, step) in self.steps[..last].iter().enumerate().rev() {
@@ -278,12 +310,13 @@ impl Lattice {
                     // all admissible alternatives at inserted midpoints, including
                     // any off-grid events attached to the join interval.
                     if j % 2 == 1 {
-                        let mut floor = european[j].max(kind.intrinsic(*s + cash, strike));
+                        let mut floor = finite_max(european[j], payoff(kind, *s + cash, strike));
                         for event in &join_step.events {
                             let at_event = *s * event.growth + event.exercise_cash(kind);
-                            floor = floor.max(event.discount * kind.intrinsic(at_event, strike));
+                            floor =
+                                finite_max(floor, event.discount * payoff(kind, at_event, strike));
                         }
-                        american[j] = american[j].max(floor);
+                        american[j] = finite_max(american[j], floor);
                     }
                 }
             }
@@ -296,14 +329,14 @@ impl Lattice {
                 spots[j] = spots[j + 1] * down;
                 european[j] = du * european[j + 1] + dd * european[j];
                 american[j] = du * american[j + 1] + dd * american[j];
-                gaps[j] = kind.intrinsic(spots[j] + cash, strike) - american[j];
+                gaps[j] = payoff(kind, spots[j] + cash, strike) - american[j];
             }
             exercise(&mut american[..width], &gaps[..width]);
             for event in &step.events {
                 let cash = event.exercise_cash(kind);
                 for j in 0..width {
                     let at_event = spots[j] * event.growth + cash;
-                    gaps[j] = event.discount * kind.intrinsic(at_event, strike) - american[j];
+                    gaps[j] = event.discount * payoff(kind, at_event, strike) - american[j];
                 }
                 exercise(&mut american[..width], &gaps[..width]);
             }
@@ -315,6 +348,24 @@ impl Lattice {
     }
 }
 
+// A nonfinite alternative invalidates the decision, even when it would lose.
+// f64::max alone would silently select the other operand for a NaN.
+fn finite_max(a: f64, b: f64) -> f64 {
+    if a.is_finite() && b.is_finite() {
+        a.max(b)
+    } else {
+        f64::NAN
+    }
+}
+
+fn payoff(kind: OptionKind, underlying: f64, strike: f64) -> f64 {
+    let signed = match kind {
+        OptionKind::Call => underlying - strike,
+        OptionKind::Put => strike - underlying,
+    };
+    finite_max(signed, 0.0)
+}
+
 // Average max(g,0) for a linear exercise gap g with a symmetric
 // triangular kernel. Half the harmonic mean of opposing gaps gives
 // the half-cell change for a centred crossing and limits steep slopes.
@@ -322,12 +373,18 @@ impl Lattice {
 fn exercise(values: &mut [f64], gaps: &[f64]) {
     for j in 0..values.len() {
         let g = gaps[j];
-        values[j] += g.max(0.0);
-        if j == 0 || j + 1 == values.len() || gaps[j - 1] * gaps[j + 1] >= 0.0 {
+        values[j] += finite_max(g, 0.0);
+        if j == 0 || j + 1 == values.len() {
             continue;
         }
-        let a = gaps[j - 1].abs();
-        let b = gaps[j + 1].abs();
+        let left = gaps[j - 1];
+        let right = gaps[j + 1];
+        let crosses = (left > 0.0 && right < 0.0) || (left < 0.0 && right > 0.0);
+        if !crosses || !left.is_finite() || !right.is_finite() {
+            continue;
+        }
+        let a = left.abs();
+        let b = right.abs();
         let width = a.min(b) / (1.0 + a.min(b) / a.max(b));
         let overlap = width - g.abs();
         if overlap > 0.0 {
@@ -353,7 +410,11 @@ fn refine(v: &mut [f64], r: f64) {
             let h = v[j + 2];
             let raw = w * (r2 * l + h / r) - z * (r.powi(8) * v[j] + v[j + 3] / r);
             let hi = (r * l + h) / (r + 1.0);
-            fine[2 * j + 1] = raw.max(l.min(h)).min(hi);
+            fine[2 * j + 1] = if raw.is_finite() && hi.is_finite() {
+                raw.max(l.min(h)).min(hi)
+            } else {
+                f64::NAN
+            };
         }
     }
 

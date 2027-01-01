@@ -24,8 +24,131 @@ use crate::american::ExerciseTree;
 use crate::american::TreeInputs;
 use crate::american::TreeSchedule;
 use crate::american::grid::FINE;
+use crate::american::rollback::Taper;
 use crate::american::rollback::TreePrices;
+use crate::american::rollback::exercise;
 use crate::american::rollback::refine;
+use crate::american::tangent::Tangent;
+use crate::black::black_price;
+
+#[test]
+fn triangular_smoothing_survives_gap_product_underflow() {
+    for scale in [1.0, 1e-200] {
+        for sign in [-1.0, 1.0] {
+            let mut values = [0.0; 3];
+            exercise(&mut values, &[-sign * scale, 0.0, sign * scale]);
+            assert_eq!(values[1], scale / 12.0);
+        }
+        let mut values = [0.0; 3];
+        exercise(&mut values, &[0.0, 0.0, scale]);
+        assert_eq!(values[1], 0.0);
+    }
+}
+
+#[test]
+fn nonfinite_gaps_and_interpolation_cannot_select_a_finite_bound() {
+    let mut values = [1.0; 3];
+    exercise(&mut values, &[-1.0, f64::NAN, 1.0]);
+    assert!(values[1].is_nan());
+
+    let mut values = [0.0; 3];
+    exercise(&mut values, &[f64::NEG_INFINITY, 0.0, 1.0]);
+    assert_eq!(values[1], 0.0);
+
+    let mut layer = [1.0; FINE + 1];
+    layer[0] = f64::INFINITY;
+    refine(&mut layer, 1.03);
+    assert!(layer[1].is_nan());
+}
+
+#[test]
+fn nonfinite_roots_invalidate_premium_and_correction() {
+    for bad in [f64::INFINITY, f64::NEG_INFINITY, f64::NAN] {
+        for (american, european) in [(bad, bad), (bad, 1.0), (1.0, bad)] {
+            let prices = TreePrices { american, european };
+            assert!(prices.premium().value().is_nan());
+            assert!(prices.corrected(1.0, 0.5, 100.0).is_nan());
+        }
+    }
+}
+
+fn futures_inputs(forward: f64, maturity: f64, rate: f64, steps: usize) -> TreeInputs<'static> {
+    TreeInputs {
+        underlying: forward,
+        forward,
+        maturity,
+        rate,
+        yield_rate: rate,
+        dividends: vec![],
+        drift: DriftModel::Futures {
+            discount_schedule: None,
+        },
+        variance_clock: None,
+        steps,
+    }
+}
+
+#[test]
+fn nonfinite_strikes_invalidate_prices_without_a_lattice() {
+    let tree = futures_inputs(100.0, 1e-12, 0.05, 2).prepare();
+    assert!(tree.lattice.is_none());
+    for strike in [f64::NAN, f64::INFINITY] {
+        for kind in [Call, Put] {
+            assert!(tree.price(kind, strike, 0.2).american.is_nan());
+            assert!(tree.exercise_premium(kind, strike, 0.2).is_nan());
+        }
+    }
+}
+
+#[test]
+fn signed_zero_strikes_have_identical_prices_and_gradients() {
+    let tree = futures_inputs(100.0, 1.0, 0.05, 75).prepare();
+    let discount = tree.discount;
+    let tangent = Tangent::futures(tree, None, discount);
+    for kind in [Call, Put] {
+        let black = black_price(kind, 100.0, 0.0, 1.0, 0.2, discount);
+        let price = |strike| tangent.tree.price(kind, strike, 0.2).american;
+        let result = |strike| tangent.price(kind, strike, 0.2, black).unwrap();
+        assert_eq!(price(-0.0), price(0.0));
+        assert_eq!(result(-0.0), result(0.0));
+    }
+}
+
+#[test]
+fn overflowing_terminal_spots_invalidate_uniform_and_refined_prices() {
+    let inputs = || futures_inputs(100.0, 6.0, 0.05, 4096);
+    for tree in [inputs().prepare(), inputs().prepare_refined()] {
+        for kind in [Call, Put] {
+            assert!(tree.price(kind, 90.0, 5.0).american.is_nan());
+            assert!(tree.exercise_premium(kind, 90.0, 5.0).is_nan());
+        }
+    }
+}
+
+#[test]
+fn scalar_and_tangent_share_both_taper_branches() {
+    // The two-step tree exercises immediately. Only the higher rate gives
+    // a premium above the roundoff threshold.
+    for (rate, sigma, weighted) in [(1e-6, 0.011, true), (1e-13, 0.008, false)] {
+        let tree = futures_inputs(1.05, 1.0, rate, 2).prepare();
+        let intrinsic = Call.intrinsic(tree.forward, 1.0);
+        let root = tree.lattice.as_ref().unwrap().rollback(Call, 1.0, sigma);
+        let taper = Taper::new(1.0, root.american, root.european, intrinsic);
+        assert!(matches!(
+            (taper, weighted),
+            (Taper::Weighted { .. }, true) | (Taper::Full, false)
+        ));
+        let black = black_price(Call, tree.forward, 1.0, tree.maturity, sigma, tree.discount);
+        let scalar = tree.price(Call, 1.0, sigma).american;
+        assert!((intrinsic.max(black)..=tree.forward).contains(&scalar));
+        let discount = tree.discount;
+        let tangent = Tangent::futures(tree, None, discount);
+        let result = tangent.price(Call, 1.0, sigma, black).unwrap();
+        assert_eq!(result.price, scalar);
+        assert!(result.gradient.volatility.is_finite());
+    }
+    assert!(matches!(Taper::new(1.0, 1e-14, 0.0, 1e-14), Taper::Full));
+}
 
 #[test]
 fn immediate_exercise_tapers_the_correction_relative_to_contract_value() {
@@ -66,19 +189,7 @@ fn join_reproduces_affine_payoffs_at_every_fine_node() {
 
 #[test]
 fn refined_root_keeps_both_american_children_and_the_european_control() {
-    let inputs = |rate: f64, steps: usize| TreeInputs {
-        underlying: 100.0,
-        forward: 100.0,
-        maturity: 1.0,
-        rate,
-        yield_rate: rate,
-        dividends: vec![],
-        drift: DriftModel::Futures {
-            discount_schedule: None,
-        },
-        variance_clock: None,
-        steps,
-    };
+    let inputs = |rate, steps| futures_inputs(100.0, 1.0, rate, steps);
     let margin = inputs(0.0, 75).prepare_refined();
     for k in [70.0, 95.0, 100.0, 105.0, 130.0] {
         for kind in [Call, Put] {

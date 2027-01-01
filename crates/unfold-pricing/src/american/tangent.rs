@@ -36,7 +36,7 @@ use crate::american::grid::group_dividends;
 use crate::american::rollback::MAX_VOL;
 use crate::american::rollback::MIN_PROB;
 use crate::american::rollback::MIN_VOL;
-use crate::american::rollback::taper_threshold;
+use crate::american::rollback::Taper;
 use crate::american::tangent::adjoint::Original;
 use crate::american::tangent::adjoint::Point;
 use crate::american::tangent::adjoint::Span;
@@ -250,14 +250,21 @@ impl Tangent {
         let mut american = if let Some((lattice, grid)) = lattice {
             let volatility = Jet::volatility(sigma).clamp(MIN_VOL, MAX_VOL);
             let (root, slopes, trace) = lattice.rollback(grid, kind, sign, strike, volatility)?;
+            let taper = Taper::new(
+                strike,
+                root.american.value,
+                root.european.value,
+                immediate.value,
+            );
             let corrected = |american: Jet, european: Jet, immediate: Jet, reference: Jet| {
-                let continuation_excess = (american - immediate).max(Jet::default());
-                let sum = continuation_excess + (american - european).max(Jet::default());
-                let threshold = taper_threshold(strike, american.value, immediate.value);
-                let weight = if sum.value > threshold {
-                    continuation_excess / sum
-                } else {
-                    Jet::constant(1.0)
+                let weight = match taper {
+                    Taper::Weighted { .. } => {
+                        let excess = (american - immediate).max(Jet::default());
+                        let sum = excess + (american - european).max(Jet::default());
+                        excess / sum
+                    }
+                    Taper::Full => Jet::constant(1.0),
+                    Taper::Invalid => return Jet::invalid(),
                 };
                 american + weight * (reference - european)
             };
@@ -374,6 +381,10 @@ impl Jet {
         Self { value, grad }
     }
 
+    fn invalid() -> Self {
+        Self::new(f64::NAN, ExerciseGradient::default().map(|_| f64::NAN))
+    }
+
     fn constant(value: f64) -> Self {
         Self::new(value, ExerciseGradient::default())
     }
@@ -433,13 +444,24 @@ impl Jet {
     }
 
     fn max(self, rhs: Self) -> Self {
-        if rhs.value > self.value { rhs } else { self }
+        if !self.value.is_finite() || !rhs.value.is_finite() {
+            Self::invalid()
+        } else if rhs.value > self.value {
+            rhs
+        } else {
+            self
+        }
     }
 
     // Match the scalar price exactly, but keep the continuation gradient
     // on roundoff ties. Include the strike to scale near-zero payoffs.
     fn try_exercise(&mut self, exercise: Self, strike: f64) -> bool {
         const EXERCISE_TIE_TOL: f64 = 1e-12;
+        // Neither an exercise floor nor the Black fallback can repair a failed tree.
+        if !self.value.is_finite() || !exercise.value.is_finite() {
+            *self = Self::invalid();
+            return false;
+        }
         let scale = strike.max(self.value).max(exercise.value);
         let exercised = exercise.value > self.value + EXERCISE_TIE_TOL * scale;
         self.value = self.value.max(exercise.value);
@@ -828,6 +850,14 @@ impl TangentLattice {
             let ratio = (moves * jump.value).exp();
             let spot = self.escrowed_spot * jump.map(ratio, moves * ratio);
 
+            if !spot.value.is_finite() {
+                let invalid = Node {
+                    spot,
+                    american: Jet::invalid(),
+                    european: Jet::invalid(),
+                };
+                return Ok((invalid, Vec::new(), None));
+            }
             let value = grid.last_continuation(kind, strike, spot.value, volatility);
             let forward = spot * terminal.growth;
             let (delta, density) = black_slopes(
@@ -1052,7 +1082,35 @@ mod tests {
 
     use crate::OptionKind::Call;
     use crate::OptionKind::Put;
+    use crate::american::DriftModel;
+    use crate::american::TreeInputs;
     use crate::american::grid::TerminalKnot;
+    use crate::american::tangent::Tangent;
+
+    #[test]
+    fn overflowing_terminal_spots_invalidate_tangent_despite_exercise_floor() {
+        let tree = TreeInputs {
+            underlying: 100.0,
+            forward: 100.0,
+            maturity: 6.0,
+            rate: 0.0,
+            yield_rate: 0.0,
+            dividends: vec![],
+            drift: DriftModel::Futures {
+                discount_schedule: None,
+            },
+            variance_clock: None,
+            steps: 4096,
+        }
+        .prepare();
+        let tangent = Tangent::futures(tree, None, 1.0);
+        for (kind, strike) in [(Call, 90.0), (Put, 110.0)] {
+            let result = tangent.price(kind, strike, 5.0, 1.0).unwrap();
+            assert!(result.price.is_nan());
+            assert!(result.gradient.forward.is_nan());
+            assert!(!result.floor_active);
+        }
+    }
 
     #[test]
     fn terminal_knot_slopes_follow_black_variance_cutoff() {
