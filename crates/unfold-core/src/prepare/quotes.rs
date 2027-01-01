@@ -86,69 +86,6 @@ pub(crate) fn worker_count(chain: &PreparedChain<'_>, n: usize) -> usize {
     available_workers(n)
 }
 
-fn positive(x: f64) -> bool {
-    x.is_finite() && x > 0.0
-}
-
-fn validate_terms(expiry: &ExpiryQuotes, j: usize, spec: ContractSpec) -> Result<()> {
-    if !positive(expiry.maturity) || expiry.public_forward.is_some_and(|v| !positive(v)) {
-        exn::bail!(UnfoldError::invalid_input(format!(
-            "expiries[{j}]: maturity and any supplied forward must be finite and positive"
-        )));
-    }
-
-    if let Some(id) = &expiry.delivery {
-        if !spec.is_futures() || id.trim().is_empty() {
-            exn::bail!(UnfoldError::invalid_input(format!(
-                "expiries[{j}]: delivery requires a futures contract and a nonblank identifier"
-            )));
-        }
-    }
-
-    if expiry.public_forward.is_some() && !(spec.is_futures() || spec.is_inverse()) {
-        exn::bail!(UnfoldError::invalid_input(format!(
-            "expiries[{j}]: public_forward requires futures or inverse settlement"
-        )));
-    }
-
-    Ok(())
-}
-
-fn validate_quotes(expiry: &ExpiryQuotes, j: usize) -> Result<()> {
-    if expiry.quotes.is_empty() {
-        exn::bail!(UnfoldError::invalid_input(format!(
-            "expiries[{j}]: no quotes"
-        )));
-    }
-
-    let mut contracts = HashSet::with_capacity(expiry.quotes.len());
-    for (i, quote) in expiry.quotes.iter().enumerate() {
-        let invalid = |reason: &str| {
-            UnfoldError::invalid_input(format!(
-                "expiries[{j}].quotes[{i}] ({:?}, strike {}): {reason}",
-                quote.kind, quote.strike
-            ))
-        };
-        if !positive(quote.strike) || quote.tick.is_some_and(|v| !positive(v)) {
-            exn::bail!(invalid("strike and tick must be finite and positive"));
-        }
-        if quote.bid.is_none() && quote.ask.is_none() {
-            exn::bail!(invalid("missing both bid and ask"));
-        }
-        if quote.bid.is_some_and(|v| !positive(v)) || quote.ask.is_some_and(|v| !positive(v)) {
-            exn::bail!(invalid("supplied bid and ask must be finite and positive"));
-        }
-        if matches!((quote.bid, quote.ask), (Some(bid), Some(ask)) if bid > ask) {
-            exn::bail!(invalid("bid exceeds ask"));
-        }
-        if !contracts.insert((quote.strike.to_bits(), quote.kind)) {
-            exn::bail!(invalid("duplicate contract"));
-        }
-    }
-
-    Ok(())
-}
-
 impl OptionChain {
     /// Assemble a snapshot. [`unfold`](crate::unfold) validates it before fitting.
     pub fn new(spec: ContractSpec, tick: f64, expiries: Vec<ExpiryQuotes>) -> Self {
@@ -301,6 +238,69 @@ impl OptionChain {
         }
         Ok(sorted)
     }
+}
+
+fn positive(x: f64) -> bool {
+    x.is_finite() && x > 0.0
+}
+
+fn validate_terms(expiry: &ExpiryQuotes, j: usize, spec: ContractSpec) -> Result<()> {
+    if !positive(expiry.maturity) || expiry.public_forward.is_some_and(|v| !positive(v)) {
+        exn::bail!(UnfoldError::invalid_input(format!(
+            "expiries[{j}]: maturity and any supplied forward must be finite and positive"
+        )));
+    }
+
+    if let Some(id) = &expiry.delivery {
+        if !spec.is_futures() || id.trim().is_empty() {
+            exn::bail!(UnfoldError::invalid_input(format!(
+                "expiries[{j}]: delivery requires a futures contract and a nonblank identifier"
+            )));
+        }
+    }
+
+    if expiry.public_forward.is_some() && !(spec.is_futures() || spec.is_inverse()) {
+        exn::bail!(UnfoldError::invalid_input(format!(
+            "expiries[{j}]: public_forward requires futures or inverse settlement"
+        )));
+    }
+
+    Ok(())
+}
+
+fn validate_quotes(expiry: &ExpiryQuotes, j: usize) -> Result<()> {
+    if expiry.quotes.is_empty() {
+        exn::bail!(UnfoldError::invalid_input(format!(
+            "expiries[{j}]: no quotes"
+        )));
+    }
+
+    let mut contracts = HashSet::with_capacity(expiry.quotes.len());
+    for (i, quote) in expiry.quotes.iter().enumerate() {
+        let invalid = |reason: &str| {
+            UnfoldError::invalid_input(format!(
+                "expiries[{j}].quotes[{i}] ({:?}, strike {}): {reason}",
+                quote.kind, quote.strike
+            ))
+        };
+        if !positive(quote.strike) || quote.tick.is_some_and(|v| !positive(v)) {
+            exn::bail!(invalid("strike and tick must be finite and positive"));
+        }
+        if quote.bid.is_none() && quote.ask.is_none() {
+            exn::bail!(invalid("missing both bid and ask"));
+        }
+        if quote.bid.is_some_and(|v| !positive(v)) || quote.ask.is_some_and(|v| !positive(v)) {
+            exn::bail!(invalid("supplied bid and ask must be finite and positive"));
+        }
+        if matches!((quote.bid, quote.ask), (Some(bid), Some(ask)) if bid > ask) {
+            exn::bail!(invalid("bid exceeds ask"));
+        }
+        if !contracts.insert((quote.strike.to_bits(), quote.kind)) {
+            exn::bail!(invalid("duplicate contract"));
+        }
+    }
+
+    Ok(())
 }
 
 #[cfg(test)]

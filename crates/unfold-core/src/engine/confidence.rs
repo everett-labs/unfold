@@ -43,15 +43,6 @@ use crate::query::expiry::listed_expiry;
 use crate::support::numerics::median;
 use crate::support::parallel::map_slice;
 
-/// Annualized rate gap (200 bp) above which external rate-curve disagreement
-/// escalates from informational to investigate.
-const SEVERE_RATE_GAP: f64 = 0.02;
-
-/// Log-discount discrepancy (`|r_fitted - r_ref| * T = 100 bp` of actual
-/// discount factor) above which a `>= SEVERE_RATE_GAP` disagreement escalates
-/// to investigate even when individual expiries have weak discount leverage.
-const SEVERE_DISCOUNT_GAP: f64 = 0.01;
-
 /// Summary severity for calibration confidence diagnostics.
 ///
 /// Separate from [`AuditReport::passed`](crate::AuditReport::passed): an
@@ -169,60 +160,6 @@ pub struct CalibrationConfidence {
     pub sensitivity: Option<CounterfactualSensitivity>,
 }
 
-/// Internal suspect candidate retained for downstream counterfactual checks.
-#[derive(Debug, Clone, Copy)]
-struct Suspect {
-    expiry_index: usize,
-    strike: f64,
-    strength: f64,
-    peers: usize,
-    parity: f64,
-}
-
-impl Suspect {
-    fn to_public(self) -> SuspectStrike {
-        SuspectStrike {
-            expiry_index: self.expiry_index,
-            strike: self.strike,
-            score: saturating_non_neg(self.strength),
-        }
-    }
-}
-
-#[derive(Clone, Copy)]
-enum CounterfactualJob {
-    DropStrike { expiry_index: usize, strike: f64 },
-    NoPayments,
-}
-
-#[derive(Clone, Copy)]
-struct LivePair {
-    strike: f64,
-    call: RawSpread,
-    put: RawSpread,
-    tick: f64,
-    parity_low: f64,
-    parity_high: f64,
-}
-
-impl LivePair {
-    fn from_spreads(strike: f64, call: RawSpread, put: RawSpread, tick: f64) -> Self {
-        let diff = call.minus(put);
-        Self {
-            strike,
-            call,
-            put,
-            tick,
-            parity_low: diff.bid,
-            parity_high: diff.ask,
-        }
-    }
-
-    fn straddle_mid(self) -> f64 {
-        self.call.midpoint().value() + self.put.midpoint().value()
-    }
-}
-
 /// Compute read-only confidence diagnostics, running on-demand American
 /// counterfactual refits when cheap structural triggers fire.
 pub(crate) fn assess(
@@ -313,6 +250,69 @@ pub(crate) fn assess(
         max_dividend_gap_ticks,
         suspect_strike: outcome.suspect_strike,
         sensitivity: outcome.sensitivity,
+    }
+}
+
+/// Annualized rate gap (200 bp) above which external rate-curve disagreement
+/// escalates from informational to investigate.
+const SEVERE_RATE_GAP: f64 = 0.02;
+
+/// Log-discount discrepancy (`|r_fitted - r_ref| * T = 100 bp` of actual
+/// discount factor) above which a `>= SEVERE_RATE_GAP` disagreement escalates
+/// to investigate even when individual expiries have weak discount leverage.
+const SEVERE_DISCOUNT_GAP: f64 = 0.01;
+
+/// Internal suspect candidate retained for downstream counterfactual checks.
+#[derive(Debug, Clone, Copy)]
+struct Suspect {
+    expiry_index: usize,
+    strike: f64,
+    strength: f64,
+    peers: usize,
+    parity: f64,
+}
+
+impl Suspect {
+    fn to_public(self) -> SuspectStrike {
+        SuspectStrike {
+            expiry_index: self.expiry_index,
+            strike: self.strike,
+            score: saturating_non_neg(self.strength),
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+enum CounterfactualJob {
+    DropStrike { expiry_index: usize, strike: f64 },
+    NoPayments,
+}
+
+#[derive(Clone, Copy)]
+struct LivePair {
+    strike: f64,
+    call: RawSpread,
+    put: RawSpread,
+    tick: f64,
+    parity_low: f64,
+    parity_high: f64,
+}
+
+impl LivePair {
+    fn from_spreads(strike: f64, call: RawSpread, put: RawSpread, tick: f64) -> Self {
+        let (parity_low, parity_high) = call.difference_bounds(put);
+        Self {
+            strike,
+            call,
+            put,
+            tick,
+            parity_low,
+            parity_high,
+        }
+    }
+
+    fn straddle_mid(self) -> f64 {
+        self.call.midpoint().value() + self.put.midpoint().value()
     }
 }
 

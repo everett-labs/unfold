@@ -17,6 +17,7 @@
 use std::borrow::Cow;
 
 use crate::ir::carry::Carry;
+use crate::ir::carry::ExercisePlateau;
 use crate::ir::chain::PreparedChain;
 use crate::ir::chain::Row;
 use crate::ir::contract::OptionKind;
@@ -28,17 +29,6 @@ use crate::parity::estimate::plateaus as detect_plateaus;
 use crate::prepare::contrast;
 use crate::prepare::selected_rows;
 use crate::support::error::Result;
-
-// Allow for small timing differences between feeds when two ticks are tiny relative to spot.
-const EXERCISE_REFUTATION_REL_TOL: f64 = 2e-4;
-
-/// Exercise-plateau dividend and discount observation extracted from deep-ITM wings.
-#[derive(Debug, Clone, Copy, PartialEq)]
-pub(crate) struct ExercisePlateau {
-    pub expiry: usize,
-    pub discount: f64,
-    pub dividend_pv: f64,
-}
 
 /// Pre-screened chain, initial carry curve, and exercise-plateau windows for direct American fits.
 pub(crate) struct ScreenedCarry<'a> {
@@ -105,6 +95,9 @@ pub(crate) fn screen_american<'a>(
         plateaus,
     })
 }
+
+// Allow for small timing differences between feeds when two ticks are tiny relative to spot.
+const EXERCISE_REFUTATION_REL_TOL: f64 = 2e-4;
 
 // A single bad strike can recur across expiries. Require independent
 // immediate-exercise violations in the same direction.

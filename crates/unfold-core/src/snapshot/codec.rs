@@ -114,28 +114,6 @@ pub(crate) fn restore(snapshot: SurfaceSnapshot) -> Result<(FittedSurface, usize
     ))
 }
 
-// ContractSpec already serializes all four fields. Only chain inputs may omit a style.
-fn deserialize_spec<'de, D: serde::Deserializer<'de>>(
-    d: D,
-) -> result::Result<ContractSpec, D::Error> {
-    #[derive(Deserialize)]
-    #[serde(deny_unknown_fields)]
-    struct SnapshotContractSpec {
-        exercise: ExerciseStyle,
-        underlying: UnderlyingKind,
-        settlement: SettlementKind,
-        premium_style: PremiumStyle,
-    }
-    let spec = SnapshotContractSpec::deserialize(d)?;
-    ContractSpec::try_new(
-        spec.exercise,
-        spec.underlying,
-        spec.settlement,
-        spec.premium_style,
-    )
-    .map_err(|err| DeError::custom(err.message()))
-}
-
 /// Versioned fitted surface without derived values or query caches.
 /// Deserialization checks syntax and domain types such as [`ContractSpec`],
 /// without reconstructing or validating a [`Surface`](crate::Surface).
@@ -174,6 +152,82 @@ pub struct SurfaceSnapshot {
     #[serde(serialize_with = "serialize_finite")]
     solver_tol: f64,
     expiries: Vec<ExpirySnapshot>,
+}
+
+impl SurfaceSnapshot {
+    /// Current wire format version.
+    pub const SCHEMA_VERSION: u32 = 1;
+
+    /// Version declared by the writer, possibly unsupported.
+    pub fn schema_version(&self) -> u32 {
+        self.version
+    }
+
+    fn validate_header(&self) -> Result<usize> {
+        if self.version != Self::SCHEMA_VERSION {
+            bail!(UnfoldError::invalid_input("unsupported version"));
+        }
+        if !(1..=MAX_EXPIRIES).contains(&self.expiries.len()) {
+            bail!(UnfoldError::invalid_input("invalid snapshot expiry count"));
+        }
+        if !self.spec.allows_delivery_fallback()
+            && self
+                .expiries
+                .iter()
+                .any(|e| e.quote_selection != self.expiries[0].quote_selection)
+        {
+            bail!(UnfoldError::invalid_input(
+                "inconsistent contract quote selection"
+            ));
+        }
+        let steps = usize::try_from(self.default_min_tree_steps).map_err(|_| {
+            UnfoldError::invalid_input("default_min_tree_steps exceeds platform size")
+        })?;
+        validate_tree_steps(steps)?;
+        positive("solver_tol", self.solver_tol)?;
+        let mut labels = BTreeSet::new();
+        for row in &self.expiries {
+            positive("maturity", row.maturity)?;
+            positive("forward", row.forward)?;
+            let label = row.label.as_deref();
+            if label.is_some_and(|s| s.trim().is_empty() || !labels.insert(s)) {
+                bail!(UnfoldError::invalid_input("invalid label"));
+            }
+            let invalid_delivery = |d: &str| !self.spec.is_futures() || d.trim().is_empty();
+            if row.delivery.as_deref().is_some_and(invalid_delivery) {
+                bail!(UnfoldError::invalid_input("invalid delivery"));
+            }
+        }
+        for pair in self.expiries.windows(2) {
+            let (a, b) = (pair[0].maturity, pair[1].maturity);
+            if a >= b || same_maturity(a, b) {
+                bail!(UnfoldError::invalid_input("invalid maturity order"));
+            }
+        }
+        Ok(steps)
+    }
+}
+
+// ContractSpec already serializes all four fields. Only chain inputs may omit a style.
+fn deserialize_spec<'de, D: serde::Deserializer<'de>>(
+    d: D,
+) -> result::Result<ContractSpec, D::Error> {
+    #[derive(Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct SnapshotContractSpec {
+        exercise: ExerciseStyle,
+        underlying: UnderlyingKind,
+        settlement: SettlementKind,
+        premium_style: PremiumStyle,
+    }
+    let spec = SnapshotContractSpec::deserialize(d)?;
+    ContractSpec::try_new(
+        spec.exercise,
+        spec.underlying,
+        spec.settlement,
+        spec.premium_style,
+    )
+    .map_err(|err| DeError::custom(err.message()))
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -352,60 +406,6 @@ impl ExpirySnapshot {
             width: self.width,
             quoted_strike_range: self.quoted_strike_range,
         })
-    }
-}
-
-impl SurfaceSnapshot {
-    /// Current wire format version.
-    pub const SCHEMA_VERSION: u32 = 1;
-
-    /// Version declared by the writer, possibly unsupported.
-    pub fn schema_version(&self) -> u32 {
-        self.version
-    }
-
-    fn validate_header(&self) -> Result<usize> {
-        if self.version != Self::SCHEMA_VERSION {
-            bail!(UnfoldError::invalid_input("unsupported version"));
-        }
-        if !(1..=MAX_EXPIRIES).contains(&self.expiries.len()) {
-            bail!(UnfoldError::invalid_input("invalid snapshot expiry count"));
-        }
-        if !self.spec.allows_delivery_fallback()
-            && self
-                .expiries
-                .iter()
-                .any(|e| e.quote_selection != self.expiries[0].quote_selection)
-        {
-            bail!(UnfoldError::invalid_input(
-                "inconsistent contract quote selection"
-            ));
-        }
-        let steps = usize::try_from(self.default_min_tree_steps).map_err(|_| {
-            UnfoldError::invalid_input("default_min_tree_steps exceeds platform size")
-        })?;
-        validate_tree_steps(steps)?;
-        positive("solver_tol", self.solver_tol)?;
-        let mut labels = BTreeSet::new();
-        for row in &self.expiries {
-            positive("maturity", row.maturity)?;
-            positive("forward", row.forward)?;
-            let label = row.label.as_deref();
-            if label.is_some_and(|s| s.trim().is_empty() || !labels.insert(s)) {
-                bail!(UnfoldError::invalid_input("invalid label"));
-            }
-            let invalid_delivery = |d: &str| !self.spec.is_futures() || d.trim().is_empty();
-            if row.delivery.as_deref().is_some_and(invalid_delivery) {
-                bail!(UnfoldError::invalid_input("invalid delivery"));
-            }
-        }
-        for pair in self.expiries.windows(2) {
-            let (a, b) = (pair[0].maturity, pair[1].maturity);
-            if a >= b || same_maturity(a, b) {
-                bail!(UnfoldError::invalid_input("invalid maturity order"));
-            }
-        }
-        Ok(steps)
     }
 }
 

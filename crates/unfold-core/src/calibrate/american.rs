@@ -19,6 +19,7 @@ mod weights;
 
 use exn::bail;
 
+use crate::calibrate::AmericanConfig;
 use crate::calibrate::SplineConfig;
 use crate::calibrate::american::seed::SpotAnchor;
 use crate::calibrate::american::spot::fit as spot_fit;
@@ -37,7 +38,14 @@ use crate::calibrate::quotes::Smoothing;
 use crate::calibrate::quotes::listed_ranges;
 use crate::ir::carry::Carry;
 use crate::ir::carry::DividendSchedule;
+use crate::ir::carry::ExercisePlateau;
 use crate::ir::carry::ForwardCurve;
+use crate::ir::carry::LinearCarry;
+use crate::ir::carry::Publication;
+use crate::ir::carry::discount_bounds;
+use crate::ir::carry::linear_curve;
+use crate::ir::carry::rate_bounds;
+use crate::ir::carry::rate_floor;
 use crate::ir::chain::DeliveryGroup;
 use crate::ir::chain::DeliveryGroupId;
 use crate::ir::chain::PreparedChain;
@@ -49,14 +57,7 @@ use crate::ir::contract::ResolvedQuoteSelection;
 use crate::ir::spline::SplineSolution;
 use crate::ir::surface::FittedSurface;
 use crate::prepare::Contrast;
-use crate::prepare::LinearCarry;
-use crate::prepare::Publication;
-use crate::prepare::discount_bounds;
-use crate::prepare::linear_curve;
-use crate::prepare::rate_bounds;
-use crate::prepare::rate_floor;
 use crate::prepare::selected_rows;
-use crate::pricing::american::AmericanConfig;
 use crate::pricing::american::Anchor;
 use crate::pricing::american::TerminalPrices;
 use crate::pricing::american::validate_trace;
@@ -94,18 +95,10 @@ impl AmericanFitConfig {
     }
 }
 
-/// Exercise-plateau dividend and discount observation extracted from deep-ITM wings.
-#[derive(Clone, Copy)]
-pub(crate) struct AmericanPlateau {
-    pub expiry: usize,
-    pub discount: f64,
-    pub dividend_pv: f64,
-}
-
 /// Borrowed initial carry curve and exercise plateaus passed into direct American calibration.
 pub(crate) struct AmericanSeed<'a> {
     pub carry: &'a Carry,
-    pub plateaus: Vec<AmericanPlateau>,
+    pub plateaus: &'a [ExercisePlateau],
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -114,10 +107,6 @@ pub(crate) enum CashPolicy {
     Joint,
     NoPayments,
 }
-
-// Allow one part per million of spot for solver error at the publication floor.
-// Keep payments in this band priced during debiasing, then prune them.
-const DIVIDEND_FLOOR_TOL: f64 = 1e-6;
 
 pub(super) struct Step<'a> {
     calendar_limit: Option<CalendarLimit>,
@@ -175,82 +164,6 @@ pub(crate) struct AmericanFit {
     pub(crate) passes: usize,
 }
 
-#[derive(Clone, Copy)]
-enum DividendMode<'a> {
-    Select {
-        allowed: &'a [bool],
-        smoothed: &'a [bool],
-        continuous: bool,
-    },
-    Debias(&'a [Option<f64>]),
-}
-
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum SpotPhase {
-    First,
-    ChangedSupport,
-    Certified,
-}
-
-#[derive(Clone, Copy)]
-struct SpotMode<'a> {
-    anchor: SpotAnchor,
-    mode: DividendMode<'a>,
-    plateau: bool,
-    phase: SpotPhase,
-}
-
-#[derive(Clone, Copy)]
-struct DynamicWeights<'a> {
-    contrast: &'a [Vec<Contrast>],
-    plateau_expiries: &'a [bool],
-}
-
-// A delivery block must respect the full chain's audit even if its own
-// strikes trade at a larger tick or its forward is much higher.
-#[derive(Clone, Copy)]
-struct CalendarLimit {
-    tick: f64,
-    scale: f64,
-}
-
-impl CalendarLimit {
-    fn for_futures(chain: &PreparedChain<'_>, raw: &Carry, cfg: &SplineConfig) -> Option<Self> {
-        let groups = chain.calendar.groups();
-        if groups.len() == 1 || chain.calendar.pairs().is_empty() || cfg.max_cal_refinements == 0 {
-            return None;
-        }
-        // A lone comparable delivery needs only the global tick. Its fitted
-        // forward sets the scale even when it rises above the seed.
-        let comparable = groups.iter().filter(|g| g.expiries().len() > 1).count();
-        Some(Self {
-            tick: chain.min_tick(),
-            scale: if comparable == 1 {
-                f64::INFINITY
-            } else {
-                CalendarPricers::scale(raw)
-            },
-        })
-    }
-
-    fn including(self, carry: &Carry) -> Self {
-        Self {
-            scale: self.scale.min(CalendarPricers::scale(carry)),
-            ..self
-        }
-    }
-
-    fn tolerance(self) -> f64 {
-        CalendarPricers::tolerance(self.scale, self.tick, CalendarPricers::DEFAULT_TOLERANCE)
-    }
-}
-
-#[derive(Clone, Copy, Default)]
-struct CutStatus {
-    exhausted: bool,
-    widespread: bool,
-}
-
 // A nonincreasing curve must satisfy every earlier upper and later lower bound.
 pub(super) fn propagate_bounds(bounds: &mut [(f64, f64)]) {
     for i in 1..bounds.len() {
@@ -261,32 +174,6 @@ pub(super) fn propagate_bounds(bounds: &mut [(f64, f64)]) {
         bounds[i - 1].0 = bounds[i - 1].0.max(bounds[i].0);
     }
 }
-
-struct Accepted {
-    surface: Candidate,
-    status: SolverStatus,
-    cache: TerminalPrices,
-    basis: f64,
-}
-
-impl Accepted {
-    fn into_american_fit(mut self, listed: &PreparedChain<'_>, passes: usize) -> AmericanFit {
-        let ranges = listed_ranges(
-            self.surface.carry(),
-            listed,
-            self.surface.data.as_ref().resolved_quote_selection(),
-        );
-        self.surface.set_listed_ranges(ranges);
-        AmericanFit {
-            surface: self.surface.data,
-            status: self.status,
-            cache: self.cache,
-            passes,
-        }
-    }
-}
-
-const RATE_INFO_THRESHOLD: f64 = 1.0;
 
 pub(crate) fn fit(
     listed: &PreparedChain<'_>,
@@ -364,6 +251,123 @@ pub(super) fn shifted_curve_rate(
 ) -> f64 {
     (curve.zero_rate(t).clamp(min_r, max_r) + shift).clamp(min_r, max_r)
 }
+
+pub(crate) fn trial_carry(
+    carry: &Carry,
+    chain: &PreparedChain<'_>,
+    spot: f64,
+    f: Vec<f64>,
+    d: Vec<f64>,
+    steps: Vec<f64>,
+) -> Result<Carry> {
+    trial_curve(carry, chain, spot, f, d, steps, Publication::Threshold)
+}
+
+// Allow one part per million of spot for solver error at the publication floor.
+// Keep payments in this band priced during debiasing, then prune them.
+const DIVIDEND_FLOOR_TOL: f64 = 1e-6;
+
+#[derive(Clone, Copy)]
+enum DividendMode<'a> {
+    Select {
+        allowed: &'a [bool],
+        smoothed: &'a [bool],
+        continuous: bool,
+    },
+    Debias(&'a [Option<f64>]),
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum SpotPhase {
+    First,
+    ChangedSupport,
+    Certified,
+}
+
+#[derive(Clone, Copy)]
+struct SpotMode<'a> {
+    anchor: SpotAnchor,
+    mode: DividendMode<'a>,
+    plateau: bool,
+    phase: SpotPhase,
+}
+
+#[derive(Clone, Copy)]
+struct DynamicWeights<'a> {
+    contrast: &'a [Vec<Contrast>],
+    plateau_expiries: &'a [bool],
+}
+
+// A delivery block must respect the full chain's audit even if its own
+// strikes trade at a larger tick or its forward is much higher.
+#[derive(Clone, Copy)]
+struct CalendarLimit {
+    tick: f64,
+    scale: f64,
+}
+
+impl CalendarLimit {
+    fn for_futures(chain: &PreparedChain<'_>, raw: &Carry, cfg: &SplineConfig) -> Option<Self> {
+        let groups = chain.calendar.groups();
+        if groups.len() == 1 || chain.calendar.pairs().is_empty() || cfg.max_cal_refinements == 0 {
+            return None;
+        }
+        // A lone comparable delivery needs only the global tick. Its fitted
+        // forward sets the scale even when it rises above the seed.
+        let comparable = groups.iter().filter(|g| g.expiries().len() > 1).count();
+        Some(Self {
+            tick: chain.min_tick(),
+            scale: if comparable == 1 {
+                f64::INFINITY
+            } else {
+                CalendarPricers::scale(raw)
+            },
+        })
+    }
+
+    fn including(self, carry: &Carry) -> Self {
+        Self {
+            scale: self.scale.min(CalendarPricers::scale(carry)),
+            ..self
+        }
+    }
+
+    fn tolerance(self) -> f64 {
+        CalendarPricers::tolerance(self.scale, self.tick, CalendarPricers::DEFAULT_TOLERANCE)
+    }
+}
+
+#[derive(Clone, Copy, Default)]
+struct CutStatus {
+    exhausted: bool,
+    widespread: bool,
+}
+
+struct Accepted {
+    surface: Candidate,
+    status: SolverStatus,
+    cache: TerminalPrices,
+    basis: f64,
+}
+
+impl Accepted {
+    fn into_american_fit(mut self, listed: &PreparedChain<'_>, passes: usize) -> AmericanFit {
+        let ranges = listed_ranges(
+            self.surface.carry(),
+            listed,
+            self.surface.data.as_ref().resolved_quote_selection(),
+        );
+        self.surface.set_listed_ranges(ranges);
+        AmericanFit {
+            surface: self.surface.data,
+            status: self.status,
+            cache: self.cache,
+            passes,
+        }
+    }
+}
+
+const RATE_INFO_THRESHOLD: f64 = 1.0;
 
 struct SolvedDelivery {
     group: DeliveryGroupId,
@@ -660,17 +664,6 @@ impl DeliverySolver<'_> {
             passes,
         })
     }
-}
-
-pub(crate) fn trial_carry(
-    carry: &Carry,
-    chain: &PreparedChain<'_>,
-    spot: f64,
-    f: Vec<f64>,
-    d: Vec<f64>,
-    steps: Vec<f64>,
-) -> Result<Carry> {
-    trial_curve(carry, chain, spot, f, d, steps, Publication::Threshold)
 }
 
 // Measure an expiry's discount-rate Fisher information strictly from strike spans

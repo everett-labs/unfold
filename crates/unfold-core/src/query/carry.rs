@@ -65,6 +65,79 @@ pub struct CarryQuery<'a> {
     pub dividends: DividendPolicy,
 }
 
+impl CarryPoint {
+    fn forward_only(maturity: f64, forward: f64) -> Self {
+        Self {
+            maturity,
+            forward,
+            discount_factor: None,
+            prepaid_forward: None,
+            zero_rate: None,
+            implied_yield: None,
+        }
+    }
+}
+
+/// Interpolate with smooth dividends and no explicit delivery.
+pub(crate) fn interpolate(carry: &Carry, maturity: f64) -> Result<CarryPoint> {
+    interpolate_with(carry, maturity, CarryQuery::default())
+}
+
+/// Interpolate log-linearly up to the last fitted maturity. Spot curves
+/// extend back to time zero (exclusive) only when a spot price is available.
+/// Futures queries stay within one delivery's listed range. With multiple
+/// deliveries, specify a name unless querying an unnamed expiry exactly.
+/// Pass `curve.maturities()[j]` directly for an exact listed-node match.
+pub(crate) fn interpolate_with(
+    carry: &Carry,
+    maturity: f64,
+    query: CarryQuery<'_>,
+) -> Result<CarryPoint> {
+    interpolate_in_group(carry, maturity, query).map(|(point, _)| point)
+}
+
+pub(crate) fn interpolate_in_group<'a>(
+    carry: &'a Carry,
+    maturity: f64,
+    query: CarryQuery<'_>,
+) -> Result<(CarryPoint, &'a DeliveryGroup)> {
+    let (target, group) = resolve_target(carry, maturity, query.delivery)?;
+    let point = match target {
+        CarryTarget::Exact(j) => point_at(carry, j),
+        CarryTarget::Between(interval) => match CarryStrategy::from(carry.spec) {
+            CarryStrategy::LinearSpot => linear_spot(carry, &interval, query.dividends),
+            CarryStrategy::InverseSpot => inverse_spot(carry, &interval),
+            CarryStrategy::UpfrontFutures => upfront_futures(carry, &interval),
+            CarryStrategy::FuturesMargin => futures_margin(carry, &interval),
+        },
+    };
+    if !point.forward.is_finite()
+        || ![
+            point.discount_factor,
+            point.prepaid_forward,
+            point.zero_rate,
+            point.implied_yield,
+        ]
+        .into_iter()
+        .flatten()
+        .all(f64::is_finite)
+    {
+        exn::bail!(UnfoldError::invalid_input("non-finite carry point"));
+    }
+    Ok((point, group))
+}
+
+pub(crate) fn point_at(carry: &Carry, j: usize) -> CarryPoint {
+    CarryPoint {
+        maturity: carry.times[j],
+        forward: carry.f[j],
+        discount_factor: carry.discount_factors().map(|d| d[j]),
+        prepaid_forward: carry.prepaid_forwards().map(|a| a[j]),
+        zero_rate: carry.zero_rates().map(|r| r[j]),
+        implied_yield: carry.implied_yields().map(|q| q[j]),
+    }
+}
+
 enum CarryStrategy {
     LinearSpot,
     InverseSpot,
@@ -137,79 +210,6 @@ impl CarryInterval {
                 2.0 * exponent * ratio.ln()
             }
         }
-    }
-}
-
-impl CarryPoint {
-    fn forward_only(maturity: f64, forward: f64) -> Self {
-        Self {
-            maturity,
-            forward,
-            discount_factor: None,
-            prepaid_forward: None,
-            zero_rate: None,
-            implied_yield: None,
-        }
-    }
-}
-
-/// Interpolate with smooth dividends and no explicit delivery.
-pub(crate) fn interpolate(carry: &Carry, maturity: f64) -> Result<CarryPoint> {
-    interpolate_with(carry, maturity, CarryQuery::default())
-}
-
-/// Interpolate log-linearly up to the last fitted maturity. Spot curves
-/// extend back to time zero (exclusive) only when a spot price is available.
-/// Futures queries stay within one delivery's listed range. With multiple
-/// deliveries, specify a name unless querying an unnamed expiry exactly.
-/// Pass `curve.maturities()[j]` directly for an exact listed-node match.
-pub(crate) fn interpolate_with(
-    carry: &Carry,
-    maturity: f64,
-    query: CarryQuery<'_>,
-) -> Result<CarryPoint> {
-    interpolate_in_group(carry, maturity, query).map(|(point, _)| point)
-}
-
-pub(crate) fn interpolate_in_group<'a>(
-    carry: &'a Carry,
-    maturity: f64,
-    query: CarryQuery<'_>,
-) -> Result<(CarryPoint, &'a DeliveryGroup)> {
-    let (target, group) = resolve_target(carry, maturity, query.delivery)?;
-    let point = match target {
-        CarryTarget::Exact(j) => point_at(carry, j),
-        CarryTarget::Between(interval) => match CarryStrategy::from(carry.spec) {
-            CarryStrategy::LinearSpot => linear_spot(carry, &interval, query.dividends),
-            CarryStrategy::InverseSpot => inverse_spot(carry, &interval),
-            CarryStrategy::UpfrontFutures => upfront_futures(carry, &interval),
-            CarryStrategy::FuturesMargin => futures_margin(carry, &interval),
-        },
-    };
-    if !point.forward.is_finite()
-        || ![
-            point.discount_factor,
-            point.prepaid_forward,
-            point.zero_rate,
-            point.implied_yield,
-        ]
-        .into_iter()
-        .flatten()
-        .all(f64::is_finite)
-    {
-        exn::bail!(UnfoldError::invalid_input("non-finite carry point"));
-    }
-    Ok((point, group))
-}
-
-pub(crate) fn point_at(carry: &Carry, j: usize) -> CarryPoint {
-    CarryPoint {
-        maturity: carry.times[j],
-        forward: carry.f[j],
-        discount_factor: carry.discount_factors().map(|d| d[j]),
-        prepaid_forward: carry.prepaid_forwards().map(|a| a[j]),
-        zero_rate: carry.zero_rates().map(|r| r[j]),
-        implied_yield: carry.implied_yields().map(|q| q[j]),
     }
 }
 

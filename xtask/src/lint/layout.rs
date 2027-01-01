@@ -12,10 +12,14 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//! Order each category independently within modules and inherent impls.
+//! Order module declarations, imports, visible items, private helpers and tests.
 
+use std::collections::BTreeMap;
+
+use syn::Ident;
 use syn::ImplItem;
 use syn::Item;
+use syn::Path;
 use syn::Visibility;
 use syn::spanned::Spanned;
 
@@ -25,6 +29,7 @@ use crate::lint::Rule;
 use crate::lint::SourceScope;
 use crate::lint::walk::is_test_only;
 use crate::lint::walk::item_attrs;
+use crate::lint::walk::nominal_path;
 
 pub(super) struct ItemLayout;
 
@@ -36,72 +41,112 @@ impl Rule for ItemLayout {
     fn check_items(
         &self,
         items: &[Item],
-        _ctx: &FileContext<'_>,
+        ctx: &FileContext<'_>,
         diagnostics: &mut Diagnostics<'_>,
     ) {
-        let mut saw_test = false;
-        let mut functions = VisibilityOrder::default();
-        let mut types = VisibilityOrder::default();
-        let mut constants = VisibilityOrder::default();
+        // Resolve impls even when their declarations follow them.
+        let local: BTreeMap<_, _> = items
+            .iter()
+            .filter(|item| !is_test_only(item_attrs(item)))
+            .filter_map(type_declaration)
+            .map(|(name, vis)| (name, Section::visibility(vis)))
+            .collect();
+        let lookup = |path: &Path| {
+            local_name(path, ctx.module_path).and_then(|name| local.get(name).copied())
+        };
+        let mut current = Section::Mod;
         for item in items {
-            if is_test_only(item_attrs(item)) {
-                saw_test = true;
-                continue;
-            }
-            if saw_test {
-                diagnostics.report(
-                    item.span(),
-                    "move #[cfg(test)] items to the end of the module",
-                );
-            }
-            let (order, vis, category) = match item {
-                Item::Fn(f) => (&mut functions, &f.vis, "functions"),
-                Item::Struct(t) => (&mut types, &t.vis, "types"),
-                Item::Enum(t) => (&mut types, &t.vis, "types"),
-                Item::Type(t) => (&mut types, &t.vis, "types"),
-                Item::Trait(t) => (&mut types, &t.vis, "types"),
-                Item::Const(c) => (&mut constants, &c.vis, "constants and statics"),
-                Item::Static(c) => (&mut constants, &c.vis, "constants and statics"),
-                Item::Impl(block) if block.trait_.is_none() => {
-                    check_inherent_impl(&block.items, diagnostics);
-                    continue;
+            let section = match item {
+                _ if is_test_only(item_attrs(item)) => Section::Test,
+                Item::Mod(_) | Item::ExternCrate(_) => Section::Mod,
+                Item::Use(_) => Section::Use,
+                Item::Fn(f) => Section::visibility(&f.vis),
+                Item::Const(c) => Section::visibility(&c.vis),
+                Item::Static(s) => Section::visibility(&s.vis),
+                Item::Impl(block) => {
+                    if block.trait_.is_none() {
+                        check_inherent_impl(&block.items, diagnostics);
+                    }
+                    // A local target takes precedence. For foreign targets,
+                    // follow a local trait if present, otherwise stay visible.
+                    nominal_path(&block.self_ty)
+                        .and_then(lookup)
+                        .or_else(|| block.trait_.as_ref().and_then(|(_, path, _)| lookup(path)))
+                        .unwrap_or(Section::Visible)
                 }
-                _ => continue,
+                // Macro definitions and invocations have textual scope. Like
+                // other items without visibility, they must follow imports
+                // and precede tests, but do not start the private section.
+                _ => type_declaration(item)
+                    .map(|(_, vis)| Section::visibility(vis))
+                    .unwrap_or_else(|| current.clamp(Section::Visible, Section::Private)),
             };
-            order.check(vis, item, category, diagnostics);
+            if section < current {
+                let message = match (current, section) {
+                    (Section::Test, _) => "move #[cfg(test)] items to the end of the module",
+                    (_, Section::Mod) => {
+                        "place modules and extern crates before imports and other items"
+                    }
+                    (_, Section::Use) => "place imports before other items",
+                    _ => "place externally visible items before private helpers (newspaper order)",
+                };
+                diagnostics.report(item.span(), message);
+            } else {
+                current = section;
+            }
         }
     }
 }
 
-#[derive(Default)]
-struct VisibilityOrder {
-    saw_private: bool,
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum Section {
+    Mod,
+    Use,
+    Visible,
+    Private,
+    Test,
 }
 
-impl VisibilityOrder {
-    fn check(
-        &mut self,
-        vis: &Visibility,
-        item: &impl Spanned,
-        category: &str,
-        diagnostics: &mut Diagnostics<'_>,
-    ) {
-        if matches!(vis, Visibility::Inherited) {
-            self.saw_private = true;
-        } else if self.saw_private {
-            diagnostics.report(
-                item.span(),
-                format_args!(
-                    "place externally visible {category} before private helpers (newspaper order)"
-                ),
-            );
+impl Section {
+    fn visibility(vis: &Visibility) -> Self {
+        match vis {
+            Visibility::Inherited => Self::Private,
+            _ => Self::Visible,
         }
+    }
+}
+
+fn type_declaration(item: &Item) -> Option<(&Ident, &Visibility)> {
+    match item {
+        Item::Struct(t) => Some((&t.ident, &t.vis)),
+        Item::Enum(t) => Some((&t.ident, &t.vis)),
+        Item::Union(t) => Some((&t.ident, &t.vis)),
+        Item::Trait(t) => Some((&t.ident, &t.vis)),
+        Item::TraitAlias(t) => Some((&t.ident, &t.vis)),
+        Item::Type(t) => Some((&t.ident, &t.vis)),
+        _ => None,
+    }
+}
+
+fn local_name<'a>(path: &'a Path, module: &[String]) -> Option<&'a Ident> {
+    if path.leading_colon.is_some() {
+        return None;
+    }
+    let mut parts = path.segments.iter();
+    let name = &parts.next_back()?.ident;
+    match parts.next() {
+        None => Some(name),
+        Some(head) if head.ident == "self" && parts.next().is_none() => Some(name),
+        Some(head) if head.ident == "crate" => {
+            parts.map(|part| &part.ident).eq(module).then_some(name)
+        }
+        _ => None,
     }
 }
 
 fn check_inherent_impl(items: &[ImplItem], diagnostics: &mut Diagnostics<'_>) {
     let mut saw_test = false;
-    let mut methods = VisibilityOrder::default();
+    let mut saw_private = false;
     for item in items {
         let attrs = match item {
             ImplItem::Const(c) => &c.attrs,
@@ -121,7 +166,14 @@ fn check_inherent_impl(items: &[ImplItem], diagnostics: &mut Diagnostics<'_>) {
             );
         }
         if let ImplItem::Fn(f) = item {
-            methods.check(&f.vis, f, "methods", diagnostics);
+            if matches!(f.vis, Visibility::Inherited) {
+                saw_private = true;
+            } else if saw_private {
+                diagnostics.report(
+                    f.span(),
+                    "place externally visible methods before private helpers (newspaper order)",
+                );
+            }
         }
     }
 }
@@ -143,18 +195,18 @@ mod tests {
     }
 
     #[test]
-    fn each_module_orders_only_its_own_production_functions() {
+    fn each_module_orders_its_own_production_items() {
         let source = r#"
-            pub(crate) fn internal() {}
-            pub fn entry() {}
-            fn helper() {}
-            struct Value;
-            impl Value { pub fn public() {} fn private() {} }
             mod inner {
                 pub(super) fn entry() {}
                 fn helper() {}
                 #[cfg(test)] pub fn fixture() {}
             }
+            pub(crate) fn internal() {}
+            pub fn entry() {}
+            fn helper() {}
+            struct Value;
+            impl Value { pub fn public() {} fn private() {} }
             const LIMIT: usize = 1;
             #[cfg(test)] mod tests { fn helper() {} pub fn fixture() {} }
             #[cfg(test)] pub fn fixture() {}
@@ -169,8 +221,8 @@ mod tests {
         assert_eq!(
             errors,
             [
-                "src/lib.rs:3:1: place externally visible functions before private helpers (newspaper order)",
-                "src/lib.rs:4:1: place externally visible functions before private helpers (newspaper order)",
+                "src/lib.rs:3:1: place externally visible items before private helpers (newspaper order)",
+                "src/lib.rs:4:1: place externally visible items before private helpers (newspaper order)",
             ]
         );
     }
@@ -189,55 +241,102 @@ mod tests {
     }
 
     #[test]
-    fn both_rules_apply_independently_in_inline_modules() {
+    fn test_section_is_last_in_inline_modules() {
         let source =
             "mod m {\nfn helper() {}\n#[cfg(test)] use a::B;\npub(in crate::m) fn run() {}\n}";
         assert_eq!(
             check(SourceScope::Production, source),
-            [
-                "src/lib.rs:4:1: move #[cfg(test)] items to the end of the module",
-                "src/lib.rs:4:1: place externally visible functions before private helpers (newspaper order)",
-            ]
+            ["src/lib.rs:4:1: move #[cfg(test)] items to the end of the module"]
         );
         assert!(check(SourceScope::Test, source).is_empty());
         assert!(check(SourceScope::Production, &format!("#![cfg(test)]\n{source}")).is_empty());
     }
 
     #[test]
-    fn type_and_constant_orders_are_independent_and_allow_paired_impls() {
+    fn declarations_and_imports_precede_the_body() {
+        for body in ["fn f() {}", "pub struct S;"] {
+            for header in ["mod m;", "extern crate dep;", "use a::B;", "pub use a::B;"] {
+                let source = format!("{body} {header}");
+                assert_eq!(check(SourceScope::Production, &source).len(), 1, "{source}");
+            }
+        }
+        assert_eq!(check(SourceScope::Production, "use a::B; mod a;").len(), 1);
+    }
+
+    #[test]
+    fn visibility_order_crosses_item_kinds() {
+        for source in [
+            "fn deserialize_spec() {} pub struct SurfaceSnapshot;",
+            "const N: u8 = 0; pub(crate) fn run() {}",
+            "static X: u8 = 1; pub(super) const N: u8 = 0;",
+            "struct S; pub union U { x: u8 }",
+            "union U { x: u8 } pub enum E {}",
+            "type T = u8; pub trait A {}",
+            "trait A {} pub type T = u8;",
+            "enum E {} pub static X: u8 = 1;",
+        ] {
+            assert_eq!(check(SourceScope::Production, source).len(), 1, "{source}");
+        }
+    }
+
+    #[test]
+    fn impls_follow_their_types_and_imported_targets_are_visible() {
         let source = r#"
-            pub struct A;
-            impl A { fn helper() {} }
-            pub(crate) static B: u8 = 1;
-            const C: u8 = 2;
-            pub enum D {}
-            impl D { pub fn entry() {} }
-            type E = A;
-            trait F {}
-            #[cfg(test)] pub struct G;
+            pub struct Surface;
+            impl Surface { fn helper() {} }
+            impl From<&Surface> for SurfaceSnapshot {}
+            struct Local;
+            impl Local { pub fn entry() {} }
+            impl Debug for &Local {}
+            trait Internal {}
+            impl Internal for Imported {}
+            fn helper() {}
+        "#;
+        assert!(check(SourceScope::Production, source).is_empty());
+        for source in [
+            "impl Local {} pub struct Surface; struct Local;",
+            "pub struct S; fn helper() {} impl self::S {}",
+            "pub struct S<T>(T); fn helper() {} impl<T> S<T> {}",
+            "mod m { pub struct S; fn helper() {} impl crate::m::S {} }",
+            "struct S; impl Trait for foreign::S {}",
+            "pub trait T {} fn helper() {} impl T for Imported {}",
+        ] {
+            assert_eq!(check(SourceScope::Production, source).len(), 1, "{source}");
+        }
+    }
+
+    #[test]
+    fn test_only_declarations_do_not_classify_production_impls() {
+        let source = r#"
+            #[cfg(not(test))] pub struct S;
+            #[cfg(not(test))] impl S {}
+            pub(in crate) fn run() {}
+            #[cfg(test)] struct S;
+            #[cfg(test)] impl S { fn helper() {} pub fn fixture() {} }
         "#;
         assert!(check(SourceScope::Production, source).is_empty());
     }
 
     #[test]
-    fn all_type_kinds_share_one_order() {
-        for private in ["struct S;", "enum E {}", "type T = u8;", "trait A {}"] {
-            let source = format!(
-                "{private} pub struct B; pub(super) enum C {{}} pub type D = B; pub(crate) trait F {{}}"
-            );
-            assert_eq!(check(SourceScope::Production, &source).len(), 4);
-        }
-    }
-
-    #[test]
-    fn constants_and_statics_share_one_order() {
+    fn macros_can_straddle_only_the_visibility_boundary() {
+        let source = r#"
+            use a::B;
+            macro_rules! make { () => {} }
+            make!();
+            pub fn run() { make!(); }
+            fn helper() {}
+            make!();
+            #[macro_export] macro_rules! exported { () => {} }
+            #[cfg(test)] mod tests {}
+        "#;
+        assert!(check(SourceScope::Production, source).is_empty());
         for source in [
-            "const A: u8 = 1; pub static B: u8 = 2;",
-            "static A: u8 = 1; pub(crate) const B: u8 = 2;",
+            "macro_rules! make { () => {} } use a::B;",
+            "make!(); mod m;",
+            "fn helper() {} make!(); pub struct S;",
+            "#[cfg(test)] mod tests {} make!();",
         ] {
-            let errors = check(SourceScope::Production, source);
-            assert_eq!(errors.len(), 1);
-            assert!(errors[0].contains("constants and statics"));
+            assert_eq!(check(SourceScope::Production, source).len(), 1, "{source}");
         }
     }
 

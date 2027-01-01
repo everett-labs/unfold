@@ -555,13 +555,6 @@ impl Expiry {
     }
 }
 
-fn carry_point(py: Python<'_>, point: unfold_core::CarryPoint) -> PyResult<Bound<'_, PyAny>> {
-    let fields = pythonize(py, &CarryPoint::from(point))?.cast_into::<PyDict>()?;
-    py.import("unfold_py._reports")?
-        .getattr("CarryPoint")?
-        .call((), Some(&fields))
-}
-
 self_cell!(
     struct ExpiryCell {
         owner: Surface,
@@ -593,8 +586,6 @@ impl InterpolatedExpiry {
     }
 }
 
-type CoreFittedExpiry<'a> = unfold_core::Expiry<'a>;
-
 impl_common_expiry_pymethods!(InterpolatedExpiry);
 
 #[pymethods]
@@ -605,3 +596,12 @@ impl InterpolatedExpiry {
         carry_point(py, self.view().carry())
     }
 }
+
+fn carry_point(py: Python<'_>, point: unfold_core::CarryPoint) -> PyResult<Bound<'_, PyAny>> {
+    let fields = pythonize(py, &CarryPoint::from(point))?.cast_into::<PyDict>()?;
+    py.import("unfold_py._reports")?
+        .getattr("CarryPoint")?
+        .call((), Some(&fields))
+}
+
+type CoreFittedExpiry<'a> = unfold_core::Expiry<'a>;

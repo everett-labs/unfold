@@ -19,8 +19,6 @@ use std::f64::consts::FRAC_1_SQRT_2;
 use std::f64::consts::LN_2;
 use std::f64::consts::PI;
 
-const INV_SQRT_2PI: f64 = 0.3989422804014327; // 1 / sqrt(2 * pi)
-
 /// Standard normal probability density function `phi(x)`.
 #[inline]
 pub(crate) fn norm_pdf(x: f64) -> f64 {
@@ -307,6 +305,8 @@ pub(crate) fn monotone_lerp(left_log: f64, right_log: f64, weight: f64) -> f64 {
         value.max(right_log)
     }
 }
+
+const INV_SQRT_2PI: f64 = 0.3989422804014327; // 1 / sqrt(2 * pi)
 
 /// Limit the one-sided quadratic estimate to preserve the end interval's shape.
 fn edge_slope(h0: f64, h1: f64, m0: f64, m1: f64) -> f64 {

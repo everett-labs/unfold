@@ -32,7 +32,7 @@ use crate::ir::chain::Row as ChainRow;
 use crate::ir::contract::OptionKind;
 use crate::ir::contract::QuoteSelection;
 use crate::ir::contract::ResolvedQuoteSelection;
-use crate::ir::prices::EuropeanCall;
+use crate::ir::prices::NormalizedCall;
 use crate::ir::prices::RawPrice;
 use crate::ir::prices::RawSpread;
 use crate::ir::spline::CallSpline;
@@ -47,6 +47,20 @@ use crate::support::error::UnfoldError;
 use crate::support::numerics::central_half;
 use crate::support::numerics::median;
 use crate::support::numerics::smoothstep;
+
+/// European-equivalent call premium in contract units.
+#[derive(Clone, Copy, PartialEq, PartialOrd)]
+pub(super) struct EuropeanCall(f64);
+
+impl EuropeanCall {
+    pub(super) fn from_normalized(call: NormalizedCall, scale: f64) -> Self {
+        Self(call.value() * scale)
+    }
+
+    pub(super) fn value(self) -> f64 {
+        self.0
+    }
+}
 
 pub(super) struct Observation {
     pub x: f64,
@@ -302,7 +316,7 @@ pub(super) fn observations(
                     }
                     let evidence = ContinuationEvidence::new(row, floor.as_ref());
                     let target = |price: RawPrice| {
-                        row.kind.pilot_call(price, scale, x).to_contract_call(scale)
+                        EuropeanCall::from_normalized(row.kind.pilot_call(price, scale, x), scale)
                     };
                     let bid = evidence.bid.map(target);
                     let ask = evidence.ask.map(target);
@@ -758,58 +772,6 @@ pub(super) struct SmoothingSample {
     pub tick: f64,
 }
 
-/// A covered bid gives no lower bound on continuation. Keep the original
-/// spread for precision and let its midpoint fade independently of the bid.
-struct ContinuationEvidence {
-    raw_bid: bool,
-    bid: Option<RawPrice>,
-    ask: Option<RawPrice>,
-    spread: Option<RawSpread>,
-    midpoint: Option<(RawPrice, f64)>,
-    noise: f64,
-}
-
-impl ContinuationEvidence {
-    fn new(row: &ChainRow, floor: Option<&ExerciseFloor>) -> Self {
-        let floor = floor.map(|f| f.value(row.kind, row.strike));
-        let spread = row.raw_spread();
-        let half = spread.map_or(0., |s| s.width() / 2.);
-        let midpoint = spread.and_then(|s| {
-            let mid = s.midpoint();
-            let confidence = floor.map_or(1., |f| {
-                let signal = (mid.value() - f).max(0.);
-                (signal / signal.hypot(row.tick.max(half))).powi(2)
-            });
-            (confidence.is_finite() && confidence > 0.).then_some((mid, confidence))
-        });
-        Self {
-            raw_bid: row.bid.is_some(),
-            bid: row.bid.filter(|b| floor.is_none_or(|f| b.value() > f)),
-            ask: row
-                .ask
-                .map(|a| floor.map_or(a, |f| RawPrice::new(a.value().max(f)))),
-            spread,
-            midpoint,
-            noise: row.tick.hypot(half),
-        }
-    }
-}
-
-// Keep time value separate until inversion: adding intrinsic to a tiny
-// OTM put and subtracting it later can leave a false zero.
-struct Sample {
-    strike: f64,
-    quote: Observation,
-    time_value: Option<f64>,
-    wing_price: Option<f64>,
-}
-
-struct ExpirySamples {
-    atm: Option<(f64, f64)>,
-    time: f64,
-    rows: Vec<Sample>,
-}
-
 pub(super) fn weights(
     rows: &[Observation],
     probe: &CallSpline,
@@ -822,7 +784,10 @@ pub(super) fn weights(
         .iter()
         .map(|o| SmoothingSample {
             x: o.x,
-            residual: o.residual(probe.normalized_call(o.x).to_contract_call(price_scale)),
+            residual: o.residual(EuropeanCall::from_normalized(
+                probe.normalized_call(o.x),
+                price_scale,
+            )),
             noise: o.noise,
             probe_noise: o.probe_noise(),
             has_spread: o.has_spread(),
@@ -1015,6 +980,58 @@ pub(super) fn weights_from_samples(
             slope: baseline + slope_exposure * restored,
         },
     )
+}
+
+/// A covered bid gives no lower bound on continuation. Keep the original
+/// spread for precision and let its midpoint fade independently of the bid.
+struct ContinuationEvidence {
+    raw_bid: bool,
+    bid: Option<RawPrice>,
+    ask: Option<RawPrice>,
+    spread: Option<RawSpread>,
+    midpoint: Option<(RawPrice, f64)>,
+    noise: f64,
+}
+
+impl ContinuationEvidence {
+    fn new(row: &ChainRow, floor: Option<&ExerciseFloor>) -> Self {
+        let floor = floor.map(|f| f.value(row.kind, row.strike));
+        let spread = row.raw_spread();
+        let half = spread.map_or(0., |s| s.width() / 2.);
+        let midpoint = spread.and_then(|s| {
+            let mid = s.midpoint();
+            let confidence = floor.map_or(1., |f| {
+                let signal = (mid.value() - f).max(0.);
+                (signal / signal.hypot(row.tick.max(half))).powi(2)
+            });
+            (confidence.is_finite() && confidence > 0.).then_some((mid, confidence))
+        });
+        Self {
+            raw_bid: row.bid.is_some(),
+            bid: row.bid.filter(|b| floor.is_none_or(|f| b.value() > f)),
+            ask: row
+                .ask
+                .map(|a| floor.map_or(a, |f| RawPrice::new(a.value().max(f)))),
+            spread,
+            midpoint,
+            noise: row.tick.hypot(half),
+        }
+    }
+}
+
+// Keep time value separate until inversion: adding intrinsic to a tiny
+// OTM put and subtracting it later can leave a false zero.
+struct Sample {
+    strike: f64,
+    quote: Observation,
+    time_value: Option<f64>,
+    wing_price: Option<f64>,
+}
+
+struct ExpirySamples {
+    atm: Option<(f64, f64)>,
+    time: f64,
+    rows: Vec<Sample>,
 }
 
 fn half_gap(a: &Observation, b: &Observation) -> f64 {

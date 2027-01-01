@@ -42,13 +42,6 @@ use crate::support::error::Result;
 use crate::support::error::UnfoldError;
 use crate::support::error::non_negative;
 
-const DEFAULT_REL_TOL: f64 = 1e-10;
-const TOL_FLOOR: f64 = 50. * f64::EPSILON;
-const RESIDUAL_ROUNDOFF: f64 = 1024. * f64::EPSILON;
-const DEFAULT_MAX_EVALUATIONS: usize = 100_000;
-const RULE_NODES: usize = 15;
-const TAIL: [(f64, f64); 4] = [(0.5, 1.), (0.25, 0.5), (0.125, 0.25), (0., 0.125)];
-
 /// Configuration for [`Distribution::expectation_with`](crate::Distribution::expectation_with).
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct ExpectationOptions<'a> {
@@ -233,6 +226,13 @@ impl Segment<'_> {
         }
     }
 }
+
+const DEFAULT_REL_TOL: f64 = 1e-10;
+const TOL_FLOOR: f64 = 50. * f64::EPSILON;
+const RESIDUAL_ROUNDOFF: f64 = 1024. * f64::EPSILON;
+const DEFAULT_MAX_EVALUATIONS: usize = 100_000;
+const RULE_NODES: usize = 15;
+const TAIL: [(f64, f64); 4] = [(0.5, 1.), (0.25, 0.5), (0.125, 0.25), (0., 0.125)];
 
 // Each map integrates a conditional law on the open unit interval. Shallow
 // powers need separate maps near the join where a price can change by orders

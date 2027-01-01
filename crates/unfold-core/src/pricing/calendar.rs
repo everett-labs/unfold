@@ -494,19 +494,6 @@ pub(crate) struct CalendarInversion {
     pub inversion: f64,
 }
 
-/// Adjacent even and odd grids reduce lattice oscillation. Each pricer
-/// builds its own tree lazily, or borrows the corresponding terminal tree.
-struct CalendarGrid<'a> {
-    even: ContractPricer<'a>,
-    odd: ContractPricer<'a>,
-}
-
-#[derive(Clone, Copy)]
-enum CalendarResolution {
-    Refined,
-    Doubled,
-}
-
 /// Compare American prices at fixed listed strikes, in contract units.
 pub(crate) fn check_american_calendar(
     surface: PricingSurface<'_>,
@@ -565,27 +552,6 @@ pub(crate) fn check_american_calendar(
     Ok(report)
 }
 
-// A deep ITM call has a narrow price interval even when its premium is
-// large. If neither full step is invertible, move halfway to the farther
-// bound. The Black inverse also rejects prices indistinguishable from a bound.
-fn calendar_step(call: f64, scale: f64, x: f64, maturity: f64, gap: f64) -> Option<(f64, f64)> {
-    let lower = scale * OptionKind::Call.intrinsic(1., x);
-    let farther = if scale - call >= call - lower {
-        scale
-    } else {
-        lower
-    };
-    [call + gap, call - gap, call.midpoint(farther)]
-        .into_iter()
-        .find_map(|trial| {
-            if !(lower < trial && trial < scale) || trial == call {
-                return None;
-            }
-            let sigma = usable_iv(x, NormalizedCall::new(trial / scale), maturity)?;
-            Some((trial - call, sigma))
-        })
-}
-
 impl AmericanCalendarCheck {
     fn check_pair(
         &mut self,
@@ -635,6 +601,40 @@ impl AmericanCalendarCheck {
         }
         Ok(())
     }
+}
+
+/// Adjacent even and odd grids reduce lattice oscillation. Each pricer
+/// builds its own tree lazily, or borrows the corresponding terminal tree.
+struct CalendarGrid<'a> {
+    even: ContractPricer<'a>,
+    odd: ContractPricer<'a>,
+}
+
+#[derive(Clone, Copy)]
+enum CalendarResolution {
+    Refined,
+    Doubled,
+}
+
+// A deep ITM call has a narrow price interval even when its premium is
+// large. If neither full step is invertible, move halfway to the farther
+// bound. The Black inverse also rejects prices indistinguishable from a bound.
+fn calendar_step(call: f64, scale: f64, x: f64, maturity: f64, gap: f64) -> Option<(f64, f64)> {
+    let lower = scale * OptionKind::Call.intrinsic(1., x);
+    let farther = if scale - call >= call - lower {
+        scale
+    } else {
+        lower
+    };
+    [call + gap, call - gap, call.midpoint(farther)]
+        .into_iter()
+        .find_map(|trial| {
+            if !(lower < trial && trial < scale) || trial == call {
+                return None;
+            }
+            let sigma = usable_iv(x, NormalizedCall::new(trial / scale), maturity)?;
+            Some((trial - call, sigma))
+        })
 }
 
 #[cfg(test)]

@@ -14,7 +14,10 @@
 
 use crate::ir::carry::Carry;
 use crate::ir::carry::CarrySource;
+use crate::ir::carry::ExercisePlateau;
 use crate::ir::carry::ForwardCurve;
+use crate::ir::carry::Publication;
+use crate::ir::carry::linear_curve;
 use crate::ir::chain::PreparedChain;
 use crate::ir::contract::ContractSpec;
 use crate::parity::CarryConfig;
@@ -23,9 +26,6 @@ use crate::parity::joint::fit;
 use crate::parity::pairs::ForwardReference;
 use crate::parity::pairs::ParityData;
 use crate::parity::pairs::collect_with;
-use crate::parity::screen::ExercisePlateau;
-use crate::prepare::Publication;
-use crate::prepare::linear_curve;
 use crate::support::error::Result;
 use crate::support::error::UnfoldError;
 
@@ -213,7 +213,7 @@ mod tests {
     use crate::PremiumStyle::Upfront;
     use crate::Quote;
     use crate::calibrate::trial_carry;
-    use crate::prepare::carry_caps;
+    use crate::ir::carry::carry_caps;
     use crate::pricing::american::tree_dividends;
     use crate::pricing::american::tree_schedule;
     use crate::query::carry::interpolate_with;

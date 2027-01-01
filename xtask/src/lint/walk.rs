@@ -55,6 +55,18 @@ use crate::lint::Rule;
 use crate::lint::SourceScope;
 use crate::lint::tokens::normalize_ident;
 
+// References preserve locality. A local type nested in Vec<Local> does not
+// make Vec local, nor does an associated type inherit its owner's locality.
+pub(super) fn nominal_path(ty: &Type) -> Option<&Path> {
+    match ty {
+        Type::Reference(r) => nominal_path(&r.elem),
+        Type::Group(g) => nominal_path(&g.elem),
+        Type::Paren(p) => nominal_path(&p.elem),
+        Type::Path(p) if p.qself.is_none() => Some(&p.path),
+        _ => None,
+    }
+}
+
 pub(super) struct WalkInput<'a> {
     pub crate_name: &'a str,
     pub scope: SourceScope,
@@ -84,6 +96,33 @@ pub(super) fn walk_file(file: &File, input: WalkInput<'_>, diagnostics: &mut Dia
         diagnostics,
     }
     .visit_file(file);
+}
+
+macro_rules! enum_attrs {
+    ($value:expr, $enum:ident :: { $($variant:ident),+ $(,)? }) => {
+        match $value {
+            $($enum::$variant(inner) => Some(inner.attrs.as_slice()),)+
+            _ => None,
+        }
+    };
+}
+
+pub(super) fn item_attrs(item: &Item) -> &[Attribute] {
+    enum_attrs!(item, Item::{
+        Const, Enum, ExternCrate, Fn, ForeignMod, Impl, Macro, Mod, Static, Struct, Trait,
+        TraitAlias, Type, Union, Use,
+    })
+    .unwrap_or_default()
+}
+
+// Only a required `test` predicate excludes an AST node from production builds.
+pub(super) fn is_test_only(attrs: &[Attribute]) -> bool {
+    attrs.iter().any(|attr| {
+        attr.path().is_ident("cfg")
+            && attr
+                .parse_args::<Meta>()
+                .is_ok_and(|meta| requires_test(&meta))
+    })
 }
 
 struct AstWalker<'a, 'b> {
@@ -157,33 +196,6 @@ impl AstWalker<'_, '_> {
     fn check_verbatim_tokens(&mut self, tokens: &proc_macro2::TokenStream) {
         self.dispatch(|rule, ctx, diagnostics| rule.check_verbatim(tokens, ctx, diagnostics));
     }
-}
-
-macro_rules! enum_attrs {
-    ($value:expr, $enum:ident :: { $($variant:ident),+ $(,)? }) => {
-        match $value {
-            $($enum::$variant(inner) => Some(inner.attrs.as_slice()),)+
-            _ => None,
-        }
-    };
-}
-
-pub(super) fn item_attrs(item: &Item) -> &[Attribute] {
-    enum_attrs!(item, Item::{
-        Const, Enum, ExternCrate, Fn, ForeignMod, Impl, Macro, Mod, Static, Struct, Trait,
-        TraitAlias, Type, Union, Use,
-    })
-    .unwrap_or_default()
-}
-
-// Only a required `test` predicate excludes an AST node from production builds.
-pub(super) fn is_test_only(attrs: &[Attribute]) -> bool {
-    attrs.iter().any(|attr| {
-        attr.path().is_ident("cfg")
-            && attr
-                .parse_args::<Meta>()
-                .is_ok_and(|meta| requires_test(&meta))
-    })
 }
 
 macro_rules! visit_cfg_nodes {

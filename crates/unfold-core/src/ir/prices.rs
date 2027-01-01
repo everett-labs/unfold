@@ -15,19 +15,6 @@
 //! Contract prices and normalized call coordinates for calibration.
 
 #[derive(Clone, Copy)]
-pub(crate) struct ExercisePremium(f64);
-
-impl ExercisePremium {
-    pub(crate) fn new(value: f64) -> Self {
-        Self(value)
-    }
-
-    pub(crate) fn value(self) -> f64 {
-        self.0
-    }
-}
-
-#[derive(Clone, Copy)]
 pub(crate) struct RawPrice(f64);
 
 impl RawPrice {
@@ -55,24 +42,11 @@ impl RawSpread {
         RawPrice(0.5 * (self.bid.value() + self.ask.value()))
     }
 
-    pub(crate) fn minus(self, other: Self) -> PriceDifference {
-        PriceDifference {
-            bid: self.bid.value() - other.ask.value(),
-            ask: self.ask.value() - other.bid.value(),
-        }
-    }
-}
-
-/// All feasible differences between two same-stage spreads, in contract units.
-#[derive(Clone, Copy)]
-pub(crate) struct PriceDifference {
-    pub bid: f64,
-    pub ask: f64,
-}
-
-impl PriceDifference {
-    pub(crate) fn width(self) -> f64 {
-        self.ask - self.bid
+    pub(crate) fn difference_bounds(self, other: Self) -> (f64, f64) {
+        (
+            self.bid.value() - other.ask.value(),
+            self.ask.value() - other.bid.value(),
+        )
     }
 }
 
@@ -84,20 +58,6 @@ impl NormalizedCall {
         Self(value)
     }
 
-    pub(crate) fn to_contract_call(self, scale: f64) -> EuropeanCall {
-        EuropeanCall(self.0 * scale)
-    }
-
-    pub(crate) fn value(self) -> f64 {
-        self.0
-    }
-}
-
-/// European-equivalent call premium in contract units.
-#[derive(Clone, Copy, PartialEq, PartialOrd)]
-pub(crate) struct EuropeanCall(f64);
-
-impl EuropeanCall {
     pub(crate) fn value(self) -> f64 {
         self.0
     }

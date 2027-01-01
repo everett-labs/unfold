@@ -425,60 +425,6 @@ impl<'a> Contraction<'a> {
     }
 }
 
-// Integrate the bounded part of the right wing directly. For short intervals
-// keep the width separate, even when lambda * width is subnormal. For long
-// intervals use exponential coordinates to resolve mass close to the join.
-fn bounded_exponential_moment(
-    width: f64,
-    lambda: f64,
-    call: f64,
-    m: f64,
-    total: f64,
-    value: impl Fn(f64) -> f64,
-) -> Result<f64> {
-    let decay = lambda * width;
-    if decay < 0.5 {
-        let mean = integrate(|u| value(u * width) * (-decay * u).exp())?;
-        return Ok(scaled_product(
-            &[m, call, lambda, lambda, width, mean],
-            &[total],
-        ));
-    }
-
-    let mean = exponential(decay, 1., |t| value(t / lambda))?;
-    let mass = -(-decay).exp_m1();
-    Ok(scaled_product(&[m, call, lambda, mass, mean], &[total]))
-}
-
-// Log of E[(1 + T/u)^s] for T ~ Exp(1), u = lambda*z and 0 < s < 1.
-fn log_exponential_moment(log_u: f64, s: f64) -> Result<f64> {
-    if log_u <= 0. {
-        // I = u^(-s) exp(u) Gamma(1+s, u). Subtract the alternating
-        // lower-gamma series where the upper gamma stays bounded away from zero.
-        let u = log_u.exp();
-        let a = 1. + s;
-        let mut series = 1. / a;
-        let mut term = 1.;
-        // The first omitted term is at most 1 / (19! * 20).
-        for n in 1..=18 {
-            let n = f64::from(n);
-            term *= -u / n;
-            series += term / (a + n);
-        }
-        let upper = libm::tgamma(a) - u.powf(a) * series;
-        return Ok(-s * log_u + (u.exp() * upper).ln());
-    }
-
-    // Integrate I - 1 to retain small corrections. Once 1/u is below
-    // machine precision the next term is negligible relative to s/u.
-    let inv_u = (-log_u).exp();
-    if inv_u <= f64::EPSILON {
-        return Ok((s * inv_u).ln_1p());
-    }
-
-    exponential(f64::INFINITY, 1., |t| (s * (t * inv_u).ln_1p()).exp_m1()).map(f64::ln_1p)
-}
-
 impl<'a> Mixture<'a> {
     fn distribution_components(self) -> impl Iterator<Item = (f64, ExpiryView<'a>)> {
         self.components().filter(|(w, _)| *w > 0.)
@@ -1013,208 +959,6 @@ impl<'a> DistributionView<'a> {
     }
 }
 
-// Keep the caller's coordinate until the curve actually needs a ratio.
-// Two different log returns can project to the same ratio, even zero.
-#[derive(Clone, Copy, Debug)]
-enum Point {
-    Ratio(Ratio),
-    Log(f64),
-}
-
-impl From<Ratio> for Point {
-    fn from(x: Ratio) -> Self {
-        Self::Ratio(x)
-    }
-}
-
-impl Point {
-    fn ratio(self) -> Ratio {
-        match self {
-            Self::Ratio(x) => x,
-            Self::Log(y) => Ratio(y.exp()),
-        }
-    }
-
-    fn log(self) -> f64 {
-        match self {
-            Self::Ratio(x) if x.0 <= 0. => f64::NEG_INFINITY,
-            Self::Ratio(x) => x.0.ln(),
-            Self::Log(y) => y,
-        }
-    }
-
-    fn before(self, other: Self) -> bool {
-        match (self, other) {
-            (Self::Ratio(a), Self::Ratio(b)) => a < b,
-            _ => self.log() < other.log(),
-        }
-    }
-
-    // Quantile brackets contain finite log returns or positive finite
-    // ratios. Only the latter have the same ordering as their bit patterns.
-    fn midpoint(self, high: Self) -> Option<Self> {
-        if !self.before(high) {
-            return None;
-        }
-        let mid = match (self, high) {
-            (Self::Ratio(a), Self::Ratio(b)) => {
-                let bits = a.0.to_bits().midpoint(b.0.to_bits());
-                Self::Ratio(Ratio(f64::from_bits(bits)))
-            }
-            _ => Self::Log(self.log().midpoint(high.log())),
-        };
-        (self.before(mid) && mid.before(high)).then_some(mid)
-    }
-
-    fn is_nan(self) -> bool {
-        match self {
-            Self::Ratio(x) => x.0.is_nan(),
-            Self::Log(y) => y.is_nan(),
-        }
-    }
-}
-
-#[derive(Clone, Copy, Debug)]
-struct Endpoint {
-    ratio: Ratio,
-    coordinate: Coordinate,
-    value: f64,
-    // A tighter input can be included while its ratio is already excluded.
-    exclude_projection: bool,
-}
-
-impl Endpoint {
-    fn point(self) -> Point {
-        match self.coordinate {
-            Coordinate::LogMoneyness => Point::Log(self.value),
-            _ => Point::Ratio(self.ratio),
-        }
-    }
-
-    fn display(self, view: &DistributionView) -> f64 {
-        if self.coordinate == view.coordinate {
-            self.value
-        } else {
-            Root::Ratio(self.ratio).output(view.coordinate, view.source.forward())
-        }
-    }
-}
-
-#[derive(Clone, Copy, Debug)]
-struct Condition {
-    low: Bound<Endpoint>,
-    high: Bound<Endpoint>,
-    mass: f64,
-}
-
-impl Condition {
-    fn low(self) -> Point {
-        match self.low {
-            Included(x) | Excluded(x) => x.point(),
-            Unbounded => Point::Ratio(Ratio::ZERO),
-        }
-    }
-
-    fn high(self) -> Point {
-        match self.high {
-            Included(x) | Excluded(x) => x.point(),
-            Unbounded => Point::Ratio(Ratio::INFINITY),
-        }
-    }
-
-    fn endpoints(self) -> impl DoubleEndedIterator<Item = Endpoint> {
-        [self.low, self.high]
-            .into_iter()
-            .filter_map(|bound| match bound {
-                Included(x) | Excluded(x) => Some(x),
-                Unbounded => None,
-            })
-    }
-}
-
-// Log returns require x f(x) and sticky gamma requires x² f(x).
-#[derive(Clone, Copy)]
-enum DensityWeight {
-    Unit,
-    Ratio,
-    SquaredRatio,
-}
-
-#[derive(Clone, Copy)]
-enum Domain<'a> {
-    Displayed,
-    Spline(Contraction<'a>),
-}
-
-#[derive(Clone, Copy)]
-struct Segment<'a> {
-    piece: Piece,
-    domain: Domain<'a>,
-}
-
-impl Segment<'_> {
-    fn displayed(piece: Piece) -> Self {
-        Self {
-            piece,
-            domain: Domain::Displayed,
-        }
-    }
-}
-
-enum ContractedPoint {
-    Spline(Ratio),
-    // Option side, log tail mass, log density.
-    Wing(OptionKind, f64, f64),
-    Invalid(f64),
-}
-
-#[derive(Clone, Copy)]
-struct ComponentScale {
-    weight: f64,
-    total: f64,
-    valid: bool,
-}
-
-impl ComponentScale {
-    fn raw(weight: f64) -> Self {
-        Self {
-            weight,
-            total: 1.,
-            valid: true,
-        }
-    }
-
-    fn blended(weight: f64, expiry: ExpiryView<'_>) -> Self {
-        let cumulative = expiry.cumulative();
-        Self {
-            weight,
-            total: cumulative.total,
-            valid: cumulative.valid,
-        }
-    }
-
-    fn checked(self) -> Result<Self> {
-        if !self.valid || !self.total.is_finite() || self.total <= 0. {
-            bail!(UnfoldError::solver_failure("invalid distribution mass"));
-        }
-        Ok(self)
-    }
-
-    fn weighted(self, value: f64) -> Option<f64> {
-        // Match the CDF's order: one ULP can move a quantile across a gap.
-        let weighted = self.weight * (value / self.total);
-        (weighted.is_normal() || value == 0.).then_some(weighted)
-    }
-
-    fn apply(self, value: f64, mass: f64) -> f64 {
-        if let Some(weighted) = self.weighted(value) {
-            weighted / mass
-        } else {
-            scaled_product(&[self.weight, value], &[self.total, mass])
-        }
-    }
-}
-
 impl<'a> ExpiryView<'a> {
     pub(crate) fn checked_total_mass(self) -> Result<f64> {
         self.pieces(Ratio::ZERO, Ratio::INFINITY)
@@ -1468,6 +1212,311 @@ impl<'a> ExpiryView<'a> {
     }
 }
 
+impl Cumulative {
+    fn new(expiry: ExpiryView<'_>) -> Self {
+        let len = expiry.surface.curve(expiry.index).breaks().len();
+        let mut nodes = vec![Tails::default(); len];
+        let mut total = 0.;
+        let mut valid = true;
+        // The final right wing contributes to the total but has no following knot.
+        for (i, piece) in expiry.pieces(Ratio::ZERO, Ratio::INFINITY).enumerate() {
+            total += piece.checked_mass().unwrap_or_else(|_| {
+                valid = false;
+                piece.mass()
+            });
+            if let Some(node) = nodes.get_mut(i) {
+                node.below = total;
+            }
+        }
+        let mut above = 0.;
+        for (node, piece) in nodes
+            .iter_mut()
+            .rev()
+            .zip(expiry.pieces(Ratio::ZERO, Ratio::INFINITY).rev())
+        {
+            above += piece.mass();
+            node.above = above;
+        }
+        for node in &mut nodes {
+            node.below = (node.below / total).min(1.0);
+            node.above = (node.above / total).min(1.0);
+        }
+        Self {
+            nodes,
+            total,
+            valid,
+        }
+    }
+}
+
+impl Ratio {
+    fn log_relative_to(self, end: Ratio, log_b: f64) -> f64 {
+        let (a, b) = (self.0, end.0);
+        // Use the local difference only when b retains the full log boundary.
+        if a >= 0.5 * b && log_b == b.ln() {
+            ((a - b) / b).ln_1p()
+        } else {
+            a.ln() - log_b
+        }
+    }
+}
+
+// Integrate the bounded part of the right wing directly. For short intervals
+// keep the width separate, even when lambda * width is subnormal. For long
+// intervals use exponential coordinates to resolve mass close to the join.
+fn bounded_exponential_moment(
+    width: f64,
+    lambda: f64,
+    call: f64,
+    m: f64,
+    total: f64,
+    value: impl Fn(f64) -> f64,
+) -> Result<f64> {
+    let decay = lambda * width;
+    if decay < 0.5 {
+        let mean = integrate(|u| value(u * width) * (-decay * u).exp())?;
+        return Ok(scaled_product(
+            &[m, call, lambda, lambda, width, mean],
+            &[total],
+        ));
+    }
+
+    let mean = exponential(decay, 1., |t| value(t / lambda))?;
+    let mass = -(-decay).exp_m1();
+    Ok(scaled_product(&[m, call, lambda, mass, mean], &[total]))
+}
+
+// Log of E[(1 + T/u)^s] for T ~ Exp(1), u = lambda*z and 0 < s < 1.
+fn log_exponential_moment(log_u: f64, s: f64) -> Result<f64> {
+    if log_u <= 0. {
+        // I = u^(-s) exp(u) Gamma(1+s, u). Subtract the alternating
+        // lower-gamma series where the upper gamma stays bounded away from zero.
+        let u = log_u.exp();
+        let a = 1. + s;
+        let mut series = 1. / a;
+        let mut term = 1.;
+        // The first omitted term is at most 1 / (19! * 20).
+        for n in 1..=18 {
+            let n = f64::from(n);
+            term *= -u / n;
+            series += term / (a + n);
+        }
+        let upper = libm::tgamma(a) - u.powf(a) * series;
+        return Ok(-s * log_u + (u.exp() * upper).ln());
+    }
+
+    // Integrate I - 1 to retain small corrections. Once 1/u is below
+    // machine precision the next term is negligible relative to s/u.
+    let inv_u = (-log_u).exp();
+    if inv_u <= f64::EPSILON {
+        return Ok((s * inv_u).ln_1p());
+    }
+
+    exponential(f64::INFINITY, 1., |t| (s * (t * inv_u).ln_1p()).exp_m1()).map(f64::ln_1p)
+}
+
+// Keep the caller's coordinate until the curve actually needs a ratio.
+// Two different log returns can project to the same ratio, even zero.
+#[derive(Clone, Copy, Debug)]
+enum Point {
+    Ratio(Ratio),
+    Log(f64),
+}
+
+impl From<Ratio> for Point {
+    fn from(x: Ratio) -> Self {
+        Self::Ratio(x)
+    }
+}
+
+impl Point {
+    fn ratio(self) -> Ratio {
+        match self {
+            Self::Ratio(x) => x,
+            Self::Log(y) => Ratio(y.exp()),
+        }
+    }
+
+    fn log(self) -> f64 {
+        match self {
+            Self::Ratio(x) if x.0 <= 0. => f64::NEG_INFINITY,
+            Self::Ratio(x) => x.0.ln(),
+            Self::Log(y) => y,
+        }
+    }
+
+    fn before(self, other: Self) -> bool {
+        match (self, other) {
+            (Self::Ratio(a), Self::Ratio(b)) => a < b,
+            _ => self.log() < other.log(),
+        }
+    }
+
+    // Quantile brackets contain finite log returns or positive finite
+    // ratios. Only the latter have the same ordering as their bit patterns.
+    fn midpoint(self, high: Self) -> Option<Self> {
+        if !self.before(high) {
+            return None;
+        }
+        let mid = match (self, high) {
+            (Self::Ratio(a), Self::Ratio(b)) => {
+                let bits = a.0.to_bits().midpoint(b.0.to_bits());
+                Self::Ratio(Ratio(f64::from_bits(bits)))
+            }
+            _ => Self::Log(self.log().midpoint(high.log())),
+        };
+        (self.before(mid) && mid.before(high)).then_some(mid)
+    }
+
+    fn is_nan(self) -> bool {
+        match self {
+            Self::Ratio(x) => x.0.is_nan(),
+            Self::Log(y) => y.is_nan(),
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+struct Endpoint {
+    ratio: Ratio,
+    coordinate: Coordinate,
+    value: f64,
+    // A tighter input can be included while its ratio is already excluded.
+    exclude_projection: bool,
+}
+
+impl Endpoint {
+    fn point(self) -> Point {
+        match self.coordinate {
+            Coordinate::LogMoneyness => Point::Log(self.value),
+            _ => Point::Ratio(self.ratio),
+        }
+    }
+
+    fn display(self, view: &DistributionView) -> f64 {
+        if self.coordinate == view.coordinate {
+            self.value
+        } else {
+            Root::Ratio(self.ratio).output(view.coordinate, view.source.forward())
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+struct Condition {
+    low: Bound<Endpoint>,
+    high: Bound<Endpoint>,
+    mass: f64,
+}
+
+impl Condition {
+    fn low(self) -> Point {
+        match self.low {
+            Included(x) | Excluded(x) => x.point(),
+            Unbounded => Point::Ratio(Ratio::ZERO),
+        }
+    }
+
+    fn high(self) -> Point {
+        match self.high {
+            Included(x) | Excluded(x) => x.point(),
+            Unbounded => Point::Ratio(Ratio::INFINITY),
+        }
+    }
+
+    fn endpoints(self) -> impl DoubleEndedIterator<Item = Endpoint> {
+        [self.low, self.high]
+            .into_iter()
+            .filter_map(|bound| match bound {
+                Included(x) | Excluded(x) => Some(x),
+                Unbounded => None,
+            })
+    }
+}
+
+// Log returns require x f(x) and sticky gamma requires x² f(x).
+#[derive(Clone, Copy)]
+enum DensityWeight {
+    Unit,
+    Ratio,
+    SquaredRatio,
+}
+
+#[derive(Clone, Copy)]
+enum Domain<'a> {
+    Displayed,
+    Spline(Contraction<'a>),
+}
+
+#[derive(Clone, Copy)]
+struct Segment<'a> {
+    piece: Piece,
+    domain: Domain<'a>,
+}
+
+impl Segment<'_> {
+    fn displayed(piece: Piece) -> Self {
+        Self {
+            piece,
+            domain: Domain::Displayed,
+        }
+    }
+}
+
+enum ContractedPoint {
+    Spline(Ratio),
+    // Option side, log tail mass, log density.
+    Wing(OptionKind, f64, f64),
+    Invalid(f64),
+}
+
+#[derive(Clone, Copy)]
+struct ComponentScale {
+    weight: f64,
+    total: f64,
+    valid: bool,
+}
+
+impl ComponentScale {
+    fn raw(weight: f64) -> Self {
+        Self {
+            weight,
+            total: 1.,
+            valid: true,
+        }
+    }
+
+    fn blended(weight: f64, expiry: ExpiryView<'_>) -> Self {
+        let cumulative = expiry.cumulative();
+        Self {
+            weight,
+            total: cumulative.total,
+            valid: cumulative.valid,
+        }
+    }
+
+    fn checked(self) -> Result<Self> {
+        if !self.valid || !self.total.is_finite() || self.total <= 0. {
+            bail!(UnfoldError::solver_failure("invalid distribution mass"));
+        }
+        Ok(self)
+    }
+
+    fn weighted(self, value: f64) -> Option<f64> {
+        // Match the CDF's order: one ULP can move a quantile across a gap.
+        let weighted = self.weight * (value / self.total);
+        (weighted.is_normal() || value == 0.).then_some(weighted)
+    }
+
+    fn apply(self, value: f64, mass: f64) -> f64 {
+        if let Some(weighted) = self.weighted(value) {
+            weighted / mass
+        } else {
+            scaled_product(&[self.weight, value], &[self.total, mass])
+        }
+    }
+}
+
 /// On each cubic interval the second derivative interpolates its two
 /// endpoint values linearly. Use the same endpoints for every query.
 struct LinearDensity {
@@ -1532,43 +1581,6 @@ fn linear_quantile(l: f64, r: f64, p: f64) -> f64 {
     }
 }
 
-impl Cumulative {
-    fn new(expiry: ExpiryView<'_>) -> Self {
-        let len = expiry.surface.curve(expiry.index).breaks().len();
-        let mut nodes = vec![Tails::default(); len];
-        let mut total = 0.;
-        let mut valid = true;
-        // The final right wing contributes to the total but has no following knot.
-        for (i, piece) in expiry.pieces(Ratio::ZERO, Ratio::INFINITY).enumerate() {
-            total += piece.checked_mass().unwrap_or_else(|_| {
-                valid = false;
-                piece.mass()
-            });
-            if let Some(node) = nodes.get_mut(i) {
-                node.below = total;
-            }
-        }
-        let mut above = 0.;
-        for (node, piece) in nodes
-            .iter_mut()
-            .rev()
-            .zip(expiry.pieces(Ratio::ZERO, Ratio::INFINITY).rev())
-        {
-            above += piece.mass();
-            node.above = above;
-        }
-        for node in &mut nodes {
-            node.below = (node.below / total).min(1.0);
-            node.above = (node.above / total).min(1.0);
-        }
-        Self {
-            nodes,
-            total,
-            valid,
-        }
-    }
-}
-
 // Wing weights are the mass from the near endpoint out to zero or infinity.
 #[derive(Clone, Copy)]
 enum Shape {
@@ -1604,18 +1616,6 @@ impl Piece {
             Shape::Line(l, r) => (b - a) * 0.5 * (l + r),
             Shape::Power(k, w, _, width) => -w * (-k * width).exp_m1(),
             Shape::Exponential(k, w) => -w * (k * (a - b)).exp_m1(),
-        }
-    }
-}
-
-impl Ratio {
-    fn log_relative_to(self, end: Ratio, log_b: f64) -> f64 {
-        let (a, b) = (self.0, end.0);
-        // Use the local difference only when b retains the full log boundary.
-        if a >= 0.5 * b && log_b == b.ln() {
-            ((a - b) / b).ln_1p()
-        } else {
-            a.ln() - log_b
         }
     }
 }

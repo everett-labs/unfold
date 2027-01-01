@@ -35,21 +35,6 @@ pub(crate) struct Moments {
     excess_kurtosis: Option<f64>,
 }
 
-fn grid(values: &Bound<'_, PyAny>, name: &str) -> PyResult<Vec<f64>> {
-    if let Some(ndim) = values.getattr_opt("ndim")? {
-        if !ndim.eq(1)? {
-            return Err(PyTypeError::new_err(format!(
-                "{name} must be one-dimensional"
-            )));
-        }
-    }
-
-    rows(values, name)?
-        .enumerate()
-        .map(|(i, row)| number(&row?, &format!("{name}[{i}]")))
-        .collect()
-}
-
 #[derive(Clone)]
 pub(crate) enum Source {
     Fitted(Expiry),
@@ -209,4 +194,20 @@ impl Distribution {
         Ok(self.view().quantiles(&grid(probs, "probs")?))
     }
 }
+
+fn grid(values: &Bound<'_, PyAny>, name: &str) -> PyResult<Vec<f64>> {
+    if let Some(ndim) = values.getattr_opt("ndim")? {
+        if !ndim.eq(1)? {
+            return Err(PyTypeError::new_err(format!(
+                "{name} must be one-dimensional"
+            )));
+        }
+    }
+
+    rows(values, name)?
+        .enumerate()
+        .map(|(i, row)| number(&row?, &format!("{name}[{i}]")))
+        .collect()
+}
+
 type CoreDistribution<'a> = unfold_core::Distribution<'a>;

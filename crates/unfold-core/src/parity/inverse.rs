@@ -21,6 +21,7 @@ use crate::ir::carry::ForwardCurve;
 use crate::ir::carry::fill_missing_forwards;
 use crate::ir::chain::PreparedChain;
 use crate::ir::chain::StrikePair;
+use crate::parity::pairs::PriceDifference;
 use crate::support::error::Result;
 use crate::support::numerics::median;
 
@@ -75,7 +76,7 @@ impl Bound {
     fn from_pair(chain: &PreparedChain<'_>, pair: StrikePair) -> Option<Self> {
         let call = chain.rows[pair.call].raw_spread()?;
         let put = chain.rows[pair.put].raw_spread()?;
-        let difference = call.minus(put);
+        let difference = PriceDifference::between(call, put);
         let lower = ((1.0 - difference.ask) / pair.strike).max(1e-12);
         let upper = (1.0 - difference.bid) / pair.strike;
         if upper <= 0.0 {

@@ -16,6 +16,20 @@
 //! workspace's `Cargo.toml` lint tables and `unfold-core`'s crate-level
 //! `#![cfg_attr(not(test), deny(...))]` production guards.
 
+use std::collections::BTreeMap;
+use std::collections::BTreeSet;
+use std::fs;
+use std::io;
+use std::path::Path;
+use std::process;
+
+use syn::AttrStyle;
+use syn::Meta;
+use syn::Token;
+use syn::punctuated::Punctuated;
+
+use crate::ROOT;
+
 pub(super) fn check() -> io::Result<()> {
     let root = Path::new(ROOT);
     let mut errors = Vec::new();
@@ -30,20 +44,6 @@ pub(super) fn check() -> io::Result<()> {
     println!("Lint config checks passed");
     Ok(())
 }
-
-use std::collections::BTreeMap;
-use std::collections::BTreeSet;
-use std::fs;
-use std::io;
-use std::path::Path;
-use std::process;
-
-use syn::AttrStyle;
-use syn::Meta;
-use syn::Token;
-use syn::punctuated::Punctuated;
-
-use crate::ROOT;
 
 const CORE_LIB: &str = "crates/unfold-core/src/lib.rs";
 

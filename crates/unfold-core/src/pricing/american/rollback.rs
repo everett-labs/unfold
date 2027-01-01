@@ -16,8 +16,8 @@
 //! analytic. Earlier intervals compare continuation with available exercise.
 
 use crate::ir::contract::OptionKind;
-use crate::ir::prices::ExercisePremium;
 use crate::pricing::american::ExerciseFloor;
+use crate::pricing::american::ExercisePremium;
 use crate::pricing::american::ExerciseTree;
 use crate::pricing::american::grid::ExerciseEvent;
 use crate::pricing::american::grid::FINE;
@@ -46,7 +46,7 @@ pub(crate) struct TreePrices {
 
 impl TreePrices {
     pub(crate) fn premium(&self) -> ExercisePremium {
-        ExercisePremium::new((self.american - self.european).max(0.0))
+        ExercisePremium((self.american - self.european).max(0.0))
     }
 
     /// Correct the lattice's European pricing error. Taper the correction
@@ -142,51 +142,6 @@ impl ExerciseEvent {
             OptionKind::Put => self.pv_after,
         }
     }
-}
-
-// Average max(g,0) for a linear exercise gap g with a symmetric
-// triangular kernel. Half the harmonic mean of opposing gaps gives
-// the half-cell change for a centred crossing and limits steep slopes.
-// Without a bracket (including at the root) keep the exact decision.
-fn exercise(values: &mut [f64], gaps: &[f64]) {
-    for j in 0..values.len() {
-        let g = gaps[j];
-        values[j] += g.max(0.0);
-        if j == 0 || j + 1 == values.len() || gaps[j - 1] * gaps[j + 1] >= 0.0 {
-            continue;
-        }
-        let a = gaps[j - 1].abs();
-        let b = gaps[j + 1].abs();
-        let width = a.min(b) / (1.0 + a.min(b) / a.max(b));
-        let overlap = width - g.abs();
-        if overlap > 0.0 {
-            values[j] += overlap * (overlap / width).powi(2) / 6.0;
-        }
-    }
-}
-
-// The fine nodes at the join are spaced by r in spot, the coarse nodes by
-// r². Cubic Lagrange interpolation in spot reproduces affine payoffs. Limit
-// the midpoint by monotonicity and the convex secant, using a guard on each
-// end so even the outermost intervals have a full stencil.
-fn refine(v: &mut [f64], r: f64) {
-    let r2 = r * r;
-    let d = (r + 1.0).powi(3) * (r2 + 1.0);
-    let w = (r2 + r + 1.0).powi(2) / d;
-    let z = 1.0 / (d * (r2 - r + 1.0));
-    let mut fine = [0.0; FINE + 1];
-    for j in 0..=FINE / 2 {
-        fine[2 * j] = v[j + 1];
-        if j < FINE / 2 {
-            let l = v[j + 1];
-            let h = v[j + 2];
-            let raw = w * (r2 * l + h / r) - z * (r.powi(8) * v[j] + v[j + 3] / r);
-            let hi = (r * l + h) / (r + 1.0);
-            fine[2 * j + 1] = raw.max(l.min(h)).min(hi);
-        }
-    }
-
-    v[..=FINE].copy_from_slice(&fine);
 }
 
 impl TerminalKnot {
@@ -380,6 +335,51 @@ impl Lattice {
             european: european[0],
         }
     }
+}
+
+// Average max(g,0) for a linear exercise gap g with a symmetric
+// triangular kernel. Half the harmonic mean of opposing gaps gives
+// the half-cell change for a centred crossing and limits steep slopes.
+// Without a bracket (including at the root) keep the exact decision.
+fn exercise(values: &mut [f64], gaps: &[f64]) {
+    for j in 0..values.len() {
+        let g = gaps[j];
+        values[j] += g.max(0.0);
+        if j == 0 || j + 1 == values.len() || gaps[j - 1] * gaps[j + 1] >= 0.0 {
+            continue;
+        }
+        let a = gaps[j - 1].abs();
+        let b = gaps[j + 1].abs();
+        let width = a.min(b) / (1.0 + a.min(b) / a.max(b));
+        let overlap = width - g.abs();
+        if overlap > 0.0 {
+            values[j] += overlap * (overlap / width).powi(2) / 6.0;
+        }
+    }
+}
+
+// The fine nodes at the join are spaced by r in spot, the coarse nodes by
+// r². Cubic Lagrange interpolation in spot reproduces affine payoffs. Limit
+// the midpoint by monotonicity and the convex secant, using a guard on each
+// end so even the outermost intervals have a full stencil.
+fn refine(v: &mut [f64], r: f64) {
+    let r2 = r * r;
+    let d = (r + 1.0).powi(3) * (r2 + 1.0);
+    let w = (r2 + r + 1.0).powi(2) / d;
+    let z = 1.0 / (d * (r2 - r + 1.0));
+    let mut fine = [0.0; FINE + 1];
+    for j in 0..=FINE / 2 {
+        fine[2 * j] = v[j + 1];
+        if j < FINE / 2 {
+            let l = v[j + 1];
+            let h = v[j + 2];
+            let raw = w * (r2 * l + h / r) - z * (r.powi(8) * v[j] + v[j + 3] / r);
+            let hi = (r * l + h) / (r + 1.0);
+            fine[2 * j + 1] = raw.max(l.min(h)).min(hi);
+        }
+    }
+
+    v[..=FINE].copy_from_slice(&fine);
 }
 
 #[cfg(test)]

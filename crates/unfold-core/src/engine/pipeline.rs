@@ -18,7 +18,6 @@ use std::time::Instant;
 
 use crate::calibrate::AmericanFit;
 use crate::calibrate::AmericanFitConfig;
-use crate::calibrate::AmericanPlateau;
 use crate::calibrate::AmericanSeed;
 use crate::calibrate::CashPolicy;
 use crate::calibrate::Probe;
@@ -29,7 +28,6 @@ use crate::ir::chain::PreparedChain;
 use crate::ir::contract::QuoteSelection;
 use crate::ir::contract::ResolvedQuoteSelection;
 use crate::ir::surface::FittedSurface;
-use crate::parity::ExercisePlateau;
 use crate::parity::ScreenedCarry;
 use crate::parity::estimate;
 use crate::parity::screen_american;
@@ -52,20 +50,7 @@ pub(crate) fn american_config(cfg: &FitConfig) -> AmericanFitConfig {
 pub(crate) fn american_seed<'a>(screened: &'a ScreenedCarry<'_>) -> AmericanSeed<'a> {
     AmericanSeed {
         carry: &screened.carry,
-        plateaus: screened
-            .plateaus
-            .iter()
-            .copied()
-            .map(american_plateau)
-            .collect(),
-    }
-}
-
-fn american_plateau(p: ExercisePlateau) -> AmericanPlateau {
-    AmericanPlateau {
-        expiry: p.expiry,
-        discount: p.discount,
-        dividend_pv: p.dividend_pv,
+        plateaus: &screened.plateaus,
     }
 }
 

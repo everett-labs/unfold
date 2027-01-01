@@ -51,6 +51,38 @@ use crate::query::CachedSurface;
 use crate::query::InterpolatedOperation;
 use crate::query::Query;
 
+thread_local! {
+    static RUNTIME: RefCell<Runtime> = RefCell::default();
+}
+
+// SAFETY: The three exports below have unique names in this standalone cdylib.
+// The address is valid only until the next call that can replace the buffer.
+#[unsafe(no_mangle)]
+pub extern "C" fn unfold_reserve(len: usize) -> *mut u8 {
+    RUNTIME.with_borrow_mut(|runtime| {
+        runtime.buffer.resize(len, 0);
+        runtime.buffer.as_mut_ptr()
+    })
+}
+
+/// Return the reply length. Negative lengths identify a serialized Failure.
+#[unsafe(no_mangle)]
+pub extern "C" fn unfold_execute(id: u32, index: usize) -> isize {
+    RUNTIME.with_borrow_mut(|runtime| {
+        let (buffer, sign) = match runtime.dispatch(id, index) {
+            Ok(reply) => (reply, 1),
+            Err(error) => (rmp_serde::to_vec_named(&error).unwrap_or_default(), -1),
+        };
+        runtime.buffer = buffer;
+        sign * runtime.buffer.len() as isize
+    })
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn unfold_reply() -> *const u8 {
+    RUNTIME.with_borrow(|runtime| runtime.buffer.as_ptr())
+}
+
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 enum Request {
@@ -226,38 +258,6 @@ impl Runtime {
             }
         }
     }
-}
-
-thread_local! {
-    static RUNTIME: RefCell<Runtime> = RefCell::default();
-}
-
-// SAFETY: The three exports below have unique names in this standalone cdylib.
-// The address is valid only until the next call that can replace the buffer.
-#[unsafe(no_mangle)]
-pub extern "C" fn unfold_reserve(len: usize) -> *mut u8 {
-    RUNTIME.with_borrow_mut(|runtime| {
-        runtime.buffer.resize(len, 0);
-        runtime.buffer.as_mut_ptr()
-    })
-}
-
-/// Return the reply length. Negative lengths identify a serialized Failure.
-#[unsafe(no_mangle)]
-pub extern "C" fn unfold_execute(id: u32, index: usize) -> isize {
-    RUNTIME.with_borrow_mut(|runtime| {
-        let (buffer, sign) = match runtime.dispatch(id, index) {
-            Ok(reply) => (reply, 1),
-            Err(error) => (rmp_serde::to_vec_named(&error).unwrap_or_default(), -1),
-        };
-        runtime.buffer = buffer;
-        sign * runtime.buffer.len() as isize
-    })
-}
-
-#[unsafe(no_mangle)]
-pub extern "C" fn unfold_reply() -> *const u8 {
-    RUNTIME.with_borrow(|runtime| runtime.buffer.as_ptr())
 }
 
 fn invalid(message: impl ToString) -> Failure {

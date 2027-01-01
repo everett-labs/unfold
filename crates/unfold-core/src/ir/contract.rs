@@ -36,6 +36,19 @@ pub enum ExerciseStyle {
     American,
 }
 
+/// Basis for Delta queries, Black Greeks, and sticky-moneyness surface Greeks.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DeltaBasis {
+    /// Undiscounted Black-76 forward basis (multiplier 1) for all contracts.
+    #[default]
+    Forward,
+    /// D(T) for upfront linear, one for futures-style margin. Unavailable for inverse.
+    DiscountedForward,
+    /// Continuous-yield spot delta with multiplier A(T) / S0, only for linear spot.
+    Spot,
+}
+
 /// Whether the chain shares a spot price or uses separate futures prices.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]

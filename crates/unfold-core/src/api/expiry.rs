@@ -18,9 +18,9 @@ use std::fmt;
 use std::ops::RangeBounds;
 
 use crate::ir::carry::CarrySource;
+use crate::ir::contract::DeltaBasis;
 use crate::ir::contract::OptionKind;
 use crate::pricing::black::BlackGreeks;
-use crate::pricing::black::DeltaBasis;
 use crate::query::carry::CarryPoint;
 use crate::query::expiry::DeltaPoint;
 use crate::query::expiry::DistributionView;

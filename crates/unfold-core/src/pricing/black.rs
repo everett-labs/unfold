@@ -19,6 +19,7 @@
 use std::f64::consts::FRAC_1_SQRT_2;
 use std::f64::consts::PI;
 
+use crate::ir::contract::DeltaBasis;
 use crate::ir::contract::OptionKind;
 use crate::ir::prices::NormalizedCall;
 use crate::support::numerics::erfcx;
@@ -164,29 +165,6 @@ pub(crate) fn implied_s_from_time_value(x: f64, target: f64) -> f64 {
     s
 }
 
-impl BlackTerms {
-    fn next_s(&self, s: f64, price: f64, target: f64) -> Option<f64> {
-        let vega = norm_pdf(self.d1);
-        if vega > 1e-14 && price > 1e-12 {
-            // Halley's correction uses price'' / price' = d₁ d₂ / s.
-            let newton = (price - target) / vega;
-            let correction = 1.0 - 0.5 * newton * (self.d1 * self.d2 / s);
-            let step = if correction.abs() > 0.2 {
-                newton / correction
-            } else {
-                newton
-            };
-            Some(s - step)
-        } else if price > 1e-300 && vega > 1e-300 {
-            // For tiny premiums, apply Newton to the log of the time value.
-            let step = (price.ln() - target.ln()) * (price / vega);
-            Some(s - step)
-        } else {
-            None
-        }
-    }
-}
-
 /// Invert normalized call price `c(x, sigma^2 T) -> annualized implied volatility sigma`.
 #[inline]
 pub(crate) fn implied_vol_from_normalized_call(x: f64, c: NormalizedCall, t: f64) -> f64 {
@@ -204,66 +182,6 @@ pub(crate) fn usable_iv(x: f64, call: NormalizedCall, maturity: f64) -> Option<f
 
 pub(crate) fn filter_iv(strict_iv: f64) -> Option<f64> {
     (strict_iv.is_finite() && strict_iv > 1e-4).then_some(strict_iv)
-}
-
-/// R(a) - R(a+s) for small s or large a, where R(a) = Phi(-a) / phi(a).
-fn mills_difference(a: f64, s: f64) -> f64 {
-    if a >= 4. {
-        // Difference the two continued fractions before rounding their values.
-        // Each level has the form 1 / (a + n * next).
-        let (mut left, mut right, mut diff) = (0., 0., 0.);
-        for n in (1..=48).rev() {
-            let n = f64::from(n);
-            left = 1. / (a + n * left);
-            right = 1. / (a + s + n * right);
-            diff = (s - n * diff) * left * right;
-        }
-        return diff;
-    }
-
-    // Taylor coefficients from R' = a R - 1. Here -s/2 <= a < 4.
-    let mut prev = norm_cdf(-a) / norm_pdf(a);
-    let mut term = s * a.mul_add(prev, -1.);
-    let mut sum = term;
-    for n in 2..=14 {
-        let next = s * (a * term + s * prev) / f64::from(n);
-        (prev, term) = (term, next);
-        sum += term;
-    }
-
-    -sum
-}
-
-/// C / (D F) or P / (D F). At the forward, evaluate the requested side directly.
-#[inline]
-fn normalized_price(kind: OptionKind, x: f64, w: f64) -> f64 {
-    let intrinsic = kind.intrinsic(1.0, x);
-    if w <= MIN_VARIANCE || x <= 0.0 {
-        return intrinsic;
-    }
-
-    let side = if x > 1.0 {
-        OptionKind::Call
-    } else if x < 1.0 {
-        OptionKind::Put
-    } else {
-        kind
-    };
-    let time_value = BlackTerms::new(x.ln(), w.sqrt()).otm_price(x, side);
-    (intrinsic + time_value).max(intrinsic)
-}
-
-/// Basis for Delta queries, Black Greeks, and sticky-moneyness surface Greeks.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, serde::Serialize, serde::Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum DeltaBasis {
-    /// Undiscounted Black-76 forward basis (multiplier 1) for all contracts.
-    #[default]
-    Forward,
-    /// D(T) for upfront linear, one for futures-style margin. Unavailable for inverse.
-    DiscountedForward,
-    /// Continuous-yield spot delta with multiplier A(T) / S0, only for linear spot.
-    Spot,
 }
 
 /// Analytic European-equivalent Black/BSM Greeks evaluated at the strict `iv(strike)`.
@@ -358,6 +276,76 @@ impl GreekScale {
             volga: scaled_product(&[phi, d1, d2, d, forward, sqrt_t], &[iv]),
         }
     }
+}
+
+impl BlackTerms {
+    fn next_s(&self, s: f64, price: f64, target: f64) -> Option<f64> {
+        let vega = norm_pdf(self.d1);
+        if vega > 1e-14 && price > 1e-12 {
+            // Halley's correction uses price'' / price' = d₁ d₂ / s.
+            let newton = (price - target) / vega;
+            let correction = 1.0 - 0.5 * newton * (self.d1 * self.d2 / s);
+            let step = if correction.abs() > 0.2 {
+                newton / correction
+            } else {
+                newton
+            };
+            Some(s - step)
+        } else if price > 1e-300 && vega > 1e-300 {
+            // For tiny premiums, apply Newton to the log of the time value.
+            let step = (price.ln() - target.ln()) * (price / vega);
+            Some(s - step)
+        } else {
+            None
+        }
+    }
+}
+
+/// R(a) - R(a+s) for small s or large a, where R(a) = Phi(-a) / phi(a).
+fn mills_difference(a: f64, s: f64) -> f64 {
+    if a >= 4. {
+        // Difference the two continued fractions before rounding their values.
+        // Each level has the form 1 / (a + n * next).
+        let (mut left, mut right, mut diff) = (0., 0., 0.);
+        for n in (1..=48).rev() {
+            let n = f64::from(n);
+            left = 1. / (a + n * left);
+            right = 1. / (a + s + n * right);
+            diff = (s - n * diff) * left * right;
+        }
+        return diff;
+    }
+
+    // Taylor coefficients from R' = a R - 1. Here -s/2 <= a < 4.
+    let mut prev = norm_cdf(-a) / norm_pdf(a);
+    let mut term = s * a.mul_add(prev, -1.);
+    let mut sum = term;
+    for n in 2..=14 {
+        let next = s * (a * term + s * prev) / f64::from(n);
+        (prev, term) = (term, next);
+        sum += term;
+    }
+
+    -sum
+}
+
+/// C / (D F) or P / (D F). At the forward, evaluate the requested side directly.
+#[inline]
+fn normalized_price(kind: OptionKind, x: f64, w: f64) -> f64 {
+    let intrinsic = kind.intrinsic(1.0, x);
+    if w <= MIN_VARIANCE || x <= 0.0 {
+        return intrinsic;
+    }
+
+    let side = if x > 1.0 {
+        OptionKind::Call
+    } else if x < 1.0 {
+        OptionKind::Put
+    } else {
+        kind
+    };
+    let time_value = BlackTerms::new(x.ln(), w.sqrt()).otm_price(x, side);
+    (intrinsic + time_value).max(intrinsic)
 }
 
 struct BlackTerms {

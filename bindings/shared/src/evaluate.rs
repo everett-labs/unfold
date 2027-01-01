@@ -24,6 +24,7 @@ use unfold_core::Surface;
 use unfold_core::UnfoldError;
 
 pub const DEFAULT_FIELDS: [&str; 4] = ["call", "put", "iv", "density"];
+
 pub const EVALUATION_FIELDS: [&str; 23] = [
     "call",
     "put",
@@ -111,44 +112,6 @@ pub fn validate_evaluation(
     Ok(())
 }
 
-// One per Greek family and strike. For Black, a computed None is a cache hit.
-struct RowCache<T, F> {
-    call: Option<T>,
-    put: Option<T>,
-    compute: F,
-}
-
-impl<T: Copy, F: Fn(OptionKind) -> unfold_core::Result<T>> RowCache<T, F> {
-    fn new(compute: F) -> Self {
-        Self {
-            call: None,
-            put: None,
-            compute,
-        }
-    }
-
-    fn get(&mut self, kind: OptionKind) -> unfold_core::Result<T> {
-        let slot = match kind {
-            Call => &mut self.call,
-            Put => &mut self.put,
-        };
-        if let Some(value) = *slot {
-            return Ok(value);
-        }
-        let value = (self.compute)(kind)?;
-        *slot = Some(value);
-        Ok(value)
-    }
-
-    fn cached(&self) -> Option<T> {
-        self.call.or(self.put)
-    }
-
-    fn either(&mut self) -> unfold_core::Result<T> {
-        self.cached().map_or_else(|| self.get(Call), Ok)
-    }
-}
-
 /// Return the selected columns in order. The caller owns the strike column.
 /// Visit rows first to preserve the index and cause of the earliest failure.
 pub fn evaluate(
@@ -234,6 +197,44 @@ pub fn evaluate(
         }
     }
     Ok(columns)
+}
+
+// One per Greek family and strike. For Black, a computed None is a cache hit.
+struct RowCache<T, F> {
+    call: Option<T>,
+    put: Option<T>,
+    compute: F,
+}
+
+impl<T: Copy, F: Fn(OptionKind) -> unfold_core::Result<T>> RowCache<T, F> {
+    fn new(compute: F) -> Self {
+        Self {
+            call: None,
+            put: None,
+            compute,
+        }
+    }
+
+    fn get(&mut self, kind: OptionKind) -> unfold_core::Result<T> {
+        let slot = match kind {
+            Call => &mut self.call,
+            Put => &mut self.put,
+        };
+        if let Some(value) = *slot {
+            return Ok(value);
+        }
+        let value = (self.compute)(kind)?;
+        *slot = Some(value);
+        Ok(value)
+    }
+
+    fn cached(&self) -> Option<T> {
+        self.call.or(self.put)
+    }
+
+    fn either(&mut self) -> unfold_core::Result<T> {
+        self.cached().map_or_else(|| self.get(Call), Ok)
+    }
 }
 
 fn expiry(surface: &Surface, index: usize) -> unfold_core::Result<Expiry<'_>> {

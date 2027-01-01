@@ -16,6 +16,26 @@
 //! C_bid - P_ask ≤ A - D K ≤ C_ask - P_bid. The joint fit scales these
 //! intervals only after filtering and estimating the reference forwards.
 
+use std::collections::HashMap;
+
+use exn::bail;
+
+use crate::ir::chain::DeliverySlice;
+use crate::ir::chain::PreparedChain;
+use crate::ir::chain::Row;
+use crate::ir::chain::StrikePair;
+use crate::ir::contract::OptionKind;
+use crate::ir::prices::RawPrice;
+use crate::ir::prices::RawSpread;
+use crate::parity::CarryConfig;
+use crate::parity::estimate::futures_discount_prior;
+use crate::support::error::Result;
+use crate::support::error::ResultContextExt;
+use crate::support::error::UnfoldError;
+use crate::support::numerics::median;
+use crate::support::numerics::percentile_sorted;
+use crate::support::numerics::smoothstep;
+
 pub(super) fn active_pairs(pairs: &[Interval]) -> impl Iterator<Item = &Interval> + Clone {
     pairs.iter().filter(|p| p.is_active())
 }
@@ -136,26 +156,23 @@ pub(super) fn collect_with(
     })
 }
 
-use std::collections::HashMap;
+/// All feasible differences between two same-stage spreads, in contract units.
+#[derive(Clone, Copy)]
+pub(super) struct PriceDifference {
+    pub bid: f64,
+    pub ask: f64,
+}
 
-use exn::bail;
+impl PriceDifference {
+    pub(super) fn between(left: RawSpread, right: RawSpread) -> Self {
+        let (bid, ask) = left.difference_bounds(right);
+        Self { bid, ask }
+    }
 
-use crate::ir::chain::DeliverySlice;
-use crate::ir::chain::PreparedChain;
-use crate::ir::chain::Row;
-use crate::ir::chain::StrikePair;
-use crate::ir::contract::OptionKind;
-use crate::ir::prices::PriceDifference;
-use crate::ir::prices::RawPrice;
-use crate::ir::prices::RawSpread;
-use crate::parity::CarryConfig;
-use crate::parity::estimate::futures_discount_prior;
-use crate::support::error::Result;
-use crate::support::error::ResultContextExt;
-use crate::support::error::UnfoldError;
-use crate::support::numerics::median;
-use crate::support::numerics::percentile_sorted;
-use crate::support::numerics::smoothstep;
+    pub(super) fn width(self) -> f64 {
+        self.ask - self.bid
+    }
+}
 
 pub(super) struct ParityData {
     pub slices: Vec<ParitySlice>,
@@ -238,27 +255,6 @@ impl ParitySlice {
 
 pub(super) const FULL_WEIGHT: f64 = 5000.0;
 
-/// At fixed F, varying D across its legal range moves C-P by |F-K| (hi-lo).
-/// Fade the constraint back to the full range when this falls below the
-/// resolution of the pair, including for point quotes near the money.
-fn implied_discounts(
-    distance: f64,
-    spread: &Interval,
-    (lo, hi): (f64, f64),
-    width_floor: f64,
-    reliability: f64,
-) -> (f64, f64) {
-    let leverage = distance.abs() * (hi - lo);
-    let weight = reliability * smoothstep(leverage, 0.0, spread.spread.max(width_floor));
-    if weight == 0.0 {
-        return (lo, hi);
-    }
-
-    let a = project_discount(spread.lo() / distance, lo, hi);
-    let b = project_discount(spread.hi() / distance, lo, hi);
-    (lo + weight * (a.min(b) - lo), hi + weight * (a.max(b) - hi))
-}
-
 #[derive(Clone, Copy)]
 pub(super) struct ForwardAnchor {
     pub price: f64,
@@ -306,6 +302,234 @@ impl Interval {
     fn observed(&self, d: f64) -> Option<(f64, f64)> {
         Some((self.strike, self.midpoint? / d))
     }
+}
+
+impl ParitySlice {
+    /// A dividend shifts all prepaid prices together. Only disagreement
+    /// within the same expiry can reduce a pair's influence.
+    fn from_screen(
+        chain: &PreparedChain<'_>,
+        screen: &DiscountScreen,
+        reference: ForwardReference,
+        published: Option<ForwardAnchor>,
+    ) -> (Self, Option<f64>) {
+        Self {
+            pairs: select_pairs(chain, reference, published, screen),
+            precision_cap: 0.0,
+            cap_support: 0.0,
+            discount_bounds: screen.bounds,
+            overlap_discount: screen.discount,
+            reference,
+            published,
+        }
+        .screen(screen.uncertainty)
+    }
+
+    fn screen(mut self, uncertainty: f64) -> (Self, Option<f64>) {
+        let pairs = &self.pairs;
+        // A one-sided quote constrains feasibility and is checked against the
+        // winning region, but has no centre and cannot vote for a parity line.
+        let voters: Vec<_> = (0..pairs.len())
+            .filter(|&i| pairs[i].midpoint.is_some())
+            .collect();
+        let n = voters.len();
+        // Any two of three points can define a line and accuse the third.
+        if n <= 3 {
+            return (self, None);
+        }
+        let tick = sample_median(voters.iter().map(|&i| 0.5 * pairs[i].pair_tick));
+        let discount = self.overlap_discount;
+        let (lower, upper) = prepaid_bounds(pairs, discount);
+        let (separation, gaps, support) = if lower <= upper {
+            (lower - upper, Vec::new(), 1.0)
+        } else {
+            let (candidate, gaps, support) =
+                consensus_gaps(pairs, &voters, discount, self.discount_bounds, tick);
+            self.overlap_discount = candidate;
+            let (a, b) = prepaid_bounds(pairs, candidate);
+            ((lower - upper).min(a - b), gaps, support)
+        };
+        if gaps.is_empty() {
+            let forward = self.estimate(discount, separation, tick, None);
+            return (self, forward);
+        }
+        // Record which quotes define the screening line. Dropping distant
+        // outliers need not move its centre if those quotes both survive.
+        let mut ranked: Vec<(usize, f64)> = voters
+            .iter()
+            .filter_map(|&i| Some((i, pairs[i].prepaid(discount)?)))
+            .collect();
+        ranked.sort_by(|a, b| a.1.total_cmp(&b.1));
+        let m = ranked.len();
+        let [(i_lo, a), (i_hi, b)] = [ranked[(m - 1) / 2], ranked[m / 2]];
+        let middle = [i_lo, i_hi];
+        let prepaid = a.midpoint(b);
+        let mut widths: Vec<_> = voters.iter().map(|&i| pairs[i].spread).collect();
+        let typical = median(&mut widths).max(2.0 * tick);
+        self.precision_cap = (0.5 * percentile_sorted(&widths, 25.0)).max(2.0 * tick);
+        self.cap_support = support;
+
+        let (distances, resolution) =
+            self.screening_distances(&voters, gaps, discount, prepaid, typical, tick);
+        let centre = pairs[voters[(n - 1) / 2]]
+            .strike
+            .midpoint(pairs[voters[n / 2]].strike);
+        for (i, distance) in distances.into_iter().enumerate() {
+            let p = &self.pairs[i];
+            let distance = distance.min(separation);
+            let allowance = uncertainty * (p.strike - centre).abs();
+            // Only a potential outlier needs to consult other strikes.
+            if distance <= allowance {
+                continue;
+            }
+            let group = p.prepaid(discount).map_or(0., |value| {
+                group_support(&self.pairs, value, discount, centre, typical, tick)
+            });
+            let excess = distance - group * 2.0 * typical - allowance;
+            self.pairs[i].reliability = 1.0 - support * smoothstep(excess, 0.0, resolution);
+        }
+        let pilot = middle
+            .into_iter()
+            .all(|i| self.pairs[i].is_active())
+            .then_some(prepaid);
+        let forward = self.estimate(discount, separation, tick, pilot);
+        (self, forward)
+    }
+
+    fn estimate(
+        &self,
+        discount: f64,
+        separation: f64,
+        tick: f64,
+        pilot: Option<f64>,
+    ) -> Option<f64> {
+        let mut active = active_pairs(&self.pairs)
+            .filter(|p| p.midpoint.is_some())
+            .peekable();
+        active.peek()?;
+        let near = if matches!(self.reference, ForwardReference::Spot { .. }) && separation < tick {
+            near_forward(active.clone().filter_map(|p| p.observed(1.)))
+        } else {
+            None
+        };
+        if separation <= 0.0 && near.is_some() {
+            return near;
+        }
+        let prepaid =
+            pilot.unwrap_or_else(|| sample_median(active.filter_map(|p| p.prepaid(discount))));
+        let price = prepaid / discount;
+        (price.is_finite() && price > 0.0).then(|| {
+            near.map_or(price, |local| {
+                local + smoothstep(separation, 0.0, tick) * (price - local)
+            })
+        })
+    }
+
+    /// A tilted line can just graze wide spreads. For those pairs, blend
+    /// in the distance to the median line if a strict majority supports it.
+    fn screening_distances(
+        &self,
+        voters: &[usize],
+        mut gaps: Vec<f64>,
+        discount: f64,
+        prepaid: f64,
+        typical: f64,
+        tick: f64,
+    ) -> (Vec<f64>, f64) {
+        let pairs = &self.pairs;
+        let n = voters.len();
+        let margin = |p: &Interval| {
+            let mid = prepaid - discount * p.strike;
+            (mid - p.lo()).min(p.hi() - mid)
+        };
+        let mut margins: Vec<_> = voters.iter().map(|&i| margin(&pairs[i])).collect();
+        let (_, inside, _) = margins.select_nth_unstable_by((n - 1) / 2, f64::total_cmp);
+        let confidence = smoothstep(*inside, 0.0, 2.0 * tick);
+        let deviation = sample_median(
+            pairs
+                .iter()
+                .filter_map(|p| Some((p.prepaid(discount)? - prepaid).abs())),
+        );
+        let resolution = (0.5 * deviation).max(2.0 * tick);
+
+        // Limit extra disagreement to the slope change across the grid.
+        // At fixed D a member of the winning overlap keeps full weight.
+        let tilt = (self.overlap_discount - discount).abs()
+            * (pairs[voters[n - 1]].strike - pairs[voters[0]].strike);
+        for (gap, p) in gaps.iter_mut().zip(pairs) {
+            let broad = smoothstep(p.spread, 0.5 * typical, typical);
+            let central_gap = (-margin(p) - deviation).min(tilt.max(*gap));
+            *gap += confidence * broad * (central_gap - *gap);
+        }
+        (gaps, resolution)
+    }
+}
+
+// A deep call exercised just before a payment and a deep put exercised
+// just after it can both stop gaining value with maturity. When the
+// opposite rights have only offers, ordinary parity sees only one edge.
+pub(super) struct ExerciseWindow {
+    pub spot: f64,
+    pub expiry: usize,
+    pub call: ExerciseWing,
+    pub put: ExerciseWing,
+    pub confidence: f64,
+}
+
+pub(super) struct ExerciseWing {
+    pub strike: f64,
+    pub interval: RawSpread,
+    pub mid: RawPrice,
+    pub noise: f64,
+    support: f64,
+}
+
+#[derive(Clone, Copy)]
+pub(super) enum ForwardReference {
+    Spot {
+        forward: f64,
+    },
+    /// Parity or a publication from this futures delivery.
+    Observed {
+        forward: f64,
+        delivery_scale: f64,
+    },
+    /// A spot prior resolves the unbounded side of a one-sided book.
+    SpotAnchor(f64),
+    /// No usable observation anywhere in this delivery.
+    SpotFallback(f64),
+}
+
+impl ForwardReference {
+    pub(super) fn price(self) -> f64 {
+        match self {
+            Self::Spot { forward, .. }
+            | Self::Observed { forward, .. }
+            | Self::SpotAnchor(forward)
+            | Self::SpotFallback(forward) => forward,
+        }
+    }
+}
+
+/// At fixed F, varying D across its legal range moves C-P by |F-K| (hi-lo).
+/// Fade the constraint back to the full range when this falls below the
+/// resolution of the pair, including for point quotes near the money.
+fn implied_discounts(
+    distance: f64,
+    spread: &Interval,
+    (lo, hi): (f64, f64),
+    width_floor: f64,
+    reliability: f64,
+) -> (f64, f64) {
+    let leverage = distance.abs() * (hi - lo);
+    let weight = reliability * smoothstep(leverage, 0.0, spread.spread.max(width_floor));
+    if weight == 0.0 {
+        return (lo, hi);
+    }
+
+    let a = project_discount(spread.lo() / distance, lo, hi);
+    let b = project_discount(spread.hi() / distance, lo, hi);
+    (lo + weight * (a.min(b) - lo), hi + weight * (a.max(b) - hi))
 }
 
 /// At a fixed discount all active intervals must share some A >= 0.
@@ -533,167 +757,6 @@ fn overlap_gaps(
     (best > 0).then_some((d + overlap, gaps, best))
 }
 
-impl ParitySlice {
-    /// A dividend shifts all prepaid prices together. Only disagreement
-    /// within the same expiry can reduce a pair's influence.
-    fn from_screen(
-        chain: &PreparedChain<'_>,
-        screen: &DiscountScreen,
-        reference: ForwardReference,
-        published: Option<ForwardAnchor>,
-    ) -> (Self, Option<f64>) {
-        Self {
-            pairs: select_pairs(chain, reference, published, screen),
-            precision_cap: 0.0,
-            cap_support: 0.0,
-            discount_bounds: screen.bounds,
-            overlap_discount: screen.discount,
-            reference,
-            published,
-        }
-        .screen(screen.uncertainty)
-    }
-
-    fn screen(mut self, uncertainty: f64) -> (Self, Option<f64>) {
-        let pairs = &self.pairs;
-        // A one-sided quote constrains feasibility and is checked against the
-        // winning region, but has no centre and cannot vote for a parity line.
-        let voters: Vec<_> = (0..pairs.len())
-            .filter(|&i| pairs[i].midpoint.is_some())
-            .collect();
-        let n = voters.len();
-        // Any two of three points can define a line and accuse the third.
-        if n <= 3 {
-            return (self, None);
-        }
-        let tick = sample_median(voters.iter().map(|&i| 0.5 * pairs[i].pair_tick));
-        let discount = self.overlap_discount;
-        let (lower, upper) = prepaid_bounds(pairs, discount);
-        let (separation, gaps, support) = if lower <= upper {
-            (lower - upper, Vec::new(), 1.0)
-        } else {
-            let (candidate, gaps, support) =
-                consensus_gaps(pairs, &voters, discount, self.discount_bounds, tick);
-            self.overlap_discount = candidate;
-            let (a, b) = prepaid_bounds(pairs, candidate);
-            ((lower - upper).min(a - b), gaps, support)
-        };
-        if gaps.is_empty() {
-            let forward = self.estimate(discount, separation, tick, None);
-            return (self, forward);
-        }
-        // Record which quotes define the screening line. Dropping distant
-        // outliers need not move its centre if those quotes both survive.
-        let mut ranked: Vec<(usize, f64)> = voters
-            .iter()
-            .filter_map(|&i| Some((i, pairs[i].prepaid(discount)?)))
-            .collect();
-        ranked.sort_by(|a, b| a.1.total_cmp(&b.1));
-        let m = ranked.len();
-        let [(i_lo, a), (i_hi, b)] = [ranked[(m - 1) / 2], ranked[m / 2]];
-        let middle = [i_lo, i_hi];
-        let prepaid = a.midpoint(b);
-        let mut widths: Vec<_> = voters.iter().map(|&i| pairs[i].spread).collect();
-        let typical = median(&mut widths).max(2.0 * tick);
-        self.precision_cap = (0.5 * percentile_sorted(&widths, 25.0)).max(2.0 * tick);
-        self.cap_support = support;
-
-        let (distances, resolution) =
-            self.screening_distances(&voters, gaps, discount, prepaid, typical, tick);
-        let centre = pairs[voters[(n - 1) / 2]]
-            .strike
-            .midpoint(pairs[voters[n / 2]].strike);
-        for (i, distance) in distances.into_iter().enumerate() {
-            let p = &self.pairs[i];
-            let distance = distance.min(separation);
-            let allowance = uncertainty * (p.strike - centre).abs();
-            // Only a potential outlier needs to consult other strikes.
-            if distance <= allowance {
-                continue;
-            }
-            let group = p.prepaid(discount).map_or(0., |value| {
-                group_support(&self.pairs, value, discount, centre, typical, tick)
-            });
-            let excess = distance - group * 2.0 * typical - allowance;
-            self.pairs[i].reliability = 1.0 - support * smoothstep(excess, 0.0, resolution);
-        }
-        let pilot = middle
-            .into_iter()
-            .all(|i| self.pairs[i].is_active())
-            .then_some(prepaid);
-        let forward = self.estimate(discount, separation, tick, pilot);
-        (self, forward)
-    }
-
-    fn estimate(
-        &self,
-        discount: f64,
-        separation: f64,
-        tick: f64,
-        pilot: Option<f64>,
-    ) -> Option<f64> {
-        let mut active = active_pairs(&self.pairs)
-            .filter(|p| p.midpoint.is_some())
-            .peekable();
-        active.peek()?;
-        let near = if matches!(self.reference, ForwardReference::Spot { .. }) && separation < tick {
-            near_forward(active.clone().filter_map(|p| p.observed(1.)))
-        } else {
-            None
-        };
-        if separation <= 0.0 && near.is_some() {
-            return near;
-        }
-        let prepaid =
-            pilot.unwrap_or_else(|| sample_median(active.filter_map(|p| p.prepaid(discount))));
-        let price = prepaid / discount;
-        (price.is_finite() && price > 0.0).then(|| {
-            near.map_or(price, |local| {
-                local + smoothstep(separation, 0.0, tick) * (price - local)
-            })
-        })
-    }
-
-    /// A tilted line can just graze wide spreads. For those pairs, blend
-    /// in the distance to the median line if a strict majority supports it.
-    fn screening_distances(
-        &self,
-        voters: &[usize],
-        mut gaps: Vec<f64>,
-        discount: f64,
-        prepaid: f64,
-        typical: f64,
-        tick: f64,
-    ) -> (Vec<f64>, f64) {
-        let pairs = &self.pairs;
-        let n = voters.len();
-        let margin = |p: &Interval| {
-            let mid = prepaid - discount * p.strike;
-            (mid - p.lo()).min(p.hi() - mid)
-        };
-        let mut margins: Vec<_> = voters.iter().map(|&i| margin(&pairs[i])).collect();
-        let (_, inside, _) = margins.select_nth_unstable_by((n - 1) / 2, f64::total_cmp);
-        let confidence = smoothstep(*inside, 0.0, 2.0 * tick);
-        let deviation = sample_median(
-            pairs
-                .iter()
-                .filter_map(|p| Some((p.prepaid(discount)? - prepaid).abs())),
-        );
-        let resolution = (0.5 * deviation).max(2.0 * tick);
-
-        // Limit extra disagreement to the slope change across the grid.
-        // At fixed D a member of the winning overlap keeps full weight.
-        let tilt = (self.overlap_discount - discount).abs()
-            * (pairs[voters[n - 1]].strike - pairs[voters[0]].strike);
-        for (gap, p) in gaps.iter_mut().zip(pairs) {
-            let broad = smoothstep(p.spread, 0.5 * typical, typical);
-            let central_gap = (-margin(p) - deviation).min(tilt.max(*gap));
-            *gap += confidence * broad * (central_gap - *gap);
-        }
-        (gaps, resolution)
-    }
-}
-
 /// Two strikes alone can define a spurious line. A common shift needs
 /// at least three agreeing strikes spanning both sides of the centre.
 fn group_support(
@@ -717,17 +780,6 @@ fn group_support(
     }
 
     left.min(right).min(smoothstep(votes, 2.0, 3.0))
-}
-
-// A deep call exercised just before a payment and a deep put exercised
-// just after it can both stop gaining value with maturity. When the
-// opposite rights have only offers, ordinary parity sees only one edge.
-pub(super) struct ExerciseWindow {
-    pub spot: f64,
-    pub expiry: usize,
-    pub call: ExerciseWing,
-    pub put: ExerciseWing,
-    pub confidence: f64,
 }
 
 fn exercise_windows(
@@ -784,14 +836,6 @@ fn exercise_windows(
     }
 
     windows
-}
-
-pub(super) struct ExerciseWing {
-    pub strike: f64,
-    pub interval: RawSpread,
-    pub mid: RawPrice,
-    pub noise: f64,
-    support: f64,
 }
 
 // Overlapping spreads agree. Only a gap beyond the executable interval
@@ -867,7 +911,7 @@ fn exercise_wing(
     } = *selected;
     let tick = later.tick.hypot(row.tick);
     let later = later.raw_spread()?;
-    let persistence = agreement(spread.minus(later), 0., tick);
+    let persistence = agreement(PriceDifference::between(spread, later), 0., tick);
     let bid = spread.bid.value().max(later.bid.value());
     let ask = spread.ask.value().min(later.ask.value());
     let midpoint = spread.midpoint();
@@ -883,7 +927,7 @@ fn exercise_wing(
     let discount = call_discount.unwrap_or((spot - mid.value()) / row.strike);
     let vertical = |q: &WingQuote| {
         agreement(
-            spread.minus(q.spread),
+            PriceDifference::between(spread, q.spread),
             discount * (depth - q.depth),
             row.tick.hypot(q.row.tick),
         )
@@ -945,33 +989,6 @@ fn exercise_bounds(chain: &PreparedChain<'_>, slices: &[ParitySlice]) -> Vec<(f6
             ))
         })
         .collect()
-}
-
-#[derive(Clone, Copy)]
-pub(super) enum ForwardReference {
-    Spot {
-        forward: f64,
-    },
-    /// Parity or a publication from this futures delivery.
-    Observed {
-        forward: f64,
-        delivery_scale: f64,
-    },
-    /// A spot prior resolves the unbounded side of a one-sided book.
-    SpotAnchor(f64),
-    /// No usable observation anywhere in this delivery.
-    SpotFallback(f64),
-}
-
-impl ForwardReference {
-    pub(super) fn price(self) -> f64 {
-        match self {
-            Self::Spot { forward, .. }
-            | Self::Observed { forward, .. }
-            | Self::SpotAnchor(forward)
-            | Self::SpotFallback(forward) => forward,
-        }
-    }
 }
 
 struct WingQuote<'a> {

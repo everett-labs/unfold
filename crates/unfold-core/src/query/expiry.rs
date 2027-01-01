@@ -23,11 +23,11 @@ use std::fmt;
 
 use crate::ir::carry::CarrySource;
 use crate::ir::chain::PreparedExpiry;
+use crate::ir::contract::DeltaBasis;
 use crate::ir::contract::OptionKind;
 use crate::ir::prices::NormalizedCall;
 use crate::pricing::american::iv_at_ratio;
 use crate::pricing::black::BlackGreeks;
-use crate::pricing::black::DeltaBasis;
 use crate::pricing::black::GreekScale;
 use crate::pricing::black::filter_iv;
 use crate::pricing::black::implied_s_from_time_value;
@@ -80,53 +80,6 @@ impl fmt::Debug for InterpolatedExpiryView<'_> {
             .field("source", &self.source)
             .field("carry", &self.carry)
             .finish()
-    }
-}
-
-/// Terminal price divided by the forward, independent of the active coordinate.
-#[derive(Clone, Copy, Debug, PartialEq, PartialOrd)]
-struct Ratio(f64);
-
-impl Ratio {
-    fn otm_side(self) -> OptionKind {
-        if self.0 >= 1. {
-            OptionKind::Call
-        } else {
-            OptionKind::Put
-        }
-    }
-
-    fn from_positive_strike(strike: f64, forward: f64) -> Result<Self> {
-        positive("strike", strike)?;
-        let x = strike / forward;
-        positive("K / F", x)?;
-        Ok(Self(x))
-    }
-
-    // Only an explicit zero strike may map to zero when pricing.
-    fn from_strike(strike: f64, forward: f64) -> Result<Self> {
-        if strike == 0.0 {
-            return Ok(Self(0.0));
-        }
-        Self::from_positive_strike(strike, forward)
-    }
-}
-
-/// Input coordinate shared by the pricer and the terminal distribution.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Coordinate {
-    Price,
-    Normalized,
-    LogMoneyness,
-}
-
-impl Coordinate {
-    fn ratio(self, value: f64, forward: f64) -> f64 {
-        match self {
-            Self::Price => value / forward,
-            Self::Normalized => value,
-            Self::LogMoneyness => value.exp(),
-        }
     }
 }
 
@@ -199,106 +152,6 @@ pub(crate) fn interpolate_expiry_with<'a>(
         }),
     };
     Ok(InterpolatedExpiryView { source, carry })
-}
-
-/// Tail-smoothed European implied volatility at expiry `j` and ratio `K / F`.
-///
-/// As normalized time value falls from 6e−5 to 1.8e−5, move from the
-/// Black inverse to the shifted reference IV. Wing IV may then diverge from
-/// the implied volatility of [`Expiry::european_price`].
-#[inline]
-fn smoothed_iv_at_ratio(view: QuerySurface<'_>, j: usize, x: f64) -> f64 {
-    let call = view.curve(j).normalized_call(x);
-    let c = call.value();
-    let time_value = if x >= 1.0 { c } else { c - (1.0 - x) };
-    let strict_iv = implied_vol_from_normalized_call(x, call, view.maturities()[j]);
-    let reference_iv = view.reference_iv(j);
-    let (tail_delta_l, tail_delta_r) = tail_deltas(view, j);
-    let delta = if x >= 1.0 { tail_delta_r } else { tail_delta_l };
-    let iv_tail = (reference_iv + delta).max(1e-4);
-
-    let log_lo = 1.8e-5_f64.ln();
-    let log_hi = 6.0e-5_f64.ln();
-    let blend = smoothstep(time_value.max(1e-16).ln(), log_lo, log_hi);
-    let spline_iv = if strict_iv.is_finite() {
-        strict_iv
-    } else {
-        iv_tail
-    };
-    blend * spline_iv + (1.0 - blend) * iv_tail
-}
-
-fn tail_deltas(view: QuerySurface<'_>, j: usize) -> (f64, f64) {
-    *view.cache.tail_deltas[j].get_or_init(|| {
-        let curve = view.curve(j);
-        let peak = curve
-            .breaks()
-            .iter()
-            .map(|&x| curve.density(x))
-            .fold(0.0_f64, f64::max);
-        let density_floor = 1e-5 * peak;
-        (
-            tail_offset(view, j, OptionKind::Put, density_floor),
-            tail_offset(view, j, OptionKind::Call, density_floor),
-        )
-    })
-}
-
-/// Match the reference IV to the spline at the outermost reliable time value.
-/// A put measures time value on the left wing, a call on the right.
-fn tail_offset(view: QuerySurface<'_>, j: usize, wing: OptionKind, density_floor: f64) -> f64 {
-    const TARGET: f64 = 5e-5;
-    let curve = view.curve(j);
-    let grid = curve.breaks();
-    let time_value = |x: f64, call: f64| match wing {
-        OptionKind::Put => call - (1.0 - x),
-        OptionKind::Call => call,
-    };
-    let reliable = |&i: &usize| {
-        let x = grid[i];
-        let on_wing = match wing {
-            OptionKind::Put => x <= 1.0,
-            OptionKind::Call => x >= 1.0,
-        };
-        on_wing && time_value(x, curve.call(x)) >= TARGET && curve.density(x) >= density_floor
-    };
-    let mut knots = 0..grid.len();
-    let inner = match wing {
-        OptionKind::Put => knots.find(reliable),
-        OptionKind::Call => knots.rfind(reliable),
-    };
-    let Some(i) = inner else {
-        return 0.0;
-    };
-    let outer = match wing {
-        OptionKind::Put => i.checked_sub(1),
-        OptionKind::Call => (i + 1 < grid.len()).then_some(i + 1),
-    };
-
-    let mut x = grid[i];
-    if let Some(next) = outer.filter(|&k| time_value(grid[k], curve.call(grid[k])) < TARGET) {
-        // Inside and outside refer to distance from the forward, so this
-        // bisection works in either direction.
-        let mut inside = x;
-        let mut outside = grid[next];
-        for _ in 0..8 {
-            let mid = 0.5 * (inside + outside);
-            if time_value(mid, curve.call(mid)) >= TARGET {
-                inside = mid;
-            } else {
-                outside = mid;
-            }
-        }
-        x = 0.5 * (inside + outside);
-    }
-    let call = curve.normalized_call(x);
-    let iv = implied_vol_from_normalized_call(x, call, view.maturities()[j]);
-    let reference = view.reference_iv(j);
-    if iv.is_finite() && reference.is_finite() {
-        (iv - reference).clamp(-0.50, 0.50)
-    } else {
-        0.0
-    }
 }
 
 // Use each view's target carry for all smile queries.
@@ -496,72 +349,6 @@ impl fmt::Debug for ExpiryView<'_> {
     }
 }
 
-#[derive(Clone, Copy, Debug)]
-struct Contraction<'a> {
-    expiry: ExpiryView<'a>,
-    forward: f64,
-    s: f64,
-    log_mean: f64,
-    wing: PowerWing,
-    total: f64,
-}
-
-#[derive(Clone, Copy, Debug)]
-enum Mixture<'a> {
-    Fitted(ExpiryView<'a>),
-    Blended {
-        lo: ExpiryView<'a>,
-        hi: ExpiryView<'a>,
-        weight: f64,
-        forward: f64,
-    },
-}
-
-#[derive(Clone, Copy, Debug)]
-enum Source<'a> {
-    Mixture(Mixture<'a>),
-    Contracted(Contraction<'a>),
-}
-
-impl Source<'_> {
-    fn premium_scale(self, prepaid: Option<f64>) -> f64 {
-        let expiry = match self {
-            // Preserve the stored solver scale even for futures-style margin.
-            Self::Mixture(Mixture::Fitted(e)) => return e.surface.carry().premium_scale(e.index),
-            Self::Mixture(Mixture::Blended { lo, .. }) => lo,
-            Self::Contracted(c) => c.expiry,
-        };
-        if expiry.surface.spec().is_inverse() {
-            1.
-        } else {
-            prepaid.unwrap_or_else(|| self.forward())
-        }
-    }
-
-    fn forward(self) -> f64 {
-        match self {
-            Self::Mixture(Mixture::Fitted(e)) => e.forward(),
-            Self::Mixture(Mixture::Blended { forward, .. }) => forward,
-            Self::Contracted(c) => c.forward,
-        }
-    }
-}
-
-impl<'a> Mixture<'a> {
-    fn components(self) -> impl Iterator<Item = (f64, ExpiryView<'a>)> {
-        match self {
-            Self::Fitted(e) => [Some((1., e)), None],
-            Self::Blended { lo, hi, weight, .. } => [Some((1. - weight, lo)), Some((weight, hi))],
-        }
-        .into_iter()
-        .flatten()
-    }
-
-    fn blend(self, f: impl Fn(ExpiryView<'a>) -> f64) -> f64 {
-        self.components().map(|(w, e)| w * f(e)).sum()
-    }
-}
-
 impl<'a> InterpolatedExpiryView<'a> {
     pub(crate) fn delivery(&self) -> Option<&'a str> {
         self.representative().delivery()
@@ -652,4 +439,217 @@ impl<'a> InterpolatedExpiryView<'a> {
     }
 
     smile_queries!(self, self.source, self.representative().surface);
+}
+
+/// Terminal price divided by the forward, independent of the active coordinate.
+#[derive(Clone, Copy, Debug, PartialEq, PartialOrd)]
+struct Ratio(f64);
+
+impl Ratio {
+    fn otm_side(self) -> OptionKind {
+        if self.0 >= 1. {
+            OptionKind::Call
+        } else {
+            OptionKind::Put
+        }
+    }
+
+    fn from_positive_strike(strike: f64, forward: f64) -> Result<Self> {
+        positive("strike", strike)?;
+        let x = strike / forward;
+        positive("K / F", x)?;
+        Ok(Self(x))
+    }
+
+    // Only an explicit zero strike may map to zero when pricing.
+    fn from_strike(strike: f64, forward: f64) -> Result<Self> {
+        if strike == 0.0 {
+            return Ok(Self(0.0));
+        }
+        Self::from_positive_strike(strike, forward)
+    }
+}
+
+/// Input coordinate shared by the pricer and the terminal distribution.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Coordinate {
+    Price,
+    Normalized,
+    LogMoneyness,
+}
+
+impl Coordinate {
+    fn ratio(self, value: f64, forward: f64) -> f64 {
+        match self {
+            Self::Price => value / forward,
+            Self::Normalized => value,
+            Self::LogMoneyness => value.exp(),
+        }
+    }
+}
+
+/// Tail-smoothed European implied volatility at expiry `j` and ratio `K / F`.
+///
+/// As normalized time value falls from 6e−5 to 1.8e−5, move from the
+/// Black inverse to the shifted reference IV. Wing IV may then diverge from
+/// the implied volatility of [`Expiry::european_price`].
+#[inline]
+fn smoothed_iv_at_ratio(view: QuerySurface<'_>, j: usize, x: f64) -> f64 {
+    let call = view.curve(j).normalized_call(x);
+    let c = call.value();
+    let time_value = if x >= 1.0 { c } else { c - (1.0 - x) };
+    let strict_iv = implied_vol_from_normalized_call(x, call, view.maturities()[j]);
+    let reference_iv = view.reference_iv(j);
+    let (tail_delta_l, tail_delta_r) = tail_deltas(view, j);
+    let delta = if x >= 1.0 { tail_delta_r } else { tail_delta_l };
+    let iv_tail = (reference_iv + delta).max(1e-4);
+
+    let log_lo = 1.8e-5_f64.ln();
+    let log_hi = 6.0e-5_f64.ln();
+    let blend = smoothstep(time_value.max(1e-16).ln(), log_lo, log_hi);
+    let spline_iv = if strict_iv.is_finite() {
+        strict_iv
+    } else {
+        iv_tail
+    };
+    blend * spline_iv + (1.0 - blend) * iv_tail
+}
+
+fn tail_deltas(view: QuerySurface<'_>, j: usize) -> (f64, f64) {
+    *view.cache.tail_deltas[j].get_or_init(|| {
+        let curve = view.curve(j);
+        let peak = curve
+            .breaks()
+            .iter()
+            .map(|&x| curve.density(x))
+            .fold(0.0_f64, f64::max);
+        let density_floor = 1e-5 * peak;
+        (
+            tail_offset(view, j, OptionKind::Put, density_floor),
+            tail_offset(view, j, OptionKind::Call, density_floor),
+        )
+    })
+}
+
+/// Match the reference IV to the spline at the outermost reliable time value.
+/// A put measures time value on the left wing, a call on the right.
+fn tail_offset(view: QuerySurface<'_>, j: usize, wing: OptionKind, density_floor: f64) -> f64 {
+    const TARGET: f64 = 5e-5;
+    let curve = view.curve(j);
+    let grid = curve.breaks();
+    let time_value = |x: f64, call: f64| match wing {
+        OptionKind::Put => call - (1.0 - x),
+        OptionKind::Call => call,
+    };
+    let reliable = |&i: &usize| {
+        let x = grid[i];
+        let on_wing = match wing {
+            OptionKind::Put => x <= 1.0,
+            OptionKind::Call => x >= 1.0,
+        };
+        on_wing && time_value(x, curve.call(x)) >= TARGET && curve.density(x) >= density_floor
+    };
+    let mut knots = 0..grid.len();
+    let inner = match wing {
+        OptionKind::Put => knots.find(reliable),
+        OptionKind::Call => knots.rfind(reliable),
+    };
+    let Some(i) = inner else {
+        return 0.0;
+    };
+    let outer = match wing {
+        OptionKind::Put => i.checked_sub(1),
+        OptionKind::Call => (i + 1 < grid.len()).then_some(i + 1),
+    };
+
+    let mut x = grid[i];
+    if let Some(next) = outer.filter(|&k| time_value(grid[k], curve.call(grid[k])) < TARGET) {
+        // Inside and outside refer to distance from the forward, so this
+        // bisection works in either direction.
+        let mut inside = x;
+        let mut outside = grid[next];
+        for _ in 0..8 {
+            let mid = 0.5 * (inside + outside);
+            if time_value(mid, curve.call(mid)) >= TARGET {
+                inside = mid;
+            } else {
+                outside = mid;
+            }
+        }
+        x = 0.5 * (inside + outside);
+    }
+    let call = curve.normalized_call(x);
+    let iv = implied_vol_from_normalized_call(x, call, view.maturities()[j]);
+    let reference = view.reference_iv(j);
+    if iv.is_finite() && reference.is_finite() {
+        (iv - reference).clamp(-0.50, 0.50)
+    } else {
+        0.0
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+struct Contraction<'a> {
+    expiry: ExpiryView<'a>,
+    forward: f64,
+    s: f64,
+    log_mean: f64,
+    wing: PowerWing,
+    total: f64,
+}
+
+#[derive(Clone, Copy, Debug)]
+enum Mixture<'a> {
+    Fitted(ExpiryView<'a>),
+    Blended {
+        lo: ExpiryView<'a>,
+        hi: ExpiryView<'a>,
+        weight: f64,
+        forward: f64,
+    },
+}
+
+#[derive(Clone, Copy, Debug)]
+enum Source<'a> {
+    Mixture(Mixture<'a>),
+    Contracted(Contraction<'a>),
+}
+
+impl Source<'_> {
+    fn premium_scale(self, prepaid: Option<f64>) -> f64 {
+        let expiry = match self {
+            // Preserve the stored solver scale even for futures-style margin.
+            Self::Mixture(Mixture::Fitted(e)) => return e.surface.carry().premium_scale(e.index),
+            Self::Mixture(Mixture::Blended { lo, .. }) => lo,
+            Self::Contracted(c) => c.expiry,
+        };
+        if expiry.surface.spec().is_inverse() {
+            1.
+        } else {
+            prepaid.unwrap_or_else(|| self.forward())
+        }
+    }
+
+    fn forward(self) -> f64 {
+        match self {
+            Self::Mixture(Mixture::Fitted(e)) => e.forward(),
+            Self::Mixture(Mixture::Blended { forward, .. }) => forward,
+            Self::Contracted(c) => c.forward,
+        }
+    }
+}
+
+impl<'a> Mixture<'a> {
+    fn components(self) -> impl Iterator<Item = (f64, ExpiryView<'a>)> {
+        match self {
+            Self::Fitted(e) => [Some((1., e)), None],
+            Self::Blended { lo, hi, weight, .. } => [Some((1. - weight, lo)), Some((weight, hi))],
+        }
+        .into_iter()
+        .flatten()
+    }
+
+    fn blend(self, f: impl Fn(ExpiryView<'a>) -> f64) -> f64 {
+        self.components().map(|(w, e)| w * f(e)).sum()
+    }
 }

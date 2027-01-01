@@ -166,9 +166,9 @@ mod api;
 /// # assert!(config.validate().is_ok());
 /// ```
 pub mod config {
+    pub use crate::calibrate::AmericanConfig;
     pub use crate::calibrate::SplineConfig;
     pub use crate::parity::CarryConfig;
-    pub use crate::pricing::american::AmericanConfig;
 }
 
 pub use crate::api::CarryCurve;
@@ -195,6 +195,7 @@ pub use crate::engine::Timing;
 pub use crate::ir::carry::CarrySource;
 pub use crate::ir::carry::ImpliedDividend;
 pub use crate::ir::contract::ContractSpec;
+pub use crate::ir::contract::DeltaBasis;
 pub use crate::ir::contract::ExerciseStyle;
 pub use crate::ir::contract::OptionKind;
 pub use crate::ir::contract::PremiumStyle;
@@ -207,7 +208,6 @@ pub use crate::prepare::OptionChain;
 pub use crate::prepare::Quote;
 pub use crate::prepare::RatePoint;
 pub use crate::pricing::black::BlackGreeks;
-pub use crate::pricing::black::DeltaBasis;
 pub use crate::query::audit::AmericanCalendarAudit;
 pub use crate::query::audit::AmericanCalendarWorst;
 pub use crate::query::audit::AuditReport;

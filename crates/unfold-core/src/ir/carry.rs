@@ -18,6 +18,7 @@ use exn::bail;
 
 use crate::ir::chain::DeliveryCalendar;
 use crate::ir::chain::DeliveryGroup;
+use crate::ir::chain::PreparedChain;
 use crate::ir::contract::ContractSpec;
 use crate::support::error::Result;
 use crate::support::error::UnfoldError;
@@ -202,6 +203,138 @@ impl DividendSchedule {
             })
             .collect::<Vec<_>>()
     }
+}
+
+/// Exercise-plateau dividend and discount observation extracted from deep-ITM wings.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) struct ExercisePlateau {
+    pub expiry: usize,
+    pub discount: f64,
+    pub dividend_pv: f64,
+}
+
+pub(crate) fn rate_floor(allow_negative_rates: bool) -> f64 {
+    if allow_negative_rates { -0.05 } else { 0.0 }
+}
+
+/// Legal annualized zero-rate interval for the contract and forward source.
+pub(crate) fn rate_bounds(
+    min_rate: f64,
+    max_rate: f64,
+    spec: ContractSpec,
+    published: bool,
+) -> (f64, f64) {
+    if spec.is_futures_style_margin() {
+        return (0.0, 0.0);
+    }
+    let max_rate = if spec.is_futures() && published {
+        max_rate.min(0.06)
+    } else {
+        max_rate
+    };
+    (min_rate, max_rate)
+}
+
+/// Discount interval implied by the same zero-rate limits.
+pub(crate) fn discount_bounds((min_rate, max_rate): (f64, f64), t: f64) -> (f64, f64) {
+    if min_rate == 0.0 && max_rate == 0.0 {
+        return (1.0, 1.0);
+    }
+    let d_lo = (-max_rate * t).exp();
+    let d_hi = if min_rate == 0.0 {
+        1.0
+    } else {
+        (-min_rate * t).exp()
+    };
+    (d_lo, d_hi)
+}
+
+pub(crate) fn dividend_cap(t: f64) -> f64 {
+    (0.05 + 0.20 * t).min(0.25)
+}
+
+pub(crate) fn prepaid_cap(t: f64) -> f64 {
+    (0.02 * t).exp()
+}
+
+/// Fitted linear carry quantities in contract units, before deriving forwards and yields.
+pub(crate) struct LinearCarry {
+    pub prepaid: Vec<f64>,
+    pub spot: f64,
+    pub discounts: Vec<f64>,
+    pub dividend_steps: Vec<f64>,
+}
+
+pub(crate) enum Publication {
+    Threshold,
+    Frozen,
+}
+
+pub(crate) fn linear_curve(
+    chain: &PreparedChain<'_>,
+    times: Vec<f64>,
+    expiries: Vec<Option<String>>,
+    estimates: LinearCarry,
+    forwards: Vec<f64>,
+    sources: Vec<CarrySource>,
+    publication: Publication,
+) -> Result<Carry> {
+    let spec = chain.spec;
+    let LinearCarry {
+        prepaid,
+        spot,
+        discounts,
+        dividend_steps: steps,
+    } = estimates;
+    let ex_times: Vec<Option<f64>> = chain
+        .expiries
+        .iter()
+        .map(|e| e.declared_dividend.map(|d| d.ex_time))
+        .collect();
+    let dividends = (!spec.is_futures())
+        .then(|| match publication {
+            Publication::Threshold => dividend_schedule(&times, &discounts, steps, ex_times, spot),
+            Publication::Frozen => {
+                DividendSchedule::from_published(&times, &discounts, steps, ex_times)
+            }
+        })
+        .transpose()?;
+    let deliveries = chain
+        .expiries
+        .iter()
+        .map(|e| e.delivery.map(str::to_owned))
+        .collect();
+    Ok(ForwardCurve {
+        spec,
+        calendar: chain.calendar.clone(),
+        expiries,
+        times,
+        forwards,
+        sources,
+    }
+    .linear(deliveries, discounts, prepaid, spot, dividends))
+}
+
+pub(crate) fn carry_caps(t: f64) -> (f64, f64) {
+    (prepaid_cap(t), dividend_cap(t))
+}
+
+pub(crate) fn dividend_schedule(
+    times: &[f64],
+    discounts: &[f64],
+    mut pv_steps: Vec<f64>,
+    ex_times: Vec<Option<f64>>,
+    spot: f64,
+) -> Result<DividendSchedule> {
+    // Preserve solver coordinates for damping. Apply the reporting
+    // threshold only to the schedule used for pricing and yields.
+    let raw_steps = pv_steps.clone();
+    for step in &mut pv_steps {
+        if *step < MIN_PUBLISHED_DIVIDEND_RATIO * spot {
+            *step = 0.;
+        }
+    }
+    DividendSchedule::build(times, discounts, raw_steps, pv_steps, ex_times)
 }
 
 #[derive(Debug, Clone)]

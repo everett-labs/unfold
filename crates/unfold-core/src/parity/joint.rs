@@ -17,6 +17,9 @@
 //! Discounts are unitless.
 //! A = D F is the prepaid forward and H is cumulative dividend PV.
 
+use crate::ir::carry::LinearCarry;
+use crate::ir::carry::dividend_cap;
+use crate::ir::carry::prepaid_cap;
 use crate::ir::chain::DeliveryGroup;
 use crate::ir::chain::PreparedChain;
 use crate::ir::chain::RATE_DEADBAND;
@@ -30,9 +33,6 @@ use crate::parity::pairs::active_pairs;
 use crate::parity::qp::Constraints;
 use crate::parity::qp::Program;
 use crate::parity::sparse::CooBuilder;
-use crate::prepare::LinearCarry;
-use crate::prepare::dividend_cap;
-use crate::prepare::prepaid_cap;
 use crate::support::error::Result;
 use crate::support::error::ResultContextExt;
 use crate::support::error::UnfoldError;

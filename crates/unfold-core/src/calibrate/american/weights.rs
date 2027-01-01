@@ -20,6 +20,7 @@ use crate::calibrate::candidate::Candidate;
 use crate::calibrate::config::LOGNORMAL;
 use crate::calibrate::qp::Qp;
 use crate::calibrate::qp::Row as QpRow;
+use crate::calibrate::quotes::EuropeanCall;
 use crate::calibrate::quotes::ExpiryObservations;
 use crate::calibrate::quotes::Smoothing;
 use crate::calibrate::quotes::SmoothingSample;
@@ -31,7 +32,6 @@ use crate::ir::carry::Carry;
 use crate::ir::chain::PreparedChain;
 use crate::ir::chain::Row;
 use crate::ir::contract::OptionKind;
-use crate::ir::prices::EuropeanCall;
 use crate::ir::prices::RawPrice;
 use crate::prepare::Contrast;
 use crate::prepare::contrast;
@@ -85,35 +85,6 @@ pub(super) fn effective_min_tick(
 ) -> f64 {
     reliable_min_tick(chain, selected, reliability, 0..chain.rows.len())
         .unwrap_or_else(|| selected_min_tick(chain, selected))
-}
-
-#[derive(Clone, Copy)]
-struct Leg {
-    index: usize,
-    miss: f64,
-    half_width: f64,
-    noise: f64,
-}
-
-impl Leg {
-    fn contrast_weight(self, other: Self, score: f64, depth: f64) -> f64 {
-        if depth >= 0.05 {
-            return 1. / (1. + score.powi(4));
-        }
-        let own = 1. + self.miss / self.noise;
-        let fraction = own / (own + other.miss / other.noise);
-        if score > 3. && fraction < 0.25 {
-            return 1.;
-        }
-        1. / (1. + (score * fraction).powi(4))
-    }
-}
-
-struct DynamicBook {
-    errors: Vec<(f64, f64)>,
-    pairs: Vec<(f64, f64, [Leg; 2])>,
-    all_pairs: Vec<(f64, f64, [Leg; 2], bool)>,
-    contrast_pairs: Vec<(f64, f64, Leg, Leg)>,
 }
 
 // Recompute robust quote weights at the current iterate for unanchored
@@ -321,16 +292,6 @@ pub(super) fn reliability(
     Ok(weights)
 }
 
-struct Stripped {
-    x: f64,
-    bid: Option<EuropeanCall>,
-    ask: Option<EuropeanCall>,
-    midpoint: Option<EuropeanCall>,
-    noise: f64,
-    has_spread: bool,
-    tick: f64,
-}
-
 // Compute standalone sparse smoothing from an EEP-stripped stiff probe over the
 // exact screened American book (`reliability`'s rules), so early-exercise
 // premia cannot trigger false standalone releases while valid lone ITM
@@ -392,9 +353,10 @@ pub(super) fn standalone_smoothing(
         }
         let noise = base_noise / screen.sqrt();
         let to_call = |p: RawPrice| {
-            r.kind
-                .pilot_call(RawPrice::new(p.value() - eep), scale, x)
-                .to_contract_call(scale)
+            EuropeanCall::from_normalized(
+                r.kind.pilot_call(RawPrice::new(p.value() - eep), scale, x),
+                scale,
+            )
         };
         stripped.push(Stripped {
             x,
@@ -431,7 +393,7 @@ pub(super) fn standalone_smoothing(
     let samples = stripped
         .iter()
         .map(|q| {
-            let call = curve.normalized_call(q.x).to_contract_call(scale);
+            let call = EuropeanCall::from_normalized(curve.normalized_call(q.x), scale);
             let residual = q.ask.map_or(0., |a| (call.value() - a.value()).max(0.))
                 - q.bid.map_or(0., |b| (b.value() - call.value()).max(0.));
             SmoothingSample {
@@ -453,6 +415,45 @@ pub(super) fn standalone_smoothing(
         SparseSmoothing::Standalone,
     )
     .1)
+}
+
+#[derive(Clone, Copy)]
+struct Leg {
+    index: usize,
+    miss: f64,
+    half_width: f64,
+    noise: f64,
+}
+
+impl Leg {
+    fn contrast_weight(self, other: Self, score: f64, depth: f64) -> f64 {
+        if depth >= 0.05 {
+            return 1. / (1. + score.powi(4));
+        }
+        let own = 1. + self.miss / self.noise;
+        let fraction = own / (own + other.miss / other.noise);
+        if score > 3. && fraction < 0.25 {
+            return 1.;
+        }
+        1. / (1. + (score * fraction).powi(4))
+    }
+}
+
+struct DynamicBook {
+    errors: Vec<(f64, f64)>,
+    pairs: Vec<(f64, f64, [Leg; 2])>,
+    all_pairs: Vec<(f64, f64, [Leg; 2], bool)>,
+    contrast_pairs: Vec<(f64, f64, Leg, Leg)>,
+}
+
+struct Stripped {
+    x: f64,
+    bid: Option<EuropeanCall>,
+    ask: Option<EuropeanCall>,
+    midpoint: Option<EuropeanCall>,
+    noise: f64,
+    has_spread: bool,
+    tick: f64,
 }
 
 // Remove the local Theil–Sen discount tilt before downweighting parity outliers.

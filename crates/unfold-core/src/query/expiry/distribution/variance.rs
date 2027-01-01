@@ -199,27 +199,6 @@ impl Source<'_> {
     }
 }
 
-fn normalize(integral: f64, mass: f64) -> Result<f64> {
-    if !mass.is_finite() || mass <= 0. {
-        bail!(UnfoldError::solver_failure("invalid distribution mass"));
-    }
-    Ok(integral / mass)
-}
-
-fn annualize(integral: f64, maturity: f64) -> Result<f64> {
-    let variance = if maturity >= 2. * f64::MIN_POSITIVE {
-        integral / (0.5 * maturity)
-    } else {
-        2. * (integral / maturity)
-    };
-    if !variance.is_finite() || variance < 0. {
-        bail!(UnfoldError::solver_failure(
-            "non-finite model-free variance"
-        ));
-    }
-    Ok(variance)
-}
-
 impl ExpiryView<'_> {
     pub(super) fn checked_right_premium(self) -> Result<f64> {
         let curve = self.surface.curve(self.index);
@@ -263,64 +242,6 @@ impl ExpiryView<'_> {
         }
         Ok(sum)
     }
-}
-
-fn right_strip(low: f64, high: f64, rate: f64, call: f64) -> Result<f64> {
-    let scale = rate * low;
-    if scale <= 1. {
-        // u = 1 - low / x removes x^-2 even for very slow decay.
-        let end = if high.is_infinite() {
-            1.
-        } else {
-            (high - low) / high
-        };
-        return Ok(call / low
-            * end
-            * integrate(|v| {
-                let u = end * v;
-                (-scale * u / (1. - u)).exp()
-            })?);
-    }
-    // t = rate * (x - low). Keep x / low dimensionless to avoid squaring x.
-    let limit = rate * (high - low);
-    let mass = -(-limit).exp_m1();
-    Ok(call / low / scale * mass * exponential(limit, 1., |t| (1. + t / scale).recip().powi(2))?)
-}
-
-// At terminal ratio X the OTM payoff integrated over strikes is B(X/pivot)
-// inside the strip and its tangent beyond the outer edge. Clip each branch
-// before quadrature so a narrow region of support cannot fall between nodes.
-#[derive(Clone, Copy)]
-enum Payoff {
-    Log { pivot: f64 },
-    Tangent { edge: f64, pivot: f64 },
-}
-
-fn payoff_integral(
-    a: f64,
-    b: f64,
-    panel: impl Fn(Ratio, Ratio, Payoff) -> Result<f64>,
-) -> Result<f64> {
-    let mut sum = 0.;
-    if a < 1. {
-        let pivot = b.min(1.);
-        if a > 0. {
-            sum += panel(Ratio::ZERO, Ratio(a), Payoff::Tangent { edge: a, pivot })?;
-        }
-        sum += panel(Ratio(a), Ratio(pivot), Payoff::Log { pivot })?;
-    }
-    if b > 1. {
-        let pivot = a.max(1.);
-        sum += panel(Ratio(pivot), Ratio(b), Payoff::Log { pivot })?;
-        if b.is_finite() {
-            sum += panel(
-                Ratio(b),
-                Ratio::INFINITY,
-                Payoff::Tangent { edge: b, pivot },
-            )?;
-        }
-    }
-    Ok(sum)
 }
 
 impl Segment<'_> {
@@ -399,6 +320,85 @@ impl Segment<'_> {
         };
         Ok(mass * mean)
     }
+}
+
+fn normalize(integral: f64, mass: f64) -> Result<f64> {
+    if !mass.is_finite() || mass <= 0. {
+        bail!(UnfoldError::solver_failure("invalid distribution mass"));
+    }
+    Ok(integral / mass)
+}
+
+fn annualize(integral: f64, maturity: f64) -> Result<f64> {
+    let variance = if maturity >= 2. * f64::MIN_POSITIVE {
+        integral / (0.5 * maturity)
+    } else {
+        2. * (integral / maturity)
+    };
+    if !variance.is_finite() || variance < 0. {
+        bail!(UnfoldError::solver_failure(
+            "non-finite model-free variance"
+        ));
+    }
+    Ok(variance)
+}
+
+fn right_strip(low: f64, high: f64, rate: f64, call: f64) -> Result<f64> {
+    let scale = rate * low;
+    if scale <= 1. {
+        // u = 1 - low / x removes x^-2 even for very slow decay.
+        let end = if high.is_infinite() {
+            1.
+        } else {
+            (high - low) / high
+        };
+        return Ok(call / low
+            * end
+            * integrate(|v| {
+                let u = end * v;
+                (-scale * u / (1. - u)).exp()
+            })?);
+    }
+    // t = rate * (x - low). Keep x / low dimensionless to avoid squaring x.
+    let limit = rate * (high - low);
+    let mass = -(-limit).exp_m1();
+    Ok(call / low / scale * mass * exponential(limit, 1., |t| (1. + t / scale).recip().powi(2))?)
+}
+
+// At terminal ratio X the OTM payoff integrated over strikes is B(X/pivot)
+// inside the strip and its tangent beyond the outer edge. Clip each branch
+// before quadrature so a narrow region of support cannot fall between nodes.
+#[derive(Clone, Copy)]
+enum Payoff {
+    Log { pivot: f64 },
+    Tangent { edge: f64, pivot: f64 },
+}
+
+fn payoff_integral(
+    a: f64,
+    b: f64,
+    panel: impl Fn(Ratio, Ratio, Payoff) -> Result<f64>,
+) -> Result<f64> {
+    let mut sum = 0.;
+    if a < 1. {
+        let pivot = b.min(1.);
+        if a > 0. {
+            sum += panel(Ratio::ZERO, Ratio(a), Payoff::Tangent { edge: a, pivot })?;
+        }
+        sum += panel(Ratio(a), Ratio(pivot), Payoff::Log { pivot })?;
+    }
+    if b > 1. {
+        let pivot = a.max(1.);
+        sum += panel(Ratio(pivot), Ratio(b), Payoff::Log { pivot })?;
+        if b.is_finite() {
+            sum += panel(
+                Ratio(b),
+                Ratio::INFINITY,
+                Payoff::Tangent { edge: b, pivot },
+            )?;
+        }
+    }
+    Ok(sum)
 }
 
 fn tangent(edge: f64, pivot: f64, offset: f64) -> f64 {

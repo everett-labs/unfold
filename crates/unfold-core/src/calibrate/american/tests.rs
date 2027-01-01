@@ -24,9 +24,9 @@ use crate::Quote;
 use crate::engine::FitConfig;
 use crate::engine::american_config;
 use crate::engine::american_seed;
+use crate::ir::carry::dividend_schedule;
 use crate::parity::CarryConfig;
 use crate::parity::screen_american;
-use crate::prepare::dividend_schedule;
 use crate::pricing::black::black_price;
 use crate::query::expiry::listed_expiry;
 

@@ -12,11 +12,6 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-pub(super) fn huber(r: f64) -> f64 {
-    let a = r.abs();
-    if a <= 1. { 0.5 * a * a } else { a - 0.5 }
-}
-
 use std::f64::consts::FRAC_1_SQRT_2;
 use std::iter;
 use std::mem;
@@ -56,6 +51,7 @@ use crate::ir::carry::Carry;
 use crate::ir::carry::CarrySource::JointFit;
 use crate::ir::carry::CarrySource::SpotReference;
 use crate::ir::carry::MIN_PUBLISHED_DIVIDEND_RATIO;
+use crate::ir::carry::carry_caps;
 use crate::ir::carry::log_discount_between;
 use crate::ir::chain::PreparedChain;
 use crate::ir::chain::PreparedRateCurve;
@@ -67,7 +63,6 @@ use crate::ir::prices::NormalizedCall;
 use crate::ir::prices::RawSpread;
 use crate::ir::spline::SplineSolution;
 use crate::ir::spline::violations;
-use crate::prepare::carry_caps;
 use crate::prepare::map_expiries;
 use crate::pricing::american::TerminalPrices;
 use crate::pricing::american::TreeMarket;
@@ -82,14 +77,12 @@ use crate::support::numerics::log_ratio;
 use crate::support::numerics::median;
 use crate::support::numerics::norm_cdf;
 
-pub(super) const CASH_L1: f64 = 0.002;
+pub(super) fn huber(r: f64) -> f64 {
+    let a = r.abs();
+    if a <= 1. { 0.5 * a * a } else { a - 0.5 }
+}
 
-const RATE_PRIOR_BASE_WEIGHT: f64 = 0.5;
-const PILOT_DISCOUNT_WEIGHT: f64 = 15000.;
-const DIVIDEND_PRIOR_BASE_WEIGHT: f64 = 0.5;
-const BASIS_RIDGE: f64 = 0.005;
-const BASIS_LIMIT: f64 = 0.25;
-const SMILE_MOVE_WEIGHT: f64 = 0.001;
+pub(super) const CASH_L1: f64 = 0.002;
 
 #[derive(Clone, Debug, PartialEq)]
 pub(super) struct FundingPrior {
@@ -262,542 +255,12 @@ impl Tangents {
     }
 }
 
-#[derive(Clone, Copy)]
-enum CarryVar {
-    Spot,
-    Forward(usize),
-    Discount(usize),
-    Payment(usize),
-}
-
-#[derive(Clone)]
-struct DecodedCarry {
-    spot: f64,
-    forward: Vec<f64>,
-    discount: Vec<f64>,
-    payments: Vec<f64>,
-}
-
-impl DecodedCarry {
-    fn from_curve(at: &Carry) -> Self {
-        Self {
-            spot: at.s0,
-            forward: at.f.clone(),
-            discount: at.d.clone(),
-            payments: at.raw_dividend_pv_steps().unwrap_or_default().to_vec(),
-        }
-    }
-
-    fn trial(self, at: &Carry, chain: &PreparedChain<'_>) -> Result<Carry> {
-        trial_carry(
-            at,
-            chain,
-            self.spot,
-            self.forward,
-            self.discount,
-            self.payments,
-        )
-    }
-
-    fn bounded(
-        mut self,
-        at: Option<&Carry>,
-        spot_times: Option<&[f64]>,
-        monotone: bool,
-        bounds: &[(f64, f64)],
-    ) -> Result<Self> {
-        const TOL: f64 = 1e-4;
-        let valid = |x: f64| x.is_finite() && x > 0.;
-        if spot_times.is_some() && !valid(self.spot) {
-            bail!(UnfoldError::solver_failure("invalid spot"));
-        }
-        let cash_tol = TOL * self.spot;
-        let (mut previous, mut raw_previous) = (1., 1.);
-        let (mut total, mut accepted_total) = (0., 0.);
-        for (j, d) in self.discount.iter_mut().enumerate() {
-            let f = &mut self.forward[j];
-            if !valid(*f) || !valid(*d) {
-                bail!(UnfoldError::solver_failure("invalid carry level"));
-            }
-            let (lo, hi) = bounds[j];
-            let upper = if monotone { hi.min(previous) } else { hi };
-            if lo > upper
-                || *d < lo - TOL
-                || *d > upper + TOL
-                || monotone && *d > raw_previous + TOL
-            {
-                bail!(UnfoldError::solver_failure("discount outside bounds"));
-            }
-            raw_previous = *d;
-            *d = d.clamp(lo, upper);
-            previous = *d;
-            let Some(times) = spot_times else { continue };
-            let (ac, hc) = carry_caps(times[j]);
-            let (max_a, max_h) = (ac * self.spot, hc * self.spot);
-            // Check both paths so successive roundoff corrections cannot hide a breach.
-            let h = &mut self.payments[j];
-            accepted_total += *h;
-            if !h.is_finite()
-                || *h < -cash_tol
-                || accepted_total > max_h + cash_tol
-                || total + h.max(0.) > max_h + cash_tol
-            {
-                bail!(UnfoldError::solver_failure("dividend outside bounds"));
-            }
-            *h = h.clamp(0., (max_h - total).max(0.));
-            total += *h;
-            if monotone {
-                // The QP constrains the linearized prepaid forward A + D*df + F*dd;
-                // allow each path's exact positive bilinear term df*dd before projecting F.
-                let (raw_cross, clamped_cross) = at.map_or((0., 0.), |prev| {
-                    let df = *f - prev.f[j];
-                    (
-                        (df * (raw_previous - prev.d[j])).max(0.),
-                        (df * (*d - prev.d[j])).max(0.),
-                    )
-                });
-                if raw_previous * *f > max_a + cash_tol + raw_cross
-                    || *d * *f > max_a + cash_tol + clamped_cross
-                {
-                    bail!(UnfoldError::solver_failure(
-                        "prepaid forward outside bounds"
-                    ));
-                }
-                *f = f.min(max_a / *d);
-                if !valid(*f) {
-                    bail!(UnfoldError::solver_failure("invalid bounded forward"));
-                }
-            }
-        }
-        Ok(self)
-    }
-}
-
-fn quote_key(row: &ChainRow) -> (u64, bool) {
-    (row.strike.to_bits(), row.kind == OptionKind::Put)
-}
-
-fn other_right(kind: OptionKind) -> OptionKind {
-    match kind {
-        OptionKind::Call => OptionKind::Put,
-        OptionKind::Put => OptionKind::Call,
-    }
-}
-
 impl SpotAnchor {
     fn penalty(self) -> Option<f64> {
         match self {
             Self::Fixed => None,
             Self::Anchored => Some(0.1),
             Self::Unanchored => Some(1e-4),
-        }
-    }
-}
-
-// Use midpoint information on tight books and transfer influence
-// to executable bounds as the quoted interval becomes imprecise.
-fn confidence(row: &ChainRow, confirmed: bool) -> f64 {
-    row.raw_spread().map_or(0., |q| {
-        let width = q.width() / row.tick;
-        let narrow = (12. / width).min(1.).powi(2);
-        let rel = q.width() / q.midpoint().value().max(row.tick);
-        let floor = if confirmed { 0.9 } else { 0.4 };
-        (floor + (1. - floor) * narrow)
-            * (0.25
-                + 0.75 / (1. + (rel / (0.5 + (q.width() / (row.strike * 0.001)).powi(2))).powi(4)))
-    })
-}
-
-struct QuoteModel<'a> {
-    row: &'a ChainRow,
-    value: f64,
-    premium: f64,
-    opposite: Option<(OptionKind, f64)>,
-    movement: Row,
-    target: f64,
-    center: f64,
-    inset: f64,
-    noise: f64,
-    weight: f64,
-    // A bid-only violation is positive below the limit.
-    scale: f64,
-}
-
-impl<'a> QuoteModel<'a> {
-    fn pair_leg(&self) -> PairLeg<'a> {
-        PairLeg {
-            row: self.row,
-            noise: self.noise,
-            weight: self.weight,
-        }
-    }
-
-    fn change(&self, value: f64) -> f64 {
-        let loss = |price: f64| {
-            if let Some(spread) = self.row.raw_spread() {
-                let mid = self.center * huber((price - self.target) / self.noise);
-                if self.center >= 1. {
-                    return mid;
-                }
-                let outside = (spread.bid.value() + self.inset - price).max(0.)
-                    + (price + self.inset - spread.ask.value()).max(0.);
-                mid + (1. - self.center) * huber(outside / self.noise)
-            } else {
-                huber(((price - self.target) * self.scale).max(0.))
-            }
-        };
-        self.weight * (loss(value) - loss(self.value))
-    }
-}
-
-struct PairModel {
-    call: usize,
-    put: usize,
-    value: f64,
-    movement: Row,
-    mid: f64,
-    half: f64,
-    noise: f64,
-    weight: f64,
-}
-
-impl PairModel {
-    // The two hinges have disjoint support. A weak centering term
-    // resolves ties in the interior of an executable interval.
-    const CENTER: f64 = 0.002;
-
-    fn change(&self, diff: f64) -> f64 {
-        let loss = |d: f64| {
-            let offset = d - self.mid;
-            huber((offset.abs() - self.half).max(0.) / self.noise)
-                + Self::CENTER * huber(offset / self.noise)
-        };
-        self.weight * (loss(diff) - loss(self.value))
-    }
-}
-
-#[derive(Clone, Copy)]
-struct PairLeg<'a> {
-    row: &'a ChainRow,
-    noise: f64,
-    weight: f64,
-}
-
-#[derive(Clone, Copy)]
-struct PairInterval<'a> {
-    call: &'a ChainRow,
-    put: &'a ChainRow,
-    call_spread: RawSpread,
-    put_spread: RawSpread,
-    lower: f64,
-    upper: f64,
-    mid: f64,
-    half: f64,
-}
-
-impl<'a> PairInterval<'a> {
-    fn from_rows(call: &'a ChainRow, put: &'a ChainRow) -> Option<Self> {
-        if call.strike != put.strike || call.kind != OptionKind::Call || put.kind != OptionKind::Put
-        {
-            return None;
-        }
-        let (call_spread, put_spread) = (call.raw_spread()?, put.raw_spread()?);
-        let lower = call_spread.bid.value() - put_spread.ask.value();
-        let upper = call_spread.ask.value() - put_spread.bid.value();
-        if lower > upper {
-            return None;
-        }
-        Some(Self {
-            call,
-            put,
-            call_spread,
-            put_spread,
-            lower,
-            upper,
-            mid: lower.midpoint(upper),
-            half: 0.5 * (upper - lower),
-        })
-    }
-
-    fn raw_leg_noises(self) -> (f64, f64) {
-        (
-            self.call.tick.hypot(0.5 * self.call_spread.width()),
-            self.put.tick.hypot(0.5 * self.put_spread.width()),
-        )
-    }
-}
-
-#[derive(Clone, Copy)]
-struct PairTerms {
-    lower: f64,
-    upper: f64,
-    mid: f64,
-    half: f64,
-    noise: f64,
-    weight: f64,
-}
-
-impl PairTerms {
-    fn from_legs(call: PairLeg<'_>, put: PairLeg<'_>) -> Option<Self> {
-        let interval = PairInterval::from_rows(call.row, put.row)?;
-        let noise = call.noise.hypot(put.noise);
-        let spread_factor = 0.1
-            + 0.4
-                * (2. * (call.row.tick + put.row.tick) / (interval.upper - interval.lower))
-                    .min(1.)
-                    .powi(6);
-        let weight = spread_factor * call.weight.min(put.weight);
-        if weight <= 0. {
-            return None;
-        }
-        Some(Self {
-            lower: interval.lower,
-            upper: interval.upper,
-            mid: interval.mid,
-            half: interval.half,
-            noise,
-            weight,
-        })
-    }
-}
-
-#[derive(Clone, Copy, Debug, PartialEq)]
-struct DividendWindowPrior {
-    expiry: usize,
-    target_pv: f64,
-    scale: f64,
-    weight: f64,
-}
-
-// Fraction of the combined price and rate variance due to price resolution.
-fn short_share(dt: f64, resolution: f64) -> f64 {
-    1. / (1. + (RATE_DEADBAND * dt / resolution).powi(2))
-}
-
-// Slopes are in years^-1. The reference is subtracted only from the
-// structural term, leaving the weak raw-slope ridge on both curves.
-struct Bend {
-    row: Row,
-    target: f64,
-    scale: f64,
-    clip: f64,
-    weight: f64,
-    ridge: f64,
-}
-
-impl Bend {
-    fn add(&self, qp: &mut Qp) {
-        qp.penalty(self.row.clone(), self.ridge);
-        if self.weight > 0. && self.clip > 0. {
-            let residual =
-                ((self.row.clone() - Row::constant(self.target)) * self.scale.recip()).canonical();
-            qp.penalty(residual.clone(), self.weight / 2.);
-            qp.expand_clipped(&residual, self.weight, self.clip);
-        }
-    }
-
-    fn loss(&self, change: f64) -> f64 {
-        let mut loss = self.ridge * change.powi(2);
-        if self.weight > 0. && self.clip > 0. {
-            let a = ((change - self.target) / self.scale).abs();
-            let h = if a <= self.clip {
-                0.5 * a * a
-            } else {
-                self.clip * (a - 0.5 * self.clip)
-            };
-            loss += self.weight * h;
-        }
-        loss
-    }
-}
-
-// Shape in middle-node log-price units. The interpolation error for two
-// interval slopes differs from their jump by the harmonic time factor.
-struct BendScale {
-    distance: f64,
-    span: f64,
-    area: f64,
-    resolution: f64,
-    rate_share: f64,
-    linked: bool,
-    resolved: bool,
-}
-
-impl BendScale {
-    fn penalty(
-        &self,
-        row: Row,
-        target: f64,
-        rate: f64,
-        influence: f64,
-        strength: f64,
-        ridge: f64,
-    ) -> Bend {
-        let price = self.resolution;
-        if self.resolved {
-            return Bend {
-                row,
-                target,
-                scale: price / self.distance,
-                clip: 1.,
-                weight: 1.,
-                ridge,
-            };
-        }
-        let curvature = 0.5 * rate.powi(2) * self.area;
-        // A resolved term limits the local rate error as well as the price
-        // error. Otherwise use the price-only quadratic in Huber units
-        // (Huber starts at half a square). Neither scale uses cash noise.
-        let rate_width = price.min(RATE_DEADBAND * self.span).hypot(curvature);
-        let price_width = FRAC_1_SQRT_2 * price.hypot(curvature);
-        let width = rate_width * self.rate_share + price_width * (1. - self.rate_share);
-        // Shrink the linear tail without changing the Hessian at zero.
-        let clip = (1. - self.rate_share) + self.rate_share * (price / width).min(influence);
-        Bend {
-            row,
-            target,
-            scale: width / self.distance,
-            clip,
-            weight: if self.linked { strength } else { 0. },
-            ridge,
-        }
-    }
-}
-
-struct CarryShape {
-    dt: f64,
-    prev_dt: f64,
-    funding: Bend,
-    yield_bend: Bend,
-}
-
-type RegularizerFn = Box<dyn Fn(&[f64]) -> f64 + Send + Sync>;
-
-struct Regularizer(RegularizerFn);
-
-impl Regularizer {
-    fn new(f: impl Fn(&[f64]) -> f64 + Send + Sync + 'static) -> Self {
-        Self(Box::new(f))
-    }
-
-    fn eval(&self, x: &[f64]) -> f64 {
-        (self.0)(x)
-    }
-}
-
-impl Default for Regularizer {
-    fn default() -> Self {
-        Self::new(|_| 0.)
-    }
-}
-
-// Return the shifted coordinate and the inverse of its realized displacement.
-fn perturb(base: f64, h: f64) -> Option<(f64, f64)> {
-    let mut shifted = base + h;
-    let mut actual = shifted - base;
-    if !actual.is_finite() || actual == 0. {
-        shifted = base + base.abs().max(1.) * f64::EPSILON.sqrt() * h.signum();
-        actual = shifted - base;
-    }
-
-    let inverse = actual.recip();
-    (shifted > 0. && actual.is_finite() && inverse.is_finite()).then_some((shifted, inverse))
-}
-
-// Linearize log(x / scale) at the accepted curve, before mandatory support changes.
-fn log_linearize(x: Row, value: f64, scale: f64) -> Row {
-    x * value.recip() + Row::constant(log_ratio(value, scale) - 1.)
-}
-
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum SlopeRegime {
-    Linear,
-    LogTerm,
-    LogJoint,
-}
-
-impl SlopeRegime {
-    fn uses_log_slopes(self) -> bool {
-        !matches!(self, Self::Linear)
-    }
-
-    fn regularizes_term(self) -> bool {
-        matches!(self, Self::LogTerm)
-    }
-
-    fn is_joint(self) -> bool {
-        matches!(self, Self::LogJoint)
-    }
-}
-
-struct CarryRegime {
-    anchor: Option<SpotAnchor>,
-    unanchored: bool,
-    trend: f64,
-    slope: SlopeRegime,
-    cash: bool,
-}
-
-#[derive(Clone, Copy)]
-struct ExpiryInput {
-    j: usize,
-    t: f64,
-    tick: f64,
-    unit: f64,
-    prec: f64,
-}
-
-struct DiscountState {
-    prev: Row,
-    last_slope: Option<Row>,
-    prev_ref: f64,
-    prev_ref_slope: f64,
-    prev_projected: bool,
-    last_event: bool,
-    time: f64,
-}
-
-impl DiscountState {
-    fn new() -> Self {
-        Self {
-            prev: Row::constant(1.),
-            last_slope: None,
-            prev_ref: 1.,
-            prev_ref_slope: 0.,
-            prev_projected: false,
-            last_event: false,
-            time: 0.,
-        }
-    }
-}
-
-struct DiscountStep {
-    dd: Row,
-    d: Row,
-    discount_change: Option<Row>,
-    reference_bend: f64,
-    dt: f64,
-    horizon: f64,
-    event: bool,
-    ridge: f64,
-}
-
-struct SpotCarryState {
-    total: Row,
-    prev_a: Row,
-    last_da: Option<Row>,
-    accepted_total: f64,
-    prev_dt: f64,
-}
-
-impl SpotCarryState {
-    fn new(s: Row) -> Self {
-        Self {
-            total: Row::default(),
-            prev_a: s,
-            last_da: None,
-            accepted_total: 0.,
-            prev_dt: 0.,
         }
     }
 }
@@ -1491,147 +954,6 @@ impl<'a> Step<'a> {
         qp.penalty((h - Row::constant(prior)) * (1. / tick), ridge);
         dh
     }
-}
-
-struct QuoteTangent {
-    index: usize,
-    x: f64,
-    call: f64,
-    vega: f64,
-    eu: f64,
-    value: f64,
-    slope: f64,
-    df: f64,
-    dd: f64,
-    dspot: f64,
-    dpay: f64,
-    earlier_forwards: Vec<f64>,
-    earlier_discounts: Vec<f64>,
-    earlier_payments: Vec<f64>,
-    opposite: Option<(OptionKind, f64)>,
-}
-
-fn earlier_slopes<'a>(
-    earlier: &'a [usize],
-    slopes: &'a [f64],
-) -> impl Iterator<Item = (usize, f64)> + 'a {
-    // Empty vectors represent zero sensitivity across the delivery.
-    debug_assert!(slopes.is_empty() || slopes.len() == earlier.len());
-    earlier.iter().copied().zip(slopes.iter().copied())
-}
-
-struct LinearQuote<'a> {
-    row: &'a ChainRow,
-    weight: f64,
-    x: f64,
-    call: f64,
-    eu: f64,
-    value: f64,
-    slope: f64,
-    df: f64,
-    local_dd: f64,
-    common_dd: f64,
-    carry_move: Row,
-    dpay: f64,
-    target: f64,
-    sign: f64,
-    noise: f64,
-    center: f64,
-    inset: f64,
-    opposite: Option<(OptionKind, f64)>,
-}
-
-impl<'a> LinearQuote<'a> {
-    fn pair_leg(&self) -> PairLeg<'a> {
-        PairLeg {
-            row: self.row,
-            noise: self.noise,
-            weight: self.weight,
-        }
-    }
-}
-
-// Project paired call/put Jacobians perpendicular to their common European
-// smile response to measure the expiry's Fisher information on the discount.
-fn expiry_discount_information(rows: &[LinearQuote<'_>], public_forward_prec: f64) -> (f64, f64) {
-    // Stream the two discount columns through the same Givens rotations.
-    // Subtracting the squared projection from the unprojected information
-    // would lose precision when the funding column is nearly parallel to F.
-    let mut forward_norm = public_forward_prec.sqrt();
-    let mut projected = [0.; 2];
-    let mut information = [0.; 2];
-    for w in rows.windows(2) {
-        let (a, b) = (&w[0], &w[1]);
-        let Some(pair) = PairInterval::from_rows(a.row, b.row) else {
-            continue;
-        };
-        if a.weight.min(b.weight) <= 0.0 {
-            continue;
-        }
-        // Parity cancels smile vega, so use raw quote spread/tick uncertainty
-        // rather than `a.noise` (which includes the smile `noise_floor_vp`).
-        // Rely strictly on quote spread/tick precision and local Jacobians
-        // (never current-iterate residuals) so freezing the prior on an
-        // unconverged pilot iterate cannot attenuate clean tight pairs.
-        let (sa_noise, sb_noise) = pair.raw_leg_noises();
-        let noise = (b.slope * sa_noise)
-            .hypot(a.slope * sb_noise)
-            .max(pair.half * (a.slope + b.slope) * 0.5)
-            .max(1e-12);
-        let weight = 1.0 / noise;
-        let x = (a.df * b.slope - b.df * a.slope) * weight;
-        let norm = forward_norm.hypot(x);
-        // A pair with zero forward sensitivity already lies in the
-        // orthogonal complement, even before the first nonzero pivot.
-        let (cos, sin) = if norm == 0. {
-            (1., 0.)
-        } else {
-            (forward_norm / norm, x / norm)
-        };
-        forward_norm = norm;
-        for (i, (da, db)) in [(a.local_dd, b.local_dd), (a.common_dd, b.common_dd)]
-            .into_iter()
-            .enumerate()
-        {
-            let y = (da * b.slope - db * a.slope) * weight;
-            let residual = cos * y - sin * projected[i];
-            information[i] += residual * residual;
-            projected[i] = cos * projected[i] + sin * y;
-        }
-    }
-
-    (information[0], information[1])
-}
-
-// Measure near-ATM put-call parity precision at one expiry using raw quote
-// spreads, attenuating mispriced outlier pairs the same way as
-// `expiry_discount_information`.
-fn expiry_parity_precision(rows: &[LinearQuote<'_>], forward: f64) -> f64 {
-    let mut prec = 0.0;
-    for w in rows.windows(2) {
-        let (a, b) = (&w[0], &w[1]);
-        if (a.row.strike - forward).abs() > 0.15 * forward {
-            continue;
-        }
-        let Some(pair) = PairInterval::from_rows(a.row, b.row) else {
-            continue;
-        };
-        let pair_weight = a.weight.min(b.weight);
-        if pair_weight <= 0.0 {
-            continue;
-        }
-        let (sa_noise, sb_noise) = pair.raw_leg_noises();
-        let noise = sa_noise.hypot(sb_noise).max(pair.half).max(1e-12);
-        let err = (a.value - b.value - pair.mid).abs();
-        let inv_noise = if err > pair.half + 2.0 * (a.row.tick + b.row.tick) {
-            pair_weight.sqrt() / noise
-        } else {
-            1.0 / noise
-        };
-        prec += inv_noise * inv_noise;
-    }
-
-    prec
 }
 
 impl<'a> Step<'a> {
@@ -2945,6 +2267,684 @@ impl<'a> Step<'a> {
     fn exact_rate_change(&self, trial: &Carry) -> f64 {
         self.rate_change_with(self.model.next_basis, |j| trial.d[j].ln())
     }
+}
+
+const RATE_PRIOR_BASE_WEIGHT: f64 = 0.5;
+const PILOT_DISCOUNT_WEIGHT: f64 = 15000.;
+const DIVIDEND_PRIOR_BASE_WEIGHT: f64 = 0.5;
+const BASIS_RIDGE: f64 = 0.005;
+const BASIS_LIMIT: f64 = 0.25;
+const SMILE_MOVE_WEIGHT: f64 = 0.001;
+
+#[derive(Clone, Copy)]
+enum CarryVar {
+    Spot,
+    Forward(usize),
+    Discount(usize),
+    Payment(usize),
+}
+
+#[derive(Clone)]
+struct DecodedCarry {
+    spot: f64,
+    forward: Vec<f64>,
+    discount: Vec<f64>,
+    payments: Vec<f64>,
+}
+
+impl DecodedCarry {
+    fn from_curve(at: &Carry) -> Self {
+        Self {
+            spot: at.s0,
+            forward: at.f.clone(),
+            discount: at.d.clone(),
+            payments: at.raw_dividend_pv_steps().unwrap_or_default().to_vec(),
+        }
+    }
+
+    fn trial(self, at: &Carry, chain: &PreparedChain<'_>) -> Result<Carry> {
+        trial_carry(
+            at,
+            chain,
+            self.spot,
+            self.forward,
+            self.discount,
+            self.payments,
+        )
+    }
+
+    fn bounded(
+        mut self,
+        at: Option<&Carry>,
+        spot_times: Option<&[f64]>,
+        monotone: bool,
+        bounds: &[(f64, f64)],
+    ) -> Result<Self> {
+        const TOL: f64 = 1e-4;
+        let valid = |x: f64| x.is_finite() && x > 0.;
+        if spot_times.is_some() && !valid(self.spot) {
+            bail!(UnfoldError::solver_failure("invalid spot"));
+        }
+        let cash_tol = TOL * self.spot;
+        let (mut previous, mut raw_previous) = (1., 1.);
+        let (mut total, mut accepted_total) = (0., 0.);
+        for (j, d) in self.discount.iter_mut().enumerate() {
+            let f = &mut self.forward[j];
+            if !valid(*f) || !valid(*d) {
+                bail!(UnfoldError::solver_failure("invalid carry level"));
+            }
+            let (lo, hi) = bounds[j];
+            let upper = if monotone { hi.min(previous) } else { hi };
+            if lo > upper
+                || *d < lo - TOL
+                || *d > upper + TOL
+                || monotone && *d > raw_previous + TOL
+            {
+                bail!(UnfoldError::solver_failure("discount outside bounds"));
+            }
+            raw_previous = *d;
+            *d = d.clamp(lo, upper);
+            previous = *d;
+            let Some(times) = spot_times else { continue };
+            let (ac, hc) = carry_caps(times[j]);
+            let (max_a, max_h) = (ac * self.spot, hc * self.spot);
+            // Check both paths so successive roundoff corrections cannot hide a breach.
+            let h = &mut self.payments[j];
+            accepted_total += *h;
+            if !h.is_finite()
+                || *h < -cash_tol
+                || accepted_total > max_h + cash_tol
+                || total + h.max(0.) > max_h + cash_tol
+            {
+                bail!(UnfoldError::solver_failure("dividend outside bounds"));
+            }
+            *h = h.clamp(0., (max_h - total).max(0.));
+            total += *h;
+            if monotone {
+                // The QP constrains the linearized prepaid forward A + D*df + F*dd;
+                // allow each path's exact positive bilinear term df*dd before projecting F.
+                let (raw_cross, clamped_cross) = at.map_or((0., 0.), |prev| {
+                    let df = *f - prev.f[j];
+                    (
+                        (df * (raw_previous - prev.d[j])).max(0.),
+                        (df * (*d - prev.d[j])).max(0.),
+                    )
+                });
+                if raw_previous * *f > max_a + cash_tol + raw_cross
+                    || *d * *f > max_a + cash_tol + clamped_cross
+                {
+                    bail!(UnfoldError::solver_failure(
+                        "prepaid forward outside bounds"
+                    ));
+                }
+                *f = f.min(max_a / *d);
+                if !valid(*f) {
+                    bail!(UnfoldError::solver_failure("invalid bounded forward"));
+                }
+            }
+        }
+        Ok(self)
+    }
+}
+
+fn quote_key(row: &ChainRow) -> (u64, bool) {
+    (row.strike.to_bits(), row.kind == OptionKind::Put)
+}
+
+fn other_right(kind: OptionKind) -> OptionKind {
+    match kind {
+        OptionKind::Call => OptionKind::Put,
+        OptionKind::Put => OptionKind::Call,
+    }
+}
+
+// Use midpoint information on tight books and transfer influence
+// to executable bounds as the quoted interval becomes imprecise.
+fn confidence(row: &ChainRow, confirmed: bool) -> f64 {
+    row.raw_spread().map_or(0., |q| {
+        let width = q.width() / row.tick;
+        let narrow = (12. / width).min(1.).powi(2);
+        let rel = q.width() / q.midpoint().value().max(row.tick);
+        let floor = if confirmed { 0.9 } else { 0.4 };
+        (floor + (1. - floor) * narrow)
+            * (0.25
+                + 0.75 / (1. + (rel / (0.5 + (q.width() / (row.strike * 0.001)).powi(2))).powi(4)))
+    })
+}
+
+struct QuoteModel<'a> {
+    row: &'a ChainRow,
+    value: f64,
+    premium: f64,
+    opposite: Option<(OptionKind, f64)>,
+    movement: Row,
+    target: f64,
+    center: f64,
+    inset: f64,
+    noise: f64,
+    weight: f64,
+    // A bid-only violation is positive below the limit.
+    scale: f64,
+}
+
+impl<'a> QuoteModel<'a> {
+    fn pair_leg(&self) -> PairLeg<'a> {
+        PairLeg {
+            row: self.row,
+            noise: self.noise,
+            weight: self.weight,
+        }
+    }
+
+    fn change(&self, value: f64) -> f64 {
+        let loss = |price: f64| {
+            if let Some(spread) = self.row.raw_spread() {
+                let mid = self.center * huber((price - self.target) / self.noise);
+                if self.center >= 1. {
+                    return mid;
+                }
+                let outside = (spread.bid.value() + self.inset - price).max(0.)
+                    + (price + self.inset - spread.ask.value()).max(0.);
+                mid + (1. - self.center) * huber(outside / self.noise)
+            } else {
+                huber(((price - self.target) * self.scale).max(0.))
+            }
+        };
+        self.weight * (loss(value) - loss(self.value))
+    }
+}
+
+struct PairModel {
+    call: usize,
+    put: usize,
+    value: f64,
+    movement: Row,
+    mid: f64,
+    half: f64,
+    noise: f64,
+    weight: f64,
+}
+
+impl PairModel {
+    // The two hinges have disjoint support. A weak centering term
+    // resolves ties in the interior of an executable interval.
+    const CENTER: f64 = 0.002;
+
+    fn change(&self, diff: f64) -> f64 {
+        let loss = |d: f64| {
+            let offset = d - self.mid;
+            huber((offset.abs() - self.half).max(0.) / self.noise)
+                + Self::CENTER * huber(offset / self.noise)
+        };
+        self.weight * (loss(diff) - loss(self.value))
+    }
+}
+
+#[derive(Clone, Copy)]
+struct PairLeg<'a> {
+    row: &'a ChainRow,
+    noise: f64,
+    weight: f64,
+}
+
+#[derive(Clone, Copy)]
+struct PairInterval<'a> {
+    call: &'a ChainRow,
+    put: &'a ChainRow,
+    call_spread: RawSpread,
+    put_spread: RawSpread,
+    lower: f64,
+    upper: f64,
+    mid: f64,
+    half: f64,
+}
+
+impl<'a> PairInterval<'a> {
+    fn from_rows(call: &'a ChainRow, put: &'a ChainRow) -> Option<Self> {
+        if call.strike != put.strike || call.kind != OptionKind::Call || put.kind != OptionKind::Put
+        {
+            return None;
+        }
+        let (call_spread, put_spread) = (call.raw_spread()?, put.raw_spread()?);
+        let lower = call_spread.bid.value() - put_spread.ask.value();
+        let upper = call_spread.ask.value() - put_spread.bid.value();
+        if lower > upper {
+            return None;
+        }
+        Some(Self {
+            call,
+            put,
+            call_spread,
+            put_spread,
+            lower,
+            upper,
+            mid: lower.midpoint(upper),
+            half: 0.5 * (upper - lower),
+        })
+    }
+
+    fn raw_leg_noises(self) -> (f64, f64) {
+        (
+            self.call.tick.hypot(0.5 * self.call_spread.width()),
+            self.put.tick.hypot(0.5 * self.put_spread.width()),
+        )
+    }
+}
+
+#[derive(Clone, Copy)]
+struct PairTerms {
+    lower: f64,
+    upper: f64,
+    mid: f64,
+    half: f64,
+    noise: f64,
+    weight: f64,
+}
+
+impl PairTerms {
+    fn from_legs(call: PairLeg<'_>, put: PairLeg<'_>) -> Option<Self> {
+        let interval = PairInterval::from_rows(call.row, put.row)?;
+        let noise = call.noise.hypot(put.noise);
+        let spread_factor = 0.1
+            + 0.4
+                * (2. * (call.row.tick + put.row.tick) / (interval.upper - interval.lower))
+                    .min(1.)
+                    .powi(6);
+        let weight = spread_factor * call.weight.min(put.weight);
+        if weight <= 0. {
+            return None;
+        }
+        Some(Self {
+            lower: interval.lower,
+            upper: interval.upper,
+            mid: interval.mid,
+            half: interval.half,
+            noise,
+            weight,
+        })
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct DividendWindowPrior {
+    expiry: usize,
+    target_pv: f64,
+    scale: f64,
+    weight: f64,
+}
+
+// Fraction of the combined price and rate variance due to price resolution.
+fn short_share(dt: f64, resolution: f64) -> f64 {
+    1. / (1. + (RATE_DEADBAND * dt / resolution).powi(2))
+}
+
+// Slopes are in years^-1. The reference is subtracted only from the
+// structural term, leaving the weak raw-slope ridge on both curves.
+struct Bend {
+    row: Row,
+    target: f64,
+    scale: f64,
+    clip: f64,
+    weight: f64,
+    ridge: f64,
+}
+
+impl Bend {
+    fn add(&self, qp: &mut Qp) {
+        qp.penalty(self.row.clone(), self.ridge);
+        if self.weight > 0. && self.clip > 0. {
+            let residual =
+                ((self.row.clone() - Row::constant(self.target)) * self.scale.recip()).canonical();
+            qp.penalty(residual.clone(), self.weight / 2.);
+            qp.expand_clipped(&residual, self.weight, self.clip);
+        }
+    }
+
+    fn loss(&self, change: f64) -> f64 {
+        let mut loss = self.ridge * change.powi(2);
+        if self.weight > 0. && self.clip > 0. {
+            let a = ((change - self.target) / self.scale).abs();
+            let h = if a <= self.clip {
+                0.5 * a * a
+            } else {
+                self.clip * (a - 0.5 * self.clip)
+            };
+            loss += self.weight * h;
+        }
+        loss
+    }
+}
+
+// Shape in middle-node log-price units. The interpolation error for two
+// interval slopes differs from their jump by the harmonic time factor.
+struct BendScale {
+    distance: f64,
+    span: f64,
+    area: f64,
+    resolution: f64,
+    rate_share: f64,
+    linked: bool,
+    resolved: bool,
+}
+
+impl BendScale {
+    fn penalty(
+        &self,
+        row: Row,
+        target: f64,
+        rate: f64,
+        influence: f64,
+        strength: f64,
+        ridge: f64,
+    ) -> Bend {
+        let price = self.resolution;
+        if self.resolved {
+            return Bend {
+                row,
+                target,
+                scale: price / self.distance,
+                clip: 1.,
+                weight: 1.,
+                ridge,
+            };
+        }
+        let curvature = 0.5 * rate.powi(2) * self.area;
+        // A resolved term limits the local rate error as well as the price
+        // error. Otherwise use the price-only quadratic in Huber units
+        // (Huber starts at half a square). Neither scale uses cash noise.
+        let rate_width = price.min(RATE_DEADBAND * self.span).hypot(curvature);
+        let price_width = FRAC_1_SQRT_2 * price.hypot(curvature);
+        let width = rate_width * self.rate_share + price_width * (1. - self.rate_share);
+        // Shrink the linear tail without changing the Hessian at zero.
+        let clip = (1. - self.rate_share) + self.rate_share * (price / width).min(influence);
+        Bend {
+            row,
+            target,
+            scale: width / self.distance,
+            clip,
+            weight: if self.linked { strength } else { 0. },
+            ridge,
+        }
+    }
+}
+
+struct CarryShape {
+    dt: f64,
+    prev_dt: f64,
+    funding: Bend,
+    yield_bend: Bend,
+}
+
+type RegularizerFn = Box<dyn Fn(&[f64]) -> f64 + Send + Sync>;
+
+struct Regularizer(RegularizerFn);
+
+impl Regularizer {
+    fn new(f: impl Fn(&[f64]) -> f64 + Send + Sync + 'static) -> Self {
+        Self(Box::new(f))
+    }
+
+    fn eval(&self, x: &[f64]) -> f64 {
+        (self.0)(x)
+    }
+}
+
+impl Default for Regularizer {
+    fn default() -> Self {
+        Self::new(|_| 0.)
+    }
+}
+
+// Return the shifted coordinate and the inverse of its realized displacement.
+fn perturb(base: f64, h: f64) -> Option<(f64, f64)> {
+    let mut shifted = base + h;
+    let mut actual = shifted - base;
+    if !actual.is_finite() || actual == 0. {
+        shifted = base + base.abs().max(1.) * f64::EPSILON.sqrt() * h.signum();
+        actual = shifted - base;
+    }
+
+    let inverse = actual.recip();
+    (shifted > 0. && actual.is_finite() && inverse.is_finite()).then_some((shifted, inverse))
+}
+
+// Linearize log(x / scale) at the accepted curve, before mandatory support changes.
+fn log_linearize(x: Row, value: f64, scale: f64) -> Row {
+    x * value.recip() + Row::constant(log_ratio(value, scale) - 1.)
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum SlopeRegime {
+    Linear,
+    LogTerm,
+    LogJoint,
+}
+
+impl SlopeRegime {
+    fn uses_log_slopes(self) -> bool {
+        !matches!(self, Self::Linear)
+    }
+
+    fn regularizes_term(self) -> bool {
+        matches!(self, Self::LogTerm)
+    }
+
+    fn is_joint(self) -> bool {
+        matches!(self, Self::LogJoint)
+    }
+}
+
+struct CarryRegime {
+    anchor: Option<SpotAnchor>,
+    unanchored: bool,
+    trend: f64,
+    slope: SlopeRegime,
+    cash: bool,
+}
+
+#[derive(Clone, Copy)]
+struct ExpiryInput {
+    j: usize,
+    t: f64,
+    tick: f64,
+    unit: f64,
+    prec: f64,
+}
+
+struct DiscountState {
+    prev: Row,
+    last_slope: Option<Row>,
+    prev_ref: f64,
+    prev_ref_slope: f64,
+    prev_projected: bool,
+    last_event: bool,
+    time: f64,
+}
+
+impl DiscountState {
+    fn new() -> Self {
+        Self {
+            prev: Row::constant(1.),
+            last_slope: None,
+            prev_ref: 1.,
+            prev_ref_slope: 0.,
+            prev_projected: false,
+            last_event: false,
+            time: 0.,
+        }
+    }
+}
+
+struct DiscountStep {
+    dd: Row,
+    d: Row,
+    discount_change: Option<Row>,
+    reference_bend: f64,
+    dt: f64,
+    horizon: f64,
+    event: bool,
+    ridge: f64,
+}
+
+struct SpotCarryState {
+    total: Row,
+    prev_a: Row,
+    last_da: Option<Row>,
+    accepted_total: f64,
+    prev_dt: f64,
+}
+
+impl SpotCarryState {
+    fn new(s: Row) -> Self {
+        Self {
+            total: Row::default(),
+            prev_a: s,
+            last_da: None,
+            accepted_total: 0.,
+            prev_dt: 0.,
+        }
+    }
+}
+
+struct QuoteTangent {
+    index: usize,
+    x: f64,
+    call: f64,
+    vega: f64,
+    eu: f64,
+    value: f64,
+    slope: f64,
+    df: f64,
+    dd: f64,
+    dspot: f64,
+    dpay: f64,
+    earlier_forwards: Vec<f64>,
+    earlier_discounts: Vec<f64>,
+    earlier_payments: Vec<f64>,
+    opposite: Option<(OptionKind, f64)>,
+}
+
+fn earlier_slopes<'a>(
+    earlier: &'a [usize],
+    slopes: &'a [f64],
+) -> impl Iterator<Item = (usize, f64)> + 'a {
+    // Empty vectors represent zero sensitivity across the delivery.
+    debug_assert!(slopes.is_empty() || slopes.len() == earlier.len());
+    earlier.iter().copied().zip(slopes.iter().copied())
+}
+
+struct LinearQuote<'a> {
+    row: &'a ChainRow,
+    weight: f64,
+    x: f64,
+    call: f64,
+    eu: f64,
+    value: f64,
+    slope: f64,
+    df: f64,
+    local_dd: f64,
+    common_dd: f64,
+    carry_move: Row,
+    dpay: f64,
+    target: f64,
+    sign: f64,
+    noise: f64,
+    center: f64,
+    inset: f64,
+    opposite: Option<(OptionKind, f64)>,
+}
+
+impl<'a> LinearQuote<'a> {
+    fn pair_leg(&self) -> PairLeg<'a> {
+        PairLeg {
+            row: self.row,
+            noise: self.noise,
+            weight: self.weight,
+        }
+    }
+}
+
+// Project paired call/put Jacobians perpendicular to their common European
+// smile response to measure the expiry's Fisher information on the discount.
+fn expiry_discount_information(rows: &[LinearQuote<'_>], public_forward_prec: f64) -> (f64, f64) {
+    // Stream the two discount columns through the same Givens rotations.
+    // Subtracting the squared projection from the unprojected information
+    // would lose precision when the funding column is nearly parallel to F.
+    let mut forward_norm = public_forward_prec.sqrt();
+    let mut projected = [0.; 2];
+    let mut information = [0.; 2];
+    for w in rows.windows(2) {
+        let (a, b) = (&w[0], &w[1]);
+        let Some(pair) = PairInterval::from_rows(a.row, b.row) else {
+            continue;
+        };
+        if a.weight.min(b.weight) <= 0.0 {
+            continue;
+        }
+        // Parity cancels smile vega, so use raw quote spread/tick uncertainty
+        // rather than `a.noise` (which includes the smile `noise_floor_vp`).
+        // Rely strictly on quote spread/tick precision and local Jacobians
+        // (never current-iterate residuals) so freezing the prior on an
+        // unconverged pilot iterate cannot attenuate clean tight pairs.
+        let (sa_noise, sb_noise) = pair.raw_leg_noises();
+        let noise = (b.slope * sa_noise)
+            .hypot(a.slope * sb_noise)
+            .max(pair.half * (a.slope + b.slope) * 0.5)
+            .max(1e-12);
+        let weight = 1.0 / noise;
+        let x = (a.df * b.slope - b.df * a.slope) * weight;
+        let norm = forward_norm.hypot(x);
+        // A pair with zero forward sensitivity already lies in the
+        // orthogonal complement, even before the first nonzero pivot.
+        let (cos, sin) = if norm == 0. {
+            (1., 0.)
+        } else {
+            (forward_norm / norm, x / norm)
+        };
+        forward_norm = norm;
+        for (i, (da, db)) in [(a.local_dd, b.local_dd), (a.common_dd, b.common_dd)]
+            .into_iter()
+            .enumerate()
+        {
+            let y = (da * b.slope - db * a.slope) * weight;
+            let residual = cos * y - sin * projected[i];
+            information[i] += residual * residual;
+            projected[i] = cos * projected[i] + sin * y;
+        }
+    }
+
+    (information[0], information[1])
+}
+
+// Measure near-ATM put-call parity precision at one expiry using raw quote
+// spreads, attenuating mispriced outlier pairs the same way as
+// `expiry_discount_information`.
+fn expiry_parity_precision(rows: &[LinearQuote<'_>], forward: f64) -> f64 {
+    let mut prec = 0.0;
+    for w in rows.windows(2) {
+        let (a, b) = (&w[0], &w[1]);
+        if (a.row.strike - forward).abs() > 0.15 * forward {
+            continue;
+        }
+        let Some(pair) = PairInterval::from_rows(a.row, b.row) else {
+            continue;
+        };
+        let pair_weight = a.weight.min(b.weight);
+        if pair_weight <= 0.0 {
+            continue;
+        }
+        let (sa_noise, sb_noise) = pair.raw_leg_noises();
+        let noise = sa_noise.hypot(sb_noise).max(pair.half).max(1e-12);
+        let err = (a.value - b.value - pair.mid).abs();
+        let inv_noise = if err > pair.half + 2.0 * (a.row.tick + b.row.tick) {
+            pair_weight.sqrt() / noise
+        } else {
+            1.0 / noise
+        };
+        prec += inv_noise * inv_noise;
+    }
+
+    prec
 }
 
 fn record_loss(qp: &mut Qp, pending: &mut Vec<PendingLoss>, loss: PendingLoss, active: bool) {

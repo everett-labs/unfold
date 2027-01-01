@@ -54,13 +54,6 @@ use crate::lint::walk::is_test_only;
 use crate::lint::walk::item_attrs;
 use crate::lint::walk::walk_file;
 
-const RULES: &[&dyn Rule] = &[
-    &ForbiddenMacros,
-    &ImportPaths,
-    &LayerBoundaries,
-    &ItemLayout,
-];
-
 pub(super) fn check() -> io::Result<()> {
     let mut errors = Vec::new();
     for parent in ["crates", "bindings"] {
@@ -106,6 +99,13 @@ pub(super) struct FileContext<'a> {
     pub root_reexports: &'a BTreeSet<String>,
     pub source: &'a str,
 }
+
+const RULES: &[&dyn Rule] = &[
+    &ForbiddenMacros,
+    &ImportPaths,
+    &LayerBoundaries,
+    &ItemLayout,
+];
 
 #[derive(Default)]
 struct Definitions {

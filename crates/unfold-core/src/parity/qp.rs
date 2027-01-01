@@ -34,24 +34,6 @@ use crate::support::error::SolverStatus;
 use crate::support::error::UnfoldError;
 use crate::support::numerics::median;
 
-fn checked_status(
-    stage: &str,
-    status: ClarabelStatus,
-    iterations: u32,
-    solution: &[f64],
-) -> Result<SolverStatus> {
-    if solution.iter().all(|v| v.is_finite()) {
-        match status {
-            ClarabelStatus::Solved => return Ok(SolverStatus::Solved),
-            ClarabelStatus::AlmostSolved => return Ok(SolverStatus::AlmostSolved),
-            _ => {}
-        }
-    }
-    bail!(UnfoldError::solver_failure(format!(
-        "{stage} solver failed (status={status:?}, iterations={iterations})"
-    )))
-}
-
 /// Collect each cone's rows independently so callers can add constraints in any order.
 pub(super) struct Constraints {
     inequalities: ConstraintRows,
@@ -128,6 +110,24 @@ impl ParitySlice {
         }
         minimax_conflict(&self.pairs, self.discount_bounds)
     }
+}
+
+fn checked_status(
+    stage: &str,
+    status: ClarabelStatus,
+    iterations: u32,
+    solution: &[f64],
+) -> Result<SolverStatus> {
+    if solution.iter().all(|v| v.is_finite()) {
+        match status {
+            ClarabelStatus::Solved => return Ok(SolverStatus::Solved),
+            ClarabelStatus::AlmostSolved => return Ok(SolverStatus::AlmostSolved),
+            _ => {}
+        }
+    }
+    bail!(UnfoldError::solver_failure(format!(
+        "{stage} solver failed (status={status:?}, iterations={iterations})"
+    )))
 }
 
 /// Minimize the largest reliability-weighted interval violation. Widening

@@ -96,146 +96,6 @@ pub(crate) struct Tangent {
     lattice: Option<TangentLattice>,
 }
 
-#[derive(Clone, Copy, Default)]
-struct Jet {
-    value: f64,
-    grad: ExerciseGradient,
-}
-
-impl Jet {
-    fn new(value: f64, grad: ExerciseGradient) -> Self {
-        Self { value, grad }
-    }
-
-    fn constant(value: f64) -> Self {
-        Self::new(value, ExerciseGradient::default())
-    }
-
-    fn spot(value: f64) -> Self {
-        let mut jet = Self::constant(value);
-        jet.grad.spot = 1.0;
-        jet
-    }
-
-    fn forward(value: f64) -> Self {
-        let mut jet = Self::constant(value);
-        jet.grad.forward = 1.0;
-        jet
-    }
-
-    // Keep the other derivatives zero even if the discount slope overflows.
-    fn with_discount(value: f64, slope: f64) -> Self {
-        let mut jet = Self::constant(value);
-        jet.grad.discount = slope;
-        jet
-    }
-
-    fn payment_pv(value: f64) -> Self {
-        let mut jet = Self::constant(value);
-        jet.grad.payment_pv = 1.0;
-        jet
-    }
-
-    fn volatility(value: f64) -> Self {
-        let mut jet = Self::constant(value);
-        jet.grad.volatility = 1.0;
-        jet
-    }
-
-    fn map(self, value: f64, slope: f64) -> Self {
-        Self::new(value, self.grad.map(|x| x * slope))
-    }
-
-    fn scale(self, factor: f64) -> Self {
-        self.map(self.value * factor, factor)
-    }
-
-    fn exp(self) -> Self {
-        let value = self.value.exp();
-        self.map(value, value)
-    }
-
-    fn powf(self, exponent: f64) -> Self {
-        let value = self.value.powf(exponent);
-        self.map(value, exponent * value / self.value)
-    }
-
-    fn abs_ln(self) -> Self {
-        let log = self.value.ln();
-        self.map(log.abs(), log.signum() / self.value)
-    }
-
-    fn max(self, rhs: Self) -> Self {
-        if rhs.value > self.value { rhs } else { self }
-    }
-
-    // Match the scalar price exactly, but keep the continuation gradient
-    // on roundoff ties. Include the strike to scale near-zero payoffs.
-    fn try_exercise(&mut self, exercise: Self, strike: f64) -> bool {
-        const EXERCISE_TIE_TOL: f64 = 1e-12;
-        let scale = strike.max(self.value).max(exercise.value);
-        let exercised = exercise.value > self.value + EXERCISE_TIE_TOL * scale;
-        self.value = self.value.max(exercise.value);
-        if exercised {
-            self.grad = exercise.grad;
-        }
-        exercised
-    }
-
-    fn clamp(self, low: f64, high: f64) -> Self {
-        if (low..=high).contains(&self.value) {
-            self
-        } else {
-            Self::constant(self.value.clamp(low, high))
-        }
-    }
-
-    fn payoff(self, sign: f64, strike: f64) -> Self {
-        Self::default().max(self.map(sign * (self.value - strike), sign))
-    }
-}
-
-impl ops::Add for Jet {
-    type Output = Self;
-
-    fn add(self, rhs: Self) -> Self {
-        let grad = self.grad.zip(rhs.grad, |x, y| x + y);
-        Self::new(self.value + rhs.value, grad)
-    }
-}
-
-impl ops::Sub for Jet {
-    type Output = Self;
-
-    fn sub(self, rhs: Self) -> Self {
-        let grad = self.grad.zip(rhs.grad, |x, y| x - y);
-        Self::new(self.value - rhs.value, grad)
-    }
-}
-
-#[expect(clippy::suspicious_arithmetic_impl, reason = "Product rule")]
-impl ops::Mul for Jet {
-    type Output = Self;
-
-    fn mul(self, rhs: Self) -> Self {
-        let grad = self
-            .grad
-            .zip(rhs.grad, |x, y| self.value * y + rhs.value * x);
-        Self::new(self.value * rhs.value, grad)
-    }
-}
-
-#[expect(clippy::suspicious_arithmetic_impl, reason = "Quotient rule")]
-impl ops::Div for Jet {
-    type Output = Self;
-
-    fn div(self, rhs: Self) -> Self {
-        let value = self.value / rhs.value;
-        let grad = self.grad.zip(rhs.grad, |x, y| (x - value * y) / rhs.value);
-        Self { value, grad }
-    }
-}
-
 impl ExerciseTree {
     fn reference(&self, kind: OptionKind, strike: f64, sigma: f64, sign: f64) -> Jet {
         self.black_tangent(kind, strike, sigma, sign, self.maturity, self.discount)
@@ -270,11 +130,6 @@ impl ExerciseTree {
         }
         price
     }
-}
-
-enum Underlying {
-    Spot,
-    Futures,
 }
 
 pub(super) fn trace_fits(steps: usize) -> bool {
@@ -479,6 +334,163 @@ impl Tangent {
     }
 }
 
+impl TerminalKnot {
+    /// Discounted sensitivities to the forward and standard deviation.
+    pub(super) fn slopes(&self, sign: f64, strike: f64, spot: f64, s: f64) -> (f64, f64) {
+        if s * s <= MIN_VARIANCE {
+            let payoff = Jet::forward(spot).payoff(sign, strike);
+            return (self.discount * payoff.grad.forward, 0.0);
+        }
+        let (delta, density) = black_slopes(sign, strike / spot, s);
+        (self.discount * delta, spot * self.discount * density)
+    }
+}
+
+#[derive(Clone, Copy, Default)]
+struct Jet {
+    value: f64,
+    grad: ExerciseGradient,
+}
+
+impl Jet {
+    fn new(value: f64, grad: ExerciseGradient) -> Self {
+        Self { value, grad }
+    }
+
+    fn constant(value: f64) -> Self {
+        Self::new(value, ExerciseGradient::default())
+    }
+
+    fn spot(value: f64) -> Self {
+        let mut jet = Self::constant(value);
+        jet.grad.spot = 1.0;
+        jet
+    }
+
+    fn forward(value: f64) -> Self {
+        let mut jet = Self::constant(value);
+        jet.grad.forward = 1.0;
+        jet
+    }
+
+    // Keep the other derivatives zero even if the discount slope overflows.
+    fn with_discount(value: f64, slope: f64) -> Self {
+        let mut jet = Self::constant(value);
+        jet.grad.discount = slope;
+        jet
+    }
+
+    fn payment_pv(value: f64) -> Self {
+        let mut jet = Self::constant(value);
+        jet.grad.payment_pv = 1.0;
+        jet
+    }
+
+    fn volatility(value: f64) -> Self {
+        let mut jet = Self::constant(value);
+        jet.grad.volatility = 1.0;
+        jet
+    }
+
+    fn map(self, value: f64, slope: f64) -> Self {
+        Self::new(value, self.grad.map(|x| x * slope))
+    }
+
+    fn scale(self, factor: f64) -> Self {
+        self.map(self.value * factor, factor)
+    }
+
+    fn exp(self) -> Self {
+        let value = self.value.exp();
+        self.map(value, value)
+    }
+
+    fn powf(self, exponent: f64) -> Self {
+        let value = self.value.powf(exponent);
+        self.map(value, exponent * value / self.value)
+    }
+
+    fn abs_ln(self) -> Self {
+        let log = self.value.ln();
+        self.map(log.abs(), log.signum() / self.value)
+    }
+
+    fn max(self, rhs: Self) -> Self {
+        if rhs.value > self.value { rhs } else { self }
+    }
+
+    // Match the scalar price exactly, but keep the continuation gradient
+    // on roundoff ties. Include the strike to scale near-zero payoffs.
+    fn try_exercise(&mut self, exercise: Self, strike: f64) -> bool {
+        const EXERCISE_TIE_TOL: f64 = 1e-12;
+        let scale = strike.max(self.value).max(exercise.value);
+        let exercised = exercise.value > self.value + EXERCISE_TIE_TOL * scale;
+        self.value = self.value.max(exercise.value);
+        if exercised {
+            self.grad = exercise.grad;
+        }
+        exercised
+    }
+
+    fn clamp(self, low: f64, high: f64) -> Self {
+        if (low..=high).contains(&self.value) {
+            self
+        } else {
+            Self::constant(self.value.clamp(low, high))
+        }
+    }
+
+    fn payoff(self, sign: f64, strike: f64) -> Self {
+        Self::default().max(self.map(sign * (self.value - strike), sign))
+    }
+}
+
+impl ops::Add for Jet {
+    type Output = Self;
+
+    fn add(self, rhs: Self) -> Self {
+        let grad = self.grad.zip(rhs.grad, |x, y| x + y);
+        Self::new(self.value + rhs.value, grad)
+    }
+}
+
+impl ops::Sub for Jet {
+    type Output = Self;
+
+    fn sub(self, rhs: Self) -> Self {
+        let grad = self.grad.zip(rhs.grad, |x, y| x - y);
+        Self::new(self.value - rhs.value, grad)
+    }
+}
+
+#[expect(clippy::suspicious_arithmetic_impl, reason = "Product rule")]
+impl ops::Mul for Jet {
+    type Output = Self;
+
+    fn mul(self, rhs: Self) -> Self {
+        let grad = self
+            .grad
+            .zip(rhs.grad, |x, y| self.value * y + rhs.value * x);
+        Self::new(self.value * rhs.value, grad)
+    }
+}
+
+#[expect(clippy::suspicious_arithmetic_impl, reason = "Quotient rule")]
+impl ops::Div for Jet {
+    type Output = Self;
+
+    fn div(self, rhs: Self) -> Self {
+        let value = self.value / rhs.value;
+        let grad = self.grad.zip(rhs.grad, |x, y| (x - value * y) / rhs.value);
+        Self { value, grad }
+    }
+}
+
+enum Underlying {
+    Spot,
+    Futures,
+}
+
 #[derive(Default)]
 struct Earlier {
     discounts: Vec<f64>,
@@ -561,18 +573,6 @@ struct Node {
     spot: Jet,
     american: Jet,
     european: Jet,
-}
-
-impl TerminalKnot {
-    /// Discounted sensitivities to the forward and standard deviation.
-    pub(super) fn slopes(&self, sign: f64, strike: f64, spot: f64, s: f64) -> (f64, f64) {
-        if s * s <= MIN_VARIANCE {
-            let payoff = Jet::forward(spot).payoff(sign, strike);
-            return (self.discount * payoff.grad.forward, 0.0);
-        }
-        let (delta, density) = black_slopes(sign, strike / spot, s);
-        (self.discount * delta, spot * self.discount * density)
-    }
 }
 
 impl TangentLattice {

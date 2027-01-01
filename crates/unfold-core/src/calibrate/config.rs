@@ -14,6 +14,7 @@
 
 use exn::bail;
 
+use crate::pricing::american::validate_tree_steps;
 use crate::support::error::Result;
 use crate::support::error::UnfoldError;
 use crate::support::error::non_negative;
@@ -21,7 +22,59 @@ use crate::support::error::positive;
 
 pub(super) const GAP: f64 = 1e-8;
 pub(super) const LOGNORMAL: f64 = 0.002;
-const MAX_SPLINE_INTERVALS: usize = 4_096;
+
+/// Joint calibration and tree pricing for American contracts.
+///
+/// [`Expiry::price`](crate::Expiry::price) uses the same minimum tree size as
+/// the fit. To reprice with a different minimum, use
+/// [`Pricer::with_min_tree_steps`](crate::Pricer::with_min_tree_steps).
+#[derive(Debug, Clone)]
+pub struct AmericanConfig {
+    /// Maximum joint updates per delivery after the initial fit (default `60`).
+    /// Retries, dividend debiasing and recertification share this budget.
+    /// Must be positive and less than `usize::MAX`. Convergence requires at
+    /// least two updates. Exhaustion returns a solver failure.
+    pub max_iterations: usize,
+    /// Strictly positive tolerance in each quote's ticks (default `0.1`).
+    /// Spot and futures fits check repriced quote movements and stationarity
+    /// of the joint fit. Spot also checks carry and both exercise premiums
+    /// at every listed strike.
+    pub tolerance_ticks: f64,
+    /// Minimum binomial tree size in `2..=4096` steps (default `75`).
+    /// Long-dated spot contracts may use more steps. After joint calibration,
+    /// reported prices, quote scores and audits use a locally refined exercise
+    /// grid to reduce discretization error near the exercise boundary.
+    pub min_tree_steps: usize,
+}
+
+impl Default for AmericanConfig {
+    fn default() -> Self {
+        Self {
+            max_iterations: 60,
+            tolerance_ticks: 0.1,
+            min_tree_steps: 75,
+        }
+    }
+}
+
+impl AmericanConfig {
+    /// Check the iteration limit, convergence tolerance and tree size.
+    pub fn validate(&self) -> Result<()> {
+        if self.max_iterations == 0 {
+            bail!(UnfoldError::invalid_input(
+                "american.max_iterations must be at least 1",
+            ));
+        }
+        if self.max_iterations == usize::MAX {
+            bail!(UnfoldError::invalid_input(format!(
+                "american.max_iterations must leave room for the initial fit, got {}",
+                self.max_iterations
+            )));
+        }
+        validate_tree_steps(self.min_tree_steps)?;
+        positive("american.tolerance_ticks", self.tolerance_ticks)
+    }
+}
 
 /// Controls grid resolution, smoothing, quote uncertainty, tail behavior,
 /// solver tolerances and anchoring to a previous fit.
@@ -105,3 +158,5 @@ impl SplineConfig {
         Ok(())
     }
 }
+
+const MAX_SPLINE_INTERVALS: usize = 4_096;

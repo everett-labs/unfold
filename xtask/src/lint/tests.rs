@@ -285,16 +285,18 @@ fn syntax_errors_fail_loudly_instead_of_skipping_file() {
 fn production_accepts_crate_imports_pub_reexports_and_local_enum_use() {
     let source = r#"
 mod child;
+
+use crate::black::erfcx;
+use crate::spline_qp::direct::DirectFit;
+
 pub use crate::sample::child;
 pub use crate::sample::child::Exported;
 
 pub(crate) use crate::sample::child::Internal;
 pub(super) use crate::sample::child::ParentOnly;
 pub(in crate::sample) use crate::sample::child::Scoped;
-pub(super) struct VisibleToParent;
 
-use crate::black::erfcx;
-use crate::spline_qp::direct::DirectFit;
+pub(super) struct VisibleToParent;
 
 enum Mode { Fast }
 
@@ -496,6 +498,14 @@ mod helper {}
 #[test]
 fn import_groups_accept_ordered_separated_attributed_and_commented_blocks() {
     let source = r#"
+mod inner {
+    use std::fmt;
+
+    use crate::a::Alpha;
+
+    pub use crate::a::Exported;
+}
+
 use alloc::vec::Vec;
 use core::fmt;
 use ::std::collections::BTreeMap;
@@ -520,14 +530,6 @@ pub use crate::b::Other;
 
 pub(crate) use crate::a::Internal;
 pub(super) use crate::b::ParentOnly;
-
-mod inner {
-    use std::fmt;
-
-    use crate::a::Alpha;
-
-    pub use crate::a::Exported;
-}
 
 #[cfg(test)]
 use std::collections::HashMap;
@@ -604,8 +606,6 @@ use crate::a::Alpha;
 pub use crate::a::Exported;
 /// Doc comment alone does not replace the blank line between groups.
 pub(crate) use crate::a::Internal;
-
-const SEP: usize = 0;
 
 use {std::path::Path, crate::b::Beta};
 use ::{std::io as std_io, serde::Deserialize};
@@ -1076,6 +1076,8 @@ mod defining;
 pub use crate::defining::RootReexport;
 "#;
     let consumer = r#"
+use crate::defining::Item;
+
 macro_rules! good_rules {
     ($self:ident) => {
         use crate::defining::Item;
@@ -1096,8 +1098,6 @@ macro_rules! good_rules {
         }
     };
 }
-
-use crate::defining::Item;
 
 fn good_invocations(&self) {
     let _ = vec![

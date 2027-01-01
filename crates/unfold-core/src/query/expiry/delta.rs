@@ -14,6 +14,30 @@
 
 //! Invert signed Black delta by matching OTM prices at fixed d1.
 
+use std::convert::Infallible;
+use std::f64::consts::FRAC_1_SQRT_2;
+use std::f64::consts::PI;
+use std::result;
+
+use exn::bail;
+
+use crate::ir::contract::DeltaBasis;
+use crate::ir::contract::OptionKind;
+use crate::ir::contract::OptionKind::Call;
+use crate::ir::spline::CallSpline;
+use crate::pricing::black::black_forward_delta;
+use crate::pricing::black::black_otm_price_at_fixed_d1;
+use crate::query::cache::QuerySurface;
+use crate::query::expiry::Mixture;
+use crate::query::expiry::Ratio;
+use crate::query::expiry::Source;
+use crate::support::error::Result;
+use crate::support::error::UnfoldError;
+use crate::support::error::positive;
+use crate::support::numerics::erfcx;
+use crate::support::numerics::norm_cdf_inv;
+use crate::support::numerics::norm_pdf;
+
 pub(super) fn resolve(
     source: Source<'_>,
     maturity: f64,
@@ -134,30 +158,6 @@ pub(super) fn resolve(
     Ok(found)
 }
 
-use std::convert::Infallible;
-use std::f64::consts::FRAC_1_SQRT_2;
-use std::f64::consts::PI;
-use std::result;
-
-use exn::bail;
-
-use crate::ir::contract::OptionKind;
-use crate::ir::contract::OptionKind::Call;
-use crate::ir::spline::CallSpline;
-use crate::pricing::black::DeltaBasis;
-use crate::pricing::black::black_forward_delta;
-use crate::pricing::black::black_otm_price_at_fixed_d1;
-use crate::query::cache::QuerySurface;
-use crate::query::expiry::Mixture;
-use crate::query::expiry::Ratio;
-use crate::query::expiry::Source;
-use crate::support::error::Result;
-use crate::support::error::UnfoldError;
-use crate::support::error::positive;
-use crate::support::numerics::erfcx;
-use crate::support::numerics::norm_cdf_inv;
-use crate::support::numerics::norm_pdf;
-
 /// One resolved smile point in Delta coordinates.
 #[derive(Debug, Clone, Copy, PartialEq, serde::Serialize)]
 pub struct DeltaPoint {
@@ -191,6 +191,47 @@ pub(super) fn multiplier(
     };
     positive("delta multiplier", m)?;
     Ok(m)
+}
+
+impl<'a> Mixture<'a> {
+    fn active(self) -> impl Iterator<Item = (f64, &'a CallSpline)> {
+        self.components()
+            .filter(|(w, _)| *w != 0.)
+            .map(|(w, e)| (w, e.surface.curve(e.index)))
+    }
+
+    // Match the one-sided limit of the full call, including negative component wings.
+    fn wing_limit(self, j: f64) -> f64 {
+        let intrinsic = (1. - j).max(0.);
+        let call: f64 = self
+            .active()
+            .map(|(w, curve)| {
+                let (left, right) = curve.join_bounds();
+                let price = if j == left {
+                    intrinsic + curve.put
+                } else if j == right {
+                    curve.right
+                } else {
+                    curve.call(j)
+                };
+                w * price
+            })
+            .sum();
+        (call - intrinsic).max(0.)
+    }
+
+    fn joins(self) -> Vec<f64> {
+        let mut joins = self
+            .active()
+            .flat_map(|(_, c)| {
+                let (left, right) = c.join_bounds();
+                [left, right]
+            })
+            .collect::<Vec<_>>();
+        joins.sort_unstable_by(f64::total_cmp);
+        joins.dedup();
+        joins
+    }
 }
 
 fn fixed_d1(kind: OptionKind, delta: f64, m: f64) -> Result<Option<f64>> {
@@ -293,47 +334,6 @@ fn abs_d2(z: f64, turn: f64, x: f64) -> f64 {
         (2. * ((x - turn) / turn).ln_1p()).sqrt()
     } else {
         z.mul_add(z, 2. * x.ln()).sqrt()
-    }
-}
-
-impl<'a> Mixture<'a> {
-    fn active(self) -> impl Iterator<Item = (f64, &'a CallSpline)> {
-        self.components()
-            .filter(|(w, _)| *w != 0.)
-            .map(|(w, e)| (w, e.surface.curve(e.index)))
-    }
-
-    // Match the one-sided limit of the full call, including negative component wings.
-    fn wing_limit(self, j: f64) -> f64 {
-        let intrinsic = (1. - j).max(0.);
-        let call: f64 = self
-            .active()
-            .map(|(w, curve)| {
-                let (left, right) = curve.join_bounds();
-                let price = if j == left {
-                    intrinsic + curve.put
-                } else if j == right {
-                    curve.right
-                } else {
-                    curve.call(j)
-                };
-                w * price
-            })
-            .sum();
-        (call - intrinsic).max(0.)
-    }
-
-    fn joins(self) -> Vec<f64> {
-        let mut joins = self
-            .active()
-            .flat_map(|(_, c)| {
-                let (left, right) = c.join_bounds();
-                [left, right]
-            })
-            .collect::<Vec<_>>();
-        joins.sort_unstable_by(f64::total_cmp);
-        joins.dedup();
-        joins
     }
 }
 

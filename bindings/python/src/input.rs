@@ -101,56 +101,6 @@ pub(crate) fn contract(row: &Bound<'_, PyAny>, i: usize) -> PyResult<(OptionKind
     Ok((kind(&name, &format!("contracts[{i}] kind"))?, strike))
 }
 
-struct Record<'a, 'py> {
-    data: &'a Bound<'py, PyDict>,
-    path: &'a str,
-}
-
-impl<'a, 'py> Record<'a, 'py> {
-    fn new(record: &'a Bound<'py, PyAny>, path: &'a str, keys: &[&str]) -> PyResult<Self> {
-        let data = record
-            .cast::<PyDict>()
-            .map_err(|_| PyTypeError::new_err(format!("{path} must be a dictionary")))?;
-        for key in data.keys() {
-            let key = key.extract::<String>()?;
-            if !keys.contains(&key.as_str()) {
-                return Err(invalid(format!("{path}: unknown field `{key}`")));
-            }
-        }
-        Ok(Self { data, path })
-    }
-
-    fn required(&self, key: &str) -> PyResult<Bound<'py, PyAny>> {
-        self.data
-            .get_item(key)?
-            .ok_or_else(|| PyTypeError::new_err(format!("{}.{} is required", self.path, key)))
-    }
-
-    fn number(&self, key: &str) -> PyResult<f64> {
-        number(&self.required(key)?, &format!("{}.{}", self.path, key))
-    }
-
-    fn optional_number(&self, key: &str) -> PyResult<Option<f64>> {
-        self.data
-            .get_item(key)?
-            .filter(|v| !v.is_none())
-            .map(|v| number(&v, &format!("{}.{}", self.path, key)))
-            .transpose()
-    }
-
-    fn optional_string(&self, key: &str) -> PyResult<Option<String>> {
-        self.data
-            .get_item(key)?
-            .filter(|v| !v.is_none())
-            .map(|v| {
-                v.extract().map_err(|err| {
-                    context(v.py(), err, format!("{}.{key} must be a string", self.path))
-                })
-            })
-            .transpose()
-    }
-}
-
 pub(crate) fn chain(input: &Bound<'_, PyAny>) -> PyResult<OptionChain> {
     let c = Record::new(
         input,
@@ -242,6 +192,56 @@ pub(crate) fn snapshot(value: &Bound<'_, PyAny>) -> PyResult<unfold_core::Surfac
     let record = value.cast_exact::<PyDict>()?;
     snapshot_record(record, "snapshot")?;
     pythonize::depythonize(record).map_err(|err| invalid(err.to_string()))
+}
+
+struct Record<'a, 'py> {
+    data: &'a Bound<'py, PyDict>,
+    path: &'a str,
+}
+
+impl<'a, 'py> Record<'a, 'py> {
+    fn new(record: &'a Bound<'py, PyAny>, path: &'a str, keys: &[&str]) -> PyResult<Self> {
+        let data = record
+            .cast::<PyDict>()
+            .map_err(|_| PyTypeError::new_err(format!("{path} must be a dictionary")))?;
+        for key in data.keys() {
+            let key = key.extract::<String>()?;
+            if !keys.contains(&key.as_str()) {
+                return Err(invalid(format!("{path}: unknown field `{key}`")));
+            }
+        }
+        Ok(Self { data, path })
+    }
+
+    fn required(&self, key: &str) -> PyResult<Bound<'py, PyAny>> {
+        self.data
+            .get_item(key)?
+            .ok_or_else(|| PyTypeError::new_err(format!("{}.{} is required", self.path, key)))
+    }
+
+    fn number(&self, key: &str) -> PyResult<f64> {
+        number(&self.required(key)?, &format!("{}.{}", self.path, key))
+    }
+
+    fn optional_number(&self, key: &str) -> PyResult<Option<f64>> {
+        self.data
+            .get_item(key)?
+            .filter(|v| !v.is_none())
+            .map(|v| number(&v, &format!("{}.{}", self.path, key)))
+            .transpose()
+    }
+
+    fn optional_string(&self, key: &str) -> PyResult<Option<String>> {
+        self.data
+            .get_item(key)?
+            .filter(|v| !v.is_none())
+            .map(|v| {
+                v.extract().map_err(|err| {
+                    context(v.py(), err, format!("{}.{key} must be a string", self.path))
+                })
+            })
+            .transpose()
+    }
 }
 
 fn check_scalar(value: &Bound<'_, PyAny>) -> PyResult<()> {

@@ -26,11 +26,11 @@ mod probe;
 mod qp;
 mod quotes;
 
+pub use crate::calibrate::config::AmericanConfig;
 pub use crate::calibrate::config::SplineConfig;
 
 pub(crate) use crate::calibrate::american::AmericanFit;
 pub(crate) use crate::calibrate::american::AmericanFitConfig;
-pub(crate) use crate::calibrate::american::AmericanPlateau;
 pub(crate) use crate::calibrate::american::AmericanSeed;
 pub(crate) use crate::calibrate::american::CashPolicy;
 pub(crate) use crate::calibrate::american::fit as fit_american;

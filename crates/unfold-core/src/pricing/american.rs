@@ -39,7 +39,6 @@ use crate::pricing::american::tangent::Tangent;
 use crate::pricing::american::tangent::trace_fits;
 use crate::support::error::Result;
 use crate::support::error::UnfoldError;
-use crate::support::error::positive;
 use crate::support::numerics::interp_clamped;
 use crate::support::numerics::interp_clamped_by;
 use crate::support::numerics::log_ratio;
@@ -54,6 +53,15 @@ pub(crate) use crate::pricing::american::clock::exercise_iv_status;
 pub(crate) use crate::pricing::american::clock::increasing_atm_variances;
 pub(crate) use crate::pricing::american::clock::iv_at_ratio;
 pub(crate) use crate::pricing::american::clock::variance_clock;
+
+#[derive(Clone, Copy)]
+pub(crate) struct ExercisePremium(f64);
+
+impl ExercisePremium {
+    pub(crate) fn value(self) -> f64 {
+        self.0
+    }
+}
 
 #[derive(Debug, PartialEq)]
 pub(crate) struct CashDividend<T = f64> {
@@ -199,80 +207,8 @@ pub(crate) fn validate_trace(steps: usize) -> Result<()> {
     Ok(())
 }
 
-fn cash_flows_before(schedule: &DividendSchedule, maturity: f64) -> Vec<CashDividend> {
-    cash_events_before(&schedule.events, maturity)
-        .map(|event| CashDividend {
-            time: event.estimated_time,
-            amount: event.estimated_cash,
-        })
-        .collect()
-}
-
 /// Bound the quadratic work of tree rollback and storage of the adjoint trace.
 pub(crate) const MAX_TREE_STEPS: usize = 4_096;
-
-const MIN_PREPAID_RATIO: f64 = 1e-12;
-
-/// Joint calibration and tree pricing for American contracts.
-///
-/// [`Expiry::price`](crate::Expiry::price) uses the same minimum tree size as
-/// the fit. To reprice with a different minimum, use
-/// [`Pricer::with_min_tree_steps`](crate::Pricer::with_min_tree_steps).
-#[derive(Debug, Clone)]
-pub struct AmericanConfig {
-    /// Maximum joint updates per delivery after the initial fit (default `60`).
-    /// Retries, dividend debiasing and recertification share this budget.
-    /// Must be positive and less than `usize::MAX`. Convergence requires at
-    /// least two updates. Exhaustion returns a solver failure.
-    pub max_iterations: usize,
-    /// Strictly positive tolerance in each quote's ticks (default `0.1`).
-    /// Spot and futures fits check repriced quote movements and stationarity
-    /// of the joint fit. Spot also checks carry and both exercise premiums
-    /// at every listed strike.
-    pub tolerance_ticks: f64,
-    /// Minimum binomial tree size in `2..=4096` steps (default `75`).
-    /// Long-dated spot contracts may use more steps. After joint calibration,
-    /// reported prices, quote scores and audits use a locally refined exercise
-    /// grid to reduce discretization error near the exercise boundary.
-    pub min_tree_steps: usize,
-}
-
-impl Default for AmericanConfig {
-    fn default() -> Self {
-        Self {
-            max_iterations: 60,
-            tolerance_ticks: 0.1,
-            min_tree_steps: 75,
-        }
-    }
-}
-
-impl AmericanConfig {
-    /// Check the iteration limit, convergence tolerance and tree size.
-    pub fn validate(&self) -> Result<()> {
-        if self.max_iterations == 0 {
-            bail!(UnfoldError::invalid_input(
-                "american.max_iterations must be at least 1",
-            ));
-        }
-        if self.max_iterations == usize::MAX {
-            bail!(UnfoldError::invalid_input(format!(
-                "american.max_iterations must leave room for the initial fit, got {}",
-                self.max_iterations
-            )));
-        }
-        validate_tree_steps(self.min_tree_steps)?;
-        positive("american.tolerance_ticks", self.tolerance_ticks)
-    }
-}
-
-fn spot_tree_steps(min_steps: usize, maturity: f64) -> usize {
-    if maturity > 1.0 {
-        min_steps.max((75.0 * maturity).round().min(150.0) as usize)
-    } else {
-        min_steps
-    }
-}
 
 /// Carry and volatility can come from different passes. All strikes and
 /// maturities on one delivery share its schedule.
@@ -558,6 +494,25 @@ impl ExerciseFloor {
                 .zip(carry.d[..j].iter().copied())
                 .collect(),
         }
+    }
+}
+
+fn cash_flows_before(schedule: &DividendSchedule, maturity: f64) -> Vec<CashDividend> {
+    cash_events_before(&schedule.events, maturity)
+        .map(|event| CashDividend {
+            time: event.estimated_time,
+            amount: event.estimated_cash,
+        })
+        .collect()
+}
+
+const MIN_PREPAID_RATIO: f64 = 1e-12;
+
+fn spot_tree_steps(min_steps: usize, maturity: f64) -> usize {
+    if maturity > 1.0 {
+        min_steps.max((75.0 * maturity).round().min(150.0) as usize)
+    } else {
+        min_steps
     }
 }
 

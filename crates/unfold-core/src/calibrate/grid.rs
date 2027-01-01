@@ -13,6 +13,28 @@
 // limitations under the License.
 
 //! Expiry-local grids with nested joins and ordered tail decay within each delivery.
+
+use std::f64::consts::FRAC_1_SQRT_2;
+
+use exn::bail;
+
+use crate::calibrate::SplineConfig;
+use crate::calibrate::quotes::ExpiryObservations;
+use crate::calibrate::quotes::LOG_STRIKE_TOLERANCE;
+use crate::calibrate::quotes::Observation;
+use crate::ir::carry::Carry;
+use crate::ir::chain::DeliverySlice;
+use crate::ir::chain::PreparedChain;
+use crate::ir::contract::OptionKind;
+use crate::pricing::black::black_price;
+use crate::pricing::black::implied_s_from_time_value;
+use crate::support::error::Result;
+use crate::support::error::ResultContextExt;
+use crate::support::error::UnfoldError;
+use crate::support::numerics::erfcx;
+use crate::support::numerics::log_ratio;
+use crate::support::numerics::median;
+
 // As in the production grid, match relative endpoint slopes. Use exact Black
 // slopes for a flat lognormal reference. By put-call symmetry the right call's
 // absolute elasticity at +k is the left put's elasticity at -k minus one.
@@ -53,27 +75,6 @@ pub(super) fn coarse_body(w: f64, strikes: &[f64]) -> bool {
             .windows(2)
             .any(|p| p[0] <= 0. && p[1] >= 0. && p[1] - p[0] >= 0.5 * w)
 }
-
-use std::f64::consts::FRAC_1_SQRT_2;
-
-use exn::bail;
-
-use crate::calibrate::SplineConfig;
-use crate::calibrate::quotes::ExpiryObservations;
-use crate::calibrate::quotes::LOG_STRIKE_TOLERANCE;
-use crate::calibrate::quotes::Observation;
-use crate::ir::carry::Carry;
-use crate::ir::chain::DeliverySlice;
-use crate::ir::chain::PreparedChain;
-use crate::ir::contract::OptionKind;
-use crate::pricing::black::black_price;
-use crate::pricing::black::implied_s_from_time_value;
-use crate::support::error::Result;
-use crate::support::error::ResultContextExt;
-use crate::support::error::UnfoldError;
-use crate::support::numerics::erfcx;
-use crate::support::numerics::log_ratio;
-use crate::support::numerics::median;
 
 pub(super) struct DeliveryGrid {
     left: f64,

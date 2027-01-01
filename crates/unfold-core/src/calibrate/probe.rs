@@ -34,6 +34,7 @@ use crate::calibrate::grid::coarse_body;
 use crate::calibrate::qp::PredictorPolicy;
 use crate::calibrate::qp::Qp;
 use crate::calibrate::qp::Row;
+use crate::calibrate::quotes::EuropeanCall;
 use crate::calibrate::quotes::ExpiryObservations;
 use crate::calibrate::quotes::GUARD;
 use crate::calibrate::quotes::Smoothing;
@@ -402,9 +403,10 @@ impl<'a> Probe<'a> {
                         &mut qp,
                         &mut pending,
                         basis.call(o.x) * carry.premium_scale(j),
-                        pilot
-                            .normalized_call(o.x)
-                            .to_contract_call(carry.premium_scale(j)),
+                        EuropeanCall::from_normalized(
+                            pilot.normalized_call(o.x),
+                            carry.premium_scale(j),
+                        ),
                         weight,
                     );
                 }

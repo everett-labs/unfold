@@ -57,135 +57,7 @@ use crate::lint::tokens::ScannedItem;
 use crate::lint::tokens::normalize_ident;
 use crate::lint::tokens::scan_tokens;
 use crate::lint::walk::is_test_only;
-
-const TARGET_CRATE: &str = "unfold-core";
-
-const LAYER_POLICIES: &[LayerPolicy] = &[
-    LayerPolicy {
-        module: "support",
-        layer: "L0",
-        allowed_internal: &[Module("support")],
-        kind: Library(Independent(&["error", "numerics", "parallel"])),
-        forbidden_external: &["clarabel"],
-    },
-    LayerPolicy {
-        module: "ir",
-        layer: "L1",
-        allowed_internal: &[
-            Submodule("support", "error"),
-            Submodule("support", "numerics"),
-            Module("ir"),
-        ],
-        kind: Library(Ordered(&[
-            "prices", "contract", "chain", "carry", "spline", "surface",
-        ])),
-        forbidden_external: &["clarabel"],
-    },
-    LayerPolicy {
-        module: "pricing",
-        layer: "L2",
-        allowed_internal: &[Module("support"), Module("ir"), Module("pricing")],
-        kind: Library(Ordered(&["black", "american", "calendar"])),
-        forbidden_external: &["clarabel"],
-    },
-    LayerPolicy {
-        module: "prepare",
-        layer: "L3a",
-        allowed_internal: &[
-            Module("support"),
-            Module("ir"),
-            Module("pricing"),
-            Module("prepare"),
-        ],
-        kind: Facade,
-        forbidden_external: &["clarabel"],
-    },
-    LayerPolicy {
-        module: "parity",
-        layer: "L3b",
-        allowed_internal: &[
-            Module("support"),
-            Module("ir"),
-            Module("pricing"),
-            Module("prepare"),
-            Module("parity"),
-        ],
-        kind: Facade,
-        forbidden_external: &[],
-    },
-    LayerPolicy {
-        module: "calibrate",
-        layer: "L3b",
-        allowed_internal: &[
-            Module("support"),
-            Module("ir"),
-            Module("pricing"),
-            Module("prepare"),
-            Module("calibrate"),
-        ],
-        kind: Facade,
-        forbidden_external: &[],
-    },
-    LayerPolicy {
-        module: "query",
-        layer: "L3b",
-        allowed_internal: &[
-            Module("support"),
-            Module("ir"),
-            Module("pricing"),
-            Module("query"),
-        ],
-        kind: Library(Unrestricted(&["audit", "cache", "carry", "expiry"])),
-        forbidden_external: &["clarabel"],
-    },
-    LayerPolicy {
-        module: "snapshot",
-        layer: "L3b",
-        allowed_internal: &[
-            Module("support"),
-            Module("ir"),
-            Module("pricing"),
-            Module("snapshot"),
-        ],
-        kind: Facade,
-        forbidden_external: &["clarabel"],
-    },
-    LayerPolicy {
-        module: "engine",
-        layer: "L4",
-        allowed_internal: &[
-            Module("support"),
-            Module("ir"),
-            Module("pricing"),
-            Module("prepare"),
-            Module("parity"),
-            Module("calibrate"),
-            Module("query"),
-            Module("snapshot"),
-            Module("engine"),
-        ],
-        kind: Facade,
-        forbidden_external: &["clarabel"],
-    },
-    LayerPolicy {
-        module: "api",
-        layer: "L5",
-        allowed_internal: &[
-            Module("support"),
-            Module("ir"),
-            Module("pricing"),
-            Module("prepare"),
-            Module("parity"),
-            Module("calibrate"),
-            Module("query"),
-            Module("snapshot"),
-            Module("engine"),
-            Module("api"),
-        ],
-        kind: Facade,
-        forbidden_external: &["clarabel"],
-    },
-];
+use crate::lint::walk::nominal_path;
 
 pub(super) struct LayerBoundaries;
 
@@ -440,6 +312,135 @@ impl Rule for LayerBoundaries {
     }
 }
 
+const TARGET_CRATE: &str = "unfold-core";
+
+const LAYER_POLICIES: &[LayerPolicy] = &[
+    LayerPolicy {
+        module: "support",
+        layer: "L0",
+        allowed_internal: &[Module("support")],
+        kind: Library(Independent(&["error", "numerics", "parallel"])),
+        forbidden_external: &["clarabel"],
+    },
+    LayerPolicy {
+        module: "ir",
+        layer: "L1",
+        allowed_internal: &[
+            Submodule("support", "error"),
+            Submodule("support", "numerics"),
+            Module("ir"),
+        ],
+        kind: Library(Ordered(&[
+            "prices", "contract", "chain", "carry", "spline", "surface",
+        ])),
+        forbidden_external: &["clarabel"],
+    },
+    LayerPolicy {
+        module: "pricing",
+        layer: "L2",
+        allowed_internal: &[Module("support"), Module("ir"), Module("pricing")],
+        kind: Library(Ordered(&["black", "american", "calendar"])),
+        forbidden_external: &["clarabel"],
+    },
+    LayerPolicy {
+        module: "prepare",
+        layer: "L3a",
+        allowed_internal: &[
+            Module("support"),
+            Module("ir"),
+            Module("pricing"),
+            Module("prepare"),
+        ],
+        kind: Facade,
+        forbidden_external: &["clarabel"],
+    },
+    LayerPolicy {
+        module: "parity",
+        layer: "L3b",
+        allowed_internal: &[
+            Module("support"),
+            Module("ir"),
+            Module("pricing"),
+            Module("prepare"),
+            Module("parity"),
+        ],
+        kind: Facade,
+        forbidden_external: &[],
+    },
+    LayerPolicy {
+        module: "calibrate",
+        layer: "L3b",
+        allowed_internal: &[
+            Module("support"),
+            Module("ir"),
+            Module("pricing"),
+            Module("prepare"),
+            Module("calibrate"),
+        ],
+        kind: Facade,
+        forbidden_external: &[],
+    },
+    LayerPolicy {
+        module: "query",
+        layer: "L3b",
+        allowed_internal: &[
+            Module("support"),
+            Module("ir"),
+            Module("pricing"),
+            Module("query"),
+        ],
+        kind: Library(Unrestricted(&["audit", "cache", "carry", "expiry"])),
+        forbidden_external: &["clarabel"],
+    },
+    LayerPolicy {
+        module: "snapshot",
+        layer: "L3b",
+        allowed_internal: &[
+            Module("support"),
+            Module("ir"),
+            Module("pricing"),
+            Module("snapshot"),
+        ],
+        kind: Facade,
+        forbidden_external: &["clarabel"],
+    },
+    LayerPolicy {
+        module: "engine",
+        layer: "L4",
+        allowed_internal: &[
+            Module("support"),
+            Module("ir"),
+            Module("pricing"),
+            Module("prepare"),
+            Module("parity"),
+            Module("calibrate"),
+            Module("query"),
+            Module("snapshot"),
+            Module("engine"),
+        ],
+        kind: Facade,
+        forbidden_external: &["clarabel"],
+    },
+    LayerPolicy {
+        module: "api",
+        layer: "L5",
+        allowed_internal: &[
+            Module("support"),
+            Module("ir"),
+            Module("pricing"),
+            Module("prepare"),
+            Module("parity"),
+            Module("calibrate"),
+            Module("query"),
+            Module("snapshot"),
+            Module("engine"),
+            Module("api"),
+        ],
+        kind: Facade,
+        forbidden_external: &["clarabel"],
+    },
+];
+
 enum PathKind {
     Use { is_glob: bool },
     Inline,
@@ -538,18 +539,6 @@ fn trait_input_path(ty: &Type) -> Option<&Path> {
     match args.args.first() {
         Some(GenericArgument::Type(inner)) => trait_input_path(inner),
         _ => Some(path),
-    }
-}
-
-// References preserve locality. A local type nested in Vec<Local> does not
-// make Vec local, nor does an associated type inherit its owner's locality.
-fn nominal_path(ty: &Type) -> Option<&Path> {
-    match ty {
-        Type::Reference(r) => nominal_path(&r.elem),
-        Type::Group(g) => nominal_path(&g.elem),
-        Type::Paren(p) => nominal_path(&p.elem),
-        Type::Path(p) if p.qself.is_none() => Some(&p.path),
-        _ => None,
     }
 }
 

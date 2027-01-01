@@ -33,12 +33,6 @@ pub(super) const JUMP_DRIFT_MARGIN: f64 = 1.25;
 
 pub(super) const FINE: usize = 4 * FRONT;
 
-const EX_DATE_TOL: f64 = 1e-12;
-
-// Four quarter-steps have the variance of one coarse step with half
-// its log jump. Keep the analytic final interval on the coarse mesh.
-const FRONT: usize = 8;
-
 pub(super) struct Lattice {
     pub fine_steps: usize,
     pub escrowed_spot: f64,
@@ -83,27 +77,6 @@ pub(super) struct ExerciseEvent {
     pub pv_after: f64,
 }
 
-struct Level {
-    time: f64,
-    discount: f64,
-    escrowed_forward: f64,
-}
-
-impl Level {
-    fn discount_to(&self, discount: f64) -> f64 {
-        (discount / self.discount.max(MIN_SCALE)).clamp(MIN_STEP_DISCOUNT, MAX_STEP_DISCOUNT)
-    }
-
-    /// The same one-step bounds apply at grid dates and off-grid ex-dates.
-    fn factors_to(&self, discount: f64, escrowed_forward: f64, spot: f64) -> (f64, f64) {
-        let discount = self.discount_to(discount);
-        // Anchoring to the terminal forward can lower the path below the raw escrow floor.
-        let growth = (escrowed_forward / self.escrowed_forward.max(spot * MIN_SCALE))
-            .clamp(MIN_STEP_GROWTH, MAX_STEP_GROWTH);
-        (discount, growth)
-    }
-}
-
 impl<'a> DriftModel<'a> {
     fn discount_schedule(self) -> Option<&'a TreeSchedule<'a>> {
         match self {
@@ -111,40 +84,6 @@ impl<'a> DriftModel<'a> {
             Self::ContinuousSpot => None,
             Self::Futures { discount_schedule } => discount_schedule,
         }
-    }
-}
-
-#[derive(Clone, Copy)]
-struct VarianceClock<'a> {
-    times: &'a [f64],
-    variances: &'a [f64],
-    total: f64,
-}
-
-impl<'a> VarianceClock<'a> {
-    /// All exercise dates use calendar time when variance is too small to invert.
-    fn usable(clock: Option<(&'a [f64], &'a [f64])>) -> Option<Self> {
-        let (times, variances) = clock?;
-        let total = *variances.last()?;
-        (times.len() >= 2 && total > 1e-12).then_some(Self {
-            times,
-            variances,
-            total,
-        })
-    }
-
-    /// Interior node of the inverse clock. At a knot take the right span,
-    /// matching the log-linear carry interpolation at the resulting date.
-    fn time(self, i: usize, n: usize) -> f64 {
-        debug_assert!(i > 0 && i < n);
-        let q = i as f64 / n as f64;
-        let target = q * self.total;
-        let left =
-            (self.variances.partition_point(|&v| v <= target) - 1).min(self.variances.len() - 2);
-        let dv = self.variances[left + 1] - self.variances[left];
-        let dt = self.times[left + 1] - self.times[left];
-        let u = (target - self.variances[left]) / dv;
-        self.times[left] + u * dt
     }
 }
 
@@ -547,4 +486,65 @@ pub(super) fn group_dividends<T>(
         merge(&mut first.amount, &mut next.amount);
         true
     });
+}
+
+const EX_DATE_TOL: f64 = 1e-12;
+
+// Four quarter-steps have the variance of one coarse step with half
+// its log jump. Keep the analytic final interval on the coarse mesh.
+const FRONT: usize = 8;
+
+struct Level {
+    time: f64,
+    discount: f64,
+    escrowed_forward: f64,
+}
+
+impl Level {
+    fn discount_to(&self, discount: f64) -> f64 {
+        (discount / self.discount.max(MIN_SCALE)).clamp(MIN_STEP_DISCOUNT, MAX_STEP_DISCOUNT)
+    }
+
+    /// The same one-step bounds apply at grid dates and off-grid ex-dates.
+    fn factors_to(&self, discount: f64, escrowed_forward: f64, spot: f64) -> (f64, f64) {
+        let discount = self.discount_to(discount);
+        // Anchoring to the terminal forward can lower the path below the raw escrow floor.
+        let growth = (escrowed_forward / self.escrowed_forward.max(spot * MIN_SCALE))
+            .clamp(MIN_STEP_GROWTH, MAX_STEP_GROWTH);
+        (discount, growth)
+    }
+}
+
+#[derive(Clone, Copy)]
+struct VarianceClock<'a> {
+    times: &'a [f64],
+    variances: &'a [f64],
+    total: f64,
+}
+
+impl<'a> VarianceClock<'a> {
+    /// All exercise dates use calendar time when variance is too small to invert.
+    fn usable(clock: Option<(&'a [f64], &'a [f64])>) -> Option<Self> {
+        let (times, variances) = clock?;
+        let total = *variances.last()?;
+        (times.len() >= 2 && total > 1e-12).then_some(Self {
+            times,
+            variances,
+            total,
+        })
+    }
+
+    /// Interior node of the inverse clock. At a knot take the right span,
+    /// matching the log-linear carry interpolation at the resulting date.
+    fn time(self, i: usize, n: usize) -> f64 {
+        debug_assert!(i > 0 && i < n);
+        let q = i as f64 / n as f64;
+        let target = q * self.total;
+        let left =
+            (self.variances.partition_point(|&v| v <= target) - 1).min(self.variances.len() - 2);
+        let dv = self.variances[left + 1] - self.variances[left];
+        let dt = self.times[left + 1] - self.times[left];
+        let u = (target - self.variances[left]) / dv;
+        self.times[left] + u * dt
+    }
 }

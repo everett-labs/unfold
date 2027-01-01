@@ -22,11 +22,11 @@ use crate::calibrate::american::weights::precision;
 use crate::calibrate::american::weights::selected_min_tick;
 use crate::calibrate::quotes::sort_nearest;
 use crate::ir::carry::Carry;
+use crate::ir::carry::carry_caps;
 use crate::ir::carry::log_discount_between;
 use crate::ir::chain::PreparedChain;
 use crate::ir::contract::OptionKind;
 use crate::prepare::Parity;
-use crate::prepare::carry_caps;
 use crate::prepare::line;
 use crate::prepare::parity;
 use crate::prepare::selected_rows;
@@ -157,7 +157,7 @@ pub(super) fn spot_seed(
     let windows = if anchor == SpotAnchor::Unanchored {
         &[][..]
     } else {
-        &seed.plateaus
+        seed.plateaus
     };
     let mut plateau_expiries = vec![false; n];
     for plateau in windows {

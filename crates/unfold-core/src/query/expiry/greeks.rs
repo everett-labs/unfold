@@ -16,11 +16,11 @@
 
 use exn::bail;
 
+use crate::ir::contract::DeltaBasis;
 use crate::ir::contract::OptionKind;
 use crate::ir::contract::OptionKind::Call;
 use crate::ir::contract::OptionKind::Put;
 use crate::pricing::black::BlackGreeks;
-use crate::pricing::black::DeltaBasis;
 use crate::pricing::black::GreekScale;
 use crate::query::cache::QuerySurface;
 use crate::query::expiry::ExpiryView;

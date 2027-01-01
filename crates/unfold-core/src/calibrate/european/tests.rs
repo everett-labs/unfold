@@ -38,6 +38,7 @@ use crate::calibrate::candidate::Candidate;
 use crate::calibrate::probe::coupled_cut;
 use crate::calibrate::qp::Qp;
 use crate::calibrate::qp::Row;
+use crate::calibrate::quotes::EuropeanCall;
 use crate::calibrate::quotes::ExpiryObservations;
 use crate::calibrate::quotes::GUARD;
 use crate::calibrate::quotes::LocalWidth;
@@ -691,7 +692,7 @@ fn deferred_midpoint_and_ask_losses_match_the_full_problem() -> crate::Result<()
     );
     expiry.public_forward = Some(100.);
     let quotes = selected_futures(vec![expiry])?;
-    let probe = NormalizedCall::new(0.04).to_contract_call(100.);
+    let probe = EuropeanCall::from_normalized(NormalizedCall::new(0.04), 100.);
     // Start on the midpoint and below the ask. A competing observation
     // then pulls the common price through both loss boundaries.
     // The quadratic pulls with slope 100. The saturated midpoint pushes

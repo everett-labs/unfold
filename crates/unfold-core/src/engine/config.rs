@@ -12,10 +12,10 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+use crate::calibrate::AmericanConfig;
 use crate::calibrate::SplineConfig;
 use crate::ir::contract::QuoteSelection;
 use crate::parity::CarryConfig;
-use crate::pricing::american::AmericanConfig;
 use crate::support::error::Result;
 
 /// Settings shared by [`unfold_with`](crate::unfold_with) and [`Engine`](crate::Engine).

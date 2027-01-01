@@ -33,11 +33,6 @@ pub(super) struct Separation {
     pub additions: Vec<CalendarCut>,
 }
 
-enum Source {
-    Peak,
-    Bracket,
-}
-
 impl Refinement {
     pub(super) fn new(refresh: bool) -> Self {
         Self {
@@ -114,6 +109,11 @@ impl Refinement {
         }
         Some(result)
     }
+}
+
+enum Source {
+    Peak,
+    Bracket,
 }
 
 #[cfg(test)]

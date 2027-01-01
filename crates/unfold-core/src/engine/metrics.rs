@@ -14,6 +14,34 @@
 
 //! Fit diagnostics, quote-fit scoring, and their serialized representation.
 
+mod milliseconds {
+    use std::time::Duration;
+
+    use serde::Deserialize;
+    use serde::Deserializer;
+    use serde::Serializer;
+    use serde::de::Error;
+
+    pub(super) fn serialize<S: Serializer>(
+        duration: &Duration,
+        serializer: S,
+    ) -> Result<S::Ok, S::Error> {
+        serializer.serialize_f64(duration.as_nanos() as f64 / 1_000_000.0)
+    }
+
+    pub(super) fn deserialize<'de, D: Deserializer<'de>>(
+        deserializer: D,
+    ) -> Result<Duration, D::Error> {
+        let ms = f64::deserialize(deserializer)?;
+        if !ms.is_finite() || ms < 0.0 {
+            return Err(D::Error::custom(
+                "expected finite, non-negative milliseconds",
+            ));
+        }
+        Duration::try_from_secs_f64(ms / 1000.0).map_err(D::Error::custom)
+    }
+}
+
 use std::time::Duration;
 
 use exn::bail;
@@ -114,34 +142,6 @@ pub struct Timing {
     /// Repricing input quotes to compute [`QuoteFitMetrics`].
     #[serde(rename = "quote_fit_ms", with = "milliseconds")]
     pub quote_fit: Duration,
-}
-
-mod milliseconds {
-    use std::time::Duration;
-
-    use serde::Deserialize;
-    use serde::Deserializer;
-    use serde::Serializer;
-    use serde::de::Error;
-
-    pub(super) fn serialize<S: Serializer>(
-        duration: &Duration,
-        serializer: S,
-    ) -> Result<S::Ok, S::Error> {
-        serializer.serialize_f64(duration.as_nanos() as f64 / 1_000_000.0)
-    }
-
-    pub(super) fn deserialize<'de, D: Deserializer<'de>>(
-        deserializer: D,
-    ) -> Result<Duration, D::Error> {
-        let ms = f64::deserialize(deserializer)?;
-        if !ms.is_finite() || ms < 0.0 {
-            return Err(D::Error::custom(
-                "expected finite, non-negative milliseconds",
-            ));
-        }
-        Duration::try_from_secs_f64(ms / 1000.0).map_err(D::Error::custom)
-    }
 }
 
 pub(crate) fn evaluate_validated(
