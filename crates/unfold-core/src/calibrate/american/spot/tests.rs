@@ -17,7 +17,7 @@ use crate::calibrate::SplineConfig;
 use crate::calibrate::american::tests::spot::cash_error;
 use crate::calibrate::american::tests::spot::chain_at_rate;
 use crate::calibrate::american::tests::spot::check_prices;
-use crate::parity::screen::prepare;
+use crate::parity::screen_american;
 use crate::pricing::american::TerminalPrices;
 use crate::pricing::black::black_price;
 use crate::support::error::SolverStatus;
@@ -97,17 +97,17 @@ fn failed_calendar_refinements_leave_no_cuts_for_damped_retries() -> Result<()> 
     for (expiry, t) in input.expiries.iter_mut().zip(times) {
         expiry.maturity = t;
     }
-    let mut cfg = DirectConfig::default();
+    let mut cfg = AmericanFitConfig::default();
     cfg.spline.max_cal_refinements = 1;
     cfg.american.max_iterations = 2;
     let listed = input.prepare()?;
-    let screened = prepare(&listed, &cfg.carry_config(), cfg.quote_selection)?;
+    let screened = screen_american(&listed, &cfg.carry_config(), cfg.quote_selection)?;
     let chain = &screened.working;
     let bounds = times.map(|t| cfg.discount_bounds(chain.spec, t, false));
     let seed = spot_seed(chain, (&screened).into(), &cfg, &bounds, CashPolicy::Joint)?;
     let selection = [ResolvedQuoteSelection::All; 2];
     let mode = seed.select();
-    let certify = |config: &DirectConfig, proposed: &mut Vec<CalendarCut>| -> Result<()> {
+    let certify = |config: &AmericanFitConfig, proposed: &mut Vec<CalendarCut>| -> Result<()> {
         let driver = Driver::new(chain, config, &selection, &seed, &bounds, None)?;
         let trust = Trust::new(false);
         let mut step = driver.step(
@@ -150,13 +150,13 @@ fn failed_calendar_refinements_leave_no_cuts_for_damped_retries() -> Result<()> 
 fn nested_loss_discounts_wide_spread_and_low_reliability_misses() -> Result<()> {
     let times = [0.25, 0.5, 0.75];
     let input = chain_at_rate(&times, 0., &[], 0.05);
-    let cfg = DirectConfig::default();
+    let cfg = AmericanFitConfig::default();
     let bounds = times.map(|t| cfg.discount_bounds(input.spec, t, false));
     let selection = [ResolvedQuoteSelection::All; 3];
     let score =
         |input: &crate::OptionChain, surface: Option<&Surface>, reliability: f64| -> Result<_> {
             let listed = input.prepare()?;
-            let screened = prepare(&listed, &cfg.carry_config(), cfg.quote_selection)?;
+            let screened = screen_american(&listed, &cfg.carry_config(), cfg.quote_selection)?;
             let chain = &screened.working;
             let seed = spot_seed(chain, (&screened).into(), &cfg, &bounds, CashPolicy::Joint)?;
             let mut driver = Driver::new(chain, &cfg, &selection, &seed, &bounds, None)?;
@@ -219,8 +219,8 @@ fn short_term_prepaid_dividend_above_spot_uncertainty_survives_nested_pruning() 
         }
     }
     let listed = input.prepare()?;
-    let cfg = DirectConfig::default();
-    let screened = prepare(&listed, &cfg.carry_config(), cfg.quote_selection)?;
+    let cfg = AmericanFitConfig::default();
+    let screened = screen_american(&listed, &cfg.carry_config(), cfg.quote_selection)?;
     let chain = &screened.working;
     let raw = &screened.carry;
     let bounds = times.map(|t| cfg.discount_bounds(chain.spec, t, false));
@@ -264,8 +264,8 @@ fn nested_pruning_checks_tiny_undeclared_payment_even_without_selection_noise() 
     let tiny = 0.08; // above publication_floor (0.05) and below uncertainty (0.10)
     input.spot_ref = Some(100. + tiny);
     let listed = input.prepare()?;
-    let cfg = DirectConfig::default();
-    let screened = prepare(&listed, &cfg.carry_config(), cfg.quote_selection)?;
+    let cfg = AmericanFitConfig::default();
+    let screened = screen_american(&listed, &cfg.carry_config(), cfg.quote_selection)?;
     let (chain, raw) = (&screened.working, &screened.carry);
     let bounds = times.map(|t| cfg.discount_bounds(chain.spec, t, false));
     let d: Vec<f64> = times.iter().map(|&t| (-0.05 * t).exp()).collect();
@@ -321,9 +321,9 @@ fn nested_pruning_checks_tiny_undeclared_payment_even_without_selection_noise() 
 fn cash_polish_recovers_the_jump_without_shrinkage() -> Result<()> {
     let times = [0.1, 0.3, 0.5, 0.8];
     let input = chain_at_rate(&times, 0., &[(0.2, 4.)], 0.05);
-    let cfg = DirectConfig::default();
+    let cfg = AmericanFitConfig::default();
     let listed = input.prepare()?;
-    let screened = prepare(&listed, &cfg.carry_config(), cfg.quote_selection)?;
+    let screened = screen_american(&listed, &cfg.carry_config(), cfg.quote_selection)?;
     let chain = &screened.working;
     let bounds = times.map(|t| cfg.discount_bounds(chain.spec, t, false));
     let seed = spot_seed(chain, (&screened).into(), &cfg, &bounds, CashPolicy::Joint)?;
@@ -344,8 +344,8 @@ fn cash_polish_recovers_the_jump_without_shrinkage() -> Result<()> {
 fn one_binding_payment_cannot_end_a_refit_of_two_payments() -> Result<()> {
     let input = chain_at_rate(&[0.25, 0.5, 0.75], 0., &[], 0.);
     let listed = input.prepare()?;
-    let default_cfg = DirectConfig::default();
-    let screened = prepare(
+    let default_cfg = AmericanFitConfig::default();
+    let screened = screen_american(
         &listed,
         &default_cfg.carry_config(),
         default_cfg.quote_selection,
@@ -376,8 +376,8 @@ fn debias_recertifies_after_removing_a_spurious_payment() -> Result<()> {
     let times = [0.25, 0.5, 0.75];
     let input = chain_at_rate(&times, 0., &[], 0.);
     let listed = input.prepare()?;
-    let mut cfg = DirectConfig::default();
-    let screened = prepare(&listed, &cfg.carry_config(), cfg.quote_selection)?;
+    let mut cfg = AmericanFitConfig::default();
+    let screened = screen_american(&listed, &cfg.carry_config(), cfg.quote_selection)?;
     let (chain, raw) = (&screened.working, &screened.carry);
     let bounds = times.map(|t| cfg.discount_bounds(chain.spec, t, false));
     let selection = [ResolvedQuoteSelection::All; 3];
@@ -393,7 +393,7 @@ fn debias_recertifies_after_removing_a_spurious_payment() -> Result<()> {
         selection_noise: vec![0.; 3],
         continuous: false,
     };
-    let run = |cfg: &DirectConfig, recertify: bool| -> Result<_> {
+    let run = |cfg: &AmericanFitConfig, recertify: bool| -> Result<_> {
         let driver = Driver::new(chain, cfg, &selection, &seed, &bounds, None)?;
         let mut cuts = vec![];
         let mut spent = 0;
@@ -458,8 +458,8 @@ fn wide_spread_chain_converges_promptly_under_scaled_restart() -> Result<()> {
         }
     }
     let listed = input.prepare()?;
-    let cfg = DirectConfig::default();
-    let screened = prepare(&listed, &cfg.carry_config(), cfg.quote_selection)?;
+    let cfg = AmericanFitConfig::default();
+    let screened = screen_american(&listed, &cfg.carry_config(), cfg.quote_selection)?;
     let chain = &screened.working;
     let bounds = times.map(|t| cfg.discount_bounds(chain.spec, t, false));
     let seed = spot_seed(chain, (&screened).into(), &cfg, &bounds, CashPolicy::Joint)?;

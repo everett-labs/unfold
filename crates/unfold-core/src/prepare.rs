@@ -14,6 +14,23 @@
 
 //! Option chain validation, prior preparation, quote selection, and local parity contrast.
 
-pub(crate) mod contrast;
-pub(crate) mod priors;
-pub(crate) mod quotes;
+mod contrast;
+mod priors;
+mod quotes;
+
+pub(crate) use crate::prepare::contrast::Contrast;
+pub(crate) use crate::prepare::contrast::Parity;
+pub(crate) use crate::prepare::contrast::contrast;
+pub(crate) use crate::prepare::contrast::contrast_scores;
+pub(crate) use crate::prepare::contrast::line;
+pub(crate) use crate::prepare::contrast::parity;
+pub(crate) use crate::prepare::priors::LinearCarry;
+pub(crate) use crate::prepare::priors::Publication;
+pub(crate) use crate::prepare::priors::discount_bounds;
+pub(crate) use crate::prepare::priors::dividend_cap;
+pub(crate) use crate::prepare::priors::linear_curve;
+pub(crate) use crate::prepare::priors::prepaid_cap;
+pub(crate) use crate::prepare::priors::rate_bounds;
+pub(crate) use crate::prepare::priors::rate_floor;
+pub(crate) use crate::prepare::quotes::is_selected;
+pub(crate) use crate::prepare::quotes::selected_rows;

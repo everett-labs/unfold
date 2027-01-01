@@ -35,7 +35,9 @@ impl Rule for ForbiddenMacros {
         if let Some(segment) = mac.path.segments.last() {
             check_macro_ident(&segment.ident, diagnostics);
         }
-        scan_tokens(&mac.tokens, diagnostics);
+        for_each_macro(&mac.tokens, &mut |ident| {
+            check_macro_ident(ident, diagnostics)
+        });
     }
 
     fn check_verbatim(
@@ -44,7 +46,7 @@ impl Rule for ForbiddenMacros {
         _ctx: &FileContext<'_>,
         diagnostics: &mut Diagnostics<'_>,
     ) {
-        scan_tokens(tokens, diagnostics);
+        for_each_macro(tokens, &mut |ident| check_macro_ident(ident, diagnostics));
     }
 }
 
@@ -58,7 +60,7 @@ fn check_macro_ident(ident: &Ident, diagnostics: &mut Diagnostics<'_>) {
 
 // Inspect unexpanded macro bodies (such as `macro_rules!` templates or
 // wrapper macros) for user-written forbidden macro invocations.
-fn scan_tokens(tokens: &TokenStream, diagnostics: &mut Diagnostics<'_>) {
+pub(super) fn for_each_macro(tokens: &TokenStream, visit: &mut impl FnMut(&Ident)) {
     let trees: Vec<TokenTree> = tokens.clone().into_iter().collect();
     for i in 0..trees.len() {
         match &trees[i] {
@@ -66,11 +68,11 @@ fn scan_tokens(tokens: &TokenStream, diagnostics: &mut Diagnostics<'_>) {
                 (Some(TokenTree::Punct(bang)), Some(TokenTree::Group(_)))
                     if bang.as_char() == '!' && bang.spacing() == Spacing::Alone =>
                 {
-                    check_macro_ident(ident, diagnostics);
+                    visit(ident);
                 }
                 _ => {}
             },
-            TokenTree::Group(group) => scan_tokens(&group.stream(), diagnostics),
+            TokenTree::Group(group) => for_each_macro(&group.stream(), visit),
             TokenTree::Punct(_) | TokenTree::Literal(_) => {}
         }
     }

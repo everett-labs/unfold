@@ -29,9 +29,9 @@ use crate::OptionKind::Call;
 use crate::OptionKind::Put;
 use crate::Quote;
 use crate::QuoteSelection;
+use crate::calibrate::american::AmericanFitConfig;
 use crate::calibrate::american::CashPolicy;
 use crate::calibrate::american::CutStatus;
-use crate::calibrate::american::DirectConfig;
 use crate::calibrate::american::DividendMode;
 use crate::calibrate::american::DividendMode::Debias;
 use crate::calibrate::american::DividendMode::Select;
@@ -60,8 +60,8 @@ use crate::ir::contract::ResolvedQuoteSelection;
 use crate::ir::input::RATE_DEADBAND;
 use crate::ir::prices::NormalizedCall;
 use crate::ir::spline::SplineSolution;
-use crate::parity::estimate_carry;
-use crate::parity::screen::prepare;
+use crate::parity::estimate;
+use crate::parity::screen_american;
 use crate::pricing::american::TerminalPrices;
 use crate::pricing::black::black_price;
 use crate::pricing::calendar::CalendarPricers;
@@ -71,7 +71,7 @@ use crate::query::audit::audit_validated;
 use crate::support::error::Result;
 use crate::support::error::SolverStatus;
 
-static CONFIG: LazyLock<DirectConfig> = LazyLock::new(DirectConfig::default);
+static CONFIG: LazyLock<AmericanFitConfig> = LazyLock::new(AmericanFitConfig::default);
 const SPEC: ContractSpec = ContractSpec::linear_spot(American);
 const TIMES: [f64; 3] = [0.25, 0.5, 0.75];
 const STRIKES: [f64; 9] = [80., 85., 90., 95., 100., 105., 110., 115., 120.];
@@ -95,7 +95,7 @@ fn make(solution: SplineSolution, carry: CarryCurve) -> Surface {
 fn fit<'a>(
     c: &'a PreparedChain<'a>,
     at: &'a CarryCurve,
-    cfg: &'a DirectConfig,
+    cfg: &'a AmericanFitConfig,
 ) -> Result<Probe<'a>> {
     let pilot = QuoteSelection::All;
     let selection = vec![ResolvedQuoteSelection::All; c.expiries.len()];
@@ -127,7 +127,7 @@ fn fixture_with_cash<const N: usize>(times: [f64; N], cash: f64) -> Result<(Opti
     let mut input = OptionChain::new(SPEC, TICK, expiries);
     input.spot_ref = Some(100.);
     let chain = input.prepare()?;
-    let base = estimate_carry(&chain, &CONFIG.carry_config())?;
+    let base = estimate(&chain, &CONFIG.carry_config())?;
     let carry = base.trial(&chain, 100., f.to_vec(), d.to_vec(), payments)?;
     let reference = make(fit(&chain, &carry, &CONFIG)?.solution(), carry);
     for (expiry, slice) in input.expiries.iter_mut().zip(reference.expiries()) {
@@ -386,7 +386,7 @@ fn short_bend_boost_attenuates_symmetrically_on_funding_and_yield() -> Result<()
 fn selection_has_zero_round_trip_cost_across_cash_publication() -> Result<()> {
     let (input, reference) = fixture()?;
     let listed = input.prepare()?;
-    let screened = prepare(&listed, &CONFIG.carry_config(), CONFIG.quote_selection)?;
+    let screened = screen_american(&listed, &CONFIG.carry_config(), CONFIG.quote_selection)?;
     let chain = &screened.working;
     let seed = spot_seed(
         chain,
@@ -415,7 +415,7 @@ fn declared_cash_alone_unlocks_payment_without_changing_discount_curvature_cost(
     let (mut input, reference) = fixture_with_cash(TIMES, 0.)?;
     let measure = |input: &OptionChain| -> Result<_> {
         let listed = input.prepare()?;
-        let screened = prepare(&listed, &CONFIG.carry_config(), CONFIG.quote_selection)?;
+        let screened = screen_american(&listed, &CONFIG.carry_config(), CONFIG.quote_selection)?;
         let chain = &screened.working;
         let seed = spot_seed(
             chain,
@@ -457,7 +457,7 @@ fn debias_prices_solver_roundoff_below_the_floor_but_rejects_a_real_breach() -> 
 #[test]
 fn debias_removes_stale_cash_without_shrinking_the_supported_event() -> Result<()> {
     let (input, reference) = fixture()?;
-    let (chain, mut cfg) = (input.prepare()?, DirectConfig::default());
+    let (chain, mut cfg) = (input.prepare()?, AmericanFitConfig::default());
     cfg.spline.noise_floor_vp = 0.;
     let target = reference.carry();
     let bounds = target.d.iter().map(|&d| (d, d)).collect::<Vec<_>>();
@@ -717,7 +717,7 @@ fn coupled_calendar_repairs_broad_inversions() -> Result<()> {
     let (chain, base) = (input.prepare()?, reference.carry());
     let current = inverted_middle(&reference, &chain)?;
     let run = |budget, phase| -> Result<Surface> {
-        let mut cfg = DirectConfig::default();
+        let mut cfg = AmericanFitConfig::default();
         cfg.spline.max_cal_refinements = budget;
         let probe = fit(&chain, base, &cfg)?;
         let mut step = spot_step(&probe, &current, SUPPORT);
@@ -823,7 +823,7 @@ fn fixed_strike_cuts_clears_uncertified_put_inversions_within_budget() -> Result
     );
 
     let run = |budget: usize| -> Result<Surface> {
-        let mut cfg = DirectConfig::default();
+        let mut cfg = AmericanFitConfig::default();
         cfg.spline.max_cal_refinements = budget;
         let probe = fit(&chain, base, &cfg)?;
         let selected = vec![true; chain.rows.len()];
@@ -1036,7 +1036,7 @@ fn coupled_calendar_handles_missing_slopes() -> Result<()> {
         }
     }
     let chain = input.prepare()?;
-    let base = estimate_carry(&chain, &CONFIG.carry_config())?;
+    let base = estimate(&chain, &CONFIG.carry_config())?;
     let carry = base.trial(
         &chain,
         100.,
@@ -1067,7 +1067,7 @@ fn dividend_prior_freezes_potential_and_matches_qp_objective() -> Result<()> {
     let (mut input, reference) = fixture()?;
     input.declared_dividends = vec![DeclaredDividend::cash(0.45, 2.5)];
     let chain = input.prepare()?;
-    let mut cfg = DirectConfig::default();
+    let mut cfg = AmericanFitConfig::default();
     cfg.spline.noise_floor_vp = 0.;
     let target = reference.carry();
     let carry_at = |pv, d1| {

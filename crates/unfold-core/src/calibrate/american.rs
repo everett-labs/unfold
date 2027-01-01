@@ -46,14 +46,14 @@ use crate::ir::contract::QuoteSelection;
 use crate::ir::contract::ResolvedQuoteSelection;
 use crate::ir::input::RATE_DEADBAND;
 use crate::ir::spline::SplineSolution;
-use crate::prepare::contrast::Contrast;
-use crate::prepare::priors::LinearCarry;
-use crate::prepare::priors::Publication;
-use crate::prepare::priors::discount_bounds;
-use crate::prepare::priors::linear_curve;
-use crate::prepare::priors::rate_bounds;
-use crate::prepare::priors::rate_floor;
-use crate::prepare::quotes::selected_rows;
+use crate::prepare::Contrast;
+use crate::prepare::LinearCarry;
+use crate::prepare::Publication;
+use crate::prepare::discount_bounds;
+use crate::prepare::linear_curve;
+use crate::prepare::rate_bounds;
+use crate::prepare::rate_floor;
+use crate::prepare::selected_rows;
 use crate::pricing::american::AmericanConfig;
 use crate::pricing::american::TerminalPrices;
 use crate::pricing::american::validate_trace;
@@ -69,7 +69,7 @@ use crate::support::numerics::median;
 pub(crate) use crate::calibrate::american::seed::supported_term;
 
 #[derive(Clone)]
-pub(crate) struct DirectConfig {
+pub(crate) struct AmericanFitConfig {
     pub quote_selection: QuoteSelection,
     pub allow_negative_rates: bool,
     pub max_rate: f64,
@@ -77,7 +77,7 @@ pub(crate) struct DirectConfig {
     pub spline: SplineConfig,
 }
 
-impl DirectConfig {
+impl AmericanFitConfig {
     fn rate_bounds(&self, spec: ContractSpec, published: bool) -> (f64, f64) {
         rate_bounds(
             rate_floor(self.allow_negative_rates),
@@ -94,16 +94,16 @@ impl DirectConfig {
 
 /// Exercise-plateau dividend and discount observation extracted from deep-ITM wings.
 #[derive(Clone, Copy)]
-pub(crate) struct DirectPlateau {
+pub(crate) struct AmericanPlateau {
     pub expiry: usize,
     pub discount: f64,
     pub dividend_pv: f64,
 }
 
 /// Borrowed initial carry curve and exercise plateaus passed into direct American calibration.
-pub(crate) struct DirectSeed<'a> {
+pub(crate) struct AmericanSeed<'a> {
     pub carry: &'a CarryCurve,
-    pub plateaus: Vec<DirectPlateau>,
+    pub plateaus: Vec<AmericanPlateau>,
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -208,7 +208,7 @@ pub(super) struct Step<'a> {
     dynamic_weights: Option<DynamicWeights<'a>>,
     probe: &'a Probe<'a>,
     bounds: &'a [(f64, f64)],
-    cfg: &'a DirectConfig,
+    cfg: &'a AmericanFitConfig,
     selected: &'a [bool],
     pub(super) damping: f64,
     scaled: bool,
@@ -238,14 +238,14 @@ struct Accepted {
 }
 
 impl Accepted {
-    fn into_direct_fit(mut self, listed: &PreparedChain<'_>, passes: usize) -> DirectFit {
+    fn into_american_fit(mut self, listed: &PreparedChain<'_>, passes: usize) -> AmericanFit {
         let ranges = listed_ranges(
             self.surface.carry(),
             listed,
             self.surface.resolved_quote_selection(),
         );
         self.surface.set_listed_ranges(ranges);
-        DirectFit {
+        AmericanFit {
             surface: self.surface,
             status: self.status,
             cache: self.cache,
@@ -254,7 +254,7 @@ impl Accepted {
     }
 }
 
-pub(crate) struct DirectFit {
+pub(crate) struct AmericanFit {
     pub(crate) surface: Surface,
     pub(crate) status: SolverStatus,
     pub(crate) cache: TerminalPrices,
@@ -266,12 +266,12 @@ const RATE_INFO_THRESHOLD: f64 = 1.0;
 pub(crate) fn fit(
     listed: &PreparedChain<'_>,
     chain: &PreparedChain<'_>,
-    seed: DirectSeed<'_>,
-    cfg: &DirectConfig,
+    seed: AmericanSeed<'_>,
+    cfg: &AmericanFitConfig,
     selection: &[ResolvedQuoteSelection],
     anchor: Option<&Surface>,
     cash_policy: CashPolicy,
-) -> Result<DirectFit> {
+) -> Result<AmericanFit> {
     validate_trace(cfg.american.min_tree_steps)?;
     let raw = seed.carry;
     let mut bounds = chain
@@ -284,7 +284,7 @@ pub(crate) fn fit(
     }
     if !chain.spec.is_futures() {
         let (fit, passes) = spot_fit(chain, seed, cfg, selection, &bounds, anchor, cash_policy)?;
-        return Ok(fit.into_direct_fit(listed, passes));
+        return Ok(fit.into_american_fit(listed, passes));
     }
     let groups = chain.calendar.groups();
     let calendar_limit = CalendarLimit::for_futures(chain, raw, &cfg.spline);
@@ -306,7 +306,7 @@ pub(crate) fn fit(
             anchor,
         };
         let (fit, passes) = FuturesBlock::new(probe, cfg, selection, bounds, options)?.solve()?;
-        return Ok(fit.into_direct_fit(listed, passes));
+        return Ok(fit.into_american_fit(listed, passes));
     }
 
     let mut solver = DeliverySolver {
@@ -344,7 +344,7 @@ struct DeliverySolver<'a> {
     listed: &'a PreparedChain<'a>,
     chain: &'a PreparedChain<'a>,
     raw: &'a CarryCurve,
-    cfg: &'a DirectConfig,
+    cfg: &'a AmericanFitConfig,
     selection: &'a [ResolvedQuoteSelection],
     anchor: Option<&'a Surface>,
     initial_bounds: &'a [(f64, f64)],
@@ -450,7 +450,7 @@ impl DeliverySolver<'_> {
         self.solve_group_with(group, &remaining, fixed_curve_shift, spent)
     }
 
-    fn remaining_config(&self, group: &DeliveryGroup, spent: usize) -> Result<DirectConfig> {
+    fn remaining_config(&self, group: &DeliveryGroup, spent: usize) -> Result<AmericanFitConfig> {
         let mut remaining = self.cfg.clone();
         remaining.american.max_iterations -= spent;
         if remaining.american.max_iterations < 2 {
@@ -465,7 +465,7 @@ impl DeliverySolver<'_> {
     fn solve_group_with(
         &mut self,
         group: &DeliveryGroup,
-        remaining: &DirectConfig,
+        remaining: &AmericanFitConfig,
         fixed_curve_shift: Option<f64>,
         spent: usize,
     ) -> Result<(SolvedDelivery, Vec<SolvedDiscount>)> {
@@ -568,7 +568,7 @@ impl DeliverySolver<'_> {
     }
 
     // Merge only final solutions and their matching terminal trees.
-    fn into_fit(self) -> Result<DirectFit> {
+    fn into_fit(self) -> Result<AmericanFit> {
         let (mut f, mut d) = (self.raw.f.clone(), self.raw.d.clone());
         let mut cache = TerminalPrices::default();
         let mut slices = vec![None; f.len()];
@@ -614,7 +614,7 @@ impl DeliverySolver<'_> {
             surface.resolved_quote_selection(),
         );
         surface.set_listed_ranges(ranges);
-        Ok(DirectFit {
+        Ok(AmericanFit {
             surface,
             status,
             cache,
@@ -679,7 +679,7 @@ struct BlockOptions<'a> {
 
 struct FuturesBlock<'a> {
     probe: Probe<'a>,
-    cfg: &'a DirectConfig,
+    cfg: &'a AmericanFitConfig,
     selection: &'a [ResolvedQuoteSelection],
     bounds: Vec<(f64, f64)>,
     options: BlockOptions<'a>,
@@ -692,7 +692,7 @@ struct FuturesBlock<'a> {
 impl<'a> FuturesBlock<'a> {
     fn new(
         probe: Probe<'a>,
-        cfg: &'a DirectConfig,
+        cfg: &'a AmericanFitConfig,
         selection: &'a [ResolvedQuoteSelection],
         mut bounds: Vec<(f64, f64)>,
         options: BlockOptions<'a>,
@@ -850,7 +850,7 @@ impl<'a> FuturesBlock<'a> {
 fn pin_unpaired_published_discounts(
     chain: &PreparedChain<'_>,
     initial_discounts: &[f64],
-    cfg: &DirectConfig,
+    cfg: &AmericanFitConfig,
     fixed_curve_shift: Option<f64>,
     bounds: &mut [(f64, f64)],
 ) {

@@ -559,7 +559,7 @@ fn check_earlier(
             bumped[i] = row(
                 r.maturity,
                 r.forward + df,
-                r.discount_factor.unwrap() + dd,
+                r.discount_factor + dd,
                 Some(pv + dp),
                 r.dividend_ex_time,
             );

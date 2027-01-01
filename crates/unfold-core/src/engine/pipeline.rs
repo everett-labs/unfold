@@ -16,28 +16,29 @@
 
 use std::time::Instant;
 
-use crate::calibrate::american::CashPolicy;
-use crate::calibrate::american::DirectConfig;
-use crate::calibrate::american::DirectFit;
-use crate::calibrate::american::DirectPlateau;
-use crate::calibrate::american::DirectSeed;
-use crate::calibrate::american::fit as direct_fit;
-use crate::calibrate::european::Probe;
+use crate::calibrate::AmericanFit;
+use crate::calibrate::AmericanFitConfig;
+use crate::calibrate::AmericanPlateau;
+use crate::calibrate::AmericanSeed;
+use crate::calibrate::CashPolicy;
+use crate::calibrate::Probe;
+use crate::calibrate::fit_american;
 use crate::engine::FitConfig;
 use crate::engine::Timing;
 use crate::ir::chain::PreparedChain;
 use crate::ir::contract::QuoteSelection;
 use crate::ir::contract::ResolvedQuoteSelection;
-use crate::parity::estimate_carry;
-use crate::parity::screen::ScreenedCarry;
-use crate::parity::screen::prepare as screen_carry;
+use crate::parity::ExercisePlateau;
+use crate::parity::ScreenedCarry;
+use crate::parity::estimate;
+use crate::parity::screen_american;
 use crate::pricing::american::TerminalPrices;
 use crate::pricing::surface::Surface;
 use crate::support::error::Result;
 use crate::support::error::ResultContextExt;
 use crate::support::error::SolverStatus;
 
-impl From<&FitConfig> for DirectConfig {
+impl From<&FitConfig> for AmericanFitConfig {
     fn from(cfg: &FitConfig) -> Self {
         Self {
             quote_selection: cfg.quote_selection,
@@ -49,18 +50,25 @@ impl From<&FitConfig> for DirectConfig {
     }
 }
 
-impl<'a> From<&'a ScreenedCarry<'_>> for DirectSeed<'a> {
+impl From<ExercisePlateau> for AmericanPlateau {
+    fn from(p: ExercisePlateau) -> Self {
+        Self {
+            expiry: p.expiry,
+            discount: p.discount,
+            dividend_pv: p.dividend_pv,
+        }
+    }
+}
+
+impl<'a> From<&'a ScreenedCarry<'_>> for AmericanSeed<'a> {
     fn from(screened: &'a ScreenedCarry<'_>) -> Self {
         Self {
             carry: &screened.carry,
             plateaus: screened
                 .plateaus
                 .iter()
-                .map(|p| DirectPlateau {
-                    expiry: p.expiry,
-                    discount: p.discount,
-                    dividend_pv: p.dividend_pv,
-                })
+                .copied()
+                .map(AmericanPlateau::from)
                 .collect(),
         }
     }
@@ -86,7 +94,7 @@ pub(super) struct Calibrated {
 impl Calibration<'_> {
     pub fn run(self) -> Result<Calibrated> {
         if self.chain.spec.is_american() {
-            self.direct()
+            self.american()
         } else {
             self.european()
         }
@@ -94,7 +102,7 @@ impl Calibration<'_> {
 
     fn european(self) -> Result<Calibrated> {
         let start = Instant::now();
-        let carry = estimate_carry(self.chain, &self.config.carry)
+        let carry = estimate(self.chain, &self.config.carry)
             .with_context(|| format!("carry estimation failed for `{}`", self.name))?;
         self.timing.carry += start.elapsed();
 
@@ -131,10 +139,10 @@ impl Calibration<'_> {
         })
     }
 
-    fn direct(mut self) -> Result<Calibrated> {
-        let direct_cfg = DirectConfig::from(self.config);
+    fn american(mut self) -> Result<Calibrated> {
+        let american_cfg = AmericanFitConfig::from(self.config);
         let start = Instant::now();
-        let screened = screen_carry(self.chain, &self.config.carry, self.config.quote_selection)
+        let screened = screen_american(self.chain, &self.config.carry, self.config.quote_selection)
             .with_context(|| format!("carry estimation failed for `{}`", self.name))?;
         self.timing.carry += start.elapsed();
         // Freeze the default at each delivery's initial forward. Another
@@ -160,16 +168,16 @@ impl Calibration<'_> {
             }
         }
         let start = Instant::now();
-        let DirectFit {
+        let AmericanFit {
             mut surface,
             status: solver_status,
             mut cache,
             passes: american_iterations,
-        } = direct_fit(
+        } = fit_american(
             self.chain,
             &screened.working,
-            DirectSeed::from(&screened),
-            &direct_cfg,
+            AmericanSeed::from(&screened),
+            &american_cfg,
             &self.selection,
             self.anchor,
             self.cash_policy,

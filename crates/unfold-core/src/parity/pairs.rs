@@ -29,7 +29,7 @@ use crate::ir::prices::PriceDifference;
 use crate::ir::prices::RawPrice;
 use crate::ir::prices::RawSpread;
 use crate::parity::CarryConfig;
-use crate::parity::futures_discount_prior;
+use crate::parity::estimate::futures_discount_prior;
 use crate::support::error::Result;
 use crate::support::error::ResultContextExt;
 use crate::support::error::UnfoldError;
@@ -1372,9 +1372,9 @@ mod tests {
     use crate::PremiumStyle::Upfront;
     use crate::Quote;
     use crate::parity::CarryConfig;
-    use crate::parity::estimate_carry;
+    use crate::parity::estimate;
+    use crate::parity::estimate::plateaus;
     use crate::parity::pairs::near_forward;
-    use crate::parity::plateaus;
 
     #[test]
     fn nonpositive_rough_forwards_do_not_hide_parity() -> crate::Result<()> {
@@ -1399,7 +1399,7 @@ mod tests {
             allow_negative_rates: true,
             ..CarryConfig::default()
         };
-        let carry = estimate_carry(&chain.prepare()?, &cfg)?;
+        let carry = estimate(&chain.prepare()?, &cfg)?;
         for (&f, source) in carry.forwards().iter().zip(carry.sources()) {
             assert!(abs_diff_eq!(f, 100.0, epsilon = 1e-6), "{carry:?}");
             assert!(matches!(source, CarrySource::JointFit { .. }));
@@ -1421,10 +1421,10 @@ mod tests {
         let spec = ContractSpec::linear_futures(European, FuturesStyle);
         let mut chain = OptionChain::new(spec, 0.01, vec![expiry]);
         let cfg = CarryConfig::default();
-        let result = estimate_carry(&chain.prepare()?, &cfg);
+        let result = estimate(&chain.prepare()?, &cfg);
         assert!(matches!(result, Err(e) if e.kind() == ErrorKind::InsufficientQuotes));
         chain.spot_ref = Some(101.0);
-        let carry = estimate_carry(&chain.prepare()?, &cfg)?;
+        let carry = estimate(&chain.prepare()?, &cfg)?;
         assert_eq!(carry.sources(), &[CarrySource::SpotReference]);
         assert_eq!(carry.forwards(), &[101.0]);
         Ok(())

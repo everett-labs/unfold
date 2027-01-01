@@ -14,13 +14,12 @@
 
 //! Single-shot European joint spline calibration at fixed carry.
 
+use crate::calibrate::probe::Probe;
 use crate::ir::carry::CarryCurve;
 use crate::ir::spline::SplineSolution;
 use crate::pricing::surface::Surface;
 use crate::support::error::Result;
 use crate::support::error::SolverStatus;
-
-pub(crate) use crate::calibrate::probe::Probe;
 
 impl Probe<'_> {
     pub(crate) fn solve(

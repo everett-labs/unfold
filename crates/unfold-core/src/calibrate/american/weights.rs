@@ -14,9 +14,9 @@
 
 use std::ops::Range;
 
-use crate::calibrate::LOGNORMAL;
 use crate::calibrate::SplineConfig;
 use crate::calibrate::basis::Basis;
+use crate::calibrate::config::LOGNORMAL;
 use crate::calibrate::qp::Qp;
 use crate::calibrate::qp::Row as QpRow;
 use crate::calibrate::quotes::ExpiryObservations;
@@ -32,8 +32,8 @@ use crate::ir::chain::Row;
 use crate::ir::contract::OptionKind;
 use crate::ir::prices::EuropeanCall;
 use crate::ir::prices::RawPrice;
-use crate::prepare::contrast::Contrast;
-use crate::prepare::contrast::contrast;
+use crate::prepare::Contrast;
+use crate::prepare::contrast;
 use crate::pricing::black::normalized_vega_sigma;
 use crate::pricing::black::total_variance;
 use crate::pricing::calendar::ContractPricer;

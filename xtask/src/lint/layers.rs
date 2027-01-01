@@ -24,21 +24,30 @@ use proc_macro2::Span;
 use proc_macro2::TokenStream;
 use syn::File;
 use syn::Item;
+use syn::ItemMod;
 use syn::ItemUse;
 use syn::Macro;
+use syn::Meta;
 use syn::Path;
+use syn::Token;
+use syn::Visibility;
+use syn::punctuated::Punctuated;
 use syn::spanned::Spanned;
 
 use crate::lint::Diagnostics;
 use crate::lint::FileContext;
 use crate::lint::Rule;
 use crate::lint::SourceScope;
+use crate::lint::UseLeaf;
 use crate::lint::flatten_use_tree;
 use crate::lint::layers::InternalOrder::Independent;
 use crate::lint::layers::InternalOrder::Ordered;
 use crate::lint::layers::InternalOrder::Unrestricted;
 use crate::lint::layers::InternalTarget::Module;
 use crate::lint::layers::InternalTarget::Submodule;
+use crate::lint::layers::ModuleKind::Facade;
+use crate::lint::layers::ModuleKind::Library;
+use crate::lint::macros::for_each_macro;
 use crate::lint::tokens::ScannedItem;
 use crate::lint::tokens::normalize_ident;
 use crate::lint::tokens::scan_tokens;
@@ -87,16 +96,22 @@ impl fmt::Display for InternalTarget {
 
 #[derive(Clone, Copy)]
 enum InternalOrder {
-    Unrestricted,
+    Unrestricted(&'static [&'static str]),
     Independent(&'static [&'static str]),
     Ordered(&'static [&'static str]),
+}
+
+#[derive(Clone, Copy)]
+enum ModuleKind {
+    Library(InternalOrder),
+    Facade,
 }
 
 struct LayerPolicy {
     module: &'static str,
     layer: &'static str,
     allowed_internal: &'static [InternalTarget],
-    internal_order: InternalOrder,
+    kind: ModuleKind,
     forbidden_external: &'static [&'static str],
 }
 
@@ -105,7 +120,7 @@ const LAYER_POLICIES: &[LayerPolicy] = &[
         module: "support",
         layer: "L0",
         allowed_internal: &[Module("support")],
-        internal_order: Independent(&["error", "numerics", "parallel"]),
+        kind: Library(Independent(&["error", "numerics", "parallel"])),
         forbidden_external: &["clarabel"],
     },
     LayerPolicy {
@@ -116,14 +131,16 @@ const LAYER_POLICIES: &[LayerPolicy] = &[
             Submodule("support", "numerics"),
             Module("ir"),
         ],
-        internal_order: Ordered(&["prices", "contract", "input", "chain", "carry", "spline"]),
+        kind: Library(Ordered(&[
+            "prices", "contract", "input", "chain", "carry", "spline",
+        ])),
         forbidden_external: &["clarabel"],
     },
     LayerPolicy {
         module: "pricing",
         layer: "L2",
         allowed_internal: &[Module("support"), Module("ir"), Module("pricing")],
-        internal_order: Ordered(&["black", "surface", "american", "calendar"]),
+        kind: Library(Ordered(&["black", "surface", "american", "calendar"])),
         forbidden_external: &["clarabel"],
     },
     LayerPolicy {
@@ -135,7 +152,7 @@ const LAYER_POLICIES: &[LayerPolicy] = &[
             Module("pricing"),
             Module("prepare"),
         ],
-        internal_order: Unrestricted,
+        kind: Facade,
         forbidden_external: &["clarabel"],
     },
     LayerPolicy {
@@ -148,7 +165,7 @@ const LAYER_POLICIES: &[LayerPolicy] = &[
             Module("prepare"),
             Module("parity"),
         ],
-        internal_order: Unrestricted,
+        kind: Facade,
         forbidden_external: &[],
     },
     LayerPolicy {
@@ -161,7 +178,7 @@ const LAYER_POLICIES: &[LayerPolicy] = &[
             Module("prepare"),
             Module("calibrate"),
         ],
-        internal_order: Unrestricted,
+        kind: Facade,
         forbidden_external: &[],
     },
     LayerPolicy {
@@ -173,7 +190,7 @@ const LAYER_POLICIES: &[LayerPolicy] = &[
             Module("pricing"),
             Module("query"),
         ],
-        internal_order: Unrestricted,
+        kind: Library(Unrestricted(&["audit", "carry", "expiry"])),
         forbidden_external: &["clarabel"],
     },
     LayerPolicy {
@@ -185,7 +202,7 @@ const LAYER_POLICIES: &[LayerPolicy] = &[
             Module("pricing"),
             Module("snapshot"),
         ],
-        internal_order: Unrestricted,
+        kind: Facade,
         forbidden_external: &["clarabel"],
     },
     LayerPolicy {
@@ -202,7 +219,7 @@ const LAYER_POLICIES: &[LayerPolicy] = &[
             Module("snapshot"),
             Module("engine"),
         ],
-        internal_order: Unrestricted,
+        kind: Facade,
         forbidden_external: &["clarabel"],
     },
 ];
@@ -216,6 +233,10 @@ impl Rule for LayerBoundaries {
 
     fn check_file(&self, file: &File, ctx: &FileContext<'_>, diagnostics: &mut Diagnostics<'_>) {
         if ctx.crate_name != TARGET_CRATE {
+            return;
+        }
+        if ctx.is_crate_root {
+            check_crate_root(&file.items, diagnostics);
             return;
         }
         let span = file
@@ -234,8 +255,28 @@ impl Rule for LayerBoundaries {
             );
             return;
         };
-        if let Some(sub) = ctx.module_path.get(1).map(String::as_str) {
-            check_registered_submodule(policy, sub, span, diagnostics);
+        if let Some(sub) = ctx.module_path.get(1) {
+            if !is_test_only(&file.attrs) {
+                check_registered_submodule(policy, sub, span, diagnostics);
+            }
+            return;
+        }
+        // Check the entire entry before the walker skips test-only items.
+        for item in &file.items {
+            match policy.kind {
+                Library(_) => check_library_item(policy, item, diagnostics),
+                Facade => check_facade_item(policy, item, ctx, diagnostics),
+            }
+        }
+    }
+
+    fn check_mod(&self, item: &ItemMod, ctx: &FileContext<'_>, diagnostics: &mut Diagnostics<'_>) {
+        if ctx.crate_name == TARGET_CRATE {
+            for attr in &item.attrs {
+                if sets_path(&attr.meta) {
+                    diagnostics.report(attr.span(), "`#[path]` is forbidden on production modules");
+                }
+            }
         }
     }
 
@@ -249,32 +290,20 @@ impl Rule for LayerBoundaries {
             return;
         };
         for item in items {
-            match item {
-                Item::ExternCrate(ext) if !is_test_only(&ext.attrs) => {
-                    let raw = ext.ident.to_string();
-                    let name = normalize_ident(&raw);
-                    if policy.forbidden_external.contains(&name) {
-                        report_forbidden_external(policy, ctx, name, ext.ident.span(), diagnostics);
-                    }
+            if let Item::ExternCrate(ext) = item {
+                let raw = ext.ident.to_string();
+                let name = normalize_ident(&raw);
+                if !is_test_only(&ext.attrs) && policy.forbidden_external.contains(&name) {
+                    report_forbidden_external(policy, ctx, name, ext.ident.span(), diagnostics);
                 }
-                Item::Mod(item_mod)
-                    if !is_test_only(&item_mod.attrs)
-                        && item_mod.content.is_some()
-                        && ctx.module_path.len() == 1 =>
-                {
-                    let raw = item_mod.ident.to_string();
-                    let sub = normalize_ident(&raw);
-                    check_registered_submodule(policy, sub, item_mod.ident.span(), diagnostics);
-                }
-                _ => {}
             }
         }
     }
 
     fn check_use(&self, item: &ItemUse, ctx: &FileContext<'_>, diagnostics: &mut Diagnostics<'_>) {
-        let Some(policy) = active_policy(ctx) else {
+        if ctx.crate_name != TARGET_CRATE {
             return;
-        };
+        }
         let mut leaves = Vec::new();
         flatten_use_tree(&item.tree, &mut Vec::new(), &mut leaves);
         for leaf in leaves {
@@ -284,7 +313,6 @@ impl Rule for LayerBoundaries {
                 .map(|seg| normalize_ident(seg).to_owned())
                 .collect();
             check_path_ref(
-                policy,
                 PathRef {
                     leading_colon: item.leading_colon.is_some(),
                     segments: &segments,
@@ -300,16 +328,16 @@ impl Rule for LayerBoundaries {
     }
 
     fn check_path(&self, path: &Path, ctx: &FileContext<'_>, diagnostics: &mut Diagnostics<'_>) {
-        let Some(policy) = active_policy(ctx) else {
+        if ctx.crate_name != TARGET_CRATE {
             return;
-        };
+        }
         let leading_colon = path.leading_colon.is_some();
         if ctx.in_visibility {
             return;
         }
         if !leading_colon && path.segments.len() == 1 {
             let ident = &path.segments[0].ident;
-            if policy.module == "ir" {
+            if let Some(policy) = active_policy(ctx) {
                 check_cache(
                     policy,
                     normalize_ident(&ident.to_string()),
@@ -330,7 +358,6 @@ impl Rule for LayerBoundaries {
             .first()
             .map_or_else(|| path.span(), |seg| seg.ident.span());
         check_path_ref(
-            policy,
             PathRef {
                 leading_colon,
                 segments: &segments,
@@ -343,7 +370,12 @@ impl Rule for LayerBoundaries {
     }
 
     fn check_macro(&self, mac: &Macro, ctx: &FileContext<'_>, diagnostics: &mut Diagnostics<'_>) {
-        self.check_verbatim(&mac.tokens, ctx, diagnostics);
+        if ctx.crate_name == TARGET_CRATE {
+            if let Some(segment) = mac.path.segments.last() {
+                check_include(&segment.ident, diagnostics);
+            }
+            self.check_verbatim(&mac.tokens, ctx, diagnostics);
+        }
     }
 
     fn check_verbatim(
@@ -352,13 +384,19 @@ impl Rule for LayerBoundaries {
         ctx: &FileContext<'_>,
         diagnostics: &mut Diagnostics<'_>,
     ) {
-        let Some(policy) = active_policy(ctx) else {
+        if ctx.crate_name != TARGET_CRATE {
             return;
+        }
+        for_each_macro(tokens, &mut |ident| check_include(ident, diagnostics));
+        let check_ident = |name: &str, span, diagnostics: &mut Diagnostics<'_>| {
+            if let Some(policy) = active_policy(ctx) {
+                check_cache(policy, name, span, ctx, diagnostics);
+            }
         };
         scan_tokens(tokens, &mut |item| match item {
             ScannedItem::Use(item) => self.check_use(item, ctx, diagnostics),
             ScannedItem::Ident(ident) => {
-                check_cache(policy, &ident.name, ident.span, ctx, diagnostics);
+                check_ident(&ident.name, ident.span, diagnostics);
             }
             ScannedItem::Path(path) => {
                 let Some(first) = path.segments.first() else {
@@ -370,13 +408,12 @@ impl Rule for LayerBoundaries {
                 if path.preceded_by_dollar && first.name != "crate" {
                     // The metavariable is unknown, but a literal suffix still names a type.
                     for segment in &path.segments[1..] {
-                        check_cache(policy, &segment.name, segment.span, ctx, diagnostics);
+                        check_ident(&segment.name, segment.span, diagnostics);
                     }
                     return;
                 }
                 let segments: Vec<_> = path.segments.iter().map(|s| s.name.clone()).collect();
                 check_path_ref(
-                    policy,
                     PathRef {
                         leading_colon: path.leading_colon,
                         segments: &segments,
@@ -391,8 +428,173 @@ impl Rule for LayerBoundaries {
     }
 }
 
+fn sets_path(meta: &Meta) -> bool {
+    match meta {
+        Meta::List(list) if list.path.is_ident("cfg_attr") => list
+            .parse_args_with(Punctuated::<Meta, Token![,]>::parse_terminated)
+            .is_ok_and(|args| args.iter().skip(1).any(sets_path)),
+        _ => meta
+            .path()
+            .get_ident()
+            .is_some_and(|id| normalize_ident(&id.to_string()) == "path"),
+    }
+}
+
+fn check_include(ident: &proc_macro2::Ident, diagnostics: &mut Diagnostics<'_>) {
+    if normalize_ident(&ident.to_string()) == "include" {
+        diagnostics.report(ident.span(), "`include!` is forbidden in production code");
+    }
+}
+
+fn is_crate_visibility(vis: &Visibility) -> bool {
+    matches!(vis, Visibility::Restricted(v) if v.in_token.is_none() && v.path.is_ident("crate"))
+}
+
+fn is_public_use(item: &Item) -> bool {
+    matches!(item, Item::Use(u) if matches!(u.vis, Visibility::Public(_)))
+}
+
+fn check_crate_root(items: &[Item], diagnostics: &mut Diagnostics<'_>) {
+    let mut seen_config = false;
+    for item in items {
+        if is_public_use(item) {
+            continue;
+        }
+        if let Item::Mod(module) = item {
+            let raw = module.ident.to_string();
+            let name = normalize_ident(&raw);
+            match (&module.vis, &module.content) {
+                (Visibility::Inherited, None) if policy_for(name).is_some() => continue,
+                (Visibility::Public(_), Some((_, nested))) if name == "config" && !seen_config => {
+                    seen_config = true;
+                    for child in nested {
+                        if !is_public_use(child) {
+                            diagnostics.report(
+                                child.span(),
+                                "`lib.rs` config permits only `pub use` items",
+                            );
+                        }
+                    }
+                    continue;
+                }
+                _ => {}
+            }
+        }
+        diagnostics.report(item.span(), "`lib.rs` permits only registered private external modules, `pub mod config { ... }`, and `pub use` items");
+    }
+}
+
+fn check_library_item(policy: &LayerPolicy, item: &Item, diagnostics: &mut Diagnostics<'_>) {
+    match item {
+        Item::Mod(module) if module.content.is_none() && is_crate_visibility(&module.vis) => {
+            let raw = module.ident.to_string();
+            let name = normalize_ident(&raw);
+            if policy.module == "support" && name == "testing" && is_test_only(&module.attrs) {
+                return;
+            }
+            check_registered_submodule(policy, name, module.ident.span(), diagnostics);
+        }
+        _ => diagnostics.report(
+            item.span(),
+            format_args!(
+                "library entry `{}` permits only registered `pub(crate) mod name;` declarations",
+                policy.module
+            ),
+        ),
+    }
+}
+
+fn check_facade_item(
+    policy: &LayerPolicy,
+    item: &Item,
+    ctx: &FileContext<'_>,
+    diagnostics: &mut Diagnostics<'_>,
+) {
+    let facade = policy.module;
+    match item {
+        Item::Mod(module) if matches!(module.vis, Visibility::Inherited)
+            && module.content.is_none() && !is_test_only(&module.attrs) => {}
+        Item::Use(export) if matches!(export.vis, Visibility::Public(_)) || is_crate_visibility(&export.vis) => {
+            let mut leaves = Vec::new();
+            flatten_use_tree(&export.tree, &mut Vec::new(), &mut leaves);
+            if leaves.is_empty() {
+                diagnostics.report(export.span(), "facade re-exports must name an item");
+            }
+            for leaf in leaves {
+                check_facade_export(facade, export, leaf, ctx, diagnostics);
+            }
+        }
+        _ => diagnostics.report(
+            item.span(),
+            format_args!(
+                "facade entry `{facade}` permits only private external modules and named `pub use` or `pub(crate) use` items"
+            ),
+        ),
+    }
+}
+
+fn check_facade_export(
+    facade: &str,
+    export: &ItemUse,
+    leaf: UseLeaf,
+    ctx: &FileContext<'_>,
+    diagnostics: &mut Diagnostics<'_>,
+) {
+    let segments: Vec<_> = leaf
+        .segments
+        .iter()
+        .map(|s| normalize_ident(s).to_owned())
+        .collect();
+    if leaf.is_glob {
+        diagnostics.report(leaf.span, "glob re-exports are forbidden in facades");
+    } else if leaf.is_anonymous {
+        diagnostics.report(leaf.span, "facade re-exports must name an item");
+    } else if export.leading_colon.is_some()
+        || segments.len() < 3
+        || segments[0] != "crate"
+        || segments[1] != facade
+    {
+        diagnostics.report(
+            leaf.span,
+            format_args!("facade re-exports must start with `crate::{facade}::`"),
+        );
+    } else if ctx.crate_modules.contains(&segments[1..]) {
+        diagnostics.report(
+            leaf.span,
+            format_args!("facade cannot re-export module `{}`", segments.join("::")),
+        );
+    }
+}
+
+fn check_facade_access(
+    path: &PathRef<'_>,
+    ctx: &FileContext<'_>,
+    diagnostics: &mut Diagnostics<'_>,
+) {
+    let rel = &path.segments[1..];
+    let Some(facade) = rel.first() else { return };
+    if (!ctx.is_crate_root && ctx.module_path.first() == Some(facade))
+        || !matches!(policy_for(facade).map(|p| p.kind), Some(Facade))
+    {
+        return;
+    }
+    let glob = matches!(path.kind, PathKind::Use { is_glob: true });
+    if rel.len() >= 2
+        && ctx.crate_modules.contains(&rel[..2])
+        && (rel.len() > 2 || glob || !ctx.value_reexports.contains(rel))
+    {
+        let sub = &rel[1];
+        diagnostics.report(path.span, format_args!("cannot reach into private submodule `crate::{facade}::{sub}`; import from facade `crate::{facade}::...` instead"));
+    } else if ctx.is_crate_root && (rel.len() != 2 || glob) {
+        diagnostics.report(
+            path.span,
+            format_args!("`lib.rs` must re-export a named item from `crate::{facade}::Item`"),
+        );
+    }
+}
+
 fn active_policy(ctx: &FileContext<'_>) -> Option<&'static LayerPolicy> {
-    if ctx.crate_name != TARGET_CRATE {
+    if ctx.crate_name != TARGET_CRATE || ctx.is_crate_root {
         return None;
     }
     let top = ctx.module_path.first().map(String::as_str)?;
@@ -421,9 +623,9 @@ fn check_registered_submodule(
     span: Span,
     diagnostics: &mut Diagnostics<'_>,
 ) {
-    let declared = match policy.internal_order {
-        Unrestricted => return,
-        Independent(subs) | Ordered(subs) => subs,
+    let declared = match policy.kind {
+        Facade => return,
+        Library(Independent(subs) | Ordered(subs) | Unrestricted(subs)) => subs,
     };
     if !declared.contains(&sub) {
         diagnostics.report(
@@ -472,13 +674,14 @@ fn check_cache(
     }
 }
 
-fn check_path_ref(
-    policy: &LayerPolicy,
-    path: PathRef<'_>,
-    ctx: &FileContext<'_>,
-    diagnostics: &mut Diagnostics<'_>,
-) {
+fn check_path_ref(path: PathRef<'_>, ctx: &FileContext<'_>, diagnostics: &mut Diagnostics<'_>) {
     let Some(first) = path.segments.first().map(String::as_str) else {
+        return;
+    };
+    if !path.leading_colon && first == "crate" {
+        check_facade_access(&path, ctx, diagnostics);
+    }
+    let Some(policy) = active_policy(ctx) else {
         return;
     };
     for segment in path.segments {
@@ -581,8 +784,11 @@ fn check_internal_order(
     let Some(src_sub) = ctx.module_path.get(1).map(String::as_str) else {
         return;
     };
-    match (policy.internal_order, target_sub) {
-        (Unrestricted, _) => {}
+    let Library(order) = policy.kind else {
+        return;
+    };
+    match (order, target_sub) {
+        (Unrestricted(_), _) => {}
         (Independent(_) | Ordered(_), None) => {
             if is_glob {
                 diagnostics.report(
@@ -654,6 +860,14 @@ mod tests {
     fn scan_unfold(scope: SourceScope, module_path: &[&str], source: &str) -> Vec<String> {
         let mut errors = Vec::new();
         let mut scan = CrateScan::new("unfold-core", Path::new("src"), &mut errors);
+        if module_path.first() != Some(&"parity") {
+            scan.collect_source(
+                "src/parity.rs".into(),
+                SourceScope::Production,
+                vec!["parity".into()],
+                "mod screen;",
+            );
+        }
         let rel = if module_path.is_empty() {
             PathBuf::from("crates/unfold-core/src/lib.rs")
         } else {
@@ -721,7 +935,7 @@ use clarabel::algebra::CscMatrix;
 use clarabel::solver::DefaultSolver;
 
 use crate::pricing::surface::Surface;
-use crate::prepare::quotes::Screen;
+use crate::prepare::Contrast;
 use crate::pricing::american::ExerciseTree;
 use crate::support::parallel::map_indices;
 "#;
@@ -733,7 +947,7 @@ use crate::support::parallel::map_indices;
 use clarabel::solver::DefaultSolver;
 
 use crate::ir::carry::CarryCurve;
-use crate::prepare::quotes::Screen;
+use crate::prepare::Contrast;
 use crate::pricing::black::black_price;
 use crate::support::error::Result;
 "#;
@@ -936,7 +1150,7 @@ pub mod config {
         for (module_path, source, expected_target) in [
             (
                 &["calibrate", "european"][..],
-                "use crate::parity::estimate_carry;",
+                "use crate::parity::estimate;",
                 "crate::parity",
             ),
             (
@@ -946,22 +1160,22 @@ pub mod config {
             ),
             (
                 &["query", "expiry"][..],
-                "use crate::prepare::quotes::Screen;",
+                "use crate::prepare::Contrast;",
                 "crate::prepare",
             ),
             (
-                &["snapshot"][..],
+                &["snapshot", "codec"][..],
                 "use crate::query::audit::AuditReport;",
                 "crate::query",
             ),
             (
                 &["calibrate", "european"][..],
-                "fn bypass() { let _ = crate::parity::estimate_carry(x); }",
+                "fn bypass() { let _ = crate::parity::estimate(x); }",
                 "crate::parity",
             ),
             (
                 &["calibrate", "european"][..],
-                "fn macro_bypass() { let _ = vec![crate::parity::estimate_carry(x)]; }",
+                "fn macro_bypass() { let _ = vec![crate::parity::estimate(x)]; }",
                 "crate::parity",
             ),
         ] {
@@ -994,7 +1208,7 @@ fn inline_uses() {
             &["pricing", "american"][..],
             &["prepare", "quotes"][..],
             &["query", "expiry"][..],
-            &["snapshot"][..],
+            &["snapshot", "codec"][..],
             &["engine", "pipeline"][..],
         ] {
             let errors = scan_unfold(SourceScope::Production, module_path, source);
@@ -1022,6 +1236,293 @@ fn inline_uses() {
         assert!(
             unknown_sub[0].contains("unregistered submodule `ir::mystery`"),
             "{unknown_sub:?}"
+        );
+    }
+
+    fn accepts(module: &[&str], source: &str) {
+        let errors = scan_unfold(SourceScope::Production, module, source);
+        assert!(errors.is_empty(), "{module:?}: {source}: {errors:?}");
+    }
+
+    fn rejects(module: &[&str], source: &str, message: &str) {
+        let errors = scan_unfold(SourceScope::Production, module, source);
+        assert!(
+            errors.iter().any(|e| e.contains(message)),
+            "{module:?}: {source}: expected {message:?}, got {errors:?}"
+        );
+    }
+
+    #[test]
+    fn root_allows_only_registered_modules_public_exports_and_config() {
+        accepts(
+            &[],
+            "mod parity; pub use crate::engine::Fit; pub mod config { pub use crate::parity::CarryConfig; }",
+        );
+        for source in [
+            "mod hack { fn run() {} }",
+            "mod extra;",
+            "pub mod engine;",
+            "pub(crate) mod parity;",
+            "mod parity {}",
+            "pub mod config;",
+            "pub mod config {} pub mod config {}",
+            "use crate::engine::Fit;",
+            "pub(crate) use crate::engine::Fit;",
+            "fn run() {}",
+            "struct Data;",
+            "impl Data {}",
+            "macro_rules! make { () => {} }",
+            "#[cfg(test)] const VALUE: usize = 0;",
+        ] {
+            rejects(&[], source, "`lib.rs` permits only");
+        }
+        for child in [
+            "fn run() {}",
+            "struct Data;",
+            "mod hack;",
+            "use std::fmt;",
+            "#[cfg(test)] mod tests {}",
+        ] {
+            rejects(
+                &[],
+                &format!("pub mod config {{ {child} }}"),
+                "config permits only",
+            );
+        }
+    }
+
+    #[test]
+    fn root_and_inline_config_cannot_reach_into_facades() {
+        for source in [
+            "pub use crate::parity::screen::Foo;",
+            "pub mod config { pub use crate::parity::{CarryConfig, screen::Foo as Bar}; }",
+            "mod parity { pub use crate::parity::screen::Foo; }",
+        ] {
+            rejects(
+                &[],
+                source,
+                "cannot reach into private submodule `crate::parity::screen`",
+            );
+        }
+        rejects(
+            &[],
+            "pub use crate::parity::*;",
+            "must re-export a named item",
+        );
+    }
+
+    #[test]
+    fn libraries_require_registered_external_crate_visible_modules() {
+        for (library, child) in [
+            ("ir", "carry"),
+            ("pricing", "surface"),
+            ("support", "error"),
+            ("query", "expiry"),
+        ] {
+            accepts(&[library], &format!("pub(crate) mod {child};"));
+            for source in [
+                "fn f() {}".to_owned(),
+                "use std::fmt;".to_owned(),
+                "#[cfg(test)] struct Hidden;".to_owned(),
+                format!("mod {child};"),
+                format!("pub mod {child};"),
+                format!("pub(crate) mod {child} {{}}"),
+            ] {
+                rejects(&[library], &source, "library entry");
+            }
+            rejects(
+                &[library],
+                "pub(crate) mod extra;",
+                "unregistered submodule",
+            );
+            rejects(
+                &[library],
+                "#[cfg(test)] pub(crate) mod extra;",
+                "unregistered submodule",
+            );
+        }
+        accepts(&["support"], "#[cfg(test)] pub(crate) mod testing;");
+        rejects(
+            &["support"],
+            "pub(crate) mod testing;",
+            "unregistered submodule",
+        );
+        rejects(
+            &["query"],
+            "#[cfg(test)] pub(crate) mod testing;",
+            "unregistered submodule",
+        );
+        rejects(&["query", "extra"], "", "unregistered submodule");
+    }
+
+    #[test]
+    fn facades_reject_implementation_items_even_in_test_scope() {
+        for facade in ["prepare", "parity", "calibrate", "snapshot", "engine"] {
+            for source in [
+                "fn run() {}",
+                "struct Data;",
+                "const N: u8 = 0;",
+                "trait Extra {}",
+                "impl Data {}",
+                "extern crate other;",
+                "macro_rules! make { () => {} }",
+                "#[cfg(test)] mod tests { fn hidden() {} }",
+                "#[cfg(test)] mod tests;",
+                "#![cfg(test)] fn hidden() {}",
+            ] {
+                rejects(&[facade], source, "facade entry");
+            }
+        }
+    }
+
+    #[test]
+    fn facade_visibility_is_exact_for_modules_and_exports() {
+        accepts(
+            &["parity"],
+            "mod screen; pub use crate::parity::screen::{Foo, Bar as Baz}; pub(crate) use crate::parity::screen::screen_american;",
+        );
+        for source in [
+            "pub mod screen;",
+            "pub(crate) mod screen;",
+            "pub(in crate::engine) mod screen;",
+            "mod screen {}",
+            "use crate::parity::screen::Foo;",
+            "pub(super) use crate::parity::screen::Foo;",
+            "pub(in crate) use crate::parity::screen::Foo;",
+        ] {
+            rejects(&["parity"], source, "facade entry");
+        }
+    }
+
+    #[test]
+    fn facade_exports_must_be_named_and_local_on_every_leaf() {
+        for source in [
+            "pub(crate) use crate::parity::screen::*;",
+            "#[cfg(test)] pub use crate::parity::screen::{Foo, *};",
+        ] {
+            rejects(&["parity"], source, "glob re-exports");
+        }
+        for source in [
+            "pub(crate) use crate::ir::carry::CarryCurve;",
+            "pub use crate::{parity::screen::Foo, ir::carry::CarryCurve};",
+            "pub use std::fmt::Debug;",
+            "pub use ::foreign::Foo;",
+            "pub use crate::parity;",
+        ] {
+            rejects(&["parity"], source, "must start with `crate::parity::`");
+        }
+        rejects(
+            &["parity"],
+            "pub use crate::parity::screen::Foo as _;",
+            "must name an item",
+        );
+    }
+
+    #[test]
+    fn facade_exports_cannot_rename_or_group_modules() {
+        for source in [
+            "pub use crate::parity::screen;",
+            "pub(crate) use crate::parity::screen;",
+            "pub use crate::parity::screen as Alias;",
+            "pub use crate::parity::r#screen::{self as Alias, Foo};",
+            "pub use crate::parity::screen::{Foo, self};",
+        ] {
+            rejects(
+                &["parity"],
+                &format!("mod screen; {source}"),
+                "cannot re-export module",
+            );
+        }
+    }
+
+    #[test]
+    fn private_paths_are_rejected_in_imports_expressions_and_macro_tokens() {
+        for source in [
+            "use crate::parity::screen::screen_american;",
+            "use crate::parity::{CarryConfig, r#screen::Foo as Bar};",
+            "use crate::parity::screen::*;",
+            "fn run() { crate::parity::screen::run(); }",
+            "wrap!(nested!(crate::parity::screen::run()));",
+            "wrap!(use crate::parity::screen::Foo;);",
+            "macro_rules! m { () => { $crate::parity::screen::run() } }",
+            "macro m() { crate::parity::screen::run() }",
+        ] {
+            rejects(
+                &["engine", "pipeline"],
+                source,
+                "cannot reach into private submodule `crate::parity::screen`",
+            );
+        }
+        accepts(
+            &["parity", "estimate"],
+            "use crate::parity::screen::ExercisePlateau;",
+        );
+        accepts(
+            &["engine", "pipeline"],
+            "use crate::parity::screen_american; fn f() { let _ = crate::calibrate::CashPolicy::Allow; }",
+        );
+    }
+
+    #[test]
+    fn exported_function_sharing_a_module_name_does_not_expose_its_contents() {
+        let mut errors = Vec::new();
+        let mut scan = CrateScan::new("unfold-core", Path::new("src"), &mut errors);
+        scan.collect_source(
+            "src/parity.rs".into(),
+            SourceScope::Production,
+            vec!["parity".into()],
+            "mod estimate;\n\npub(crate) use crate::parity::estimate::estimate;",
+        );
+        scan.collect_source(
+            "src/engine/pipeline.rs".into(),
+            SourceScope::Production,
+            vec!["engine".into(), "pipeline".into()],
+            "use crate::parity::estimate;\nuse crate::parity::estimate::hidden;",
+        );
+        scan.run(RULES);
+        assert!(
+            matches!(&errors[..], [e] if e.contains("private submodule `crate::parity::estimate`")),
+            "{errors:?}"
+        );
+    }
+
+    #[test]
+    fn path_attributes_are_forbidden_on_production_modules_at_any_depth() {
+        for source in [
+            r#"#[path = "other.rs"] mod hack;"#,
+            r#"#[cfg_attr(unix, path = "other.rs")] mod hack;"#,
+            r#"mod nested { #[path = "other.rs"] mod hack; }"#,
+            r#"fn f() { #[path = "other.rs"] mod hack; }"#,
+        ] {
+            rejects(&["engine", "api"], source, "`#[path]` is forbidden");
+        }
+        rejects(
+            &[],
+            r#"#[path = "other.rs"] mod parity;"#,
+            "`#[path]` is forbidden",
+        );
+        accepts(
+            &["engine", "api"],
+            r#"#[cfg(test)] #[path = "other.rs"] mod hack;"#,
+        );
+    }
+
+    #[test]
+    fn include_is_forbidden_in_production_even_in_macro_templates() {
+        for source in [
+            r#"include!("hack.rs");"#,
+            r#"std::include!("hack.rs");"#,
+            r#"core::include!("hack.rs");"#,
+            r#"fn f() { ::core::include!("hack.rs"); }"#,
+            r#"wrap!(::std::include!("hack.rs"));"#,
+            r#"macro_rules! m { () => { include!("hack.rs"); } }"#,
+        ] {
+            rejects(&["engine", "api"], source, "`include!` is forbidden");
+        }
+        rejects(&[], r#"include!("hack.rs");"#, "`include!` is forbidden");
+        accepts(
+            &["engine", "api"],
+            r#"#[cfg(test)] include!("test.rs"); const TEXT: &str = include_str!("text");"#,
         );
     }
 }

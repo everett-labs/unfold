@@ -57,6 +57,7 @@ pub(super) struct WalkInput<'a> {
     pub crate_name: &'a str,
     pub scope: SourceScope,
     pub module_path: Vec<String>,
+    pub value_reexports: &'a BTreeSet<Vec<String>>,
     pub crate_modules: &'a BTreeSet<Vec<String>>,
     pub root_reexports: &'a BTreeSet<String>,
     pub source: &'a str,
@@ -69,11 +70,9 @@ pub(super) fn walk_file(file: &File, input: WalkInput<'_>, diagnostics: &mut Dia
         scope: input.scope,
         in_block: false,
         in_visibility: false,
-        has_test_rules: input
-            .rules
-            .iter()
-            .any(|rule| rule.applies_to(SourceScope::Test)),
+        is_crate_root: input.module_path.is_empty(),
         module_path: input.module_path,
+        value_reexports: input.value_reexports,
         crate_modules: input.crate_modules,
         root_reexports: input.root_reexports,
         source: input.source,
@@ -88,8 +87,9 @@ struct AstWalker<'a, 'b> {
     scope: SourceScope,
     in_block: bool,
     in_visibility: bool,
-    has_test_rules: bool,
+    is_crate_root: bool,
     module_path: Vec<String>,
+    value_reexports: &'a BTreeSet<Vec<String>>,
     crate_modules: &'a BTreeSet<Vec<String>>,
     root_reexports: &'a BTreeSet<String>,
     source: &'a str,
@@ -108,6 +108,8 @@ impl AstWalker<'_, '_> {
             in_block: self.in_block,
             in_visibility: self.in_visibility,
             module_path: &self.module_path,
+            is_crate_root: self.is_crate_root,
+            value_reexports: self.value_reexports,
             crate_modules: self.crate_modules,
             root_reexports: self.root_reexports,
             source: self.source,
@@ -119,9 +121,15 @@ impl AstWalker<'_, '_> {
         }
     }
 
+    fn has_test_rules(&self) -> bool {
+        self.rules
+            .iter()
+            .any(|rule| rule.applies_to(SourceScope::Test))
+    }
+
     fn in_cfg_scope(&mut self, attrs: &[Attribute], visit_node: impl FnOnce(&mut Self)) {
         if self.scope == SourceScope::Production && is_test_only(attrs) {
-            if !self.has_test_rules {
+            if !self.has_test_rules() {
                 return;
             }
             self.scope = SourceScope::Test;
@@ -220,8 +228,8 @@ impl<'ast> Visit<'ast> for AstWalker<'_, '_> {
     );
 
     fn visit_file(&mut self, file: &'ast File) {
+        self.check_file(file);
         self.in_cfg_scope(&file.attrs, |this| {
-            this.check_file(file);
             this.check_items(&file.items);
             visit::visit_file(this, file);
         });
@@ -235,6 +243,7 @@ impl<'ast> Visit<'ast> for AstWalker<'_, '_> {
     }
 
     fn visit_item_mod(&mut self, item: &'ast ItemMod) {
+        self.dispatch(|rule, ctx, diagnostics| rule.check_mod(item, ctx, diagnostics));
         let prev_in_block = self.in_block;
         self.in_block = false;
         self.module_path
@@ -294,7 +303,7 @@ impl<'ast> Visit<'ast> for AstWalker<'_, '_> {
             Stmt::Expr(expr, _)
                 if self.scope == SourceScope::Production && stmt_expr_is_test_only(expr) =>
             {
-                if self.has_test_rules {
+                if self.has_test_rules() {
                     self.scope = SourceScope::Test;
                     visit::visit_stmt(self, stmt);
                     self.scope = SourceScope::Production;

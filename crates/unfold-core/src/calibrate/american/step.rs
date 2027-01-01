@@ -20,8 +20,6 @@ use std::sync::OnceLock;
 
 use exn::bail;
 
-use crate::calibrate::GAP;
-use crate::calibrate::LOGNORMAL;
 use crate::calibrate::american::DIVIDEND_FLOOR_TOL;
 use crate::calibrate::american::DividendMode;
 use crate::calibrate::american::DividendMode::Debias;
@@ -38,6 +36,8 @@ use crate::calibrate::american::weights::pilot_support;
 use crate::calibrate::american::weights::precision;
 use crate::calibrate::american::weights::reliable_min_tick;
 use crate::calibrate::basis::Basis;
+use crate::calibrate::config::GAP;
+use crate::calibrate::config::LOGNORMAL;
 use crate::calibrate::qp::Qp;
 use crate::calibrate::qp::Row;
 use crate::calibrate::quotes::GUARD;

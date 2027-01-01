@@ -21,13 +21,13 @@ use std::collections::btree_map::Entry;
 
 use exn::bail;
 
-use crate::calibrate::GAP;
-use crate::calibrate::LOGNORMAL;
 use crate::calibrate::SplineConfig;
 use crate::calibrate::american::Step;
 use crate::calibrate::basis::Basis;
 use crate::calibrate::basis::WingGuide;
 use crate::calibrate::calendar::Refinement;
+use crate::calibrate::config::GAP;
+use crate::calibrate::config::LOGNORMAL;
 use crate::calibrate::grid::DeliveryGrid;
 use crate::calibrate::grid::coarse_body;
 use crate::calibrate::qp::PredictorPolicy;

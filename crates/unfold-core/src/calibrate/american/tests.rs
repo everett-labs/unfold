@@ -24,16 +24,16 @@ use crate::PremiumStyle::Upfront;
 use crate::Quote;
 use crate::engine::FitConfig;
 use crate::parity::CarryConfig;
-use crate::parity::screen::prepare;
+use crate::parity::screen_american;
 use crate::pricing::black::black_price;
 
-impl Default for DirectConfig {
+impl Default for AmericanFitConfig {
     fn default() -> Self {
         Self::from(&FitConfig::default())
     }
 }
 
-impl DirectConfig {
+impl AmericanFitConfig {
     pub(super) fn carry_config(&self) -> CarryConfig {
         CarryConfig {
             allow_negative_rates: self.allow_negative_rates,
@@ -77,9 +77,9 @@ fn only_a_damping_limited_step_releases_a_binding_floor() {
 
 fn fit_book(
     chain: &PreparedChain<'_>,
-    cfg: &DirectConfig,
+    cfg: &AmericanFitConfig,
 ) -> Result<(CarryCurve, Surface, TerminalPrices)> {
-    let screened = prepare(chain, &cfg.carry_config(), cfg.quote_selection)?;
+    let screened = screen_american(chain, &cfg.carry_config(), cfg.quote_selection)?;
     let selection = vec![ResolvedQuoteSelection::OtmOnly; chain.expiries.len()];
     let solved = fit(
         chain,
@@ -93,8 +93,8 @@ fn fit_book(
     Ok((screened.carry, solved.surface, solved.cache))
 }
 
-fn otm() -> DirectConfig {
-    DirectConfig {
+fn otm() -> AmericanFitConfig {
+    AmericanFitConfig {
         quote_selection: crate::QuoteSelection::OtmOnly,
         ..Default::default()
     }

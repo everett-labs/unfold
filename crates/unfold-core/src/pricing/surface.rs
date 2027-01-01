@@ -19,10 +19,7 @@
 use std::iter;
 use std::sync::OnceLock;
 
-use exn::bail;
-
 use crate::ir::carry::CarryCurve;
-use crate::ir::carry::CarrySource;
 use crate::ir::chain::DeliveryGroup;
 use crate::ir::chain::DeliveryGroupId;
 use crate::ir::chain::PreparedExpiry;
@@ -35,10 +32,7 @@ use crate::ir::spline::ExpirySpline;
 use crate::ir::spline::SplineSolution;
 use crate::pricing::black::implied_s_from_normalized_call;
 use crate::pricing::black::usable_iv;
-use crate::support::error::Result;
-use crate::support::error::UnfoldError;
 use crate::support::numerics::Pchip;
-use crate::support::numerics::interp_clamped;
 use crate::support::numerics::log_ratio;
 use crate::support::numerics::median;
 use crate::support::numerics::monotone_lerp;
@@ -413,45 +407,6 @@ impl CarryCurve {
     }
 }
 
-/// Apply the same inverse forward fallback during fitting and snapshot validation.
-pub(crate) fn fill_missing_forwards(
-    times: &[f64],
-    forwards: &mut [f64],
-    sources: &mut [CarrySource],
-    spot: Option<f64>,
-) -> Result<()> {
-    let (known_times, log_forwards): (Vec<_>, Vec<_>) = times
-        .iter()
-        .zip(forwards.iter())
-        .filter(|&(_, &f)| f.is_finite() && f > 0.0)
-        .map(|(&t, &f)| (t, f.ln()))
-        .unzip();
-    if known_times.is_empty() {
-        let Some(spot) = spot else {
-            bail!(UnfoldError::insufficient_quotes(
-                "no two-sided C/P pairs or public_forward available for inverse carry",
-            ));
-        };
-        forwards.fill(spot);
-        sources.fill(CarrySource::SpotReference);
-        return Ok(());
-    }
-
-    let first = known_times[0];
-    let last = known_times[known_times.len() - 1];
-    for (j, forward) in forwards.iter_mut().enumerate() {
-        if !forward.is_finite() {
-            *forward = interp_clamped(times[j], &known_times, &log_forwards).exp();
-            sources[j] = if times[j] < first || times[j] > last {
-                CarrySource::FlatExtrapolation
-            } else {
-                CarrySource::Interpolated
-            };
-        }
-    }
-    Ok(())
-}
-
 // Carry queries and snapshot validation share the same prepaid forward
 // on either side of an inferred dividend.
 pub(crate) fn smooth_log_ratio(left: f64, right: f64, spot: f64, weight: f64) -> f64 {
@@ -537,10 +492,10 @@ impl Surface {
         curves: Vec<CallSpline>,
         solver_tol: f64,
     ) -> Self {
-        use crate::parity::estimate_carry;
+        use crate::parity::estimate;
 
         let input = chain.prepare().unwrap();
-        let carry = estimate_carry(&input, &Default::default()).unwrap();
+        let carry = estimate(&input, &Default::default()).unwrap();
         let slices = curves
             .into_iter()
             .map(|curve| ExpirySpline {

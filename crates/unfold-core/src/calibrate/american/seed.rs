@@ -12,9 +12,9 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+use crate::calibrate::american::AmericanFitConfig;
+use crate::calibrate::american::AmericanSeed;
 use crate::calibrate::american::CashPolicy;
-use crate::calibrate::american::DirectConfig;
-use crate::calibrate::american::DirectSeed;
 use crate::calibrate::american::DividendMode;
 use crate::calibrate::american::weights::precision;
 use crate::calibrate::american::weights::selected_min_tick;
@@ -23,10 +23,10 @@ use crate::ir::carry::CarryCurve;
 use crate::ir::carry::log_discount_between;
 use crate::ir::chain::PreparedChain;
 use crate::ir::contract::OptionKind;
-use crate::prepare::contrast::Parity;
-use crate::prepare::contrast::line;
-use crate::prepare::contrast::parity;
-use crate::prepare::quotes::selected_rows;
+use crate::prepare::Parity;
+use crate::prepare::line;
+use crate::prepare::parity;
+use crate::prepare::selected_rows;
 use crate::pricing::american::ExerciseTree;
 use crate::pricing::black::implied_s_from_time_value;
 use crate::support::error::Result;
@@ -187,7 +187,7 @@ fn crossing(points: &[Parity], fallback: f64, zero_cross: bool) -> Option<(f64, 
 fn crossing_rate(
     chain: &PreparedChain<'_>,
     raw: &CarryCurve,
-    cfg: &DirectConfig,
+    cfg: &AmericanFitConfig,
     books: &[Vec<Parity>],
     f: &[f64],
     support: &[bool],
@@ -347,7 +347,7 @@ fn front_window_anchored(
 // at that same drift to avoid overstating the value of waiting on the call.
 fn rejects_smooth_carry(
     chain: &PreparedChain<'_>,
-    cfg: &DirectConfig,
+    cfg: &AmericanFitConfig,
     spot: f64,
     forward: f64,
 ) -> bool {
@@ -388,7 +388,7 @@ struct Level {
 // deep-ITM exercise plateaus: call K + C_bid versus put K - P_bid.
 fn front_window_unanchored(
     chain: &PreparedChain<'_>,
-    cfg: &DirectConfig,
+    cfg: &AmericanFitConfig,
     forward: f64,
     selected: &[bool],
 ) -> Option<(f64, f64)> {
@@ -650,7 +650,7 @@ fn corroborated(mut drops: Vec<(f64, f64)>) -> bool {
 fn crossings(
     chain: &PreparedChain<'_>,
     raw: &CarryCurve,
-    cfg: &DirectConfig,
+    cfg: &AmericanFitConfig,
     books: &[Vec<Parity>],
     tick: f64,
 ) -> Result<(CarryCurve, Vec<bool>, SpotAnchor)> {
@@ -798,7 +798,7 @@ struct DropScan<'a> {
     pair_uncertainty: &'a [f64],
     anchor: SpotAnchor,
     base_uncertainty: f64,
-    cfg: &'a DirectConfig,
+    cfg: &'a AmericanFitConfig,
 }
 
 impl DropScan<'_> {
@@ -1044,7 +1044,7 @@ fn zero_rate_drift(
     support: &[bool],
     h: &[f64],
     anchor: SpotAnchor,
-    cfg: &DirectConfig,
+    cfg: &AmericanFitConfig,
 ) -> Option<ZeroRateDrift> {
     if cfg.allow_negative_rates
         || h[0] != 0.
@@ -1072,8 +1072,8 @@ fn zero_rate_drift(
 
 pub(super) fn spot_seed(
     chain: &PreparedChain<'_>,
-    seed: DirectSeed<'_>,
-    cfg: &DirectConfig,
+    seed: AmericanSeed<'_>,
+    cfg: &AmericanFitConfig,
     bounds: &[(f64, f64)],
     cash_policy: CashPolicy,
 ) -> Result<Seed> {
@@ -1312,7 +1312,7 @@ mod tests {
     use crate::calibrate::american::fit;
     use crate::calibrate::american::tests::spot::chain_at_rate;
     use crate::ir::contract::ResolvedQuoteSelection;
-    use crate::parity::screen::prepare;
+    use crate::parity::screen_american;
     use crate::unfold;
 
     #[test]
@@ -1328,9 +1328,9 @@ mod tests {
     }
 
     fn joint_seed(input: &crate::OptionChain) -> Result<Seed> {
-        let cfg = DirectConfig::default();
+        let cfg = AmericanFitConfig::default();
         let listed = input.prepare()?;
-        let screened = prepare(&listed, &cfg.carry_config(), cfg.quote_selection)?;
+        let screened = screen_american(&listed, &cfg.carry_config(), cfg.quote_selection)?;
         let bounds = screened
             .carry
             .times
@@ -1358,9 +1358,9 @@ mod tests {
         // Only the 100 call breaches. The crossing still rules out this spot.
         input.spot_ref = Some(102.5);
         let listed = input.prepare()?;
-        let default_cfg = DirectConfig::default();
+        let default_cfg = AmericanFitConfig::default();
         assert_eq!(
-            prepare(
+            screen_american(
                 &listed,
                 &default_cfg.carry_config(),
                 default_cfg.quote_selection
@@ -1526,9 +1526,9 @@ mod tests {
         );
         input.spot_ref = Some(100.0);
 
-        let cfg = DirectConfig::default();
+        let cfg = AmericanFitConfig::default();
         let listed = input.prepare()?;
-        let screened = prepare(&listed, &cfg.carry_config(), cfg.quote_selection)?;
+        let screened = screen_american(&listed, &cfg.carry_config(), cfg.quote_selection)?;
         let bounds = screened
             .carry
             .times

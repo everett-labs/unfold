@@ -14,10 +14,14 @@
 
 //! Fitted carry columns and the dividend and forward data shared by all consumers.
 
+use exn::bail;
+
 use crate::ir::chain::DeliveryCalendar;
 use crate::ir::contract::ContractSpec;
 use crate::support::error::Result;
+use crate::support::error::UnfoldError;
 use crate::support::error::positive;
+use crate::support::numerics::interp_clamped;
 use crate::support::numerics::log_ratio;
 use crate::support::numerics::monotone_lerp;
 
@@ -42,6 +46,45 @@ pub enum CarrySource {
     FlatExtrapolation,
     /// Supplied spot reference used when a delivery or inverse chain lacks direct anchors.
     SpotReference,
+}
+
+/// Apply the same inverse forward fallback during fitting and snapshot validation.
+pub(crate) fn fill_missing_forwards(
+    times: &[f64],
+    forwards: &mut [f64],
+    sources: &mut [CarrySource],
+    spot: Option<f64>,
+) -> Result<()> {
+    let (known_times, log_forwards): (Vec<_>, Vec<_>) = times
+        .iter()
+        .zip(forwards.iter())
+        .filter(|&(_, &f)| f.is_finite() && f > 0.0)
+        .map(|(&t, &f)| (t, f.ln()))
+        .unzip();
+    if known_times.is_empty() {
+        let Some(spot) = spot else {
+            bail!(UnfoldError::insufficient_quotes(
+                "no two-sided C/P pairs or public_forward available for inverse carry",
+            ));
+        };
+        forwards.fill(spot);
+        sources.fill(CarrySource::SpotReference);
+        return Ok(());
+    }
+
+    let first = known_times[0];
+    let last = known_times[known_times.len() - 1];
+    for (j, forward) in forwards.iter_mut().enumerate() {
+        if !forward.is_finite() {
+            *forward = interp_clamped(times[j], &known_times, &log_forwards).exp();
+            sources[j] = if times[j] < first || times[j] > last {
+                CarrySource::FlatExtrapolation
+            } else {
+                CarrySource::Interpolated
+            };
+        }
+    }
+    Ok(())
 }
 
 /// Discrete dividends inferred between successive expiry dates.

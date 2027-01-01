@@ -22,11 +22,11 @@ use crate::ir::chain::Row;
 use crate::ir::contract::OptionKind;
 use crate::ir::contract::QuoteSelection;
 use crate::parity::CarryConfig;
-use crate::parity::direct_seed;
-use crate::parity::direct_seed_with_plateaus;
-use crate::parity::plateaus as detect_plateaus;
-use crate::prepare::contrast::contrast;
-use crate::prepare::quotes::selected_rows;
+use crate::parity::estimate::american_seed;
+use crate::parity::estimate::american_seed_with_plateaus;
+use crate::parity::estimate::plateaus as detect_plateaus;
+use crate::prepare::contrast;
+use crate::prepare::selected_rows;
 use crate::support::error::Result;
 
 // Allow for small timing differences between feeds when two ticks are tiny relative to spot.
@@ -64,13 +64,13 @@ fn exercise_refutes(chain: &PreparedChain<'_>, spot: f64) -> bool {
     })
 }
 
-pub(crate) fn prepare<'a>(
+pub(crate) fn screen_american<'a>(
     chain: &'a PreparedChain<'a>,
     carry_cfg: &CarryConfig,
     quote_selection: QuoteSelection,
 ) -> Result<ScreenedCarry<'a>> {
     if chain.spec.is_futures_style_margin() {
-        let carry = direct_seed(chain, carry_cfg, false, None)?;
+        let carry = american_seed(chain, carry_cfg, false, None)?;
         return Ok(ScreenedCarry {
             working: Cow::Borrowed(chain),
             carry,
@@ -92,7 +92,7 @@ pub(crate) fn prepare<'a>(
             }
         });
     }
-    let (mut carry, mut plateaus) = direct_seed_with_plateaus(&book, carry_cfg, otm, None)?;
+    let (mut carry, mut plateaus) = american_seed_with_plateaus(&book, carry_cfg, otm, None)?;
     // Each broken pair can exclude an ask that shielded another bid.
     if otm && book.rows.iter().any(|r| !book.has_parity_pair(r)) {
         let count = |book: &PreparedChain<'_>| book.pairs.iter().map(Vec::len).collect::<Vec<_>>();
@@ -112,7 +112,7 @@ pub(crate) fn prepare<'a>(
                 break;
             }
             (carry, plateaus) =
-                direct_seed_with_plateaus(&book, carry_cfg, otm, Some((&carry, &pairs)))?;
+                american_seed_with_plateaus(&book, carry_cfg, otm, Some((&carry, &pairs)))?;
             pairs = remaining;
         }
     }

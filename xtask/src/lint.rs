@@ -90,6 +90,8 @@ pub(super) struct FileContext<'a> {
     pub in_block: bool,
     pub in_visibility: bool,
     pub module_path: &'a [String],
+    pub is_crate_root: bool,
+    pub value_reexports: &'a BTreeSet<Vec<String>>,
     pub crate_modules: &'a BTreeSet<Vec<String>>,
     pub root_reexports: &'a BTreeSet<String>,
     pub source: &'a str,
@@ -107,6 +109,7 @@ struct CrateScan<'a> {
     crate_name: &'a str,
     src_root: &'a Path,
     crate_modules: BTreeSet<Vec<String>>,
+    value_reexports: BTreeSet<Vec<String>>,
     root_reexports: BTreeSet<String>,
     parsed: Vec<ParsedSource>,
     errors: &'a mut Vec<String>,
@@ -118,6 +121,7 @@ impl<'a> CrateScan<'a> {
             crate_name,
             src_root,
             crate_modules: BTreeSet::new(),
+            value_reexports: BTreeSet::new(),
             root_reexports: BTreeSet::new(),
             parsed: Vec::new(),
             errors,
@@ -159,9 +163,14 @@ impl<'a> CrateScan<'a> {
             Ok(file) => {
                 if scope == SourceScope::Production && !is_test_only(&file.attrs) {
                     if module_path.is_empty() {
-                        collect_root_reexports(&file.items, &mut self.root_reexports);
+                        collect_reexports(&file.items, &mut self.root_reexports);
                     } else {
                         self.crate_modules.insert(module_path.clone());
+                        collect_value_reexports(
+                            &file.items,
+                            &module_path,
+                            &mut self.value_reexports,
+                        );
                     }
                     collect_inline_mods(&file.items, &module_path, &mut self.crate_modules);
                 }
@@ -201,6 +210,7 @@ impl<'a> CrateScan<'a> {
                     scope: entry.scope,
                     module_path: entry.module_path,
                     crate_modules: &self.crate_modules,
+                    value_reexports: &self.value_reexports,
                     root_reexports: &self.root_reexports,
                     source: &entry.source,
                     rules,
@@ -233,44 +243,60 @@ fn module_path_for(src_root: &Path, file: &Path) -> Vec<String> {
     parts
 }
 
-fn collect_root_reexports(items: &[Item], root_reexports: &mut BTreeSet<String>) {
+// A private child and a re-exported function can share a name (e.g.
+// parity::estimate). Only the value is visible outside the parent module.
+fn collect_value_reexports(items: &[Item], parent: &[String], values: &mut BTreeSet<Vec<String>>) {
+    let mut exports = BTreeSet::new();
+    collect_reexports(items, &mut exports);
+    for item in items {
+        let Item::Mod(child) = item else { continue };
+        let raw = child.ident.to_string();
+        let name = normalize_ident(&raw);
+        if matches!(child.vis, Visibility::Inherited)
+            && !is_test_only(&child.attrs)
+            && exports.contains(name)
+        {
+            let mut path = parent.to_vec();
+            path.push(name.to_owned());
+            values.insert(path);
+        }
+    }
+}
+
+fn collect_reexports(items: &[Item], exports: &mut BTreeSet<String>) {
     for item in items {
         if let Item::Use(item_use) = item {
             if matches!(item_use.vis, Visibility::Inherited) || is_test_only(&item_use.attrs) {
                 continue;
             }
-            collect_reexport_names(&item_use.tree, None, root_reexports);
+            collect_reexport_names(&item_use.tree, None, exports);
         }
     }
 }
 
-fn collect_reexport_names(
-    tree: &UseTree,
-    parent: Option<&str>,
-    root_reexports: &mut BTreeSet<String>,
-) {
+fn collect_reexport_names(tree: &UseTree, parent: Option<&str>, exports: &mut BTreeSet<String>) {
     match tree {
         UseTree::Path(path) => {
             let ident = path.ident.to_string();
-            collect_reexport_names(&path.tree, Some(&ident), root_reexports);
+            collect_reexport_names(&path.tree, Some(normalize_ident(&ident)), exports);
         }
         UseTree::Group(group) => {
             for item in &group.items {
-                collect_reexport_names(item, parent, root_reexports);
+                collect_reexport_names(item, parent, exports);
             }
         }
         UseTree::Name(name) => {
             if name.ident != "self" {
-                root_reexports.insert(name.ident.to_string());
+                exports.insert(normalize_ident(&name.ident.to_string()).to_owned());
             } else if let Some(parent) =
                 parent.filter(|p| !matches!(*p, "crate" | "self" | "super"))
             {
-                root_reexports.insert(parent.to_owned());
+                exports.insert(parent.to_owned());
             }
         }
         UseTree::Rename(rename) => {
             if rename.rename != "self" && rename.rename != "_" {
-                root_reexports.insert(rename.rename.to_string());
+                exports.insert(normalize_ident(&rename.rename.to_string()).to_owned());
             }
         }
         UseTree::Glob(_) => {}
@@ -330,6 +356,7 @@ struct UseLeaf {
     segments: Vec<String>,
     span: Span,
     is_glob: bool,
+    is_anonymous: bool,
 }
 
 fn flatten_use_tree(tree: &UseTree, prefix: &mut Vec<String>, out: &mut Vec<UseLeaf>) {
@@ -348,6 +375,7 @@ fn flatten_use_tree(tree: &UseTree, prefix: &mut Vec<String>, out: &mut Vec<UseL
                 segments,
                 span: name.span(),
                 is_glob: false,
+                is_anonymous: false,
             });
         }
         UseTree::Rename(rename) => {
@@ -359,6 +387,7 @@ fn flatten_use_tree(tree: &UseTree, prefix: &mut Vec<String>, out: &mut Vec<UseL
                 segments,
                 span: rename.span(),
                 is_glob: false,
+                is_anonymous: rename.rename == "_",
             });
         }
         UseTree::Glob(glob) => {
@@ -366,6 +395,7 @@ fn flatten_use_tree(tree: &UseTree, prefix: &mut Vec<String>, out: &mut Vec<UseL
                 segments: prefix.clone(),
                 span: glob.span(),
                 is_glob: true,
+                is_anonymous: false,
             });
         }
         UseTree::Group(group) => {
@@ -383,6 +413,13 @@ trait Rule {
     fn check_items(
         &self,
         _items: &[Item],
+        _ctx: &FileContext<'_>,
+        _diagnostics: &mut Diagnostics<'_>,
+    ) {
+    }
+    fn check_mod(
+        &self,
+        _item: &syn::ItemMod,
         _ctx: &FileContext<'_>,
         _diagnostics: &mut Diagnostics<'_>,
     ) {

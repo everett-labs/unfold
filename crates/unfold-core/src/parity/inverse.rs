@@ -18,9 +18,9 @@
 use crate::ir::carry::CarryCurve;
 use crate::ir::carry::CarrySource;
 use crate::ir::carry::ForwardCurve;
+use crate::ir::carry::fill_missing_forwards;
 use crate::ir::chain::PreparedChain;
 use crate::ir::chain::StrikePair;
-use crate::pricing::surface::fill_missing_forwards;
 use crate::support::error::Result;
 use crate::support::numerics::median;
 

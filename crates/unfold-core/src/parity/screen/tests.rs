@@ -24,7 +24,7 @@ use crate::PremiumStyle::Upfront;
 use crate::Quote;
 use crate::QuoteSelection::All;
 use crate::QuoteSelection::OtmOnly;
-use crate::parity::estimate_carry;
+use crate::parity::estimate;
 use crate::support::testing::american_spot_chain_at_rate;
 
 fn input(style: crate::PremiumStyle, tick: f64, quotes: Vec<Quote>) -> OptionChain {
@@ -52,7 +52,7 @@ fn assert_reference(data: &OptionChain, expected: Option<f64>) -> Result<()> {
     let chain = data.prepare()?;
     let carry_cfg = CarryConfig::default();
     for quote_selection in [All, OtmOnly] {
-        let screened = prepare(&chain, &carry_cfg, quote_selection)?;
+        let screened = screen_american(&chain, &carry_cfg, quote_selection)?;
         assert_eq!(
             screened.working.spot_ref, expected,
             "{quote_selection:?} {data:?}"
@@ -155,7 +155,7 @@ fn synchronized_spot_survives_front_cash_yield_and_rate_changes() -> Result<()> 
             ..CarryConfig::default()
         };
         let chain = data.prepare()?;
-        let screened = prepare(&chain, &carry_cfg, QuoteSelection::ContractDefault)?;
+        let screened = screen_american(&chain, &carry_cfg, QuoteSelection::ContractDefault)?;
         assert_eq!(screened.working.spot_ref, Some(100.), "{data:?}");
     }
     Ok(())
@@ -173,7 +173,7 @@ fn screen_only_drops_bids_strictly_above_two_buffered_bounds() -> Result<()> {
             allow_negative_rates: negative,
             ..CarryConfig::default()
         };
-        let book = prepare(&chain, &carry_cfg, QuoteSelection::ContractDefault)?.working;
+        let book = screen_american(&chain, &carry_cfg, QuoteSelection::ContractDefault)?.working;
         assert_eq!(chain.rows[0].bid.unwrap().value(), bid);
         let prices = |r: &Row| (r.bid.map(|p| p.value()), r.ask.map(|p| p.value()));
         assert_eq!(prices(&book.rows[0]).1, Some(bid + 0.25));
@@ -214,16 +214,16 @@ fn only_a_tradable_pair_admits_the_itm_ask_for_otm_screening() -> Result<()> {
         ];
         let data = input(Upfront, 0.01, quotes.clone());
         let chain = data.prepare()?;
-        let book = prepare(&chain, &carry_cfg, OtmOnly)?.working;
+        let book = screen_american(&chain, &carry_cfg, OtmOnly)?.working;
         assert_eq!(book.rows[2].bid.is_some(), survives);
         let margined = input(FuturesStyle, 0.01, quotes);
         let chain = margined.prepare()?;
-        let unscreened = estimate_carry(&chain, &carry_cfg)?;
+        let unscreened = estimate(&chain, &carry_cfg)?;
         let ScreenedCarry {
             working: book,
             carry,
             ..
-        } = prepare(&chain, &carry_cfg, OtmOnly)?;
+        } = screen_american(&chain, &carry_cfg, OtmOnly)?;
         assert_eq!(book.rows[2].bid.unwrap().value(), 5.);
         assert_eq!(carry.interpolate(1.)?, unscreened.interpolate(1.)?);
     }
@@ -254,7 +254,7 @@ fn spot_screening_is_invariant_to_quote_order() -> Result<()> {
         );
         data.spot_ref = Some(100.);
         let chain = data.prepare()?;
-        let book = prepare(&chain, &carry_cfg, QuoteSelection::ContractDefault)?.working;
+        let book = screen_american(&chain, &carry_cfg, QuoteSelection::ContractDefault)?.working;
         let mut rows: Vec<_> = book
             .rows
             .iter()
@@ -346,7 +346,7 @@ fn one_sided_penny_asks_are_screened_without_dropping_paired_bids() -> Result<()
         );
         chain.spot_ref = Some(100.0);
         let prepared = chain.prepare()?;
-        let book = prepare(&prepared, &carry_cfg, QuoteSelection::ContractDefault)?.working;
+        let book = screen_american(&prepared, &carry_cfg, QuoteSelection::ContractDefault)?.working;
         // All 7 two-sided parity pairs survive, both poisoned penny asks are cleared,
         // and the legitimate far-OTM ask at 145 survives.
         assert_eq!(book.pairs[0].len(), 7);

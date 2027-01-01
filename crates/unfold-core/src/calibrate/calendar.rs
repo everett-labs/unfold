@@ -17,7 +17,7 @@
 use std::collections::BTreeMap;
 use std::collections::btree_map::Entry;
 
-use crate::calibrate::GAP;
+use crate::calibrate::config::GAP;
 use crate::calibrate::probe::CalendarCut;
 use crate::ir::chain::DeliveryPair;
 use crate::ir::spline::CallSpline;

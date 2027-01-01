@@ -22,11 +22,11 @@ use crate::ErrorKind::SolverFailure;
 use crate::ExpiryQuotes;
 use crate::OptionChain;
 use crate::Quote;
+use crate::calibrate::american::AmericanFit;
+use crate::calibrate::american::AmericanFitConfig;
 use crate::calibrate::american::CalendarLimit;
 use crate::calibrate::american::CashPolicy;
 use crate::calibrate::american::CutStatus;
-use crate::calibrate::american::DirectConfig;
-use crate::calibrate::american::DirectFit;
 use crate::calibrate::american::Trial;
 use crate::calibrate::american::Trust;
 use crate::calibrate::american::fit;
@@ -34,10 +34,9 @@ use crate::calibrate::american::propagate_bounds;
 use crate::calibrate::probe::Probe;
 use crate::calibrate::qp::PredictorPolicy;
 use crate::parity::CarryConfig;
-use crate::parity::direct_seed;
-use crate::parity::estimate_carry;
-use crate::parity::screen::prepare;
-use crate::prepare::quotes::selected_rows;
+use crate::parity::estimate;
+use crate::parity::screen_american;
+use crate::prepare::selected_rows;
 use crate::support::error::SolverStatus;
 
 fn levels(spot: f64, f: f64, discount: Vec<f64>, payments: Vec<f64>) -> DecodedCarry {
@@ -246,7 +245,7 @@ fn spot_bounds_check_raw_and_snapped_cash() -> Result<()> {
             .collect(),
     );
     let prev_chain = prev_input.prepare()?;
-    let base = estimate_carry(&prev_chain, &CarryConfig::default())?;
+    let base = estimate(&prev_chain, &CarryConfig::default())?;
     let at = base.trial(&prev_chain, 100., vec![100.; 3], vec![0.95; 3], vec![0.; 3])?;
     let df = 5.;
     let dd = (max_a - at.a[0] - at.d[0] * df) / at.f[0];
@@ -389,7 +388,7 @@ enum StepCase {
 
 fn futures_step<'a>(
     probe: &'a Probe<'a>,
-    cfg: &'a DirectConfig,
+    cfg: &'a AmericanFitConfig,
     current: &'a Surface,
     bounds: &'a [(f64, f64)],
     selected: &'a [bool],
@@ -441,8 +440,8 @@ fn line_search_checks_repriced_gain_and_full_step_convergence() -> crate::Result
     let mut input = calendar_book();
     input.expiries.truncate(1);
     let chain = input.prepare()?;
-    let cfg = DirectConfig::default();
-    let base = estimate_carry(&chain, &cfg.carry_config())?;
+    let cfg = AmericanFitConfig::default();
+    let base = estimate(&chain, &cfg.carry_config())?;
     let selection = [ResolvedQuoteSelection::All];
     let probe = Probe::fit(&chain, &base, All, &cfg.spline, &selection)?;
     let steps = cfg.american.min_tree_steps;
@@ -565,8 +564,8 @@ fn single_comparable_delivery_tracks_the_trial_forward_on_both_sides_of_the_seed
     // The tick is large enough that the forward sets the tolerance cap.
     input.tick = 0.02;
     let chain = input.prepare()?;
-    let cfg = DirectConfig::default();
-    let base = estimate_carry(&chain, &cfg.carry_config())?;
+    let cfg = AmericanFitConfig::default();
+    let base = estimate(&chain, &cfg.carry_config())?;
     let selection = [ResolvedQuoteSelection::All; 2];
     let probe = Probe::fit(
         &chain,
@@ -598,7 +597,7 @@ fn single_comparable_delivery_tracks_the_trial_forward_on_both_sides_of_the_seed
     other.public_forward = Some(25.);
     mixed.expiries.push(other);
     let mixed = mixed.prepare()?;
-    let seed = direct_seed(&mixed, &cfg.carry_config(), false, None)?;
+    let seed = screen_american(&mixed, &cfg.carry_config(), crate::QuoteSelection::All)?.carry;
     for (full, raw) in [(&chain, &base), (&mixed, &seed)] {
         step.calendar_limit = CalendarLimit::for_futures(full, raw, &cfg.spline);
         for forward in [95., 105.] {
@@ -621,8 +620,8 @@ fn futures_calendar_moves_both_legs_with_one_forward() -> crate::Result<()> {
     let input = calendar_book();
     let spec = input.spec;
     let chain = input.prepare()?;
-    let cfg = DirectConfig::default();
-    let base = estimate_carry(&chain, &cfg.carry_config())?;
+    let cfg = AmericanFitConfig::default();
+    let base = estimate(&chain, &cfg.carry_config())?;
     let carry = base.trial(&chain, base.s0, vec![100.; 2], vec![1.; 2], vec![])?;
     let selection = [ResolvedQuoteSelection::All; 2];
     let probe = Probe::fit(&chain, &carry, QuoteSelection::All, &cfg.spline, &selection)?;
@@ -804,9 +803,9 @@ fn check_step(case: StepCase) -> Result<()> {
     expiry.public_forward = Some(100.);
     let input = OptionChain::new(spec, 0.01, vec![expiry]);
     let chain = input.prepare()?;
-    let mut cfg = DirectConfig::default();
+    let mut cfg = AmericanFitConfig::default();
     cfg.spline.noise_floor_vp = 0.;
-    let carry = estimate_carry(&chain, &cfg.carry_config())?;
+    let carry = estimate(&chain, &cfg.carry_config())?;
     let policy = QuoteSelection::OtmOnly;
     let selected = selected_rows(&chain, &carry.f, policy);
     let selection = [ResolvedQuoteSelection::OtmOnly];
@@ -1079,9 +1078,9 @@ fn rate_prior_predicted_and_verified_merit_match_huber_deadband() -> Result<()> 
         let mut input = OptionChain::new(spec, 0.01, expiries.clone());
         input.rate_curve = rate_curve;
         let chain = input.prepare()?;
-        let mut cfg = DirectConfig::default();
+        let mut cfg = AmericanFitConfig::default();
         cfg.spline.noise_floor_vp = 0.;
-        let carry = estimate_carry(&chain, &cfg.carry_config())?;
+        let carry = estimate(&chain, &cfg.carry_config())?;
         let at_d = times.iter().map(|&t| (-true_rate * t).exp()).collect();
         let at_carry = carry.trial(&chain, carry.s0, vec![100.; 4], at_d, vec![])?;
         let policy = QuoteSelection::OtmOnly;
@@ -1362,11 +1361,11 @@ fn single_expiry_funding_prior_freeze_preserves_potential_and_converges() -> Res
     // FundingPrior restores exact conservation (`== 0`) and matches the QP
     // funding objective delta.
     let chain = input.prepare()?;
-    let cfg = DirectConfig {
+    let cfg = AmericanFitConfig {
         quote_selection: QuoteSelection::OtmOnly,
         ..Default::default()
     };
-    let screened = prepare(&chain, &cfg.carry_config(), cfg.quote_selection)?;
+    let screened = screen_american(&chain, &cfg.carry_config(), cfg.quote_selection)?;
     let book = &screened.working;
     let raw = &screened.carry;
     let selected = selected_rows(book, &raw.f, cfg.quote_selection);
@@ -1491,7 +1490,7 @@ fn single_expiry_funding_prior_freeze_preserves_potential_and_converges() -> Res
 
     // Part 2: End-to-end direct fit converges cleanly well within max_iterations
     // and passes audit without 2-cycling.
-    let DirectFit {
+    let AmericanFit {
         surface, passes, ..
     } = fit(
         &chain,

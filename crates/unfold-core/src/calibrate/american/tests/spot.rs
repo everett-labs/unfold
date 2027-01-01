@@ -22,13 +22,13 @@ use crate::OptionKind::Put;
 use crate::Quote;
 use crate::QuoteSelection;
 use crate::audit_surface;
+use crate::calibrate::american::AmericanFit;
+use crate::calibrate::american::AmericanFitConfig;
 use crate::calibrate::american::CashPolicy;
-use crate::calibrate::american::DirectConfig;
-use crate::calibrate::american::DirectFit;
 use crate::calibrate::american::fit;
 use crate::engine::FitConfig;
 use crate::ir::contract::ResolvedQuoteSelection;
-use crate::parity::screen::prepare;
+use crate::parity::screen_american;
 use crate::pricing::black::black_price;
 use crate::pricing::surface::Surface;
 use crate::support::error::Result;
@@ -48,27 +48,27 @@ pub(in crate::calibrate::american) fn chain_at_rate(
     american_spot_chain_at_rate(times, q, cash, rate)
 }
 
-fn fit_spot_direct(input: &OptionChain, cfg: &FitConfig) -> Result<Surface> {
-    fit_spot_direct_with_passes(input, cfg).map(|(surface, _)| surface)
+fn fit_american_spot(input: &OptionChain, cfg: &FitConfig) -> Result<Surface> {
+    fit_american_spot_with_passes(input, cfg).map(|(surface, _)| surface)
 }
 
-fn fit_spot_direct_with_passes(input: &OptionChain, cfg: &FitConfig) -> Result<(Surface, usize)> {
-    let direct = DirectConfig::from(cfg);
+fn fit_american_spot_with_passes(input: &OptionChain, cfg: &FitConfig) -> Result<(Surface, usize)> {
+    let american = AmericanFitConfig::from(cfg);
     let listed = input.prepare()?;
-    let screened = prepare(&listed, &cfg.carry, cfg.quote_selection)?;
+    let screened = screen_american(&listed, &cfg.carry, cfg.quote_selection)?;
     assert_eq!(listed.spec, ContractSpec::linear_spot(American));
     let rule = match cfg.quote_selection {
         QuoteSelection::ContractDefault | QuoteSelection::All => ResolvedQuoteSelection::All,
         QuoteSelection::OtmOnly => ResolvedQuoteSelection::OtmOnly,
     };
     let selection = vec![rule; listed.expiries.len()];
-    let DirectFit {
+    let AmericanFit {
         surface, passes, ..
     } = fit(
         &listed,
         &screened.working,
         (&screened).into(),
-        &direct,
+        &american,
         &selection,
         None,
         CashPolicy::Joint,
@@ -133,7 +133,7 @@ fn neighbors(input: &OptionChain, clean: &Surface, fit: &Surface) -> Result<()> 
 fn stale_wings_cannot_convert_continuous_yield_to_cash() -> Result<()> {
     let cfg = FitConfig::default();
     let input = chain(TIMES, 0.03, &[]);
-    let clean = fit_spot_direct(&input, &cfg)?;
+    let clean = fit_american_spot(&input, &cfg)?;
     check_prices(&input, &clean)?;
     assert!(clean.carry().dividends().unwrap().is_empty());
     let mut stale = input.clone();
@@ -141,7 +141,7 @@ fn stale_wings_cannot_convert_continuous_yield_to_cash() -> Result<()> {
         e.quotes
             .extend([Quote::call(80., 19.8, 19.82), Quote::put(120., 19.8, 19.82)]);
     }
-    let fit = fit_spot_direct(&stale, &cfg)?;
+    let fit = fit_american_spot(&stale, &cfg)?;
     assert!(fit.carry().dividends().unwrap().is_empty());
     neighbors(&input, &clean, &fit)?;
     for j in 0..TIMES.len() {
@@ -150,7 +150,7 @@ fn stale_wings_cannot_convert_continuous_yield_to_cash() -> Result<()> {
             Some((80., 120.))
         );
     }
-    let cash = fit_spot_direct(&chain(TIMES, 0., &[(0.2, 5.)]), &cfg)?;
+    let cash = fit_american_spot(&chain(TIMES, 0., &[(0.2, 5.)]), &cfg)?;
     let events = cash.carry().dividends().unwrap();
     assert_eq!(events.len(), 1, "{events:?}");
     assert_eq!((events[0].earliest, events[0].latest), (0.1, 0.3));
@@ -163,11 +163,11 @@ fn short_books_distinguish_negative_drift_from_cash() -> Result<()> {
     let cfg = FitConfig::default();
     for n in [2, 3] {
         let smooth = chain(&TIMES[..n], 0.07, &[]);
-        let fit = fit_spot_direct(&smooth, &cfg)?;
+        let fit = fit_american_spot(&smooth, &cfg)?;
         assert!(fit.carry().dividends().unwrap().is_empty());
         check_prices(&smooth, &fit)?;
         let discrete = chain(&TIMES[..n], 0., &[(0.2, 4.)]);
-        let fit = fit_spot_direct(&discrete, &cfg)?;
+        let fit = fit_american_spot(&discrete, &cfg)?;
         assert!(cash_error(&fit) < 0.1);
         check_prices(&discrete, &fit)?;
     }
@@ -186,7 +186,7 @@ fn wide_calls_cannot_move_the_forward_box_off_spot() -> Result<()> {
         vec![ExpiryQuotes::new(0.1, quotes)],
     );
     input.spot_ref = Some(100.);
-    let fit = fit_spot_direct(&input, &FitConfig::default())?;
+    let fit = fit_american_spot(&input, &FitConfig::default())?;
     let carry = fit.carry();
     assert!((carry.spot().unwrap() - 100.).abs() < 0.1, "{carry:?}");
     assert!(carry.prepaid_forwards().unwrap()[0] <= (0.02_f64 * 0.1).exp() * carry.spot().unwrap());
@@ -219,7 +219,7 @@ fn wide_put_midpoints_cannot_override_sparse_tight_pairs() -> Result<()> {
         vec![ExpiryQuotes::new(0.1, quotes)],
     );
     input.spot_ref = Some(100.);
-    let fit = fit_spot_direct(&input, &FitConfig::default())?;
+    let fit = fit_american_spot(&input, &FitConfig::default())?;
     let carry = fit.carry();
     assert!((carry.forwards()[0] - 100.).abs() < 1., "{carry:?}");
     Ok(())
@@ -238,7 +238,7 @@ fn exercise_wings_require_persistence_on_both_sides() -> Result<()> {
     let mut input = OptionChain::new(ContractSpec::linear_spot(American), 0.01, books.into());
     input.spot_ref = Some(100.);
     let cfg = FitConfig::default();
-    let fit = fit_spot_direct(&input, &cfg)?;
+    let fit = fit_american_spot(&input, &cfg)?;
     let carry = fit.carry();
     let events = carry.dividends().unwrap();
     assert_eq!(events.len(), 1, "{carry:?}");
@@ -270,7 +270,7 @@ fn exercise_wings_require_persistence_on_both_sides() -> Result<()> {
         .unwrap();
     *later = Quote::put(120., 21.29, 21.31);
     assert!(
-        fit_spot_direct(&input, &cfg)?
+        fit_american_spot(&input, &cfg)?
             .carry()
             .dividends()
             .unwrap()
@@ -290,7 +290,7 @@ fn two_cash_windows_survive_a_negative_median_slope() -> Result<()> {
         (&[0.01, 0.03, 0.05, 0.07], [(0.02, 0.4), (0.06, 3.)]),
     ] {
         let input = chain(times, 0., &cash);
-        let fit = fit_spot_direct(&input, &cfg)?;
+        let fit = fit_american_spot(&input, &cfg)?;
         let events = fit.carry().dividends().unwrap();
         assert_eq!(events.len(), 2, "{events:?}");
         for ((j, (t, amount)), event) in [1, 3].into_iter().zip(cash).zip(events) {
@@ -303,7 +303,7 @@ fn two_cash_windows_survive_a_negative_median_slope() -> Result<()> {
         check_prices(&input, &fit)?;
     }
     let smooth = chain(times, 0.12, &[]);
-    let fit = fit_spot_direct(&smooth, &cfg)?;
+    let fit = fit_american_spot(&smooth, &cfg)?;
     assert!(fit.carry().dividends().unwrap().is_empty());
     check_prices(&smooth, &fit)
 }
@@ -321,11 +321,11 @@ fn wide_puts_cannot_establish_front_exercise() -> Result<()> {
                 };
             }
         }
-        let fit = fit_spot_direct(&input, &FitConfig::default())?;
+        let fit = fit_american_spot(&input, &FitConfig::default())?;
         assert!(fit.carry().dividends().unwrap().is_empty());
     }
     let front = chain_at_rate(&[0.1, 0.3], 0., &[(0.05, 3.)], 0.);
-    let fit = fit_spot_direct(&front, &FitConfig::default())?;
+    let fit = fit_american_spot(&front, &FitConfig::default())?;
     let events = fit.carry().dividends().unwrap();
     assert_eq!(events.len(), 1, "{events:?}");
     assert_eq!((events[0].earliest, events[0].latest), (0., 0.1));
@@ -347,7 +347,7 @@ fn spot_inference_negative_rates_and_otm_selection() -> Result<()> {
             ..Default::default()
         };
         cfg.carry.allow_negative_rates = rate < 0.;
-        let fit = fit_spot_direct(&input, &cfg)?;
+        let fit = fit_american_spot(&input, &cfg)?;
         assert_eq!(
             fit.quote_selection() == QuoteSelection::OtmOnly,
             policy == QuoteSelection::OtmOnly
@@ -379,11 +379,11 @@ fn spot_inference_negative_rates_and_otm_selection() -> Result<()> {
                     .quotes
                     .push(quote(k, mid - 0.005, mid + 0.005));
             }
-            let filtered = fit_spot_direct(&decoys, &cfg)?;
+            let filtered = fit_american_spot(&decoys, &cfg)?;
             assert_eq!(fit.to_snapshot(), filtered.to_snapshot());
             cfg.quote_selection = QuoteSelection::All;
-            let clean = fit_spot_direct(&input, &cfg)?;
-            let moved = fit_spot_direct(&decoys, &cfg)?;
+            let clean = fit_american_spot(&input, &cfg)?;
+            let moved = fit_american_spot(&decoys, &cfg)?;
             for (kind, k) in [(Call, 99.), (Put, 103.)] {
                 let diff = moved.expiry(0).unwrap().pricer().price(kind, k)?
                     - clean.expiry(0).unwrap().pricer().price(kind, k)?;
@@ -405,11 +405,11 @@ fn wide_reference_cannot_turn_continuous_yield_into_cash() -> Result<()> {
         }
     }
     let mut cfg = FitConfig::default();
-    let (fit, passes) = fit_spot_direct_with_passes(&input, &cfg)?;
+    let (fit, passes) = fit_american_spot_with_passes(&input, &cfg)?;
     assert!(fit.carry().dividends().unwrap().is_empty());
     assert!(passes >= 4);
     cfg.american.max_iterations = passes - 1;
-    assert!(fit_spot_direct(&input, &cfg).is_err_and(|e| e.kind() == SolverFailure));
+    assert!(fit_american_spot(&input, &cfg).is_err_and(|e| e.kind() == SolverFailure));
     Ok(())
 }
 
@@ -1021,7 +1021,7 @@ fn discrete_dividend_spot_converges_cleanly_under_shifted_rate_curves() -> Resul
     base_input.spot_ref = Some(market.spot);
     let cfg = FitConfig::default();
 
-    let (base_surface, base_passes) = fit_spot_direct_with_passes(&base_input, &cfg)?;
+    let (base_surface, base_passes) = fit_american_spot_with_passes(&base_input, &cfg)?;
     let base_events = base_surface.carry().dividends().unwrap();
     assert!(
         base_passes <= 25,
@@ -1035,7 +1035,7 @@ fn discrete_dividend_spot_converges_cleanly_under_shifted_rate_curves() -> Resul
             crate::RatePoint::new(times[0], true_rate + shift),
             crate::RatePoint::new(*times.last().unwrap(), true_rate + shift),
         ];
-        let (surface, passes) = fit_spot_direct_with_passes(&input, &cfg)?;
+        let (surface, passes) = fit_american_spot_with_passes(&input, &cfg)?;
         let events = surface.carry().dividends().unwrap();
         let rates = surface.carry().zero_rates().unwrap();
         assert!(
@@ -1086,7 +1086,7 @@ fn sparse_unanchored_wings_converge_across_an_exercise_switch() -> Result<()> {
         let input = OptionChain::new(ContractSpec::linear_spot(American), tick, expiries);
         let mut cfg = FitConfig::default();
         cfg.american.tolerance_ticks = tol;
-        fit_spot_direct(&input, &cfg)?;
+        fit_american_spot(&input, &cfg)?;
     }
     Ok(())
 }

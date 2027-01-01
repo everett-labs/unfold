@@ -17,11 +17,11 @@ use std::f64::consts::SQRT_2;
 use exn::bail;
 
 use crate::calibrate::american::Accepted;
+use crate::calibrate::american::AmericanFitConfig;
+use crate::calibrate::american::AmericanSeed;
 use crate::calibrate::american::CashPolicy;
 use crate::calibrate::american::CutStatus;
 use crate::calibrate::american::DIVIDEND_FLOOR_TOL;
-use crate::calibrate::american::DirectConfig;
-use crate::calibrate::american::DirectSeed;
 use crate::calibrate::american::DividendMode;
 use crate::calibrate::american::DynamicWeights;
 use crate::calibrate::american::SpotMode;
@@ -53,10 +53,10 @@ use crate::ir::chain::PreparedChain;
 use crate::ir::contract::OptionKind;
 use crate::ir::contract::ResolvedQuoteSelection;
 use crate::ir::spline::SplineSolution;
-use crate::prepare::contrast::Contrast;
-use crate::prepare::contrast::contrast as book_contrast;
-use crate::prepare::contrast::parity as book_parity;
-use crate::prepare::quotes::selected_rows;
+use crate::prepare::Contrast;
+use crate::prepare::contrast as book_contrast;
+use crate::prepare::parity as book_parity;
+use crate::prepare::selected_rows;
 use crate::pricing::calendar::ContractPricer;
 use crate::pricing::surface::Surface;
 use crate::support::error::ErrorKind::SolverFailure;
@@ -66,8 +66,8 @@ use crate::support::numerics::median;
 
 pub(super) fn fit(
     chain: &PreparedChain<'_>,
-    carry_seed: DirectSeed<'_>,
-    cfg: &DirectConfig,
+    carry_seed: AmericanSeed<'_>,
+    cfg: &AmericanFitConfig,
     selection: &[ResolvedQuoteSelection],
     bounds: &[(f64, f64)],
     anchor: Option<&Surface>,
@@ -138,7 +138,7 @@ enum Start<'a> {
 struct Driver<'a> {
     probe: Probe<'a>,
     pilot: Surface,
-    cfg: &'a DirectConfig,
+    cfg: &'a AmericanFitConfig,
     selection: &'a [ResolvedQuoteSelection],
     bounds: &'a [(f64, f64)],
     anchor: Option<&'a Surface>,
@@ -155,7 +155,7 @@ struct Driver<'a> {
 impl<'a> Driver<'a> {
     fn new(
         chain: &'a PreparedChain<'a>,
-        cfg: &'a DirectConfig,
+        cfg: &'a AmericanFitConfig,
         selection: &'a [ResolvedQuoteSelection],
         seed: &'a Seed,
         bounds: &'a [(f64, f64)],
