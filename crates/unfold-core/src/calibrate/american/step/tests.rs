@@ -30,7 +30,6 @@ use crate::calibrate::american::CashPolicy;
 use crate::calibrate::american::CutStatus;
 use crate::calibrate::american::Trial;
 use crate::calibrate::american::Trust;
-use crate::calibrate::american::propagate_bounds;
 use crate::calibrate::probe::Probe;
 use crate::calibrate::qp::PredictorPolicy;
 use crate::engine::FitConfig;
@@ -333,11 +332,9 @@ fn decoded_carry_requires_finite_positive_levels() {
 }
 
 #[test]
-fn fixed_discount_and_heterogeneous_bounds() -> Result<()> {
+fn decoded_carry_snaps_to_propagated_bounds() -> Result<()> {
     for fixed in [0.98, 0.985] {
-        let mut bounds = [(0.9, 1.), (fixed, fixed), (0.95, 0.99)];
-        propagate_bounds(&mut bounds);
-        assert_eq!(bounds, [(fixed, 1.), (fixed, fixed), (0.95, fixed)]);
+        let bounds = [(fixed, 1.), (fixed, fixed), (0.95, fixed)];
         let raw = futures(100., vec![fixed - 0.00001, fixed, fixed + 0.00001]);
         assert_eq!(raw.bounded(None, None, true, &bounds)?.discount, [fixed; 3]);
     }

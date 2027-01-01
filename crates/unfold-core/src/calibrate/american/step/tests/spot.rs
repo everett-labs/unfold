@@ -13,7 +13,6 @@
 // limitations under the License.
 
 use std::cell::OnceCell;
-use std::collections::HashSet;
 use std::sync::LazyLock;
 
 use approx::assert_abs_diff_eq;
@@ -51,6 +50,7 @@ use crate::calibrate::american::trial_carry;
 use crate::calibrate::american::weights::precision;
 use crate::calibrate::basis::Basis;
 use crate::calibrate::candidate::Candidate;
+use crate::calibrate::probe::CutProjection;
 use crate::calibrate::probe::Probe;
 use crate::calibrate::probe::spline_solution;
 use crate::calibrate::qp::PredictorPolicy;
@@ -782,7 +782,7 @@ fn shrinking_put_inversion_moves_carry_only_on_repeat() -> Result<()> {
     let probe = fit(&chain, current.carry(), &CONFIG)?;
     let mut step = spot_step(&probe, &current, SUPPORT);
     let (qp, bases) = build(&mut step)?;
-    let mut history = HashSet::new();
+    let mut projection = CutProjection::default();
     let mut previous = f64::INFINITY;
     for round in 0..3 {
         let mut x = vec![0.; qp.num_vars()];
@@ -799,17 +799,7 @@ fn shrinking_put_inversion_moves_carry_only_on_repeat() -> Result<()> {
         assert!(gap < previous, "{previous} -> {gap}");
         previous = gap;
 
-        // Project onto this round's cut alone. A smile-only cut cannot
-        // change the optimal forward, whereas the coupled tangent can.
-        let mut cuts = Qp::default();
-        for &target in &x {
-            let delta = cuts.var() - Row::constant(target);
-            cuts.penalty(delta, 1.);
-        }
-        let (count, _) =
-            probe.fixed_strike_cuts(&mut cuts, &bases, &trial, (&step, &x), &mut history)?;
-        assert_eq!(count, 1);
-        let (projected, _) = cuts.solve(CONFIG.spline.solver_tol)?;
+        let projected = projection.project(&probe, &bases, &trial, &step, &x)?;
         let forward = step.decode(&projected)?.f[0];
         let change = forward - trial.carry().f[0];
         if round == 0 {

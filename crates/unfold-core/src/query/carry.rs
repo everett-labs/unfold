@@ -127,7 +127,7 @@ pub(super) fn interpolate_in_group<'a>(
     Ok((point, group))
 }
 
-pub(crate) fn point_at(carry: &Carry, j: usize) -> CarryPoint {
+fn point_at(carry: &Carry, j: usize) -> CarryPoint {
     CarryPoint {
         maturity: carry.times[j],
         forward: carry.f[j],

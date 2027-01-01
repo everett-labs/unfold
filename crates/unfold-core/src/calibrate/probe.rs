@@ -102,14 +102,6 @@ pub(super) struct CalendarCut {
     pub(super) x: f64,
 }
 
-#[derive(PartialEq, Eq, Hash)]
-pub(super) struct FixedStrike {
-    earlier: usize,
-    later: usize,
-    kind: OptionKind,
-    strike_bits: u64,
-}
-
 pub(super) struct Inversion {
     pub(super) pair: DeliveryPair,
     pub(super) kind: OptionKind,
@@ -123,23 +115,6 @@ pub(super) struct CalendarCheck<'a> {
     pub(super) pricers: Vec<CalendarPricers<'a>>,
     pub(super) violations: Vec<Inversion>,
     pub(super) cache: TerminalPrices,
-}
-
-// Remove the common premium before scaling so a small correction survives
-// even when it is below the spacing of representable prices at that premium.
-pub(super) fn coupled_cut(
-    row: Row,
-    solution: &[f64],
-    gap: f64,
-    tolerance: f64,
-    tick: f64,
-) -> Option<Row> {
-    let origin = row.constant_term();
-    let movement = ((row - Row::constant(origin)) * (1. / tick)).canonical();
-    // An iterate near the calendar limit may need a negative bound to
-    // restore clearance. Keep the full correction across refinement rounds.
-    let rhs = movement.eval(solution) - (gap - 0.25 * tolerance) / tick;
-    (movement.has_terms() && rhs.is_finite()).then(|| movement - Row::constant(rhs))
 }
 
 pub(crate) struct Probe<'a> {
@@ -692,7 +667,7 @@ impl<'a> Probe<'a> {
         })
     }
 
-    pub(super) fn fixed_strike_cuts(
+    fn fixed_strike_cuts(
         &self,
         qp: &mut Qp,
         bases: &[Basis],
@@ -840,6 +815,25 @@ impl<'a> Probe<'a> {
     }
 }
 
+#[derive(PartialEq, Eq, Hash)]
+struct FixedStrike {
+    earlier: usize,
+    later: usize,
+    kind: OptionKind,
+    strike_bits: u64,
+}
+
+// Remove the common premium before scaling so a small correction survives
+// even when it is below the spacing of representable prices at that premium.
+fn coupled_cut(row: Row, solution: &[f64], gap: f64, tolerance: f64, tick: f64) -> Option<Row> {
+    let origin = row.constant_term();
+    let movement = ((row - Row::constant(origin)) * (1. / tick)).canonical();
+    // An iterate near the calendar limit may need a negative bound to
+    // restore clearance. Keep the full correction across refinement rounds.
+    let rhs = movement.eval(solution) - (gap - 0.25 * tolerance) / tick;
+    (movement.has_terms() && rhs.is_finite()).then(|| movement - Row::constant(rhs))
+}
+
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 struct ListedComparison {
     pair_index: usize,
@@ -933,4 +927,62 @@ fn worker_count(chain: &PreparedChain<'_>, n: usize) -> usize {
         return 1;
     }
     available_workers(n)
+}
+
+#[cfg(test)]
+#[derive(Default)]
+pub(super) struct CutProjection {
+    history: HashSet<FixedStrike>,
+}
+
+#[cfg(test)]
+impl CutProjection {
+    pub(super) fn project(
+        &mut self,
+        probe: &Probe<'_>,
+        bases: &[Basis],
+        trial: &Candidate,
+        step: &Step<'_>,
+        x: &[f64],
+    ) -> Result<Vec<f64>> {
+        // Project onto this round's cut alone. A smile-only cut cannot
+        // change the optimal forward, whereas the coupled tangent can.
+        let mut cuts = Qp::default();
+        for &target in x {
+            let delta = cuts.var() - Row::constant(target);
+            cuts.penalty(delta, 1.);
+        }
+        let (count, _) =
+            probe.fixed_strike_cuts(&mut cuts, bases, trial, (step, x), &mut self.history)?;
+        assert_eq!(count, 1);
+        let (projected, _) = cuts.solve(probe.cfg.solver_tol)?;
+        Ok(projected)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use approx::assert_abs_diff_eq;
+
+    use super::*;
+
+    #[test]
+    fn coupled_cut_retains_full_clearance_across_the_calendar_boundary() {
+        // The gap rose from 0.99 to 1.01 times the limit. Reaching 0.25
+        // requires moving 0.74 below the starting point in units of the limit.
+        let tick = 0.25;
+        let limit = 0.5 * tick;
+        let cut = |row, trial| coupled_cut(row, &[trial], 1.01 * limit, limit, tick);
+        let slope = Row::var(0) * limit;
+        for base in [0., 1e16] {
+            let excess = cut(Row::constant(base) + slope.clone(), 0.02).unwrap();
+            assert_abs_diff_eq!(excess.eval(&[0.02]), 0.38, epsilon = 1e-12);
+            assert_abs_diff_eq!(excess.eval(&[-0.74]), 0., epsilon = 1e-12);
+        }
+        // A repeat at zero projected movement still needs the full correction.
+        let repeat = cut(slope.clone(), 0.).unwrap();
+        assert_abs_diff_eq!(repeat.eval(&[0.]), 0.38, epsilon = 1e-12);
+        assert!(cut(slope.clone() - slope.clone(), 0.02).is_none());
+        assert!(cut(slope * f64::NAN, 0.02).is_none());
+    }
 }

@@ -45,7 +45,7 @@ pub(crate) struct TreePrices {
 }
 
 impl TreePrices {
-    pub(crate) fn premium(&self) -> ExercisePremium {
+    pub(super) fn premium(&self) -> ExercisePremium {
         ExercisePremium((self.american - self.european).max(0.0))
     }
 

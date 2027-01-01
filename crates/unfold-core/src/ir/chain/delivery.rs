@@ -43,7 +43,11 @@ pub(crate) enum DeliveryKey {
 
 impl DeliveryKey {
     /// Scoring and anchoring identify the same contracts, but match time differently.
-    pub(crate) fn matches_contract(&self, spec: ContractSpec, expiry: &PreparedExpiry<'_>) -> bool {
+    pub(in crate::ir) fn matches_contract(
+        &self,
+        spec: ContractSpec,
+        expiry: &PreparedExpiry<'_>,
+    ) -> bool {
         match (self, spec.underlying(), expiry.delivery) {
             (Self::Spot, UnderlyingKind::Spot, _) => true,
             (Self::Named(id), UnderlyingKind::Futures, Some(other)) => id == other,

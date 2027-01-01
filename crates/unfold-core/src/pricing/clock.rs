@@ -118,7 +118,7 @@ impl<'a> PricingSurface<'a> {
     }
 
     /// The first expiry has uniform variance steps even on a shared delivery.
-    pub(crate) fn atm_var_schedule(&self, j: usize) -> Option<(&'a [f64], &'a [f64])> {
+    pub(super) fn atm_var_schedule(&self, j: usize) -> Option<(&'a [f64], &'a [f64])> {
         if self.clocks.0.is_empty() {
             return None;
         }
@@ -252,4 +252,14 @@ fn tree_clock(
         clock.bound_spot_rates();
     }
     clock
+}
+
+#[cfg(test)]
+impl PricingSurface<'_> {
+    pub(crate) fn assert_spot_schedule(&self, j: usize, expected: &[f64]) {
+        let (times, vars) = self.atm_var_schedule(j).unwrap();
+        assert_eq!(times[0], 0.);
+        assert_eq!(&times[1..], &self.maturities()[..=j]);
+        approx::assert_abs_diff_eq!(vars, expected, epsilon = 1e-10);
+    }
 }

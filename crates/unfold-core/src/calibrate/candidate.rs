@@ -44,10 +44,6 @@ impl Candidate {
         solver_tol: f64,
     ) -> Self {
         let data = FittedSurface::new(spline, carry, spec, quote_selection, solver_tol);
-        Self::from_fit(data, min_tree_steps)
-    }
-
-    pub(super) fn from_fit(data: FittedSurface, min_tree_steps: usize) -> Self {
         let clocks = TreeClocks::new(data.as_ref());
         Self {
             data,
@@ -113,6 +109,19 @@ use std::sync::OnceLock;
 
 #[cfg(test)]
 impl Candidate {
+    pub(super) fn from_fit(data: FittedSurface, min_tree_steps: usize) -> Self {
+        Self::new(
+            SplineSolution {
+                slices: data.slices,
+            },
+            data.carry,
+            data.spec,
+            data.quote_selection,
+            min_tree_steps,
+            data.solver_tol,
+        )
+    }
+
     pub(super) fn queries(&self) -> QuerySurface<'_> {
         let pricing = self.pricing();
         let cache = self.queries.get_or_init(|| QueryCache::new(pricing.data));

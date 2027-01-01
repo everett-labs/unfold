@@ -275,9 +275,9 @@ impl<'a> ContractPricer<'a> {
         european: f64,
         scale: f64,
     ) -> Result<f64> {
-        let premium = tree.price(kind, strike, sigma).premium();
+        let premium = tree.exercise_premium(kind, strike, sigma);
         // Scale only the tree outputs. A zero premium must leave the spline value unchanged.
-        let price = european + premium.value() / scale;
+        let price = european + premium / scale;
         // f64::max would otherwise replace a NaN price with the exercise value.
         non_negative("American price", price)?;
         // In the tails the tree can use a reference volatility, so replacing

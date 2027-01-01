@@ -435,11 +435,16 @@ impl Qp {
         Ok((solution, status, predictor))
     }
 
+    pub(super) fn solve(&self, tol: f64) -> Result<(Vec<f64>, SolverStatus)> {
+        self.attempt(tol, SolveMode::Standard)
+            .map_err(SolveOutcome::into_err)
+    }
+
     // A second coordinate system for ill-conditioned joint problems.
     // With x = S y transform the complete objective and every inequality.
     // Check absolute control bounds after mapping back to x, since the
     // variable norm in Clarabel's relative feasibility test changes.
-    pub(super) fn equilibrated(&self, tol: f64) -> Result<(Vec<f64>, SolverStatus)> {
+    fn equilibrated(&self, tol: f64) -> Result<(Vec<f64>, SolverStatus)> {
         let mut norm = vec![0_f64; self.linear.len()];
         let mut qp = self.clone();
         let h = &mut qp.hessian;
@@ -481,11 +486,6 @@ impl Qp {
             ));
         }
         Ok((x, status))
-    }
-
-    pub(super) fn solve(&self, tol: f64) -> Result<(Vec<f64>, SolverStatus)> {
-        self.attempt(tol, SolveMode::Standard)
-            .map_err(SolveOutcome::into_err)
     }
 
     fn owner(&self, j: usize) -> Option<usize> {

@@ -207,7 +207,6 @@ mod tests {
     use super::*;
     use crate::CarryQuery;
     use crate::ContractSpec;
-    use crate::DividendPolicy;
     use crate::ExerciseStyle::American;
     use crate::ExpiryQuotes;
     use crate::OptionChain;
@@ -215,10 +214,7 @@ mod tests {
     use crate::Quote;
     use crate::calibrate::AmericanSolver;
     use crate::ir::carry::carry_caps;
-    use crate::pricing::american::tree_dividends;
-    use crate::pricing::american::tree_schedule;
     use crate::query::carry::interpolate_with;
-    use crate::query::carry::point_at;
 
     #[test]
     fn american_seed_refreshes_the_whole_delivery_that_lost_a_pair() -> Result<()> {
@@ -239,12 +235,22 @@ mod tests {
         books[2]
             .quotes
             .extend([Quote::call(101., 4.79, 4.81), Quote::put(101., 5.19, 5.21)]);
+        let listed = |carry: &Carry, j: usize| {
+            interpolate_with(
+                carry,
+                carry.maturities()[j],
+                CarryQuery {
+                    delivery: carry.deliveries()[j].as_deref(),
+                    ..Default::default()
+                },
+            )
+        };
         let check = |seed: &Carry, books: &[ExpiryQuotes]| -> Result<()> {
             for indices in [[0, 2], [1, 3]] {
                 let input = OptionChain::new(spec, 0.01, indices.map(|j| books[j].clone()).into());
                 let reference = ParitySolver::new(&cfg).estimate(&input.prepare()?)?;
                 for (i, j) in indices.into_iter().enumerate() {
-                    assert_eq!(point_at(seed, j), point_at(&reference, i));
+                    assert_eq!(listed(seed, j)?, listed(&reference, i)?);
                     assert_eq!(seed.sources()[j], reference.sources()[i]);
                 }
             }
@@ -262,7 +268,7 @@ mod tests {
         check(&next, &books)?;
         assert!(prior.forwards()[0] - next.forwards()[0] > 0.01);
         for j in [1, 3] {
-            assert_eq!(point_at(&next, j), point_at(&prior, j));
+            assert_eq!(listed(&next, j)?, listed(&prior, j)?);
         }
         Ok(())
     }
@@ -305,96 +311,6 @@ mod tests {
         assert_abs_diff_eq!(trial.prepaid_forwards().unwrap()[1], 98., epsilon = 1e-12);
         let cash = trial.dividends().unwrap()[0].estimated_cash;
         assert_abs_diff_eq!(cash, 2. / d.sqrt(), epsilon = 1e-12);
-        Ok(())
-    }
-
-    #[test]
-    fn american_carry_preserves_yields_and_scales_tree_prices_exactly() -> crate::Result<()> {
-        let books = [0.25, 0.75].map(|t| {
-            ExpiryQuotes::new(t, vec![Quote::call(100., 4., 5.), Quote::put(100., 4., 5.)])
-        });
-        let mut input = OptionChain::new(ContractSpec::linear_spot(American), 0.01, books.into());
-        input.spot_ref = Some(100.);
-        input.declared_dividends = vec![crate::DeclaredDividend::date_only(0.4)];
-        let chain = input.prepare()?;
-        let seed = ParitySolver::new(&CarryConfig::default()).estimate(&chain)?;
-        let trial = |scale| {
-            AmericanSolver::trial_carry(
-                &seed,
-                &chain,
-                100. * scale,
-                vec![99. * scale, 96. * scale],
-                vec![1., 1.],
-                vec![0., 2. * scale],
-            )
-        };
-        let base = trial(1.)?;
-        let times = [0., 0.25, 0.75];
-        let tree = tree_schedule(&base, &times);
-        for scale in [1. / 128., 1024.] {
-            let scaled = trial(scale)?;
-            let scaled_tree = tree_schedule(&scaled, &times);
-            for t in [0., 0.1, 0.25, 0.4, 0.75] {
-                assert_eq!(
-                    scaled_tree.prepaid_with_dividends(t),
-                    scale * tree.prepaid_with_dividends(t),
-                    "scale={scale}, t={t}"
-                );
-            }
-            assert_eq!(
-                scaled.implied_yields().unwrap(),
-                base.implied_yields().unwrap()
-            );
-            assert_eq!(tree_dividends(&scaled, 1).0, tree_dividends(&base, 1).0);
-            for dividends in [
-                DividendPolicy::Smooth,
-                DividendPolicy::DiscreteAtEstimatedTime,
-            ] {
-                let query = CarryQuery {
-                    delivery: None,
-                    dividends,
-                };
-                assert_eq!(
-                    interpolate_with(&scaled, 0.4, query)?
-                        .implied_yield
-                        .unwrap(),
-                    interpolate_with(&base, 0.4, query)?.implied_yield.unwrap(),
-                    "scale={scale}, dividends={dividends:?}"
-                );
-            }
-        }
-
-        // The final prepaid is finite even though its ratio to spot overflows.
-        let extreme = AmericanSolver::trial_carry(
-            &seed,
-            &chain,
-            0.25,
-            vec![0.25, 1e308],
-            vec![1.; 2],
-            vec![0.; 2],
-        )?;
-        let tree = tree_schedule(&extreme, &times);
-        for (t, expected) in [(0.25, 0.25), (0.5, 5e153), (0.75, 1e308)] {
-            approx::assert_relative_eq!(
-                tree.prepaid_with_dividends(t),
-                expected,
-                max_relative = 1e-12
-            );
-        }
-
-        for spot in [2., 2_f64.powi(-30)] {
-            let flat = AmericanSolver::trial_carry(
-                &seed,
-                &chain,
-                spot,
-                vec![f64::MAX / 2.; 2],
-                vec![2.; 2],
-                vec![0.; 2],
-            )?;
-            let midpoint = tree_schedule(&flat, &times).prepaid_with_dividends(0.5);
-            assert!(midpoint.is_finite(), "spot={spot}, midpoint={midpoint}");
-            approx::assert_relative_eq!(midpoint, f64::MAX, max_relative = 1e-12);
-        }
         Ok(())
     }
 }

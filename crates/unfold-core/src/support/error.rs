@@ -119,17 +119,17 @@ impl UnfoldError {
         self
     }
 
-    pub(crate) fn context(&self, kind: ErrorKind, message: impl Into<String>) -> Self {
+    /// Returns the human-readable detail message of this error.
+    pub fn message(&self) -> &str {
+        &self.message
+    }
+
+    fn context(&self, kind: ErrorKind, message: impl Into<String>) -> Self {
         Self {
             kind,
             message: message.into(),
             expiry_indices: self.expiry_indices.clone(),
         }
-    }
-
-    /// Returns the human-readable detail message of this error.
-    pub fn message(&self) -> &str {
-        &self.message
     }
 
     fn attach_expiries(&self, indices: impl IntoIterator<Item = usize>) {

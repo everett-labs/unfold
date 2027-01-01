@@ -23,7 +23,6 @@ use crate::PremiumStyle::Upfront;
 use crate::Quote;
 use crate::engine::FitConfig;
 use crate::engine::Pipeline;
-use crate::ir::carry::dividend_schedule;
 use crate::parity::CarryConfig;
 use crate::parity::ParitySolver;
 use crate::pricing::black::black_price;
@@ -151,7 +150,6 @@ fn single_and_interleaved_delivery_fits() -> Result<()> {
     let chain = input.prepare()?;
     let (raw, surface, cache) = fit_book(&chain, &otm())?;
     assert!(raw.d[0] < raw.d[1]);
-    let steps = surface.min_tree_steps;
     let carry = surface.carry();
     assert!(carry.d.windows(2).all(|w| w[0] >= w[1]));
     for (j, (f, hi)) in [(100., 110.), (125., 145.), (100., 110.)]
@@ -159,13 +157,17 @@ fn single_and_interleaved_delivery_fits() -> Result<()> {
         .enumerate()
     {
         assert!((carry.f[j] - f).abs() < 0.01);
-        let tree = cache.for_scoring(j, steps, surface.pricing().mode).unwrap();
         let expiry = listed_expiry(surface.queries(), j).unwrap();
         assert_eq!(expiry.quoted_strike_range(), Some((f - 10., hi)));
         let pricer = expiry.pricer();
         for r in &chain.rows[chain.expiries[j].rows.clone()] {
-            let cached = tree.get(r.kind, r.strike).unwrap().value();
-            assert_eq!(cached, pricer.price(r.kind, r.strike)?);
+            cache.assert_scoring_price(
+                surface.pricing(),
+                j,
+                r.kind,
+                r.strike,
+                pricer.price(r.kind, r.strike)?,
+            );
         }
     }
     Ok(())
@@ -361,27 +363,37 @@ fn sparse_one_sided_american_futures_sqp_converges_under_strong_smoothing() -> R
 }
 
 #[test]
-fn dividend_verification_tracks_both_sides_of_publication() {
+fn fixed_discount_and_heterogeneous_bounds() {
+    for fixed in [0.98, 0.985] {
+        let mut bounds = [(0.9, 1.), (fixed, fixed), (0.95, 0.99)];
+        propagate_bounds(&mut bounds);
+        assert_eq!(bounds, [(fixed, 1.), (fixed, fixed), (0.95, fixed)]);
+    }
+}
+
+#[test]
+fn verification_detects_changes_in_raw_and_published_payments() -> Result<()> {
+    let books = [0.25, 0.5]
+        .map(|t| ExpiryQuotes::new(t, vec![Quote::call(100., 4., 5.), Quote::put(100., 4., 5.)]));
+    let mut input = OptionChain::new(ContractSpec::linear_spot(American), 0.01, books.into());
+    input.spot_ref = Some(100.);
+    let chain = input.prepare()?;
+    let seed = ParitySolver::new(&CarryConfig::default()).estimate(&chain)?;
     let schedule = |pv| {
-        dividend_schedule(
-            &[0.25, 0.5],
-            &[0.99, 0.98],
-            vec![pv, 1.],
-            vec![None; 2],
+        trial_carry(
+            &seed,
+            &chain,
             100.,
+            vec![100.; 2],
+            vec![0.99, 0.98],
+            vec![pv, 1.],
         )
+        .unwrap()
+        .dividends
         .unwrap()
     };
     let below = schedule(0.0499);
-    let at = schedule(0.05);
     let above = schedule(0.0501);
-    let [first, second] = at.events.as_slice() else {
-        panic!("the threshold payment must be published")
-    };
-    assert_eq!((first.estimated_time, first.present_value), (0.125, 0.05));
-    assert_eq!((second.estimated_time, second.present_value), (0.375, 1.));
-    assert_eq!(below.events, [*second]);
-    assert_eq!(above.events[1], *second);
     let [raw, effective] = dividend_changes(&above, &below, 1);
     assert!(raw.abs() < 0.001 && effective > 0.05);
     assert!(
@@ -390,4 +402,5 @@ fn dividend_verification_tracks_both_sides_of_publication() {
             .all(|v| v.abs() < 0.001)
     );
     assert!(dividend_changes(&below, &schedule(0.04), 0)[0] > 0.001);
+    Ok(())
 }

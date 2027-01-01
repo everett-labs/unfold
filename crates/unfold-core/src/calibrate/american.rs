@@ -245,7 +245,7 @@ impl<'a> AmericanSolver<'a> {
 }
 
 // A nonincreasing curve must satisfy every earlier upper and later lower bound.
-pub(super) fn propagate_bounds(bounds: &mut [(f64, f64)]) {
+fn propagate_bounds(bounds: &mut [(f64, f64)]) {
     for i in 1..bounds.len() {
         bounds[i].1 = bounds[i].1.min(bounds[i - 1].1);
     }
@@ -258,7 +258,7 @@ pub(super) fn propagate_bounds(bounds: &mut [(f64, f64)]) {
 // Apply an optional parallel shift to a legal-bounds-clamped external zero rate.
 // Clamping before shifting keeps Pass 1 shift measurement and Pass 2 / Step
 // shifted targets consistent even when the external curve lies outside rate_bounds.
-pub(super) fn shifted_curve_rate(
+fn shifted_curve_rate(
     curve: &PreparedRateCurve,
     t: f64,
     (min_r, max_r): (f64, f64),
