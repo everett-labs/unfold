@@ -32,6 +32,8 @@ limitations under the License.
 [files]
 excludes = [
   'Cargo.lock',
+  'benches/Cargo.lock',
+  'benches/target/**',
   'fixtures/**',
   'fuzz/Cargo.lock',
   'fuzz/artifacts/**',

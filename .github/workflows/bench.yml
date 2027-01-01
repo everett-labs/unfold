@@ -1,0 +1,94 @@
+# Copyright 2027 Everett Labs Developers
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+name: Kernel benchmarks
+on:
+  workflow_dispatch:
+  pull_request:
+    paths:
+      - 'crates/unfold-math/**'
+      - 'crates/unfold-pricing/**'
+      - 'benches/**'
+      - '.github/workflows/bench.yml'
+  push:
+    branches: [ main ]
+    paths:
+      - 'crates/unfold-math/**'
+      - 'crates/unfold-pricing/**'
+      - 'benches/**'
+      - '.github/workflows/bench.yml'
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event_name }}-${{ github.event.number || github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  bench:
+    name: Callgrind instruction counts
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          fetch-depth: 0
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt,clippy
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: benches
+      - name: Check benchmarks
+        run: |
+          cargo fmt --manifest-path benches/Cargo.toml --check
+          cargo clippy --manifest-path benches/Cargo.toml --all-targets --locked -- -D warnings
+      - name: Read runner version from the benchmark workspace
+        id: runner
+        shell: bash
+        run: |
+          version=$(cargo metadata --manifest-path benches/Cargo.toml --locked --format-version 1 |
+            jq -er '.packages[] | select(.name == "gungraun-runner") | .version')
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+      - uses: gungraun/setup-gungraun@v1
+        with:
+          runner-version: ${{ steps.runner.outputs.version }}
+      - name: Measure kernels
+        shell: bash
+        env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          GUNGRAUN_HOME: ${{ runner.temp }}/gungraun
+          GUNGRAUN_COLOR: never
+          GUNGRAUN_CALLGRIND_ARGS: --cache-sim=no
+          GUNGRAUN_CALLGRIND_METRICS: ir
+        run: |
+          args=()
+          title="Callgrind instruction counts"
+          if [[ "$GITHUB_EVENT_NAME" == "pull_request" ]]; then
+            base="$RUNNER_TEMP/base"
+            git worktree add --detach "$base" "$BASE_SHA"
+            # Use identical inputs and runner versions even when the base predates the suite.
+            git -C "$base" restore --source="$GITHUB_SHA" --worktree -- benches
+            cargo bench --manifest-path "$base/benches/Cargo.toml" --locked -- --save-baseline=base
+            args=(-- --baseline=base)
+            title+=" against ${BASE_SHA:0:12}"
+          fi
+
+          cargo bench --manifest-path benches/Cargo.toml --locked "${args[@]}" | tee "$RUNNER_TEMP/counts.txt"
+          {
+            echo "## $title"
+            echo '~~~text'
+            cat "$RUNNER_TEMP/counts.txt"
+            echo '~~~'
+          } >> "$GITHUB_STEP_SUMMARY"
