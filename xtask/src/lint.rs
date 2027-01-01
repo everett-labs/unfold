@@ -21,6 +21,7 @@ mod imports;
 mod layers;
 mod layout;
 mod macros;
+mod parameters;
 mod tokens;
 mod visibility;
 mod walk;
@@ -37,6 +38,7 @@ use std::process;
 use proc_macro2::Span;
 use proc_macro2::TokenStream;
 use syn::File;
+use syn::FnArg;
 use syn::Item;
 use syn::ItemUse;
 use syn::Macro;
@@ -49,6 +51,7 @@ use crate::lint::imports::ImportPaths;
 use crate::lint::layers::LayerBoundaries;
 use crate::lint::layout::ItemLayout;
 use crate::lint::macros::ForbiddenMacros;
+use crate::lint::parameters::WideTupleParameters;
 use crate::lint::tokens::normalize_ident;
 use crate::lint::visibility::VisibilityHygiene;
 use crate::lint::visibility::VisibilityIndex;
@@ -109,6 +112,7 @@ const RULES: &[&dyn Rule] = &[
     &LayerBoundaries,
     &ItemLayout,
     &VisibilityHygiene,
+    &WideTupleParameters,
 ];
 
 #[derive(Default)]
@@ -475,6 +479,13 @@ fn flatten_use_tree(tree: &UseTree, prefix: &mut Vec<String>, out: &mut Vec<UseL
 trait Rule {
     fn applies_to(&self, scope: SourceScope) -> bool;
     fn check_file(&self, _file: &File, _ctx: &FileContext<'_>, _diagnostics: &mut Diagnostics<'_>) {
+    }
+    fn check_fn_arg(
+        &self,
+        _arg: &FnArg,
+        _ctx: &FileContext<'_>,
+        _diagnostics: &mut Diagnostics<'_>,
+    ) {
     }
     fn check_item(&self, _item: &Item, _ctx: &FileContext<'_>, _diagnostics: &mut Diagnostics<'_>) {
     }

@@ -60,6 +60,50 @@ fn only_conventional_test_entries_route_to_test_scope() {
 }
 
 #[test]
+fn wide_tuples_are_rejected_in_production_parameter_types() {
+    for source in [
+        "fn f(x: (u8, u8, u8, u8)) {}",
+        "fn f(xs: &[(f64, f64, [u8; 2], bool)]) {}",
+        "fn f<'a>(it: impl ExactSizeIterator<Item = (usize, f64, Option<&'a str>, Option<&'a str>)>) {}",
+        "trait T { fn f(&self, it: &dyn Iterator<Item = (u8, u8, u8, u8)>); }",
+        "impl S { fn f(&self, x: *const [Option<((u8, u8, u8, u8))>; 2]) {} }",
+    ] {
+        let errors = diagnostics(source);
+        assert_eq!(errors.len(), 1, "{source}: {errors:?}");
+        assert!(errors[0].contains("named struct"), "{source}: {errors:?}");
+    }
+}
+
+#[test]
+fn each_wide_tuple_is_reported_at_its_opening_paren() {
+    let errors = diagnostics("fn f(x: (\n    (u8, u8, u8, u8),\n    (u8, u8, u8, u8, u8),\n)) {}");
+    assert_eq!(errors.len(), 2, "{errors:?}");
+    assert!(errors[0].starts_with("src/lib.rs:2:5:"));
+    assert!(errors[1].starts_with("src/lib.rs:3:5:"));
+}
+
+#[test]
+fn small_tuples_returns_and_callback_signatures_are_exempt() {
+    for source in [
+        "fn f(x: (u8, u8), y: (u8, u8, u8)) -> (u8, u8, u8, u8) { (x.0, y.0, y.1, y.2) }",
+        "fn f(cb: fn((u8, u8, u8, u8)) -> (u8, u8, u8, u8)) {}",
+        "fn f(cb: impl Fn((u8, u8, u8, u8)) -> (u8, u8, u8, u8)) {}",
+        "fn f(x: [u8; size_of::<(u8, u8, u8, u8)>()]) {}",
+    ] {
+        let errors = diagnostics(source);
+        assert!(errors.is_empty(), "{source}: {errors:?}");
+    }
+}
+
+#[test]
+fn wide_tuple_parameters_skip_test_files_items_and_arguments() {
+    let source = "fn f(x: (u8, u8, u8, u8)) {}";
+    assert!(diagnostics_in(SourceScope::Test, source).is_empty());
+    assert!(diagnostics(&format!("#[cfg(test)] {source}")).is_empty());
+    assert!(diagnostics("fn f(#[cfg(test)] x: (u8, u8, u8, u8)) {}").is_empty());
+}
+
+#[test]
 fn qualified_and_spaced_calls_report_the_macro_name_position() {
     let errors = diagnostics(
         "fn f() {\nstd::assert !(x);\n  core::assert_eq /* gap */ ![a,b];\nλ(); assert_ne!{a,b}\n}",
@@ -1505,9 +1549,9 @@ fn scan_visibility(source: &str, importer: &[&str], imports: &str) -> Vec<String
         "unfold-core",
         &[
             (
-                "src/ir/chain.rs",
+                "src/pricing/black.rs",
                 SourceScope::Production,
-                &["ir", "chain"],
+                &["pricing", "black"],
                 source,
             ),
             (&path, SourceScope::Production, importer, imports),
@@ -1519,8 +1563,8 @@ fn scan_visibility(source: &str, importer: &[&str], imports: &str) -> Vec<String
 fn descendants_inherit_private_items() {
     let errors = scan_visibility(
         "pub(crate) fn price() {} pub(super) const SCALE: u8 = 1;",
-        &["ir", "chain", "grid"],
-        "use crate::ir::chain::{price, SCALE};",
+        &["pricing", "black", "grid"],
+        "use crate::pricing::black::{price, SCALE};",
     );
     assert_eq!(errors.len(), 2, "{errors:?}");
     assert!(
@@ -1535,13 +1579,13 @@ fn descendants_inherit_private_items() {
 fn sibling_import_only_needs_parent_visibility() {
     let errors = scan_visibility(
         "pub(crate) static RATE: u8 = 0;",
-        &["ir", "carry"],
-        "use crate::ir::chain::RATE as BASE;",
+        &["pricing", "carry"],
+        "use crate::pricing::black::RATE as BASE;",
     );
     assert_eq!(
         errors,
         [
-            "src/ir/chain.rs:1:1: item `crate::ir::chain::RATE` is only used within `crate::ir` in production; narrow visibility to `pub(super)`"
+            "src/pricing/black.rs:1:1: item `crate::pricing::black::RATE` is only used within `crate::pricing` in production; narrow visibility to `pub(super)`"
         ]
     );
 }
@@ -1550,20 +1594,20 @@ fn sibling_import_only_needs_parent_visibility() {
 fn imports_across_subtrees_need_the_common_ancestor() {
     let errors = scan_visibility(
         "pub(crate) mod units {\npub(crate) struct Price;\n}",
-        &["ir", "surface"],
-        "use crate::ir::chain::units::Price;",
+        &["pricing", "american"],
+        "use crate::pricing::black::units::Price;",
     );
     assert_eq!(
         errors,
         [
-            "src/ir/chain.rs:1:1: item `crate::ir::chain::units` is only used within `crate::ir` in production; narrow visibility to `pub(super)`",
-            "src/ir/chain.rs:2:1: item `crate::ir::chain::units::Price` is only used within `crate::ir` in production; narrow visibility to `pub(in crate::ir)`"
+            "src/pricing/black.rs:1:1: item `crate::pricing::black::units` is only used within `crate::pricing` in production; narrow visibility to `pub(super)`",
+            "src/pricing/black.rs:2:1: item `crate::pricing::black::units::Price` is only used within `crate::pricing` in production; narrow visibility to `pub(in crate::pricing)`"
         ]
     );
     let errors = scan_visibility(
         "pub(crate) enum Side { Buy }",
-        &["ir", "surface"],
-        "use crate::ir::chain::Side::Buy;",
+        &["pricing", "american"],
+        "use crate::pricing::black::Side::Buy;",
     );
     assert_eq!(errors.len(), 1, "{errors:?}");
     assert!(errors[0].ends_with("narrow visibility to `pub(super)`"));
@@ -1617,12 +1661,12 @@ fn test_files_items_blocks_and_templates_do_not_widen_visibility() {
 fn cross_layer_imports_and_macro_imports_require_crate_visibility() {
     let errors = scan_visibility(
         "pub(crate) trait Tick {} pub(crate) union Bits { raw: u8 } pub(crate) const MASK: u8 = 1;",
-        &["pricing", "american"],
+        &["calibrate", "american"],
         r#"
-            use crate::ir::chain::Tick as _;
+            use crate::pricing::black::Tick as _;
             macro_rules! m { () => {
-                use crate::ir::chain::Bits;
-                use $crate::ir::chain::MASK;
+                use crate::pricing::black::Bits;
+                use $crate::pricing::black::MASK;
             } }
         "#,
     );
@@ -1641,8 +1685,8 @@ fn inferred_types_propagate_through_methods_aliases_and_fields_to_a_fixed_point(
             impl Owner { pub(crate) fn measure(&self) -> Data { None } }
             pub(crate) fn make() -> Owner { Owner }
         "#,
-        &["pricing", "american"],
-        "use crate::ir::chain::make;",
+        &["calibrate", "american"],
+        "use crate::pricing::black::make;",
     );
     assert!(errors.is_empty(), "{errors:?}");
 }
@@ -1693,11 +1737,11 @@ fn private_and_gated_members_and_method_bodies_do_not_expose_types() {
                 #[cfg(test)] pub(crate) fn test(&self) -> Hidden { Hidden }
             }
         "#,
-        &["pricing", "american"],
-        "use crate::ir::chain::Owner;",
+        &["calibrate", "american"],
+        "use crate::pricing::black::Owner;",
     );
     assert_eq!(errors.len(), 1, "{errors:?}");
-    assert!(errors[0].contains("chain::Hidden") && errors[0].ends_with("make it private"));
+    assert!(errors[0].contains("black::Hidden") && errors[0].ends_with("make it private"));
 }
 
 #[test]
@@ -1707,7 +1751,7 @@ fn serde_with_callbacks_are_used_by_the_deriving_parent() {
             pub struct Data { #[serde(with = "units")] value: u8 }
             mod units { pub(super) fn serialize() {} pub(super) fn deserialize() {} }
         "#,
-        &["ir", "surface"],
+        &["pricing", "american"],
         "",
     );
     assert!(errors.is_empty(), "{errors:?}");

@@ -94,6 +94,9 @@ impl Rule for LayerBoundaries {
         if let Some(sub) = ctx.module_path.get(1) {
             if !is_test_only(&file.attrs) {
                 check_registered_submodule(policy, sub, span, diagnostics);
+                if top == "ir" && ctx.module_path.len() > 2 {
+                    diagnostics.report(span, FLAT_IR_STAGE);
+                }
             }
             return;
         }
@@ -157,11 +160,15 @@ impl Rule for LayerBoundaries {
     }
 
     fn check_mod(&self, item: &ItemMod, ctx: &FileContext<'_>, diagnostics: &mut Diagnostics<'_>) {
-        if active_policy(ctx).is_some_and(|policy| matches!(policy.kind, Leaf)) {
-            diagnostics.report(
-                item.ident.span(),
-                "leaf modules cannot declare production submodules",
-            );
+        if let Some(policy) = active_policy(ctx) {
+            if matches!(policy.kind, Leaf) {
+                diagnostics.report(
+                    item.ident.span(),
+                    "leaf modules cannot declare production submodules",
+                );
+            } else if policy.module == "ir" && ctx.module_path.len() >= 2 {
+                diagnostics.report(item.ident.span(), FLAT_IR_STAGE);
+            }
         }
         if ctx.crate_name == TARGET_CRATE {
             for attr in &item.attrs {
@@ -181,16 +188,14 @@ impl Rule for LayerBoundaries {
         };
         let raw = ext.ident.to_string();
         let name = normalize_ident(&raw);
-        if matches!(policy.kind, Leaf) {
-            if !matches!(ext.vis, Visibility::Inherited) {
-                check_export_location(ext.vis.span(), ctx, diagnostics);
-            }
-            if name == "self" {
-                diagnostics.report(
-                    ext.ident.span(),
-                    "leaf modules must use `crate::` for internal dependencies",
-                );
-            }
+        if matches!(policy.kind, Leaf) && !matches!(ext.vis, Visibility::Inherited) {
+            check_export_location(ext.vis.span(), ctx, diagnostics);
+        }
+        if name == "self" {
+            diagnostics.report(
+                ext.ident.span(),
+                "layers must use `crate::` for internal dependencies instead of `extern crate self`",
+            );
         }
         if policy.forbidden_external.contains(&name) {
             report_forbidden_external(policy, ctx, name, ext.ident.span(), diagnostics);
@@ -339,6 +344,8 @@ pub(super) fn is_facade(module: &str) -> bool {
 pub(super) fn is_crate_visibility(vis: &Visibility) -> bool {
     matches!(vis, Visibility::Restricted(v) if v.in_token.is_none() && v.path.is_ident("crate"))
 }
+
+const FLAT_IR_STAGE: &str = "IR stages must be flat files without production submodules";
 
 const LAYER_POLICIES: &[LayerPolicy] = &[
     LayerPolicy {
@@ -1239,18 +1246,31 @@ pub mod config {
         ] {
             rejects(&["contract"], source, "not an allowed dependency");
         }
-        for source in [
-            "extern crate self as local; use local::ir::chain::RawPrice;",
-            "fn f() { extern crate self as local; let _: Option<local::ir::chain::RawPrice> = None; }",
-        ] {
-            rejects(&["contract"], source, "must use `crate::`");
-        }
         accepts(&["ir", "chain"], "use crate::contract::ContractSpec;");
         rejects(
             &["support", "error"],
             "use crate::contract::ContractSpec;",
             "not an allowed dependency",
         );
+    }
+
+    #[test]
+    fn all_layers_reject_extern_crate_self() {
+        for module in [
+            &["contract"][..],
+            &["ir", "chain"],
+            &["pricing", "black"],
+            &["engine", "fit"],
+        ] {
+            for source in [
+                "extern crate self;",
+                "extern crate self as local; use local::ir::chain::RawPrice;",
+                "fn f() { extern crate self as local; let _: Option<local::ir::chain::RawPrice> = None; }",
+            ] {
+                rejects(module, source, "must use `crate::`");
+            }
+            accepts(module, "#[cfg(test)] extern crate self as local;");
+        }
     }
 
     #[test]
@@ -1305,6 +1325,21 @@ pub mod config {
                 "{module_path:?}: {errors:?}"
             );
         }
+    }
+
+    #[test]
+    fn ir_stages_forbid_nested_production_modules_and_files() {
+        accepts(&["ir"], "pub(crate) mod chain;");
+        accepts(&["ir", "chain"], "#[cfg(test)] mod tests;");
+        accepts(&["ir", "carry"], "#[cfg(test)] mod tests { mod helper {} }");
+        for source in ["mod child;", "pub(crate) mod child {}", "mod tests {}"] {
+            rejects(&["ir", "chain"], source, "IR stages must be flat");
+        }
+        rejects(&["ir", "spline", "child"], "", "IR stages must be flat");
+        accepts(&["ir", "surface", "child"], "#![cfg(test)]");
+        assert!(scan_unfold(SourceScope::Test, &["ir", "chain", "tests"], "mod child;").is_empty());
+        accepts(&["pricing", "black"], "mod child;");
+        accepts(&["pricing", "black", "child"], "");
     }
 
     #[test]
