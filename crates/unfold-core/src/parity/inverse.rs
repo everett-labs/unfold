@@ -45,8 +45,12 @@ pub(super) fn estimate(
             .iter()
             .filter_map(|&pair| Bound::from_pair(chain, pair))
             .collect();
-        if !bounds.is_empty() {
-            let theta = fit_reciprocal(bounds);
+        if bounds.is_empty() {
+            continue;
+        }
+
+        let theta = fit_reciprocal(bounds);
+        if theta.is_finite() && theta > 0.0 {
             forwards[j] = 1.0 / theta.max(1e-12);
             sources[j] = CarrySource::InverseParity;
         }
@@ -80,7 +84,7 @@ impl Bound {
         let difference = PriceDifference::between(call, put);
         let lower = ((1.0 - difference.ask) / pair.strike).max(1e-12);
         let upper = (1.0 - difference.bid) / pair.strike;
-        if upper <= 0.0 {
+        if !lower.is_finite() || !upper.is_finite() || upper <= 0.0 {
             return None;
         }
 
@@ -158,6 +162,8 @@ fn least_conflict(bounds: &[Bound], initial: f64) -> f64 {
 
 #[cfg(test)]
 mod tests {
+    use approx::assert_abs_diff_eq;
+
     use super::*;
     use crate::ContractSpec;
     use crate::ExpiryQuotes;
@@ -188,6 +194,52 @@ mod tests {
         let chain = input.prepare()?;
         let bound = Bound::from_pair(&chain, chain.pairs[0][0]).unwrap();
         assert_eq!(fit_reciprocal(vec![bound]), 1.0 / strike);
+
+        let carry = estimate(&chain, vec![None], vec![1.])?;
+        assert_eq!(carry.f, [strike]);
+        assert_eq!(carry.sources, [CarrySource::InverseParity]);
+        Ok(())
+    }
+
+    #[test]
+    fn infinite_reciprocal_uses_the_nearest_public_forward() -> Result<()> {
+        // Both reciprocal bounds overflow even though the strike is positive.
+        let strike = f64::MIN_POSITIVE / 16.0;
+        let quotes = vec![
+            Quote::call(strike, 0.125, 0.625),
+            Quote::put(strike, 0.125, 0.625),
+        ];
+        let mut anchor = ExpiryQuotes::new(1.0, vec![Quote::call(100., 0.1, 0.2)]);
+        anchor.public_forward = Some(100.0);
+        let expiries = vec![anchor, ExpiryQuotes::new(2.0, quotes)];
+        let input = OptionChain::new(ContractSpec::inverse_spot(), 0.01, expiries);
+        let chain = input.prepare()?;
+        let carry = estimate(&chain, vec![None; 2], vec![1., 2.])?;
+
+        assert_abs_diff_eq!(carry.f[1], 100.0, epsilon = 1e-12);
+        assert_eq!(carry.sources[1], CarrySource::FlatExtrapolation);
+        assert!(carry.q[1].is_finite());
+        Ok(())
+    }
+
+    #[test]
+    fn overflowing_reciprocal_bounds_preserve_same_expiry_atm_pair() -> Result<()> {
+        // The upper bound overflows at the first strike, both bounds at the second.
+        for strike in [f64::MIN_POSITIVE / 4.0, f64::MIN_POSITIVE / 16.0] {
+            let quotes = vec![
+                Quote::call(strike, 0.125, 0.625),
+                Quote::put(strike, 0.125, 0.625),
+                Quote::call(100.0, 0.1, 0.2),
+                Quote::put(100.0, 0.1, 0.2),
+            ];
+            let expiry = ExpiryQuotes::new(1.0, quotes);
+            let input = OptionChain::new(ContractSpec::inverse_spot(), 0.01, vec![expiry]);
+            let chain = input.prepare()?;
+            let carry = estimate(&chain, vec![None], vec![1.])?;
+
+            assert_eq!(carry.sources, [CarrySource::InverseParity]);
+            assert_abs_diff_eq!(carry.f[0], 100.0, epsilon = 1e-12);
+        }
         Ok(())
     }
 

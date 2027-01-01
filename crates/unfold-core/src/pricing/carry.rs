@@ -15,7 +15,7 @@
 //! Carry bounds, forward curves and discrete dividend schedules.
 
 use exn::bail;
-use unfold_math::interp_clamped;
+use unfold_math::interp_clamped_by;
 use unfold_math::log_ratio;
 use unfold_math::monotone_lerp;
 
@@ -31,24 +31,34 @@ use crate::support::error::UnfoldError;
 use crate::support::error::positive;
 
 /// Apply the same inverse forward fallback during fitting and snapshot validation.
+/// Only NaN denotes a gap. Direct observations must be finite and positive.
 pub(crate) fn fill_missing_forwards(
     times: &[f64],
     forwards: &mut [f64],
     sources: &mut [CarrySource],
     spot: Option<f64>,
 ) -> Result<()> {
-    let (known_times, log_forwards): (Vec<_>, Vec<_>) = times
-        .iter()
-        .zip(forwards.iter())
-        .filter(|&(_, &f)| f.is_finite() && f > 0.0)
-        .map(|(&t, &f)| (t, f.ln()))
-        .unzip();
+    debug_assert_eq!(forwards.len(), times.len());
+    debug_assert_eq!(sources.len(), times.len());
+
+    let mut known_times = Vec::new();
+    let mut log_forwards = Vec::new();
+    for (&time, &forward) in times.iter().zip(forwards.iter()) {
+        if forward.is_nan() {
+            continue;
+        }
+        positive("forward", forward)?;
+        known_times.push(time);
+        log_forwards.push(forward.ln());
+    }
+
     if known_times.is_empty() {
         let Some(spot) = spot else {
             bail!(UnfoldError::insufficient_quotes(
                 "no two-sided C/P pairs or public_forward available for inverse carry",
             ));
         };
+        positive("spot", spot)?;
         forwards.fill(spot);
         sources.fill(CarrySource::SpotReference);
         return Ok(());
@@ -57,8 +67,9 @@ pub(crate) fn fill_missing_forwards(
     let first = known_times[0];
     let last = known_times[known_times.len() - 1];
     for (j, forward) in forwards.iter_mut().enumerate() {
-        if !forward.is_finite() {
-            *forward = interp_clamped(times[j], &known_times, &log_forwards).exp();
+        if forward.is_nan() {
+            *forward =
+                interp_clamped_by(times[j], &known_times, &log_forwards, monotone_lerp).exp();
             sources[j] = if times[j] < first || times[j] > last {
                 CarrySource::FlatExtrapolation
             } else {
@@ -208,6 +219,8 @@ pub(crate) struct ForwardCurve {
 
 impl ForwardCurve {
     pub(crate) fn inverse(self, spot: Option<f64>) -> Carry {
+        self.debug_assert_columns();
+
         let Self {
             expiries,
             times,
@@ -252,10 +265,15 @@ impl ForwardCurve {
         prepaid: Vec<f64>,
         underlying: LinearUnderlying,
     ) -> Carry {
+        self.debug_assert_columns();
+        debug_assert_eq!(deliveries.len(), self.times.len());
+        debug_assert_eq!(discounts.len(), self.times.len());
+        debug_assert_eq!(prepaid.len(), self.times.len());
         debug_assert_eq!(
             matches!(underlying, LinearUnderlying::Futures),
             self.spec.is_futures()
         );
+
         let Self {
             spec,
             calendar,
@@ -297,6 +315,15 @@ impl ForwardCurve {
         };
         carry.debug_assert_invariants();
         carry
+    }
+
+    fn debug_assert_columns(&self) {
+        let n = self.times.len();
+        debug_assert!(!self.times.is_empty());
+        debug_assert_eq!(self.forwards.len(), n);
+        debug_assert_eq!(self.expiries.len(), n);
+        debug_assert_eq!(self.sources.len(), n);
+        debug_assert_eq!(self.calendar.n_expiries(), n);
     }
 }
 
@@ -513,6 +540,70 @@ mod tests {
     use approx::assert_abs_diff_eq;
 
     use super::*;
+    use crate::ErrorKind;
+
+    #[test]
+    fn missing_forward_fill_rejects_invalid_observations() {
+        for invalid in [0.0, -1.0, f64::INFINITY, f64::NEG_INFINITY] {
+            let mut forwards = [100.0, invalid, 121.0];
+            let mut sources = [CarrySource::PublicForward; 3];
+            let err = fill_missing_forwards(&[1., 2., 3.], &mut forwards, &mut sources, None)
+                .unwrap_err();
+            assert_eq!(err.kind(), ErrorKind::InvalidInput);
+        }
+
+        for spot in [0.0, -1.0, f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+            let mut forwards = [f64::NAN; 3];
+            let mut sources = [CarrySource::SpotReference; 3];
+            let err = fill_missing_forwards(&[1., 2., 3.], &mut forwards, &mut sources, Some(spot))
+                .unwrap_err();
+            assert_eq!(err.kind(), ErrorKind::InvalidInput);
+        }
+    }
+
+    #[test]
+    fn interpolated_forward_stays_finite_when_weight_rounds_to_one() -> Result<()> {
+        let times = [
+            2_f64.powi(-40),
+            8192.0 + 2.0 * 2_f64.powi(-39),
+            8192.0 + 3.0 * 2_f64.powi(-39),
+        ];
+        let mut forwards = [1e-100, f64::NAN, f64::MAX];
+        let mut sources = [
+            CarrySource::PublicForward,
+            CarrySource::SpotReference,
+            CarrySource::PublicForward,
+        ];
+        fill_missing_forwards(&times, &mut forwards, &mut sources, None)?;
+
+        assert!(forwards[1].is_finite() && forwards[1] > 0.0);
+        assert_eq!(sources[1], CarrySource::Interpolated);
+        Ok(())
+    }
+
+    #[test]
+    fn missing_forward_fill_preserves_direct_values_and_sources() -> Result<()> {
+        let mut forwards = [100.0, f64::NAN, 121.0];
+        let mut sources = [
+            CarrySource::PublicForward,
+            CarrySource::SpotReference,
+            CarrySource::InverseParity,
+        ];
+        fill_missing_forwards(&[1., 2., 3.], &mut forwards, &mut sources, None)?;
+
+        assert_eq!(forwards[0], 100.0);
+        assert_abs_diff_eq!(forwards[1], 110.0, epsilon = 1e-12);
+        assert_eq!(forwards[2], 121.0);
+        assert_eq!(
+            sources,
+            [
+                CarrySource::PublicForward,
+                CarrySource::Interpolated,
+                CarrySource::InverseParity,
+            ]
+        );
+        Ok(())
+    }
 
     #[test]
     fn dividend_windows_skip_gaps_and_reuse_cash_amounts_across_expiries() {
