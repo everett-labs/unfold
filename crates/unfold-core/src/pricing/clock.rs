@@ -182,9 +182,13 @@ impl<'a> Anchor<'a> {
             let t1 = self.maturities()[group[hi]];
             return ((t - t0) / (t1 - t0)).clamp(0.0, 1.0);
         };
-        let start = clock.values()[lo];
-        let span = clock.values()[hi] - start;
-        ((clock.eval(t) - start) / span).clamp(0.0, 1.0)
+        let weight = clock.interval_weight(lo, hi, t).clamp(0.0, 1.0);
+        // A rounding-sized mixture weight can still introduce a singular tail at a listed expiry.
+        if weight.min(1.0 - weight) <= 2.0 * f64::EPSILON {
+            weight.round()
+        } else {
+            weight
+        }
     }
 }
 

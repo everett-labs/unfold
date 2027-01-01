@@ -419,7 +419,9 @@ fn blended_exponential_wings_follow_nested_tails_and_valleys() -> unfold_core::R
     assert!(2.1 * d.density(2.1) > 2.3 * d.density(2.3), "{right:?}");
     assert_eq!(right.mode()?, Some(25_f64.ln()));
     assert_eq!(d.condition(2.1..25.)?.log_returns().mode()?, None);
-    let (surface, _) = wings(0.45, 0.04, balanced(0.45, 0.04, 2.5))?;
+    // Place the balanced left peak just below 2.5 so platform libm rounding
+    // cannot nudge it inside (2.5, 20.] while keeping the left endpoint dominant.
+    let (surface, _) = wings(0.45, 0.04, balanced(0.45, 0.04, 2.49))?;
     let d = normalized_at(&surface, 1.5 * t)?;
     let tail = d.condition(2.5..=20.)?.log_returns();
     assert!(20. * d.density(20.) > 12. * d.density(12.), "{tail:?}");
