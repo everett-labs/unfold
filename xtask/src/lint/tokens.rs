@@ -19,8 +19,12 @@ use proc_macro2::Spacing;
 use proc_macro2::Span;
 use proc_macro2::TokenStream;
 use proc_macro2::TokenTree;
+use syn::Attribute;
 use syn::ItemImpl;
 use syn::ItemUse;
+use syn::parse::Parser;
+
+use crate::lint::walk::is_test_only;
 
 pub(super) struct ScannedSegment {
     pub(super) name: String,
@@ -50,6 +54,56 @@ pub(super) fn normalize_ident(raw: &str) -> &str {
 /// recursing into every delimited group.
 pub(super) fn scan_tokens(tokens: &TokenStream, on_item: &mut impl FnMut(ScannedItem<'_>)) {
     scan_group(tokens, false, on_item);
+}
+
+// Macro templates may include test-only imports or entire gated blocks.
+// Skip those subtrees without interpreting the rest of the template as Rust.
+pub(super) fn scan_production_uses(tokens: &TokenStream, on_use: &mut impl FnMut(&ItemUse)) {
+    // Treat the hygienic $crate root as a local path for syn.
+    let mut tokens = tokens.clone().into_iter().peekable();
+    let mut trees = Vec::new();
+    while let Some(token) = tokens.next() {
+        if matches!(&token, TokenTree::Punct(p) if p.as_char() == '$')
+            && matches!(tokens.peek(), Some(TokenTree::Ident(id)) if id == "crate")
+        {
+            continue;
+        }
+        trees.push(token);
+    }
+    let mut i = 0;
+    while i < trees.len() {
+        if matches!(&trees[i..], [TokenTree::Punct(hash), TokenTree::Group(attr), ..]
+            if hash.as_char() == '#' && attr.delimiter() == Delimiter::Bracket)
+        {
+            let attribute = trees[i..i + 2].iter().cloned().collect();
+            i += 2;
+            if Attribute::parse_outer
+                .parse2(attribute)
+                .is_ok_and(|attrs| is_test_only(&attrs))
+            {
+                while let Some(token) = trees.get(i) {
+                    i += 1;
+                    if matches!(token, TokenTree::Punct(p) if p.as_char() == ';')
+                        || matches!(token, TokenTree::Group(g) if g.delimiter() == Delimiter::Brace)
+                    {
+                        break;
+                    }
+                }
+            }
+            continue;
+        }
+        if let Some((item, next)) =
+            use_prefix(&trees, i).and_then(|(idx, _)| try_parse_use_item(&trees, i, idx))
+        {
+            on_use(&item);
+            i = next;
+            continue;
+        }
+        if let TokenTree::Group(group) = &trees[i] {
+            scan_production_uses(&group.stream(), on_use);
+        }
+        i += 1;
+    }
 }
 
 fn scan_group(

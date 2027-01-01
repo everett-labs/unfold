@@ -416,13 +416,12 @@ mod tests {
     use super::*;
     use crate::ExerciseStyle::American;
     use crate::Surface;
-    use crate::pricing::american::tree_schedule;
     use crate::query::carry::interpolate;
     use crate::support::testing::load_fixture;
 
     #[test]
-    fn tree_and_dividends_follow_the_same_exponential_curve_across_gaps() -> crate::Result<()> {
-        let times = [0., 1., 3., 4.];
+    fn restored_dividends_and_discounts_follow_the_same_exponential_curve_across_gaps()
+    -> crate::Result<()> {
         // The steep curve has two adjacent knots whose product underflows.
         for base in [0.5_f64, 1e-70] {
             let discount = |t| base.powf(t);
@@ -443,7 +442,6 @@ mod tests {
                     },
                 });
             let curve = restore_carry(ContractSpec::linear_spot(American), Some(100.), &rows)?;
-            let tree = tree_schedule(&curve, &times);
             let events = curve.dividends().unwrap();
             assert_eq!(events.len(), 2);
             for (event, (time, pv)) in events.iter().zip([(0.5, 10.), (3.5, 5.)]) {
@@ -457,12 +455,6 @@ mod tests {
             for t in [0.5, 1., 1.5, 3., 3.5, 4.] {
                 let d = interpolate(&curve, t)?.discount_factor.unwrap();
                 assert_relative_eq!(d, discount(t), epsilon = 0., max_relative = 1e-12);
-                assert_relative_eq!(
-                    tree.discount(t),
-                    discount(t),
-                    epsilon = 0.,
-                    max_relative = 1e-12
-                );
             }
         }
         Ok(())

@@ -22,7 +22,9 @@ use std::f64::consts::TAU;
 use approx::abs_diff_eq;
 use approx::assert_abs_diff_eq;
 
+use crate::CarryQuery;
 use crate::ContractSpec;
+use crate::DividendPolicy;
 use crate::ExerciseStyle::American;
 use crate::ExpiryQuotes;
 use crate::FitConfig;
@@ -31,17 +33,22 @@ use crate::OptionKind;
 use crate::PremiumStyle::Upfront;
 use crate::Quote;
 use crate::Surface;
+use crate::calibrate::AmericanSolver;
 use crate::ir::carry::Carry;
-use crate::ir::carry::dividend_schedule;
+use crate::ir::carry::DividendSchedule;
 use crate::ir::spline::CallSpline;
+use crate::parity::CarryConfig;
+use crate::parity::ParitySolver;
 use crate::pricing::american::CashDividend;
 use crate::pricing::american::DriftModel;
 use crate::pricing::american::ExerciseTree;
+use crate::pricing::american::TerminalPrices;
 use crate::pricing::american::TreeInputs;
 use crate::pricing::american::TreeMarket;
 use crate::pricing::american::TreeSchedule;
 use crate::pricing::american::cash_flows_before;
 use crate::pricing::american::tree_dividends;
+use crate::pricing::american::tree_schedule;
 use crate::pricing::black::black_price;
 use crate::pricing::black::normalized_call_from_w;
 use crate::pricing::clock::ExerciseGridMode;
@@ -49,6 +56,7 @@ use crate::pricing::clock::ExerciseGridMode::Refined;
 use crate::pricing::clock::ExerciseGridMode::Uniform;
 use crate::pricing::clock::PricingSurface;
 use crate::query::carry::interpolate;
+use crate::query::carry::interpolate_with;
 use crate::support::testing::carry_row;
 use crate::support::testing::load_fixture;
 use crate::support::testing::test_carry;
@@ -1113,27 +1121,143 @@ fn tree_discounts_stay_finite_and_nonincreasing_on_flat_and_falling_spans() {
 }
 
 #[test]
-fn dividend_windows_skip_gaps_and_reuse_cash_amounts_across_expiries() {
-    let schedule = dividend_schedule(
+fn tree_reuses_published_cash_flows_across_gaps() {
+    let schedule = DividendSchedule::from_published(
         &[0.25, 0.50, 0.75, 1.0],
         &[0.98, 0.96, 0.94, 0.92],
         vec![0.98_f64.sqrt(), 0.0, 2. * (0.96_f64 * 0.94).sqrt(), 0.0],
         vec![None; 4],
-        100.,
     )
     .unwrap();
-    let [first, second] = schedule.events.as_slice() else {
-        panic!("expected two events");
-    };
-    assert_eq!((first.earliest, first.latest), (0.0, 0.25));
-    assert_eq!((second.earliest, second.latest), (0.50, 0.75));
-    assert_eq!(first.estimated_time, 0.125);
-    assert_eq!(second.estimated_time, 0.625);
-    assert_abs_diff_eq!(first.estimated_cash, 1.0, epsilon = 1e-12);
-    assert_abs_diff_eq!(second.estimated_cash, 2.0, epsilon = 1e-12);
     let all = cash_flows_before(&schedule, 1.0);
     assert_eq!(all.len(), 2);
     assert_eq!(cash_flows_before(&schedule, 0.25), all[..1]);
     assert_eq!(cash_flows_before(&schedule, 0.50), all[..1]);
     assert_eq!(cash_flows_before(&schedule, 0.75), all);
+}
+
+#[test]
+fn american_carry_preserves_yields_and_scales_tree_prices_exactly() -> crate::Result<()> {
+    let books = [0.25, 0.75]
+        .map(|t| ExpiryQuotes::new(t, vec![Quote::call(100., 4., 5.), Quote::put(100., 4., 5.)]));
+    let mut input = OptionChain::new(ContractSpec::linear_spot(American), 0.01, books.into());
+    input.spot_ref = Some(100.);
+    input.declared_dividends = vec![crate::DeclaredDividend::date_only(0.4)];
+    let chain = input.prepare()?;
+    let seed = ParitySolver::new(&CarryConfig::default()).estimate(&chain)?;
+    let trial = |scale| {
+        AmericanSolver::trial_carry(
+            &seed,
+            &chain,
+            100. * scale,
+            vec![99. * scale, 96. * scale],
+            vec![1., 1.],
+            vec![0., 2. * scale],
+        )
+    };
+    let base = trial(1.)?;
+    let times = [0., 0.25, 0.75];
+    let tree = tree_schedule(&base, &times);
+    for scale in [1. / 128., 1024.] {
+        let scaled = trial(scale)?;
+        let scaled_tree = tree_schedule(&scaled, &times);
+        for t in [0., 0.1, 0.25, 0.4, 0.75] {
+            assert_eq!(
+                scaled_tree.prepaid_with_dividends(t),
+                scale * tree.prepaid_with_dividends(t),
+                "scale={scale}, t={t}"
+            );
+        }
+        assert_eq!(
+            scaled.implied_yields().unwrap(),
+            base.implied_yields().unwrap()
+        );
+        assert_eq!(tree_dividends(&scaled, 1).0, tree_dividends(&base, 1).0);
+        for dividends in [
+            DividendPolicy::Smooth,
+            DividendPolicy::DiscreteAtEstimatedTime,
+        ] {
+            let query = CarryQuery {
+                delivery: None,
+                dividends,
+            };
+            assert_eq!(
+                interpolate_with(&scaled, 0.4, query)?
+                    .implied_yield
+                    .unwrap(),
+                interpolate_with(&base, 0.4, query)?.implied_yield.unwrap(),
+                "scale={scale}, dividends={dividends:?}"
+            );
+        }
+    }
+
+    // The final prepaid is finite even though its ratio to spot overflows.
+    let extreme = AmericanSolver::trial_carry(
+        &seed,
+        &chain,
+        0.25,
+        vec![0.25, 1e308],
+        vec![1.; 2],
+        vec![0.; 2],
+    )?;
+    let tree = tree_schedule(&extreme, &times);
+    for (t, expected) in [(0.25, 0.25), (0.5, 5e153), (0.75, 1e308)] {
+        approx::assert_relative_eq!(
+            tree.prepaid_with_dividends(t),
+            expected,
+            max_relative = 1e-12
+        );
+    }
+
+    for spot in [2., 2_f64.powi(-30)] {
+        let flat = AmericanSolver::trial_carry(
+            &seed,
+            &chain,
+            spot,
+            vec![f64::MAX / 2.; 2],
+            vec![2.; 2],
+            vec![0.; 2],
+        )?;
+        let midpoint = tree_schedule(&flat, &times).prepaid_with_dividends(0.5);
+        assert!(midpoint.is_finite(), "spot={spot}, midpoint={midpoint}");
+        approx::assert_relative_eq!(midpoint, f64::MAX, max_relative = 1e-12);
+    }
+    Ok(())
+}
+
+#[test]
+fn tree_discounts_follow_the_restored_exponential_curve_across_gaps() -> crate::Result<()> {
+    let times = [0., 1., 3., 4.];
+    for base in [0.5_f64, 1e-70] {
+        let discount = |t| base.powf(t);
+        let rows = [(1., 90., 10.), (3., 90., 0.), (4., 85., 5.)]
+            .map(|(t, a, pv)| carry_row(t, a / discount(t), discount(t), Some(pv), None));
+        let curve = test_carry(ContractSpec::linear_spot(American), Some(100.), &rows)?;
+        let tree = tree_schedule(&curve, &times);
+        for t in [0.5, 1., 1.5, 3., 3.5, 4.] {
+            approx::assert_relative_eq!(
+                tree.discount(t),
+                discount(t),
+                epsilon = 0.,
+                max_relative = 1e-12
+            );
+        }
+    }
+    Ok(())
+}
+
+impl TerminalPrices {
+    pub(crate) fn assert_scoring_price(
+        &self,
+        surface: PricingSurface<'_>,
+        j: usize,
+        kind: OptionKind,
+        strike: f64,
+        expected: f64,
+    ) {
+        let tree = self
+            .for_scoring(j, surface.min_tree_steps, surface.mode)
+            .unwrap();
+        assert_eq!(tree.get(kind, strike).unwrap().value(), expected);
+    }
 }

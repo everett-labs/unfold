@@ -70,7 +70,7 @@ pub(crate) struct Calibration {
 }
 
 pub(crate) struct Pipeline<'a> {
-    cfg: &'a FitConfig,
+    pub(super) cfg: &'a FitConfig,
 }
 
 impl<'a> Pipeline<'a> {
@@ -149,27 +149,5 @@ impl<'a> Pipeline<'a> {
             audit,
             diagnostics,
         })
-    }
-}
-
-#[cfg(test)]
-use crate::calibrate::AmericanFitConfig;
-#[cfg(test)]
-use crate::calibrate::AmericanSeed;
-#[cfg(test)]
-use crate::engine::pipeline::american_config;
-#[cfg(test)]
-use crate::engine::pipeline::american_seed;
-#[cfg(test)]
-use crate::parity::ScreenedCarry;
-
-#[cfg(test)]
-impl Pipeline<'_> {
-    pub(crate) fn american_config(&self) -> AmericanFitConfig {
-        american_config(self.cfg)
-    }
-
-    pub(crate) fn american_seed<'a>(&self, screened: &'a ScreenedCarry<'_>) -> AmericanSeed<'a> {
-        american_seed(screened)
     }
 }

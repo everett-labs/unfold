@@ -954,7 +954,7 @@ impl<'a> DistributionView<'a> {
 }
 
 impl<'a> ExpiryView<'a> {
-    pub(crate) fn checked_total_mass(self) -> Result<f64> {
+    pub(in crate::query) fn checked_total_mass(self) -> Result<f64> {
         self.pieces(Ratio::ZERO, Ratio::INFINITY)
             .map(Piece::checked_mass)
             .sum()

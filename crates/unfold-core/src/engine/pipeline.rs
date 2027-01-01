@@ -160,23 +160,6 @@ impl CalibrationRun<'_> {
     }
 }
 
-pub(super) fn american_config(cfg: &FitConfig) -> AmericanFitConfig {
-    AmericanFitConfig {
-        quote_selection: cfg.quote_selection,
-        allow_negative_rates: cfg.carry.allow_negative_rates,
-        max_rate: cfg.carry.max_rate,
-        american: cfg.american.clone(),
-        spline: cfg.spline.clone(),
-    }
-}
-
-pub(super) fn american_seed<'a>(screened: &'a ScreenedCarry<'_>) -> AmericanSeed<'a> {
-    AmericanSeed {
-        carry: &screened.carry,
-        plateaus: &screened.plateaus,
-    }
-}
-
 pub(super) struct Counterfactual {
     data: FittedSurface,
     cache: QueryCache,
@@ -227,4 +210,35 @@ pub(super) fn solve_counterfactual(
         cache: query_cache,
         steps: cfg.american.min_tree_steps,
     })
+}
+
+fn american_config(cfg: &FitConfig) -> AmericanFitConfig {
+    AmericanFitConfig {
+        quote_selection: cfg.quote_selection,
+        allow_negative_rates: cfg.carry.allow_negative_rates,
+        max_rate: cfg.carry.max_rate,
+        american: cfg.american.clone(),
+        spline: cfg.spline.clone(),
+    }
+}
+
+fn american_seed<'a>(screened: &'a ScreenedCarry<'_>) -> AmericanSeed<'a> {
+    AmericanSeed {
+        carry: &screened.carry,
+        plateaus: &screened.plateaus,
+    }
+}
+
+#[cfg(test)]
+use crate::engine::fit::Pipeline;
+
+#[cfg(test)]
+impl Pipeline<'_> {
+    pub(crate) fn american_config(&self) -> AmericanFitConfig {
+        american_config(self.cfg)
+    }
+
+    pub(crate) fn american_seed<'a>(&self, screened: &'a ScreenedCarry<'_>) -> AmericanSeed<'a> {
+        american_seed(screened)
+    }
 }

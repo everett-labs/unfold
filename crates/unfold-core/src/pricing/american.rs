@@ -45,98 +45,6 @@ use crate::support::numerics::interp_clamped_by;
 use crate::support::numerics::log_ratio;
 use crate::support::numerics::monotone_lerp;
 
-#[derive(Clone, Copy)]
-pub(crate) struct ExercisePremium(f64);
-
-impl ExercisePremium {
-    pub(crate) fn value(self) -> f64 {
-        self.0
-    }
-}
-
-#[derive(Debug, PartialEq)]
-pub(crate) struct CashDividend<T = f64> {
-    time: f64,
-    amount: T,
-}
-
-pub(crate) struct TreeSchedule<'a> {
-    times: &'a [f64],
-    spot: f64,
-    max_prepaid: f64,
-    log_discounts: Vec<f64>,
-    log_prepaid: Vec<f64>,
-}
-
-impl<'a> TreeSchedule<'a> {
-    pub(crate) fn discount(&self, time: f64) -> f64 {
-        interp_clamped_by(time, self.times, &self.log_discounts, monotone_lerp).exp()
-    }
-
-    pub(crate) fn prepaid_with_dividends(&self, time: f64) -> f64 {
-        let log_ratio = interp_clamped(time, self.times, &self.log_prepaid);
-        let ratio = log_ratio.exp();
-        let price = if ratio.is_finite() {
-            self.spot * ratio
-        } else {
-            // Even the largest finite price divided by the smallest positive
-            // spot fits in three factors when multiplied from spot.
-            let factor = (log_ratio / 3.).exp();
-            self.spot * factor * factor * factor
-        };
-        // Log-linear interpolation cannot exceed the largest knot, but
-        // rounding the reconstructed price near f64::MAX can overflow.
-        if price > self.max_prepaid {
-            self.max_prepaid
-        } else {
-            price
-        }
-    }
-
-    fn times(&self) -> &'a [f64] {
-        self.times
-    }
-}
-
-/// Yield and cash flows for the American tree. Once a discrete payment is
-/// included, use only the residual continuous yield to avoid double counting.
-pub(crate) fn tree_dividends(carry: &Carry, j: usize) -> (f64, Vec<CashDividend>) {
-    let Some(schedule) = carry.dividends.as_ref() else {
-        return (carry.q[j], Vec::new());
-    };
-    let cash_flows = cash_flows_before(schedule, carry.times[j]);
-    let yield_rate = if cash_flows.is_empty() {
-        carry.q[j]
-    } else {
-        carry.q_cont[j]
-    };
-    (yield_rate, cash_flows)
-}
-
-/// Include t = 0 and add back the inferred dividend steps before log
-/// interpolation. The tree will escrow its own pre-expiry cash flows.
-pub(crate) fn tree_schedule<'a>(carry: &Carry, times: &'a [f64]) -> TreeSchedule<'a> {
-    debug_assert_eq!(&times[1..], carry.maturities());
-    let mut log_discounts = Vec::with_capacity(times.len());
-    let mut log_prepaid = Vec::with_capacity(times.len());
-    let mut max_prepaid = carry.s0;
-    log_discounts.push(0.0);
-    log_prepaid.push(0.0);
-    for j in 0..carry.times.len() {
-        log_discounts.push(carry.d[j].ln());
-        let prepaid = carry.prepaid_with_published_dividends(j);
-        max_prepaid = max_prepaid.max(prepaid);
-        log_prepaid.push(log_ratio(prepaid, carry.s0).max(MIN_PREPAID_RATIO.ln()));
-    }
-    TreeSchedule {
-        times,
-        spot: carry.s0,
-        max_prepaid,
-        log_discounts,
-        log_prepaid,
-    }
-}
-
 pub(crate) fn validate_tree_steps(steps: usize) -> Result<()> {
     if !(2..=MAX_TREE_STEPS).contains(&steps) {
         bail!(UnfoldError::invalid_input(format!(
@@ -243,6 +151,10 @@ impl ExerciseTree {
             steps: spot_tree_steps(steps, maturity),
         }
         .prepare()
+    }
+
+    pub(crate) fn exercise_premium(&self, kind: OptionKind, strike: f64, sigma: f64) -> f64 {
+        self.price(kind, strike, sigma).premium().value()
     }
 
     fn from_carry(
@@ -359,7 +271,7 @@ impl TerminalPrices {
     }
 
     // Each validated quote occurs once. No need to retain scoring-only trees or prices.
-    pub(crate) fn for_scoring(
+    pub(super) fn for_scoring(
         &self,
         j: usize,
         min_steps: usize,
@@ -369,13 +281,13 @@ impl TerminalPrices {
     }
 }
 
-pub(crate) struct TerminalTree {
+pub(super) struct TerminalTree {
     pub(super) tree: Arc<ExerciseTree>,
     prices: BTreeMap<(u64, bool), ContractPrice>,
 }
 
 impl TerminalTree {
-    pub(crate) fn get(&self, kind: OptionKind, strike: f64) -> Option<ContractPrice> {
+    pub(super) fn get(&self, kind: OptionKind, strike: f64) -> Option<ContractPrice> {
         self.prices
             .get(&(strike.to_bits(), kind == OptionKind::Call))
             .copied()
@@ -443,6 +355,98 @@ impl ExerciseFloor {
             underlying,
             earlier: Vec::new(),
         }
+    }
+}
+
+#[derive(Clone, Copy)]
+struct ExercisePremium(f64);
+
+impl ExercisePremium {
+    fn value(self) -> f64 {
+        self.0
+    }
+}
+
+#[derive(Debug, PartialEq)]
+struct CashDividend<T = f64> {
+    time: f64,
+    amount: T,
+}
+
+struct TreeSchedule<'a> {
+    times: &'a [f64],
+    spot: f64,
+    max_prepaid: f64,
+    log_discounts: Vec<f64>,
+    log_prepaid: Vec<f64>,
+}
+
+impl<'a> TreeSchedule<'a> {
+    fn discount(&self, time: f64) -> f64 {
+        interp_clamped_by(time, self.times, &self.log_discounts, monotone_lerp).exp()
+    }
+
+    fn prepaid_with_dividends(&self, time: f64) -> f64 {
+        let log_ratio = interp_clamped(time, self.times, &self.log_prepaid);
+        let ratio = log_ratio.exp();
+        let price = if ratio.is_finite() {
+            self.spot * ratio
+        } else {
+            // Even the largest finite price divided by the smallest positive
+            // spot fits in three factors when multiplied from spot.
+            let factor = (log_ratio / 3.).exp();
+            self.spot * factor * factor * factor
+        };
+        // Log-linear interpolation cannot exceed the largest knot, but
+        // rounding the reconstructed price near f64::MAX can overflow.
+        if price > self.max_prepaid {
+            self.max_prepaid
+        } else {
+            price
+        }
+    }
+
+    fn times(&self) -> &'a [f64] {
+        self.times
+    }
+}
+
+/// Yield and cash flows for the American tree. Once a discrete payment is
+/// included, use only the residual continuous yield to avoid double counting.
+fn tree_dividends(carry: &Carry, j: usize) -> (f64, Vec<CashDividend>) {
+    let Some(schedule) = carry.dividends.as_ref() else {
+        return (carry.q[j], Vec::new());
+    };
+    let cash_flows = cash_flows_before(schedule, carry.times[j]);
+    let yield_rate = if cash_flows.is_empty() {
+        carry.q[j]
+    } else {
+        carry.q_cont[j]
+    };
+    (yield_rate, cash_flows)
+}
+
+/// Include t = 0 and add back the inferred dividend steps before log
+/// interpolation. The tree will escrow its own pre-expiry cash flows.
+fn tree_schedule<'a>(carry: &Carry, times: &'a [f64]) -> TreeSchedule<'a> {
+    debug_assert_eq!(&times[1..], carry.maturities());
+    let mut log_discounts = Vec::with_capacity(times.len());
+    let mut log_prepaid = Vec::with_capacity(times.len());
+    let mut max_prepaid = carry.s0;
+    log_discounts.push(0.0);
+    log_prepaid.push(0.0);
+    for j in 0..carry.times.len() {
+        log_discounts.push(carry.d[j].ln());
+        let prepaid = carry.prepaid_with_published_dividends(j);
+        max_prepaid = max_prepaid.max(prepaid);
+        log_prepaid.push(log_ratio(prepaid, carry.s0).max(MIN_PREPAID_RATIO.ln()));
+    }
+    TreeSchedule {
+        times,
+        spot: carry.s0,
+        max_prepaid,
+        log_discounts,
+        log_prepaid,
     }
 }
 

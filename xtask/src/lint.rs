@@ -259,6 +259,7 @@ impl<'a> CrateScan<'a> {
                 &mut diagnostics,
             );
         }
+        self.visibility.finish(self.errors);
     }
 }
 

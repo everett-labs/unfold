@@ -160,7 +160,7 @@ impl DividendSchedule {
         Self::build(times, discounts, pv_steps.clone(), pv_steps, ex_times)
     }
 
-    pub(crate) fn build(
+    fn build(
         times: &[f64],
         discounts: &[f64],
         raw_steps: Vec<f64>,
@@ -317,24 +317,6 @@ pub(crate) fn linear_curve(
 
 pub(crate) fn carry_caps(t: f64) -> (f64, f64) {
     (prepaid_cap(t), dividend_cap(t))
-}
-
-pub(crate) fn dividend_schedule(
-    times: &[f64],
-    discounts: &[f64],
-    mut pv_steps: Vec<f64>,
-    ex_times: Vec<Option<f64>>,
-    spot: f64,
-) -> Result<DividendSchedule> {
-    // Preserve solver coordinates for damping. Apply the reporting
-    // threshold only to the schedule used for pricing and yields.
-    let raw_steps = pv_steps.clone();
-    for step in &mut pv_steps {
-        if *step < MIN_PUBLISHED_DIVIDEND_RATIO * spot {
-            *step = 0.;
-        }
-    }
-    DividendSchedule::build(times, discounts, raw_steps, pv_steps, ex_times)
 }
 
 #[derive(Debug, Clone)]
@@ -642,6 +624,24 @@ pub(crate) fn off_midpoint_log_jump(left: f64, right: f64, pv: f64, a: f64) -> f
     z
 }
 
+fn dividend_schedule(
+    times: &[f64],
+    discounts: &[f64],
+    mut pv_steps: Vec<f64>,
+    ex_times: Vec<Option<f64>>,
+    spot: f64,
+) -> Result<DividendSchedule> {
+    // Preserve solver coordinates for damping. Apply the reporting
+    // threshold only to the schedule used for pricing and yields.
+    let raw_steps = pv_steps.clone();
+    for step in &mut pv_steps {
+        if *step < MIN_PUBLISHED_DIVIDEND_RATIO * spot {
+            *step = 0.;
+        }
+    }
+    DividendSchedule::build(times, discounts, raw_steps, pv_steps, ex_times)
+}
+
 /// The total yield uses A. Adding back cumulative dividend PV gives the
 /// prepaid forward attributable to continuous carry alone.
 fn implied_yields(
@@ -661,4 +661,65 @@ fn implied_yields(
     }
 
     (total, continuous)
+}
+
+#[cfg(test)]
+mod tests {
+    use approx::assert_abs_diff_eq;
+
+    use super::*;
+
+    #[test]
+    fn dividend_windows_skip_gaps_and_reuse_cash_amounts_across_expiries() {
+        let schedule = dividend_schedule(
+            &[0.25, 0.50, 0.75, 1.0],
+            &[0.98, 0.96, 0.94, 0.92],
+            vec![0.98_f64.sqrt(), 0.0, 2. * (0.96_f64 * 0.94).sqrt(), 0.0],
+            vec![None; 4],
+            100.,
+        )
+        .unwrap();
+        let [first, second] = schedule.events.as_slice() else {
+            panic!("expected two events");
+        };
+        assert_eq!((first.earliest, first.latest), (0.0, 0.25));
+        assert_eq!((second.earliest, second.latest), (0.50, 0.75));
+        assert_eq!(first.estimated_time, 0.125);
+        assert_eq!(second.estimated_time, 0.625);
+        assert_abs_diff_eq!(first.estimated_cash, 1.0, epsilon = 1e-12);
+        assert_abs_diff_eq!(second.estimated_cash, 2.0, epsilon = 1e-12);
+        let total = first.present_value + second.present_value;
+        assert_eq!(
+            schedule.published,
+            [first.present_value, first.present_value, total, total]
+        );
+    }
+
+    #[test]
+    fn dividend_verification_tracks_both_sides_of_publication() {
+        let schedule = |pv| {
+            dividend_schedule(
+                &[0.25, 0.5],
+                &[0.99, 0.98],
+                vec![pv, 1.],
+                vec![None; 2],
+                100.,
+            )
+            .unwrap()
+        };
+        let below = schedule(0.0499);
+        let at = schedule(0.05);
+        let above = schedule(0.0501);
+        let [first, second] = at.events.as_slice() else {
+            panic!("the threshold payment must be published")
+        };
+        assert_eq!((first.estimated_time, first.present_value), (0.125, 0.05));
+        assert_eq!((second.estimated_time, second.present_value), (0.375, 1.));
+        assert_eq!(below.events, [*second]);
+        assert_eq!(above.events[1], *second);
+        assert_eq!(below.published[0], 0.);
+        assert_eq!(below.cumulative[0], 0.0499);
+        assert_eq!(at.published, at.cumulative);
+        assert_eq!(above.published, above.cumulative);
+    }
 }

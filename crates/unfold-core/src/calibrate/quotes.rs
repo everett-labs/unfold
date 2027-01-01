@@ -527,10 +527,6 @@ impl Observation {
         self.raw_bid && self.ask.is_some()
     }
 
-    pub(super) fn has_smile_spread(&self) -> bool {
-        self.smile_spread
-    }
-
     pub(super) fn probe_noise(&self) -> f64 {
         self.noise.hypot(self.conflict)
     }
@@ -575,6 +571,10 @@ impl Observation {
                 qp.hinge(row, weight);
             }
         }
+    }
+
+    fn has_smile_spread(&self) -> bool {
+        self.smile_spread
     }
 
     fn residual(&self, call: EuropeanCall) -> f64 {

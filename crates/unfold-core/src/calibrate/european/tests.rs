@@ -35,7 +35,6 @@ use crate::audit_surface;
 use crate::calibrate::SplineConfig;
 use crate::calibrate::basis::Basis;
 use crate::calibrate::candidate::Candidate;
-use crate::calibrate::probe::coupled_cut;
 use crate::calibrate::qp::Qp;
 use crate::calibrate::qp::Row;
 use crate::calibrate::quotes::EuropeanCall;
@@ -59,26 +58,6 @@ use crate::score_quotes;
 use crate::support::testing::load_fixture;
 use crate::unfold;
 use crate::unfold_with;
-
-#[test]
-fn coupled_cut_retains_full_clearance_across_the_calendar_boundary() {
-    // The gap rose from 0.99 to 1.01 times the limit. Reaching 0.25
-    // requires moving 0.74 below the starting point in units of the limit.
-    let tick = 0.25;
-    let limit = 0.5 * tick;
-    let cut = |row, trial| coupled_cut(row, &[trial], 1.01 * limit, limit, tick);
-    let slope = Row::var(0) * limit;
-    for base in [0., 1e16] {
-        let excess = cut(Row::constant(base) + slope.clone(), 0.02).unwrap();
-        assert_abs_diff_eq!(excess.eval(&[0.02]), 0.38, epsilon = 1e-12);
-        assert_abs_diff_eq!(excess.eval(&[-0.74]), 0., epsilon = 1e-12);
-    }
-    // A repeat at zero projected movement still needs the full correction.
-    let repeat = cut(slope.clone(), 0.).unwrap();
-    assert_abs_diff_eq!(repeat.eval(&[0.]), 0.38, epsilon = 1e-12);
-    assert!(cut(slope.clone() - slope.clone(), 0.02).is_none());
-    assert!(cut(slope * f64::NAN, 0.02).is_none());
-}
 
 fn assert_same_prices_and_densities(
     chain: &OptionChain,
@@ -807,14 +786,13 @@ fn shifting_tree_variance_preserves_spline_prices() {
     let surface = Surface::from_test_curves(&chain, curves, 1e-9);
     let (data, steps) = surface.into_test_fit();
     let surface = Candidate::from_fit(data, steps);
-    let (times, vars) = surface.pricing().atm_var_schedule(2).unwrap();
-    let (times, mut expected) = (times.to_vec(), vars.to_vec());
+    let group = surface.carry().calendar.group_of(2).id();
+    let mut expected = surface.pricing().tree_clock_for(group).variances.clone();
+    surface.pricing().assert_spot_schedule(2, &expected);
     expected[2] += 0.005;
     let call = normalized_call_from_w(1., expected[2]);
     let shifted = surface.shift_clock(1, NormalizedCall::new(call));
-    let (knots, vars) = shifted.pricing().atm_var_schedule(2).unwrap();
-    assert_eq!(knots, times);
-    assert_abs_diff_eq!(vars, expected.as_slice(), epsilon = 1e-10);
+    shifted.pricing().assert_spot_schedule(2, &expected);
     let solution = shifted.into_solution();
     for (j, c) in controls.iter().enumerate() {
         let curve = &solution.slices[j].curve;

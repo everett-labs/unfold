@@ -1322,7 +1322,13 @@ fn test_only_facade_exports_cannot_justify_production_visibility() {
         "mod fit; #[cfg(test)] pub(crate) use crate::engine::fit::Data;",
         "pub(crate) struct Data;",
     );
-    assert_eq!(errors.len(), 2, "{errors:?}");
+    assert_eq!(errors.len(), 3, "{errors:?}");
+    assert!(
+        errors
+            .iter()
+            .any(|e| e.contains("fit::Data") && e.ends_with("make it private")),
+        "{errors:?}"
+    );
     assert!(
         errors.iter().any(|e| e.contains("test-only re-exports")),
         "{errors:?}"
@@ -1382,7 +1388,15 @@ fn facade_exports_match_the_defining_path_and_visibility() {
             ),
         ],
     );
-    assert_eq!(errors.len(), 3, "{errors:?}");
+    assert_eq!(errors.len(), 5, "{errors:?}");
+    for name in ["fit::helper", "fit::UNLISTED"] {
+        assert!(
+            errors
+                .iter()
+                .any(|e| e.contains(name) && e.ends_with("make it private")),
+            "{errors:?}"
+        );
+    }
     for name in ["fit::Internal", "fit::UNLISTED", "fit::nested::Settings"] {
         assert!(
             errors
@@ -1483,4 +1497,217 @@ fn restricted_visibility_is_canonical_at_the_declaration_site() {
     assert_eq!(canonical.len(), 6, "{errors:?}");
     assert!(canonical[0].ends_with("use pub(super)"), "{errors:?}");
     assert!(canonical[1].ends_with("use pub(crate)"), "{errors:?}");
+}
+
+fn scan_visibility(source: &str, importer: &[&str], imports: &str) -> Vec<String> {
+    let path = format!("src/{}.rs", importer.join("/"));
+    scan_named_crate(
+        "unfold-core",
+        &[
+            (
+                "src/ir/chain/delivery.rs",
+                SourceScope::Production,
+                &["ir", "chain", "delivery"],
+                source,
+            ),
+            (&path, SourceScope::Production, importer, imports),
+        ],
+    )
+}
+
+#[test]
+fn descendants_inherit_private_items() {
+    let errors = scan_visibility(
+        "pub(crate) fn price() {} pub(super) const SCALE: u8 = 1;",
+        &["ir", "chain", "delivery", "grid"],
+        "use crate::ir::chain::delivery::{price, SCALE};",
+    );
+    assert_eq!(errors.len(), 2, "{errors:?}");
+    assert!(
+        errors.iter().all(|e| e.ends_with(
+            "is only used within its own module or child submodules in production; make it private"
+        )),
+        "{errors:?}"
+    );
+}
+
+#[test]
+fn sibling_import_only_needs_parent_visibility() {
+    let errors = scan_visibility(
+        "pub(crate) static RATE: u8 = 0;",
+        &["ir", "chain", "quotes"],
+        "use crate::ir::chain::delivery::RATE as BASE;",
+    );
+    assert_eq!(
+        errors,
+        [
+            "src/ir/chain/delivery.rs:1:1: item `crate::ir::chain::delivery::RATE` is only used within `crate::ir::chain` in production; narrow visibility to `pub(super)`"
+        ]
+    );
+}
+
+#[test]
+fn imports_across_subtrees_need_the_common_ancestor() {
+    let errors = scan_visibility(
+        "pub(crate) mod units { pub(in crate::ir) struct Price; }",
+        &["ir", "surface"],
+        "use crate::ir::chain::delivery::units::Price;",
+    );
+    assert_eq!(
+        errors,
+        [
+            "src/ir/chain/delivery.rs:1:1: item `crate::ir::chain::delivery::units` is only used within `crate::ir` in production; narrow visibility to `pub(in crate::ir)`"
+        ]
+    );
+    let errors = scan_visibility(
+        "pub(crate) enum Side { Buy }",
+        &["ir", "surface"],
+        "use crate::ir::chain::delivery::Side::Buy;",
+    );
+    assert_eq!(errors.len(), 1, "{errors:?}");
+    assert!(errors[0].ends_with("narrow visibility to `pub(in crate::ir)`"));
+}
+
+#[test]
+fn test_files_items_blocks_and_templates_do_not_widen_visibility() {
+    let errors = scan_named_crate(
+        "unfold-core",
+        &[
+            (
+                "src/ir/carry.rs",
+                SourceScope::Production,
+                &["ir", "carry"],
+                "pub(crate) fn schedule() {}",
+            ),
+            (
+                "src/pricing/american.rs",
+                SourceScope::Production,
+                &["pricing", "american"],
+                r#"
+            fn f() { #[cfg(test)] { use crate::ir::carry::schedule; } }
+            macro_rules! m { () => { #[cfg(test)] use crate::ir::carry::schedule; } }
+            #[cfg(test)] use crate::ir::carry::schedule;
+            #[cfg(test)] mod checks { use crate::ir::carry::schedule; }
+            #[cfg(test)] mod helpers;
+        "#,
+            ),
+            (
+                "src/pricing/american/helpers.rs",
+                SourceScope::Production,
+                &["pricing", "american", "helpers"],
+                "use crate::ir::carry::schedule;",
+            ),
+            (
+                "src/pricing/american/tests.rs",
+                SourceScope::Test,
+                &["pricing", "american", "tests"],
+                "use crate::ir::carry::schedule;",
+            ),
+        ],
+    );
+    assert_eq!(errors.len(), 1, "{errors:?}");
+    assert!(
+        errors[0].contains("carry::schedule") && errors[0].ends_with("make it private"),
+        "{errors:?}"
+    );
+}
+
+#[test]
+fn cross_layer_imports_and_macro_imports_require_crate_visibility() {
+    let errors = scan_visibility(
+        "pub(crate) trait Tick {} pub(crate) union Bits { raw: u8 } pub(crate) const MASK: u8 = 1;",
+        &["pricing", "american"],
+        r#"
+            use crate::ir::chain::delivery::Tick as _;
+            macro_rules! m { () => {
+                use crate::ir::chain::delivery::Bits;
+                use $crate::ir::chain::delivery::MASK;
+            } }
+        "#,
+    );
+    assert!(errors.is_empty(), "{errors:?}");
+}
+
+#[test]
+fn inferred_types_propagate_through_methods_aliases_and_fields_to_a_fixed_point() {
+    let errors = scan_visibility(
+        r#"
+            pub(crate) struct A;
+            pub(crate) enum B { Value(A) }
+            pub(crate) struct C { pub(crate) field: B }
+            pub(crate) type Data = Option<C>;
+            pub(crate) struct Owner;
+            impl Owner { pub(crate) fn measure(&self) -> Data { None } }
+            pub(crate) fn make() -> Owner { Owner }
+        "#,
+        &["pricing", "american"],
+        "use crate::ir::chain::delivery::make;",
+    );
+    assert!(errors.is_empty(), "{errors:?}");
+}
+
+#[test]
+fn associated_types_and_imported_impl_owners_propagate_visibility() {
+    let errors = scan_named_crate(
+        "unfold-core",
+        &[
+            (
+                "src/ir/prices.rs",
+                SourceScope::Production,
+                &["ir", "prices"],
+                "pub(crate) struct Owner;",
+            ),
+            (
+                "src/ir/carry.rs",
+                SourceScope::Production,
+                &["ir", "carry"],
+                r#"
+            use crate::ir::prices::Owner as Local;
+            pub(crate) struct Output;
+            pub(crate) struct Extra;
+            pub(crate) trait Measure { type Value; fn extra(&self) -> Extra; }
+            impl Measure for Local { type Value = Output; fn extra(&self) -> Extra { Extra } }
+        "#,
+            ),
+            (
+                "src/pricing/american.rs",
+                SourceScope::Production,
+                &["pricing", "american"],
+                "use crate::ir::prices::Owner;",
+            ),
+        ],
+    );
+    assert!(errors.is_empty(), "{errors:?}");
+}
+
+#[test]
+fn private_and_gated_members_and_method_bodies_do_not_expose_types() {
+    let errors = scan_visibility(
+        r#"
+            pub(crate) struct Hidden;
+            pub(crate) struct Owner { inner: Hidden, #[cfg(test)] pub(crate) test: Hidden }
+            impl Owner {
+                pub(crate) fn run(&self, #[cfg(test)] x: Hidden) { let _: Hidden; }
+                fn inner(&self) -> Hidden { Hidden }
+                #[cfg(test)] pub(crate) fn test(&self) -> Hidden { Hidden }
+            }
+        "#,
+        &["pricing", "american"],
+        "use crate::ir::chain::delivery::Owner;",
+    );
+    assert_eq!(errors.len(), 1, "{errors:?}");
+    assert!(errors[0].contains("delivery::Hidden") && errors[0].ends_with("make it private"));
+}
+
+#[test]
+fn serde_with_callbacks_are_used_by_the_deriving_parent() {
+    let errors = scan_visibility(
+        r#"
+            pub struct Data { #[serde(with = "units")] value: u8 }
+            mod units { pub(super) fn serialize() {} pub(super) fn deserialize() {} }
+        "#,
+        &["ir", "surface"],
+        "",
+    );
+    assert!(errors.is_empty(), "{errors:?}");
 }
