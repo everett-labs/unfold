@@ -101,18 +101,24 @@ impl Contrast {
         let precise = tight.len() >= 6;
         let pairs = if precise { tight } else { all };
         if pairs.len() >= 6 {
+            let mut nearby = Vec::with_capacity(10);
+            let mut widths = Vec::new();
             for (l, p) in pairs.iter().enumerate() {
                 let k = p.pair.strike;
-                let nearby = pairs[l.saturating_sub(5)..(l + 6).min(pairs.len())]
-                    .iter()
-                    .copied()
-                    .filter(|a| a.pair.strike != k)
-                    .collect::<Vec<_>>();
+                nearby.clear();
+                nearby.extend(
+                    pairs[l.saturating_sub(5)..(l + 6).min(pairs.len())]
+                        .iter()
+                        .copied()
+                        .filter(|a| a.pair.strike != k),
+                );
                 let (centre, _, scatter) = Parity::line(&nearby, k);
                 let uncertainty = if precise {
                     0.
                 } else {
-                    median(&mut nearby.iter().map(|p| p.width).collect::<Vec<_>>())
+                    widths.clear();
+                    widths.extend(nearby.iter().map(|p| p.width));
+                    median(&mut widths)
                 };
                 let scale = (3. * scatter)
                     .hypot(uncertainty)

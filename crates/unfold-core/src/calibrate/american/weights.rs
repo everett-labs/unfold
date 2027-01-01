@@ -182,11 +182,12 @@ pub(super) fn reliability(
     plateau_expiries: &[bool],
 ) -> Result<Vec<f64>> {
     let carry = pilot.carry();
+    let surface = pilot.pricing();
     let mut weights = vec![0.; chain.rows.len()];
     for (j, rows) in chain.expiry_rows().enumerate() {
         let (f, d, t) = (carry.f[j], carry.d[j], carry.times[j]);
         let selection = pilot.data.quote_selection[j];
-        let pricer = ContractPricer::try_new(pilot.pricing(), j)?;
+        let pricer = ContractPricer::try_new(surface, j)?;
         // On a funded spot term with no pairs, discarding every deep ITM
         // quote would leave a whole wing without any price observations.
         let funded_wing = !chain.spec.is_futures()
@@ -205,14 +206,14 @@ pub(super) fn reliability(
         let mut pairs = vec![];
         for group in indices.chunk_by(|&a, &b| chain.rows[a].strike == chain.rows[b].strike) {
             let k = chain.rows[group[0]].strike;
-            let sigma = exercise_iv_status(pilot.data.as_ref(), j, k).0;
+            let sigma = exercise_iv_status(*surface, j, k).0;
             let vega = normalized_vega_sigma(k / f, total_variance(sigma, t), t) * carry.a[j];
             let floor = cfg.noise_floor_vp * 0.01 * vega;
             let start = errors.len();
             let mut legs = [None; 2];
             for (leg, &i) in legs.iter_mut().zip(group) {
                 let r = &chain.rows[i];
-                let value = pricer.price(r.kind, k)?;
+                let (value, _) = pricer.price_legs_with_iv(r.kind, k, sigma)?;
                 let miss = r.bid.map_or(0., |b| (b.0 - value).max(0.))
                     + r.ask.map_or(0., |a| (value - a.0).max(0.));
                 let spread = r.raw_spread();
@@ -309,7 +310,8 @@ pub(super) fn standalone_smoothing(
     let carry = pilot.carry();
     let (f, d, t) = (carry.f[0], carry.d[0], carry.times[0]);
     let scale = carry.premium_scale(0);
-    let pricer = ContractPricer::try_new(pilot.pricing(), 0)?;
+    let surface = pilot.pricing();
+    let pricer = ContractPricer::try_new(surface, 0)?;
     let mut indices = chain.expiries[0]
         .rows
         .clone()
@@ -332,13 +334,13 @@ pub(super) fn standalone_smoothing(
         if spread.is_none() && !r.kind.is_otm(x) {
             continue;
         }
-        let sigma = exercise_iv_status(pilot.data.as_ref(), 0, k).0;
+        let sigma = exercise_iv_status(*surface, 0, k).0;
         let vega = normalized_vega_sigma(x, total_variance(sigma, t), t) * scale;
         let floor = cfg.noise_floor_vp * 0.01 * vega;
         let half = spread.map_or(0., |s| s.width() / 2.);
         let base_noise = r.tick.hypot(half).hypot(floor);
-        let value = pricer.price(r.kind, k)?;
-        let eep = value - pricer.european_price(r.kind, k)?;
+        let (value, european) = pricer.price_legs_with_iv(r.kind, k, sigma)?;
+        let eep = value - european;
         let mut screen = opposite_weight(r, &indices, chain, f, d, base_noise);
         if chain.spec.is_futures()
             && !chain.has_parity_pair(r)
@@ -470,20 +472,20 @@ fn apply_tight_parity_weights(
     if pairs.len() < 5 {
         return;
     }
+    // Four neighbors give six slopes. Ties at the cutoff can grow both buffers.
+    let mut slopes = Vec::with_capacity(6);
+    let mut levels = Vec::with_capacity(4);
     for (i, &(k, residual, legs)) in pairs.iter().enumerate() {
         let nearby = nearest_four(pairs, i, |p| p.0);
-        let n = nearby.len();
-        let mut slopes = Vec::with_capacity(n * (n - 1) / 2);
+        slopes.clear();
         for (j, a) in nearby.iter().enumerate() {
             for b in &nearby[..j] {
                 slopes.push((a.1 - b.1) / (a.0 - b.0));
             }
         }
         let slope = median(&mut slopes);
-        let mut levels = nearby
-            .iter()
-            .map(|p| p.1 - slope * (p.0 - k))
-            .collect::<Vec<_>>();
+        levels.clear();
+        levels.extend(nearby.iter().map(|p| p.1 - slope * (p.0 - k)));
         let center = median(&mut levels);
         let gap = (residual - center).abs();
         for v in &mut levels {
@@ -581,6 +583,7 @@ fn apply_side_residual_weights(
     errors: &[(f64, f64)],
     weights: &mut [f64],
 ) {
+    let mut near = Vec::with_capacity(6);
     for kind in [OptionKind::Call, OptionKind::Put] {
         let mut kind_indices = Vec::new();
         let mut kind_errors = Vec::new();
@@ -602,12 +605,9 @@ fn apply_side_residual_weights(
                 .map(|&(m, n)| (m / n).abs())
                 .collect::<Vec<_>>();
             for (l, (&u, &e)) in kind_indices.iter().zip(&ratios).enumerate() {
-                let mut near = ratios[l.saturating_sub(3)..(l + 4).min(ratios.len())]
-                    .iter()
-                    .enumerate()
-                    .filter(|&(offset, _)| l.saturating_sub(3) + offset != l)
-                    .map(|(_, &v)| v)
-                    .collect::<Vec<_>>();
+                near.clear();
+                near.extend_from_slice(&ratios[l.saturating_sub(3)..l]);
+                near.extend_from_slice(&ratios[l + 1..(l + 4).min(ratios.len())]);
                 if near.len() >= 2 {
                     let scale = 2.5_f64.hypot(1.5 * median(&mut near));
                     weights[u] *= 1. / (1. + (e / scale).powi(2));
@@ -637,24 +637,24 @@ fn apply_broad_parity_weights(
     if all_pairs.len() < 5 {
         return;
     }
+    let mut offsets = Vec::new();
     for (l, pair) in all_pairs.iter().enumerate() {
         if pair.tight && tight_count >= 5 {
             continue;
         }
         let near = &all_pairs[l.saturating_sub(4)..(l + 5).min(all_pairs.len())];
-        let mut offsets = near
-            .iter()
-            .enumerate()
-            .filter(|&(offset, _)| l.saturating_sub(4) + offset != l)
-            .map(|(_, q)| q.parity_level)
-            .collect::<Vec<_>>();
-        let centre = median(&mut offsets);
-        let mad = median(
-            &mut offsets
-                .iter()
-                .map(|v| (v - centre).abs())
-                .collect::<Vec<_>>(),
+        offsets.clear();
+        offsets.extend(
+            near.iter()
+                .enumerate()
+                .filter(|&(offset, _)| l.saturating_sub(4) + offset != l)
+                .map(|(_, q)| q.parity_level),
         );
+        let centre = median(&mut offsets);
+        for v in &mut offsets {
+            *v = (*v - centre).abs();
+        }
+        let mad = median(&mut offsets);
         let gap = (pair.parity_level - centre).abs();
         for leg in pair.legs {
             let r = &chain.rows[priced[leg.index].0];

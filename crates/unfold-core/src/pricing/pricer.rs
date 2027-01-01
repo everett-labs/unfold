@@ -193,7 +193,17 @@ impl<'a> ContractPricer<'a> {
     }
 
     pub(crate) fn price_legs(&self, kind: OptionKind, input: PriceInput) -> Result<(f64, f64)> {
-        self.price_legs_with_tree(kind, input, None)
+        self.price_legs_with_tree(kind, input, None, None)
+    }
+
+    // Reuse the exercise IV for this same surface, expiry and contract strike.
+    pub(crate) fn price_legs_with_iv(
+        &self,
+        kind: OptionKind,
+        strike: f64,
+        sigma: f64,
+    ) -> Result<(f64, f64)> {
+        self.price_legs_with_tree(kind, PriceInput::ContractStrike(strike), None, Some(sigma))
     }
 
     pub(super) fn with_refined_exercise(mut self) -> Self {
@@ -232,6 +242,7 @@ impl<'a> ContractPricer<'a> {
         kind: OptionKind,
         input: PriceInput,
         tree: Option<&ExerciseTree>,
+        sigma: Option<f64>,
     ) -> Result<(f64, f64)> {
         let (european, strike, scale) = match input {
             PriceInput::ContractStrike(strike) => {
@@ -256,7 +267,7 @@ impl<'a> ContractPricer<'a> {
             }
         };
         let tree = tree.unwrap_or_else(|| self.exercise_tree());
-        let sigma = exercise_iv(*self.surface, self.index, strike);
+        let sigma = sigma.unwrap_or_else(|| exercise_iv(*self.surface, self.index, strike));
         let price = Self::exercise_price(tree, kind, strike, sigma, european, scale)?;
         Ok((price, european))
     }
@@ -274,7 +285,7 @@ impl<'a> ContractPricer<'a> {
         tree: Option<&ExerciseTree>,
     ) -> Result<ContractPrice> {
         let (price, _) =
-            self.price_legs_with_tree(kind, PriceInput::ContractStrike(strike), tree)?;
+            self.price_legs_with_tree(kind, PriceInput::ContractStrike(strike), tree, None)?;
         Ok(ContractPrice(price))
     }
 
@@ -395,5 +406,52 @@ impl TerminalPrices {
             .for_scoring(j, surface.min_tree_steps, surface.mode)
             .unwrap();
         assert_eq!(tree.get(kind, strike).unwrap().0, expected);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::ContractSpec;
+    use crate::ExerciseStyle::American;
+    use crate::ExerciseStyle::European;
+    use crate::ExpiryQuotes;
+    use crate::OptionChain;
+    use crate::OptionKind::Call;
+    use crate::OptionKind::Put;
+    use crate::PremiumStyle::Upfront;
+    use crate::Quote;
+    use crate::RatePoint;
+    use crate::pricing::clock::exercise_iv_status;
+
+    #[test]
+    fn reusing_exercise_iv_preserves_both_price_legs_bit_for_bit() -> crate::Result<()> {
+        for style in [American, European] {
+            let spec = ContractSpec::linear_futures(style, Upfront);
+            let mut expiry = ExpiryQuotes::new(1., vec![Quote::call(100., 7.95, 8.05)]);
+            expiry.public_forward = Some(100.);
+            let mut chain = OptionChain::new(spec, 0.01, vec![expiry]);
+            // Positive rates give both futures rights a genuine exercise premium.
+            chain.rate_curve = vec![RatePoint::new(1., 0.05)];
+            let fit = crate::unfold(&chain)?;
+            let surface = *fit.surface.view();
+            let pricer = ContractPricer::try_new(surface, 0)?;
+            for kind in [Call, Put] {
+                let mut has_premium = false;
+                for strike in [95., 100., 105.] {
+                    let sigma = exercise_iv_status(*surface, 0, strike).0;
+                    let expected = pricer.price_legs(kind, PriceInput::ContractStrike(strike))?;
+                    let actual = pricer.price_legs_with_iv(kind, strike, sigma)?;
+                    assert_eq!(
+                        (actual.0.to_bits(), actual.1.to_bits()),
+                        (expected.0.to_bits(), expected.1.to_bits()),
+                        "{style:?} {kind:?} at {strike}"
+                    );
+                    has_premium |= actual.0 > actual.1;
+                }
+                assert_eq!(has_premium, style == American, "{style:?} {kind:?}");
+            }
+        }
+        Ok(())
     }
 }
