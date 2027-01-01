@@ -504,14 +504,6 @@ mod helper {}
 #[test]
 fn import_groups_accept_ordered_separated_attributed_and_commented_blocks() {
     let source = r#"
-mod inner {
-    use std::fmt;
-
-    use crate::a::Alpha;
-
-    pub use crate::a::Exported;
-}
-
 use alloc::vec::Vec;
 use core::fmt;
 use ::std::collections::BTreeMap;
@@ -536,6 +528,14 @@ pub use crate::b::Other;
 
 pub(crate) use crate::a::Internal;
 pub(super) use crate::b::ParentOnly;
+
+mod inner {
+    use std::fmt;
+
+    use crate::a::Alpha;
+
+    pub use crate::a::Exported;
+}
 
 #[cfg(test)]
 use std::collections::HashMap;
@@ -1250,6 +1250,91 @@ fn core_rejects_nested_reexports_in_source_and_macro_templates() {
     }
 }
 
+fn scan_engine_facade(facade: &str, definitions: &str) -> Vec<String> {
+    scan_named_crate(
+        "unfold-core",
+        &[
+            (
+                "src/engine.rs",
+                SourceScope::Production,
+                &["engine"],
+                facade,
+            ),
+            (
+                "src/engine/fit.rs",
+                SourceScope::Production,
+                &["engine", "fit"],
+                definitions,
+            ),
+        ],
+    )
+}
+
+#[test]
+fn facade_accepts_types_traits_and_aliases() {
+    let errors = scan_engine_facade(
+        r#"
+            mod fit;
+            pub use crate::engine::fit::{Data, Mode as Choice, Behavior};
+
+            pub(crate) use crate::engine::fit::{Bits, Pair};
+        "#,
+        r#"
+            pub struct Data;
+            pub enum Mode { First }
+            pub trait Behavior {}
+            pub(crate) union Bits { raw: u32 }
+            pub(crate) type Pair = (Data, Data);
+        "#,
+    );
+    assert!(errors.is_empty(), "{errors:?}");
+}
+
+#[test]
+fn facade_rejects_every_value_even_when_renamed_or_sharing_a_type_name() {
+    let errors = scan_engine_facade(
+        r#"
+            mod fit;
+            pub use crate::engine::fit::{run as Execute, LIMIT, Mode, Mode::First};
+
+            pub(crate) use crate::engine::fit::{STATE, Both};
+        "#,
+        r#"
+            pub enum Mode { First }
+            pub fn run() {}
+            pub const LIMIT: usize = 3;
+            pub(crate) static STATE: usize = 1;
+            pub(crate) type Both = usize;
+            pub(crate) const Both: usize = 1;
+        "#,
+    );
+    assert_eq!(errors.len(), 5, "{errors:?}");
+    for name in ["run", "LIMIT", "STATE", "Both", "Mode::First"] {
+        let expected =
+            format!("facade `engine` may only re-export types, not `crate::engine::fit::{name}`");
+        assert!(errors.iter().any(|e| e.contains(&expected)), "{errors:?}");
+    }
+}
+
+#[test]
+fn test_only_facade_exports_cannot_justify_production_visibility() {
+    let errors = scan_engine_facade(
+        "mod fit; #[cfg(test)] pub(crate) use crate::engine::fit::Data;",
+        "pub(crate) struct Data;",
+    );
+    assert_eq!(errors.len(), 2, "{errors:?}");
+    assert!(
+        errors.iter().any(|e| e.contains("test-only re-exports")),
+        "{errors:?}"
+    );
+    assert!(
+        errors
+            .iter()
+            .any(|e| e.contains("needs a pub(crate) re-export")),
+        "{errors:?}"
+    );
+}
+
 #[test]
 fn facade_exports_match_the_defining_path_and_visibility() {
     let errors = scan_named_crate(
@@ -1261,10 +1346,11 @@ fn facade_exports_match_the_defining_path_and_visibility() {
                 &[],
                 r#"
             mod engine;
-            pub mod config { pub use crate::engine::Settings; }
             pub use exn::Exn;
 
             pub use crate::engine::Settings;
+
+            pub mod config { pub use crate::engine::Settings; }
         "#,
             ),
             (
@@ -1272,13 +1358,12 @@ fn facade_exports_match_the_defining_path_and_visibility() {
                 SourceScope::Production,
                 &["engine", "fit"],
                 r#"
-            mod nested { pub struct Settings; }
             pub struct Settings;
             pub(crate) struct ResultData;
-            pub(crate) fn fixture() {}
             pub(super) fn helper() {}
-            pub fn internal() {}
+            pub struct Internal;
             pub(crate) static UNLISTED: u8 = 0;
+            mod nested { pub struct Settings; }
 
             #[cfg(test)] pub fn test_only() {}
         "#,
@@ -1292,14 +1377,13 @@ fn facade_exports_match_the_defining_path_and_visibility() {
             pub use crate::engine::fit::Settings;
 
             pub(crate) use crate::engine::fit::ResultData as Data;
-            pub(crate) use crate::engine::fit::internal;
-            #[cfg(test)] pub(crate) use crate::engine::fit::fixture;
+            pub(crate) use crate::engine::fit::Internal;
         "#,
             ),
         ],
     );
     assert_eq!(errors.len(), 3, "{errors:?}");
-    for name in ["fit::internal", "fit::UNLISTED", "fit::nested::Settings"] {
+    for name in ["fit::Internal", "fit::UNLISTED", "fit::nested::Settings"] {
         assert!(
             errors
                 .iter()
@@ -1357,11 +1441,11 @@ fn inherent_members_use_the_defining_type_scope_across_files() {
             SourceScope::Production,
             &["a", "data"],
             r#"
+            pub(super) enum Record {}
             mod child {
                 use crate::a::data::Hidden;
                 impl Hidden { pub(super) fn equal() {} }
             }
-            pub(super) enum Record {}
             struct Hidden;
             impl Hidden { pub(super) fn too_wide() {} }
         "#,

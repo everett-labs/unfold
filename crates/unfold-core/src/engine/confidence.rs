@@ -19,10 +19,10 @@ use std::collections::BTreeMap;
 use serde::Deserialize;
 use serde::Serialize;
 
+use crate::book::Contrast;
 use crate::book::OptionChain;
-use crate::book::contrast_scores;
+use crate::calibrate::AmericanSolver;
 use crate::calibrate::CashPolicy;
-use crate::calibrate::supported_term;
 use crate::engine::FitConfig;
 use crate::engine::fit::Counterfactual;
 use crate::engine::fit::solve_counterfactual;
@@ -634,7 +634,7 @@ fn smooth_candidate(chain: &PreparedChain<'_>, surface: QuerySurface<'_>) -> boo
 
     let forwards = carry.forwards();
     let maturities = carry.maturities();
-    if supported_term(chain, carry) {
+    if AmericanSolver::supported_term(chain, carry) {
         let mut slopes: Vec<f64> = (1..expiry_count)
             .filter_map(|idx| {
                 let dt = maturities[idx] - maturities[idx - 1];
@@ -1134,7 +1134,7 @@ fn rank_expiry(
         .discount_bounds(chain.spec, expiry.maturity, expiry.public_forward.is_some())
         .1
         .max(1.0);
-    let parity_scores = (!is_inverse).then(|| contrast_scores(chain, expiry_index));
+    let parity_scores = (!is_inverse).then(|| Contrast::scores(chain, expiry_index));
     // Broken verticals and one-sidedness distinguish tied scores without a live pair.
     let rank = |(s, one_sided): (Suspect, bool)| (s.strength, s.peers, one_sided);
     let mut winner = None;

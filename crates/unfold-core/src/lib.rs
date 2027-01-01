@@ -146,31 +146,6 @@ mod engine;
 // Layer 5: public handles and entry points
 mod api;
 
-/// Settings for individual stages of a fit.
-///
-/// To change a single setting, start with [`FitConfig::default()`](crate::FitConfig)
-/// and edit the field directly. Import a type from this module when you want
-/// to build or reuse a group of settings.
-///
-/// ```
-/// use unfold_core::FitConfig;
-/// use unfold_core::config::AmericanConfig;
-///
-/// let config = FitConfig {
-///     american: AmericanConfig {
-///         min_tree_steps: 300,
-///         ..Default::default()
-///     },
-///     ..Default::default()
-/// };
-/// # assert!(config.validate().is_ok());
-/// ```
-pub mod config {
-    pub use crate::calibrate::AmericanConfig;
-    pub use crate::calibrate::SplineConfig;
-    pub use crate::parity::CarryConfig;
-}
-
 pub use exn::Exn;
 
 pub use crate::api::carry::CarryCurve;
@@ -232,3 +207,28 @@ pub use crate::support::error::ErrorKind;
 pub use crate::support::error::Result;
 pub use crate::support::error::SolverStatus;
 pub use crate::support::error::UnfoldError;
+
+/// Settings for individual stages of a fit.
+///
+/// To change a single setting, start with [`FitConfig::default()`](crate::FitConfig)
+/// and edit the field directly. Import a type from this module when you want
+/// to build or reuse a group of settings.
+///
+/// ```
+/// use unfold_core::FitConfig;
+/// use unfold_core::config::AmericanConfig;
+///
+/// let config = FitConfig {
+///     american: AmericanConfig {
+///         min_tree_steps: 300,
+///         ..Default::default()
+///     },
+///     ..Default::default()
+/// };
+/// # assert!(config.validate().is_ok());
+/// ```
+pub mod config {
+    pub use crate::calibrate::AmericanConfig;
+    pub use crate::calibrate::SplineConfig;
+    pub use crate::parity::CarryConfig;
+}

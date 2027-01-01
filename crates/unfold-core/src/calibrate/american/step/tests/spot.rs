@@ -57,7 +57,8 @@ use crate::calibrate::qp::PredictorPolicy;
 use crate::calibrate::qp::Qp;
 use crate::calibrate::qp::Row;
 use crate::calibrate::quotes::expand_outside;
-use crate::engine::american_seed;
+use crate::engine::FitConfig;
+use crate::engine::Pipeline;
 use crate::ir::carry::Carry;
 use crate::ir::carry::carry_caps;
 use crate::ir::chain::PreparedChain;
@@ -65,8 +66,7 @@ use crate::ir::chain::RATE_DEADBAND;
 use crate::ir::contract::ResolvedQuoteSelection;
 use crate::ir::prices::NormalizedCall;
 use crate::ir::spline::SplineSolution;
-use crate::parity::estimate;
-use crate::parity::screen_american;
+use crate::parity::ParitySolver;
 use crate::pricing::american::TerminalPrices;
 use crate::pricing::black::black_price;
 use crate::pricing::calendar::CalendarPricers;
@@ -136,7 +136,7 @@ fn fixture_with_cash<const N: usize>(
     let mut input = OptionChain::new(SPEC, TICK, expiries);
     input.spot_ref = Some(100.);
     let chain = input.prepare()?;
-    let base = estimate(&chain, &CONFIG.carry_config())?;
+    let base = ParitySolver::new(&CONFIG.carry_config()).estimate(&chain)?;
     let carry = trial_carry(&base, &chain, 100., f.to_vec(), d.to_vec(), payments)?;
     let reference = make(fit(&chain, &carry, &CONFIG)?.solution(), carry);
     for (expiry, slice) in input
@@ -404,11 +404,12 @@ fn short_bend_boost_attenuates_symmetrically_on_funding_and_yield() -> Result<()
 fn selection_has_zero_round_trip_cost_across_cash_publication() -> Result<()> {
     let (input, reference) = fixture()?;
     let listed = input.prepare()?;
-    let screened = screen_american(&listed, &CONFIG.carry_config(), CONFIG.quote_selection)?;
+    let screened = ParitySolver::new(&CONFIG.carry_config())
+        .screen_american(&listed, CONFIG.quote_selection)?;
     let chain = &screened.working;
     let seed = spot_seed(
         chain,
-        american_seed(&screened),
+        Pipeline::new(&FitConfig::default()).american_seed(&screened),
         &CONFIG,
         &BOUNDS,
         CashPolicy::Joint,
@@ -433,11 +434,12 @@ fn declared_cash_alone_unlocks_payment_without_changing_discount_curvature_cost(
     let (mut input, reference) = fixture_with_cash(TIMES, 0.)?;
     let measure = |input: &OptionChain| -> Result<_> {
         let listed = input.prepare()?;
-        let screened = screen_american(&listed, &CONFIG.carry_config(), CONFIG.quote_selection)?;
+        let screened = ParitySolver::new(&CONFIG.carry_config())
+            .screen_american(&listed, CONFIG.quote_selection)?;
         let chain = &screened.working;
         let seed = spot_seed(
             chain,
-            american_seed(&screened),
+            Pipeline::new(&FitConfig::default()).american_seed(&screened),
             &CONFIG,
             &BOUNDS,
             CashPolicy::Joint,
@@ -1059,7 +1061,7 @@ fn coupled_calendar_handles_missing_slopes() -> Result<()> {
         }
     }
     let chain = input.prepare()?;
-    let base = estimate(&chain, &CONFIG.carry_config())?;
+    let base = ParitySolver::new(&CONFIG.carry_config()).estimate(&chain)?;
     let carry = trial_carry(
         &base,
         &chain,

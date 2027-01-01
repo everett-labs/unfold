@@ -22,17 +22,16 @@ use crate::OptionKind;
 use crate::PremiumStyle::Upfront;
 use crate::Quote;
 use crate::engine::FitConfig;
-use crate::engine::american_config;
-use crate::engine::american_seed;
+use crate::engine::Pipeline;
 use crate::ir::carry::dividend_schedule;
 use crate::parity::CarryConfig;
-use crate::parity::screen_american;
+use crate::parity::ParitySolver;
 use crate::pricing::black::black_price;
 use crate::query::expiry::listed_expiry;
 
 impl Default for AmericanFitConfig {
     fn default() -> Self {
-        american_config(&FitConfig::default())
+        Pipeline::new(&FitConfig::default()).american_config()
     }
 }
 
@@ -82,13 +81,13 @@ fn fit_book(
     chain: &PreparedChain<'_>,
     cfg: &AmericanFitConfig,
 ) -> Result<(Carry, Candidate, TerminalPrices)> {
-    let screened = screen_american(chain, &cfg.carry_config(), cfg.quote_selection)?;
+    let screened =
+        ParitySolver::new(&cfg.carry_config()).screen_american(chain, cfg.quote_selection)?;
     let selection = vec![ResolvedQuoteSelection::OtmOnly; chain.expiries.len()];
-    let solved = fit(
+    let solved = AmericanSolver::new(cfg).fit(
         chain,
         &screened.working,
-        american_seed(&screened),
-        cfg,
+        Pipeline::new(&FitConfig::default()).american_seed(&screened),
         &selection,
         None,
         CashPolicy::Joint,

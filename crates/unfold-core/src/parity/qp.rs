@@ -186,7 +186,7 @@ mod tests {
     use crate::PremiumStyle;
     use crate::Quote;
     use crate::parity::CarryConfig;
-    use crate::parity::estimate;
+    use crate::parity::ParitySolver;
     use crate::parity::pairs;
     use crate::parity::qp::checked_status;
     use crate::parity::qp::minimax_conflict;
@@ -238,7 +238,7 @@ mod tests {
                 let cfg = CarryConfig::default();
                 let data = pairs::collect(&chain, &cfg)?;
                 assert_abs_diff_eq!(data.slices[0].measure_conflict()?, conflict, epsilon = 1e-6);
-                let carry = estimate(&chain, &cfg)?;
+                let carry = ParitySolver::new(&cfg).estimate(&chain)?;
                 let forward = carry.forwards()[0];
                 if count == 6 {
                     // The linear loss can be flat between the two groups.
@@ -394,7 +394,7 @@ mod tests {
             };
             let prepared = chain.prepare()?;
             let data = pairs::collect(&prepared, &cfg)?;
-            let carry = estimate(&prepared, &cfg)?;
+            let carry = ParitySolver::new(&cfg).estimate(&prepared)?;
             // Split the slope mismatch equally over two strikes and two legs.
             let ticks = 10.0 * (implied - feasible).abs() / (4.0 * tick);
             assert!(

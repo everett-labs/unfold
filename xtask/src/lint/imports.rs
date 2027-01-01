@@ -220,12 +220,7 @@ fn check_production_use(item: &ItemUse, ctx: &FileContext<'_>, diagnostics: &mut
             ),
             "crate" => {
                 let rel = &leaf.segments[1..];
-                if !is_public
-                    && !leaf.is_glob
-                    && !rel.is_empty()
-                    && ctx.crate_modules.contains(rel)
-                    && (!ctx.value_reexports.contains(rel)
-                        || ctx.module_path.starts_with(&rel[..rel.len() - 1]))
+                if !is_public && !leaf.is_glob && !rel.is_empty() && ctx.crate_modules.contains(rel)
                 {
                     diagnostics.report(
                         leaf.span,

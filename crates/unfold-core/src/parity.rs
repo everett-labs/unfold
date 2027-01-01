@@ -26,6 +26,5 @@ mod sparse;
 
 pub use crate::parity::config::CarryConfig;
 
-pub(crate) use crate::parity::estimate::estimate;
+pub(crate) use crate::parity::estimate::ParitySolver;
 pub(crate) use crate::parity::screen::ScreenedCarry;
-pub(crate) use crate::parity::screen::screen_american;

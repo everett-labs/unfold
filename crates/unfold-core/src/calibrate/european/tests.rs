@@ -50,7 +50,7 @@ use crate::ir::prices::NormalizedCall;
 use crate::ir::spline::ExpirySpline;
 use crate::ir::spline::SplineSolution;
 use crate::ir::surface::FittedSurface;
-use crate::parity::estimate;
+use crate::parity::ParitySolver;
 use crate::pricing::american::TerminalPrices;
 use crate::pricing::black::black_price;
 use crate::pricing::black::normalized_call_from_w;
@@ -668,7 +668,7 @@ fn selected_futures(expiries: Vec<ExpiryQuotes>) -> crate::Result<Vec<ExpiryObse
     );
     let prepared = chain.prepare()?;
     let cfg = FitConfig::default();
-    let carry = estimate(&prepared, &cfg.carry)?;
+    let carry = ParitySolver::new(&cfg.carry).estimate(&prepared)?;
     observations(
         &prepared,
         &carry,

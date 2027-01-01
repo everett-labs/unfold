@@ -680,6 +680,11 @@ fn check_facade_item(
         Item::Mod(module) if matches!(module.vis, Visibility::Inherited)
             && module.content.is_none() && !is_test_only(&module.attrs) => {}
         Item::Use(export) if matches!(export.vis, Visibility::Public(_)) || is_crate_visibility(&export.vis) => {
+            if is_test_only(&export.attrs) {
+                diagnostics.report(export.span(), format_args!(
+                    "facade `{facade}` cannot contain test-only re-exports"
+                ));
+            }
             let mut leaves = Vec::new();
             flatten_use_tree(&export.tree, &mut Vec::new(), &mut leaves);
             if leaves.is_empty() {
@@ -728,6 +733,16 @@ fn check_facade_export(
             leaf.span,
             format_args!("facade cannot re-export module `{}`", segments.join("::")),
         );
+    } else if !ctx.crate_modules.contains(&segments[1..segments.len() - 1])
+        || ctx.visibility.is_type(&segments[1..]) == Some(false)
+    {
+        diagnostics.report(
+            leaf.span,
+            format_args!(
+                "facade `{facade}` may only re-export types, not `{}`; attach operations to a domain type instead",
+                segments.join("::")
+            ),
+        );
     }
 }
 
@@ -743,10 +758,7 @@ fn check_facade_access(
     }
 
     let glob = matches!(path.kind, PathKind::Use { is_glob: true });
-    if rel.len() >= 2
-        && ctx.crate_modules.contains(&rel[..2])
-        && (rel.len() > 2 || glob || !ctx.value_reexports.contains(rel))
-    {
+    if rel.len() >= 2 && ctx.crate_modules.contains(&rel[..2]) {
         let sub = &rel[1];
         diagnostics.report(path.span, format_args!("cannot reach into private submodule `crate::{facade}::{sub}`; import from facade `crate::{facade}::...` instead"));
     } else if ctx.is_crate_root && (rel.len() != 2 || glob) {
@@ -1576,7 +1588,7 @@ fn inline_uses() {
     fn facade_visibility_is_exact_for_modules_and_exports() {
         accepts(
             &["parity"],
-            "mod screen; pub use crate::parity::screen::{Foo, Bar as Baz}; pub(crate) use crate::parity::screen::screen_american;",
+            "mod screen; pub use crate::parity::screen::{Foo, Bar as Baz}; pub(crate) use crate::parity::screen::ScreenedCarry;",
         );
         for source in [
             "pub mod screen;",
@@ -1661,7 +1673,7 @@ fn inline_uses() {
     }
 
     #[test]
-    fn exported_function_sharing_a_module_name_does_not_expose_its_contents() {
+    fn same_named_function_cannot_mask_a_facade_submodule() {
         let mut errors = Vec::new();
         let mut scan = CrateScan::new("unfold-core", Path::new("src"), &mut errors);
         scan.collect_source(
@@ -1671,6 +1683,12 @@ fn inline_uses() {
             "mod estimate;\n\npub(crate) use crate::parity::estimate::estimate;",
         );
         scan.collect_source(
+            "src/parity/estimate.rs".into(),
+            SourceScope::Production,
+            vec!["parity".into(), "estimate".into()],
+            "pub(crate) fn estimate() {}",
+        );
+        scan.collect_source(
             "src/engine/pipeline.rs".into(),
             SourceScope::Production,
             vec!["engine".into(), "pipeline".into()],
@@ -1678,7 +1696,17 @@ fn inline_uses() {
         );
         scan.run(RULES);
         assert!(
-            matches!(&errors[..], [e] if e.contains("private submodule `crate::parity::estimate`")),
+            errors
+                .iter()
+                .any(|e| e.contains("may only re-export types")),
+            "{errors:?}"
+        );
+        assert_eq!(
+            errors
+                .iter()
+                .filter(|e| e.contains("private submodule `crate::parity::estimate`"))
+                .count(),
+            2,
             "{errors:?}"
         );
     }

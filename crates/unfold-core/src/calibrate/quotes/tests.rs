@@ -27,14 +27,14 @@ use crate::OptionKind::Put;
 use crate::PremiumStyle::FuturesStyle;
 use crate::PremiumStyle::Upfront;
 use crate::Quote;
-use crate::book::selected_rows;
-use crate::parity::estimate;
+use crate::parity::CarryConfig;
+use crate::parity::ParitySolver;
 use crate::pricing::black::normalized_call_from_w;
 use crate::unfold;
 
 fn prepare_european_obs(chain: &OptionChain) -> Result<(Carry, Vec<ExpiryObservations>)> {
     let prepared = chain.prepare()?;
-    let carry = estimate(&prepared, &Default::default())?;
+    let carry = ParitySolver::new(&CarryConfig::default()).estimate(&prepared)?;
     let obs = observations(
         &prepared,
         &carry,
@@ -135,10 +135,10 @@ fn american_selection_keeps_executable_pairs_outside_the_listed_otm_range() -> R
         let spec = ContractSpec::linear_futures(American, style);
         let input = OptionChain::new(spec, 0.01, vec![expiry.clone()]);
         let chain = input.prepare()?;
-        let carry = estimate(&chain, &Default::default())?;
+        let carry = ParitySolver::new(&CarryConfig::default()).estimate(&chain)?;
         let upfront = style == Upfront;
         assert_eq!(
-            selected_rows(&chain, &carry.f, QuoteSelection::OtmOnly),
+            chain.selected_rows(&carry.f, QuoteSelection::OtmOnly),
             [
                 upfront, true, // 80
                 true, true, // 90
@@ -151,7 +151,7 @@ fn american_selection_keeps_executable_pairs_outside_the_listed_otm_range() -> R
             "{style:?}"
         );
         for selection in [QuoteSelection::ContractDefault, QuoteSelection::All] {
-            assert_eq!(selected_rows(&chain, &carry.f, selection), [true; 12]);
+            assert_eq!(chain.selected_rows(&carry.f, selection), [true; 12]);
         }
         assert_eq!(
             listed_ranges(&carry, &chain, &[OtmOnly]),
@@ -195,7 +195,7 @@ fn smile_core_stops_at_wide_gaps_and_deserts_without_chopping_half_strikes() -> 
         vec![expiry],
     );
     let chain = input.prepare()?;
-    let carry = estimate(&chain, &Default::default())?;
+    let carry = ParitySolver::new(&CarryConfig::default()).estimate(&chain)?;
     let obs = observations(
         &chain,
         &carry,
@@ -241,7 +241,7 @@ fn tail_informative_filters_placeholder_asks_while_keeping_normal_wings() -> Res
         vec![expiry],
     );
     let chain = input.prepare()?;
-    let carry = estimate(&chain, &Default::default())?;
+    let carry = ParitySolver::new(&CarryConfig::default()).estimate(&chain)?;
     let obs = observations(
         &chain,
         &carry,
@@ -514,7 +514,7 @@ fn daily_conflict_conserves_probe_variance_and_upfront_attenuates_itm_parity() -
         _ => 0.0,
     });
     let prepared = daily_chain.prepare()?;
-    let carry = estimate(&prepared, &Default::default())?;
+    let carry = ParitySolver::new(&CarryConfig::default()).estimate(&prepared)?;
     let obs = observations(
         &prepared,
         &carry,
@@ -566,7 +566,7 @@ fn daily_conflict_conserves_probe_variance_and_upfront_attenuates_itm_parity() -
     // early-exercise allowance is not misclassified as executable parity error.
     let upfront_chain = build_futures(Upfront, &|_| 0.0);
     let prepared = upfront_chain.prepare()?;
-    let carry = estimate(&prepared, &Default::default())?;
+    let carry = ParitySolver::new(&CarryConfig::default()).estimate(&prepared)?;
     let obs = observations(
         &prepared,
         &carry,

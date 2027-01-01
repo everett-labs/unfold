@@ -17,9 +17,7 @@ use std::f64::consts::SQRT_2;
 use exn::bail;
 
 use crate::book::Contrast;
-use crate::book::contrast as book_contrast;
-use crate::book::parity as book_parity;
-use crate::book::selected_rows;
+use crate::book::Parity;
 use crate::calibrate::american::Accepted;
 use crate::calibrate::american::AmericanFitConfig;
 use crate::calibrate::american::AmericanSeed;
@@ -175,7 +173,7 @@ impl<'a> Driver<'a> {
             cfg.american.min_tree_steps,
             cfg.spline.solver_tol,
         );
-        let selected = selected_rows(chain, &base.f, cfg.quote_selection);
+        let selected = chain.selected_rows(&base.f, cfg.quote_selection);
         let standalone_smoothing = (chain.expiries.len() == 1 && cfg.spline.density_smooth > 0.)
             .then(|| {
                 book_standalone_smoothing(
@@ -196,7 +194,7 @@ impl<'a> Driver<'a> {
                 .all(|(&s, e)| s == ResolvedQuoteSelection::All && e.public_forward.is_none());
         let (reliability, contrast) = if unanchored_long {
             let contrast = (0..chain.expiries.len())
-                .map(|j| book_contrast(chain, j))
+                .map(|j| Contrast::for_expiry(chain, j))
                 .collect();
             (vec![1.; chain.rows.len()], contrast)
         } else {
@@ -228,7 +226,7 @@ impl<'a> Driver<'a> {
     }
 
     fn parity_half_width(&self, j: usize) -> f64 {
-        book_parity(self.probe.chain, j)
+        Parity::collect(self.probe.chain, j)
             .iter()
             .map(|p| p.width * 0.5)
             .reduce(f64::min)

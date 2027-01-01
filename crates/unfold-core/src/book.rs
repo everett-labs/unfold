@@ -12,7 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//! Option chain validation, prior preparation, quote selection, and local parity contrast.
+//! Option chain validation, prior preparation, and local parity contrast.
 
 mod contrast;
 mod input;
@@ -27,9 +27,3 @@ pub use crate::book::input::RatePoint;
 
 pub(crate) use crate::book::contrast::Contrast;
 pub(crate) use crate::book::contrast::Parity;
-pub(crate) use crate::book::contrast::contrast;
-pub(crate) use crate::book::contrast::contrast_scores;
-pub(crate) use crate::book::contrast::line;
-pub(crate) use crate::book::contrast::parity;
-pub(crate) use crate::book::quotes::is_selected;
-pub(crate) use crate::book::quotes::selected_rows;

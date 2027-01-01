@@ -51,69 +51,6 @@ use crate::support::error::non_negative;
 use crate::support::error::positive;
 use crate::support::numerics::serialize_finite;
 
-pub(crate) fn export(surface: SurfaceRef<'_>, min_tree_steps: usize) -> SurfaceSnapshot {
-    let carry = surface.carry();
-    let linear = !surface.spec().is_inverse();
-    let expiries = surface
-        .slices()
-        .iter()
-        .enumerate()
-        .map(|(j, slice)| {
-            let curve = &slice.curve;
-            let (left_tail_alpha, right_tail_lambda) = curve.tails();
-            ExpirySnapshot {
-                maturity: carry.times[j],
-                label: carry.labels()[j].clone(),
-                delivery: carry.deliveries()[j].clone(),
-                quote_selection: surface.resolved_quote_selection()[j],
-                forward: carry.f[j],
-                // Margin contracts also price with the actual solver values.
-                prepaid_forward: linear.then(|| carry.a[j]),
-                discount_factor: linear.then(|| carry.d[j]),
-                dividend_pv_step: carry.dividend_pv_steps().map(|steps| steps[j]),
-                dividend_ex_time: carry.dividend_ex_time(j),
-                carry_source: carry.sources()[j].into(),
-                width: slice.width,
-                quoted_strike_range: slice.quoted_strike_range,
-                breakpoints: curve.breaks().to_vec(),
-                left_tail_alpha,
-                right_tail_lambda,
-                left_tail_put: curve.put,
-                controls: curve.controls().to_vec(),
-            }
-        })
-        .collect();
-    SurfaceSnapshot {
-        version: SurfaceSnapshot::SCHEMA_VERSION,
-        spec: surface.spec(),
-        spot: carry.spot(),
-        default_min_tree_steps: min_tree_steps as u64,
-        solver_tol: surface.solver_tol(),
-        expiries,
-    }
-}
-
-pub(crate) fn restore(snapshot: SurfaceSnapshot) -> Result<(FittedSurface, usize)> {
-    let steps = snapshot.validate_header()?;
-    let spec = snapshot.spec;
-    let expiries = snapshot.expiries;
-    let carry_rows = expiries
-        .iter()
-        .map(|e| e.carry_snapshot(spec, snapshot.spot))
-        .collect::<Result<Vec<_>>>()?;
-    let carry = restore_carry(spec, snapshot.spot, &carry_rows)?;
-    let selection = expiries.iter().map(|e| e.quote_selection).collect();
-    let slices = expiries
-        .into_iter()
-        .map(ExpirySnapshot::into_spline)
-        .collect::<Result<_>>()?;
-    let spline = SplineSolution { slices };
-    Ok((
-        FittedSurface::new(spline, carry, spec, selection, snapshot.solver_tol),
-        steps,
-    ))
-}
-
 /// Versioned fitted surface without derived values or query caches.
 /// Deserialization checks syntax and domain types such as [`ContractSpec`],
 /// without reconstructing or validating a [`Surface`](crate::Surface).
@@ -161,6 +98,69 @@ impl SurfaceSnapshot {
     /// Version declared by the writer, possibly unsupported.
     pub fn schema_version(&self) -> u32 {
         self.version
+    }
+
+    pub(crate) fn export(data: SurfaceRef<'_>, default_min_tree_steps: usize) -> Self {
+        let carry = data.carry();
+        let linear = !data.spec().is_inverse();
+        let expiries = data
+            .slices()
+            .iter()
+            .enumerate()
+            .map(|(j, slice)| {
+                let curve = &slice.curve;
+                let (left_tail_alpha, right_tail_lambda) = curve.tails();
+                ExpirySnapshot {
+                    maturity: carry.times[j],
+                    label: carry.labels()[j].clone(),
+                    delivery: carry.deliveries()[j].clone(),
+                    quote_selection: data.resolved_quote_selection()[j],
+                    forward: carry.f[j],
+                    // Margin contracts also price with the actual solver values.
+                    prepaid_forward: linear.then(|| carry.a[j]),
+                    discount_factor: linear.then(|| carry.d[j]),
+                    dividend_pv_step: carry.dividend_pv_steps().map(|steps| steps[j]),
+                    dividend_ex_time: carry.dividend_ex_time(j),
+                    carry_source: carry.sources()[j].into(),
+                    width: slice.width,
+                    quoted_strike_range: slice.quoted_strike_range,
+                    breakpoints: curve.breaks().to_vec(),
+                    left_tail_alpha,
+                    right_tail_lambda,
+                    left_tail_put: curve.put,
+                    controls: curve.controls().to_vec(),
+                }
+            })
+            .collect();
+        Self {
+            version: Self::SCHEMA_VERSION,
+            spec: data.spec(),
+            spot: carry.spot(),
+            default_min_tree_steps: default_min_tree_steps as u64,
+            solver_tol: data.solver_tol(),
+            expiries,
+        }
+    }
+
+    pub(crate) fn restore(self) -> Result<(FittedSurface, usize)> {
+        let steps = self.validate_header()?;
+        let spec = self.spec;
+        let expiries = self.expiries;
+        let carry_rows = expiries
+            .iter()
+            .map(|e| e.carry_snapshot(spec, self.spot))
+            .collect::<Result<Vec<_>>>()?;
+        let carry = restore_carry(spec, self.spot, &carry_rows)?;
+        let selection = expiries.iter().map(|e| e.quote_selection).collect();
+        let slices = expiries
+            .into_iter()
+            .map(ExpirySnapshot::into_spline)
+            .collect::<Result<_>>()?;
+        let spline = SplineSolution { slices };
+        Ok((
+            FittedSurface::new(spline, carry, spec, selection, self.solver_tol),
+            steps,
+        ))
     }
 
     fn validate_header(&self) -> Result<usize> {

@@ -96,7 +96,6 @@ pub(super) struct FileContext<'a> {
     in_visibility: bool,
     module_path: &'a [String],
     is_crate_root: bool,
-    value_reexports: &'a BTreeSet<Vec<String>>,
     crate_modules: &'a BTreeSet<Vec<String>>,
     visibility: &'a VisibilityIndex,
     definitions: &'a BTreeMap<String, Definitions>,
@@ -133,7 +132,6 @@ struct CrateScan<'a> {
     crate_name: &'a str,
     src_root: &'a Path,
     crate_modules: BTreeSet<Vec<String>>,
-    value_reexports: BTreeSet<Vec<String>>,
     root_reexports: BTreeSet<String>,
     visibility: VisibilityIndex,
     definitions: BTreeMap<String, Definitions>,
@@ -147,7 +145,6 @@ impl<'a> CrateScan<'a> {
             crate_name,
             src_root,
             crate_modules: BTreeSet::new(),
-            value_reexports: BTreeSet::new(),
             root_reexports: BTreeSet::new(),
             visibility: VisibilityIndex::default(),
             definitions: BTreeMap::new(),
@@ -194,11 +191,6 @@ impl<'a> CrateScan<'a> {
                         collect_reexports(&file.items, &mut self.root_reexports);
                     } else {
                         self.crate_modules.insert(module_path.clone());
-                        collect_value_reexports(
-                            &file.items,
-                            &module_path,
-                            &mut self.value_reexports,
-                        );
                     }
                     self.collect_modules(&file.items, &module_path);
                     if self.crate_name == "unfold-core" {
@@ -258,7 +250,6 @@ impl<'a> CrateScan<'a> {
                     scope: entry.scope,
                     module_path: entry.module_path,
                     crate_modules: &self.crate_modules,
-                    value_reexports: &self.value_reexports,
                     visibility: &self.visibility,
                     definitions: &self.definitions,
                     root_reexports: &self.root_reexports,
@@ -291,26 +282,6 @@ fn module_path_for(src_root: &Path, file: &Path) -> Vec<String> {
         }
     }
     parts
-}
-
-// A private child and a re-exported function can share a name (e.g.
-// parity::estimate). Only the value is visible outside the parent module.
-fn collect_value_reexports(items: &[Item], parent: &[String], values: &mut BTreeSet<Vec<String>>) {
-    let mut exports = BTreeSet::new();
-    collect_reexports(items, &mut exports);
-    for item in items {
-        let Item::Mod(child) = item else { continue };
-        let raw = child.ident.to_string();
-        let name = normalize_ident(&raw);
-        if matches!(child.vis, Visibility::Inherited)
-            && !is_test_only(&child.attrs)
-            && exports.contains(name)
-        {
-            let mut path = parent.to_vec();
-            path.push(name.to_owned());
-            values.insert(path);
-        }
-    }
 }
 
 fn collect_reexports(items: &[Item], exports: &mut BTreeSet<String>) {

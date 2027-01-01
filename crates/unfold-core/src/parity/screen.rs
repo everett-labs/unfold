@@ -16,8 +16,7 @@
 
 use std::borrow::Cow;
 
-use crate::book::contrast;
-use crate::book::selected_rows;
+use crate::book::Contrast;
 use crate::ir::carry::Carry;
 use crate::ir::carry::ExercisePlateau;
 use crate::ir::chain::PreparedChain;
@@ -37,13 +36,13 @@ pub(crate) struct ScreenedCarry<'a> {
     pub(crate) plateaus: Vec<ExercisePlateau>,
 }
 
-pub(crate) fn screen_american<'a>(
+pub(super) fn screen_american<'a>(
     chain: &'a PreparedChain<'a>,
-    carry_cfg: &CarryConfig,
+    cfg: &CarryConfig,
     quote_selection: QuoteSelection,
 ) -> Result<ScreenedCarry<'a>> {
     if chain.spec.is_futures_style_margin() {
-        let carry = american_seed(chain, carry_cfg, false, None)?;
+        let carry = american_seed(chain, cfg, false, None)?;
         return Ok(ScreenedCarry {
             working: Cow::Borrowed(chain),
             carry,
@@ -54,25 +53,25 @@ pub(crate) fn screen_american<'a>(
     // under explicit OTM selection. Unpaired asks must not bias that seed.
     let otm = quote_selection == QuoteSelection::OtmOnly;
     let eligible = |i: usize| !otm || chain.has_parity_pair(&chain.rows[i]);
-    let mut book = screened(chain.clone(), carry_cfg, eligible);
+    let mut book = screened(chain.clone(), cfg, eligible);
     if book.spec.is_american() && !book.spec.is_futures() && book.expiries.len() > 1 {
         book.spot_ref = book.spot_ref.filter(|&s| {
             // Unpaired ITM quotes can refute spot even when excluded from parity.
             if otm {
-                !exercise_refutes(&screened(chain.clone(), carry_cfg, |_| true), s)
+                !exercise_refutes(&screened(chain.clone(), cfg, |_| true), s)
             } else {
                 !exercise_refutes(&book, s)
             }
         });
     }
-    let (mut carry, mut plateaus) = american_seed_with_plateaus(&book, carry_cfg, otm, None)?;
+    let (mut carry, mut plateaus) = american_seed_with_plateaus(&book, cfg, otm, None)?;
     // Each broken pair can exclude an ask that shielded another bid.
     if otm && book.rows.iter().any(|r| !book.has_parity_pair(r)) {
         let count = |book: &PreparedChain<'_>| book.pairs.iter().map(Vec::len).collect::<Vec<_>>();
         let mut pairs = count(&book);
         loop {
-            let selected = selected_rows(&book, &carry.f, quote_selection);
-            book = screened(book, carry_cfg, |i| selected[i]);
+            let selected = book.selected_rows(&carry.f, quote_selection);
+            book = screened(book, cfg, |i| selected[i]);
             let remaining = count(&book);
             if remaining == pairs {
                 if book.spec.is_american()
@@ -80,12 +79,12 @@ pub(crate) fn screen_american<'a>(
                     && book.expiries.len() >= 3
                     && book.spot_ref.is_some()
                 {
-                    plateaus = detect_plateaus(&book, carry_cfg, otm)?;
+                    plateaus = detect_plateaus(&book, cfg, otm)?;
                 }
                 break;
             }
             (carry, plateaus) =
-                american_seed_with_plateaus(&book, carry_cfg, otm, Some((&carry, &pairs)))?;
+                american_seed_with_plateaus(&book, cfg, otm, Some((&carry, &pairs)))?;
             pairs = remaining;
         }
     }
@@ -126,7 +125,7 @@ fn screened<'a>(
         let slope_bound = max_d.max(1.);
         let rows = e.rows.clone().filter(|&i| eligible(i)).collect::<Vec<_>>();
         let futures = book.spec.is_futures();
-        let scores = (!futures).then(|| contrast(&book, j));
+        let scores = (!futures).then(|| Contrast::for_expiry(&book, j));
         let excess = |k: usize| scores.as_ref().map_or(0., |v| v[k - e.rows.start].excess);
         let paired = |book: &PreparedChain<'_>, i: usize| {
             !futures

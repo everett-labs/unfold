@@ -16,12 +16,11 @@ use exn::bail;
 
 use crate::api::surface::Surface;
 use crate::book::OptionChain;
+use crate::engine::Calibration;
 use crate::engine::Diagnostics;
 use crate::engine::FitConfig;
-use crate::engine::FitResult;
+use crate::engine::Pipeline;
 use crate::engine::QuoteFitMetrics;
-use crate::engine::evaluate_validated;
-use crate::engine::fit_validated;
 use crate::query::audit::AuditReport;
 use crate::query::audit::audit_surface_ref;
 use crate::support::error::Result;
@@ -121,11 +120,16 @@ impl Engine {
         cfg: &FitConfig,
         anchor: Option<&Surface>,
     ) -> Result<Fit> {
-        let result: FitResult = fit_validated(input, cfg, anchor.map(|s| s.view().anchor()))?;
+        let Calibration {
+            surface,
+            cache,
+            audit,
+            diagnostics,
+        } = Pipeline::new(cfg).fit(input, anchor.map(|s| s.view().anchor()))?;
         Ok(Fit {
-            surface: Surface::new(result.surface, result.cache, cfg.american.min_tree_steps),
-            audit: result.audit,
-            diagnostics: result.diagnostics,
+            surface: Surface::new(surface, cache, cfg.american.min_tree_steps),
+            audit,
+            diagnostics,
         })
     }
 }
@@ -274,5 +278,5 @@ pub fn score_quotes(
 ) -> Result<QuoteFitMetrics> {
     non_negative("tol_ticks", tol_ticks)?;
     let prepared = chain.prepare_for(surface.spec())?;
-    evaluate_validated(surface.view(), &prepared, tol_ticks, None)
+    QuoteFitMetrics::evaluate(surface.view(), &prepared, tol_ticks, None)
 }

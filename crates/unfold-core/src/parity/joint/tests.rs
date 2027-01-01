@@ -21,7 +21,7 @@ use crate::ExpiryQuotes;
 use crate::OptionChain;
 use crate::PremiumStyle::Upfront;
 use crate::Quote;
-use crate::parity::estimate;
+use crate::parity::ParitySolver;
 use crate::parity::pairs;
 
 #[test]
@@ -38,7 +38,7 @@ fn american_discount_is_continuous_when_a_pair_loses_support() -> crate::Result<
             ExpiryQuotes::new(t, quotes)
         });
         let input = OptionChain::new(ContractSpec::linear_spot(American), 0.01, books.into());
-        estimate(&input.prepare()?, &CarryConfig::default())
+        ParitySolver::new(&CarryConfig::default()).estimate(&input.prepare()?)
     };
     // Two parity intervals span 0.20 together. Support fades over two more ticks.
     let boundary = 0.20 + 2. * 0.01;

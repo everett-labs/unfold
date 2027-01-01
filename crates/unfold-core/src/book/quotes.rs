@@ -12,7 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//! Option chain validation, maturity sorting, strike pairing, and quote selection.
+//! Option chain validation, maturity sorting, and strike pairing.
 
 use std::collections::BTreeMap;
 use std::collections::HashMap;
@@ -31,40 +31,10 @@ use crate::ir::chain::delivery::DeliveryCalendar;
 use crate::ir::chain::same_maturity;
 use crate::ir::contract::ContractSpec;
 use crate::ir::contract::OptionKind;
-use crate::ir::contract::QuoteSelection;
 use crate::ir::prices::RawPrice;
 use crate::support::error::Result;
 use crate::support::error::ResultContextExt;
 use crate::support::error::UnfoldError;
-
-// Keep both legs of executable carry pairs even for an OTM-only fit.
-pub(crate) fn is_selected(
-    chain: &PreparedChain<'_>,
-    row: &Row,
-    forward: f64,
-    selection: QuoteSelection,
-) -> bool {
-    (row.bid.is_some() || row.ask.is_some())
-        && (selection != QuoteSelection::OtmOnly
-            || row.kind.is_otm(row.strike / forward)
-            || chain.has_parity_pair(row))
-}
-
-pub(crate) fn selected_rows(
-    chain: &PreparedChain<'_>,
-    forwards: &[f64],
-    selection: QuoteSelection,
-) -> Vec<bool> {
-    chain
-        .expiry_rows()
-        .enumerate()
-        .flat_map(|(j, rows)| {
-            chain.rows[rows]
-                .iter()
-                .map(move |r| is_selected(chain, r, forwards[j], selection))
-        })
-        .collect()
-}
 
 impl OptionChain {
     /// Assemble a snapshot. [`unfold`](crate::unfold) validates it before fitting.

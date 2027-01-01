@@ -15,7 +15,6 @@
 use std::ops::Range;
 
 use crate::book::Contrast;
-use crate::book::contrast;
 use crate::calibrate::SplineConfig;
 use crate::calibrate::basis::Basis;
 use crate::calibrate::candidate::Candidate;
@@ -192,7 +191,7 @@ pub(super) fn reliability(
             && chain.expiries.len() > 5
             && chain.rate_curve.is_some()
             && chain.pairs[j].is_empty();
-        let scores = contrast(chain, j);
+        let scores = Contrast::for_expiry(chain, j);
         let start_row = rows.start;
         let mut indices = rows.filter(|&i| selected[i]).collect::<Vec<_>>();
         indices.sort_unstable_by_key(|&i| {
@@ -911,7 +910,7 @@ mod tests {
             ],
         );
         let chain = data.prepare()?;
-        let scores = contrast(&chain, 0);
+        let scores = Contrast::for_expiry(&chain, 0);
         let priced = vec![(0, c99, 0.5), (1, p100, 0.5)];
         let w = dynamic_expiry_weights(&chain, 0, &pilot, false, &scores, &priced, (carry, 0.));
         // Without opposite_weight before transfer_wide, conf = 1 -> gain = 97
@@ -933,7 +932,7 @@ mod tests {
         }
         let data = input(Upfront, 0.01, quotes);
         let chain = data.prepare()?;
-        let scores = contrast(&chain, 0);
+        let scores = Contrast::for_expiry(&chain, 0);
         assert!(scores[6].score > 3., "expected high contrast score");
         let priced = (0..chain.rows.len())
             .map(|i| {
@@ -953,7 +952,7 @@ mod tests {
             vec![Quote::call(100., c99 - 0.01, c99 + 0.01)],
         );
         let tiny = tiny_input.prepare()?;
-        let scores = contrast(&tiny, 0);
+        let scores = Contrast::for_expiry(&tiny, 0);
         let w = dynamic_expiry_weights(
             &tiny,
             0,

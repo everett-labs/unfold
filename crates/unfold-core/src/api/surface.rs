@@ -35,8 +35,6 @@ use crate::query::expiry::interpolate_expiry_with;
 use crate::query::expiry::listed_expiries;
 use crate::query::expiry::listed_expiry;
 use crate::snapshot::SurfaceSnapshot;
-use crate::snapshot::export;
-use crate::snapshot::restore;
 use crate::support::error::Result;
 use crate::support::error::UnfoldError;
 
@@ -212,14 +210,14 @@ impl Surface {
 
 impl From<&Surface> for SurfaceSnapshot {
     fn from(surface: &Surface) -> Self {
-        export(surface.view().data, surface.default_min_tree_steps)
+        SurfaceSnapshot::export(surface.view().data, surface.default_min_tree_steps)
     }
 }
 
 impl TryFrom<SurfaceSnapshot> for Surface {
     type Error = Exn<UnfoldError>;
     fn try_from(snapshot: SurfaceSnapshot) -> Result<Self> {
-        let (data, steps) = restore(snapshot)?;
+        let (data, steps) = snapshot.restore()?;
         let cache = QueryCache::new(data.as_ref());
         validate_restored(cache.view(data.as_ref(), steps))?;
         Ok(Self::new(data, cache, steps))
@@ -265,10 +263,13 @@ impl Surface {
         solver_tol: f64,
     ) -> Self {
         use crate::ir::spline::SplineSolution;
-        use crate::parity::estimate;
+        use crate::parity::CarryConfig;
+        use crate::parity::ParitySolver;
 
         let input = chain.prepare().unwrap();
-        let carry = estimate(&input, &Default::default()).unwrap();
+        let carry = ParitySolver::new(&CarryConfig::default())
+            .estimate(&input)
+            .unwrap();
         let slices = curves
             .into_iter()
             .map(|curve| ExpirySpline {

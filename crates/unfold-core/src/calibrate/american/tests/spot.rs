@@ -24,13 +24,12 @@ use crate::QuoteSelection;
 use crate::Surface;
 use crate::audit_surface;
 use crate::calibrate::american::AmericanFit;
+use crate::calibrate::american::AmericanSolver;
 use crate::calibrate::american::CashPolicy;
-use crate::calibrate::american::fit;
 use crate::engine::FitConfig;
-use crate::engine::american_config;
-use crate::engine::american_seed;
+use crate::engine::Pipeline;
 use crate::ir::contract::ResolvedQuoteSelection;
-use crate::parity::screen_american;
+use crate::parity::ParitySolver;
 use crate::pricing::black::black_price;
 use crate::support::error::Result;
 use crate::support::testing::CrrMarket as Market;
@@ -54,9 +53,10 @@ fn fit_american_spot(input: &OptionChain, cfg: &FitConfig) -> Result<Surface> {
 }
 
 fn fit_american_spot_with_passes(input: &OptionChain, cfg: &FitConfig) -> Result<(Surface, usize)> {
-    let american = american_config(cfg);
+    let pipeline = Pipeline::new(cfg);
+    let american = pipeline.american_config();
     let listed = input.prepare()?;
-    let screened = screen_american(&listed, &cfg.carry, cfg.quote_selection)?;
+    let screened = ParitySolver::new(&cfg.carry).screen_american(&listed, cfg.quote_selection)?;
     assert_eq!(listed.spec, ContractSpec::linear_spot(American));
     let rule = match cfg.quote_selection {
         QuoteSelection::ContractDefault | QuoteSelection::All => ResolvedQuoteSelection::All,
@@ -65,11 +65,10 @@ fn fit_american_spot_with_passes(input: &OptionChain, cfg: &FitConfig) -> Result
     let selection = vec![rule; listed.expiries.len()];
     let AmericanFit {
         surface, passes, ..
-    } = fit(
+    } = AmericanSolver::new(&american).fit(
         &listed,
         &screened.working,
-        american_seed(&screened),
-        &american,
+        pipeline.american_seed(&screened),
         &selection,
         None,
         CashPolicy::Joint,
