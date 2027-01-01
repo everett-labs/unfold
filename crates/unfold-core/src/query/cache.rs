@@ -19,10 +19,10 @@ use std::ops::Deref;
 use std::sync::OnceLock;
 
 use crate::ir::surface::SurfaceRef;
-use crate::pricing::american::Anchor;
-use crate::pricing::american::ExerciseGridMode;
-use crate::pricing::american::PricingSurface;
-use crate::pricing::american::TreeClocks;
+use crate::pricing::clock::Anchor;
+use crate::pricing::clock::ExerciseGridMode;
+use crate::pricing::clock::PricingSurface;
+use crate::pricing::clock::TreeClocks;
 use crate::support::numerics::Pchip;
 
 #[derive(Clone, Copy, Debug, Default)]

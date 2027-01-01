@@ -36,9 +36,6 @@ use crate::prepare::priors::prepare_rates;
 use crate::support::error::Result;
 use crate::support::error::ResultContextExt;
 use crate::support::error::UnfoldError;
-use crate::support::parallel::ScheduleOrder;
-use crate::support::parallel::available_workers;
-use crate::support::parallel::try_map_indices;
 
 // Keep both legs of executable carry pairs even for an OTM-only fit.
 pub(crate) fn is_selected(
@@ -67,23 +64,6 @@ pub(crate) fn selected_rows(
                 .map(move |r| is_selected(chain, r, forwards[j], selection))
         })
         .collect()
-}
-
-/// Expiries are independent until the joint solve. Schedule longer
-/// maturities first and restore input order, including the first error.
-pub(crate) fn map_expiries<T: Send>(
-    chain: &PreparedChain<'_>,
-    f: impl Fn(usize) -> Result<T> + Sync,
-) -> Result<Vec<T>> {
-    let n = chain.expiries.len();
-    try_map_indices(n, worker_count(chain, n), ScheduleOrder::Reverse, f)
-}
-
-pub(crate) fn worker_count(chain: &PreparedChain<'_>, n: usize) -> usize {
-    if n < 4 || !chain.spec.is_american() {
-        return 1;
-    }
-    available_workers(n)
 }
 
 impl OptionChain {

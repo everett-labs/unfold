@@ -54,21 +54,31 @@ use crate::ir::spline::ExpirySpline;
 use crate::ir::spline::SplineSolution;
 use crate::ir::spline::violations;
 use crate::ir::surface::SurfaceRef;
-use crate::prepare::map_expiries;
-use crate::prepare::worker_count;
-use crate::pricing::american::Anchor;
 use crate::pricing::american::TerminalPrices;
 use crate::pricing::black::implied_s_from_time_value;
 use crate::pricing::black::normalized_call_from_w;
 use crate::pricing::black::normalized_vega_sigma;
 use crate::pricing::calendar::CalendarPrice;
 use crate::pricing::calendar::CalendarPricers;
+use crate::pricing::clock::Anchor;
 use crate::support::error::Result;
 use crate::support::error::ResultContextExt;
 use crate::support::error::SolverStatus;
 use crate::support::error::UnfoldError;
 use crate::support::parallel::ScheduleOrder;
+use crate::support::parallel::available_workers;
 use crate::support::parallel::map_indices;
+use crate::support::parallel::try_map_indices;
+
+/// Expiries are independent until the joint solve. Schedule longer
+/// maturities first and restore input order, including the first error.
+pub(super) fn map_expiries<T: Send>(
+    chain: &PreparedChain<'_>,
+    f: impl Fn(usize) -> Result<T> + Sync,
+) -> Result<Vec<T>> {
+    let n = chain.expiries.len();
+    try_map_indices(n, worker_count(chain, n), ScheduleOrder::Reverse, f)
+}
 
 pub(super) fn spline_solution(
     curves: Vec<CallSpline>,
@@ -916,4 +926,11 @@ impl<'a> AnchorTarget<'a> {
         }
         (1.0 - self.alpha) * left + self.alpha * self.surface.curve(self.hi).call(x)
     }
+}
+
+fn worker_count(chain: &PreparedChain<'_>, n: usize) -> usize {
+    if n < 4 || !chain.spec.is_american() {
+        return 1;
+    }
+    available_workers(n)
 }

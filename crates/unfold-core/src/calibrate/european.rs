@@ -18,7 +18,7 @@ use crate::calibrate::candidate::Candidate;
 use crate::calibrate::probe::Probe;
 use crate::ir::contract::ResolvedQuoteSelection;
 use crate::ir::surface::FittedSurface;
-use crate::pricing::american::Anchor;
+use crate::pricing::clock::Anchor;
 use crate::support::error::Result;
 use crate::support::error::SolverStatus;
 

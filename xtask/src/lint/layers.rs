@@ -339,7 +339,7 @@ const LAYER_POLICIES: &[LayerPolicy] = &[
         module: "pricing",
         layer: "L2",
         allowed_internal: &[Module("support"), Module("ir"), Module("pricing")],
-        kind: Library(Ordered(&["black", "american", "calendar"])),
+        kind: Library(Ordered(&["black", "clock", "american", "calendar"])),
         forbidden_external: &["clarabel"],
     },
     LayerPolicy {
@@ -1262,7 +1262,7 @@ pub mod config {
                 "ir",
                 &["prices", "contract", "chain", "carry", "spline", "surface"][..],
             ),
-            ("pricing", &["black", "american", "calendar"][..]),
+            ("pricing", &["black", "clock", "american", "calendar"][..]),
         ] {
             for (i, src) in modules.iter().enumerate() {
                 for (j, dst) in modules.iter().enumerate() {

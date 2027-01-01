@@ -30,7 +30,6 @@ use serde::ser::Error;
 use crate::ir::carry::CarrySource;
 use crate::ir::chain::MAX_EXPIRIES;
 use crate::ir::chain::same_maturity;
-use crate::ir::chain::serialize_finite;
 use crate::ir::contract::ContractSpec;
 use crate::ir::contract::ExerciseStyle;
 use crate::ir::contract::PremiumStyle;
@@ -50,6 +49,7 @@ use crate::support::error::Result;
 use crate::support::error::UnfoldError;
 use crate::support::error::non_negative;
 use crate::support::error::positive;
+use crate::support::numerics::serialize_finite;
 
 pub(crate) fn export(surface: SurfaceRef<'_>, min_tree_steps: usize) -> SurfaceSnapshot {
     let carry = surface.carry();

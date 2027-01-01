@@ -21,9 +21,9 @@ use crate::ir::prices::NormalizedCall;
 use crate::ir::spline::CallSpline;
 use crate::ir::spline::SplineSolution;
 use crate::ir::surface::FittedSurface;
-use crate::pricing::american::ExerciseGridMode;
-use crate::pricing::american::PricingSurface;
-use crate::pricing::american::TreeClocks;
+use crate::pricing::clock::ExerciseGridMode;
+use crate::pricing::clock::PricingSurface;
+use crate::pricing::clock::TreeClocks;
 
 #[derive(Clone, Debug)]
 pub(crate) struct Candidate {

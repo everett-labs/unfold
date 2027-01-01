@@ -14,13 +14,15 @@
 
 //! External option chain inputs and their wire representation.
 
+use std::result;
+
 use serde::Deserialize;
+use serde::Deserializer;
 use serde::Serialize;
 
-use crate::ir::chain::deserialize_null_default;
-use crate::ir::chain::serialize_finite;
 use crate::ir::contract::ContractSpec;
 use crate::ir::contract::OptionKind;
+use crate::support::numerics::serialize_finite;
 
 /// One tenor point on an external risk-free zero-rate curve.
 ///
@@ -259,4 +261,12 @@ pub struct OptionChain {
     pub declared_dividends: Vec<DeclaredDividend>,
     /// One to 256 expiries with distinct maturities, separated by more than `1e-12` years.
     pub expiries: Vec<ExpiryQuotes>,
+}
+
+fn deserialize_null_default<'de, D, T>(deserializer: D) -> result::Result<T, D::Error>
+where
+    D: Deserializer<'de>,
+    T: Default + Deserialize<'de>,
+{
+    Ok(Option::<T>::deserialize(deserializer)?.unwrap_or_default())
 }

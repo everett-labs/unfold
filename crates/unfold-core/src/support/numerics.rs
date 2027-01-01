@@ -18,6 +18,11 @@
 use std::f64::consts::FRAC_1_SQRT_2;
 use std::f64::consts::LN_2;
 use std::f64::consts::PI;
+use std::result;
+
+use serde::Serialize;
+use serde::Serializer;
+use serde::ser::Error;
 
 /// Standard normal probability density function `phi(x)`.
 #[inline]
@@ -304,6 +309,19 @@ pub(crate) fn monotone_lerp(left_log: f64, right_log: f64, weight: f64) -> f64 {
     } else {
         value.max(right_log)
     }
+}
+
+// serde_json would encode NaN and infinity as null, indistinguishable from a missing quote.
+pub(crate) fn serialize_finite<T, S>(value: &T, serializer: S) -> result::Result<S::Ok, S::Error>
+where
+    T: Copy + Into<Option<f64>> + Serialize,
+    S: Serializer,
+{
+    if (*value).into().is_some_and(|x| !x.is_finite()) {
+        return Err(S::Error::custom("non-finite floating-point value"));
+    }
+
+    value.serialize(serializer)
 }
 
 const INV_SQRT_2PI: f64 = 0.3989422804014327; // 1 / sqrt(2 * pi)

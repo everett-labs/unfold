@@ -17,13 +17,6 @@
 mod delivery;
 
 use std::ops::Range;
-use std::result;
-
-use serde::Deserialize;
-use serde::Deserializer;
-use serde::Serialize;
-use serde::Serializer;
-use serde::ser::Error;
 
 use crate::ir::contract::ContractSpec;
 use crate::ir::contract::OptionKind;
@@ -256,28 +249,7 @@ pub(crate) const RATE_DEADBAND: f64 = 0.0025;
 /// Minimum allowed ex-dividend time in years, matching the tree cash-flow filter.
 pub(crate) const MIN_DIVIDEND_EX_TIME: f64 = 1e-9;
 
-// serde_json would encode NaN and infinity as null, indistinguishable from a missing quote.
-pub(crate) fn serialize_finite<T, S>(value: &T, serializer: S) -> result::Result<S::Ok, S::Error>
-where
-    T: Copy + Into<Option<f64>> + Serialize,
-    S: Serializer,
-{
-    if (*value).into().is_some_and(|x| !x.is_finite()) {
-        return Err(S::Error::custom("non-finite floating-point value"));
-    }
-
-    value.serialize(serializer)
-}
-
 // Duplicate detection and snapshot matching must use the same tolerance.
 pub(crate) fn same_maturity(a: f64, b: f64) -> bool {
     (a - b).abs() <= 1e-12
-}
-
-pub(crate) fn deserialize_null_default<'de, D, T>(deserializer: D) -> result::Result<T, D::Error>
-where
-    D: Deserializer<'de>,
-    T: Default + Deserialize<'de>,
-{
-    Ok(Option::<T>::deserialize(deserializer)?.unwrap_or_default())
 }

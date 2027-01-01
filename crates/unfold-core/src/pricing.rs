@@ -18,3 +18,4 @@
 pub(crate) mod american;
 pub(crate) mod black;
 pub(crate) mod calendar;
+pub(crate) mod clock;

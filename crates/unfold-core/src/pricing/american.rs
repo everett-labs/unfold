@@ -16,7 +16,6 @@
 //! The time grid, carry and cash dividends are shared by all strikes at an
 //! expiry. Roll back a European control alongside each American option.
 
-mod clock;
 mod grid;
 mod rollback;
 mod tangent;
@@ -37,22 +36,14 @@ use crate::ir::prices::ContractPrice;
 use crate::pricing::american::grid::Lattice;
 use crate::pricing::american::tangent::Tangent;
 use crate::pricing::american::tangent::trace_fits;
+use crate::pricing::clock::ExerciseGridMode;
+use crate::pricing::clock::PricingSurface;
 use crate::support::error::Result;
 use crate::support::error::UnfoldError;
 use crate::support::numerics::interp_clamped;
 use crate::support::numerics::interp_clamped_by;
 use crate::support::numerics::log_ratio;
 use crate::support::numerics::monotone_lerp;
-
-pub(crate) use crate::pricing::american::clock::Anchor;
-pub(crate) use crate::pricing::american::clock::ExerciseGridMode;
-pub(crate) use crate::pricing::american::clock::PricingSurface;
-pub(crate) use crate::pricing::american::clock::TreeClocks;
-pub(crate) use crate::pricing::american::clock::exercise_iv;
-pub(crate) use crate::pricing::american::clock::exercise_iv_status;
-pub(crate) use crate::pricing::american::clock::increasing_atm_variances;
-pub(crate) use crate::pricing::american::clock::iv_at_ratio;
-pub(crate) use crate::pricing::american::clock::variance_clock;
 
 #[derive(Clone, Copy)]
 pub(crate) struct ExercisePremium(f64);
