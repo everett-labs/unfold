@@ -313,7 +313,9 @@ fn coverage(target: TargetArg, badge: Option<PathBuf>) {
     report
         .arg("-instr-profile")
         .arg(profile)
-        .arg(Path::new(ROOT).join("crates/unfold-core/src"));
+        .arg(Path::new(ROOT).join("crates/unfold-core/src"))
+        .arg(Path::new(ROOT).join("crates/unfold-pricing/src"))
+        .arg(Path::new(ROOT).join("crates/unfold-math/src"));
     let output = stdout(&mut report);
     let (table, pct) = coverage_table(&output).expect("missing line coverage in llvm-cov report");
     println!("{table}");

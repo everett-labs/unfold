@@ -27,6 +27,7 @@ use std::ops::Bound::Unbounded;
 use std::ops::RangeBounds;
 
 use exn::bail;
+use unfold_math::scaled_product;
 
 use crate::contract::OptionKind;
 use crate::query::audit::resolve_density;
@@ -48,7 +49,6 @@ use crate::query::expiry::greeks::SurfaceGreeks;
 use crate::query::expiry::greeks::check_resolved;
 use crate::support::error::Result;
 use crate::support::error::UnfoldError;
-use crate::support::numerics::scaled_product;
 
 impl Ratio {
     const ZERO: Self = Self(0.);

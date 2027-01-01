@@ -49,6 +49,7 @@ use syn::spanned::Spanned;
 use crate::ROOT;
 use crate::lint::imports::ImportPaths;
 use crate::lint::layers::LayerBoundaries;
+use crate::lint::layers::enforces_layers;
 use crate::lint::layout::ItemLayout;
 use crate::lint::macros::ForbiddenMacros;
 use crate::lint::parameters::WideTupleParameters;
@@ -197,7 +198,7 @@ impl<'a> CrateScan<'a> {
                         self.crate_modules.insert(module_path.clone());
                     }
                     self.collect_modules(&file.items, &module_path);
-                    if self.crate_name == "unfold-core" {
+                    if enforces_layers(self.crate_name) {
                         collect_definitions(&file.items, &module_path, &mut self.definitions);
                     }
                 }

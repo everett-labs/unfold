@@ -15,12 +15,12 @@
 //! Build the recombining grid for S* = spot minus the value of remaining
 //! cash dividends. Restore those dividends whenever exercise is considered.
 
-use crate::pricing::american::CashDividend;
-use crate::pricing::american::DriftModel;
-use crate::pricing::american::ExerciseFloor;
-use crate::pricing::american::ExerciseTree;
-use crate::pricing::american::TreeInputs;
-use crate::pricing::american::TreeSchedule;
+use crate::american::CashDividend;
+use crate::american::DriftModel;
+use crate::american::ExerciseFloor;
+use crate::american::ExerciseTree;
+use crate::american::TreeInputs;
+use crate::american::TreeSchedule;
 
 // Shared bounds for the scalar grid and its tangent.
 pub(super) const MIN_STEP_DISCOUNT: f64 = 1e-6;
@@ -88,11 +88,11 @@ impl<'a> DriftModel<'a> {
 }
 
 impl TreeInputs<'_> {
-    pub(super) fn prepare(self) -> ExerciseTree {
+    pub fn prepare(self) -> ExerciseTree {
         self.build(false)
     }
 
-    pub(super) fn prepare_refined(self) -> ExerciseTree {
+    pub fn prepare_refined(self) -> ExerciseTree {
         self.build(true)
     }
 
@@ -132,7 +132,7 @@ impl TreeInputs<'_> {
                     .map(|v| t * (v / clock.total))
                     .collect(),
                 None => {
-                    let times = curve.times();
+                    let times = curve.times;
                     let last = times.partition_point(|&time| time < t);
                     times[1..last].to_vec()
                 }
@@ -257,7 +257,7 @@ impl TreeInputs<'_> {
             return Vec::new();
         };
         let clock = VarianceClock::usable(self.variance_clock);
-        let times = curve.times();
+        let times = curve.times;
         let first = times.partition_point(|&t| t <= start.time + EX_DATE_TOL);
         times
             .iter()
@@ -407,7 +407,7 @@ impl TreeInputs<'_> {
             }
             _ => 0.0,
         };
-        for &time in curve.times() {
+        for &time in curve.times {
             if !(time > EX_DATE_TOL && time < cutoff - EX_DATE_TOL) {
                 continue;
             }
@@ -538,6 +538,7 @@ impl<'a> VarianceClock<'a> {
     /// matching the log-linear carry interpolation at the resulting date.
     fn time(self, i: usize, n: usize) -> f64 {
         debug_assert!(i > 0 && i < n);
+
         let q = i as f64 / n as f64;
         let target = q * self.total;
         let left =

@@ -15,6 +15,7 @@
 //! Quote selection, smile core, and adaptive observation-uncertainty tests.
 
 use approx::assert_abs_diff_eq;
+use unfold_pricing::black::normalized_call_from_w;
 
 use super::*;
 use crate::ContractSpec;
@@ -29,7 +30,6 @@ use crate::PremiumStyle::Upfront;
 use crate::Quote;
 use crate::parity::CarryConfig;
 use crate::parity::ParitySolver;
-use crate::pricing::black::normalized_call_from_w;
 use crate::unfold;
 
 fn prepare_european_obs(chain: &OptionChain) -> Result<(Carry, Vec<ExpiryObservations>)> {

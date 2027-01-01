@@ -15,6 +15,8 @@
 //! Inverse premiums satisfy C - P = 1 - K/F. In θ = 1/F each two-sided
 //! pair gives a linear interval, and no discount factor needs to be fitted.
 
+use unfold_math::median;
+
 use crate::ir::carry::Carry;
 use crate::ir::carry::CarrySource;
 use crate::ir::chain::PreparedChain;
@@ -23,7 +25,6 @@ use crate::parity::pairs::PriceDifference;
 use crate::pricing::carry::ForwardCurve;
 use crate::pricing::carry::fill_missing_forwards;
 use crate::support::error::Result;
-use crate::support::numerics::median;
 
 pub(super) fn estimate(
     chain: &PreparedChain<'_>,

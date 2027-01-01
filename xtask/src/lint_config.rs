@@ -12,9 +12,8 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//! Verifies that standalone binding crates stay aligned with the root
-//! workspace's `Cargo.toml` lint tables and `unfold-core`'s crate-level
-//! `#![cfg_attr(not(test), deny(...))]` production guards.
+//! Verify standalone binding lint tables against the workspace and check
+//! crate-level guards in libraries and bindings against `unfold-core`.
 
 use std::collections::BTreeMap;
 use std::collections::BTreeSet;
@@ -86,7 +85,7 @@ fn rust_delta(binding: &str) -> TableDelta {
 }
 
 fn collect_errors(root: &Path, errors: &mut Vec<String>) -> io::Result<()> {
-    let bindings = discover_bindings(root)?;
+    let bindings = discover_crates(&root.join("bindings"))?;
     if bindings.is_empty() {
         errors.push("bindings/: no binding crates with Cargo.toml found".to_owned());
         return Ok(());
@@ -96,7 +95,7 @@ fn collect_errors(root: &Path, errors: &mut Vec<String>) -> io::Result<()> {
     let core_lib = fs::read_to_string(root.join(CORE_LIB))?;
 
     let mut binding_manifests = Vec::with_capacity(bindings.len());
-    let mut binding_libs = Vec::with_capacity(bindings.len());
+    let mut libs = Vec::new();
     for name in &bindings {
         let manifest_rel = format!("bindings/{name}/Cargo.toml");
         binding_manifests.push((
@@ -107,20 +106,28 @@ fn collect_errors(root: &Path, errors: &mut Vec<String>) -> io::Result<()> {
         let lib_rel = format!("bindings/{name}/src/lib.rs");
         let lib_path = root.join(&lib_rel);
         if lib_path.is_file() {
-            binding_libs.push((lib_rel, fs::read_to_string(lib_path)?));
+            libs.push((lib_rel, fs::read_to_string(lib_path)?));
         } else {
             errors.push(format!("{lib_rel}: missing crate root"));
         }
     }
 
+    for name in discover_crates(&root.join("crates"))? {
+        let lib_rel = format!("crates/{name}/src/lib.rs");
+        let lib_path = root.join(&lib_rel);
+        if lib_rel != CORE_LIB && lib_path.is_file() {
+            libs.push((lib_rel, fs::read_to_string(lib_path)?));
+        }
+    }
+
     check_manifest_sync(&root_manifest, &binding_manifests, errors);
-    check_crate_guard_sync(&core_lib, &binding_libs, errors);
+    check_crate_guard_sync(&core_lib, &libs, errors);
     Ok(())
 }
 
-fn discover_bindings(root: &Path) -> io::Result<Vec<String>> {
+fn discover_crates(dir: &Path) -> io::Result<Vec<String>> {
     let mut names = Vec::new();
-    for entry in fs::read_dir(root.join("bindings"))? {
+    for entry in fs::read_dir(dir)? {
         let entry = entry?;
         let path = entry.path();
         if path.is_dir() && path.join("Cargo.toml").is_file() {
@@ -393,12 +400,8 @@ fn brace_balance(text: &str) -> isize {
     depth
 }
 
-fn check_crate_guard_sync(
-    core_lib: &str,
-    binding_libs: &[(String, String)],
-    errors: &mut Vec<String>,
-) {
-    let Some(expected) = extract_not_test_denies(CORE_LIB, core_lib, errors) else {
+fn check_crate_guard_sync(core_lib: &str, libs: &[(String, String)], errors: &mut Vec<String>) {
+    let Some(expected) = production_guards(CORE_LIB, core_lib, errors) else {
         return;
     };
     if expected.is_empty() {
@@ -407,8 +410,8 @@ fn check_crate_guard_sync(
         ));
         return;
     }
-    for (path, source) in binding_libs {
-        let Some(actual) = extract_not_test_denies(path, source, errors) else {
+    for (path, source) in libs {
+        let Some(actual) = production_guards(path, source, errors) else {
             continue;
         };
         for lint in expected.difference(&actual) {
@@ -424,7 +427,7 @@ fn check_crate_guard_sync(
     }
 }
 
-fn extract_not_test_denies(
+fn production_guards(
     path: &str,
     source: &str,
     errors: &mut Vec<String>,
@@ -437,8 +440,16 @@ fn extract_not_test_denies(
         }
     };
     let mut denies = BTreeSet::new();
+    let mut unconditional = BTreeSet::new();
     for attr in &file.attrs {
-        if !matches!(attr.style, AttrStyle::Inner(_)) || !attr.path().is_ident("cfg_attr") {
+        if !matches!(attr.style, AttrStyle::Inner(_)) {
+            continue;
+        }
+        if attr.path().is_ident("deny") {
+            collect_denies(&attr.meta, path, &mut unconditional, errors)?;
+            continue;
+        }
+        if !attr.path().is_ident("cfg_attr") {
             continue;
         }
         let Ok(nested) = attr.parse_args_with(Punctuated::<Meta, Token![,]>::parse_terminated)
@@ -450,31 +461,46 @@ fn extract_not_test_denies(
             continue;
         }
         for meta in iter {
-            let Meta::List(list) = meta else {
-                continue;
-            };
-            if !list.path.is_ident("deny") {
-                continue;
-            }
-            let Ok(lints) = list.parse_args_with(Punctuated::<Meta, Token![,]>::parse_terminated)
-            else {
-                errors.push(format!("{path}: failed to parse `deny(...)` lint list"));
-                return None;
-            };
-            for lint in lints {
-                if let Meta::Path(lint_path) = lint {
-                    let canonical = lint_path
-                        .segments
-                        .iter()
-                        .map(|seg| seg.ident.to_string())
-                        .collect::<Vec<_>>()
-                        .join("::");
-                    denies.insert(canonical);
-                }
-            }
+            collect_denies(meta, path, &mut denies, errors)?;
         }
     }
+    // Standalone bindings enforce this lint in their manifests instead.
+    if path.starts_with("crates/") && !unconditional.contains("clippy::tests_outside_test_module") {
+        errors.push(format!(
+            "{path}: missing `#![deny(clippy::tests_outside_test_module)]`"
+        ));
+    }
     Some(denies)
+}
+
+fn collect_denies(
+    meta: &Meta,
+    path: &str,
+    denies: &mut BTreeSet<String>,
+    errors: &mut Vec<String>,
+) -> Option<()> {
+    let Meta::List(list) = meta else {
+        return Some(());
+    };
+    if !list.path.is_ident("deny") {
+        return Some(());
+    }
+    let Ok(lints) = list.parse_args_with(Punctuated::<Meta, Token![,]>::parse_terminated) else {
+        errors.push(format!("{path}: failed to parse `deny(...)` lint list"));
+        return None;
+    };
+    for lint in lints {
+        if let Meta::Path(lint_path) = lint {
+            let canonical = lint_path
+                .segments
+                .iter()
+                .map(|seg| seg.ident.to_string())
+                .collect::<Vec<_>>()
+                .join("::");
+            denies.insert(canonical);
+        }
+    }
+    Some(())
 }
 
 fn is_not_test(meta: &Meta) -> bool {
@@ -638,12 +664,40 @@ tests_outside_test_module = "deny"
     }
 
     #[test]
+    fn kernel_crates_require_both_production_and_test_module_guards() {
+        let production = "#![cfg_attr(not(test), deny(clippy::panic))]";
+        let tests = "#![deny(clippy::tests_outside_test_module)]";
+        let core = format!("{production}\n{tests}");
+        for path in [
+            "crates/unfold-math/src/lib.rs",
+            "crates/unfold-pricing/src/lib.rs",
+        ] {
+            for (source, missing) in [
+                (production, "tests_outside_test_module"),
+                (tests, "clippy::panic"),
+            ] {
+                let mut errors = Vec::new();
+                check_crate_guard_sync(&core, &[(path.into(), source.into())], &mut errors);
+                assert!(
+                    matches!(&errors[..], [error] if error.starts_with(path) && error.contains(missing)),
+                    "{errors:?}"
+                );
+            }
+
+            let mut errors = Vec::new();
+            check_crate_guard_sync(&core, &[(path.into(), core.clone())], &mut errors);
+            assert!(errors.is_empty(), "{errors:?}");
+        }
+    }
+
+    #[test]
     fn crate_guard_sync_accepts_split_attributes_and_flags_drift() {
         let core = r#"
 #![cfg_attr(
     not(test),
     deny(clippy::panic, clippy::unwrap_used)
 )]
+#![deny(clippy::tests_outside_test_module)]
 "#;
         let split_ok = r#"
 #![cfg_attr(not(test), deny(clippy::unwrap_used))]

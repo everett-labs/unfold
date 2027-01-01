@@ -54,7 +54,7 @@ use crate::lint::FileContext;
 use crate::lint::Rule;
 use crate::lint::SourceScope;
 use crate::lint::flatten_use_tree;
-use crate::lint::layers::TARGET_CRATE;
+use crate::lint::layers::enforces_layers;
 use crate::lint::layers::is_crate_visibility;
 use crate::lint::layers::is_facade;
 use crate::lint::tokens::normalize_ident;
@@ -118,10 +118,9 @@ impl Rule for VisibilityHygiene {
                 }
             }
         }
-        if ctx.crate_name != TARGET_CRATE
-            || ctx.in_block
+        if ctx.in_block
             || ctx.module_path.len() < 2
-            || !is_facade(&ctx.module_path[0])
+            || !is_facade(ctx.crate_name, &ctx.module_path[0])
         {
             return;
         }
@@ -222,7 +221,7 @@ impl VisibilityIndex {
     }
 
     pub(super) fn collect(&mut self, crate_name: &str, items: &[Item], module: &[String]) {
-        let facade = crate_name == TARGET_CRATE && matches!(module, [name] if is_facade(name));
+        let facade = matches!(module, [name] if is_facade(crate_name, name));
         let mut values = BTreeSet::new();
         for item in items {
             match item {
@@ -418,7 +417,7 @@ fn local_path(module: &[String], path: &[String]) -> Vec<String> {
 }
 
 fn cross_module(ctx: &FileContext<'_>) -> bool {
-    ctx.crate_name == TARGET_CRATE
+    enforces_layers(ctx.crate_name)
         && ctx.crate_modules.len() > 1
         && !ctx
             .visibility

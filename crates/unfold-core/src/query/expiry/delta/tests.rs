@@ -13,6 +13,10 @@
 // limitations under the License.
 
 use approx::assert_abs_diff_eq;
+use unfold_math::norm_cdf;
+use unfold_math::norm_cdf_inv;
+use unfold_math::norm_pdf;
+use unfold_pricing::black;
 
 use crate::OptionKind;
 use crate::OptionKind::Call;
@@ -20,7 +24,6 @@ use crate::OptionKind::Put;
 use crate::Result;
 use crate::Surface;
 use crate::ir::spline::CallSpline;
-use crate::pricing::black;
 use crate::query::expiry::Mixture;
 use crate::query::expiry::Source;
 use crate::query::expiry::delta::Candidate;
@@ -35,9 +38,6 @@ use crate::query::expiry::delta::stationary_cuts;
 use crate::query::expiry::delta::violates_slope_bounds;
 use crate::query::expiry::interpolate_expiry;
 use crate::query::expiry::listed_expiry;
-use crate::support::numerics::norm_cdf;
-use crate::support::numerics::norm_cdf_inv;
-use crate::support::numerics::norm_pdf;
 use crate::support::testing::load_fixture;
 
 fn test_surface(curve: CallSpline) -> Surface {
@@ -72,7 +72,7 @@ fn blended_wing_keeps_the_strict_put_next_to_the_join() -> Result<()> {
     let x = k / e.forward();
     assert!(x < 0.25);
     let vol = e.iv(k)?.unwrap();
-    let d = black::black_forward_delta(Put, x, vol * e.maturity().sqrt());
+    let d = black::black_forward_delta(Put.pricing(), x, vol * e.maturity().sqrt());
     let z = fixed_d1(Put, d, 1.)?.unwrap();
     let query = Query { source, z };
     // Both ratios round to the same intrinsic. Clamping first inflates the wing limit.
@@ -103,7 +103,7 @@ fn candidate_search_finds_all_three_crossings_including_the_decreasing_one() -> 
         let x = log_ratio(z, s).exp();
         assert!((x - expected).abs() < 1e-10);
         let iv = e.iv(x * e.forward())?.unwrap();
-        let delta = black::black_forward_delta(Call, x, iv * e.maturity().sqrt());
+        let delta = black::black_forward_delta(Call.pricing(), x, iv * e.maturity().sqrt());
         assert!((delta - 1.32e-4).abs() < 1e-12);
     }
     Ok(())
@@ -277,7 +277,7 @@ fn mixed_spans_find_three_crossings_on_each_side_of_the_short_spline() -> Result
                 "{kind:?}: {x}"
             );
             let s = black::implied_s_from_time_value(x, query.price(x)?);
-            let d = black::black_forward_delta(kind, x, s);
+            let d = black::black_forward_delta(kind.pricing(), x, s);
             assert_abs_diff_eq!(d.abs(), norm_cdf(-4.), epsilon = 1e-12);
         }
     }
@@ -341,7 +341,7 @@ fn inner_wings_create_crossings_even_with_bounded_outer_slopes() -> Result<()> {
                 .find(|&x| a < x && x < b)
                 .unwrap_or_else(|| panic!("missing crossing for {kind:?} in {pair:?}"));
             let s = black::implied_s_from_time_value(x, query.price(x)?);
-            let delta = black::black_forward_delta(kind, x, s);
+            let delta = black::black_forward_delta(kind.pricing(), x, s);
             assert_abs_diff_eq!(delta.abs(), norm_cdf(-z.abs()), epsilon = 1e-12);
         }
     }
@@ -372,7 +372,7 @@ fn nested_wing_limits_recover_strikes_adjacent_to_all_four_joins() -> Result<()>
         let tv = e.european_price(kind, k)? / e.prepaid_forward().unwrap();
         assert_abs_diff_eq!(mix.wing_limit(j), tv, epsilon = 1e-14);
         let s = e.iv(k)?.unwrap() * e.maturity().sqrt();
-        let d = black::black_forward_delta(kind, x, s);
+        let d = black::black_forward_delta(kind.pricing(), x, s);
         assert_abs_diff_eq!(
             e.strike_for_delta(kind, d)?.unwrap() / e.forward(),
             x,

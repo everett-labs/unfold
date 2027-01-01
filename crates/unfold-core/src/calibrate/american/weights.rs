@@ -14,6 +14,10 @@
 
 use std::ops::Range;
 
+use unfold_math::median;
+use unfold_pricing::black::normalized_vega_sigma;
+use unfold_pricing::black::total_variance;
+
 use crate::book::Contrast;
 use crate::calibrate::SplineConfig;
 use crate::calibrate::basis::Basis;
@@ -35,12 +39,9 @@ use crate::ir::carry::Carry;
 use crate::ir::chain::PreparedChain;
 use crate::ir::chain::RawPrice;
 use crate::ir::chain::Row;
-use crate::pricing::black::normalized_vega_sigma;
-use crate::pricing::black::total_variance;
 use crate::pricing::clock::exercise_iv_status;
 use crate::pricing::pricer::ContractPricer;
 use crate::support::error::Result;
-use crate::support::numerics::median;
 
 // Effective precision before the first tree is available. A pair
 // contributes continuously, including fractional information from wide books.

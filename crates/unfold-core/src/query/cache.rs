@@ -18,12 +18,13 @@ use std::fmt;
 use std::ops::Deref;
 use std::sync::OnceLock;
 
+use unfold_math::Pchip;
+
 use crate::ir::surface::SurfaceRef;
 use crate::pricing::clock::Anchor;
 use crate::pricing::clock::ExerciseGridMode;
 use crate::pricing::clock::PricingSurface;
 use crate::pricing::clock::TreeClocks;
-use crate::support::numerics::Pchip;
 
 #[derive(Clone, Copy, Debug, Default)]
 pub(super) struct Tails {

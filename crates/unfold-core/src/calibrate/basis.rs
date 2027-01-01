@@ -16,6 +16,8 @@
 
 use std::f64::consts::PI;
 
+use unfold_math::smoothstep;
+
 use crate::calibrate::grid::tail_elasticity;
 use crate::calibrate::qp::COEFFICIENT_LIMIT;
 use crate::calibrate::qp::Qp;
@@ -23,7 +25,6 @@ use crate::calibrate::qp::Row;
 use crate::calibrate::quotes::LocalWidth;
 use crate::ir::spline::Axis;
 use crate::ir::spline::CallSpline;
-use crate::support::numerics::smoothstep;
 
 #[derive(Clone, Copy)]
 pub(super) struct WingGuide {

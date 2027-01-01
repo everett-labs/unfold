@@ -47,7 +47,7 @@ use crate::support::error::Result;
 use crate::support::error::UnfoldError;
 use crate::support::error::non_negative;
 use crate::support::error::positive;
-use crate::support::numerics::serialize_finite;
+use crate::support::serialization::serialize_finite;
 
 /// Versioned fitted surface without derived values or query caches.
 /// Deserialization checks syntax and domain types such as [`ContractSpec`],

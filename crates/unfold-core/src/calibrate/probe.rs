@@ -20,6 +20,9 @@ use std::collections::HashSet;
 use std::collections::btree_map::Entry;
 
 use exn::bail;
+use unfold_pricing::black::implied_s_from_time_value;
+use unfold_pricing::black::normalized_call_from_w;
+use unfold_pricing::black::normalized_vega_sigma;
 
 use crate::calibrate::SplineConfig;
 use crate::calibrate::american::Step;
@@ -52,9 +55,6 @@ use crate::ir::chain::PreparedChain;
 use crate::ir::spline::CallSpline;
 use crate::ir::spline::ExpirySpline;
 use crate::ir::surface::SurfaceRef;
-use crate::pricing::black::implied_s_from_time_value;
-use crate::pricing::black::normalized_call_from_w;
-use crate::pricing::black::normalized_vega_sigma;
 use crate::pricing::calendar::CalendarPrice;
 use crate::pricing::calendar::CalendarPricers;
 use crate::pricing::calendar::violations;

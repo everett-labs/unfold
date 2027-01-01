@@ -20,25 +20,25 @@ use std::f64::consts::PI;
 use std::result;
 
 use exn::bail;
+use unfold_math::erfcx;
+use unfold_math::norm_cdf_inv;
+use unfold_math::norm_pdf;
+use unfold_pricing::black::black_forward_delta;
+use unfold_pricing::black::black_otm_price_at_fixed_d1;
 
 use crate::contract::DeltaBasis;
 use crate::contract::OptionKind;
 use crate::contract::OptionKind::Call;
 use crate::ir::spline::CallSpline;
-use crate::pricing::black::black_forward_delta;
-use crate::pricing::black::black_otm_price_at_fixed_d1;
 use crate::pricing::shape::interior_piece;
-use crate::query::cache::QuerySurface;
 use crate::query::expiry::Mixture;
 use crate::query::expiry::Ratio;
 use crate::query::expiry::Source;
 use crate::support::error::Result;
 use crate::support::error::UnfoldError;
-use crate::support::error::positive;
-use crate::support::numerics::erfcx;
-use crate::support::numerics::norm_cdf_inv;
-use crate::support::numerics::norm_pdf;
 
+/// Find a strike matching the target under the specified basis, then verify
+/// the signed delta with the strict IV at the representable strike.
 pub(super) fn resolve(
     source: Source<'_>,
     maturity: f64,
@@ -73,7 +73,7 @@ pub(super) fn resolve(
         let err = (p.delta - target).abs();
         (err.max(floor), distance, err)
     };
-    let delta_at = |k: f64, iv: f64| m * black_forward_delta(kind, k / f, iv * sqrt_t);
+    let delta_at = |k: f64, iv: f64| m * black_forward_delta(kind.pricing(), k / f, iv * sqrt_t);
     let mut failed = false;
     let mut verify = |Candidate(s_lo, s_hi, join, upward_jump)| -> Result<Option<DeltaPoint>> {
         let [a, b] = [s_lo, s_hi].map(|s| log_ratio(z, s).exp());
@@ -169,29 +169,6 @@ pub struct DeltaPoint {
     pub iv: f64,
     /// Achieved signed Black delta recomputed at `(strike, iv)` under `basis`.
     pub delta: f64,
-}
-
-pub(super) fn multiplier(
-    basis: DeltaBasis,
-    surface: QuerySurface<'_>,
-    discount: Option<f64>,
-    prepaid: Option<f64>,
-) -> Result<f64> {
-    let spec = surface.carry.spec;
-    let spot = surface.carry.spot;
-    let m = match basis {
-        DeltaBasis::Forward => Some(1.),
-        DeltaBasis::DiscountedForward if spec.is_inverse() => None,
-        DeltaBasis::DiscountedForward if spec.is_futures_style_margin() => Some(1.),
-        DeltaBasis::DiscountedForward => discount,
-        DeltaBasis::Spot if spec.is_inverse() || spec.is_futures() => None,
-        DeltaBasis::Spot => prepaid.zip(spot).map(|(a, s)| a / s),
-    };
-    let Some(m) = m else {
-        bail!(UnfoldError::invalid_input("unsupported delta basis"));
-    };
-    positive("delta multiplier", m)?;
-    Ok(m)
 }
 
 impl<'a> Mixture<'a> {

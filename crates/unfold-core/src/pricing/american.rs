@@ -12,32 +12,32 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//! Estimate the early exercise premium with a binomial Black–Scholes tree.
-//! The time grid, carry and cash dividends are shared by all strikes at an
-//! expiry. Roll back a European control alongside each American option.
-
-mod grid;
-mod rollback;
-mod tangent;
+//! Translate fitted carry, delivery groups and volatility clocks into exercise trees.
 
 use exn::bail;
+use unfold_math::log_ratio;
+use unfold_pricing::american::CashDividend;
+use unfold_pricing::american::DriftModel;
+use unfold_pricing::american::ExerciseFloor;
+use unfold_pricing::american::ExerciseTree;
+use unfold_pricing::american::TreeInputs;
+use unfold_pricing::american::TreeSchedule;
+use unfold_pricing::american::spot_tree_steps;
+use unfold_pricing::american::tangent::DividendSpec;
+use unfold_pricing::american::tangent::SpotKnot;
+use unfold_pricing::american::tangent::Tangent as KernelTangent;
+use unfold_pricing::american::tangent::TangentPrice;
+use unfold_pricing::american::tangent::trace_fits;
 
 use crate::contract::OptionKind;
 use crate::ir::carry::Carry;
 use crate::ir::carry::DividendSchedule;
 use crate::ir::carry::ImpliedDividend;
 use crate::ir::chain::DeliveryGroup;
-use crate::pricing::american::grid::Lattice;
-use crate::pricing::american::tangent::Tangent;
-use crate::pricing::american::tangent::trace_fits;
 use crate::pricing::clock::ExerciseGridMode;
 use crate::pricing::clock::PricingSurface;
 use crate::support::error::Result;
 use crate::support::error::UnfoldError;
-use crate::support::numerics::interp_clamped;
-use crate::support::numerics::interp_clamped_by;
-use crate::support::numerics::log_ratio;
-use crate::support::numerics::monotone_lerp;
 
 /// Minimum allowed ex-dividend time in years, matching the tree cash-flow filter.
 pub(crate) const MIN_DIVIDEND_EX_TIME: f64 = 1e-9;
@@ -93,7 +93,7 @@ impl<'a> TreeMarket<'a> {
         let carry = surface.carry;
         let group = carry.calendar.group_of(j);
         let schedule = DeliverySchedule::new(carry, group, surface.delivery_tree_times(group.id()));
-        ExerciseTree::build(
+        build_tree(
             carry,
             j,
             &schedule,
@@ -110,11 +110,11 @@ impl<'a> TreeMarket<'a> {
 
     // Calibration uses the same grid here and in tangent_for_expiry.
     fn for_expiry(&self, j: usize, min_steps: usize) -> ExerciseTree {
-        ExerciseTree::from_carry(
+        from_carry(
             self.carry,
             j,
             self.schedule(j),
-            self.variance_clock(j),
+            self.volatility.atm_var_schedule(j),
             min_steps,
         )
     }
@@ -122,119 +122,6 @@ impl<'a> TreeMarket<'a> {
     fn schedule(&self, j: usize) -> &DeliverySchedule<'_> {
         &self.schedules[self.carry.calendar.group_of(j).id().index()]
     }
-
-    fn variance_clock(&self, j: usize) -> Option<(&[f64], &[f64])> {
-        self.volatility.atm_var_schedule(j)
-    }
-}
-
-impl ExerciseTree {
-    pub(crate) fn continuous_spot(
-        spot: f64,
-        forward: f64,
-        maturity: f64,
-        rate: f64,
-        steps: usize,
-    ) -> Self {
-        TreeInputs {
-            underlying: spot,
-            forward,
-            maturity,
-            rate,
-            yield_rate: rate - (forward / spot).ln() / maturity,
-            dividends: Vec::new(),
-            drift: DriftModel::ContinuousSpot,
-            variance_clock: None,
-            steps: spot_tree_steps(steps, maturity),
-        }
-        .prepare()
-    }
-
-    pub(crate) fn exercise_floor(&self, kind: OptionKind, strike: f64) -> f64 {
-        self.floor.value(kind, strike)
-    }
-
-    pub(crate) fn exercise_premium(&self, kind: OptionKind, strike: f64, sigma: f64) -> f64 {
-        self.price(kind, strike, sigma).premium().value()
-    }
-
-    fn from_carry(
-        carry: &Carry,
-        j: usize,
-        schedule: &DeliverySchedule<'_>,
-        variance_clock: Option<(&[f64], &[f64])>,
-        min_steps: usize,
-    ) -> Self {
-        Self::build(
-            carry,
-            j,
-            schedule,
-            variance_clock,
-            min_steps,
-            ExerciseGridMode::Uniform,
-        )
-    }
-
-    fn build(
-        carry: &Carry,
-        j: usize,
-        schedule: &DeliverySchedule<'_>,
-        variance_clock: Option<(&[f64], &[f64])>,
-        min_steps: usize,
-        mode: ExerciseGridMode,
-    ) -> Self {
-        let maturity = carry.times[j];
-        let rate = carry.r[j];
-        let forward = carry.f[j];
-        let inputs = match schedule {
-            DeliverySchedule::Spot(curve) => {
-                let (yield_rate, dividends) = tree_dividends(carry, j);
-                TreeInputs {
-                    underlying: carry.s0,
-                    forward,
-                    maturity,
-                    rate,
-                    yield_rate,
-                    dividends,
-                    drift: DriftModel::Spot(curve),
-                    variance_clock,
-                    steps: spot_tree_steps(min_steps, maturity),
-                }
-            }
-            DeliverySchedule::Futures(curve) => TreeInputs {
-                underlying: forward,
-                forward,
-                maturity,
-                rate,
-                yield_rate: rate,
-                dividends: Vec::new(),
-                drift: DriftModel::Futures {
-                    discount_schedule: curve.as_ref(),
-                },
-                variance_clock,
-                steps: min_steps,
-            },
-        };
-        ExerciseTree {
-            floor: ExerciseFloor::new(carry, j),
-            ..if mode == ExerciseGridMode::Refined {
-                inputs.prepare_refined()
-            } else {
-                inputs.prepare()
-            }
-        }
-    }
-}
-
-/// Strike-independent data for one expiry and one choice of tree size.
-pub(crate) struct ExerciseTree {
-    floor: ExerciseFloor,
-    forward: f64,
-    maturity: f64,
-    discount: f64,
-    // Time accumulated on the target expiry's variance clock at each earlier futures expiry.
-    earlier_variance_times: Vec<f64>,
-    lattice: Option<Lattice>,
 }
 
 /// Reuse the same exercise dates across quotes without building a lattice.
@@ -242,122 +129,157 @@ pub(crate) fn exercise_floor_for_expiry(
     carry: &Carry,
     j: usize,
 ) -> impl Fn(OptionKind, f64) -> f64 {
-    let floor = ExerciseFloor::new(carry, j);
-    move |kind, strike| floor.value(kind, strike)
+    let floor = exercise_floor(carry, j);
+    move |kind, strike| floor.value(kind.pricing(), strike)
 }
 
-/// Exercise today or at any earlier listed maturity, independent of volatility.
-struct ExerciseFloor {
-    underlying: f64,
-    earlier: Vec<(f64, f64)>,
-}
+/// Map failures to reserve the adjoint trace to the solver's error category.
+pub(crate) struct Tangent(KernelTangent);
 
-impl ExerciseFloor {
-    fn new(carry: &Carry, j: usize) -> Self {
-        if carry.spec.is_futures() {
-            let group = carry.calendar.group_of(j);
-            if !group.shares_futures_tree(carry.spec) {
-                return Self::immediate(carry.f[j]);
-            }
-            return Self {
-                underlying: carry.f[j],
-                earlier: group
-                    .expiries()
-                    .iter()
-                    .take_while(|&&i| i < j)
-                    .map(|&i| (carry.f[i], carry.d[i]))
-                    .collect(),
-            };
-        }
-        Self {
-            underlying: carry.s0,
-            earlier: carry.f[..j]
-                .iter()
-                .copied()
-                .zip(carry.d[..j].iter().copied())
-                .collect(),
-        }
+impl Tangent {
+    pub(crate) fn tree(&self) -> &ExerciseTree {
+        &self.0.tree
     }
 
-    fn immediate(underlying: f64) -> Self {
-        Self {
-            underlying,
-            earlier: Vec::new(),
-        }
-    }
-
-    // A variance-spaced tree can skip an earlier maturity where carry
-    // changes direction. Exercising only on that date is admissible.
-    // Convexity bounds its discounted payoff from below even without
-    // knowing the distribution at that date.
-    fn value(&self, kind: OptionKind, strike: f64) -> f64 {
-        self.maximum(kind, strike).0
-    }
-
-    fn maximum(&self, kind: OptionKind, strike: f64) -> (f64, Option<usize>) {
-        let mut value = kind.intrinsic(self.underlying, strike);
-        let mut source = None;
-        for (i, &(forward, discount)) in self.earlier.iter().enumerate() {
-            let exercise = discount * kind.intrinsic(forward, strike);
-            if exercise > value {
-                value = exercise;
-                source = Some(i);
-            }
-        }
-        (value, source)
-    }
-}
-
-#[derive(Clone, Copy)]
-struct ExercisePremium(f64);
-
-impl ExercisePremium {
-    fn value(self) -> f64 {
+    pub(crate) fn price(
+        &self,
+        kind: OptionKind,
+        strike: f64,
+        sigma: f64,
+        european: f64,
+    ) -> Result<TangentPrice> {
         self.0
-    }
-}
-
-#[derive(Debug, PartialEq)]
-struct CashDividend<T = f64> {
-    time: f64,
-    amount: T,
-}
-
-struct TreeSchedule<'a> {
-    times: &'a [f64],
-    spot: f64,
-    max_prepaid: f64,
-    log_discounts: Vec<f64>,
-    log_prepaid: Vec<f64>,
-}
-
-impl<'a> TreeSchedule<'a> {
-    fn discount(&self, time: f64) -> f64 {
-        interp_clamped_by(time, self.times, &self.log_discounts, monotone_lerp).exp()
+            .price(kind.pricing(), strike, sigma, european)
+            .map_err(|_| UnfoldError::solver_failure("American adjoint trace too large").into())
     }
 
-    fn prepaid_with_dividends(&self, time: f64) -> f64 {
-        let log_ratio = interp_clamped(time, self.times, &self.log_prepaid);
-        let ratio = log_ratio.exp();
-        let price = if ratio.is_finite() {
-            self.spot * ratio
-        } else {
-            // Even the largest finite price divided by the smallest positive
-            // spot fits in three factors when multiplied from spot.
-            let factor = (log_ratio / 3.).exp();
-            self.spot * factor * factor * factor
-        };
-        // Log-linear interpolation cannot exceed the largest knot, but
-        // rounding the reconstructed price near f64::MAX can overflow.
-        if price > self.max_prepaid {
-            self.max_prepaid
-        } else {
-            price
+    fn from_carry(
+        carry: &Carry,
+        expiry: usize,
+        schedule: &DeliverySchedule<'_>,
+        tree: ExerciseTree,
+    ) -> Self {
+        match schedule {
+            DeliverySchedule::Spot(schedule) => {
+                let published = carry.dividend_pv_steps().unwrap_or(&[]);
+                // A rounded grid endpoint can reach the next knot.
+                let knots = (0..(expiry + 2).min(carry.times.len()))
+                    .map(|k| SpotKnot {
+                        discount: carry.d[k],
+                        forward: carry.f[k],
+                        unfloored_prepaid: unfloored_prepaid(carry, k),
+                        published: published.get(k).is_some_and(|&pv| pv > 0.),
+                    })
+                    .collect();
+                let events = carry.dividends().unwrap_or_default();
+                let dividends =
+                    cash_events_before(events, carry.times[expiry]).map(|event| DividendSpec {
+                        time: event.estimated_time,
+                        cash: event.estimated_cash,
+                        latest: event.latest,
+                    });
+                Self(KernelTangent::spot(
+                    tree, expiry, schedule, knots, dividends,
+                ))
+            }
+            DeliverySchedule::Futures(curve) => Self(KernelTangent::futures(
+                tree,
+                curve.as_ref(),
+                carry.d[expiry],
+            )),
         }
     }
+}
 
-    fn times(&self) -> &'a [f64] {
-        self.times
+fn from_carry(
+    carry: &Carry,
+    j: usize,
+    schedule: &DeliverySchedule<'_>,
+    variance_clock: Option<(&[f64], &[f64])>,
+    min_steps: usize,
+) -> ExerciseTree {
+    build_tree(
+        carry,
+        j,
+        schedule,
+        variance_clock,
+        min_steps,
+        ExerciseGridMode::Uniform,
+    )
+}
+
+fn build_tree(
+    carry: &Carry,
+    j: usize,
+    schedule: &DeliverySchedule<'_>,
+    variance_clock: Option<(&[f64], &[f64])>,
+    min_steps: usize,
+    mode: ExerciseGridMode,
+) -> ExerciseTree {
+    let maturity = carry.times[j];
+    let rate = carry.r[j];
+    let forward = carry.f[j];
+    let inputs = match schedule {
+        DeliverySchedule::Spot(curve) => {
+            let (yield_rate, dividends) = tree_dividends(carry, j);
+            TreeInputs {
+                underlying: carry.s0,
+                forward,
+                maturity,
+                rate,
+                yield_rate,
+                dividends,
+                drift: DriftModel::Spot(curve),
+                variance_clock,
+                steps: spot_tree_steps(min_steps, maturity),
+            }
+        }
+        DeliverySchedule::Futures(curve) => TreeInputs {
+            underlying: forward,
+            forward,
+            maturity,
+            rate,
+            yield_rate: rate,
+            dividends: Vec::new(),
+            drift: DriftModel::Futures {
+                discount_schedule: curve.as_ref(),
+            },
+            variance_clock,
+            steps: min_steps,
+        },
+    };
+    let floor = exercise_floor(carry, j);
+    let tree = if mode == ExerciseGridMode::Refined {
+        inputs.prepare_refined()
+    } else {
+        inputs.prepare()
+    };
+    tree.with_floor(floor)
+}
+
+fn exercise_floor(carry: &Carry, j: usize) -> ExerciseFloor {
+    if carry.spec.is_futures() {
+        let group = carry.calendar.group_of(j);
+        if !group.shares_futures_tree(carry.spec) {
+            return ExerciseFloor::immediate(carry.f[j]);
+        }
+        return ExerciseFloor {
+            underlying: carry.f[j],
+            earlier: group
+                .expiries()
+                .iter()
+                .take_while(|&&i| i < j)
+                .map(|&i| (carry.f[i], carry.d[i]))
+                .collect(),
+        };
+    }
+    ExerciseFloor {
+        underlying: carry.s0,
+        earlier: carry.f[..j]
+            .iter()
+            .copied()
+            .zip(carry.d[..j].iter().copied())
+            .collect(),
     }
 }
 
@@ -380,6 +302,7 @@ fn tree_dividends(carry: &Carry, j: usize) -> (f64, Vec<CashDividend>) {
 /// interpolation. The tree will escrow its own pre-expiry cash flows.
 fn tree_schedule<'a>(carry: &Carry, times: &'a [f64]) -> TreeSchedule<'a> {
     debug_assert_eq!(&times[1..], &carry.times);
+
     let mut log_discounts = Vec::with_capacity(times.len());
     let mut log_prepaid = Vec::with_capacity(times.len());
     let mut max_prepaid = carry.s0;
@@ -418,10 +341,12 @@ fn futures_discount_schedule<'a>(
 ) -> TreeSchedule<'a> {
     debug_assert_eq!(times.len(), group.expiries().len() + 1);
     debug_assert_eq!(times[0], 0.0);
+
     let mut log_discounts = Vec::with_capacity(times.len());
     log_discounts.push(0.0);
     for (k, &j) in group.expiries().iter().enumerate() {
         debug_assert_eq!(times[k + 1], carry.times[j]);
+
         log_discounts.push(carry.d[j].ln());
     }
     TreeSchedule {
@@ -453,14 +378,6 @@ fn cash_flows_before(schedule: &DividendSchedule, maturity: f64) -> Vec<CashDivi
 
 const MIN_PREPAID_RATIO: f64 = 1e-12;
 
-fn spot_tree_steps(min_steps: usize, maturity: f64) -> usize {
-    if maturity > 1.0 {
-        min_steps.max((75.0 * maturity).round().min(150.0) as usize)
-    } else {
-        min_steps
-    }
-}
-
 enum DeliverySchedule<'a> {
     Spot(TreeSchedule<'a>),
     Futures(Option<TreeSchedule<'a>>),
@@ -476,41 +393,6 @@ impl<'a> DeliverySchedule<'a> {
             )
         } else {
             Self::Spot(tree_schedule(carry, times))
-        }
-    }
-}
-
-#[derive(Clone, Copy)]
-enum DriftModel<'a> {
-    Spot(&'a TreeSchedule<'a>),
-    // Standalone continuous-yield pricing has no fitted carry curve.
-    ContinuousSpot,
-    Futures {
-        discount_schedule: Option<&'a TreeSchedule<'a>>,
-    },
-}
-
-struct TreeInputs<'a> {
-    underlying: f64,
-    forward: f64,
-    maturity: f64,
-    rate: f64,
-    yield_rate: f64,
-    dividends: Vec<CashDividend>,
-    drift: DriftModel<'a>,
-    variance_clock: Option<(&'a [f64], &'a [f64])>,
-    steps: usize,
-}
-
-#[cfg(test)]
-impl<'a> TreeSchedule<'a> {
-    fn zero_yield_for_test(times: &'a [f64], log_discounts: Vec<f64>, spot: f64) -> Self {
-        Self {
-            times,
-            spot,
-            max_prepaid: spot,
-            log_discounts,
-            log_prepaid: vec![0.; times.len()],
         }
     }
 }

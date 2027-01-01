@@ -18,6 +18,7 @@ use std::collections::BTreeMap;
 
 use serde::Deserialize;
 use serde::Serialize;
+use unfold_math::median;
 
 use crate::book::Contrast;
 use crate::book::OptionChain;
@@ -40,7 +41,6 @@ use crate::pricing::clock::Anchor;
 use crate::query::audit::AuditReport;
 use crate::query::cache::QuerySurface;
 use crate::query::expiry::listed_expiry;
-use crate::support::numerics::median;
 use crate::support::parallel::map_slice;
 
 /// Summary severity for calibration confidence diagnostics.

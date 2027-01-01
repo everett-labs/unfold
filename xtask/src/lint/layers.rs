@@ -12,7 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//! Declarative layered DAG and external-crate boundary policy for `unfold-core`.
+//! Declarative layered DAG and external-crate boundary policy for the workspace libraries.
 //!
 //! Production dependencies point to the same layer or an allowed earlier layer.
 //! The policy table also orders submodules and confines Clarabel to the two solvers.
@@ -49,7 +49,9 @@ use crate::lint::layers::InternalOrder::Independent;
 use crate::lint::layers::InternalOrder::Ordered;
 use crate::lint::layers::InternalOrder::Unrestricted;
 use crate::lint::layers::InternalTarget::Module;
+use crate::lint::layers::InternalTarget::RootItem;
 use crate::lint::layers::InternalTarget::Submodule;
+use crate::lint::layers::ModuleKind::Branch;
 use crate::lint::layers::ModuleKind::Facade;
 use crate::lint::layers::ModuleKind::Leaf;
 use crate::lint::layers::ModuleKind::Library;
@@ -58,6 +60,7 @@ use crate::lint::tokens::ScannedItem;
 use crate::lint::tokens::normalize_ident;
 use crate::lint::tokens::scan_tokens;
 use crate::lint::walk::is_test_only;
+use crate::lint::walk::item_attrs;
 use crate::lint::walk::nominal_path;
 
 pub(super) struct LayerBoundaries;
@@ -68,11 +71,15 @@ impl Rule for LayerBoundaries {
     }
 
     fn check_file(&self, file: &File, ctx: &FileContext<'_>, diagnostics: &mut Diagnostics<'_>) {
-        if ctx.crate_name != TARGET_CRATE {
+        if !enforces_layers(ctx.crate_name) {
             return;
         }
         if ctx.is_crate_root {
-            check_crate_root(&file.items, diagnostics);
+            match ctx.crate_name {
+                MATH => check_math_root(&file.items, diagnostics),
+                PRICING => check_pricing_root(&file.items, diagnostics),
+                _ => check_crate_root(&file.items, diagnostics),
+            }
             return;
         }
         let span = file
@@ -82,18 +89,18 @@ impl Rule for LayerBoundaries {
         let Some(top) = ctx.module_path.first().map(String::as_str) else {
             return;
         };
-        let Some(policy) = policy_for(top) else {
+        let Some(policy) = policy_for(ctx.crate_name, top) else {
             diagnostics.report(
                 span,
                 format_args!(
-                    "unregistered top-level module `{top}` in `{TARGET_CRATE}`; add it to the layer table in `xtask/src/lint/layers.rs`"
+                    "unregistered top-level module `{top}` in `{}`; add it to the layer table in `xtask/src/lint/layers.rs`", ctx.crate_name
                 ),
             );
             return;
         };
         if let Some(sub) = ctx.module_path.get(1) {
             if !is_test_only(&file.attrs) {
-                check_registered_submodule(policy, sub, span, diagnostics);
+                check_registered_submodule(ctx.crate_name, policy, sub, span, diagnostics);
                 if top == "ir" && ctx.module_path.len() > 2 {
                     diagnostics.report(span, FLAT_IR_STAGE);
                 }
@@ -103,9 +110,9 @@ impl Rule for LayerBoundaries {
         // Check the entire entry before the walker skips test-only items.
         for item in &file.items {
             match policy.kind {
-                // Leaf definitions are checked by the normal item walker.
-                Leaf => return,
-                Library(_) => check_library_item(policy, item, diagnostics),
+                // Modules with definitions are checked by the normal item walker.
+                Leaf | Branch(_) => return,
+                Library(_) => check_library_item(policy, item, ctx, diagnostics),
                 Facade => check_facade_item(policy, item, ctx, diagnostics),
             }
         }
@@ -166,11 +173,20 @@ impl Rule for LayerBoundaries {
                     item.ident.span(),
                     "leaf modules cannot declare production submodules",
                 );
+            } else if matches!(policy.kind, Branch(_)) && ctx.module_path.len() == 1 {
+                let name = item.ident.to_string();
+                check_registered_submodule(
+                    ctx.crate_name,
+                    policy,
+                    normalize_ident(&name),
+                    item.ident.span(),
+                    diagnostics,
+                );
             } else if policy.module == "ir" && ctx.module_path.len() >= 2 {
                 diagnostics.report(item.ident.span(), FLAT_IR_STAGE);
             }
         }
-        if ctx.crate_name == TARGET_CRATE {
+        if enforces_layers(ctx.crate_name) {
             for attr in &item.attrs {
                 if sets_path(&attr.meta) {
                     diagnostics.report(attr.span(), "`#[path]` is forbidden on production modules");
@@ -180,15 +196,27 @@ impl Rule for LayerBoundaries {
     }
 
     fn check_item(&self, item: &Item, ctx: &FileContext<'_>, diagnostics: &mut Diagnostics<'_>) {
+        // syn leaves derive paths in attribute token streams. A fully qualified
+        // derive can otherwise introduce a dependency without any import.
+        if matches!(ctx.crate_name, MATH | PRICING) {
+            for attr in item_attrs(item) {
+                let Meta::List(list) = &attr.meta else {
+                    continue;
+                };
+                if list.path.is_ident("derive") || list.path.is_ident("cfg_attr") {
+                    self.check_verbatim(&list.tokens, ctx, diagnostics);
+                }
+            }
+        }
         let Item::ExternCrate(ext) = item else {
             return;
         };
-        let Some(policy) = active_policy(ctx) else {
+        let Some(policy) = dependency_policy(ctx) else {
             return;
         };
         let raw = ext.ident.to_string();
         let name = normalize_ident(&raw);
-        if matches!(policy.kind, Leaf) && !matches!(ext.vis, Visibility::Inherited) {
+        if matches!(policy.kind, Leaf | Branch(_)) && !matches!(ext.vis, Visibility::Inherited) {
             check_export_location(ext.vis.span(), ctx, diagnostics);
         }
         if name == "self" {
@@ -203,7 +231,7 @@ impl Rule for LayerBoundaries {
     }
 
     fn check_use(&self, item: &ItemUse, ctx: &FileContext<'_>, diagnostics: &mut Diagnostics<'_>) {
-        if ctx.crate_name != TARGET_CRATE {
+        if !enforces_layers(ctx.crate_name) {
             return;
         }
         if !matches!(item.vis, Visibility::Inherited) {
@@ -233,7 +261,7 @@ impl Rule for LayerBoundaries {
     }
 
     fn check_path(&self, path: &Path, ctx: &FileContext<'_>, diagnostics: &mut Diagnostics<'_>) {
-        if ctx.crate_name != TARGET_CRATE {
+        if !enforces_layers(ctx.crate_name) {
             return;
         }
         let leading_colon = path.leading_colon.is_some();
@@ -275,7 +303,7 @@ impl Rule for LayerBoundaries {
     }
 
     fn check_macro(&self, mac: &Macro, ctx: &FileContext<'_>, diagnostics: &mut Diagnostics<'_>) {
-        if ctx.crate_name == TARGET_CRATE {
+        if enforces_layers(ctx.crate_name) {
             if let Some(segment) = mac.path.segments.last() {
                 check_include(&segment.ident, diagnostics);
             }
@@ -289,7 +317,7 @@ impl Rule for LayerBoundaries {
         ctx: &FileContext<'_>,
         diagnostics: &mut Diagnostics<'_>,
     ) {
-        if ctx.crate_name != TARGET_CRATE {
+        if !enforces_layers(ctx.crate_name) {
             return;
         }
         for_each_macro(tokens, &mut |ident| check_include(ident, diagnostics));
@@ -335,10 +363,12 @@ impl Rule for LayerBoundaries {
     }
 }
 
-pub(super) const TARGET_CRATE: &str = "unfold-core";
+pub(super) fn enforces_layers(crate_name: &str) -> bool {
+    !policies(crate_name).is_empty()
+}
 
-pub(super) fn is_facade(module: &str) -> bool {
-    matches!(policy_for(module).map(|p| p.kind), Some(Facade))
+pub(super) fn is_facade(crate_name: &str, module: &str) -> bool {
+    matches!(policy_for(crate_name, module).map(|p| p.kind), Some(Facade))
 }
 
 pub(super) fn is_crate_visibility(vis: &Visibility) -> bool {
@@ -347,29 +377,89 @@ pub(super) fn is_crate_visibility(vis: &Visibility) -> bool {
 
 const FLAT_IR_STAGE: &str = "IR stages must be flat files without production submodules";
 
-const AMERICAN_ORDER: &[&str] = &["grid", "rollback", "tangent"];
+const CORE: &str = "unfold-core";
+const MATH: &str = "unfold-math";
+const PRICING: &str = "unfold-pricing";
+const KERNEL_FORBIDDEN: &[&str] = &["serde", "exn", "clarabel", "rayon"];
 
-const LAYER_POLICIES: &[LayerPolicy] = &[
+const MATH_POLICIES: &[LayerPolicy] = &[
+    LayerPolicy {
+        module: "arithmetic",
+        layer: "L0",
+        allowed_internal: &[Module("arithmetic")],
+        kind: Leaf,
+        forbidden_external: KERNEL_FORBIDDEN,
+    },
+    LayerPolicy {
+        module: "gaussian",
+        layer: "L0",
+        allowed_internal: &[Module("gaussian")],
+        kind: Leaf,
+        forbidden_external: KERNEL_FORBIDDEN,
+    },
+    LayerPolicy {
+        module: "interp",
+        layer: "L0",
+        allowed_internal: &[Module("interp")],
+        kind: Leaf,
+        forbidden_external: KERNEL_FORBIDDEN,
+    },
+    LayerPolicy {
+        module: "stats",
+        layer: "L0",
+        allowed_internal: &[Module("stats")],
+        kind: Leaf,
+        forbidden_external: KERNEL_FORBIDDEN,
+    },
+];
+
+// The root enum is shared by the kernels and cannot depend on any of them.
+const PRICING_ROOT: LayerPolicy = LayerPolicy {
+    module: "OptionKind",
+    layer: "root",
+    allowed_internal: &[RootItem("OptionKind")],
+    kind: Leaf,
+    forbidden_external: KERNEL_FORBIDDEN,
+};
+
+const PRICING_POLICIES: &[LayerPolicy] = &[
+    LayerPolicy {
+        module: "black",
+        layer: "L1",
+        allowed_internal: &[Module("black"), RootItem("OptionKind")],
+        kind: Leaf,
+        forbidden_external: KERNEL_FORBIDDEN,
+    },
+    LayerPolicy {
+        module: "american",
+        layer: "L2",
+        allowed_internal: &[Module("black"), Module("american"), RootItem("OptionKind")],
+        kind: Branch(&["grid", "rollback", "tangent"]),
+        forbidden_external: KERNEL_FORBIDDEN,
+    },
+];
+
+const CORE_POLICIES: &[LayerPolicy] = &[
     LayerPolicy {
         module: "support",
         layer: "L0",
         allowed_internal: &[Module("support")],
-        kind: Library(Independent(&["error", "numerics", "parallel"])),
-        forbidden_external: &["clarabel"],
+        kind: Library(Independent(&["error", "parallel", "serialization"])),
+        forbidden_external: &["clarabel", "unfold_math"],
     },
     LayerPolicy {
         module: "contract",
         layer: "L1a",
         allowed_internal: &[Submodule("support", "error"), Module("contract")],
         kind: Leaf,
-        forbidden_external: &["clarabel"],
+        forbidden_external: &["clarabel", "unfold_math"],
     },
     LayerPolicy {
         module: "ir",
         layer: "L1b",
         allowed_internal: &[Module("contract"), Module("ir")],
         kind: Library(Ordered(&["chain", "carry", "spline", "surface"])),
-        forbidden_external: &["clarabel", "exn"],
+        forbidden_external: &["clarabel", "exn", "unfold_math"],
     },
     LayerPolicy {
         module: "pricing",
@@ -505,6 +595,7 @@ struct PathRef<'a> {
 
 #[derive(Clone, Copy)]
 enum InternalTarget {
+    RootItem(&'static str),
     Module(&'static str),
     Submodule(&'static str, &'static str),
 }
@@ -512,7 +603,9 @@ enum InternalTarget {
 impl InternalTarget {
     fn matches(self, rel: &[String]) -> bool {
         match self {
-            Self::Module(module) => rel.first().map(String::as_str) == Some(module),
+            Self::RootItem(name) | Self::Module(name) => {
+                rel.first().map(String::as_str) == Some(name)
+            }
             Self::Submodule(module, sub) => {
                 rel.first().map(String::as_str) == Some(module)
                     && rel.get(1).map(String::as_str) == Some(sub)
@@ -524,6 +617,7 @@ impl InternalTarget {
 impl fmt::Display for InternalTarget {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
+            Self::RootItem(name) => write!(f, "crate::{name}"),
             Self::Module(module) => f.write_str(module),
             Self::Submodule(module, sub) => write!(f, "{module}::{sub}"),
         }
@@ -540,6 +634,8 @@ enum InternalOrder {
 #[derive(Clone, Copy)]
 enum ModuleKind {
     Leaf,
+    // An implementation module with shared parent items and ordered children.
+    Branch(&'static [&'static str]),
     Library(InternalOrder),
     Facade,
 }
@@ -646,7 +742,7 @@ fn check_include(ident: &proc_macro2::Ident, diagnostics: &mut Diagnostics<'_>) 
 }
 
 fn check_export_location(span: Span, ctx: &FileContext<'_>, diagnostics: &mut Diagnostics<'_>) {
-    if !ctx.is_crate_root && !matches!(ctx.module_path, [top] if is_facade(top)) {
+    if !ctx.is_crate_root && !matches!(ctx.module_path, [top] if is_facade(ctx.crate_name, top)) {
         diagnostics.report(
             span,
             "re-exports are only allowed in lib.rs and facade entries",
@@ -656,6 +752,63 @@ fn check_export_location(span: Span, ctx: &FileContext<'_>, diagnostics: &mut Di
 
 fn is_public_use(item: &Item) -> bool {
     matches!(item, Item::Use(u) if matches!(u.vis, Visibility::Public(_)))
+}
+
+fn check_math_root(items: &[Item], diagnostics: &mut Diagnostics<'_>) {
+    for item in items {
+        let registered = match item {
+            Item::Mod(module) => {
+                let raw = module.ident.to_string();
+                module.content.is_none()
+                    && matches!(module.vis, Visibility::Inherited)
+                    && policy_for(MATH, normalize_ident(&raw)).is_some()
+            }
+            Item::Use(export) if is_public_use(item) && export.leading_colon.is_none() => {
+                let mut leaves = Vec::new();
+                flatten_use_tree(&export.tree, &mut Vec::new(), &mut leaves);
+                !leaves.is_empty() && leaves.iter().all(|leaf| {
+                    !leaf.is_glob && !leaf.is_anonymous && matches!(
+                        &leaf.segments[..],
+                        [root, module, _] if root == "crate" && policy_for(MATH, normalize_ident(module)).is_some()
+                    )
+                })
+            }
+            _ => false,
+        };
+        if !registered {
+            diagnostics.report(
+                item.span(),
+                "`lib.rs` permits only registered private external modules and named public re-exports from those modules",
+            );
+        }
+    }
+}
+
+fn check_pricing_root(items: &[Item], diagnostics: &mut Diagnostics<'_>) {
+    for item in items {
+        let registered = match item {
+            Item::Mod(module) => {
+                let raw = module.ident.to_string();
+                module.content.is_none()
+                    && matches!(module.vis, Visibility::Public(_))
+                    && policy_for(PRICING, normalize_ident(&raw)).is_some()
+            }
+            Item::Enum(kind) => {
+                kind.ident == "OptionKind" && matches!(kind.vis, Visibility::Public(_))
+            }
+            Item::Impl(block) => {
+                block.trait_.is_none()
+                    && nominal_path(&block.self_ty).is_some_and(|path| path.is_ident("OptionKind"))
+            }
+            _ => false,
+        };
+        if !registered {
+            diagnostics.report(
+                item.span(),
+                "`lib.rs` permits only registered public external modules, the `OptionKind` enum and its inherent impl",
+            );
+        }
+    }
 }
 
 fn check_crate_root(items: &[Item], diagnostics: &mut Diagnostics<'_>) {
@@ -668,7 +821,7 @@ fn check_crate_root(items: &[Item], diagnostics: &mut Diagnostics<'_>) {
             let raw = module.ident.to_string();
             let name = normalize_ident(&raw);
             match (&module.vis, &module.content) {
-                (Visibility::Inherited, None) if policy_for(name).is_some() => continue,
+                (Visibility::Inherited, None) if policy_for(CORE, name).is_some() => continue,
                 (Visibility::Public(_), Some((_, nested))) if name == "config" && !seen_config => {
                     seen_config = true;
                     for child in nested {
@@ -688,7 +841,12 @@ fn check_crate_root(items: &[Item], diagnostics: &mut Diagnostics<'_>) {
     }
 }
 
-fn check_library_item(policy: &LayerPolicy, item: &Item, diagnostics: &mut Diagnostics<'_>) {
+fn check_library_item(
+    policy: &LayerPolicy,
+    item: &Item,
+    ctx: &FileContext<'_>,
+    diagnostics: &mut Diagnostics<'_>,
+) {
     match item {
         Item::Mod(module) if module.content.is_none() && is_crate_visibility(&module.vis) => {
             let raw = module.ident.to_string();
@@ -696,7 +854,13 @@ fn check_library_item(policy: &LayerPolicy, item: &Item, diagnostics: &mut Diagn
             if policy.module == "support" && name == "testing" && is_test_only(&module.attrs) {
                 return;
             }
-            check_registered_submodule(policy, name, module.ident.span(), diagnostics);
+            check_registered_submodule(
+                ctx.crate_name,
+                policy,
+                name,
+                module.ident.span(),
+                diagnostics,
+            );
         }
         _ => diagnostics.report(
             item.span(),
@@ -792,7 +956,9 @@ fn check_facade_access(
 ) {
     let rel = &path.segments[1..];
     let Some(facade) = rel.first() else { return };
-    if (!ctx.is_crate_root && ctx.module_path.first() == Some(facade)) || !is_facade(facade) {
+    if (!ctx.is_crate_root && ctx.module_path.first() == Some(facade))
+        || !is_facade(ctx.crate_name, facade)
+    {
         return;
     }
 
@@ -809,20 +975,41 @@ fn check_facade_access(
 }
 
 fn active_policy(ctx: &FileContext<'_>) -> Option<&'static LayerPolicy> {
-    if ctx.crate_name != TARGET_CRATE || ctx.is_crate_root {
+    if ctx.is_crate_root {
         return None;
     }
-
-    let top = ctx.module_path.first().map(String::as_str)?;
-    policy_for(top)
+    policy_for(ctx.crate_name, ctx.module_path.first()?)
 }
 
-fn policy_for(module: &str) -> Option<&'static LayerPolicy> {
-    LAYER_POLICIES.iter().find(|policy| policy.module == module)
+fn dependency_policy(ctx: &FileContext<'_>) -> Option<&'static LayerPolicy> {
+    if ctx.is_crate_root && ctx.crate_name == PRICING {
+        Some(&PRICING_ROOT)
+    } else {
+        active_policy(ctx)
+    }
+}
+
+fn policies(crate_name: &str) -> &'static [LayerPolicy] {
+    match crate_name {
+        CORE => CORE_POLICIES,
+        MATH => MATH_POLICIES,
+        PRICING => PRICING_POLICIES,
+        _ => &[],
+    }
+}
+
+fn policy_for(crate_name: &str, module: &str) -> Option<&'static LayerPolicy> {
+    policies(crate_name)
+        .iter()
+        .find(|policy| policy.module == module)
 }
 
 fn source_label(ctx: &FileContext<'_>) -> String {
-    ctx.module_path.join("::")
+    if ctx.is_crate_root {
+        ctx.crate_name.to_owned()
+    } else {
+        ctx.module_path.join("::")
+    }
 }
 
 fn format_allowed_internal(allowed: &[InternalTarget]) -> String {
@@ -834,6 +1021,7 @@ fn format_allowed_internal(allowed: &[InternalTarget]) -> String {
 }
 
 fn check_registered_submodule(
+    crate_name: &str,
     policy: &LayerPolicy,
     sub: &str,
     span: Span,
@@ -842,13 +1030,13 @@ fn check_registered_submodule(
     let declared: &[&str] = match policy.kind {
         Facade => return,
         Leaf => &[],
-        Library(Independent(subs) | Ordered(subs) | Unrestricted(subs)) => subs,
+        Branch(subs) | Library(Independent(subs) | Ordered(subs) | Unrestricted(subs)) => subs,
     };
     if !declared.contains(&sub) {
         diagnostics.report(
             span,
             format_args!(
-                "unregistered submodule `{}::{sub}` in `{TARGET_CRATE}` ({}); add it to `{}`'s submodule policy in `xtask/src/lint/layers.rs`",
+                "unregistered submodule `{}::{sub}` in `{crate_name}` ({}); add it to `{}`'s submodule policy in `xtask/src/lint/layers.rs`",
                 policy.module, policy.layer, policy.module
             ),
         );
@@ -914,7 +1102,7 @@ fn check_path_ref(path: PathRef<'_>, ctx: &FileContext<'_>, diagnostics: &mut Di
         check_facade_access(&path, ctx, diagnostics);
     }
 
-    let Some(policy) = active_policy(ctx) else {
+    let Some(policy) = dependency_policy(ctx) else {
         return;
     };
     if let ("ir", "std" | "core", Some(module @ ("cell" | "sync"))) = (
@@ -1024,29 +1212,19 @@ fn check_internal_order(
     ctx: &FileContext<'_>,
     diagnostics: &mut Diagnostics<'_>,
 ) {
-    let Library(order) = policy.kind else {
+    let parent = policy.module;
+    let Some(src_sub) = ctx.module_path.get(1).map(String::as_str) else {
         return;
     };
-    // Within american, compare the immediate children even for deeper paths
-    // such as tangent::adjoint. Parent items like ExerciseTree remain shared.
-    let (parent, order, depth) = if policy.module == "pricing"
-        && ctx.module_path.get(1).is_some_and(|s| s == "american")
-        && rel.get(1).is_some_and(|s| s == "american")
-    {
-        if rel
-            .get(2)
-            .is_some_and(|s| !AMERICAN_ORDER.contains(&s.as_str()))
-        {
-            return;
-        }
-        ("pricing::american", Ordered(AMERICAN_ORDER), 2)
-    } else {
-        (policy.module, order, 1)
+    let target_sub = rel.get(1).map(String::as_str);
+    let order = match policy.kind {
+        Library(order) => order,
+        // Parent items such as ExerciseTree are shared. Compare immediate
+        // children even for deeper paths such as tangent::adjoint.
+        Branch(children) if target_sub.is_some_and(|name| !children.contains(&name)) => return,
+        Branch(children) => Ordered(children),
+        Leaf | Facade => return,
     };
-    let Some(src_sub) = ctx.module_path.get(depth).map(String::as_str) else {
-        return;
-    };
-    let target_sub = rel.get(depth).map(String::as_str);
     match (order, target_sub) {
         (Unrestricted(_), _) => {}
         (Independent(_) | Ordered(_), None) => {
@@ -1113,9 +1291,27 @@ mod tests {
     use crate::lint::layers::LayerBoundaries;
 
     fn scan_unfold(scope: SourceScope, module_path: &[&str], source: &str) -> Vec<String> {
+        scan_layer("unfold-core", scope, module_path, source)
+    }
+
+    fn scan_pricing(module_path: &[&str], source: &str) -> Vec<String> {
+        scan_layer(
+            "unfold-pricing",
+            SourceScope::Production,
+            module_path,
+            source,
+        )
+    }
+
+    fn scan_layer(
+        crate_name: &str,
+        scope: SourceScope,
+        module_path: &[&str],
+        source: &str,
+    ) -> Vec<String> {
         let mut errors = Vec::new();
-        let mut scan = CrateScan::new("unfold-core", Path::new("src"), &mut errors);
-        if module_path.first() != Some(&"parity") {
+        let mut scan = CrateScan::new(crate_name, Path::new("src"), &mut errors);
+        if crate_name == "unfold-core" && module_path.first() != Some(&"parity") {
             scan.collect_source(
                 "src/parity.rs".into(),
                 SourceScope::Production,
@@ -1124,10 +1320,10 @@ mod tests {
             );
         }
         let rel = if module_path.is_empty() {
-            PathBuf::from("crates/unfold-core/src/lib.rs")
+            PathBuf::from(format!("crates/{crate_name}/src/lib.rs"))
         } else {
             PathBuf::from(format!(
-                "crates/unfold-core/src/{}.rs",
+                "crates/{crate_name}/src/{}.rs",
                 module_path.join("/")
             ))
         };
@@ -1138,8 +1334,14 @@ mod tests {
     }
 
     #[test]
-    fn workspace_rules_enforce_layers_only_in_unfold_core() {
-        for name in ["unfold-core", "xtask", "bindings"] {
+    fn workspace_rules_enforce_layers_only_in_registered_crates() {
+        for name in [
+            "unfold-core",
+            "unfold-math",
+            "unfold-pricing",
+            "xtask",
+            "bindings",
+        ] {
             let mut errors = Vec::new();
             let mut scan = CrateScan::new(name, Path::new("src"), &mut errors);
             scan.collect_source(
@@ -1151,7 +1353,10 @@ mod tests {
             scan.run(RULES);
             assert_eq!(
                 errors.len(),
-                usize::from(name == "unfold-core"),
+                usize::from(matches!(
+                    name,
+                    "unfold-core" | "unfold-math" | "unfold-pricing"
+                )),
                 "{name}: {errors:?}"
             );
         }
@@ -1186,7 +1391,7 @@ mod tests {
         let pricing_carry = r#"
 use crate::ir::carry::Carry;
 use crate::support::error::Result;
-use crate::support::numerics::interp_clamped;
+use unfold_math::interp_clamped;
 use exn::bail;
 "#;
         accepts(&["pricing", "carry"], pricing_carry);
@@ -1248,7 +1453,7 @@ pub mod config {
         );
         for source in [
             "use crate::ir::chain::RawPrice;",
-            "use crate::support::numerics::log_ratio;",
+            "use crate::support::serialization::serialize_finite;",
             "use crate::support::parallel::map_indices;",
         ] {
             rejects(&["contract"], source, "not an allowed dependency");
@@ -1350,11 +1555,11 @@ pub mod config {
     }
 
     #[test]
-    fn ir_rejects_support_errors_numerics_and_exn() {
+    fn ir_rejects_support_and_exn() {
         let module = &["ir", "carry"];
         for source in [
             "use crate::support::error::Result;",
-            "use crate::support::numerics::log_ratio;",
+            "use crate::support::serialization::serialize_finite;",
         ] {
             rejects(module, source, "not an allowed dependency");
         }
@@ -1404,12 +1609,13 @@ pub mod config {
         let support_cross = scan_unfold(
             SourceScope::Production,
             &["support", "error"],
-            "use crate::support::numerics::norm_cdf;",
+            "use crate::support::serialization::serialize_finite;",
         );
         assert_eq!(support_cross.len(), 1, "{support_cross:?}");
         assert!(
-            support_cross[0]
-                .contains("independent leaf may not depend on sibling `crate::support::numerics`"),
+            support_cross[0].contains(
+                "independent leaf may not depend on sibling `crate::support::serialization`"
+            ),
             "{support_cross:?}"
         );
 
@@ -1455,64 +1661,178 @@ pub mod config {
     }
 
     #[test]
-    fn american_children_can_use_parent_items_and_earlier_pricing_modules() {
-        for module in [
-            &["pricing", "american", "grid"][..],
-            &["pricing", "american", "rollback"],
-            &["pricing", "american", "tangent"],
-            &["pricing", "american", "tangent", "adjoint"],
-        ] {
-            accepts(module, "use crate::pricing::american::ExerciseTree;");
-            accepts(module, "use crate::pricing::american;");
-            for earlier in ["black", "carry", "shape", "clock"] {
-                accepts(module, &format!("use crate::pricing::{earlier}::Item;"));
+    fn core_foundations_cannot_reach_extracted_numerics() {
+        for module in [&["support", "error"][..], &["contract"], &["ir", "carry"]] {
+            rejects(
+                module,
+                "use unfold_math::log_ratio;",
+                "external crate `unfold_math` is forbidden",
+            );
+        }
+    }
+
+    #[test]
+    fn math_leaves_are_independent() {
+        let modules = ["arithmetic", "gaussian", "interp", "stats"];
+        for src in modules {
+            for dst in modules {
+                let source = format!("use crate::{dst}::Item;");
+                let errors = scan_layer("unfold-math", SourceScope::Production, &[src], &source);
+                if src == dst {
+                    assert!(errors.is_empty(), "{src} imports {dst}: {errors:?}");
+                } else {
+                    assert!(
+                        matches!(&errors[..], [e] if e.contains("not an allowed dependency")),
+                        "{src} imports {dst}: {errors:?}"
+                    );
+                }
             }
-            for later in ["pricer", "calendar"] {
-                rejects(
-                    module,
-                    &format!("use crate::pricing::{later}::Item;"),
-                    "reverse internal dependency",
+        }
+    }
+
+    #[test]
+    fn math_root_only_exposes_named_items_from_registered_leaves() {
+        let scan = |source| scan_layer("unfold-math", SourceScope::Production, &[], source);
+        let errors = scan("mod gaussian; pub use crate::gaussian::norm_pdf;");
+        assert!(errors.is_empty(), "{errors:?}");
+        for source in [
+            "pub mod gaussian;",
+            "mod unknown;",
+            "pub use crate::stats::*;",
+            "pub use serde::Serialize;",
+        ] {
+            let errors = scan(source);
+            assert!(
+                matches!(&errors[..], [e] if e.contains("named public re-exports")),
+                "{source}: {errors:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn pricing_layers_reject_reverse_dependencies() {
+        let layers = ["black", "american"];
+        for (i, src) in layers.iter().enumerate() {
+            for (j, dst) in layers.iter().enumerate() {
+                let source = format!("use crate::{dst}::Item;");
+                let errors = scan_pricing(&[src], &source);
+                if j <= i {
+                    assert!(errors.is_empty(), "{src} imports {dst}: {errors:?}");
+                } else {
+                    assert!(
+                        matches!(&errors[..], [e] if e.contains("not an allowed dependency")),
+                        "{src} imports {dst}: {errors:?}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn pricing_option_kind_is_shared_but_cannot_depend_on_kernels_or_serde() {
+        let root =
+            "pub mod black; pub mod american; pub enum OptionKind { Call, Put } impl OptionKind {}";
+        let errors = scan_pricing(&[], root);
+        assert!(errors.is_empty(), "{errors:?}");
+        let errors = scan_pricing(
+            &["black"],
+            "use crate::OptionKind; struct Price; impl Price {}",
+        );
+        assert!(errors.is_empty(), "{errors:?}");
+        let errors = scan_pricing(
+            &[],
+            "#[derive(serde::Serialize)] pub enum OptionKind { Call, Put }",
+        );
+        assert!(
+            matches!(&errors[..], [e] if e.contains("external crate `serde`")),
+            "{errors:?}"
+        );
+        let errors = scan_pricing(
+            &[],
+            "impl OptionKind { fn leak() { crate::american::run(); } }",
+        );
+        assert!(
+            matches!(&errors[..], [e] if e.contains("not an allowed dependency")),
+            "{errors:?}"
+        );
+    }
+
+    #[test]
+    fn kernel_crates_reject_heavy_dependencies() {
+        for source in [
+            "use serde::Serialize;",
+            "extern crate exn as errors;",
+            "type Solver = ::clarabel::Solver;",
+            "run!(rayon::join);",
+            "#[derive(serde::Serialize)] struct Data;",
+        ] {
+            for (crate_name, module) in [
+                ("unfold-math", &["arithmetic"][..]),
+                ("unfold-math", &["gaussian"]),
+                ("unfold-math", &["interp"]),
+                ("unfold-math", &["stats"]),
+                ("unfold-pricing", &["black"]),
+                ("unfold-pricing", &["american", "tangent", "adjoint"]),
+            ] {
+                let errors = scan_layer(crate_name, SourceScope::Production, module, source);
+                assert!(
+                    matches!(&errors[..], [e] if e.contains("external crate")),
+                    "{source}: {errors:?}"
                 );
             }
         }
     }
 
     #[test]
-    fn american_rollback_and_tangent_can_use_earlier_stages() {
-        accepts(
-            &["pricing", "american", "rollback"],
-            "use crate::pricing::american::grid::Lattice;",
-        );
+    fn american_children_can_use_parent_items_and_earlier_stages() {
         for module in [
-            &["pricing", "american", "tangent"][..],
-            &["pricing", "american", "tangent", "adjoint"],
+            &["american", "grid"][..],
+            &["american", "rollback"],
+            &["american", "tangent"],
+            &["american", "tangent", "adjoint"],
         ] {
-            accepts(
+            let errors = scan_pricing(
                 module,
-                "use crate::pricing::american::{grid::Lattice, rollback::MAX_VOL, tangent::Jet, tangent::adjoint::Trace};",
+                "use crate::american::ExerciseTree; use crate::black::black_price; use unfold_math::log_ratio;",
             );
+            assert!(errors.is_empty(), "{module:?}: {errors:?}");
+        }
+        let errors = scan_pricing(
+            &["american", "rollback"],
+            "use crate::american::grid::Lattice;",
+        );
+        assert!(errors.is_empty(), "{errors:?}");
+        for module in [
+            &["american", "tangent"][..],
+            &["american", "tangent", "adjoint"],
+        ] {
+            let errors = scan_pricing(
+                module,
+                "use crate::american::{grid::Lattice, rollback::MAX_VOL, tangent::Jet, tangent::adjoint::Trace};",
+            );
+            assert!(errors.is_empty(), "{module:?}: {errors:?}");
         }
     }
 
     #[test]
     fn american_grid_and_rollback_reject_later_stages_including_adjoint() {
-        let grid = &["pricing", "american", "grid"];
-        rejects(
-            grid,
-            "use crate::pricing::american::rollback::MAX_VOL;",
-            "reverse internal dependency on `crate::pricing::american::rollback`",
+        let grid = &["american", "grid"];
+        let errors = scan_pricing(grid, "use crate::american::rollback::MAX_VOL;");
+        assert!(
+            matches!(&errors[..], [e] if e.contains("reverse internal dependency on `crate::american::rollback`")),
+            "{errors:?}"
         );
-        for module in [grid, &["pricing", "american", "rollback"]] {
+        for module in [grid, &["american", "rollback"]] {
             for source in [
-                "use crate::pricing::american::tangent::Jet;",
-                "use crate::pricing::american::tangent::adjoint::Trace;",
-                "type T = crate::pricing::american::tangent::Jet;",
-                "wrap!(crate::pricing::american::tangent::adjoint::Trace);",
+                "use crate::american::tangent::Jet;",
+                "use crate::american::tangent::adjoint::Trace;",
+                "type T = crate::american::tangent::Jet;",
+                "wrap!(crate::american::tangent::adjoint::Trace);",
             ] {
-                rejects(
-                    module,
-                    source,
-                    "reverse internal dependency on `crate::pricing::american::tangent`",
+                let errors = scan_pricing(module, source);
+                assert!(
+                    matches!(&errors[..], [e] if e.contains("reverse internal dependency on `crate::american::tangent`")),
+                    "{source}: {errors:?}"
                 );
             }
         }
@@ -1617,7 +1937,7 @@ fn inline_uses() {
 }
 "#;
         for module_path in [
-            &["support", "numerics"][..],
+            &["support", "serialization"][..],
             &["contract"][..],
             &["ir", "spline"][..],
             &["pricing", "american"][..],

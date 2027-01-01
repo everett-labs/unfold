@@ -15,6 +15,7 @@
 use std::f64::consts::SQRT_2;
 
 use exn::bail;
+use unfold_math::median;
 
 use crate::book::Contrast;
 use crate::book::Parity;
@@ -64,7 +65,6 @@ use crate::pricing::pricer::ContractPricer;
 use crate::support::error::ErrorKind::SolverFailure;
 use crate::support::error::Result;
 use crate::support::error::UnfoldError;
-use crate::support::numerics::median;
 
 pub(super) fn fit(
     chain: &PreparedChain<'_>,

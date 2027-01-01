@@ -12,10 +12,10 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//! Shared foundational utilities: errors, numerics, and scoped parallelism.
+//! Shared errors, scoped parallelism and serialization.
 
 pub(crate) mod error;
-pub(crate) mod numerics;
 pub(crate) mod parallel;
+pub(crate) mod serialization;
 #[cfg(test)]
 pub(crate) mod testing;

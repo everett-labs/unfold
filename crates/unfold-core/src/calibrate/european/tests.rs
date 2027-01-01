@@ -18,6 +18,7 @@ use std::array;
 
 use approx::assert_abs_diff_eq;
 use approx::assert_abs_diff_ne;
+use unfold_pricing::black::normalized_call_from_w;
 
 use crate::ContractSpec;
 use crate::Engine;
@@ -49,7 +50,6 @@ use crate::ir::spline::ExpirySpline;
 use crate::ir::surface::FittedSurface;
 use crate::parity::ParitySolver;
 use crate::pricing::black::black_price;
-use crate::pricing::black::normalized_call_from_w;
 use crate::pricing::pricer::TerminalPrices;
 use crate::query::expiry::listed_expiries;
 use crate::score_quotes;
