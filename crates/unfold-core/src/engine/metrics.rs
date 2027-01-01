@@ -12,7 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//! Fit diagnostics, quote-fit scoring, and their serialized representation.
+//! Quote-fit scoring, stage timings, and their serialized representation.
 
 use std::time::Duration;
 
@@ -20,41 +20,49 @@ use exn::bail;
 use serde::Deserialize;
 use serde::Serialize;
 
-use crate::engine::confidence::CalibrationConfidence;
 use crate::ir::chain::PreparedChain;
 use crate::pricing::american::TerminalPrices;
 use crate::query::cache::QuerySurface;
 use crate::query::expiry::matching_expiry;
 use crate::support::error::Result;
 use crate::support::error::ResultContextExt;
-use crate::support::error::SolverStatus;
 use crate::support::error::UnfoldError;
 use crate::support::error::non_negative;
 
-/// Quote errors, timings and solver status for a completed [`Fit`](crate::Fit).
+/// Wall-clock time by stage across all fitting passes.
 ///
-/// A completed fit can still fail the checks in [`Fit::audit`](crate::Fit::audit).
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub struct Diagnostics {
-    /// Number of fitted maturities.
-    pub n_expiries: usize,
-    /// Input quotes before quote selection, including rows without both prices.
-    pub n_quotes: usize,
-    /// Repricing errors against selected spreads. Percentages allow `1e-4` ticks of slack.
-    pub quote_fit: QuoteFitMetrics,
-    /// Elapsed time by stage, summed across fitting passes.
-    pub timing: Timing,
-    /// Final spline status. American fits report [`SolverStatus::AlmostSolved`]
-    /// if any delivery's accepted solve used relaxed tolerances.
-    pub solver_status: SolverStatus,
-    /// Joint updates after the preliminary fit, zero for European exercise.
-    /// Includes retries, dividend debiasing and recertification. Futures report
-    /// the maximum across deliveries.
-    pub american_iterations: usize,
-    /// Economic evidence and sensitivity diagnostics, separate from
-    /// [`AuditReport`](crate::AuditReport).
-    #[serde(default)]
-    pub confidence: CalibrationConfidence,
+/// Rust fields use [`Duration`]. Serde encodes fractional milliseconds under
+/// field names ending in `_ms`, such as `total_ms`.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Timing {
+    /// From input preparation through quote evaluation, including overhead between stages.
+    #[serde(rename = "total_ms", with = "milliseconds")]
+    pub total: Duration,
+    /// Preparing the option chain and resolving quote selection.
+    #[serde(rename = "prepare_ms", with = "milliseconds")]
+    pub prepare: Duration,
+    /// Estimating initial carry from parity, including American quote screening.
+    #[serde(rename = "carry_ms", with = "milliseconds")]
+    pub carry: Duration,
+    /// Estimating widths, building grids and fitting preliminary European curves.
+    /// Zero for American fits, which include this work in [`Self::spline`].
+    #[serde(rename = "probe_ms", with = "milliseconds")]
+    pub probe: Duration,
+    /// Solving the spline and building the surface. For American options this
+    /// includes spot dividend seeding, preliminary curves, tree
+    /// pricing, carry updates and calendar checks.
+    #[serde(rename = "spline_ms", with = "milliseconds")]
+    pub spline: Duration,
+    /// Reserved for separate early exercise updates. Always zero. American
+    /// tree pricing during fitting is included in [`Self::spline`].
+    #[serde(rename = "early_exercise_ms", with = "milliseconds")]
+    pub early_exercise: Duration,
+    /// Auditing the final surface. Zero when the audit is disabled.
+    #[serde(rename = "audit_ms", with = "milliseconds")]
+    pub audit: Duration,
+    /// Repricing input quotes to compute [`QuoteFitMetrics`](crate::QuoteFitMetrics).
+    #[serde(rename = "quote_fit_ms", with = "milliseconds")]
+    pub quote_fit: Duration,
 }
 
 /// Distances from fitted prices to the selected bid/ask intervals.
@@ -118,42 +126,6 @@ impl QuoteFitMetrics {
         }
         errors.metrics()
     }
-}
-
-/// Wall-clock time by stage across all fitting passes.
-///
-/// Rust fields use [`Duration`]. Serde encodes fractional milliseconds under
-/// field names ending in `_ms`, such as `total_ms`.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
-pub struct Timing {
-    /// From input preparation through quote evaluation, including overhead between stages.
-    #[serde(rename = "total_ms", with = "milliseconds")]
-    pub total: Duration,
-    /// Preparing the option chain and resolving quote selection.
-    #[serde(rename = "prepare_ms", with = "milliseconds")]
-    pub prepare: Duration,
-    /// Estimating initial carry from parity, including American quote screening.
-    #[serde(rename = "carry_ms", with = "milliseconds")]
-    pub carry: Duration,
-    /// Estimating widths, building grids and fitting preliminary European curves.
-    /// Zero for American fits, which include this work in [`Self::spline`].
-    #[serde(rename = "probe_ms", with = "milliseconds")]
-    pub probe: Duration,
-    /// Solving the spline and building the surface. For American options this
-    /// includes spot dividend seeding, preliminary curves, tree
-    /// pricing, carry updates and calendar checks.
-    #[serde(rename = "spline_ms", with = "milliseconds")]
-    pub spline: Duration,
-    /// Reserved for separate early exercise updates. Always zero. American
-    /// tree pricing during fitting is included in [`Self::spline`].
-    #[serde(rename = "early_exercise_ms", with = "milliseconds")]
-    pub early_exercise: Duration,
-    /// Auditing the final surface. Zero when the audit is disabled.
-    #[serde(rename = "audit_ms", with = "milliseconds")]
-    pub audit: Duration,
-    /// Repricing input quotes to compute [`QuoteFitMetrics`].
-    #[serde(rename = "quote_fit_ms", with = "milliseconds")]
-    pub quote_fit: Duration,
 }
 
 #[derive(Default)]

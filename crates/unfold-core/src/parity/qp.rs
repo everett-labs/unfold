@@ -185,8 +185,8 @@ mod tests {
     use crate::OptionChain;
     use crate::PremiumStyle;
     use crate::Quote;
-    use crate::parity::CarryConfig;
     use crate::parity::ParitySolver;
+    use crate::parity::config::CarryConfig;
     use crate::parity::pairs;
     use crate::parity::qp::checked_status;
     use crate::parity::qp::minimax_conflict;

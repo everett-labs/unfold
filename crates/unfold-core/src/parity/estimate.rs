@@ -19,30 +19,17 @@ use crate::ir::carry::ForwardCurve;
 use crate::ir::carry::Publication;
 use crate::ir::carry::linear_curve;
 use crate::ir::chain::PreparedChain;
-use crate::ir::contract::ContractSpec;
-use crate::ir::contract::QuoteSelection;
-use crate::parity::CarryConfig;
-use crate::parity::ScreenedCarry;
+use crate::parity::config::CarryConfig;
 use crate::parity::inverse::estimate as estimate_inverse;
 use crate::parity::joint::fit;
 use crate::parity::pairs::ForwardReference;
 use crate::parity::pairs::ParityData;
 use crate::parity::pairs::collect_with;
-use crate::parity::screen::screen_american;
 use crate::support::error::Result;
 use crate::support::error::UnfoldError;
 
-/// Reference discount for the published forward screen and the futures QP prior.
-pub(super) fn futures_discount_prior(spec: ContractSpec, t: f64) -> f64 {
-    if spec.is_futures_style_margin() {
-        1.0
-    } else {
-        (-0.02 * t).exp()
-    }
-}
-
 pub(crate) struct ParitySolver<'a> {
-    cfg: &'a CarryConfig,
+    pub(super) cfg: &'a CarryConfig,
 }
 
 impl<'a> ParitySolver<'a> {
@@ -53,14 +40,6 @@ impl<'a> ParitySolver<'a> {
     /// Estimate carry from raw quotes, seeding the direct fit for American contracts.
     pub(crate) fn estimate(&self, chain: &PreparedChain<'_>) -> Result<Carry> {
         estimate_with(chain, self.cfg, false).map(|(curve, _)| curve)
-    }
-
-    pub(crate) fn screen_american<'chain>(
-        &self,
-        chain: &'chain PreparedChain<'chain>,
-        quote_selection: QuoteSelection,
-    ) -> Result<ScreenedCarry<'chain>> {
-        screen_american(chain, self.cfg, quote_selection)
     }
 }
 
@@ -227,6 +206,7 @@ mod tests {
 
     use super::*;
     use crate::CarryQuery;
+    use crate::ContractSpec;
     use crate::DividendPolicy;
     use crate::ExerciseStyle::American;
     use crate::ExpiryQuotes;

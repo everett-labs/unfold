@@ -23,39 +23,24 @@ use crate::calibrate::AmericanSeed;
 use crate::calibrate::AmericanSolver;
 use crate::calibrate::CashPolicy;
 use crate::calibrate::Probe;
-use crate::engine::FitConfig;
-use crate::engine::Timing;
-use crate::engine::fit::Calibration;
-use crate::engine::fit::fit;
+use crate::engine::config::FitConfig;
+use crate::engine::metrics::Timing;
 use crate::ir::chain::PreparedChain;
 use crate::ir::contract::QuoteSelection;
 use crate::ir::contract::ResolvedQuoteSelection;
+use crate::ir::spline::DEFAULT_SHAPE_TOLERANCE;
 use crate::ir::surface::FittedSurface;
 use crate::parity::ParitySolver;
 use crate::parity::ScreenedCarry;
 use crate::pricing::american::TerminalPrices;
+use crate::pricing::calendar::CalendarPricers;
 use crate::pricing::clock::Anchor;
+use crate::query::audit::audit_surface_ref;
+use crate::query::cache::QueryCache;
+use crate::query::cache::QuerySurface;
 use crate::support::error::Result;
 use crate::support::error::ResultContextExt;
 use crate::support::error::SolverStatus;
-
-pub(crate) struct Pipeline<'a> {
-    cfg: &'a FitConfig,
-}
-
-impl<'a> Pipeline<'a> {
-    pub(crate) fn new(cfg: &'a FitConfig) -> Self {
-        Self { cfg }
-    }
-
-    pub(crate) fn fit(
-        &self,
-        input: &OptionChain,
-        anchor: Option<Anchor<'_>>,
-    ) -> Result<Calibration> {
-        fit(input, self.cfg, anchor)
-    }
-}
 
 pub(super) struct CalibrationRun<'a> {
     pub(super) chain: &'a PreparedChain<'a>,
@@ -175,7 +160,7 @@ impl CalibrationRun<'_> {
     }
 }
 
-fn american_config(cfg: &FitConfig) -> AmericanFitConfig {
+pub(super) fn american_config(cfg: &FitConfig) -> AmericanFitConfig {
     AmericanFitConfig {
         quote_selection: cfg.quote_selection,
         allow_negative_rates: cfg.carry.allow_negative_rates,
@@ -185,20 +170,61 @@ fn american_config(cfg: &FitConfig) -> AmericanFitConfig {
     }
 }
 
-fn american_seed<'a>(screened: &'a ScreenedCarry<'_>) -> AmericanSeed<'a> {
+pub(super) fn american_seed<'a>(screened: &'a ScreenedCarry<'_>) -> AmericanSeed<'a> {
     AmericanSeed {
         carry: &screened.carry,
         plateaus: &screened.plateaus,
     }
 }
 
-#[cfg(test)]
-impl Pipeline<'_> {
-    pub(crate) fn american_config(&self) -> AmericanFitConfig {
-        american_config(self.cfg)
-    }
+pub(super) struct Counterfactual {
+    data: FittedSurface,
+    cache: QueryCache,
+    steps: usize,
+}
 
-    pub(crate) fn american_seed<'a>(&self, screened: &'a ScreenedCarry<'_>) -> AmericanSeed<'a> {
-        american_seed(screened)
+impl Counterfactual {
+    pub(super) fn view(&self) -> QuerySurface<'_> {
+        self.cache.view(self.data.as_ref(), self.steps)
     }
+}
+
+pub(super) fn solve_counterfactual(
+    input: &OptionChain,
+    cfg: &FitConfig,
+    anchor: Option<Anchor<'_>>,
+    cash_policy: CashPolicy,
+) -> Option<Counterfactual> {
+    let chain = input.prepare().ok()?;
+    let name = input.label.as_deref().unwrap_or("option chain");
+    let selection = cfg.quote_selection.resolve(chain.spec).ok()?;
+    let mut timing = Timing::default();
+    let Calibrated {
+        mut cache, surface, ..
+    } = CalibrationRun {
+        chain: &chain,
+        name,
+        config: cfg,
+        selection: vec![selection; chain.expiries.len()],
+        anchor,
+        cash_policy,
+        timing: &mut timing,
+    }
+    .run()
+    .ok()?;
+    let query_cache = QueryCache::new(surface.as_ref());
+    let view = query_cache.view(surface.as_ref(), cfg.american.min_tree_steps);
+    let audit = audit_surface_ref(
+        view,
+        Some(&chain),
+        DEFAULT_SHAPE_TOLERANCE,
+        CalendarPricers::DEFAULT_TOLERANCE,
+        cache.as_mut(),
+    )
+    .ok()?;
+    audit.passed.then_some(Counterfactual {
+        data: surface,
+        cache: query_cache,
+        steps: cfg.american.min_tree_steps,
+    })
 }

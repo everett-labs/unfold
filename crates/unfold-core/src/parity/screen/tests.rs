@@ -24,7 +24,6 @@ use crate::PremiumStyle::Upfront;
 use crate::Quote;
 use crate::QuoteSelection::All;
 use crate::QuoteSelection::OtmOnly;
-use crate::parity::ParitySolver;
 use crate::query::carry::interpolate;
 use crate::support::testing::american_spot_chain_at_rate;
 

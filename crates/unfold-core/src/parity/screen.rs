@@ -23,7 +23,8 @@ use crate::ir::chain::PreparedChain;
 use crate::ir::chain::Row;
 use crate::ir::contract::OptionKind;
 use crate::ir::contract::QuoteSelection;
-use crate::parity::CarryConfig;
+use crate::parity::config::CarryConfig;
+use crate::parity::estimate::ParitySolver;
 use crate::parity::estimate::american_seed;
 use crate::parity::estimate::american_seed_with_plateaus;
 use crate::parity::estimate::plateaus as detect_plateaus;
@@ -36,7 +37,17 @@ pub(crate) struct ScreenedCarry<'a> {
     pub(crate) plateaus: Vec<ExercisePlateau>,
 }
 
-pub(super) fn screen_american<'a>(
+impl ParitySolver<'_> {
+    pub(crate) fn screen_american<'chain>(
+        &self,
+        chain: &'chain PreparedChain<'chain>,
+        quote_selection: QuoteSelection,
+    ) -> Result<ScreenedCarry<'chain>> {
+        screen_american(chain, self.cfg, quote_selection)
+    }
+}
+
+fn screen_american<'a>(
     chain: &'a PreparedChain<'a>,
     cfg: &CarryConfig,
     quote_selection: QuoteSelection,
