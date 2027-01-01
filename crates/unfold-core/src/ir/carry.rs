@@ -35,7 +35,9 @@ pub(crate) struct Carry {
     pub(crate) f: Vec<f64>,
     pub(crate) r: Vec<f64>,
     pub(crate) q: Vec<f64>,
-    // Pricing schedules need a numeric starting value even when spot is unavailable.
+    /// Numerical starting value for pricing schedules. Linear spot uses the
+    /// fitted spot, inverse uses the supplied spot or the first forward, and
+    /// futures use the first forward. Only [`Self::spot`] reports economic spot.
     pub(crate) s0: f64,
     /// Fitted spot for linear spot options, the supplied spot reference for
     /// inverse options, and `None` for futures.
@@ -47,6 +49,31 @@ pub(crate) struct Carry {
 }
 
 impl Carry {
+    pub(crate) fn debug_assert_invariants(&self) {
+        let n = self.times.len();
+        debug_assert!(!self.times.is_empty());
+        debug_assert_eq!(self.expiries.len(), n);
+        debug_assert_eq!(self.deliveries.len(), n);
+        debug_assert_eq!([self.d.len(), self.a.len(), self.f.len()], [n; 3]);
+        debug_assert_eq!([self.r.len(), self.q.len(), self.q_cont.len()], [n; 3]);
+        debug_assert_eq!(self.sources.len(), n);
+        debug_assert_eq!(
+            self.calendar
+                .groups()
+                .iter()
+                .map(|group| group.expiries().len())
+                .sum::<usize>(),
+            n
+        );
+        debug_assert_eq!(
+            self.dividends.is_some(),
+            !self.spec.is_inverse() && !self.spec.is_futures()
+        );
+        if let Some(schedule) = &self.dividends {
+            schedule.debug_assert_len(n);
+        }
+    }
+
     pub(crate) fn shares_futures_tree(&self, group: &DeliveryGroup) -> bool {
         self.spec.is_american()
             && self.spec.is_futures()
@@ -148,6 +175,16 @@ pub(crate) struct DividendSchedule {
     pub(crate) cumulative: Vec<f64>,
     pub(crate) published: Vec<f64>,
     pub(crate) events: Vec<ImpliedDividend>,
+}
+
+impl DividendSchedule {
+    pub(crate) fn debug_assert_len(&self, n: usize) {
+        debug_assert_eq!(self.raw_steps.len(), n);
+        debug_assert_eq!(self.pv_steps.len(), n);
+        debug_assert_eq!(self.ex_times.len(), n);
+        debug_assert_eq!(self.cumulative.len(), n);
+        debug_assert_eq!(self.published.len(), n);
+    }
 }
 
 /// Discrete dividends inferred between successive expiry dates.

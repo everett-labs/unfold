@@ -25,6 +25,7 @@ use crate::ir::chain::DeliveryCalendar;
 use crate::ir::chain::PreparedExpiry;
 use crate::pricing::american::MIN_DIVIDEND_EX_TIME;
 use crate::pricing::carry::ForwardCurve;
+use crate::pricing::carry::LinearUnderlying;
 use crate::pricing::carry::dividend_ratio;
 use crate::pricing::carry::dividend_timing;
 use crate::pricing::carry::fill_missing_forwards;
@@ -192,10 +193,15 @@ impl CarryInputs<'_> {
             steps.push(pv);
             ex_times.push(row.dividend_ex_time);
         }
-        let schedule = published_dividend_schedule(&nodes.times, &discounts, steps, ex_times)?;
-        validate_interpolation(&schedule, &nodes.times, &discounts, &prepaid, spot)?;
+        let dividends = published_dividend_schedule(&nodes.times, &discounts, steps, ex_times)?;
+        validate_interpolation(&dividends, &nodes.times, &discounts, &prepaid, spot)?;
         let names = vec![None; rows.len()];
-        Ok(nodes.linear(names, discounts, prepaid, spot, Some(schedule)))
+        Ok(nodes.linear(
+            names,
+            discounts,
+            prepaid,
+            LinearUnderlying::Spot { spot, dividends },
+        ))
     }
 
     fn restore_futures(self) -> Result<Carry> {
@@ -239,7 +245,7 @@ impl CarryInputs<'_> {
             bail!(UnfoldError::invalid_input("invalid margin discount factor"));
         }
         let deliveries = rows.iter().map(|e| e.delivery.map(str::to_owned)).collect();
-        Ok(nodes.linear(deliveries, discounts, prepaid, rows[0].forward, None))
+        Ok(nodes.linear(deliveries, discounts, prepaid, LinearUnderlying::Futures))
     }
 }
 

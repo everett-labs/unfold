@@ -973,7 +973,7 @@ fn nests_within(early: &CallSpline, late: &CallSpline) -> bool {
 // Both ends must lie in a single spline span.
 fn restricted_piece(curve: &CallSpline, a: f64, b: f64) -> [f64; 4] {
     let breaks = curve.breaks();
-    let i = breaks[1..breaks.len() - 1].partition_point(|&u| u <= a);
+    let i = curve.span(a);
     let x = breaks[i];
     let h = breaks[i + 1] - x;
     // Compose the local polynomial with u = shift + scale * t.

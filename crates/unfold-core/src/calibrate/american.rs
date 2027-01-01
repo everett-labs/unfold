@@ -56,6 +56,7 @@ use crate::pricing::calendar::check_american_calendar;
 use crate::pricing::carry::ExercisePlateau;
 use crate::pricing::carry::ForwardCurve;
 use crate::pricing::carry::LinearCarry;
+use crate::pricing::carry::LinearUnderlying;
 use crate::pricing::carry::Publication;
 use crate::pricing::carry::RATE_DEADBAND;
 use crate::pricing::carry::discount_bounds;
@@ -1268,8 +1269,7 @@ fn delivery_carry(carry: &Carry, local: &PreparedChain<'_>, indices: &[usize]) -
             .collect(),
         select(&carry.d),
         select(&carry.a),
-        carry.s0,
-        None,
+        LinearUnderlying::Futures,
     )
 }
 

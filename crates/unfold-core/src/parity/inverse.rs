@@ -90,7 +90,7 @@ impl Bound {
             strike: pair.strike,
             lower,
             upper,
-            midpoint: 0.5 * (lower + upper),
+            midpoint: lower.midpoint(upper),
             weight: (-4.0 * gap * gap).exp() / width,
         })
     }
@@ -158,15 +158,36 @@ fn least_conflict(bounds: &[Bound], initial: f64) -> f64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::ContractSpec;
+    use crate::ExpiryQuotes;
+    use crate::OptionChain;
+    use crate::Quote;
 
     fn interval(lower: f64, upper: f64) -> Bound {
         Bound {
             strike: 1.0,
             lower,
             upper,
-            midpoint: 0.5 * (lower + upper),
+            midpoint: lower.midpoint(upper),
             weight: 1.0,
         }
+    }
+
+    #[test]
+    fn inverse_parity_survives_overflow_of_the_bound_sum() -> Result<()> {
+        // Equal premiums imply F = K. These spreads put 1/F midway between
+        // 0.5/K and 1.5/K, both finite even though their sum overflows.
+        let strike = f64::MIN_POSITIVE / 2.0;
+        let quotes = vec![
+            Quote::call(strike, 0.125, 0.625),
+            Quote::put(strike, 0.125, 0.625),
+        ];
+        let expiry = ExpiryQuotes::new(1.0, quotes);
+        let input = OptionChain::new(ContractSpec::inverse_spot(), 0.01, vec![expiry]);
+        let chain = input.prepare()?;
+        let bound = Bound::from_pair(&chain, chain.pairs[0][0]).unwrap();
+        assert_eq!(fit_reciprocal(vec![bound]), 1.0 / strike);
+        Ok(())
     }
 
     #[test]

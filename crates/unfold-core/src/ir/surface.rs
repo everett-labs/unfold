@@ -36,6 +36,7 @@ impl FittedSurface {
         quote_selection: Vec<ResolvedQuoteSelection>,
         solver_tol: f64,
     ) -> Self {
+        debug_assert!(!slices.is_empty());
         debug_assert_eq!(slices.len(), carry.times.len());
         debug_assert_eq!(slices.len(), quote_selection.len());
         Self {
@@ -85,31 +86,27 @@ impl<'a> SurfaceRef<'a> {
     }
 
     pub(crate) fn matching_expiry_index(self, expiry: &PreparedExpiry<'_>) -> Option<usize> {
-        (0..self.n_expiries()).find(|&j| {
-            expiry.matches_maturity(self.maturities()[j])
-                && self
-                    .carry
-                    .calendar
-                    .group_of(j)
-                    .key()
-                    .matches_contract(self.carry.spec, expiry)
-        })
+        self.maturities()
+            .iter()
+            .enumerate()
+            .find_map(|(j, &maturity)| {
+                (expiry.matches_maturity(maturity)
+                    && self
+                        .carry
+                        .calendar
+                        .group_of(j)
+                        .key()
+                        .matches_contract(self.carry.spec, expiry))
+                .then_some(j)
+            })
     }
 
     pub(crate) fn curve(self, j: usize) -> &'a CallSpline {
         &self.slices[j].curve
     }
 
-    pub(crate) fn slice_width(self, j: usize) -> f64 {
-        self.slices[j].width
-    }
-
     pub(crate) fn reference_iv(self, j: usize) -> f64 {
         self.slices[j].width / self.maturities()[j].sqrt()
-    }
-
-    pub(crate) fn quoted_strike_range(self, j: usize) -> Option<(f64, f64)> {
-        self.slices[j].quoted_strike_range
     }
 
     pub(crate) fn resolve_zero(self, value: f64) -> f64 {
