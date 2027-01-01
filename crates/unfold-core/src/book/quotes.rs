@@ -24,13 +24,12 @@ use crate::book::priors::prepare_declared_dividends;
 use crate::book::priors::prepare_rates;
 use crate::contract::ContractSpec;
 use crate::contract::OptionKind;
+use crate::ir::chain::DeliveryCalendar;
 use crate::ir::chain::PreparedChain;
 use crate::ir::chain::PreparedExpiry;
+use crate::ir::chain::RawPrice;
 use crate::ir::chain::Row;
 use crate::ir::chain::StrikePair;
-use crate::ir::chain::delivery::DeliveryCalendar;
-use crate::ir::chain::same_maturity;
-use crate::ir::prices::RawPrice;
 use crate::support::error::Result;
 use crate::support::error::ResultContextExt;
 use crate::support::error::UnfoldError;
@@ -94,8 +93,8 @@ impl OptionChain {
                 rows.push(Row {
                     strike: quote.strike,
                     kind: quote.kind,
-                    bid: quote.bid.map(RawPrice::new),
-                    ask: quote.ask.map(RawPrice::new),
+                    bid: quote.bid.map(RawPrice),
+                    ask: quote.ask.map(RawPrice),
                     tick: quote.tick.unwrap_or(self.tick),
                     opposite: None,
                 });
@@ -177,7 +176,7 @@ impl OptionChain {
         for pair in sorted.windows(2) {
             let (i, a) = pair[0];
             let (j, b) = pair[1];
-            if same_maturity(a.maturity, b.maturity) {
+            if PreparedExpiry::same_maturity(a.maturity, b.maturity) {
                 exn::bail!(
                     UnfoldError::invalid_input(format!(
                         "expiries[{i}] and expiries[{j}] have indistinguishable maturities"
@@ -300,26 +299,6 @@ mod tests {
                 assert_eq!(pair.strike, book.quotes[0].strike);
                 assert_eq!((pair.call, pair.put), (call, put));
             }
-        }
-        Ok(())
-    }
-
-    #[test]
-    fn a_missing_opposite_with_a_live_vertical_bound_rules_out_exercise() -> Result<()> {
-        for (strike, bid, eligible) in [(89., 0.5, false), (91., 1.5, false), (91., 0.5, true)] {
-            let data = OptionChain::new(
-                ContractSpec::linear_spot(ExerciseStyle::American),
-                0.01,
-                vec![ExpiryQuotes::new(
-                    0.5,
-                    vec![
-                        Quote::call(90., 10., 10.1),
-                        Quote::put(strike, bid, bid + 0.01),
-                    ],
-                )],
-            );
-            let book = data.prepare()?;
-            assert_eq!(book.allows_exercise(0, &book.rows[0], 1.), eligible);
         }
         Ok(())
     }

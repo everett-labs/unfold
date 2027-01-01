@@ -14,10 +14,6 @@
 
 use crate::ir::carry::Carry;
 use crate::ir::carry::CarrySource;
-use crate::ir::carry::ExercisePlateau;
-use crate::ir::carry::ForwardCurve;
-use crate::ir::carry::Publication;
-use crate::ir::carry::linear_curve;
 use crate::ir::chain::PreparedChain;
 use crate::parity::config::CarryConfig;
 use crate::parity::inverse::estimate as estimate_inverse;
@@ -25,6 +21,10 @@ use crate::parity::joint::fit;
 use crate::parity::pairs::ForwardReference;
 use crate::parity::pairs::ParityData;
 use crate::parity::pairs::collect_with;
+use crate::pricing::carry::ExercisePlateau;
+use crate::pricing::carry::ForwardCurve;
+use crate::pricing::carry::Publication;
+use crate::pricing::carry::linear_curve;
 use crate::support::error::Result;
 use crate::support::error::UnfoldError;
 
@@ -129,11 +129,11 @@ fn extract_plateaus(data: &ParityData) -> Vec<ExercisePlateau> {
     data.exercise_windows
         .iter()
         .map(|e| {
-            let discount = (e.spot - e.call.mid.value()) / e.call.strike;
+            let discount = (e.spot - e.call.mid.0) / e.call.strike;
             ExercisePlateau {
                 expiry: e.expiry,
                 discount,
-                dividend_pv: e.put.mid.value() + e.spot - discount * e.put.strike,
+                dividend_pv: e.put.mid.0 + e.spot - discount * e.put.strike,
             }
         })
         .collect()
@@ -213,7 +213,7 @@ mod tests {
     use crate::PremiumStyle::Upfront;
     use crate::Quote;
     use crate::calibrate::AmericanSolver;
-    use crate::ir::carry::carry_caps;
+    use crate::pricing::carry::carry_caps;
     use crate::query::carry::interpolate_with;
 
     #[test]

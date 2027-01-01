@@ -24,11 +24,11 @@ use crate::calibrate::american::weights::selected_min_tick;
 use crate::calibrate::quotes::sort_nearest;
 use crate::contract::OptionKind;
 use crate::ir::carry::Carry;
-use crate::ir::carry::carry_caps;
-use crate::ir::carry::log_discount_between;
 use crate::ir::chain::PreparedChain;
 use crate::pricing::american::ExerciseTree;
 use crate::pricing::black::implied_s_from_time_value;
+use crate::pricing::carry::carry_caps;
+use crate::pricing::carry::log_discount_between;
 use crate::support::error::Result;
 use crate::support::numerics::median;
 
@@ -504,8 +504,8 @@ fn crossing_rate(
             let mut pairs = chain.pairs[j]
                 .iter()
                 .filter_map(|p| {
-                    let y = chain.rows[p.call].raw_spread()?.midpoint().value()
-                        - chain.rows[p.put].raw_spread()?.midpoint().value();
+                    let y = chain.rows[p.call].raw_spread()?.midpoint().0
+                        - chain.rows[p.put].raw_spread()?.midpoint().0;
                     Some((p.strike, y))
                 })
                 .collect::<Vec<_>>();
@@ -589,9 +589,8 @@ fn front_window_anchored(
             };
             k < 0.97 * front
                 && spread.width() <= 0.01 * spot
-                && spread.bid.value() - put_spread.ask.value() + d0 * k > front + 4. * c.tick
-                && (spread.midpoint().value() + k - spot).abs()
-                    <= 0.5 * spread.width() + 2. * c.tick
+                && spread.bid.0 - put_spread.ask.0 + d0 * k > front + 4. * c.tick
+                && (spread.midpoint().0 + k - spot).abs() <= 0.5 * spread.width() + 2. * c.tick
         })
         .take(2)
         .count()
@@ -624,13 +623,13 @@ fn rejects_smooth_carry(
         let Some((c, p)) = call.raw_spread().zip(put.raw_spread()) else {
             return false;
         };
-        let time_value = p.bid.value() / (max_discount * forward);
+        let time_value = p.bid.0 / (max_discount * forward);
         let sigma = implied_s_from_time_value(k / forward, time_value) / t.sqrt();
         // The call must be cheaper than smooth continuation even across
         // the executable spread and three ticks of combined quote noise.
         sigma.is_finite()
             && tree.price(OptionKind::Call, k, sigma).american
-                > c.ask.value() + 3. * call.tick.hypot(put.tick)
+                > c.ask.0 + 3. * call.tick.hypot(put.tick)
     })
 }
 
@@ -681,9 +680,9 @@ fn front_window_unanchored(
                 let sign = if kind == OptionKind::Call { 1. } else { -1. };
                 Some(Level {
                     strike: r.strike,
-                    bid: r.strike + sign * q.bid.value(),
-                    mid: r.strike + sign * q.midpoint().value(),
-                    ask: r.strike + sign * q.ask.value(),
+                    bid: r.strike + sign * q.bid.0,
+                    mid: r.strike + sign * q.midpoint().0,
+                    ask: r.strike + sign * q.ask.0,
                 })
             })
             .collect::<Vec<_>>();
@@ -805,7 +804,7 @@ fn cash_evidence(
         let c = chain.rows[p.pair.call].raw_spread()?;
         let put = chain.rows[p.pair.put].raw_spread()?;
         Some((
-            at.d[k] * p.pair.strike + c.midpoint().value() - put.midpoint().value(),
+            at.d[k] * p.pair.strike + c.midpoint().0 - put.midpoint().0,
             (c.width() + put.width()) * 0.5,
         ))
     };
@@ -1245,7 +1244,7 @@ impl DeclaredRefutation<'_> {
         let level = |idx: usize, p: &Parity| {
             let c = self.chain.rows[p.pair.call].raw_spread()?;
             let put = self.chain.rows[p.pair.put].raw_spread()?;
-            Some(self.base.d[idx] * p.pair.strike + c.midpoint().value() - put.midpoint().value())
+            Some(self.base.d[idx] * p.pair.strike + c.midpoint().0 - put.midpoint().0)
         };
         let mut right_drops: Vec<f64> = self.books[j - 1]
             .iter()

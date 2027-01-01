@@ -30,12 +30,11 @@ use crate::contract::OptionKind;
 use crate::contract::QuoteSelection;
 use crate::contract::ResolvedQuoteSelection;
 use crate::ir::carry::Carry;
+use crate::ir::chain::DeliverySlice;
 use crate::ir::chain::PreparedChain;
+use crate::ir::chain::RawPrice;
+use crate::ir::chain::RawSpread;
 use crate::ir::chain::Row as ChainRow;
-use crate::ir::chain::delivery::DeliverySlice;
-use crate::ir::prices::NormalizedCall;
-use crate::ir::prices::RawPrice;
-use crate::ir::prices::RawSpread;
 use crate::ir::spline::CallSpline;
 use crate::ir::spline::ExpirySpline;
 use crate::pricing::american::exercise_floor_for_expiry;
@@ -49,11 +48,11 @@ use crate::support::numerics::smoothstep;
 
 /// The preliminary curve uses raw prices as European proxies.
 /// Convert puts by put-call parity c - p = 1 - x.
-pub(super) fn pilot_call(kind: OptionKind, price: RawPrice, scale: f64, x: f64) -> NormalizedCall {
-    NormalizedCall::new(match kind {
-        OptionKind::Call => price.value() / scale,
-        OptionKind::Put => price.value() / scale + (1.0 - x),
-    })
+pub(super) fn pilot_call(kind: OptionKind, price: RawPrice, scale: f64, x: f64) -> f64 {
+    match kind {
+        OptionKind::Call => price.0 / scale,
+        OptionKind::Put => price.0 / scale + (1.0 - x),
+    }
 }
 
 /// European-equivalent call premium in contract units.
@@ -61,8 +60,8 @@ pub(super) fn pilot_call(kind: OptionKind, price: RawPrice, scale: f64, x: f64) 
 pub(super) struct EuropeanCall(f64);
 
 impl EuropeanCall {
-    pub(super) fn from_normalized(call: NormalizedCall, scale: f64) -> Self {
-        Self(call.value() * scale)
+    pub(super) fn from_normalized(call: f64, scale: f64) -> Self {
+        Self(call * scale)
     }
 
     pub(super) fn value(self) -> f64 {
@@ -339,9 +338,9 @@ pub(super) fn observations(
                     // quotes.
                     let tail_informative = evidence
                         .spread
-                        .is_some_and(|s| s.width() <= 16. * s.bid.value().max(row.tick));
+                        .is_some_and(|s| s.width() <= 16. * s.bid.0.max(row.tick));
                     let midpoint = evidence.midpoint.map(|(m, w)| (target(m), w));
-                    let time_value = mid.map(|m| m.value() / scale - row.kind.intrinsic(1., x));
+                    let time_value = mid.map(|m| m.0 / scale - row.kind.intrinsic(1., x));
                     let noise = if upfront_american {
                         // Allow for exercise value in the raw pilot.
                         let depth = row.kind.intrinsic(1., x) * scale;
@@ -410,12 +409,12 @@ pub(super) fn observations(
                                         || (row.kind == OptionKind::Call && x > 1.))
                             })
                             .map(|ask| {
-                                let upper = ask.value();
+                                let upper = ask.0;
                                 if chain.spec.is_american() {
                                     return upper / scale;
                                 }
                                 // Fade the midpoint into the ask as the bid disappears.
-                                let bid = row.bid.map_or(0., RawPrice::value);
+                                let bid = row.bid.map_or(0., |p| p.0);
                                 let trust = bid / upper;
                                 (upper - 0.5 * trust * (upper - bid)) / scale
                             }),
@@ -794,10 +793,7 @@ pub(super) fn weights(
         .iter()
         .map(|o| SmoothingSample {
             x: o.x,
-            residual: o.residual(EuropeanCall::from_normalized(
-                probe.normalized_call(o.x),
-                price_scale,
-            )),
+            residual: o.residual(EuropeanCall::from_normalized(probe.call(o.x), price_scale)),
             noise: o.noise,
             probe_noise: o.probe_noise(),
             has_spread: o.has_spread(),
@@ -1010,17 +1006,15 @@ impl ContinuationEvidence {
         let midpoint = spread.and_then(|s| {
             let mid = s.midpoint();
             let confidence = floor.map_or(1., |f| {
-                let signal = (mid.value() - f).max(0.);
+                let signal = (mid.0 - f).max(0.);
                 (signal / signal.hypot(row.tick.max(half))).powi(2)
             });
             (confidence.is_finite() && confidence > 0.).then_some((mid, confidence))
         });
         Self {
             raw_bid: row.bid.is_some(),
-            bid: row.bid.filter(|b| floor.is_none_or(|f| b.value() > f)),
-            ask: row
-                .ask
-                .map(|a| floor.map_or(a, |f| RawPrice::new(a.value().max(f)))),
+            bid: row.bid.filter(|b| floor.is_none_or(|f| b.0 > f)),
+            ask: row.ask.map(|a| floor.map_or(a, |f| RawPrice(a.0.max(f)))),
             spread,
             midpoint,
             noise: row.tick.hypot(half),

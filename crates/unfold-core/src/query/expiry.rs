@@ -25,7 +25,6 @@ use crate::contract::DeltaBasis;
 use crate::contract::OptionKind;
 use crate::ir::carry::CarrySource;
 use crate::ir::chain::PreparedExpiry;
-use crate::ir::prices::NormalizedCall;
 use crate::pricing::black::BlackGreeks;
 use crate::pricing::black::GreekScale;
 use crate::pricing::black::filter_iv;
@@ -416,7 +415,7 @@ impl<'a> InterpolatedExpiryView<'a> {
         Ok(match self.source {
             Source::Mixture(mix) => {
                 let call = mix.blend(|e| e.surface.curve(e.index).call(x.0));
-                usable_iv(x.0, NormalizedCall::new(call), self.maturity())
+                usable_iv(x.0, call, self.maturity())
             }
             Source::Contracted(c) => {
                 let iv = implied_s_from_time_value(x.0, c.time_value(x)?) / self.maturity().sqrt();
@@ -482,9 +481,8 @@ impl Coordinate {
 /// the implied volatility of [`Expiry::european_price`].
 #[inline]
 fn smoothed_iv_at_ratio(view: QuerySurface<'_>, j: usize, x: f64) -> f64 {
-    let call = view.curve(j).normalized_call(x);
-    let c = call.value();
-    let time_value = if x >= 1.0 { c } else { c - (1.0 - x) };
+    let call = view.curve(j).call(x);
+    let time_value = if x >= 1.0 { call } else { call - (1.0 - x) };
     let strict_iv = implied_vol_from_normalized_call(x, call, view.maturities()[j]);
     let reference_iv = view.reference_iv(j);
     let (tail_delta_l, tail_delta_r) = tail_deltas(view, j);
@@ -565,7 +563,7 @@ fn tail_offset(view: QuerySurface<'_>, j: usize, wing: OptionKind, density_floor
         }
         x = 0.5 * (inside + outside);
     }
-    let call = curve.normalized_call(x);
+    let call = curve.call(x);
     let iv = implied_vol_from_normalized_call(x, call, view.maturities()[j]);
     let reference = view.reference_iv(j);
     if iv.is_finite() && reference.is_finite() {
@@ -610,7 +608,7 @@ impl Source<'_> {
             Self::Mixture(Mixture::Blended { lo, .. }) => lo,
             Self::Contracted(c) => c.expiry,
         };
-        if expiry.surface.spec.is_inverse() {
+        if expiry.surface.carry.spec.is_inverse() {
             1.
         } else {
             prepaid.unwrap_or_else(|| self.forward())

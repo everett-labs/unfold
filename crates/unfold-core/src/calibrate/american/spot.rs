@@ -55,11 +55,11 @@ use crate::calibrate::quotes::Smoothing;
 use crate::contract::OptionKind;
 use crate::contract::ResolvedQuoteSelection;
 use crate::ir::carry::Carry;
-use crate::ir::carry::MIN_PUBLISHED_DIVIDEND_RATIO;
-use crate::ir::carry::carry_caps;
 use crate::ir::chain::PreparedChain;
-use crate::ir::spline::SplineSolution;
+use crate::ir::spline::ExpirySpline;
 use crate::pricing::calendar::ContractPricer;
+use crate::pricing::carry::MIN_PUBLISHED_DIVIDEND_RATIO;
+use crate::pricing::carry::carry_caps;
 use crate::pricing::clock::Anchor;
 use crate::support::error::ErrorKind::SolverFailure;
 use crate::support::error::Result;
@@ -168,7 +168,6 @@ impl<'a> Driver<'a> {
         let pilot = Candidate::new(
             probe.solution(),
             base.clone(),
-            chain.spec,
             selection.to_vec(),
             cfg.american.min_tree_steps,
             cfg.spline.solver_tol,
@@ -492,8 +491,8 @@ impl<'a> Driver<'a> {
             for i in rows.filter(|&i| self.selected[i] && self.reliability[i] > 0.) {
                 let r = &chain.rows[i];
                 let v = pricer.price(r.kind, r.strike)?;
-                let miss = r.bid.map_or(0., |b| (b.value() - v).max(0.))
-                    + r.ask.map_or(0., |a| (v - a.value()).max(0.));
+                let miss = r.bid.map_or(0., |b| (b.0 - v).max(0.))
+                    + r.ask.map_or(0., |a| (v - a.0).max(0.));
                 // Use the raw parity noise scale and the same pilot
                 // reliability on both supports. A wide quote can miss
                 // by many ticks while contributing little information.
@@ -547,11 +546,10 @@ impl<'a> Driver<'a> {
         }
     }
 
-    fn surface(&self, solution: SplineSolution, carry: Carry) -> Candidate {
+    fn surface(&self, solution: Vec<ExpirySpline>, carry: Carry) -> Candidate {
         Candidate::new(
             solution,
             carry,
-            self.probe.chain.spec,
             self.selection.to_vec(),
             self.cfg.american.min_tree_steps,
             self.cfg.spline.solver_tol,

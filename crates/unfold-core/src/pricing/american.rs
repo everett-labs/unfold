@@ -30,8 +30,7 @@ use crate::contract::OptionKind;
 use crate::ir::carry::Carry;
 use crate::ir::carry::DividendSchedule;
 use crate::ir::carry::ImpliedDividend;
-use crate::ir::chain::delivery::DeliveryGroup;
-use crate::ir::prices::ContractPrice;
+use crate::ir::chain::DeliveryGroup;
 use crate::pricing::american::grid::Lattice;
 use crate::pricing::american::tangent::Tangent;
 use crate::pricing::american::tangent::trace_fits;
@@ -230,6 +229,10 @@ impl ExerciseTree {
         }
     }
 }
+
+/// Premium under the fitted exercise style, in the same units as the quote.
+#[derive(Clone, Copy)]
+pub(crate) struct ContractPrice(pub(crate) f64);
 
 /// Contract-unit prices on one surface, keyed by expiry, tree resolution and refinement.
 #[derive(Default)]

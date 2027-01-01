@@ -17,11 +17,11 @@
 
 use crate::ir::carry::Carry;
 use crate::ir::carry::CarrySource;
-use crate::ir::carry::ForwardCurve;
-use crate::ir::carry::fill_missing_forwards;
 use crate::ir::chain::PreparedChain;
 use crate::ir::chain::StrikePair;
 use crate::parity::pairs::PriceDifference;
+use crate::pricing::carry::ForwardCurve;
+use crate::pricing::carry::fill_missing_forwards;
 use crate::support::error::Result;
 use crate::support::numerics::median;
 
@@ -85,7 +85,7 @@ impl Bound {
 
         let pair_tick = chain.pair_tick(pair);
         let width = difference.width().max(pair_tick);
-        let gap = (call.midpoint().value() - put.midpoint().value()).abs();
+        let gap = (call.midpoint().0 - put.midpoint().0).abs();
         Some(Self {
             strike: pair.strike,
             lower,

@@ -53,16 +53,12 @@ use crate::contract::ResolvedQuoteSelection;
 use crate::ir::carry::Carry;
 use crate::ir::carry::CarrySource::JointFit;
 use crate::ir::carry::CarrySource::SpotReference;
-use crate::ir::carry::MIN_PUBLISHED_DIVIDEND_RATIO;
-use crate::ir::carry::carry_caps;
-use crate::ir::carry::log_discount_between;
 use crate::ir::chain::PreparedChain;
 use crate::ir::chain::PreparedRateCurve;
-use crate::ir::chain::RATE_DEADBAND;
+use crate::ir::chain::RawSpread;
 use crate::ir::chain::Row as ChainRow;
-use crate::ir::prices::NormalizedCall;
-use crate::ir::prices::RawSpread;
-use crate::ir::spline::SplineSolution;
+use crate::ir::spline::CallSpline;
+use crate::ir::spline::ExpirySpline;
 use crate::pricing::american::TerminalPrices;
 use crate::pricing::american::TreeMarket;
 use crate::pricing::black::normalized_vega_sigma;
@@ -70,6 +66,10 @@ use crate::pricing::black::total_variance;
 use crate::pricing::calendar::CalendarPricers;
 use crate::pricing::calendar::ContractPricer;
 use crate::pricing::calendar::violations;
+use crate::pricing::carry::MIN_PUBLISHED_DIVIDEND_RATIO;
+use crate::pricing::carry::RATE_DEADBAND;
+use crate::pricing::carry::carry_caps;
+use crate::pricing::carry::log_discount_between;
 use crate::pricing::clock::exercise_iv_status;
 use crate::pricing::shape::SplineMeasurement;
 use crate::support::error::Result;
@@ -953,7 +953,7 @@ impl<'a> Step<'a> {
 }
 
 impl<'a> Step<'a> {
-    pub(super) fn warm(&mut self) -> Result<(SplineSolution, Carry)> {
+    pub(super) fn warm(&mut self) -> Result<(Vec<ExpirySpline>, Carry)> {
         let mut qp = Qp::default();
         let linear = self.prepare(&mut qp)?;
         let chain = self.probe.chain;
@@ -985,8 +985,8 @@ impl<'a> Step<'a> {
                 }
             }
             for q in rows {
-                let res = q.row.bid.map_or(0., |b| (b.value() - q.value).max(0.))
-                    - q.row.ask.map_or(0., |a| (q.value - a.value()).max(0.));
+                let res = q.row.bid.map_or(0., |b| (b.0 - q.value).max(0.))
+                    - q.row.ask.map_or(0., |a| (q.value - a.0).max(0.));
                 let w = (1. - q.slope).powi(2) * q.weight;
                 if w > 0. && res != 0. {
                     let row = (q.carry_move.clone() + Row::constant(-res)) * (1. / q.noise);
@@ -1030,7 +1030,7 @@ impl<'a> Step<'a> {
                 }
                 let w = q.center;
                 if let Some(s) = q.row.raw_spread() {
-                    let r = (v.clone() - Row::constant(s.midpoint().value())) * (1. / q.noise);
+                    let r = (v.clone() - Row::constant(s.midpoint().0)) * (1. / q.noise);
                     loss.push((r.clone(), w * q.weight));
                     loss.push((r * -1., w * q.weight));
                 }
@@ -1038,7 +1038,7 @@ impl<'a> Step<'a> {
                     for (bound, sign) in [(q.row.bid, -1.), (q.row.ask, 1.)] {
                         if let Some(b) = bound {
                             loss.push((
-                                (v.clone() - Row::constant(b.value() - sign * q.inset))
+                                (v.clone() - Row::constant(b.0 - sign * q.inset))
                                     * (sign / q.noise),
                                 (1. - w) * q.weight,
                             ));
@@ -1341,7 +1341,7 @@ impl<'a> Step<'a> {
                 let h = bump / at.a[j];
                 let h = if atm + h >= 1. { -h } else { h };
                 if let Some((next, inverse)) = perturb(atm, h).filter(|&(x, _)| x < 1.) {
-                    shifted = shifted.shift_clock(j, NormalizedCall::new(next));
+                    shifted = shifted.shift_clock(j, next);
                     visit(bases[j].call(1.) * inverse, &shifted);
                 }
             }
@@ -1353,11 +1353,24 @@ impl<'a> Step<'a> {
         &self,
         trial: &Candidate,
         alpha: f64,
-        make: &impl Fn(SplineSolution, Carry) -> Candidate,
+        make: &impl Fn(Vec<ExpirySpline>, Carry) -> Candidate,
     ) -> Result<Option<Extrapolated>> {
         let chain = self.probe.chain;
+        let step_vec = |a: &[f64], b: &[f64]| -> Vec<f64> {
+            a.iter()
+                .zip(b)
+                .map(|(&u, &v)| u + alpha * (v - u))
+                .collect()
+        };
         let curves = (0..chain.expiries.len())
-            .map(|j| self.current.curve(j).extrapolate(trial.curve(j), alpha))
+            .map(|j| {
+                let base = self.current.curve(j);
+                let other = trial.curve(j);
+                let controls = step_vec(base.controls(), other.controls());
+                let put = base.put + alpha * (other.put - base.put);
+                let (power, rate) = base.tails();
+                CallSpline::from_controls(base.breaks(), controls, put, power, rate)
+            })
             .collect::<Vec<_>>();
         if curves
             .iter()
@@ -1374,12 +1387,6 @@ impl<'a> Step<'a> {
         let at = self.current.carry();
         let before = DecodedCarry::from_curve(at);
         let after = DecodedCarry::from_curve(trial.carry());
-        let step_vec = |a: &[f64], b: &[f64]| -> Vec<f64> {
-            a.iter()
-                .zip(b)
-                .map(|(&u, &v)| u + alpha * (v - u))
-                .collect()
-        };
         let raw = DecodedCarry {
             spot: before.spot + alpha * (after.spot - before.spot),
             forward: step_vec(&before.forward, &after.forward),
@@ -2013,9 +2020,9 @@ impl<'a> Step<'a> {
                 let i = q.index;
                 let r = &chain.rows[i];
                 let (target, half, sign) = match (r.raw_spread(), r.bid, r.ask) {
-                    (Some(s), _, _) => (s.midpoint().value(), s.width() / 2., 1.),
-                    (None, Some(b), _) => (b.value(), 0., -1.),
-                    (None, None, Some(a)) => (a.value(), 0., 1.),
+                    (Some(s), _, _) => (s.midpoint().0, s.width() / 2., 1.),
+                    (None, Some(b), _) => (b.0, 0., -1.),
+                    (None, None, Some(a)) => (a.0, 0., 1.),
                     (None, None, None) => continue,
                 };
                 let floor = self.probe.cfg.noise_floor_vp * 0.01 * q.vega;
@@ -2151,7 +2158,7 @@ impl<'a> Step<'a> {
             let pricer = ContractPricer::try_new(trial.pricing(), j)?;
             let mut local_cache = TerminalPrices::default();
             let mut reprice = |kind, k| -> Result<(f64, f64)> {
-                let price = pricer.audit_price(kind, k, Some(&mut local_cache))?.value();
+                let price = pricer.audit_price(kind, k, Some(&mut local_cache))?.0;
                 Ok((price, price - pricer.european_price(kind, k)?))
             };
             let mut local_change = 0.;
@@ -2399,7 +2406,7 @@ fn confidence(row: &ChainRow, confirmed: bool) -> f64 {
     row.raw_spread().map_or(0., |q| {
         let width = q.width() / row.tick;
         let narrow = (12. / width).min(1.).powi(2);
-        let rel = q.width() / q.midpoint().value().max(row.tick);
+        let rel = q.width() / q.midpoint().0.max(row.tick);
         let floor = if confirmed { 0.9 } else { 0.4 };
         (floor + (1. - floor) * narrow)
             * (0.25
@@ -2438,8 +2445,8 @@ impl<'a> QuoteModel<'a> {
                 if self.center >= 1. {
                     return mid;
                 }
-                let outside = (spread.bid.value() + self.inset - price).max(0.)
-                    + (price + self.inset - spread.ask.value()).max(0.);
+                let outside = (spread.bid.0 + self.inset - price).max(0.)
+                    + (price + self.inset - spread.ask.0).max(0.);
                 mid + (1. - self.center) * huber(outside / self.noise)
             } else {
                 huber(((price - self.target) * self.scale).max(0.))
@@ -2501,8 +2508,8 @@ impl<'a> PairInterval<'a> {
             return None;
         }
         let (call_spread, put_spread) = (call.raw_spread()?, put.raw_spread()?);
-        let lower = call_spread.bid.value() - put_spread.ask.value();
-        let upper = call_spread.ask.value() - put_spread.bid.value();
+        let lower = call_spread.bid.0 - put_spread.ask.0;
+        let upper = call_spread.ask.0 - put_spread.bid.0;
         if lower > upper {
             return None;
         }
@@ -2989,8 +2996,8 @@ fn add_quote_losses(qp: &mut Qp, pending: &mut Vec<PendingLoss>, terms: &QuoteLo
     let edge_weight = (1. - terms.center) * terms.weight;
     if edge_weight > 0. {
         for (limit, side) in [
-            (spread.bid.value() + terms.inset, -1.),
-            (spread.ask.value() - terms.inset, 1.),
+            (spread.bid.0 + terms.inset, -1.),
+            (spread.ask.0 - terms.inset, 1.),
         ] {
             let edge_err = side * (terms.value - limit) / terms.noise;
             let edge_row = terms.movement.clone() * (side / terms.noise) + Row::constant(edge_err);

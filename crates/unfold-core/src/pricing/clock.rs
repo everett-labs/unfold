@@ -19,9 +19,8 @@ use std::iter;
 use std::ops::Deref;
 use std::sync::OnceLock;
 
-use crate::ir::chain::delivery::DeliveryGroup;
-use crate::ir::chain::delivery::DeliveryGroupId;
-use crate::ir::prices::NormalizedCall;
+use crate::ir::chain::DeliveryGroup;
+use crate::ir::chain::DeliveryGroupId;
 use crate::ir::surface::SurfaceRef;
 use crate::pricing::black::implied_s_from_normalized_call;
 use crate::pricing::black::usable_iv;
@@ -76,14 +75,14 @@ impl fmt::Debug for TreeClocks {
 
 impl TreeClocks {
     pub(crate) fn new(surface: SurfaceRef<'_>) -> Self {
-        Self(if surface.spec.is_american() {
+        Self(if surface.carry.spec.is_american() {
             vec![OnceLock::new(); surface.carry.calendar.groups().len()]
         } else {
             Vec::new()
         })
     }
 
-    pub(crate) fn shift(&mut self, surface: SurfaceRef<'_>, j: usize, call: NormalizedCall) {
+    pub(crate) fn shift(&mut self, surface: SurfaceRef<'_>, j: usize, call: f64) {
         let group = surface.carry.calendar.group_of(j);
         self.0[group.id().index()] = OnceLock::from(tree_clock(surface, group, Some((j, call))));
     }
@@ -132,7 +131,7 @@ impl<'a> PricingSurface<'a> {
     }
 
     pub(super) fn delivery_tree_times(&self, group: DeliveryGroupId) -> &'a [f64] {
-        debug_assert!(self.spec.is_american());
+        debug_assert!(self.carry.spec.is_american());
         &self.tree_clock_for(group).times
     }
 
@@ -190,11 +189,7 @@ impl<'a> Anchor<'a> {
 
 #[inline]
 pub(crate) fn iv_at_ratio(surface: SurfaceRef<'_>, j: usize, x: f64) -> Option<f64> {
-    usable_iv(
-        x,
-        surface.curve(j).normalized_call(x),
-        surface.maturities()[j],
-    )
+    usable_iv(x, surface.curve(j).call(x), surface.maturities()[j])
 }
 
 /// Use fitted IV for the exercise tree, falling back to the reference IV
@@ -234,13 +229,13 @@ pub(crate) fn variance_clock(
 fn increasing_variances(
     surface: SurfaceRef<'_>,
     indices: impl Iterator<Item = usize>,
-    shift: Option<(usize, NormalizedCall)>,
+    shift: Option<(usize, f64)>,
     origin: Option<f64>,
 ) -> impl Iterator<Item = f64> {
     indices.scan(origin, move |previous, j| {
         let call = match shift {
             Some((i, shifted)) if j == i => shifted,
-            _ => surface.curve(j).normalized_call(1.0),
+            _ => surface.curve(j).call(1.0),
         };
         let s = implied_s_from_normalized_call(1.0, call);
         let value = if s.is_finite() {
@@ -259,9 +254,9 @@ fn increasing_variances(
 fn tree_clock(
     surface: SurfaceRef<'_>,
     group: &DeliveryGroup,
-    shift: Option<(usize, NormalizedCall)>,
+    shift: Option<(usize, f64)>,
 ) -> TreeClock {
-    if surface.spec.is_futures() && !surface.carry.shares_futures_tree(group) {
+    if surface.carry.spec.is_futures() && !surface.carry.shares_futures_tree(group) {
         return TreeClock::default();
     }
     let indices = group.expiries();
@@ -269,7 +264,7 @@ fn tree_clock(
         .chain(indices.iter().map(|&j| surface.maturities()[j]))
         .collect::<Vec<_>>();
     // Shared futures include the fixed origin in the monotonicity pass.
-    let origin = surface.spec.is_futures().then_some(0.);
+    let origin = surface.carry.spec.is_futures().then_some(0.);
     let mut variances = Vec::with_capacity(times.len());
     variances.push(0.);
     variances.extend(increasing_variances(
@@ -279,7 +274,7 @@ fn tree_clock(
         origin,
     ));
     let mut clock = TreeClock { times, variances };
-    if !surface.spec.is_futures() {
+    if !surface.carry.spec.is_futures() {
         clock.bound_spot_rates();
     }
     clock

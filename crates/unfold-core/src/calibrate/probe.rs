@@ -46,12 +46,11 @@ use crate::contract::OptionKind;
 use crate::contract::QuoteSelection;
 use crate::contract::ResolvedQuoteSelection;
 use crate::ir::carry::Carry;
+use crate::ir::chain::DeliveryGroupId;
+use crate::ir::chain::DeliveryPair;
 use crate::ir::chain::PreparedChain;
-use crate::ir::chain::delivery::DeliveryGroupId;
-use crate::ir::chain::delivery::DeliveryPair;
 use crate::ir::spline::CallSpline;
 use crate::ir::spline::ExpirySpline;
-use crate::ir::spline::SplineSolution;
 use crate::ir::surface::SurfaceRef;
 use crate::pricing::american::TerminalPrices;
 use crate::pricing::black::implied_s_from_time_value;
@@ -84,9 +83,9 @@ pub(super) fn map_expiries<T: Send>(
 pub(super) fn spline_solution(
     curves: Vec<CallSpline>,
     observations: &[ExpiryObservations],
-) -> SplineSolution {
+) -> Vec<ExpirySpline> {
     debug_assert_eq!(curves.len(), observations.len());
-    let slices = curves
+    curves
         .into_iter()
         .zip(observations)
         .map(|(curve, expiry)| ExpirySpline {
@@ -94,8 +93,7 @@ pub(super) fn spline_solution(
             width: expiry.width,
             quoted_strike_range: expiry.quoted_strike_range,
         })
-        .collect();
-    SplineSolution { slices }
+        .collect()
 }
 
 pub(super) struct CalendarCut {
@@ -321,7 +319,7 @@ impl<'a> Probe<'a> {
         })
     }
 
-    pub(super) fn solution(&self) -> SplineSolution {
+    pub(super) fn solution(&self) -> Vec<ExpirySpline> {
         spline_solution(self.curves.clone(), &self.observations)
     }
 
@@ -329,7 +327,7 @@ impl<'a> Probe<'a> {
         &self,
         anchor: Option<Anchor<'_>>,
         calendar_cuts: &mut Vec<CalendarCut>,
-        surface: &impl Fn(SplineSolution, Carry) -> Candidate,
+        surface: &impl Fn(Vec<ExpirySpline>, Carry) -> Candidate,
         mut step: Option<&mut Step<'_>>,
         standalone_smoothing: Option<Smoothing>,
     ) -> Result<(Candidate, SolverStatus, TerminalPrices)> {
@@ -389,10 +387,7 @@ impl<'a> Probe<'a> {
                         &mut qp,
                         &mut pending,
                         basis.call(o.x) * carry.premium_scale(j),
-                        EuropeanCall::from_normalized(
-                            pilot.normalized_call(o.x),
-                            carry.premium_scale(j),
-                        ),
+                        EuropeanCall::from_normalized(pilot.call(o.x), carry.premium_scale(j)),
                         weight,
                     );
                 }
@@ -780,7 +775,7 @@ impl<'a> Probe<'a> {
                                     .at_expiries(index)?,
                             ),
                         };
-                        Ok(price.shifted(pricer, *kind, *k).at_expiries(index)?.value())
+                        Ok(price.shifted(pricer, *kind, *k).at_expiries(index)?.0)
                     };
                     let gap = near.value() - far.value();
                     let moved = leg(i, *near).and_then(|a| leg(j, *far).map(|b| a - b));
@@ -867,7 +862,7 @@ impl<'a> AnchorTarget<'a> {
         let previous_calendar = &surface.carry.calendar;
         for group in chain.calendar.groups() {
             let first = &chain.expiries[group.first_expiry()];
-            let Some(id) = previous_calendar.matching_group(surface.spec, first) else {
+            let Some(id) = previous_calendar.matching_group(surface.carry.spec, first) else {
                 continue;
             };
             for &j in group.expiries() {
@@ -892,7 +887,7 @@ impl<'a> AnchorTarget<'a> {
             right
         };
         let distance = (times[nearest] - t).abs();
-        let exact = if surface.spec.is_futures() {
+        let exact = if surface.carry.spec.is_futures() {
             distance <= 1e-12
         } else {
             distance < 1e-12

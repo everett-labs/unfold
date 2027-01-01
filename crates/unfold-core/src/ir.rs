@@ -12,10 +12,10 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//! Pure domain data dictionary shared across pricing, calibration, query, and snapshot layers.
+//! Stage-boundary intermediate representations passed between pipeline passes:
+//! normalized option chains, fitted carry curves, call splines, and assembled surfaces.
 
 pub(crate) mod carry;
 pub(crate) mod chain;
-pub(crate) mod prices;
 pub(crate) mod spline;
 pub(crate) mod surface;

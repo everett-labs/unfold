@@ -1505,9 +1505,9 @@ fn scan_visibility(source: &str, importer: &[&str], imports: &str) -> Vec<String
         "unfold-core",
         &[
             (
-                "src/ir/chain/delivery.rs",
+                "src/ir/chain.rs",
                 SourceScope::Production,
-                &["ir", "chain", "delivery"],
+                &["ir", "chain"],
                 source,
             ),
             (&path, SourceScope::Production, importer, imports),
@@ -1519,8 +1519,8 @@ fn scan_visibility(source: &str, importer: &[&str], imports: &str) -> Vec<String
 fn descendants_inherit_private_items() {
     let errors = scan_visibility(
         "pub(crate) fn price() {} pub(super) const SCALE: u8 = 1;",
-        &["ir", "chain", "delivery", "grid"],
-        "use crate::ir::chain::delivery::{price, SCALE};",
+        &["ir", "chain", "grid"],
+        "use crate::ir::chain::{price, SCALE};",
     );
     assert_eq!(errors.len(), 2, "{errors:?}");
     assert!(
@@ -1535,13 +1535,13 @@ fn descendants_inherit_private_items() {
 fn sibling_import_only_needs_parent_visibility() {
     let errors = scan_visibility(
         "pub(crate) static RATE: u8 = 0;",
-        &["ir", "chain", "quotes"],
-        "use crate::ir::chain::delivery::RATE as BASE;",
+        &["ir", "carry"],
+        "use crate::ir::chain::RATE as BASE;",
     );
     assert_eq!(
         errors,
         [
-            "src/ir/chain/delivery.rs:1:1: item `crate::ir::chain::delivery::RATE` is only used within `crate::ir::chain` in production; narrow visibility to `pub(super)`"
+            "src/ir/chain.rs:1:1: item `crate::ir::chain::RATE` is only used within `crate::ir` in production; narrow visibility to `pub(super)`"
         ]
     );
 }
@@ -1549,23 +1549,24 @@ fn sibling_import_only_needs_parent_visibility() {
 #[test]
 fn imports_across_subtrees_need_the_common_ancestor() {
     let errors = scan_visibility(
-        "pub(crate) mod units { pub(in crate::ir) struct Price; }",
+        "pub(crate) mod units {\npub(crate) struct Price;\n}",
         &["ir", "surface"],
-        "use crate::ir::chain::delivery::units::Price;",
+        "use crate::ir::chain::units::Price;",
     );
     assert_eq!(
         errors,
         [
-            "src/ir/chain/delivery.rs:1:1: item `crate::ir::chain::delivery::units` is only used within `crate::ir` in production; narrow visibility to `pub(in crate::ir)`"
+            "src/ir/chain.rs:1:1: item `crate::ir::chain::units` is only used within `crate::ir` in production; narrow visibility to `pub(super)`",
+            "src/ir/chain.rs:2:1: item `crate::ir::chain::units::Price` is only used within `crate::ir` in production; narrow visibility to `pub(in crate::ir)`"
         ]
     );
     let errors = scan_visibility(
         "pub(crate) enum Side { Buy }",
         &["ir", "surface"],
-        "use crate::ir::chain::delivery::Side::Buy;",
+        "use crate::ir::chain::Side::Buy;",
     );
     assert_eq!(errors.len(), 1, "{errors:?}");
-    assert!(errors[0].ends_with("narrow visibility to `pub(in crate::ir)`"));
+    assert!(errors[0].ends_with("narrow visibility to `pub(super)`"));
 }
 
 #[test]
@@ -1618,10 +1619,10 @@ fn cross_layer_imports_and_macro_imports_require_crate_visibility() {
         "pub(crate) trait Tick {} pub(crate) union Bits { raw: u8 } pub(crate) const MASK: u8 = 1;",
         &["pricing", "american"],
         r#"
-            use crate::ir::chain::delivery::Tick as _;
+            use crate::ir::chain::Tick as _;
             macro_rules! m { () => {
-                use crate::ir::chain::delivery::Bits;
-                use $crate::ir::chain::delivery::MASK;
+                use crate::ir::chain::Bits;
+                use $crate::ir::chain::MASK;
             } }
         "#,
     );
@@ -1641,7 +1642,7 @@ fn inferred_types_propagate_through_methods_aliases_and_fields_to_a_fixed_point(
             pub(crate) fn make() -> Owner { Owner }
         "#,
         &["pricing", "american"],
-        "use crate::ir::chain::delivery::make;",
+        "use crate::ir::chain::make;",
     );
     assert!(errors.is_empty(), "{errors:?}");
 }
@@ -1652,9 +1653,9 @@ fn associated_types_and_imported_impl_owners_propagate_visibility() {
         "unfold-core",
         &[
             (
-                "src/ir/prices.rs",
+                "src/ir/chain.rs",
                 SourceScope::Production,
-                &["ir", "prices"],
+                &["ir", "chain"],
                 "pub(crate) struct Owner;",
             ),
             (
@@ -1662,7 +1663,7 @@ fn associated_types_and_imported_impl_owners_propagate_visibility() {
                 SourceScope::Production,
                 &["ir", "carry"],
                 r#"
-            use crate::ir::prices::Owner as Local;
+            use crate::ir::chain::Owner as Local;
             pub(crate) struct Output;
             pub(crate) struct Extra;
             pub(crate) trait Measure { type Value; fn extra(&self) -> Extra; }
@@ -1673,7 +1674,7 @@ fn associated_types_and_imported_impl_owners_propagate_visibility() {
                 "src/pricing/american.rs",
                 SourceScope::Production,
                 &["pricing", "american"],
-                "use crate::ir::prices::Owner;",
+                "use crate::ir::chain::Owner;",
             ),
         ],
     );
@@ -1693,10 +1694,10 @@ fn private_and_gated_members_and_method_bodies_do_not_expose_types() {
             }
         "#,
         &["pricing", "american"],
-        "use crate::ir::chain::delivery::Owner;",
+        "use crate::ir::chain::Owner;",
     );
     assert_eq!(errors.len(), 1, "{errors:?}");
-    assert!(errors[0].contains("delivery::Hidden") && errors[0].ends_with("make it private"));
+    assert!(errors[0].contains("chain::Hidden") && errors[0].ends_with("make it private"));
 }
 
 #[test]

@@ -13,9 +13,9 @@
 // limitations under the License.
 
 use crate::contract::ContractSpec;
-use crate::ir::carry::discount_bounds;
-use crate::ir::carry::rate_bounds;
-use crate::ir::carry::rate_floor;
+use crate::pricing::carry::discount_bounds;
+use crate::pricing::carry::rate_bounds;
+use crate::pricing::carry::rate_floor;
 use crate::support::error::Result;
 use crate::support::error::positive;
 

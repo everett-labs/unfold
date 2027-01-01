@@ -47,11 +47,10 @@ fn reference_call(x: f64, s: f64) -> f64 {
 
 #[test]
 fn inversion_distinguishes_intrinsic_from_invalid_quotes() {
-    let invert = |x, c| implied_s_from_normalized_call(x, NormalizedCall::new(c));
-    assert_eq!(invert(0.5, 0.5 - 1e-15), 0.0);
-    assert!(invert(0.5, 0.49).is_nan());
-    assert!(invert(1.2, 1.0).is_nan());
-    assert!(invert(0.0, 1.0).is_nan());
+    assert_eq!(implied_s_from_normalized_call(0.5, 0.5 - 1e-15), 0.0);
+    assert!(implied_s_from_normalized_call(0.5, 0.49).is_nan());
+    assert!(implied_s_from_normalized_call(1.2, 1.0).is_nan());
+    assert!(implied_s_from_normalized_call(0.0, 1.0).is_nan());
 }
 
 #[test]
@@ -81,7 +80,7 @@ fn implied_deviation_round_trips_resolvable_time_values() {
             let tv = reference_call(x, s) - (1.0 - x).max(0.0);
             if tv > 1e-13 {
                 let c = normalized_call_from_w(x, s * s);
-                let s_inv = implied_s_from_normalized_call(x, NormalizedCall::new(c));
+                let s_inv = implied_s_from_normalized_call(x, c);
                 assert!(
                     abs_diff_eq!(s_inv, s, epsilon = 1e-9),
                     "x={x} s={s} c={c} s_inv={s_inv}"
@@ -110,7 +109,7 @@ fn black_prices_inversion_and_vega_match_the_direct_call_formula() {
             abs_diff_eq!(normalized_call_from_w(x, s * s), call, epsilon = 1e-12),
             "x={x}"
         );
-        let implied = implied_s_from_normalized_call(x, NormalizedCall::new(call));
+        let implied = implied_s_from_normalized_call(x, call);
         assert!(abs_diff_eq!(implied, s, epsilon = 1e-9), "x={x}");
 
         let strike = forward * x;

@@ -15,8 +15,6 @@
 //! Clamped cubic calls on K/F. The second derivative interpolates its
 //! knot values linearly, so a single inequality per knot covers all K.
 
-use crate::ir::prices::NormalizedCall;
-
 #[derive(Debug, Clone)]
 pub(crate) struct ExpirySpline {
     pub(crate) curve: CallSpline,
@@ -27,75 +25,6 @@ pub(crate) struct ExpirySpline {
 impl ExpirySpline {
     pub(crate) fn valid_width(width: f64) -> bool {
         width.is_finite() && width > 0. && (4. * width).exp().is_finite()
-    }
-}
-
-pub(crate) struct SplineSolution {
-    pub(crate) slices: Vec<ExpirySpline>,
-}
-
-#[derive(Clone, Debug)]
-pub(crate) struct Axis {
-    t: Vec<f64>,
-    power: f64,
-    rate: f64,
-}
-
-impl Axis {
-    pub(crate) fn new(knots: &[f64], power: f64, rate: f64) -> Self {
-        let mut t = vec![knots[0]; 3];
-        t.extend_from_slice(knots);
-        t.extend([knots[knots.len() - 1]; 3]);
-        Self { t, power, rate }
-    }
-
-    pub(crate) fn knots(&self) -> &[f64] {
-        &self.t
-    }
-
-    pub(crate) fn power(&self) -> f64 {
-        self.power
-    }
-
-    pub(crate) fn rate(&self) -> f64 {
-        self.rate
-    }
-
-    pub(crate) fn breaks(&self) -> &[f64] {
-        &self.t[3..self.t.len() - 3]
-    }
-
-    pub(crate) fn bounds(&self) -> (f64, f64) {
-        (self.t[0], self.t[self.t.len() - 1])
-    }
-
-    // Greville abscissae reproduce the affine call-put difference exactly.
-    pub(crate) fn intrinsic(&self, i: usize) -> f64 {
-        let x = self.t[i + 1..=i + 3].iter().sum::<f64>() / 3.;
-        (1. - x).max(0.)
-    }
-
-    pub(crate) fn span(&self, x: f64) -> usize {
-        let b = self.breaks();
-        b[1..b.len() - 1].partition_point(|&u| u <= x)
-    }
-
-    // Nonzero B-splines on interval i use consecutive controls starting
-    // at i. Differentiation removes one repeated knot at either end.
-    pub(crate) fn weights(&self, i: usize, x: f64, degree: usize) -> [f64; 4] {
-        let mut w = [1., 0., 0., 0.];
-        for level in 1..=degree {
-            let mut carry = 0.;
-            for (j, v) in w[..level].iter_mut().enumerate() {
-                let a = self.t[i + 4 + j - level];
-                let b = self.t[i + 4 + j];
-                let q = *v / (b - a);
-                *v = carry + (b - x) * q;
-                carry = (x - a) * q;
-            }
-            w[level] = carry;
-        }
-        w
     }
 }
 
@@ -110,14 +39,6 @@ pub(crate) struct CallSpline {
 }
 
 impl CallSpline {
-    pub(crate) fn controls(&self) -> &[f64] {
-        &self.controls
-    }
-
-    pub(crate) fn control_intrinsic(&self, i: usize) -> f64 {
-        self.axis.intrinsic(i)
-    }
-
     pub(crate) fn from_controls(
         breakpoints: &[f64],
         controls: Vec<f64>,
@@ -170,15 +91,16 @@ impl CallSpline {
         }
     }
 
-    pub(crate) fn extrapolate(&self, other: &Self, alpha: f64) -> Self {
-        let controls = self
-            .controls
-            .iter()
-            .zip(&other.controls)
-            .map(|(&a, &b)| a + alpha * (b - a))
-            .collect();
-        let put = self.put + alpha * (other.put - self.put);
-        Self::build(self.axis.clone(), controls, put)
+    pub(crate) fn call(&self, x: f64) -> f64 {
+        self.eval(x, Derivative::Value)
+    }
+
+    pub(crate) fn slope(&self, x: f64) -> f64 {
+        self.eval(x, Derivative::Slope)
+    }
+
+    pub(crate) fn density(&self, x: f64) -> f64 {
+        self.eval(x, Derivative::Density)
     }
 
     pub(crate) fn breaks(&self) -> &[f64] {
@@ -193,74 +115,23 @@ impl CallSpline {
         (self.axis.power, self.axis.rate)
     }
 
-    // Both ends must lie in a single spline span.
-    pub(crate) fn restricted_piece(&self, a: f64, b: f64) -> [f64; 4] {
-        let i = self.axis.span(a);
-        let x = self.breaks()[i];
-        let h = self.breaks()[i + 1] - x;
-        // Compose the local polynomial with u = shift + scale * t.
-        let shift = (a - x) / h;
-        let scale = (b - a) / h;
-        let [a, b, c, d] = self.pieces[i];
-        [
-            ((d * shift + c) * shift + b) * shift + a,
-            ((3. * d * shift + 2. * c) * shift + b) * scale,
-            (3. * d * shift + c) * scale * scale,
-            d * scale * scale * scale,
-        ]
+    pub(crate) fn controls(&self) -> &[f64] {
+        &self.controls
     }
 
-    pub(crate) fn nests_within(&self, late: &Self) -> bool {
-        let (l, r) = self.axis.bounds();
-        let (outer_l, outer_r) = late.axis.bounds();
-        let (alpha, rate) = self.tails();
-        let (power, decay) = late.tails();
-        0. < outer_l
-            && outer_l <= l
-            && l < 1.
-            && 1. < r
-            && r <= outer_r
-            && alpha >= power
-            && power > 1.
-            && rate >= decay
-            && decay > 0.
-            && [self, late].into_iter().all(|curve| {
-                curve.pieces.len() + 1 == curve.breaks().len()
-                    && [curve.put, curve.right, curve.axis.power, curve.axis.rate]
-                        .into_iter()
-                        .all(f64::is_finite)
-                    && curve
-                        .breaks()
-                        .windows(2)
-                        .all(|p| p[0] < p[1] && p[1].is_finite())
-            })
+    pub(crate) fn control_intrinsic(&self, i: usize) -> f64 {
+        self.axis.intrinsic(i)
     }
 
-    pub(crate) fn normalized_call(&self, x: f64) -> NormalizedCall {
-        NormalizedCall::new(self.call(x))
-    }
-
-    pub(crate) fn call(&self, x: f64) -> f64 {
-        self.eval(x, 0)
-    }
-
-    pub(crate) fn slope(&self, x: f64) -> f64 {
-        self.eval(x, 1)
-    }
-
-    pub(crate) fn density(&self, x: f64) -> f64 {
-        self.eval(x, 2)
-    }
-
-    fn eval(&self, x: f64, k: usize) -> f64 {
+    fn eval(&self, x: f64, order: Derivative) -> f64 {
         let (l, r) = self.axis.bounds();
         if x < l {
             let p = self.axis.power;
-            return match k {
-                0 => 1. - x + self.put * (x / l).powf(p),
-                1 => -1. + self.put * p / l * (x / l).powf(p - 1.),
-                _ if self.put == 0. => 0.,
-                _ => {
+            return match order {
+                Derivative::Value => 1. - x + self.put * (x / l).powf(p),
+                Derivative::Slope => -1. + self.put * p / l * (x / l).powf(p - 1.),
+                Derivative::Density if self.put == 0. => 0.,
+                Derivative::Density => {
                     let scale = self.put.abs().ln() + p.ln() + (p - 1.).ln() - 2. * l.ln();
                     let power = if p == 2. {
                         0.
@@ -275,20 +146,20 @@ impl CallSpline {
             // Scale the premium before the second multiplication: rate² can overflow.
             let rate = self.axis.rate;
             let v = self.right * (-rate * (x - r)).exp();
-            return match k {
-                0 => v,
-                1 => -rate * v,
-                _ => (rate * v) * rate,
+            return match order {
+                Derivative::Value => v,
+                Derivative::Slope => -rate * v,
+                Derivative::Density => (rate * v) * rate,
             };
         }
         let i = self.axis.span(x);
         let h = self.breaks()[i + 1] - self.breaks()[i];
         let u = (x - self.breaks()[i]) / h;
         let [a, b, c, d] = self.pieces[i];
-        match k {
-            0 => ((d * u + c) * u + b) * u + a,
-            1 => ((3. * d * u + 2. * c) * u + b) / h,
-            _ => (6. * d * u + 2. * c) / (h * h),
+        match order {
+            Derivative::Value => ((d * u + c) * u + b) * u + a,
+            Derivative::Slope => ((3. * d * u + 2. * c) * u + b) / h,
+            Derivative::Density => (6. * d * u + 2. * c) / (h * h),
         }
     }
 
@@ -309,6 +180,77 @@ impl CallSpline {
             right,
         }
     }
+}
+
+#[derive(Clone, Debug)]
+pub(crate) struct Axis {
+    t: Vec<f64>,
+    power: f64,
+    rate: f64,
+}
+
+impl Axis {
+    pub(crate) fn new(knots: &[f64], power: f64, rate: f64) -> Self {
+        let mut t = vec![knots[0]; 3];
+        t.extend_from_slice(knots);
+        t.extend([knots[knots.len() - 1]; 3]);
+        Self { t, power, rate }
+    }
+
+    pub(crate) fn breaks(&self) -> &[f64] {
+        &self.t[3..self.t.len() - 3]
+    }
+
+    pub(crate) fn bounds(&self) -> (f64, f64) {
+        (self.t[0], self.t[self.t.len() - 1])
+    }
+
+    pub(crate) fn knots(&self) -> &[f64] {
+        &self.t
+    }
+
+    pub(crate) fn power(&self) -> f64 {
+        self.power
+    }
+
+    pub(crate) fn rate(&self) -> f64 {
+        self.rate
+    }
+
+    pub(crate) fn span(&self, x: f64) -> usize {
+        let b = self.breaks();
+        b[1..b.len() - 1].partition_point(|&u| u <= x)
+    }
+
+    // Nonzero B-splines on interval i use consecutive controls starting
+    // at i. Differentiation removes one repeated knot at either end.
+    pub(crate) fn weights(&self, i: usize, x: f64, degree: usize) -> [f64; 4] {
+        let mut w = [1., 0., 0., 0.];
+        for level in 1..=degree {
+            let mut carry = 0.;
+            for (j, v) in w[..level].iter_mut().enumerate() {
+                let a = self.t[i + 4 + j - level];
+                let b = self.t[i + 4 + j];
+                let q = *v / (b - a);
+                *v = carry + (b - x) * q;
+                carry = (x - a) * q;
+            }
+            w[level] = carry;
+        }
+        w
+    }
+
+    // Greville abscissae reproduce the affine call-put difference exactly.
+    pub(crate) fn intrinsic(&self, i: usize) -> f64 {
+        let x = self.t[i + 1..=i + 3].iter().sum::<f64>() / 3.;
+        (1. - x).max(0.)
+    }
+}
+
+enum Derivative {
+    Value,
+    Slope,
+    Density,
 }
 
 #[cfg(test)]

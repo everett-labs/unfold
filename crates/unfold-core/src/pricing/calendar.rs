@@ -24,12 +24,11 @@ use exn::bail;
 
 use crate::contract::OptionKind;
 use crate::ir::carry::Carry;
+use crate::ir::chain::DeliveryPair;
 use crate::ir::chain::PreparedChain;
-use crate::ir::chain::delivery::DeliveryPair;
-use crate::ir::prices::ContractPrice;
-use crate::ir::prices::NormalizedCall;
 use crate::ir::spline::CallSpline;
 use crate::ir::surface::SurfaceRef;
+use crate::pricing::american::ContractPrice;
 use crate::pricing::american::ExerciseTree;
 use crate::pricing::american::TerminalPrices;
 use crate::pricing::american::TreeMarket;
@@ -151,7 +150,7 @@ impl<'a> ContractPricer<'a> {
     }
 
     pub(crate) fn early_exercise_premium(&self, kind: OptionKind, strike: f64) -> Result<f64> {
-        if !self.surface.spec.is_american() {
+        if !self.surface.carry.spec.is_american() {
             self.validate_contract_strike(strike)?;
             return Ok(0.0);
         }
@@ -211,14 +210,14 @@ impl<'a> ContractPricer<'a> {
             PriceInput::ContractStrike(strike) => {
                 let x = self.validate_contract_strike(strike)?;
                 let european = self.european_at_ratio(kind, x, false)?;
-                if !self.surface.spec.is_american() {
+                if !self.surface.carry.spec.is_american() {
                     return Ok((european, european));
                 }
                 (european, strike, 1.0)
             }
             PriceInput::NormalizedRatio(x) => {
                 let european = self.european_at_ratio(kind, x, true)?;
-                if !self.surface.spec.is_american() {
+                if !self.surface.carry.spec.is_american() {
                     return Ok((european, european));
                 }
                 // The tree, dividends and intrinsic-value floor all use contract units.
@@ -268,7 +267,7 @@ impl<'a> ContractPricer<'a> {
         tree: Option<&ExerciseTree>,
     ) -> Result<ContractPrice> {
         let (price, _) = self.price_legs(kind, PriceInput::ContractStrike(strike), tree)?;
-        Ok(ContractPrice::new(price))
+        Ok(ContractPrice(price))
     }
 
     fn exercise_price(
@@ -301,7 +300,7 @@ pub(crate) struct CalendarPrice {
 
 impl CalendarPrice {
     pub(crate) fn value(self) -> f64 {
-        self.price.value()
+        self.price.0
     }
 
     pub(crate) fn shifted(
@@ -382,7 +381,7 @@ impl<'a> CalendarPricers<'a> {
         // A coarse tree can reverse the sign of a small inversion. Allow
         // one tolerance of lattice error on each leg before screening out
         // a pair that could cross the limit or beat an existing violation.
-        if near.value() - far.value() < maximum.max(tolerance) - 2. * tolerance {
+        if near.0 - far.0 < maximum.max(tolerance) - 2. * tolerance {
             return Ok(None);
         }
         let near = self.refined(kind, strike, cache.as_deref_mut())?;
@@ -468,7 +467,7 @@ impl<'a> CalendarPricers<'a> {
         let even = grid.even.audit_price(kind, strike, cache.as_deref_mut())?;
         let odd = grid.odd.audit_price(kind, strike, cache)?;
         Ok(CalendarPrice {
-            price: ContractPrice::new(even.value().midpoint(odd.value())),
+            price: ContractPrice(even.0.midpoint(odd.0)),
             resolution,
         })
     }
@@ -607,6 +606,23 @@ impl AmericanCalendarCheck {
     }
 }
 
+/// Expiries on the same delivery must share a quote rule and have nested joins.
+pub(crate) fn consistent_delivery(surface: SurfaceRef<'_>, pair: DeliveryPair) -> bool {
+    let (i, j) = (pair.earlier, pair.later);
+    surface.quote_selection[i] == surface.quote_selection[j]
+        && nests_within(surface.curve(i), surface.curve(j))
+}
+
+/// On a span of the combined knot grid, return the cubic in local coordinates
+/// or `None` if the span lies in an analytic tail.
+pub(crate) fn interior_piece(curve: &CallSpline, a: f64, b: f64) -> Option<[f64; 4]> {
+    let (left, right) = curve.join_bounds();
+    if b <= left || a >= right {
+        return None;
+    }
+    Some(restricted_piece(curve, a, b))
+}
+
 /// Check both sides of every join, including analytical premiums that
 /// may differ from the polynomial endpoint by a solver residual.
 /// Return the largest gap per strike above a finite, nonnegative tolerance,
@@ -644,7 +660,7 @@ fn calendar_step(call: f64, scale: f64, x: f64, maturity: f64, gap: f64) -> Opti
             if !(lower < trial && trial < scale) || trial == call {
                 return None;
             }
-            let sigma = usable_iv(x, NormalizedCall::new(trial / scale), maturity)?;
+            let sigma = usable_iv(x, trial / scale, maturity)?;
             Some((trial - call, sigma))
         })
 }
@@ -927,12 +943,57 @@ fn mixed_gaps(
     Some(())
 }
 
+fn nests_within(early: &CallSpline, late: &CallSpline) -> bool {
+    let (l, r) = early.join_bounds();
+    let (outer_l, outer_r) = late.join_bounds();
+    let (alpha, rate) = early.tails();
+    let (power, decay) = late.tails();
+    0. < outer_l
+        && outer_l <= l
+        && l < 1.
+        && 1. < r
+        && r <= outer_r
+        && alpha >= power
+        && power > 1.
+        && rate >= decay
+        && decay > 0.
+        && [early, late].into_iter().all(|curve| {
+            let (power, rate) = curve.tails();
+            curve.pieces.len() + 1 == curve.breaks().len()
+                && [curve.put, curve.right, power, rate]
+                    .into_iter()
+                    .all(f64::is_finite)
+                && curve
+                    .breaks()
+                    .windows(2)
+                    .all(|p| p[0] < p[1] && p[1].is_finite())
+        })
+}
+
+// Both ends must lie in a single spline span.
+fn restricted_piece(curve: &CallSpline, a: f64, b: f64) -> [f64; 4] {
+    let breaks = curve.breaks();
+    let i = breaks[1..breaks.len() - 1].partition_point(|&u| u <= a);
+    let x = breaks[i];
+    let h = breaks[i + 1] - x;
+    // Compose the local polynomial with u = shift + scale * t.
+    let shift = (a - x) / h;
+    let scale = (b - a) / h;
+    let [a, b, c, d] = curve.pieces[i];
+    [
+        ((d * shift + c) * shift + b) * shift + a,
+        ((3. * d * shift + 2. * c) * shift + b) * scale,
+        (3. * d * shift + c) * scale * scale,
+        d * scale * scale * scale,
+    ]
+}
+
 fn calendar_cuts(early: &CallSpline, late: &CallSpline, tol: f64) -> Option<Vec<(f64, f64)>> {
     let (l, r) = early.join_bounds();
     let (outer_l, outer_r) = late.join_bounds();
     let (alpha, rate) = early.tails();
     let (power, decay) = late.tails();
-    if !early.nests_within(late) || !tol.is_finite() || tol < 0. {
+    if !nests_within(early, late) || !tol.is_finite() || tol < 0. {
         return None;
     }
 
@@ -988,13 +1049,12 @@ fn calendar_cuts(early: &CallSpline, late: &CallSpline, tol: f64) -> Option<Vec<
     grid.sort_unstable_by(f64::total_cmp);
     grid.dedup();
     for p in grid.windows(2) {
-        let later = late.restricted_piece(p[0], p[1]);
-        if p[1] <= l || p[0] >= r {
+        let later = restricted_piece(late, p[0], p[1]);
+        let Some(earlier) = interior_piece(early, p[0], p[1]) else {
             let tail = if p[1] <= l { left } else { right };
             mixed_gaps(tail, p[0], p[1], later, &mut record)?;
             continue;
-        }
-        let earlier = early.restricted_piece(p[0], p[1]);
+        };
         let [a, b, c, d] = array::from_fn(|i| earlier[i] - later[i]);
         record((p[0], finite(a)?));
         for u in roots(3. * d, 2. * c, b)?
