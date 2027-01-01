@@ -986,9 +986,8 @@ fn find_actionable_suspects(
     cfg: &FitConfig,
 ) -> Vec<Suspect> {
     let mut suspects = Vec::new();
-    for expiry_index in 0..chain.expiries.len() {
+    for (expiry_index, &forward) in carry.f.iter().enumerate() {
         let live = live_pairs(chain, expiry_index);
-        let forward = carry.f[expiry_index];
         if let Some(candidate) = rank_expiry(chain, expiry_index, cfg, &live, forward) {
             suspects.push(candidate);
         }
