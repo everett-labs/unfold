@@ -21,6 +21,7 @@ use crate::contract::ResolvedQuoteSelection as SnapshotQuoteSelection;
 use crate::ir::carry::Carry;
 use crate::ir::carry::CarrySource;
 use crate::ir::carry::DividendSchedule;
+use crate::ir::chain::CalendarEntry;
 use crate::ir::chain::DeliveryCalendar;
 use crate::ir::chain::PreparedExpiry;
 use crate::pricing::american::MIN_DIVIDEND_EX_TIME;
@@ -60,10 +61,12 @@ pub(super) fn restore_carry(
     if let Some(value) = spot {
         positive("spot", value)?;
     }
-    let entries = rows
-        .iter()
-        .enumerate()
-        .map(|(j, e)| (j, e.maturity, e.label, e.delivery));
+    let entries = rows.iter().enumerate().map(|(j, e)| CalendarEntry {
+        input_index: j,
+        maturity: e.maturity,
+        label: e.label,
+        delivery: e.delivery,
+    });
     let nodes = ForwardCurve {
         spec,
         calendar: DeliveryCalendar::from_entries(spec, entries),

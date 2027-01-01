@@ -272,6 +272,15 @@ pub(crate) struct PreparedDividend {
     pub(crate) amount: Option<f64>,
 }
 
+/// Expiry metadata needed to group deliveries in maturity order.
+#[derive(Clone, Copy)]
+pub(crate) struct CalendarEntry<'a> {
+    pub(crate) input_index: usize,
+    pub(crate) maturity: f64,
+    pub(crate) label: Option<&'a str>,
+    pub(crate) delivery: Option<&'a str>,
+}
+
 /// Partition a validated, maturity-sorted chain for carry, spline and audit.
 #[derive(Debug, Clone)]
 pub(crate) struct DeliveryCalendar {
@@ -285,21 +294,24 @@ impl DeliveryCalendar {
     pub(crate) fn new(spec: ContractSpec, expiries: &[PreparedExpiry<'_>]) -> Self {
         Self::from_entries(
             spec,
-            expiries
-                .iter()
-                .map(|e| (e.input_index, e.maturity, e.label, e.delivery)),
+            expiries.iter().map(|e| CalendarEntry {
+                input_index: e.input_index,
+                maturity: e.maturity,
+                label: e.label,
+                delivery: e.delivery,
+            }),
         )
     }
 
     pub(crate) fn from_entries<'a>(
         spec: ContractSpec,
-        entries: impl ExactSizeIterator<Item = (usize, f64, Option<&'a str>, Option<&'a str>)>,
+        entries: impl ExactSizeIterator<Item = CalendarEntry<'a>>,
     ) -> Self {
         let mut groups = Vec::new();
         let mut expiry_group = Vec::with_capacity(entries.len());
         let mut spot = None;
         let mut named = BTreeMap::new();
-        for (j, (input_index, maturity, label, delivery)) in entries.enumerate() {
+        for (j, entry) in entries.enumerate() {
             let mut create_group = |key| {
                 let id = DeliveryGroupId(groups.len());
                 groups.push(DeliveryGroup {
@@ -309,7 +321,7 @@ impl DeliveryCalendar {
                 });
                 id
             };
-            let id = match (spec.underlying(), delivery) {
+            let id = match (spec.underlying(), entry.delivery) {
                 (UnderlyingKind::Spot, _) => {
                     *spot.get_or_insert_with(|| create_group(DeliveryKey::Spot))
                 }
@@ -317,9 +329,9 @@ impl DeliveryCalendar {
                     .entry(name)
                     .or_insert_with(|| create_group(DeliveryKey::Named(name.to_owned()))),
                 (UnderlyingKind::Futures, None) => create_group(DeliveryKey::Unnamed {
-                    input_index,
-                    label: label.map(str::to_owned),
-                    maturity,
+                    input_index: entry.input_index,
+                    label: entry.label.map(str::to_owned),
+                    maturity: entry.maturity,
                 }),
             };
             groups[id.index()].expiries.push(j);

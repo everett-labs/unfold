@@ -123,12 +123,18 @@ mod tests {
     use super::*;
     use crate::ContractSpec;
     use crate::ExerciseStyle;
+    use crate::ir::chain::CalendarEntry;
     use crate::ir::chain::DeliveryCalendar;
 
     fn pairs(style: ExerciseStyle) -> [DeliveryPair; 2] {
         let calendar = DeliveryCalendar::from_entries(
             ContractSpec::linear_spot(style),
-            (0..3).map(|i| (i, (i + 1) as f64, None, None)),
+            (0..3).map(|i| CalendarEntry {
+                input_index: i,
+                maturity: (i + 1) as f64,
+                label: None,
+                delivery: None,
+            }),
         );
         calendar.pairs().try_into().unwrap()
     }

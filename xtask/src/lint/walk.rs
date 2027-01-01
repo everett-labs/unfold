@@ -349,7 +349,10 @@ impl<'ast> Visit<'ast> for AstWalker<'_, '_> {
             FnArg::Receiver(inner) => &inner.attrs,
             FnArg::Typed(inner) => &inner.attrs,
         };
-        self.in_cfg_scope(attrs, |this| visit::visit_fn_arg(this, arg));
+        self.in_cfg_scope(attrs, |this| {
+            this.dispatch(|rule, ctx, diagnostics| rule.check_fn_arg(arg, ctx, diagnostics));
+            visit::visit_fn_arg(this, arg);
+        });
     }
 
     fn visit_generic_param(&mut self, param: &'ast GenericParam) {

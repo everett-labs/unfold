@@ -436,10 +436,17 @@ impl Leg {
     }
 }
 
+struct ParityPair {
+    strike: f64,
+    parity_level: f64,
+    legs: [Leg; 2],
+    tight: bool,
+}
+
 struct DynamicBook {
     errors: Vec<(f64, f64)>,
     pairs: Vec<(f64, f64, [Leg; 2])>,
-    all_pairs: Vec<(f64, f64, [Leg; 2], bool)>,
+    all_pairs: Vec<ParityPair>,
     contrast_pairs: Vec<(f64, f64, Leg, Leg)>,
 }
 
@@ -548,7 +555,12 @@ fn collect_dynamic_book(
             if tight {
                 pairs.push((k, (c - p) - (cur_c - cur_p), [call, put]));
             }
-            all_pairs.push((k, k + c - p, [call, put], tight));
+            all_pairs.push(ParityPair {
+                strike: k,
+                parity_level: k + c - p,
+                legs: [call, put],
+                tight,
+            });
         }
         pos = end;
     }
@@ -617,15 +629,15 @@ fn apply_side_residual_weights(
 fn apply_broad_parity_weights(
     chain: &PreparedChain<'_>,
     priced: &[(usize, f64, f64)],
-    all_pairs: &[(f64, f64, [Leg; 2], bool)],
+    all_pairs: &[ParityPair],
     tight_count: usize,
     weights: &mut [f64],
 ) {
     if all_pairs.len() < 5 {
         return;
     }
-    for (l, &(k, p, legs, tight)) in all_pairs.iter().enumerate() {
-        if tight && tight_count >= 5 {
+    for (l, pair) in all_pairs.iter().enumerate() {
+        if pair.tight && tight_count >= 5 {
             continue;
         }
         let near = &all_pairs[l.saturating_sub(4)..(l + 5).min(all_pairs.len())];
@@ -633,7 +645,7 @@ fn apply_broad_parity_weights(
             .iter()
             .enumerate()
             .filter(|&(offset, _)| l.saturating_sub(4) + offset != l)
-            .map(|(_, q)| q.1)
+            .map(|(_, q)| q.parity_level)
             .collect::<Vec<_>>();
         let centre = median(&mut offsets);
         let mad = median(
@@ -642,10 +654,10 @@ fn apply_broad_parity_weights(
                 .map(|v| (v - centre).abs())
                 .collect::<Vec<_>>(),
         );
-        let gap = (p - centre).abs();
-        for leg in legs {
+        let gap = (pair.parity_level - centre).abs();
+        for leg in pair.legs {
             let r = &chain.rows[priced[leg.index].0];
-            let scale = mad.hypot(2. * r.tick).hypot(0.0003 * k);
+            let scale = mad.hypot(2. * r.tick).hypot(0.0003 * pair.strike);
             if gap > 3. * scale {
                 let miss = leg.miss.min(gap);
                 weights[leg.index] /= 1. + (miss / (3. * scale)).powi(4);
