@@ -514,6 +514,23 @@ dependencies = [
  "libm",
  "ricemath-quad",
  "serde",
+ "unfold-math",
+ "unfold-pricing",
+]
+
+[[package]]
+name = "unfold-math"
+version = "0.5.0"
+dependencies = [
+ "libm",
+]
+
+[[package]]
+name = "unfold-pricing"
+version = "0.5.0"
+dependencies = [
+ "libm",
+ "unfold-math",
 ]
 
 [[package]]

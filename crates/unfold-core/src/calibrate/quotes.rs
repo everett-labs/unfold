@@ -21,6 +21,11 @@ use std::iter;
 use std::ops::Range;
 
 use exn::bail;
+use unfold_math::central_half;
+use unfold_math::median;
+use unfold_math::smoothstep;
+use unfold_pricing::black::implied_s_from_time_value;
+use unfold_pricing::black::normalized_vega_sigma;
 
 use crate::book::Contrast;
 use crate::calibrate::SplineConfig;
@@ -38,13 +43,8 @@ use crate::ir::chain::Row as ChainRow;
 use crate::ir::spline::CallSpline;
 use crate::ir::spline::ExpirySpline;
 use crate::pricing::american::exercise_floor_for_expiry;
-use crate::pricing::black::implied_s_from_time_value;
-use crate::pricing::black::normalized_vega_sigma;
 use crate::support::error::Result;
 use crate::support::error::UnfoldError;
-use crate::support::numerics::central_half;
-use crate::support::numerics::median;
-use crate::support::numerics::smoothstep;
 
 /// The preliminary curve uses raw prices as European proxies.
 /// Convert puts by put-call parity c - p = 1 - x.

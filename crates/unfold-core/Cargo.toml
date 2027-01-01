@@ -31,6 +31,8 @@ exn = { workspace = true }
 libm = { workspace = true }
 ricemath-quad = { workspace = true }
 serde = { workspace = true }
+unfold-math = { path = "../unfold-math", version = "0.5.0" }
+unfold-pricing = { path = "../unfold-pricing", version = "0.5.0" }
 
 [dev-dependencies]
 approx = { workspace = true }

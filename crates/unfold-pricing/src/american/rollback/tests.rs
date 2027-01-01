@@ -16,16 +16,16 @@
 
 use approx::assert_abs_diff_eq;
 
-use crate::contract::OptionKind::Call;
-use crate::contract::OptionKind::Put;
-use crate::pricing::american::CashDividend;
-use crate::pricing::american::DriftModel;
-use crate::pricing::american::ExerciseTree;
-use crate::pricing::american::TreeInputs;
-use crate::pricing::american::TreeSchedule;
-use crate::pricing::american::grid::FINE;
-use crate::pricing::american::rollback::TreePrices;
-use crate::pricing::american::rollback::refine;
+use crate::OptionKind::Call;
+use crate::OptionKind::Put;
+use crate::american::CashDividend;
+use crate::american::DriftModel;
+use crate::american::ExerciseTree;
+use crate::american::TreeInputs;
+use crate::american::TreeSchedule;
+use crate::american::grid::FINE;
+use crate::american::rollback::TreePrices;
+use crate::american::rollback::refine;
 
 #[test]
 fn immediate_exercise_tapers_the_correction_relative_to_contract_value() {

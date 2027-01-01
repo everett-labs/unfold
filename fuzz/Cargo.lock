@@ -472,6 +472,8 @@ dependencies = [
  "libm",
  "ricemath-quad",
  "serde",
+ "unfold-math",
+ "unfold-pricing",
 ]
 
 [[package]]
@@ -482,6 +484,21 @@ dependencies = [
  "libfuzzer-sys",
  "serde_json",
  "unfold-core",
+]
+
+[[package]]
+name = "unfold-math"
+version = "0.5.0"
+dependencies = [
+ "libm",
+]
+
+[[package]]
+name = "unfold-pricing"
+version = "0.5.0"
+dependencies = [
+ "libm",
+ "unfold-math",
 ]
 
 [[package]]

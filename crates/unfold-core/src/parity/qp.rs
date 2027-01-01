@@ -23,6 +23,7 @@ use clarabel::solver::SolverStatus as ClarabelStatus;
 use clarabel::solver::SupportedConeT;
 use exn::ResultExt;
 use exn::bail;
+use unfold_math::median;
 
 use crate::parity::pairs::Interval;
 use crate::parity::pairs::ParitySlice;
@@ -32,7 +33,6 @@ use crate::parity::sparse::ConstraintRows;
 use crate::support::error::Result;
 use crate::support::error::SolverStatus;
 use crate::support::error::UnfoldError;
-use crate::support::numerics::median;
 
 /// Collect each cone's rows independently so callers can add constraints in any order.
 pub(super) struct Constraints {

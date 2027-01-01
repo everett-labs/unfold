@@ -21,24 +21,26 @@ pub(crate) mod pricer;
 
 use std::fmt;
 
+use unfold_math::smoothstep;
+use unfold_pricing::black::filter_iv;
+use unfold_pricing::black::implied_s_from_time_value;
+use unfold_pricing::black::implied_vol_from_normalized_call;
+use unfold_pricing::black::total_variance;
+use unfold_pricing::black::usable_iv;
+
 use crate::contract::DeltaBasis;
 use crate::contract::OptionKind;
 use crate::ir::carry::CarrySource;
 use crate::ir::chain::PreparedExpiry;
 use crate::pricing::black::BlackGreeks;
 use crate::pricing::black::GreekScale;
-use crate::pricing::black::filter_iv;
-use crate::pricing::black::implied_s_from_time_value;
-use crate::pricing::black::implied_vol_from_normalized_call;
-use crate::pricing::black::total_variance;
-use crate::pricing::black::usable_iv;
+use crate::pricing::black::delta_multiplier;
 use crate::pricing::clock::iv_at_ratio;
 use crate::query::cache::QuerySurface;
 use crate::query::carry::CarryPoint;
 use crate::query::carry::CarryQuery;
 use crate::query::carry::interpolate_in_group;
 use crate::query::expiry::delta::DeltaPoint;
-use crate::query::expiry::delta::multiplier;
 use crate::query::expiry::delta::resolve;
 use crate::query::expiry::distribution::DistributionView;
 use crate::query::expiry::distribution::PowerWing;
@@ -46,13 +48,11 @@ use crate::query::expiry::greeks::DualGreeks;
 use crate::query::expiry::greeks::SurfaceGreeks;
 use crate::query::expiry::greeks::black;
 use crate::query::expiry::greeks::dual;
-use crate::query::expiry::greeks::scale;
 use crate::query::expiry::greeks::surface;
 use crate::query::expiry::pricer::PricerView;
 use crate::support::error::Result;
 use crate::support::error::non_negative;
 use crate::support::error::positive;
-use crate::support::numerics::smoothstep;
 
 #[derive(Clone, Copy)]
 pub(crate) struct ExpiryView<'a> {
@@ -150,8 +150,8 @@ pub(crate) fn interpolate_expiry_with<'a>(
 macro_rules! smile_queries {
     ($this:ident, $source:expr, $surface:expr) => {
         fn greek_scale(&$this, basis: DeltaBasis) -> Result<GreekScale> {
-            scale(
-                basis, $surface, $this.forward(), $this.discount_factor(),
+            GreekScale::new(
+                basis, $surface.carry, $this.forward(), $this.discount_factor(),
                 $this.prepaid_forward(), $this.zero_rate(), $this.implied_yield(),
             )
         }
@@ -199,7 +199,7 @@ macro_rules! smile_queries {
             delta: f64,
             basis: DeltaBasis,
         ) -> Result<Option<DeltaPoint>> {
-            let m = multiplier(basis, $surface, $this.discount_factor(), $this.prepaid_forward())?;
+            let m = delta_multiplier(basis, $surface.carry, $this.discount_factor(), $this.prepaid_forward())?;
             resolve($source, $this.maturity(), kind, delta, basis, m, |k| $this.iv(k))
         }
 

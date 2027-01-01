@@ -12,6 +12,10 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+use unfold_math::median;
+use unfold_pricing::american::ExerciseTree;
+use unfold_pricing::black::implied_s_from_time_value;
+
 use crate::book::Parity;
 use crate::calibrate::american::AmericanFitConfig;
 use crate::calibrate::american::AmericanSeed;
@@ -25,12 +29,9 @@ use crate::calibrate::quotes::sort_nearest;
 use crate::contract::OptionKind;
 use crate::ir::carry::Carry;
 use crate::ir::chain::PreparedChain;
-use crate::pricing::american::ExerciseTree;
-use crate::pricing::black::implied_s_from_time_value;
 use crate::pricing::carry::carry_caps;
 use crate::pricing::carry::log_discount_between;
 use crate::support::error::Result;
-use crate::support::numerics::median;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum SpotAnchor {
@@ -628,7 +629,7 @@ fn rejects_smooth_carry(
         // The call must be cheaper than smooth continuation even across
         // the executable spread and three ticks of combined quote noise.
         sigma.is_finite()
-            && tree.price(OptionKind::Call, k, sigma).american
+            && tree.price(OptionKind::Call.pricing(), k, sigma).american
                 > c.ask.0 + 3. * call.tick.hypot(put.tick)
     })
 }

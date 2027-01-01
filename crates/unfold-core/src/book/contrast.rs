@@ -14,9 +14,10 @@
 
 //! Local put-call parity contrast and Siegel repeated-median line fits on a prepared chain.
 
+use unfold_math::median;
+
 use crate::ir::chain::PreparedChain;
 use crate::ir::chain::StrikePair;
-use crate::support::numerics::median;
 
 #[derive(Clone, Copy)]
 pub(crate) struct Parity {

@@ -22,7 +22,7 @@ use serde::Serialize;
 
 use crate::contract::ContractSpec;
 use crate::contract::OptionKind;
-use crate::support::numerics::serialize_finite;
+use crate::support::serialization::serialize_finite;
 
 /// One tenor point on an external risk-free zero-rate curve.
 ///

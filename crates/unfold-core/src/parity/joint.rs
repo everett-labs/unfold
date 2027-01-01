@@ -17,6 +17,8 @@
 //! Discounts are unitless.
 //! A = D F is the prepaid forward and H is cumulative dividend PV.
 
+use unfold_math::smoothstep;
+
 use crate::contract::ContractSpec;
 use crate::ir::chain::DeliveryGroup;
 use crate::ir::chain::PreparedChain;
@@ -36,7 +38,6 @@ use crate::pricing::carry::prepaid_cap;
 use crate::support::error::Result;
 use crate::support::error::ResultContextExt;
 use crate::support::error::UnfoldError;
-use crate::support::numerics::smoothstep;
 
 pub(super) fn fit(
     data: &ParityData,

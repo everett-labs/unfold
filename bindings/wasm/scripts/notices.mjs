@@ -16,7 +16,8 @@ function runtimeCrates({ packages, resolve }) {
     }
   }
   visit(resolve.root);
-  return [...seen].sort().map(id => byId.get(id)).filter(pkg => pkg.source && pkg.name !== "unfold-core");
+  const firstParty = new Set(["unfold-core", "unfold-pricing", "unfold-math"]);
+  return [...seen].sort().map(id => byId.get(id)).filter(pkg => pkg.source && !firstParty.has(pkg.name));
 }
 
 export function notices(metadata) {

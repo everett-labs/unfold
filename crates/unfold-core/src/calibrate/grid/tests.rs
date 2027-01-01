@@ -14,6 +14,8 @@
 
 use approx::assert_abs_diff_eq;
 use approx::assert_relative_eq;
+use unfold_math::norm_cdf;
+use unfold_pricing::black::normalized_call_from_w;
 
 use super::*;
 use crate::ContractSpec;
@@ -21,9 +23,7 @@ use crate::ExerciseStyle::European;
 use crate::ExpiryQuotes;
 use crate::OptionChain;
 use crate::Quote;
-use crate::pricing::black::normalized_call_from_w;
 use crate::query::expiry::listed_expiry;
-use crate::support::numerics::norm_cdf;
 use crate::unfold;
 
 #[test]

@@ -14,9 +14,9 @@
 
 use approx::assert_abs_diff_eq;
 use approx::assert_relative_eq;
+use unfold_pricing::black::normalized_call_from_w;
 
 use super::*;
-use crate::pricing::black::normalized_call_from_w;
 use crate::support::error::SolverStatus;
 
 #[test]

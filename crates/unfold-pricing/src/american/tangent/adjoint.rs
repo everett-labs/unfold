@@ -18,26 +18,25 @@
 use std::alloc::Layout;
 use std::iter;
 
-use crate::contract::OptionKind;
-use crate::ir::carry::ImpliedDividend;
-use crate::pricing::american::grid::JUMP_DRIFT_MARGIN;
-use crate::pricing::american::grid::MAX_STEP_DISCOUNT;
-use crate::pricing::american::grid::MAX_STEP_GROWTH;
-use crate::pricing::american::grid::MIN_ESCROW_RATIO;
-use crate::pricing::american::grid::MIN_SCALE;
-use crate::pricing::american::grid::MIN_STEP_DISCOUNT;
-use crate::pricing::american::grid::MIN_STEP_GROWTH;
-use crate::pricing::american::rollback::MIN_PROB;
-use crate::pricing::american::tangent::Earlier;
-use crate::pricing::american::tangent::Jet;
-use crate::pricing::american::tangent::Node;
-use crate::pricing::american::tangent::Payment;
-use crate::pricing::american::tangent::SpotSchedule;
-use crate::pricing::american::tangent::TangentLattice;
-use crate::pricing::american::tangent::TangentStep;
-use crate::pricing::american::unfloored_prepaid;
-use crate::support::error::Result;
-use crate::support::error::UnfoldError;
+use crate::OptionKind;
+use crate::american::grid::JUMP_DRIFT_MARGIN;
+use crate::american::grid::MAX_STEP_DISCOUNT;
+use crate::american::grid::MAX_STEP_GROWTH;
+use crate::american::grid::MIN_ESCROW_RATIO;
+use crate::american::grid::MIN_SCALE;
+use crate::american::grid::MIN_STEP_DISCOUNT;
+use crate::american::grid::MIN_STEP_GROWTH;
+use crate::american::rollback::MIN_PROB;
+use crate::american::tangent::DividendSpec;
+use crate::american::tangent::Earlier;
+use crate::american::tangent::Jet;
+use crate::american::tangent::Node;
+use crate::american::tangent::Payment;
+use crate::american::tangent::SpotKnot;
+use crate::american::tangent::SpotSchedule;
+use crate::american::tangent::TangentLattice;
+use crate::american::tangent::TangentStep;
+use crate::american::tangent::TraceUnavailable;
 
 pub(super) struct Trace {
     // Appended in rollback order, starting with the longest row.
@@ -56,16 +55,22 @@ impl Trace {
         Some(count)
     }
 
-    pub(super) fn new(last: usize, up: f64, down: f64, drift_bound: bool) -> Result<Self> {
-        let unavailable = || UnfoldError::solver_failure("American adjoint trace too large");
-        let rows = last.checked_add(1).ok_or_else(unavailable)?;
-        let count = Self::capacity(rows).ok_or_else(unavailable)?;
+    pub(super) fn new(
+        last: usize,
+        up: f64,
+        down: f64,
+        drift_bound: bool,
+    ) -> Result<Self, TraceUnavailable> {
+        let rows = last.checked_add(1).ok_or(TraceUnavailable)?;
+        let count = Self::capacity(rows).ok_or(TraceUnavailable)?;
         let mut visits = Vec::new();
         let mut terminal_delta = Vec::new();
-        visits.try_reserve_exact(count).map_err(|_| unavailable())?;
+        visits
+            .try_reserve_exact(count)
+            .map_err(|_| TraceUnavailable)?;
         terminal_delta
             .try_reserve_exact(rows)
-            .map_err(|_| unavailable())?;
+            .map_err(|_| TraceUnavailable)?;
         Ok(Self {
             visits,
             terminal_delta,
@@ -223,7 +228,7 @@ pub(super) struct Span {
 
 impl Span {
     pub(super) fn new(schedule: &SpotSchedule<'_>, time: f64) -> Self {
-        let times = schedule.schedule.times();
+        let times = schedule.schedule.times;
         // A rounded endpoint can reach the next expiry, but never goes beyond it.
         let right = times
             .partition_point(|&t| t <= time)
@@ -257,12 +262,12 @@ pub(super) struct Original {
 }
 
 impl Original {
-    pub(super) fn new(schedule: &SpotSchedule<'_>, event: &ImpliedDividend, discount: f64) -> Self {
+    pub(super) fn new(schedule: &SpotSchedule<'_>, event: &DividendSpec, discount: f64) -> Self {
         Self {
-            window: schedule.carry.times.partition_point(|&t| t < event.latest),
-            span: Span::new(schedule, event.estimated_time),
+            window: schedule.schedule.times[1..].partition_point(|&t| t < event.latest),
+            span: Span::new(schedule, event.time),
             discount,
-            cash: event.estimated_cash,
+            cash: event.cash,
         }
     }
 }
@@ -300,7 +305,7 @@ pub(super) struct SpotAdjoint {
     expiry: usize,
     maturity: f64,
     forward_floor: f64,
-    knots: Vec<Knot>,
+    knots: Vec<SpotKnot>,
     points: Vec<Point>,
     links: Vec<Link>,
     payments: Vec<Payment>,
@@ -310,28 +315,14 @@ pub(super) struct SpotAdjoint {
 
 impl SpotAdjoint {
     pub(super) fn new(
-        schedule: &SpotSchedule<'_>,
+        schedule: SpotSchedule<'_>,
         steps: &[TangentStep],
         points: Vec<Point>,
         payments: Vec<Payment>,
         max_log_step: Option<usize>,
     ) -> Self {
-        let carry = schedule.carry;
         let expiry = schedule.expiry;
-        let maturity = carry.times[expiry];
-        debug_assert!(carry.dividend_pv_steps().is_some());
-        let published = carry.dividend_pv_steps().unwrap_or(&[]);
-        let knots: Vec<_> = published
-            .iter()
-            .take(expiry + 2)
-            .enumerate()
-            .map(|(k, &pv)| Knot {
-                discount: carry.d[k],
-                forward: carry.f[k],
-                unfloored_prepaid: unfloored_prepaid(carry, k),
-                published: pv > 0.,
-            })
-            .collect();
+        let maturity = schedule.schedule.times[expiry + 1];
 
         let forward_floor = schedule.forward_floor().value;
         let mut links = Vec::with_capacity(points.len() - 1);
@@ -374,12 +365,12 @@ impl SpotAdjoint {
                 });
             }
         }
-        let event_anchor = Raw::new(schedule, maturity, schedule.schedule.discount(maturity));
+        let event_anchor = Raw::new(&schedule, maturity, schedule.schedule.discount(maturity));
         Self {
             expiry,
             maturity,
             forward_floor,
-            knots,
+            knots: schedule.knots,
             points,
             links,
             payments,
@@ -522,12 +513,6 @@ struct Sensitivity {
     growth: f64,
     cash: f64,
 }
-struct Knot {
-    discount: f64,
-    forward: f64,
-    unfloored_prepaid: Option<f64>,
-    published: bool,
-}
 // The derivatives of log(raw forward) at one interpolation point.
 struct Raw {
     span: Span,
@@ -573,4 +558,20 @@ struct Link {
     end: usize,
     discount: f64,
     growth: f64,
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::american::tangent::TraceUnavailable;
+    use crate::american::tangent::adjoint::Trace;
+
+    #[test]
+    fn trace_reservation_rejects_layout_and_row_count_overflow() {
+        let rows = 1usize << (usize::BITS / 2);
+        for last in [rows / 2 - 1, rows - 1, usize::MAX] {
+            let trace = Trace::new(last, 2., 0.5, false);
+            assert!(matches!(trace, Err(TraceUnavailable)), "last={last}");
+        }
+        assert!(Trace::new(1, 2., 0.5, false).is_ok());
+    }
 }

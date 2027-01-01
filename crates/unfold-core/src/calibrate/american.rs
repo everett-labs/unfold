@@ -18,6 +18,7 @@ mod step;
 mod weights;
 
 use exn::bail;
+use unfold_math::median;
 
 use crate::book::Contrast;
 use crate::calibrate::AmericanConfig;
@@ -68,7 +69,6 @@ use crate::support::error::ErrorKind::SolverFailure;
 use crate::support::error::Result;
 use crate::support::error::SolverStatus;
 use crate::support::error::UnfoldError;
-use crate::support::numerics::median;
 
 #[derive(Clone)]
 pub(crate) struct AmericanFitConfig {

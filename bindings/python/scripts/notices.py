@@ -7,6 +7,7 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
 OUTPUT = ROOT / "THIRD_PARTY_NOTICES.txt"
+FIRST_PARTY = ("unfold-core", "unfold-pricing", "unfold-math")
 
 
 def dependencies():
@@ -30,7 +31,7 @@ def dependencies():
                 pending.append(dep["pkg"])
     runtime = (packages[key] for key in seen)
     return sorted(
-        (p for p in runtime if p["source"] and p["name"] != "unfold-core"),
+        (p for p in runtime if p["source"] and p["name"] not in FIRST_PARTY),
         key=lambda p: (p["name"], p["version"]),
     )
 

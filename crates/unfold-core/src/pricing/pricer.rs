@@ -20,10 +20,10 @@ use std::sync::Arc;
 use std::sync::OnceLock;
 
 use exn::bail;
+use unfold_pricing::american::ExerciseTree;
 
 use crate::contract::OptionKind;
 use crate::ir::surface::SurfaceRef;
-use crate::pricing::american::ExerciseTree;
 use crate::pricing::american::TreeMarket;
 use crate::pricing::american::validate_tree_steps;
 use crate::pricing::clock::ExerciseGridMode;
@@ -286,14 +286,15 @@ impl<'a> ContractPricer<'a> {
         european: f64,
         scale: f64,
     ) -> Result<f64> {
-        let premium = tree.exercise_premium(kind, strike, sigma);
+        let right = kind.pricing();
+        let premium = tree.exercise_premium(right, strike, sigma);
         // Scale only the tree outputs. A zero premium must leave the spline value unchanged.
         let price = european + premium / scale;
         // f64::max would otherwise replace a NaN price with the exercise value.
         non_negative("American price", price)?;
         // In the tails the tree can use a reference volatility, so replacing
         // its European leg with the fitted price must preserve exercise rights.
-        let floor = tree.exercise_floor(kind, strike) / scale;
+        let floor = tree.exercise_floor(right, strike) / scale;
         non_negative("exercise value", floor)?;
         Ok(price.max(floor))
     }

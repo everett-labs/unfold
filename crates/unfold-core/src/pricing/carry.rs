@@ -15,6 +15,9 @@
 //! Carry bounds, forward curves and discrete dividend schedules.
 
 use exn::bail;
+use unfold_math::interp_clamped;
+use unfold_math::log_ratio;
+use unfold_math::monotone_lerp;
 
 use crate::contract::ContractSpec;
 use crate::ir::carry::Carry;
@@ -26,9 +29,6 @@ use crate::ir::chain::PreparedChain;
 use crate::support::error::Result;
 use crate::support::error::UnfoldError;
 use crate::support::error::positive;
-use crate::support::numerics::interp_clamped;
-use crate::support::numerics::log_ratio;
-use crate::support::numerics::monotone_lerp;
 
 /// Apply the same inverse forward fallback during fitting and snapshot validation.
 pub(crate) fn fill_missing_forwards(

@@ -19,6 +19,9 @@
 use std::collections::HashMap;
 
 use exn::bail;
+use unfold_math::median;
+use unfold_math::percentile_sorted;
+use unfold_math::smoothstep;
 
 use crate::contract::ContractSpec;
 use crate::contract::OptionKind;
@@ -32,9 +35,6 @@ use crate::parity::config::CarryConfig;
 use crate::support::error::Result;
 use crate::support::error::ResultContextExt;
 use crate::support::error::UnfoldError;
-use crate::support::numerics::median;
-use crate::support::numerics::percentile_sorted;
-use crate::support::numerics::smoothstep;
 
 pub(super) fn active_pairs(pairs: &[Interval]) -> impl Iterator<Item = &Interval> + Clone {
     pairs.iter().filter(|p| p.is_active())

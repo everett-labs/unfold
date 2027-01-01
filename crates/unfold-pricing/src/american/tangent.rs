@@ -18,60 +18,55 @@ mod adjoint;
 
 use std::ops;
 
-use crate::contract::OptionKind;
-use crate::ir::carry::Carry;
-use crate::pricing::american::CashDividend;
-use crate::pricing::american::DeliverySchedule;
-use crate::pricing::american::ExerciseTree;
-use crate::pricing::american::TreeSchedule;
-use crate::pricing::american::cash_events_before;
-use crate::pricing::american::grid::JUMP_DRIFT_MARGIN;
-use crate::pricing::american::grid::Lattice;
-use crate::pricing::american::grid::MAX_STEP_DISCOUNT;
-use crate::pricing::american::grid::MAX_STEP_GROWTH;
-use crate::pricing::american::grid::MIN_ESCROW_RATIO;
-use crate::pricing::american::grid::MIN_SCALE;
-use crate::pricing::american::grid::MIN_STEP_DISCOUNT;
-use crate::pricing::american::grid::MIN_STEP_GROWTH;
-use crate::pricing::american::grid::TerminalKnot;
-use crate::pricing::american::grid::effective_drop;
-use crate::pricing::american::grid::group_dividends;
-use crate::pricing::american::rollback::MAX_VOL;
-use crate::pricing::american::rollback::MIN_PROB;
-use crate::pricing::american::rollback::MIN_VOL;
-use crate::pricing::american::rollback::taper_threshold;
-use crate::pricing::american::tangent::adjoint::Original;
-use crate::pricing::american::tangent::adjoint::Point;
-use crate::pricing::american::tangent::adjoint::Span;
-use crate::pricing::american::tangent::adjoint::SpotAdjoint;
-use crate::pricing::american::tangent::adjoint::Trace;
-use crate::pricing::american::unfloored_prepaid;
-use crate::pricing::black::MIN_VARIANCE;
-use crate::pricing::black::black_price;
-use crate::pricing::black::black_slopes;
-use crate::pricing::black::total_variance;
-use crate::support::error::Result;
+use crate::OptionKind;
+use crate::american::CashDividend;
+use crate::american::ExerciseTree;
+use crate::american::TreeSchedule;
+use crate::american::grid::JUMP_DRIFT_MARGIN;
+use crate::american::grid::Lattice;
+use crate::american::grid::MAX_STEP_DISCOUNT;
+use crate::american::grid::MAX_STEP_GROWTH;
+use crate::american::grid::MIN_ESCROW_RATIO;
+use crate::american::grid::MIN_SCALE;
+use crate::american::grid::MIN_STEP_DISCOUNT;
+use crate::american::grid::MIN_STEP_GROWTH;
+use crate::american::grid::TerminalKnot;
+use crate::american::grid::effective_drop;
+use crate::american::grid::group_dividends;
+use crate::american::rollback::MAX_VOL;
+use crate::american::rollback::MIN_PROB;
+use crate::american::rollback::MIN_VOL;
+use crate::american::rollback::taper_threshold;
+use crate::american::tangent::adjoint::Original;
+use crate::american::tangent::adjoint::Point;
+use crate::american::tangent::adjoint::Span;
+use crate::american::tangent::adjoint::SpotAdjoint;
+use crate::american::tangent::adjoint::Trace;
+use crate::black::MIN_VARIANCE;
+use crate::black::black_price;
+use crate::black::black_slopes;
+use crate::black::total_variance;
 
 #[derive(Debug, Clone, Copy, Default, PartialEq)]
-pub(crate) struct ExerciseGradient {
-    pub(crate) spot: f64,
-    pub(crate) forward: f64,
-    pub(crate) discount: f64,
+pub struct ExerciseGradient {
+    pub spot: f64,
+    pub forward: f64,
+    pub discount: f64,
     /// Present value of the published payment in this expiry window.
-    pub(crate) payment_pv: f64,
-    pub(crate) volatility: f64,
+    pub payment_pv: f64,
+    pub volatility: f64,
 }
 
 #[derive(Debug, PartialEq)]
-pub(crate) struct TangentPrice {
-    pub(crate) price: f64,
+pub struct TangentPrice {
+    pub price: f64,
     /// Derivative of the premium, or of the binding exercise floor.
-    pub(crate) gradient: ExerciseGradient,
+    pub gradient: ExerciseGradient,
     /// Earlier knots in delivery order. Empty columns are identically zero.
-    pub(crate) earlier_discounts: Vec<f64>,
-    pub(crate) earlier_forwards: Vec<f64>,
-    pub(crate) earlier_payments: Vec<f64>,
-    pub(crate) floor_active: bool,
+    pub earlier_discounts: Vec<f64>,
+    pub earlier_forwards: Vec<f64>,
+    pub earlier_payments: Vec<f64>,
+    pub floor_active: bool,
 }
 
 impl ExerciseGradient {
@@ -90,8 +85,8 @@ impl ExerciseGradient {
     }
 }
 
-pub(crate) struct Tangent {
-    tree: ExerciseTree,
+pub struct Tangent {
+    pub tree: ExerciseTree,
     underlying: Underlying,
     lattice: Option<TangentLattice>,
 }
@@ -132,68 +127,90 @@ impl ExerciseTree {
     }
 }
 
-pub(super) fn trace_fits(steps: usize) -> bool {
+/// The triangular exercise trace cannot be represented or allocated.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TraceUnavailable;
+
+/// A spot curve knot excluding the origin. Floored prepaid knots have no
+/// sensitivity to their prepaid input.
+pub struct SpotKnot {
+    pub discount: f64,
+    pub forward: f64,
+    pub unfloored_prepaid: Option<f64>,
+    pub published: bool,
+}
+
+/// Original ex-date and cash amount, with the expiry ending the payment window.
+pub struct DividendSpec {
+    pub time: f64,
+    pub cash: f64,
+    pub latest: f64,
+}
+
+pub fn trace_fits(steps: usize) -> bool {
     Trace::capacity(steps).is_some()
 }
 
 impl Tangent {
-    pub(super) fn from_carry(
-        carry: &Carry,
-        expiry: usize,
-        schedule: &DeliverySchedule<'_>,
+    /// Differentiate a uniform spot tree on its fixed variance clock. Supply
+    /// knots through the next expiry if present, and the tree's original
+    /// pre-expiry dividends in chronological order.
+    pub fn spot(
         tree: ExerciseTree,
+        expiry: usize,
+        schedule: &TreeSchedule<'_>,
+        knots: Vec<SpotKnot>,
+        dividends: impl Iterator<Item = DividendSpec>,
     ) -> Self {
-        debug_assert!(carry.spec.is_futures() || carry.dividends().is_some());
-        let grid = tree.lattice.as_ref();
-        let (underlying, lattice) = match schedule {
-            DeliverySchedule::Spot(schedule) => {
-                let spot = SpotSchedule {
-                    has_published_payment: carry
-                        .dividend_pv_steps()
-                        .and_then(|steps| steps.get(expiry))
-                        .is_some_and(|&pv| pv > 0.0),
-                    escrow: Jet::default(),
-                    carry,
-                    expiry,
-                    schedule,
-                    spot: Jet::spot(tree.floor.underlying),
-                };
-                (
-                    Underlying::Spot,
-                    grid.map(|grid| TangentLattice::spot(grid, spot)),
-                )
-            }
-            DeliverySchedule::Futures(curve) => (
-                Underlying::Futures,
-                grid.map(|grid| match curve {
-                    Some(schedule) => {
-                        TangentLattice::futures_scheduled(grid, &tree, schedule, carry.d[expiry])
-                    }
-                    None => TangentLattice::futures(grid, &tree),
-                }),
-            ),
+        let spot = SpotSchedule {
+            has_published_payment: knots.get(expiry).is_some_and(|knot| knot.published),
+            escrow: Jet::default(),
+            knots,
+            expiry,
+            schedule,
+            spot: Jet::spot(tree.floor.underlying),
         };
+        let lattice = tree
+            .lattice
+            .as_ref()
+            .map(|grid| TangentLattice::spot(grid, spot, dividends));
         Self {
             tree,
-            underlying,
+            underlying: Underlying::Spot,
             lattice,
         }
     }
 
-    pub(crate) fn tree(&self) -> &ExerciseTree {
-        &self.tree
+    /// Differentiate a uniform futures tree, optionally sharing one discount
+    /// schedule across the maturities of the same delivery.
+    pub fn futures(
+        tree: ExerciseTree,
+        curve: Option<&TreeSchedule<'_>>,
+        expiry_discount: f64,
+    ) -> Self {
+        let lattice = tree.lattice.as_ref().map(|grid| match curve {
+            Some(schedule) => {
+                TangentLattice::futures_scheduled(grid, &tree, schedule, expiry_discount)
+            }
+            None => TangentLattice::futures(grid, &tree),
+        });
+        Self {
+            tree,
+            underlying: Underlying::Futures,
+            lattice,
+        }
     }
 
     /// The supplied European value is independent of the tree's Black control.
-    pub(crate) fn price(
+    pub fn price(
         &self,
         kind: OptionKind,
         strike: f64,
         sigma: f64,
         european: f64,
-    ) -> Result<TangentPrice> {
+    ) -> Result<TangentPrice, TraceUnavailable> {
         let sign = if kind == OptionKind::Call { 1.0 } else { -1.0 };
-        let tree = self.tree();
+        let tree = &self.tree;
         let underlying = match self.underlying {
             Underlying::Spot => Jet::spot(tree.floor.underlying),
             Underlying::Futures => Jet::forward(tree.floor.underlying),
@@ -605,7 +622,7 @@ impl TangentLattice {
         schedule: &TreeSchedule<'_>,
         expiry_discount: f64,
     ) -> Self {
-        let times = &schedule.times()[1..];
+        let times = &schedule.times[1..];
         let local = times.partition_point(|&t| t < tree.maturity);
         let n = grid.steps.len();
         let dates: Vec<_> = grid
@@ -671,8 +688,12 @@ impl TangentLattice {
         }
     }
 
-    fn spot(grid: &Lattice, schedule: SpotSchedule<'_>) -> Self {
-        let (payments, has_escrowed_payment) = schedule.payments(grid);
+    fn spot(
+        grid: &Lattice,
+        schedule: SpotSchedule<'_>,
+        dividends: impl Iterator<Item = DividendSpec>,
+    ) -> Self {
+        let (payments, has_escrowed_payment) = schedule.payments(grid, dividends);
         let escrow = if has_escrowed_payment {
             Jet::payment_pv(grid.escrow_pv)
         } else {
@@ -682,7 +703,7 @@ impl TangentLattice {
         let schedule = SpotSchedule { escrow, ..schedule };
         // The rounded grid endpoint and the maturity can differ by one ulp.
         let node_ratio = schedule.ratio(grid.end_time);
-        let event_ratio = schedule.ratio(schedule.carry.times[schedule.expiry]);
+        let event_ratio = schedule.ratio(schedule.schedule.times[schedule.expiry + 1]);
         let forward_floor = schedule.forward_floor();
         let mut start_discount = schedule.discount(0.0);
         let mut start_forward = escrowed_spot;
@@ -757,7 +778,7 @@ impl TangentLattice {
                 0.,
                 false,
             ));
-            SpotAdjoint::new(&schedule, &steps, points, payments, max_log_step)
+            SpotAdjoint::new(schedule, &steps, points, payments, max_log_step)
         });
         Self {
             spot_adjoint,
@@ -775,7 +796,7 @@ impl TangentLattice {
         sign: f64,
         strike: f64,
         sigma: Jet,
-    ) -> Result<(Node, Vec<f64>, Option<Trace>)> {
+    ) -> Result<(Node, Vec<f64>, Option<Trace>), TraceUnavailable> {
         let scale = grid.variance_dt.sqrt();
         let jump = sigma.scale(scale).max(self.min_log_jump);
         let up = jump.exp();
@@ -916,7 +937,7 @@ fn knot_weight(times: &[f64], expiry: usize, time: f64) -> f64 {
 }
 
 struct SpotSchedule<'a> {
-    carry: &'a Carry,
+    knots: Vec<SpotKnot>,
     expiry: usize,
     schedule: &'a TreeSchedule<'a>,
     spot: Jet,
@@ -930,25 +951,28 @@ impl SpotSchedule<'_> {
         self.spot.scale(MIN_SCALE)
     }
 
-    fn payments(&self, grid: &Lattice) -> (Vec<Payment>, bool) {
+    fn payments(
+        &self,
+        grid: &Lattice,
+        dividends: impl Iterator<Item = DividendSpec>,
+    ) -> (Vec<Payment>, bool) {
         if grid.escrow_pv == 0.0 {
             return (Vec::new(), false);
         }
-        let maturity = self.carry.times[self.expiry];
-        let events = self.carry.dividends().unwrap_or_default();
+        let maturity = self.schedule.times[self.expiry + 1];
         let mut has_escrowed_payment = false;
         let mut raw_payments = Vec::new();
-        for event in cash_events_before(events, maturity) {
-            let time = event.estimated_time;
+        for event in dividends {
+            let time = event.time;
             let original = self.discount(time);
-            let mut amount = Jet::constant(event.estimated_cash);
+            let mut amount = Jet::constant(event.cash);
             amount.grad.discount = -amount.value * (original.grad.discount / original.value);
             if event.latest == maturity {
                 has_escrowed_payment = true;
                 amount.grad.payment_pv = 1.0 / original.value;
             }
             let originals = if self.expiry > 0 {
-                vec![Original::new(self, event, original.value)]
+                vec![Original::new(self, &event, original.value)]
             } else {
                 Vec::new()
             };
@@ -979,8 +1003,9 @@ impl SpotSchedule<'_> {
 
     fn discount(&self, time: f64) -> Jet {
         let discount = self.schedule.discount(time);
-        let expiry_discount = self.carry.d[self.expiry];
-        let slope = discount * knot_weight(&self.carry.times, self.expiry, time) / expiry_discount;
+        let expiry_discount = self.knots[self.expiry].discount;
+        let slope =
+            discount * knot_weight(&self.schedule.times[1..], self.expiry, time) / expiry_discount;
         Jet::with_discount(discount, slope)
     }
 
@@ -991,15 +1016,15 @@ impl SpotSchedule<'_> {
             // The origin and any floored knots move proportionally to spot.
             let knot = k
                 .checked_sub(1)
-                .and_then(|j| unfloored_prepaid(self.carry, j));
+                .and_then(|j| self.knots[j].unfloored_prepaid);
             let Some(value) = knot else {
                 prepaid.grad.spot += prepaid.value * weight / self.spot.value;
                 continue;
             };
             let scale = prepaid.value * weight / value;
             if k == expiry_knot {
-                prepaid.grad.forward = scale * self.carry.d[self.expiry];
-                prepaid.grad.discount = scale * self.carry.f[self.expiry];
+                prepaid.grad.forward = scale * self.knots[self.expiry].discount;
+                prepaid.grad.discount = scale * self.knots[self.expiry].forward;
             }
             // A rounded endpoint can reach the next knot, which also includes this payment.
             if k >= expiry_knot && self.has_published_payment {
@@ -1011,11 +1036,52 @@ impl SpotSchedule<'_> {
     }
 
     fn ratio(&self, time: f64) -> Jet {
-        Jet::forward(self.carry.f[self.expiry]) / self.raw_forward(time, self.discount(time))
+        Jet::forward(self.knots[self.expiry].forward) / self.raw_forward(time, self.discount(time))
     }
 
     fn forward(&self, time: f64, discount: Jet, terminal_ratio: Jet) -> Jet {
-        let exponent = time / self.carry.times[self.expiry];
+        let exponent = time / self.schedule.times[self.expiry + 1];
         self.raw_forward(time, discount) * terminal_ratio.powf(exponent)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use approx::abs_diff_eq;
+    use approx::assert_abs_diff_eq;
+
+    use crate::OptionKind::Call;
+    use crate::OptionKind::Put;
+    use crate::american::grid::TerminalKnot;
+
+    #[test]
+    fn terminal_knot_slopes_follow_black_variance_cutoff() {
+        let knot = TerminalKnot {
+            time: 0.9,
+            discount: 0.98,
+            var_fraction: 0.6,
+        };
+        // Just in the money, a spurious Black tangent has substantial time value sensitivity.
+        let spot = 100.;
+        for (kind, sign) in [(Call, 1.), (Put, -1.)] {
+            let strike = spot - sign * 2.5e-7;
+            let value = |s| knot.value(kind, strike, spot, s);
+            let (delta, vega) = knot.slopes(sign, strike, spot, 5e-9);
+            assert_eq!(
+                value(5e-9),
+                knot.discount * kind.intrinsic(spot, strike),
+                "{kind:?}"
+            );
+            assert_abs_diff_eq!(delta, sign * knot.discount, epsilon = 1e-14);
+            assert_eq!(vega, 0., "{kind:?}");
+            let s = 2e-8;
+            let h = 1e-10;
+            let (_, vega) = knot.slopes(sign, strike, spot, s);
+            let fd = (value(s + h) - value(s - h)) / (2. * h);
+            assert!(
+                fd > 0. && abs_diff_eq!(vega, fd, epsilon = 1e-4),
+                "{kind:?} vega={vega} difference={fd}"
+            );
+        }
     }
 }

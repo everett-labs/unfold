@@ -19,6 +19,11 @@ use std::sync::LazyLock;
 use std::sync::OnceLock;
 
 use exn::bail;
+use unfold_math::log_ratio;
+use unfold_math::median;
+use unfold_math::norm_cdf;
+use unfold_pricing::black::normalized_vega_sigma;
+use unfold_pricing::black::total_variance;
 
 use crate::calibrate::american::DIVIDEND_FLOOR_TOL;
 use crate::calibrate::american::DividendMode;
@@ -60,8 +65,6 @@ use crate::ir::chain::Row as ChainRow;
 use crate::ir::spline::CallSpline;
 use crate::ir::spline::ExpirySpline;
 use crate::pricing::american::TreeMarket;
-use crate::pricing::black::normalized_vega_sigma;
-use crate::pricing::black::total_variance;
 use crate::pricing::calendar::CalendarPricers;
 use crate::pricing::calendar::violations;
 use crate::pricing::carry::MIN_PUBLISHED_DIVIDEND_RATIO;
@@ -74,9 +77,6 @@ use crate::pricing::pricer::TerminalPrices;
 use crate::pricing::shape::SplineMeasurement;
 use crate::support::error::Result;
 use crate::support::error::UnfoldError;
-use crate::support::numerics::log_ratio;
-use crate::support::numerics::median;
-use crate::support::numerics::norm_cdf;
 
 pub(super) fn huber(r: f64) -> f64 {
     let a = r.abs();
@@ -1957,8 +1957,9 @@ impl<'a> Step<'a> {
                     let kind = other_right(r.kind);
                     let tree = tangent.tree();
                     let eu = pricer.european_price(kind, k)?;
-                    let american = eu + tree.exercise_premium(kind, k, sigma);
-                    Some((kind, american.max(tree.exercise_floor(kind, k)) - eu))
+                    let right = kind.pricing();
+                    let american = eu + tree.exercise_premium(right, k, sigma);
+                    Some((kind, american.max(tree.exercise_floor(right, k)) - eu))
                 } else {
                     None
                 };

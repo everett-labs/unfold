@@ -17,6 +17,10 @@
 use std::f64::consts::FRAC_1_SQRT_2;
 
 use exn::bail;
+use unfold_math::erfcx;
+use unfold_math::log_ratio;
+use unfold_math::median;
+use unfold_pricing::black::implied_s_from_time_value;
 
 use crate::calibrate::SplineConfig;
 use crate::calibrate::quotes::ExpiryObservations;
@@ -27,13 +31,9 @@ use crate::ir::carry::Carry;
 use crate::ir::chain::DeliverySlice;
 use crate::ir::chain::PreparedChain;
 use crate::pricing::black::black_price;
-use crate::pricing::black::implied_s_from_time_value;
 use crate::support::error::Result;
 use crate::support::error::ResultContextExt;
 use crate::support::error::UnfoldError;
-use crate::support::numerics::erfcx;
-use crate::support::numerics::log_ratio;
-use crate::support::numerics::median;
 
 // As in the production grid, match relative endpoint slopes. Use exact Black
 // slopes for a flat lognormal reference. By put-call symmetry the right call's

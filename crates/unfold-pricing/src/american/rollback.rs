@@ -15,17 +15,18 @@
 //! Broadie–Detemple binomial Black–Scholes rollback. The final interval is
 //! analytic. Earlier intervals compare continuation with available exercise.
 
-use crate::contract::OptionKind;
-use crate::pricing::american::ExercisePremium;
-use crate::pricing::american::ExerciseTree;
-use crate::pricing::american::grid::ExerciseEvent;
-use crate::pricing::american::grid::FINE;
-use crate::pricing::american::grid::Lattice;
-use crate::pricing::american::grid::Step;
-use crate::pricing::american::grid::TerminalKnot;
-use crate::pricing::black::MIN_VARIANCE;
-use crate::pricing::black::black_price;
-use crate::support::numerics::norm_cdf;
+use unfold_math::norm_cdf;
+
+use crate::OptionKind;
+use crate::american::ExercisePremium;
+use crate::american::ExerciseTree;
+use crate::american::grid::ExerciseEvent;
+use crate::american::grid::FINE;
+use crate::american::grid::Lattice;
+use crate::american::grid::Step;
+use crate::american::grid::TerminalKnot;
+use crate::black::MIN_VARIANCE;
+use crate::black::black_price;
 
 pub(super) const MIN_VOL: f64 = 1e-3;
 pub(super) const MAX_VOL: f64 = 5.0;
@@ -38,13 +39,13 @@ pub(super) fn taper_threshold(strike: f64, american: f64, intrinsic: f64) -> f64
     TAPER_TOL * strike.max(american).max(intrinsic)
 }
 
-pub(crate) struct TreePrices {
-    pub(crate) american: f64,
+pub struct TreePrices {
+    pub american: f64,
     european: f64,
 }
 
 impl TreePrices {
-    pub(super) fn premium(&self) -> ExercisePremium {
+    pub fn premium(&self) -> ExercisePremium {
         ExercisePremium((self.american - self.european).max(0.0))
     }
 
@@ -78,7 +79,7 @@ impl ExerciseTree {
             .map(move |(&t, &(f, d))| (t, black_price(kind, f, strike, t, sigma, d)))
     }
 
-    pub(crate) fn price(&self, kind: OptionKind, strike: f64, sigma: f64) -> TreePrices {
+    pub fn price(&self, kind: OptionKind, strike: f64, sigma: f64) -> TreePrices {
         let european = black_price(
             kind,
             self.forward,
@@ -263,6 +264,7 @@ impl Lattice {
         for (i, step) in self.steps[..last].iter().enumerate().rev() {
             if i + 1 == join {
                 debug_assert_eq!(width, join / 2 + 3);
+
                 refine(&mut american, up);
                 refine(&mut european, up);
                 width = join + 1;

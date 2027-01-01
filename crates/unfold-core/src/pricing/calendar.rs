@@ -19,6 +19,7 @@ use std::cmp::Ordering;
 use std::collections::BTreeSet;
 
 use exn::bail;
+use unfold_pricing::black::usable_iv;
 
 use crate::contract::OptionKind;
 use crate::ir::carry::Carry;
@@ -26,7 +27,6 @@ use crate::ir::chain::DeliveryPair;
 use crate::ir::chain::PreparedChain;
 use crate::ir::spline::CallSpline;
 use crate::ir::surface::SurfaceRef;
-use crate::pricing::black::usable_iv;
 use crate::pricing::clock::PricingSurface;
 use crate::pricing::pricer::ContractPrice;
 use crate::pricing::pricer::ContractPricer;
