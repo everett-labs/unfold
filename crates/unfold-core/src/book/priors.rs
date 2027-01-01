@@ -161,18 +161,20 @@ mod tests {
         ];
         let curve = prepare_rates(spec, &points)?.unwrap();
         // Flat zero-rate extrapolation before the first node and after the last node.
-        assert!((curve.zero_rate(0.1) - 0.03).abs() < 1e-14);
+        assert_eq!(curve.zero_rate(0.0), points[1].zero_rate);
+        assert_eq!(curve.log_discount(0.0).to_bits(), (-0.0_f64).to_bits());
+        assert_eq!(curve.zero_rate(0.1), points[1].zero_rate);
         assert!((curve.discount(0.1) - (-0.03_f64 * 0.1).exp()).abs() < 1e-14);
-        assert!((curve.zero_rate(2.0) - 0.05).abs() < 1e-14);
+        assert_eq!(curve.zero_rate(2.0), 0.05);
         assert!((curve.discount(2.0) - (-0.05_f64 * 2.0).exp()).abs() < 1e-14);
         // Exact node values.
         assert!((curve.zero_rate(0.25) - 0.03).abs() < 1e-14);
-        assert!((curve.zero_rate(0.5) - 0.04).abs() < 1e-14);
-        assert!((curve.zero_rate(1.0) - 0.05).abs() < 1e-14);
+        assert_eq!(curve.zero_rate(0.5), 0.04);
+        assert_eq!(curve.zero_rate(1.0), 0.05);
         // Log-linear discount interpolation halfway between 0.5 and 1.0.
-        let expected_log_d = 0.5 * (-0.04 * 0.5) + 0.5 * (-0.05 * 1.0);
-        assert!((curve.log_discount(0.75) - expected_log_d).abs() < 1e-14);
-        assert!((curve.zero_rate(0.75) - (-expected_log_d / 0.75)).abs() < 1e-14);
+        let expected_log_d: f64 = 0.5 * (-0.04 * 0.5) + 0.5 * (-0.05 * 1.0);
+        assert_eq!(curve.log_discount(0.75), expected_log_d);
+        assert_eq!(curve.zero_rate(0.75), -expected_log_d / 0.75);
         assert!((curve.discount(0.75) - expected_log_d.exp()).abs() < 1e-14);
         Ok(())
     }

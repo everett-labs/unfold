@@ -241,7 +241,7 @@ fn increasing_variances(
         let value = if s.is_finite() {
             s * s
         } else {
-            surface.slice_width(j).powi(2)
+            surface.slices[j].width.powi(2)
         };
         *previous = Some(match *previous {
             Some(last) if value <= last => last + 1e-9,

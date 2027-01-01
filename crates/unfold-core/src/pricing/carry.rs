@@ -193,17 +193,20 @@ pub(crate) fn linear_curve(
         discounts,
         dividend_steps: steps,
     } = estimates;
-    let ex_times: Vec<Option<f64>> = chain
-        .expiries
-        .iter()
-        .map(|e| e.declared_dividend.map(|d| d.ex_time))
-        .collect();
-    let dividends = (!spec.is_futures())
-        .then(|| match publication {
+    let underlying = if spec.is_futures() {
+        LinearUnderlying::Futures
+    } else {
+        let ex_times = chain
+            .expiries
+            .iter()
+            .map(|e| e.declared_dividend.map(|d| d.ex_time))
+            .collect();
+        let dividends = match publication {
             Publication::Threshold => dividend_schedule(&times, &discounts, steps, ex_times, spot),
             Publication::Frozen => published_dividend_schedule(&times, &discounts, steps, ex_times),
-        })
-        .transpose()?;
+        }?;
+        LinearUnderlying::Spot { spot, dividends }
+    };
     let deliveries = chain
         .expiries
         .iter()
@@ -217,11 +220,19 @@ pub(crate) fn linear_curve(
         forwards,
         sources,
     }
-    .linear(deliveries, discounts, prepaid, spot, dividends))
+    .linear(deliveries, discounts, prepaid, underlying))
 }
 
 pub(crate) fn carry_caps(t: f64) -> (f64, f64) {
     (prepaid_cap(t), dividend_cap(t))
+}
+
+pub(crate) enum LinearUnderlying {
+    Spot {
+        spot: f64,
+        dividends: DividendSchedule,
+    },
+    Futures,
 }
 
 /// Forward observations on the delivery calendar, common to linear and inverse curves.
@@ -252,7 +263,7 @@ impl ForwardCurve {
             .zip(&times)
             .map(|(&forward, &t)| (s0.ln() - forward.ln()) / t.max(1e-8))
             .collect();
-        Carry {
+        let carry = Carry {
             deliveries: vec![None; n],
             calendar: self.calendar,
             expiries,
@@ -268,7 +279,9 @@ impl ForwardCurve {
             spec: self.spec,
             spot,
             sources,
-        }
+        };
+        carry.debug_assert_invariants();
+        carry
     }
 
     pub(crate) fn linear(
@@ -276,9 +289,12 @@ impl ForwardCurve {
         deliveries: Vec<Option<String>>,
         discounts: Vec<f64>,
         prepaid: Vec<f64>,
-        spot: f64,
-        dividends: Option<DividendSchedule>,
+        underlying: LinearUnderlying,
     ) -> Carry {
+        debug_assert_eq!(
+            matches!(underlying, LinearUnderlying::Futures),
+            self.spec.is_futures()
+        );
         let Self {
             spec,
             calendar,
@@ -293,31 +309,33 @@ impl ForwardCurve {
             .map(|(&d, &t)| -d.ln() / t)
             .collect();
 
-        // For futures there is no common spot. Starting at F₀ with q = r
-        // keeps the tree's expected futures price constant.
-        let (initial, yields, continuous_yields) = if let Some(schedule) = &dividends {
-            let (total, continuous) = implied_yields(&times, &prepaid, &schedule.pv_steps, spot);
-            (spot, total, continuous)
-        } else {
-            (forwards[0], rates.clone(), rates.clone())
+        let (spot, dividends, (q, q_cont)) = match underlying {
+            LinearUnderlying::Spot { spot, dividends } => {
+                let yields = implied_yields(&times, &prepaid, &dividends.pv_steps, spot);
+                (Some(spot), Some(dividends), yields)
+            }
+            // Starting at F₀ with q = r keeps the tree's expected futures price constant.
+            LinearUnderlying::Futures => (None, None, (rates.clone(), rates.clone())),
         };
-        Carry {
+        let carry = Carry {
             deliveries,
             calendar,
             expiries,
             times,
             d: discounts,
             a: prepaid,
+            s0: spot.unwrap_or(forwards[0]),
             f: forwards,
             r: rates,
-            q: yields,
-            s0: initial,
+            q,
             dividends,
-            q_cont: continuous_yields,
+            q_cont,
             spec,
-            spot: (!spec.is_futures()).then_some(spot),
+            spot,
             sources,
-        }
+        };
+        carry.debug_assert_invariants();
+        carry
     }
 }
 
@@ -410,6 +428,8 @@ fn build_dividend_schedule(
     pv_steps: Vec<f64>,
     ex_times: Vec<Option<f64>>,
 ) -> Result<DividendSchedule> {
+    debug_assert_eq!(discounts.len(), times.len());
+    debug_assert_eq!(pv_steps.len(), times.len());
     debug_assert_eq!(ex_times.len(), times.len());
     let mut events = Vec::new();
     for (j, &present_value) in pv_steps.iter().enumerate() {
@@ -427,14 +447,16 @@ fn build_dividend_schedule(
             estimated_cash,
         });
     }
-    Ok(DividendSchedule {
+    let schedule = DividendSchedule {
         cumulative: cumulative(&raw_steps),
         published: cumulative(&pv_steps),
         raw_steps,
         pv_steps,
         ex_times,
         events,
-    })
+    };
+    schedule.debug_assert_len(times.len());
+    Ok(schedule)
 }
 
 fn cumulative(steps: &[f64]) -> Vec<f64> {

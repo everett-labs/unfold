@@ -331,14 +331,19 @@ fn uncertifiable_calendar_pairs_fail_closed() {
     for tol in [-1., f64::NAN, f64::INFINITY] {
         assert!(violations(&early, &early, tol)[0].1.is_nan(), "{tol}");
     }
+    let mut missing_piece =
+        CallSpline::from_pieces(vec![0.5, 1., 1.5], vec![[0.; 4]; 2], 0., 0., 2., 1.);
+    missing_piece.pieces.truncate(1);
     for late in [
         single_span([0.; 4], f64::INFINITY, 0., 2., 1.),
         single_span([0.; 4], 0., f64::NAN, 2., 1.),
-        CallSpline::from_pieces(vec![0.5, 1., 1.5], vec![[0.; 4]], 0., 0., 2., 1.),
+        missing_piece,
         curve(0.6, 1.5, 3., 2.),
         curve(0.5, 1.4, 3., 2.),
         curve(0.5, 1.5, 4., 2.),
         curve(0.5, 1.5, 3., 3.),
+        // Debug builds reject infinite breakpoints at axis construction.
+        #[cfg(not(debug_assertions))]
         curve(0.5, f64::INFINITY, 3., 2.),
     ] {
         let cuts = violations(&early, &late, 0.);

@@ -23,6 +23,7 @@ use crate::parity::pairs::ParityData;
 use crate::parity::pairs::collect_with;
 use crate::pricing::carry::ExercisePlateau;
 use crate::pricing::carry::ForwardCurve;
+use crate::pricing::carry::LinearUnderlying;
 use crate::pricing::carry::Publication;
 use crate::pricing::carry::linear_curve;
 use crate::support::error::Result;
@@ -95,7 +96,6 @@ pub(super) fn american_seed_with_plateaus(
         prepaid.push(a);
         sources.push(source);
     }
-    let initial = forwards[0];
     let deliveries = chain
         .expiries
         .iter()
@@ -113,7 +113,7 @@ pub(super) fn american_seed_with_plateaus(
         forwards,
         sources,
     }
-    .linear(deliveries, discounts, prepaid, initial, None);
+    .linear(deliveries, discounts, prepaid, LinearUnderlying::Futures);
     Ok((curve, Vec::new()))
 }
 

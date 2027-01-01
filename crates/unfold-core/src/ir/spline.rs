@@ -50,6 +50,7 @@ impl CallSpline {
     }
 
     pub(crate) fn build(axis: Axis, controls: Vec<f64>, put: f64) -> Self {
+        debug_assert_eq!(controls.len(), axis.breaks().len() + 2);
         let t = &axis.t;
         let slopes: Vec<_> = controls
             .windows(2)
@@ -107,6 +108,10 @@ impl CallSpline {
         self.axis.breaks()
     }
 
+    pub(crate) fn span(&self, x: f64) -> usize {
+        self.axis.span(x)
+    }
+
     pub(crate) fn join_bounds(&self) -> (f64, f64) {
         self.axis.bounds()
     }
@@ -152,7 +157,7 @@ impl CallSpline {
                 Derivative::Density => (rate * v) * rate,
             };
         }
-        let i = self.axis.span(x);
+        let i = self.span(x);
         let h = self.breaks()[i + 1] - self.breaks()[i];
         let u = (x - self.breaks()[i]) / h;
         let [a, b, c, d] = self.pieces[i];
@@ -160,24 +165,6 @@ impl CallSpline {
             Derivative::Value => ((d * u + c) * u + b) * u + a,
             Derivative::Slope => ((3. * d * u + 2. * c) * u + b) / h,
             Derivative::Density => (6. * d * u + 2. * c) / (h * h),
-        }
-    }
-
-    #[cfg(test)]
-    pub(crate) fn from_pieces(
-        knots: Vec<f64>,
-        pieces: Vec<[f64; 4]>,
-        put: f64,
-        right: f64,
-        power: f64,
-        rate: f64,
-    ) -> Self {
-        Self {
-            axis: Axis::new(&knots, power, rate),
-            controls: Vec::new(),
-            pieces,
-            put,
-            right,
         }
     }
 }
@@ -191,6 +178,10 @@ pub(crate) struct Axis {
 
 impl Axis {
     pub(crate) fn new(knots: &[f64], power: f64, rate: f64) -> Self {
+        debug_assert!(knots.len() >= 2);
+        debug_assert!(knots.iter().all(|k| k.is_finite()));
+        debug_assert!(knots[0] > 0.0);
+        debug_assert!(knots.windows(2).all(|w| w[0] < w[1]));
         let mut t = vec![knots[0]; 3];
         t.extend_from_slice(knots);
         t.extend([knots[knots.len() - 1]; 3]);
@@ -225,6 +216,8 @@ impl Axis {
     // Nonzero B-splines on interval i use consecutive controls starting
     // at i. Differentiation removes one repeated knot at either end.
     pub(crate) fn weights(&self, i: usize, x: f64, degree: usize) -> [f64; 4] {
+        debug_assert!(degree <= 3);
+        debug_assert!(i + 1 < self.breaks().len());
         let mut w = [1., 0., 0., 0.];
         for level in 1..=degree {
             let mut carry = 0.;
@@ -254,8 +247,45 @@ enum Derivative {
 }
 
 #[cfg(test)]
+impl CallSpline {
+    pub(crate) fn from_pieces(
+        knots: Vec<f64>,
+        pieces: Vec<[f64; 4]>,
+        put: f64,
+        right: f64,
+        power: f64,
+        rate: f64,
+    ) -> Self {
+        debug_assert_eq!(pieces.len() + 1, knots.len());
+        Self {
+            axis: Axis::new(&knots, power, rate),
+            // Synthetic curves specify the local cubics directly and have no controls.
+            controls: Vec::new(),
+            pieces,
+            put,
+            right,
+        }
+    }
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn span_owns_interior_knots_on_the_right_and_clamps_at_both_ends() {
+        let curve =
+            CallSpline::from_pieces(vec![0.5, 1., 1.5, 2.], vec![[0.; 4]; 3], 0., 0., 2., 1.);
+        let points = [0., 0.5, 0.75, 1., 1.25, 1.5, 2., 3.];
+        assert_eq!(points.map(|x| curve.span(x)), [0, 0, 0, 1, 1, 2, 2, 2]);
+    }
+
+    #[cfg(debug_assertions)]
+    #[test]
+    #[should_panic]
+    fn axis_rejects_an_infinite_right_endpoint() {
+        Axis::new(&[0.5, f64::INFINITY], 3., 2.);
+    }
 
     #[test]
     fn singular_left_power_scales_before_overflow() {

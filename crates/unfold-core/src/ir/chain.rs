@@ -104,6 +104,7 @@ impl PreparedChain<'_> {
     }
 
     pub(crate) fn selected_rows(&self, forwards: &[f64], selection: QuoteSelection) -> Vec<bool> {
+        debug_assert_eq!(forwards.len(), self.expiries.len());
         self.expiry_rows()
             .enumerate()
             .flat_map(|(j, rows)| {
@@ -180,7 +181,7 @@ impl RawSpread {
     }
 
     pub(crate) fn midpoint(self) -> RawPrice {
-        RawPrice(0.5 * (self.bid.0 + self.ask.0))
+        RawPrice(self.bid.0.midpoint(self.ask.0))
     }
 
     pub(crate) fn difference_bounds(self, other: Self) -> (f64, f64) {
@@ -210,43 +211,49 @@ pub(crate) struct PreparedRateCurve {
 
 impl PreparedRateCurve {
     pub(crate) fn from_nodes(nodes: Vec<RateNode>) -> Self {
+        debug_assert!(!nodes.is_empty());
+        debug_assert!(nodes.iter().all(|node| node.maturity.is_finite()));
+        debug_assert!(nodes.windows(2).all(|w| w[0].maturity < w[1].maturity));
         Self { nodes }
     }
 
     pub(crate) fn log_discount(&self, maturity: f64) -> f64 {
-        let i = self.nodes.partition_point(|n| n.maturity < maturity);
-        if i == 0 {
-            return -self.nodes[0].zero_rate * maturity;
-        }
-        if i == self.nodes.len() {
-            return -self.nodes[i - 1].zero_rate * maturity;
-        }
-        let (l, r) = (self.nodes[i - 1], self.nodes[i]);
-        let weight = (maturity - l.maturity) / (r.maturity - l.maturity);
-        if weight == 1.0 {
-            return r.log_discount;
-        }
-        let value = weight.mul_add(r.log_discount - l.log_discount, l.log_discount);
-        if l.log_discount <= r.log_discount {
-            value.min(r.log_discount)
-        } else {
-            value.max(r.log_discount)
+        match self.lookup(maturity) {
+            RateLookup::Flat(rate) => -rate * maturity,
+            RateLookup::LogDiscount(value) => value,
         }
     }
 
     pub(crate) fn zero_rate(&self, maturity: f64) -> f64 {
-        let i = self.nodes.partition_point(|n| n.maturity < maturity);
-        if i == 0 {
-            return self.nodes[0].zero_rate;
+        match self.lookup(maturity) {
+            RateLookup::Flat(rate) => rate,
+            RateLookup::LogDiscount(value) => -value / maturity,
         }
-        if i == self.nodes.len() {
-            return self.nodes[i - 1].zero_rate;
-        }
-        -self.log_discount(maturity) / maturity
     }
 
     pub(crate) fn discount(&self, maturity: f64) -> f64 {
         self.log_discount(maturity).exp()
+    }
+
+    fn lookup(&self, maturity: f64) -> RateLookup {
+        let i = self.nodes.partition_point(|n| n.maturity < maturity);
+        if i == 0 {
+            return RateLookup::Flat(self.nodes[0].zero_rate);
+        }
+        if i == self.nodes.len() {
+            return RateLookup::Flat(self.nodes[i - 1].zero_rate);
+        }
+        let (l, r) = (self.nodes[i - 1], self.nodes[i]);
+        let weight = (maturity - l.maturity) / (r.maturity - l.maturity);
+        if weight == 1.0 {
+            return RateLookup::LogDiscount(r.log_discount);
+        }
+        let value = weight.mul_add(r.log_discount - l.log_discount, l.log_discount);
+        RateLookup::LogDiscount(if l.log_discount <= r.log_discount {
+            value.min(r.log_discount)
+        } else {
+            value.max(r.log_discount)
+        })
     }
 }
 
@@ -293,14 +300,14 @@ impl DeliveryCalendar {
         let mut spot = None;
         let mut named = BTreeMap::new();
         for (j, (input_index, maturity, label, delivery)) in entries.enumerate() {
-            let next = DeliveryGroupId(groups.len());
             let mut create_group = |key| {
+                let id = DeliveryGroupId(groups.len());
                 groups.push(DeliveryGroup {
-                    id: next,
+                    id,
                     key,
-                    expiries: vec![j],
+                    expiries: Vec::new(),
                 });
-                next
+                id
             };
             let id = match (spec.underlying(), delivery) {
                 (UnderlyingKind::Spot, _) => {
@@ -315,11 +322,10 @@ impl DeliveryCalendar {
                     maturity,
                 }),
             };
-            if id != next {
-                groups[id.index()].expiries.push(j);
-            }
+            groups[id.index()].expiries.push(j);
             expiry_group.push(id);
         }
+        debug_assert!(!expiry_group.is_empty());
         let mut pairs: Vec<_> = groups
             .iter()
             .flat_map(DeliveryGroup::calendar_pairs)
@@ -330,7 +336,7 @@ impl DeliveryCalendar {
             .iter()
             .filter(|pair| pair.later == pair.earlier + 1)
             .count();
-        let skipped_pairs = expiry_group.len() - 1 - adjacent;
+        let skipped_pairs = expiry_group.len().saturating_sub(1 + adjacent);
         Self {
             groups,
             expiry_group,
@@ -410,6 +416,7 @@ impl DeliveryGroup {
     }
 
     pub(crate) fn slice<'a, T>(&'a self, all: &'a [T]) -> DeliverySlice<'a, T> {
+        debug_assert!(self.last_expiry() < all.len());
         DeliverySlice { group: self, all }
     }
 
@@ -450,13 +457,13 @@ impl<'a, T> DeliverySlice<'a, T> {
         self.group.expiries.len()
     }
 
-    pub(crate) fn get(&self, local: usize) -> (usize, &'a T) {
+    pub(crate) fn at(&self, local: usize) -> (usize, &'a T) {
         let index = self.group.expiries[local];
         (index, &self.all[index])
     }
 
     pub(crate) fn last(&self) -> (usize, &'a T) {
-        self.get(self.len() - 1)
+        self.at(self.len() - 1)
     }
 
     pub(crate) fn iter(&self) -> impl Iterator<Item = (usize, &'a T)> + 'a + use<'a, T> {
@@ -516,5 +523,67 @@ impl DeliveryKey {
                 } => expiry.matches_maturity(*maturity),
                 _ => true,
             }
+    }
+}
+
+// Preserve flat rates directly, in particular at zero maturity.
+enum RateLookup {
+    Flat(f64),
+    LogDiscount(f64),
+}
+
+#[cfg(test)]
+impl PreparedChain<'_> {
+    /// Check indices after preparation, delivery compaction or quote screening.
+    pub(crate) fn assert_consistent(&self) {
+        assert_eq!(self.pairs.len(), self.expiries.len());
+        let mut end = 0;
+        for (j, rows) in self.expiry_rows().enumerate() {
+            assert_eq!(rows.start, end, "expiry {j}");
+            assert!(!rows.is_empty(), "expiry {j} has no rows");
+            end = rows.end;
+            for i in rows.clone() {
+                let row = &self.rows[i];
+                if let Some(other) = row.opposite {
+                    assert!(rows.contains(&other), "row {i} links outside expiry {j}");
+                    let opposite = &self.rows[other];
+                    assert_eq!(opposite.opposite, Some(i));
+                    assert_eq!(opposite.strike, row.strike);
+                    assert_ne!(opposite.kind, row.kind);
+                }
+            }
+            for pair in &self.pairs[j] {
+                for (i, kind) in [(pair.call, OptionKind::Call), (pair.put, OptionKind::Put)] {
+                    assert!(rows.contains(&i), "pair row {i} outside expiry {j}");
+                    assert_eq!(self.rows[i].kind, kind);
+                    assert_eq!(self.rows[i].strike, pair.strike);
+                }
+                assert_eq!(self.rows[pair.call].opposite, Some(pair.put));
+            }
+        }
+        assert_eq!(end, self.rows.len());
+
+        let mut coverage = vec![0; self.expiries.len()];
+        for group in self.calendar.groups() {
+            for &j in group.expiries() {
+                assert_eq!(self.calendar.group_of(j).id(), group.id());
+                coverage[j] += 1;
+            }
+        }
+        assert_eq!(coverage, vec![1; self.expiries.len()]);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn spread_midpoint_stays_finite_when_the_sum_overflows() {
+        let spread = RawSpread {
+            bid: RawPrice(1e308),
+            ask: RawPrice(1e308),
+        };
+        assert_eq!(spread.midpoint().0, 1e308);
     }
 }

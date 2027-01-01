@@ -272,10 +272,12 @@ mod tests {
         });
         let input = OptionChain::new(spec, 0.01, books.into());
         let chain = input.prepare()?;
+        chain.assert_consistent();
         let groups = chain.calendar.groups();
         assert_eq!(groups.len(), 2);
         for (group, indices) in groups.iter().zip([[1, 2], [3, 0]]) {
             let block = chain.delivery_block(group);
+            block.assert_consistent();
             assert_eq!(block.rows.len(), 6);
             assert_eq!(block.calendar.groups().len(), 1);
             assert_eq!(block.calendar.group_of(0).expiries(), &[0, 1]);

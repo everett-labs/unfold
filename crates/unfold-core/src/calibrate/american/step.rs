@@ -1357,6 +1357,7 @@ impl<'a> Step<'a> {
     ) -> Result<Option<Extrapolated>> {
         let chain = self.probe.chain;
         let step_vec = |a: &[f64], b: &[f64]| -> Vec<f64> {
+            debug_assert_eq!(a.len(), b.len());
             a.iter()
                 .zip(b)
                 .map(|(&u, &v)| u + alpha * (v - u))
@@ -1366,6 +1367,7 @@ impl<'a> Step<'a> {
             .map(|j| {
                 let base = self.current.curve(j);
                 let other = trial.curve(j);
+                debug_assert_eq!(base.breaks(), other.breaks());
                 let controls = step_vec(base.controls(), other.controls());
                 let put = base.put + alpha * (other.put - base.put);
                 let (power, rate) = base.tails();

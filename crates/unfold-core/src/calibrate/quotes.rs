@@ -1249,7 +1249,7 @@ fn delivery_widths(
         }
     }
 
-    let time = |i| local.get(i).1.time;
+    let time = |i| local.at(i).1.time;
     for (j, (_, samples)) in local.iter().enumerate() {
         let t = samples.time;
         let (left, right) = observed.split_at(observed.partition_point(|&k| k < j));

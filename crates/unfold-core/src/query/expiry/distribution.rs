@@ -974,7 +974,7 @@ impl<'a> ExpiryView<'a> {
                 curve.density(x)
             }
         } else {
-            let i = grid[1..grid.len() - 1].partition_point(|&k| k <= x);
+            let i = curve.span(x);
             let span = LinearDensity::new(self, i);
             span.value(x - grid[i], grid[i + 1] - x)
         }

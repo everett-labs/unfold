@@ -53,6 +53,7 @@ fn assert_reference(data: &OptionChain, expected: Option<f64>) -> Result<()> {
     let carry_cfg = CarryConfig::default();
     for quote_selection in [All, OtmOnly] {
         let screened = ParitySolver::new(&carry_cfg).screen_american(&chain, quote_selection)?;
+        screened.working.assert_consistent();
         assert_eq!(
             screened.working.spot_ref, expected,
             "{quote_selection:?} {data:?}"
@@ -261,6 +262,7 @@ fn spot_screening_is_invariant_to_quote_order() -> Result<()> {
         let book = ParitySolver::new(&carry_cfg)
             .screen_american(&chain, QuoteSelection::ContractDefault)?
             .working;
+        book.assert_consistent();
         let mut rows: Vec<_> = book
             .rows
             .iter()
@@ -348,6 +350,7 @@ fn one_sided_penny_asks_are_screened_without_dropping_paired_bids() -> Result<()
         let book = ParitySolver::new(&carry_cfg)
             .screen_american(&prepared, QuoteSelection::ContractDefault)?
             .working;
+        book.assert_consistent();
         // All 7 two-sided parity pairs survive, both poisoned penny asks are cleared,
         // and the legitimate far-OTM ask at 145 survives.
         assert_eq!(book.pairs[0].len(), 7);

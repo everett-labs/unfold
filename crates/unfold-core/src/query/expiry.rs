@@ -274,7 +274,7 @@ impl<'a> ExpiryView<'a> {
     }
 
     pub(crate) fn quoted_strike_range(&self) -> Option<(f64, f64)> {
-        self.surface.quoted_strike_range(self.index)
+        self.surface.slices[self.index].quoted_strike_range
     }
 
     pub(crate) fn distribution(&self) -> DistributionView<'a> {
