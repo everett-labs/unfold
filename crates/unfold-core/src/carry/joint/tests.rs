@@ -22,7 +22,7 @@ use crate::OptionChain;
 use crate::PremiumStyle::Upfront;
 use crate::Quote;
 use crate::carry::estimate_carry;
-use crate::carry::parity;
+use crate::carry::pairs;
 
 #[test]
 fn american_discount_is_continuous_when_a_pair_loses_support() -> crate::Result<()> {
@@ -107,7 +107,7 @@ fn spread_shortcut_matches_huber_through_dividend_reweighting() -> crate::Result
         let mut input = OptionChain::new(spec, 0.01, expiries.into());
         for _ in 0..2 {
             let chain = input.prepare()?;
-            let data = parity::collect(&chain, &cfg)?;
+            let data = pairs::collect(&chain, &cfg)?;
             let problem = Problem::new(&data, &times, &chain, &cfg)?;
             let cols = problem.columns();
             let (huber, q) = problem.program(Form::Huber, None, PriceBounds::Full);
@@ -163,7 +163,7 @@ fn shared_upfront_forward_is_stationary() -> crate::Result<()> {
     let input = OptionChain::new(spec, 0.01, vec![expiry(0.02, 1.0), expiry(0.04, 1.2)]);
     let chain = input.prepare()?;
     let cfg = CarryConfig::default();
-    let data = parity::collect(&chain, &cfg)?;
+    let data = pairs::collect(&chain, &cfg)?;
     let times = &[0.02, 0.04];
     let fitted = fit(&data, times, &chain, &cfg)?;
 
@@ -212,7 +212,7 @@ fn tight_single_strike_expiry_keeps_full_rate_prior_without_cancellation() -> cr
     input.rate_curve = vec![crate::RatePoint::new(0.5, rate)];
     let chain = input.prepare()?;
     let cfg = CarryConfig::default();
-    let data = parity::collect(&chain, &cfg)?;
+    let data = pairs::collect(&chain, &cfg)?;
     let problem = Problem::new(&data, &times, &chain, &cfg)?;
     let prior = problem.rate_prior.as_ref().unwrap();
     assert!(prior.basis_ridge.is_none());
@@ -273,7 +273,7 @@ fn zero_dte_slice_does_not_inflate_rate_info_or_veto_shared_basis() -> crate::Re
     input.rate_curve = vec![crate::RatePoint::new(0.5, shifted_curve_rate)];
     let chain = input.prepare()?;
     let cfg = CarryConfig::default();
-    let data = parity::collect(&chain, &cfg)?;
+    let data = pairs::collect(&chain, &cfg)?;
     let problem = Problem::new(&data, &times, &chain, &cfg)?;
     let prior = problem.rate_prior.as_ref().unwrap();
 

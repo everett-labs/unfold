@@ -23,7 +23,10 @@ use crate::ExpiryQuotes;
 use crate::OptionChain;
 use crate::Quote;
 use crate::carry::CarryConfig;
+use crate::carry::direct_seed;
 use crate::carry::estimate_carry;
+use crate::carry::screen::prepare;
+use crate::chain::selected_rows;
 use crate::spline_qp::Probe;
 use crate::spline_qp::direct::CalendarLimit;
 use crate::spline_qp::direct::CashPolicy;
@@ -33,10 +36,8 @@ use crate::spline_qp::direct::DirectFit;
 use crate::spline_qp::direct::Trial;
 use crate::spline_qp::direct::Trust;
 use crate::spline_qp::direct::fit;
-use crate::spline_qp::direct::prepare;
 use crate::spline_qp::direct::propagate_bounds;
 use crate::spline_qp::qp::PredictorPolicy;
-use crate::spline_qp::quotes::selected_rows;
 use crate::support::error::SolverStatus;
 
 fn levels(spot: f64, f: f64, discount: Vec<f64>, payments: Vec<f64>) -> DecodedCarry {
@@ -405,7 +406,7 @@ fn futures_step<'a>(
         dynamic_weights: None,
         probe,
         bounds,
-        carry: &cfg.carry,
+        cfg,
         selected,
         damping: 0.1,
         scaled: false,
@@ -441,7 +442,7 @@ fn line_search_checks_repriced_gain_and_full_step_convergence() -> crate::Result
     input.expiries.truncate(1);
     let chain = input.prepare()?;
     let cfg = DirectConfig::default();
-    let base = estimate_carry(&chain, &cfg.carry)?;
+    let base = estimate_carry(&chain, &cfg.carry_config())?;
     let selection = [ResolvedQuoteSelection::All];
     let probe = Probe::fit(&chain, &base, All, &cfg.spline, &selection)?;
     let steps = cfg.american.min_tree_steps;
@@ -565,7 +566,7 @@ fn single_comparable_delivery_tracks_the_trial_forward_on_both_sides_of_the_seed
     input.tick = 0.02;
     let chain = input.prepare()?;
     let cfg = DirectConfig::default();
-    let base = estimate_carry(&chain, &cfg.carry)?;
+    let base = estimate_carry(&chain, &cfg.carry_config())?;
     let selection = [ResolvedQuoteSelection::All; 2];
     let probe = Probe::fit(
         &chain,
@@ -597,7 +598,7 @@ fn single_comparable_delivery_tracks_the_trial_forward_on_both_sides_of_the_seed
     other.public_forward = Some(25.);
     mixed.expiries.push(other);
     let mixed = mixed.prepare()?;
-    let seed = CarryCurve::direct_seed(&mixed, &cfg.carry, false, None)?;
+    let seed = direct_seed(&mixed, &cfg.carry_config(), false, None)?;
     for (full, raw) in [(&chain, &base), (&mixed, &seed)] {
         step.calendar_limit = CalendarLimit::for_futures(full, raw, &cfg.spline);
         for forward in [95., 105.] {
@@ -621,7 +622,7 @@ fn futures_calendar_moves_both_legs_with_one_forward() -> crate::Result<()> {
     let spec = input.spec;
     let chain = input.prepare()?;
     let cfg = DirectConfig::default();
-    let base = estimate_carry(&chain, &cfg.carry)?;
+    let base = estimate_carry(&chain, &cfg.carry_config())?;
     let carry = base.trial(&chain, base.s0, vec![100.; 2], vec![1.; 2], vec![])?;
     let selection = [ResolvedQuoteSelection::All; 2];
     let probe = Probe::fit(&chain, &carry, QuoteSelection::All, &cfg.spline, &selection)?;
@@ -805,9 +806,9 @@ fn check_step(case: StepCase) -> Result<()> {
     let chain = input.prepare()?;
     let mut cfg = DirectConfig::default();
     cfg.spline.noise_floor_vp = 0.;
-    let carry = estimate_carry(&chain, &cfg.carry)?;
+    let carry = estimate_carry(&chain, &cfg.carry_config())?;
     let policy = QuoteSelection::OtmOnly;
-    let selected = selected_rows(&chain, &carry, policy);
+    let selected = selected_rows(&chain, &carry.f, policy);
     let selection = [ResolvedQuoteSelection::OtmOnly];
     let probe = Probe::fit(&chain, &carry, policy, &cfg.spline, &selection)?;
     let tol = cfg.spline.solver_tol;
@@ -938,7 +939,7 @@ fn assert_funding_qp_matches_predicted(
         dynamic_weights: None,
         probe: step.probe,
         bounds: step.bounds,
-        carry: step.carry,
+        cfg: step.cfg,
         selected: step.selected,
         damping: 0.0,
         scaled: false,
@@ -999,7 +1000,7 @@ fn assert_high_damping_shrinks_basis(
         dynamic_weights: None,
         probe: step.probe,
         bounds: step.bounds,
-        carry: step.carry,
+        cfg: step.cfg,
         selected: step.selected,
         damping: 100.0,
         scaled: false,
@@ -1080,18 +1081,18 @@ fn rate_prior_predicted_and_verified_merit_match_huber_deadband() -> Result<()> 
         let chain = input.prepare()?;
         let mut cfg = DirectConfig::default();
         cfg.spline.noise_floor_vp = 0.;
-        let carry = estimate_carry(&chain, &cfg.carry)?;
+        let carry = estimate_carry(&chain, &cfg.carry_config())?;
         let at_d = times.iter().map(|&t| (-true_rate * t).exp()).collect();
         let at_carry = carry.trial(&chain, carry.s0, vec![100.; 4], at_d, vec![])?;
         let policy = QuoteSelection::OtmOnly;
-        let selected = selected_rows(&chain, &at_carry, policy);
+        let selected = selected_rows(&chain, &at_carry.f, policy);
         let selection = vec![ResolvedQuoteSelection::OtmOnly; 4];
         let probe = Probe::fit(&chain, &at_carry, policy, &cfg.spline, &selection)?;
         let tol = cfg.spline.solver_tol;
         let steps = cfg.american.min_tree_steps;
         let make = |s, c| Surface::new(s, c, spec, selection.clone(), steps, tol);
         let current = make(probe.solution(), at_carry.clone());
-        let bounds = times.map(|t| cfg.carry.discount_bounds(spec, t, false));
+        let bounds = times.map(|t| cfg.discount_bounds(spec, t, false));
         let reliability = vec![1.; chain.rows.len()];
         let mut step = Step {
             calendar_limit: None,
@@ -1104,7 +1105,7 @@ fn rate_prior_predicted_and_verified_merit_match_huber_deadband() -> Result<()> 
             dynamic_weights: None,
             probe: &probe,
             bounds: &bounds,
-            carry: &cfg.carry,
+            cfg: &cfg,
             selected: &selected,
             damping: 1e-4,
             scaled: false,
@@ -1275,7 +1276,7 @@ fn rate_prior_predicted_and_verified_merit_match_huber_deadband() -> Result<()> 
                     dynamic_weights: None,
                     probe: &probe,
                     bounds: &bounds,
-                    carry: &cfg.carry,
+                    cfg: &cfg,
                     selected: &selected,
                     damping: 1e-4,
                     scaled: false,
@@ -1365,19 +1366,21 @@ fn single_expiry_funding_prior_freeze_preserves_potential_and_converges() -> Res
         quote_selection: QuoteSelection::OtmOnly,
         ..Default::default()
     };
-    let (book, raw) = prepare(&chain, &cfg)?;
-    let selected = selected_rows(&book, &raw, cfg.quote_selection);
+    let screened = prepare(&chain, &cfg.carry_config(), cfg.quote_selection)?;
+    let book = &screened.working;
+    let raw = &screened.carry;
+    let selected = selected_rows(book, &raw.f, cfg.quote_selection);
     let selection = [ResolvedQuoteSelection::OtmOnly];
-    let probe = Probe::fit(&book, &raw, cfg.quote_selection, &cfg.spline, &selection)?;
+    let probe = Probe::fit(book, raw, cfg.quote_selection, &cfg.spline, &selection)?;
     let tol = cfg.spline.solver_tol;
     let tree_steps = cfg.american.min_tree_steps;
     let make = |s, c| Surface::new(s, c, spec, selection.to_vec(), tree_steps, tol);
     let d0 = (-true_rate * t).exp();
-    let carry_below = raw.trial(&book, raw.s0, vec![100.], vec![d0 - 2e-4], vec![])?;
-    let carry_above = raw.trial(&book, raw.s0, vec![100.1], vec![d0 + 2e-4], vec![])?;
+    let carry_below = raw.trial(book, raw.s0, vec![100.], vec![d0 - 2e-4], vec![])?;
+    let carry_above = raw.trial(book, raw.s0, vec![100.1], vec![d0 + 2e-4], vec![])?;
     let surface_below = make(probe.solution(), carry_below);
     let surface_above = make(probe.solution(), carry_above);
-    let bounds = [cfg.carry.discount_bounds(spec, t, false)];
+    let bounds = [cfg.discount_bounds(spec, t, false)];
     let reliability = vec![1.0; book.rows.len()];
 
     macro_rules! build_step {
@@ -1393,7 +1396,7 @@ fn single_expiry_funding_prior_freeze_preserves_potential_and_converges() -> Res
                 dynamic_weights: None,
                 probe: &probe,
                 bounds: &bounds,
-                carry: &cfg.carry,
+                cfg: &cfg,
                 selected: &selected,
                 damping: 1e-4,
                 scaled: false,
@@ -1455,7 +1458,7 @@ fn single_expiry_funding_prior_freeze_preserves_potential_and_converges() -> Res
         dynamic_weights: None,
         probe: &probe,
         bounds: &bounds,
-        carry: &cfg.carry,
+        cfg: &cfg,
         selected: &selected,
         damping: 0.0,
         scaled: false,
@@ -1492,8 +1495,8 @@ fn single_expiry_funding_prior_freeze_preserves_potential_and_converges() -> Res
         surface, passes, ..
     } = fit(
         &chain,
-        &book,
-        &raw,
+        book,
+        (&screened).into(),
         &cfg,
         &selection,
         None,

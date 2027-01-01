@@ -1,4 +1,4 @@
-// Copyright 2026 Everett Labs Developers
+// Copyright 2027 Everett Labs Developers
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
@@ -24,10 +24,10 @@ use clarabel::solver::SupportedConeT;
 use exn::ResultExt;
 use exn::bail;
 
-use crate::carry::parity::Interval;
-use crate::carry::parity::ParitySlice;
-use crate::carry::parity::active_pairs;
-use crate::carry::parity::slice_tick;
+use crate::carry::pairs::Interval;
+use crate::carry::pairs::ParitySlice;
+use crate::carry::pairs::active_pairs;
+use crate::carry::pairs::slice_tick;
 use crate::carry::sparse::ConstraintRows;
 use crate::support::error::Result;
 use crate::support::error::SolverStatus;
@@ -181,8 +181,8 @@ mod tests {
     use crate::Quote;
     use crate::carry::CarryConfig;
     use crate::carry::estimate_carry;
-    use crate::carry::parity;
-    use crate::carry::solver::minimax_conflict;
+    use crate::carry::pairs;
+    use crate::carry::qp::minimax_conflict;
     use crate::support::error::SolverStatus;
 
     #[test]
@@ -229,7 +229,7 @@ mod tests {
                 let input = OptionChain::new(spec, 0.01, vec![expiry]);
                 let chain = input.prepare()?;
                 let cfg = CarryConfig::default();
-                let data = parity::collect(&chain, &cfg)?;
+                let data = pairs::collect(&chain, &cfg)?;
                 assert_abs_diff_eq!(data.slices[0].measure_conflict()?, conflict, epsilon = 1e-6);
                 let carry = estimate_carry(&chain, &cfg)?;
                 let forward = carry.forwards()[0];
@@ -270,7 +270,7 @@ mod tests {
             let mut expiry = ExpiryQuotes::new(1.0, quotes);
             expiry.public_forward = Some(100.0);
             let input = OptionChain::new(spec, 0.01, vec![expiry]);
-            let data = parity::collect(&input.prepare()?, &CarryConfig::default())?;
+            let data = pairs::collect(&input.prepare()?, &CarryConfig::default())?;
             let actual = data.slices[0].measure_conflict()?;
             // With no pairs only the overlap shortcut is meaningful.
             if shift.is_none() {
@@ -312,7 +312,7 @@ mod tests {
         // entire gap: 0.25 + 0.25 at K=100 and 0.25 + 1.25 at K=110.
         for (put_tick, expected) in [(None, 2.0), (Some(1.25), 1.0)] {
             input.expiries[0].quotes[3].tick = put_tick;
-            let data = parity::collect(&input.prepare()?, &CarryConfig::default())?;
+            let data = pairs::collect(&input.prepare()?, &CarryConfig::default())?;
             assert_abs_diff_eq!(data.slices[0].measure_conflict()?, expected, epsilon = 1e-6);
         }
 
@@ -333,7 +333,7 @@ mod tests {
         for count in [4, 6] {
             let expiry = ExpiryQuotes::new(1.0, quotes[..count].to_vec());
             let input = OptionChain::new(spec, 1e-13, vec![expiry]);
-            let data = parity::collect(&input.prepare()?, &CarryConfig::default())?;
+            let data = pairs::collect(&input.prepare()?, &CarryConfig::default())?;
             assert_abs_diff_eq!(data.slices[0].measure_conflict()?, 1.0, epsilon = 1e-6);
         }
 
@@ -349,7 +349,7 @@ mod tests {
                 Quote::put(30.0, high, high),
             ];
             let input = OptionChain::new(spec, 0.25, vec![ExpiryQuotes::new(10.0, quotes)]);
-            let data = parity::collect(&input.prepare()?, &CarryConfig::default())?;
+            let data = pairs::collect(&input.prepare()?, &CarryConfig::default())?;
             assert_abs_diff_eq!(data.slices[0].measure_conflict()?, ticks, epsilon = 1e-6);
         }
         Ok(())
@@ -386,7 +386,7 @@ mod tests {
                 max_rate,
             };
             let prepared = chain.prepare()?;
-            let data = parity::collect(&prepared, &cfg)?;
+            let data = pairs::collect(&prepared, &cfg)?;
             let carry = estimate_carry(&prepared, &cfg)?;
             // Split the slope mismatch equally over two strikes and two legs.
             let ticks = 10.0 * (implied - feasible).abs() / (4.0 * tick);

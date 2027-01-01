@@ -19,8 +19,8 @@ use exn::bail;
 
 use crate::black::black_price;
 use crate::black::implied_s_from_time_value;
-use crate::carry::CarryCurve;
-use crate::carry::log_price_ratio;
+use crate::carry::curve::CarryCurve;
+use crate::carry::curve::log_price_ratio;
 use crate::chain::DeliverySlice;
 use crate::chain::OptionKind;
 use crate::chain::PreparedChain;

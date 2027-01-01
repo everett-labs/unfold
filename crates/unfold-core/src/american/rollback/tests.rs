@@ -22,8 +22,8 @@ use crate::american::TreeInputs;
 use crate::american::grid::FINE;
 use crate::american::rollback::TreePrices;
 use crate::american::rollback::refine;
-use crate::carry::CashDividend;
-use crate::carry::TreeSchedule;
+use crate::carry::curve::CashDividend;
+use crate::carry::curve::TreeSchedule;
 use crate::chain::OptionKind::Call;
 use crate::chain::OptionKind::Put;
 

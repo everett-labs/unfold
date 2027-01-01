@@ -33,8 +33,9 @@ use crate::american::TerminalPrices;
 use crate::audit::audit_american_calendar;
 use crate::audit::audit_validated;
 use crate::black::black_price;
-use crate::carry::CarryCurve;
+use crate::carry::curve::CarryCurve;
 use crate::carry::estimate_carry;
+use crate::carry::screen::prepare;
 use crate::chain::PreparedChain;
 use crate::chain::RATE_DEADBAND;
 use crate::chain::ResolvedQuoteSelection;
@@ -55,7 +56,6 @@ use crate::spline_qp::direct::SpotPhase;
 use crate::spline_qp::direct::Step;
 use crate::spline_qp::direct::Trial;
 use crate::spline_qp::direct::book::precision;
-use crate::spline_qp::direct::prepare;
 use crate::spline_qp::direct::seed::SpotAnchor;
 use crate::spline_qp::direct::seed::spot_seed;
 use crate::spline_qp::direct::step::CarryVar;
@@ -127,7 +127,7 @@ fn fixture_with_cash<const N: usize>(times: [f64; N], cash: f64) -> Result<(Opti
     let mut input = OptionChain::new(SPEC, TICK, expiries);
     input.spot_ref = Some(100.);
     let chain = input.prepare()?;
-    let base = estimate_carry(&chain, &CONFIG.carry)?;
+    let base = estimate_carry(&chain, &CONFIG.carry_config())?;
     let carry = base.trial(&chain, 100., f.to_vec(), d.to_vec(), payments)?;
     let reference = make(fit(&chain, &carry, &CONFIG)?.solution(), carry);
     for (expiry, slice) in input.expiries.iter_mut().zip(reference.expiries()) {
@@ -156,7 +156,7 @@ fn spot_step<'a>(probe: &'a Probe<'a>, current: &'a Surface, mode: DividendMode<
         probe,
         bounds: &BOUNDS,
         selected: &[true; ROWS],
-        carry: &CONFIG.carry,
+        cfg: &CONFIG,
         reliability: &[1.; ROWS],
         dynamic_weights: None,
         damping: 1e-5,
@@ -386,14 +386,21 @@ fn short_bend_boost_attenuates_symmetrically_on_funding_and_yield() -> Result<()
 fn selection_has_zero_round_trip_cost_across_cash_publication() -> Result<()> {
     let (input, reference) = fixture()?;
     let listed = input.prepare()?;
-    let (chain, raw) = prepare(&listed, &CONFIG)?;
-    let seed = spot_seed(&chain, &raw, &CONFIG, &BOUNDS, CashPolicy::Joint)?;
-    let probe = fit(&chain, &seed.base, &CONFIG)?;
+    let screened = prepare(&listed, &CONFIG.carry_config(), CONFIG.quote_selection)?;
+    let chain = &screened.working;
+    let seed = spot_seed(
+        chain,
+        (&screened).into(),
+        &CONFIG,
+        &BOUNDS,
+        CashPolicy::Joint,
+    )?;
+    let probe = fit(chain, &seed.base, &CONFIG)?;
     let mut cashless = DecodedCarry::from_curve(reference.carry());
     cashless.payments[1] = 0.;
     let a = reference
         .clone()
-        .with_carry(cashless.trial(reference.carry(), &chain)?);
+        .with_carry(cashless.trial(reference.carry(), chain)?);
     let (b, up) = middle_move(spot_step(&probe, &a, seed.select()), 0.051, -0.01)?;
     assert_abs_diff_eq!(b.dividend_pv_steps().unwrap()[1], 0.051, epsilon = 1e-12);
     let b = reference.with_carry(b);
@@ -408,9 +415,16 @@ fn declared_cash_alone_unlocks_payment_without_changing_discount_curvature_cost(
     let (mut input, reference) = fixture_with_cash(TIMES, 0.)?;
     let measure = |input: &OptionChain| -> Result<_> {
         let listed = input.prepare()?;
-        let (chain, raw) = prepare(&listed, &CONFIG)?;
-        let seed = spot_seed(&chain, &raw, &CONFIG, &BOUNDS, CashPolicy::Joint)?;
-        let probe = fit(&chain, &seed.base, &CONFIG)?;
+        let screened = prepare(&listed, &CONFIG.carry_config(), CONFIG.quote_selection)?;
+        let chain = &screened.working;
+        let seed = spot_seed(
+            chain,
+            (&screened).into(),
+            &CONFIG,
+            &BOUNDS,
+            CashPolicy::Joint,
+        )?;
+        let probe = fit(chain, &seed.base, &CONFIG)?;
         let step = || spot_step(&probe, &reference, seed.select());
         let (moved, _) = middle_move(step(), 0.06, 0.)?;
         let (_, cost) = middle_move(step(), 0., -0.01)?;
@@ -1023,7 +1037,7 @@ fn coupled_calendar_handles_missing_slopes() -> Result<()> {
         }
     }
     let chain = input.prepare()?;
-    let base = estimate_carry(&chain, &CONFIG.carry)?;
+    let base = estimate_carry(&chain, &CONFIG.carry_config())?;
     let carry = base.trial(
         &chain,
         100.,

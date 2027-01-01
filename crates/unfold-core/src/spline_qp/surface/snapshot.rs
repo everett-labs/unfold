@@ -28,12 +28,16 @@ use serde::de::Error as DeError;
 use serde::ser::Error;
 
 use crate::american::validate_tree_steps;
-use crate::carry::CarryCurve;
-use crate::carry::CarrySource;
-use crate::carry::SnapshotExpiry;
+use crate::carry::curve::CarryCurve;
+use crate::carry::curve::CarrySource;
+use crate::carry::curve::DividendSchedule;
+use crate::carry::curve::ForwardCurve;
+use crate::carry::curve::fill_missing;
 use crate::chain::ContractSpec;
+use crate::chain::DeliveryCalendar;
 use crate::chain::ExerciseStyle;
 use crate::chain::MAX_EXPIRIES;
+use crate::chain::MIN_DIVIDEND_EX_TIME;
 use crate::chain::PremiumStyle;
 use crate::chain::ResolvedQuoteSelection as SnapshotQuoteSelection;
 use crate::chain::SettlementKind;
@@ -337,6 +341,206 @@ impl From<&Surface> for SurfaceSnapshot {
     }
 }
 
+/// Borrowed expiry carry fields extracted from a serialized surface snapshot.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct SnapshotExpiry<'a> {
+    pub maturity: f64,
+    pub label: Option<&'a str>,
+    pub delivery: Option<&'a str>,
+    pub quote_selection: SnapshotQuoteSelection,
+    pub forward: f64,
+    pub prepaid_forward: Option<f64>,
+    pub discount_factor: Option<f64>,
+    pub dividend_pv_step: Option<f64>,
+    pub dividend_ex_time: Option<f64>,
+    pub source: CarrySource,
+}
+
+fn same_forward(actual: f64, expected: f64) -> bool {
+    expected.is_finite() && (actual - expected).abs() <= 1e-9 * expected
+}
+
+fn linear_columns(rows: &[SnapshotExpiry<'_>]) -> Result<(Vec<f64>, Vec<f64>)> {
+    rows.iter()
+        .map(|row| {
+            let (Some(d), Some(a)) = (row.discount_factor, row.prepaid_forward) else {
+                bail!(UnfoldError::invalid_input("missing linear carry"));
+            };
+            positive("discount_factor", d)?;
+            positive("prepaid_forward", a)?;
+            let product = d * row.forward;
+            positive("discounted forward", product)?;
+            if (product - a).abs() > 1e-9 * a.max(product) {
+                bail!(UnfoldError::invalid_input("inconsistent prepaid forward"));
+            }
+            Ok((d, a))
+        })
+        .collect()
+}
+
+struct CarryInputs<'a> {
+    nodes: ForwardCurve,
+    rows: &'a [SnapshotExpiry<'a>],
+    spot: Option<f64>,
+}
+
+impl CarryCurve {
+    pub(crate) fn from_snapshot(
+        spec: ContractSpec,
+        spot: Option<f64>,
+        rows: &[SnapshotExpiry<'_>],
+    ) -> Result<Self> {
+        if let Some(value) = spot {
+            positive("spot", value)?;
+        }
+        let entries = rows
+            .iter()
+            .enumerate()
+            .map(|(j, e)| (j, e.maturity, e.label, e.delivery));
+        let nodes = ForwardCurve {
+            spec,
+            calendar: DeliveryCalendar::from_entries(spec, entries),
+            times: rows.iter().map(|e| e.maturity).collect(),
+            expiries: rows.iter().map(|e| e.label.map(str::to_owned)).collect(),
+            forwards: rows.iter().map(|e| e.forward).collect(),
+            sources: rows.iter().map(|e| e.source).collect(),
+        };
+        let inputs = CarryInputs { nodes, rows, spot };
+        let curve = if spec.is_inverse() {
+            inputs.restore_inverse()?
+        } else if spec.is_futures() {
+            inputs.restore_futures()?
+        } else {
+            inputs.restore_spot()?
+        };
+        if !curve.has_finite_rates() {
+            bail!(UnfoldError::invalid_input("non-finite carry rates"));
+        }
+        Ok(curve)
+    }
+}
+
+impl CarryInputs<'_> {
+    fn restore_inverse(self) -> Result<CarryCurve> {
+        let Self { nodes, rows, spot } = self;
+        // Replay the fit with only direct observations, ignoring all claimed fills.
+        let mut sources = nodes.sources.clone();
+        let mut expected = nodes.forwards.clone();
+        for (f, source) in expected.iter_mut().zip(&sources) {
+            if !matches!(
+                source,
+                CarrySource::PublicForward | CarrySource::InverseParity
+            ) {
+                *f = f64::NAN;
+            }
+        }
+        fill_missing(&nodes.times, &mut expected, &mut sources, spot)
+            .map_err(|_| UnfoldError::invalid_input("missing inverse anchor"))?;
+        for (j, row) in rows.iter().enumerate() {
+            if sources[j] != nodes.sources[j]
+                || !same_forward(row.forward, expected[j])
+                || row.discount_factor.is_some()
+                || row.prepaid_forward.is_some()
+                || row.dividend_pv_step.is_some()
+                || row.dividend_ex_time.is_some()
+                || row.quote_selection != SnapshotQuoteSelection::OtmOnly
+            {
+                bail!(UnfoldError::invalid_input("invalid inverse carry"));
+            }
+        }
+        Ok(nodes.inverse(spot))
+    }
+
+    fn restore_spot(self) -> Result<CarryCurve> {
+        let Self { nodes, rows, spot } = self;
+        let spot = spot.ok_or_else(|| UnfoldError::invalid_input("missing spot"))?;
+        let (discounts, prepaid) = linear_columns(rows)?;
+        let mut steps = Vec::with_capacity(rows.len());
+        let mut ex_times = Vec::with_capacity(rows.len());
+        for (j, ((row, a), d)) in rows.iter().zip(&prepaid).zip(&discounts).enumerate() {
+            // Smooth log forwards are affine between nodes. Discrete carry adds
+            // two more extrema candidates at the dividend jump below.
+            let log_forward = spot.ln() + (a.ln() - spot.ln()) - d.ln();
+            positive("smooth forward", log_forward.exp())?;
+            let Some(pv) = row.dividend_pv_step else {
+                bail!(UnfoldError::invalid_input("missing dividend step"));
+            };
+            non_negative("dividend_pv_step", pv)?;
+            if let Some(ex_time) = row.dividend_ex_time {
+                if !nodes.spec.is_american() {
+                    bail!(UnfoldError::invalid_input(
+                        "dividend_ex_time requires a linear American spot contract"
+                    ));
+                }
+                let start = j.checked_sub(1).map_or(0.0, |i| nodes.times[i]);
+                let end = nodes.times[j];
+                let weight = (ex_time - start) / (end - start);
+                if pv == 0.0
+                    || !ex_time.is_finite()
+                    || ex_time <= MIN_DIVIDEND_EX_TIME
+                    || ex_time <= start
+                    || ex_time >= end
+                    || same_maturity(ex_time, start)
+                    || same_maturity(ex_time, end)
+                    || !(weight > 0.0 && weight < 1.0)
+                {
+                    bail!(UnfoldError::invalid_input("invalid dividend_ex_time"));
+                }
+            }
+            steps.push(pv);
+            ex_times.push(row.dividend_ex_time);
+        }
+        let schedule = DividendSchedule::from_published(&nodes.times, &discounts, steps, ex_times)?;
+        schedule.validate_interpolation(&nodes.times, &discounts, &prepaid, spot)?;
+        let names = vec![None; rows.len()];
+        Ok(nodes.linear(names, discounts, prepaid, spot, Some(schedule)))
+    }
+
+    fn restore_futures(self) -> Result<CarryCurve> {
+        let Self { nodes, rows, spot } = self;
+        if spot.is_some()
+            || rows
+                .iter()
+                .any(|e| e.dividend_pv_step.is_some() || e.dividend_ex_time.is_some())
+        {
+            bail!(UnfoldError::invalid_input("unexpected spot or dividend"));
+        }
+        let (discounts, prepaid) = linear_columns(rows)?;
+        let fallback = |j: usize| nodes.sources[j] == CarrySource::SpotReference;
+        let mut references = (0..rows.len())
+            .filter(|&j| fallback(j))
+            .map(|j| nodes.forwards[j]);
+        if let Some(common) = references.next() {
+            if !references.all(|f| same_forward(f, common)) {
+                bail!(UnfoldError::invalid_input(
+                    "inconsistent futures spot reference"
+                ));
+            }
+        }
+        for group in nodes.calendar.groups() {
+            let first = group.first_expiry();
+            let last = group.last_expiry();
+            let forward = nodes.forwards[first];
+            let rest = group.tail_expiries();
+            if rest
+                .iter()
+                .any(|&j| nodes.forwards[j] != forward || fallback(j) != fallback(first))
+            {
+                bail!(UnfoldError::invalid_input("inconsistent delivery carry"));
+            }
+            for d in &discounts[first..=last] {
+                positive("delivery prepaid forward", d * forward)?;
+            }
+        }
+        // Margin discounts can differ from unity by the solver's feasibility error.
+        if nodes.spec.is_futures_style_margin() && discounts.iter().any(|d| (d - 1.).abs() > 1e-6) {
+            bail!(UnfoldError::invalid_input("invalid margin discount factor"));
+        }
+        let deliveries = rows.iter().map(|e| e.delivery.map(str::to_owned)).collect();
+        Ok(nodes.linear(deliveries, discounts, prepaid, rows[0].forward, None))
+    }
+}
+
 impl SurfaceSnapshot {
     /// Current wire format version.
     pub const SCHEMA_VERSION: u32 = 1;
@@ -512,8 +716,60 @@ impl Surface {
 
 #[cfg(test)]
 mod tests {
+    use approx::assert_relative_eq;
+
     use super::*;
+    use crate::ExerciseStyle::American;
     use crate::support::testing::load_fixture;
+
+    #[test]
+    fn tree_and_dividends_follow_the_same_exponential_curve_across_gaps() -> crate::Result<()> {
+        let times = [0., 1., 3., 4.];
+        // The steep curve has two adjacent knots whose product underflows.
+        for base in [0.5_f64, 1e-70] {
+            let discount = |t| base.powf(t);
+            let rows =
+                [(1., 90., 10.), (3., 90., 0.), (4., 85., 5.)].map(|(t, a, pv)| SnapshotExpiry {
+                    maturity: t,
+                    label: None,
+                    delivery: None,
+                    quote_selection: SnapshotQuoteSelection::All,
+                    forward: a / discount(t),
+                    prepaid_forward: Some(a),
+                    discount_factor: Some(discount(t)),
+                    dividend_pv_step: Some(pv),
+                    dividend_ex_time: None,
+                    source: CarrySource::JointFit {
+                        parity_pairs: 2,
+                        public_forward_weight: None,
+                    },
+                });
+            let curve =
+                CarryCurve::from_snapshot(ContractSpec::linear_spot(American), Some(100.), &rows)?;
+            let tree = curve.tree_schedule(&times);
+            let events = curve.dividends().unwrap();
+            assert_eq!(events.len(), 2);
+            for (event, (time, pv)) in events.iter().zip([(0.5, 10.), (3.5, 5.)]) {
+                assert_eq!(event.estimated_time, time);
+                assert_relative_eq!(
+                    event.estimated_cash,
+                    pv / discount(time),
+                    max_relative = 1e-12
+                );
+            }
+            for t in [0.5, 1., 1.5, 3., 3.5, 4.] {
+                let d = curve.interpolate(t)?.discount_factor.unwrap();
+                assert_relative_eq!(d, discount(t), epsilon = 0., max_relative = 1e-12);
+                assert_relative_eq!(
+                    tree.discount(t),
+                    discount(t),
+                    epsilon = 0.,
+                    max_relative = 1e-12
+                );
+            }
+        }
+        Ok(())
+    }
 
     #[test]
     fn nonfinite_values_never_become_json_null() -> crate::Result<()> {

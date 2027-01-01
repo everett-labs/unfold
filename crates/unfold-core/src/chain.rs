@@ -14,6 +14,7 @@
 
 //! Option chain snapshots, contract specifications, and bid/ask quote rows.
 
+pub(crate) mod contrast;
 mod delivery;
 
 use std::collections::BTreeMap;
@@ -1189,6 +1190,35 @@ impl Row {
             ask: self.ask?,
         })
     }
+}
+
+// Keep both legs of executable carry pairs even for an OTM-only fit.
+pub(crate) fn is_selected(
+    chain: &PreparedChain<'_>,
+    row: &Row,
+    forward: f64,
+    selection: QuoteSelection,
+) -> bool {
+    (row.bid.is_some() || row.ask.is_some())
+        && (selection != QuoteSelection::OtmOnly
+            || row.kind.is_otm(row.strike / forward)
+            || chain.has_parity_pair(row))
+}
+
+pub(crate) fn selected_rows(
+    chain: &PreparedChain<'_>,
+    forwards: &[f64],
+    selection: QuoteSelection,
+) -> Vec<bool> {
+    chain
+        .expiry_rows()
+        .enumerate()
+        .flat_map(|(j, rows)| {
+            chain.rows[rows]
+                .iter()
+                .map(move |r| is_selected(chain, r, forwards[j], selection))
+        })
+        .collect()
 }
 
 #[cfg(test)]

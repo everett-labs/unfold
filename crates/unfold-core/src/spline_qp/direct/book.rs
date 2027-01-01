@@ -12,25 +12,22 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use std::borrow::Cow;
 use std::ops::Range;
 
 use crate::black::normalized_vega_sigma;
 use crate::black::total_variance;
-use crate::carry::CarryConfig;
-use crate::carry::CarryCurve;
+use crate::carry::curve::CarryCurve;
 use crate::chain::OptionKind;
 use crate::chain::PreparedChain;
-use crate::chain::QuoteSelection;
 use crate::chain::Row;
-use crate::chain::StrikePair;
+use crate::chain::contrast::Contrast;
+use crate::chain::contrast::contrast;
 use crate::prices::EuropeanCall;
 use crate::prices::RawPrice;
 use crate::spline_qp::LOGNORMAL;
 use crate::spline_qp::SplineConfig;
 use crate::spline_qp::Surface;
 use crate::spline_qp::basis::Basis;
-use crate::spline_qp::direct::DirectConfig;
 use crate::spline_qp::qp::Qp;
 use crate::spline_qp::qp::Row as QpRow;
 use crate::spline_qp::quotes::ExpiryObservations;
@@ -39,13 +36,9 @@ use crate::spline_qp::quotes::SmoothingSample;
 use crate::spline_qp::quotes::SparseSmoothing;
 use crate::spline_qp::quotes::local_weights;
 use crate::spline_qp::quotes::nearest_four;
-use crate::spline_qp::quotes::selected_rows;
 use crate::spline_qp::quotes::weights_from_samples;
 use crate::support::error::Result;
 use crate::support::numerics::median;
-
-// Allow for small timing differences between feeds when two ticks are tiny relative to spot.
-const EXERCISE_REFUTATION_REL_TOL: f64 = 2e-4;
 
 // Effective precision before the first tree is available. A pair
 // contributes continuously, including fractional information from wide books.
@@ -90,310 +83,6 @@ pub(super) fn effective_min_tick(
 ) -> f64 {
     reliable_min_tick(chain, selected, reliability, 0..chain.rows.len())
         .unwrap_or_else(|| selected_min_tick(chain, selected))
-}
-
-// A single bad strike can recur across expiries. Require independent
-// immediate-exercise violations in the same direction.
-fn exercise_refutes(chain: &PreparedChain<'_>, spot: f64) -> bool {
-    [OptionKind::Call, OptionKind::Put].into_iter().any(|kind| {
-        let mut breaches = chain.rows.iter().filter(|r| {
-            r.kind == kind
-                && r.raw_spread().is_some_and(|q| {
-                    let tolerance = (2. * r.tick).max(EXERCISE_REFUTATION_REL_TOL * spot);
-                    kind.intrinsic(spot, r.strike) > q.ask.value() + tolerance
-                })
-        });
-        breaches
-            .next()
-            .is_some_and(|first| breaches.any(|r| r.strike != first.strike))
-    })
-}
-
-pub(crate) fn prepare<'a>(
-    chain: &'a PreparedChain<'a>,
-    cfg: &DirectConfig,
-) -> Result<(Cow<'a, PreparedChain<'a>>, CarryCurve)> {
-    if chain.spec.is_futures_style_margin() {
-        let carry = CarryCurve::direct_seed(chain, &cfg.carry, false, None)?;
-        return Ok((Cow::Borrowed(chain), carry));
-    }
-    // Before the forward is known, only pairs are unconditionally eligible
-    // under explicit OTM selection. Unpaired asks must not bias that seed.
-    let otm = cfg.quote_selection == QuoteSelection::OtmOnly;
-    let eligible = |i: usize| !otm || chain.has_parity_pair(&chain.rows[i]);
-    let mut book = screened(chain.clone(), &cfg.carry, eligible);
-    if book.spec.is_american() && !book.spec.is_futures() && book.expiries.len() > 1 {
-        book.spot_ref = book.spot_ref.filter(|&s| {
-            // Unpaired ITM quotes can refute spot even when excluded from parity.
-            if otm {
-                !exercise_refutes(&screened(chain.clone(), &cfg.carry, |_| true), s)
-            } else {
-                !exercise_refutes(&book, s)
-            }
-        });
-    }
-    let mut carry = CarryCurve::direct_seed(&book, &cfg.carry, otm, None)?;
-    // Each broken pair can exclude an ask that shielded another bid.
-    if otm && book.rows.iter().any(|r| !book.has_parity_pair(r)) {
-        let count = |book: &PreparedChain<'_>| book.pairs.iter().map(Vec::len).collect::<Vec<_>>();
-        let mut pairs = count(&book);
-        loop {
-            let selected = selected_rows(&book, &carry, cfg.quote_selection);
-            book = screened(book, &cfg.carry, |i| selected[i]);
-            let remaining = count(&book);
-            if remaining == pairs {
-                break;
-            }
-            carry = CarryCurve::direct_seed(&book, &cfg.carry, otm, Some((&carry, &pairs)))?;
-            pairs = remaining;
-        }
-    }
-    Ok((Cow::Owned(book), carry))
-}
-
-fn screened<'a>(
-    mut book: PreparedChain<'a>,
-    cfg: &CarryConfig,
-    eligible: impl Fn(usize) -> bool,
-) -> PreparedChain<'a> {
-    for (j, e) in book.expiries.iter().enumerate() {
-        let (_, max_d) = cfg.discount_bounds(book.spec, e.maturity, e.public_forward.is_some());
-        let slope_bound = max_d.max(1.);
-        let rows = e.rows.clone().filter(|&i| eligible(i)).collect::<Vec<_>>();
-        let futures = book.spec.is_futures();
-        let scores = (!futures).then(|| contrast(&book, j));
-        let excess = |k: usize| scores.as_ref().map_or(0., |v| v[k - e.rows.start].excess);
-        let paired = |book: &PreparedChain<'_>, i: usize| {
-            !futures
-                && book.rows[i].raw_spread().is_some()
-                && book.rows[i]
-                    .opposite
-                    .is_some_and(|o| book.rows[o].raw_spread().is_some())
-        };
-        let break_pair = |rows: &mut [Row], idx: usize| {
-            if let Some(other) = rows[idx].opposite.take() {
-                rows[other].opposite = None;
-            }
-        };
-
-        // Remove impossible one-sided asks before they can break neighboring bid
-        // chords. Positive parity excess implicates a rich bid.
-        let bid_witnesses: Vec<_> = rows
-            .iter()
-            .copied()
-            .filter(|&k| book.rows[k].raw_spread().is_some() && excess(k) <= 0.)
-            .collect();
-        let drop_asks: Vec<usize> = rows
-            .iter()
-            .copied()
-            .filter(|&i| {
-                let r = &book.rows[i];
-                if r.raw_spread().is_some() {
-                    return false;
-                }
-                impossible_ask(r, bid_witnesses.iter().map(|&k| &book.rows[k]), slope_bound)
-            })
-            .collect();
-
-        for i in drop_asks {
-            book.rows[i].ask = None;
-            break_pair(&mut book.rows, i);
-        }
-        // Negative excess implicates a cheap ask. Against a complete
-        // pair, let unpaired witnesses establish only monotonicity.
-        let witnesses: Vec<_> = rows
-            .iter()
-            .copied()
-            .filter(|&k| book.rows[k].ask.is_some() && excess(k) >= 0.)
-            .collect();
-        let drop_bids: Vec<usize> = rows
-            .iter()
-            .copied()
-            .filter(|&i| {
-                let r = &book.rows[i];
-                let protect = paired(&book, i);
-                let bid = r.bid.map_or(0., |b| b.value());
-                let others = witnesses
-                    .iter()
-                    .filter(|&&k| {
-                        let wk = &book.rows[k];
-                        !protect
-                            || paired(&book, k)
-                            || wk.ask.is_some_and(|a| {
-                                r.kind.intrinsic(wk.strike, r.strike) == 0. && a.value() < bid
-                            })
-                    })
-                    .map(|&k| &book.rows[k]);
-                impossible_bid(r, others, slope_bound)
-            })
-            .collect();
-
-        for i in drop_bids {
-            book.rows[i].bid = None;
-            break_pair(&mut book.rows, i);
-        }
-        book.pairs[j].retain(|p| book.rows[p.call].opposite.is_some());
-    }
-    book
-}
-
-// Symmetric counterpart to `impossible_bid`: a single rich bid cannot establish
-// a lower bound; require two independent neighboring bids whose vertical lower
-// bounds `bid(K') - max_d * intrinsic(K, K')` both strictly exceed `ask`.
-fn impossible_ask<'a>(r: &Row, others: impl Iterator<Item = &'a Row>, max_d: f64) -> bool {
-    let Some(ask) = r.ask.map(|p| p.value()) else {
-        return false;
-    };
-    let width = r.raw_spread().map_or(0., |s| s.width());
-    let slack = 4. * r.tick + width;
-    others
-        .filter(|q| {
-            q.kind == r.kind
-                && q.strike != r.strike
-                && q.bid.is_some_and(|bid| {
-                    ask + slack < bid.value() - max_d * r.kind.intrinsic(r.strike, q.strike)
-                })
-        })
-        .nth(1)
-        .is_some()
-}
-
-// A single cheap ask cannot establish the vertical bound. The chord
-// independently needs an ask on each side of the strike.
-fn impossible_bid<'a>(r: &Row, others: impl Iterator<Item = &'a Row>, max_d: f64) -> bool {
-    let Some(spread) = r.raw_spread() else {
-        return false;
-    };
-    let [mut first, mut second] = [f64::INFINITY; 2];
-    let (mut left, mut right) = (None, None);
-    for q in others {
-        let Some(ask) = q.ask.map(|p| p.value()) else {
-            continue;
-        };
-        if q.kind != r.kind || q.strike == r.strike {
-            continue;
-        }
-        let bound = ask + max_d * r.kind.intrinsic(q.strike, r.strike);
-        second = second.min(first.max(bound));
-        first = first.min(bound);
-        if q.strike < r.strike {
-            if left.is_none_or(|(k, _)| q.strike > k) {
-                left = Some((q.strike, ask));
-            }
-        } else if right.is_none_or(|(k, _)| q.strike < k) {
-            right = Some((q.strike, ask));
-        }
-    }
-    let chord = left.zip(right).map_or(f64::INFINITY, |((a, p), (b, q))| {
-        p + (q - p) * ((r.strike - a) / (b - a))
-    });
-    spread.bid.value() > second.min(chord) + 4. * r.tick + spread.width()
-}
-
-#[derive(Clone, Copy)]
-pub(super) struct Parity {
-    pub pair: StrikePair,
-    pub y: f64,
-    pub width: f64,
-    pub tick: f64,
-}
-
-pub(super) fn parity(chain: &PreparedChain<'_>, j: usize) -> Vec<Parity> {
-    chain.pairs[j]
-        .iter()
-        .filter_map(|&pair| {
-            let c = chain.rows[pair.call].raw_spread()?;
-            let p = chain.rows[pair.put].raw_spread()?;
-            Some(Parity {
-                pair,
-                y: pair.strike + c.midpoint().value() - p.midpoint().value(),
-                width: c.width().hypot(p.width()),
-                tick: chain.pair_tick(pair),
-            })
-        })
-        .collect()
-}
-
-// Siegel's repeated median gives each strike one vote, even when two
-// adjacent bad pairs contaminate many of the pairwise slopes.
-pub(super) fn line(points: &[Parity], k: f64) -> (f64, f64, f64) {
-    let mut slopes = Vec::with_capacity(points.len());
-    let mut values = Vec::with_capacity(points.len());
-    for a in points {
-        values.clear();
-        for b in points {
-            if a.pair.strike != b.pair.strike {
-                values.push((a.y - b.y) / (a.pair.strike - b.pair.strike));
-            }
-        }
-        slopes.push(median(&mut values));
-    }
-    let slope = median(&mut slopes);
-    values.clear();
-    values.extend(points.iter().map(|p| p.y - slope * (p.pair.strike - k)));
-    let centre = median(&mut values);
-    for v in &mut values {
-        *v = (*v - centre).abs();
-    }
-    (centre, slope, median(&mut values))
-}
-
-#[derive(Clone, Copy, Debug, Default, PartialEq)]
-pub(in crate::spline_qp) struct Contrast {
-    pub score: f64,
-    pub excess: f64,
-}
-
-pub(crate) fn contrast_scores(chain: &PreparedChain<'_>, expiry_index: usize) -> Vec<f64> {
-    contrast(chain, expiry_index)
-        .into_iter()
-        .map(|item| item.score)
-        .collect()
-}
-
-pub(in crate::spline_qp) fn contrast(chain: &PreparedChain<'_>, j: usize) -> Vec<Contrast> {
-    let range = &chain.expiries[j].rows;
-    let mut scores = vec![Contrast::default(); range.len()];
-    let all = parity(chain, j);
-    let tight = all
-        .iter()
-        .copied()
-        .filter(|p| p.width <= (0.002 * p.pair.strike).max(4. * p.tick))
-        .collect::<Vec<_>>();
-    // A repeated median needs five independent neighbors. With fewer
-    // precise pairs allow wider references, accounting for their uncertainty.
-    let precise = tight.len() >= 6;
-    let pairs = if precise { tight } else { all };
-    if pairs.len() >= 6 {
-        for (l, p) in pairs.iter().enumerate() {
-            let k = p.pair.strike;
-            let nearby = pairs[l.saturating_sub(5)..(l + 6).min(pairs.len())]
-                .iter()
-                .copied()
-                .filter(|a| a.pair.strike != k)
-                .collect::<Vec<_>>();
-            let (centre, _, scatter) = line(&nearby, k);
-            let uncertainty = if precise {
-                0.
-            } else {
-                median(&mut nearby.iter().map(|p| p.width).collect::<Vec<_>>())
-            };
-            let scale = (3. * scatter)
-                .hypot(uncertainty)
-                .hypot(p.width)
-                .hypot(2. * p.tick)
-                .hypot(0.0005 * k);
-            let gap = p.y - centre;
-            let excess = (gap.abs() - scale).max(0.).copysign(gap);
-            let score = excess.abs() / scale;
-            scores[p.pair.call - range.start] = Contrast { score, excess };
-            scores[p.pair.put - range.start] = Contrast {
-                score,
-                excess: -excess,
-            };
-        }
-    }
-    scores
 }
 
 #[derive(Clone, Copy)]
@@ -1069,4 +758,220 @@ fn opposite_weight(
 }
 
 #[cfg(test)]
-mod tests;
+mod tests {
+    use super::*;
+    use crate::ContractSpec;
+    use crate::ExerciseStyle::American;
+    use crate::ExpiryQuotes;
+    use crate::OptionChain;
+    use crate::OptionKind::Call;
+    use crate::OptionKind::Put;
+    use crate::PremiumStyle::Upfront;
+    use crate::Quote;
+
+    fn input(style: crate::PremiumStyle, tick: f64, quotes: Vec<Quote>) -> OptionChain {
+        let mut expiry = ExpiryQuotes::new(1., quotes);
+        expiry.public_forward = Some(100.);
+        let spec = ContractSpec::linear_futures(American, style);
+        OptionChain::new(spec, tick, vec![expiry])
+    }
+
+    fn pilot() -> Result<Surface> {
+        let quotes = vec![Quote::call(100., 3.95, 4.05)];
+        Ok(crate::unfold(&input(Upfront, 0.01, quotes))?.surface)
+    }
+
+    fn weights(pilot: &Surface, tick: f64, quotes: Vec<Quote>) -> Result<Vec<f64>> {
+        let data = input(Upfront, tick, quotes);
+        let chain = data.prepare()?;
+        let cfg = SplineConfig {
+            noise_floor_vp: 0.,
+            ..SplineConfig::default()
+        };
+        reliability(&chain, &cfg, pilot, &vec![true; chain.rows.len()], &[])
+    }
+
+    #[test]
+    fn unpaired_itm_quotes_need_a_conflicting_opposite_vertical() -> Result<()> {
+        let pilot = pilot()?;
+        let pricer = pilot.expiry(0).unwrap().pricer();
+        for (kind, k) in [(Call, 99.), (Put, 101.)] {
+            type Spread = fn(f64, f64, f64) -> Quote;
+
+            let p = pricer.price(kind, k)?;
+            let (itm, opposite): (Spread, Spread) = match kind {
+                Call => (Quote::call, Quote::put),
+                Put => (Quote::put, Quote::call),
+            };
+            let target = itm(k, p - 0.01, p + 0.01);
+            assert_eq!(weights(&pilot, 0.01, vec![target.clone()])?, [1.]);
+            let weight = |mid: f64| -> Result<f64> {
+                let other = opposite(100., mid - 0.01, mid + 0.01);
+                Ok(weights(&pilot, 0.01, vec![target.clone(), other])?[0])
+            };
+            assert_eq!(weight(p - 0.5)?, 1.);
+            assert!(weight(p + 10.)? < 0.1);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn adjacent_misses_retain_relative_weight_even_when_tick_ratios_overflow() -> Result<()> {
+        let pilot = pilot()?;
+        let pricer = pilot.expiry(0).unwrap().pricer();
+        let bid =
+            |k| -> Result<Quote> { Ok(Quote::bid_only(Call, k, pricer.price(Call, k)? + 1.)) };
+        let quotes = vec![bid(101.)?, bid(102.)?, bid(103.)?];
+        for (tick, expected) in [(1e-308, 9. / 13.), (1e-310, 9. / 13.), (1., 8.5 / 9.5)] {
+            let w = weights(&pilot, tick, quotes.clone())?;
+            assert_eq!(w.len(), 3);
+            assert!(w.iter().all(|&value| (value - expected).abs() < 1e-12));
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn parity_only_penalizes_the_rich_leg_outside_three_scales() -> Result<()> {
+        let quotes = vec![Quote::call(100., 3.95, 4.05)];
+        let cfg = crate::FitConfig {
+            quote_selection: crate::QuoteSelection::All,
+            ..crate::FitConfig::default()
+        };
+        let pilot = crate::unfold_with(&input(Upfront, 0.01, quotes), &cfg)?.surface;
+        let pricer = pilot.expiry(0).unwrap().pricer();
+        let pairs = |extra| -> Result<Vec<Quote>> {
+            let mut quotes = vec![];
+            for k in [100., 80., 88., 99., 101.] {
+                let shared = if k <= 88. { 0.10 } else { 0. };
+                let c = pricer.price(Call, k)? + shared + if k == 100. { extra } else { 0. };
+                let p = pricer.price(Put, k)? + shared;
+                quotes.push(Quote::call(k, c - 0.05, c + 0.05));
+                quotes.push(Quote::put(k, p - 0.05, p + 0.05));
+            }
+            Ok(quotes)
+        };
+        // At strike 100, three scales are about 0.1082 with a one-cent tick.
+        let inside = weights(&pilot, 0.01, pairs(0.107)?)?;
+        let mut quotes = pairs(0.109)?;
+        let outside = weights(&pilot, 0.01, quotes.clone())?;
+        assert!(inside[0] > 0.8 && outside[0] < 0.3);
+        assert_eq!(outside[1], 1.);
+        assert!(outside[2..].iter().all(|&w| w > 0.8));
+        assert!(weights(&pilot, 0.01, quotes[..8].to_vec())?[0] > 0.8);
+        quotes.reverse();
+        let shuffled = weights(&pilot, 0.01, quotes)?;
+        assert!(shuffled.iter().rev().eq(&outside));
+
+        // A wide call spread contains the pilot. Its midpoint must not
+        // turn a one-tick put miss into a large parity penalty.
+        let c = pricer.price(Call, 100.)?;
+        let p = pricer.price(Put, 100.)?;
+        let mut quotes = vec![
+            Quote::call(100., c - 0.01, c + 0.41),
+            Quote::put(100., p + 0.01, p + 0.03),
+        ];
+        for k in [96., 98., 102., 104.] {
+            let c = pricer.price(Call, k)?;
+            let p = pricer.price(Put, k)?;
+            quotes.push(Quote::call(k, c - 0.01, c + 0.01));
+            quotes.push(Quote::put(k, p - 0.01, p + 0.01));
+        }
+        let wide = weights(&pilot, 0.01, quotes)?;
+        assert_eq!(wide[0], 1.);
+        assert!(wide[1] > 0.8, "{wide:?}");
+        Ok(())
+    }
+
+    #[test]
+    fn dynamic_weights_apply_opposite_before_wide_gain_and_preserve_local_downweight() -> Result<()>
+    {
+        let pilot = pilot()?;
+        let pricer = pilot.expiry(0).unwrap().pricer();
+        let carry = pilot.carry();
+        // 1. Conflicting unpaired ITM call (opposite_weight << 1) must be
+        // attenuated before transfer_wide rather than amplified by 97x first.
+        let c99 = pricer.price(Call, 99.)?;
+        let p100 = pricer.price(Put, 100.)?;
+        let data = input(
+            Upfront,
+            0.01,
+            vec![
+                Quote::call(99., c99 - 0.5, c99 + 0.5),
+                Quote::put(100., p100 + 9.5, p100 + 10.5),
+            ],
+        );
+        let chain = data.prepare()?;
+        let scores = contrast(&chain, 0);
+        let priced = vec![(0, c99, 0.5), (1, p100, 0.5)];
+        let w = dynamic_expiry_weights(&chain, 0, &pilot, false, &scores, &priced, (carry, 0.));
+        // Without opposite_weight before transfer_wide, conf = 1 -> gain = 97
+        // -> weight ~ 7.2 and center_scale ~ 1e-4.
+        assert!(
+            w[0].0 < 0.2 && w[0].1 > 0.2,
+            "expected opposite conflict attenuated before wide transfer, got {:?}",
+            w[0]
+        );
+
+        // 2. Contrast with fraction < 0.25 must multiply (by 1.0), never clobbering
+        // prior local-residual downweighting on a locally outlying put.
+        let mut quotes = vec![];
+        for k in [94., 96., 98., 100., 102., 104., 106.] {
+            let c = pricer.price(Call, k)? + if k == 100. { 2.0 } else { 0. };
+            let p = pricer.price(Put, k)? + if k == 100. { 0.15 } else { 0. };
+            quotes.push(Quote::call(k, c - 0.01, c + 0.01));
+            quotes.push(Quote::put(k, p - 0.01, p + 0.01));
+        }
+        let data = input(Upfront, 0.01, quotes);
+        let chain = data.prepare()?;
+        let scores = contrast(&chain, 0);
+        assert!(scores[6].score > 3., "expected high contrast score");
+        let priced = (0..chain.rows.len())
+            .map(|i| {
+                let r = &chain.rows[i];
+                let v = pricer.price(r.kind, r.strike).unwrap();
+                (i, v, 0.01_f64.hypot(0.01))
+            })
+            .collect::<Vec<_>>();
+        let w = dynamic_expiry_weights(&chain, 0, &pilot, false, &scores, &priced, (carry, 0.));
+        // Put at K=100 has local miss ~0.14 / 0.014 = 10 -> local weight ~ 0.06 << 1.
+        assert!(w[7].0 < 0.2, "contrast clobbered local weight: {:?}", w[7]);
+
+        // 3. Subnormal tick must never produce NaN in level^2 / (level^2 + support).
+        let tiny_input = input(
+            Upfront,
+            1e-310,
+            vec![Quote::call(100., c99 - 0.01, c99 + 0.01)],
+        );
+        let tiny = tiny_input.prepare()?;
+        let scores = contrast(&tiny, 0);
+        let w = dynamic_expiry_weights(
+            &tiny,
+            0,
+            &pilot,
+            false,
+            &scores,
+            &[(0, c99, 0.01)],
+            (carry, 1.),
+        );
+        assert!(w[0].0.is_finite() && w[0].1.is_finite() && w[0].2.is_finite());
+        Ok(())
+    }
+
+    #[test]
+    fn supporting_slopes_distinguish_touches_from_crosses() -> Result<()> {
+        let crossed = |bid, quotes: &[(f64, f64)]| -> Result<bool> {
+            let mut rows = vec![Quote::put(95., bid, bid + 1.)];
+            rows.extend(quotes.iter().map(|&(k, a)| Quote::ask_only(Put, k, a)));
+            let data = input(Upfront, 0.01, rows);
+            let chain = data.prepare()?;
+            Ok(crossed_bid(&chain.rows[0], chain.rows.iter(), 1.))
+        };
+        // Non-adjacent witnesses, including equality at the chord.
+        let asks = [(90., 1.), (94., 10.), (100., 5.)];
+        assert!(!crossed(3., &asks)?);
+        assert!(crossed(3.01, &asks)?);
+        assert!(crossed(2., &[(100., 1.)])?);
+        assert!(!crossed(2., &[(90., 1.)])?);
+        Ok(())
+    }
+}

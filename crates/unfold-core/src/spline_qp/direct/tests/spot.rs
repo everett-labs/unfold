@@ -17,13 +17,13 @@ use crate::ErrorKind::SolverFailure;
 use crate::ExerciseStyle::American;
 use crate::ExpiryQuotes;
 use crate::OptionChain;
-use crate::OptionKind;
 use crate::OptionKind::Call;
 use crate::OptionKind::Put;
 use crate::Quote;
 use crate::QuoteSelection;
 use crate::audit_surface;
 use crate::black::black_price;
+use crate::carry::screen::prepare;
 use crate::chain::ResolvedQuoteSelection;
 use crate::engine::FitConfig;
 use crate::spline_qp::Surface;
@@ -31,81 +31,9 @@ use crate::spline_qp::direct::CashPolicy;
 use crate::spline_qp::direct::DirectConfig;
 use crate::spline_qp::direct::DirectFit;
 use crate::spline_qp::direct::fit;
-use crate::spline_qp::direct::prepare;
 use crate::support::error::Result;
-
-struct Market<'a> {
-    spot: f64,
-    rate: f64,
-    yield_rate: f64,
-    sigma: f64,
-    cash: &'a [(f64, f64)],
-}
-
-impl Market<'_> {
-    fn expiries(
-        &self,
-        times: &[f64],
-        strikes: impl Iterator<Item = f64> + Clone,
-        half: f64,
-        wing: f64,
-    ) -> Vec<ExpiryQuotes> {
-        times
-            .iter()
-            .map(|&t| {
-                let mut quotes = vec![];
-                for k in strikes.clone() {
-                    for (kind, quote) in
-                        [(Call, Quote::call as fn(_, _, _) -> _), (Put, Quote::put)]
-                    {
-                        let v = self.price(kind, k, t);
-                        quotes.push(if v > half {
-                            quote(k, v - half, v + half)
-                        } else {
-                            Quote::ask_only(kind, k, v + wing)
-                        });
-                    }
-                }
-                ExpiryQuotes::new(t, quotes)
-            })
-            .collect()
-    }
-
-    // Recombining CRR tree on spot less the escrowed cash. Restore the
-    // remaining cash before exercise, including at the ex-date node.
-    fn price(&self, kind: OptionKind, k: f64, t: f64) -> f64 {
-        let n = 600;
-        let dt = t / n as f64;
-        let u = (self.sigma * dt.sqrt()).exp();
-        let d = 1. / u;
-        let p = (((self.rate - self.yield_rate) * dt).exp() - d) / (u - d);
-        let discount = (-self.rate * dt).exp();
-        let cash = |i: usize| {
-            let time = i as f64 * dt;
-            self.cash
-                .iter()
-                .filter(|&&(ex, _)| ex <= t && ex + dt * 0.5 >= time)
-                .map(|&(ex, v)| v * (-self.rate * (ex - time)).exp())
-                .sum::<f64>()
-        };
-        let start = self.spot - cash(0);
-        let mut values = vec![0.; n + 2];
-        for i in (0..=n).rev() {
-            let mut s = start * d.powi(i as i32);
-            let remaining = cash(i);
-            for l in 0..=i {
-                let exercise = match kind {
-                    Call => s + remaining - k,
-                    Put => k - s - remaining,
-                };
-                let continuation = discount * (p * values[l + 1] + (1. - p) * values[l]);
-                values[l] = exercise.max(continuation);
-                s *= u / d;
-            }
-        }
-        values[0]
-    }
-}
+use crate::support::testing::CrrMarket as Market;
+use crate::support::testing::american_spot_chain_at_rate;
 
 fn chain(times: &[f64], q: f64, cash: &[(f64, f64)]) -> OptionChain {
     chain_at_rate(times, q, cash, 0.05)
@@ -117,18 +45,7 @@ pub(in crate::spline_qp::direct) fn chain_at_rate(
     cash: &[(f64, f64)],
     rate: f64,
 ) -> OptionChain {
-    let market = Market {
-        spot: 100.,
-        rate,
-        yield_rate: q,
-        sigma: 0.2,
-        cash,
-    };
-    let strikes = (88..=112).step_by(2).map(f64::from);
-    let expiries = market.expiries(times, strikes, 0.005, 0.01);
-    let mut input = OptionChain::new(ContractSpec::linear_spot(American), 0.01, expiries);
-    input.spot_ref = Some(market.spot);
-    input
+    american_spot_chain_at_rate(times, q, cash, rate)
 }
 
 fn fit_spot_direct(input: &OptionChain, cfg: &FitConfig) -> Result<Surface> {
@@ -138,7 +55,7 @@ fn fit_spot_direct(input: &OptionChain, cfg: &FitConfig) -> Result<Surface> {
 fn fit_spot_direct_with_passes(input: &OptionChain, cfg: &FitConfig) -> Result<(Surface, usize)> {
     let direct = DirectConfig::from(cfg);
     let listed = input.prepare()?;
-    let (book, raw) = prepare(&listed, &direct)?;
+    let screened = prepare(&listed, &cfg.carry, cfg.quote_selection)?;
     assert_eq!(listed.spec, ContractSpec::linear_spot(American));
     let rule = match cfg.quote_selection {
         QuoteSelection::ContractDefault | QuoteSelection::All => ResolvedQuoteSelection::All,
@@ -149,8 +66,8 @@ fn fit_spot_direct_with_passes(input: &OptionChain, cfg: &FitConfig) -> Result<(
         surface, passes, ..
     } = fit(
         &listed,
-        &book,
-        &raw,
+        &screened.working,
+        (&screened).into(),
         &direct,
         &selection,
         None,

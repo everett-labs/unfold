@@ -44,9 +44,9 @@ use crate::american::tests::futures_surface;
 use crate::american::tests::quoted_pair;
 use crate::american::validate_trace;
 use crate::black::black_price;
-use crate::carry::CarrySource;
-use crate::carry::SnapshotExpiry;
+use crate::carry::curve::CarrySource;
 use crate::chain::ResolvedQuoteSelection;
+use crate::spline_qp::SnapshotExpiry;
 use crate::support::testing::load_fixture;
 use crate::unfold;
 

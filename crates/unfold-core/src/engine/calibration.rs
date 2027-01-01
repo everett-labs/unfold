@@ -18,6 +18,8 @@ use std::time::Instant;
 
 use crate::american::TerminalPrices;
 use crate::carry::estimate_carry;
+use crate::carry::screen::ScreenedCarry;
+use crate::carry::screen::prepare as screen_carry;
 use crate::chain::PreparedChain;
 use crate::chain::QuoteSelection;
 use crate::chain::ResolvedQuoteSelection;
@@ -28,8 +30,9 @@ use crate::spline_qp::Surface;
 use crate::spline_qp::direct::CashPolicy;
 use crate::spline_qp::direct::DirectConfig;
 use crate::spline_qp::direct::DirectFit;
+use crate::spline_qp::direct::DirectPlateau;
+use crate::spline_qp::direct::DirectSeed;
 use crate::spline_qp::direct::fit as direct_fit;
-use crate::spline_qp::direct::prepare as direct_prepare;
 use crate::support::error::Result;
 use crate::support::error::ResultContextExt;
 use crate::support::error::SolverStatus;
@@ -38,9 +41,27 @@ impl From<&FitConfig> for DirectConfig {
     fn from(cfg: &FitConfig) -> Self {
         Self {
             quote_selection: cfg.quote_selection,
-            carry: cfg.carry.clone(),
+            allow_negative_rates: cfg.carry.allow_negative_rates,
+            max_rate: cfg.carry.max_rate,
             american: cfg.american.clone(),
             spline: cfg.spline.clone(),
+        }
+    }
+}
+
+impl<'a> From<&'a ScreenedCarry<'_>> for DirectSeed<'a> {
+    fn from(screened: &'a ScreenedCarry<'_>) -> Self {
+        Self {
+            carry: &screened.carry,
+            plateaus: screened
+                .plateaus
+                .iter()
+                .map(|p| DirectPlateau {
+                    expiry: p.expiry,
+                    discount: p.discount,
+                    dividend_pv: p.dividend_pv,
+                })
+                .collect(),
         }
     }
 }
@@ -113,7 +134,7 @@ impl Calibration<'_> {
     fn direct(mut self) -> Result<Calibrated> {
         let direct_cfg = DirectConfig::from(self.config);
         let start = Instant::now();
-        let (working, carry) = direct_prepare(self.chain, &direct_cfg)
+        let screened = screen_carry(self.chain, &self.config.carry, self.config.quote_selection)
             .with_context(|| format!("carry estimation failed for `{}`", self.name))?;
         self.timing.carry += start.elapsed();
         // Freeze the default at each delivery's initial forward. Another
@@ -121,13 +142,14 @@ impl Calibration<'_> {
         if self.config.quote_selection == QuoteSelection::ContractDefault
             && self.chain.spec.allows_delivery_fallback()
         {
-            for group in working.calendar.groups() {
+            for group in screened.working.calendar.groups() {
                 let has_otm = group.expiries().iter().any(|&j| {
-                    working.rows[working.expiries[j].rows.clone()]
+                    screened.working.rows[screened.working.expiries[j].rows.clone()]
                         .iter()
                         .any(|r| {
                             r.raw_spread().is_some()
-                                && self.selection[j].includes(r.kind, r.strike / carry.f[j])
+                                && self.selection[j]
+                                    .includes(r.kind, r.strike / screened.carry.f[j])
                         })
                 });
                 if !has_otm {
@@ -145,8 +167,8 @@ impl Calibration<'_> {
             passes: american_iterations,
         } = direct_fit(
             self.chain,
-            &working,
-            &carry,
+            &screened.working,
+            DirectSeed::from(&screened),
             &direct_cfg,
             &self.selection,
             self.anchor,

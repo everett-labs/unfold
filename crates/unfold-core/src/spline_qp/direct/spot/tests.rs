@@ -15,8 +15,8 @@
 use super::*;
 use crate::american::TerminalPrices;
 use crate::black::black_price;
+use crate::carry::screen::prepare;
 use crate::spline_qp::SplineConfig;
-use crate::spline_qp::direct::prepare;
 use crate::spline_qp::direct::tests::spot::cash_error;
 use crate::spline_qp::direct::tests::spot::chain_at_rate;
 use crate::spline_qp::direct::tests::spot::check_prices;
@@ -101,13 +101,14 @@ fn failed_calendar_refinements_leave_no_cuts_for_damped_retries() -> Result<()> 
     cfg.spline.max_cal_refinements = 1;
     cfg.american.max_iterations = 2;
     let listed = input.prepare()?;
-    let (chain, raw) = prepare(&listed, &cfg)?;
-    let bounds = times.map(|t| cfg.carry.discount_bounds(chain.spec, t, false));
-    let seed = spot_seed(&chain, &raw, &cfg, &bounds, CashPolicy::Joint)?;
+    let screened = prepare(&listed, &cfg.carry_config(), cfg.quote_selection)?;
+    let chain = &screened.working;
+    let bounds = times.map(|t| cfg.discount_bounds(chain.spec, t, false));
+    let seed = spot_seed(chain, (&screened).into(), &cfg, &bounds, CashPolicy::Joint)?;
     let selection = [ResolvedQuoteSelection::All; 2];
     let mode = seed.select();
     let certify = |config: &DirectConfig, proposed: &mut Vec<CalendarCut>| -> Result<()> {
-        let driver = Driver::new(&chain, config, &selection, &seed, &bounds, None)?;
+        let driver = Driver::new(chain, config, &selection, &seed, &bounds, None)?;
         let trust = Trust::new(false);
         let mut step = driver.step(
             mode,
@@ -135,7 +136,7 @@ fn failed_calendar_refinements_leave_no_cuts_for_damped_retries() -> Result<()> 
     assert!(first.is_err_and(|e| e.kind() == SolverFailure));
     assert!(proposed.is_empty(), "cuts leaked before certification");
 
-    let driver = Driver::new(&chain, &cfg, &selection, &seed, &bounds, None)?;
+    let driver = Driver::new(chain, &cfg, &selection, &seed, &bounds, None)?;
     let mut cuts = vec![];
     let mut spent = 0;
     let result = driver.stage(mode, Start::Pilot, false, &mut cuts, &mut spent);
@@ -150,14 +151,15 @@ fn nested_loss_discounts_wide_spread_and_low_reliability_misses() -> Result<()> 
     let times = [0.25, 0.5, 0.75];
     let input = chain_at_rate(&times, 0., &[], 0.05);
     let cfg = DirectConfig::default();
-    let bounds = times.map(|t| cfg.carry.discount_bounds(input.spec, t, false));
+    let bounds = times.map(|t| cfg.discount_bounds(input.spec, t, false));
     let selection = [ResolvedQuoteSelection::All; 3];
     let score =
         |input: &crate::OptionChain, surface: Option<&Surface>, reliability: f64| -> Result<_> {
             let listed = input.prepare()?;
-            let (chain, raw) = prepare(&listed, &cfg)?;
-            let seed = spot_seed(&chain, &raw, &cfg, &bounds, CashPolicy::Joint)?;
-            let mut driver = Driver::new(&chain, &cfg, &selection, &seed, &bounds, None)?;
+            let screened = prepare(&listed, &cfg.carry_config(), cfg.quote_selection)?;
+            let chain = &screened.working;
+            let seed = spot_seed(chain, (&screened).into(), &cfg, &bounds, CashPolicy::Joint)?;
+            let mut driver = Driver::new(chain, &cfg, &selection, &seed, &bounds, None)?;
             let i = chain.expiries[0]
                 .rows
                 .clone()
@@ -218,9 +220,11 @@ fn short_term_prepaid_dividend_above_spot_uncertainty_survives_nested_pruning() 
     }
     let listed = input.prepare()?;
     let cfg = DirectConfig::default();
-    let (chain, raw) = prepare(&listed, &cfg)?;
-    let bounds = times.map(|t| cfg.carry.discount_bounds(chain.spec, t, false));
-    let mut seed = spot_seed(&chain, &raw, &cfg, &bounds, CashPolicy::Joint)?;
+    let screened = prepare(&listed, &cfg.carry_config(), cfg.quote_selection)?;
+    let chain = &screened.working;
+    let raw = &screened.carry;
+    let bounds = times.map(|t| cfg.discount_bounds(chain.spec, t, false));
+    let mut seed = spot_seed(chain, (&screened).into(), &cfg, &bounds, CashPolicy::Joint)?;
     assert!(
         2. * seed.selection_noise[2] > pv && pv > 0.001 * seed.base.s0,
         "expected pv={pv} inside (uncertainty, 2 * selection_noise]: {:?}",
@@ -232,9 +236,9 @@ fn short_term_prepaid_dividend_above_spot_uncertainty_survives_nested_pruning() 
         .enumerate()
         .map(|(j, &dj)| (100. - if j >= 2 { pv } else { 0. }) / dj)
         .collect();
-    seed.base = raw.trial(&chain, 100., f, d, vec![0., 0., pv, 0.])?;
+    seed.base = raw.trial(chain, 100., f, d, vec![0., 0., pv, 0.])?;
     let selection = [ResolvedQuoteSelection::All; 4];
-    let driver = Driver::new(&chain, &cfg, &selection, &seed, &bounds, None)?;
+    let driver = Driver::new(chain, &cfg, &selection, &seed, &bounds, None)?;
     let selected = Accepted {
         surface: driver.pilot.clone(),
         cache: TerminalPrices::default(),
@@ -261,13 +265,14 @@ fn nested_pruning_checks_tiny_undeclared_payment_even_without_selection_noise() 
     input.spot_ref = Some(100. + tiny);
     let listed = input.prepare()?;
     let cfg = DirectConfig::default();
-    let (chain, raw) = prepare(&listed, &cfg)?;
-    let bounds = times.map(|t| cfg.carry.discount_bounds(chain.spec, t, false));
+    let screened = prepare(&listed, &cfg.carry_config(), cfg.quote_selection)?;
+    let (chain, raw) = (&screened.working, &screened.carry);
+    let bounds = times.map(|t| cfg.discount_bounds(chain.spec, t, false));
     let d: Vec<f64> = times.iter().map(|&t| (-0.05 * t).exp()).collect();
     let f: Vec<f64> = d.iter().map(|&dj| 100. / dj).collect();
     let seed = Seed {
         anchor: SpotAnchor::Anchored,
-        base: raw.trial(&chain, 100. + tiny, f, d, vec![tiny, 0., 0.])?,
+        base: raw.trial(chain, 100. + tiny, f, d, vec![tiny, 0., 0.])?,
         plateau: false,
         plateau_expiries: vec![false; 3],
         allowed: vec![true, false, false],
@@ -276,7 +281,7 @@ fn nested_pruning_checks_tiny_undeclared_payment_even_without_selection_noise() 
         continuous: false,
     };
     let selection = [ResolvedQuoteSelection::All; 3];
-    let driver = Driver::new(&chain, &cfg, &selection, &seed, &bounds, None)?;
+    let driver = Driver::new(chain, &cfg, &selection, &seed, &bounds, None)?;
     let selected = Accepted {
         surface: driver.pilot.clone(),
         cache: TerminalPrices::default(),
@@ -318,11 +323,12 @@ fn cash_polish_recovers_the_jump_without_shrinkage() -> Result<()> {
     let input = chain_at_rate(&times, 0., &[(0.2, 4.)], 0.05);
     let cfg = DirectConfig::default();
     let listed = input.prepare()?;
-    let (chain, raw) = prepare(&listed, &cfg)?;
-    let bounds = times.map(|t| cfg.carry.discount_bounds(chain.spec, t, false));
-    let seed = spot_seed(&chain, &raw, &cfg, &bounds, CashPolicy::Joint)?;
+    let screened = prepare(&listed, &cfg.carry_config(), cfg.quote_selection)?;
+    let chain = &screened.working;
+    let bounds = times.map(|t| cfg.discount_bounds(chain.spec, t, false));
+    let seed = spot_seed(chain, (&screened).into(), &cfg, &bounds, CashPolicy::Joint)?;
     let selection = [ResolvedQuoteSelection::All; 4];
-    let driver = Driver::new(&chain, &cfg, &selection, &seed, &bounds, None)?;
+    let driver = Driver::new(chain, &cfg, &selection, &seed, &bounds, None)?;
     let mut cuts = vec![];
     let mut spent = 0;
     let mode = seed.select();
@@ -338,11 +344,17 @@ fn cash_polish_recovers_the_jump_without_shrinkage() -> Result<()> {
 fn one_binding_payment_cannot_end_a_refit_of_two_payments() -> Result<()> {
     let input = chain_at_rate(&[0.25, 0.5, 0.75], 0., &[], 0.);
     let listed = input.prepare()?;
-    let (chain, raw) = prepare(&listed, &DirectConfig::default())?;
+    let default_cfg = DirectConfig::default();
+    let screened = prepare(
+        &listed,
+        &default_cfg.carry_config(),
+        default_cfg.quote_selection,
+    )?;
+    let (chain, raw) = (&screened.working, &screened.carry);
     let floor = 100. * MIN_PUBLISHED_DIVIDEND_RATIO;
     let carry = |last| {
         raw.trial(
-            &chain,
+            chain,
             100.,
             vec![100.; 3],
             vec![1.; 3],
@@ -365,14 +377,15 @@ fn debias_recertifies_after_removing_a_spurious_payment() -> Result<()> {
     let input = chain_at_rate(&times, 0., &[], 0.);
     let listed = input.prepare()?;
     let mut cfg = DirectConfig::default();
-    let (chain, raw) = prepare(&listed, &cfg)?;
-    let bounds = times.map(|t| cfg.carry.discount_bounds(chain.spec, t, false));
+    let screened = prepare(&listed, &cfg.carry_config(), cfg.quote_selection)?;
+    let (chain, raw) = (&screened.working, &screened.carry);
+    let bounds = times.map(|t| cfg.discount_bounds(chain.spec, t, false));
     let selection = [ResolvedQuoteSelection::All; 3];
     // Start debiasing with stale support on a flat book. Weak selection
     // can already discard the payment, so supply it explicitly.
     let seed = Seed {
         anchor: SpotAnchor::Anchored,
-        base: raw.trial(&chain, 100., vec![100.; 3], vec![1.; 3], vec![0., 0.2, 0.])?,
+        base: raw.trial(chain, 100., vec![100.; 3], vec![1.; 3], vec![0., 0.2, 0.])?,
         plateau: false,
         plateau_expiries: vec![false; 3],
         allowed: vec![false, true, false],
@@ -381,7 +394,7 @@ fn debias_recertifies_after_removing_a_spurious_payment() -> Result<()> {
         continuous: false,
     };
     let run = |cfg: &DirectConfig, recertify: bool| -> Result<_> {
-        let driver = Driver::new(&chain, cfg, &selection, &seed, &bounds, None)?;
+        let driver = Driver::new(chain, cfg, &selection, &seed, &bounds, None)?;
         let mut cuts = vec![];
         let mut spent = 0;
         let selected = Accepted {
@@ -446,11 +459,12 @@ fn wide_spread_chain_converges_promptly_under_scaled_restart() -> Result<()> {
     }
     let listed = input.prepare()?;
     let cfg = DirectConfig::default();
-    let (chain, raw) = prepare(&listed, &cfg)?;
-    let bounds = times.map(|t| cfg.carry.discount_bounds(chain.spec, t, false));
-    let seed = spot_seed(&chain, &raw, &cfg, &bounds, CashPolicy::Joint)?;
+    let screened = prepare(&listed, &cfg.carry_config(), cfg.quote_selection)?;
+    let chain = &screened.working;
+    let bounds = times.map(|t| cfg.discount_bounds(chain.spec, t, false));
+    let seed = spot_seed(chain, (&screened).into(), &cfg, &bounds, CashPolicy::Joint)?;
     let selection = [ResolvedQuoteSelection::All; 6];
-    let driver = Driver::new(&chain, &cfg, &selection, &seed, &bounds, None)?;
+    let driver = Driver::new(chain, &cfg, &selection, &seed, &bounds, None)?;
     let mut cuts = vec![];
     let mut spent = 0;
     let mode = seed.select();

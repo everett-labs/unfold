@@ -23,8 +23,11 @@ use crate::american::AmericanConfig;
 use crate::american::TerminalPrices;
 use crate::american::validate_trace;
 use crate::audit::audit_american_calendar;
-use crate::carry::CarryConfig;
-use crate::carry::CarryCurve;
+use crate::carry::curve::CarryCurve;
+use crate::carry::curve::discount_bounds;
+use crate::carry::curve::rate_bounds;
+use crate::carry::curve::rate_floor;
+use crate::chain::ContractSpec;
 use crate::chain::DeliveryGroup;
 use crate::chain::DeliveryGroupId;
 use crate::chain::PreparedChain;
@@ -32,13 +35,14 @@ use crate::chain::PreparedRateCurve;
 use crate::chain::QuoteSelection;
 use crate::chain::RATE_DEADBAND;
 use crate::chain::ResolvedQuoteSelection;
+use crate::chain::contrast::Contrast;
+use crate::chain::selected_rows;
 use crate::expiry::CalendarPricers;
 use crate::spline_qp::CalendarCut;
 use crate::spline_qp::Probe;
 use crate::spline_qp::SplineConfig;
 use crate::spline_qp::SplineSolution;
 use crate::spline_qp::Surface;
-use crate::spline_qp::direct::book::Contrast;
 use crate::spline_qp::direct::book::reliability;
 use crate::spline_qp::direct::book::standalone_smoothing;
 use crate::spline_qp::direct::seed::SpotAnchor;
@@ -50,24 +54,50 @@ use crate::spline_qp::direct::step::Tangents;
 use crate::spline_qp::direct::step::Variables;
 use crate::spline_qp::qp::PredictorPolicy;
 use crate::spline_qp::quotes::Smoothing;
-use crate::spline_qp::quotes::selected_rows;
 use crate::support::error::ErrorKind::SolverFailure;
 use crate::support::error::Result;
 use crate::support::error::SolverStatus;
 use crate::support::error::UnfoldError;
 use crate::support::numerics::median;
 
-pub(super) use crate::spline_qp::direct::book::contrast;
-pub(crate) use crate::spline_qp::direct::book::contrast_scores;
-pub(crate) use crate::spline_qp::direct::book::prepare;
 pub(crate) use crate::spline_qp::direct::seed::supported_term;
 
-#[derive(Clone, Default)]
+#[derive(Clone)]
 pub(crate) struct DirectConfig {
     pub quote_selection: QuoteSelection,
-    pub carry: CarryConfig,
+    pub allow_negative_rates: bool,
+    pub max_rate: f64,
     pub american: AmericanConfig,
     pub spline: SplineConfig,
+}
+
+impl DirectConfig {
+    fn rate_bounds(&self, spec: ContractSpec, published: bool) -> (f64, f64) {
+        rate_bounds(
+            rate_floor(self.allow_negative_rates),
+            self.max_rate,
+            spec,
+            published,
+        )
+    }
+
+    fn discount_bounds(&self, spec: ContractSpec, t: f64, published: bool) -> (f64, f64) {
+        discount_bounds(self.rate_bounds(spec, published), t)
+    }
+}
+
+/// Exercise-plateau dividend and discount observation extracted from deep-ITM wings.
+#[derive(Clone, Copy)]
+pub(crate) struct DirectPlateau {
+    pub expiry: usize,
+    pub discount: f64,
+    pub dividend_pv: f64,
+}
+
+/// Borrowed initial carry curve and exercise plateaus passed into direct American calibration.
+pub(crate) struct DirectSeed<'a> {
+    pub carry: &'a CarryCurve,
+    pub plateaus: Vec<DirectPlateau>,
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -172,7 +202,7 @@ pub(super) struct Step<'a> {
     dynamic_weights: Option<DynamicWeights<'a>>,
     probe: &'a Probe<'a>,
     bounds: &'a [(f64, f64)],
-    carry: &'a CarryConfig,
+    cfg: &'a DirectConfig,
     selected: &'a [bool],
     pub(super) damping: f64,
     scaled: bool,
@@ -225,26 +255,24 @@ const RATE_INFO_THRESHOLD: f64 = 1.0;
 pub(crate) fn fit(
     listed: &PreparedChain<'_>,
     chain: &PreparedChain<'_>,
-    raw: &CarryCurve,
+    seed: DirectSeed<'_>,
     cfg: &DirectConfig,
     selection: &[ResolvedQuoteSelection],
     anchor: Option<&Surface>,
     cash_policy: CashPolicy,
 ) -> Result<DirectFit> {
     validate_trace(cfg.american.min_tree_steps)?;
+    let raw = seed.carry;
     let mut bounds = chain
         .expiries
         .iter()
-        .map(|e| {
-            cfg.carry
-                .discount_bounds(chain.spec, e.maturity, e.public_forward.is_some())
-        })
+        .map(|e| cfg.discount_bounds(chain.spec, e.maturity, e.public_forward.is_some()))
         .collect::<Vec<_>>();
-    if !cfg.carry.allow_negative_rates {
+    if !cfg.allow_negative_rates {
         propagate_bounds(&mut bounds);
     }
     if !chain.spec.is_futures() {
-        let (fit, passes) = spot_fit(chain, raw, cfg, selection, &bounds, anchor, cash_policy)?;
+        let (fit, passes) = spot_fit(chain, seed, cfg, selection, &bounds, anchor, cash_policy)?;
         return Ok(fit.into_direct_fit(listed, passes));
     }
     let groups = chain.calendar.groups();
@@ -361,7 +389,7 @@ impl DeliverySolver<'_> {
                 }
                 let t = self.chain.expiries[j].maturity;
                 let published = self.chain.expiries[j].public_forward.is_some();
-                let rate_bounds = self.cfg.carry.rate_bounds(self.chain.spec, published);
+                let rate_bounds = self.cfg.rate_bounds(self.chain.spec, published);
                 let z = shifted_curve_rate(curve, t, rate_bounds, 0.0);
                 let gap = -s.d.ln() / t - z;
                 if gap.abs() > RATE_DEADBAND {
@@ -479,7 +507,7 @@ impl DeliverySolver<'_> {
         for &j in indices {
             self.bounds[j] = self.initial_bounds[j];
         }
-        if !self.cfg.carry.allow_negative_rates {
+        if !self.cfg.allow_negative_rates {
             propagate_bounds(&mut self.bounds);
         }
     }
@@ -488,7 +516,7 @@ impl DeliverySolver<'_> {
         for (&j, &d) in indices.iter().zip(discounts) {
             self.bounds[j] = (d, d);
         }
-        if !self.cfg.carry.allow_negative_rates {
+        if !self.cfg.allow_negative_rates {
             propagate_bounds(&mut self.bounds);
         }
     }
@@ -661,7 +689,7 @@ impl<'a> FuturesBlock<'a> {
             options.fixed_curve_shift,
             &mut bounds,
         );
-        let selected = selected_rows(chain, probe.carry, cfg.quote_selection);
+        let selected = selected_rows(chain, &probe.carry.f, cfg.quote_selection);
         let pilot = Surface::new(
             probe.solution(),
             probe.carry.clone(),
@@ -720,7 +748,7 @@ impl<'a> FuturesBlock<'a> {
             dynamic_weights: None,
             probe: &self.probe,
             bounds: &self.bounds,
-            carry: &self.cfg.carry,
+            cfg: self.cfg,
             selected: &self.selected,
             damping: trust.damping,
             scaled: trust.scaled,
@@ -818,7 +846,7 @@ fn pin_unpaired_published_discounts(
             let (lo, hi) = bounds[j];
             let target = match (chain.rate_curve.as_ref(), fixed_curve_shift) {
                 (Some(curve), Some(shift)) => {
-                    let rate_bounds = cfg.carry.rate_bounds(chain.spec, true);
+                    let rate_bounds = cfg.rate_bounds(chain.spec, true);
                     let z = shifted_curve_rate(curve, e.maturity, rate_bounds, shift);
                     (-z * e.maturity).exp()
                 }
@@ -826,7 +854,7 @@ fn pin_unpaired_published_discounts(
             };
             let fixed = target.clamp(lo, hi);
             bounds[j] = (fixed, fixed);
-            if !cfg.carry.allow_negative_rates {
+            if !cfg.allow_negative_rates {
                 propagate_bounds(bounds);
             }
         }

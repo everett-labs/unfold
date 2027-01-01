@@ -23,6 +23,24 @@ use crate::OptionKind;
 use crate::PremiumStyle::Upfront;
 use crate::Quote;
 use crate::black::black_price;
+use crate::carry::CarryConfig;
+use crate::carry::screen::prepare;
+use crate::engine::FitConfig;
+
+impl Default for DirectConfig {
+    fn default() -> Self {
+        Self::from(&FitConfig::default())
+    }
+}
+
+impl DirectConfig {
+    pub(super) fn carry_config(&self) -> CarryConfig {
+        CarryConfig {
+            allow_negative_rates: self.allow_negative_rates,
+            max_rate: self.max_rate,
+        }
+    }
+}
 
 #[test]
 fn only_a_damping_limited_step_releases_a_binding_floor() {
@@ -61,10 +79,18 @@ fn fit_book(
     chain: &PreparedChain<'_>,
     cfg: &DirectConfig,
 ) -> Result<(CarryCurve, Surface, TerminalPrices)> {
-    let (book, raw) = book::prepare(chain, cfg)?;
+    let screened = prepare(chain, &cfg.carry_config(), cfg.quote_selection)?;
     let selection = vec![ResolvedQuoteSelection::OtmOnly; chain.expiries.len()];
-    let solved = fit(chain, &book, &raw, cfg, &selection, None, CashPolicy::Joint)?;
-    Ok((raw, solved.surface, solved.cache))
+    let solved = fit(
+        chain,
+        &screened.working,
+        (&screened).into(),
+        cfg,
+        &selection,
+        None,
+        CashPolicy::Joint,
+    )?;
+    Ok((screened.carry, solved.surface, solved.cache))
 }
 
 fn otm() -> DirectConfig {

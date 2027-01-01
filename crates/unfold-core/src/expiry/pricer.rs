@@ -24,7 +24,7 @@ use crate::american::ExerciseTree;
 use crate::american::TerminalPrices;
 use crate::american::TreeMarket;
 use crate::american::validate_tree_steps;
-use crate::carry::CarryCurve;
+use crate::carry::curve::CarryCurve;
 use crate::chain::OptionKind;
 use crate::expiry::Coordinate;
 use crate::expiry::Expiry;

@@ -44,10 +44,10 @@ use crate::black::MIN_VARIANCE;
 use crate::black::black_price;
 use crate::black::black_slopes;
 use crate::black::total_variance;
-use crate::carry::CarryCurve;
-use crate::carry::CashDividend;
-use crate::carry::TreeSchedule;
-use crate::carry::cash_events_before;
+use crate::carry::curve::CarryCurve;
+use crate::carry::curve::CashDividend;
+use crate::carry::curve::TreeSchedule;
+use crate::carry::curve::cash_events_before;
 use crate::chain::OptionKind;
 use crate::support::error::Result;
 

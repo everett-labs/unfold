@@ -16,11 +16,15 @@ use std::f64::consts::SQRT_2;
 
 use exn::bail;
 
-use crate::carry::CarryCurve;
-use crate::carry::MIN_PUBLISHED_DIVIDEND_RATIO;
+use crate::carry::curve::CarryCurve;
+use crate::carry::curve::MIN_PUBLISHED_DIVIDEND_RATIO;
 use crate::chain::OptionKind;
 use crate::chain::PreparedChain;
 use crate::chain::ResolvedQuoteSelection;
+use crate::chain::contrast::Contrast;
+use crate::chain::contrast::contrast as book_contrast;
+use crate::chain::contrast::parity as book_parity;
+use crate::chain::selected_rows;
 use crate::spline_qp::CalendarCut;
 use crate::spline_qp::Probe;
 use crate::spline_qp::SplineSolution;
@@ -30,6 +34,7 @@ use crate::spline_qp::direct::CashPolicy;
 use crate::spline_qp::direct::CutStatus;
 use crate::spline_qp::direct::DIVIDEND_FLOOR_TOL;
 use crate::spline_qp::direct::DirectConfig;
+use crate::spline_qp::direct::DirectSeed;
 use crate::spline_qp::direct::DividendMode;
 use crate::spline_qp::direct::DynamicWeights;
 use crate::spline_qp::direct::SpotMode;
@@ -37,10 +42,7 @@ use crate::spline_qp::direct::SpotPhase;
 use crate::spline_qp::direct::Step;
 use crate::spline_qp::direct::Trial;
 use crate::spline_qp::direct::Trust;
-use crate::spline_qp::direct::book::Contrast;
-use crate::spline_qp::direct::book::contrast as book_contrast;
 use crate::spline_qp::direct::book::effective_min_tick;
-use crate::spline_qp::direct::book::parity as book_parity;
 use crate::spline_qp::direct::book::reliability as book_reliability;
 use crate::spline_qp::direct::book::reliable_min_tick;
 use crate::spline_qp::direct::book::standalone_smoothing as book_standalone_smoothing;
@@ -56,7 +58,6 @@ use crate::spline_qp::direct::step::huber;
 use crate::spline_qp::qp::PredictorPolicy;
 use crate::spline_qp::qp::SolveMode;
 use crate::spline_qp::quotes::Smoothing;
-use crate::spline_qp::quotes::selected_rows;
 use crate::support::error::ErrorKind::SolverFailure;
 use crate::support::error::Result;
 use crate::support::error::UnfoldError;
@@ -64,14 +65,15 @@ use crate::support::numerics::median;
 
 pub(super) fn fit(
     chain: &PreparedChain<'_>,
-    raw: &CarryCurve,
+    carry_seed: DirectSeed<'_>,
     cfg: &DirectConfig,
     selection: &[ResolvedQuoteSelection],
     bounds: &[(f64, f64)],
     anchor: Option<&Surface>,
     cash_policy: CashPolicy,
 ) -> Result<(Accepted, usize)> {
-    let mut seed = spot_seed(chain, raw, cfg, bounds, cash_policy)?;
+    let raw = carry_seed.carry;
+    let mut seed = spot_seed(chain, carry_seed, cfg, bounds, cash_policy)?;
     let mut cuts = Vec::new();
     let mut spent = 0;
     let attempt = |seed: &Seed, restart, cuts: &mut Vec<CalendarCut>, spent: &mut usize| {
@@ -101,7 +103,7 @@ pub(super) fn fit(
                 &mut d,
                 &at.times,
                 bounds,
-                !cfg.carry.allow_negative_rates,
+                !cfg.allow_negative_rates,
             );
             seed.base = raw.trial(chain, at.s0, f, d, at.try_dividend_pv_steps()?.to_vec())?;
             attempt(&seed, true, &mut cuts, &mut spent)?
@@ -168,7 +170,7 @@ impl<'a> Driver<'a> {
             cfg.american.min_tree_steps,
             cfg.spline.solver_tol,
         );
-        let selected = selected_rows(chain, base, cfg.quote_selection);
+        let selected = selected_rows(chain, &base.f, cfg.quote_selection);
         let standalone_smoothing = (chain.expiries.len() == 1 && cfg.spline.density_smooth > 0.)
             .then(|| {
                 book_standalone_smoothing(
@@ -244,7 +246,7 @@ impl<'a> Driver<'a> {
                 *pv = 0.;
             }
         }
-        if kept.len() >= 4 && !self.cfg.carry.allow_negative_rates && !plateau {
+        if kept.len() >= 4 && !self.cfg.allow_negative_rates && !plateau {
             // A prepaid drop can reflect a discount adjustment. On linked
             // terms require the payment itself to clear the full width of
             // the paired quotes. Selection noise is measured in half-widths.
@@ -315,7 +317,7 @@ impl<'a> Driver<'a> {
             && support.iter().flatten().count() > 1
             && support[0].is_none()
             && !plateau
-            && !self.cfg.carry.allow_negative_rates;
+            && !self.cfg.allow_negative_rates;
         let chain = self.probe.chain;
         let weak = |j: usize, pv: f64, spot: f64| {
             let mut floor = publication_floor(spot);
@@ -415,12 +417,11 @@ impl<'a> Driver<'a> {
             // half-widths and then shrink below that window's paired-quote
             // width during debiasing. Any undeclared payment that finishes
             // within the window uncertainty is checked on the nested support.
-            let window_uncertainty =
-                if chain.expiries.len() > 5 && !self.cfg.carry.allow_negative_rates {
-                    uncertainty.max(2. * seed.selection_noise[j])
-                } else {
-                    uncertainty
-                };
+            let window_uncertainty = if chain.expiries.len() > 5 && !self.cfg.allow_negative_rates {
+                uncertainty.max(2. * seed.selection_noise[j])
+            } else {
+                uncertainty
+            };
             if h > window_uncertainty || support[j].is_none() || expiry.declared_dividend.is_some()
             {
                 continue;
@@ -530,7 +531,7 @@ impl<'a> Driver<'a> {
             }),
             probe: &self.probe,
             bounds: self.bounds,
-            carry: &self.cfg.carry,
+            cfg: self.cfg,
             selected: &self.selected,
             damping: trust.damping,
             scaled: trust.scaled,

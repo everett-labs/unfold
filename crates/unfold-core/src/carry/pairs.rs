@@ -1,4 +1,4 @@
-// Copyright 2026 Everett Labs Developers
+// Copyright 2027 Everett Labs Developers
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
@@ -1372,9 +1372,9 @@ mod tests {
     use crate::PremiumStyle::Upfront;
     use crate::Quote;
     use crate::carry::CarryConfig;
-    use crate::carry::CarryCurve;
     use crate::carry::estimate_carry;
-    use crate::carry::parity::near_forward;
+    use crate::carry::pairs::near_forward;
+    use crate::carry::plateaus;
 
     #[test]
     fn nonpositive_rough_forwards_do_not_hide_parity() -> crate::Result<()> {
@@ -1481,7 +1481,7 @@ mod tests {
         let prepared = chain.prepare()?;
         let cfg = CarryConfig::default();
         assert!(
-            CarryCurve::plateaus(&prepared, &cfg, false)?.is_empty(),
+            plateaus(&prepared, &cfg, false)?.is_empty(),
             "dropped opposite quotes with live outer OTM bids must not fabricate an exercise window"
         );
         let fit = crate::unfold(&chain)?;
@@ -1571,7 +1571,7 @@ mod tests {
         chain.spot_ref = Some(spot);
         let prepared = chain.prepare()?;
         let cfg = CarryConfig::default();
-        let plateaus = CarryCurve::plateaus(&prepared, &cfg, false)?;
+        let plateaus = plateaus(&prepared, &cfg, false)?;
         assert!(
             !plateaus.is_empty(),
             "genuine $2.00 dividend window with r=5% was wrongly suppressed"

@@ -15,16 +15,13 @@
 //! Inverse premiums satisfy C - P = 1 - K/F. In θ = 1/F each two-sided
 //! pair gives a linear interval, and no discount factor needs to be fitted.
 
-use exn::bail;
-
-use crate::carry::CarryCurve;
-use crate::carry::CarryInputs;
-use crate::carry::CarrySource;
+use crate::carry::curve::CarryCurve;
+use crate::carry::curve::CarrySource;
+use crate::carry::curve::ForwardCurve;
+use crate::carry::curve::fill_missing;
 use crate::chain::PreparedChain;
 use crate::chain::StrikePair;
 use crate::support::error::Result;
-use crate::support::error::UnfoldError;
-use crate::support::numerics::interp_clamped;
 use crate::support::numerics::median;
 
 pub(super) fn estimate(
@@ -54,7 +51,7 @@ pub(super) fn estimate(
     }
     fill_missing(&times, &mut forwards, &mut sources, chain.spot_ref)?;
 
-    Ok(CarryInputs {
+    Ok(ForwardCurve {
         spec: chain.spec,
         calendar: chain.calendar.clone(),
         expiries,
@@ -155,44 +152,6 @@ fn least_conflict(bounds: &[Bound], initial: f64) -> f64 {
         }
     }
     best
-}
-
-pub(super) fn fill_missing(
-    times: &[f64],
-    forwards: &mut [f64],
-    sources: &mut [CarrySource],
-    spot: Option<f64>,
-) -> Result<()> {
-    let (known_times, log_forwards): (Vec<_>, Vec<_>) = times
-        .iter()
-        .zip(forwards.iter())
-        .filter(|&(_, &f)| f.is_finite() && f > 0.0)
-        .map(|(&t, &f)| (t, f.ln()))
-        .unzip();
-    if known_times.is_empty() {
-        let Some(spot) = spot else {
-            bail!(UnfoldError::insufficient_quotes(
-                "no two-sided C/P pairs or public_forward available for inverse carry",
-            ));
-        };
-        forwards.fill(spot);
-        sources.fill(CarrySource::SpotReference);
-        return Ok(());
-    }
-
-    let first = known_times[0];
-    let last = known_times[known_times.len() - 1];
-    for (j, forward) in forwards.iter_mut().enumerate() {
-        if !forward.is_finite() {
-            *forward = interp_clamped(times[j], &known_times, &log_forwards).exp();
-            sources[j] = if times[j] < first || times[j] > last {
-                CarrySource::FlatExtrapolation
-            } else {
-                CarrySource::Interpolated
-            };
-        }
-    }
-    Ok(())
 }
 
 #[cfg(test)]

@@ -33,7 +33,7 @@ use crate::american::tangent::Payment;
 use crate::american::tangent::SpotSchedule;
 use crate::american::tangent::TangentLattice;
 use crate::american::tangent::TangentStep;
-use crate::carry::ImpliedDividend;
+use crate::carry::curve::ImpliedDividend;
 use crate::chain::OptionKind;
 use crate::support::error::Result;
 use crate::support::error::UnfoldError;

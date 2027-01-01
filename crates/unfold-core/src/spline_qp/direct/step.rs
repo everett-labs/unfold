@@ -24,12 +24,12 @@ use crate::american::TerminalPrices;
 use crate::american::TreeMarket;
 use crate::black::normalized_vega_sigma;
 use crate::black::total_variance;
-use crate::carry::CarryCurve;
-use crate::carry::CarrySource::JointFit;
-use crate::carry::CarrySource::SpotReference;
-use crate::carry::MIN_PUBLISHED_DIVIDEND_RATIO;
-use crate::carry::log_discount_between;
-use crate::carry::log_price_ratio;
+use crate::carry::curve::CarryCurve;
+use crate::carry::curve::CarrySource::JointFit;
+use crate::carry::curve::CarrySource::SpotReference;
+use crate::carry::curve::MIN_PUBLISHED_DIVIDEND_RATIO;
+use crate::carry::curve::log_discount_between;
+use crate::carry::curve::log_price_ratio;
 use crate::chain::OptionKind;
 use crate::chain::PreparedChain;
 use crate::chain::PreparedRateCurve;
@@ -826,7 +826,7 @@ impl<'a> Step<'a> {
     }
 
     fn carry_regime(&self, spot: Option<DividendMode<'_>>, tick: f64) -> CarryRegime {
-        let monotone = !self.carry.allow_negative_rates;
+        let monotone = !self.cfg.allow_negative_rates;
         let chain = self.probe.chain;
         let at = self.current.carry();
         let base = self.probe.carry;
@@ -958,7 +958,7 @@ impl<'a> Step<'a> {
         regime: &CarryRegime,
         state: &mut DiscountState,
     ) -> DiscountStep {
-        let monotone = !self.carry.allow_negative_rates;
+        let monotone = !self.cfg.allow_negative_rates;
         let chain = self.probe.chain;
         let at = self.current.carry();
         let ExpiryInput {
@@ -1057,7 +1057,7 @@ impl<'a> Step<'a> {
     ) {
         let chain = self.probe.chain;
         let base = self.probe.carry;
-        let monotone = !self.carry.allow_negative_rates;
+        let monotone = !self.cfg.allow_negative_rates;
         let plateau = self.spot.is_some_and(|s| s.plateau);
         if chain.rate_curve.is_some()
             || self.spot.is_none()
@@ -1174,7 +1174,7 @@ impl<'a> Step<'a> {
         let funding = scale.penalty(
             discount_change,
             d_step.reference_bend,
-            self.carry.max_rate,
+            self.cfg.max_rate,
             limit,
             shared + short_weight,
             d_step.ridge.min(ridge_limit),
@@ -1187,7 +1187,7 @@ impl<'a> Step<'a> {
         let yield_bend = scale.penalty(
             yield_change,
             0.,
-            self.carry.max_rate.max(base.q_cont[j].abs()),
+            self.cfg.max_rate.max(base.q_cont[j].abs()),
             1.,
             yield_strength,
             (100. * dt).min(ridge_limit),
@@ -1214,7 +1214,7 @@ impl<'a> Step<'a> {
         } = input;
         let (mode, pairs, pv_j) = spot_step;
         let (s, df, d_step) = rows;
-        let monotone = !self.carry.allow_negative_rates;
+        let monotone = !self.cfg.allow_negative_rates;
         let chain = self.probe.chain;
         let at = self.current.carry();
         let base = self.probe.carry;
@@ -1318,8 +1318,8 @@ impl<'a> Step<'a> {
     fn add_futures_discount_prior(&self, qp: &mut Qp, j: usize, t: f64, d: &Row) {
         let chain = self.probe.chain;
         let base = self.probe.carry;
-        let monotone = !self.carry.allow_negative_rates;
-        let (lo, hi) = self.carry.discount_bounds(chain.spec, t, true);
+        let monotone = !self.cfg.allow_negative_rates;
+        let (lo, hi) = self.cfg.discount_bounds(chain.spec, t, true);
         let radius = 0.5 * (hi - lo);
         if chain.rate_curve.is_some()
             || !monotone
@@ -1619,7 +1619,7 @@ impl<'a> Step<'a> {
         let chain = self.probe.chain;
         let t = self.current.carry().times[j];
         let rate_bounds = self
-            .carry
+            .cfg
             .rate_bounds(chain.spec, chain.expiries[j].public_forward.is_some());
         shifted_curve_rate(curve, t, rate_bounds, self.fixed_curve_shift.unwrap_or(0.0))
     }
@@ -1677,14 +1677,14 @@ impl<'a> Step<'a> {
         // is below price resolution or parity cannot locate spot.
         let term = self
             .long_spot_anchor()
-            .filter(|_| chain.rate_curve.is_some() && !self.carry.allow_negative_rates);
+            .filter(|_| chain.rate_curve.is_some() && !self.cfg.allow_negative_rates);
         let rate_weights: Vec<f64> = attenuation
             .iter()
             .enumerate()
             .map(|(j, &raw_info)| {
                 let prec = precision(chain, j);
                 let level = if term.is_some() && prec > 0. {
-                    let budget = RATE_DEADBAND / self.carry.max_rate.hypot(RATE_DEADBAND);
+                    let budget = RATE_DEADBAND / self.cfg.max_rate.hypot(RATE_DEADBAND);
                     let dt = at.times[j] - if j > 0 { at.times[j - 1] } else { 0. };
                     let resolution =
                         (self.expiry_min_tick(j).unwrap_or(tick) / self.probe.carry.s0).max(1e-4);
@@ -1741,7 +1741,7 @@ impl<'a> Step<'a> {
         let linear = self.linearize()?;
         if self.probe.chain.rate_curve.is_none()
             && self.long_spot_anchor().is_some()
-            && !self.carry.allow_negative_rates
+            && !self.cfg.allow_negative_rates
             && !self.spot.is_some_and(|s| s.plateau)
         {
             // Tight pairs clustered at one strike give little leverage on D.
@@ -2343,12 +2343,7 @@ impl<'a> Step<'a> {
         }
         let times = self.spot.map(|_| at.times.as_slice());
         let carry = raw
-            .bounded(
-                Some(at),
-                times,
-                !self.carry.allow_negative_rates,
-                self.bounds,
-            )?
+            .bounded(Some(at), times, !self.cfg.allow_negative_rates, self.bounds)?
             .trial(at, chain)?;
         let curves = chain.map_expiries(|j| {
             let mut qp = Qp::default();
@@ -2572,12 +2567,7 @@ impl<'a> Step<'a> {
             raw.forward.fill(at.f[0] + self.model.forwards[0].eval(x));
         }
         let times = self.spot.map(|_| at.times.as_slice());
-        let carry = raw.bounded(
-            Some(at),
-            times,
-            !self.carry.allow_negative_rates,
-            self.bounds,
-        )?;
+        let carry = raw.bounded(Some(at), times, !self.cfg.allow_negative_rates, self.bounds)?;
         self.model.evaluate(x, self.damping, &before, &carry);
         self.model.next_basis = self.basis + self.model.basis_move.eval(x);
         self.model.predicted += self.predicted_rate_change(x) + self.predicted_dividend_change(x);
@@ -2763,12 +2753,8 @@ impl<'a> Step<'a> {
             payments: step_vec(&before.payments, &after.payments),
         };
         let times = self.spot.map(|_| at.times.as_slice());
-        let Ok(bounded) = raw.bounded(
-            Some(at),
-            times,
-            !self.carry.allow_negative_rates,
-            self.bounds,
-        ) else {
+        let Ok(bounded) = raw.bounded(Some(at), times, !self.cfg.allow_negative_rates, self.bounds)
+        else {
             return Ok(None);
         };
         let mut x_ext = self

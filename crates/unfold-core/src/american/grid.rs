@@ -19,8 +19,8 @@ use crate::american::DriftModel;
 use crate::american::ExerciseFloor;
 use crate::american::ExerciseTree;
 use crate::american::TreeInputs;
-use crate::carry::CashDividend;
-use crate::carry::TreeSchedule;
+use crate::carry::curve::CashDividend;
+use crate::carry::curve::TreeSchedule;
 
 // Shared bounds for the scalar grid and its tangent.
 pub(super) const MIN_STEP_DISCOUNT: f64 = 1e-6;

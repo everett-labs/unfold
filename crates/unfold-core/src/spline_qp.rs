@@ -35,7 +35,7 @@ use crate::american::TerminalPrices;
 use crate::black::implied_s_from_time_value;
 use crate::black::normalized_call_from_w;
 use crate::black::normalized_vega_sigma;
-use crate::carry::CarryCurve;
+use crate::carry::curve::CarryCurve;
 use crate::chain::DeliveryPair;
 use crate::chain::OptionKind;
 use crate::chain::PreparedChain;
@@ -74,6 +74,8 @@ pub use crate::spline_qp::surface::snapshot::SurfaceSnapshot;
 
 pub(crate) use crate::spline_qp::spline::CallSpline;
 pub(crate) use crate::spline_qp::spline::violations;
+#[cfg(test)]
+pub(crate) use crate::spline_qp::surface::snapshot::SnapshotExpiry;
 
 const GAP: f64 = 1e-8;
 const LOGNORMAL: f64 = 0.002;

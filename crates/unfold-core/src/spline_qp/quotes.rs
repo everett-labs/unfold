@@ -25,19 +25,20 @@ use exn::bail;
 use crate::american::ExerciseFloor;
 use crate::black::implied_s_from_time_value;
 use crate::black::normalized_vega_sigma;
-use crate::carry::CarryCurve;
+use crate::carry::curve::CarryCurve;
 use crate::chain::DeliverySlice;
 use crate::chain::OptionKind;
 use crate::chain::PreparedChain;
 use crate::chain::QuoteSelection;
 use crate::chain::ResolvedQuoteSelection;
 use crate::chain::Row as ChainRow;
+use crate::chain::contrast::contrast as book_contrast;
+use crate::chain::is_selected;
 use crate::prices::EuropeanCall;
 use crate::prices::RawPrice;
 use crate::prices::RawSpread;
 use crate::spline_qp::CallSpline;
 use crate::spline_qp::SplineConfig;
-use crate::spline_qp::direct::contrast as book_contrast;
 use crate::spline_qp::qp::Qp;
 use crate::spline_qp::qp::Row;
 use crate::support::error::Result;
@@ -286,35 +287,6 @@ impl LocalWidth {
             .max(self.atm - k.abs())
             .max(f64::EPSILON.sqrt() * self.atm)
     }
-}
-
-// Keep both legs of executable carry pairs even for an OTM-only fit.
-fn is_selected(
-    chain: &PreparedChain<'_>,
-    row: &ChainRow,
-    f: f64,
-    selection: QuoteSelection,
-) -> bool {
-    (row.bid.is_some() || row.ask.is_some())
-        && (selection != QuoteSelection::OtmOnly
-            || row.kind.is_otm(row.strike / f)
-            || chain.has_parity_pair(row))
-}
-
-pub(super) fn selected_rows(
-    chain: &PreparedChain<'_>,
-    carry: &CarryCurve,
-    selection: QuoteSelection,
-) -> Vec<bool> {
-    chain
-        .expiry_rows()
-        .enumerate()
-        .flat_map(|(j, rows)| {
-            chain.rows[rows]
-                .iter()
-                .map(move |r| is_selected(chain, r, carry.f[j], selection))
-        })
-        .collect()
 }
 
 pub(super) fn listed_ranges(

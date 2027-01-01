@@ -14,21 +14,20 @@
 
 use crate::american::ExerciseTree;
 use crate::black::implied_s_from_time_value;
-use crate::carry::CarryConfig;
-use crate::carry::CarryCurve;
-use crate::carry::log_discount_between;
+use crate::carry::curve::CarryCurve;
+use crate::carry::curve::log_discount_between;
 use crate::chain::OptionKind;
 use crate::chain::PreparedChain;
-use crate::chain::QuoteSelection;
+use crate::chain::contrast::Parity;
+use crate::chain::contrast::line;
+use crate::chain::contrast::parity;
+use crate::chain::selected_rows;
 use crate::spline_qp::direct::CashPolicy;
 use crate::spline_qp::direct::DirectConfig;
+use crate::spline_qp::direct::DirectSeed;
 use crate::spline_qp::direct::DividendMode;
-use crate::spline_qp::direct::book::Parity;
-use crate::spline_qp::direct::book::line;
-use crate::spline_qp::direct::book::parity;
 use crate::spline_qp::direct::book::precision;
 use crate::spline_qp::direct::book::selected_min_tick;
-use crate::spline_qp::quotes::selected_rows;
 use crate::spline_qp::quotes::sort_nearest;
 use crate::support::error::Result;
 use crate::support::numerics::median;
@@ -188,7 +187,7 @@ fn crossing(points: &[Parity], fallback: f64, zero_cross: bool) -> Option<(f64, 
 fn crossing_rate(
     chain: &PreparedChain<'_>,
     raw: &CarryCurve,
-    cfg: &CarryConfig,
+    cfg: &DirectConfig,
     books: &[Vec<Parity>],
     f: &[f64],
     support: &[bool],
@@ -356,7 +355,7 @@ fn rejects_smooth_carry(
         return false;
     }
     let t = chain.expiries[0].maturity;
-    let max_discount = cfg.carry.discount_bounds(chain.spec, t, false).1;
+    let max_discount = cfg.discount_bounds(chain.spec, t, false).1;
     let tree = ExerciseTree::continuous_spot(spot, forward, t, 0., cfg.american.min_tree_steps);
     chain.pairs[0].iter().any(|pair| {
         let k = pair.strike;
@@ -446,7 +445,7 @@ fn front_window_unanchored(
     };
     let (lower, s, call_ask_level) = edge(OptionKind::Call)?;
     let (upper, p, put_ask_level) = edge(OptionKind::Put)?;
-    let financing = cfg.carry.max_rate * chain.expiries[0].maturity * s;
+    let financing = cfg.max_rate * chain.expiries[0].maturity * s;
     let gap = lower - upper;
     if gap <= financing.max(tick) || p <= 0. || s - p <= 0.0005 * s || (p - forward).abs() >= s - p
     {
@@ -651,7 +650,7 @@ fn corroborated(mut drops: Vec<(f64, f64)>) -> bool {
 fn crossings(
     chain: &PreparedChain<'_>,
     raw: &CarryCurve,
-    cfg: &CarryConfig,
+    cfg: &DirectConfig,
     books: &[Vec<Parity>],
     tick: f64,
 ) -> Result<(CarryCurve, Vec<bool>, SpotAnchor)> {
@@ -799,7 +798,7 @@ struct DropScan<'a> {
     pair_uncertainty: &'a [f64],
     anchor: SpotAnchor,
     base_uncertainty: f64,
-    cfg: &'a CarryConfig,
+    cfg: &'a DirectConfig,
 }
 
 impl DropScan<'_> {
@@ -1045,7 +1044,7 @@ fn zero_rate_drift(
     support: &[bool],
     h: &[f64],
     anchor: SpotAnchor,
-    cfg: &CarryConfig,
+    cfg: &DirectConfig,
 ) -> Option<ZeroRateDrift> {
     if cfg.allow_negative_rates
         || h[0] != 0.
@@ -1073,14 +1072,14 @@ fn zero_rate_drift(
 
 pub(super) fn spot_seed(
     chain: &PreparedChain<'_>,
-    raw: &CarryCurve,
-    fit_cfg: &DirectConfig,
+    seed: DirectSeed<'_>,
+    cfg: &DirectConfig,
     bounds: &[(f64, f64)],
     cash_policy: CashPolicy,
 ) -> Result<Seed> {
-    let cfg = &fit_cfg.carry;
+    let raw = seed.carry;
     let n = raw.f.len();
-    let selected = selected_rows(chain, raw, fit_cfg.quote_selection);
+    let selected = selected_rows(chain, &raw.f, cfg.quote_selection);
     let tick = selected_min_tick(chain, &selected);
     let books = (0..n).map(|j| parity(chain, j)).collect::<Vec<_>>();
     let (pilot, support, anchor) = crossings(chain, raw, cfg, &books, tick)?;
@@ -1108,14 +1107,14 @@ pub(super) fn spot_seed(
     }
     let mut spot = pilot.s0;
     let front = pilot.a[0];
-    let paired_only = fit_cfg.quote_selection == QuoteSelection::OtmOnly;
     let windows = if anchor == SpotAnchor::Unanchored {
-        vec![]
+        &[][..]
     } else {
-        CarryCurve::plateaus(chain, cfg, paired_only)?
+        &seed.plateaus
     };
     let mut plateau_expiries = vec![false; n];
-    for &(j, _, _) in &windows {
+    for plateau in windows {
+        let j = plateau.expiry;
         plateau_expiries[j - 1..=(j + 1).min(n - 1)].fill(true);
     }
     let plateau = plateau_expiries.iter().any(|&p| p);
@@ -1179,7 +1178,7 @@ pub(super) fn spot_seed(
     {
         // A declared ex-date identifies the window even at a single expiry.
         // Both exercise plateaus must still support the spot and cash amount.
-        if let Some((before, after)) = front_window_unanchored(chain, fit_cfg, f[0], &selected) {
+        if let Some((before, after)) = front_window_unanchored(chain, cfg, f[0], &selected) {
             let front_excess = before * (yield_rate * pilot.times[0]).exp() - after;
             if front_excess > (4. * tick).max(0.0005 * before) {
                 spot = before;
@@ -1214,8 +1213,9 @@ pub(super) fn spot_seed(
     // Exercise wings can lack opposite bids, so paired parity cannot veto them.
     // Use each implied rate up to its window, extending the last to maturity.
     let mut start = 0;
-    let mut windows = windows.into_iter().peekable();
-    while let Some((j, discount, pv)) = windows.next() {
+    let mut windows = windows.iter().copied().peekable();
+    while let Some(window) = windows.next() {
+        let (j, discount, pv) = (window.expiry, window.discount, window.dividend_pv);
         let t_ex = chain.expiries[j].declared_dividend.map_or_else(
             || pilot.times[j].midpoint(pilot.times[j - 1]),
             |d| d.ex_time,
@@ -1309,9 +1309,9 @@ mod tests {
     use super::*;
     use crate::DeclaredDividend;
     use crate::RatePoint;
+    use crate::carry::screen::prepare;
     use crate::chain::ResolvedQuoteSelection;
     use crate::spline_qp::direct::fit;
-    use crate::spline_qp::direct::prepare;
     use crate::spline_qp::direct::tests::spot::chain_at_rate;
     use crate::unfold;
 
@@ -1330,13 +1330,20 @@ mod tests {
     fn joint_seed(input: &crate::OptionChain) -> Result<Seed> {
         let cfg = DirectConfig::default();
         let listed = input.prepare()?;
-        let (chain, raw) = prepare(&listed, &cfg)?;
-        let bounds = raw
+        let screened = prepare(&listed, &cfg.carry_config(), cfg.quote_selection)?;
+        let bounds = screened
+            .carry
             .times
             .iter()
-            .map(|&t| cfg.carry.discount_bounds(chain.spec, t, false))
+            .map(|&t| cfg.discount_bounds(screened.working.spec, t, false))
             .collect::<Vec<_>>();
-        spot_seed(&chain, &raw, &cfg, &bounds, CashPolicy::Joint)
+        spot_seed(
+            &screened.working,
+            (&screened).into(),
+            &cfg,
+            &bounds,
+            CashPolicy::Joint,
+        )
     }
 
     #[test]
@@ -1351,8 +1358,15 @@ mod tests {
         // Only the 100 call breaches. The crossing still rules out this spot.
         input.spot_ref = Some(102.5);
         let listed = input.prepare()?;
+        let default_cfg = DirectConfig::default();
         assert_eq!(
-            prepare(&listed, &DirectConfig::default())?.0.spot_ref,
+            prepare(
+                &listed,
+                &default_cfg.carry_config(),
+                default_cfg.quote_selection
+            )?
+            .working
+            .spot_ref,
             input.spot_ref
         );
         let seed = joint_seed(&input)?;
@@ -1514,15 +1528,22 @@ mod tests {
 
         let cfg = DirectConfig::default();
         let listed = input.prepare()?;
-        let (chain, raw) = prepare(&listed, &cfg)?;
-        let bounds = raw
+        let screened = prepare(&listed, &cfg.carry_config(), cfg.quote_selection)?;
+        let bounds = screened
+            .carry
             .times
             .iter()
-            .map(|&t| cfg.carry.discount_bounds(chain.spec, t, false))
+            .map(|&t| cfg.discount_bounds(screened.working.spec, t, false))
             .collect::<Vec<_>>();
 
         // Control: Joint policy detects the early-exercise plateau and opens a cash window.
-        let joint_seed = spot_seed(&chain, &raw, &cfg, &bounds, CashPolicy::Joint)?;
+        let joint_seed = spot_seed(
+            &screened.working,
+            (&screened).into(),
+            &cfg,
+            &bounds,
+            CashPolicy::Joint,
+        )?;
         assert!(joint_seed.plateau, "control chain must trigger plateau");
         assert!(
             joint_seed.allowed.iter().any(|&flag| flag),
@@ -1531,18 +1552,24 @@ mod tests {
 
         // NoPayments policy must suppress plateau, disallow all cash windows, stay continuous,
         // and produce an audit-passing surface with zero dividends.
-        let smooth_seed = spot_seed(&chain, &raw, &cfg, &bounds, CashPolicy::NoPayments)?;
+        let smooth_seed = spot_seed(
+            &screened.working,
+            (&screened).into(),
+            &cfg,
+            &bounds,
+            CashPolicy::NoPayments,
+        )?;
         assert!(!smooth_seed.plateau);
         assert!(smooth_seed.plateau_expiries.iter().all(|&flag| !flag));
         assert!(smooth_seed.allowed.iter().all(|&flag| !flag));
         assert!(smooth_seed.continuous);
         assert_eq!(smooth_seed.base.dividend_pv_steps().unwrap(), &[0.; 3]);
 
-        let selection = vec![ResolvedQuoteSelection::All; chain.expiries.len()];
+        let selection = vec![ResolvedQuoteSelection::All; screened.working.expiries.len()];
         let solved = fit(
             &listed,
-            &chain,
-            &raw,
+            &screened.working,
+            (&screened).into(),
             &cfg,
             &selection,
             None,

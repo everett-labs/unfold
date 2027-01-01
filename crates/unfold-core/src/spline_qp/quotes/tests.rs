@@ -29,6 +29,7 @@ use crate::PremiumStyle::Upfront;
 use crate::Quote;
 use crate::black::normalized_call_from_w;
 use crate::carry::estimate_carry;
+use crate::chain::selected_rows;
 use crate::unfold;
 
 fn prepare_european_obs(chain: &OptionChain) -> Result<(CarryCurve, Vec<ExpiryObservations>)> {
@@ -137,7 +138,7 @@ fn direct_selection_keeps_executable_pairs_outside_the_listed_otm_range() -> Res
         let carry = estimate_carry(&chain, &Default::default())?;
         let upfront = style == Upfront;
         assert_eq!(
-            selected_rows(&chain, &carry, QuoteSelection::OtmOnly),
+            selected_rows(&chain, &carry.f, QuoteSelection::OtmOnly),
             [
                 upfront, true, // 80
                 true, true, // 90
@@ -150,7 +151,7 @@ fn direct_selection_keeps_executable_pairs_outside_the_listed_otm_range() -> Res
             "{style:?}"
         );
         for selection in [QuoteSelection::ContractDefault, QuoteSelection::All] {
-            assert_eq!(selected_rows(&chain, &carry, selection), [true; 12]);
+            assert_eq!(selected_rows(&chain, &carry.f, selection), [true; 12]);
         }
         assert_eq!(
             listed_ranges(&carry, &chain, &[OtmOnly]),

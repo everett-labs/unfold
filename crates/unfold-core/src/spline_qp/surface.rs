@@ -23,7 +23,7 @@ use std::sync::OnceLock;
 
 use crate::black::implied_s_from_normalized_call;
 use crate::black::implied_vol_from_normalized_call;
-use crate::carry::CarryCurve;
+use crate::carry::curve::CarryCurve;
 use crate::chain::ContractSpec;
 use crate::chain::DeliveryGroup;
 use crate::chain::DeliveryGroupId;

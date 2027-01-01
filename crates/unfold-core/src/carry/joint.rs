@@ -18,13 +18,16 @@
 //! A = D F is the prepaid forward and H is cumulative dividend PV.
 
 use crate::carry::CarryConfig;
+use crate::carry::curve::LinearCarry;
+use crate::carry::curve::dividend_cap;
+use crate::carry::curve::prepaid_cap;
 use crate::carry::futures_discount_prior;
-use crate::carry::parity::ExerciseWing;
-use crate::carry::parity::FULL_WEIGHT;
-use crate::carry::parity::ParityData;
-use crate::carry::parity::active_pairs;
-use crate::carry::solver::Constraints;
-use crate::carry::solver::Program;
+use crate::carry::pairs::ExerciseWing;
+use crate::carry::pairs::FULL_WEIGHT;
+use crate::carry::pairs::ParityData;
+use crate::carry::pairs::active_pairs;
+use crate::carry::qp::Constraints;
+use crate::carry::qp::Program;
 use crate::carry::sparse::CooBuilder;
 use crate::chain::ContractSpec;
 use crate::chain::DeliveryGroup;
@@ -35,20 +38,12 @@ use crate::support::error::ResultContextExt;
 use crate::support::error::UnfoldError;
 use crate::support::numerics::smoothstep;
 
-/// Fitted quantities in contract units, before deriving forwards and yields.
-pub(super) struct Estimates {
-    pub prepaid: Vec<f64>,
-    pub spot: f64,
-    pub discounts: Vec<f64>,
-    pub dividend_steps: Vec<f64>,
-}
-
 pub(super) fn fit(
     data: &ParityData,
     times: &[f64],
     chain: &PreparedChain,
     cfg: &CarryConfig,
-) -> Result<Estimates> {
+) -> Result<LinearCarry> {
     let spec = chain.spec;
     let problem = Problem::new(data, times, chain, cfg)?;
     let cols = problem.columns();
@@ -284,10 +279,10 @@ impl Columns {
             .collect()
     }
 
-    fn estimates(self, solution: &[f64], data: &ParityData) -> Estimates {
+    fn estimates(self, solution: &[f64], data: &ParityData) -> LinearCarry {
         let spot = solution[self.spot()] * data.spot_scale;
         let dividend_steps = self.steps(solution, data.spot_scale);
-        Estimates {
+        LinearCarry {
             prepaid: (0..self.expiries)
                 .map(|j| solution[self.prepaid(j)] * data.prepaid_scale(j))
                 .collect(),
@@ -983,14 +978,6 @@ impl Objective {
             }
         }
     }
-}
-
-pub(super) fn dividend_cap(t: f64) -> f64 {
-    (0.05 + 0.20 * t).min(0.25)
-}
-
-pub(super) fn prepaid_cap(t: f64) -> f64 {
-    (0.02 * t).exp()
 }
 
 fn curve_constraints(
