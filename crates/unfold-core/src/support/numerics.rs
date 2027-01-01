@@ -16,6 +16,7 @@
 //! interpolation on nonuniform grids, and robust order statistics.
 
 use std::f64::consts::FRAC_1_SQRT_2;
+use std::f64::consts::LN_2;
 use std::f64::consts::PI;
 
 const INV_SQRT_2PI: f64 = 0.3989422804014327; // 1 / sqrt(2 * pi)
@@ -292,6 +293,33 @@ pub(crate) fn central_half(mut points: Vec<(f64, f64)>) -> Option<(f64, f64)> {
         sum = next;
     }
     Some((value / (0.5 * total), total))
+}
+
+/// Divide before taking logs so a common scale factor cancels.
+/// For extreme ratios, keep the powers of two outside the division.
+pub(crate) fn log_ratio(numerator: f64, denominator: f64) -> f64 {
+    let ratio = numerator / denominator;
+    if ratio.is_normal() {
+        return ratio.ln();
+    }
+    let (n, i) = libm::frexp(numerator);
+    let (d, j) = libm::frexp(denominator);
+    f64::from(i - j).mul_add(LN_2, (n / d).ln())
+}
+
+/// Blend monotonically between finite endpoints with a finite difference.
+pub(crate) fn monotone_lerp(left_log: f64, right_log: f64, weight: f64) -> f64 {
+    // One rounded affine expression stays monotone even on nearly flat spans.
+    // The rounded slope can overshoot the far endpoint by one ulp.
+    if weight == 1. {
+        return right_log;
+    }
+    let value = weight.mul_add(right_log - left_log, left_log);
+    if left_log <= right_log {
+        value.min(right_log)
+    } else {
+        value.max(right_log)
+    }
 }
 
 #[cfg(test)]

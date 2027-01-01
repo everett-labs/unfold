@@ -16,8 +16,8 @@
 
 use approx::assert_abs_diff_eq;
 
-use crate::chain::OptionKind::Call;
-use crate::chain::OptionKind::Put;
+use crate::ir::contract::OptionKind::Call;
+use crate::ir::contract::OptionKind::Put;
 use crate::pricing::american::CashDividend;
 use crate::pricing::american::DriftModel;
 use crate::pricing::american::ExerciseTree;

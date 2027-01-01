@@ -14,43 +14,41 @@
 
 //! Fit a single chain with [`unfold`] or [`unfold_with`], or reuse an [`Engine`].
 
-mod calibration;
 mod confidence;
-mod diagnostics;
+mod metrics;
+mod pipeline;
 
 use std::time::Instant;
 
 use exn::bail;
 
-use crate::audit::AuditReport;
-use crate::audit::audit_validated;
-use crate::carry::CarryConfig;
-use crate::chain::OptionChain;
-use crate::chain::PreparedChain;
-use crate::chain::QuoteSelection;
-use crate::engine::calibration::Calibrated;
-use crate::engine::calibration::Calibration;
+use crate::calibrate::SplineConfig;
+use crate::calibrate::american::CashPolicy;
 use crate::engine::confidence::assess;
+use crate::engine::metrics::evaluate_validated;
+use crate::engine::pipeline::Calibrated;
+use crate::engine::pipeline::Calibration;
+use crate::ir::contract::QuoteSelection;
+use crate::ir::input::OptionChain;
+use crate::ir::spline::DEFAULT_SHAPE_TOLERANCE;
+use crate::parity::CarryConfig;
 use crate::pricing::american::AmericanConfig;
-use crate::pricing::american::TerminalPrices;
 use crate::pricing::calendar::CalendarPricers;
 use crate::pricing::surface::Surface;
-use crate::spline_qp::SplineConfig;
-use crate::spline_qp::direct::CashPolicy;
-use crate::spline_qp::spline::DEFAULT_SHAPE_TOLERANCE;
+use crate::query::audit::AuditReport;
+use crate::query::audit::audit_validated;
 use crate::support::error::Result;
-use crate::support::error::ResultContextExt;
 use crate::support::error::UnfoldError;
-use crate::support::error::non_negative;
 
 pub use crate::engine::confidence::CalibrationConfidence;
 pub use crate::engine::confidence::ConfidenceLevel;
 pub use crate::engine::confidence::ConfidenceReason;
 pub use crate::engine::confidence::CounterfactualSensitivity;
 pub use crate::engine::confidence::SuspectStrike;
-pub use crate::engine::diagnostics::Diagnostics;
-pub use crate::engine::diagnostics::QuoteFitMetrics;
-pub use crate::engine::diagnostics::Timing;
+pub use crate::engine::metrics::Diagnostics;
+pub use crate::engine::metrics::QuoteFitMetrics;
+pub use crate::engine::metrics::Timing;
+pub use crate::engine::metrics::score_quotes;
 
 /// Settings shared by [`unfold_with`] and [`Engine`].
 ///
@@ -122,113 +120,6 @@ pub struct Fit {
     pub audit: Option<AuditReport>,
     /// Quote errors, solver status, iteration counts and elapsed times.
     pub diagnostics: Diagnostics,
-}
-
-/// Measure how far fitted prices fall outside quoted spreads.
-///
-/// Use [`Diagnostics::quote_fit`] for the original fit. Call this function to
-/// score another snapshot of the same contracts or change the tolerance.
-/// Measure both snapshots' maturities from the same valuation time. A tolerance
-/// of `1e-12` years absorbs rounding. Other maturities are skipped without interpolation.
-/// Futures require matching delivery IDs. If both IDs are unset, the expiry
-/// labels must also match, including when both labels are unset.
-/// Only quotes with both a bid and an ask count, subject to [`Surface::quote_selection`].
-/// Each quote uses its own tick or the chain default.
-///
-/// `tol_ticks` adds slack to the two percentages only. The fit uses `1e-4`.
-///
-/// # Errors
-///
-/// Returns [`InsufficientQuotes`](crate::ErrorKind::InsufficientQuotes) if no spreads
-/// qualify. Rejects invalid chains, mismatched contract conventions, negative or
-/// non-finite tolerances and pricing errors.
-pub fn score_quotes(
-    surface: &Surface,
-    chain: &OptionChain,
-    tol_ticks: f64,
-) -> Result<QuoteFitMetrics> {
-    non_negative("tol_ticks", tol_ticks)?;
-    let prepared = chain.prepare_for(surface.spec())?;
-    evaluate_validated(surface, &prepared, tol_ticks, None)
-}
-
-fn evaluate_validated(
-    surface: &Surface,
-    chain: &PreparedChain<'_>,
-    tol_ticks: f64,
-    cache: Option<&TerminalPrices>,
-) -> Result<QuoteFitMetrics> {
-    let selection = surface.resolved_quote_selection();
-    let mut errors = SpreadErrors::default();
-    // Accumulate errors and report the first failed quote in caller order.
-    let mut expiries: Vec<_> = chain.expiries.iter().collect();
-    expiries.sort_unstable_by_key(|expiry| expiry.input_index);
-    for expiry in expiries {
-        let i = expiry.input_index;
-        let Some((j, fitted)) = surface.matching_expiry(expiry) else {
-            continue;
-        };
-        let pricer = fitted.pricer();
-        for (q, quote) in chain.rows[expiry.rows.clone()].iter().enumerate() {
-            if !selection[j].includes(quote.kind, quote.strike / fitted.forward()) {
-                continue;
-            }
-            let Some(spread) = quote.raw_spread() else {
-                continue;
-            };
-            let price = pricer
-                .scoring_price(quote.kind, quote.strike, cache)
-                .at_expiries([i])
-                .with_context(|| format!("pricing expiries[{i}].quotes[{q}]"))?
-                .value();
-            let outside = (spread.bid.value() - price)
-                .max(price - spread.ask.value())
-                .max(0.0);
-            errors.record(outside, quote.tick, tol_ticks);
-        }
-    }
-    errors.metrics()
-}
-
-#[derive(Default)]
-struct SpreadErrors {
-    count: usize,
-    inside: usize,
-    within_one_tick: usize,
-    total_ticks: f64,
-    max_ticks: f64,
-    max_price: f64,
-}
-
-impl SpreadErrors {
-    fn record(&mut self, outside: f64, tick: f64, tolerance: f64) {
-        let ticks = outside / tick;
-        self.count += 1;
-        self.inside += usize::from(ticks <= tolerance);
-        self.within_one_tick += usize::from(ticks <= 1.0 + tolerance);
-        self.total_ticks += ticks;
-        self.max_ticks = self.max_ticks.max(ticks);
-        self.max_price = self.max_price.max(outside);
-    }
-
-    fn metrics(self) -> Result<QuoteFitMetrics> {
-        if self.count == 0 {
-            bail!(UnfoldError::insufficient_quotes(
-                "no matching bid/ask spreads to score"
-            ));
-        }
-        let n = self.count as f64;
-        let mean_outside_ticks = self.total_ticks / n;
-        non_negative("mean quote error in ticks", mean_outside_ticks)?;
-        Ok(QuoteFitMetrics {
-            n_evaluated_quotes: self.count,
-            inside_spread_pct: 100.0 * self.inside as f64 / n,
-            within_one_tick_pct: 100.0 * self.within_one_tick as f64 / n,
-            mean_outside_ticks,
-            max_outside_ticks: self.max_ticks,
-            max_outside_price: self.max_price,
-        })
-    }
 }
 
 /// Fit multiple chains with one validated [`FitConfig`].

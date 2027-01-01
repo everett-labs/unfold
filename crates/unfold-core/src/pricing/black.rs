@@ -19,8 +19,8 @@
 use std::f64::consts::FRAC_1_SQRT_2;
 use std::f64::consts::PI;
 
-use crate::chain::OptionKind;
-use crate::prices::NormalizedCall;
+use crate::ir::contract::OptionKind;
+use crate::ir::prices::NormalizedCall;
 use crate::support::numerics::erfcx;
 use crate::support::numerics::norm_cdf;
 use crate::support::numerics::norm_pdf;

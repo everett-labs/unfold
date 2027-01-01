@@ -18,8 +18,8 @@ mod adjoint;
 
 use std::ops;
 
-use crate::carry::curve::CarryCurve;
-use crate::chain::OptionKind;
+use crate::ir::carry::CarryCurve;
+use crate::ir::contract::OptionKind;
 use crate::pricing::american::CashDividend;
 use crate::pricing::american::DeliverySchedule;
 use crate::pricing::american::ExerciseTree;

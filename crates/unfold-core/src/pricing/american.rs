@@ -26,15 +26,13 @@ use std::sync::Arc;
 
 use exn::bail;
 
-use crate::carry::curve::CarryCurve;
-use crate::carry::curve::DividendSchedule;
-use crate::carry::curve::ImpliedDividend;
-use crate::carry::curve::blend_log_discount;
-use crate::carry::curve::log_price_ratio;
-use crate::chain::DeliveryGroup;
-use crate::chain::MIN_DIVIDEND_EX_TIME;
-use crate::chain::OptionKind;
-use crate::prices::ContractPrice;
+use crate::ir::carry::CarryCurve;
+use crate::ir::carry::DividendSchedule;
+use crate::ir::carry::ImpliedDividend;
+use crate::ir::chain::DeliveryGroup;
+use crate::ir::contract::OptionKind;
+use crate::ir::input::MIN_DIVIDEND_EX_TIME;
+use crate::ir::prices::ContractPrice;
 use crate::pricing::american::grid::Lattice;
 use crate::pricing::american::tangent::Tangent;
 use crate::pricing::american::tangent::trace_fits;
@@ -44,6 +42,8 @@ use crate::support::error::UnfoldError;
 use crate::support::error::positive;
 use crate::support::numerics::interp_clamped;
 use crate::support::numerics::interp_clamped_by;
+use crate::support::numerics::log_ratio;
+use crate::support::numerics::monotone_lerp;
 
 const MIN_PREPAID_RATIO: f64 = 1e-12;
 
@@ -77,7 +77,7 @@ impl<'a> TreeSchedule<'a> {
     }
 
     pub fn discount(&self, time: f64) -> f64 {
-        interp_clamped_by(time, self.times, &self.log_discounts, blend_log_discount).exp()
+        interp_clamped_by(time, self.times, &self.log_discounts, monotone_lerp).exp()
     }
 
     pub fn prepaid_with_dividends(&self, time: f64) -> f64 {
@@ -187,7 +187,7 @@ impl CarryCurve {
             log_discounts.push(self.d[j].ln());
             let prepaid = self.prepaid_with_published_dividends(j);
             max_prepaid = max_prepaid.max(prepaid);
-            log_prepaid.push(log_price_ratio(prepaid, self.s0).max(MIN_PREPAID_RATIO.ln()));
+            log_prepaid.push(log_ratio(prepaid, self.s0).max(MIN_PREPAID_RATIO.ln()));
         }
         TreeSchedule {
             times,

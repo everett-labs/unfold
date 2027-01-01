@@ -19,17 +19,17 @@ use std::path::Path;
 
 use serde::Deserialize;
 
-use crate::carry::curve::CarryCurve;
-use crate::carry::curve::CarrySource;
-use crate::chain::ContractSpec;
-use crate::chain::ExerciseStyle::American;
-use crate::chain::ExpiryQuotes;
-use crate::chain::OptionChain;
-use crate::chain::OptionKind;
-use crate::chain::OptionKind::Call;
-use crate::chain::OptionKind::Put;
-use crate::chain::Quote;
-use crate::chain::ResolvedQuoteSelection;
+use crate::ir::carry::CarryCurve;
+use crate::ir::carry::CarrySource;
+use crate::ir::contract::ContractSpec;
+use crate::ir::contract::ExerciseStyle::American;
+use crate::ir::contract::OptionKind;
+use crate::ir::contract::OptionKind::Call;
+use crate::ir::contract::OptionKind::Put;
+use crate::ir::contract::ResolvedQuoteSelection;
+use crate::ir::input::ExpiryQuotes;
+use crate::ir::input::OptionChain;
+use crate::ir::input::Quote;
 use crate::snapshot::SnapshotExpiry;
 use crate::support::error::Result;
 

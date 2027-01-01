@@ -122,16 +122,26 @@
 )]
 #![deny(clippy::tests_outside_test_module)]
 
-mod audit;
-mod carry;
-mod chain;
-mod engine;
-mod expiry;
-mod prices;
-mod pricing;
-mod snapshot;
-mod spline_qp;
+// Layer 0: non-domain engineering support
 mod support;
+
+// Layer 1: pure domain data dictionary (IR)
+mod ir;
+
+// Layer 2: model pricing kernels
+mod pricing;
+
+// Layer 3a: chain normalization and quote screening
+mod prepare;
+
+// Layer 3b: independent domain pipelines
+mod calibrate;
+mod parity;
+mod query;
+mod snapshot;
+
+// Layer 4: top-level orchestration
+mod engine;
 
 /// Settings for individual stages of a fit.
 ///
@@ -153,36 +163,11 @@ mod support;
 /// # assert!(config.validate().is_ok());
 /// ```
 pub mod config {
-    pub use crate::carry::CarryConfig;
+    pub use crate::calibrate::SplineConfig;
+    pub use crate::parity::CarryConfig;
     pub use crate::pricing::american::AmericanConfig;
-    pub use crate::spline_qp::SplineConfig;
 }
 
-pub use crate::audit::AmericanCalendarAudit;
-pub use crate::audit::AmericanCalendarWorst;
-pub use crate::audit::AuditReport;
-pub use crate::audit::CalendarAudit;
-pub use crate::audit::DistributionAudit;
-pub use crate::audit::ShapeAudit;
-pub use crate::audit::audit_surface;
-pub use crate::carry::curve::CarryCurve;
-pub use crate::carry::curve::CarryPoint;
-pub use crate::carry::curve::CarryQuery;
-pub use crate::carry::curve::CarrySource;
-pub use crate::carry::curve::DividendPolicy;
-pub use crate::carry::curve::ImpliedDividend;
-pub use crate::chain::ContractSpec;
-pub use crate::chain::DeclaredDividend;
-pub use crate::chain::ExerciseStyle;
-pub use crate::chain::ExpiryQuotes;
-pub use crate::chain::OptionChain;
-pub use crate::chain::OptionKind;
-pub use crate::chain::PremiumStyle;
-pub use crate::chain::Quote;
-pub use crate::chain::QuoteSelection;
-pub use crate::chain::RatePoint;
-pub use crate::chain::SettlementKind;
-pub use crate::chain::UnderlyingKind;
 pub use crate::engine::CalibrationConfidence;
 pub use crate::engine::ConfidenceLevel;
 pub use crate::engine::ConfidenceReason;
@@ -197,21 +182,46 @@ pub use crate::engine::Timing;
 pub use crate::engine::score_quotes;
 pub use crate::engine::unfold;
 pub use crate::engine::unfold_with;
-pub use crate::expiry::DeltaPoint;
-pub use crate::expiry::Distribution;
-pub use crate::expiry::DualGreeks;
-pub use crate::expiry::ExpectationEstimate;
-pub use crate::expiry::ExpectationOptions;
-pub use crate::expiry::Expiry;
-pub use crate::expiry::InterpolatedExpiry;
-pub use crate::expiry::ModelFreeVariance;
-pub use crate::expiry::Moments;
-pub use crate::expiry::Pricer;
-pub use crate::expiry::SurfaceGreeks;
-pub use crate::expiry::VarianceBreakdown;
+pub use crate::ir::carry::CarryCurve;
+pub use crate::ir::carry::CarrySource;
+pub use crate::ir::carry::ImpliedDividend;
+pub use crate::ir::contract::ContractSpec;
+pub use crate::ir::contract::ExerciseStyle;
+pub use crate::ir::contract::OptionKind;
+pub use crate::ir::contract::PremiumStyle;
+pub use crate::ir::contract::QuoteSelection;
+pub use crate::ir::contract::SettlementKind;
+pub use crate::ir::contract::UnderlyingKind;
+pub use crate::ir::input::DeclaredDividend;
+pub use crate::ir::input::ExpiryQuotes;
+pub use crate::ir::input::OptionChain;
+pub use crate::ir::input::Quote;
+pub use crate::ir::input::RatePoint;
 pub use crate::pricing::black::BlackGreeks;
 pub use crate::pricing::black::DeltaBasis;
 pub use crate::pricing::surface::Surface;
+pub use crate::query::audit::AmericanCalendarAudit;
+pub use crate::query::audit::AmericanCalendarWorst;
+pub use crate::query::audit::AuditReport;
+pub use crate::query::audit::CalendarAudit;
+pub use crate::query::audit::DistributionAudit;
+pub use crate::query::audit::ShapeAudit;
+pub use crate::query::audit::audit_surface;
+pub use crate::query::carry::CarryPoint;
+pub use crate::query::carry::CarryQuery;
+pub use crate::query::carry::DividendPolicy;
+pub use crate::query::expiry::DeltaPoint;
+pub use crate::query::expiry::Distribution;
+pub use crate::query::expiry::DualGreeks;
+pub use crate::query::expiry::ExpectationEstimate;
+pub use crate::query::expiry::ExpectationOptions;
+pub use crate::query::expiry::Expiry;
+pub use crate::query::expiry::InterpolatedExpiry;
+pub use crate::query::expiry::ModelFreeVariance;
+pub use crate::query::expiry::Moments;
+pub use crate::query::expiry::Pricer;
+pub use crate::query::expiry::SurfaceGreeks;
+pub use crate::query::expiry::VarianceBreakdown;
 pub use crate::snapshot::SurfaceSnapshot;
 pub use crate::support::error::ErrorKind;
 pub use crate::support::error::Exn;

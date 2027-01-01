@@ -1,7 +1,7 @@
 # Unfold bindings
 
 Both bindings call [unfold-core](../crates/unfold-core) directly. Pass the same
-[OptionChain](../crates/unfold-core/src/chain.rs) structure to `unfold(chain)`
+[OptionChain](../crates/unfold-core/src/ir/input.rs) structure to `unfold(chain)`
 in either language, with separate `call` and `put` quotes.
 
 | Package | Import | Example |

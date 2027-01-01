@@ -27,29 +27,33 @@ use serde::Serializer;
 use serde::de::Error as DeError;
 use serde::ser::Error;
 
-use crate::carry::curve::CarryCurve;
-use crate::carry::curve::CarrySource;
-use crate::carry::curve::DividendSchedule;
-use crate::carry::curve::ForwardCurve;
-use crate::carry::curve::fill_missing;
-use crate::chain::ContractSpec;
-use crate::chain::DeliveryCalendar;
-use crate::chain::ExerciseStyle;
-use crate::chain::MAX_EXPIRIES;
-use crate::chain::MIN_DIVIDEND_EX_TIME;
-use crate::chain::PremiumStyle;
-use crate::chain::ResolvedQuoteSelection as SnapshotQuoteSelection;
-use crate::chain::SettlementKind;
-use crate::chain::UnderlyingKind;
-use crate::chain::same_maturity;
-use crate::chain::serialize_finite;
+use crate::ir::carry::CarryCurve;
+use crate::ir::carry::CarrySource;
+use crate::ir::carry::DividendSchedule;
+use crate::ir::carry::ForwardCurve;
+use crate::ir::carry::dividend_timing;
+use crate::ir::chain::DeliveryCalendar;
+use crate::ir::contract::ContractSpec;
+use crate::ir::contract::ExerciseStyle;
+use crate::ir::contract::PremiumStyle;
+use crate::ir::contract::ResolvedQuoteSelection as SnapshotQuoteSelection;
+use crate::ir::contract::SettlementKind;
+use crate::ir::contract::UnderlyingKind;
+use crate::ir::input::MAX_EXPIRIES;
+use crate::ir::input::MIN_DIVIDEND_EX_TIME;
+use crate::ir::input::same_maturity;
+use crate::ir::input::serialize_finite;
+use crate::ir::spline::CallSpline;
+use crate::ir::spline::ExpirySpline;
+use crate::ir::spline::SplineSolution;
+use crate::ir::spline::resolve_density;
+use crate::ir::spline::valid_width;
 use crate::pricing::american::validate_tree_steps;
 use crate::pricing::surface::Surface;
-use crate::spline_qp::spline::CallSpline;
-use crate::spline_qp::spline::ExpirySpline;
-use crate::spline_qp::spline::SplineSolution;
-use crate::spline_qp::spline::resolve_density;
-use crate::spline_qp::spline::valid_width;
+use crate::pricing::surface::dividend_ratio;
+use crate::pricing::surface::fill_missing_forwards;
+use crate::pricing::surface::off_midpoint_log_jump;
+use crate::pricing::surface::smooth_log_ratio;
 use crate::support::error::Exn;
 use crate::support::error::Result;
 use crate::support::error::UnfoldError;
@@ -385,6 +389,14 @@ struct CarryInputs<'a> {
 }
 
 impl CarryCurve {
+    fn has_finite_rates(&self) -> bool {
+        self.r
+            .iter()
+            .chain(&self.q)
+            .chain(&self.q_cont)
+            .all(|x| x.is_finite())
+    }
+
     pub(crate) fn from_snapshot(
         spec: ContractSpec,
         spot: Option<f64>,
@@ -434,7 +446,7 @@ impl CarryInputs<'_> {
                 *f = f64::NAN;
             }
         }
-        fill_missing(&nodes.times, &mut expected, &mut sources, spot)
+        fill_missing_forwards(&nodes.times, &mut expected, &mut sources, spot)
             .map_err(|_| UnfoldError::invalid_input("missing inverse anchor"))?;
         for (j, row) in rows.iter().enumerate() {
             if sources[j] != nodes.sources[j]
@@ -711,6 +723,56 @@ impl Surface {
                     bail!(UnfoldError::invalid_input("invalid tree variance clock"));
                 }
             }
+        }
+        Ok(())
+    }
+}
+
+impl DividendSchedule {
+    /// Check the interpolated forward and yield on both sides of each dividend jump.
+    fn validate_interpolation(
+        &self,
+        times: &[f64],
+        discounts: &[f64],
+        prepaid: &[f64],
+        spot: f64,
+    ) -> Result<()> {
+        for (j, &pv) in self.pv_steps.iter().enumerate().filter(|&(_, pv)| *pv > 0.) {
+            let left = j.checked_sub(1).map_or(spot, |i| prepaid[i]);
+            let right = prepaid[j];
+            let start = j.checked_sub(1).map_or(0.0, |i| times[i]);
+            let midpoint = start.midpoint(times[j]);
+            let timing = dividend_timing(times, discounts, j, self.ex_times[j]);
+            // Adjacent floats have no interior query. Listed times use exact nodes.
+            if timing.weight == 0. || timing.weight == 1. {
+                continue;
+            }
+            let smooth = smooth_log_ratio(left, right, spot, timing.weight);
+            let jump = match self.ex_times[j] {
+                Some(t) if t != midpoint => off_midpoint_log_jump(left, right, pv, timing.weight),
+                _ => {
+                    let ratio = dividend_ratio(left, right, pv);
+                    positive("dividend midpoint ratio", ratio)?;
+                    2.0 * ratio.ln()
+                }
+            };
+            non_negative("dividend log jump", jump)?;
+            for exponent in [timing.weight - 1., timing.weight] {
+                let log_a = smooth + exponent * jump;
+                if !(-log_a / timing.time).is_finite() {
+                    exn::bail!(UnfoldError::invalid_input("non-finite dividend yield"));
+                }
+                let a = (spot.ln() + log_a).exp();
+                positive("dividend prepaid forward", a)?;
+                positive(
+                    "dividend forward",
+                    (spot.ln() + log_a - timing.log_discount).exp(),
+                )?;
+            }
+        }
+        let mut totals = self.published.iter().zip(prepaid);
+        if totals.any(|(&pv, a)| pv >= spot || !(a + pv).is_finite()) {
+            exn::bail!(UnfoldError::invalid_input("invalid dividend schedule"));
         }
         Ok(())
     }

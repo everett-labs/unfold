@@ -19,21 +19,29 @@
 use std::iter;
 use std::sync::OnceLock;
 
-use crate::carry::curve::CarryCurve;
-use crate::chain::ContractSpec;
-use crate::chain::DeliveryGroup;
-use crate::chain::DeliveryGroupId;
-use crate::chain::PreparedExpiry;
-use crate::chain::QuoteSelection;
-use crate::chain::ResolvedQuoteSelection;
-use crate::prices::NormalizedCall;
+use exn::bail;
+
+use crate::ir::carry::CarryCurve;
+use crate::ir::carry::CarrySource;
+use crate::ir::chain::DeliveryGroup;
+use crate::ir::chain::DeliveryGroupId;
+use crate::ir::chain::PreparedExpiry;
+use crate::ir::contract::ContractSpec;
+use crate::ir::contract::QuoteSelection;
+use crate::ir::contract::ResolvedQuoteSelection;
+use crate::ir::prices::NormalizedCall;
+use crate::ir::spline::CallSpline;
+use crate::ir::spline::ExpirySpline;
+use crate::ir::spline::SplineSolution;
 use crate::pricing::black::implied_s_from_normalized_call;
 use crate::pricing::black::usable_iv;
-use crate::spline_qp::spline::CallSpline;
-use crate::spline_qp::spline::ExpirySpline;
-use crate::spline_qp::spline::SplineSolution;
+use crate::support::error::Result;
+use crate::support::error::UnfoldError;
 use crate::support::numerics::Pchip;
+use crate::support::numerics::interp_clamped;
+use crate::support::numerics::log_ratio;
 use crate::support::numerics::median;
+use crate::support::numerics::monotone_lerp;
 
 #[derive(Clone, Copy, Debug, Default)]
 pub(crate) struct Tails {
@@ -396,6 +404,130 @@ impl Surface {
     }
 }
 
+impl CarryCurve {
+    pub(crate) fn shares_futures_tree(&self, group: &DeliveryGroup) -> bool {
+        self.spec.is_american()
+            && self.spec.is_futures()
+            && !self.spec.is_futures_style_margin()
+            && group.expiries().len() > 1
+    }
+}
+
+/// Apply the same inverse forward fallback during fitting and snapshot validation.
+pub(crate) fn fill_missing_forwards(
+    times: &[f64],
+    forwards: &mut [f64],
+    sources: &mut [CarrySource],
+    spot: Option<f64>,
+) -> Result<()> {
+    let (known_times, log_forwards): (Vec<_>, Vec<_>) = times
+        .iter()
+        .zip(forwards.iter())
+        .filter(|&(_, &f)| f.is_finite() && f > 0.0)
+        .map(|(&t, &f)| (t, f.ln()))
+        .unzip();
+    if known_times.is_empty() {
+        let Some(spot) = spot else {
+            bail!(UnfoldError::insufficient_quotes(
+                "no two-sided C/P pairs or public_forward available for inverse carry",
+            ));
+        };
+        forwards.fill(spot);
+        sources.fill(CarrySource::SpotReference);
+        return Ok(());
+    }
+
+    let first = known_times[0];
+    let last = known_times[known_times.len() - 1];
+    for (j, forward) in forwards.iter_mut().enumerate() {
+        if !forward.is_finite() {
+            *forward = interp_clamped(times[j], &known_times, &log_forwards).exp();
+            sources[j] = if times[j] < first || times[j] > last {
+                CarrySource::FlatExtrapolation
+            } else {
+                CarrySource::Interpolated
+            };
+        }
+    }
+    Ok(())
+}
+
+// Carry queries and snapshot validation share the same prepaid forward
+// on either side of an inferred dividend.
+pub(crate) fn smooth_log_ratio(left: f64, right: f64, spot: f64, weight: f64) -> f64 {
+    (1. - weight) * log_ratio(left, spot) + weight * log_ratio(right, spot)
+}
+
+pub(crate) fn dividend_ratio(left: f64, right: f64, pv: f64) -> f64 {
+    // With the same continuous yield on both halves, the pre- and post-step
+    // values have product A_lo * A_hi and difference PV. Solve for the
+    // positive pre-step value and use its ratio to the smooth midpoint.
+    let midpoint = left.sqrt() * right.sqrt();
+    let half_pv = 0.5 * pv;
+    (half_pv.hypot(midpoint) + half_pv) / midpoint
+}
+
+/// Solve `(a * z).exp_m1() - ((a - 1) * z).exp_m1() = pv / M` for `z >= 0`,
+/// where `M = exp((1 - a) ln(left) + a ln(right))` and `a in (0, 1)`.
+pub(crate) fn off_midpoint_log_jump(left: f64, right: f64, pv: f64, a: f64) -> f64 {
+    if !(a > 0.0 && a < 1.0 && [left, right, pv].iter().all(|&x| x > 0.0 && x.is_finite())) {
+        return f64::NAN;
+    }
+    let target = monotone_lerp(log_ratio(pv, left), log_ratio(pv, right), a).exp();
+    if !target.is_finite() || target < 0.0 {
+        return f64::NAN;
+    }
+    if target == 0.0 {
+        return 0.0;
+    }
+    let u1 = target.ln_1p() / a;
+    let mut hi = if target < 1.0 {
+        u1.min(-(-target).ln_1p())
+    } else {
+        u1
+    };
+    if !hi.is_finite() || hi <= 0.0 {
+        return f64::NAN;
+    }
+    let eval = |z: f64| (a * z).exp_m1() - ((a - 1.0) * z).exp_m1() - target;
+    while eval(hi) < 0.0 {
+        hi *= 2.0;
+        if !hi.is_finite() {
+            return f64::NAN;
+        }
+    }
+    let mut lo = 0.0_f64;
+    let mut z = lo.midpoint(hi);
+    for iter in 0..96 {
+        let val = eval(z);
+        if val == 0.0 {
+            return z;
+        }
+        if val < 0.0 {
+            lo = z;
+        } else {
+            hi = z;
+        }
+        let mid = lo.midpoint(hi);
+        if mid == lo || mid == hi {
+            return mid;
+        }
+        if iter < 32 || iter % 2 == 0 {
+            let deriv = a * (a * z).exp() + (1.0 - a) * ((a - 1.0) * z).exp();
+            let cand = z - val / deriv;
+            if cand > lo && cand < hi && cand.is_finite() {
+                if (cand - z).abs() <= 4.0 * f64::EPSILON * cand {
+                    return cand;
+                }
+                z = cand;
+                continue;
+            }
+        }
+        z = mid;
+    }
+    z
+}
+
 #[cfg(test)]
 impl Surface {
     /// Use a real carry curve and delivery calendar with controlled spline
@@ -405,7 +537,7 @@ impl Surface {
         curves: Vec<CallSpline>,
         solver_tol: f64,
     ) -> Self {
-        use crate::carry::estimate_carry;
+        use crate::parity::estimate_carry;
 
         let input = chain.prepare().unwrap();
         let carry = estimate_carry(&input, &Default::default()).unwrap();

@@ -20,12 +20,12 @@ use std::sync::OnceLock;
 
 use exn::bail;
 
-use crate::carry::curve::CarryCurve;
-use crate::chain::DeliveryPair;
-use crate::chain::OptionKind;
-use crate::chain::PreparedChain;
-use crate::prices::ContractPrice;
-use crate::prices::NormalizedCall;
+use crate::ir::carry::CarryCurve;
+use crate::ir::chain::DeliveryPair;
+use crate::ir::chain::PreparedChain;
+use crate::ir::contract::OptionKind;
+use crate::ir::prices::ContractPrice;
+use crate::ir::prices::NormalizedCall;
 use crate::pricing::american::ExerciseTree;
 use crate::pricing::american::TerminalPrices;
 use crate::pricing::american::TreeMarket;
@@ -647,7 +647,7 @@ impl AmericanCalendarCheck {
 
 #[cfg(test)]
 mod tests {
-    use crate::chain::OptionKind::Call;
+    use crate::ir::contract::OptionKind::Call;
     use crate::pricing::black::black_price;
     use crate::pricing::calendar::calendar_step;
 
