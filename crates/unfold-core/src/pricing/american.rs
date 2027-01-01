@@ -155,6 +155,10 @@ impl ExerciseTree {
         .prepare()
     }
 
+    pub(crate) fn exercise_floor(&self, kind: OptionKind, strike: f64) -> f64 {
+        self.floor.value(kind, strike)
+    }
+
     pub(crate) fn exercise_premium(&self, kind: OptionKind, strike: f64, sigma: f64) -> f64 {
         self.price(kind, strike, sigma).premium().value()
     }
@@ -310,7 +314,7 @@ impl TerminalTree {
 
 /// Strike-independent data for one expiry and one choice of tree size.
 pub(crate) struct ExerciseTree {
-    pub(crate) floor: ExerciseFloor,
+    floor: ExerciseFloor,
     forward: f64,
     maturity: f64,
     discount: f64,
@@ -319,14 +323,23 @@ pub(crate) struct ExerciseTree {
     lattice: Option<Lattice>,
 }
 
+/// Reuse the same exercise dates across quotes without building a lattice.
+pub(crate) fn exercise_floor_for_expiry(
+    carry: &Carry,
+    j: usize,
+) -> impl Fn(OptionKind, f64) -> f64 {
+    let floor = ExerciseFloor::new(carry, j);
+    move |kind, strike| floor.value(kind, strike)
+}
+
 /// Exercise today or at any earlier listed maturity, independent of volatility.
-pub(crate) struct ExerciseFloor {
+struct ExerciseFloor {
     underlying: f64,
     earlier: Vec<(f64, f64)>,
 }
 
 impl ExerciseFloor {
-    pub(crate) fn new(carry: &Carry, j: usize) -> Self {
+    fn new(carry: &Carry, j: usize) -> Self {
         if carry.spec.is_futures() {
             let group = carry.calendar.group_of(j);
             if !carry.shares_futures_tree(group) {
@@ -357,6 +370,27 @@ impl ExerciseFloor {
             underlying,
             earlier: Vec::new(),
         }
+    }
+
+    // A variance-spaced tree can skip an earlier maturity where carry
+    // changes direction. Exercising only on that date is admissible.
+    // Convexity bounds its discounted payoff from below even without
+    // knowing the distribution at that date.
+    fn value(&self, kind: OptionKind, strike: f64) -> f64 {
+        self.maximum(kind, strike).0
+    }
+
+    fn maximum(&self, kind: OptionKind, strike: f64) -> (f64, Option<usize>) {
+        let mut value = kind.intrinsic(self.underlying, strike);
+        let mut source = None;
+        for (i, &(forward, discount)) in self.earlier.iter().enumerate() {
+            let exercise = discount * kind.intrinsic(forward, strike);
+            if exercise > value {
+                value = exercise;
+                source = Some(i);
+            }
+        }
+        (value, source)
     }
 }
 

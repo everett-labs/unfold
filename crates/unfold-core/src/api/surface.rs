@@ -210,7 +210,7 @@ impl Surface {
 
 impl From<&Surface> for SurfaceSnapshot {
     fn from(surface: &Surface) -> Self {
-        SurfaceSnapshot::export(surface.view().data, surface.default_min_tree_steps)
+        SurfaceSnapshot::export(**surface.view(), surface.default_min_tree_steps)
     }
 }
 

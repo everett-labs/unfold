@@ -300,16 +300,8 @@ fn nested_pruning_checks_tiny_undeclared_payment_even_without_selection_noise() 
     let bounds = times.map(|t| cfg.discount_bounds(chain.spec, t, false));
     let d: Vec<f64> = times.iter().map(|&t| (-0.05 * t).exp()).collect();
     let f: Vec<f64> = d.iter().map(|&dj| 100. / dj).collect();
-    let seed = Seed {
-        anchor: SpotAnchor::Anchored,
-        base: trial_carry(raw, chain, 100. + tiny, f, d, vec![tiny, 0., 0.])?,
-        plateau: false,
-        plateau_expiries: vec![false; 3],
-        allowed: vec![true, false, false],
-        endogenous_allowed: vec![true, false, false],
-        selection_noise: vec![0.; 3],
-        continuous: false,
-    };
+    let base = trial_carry(raw, chain, 100. + tiny, f, d, vec![tiny, 0., 0.])?;
+    let seed = Seed::anchored_with_payment(base, 0);
     let selection = [ResolvedQuoteSelection::All; 3];
     let driver = Driver::new(chain, &cfg, &selection, &seed, &bounds, None)?;
     let selected = Accepted {
@@ -421,23 +413,15 @@ fn debias_recertifies_after_removing_a_spurious_payment() -> Result<()> {
     let selection = [ResolvedQuoteSelection::All; 3];
     // Start debiasing with stale support on a flat book. Weak selection
     // can already discard the payment, so supply it explicitly.
-    let seed = Seed {
-        anchor: SpotAnchor::Anchored,
-        base: trial_carry(
-            raw,
-            chain,
-            100.,
-            vec![100.; 3],
-            vec![1.; 3],
-            vec![0., 0.2, 0.],
-        )?,
-        plateau: false,
-        plateau_expiries: vec![false; 3],
-        allowed: vec![false, true, false],
-        endogenous_allowed: vec![false, true, false],
-        selection_noise: vec![0.; 3],
-        continuous: false,
-    };
+    let base = trial_carry(
+        raw,
+        chain,
+        100.,
+        vec![100.; 3],
+        vec![1.; 3],
+        vec![0., 0.2, 0.],
+    )?;
+    let seed = Seed::anchored_with_payment(base, 1);
     let run = |cfg: &AmericanFitConfig, recertify: bool| -> Result<_> {
         let driver = Driver::new(chain, cfg, &selection, &seed, &bounds, None)?;
         let mut cuts = vec![];

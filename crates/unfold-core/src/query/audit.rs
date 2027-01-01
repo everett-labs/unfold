@@ -220,8 +220,7 @@ pub(crate) fn audit_surface_ref(
     .then(|| {
         let tick = chain.map_or(0.0, PreparedChain::min_tick);
         let tolerance = CalendarPricers::surface_tolerance(surface.carry, tick, american_tol);
-        check_american_calendar(surface.pricing, chain, tolerance, cache)
-            .map(AmericanCalendarAudit::from)
+        check_american_calendar(*surface, chain, tolerance, cache).map(AmericanCalendarAudit::from)
     })
     .transpose()?;
 
@@ -294,20 +293,17 @@ pub(crate) fn validate_restored(surface: QuerySurface<'_>) -> Result<()> {
     }
     for group in surface.carry.calendar.groups() {
         let indices = group.expiries();
-        let clock = increasing_atm_variances(surface.data, indices.iter().copied());
+        let clock = increasing_atm_variances(**surface, indices.iter().copied());
         if !clock.iter().all(|v| v.is_finite())
             || !clock.windows(2).all(|p| p[0] < p[1])
-            || (indices.len() > 1 && variance_clock(surface.data, indices, &clock).is_none())
+            || (indices.len() > 1 && variance_clock(**surface, indices, &clock).is_none())
         {
             exn::bail!(UnfoldError::invalid_input("invalid variance clock"));
         }
     }
     if surface.spec.is_american() {
         for group in surface.carry.calendar.groups() {
-            let clock = surface.pricing.tree_clock_for(group.id());
-            if !clock.variances.iter().all(|v| v.is_finite())
-                || !clock.variances.windows(2).all(|p| p[0] < p[1])
-            {
+            if !surface.tree_clock_for(group.id()).is_strictly_increasing() {
                 exn::bail!(UnfoldError::invalid_input("invalid tree variance clock"));
             }
         }

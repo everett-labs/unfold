@@ -1178,8 +1178,19 @@ impl Trust {
             .ok_or_else(|| exn::Exn::new(UnfoldError::solver_failure("no feasible trial accepted")))
     }
 
+    fn restart_scaled(&mut self) {
+        self.scaled = true;
+        self.damping = 0.001;
+        self.floor = Self::NORMAL_FLOOR;
+        self.rejected = 0;
+    }
+
+    fn raise_floor(&mut self, floor: f64) {
+        self.floor = self.floor.max(floor);
+    }
+
     fn restore_floor(&mut self) {
-        self.floor = self.floor.max(Self::NORMAL_FLOOR);
+        self.raise_floor(Self::NORMAL_FLOOR);
         self.damping = self.damping.max(self.floor);
     }
 
@@ -1236,7 +1247,7 @@ impl Trust {
         } else {
             self.rejected += 1;
             if self.rejected >= 2 {
-                self.floor = self.floor.max(self.damping * 2.);
+                self.raise_floor(self.damping * 2.);
             }
             self.dampen();
         }

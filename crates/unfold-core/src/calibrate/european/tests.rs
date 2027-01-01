@@ -316,6 +316,7 @@ fn slightly_inverted_anchor() -> crate::Result<Surface> {
     for piece in &mut second.pieces {
         piece[0] -= 1e-12;
     }
+    let (data, steps) = fit.into_test_fit();
     Ok(Surface::from_test_fit(
         FittedSurface::new(
             SplineSolution {
@@ -327,12 +328,12 @@ fn slightly_inverted_anchor() -> crate::Result<Surface> {
                     })
                     .into(),
             },
-            fit.view().carry.clone(),
-            fit.spec(),
-            fit.view().quote_selection.to_vec(),
+            data.carry,
+            data.spec,
+            data.quote_selection,
             1e-10,
         ),
-        fit.view().pricing.min_tree_steps,
+        steps,
     ))
 }
 
@@ -786,10 +787,7 @@ fn shifting_tree_variance_preserves_spline_prices() {
     let surface = Surface::from_test_curves(&chain, curves, 1e-9);
     let (data, steps) = surface.into_test_fit();
     let surface = Candidate::from_fit(data, steps);
-    let group = surface.carry().calendar.group_of(2).id();
-    let mut expected = surface.pricing().tree_clock_for(group).variances.clone();
-    surface.pricing().assert_spot_schedule(2, &expected);
-    expected[2] += 0.005;
+    let expected = surface.pricing().expected_spot_shift(2, 1, 0.005);
     let call = normalized_call_from_w(1., expected[2]);
     let shifted = surface.shift_clock(1, NormalizedCall::new(call));
     shifted.pricing().assert_spot_schedule(2, &expected);

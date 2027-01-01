@@ -37,7 +37,7 @@ pub(crate) struct PricerView<'a> {
 
 impl ExpiryView<'_> {
     pub(super) fn normalized_price(self, kind: OptionKind, Ratio(x): Ratio) -> f64 {
-        ContractPricer::normalized_price_at_ratio(self.surface.data, self.index, kind, x)
+        ContractPricer::normalized_price_at_ratio(**self.surface, self.index, kind, x)
     }
 }
 
@@ -46,7 +46,7 @@ impl<'a> PricerView<'a> {
         Self {
             expiry,
             coordinate: Coordinate::Price,
-            inner: ContractPricer::new(expiry.surface.pricing, expiry.index),
+            inner: ContractPricer::new(*expiry.surface, expiry.index),
         }
     }
 

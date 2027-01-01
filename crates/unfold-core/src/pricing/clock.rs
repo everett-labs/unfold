@@ -32,10 +32,15 @@ use crate::support::numerics::median;
 #[derive(Debug, Clone, Default)]
 pub(crate) struct TreeClock {
     times: Vec<f64>,
-    pub(crate) variances: Vec<f64>,
+    pub(super) variances: Vec<f64>,
 }
 
 impl TreeClock {
+    pub(crate) fn is_strictly_increasing(&self) -> bool {
+        self.variances.iter().all(|v| v.is_finite())
+            && self.variances.windows(2).all(|p| p[0] < p[1])
+    }
+
     /// Bound the spot variance rate relative to the median annualized variance.
     fn bound_spot_rates(&mut self) {
         let mut rates: Vec<_> = self.variances[1..]
@@ -87,10 +92,10 @@ impl TreeClocks {
 /// Borrow the fitted values and their clocks together for a pricing pass.
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct PricingSurface<'a> {
-    pub(crate) data: SurfaceRef<'a>,
-    pub(crate) clocks: &'a TreeClocks,
-    pub(crate) mode: ExerciseGridMode,
-    pub(crate) min_tree_steps: usize,
+    data: SurfaceRef<'a>,
+    clocks: &'a TreeClocks,
+    pub(super) mode: ExerciseGridMode,
+    pub(super) min_tree_steps: usize,
 }
 
 impl<'a> Deref for PricingSurface<'a> {
@@ -101,6 +106,20 @@ impl<'a> Deref for PricingSurface<'a> {
 }
 
 impl<'a> PricingSurface<'a> {
+    pub(crate) fn new(
+        data: SurfaceRef<'a>,
+        clocks: &'a TreeClocks,
+        mode: ExerciseGridMode,
+        min_tree_steps: usize,
+    ) -> Self {
+        Self {
+            data,
+            clocks,
+            mode,
+            min_tree_steps,
+        }
+    }
+
     pub(crate) fn tree_clock_for(&self, id: DeliveryGroupId) -> &'a TreeClock {
         let group = self.carry.calendar.group(id);
         self.clocks.0[id.index()].get_or_init(|| tree_clock(self.data, group, None))
@@ -135,21 +154,32 @@ impl<'a> PricingSurface<'a> {
 /// Previous fit with its delivery-specific interpolation clocks.
 #[derive(Clone, Copy)]
 pub(crate) struct Anchor<'a> {
-    pub(crate) data: SurfaceRef<'a>,
-    pub(crate) clocks: &'a [OnceLock<Option<Pchip>>],
+    data: SurfaceRef<'a>,
+    clocks: &'a [OnceLock<Option<Pchip>>],
 }
 
-impl Anchor<'_> {
+impl<'a> Deref for Anchor<'a> {
+    type Target = SurfaceRef<'a>;
+    fn deref(&self) -> &Self::Target {
+        &self.data
+    }
+}
+
+impl<'a> Anchor<'a> {
+    pub(crate) fn new(data: SurfaceRef<'a>, clocks: &'a [OnceLock<Option<Pchip>>]) -> Self {
+        Self { data, clocks }
+    }
+
     pub(crate) fn variance_weight(&self, id: DeliveryGroupId, lo: usize, hi: usize, t: f64) -> f64 {
-        let group = self.data.carry.calendar.group(id).expiries();
+        let group = self.carry.calendar.group(id).expiries();
         debug_assert!(lo < hi && hi < group.len());
         let Some(clock) = self.clocks[id.index()].get_or_init(|| {
             let variances = increasing_atm_variances(self.data, group.iter().copied());
             variance_clock(self.data, group, &variances)
         }) else {
             // Extreme spacings can overflow the cubic slopes.
-            let t0 = self.data.maturities()[group[lo]];
-            let t1 = self.data.maturities()[group[hi]];
+            let t0 = self.maturities()[group[lo]];
+            let t1 = self.maturities()[group[hi]];
             return ((t - t0) / (t1 - t0)).clamp(0.0, 1.0);
         };
         let start = clock.values()[lo];
@@ -157,6 +187,7 @@ impl Anchor<'_> {
         ((clock.eval(t) - start) / span).clamp(0.0, 1.0)
     }
 }
+
 #[inline]
 pub(crate) fn iv_at_ratio(surface: SurfaceRef<'_>, j: usize, x: f64) -> Option<f64> {
     usable_iv(
@@ -256,6 +287,14 @@ fn tree_clock(
 
 #[cfg(test)]
 impl PricingSurface<'_> {
+    pub(crate) fn expected_spot_shift(&self, j: usize, expiry: usize, delta: f64) -> Vec<f64> {
+        let group = self.carry.calendar.group_of(j).id();
+        let mut expected = self.tree_clock_for(group).variances.clone();
+        self.assert_spot_schedule(j, &expected);
+        expected[expiry + 1] += delta;
+        expected
+    }
+
     pub(crate) fn assert_spot_schedule(&self, j: usize, expected: &[f64]) {
         let (times, vars) = self.atm_var_schedule(j).unwrap();
         assert_eq!(times[0], 0.);

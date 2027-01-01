@@ -612,7 +612,8 @@ impl<'a> Driver<'a> {
             && summary.movement > 2. * history.prev_move;
         if reversal && trust.rejected == 0 && history.prev_move < 10. * tol {
             let floor = if large_chain { 0.0001 } else { 1e-6 };
-            trust.floor = trust.floor.max(2. * damping).max(floor);
+            trust.raise_floor(2. * damping);
+            trust.raise_floor(floor);
         }
         let mut dampen = reversal && history.prev_move >= 10. * tol;
         dampen |= accepted && !summary.bracketed && history.reversed && opposite;
@@ -639,7 +640,7 @@ impl<'a> Driver<'a> {
             && trial.residual < tol
             && trial.gradient >= tol * n.sqrt();
         if stalled {
-            trust.floor = trust.floor.max(2. * damping);
+            trust.raise_floor(2. * damping);
         }
         trust.consider(trial, tol, n);
         if opposite {
@@ -663,10 +664,7 @@ impl<'a> Driver<'a> {
             if !accepted && matches!(start, Start::Pilot) {
                 return StageStep::Break;
             }
-            trust.scaled = true;
-            trust.damping = 0.001;
-            trust.floor = Trust::NORMAL_FLOOR;
-            trust.rejected = 0;
+            trust.restart_scaled();
             history.prev_move = f64::INFINITY;
             history.best = f64::INFINITY;
         }

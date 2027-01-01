@@ -16,7 +16,6 @@
 //! analytic. Earlier intervals compare continuation with available exercise.
 
 use crate::contract::OptionKind;
-use crate::pricing::american::ExerciseFloor;
 use crate::pricing::american::ExercisePremium;
 use crate::pricing::american::ExerciseTree;
 use crate::pricing::american::grid::ExerciseEvent;
@@ -98,31 +97,8 @@ impl ExerciseTree {
         let american = self
             .earlier_exercises(kind, strike, sigma)
             .fold(american, |value, (_, exercise)| value.max(exercise))
-            .max(self.floor.value(kind, strike));
+            .max(self.exercise_floor(kind, strike));
         TreePrices { american, european }
-    }
-}
-
-impl ExerciseFloor {
-    // A variance-spaced tree can skip an earlier maturity where carry
-    // changes direction. Exercising only on that date is admissible.
-    // Convexity bounds its discounted payoff from below even without
-    // knowing the distribution at that date.
-    pub(crate) fn value(&self, kind: OptionKind, strike: f64) -> f64 {
-        self.maximum(kind, strike).0
-    }
-
-    pub(super) fn maximum(&self, kind: OptionKind, strike: f64) -> (f64, Option<usize>) {
-        let mut value = kind.intrinsic(self.underlying, strike);
-        let mut source = None;
-        for (i, &(forward, discount)) in self.earlier.iter().enumerate() {
-            let exercise = discount * kind.intrinsic(forward, strike);
-            if exercise > value {
-                value = exercise;
-                source = Some(i);
-            }
-        }
-        (value, source)
     }
 }
 
