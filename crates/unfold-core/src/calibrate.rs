@@ -32,10 +32,6 @@ pub use crate::calibrate::config::SplineConfig;
 pub(crate) use crate::calibrate::american::AmericanFit;
 pub(crate) use crate::calibrate::american::AmericanFitConfig;
 pub(crate) use crate::calibrate::american::AmericanSeed;
+pub(crate) use crate::calibrate::american::AmericanSolver;
 pub(crate) use crate::calibrate::american::CashPolicy;
-pub(crate) use crate::calibrate::american::fit as fit_american;
-pub(crate) use crate::calibrate::american::seed::supported_term;
 pub(crate) use crate::calibrate::probe::Probe;
-
-#[cfg(test)]
-pub(crate) use crate::calibrate::american::trial_carry;

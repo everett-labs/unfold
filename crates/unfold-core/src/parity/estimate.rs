@@ -20,12 +20,15 @@ use crate::ir::carry::Publication;
 use crate::ir::carry::linear_curve;
 use crate::ir::chain::PreparedChain;
 use crate::ir::contract::ContractSpec;
+use crate::ir::contract::QuoteSelection;
 use crate::parity::CarryConfig;
+use crate::parity::ScreenedCarry;
 use crate::parity::inverse::estimate as estimate_inverse;
 use crate::parity::joint::fit;
 use crate::parity::pairs::ForwardReference;
 use crate::parity::pairs::ParityData;
 use crate::parity::pairs::collect_with;
+use crate::parity::screen::screen_american;
 use crate::support::error::Result;
 use crate::support::error::UnfoldError;
 
@@ -38,9 +41,27 @@ pub(super) fn futures_discount_prior(spec: ContractSpec, t: f64) -> f64 {
     }
 }
 
-/// Estimate carry from raw quotes, seeding the direct fit for American contracts.
-pub(crate) fn estimate(chain: &PreparedChain<'_>, cfg: &CarryConfig) -> Result<Carry> {
-    estimate_with(chain, cfg, false).map(|(curve, _)| curve)
+pub(crate) struct ParitySolver<'a> {
+    cfg: &'a CarryConfig,
+}
+
+impl<'a> ParitySolver<'a> {
+    pub(crate) fn new(cfg: &'a CarryConfig) -> Self {
+        Self { cfg }
+    }
+
+    /// Estimate carry from raw quotes, seeding the direct fit for American contracts.
+    pub(crate) fn estimate(&self, chain: &PreparedChain<'_>) -> Result<Carry> {
+        estimate_with(chain, self.cfg, false).map(|(curve, _)| curve)
+    }
+
+    pub(crate) fn screen_american<'chain>(
+        &self,
+        chain: &'chain PreparedChain<'chain>,
+        quote_selection: QuoteSelection,
+    ) -> Result<ScreenedCarry<'chain>> {
+        screen_american(chain, self.cfg, quote_selection)
+    }
 }
 
 /// Seed each American futures delivery independently. The direct fit
@@ -77,7 +98,7 @@ pub(super) fn american_seed_with_plateaus(
             }
             continue;
         }
-        let seed = estimate(&chain.delivery_block(group), cfg)?;
+        let seed = ParitySolver::new(cfg).estimate(&chain.delivery_block(group))?;
         for (i, &j) in indices.iter().enumerate() {
             slots[j] = Some((seed.f[i], seed.d[i], seed.a[i], seed.sources()[i]));
         }
@@ -212,7 +233,7 @@ mod tests {
     use crate::OptionChain;
     use crate::PremiumStyle::Upfront;
     use crate::Quote;
-    use crate::calibrate::trial_carry;
+    use crate::calibrate::AmericanSolver;
     use crate::ir::carry::carry_caps;
     use crate::pricing::american::tree_dividends;
     use crate::pricing::american::tree_schedule;
@@ -241,7 +262,7 @@ mod tests {
         let check = |seed: &Carry, books: &[ExpiryQuotes]| -> Result<()> {
             for indices in [[0, 2], [1, 3]] {
                 let input = OptionChain::new(spec, 0.01, indices.map(|j| books[j].clone()).into());
-                let reference = estimate(&input.prepare()?, &cfg)?;
+                let reference = ParitySolver::new(&cfg).estimate(&input.prepare()?)?;
                 for (i, j) in indices.into_iter().enumerate() {
                     assert_eq!(point_at(seed, j), point_at(&reference, i));
                     assert_eq!(seed.sources()[j], reference.sources()[i]);
@@ -289,11 +310,11 @@ mod tests {
             assert_abs_diff_eq!(prepaid_cap, prepaid, epsilon = 1e-12);
             assert_abs_diff_eq!(dividend_cap, dividend, epsilon = 1e-12);
         }
-        let carry = estimate(&chain, &cfg)?;
+        let carry = ParitySolver::new(&cfg).estimate(&chain)?;
         let d = plateau.discount;
         let pv = plateau.dividend_pv;
         let forwards = vec![100., 98. / d, 98. / d];
-        let trial = trial_carry(
+        let trial = AmericanSolver::trial_carry(
             &carry,
             &chain,
             100.,
@@ -316,9 +337,9 @@ mod tests {
         input.spot_ref = Some(100.);
         input.declared_dividends = vec![crate::DeclaredDividend::date_only(0.4)];
         let chain = input.prepare()?;
-        let seed = estimate(&chain, &CarryConfig::default())?;
+        let seed = ParitySolver::new(&CarryConfig::default()).estimate(&chain)?;
         let trial = |scale| {
-            trial_carry(
+            AmericanSolver::trial_carry(
                 &seed,
                 &chain,
                 100. * scale,
@@ -364,7 +385,7 @@ mod tests {
         }
 
         // The final prepaid is finite even though its ratio to spot overflows.
-        let extreme = trial_carry(
+        let extreme = AmericanSolver::trial_carry(
             &seed,
             &chain,
             0.25,
@@ -382,7 +403,7 @@ mod tests {
         }
 
         for spot in [2., 2_f64.powi(-30)] {
-            let flat = trial_carry(
+            let flat = AmericanSolver::trial_carry(
                 &seed,
                 &chain,
                 spot,

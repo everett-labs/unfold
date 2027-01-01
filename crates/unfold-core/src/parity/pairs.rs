@@ -1412,7 +1412,7 @@ mod tests {
     use crate::PremiumStyle::Upfront;
     use crate::Quote;
     use crate::parity::CarryConfig;
-    use crate::parity::estimate;
+    use crate::parity::ParitySolver;
     use crate::parity::estimate::plateaus;
     use crate::parity::pairs::near_forward;
 
@@ -1439,7 +1439,7 @@ mod tests {
             allow_negative_rates: true,
             ..CarryConfig::default()
         };
-        let carry = estimate(&chain.prepare()?, &cfg)?;
+        let carry = ParitySolver::new(&cfg).estimate(&chain.prepare()?)?;
         for (&f, source) in carry.forwards().iter().zip(carry.sources()) {
             assert!(abs_diff_eq!(f, 100.0, epsilon = 1e-6), "{carry:?}");
             assert!(matches!(source, CarrySource::JointFit { .. }));
@@ -1461,10 +1461,10 @@ mod tests {
         let spec = ContractSpec::linear_futures(European, FuturesStyle);
         let mut chain = OptionChain::new(spec, 0.01, vec![expiry]);
         let cfg = CarryConfig::default();
-        let result = estimate(&chain.prepare()?, &cfg);
+        let result = ParitySolver::new(&cfg).estimate(&chain.prepare()?);
         assert!(matches!(result, Err(e) if e.kind() == ErrorKind::InsufficientQuotes));
         chain.spot_ref = Some(101.0);
-        let carry = estimate(&chain.prepare()?, &cfg)?;
+        let carry = ParitySolver::new(&cfg).estimate(&chain.prepare()?)?;
         assert_eq!(carry.sources(), &[CarrySource::SpotReference]);
         assert_eq!(carry.forwards(), &[101.0]);
         Ok(())

@@ -13,9 +13,6 @@
 // limitations under the License.
 
 use crate::book::Parity;
-use crate::book::line;
-use crate::book::parity;
-use crate::book::selected_rows;
 use crate::calibrate::american::AmericanFitConfig;
 use crate::calibrate::american::AmericanSeed;
 use crate::calibrate::american::CashPolicy;
@@ -63,7 +60,7 @@ impl Seed {
     }
 }
 
-pub(crate) fn supported_term(chain: &PreparedChain<'_>, base: &Carry) -> bool {
+pub(super) fn supported_term(chain: &PreparedChain<'_>, base: &Carry) -> bool {
     let n = base.f.len();
     base.dividends.is_some()
         && n >= 4
@@ -126,9 +123,11 @@ pub(super) fn spot_seed(
 ) -> Result<Seed> {
     let raw = seed.carry;
     let n = raw.f.len();
-    let selected = selected_rows(chain, &raw.f, cfg.quote_selection);
+    let selected = chain.selected_rows(&raw.f, cfg.quote_selection);
     let tick = selected_min_tick(chain, &selected);
-    let books = (0..n).map(|j| parity(chain, j)).collect::<Vec<_>>();
+    let books = (0..n)
+        .map(|j| Parity::collect(chain, j))
+        .collect::<Vec<_>>();
     let (pilot, support, anchor) = crossings(chain, raw, cfg, &books, tick)?;
     if cash_policy == CashPolicy::NoPayments {
         let mut forwards = pilot.f;
@@ -378,7 +377,7 @@ fn crossing(points: &[Parity], fallback: f64, zero_cross: bool) -> Option<(f64, 
         |p| p.pair.strike,
     );
     let near = &candidates[..count];
-    let (line_centre, raw_slope, _) = line(near, fallback);
+    let (line_centre, raw_slope, _) = Parity::line(near, fallback);
     let f = if zero_cross {
         let slope = raw_slope.clamp(-0.3, 0.3);
         let mut implied = near
@@ -742,7 +741,7 @@ fn local_crossing(points: &[Parity], f: f64) -> Option<(f64, f64)> {
     if near.len() < 3 {
         return None;
     }
-    let (centre, slope, scatter) = line(&near, f);
+    let (centre, slope, scatter) = Parity::line(&near, f);
     near.retain(|p| {
         let dx = p.pair.strike - f;
         (p.y - centre - slope * dx).abs() <= p.width.hypot(2. * p.tick).hypot(3. * scatter)
@@ -756,7 +755,7 @@ fn local_crossing(points: &[Parity], f: f64) -> Option<(f64, f64)> {
     if sides.contains(&0) || near.len() < 3 || !supported(points, f) {
         return None;
     }
-    let (centre, slope, scatter) = line(&near, f);
+    let (centre, slope, scatter) = Parity::line(&near, f);
     let price = f + (centre - f) / (1. - slope);
     let error = median(
         &mut near
@@ -1312,11 +1311,12 @@ mod tests {
     use super::*;
     use crate::DeclaredDividend;
     use crate::RatePoint;
-    use crate::calibrate::american::fit;
+    use crate::calibrate::american::AmericanSolver;
     use crate::calibrate::american::tests::spot::chain_at_rate;
-    use crate::engine::american_seed;
+    use crate::engine::FitConfig;
+    use crate::engine::Pipeline;
     use crate::ir::contract::ResolvedQuoteSelection;
-    use crate::parity::screen_american;
+    use crate::parity::ParitySolver;
     use crate::unfold;
 
     #[test]
@@ -1332,9 +1332,12 @@ mod tests {
     }
 
     fn joint_seed(input: &crate::OptionChain) -> Result<Seed> {
-        let cfg = AmericanFitConfig::default();
+        let config = FitConfig::default();
+        let pipeline = Pipeline::new(&config);
+        let cfg = pipeline.american_config();
         let listed = input.prepare()?;
-        let screened = screen_american(&listed, &cfg.carry_config(), cfg.quote_selection)?;
+        let screened =
+            ParitySolver::new(&cfg.carry_config()).screen_american(&listed, cfg.quote_selection)?;
         let bounds = screened
             .carry
             .times
@@ -1343,7 +1346,7 @@ mod tests {
             .collect::<Vec<_>>();
         spot_seed(
             &screened.working,
-            american_seed(&screened),
+            pipeline.american_seed(&screened),
             &cfg,
             &bounds,
             CashPolicy::Joint,
@@ -1364,13 +1367,10 @@ mod tests {
         let listed = input.prepare()?;
         let default_cfg = AmericanFitConfig::default();
         assert_eq!(
-            screen_american(
-                &listed,
-                &default_cfg.carry_config(),
-                default_cfg.quote_selection
-            )?
-            .working
-            .spot_ref,
+            ParitySolver::new(&default_cfg.carry_config())
+                .screen_american(&listed, default_cfg.quote_selection)?
+                .working
+                .spot_ref,
             input.spot_ref
         );
         let seed = joint_seed(&input)?;
@@ -1530,9 +1530,12 @@ mod tests {
         );
         input.spot_ref = Some(100.0);
 
-        let cfg = AmericanFitConfig::default();
+        let config = FitConfig::default();
+        let pipeline = Pipeline::new(&config);
+        let cfg = pipeline.american_config();
         let listed = input.prepare()?;
-        let screened = screen_american(&listed, &cfg.carry_config(), cfg.quote_selection)?;
+        let screened =
+            ParitySolver::new(&cfg.carry_config()).screen_american(&listed, cfg.quote_selection)?;
         let bounds = screened
             .carry
             .times
@@ -1543,7 +1546,7 @@ mod tests {
         // Control: Joint policy detects the early-exercise plateau and opens a cash window.
         let joint_seed = spot_seed(
             &screened.working,
-            american_seed(&screened),
+            pipeline.american_seed(&screened),
             &cfg,
             &bounds,
             CashPolicy::Joint,
@@ -1558,7 +1561,7 @@ mod tests {
         // and produce an audit-passing surface with zero dividends.
         let smooth_seed = spot_seed(
             &screened.working,
-            american_seed(&screened),
+            pipeline.american_seed(&screened),
             &cfg,
             &bounds,
             CashPolicy::NoPayments,
@@ -1570,11 +1573,10 @@ mod tests {
         assert_eq!(smooth_seed.base.dividend_pv_steps().unwrap(), &[0.; 3]);
 
         let selection = vec![ResolvedQuoteSelection::All; screened.working.expiries.len()];
-        let solved = fit(
+        let solved = AmericanSolver::new(&cfg).fit(
             &listed,
             &screened.working,
-            american_seed(&screened),
-            &cfg,
+            pipeline.american_seed(&screened),
             &selection,
             None,
             CashPolicy::NoPayments,

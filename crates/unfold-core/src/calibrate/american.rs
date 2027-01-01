@@ -12,7 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-pub(super) mod seed;
+mod seed;
 mod spot;
 mod step;
 mod weights;
@@ -20,10 +20,10 @@ mod weights;
 use exn::bail;
 
 use crate::book::Contrast;
-use crate::book::selected_rows;
 use crate::calibrate::AmericanConfig;
 use crate::calibrate::SplineConfig;
 use crate::calibrate::american::seed::SpotAnchor;
+use crate::calibrate::american::seed::supported_term;
 use crate::calibrate::american::spot::fit as spot_fit;
 use crate::calibrate::american::step::DividendPrior;
 use crate::calibrate::american::step::Extrapolated;
@@ -162,6 +162,88 @@ pub(crate) struct AmericanFit {
     pub(crate) passes: usize,
 }
 
+pub(crate) struct AmericanSolver<'a> {
+    cfg: &'a AmericanFitConfig,
+}
+
+impl<'a> AmericanSolver<'a> {
+    pub(crate) fn new(cfg: &'a AmericanFitConfig) -> Self {
+        Self { cfg }
+    }
+
+    pub(crate) fn fit(
+        &self,
+        listed: &PreparedChain<'_>,
+        chain: &PreparedChain<'_>,
+        seed: AmericanSeed<'_>,
+        selection: &[ResolvedQuoteSelection],
+        anchor: Option<Anchor<'_>>,
+        cash_policy: CashPolicy,
+    ) -> Result<AmericanFit> {
+        let cfg = self.cfg;
+        validate_trace(cfg.american.min_tree_steps)?;
+        let raw = seed.carry;
+        let mut bounds = chain
+            .expiries
+            .iter()
+            .map(|e| cfg.discount_bounds(chain.spec, e.maturity, e.public_forward.is_some()))
+            .collect::<Vec<_>>();
+        if !cfg.allow_negative_rates {
+            propagate_bounds(&mut bounds);
+        }
+
+        if !chain.spec.is_futures() {
+            let (fit, passes) =
+                spot_fit(chain, seed, cfg, selection, &bounds, anchor, cash_policy)?;
+            return Ok(fit.into_american_fit(listed, passes));
+        }
+
+        let groups = chain.calendar.groups();
+        let calendar_limit = CalendarLimit::for_futures(chain, raw, &cfg.spline);
+        if groups.len() == 1 {
+            let fixed_curve_shift = chain
+                .rate_curve
+                .as_ref()
+                .filter(|_| {
+                    !groups[0]
+                        .expiries()
+                        .iter()
+                        .any(|&j| expiry_rate_info(chain, j, raw.d[j]) > RATE_INFO_THRESHOLD)
+                })
+                .map(|_| 0.0);
+            let probe = Probe::fit(chain, raw, cfg.quote_selection, &cfg.spline, selection)?;
+            let options = BlockOptions {
+                fixed_curve_shift,
+                calendar_limit,
+                anchor,
+            };
+            let (fit, passes) =
+                FuturesBlock::new(probe, cfg, selection, bounds, options)?.solve()?;
+            return Ok(fit.into_american_fit(listed, passes));
+        }
+
+        let mut solver = DeliverySolver {
+            listed,
+            chain,
+            raw,
+            cfg,
+            selection,
+            anchor,
+            initial_bounds: &bounds,
+            bounds: bounds.clone(),
+            calendar_limit,
+            deliveries: Vec::with_capacity(groups.len()),
+        };
+        solver.solve_all()?;
+        solver.recertify_calendar()?;
+        solver.into_fit()
+    }
+
+    pub(crate) fn supported_term(chain: &PreparedChain<'_>, base: &Carry) -> bool {
+        supported_term(chain, base)
+    }
+}
+
 // A nonincreasing curve must satisfy every earlier upper and later lower bound.
 pub(super) fn propagate_bounds(bounds: &mut [(f64, f64)]) {
     for i in 1..bounds.len() {
@@ -171,71 +253,6 @@ pub(super) fn propagate_bounds(bounds: &mut [(f64, f64)]) {
     for i in (1..bounds.len()).rev() {
         bounds[i - 1].0 = bounds[i - 1].0.max(bounds[i].0);
     }
-}
-
-pub(crate) fn fit(
-    listed: &PreparedChain<'_>,
-    chain: &PreparedChain<'_>,
-    seed: AmericanSeed<'_>,
-    cfg: &AmericanFitConfig,
-    selection: &[ResolvedQuoteSelection],
-    anchor: Option<Anchor<'_>>,
-    cash_policy: CashPolicy,
-) -> Result<AmericanFit> {
-    validate_trace(cfg.american.min_tree_steps)?;
-    let raw = seed.carry;
-    let mut bounds = chain
-        .expiries
-        .iter()
-        .map(|e| cfg.discount_bounds(chain.spec, e.maturity, e.public_forward.is_some()))
-        .collect::<Vec<_>>();
-    if !cfg.allow_negative_rates {
-        propagate_bounds(&mut bounds);
-    }
-
-    if !chain.spec.is_futures() {
-        let (fit, passes) = spot_fit(chain, seed, cfg, selection, &bounds, anchor, cash_policy)?;
-        return Ok(fit.into_american_fit(listed, passes));
-    }
-
-    let groups = chain.calendar.groups();
-    let calendar_limit = CalendarLimit::for_futures(chain, raw, &cfg.spline);
-    if groups.len() == 1 {
-        let fixed_curve_shift = chain
-            .rate_curve
-            .as_ref()
-            .filter(|_| {
-                !groups[0]
-                    .expiries()
-                    .iter()
-                    .any(|&j| expiry_rate_info(chain, j, raw.d[j]) > RATE_INFO_THRESHOLD)
-            })
-            .map(|_| 0.0);
-        let probe = Probe::fit(chain, raw, cfg.quote_selection, &cfg.spline, selection)?;
-        let options = BlockOptions {
-            fixed_curve_shift,
-            calendar_limit,
-            anchor,
-        };
-        let (fit, passes) = FuturesBlock::new(probe, cfg, selection, bounds, options)?.solve()?;
-        return Ok(fit.into_american_fit(listed, passes));
-    }
-
-    let mut solver = DeliverySolver {
-        listed,
-        chain,
-        raw,
-        cfg,
-        selection,
-        anchor,
-        initial_bounds: &bounds,
-        bounds: bounds.clone(),
-        calendar_limit,
-        deliveries: Vec::with_capacity(groups.len()),
-    };
-    solver.solve_all()?;
-    solver.recertify_calendar()?;
-    solver.into_fit()
 }
 
 // Apply an optional parallel shift to a legal-bounds-clamped external zero rate.
@@ -250,7 +267,7 @@ pub(super) fn shifted_curve_rate(
     (curve.zero_rate(t).clamp(min_r, max_r) + shift).clamp(min_r, max_r)
 }
 
-pub(crate) fn trial_carry(
+fn trial_carry(
     carry: &Carry,
     chain: &PreparedChain<'_>,
     spot: f64,
@@ -736,7 +753,7 @@ impl<'a> FuturesBlock<'a> {
             options.fixed_curve_shift,
             &mut bounds,
         );
-        let selected = selected_rows(chain, &probe.carry.f, cfg.quote_selection);
+        let selected = chain.selected_rows(&probe.carry.f, cfg.quote_selection);
         let pilot = Candidate::new(
             probe.solution(),
             probe.carry.clone(),
@@ -1316,6 +1333,20 @@ fn dividend_changes(schedule: &DividendSchedule, old: &DividendSchedule, j: usiz
         schedule.cumulative[j] - old.cumulative[j],
         schedule.published[j] - old.published[j],
     ]
+}
+
+#[cfg(test)]
+impl AmericanSolver<'_> {
+    pub(crate) fn trial_carry(
+        carry: &Carry,
+        chain: &PreparedChain<'_>,
+        spot: f64,
+        f: Vec<f64>,
+        d: Vec<f64>,
+        steps: Vec<f64>,
+    ) -> Result<Carry> {
+        trial_carry(carry, chain, spot, f, d, steps)
+    }
 }
 
 #[cfg(test)]

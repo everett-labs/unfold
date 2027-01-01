@@ -22,22 +22,21 @@ use crate::ErrorKind::SolverFailure;
 use crate::ExpiryQuotes;
 use crate::OptionChain;
 use crate::Quote;
-use crate::book::selected_rows;
 use crate::calibrate::american::AmericanFit;
 use crate::calibrate::american::AmericanFitConfig;
+use crate::calibrate::american::AmericanSolver;
 use crate::calibrate::american::CalendarLimit;
 use crate::calibrate::american::CashPolicy;
 use crate::calibrate::american::CutStatus;
 use crate::calibrate::american::Trial;
 use crate::calibrate::american::Trust;
-use crate::calibrate::american::fit;
 use crate::calibrate::american::propagate_bounds;
 use crate::calibrate::probe::Probe;
 use crate::calibrate::qp::PredictorPolicy;
-use crate::engine::american_seed;
+use crate::engine::FitConfig;
+use crate::engine::Pipeline;
 use crate::parity::CarryConfig;
-use crate::parity::estimate;
-use crate::parity::screen_american;
+use crate::parity::ParitySolver;
 use crate::query::expiry::listed_expiry;
 use crate::support::error::SolverStatus;
 
@@ -247,7 +246,7 @@ fn spot_bounds_check_raw_and_snapped_cash() -> Result<()> {
             .collect(),
     );
     let prev_chain = prev_input.prepare()?;
-    let base = estimate(&prev_chain, &CarryConfig::default())?;
+    let base = ParitySolver::new(&CarryConfig::default()).estimate(&prev_chain)?;
     let at = trial_carry(
         &base,
         &prev_chain,
@@ -450,7 +449,7 @@ fn line_search_checks_repriced_gain_and_full_step_convergence() -> crate::Result
     input.expiries.truncate(1);
     let chain = input.prepare()?;
     let cfg = AmericanFitConfig::default();
-    let base = estimate(&chain, &cfg.carry_config())?;
+    let base = ParitySolver::new(&cfg.carry_config()).estimate(&chain)?;
     let selection = [ResolvedQuoteSelection::All];
     let probe = Probe::fit(&chain, &base, All, &cfg.spline, &selection)?;
     let steps = cfg.american.min_tree_steps;
@@ -581,7 +580,7 @@ fn single_comparable_delivery_tracks_the_trial_forward_on_both_sides_of_the_seed
     input.tick = 0.02;
     let chain = input.prepare()?;
     let cfg = AmericanFitConfig::default();
-    let base = estimate(&chain, &cfg.carry_config())?;
+    let base = ParitySolver::new(&cfg.carry_config()).estimate(&chain)?;
     let selection = [ResolvedQuoteSelection::All; 2];
     let probe = Probe::fit(
         &chain,
@@ -613,7 +612,9 @@ fn single_comparable_delivery_tracks_the_trial_forward_on_both_sides_of_the_seed
     other.public_forward = Some(25.);
     mixed.expiries.push(other);
     let mixed = mixed.prepare()?;
-    let seed = screen_american(&mixed, &cfg.carry_config(), crate::QuoteSelection::All)?.carry;
+    let seed = ParitySolver::new(&cfg.carry_config())
+        .screen_american(&mixed, crate::QuoteSelection::All)?
+        .carry;
     for (full, raw) in [(&chain, &base), (&mixed, &seed)] {
         step.calendar_limit = CalendarLimit::for_futures(full, raw, &cfg.spline);
         for forward in [95., 105.] {
@@ -644,7 +645,7 @@ fn futures_calendar_moves_both_legs_with_one_forward() -> crate::Result<()> {
     let spec = input.spec;
     let chain = input.prepare()?;
     let cfg = AmericanFitConfig::default();
-    let base = estimate(&chain, &cfg.carry_config())?;
+    let base = ParitySolver::new(&cfg.carry_config()).estimate(&chain)?;
     let carry = trial_carry(&base, &chain, base.s0, vec![100.; 2], vec![1.; 2], vec![])?;
     let selection = [ResolvedQuoteSelection::All; 2];
     let probe = Probe::fit(&chain, &carry, QuoteSelection::All, &cfg.spline, &selection)?;
@@ -829,9 +830,9 @@ fn check_step(case: StepCase) -> Result<()> {
     let chain = input.prepare()?;
     let mut cfg = AmericanFitConfig::default();
     cfg.spline.noise_floor_vp = 0.;
-    let carry = estimate(&chain, &cfg.carry_config())?;
+    let carry = ParitySolver::new(&cfg.carry_config()).estimate(&chain)?;
     let policy = QuoteSelection::OtmOnly;
-    let selected = selected_rows(&chain, &carry.f, policy);
+    let selected = chain.selected_rows(&carry.f, policy);
     let selection = [ResolvedQuoteSelection::OtmOnly];
     let probe = Probe::fit(&chain, &carry, policy, &cfg.spline, &selection)?;
     let tol = cfg.spline.solver_tol;
@@ -1107,11 +1108,11 @@ fn rate_prior_predicted_and_verified_merit_match_huber_deadband() -> Result<()> 
         let chain = input.prepare()?;
         let mut cfg = AmericanFitConfig::default();
         cfg.spline.noise_floor_vp = 0.;
-        let carry = estimate(&chain, &cfg.carry_config())?;
+        let carry = ParitySolver::new(&cfg.carry_config()).estimate(&chain)?;
         let at_d = times.iter().map(|&t| (-true_rate * t).exp()).collect();
         let at_carry = trial_carry(&carry, &chain, carry.s0, vec![100.; 4], at_d, vec![])?;
         let policy = QuoteSelection::OtmOnly;
-        let selected = selected_rows(&chain, &at_carry.f, policy);
+        let selected = chain.selected_rows(&at_carry.f, policy);
         let selection = vec![ResolvedQuoteSelection::OtmOnly; 4];
         let probe = Probe::fit(&chain, &at_carry, policy, &cfg.spline, &selection)?;
         let tol = cfg.spline.solver_tol;
@@ -1393,10 +1394,11 @@ fn single_expiry_funding_prior_freeze_preserves_potential_and_converges() -> Res
         quote_selection: QuoteSelection::OtmOnly,
         ..Default::default()
     };
-    let screened = screen_american(&chain, &cfg.carry_config(), cfg.quote_selection)?;
+    let screened =
+        ParitySolver::new(&cfg.carry_config()).screen_american(&chain, cfg.quote_selection)?;
     let book = &screened.working;
     let raw = &screened.carry;
-    let selected = selected_rows(book, &raw.f, cfg.quote_selection);
+    let selected = book.selected_rows(&raw.f, cfg.quote_selection);
     let selection = [ResolvedQuoteSelection::OtmOnly];
     let probe = Probe::fit(book, raw, cfg.quote_selection, &cfg.spline, &selection)?;
     let tol = cfg.spline.solver_tol;
@@ -1520,11 +1522,10 @@ fn single_expiry_funding_prior_freeze_preserves_potential_and_converges() -> Res
     // and passes audit without 2-cycling.
     let AmericanFit {
         surface, passes, ..
-    } = fit(
+    } = AmericanSolver::new(&cfg).fit(
         &chain,
         book,
-        american_seed(&screened),
-        &cfg,
+        Pipeline::new(&FitConfig::default()).american_seed(&screened),
         &selection,
         None,
         CashPolicy::Joint,

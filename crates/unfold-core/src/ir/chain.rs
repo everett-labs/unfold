@@ -22,6 +22,7 @@ use crate::ir::chain::delivery::DeliveryCalendar;
 use crate::ir::chain::delivery::DeliveryGroup;
 use crate::ir::contract::ContractSpec;
 use crate::ir::contract::OptionKind;
+use crate::ir::contract::QuoteSelection;
 use crate::ir::prices::RawPrice;
 use crate::ir::prices::RawSpread;
 
@@ -194,6 +195,25 @@ impl PreparedChain<'_> {
                     || (row.ask.is_some() && other.bid.is_some())
             }
         })
+    }
+
+    // Keep both legs of executable carry pairs even for an OTM-only fit.
+    pub(crate) fn is_selected(&self, row: &Row, forward: f64, selection: QuoteSelection) -> bool {
+        (row.bid.is_some() || row.ask.is_some())
+            && (selection != QuoteSelection::OtmOnly
+                || row.kind.is_otm(row.strike / forward)
+                || self.has_parity_pair(row))
+    }
+
+    pub(crate) fn selected_rows(&self, forwards: &[f64], selection: QuoteSelection) -> Vec<bool> {
+        self.expiry_rows()
+            .enumerate()
+            .flat_map(|(j, rows)| {
+                self.rows[rows]
+                    .iter()
+                    .map(move |r| self.is_selected(r, forwards[j], selection))
+            })
+            .collect()
     }
 
     pub(crate) fn min_tick(&self) -> f64 {

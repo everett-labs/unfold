@@ -16,45 +16,48 @@
 
 use std::time::Instant;
 
+use crate::book::OptionChain;
 use crate::calibrate::AmericanFit;
 use crate::calibrate::AmericanFitConfig;
 use crate::calibrate::AmericanSeed;
+use crate::calibrate::AmericanSolver;
 use crate::calibrate::CashPolicy;
 use crate::calibrate::Probe;
-use crate::calibrate::fit_american;
 use crate::engine::FitConfig;
 use crate::engine::Timing;
+use crate::engine::fit::Calibration;
+use crate::engine::fit::fit;
 use crate::ir::chain::PreparedChain;
 use crate::ir::contract::QuoteSelection;
 use crate::ir::contract::ResolvedQuoteSelection;
 use crate::ir::surface::FittedSurface;
+use crate::parity::ParitySolver;
 use crate::parity::ScreenedCarry;
-use crate::parity::estimate;
-use crate::parity::screen_american;
 use crate::pricing::american::TerminalPrices;
 use crate::pricing::clock::Anchor;
 use crate::support::error::Result;
 use crate::support::error::ResultContextExt;
 use crate::support::error::SolverStatus;
 
-pub(crate) fn american_config(cfg: &FitConfig) -> AmericanFitConfig {
-    AmericanFitConfig {
-        quote_selection: cfg.quote_selection,
-        allow_negative_rates: cfg.carry.allow_negative_rates,
-        max_rate: cfg.carry.max_rate,
-        american: cfg.american.clone(),
-        spline: cfg.spline.clone(),
+pub(crate) struct Pipeline<'a> {
+    cfg: &'a FitConfig,
+}
+
+impl<'a> Pipeline<'a> {
+    pub(crate) fn new(cfg: &'a FitConfig) -> Self {
+        Self { cfg }
+    }
+
+    pub(crate) fn fit(
+        &self,
+        input: &OptionChain,
+        anchor: Option<Anchor<'_>>,
+    ) -> Result<Calibration> {
+        fit(input, self.cfg, anchor)
     }
 }
 
-pub(crate) fn american_seed<'a>(screened: &'a ScreenedCarry<'_>) -> AmericanSeed<'a> {
-    AmericanSeed {
-        carry: &screened.carry,
-        plateaus: &screened.plateaus,
-    }
-}
-
-pub(super) struct Calibration<'a> {
+pub(super) struct CalibrationRun<'a> {
     pub(super) chain: &'a PreparedChain<'a>,
     pub(super) name: &'a str,
     pub(super) config: &'a FitConfig,
@@ -71,7 +74,7 @@ pub(super) struct Calibrated {
     pub(super) american_iterations: usize,
 }
 
-impl Calibration<'_> {
+impl CalibrationRun<'_> {
     pub(super) fn run(self) -> Result<Calibrated> {
         if self.chain.spec.is_american() {
             self.american()
@@ -82,7 +85,8 @@ impl Calibration<'_> {
 
     fn european(self) -> Result<Calibrated> {
         let start = Instant::now();
-        let carry = estimate(self.chain, &self.config.carry)
+        let carry = ParitySolver::new(&self.config.carry)
+            .estimate(self.chain)
             .with_context(|| format!("carry estimation failed for `{}`", self.name))?;
         self.timing.carry += start.elapsed();
 
@@ -117,7 +121,8 @@ impl Calibration<'_> {
     fn american(mut self) -> Result<Calibrated> {
         let american_cfg = american_config(self.config);
         let start = Instant::now();
-        let screened = screen_american(self.chain, &self.config.carry, self.config.quote_selection)
+        let screened = ParitySolver::new(&self.config.carry)
+            .screen_american(self.chain, self.config.quote_selection)
             .with_context(|| format!("carry estimation failed for `{}`", self.name))?;
         self.timing.carry += start.elapsed();
         // Freeze the default at each delivery's initial forward. Another
@@ -148,16 +153,16 @@ impl Calibration<'_> {
             status: solver_status,
             mut cache,
             passes: american_iterations,
-        } = fit_american(
-            self.chain,
-            &screened.working,
-            american_seed(&screened),
-            &american_cfg,
-            &self.selection,
-            self.anchor,
-            self.cash_policy,
-        )
-        .with_context(|| format!("direct American calibration failed for `{}`", self.name))?;
+        } = AmericanSolver::new(&american_cfg)
+            .fit(
+                self.chain,
+                &screened.working,
+                american_seed(&screened),
+                &self.selection,
+                self.anchor,
+                self.cash_policy,
+            )
+            .with_context(|| format!("direct American calibration failed for `{}`", self.name))?;
         self.timing.spline += start.elapsed();
         // Published prices use the refined exercise grid.
         cache.retain_refined();
@@ -167,5 +172,33 @@ impl Calibration<'_> {
             cache: Some(cache),
             american_iterations,
         })
+    }
+}
+
+fn american_config(cfg: &FitConfig) -> AmericanFitConfig {
+    AmericanFitConfig {
+        quote_selection: cfg.quote_selection,
+        allow_negative_rates: cfg.carry.allow_negative_rates,
+        max_rate: cfg.carry.max_rate,
+        american: cfg.american.clone(),
+        spline: cfg.spline.clone(),
+    }
+}
+
+fn american_seed<'a>(screened: &'a ScreenedCarry<'_>) -> AmericanSeed<'a> {
+    AmericanSeed {
+        carry: &screened.carry,
+        plateaus: &screened.plateaus,
+    }
+}
+
+#[cfg(test)]
+impl Pipeline<'_> {
+    pub(crate) fn american_config(&self) -> AmericanFitConfig {
+        american_config(self.cfg)
+    }
+
+    pub(crate) fn american_seed<'a>(&self, screened: &'a ScreenedCarry<'_>) -> AmericanSeed<'a> {
+        american_seed(screened)
     }
 }

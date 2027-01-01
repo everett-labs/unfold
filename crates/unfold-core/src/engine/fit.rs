@@ -19,10 +19,10 @@ use crate::calibrate::CashPolicy;
 use crate::engine::FitConfig;
 use crate::engine::confidence::assess;
 use crate::engine::metrics::Diagnostics;
+use crate::engine::metrics::QuoteFitMetrics;
 use crate::engine::metrics::Timing;
-use crate::engine::metrics::evaluate_validated;
 use crate::engine::pipeline::Calibrated;
-use crate::engine::pipeline::Calibration;
+use crate::engine::pipeline::CalibrationRun;
 use crate::ir::spline::DEFAULT_SHAPE_TOLERANCE;
 use crate::ir::surface::FittedSurface;
 use crate::pricing::calendar::CalendarPricers;
@@ -33,7 +33,7 @@ use crate::query::cache::QueryCache;
 use crate::query::cache::QuerySurface;
 use crate::support::error::Result;
 
-pub(crate) struct FitResult {
+pub(crate) struct Calibration {
     pub(crate) surface: FittedSurface,
     pub(crate) cache: QueryCache,
     pub(crate) audit: Option<AuditReport>,
@@ -64,7 +64,7 @@ pub(super) fn solve_counterfactual(
     let mut timing = Timing::default();
     let Calibrated {
         mut cache, surface, ..
-    } = Calibration {
+    } = CalibrationRun {
         chain: &chain,
         name,
         config: cfg,
@@ -92,11 +92,11 @@ pub(super) fn solve_counterfactual(
     })
 }
 
-pub(crate) fn fit_validated(
+pub(super) fn fit(
     input: &OptionChain,
     cfg: &FitConfig,
     anchor: Option<Anchor<'_>>,
-) -> Result<FitResult> {
+) -> Result<Calibration> {
     let start = Instant::now();
     let chain = &input.prepare()?;
     let name = input.label.as_deref().unwrap_or("option chain");
@@ -111,7 +111,7 @@ pub(crate) fn fit_validated(
         surface,
         solver_status,
         american_iterations,
-    } = Calibration {
+    } = CalibrationRun {
         chain,
         name,
         config: cfg,
@@ -141,7 +141,7 @@ pub(crate) fn fit_validated(
         None
     };
     let t0 = Instant::now();
-    let quote_fit = evaluate_validated(view, chain, 1e-4, cache.as_ref())?;
+    let quote_fit = QuoteFitMetrics::evaluate(view, chain, 1e-4, cache.as_ref())?;
     timing.quote_fit = t0.elapsed();
     let confidence = assess(input, chain, view, audit.as_ref(), cfg, anchor);
     timing.total = start.elapsed();
@@ -156,7 +156,7 @@ pub(crate) fn fit_validated(
         confidence,
     };
 
-    Ok(FitResult {
+    Ok(Calibration {
         cache: query_cache,
         surface,
         audit,

@@ -14,34 +14,6 @@
 
 //! Fit diagnostics, quote-fit scoring, and their serialized representation.
 
-mod milliseconds {
-    use std::time::Duration;
-
-    use serde::Deserialize;
-    use serde::Deserializer;
-    use serde::Serializer;
-    use serde::de::Error;
-
-    pub(super) fn serialize<S: Serializer>(
-        duration: &Duration,
-        serializer: S,
-    ) -> Result<S::Ok, S::Error> {
-        serializer.serialize_f64(duration.as_nanos() as f64 / 1_000_000.0)
-    }
-
-    pub(super) fn deserialize<'de, D: Deserializer<'de>>(
-        deserializer: D,
-    ) -> Result<Duration, D::Error> {
-        let ms = f64::deserialize(deserializer)?;
-        if !ms.is_finite() || ms < 0.0 {
-            return Err(D::Error::custom(
-                "expected finite, non-negative milliseconds",
-            ));
-        }
-        Duration::try_from_secs_f64(ms / 1000.0).map_err(D::Error::custom)
-    }
-}
-
 use std::time::Duration;
 
 use exn::bail;
@@ -108,6 +80,46 @@ pub struct QuoteFitMetrics {
     pub max_outside_price: f64,
 }
 
+impl QuoteFitMetrics {
+    pub(crate) fn evaluate(
+        surface: QuerySurface<'_>,
+        chain: &PreparedChain<'_>,
+        tol_ticks: f64,
+        cache: Option<&TerminalPrices>,
+    ) -> Result<Self> {
+        let selection = surface.resolved_quote_selection();
+        let mut errors = SpreadErrors::default();
+        // Accumulate errors and report the first failed quote in caller order.
+        let mut expiries: Vec<_> = chain.expiries.iter().collect();
+        expiries.sort_unstable_by_key(|expiry| expiry.input_index);
+        for expiry in expiries {
+            let i = expiry.input_index;
+            let Some((j, fitted)) = matching_expiry(surface, expiry) else {
+                continue;
+            };
+            let pricer = fitted.pricer();
+            for (q, quote) in chain.rows[expiry.rows.clone()].iter().enumerate() {
+                if !selection[j].includes(quote.kind, quote.strike / fitted.forward()) {
+                    continue;
+                }
+                let Some(spread) = quote.raw_spread() else {
+                    continue;
+                };
+                let price = pricer
+                    .scoring_price(quote.kind, quote.strike, cache)
+                    .at_expiries([i])
+                    .with_context(|| format!("pricing expiries[{i}].quotes[{q}]"))?
+                    .value();
+                let outside = (spread.bid.value() - price)
+                    .max(price - spread.ask.value())
+                    .max(0.0);
+                errors.record(outside, quote.tick, tol_ticks);
+            }
+        }
+        errors.metrics()
+    }
+}
+
 /// Wall-clock time by stage across all fitting passes.
 ///
 /// Rust fields use [`Duration`]. Serde encodes fractional milliseconds under
@@ -142,44 +154,6 @@ pub struct Timing {
     /// Repricing input quotes to compute [`QuoteFitMetrics`].
     #[serde(rename = "quote_fit_ms", with = "milliseconds")]
     pub quote_fit: Duration,
-}
-
-pub(crate) fn evaluate_validated(
-    surface: QuerySurface<'_>,
-    chain: &PreparedChain<'_>,
-    tol_ticks: f64,
-    cache: Option<&TerminalPrices>,
-) -> Result<QuoteFitMetrics> {
-    let selection = surface.resolved_quote_selection();
-    let mut errors = SpreadErrors::default();
-    // Accumulate errors and report the first failed quote in caller order.
-    let mut expiries: Vec<_> = chain.expiries.iter().collect();
-    expiries.sort_unstable_by_key(|expiry| expiry.input_index);
-    for expiry in expiries {
-        let i = expiry.input_index;
-        let Some((j, fitted)) = matching_expiry(surface, expiry) else {
-            continue;
-        };
-        let pricer = fitted.pricer();
-        for (q, quote) in chain.rows[expiry.rows.clone()].iter().enumerate() {
-            if !selection[j].includes(quote.kind, quote.strike / fitted.forward()) {
-                continue;
-            }
-            let Some(spread) = quote.raw_spread() else {
-                continue;
-            };
-            let price = pricer
-                .scoring_price(quote.kind, quote.strike, cache)
-                .at_expiries([i])
-                .with_context(|| format!("pricing expiries[{i}].quotes[{q}]"))?
-                .value();
-            let outside = (spread.bid.value() - price)
-                .max(price - spread.ask.value())
-                .max(0.0);
-            errors.record(outside, quote.tick, tol_ticks);
-        }
-    }
-    errors.metrics()
 }
 
 #[derive(Default)]
@@ -220,5 +194,33 @@ impl SpreadErrors {
             max_outside_ticks: self.max_ticks,
             max_outside_price: self.max_price,
         })
+    }
+}
+
+mod milliseconds {
+    use std::time::Duration;
+
+    use serde::Deserialize;
+    use serde::Deserializer;
+    use serde::Serializer;
+    use serde::de::Error;
+
+    pub(super) fn serialize<S: Serializer>(
+        duration: &Duration,
+        serializer: S,
+    ) -> Result<S::Ok, S::Error> {
+        serializer.serialize_f64(duration.as_nanos() as f64 / 1_000_000.0)
+    }
+
+    pub(super) fn deserialize<'de, D: Deserializer<'de>>(
+        deserializer: D,
+    ) -> Result<Duration, D::Error> {
+        let ms = f64::deserialize(deserializer)?;
+        if !ms.is_finite() || ms < 0.0 {
+            return Err(D::Error::custom(
+                "expected finite, non-negative milliseconds",
+            ));
+        }
+        Duration::try_from_secs_f64(ms / 1000.0).map_err(D::Error::custom)
     }
 }

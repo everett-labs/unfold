@@ -15,6 +15,7 @@
 //! Check declared visibility against the enclosing type and the domain facade.
 
 use std::collections::BTreeMap;
+use std::collections::BTreeSet;
 
 use syn::Ident;
 use syn::ImplItem;
@@ -96,11 +97,8 @@ impl Rule for VisibilityHygiene {
             return;
         }
         let (ident, vis) = match item {
-            Item::Const(i) => (&i.ident, &i.vis),
-            Item::Static(i) => (&i.ident, &i.vis),
-            Item::Fn(i) => (&i.sig.ident, &i.vis),
             Item::Mod(i) => (&i.ident, &i.vis),
-            _ => match type_declaration(item) {
+            _ => match value_declaration(item).or_else(|| type_declaration(item)) {
                 Some(pair) => pair,
                 None => return,
             },
@@ -151,20 +149,35 @@ impl Rule for VisibilityHygiene {
 #[derive(Default)]
 pub(super) struct VisibilityIndex {
     types: BTreeMap<Vec<String>, Scope>,
+    aliases: BTreeSet<Vec<String>>,
+    values: BTreeMap<Vec<String>, BTreeSet<String>>,
     imports: BTreeMap<Vec<String>, Vec<String>>,
     exports: BTreeMap<Vec<String>, Scope>,
 }
 
 impl VisibilityIndex {
+    // An external module may be declared without its source in a partial scan.
+    pub(super) fn is_type(&self, target: &[String]) -> Option<bool> {
+        let (name, module) = target.split_last()?;
+        let values = self.values.get(module)?;
+        // A type and a separately declared value can share a name in Rust.
+        Some(
+            (self.types.contains_key(target) || self.aliases.contains(target))
+                && !values.contains(name),
+        )
+    }
+
     pub(super) fn collect(&mut self, crate_name: &str, items: &[Item], module: &[String]) {
         let facade = crate_name == TARGET_CRATE && matches!(module, [name] if is_facade(name));
+        let mut values = BTreeSet::new();
         for item in items {
             match item {
+                _ if is_test_only(item_attrs(item)) => continue,
                 Item::Use(import) if import.leading_colon.is_none() => {
                     self.collect_import(import, module, facade);
                 }
-                _ if is_test_only(item_attrs(item)) => continue,
                 Item::Type(alias) => {
+                    self.aliases.insert(qualified(module, &alias.ident));
                     if let Some(path) =
                         nominal_path(&alias.ty).filter(|p| p.leading_colon.is_none())
                     {
@@ -175,17 +188,22 @@ impl VisibilityIndex {
                     }
                 }
                 _ => {
-                    if let Some((name, vis)) = type_declaration(item) {
+                    if let Some((name, _)) = value_declaration(item) {
+                        values.insert(normalize_ident(&name.to_string()).to_owned());
+                    } else if let Some((name, vis)) = type_declaration(item) {
                         self.types
                             .insert(qualified(module, name), Scope::new(vis, module));
                     }
                 }
             }
         }
+        self.values
+            .entry(module.to_vec())
+            .or_default()
+            .extend(values);
     }
 
     fn collect_import(&mut self, import: &ItemUse, module: &[String], facade: bool) {
-        let test = is_test_only(&import.attrs);
         let mut leaves = Vec::new();
         flatten_use_tree(&import.tree, &mut Vec::new(), &mut leaves);
         for leaf in leaves {
@@ -200,20 +218,16 @@ impl VisibilityIndex {
             let Some(name) = path.last() else { continue };
             if facade && path.first().is_some_and(|s| s == "crate") && path.get(1) == module.first()
             {
-                // Test-only crate exports justify internal visibility, but
-                // never make a production item part of the public API.
                 let target = path[1..].to_vec();
-                if matches!(import.vis, Visibility::Public(_)) && !test {
+                if matches!(import.vis, Visibility::Public(_)) {
                     self.exports.insert(target, Scope::Public);
                 } else if is_crate_visibility(&import.vis) {
                     self.exports.entry(target).or_insert(Scope::Crate);
                 }
             }
-            if !test {
-                let mut key = module.to_vec();
-                key.push(leaf.rename.unwrap_or_else(|| name.clone()));
-                self.imports.insert(key, local_path(module, &path));
-            }
+            let mut key = module.to_vec();
+            key.push(leaf.rename.unwrap_or_else(|| name.clone()));
+            self.imports.insert(key, local_path(module, &path));
         }
     }
 
@@ -280,6 +294,15 @@ impl Scope {
                 format_args!("{kind} visibility is wider than its owner"),
             );
         }
+    }
+}
+
+fn value_declaration(item: &Item) -> Option<(&Ident, &Visibility)> {
+    match item {
+        Item::Const(i) => Some((&i.ident, &i.vis)),
+        Item::Static(i) => Some((&i.ident, &i.vis)),
+        Item::Fn(i) => Some((&i.sig.ident, &i.vis)),
+        _ => None,
     }
 }
 

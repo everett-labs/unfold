@@ -22,8 +22,7 @@ use std::ops::Range;
 
 use exn::bail;
 
-use crate::book::contrast as book_contrast;
-use crate::book::is_selected;
+use crate::book::Contrast;
 use crate::calibrate::SplineConfig;
 use crate::calibrate::qp::Qp;
 use crate::calibrate::qp::Row;
@@ -286,7 +285,8 @@ pub(super) fn observations(
         .iter()
         .enumerate()
         .map(|(j, expiry)| {
-            let contrast = (american && !chain.spec.is_futures()).then(|| book_contrast(chain, j));
+            let contrast =
+                (american && !chain.spec.is_futures()).then(|| Contrast::for_expiry(chain, j));
             let scale = carry.premium_scale(j);
             let floor = daily.then(|| ExerciseFloor::new(carry, j));
             let mut samples = expiry
@@ -297,7 +297,7 @@ pub(super) fn observations(
                     let x = row.strike / carry.f[j];
                     // Keep the contract default's OTM pilot and delivery fallback.
                     let selected = if american && pilot != QuoteSelection::ContractDefault {
-                        is_selected(chain, row, carry.f[j], pilot)
+                        chain.is_selected(row, carry.f[j], pilot)
                     } else {
                         selection[j].includes(row.kind, x)
                     };

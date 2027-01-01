@@ -59,7 +59,9 @@ impl Rule for ItemLayout {
         for item in items {
             let section = match item {
                 _ if is_test_only(item_attrs(item)) => Section::Test,
-                Item::Mod(_) | Item::ExternCrate(_) => Section::Mod,
+                Item::Mod(m) if m.content.is_none() => Section::Mod,
+                Item::ExternCrate(_) => Section::Mod,
+                Item::Mod(m) => Section::visibility(&m.vis),
                 Item::Use(_) => Section::Use,
                 Item::Fn(f) => Section::visibility(&f.vis),
                 Item::Const(c) => Section::visibility(&c.vis),
@@ -86,7 +88,7 @@ impl Rule for ItemLayout {
                 let message = match (current, section) {
                     (Section::Test, _) => "move #[cfg(test)] items to the end of the module",
                     (_, Section::Mod) => {
-                        "place modules and extern crates before imports and other items"
+                        "place external module declarations and extern crates before imports and other items"
                     }
                     (_, Section::Use) => "place imports before other items",
                     _ => "place externally visible items before private helpers (newspaper order)",
@@ -186,13 +188,13 @@ mod tests {
     #[test]
     fn each_module_orders_its_own_production_items() {
         let source = r#"
+            pub(crate) fn internal() {}
+            pub fn entry() {}
             mod inner {
                 pub(super) fn entry() {}
                 fn helper() {}
                 #[cfg(test)] pub fn fixture() {}
             }
-            pub(crate) fn internal() {}
-            pub fn entry() {}
             fn helper() {}
             struct Value;
             impl Value { pub fn public() {} fn private() {} }
@@ -249,7 +251,23 @@ mod tests {
                 assert_eq!(check(SourceScope::Production, &source).len(), 1, "{source}");
             }
         }
-        assert_eq!(check(SourceScope::Production, "use a::B; mod a;").len(), 1);
+        assert!(check(SourceScope::Production, "mod child; use a::B;").is_empty());
+        let errors = check(SourceScope::Production, "use a::B; mod child;");
+        assert!(matches!(&errors[..], [e] if e.contains("external module declarations")));
+    }
+
+    #[test]
+    fn inline_modules_follow_imports_and_respect_visibility() {
+        let source = "use a::B; pub mod config {} pub struct Data; mod helper {}";
+        assert!(check(SourceScope::Production, source).is_empty());
+        for source in [
+            "mod helper {} use a::B;",
+            "pub mod config {} use a::B;",
+            "mod helper {} pub struct Data;",
+            "fn helper() {} pub mod config {}",
+        ] {
+            assert_eq!(check(SourceScope::Production, source).len(), 1, "{source}");
+        }
     }
 
     #[test]
