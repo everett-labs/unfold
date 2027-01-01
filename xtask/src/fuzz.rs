@@ -37,25 +37,6 @@ use crate::parallelism;
 use crate::run_command;
 use crate::stdout;
 
-const TARGETS: &[(&str, &str)] = &[
-    (
-        "structured_surface",
-        "Fit synthetic markets and check pricing, distributions and anchoring",
-    ),
-    (
-        "chain_arbitrary",
-        "Check input validation and fits for edge-case chains and settings",
-    ),
-    (
-        "snapshot_arbitrary",
-        "Mutate snapshot fields, spline knots and controls",
-    ),
-    (
-        "snapshot_json",
-        "Deserialize raw JSON snapshots and query accepted surfaces",
-    ),
-];
-
 #[derive(Clone, Copy, ValueEnum)]
 #[value(rename_all = "snake_case")]
 pub(crate) enum TargetArg {
@@ -167,6 +148,54 @@ impl CommandFuzz {
     }
 }
 
+impl Run {
+    fn run(&self, name: &str) {
+        let corpus = corpus(name);
+        let artifacts = fuzz_dir().join("artifacts").join(name);
+        prepare_corpus(&corpus).expect("prepare corpus");
+        fs::create_dir_all(&artifacts).expect("create artifact directory");
+        let mut cmd = build(name);
+        cmd.arg(corpus)
+            .arg(format!("-artifact_prefix={}/", artifacts.display()))
+            .arg(format!("-max_total_time={}", self.seconds))
+            .arg(format!("-timeout={}", self.timeout))
+            .arg(format!("-max_len={}", self.max_len))
+            .arg(format!("-rss_limit_mb={}", self.rss_limit_mb))
+            .arg("-print_final_stats=1");
+        if self.workers > 1 {
+            cmd.arg(format!("-workers={}", self.workers))
+                .arg(format!("-jobs={}", self.workers));
+        }
+        println!("{cmd:?}");
+        if !cmd.status().expect("start libFuzzer").success() {
+            eprintln!(
+                "Reproduce with cargo x fuzz repro {name} <artifact>\nArtifacts in {}",
+                artifacts.display()
+            );
+            process::exit(1);
+        }
+    }
+}
+
+const TARGETS: &[(&str, &str)] = &[
+    (
+        "structured_surface",
+        "Fit synthetic markets and check pricing, distributions and anchoring",
+    ),
+    (
+        "chain_arbitrary",
+        "Check input validation and fits for edge-case chains and settings",
+    ),
+    (
+        "snapshot_arbitrary",
+        "Mutate snapshot fields, spline knots and controls",
+    ),
+    (
+        "snapshot_json",
+        "Deserialize raw JSON snapshots and query accepted surfaces",
+    ),
+];
+
 fn fuzz_dir() -> PathBuf {
     Path::new(ROOT).join("fuzz")
 }
@@ -232,35 +261,6 @@ fn build(name: &str) -> Command {
     );
     cmd.current_dir(logs);
     cmd
-}
-
-impl Run {
-    fn run(&self, name: &str) {
-        let corpus = corpus(name);
-        let artifacts = fuzz_dir().join("artifacts").join(name);
-        prepare_corpus(&corpus).expect("prepare corpus");
-        fs::create_dir_all(&artifacts).expect("create artifact directory");
-        let mut cmd = build(name);
-        cmd.arg(corpus)
-            .arg(format!("-artifact_prefix={}/", artifacts.display()))
-            .arg(format!("-max_total_time={}", self.seconds))
-            .arg(format!("-timeout={}", self.timeout))
-            .arg(format!("-max_len={}", self.max_len))
-            .arg(format!("-rss_limit_mb={}", self.rss_limit_mb))
-            .arg("-print_final_stats=1");
-        if self.workers > 1 {
-            cmd.arg(format!("-workers={}", self.workers))
-                .arg(format!("-jobs={}", self.workers));
-        }
-        println!("{cmd:?}");
-        if !cmd.status().expect("start libFuzzer").success() {
-            eprintln!(
-                "Reproduce with cargo x fuzz repro {name} <artifact>\nArtifacts in {}",
-                artifacts.display()
-            );
-            process::exit(1);
-        }
-    }
 }
 
 fn llvm_tool(bin: &Path, name: &str) -> PathBuf {

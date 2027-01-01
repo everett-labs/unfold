@@ -119,39 +119,7 @@ pub struct Restriction {
     high: Option<Endpoint>,
 }
 
-#[derive(Clone, Copy, serde::Serialize, serde::Deserialize)]
-struct Endpoint {
-    coordinate: Coordinate,
-    value: f64,
-}
-
-impl Endpoint {
-    fn display(self, coordinate: Coordinate, forward: f64) -> f64 {
-        if self.coordinate == coordinate {
-            return self.value;
-        }
-        let ratio = match self.coordinate {
-            Coordinate::Price => self.value / forward,
-            Coordinate::Normalized => self.value,
-            Coordinate::LogReturns => self.value.exp(),
-        };
-        match coordinate {
-            Coordinate::Price => ratio * forward,
-            Coordinate::Normalized => ratio,
-            Coordinate::LogReturns => ratio.ln(),
-        }
-    }
-}
-
 impl Coordinate {
-    fn view(self, base: unfold_core::Distribution<'_>) -> unfold_core::Distribution<'_> {
-        match self {
-            Self::Price => base,
-            Self::Normalized => base.normalized(),
-            Self::LogReturns => base.log_returns(),
-        }
-    }
-
     pub fn distribution(
         self,
         expiry: unfold_core::Expiry<'_>,
@@ -232,11 +200,43 @@ impl Coordinate {
             high: intersect(previous.high, high, |x, y| x < y),
         })
     }
+
+    fn view(self, base: unfold_core::Distribution<'_>) -> unfold_core::Distribution<'_> {
+        match self {
+            Self::Price => base,
+            Self::Normalized => base.normalized(),
+            Self::LogReturns => base.log_returns(),
+        }
+    }
 }
 
 /// Convert optional strike prices to inclusive range bounds.
 pub fn strike_bounds(low: Option<f64>, high: Option<f64>) -> (Bound<f64>, Bound<f64>) {
     bounds(low, high)
+}
+
+#[derive(Clone, Copy, serde::Serialize, serde::Deserialize)]
+struct Endpoint {
+    coordinate: Coordinate,
+    value: f64,
+}
+
+impl Endpoint {
+    fn display(self, coordinate: Coordinate, forward: f64) -> f64 {
+        if self.coordinate == coordinate {
+            return self.value;
+        }
+        let ratio = match self.coordinate {
+            Coordinate::Price => self.value / forward,
+            Coordinate::Normalized => self.value,
+            Coordinate::LogReturns => self.value.exp(),
+        };
+        match coordinate {
+            Coordinate::Price => ratio * forward,
+            Coordinate::Normalized => ratio,
+            Coordinate::LogReturns => ratio.ln(),
+        }
+    }
 }
 
 /// Binding endpoints are inclusive when supplied.

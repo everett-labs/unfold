@@ -1,0 +1,259 @@
+// Copyright 2027 Everett Labs Developers
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+//! Pre-screen American option quotes and seed carry before joint spline calibration.
+
+use std::borrow::Cow;
+
+use crate::book::contrast;
+use crate::book::selected_rows;
+use crate::ir::carry::Carry;
+use crate::ir::carry::ExercisePlateau;
+use crate::ir::chain::PreparedChain;
+use crate::ir::chain::Row;
+use crate::ir::contract::OptionKind;
+use crate::ir::contract::QuoteSelection;
+use crate::parity::CarryConfig;
+use crate::parity::estimate::american_seed;
+use crate::parity::estimate::american_seed_with_plateaus;
+use crate::parity::estimate::plateaus as detect_plateaus;
+use crate::support::error::Result;
+
+/// Pre-screened chain, initial carry curve, and exercise-plateau windows for direct American fits.
+pub(crate) struct ScreenedCarry<'a> {
+    pub working: Cow<'a, PreparedChain<'a>>,
+    pub carry: Carry,
+    pub plateaus: Vec<ExercisePlateau>,
+}
+
+pub(crate) fn screen_american<'a>(
+    chain: &'a PreparedChain<'a>,
+    carry_cfg: &CarryConfig,
+    quote_selection: QuoteSelection,
+) -> Result<ScreenedCarry<'a>> {
+    if chain.spec.is_futures_style_margin() {
+        let carry = american_seed(chain, carry_cfg, false, None)?;
+        return Ok(ScreenedCarry {
+            working: Cow::Borrowed(chain),
+            carry,
+            plateaus: Vec::new(),
+        });
+    }
+    // Before the forward is known, only pairs are unconditionally eligible
+    // under explicit OTM selection. Unpaired asks must not bias that seed.
+    let otm = quote_selection == QuoteSelection::OtmOnly;
+    let eligible = |i: usize| !otm || chain.has_parity_pair(&chain.rows[i]);
+    let mut book = screened(chain.clone(), carry_cfg, eligible);
+    if book.spec.is_american() && !book.spec.is_futures() && book.expiries.len() > 1 {
+        book.spot_ref = book.spot_ref.filter(|&s| {
+            // Unpaired ITM quotes can refute spot even when excluded from parity.
+            if otm {
+                !exercise_refutes(&screened(chain.clone(), carry_cfg, |_| true), s)
+            } else {
+                !exercise_refutes(&book, s)
+            }
+        });
+    }
+    let (mut carry, mut plateaus) = american_seed_with_plateaus(&book, carry_cfg, otm, None)?;
+    // Each broken pair can exclude an ask that shielded another bid.
+    if otm && book.rows.iter().any(|r| !book.has_parity_pair(r)) {
+        let count = |book: &PreparedChain<'_>| book.pairs.iter().map(Vec::len).collect::<Vec<_>>();
+        let mut pairs = count(&book);
+        loop {
+            let selected = selected_rows(&book, &carry.f, quote_selection);
+            book = screened(book, carry_cfg, |i| selected[i]);
+            let remaining = count(&book);
+            if remaining == pairs {
+                if book.spec.is_american()
+                    && !book.spec.is_futures()
+                    && book.expiries.len() >= 3
+                    && book.spot_ref.is_some()
+                {
+                    plateaus = detect_plateaus(&book, carry_cfg, otm)?;
+                }
+                break;
+            }
+            (carry, plateaus) =
+                american_seed_with_plateaus(&book, carry_cfg, otm, Some((&carry, &pairs)))?;
+            pairs = remaining;
+        }
+    }
+    Ok(ScreenedCarry {
+        working: Cow::Owned(book),
+        carry,
+        plateaus,
+    })
+}
+
+// Allow for small timing differences between feeds when two ticks are tiny relative to spot.
+const EXERCISE_REFUTATION_REL_TOL: f64 = 2e-4;
+
+// A single bad strike can recur across expiries. Require independent
+// immediate-exercise violations in the same direction.
+fn exercise_refutes(chain: &PreparedChain<'_>, spot: f64) -> bool {
+    [OptionKind::Call, OptionKind::Put].into_iter().any(|kind| {
+        let mut breaches = chain.rows.iter().filter(|r| {
+            r.kind == kind
+                && r.raw_spread().is_some_and(|q| {
+                    let tolerance = (2. * r.tick).max(EXERCISE_REFUTATION_REL_TOL * spot);
+                    kind.intrinsic(spot, r.strike) > q.ask.value() + tolerance
+                })
+        });
+        breaches
+            .next()
+            .is_some_and(|first| breaches.any(|r| r.strike != first.strike))
+    })
+}
+
+fn screened<'a>(
+    mut book: PreparedChain<'a>,
+    cfg: &CarryConfig,
+    eligible: impl Fn(usize) -> bool,
+) -> PreparedChain<'a> {
+    for (j, e) in book.expiries.iter().enumerate() {
+        let (_, max_d) = cfg.discount_bounds(book.spec, e.maturity, e.public_forward.is_some());
+        let slope_bound = max_d.max(1.);
+        let rows = e.rows.clone().filter(|&i| eligible(i)).collect::<Vec<_>>();
+        let futures = book.spec.is_futures();
+        let scores = (!futures).then(|| contrast(&book, j));
+        let excess = |k: usize| scores.as_ref().map_or(0., |v| v[k - e.rows.start].excess);
+        let paired = |book: &PreparedChain<'_>, i: usize| {
+            !futures
+                && book.rows[i].raw_spread().is_some()
+                && book.rows[i]
+                    .opposite
+                    .is_some_and(|o| book.rows[o].raw_spread().is_some())
+        };
+        let break_pair = |rows: &mut [Row], idx: usize| {
+            if let Some(other) = rows[idx].opposite.take() {
+                rows[other].opposite = None;
+            }
+        };
+
+        // Remove impossible one-sided asks before they can break neighboring bid
+        // chords. Positive parity excess implicates a rich bid.
+        let bid_witnesses: Vec<_> = rows
+            .iter()
+            .copied()
+            .filter(|&k| book.rows[k].raw_spread().is_some() && excess(k) <= 0.)
+            .collect();
+        let drop_asks: Vec<usize> = rows
+            .iter()
+            .copied()
+            .filter(|&i| {
+                let r = &book.rows[i];
+                if r.raw_spread().is_some() {
+                    return false;
+                }
+                impossible_ask(r, bid_witnesses.iter().map(|&k| &book.rows[k]), slope_bound)
+            })
+            .collect();
+
+        for i in drop_asks {
+            book.rows[i].ask = None;
+            break_pair(&mut book.rows, i);
+        }
+        // Negative excess implicates a cheap ask. Against a complete
+        // pair, let unpaired witnesses establish only monotonicity.
+        let witnesses: Vec<_> = rows
+            .iter()
+            .copied()
+            .filter(|&k| book.rows[k].ask.is_some() && excess(k) >= 0.)
+            .collect();
+        let drop_bids: Vec<usize> = rows
+            .iter()
+            .copied()
+            .filter(|&i| {
+                let r = &book.rows[i];
+                let protect = paired(&book, i);
+                let bid = r.bid.map_or(0., |b| b.value());
+                let others = witnesses
+                    .iter()
+                    .filter(|&&k| {
+                        let wk = &book.rows[k];
+                        !protect
+                            || paired(&book, k)
+                            || wk.ask.is_some_and(|a| {
+                                r.kind.intrinsic(wk.strike, r.strike) == 0. && a.value() < bid
+                            })
+                    })
+                    .map(|&k| &book.rows[k]);
+                impossible_bid(r, others, slope_bound)
+            })
+            .collect();
+
+        for i in drop_bids {
+            book.rows[i].bid = None;
+            break_pair(&mut book.rows, i);
+        }
+        book.pairs[j].retain(|p| book.rows[p.call].opposite.is_some());
+    }
+    book
+}
+
+// Symmetric counterpart to `impossible_bid`: a single rich bid cannot establish
+// a lower bound; require two independent neighboring bids whose vertical lower
+// bounds `bid(K') - max_d * intrinsic(K, K')` both strictly exceed `ask`.
+fn impossible_ask<'a>(r: &Row, others: impl Iterator<Item = &'a Row>, max_d: f64) -> bool {
+    let Some(ask) = r.ask.map(|p| p.value()) else {
+        return false;
+    };
+    let width = r.raw_spread().map_or(0., |s| s.width());
+    let slack = 4. * r.tick + width;
+    others
+        .filter(|q| {
+            q.kind == r.kind
+                && q.strike != r.strike
+                && q.bid.is_some_and(|bid| {
+                    ask + slack < bid.value() - max_d * r.kind.intrinsic(r.strike, q.strike)
+                })
+        })
+        .nth(1)
+        .is_some()
+}
+
+// A single cheap ask cannot establish the vertical bound. The chord
+// independently needs an ask on each side of the strike.
+fn impossible_bid<'a>(r: &Row, others: impl Iterator<Item = &'a Row>, max_d: f64) -> bool {
+    let Some(spread) = r.raw_spread() else {
+        return false;
+    };
+    let [mut first, mut second] = [f64::INFINITY; 2];
+    let (mut left, mut right) = (None, None);
+    for q in others {
+        let Some(ask) = q.ask.map(|p| p.value()) else {
+            continue;
+        };
+        if q.kind != r.kind || q.strike == r.strike {
+            continue;
+        }
+        let bound = ask + max_d * r.kind.intrinsic(q.strike, r.strike);
+        second = second.min(first.max(bound));
+        first = first.min(bound);
+        if q.strike < r.strike {
+            if left.is_none_or(|(k, _)| q.strike > k) {
+                left = Some((q.strike, ask));
+            }
+        } else if right.is_none_or(|(k, _)| q.strike < k) {
+            right = Some((q.strike, ask));
+        }
+    }
+    let chord = left.zip(right).map_or(f64::INFINITY, |((a, p), (b, q))| {
+        p + (q - p) * ((r.strike - a) / (b - a))
+    });
+    spread.bid.value() > second.min(chord) + 4. * r.tick + spread.width()
+}
+
+#[cfg(test)]
+mod tests;

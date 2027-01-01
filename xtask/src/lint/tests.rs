@@ -21,7 +21,7 @@ fn scan_module(
     source: &str,
 ) -> Vec<String> {
     let mut errors = Vec::new();
-    let mut scan = CrateScan::new(Path::new("src"), &mut errors);
+    let mut scan = CrateScan::new("sample", Path::new("src"), &mut errors);
     scan.crate_modules.extend(
         crate_modules
             .iter()
@@ -29,7 +29,7 @@ fn scan_module(
     );
     let path: Vec<String> = module_path.iter().map(|s| (*s).to_owned()).collect();
     scan.collect_source(PathBuf::from("src/lib.rs"), scope, path, source);
-    scan.run();
+    scan.run(RULES);
     errors
 }
 
@@ -43,7 +43,7 @@ fn diagnostics(source: &str) -> Vec<String> {
 
 #[test]
 fn only_conventional_test_entries_route_to_test_scope() {
-    for name in ["tests", "tests.rs", "price_tests.rs", "test_support.rs"] {
+    for name in ["tests", "tests.rs", "price_tests.rs", "testing.rs"] {
         assert_eq!(
             classify_entry(SourceScope::Production, name),
             SourceScope::Test
@@ -127,7 +127,7 @@ fn only_required_test_predicates_exclude_an_item() {
         "all(unix, all(test, windows))",
     ] {
         let source = format!(
-            "#[cfg({cfg})] #[inline] pub(crate) fn f() {{ panic!() }}\nfn g() {{ todo!() }}"
+            "fn g() {{ todo!() }}\n#[cfg({cfg})] #[inline] pub(crate) fn f() {{ panic!() }}"
         );
         let errors = diagnostics(&source);
         assert_eq!(errors.len(), 1, "{cfg}: {errors:?}");
@@ -223,7 +223,10 @@ fn gated_items_end_before_the_next_production_call() {
         let source = format!("#[cfg(test)] {item}\nfn live() {{\nassert!(live);\n}}");
         assert_eq!(
             diagnostics(&source),
-            ["src/lib.rs:3:1: forbidden macro assert!"],
+            [
+                "src/lib.rs:2:1: move #[cfg(test)] items to the end of the module",
+                "src/lib.rs:3:1: forbidden macro assert!",
+            ],
             "{item}"
         );
     }
@@ -282,16 +285,18 @@ fn syntax_errors_fail_loudly_instead_of_skipping_file() {
 fn production_accepts_crate_imports_pub_reexports_and_local_enum_use() {
     let source = r#"
 mod child;
+
+use crate::black::erfcx;
+use crate::spline_qp::direct::DirectFit;
+
 pub use crate::sample::child;
 pub use crate::sample::child::Exported;
 
 pub(crate) use crate::sample::child::Internal;
 pub(super) use crate::sample::child::ParentOnly;
 pub(in crate::sample) use crate::sample::child::Scoped;
-pub(super) struct VisibleToParent;
 
-use crate::black::erfcx;
-use crate::spline_qp::direct::DirectFit;
+pub(super) struct VisibleToParent;
 
 enum Mode { Fast }
 
@@ -493,6 +498,14 @@ mod helper {}
 #[test]
 fn import_groups_accept_ordered_separated_attributed_and_commented_blocks() {
     let source = r#"
+mod inner {
+    use std::fmt;
+
+    use crate::a::Alpha;
+
+    pub use crate::a::Exported;
+}
+
 use alloc::vec::Vec;
 use core::fmt;
 use ::std::collections::BTreeMap;
@@ -520,14 +533,6 @@ pub(super) use crate::b::ParentOnly;
 
 #[cfg(test)]
 use std::collections::HashMap;
-
-mod inner {
-    use std::fmt;
-
-    use crate::a::Alpha;
-
-    pub use crate::a::Exported;
-}
 
 #[cfg(test)]
 mod tests {
@@ -602,8 +607,6 @@ pub use crate::a::Exported;
 /// Doc comment alone does not replace the blank line between groups.
 pub(crate) use crate::a::Internal;
 
-const SEP: usize = 0;
-
 use {std::path::Path, crate::b::Beta};
 use ::{std::io as std_io, serde::Deserialize};
 "#;
@@ -677,12 +680,12 @@ mod tests {
 
 fn scan_crate(files: &[(&str, SourceScope, &[&str], &str)]) -> Vec<String> {
     let mut errors = Vec::new();
-    let mut scan = CrateScan::new(Path::new("src"), &mut errors);
+    let mut scan = CrateScan::new("sample", Path::new("src"), &mut errors);
     for (relative, scope, module_path, source) in files {
         let path: Vec<String> = module_path.iter().map(|s| (*s).to_owned()).collect();
         scan.collect_source(PathBuf::from(relative), *scope, path, source);
     }
-    scan.run();
+    scan.run(RULES);
     errors
 }
 
@@ -700,10 +703,10 @@ pub use crate::surface::Trait as _;
 
 pub(crate) use crate::surface::Hidden as Aliased;
 
+pub fn defined_in_root() {}
+
 #[cfg(test)]
 pub use crate::surface::TestOnlyReexport;
-
-pub fn defined_in_root() {}
 "#;
     let consumer = r#"
 use crate::Aliased;
@@ -798,10 +801,10 @@ pub use crate::surface::Hidden as Aliased;
 pub use crate::surface::Surface;
 pub use crate::surface::Trait as _;
 
+pub fn defined_in_root() {}
+
 #[cfg(test)]
 pub use crate::surface::TestOnlyReexport;
-
-pub fn defined_in_root() {}
 "#;
     let consumer = r#"
 use crate::Hidden;
@@ -1073,6 +1076,8 @@ mod defining;
 pub use crate::defining::RootReexport;
 "#;
     let consumer = r#"
+use crate::defining::Item;
+
 macro_rules! good_rules {
     ($self:ident) => {
         use crate::defining::Item;
@@ -1093,8 +1098,6 @@ macro_rules! good_rules {
         }
     };
 }
-
-use crate::defining::Item;
 
 fn good_invocations(&self) {
     let _ = vec![

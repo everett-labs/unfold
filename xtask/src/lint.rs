@@ -18,10 +18,13 @@
 //! flagging assertions generated inside `debug_assert*!` or `self_cell!`.
 
 mod imports;
+mod layers;
+mod layout;
 mod macros;
 mod tokens;
 mod walk;
 
+use std::collections::BTreeMap;
 use std::collections::BTreeSet;
 use std::fmt;
 use std::fs;
@@ -38,29 +41,34 @@ use syn::ItemUse;
 use syn::Macro;
 use syn::UseTree;
 use syn::Visibility;
+use syn::spanned::Spanned;
 
 use crate::ROOT;
 use crate::lint::imports::ImportPaths;
+use crate::lint::layers::LayerBoundaries;
+use crate::lint::layout::ItemLayout;
 use crate::lint::macros::ForbiddenMacros;
 use crate::lint::tokens::normalize_ident;
 use crate::lint::walk::WalkInput;
 use crate::lint::walk::is_test_only;
+use crate::lint::walk::item_attrs;
 use crate::lint::walk::walk_file;
 
-const RULES: &[&dyn Rule] = &[&ForbiddenMacros, &ImportPaths];
-
-pub fn check() -> io::Result<()> {
+pub(super) fn check() -> io::Result<()> {
     let mut errors = Vec::new();
     for parent in ["crates", "bindings"] {
         let dir = Path::new(ROOT).join(parent);
         for entry in fs::read_dir(dir)? {
-            let src = entry?.path().join("src");
+            let entry = entry?;
+            let crate_name = entry.file_name();
+            let crate_name = crate_name.to_string_lossy();
+            let src = entry.path().join("src");
             if src.is_dir() {
-                check_crate(&src, &mut errors)?;
+                check_crate(&crate_name, &src, &mut errors)?;
             }
         }
     }
-    check_crate(&Path::new(ROOT).join("xtask/src"), &mut errors)?;
+    check_crate("xtask", &Path::new(ROOT).join("xtask/src"), &mut errors)?;
     if !errors.is_empty() {
         errors.sort();
         for error in errors {
@@ -79,13 +87,33 @@ pub(super) enum SourceScope {
 }
 
 pub(super) struct FileContext<'a> {
+    pub crate_name: &'a str,
     pub scope: SourceScope,
     pub in_block: bool,
     pub in_visibility: bool,
     pub module_path: &'a [String],
+    pub is_crate_root: bool,
+    pub value_reexports: &'a BTreeSet<Vec<String>>,
     pub crate_modules: &'a BTreeSet<Vec<String>>,
+    definitions: &'a BTreeMap<String, Definitions>,
     pub root_reexports: &'a BTreeSet<String>,
     pub source: &'a str,
+}
+
+const RULES: &[&dyn Rule] = &[
+    &ForbiddenMacros,
+    &ImportPaths,
+    &LayerBoundaries,
+    &ItemLayout,
+];
+
+#[derive(Default)]
+struct Definitions {
+    types: BTreeSet<String>,
+    traits: BTreeSet<String>,
+    // An explicit binding shadows same-named declarations in sibling modules.
+    // Only imports from this layer may resolve to a local nominal definition.
+    bindings: BTreeMap<Vec<String>, Option<String>>,
 }
 
 struct ParsedSource {
@@ -97,19 +125,25 @@ struct ParsedSource {
 }
 
 struct CrateScan<'a> {
+    crate_name: &'a str,
     src_root: &'a Path,
     crate_modules: BTreeSet<Vec<String>>,
+    value_reexports: BTreeSet<Vec<String>>,
     root_reexports: BTreeSet<String>,
+    definitions: BTreeMap<String, Definitions>,
     parsed: Vec<ParsedSource>,
     errors: &'a mut Vec<String>,
 }
 
 impl<'a> CrateScan<'a> {
-    fn new(src_root: &'a Path, errors: &'a mut Vec<String>) -> Self {
+    fn new(crate_name: &'a str, src_root: &'a Path, errors: &'a mut Vec<String>) -> Self {
         Self {
+            crate_name,
             src_root,
             crate_modules: BTreeSet::new(),
+            value_reexports: BTreeSet::new(),
             root_reexports: BTreeSet::new(),
+            definitions: BTreeMap::new(),
             parsed: Vec::new(),
             errors,
         }
@@ -150,11 +184,19 @@ impl<'a> CrateScan<'a> {
             Ok(file) => {
                 if scope == SourceScope::Production && !is_test_only(&file.attrs) {
                     if module_path.is_empty() {
-                        collect_root_reexports(&file.items, &mut self.root_reexports);
+                        collect_reexports(&file.items, &mut self.root_reexports);
                     } else {
                         self.crate_modules.insert(module_path.clone());
+                        collect_value_reexports(
+                            &file.items,
+                            &module_path,
+                            &mut self.value_reexports,
+                        );
                     }
                     collect_inline_mods(&file.items, &module_path, &mut self.crate_modules);
+                    if self.crate_name == "unfold-core" {
+                        collect_definitions(&file.items, &module_path, &mut self.definitions);
+                    }
                 }
                 self.parsed.push(ParsedSource {
                     relative,
@@ -177,7 +219,7 @@ impl<'a> CrateScan<'a> {
         }
     }
 
-    fn run(mut self) {
+    fn run(mut self, rules: &[&dyn Rule]) {
         self.root_reexports
             .retain(|name| !self.crate_modules.contains(&vec![name.clone()]));
         for entry in self.parsed {
@@ -188,12 +230,15 @@ impl<'a> CrateScan<'a> {
             walk_file(
                 &entry.file,
                 WalkInput {
+                    crate_name: self.crate_name,
                     scope: entry.scope,
                     module_path: entry.module_path,
                     crate_modules: &self.crate_modules,
+                    value_reexports: &self.value_reexports,
+                    definitions: &self.definitions,
                     root_reexports: &self.root_reexports,
                     source: &entry.source,
-                    rules: RULES,
+                    rules,
                 },
                 &mut diagnostics,
             );
@@ -201,10 +246,10 @@ impl<'a> CrateScan<'a> {
     }
 }
 
-fn check_crate(src: &Path, errors: &mut Vec<String>) -> io::Result<()> {
-    let mut scan = CrateScan::new(src, errors);
+fn check_crate(crate_name: &str, src: &Path, errors: &mut Vec<String>) -> io::Result<()> {
+    let mut scan = CrateScan::new(crate_name, src, errors);
     scan.collect_dir(src, SourceScope::Production)?;
-    scan.run();
+    scan.run(RULES);
     Ok(())
 }
 
@@ -223,47 +268,123 @@ fn module_path_for(src_root: &Path, file: &Path) -> Vec<String> {
     parts
 }
 
-fn collect_root_reexports(items: &[Item], root_reexports: &mut BTreeSet<String>) {
+// A private child and a re-exported function can share a name (e.g.
+// parity::estimate). Only the value is visible outside the parent module.
+fn collect_value_reexports(items: &[Item], parent: &[String], values: &mut BTreeSet<Vec<String>>) {
+    let mut exports = BTreeSet::new();
+    collect_reexports(items, &mut exports);
+    for item in items {
+        let Item::Mod(child) = item else { continue };
+        let raw = child.ident.to_string();
+        let name = normalize_ident(&raw);
+        if matches!(child.vis, Visibility::Inherited)
+            && !is_test_only(&child.attrs)
+            && exports.contains(name)
+        {
+            let mut path = parent.to_vec();
+            path.push(name.to_owned());
+            values.insert(path);
+        }
+    }
+}
+
+fn collect_reexports(items: &[Item], exports: &mut BTreeSet<String>) {
     for item in items {
         if let Item::Use(item_use) = item {
             if matches!(item_use.vis, Visibility::Inherited) || is_test_only(&item_use.attrs) {
                 continue;
             }
-            collect_reexport_names(&item_use.tree, None, root_reexports);
+            collect_reexport_names(&item_use.tree, None, exports);
         }
     }
 }
 
-fn collect_reexport_names(
-    tree: &UseTree,
-    parent: Option<&str>,
-    root_reexports: &mut BTreeSet<String>,
-) {
+fn collect_reexport_names(tree: &UseTree, parent: Option<&str>, exports: &mut BTreeSet<String>) {
     match tree {
         UseTree::Path(path) => {
             let ident = path.ident.to_string();
-            collect_reexport_names(&path.tree, Some(&ident), root_reexports);
+            collect_reexport_names(&path.tree, Some(normalize_ident(&ident)), exports);
         }
         UseTree::Group(group) => {
             for item in &group.items {
-                collect_reexport_names(item, parent, root_reexports);
+                collect_reexport_names(item, parent, exports);
             }
         }
         UseTree::Name(name) => {
             if name.ident != "self" {
-                root_reexports.insert(name.ident.to_string());
+                exports.insert(normalize_ident(&name.ident.to_string()).to_owned());
             } else if let Some(parent) =
                 parent.filter(|p| !matches!(*p, "crate" | "self" | "super"))
             {
-                root_reexports.insert(parent.to_owned());
+                exports.insert(parent.to_owned());
             }
         }
         UseTree::Rename(rename) => {
             if rename.rename != "self" && rename.rename != "_" {
-                root_reexports.insert(rename.rename.to_string());
+                exports.insert(normalize_ident(&rename.rename.to_string()).to_owned());
             }
         }
         UseTree::Glob(_) => {}
+    }
+}
+
+// Index the entire layer before checking any impl. An alias introduces no nominal type.
+fn collect_definitions(
+    items: &[Item],
+    path: &[String],
+    definitions: &mut BTreeMap<String, Definitions>,
+) {
+    for item in items {
+        if is_test_only(item_attrs(item)) {
+            continue;
+        }
+        if let Item::Mod(module) = item {
+            if let Some((_, children)) = &module.content {
+                let mut nested = path.to_vec();
+                nested.push(normalize_ident(&module.ident.to_string()).to_owned());
+                collect_definitions(children, &nested, definitions);
+            }
+            continue;
+        }
+        let Some(top) = path.first() else { continue };
+        let defs = definitions.entry(top.clone()).or_default();
+        let (set, ident) = match item {
+            Item::Struct(s) => (&mut defs.types, &s.ident),
+            Item::Enum(e) => (&mut defs.types, &e.ident),
+            Item::Union(u) => (&mut defs.types, &u.ident),
+            Item::Trait(t) => (&mut defs.traits, &t.ident),
+            Item::Type(alias) => {
+                let mut key = path.to_vec();
+                key.push(normalize_ident(&alias.ident.to_string()).to_owned());
+                defs.bindings.insert(key, None);
+                continue;
+            }
+            Item::Use(import) => {
+                collect_bindings(import, path, defs);
+                continue;
+            }
+            _ => continue,
+        };
+        set.insert(normalize_ident(&ident.to_string()).to_owned());
+    }
+}
+
+fn collect_bindings(import: &ItemUse, path: &[String], defs: &mut Definitions) {
+    let mut leaves = Vec::new();
+    flatten_use_tree(&import.tree, &mut Vec::new(), &mut leaves);
+    for leaf in leaves {
+        if leaf.is_glob || leaf.is_anonymous {
+            continue;
+        }
+        let Some(name) = leaf.segments.last() else {
+            continue;
+        };
+        let name = normalize_ident(name).to_owned();
+        let mut key = path.to_vec();
+        key.push(leaf.rename.unwrap_or_else(|| name.clone()));
+        let local = leaf.segments.first().is_some_and(|root| root == "crate")
+            && leaf.segments.get(1) == path.first();
+        defs.bindings.insert(key, local.then_some(name));
     }
 }
 
@@ -296,7 +417,7 @@ fn classify_entry(parent: SourceScope, name: &str) -> SourceScope {
 }
 
 fn is_test_entry(name: &str) -> bool {
-    matches!(name, "tests" | "tests.rs" | "test_support.rs") || name.ends_with("_tests.rs")
+    matches!(name, "tests" | "tests.rs" | "testing.rs") || name.ends_with("_tests.rs")
 }
 
 struct Diagnostics<'a> {
@@ -316,11 +437,85 @@ impl Diagnostics<'_> {
     }
 }
 
+struct UseLeaf {
+    segments: Vec<String>,
+    span: Span,
+    is_glob: bool,
+    is_anonymous: bool,
+    rename: Option<String>,
+}
+
+fn flatten_use_tree(tree: &UseTree, prefix: &mut Vec<String>, out: &mut Vec<UseLeaf>) {
+    match tree {
+        UseTree::Path(path) => {
+            prefix.push(path.ident.to_string());
+            flatten_use_tree(&path.tree, prefix, out);
+            prefix.pop();
+        }
+        UseTree::Name(name) => {
+            let mut segments = prefix.clone();
+            if name.ident != "self" || segments.is_empty() {
+                segments.push(name.ident.to_string());
+            }
+            out.push(UseLeaf {
+                segments,
+                span: name.span(),
+                is_glob: false,
+                is_anonymous: false,
+                rename: None,
+            });
+        }
+        UseTree::Rename(rename) => {
+            let mut segments = prefix.clone();
+            if rename.ident != "self" || segments.is_empty() {
+                segments.push(rename.ident.to_string());
+            }
+            out.push(UseLeaf {
+                segments,
+                span: rename.span(),
+                is_glob: false,
+                is_anonymous: rename.rename == "_",
+                rename: Some(normalize_ident(&rename.rename.to_string()).to_owned()),
+            });
+        }
+        UseTree::Glob(glob) => {
+            out.push(UseLeaf {
+                segments: prefix.clone(),
+                span: glob.span(),
+                is_glob: true,
+                is_anonymous: false,
+                rename: None,
+            });
+        }
+        UseTree::Group(group) => {
+            for item in &group.items {
+                flatten_use_tree(item, prefix, out);
+            }
+        }
+    }
+}
+
 trait Rule {
     fn applies_to(&self, scope: SourceScope) -> bool;
+    fn check_file(&self, _file: &File, _ctx: &FileContext<'_>, _diagnostics: &mut Diagnostics<'_>) {
+    }
     fn check_items(
         &self,
         _items: &[Item],
+        _ctx: &FileContext<'_>,
+        _diagnostics: &mut Diagnostics<'_>,
+    ) {
+    }
+    fn check_impl(
+        &self,
+        _item: &syn::ItemImpl,
+        _ctx: &FileContext<'_>,
+        _diagnostics: &mut Diagnostics<'_>,
+    ) {
+    }
+    fn check_mod(
+        &self,
+        _item: &syn::ItemMod,
         _ctx: &FileContext<'_>,
         _diagnostics: &mut Diagnostics<'_>,
     ) {

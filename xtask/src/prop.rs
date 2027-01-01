@@ -57,6 +57,30 @@ pub(crate) struct CommandProp {
     no_build: bool,
 }
 
+impl CommandProp {
+    pub(crate) fn run(self) {
+        for count in [self.seeds, self.cases, self.workers] {
+            NonZeroUsize::new(count).expect("seeds, cases and workers must be positive");
+        }
+        let bin = properties_binary(self.no_build);
+        let listing = stdout(Command::new(&bin).arg("--list"));
+        let names = test_names(&listing, self.filter.as_deref());
+        names.first().expect("no matching property tests");
+        let mut jobs = Vec::new();
+        for i in 0..self.seeds {
+            let mut seed = self.seed_base.wrapping_add(i as u64);
+            if self.random {
+                seed = RandomState::new().hash_one((seed, SystemTime::now(), process::id()));
+            }
+            for &name in &names {
+                jobs.push((name, seed));
+            }
+        }
+
+        run_tests(&bin, &jobs, self.cases, self.workers);
+    }
+}
+
 #[derive(Deserialize)]
 #[serde(tag = "reason")]
 enum CargoMessage {
@@ -137,30 +161,6 @@ fn properties_binary(no_build: bool) -> PathBuf {
         "--message-format=json",
     ]);
     cargo_executable(&stdout(&mut cmd)).expect("missing property test executable in cargo output")
-}
-
-impl CommandProp {
-    pub(crate) fn run(self) {
-        for count in [self.seeds, self.cases, self.workers] {
-            NonZeroUsize::new(count).expect("seeds, cases and workers must be positive");
-        }
-        let bin = properties_binary(self.no_build);
-        let listing = stdout(Command::new(&bin).arg("--list"));
-        let names = test_names(&listing, self.filter.as_deref());
-        names.first().expect("no matching property tests");
-        let mut jobs = Vec::new();
-        for i in 0..self.seeds {
-            let mut seed = self.seed_base.wrapping_add(i as u64);
-            if self.random {
-                seed = RandomState::new().hash_one((seed, SystemTime::now(), process::id()));
-            }
-            for &name in &names {
-                jobs.push((name, seed));
-            }
-        }
-
-        run_tests(&bin, &jobs, self.cases, self.workers);
-    }
 }
 
 fn run_tests(bin: &Path, jobs: &[(&str, u64)], cases: usize, workers: usize) {

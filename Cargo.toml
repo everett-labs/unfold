@@ -42,9 +42,12 @@ serde_json = "1.0"
 which = "7.0"
 
 [workspace.lints.rust]
+redundant_imports = "deny"
 unknown_lints = "deny"
+unreachable_pub = "deny"
 unsafe_code = "deny"
 unsafe_op_in_unsafe_fn = "deny"
+unused_import_braces = "deny"
 unused_must_use = "deny"
 
 [workspace.lints.clippy]

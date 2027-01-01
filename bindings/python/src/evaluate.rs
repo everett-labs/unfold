@@ -28,22 +28,6 @@ use crate::input::delta_basis;
 use crate::input::number;
 use crate::input::rows;
 
-fn select(fields: Option<&Bound<'_, PyAny>>) -> PyResult<Vec<String>> {
-    let Some(fields) = fields else {
-        return Ok(DEFAULT_FIELDS.map(str::to_owned).into());
-    };
-    let mut selected = Vec::new();
-    for (i, field) in rows(fields, "fields")?.enumerate() {
-        let name = field?
-            .extract::<String>()
-            .map_err(|_| PyTypeError::new_err(format!("fields[{i}] must be a string")))?;
-        selected.push(name);
-        // Check before reading a later field or consuming any strikes.
-        validate_fields(&selected).map_err(python_error)?;
-    }
-    Ok(selected)
-}
-
 pub(crate) fn evaluate<'py>(
     surface: &Surface,
     index: usize,
@@ -80,4 +64,20 @@ pub(crate) fn evaluate<'py>(
         result.set_item(key, values)?;
     }
     Ok(result)
+}
+
+fn select(fields: Option<&Bound<'_, PyAny>>) -> PyResult<Vec<String>> {
+    let Some(fields) = fields else {
+        return Ok(DEFAULT_FIELDS.map(str::to_owned).into());
+    };
+    let mut selected = Vec::new();
+    for (i, field) in rows(fields, "fields")?.enumerate() {
+        let name = field?
+            .extract::<String>()
+            .map_err(|_| PyTypeError::new_err(format!("fields[{i}] must be a string")))?;
+        selected.push(name);
+        // Check before reading a later field or consuming any strikes.
+        validate_fields(&selected).map_err(python_error)?;
+    }
+    Ok(selected)
 }

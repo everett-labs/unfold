@@ -36,12 +36,6 @@ self_cell!(
     }
 );
 
-enum Coordinate {
-    Price,
-    Normalized,
-    LogMoneyness,
-}
-
 /// Reusable pricing view of one expiry. Changing coordinates returns a new
 /// view with the same tree settings and leaves the original unchanged.
 #[pyclass(frozen, module = "unfold_py")]
@@ -143,5 +137,12 @@ pub(crate) fn prices(pricer: &CorePricer<'_>, contracts: &Bound<'_, PyAny>) -> P
             }
         }
     }
+
     py.detach(|| pricer.prices(&batch)).map_err(python_error)
+}
+
+enum Coordinate {
+    Price,
+    Normalized,
+    LogMoneyness,
 }

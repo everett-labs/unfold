@@ -51,30 +51,6 @@ impl<'a, 'py, T: FromPyObject<'a, 'py>> FromPyObject<'a, 'py> for Number<T> {
     }
 }
 
-fn check_scalar(value: &Bound<'_, PyAny>) -> PyResult<()> {
-    if value.is_instance_of::<PyBool>() {
-        return Err(PyTypeError::new_err("expected a number, got bool"));
-    }
-    // Array libraries may silently convert booleans, complex scalars or
-    // one-element vectors to f64. Check their scalar metadata without
-    // importing an optional array package.
-    if !value.is_instance_of::<PyInt>() && !value.is_instance_of::<PyFloat>() {
-        if let Some(ndim) = value.getattr_opt("ndim")? {
-            if !ndim.eq(0)? {
-                return Err(PyTypeError::new_err("expected a scalar, got an array"));
-            }
-        }
-        if let Some(dtype) = value.getattr_opt("dtype")? {
-            if let Some(kind) = dtype.getattr_opt("kind")? {
-                if !matches!(kind.extract::<String>()?.as_str(), "i" | "u" | "f") {
-                    return Err(PyTypeError::new_err("expected a real numeric scalar"));
-                }
-            }
-        }
-    }
-    Ok(())
-}
-
 pub(crate) fn rows<'py>(input: &Bound<'py, PyAny>, name: &str) -> PyResult<Bound<'py, PyIterator>> {
     // In particular, empty strings and mappings must not look like empty lists.
     if input.is_instance_of::<PyString>()
@@ -89,16 +65,6 @@ pub(crate) fn rows<'py>(input: &Bound<'py, PyAny>, name: &str) -> PyResult<Bound
     input
         .try_iter()
         .map_err(|err| context(input.py(), err, format!("{name} must be iterable")))
-}
-
-// Retain Python's own errors on overflow or user-defined failures.
-fn context(py: Python<'_>, err: PyErr, detail: String) -> PyErr {
-    if !err.is_instance_of::<PyTypeError>(py) && !err.is_instance_of::<PyValueError>(py) {
-        return err;
-    }
-    let wrapper = PyTypeError::new_err(detail);
-    wrapper.set_cause(py, Some(err));
-    wrapper
 }
 
 pub(crate) fn number(value: &Bound<'_, PyAny>, path: &str) -> PyResult<f64> {
@@ -133,113 +99,6 @@ pub(crate) fn contract(row: &Bound<'_, PyAny>, i: usize) -> PyResult<(OptionKind
         )
     })?;
     Ok((kind(&name, &format!("contracts[{i}] kind"))?, strike))
-}
-
-struct Record<'a, 'py> {
-    data: &'a Bound<'py, PyDict>,
-    path: &'a str,
-}
-
-impl<'a, 'py> Record<'a, 'py> {
-    fn new(record: &'a Bound<'py, PyAny>, path: &'a str, keys: &[&str]) -> PyResult<Self> {
-        let data = record
-            .cast::<PyDict>()
-            .map_err(|_| PyTypeError::new_err(format!("{path} must be a dictionary")))?;
-        for key in data.keys() {
-            let key = key.extract::<String>()?;
-            if !keys.contains(&key.as_str()) {
-                return Err(invalid(format!("{path}: unknown field `{key}`")));
-            }
-        }
-        Ok(Self { data, path })
-    }
-
-    fn required(&self, key: &str) -> PyResult<Bound<'py, PyAny>> {
-        self.data
-            .get_item(key)?
-            .ok_or_else(|| PyTypeError::new_err(format!("{}.{} is required", self.path, key)))
-    }
-
-    fn number(&self, key: &str) -> PyResult<f64> {
-        number(&self.required(key)?, &format!("{}.{}", self.path, key))
-    }
-
-    fn optional_number(&self, key: &str) -> PyResult<Option<f64>> {
-        self.data
-            .get_item(key)?
-            .filter(|v| !v.is_none())
-            .map(|v| number(&v, &format!("{}.{}", self.path, key)))
-            .transpose()
-    }
-
-    fn optional_string(&self, key: &str) -> PyResult<Option<String>> {
-        self.data
-            .get_item(key)?
-            .filter(|v| !v.is_none())
-            .map(|v| {
-                v.extract().map_err(|err| {
-                    context(v.py(), err, format!("{}.{key} must be a string", self.path))
-                })
-            })
-            .transpose()
-    }
-}
-
-fn quote(value: &Bound<'_, PyAny>, path: &str) -> PyResult<Quote> {
-    let q = Record::new(
-        value,
-        path,
-        &["kind", "strike", "bid", "ask", "tick", "label"],
-    )?;
-    let name = q
-        .required("kind")?
-        .extract::<String>()
-        .map_err(|err| context(value.py(), err, format!("{path}.kind must be a string")))?;
-    Ok(Quote {
-        kind: kind(&name, &format!("{path}.kind"))?,
-        strike: q.number("strike")?,
-        bid: q.optional_number("bid")?,
-        ask: q.optional_number("ask")?,
-        tick: q.optional_number("tick")?,
-        label: q.optional_string("label")?,
-    })
-}
-
-fn expiry(value: &Bound<'_, PyAny>, i: usize) -> PyResult<ExpiryQuotes> {
-    let path = format!("expiries[{i}]");
-    let e = Record::new(
-        value,
-        &path,
-        &["maturity", "public_forward", "label", "delivery", "quotes"],
-    )?;
-    Ok(ExpiryQuotes {
-        maturity: e.number("maturity")?,
-        delivery: e.optional_string("delivery")?,
-        public_forward: e.optional_number("public_forward")?,
-        label: e.optional_string("label")?,
-        quotes: rows(&e.required("quotes")?, &format!("{path}.quotes"))?
-            .enumerate()
-            .map(|(j, row)| quote(&row?, &format!("{path}.quotes[{j}]")))
-            .collect::<PyResult<_>>()?,
-    })
-}
-
-fn rate_point(value: &Bound<'_, PyAny>, i: usize) -> PyResult<RatePoint> {
-    let path = format!("rate_curve[{i}]");
-    let p = Record::new(value, &path, &["maturity", "zero_rate"])?;
-    Ok(RatePoint {
-        maturity: p.number("maturity")?,
-        zero_rate: p.number("zero_rate")?,
-    })
-}
-
-fn declared_dividend(value: &Bound<'_, PyAny>, i: usize) -> PyResult<DeclaredDividend> {
-    let path = format!("declared_dividends[{i}]");
-    let d = Record::new(value, &path, &["ex_time", "amount"])?;
-    Ok(DeclaredDividend {
-        ex_time: d.number("ex_time")?,
-        amount: d.optional_number("amount")?,
-    })
 }
 
 pub(crate) fn chain(input: &Bound<'_, PyAny>) -> PyResult<OptionChain> {
@@ -329,6 +188,153 @@ pub(crate) fn config(value: &Bound<'_, PyDict>) -> PyResult<unfold_bindings::Con
     pythonize::depythonize(value).map_err(|err| invalid(err.to_string()))
 }
 
+pub(crate) fn snapshot(value: &Bound<'_, PyAny>) -> PyResult<unfold_core::SurfaceSnapshot> {
+    let record = value.cast_exact::<PyDict>()?;
+    snapshot_record(record, "snapshot")?;
+    pythonize::depythonize(record).map_err(|err| invalid(err.to_string()))
+}
+
+struct Record<'a, 'py> {
+    data: &'a Bound<'py, PyDict>,
+    path: &'a str,
+}
+
+impl<'a, 'py> Record<'a, 'py> {
+    fn new(record: &'a Bound<'py, PyAny>, path: &'a str, keys: &[&str]) -> PyResult<Self> {
+        let data = record
+            .cast::<PyDict>()
+            .map_err(|_| PyTypeError::new_err(format!("{path} must be a dictionary")))?;
+        for key in data.keys() {
+            let key = key.extract::<String>()?;
+            if !keys.contains(&key.as_str()) {
+                return Err(invalid(format!("{path}: unknown field `{key}`")));
+            }
+        }
+        Ok(Self { data, path })
+    }
+
+    fn required(&self, key: &str) -> PyResult<Bound<'py, PyAny>> {
+        self.data
+            .get_item(key)?
+            .ok_or_else(|| PyTypeError::new_err(format!("{}.{} is required", self.path, key)))
+    }
+
+    fn number(&self, key: &str) -> PyResult<f64> {
+        number(&self.required(key)?, &format!("{}.{}", self.path, key))
+    }
+
+    fn optional_number(&self, key: &str) -> PyResult<Option<f64>> {
+        self.data
+            .get_item(key)?
+            .filter(|v| !v.is_none())
+            .map(|v| number(&v, &format!("{}.{}", self.path, key)))
+            .transpose()
+    }
+
+    fn optional_string(&self, key: &str) -> PyResult<Option<String>> {
+        self.data
+            .get_item(key)?
+            .filter(|v| !v.is_none())
+            .map(|v| {
+                v.extract().map_err(|err| {
+                    context(v.py(), err, format!("{}.{key} must be a string", self.path))
+                })
+            })
+            .transpose()
+    }
+}
+
+fn check_scalar(value: &Bound<'_, PyAny>) -> PyResult<()> {
+    if value.is_instance_of::<PyBool>() {
+        return Err(PyTypeError::new_err("expected a number, got bool"));
+    }
+    // Array libraries may silently convert booleans, complex scalars or
+    // one-element vectors to f64. Check their scalar metadata without
+    // importing an optional array package.
+    if !value.is_instance_of::<PyInt>() && !value.is_instance_of::<PyFloat>() {
+        if let Some(ndim) = value.getattr_opt("ndim")? {
+            if !ndim.eq(0)? {
+                return Err(PyTypeError::new_err("expected a scalar, got an array"));
+            }
+        }
+        if let Some(dtype) = value.getattr_opt("dtype")? {
+            if let Some(kind) = dtype.getattr_opt("kind")? {
+                if !matches!(kind.extract::<String>()?.as_str(), "i" | "u" | "f") {
+                    return Err(PyTypeError::new_err("expected a real numeric scalar"));
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+// Retain Python's own errors on overflow or user-defined failures.
+fn context(py: Python<'_>, err: PyErr, detail: String) -> PyErr {
+    if !err.is_instance_of::<PyTypeError>(py) && !err.is_instance_of::<PyValueError>(py) {
+        return err;
+    }
+    let wrapper = PyTypeError::new_err(detail);
+    wrapper.set_cause(py, Some(err));
+    wrapper
+}
+
+fn quote(value: &Bound<'_, PyAny>, path: &str) -> PyResult<Quote> {
+    let q = Record::new(
+        value,
+        path,
+        &["kind", "strike", "bid", "ask", "tick", "label"],
+    )?;
+    let name = q
+        .required("kind")?
+        .extract::<String>()
+        .map_err(|err| context(value.py(), err, format!("{path}.kind must be a string")))?;
+    Ok(Quote {
+        kind: kind(&name, &format!("{path}.kind"))?,
+        strike: q.number("strike")?,
+        bid: q.optional_number("bid")?,
+        ask: q.optional_number("ask")?,
+        tick: q.optional_number("tick")?,
+        label: q.optional_string("label")?,
+    })
+}
+
+fn expiry(value: &Bound<'_, PyAny>, i: usize) -> PyResult<ExpiryQuotes> {
+    let path = format!("expiries[{i}]");
+    let e = Record::new(
+        value,
+        &path,
+        &["maturity", "public_forward", "label", "delivery", "quotes"],
+    )?;
+    Ok(ExpiryQuotes {
+        maturity: e.number("maturity")?,
+        delivery: e.optional_string("delivery")?,
+        public_forward: e.optional_number("public_forward")?,
+        label: e.optional_string("label")?,
+        quotes: rows(&e.required("quotes")?, &format!("{path}.quotes"))?
+            .enumerate()
+            .map(|(j, row)| quote(&row?, &format!("{path}.quotes[{j}]")))
+            .collect::<PyResult<_>>()?,
+    })
+}
+
+fn rate_point(value: &Bound<'_, PyAny>, i: usize) -> PyResult<RatePoint> {
+    let path = format!("rate_curve[{i}]");
+    let p = Record::new(value, &path, &["maturity", "zero_rate"])?;
+    Ok(RatePoint {
+        maturity: p.number("maturity")?,
+        zero_rate: p.number("zero_rate")?,
+    })
+}
+
+fn declared_dividend(value: &Bound<'_, PyAny>, i: usize) -> PyResult<DeclaredDividend> {
+    let path = format!("declared_dividends[{i}]");
+    let d = Record::new(value, &path, &["ex_time", "amount"])?;
+    Ok(DeclaredDividend {
+        ex_time: d.number("ex_time")?,
+        amount: d.optional_number("amount")?,
+    })
+}
+
 // Schema v1 has no booleans. Check every leaf before Python can coerce bool
 // to a number, and require named records even where serde accepts sequences.
 fn snapshot_scalar(value: &Bound<'_, PyAny>, field: &str) -> PyResult<()> {
@@ -383,10 +389,4 @@ fn snapshot_record(record: &Bound<'_, PyDict>, name: &str) -> PyResult<()> {
         }
     }
     Ok(())
-}
-
-pub(crate) fn snapshot(value: &Bound<'_, PyAny>) -> PyResult<unfold_core::SurfaceSnapshot> {
-    let record = value.cast_exact::<PyDict>()?;
-    snapshot_record(record, "snapshot")?;
-    pythonize::depythonize(record).map_err(|err| invalid(err.to_string()))
 }

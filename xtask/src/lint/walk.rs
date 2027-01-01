@@ -15,6 +15,7 @@
 //! AST traversal that dispatches live nodes to lint rules, switching
 //! `#[cfg(test)]`-only subtrees from `SourceScope::Production` to `SourceScope::Test`.
 
+use std::collections::BTreeMap;
 use std::collections::BTreeSet;
 
 use syn::Arm;
@@ -47,16 +48,32 @@ use syn::punctuated::Punctuated;
 use syn::visit;
 use syn::visit::Visit;
 
+use crate::lint::Definitions;
 use crate::lint::Diagnostics;
 use crate::lint::FileContext;
 use crate::lint::Rule;
 use crate::lint::SourceScope;
 use crate::lint::tokens::normalize_ident;
 
+// References preserve locality. A local type nested in Vec<Local> does not
+// make Vec local, nor does an associated type inherit its owner's locality.
+pub(super) fn nominal_path(ty: &Type) -> Option<&Path> {
+    match ty {
+        Type::Reference(r) => nominal_path(&r.elem),
+        Type::Group(g) => nominal_path(&g.elem),
+        Type::Paren(p) => nominal_path(&p.elem),
+        Type::Path(p) if p.qself.is_none() => Some(&p.path),
+        _ => None,
+    }
+}
+
 pub(super) struct WalkInput<'a> {
+    pub crate_name: &'a str,
     pub scope: SourceScope,
     pub module_path: Vec<String>,
+    pub value_reexports: &'a BTreeSet<Vec<String>>,
     pub crate_modules: &'a BTreeSet<Vec<String>>,
+    pub definitions: &'a BTreeMap<String, Definitions>,
     pub root_reexports: &'a BTreeSet<String>,
     pub source: &'a str,
     pub rules: &'a [&'a dyn Rule],
@@ -64,15 +81,15 @@ pub(super) struct WalkInput<'a> {
 
 pub(super) fn walk_file(file: &File, input: WalkInput<'_>, diagnostics: &mut Diagnostics<'_>) {
     AstWalker {
+        crate_name: input.crate_name,
         scope: input.scope,
         in_block: false,
         in_visibility: false,
-        has_test_rules: input
-            .rules
-            .iter()
-            .any(|rule| rule.applies_to(SourceScope::Test)),
+        is_crate_root: input.module_path.is_empty(),
         module_path: input.module_path,
+        value_reexports: input.value_reexports,
         crate_modules: input.crate_modules,
+        definitions: input.definitions,
         root_reexports: input.root_reexports,
         source: input.source,
         rules: input.rules,
@@ -81,13 +98,43 @@ pub(super) fn walk_file(file: &File, input: WalkInput<'_>, diagnostics: &mut Dia
     .visit_file(file);
 }
 
+macro_rules! enum_attrs {
+    ($value:expr, $enum:ident :: { $($variant:ident),+ $(,)? }) => {
+        match $value {
+            $($enum::$variant(inner) => Some(inner.attrs.as_slice()),)+
+            _ => None,
+        }
+    };
+}
+
+pub(super) fn item_attrs(item: &Item) -> &[Attribute] {
+    enum_attrs!(item, Item::{
+        Const, Enum, ExternCrate, Fn, ForeignMod, Impl, Macro, Mod, Static, Struct, Trait,
+        TraitAlias, Type, Union, Use,
+    })
+    .unwrap_or_default()
+}
+
+// Only a required `test` predicate excludes an AST node from production builds.
+pub(super) fn is_test_only(attrs: &[Attribute]) -> bool {
+    attrs.iter().any(|attr| {
+        attr.path().is_ident("cfg")
+            && attr
+                .parse_args::<Meta>()
+                .is_ok_and(|meta| requires_test(&meta))
+    })
+}
+
 struct AstWalker<'a, 'b> {
+    crate_name: &'a str,
     scope: SourceScope,
     in_block: bool,
     in_visibility: bool,
-    has_test_rules: bool,
+    is_crate_root: bool,
     module_path: Vec<String>,
+    value_reexports: &'a BTreeSet<Vec<String>>,
     crate_modules: &'a BTreeSet<Vec<String>>,
+    definitions: &'a BTreeMap<String, Definitions>,
     root_reexports: &'a BTreeSet<String>,
     source: &'a str,
     rules: &'a [&'a dyn Rule],
@@ -100,11 +147,15 @@ impl AstWalker<'_, '_> {
         mut check: impl FnMut(&dyn Rule, &FileContext<'_>, &mut Diagnostics<'_>),
     ) {
         let ctx = FileContext {
+            crate_name: self.crate_name,
             scope: self.scope,
             in_block: self.in_block,
             in_visibility: self.in_visibility,
             module_path: &self.module_path,
+            is_crate_root: self.is_crate_root,
+            value_reexports: self.value_reexports,
             crate_modules: self.crate_modules,
+            definitions: self.definitions,
             root_reexports: self.root_reexports,
             source: self.source,
         };
@@ -115,9 +166,15 @@ impl AstWalker<'_, '_> {
         }
     }
 
+    fn has_test_rules(&self) -> bool {
+        self.rules
+            .iter()
+            .any(|rule| rule.applies_to(SourceScope::Test))
+    }
+
     fn in_cfg_scope(&mut self, attrs: &[Attribute], visit_node: impl FnOnce(&mut Self)) {
         if self.scope == SourceScope::Production && is_test_only(attrs) {
-            if !self.has_test_rules {
+            if !self.has_test_rules() {
                 return;
             }
             self.scope = SourceScope::Test;
@@ -128,6 +185,10 @@ impl AstWalker<'_, '_> {
         }
     }
 
+    fn check_file(&mut self, file: &File) {
+        self.dispatch(|rule, ctx, diagnostics| rule.check_file(file, ctx, diagnostics));
+    }
+
     fn check_items(&mut self, items: &[Item]) {
         self.dispatch(|rule, ctx, diagnostics| rule.check_items(items, ctx, diagnostics));
     }
@@ -135,15 +196,6 @@ impl AstWalker<'_, '_> {
     fn check_verbatim_tokens(&mut self, tokens: &proc_macro2::TokenStream) {
         self.dispatch(|rule, ctx, diagnostics| rule.check_verbatim(tokens, ctx, diagnostics));
     }
-}
-
-macro_rules! enum_attrs {
-    ($value:expr, $enum:ident :: { $($variant:ident),+ $(,)? }) => {
-        match $value {
-            $($enum::$variant(inner) => Some(inner.attrs.as_slice()),)+
-            _ => None,
-        }
-    };
 }
 
 macro_rules! visit_cfg_nodes {
@@ -195,11 +247,15 @@ impl<'ast> Visit<'ast> for AstWalker<'_, '_> {
         visit_field_value(FieldValue),
     );
 
+    fn visit_item(&mut self, item: &'ast Item) {
+        if let Item::Verbatim(tokens) = item {
+            self.check_verbatim_tokens(tokens);
+        } else {
+            self.in_cfg_scope(item_attrs(item), |this| visit::visit_item(this, item));
+        }
+    }
+
     visit_cfg_enums!(
-        visit_item(Item) => {
-            Const, Enum, ExternCrate, Fn, ForeignMod, Impl, Macro, Mod, Static, Struct, Trait,
-            TraitAlias, Type, Union, Use,
-        },
         visit_impl_item(ImplItem) => { Const, Fn, Type, Macro },
         visit_trait_item(TraitItem) => { Const, Fn, Type, Macro },
         visit_foreign_item(ForeignItem) => { Fn, Static, Type, Macro },
@@ -212,6 +268,7 @@ impl<'ast> Visit<'ast> for AstWalker<'_, '_> {
     );
 
     fn visit_file(&mut self, file: &'ast File) {
+        self.check_file(file);
         self.in_cfg_scope(&file.attrs, |this| {
             this.check_items(&file.items);
             visit::visit_file(this, file);
@@ -225,7 +282,13 @@ impl<'ast> Visit<'ast> for AstWalker<'_, '_> {
         self.in_block = prev;
     }
 
+    fn visit_item_impl(&mut self, item: &'ast syn::ItemImpl) {
+        self.dispatch(|rule, ctx, diagnostics| rule.check_impl(item, ctx, diagnostics));
+        visit::visit_item_impl(self, item);
+    }
+
     fn visit_item_mod(&mut self, item: &'ast ItemMod) {
+        self.dispatch(|rule, ctx, diagnostics| rule.check_mod(item, ctx, diagnostics));
         let prev_in_block = self.in_block;
         self.in_block = false;
         self.module_path
@@ -285,7 +348,7 @@ impl<'ast> Visit<'ast> for AstWalker<'_, '_> {
             Stmt::Expr(expr, _)
                 if self.scope == SourceScope::Production && stmt_expr_is_test_only(expr) =>
             {
-                if self.has_test_rules {
+                if self.has_test_rules() {
                     self.scope = SourceScope::Test;
                     visit::visit_stmt(self, stmt);
                     self.scope = SourceScope::Production;
@@ -335,16 +398,6 @@ fn expr_attrs(expr: &Expr) -> Option<&[Attribute]> {
             TryBlock, Tuple, Unary, Unsafe, While, Yield,
         }
     )
-}
-
-// Only a required `test` predicate excludes an AST node from production builds.
-pub(super) fn is_test_only(attrs: &[Attribute]) -> bool {
-    attrs.iter().any(|attr| {
-        attr.path().is_ident("cfg")
-            && attr
-                .parse_args::<Meta>()
-                .is_ok_and(|meta| requires_test(&meta))
-    })
 }
 
 fn requires_test(meta: &Meta) -> bool {

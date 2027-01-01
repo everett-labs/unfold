@@ -26,12 +26,7 @@ use crate::docs::markdown::items;
 use crate::docs::markdown::lines;
 use crate::docs::markdown::prose;
 
-const REPO: &[&str] = &["README.md", "bindings/README.md"];
-const CORE: &str = "crates/unfold-core/README.md";
-const PYPI: &str = "bindings/python/README.md";
-const REGISTRY: &[&str] = &[CORE, PYPI, "bindings/wasm/README.md"];
-
-pub fn check() {
+pub(super) fn check() {
     let mut errors = Vec::new();
     for &file in REPO.iter().chain(REGISTRY) {
         match fs::read_to_string(root().join(file)) {
@@ -59,6 +54,11 @@ pub fn check() {
     }
     println!("README checks passed");
 }
+
+const REPO: &[&str] = &["README.md", "bindings/README.md"];
+const CORE: &str = "crates/unfold-core/README.md";
+const PYPI: &str = "bindings/python/README.md";
+const REGISTRY: &[&str] = &[CORE, PYPI, "bindings/wasm/README.md"];
 
 fn root() -> &'static Path {
     Path::new(env!("CARGO_WORKSPACE_DIR"))

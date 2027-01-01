@@ -19,35 +19,29 @@ use std::collections::BTreeMap;
 use serde::Deserialize;
 use serde::Serialize;
 
-use crate::audit::AuditReport;
-use crate::carry::CarryCurve;
-use crate::carry::CarrySource;
-use crate::carry::log_discount_between;
-use crate::chain::OptionChain;
-use crate::chain::OptionKind;
-use crate::chain::PreparedChain;
-use crate::chain::RATE_DEADBAND;
-use crate::chain::Row;
-use crate::chain::StrikePair;
-use crate::engine::Engine;
+use crate::book::OptionChain;
+use crate::book::contrast_scores;
+use crate::calibrate::CashPolicy;
+use crate::calibrate::supported_term;
 use crate::engine::FitConfig;
-use crate::parallel::map_slice;
-use crate::prices::RawPrice;
-use crate::prices::RawSpread;
-use crate::spline_qp::Surface;
-use crate::spline_qp::direct::CashPolicy;
-use crate::spline_qp::direct::contrast_scores;
-use crate::spline_qp::direct::supported_term;
-use crate::statistics::median;
-
-/// Annualized rate gap (200 bp) above which external rate-curve disagreement
-/// escalates from informational to investigate.
-const SEVERE_RATE_GAP: f64 = 0.02;
-
-/// Log-discount discrepancy (`|r_fitted - r_ref| * T = 100 bp` of actual
-/// discount factor) above which a `>= SEVERE_RATE_GAP` disagreement escalates
-/// to investigate even when individual expiries have weak discount leverage.
-const SEVERE_DISCOUNT_GAP: f64 = 0.01;
+use crate::engine::fit::Counterfactual;
+use crate::engine::fit::solve_counterfactual;
+use crate::ir::carry::Carry;
+use crate::ir::carry::CarrySource;
+use crate::ir::carry::log_discount_between;
+use crate::ir::chain::PreparedChain;
+use crate::ir::chain::RATE_DEADBAND;
+use crate::ir::chain::Row;
+use crate::ir::chain::StrikePair;
+use crate::ir::contract::OptionKind;
+use crate::ir::prices::RawPrice;
+use crate::ir::prices::RawSpread;
+use crate::pricing::clock::Anchor;
+use crate::query::audit::AuditReport;
+use crate::query::cache::QuerySurface;
+use crate::query::expiry::listed_expiry;
+use crate::support::numerics::median;
+use crate::support::parallel::map_slice;
 
 /// Summary severity for calibration confidence diagnostics.
 ///
@@ -166,103 +160,15 @@ pub struct CalibrationConfidence {
     pub sensitivity: Option<CounterfactualSensitivity>,
 }
 
-/// Internal suspect candidate retained for downstream counterfactual checks.
-#[derive(Debug, Clone, Copy)]
-struct Suspect {
-    expiry_index: usize,
-    strike: f64,
-    strength: f64,
-    peers: usize,
-    parity: f64,
-}
-
-impl Suspect {
-    fn to_public(self) -> SuspectStrike {
-        SuspectStrike {
-            expiry_index: self.expiry_index,
-            strike: self.strike,
-            score: saturating_non_neg(self.strength),
-        }
-    }
-}
-
-#[derive(Clone, Copy)]
-enum CounterfactualJob {
-    DropStrike { expiry_index: usize, strike: f64 },
-    NoPayments,
-}
-
-#[derive(Clone, Copy)]
-struct LivePair {
-    strike: f64,
-    call: RawSpread,
-    put: RawSpread,
-    tick: f64,
-    parity_low: f64,
-    parity_high: f64,
-}
-
-impl LivePair {
-    fn from_spreads(strike: f64, call: RawSpread, put: RawSpread, tick: f64) -> Self {
-        let diff = call.minus(put);
-        Self {
-            strike,
-            call,
-            put,
-            tick,
-            parity_low: diff.bid,
-            parity_high: diff.ask,
-        }
-    }
-
-    fn straddle_mid(self) -> f64 {
-        self.call.midpoint().value() + self.put.midpoint().value()
-    }
-}
-
-fn saturating_non_neg(value: f64) -> f64 {
-    if value.is_nan() || value <= 0.0 {
-        0.0
-    } else {
-        value.min(f64::MAX)
-    }
-}
-
-fn live_pair_count(chain: &PreparedChain<'_>, expiry_index: usize) -> usize {
-    chain.pairs[expiry_index]
-        .iter()
-        .filter(|pair| {
-            chain.rows[pair.call].raw_spread().is_some()
-                && chain.rows[pair.put].raw_spread().is_some()
-        })
-        .count()
-}
-
-fn live_pairs(chain: &PreparedChain<'_>, expiry_index: usize) -> Vec<LivePair> {
-    chain.pairs[expiry_index]
-        .iter()
-        .filter_map(|pair| {
-            let call = chain.rows[pair.call].raw_spread()?;
-            let put = chain.rows[pair.put].raw_spread()?;
-            Some(LivePair::from_spreads(
-                pair.strike,
-                call,
-                put,
-                chain.pair_tick(*pair),
-            ))
-        })
-        .collect()
-}
-
 /// Compute read-only confidence diagnostics, running on-demand American
 /// counterfactual refits when cheap structural triggers fire.
 pub(crate) fn assess(
     input: &OptionChain,
     chain: &PreparedChain<'_>,
-    surface: &Surface,
+    surface: QuerySurface<'_>,
     audit: Option<&AuditReport>,
     cfg: &FitConfig,
-    anchor: Option<&Surface>,
+    anchor: Option<Anchor<'_>>,
 ) -> CalibrationConfidence {
     let carry = surface.carry();
     let mut level = ConfidenceLevel::Informational;
@@ -347,12 +253,109 @@ pub(crate) fn assess(
     }
 }
 
+/// Annualized rate gap (200 bp) above which external rate-curve disagreement
+/// escalates from informational to investigate.
+const SEVERE_RATE_GAP: f64 = 0.02;
+
+/// Log-discount discrepancy (`|r_fitted - r_ref| * T = 100 bp` of actual
+/// discount factor) above which a `>= SEVERE_RATE_GAP` disagreement escalates
+/// to investigate even when individual expiries have weak discount leverage.
+const SEVERE_DISCOUNT_GAP: f64 = 0.01;
+
+/// Internal suspect candidate retained for downstream counterfactual checks.
+#[derive(Debug, Clone, Copy)]
+struct Suspect {
+    expiry_index: usize,
+    strike: f64,
+    strength: f64,
+    peers: usize,
+    parity: f64,
+}
+
+impl Suspect {
+    fn to_public(self) -> SuspectStrike {
+        SuspectStrike {
+            expiry_index: self.expiry_index,
+            strike: self.strike,
+            score: saturating_non_neg(self.strength),
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+enum CounterfactualJob {
+    DropStrike { expiry_index: usize, strike: f64 },
+    NoPayments,
+}
+
+#[derive(Clone, Copy)]
+struct LivePair {
+    strike: f64,
+    call: RawSpread,
+    put: RawSpread,
+    tick: f64,
+    parity_low: f64,
+    parity_high: f64,
+}
+
+impl LivePair {
+    fn from_spreads(strike: f64, call: RawSpread, put: RawSpread, tick: f64) -> Self {
+        let (parity_low, parity_high) = call.difference_bounds(put);
+        Self {
+            strike,
+            call,
+            put,
+            tick,
+            parity_low,
+            parity_high,
+        }
+    }
+
+    fn straddle_mid(self) -> f64 {
+        self.call.midpoint().value() + self.put.midpoint().value()
+    }
+}
+
+fn saturating_non_neg(value: f64) -> f64 {
+    if value.is_nan() || value <= 0.0 {
+        0.0
+    } else {
+        value.min(f64::MAX)
+    }
+}
+
+fn live_pair_count(chain: &PreparedChain<'_>, expiry_index: usize) -> usize {
+    chain.pairs[expiry_index]
+        .iter()
+        .filter(|pair| {
+            chain.rows[pair.call].raw_spread().is_some()
+                && chain.rows[pair.put].raw_spread().is_some()
+        })
+        .count()
+}
+
+fn live_pairs(chain: &PreparedChain<'_>, expiry_index: usize) -> Vec<LivePair> {
+    chain.pairs[expiry_index]
+        .iter()
+        .filter_map(|pair| {
+            let call = chain.rows[pair.call].raw_spread()?;
+            let put = chain.rows[pair.put].raw_spread()?;
+            Some(LivePair::from_spreads(
+                pair.strike,
+                call,
+                put,
+                chain.pair_tick(*pair),
+            ))
+        })
+        .collect()
+}
+
 struct CounterfactualContext<'a> {
     input: &'a OptionChain,
     chain: &'a PreparedChain<'a>,
-    surface: &'a Surface,
+    surface: QuerySurface<'a>,
     cfg: &'a FitConfig,
-    anchor: Option<&'a Surface>,
+    anchor: Option<Anchor<'a>>,
 }
 
 struct CounterfactualOutcome {
@@ -387,14 +390,11 @@ impl CounterfactualContext<'_> {
             } => {
                 let reduced =
                     chain_without_strikes(self.input, self.chain, &[(expiry_index, strike)]);
-                Engine::solve_counterfactual(&reduced, self.cfg, self.anchor, CashPolicy::Joint)
+                solve_counterfactual(&reduced, self.cfg, self.anchor, CashPolicy::Joint)
             }
-            CounterfactualJob::NoPayments => Engine::solve_counterfactual(
-                self.input,
-                self.cfg,
-                self.anchor,
-                CashPolicy::NoPayments,
-            ),
+            CounterfactualJob::NoPayments => {
+                solve_counterfactual(self.input, self.cfg, self.anchor, CashPolicy::NoPayments)
+            }
         });
 
         let mut outcomes = outcomes.into_iter();
@@ -407,7 +407,7 @@ impl CounterfactualContext<'_> {
     fn assess_deletions(
         &self,
         candidates: Vec<Suspect>,
-        outcomes: &mut impl Iterator<Item = Option<Surface>>,
+        outcomes: &mut impl Iterator<Item = Option<Counterfactual>>,
         outcome: &mut CounterfactualOutcome,
     ) {
         let mut best_deletion: Option<(Suspect, CounterfactualSensitivity)> = None;
@@ -418,7 +418,7 @@ impl CounterfactualContext<'_> {
                 continue;
             };
             let candidate_sensitivity =
-                measure_sensitivity(self.surface, &alt, self.chain.min_tick());
+                measure_sensitivity(self.surface, alt.view(), self.chain.min_tick());
             let better = best_deletion.is_none_or(|(_, prev)| {
                 let (prev_tier, prev_mag) = sensitivity_rank(&prev);
                 let (cur_tier, cur_mag) = sensitivity_rank(&candidate_sensitivity);
@@ -448,7 +448,7 @@ impl CounterfactualContext<'_> {
 
     fn assess_smooth_carry(
         &self,
-        smooth_outcome: Option<Surface>,
+        smooth_outcome: Option<Counterfactual>,
         outcome: &mut CounterfactualOutcome,
     ) {
         outcome.reasons.push(ConfidenceReason::CompetingCarryModel);
@@ -458,13 +458,13 @@ impl CounterfactualContext<'_> {
             return;
         };
         let smooth_sensitivity =
-            measure_sensitivity(self.surface, &smooth_surface, self.chain.min_tick());
+            measure_sensitivity(self.surface, smooth_surface.view(), self.chain.min_tick());
         outcome.sensitivity = Some(match outcome.sensitivity {
             Some(existing) => merge_sensitivity(existing, smooth_sensitivity),
             None => smooth_sensitivity,
         });
         let Some((cash_gain, supporter, support_count)) =
-            evidence(self.chain, &smooth_surface, self.surface)
+            evidence(self.chain, smooth_surface.view(), self.surface)
         else {
             outcome.reasons.push(ConfidenceReason::IncompleteCheck);
             return;
@@ -475,14 +475,15 @@ impl CounterfactualContext<'_> {
         }
         let check_chain = chain_without_strikes(self.input, self.chain, &[supporter]);
         let Some(check_surface) =
-            Engine::solve_counterfactual(&check_chain, self.cfg, self.anchor, CashPolicy::Joint)
+            solve_counterfactual(&check_chain, self.cfg, self.anchor, CashPolicy::Joint)
         else {
             outcome.reasons.push(ConfidenceReason::IncompleteCheck);
             return;
         };
         let check_sensitivity =
-            measure_sensitivity(self.surface, &check_surface, self.chain.min_tick());
+            measure_sensitivity(self.surface, check_surface.view(), self.chain.min_tick());
         let has_div = check_surface
+            .view()
             .carry()
             .dividends()
             .is_some_and(|divs| !divs.is_empty());
@@ -515,7 +516,11 @@ fn max_abs_diff(first: &[f64], second: &[f64]) -> f64 {
         .fold(0.0_f64, f64::max)
 }
 
-fn measure_sensitivity(base: &Surface, alt: &Surface, min_tick: f64) -> CounterfactualSensitivity {
+fn measure_sensitivity(
+    base: QuerySurface<'_>,
+    alt: QuerySurface<'_>,
+    min_tick: f64,
+) -> CounterfactualSensitivity {
     let base_carry = base.carry();
     let alt_carry = alt.carry();
     let forward_ticks =
@@ -604,7 +609,7 @@ fn sensitivity_rank(sensitivity: &CounterfactualSensitivity) -> (u8, f64) {
     (tier, magnitude)
 }
 
-fn smooth_candidate(chain: &PreparedChain<'_>, surface: &Surface) -> bool {
+fn smooth_candidate(chain: &PreparedChain<'_>, surface: QuerySurface<'_>) -> bool {
     if !chain.spec.is_american() || chain.spec.is_futures() {
         return false;
     }
@@ -688,13 +693,13 @@ fn smooth_candidate(chain: &PreparedChain<'_>, surface: &Surface) -> bool {
 
 fn evidence(
     chain: &PreparedChain<'_>,
-    surface_first: &Surface,
-    surface_second: &Surface,
+    surface_first: QuerySurface<'_>,
+    surface_second: QuerySurface<'_>,
 ) -> Option<(f64, (usize, f64), usize)> {
     let mut gains: BTreeMap<(usize, u64), f64> = BTreeMap::new();
     for (expiry_index, expiry) in chain.expiries.iter().enumerate() {
-        let pricer_first = surface_first.expiry(expiry_index)?.pricer();
-        let pricer_second = surface_second.expiry(expiry_index)?.pricer();
+        let pricer_first = listed_expiry(surface_first, expiry_index)?.pricer();
+        let pricer_second = listed_expiry(surface_second, expiry_index)?.pricer();
         for row in &chain.rows[expiry.rows.clone()] {
             let Some(spread) = row.raw_spread() else {
                 continue;
@@ -747,7 +752,7 @@ fn evidence(
 
 fn assess_carry_identification(
     chain: &PreparedChain<'_>,
-    carry: &CarryCurve,
+    carry: &Carry,
 ) -> (Vec<usize>, Vec<usize>) {
     let upfront_linear = carry.discount_factors().is_some();
     let mut weak_forwards = Vec::new();
@@ -817,7 +822,7 @@ fn assess_carry_identification(
 
 fn assess_rate_disagreement(
     chain: &PreparedChain<'_>,
-    carry: &CarryCurve,
+    carry: &Carry,
     cfg: &FitConfig,
     weak_discounts: &[usize],
 ) -> (Vec<usize>, Option<f64>, bool) {
@@ -864,7 +869,7 @@ fn assess_rate_disagreement(
 
 fn assess_dividend_disagreement(
     chain: &PreparedChain<'_>,
-    surface: &Surface,
+    surface: QuerySurface<'_>,
 ) -> (Vec<usize>, Option<f64>, bool) {
     let has_declared_amount = chain.expiries.iter().any(|expiry| {
         expiry
@@ -978,7 +983,7 @@ fn local_atm_spread<'a>(
 
 fn find_actionable_suspects(
     chain: &PreparedChain<'_>,
-    carry: &CarryCurve,
+    carry: &Carry,
     cfg: &FitConfig,
 ) -> Vec<Suspect> {
     let mut suspects = Vec::new();
@@ -1194,7 +1199,7 @@ fn rank_expiry(
     winner.map(|(suspect, _)| suspect)
 }
 
-fn find_thin_suspect(chain: &PreparedChain<'_>, carry: &CarryCurve) -> Option<Suspect> {
+fn find_thin_suspect(chain: &PreparedChain<'_>, carry: &Carry) -> Option<Suspect> {
     if chain.spec.is_inverse() {
         return None;
     }

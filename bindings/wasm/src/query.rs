@@ -42,25 +42,6 @@ pub(super) struct Query(Operation);
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
-enum Operation {
-    Pricing(Settings, PriceQuery),
-    Iv(f64),
-    IvSmoothed(f64),
-    TotalVariance(f64),
-    Smile(SmileOp),
-    ModelFreeVariance,
-    ModelFreeVarianceIn(Option<f64>, Option<f64>),
-    Distribution(Coordinate, Option<Restriction>, Probability),
-    Condition(Coordinate, Option<Restriction>, Option<f64>, Option<f64>),
-    Evaluate {
-        strikes: Vec<f64>,
-        fields: Vec<String>,
-        basis: Option<String>,
-    },
-}
-
-#[derive(Deserialize)]
-#[serde(rename_all = "camelCase")]
 pub(super) enum InterpolatedOperation {
     Summary,
     EuropeanPrice(OptionKind, f64),
@@ -86,13 +67,6 @@ pub(super) enum SmileOp {
     DualGreeks(OptionKind, f64),
 }
 
-fn basis(name: Option<String>) -> Result<DeltaBasis, Failure> {
-    match name {
-        None => Ok(DeltaBasis::Forward),
-        Some(name) => unfold_bindings::delta_basis(&name).map_err(invalid),
-    }
-}
-
 // Both views expose the same inherent methods, without a shared core trait.
 macro_rules! dispatch_smile {
     ($e:ident, $op:ident) => {
@@ -113,12 +87,6 @@ macro_rules! dispatch_smile {
     };
 }
 
-#[derive(Serialize)]
-struct InterpolatedSummary<'a> {
-    delivery: Option<&'a str>,
-    carry: CarryPoint,
-}
-
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub(super) enum Probability {
@@ -135,72 +103,6 @@ pub(super) enum Probability {
     ProbBetween(f64, f64),
     QuotedMass,
     Quantile(f64),
-}
-
-#[derive(Clone, Copy, Deserialize, PartialEq)]
-struct Settings {
-    coordinate: Strike,
-    min_tree_steps: Option<TreeSteps>,
-}
-
-#[derive(Clone, Copy, Deserialize, PartialEq)]
-#[serde(rename_all = "camelCase")]
-enum Strike {
-    Price,
-    Normalized,
-    LogMoneyness,
-}
-
-// JS numbers use f64 on the wire, including integer-valued settings. Check
-// before casting so truncation and Rust's saturating float casts cannot apply.
-#[derive(Clone, Copy, Deserialize, PartialEq)]
-#[serde(try_from = "f64")]
-struct TreeSteps(usize);
-
-impl TryFrom<f64> for TreeSteps {
-    type Error = &'static str;
-
-    fn try_from(n: f64) -> Result<Self, Self::Error> {
-        if n.fract() != 0.0 || !(0.0..=f64::from(u32::MAX)).contains(&n) {
-            return Err("min_tree_steps must be a nonnegative 32-bit integer");
-        }
-        Ok(Self(n as usize))
-    }
-}
-
-#[derive(Deserialize)]
-#[serde(rename_all = "camelCase")]
-enum PriceQuery {
-    Validate,
-    Price(OptionKind, f64),
-    Prices(Vec<(OptionKind, f64)>),
-    EuropeanPrice(OptionKind, f64),
-    EarlyExercisePremium(OptionKind, f64),
-}
-
-impl Settings {
-    fn pricer(self, expiry: Expiry<'_>) -> unfold_core::Result<Pricer<'_>> {
-        let mut pricer = expiry.pricer();
-        if let Some(TreeSteps(n)) = self.min_tree_steps {
-            pricer = pricer.with_min_tree_steps(n)?;
-        }
-        Ok(match self.coordinate {
-            Strike::Price => pricer,
-            Strike::Normalized => pricer.normalized(),
-            Strike::LogMoneyness => pricer.log_moneyness(),
-        })
-    }
-}
-
-#[derive(PartialEq, Eq)]
-struct InterpolatedKey {
-    maturity_bits: u64,
-    query: OwnedCarryQuery,
-}
-
-struct Cache<'a> {
-    pricers: Vec<Option<(Settings, Pricer<'a>)>>,
-    interpolated: Option<(InterpolatedKey, InterpolatedExpiry<'a>)>,
 }
 
 // Keep only the last interpolation per surface so repeated queries share
@@ -330,6 +232,104 @@ impl CachedSurface {
             }
         })
     }
+}
+
+fn basis(name: Option<String>) -> Result<DeltaBasis, Failure> {
+    match name {
+        None => Ok(DeltaBasis::Forward),
+        Some(name) => unfold_bindings::delta_basis(&name).map_err(invalid),
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+enum Operation {
+    Pricing(Settings, PriceQuery),
+    Iv(f64),
+    IvSmoothed(f64),
+    TotalVariance(f64),
+    Smile(SmileOp),
+    ModelFreeVariance,
+    ModelFreeVarianceIn(Option<f64>, Option<f64>),
+    Distribution(Coordinate, Option<Restriction>, Probability),
+    Condition(Coordinate, Option<Restriction>, Option<f64>, Option<f64>),
+    Evaluate {
+        strikes: Vec<f64>,
+        fields: Vec<String>,
+        basis: Option<String>,
+    },
+}
+
+#[derive(Serialize)]
+struct InterpolatedSummary<'a> {
+    delivery: Option<&'a str>,
+    carry: CarryPoint,
+}
+
+#[derive(Clone, Copy, Deserialize, PartialEq)]
+struct Settings {
+    coordinate: Strike,
+    min_tree_steps: Option<TreeSteps>,
+}
+
+#[derive(Clone, Copy, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+enum Strike {
+    Price,
+    Normalized,
+    LogMoneyness,
+}
+
+// JS numbers use f64 on the wire, including integer-valued settings. Check
+// before casting so truncation and Rust's saturating float casts cannot apply.
+#[derive(Clone, Copy, Deserialize, PartialEq)]
+#[serde(try_from = "f64")]
+struct TreeSteps(usize);
+
+impl TryFrom<f64> for TreeSteps {
+    type Error = &'static str;
+
+    fn try_from(n: f64) -> Result<Self, Self::Error> {
+        if n.fract() != 0.0 || !(0.0..=f64::from(u32::MAX)).contains(&n) {
+            return Err("min_tree_steps must be a nonnegative 32-bit integer");
+        }
+        Ok(Self(n as usize))
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+enum PriceQuery {
+    Validate,
+    Price(OptionKind, f64),
+    Prices(Vec<(OptionKind, f64)>),
+    EuropeanPrice(OptionKind, f64),
+    EarlyExercisePremium(OptionKind, f64),
+}
+
+impl Settings {
+    fn pricer(self, expiry: Expiry<'_>) -> unfold_core::Result<Pricer<'_>> {
+        let mut pricer = expiry.pricer();
+        if let Some(TreeSteps(n)) = self.min_tree_steps {
+            pricer = pricer.with_min_tree_steps(n)?;
+        }
+        Ok(match self.coordinate {
+            Strike::Price => pricer,
+            Strike::Normalized => pricer.normalized(),
+            Strike::LogMoneyness => pricer.log_moneyness(),
+        })
+    }
+}
+
+#[derive(PartialEq, Eq)]
+struct InterpolatedKey {
+    maturity_bits: u64,
+    query: OwnedCarryQuery,
+}
+
+struct Cache<'a> {
+    pricers: Vec<Option<(Settings, Pricer<'a>)>>,
+    interpolated: Option<(InterpolatedKey, InterpolatedExpiry<'a>)>,
 }
 
 fn dispatch_distribution(

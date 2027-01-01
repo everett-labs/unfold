@@ -45,6 +45,7 @@ use crate::lint::Diagnostics;
 use crate::lint::FileContext;
 use crate::lint::Rule;
 use crate::lint::SourceScope;
+use crate::lint::flatten_use_tree;
 use crate::lint::tokens::ScannedItem;
 use crate::lint::tokens::normalize_ident;
 use crate::lint::tokens::scan_tokens;
@@ -165,6 +166,7 @@ fn scan_import_tokens(
     diagnostics: &mut Diagnostics<'_>,
 ) {
     scan_tokens(tokens, &mut |scanned| match scanned {
+        ScannedItem::Ident(_) | ScannedItem::Impl(_) => {}
         ScannedItem::Use(item) => check_use_item(item, ctx, diagnostics),
         ScannedItem::Path(path) => {
             if path.leading_colon || path.preceded_by_dollar {
@@ -218,7 +220,12 @@ fn check_production_use(item: &ItemUse, ctx: &FileContext<'_>, diagnostics: &mut
             ),
             "crate" => {
                 let rel = &leaf.segments[1..];
-                if !is_public && !leaf.is_glob && !rel.is_empty() && ctx.crate_modules.contains(rel)
+                if !is_public
+                    && !leaf.is_glob
+                    && !rel.is_empty()
+                    && ctx.crate_modules.contains(rel)
+                    && (!ctx.value_reexports.contains(rel)
+                        || ctx.module_path.starts_with(&rel[..rel.len() - 1]))
                 {
                     diagnostics.report(
                         leaf.span,
@@ -466,54 +473,4 @@ fn intervening_lines(
         .lines()
         .skip(prev_end_line)
         .take(cur_start_line.saturating_sub(prev_end_line.saturating_add(1)))
-}
-
-struct UseLeaf {
-    segments: Vec<String>,
-    span: Span,
-    is_glob: bool,
-}
-
-fn flatten_use_tree(tree: &UseTree, prefix: &mut Vec<String>, out: &mut Vec<UseLeaf>) {
-    match tree {
-        UseTree::Path(path) => {
-            prefix.push(path.ident.to_string());
-            flatten_use_tree(&path.tree, prefix, out);
-            prefix.pop();
-        }
-        UseTree::Name(name) => {
-            let mut segments = prefix.clone();
-            if name.ident != "self" || segments.is_empty() {
-                segments.push(name.ident.to_string());
-            }
-            out.push(UseLeaf {
-                segments,
-                span: name.span(),
-                is_glob: false,
-            });
-        }
-        UseTree::Rename(rename) => {
-            let mut segments = prefix.clone();
-            if rename.ident != "self" || segments.is_empty() {
-                segments.push(rename.ident.to_string());
-            }
-            out.push(UseLeaf {
-                segments,
-                span: rename.span(),
-                is_glob: false,
-            });
-        }
-        UseTree::Glob(glob) => {
-            out.push(UseLeaf {
-                segments: prefix.clone(),
-                span: glob.span(),
-                is_glob: true,
-            });
-        }
-        UseTree::Group(group) => {
-            for item in &group.items {
-                flatten_use_tree(item, prefix, out);
-            }
-        }
-    }
 }
