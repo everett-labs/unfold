@@ -61,18 +61,26 @@ pub(super) struct Constraints {
 }
 
 impl Constraints {
-    pub fn with_capacity(columns: usize, rows: usize, entries: usize) -> Self {
+    pub(super) fn with_capacity(columns: usize, rows: usize, entries: usize) -> Self {
         Self {
             inequalities: ConstraintRows::with_capacity(columns, rows, entries),
             equalities: ConstraintRows::with_capacity(columns, 0, 0),
         }
     }
 
-    pub fn push_inequality(&mut self, terms: impl IntoIterator<Item = (usize, f64)>, rhs: f64) {
+    pub(super) fn push_inequality(
+        &mut self,
+        terms: impl IntoIterator<Item = (usize, f64)>,
+        rhs: f64,
+    ) {
         self.inequalities.push(terms, rhs);
     }
 
-    pub fn push_equality(&mut self, terms: impl IntoIterator<Item = (usize, f64)>, rhs: f64) {
+    pub(super) fn push_equality(
+        &mut self,
+        terms: impl IntoIterator<Item = (usize, f64)>,
+        rhs: f64,
+    ) {
         self.equalities.push(terms, rhs);
     }
 }
@@ -85,7 +93,7 @@ pub(super) struct Program {
 }
 
 impl Program {
-    pub fn new(p: CscMatrix<f64>, constraints: Constraints) -> Self {
+    pub(super) fn new(p: CscMatrix<f64>, constraints: Constraints) -> Self {
         let mut rows = constraints.inequalities;
         let mut cones = vec![SupportedConeT::NonnegativeConeT(rows.rhs().len())];
         let equalities = constraints.equalities;
@@ -97,7 +105,7 @@ impl Program {
         Self { p, a, b, cones }
     }
 
-    pub fn solve(&self, stage: &str, q: &[f64]) -> Result<Vec<f64>> {
+    pub(super) fn solve(&self, stage: &str, q: &[f64]) -> Result<Vec<f64>> {
         let settings = DefaultSettingsBuilder::default()
             .verbose(false)
             .tol_gap_abs(1e-10)

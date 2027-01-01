@@ -16,7 +16,7 @@
 //! workspace's `Cargo.toml` lint tables and `unfold-core`'s crate-level
 //! `#![cfg_attr(not(test), deny(...))]` production guards.
 
-pub fn check() -> io::Result<()> {
+pub(super) fn check() -> io::Result<()> {
     let root = Path::new(ROOT);
     let mut errors = Vec::new();
     collect_errors(root, &mut errors)?;

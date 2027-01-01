@@ -166,7 +166,7 @@ pub(super) struct ParityData {
 }
 
 impl ParityData {
-    pub fn prepaid_scale(&self, j: usize) -> f64 {
+    pub(super) fn prepaid_scale(&self, j: usize) -> f64 {
         match self.slices[j].reference {
             ForwardReference::Spot { .. } => self.spot_scale,
             ForwardReference::Observed { delivery_scale, .. } => delivery_scale,
@@ -187,11 +187,11 @@ pub(super) struct ParitySlice {
 
 impl ParitySlice {
     /// Limit a finer pair’s precision only to the extent other strikes agree.
-    pub fn width_floor(&self, pair_tick: f64) -> f64 {
+    pub(super) fn width_floor(&self, pair_tick: f64) -> f64 {
         pair_tick + self.cap_support * (self.precision_cap - pair_tick).max(0.0)
     }
 
-    pub fn has_overlap(&self) -> bool {
+    pub(super) fn has_overlap(&self) -> bool {
         let (lower, upper) = prepaid_bounds(&self.pairs, self.overlap_discount);
         lower <= upper
     }
@@ -202,7 +202,7 @@ impl ParitySlice {
 
     /// A generic rate prior should not pull a clean publication out of
     /// its spreads. At fixed F each non-ATM pair brackets D = (C-P)/(F-K).
-    pub fn discount_prior(&self, prior: f64) -> f64 {
+    pub(super) fn discount_prior(&self, prior: f64) -> f64 {
         let Some(anchor) = self.published.filter(ForwardAnchor::is_active) else {
             return prior;
         };
@@ -222,7 +222,7 @@ impl ParitySlice {
         prior + (anchor.weight / FULL_WEIGHT) * (projected - prior)
     }
 
-    pub fn forward_anchor(&self) -> Option<ForwardAnchor> {
+    pub(super) fn forward_anchor(&self) -> Option<ForwardAnchor> {
         match self.reference {
             ForwardReference::Spot { .. } => None,
             ForwardReference::Observed { .. } => self.published.filter(ForwardAnchor::is_active),
@@ -959,7 +959,7 @@ pub(super) enum ForwardReference {
 }
 
 impl ForwardReference {
-    pub fn price(self) -> f64 {
+    pub(super) fn price(self) -> f64 {
         match self {
             Self::Spot { forward, .. }
             | Self::Observed { forward, .. }

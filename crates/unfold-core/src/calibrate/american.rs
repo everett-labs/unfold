@@ -192,25 +192,25 @@ impl CalendarLimit {
 }
 
 #[derive(Clone, Copy, Default)]
-pub(super) struct CutStatus {
-    pub(super) exhausted: bool,
-    pub(super) widespread: bool,
+struct CutStatus {
+    exhausted: bool,
+    widespread: bool,
 }
 
 pub(super) struct Step<'a> {
     calendar_limit: Option<CalendarLimit>,
     spot: Option<SpotMode<'a>>,
-    pub(super) predictor: PredictorPolicy,
+    predictor: PredictorPolicy,
     tangents: Option<&'a Tangents>,
-    pub(super) cuts: CutStatus,
-    pub(super) current: &'a Surface,
+    cuts: CutStatus,
+    current: &'a Surface,
     reliability: &'a [f64],
     dynamic_weights: Option<DynamicWeights<'a>>,
     probe: &'a Probe<'a>,
     bounds: &'a [(f64, f64)],
     cfg: &'a AmericanFitConfig,
     selected: &'a [bool],
-    pub(super) damping: f64,
+    damping: f64,
     scaled: bool,
     basis: f64,
     basis_active: bool,
@@ -218,6 +218,32 @@ pub(super) struct Step<'a> {
     dividend_prior: Option<&'a DividendPrior>,
     fixed_curve_shift: Option<f64>,
     model: Variables<'a>,
+}
+
+impl Step<'_> {
+    pub(super) fn current(&self) -> &Surface {
+        self.current
+    }
+
+    pub(super) fn predictor(&self) -> PredictorPolicy {
+        self.predictor
+    }
+
+    pub(super) fn set_predictor(&mut self, predictor: PredictorPolicy) {
+        self.predictor = predictor;
+    }
+
+    pub(super) fn damping(&self) -> f64 {
+        self.damping
+    }
+
+    pub(super) fn mark_cuts_exhausted(&mut self) {
+        self.cuts.exhausted = true;
+    }
+
+    pub(super) fn mark_widespread_cuts(&mut self) {
+        self.cuts.widespread = true;
+    }
 }
 
 // A nonincreasing curve must satisfy every earlier upper and later lower bound.

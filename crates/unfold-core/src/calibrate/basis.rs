@@ -46,7 +46,7 @@ pub(crate) struct Basis {
 }
 
 impl Basis {
-    pub fn new(qp: &mut Qp, knots: Vec<f64>, power: f64, rate: f64) -> Self {
+    pub(super) fn new(qp: &mut Qp, knots: Vec<f64>, power: f64, rate: f64) -> Self {
         Self::build(qp, knots, power, rate, None, 0.)
     }
 
@@ -218,7 +218,7 @@ impl Basis {
         }
     }
 
-    pub fn call(&self, x: f64) -> Row {
+    pub(super) fn call(&self, x: f64) -> Row {
         let (l, r) = self.axis.bounds();
         if x < l {
             return Row::constant(1. - x) + self.put.clone() * (x / l).powf(self.axis.power());
@@ -237,7 +237,7 @@ impl Basis {
     /// In z=(K/F-1)/width the standardized density is width*C''.
     /// Spread each slope jump over its dual cell and integrate the squared
     /// result. Three adjacent densities touch only five call controls.
-    pub fn regularize(&self, qp: &mut Qp, local: &LocalWidth, r2: f64, r0: f64) {
+    pub(super) fn regularize(&self, qp: &mut Qp, local: &LocalWidth, r2: f64, r0: f64) {
         let width = local.atm;
         let x = self.axis.breaks();
         for (i, f) in self.densities.iter().enumerate() {
@@ -412,7 +412,7 @@ impl Basis {
         }
     }
 
-    pub fn solve(&self, solution: &[f64]) -> CallSpline {
+    pub(super) fn solve(&self, solution: &[f64]) -> CallSpline {
         // Differentiate the actual price controls independently of the
         // constraints, including at the two polynomial/tail joins.
         let controls: Vec<_> = self.calls.iter().map(|r| r.eval(solution)).collect();

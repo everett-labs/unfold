@@ -45,7 +45,7 @@ pub(crate) struct TreePrices {
 }
 
 impl TreePrices {
-    pub fn premium(&self) -> ExercisePremium {
+    pub(crate) fn premium(&self) -> ExercisePremium {
         ExercisePremium::new((self.american - self.european).max(0.0))
     }
 
@@ -79,7 +79,7 @@ impl ExerciseTree {
             .map(move |(&t, &(f, d))| (t, black_price(kind, f, strike, t, sigma, d)))
     }
 
-    pub fn price(&self, kind: OptionKind, strike: f64, sigma: f64) -> TreePrices {
+    pub(crate) fn price(&self, kind: OptionKind, strike: f64, sigma: f64) -> TreePrices {
         let european = black_price(
             kind,
             self.forward,

@@ -59,7 +59,7 @@ const RULES: &[&dyn Rule] = &[
     &ItemLayout,
 ];
 
-pub fn check() -> io::Result<()> {
+pub(super) fn check() -> io::Result<()> {
     let mut errors = Vec::new();
     for parent in ["crates", "bindings"] {
         let dir = Path::new(ROOT).join(parent);

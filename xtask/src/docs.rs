@@ -31,7 +31,7 @@ const CORE: &str = "crates/unfold-core/README.md";
 const PYPI: &str = "bindings/python/README.md";
 const REGISTRY: &[&str] = &[CORE, PYPI, "bindings/wasm/README.md"];
 
-pub fn check() {
+pub(super) fn check() {
     let mut errors = Vec::new();
     for &file in REPO.iter().chain(REGISTRY) {
         match fs::read_to_string(root().join(file)) {

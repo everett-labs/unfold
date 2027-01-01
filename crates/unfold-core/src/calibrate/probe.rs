@@ -380,7 +380,7 @@ impl<'a> Probe<'a> {
                     0.
                 };
                 let start = qp.num_vars();
-                let center = step.as_ref().map_or(pilot, |s| s.current.curve(j));
+                let center = step.as_ref().map_or(pilot, |s| s.current().curve(j));
                 let basis = Basis::around(&mut qp, center, tick, margin);
                 let shape = &self.prepared[j];
                 let smoothing = standalone_smoothing
@@ -496,8 +496,8 @@ impl<'a> Probe<'a> {
                     x.resize(qp.num_vars(), 0.);
                 }
                 let predictor = step
-                    .as_ref()
-                    .map_or(PredictorPolicy::StandardOnly, |s| s.predictor);
+                    .as_deref()
+                    .map_or(PredictorPolicy::StandardOnly, Step::predictor);
                 let (solution, status, predictor) = qp
                     .solve_joint(cfg.solver_tol, origin.as_deref(), predictor)
                     .with_context(|| format!("joint distribution solve {round}"))?;
@@ -506,11 +506,11 @@ impl<'a> Probe<'a> {
                     .iter()
                     .position(|c| !c.valid_controls(cfg.solver_tol));
                 if let Some(s) = step.as_mut() {
-                    s.predictor = if invalid.is_some() {
+                    s.set_predictor(if invalid.is_some() {
                         PredictorPolicy::StandardOnly
                     } else {
                         predictor
-                    };
+                    });
                 }
                 let Some(j) = invalid else {
                     break (solution, status, curves);
@@ -558,10 +558,10 @@ impl<'a> Probe<'a> {
                 // dampens instead of burning the remaining refinement rounds.
                 if let Some(s) = step
                     .as_mut()
-                    .filter(|s| s.damping < 1. && round >= 2 && exp_cuts > 500 && cont_cal > 50)
+                    .filter(|s| s.damping() < 1. && round >= 2 && exp_cuts > 500 && cont_cal > 50)
                 {
-                    s.cuts.exhausted = true;
-                    s.cuts.widespread = true;
+                    s.mark_cuts_exhausted();
+                    s.mark_widespread_cuts();
                     bail!(UnfoldError::solver_failure(
                         "distribution step left local trust region"
                     ));
@@ -587,8 +587,11 @@ impl<'a> Probe<'a> {
             let iterate = (active, solution.as_slice());
             let (cuts, cache) =
                 self.fixed_strike_cuts(&mut qp, &bases, &candidate, iterate, &mut history)?;
-            if let Some(s) = step.as_mut() {
-                s.cuts.widespread |= cuts > 2 * self.chain.expiries.len();
+            if let Some(s) = step
+                .as_mut()
+                .filter(|_| cuts > 2 * self.chain.expiries.len())
+            {
+                s.mark_widespread_cuts();
             }
             if cuts == 0 {
                 // Keep every observed peak. Extra samples only predict future
@@ -603,7 +606,7 @@ impl<'a> Probe<'a> {
             }
         }
         if let Some(s) = step {
-            s.cuts.exhausted = true;
+            s.mark_cuts_exhausted();
         }
         bail!(UnfoldError::solver_failure(
             "distribution certification limit reached"

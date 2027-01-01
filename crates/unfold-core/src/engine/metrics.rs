@@ -124,11 +124,16 @@ mod milliseconds {
     use serde::Serializer;
     use serde::de::Error;
 
-    pub fn serialize<S: Serializer>(duration: &Duration, serializer: S) -> Result<S::Ok, S::Error> {
+    pub(super) fn serialize<S: Serializer>(
+        duration: &Duration,
+        serializer: S,
+    ) -> Result<S::Ok, S::Error> {
         serializer.serialize_f64(duration.as_nanos() as f64 / 1_000_000.0)
     }
 
-    pub fn deserialize<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Duration, D::Error> {
+    pub(super) fn deserialize<'de, D: Deserializer<'de>>(
+        deserializer: D,
+    ) -> Result<Duration, D::Error> {
         let ms = f64::deserialize(deserializer)?;
         if !ms.is_finite() || ms < 0.0 {
             return Err(D::Error::custom(

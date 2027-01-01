@@ -76,11 +76,11 @@ impl<'a> TreeSchedule<'a> {
         self.times
     }
 
-    pub fn discount(&self, time: f64) -> f64 {
+    pub(crate) fn discount(&self, time: f64) -> f64 {
         interp_clamped_by(time, self.times, &self.log_discounts, monotone_lerp).exp()
     }
 
-    pub fn prepaid_with_dividends(&self, time: f64) -> f64 {
+    pub(crate) fn prepaid_with_dividends(&self, time: f64) -> f64 {
         let log_ratio = interp_clamped(time, self.times, &self.log_prepaid);
         let ratio = log_ratio.exp();
         let price = if ratio.is_finite() {
@@ -294,7 +294,7 @@ impl<'a> DeliverySchedule<'a> {
 }
 
 impl<'a> TreeMarket<'a> {
-    pub fn new(carry: &'a CarryCurve, volatility: &'a Surface) -> Self {
+    pub(crate) fn new(carry: &'a CarryCurve, volatility: &'a Surface) -> Self {
         let schedules = carry
             .calendar
             .groups()
@@ -319,7 +319,7 @@ impl<'a> TreeMarket<'a> {
     }
 
     // Calibration uses the same grid here and in tangent_for_expiry.
-    pub fn for_expiry(&self, j: usize, min_steps: usize) -> ExerciseTree {
+    pub(crate) fn for_expiry(&self, j: usize, min_steps: usize) -> ExerciseTree {
         ExerciseTree::from_carry(
             self.carry,
             j,
@@ -445,7 +445,7 @@ pub(crate) struct TerminalPrices {
 
 impl TerminalPrices {
     // Futures trees depend only on their delivery block, even after interleaving.
-    pub fn extend_delivery(&mut self, indices: &[usize], block: Self) {
+    pub(crate) fn extend_delivery(&mut self, indices: &[usize], block: Self) {
         self.trees.extend(
             block
                 .trees
@@ -454,11 +454,11 @@ impl TerminalPrices {
         );
     }
 
-    pub fn retain_refined(&mut self) {
+    pub(crate) fn retain_refined(&mut self) {
         self.trees.retain(|&(_, _, refine), _| refine);
     }
 
-    pub fn merge(&mut self, other: Self) {
+    pub(crate) fn merge(&mut self, other: Self) {
         for (key, tree) in other.trees {
             match self.trees.entry(key) {
                 Entry::Vacant(v) => {
@@ -469,7 +469,7 @@ impl TerminalPrices {
         }
     }
 
-    pub fn for_audit(
+    pub(crate) fn for_audit(
         &mut self,
         j: usize,
         min_steps: usize,
@@ -482,7 +482,12 @@ impl TerminalPrices {
     }
 
     // Each validated quote occurs once. No need to retain scoring-only trees or prices.
-    pub fn for_scoring(&self, j: usize, min_steps: usize, refine: bool) -> Option<&TerminalTree> {
+    pub(crate) fn for_scoring(
+        &self,
+        j: usize,
+        min_steps: usize,
+        refine: bool,
+    ) -> Option<&TerminalTree> {
         self.trees.get(&(j, min_steps, refine))
     }
 }
@@ -493,20 +498,20 @@ pub(crate) struct TerminalTree {
 }
 
 impl TerminalTree {
-    pub fn new(tree: Arc<ExerciseTree>) -> Self {
+    pub(crate) fn new(tree: Arc<ExerciseTree>) -> Self {
         Self {
             tree,
             prices: BTreeMap::new(),
         }
     }
 
-    pub fn get(&self, kind: OptionKind, strike: f64) -> Option<ContractPrice> {
+    pub(crate) fn get(&self, kind: OptionKind, strike: f64) -> Option<ContractPrice> {
         self.prices
             .get(&(strike.to_bits(), kind == OptionKind::Call))
             .copied()
     }
 
-    pub fn insert(&mut self, kind: OptionKind, strike: f64, price: ContractPrice) {
+    pub(crate) fn insert(&mut self, kind: OptionKind, strike: f64, price: ContractPrice) {
         self.prices
             .insert((strike.to_bits(), kind == OptionKind::Call), price);
     }
@@ -552,13 +557,13 @@ pub(crate) struct ExerciseFloor {
 }
 
 impl ExerciseFloor {
-    pub fn immediate(underlying: f64) -> Self {
+    pub(crate) fn immediate(underlying: f64) -> Self {
         Self {
             underlying,
             earlier: Vec::new(),
         }
     }
-    pub fn new(carry: &CarryCurve, j: usize) -> Self {
+    pub(crate) fn new(carry: &CarryCurve, j: usize) -> Self {
         if carry.is_futures() {
             let group = carry.calendar.group_of(j);
             if !carry.shares_futures_tree(group) {

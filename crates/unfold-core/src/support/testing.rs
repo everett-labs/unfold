@@ -54,7 +54,7 @@ pub(crate) struct CrrMarket<'a> {
 }
 
 impl CrrMarket<'_> {
-    pub fn expiries(
+    pub(crate) fn expiries(
         &self,
         times: &[f64],
         strikes: impl Iterator<Item = f64> + Clone,
@@ -84,7 +84,7 @@ impl CrrMarket<'_> {
 
     // Recombining CRR tree on spot less the escrowed cash. Restore the
     // remaining cash before exercise, including at the ex-date node.
-    pub fn price(&self, kind: OptionKind, k: f64, t: f64) -> f64 {
+    pub(crate) fn price(&self, kind: OptionKind, k: f64, t: f64) -> f64 {
         let n = 600;
         let dt = t / n as f64;
         let u = (self.sigma * dt.sqrt()).exp();

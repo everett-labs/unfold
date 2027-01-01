@@ -92,7 +92,7 @@ pub(super) struct Calibrated {
 }
 
 impl Calibration<'_> {
-    pub fn run(self) -> Result<Calibrated> {
+    pub(super) fn run(self) -> Result<Calibrated> {
         if self.chain.spec.is_american() {
             self.american()
         } else {

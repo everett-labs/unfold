@@ -49,7 +49,7 @@ pub(crate) struct Row {
     terms: Vec<(usize, f64)>,
 }
 impl Row {
-    pub fn has_terms(&self) -> bool {
+    pub(super) fn has_terms(&self) -> bool {
         !self.terms.is_empty()
     }
     /// Append a scaled column without allocating a temporary row for each knot.
@@ -65,20 +65,20 @@ impl Row {
         self.terms
             .extend(column.terms.iter().map(|&(i, v)| (i, v * slope)));
     }
-    pub fn constant(value: f64) -> Self {
+    pub(super) fn constant(value: f64) -> Self {
         Self {
             const_term: value,
             ..Self::default()
         }
     }
-    pub fn fixed_step(value: f64) -> Self {
+    pub(super) fn fixed_step(value: f64) -> Self {
         Self {
             const_term: value,
             reference_delta: -value,
             terms: vec![],
         }
     }
-    pub fn var(index: usize) -> Self {
+    pub(super) fn var(index: usize) -> Self {
         Self {
             terms: vec![(index, 1.)],
             ..Self::default()
@@ -114,12 +114,12 @@ impl Row {
         let rhs = self.const_term.abs().max(1.);
         rhs.max(self.norm() / COEFFICIENT_LIMIT).recip()
     }
-    pub fn eval(&self, x: &[f64]) -> f64 {
+    pub(super) fn eval(&self, x: &[f64]) -> f64 {
         self.terms
             .iter()
             .fold(self.const_term, |sum, &(j, v)| sum + v * x[j])
     }
-    pub fn constant_term(&self) -> f64 {
+    pub(super) fn constant_term(&self) -> f64 {
         self.const_term
     }
 }
@@ -331,7 +331,7 @@ pub(crate) struct Qp {
 impl Qp {
     // Freeze R(x) - R(accepted) before introducing quote slacks. The
     // solver omits R(0), so reference_cost tracks R(accepted) - R(0).
-    pub fn regularizer(&self) -> impl Fn(&[f64]) -> f64 + Send + Sync + use<> {
+    pub(super) fn regularizer(&self) -> impl Fn(&[f64]) -> f64 + Send + Sync + use<> {
         let q = self.linear.clone();
         let reference = self.reference_cost;
         let h = self
@@ -347,7 +347,7 @@ impl Qp {
     }
     // Density wing slacks use absolute coordinates even when spline
     // controls are increments. Subtract the old positive-part cost.
-    pub fn wing_penalty(&mut self, excess: Row, weight: f64) {
+    pub(super) fn wing_penalty(&mut self, excess: Row, weight: f64) {
         let accepted = excess.const_term + excess.reference_delta;
         self.reference_cost += weight * accepted.max(0.).powi(2);
         self.add_slope(&excess, 2. * weight * accepted.max(0.));
@@ -357,13 +357,13 @@ impl Qp {
         self.slack_le(excess, u.clone());
         self.penalty(u, weight);
     }
-    pub fn wing_slacks(&self) -> Vec<(usize, Row)> {
+    pub(super) fn wing_slacks(&self) -> Vec<(usize, Row)> {
         self.wing_slacks.clone()
     }
     /// Largest step multiplier `alpha >= 1` for which `alpha * x` preserves
     /// every physical inequality (plus any advisory inequality satisfied at `x`)
     /// within solver feasibility tolerance.
-    pub fn max_extrapolation(&self, x: &[f64], tol: f64) -> f64 {
+    pub(super) fn max_extrapolation(&self, x: &[f64], tol: f64) -> f64 {
         let mut max_alpha = f64::INFINITY;
         let bound = |row: &Row, max_alpha: &mut f64| {
             let c = row.const_term;
@@ -383,7 +383,7 @@ impl Qp {
         max_alpha.max(1.)
     }
     #[cfg(test)]
-    pub fn eval_objective(&self, x: &[f64]) -> f64 {
+    pub(super) fn eval_objective(&self, x: &[f64]) -> f64 {
         let linear: f64 = self.linear.iter().zip(x).map(|(a, b)| a * b).sum();
         let quad: f64 = self
             .hessian
@@ -393,10 +393,10 @@ impl Qp {
         linear + quad
     }
 
-    pub fn num_vars(&self) -> usize {
+    pub(super) fn num_vars(&self) -> usize {
         self.linear.len()
     }
-    pub fn tag_vars(&mut self, start: usize, input_index: usize) {
+    pub(super) fn tag_vars(&mut self, start: usize, input_index: usize) {
         self.var_expiry.resize(self.num_vars(), None);
         self.var_expiry[start..].fill(Some(input_index));
     }
@@ -417,7 +417,7 @@ impl Qp {
         }
         vars
     }
-    pub fn var(&mut self) -> Row {
+    pub(super) fn var(&mut self) -> Row {
         self.hessian.columns.push(Vec::new());
         self.reference_gradient.push(0.);
         self.linear.push(0.);
@@ -431,20 +431,20 @@ impl Qp {
     pub(super) fn le_in_ticks(&mut self, l: Row, r: Row, tick: f64) {
         self.le((l - r) * tick.recip(), Row::default());
     }
-    pub fn le(&mut self, l: Row, r: Row) {
+    pub(super) fn le(&mut self, l: Row, r: Row) {
         self.physical_inequalities.push(self.inequalities.len());
         self.inequalities.push((l - r).canonical());
     }
     /// Advisory inequality (`l <= r`) that is enforced whenever compatible
     /// with the hard no-arbitrage constraints, and dropped automatically if
     /// Clarabel certifies primal infeasibility.
-    pub fn advisory_le(&mut self, l: Row, r: Row) {
+    pub(super) fn advisory_le(&mut self, l: Row, r: Row) {
         self.advisory.push((l - r).canonical());
     }
     // A fine-tick quote can dwarf both wing prices and curvature on
     // wide intervals. Give each shape row at least the sensitivity of
     // one price in ticks, preserving stronger narrow-interval rows.
-    pub fn nonnegative(&mut self, row: Row, min_norm: f64) {
+    pub(super) fn nonnegative(&mut self, row: Row, min_norm: f64) {
         let row = row.canonical();
         let norm = row.norm();
         let scale = if norm > 0. && norm < min_norm {
@@ -474,7 +474,7 @@ impl Qp {
         }
     }
 
-    pub fn cost(&mut self, row: &Row, w: f64) {
+    pub(super) fn cost(&mut self, row: &Row, w: f64) {
         self.add_slope(row, w);
         self.reference_cost += w * row.reference_delta;
         self.add_linear_terms(row, w);
@@ -484,7 +484,7 @@ impl Qp {
             self.linear[j] += v * w;
         }
     }
-    pub fn penalty(&mut self, row: Row, w: f64) {
+    pub(super) fn penalty(&mut self, row: Row, w: f64) {
         self.penalty_with_damping(&row.canonical(), 0., w, 0.);
     }
 
@@ -508,7 +508,7 @@ impl Qp {
             self.hessian.add_column(j, &terms[..=end], 2. * weight * b);
         }
     }
-    pub fn expand(&mut self, r: &Row, w: f64) {
+    pub(super) fn expand(&mut self, r: &Row, w: f64) {
         self.expand_clipped(r, w, 1.);
     }
     // Extend w*r²/2 to min_t w*((r-t)²/2 + clip*|t|) in the original
@@ -528,7 +528,7 @@ impl Qp {
         self.slack_le(t * -1., v.clone());
         self.add_linear_terms(&v, w * clip);
     }
-    pub fn hinge(&mut self, r: Row, w: f64) {
+    pub(super) fn hinge(&mut self, r: Row, w: f64) {
         self.add_slope(&r, w * (r.const_term + r.reference_delta).clamp(0., 1.));
         let (u, v) = self.loss_vars(&r);
         self.slack_le(r - u.clone(), v.clone());
@@ -633,7 +633,7 @@ impl Qp {
     // With x = S y transform the complete objective and every inequality.
     // Check absolute control bounds after mapping back to x, since the
     // variable norm in Clarabel's relative feasibility test changes.
-    pub fn equilibrated(&self, tol: f64) -> Result<(Vec<f64>, SolverStatus)> {
+    pub(super) fn equilibrated(&self, tol: f64) -> Result<(Vec<f64>, SolverStatus)> {
         let mut norm = vec![0_f64; self.linear.len()];
         let mut qp = self.clone();
         let h = &mut qp.hessian;
@@ -677,7 +677,7 @@ impl Qp {
         Ok((x, status))
     }
 
-    pub fn solve(&self, tol: f64) -> Result<(Vec<f64>, SolverStatus)> {
+    pub(super) fn solve(&self, tol: f64) -> Result<(Vec<f64>, SolverStatus)> {
         self.attempt(tol, SolveMode::Standard)
             .map_err(SolveOutcome::into_err)
     }
@@ -913,7 +913,7 @@ fn backsolve(matrix: &Band, mut x: Vec<f64>) -> Vec<f64> {
 }
 
 impl Qp {
-    pub fn probe(self, huber: Vec<(Row, f64)>) -> Result<Vec<f64>> {
+    pub(super) fn probe(self, huber: Vec<(Row, f64)>) -> Result<Vec<f64>> {
         let n = self.linear.len();
         let mut base = vec![[0.; BAND]; n];
         for (i, j, v) in self.hessian.entries() {

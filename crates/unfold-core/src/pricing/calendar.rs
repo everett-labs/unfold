@@ -319,11 +319,11 @@ pub(crate) struct CalendarPrice {
 }
 
 impl CalendarPrice {
-    pub fn value(self) -> f64 {
+    pub(crate) fn value(self) -> f64 {
         self.price.value()
     }
 
-    pub fn shifted(
+    pub(crate) fn shifted(
         self,
         pricers: &CalendarPricers<'_>,
         kind: OptionKind,

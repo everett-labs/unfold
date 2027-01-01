@@ -15,7 +15,6 @@
 pub(super) mod spot;
 
 use super::*;
-use crate::ContractSpec;
 use crate::ExerciseStyle::American;
 use crate::ExpiryQuotes;
 use crate::OptionChain;

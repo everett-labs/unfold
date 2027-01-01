@@ -18,11 +18,11 @@
 pub(crate) struct ExercisePremium(f64);
 
 impl ExercisePremium {
-    pub fn new(value: f64) -> Self {
+    pub(crate) fn new(value: f64) -> Self {
         Self(value)
     }
 
-    pub fn value(self) -> f64 {
+    pub(crate) fn value(self) -> f64 {
         self.0
     }
 }
@@ -31,11 +31,11 @@ impl ExercisePremium {
 pub(crate) struct RawPrice(f64);
 
 impl RawPrice {
-    pub fn new(value: f64) -> Self {
+    pub(crate) fn new(value: f64) -> Self {
         Self(value)
     }
 
-    pub fn value(self) -> f64 {
+    pub(crate) fn value(self) -> f64 {
         self.0
     }
 }
@@ -47,15 +47,15 @@ pub(crate) struct RawSpread {
 }
 
 impl RawSpread {
-    pub fn width(self) -> f64 {
+    pub(crate) fn width(self) -> f64 {
         self.ask.value() - self.bid.value()
     }
 
-    pub fn midpoint(self) -> RawPrice {
+    pub(crate) fn midpoint(self) -> RawPrice {
         RawPrice(0.5 * (self.bid.value() + self.ask.value()))
     }
 
-    pub fn minus(self, other: Self) -> PriceDifference {
+    pub(crate) fn minus(self, other: Self) -> PriceDifference {
         PriceDifference {
             bid: self.bid.value() - other.ask.value(),
             ask: self.ask.value() - other.bid.value(),
@@ -71,7 +71,7 @@ pub(crate) struct PriceDifference {
 }
 
 impl PriceDifference {
-    pub fn width(self) -> f64 {
+    pub(crate) fn width(self) -> f64 {
         self.ask - self.bid
     }
 }
@@ -80,15 +80,15 @@ impl PriceDifference {
 pub(crate) struct NormalizedCall(f64);
 
 impl NormalizedCall {
-    pub fn new(value: f64) -> Self {
+    pub(crate) fn new(value: f64) -> Self {
         Self(value)
     }
 
-    pub fn to_contract_call(self, scale: f64) -> EuropeanCall {
+    pub(crate) fn to_contract_call(self, scale: f64) -> EuropeanCall {
         EuropeanCall(self.0 * scale)
     }
 
-    pub fn value(self) -> f64 {
+    pub(crate) fn value(self) -> f64 {
         self.0
     }
 }
@@ -98,7 +98,7 @@ impl NormalizedCall {
 pub(crate) struct EuropeanCall(f64);
 
 impl EuropeanCall {
-    pub fn value(self) -> f64 {
+    pub(crate) fn value(self) -> f64 {
         self.0
     }
 }
@@ -108,11 +108,11 @@ impl EuropeanCall {
 pub(crate) struct ContractPrice(f64);
 
 impl ContractPrice {
-    pub fn new(value: f64) -> Self {
+    pub(crate) fn new(value: f64) -> Self {
         Self(value)
     }
 
-    pub fn value(self) -> f64 {
+    pub(crate) fn value(self) -> f64 {
         self.0
     }
 }

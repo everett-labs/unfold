@@ -41,7 +41,7 @@ pub(crate) fn valid_width(width: f64) -> bool {
 /// may differ from the polynomial endpoint by a solver residual.
 /// Return the largest gap per strike above a finite, nonnegative tolerance,
 /// or a single NaN pair if separation cannot be certified.
-pub fn violations(early: &CallSpline, late: &CallSpline, tol: f64) -> Vec<(f64, f64)> {
+pub(crate) fn violations(early: &CallSpline, late: &CallSpline, tol: f64) -> Vec<(f64, f64)> {
     calendar_cuts(early, late, tol).unwrap_or_else(|| vec![(f64::NAN, f64::NAN)])
 }
 
@@ -347,7 +347,7 @@ impl CallSpline {
         Self::build(self.axis.clone(), controls, put)
     }
 
-    pub fn breaks(&self) -> &[f64] {
+    pub(crate) fn breaks(&self) -> &[f64] {
         self.axis.breaks()
     }
 
@@ -396,13 +396,13 @@ impl CallSpline {
         NormalizedCall::new(self.call(x))
     }
 
-    pub fn call(&self, x: f64) -> f64 {
+    pub(crate) fn call(&self, x: f64) -> f64 {
         self.eval(x, 0)
     }
-    pub fn slope(&self, x: f64) -> f64 {
+    pub(crate) fn slope(&self, x: f64) -> f64 {
         self.eval(x, 1)
     }
-    pub fn density(&self, x: f64) -> f64 {
+    pub(crate) fn density(&self, x: f64) -> f64 {
         self.eval(x, 2)
     }
 

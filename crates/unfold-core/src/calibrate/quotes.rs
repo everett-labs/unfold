@@ -130,7 +130,7 @@ pub(super) struct ExpiryObservations {
 pub(super) const LOG_STRIKE_TOLERANCE: f64 = 1e-12;
 
 impl ExpiryObservations {
-    pub fn smile_strikes(&self) -> Vec<f64> {
+    pub(super) fn smile_strikes(&self) -> Vec<f64> {
         let mut two_sided: Vec<f64> = self
             .rows
             .iter()
@@ -144,7 +144,7 @@ impl ExpiryObservations {
     /// Contiguous two-sided smile core around the forward in log-strike units.
     /// Stops at wide unquoted jumps or multi-strike ask-only deserts in the wings
     /// so isolated far-wing stale quotes cannot disable outer-wing decay.
-    pub fn smile_core(&self, two_sided: &[f64]) -> (f64, f64) {
+    pub(super) fn smile_core(&self, two_sided: &[f64]) -> (f64, f64) {
         let w = self.width;
 
         if two_sided.is_empty() {
@@ -249,11 +249,11 @@ impl LocalWidth {
     // For a secant s(k) through (0, atm) and (k, s), the derivative
     // of k/s(k) is atm/s². Its reciprocal measures local spacing in
     // log-strike without taking noisy differences of neighboring widths.
-    pub fn length(&self, width: f64) -> f64 {
+    pub(super) fn length(&self, width: f64) -> f64 {
         (width * (width / self.atm)).max(f64::EPSILON.sqrt() * self.atm)
     }
 
-    pub fn at(&self, x: f64) -> f64 {
+    pub(super) fn at(&self, x: f64) -> f64 {
         // Both distance and total width are in log-strike units. Require
         // two independent bounds, each relaxing by one width per width
         // of distance. Their second order statistic stays continuous even
@@ -273,7 +273,7 @@ impl LocalWidth {
             .max(f64::EPSILON.sqrt() * self.atm)
     }
 
-    pub fn right_at(&self, x: f64) -> f64 {
+    pub(super) fn right_at(&self, x: f64) -> f64 {
         let k = x.ln();
         if k <= 0. {
             return self.atm;
@@ -559,15 +559,15 @@ pub(super) fn observations(
 
 impl Observation {
     // Exercise changes executable bounds, not the listed strike grid.
-    pub fn has_spread(&self) -> bool {
+    pub(super) fn has_spread(&self) -> bool {
         self.raw_bid && self.ask.is_some()
     }
 
-    pub fn has_smile_spread(&self) -> bool {
+    pub(super) fn has_smile_spread(&self) -> bool {
         self.smile_spread
     }
 
-    pub fn probe_noise(&self) -> f64 {
+    pub(super) fn probe_noise(&self) -> f64 {
         self.noise.hypot(self.conflict)
     }
 

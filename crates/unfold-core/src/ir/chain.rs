@@ -233,7 +233,7 @@ pub(crate) struct Row {
 }
 
 impl Row {
-    pub fn raw_spread(&self) -> Option<RawSpread> {
+    pub(crate) fn raw_spread(&self) -> Option<RawSpread> {
         Some(RawSpread {
             bid: self.bid?,
             ask: self.ask?,
