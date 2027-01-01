@@ -15,6 +15,7 @@
 //! Clamped cubic calls on K/F. The second derivative interpolates its
 //! knot values linearly, so a single inequality per knot covers all K.
 
+/// Call spline, width and quoted strike range for one expiry.
 #[derive(Debug, Clone)]
 pub(crate) struct ExpirySpline {
     pub(crate) curve: CallSpline,
@@ -24,15 +25,16 @@ pub(crate) struct ExpirySpline {
 
 impl ExpirySpline {
     pub(crate) fn valid_width(width: f64) -> bool {
-        width.is_finite() && width > 0. && (4. * width).exp().is_finite()
+        width.is_finite() && width > 0.0 && (4.0 * width).exp().is_finite()
     }
 }
 
-#[derive(Clone, Debug)]
+/// Clamped cubic call curve on K/F with power and exponential tails.
+#[derive(Debug, Clone)]
 pub(crate) struct CallSpline {
     axis: Axis,
     controls: Vec<f64>,
-    /// Local power series in u=(x-left)/interval_width.
+    /// Local cubic coefficients in u = (x − left) / interval width.
     pub(crate) pieces: Vec<[f64; 4]>,
     pub(crate) put: f64,
     pub(crate) right: f64,
@@ -51,39 +53,36 @@ impl CallSpline {
 
     pub(crate) fn build(axis: Axis, controls: Vec<f64>, put: f64) -> Self {
         debug_assert_eq!(controls.len(), axis.breaks().len() + 2);
+
         let t = &axis.t;
         let slopes: Vec<_> = controls
             .windows(2)
             .enumerate()
-            .map(|(i, p)| 3. * (p[1] - p[0]) / (t[i + 4] - t[i + 1]))
+            .map(|(i, p)| 3.0 * (p[1] - p[0]) / (t[i + 4] - t[i + 1]))
             .collect();
+
         let densities: Vec<_> = slopes
             .windows(2)
             .enumerate()
-            .map(|(i, p)| 2. * (p[1] - p[0]) / (t[i + 4] - t[i + 2]))
+            .map(|(i, p)| 2.0 * (p[1] - p[0]) / (t[i + 4] - t[i + 2]))
             .collect();
+
         let pieces = axis
             .breaks()
             .windows(2)
             .enumerate()
             .map(|(i, p)| {
-                let value = |v: &[f64], degree| {
-                    axis.weights(i, p[0], degree)
-                        .iter()
-                        .zip(&v[i..])
-                        .map(|(w, c)| w * c)
-                        .sum::<f64>()
-                };
                 let h = p[1] - p[0];
                 [
-                    value(&controls, 3),
-                    h * value(&slopes, 2),
-                    h * h * densities[i] / 2.,
-                    h * h * (densities[i + 1] - densities[i]) / 6.,
+                    axis.basis_dot(i, p[0], 3, &controls),
+                    h * axis.basis_dot(i, p[0], 2, &slopes),
+                    h * h * densities[i] / 2.0,
+                    h * h * (densities[i + 1] - densities[i]) / 6.0,
                 ]
             })
             .collect();
-        CallSpline {
+
+        Self {
             axis,
             pieces,
             put,
@@ -129,47 +128,60 @@ impl CallSpline {
     }
 
     fn eval(&self, x: f64, order: Derivative) -> f64 {
-        let (l, r) = self.axis.bounds();
-        if x < l {
-            let p = self.axis.power;
-            return match order {
-                Derivative::Value => 1. - x + self.put * (x / l).powf(p),
-                Derivative::Slope => -1. + self.put * p / l * (x / l).powf(p - 1.),
-                Derivative::Density if self.put == 0. => 0.,
-                Derivative::Density => {
-                    let scale = self.put.abs().ln() + p.ln() + (p - 1.).ln() - 2. * l.ln();
-                    let power = if p == 2. {
-                        0.
-                    } else {
-                        (p - 2.) * (x.ln() - l.ln())
-                    };
-                    (scale + power).exp().copysign(self.put)
-                }
-            };
+        let (left, right) = self.axis.bounds();
+        if x < left {
+            self.eval_left_tail(x, left, order)
+        } else if x > right {
+            self.eval_right_tail(x, right, order)
+        } else {
+            self.eval_interior(x, order)
         }
-        if x > r {
-            // Scale the premium before the second multiplication: rate² can overflow.
-            let rate = self.axis.rate;
-            let v = self.right * (-rate * (x - r)).exp();
-            return match order {
-                Derivative::Value => v,
-                Derivative::Slope => -rate * v,
-                Derivative::Density => (rate * v) * rate,
-            };
+    }
+
+    fn eval_left_tail(&self, x: f64, left: f64, order: Derivative) -> f64 {
+        let p = self.axis.power;
+        match order {
+            Derivative::Value => 1.0 - x + self.put * (x / left).powf(p),
+            Derivative::Slope => -1.0 + self.put * p / left * (x / left).powf(p - 1.0),
+            Derivative::Density if self.put == 0.0 => 0.0,
+            Derivative::Density => {
+                let scale = self.put.abs().ln() + p.ln() + (p - 1.0).ln() - 2.0 * left.ln();
+                let power = if p == 2.0 {
+                    0.0
+                } else {
+                    (p - 2.0) * (x.ln() - left.ln())
+                };
+                (scale + power).exp().copysign(self.put)
+            }
         }
+    }
+
+    fn eval_right_tail(&self, x: f64, right: f64, order: Derivative) -> f64 {
+        let rate = self.axis.rate;
+        let value = self.right * (-rate * (x - right)).exp();
+        match order {
+            Derivative::Value => value,
+            Derivative::Slope => -rate * value,
+            // Scale the premium first because rate² can overflow.
+            Derivative::Density => (rate * value) * rate,
+        }
+    }
+
+    fn eval_interior(&self, x: f64, order: Derivative) -> f64 {
         let i = self.span(x);
         let h = self.breaks()[i + 1] - self.breaks()[i];
         let u = (x - self.breaks()[i]) / h;
         let [a, b, c, d] = self.pieces[i];
         match order {
             Derivative::Value => ((d * u + c) * u + b) * u + a,
-            Derivative::Slope => ((3. * d * u + 2. * c) * u + b) / h,
-            Derivative::Density => (6. * d * u + 2. * c) / (h * h),
+            Derivative::Slope => ((3.0 * d * u + 2.0 * c) * u + b) / h,
+            Derivative::Density => (6.0 * d * u + 2.0 * c) / (h * h),
         }
     }
 }
 
-#[derive(Clone, Debug)]
+/// Clamped knot vector and tail parameters for a call spline.
+#[derive(Debug, Clone)]
 pub(crate) struct Axis {
     t: Vec<f64>,
     power: f64,
@@ -182,6 +194,7 @@ impl Axis {
         debug_assert!(knots.iter().all(|k| k.is_finite()));
         debug_assert!(knots[0] > 0.0);
         debug_assert!(knots.windows(2).all(|w| w[0] < w[1]));
+
         let mut t = vec![knots[0]; 3];
         t.extend_from_slice(knots);
         t.extend([knots[knots.len() - 1]; 3]);
@@ -213,14 +226,15 @@ impl Axis {
         b[1..b.len() - 1].partition_point(|&u| u <= x)
     }
 
-    // Nonzero B-splines on interval i use consecutive controls starting
-    // at i. Differentiation removes one repeated knot at either end.
+    /// Nonzero B-splines on interval i use consecutive controls starting
+    /// at i. Differentiation removes one repeated knot at either end.
     pub(crate) fn weights(&self, i: usize, x: f64, degree: usize) -> [f64; 4] {
         debug_assert!(degree <= 3);
         debug_assert!(i + 1 < self.breaks().len());
-        let mut w = [1., 0., 0., 0.];
+
+        let mut w = [1.0, 0.0, 0.0, 0.0];
         for level in 1..=degree {
-            let mut carry = 0.;
+            let mut carry = 0.0;
             for (j, v) in w[..level].iter_mut().enumerate() {
                 let a = self.t[i + 4 + j - level];
                 let b = self.t[i + 4 + j];
@@ -233,13 +247,23 @@ impl Axis {
         w
     }
 
-    // Greville abscissae reproduce the affine call-put difference exactly.
+    /// Greville abscissae reproduce the affine call-put difference exactly.
     pub(crate) fn intrinsic(&self, i: usize) -> f64 {
-        let x = self.t[i + 1..=i + 3].iter().sum::<f64>() / 3.;
-        (1. - x).max(0.)
+        let x = self.t[i + 1..=i + 3].iter().sum::<f64>() / 3.0;
+        (1.0 - x).max(0.0)
+    }
+
+    fn basis_dot(&self, i: usize, x: f64, degree: usize, values: &[f64]) -> f64 {
+        self.weights(i, x, degree)
+            .iter()
+            .zip(&values[i..])
+            .map(|(w, c)| w * c)
+            .sum::<f64>()
     }
 }
 
+/// Requested value or derivative of the call curve.
+#[derive(Debug)]
 enum Derivative {
     Value,
     Slope,
@@ -257,6 +281,7 @@ impl CallSpline {
         rate: f64,
     ) -> Self {
         debug_assert_eq!(pieces.len() + 1, knots.len());
+
         Self {
             axis: Axis::new(&knots, power, rate),
             // Synthetic curves specify the local cubics directly and have no controls.
@@ -274,9 +299,15 @@ mod tests {
 
     #[test]
     fn span_owns_interior_knots_on_the_right_and_clamps_at_both_ends() {
-        let curve =
-            CallSpline::from_pieces(vec![0.5, 1., 1.5, 2.], vec![[0.; 4]; 3], 0., 0., 2., 1.);
-        let points = [0., 0.5, 0.75, 1., 1.25, 1.5, 2., 3.];
+        let curve = CallSpline::from_pieces(
+            vec![0.5, 1.0, 1.5, 2.0],
+            vec![[0.0; 4]; 3],
+            0.0,
+            0.0,
+            2.0,
+            1.0,
+        );
+        let points = [0.0, 0.5, 0.75, 1.0, 1.25, 1.5, 2.0, 3.0];
         assert_eq!(points.map(|x| curve.span(x)), [0, 0, 0, 1, 1, 2, 2, 2]);
     }
 
@@ -284,22 +315,24 @@ mod tests {
     #[test]
     #[should_panic]
     fn axis_rejects_an_infinite_right_endpoint() {
-        Axis::new(&[0.5, f64::INFINITY], 3., 2.);
+        Axis::new(&[0.5, f64::INFINITY], 3.0, 2.0);
     }
 
     #[test]
     fn singular_left_power_scales_before_overflow() {
-        let curve = |put| CallSpline::from_pieces(vec![0.5, 1.5], vec![[0.; 4]], put, 0., 1.01, 4.);
+        let curve =
+            |put| CallSpline::from_pieces(vec![0.5, 1.5], vec![[0.0; 4]], put, 0.0, 1.01, 4.0);
         let x = 5e-321;
-        assert_eq!(curve(0.).density(x), 0.);
+        assert_eq!(curve(0.0).density(x), 0.0);
         // Split x^-0.99 into a bounded power and a ratio of similar small numbers.
         let expected = 1.01 * 0.01 * (1e-320 / x) * (x / 0.5_f64).powf(0.01) / 0.5;
-        assert!((curve(1e-320).density(x) / expected - 1.).abs() < 1e-12);
+        assert!((curve(1e-320).density(x) / expected - 1.0).abs() < 1e-12);
     }
 
     #[test]
     fn tiny_right_premium_keeps_density_finite() {
-        let curve = CallSpline::from_pieces(vec![0.5, 1.5], vec![[0.; 4]], 0., 1e-320, 2., 1e155);
-        assert!(curve.density(2.).is_finite());
+        let curve =
+            CallSpline::from_pieces(vec![0.5, 1.5], vec![[0.0; 4]], 0.0, 1e-320, 2.0, 1e155);
+        assert!(curve.density(2.0).is_finite());
     }
 }

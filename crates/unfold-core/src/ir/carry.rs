@@ -16,33 +16,37 @@
 
 use crate::contract::ContractSpec;
 use crate::ir::chain::DeliveryCalendar;
-use crate::ir::chain::DeliveryGroup;
 
+/// Fitted carry curves and pricing inputs in maturity order.
 #[derive(Debug, Clone)]
 pub(crate) struct Carry {
+    /// Contract conventions for pricing and curve availability.
     pub(crate) spec: ContractSpec,
-    /// Expiry labels supplied with the quotes, ordered by maturity.
+    /// Expiry labels supplied with the quotes.
     pub(crate) expiries: Vec<Option<String>>,
-    /// Futures delivery identifiers in maturity order. Each missing identifier
-    /// denotes an independent expiry for futures. Spot entries are all `None`.
+    /// Futures delivery IDs. Unnamed futures are independent, and spot has no IDs.
     pub(crate) deliveries: Vec<Option<String>>,
+    /// Delivery groups and calendar pairs for these expiries.
     pub(crate) calendar: DeliveryCalendar,
-    /// Times to expiry in years.
+    /// Times to expiry T in years.
     pub(crate) times: Vec<f64>,
+    /// Discount factors D(T).
     pub(crate) d: Vec<f64>,
+    /// Prepaid forwards A(T) = D(T) F(T).
     pub(crate) a: Vec<f64>,
     /// Forward prices F(T).
     pub(crate) f: Vec<f64>,
+    /// Continuously compounded zero rates r(T).
     pub(crate) r: Vec<f64>,
+    /// Total implied yields q(T), including discrete dividends.
     pub(crate) q: Vec<f64>,
-    /// Numerical starting value for pricing schedules. Linear spot uses the
-    /// fitted spot, inverse uses the supplied spot or the first forward, and
-    /// futures use the first forward. Only [`Self::spot`] reports economic spot.
+    /// Pricing start S₀, using [`Self::spot`] or the first forward.
     pub(crate) s0: f64,
-    /// Fitted spot for linear spot options, the supplied spot reference for
-    /// inverse options, and `None` for futures.
+    /// Fitted spot for linear spot options, supplied spot for inverse, or `None` for futures.
     pub(crate) spot: Option<f64>,
+    /// Discrete dividend schedule for linear spot options only.
     pub(crate) dividends: Option<DividendSchedule>,
+    /// Continuous yields excluding published discrete dividends.
     pub(crate) q_cont: Vec<f64>,
     /// Origin of each forward, including any missing-data fallback.
     pub(crate) sources: Vec<CarrySource>,
@@ -57,28 +61,15 @@ impl Carry {
         debug_assert_eq!([self.d.len(), self.a.len(), self.f.len()], [n; 3]);
         debug_assert_eq!([self.r.len(), self.q.len(), self.q_cont.len()], [n; 3]);
         debug_assert_eq!(self.sources.len(), n);
-        debug_assert_eq!(
-            self.calendar
-                .groups()
-                .iter()
-                .map(|group| group.expiries().len())
-                .sum::<usize>(),
-            n
-        );
+        debug_assert_eq!(self.calendar.n_expiries(), n);
         debug_assert_eq!(
             self.dividends.is_some(),
             !self.spec.is_inverse() && !self.spec.is_futures()
         );
+
         if let Some(schedule) = &self.dividends {
             schedule.debug_assert_len(n);
         }
-    }
-
-    pub(crate) fn shares_futures_tree(&self, group: &DeliveryGroup) -> bool {
-        self.spec.is_american()
-            && self.spec.is_futures()
-            && !self.spec.is_futures_style_margin()
-            && group.expiries().len() > 1
     }
 
     /// Discount factors D(T) for upfront linear contracts.
@@ -112,16 +103,16 @@ impl Carry {
 
     /// Divide a linear price by its prepaid forward D F. Inverse quotes are
     /// already expressed in normalized units.
-    pub(crate) fn premium_scale(&self, expiry: usize) -> f64 {
+    pub(crate) fn premium_scale(&self, j: usize) -> f64 {
         if self.spec.is_inverse() {
             1.0
         } else {
-            self.a[expiry]
+            self.a[j]
         }
     }
 
     pub(crate) fn prepaid_with_published_dividends(&self, j: usize) -> f64 {
-        self.a[j] + self.dividends.as_ref().map_or(0., |s| s.published[j])
+        self.a[j] + self.dividends.as_ref().map_or(0.0, |s| s.published[j])
     }
 
     pub(crate) fn raw_dividend_pv_steps(&self) -> Option<&[f64]> {
@@ -137,7 +128,7 @@ impl Carry {
         if schedule.pv_steps[j] == 0.0 {
             return None;
         }
-        let start = j.checked_sub(1).map_or(0.0, |i| self.times[i]);
+        let start = j.checked_sub(1).map_or(0.0, |prev| self.times[prev]);
         let midpoint = start.midpoint(self.times[j]);
         schedule.ex_times[j].filter(|&t| t != midpoint)
     }
@@ -169,11 +160,17 @@ pub enum CarrySource {
 /// Discrete dividends inferred from a linear spot option chain.
 #[derive(Debug, Clone)]
 pub(crate) struct DividendSchedule {
+    /// Fitted dividend present value per expiry window before thresholding.
     pub(crate) raw_steps: Vec<f64>,
+    /// Published dividend present value per expiry window after thresholding.
     pub(crate) pv_steps: Vec<f64>,
+    /// Optional ex-dividend time in years for each window.
     pub(crate) ex_times: Vec<Option<f64>>,
+    /// Cumulative fitted present value through each expiry.
     pub(crate) cumulative: Vec<f64>,
+    /// Cumulative published present value through each expiry.
     pub(crate) published: Vec<f64>,
+    /// Nonzero published dividends in chronological order.
     pub(crate) events: Vec<ImpliedDividend>,
 }
 

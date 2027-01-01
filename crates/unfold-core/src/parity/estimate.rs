@@ -78,7 +78,7 @@ pub(super) fn american_seed_with_plateaus(
             }
             continue;
         }
-        let seed = ParitySolver::new(cfg).estimate(&chain.delivery_block(group))?;
+        let seed = ParitySolver::new(cfg).estimate(&chain.delivery_block(group.id()))?;
         for (i, &j) in indices.iter().enumerate() {
             slots[j] = Some((seed.f[i], seed.d[i], seed.a[i], seed.sources[i]));
         }
