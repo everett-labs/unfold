@@ -1052,8 +1052,8 @@ fn check_spot_consistency(chain: &OptionChain, fit: &crate::Fit) -> crate::Resul
     let mut books: Vec<_> = chain.expiries.iter().collect();
     books.sort_by(|a, b| a.maturity.total_cmp(&b.maturity));
     assert_eq!(surface.expiries().len(), books.len());
-    let carry = surface.view().carry();
-    let spot = carry.spot().expect("spot carry");
+    let carry = surface.view().carry;
+    let spot = carry.spot.expect("spot carry");
     assert!(spot.is_finite() && spot > 0.);
     let strikes: Vec<_> = books
         .iter()

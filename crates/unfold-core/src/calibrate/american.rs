@@ -370,7 +370,7 @@ impl Accepted {
         let ranges = listed_ranges(
             self.surface.carry(),
             listed,
-            self.surface.data.as_ref().resolved_quote_selection(),
+            &self.surface.data.quote_selection,
         );
         self.surface.set_listed_ranges(ranges);
         AmericanFit {
@@ -666,11 +666,7 @@ impl DeliverySolver<'_> {
             self.cfg.american.min_tree_steps,
             self.cfg.spline.solver_tol,
         );
-        let ranges = listed_ranges(
-            surface.carry(),
-            self.listed,
-            surface.data.as_ref().resolved_quote_selection(),
-        );
+        let ranges = listed_ranges(surface.carry(), self.listed, &surface.data.quote_selection);
         surface.set_listed_ranges(ranges);
         Ok(AmericanFit {
             surface: surface.data,
@@ -1255,12 +1251,12 @@ fn delivery_carry(carry: &Carry, local: &PreparedChain<'_>, indices: &[usize]) -
         expiries: indices.iter().map(|&j| carry.expiries[j].clone()).collect(),
         times: select(&carry.times),
         forwards: select(&carry.f),
-        sources: indices.iter().map(|&j| carry.sources()[j]).collect(),
+        sources: indices.iter().map(|&j| carry.sources[j]).collect(),
     }
     .linear(
         indices
             .iter()
-            .map(|&j| carry.deliveries()[j].clone())
+            .map(|&j| carry.deliveries[j].clone())
             .collect(),
         select(&carry.d),
         select(&carry.a),
@@ -1321,7 +1317,7 @@ fn trial_curve(
             dividend_steps: steps,
         },
         f,
-        carry.sources().to_vec(),
+        carry.sources.clone(),
         publication,
     )
 }

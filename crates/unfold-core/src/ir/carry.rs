@@ -322,46 +322,32 @@ pub(crate) fn carry_caps(t: f64) -> (f64, f64) {
 #[derive(Debug, Clone)]
 pub(crate) struct Carry {
     pub(crate) spec: ContractSpec,
+    /// Expiry labels supplied with the quotes, ordered by maturity.
     pub(crate) expiries: Vec<Option<String>>,
-    deliveries: Vec<Option<String>>,
+    /// Futures delivery identifiers in maturity order. Each missing identifier
+    /// denotes an independent expiry for futures. Spot entries are all `None`.
+    pub(crate) deliveries: Vec<Option<String>>,
     pub(crate) calendar: DeliveryCalendar,
+    /// Times to expiry in years.
     pub(crate) times: Vec<f64>,
     pub(crate) d: Vec<f64>,
     pub(crate) a: Vec<f64>,
+    /// Forward prices F(T).
     pub(crate) f: Vec<f64>,
     pub(crate) r: Vec<f64>,
     pub(crate) q: Vec<f64>,
     // Pricing schedules need a numeric starting value even when spot is unavailable.
     pub(crate) s0: f64,
-    spot: Option<f64>,
+    /// Fitted spot for linear spot options, the supplied spot reference for
+    /// inverse options, and `None` for futures.
+    pub(crate) spot: Option<f64>,
     pub(crate) dividends: Option<DividendSchedule>,
     pub(crate) q_cont: Vec<f64>,
-    sources: Vec<CarrySource>,
+    /// Origin of each forward, including any missing-data fallback.
+    pub(crate) sources: Vec<CarrySource>,
 }
 
 impl Carry {
-    /// Expiry labels supplied with the quotes, ordered by maturity.
-    pub(crate) fn labels(&self) -> &[Option<String>] {
-        &self.expiries
-    }
-
-    /// Futures delivery identifiers in maturity order. Each missing identifier
-    /// denotes an independent expiry for futures. Spot entries are all `None`.
-    pub(crate) fn deliveries(&self) -> &[Option<String>] {
-        &self.deliveries
-    }
-
-    /// Times to expiry in years.
-    pub(crate) fn maturities(&self) -> &[f64] {
-        &self.times
-    }
-
-    /// Fitted spot for linear spot options, the supplied spot reference for
-    /// inverse options, and `None` for futures.
-    pub(crate) fn spot(&self) -> Option<f64> {
-        self.spot
-    }
-
     pub(crate) fn shares_futures_tree(&self, group: &DeliveryGroup) -> bool {
         self.spec.is_american()
             && self.spec.is_futures()
@@ -371,11 +357,6 @@ impl Carry {
 
     pub(crate) fn is_futures(&self) -> bool {
         self.spec.is_futures()
-    }
-
-    /// Forward prices F(T).
-    pub(crate) fn forwards(&self) -> &[f64] {
-        &self.f
     }
 
     /// Discount factors D(T) for upfront linear contracts.
@@ -402,14 +383,9 @@ impl Carry {
     /// Implied discrete dividends in chronological order. Linear spot options
     /// return an empty slice if no dividends were detected. Futures and inverse
     /// options return `None`. Windows without dividends are omitted, so event
-    /// indices do not correspond to [`maturities()`](Self::maturities).
+    /// indices do not correspond to [`Self::times`].
     pub(crate) fn dividends(&self) -> Option<&[ImpliedDividend]> {
         self.dividends.as_ref().map(|d| d.events.as_slice())
-    }
-
-    /// Origin of each forward, including any missing-data fallback.
-    pub(crate) fn sources(&self) -> &[CarrySource] {
-        &self.sources
     }
 
     /// Divide a linear price by its prepaid forward D F. Inverse quotes are

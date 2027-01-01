@@ -95,7 +95,7 @@ impl QuoteFitMetrics {
         tol_ticks: f64,
         cache: Option<&TerminalPrices>,
     ) -> Result<Self> {
-        let selection = surface.resolved_quote_selection();
+        let selection = surface.quote_selection;
         let mut errors = SpreadErrors::default();
         // Accumulate errors and report the first failed quote in caller order.
         let mut expiries: Vec<_> = chain.expiries.iter().collect();

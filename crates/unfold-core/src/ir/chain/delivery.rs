@@ -75,18 +75,8 @@ impl DeliveryKey {
 /// Consecutive expiries in one delivery, in maturity order.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub(crate) struct DeliveryPair {
-    earlier: usize,
-    later: usize,
-}
-
-impl DeliveryPair {
-    pub(crate) fn earlier(self) -> usize {
-        self.earlier
-    }
-
-    pub(crate) fn later(self) -> usize {
-        self.later
-    }
+    pub(crate) earlier: usize,
+    pub(crate) later: usize,
 }
 
 /// A nonempty view of expiry data in one delivery, retaining chain indices.

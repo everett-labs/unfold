@@ -81,7 +81,7 @@ impl Candidate {
     }
 
     pub(super) fn with_carry(mut self, carry: Carry) -> Self {
-        debug_assert_eq!(self.carry().maturities(), carry.maturities());
+        debug_assert_eq!(self.carry().times, carry.times);
         self.data.carry = carry;
         self
     }

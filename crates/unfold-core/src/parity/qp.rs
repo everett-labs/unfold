@@ -239,7 +239,7 @@ mod tests {
                 let data = pairs::collect(&chain, &cfg)?;
                 assert_abs_diff_eq!(data.slices[0].measure_conflict()?, conflict, epsilon = 1e-6);
                 let carry = ParitySolver::new(&cfg).estimate(&chain)?;
-                let forward = carry.forwards()[0];
+                let forward = carry.f[0];
                 if count == 6 {
                     // The linear loss can be flat between the two groups.
                     assert!((100.02..100.22).contains(&forward));

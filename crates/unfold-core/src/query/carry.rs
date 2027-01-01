@@ -291,7 +291,7 @@ fn resolve_target<'a>(
     let listed = (end == maturity).then_some(hi);
     let group = query_group(carry, delivery, listed)?;
     let first = group.first_expiry();
-    let earliest = carry.spot().map_or(carry.times[first], |_| 0.0);
+    let earliest = carry.spot.map_or(carry.times[first], |_| 0.0);
     let (_, &last) = group.slice(&carry.times).last();
     if !(earliest..=last).contains(&maturity) {
         exn::bail!(UnfoldError::invalid_input(format!(
@@ -331,12 +331,12 @@ fn query_group<'a>(
         }
         (Some(name), _) => Ok(groups
             .iter()
-            .find(|g| carry.deliveries()[g.first_expiry()].as_deref() == Some(name))
+            .find(|g| carry.deliveries[g.first_expiry()].as_deref() == Some(name))
             .ok_or_else(|| UnfoldError::invalid_input(format!("unknown delivery {name:?}")))?),
         (None, [only]) => Ok(only),
         // Unnamed futures each form a singleton with no selectable name.
         (None, _) => Ok(listed
-            .filter(|&j| carry.deliveries()[j].is_none())
+            .filter(|&j| carry.deliveries[j].is_none())
             .map(|j| carry.calendar.group_of(j))
             .ok_or_else(|| {
                 UnfoldError::invalid_input("multiple futures deliveries, specify delivery")

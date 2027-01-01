@@ -50,7 +50,7 @@ pub(super) fn scale(
     };
     let (discount, rate) = match basis {
         DeltaBasis::Forward => (1., 0.),
-        DeltaBasis::DiscountedForward if surface.spec().is_futures_style_margin() => (1., 0.),
+        DeltaBasis::DiscountedForward if surface.spec.is_futures_style_margin() => (1., 0.),
         DeltaBasis::DiscountedForward | DeltaBasis::Spot => (
             required("discount", discount)?,
             required("zero rate", rate)?,
@@ -59,7 +59,7 @@ pub(super) fn scale(
     positive("discount factor", discount)?;
     let (underlying, yield_rate) = match basis {
         DeltaBasis::Spot => {
-            let spot = required("spot", surface.carry().spot())?;
+            let spot = required("spot", surface.carry.spot)?;
             positive("spot", spot)?;
             (spot, Some(required("implied yield", yield_rate)?))
         }

@@ -71,15 +71,15 @@ impl fmt::Debug for TreeClocks {
 
 impl TreeClocks {
     pub(crate) fn new(surface: SurfaceRef<'_>) -> Self {
-        Self(if surface.spec().is_american() {
-            vec![OnceLock::new(); surface.carry().calendar.groups().len()]
+        Self(if surface.spec.is_american() {
+            vec![OnceLock::new(); surface.carry.calendar.groups().len()]
         } else {
             Vec::new()
         })
     }
 
     pub(crate) fn shift(&mut self, surface: SurfaceRef<'_>, j: usize, call: NormalizedCall) {
-        let group = surface.carry().calendar.group_of(j);
+        let group = surface.carry.calendar.group_of(j);
         self.0[group.id().index()] = OnceLock::from(tree_clock(surface, group, Some((j, call))));
     }
 }
@@ -102,18 +102,18 @@ impl<'a> Deref for PricingSurface<'a> {
 
 impl<'a> PricingSurface<'a> {
     pub(crate) fn tree_clock_for(&self, id: DeliveryGroupId) -> &'a TreeClock {
-        let group = self.carry().calendar.group(id);
+        let group = self.carry.calendar.group(id);
         self.clocks.0[id.index()].get_or_init(|| tree_clock(self.data, group, None))
     }
 
     pub(crate) fn shares_tree_clock(&self, j: usize) -> bool {
-        let group = self.carry().calendar.group_of(j);
+        let group = self.carry.calendar.group_of(j);
         // A shared clock has at least two expiries in addition to the origin.
         self.tree_clock_for(group.id()).times.len() > 2
     }
 
     pub(super) fn delivery_tree_times(&self, group: DeliveryGroupId) -> &'a [f64] {
-        debug_assert!(self.spec().is_american());
+        debug_assert!(self.spec.is_american());
         &self.tree_clock_for(group).times
     }
 
@@ -122,7 +122,7 @@ impl<'a> PricingSurface<'a> {
         if self.clocks.0.is_empty() {
             return None;
         }
-        let group = self.carry().calendar.group_of(j);
+        let group = self.carry.calendar.group_of(j);
         let clock = self.tree_clock_for(group.id());
         if clock.times.is_empty() || j == group.first_expiry() {
             return None;
@@ -141,7 +141,7 @@ pub(crate) struct Anchor<'a> {
 
 impl Anchor<'_> {
     pub(crate) fn variance_weight(&self, id: DeliveryGroupId, lo: usize, hi: usize, t: f64) -> f64 {
-        let group = self.data.carry().calendar.group(id).expiries();
+        let group = self.data.carry.calendar.group(id).expiries();
         debug_assert!(lo < hi && hi < group.len());
         let Some(clock) = self.clocks[id.index()].get_or_init(|| {
             let variances = increasing_atm_variances(self.data, group.iter().copied());
@@ -175,7 +175,7 @@ pub(super) fn exercise_iv(surface: SurfaceRef<'_>, j: usize, strike: f64) -> f64
 
 /// Only an inverted IV responds to changes in the fitted call.
 pub(crate) fn exercise_iv_status(surface: SurfaceRef<'_>, j: usize, strike: f64) -> (f64, bool) {
-    match iv_at_ratio(surface, j, strike / surface.carry().f[j]) {
+    match iv_at_ratio(surface, j, strike / surface.carry.f[j]) {
         Some(iv) => (iv, true),
         None => (surface.reference_iv(j), false),
     }
@@ -230,7 +230,7 @@ fn tree_clock(
     group: &DeliveryGroup,
     shift: Option<(usize, NormalizedCall)>,
 ) -> TreeClock {
-    if surface.spec().is_futures() && !surface.carry().shares_futures_tree(group) {
+    if surface.spec.is_futures() && !surface.carry.shares_futures_tree(group) {
         return TreeClock::default();
     }
     let indices = group.expiries();
@@ -238,7 +238,7 @@ fn tree_clock(
         .chain(indices.iter().map(|&j| surface.maturities()[j]))
         .collect::<Vec<_>>();
     // Shared futures include the fixed origin in the monotonicity pass.
-    let origin = surface.spec().is_futures().then_some(0.);
+    let origin = surface.spec.is_futures().then_some(0.);
     let mut variances = Vec::with_capacity(times.len());
     variances.push(0.);
     variances.extend(increasing_variances(
@@ -248,7 +248,7 @@ fn tree_clock(
         origin,
     ));
     let mut clock = TreeClock { times, variances };
-    if !surface.spec().is_futures() {
+    if !surface.spec.is_futures() {
         clock.bound_spot_rates();
     }
     clock

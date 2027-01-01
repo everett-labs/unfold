@@ -256,7 +256,7 @@ impl<'a> Probe<'a> {
             .collect();
         let mut pilot_cuts = Vec::new();
         for &pair in carry.calendar.pairs() {
-            let (i, j) = (pair.earlier(), pair.later());
+            let (i, j) = (pair.earlier, pair.later);
             for (x, gap) in violations(&curves[i], &curves[j], GAP) {
                 if !gap.is_finite() {
                     bail!(
@@ -286,7 +286,7 @@ impl<'a> Probe<'a> {
             let pairs = carry.calendar.pairs();
             let mut jobs = BTreeMap::<_, Vec<_>>::new();
             for (pair_index, pair) in pairs.iter().enumerate() {
-                for &strike_bits in listed[pair.earlier()].intersection(&listed[pair.later()]) {
+                for &strike_bits in listed[pair.earlier].intersection(&listed[pair.later]) {
                     jobs.entry(strike_bits).or_default().push(pair_index);
                 }
             }
@@ -401,12 +401,12 @@ impl<'a> Probe<'a> {
         let pairs = carry.calendar.pairs();
         let calendar_scale = |i: usize| carry.premium_scale(i) / self.ticks[i];
         let compare = |qp: &mut Qp, pair: DeliveryPair, x| {
-            let (i, j) = (pair.earlier(), pair.later());
+            let (i, j) = (pair.earlier, pair.later);
             let scale = calendar_scale(i);
             qp.le(bases[i].call(x) * scale, bases[j].call(x) * scale);
         };
         for &pair in pairs {
-            let (i, j) = (pair.earlier(), pair.later());
+            let (i, j) = (pair.earlier, pair.later);
             // Compare time value *adjustments* at matching distances from
             // each forward. A flat smile at the reference has zero cost.
             let adjustment = |j: usize, z: f64| {
@@ -509,7 +509,7 @@ impl<'a> Probe<'a> {
             let mut cont_cal = 0usize;
             let start = discovered.len();
             for &pair in pairs {
-                let (i, j) = (pair.earlier(), pair.later());
+                let (i, j) = (pair.earlier, pair.later);
                 let Some(separation) = calendar.separate(pair, &curves, round) else {
                     bail!(
                         UnfoldError::solver_failure("nonfinite calendar extremum")
@@ -572,7 +572,7 @@ impl<'a> Probe<'a> {
                 // contacts when binding in the same tick units as the QP.
                 // Carrying slack rows can perturb the next SQP direction.
                 calendar_cuts.extend(calendar.seeds(discovered, |cut| {
-                    let (i, j) = (cut.pair.earlier(), cut.pair.later());
+                    let (i, j) = (cut.pair.earlier, cut.pair.later);
                     let gap = candidate.curve(i).call(cut.x) - candidate.curve(j).call(cut.x);
                     gap * calendar_scale(i) >= -cfg.solver_tol
                 }));
@@ -616,7 +616,7 @@ impl<'a> Probe<'a> {
             let mut issues = Vec::new();
             'listed: for &job in &self.calendar_batches[batch] {
                 let pair = pairs[job.pair_index];
-                let (i, j) = (pair.earlier(), pair.later());
+                let (i, j) = (pair.earlier, pair.later);
                 let strike = f64::from_bits(job.strike_bits);
                 for kind in [OptionKind::Call, OptionKind::Put] {
                     let result = pricers[i]
@@ -693,7 +693,7 @@ impl<'a> Probe<'a> {
             far,
         } in violations
         {
-            let (i, j) = (pair.earlier(), pair.later());
+            let (i, j) = (pair.earlier, pair.later);
             let tick = self.ticks[i].min(self.ticks[j]);
             let gap = near.value() - far.value();
             // A shrinking gap can still outlast the refinement budget.
@@ -768,7 +768,7 @@ impl<'a> Probe<'a> {
                 // or have an empty tangent, so keep visiting that prefix.
                 for (row, pair, kind, k, near, far) in &mut coupled {
                     let Ok(tangent) = row else { break };
-                    let (i, j) = (pair.earlier(), pair.later());
+                    let (i, j) = (pair.earlier, pair.later);
                     let tick = self.ticks[i].min(self.ticks[j]);
                     let mut leg = |expiry, price: CalendarPrice| -> Result<f64> {
                         let index = [self.input_index(expiry)];
@@ -797,7 +797,7 @@ impl<'a> Probe<'a> {
             })?;
             for (row, pair, _, _, near, far) in coupled {
                 let gap = near.value() - far.value();
-                let (i, j) = (pair.earlier(), pair.later());
+                let (i, j) = (pair.earlier, pair.later);
                 let tick = self.ticks[i].min(self.ticks[j]);
                 let Some(cut) = coupled_cut(row?, solution, gap, tolerance, tick) else {
                     let msg = "empty or nonfinite fixed-strike tangent";
@@ -863,10 +863,10 @@ impl<'a> AnchorTarget<'a> {
         let Some(surface) = previous else {
             return targets;
         };
-        let previous_calendar = &surface.data.carry().calendar;
+        let previous_calendar = &surface.data.carry.calendar;
         for group in chain.calendar.groups() {
             let first = &chain.expiries[group.first_expiry()];
-            let Some(id) = previous_calendar.matching_group(surface.data.spec(), first) else {
+            let Some(id) = previous_calendar.matching_group(surface.data.spec, first) else {
                 continue;
             };
             for &j in group.expiries() {
@@ -879,7 +879,7 @@ impl<'a> AnchorTarget<'a> {
     /// Clamp to the matching group's endpoints and interpolate only in its own ATM variance.
     fn group_anchor(anchor: Anchor<'a>, id: DeliveryGroupId, t: f64) -> Self {
         let surface = anchor.data;
-        let group = surface.carry().calendar.group(id).expiries();
+        let group = surface.carry.calendar.group(id).expiries();
         let times = surface.maturities();
         let hi = group.partition_point(|&j| times[j] < t);
         let lo = hi.saturating_sub(1);
@@ -891,7 +891,7 @@ impl<'a> AnchorTarget<'a> {
             right
         };
         let distance = (times[nearest] - t).abs();
-        let exact = if surface.spec().is_futures() {
+        let exact = if surface.spec.is_futures() {
             distance <= 1e-12
         } else {
             distance < 1e-12

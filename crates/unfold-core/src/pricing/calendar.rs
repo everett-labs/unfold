@@ -147,7 +147,7 @@ impl<'a> ContractPricer<'a> {
     }
 
     pub(crate) fn early_exercise_premium(&self, kind: OptionKind, strike: f64) -> Result<f64> {
-        if !self.surface.spec().is_american() {
+        if !self.surface.spec.is_american() {
             self.validate_contract_strike(strike)?;
             return Ok(0.0);
         }
@@ -207,14 +207,14 @@ impl<'a> ContractPricer<'a> {
             PriceInput::ContractStrike(strike) => {
                 let x = self.validate_contract_strike(strike)?;
                 let european = self.european_at_ratio(kind, x, false)?;
-                if !self.surface.spec().is_american() {
+                if !self.surface.spec.is_american() {
                     return Ok((european, european));
                 }
                 (european, strike, 1.0)
             }
             PriceInput::NormalizedRatio(x) => {
                 let european = self.european_at_ratio(kind, x, true)?;
-                if !self.surface.spec().is_american() {
+                if !self.surface.spec.is_american() {
                     return Ok((european, european));
                 }
                 // The tree, dividends and intrinsic-value floor all use contract units.
@@ -240,15 +240,15 @@ impl<'a> ContractPricer<'a> {
     }
 
     fn forward(&self) -> f64 {
-        self.surface.carry().f[self.index]
+        self.surface.carry.f[self.index]
     }
 
     fn maturity(&self) -> f64 {
-        self.surface.carry().times[self.index]
+        self.surface.carry.times[self.index]
     }
 
     fn premium_scale(&self) -> f64 {
-        self.surface.carry().premium_scale(self.index)
+        self.surface.carry.premium_scale(self.index)
     }
 
     fn exercise_tree(&self) -> &Arc<ExerciseTree> {
@@ -348,7 +348,7 @@ impl<'a> CalendarPricers<'a> {
         debug_assert!(!pairs.is_empty());
         pairs
             .iter()
-            .map(|pair| carry.f[pair.earlier()].min(carry.f[pair.later()]))
+            .map(|pair| carry.f[pair.earlier].min(carry.f[pair.later]))
             .fold(f64::INFINITY, f64::min)
     }
 
@@ -501,7 +501,7 @@ pub(crate) fn check_american_calendar(
     tolerance: f64,
     mut cache: Option<&mut TerminalPrices>,
 ) -> Result<AmericanCalendarCheck> {
-    let pairs = surface.carry().calendar.pairs();
+    let pairs = surface.carry.calendar.pairs();
     let mut report = AmericanCalendarCheck {
         passed: None,
         tolerance,
@@ -530,7 +530,7 @@ pub(crate) fn check_american_calendar(
     }
 
     for &pair in pairs {
-        let (lo, hi) = (pair.earlier(), pair.later());
+        let (lo, hi) = (pair.earlier, pair.later);
         let common: Vec<_> = listed[lo]
             .intersection(&listed[hi])
             .map(|&bits| f64::from_bits(bits))
@@ -561,7 +561,7 @@ impl AmericanCalendarCheck {
         strikes: &[f64],
         mut cache: Option<&mut TerminalPrices>,
     ) -> Result<()> {
-        let (lo, hi) = (pair.earlier(), pair.later());
+        let (lo, hi) = (pair.earlier, pair.later);
         let near = CalendarPricers::new(surface, lo).at_expiries(inputs[0].iter().copied())?;
         let far = CalendarPricers::new(surface, hi).at_expiries(inputs[1].iter().copied())?;
         self.checked_pairs += 1;
@@ -588,8 +588,8 @@ impl AmericanCalendarCheck {
                     self.worst = Some(CalendarInversion {
                         expiry_lo_index: lo,
                         expiry_hi_index: hi,
-                        expiry_lo: surface.carry().labels()[lo].clone(),
-                        expiry_hi: surface.carry().labels()[hi].clone(),
+                        expiry_lo: surface.carry.expiries[lo].clone(),
+                        expiry_hi: surface.carry.expiries[hi].clone(),
                         strike,
                         kind,
                         price_lo: price_lo.value(),
