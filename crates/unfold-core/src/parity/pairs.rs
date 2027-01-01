@@ -20,12 +20,12 @@ use std::collections::HashMap;
 
 use exn::bail;
 
+use crate::contract::ContractSpec;
+use crate::contract::OptionKind;
 use crate::ir::chain::PreparedChain;
 use crate::ir::chain::Row;
 use crate::ir::chain::StrikePair;
 use crate::ir::chain::delivery::DeliverySlice;
-use crate::ir::contract::ContractSpec;
-use crate::ir::contract::OptionKind;
 use crate::ir::prices::RawPrice;
 use crate::ir::prices::RawSpread;
 use crate::parity::config::CarryConfig;
@@ -1245,7 +1245,7 @@ fn delivery_references(
     } else {
         bail!(UnfoldError::insufficient_quotes(format!(
             "{}: need a positive parity forward, public_forward or spot_ref",
-            members.group().display_name()
+            members.group.display_name()
         )));
     };
     Ok(members.iter().map(move |(j, price)| {

@@ -22,15 +22,14 @@ use crate::book::ExpiryQuotes;
 use crate::book::OptionChain;
 use crate::book::priors::prepare_declared_dividends;
 use crate::book::priors::prepare_rates;
-use crate::ir::chain::MAX_EXPIRIES;
+use crate::contract::ContractSpec;
+use crate::contract::OptionKind;
 use crate::ir::chain::PreparedChain;
 use crate::ir::chain::PreparedExpiry;
 use crate::ir::chain::Row;
 use crate::ir::chain::StrikePair;
 use crate::ir::chain::delivery::DeliveryCalendar;
 use crate::ir::chain::same_maturity;
-use crate::ir::contract::ContractSpec;
-use crate::ir::contract::OptionKind;
 use crate::ir::prices::RawPrice;
 use crate::support::error::Result;
 use crate::support::error::ResultContextExt;
@@ -142,9 +141,10 @@ impl OptionChain {
         if self.expiries.is_empty() {
             exn::bail!(UnfoldError::insufficient_quotes("empty option chain"));
         }
-        if self.expiries.len() > MAX_EXPIRIES {
+        if self.expiries.len() > PreparedChain::MAX_EXPIRIES {
             exn::bail!(UnfoldError::invalid_input(format!(
-                "too many expiries (maximum {MAX_EXPIRIES})"
+                "too many expiries (maximum {})",
+                PreparedChain::MAX_EXPIRIES
             )));
         }
         if !positive(self.tick) || self.spot_ref.is_some_and(|v| !positive(v)) {

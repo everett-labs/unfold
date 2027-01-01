@@ -15,7 +15,7 @@
 //! Broadie–Detemple binomial Black–Scholes rollback. The final interval is
 //! analytic. Earlier intervals compare continuation with available exercise.
 
-use crate::ir::contract::OptionKind;
+use crate::contract::OptionKind;
 use crate::pricing::american::ExerciseFloor;
 use crate::pricing::american::ExercisePremium;
 use crate::pricing::american::ExerciseTree;

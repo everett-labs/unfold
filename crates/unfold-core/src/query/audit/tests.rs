@@ -23,7 +23,7 @@ use crate::OptionKind::Put;
 use crate::Surface;
 use crate::audit_surface;
 use crate::ir::spline::CallSpline;
-use crate::ir::spline::DEFAULT_SHAPE_TOLERANCE;
+use crate::query::audit::DEFAULT_SHAPE_TOLERANCE;
 use crate::query::expiry::interpolate_expiry;
 use crate::query::expiry::listed_expiry;
 use crate::support::testing::load_fixture;

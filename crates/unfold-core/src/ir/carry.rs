@@ -16,10 +16,10 @@
 
 use exn::bail;
 
+use crate::contract::ContractSpec;
 use crate::ir::chain::PreparedChain;
 use crate::ir::chain::delivery::DeliveryCalendar;
 use crate::ir::chain::delivery::DeliveryGroup;
-use crate::ir::contract::ContractSpec;
 use crate::support::error::Result;
 use crate::support::error::UnfoldError;
 use crate::support::error::positive;
@@ -353,10 +353,6 @@ impl Carry {
             && self.spec.is_futures()
             && !self.spec.is_futures_style_margin()
             && group.expiries().len() > 1
-    }
-
-    pub(crate) fn is_futures(&self) -> bool {
-        self.spec.is_futures()
     }
 
     /// Discount factors D(T) for upfront linear contracts.

@@ -17,21 +17,23 @@
 use serde::Deserialize;
 use serde::Serialize;
 
+use crate::contract::OptionKind;
 use crate::ir::chain::PreparedChain;
-use crate::ir::contract::OptionKind;
-use crate::ir::spline::resolve_density;
-use crate::ir::spline::violations;
 use crate::pricing::american::TerminalPrices;
 use crate::pricing::calendar::AmericanCalendarCheck;
 use crate::pricing::calendar::CalendarInversion;
 use crate::pricing::calendar::CalendarPricers;
 use crate::pricing::calendar::check_american_calendar;
+use crate::pricing::calendar::violations;
 use crate::pricing::clock::increasing_atm_variances;
 use crate::pricing::clock::variance_clock;
+use crate::pricing::shape::SplineMeasurement;
 use crate::query::cache::QuerySurface;
 use crate::query::expiry::listed_expiries;
 use crate::support::error::Result;
 use crate::support::error::UnfoldError;
+
+pub(crate) const DEFAULT_SHAPE_TOLERANCE: f64 = 1e-6;
 
 /// Fixed-strike calendar check for American spot and futures options.
 ///
@@ -247,7 +249,7 @@ pub(crate) fn validate_restored(surface: QuerySurface<'_>) -> Result<()> {
     const SLOPE_SLACK: f64 = 1e-2;
     for (j, expiry) in listed_expiries(surface).enumerate() {
         let curve = surface.curve(j);
-        let m = curve.measure();
+        let m = SplineMeasurement::measure(curve);
         let forward = expiry.forward();
         let distribution = expiry.distribution();
         let representable = |u: f64| {
@@ -313,6 +315,17 @@ pub(crate) fn validate_restored(surface: QuerySurface<'_>) -> Result<()> {
     Ok(())
 }
 
+/// Differentiation amplifies small price errors. Use the same boundary
+/// as the shape audit for knot densities, before any interpolation or
+/// integration. Tail premiums use the tighter price boundary instead.
+pub(super) fn resolve_density(value: f64) -> f64 {
+    if (-DEFAULT_SHAPE_TOLERANCE..0.0).contains(&value) {
+        0.0
+    } else {
+        value
+    }
+}
+
 fn audit_curves(surface: QuerySurface<'_>, tolerance: f64) -> (ShapeAudit, DistributionAudit) {
     let mut all_finite = true;
     let mut tails_valid = true;
@@ -325,7 +338,7 @@ fn audit_curves(surface: QuerySurface<'_>, tolerance: f64) -> (ShapeAudit, Distr
 
     for j in 0..surface.n_expiries() {
         let curve = surface.curve(j);
-        let measured = curve.measure();
+        let measured = SplineMeasurement::measure(curve);
         all_finite &= measured.all_finite;
         tails_valid &= !measured.unbounded_negative_left_tail
             && measured.join_price_error <= tolerance

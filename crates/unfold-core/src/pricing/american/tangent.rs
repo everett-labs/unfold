@@ -18,8 +18,8 @@ mod adjoint;
 
 use std::ops;
 
+use crate::contract::OptionKind;
 use crate::ir::carry::Carry;
-use crate::ir::contract::OptionKind;
 use crate::pricing::american::CashDividend;
 use crate::pricing::american::DeliverySchedule;
 use crate::pricing::american::ExerciseTree;
@@ -143,7 +143,7 @@ impl Tangent {
         schedule: &DeliverySchedule<'_>,
         tree: ExerciseTree,
     ) -> Self {
-        debug_assert!(carry.is_futures() || carry.dividends().is_some());
+        debug_assert!(carry.spec.is_futures() || carry.dividends().is_some());
         let grid = tree.lattice.as_ref();
         let (underlying, lattice) = match schedule {
             DeliverySchedule::Spot(schedule) => {

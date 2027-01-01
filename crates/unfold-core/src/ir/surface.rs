@@ -14,11 +14,11 @@
 
 //! Owned calibration result and the same data borrowed for read-only evaluation.
 
+use crate::contract::ContractSpec;
+use crate::contract::QuoteSelection;
+use crate::contract::ResolvedQuoteSelection;
 use crate::ir::carry::Carry;
 use crate::ir::chain::PreparedExpiry;
-use crate::ir::contract::ContractSpec;
-use crate::ir::contract::QuoteSelection;
-use crate::ir::contract::ResolvedQuoteSelection;
 use crate::ir::spline::CallSpline;
 use crate::ir::spline::ExpirySpline;
 use crate::ir::spline::SplineSolution;

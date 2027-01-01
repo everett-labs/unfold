@@ -20,8 +20,8 @@ use serde::Deserialize;
 use serde::Deserializer;
 use serde::Serialize;
 
-use crate::ir::contract::ContractSpec;
-use crate::ir::contract::OptionKind;
+use crate::contract::ContractSpec;
+use crate::contract::OptionKind;
 use crate::support::numerics::serialize_finite;
 
 /// One tenor point on an external risk-free zero-rate curve.

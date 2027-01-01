@@ -21,10 +21,10 @@ pub(crate) mod pricer;
 
 use std::fmt;
 
+use crate::contract::DeltaBasis;
+use crate::contract::OptionKind;
 use crate::ir::carry::CarrySource;
 use crate::ir::chain::PreparedExpiry;
-use crate::ir::contract::DeltaBasis;
-use crate::ir::contract::OptionKind;
 use crate::ir::prices::NormalizedCall;
 use crate::pricing::black::BlackGreeks;
 use crate::pricing::black::GreekScale;

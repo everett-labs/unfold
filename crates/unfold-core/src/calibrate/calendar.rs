@@ -21,7 +21,7 @@ use crate::calibrate::config::GAP;
 use crate::calibrate::probe::CalendarCut;
 use crate::ir::chain::delivery::DeliveryPair;
 use crate::ir::spline::CallSpline;
-use crate::ir::spline::violations;
+use crate::pricing::calendar::violations;
 
 pub(super) struct Refinement {
     rows: BTreeMap<(DeliveryPair, u64), Source>,

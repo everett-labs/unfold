@@ -22,10 +22,10 @@ use crate::calibrate::SplineConfig;
 use crate::calibrate::quotes::ExpiryObservations;
 use crate::calibrate::quotes::LOG_STRIKE_TOLERANCE;
 use crate::calibrate::quotes::Observation;
+use crate::contract::OptionKind;
 use crate::ir::carry::Carry;
 use crate::ir::chain::PreparedChain;
 use crate::ir::chain::delivery::DeliverySlice;
-use crate::ir::contract::OptionKind;
 use crate::pricing::black::black_price;
 use crate::pricing::black::implied_s_from_time_value;
 use crate::support::error::Result;
@@ -131,7 +131,7 @@ impl DeliveryGrid {
             .map(|(index, _)| ticks[index])
             .fold(f64::INFINITY, f64::min);
         let max_intervals = cfg.max_intervals;
-        let shared_tree = carry.shares_futures_tree(group.group());
+        let shared_tree = carry.shares_futures_tree(group.group);
         Ok(group
             .iter()
             .zip(members)

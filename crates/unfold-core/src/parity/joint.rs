@@ -17,13 +17,13 @@
 //! Discounts are unitless.
 //! A = D F is the prepaid forward and H is cumulative dividend PV.
 
+use crate::contract::ContractSpec;
 use crate::ir::carry::LinearCarry;
 use crate::ir::carry::dividend_cap;
 use crate::ir::carry::prepaid_cap;
 use crate::ir::chain::PreparedChain;
 use crate::ir::chain::RATE_DEADBAND;
 use crate::ir::chain::delivery::DeliveryGroup;
-use crate::ir::contract::ContractSpec;
 use crate::parity::config::CarryConfig;
 use crate::parity::pairs::ExerciseWing;
 use crate::parity::pairs::FULL_WEIGHT;

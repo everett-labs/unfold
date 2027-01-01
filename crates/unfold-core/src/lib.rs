@@ -125,7 +125,10 @@
 // Layer 0: non-domain engineering support
 mod support;
 
-// Layer 1: pure domain data dictionary (IR)
+// Layer 1a: contract specifications and conventions
+mod contract;
+
+// Layer 1b: pure domain data dictionary (IR)
 mod ir;
 
 // Layer 2: model pricing kernels
@@ -165,6 +168,14 @@ pub use crate::book::ExpiryQuotes;
 pub use crate::book::OptionChain;
 pub use crate::book::Quote;
 pub use crate::book::RatePoint;
+pub use crate::contract::ContractSpec;
+pub use crate::contract::DeltaBasis;
+pub use crate::contract::ExerciseStyle;
+pub use crate::contract::OptionKind;
+pub use crate::contract::PremiumStyle;
+pub use crate::contract::QuoteSelection;
+pub use crate::contract::SettlementKind;
+pub use crate::contract::UnderlyingKind;
 pub use crate::engine::CalibrationConfidence;
 pub use crate::engine::ConfidenceLevel;
 pub use crate::engine::ConfidenceReason;
@@ -176,14 +187,6 @@ pub use crate::engine::SuspectStrike;
 pub use crate::engine::Timing;
 pub use crate::ir::carry::CarrySource;
 pub use crate::ir::carry::ImpliedDividend;
-pub use crate::ir::contract::ContractSpec;
-pub use crate::ir::contract::DeltaBasis;
-pub use crate::ir::contract::ExerciseStyle;
-pub use crate::ir::contract::OptionKind;
-pub use crate::ir::contract::PremiumStyle;
-pub use crate::ir::contract::QuoteSelection;
-pub use crate::ir::contract::SettlementKind;
-pub use crate::ir::contract::UnderlyingKind;
 pub use crate::pricing::black::BlackGreeks;
 pub use crate::query::audit::AmericanCalendarAudit;
 pub use crate::query::audit::AmericanCalendarWorst;

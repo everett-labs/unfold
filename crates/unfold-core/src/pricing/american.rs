@@ -26,12 +26,11 @@ use std::sync::Arc;
 
 use exn::bail;
 
+use crate::contract::OptionKind;
 use crate::ir::carry::Carry;
 use crate::ir::carry::DividendSchedule;
 use crate::ir::carry::ImpliedDividend;
-use crate::ir::chain::MIN_DIVIDEND_EX_TIME;
 use crate::ir::chain::delivery::DeliveryGroup;
-use crate::ir::contract::OptionKind;
 use crate::ir::prices::ContractPrice;
 use crate::pricing::american::grid::Lattice;
 use crate::pricing::american::tangent::Tangent;
@@ -44,6 +43,9 @@ use crate::support::numerics::interp_clamped;
 use crate::support::numerics::interp_clamped_by;
 use crate::support::numerics::log_ratio;
 use crate::support::numerics::monotone_lerp;
+
+/// Minimum allowed ex-dividend time in years, matching the tree cash-flow filter.
+pub(crate) const MIN_DIVIDEND_EX_TIME: f64 = 1e-9;
 
 pub(crate) fn validate_tree_steps(steps: usize) -> Result<()> {
     if !(2..=MAX_TREE_STEPS).contains(&steps) {
@@ -325,7 +327,7 @@ pub(crate) struct ExerciseFloor {
 
 impl ExerciseFloor {
     pub(crate) fn new(carry: &Carry, j: usize) -> Self {
-        if carry.is_futures() {
+        if carry.spec.is_futures() {
             let group = carry.calendar.group_of(j);
             if !carry.shares_futures_tree(group) {
                 return Self::immediate(carry.f[j]);
@@ -518,7 +520,7 @@ enum DeliverySchedule<'a> {
 
 impl<'a> DeliverySchedule<'a> {
     fn new(carry: &Carry, group: &DeliveryGroup, times: &'a [f64]) -> Self {
-        if carry.is_futures() {
+        if carry.spec.is_futures() {
             Self::Futures(
                 carry
                     .shares_futures_tree(group)

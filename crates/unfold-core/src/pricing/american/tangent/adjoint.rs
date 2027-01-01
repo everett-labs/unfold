@@ -18,8 +18,8 @@
 use std::alloc::Layout;
 use std::iter;
 
+use crate::contract::OptionKind;
 use crate::ir::carry::ImpliedDividend;
-use crate::ir::contract::OptionKind;
 use crate::pricing::american::grid::JUMP_DRIFT_MARGIN;
 use crate::pricing::american::grid::MAX_STEP_DISCOUNT;
 use crate::pricing::american::grid::MAX_STEP_GROWTH;

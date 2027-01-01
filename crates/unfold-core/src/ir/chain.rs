@@ -18,11 +18,11 @@ pub(crate) mod delivery;
 
 use std::ops::Range;
 
+use crate::contract::ContractSpec;
+use crate::contract::OptionKind;
+use crate::contract::QuoteSelection;
 use crate::ir::chain::delivery::DeliveryCalendar;
 use crate::ir::chain::delivery::DeliveryGroup;
-use crate::ir::contract::ContractSpec;
-use crate::ir::contract::OptionKind;
-use crate::ir::contract::QuoteSelection;
 use crate::ir::prices::RawPrice;
 use crate::ir::prices::RawSpread;
 
@@ -123,6 +123,9 @@ pub(crate) struct PreparedChain<'a> {
 }
 
 impl PreparedChain<'_> {
+    /// Maximum number of distinct expiries accepted in a single option chain.
+    pub(crate) const MAX_EXPIRIES: usize = 256;
+
     // Check whether `row` has a zero-bid opposite quote. When `row.opposite` is
     // absent (`None`), rule out a random feed gap whenever any listed opposite-right
     // quote on `expiry` proves positive opposite value at `row.strike` by strike
@@ -256,14 +259,8 @@ impl Row {
     }
 }
 
-/// Maximum number of distinct expiries accepted in a single option chain.
-pub(crate) const MAX_EXPIRIES: usize = 256;
-
 /// Built-in annualized rate deadband and Huber scale (25 bp) for external rate curves.
 pub(crate) const RATE_DEADBAND: f64 = 0.0025;
-
-/// Minimum allowed ex-dividend time in years, matching the tree cash-flow filter.
-pub(crate) const MIN_DIVIDEND_EX_TIME: f64 = 1e-9;
 
 // Duplicate detection and snapshot matching must use the same tolerance.
 pub(crate) fn same_maturity(a: f64, b: f64) -> bool {

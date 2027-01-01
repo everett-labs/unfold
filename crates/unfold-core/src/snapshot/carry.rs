@@ -16,6 +16,8 @@
 
 use exn::bail;
 
+use crate::contract::ContractSpec;
+use crate::contract::ResolvedQuoteSelection as SnapshotQuoteSelection;
 use crate::ir::carry::Carry;
 use crate::ir::carry::CarrySource;
 use crate::ir::carry::DividendSchedule;
@@ -25,11 +27,9 @@ use crate::ir::carry::dividend_timing;
 use crate::ir::carry::fill_missing_forwards;
 use crate::ir::carry::off_midpoint_log_jump;
 use crate::ir::carry::smooth_log_ratio;
-use crate::ir::chain::MIN_DIVIDEND_EX_TIME;
 use crate::ir::chain::delivery::DeliveryCalendar;
 use crate::ir::chain::same_maturity;
-use crate::ir::contract::ContractSpec;
-use crate::ir::contract::ResolvedQuoteSelection as SnapshotQuoteSelection;
+use crate::pricing::american::MIN_DIVIDEND_EX_TIME;
 use crate::support::error::Result;
 use crate::support::error::UnfoldError;
 use crate::support::error::non_negative;

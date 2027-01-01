@@ -12,20 +12,23 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//! Surface-level contract pricing and fixed-strike American calendar checks.
+//! Contract pricing, fixed-strike American calendar checks and continuous spline separation.
 
+use std::array;
+use std::cmp::Ordering;
 use std::collections::BTreeSet;
 use std::sync::Arc;
 use std::sync::OnceLock;
 
 use exn::bail;
 
+use crate::contract::OptionKind;
 use crate::ir::carry::Carry;
 use crate::ir::chain::PreparedChain;
 use crate::ir::chain::delivery::DeliveryPair;
-use crate::ir::contract::OptionKind;
 use crate::ir::prices::ContractPrice;
 use crate::ir::prices::NormalizedCall;
+use crate::ir::spline::CallSpline;
 use crate::ir::surface::SurfaceRef;
 use crate::pricing::american::ExerciseTree;
 use crate::pricing::american::TerminalPrices;
@@ -35,6 +38,7 @@ use crate::pricing::black::usable_iv;
 use crate::pricing::clock::ExerciseGridMode;
 use crate::pricing::clock::PricingSurface;
 use crate::pricing::clock::exercise_iv;
+use crate::pricing::shape::stationary;
 use crate::support::error::Result;
 use crate::support::error::ResultContextExt;
 use crate::support::error::UnfoldError;
@@ -341,7 +345,7 @@ impl<'a> CalendarPricers<'a> {
 
     // Only deliveries contributing a comparison can set the premium scale.
     pub(crate) fn scale(carry: &Carry) -> f64 {
-        if !carry.is_futures() {
+        if !carry.spec.is_futures() {
             return carry.s0;
         }
         let pairs = carry.calendar.pairs();
@@ -603,6 +607,14 @@ impl AmericanCalendarCheck {
     }
 }
 
+/// Check both sides of every join, including analytical premiums that
+/// may differ from the polynomial endpoint by a solver residual.
+/// Return the largest gap per strike above a finite, nonnegative tolerance,
+/// or a single NaN pair if separation cannot be certified.
+pub(crate) fn violations(early: &CallSpline, late: &CallSpline, tol: f64) -> Vec<(f64, f64)> {
+    calendar_cuts(early, late, tol).unwrap_or_else(|| vec![(f64::NAN, f64::NAN)])
+}
+
 /// Adjacent even and odd grids reduce lattice oscillation. Each pricer
 /// builds its own tree lazily, or borrows the corresponding terminal tree.
 struct CalendarGrid<'a> {
@@ -637,34 +649,373 @@ fn calendar_step(call: f64, scale: f64, x: f64, maturity: f64, gap: f64) -> Opti
         })
 }
 
-#[cfg(test)]
-mod tests {
-    use crate::ir::contract::OptionKind::Call;
-    use crate::pricing::black::black_price;
-    use crate::pricing::calendar::calendar_step;
+fn finite(x: f64) -> Option<f64> {
+    x.is_finite().then_some(x)
+}
 
-    #[test]
-    fn calendar_step_skips_prices_below_the_exercise_trees_iv_floor() {
-        // With F=K=100 and one year left, a one-basis-point IV gives
-        // about 0.004 of time value. Only the larger bump is usable as is.
-        for gap in [0.003, 0.005] {
-            let (step, sigma) = calendar_step(0., 100., 1., 1., gap).expect("usable step");
-            assert!(sigma > 1e-4);
-            assert_eq!(step == gap, gap == 0.005);
+// A common binary scale preserves rounding while keeping tiny
+// coefficients from vanishing in products and discriminants.
+fn scaled_coefficients([a, b, c]: [f64; 3]) -> Option<[f64; 3]> {
+    let peak = finite(a)?.abs().max(finite(b)?.abs()).max(finite(c)?.abs());
+    if peak == 0. {
+        return Some([0.; 3]);
+    }
+
+    let scale = libm::scalbn(1., libm::ilogb(peak));
+    Some([a / scale, b / scale, c / scale])
+}
+
+// An overflowing quotient lies outside (0, 1) and says nothing
+// about the other root. Only NaN makes a root indeterminate.
+fn roots(a: f64, b: f64, c: f64) -> Option<[f64; 2]> {
+    let [a, b, c] = scaled_coefficients([a, b, c])?;
+    let roots = stationary(a, b, c);
+    roots.iter().all(|r| !r.is_nan()).then_some(roots)
+}
+
+// Preserve relative differences between adjacent values, including when
+// their individual logarithms round to the same number.
+fn tail_log_ratio(a: f64, b: f64) -> f64 {
+    if (a - b).abs() <= 0.5 * b {
+        ((a - b) / b).ln_1p()
+    } else {
+        a.ln() - b.ln()
+    }
+}
+
+// The exponent is nonpositive. A product overflowing to -infinity is
+// complete decay, but a subnormal factor may still scale a large amount.
+fn decayed(amount: f64, exponent: f64) -> f64 {
+    let factor = exponent.exp();
+    if factor.is_normal() {
+        amount * factor
+    } else {
+        (amount.abs().ln() + exponent).exp().copysign(amount)
+    }
+}
+
+#[derive(Clone, Copy)]
+enum Tail {
+    Power { put: f64, join: f64, alpha: f64 },
+    Exponential { call: f64, join: f64, rate: f64 },
+}
+
+impl Tail {
+    // Keep the distance to the join in local coordinates. Rounding a
+    // strike to the join first can erase most of a steep tail's decay.
+    fn log_base(self, start: f64, end: f64, u: f64) -> f64 {
+        let h = end - start;
+        match self {
+            Self::Power { join, .. } => {
+                let x = if u == 1. { end } else { start + h * u };
+                if u == 0. || x < 0.5 * join {
+                    tail_log_ratio(x, join)
+                } else {
+                    (((end - join) - h * (1. - u)) / join).ln_1p()
+                }
+            }
+            Self::Exponential { join, .. } => {
+                if u == 1. {
+                    join - end
+                } else {
+                    (join - start) - h * u
+                }
+            }
         }
     }
 
-    #[test]
-    fn calendar_step_stays_inside_both_call_bounds_in_contract_units() {
-        // F=100, K=10 and D=1 put the call between 90 and 100. From 95
-        // a six-unit inversion crosses both bounds. Either side alone
-        // still has room for a full step from 93 or 97.
-        for (call, full_step) in [(93., true), (95., false), (97., true)] {
-            let (step, sigma) = calendar_step(call, 100., 0.1, 1., 6.).expect("interior price");
-            let trial = black_price(Call, 100., 10., 1., sigma, 1.);
-            assert!(trial > 90. && trial < 100. && trial != call);
-            assert!((trial - call - step).abs() < 1e-9);
-            assert_eq!(step.abs() == 6., full_step);
+    fn value(self, start: f64, end: f64, u: f64) -> f64 {
+        match self {
+            Self::Power { put, join, alpha } => {
+                // Away from the join, retain exact powers without a log round trip.
+                let x = if u == 1. {
+                    end
+                } else {
+                    start + (end - start) * u
+                };
+                if x <= 0.5 * join {
+                    let factor = (x / join).powf(alpha);
+                    if factor.is_normal() {
+                        return put * factor;
+                    }
+                }
+                decayed(put, alpha * self.log_base(start, end, u))
+            }
+            Self::Exponential { call, rate, .. } => {
+                decayed(call, rate * self.log_base(start, end, u))
+            }
+        }
+    }
+
+    // After dividing G' by the positive analytical slope factor, its
+    // turns solve Q = w P' + (v + m u) P'' = 0. Keep P' intact here:
+    // expanding Q can round a turn onto a zero of P' on steep wings.
+    fn partitions(self, x: f64, h: f64, coefficients: [f64; 3]) -> Option<[[f64; 2]; 7]> {
+        let [b, c, d] = scaled_coefficients(coefficients)?;
+        let mut split = [[0.; 2]; 7];
+        if [b, c, d] == [0.; 3] {
+            return Some(split);
+        }
+        let (w, v, m, denom) = match self {
+            Self::Power { alpha, .. } => {
+                // Divide by h first, then normalize. Form w + 2m before
+                // scaling to preserve the cancellation at alpha = 3.
+                let start = x / h;
+                let scale = (alpha - 1.).max(start).max(1.);
+                (
+                    (alpha - 1.) / scale,
+                    -start / scale,
+                    -1. / scale,
+                    (alpha - 3.) / scale,
+                )
+            }
+            Self::Exponential { rate, .. } => {
+                let k = rate * h;
+                if k > 1. {
+                    let v = if k.is_finite() {
+                        k.recip()
+                    } else {
+                        rate.recip() / h
+                    };
+                    (1., v, 0., 1.)
+                } else {
+                    (k, 1., 0., k)
+                }
+            }
+        };
+        let q = |u: f64| {
+            let first = cubic_slope([b, c, d], u)?;
+            let second = finite((6. * d).mul_add(u, 2. * c))?;
+            if first == 0. {
+                // Even if the reciprocal scale underflows, its sign is known.
+                return (v.signum() * second).partial_cmp(&0.);
+            }
+            w.mul_add(first, m.mul_add(u, v) * second).partial_cmp(&0.)
+        };
+        // Q and P' can turn less than one ulp apart. Probe both sides
+        // of each rounded vertex to catch a one-float sign change.
+        let neighbors = |u| {
+            [
+                libm::nextafter(u, f64::NEG_INFINITY),
+                u,
+                libm::nextafter(u, f64::INFINITY),
+            ]
+        };
+        let mut points = [0.; 6];
+        if d != 0. {
+            let p_vertex = -c / (3. * d);
+            points[..3].copy_from_slice(&neighbors(p_vertex));
+            if denom != 0. {
+                // Keep the small vertex displacement separate. For a distant
+                // P' vertex use the coefficient form to avoid cancellation.
+                let vertex = if p_vertex.abs() <= 2. {
+                    p_vertex - m.mul_add(p_vertex, v) / denom
+                } else {
+                    -c.mul_add(w + m, 3. * d * v) / (3. * d) / denom
+                };
+                points[3..].copy_from_slice(&neighbors(vertex));
+            }
+            points.sort_unstable_by(f64::total_cmp);
+        }
+        let (mut lo, mut left) = (0., q(0.)?);
+        for (pair, hi) in split.iter_mut().zip(points.into_iter().chain([1.])) {
+            if !(hi > lo && hi <= 1.) {
+                continue;
+            }
+            let right = q(hi)?;
+            if left != right {
+                // Approach a zero at a boundary from the nonzero side.
+                let sign = if left.is_eq() { right.reverse() } else { left };
+                *pair = bisect(lo, hi, sign, q)?;
+            }
+            (lo, left) = (hi, right);
+        }
+        Some(split)
+    }
+}
+
+// Compensated Horner evaluation of P'. Near a double root even the
+// rounding of the inner multiply-add can reverse the slope. Recover
+// the product residual and the sum residual (TwoSum) before scaling.
+fn cubic_slope([b, c, d]: [f64; 3], u: f64) -> Option<f64> {
+    let a = 3. * d;
+    let product = a * u;
+    let sum = product + 2. * c;
+    let shift = sum - product;
+    let error = (product - (sum - shift)) + (2. * c - shift) + a.mul_add(u, -product);
+    finite(error.mul_add(u, sum.mul_add(u, b)))
+}
+
+// A steep tail can decay across the final pair of adjacent floats.
+// Retain both candidates when no representable midpoint remains.
+fn bisect(
+    mut lo: f64,
+    mut hi: f64,
+    left: Ordering,
+    slope: impl Fn(f64) -> Option<Ordering>,
+) -> Option<[f64; 2]> {
+    loop {
+        let mid = lo.midpoint(hi);
+        if mid == lo || mid == hi {
+            return Some([lo, hi]);
+        }
+        let value = slope(mid)?;
+        if value.is_eq() {
+            return Some([mid; 2]);
+        }
+        if value == left {
+            lo = mid;
+        } else {
+            hi = mid;
         }
     }
 }
+
+fn mixed_gaps(
+    tail: Tail,
+    x: f64,
+    end: f64,
+    late: [f64; 4],
+    mut record: impl FnMut((f64, f64)),
+) -> Option<()> {
+    let h = end - x;
+    let [mut a, mut b, c, d] = late;
+    // The analytical slope is amplitude * exp(scale + power * log_base).
+    // Compare magnitudes in log space so neither rate*h overflow nor a
+    // vanishing premium can erase a sign change.
+    let (amplitude, scale, power) = match tail {
+        Tail::Power { put, join, alpha } => {
+            a -= 1. - x;
+            b += h;
+            (put, alpha.ln() + (h / join).ln(), alpha - 1.)
+        }
+        Tail::Exponential { call, rate, .. } => (-call, rate.ln() + h.ln(), rate),
+    };
+    let gap = |u| {
+        let strike = if u == 1. { end } else { x + h * u };
+        let v = tail.value(x, end, u);
+        Some((strike, finite(v - (((d * u + c) * u + b) * u + a))?))
+    };
+    let slope = |u| {
+        let p = cubic_slope([b, c, d], u)?;
+        if amplitude == 0. || p == 0. || amplitude.is_sign_positive() != p.is_sign_positive() {
+            return amplitude.partial_cmp(&p);
+        }
+        let ratio =
+            tail_log_ratio(amplitude.abs(), p.abs()) + scale + power * tail.log_base(x, end, u);
+        (amplitude.signum() * ratio).partial_cmp(&0.)
+    };
+    let split = tail.partitions(x, h, [b, c, d])?;
+    record(gap(0.)?);
+    let (mut lo, mut left) = (0., slope(0.)?);
+    for hi in split
+        .into_iter()
+        .flatten()
+        .filter(|&u| u > 0. && u < 1.)
+        .chain([1.])
+    {
+        let right = slope(hi)?;
+        if !left.is_eq() && right == left.reverse() {
+            for u in bisect(lo, hi, left, slope)? {
+                record(gap(u)?);
+            }
+        }
+        record(gap(hi)?);
+        (lo, left) = (hi, right);
+    }
+
+    Some(())
+}
+
+fn calendar_cuts(early: &CallSpline, late: &CallSpline, tol: f64) -> Option<Vec<(f64, f64)>> {
+    let (l, r) = early.join_bounds();
+    let (outer_l, outer_r) = late.join_bounds();
+    let (alpha, rate) = early.tails();
+    let (power, decay) = late.tails();
+    if !early.nests_within(late) || !tol.is_finite() || tol < 0. {
+        return None;
+    }
+
+    let left = Tail::Power {
+        put: early.put,
+        join: l,
+        alpha,
+    };
+    let right = Tail::Exponential {
+        call: early.right,
+        join: r,
+        rate,
+    };
+    let mut cuts = Vec::new();
+    let mut record = |(x, gap): (f64, f64)| {
+        if gap > tol {
+            cuts.push((x, gap));
+        }
+    };
+    // In outward distance t = log(join/x) or x-join, the gap is
+    // A exp(-fast t) - B exp(-slow t). Any positive maximum is at
+    // the join unless both premiums are negative (solver residuals).
+    for (tail, join, fast, b, slow) in [
+        (left, outer_l, alpha, late.put, power),
+        (right, outer_r, rate, late.right, decay),
+    ] {
+        let a = finite(tail.value(join, join, 0.))?;
+        record((join, finite(a - b)?));
+        if a >= 0. || b >= 0. || fast == slow {
+            continue;
+        }
+        let log = tail_log_ratio(-a, -b) + tail_log_ratio(fast, slow);
+        if log <= 0. {
+            continue;
+        }
+        let delta = fast - slow;
+        let gap = decayed(-b, -log * (slow / delta)) * (delta / fast);
+        if gap > tol {
+            let t = finite(log / delta)?;
+            let x = match tail {
+                Tail::Power { .. } => join * (-t).exp(),
+                Tail::Exponential { .. } => finite(join + t)?,
+            };
+            if x == 0. {
+                return None;
+            }
+            record((x, gap));
+        }
+    }
+
+    let mut grid = early.breaks().to_vec();
+    grid.extend_from_slice(late.breaks());
+    grid.sort_unstable_by(f64::total_cmp);
+    grid.dedup();
+    for p in grid.windows(2) {
+        let later = late.restricted_piece(p[0], p[1]);
+        if p[1] <= l || p[0] >= r {
+            let tail = if p[1] <= l { left } else { right };
+            mixed_gaps(tail, p[0], p[1], later, &mut record)?;
+            continue;
+        }
+        let earlier = early.restricted_piece(p[0], p[1]);
+        let [a, b, c, d] = array::from_fn(|i| earlier[i] - later[i]);
+        record((p[0], finite(a)?));
+        for u in roots(3. * d, 2. * c, b)?
+            .into_iter()
+            .filter(|u| *u > 0. && *u < 1.)
+            .chain([1.])
+        {
+            let value = finite(((d * u + c) * u + b) * u + a)?;
+            let x = if u == 1. {
+                p[1]
+            } else {
+                p[0] + (p[1] - p[0]) * u
+            };
+            record((x, value));
+        }
+    }
+
+    cuts.sort_unstable_by(|a, b| a.0.total_cmp(&b.0).then(b.1.total_cmp(&a.1)));
+    cuts.dedup_by(|a, b| a.0 == b.0);
+    Some(cuts)
+}
+
+#[cfg(test)]
+mod tests;

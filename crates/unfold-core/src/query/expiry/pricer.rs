@@ -16,7 +16,7 @@
 
 use std::fmt;
 
-use crate::ir::contract::OptionKind;
+use crate::contract::OptionKind;
 use crate::ir::prices::ContractPrice;
 use crate::pricing::american::TerminalPrices;
 use crate::pricing::calendar::ContractPricer;

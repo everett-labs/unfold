@@ -14,7 +14,7 @@
 
 use crate::calibrate::AmericanConfig;
 use crate::calibrate::SplineConfig;
-use crate::ir::contract::QuoteSelection;
+use crate::contract::QuoteSelection;
 use crate::parity::CarryConfig;
 use crate::support::error::Result;
 

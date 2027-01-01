@@ -16,16 +16,16 @@
 
 use serde::Serialize;
 
+use crate::contract::ContractSpec;
+use crate::contract::PremiumStyle;
+use crate::contract::SettlementKind;
+use crate::contract::UnderlyingKind;
 use crate::ir::carry::Carry;
 use crate::ir::carry::dividend_ratio;
 use crate::ir::carry::log_discount_between;
 use crate::ir::carry::off_midpoint_log_jump;
 use crate::ir::carry::smooth_log_ratio;
 use crate::ir::chain::delivery::DeliveryGroup;
-use crate::ir::contract::ContractSpec;
-use crate::ir::contract::PremiumStyle;
-use crate::ir::contract::SettlementKind;
-use crate::ir::contract::UnderlyingKind;
 use crate::support::error::Result;
 use crate::support::error::UnfoldError;
 use crate::support::error::positive;

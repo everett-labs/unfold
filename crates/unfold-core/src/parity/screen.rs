@@ -17,12 +17,12 @@
 use std::borrow::Cow;
 
 use crate::book::Contrast;
+use crate::contract::OptionKind;
+use crate::contract::QuoteSelection;
 use crate::ir::carry::Carry;
 use crate::ir::carry::ExercisePlateau;
 use crate::ir::chain::PreparedChain;
 use crate::ir::chain::Row;
-use crate::ir::contract::OptionKind;
-use crate::ir::contract::QuoteSelection;
 use crate::parity::config::CarryConfig;
 use crate::parity::estimate::ParitySolver;
 use crate::parity::estimate::american_seed;
