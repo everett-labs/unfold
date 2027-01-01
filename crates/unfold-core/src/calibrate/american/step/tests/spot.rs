@@ -61,16 +61,15 @@ use crate::contract::ResolvedQuoteSelection;
 use crate::engine::FitConfig;
 use crate::engine::Pipeline;
 use crate::ir::carry::Carry;
-use crate::ir::carry::carry_caps;
 use crate::ir::chain::PreparedChain;
-use crate::ir::chain::RATE_DEADBAND;
-use crate::ir::prices::NormalizedCall;
-use crate::ir::spline::SplineSolution;
+use crate::ir::spline::ExpirySpline;
 use crate::parity::ParitySolver;
 use crate::pricing::american::TerminalPrices;
 use crate::pricing::black::black_price;
 use crate::pricing::calendar::CalendarPricers;
 use crate::pricing::calendar::check_american_calendar;
+use crate::pricing::carry::RATE_DEADBAND;
+use crate::pricing::carry::carry_caps;
 use crate::query::audit::audit_surface_ref;
 use crate::query::expiry::listed_expiries;
 use crate::query::expiry::listed_expiry;
@@ -91,11 +90,11 @@ const ACTIVE: DividendMode<'static> = Select {
 const SUPPORT: DividendMode<'static> = Debias(&[None, Some(2.5), None]);
 const BOUNDS: [(f64, f64); 3] = [(0.9, 1.); 3];
 
-fn make(solution: SplineSolution, carry: Carry) -> Candidate {
+fn make(solution: Vec<ExpirySpline>, carry: Carry) -> Candidate {
     let steps = CONFIG.american.min_tree_steps;
     let tol = CONFIG.spline.solver_tol;
     let selection = vec![ResolvedQuoteSelection::All; carry.times.len()];
-    Candidate::new(solution, carry, SPEC, selection, steps, tol)
+    Candidate::new(solution, carry, selection, steps, tol)
 }
 
 fn fit<'a>(
@@ -336,9 +335,7 @@ fn earlier_put_exercise_identifies_funding_without_a_terminal_discount() -> Resu
     // terminal discount can affect the payoff.
     raw.forward[0] = 85.;
     let carry = raw.trial(reference.carry(), &chain)?;
-    let current = reference
-        .with_carry(carry)
-        .shift_clock(0, NormalizedCall::new(0.01));
+    let current = reference.with_carry(carry).shift_clock(0, 0.01);
     let at = current.carry();
     let probe = fit(&chain, at, &CONFIG)?;
     let mut quotes = spot_step(&probe, &current, ACTIVE).prepare(&mut Qp::default())?;
@@ -630,7 +627,7 @@ fn inverted_middle(reference: &Candidate, chain: &PreparedChain<'_>) -> Result<C
     // Equal normalized smiles leave no cushion when the middle forward drops.
     raw.forward[1] -= 4.;
     let mut solution = reference.clone().into_solution();
-    for slice in &mut solution.slices {
+    for slice in &mut solution {
         slice.curve = reference.curve(1).clone();
     }
     Ok(make(solution, raw.trial(base, chain)?))
@@ -717,7 +714,7 @@ fn adjacent_pairs_price_each_candidate_like_an_independent_audit_and_scorer() ->
             for k in STRIKES {
                 for kind in [Call, Put] {
                     let price = pricer.scoring_price(kind, k, Some(&check.cache))?;
-                    assert_eq!(price.value(), pricer.price(kind, k)?);
+                    assert_eq!(price.0, pricer.price(kind, k)?);
                 }
             }
         }
@@ -775,7 +772,7 @@ fn shrinking_put_inversion_moves_carry_only_on_repeat() -> Result<()> {
     }
     let chain = input.prepare()?;
     let mut solution = reference.clone().into_solution();
-    solution.slices[0].curve = reference.curve(1).clone();
+    solution[0].curve = reference.curve(1).clone();
     let mut raw = DecodedCarry::from_curve(reference.carry());
     raw.forward[0] -= 4.;
     let current = make(solution, raw.trial(reference.carry(), &chain)?);
@@ -828,7 +825,7 @@ fn fixed_strike_cuts_clears_uncertified_put_inversions_within_budget() -> Result
     let mut solution = reference.clone().into_solution();
     // Inflate expiry 0 to expiry 1's curve and shift expiry 0 forward down so
     // the initial iterate has put calendar inversions at K = 110, 115, 120.
-    solution.slices[0].curve = reference.curve(1).clone();
+    solution[0].curve = reference.curve(1).clone();
     let mut raw = DecodedCarry::from_curve(base);
     raw.forward[0] -= 0.4;
     let current = make(solution, raw.trial(base, &chain)?);
@@ -983,7 +980,7 @@ fn verified_moves_include_unselected_premium_and_finer_tick_price() -> Result<()
             Ok(ticks * fine)
         };
         let before = listed_expiry(reference.queries(), 1).unwrap().pricer();
-        let atm = NormalizedCall::new(reference.curve(0).call(1.) * 0.8);
+        let atm = reference.curve(0).call(1.) * 0.8;
         let clock = reference.clone().shift_clock(0, atm);
         let after = listed_expiry(clock.queries(), 1).unwrap().pricer();
         let premium = |kind| -> Result<f64> {
@@ -994,7 +991,7 @@ fn verified_moves_include_unselected_premium_and_finer_tick_price() -> Result<()
         assert!(opposite > premium(Put)?);
 
         let mut sol = reference.clone().into_solution();
-        sol.slices[1].curve = reference.curve(2).clone();
+        sol[1].curve = reference.curve(2).clone();
         let smile = make(sol, reference.carry().clone());
         let after = listed_expiry(smile.queries(), 1).unwrap().pricer();
         let change =
@@ -1288,7 +1285,7 @@ fn acceleration_rejects_only_the_candidate_with_a_listed_inversion() -> Result<(
     // F0. The last two expiries always share K=100. Only the second book
     // also lists the vulnerable K=110 on the first two expiries.
     let mut solution = reference.clone().into_solution();
-    solution.slices[0].curve = reference.curve(1).clone();
+    solution[0].curve = reference.curve(1).clone();
     let target = make(solution, base.clone());
     for shared in [false, true] {
         let mut input = input.clone();

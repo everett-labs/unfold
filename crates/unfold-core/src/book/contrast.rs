@@ -35,7 +35,7 @@ impl Parity {
                 let p = chain.rows[pair.put].raw_spread()?;
                 Some(Self {
                     pair,
-                    y: pair.strike + c.midpoint().value() - p.midpoint().value(),
+                    y: pair.strike + c.midpoint().0 - p.midpoint().0,
                     width: c.width().hypot(p.width()),
                     tick: chain.pair_tick(pair),
                 })

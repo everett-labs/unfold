@@ -27,6 +27,7 @@ use crate::contract::OptionKind::Call;
 use crate::ir::spline::CallSpline;
 use crate::pricing::black::black_forward_delta;
 use crate::pricing::black::black_otm_price_at_fixed_d1;
+use crate::pricing::calendar::interior_piece;
 use crate::query::cache::QuerySurface;
 use crate::query::expiry::Mixture;
 use crate::query::expiry::Ratio;
@@ -176,7 +177,7 @@ pub(super) fn multiplier(
     discount: Option<f64>,
     prepaid: Option<f64>,
 ) -> Result<f64> {
-    let spec = surface.spec;
+    let spec = surface.carry.spec;
     let spot = surface.carry.spot;
     let m = match basis {
         DeltaBasis::Forward => Some(1.),
@@ -665,21 +666,19 @@ fn spline_cuts(mix: Mixture<'_>, z: f64, mut split: impl FnMut(f64, bool)) {
         let mut wing = None;
         let mut check = false;
         for (w, curve) in mix.active() {
-            let (left, right) = curve.join_bounds();
-            if b <= left {
-                let p = Power::new(curve);
-                check |= p.put < 0. || p.log_slope(b) > 0.;
-                wing = Some((w, Wing::Power(p)));
-            } else if a >= right {
-                let e = Exponential::new(curve);
-                check |= e.call < 0. || e.log_slope(a) > 0.;
-                wing = Some((w, Wing::Exponential(e)));
-            } else {
-                let local = curve.restricted_piece(a, b);
+            if let Some(local) = interior_piece(curve, a, b) {
                 check |= violates_slope_bounds(local, b - a);
                 for (out, coefficient) in piece.iter_mut().zip(local) {
                     *out += w * coefficient;
                 }
+            } else if b <= curve.join_bounds().0 {
+                let p = Power::new(curve);
+                check |= p.put < 0. || p.log_slope(b) > 0.;
+                wing = Some((w, Wing::Power(p)));
+            } else {
+                let e = Exponential::new(curve);
+                check |= e.call < 0. || e.log_slope(a) > 0.;
+                wing = Some((w, Wing::Exponential(e)));
             }
         }
         if check {

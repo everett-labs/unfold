@@ -17,7 +17,7 @@
 use std::fmt;
 
 use crate::contract::OptionKind;
-use crate::ir::prices::ContractPrice;
+use crate::pricing::american::ContractPrice;
 use crate::pricing::american::TerminalPrices;
 use crate::pricing::calendar::ContractPricer;
 use crate::pricing::calendar::PriceInput;
@@ -99,7 +99,7 @@ impl<'a> PricerView<'a> {
 
     pub(crate) fn early_exercise_premium(&self, kind: OptionKind, strike: f64) -> Result<f64> {
         let input = self.price_input(strike)?;
-        if !self.expiry.surface.spec.is_american() {
+        if !self.expiry.surface.carry.spec.is_american() {
             if let PriceInput::ContractStrike(k) = input {
                 self.inner.validate_contract_strike(k)?;
             }

@@ -21,11 +21,11 @@ use crate::contract::PremiumStyle;
 use crate::contract::SettlementKind;
 use crate::contract::UnderlyingKind;
 use crate::ir::carry::Carry;
-use crate::ir::carry::dividend_ratio;
-use crate::ir::carry::log_discount_between;
-use crate::ir::carry::off_midpoint_log_jump;
-use crate::ir::carry::smooth_log_ratio;
-use crate::ir::chain::delivery::DeliveryGroup;
+use crate::ir::chain::DeliveryGroup;
+use crate::pricing::carry::dividend_ratio;
+use crate::pricing::carry::log_discount_between;
+use crate::pricing::carry::off_midpoint_log_jump;
+use crate::pricing::carry::smooth_log_ratio;
 use crate::support::error::Result;
 use crate::support::error::UnfoldError;
 use crate::support::error::positive;
@@ -341,55 +341,5 @@ fn query_group<'a>(
             .ok_or_else(|| {
                 UnfoldError::invalid_input("multiple futures deliveries, specify delivery")
             })?),
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use approx::assert_abs_diff_eq;
-
-    use super::*;
-    use crate::support::numerics::monotone_lerp;
-
-    #[test]
-    fn off_midpoint_log_jump_matches_midpoint_formula_and_exact_pv_step() {
-        // At these weights the smooth prepaid is 1e150 in either direction,
-        // even though dividing the PV by the smaller endpoint overflows.
-        for (left, right, a) in [(1e-200, 1e200, 0.875), (1e200, 1e-200, 0.125)] {
-            let z = off_midpoint_log_jump(left, right, 1e150, a);
-            assert_abs_diff_eq!((a * z).exp() - ((a - 1.) * z).exp(), 1., epsilon = 1e-12);
-        }
-
-        for (left, right, pv) in [
-            (100.0, 98.5, 1.5),
-            (100.0, 96.0, 0.001),
-            (100.0, 50.0, 40.0),
-            (100.0, 102.0, 2.0),
-        ] {
-            let closed = 2.0 * dividend_ratio(left, right, pv).ln();
-            let solved = off_midpoint_log_jump(left, right, pv, 0.5);
-            assert_abs_diff_eq!(solved, closed, epsilon = 1e-13 * (1.0 + closed));
-        }
-
-        for a in [1e-25, 1e-12, 1e-8, 0.05, 0.12, 0.88, 0.99, 1.0 - 1e-8] {
-            for (left, right, pv) in [
-                (100.0, 98.0, 1e-6),
-                (100.0, 97.5, 2.0),
-                (100.0, 60.0, 35.0),
-                (100.0, 100.0, 95.0),
-            ] {
-                let z = off_midpoint_log_jump(left, right, pv, a);
-                assert!(z.is_finite() && z > 0.0, "a={a}, pv={pv}, z={z}");
-                let smooth = monotone_lerp(left.ln(), right.ln(), a);
-                let before = (smooth + a * z).exp();
-                let after = (smooth + (a - 1.0) * z).exp();
-                assert_abs_diff_eq!(before - after, pv, epsilon = 1e-11 * (left + pv));
-                if a > 1e-3 && a < 1.0 - 1e-3 {
-                    let slope_before = (before.ln() - left.ln()) / a;
-                    let slope_after = (right.ln() - after.ln()) / (1.0 - a);
-                    assert_abs_diff_eq!(slope_before, slope_after, epsilon = 1e-11);
-                }
-            }
-        }
     }
 }

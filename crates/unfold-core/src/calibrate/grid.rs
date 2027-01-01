@@ -24,8 +24,8 @@ use crate::calibrate::quotes::LOG_STRIKE_TOLERANCE;
 use crate::calibrate::quotes::Observation;
 use crate::contract::OptionKind;
 use crate::ir::carry::Carry;
+use crate::ir::chain::DeliverySlice;
 use crate::ir::chain::PreparedChain;
-use crate::ir::chain::delivery::DeliverySlice;
 use crate::pricing::black::black_price;
 use crate::pricing::black::implied_s_from_time_value;
 use crate::support::error::Result;
@@ -323,7 +323,7 @@ fn put_power(expiry: &ExpiryObservations, distance: f64) -> f64 {
     let mut puts = Vec::with_capacity(OUTER_STRIKES);
     for q in &expiry.rows {
         let Some(put) = q.otm_put else { continue };
-        let p = put.midpoint().value();
+        let p = put.midpoint().0;
         let k = q.x.ln();
         if p.is_finite()
             && p > 0.
@@ -339,7 +339,7 @@ fn put_power(expiry: &ExpiryObservations, distance: f64) -> f64 {
     }
     let prices = puts
         .iter()
-        .map(|&(k, _, put)| (k, log_ratio(put.midpoint().value(), expiry.premium_scale)))
+        .map(|&(k, _, put)| (k, log_ratio(put.midpoint().0, expiry.premium_scale)))
         .collect::<Vec<_>>();
     let Some(power) = median_log_slope(&prices) else {
         // Too few puts for a robust slope. Broaden the flat reference only
@@ -347,7 +347,7 @@ fn put_power(expiry: &ExpiryObservations, distance: f64) -> f64 {
         let mut widths = puts
             .iter()
             .map(|&(_, x, put)| {
-                implied_s_from_time_value(x, put.midpoint().value() / expiry.premium_scale)
+                implied_s_from_time_value(x, put.midpoint().0 / expiry.premium_scale)
             })
             .filter(|w| w.is_finite() && *w > expiry.width)
             .collect::<Vec<_>>();
@@ -368,8 +368,8 @@ fn put_power(expiry: &ExpiryObservations, distance: f64) -> f64 {
         let (a, b) = (prices[0], prices[1]);
         let secant = (b.1 - a.1) / (b.0 - a.0);
         if secant <= 1.
-            || outer.ask.value() >= inner.bid.value()
-            || (flat_outer > 0. && outer.bid.value() / inner.ask.value() <= flat_outer / flat(*y))
+            || outer.ask.0 >= inner.bid.0
+            || (flat_outer > 0. && outer.bid.0 / inner.ask.0 <= flat_outer / flat(*y))
         {
             return reference;
         }
@@ -432,14 +432,14 @@ fn bid_decay_bound(quotes: &[Observation], width: f64) -> Option<f64> {
     if start <= width {
         return None;
     }
-    let ask = anchor.otm_call?.ask.value();
+    let ask = anchor.otm_call?.ask.0;
     let mut first = f64::INFINITY;
     let mut second = f64::INFINITY;
     let mut last = start;
     for q in &quotes[index + 1..] {
         let Some(bid) = q.call_bid_only else { continue };
         let k = q.x.ln();
-        let drop = log_ratio(ask, bid.value());
+        let drop = log_ratio(ask, bid.0);
         // As for two-sided calls, exclude signals flatter than inverse strike.
         if k - last > LOG_STRIKE_TOLERANCE && drop > k - start {
             let rate = drop / (q.x - anchor.x);
@@ -461,7 +461,7 @@ fn call_elasticity(quotes: &[Observation], width: f64, premium_scale: f64) -> Op
         if k <= width {
             break;
         }
-        let y = log_ratio(call.midpoint().value(), premium_scale);
+        let y = log_ratio(call.midpoint().0, premium_scale);
         if y.is_finite()
             && wing
                 .last()
@@ -478,7 +478,7 @@ fn call_elasticity(quotes: &[Observation], width: f64, premium_scale: f64) -> Op
     loop {
         if n <= OUTER_STRIKES
             || n == wing.len()
-            || wing[n - 1].2.bid.value() > wing[0].2.ask.value().min(wing[1].2.ask.value())
+            || wing[n - 1].2.bid.0 > wing[0].2.ask.0.min(wing[1].2.ask.0)
         {
             // Bound the number of pairwise slopes, retaining both endpoints.
             let count = n.min(MAX_SAMPLE);

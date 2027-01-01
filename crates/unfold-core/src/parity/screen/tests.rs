@@ -177,8 +177,8 @@ fn screen_only_drops_bids_strictly_above_two_buffered_bounds() -> Result<()> {
         let book = ParitySolver::new(&carry_cfg)
             .screen_american(&chain, QuoteSelection::ContractDefault)?
             .working;
-        assert_eq!(chain.rows[0].bid.unwrap().value(), bid);
-        let prices = |r: &Row| (r.bid.map(|p| p.value()), r.ask.map(|p| p.value()));
+        assert_eq!(chain.rows[0].bid.unwrap().0, bid);
+        let prices = |r: &Row| (r.bid.map(|p| p.0), r.ask.map(|p| p.0));
         assert_eq!(prices(&book.rows[0]).1, Some(bid + 0.25));
         assert_eq!(book.rows.len(), chain.rows.len());
         for (row, original) in book.rows[1..].iter().zip(&chain.rows[1..]) {
@@ -228,7 +228,7 @@ fn only_a_tradable_pair_admits_the_itm_ask_for_otm_screening() -> Result<()> {
             carry,
             ..
         } = solver.screen_american(&chain, OtmOnly)?;
-        assert_eq!(book.rows[2].bid.unwrap().value(), 5.);
+        assert_eq!(book.rows[2].bid.unwrap().0, 5.);
         assert_eq!(interpolate(&carry, 1.)?, interpolate(&unscreened, 1.)?);
     }
     Ok(())
@@ -264,14 +264,7 @@ fn spot_screening_is_invariant_to_quote_order() -> Result<()> {
         let mut rows: Vec<_> = book
             .rows
             .iter()
-            .map(|r| {
-                (
-                    r.kind,
-                    r.strike,
-                    r.bid.map(|p| p.value()),
-                    r.ask.map(|p| p.value()),
-                )
-            })
+            .map(|r| (r.kind, r.strike, r.bid.map(|p| p.0), r.ask.map(|p| p.0)))
             .collect();
         rows.sort_by(|a, b| {
             a.1.total_cmp(&b.1)

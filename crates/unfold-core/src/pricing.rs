@@ -13,10 +13,11 @@
 // limitations under the License.
 
 //! Option pricing kernels: Black-76 analytics, binomial American exercise
-//! trees, contract pricing, spline shape and calendar arbitrage checks.
+//! trees, carry curves, contract pricing, spline shape and calendar arbitrage checks.
 
 pub(crate) mod american;
 pub(crate) mod black;
 pub(crate) mod calendar;
+pub(crate) mod carry;
 pub(crate) mod clock;
 pub(crate) mod shape;

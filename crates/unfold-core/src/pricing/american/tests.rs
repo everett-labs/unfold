@@ -35,7 +35,6 @@ use crate::Quote;
 use crate::Surface;
 use crate::calibrate::AmericanSolver;
 use crate::ir::carry::Carry;
-use crate::ir::carry::DividendSchedule;
 use crate::ir::spline::CallSpline;
 use crate::parity::CarryConfig;
 use crate::parity::ParitySolver;
@@ -51,6 +50,7 @@ use crate::pricing::american::tree_dividends;
 use crate::pricing::american::tree_schedule;
 use crate::pricing::black::black_price;
 use crate::pricing::black::normalized_call_from_w;
+use crate::pricing::carry::published_dividend_schedule;
 use crate::pricing::clock::ExerciseGridMode;
 use crate::pricing::clock::ExerciseGridMode::Refined;
 use crate::pricing::clock::ExerciseGridMode::Uniform;
@@ -1120,7 +1120,7 @@ fn tree_discounts_stay_finite_and_nonincreasing_on_flat_and_falling_spans() {
 
 #[test]
 fn tree_reuses_published_cash_flows_across_gaps() {
-    let schedule = DividendSchedule::from_published(
+    let schedule = published_dividend_schedule(
         &[0.25, 0.50, 0.75, 1.0],
         &[0.98, 0.96, 0.94, 0.92],
         vec![0.98_f64.sqrt(), 0.0, 2. * (0.96_f64 * 0.94).sqrt(), 0.0],
@@ -1256,6 +1256,6 @@ impl TerminalPrices {
         let tree = self
             .for_scoring(j, surface.min_tree_steps, surface.mode)
             .unwrap();
-        assert_eq!(tree.get(kind, strike).unwrap().value(), expected);
+        assert_eq!(tree.get(kind, strike).unwrap().0, expected);
     }
 }

@@ -18,12 +18,8 @@
 //! A = D F is the prepaid forward and H is cumulative dividend PV.
 
 use crate::contract::ContractSpec;
-use crate::ir::carry::LinearCarry;
-use crate::ir::carry::dividend_cap;
-use crate::ir::carry::prepaid_cap;
+use crate::ir::chain::DeliveryGroup;
 use crate::ir::chain::PreparedChain;
-use crate::ir::chain::RATE_DEADBAND;
-use crate::ir::chain::delivery::DeliveryGroup;
 use crate::parity::config::CarryConfig;
 use crate::parity::pairs::ExerciseWing;
 use crate::parity::pairs::FULL_WEIGHT;
@@ -33,6 +29,10 @@ use crate::parity::pairs::futures_discount_prior;
 use crate::parity::qp::Constraints;
 use crate::parity::qp::Program;
 use crate::parity::sparse::CooBuilder;
+use crate::pricing::carry::LinearCarry;
+use crate::pricing::carry::RATE_DEADBAND;
+use crate::pricing::carry::dividend_cap;
+use crate::pricing::carry::prepaid_cap;
 use crate::support::error::Result;
 use crate::support::error::ResultContextExt;
 use crate::support::error::UnfoldError;
@@ -823,14 +823,14 @@ impl Objective {
                             .map(|(k, w)| (k, sign * w))
                             .into_iter()
                             .chain([(slack, -1.)]),
-                        sign * (limit.value() - anchor.spot) / scale,
+                        sign * (limit.0 - anchor.spot) / scale,
                     );
                 }
                 // Crossing an executable edge costs ten times the midpoint pull.
                 self.p.add_quad(&[(slack, 1.)], 10. * weight);
                 self.p.add_quad(&terms, weight);
                 for (k, w) in terms {
-                    self.q[k] -= 2. * weight * w * (wing.mid.value() - anchor.spot) / scale;
+                    self.q[k] -= 2. * weight * w * (wing.mid.0 - anchor.spot) / scale;
                 }
             }
         }

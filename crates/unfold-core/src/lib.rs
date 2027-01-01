@@ -128,7 +128,7 @@ mod support;
 // Layer 1a: contract specifications and conventions
 mod contract;
 
-// Layer 1b: pure domain data dictionary (IR)
+// Layer 1b: stage-boundary intermediate representations (chain, carry, spline, surface)
 mod ir;
 
 // Layer 2: model pricing kernels

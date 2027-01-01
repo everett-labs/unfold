@@ -29,13 +29,13 @@ use crate::engine::pipeline::Counterfactual;
 use crate::engine::pipeline::solve_counterfactual;
 use crate::ir::carry::Carry;
 use crate::ir::carry::CarrySource;
-use crate::ir::carry::log_discount_between;
 use crate::ir::chain::PreparedChain;
-use crate::ir::chain::RATE_DEADBAND;
+use crate::ir::chain::RawPrice;
+use crate::ir::chain::RawSpread;
 use crate::ir::chain::Row;
 use crate::ir::chain::StrikePair;
-use crate::ir::prices::RawPrice;
-use crate::ir::prices::RawSpread;
+use crate::pricing::carry::RATE_DEADBAND;
+use crate::pricing::carry::log_discount_between;
 use crate::pricing::clock::Anchor;
 use crate::query::audit::AuditReport;
 use crate::query::cache::QuerySurface;
@@ -312,7 +312,7 @@ impl LivePair {
     }
 
     fn straddle_mid(self) -> f64 {
-        self.call.midpoint().value() + self.put.midpoint().value()
+        self.call.midpoint().0 + self.put.midpoint().0
     }
 }
 
@@ -714,11 +714,8 @@ fn evidence(
                 continue;
             };
             let loss = |price: f64| {
-                let outside = (spread.bid.value() - price)
-                    .max(price - spread.ask.value())
-                    .max(0.0)
-                    / unit;
-                let center = (spread.midpoint().value() - price) / unit;
+                let outside = (spread.bid.0 - price).max(price - spread.ask.0).max(0.0) / unit;
+                let center = (spread.midpoint().0 - price) / unit;
                 2.0 * 1.0_f64.hypot(outside).ln() + 0.02 * 1.0_f64.hypot(center).ln()
             };
             let gain = loss(price_first) - loss(price_second);
@@ -1009,9 +1006,7 @@ fn find_actionable_suspects(
 
 fn excess_bid_over_ask(bid: Option<RawPrice>, ask: Option<RawPrice>, slack: f64) -> f64 {
     match (bid, ask) {
-        (Some(bid_price), Some(ask_price)) => {
-            saturating_non_neg(bid_price.value() - ask_price.value() - slack)
-        }
+        (Some(bid_price), Some(ask_price)) => saturating_non_neg(bid_price.0 - ask_price.0 - slack),
         _ => 0.0,
     }
 }
@@ -1102,8 +1097,8 @@ fn structural_conflicts(
                 let upper = &chain.rows[right_index];
                 let Some(right_ask) = upper.ask else { continue };
                 let weight = (row.strike - lower.strike) / (upper.strike - lower.strike);
-                let chord = left_ask.value() * (1.0 - weight) + right_ask.value() * weight;
-                let gap = bid.value() - chord;
+                let chord = left_ask.0 * (1.0 - weight) + right_ask.0 * weight;
+                let gap = bid.0 - chord;
                 if gap > 0.0 {
                     let unit = row.tick + (lower.tick * (1.0 - weight) + upper.tick * weight);
                     let violation = saturating_non_neg(gap / unit);
@@ -1214,20 +1209,20 @@ fn find_thin_suspect(chain: &PreparedChain<'_>, carry: &Carry) -> Option<Suspect
             continue;
         }
         live.sort_unstable_by(|first, second| {
-            let diff_first = (first.1.midpoint().value() - first.2.midpoint().value()).abs();
-            let diff_second = (second.1.midpoint().value() - second.2.midpoint().value()).abs();
+            let diff_first = (first.1.midpoint().0 - first.2.midpoint().0).abs();
+            let diff_second = (second.1.midpoint().0 - second.2.midpoint().0).abs();
             diff_first
                 .total_cmp(&diff_second)
                 .then_with(|| first.0.strike.total_cmp(&second.0.strike))
         });
         let (pair, call, put) = live[0];
-        let (cheaper, other) = if call.midpoint().value() <= put.midpoint().value() {
+        let (cheaper, other) = if call.midpoint().0 <= put.midpoint().0 {
             (call, put)
         } else {
             (put, call)
         };
-        if cheaper.width() + chain.pair_tick(pair) * 1e-6 >= cheaper.midpoint().value()
-            && other.bid.value() > cheaper.ask.value()
+        if cheaper.width() + chain.pair_tick(pair) * 1e-6 >= cheaper.midpoint().0
+            && other.bid.0 > cheaper.ask.0
         {
             let candidate = Suspect {
                 expiry_index,

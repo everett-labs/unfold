@@ -14,19 +14,16 @@
 
 //! Owned calibration result and the same data borrowed for read-only evaluation.
 
-use crate::contract::ContractSpec;
 use crate::contract::QuoteSelection;
 use crate::contract::ResolvedQuoteSelection;
 use crate::ir::carry::Carry;
 use crate::ir::chain::PreparedExpiry;
 use crate::ir::spline::CallSpline;
 use crate::ir::spline::ExpirySpline;
-use crate::ir::spline::SplineSolution;
 
 #[derive(Clone, Debug)]
 pub(crate) struct FittedSurface {
     pub(crate) carry: Carry,
-    pub(crate) spec: ContractSpec,
     pub(crate) quote_selection: Vec<ResolvedQuoteSelection>,
     pub(crate) slices: Vec<ExpirySpline>,
     pub(crate) solver_tol: f64,
@@ -34,18 +31,15 @@ pub(crate) struct FittedSurface {
 
 impl FittedSurface {
     pub(crate) fn new(
-        spline: SplineSolution,
+        slices: Vec<ExpirySpline>,
         carry: Carry,
-        spec: ContractSpec,
         quote_selection: Vec<ResolvedQuoteSelection>,
         solver_tol: f64,
     ) -> Self {
-        let SplineSolution { slices } = spline;
         debug_assert_eq!(slices.len(), carry.times.len());
         debug_assert_eq!(slices.len(), quote_selection.len());
         Self {
             carry,
-            spec,
             quote_selection,
             slices,
             solver_tol,
@@ -55,7 +49,6 @@ impl FittedSurface {
     pub(crate) fn as_ref(&self) -> SurfaceRef<'_> {
         SurfaceRef {
             carry: &self.carry,
-            spec: self.spec,
             quote_selection: &self.quote_selection,
             slices: &self.slices,
             solver_tol: self.solver_tol,
@@ -66,7 +59,6 @@ impl FittedSurface {
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct SurfaceRef<'a> {
     pub(crate) carry: &'a Carry,
-    pub(crate) spec: ContractSpec,
     pub(crate) quote_selection: &'a [ResolvedQuoteSelection],
     pub(crate) slices: &'a [ExpirySpline],
     pub(crate) solver_tol: f64,
@@ -100,24 +92,12 @@ impl<'a> SurfaceRef<'a> {
                     .calendar
                     .group_of(j)
                     .key()
-                    .matches_contract(self.spec, expiry)
+                    .matches_contract(self.carry.spec, expiry)
         })
-    }
-
-    pub(crate) fn quoted_strike_range(self, j: usize) -> Option<(f64, f64)> {
-        self.slices[j].quoted_strike_range
     }
 
     pub(crate) fn curve(self, j: usize) -> &'a CallSpline {
         &self.slices[j].curve
-    }
-
-    pub(crate) fn resolve_zero(self, value: f64) -> f64 {
-        if (-self.solver_tol..0.0).contains(&value) {
-            0.0
-        } else {
-            value
-        }
     }
 
     pub(crate) fn slice_width(self, j: usize) -> f64 {
@@ -126,5 +106,17 @@ impl<'a> SurfaceRef<'a> {
 
     pub(crate) fn reference_iv(self, j: usize) -> f64 {
         self.slices[j].width / self.maturities()[j].sqrt()
+    }
+
+    pub(crate) fn quoted_strike_range(self, j: usize) -> Option<(f64, f64)> {
+        self.slices[j].quoted_strike_range
+    }
+
+    pub(crate) fn resolve_zero(self, value: f64) -> f64 {
+        if (-self.solver_tol..0.0).contains(&value) {
+            0.0
+        } else {
+            value
+        }
     }
 }

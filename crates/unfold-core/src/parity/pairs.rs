@@ -22,12 +22,12 @@ use exn::bail;
 
 use crate::contract::ContractSpec;
 use crate::contract::OptionKind;
+use crate::ir::chain::DeliverySlice;
 use crate::ir::chain::PreparedChain;
+use crate::ir::chain::RawPrice;
+use crate::ir::chain::RawSpread;
 use crate::ir::chain::Row;
 use crate::ir::chain::StrikePair;
-use crate::ir::chain::delivery::DeliverySlice;
-use crate::ir::prices::RawPrice;
-use crate::ir::prices::RawSpread;
 use crate::parity::config::CarryConfig;
 use crate::support::error::Result;
 use crate::support::error::ResultContextExt;
@@ -824,14 +824,14 @@ fn exercise_windows(
         let Some(call) = wing(OptionKind::Call, None) else {
             continue;
         };
-        let discount = (spot - call.mid.value()) / call.strike;
+        let discount = (spot - call.mid.0) / call.strike;
         if discount < lo || discount > hi {
             continue;
         }
         let Some(put) = wing(OptionKind::Put, Some(discount)) else {
             continue;
         };
-        let pv = put.mid.value() + spot - discount * put.strike;
+        let pv = put.mid.0 + spot - discount * put.strike;
         let confidence = call.support * put.support;
         if discount > 0. && pv > 0. && confidence > 0. {
             windows.push(ExerciseWindow {
@@ -854,6 +854,24 @@ fn agreement(gap: PriceDifference, expected: f64, tick: f64) -> f64 {
     1. - smoothstep(outside, 0., tick)
 }
 
+// Check whether `row` has a zero-bid opposite quote. When `row.opposite` is
+// absent (`None`), rule out a random feed gap whenever any listed opposite-right
+// quote on `expiry` proves positive opposite value at `row.strike` by strike
+// monotonicity (`step == 0`) or vertical spread bound.
+fn allows_exercise(chain: &PreparedChain<'_>, expiry: usize, row: &Row, max_d: f64) -> bool {
+    if let Some(i) = row.opposite {
+        return chain.rows[i].bid.is_none();
+    }
+    let rows = &chain.rows[chain.expiries[expiry].rows.clone()];
+    !rows.iter().any(|q| {
+        q.kind != row.kind
+            && q.bid.is_some_and(|b| {
+                let step = q.kind.intrinsic(row.strike, q.strike);
+                step == 0.0 || b.0 > max_d * step + 2.0 * q.tick
+            })
+    })
+}
+
 // Match the ITM right itself. Require either a listed zero-bid opposite quote
 // or an omitted OTM wing uncontradicted by any live opposite-right bid.
 fn exercise_wing(
@@ -873,13 +891,13 @@ fn exercise_wing(
     let candidates = books[1]
         .values()
         .filter_map(|&row| {
-            if row.kind != kind || !chain.allows_exercise(mid_expiry, row, mid_max_d) {
+            if row.kind != kind || !allows_exercise(chain, mid_expiry, row, mid_max_d) {
                 return None;
             }
             let spread = row.raw_spread()?;
             let depth = kind.intrinsic(spot, row.strike);
             let uncertainty = (0.5 * spread.width()).hypot(row.tick);
-            let strength = smoothstep(spread.bid.value() - depth, 0., uncertainty);
+            let strength = smoothstep(spread.bid.0 - depth, 0., uncertainty);
             (strength > 0.).then_some(WingQuote {
                 row,
                 spread,
@@ -893,14 +911,14 @@ fn exercise_wing(
         let key = q.row.strike.to_bits();
         let before = books[0].get(&key)?;
         let later = books[2].get(&key)?;
-        if q.depth <= innermost || !chain.allows_exercise(later_expiry, later, later_max_d) {
+        if q.depth <= innermost || !allows_exercise(chain, later_expiry, later, later_max_d) {
             return None;
         }
         let previous = before.raw_spread()?;
         let uncertainty = (0.5 * previous.width())
             .hypot(before.tick)
             .hypot((0.5 * q.spread.width()).hypot(q.row.tick));
-        let rise = q.spread.midpoint().value() - previous.midpoint().value();
+        let rise = q.spread.midpoint().0 - previous.midpoint().0;
         let evidence = q.strength * smoothstep(rise, 0., uncertainty);
         Some((q, later, evidence))
     });
@@ -921,19 +939,19 @@ fn exercise_wing(
     let tick = later.tick.hypot(row.tick);
     let later = later.raw_spread()?;
     let persistence = agreement(PriceDifference::between(spread, later), 0., tick);
-    let bid = spread.bid.value().max(later.bid.value());
-    let ask = spread.ask.value().min(later.ask.value());
+    let bid = spread.bid.0.max(later.bid.0);
+    let ask = spread.ask.0.min(later.ask.0);
     let midpoint = spread.midpoint();
     let (interval, mid) = if bid <= ask {
         let overlap = RawSpread {
-            bid: RawPrice::new(bid),
-            ask: RawPrice::new(ask),
+            bid: RawPrice(bid),
+            ask: RawPrice(ask),
         };
-        (overlap, RawPrice::new(midpoint.value().clamp(bid, ask)))
+        (overlap, RawPrice(midpoint.0.clamp(bid, ask)))
     } else {
         (spread, midpoint)
     };
-    let discount = call_discount.unwrap_or((spot - mid.value()) / row.strike);
+    let discount = call_discount.unwrap_or((spot - mid.0) / row.strike);
     let vertical = |q: &WingQuote| {
         agreement(
             PriceDifference::between(spread, q.spread),
@@ -991,11 +1009,7 @@ fn exercise_bounds(chain: &PreparedChain<'_>, slices: &[ParitySlice]) -> Vec<(f6
             let pair = strikes[index];
             let call = chain.rows[pair.call].raw_spread()?;
             let put = chain.rows[pair.put].raw_spread()?;
-            Some((
-                p.strike - put.ask.value(),
-                p.strike + call.ask.value(),
-                p.reliability,
-            ))
+            Some((p.strike - put.ask.0, p.strike + call.ask.0, p.reliability))
         })
         .collect()
 }
@@ -1063,54 +1077,53 @@ impl DiscountScreen {
         let max_discount = bounds.1;
         let t = chain.expiries[j].maturity;
         let mut impossible = false;
-        let pairs = chain.pairs[j]
-            .iter()
-            .filter_map(|&pair| {
-                let call = &chain.rows[pair.call];
-                let put = &chain.rows[pair.put];
-                let k = pair.strike;
-                let lower = call.bid.zip(put.ask).map(|(c, p)| c.value() - p.value());
-                let upper = call.ask.zip(put.bid).map(|(c, p)| c.value() - p.value());
-                if lower.is_none() && upper.is_none() {
-                    return None;
-                }
-                // Compare before cancellation at the zero-forward boundary.
-                if call.ask.zip(put.bid).is_some_and(|(c, p)| {
-                    max_discount.mul_add(k, c.value()) - p.value() <= f64::EPSILON * p.value()
-                }) {
-                    impossible = true;
-                    return None;
-                }
-                let call = call.raw_spread();
-                let put = put.raw_spread();
-                let mid = call
-                    .zip(put)
-                    .map(|(c, p)| (c.midpoint().value(), p.midpoint().value()));
-                let spread = if american {
-                    call.map_or(0., |s| s.width()) + put.map_or(0., |s| s.width())
-                } else {
-                    let (Some(lo), Some(hi)) = (lower, upper) else {
+        let pairs =
+            chain.pairs[j]
+                .iter()
+                .filter_map(|&pair| {
+                    let call = &chain.rows[pair.call];
+                    let put = &chain.rows[pair.put];
+                    let k = pair.strike;
+                    let lower = call.bid.zip(put.ask).map(|(c, p)| c.0 - p.0);
+                    let upper = call.ask.zip(put.bid).map(|(c, p)| c.0 - p.0);
+                    if lower.is_none() && upper.is_none() {
                         return None;
+                    }
+                    // Compare before cancellation at the zero-forward boundary.
+                    if call.ask.zip(put.bid).is_some_and(|(c, p)| {
+                        max_discount.mul_add(k, c.0) - p.0 <= f64::EPSILON * p.0
+                    }) {
+                        impossible = true;
+                        return None;
+                    }
+                    let call = call.raw_spread();
+                    let put = put.raw_spread();
+                    let mid = call.zip(put).map(|(c, p)| (c.midpoint().0, p.midpoint().0));
+                    let spread = if american {
+                        call.map_or(0., |s| s.width()) + put.map_or(0., |s| s.width())
+                    } else {
+                        let (Some(lo), Some(hi)) = (lower, upper) else {
+                            return None;
+                        };
+                        hi - lo
                     };
-                    hi - lo
-                };
-                Some((
-                    pair,
-                    Interval {
-                        strike: k,
-                        pair_tick: chain.pair_tick(pair),
-                        lower,
-                        upper,
-                        midpoint: mid.map(|(c, p)| c - p),
-                        spread,
-                        uncertainty,
-                        risk: if american { 0.012 * k * t.min(1.) } else { 0. },
-                        time_value: mid.map_or(0., |(c, p)| c.min(p)),
-                        reliability: 1.,
-                    },
-                ))
-            })
-            .collect::<Vec<_>>();
+                    Some((
+                        pair,
+                        Interval {
+                            strike: k,
+                            pair_tick: chain.pair_tick(pair),
+                            lower,
+                            upper,
+                            midpoint: mid.map(|(c, p)| c - p),
+                            spread,
+                            uncertainty,
+                            risk: if american { 0.012 * k * t.min(1.) } else { 0. },
+                            time_value: mid.map_or(0., |(c, p)| c.min(p)),
+                            reliability: 1.,
+                        },
+                    ))
+                })
+                .collect::<Vec<_>>();
         let points = pairs
             .iter()
             .filter_map(|(_, p)| Some((p.strike, p.midpoint?)))
@@ -1396,7 +1409,7 @@ fn usable_future(
         let row = &chain.rows[i];
         let intrinsic = row.kind.intrinsic(forward, row.strike);
         row.ask
-            .is_none_or(|ask| ask.value() >= floor_factor * intrinsic - 2. * row.tick)
+            .is_none_or(|ask| ask.0 >= floor_factor * intrinsic - 2. * row.tick)
             && row.raw_spread().is_none_or(|s| s.width() <= 0.04 * forward)
     };
     (pair.strike / forward).ln().abs() <= 0.08 && usable(pair.call) && usable(pair.put)
@@ -1414,6 +1427,7 @@ mod tests {
     use crate::CarrySource;
     use crate::ContractSpec;
     use crate::ErrorKind;
+    use crate::ExerciseStyle::American;
     use crate::ExerciseStyle::European;
     use crate::ExpiryQuotes;
     use crate::OptionChain;
@@ -1423,7 +1437,28 @@ mod tests {
     use crate::parity::ParitySolver;
     use crate::parity::config::CarryConfig;
     use crate::parity::estimate::plateaus;
+    use crate::parity::pairs::allows_exercise;
     use crate::parity::pairs::near_forward;
+
+    #[test]
+    fn a_missing_opposite_with_a_live_vertical_bound_rules_out_exercise() -> crate::Result<()> {
+        for (strike, bid, eligible) in [(89., 0.5, false), (91., 1.5, false), (91., 0.5, true)] {
+            let data = OptionChain::new(
+                ContractSpec::linear_spot(American),
+                0.01,
+                vec![ExpiryQuotes::new(
+                    0.5,
+                    vec![
+                        Quote::call(90., 10., 10.1),
+                        Quote::put(strike, bid, bid + 0.01),
+                    ],
+                )],
+            );
+            let book = data.prepare()?;
+            assert_eq!(allows_exercise(&book, 0, &book.rows[0], 1.), eligible);
+        }
+        Ok(())
+    }
 
     #[test]
     fn nonpositive_rough_forwards_do_not_hide_parity() -> crate::Result<()> {

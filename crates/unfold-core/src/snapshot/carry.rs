@@ -21,15 +21,16 @@ use crate::contract::ResolvedQuoteSelection as SnapshotQuoteSelection;
 use crate::ir::carry::Carry;
 use crate::ir::carry::CarrySource;
 use crate::ir::carry::DividendSchedule;
-use crate::ir::carry::ForwardCurve;
-use crate::ir::carry::dividend_ratio;
-use crate::ir::carry::dividend_timing;
-use crate::ir::carry::fill_missing_forwards;
-use crate::ir::carry::off_midpoint_log_jump;
-use crate::ir::carry::smooth_log_ratio;
-use crate::ir::chain::delivery::DeliveryCalendar;
-use crate::ir::chain::same_maturity;
+use crate::ir::chain::DeliveryCalendar;
+use crate::ir::chain::PreparedExpiry;
 use crate::pricing::american::MIN_DIVIDEND_EX_TIME;
+use crate::pricing::carry::ForwardCurve;
+use crate::pricing::carry::dividend_ratio;
+use crate::pricing::carry::dividend_timing;
+use crate::pricing::carry::fill_missing_forwards;
+use crate::pricing::carry::off_midpoint_log_jump;
+use crate::pricing::carry::published_dividend_schedule;
+use crate::pricing::carry::smooth_log_ratio;
 use crate::support::error::Result;
 use crate::support::error::UnfoldError;
 use crate::support::error::non_negative;
@@ -181,8 +182,8 @@ impl CarryInputs<'_> {
                     || ex_time <= MIN_DIVIDEND_EX_TIME
                     || ex_time <= start
                     || ex_time >= end
-                    || same_maturity(ex_time, start)
-                    || same_maturity(ex_time, end)
+                    || PreparedExpiry::same_maturity(ex_time, start)
+                    || PreparedExpiry::same_maturity(ex_time, end)
                     || !(weight > 0.0 && weight < 1.0)
                 {
                     bail!(UnfoldError::invalid_input("invalid dividend_ex_time"));
@@ -191,7 +192,7 @@ impl CarryInputs<'_> {
             steps.push(pv);
             ex_times.push(row.dividend_ex_time);
         }
-        let schedule = DividendSchedule::from_published(&nodes.times, &discounts, steps, ex_times)?;
+        let schedule = published_dividend_schedule(&nodes.times, &discounts, steps, ex_times)?;
         validate_interpolation(&schedule, &nodes.times, &discounts, &prepaid, spot)?;
         let names = vec![None; rows.len()];
         Ok(nodes.linear(names, discounts, prepaid, spot, Some(schedule)))

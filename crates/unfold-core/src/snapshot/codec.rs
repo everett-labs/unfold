@@ -35,10 +35,9 @@ use crate::contract::SettlementKind;
 use crate::contract::UnderlyingKind;
 use crate::ir::carry::CarrySource;
 use crate::ir::chain::PreparedChain;
-use crate::ir::chain::same_maturity;
+use crate::ir::chain::PreparedExpiry;
 use crate::ir::spline::CallSpline;
 use crate::ir::spline::ExpirySpline;
-use crate::ir::spline::SplineSolution;
 use crate::ir::surface::FittedSurface;
 use crate::ir::surface::SurfaceRef;
 use crate::pricing::american::validate_tree_steps;
@@ -101,7 +100,7 @@ impl SurfaceSnapshot {
 
     pub(crate) fn export(data: SurfaceRef<'_>, default_min_tree_steps: usize) -> Self {
         let carry = data.carry;
-        let linear = !data.spec.is_inverse();
+        let linear = !carry.spec.is_inverse();
         let expiries = data
             .slices
             .iter()
@@ -133,7 +132,7 @@ impl SurfaceSnapshot {
             .collect();
         Self {
             version: Self::SCHEMA_VERSION,
-            spec: data.spec,
+            spec: carry.spec,
             spot: carry.spot,
             default_min_tree_steps: default_min_tree_steps as u64,
             solver_tol: data.solver_tol,
@@ -155,9 +154,8 @@ impl SurfaceSnapshot {
             .into_iter()
             .map(ExpirySnapshot::into_spline)
             .collect::<Result<_>>()?;
-        let spline = SplineSolution { slices };
         Ok((
-            FittedSurface::new(spline, carry, spec, selection, self.solver_tol),
+            FittedSurface::new(slices, carry, selection, self.solver_tol),
             steps,
         ))
     }
@@ -199,7 +197,7 @@ impl SurfaceSnapshot {
         }
         for pair in self.expiries.windows(2) {
             let (a, b) = (pair[0].maturity, pair[1].maturity);
-            if a >= b || same_maturity(a, b) {
+            if a >= b || PreparedExpiry::same_maturity(a, b) {
                 bail!(UnfoldError::invalid_input("invalid maturity order"));
             }
         }

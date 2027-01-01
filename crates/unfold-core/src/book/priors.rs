@@ -19,9 +19,9 @@ use crate::book::ExpiryQuotes;
 use crate::book::RatePoint;
 use crate::contract::ContractSpec;
 use crate::ir::chain::PreparedDividend;
+use crate::ir::chain::PreparedExpiry;
 use crate::ir::chain::PreparedRateCurve;
 use crate::ir::chain::RateNode;
-use crate::ir::chain::same_maturity;
 use crate::pricing::american::MIN_DIVIDEND_EX_TIME;
 use crate::support::error::Result;
 use crate::support::error::UnfoldError;
@@ -64,7 +64,7 @@ pub(super) fn prepare_rates(
     for pair in sorted.windows(2) {
         let (i, a) = pair[0];
         let (j, b) = pair[1];
-        if same_maturity(a.maturity, b.maturity) {
+        if PreparedExpiry::same_maturity(a.maturity, b.maturity) {
             exn::bail!(UnfoldError::invalid_input(format!(
                 "rate_curve[{i}] and rate_curve[{j}] have indistinguishable maturities"
             )));
@@ -104,7 +104,7 @@ pub(super) fn prepare_declared_dividends(
                 "declared_dividends[{i}]: amount must be finite and positive"
             )));
         }
-        if div.ex_time > last_t || same_maturity(div.ex_time, last_t) {
+        if div.ex_time > last_t || PreparedExpiry::same_maturity(div.ex_time, last_t) {
             exn::bail!(UnfoldError::invalid_input(format!(
                 "declared_dividends[{i}]: ex_time must be strictly before the last expiry"
             )));
@@ -112,7 +112,9 @@ pub(super) fn prepare_declared_dividends(
         let j = sorted.partition_point(|(_, e)| e.maturity < div.ex_time);
         let end = sorted[j].1.maturity;
         let start = j.checked_sub(1).map_or(0.0, |k| sorted[k].1.maturity);
-        if same_maturity(div.ex_time, end) || (j > 0 && same_maturity(div.ex_time, start)) {
+        if PreparedExpiry::same_maturity(div.ex_time, end)
+            || (j > 0 && PreparedExpiry::same_maturity(div.ex_time, start))
+        {
             exn::bail!(UnfoldError::invalid_input(format!(
                 "declared_dividends[{i}]: ex_time is indistinguishable from a listed expiry"
             )));

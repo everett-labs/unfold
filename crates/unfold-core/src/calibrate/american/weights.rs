@@ -33,8 +33,8 @@ use crate::calibrate::quotes::weights_from_samples;
 use crate::contract::OptionKind;
 use crate::ir::carry::Carry;
 use crate::ir::chain::PreparedChain;
+use crate::ir::chain::RawPrice;
 use crate::ir::chain::Row;
-use crate::ir::prices::RawPrice;
 use crate::pricing::black::normalized_vega_sigma;
 use crate::pricing::black::total_variance;
 use crate::pricing::calendar::ContractPricer;
@@ -137,7 +137,7 @@ pub(super) fn dynamic_expiry_weights(
         let Some(spread) = r.raw_spread() else {
             continue;
         };
-        let level = spread.midpoint().value() / r.tick;
+        let level = spread.midpoint().0 / r.tick;
         let l2 = level * level;
         if l2.is_finite() {
             let support = pilot_support(r.tick, base);
@@ -212,14 +212,14 @@ pub(super) fn reliability(
             for (leg, &i) in legs.iter_mut().zip(group) {
                 let r = &chain.rows[i];
                 let value = pricer.price(r.kind, k)?;
-                let miss = r.bid.map_or(0., |b| (b.value() - value).max(0.))
-                    + r.ask.map_or(0., |a| (value - a.value()).max(0.));
+                let miss = r.bid.map_or(0., |b| (b.0 - value).max(0.))
+                    + r.ask.map_or(0., |a| (value - a.0).max(0.));
                 let spread = r.raw_spread();
                 let half = spread.map_or(0., |s| s.width() / 2.);
                 let noise = r.tick.hypot(half).hypot(floor);
                 *leg = spread.map(|s| {
                     (
-                        s.midpoint().value(),
+                        s.midpoint().0,
                         value,
                         Leg {
                             index: i,
@@ -237,7 +237,7 @@ pub(super) fn reliability(
                 if chain.spec.is_futures()
                     && !chain.has_parity_pair(r)
                     && r.kind.is_otm(k / f)
-                    && r.bid.is_some_and(|b| b.value() > value)
+                    && r.bid.is_some_and(|b| b.0 > value)
                     && crossed_bid(r, indices.iter().map(|&u| &chain.rows[u]), d.max(1.))
                 {
                     weights[i] /= 1. + (miss / r.tick.hypot(half)).powi(2);
@@ -342,10 +342,10 @@ pub(super) fn standalone_smoothing(
         if chain.spec.is_futures()
             && !chain.has_parity_pair(r)
             && r.kind.is_otm(x)
-            && r.bid.is_some_and(|b| b.value() > value)
+            && r.bid.is_some_and(|b| b.0 > value)
             && crossed_bid(r, indices.iter().map(|&u| &chain.rows[u]), d.max(1.))
         {
-            let miss = r.bid.map_or(0., |b| (b.value() - value).max(0.));
+            let miss = r.bid.map_or(0., |b| (b.0 - value).max(0.));
             screen /= 1. + (miss / r.tick.hypot(half)).powi(2);
         }
         if !(screen.is_finite() && screen > 0.) {
@@ -353,10 +353,7 @@ pub(super) fn standalone_smoothing(
         }
         let noise = base_noise / screen.sqrt();
         let to_call = |p: RawPrice| {
-            EuropeanCall::from_normalized(
-                pilot_call(r.kind, RawPrice::new(p.value() - eep), scale, x),
-                scale,
-            )
+            EuropeanCall::from_normalized(pilot_call(r.kind, RawPrice(p.0 - eep), scale, x), scale)
         };
         stripped.push(Stripped {
             x,
@@ -393,7 +390,7 @@ pub(super) fn standalone_smoothing(
     let samples = stripped
         .iter()
         .map(|q| {
-            let call = EuropeanCall::from_normalized(curve.normalized_call(q.x), scale);
+            let call = EuropeanCall::from_normalized(curve.call(q.x), scale);
             let residual = q.ask.map_or(0., |a| (call.value() - a.value()).max(0.))
                 - q.bid.map_or(0., |b| (b.value() - call.value()).max(0.));
             SmoothingSample {
@@ -519,13 +516,13 @@ fn collect_dynamic_book(
         for (leg, (u, &(i, value, noise))) in legs.iter_mut().zip((pos..end).zip(&priced[pos..end]))
         {
             let r = &chain.rows[i];
-            let miss = r.bid.map_or(0., |b| (b.value() - value).max(0.))
-                + r.ask.map_or(0., |a| (value - a.value()).max(0.));
+            let miss = r.bid.map_or(0., |b| (b.0 - value).max(0.))
+                + r.ask.map_or(0., |a| (value - a.0).max(0.));
             let spread = r.raw_spread();
             let half = spread.map_or(0., |s| s.width() / 2.);
             *leg = spread.map(|s| {
                 (
-                    s.midpoint().value(),
+                    s.midpoint().0,
                     value,
                     Leg {
                         index: u,
@@ -714,7 +711,7 @@ fn crossed_bid<'a>(r: &Row, others: impl Iterator<Item = &'a Row>, max_d: f64) -
             continue;
         }
         if let Some(a) = q.ask {
-            let slope = (a.value() - spread.bid.value()) / (q.strike - r.strike);
+            let slope = (a.0 - spread.bid.0) / (q.strike - r.strike);
             if q.strike < r.strike {
                 lo = lo.max(slope);
             } else {
@@ -743,13 +740,13 @@ fn opposite_weight(
     else {
         return 1.;
     };
-    let v = spread.midpoint().value() - intrinsic;
+    let v = spread.midpoint().0 - intrinsic;
     let worst = indices
         .iter()
         .filter_map(|&i| {
             let q = &chain.rows[i];
             let s = q.raw_spread().filter(|_| q.kind != r.kind)?;
-            let diff = s.midpoint().value() - v;
+            let diff = s.midpoint().0 - v;
             let upper = r.kind.intrinsic(q.strike, r.strike);
             let lower = -r.kind.intrinsic(r.strike, q.strike);
             let gap = (diff - upper).max(lower - diff).max(0.);

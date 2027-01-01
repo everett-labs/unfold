@@ -43,25 +43,25 @@ use crate::contract::QuoteSelection;
 use crate::contract::ResolvedQuoteSelection;
 use crate::ir::carry::Carry;
 use crate::ir::carry::DividendSchedule;
-use crate::ir::carry::ExercisePlateau;
-use crate::ir::carry::ForwardCurve;
-use crate::ir::carry::LinearCarry;
-use crate::ir::carry::Publication;
-use crate::ir::carry::discount_bounds;
-use crate::ir::carry::linear_curve;
-use crate::ir::carry::rate_bounds;
-use crate::ir::carry::rate_floor;
+use crate::ir::chain::DeliveryGroup;
+use crate::ir::chain::DeliveryGroupId;
 use crate::ir::chain::PreparedChain;
 use crate::ir::chain::PreparedRateCurve;
-use crate::ir::chain::RATE_DEADBAND;
-use crate::ir::chain::delivery::DeliveryGroup;
-use crate::ir::chain::delivery::DeliveryGroupId;
-use crate::ir::spline::SplineSolution;
+use crate::ir::spline::ExpirySpline;
 use crate::ir::surface::FittedSurface;
 use crate::pricing::american::TerminalPrices;
 use crate::pricing::american::validate_trace;
 use crate::pricing::calendar::CalendarPricers;
 use crate::pricing::calendar::check_american_calendar;
+use crate::pricing::carry::ExercisePlateau;
+use crate::pricing::carry::ForwardCurve;
+use crate::pricing::carry::LinearCarry;
+use crate::pricing::carry::Publication;
+use crate::pricing::carry::RATE_DEADBAND;
+use crate::pricing::carry::discount_bounds;
+use crate::pricing::carry::linear_curve;
+use crate::pricing::carry::rate_bounds;
+use crate::pricing::carry::rate_floor;
 use crate::pricing::clock::Anchor;
 use crate::support::error::ErrorKind::SolverFailure;
 use crate::support::error::Result;
@@ -645,7 +645,7 @@ impl DeliverySolver<'_> {
             }
             cache.extend_delivery(indices, fit.cache);
             let sol = fit.surface.into_solution();
-            for (&j, slice) in indices.iter().zip(sol.slices) {
+            for (&j, slice) in indices.iter().zip(sol) {
                 slices[j] = Some(slice);
             }
         }
@@ -659,9 +659,8 @@ impl DeliverySolver<'_> {
             })
             .collect::<Result<Vec<_>>>()?;
         let mut surface = Candidate::new(
-            SplineSolution { slices },
+            slices,
             carry,
-            self.chain.spec,
             self.selection.to_vec(),
             self.cfg.american.min_tree_steps,
             self.cfg.spline.solver_tol,
@@ -689,8 +688,8 @@ fn expiry_rate_info(chain: &PreparedChain<'_>, j: usize, raw_d: f64) -> f64 {
         let (Some(sc), Some(sp)) = (c.raw_spread(), put.raw_spread()) else {
             continue;
         };
-        let lower = sc.bid.value() - sp.ask.value();
-        let upper = sc.ask.value() - sp.bid.value();
+        let lower = sc.bid.0 - sp.ask.0;
+        let upper = sc.ask.0 - sp.bid.0;
         if lower > upper {
             continue;
         }
@@ -753,7 +752,6 @@ impl<'a> FuturesBlock<'a> {
         let pilot = Candidate::new(
             probe.solution(),
             probe.carry.clone(),
-            chain.spec,
             selection.to_vec(),
             cfg.american.min_tree_steps,
             cfg.spline.solver_tol,
@@ -784,11 +782,10 @@ impl<'a> FuturesBlock<'a> {
         })
     }
 
-    fn make_surface(&self, solution: SplineSolution, carry: Carry) -> Candidate {
+    fn make_surface(&self, solution: Vec<ExpirySpline>, carry: Carry) -> Candidate {
         Candidate::new(
             solution,
             carry,
-            self.probe.chain.spec,
             self.selection.to_vec(),
             self.cfg.american.min_tree_steps,
             self.cfg.spline.solver_tol,
@@ -979,7 +976,7 @@ impl Trial {
     fn accelerate(
         &mut self,
         step: &Step<'_>,
-        make: &impl Fn(SplineSolution, Carry) -> Candidate,
+        make: &impl Fn(Vec<ExpirySpline>, Carry) -> Candidate,
         outer: Option<f64>,
     ) {
         let slope = step.model.slope;
@@ -1049,7 +1046,7 @@ impl Trial {
     fn bracket(
         &mut self,
         step: &Step<'_>,
-        make: &impl Fn(SplineSolution, Carry) -> Candidate,
+        make: &impl Fn(Vec<ExpirySpline>, Carry) -> Candidate,
         tol: f64,
         n: f64,
     ) -> bool {

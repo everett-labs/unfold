@@ -358,14 +358,9 @@ const LAYER_POLICIES: &[LayerPolicy] = &[
     LayerPolicy {
         module: "ir",
         layer: "L1b",
-        allowed_internal: &[
-            Submodule("support", "error"),
-            Submodule("support", "numerics"),
-            Module("contract"),
-            Module("ir"),
-        ],
-        kind: Library(Ordered(&["prices", "chain", "carry", "spline", "surface"])),
-        forbidden_external: &["clarabel"],
+        allowed_internal: &[Module("contract"), Module("ir")],
+        kind: Library(Ordered(&["chain", "carry", "spline", "surface"])),
+        forbidden_external: &["clarabel", "exn"],
     },
     LayerPolicy {
         module: "pricing",
@@ -377,7 +372,7 @@ const LAYER_POLICIES: &[LayerPolicy] = &[
             Module("pricing"),
         ],
         kind: Library(Ordered(&[
-            "black", "shape", "clock", "american", "calendar",
+            "black", "carry", "shape", "clock", "american", "calendar",
         ])),
         forbidden_external: &["clarabel"],
     },
@@ -1153,9 +1148,7 @@ mod tests {
         let ir_carry = r#"
 use crate::contract::ContractSpec;
 use crate::ir::chain::PreparedChain;
-use crate::ir::prices::RawPrice;
-use crate::support::error::Result;
-use crate::support::numerics::interp_clamped;
+use crate::ir::chain::RawPrice;
 
 #[cfg(test)]
 mod tests {
@@ -1175,6 +1168,14 @@ mod tests {
 }
 "#;
         assert!(scan_unfold(SourceScope::Production, &["ir", "carry"], ir_carry).is_empty());
+
+        let pricing_carry = r#"
+use crate::ir::carry::Carry;
+use crate::support::error::Result;
+use crate::support::numerics::interp_clamped;
+use exn::bail;
+"#;
+        accepts(&["pricing", "carry"], pricing_carry);
 
         let calibrate_qp = r#"
 use clarabel::algebra::CscMatrix;
@@ -1232,15 +1233,15 @@ pub mod config {
             "use crate::support::error::Result; use crate::contract::OptionKind::Call; pub enum OptionKind { Call }",
         );
         for source in [
-            "use crate::ir::prices::RawPrice;",
+            "use crate::ir::chain::RawPrice;",
             "use crate::support::numerics::log_ratio;",
             "use crate::support::parallel::map_indices;",
         ] {
             rejects(&["contract"], source, "not an allowed dependency");
         }
         for source in [
-            "extern crate self as local; use local::ir::prices::RawPrice;",
-            "fn f() { extern crate self as local; let _: Option<local::ir::prices::RawPrice> = None; }",
+            "extern crate self as local; use local::ir::chain::RawPrice;",
+            "fn f() { extern crate self as local; let _: Option<local::ir::chain::RawPrice> = None; }",
         ] {
             rejects(&["contract"], source, "must use `crate::`");
         }
@@ -1293,7 +1294,7 @@ pub mod config {
             ),
             (
                 &["support", "error"][..],
-                "use crate::ir::prices::RawPrice;",
+                "use crate::ir::chain::RawPrice;",
                 "crate::ir",
             ),
         ] {
@@ -1303,6 +1304,20 @@ pub mod config {
                 errors[0].contains(expected_target),
                 "{module_path:?}: {errors:?}"
             );
+        }
+    }
+
+    #[test]
+    fn ir_rejects_support_errors_numerics_and_exn() {
+        let module = &["ir", "carry"];
+        for source in [
+            "use crate::support::error::Result;",
+            "use crate::support::numerics::log_ratio;",
+        ] {
+            rejects(module, source, "not an allowed dependency");
+        }
+        for source in ["use exn::bail;", "fn fail() { exn::bail!(err); }"] {
+            rejects(module, source, "external crate `exn` is forbidden");
         }
     }
 
@@ -1337,7 +1352,7 @@ pub mod config {
         let forward_ok = scan_unfold(
             SourceScope::Production,
             &["ir", "spline"],
-            "use crate::ir::carry::Carry;\nuse crate::support::error::Result;\nuse crate::support::numerics::norm_cdf;",
+            "use crate::ir::carry::Carry;",
         );
         assert!(forward_ok.is_empty(), "{forward_ok:?}");
     }
@@ -1372,10 +1387,10 @@ pub mod config {
     #[test]
     fn ordered_layers_only_allow_dependencies_on_current_or_earlier_modules() {
         for (layer, modules) in [
-            ("ir", &["prices", "chain", "carry", "spline", "surface"][..]),
+            ("ir", &["chain", "carry", "spline", "surface"][..]),
             (
                 "pricing",
-                &["black", "shape", "clock", "american", "calendar"][..],
+                &["black", "carry", "shape", "clock", "american", "calendar"][..],
             ),
         ] {
             for (i, src) in modules.iter().enumerate() {
@@ -1408,11 +1423,7 @@ pub mod config {
             "macro_rules! cache { ($sync:ident) => { $sync::OnceLock::new() } }",
             "make!(use std::sync::{r#OnceLock as Cache};);",
         ] {
-            let errors = scan_unfold(
-                SourceScope::Production,
-                &["ir", "chain", "delivery"],
-                source,
-            );
+            let errors = scan_unfold(SourceScope::Production, &["ir", "chain"], source);
             assert!(
                 !errors.is_empty() && errors.iter().all(|e| e.contains("is forbidden in `ir`")),
                 "{source}: {errors:?}"

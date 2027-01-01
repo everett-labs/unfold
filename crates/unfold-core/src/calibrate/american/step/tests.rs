@@ -451,7 +451,7 @@ fn line_search_checks_repriced_gain_and_full_step_convergence() -> crate::Result
     let probe = Probe::fit(&chain, &base, All, &cfg.spline, &selection)?;
     let steps = cfg.american.min_tree_steps;
     let tol = cfg.spline.solver_tol;
-    let make = |s, c| Candidate::new(s, c, input.spec, selection.to_vec(), steps, tol);
+    let make = |s, c| Candidate::new(s, c, selection.to_vec(), steps, tol);
     let current = make(probe.solution(), base.clone());
     let mut step = futures_step(&probe, &cfg, &current, &[(0.9, 1.)], &[false; 2], &[1.; 2]);
     step.damping = Trust::INITIAL;
@@ -589,7 +589,6 @@ fn single_comparable_delivery_tracks_the_trial_forward_on_both_sides_of_the_seed
     let current = Candidate::new(
         probe.solution(),
         base.clone(),
-        input.spec,
         selection.to_vec(),
         cfg.american.min_tree_steps,
         cfg.spline.solver_tol,
@@ -639,7 +638,6 @@ fn futures_calendar_moves_both_legs_with_one_forward() -> crate::Result<()> {
     use crate::QuoteSelection;
 
     let input = calendar_book();
-    let spec = input.spec;
     let chain = input.prepare()?;
     let cfg = AmericanFitConfig::default();
     let base = ParitySolver::new(&cfg.carry_config()).estimate(&chain)?;
@@ -649,7 +647,6 @@ fn futures_calendar_moves_both_legs_with_one_forward() -> crate::Result<()> {
     let current = Candidate::new(
         probe.solution(),
         carry.clone(),
-        spec,
         selection.to_vec(),
         cfg.american.min_tree_steps,
         cfg.spline.solver_tol,
@@ -763,7 +760,7 @@ fn verify_regularized_step(
     let after = listed_expiry(trial.queries(), 0).unwrap().pricer();
     let (mut largest, mut loss_change) = (0_f64, 0.);
     for (r, weight) in chain.rows.iter().zip(reliability) {
-        let mid = r.raw_spread().unwrap().midpoint().value();
+        let mid = r.raw_spread().unwrap().midpoint().0;
         let loss = |price: f64| {
             let z = (price - mid).abs() / r.tick.hypot(0.1);
             if z <= 1. { z * z / 2. } else { z - 0.5 }
@@ -834,13 +831,13 @@ fn check_step(case: StepCase) -> Result<()> {
     let probe = Probe::fit(&chain, &carry, policy, &cfg.spline, &selection)?;
     let tol = cfg.spline.solver_tol;
     let steps = cfg.american.min_tree_steps;
-    let surface = |s, c| Candidate::new(s, c, spec, selection.to_vec(), steps, tol);
+    let surface = |s, c| Candidate::new(s, c, selection.to_vec(), steps, tol);
     let mut solution = probe.solution();
     let fixed = if compact_support {
         // A convex spline with zero call value beyond 1.08 forwards.
         let mut qp = Qp::default();
         let basis = Basis::new(&mut qp, vec![0.92, 0.96, 1., 1.04, 1.08], 2., 2.);
-        solution.slices[0].curve = basis.solve(&vec![0.; qp.num_vars()]);
+        solution[0].curve = basis.solve(&vec![0.; qp.num_vars()]);
         carry.d[0]
     } else if mixed {
         0.59
@@ -1114,7 +1111,7 @@ fn rate_prior_predicted_and_verified_merit_match_huber_deadband() -> Result<()> 
         let probe = Probe::fit(&chain, &at_carry, policy, &cfg.spline, &selection)?;
         let tol = cfg.spline.solver_tol;
         let steps = cfg.american.min_tree_steps;
-        let make = |s, c| Candidate::new(s, c, spec, selection.clone(), steps, tol);
+        let make = |s, c| Candidate::new(s, c, selection.clone(), steps, tol);
         let current = make(probe.solution(), at_carry.clone());
         let bounds = times.map(|t| cfg.discount_bounds(spec, t, false));
         let reliability = vec![1.; chain.rows.len()];
@@ -1400,7 +1397,7 @@ fn single_expiry_funding_prior_freeze_preserves_potential_and_converges() -> Res
     let probe = Probe::fit(book, raw, cfg.quote_selection, &cfg.spline, &selection)?;
     let tol = cfg.spline.solver_tol;
     let tree_steps = cfg.american.min_tree_steps;
-    let make = |s, c| Candidate::new(s, c, spec, selection.to_vec(), tree_steps, tol);
+    let make = |s, c| Candidate::new(s, c, selection.to_vec(), tree_steps, tol);
     let d0 = (-true_rate * t).exp();
     let carry_below = trial_carry(raw, book, raw.s0, vec![100.], vec![d0 - 2e-4], vec![])?;
     let carry_above = trial_carry(raw, book, raw.s0, vec![100.1], vec![d0 + 2e-4], vec![])?;

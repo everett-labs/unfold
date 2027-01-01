@@ -45,9 +45,7 @@ use crate::calibrate::quotes::PendingLoss;
 use crate::calibrate::quotes::expand_outside;
 use crate::calibrate::quotes::observations;
 use crate::contract::ResolvedQuoteSelection;
-use crate::ir::prices::NormalizedCall;
 use crate::ir::spline::ExpirySpline;
-use crate::ir::spline::SplineSolution;
 use crate::ir::surface::FittedSurface;
 use crate::parity::ParitySolver;
 use crate::pricing::american::TerminalPrices;
@@ -319,17 +317,14 @@ fn slightly_inverted_anchor() -> crate::Result<Surface> {
     let (data, steps) = fit.into_test_fit();
     Ok(Surface::from_test_fit(
         FittedSurface::new(
-            SplineSolution {
-                slices: [first, second]
-                    .map(|curve| ExpirySpline {
-                        curve,
-                        width: 0.1,
-                        quoted_strike_range: None,
-                    })
-                    .into(),
-            },
+            [first, second]
+                .map(|curve| ExpirySpline {
+                    curve,
+                    width: 0.1,
+                    quoted_strike_range: None,
+                })
+                .into(),
             data.carry,
-            data.spec,
             data.quote_selection,
             1e-10,
         ),
@@ -390,14 +385,14 @@ fn terminal_prices_match_standalone_audit_and_scoring() -> crate::Result<()> {
                     let pricer = expiry.pricer().with_min_tree_steps(resolution)?;
                     for k in [1., 77.2, expiry.forward(), 500.] {
                         let cached = pricer.normalized().audit_price(kind, k, Some(&mut cache))?;
-                        assert_eq!(cached.value().to_bits(), pricer.price(kind, k)?.to_bits());
+                        assert_eq!(cached.0.to_bits(), pricer.price(kind, k)?.to_bits());
                     }
                 }
                 let expected = scoring.price(kind, 95.)?;
                 let uncached_score = scoring.log_moneyness().scoring_price(kind, 95., None)?;
                 let uncached_audit = scoring.normalized().audit_price(kind, 95., None)?;
-                assert_eq!(uncached_score.value(), expected);
-                assert_eq!(uncached_audit.value(), expected);
+                assert_eq!(uncached_score.0, expected);
+                assert_eq!(uncached_audit.0, expected);
                 // A fresh strike exercises both cache misses before audit stores it.
                 let scored = scoring
                     .log_moneyness()
@@ -405,13 +400,10 @@ fn terminal_prices_match_standalone_audit_and_scoring() -> crate::Result<()> {
                 let audited = scoring
                     .normalized()
                     .audit_price(kind, 95., Some(&mut cache))?;
-                assert_eq!(scored.value(), expected);
-                assert_eq!(audited.value(), expected);
+                assert_eq!(scored.0, expected);
+                assert_eq!(audited.0, expected);
                 let scored = scoring.scoring_price(kind, 77.2, Some(&cache))?;
-                assert_eq!(
-                    scored.value().to_bits(),
-                    scoring.price(kind, 77.2)?.to_bits()
-                );
+                assert_eq!(scored.0.to_bits(), scoring.price(kind, 77.2)?.to_bits());
             }
         }
         assert!(checked > 0);
@@ -672,7 +664,7 @@ fn deferred_midpoint_and_ask_losses_match_the_full_problem() -> crate::Result<()
     );
     expiry.public_forward = Some(100.);
     let quotes = selected_futures(vec![expiry])?;
-    let probe = EuropeanCall::from_normalized(NormalizedCall::new(0.04), 100.);
+    let probe = EuropeanCall::from_normalized(0.04, 100.);
     // Start on the midpoint and below the ask. A competing observation
     // then pulls the common price through both loss boundaries.
     // The quadratic pulls with slope 100. The saturated midpoint pushes
@@ -789,11 +781,11 @@ fn shifting_tree_variance_preserves_spline_prices() {
     let surface = Candidate::from_fit(data, steps);
     let expected = surface.pricing().expected_spot_shift(2, 1, 0.005);
     let call = normalized_call_from_w(1., expected[2]);
-    let shifted = surface.shift_clock(1, NormalizedCall::new(call));
+    let shifted = surface.shift_clock(1, call);
     shifted.pricing().assert_spot_schedule(2, &expected);
     let solution = shifted.into_solution();
     for (j, c) in controls.iter().enumerate() {
-        let curve = &solution.slices[j].curve;
+        let curve = &solution[j].curve;
         let probe = Basis::probe_like(&mut Qp::default(), curve);
         for x in [0.4, 0.9, 1., 1.7] {
             let price = basis.call(x).eval(c);

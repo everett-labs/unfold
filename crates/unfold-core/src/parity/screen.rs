@@ -20,7 +20,6 @@ use crate::book::Contrast;
 use crate::contract::OptionKind;
 use crate::contract::QuoteSelection;
 use crate::ir::carry::Carry;
-use crate::ir::carry::ExercisePlateau;
 use crate::ir::chain::PreparedChain;
 use crate::ir::chain::Row;
 use crate::parity::config::CarryConfig;
@@ -28,6 +27,7 @@ use crate::parity::estimate::ParitySolver;
 use crate::parity::estimate::american_seed;
 use crate::parity::estimate::american_seed_with_plateaus;
 use crate::parity::estimate::plateaus as detect_plateaus;
+use crate::pricing::carry::ExercisePlateau;
 use crate::support::error::Result;
 
 /// Pre-screened chain, initial carry curve, and exercise-plateau windows for direct American fits.
@@ -117,7 +117,7 @@ fn exercise_refutes(chain: &PreparedChain<'_>, spot: f64) -> bool {
             r.kind == kind
                 && r.raw_spread().is_some_and(|q| {
                     let tolerance = (2. * r.tick).max(EXERCISE_REFUTATION_REL_TOL * spot);
-                    kind.intrinsic(spot, r.strike) > q.ask.value() + tolerance
+                    kind.intrinsic(spot, r.strike) > q.ask.0 + tolerance
                 })
         });
         breaches
@@ -187,7 +187,7 @@ fn screened<'a>(
             .filter(|&i| {
                 let r = &book.rows[i];
                 let protect = paired(&book, i);
-                let bid = r.bid.map_or(0., |b| b.value());
+                let bid = r.bid.map_or(0., |b| b.0);
                 let others = witnesses
                     .iter()
                     .filter(|&&k| {
@@ -195,7 +195,7 @@ fn screened<'a>(
                         !protect
                             || paired(&book, k)
                             || wk.ask.is_some_and(|a| {
-                                r.kind.intrinsic(wk.strike, r.strike) == 0. && a.value() < bid
+                                r.kind.intrinsic(wk.strike, r.strike) == 0. && a.0 < bid
                             })
                     })
                     .map(|&k| &book.rows[k]);
@@ -216,7 +216,7 @@ fn screened<'a>(
 // a lower bound; require two independent neighboring bids whose vertical lower
 // bounds `bid(K') - max_d * intrinsic(K, K')` both strictly exceed `ask`.
 fn impossible_ask<'a>(r: &Row, others: impl Iterator<Item = &'a Row>, max_d: f64) -> bool {
-    let Some(ask) = r.ask.map(|p| p.value()) else {
+    let Some(ask) = r.ask.map(|p| p.0) else {
         return false;
     };
     let width = r.raw_spread().map_or(0., |s| s.width());
@@ -226,7 +226,7 @@ fn impossible_ask<'a>(r: &Row, others: impl Iterator<Item = &'a Row>, max_d: f64
             q.kind == r.kind
                 && q.strike != r.strike
                 && q.bid.is_some_and(|bid| {
-                    ask + slack < bid.value() - max_d * r.kind.intrinsic(r.strike, q.strike)
+                    ask + slack < bid.0 - max_d * r.kind.intrinsic(r.strike, q.strike)
                 })
         })
         .nth(1)
@@ -242,7 +242,7 @@ fn impossible_bid<'a>(r: &Row, others: impl Iterator<Item = &'a Row>, max_d: f64
     let [mut first, mut second] = [f64::INFINITY; 2];
     let (mut left, mut right) = (None, None);
     for q in others {
-        let Some(ask) = q.ask.map(|p| p.value()) else {
+        let Some(ask) = q.ask.map(|p| p.0) else {
             continue;
         };
         if q.kind != r.kind || q.strike == r.strike {
@@ -262,7 +262,7 @@ fn impossible_bid<'a>(r: &Row, others: impl Iterator<Item = &'a Row>, max_d: f64
     let chord = left.zip(right).map_or(f64::INFINITY, |((a, p), (b, q))| {
         p + (q - p) * ((r.strike - a) / (b - a))
     });
-    spread.bid.value() > second.min(chord) + 4. * r.tick + spread.width()
+    spread.bid.0 > second.min(chord) + 4. * r.tick + spread.width()
 }
 
 #[cfg(test)]

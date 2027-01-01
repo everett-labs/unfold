@@ -33,7 +33,6 @@ impl Probe<'_> {
             Candidate::new(
                 spline,
                 carry,
-                self.chain.spec,
                 selection.to_vec(),
                 min_tree_steps,
                 self.cfg.solver_tol,

@@ -21,7 +21,6 @@ use std::f64::consts::PI;
 
 use crate::contract::DeltaBasis;
 use crate::contract::OptionKind;
-use crate::ir::prices::NormalizedCall;
 use crate::support::numerics::erfcx;
 use crate::support::numerics::norm_cdf;
 use crate::support::numerics::norm_pdf;
@@ -102,8 +101,7 @@ pub(crate) fn black_price(
 
 /// Invert a normalized call to s = σ√T. Allow rounding at intrinsic value.
 /// Return NaN outside the usable price range or too close to the upper bound.
-pub(super) fn implied_s_from_normalized_call(x: f64, c: NormalizedCall) -> f64 {
-    let c = c.value();
+pub(super) fn implied_s_from_normalized_call(x: f64, c: f64) -> f64 {
     if !(x.is_finite() && c.is_finite()) || x <= 0.0 {
         return f64::NAN;
     }
@@ -165,7 +163,7 @@ pub(crate) fn implied_s_from_time_value(x: f64, target: f64) -> f64 {
 
 /// Invert normalized call price `c(x, sigma^2 T) -> annualized implied volatility sigma`.
 #[inline]
-pub(crate) fn implied_vol_from_normalized_call(x: f64, c: NormalizedCall, t: f64) -> f64 {
+pub(crate) fn implied_vol_from_normalized_call(x: f64, c: f64, t: f64) -> f64 {
     if t <= 0.0 {
         return f64::NAN;
     }
@@ -174,7 +172,7 @@ pub(crate) fn implied_vol_from_normalized_call(x: f64, c: NormalizedCall, t: f64
 }
 
 #[inline]
-pub(crate) fn usable_iv(x: f64, call: NormalizedCall, maturity: f64) -> Option<f64> {
+pub(crate) fn usable_iv(x: f64, call: f64, maturity: f64) -> Option<f64> {
     filter_iv(implied_vol_from_normalized_call(x, call, maturity))
 }
 

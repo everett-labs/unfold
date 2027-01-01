@@ -14,12 +14,10 @@
 
 //! SQP trial state. Only exercise trees need a cache during calibration.
 
-use crate::contract::ContractSpec;
 use crate::contract::ResolvedQuoteSelection;
 use crate::ir::carry::Carry;
-use crate::ir::prices::NormalizedCall;
 use crate::ir::spline::CallSpline;
-use crate::ir::spline::SplineSolution;
+use crate::ir::spline::ExpirySpline;
 use crate::ir::surface::FittedSurface;
 use crate::pricing::clock::ExerciseGridMode;
 use crate::pricing::clock::PricingSurface;
@@ -36,14 +34,13 @@ pub(super) struct Candidate {
 
 impl Candidate {
     pub(super) fn new(
-        spline: SplineSolution,
+        slices: Vec<ExpirySpline>,
         carry: Carry,
-        spec: ContractSpec,
         quote_selection: Vec<ResolvedQuoteSelection>,
         min_tree_steps: usize,
         solver_tol: f64,
     ) -> Self {
-        let data = FittedSurface::new(spline, carry, spec, quote_selection, solver_tol);
+        let data = FittedSurface::new(slices, carry, quote_selection, solver_tol);
         let clocks = TreeClocks::new(data.as_ref());
         Self {
             data,
@@ -75,7 +72,7 @@ impl Candidate {
         self.data.as_ref().curve(j)
     }
 
-    pub(super) fn shift_clock(mut self, j: usize, call: NormalizedCall) -> Self {
+    pub(super) fn shift_clock(mut self, j: usize, call: f64) -> Self {
         self.clocks.shift(self.data.as_ref(), j, call);
         self
     }
@@ -86,10 +83,8 @@ impl Candidate {
         self
     }
 
-    pub(super) fn into_solution(self) -> SplineSolution {
-        SplineSolution {
-            slices: self.data.slices,
-        }
+    pub(super) fn into_solution(self) -> Vec<ExpirySpline> {
+        self.data.slices
     }
 
     pub(super) fn set_listed_ranges(&mut self, ranges: Vec<Option<(f64, f64)>>) {
@@ -111,11 +106,8 @@ use std::sync::OnceLock;
 impl Candidate {
     pub(super) fn from_fit(data: FittedSurface, min_tree_steps: usize) -> Self {
         Self::new(
-            SplineSolution {
-                slices: data.slices,
-            },
+            data.slices,
             data.carry,
-            data.spec,
             data.quote_selection,
             min_tree_steps,
             data.solver_tol,

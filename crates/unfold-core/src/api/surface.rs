@@ -52,7 +52,6 @@ use crate::support::error::UnfoldError;
 #[derive(Clone)]
 pub struct Surface {
     carry: CarryCurve,
-    spec: ContractSpec,
     quote_selection: Vec<ResolvedQuoteSelection>,
     slices: Vec<ExpirySpline>,
     solver_tol: f64,
@@ -65,9 +64,9 @@ impl fmt::Debug for Surface {
         // Keep the published diagnostic format independent of cache ownership.
         let mut surface = f.debug_struct("Surface");
         surface
-            .field("refine_exercise", &self.spec.is_american())
+            .field("refine_exercise", &self.carry.data.spec.is_american())
             .field("carry", &self.carry)
-            .field("spec", &self.spec)
+            .field("spec", &self.carry.data.spec)
             .field("quote_selection", &self.quote_selection)
             .field("default_min_tree_steps", &self.default_min_tree_steps)
             .field("slices", &self.slices)
@@ -85,14 +84,12 @@ impl Surface {
     ) -> Self {
         let FittedSurface {
             carry,
-            spec,
             quote_selection,
             slices,
             solver_tol,
         } = data;
         Self {
             carry: CarryCurve { data: carry },
-            spec,
             quote_selection,
             slices,
             solver_tol,
@@ -104,7 +101,6 @@ impl Surface {
     pub(crate) fn view(&self) -> QuerySurface<'_> {
         let data = SurfaceRef {
             carry: &self.carry.data,
-            spec: self.spec,
             quote_selection: &self.quote_selection,
             slices: &self.slices,
             solver_tol: self.solver_tol,
@@ -130,7 +126,7 @@ impl Surface {
 
     /// Contract conventions used to fit and reprice the chain.
     pub fn spec(&self) -> ContractSpec {
-        self.spec
+        self.carry.data.spec
     }
 
     /// Resolved rule for reporting strike ranges and scoring quotes. Returns
@@ -240,7 +236,6 @@ impl Surface {
         (
             FittedSurface {
                 carry: self.carry.data,
-                spec: self.spec,
                 quote_selection: self.quote_selection,
                 slices: self.slices,
                 solver_tol: self.solver_tol,
@@ -262,7 +257,6 @@ impl Surface {
         curves: Vec<CallSpline>,
         solver_tol: f64,
     ) -> Self {
-        use crate::ir::spline::SplineSolution;
         use crate::parity::CarryConfig;
         use crate::parity::ParitySolver;
 
@@ -279,9 +273,8 @@ impl Surface {
             })
             .collect();
         let data = FittedSurface::new(
-            SplineSolution { slices },
+            slices,
             carry,
-            chain.spec,
             vec![ResolvedQuoteSelection::All; input.expiries.len()],
             solver_tol,
         );

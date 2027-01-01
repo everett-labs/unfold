@@ -24,6 +24,7 @@ use crate::pricing::calendar::AmericanCalendarCheck;
 use crate::pricing::calendar::CalendarInversion;
 use crate::pricing::calendar::CalendarPricers;
 use crate::pricing::calendar::check_american_calendar;
+use crate::pricing::calendar::consistent_delivery;
 use crate::pricing::calendar::violations;
 use crate::pricing::clock::increasing_atm_variances;
 use crate::pricing::clock::variance_clock;
@@ -213,7 +214,7 @@ pub(crate) fn audit_surface_ref(
     let (shape, distribution) = audit_curves(surface, tol);
     let multiple = surface.n_expiries() > 1;
     let calendar = multiple.then(|| audit_calendar(surface, tol));
-    let spec = surface.spec;
+    let spec = surface.carry.spec;
     let american_calendar = (multiple
         && spec.is_american()
         && !surface.carry.calendar.pairs().is_empty())
@@ -282,10 +283,9 @@ pub(crate) fn validate_restored(surface: QuerySurface<'_>) -> Result<()> {
             exn::bail!(UnfoldError::invalid_input("unsafe curve").with_expiry_indices(vec![j]));
         }
     }
-    let selection = surface.quote_selection;
-    for pair in surface.carry.calendar.pairs() {
-        let (i, j) = (pair.earlier, pair.later);
-        if selection[i] != selection[j] || !surface.curve(i).nests_within(surface.curve(j)) {
+    for &pair in surface.carry.calendar.pairs() {
+        if !consistent_delivery(**surface, pair) {
+            let (i, j) = (pair.earlier, pair.later);
             exn::bail!(
                 UnfoldError::invalid_input("inconsistent delivery").with_expiry_indices([i, j])
             );
@@ -301,7 +301,7 @@ pub(crate) fn validate_restored(surface: QuerySurface<'_>) -> Result<()> {
             exn::bail!(UnfoldError::invalid_input("invalid variance clock"));
         }
     }
-    if surface.spec.is_american() {
+    if surface.carry.spec.is_american() {
         for group in surface.carry.calendar.groups() {
             if !surface.tree_clock_for(group.id()).is_strictly_increasing() {
                 exn::bail!(UnfoldError::invalid_input("invalid tree variance clock"));
