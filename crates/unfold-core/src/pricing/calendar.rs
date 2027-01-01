@@ -12,13 +12,11 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//! Contract pricing, fixed-strike American calendar checks and continuous spline separation.
+//! Fixed-strike American calendar checks and continuous spline separation.
 
 use std::array;
 use std::cmp::Ordering;
 use std::collections::BTreeSet;
-use std::sync::Arc;
-use std::sync::OnceLock;
 
 use exn::bail;
 
@@ -28,268 +26,17 @@ use crate::ir::chain::DeliveryPair;
 use crate::ir::chain::PreparedChain;
 use crate::ir::spline::CallSpline;
 use crate::ir::surface::SurfaceRef;
-use crate::pricing::american::ContractPrice;
-use crate::pricing::american::ExerciseTree;
-use crate::pricing::american::TerminalPrices;
-use crate::pricing::american::TreeMarket;
-use crate::pricing::american::validate_tree_steps;
 use crate::pricing::black::usable_iv;
-use crate::pricing::clock::ExerciseGridMode;
 use crate::pricing::clock::PricingSurface;
-use crate::pricing::clock::exercise_iv;
+use crate::pricing::pricer::ContractPrice;
+use crate::pricing::pricer::ContractPricer;
+use crate::pricing::pricer::TerminalPrices;
+use crate::pricing::shape::interior_piece;
+use crate::pricing::shape::restricted_piece;
 use crate::pricing::shape::stationary;
 use crate::support::error::Result;
 use crate::support::error::ResultContextExt;
 use crate::support::error::UnfoldError;
-use crate::support::error::non_negative;
-use crate::support::error::positive;
-
-/// Strike input in either contract units or a pre-validated forward ratio.
-#[derive(Clone, Copy)]
-pub(crate) enum PriceInput {
-    ContractStrike(f64),
-    NormalizedRatio(f64),
-}
-
-/// Surface-level contract pricer for one expiry, independent of coordinate views.
-pub(crate) struct ContractPricer<'a> {
-    surface: PricingSurface<'a>,
-    index: usize,
-    tree: OnceLock<Arc<ExerciseTree>>,
-}
-
-impl<'a> ContractPricer<'a> {
-    pub(crate) fn new(surface: PricingSurface<'a>, index: usize) -> Self {
-        Self {
-            surface,
-            index,
-            tree: OnceLock::new(),
-        }
-    }
-
-    pub(crate) fn try_new(surface: PricingSurface<'a>, index: usize) -> Result<Self> {
-        if index >= surface.n_expiries() {
-            bail!(UnfoldError::solver_failure(format!(
-                "expiry index {index} out of range (len {})",
-                surface.n_expiries()
-            )));
-        }
-        Ok(Self::new(surface, index))
-    }
-
-    pub(crate) fn clone_settings(&self) -> Self {
-        Self::new(self.surface, self.index)
-    }
-
-    pub(crate) fn min_tree_steps(&self) -> usize {
-        self.surface.min_tree_steps
-    }
-
-    pub(crate) fn with_min_tree_steps(mut self, steps: usize) -> Result<Self> {
-        validate_tree_steps(steps)?;
-        if steps != self.surface.min_tree_steps {
-            self.tree = OnceLock::new();
-            self.surface.min_tree_steps = steps;
-        }
-        Ok(self)
-    }
-
-    pub(crate) fn normalized_price_at_ratio(
-        surface: SurfaceRef<'_>,
-        index: usize,
-        kind: OptionKind,
-        x: f64,
-    ) -> f64 {
-        let curve = surface.curve(index);
-        let left = curve.breaks()[0];
-        let normalized = match kind {
-            OptionKind::Call => curve.call(x),
-            // Avoid losing a tiny put by subtracting intrinsic from a full call.
-            OptionKind::Put if x <= left => curve.put * (x / left).powf(curve.tails().0),
-            OptionKind::Put => curve.call(x) - (1.0 - x),
-        };
-        // Resolve the zero boundary in solver units, before premium scaling.
-        surface.resolve_zero(normalized)
-    }
-
-    pub(crate) fn validate_contract_strike(&self, strike: f64) -> Result<f64> {
-        if strike == 0.0 {
-            return Ok(0.0);
-        }
-        positive("strike", strike)?;
-        let x = strike / self.forward();
-        positive("K / F", x)?;
-        Ok(x)
-    }
-
-    pub(crate) fn european_at_ratio(
-        &self,
-        kind: OptionKind,
-        x: f64,
-        normalized_units: bool,
-    ) -> Result<f64> {
-        let normalized = Self::normalized_price_at_ratio(*self.surface, self.index, kind, x);
-        let price = if normalized_units {
-            normalized
-        } else {
-            self.premium_scale() * normalized
-        };
-        non_negative("European price", price)?;
-        Ok(price)
-    }
-
-    pub(crate) fn european_price(&self, kind: OptionKind, strike: f64) -> Result<f64> {
-        let x = self.validate_contract_strike(strike)?;
-        self.european_at_ratio(kind, x, false)
-    }
-
-    pub(crate) fn price(&self, kind: OptionKind, strike: f64) -> Result<f64> {
-        Ok(self
-            .price_legs(kind, PriceInput::ContractStrike(strike), None)?
-            .0)
-    }
-
-    pub(crate) fn early_exercise_premium(&self, kind: OptionKind, strike: f64) -> Result<f64> {
-        if !self.surface.carry.spec.is_american() {
-            self.validate_contract_strike(strike)?;
-            return Ok(0.0);
-        }
-        let (price, european) = self.price_legs(kind, PriceInput::ContractStrike(strike), None)?;
-        Ok(price - european)
-    }
-
-    pub(crate) fn audit_price(
-        &self,
-        kind: OptionKind,
-        strike: f64,
-        cache: Option<&mut TerminalPrices>,
-    ) -> Result<ContractPrice> {
-        let Some(cache) = cache else {
-            return self.contract_price(kind, strike, None);
-        };
-        // Calendar workers share the same immutable exercise grid while
-        // owning disjoint prices. Each cache acquires a grid only on demand.
-        let entry = cache.for_audit(
-            self.index,
-            self.surface.min_tree_steps,
-            self.surface.mode,
-            || Arc::clone(self.exercise_tree()),
-        );
-        if let Some(price) = entry.get(kind, strike) {
-            return Ok(price);
-        }
-        let price = self.contract_price(kind, strike, Some(&entry.tree))?;
-        entry.insert(kind, strike, price);
-        Ok(price)
-    }
-
-    pub(crate) fn scoring_price(
-        &self,
-        kind: OptionKind,
-        strike: f64,
-        cache: Option<&TerminalPrices>,
-    ) -> Result<ContractPrice> {
-        let Some(entry) = cache.and_then(|c| {
-            c.for_scoring(self.index, self.surface.min_tree_steps, self.surface.mode)
-        }) else {
-            return self.contract_price(kind, strike, None);
-        };
-        if let Some(price) = entry.get(kind, strike) {
-            return Ok(price);
-        }
-        self.contract_price(kind, strike, Some(&entry.tree))
-    }
-
-    pub(crate) fn price_legs(
-        &self,
-        kind: OptionKind,
-        input: PriceInput,
-        tree: Option<&ExerciseTree>,
-    ) -> Result<(f64, f64)> {
-        let (european, strike, scale) = match input {
-            PriceInput::ContractStrike(strike) => {
-                let x = self.validate_contract_strike(strike)?;
-                let european = self.european_at_ratio(kind, x, false)?;
-                if !self.surface.carry.spec.is_american() {
-                    return Ok((european, european));
-                }
-                (european, strike, 1.0)
-            }
-            PriceInput::NormalizedRatio(x) => {
-                let european = self.european_at_ratio(kind, x, true)?;
-                if !self.surface.carry.spec.is_american() {
-                    return Ok((european, european));
-                }
-                // The tree, dividends and intrinsic-value floor all use contract units.
-                let k = x * self.forward();
-                if x > 0.0 {
-                    positive("American tree strike", k)?;
-                }
-                (european, k, self.premium_scale())
-            }
-        };
-        let tree = tree.unwrap_or_else(|| self.exercise_tree());
-        let sigma = exercise_iv(*self.surface, self.index, strike);
-        let price = Self::exercise_price(tree, kind, strike, sigma, european, scale)?;
-        Ok((price, european))
-    }
-
-    fn with_refined_exercise(mut self) -> Self {
-        if self.surface.mode == ExerciseGridMode::Uniform {
-            self.tree = OnceLock::new();
-            self.surface.mode = ExerciseGridMode::Refined;
-        }
-        self
-    }
-
-    fn forward(&self) -> f64 {
-        self.surface.carry.f[self.index]
-    }
-
-    fn maturity(&self) -> f64 {
-        self.surface.carry.times[self.index]
-    }
-
-    fn premium_scale(&self) -> f64 {
-        self.surface.carry.premium_scale(self.index)
-    }
-
-    fn exercise_tree(&self) -> &Arc<ExerciseTree> {
-        self.tree
-            .get_or_init(|| Arc::new(TreeMarket::pricing_tree(self.surface, self.index)))
-    }
-
-    // Terminal prices are shared across views. Always use contract units.
-    fn contract_price(
-        &self,
-        kind: OptionKind,
-        strike: f64,
-        tree: Option<&ExerciseTree>,
-    ) -> Result<ContractPrice> {
-        let (price, _) = self.price_legs(kind, PriceInput::ContractStrike(strike), tree)?;
-        Ok(ContractPrice(price))
-    }
-
-    fn exercise_price(
-        tree: &ExerciseTree,
-        kind: OptionKind,
-        strike: f64,
-        sigma: f64,
-        european: f64,
-        scale: f64,
-    ) -> Result<f64> {
-        let premium = tree.exercise_premium(kind, strike, sigma);
-        // Scale only the tree outputs. A zero premium must leave the spline value unchanged.
-        let price = european + premium / scale;
-        // f64::max would otherwise replace a NaN price with the exercise value.
-        non_negative("American price", price)?;
-        // In the tails the tree can use a reference volatility, so replacing
-        // its European leg with the fitted price must preserve exercise rights.
-        let floor = tree.exercise_floor(kind, strike) / scale;
-        non_negative("exercise value", floor)?;
-        Ok(price.max(floor))
-    }
-}
 
 /// Preserve the grid when repricing a leg to differentiate a calendar gap.
 #[derive(Clone, Copy)]
@@ -427,16 +174,8 @@ impl<'a> CalendarPricers<'a> {
         let Some((step, sigma)) = calendar_step(call, scale, x, grid.even.maturity(), gap) else {
             return Ok(None);
         };
-        let bumped = |p: &ContractPricer<'_>| {
-            ContractPricer::exercise_price(
-                p.exercise_tree(),
-                kind,
-                strike,
-                sigma,
-                european + step,
-                1.,
-            )
-        };
+        let bumped =
+            |p: &ContractPricer<'_>| p.bumped_exercise_price(kind, strike, sigma, european + step);
         let moved = bumped(&grid.even)?.midpoint(bumped(&grid.odd)?);
         let slope = (moved - price.value()) / step;
         if !slope.is_finite() {
@@ -613,22 +352,101 @@ pub(crate) fn consistent_delivery(surface: SurfaceRef<'_>, pair: DeliveryPair) -
         && nests_within(surface.curve(i), surface.curve(j))
 }
 
-/// On a span of the combined knot grid, return the cubic in local coordinates
-/// or `None` if the span lies in an analytic tail.
-pub(crate) fn interior_piece(curve: &CallSpline, a: f64, b: f64) -> Option<[f64; 4]> {
-    let (left, right) = curve.join_bounds();
-    if b <= left || a >= right {
-        return None;
-    }
-    Some(restricted_piece(curve, a, b))
-}
-
 /// Check both sides of every join, including analytical premiums that
 /// may differ from the polynomial endpoint by a solver residual.
 /// Return the largest gap per strike above a finite, nonnegative tolerance,
-/// or a single NaN pair if separation cannot be certified.
-pub(crate) fn violations(early: &CallSpline, late: &CallSpline, tol: f64) -> Vec<(f64, f64)> {
-    calendar_cuts(early, late, tol).unwrap_or_else(|| vec![(f64::NAN, f64::NAN)])
+/// or `None` if separation cannot be certified.
+pub(crate) fn violations(
+    early: &CallSpline,
+    late: &CallSpline,
+    tol: f64,
+) -> Option<Vec<(f64, f64)>> {
+    let (l, r) = early.join_bounds();
+    let (outer_l, outer_r) = late.join_bounds();
+    let (alpha, rate) = early.tails();
+    let (power, decay) = late.tails();
+    if !nests_within(early, late) || !tol.is_finite() || tol < 0. {
+        return None;
+    }
+
+    let left = Tail::Power {
+        put: early.put,
+        join: l,
+        alpha,
+    };
+    let right = Tail::Exponential {
+        call: early.right,
+        join: r,
+        rate,
+    };
+    let mut cuts = Vec::new();
+    let mut record = |(x, gap): (f64, f64)| {
+        if gap > tol {
+            cuts.push((x, gap));
+        }
+    };
+    // In outward distance t = log(join/x) or x-join, the gap is
+    // A exp(-fast t) - B exp(-slow t). Any positive maximum is at
+    // the join unless both premiums are negative (solver residuals).
+    for (tail, join, fast, b, slow) in [
+        (left, outer_l, alpha, late.put, power),
+        (right, outer_r, rate, late.right, decay),
+    ] {
+        let a = finite(tail.value(join, join, 0.))?;
+        record((join, finite(a - b)?));
+        if a >= 0. || b >= 0. || fast == slow {
+            continue;
+        }
+        let log = tail_log_ratio(-a, -b) + tail_log_ratio(fast, slow);
+        if log <= 0. {
+            continue;
+        }
+        let delta = fast - slow;
+        let gap = decayed(-b, -log * (slow / delta)) * (delta / fast);
+        if gap > tol {
+            let t = finite(log / delta)?;
+            let x = match tail {
+                Tail::Power { .. } => join * (-t).exp(),
+                Tail::Exponential { .. } => finite(join + t)?,
+            };
+            if x == 0. {
+                return None;
+            }
+            record((x, gap));
+        }
+    }
+
+    let mut grid = early.breaks().to_vec();
+    grid.extend_from_slice(late.breaks());
+    grid.sort_unstable_by(f64::total_cmp);
+    grid.dedup();
+    for p in grid.windows(2) {
+        let later = restricted_piece(late, p[0], p[1]);
+        let Some(earlier) = interior_piece(early, p[0], p[1]) else {
+            let tail = if p[1] <= l { left } else { right };
+            mixed_gaps(tail, p[0], p[1], later, &mut record)?;
+            continue;
+        };
+        let [a, b, c, d] = array::from_fn(|i| earlier[i] - later[i]);
+        record((p[0], finite(a)?));
+        for u in roots(3. * d, 2. * c, b)?
+            .into_iter()
+            .filter(|u| *u > 0. && *u < 1.)
+            .chain([1.])
+        {
+            let value = finite(((d * u + c) * u + b) * u + a)?;
+            let x = if u == 1. {
+                p[1]
+            } else {
+                p[0] + (p[1] - p[0]) * u
+            };
+            record((x, value));
+        }
+    }
+
+    cuts.sort_unstable_by(|a, b| a.0.total_cmp(&b.0).then(b.1.total_cmp(&a.1)));
+    cuts.dedup_by(|a, b| a.0 == b.0);
+    Some(cuts)
 }
 
 /// Adjacent even and odd grids reduce lattice oscillation. Each pricer
@@ -968,113 +786,6 @@ fn nests_within(early: &CallSpline, late: &CallSpline) -> bool {
                     .windows(2)
                     .all(|p| p[0] < p[1] && p[1].is_finite())
         })
-}
-
-// Both ends must lie in a single spline span.
-fn restricted_piece(curve: &CallSpline, a: f64, b: f64) -> [f64; 4] {
-    let breaks = curve.breaks();
-    let i = curve.span(a);
-    let x = breaks[i];
-    let h = breaks[i + 1] - x;
-    // Compose the local polynomial with u = shift + scale * t.
-    let shift = (a - x) / h;
-    let scale = (b - a) / h;
-    let [a, b, c, d] = curve.pieces[i];
-    [
-        ((d * shift + c) * shift + b) * shift + a,
-        ((3. * d * shift + 2. * c) * shift + b) * scale,
-        (3. * d * shift + c) * scale * scale,
-        d * scale * scale * scale,
-    ]
-}
-
-fn calendar_cuts(early: &CallSpline, late: &CallSpline, tol: f64) -> Option<Vec<(f64, f64)>> {
-    let (l, r) = early.join_bounds();
-    let (outer_l, outer_r) = late.join_bounds();
-    let (alpha, rate) = early.tails();
-    let (power, decay) = late.tails();
-    if !nests_within(early, late) || !tol.is_finite() || tol < 0. {
-        return None;
-    }
-
-    let left = Tail::Power {
-        put: early.put,
-        join: l,
-        alpha,
-    };
-    let right = Tail::Exponential {
-        call: early.right,
-        join: r,
-        rate,
-    };
-    let mut cuts = Vec::new();
-    let mut record = |(x, gap): (f64, f64)| {
-        if gap > tol {
-            cuts.push((x, gap));
-        }
-    };
-    // In outward distance t = log(join/x) or x-join, the gap is
-    // A exp(-fast t) - B exp(-slow t). Any positive maximum is at
-    // the join unless both premiums are negative (solver residuals).
-    for (tail, join, fast, b, slow) in [
-        (left, outer_l, alpha, late.put, power),
-        (right, outer_r, rate, late.right, decay),
-    ] {
-        let a = finite(tail.value(join, join, 0.))?;
-        record((join, finite(a - b)?));
-        if a >= 0. || b >= 0. || fast == slow {
-            continue;
-        }
-        let log = tail_log_ratio(-a, -b) + tail_log_ratio(fast, slow);
-        if log <= 0. {
-            continue;
-        }
-        let delta = fast - slow;
-        let gap = decayed(-b, -log * (slow / delta)) * (delta / fast);
-        if gap > tol {
-            let t = finite(log / delta)?;
-            let x = match tail {
-                Tail::Power { .. } => join * (-t).exp(),
-                Tail::Exponential { .. } => finite(join + t)?,
-            };
-            if x == 0. {
-                return None;
-            }
-            record((x, gap));
-        }
-    }
-
-    let mut grid = early.breaks().to_vec();
-    grid.extend_from_slice(late.breaks());
-    grid.sort_unstable_by(f64::total_cmp);
-    grid.dedup();
-    for p in grid.windows(2) {
-        let later = restricted_piece(late, p[0], p[1]);
-        let Some(earlier) = interior_piece(early, p[0], p[1]) else {
-            let tail = if p[1] <= l { left } else { right };
-            mixed_gaps(tail, p[0], p[1], later, &mut record)?;
-            continue;
-        };
-        let [a, b, c, d] = array::from_fn(|i| earlier[i] - later[i]);
-        record((p[0], finite(a)?));
-        for u in roots(3. * d, 2. * c, b)?
-            .into_iter()
-            .filter(|u| *u > 0. && *u < 1.)
-            .chain([1.])
-        {
-            let value = finite(((d * u + c) * u + b) * u + a)?;
-            let x = if u == 1. {
-                p[1]
-            } else {
-                p[0] + (p[1] - p[0]) * u
-            };
-            record((x, value));
-        }
-    }
-
-    cuts.sort_unstable_by(|a, b| a.0.total_cmp(&b.0).then(b.1.total_cmp(&a.1)));
-    cuts.dedup_by(|a, b| a.0 == b.0);
-    Some(cuts)
 }
 
 #[cfg(test)]

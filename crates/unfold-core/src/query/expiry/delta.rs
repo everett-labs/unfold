@@ -27,7 +27,7 @@ use crate::contract::OptionKind::Call;
 use crate::ir::spline::CallSpline;
 use crate::pricing::black::black_forward_delta;
 use crate::pricing::black::black_otm_price_at_fixed_d1;
-use crate::pricing::calendar::interior_piece;
+use crate::pricing::shape::interior_piece;
 use crate::query::cache::QuerySurface;
 use crate::query::expiry::Mixture;
 use crate::query::expiry::Ratio;

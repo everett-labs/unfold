@@ -800,6 +800,19 @@ fn nonfinite_inputs_cannot_disappear_in_maxima() -> crate::Result<()> {
 }
 
 #[test]
+fn uncertifiable_calendar_pair_reports_infinite_violation() -> crate::Result<()> {
+    let chain = load_fixture("ext_bimodal_event");
+    // A larger left-tail exponent on the later curve violates the nesting condition.
+    let curves = vec![triangle(), triangle_with_put(3., 0.)];
+    let surface = Surface::from_test_curves(&chain, curves, SOLVER_TOL);
+    let check = audit_surface(&surface, None, 1e-6, 0.)?.calendar.unwrap();
+    assert_eq!(check.checked_pairs, 1);
+    assert_eq!(check.max_violation, Some(f64::INFINITY));
+    assert_eq!(check.passed, Some(false));
+    Ok(())
+}
+
+#[test]
 fn interleaved_calendar_checks_only_the_shared_interior() -> crate::Result<()> {
     let mut chain = load_fixture("syn_futures_style_margin");
     chain.expiries[0].delivery = Some("A".into());

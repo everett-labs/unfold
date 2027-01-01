@@ -17,10 +17,10 @@
 use std::fmt;
 
 use crate::contract::OptionKind;
-use crate::pricing::american::ContractPrice;
-use crate::pricing::american::TerminalPrices;
-use crate::pricing::calendar::ContractPricer;
-use crate::pricing::calendar::PriceInput;
+use crate::pricing::pricer::ContractPrice;
+use crate::pricing::pricer::ContractPricer;
+use crate::pricing::pricer::PriceInput;
+use crate::pricing::pricer::TerminalPrices;
 use crate::query::expiry::Coordinate;
 use crate::query::expiry::ExpiryView;
 use crate::query::expiry::Ratio;
@@ -64,10 +64,7 @@ impl<'a> PricerView<'a> {
     }
 
     pub(crate) fn price(&self, kind: OptionKind, strike: f64) -> Result<f64> {
-        Ok(self
-            .inner
-            .price_legs(kind, self.price_input(strike)?, None)?
-            .0)
+        Ok(self.inner.price_legs(kind, self.price_input(strike)?)?.0)
     }
 
     pub(crate) fn scoring_price(
@@ -105,7 +102,7 @@ impl<'a> PricerView<'a> {
             }
             return Ok(0.0);
         }
-        let (price, european) = self.inner.price_legs(kind, input, None)?;
+        let (price, european) = self.inner.price_legs(kind, input)?;
         Ok(price - european)
     }
 

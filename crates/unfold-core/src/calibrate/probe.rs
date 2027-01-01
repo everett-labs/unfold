@@ -52,7 +52,6 @@ use crate::ir::chain::PreparedChain;
 use crate::ir::spline::CallSpline;
 use crate::ir::spline::ExpirySpline;
 use crate::ir::surface::SurfaceRef;
-use crate::pricing::american::TerminalPrices;
 use crate::pricing::black::implied_s_from_time_value;
 use crate::pricing::black::normalized_call_from_w;
 use crate::pricing::black::normalized_vega_sigma;
@@ -60,6 +59,7 @@ use crate::pricing::calendar::CalendarPrice;
 use crate::pricing::calendar::CalendarPricers;
 use crate::pricing::calendar::violations;
 use crate::pricing::clock::Anchor;
+use crate::pricing::pricer::TerminalPrices;
 use crate::pricing::shape::SplineMeasurement;
 use crate::support::error::Result;
 use crate::support::error::ResultContextExt;
@@ -256,16 +256,16 @@ impl<'a> Probe<'a> {
         let mut pilot_cuts = Vec::new();
         for &pair in carry.calendar.pairs() {
             let (i, j) = (pair.earlier, pair.later);
-            for (x, gap) in violations(&curves[i], &curves[j], GAP) {
-                if !gap.is_finite() {
-                    bail!(
-                        UnfoldError::solver_failure("nonfinite pilot calendar extremum")
-                            .with_expiry_indices([
-                                chain.expiries[i].input_index,
-                                chain.expiries[j].input_index
-                            ])
-                    );
-                }
+            let Some(peaks) = violations(&curves[i], &curves[j], GAP) else {
+                bail!(
+                    UnfoldError::solver_failure("nonfinite pilot calendar extremum")
+                        .with_expiry_indices([
+                            chain.expiries[i].input_index,
+                            chain.expiries[j].input_index
+                        ])
+                );
+            };
+            for (x, _) in peaks {
                 pilot_cuts.push(CalendarCut { pair, x });
             }
         }

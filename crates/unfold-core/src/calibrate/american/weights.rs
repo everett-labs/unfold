@@ -37,8 +37,8 @@ use crate::ir::chain::RawPrice;
 use crate::ir::chain::Row;
 use crate::pricing::black::normalized_vega_sigma;
 use crate::pricing::black::total_variance;
-use crate::pricing::calendar::ContractPricer;
 use crate::pricing::clock::exercise_iv_status;
+use crate::pricing::pricer::ContractPricer;
 use crate::support::error::Result;
 use crate::support::numerics::median;
 

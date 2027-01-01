@@ -94,8 +94,8 @@ fn mixed_spans_isolate_hidden_maxima_even_with_matching_endpoint_slope_signs() {
                 1.,
             )
         };
-        assert!(violations(&early, &late(0.), 1e-14).is_empty());
-        let cuts = violations(&early, &late(1e-10), 1e-14);
+        assert!(violations(&early, &late(0.), 1e-14).unwrap().is_empty());
+        let cuts = violations(&early, &late(1e-10), 1e-14).unwrap();
         assert_eq!(cuts.len(), 2, "{cuts:?}");
         for ((k, gap), peak) in cuts.into_iter().zip([x, y]) {
             assert_abs_diff_eq!(k, peak, epsilon = 1e-14);
@@ -112,8 +112,12 @@ fn outer_joins_compare_premiums_even_when_polynomials_are_ordered() {
     };
     let left = 0.125 / 8.;
     let right = 0.125 / E;
-    assert!(violations(&early, &late(left, right), 1e-15).is_empty());
-    let cuts = violations(&early, &late(0., 0.), 0.);
+    assert!(
+        violations(&early, &late(left, right), 1e-15)
+            .unwrap()
+            .is_empty()
+    );
+    let cuts = violations(&early, &late(0., 0.), 0.).unwrap();
     assert_eq!(cuts.len(), 2);
     assert_eq!(cuts[0], (0.25, left));
     assert_eq!(cuts[1].0, 2.);
@@ -125,10 +129,10 @@ fn signed_roundoff_in_outer_tails_preserves_the_true_maximum() {
     let residual = -1e-14;
     let curve = |power, rate| single_span([0.; 4], residual, residual, power, rate);
     let early = curve(4., 2.);
-    assert!(violations(&early, &early, 0.).is_empty());
+    assert!(violations(&early, &early, 0.).unwrap().is_empty());
     // On each wing the gap is |residual| z(1-z), with z = (x/L)^2
     // or exp(-(x-R)). Equal join values hide both interior peaks.
-    let cuts = violations(&early, &curve(2., 1.), 0.);
+    let cuts = violations(&early, &curve(2., 1.), 0.).unwrap();
     assert_eq!(cuts.len(), 2);
     for ((x, gap), peak) in cuts.into_iter().zip([0.5 / 2_f64.sqrt(), 1.5 + 2_f64.ln()]) {
         assert_abs_diff_eq!(x, peak, epsilon = 1e-14);
@@ -136,7 +140,7 @@ fn signed_roundoff_in_outer_tails_preserves_the_true_maximum() {
     }
     // For adjacent rates the peak approaches |residual| * relative spacing / e.
     let k = 2_f64.powi(-100);
-    let cuts = violations(&curve(2., k * (1. + f64::EPSILON)), &curve(2., k), 0.);
+    let cuts = violations(&curve(2., k * (1. + f64::EPSILON)), &curve(2., k), 0.).unwrap();
     assert_eq!(cuts.len(), 1, "{cuts:?}");
     assert_relative_eq!(
         cuts[0].1,
@@ -152,7 +156,7 @@ fn adjacent_tail_rates_preserve_the_peak_when_their_ratio_rounds_up() {
     let rate = 1.5;
     let early = single_span([0.; 4], 0., -1., 2., rate + f64::EPSILON);
     let late = single_span([0.; 4], 0., -1., 2., rate);
-    let cuts = violations(&early, &late, 0.);
+    let cuts = violations(&early, &late, 0.).unwrap();
     assert_eq!(cuts.len(), 1, "{cuts:?}");
     assert_relative_eq!(cuts[0].0, 1.5 + 1. / rate, max_relative = 1e-12);
     assert_relative_eq!(
@@ -169,8 +173,8 @@ fn cubic_peak_survives_a_tiny_discriminant() {
     let s = 1e-200;
     let early = single_span([0., s, 0., -s], 0., 0., 2., 1.);
     let late = single_span([0.; 4], 0., 0., 2., 1.);
-    assert!(violations(&early, &late, s).is_empty());
-    let cuts = violations(&early, &late, 0.);
+    assert!(violations(&early, &late, s).unwrap().is_empty());
+    let cuts = violations(&early, &late, 0.).unwrap();
     assert_eq!(cuts.len(), 1, "{cuts:?}");
     assert_abs_diff_eq!(cuts[0].0, 0.5 + 1. / 3_f64.sqrt(), epsilon = 1e-14);
 }
@@ -179,10 +183,10 @@ fn cubic_peak_survives_a_tiny_discriminant() {
 fn overflowing_exterior_roots_preserve_interior_peaks_and_endpoints() {
     let early = single_span([0.5, -0.5, 0.25, 1e-315], 0., 0., 2., 1.);
     let late = single_span([0.5, -1., 0.75, 0.], 0., 0., 2., 1.);
-    assert_eq!(violations(&early, &late, 0.), [(1., 0.125)]);
+    assert_eq!(violations(&early, &late, 0.).unwrap(), [(1., 0.125)]);
     let linear = single_span([0.5, -0.5, 1e-315, 0.], 0., 0., 2., 1.);
     let flat = single_span([0.5, 0., 0., 0.], 0., 0., 2., 1.);
-    assert!(violations(&linear, &flat, 0.).is_empty());
+    assert!(violations(&linear, &flat, 0.).unwrap().is_empty());
 }
 
 #[test]
@@ -196,8 +200,8 @@ fn steep_tails_keep_both_sides_of_the_last_bisection_bracket() {
         2.,
         1.,
     );
-    assert!(violations(&early, &late, 1.).is_empty());
-    let cuts = violations(&early, &late, 0.);
+    assert!(violations(&early, &late, 1.).unwrap().is_empty());
+    let cuts = violations(&early, &late, 0.).unwrap();
     assert!(cuts.iter().any(|&(x, g)| x <= 0.5 && g > 0.99), "{cuts:?}");
     assert!(
         cuts.iter().any(|&(x, g)| x >= 1.5 && g > 0.99e-8),
@@ -237,8 +241,8 @@ fn rounded_partitions_at_cubic_turns_preserve_both_wing_peaks() {
             2.,
             1.,
         );
-        assert!(violations(&early, &late, peak + 1e-12).is_empty());
-        let cuts = violations(&early, &late, peak - 1e-12);
+        assert!(violations(&early, &late, peak + 1e-12).unwrap().is_empty());
+        let cuts = violations(&early, &late, peak - 1e-12).unwrap();
         assert!(cuts.iter().any(|&(x, _)| x <= 0.5), "{peak}: {cuts:?}");
         assert!(cuts.iter().any(|&(x, _)| x >= 1.5), "{peak}: {cuts:?}");
     }
@@ -260,8 +264,8 @@ fn one_ulp_partition_dip_preserves_the_peak_near_the_right_join() {
         2.,
         1.,
     );
-    assert!(violations(&early, &late, peak).is_empty());
-    let cuts = violations(&early, &late, peak - 1e-12);
+    assert!(violations(&early, &late, peak).unwrap().is_empty());
+    let cuts = violations(&early, &late, peak - 1e-12).unwrap();
     assert!(cuts.iter().any(|&(x, _)| x > 1.5 && x < 2.), "{cuts:?}");
 }
 
@@ -280,8 +284,8 @@ fn subnormal_cubic_preserves_a_peak_inside_a_narrow_power_span() {
         1.,
     );
     // The gap s u(1-u)(u-1/2) peaks at s sqrt(3)/36.
-    assert!(violations(&early, &late, 0.049 * s).is_empty());
-    let cuts = violations(&early, &late, 0.047 * s);
+    assert!(violations(&early, &late, 0.049 * s).unwrap().is_empty());
+    let cuts = violations(&early, &late, 0.047 * s).unwrap();
     assert!(cuts.iter().any(|&(k, _)| x < k && k < end), "{cuts:?}");
 }
 
@@ -301,8 +305,8 @@ fn narrow_mixed_span_resolves_decay_before_rounding_the_strike() {
             1.,
         )
     };
-    assert!(violations(&early, &late(0.), 1e-14).is_empty());
-    let cuts = violations(&early, &late(1e-8), 1e-14);
+    assert!(violations(&early, &late(0.), 1e-14).unwrap().is_empty());
+    let cuts = violations(&early, &late(1e-8), 1e-14).unwrap();
     assert_eq!(cuts.len(), 1, "{cuts:?}");
     assert_abs_diff_eq!(cuts[0].1, 1e-8, epsilon = 1e-14);
 }
@@ -311,15 +315,18 @@ fn narrow_mixed_span_resolves_decay_before_rounding_the_strike() {
 fn extreme_decay_does_not_invalidate_ordered_mixed_spans() {
     let early = single_span([0.; 4], 0.1, 0.1, f64::MAX, f64::MAX);
     let late = CallSpline::from_pieces(vec![1e-300, 4.], vec![[1., 0., 0., 0.]], 0., 0., 2., 1.);
-    assert!(violations(&early, &late, 0.).is_empty());
+    assert!(violations(&early, &late, 0.).unwrap().is_empty());
 }
 
 #[test]
 fn coincident_cuts_keep_the_largest_gap_and_exclude_the_threshold() {
     let early = single_span([0.125, 0., 0., 0.], 0.25, 0.0625, 2., 1.);
     let late = single_span([0.; 4], 0., 0., 2., 1.);
-    assert_eq!(violations(&early, &late, 0.125), [(0.5, 0.25)]);
-    assert_eq!(violations(&early, &late, 0.), [(0.5, 0.25), (1.5, 0.125)]);
+    assert_eq!(violations(&early, &late, 0.125).unwrap(), [(0.5, 0.25)]);
+    assert_eq!(
+        violations(&early, &late, 0.).unwrap(),
+        [(0.5, 0.25), (1.5, 0.125)]
+    );
 }
 
 #[test]
@@ -327,9 +334,9 @@ fn uncertifiable_calendar_pairs_fail_closed() {
     let curve =
         |l, r, a, k| CallSpline::from_pieces(vec![l, r], vec![[1., 0., 0., 0.]], 0., 0., a, k);
     let early = curve(0.5, 1.5, 3., 2.);
-    assert!(violations(&early, &early, 0.).is_empty());
+    assert!(violations(&early, &early, 0.).unwrap().is_empty());
     for tol in [-1., f64::NAN, f64::INFINITY] {
-        assert!(violations(&early, &early, tol)[0].1.is_nan(), "{tol}");
+        assert!(violations(&early, &early, tol).is_none(), "{tol}");
     }
     let mut missing_piece =
         CallSpline::from_pieces(vec![0.5, 1., 1.5], vec![[0.; 4]; 2], 0., 0., 2., 1.);
@@ -347,9 +354,9 @@ fn uncertifiable_calendar_pairs_fail_closed() {
         curve(0.5, f64::INFINITY, 3., 2.),
     ] {
         let cuts = violations(&early, &late, 0.);
-        assert!(cuts[0].1.is_nan(), "{late:?} {cuts:?}");
+        assert!(cuts.is_none(), "{late:?} {cuts:?}");
     }
     let mut overflow = curve(0.25, 1.5, 3., 2.);
     overflow.pieces[0][3] = f64::MAX;
-    assert!(violations(&early, &overflow, 0.)[0].1.is_nan());
+    assert!(violations(&early, &overflow, 0.).is_none());
 }

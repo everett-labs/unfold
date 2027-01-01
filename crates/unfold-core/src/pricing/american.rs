@@ -20,10 +20,6 @@ mod grid;
 mod rollback;
 mod tangent;
 
-use std::collections::BTreeMap;
-use std::collections::btree_map::Entry;
-use std::sync::Arc;
-
 use exn::bail;
 
 use crate::contract::OptionKind;
@@ -93,17 +89,6 @@ impl<'a> TreeMarket<'a> {
         }
     }
 
-    // Calibration uses the same grid here and in tangent_for_expiry.
-    pub(crate) fn for_expiry(&self, j: usize, min_steps: usize) -> ExerciseTree {
-        ExerciseTree::from_carry(
-            self.carry,
-            j,
-            self.schedule(j),
-            self.variance_clock(j),
-            min_steps,
-        )
-    }
-
     pub(super) fn pricing_tree(surface: PricingSurface<'_>, j: usize) -> ExerciseTree {
         let carry = surface.carry;
         let group = carry.calendar.group_of(j);
@@ -121,6 +106,17 @@ impl<'a> TreeMarket<'a> {
     pub(crate) fn tangent_for_expiry(&self, j: usize, min_steps: usize) -> Tangent {
         let tree = self.for_expiry(j, min_steps);
         Tangent::from_carry(self.carry, j, self.schedule(j), tree)
+    }
+
+    // Calibration uses the same grid here and in tangent_for_expiry.
+    fn for_expiry(&self, j: usize, min_steps: usize) -> ExerciseTree {
+        ExerciseTree::from_carry(
+            self.carry,
+            j,
+            self.schedule(j),
+            self.variance_clock(j),
+            min_steps,
+        )
     }
 
     fn schedule(&self, j: usize) -> &DeliverySchedule<'_> {
@@ -226,91 +222,6 @@ impl ExerciseTree {
             } else {
                 inputs.prepare()
             }
-        }
-    }
-}
-
-/// Premium under the fitted exercise style, in the same units as the quote.
-#[derive(Clone, Copy)]
-pub(crate) struct ContractPrice(pub(crate) f64);
-
-/// Contract-unit prices on one surface, keyed by expiry, tree resolution and refinement.
-#[derive(Default)]
-pub(crate) struct TerminalPrices {
-    trees: BTreeMap<(usize, usize, ExerciseGridMode), TerminalTree>,
-}
-
-impl TerminalPrices {
-    // Futures trees depend only on their delivery block, even after interleaving.
-    pub(crate) fn extend_delivery(&mut self, indices: &[usize], block: Self) {
-        self.trees.extend(
-            block
-                .trees
-                .into_iter()
-                .map(|((i, steps, refine), tree)| ((indices[i], steps, refine), tree)),
-        );
-    }
-
-    pub(crate) fn retain_refined(&mut self) {
-        self.trees
-            .retain(|&(_, _, mode), _| mode == ExerciseGridMode::Refined);
-    }
-
-    pub(crate) fn merge(&mut self, other: Self) {
-        for (key, tree) in other.trees {
-            match self.trees.entry(key) {
-                Entry::Vacant(v) => {
-                    v.insert(tree);
-                }
-                Entry::Occupied(mut e) => e.get_mut().prices.extend(tree.prices),
-            }
-        }
-    }
-
-    pub(super) fn for_audit(
-        &mut self,
-        j: usize,
-        min_steps: usize,
-        mode: ExerciseGridMode,
-        tree: impl FnOnce() -> Arc<ExerciseTree>,
-    ) -> &mut TerminalTree {
-        self.trees
-            .entry((j, min_steps, mode))
-            .or_insert_with(|| TerminalTree::new(tree()))
-    }
-
-    // Each validated quote occurs once. No need to retain scoring-only trees or prices.
-    pub(super) fn for_scoring(
-        &self,
-        j: usize,
-        min_steps: usize,
-        mode: ExerciseGridMode,
-    ) -> Option<&TerminalTree> {
-        self.trees.get(&(j, min_steps, mode))
-    }
-}
-
-pub(super) struct TerminalTree {
-    pub(super) tree: Arc<ExerciseTree>,
-    prices: BTreeMap<(u64, bool), ContractPrice>,
-}
-
-impl TerminalTree {
-    pub(super) fn get(&self, kind: OptionKind, strike: f64) -> Option<ContractPrice> {
-        self.prices
-            .get(&(strike.to_bits(), kind == OptionKind::Call))
-            .copied()
-    }
-
-    pub(super) fn insert(&mut self, kind: OptionKind, strike: f64, price: ContractPrice) {
-        self.prices
-            .insert((strike.to_bits(), kind == OptionKind::Call), price);
-    }
-
-    fn new(tree: Arc<ExerciseTree>) -> Self {
-        Self {
-            tree,
-            prices: BTreeMap::new(),
         }
     }
 }

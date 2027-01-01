@@ -20,4 +20,5 @@ pub(crate) mod black;
 pub(crate) mod calendar;
 pub(crate) mod carry;
 pub(crate) mod clock;
+pub(crate) mod pricer;
 pub(crate) mod shape;

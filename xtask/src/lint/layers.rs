@@ -347,6 +347,8 @@ pub(super) fn is_crate_visibility(vis: &Visibility) -> bool {
 
 const FLAT_IR_STAGE: &str = "IR stages must be flat files without production submodules";
 
+const AMERICAN_ORDER: &[&str] = &["grid", "rollback", "tangent"];
+
 const LAYER_POLICIES: &[LayerPolicy] = &[
     LayerPolicy {
         module: "support",
@@ -379,7 +381,7 @@ const LAYER_POLICIES: &[LayerPolicy] = &[
             Module("pricing"),
         ],
         kind: Library(Ordered(&[
-            "black", "carry", "shape", "clock", "american", "calendar",
+            "black", "carry", "shape", "clock", "american", "pricer", "calendar",
         ])),
         forbidden_external: &["clarabel"],
     },
@@ -994,14 +996,7 @@ fn check_internal(
     }
 
     if target_top == policy.module {
-        check_internal_order(
-            policy,
-            rel.get(1).map(String::as_str),
-            span,
-            is_glob,
-            ctx,
-            diagnostics,
-        );
+        check_internal_order(policy, rel, span, is_glob, ctx, diagnostics);
     }
 }
 
@@ -1023,18 +1018,35 @@ fn format_forbidden_target(
 
 fn check_internal_order(
     policy: &LayerPolicy,
-    target_sub: Option<&str>,
+    rel: &[String],
     span: Span,
     is_glob: bool,
     ctx: &FileContext<'_>,
     diagnostics: &mut Diagnostics<'_>,
 ) {
-    let Some(src_sub) = ctx.module_path.get(1).map(String::as_str) else {
-        return;
-    };
     let Library(order) = policy.kind else {
         return;
     };
+    // Within american, compare the immediate children even for deeper paths
+    // such as tangent::adjoint. Parent items like ExerciseTree remain shared.
+    let (parent, order, depth) = if policy.module == "pricing"
+        && ctx.module_path.get(1).is_some_and(|s| s == "american")
+        && rel.get(1).is_some_and(|s| s == "american")
+    {
+        if rel
+            .get(2)
+            .is_some_and(|s| !AMERICAN_ORDER.contains(&s.as_str()))
+        {
+            return;
+        }
+        ("pricing::american", Ordered(AMERICAN_ORDER), 2)
+    } else {
+        (policy.module, order, 1)
+    };
+    let Some(src_sub) = ctx.module_path.get(depth).map(String::as_str) else {
+        return;
+    };
+    let target_sub = rel.get(depth).map(String::as_str);
     match (order, target_sub) {
         (Unrestricted(_), _) => {}
         (Independent(_) | Ordered(_), None) => {
@@ -1042,10 +1054,9 @@ fn check_internal_order(
                 diagnostics.report(
                     span,
                     format_args!(
-                        "layer violation in `{}` ({}): cannot glob-import parent module `crate::{}::*` across constrained submodules",
+                        "layer violation in `{}` ({}): cannot glob-import parent module `crate::{parent}::*` across constrained submodules",
                         source_label(ctx),
                         policy.layer,
-                        policy.module,
                     ),
                 );
             }
@@ -1055,10 +1066,9 @@ fn check_internal_order(
                 diagnostics.report(
                     span,
                     format_args!(
-                        "layer violation in `{}` ({}): independent leaf may not depend on sibling `crate::{}::{dst_sub}`",
+                        "layer violation in `{}` ({}): independent leaf may not depend on sibling `crate::{parent}::{dst_sub}`",
                         source_label(ctx),
                         policy.layer,
-                        policy.module,
                     ),
                 );
             }
@@ -1072,21 +1082,18 @@ fn check_internal_order(
                 Some(_) => diagnostics.report(
                     span,
                     format_args!(
-                        "layer violation in `{}` ({}): reverse internal dependency on `crate::{}::{dst_sub}` (allowed order: {})",
+                        "layer violation in `{}` ({}): reverse internal dependency on `crate::{parent}::{dst_sub}` (allowed order: {})",
                         source_label(ctx),
                         policy.layer,
-                        policy.module,
                         order.join(" -> "),
                     ),
                 ),
                 None => diagnostics.report(
                     span,
                     format_args!(
-                        "layer violation in `{}` ({}): target `crate::{}::{dst_sub}` is not a registered submodule in `{}` (allowed order: {})",
+                        "layer violation in `{}` ({}): target `crate::{parent}::{dst_sub}` is not a registered submodule in `{parent}` (allowed order: {})",
                         source_label(ctx),
                         policy.layer,
-                        policy.module,
-                        policy.module,
                         order.join(" -> "),
                     ),
                 ),
@@ -1425,7 +1432,9 @@ pub mod config {
             ("ir", &["chain", "carry", "spline", "surface"][..]),
             (
                 "pricing",
-                &["black", "carry", "shape", "clock", "american", "calendar"][..],
+                &[
+                    "black", "carry", "shape", "clock", "american", "pricer", "calendar",
+                ][..],
             ),
         ] {
             for (i, src) in modules.iter().enumerate() {
@@ -1441,6 +1450,70 @@ pub mod config {
                         );
                     }
                 }
+            }
+        }
+    }
+
+    #[test]
+    fn american_children_can_use_parent_items_and_earlier_pricing_modules() {
+        for module in [
+            &["pricing", "american", "grid"][..],
+            &["pricing", "american", "rollback"],
+            &["pricing", "american", "tangent"],
+            &["pricing", "american", "tangent", "adjoint"],
+        ] {
+            accepts(module, "use crate::pricing::american::ExerciseTree;");
+            accepts(module, "use crate::pricing::american;");
+            for earlier in ["black", "carry", "shape", "clock"] {
+                accepts(module, &format!("use crate::pricing::{earlier}::Item;"));
+            }
+            for later in ["pricer", "calendar"] {
+                rejects(
+                    module,
+                    &format!("use crate::pricing::{later}::Item;"),
+                    "reverse internal dependency",
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn american_rollback_and_tangent_can_use_earlier_stages() {
+        accepts(
+            &["pricing", "american", "rollback"],
+            "use crate::pricing::american::grid::Lattice;",
+        );
+        for module in [
+            &["pricing", "american", "tangent"][..],
+            &["pricing", "american", "tangent", "adjoint"],
+        ] {
+            accepts(
+                module,
+                "use crate::pricing::american::{grid::Lattice, rollback::MAX_VOL, tangent::Jet, tangent::adjoint::Trace};",
+            );
+        }
+    }
+
+    #[test]
+    fn american_grid_and_rollback_reject_later_stages_including_adjoint() {
+        let grid = &["pricing", "american", "grid"];
+        rejects(
+            grid,
+            "use crate::pricing::american::rollback::MAX_VOL;",
+            "reverse internal dependency on `crate::pricing::american::rollback`",
+        );
+        for module in [grid, &["pricing", "american", "rollback"]] {
+            for source in [
+                "use crate::pricing::american::tangent::Jet;",
+                "use crate::pricing::american::tangent::adjoint::Trace;",
+                "type T = crate::pricing::american::tangent::Jet;",
+                "wrap!(crate::pricing::american::tangent::adjoint::Trace);",
+            ] {
+                rejects(
+                    module,
+                    source,
+                    "reverse internal dependency on `crate::pricing::american::tangent`",
+                );
             }
         }
     }

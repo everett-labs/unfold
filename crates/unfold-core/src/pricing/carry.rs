@@ -30,9 +30,6 @@ use crate::support::numerics::interp_clamped;
 use crate::support::numerics::log_ratio;
 use crate::support::numerics::monotone_lerp;
 
-/// Built-in annualized rate deadband and Huber scale (25 bp) for external rate curves.
-pub(crate) const RATE_DEADBAND: f64 = 0.0025;
-
 /// Apply the same inverse forward fallback during fitting and snapshot validation.
 pub(crate) fn fill_missing_forwards(
     times: &[f64],
@@ -73,52 +70,8 @@ pub(crate) fn fill_missing_forwards(
     Ok(())
 }
 
-pub(crate) const MIN_PUBLISHED_DIVIDEND_RATIO: f64 = 5e-4;
-
-pub(crate) fn log_discount_between(left: f64, right: f64, weight: f64) -> f64 {
-    monotone_lerp(left.ln(), right.ln(), weight)
-}
-
-pub(crate) struct DividendTiming {
-    pub(crate) time: f64,
-    pub(crate) weight: f64,
-    pub(crate) log_discount: f64,
-}
-
-pub(crate) fn dividend_timing(
-    times: &[f64],
-    discounts: &[f64],
-    j: usize,
-    declared_ex_time: Option<f64>,
-) -> DividendTiming {
-    let left = j.checked_sub(1);
-    let start = left.map_or(0., |i| times[i]);
-    let time = declared_ex_time.unwrap_or_else(|| start.midpoint(times[j]));
-    let weight = (time - start) / (times[j] - start);
-    let log_d = log_discount_between(left.map_or(1., |i| discounts[i]), discounts[j], weight);
-    DividendTiming {
-        time,
-        weight,
-        log_discount: log_d,
-    }
-}
-
-pub(crate) fn published_dividend_schedule(
-    times: &[f64],
-    discounts: &[f64],
-    pv_steps: Vec<f64>,
-    ex_times: Vec<Option<f64>>,
-) -> Result<DividendSchedule> {
-    build_dividend_schedule(times, discounts, pv_steps.clone(), pv_steps, ex_times)
-}
-
-/// Exercise-plateau dividend and discount observation extracted from deep-ITM wings.
-#[derive(Debug, Clone, Copy, PartialEq)]
-pub(crate) struct ExercisePlateau {
-    pub(crate) expiry: usize,
-    pub(crate) discount: f64,
-    pub(crate) dividend_pv: f64,
-}
+/// Built-in annualized rate deadband and Huber scale (25 bp) for external rate curves.
+pub(crate) const RATE_DEADBAND: f64 = 0.0025;
 
 pub(crate) fn rate_floor(allow_negative_rates: bool) -> f64 {
     if allow_negative_rates { -0.05 } else { 0.0 }
@@ -162,6 +115,18 @@ pub(crate) fn dividend_cap(t: f64) -> f64 {
 
 pub(crate) fn prepaid_cap(t: f64) -> f64 {
     (0.02 * t).exp()
+}
+
+pub(crate) fn carry_caps(t: f64) -> (f64, f64) {
+    (prepaid_cap(t), dividend_cap(t))
+}
+
+/// Exercise-plateau dividend and discount observation extracted from deep-ITM wings.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) struct ExercisePlateau {
+    pub(crate) expiry: usize,
+    pub(crate) discount: f64,
+    pub(crate) dividend_pv: f64,
 }
 
 /// Fitted linear carry quantities in contract units, before deriving forwards and yields.
@@ -221,10 +186,6 @@ pub(crate) fn linear_curve(
         sources,
     }
     .linear(deliveries, discounts, prepaid, underlying))
-}
-
-pub(crate) fn carry_caps(t: f64) -> (f64, f64) {
-    (prepaid_cap(t), dividend_cap(t))
 }
 
 pub(crate) enum LinearUnderlying {
@@ -339,6 +300,34 @@ impl ForwardCurve {
     }
 }
 
+pub(crate) fn log_discount_between(left: f64, right: f64, weight: f64) -> f64 {
+    monotone_lerp(left.ln(), right.ln(), weight)
+}
+
+pub(crate) struct DividendTiming {
+    pub(crate) time: f64,
+    pub(crate) weight: f64,
+    pub(crate) log_discount: f64,
+}
+
+pub(crate) fn dividend_timing(
+    times: &[f64],
+    discounts: &[f64],
+    j: usize,
+    declared_ex_time: Option<f64>,
+) -> DividendTiming {
+    let left = j.checked_sub(1);
+    let start = left.map_or(0., |i| times[i]);
+    let time = declared_ex_time.unwrap_or_else(|| start.midpoint(times[j]));
+    let weight = (time - start) / (times[j] - start);
+    let log_d = log_discount_between(left.map_or(1., |i| discounts[i]), discounts[j], weight);
+    DividendTiming {
+        time,
+        weight,
+        log_discount: log_d,
+    }
+}
+
 // Carry queries and snapshot validation share the same prepaid forward
 // on either side of an inferred dividend.
 pub(crate) fn smooth_log_ratio(left: f64, right: f64, spot: f64, weight: f64) -> f64 {
@@ -421,6 +410,35 @@ pub(crate) fn off_midpoint_log_jump(left: f64, right: f64, pv: f64, a: f64) -> f
     z
 }
 
+pub(crate) const MIN_PUBLISHED_DIVIDEND_RATIO: f64 = 5e-4;
+
+pub(crate) fn published_dividend_schedule(
+    times: &[f64],
+    discounts: &[f64],
+    pv_steps: Vec<f64>,
+    ex_times: Vec<Option<f64>>,
+) -> Result<DividendSchedule> {
+    build_dividend_schedule(times, discounts, pv_steps.clone(), pv_steps, ex_times)
+}
+
+fn dividend_schedule(
+    times: &[f64],
+    discounts: &[f64],
+    mut pv_steps: Vec<f64>,
+    ex_times: Vec<Option<f64>>,
+    spot: f64,
+) -> Result<DividendSchedule> {
+    // Preserve solver coordinates for damping. Apply the reporting
+    // threshold only to the schedule used for pricing and yields.
+    let raw_steps = pv_steps.clone();
+    for step in &mut pv_steps {
+        if *step < MIN_PUBLISHED_DIVIDEND_RATIO * spot {
+            *step = 0.;
+        }
+    }
+    build_dividend_schedule(times, discounts, raw_steps, pv_steps, ex_times)
+}
+
 fn build_dividend_schedule(
     times: &[f64],
     discounts: &[f64],
@@ -467,24 +485,6 @@ fn cumulative(steps: &[f64]) -> Vec<f64> {
             Some(*sum)
         })
         .collect::<Vec<_>>()
-}
-
-fn dividend_schedule(
-    times: &[f64],
-    discounts: &[f64],
-    mut pv_steps: Vec<f64>,
-    ex_times: Vec<Option<f64>>,
-    spot: f64,
-) -> Result<DividendSchedule> {
-    // Preserve solver coordinates for damping. Apply the reporting
-    // threshold only to the schedule used for pricing and yields.
-    let raw_steps = pv_steps.clone();
-    for step in &mut pv_steps {
-        if *step < MIN_PUBLISHED_DIVIDEND_RATIO * spot {
-            *step = 0.;
-        }
-    }
-    build_dividend_schedule(times, discounts, raw_steps, pv_steps, ex_times)
 }
 
 /// The total yield uses A. Adding back cumulative dividend PV gives the

@@ -59,18 +59,18 @@ use crate::ir::chain::RawSpread;
 use crate::ir::chain::Row as ChainRow;
 use crate::ir::spline::CallSpline;
 use crate::ir::spline::ExpirySpline;
-use crate::pricing::american::TerminalPrices;
 use crate::pricing::american::TreeMarket;
 use crate::pricing::black::normalized_vega_sigma;
 use crate::pricing::black::total_variance;
 use crate::pricing::calendar::CalendarPricers;
-use crate::pricing::calendar::ContractPricer;
 use crate::pricing::calendar::violations;
 use crate::pricing::carry::MIN_PUBLISHED_DIVIDEND_RATIO;
 use crate::pricing::carry::RATE_DEADBAND;
 use crate::pricing::carry::carry_caps;
 use crate::pricing::carry::log_discount_between;
 use crate::pricing::clock::exercise_iv_status;
+use crate::pricing::pricer::ContractPricer;
+use crate::pricing::pricer::TerminalPrices;
 use crate::pricing::shape::SplineMeasurement;
 use crate::support::error::Result;
 use crate::support::error::UnfoldError;
@@ -1382,7 +1382,7 @@ impl<'a> Step<'a> {
         }
         for &pair in self.probe.carry.calendar.pairs() {
             let (i, j) = (pair.earlier, pair.later);
-            if !violations(&curves[i], &curves[j], GAP).is_empty() {
+            if violations(&curves[i], &curves[j], GAP).is_none_or(|cuts| !cuts.is_empty()) {
                 return Ok(None);
             }
         }
