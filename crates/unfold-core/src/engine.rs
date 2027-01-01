@@ -28,7 +28,7 @@ pub use crate::engine::confidence::SuspectStrike;
 pub use crate::engine::config::FitConfig;
 pub use crate::engine::metrics::Diagnostics;
 pub use crate::engine::metrics::QuoteFitMetrics;
-pub use crate::engine::metrics::Timing;
+pub use crate::engine::pipeline::Timing;
 
 pub(crate) use crate::engine::fit::Calibration;
-pub(crate) use crate::engine::pipeline::Pipeline;
+pub(crate) use crate::engine::fit::Pipeline;

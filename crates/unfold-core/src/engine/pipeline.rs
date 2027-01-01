@@ -14,7 +14,11 @@
 
 //! Fit European curves at fixed carry or jointly calibrate American prices and carry.
 
+use std::time::Duration;
 use std::time::Instant;
+
+use serde::Deserialize;
+use serde::Serialize;
 
 use crate::book::OptionChain;
 use crate::calibrate::AmericanFit;
@@ -23,38 +27,58 @@ use crate::calibrate::AmericanSeed;
 use crate::calibrate::AmericanSolver;
 use crate::calibrate::CashPolicy;
 use crate::calibrate::Probe;
-use crate::engine::FitConfig;
-use crate::engine::Timing;
-use crate::engine::fit::Calibration;
-use crate::engine::fit::fit;
+use crate::engine::config::FitConfig;
 use crate::ir::chain::PreparedChain;
 use crate::ir::contract::QuoteSelection;
 use crate::ir::contract::ResolvedQuoteSelection;
+use crate::ir::spline::DEFAULT_SHAPE_TOLERANCE;
 use crate::ir::surface::FittedSurface;
 use crate::parity::ParitySolver;
 use crate::parity::ScreenedCarry;
 use crate::pricing::american::TerminalPrices;
+use crate::pricing::calendar::CalendarPricers;
 use crate::pricing::clock::Anchor;
+use crate::query::audit::audit_surface_ref;
+use crate::query::cache::QueryCache;
+use crate::query::cache::QuerySurface;
 use crate::support::error::Result;
 use crate::support::error::ResultContextExt;
 use crate::support::error::SolverStatus;
 
-pub(crate) struct Pipeline<'a> {
-    cfg: &'a FitConfig,
-}
-
-impl<'a> Pipeline<'a> {
-    pub(crate) fn new(cfg: &'a FitConfig) -> Self {
-        Self { cfg }
-    }
-
-    pub(crate) fn fit(
-        &self,
-        input: &OptionChain,
-        anchor: Option<Anchor<'_>>,
-    ) -> Result<Calibration> {
-        fit(input, self.cfg, anchor)
-    }
+/// Wall-clock time by stage across all fitting passes.
+///
+/// Rust fields use [`Duration`]. Serde encodes fractional milliseconds under
+/// field names ending in `_ms`, such as `total_ms`.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Timing {
+    /// From input preparation through quote evaluation, including overhead between stages.
+    #[serde(rename = "total_ms", with = "milliseconds")]
+    pub total: Duration,
+    /// Preparing the option chain and resolving quote selection.
+    #[serde(rename = "prepare_ms", with = "milliseconds")]
+    pub prepare: Duration,
+    /// Estimating initial carry from parity, including American quote screening.
+    #[serde(rename = "carry_ms", with = "milliseconds")]
+    pub carry: Duration,
+    /// Estimating widths, building grids and fitting preliminary European curves.
+    /// Zero for American fits, which include this work in [`Self::spline`].
+    #[serde(rename = "probe_ms", with = "milliseconds")]
+    pub probe: Duration,
+    /// Solving the spline and building the surface. For American options this
+    /// includes spot dividend seeding, preliminary curves, tree
+    /// pricing, carry updates and calendar checks.
+    #[serde(rename = "spline_ms", with = "milliseconds")]
+    pub spline: Duration,
+    /// Reserved for separate early exercise updates. Always zero. American
+    /// tree pricing during fitting is included in [`Self::spline`].
+    #[serde(rename = "early_exercise_ms", with = "milliseconds")]
+    pub early_exercise: Duration,
+    /// Auditing the final surface. Zero when the audit is disabled.
+    #[serde(rename = "audit_ms", with = "milliseconds")]
+    pub audit: Duration,
+    /// Repricing input quotes to compute [`QuoteFitMetrics`](crate::QuoteFitMetrics).
+    #[serde(rename = "quote_fit_ms", with = "milliseconds")]
+    pub quote_fit: Duration,
 }
 
 pub(super) struct CalibrationRun<'a> {
@@ -175,7 +199,7 @@ impl CalibrationRun<'_> {
     }
 }
 
-fn american_config(cfg: &FitConfig) -> AmericanFitConfig {
+pub(super) fn american_config(cfg: &FitConfig) -> AmericanFitConfig {
     AmericanFitConfig {
         quote_selection: cfg.quote_selection,
         allow_negative_rates: cfg.carry.allow_negative_rates,
@@ -185,20 +209,89 @@ fn american_config(cfg: &FitConfig) -> AmericanFitConfig {
     }
 }
 
-fn american_seed<'a>(screened: &'a ScreenedCarry<'_>) -> AmericanSeed<'a> {
+pub(super) fn american_seed<'a>(screened: &'a ScreenedCarry<'_>) -> AmericanSeed<'a> {
     AmericanSeed {
         carry: &screened.carry,
         plateaus: &screened.plateaus,
     }
 }
 
-#[cfg(test)]
-impl Pipeline<'_> {
-    pub(crate) fn american_config(&self) -> AmericanFitConfig {
-        american_config(self.cfg)
+pub(super) struct Counterfactual {
+    data: FittedSurface,
+    cache: QueryCache,
+    steps: usize,
+}
+
+impl Counterfactual {
+    pub(super) fn view(&self) -> QuerySurface<'_> {
+        self.cache.view(self.data.as_ref(), self.steps)
+    }
+}
+
+pub(super) fn solve_counterfactual(
+    input: &OptionChain,
+    cfg: &FitConfig,
+    anchor: Option<Anchor<'_>>,
+    cash_policy: CashPolicy,
+) -> Option<Counterfactual> {
+    let chain = input.prepare().ok()?;
+    let name = input.label.as_deref().unwrap_or("option chain");
+    let selection = cfg.quote_selection.resolve(chain.spec).ok()?;
+    let mut timing = Timing::default();
+    let Calibrated {
+        mut cache, surface, ..
+    } = CalibrationRun {
+        chain: &chain,
+        name,
+        config: cfg,
+        selection: vec![selection; chain.expiries.len()],
+        anchor,
+        cash_policy,
+        timing: &mut timing,
+    }
+    .run()
+    .ok()?;
+    let query_cache = QueryCache::new(surface.as_ref());
+    let view = query_cache.view(surface.as_ref(), cfg.american.min_tree_steps);
+    let audit = audit_surface_ref(
+        view,
+        Some(&chain),
+        DEFAULT_SHAPE_TOLERANCE,
+        CalendarPricers::DEFAULT_TOLERANCE,
+        cache.as_mut(),
+    )
+    .ok()?;
+    audit.passed.then_some(Counterfactual {
+        data: surface,
+        cache: query_cache,
+        steps: cfg.american.min_tree_steps,
+    })
+}
+
+mod milliseconds {
+    use std::time::Duration;
+
+    use serde::Deserialize;
+    use serde::Deserializer;
+    use serde::Serializer;
+    use serde::de::Error;
+
+    pub(super) fn serialize<S: Serializer>(
+        duration: &Duration,
+        serializer: S,
+    ) -> Result<S::Ok, S::Error> {
+        serializer.serialize_f64(duration.as_nanos() as f64 / 1_000_000.0)
     }
 
-    pub(crate) fn american_seed<'a>(&self, screened: &'a ScreenedCarry<'_>) -> AmericanSeed<'a> {
-        american_seed(screened)
+    pub(super) fn deserialize<'de, D: Deserializer<'de>>(
+        deserializer: D,
+    ) -> Result<Duration, D::Error> {
+        let ms = f64::deserialize(deserializer)?;
+        if !ms.is_finite() || ms < 0.0 {
+            return Err(D::Error::custom(
+                "expected finite, non-negative milliseconds",
+            ));
+        }
+        Duration::try_from_secs_f64(ms / 1000.0).map_err(D::Error::custom)
     }
 }

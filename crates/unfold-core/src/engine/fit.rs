@@ -16,13 +16,13 @@ use std::time::Instant;
 
 use crate::book::OptionChain;
 use crate::calibrate::CashPolicy;
-use crate::engine::FitConfig;
 use crate::engine::confidence::assess;
+use crate::engine::config::FitConfig;
 use crate::engine::metrics::Diagnostics;
 use crate::engine::metrics::QuoteFitMetrics;
-use crate::engine::metrics::Timing;
 use crate::engine::pipeline::Calibrated;
 use crate::engine::pipeline::CalibrationRun;
+use crate::engine::pipeline::Timing;
 use crate::ir::spline::DEFAULT_SHAPE_TOLERANCE;
 use crate::ir::surface::FittedSurface;
 use crate::pricing::calendar::CalendarPricers;
@@ -30,7 +30,6 @@ use crate::pricing::clock::Anchor;
 use crate::query::audit::AuditReport;
 use crate::query::audit::audit_surface_ref;
 use crate::query::cache::QueryCache;
-use crate::query::cache::QuerySurface;
 use crate::support::error::Result;
 
 pub(crate) struct Calibration {
@@ -40,126 +39,107 @@ pub(crate) struct Calibration {
     pub(crate) diagnostics: Diagnostics,
 }
 
-pub(super) struct Counterfactual {
-    data: FittedSurface,
-    cache: QueryCache,
-    steps: usize,
+pub(crate) struct Pipeline<'a> {
+    cfg: &'a FitConfig,
 }
 
-impl Counterfactual {
-    pub(super) fn view(&self) -> QuerySurface<'_> {
-        self.cache.view(self.data.as_ref(), self.steps)
+impl<'a> Pipeline<'a> {
+    pub(crate) fn new(cfg: &'a FitConfig) -> Self {
+        Self { cfg }
     }
-}
 
-pub(super) fn solve_counterfactual(
-    input: &OptionChain,
-    cfg: &FitConfig,
-    anchor: Option<Anchor<'_>>,
-    cash_policy: CashPolicy,
-) -> Option<Counterfactual> {
-    let chain = input.prepare().ok()?;
-    let name = input.label.as_deref().unwrap_or("option chain");
-    let selection = cfg.quote_selection.resolve(chain.spec).ok()?;
-    let mut timing = Timing::default();
-    let Calibrated {
-        mut cache, surface, ..
-    } = CalibrationRun {
-        chain: &chain,
-        name,
-        config: cfg,
-        selection: vec![selection; chain.expiries.len()],
-        anchor,
-        cash_policy,
-        timing: &mut timing,
-    }
-    .run()
-    .ok()?;
-    let query_cache = QueryCache::new(surface.as_ref());
-    let view = query_cache.view(surface.as_ref(), cfg.american.min_tree_steps);
-    let audit = audit_surface_ref(
-        view,
-        Some(&chain),
-        DEFAULT_SHAPE_TOLERANCE,
-        CalendarPricers::DEFAULT_TOLERANCE,
-        cache.as_mut(),
-    )
-    .ok()?;
-    audit.passed.then_some(Counterfactual {
-        data: surface,
-        cache: query_cache,
-        steps: cfg.american.min_tree_steps,
-    })
-}
+    pub(crate) fn fit(
+        &self,
+        input: &OptionChain,
+        anchor: Option<Anchor<'_>>,
+    ) -> Result<Calibration> {
+        let cfg = self.cfg;
+        let start = Instant::now();
+        let chain = &input.prepare()?;
+        let name = input.label.as_deref().unwrap_or("option chain");
+        let selection = cfg.quote_selection.resolve(chain.spec)?;
+        let mut timing = Timing {
+            prepare: start.elapsed(),
+            ..Timing::default()
+        };
 
-pub(super) fn fit(
-    input: &OptionChain,
-    cfg: &FitConfig,
-    anchor: Option<Anchor<'_>>,
-) -> Result<Calibration> {
-    let start = Instant::now();
-    let chain = &input.prepare()?;
-    let name = input.label.as_deref().unwrap_or("option chain");
-    let selection = cfg.quote_selection.resolve(chain.spec)?;
-    let mut timing = Timing {
-        prepare: start.elapsed(),
-        ..Timing::default()
-    };
+        let Calibrated {
+            mut cache,
+            surface,
+            solver_status,
+            american_iterations,
+        } = CalibrationRun {
+            chain,
+            name,
+            config: cfg,
+            selection: vec![selection; chain.expiries.len()],
+            anchor,
+            cash_policy: CashPolicy::Joint,
+            timing: &mut timing,
+        }
+        .run()?;
 
-    let Calibrated {
-        mut cache,
-        surface,
-        solver_status,
-        american_iterations,
-    } = CalibrationRun {
-        chain,
-        name,
-        config: cfg,
-        selection: vec![selection; chain.expiries.len()],
-        anchor,
-        cash_policy: CashPolicy::Joint,
-        timing: &mut timing,
-    }
-    .run()?;
-
-    // prepare() validated this chain before fitting. Only standalone queries
-    // need to validate a separate snapshot.
-    let query_cache = QueryCache::new(surface.as_ref());
-    let view = query_cache.view(surface.as_ref(), cfg.american.min_tree_steps);
-    let audit = if cfg.run_audit {
+        // prepare() validated this chain before fitting. Only standalone queries
+        // need to validate a separate snapshot.
+        let query_cache = QueryCache::new(surface.as_ref());
+        let view = query_cache.view(surface.as_ref(), cfg.american.min_tree_steps);
+        let audit = if cfg.run_audit {
+            let t0 = Instant::now();
+            let report = audit_surface_ref(
+                view,
+                Some(chain),
+                DEFAULT_SHAPE_TOLERANCE,
+                CalendarPricers::DEFAULT_TOLERANCE,
+                cache.as_mut(),
+            )?;
+            timing.audit = t0.elapsed();
+            Some(report)
+        } else {
+            None
+        };
         let t0 = Instant::now();
-        let report = audit_surface_ref(
-            view,
-            Some(chain),
-            DEFAULT_SHAPE_TOLERANCE,
-            CalendarPricers::DEFAULT_TOLERANCE,
-            cache.as_mut(),
-        )?;
-        timing.audit = t0.elapsed();
-        Some(report)
-    } else {
-        None
-    };
-    let t0 = Instant::now();
-    let quote_fit = QuoteFitMetrics::evaluate(view, chain, 1e-4, cache.as_ref())?;
-    timing.quote_fit = t0.elapsed();
-    let confidence = assess(input, chain, view, audit.as_ref(), cfg, anchor);
-    timing.total = start.elapsed();
+        let quote_fit = QuoteFitMetrics::evaluate(view, chain, 1e-4, cache.as_ref())?;
+        timing.quote_fit = t0.elapsed();
+        let confidence = assess(input, chain, view, audit.as_ref(), cfg, anchor);
+        timing.total = start.elapsed();
 
-    let diagnostics = Diagnostics {
-        n_expiries: view.n_expiries(),
-        n_quotes: chain.rows.len(),
-        quote_fit,
-        timing,
-        solver_status,
-        american_iterations,
-        confidence,
-    };
+        let diagnostics = Diagnostics {
+            n_expiries: view.n_expiries(),
+            n_quotes: chain.rows.len(),
+            quote_fit,
+            timing,
+            solver_status,
+            american_iterations,
+            confidence,
+        };
 
-    Ok(Calibration {
-        cache: query_cache,
-        surface,
-        audit,
-        diagnostics,
-    })
+        Ok(Calibration {
+            cache: query_cache,
+            surface,
+            audit,
+            diagnostics,
+        })
+    }
+}
+
+#[cfg(test)]
+use crate::calibrate::AmericanFitConfig;
+#[cfg(test)]
+use crate::calibrate::AmericanSeed;
+#[cfg(test)]
+use crate::engine::pipeline::american_config;
+#[cfg(test)]
+use crate::engine::pipeline::american_seed;
+#[cfg(test)]
+use crate::parity::ScreenedCarry;
+
+#[cfg(test)]
+impl Pipeline<'_> {
+    pub(crate) fn american_config(&self) -> AmericanFitConfig {
+        american_config(self.cfg)
+    }
+
+    pub(crate) fn american_seed<'a>(&self, screened: &'a ScreenedCarry<'_>) -> AmericanSeed<'a> {
+        american_seed(screened)
+    }
 }

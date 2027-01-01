@@ -24,11 +24,11 @@ use crate::ir::chain::PreparedChain;
 use crate::ir::chain::Row;
 use crate::ir::chain::StrikePair;
 use crate::ir::chain::delivery::DeliverySlice;
+use crate::ir::contract::ContractSpec;
 use crate::ir::contract::OptionKind;
 use crate::ir::prices::RawPrice;
 use crate::ir::prices::RawSpread;
-use crate::parity::CarryConfig;
-use crate::parity::estimate::futures_discount_prior;
+use crate::parity::config::CarryConfig;
 use crate::support::error::Result;
 use crate::support::error::ResultContextExt;
 use crate::support::error::UnfoldError;
@@ -43,6 +43,15 @@ pub(super) fn active_pairs(pairs: &[Interval]) -> impl Iterator<Item = &Interval
 /// Representative per-leg tick for comparisons across active strikes.
 pub(super) fn slice_tick(pairs: &[Interval]) -> f64 {
     sample_median(active_pairs(pairs).map(|p| 0.5 * p.pair_tick))
+}
+
+/// Reference discount for the published forward screen and the futures QP prior.
+pub(super) fn futures_discount_prior(spec: ContractSpec, t: f64) -> f64 {
+    if spec.is_futures_style_margin() {
+        1.0
+    } else {
+        (-0.02 * t).exp()
+    }
 }
 
 pub(super) fn collect_with(
@@ -1411,8 +1420,8 @@ mod tests {
     use crate::PremiumStyle::FuturesStyle;
     use crate::PremiumStyle::Upfront;
     use crate::Quote;
-    use crate::parity::CarryConfig;
     use crate::parity::ParitySolver;
+    use crate::parity::config::CarryConfig;
     use crate::parity::estimate::plateaus;
     use crate::parity::pairs::near_forward;
 
