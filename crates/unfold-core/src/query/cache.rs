@@ -89,22 +89,20 @@ impl QueryCache {
         data: SurfaceRef<'a>,
         min_tree_steps: usize,
     ) -> QuerySurface<'a> {
-        QuerySurface {
-            pricing: PricingSurface {
-                data,
-                clocks: &self.tree_clocks,
-                mode: ExerciseGridMode::Refined,
-                min_tree_steps,
-            },
-            cache: self,
-        }
+        let pricing = PricingSurface::new(
+            data,
+            &self.tree_clocks,
+            ExerciseGridMode::Refined,
+            min_tree_steps,
+        );
+        QuerySurface::new(pricing, self)
     }
 }
 
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct QuerySurface<'a> {
-    pub(crate) pricing: PricingSurface<'a>,
-    pub(crate) cache: &'a QueryCache,
+    pricing: PricingSurface<'a>,
+    pub(super) cache: &'a QueryCache,
 }
 
 impl<'a> Deref for QuerySurface<'a> {
@@ -115,10 +113,11 @@ impl<'a> Deref for QuerySurface<'a> {
 }
 
 impl<'a> QuerySurface<'a> {
+    pub(crate) fn new(pricing: PricingSurface<'a>, cache: &'a QueryCache) -> Self {
+        Self { pricing, cache }
+    }
+
     pub(crate) fn anchor(self) -> Anchor<'a> {
-        Anchor {
-            data: self.data,
-            clocks: &self.cache.anchor_clocks,
-        }
+        Anchor::new(**self, &self.cache.anchor_clocks)
     }
 }

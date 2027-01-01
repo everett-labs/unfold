@@ -864,10 +864,10 @@ impl<'a> AnchorTarget<'a> {
         let Some(surface) = previous else {
             return targets;
         };
-        let previous_calendar = &surface.data.carry.calendar;
+        let previous_calendar = &surface.carry.calendar;
         for group in chain.calendar.groups() {
             let first = &chain.expiries[group.first_expiry()];
-            let Some(id) = previous_calendar.matching_group(surface.data.spec, first) else {
+            let Some(id) = previous_calendar.matching_group(surface.spec, first) else {
                 continue;
             };
             for &j in group.expiries() {
@@ -879,7 +879,7 @@ impl<'a> AnchorTarget<'a> {
 
     /// Clamp to the matching group's endpoints and interpolate only in its own ATM variance.
     fn group_anchor(anchor: Anchor<'a>, id: DeliveryGroupId, t: f64) -> Self {
-        let surface = anchor.data;
+        let surface = *anchor;
         let group = surface.carry.calendar.group(id).expiries();
         let times = surface.maturities();
         let hi = group.partition_point(|&j| times[j] < t);

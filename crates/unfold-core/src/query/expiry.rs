@@ -304,11 +304,11 @@ impl<'a> ExpiryView<'a> {
 
     pub(crate) fn iv(&self, strike: f64) -> Result<Option<f64>> {
         let Ratio(x) = Ratio::from_positive_strike(strike, self.forward())?;
-        Ok(iv_at_ratio(self.surface.data, self.index, x))
+        Ok(iv_at_ratio(**self.surface, self.index, x))
     }
 
     pub(crate) fn atm_iv(&self) -> Option<f64> {
-        iv_at_ratio(self.surface.data, self.index, 1.0)
+        iv_at_ratio(**self.surface, self.index, 1.0)
     }
 
     smile_queries!(self, Source::Mixture(Mixture::Fitted(*self)), self.surface);

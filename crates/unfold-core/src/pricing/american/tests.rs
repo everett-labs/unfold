@@ -73,11 +73,9 @@ fn pricing_tree(
     min_tree_steps: usize,
     mode: ExerciseGridMode,
 ) -> ExerciseTree {
-    let pricing = PricingSurface {
-        min_tree_steps,
-        mode,
-        ..surface.view().pricing
-    };
+    let mut pricing = *surface.view();
+    pricing.min_tree_steps = min_tree_steps;
+    pricing.mode = mode;
     TreeMarket::pricing_tree(pricing, index)
 }
 

@@ -129,7 +129,7 @@ impl<'a> ContractPricer<'a> {
         x: f64,
         normalized_units: bool,
     ) -> Result<f64> {
-        let normalized = Self::normalized_price_at_ratio(self.surface.data, self.index, kind, x);
+        let normalized = Self::normalized_price_at_ratio(*self.surface, self.index, kind, x);
         let price = if normalized_units {
             normalized
         } else {
@@ -230,7 +230,7 @@ impl<'a> ContractPricer<'a> {
             }
         };
         let tree = tree.unwrap_or_else(|| self.exercise_tree());
-        let sigma = exercise_iv(self.surface.data, self.index, strike);
+        let sigma = exercise_iv(*self.surface, self.index, strike);
         let price = Self::exercise_price(tree, kind, strike, sigma, european, scale)?;
         Ok((price, european))
     }
@@ -286,7 +286,7 @@ impl<'a> ContractPricer<'a> {
         non_negative("American price", price)?;
         // In the tails the tree can use a reference volatility, so replacing
         // its European leg with the fitted price must preserve exercise rights.
-        let floor = tree.floor.value(kind, strike) / scale;
+        let floor = tree.exercise_floor(kind, strike) / scale;
         non_negative("exercise value", floor)?;
         Ok(price.max(floor))
     }

@@ -1949,7 +1949,7 @@ impl<'a> Step<'a> {
                     let tree = tangent.tree();
                     let eu = pricer.european_price(kind, k)?;
                     let american = eu + tree.exercise_premium(kind, k, sigma);
-                    Some((kind, american.max(tree.floor.value(kind, k)) - eu))
+                    Some((kind, american.max(tree.exercise_floor(kind, k)) - eu))
                 } else {
                     None
                 };

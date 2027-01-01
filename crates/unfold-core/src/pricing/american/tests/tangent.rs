@@ -231,7 +231,7 @@ fn delivery_gradients_match_fixed_clock_repricing() {
     ] {
         let surface = futures_surface(near_rate, 0.05, increment);
         let carry = surface.view().carry;
-        let market = TreeMarket::new(carry, surface.view().pricing);
+        let market = TreeMarket::new(carry, *surface.view());
         let tangent = market.tangent_for_expiry(1, 75);
         for (kind, k) in [(Call, 92.0), (Put, 108.0)] {
             let sigma = 0.37;
@@ -242,9 +242,9 @@ fn delivery_gradients_match_fixed_clock_repricing() {
             // together and each discount independently.
             let reprice = |f, discounts, vol| {
                 let bumped = delivery_carry(f, [NEAR, FAR], discounts);
-                let tree = TreeMarket::new(&bumped, surface.view().pricing).for_expiry(1, 75);
+                let tree = TreeMarket::new(&bumped, *surface.view()).for_expiry(1, 75);
                 let premium = tree.price(kind, k, vol).premium().value();
-                (european + premium).max(tree.floor.value(kind, k))
+                (european + premium).max(tree.exercise_floor(kind, k))
             };
             let price = |f, d, vol| reprice(f, [carry.d[0], d], vol);
             let f = carry.f[1];
@@ -276,7 +276,7 @@ fn delivery_gradients_match_fixed_clock_repricing() {
     let times = [NEAR, 2., 3.];
     let surface = fixed_delivery(times, [0., -0.04, 0.05], [VARIANCE; 3]);
     let carry = surface.view().carry;
-    let tangent = TreeMarket::new(carry, surface.view().pricing).tangent_for_expiry(2, 75);
+    let tangent = TreeMarket::new(carry, *surface.view()).tangent_for_expiry(2, 75);
     let sigma = (VARIANCE / times[2]).sqrt();
     let european = 20.;
     for kind in [Call, Put] {
@@ -817,7 +817,7 @@ fn tangent_uses_the_same_fitted_variance_clock_as_pricing() -> crate::Result<()>
     chain.spot_ref = spot;
     let surface = unfold(&chain)?.surface;
     assert!(surface.view().carry.dividends().unwrap().is_empty());
-    let market = TreeMarket::new(surface.view().carry, surface.view().pricing);
+    let market = TreeMarket::new(surface.view().carry, *surface.view());
     for j in 0..3 {
         let tree = market.for_expiry(j, 12);
         let tangent = market.tangent_for_expiry(j, 12);
@@ -957,7 +957,7 @@ fn fitted_dividend_surface_matches_scalar_pricing() -> crate::Result<()> {
     let maturity = surface.expiry(1).unwrap().maturity();
     let dividends = surface.view().carry.dividends().unwrap();
     assert!(dividends.iter().any(|event| event.latest == maturity));
-    let market = TreeMarket::new(surface.view().carry, surface.view().pricing);
+    let market = TreeMarket::new(surface.view().carry, *surface.view());
     for j in [1, 4] {
         let tree = market.for_expiry(j, 12);
         let tangent = market.tangent_for_expiry(j, 12);

@@ -55,12 +55,12 @@ impl Candidate {
     }
 
     pub(super) fn pricing(&self) -> PricingSurface<'_> {
-        PricingSurface {
-            data: self.data.as_ref(),
-            clocks: &self.clocks,
-            mode: ExerciseGridMode::Uniform,
-            min_tree_steps: self.min_tree_steps,
-        }
+        PricingSurface::new(
+            self.data.as_ref(),
+            &self.clocks,
+            ExerciseGridMode::Uniform,
+            self.min_tree_steps,
+        )
     }
 
     pub(super) fn n_expiries(&self) -> usize {
@@ -124,8 +124,8 @@ impl Candidate {
 
     pub(super) fn queries(&self) -> QuerySurface<'_> {
         let pricing = self.pricing();
-        let cache = self.queries.get_or_init(|| QueryCache::new(pricing.data));
-        QuerySurface { pricing, cache }
+        let cache = self.queries.get_or_init(|| QueryCache::new(*pricing));
+        QuerySurface::new(pricing, cache)
     }
 
     pub(super) fn published(&self) -> crate::Surface {

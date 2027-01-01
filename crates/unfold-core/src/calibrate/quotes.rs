@@ -38,7 +38,7 @@ use crate::ir::prices::RawPrice;
 use crate::ir::prices::RawSpread;
 use crate::ir::spline::CallSpline;
 use crate::ir::spline::ExpirySpline;
-use crate::pricing::american::ExerciseFloor;
+use crate::pricing::american::exercise_floor_for_expiry;
 use crate::pricing::black::implied_s_from_time_value;
 use crate::pricing::black::normalized_vega_sigma;
 use crate::support::error::Result;
@@ -297,7 +297,7 @@ pub(super) fn observations(
             let contrast =
                 (american && !chain.spec.is_futures()).then(|| Contrast::for_expiry(chain, j));
             let scale = carry.premium_scale(j);
-            let floor = daily.then(|| ExerciseFloor::new(carry, j));
+            let floor = daily.then(|| exercise_floor_for_expiry(carry, j));
             let mut samples = expiry
                 .rows
                 .clone()
@@ -323,7 +323,8 @@ pub(super) fn observations(
                     if upfront_american && !paired && row.kind.is_itm_beyond(x, 0.03) {
                         return None;
                     }
-                    let evidence = ContinuationEvidence::new(row, floor.as_ref());
+                    let exercise = floor.as_ref().map(|f| f(row.kind, row.strike));
+                    let evidence = ContinuationEvidence::new(row, exercise);
                     let target = |price: RawPrice| {
                         EuropeanCall::from_normalized(pilot_call(row.kind, price, scale, x), scale)
                     };
@@ -1003,8 +1004,7 @@ struct ContinuationEvidence {
 }
 
 impl ContinuationEvidence {
-    fn new(row: &ChainRow, floor: Option<&ExerciseFloor>) -> Self {
-        let floor = floor.map(|f| f.value(row.kind, row.strike));
+    fn new(row: &ChainRow, floor: Option<f64>) -> Self {
         let spread = row.raw_spread();
         let half = spread.map_or(0., |s| s.width() / 2.);
         let midpoint = spread.and_then(|s| {

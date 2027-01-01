@@ -45,7 +45,7 @@ pub(super) struct Seed {
     pub(super) plateau: bool,
     pub(super) plateau_expiries: Vec<bool>,
     pub(super) allowed: Vec<bool>,
-    pub(super) endogenous_allowed: Vec<bool>,
+    endogenous_allowed: Vec<bool>,
     pub(super) selection_noise: Vec<f64>,
     pub(super) continuous: bool,
 }
@@ -1303,6 +1303,25 @@ fn zero_rate_drift(
         Some(ZeroRateDrift::Reanchor(growth))
     } else {
         Some(ZeroRateDrift::Rescale(growth.clamp(0., cfg.max_rate)))
+    }
+}
+
+#[cfg(test)]
+impl Seed {
+    pub(super) fn anchored_with_payment(base: Carry, expiry: usize) -> Self {
+        let n = base.times.len();
+        let mut allowed = vec![false; n];
+        allowed[expiry] = true;
+        Self {
+            anchor: SpotAnchor::Anchored,
+            base,
+            plateau: false,
+            plateau_expiries: vec![false; n],
+            endogenous_allowed: allowed.clone(),
+            allowed,
+            selection_noise: vec![0.; n],
+            continuous: false,
+        }
     }
 }
 
