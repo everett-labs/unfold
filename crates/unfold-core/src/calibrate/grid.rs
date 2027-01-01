@@ -62,7 +62,7 @@ use crate::calibrate::SplineConfig;
 use crate::calibrate::quotes::ExpiryObservations;
 use crate::calibrate::quotes::LOG_STRIKE_TOLERANCE;
 use crate::calibrate::quotes::Observation;
-use crate::ir::carry::CarryCurve;
+use crate::ir::carry::Carry;
 use crate::ir::chain::DeliverySlice;
 use crate::ir::chain::PreparedChain;
 use crate::ir::contract::OptionKind;
@@ -95,7 +95,7 @@ impl DeliveryGrid {
         group: DeliverySlice<'a, ExpiryObservations>,
         ticks: &'a [f64],
         cfg: &SplineConfig,
-        carry: &CarryCurve,
+        carry: &Carry,
     ) -> Result<impl Iterator<Item = Result<(usize, Grid, f64)>> + use<'a>> {
         // Extend the body only outward with maturity. A later wide expiry
         // must not spend an earlier expiry's knot budget on empty wings.

@@ -18,6 +18,7 @@
 mod american;
 mod basis;
 mod calendar;
+mod candidate;
 mod config;
 mod european;
 mod grid;
@@ -35,3 +36,6 @@ pub(crate) use crate::calibrate::american::CashPolicy;
 pub(crate) use crate::calibrate::american::fit as fit_american;
 pub(crate) use crate::calibrate::american::supported_term;
 pub(crate) use crate::calibrate::probe::Probe;
+
+#[cfg(test)]
+pub(crate) use crate::calibrate::american::trial_carry;

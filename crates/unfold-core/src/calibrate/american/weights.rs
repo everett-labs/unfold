@@ -16,6 +16,7 @@ use std::ops::Range;
 
 use crate::calibrate::SplineConfig;
 use crate::calibrate::basis::Basis;
+use crate::calibrate::candidate::Candidate;
 use crate::calibrate::config::LOGNORMAL;
 use crate::calibrate::qp::Qp;
 use crate::calibrate::qp::Row as QpRow;
@@ -26,7 +27,7 @@ use crate::calibrate::quotes::SparseSmoothing;
 use crate::calibrate::quotes::local_weights;
 use crate::calibrate::quotes::nearest_four;
 use crate::calibrate::quotes::weights_from_samples;
-use crate::ir::carry::CarryCurve;
+use crate::ir::carry::Carry;
 use crate::ir::chain::PreparedChain;
 use crate::ir::chain::Row;
 use crate::ir::contract::OptionKind;
@@ -34,10 +35,10 @@ use crate::ir::prices::EuropeanCall;
 use crate::ir::prices::RawPrice;
 use crate::prepare::Contrast;
 use crate::prepare::contrast;
+use crate::pricing::american::exercise_iv_status;
 use crate::pricing::black::normalized_vega_sigma;
 use crate::pricing::black::total_variance;
 use crate::pricing::calendar::ContractPricer;
-use crate::pricing::surface::Surface;
 use crate::support::error::Result;
 use crate::support::numerics::median;
 
@@ -54,7 +55,7 @@ pub(super) fn precision(chain: &PreparedChain<'_>, j: usize) -> f64 {
         .sum()
 }
 
-pub(super) fn pilot_support(unit: f64, base: &CarryCurve) -> f64 {
+pub(super) fn pilot_support(unit: f64, base: &Carry) -> f64 {
     (2. - base.s0 * 1e-4 / unit).clamp(0., 1.)
 }
 
@@ -121,11 +122,11 @@ struct DynamicBook {
 pub(super) fn dynamic_expiry_weights(
     chain: &PreparedChain<'_>,
     j: usize,
-    current: &Surface,
+    current: &Candidate,
     plateau: bool,
     scores: &[Contrast],
     priced: &[(usize, f64, f64)],
-    support: (&CarryCurve, f64),
+    support: (&Carry, f64),
 ) -> Vec<(f64, f64, f64)> {
     let at = current.carry();
     let (f, d) = (at.f[j], at.d[j]);
@@ -204,7 +205,7 @@ pub(super) fn dynamic_expiry_weights(
 pub(super) fn reliability(
     chain: &PreparedChain<'_>,
     cfg: &SplineConfig,
-    pilot: &Surface,
+    pilot: &Candidate,
     selected: &[bool],
     plateau_expiries: &[bool],
 ) -> Result<Vec<f64>> {
@@ -212,8 +213,8 @@ pub(super) fn reliability(
     let mut weights = vec![0.; chain.rows.len()];
     for (j, rows) in chain.expiry_rows().enumerate() {
         let (f, d, t) = (carry.f[j], carry.d[j], carry.times[j]);
-        let selection = pilot.resolved_quote_selection()[j];
-        let pricer = ContractPricer::try_new(pilot, j)?;
+        let selection = pilot.data.as_ref().resolved_quote_selection()[j];
+        let pricer = ContractPricer::try_new(pilot.pricing(), j)?;
         // On a funded spot term with no pairs, discarding every deep ITM
         // quote would leave a whole wing without any price observations.
         let funded_wing = !chain.spec.is_futures()
@@ -232,7 +233,7 @@ pub(super) fn reliability(
         let mut pairs = vec![];
         for group in indices.chunk_by(|&a, &b| chain.rows[a].strike == chain.rows[b].strike) {
             let k = chain.rows[group[0]].strike;
-            let sigma = pilot.exercise_iv_status(j, k).0;
+            let sigma = exercise_iv_status(pilot.data.as_ref(), j, k).0;
             let vega = normalized_vega_sigma(k / f, total_variance(sigma, t), t) * carry.a[j];
             let floor = cfg.noise_floor_vp * 0.01 * vega;
             let start = errors.len();
@@ -339,14 +340,14 @@ pub(super) fn standalone_smoothing(
     chain: &PreparedChain<'_>,
     obs: &ExpiryObservations,
     cfg: &SplineConfig,
-    pilot: &Surface,
+    pilot: &Candidate,
     selected: &[bool],
     plateau: bool,
 ) -> Result<Smoothing> {
     let carry = pilot.carry();
     let (f, d, t) = (carry.f[0], carry.d[0], carry.times[0]);
     let scale = carry.premium_scale(0);
-    let pricer = ContractPricer::try_new(pilot, 0)?;
+    let pricer = ContractPricer::try_new(pilot.pricing(), 0)?;
     let mut indices = chain.expiries[0]
         .rows
         .clone()
@@ -369,7 +370,7 @@ pub(super) fn standalone_smoothing(
         if spread.is_none() && !r.kind.is_otm(x) {
             continue;
         }
-        let sigma = pilot.exercise_iv_status(0, k).0;
+        let sigma = exercise_iv_status(pilot.data.as_ref(), 0, k).0;
         let vega = normalized_vega_sigma(x, total_variance(sigma, t), t) * scale;
         let floor = cfg.noise_floor_vp * 0.01 * vega;
         let half = spread.map_or(0., |s| s.width() / 2.);
@@ -769,6 +770,7 @@ mod tests {
     use crate::OptionKind::Put;
     use crate::PremiumStyle::Upfront;
     use crate::Quote;
+    use crate::query::expiry::listed_expiry;
 
     fn input(style: crate::PremiumStyle, tick: f64, quotes: Vec<Quote>) -> OptionChain {
         let mut expiry = ExpiryQuotes::new(1., quotes);
@@ -777,12 +779,15 @@ mod tests {
         OptionChain::new(spec, tick, vec![expiry])
     }
 
-    fn pilot() -> Result<Surface> {
+    fn pilot() -> Result<Candidate> {
         let quotes = vec![Quote::call(100., 3.95, 4.05)];
-        Ok(crate::unfold(&input(Upfront, 0.01, quotes))?.surface)
+        let (data, steps) = crate::unfold(&input(Upfront, 0.01, quotes))?
+            .surface
+            .into_test_fit();
+        Ok(Candidate::from_fit(data, steps))
     }
 
-    fn weights(pilot: &Surface, tick: f64, quotes: Vec<Quote>) -> Result<Vec<f64>> {
+    fn weights(pilot: &Candidate, tick: f64, quotes: Vec<Quote>) -> Result<Vec<f64>> {
         let data = input(Upfront, tick, quotes);
         let chain = data.prepare()?;
         let cfg = SplineConfig {
@@ -795,7 +800,7 @@ mod tests {
     #[test]
     fn unpaired_itm_quotes_need_a_conflicting_opposite_vertical() -> Result<()> {
         let pilot = pilot()?;
-        let pricer = pilot.expiry(0).unwrap().pricer();
+        let pricer = listed_expiry(pilot.queries(), 0).unwrap().pricer();
         for (kind, k) in [(Call, 99.), (Put, 101.)] {
             type Spread = fn(f64, f64, f64) -> Quote;
 
@@ -819,7 +824,7 @@ mod tests {
     #[test]
     fn adjacent_misses_retain_relative_weight_even_when_tick_ratios_overflow() -> Result<()> {
         let pilot = pilot()?;
-        let pricer = pilot.expiry(0).unwrap().pricer();
+        let pricer = listed_expiry(pilot.queries(), 0).unwrap().pricer();
         let bid =
             |k| -> Result<Quote> { Ok(Quote::bid_only(Call, k, pricer.price(Call, k)? + 1.)) };
         let quotes = vec![bid(101.)?, bid(102.)?, bid(103.)?];
@@ -838,8 +843,11 @@ mod tests {
             quote_selection: crate::QuoteSelection::All,
             ..crate::FitConfig::default()
         };
-        let pilot = crate::unfold_with(&input(Upfront, 0.01, quotes), &cfg)?.surface;
-        let pricer = pilot.expiry(0).unwrap().pricer();
+        let (data, steps) = crate::unfold_with(&input(Upfront, 0.01, quotes), &cfg)?
+            .surface
+            .into_test_fit();
+        let pilot = Candidate::from_fit(data, steps);
+        let pricer = listed_expiry(pilot.queries(), 0).unwrap().pricer();
         let pairs = |extra| -> Result<Vec<Quote>> {
             let mut quotes = vec![];
             for k in [100., 80., 88., 99., 101.] {
@@ -887,7 +895,7 @@ mod tests {
     fn dynamic_weights_apply_opposite_before_wide_gain_and_preserve_local_downweight() -> Result<()>
     {
         let pilot = pilot()?;
-        let pricer = pilot.expiry(0).unwrap().pricer();
+        let pricer = listed_expiry(pilot.queries(), 0).unwrap().pricer();
         let carry = pilot.carry();
         // 1. Conflicting unpaired ITM call (opposite_weight << 1) must be
         // attenuated before transfer_wide rather than amplified by 97x first.

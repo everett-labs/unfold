@@ -15,7 +15,7 @@
 //! Inverse premiums satisfy C - P = 1 - K/F. In θ = 1/F each two-sided
 //! pair gives a linear interval, and no discount factor needs to be fitted.
 
-use crate::ir::carry::CarryCurve;
+use crate::ir::carry::Carry;
 use crate::ir::carry::CarrySource;
 use crate::ir::carry::ForwardCurve;
 use crate::ir::carry::fill_missing_forwards;
@@ -28,7 +28,7 @@ pub(super) fn estimate(
     chain: &PreparedChain<'_>,
     expiries: Vec<Option<String>>,
     times: Vec<f64>,
-) -> Result<CarryCurve> {
+) -> Result<Carry> {
     let n = times.len();
     let mut forwards = vec![f64::NAN; n];
     let mut sources = vec![CarrySource::SpotReference; n];

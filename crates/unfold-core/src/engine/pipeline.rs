@@ -28,49 +28,44 @@ use crate::engine::Timing;
 use crate::ir::chain::PreparedChain;
 use crate::ir::contract::QuoteSelection;
 use crate::ir::contract::ResolvedQuoteSelection;
+use crate::ir::surface::FittedSurface;
 use crate::parity::ExercisePlateau;
 use crate::parity::ScreenedCarry;
 use crate::parity::estimate;
 use crate::parity::screen_american;
+use crate::pricing::american::Anchor;
 use crate::pricing::american::TerminalPrices;
-use crate::pricing::surface::Surface;
 use crate::support::error::Result;
 use crate::support::error::ResultContextExt;
 use crate::support::error::SolverStatus;
 
-impl From<&FitConfig> for AmericanFitConfig {
-    fn from(cfg: &FitConfig) -> Self {
-        Self {
-            quote_selection: cfg.quote_selection,
-            allow_negative_rates: cfg.carry.allow_negative_rates,
-            max_rate: cfg.carry.max_rate,
-            american: cfg.american.clone(),
-            spline: cfg.spline.clone(),
-        }
+pub(crate) fn american_config(cfg: &FitConfig) -> AmericanFitConfig {
+    AmericanFitConfig {
+        quote_selection: cfg.quote_selection,
+        allow_negative_rates: cfg.carry.allow_negative_rates,
+        max_rate: cfg.carry.max_rate,
+        american: cfg.american.clone(),
+        spline: cfg.spline.clone(),
     }
 }
 
-impl From<ExercisePlateau> for AmericanPlateau {
-    fn from(p: ExercisePlateau) -> Self {
-        Self {
-            expiry: p.expiry,
-            discount: p.discount,
-            dividend_pv: p.dividend_pv,
-        }
+pub(crate) fn american_seed<'a>(screened: &'a ScreenedCarry<'_>) -> AmericanSeed<'a> {
+    AmericanSeed {
+        carry: &screened.carry,
+        plateaus: screened
+            .plateaus
+            .iter()
+            .copied()
+            .map(american_plateau)
+            .collect(),
     }
 }
 
-impl<'a> From<&'a ScreenedCarry<'_>> for AmericanSeed<'a> {
-    fn from(screened: &'a ScreenedCarry<'_>) -> Self {
-        Self {
-            carry: &screened.carry,
-            plateaus: screened
-                .plateaus
-                .iter()
-                .copied()
-                .map(AmericanPlateau::from)
-                .collect(),
-        }
+fn american_plateau(p: ExercisePlateau) -> AmericanPlateau {
+    AmericanPlateau {
+        expiry: p.expiry,
+        discount: p.discount,
+        dividend_pv: p.dividend_pv,
     }
 }
 
@@ -79,13 +74,13 @@ pub(super) struct Calibration<'a> {
     pub name: &'a str,
     pub config: &'a FitConfig,
     pub selection: Vec<ResolvedQuoteSelection>,
-    pub anchor: Option<&'a Surface>,
+    pub anchor: Option<Anchor<'a>>,
     pub cash_policy: CashPolicy,
     pub timing: &'a mut Timing,
 }
 
 pub(super) struct Calibrated {
-    pub surface: Surface,
+    pub surface: FittedSurface,
     pub cache: Option<TerminalPrices>,
     pub solver_status: SolverStatus,
     pub american_iterations: usize,
@@ -119,16 +114,11 @@ impl Calibration<'_> {
 
         let start = Instant::now();
         let (surface, solver_status) = probe
-            .solve(self.anchor, |solution, carry| {
-                Surface::new(
-                    solution,
-                    carry,
-                    self.chain.spec,
-                    self.selection.clone(),
-                    self.config.american.min_tree_steps,
-                    self.config.spline.solver_tol,
-                )
-            })
+            .solve(
+                self.anchor,
+                &self.selection,
+                self.config.american.min_tree_steps,
+            )
             .with_context(|| format!("spline QP solve failed for `{}`", self.name))?;
         self.timing.spline += start.elapsed();
         Ok(Calibrated {
@@ -140,7 +130,7 @@ impl Calibration<'_> {
     }
 
     fn american(mut self) -> Result<Calibrated> {
-        let american_cfg = AmericanFitConfig::from(self.config);
+        let american_cfg = american_config(self.config);
         let start = Instant::now();
         let screened = screen_american(self.chain, &self.config.carry, self.config.quote_selection)
             .with_context(|| format!("carry estimation failed for `{}`", self.name))?;
@@ -169,14 +159,14 @@ impl Calibration<'_> {
         }
         let start = Instant::now();
         let AmericanFit {
-            mut surface,
+            surface,
             status: solver_status,
             mut cache,
             passes: american_iterations,
         } = fit_american(
             self.chain,
             &screened.working,
-            AmericanSeed::from(&screened),
+            american_seed(&screened),
             &american_cfg,
             &self.selection,
             self.anchor,
@@ -184,12 +174,7 @@ impl Calibration<'_> {
         )
         .with_context(|| format!("direct American calibration failed for `{}`", self.name))?;
         self.timing.spline += start.elapsed();
-        // SQP evaluates prices and their tangents on the same uniform
-        // variance grid. Retain only refined calendar trees and switch
-        // published pricing to the refined exercise grid so audits, quote
-        // scores and counterfactual checks match standalone prices,
-        // including after snapshot export.
-        surface.refine_exercise = true;
+        // Published prices use the refined exercise grid.
         cache.retain_refined();
         Ok(Calibrated {
             surface,

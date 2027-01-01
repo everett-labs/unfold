@@ -29,23 +29,25 @@ use crate::calibrate::american::step::Tangents;
 use crate::calibrate::american::step::Variables;
 use crate::calibrate::american::weights::reliability;
 use crate::calibrate::american::weights::standalone_smoothing;
+use crate::calibrate::candidate::Candidate;
 use crate::calibrate::probe::CalendarCut;
 use crate::calibrate::probe::Probe;
 use crate::calibrate::qp::PredictorPolicy;
 use crate::calibrate::quotes::Smoothing;
 use crate::calibrate::quotes::listed_ranges;
-use crate::ir::carry::CarryCurve;
+use crate::ir::carry::Carry;
 use crate::ir::carry::DividendSchedule;
 use crate::ir::carry::ForwardCurve;
 use crate::ir::chain::DeliveryGroup;
 use crate::ir::chain::DeliveryGroupId;
 use crate::ir::chain::PreparedChain;
 use crate::ir::chain::PreparedRateCurve;
+use crate::ir::chain::RATE_DEADBAND;
 use crate::ir::contract::ContractSpec;
 use crate::ir::contract::QuoteSelection;
 use crate::ir::contract::ResolvedQuoteSelection;
-use crate::ir::input::RATE_DEADBAND;
 use crate::ir::spline::SplineSolution;
+use crate::ir::surface::FittedSurface;
 use crate::prepare::Contrast;
 use crate::prepare::LinearCarry;
 use crate::prepare::Publication;
@@ -55,11 +57,11 @@ use crate::prepare::rate_bounds;
 use crate::prepare::rate_floor;
 use crate::prepare::selected_rows;
 use crate::pricing::american::AmericanConfig;
+use crate::pricing::american::Anchor;
 use crate::pricing::american::TerminalPrices;
 use crate::pricing::american::validate_trace;
 use crate::pricing::calendar::CalendarPricers;
 use crate::pricing::calendar::check_american_calendar;
-use crate::pricing::surface::Surface;
 use crate::support::error::ErrorKind::SolverFailure;
 use crate::support::error::Result;
 use crate::support::error::SolverStatus;
@@ -102,7 +104,7 @@ pub(crate) struct AmericanPlateau {
 
 /// Borrowed initial carry curve and exercise plateaus passed into direct American calibration.
 pub(crate) struct AmericanSeed<'a> {
-    pub carry: &'a CarryCurve,
+    pub carry: &'a Carry,
     pub plateaus: Vec<AmericanPlateau>,
 }
 
@@ -123,7 +125,7 @@ pub(super) struct Step<'a> {
     predictor: PredictorPolicy,
     tangents: Option<&'a Tangents>,
     cuts: CutStatus,
-    current: &'a Surface,
+    current: &'a Candidate,
     reliability: &'a [f64],
     dynamic_weights: Option<DynamicWeights<'a>>,
     probe: &'a Probe<'a>,
@@ -141,7 +143,7 @@ pub(super) struct Step<'a> {
 }
 
 impl Step<'_> {
-    pub(super) fn current(&self) -> &Surface {
+    pub(super) fn current(&self) -> &Candidate {
         self.current
     }
 
@@ -167,7 +169,7 @@ impl Step<'_> {
 }
 
 pub(crate) struct AmericanFit {
-    pub(crate) surface: Surface,
+    pub(crate) surface: FittedSurface,
     pub(crate) status: SolverStatus,
     pub(crate) cache: TerminalPrices,
     pub(crate) passes: usize,
@@ -213,11 +215,7 @@ struct CalendarLimit {
 }
 
 impl CalendarLimit {
-    fn for_futures(
-        chain: &PreparedChain<'_>,
-        raw: &CarryCurve,
-        cfg: &SplineConfig,
-    ) -> Option<Self> {
+    fn for_futures(chain: &PreparedChain<'_>, raw: &Carry, cfg: &SplineConfig) -> Option<Self> {
         let groups = chain.calendar.groups();
         if groups.len() == 1 || chain.calendar.pairs().is_empty() || cfg.max_cal_refinements == 0 {
             return None;
@@ -235,7 +233,7 @@ impl CalendarLimit {
         })
     }
 
-    fn including(self, carry: &CarryCurve) -> Self {
+    fn including(self, carry: &Carry) -> Self {
         Self {
             scale: self.scale.min(CalendarPricers::scale(carry)),
             ..self
@@ -265,7 +263,7 @@ pub(super) fn propagate_bounds(bounds: &mut [(f64, f64)]) {
 }
 
 struct Accepted {
-    surface: Surface,
+    surface: Candidate,
     status: SolverStatus,
     cache: TerminalPrices,
     basis: f64,
@@ -276,11 +274,11 @@ impl Accepted {
         let ranges = listed_ranges(
             self.surface.carry(),
             listed,
-            self.surface.resolved_quote_selection(),
+            self.surface.data.as_ref().resolved_quote_selection(),
         );
         self.surface.set_listed_ranges(ranges);
         AmericanFit {
-            surface: self.surface,
+            surface: self.surface.data,
             status: self.status,
             cache: self.cache,
             passes,
@@ -296,7 +294,7 @@ pub(crate) fn fit(
     seed: AmericanSeed<'_>,
     cfg: &AmericanFitConfig,
     selection: &[ResolvedQuoteSelection],
-    anchor: Option<&Surface>,
+    anchor: Option<Anchor<'_>>,
     cash_policy: CashPolicy,
 ) -> Result<AmericanFit> {
     validate_trace(cfg.american.min_tree_steps)?;
@@ -384,10 +382,10 @@ struct SolvedDiscount {
 struct DeliverySolver<'a> {
     listed: &'a PreparedChain<'a>,
     chain: &'a PreparedChain<'a>,
-    raw: &'a CarryCurve,
+    raw: &'a Carry,
     cfg: &'a AmericanFitConfig,
     selection: &'a [ResolvedQuoteSelection],
-    anchor: Option<&'a Surface>,
+    anchor: Option<Anchor<'a>>,
     initial_bounds: &'a [(f64, f64)],
     bounds: Vec<(f64, f64)>,
     calendar_limit: Option<CalendarLimit>,
@@ -512,7 +510,7 @@ impl DeliverySolver<'_> {
     ) -> Result<(SolvedDelivery, Vec<SolvedDiscount>)> {
         let indices = group.expiries();
         let local = self.chain.delivery_block(group);
-        let initial = self.raw.delivery_block(&local, indices);
+        let initial = delivery_carry(self.raw, &local, indices);
         let select: Vec<_> = indices.iter().map(|&j| self.selection[j]).collect();
         let limits: Vec<(f64, f64)> = indices.iter().map(|&j| self.bounds[j]).collect();
         let probe = Probe::fit(
@@ -589,7 +587,7 @@ impl DeliverySolver<'_> {
                 let group = self.chain.calendar.group(delivery.group);
                 let local = self.listed.delivery_block(group);
                 let check = check_american_calendar(
-                    &delivery.fit.surface,
+                    delivery.fit.surface.pricing(),
                     Some(&local),
                     tolerance,
                     Some(&mut delivery.fit.cache),
@@ -632,7 +630,7 @@ impl DeliverySolver<'_> {
                 slices[j] = Some(slice);
             }
         }
-        let carry = self.raw.trial(self.chain, self.raw.s0, f, d, vec![])?;
+        let carry = trial_carry(self.raw, self.chain, self.raw.s0, f, d, vec![])?;
         let slices = slices
             .into_iter()
             .map(|s| {
@@ -641,7 +639,7 @@ impl DeliverySolver<'_> {
                 })
             })
             .collect::<Result<Vec<_>>>()?;
-        let mut surface = Surface::new(
+        let mut surface = Candidate::new(
             SplineSolution { slices },
             carry,
             self.chain.spec,
@@ -652,16 +650,27 @@ impl DeliverySolver<'_> {
         let ranges = listed_ranges(
             surface.carry(),
             self.listed,
-            surface.resolved_quote_selection(),
+            surface.data.as_ref().resolved_quote_selection(),
         );
         surface.set_listed_ranges(ranges);
         Ok(AmericanFit {
-            surface,
+            surface: surface.data,
             status,
             cache,
             passes,
         })
     }
+}
+
+pub(crate) fn trial_carry(
+    carry: &Carry,
+    chain: &PreparedChain<'_>,
+    spot: f64,
+    f: Vec<f64>,
+    d: Vec<f64>,
+    steps: Vec<f64>,
+) -> Result<Carry> {
+    trial_curve(carry, chain, spot, f, d, steps, Publication::Threshold)
 }
 
 // Measure an expiry's discount-rate Fisher information strictly from strike spans
@@ -705,7 +714,7 @@ fn expiry_rate_info(chain: &PreparedChain<'_>, j: usize, raw_d: f64) -> f64 {
 struct BlockOptions<'a> {
     fixed_curve_shift: Option<f64>,
     calendar_limit: Option<CalendarLimit>,
-    anchor: Option<&'a Surface>,
+    anchor: Option<Anchor<'a>>,
 }
 
 struct FuturesBlock<'a> {
@@ -715,7 +724,7 @@ struct FuturesBlock<'a> {
     bounds: Vec<(f64, f64)>,
     options: BlockOptions<'a>,
     selected: Vec<bool>,
-    pilot: Surface,
+    pilot: Candidate,
     standalone_smoothing: Option<Smoothing>,
     reliability: Vec<f64>,
 }
@@ -737,7 +746,7 @@ impl<'a> FuturesBlock<'a> {
             &mut bounds,
         );
         let selected = selected_rows(chain, &probe.carry.f, cfg.quote_selection);
-        let pilot = Surface::new(
+        let pilot = Candidate::new(
             probe.solution(),
             probe.carry.clone(),
             chain.spec,
@@ -771,8 +780,8 @@ impl<'a> FuturesBlock<'a> {
         })
     }
 
-    fn make_surface(&self, solution: SplineSolution, carry: CarryCurve) -> Surface {
-        Surface::new(
+    fn make_surface(&self, solution: SplineSolution, carry: Carry) -> Candidate {
+        Candidate::new(
             solution,
             carry,
             self.probe.chain.spec,
@@ -930,7 +939,7 @@ impl Trial {
 
     fn verify(
         step: &Step<'_>,
-        (surface, status, mut cache): (Surface, SolverStatus, TerminalPrices),
+        (surface, status, mut cache): (Candidate, SolverStatus, TerminalPrices),
     ) -> Result<Self> {
         let (change, residual) = step.verify(&surface, &mut cache)?;
         let (predicted, gradient) = (step.model.predicted, step.model.gradient);
@@ -966,7 +975,7 @@ impl Trial {
     fn accelerate(
         &mut self,
         step: &Step<'_>,
-        make: &impl Fn(SplineSolution, CarryCurve) -> Surface,
+        make: &impl Fn(SplineSolution, Carry) -> Candidate,
         outer: Option<f64>,
     ) {
         let slope = step.model.slope;
@@ -1036,7 +1045,7 @@ impl Trial {
     fn bracket(
         &mut self,
         step: &Step<'_>,
-        make: &impl Fn(SplineSolution, CarryCurve) -> Surface,
+        make: &impl Fn(SplineSolution, Carry) -> Candidate,
         tol: f64,
         n: f64,
     ) -> bool {
@@ -1150,9 +1159,9 @@ impl Trust {
 
     fn center<'a>(
         &'a self,
-        initial: &'a Surface,
+        initial: &'a Candidate,
         basis: f64,
-    ) -> (&'a Surface, f64, Option<&'a Tangents>) {
+    ) -> (&'a Candidate, f64, Option<&'a Tangents>) {
         match &self.accepted {
             Some(a) => (&a.fit.surface, a.fit.basis, Some(&a.tangents)),
             None => (initial, basis, None),
@@ -1230,99 +1239,92 @@ impl Trust {
     }
 }
 
-impl CarryCurve {
-    pub(crate) fn delivery_block(&self, local: &PreparedChain<'_>, indices: &[usize]) -> Self {
-        let select = |values: &[f64]| indices.iter().map(|&j| values[j]).collect();
-        ForwardCurve {
-            spec: self.spec,
-            calendar: local.calendar.clone(),
-            expiries: indices.iter().map(|&j| self.expiries[j].clone()).collect(),
-            times: select(&self.times),
-            forwards: select(&self.f),
-            sources: indices.iter().map(|&j| self.sources()[j]).collect(),
-        }
-        .linear(
-            indices
-                .iter()
-                .map(|&j| self.deliveries()[j].clone())
-                .collect(),
-            select(&self.d),
-            select(&self.a),
-            self.s0,
-            None,
-        )
+fn delivery_carry(carry: &Carry, local: &PreparedChain<'_>, indices: &[usize]) -> Carry {
+    let select = |values: &[f64]| indices.iter().map(|&j| values[j]).collect();
+    ForwardCurve {
+        spec: carry.spec,
+        calendar: local.calendar.clone(),
+        expiries: indices.iter().map(|&j| carry.expiries[j].clone()).collect(),
+        times: select(&carry.times),
+        forwards: select(&carry.f),
+        sources: indices.iter().map(|&j| carry.sources()[j]).collect(),
     }
-
-    pub(crate) fn trial(
-        &self,
-        chain: &PreparedChain<'_>,
-        spot: f64,
-        f: Vec<f64>,
-        d: Vec<f64>,
-        steps: Vec<f64>,
-    ) -> Result<Self> {
-        self.trial_curve(chain, spot, f, d, steps, Publication::Threshold)
-    }
-
-    pub(crate) fn trial_published(
-        &self,
-        chain: &PreparedChain<'_>,
-        spot: f64,
-        f: Vec<f64>,
-        d: Vec<f64>,
-        published_steps: Vec<f64>,
-    ) -> Result<Self> {
-        self.trial_curve(chain, spot, f, d, published_steps, Publication::Frozen)
-    }
-
-    fn try_dividend_pv_steps(&self) -> Result<&[f64]> {
-        self.dividend_pv_steps().ok_or_else(|| {
-            exn::Exn::new(UnfoldError::invalid_input("missing spot dividend schedule"))
-        })
-    }
-
-    fn trial_curve(
-        &self,
-        chain: &PreparedChain<'_>,
-        spot: f64,
-        f: Vec<f64>,
-        d: Vec<f64>,
-        steps: Vec<f64>,
-        publication: Publication,
-    ) -> Result<Self> {
-        let n = self.times.len();
-        if f.len() != n || d.len() != n || chain.expiries.len() != n {
-            exn::bail!(UnfoldError::invalid_input(
-                "trial carry expiry count mismatch"
-            ));
-        }
-        let prepaid = f.iter().zip(&d).map(|(f, d)| f * d).collect();
-        linear_curve(
-            chain,
-            self.times.clone(),
-            self.expiries.clone(),
-            LinearCarry {
-                spot,
-                prepaid,
-                discounts: d,
-                dividend_steps: steps,
-            },
-            f,
-            self.sources().to_vec(),
-            publication,
-        )
-    }
+    .linear(
+        indices
+            .iter()
+            .map(|&j| carry.deliveries()[j].clone())
+            .collect(),
+        select(&carry.d),
+        select(&carry.a),
+        carry.s0,
+        None,
+    )
 }
 
-impl DividendSchedule {
-    // Damping uses the continuous solver coordinates. Verification must
-    // also catch whole events entering or leaving the pricing schedule.
-    pub(crate) fn changes(&self, old: &Self, j: usize) -> [f64; 2] {
-        [
-            self.cumulative[j] - old.cumulative[j],
-            self.published[j] - old.published[j],
-        ]
+fn trial_published(
+    carry: &Carry,
+    chain: &PreparedChain<'_>,
+    spot: f64,
+    f: Vec<f64>,
+    d: Vec<f64>,
+    published_steps: Vec<f64>,
+) -> Result<Carry> {
+    trial_curve(
+        carry,
+        chain,
+        spot,
+        f,
+        d,
+        published_steps,
+        Publication::Frozen,
+    )
+}
+
+fn try_dividend_pv_steps(carry: &Carry) -> Result<&[f64]> {
+    carry
+        .dividend_pv_steps()
+        .ok_or_else(|| exn::Exn::new(UnfoldError::invalid_input("missing spot dividend schedule")))
+}
+
+fn trial_curve(
+    carry: &Carry,
+    chain: &PreparedChain<'_>,
+    spot: f64,
+    f: Vec<f64>,
+    d: Vec<f64>,
+    steps: Vec<f64>,
+    publication: Publication,
+) -> Result<Carry> {
+    let n = carry.times.len();
+    if f.len() != n || d.len() != n || chain.expiries.len() != n {
+        exn::bail!(UnfoldError::invalid_input(
+            "trial carry expiry count mismatch"
+        ));
     }
+    let prepaid = f.iter().zip(&d).map(|(f, d)| f * d).collect();
+    linear_curve(
+        chain,
+        carry.times.clone(),
+        carry.expiries.clone(),
+        LinearCarry {
+            spot,
+            prepaid,
+            discounts: d,
+            dividend_steps: steps,
+        },
+        f,
+        carry.sources().to_vec(),
+        publication,
+    )
+}
+
+// Damping uses the continuous solver coordinates. Verification must
+// also catch whole events entering or leaving the pricing schedule.
+fn dividend_changes(schedule: &DividendSchedule, old: &DividendSchedule, j: usize) -> [f64; 2] {
+    [
+        schedule.cumulative[j] - old.cumulative[j],
+        schedule.published[j] - old.published[j],
+    ]
 }
 
 #[cfg(test)]

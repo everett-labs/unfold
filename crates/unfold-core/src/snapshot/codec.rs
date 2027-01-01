@@ -14,7 +14,7 @@
 
 //! Versioned [`SurfaceSnapshot`] wire format and export. Deserialization checks
 //! wire syntax and domain types such as [`ContractSpec`] without reconstructing
-//! or validating a [`Surface`].
+//! or validating a [`Surface`](crate::Surface).
 
 use std::alloc::Layout;
 use std::collections::BTreeSet;
@@ -27,30 +27,92 @@ use serde::Serializer;
 use serde::de::Error as DeError;
 use serde::ser::Error;
 
-use crate::ir::carry::CarryCurve;
 use crate::ir::carry::CarrySource;
+use crate::ir::chain::MAX_EXPIRIES;
+use crate::ir::chain::same_maturity;
+use crate::ir::chain::serialize_finite;
 use crate::ir::contract::ContractSpec;
 use crate::ir::contract::ExerciseStyle;
 use crate::ir::contract::PremiumStyle;
 use crate::ir::contract::ResolvedQuoteSelection as SnapshotQuoteSelection;
 use crate::ir::contract::SettlementKind;
 use crate::ir::contract::UnderlyingKind;
-use crate::ir::input::MAX_EXPIRIES;
-use crate::ir::input::same_maturity;
-use crate::ir::input::serialize_finite;
 use crate::ir::spline::CallSpline;
 use crate::ir::spline::ExpirySpline;
 use crate::ir::spline::SplineSolution;
-use crate::ir::spline::resolve_density;
 use crate::ir::spline::valid_width;
+use crate::ir::surface::FittedSurface;
+use crate::ir::surface::SurfaceRef;
 use crate::pricing::american::validate_tree_steps;
-use crate::pricing::surface::Surface;
 use crate::snapshot::carry::SnapshotExpiry;
-use crate::support::error::Exn;
+use crate::snapshot::carry::restore_carry;
 use crate::support::error::Result;
 use crate::support::error::UnfoldError;
 use crate::support::error::non_negative;
 use crate::support::error::positive;
+
+pub(crate) fn export(surface: SurfaceRef<'_>, min_tree_steps: usize) -> SurfaceSnapshot {
+    let carry = surface.carry();
+    let linear = !surface.spec().is_inverse();
+    let expiries = surface
+        .slices()
+        .iter()
+        .enumerate()
+        .map(|(j, slice)| {
+            let curve = &slice.curve;
+            let (left_tail_alpha, right_tail_lambda) = curve.tails();
+            ExpirySnapshot {
+                maturity: carry.times[j],
+                label: carry.labels()[j].clone(),
+                delivery: carry.deliveries()[j].clone(),
+                quote_selection: surface.resolved_quote_selection()[j],
+                forward: carry.f[j],
+                // Margin contracts also price with the actual solver values.
+                prepaid_forward: linear.then(|| carry.a[j]),
+                discount_factor: linear.then(|| carry.d[j]),
+                dividend_pv_step: carry.dividend_pv_steps().map(|steps| steps[j]),
+                dividend_ex_time: carry.dividend_ex_time(j),
+                carry_source: carry.sources()[j].into(),
+                width: slice.width,
+                quoted_strike_range: slice.quoted_strike_range,
+                breakpoints: curve.breaks().to_vec(),
+                left_tail_alpha,
+                right_tail_lambda,
+                left_tail_put: curve.put,
+                controls: curve.controls().to_vec(),
+            }
+        })
+        .collect();
+    SurfaceSnapshot {
+        version: SurfaceSnapshot::SCHEMA_VERSION,
+        spec: surface.spec(),
+        spot: carry.spot(),
+        default_min_tree_steps: min_tree_steps as u64,
+        solver_tol: surface.solver_tol(),
+        expiries,
+    }
+}
+
+pub(crate) fn restore(snapshot: SurfaceSnapshot) -> Result<(FittedSurface, usize)> {
+    let steps = snapshot.validate_header()?;
+    let spec = snapshot.spec;
+    let expiries = snapshot.expiries;
+    let carry_rows = expiries
+        .iter()
+        .map(|e| e.carry_snapshot(spec, snapshot.spot))
+        .collect::<Result<Vec<_>>>()?;
+    let carry = restore_carry(spec, snapshot.spot, &carry_rows)?;
+    let selection = expiries.iter().map(|e| e.quote_selection).collect();
+    let slices = expiries
+        .into_iter()
+        .map(ExpirySnapshot::into_spline)
+        .collect::<Result<_>>()?;
+    let spline = SplineSolution { slices };
+    Ok((
+        FittedSurface::new(spline, carry, spec, selection, snapshot.solver_tol),
+        steps,
+    ))
+}
 
 // ContractSpec already serializes all four fields. Only chain inputs may omit a style.
 fn deserialize_spec<'de, D: serde::Deserializer<'de>>(
@@ -76,7 +138,7 @@ fn deserialize_spec<'de, D: serde::Deserializer<'de>>(
 
 /// Versioned fitted surface without derived values or query caches.
 /// Deserialization checks syntax and domain types such as [`ContractSpec`],
-/// without reconstructing or validating a [`Surface`].
+/// without reconstructing or validating a [`Surface`](crate::Surface).
 ///
 /// Schema v1 stores `version`, contract `spec`, optional `spot`, the American
 /// pricing floor `default_min_tree_steps`, normalized price tolerance `solver_tol`
@@ -97,8 +159,8 @@ fn deserialize_spec<'de, D: serde::Deserializer<'de>>(
 /// interval may widen with maturity and neither tail parameter may increase.
 ///
 /// Enable `serde_json`'s `float_roundtrip` feature for exact decimal round trips.
-/// [`Surface::from_snapshot`] requires `default_min_tree_steps` in `2..=4096`.
-/// Rust and Python support full `u64` counts for `parity_pairs`. For JavaScript
+/// [`Surface::from_snapshot`](crate::Surface::from_snapshot) requires `default_min_tree_steps` in
+/// `2..=4096`. Rust and Python support full `u64` counts for `parity_pairs`. For JavaScript
 /// JSON numbers keep it in `0..=2^53 - 1`. On 32-bit Wasm it must fit in a `u32`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -293,50 +355,6 @@ impl ExpirySnapshot {
     }
 }
 
-impl From<&Surface> for SurfaceSnapshot {
-    fn from(surface: &Surface) -> Self {
-        let carry = surface.carry();
-        let linear = !surface.spec().is_inverse();
-        let expiries = surface
-            .slices()
-            .iter()
-            .enumerate()
-            .map(|(j, slice)| {
-                let curve = &slice.curve;
-                let (left_tail_alpha, right_tail_lambda) = curve.tails();
-                ExpirySnapshot {
-                    maturity: carry.times[j],
-                    label: carry.labels()[j].clone(),
-                    delivery: carry.deliveries()[j].clone(),
-                    quote_selection: surface.resolved_quote_selection()[j],
-                    forward: carry.f[j],
-                    // Margin contracts also price with the actual solver values.
-                    prepaid_forward: linear.then(|| carry.a[j]),
-                    discount_factor: linear.then(|| carry.d[j]),
-                    dividend_pv_step: carry.dividend_pv_steps().map(|steps| steps[j]),
-                    dividend_ex_time: carry.dividend_ex_time(j),
-                    carry_source: carry.sources()[j].into(),
-                    width: slice.width,
-                    quoted_strike_range: slice.quoted_strike_range,
-                    breakpoints: curve.breaks().to_vec(),
-                    left_tail_alpha,
-                    right_tail_lambda,
-                    left_tail_put: curve.put,
-                    controls: curve.controls().to_vec(),
-                }
-            })
-            .collect();
-        Self {
-            version: Self::SCHEMA_VERSION,
-            spec: surface.spec(),
-            spot: carry.spot(),
-            default_min_tree_steps: surface.default_min_tree_steps as u64,
-            solver_tol: surface.solver_tol(),
-            expiries,
-        }
-    }
-}
-
 impl SurfaceSnapshot {
     /// Current wire format version.
     pub const SCHEMA_VERSION: u32 = 1;
@@ -391,133 +409,15 @@ impl SurfaceSnapshot {
     }
 }
 
-impl TryFrom<SurfaceSnapshot> for Surface {
-    type Error = Exn<UnfoldError>;
-    fn try_from(snapshot: SurfaceSnapshot) -> Result<Self> {
-        let steps = snapshot.validate_header()?;
-        let spec = snapshot.spec;
-        let expiries = snapshot.expiries;
-        let carry_rows = expiries
-            .iter()
-            .map(|e| e.carry_snapshot(spec, snapshot.spot))
-            .collect::<Result<Vec<_>>>()?;
-        let carry = CarryCurve::from_snapshot(spec, snapshot.spot, &carry_rows)?;
-        let selection = expiries.iter().map(|e| e.quote_selection).collect();
-        let slices = expiries
-            .into_iter()
-            .map(ExpirySnapshot::into_spline)
-            .collect::<Result<_>>()?;
-        let spline = SplineSolution { slices };
-        let mut surface = Self::new(spline, carry, spec, selection, steps, snapshot.solver_tol);
-        surface.refine_exercise = spec.is_american();
-        surface.validate_curves()?;
-        surface.validate_delivery_clocks_and_tails()?;
-        Ok(surface)
-    }
-}
-
-impl Surface {
-    /// Export fitted values without serializing caches.
-    pub fn to_snapshot(&self) -> SurfaceSnapshot {
-        self.into()
-    }
-
-    /// Restore a supported, consistent snapshot without refitting.
-    /// Restoration enforces a minimum curve safety standard. Surfaces that fail
-    /// shape audits may not be restorable.
-    /// Returns [`InvalidInput`](crate::ErrorKind::InvalidInput) for unsupported
-    /// versions or inconsistent data. This does not run a calendar or American audit.
-    pub fn from_snapshot(snapshot: SurfaceSnapshot) -> Result<Self> {
-        snapshot.try_into()
-    }
-
-    fn validate_curves(&self) -> Result<()> {
-        // Reject disconnected or economically unusable curves, leaving tighter
-        // tolerances and cross-expiry comparisons to audit_surface.
-        // Each derivative divides by another knot spacing and amplifies rounding.
-        const PRICE_JOIN: f64 = 1e-6;
-        const SLOPE_JOIN: f64 = 1e-5;
-        const DENSITY_JOIN: f64 = 1e-4;
-        const SLOPE_SLACK: f64 = 1e-2;
-        for (j, expiry) in self.expiries().enumerate() {
-            let curve = self.curve(j);
-            let m = curve.measure();
-            let forward = expiry.forward();
-            let distribution = expiry.distribution();
-            let representable = |u: f64| {
-                let strike = u * forward;
-                strike > 0.
-                    && strike.is_finite()
-                    && (curve.density(u) / forward).is_finite()
-                    && (distribution.normalized().density(u) / forward).is_finite()
-            };
-            if !m.all_finite
-                || m.unbounded_negative_left_tail
-                || self.resolve_zero(m.min_premium) < 0.
-                || resolve_density(m.min_density) < 0.
-                || m.join_price_error > PRICE_JOIN
-                || m.join_slope_error > SLOPE_JOIN
-                || m.join_density_error > DENSITY_JOIN
-                || m.min_slope < -1. - SLOPE_SLACK
-                || m.max_slope > SLOPE_SLACK
-                || !(0.9..=1.1).contains(&m.mass)
-                || !(0.5..=1.5).contains(&m.mean)
-                || !forward.recip().is_finite()
-                || !representable(1.)
-                || !curve.breaks().iter().copied().all(representable)
-                || !expiry
-                    .checked_total_mass()
-                    .is_ok_and(|v| v.is_finite() && v > 0.)
-                // The smallest quantile can be finite only in log units.
-                || distribution.log_returns().quantile(f64::from_bits(1)).is_none()
-                || distribution.quantile(1. - f64::EPSILON / 2.).is_none()
-            {
-                bail!(UnfoldError::invalid_input("unsafe curve").with_expiry_indices(vec![j]));
-            }
-        }
-        Ok(())
-    }
-
-    fn validate_delivery_clocks_and_tails(&self) -> Result<()> {
-        let selection = self.resolved_quote_selection();
-        for pair in self.carry().calendar.pairs() {
-            let (i, j) = (pair.earlier(), pair.later());
-            if selection[i] != selection[j] || !self.curve(i).nests_within(self.curve(j)) {
-                bail!(
-                    UnfoldError::invalid_input("inconsistent delivery").with_expiry_indices([i, j])
-                );
-            }
-        }
-        for group in self.carry().calendar.groups() {
-            let indices = group.expiries();
-            let clock = self.increasing_atm_variances(indices.iter().copied());
-            if !clock.iter().all(|v| v.is_finite())
-                || !clock.windows(2).all(|p| p[0] < p[1])
-                || (indices.len() > 1 && self.variance_clock(indices, &clock).is_none())
-            {
-                bail!(UnfoldError::invalid_input("invalid variance clock"));
-            }
-        }
-        if self.spec().is_american() {
-            for group in self.carry().calendar.groups() {
-                let clock = self.tree_clock_for(group.id());
-                if !clock.variances.iter().all(|v| v.is_finite())
-                    || !clock.variances.windows(2).all(|p| p[0] < p[1])
-                {
-                    bail!(UnfoldError::invalid_input("invalid tree variance clock"));
-                }
-            }
-        }
-        Ok(())
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use approx::assert_relative_eq;
 
     use super::*;
     use crate::ExerciseStyle::American;
+    use crate::Surface;
+    use crate::pricing::american::tree_schedule;
+    use crate::query::carry::interpolate;
     use crate::support::testing::load_fixture;
 
     #[test]
@@ -542,9 +442,8 @@ mod tests {
                         public_forward_weight: None,
                     },
                 });
-            let curve =
-                CarryCurve::from_snapshot(ContractSpec::linear_spot(American), Some(100.), &rows)?;
-            let tree = curve.tree_schedule(&times);
+            let curve = restore_carry(ContractSpec::linear_spot(American), Some(100.), &rows)?;
+            let tree = tree_schedule(&curve, &times);
             let events = curve.dividends().unwrap();
             assert_eq!(events.len(), 2);
             for (event, (time, pv)) in events.iter().zip([(0.5, 10.), (3.5, 5.)]) {
@@ -556,7 +455,7 @@ mod tests {
                 );
             }
             for t in [0.5, 1., 1.5, 3., 3.5, 4.] {
-                let d = curve.interpolate(t)?.discount_factor.unwrap();
+                let d = interpolate(&curve, t)?.discount_factor.unwrap();
                 assert_relative_eq!(d, discount(t), epsilon = 0., max_relative = 1e-12);
                 assert_relative_eq!(
                     tree.discount(t),

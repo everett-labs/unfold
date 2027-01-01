@@ -34,24 +34,22 @@ use crate::support::error::SolverStatus;
 use crate::support::error::UnfoldError;
 use crate::support::numerics::median;
 
-impl SolverStatus {
-    pub(crate) fn checked(
-        stage: &str,
-        status: ClarabelStatus,
-        iterations: u32,
-        solution: &[f64],
-    ) -> Result<Self> {
-        if solution.iter().all(|v| v.is_finite()) {
-            match status {
-                ClarabelStatus::Solved => return Ok(Self::Solved),
-                ClarabelStatus::AlmostSolved => return Ok(Self::AlmostSolved),
-                _ => {}
-            }
+fn checked_status(
+    stage: &str,
+    status: ClarabelStatus,
+    iterations: u32,
+    solution: &[f64],
+) -> Result<SolverStatus> {
+    if solution.iter().all(|v| v.is_finite()) {
+        match status {
+            ClarabelStatus::Solved => return Ok(SolverStatus::Solved),
+            ClarabelStatus::AlmostSolved => return Ok(SolverStatus::AlmostSolved),
+            _ => {}
         }
-        bail!(UnfoldError::solver_failure(format!(
-            "{stage} solver failed (status={status:?}, iterations={iterations})"
-        )))
     }
+    bail!(UnfoldError::solver_failure(format!(
+        "{stage} solver failed (status={status:?}, iterations={iterations})"
+    )))
 }
 
 /// Collect each cone's rows independently so callers can add constraints in any order.
@@ -117,7 +115,7 @@ impl Program {
             .or_raise(|| UnfoldError::solver_failure(format!("{stage} initialization failed")))?;
         solver.solve();
         let solution = solver.solution;
-        SolverStatus::checked(stage, solution.status, solution.iterations, &solution.x)?;
+        checked_status(stage, solution.status, solution.iterations, &solution.x)?;
         Ok(solution.x)
     }
 }
@@ -190,13 +188,14 @@ mod tests {
     use crate::parity::CarryConfig;
     use crate::parity::estimate;
     use crate::parity::pairs;
+    use crate::parity::qp::checked_status;
     use crate::parity::qp::minimax_conflict;
     use crate::support::error::SolverStatus;
 
     #[test]
     fn solver_status_requires_convergence_and_finite_values() {
         let checked =
-            |status, x: &[f64]| SolverStatus::checked("test", status, 1, x).map_err(|e| e.kind());
+            |status, x: &[f64]| checked_status("test", status, 1, x).map_err(|e| e.kind());
         let failure = Err(ErrorKind::SolverFailure);
         for (status, expected) in [
             (ClarabelStatus::Solved, SolverStatus::Solved),

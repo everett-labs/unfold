@@ -25,6 +25,7 @@ use crate::Quote;
 use crate::QuoteSelection::All;
 use crate::QuoteSelection::OtmOnly;
 use crate::parity::estimate;
+use crate::query::carry::interpolate;
 use crate::support::testing::american_spot_chain_at_rate;
 
 fn input(style: crate::PremiumStyle, tick: f64, quotes: Vec<Quote>) -> OptionChain {
@@ -225,7 +226,7 @@ fn only_a_tradable_pair_admits_the_itm_ask_for_otm_screening() -> Result<()> {
             ..
         } = screen_american(&chain, &carry_cfg, OtmOnly)?;
         assert_eq!(book.rows[2].bid.unwrap().value(), 5.);
-        assert_eq!(carry.interpolate(1.)?, unscreened.interpolate(1.)?);
+        assert_eq!(interpolate(&carry, 1.)?, interpolate(&unscreened, 1.)?);
     }
     Ok(())
 }

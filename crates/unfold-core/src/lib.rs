@@ -143,6 +143,9 @@ mod snapshot;
 // Layer 4: top-level orchestration
 mod engine;
 
+// Layer 5: public handles and entry points
+mod api;
+
 /// Settings for individual stages of a fit.
 ///
 /// To change a single setting, start with [`FitConfig::default()`](crate::FitConfig)
@@ -168,21 +171,27 @@ pub mod config {
     pub use crate::pricing::american::AmericanConfig;
 }
 
+pub use crate::api::CarryCurve;
+pub use crate::api::Distribution;
+pub use crate::api::Engine;
+pub use crate::api::Expiry;
+pub use crate::api::Fit;
+pub use crate::api::InterpolatedExpiry;
+pub use crate::api::Pricer;
+pub use crate::api::Surface;
+pub use crate::api::audit_surface;
+pub use crate::api::score_quotes;
+pub use crate::api::unfold;
+pub use crate::api::unfold_with;
 pub use crate::engine::CalibrationConfidence;
 pub use crate::engine::ConfidenceLevel;
 pub use crate::engine::ConfidenceReason;
 pub use crate::engine::CounterfactualSensitivity;
 pub use crate::engine::Diagnostics;
-pub use crate::engine::Engine;
-pub use crate::engine::Fit;
 pub use crate::engine::FitConfig;
 pub use crate::engine::QuoteFitMetrics;
 pub use crate::engine::SuspectStrike;
 pub use crate::engine::Timing;
-pub use crate::engine::score_quotes;
-pub use crate::engine::unfold;
-pub use crate::engine::unfold_with;
-pub use crate::ir::carry::CarryCurve;
 pub use crate::ir::carry::CarrySource;
 pub use crate::ir::carry::ImpliedDividend;
 pub use crate::ir::contract::ContractSpec;
@@ -192,34 +201,28 @@ pub use crate::ir::contract::PremiumStyle;
 pub use crate::ir::contract::QuoteSelection;
 pub use crate::ir::contract::SettlementKind;
 pub use crate::ir::contract::UnderlyingKind;
-pub use crate::ir::input::DeclaredDividend;
-pub use crate::ir::input::ExpiryQuotes;
-pub use crate::ir::input::OptionChain;
-pub use crate::ir::input::Quote;
-pub use crate::ir::input::RatePoint;
+pub use crate::prepare::DeclaredDividend;
+pub use crate::prepare::ExpiryQuotes;
+pub use crate::prepare::OptionChain;
+pub use crate::prepare::Quote;
+pub use crate::prepare::RatePoint;
 pub use crate::pricing::black::BlackGreeks;
 pub use crate::pricing::black::DeltaBasis;
-pub use crate::pricing::surface::Surface;
 pub use crate::query::audit::AmericanCalendarAudit;
 pub use crate::query::audit::AmericanCalendarWorst;
 pub use crate::query::audit::AuditReport;
 pub use crate::query::audit::CalendarAudit;
 pub use crate::query::audit::DistributionAudit;
 pub use crate::query::audit::ShapeAudit;
-pub use crate::query::audit::audit_surface;
 pub use crate::query::carry::CarryPoint;
 pub use crate::query::carry::CarryQuery;
 pub use crate::query::carry::DividendPolicy;
 pub use crate::query::expiry::DeltaPoint;
-pub use crate::query::expiry::Distribution;
 pub use crate::query::expiry::DualGreeks;
 pub use crate::query::expiry::ExpectationEstimate;
 pub use crate::query::expiry::ExpectationOptions;
-pub use crate::query::expiry::Expiry;
-pub use crate::query::expiry::InterpolatedExpiry;
 pub use crate::query::expiry::ModelFreeVariance;
 pub use crate::query::expiry::Moments;
-pub use crate::query::expiry::Pricer;
 pub use crate::query::expiry::SurfaceGreeks;
 pub use crate::query::expiry::VarianceBreakdown;
 pub use crate::snapshot::SurfaceSnapshot;

@@ -22,11 +22,12 @@ use crate::ir::contract::OptionKind::Put;
 use crate::pricing::black::BlackGreeks;
 use crate::pricing::black::DeltaBasis;
 use crate::pricing::black::GreekScale;
-use crate::pricing::surface::Surface;
-use crate::query::expiry::Expiry;
+use crate::query::cache::QuerySurface;
+use crate::query::expiry::ExpiryView;
 use crate::query::expiry::Mixture;
 use crate::query::expiry::Ratio;
 use crate::query::expiry::Source;
+use crate::query::expiry::delta::multiplier;
 use crate::support::error::Result;
 use crate::support::error::UnfoldError;
 use crate::support::error::positive;
@@ -34,14 +35,14 @@ use crate::support::numerics::scaled_product;
 
 pub(super) fn scale(
     basis: DeltaBasis,
-    surface: &Surface,
+    surface: QuerySurface<'_>,
     forward: f64,
     discount: Option<f64>,
     prepaid: Option<f64>,
     rate: Option<f64>,
     yield_rate: Option<f64>,
 ) -> Result<GreekScale> {
-    let multiplier = basis.multiplier(surface, discount, prepaid)?;
+    let multiplier = multiplier(basis, surface, discount, prepaid)?;
     let required = |name, value: Option<f64>| {
         value.filter(|v| v.is_finite()).ok_or_else(|| {
             UnfoldError::invalid_input(format!("missing or non-finite {name} for {basis:?}"))
@@ -196,7 +197,7 @@ impl StickyScale {
         Ok(sum)
     }
 
-    fn fitted(self, e: Expiry<'_>, ratio: Ratio) -> Result<SurfaceGreeks> {
+    fn fitted(self, e: ExpiryView<'_>, ratio: Ratio) -> Result<SurfaceGreeks> {
         let x = ratio.0;
         let curve = e.surface.curve(e.index);
         let grid = curve.breaks();
@@ -259,7 +260,7 @@ impl StickyScale {
     }
 }
 
-/// First and second strike derivatives of [`european_price`](super::Expiry::european_price)
+/// First and second strike derivatives of [`european_price`](crate::Expiry::european_price)
 /// in native contract premium units (`delta`: premium per strike, `gamma`: premium per
 /// strike squared — quote currency for linear contracts, underlying coin units for
 /// inverse contracts). Independent of [`DeltaBasis`].
@@ -338,7 +339,7 @@ impl StrikeScale {
         DualGreeks { delta, gamma }
     }
 
-    fn fitted(self, e: Expiry<'_>, ratio: Ratio) -> Result<DualGreeks> {
+    fn fitted(self, e: ExpiryView<'_>, ratio: Ratio) -> Result<DualGreeks> {
         let x = ratio.0;
         let curve = e.surface.curve(e.index);
         let grid = curve.breaks();

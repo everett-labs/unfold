@@ -16,21 +16,22 @@
 
 use serde::Serialize;
 
-use crate::ir::carry::CarryCurve;
+use crate::ir::carry::Carry;
+use crate::ir::carry::dividend_ratio;
 use crate::ir::carry::log_discount_between;
+use crate::ir::carry::off_midpoint_log_jump;
+use crate::ir::carry::smooth_log_ratio;
 use crate::ir::chain::DeliveryGroup;
 use crate::ir::contract::ContractSpec;
 use crate::ir::contract::PremiumStyle;
 use crate::ir::contract::SettlementKind;
 use crate::ir::contract::UnderlyingKind;
-use crate::pricing::surface::dividend_ratio;
-use crate::pricing::surface::off_midpoint_log_jump;
-use crate::pricing::surface::smooth_log_ratio;
 use crate::support::error::Result;
 use crate::support::error::UnfoldError;
 use crate::support::error::positive;
 
-/// Carry at one maturity in years. Optional values follow the columns of [`CarryCurve`].
+/// Carry at one maturity in years. Optional values follow the columns of
+/// [`CarryCurve`](crate::CarryCurve).
 #[derive(Debug, Clone, Copy, PartialEq, Serialize)]
 pub struct CarryPoint {
     pub maturity: f64,
@@ -54,7 +55,7 @@ pub enum DividendPolicy {
     DiscreteAtEstimatedTime,
 }
 
-/// Options shared by [`CarryCurve::interpolate_with`] and
+/// Options shared by [`CarryCurve::interpolate_with`](crate::CarryCurve::interpolate_with) and
 /// [`Surface::interpolate_expiry_with`](crate::Surface::interpolate_expiry_with).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct CarryQuery<'a> {
@@ -152,189 +153,194 @@ impl CarryPoint {
     }
 }
 
-impl CarryCurve {
-    /// Interpolate with smooth dividends and no explicit delivery.
-    pub fn interpolate(&self, maturity: f64) -> Result<CarryPoint> {
-        self.interpolate_with(maturity, CarryQuery::default())
-    }
+/// Interpolate with smooth dividends and no explicit delivery.
+pub(crate) fn interpolate(carry: &Carry, maturity: f64) -> Result<CarryPoint> {
+    interpolate_with(carry, maturity, CarryQuery::default())
+}
 
-    /// Interpolate log-linearly up to the last fitted maturity. Spot curves
-    /// extend back to time zero (exclusive) only when a spot price is available.
-    /// Futures queries stay within one delivery's listed range. With multiple
-    /// deliveries, specify a name unless querying an unnamed expiry exactly.
-    /// Pass `curve.maturities()[j]` directly for an exact listed-node match.
-    pub fn interpolate_with(&self, maturity: f64, query: CarryQuery<'_>) -> Result<CarryPoint> {
-        self.interpolate_in_group(maturity, query)
-            .map(|(point, _)| point)
-    }
+/// Interpolate log-linearly up to the last fitted maturity. Spot curves
+/// extend back to time zero (exclusive) only when a spot price is available.
+/// Futures queries stay within one delivery's listed range. With multiple
+/// deliveries, specify a name unless querying an unnamed expiry exactly.
+/// Pass `curve.maturities()[j]` directly for an exact listed-node match.
+pub(crate) fn interpolate_with(
+    carry: &Carry,
+    maturity: f64,
+    query: CarryQuery<'_>,
+) -> Result<CarryPoint> {
+    interpolate_in_group(carry, maturity, query).map(|(point, _)| point)
+}
 
-    pub(crate) fn interpolate_in_group(
-        &self,
-        maturity: f64,
-        query: CarryQuery<'_>,
-    ) -> Result<(CarryPoint, &DeliveryGroup)> {
-        let (target, group) = self.resolve_target(maturity, query.delivery)?;
-        let point = match target {
-            CarryTarget::Exact(j) => self.point_at(j),
-            CarryTarget::Between(interval) => match CarryStrategy::from(self.spec) {
-                CarryStrategy::LinearSpot => self.linear_spot(&interval, query.dividends),
-                CarryStrategy::InverseSpot => self.inverse_spot(&interval),
-                CarryStrategy::UpfrontFutures => self.upfront_futures(&interval),
-                CarryStrategy::FuturesMargin => self.futures_margin(&interval),
-            },
-        };
-        if !point.forward.is_finite()
-            || ![
-                point.discount_factor,
-                point.prepaid_forward,
-                point.zero_rate,
-                point.implied_yield,
-            ]
-            .into_iter()
-            .flatten()
-            .all(f64::is_finite)
-        {
-            exn::bail!(UnfoldError::invalid_input("non-finite carry point"));
+pub(crate) fn interpolate_in_group<'a>(
+    carry: &'a Carry,
+    maturity: f64,
+    query: CarryQuery<'_>,
+) -> Result<(CarryPoint, &'a DeliveryGroup)> {
+    let (target, group) = resolve_target(carry, maturity, query.delivery)?;
+    let point = match target {
+        CarryTarget::Exact(j) => point_at(carry, j),
+        CarryTarget::Between(interval) => match CarryStrategy::from(carry.spec) {
+            CarryStrategy::LinearSpot => linear_spot(carry, &interval, query.dividends),
+            CarryStrategy::InverseSpot => inverse_spot(carry, &interval),
+            CarryStrategy::UpfrontFutures => upfront_futures(carry, &interval),
+            CarryStrategy::FuturesMargin => futures_margin(carry, &interval),
+        },
+    };
+    if !point.forward.is_finite()
+        || ![
+            point.discount_factor,
+            point.prepaid_forward,
+            point.zero_rate,
+            point.implied_yield,
+        ]
+        .into_iter()
+        .flatten()
+        .all(f64::is_finite)
+    {
+        exn::bail!(UnfoldError::invalid_input("non-finite carry point"));
+    }
+    Ok((point, group))
+}
+
+pub(crate) fn point_at(carry: &Carry, j: usize) -> CarryPoint {
+    CarryPoint {
+        maturity: carry.times[j],
+        forward: carry.f[j],
+        discount_factor: carry.discount_factors().map(|d| d[j]),
+        prepaid_forward: carry.prepaid_forwards().map(|a| a[j]),
+        zero_rate: carry.zero_rates().map(|r| r[j]),
+        implied_yield: carry.implied_yields().map(|q| q[j]),
+    }
+}
+
+fn linear_spot(carry: &Carry, interval: &CarryInterval, dividends: DividendPolicy) -> CarryPoint {
+    let log_d = log_discount(carry, interval);
+    let log_a = log_prepaid_ratio(carry, interval, dividends);
+    CarryPoint {
+        maturity: interval.maturity,
+        // Rounding a subnormal discount before division can overflow the forward.
+        forward: (carry.s0.ln() + log_a - log_d).exp(),
+        discount_factor: Some(log_d.exp()),
+        prepaid_forward: Some((carry.s0.ln() + log_a).exp()),
+        zero_rate: Some(-log_d / interval.maturity),
+        implied_yield: Some(-log_a / interval.maturity),
+    }
+}
+
+fn inverse_spot(carry: &Carry, interval: &CarryInterval) -> CarryPoint {
+    let left = interval.left(&carry.f, carry.s0);
+    let forward = interval.blend(left.ln(), carry.f[interval.hi].ln()).exp();
+    CarryPoint::forward_only(interval.maturity, forward)
+}
+
+fn upfront_futures(carry: &Carry, interval: &CarryInterval) -> CarryPoint {
+    let forward = carry.f[interval.first];
+    let (discount, rate) = discount_and_rate(carry, interval);
+    CarryPoint {
+        maturity: interval.maturity,
+        forward,
+        discount_factor: Some(discount),
+        prepaid_forward: Some(discount * forward),
+        zero_rate: Some(rate),
+        implied_yield: None,
+    }
+}
+
+fn futures_margin(carry: &Carry, interval: &CarryInterval) -> CarryPoint {
+    CarryPoint::forward_only(interval.maturity, carry.f[interval.first])
+}
+
+fn discount_and_rate(carry: &Carry, interval: &CarryInterval) -> (f64, f64) {
+    interval.listed_discount_and_rate.unwrap_or_else(|| {
+        let log_d = log_discount(carry, interval);
+        (log_d.exp(), -log_d / interval.maturity)
+    })
+}
+
+fn log_discount(carry: &Carry, interval: &CarryInterval) -> f64 {
+    let left = interval.left(&carry.d, 1.0);
+    log_discount_between(left, carry.d[interval.hi], interval.weight)
+}
+
+fn log_prepaid_ratio(carry: &Carry, interval: &CarryInterval, dividends: DividendPolicy) -> f64 {
+    let left = interval.left(&carry.a, carry.s0);
+    let right = carry.a[interval.hi];
+    let smooth = smooth_log_ratio(left, right, carry.s0, interval.weight);
+    match dividends {
+        DividendPolicy::Smooth => smooth,
+        DividendPolicy::DiscreteAtEstimatedTime => {
+            let (pv, ex_time) = carry.dividends.as_ref().map_or((0.0, None), |s| {
+                (s.pv_steps[interval.hi], s.ex_times[interval.hi])
+            });
+            smooth + interval.log_dividend_adjustment(left, right, pv, ex_time)
         }
-        Ok((point, group))
+    }
+}
+
+fn resolve_target<'a>(
+    carry: &'a Carry,
+    maturity: f64,
+    delivery: Option<&str>,
+) -> Result<(CarryTarget, &'a DeliveryGroup)> {
+    positive("maturity", maturity)?;
+    let hi = carry.times.partition_point(|&t| t < maturity);
+    let &end = carry
+        .times
+        .get(hi)
+        .ok_or_else(|| UnfoldError::invalid_input("maturity exceeds the last expiry"))?;
+    let listed = (end == maturity).then_some(hi);
+    let group = query_group(carry, delivery, listed)?;
+    let first = group.first_expiry();
+    let earliest = carry.spot().map_or(carry.times[first], |_| 0.0);
+    let (_, &last) = group.slice(&carry.times).last();
+    if !(earliest..=last).contains(&maturity) {
+        exn::bail!(UnfoldError::invalid_input(format!(
+            "maturity outside fitted range for {}",
+            group.display_name()
+        )));
+    }
+    if let Some(j) = listed.filter(|&j| carry.calendar.group_of(j).id() == group.id()) {
+        return Ok((CarryTarget::Exact(j), group));
     }
 
-    pub(crate) fn point_at(&self, j: usize) -> CarryPoint {
-        CarryPoint {
-            maturity: self.times[j],
-            forward: self.f[j],
-            discount_factor: self.discount_factors().map(|d| d[j]),
-            prepaid_forward: self.prepaid_forwards().map(|a| a[j]),
-            zero_rate: self.zero_rates().map(|r| r[j]),
-            implied_yield: self.implied_yields().map(|q| q[j]),
+    let start = hi.checked_sub(1).map_or(0.0, |j| carry.times[j]);
+    let interval = CarryInterval {
+        first,
+        hi,
+        listed_discount_and_rate: listed.map(|j| (carry.d[j], carry.r[j])),
+        maturity,
+        start,
+        end,
+        midpoint: start.midpoint(end),
+        weight: (maturity - start) / (end - start),
+    };
+    Ok((CarryTarget::Between(interval), group))
+}
+
+fn query_group<'a>(
+    carry: &'a Carry,
+    delivery: Option<&str>,
+    listed: Option<usize>,
+) -> Result<&'a DeliveryGroup> {
+    let groups = carry.calendar.groups();
+    match (delivery, groups) {
+        (Some(_), _) if !carry.spec.is_futures() => {
+            exn::bail!(UnfoldError::invalid_input(
+                "spot contracts have no delivery"
+            ))
         }
-    }
-
-    fn linear_spot(&self, interval: &CarryInterval, dividends: DividendPolicy) -> CarryPoint {
-        let log_d = self.log_discount(interval);
-        let log_a = self.log_prepaid_ratio(interval, dividends);
-        CarryPoint {
-            maturity: interval.maturity,
-            // Rounding a subnormal discount before division can overflow the forward.
-            forward: (self.s0.ln() + log_a - log_d).exp(),
-            discount_factor: Some(log_d.exp()),
-            prepaid_forward: Some((self.s0.ln() + log_a).exp()),
-            zero_rate: Some(-log_d / interval.maturity),
-            implied_yield: Some(-log_a / interval.maturity),
-        }
-    }
-
-    fn inverse_spot(&self, interval: &CarryInterval) -> CarryPoint {
-        let left = interval.left(&self.f, self.s0);
-        let forward = interval.blend(left.ln(), self.f[interval.hi].ln()).exp();
-        CarryPoint::forward_only(interval.maturity, forward)
-    }
-
-    fn upfront_futures(&self, interval: &CarryInterval) -> CarryPoint {
-        let forward = self.f[interval.first];
-        let (discount, rate) = self.discount_and_rate(interval);
-        CarryPoint {
-            maturity: interval.maturity,
-            forward,
-            discount_factor: Some(discount),
-            prepaid_forward: Some(discount * forward),
-            zero_rate: Some(rate),
-            implied_yield: None,
-        }
-    }
-
-    fn futures_margin(&self, interval: &CarryInterval) -> CarryPoint {
-        CarryPoint::forward_only(interval.maturity, self.f[interval.first])
-    }
-
-    fn discount_and_rate(&self, interval: &CarryInterval) -> (f64, f64) {
-        interval.listed_discount_and_rate.unwrap_or_else(|| {
-            let log_d = self.log_discount(interval);
-            (log_d.exp(), -log_d / interval.maturity)
-        })
-    }
-
-    fn log_discount(&self, interval: &CarryInterval) -> f64 {
-        let left = interval.left(&self.d, 1.0);
-        log_discount_between(left, self.d[interval.hi], interval.weight)
-    }
-
-    fn log_prepaid_ratio(&self, interval: &CarryInterval, dividends: DividendPolicy) -> f64 {
-        let left = interval.left(&self.a, self.s0);
-        let right = self.a[interval.hi];
-        let smooth = smooth_log_ratio(left, right, self.s0, interval.weight);
-        match dividends {
-            DividendPolicy::Smooth => smooth,
-            DividendPolicy::DiscreteAtEstimatedTime => {
-                let (pv, ex_time) = self.dividends.as_ref().map_or((0.0, None), |s| {
-                    (s.pv_steps[interval.hi], s.ex_times[interval.hi])
-                });
-                smooth + interval.log_dividend_adjustment(left, right, pv, ex_time)
-            }
-        }
-    }
-
-    fn resolve_target(
-        &self,
-        maturity: f64,
-        delivery: Option<&str>,
-    ) -> Result<(CarryTarget, &DeliveryGroup)> {
-        positive("maturity", maturity)?;
-        let hi = self.times.partition_point(|&t| t < maturity);
-        let &end = self
-            .times
-            .get(hi)
-            .ok_or_else(|| UnfoldError::invalid_input("maturity exceeds the last expiry"))?;
-        let listed = (end == maturity).then_some(hi);
-        let group = self.query_group(delivery, listed)?;
-        let first = group.first_expiry();
-        let earliest = self.spot().map_or(self.times[first], |_| 0.0);
-        let (_, &last) = group.slice(&self.times).last();
-        if !(earliest..=last).contains(&maturity) {
-            exn::bail!(UnfoldError::invalid_input(format!(
-                "maturity outside fitted range for {}",
-                group.display_name()
-            )));
-        }
-        if let Some(j) = listed.filter(|&j| self.calendar.group_of(j).id() == group.id()) {
-            return Ok((CarryTarget::Exact(j), group));
-        }
-
-        let start = hi.checked_sub(1).map_or(0.0, |j| self.times[j]);
-        let interval = CarryInterval {
-            first,
-            hi,
-            listed_discount_and_rate: listed.map(|j| (self.d[j], self.r[j])),
-            maturity,
-            start,
-            end,
-            midpoint: start.midpoint(end),
-            weight: (maturity - start) / (end - start),
-        };
-        Ok((CarryTarget::Between(interval), group))
-    }
-
-    fn query_group(&self, delivery: Option<&str>, listed: Option<usize>) -> Result<&DeliveryGroup> {
-        let groups = self.calendar.groups();
-        match (delivery, groups) {
-            (Some(_), _) if !self.spec.is_futures() => {
-                exn::bail!(UnfoldError::invalid_input(
-                    "spot contracts have no delivery"
-                ))
-            }
-            (Some(name), _) => Ok(groups
-                .iter()
-                .find(|g| self.deliveries()[g.first_expiry()].as_deref() == Some(name))
-                .ok_or_else(|| UnfoldError::invalid_input(format!("unknown delivery {name:?}")))?),
-            (None, [only]) => Ok(only),
-            // Unnamed futures each form a singleton with no selectable name.
-            (None, _) => Ok(listed
-                .filter(|&j| self.deliveries()[j].is_none())
-                .map(|j| self.calendar.group_of(j))
-                .ok_or_else(|| {
-                    UnfoldError::invalid_input("multiple futures deliveries, specify delivery")
-                })?),
-        }
+        (Some(name), _) => Ok(groups
+            .iter()
+            .find(|g| carry.deliveries()[g.first_expiry()].as_deref() == Some(name))
+            .ok_or_else(|| UnfoldError::invalid_input(format!("unknown delivery {name:?}")))?),
+        (None, [only]) => Ok(only),
+        // Unnamed futures each form a singleton with no selectable name.
+        (None, _) => Ok(listed
+            .filter(|&j| carry.deliveries()[j].is_none())
+            .map(|j| carry.calendar.group_of(j))
+            .ok_or_else(|| {
+                UnfoldError::invalid_input("multiple futures deliveries, specify delivery")
+            })?),
     }
 }
 

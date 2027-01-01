@@ -19,8 +19,8 @@
 
 use crate::ir::chain::DeliveryGroup;
 use crate::ir::chain::PreparedChain;
+use crate::ir::chain::RATE_DEADBAND;
 use crate::ir::contract::ContractSpec;
-use crate::ir::input::RATE_DEADBAND;
 use crate::parity::CarryConfig;
 use crate::parity::estimate::futures_discount_prior;
 use crate::parity::pairs::ExerciseWing;

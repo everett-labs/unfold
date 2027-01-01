@@ -18,7 +18,7 @@ use std::iter;
 
 use crate::query::expiry::Coordinate;
 use crate::query::expiry::Ratio;
-use crate::query::expiry::distribution::Distribution;
+use crate::query::expiry::distribution::DistributionView;
 use crate::query::expiry::distribution::Domain;
 use crate::query::expiry::distribution::Piece;
 use crate::query::expiry::distribution::Point;
@@ -29,7 +29,7 @@ use crate::query::expiry::distribution::expectation::Weight;
 use crate::support::error::Result;
 use crate::support::error::UnfoldError;
 
-impl Distribution<'_> {
+impl DistributionView<'_> {
     pub(super) fn active_breaks(&self, breaks: &[f64]) -> Vec<f64> {
         let (low, high) = self.displayed_bounds();
         let support = low..=high;
@@ -50,7 +50,7 @@ impl Distribution<'_> {
 impl Segment<'_> {
     // Lines use the original spline coordinate. Both wings use exponential
     // decay measured from the near end of this already conditioned piece.
-    fn resolve_break(self, view: &Distribution, x: f64) -> f64 {
+    fn resolve_break(self, view: &DistributionView, x: f64) -> f64 {
         let p = self.piece;
         let log_x = || match view.coordinate {
             Coordinate::LogMoneyness => x,
@@ -97,7 +97,7 @@ impl Weight {
 impl<'a> Map<'a> {
     // Adjacent floats leave one possible sample only when the other
     // endpoint of the slice is an included bound, never a second cut.
-    pub(super) fn endpoint_sample(self, view: &Distribution) -> Option<f64> {
+    pub(super) fn endpoint_sample(self, view: &DistributionView) -> Option<f64> {
         let (low, high) = view.displayed_bounds();
         let (bound, cut) = match (self.lower_break, self.upper_break) {
             (None, Some(cut)) => (low, cut),
@@ -114,7 +114,7 @@ impl<'a> Map<'a> {
     }
 
     pub(super) fn split(
-        view: &Distribution,
+        view: &DistributionView,
         segment: Segment<'a>,
         weight: f64,
         breaks: &[f64],

@@ -19,8 +19,8 @@ use std::ops::RangeBounds;
 
 use exn::bail;
 
-use crate::query::expiry::Expiry;
-use crate::query::expiry::InterpolatedExpiry;
+use crate::query::expiry::ExpiryView;
+use crate::query::expiry::InterpolatedExpiryView;
 use crate::query::expiry::Mixture;
 use crate::query::expiry::Ratio;
 use crate::query::expiry::Source;
@@ -35,18 +35,21 @@ use crate::support::error::UnfoldError;
 
 /// Annualized model-free implied variance (continuous-strike log-contract
 /// variance) computed from the European-equivalent terminal distribution,
-/// with an optional decomposition relative to [`Expiry::quoted_strike_range`].
+/// with an optional decomposition relative to
+/// [`Expiry::quoted_strike_range`](crate::Expiry::quoted_strike_range).
 ///
 /// The resolved [`Distribution`](crate::Distribution) determines the result,
 /// including its density tolerance and probability normalization. On a consistent
 /// arbitrage-free surface this equals `(2/T) ∫ Q(K)/(D K²) dK`, where Q is the
 /// European-equivalent OTM price in quote currency and D is the discount factor.
-/// On restored snapshots with join residuals, integrating [`Expiry::european_price`]
-/// directly can give a slightly different value.
+/// On restored snapshots with join residuals, integrating
+/// [`Expiry::european_price`](crate::Expiry::european_price) directly can give a slightly different
+/// value.
 ///
 /// This measure applies to European and American spot and futures contracts,
 /// including futures-style margin. No exercise tree is built. Inverse contracts
-/// use the quote-currency forward measure, as in [`Expiry::iv`] and the distribution.
+/// use the quote-currency forward measure, as in [`Expiry::iv`](crate::Expiry::iv) and the
+/// distribution.
 #[derive(Clone, Copy, Debug, PartialEq, serde::Serialize)]
 pub struct ModelFreeVariance {
     /// Full-distribution annualized variance (decimal squared, e.g. `0.04` for 20% vol).
@@ -69,7 +72,8 @@ pub struct VarianceBreakdown {
 }
 
 impl ModelFreeVariance {
-    /// Annualized decimal volatility (e.g. `0.20` for 20%), in [`Expiry::iv`] units.
+    /// Annualized decimal volatility (e.g. `0.20` for 20%), in [`Expiry::iv`](crate::Expiry::iv)
+    /// units.
     pub fn vol(&self) -> f64 {
         self.variance.sqrt()
     }
@@ -91,61 +95,24 @@ impl ModelFreeVariance {
     }
 }
 
-impl Expiry<'_> {
-    /// Annualized [model-free implied variance](ModelFreeVariance) from the
-    /// European-equivalent terminal distribution (VIX-style continuous strikes).
-    ///
-    /// As for [`Distribution::quoted_mass`](crate::Distribution::quoted_mass), a
-    /// breakdown is available for fitted expiries with a [quoted span](Self::quoted_strike_range).
-    /// A single strike contributes zero quoted variance and gives a tail share
-    /// of one for positive full variance. If restored metadata cannot represent
-    /// the span as positive forward ratios, only full variance is returned.
-    pub fn model_free_variance(&self) -> Result<ModelFreeVariance> {
+impl ExpiryView<'_> {
+    pub(crate) fn model_free_variance(&self) -> Result<ModelFreeVariance> {
         self.distribution().source.variance(self.maturity())
     }
 
-    /// Annualized [model-free implied variance](ModelFreeVariance) contributed by
-    /// OTM strikes in `range`. Specify strikes in price units. Unbounded
-    /// endpoints extend to zero and infinity. Inclusion flags have no effect and equal bounds give
-    /// zero.
-    ///
-    /// Returns [`InvalidInput`](crate::ErrorKind::InvalidInput) for reversed,
-    /// negative or nonfinite explicit bounds, or if normalization loses a
-    /// positive endpoint or collapses distinct strikes to the same ratio.
-    pub fn model_free_variance_in(&self, range: impl RangeBounds<f64>) -> Result<f64> {
+    pub(crate) fn model_free_variance_in(&self, range: impl RangeBounds<f64>) -> Result<f64> {
         self.distribution()
             .source
             .variance_in(range, self.maturity())
     }
 }
 
-impl InterpolatedExpiry<'_> {
-    /// Annualized [model-free implied variance](ModelFreeVariance) from the
-    /// European-equivalent terminal distribution. An exact listed maturity
-    /// retains the [fitted breakdown](Expiry::model_free_variance) when available.
-    /// Blended and contracted expiries have no quoted span.
-    ///
-    /// For constant maturity, [`Surface::interpolate_expiry`](crate::Surface::interpolate_expiry)
-    /// uses the surface's ATM variance clock rather than Cboe's calendar-time
-    /// linear interpolation.
-    ///
-    /// ```
-    /// # fn example(surface: &unfold_core::Surface) -> unfold_core::Result<()> {
-    /// let vol = surface
-    ///     .interpolate_expiry(30.0 / 365.0)?
-    ///     .model_free_variance()?
-    ///     .vol();
-    /// # Ok(())
-    /// # }
-    /// ```
-    pub fn model_free_variance(&self) -> Result<ModelFreeVariance> {
+impl InterpolatedExpiryView<'_> {
+    pub(crate) fn model_free_variance(&self) -> Result<ModelFreeVariance> {
         self.source.variance(self.maturity())
     }
 
-    /// Annualized [model-free implied variance](ModelFreeVariance) restricted to
-    /// strikes in `range`. Uses the interpolated forward and the same strike
-    /// units and validation as [`Expiry::model_free_variance_in`].
-    pub fn model_free_variance_in(&self, range: impl RangeBounds<f64>) -> Result<f64> {
+    pub(crate) fn model_free_variance_in(&self, range: impl RangeBounds<f64>) -> Result<f64> {
         self.source.variance_in(range, self.maturity())
     }
 }
@@ -253,7 +220,7 @@ fn annualize(integral: f64, maturity: f64) -> Result<f64> {
     Ok(variance)
 }
 
-impl Expiry<'_> {
+impl ExpiryView<'_> {
     pub(super) fn checked_right_premium(self) -> Result<f64> {
         let curve = self.surface.curve(self.index);
         let premium = self.surface.resolve_zero(curve.right);

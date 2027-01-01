@@ -24,6 +24,7 @@ mod macros;
 mod tokens;
 mod walk;
 
+use std::collections::BTreeMap;
 use std::collections::BTreeSet;
 use std::fmt;
 use std::fs;
@@ -50,6 +51,7 @@ use crate::lint::macros::ForbiddenMacros;
 use crate::lint::tokens::normalize_ident;
 use crate::lint::walk::WalkInput;
 use crate::lint::walk::is_test_only;
+use crate::lint::walk::item_attrs;
 use crate::lint::walk::walk_file;
 
 const RULES: &[&dyn Rule] = &[
@@ -100,8 +102,18 @@ pub(super) struct FileContext<'a> {
     pub is_crate_root: bool,
     pub value_reexports: &'a BTreeSet<Vec<String>>,
     pub crate_modules: &'a BTreeSet<Vec<String>>,
+    definitions: &'a BTreeMap<String, Definitions>,
     pub root_reexports: &'a BTreeSet<String>,
     pub source: &'a str,
+}
+
+#[derive(Default)]
+struct Definitions {
+    types: BTreeSet<String>,
+    traits: BTreeSet<String>,
+    // An explicit binding shadows same-named declarations in sibling modules.
+    // Only imports from this layer may resolve to a local nominal definition.
+    bindings: BTreeMap<Vec<String>, Option<String>>,
 }
 
 struct ParsedSource {
@@ -118,6 +130,7 @@ struct CrateScan<'a> {
     crate_modules: BTreeSet<Vec<String>>,
     value_reexports: BTreeSet<Vec<String>>,
     root_reexports: BTreeSet<String>,
+    definitions: BTreeMap<String, Definitions>,
     parsed: Vec<ParsedSource>,
     errors: &'a mut Vec<String>,
 }
@@ -130,6 +143,7 @@ impl<'a> CrateScan<'a> {
             crate_modules: BTreeSet::new(),
             value_reexports: BTreeSet::new(),
             root_reexports: BTreeSet::new(),
+            definitions: BTreeMap::new(),
             parsed: Vec::new(),
             errors,
         }
@@ -180,6 +194,9 @@ impl<'a> CrateScan<'a> {
                         );
                     }
                     collect_inline_mods(&file.items, &module_path, &mut self.crate_modules);
+                    if self.crate_name == "unfold-core" {
+                        collect_definitions(&file.items, &module_path, &mut self.definitions);
+                    }
                 }
                 self.parsed.push(ParsedSource {
                     relative,
@@ -218,6 +235,7 @@ impl<'a> CrateScan<'a> {
                     module_path: entry.module_path,
                     crate_modules: &self.crate_modules,
                     value_reexports: &self.value_reexports,
+                    definitions: &self.definitions,
                     root_reexports: &self.root_reexports,
                     source: &entry.source,
                     rules,
@@ -310,6 +328,66 @@ fn collect_reexport_names(tree: &UseTree, parent: Option<&str>, exports: &mut BT
     }
 }
 
+// Index the entire layer before checking any impl. An alias introduces no nominal type.
+fn collect_definitions(
+    items: &[Item],
+    path: &[String],
+    definitions: &mut BTreeMap<String, Definitions>,
+) {
+    for item in items {
+        if is_test_only(item_attrs(item)) {
+            continue;
+        }
+        if let Item::Mod(module) = item {
+            if let Some((_, children)) = &module.content {
+                let mut nested = path.to_vec();
+                nested.push(normalize_ident(&module.ident.to_string()).to_owned());
+                collect_definitions(children, &nested, definitions);
+            }
+            continue;
+        }
+        let Some(top) = path.first() else { continue };
+        let defs = definitions.entry(top.clone()).or_default();
+        let (set, ident) = match item {
+            Item::Struct(s) => (&mut defs.types, &s.ident),
+            Item::Enum(e) => (&mut defs.types, &e.ident),
+            Item::Union(u) => (&mut defs.types, &u.ident),
+            Item::Trait(t) => (&mut defs.traits, &t.ident),
+            Item::Type(alias) => {
+                let mut key = path.to_vec();
+                key.push(normalize_ident(&alias.ident.to_string()).to_owned());
+                defs.bindings.insert(key, None);
+                continue;
+            }
+            Item::Use(import) => {
+                collect_bindings(import, path, defs);
+                continue;
+            }
+            _ => continue,
+        };
+        set.insert(normalize_ident(&ident.to_string()).to_owned());
+    }
+}
+
+fn collect_bindings(import: &ItemUse, path: &[String], defs: &mut Definitions) {
+    let mut leaves = Vec::new();
+    flatten_use_tree(&import.tree, &mut Vec::new(), &mut leaves);
+    for leaf in leaves {
+        if leaf.is_glob || leaf.is_anonymous {
+            continue;
+        }
+        let Some(name) = leaf.segments.last() else {
+            continue;
+        };
+        let name = normalize_ident(name).to_owned();
+        let mut key = path.to_vec();
+        key.push(leaf.rename.unwrap_or_else(|| name.clone()));
+        let local = leaf.segments.first().is_some_and(|root| root == "crate")
+            && leaf.segments.get(1) == path.first();
+        defs.bindings.insert(key, local.then_some(name));
+    }
+}
+
 fn collect_inline_mods(
     items: &[Item],
     prefix: &[String],
@@ -364,6 +442,7 @@ struct UseLeaf {
     span: Span,
     is_glob: bool,
     is_anonymous: bool,
+    rename: Option<String>,
 }
 
 fn flatten_use_tree(tree: &UseTree, prefix: &mut Vec<String>, out: &mut Vec<UseLeaf>) {
@@ -383,6 +462,7 @@ fn flatten_use_tree(tree: &UseTree, prefix: &mut Vec<String>, out: &mut Vec<UseL
                 span: name.span(),
                 is_glob: false,
                 is_anonymous: false,
+                rename: None,
             });
         }
         UseTree::Rename(rename) => {
@@ -395,6 +475,7 @@ fn flatten_use_tree(tree: &UseTree, prefix: &mut Vec<String>, out: &mut Vec<UseL
                 span: rename.span(),
                 is_glob: false,
                 is_anonymous: rename.rename == "_",
+                rename: Some(normalize_ident(&rename.rename.to_string()).to_owned()),
             });
         }
         UseTree::Glob(glob) => {
@@ -403,6 +484,7 @@ fn flatten_use_tree(tree: &UseTree, prefix: &mut Vec<String>, out: &mut Vec<UseL
                 span: glob.span(),
                 is_glob: true,
                 is_anonymous: false,
+                rename: None,
             });
         }
         UseTree::Group(group) => {
@@ -420,6 +502,13 @@ trait Rule {
     fn check_items(
         &self,
         _items: &[Item],
+        _ctx: &FileContext<'_>,
+        _diagnostics: &mut Diagnostics<'_>,
+    ) {
+    }
+    fn check_impl(
+        &self,
+        _item: &syn::ItemImpl,
         _ctx: &FileContext<'_>,
         _diagnostics: &mut Diagnostics<'_>,
     ) {

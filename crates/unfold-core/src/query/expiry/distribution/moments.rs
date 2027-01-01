@@ -21,12 +21,12 @@ use exn::bail;
 
 use crate::query::expiry::Contraction;
 use crate::query::expiry::Coordinate;
-use crate::query::expiry::Expiry;
+use crate::query::expiry::ExpiryView;
 use crate::query::expiry::Mixture;
 use crate::query::expiry::Ratio;
 use crate::query::expiry::Source;
 use crate::query::expiry::distribution::ComponentScale;
-use crate::query::expiry::distribution::Distribution;
+use crate::query::expiry::distribution::DistributionView;
 use crate::query::expiry::distribution::Domain;
 use crate::query::expiry::distribution::Piece;
 use crate::query::expiry::distribution::Point;
@@ -54,7 +54,7 @@ pub struct Moments {
 
 impl<'a> Contraction<'a> {
     pub(in crate::query::expiry) fn new(
-        expiry: Expiry<'a>,
+        expiry: ExpiryView<'a>,
         maturity: f64,
         forward: f64,
     ) -> Result<Self> {
@@ -129,7 +129,7 @@ impl<'a> Contraction<'a> {
         Ok(x.0 * (premium / self.total))
     }
 
-    fn power_sum(expiry: Expiry<'_>, s: f64, exp: impl Fn(f64) -> f64) -> Result<(f64, f64)> {
+    fn power_sum(expiry: ExpiryView<'_>, s: f64, exp: impl Fn(f64) -> f64) -> Result<(f64, f64)> {
         let mut total = 0.;
         let mut sum = 0.;
         for piece in expiry.pieces(Ratio::ZERO, Ratio::INFINITY) {
@@ -148,9 +148,8 @@ impl<'a> Contraction<'a> {
     }
 }
 
-impl<'a> Distribution<'a> {
-    /// Expected value in the current coordinate.
-    pub fn mean(&self) -> Result<f64> {
+impl<'a> DistributionView<'a> {
+    pub(crate) fn mean(&self) -> Result<f64> {
         if let Some(mean) = self.known_mean() {
             return Ok(mean);
         }
@@ -158,8 +157,7 @@ impl<'a> Distribution<'a> {
         Ok(mean * self.scale())
     }
 
-    /// Integrate about the mean to avoid subtracting nearly equal raw moments.
-    pub fn moments(&self) -> Result<Moments> {
+    pub(crate) fn moments(&self) -> Result<Moments> {
         let (mean, mut center, total) = self.first_pass()?;
         let mean = self.known_mean().unwrap_or_else(|| mean * self.scale());
         let expectation = |center, f: fn(f64) -> f64| -> Result<f64> {
@@ -210,8 +208,7 @@ impl<'a> Distribution<'a> {
         })
     }
 
-    /// Leftmost density maximum, or None if no leftmost maximizer exists.
-    pub fn mode(&self) -> Result<Option<f64>> {
+    pub(crate) fn mode(&self) -> Result<Option<f64>> {
         match self.source {
             // Clock interpolation may round to an endpoint. Exclude the
             // inactive component before evaluating an unbounded density.
@@ -309,7 +306,7 @@ impl<'a> Distribution<'a> {
         self.includes_mode(high).then_some(high)
     }
 
-    fn mode_of(&self, expiry: Expiry<'a>, domain: Domain<'a>) -> Result<Option<f64>> {
+    fn mode_of(&self, expiry: ExpiryView<'a>, domain: Domain<'a>) -> Result<Option<f64>> {
         let (low, high) = self.support();
         // The contracted left wing is already in displayed ratios. Its
         // spline and exponential still use the original expiry's ratios.
@@ -447,7 +444,12 @@ impl<'a> Distribution<'a> {
             && self.contains(value)
     }
 
-    fn blended_mode(&self, lo: Expiry<'_>, hi: Expiry<'_>, weight: f64) -> Result<Option<f64>> {
+    fn blended_mode(
+        &self,
+        lo: ExpiryView<'_>,
+        hi: ExpiryView<'_>,
+        weight: f64,
+    ) -> Result<Option<f64>> {
         let (low, high) = self.support();
         let log = matches!(self.axis(), Axis::Log);
         if log && high.log() < lo.wing().log_end.min(hi.wing().log_end) {
@@ -500,7 +502,7 @@ impl<'a> Distribution<'a> {
                 let point = if let Some(displayed) = displayed {
                     let ratio = displayed.ratio();
                     let jacobian = if log { ratio.0 } else { 1. };
-                    let at = |piece: Piece, expiry: Expiry, scale: ModeScale, joins, height| {
+                    let at = |piece: Piece, expiry: ExpiryView, scale: ModeScale, joins, height| {
                         if piece.recheck_join(displayed, joins) {
                             scale.density(expiry.density_at(ratio), jacobian)
                         } else {
@@ -659,7 +661,7 @@ impl PowerWing {
     }
 }
 
-impl<'a> Expiry<'a> {
+impl<'a> ExpiryView<'a> {
     fn mode_joins(self) -> [Ratio; 2] {
         let grid = self.surface.curve(self.index).breaks();
         [Ratio(grid[0]), Ratio(grid[grid.len() - 1])]
@@ -682,12 +684,12 @@ impl<'a> Expiry<'a> {
 }
 
 fn overlaps<'a>(
-    lo: Expiry<'a>,
-    hi: Expiry<'a>,
+    lo: ExpiryView<'a>,
+    hi: ExpiryView<'a>,
     low: Point,
     high: Ratio,
 ) -> impl Iterator<Item = (Piece, Piece)> + 'a {
-    let pieces = |e: Expiry<'a>| {
+    let pieces = |e: ExpiryView<'a>| {
         e.wing()
             .mode_power(low)
             .into_iter()
@@ -1173,7 +1175,7 @@ impl Segment<'_> {
         }
     }
 
-    fn projection(self, view: &Distribution) -> (f64, f64) {
+    fn projection(self, view: &DistributionView) -> (f64, f64) {
         match self.domain {
             Domain::Displayed if matches!(view.axis(), Axis::Log) => (0., 1.),
             Domain::Displayed => (1., 1.),
@@ -1190,7 +1192,7 @@ impl Segment<'_> {
         }
     }
 
-    fn peak(self, view: &Distribution, s: f64, x: Ratio, last: Ratio) -> Peak {
+    fn peak(self, view: &DistributionView, s: f64, x: Ratio, last: Ratio) -> Peak {
         // A log join and a bound can share a ratio. Prefer the join when
         // included, otherwise let the bound determine attainment below.
         if let Shape::Power(k, _, log_b, _) = self.piece.shape {

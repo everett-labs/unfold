@@ -17,6 +17,7 @@
 use exn::bail;
 
 use crate::ir::chain::DeliveryCalendar;
+use crate::ir::chain::DeliveryGroup;
 use crate::ir::contract::ContractSpec;
 use crate::support::error::Result;
 use crate::support::error::UnfoldError;
@@ -203,16 +204,8 @@ impl DividendSchedule {
     }
 }
 
-/// Forward prices, discount factors and yields across fitted expiries.
-///
-/// Each column follows the ascending order
-/// of [`maturities`](Self::maturities). For example, `forwards()[i]` and `sources()[i]`
-/// describe the same expiry. A column is `None` when the contract cannot identify it.
-/// Expiries on the same futures delivery share a forward. All deliveries
-/// share the currency discount curve.
-/// Use [`Self::interpolate`] for carry between listed maturities.
 #[derive(Debug, Clone)]
-pub struct CarryCurve {
+pub(crate) struct Carry {
     pub(crate) spec: ContractSpec,
     pub(crate) expiries: Vec<Option<String>>,
     deliveries: Vec<Option<String>>,
@@ -231,27 +224,34 @@ pub struct CarryCurve {
     sources: Vec<CarrySource>,
 }
 
-impl CarryCurve {
+impl Carry {
     /// Expiry labels supplied with the quotes, ordered by maturity.
-    pub fn labels(&self) -> &[Option<String>] {
+    pub(crate) fn labels(&self) -> &[Option<String>] {
         &self.expiries
     }
 
     /// Futures delivery identifiers in maturity order. Each missing identifier
     /// denotes an independent expiry for futures. Spot entries are all `None`.
-    pub fn deliveries(&self) -> &[Option<String>] {
+    pub(crate) fn deliveries(&self) -> &[Option<String>] {
         &self.deliveries
     }
 
     /// Times to expiry in years.
-    pub fn maturities(&self) -> &[f64] {
+    pub(crate) fn maturities(&self) -> &[f64] {
         &self.times
     }
 
     /// Fitted spot for linear spot options, the supplied spot reference for
     /// inverse options, and `None` for futures.
-    pub fn spot(&self) -> Option<f64> {
+    pub(crate) fn spot(&self) -> Option<f64> {
         self.spot
+    }
+
+    pub(crate) fn shares_futures_tree(&self, group: &DeliveryGroup) -> bool {
+        self.spec.is_american()
+            && self.spec.is_futures()
+            && !self.spec.is_futures_style_margin()
+            && group.expiries().len() > 1
     }
 
     pub(crate) fn is_futures(&self) -> bool {
@@ -259,28 +259,28 @@ impl CarryCurve {
     }
 
     /// Forward prices F(T).
-    pub fn forwards(&self) -> &[f64] {
+    pub(crate) fn forwards(&self) -> &[f64] {
         &self.f
     }
 
     /// Discount factors D(T) for upfront linear contracts.
-    pub fn discount_factors(&self) -> Option<&[f64]> {
+    pub(crate) fn discount_factors(&self) -> Option<&[f64]> {
         (!self.spec.is_inverse() && !self.spec.is_futures_style_margin()).then_some(&self.d)
     }
 
     /// Prepaid forwards A(T) = D(T) F(T) for upfront linear contracts.
-    pub fn prepaid_forwards(&self) -> Option<&[f64]> {
+    pub(crate) fn prepaid_forwards(&self) -> Option<&[f64]> {
         self.discount_factors().map(|_| self.a.as_slice())
     }
 
     /// Continuously compounded zero rates -ln(D(T)) / T for upfront linear contracts.
-    pub fn zero_rates(&self) -> Option<&[f64]> {
+    pub(crate) fn zero_rates(&self) -> Option<&[f64]> {
         self.discount_factors().map(|_| self.r.as_slice())
     }
 
     /// Total implied yields -ln(A(T) / S₀) / T, including discrete dividends.
     /// Only available for linear spot options.
-    pub fn implied_yields(&self) -> Option<&[f64]> {
+    pub(crate) fn implied_yields(&self) -> Option<&[f64]> {
         (!self.spec.is_inverse() && !self.spec.is_futures()).then_some(&self.q)
     }
 
@@ -288,12 +288,12 @@ impl CarryCurve {
     /// return an empty slice if no dividends were detected. Futures and inverse
     /// options return `None`. Windows without dividends are omitted, so event
     /// indices do not correspond to [`maturities()`](Self::maturities).
-    pub fn dividends(&self) -> Option<&[ImpliedDividend]> {
+    pub(crate) fn dividends(&self) -> Option<&[ImpliedDividend]> {
         self.dividends.as_ref().map(|d| d.events.as_slice())
     }
 
     /// Origin of each forward, including any missing-data fallback.
-    pub fn sources(&self) -> &[CarrySource] {
+    pub(crate) fn sources(&self) -> &[CarrySource] {
         &self.sources
     }
 
@@ -341,7 +341,7 @@ pub(crate) struct ForwardCurve {
 }
 
 impl ForwardCurve {
-    pub(crate) fn inverse(self, spot: Option<f64>) -> CarryCurve {
+    pub(crate) fn inverse(self, spot: Option<f64>) -> Carry {
         let Self {
             expiries,
             times,
@@ -358,7 +358,7 @@ impl ForwardCurve {
             .zip(&times)
             .map(|(&forward, &t)| (s0.ln() - forward.ln()) / t.max(1e-8))
             .collect();
-        CarryCurve {
+        Carry {
             deliveries: vec![None; n],
             calendar: self.calendar,
             expiries,
@@ -384,7 +384,7 @@ impl ForwardCurve {
         prepaid: Vec<f64>,
         spot: f64,
         dividends: Option<DividendSchedule>,
-    ) -> CarryCurve {
+    ) -> Carry {
         let Self {
             spec,
             calendar,
@@ -407,7 +407,7 @@ impl ForwardCurve {
         } else {
             (forwards[0], rates.clone(), rates.clone())
         };
-        CarryCurve {
+        Carry {
             deliveries,
             calendar,
             expiries,
@@ -425,6 +425,88 @@ impl ForwardCurve {
             sources,
         }
     }
+}
+
+// Carry queries and snapshot validation share the same prepaid forward
+// on either side of an inferred dividend.
+pub(crate) fn smooth_log_ratio(left: f64, right: f64, spot: f64, weight: f64) -> f64 {
+    (1. - weight) * log_ratio(left, spot) + weight * log_ratio(right, spot)
+}
+
+pub(crate) fn dividend_ratio(left: f64, right: f64, pv: f64) -> f64 {
+    // With the same continuous yield on both halves, the pre- and post-step
+    // values have product A_lo * A_hi and difference PV. Solve for the
+    // positive pre-step value and use its ratio to the smooth midpoint.
+    let midpoint = left.sqrt() * right.sqrt();
+    let half_pv = 0.5 * pv;
+    (half_pv.hypot(midpoint) + half_pv) / midpoint
+}
+
+/// Solve `(a * z).exp_m1() - ((a - 1) * z).exp_m1() = pv / M` for `z >= 0`,
+/// where `M = exp((1 - a) ln(left) + a ln(right))` and `a in (0, 1)`.
+pub(crate) fn off_midpoint_log_jump(left: f64, right: f64, pv: f64, a: f64) -> f64 {
+    if !(a > 0.0 && a < 1.0 && [left, right, pv].iter().all(|&x| x > 0.0 && x.is_finite())) {
+        return f64::NAN;
+    }
+
+    let target = monotone_lerp(log_ratio(pv, left), log_ratio(pv, right), a).exp();
+    if !target.is_finite() || target < 0.0 {
+        return f64::NAN;
+    }
+
+    if target == 0.0 {
+        return 0.0;
+    }
+
+    let u1 = target.ln_1p() / a;
+    let mut hi = if target < 1.0 {
+        u1.min(-(-target).ln_1p())
+    } else {
+        u1
+    };
+    if !hi.is_finite() || hi <= 0.0 {
+        return f64::NAN;
+    }
+
+    let eval = |z: f64| (a * z).exp_m1() - ((a - 1.0) * z).exp_m1() - target;
+    while eval(hi) < 0.0 {
+        hi *= 2.0;
+        if !hi.is_finite() {
+            return f64::NAN;
+        }
+    }
+
+    let mut lo = 0.0_f64;
+    let mut z = lo.midpoint(hi);
+    for iter in 0..96 {
+        let val = eval(z);
+        if val == 0.0 {
+            return z;
+        }
+        if val < 0.0 {
+            lo = z;
+        } else {
+            hi = z;
+        }
+        let mid = lo.midpoint(hi);
+        if mid == lo || mid == hi {
+            return mid;
+        }
+        if iter < 32 || iter % 2 == 0 {
+            let deriv = a * (a * z).exp() + (1.0 - a) * ((a - 1.0) * z).exp();
+            let cand = z - val / deriv;
+            if cand > lo && cand < hi && cand.is_finite() {
+                if (cand - z).abs() <= 4.0 * f64::EPSILON * cand {
+                    return cand;
+                }
+                z = cand;
+                continue;
+            }
+        }
+        z = mid;
+    }
+
+    z
 }
 
 /// The total yield uses A. Adding back cumulative dividend PV gives the

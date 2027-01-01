@@ -17,7 +17,6 @@ use std::iter;
 use approx::abs_diff_eq;
 use approx::assert_abs_diff_eq;
 
-use crate::CarryCurve;
 use crate::ContractSpec;
 use crate::ExerciseStyle::American;
 use crate::ExpiryQuotes;
@@ -28,6 +27,7 @@ use crate::OptionKind::Put;
 use crate::PremiumStyle;
 use crate::PremiumStyle::FuturesStyle;
 use crate::PremiumStyle::Upfront;
+use crate::ir::carry::Carry;
 use crate::pricing::american::DeliverySchedule;
 use crate::pricing::american::ExerciseTree;
 use crate::pricing::american::TreeMarket;
@@ -42,6 +42,7 @@ use crate::pricing::american::tests::delivery_carry;
 use crate::pricing::american::tests::fixed_delivery;
 use crate::pricing::american::tests::futures_surface;
 use crate::pricing::american::tests::quoted_pair;
+use crate::pricing::american::tree_schedule;
 use crate::pricing::american::validate_trace;
 use crate::pricing::black::black_price;
 use crate::support::testing::CarryRow;
@@ -89,7 +90,7 @@ const SPOT: Case = Case {
 };
 
 fn build_tangent(
-    carry: &CarryCurve,
+    carry: &Carry,
     expiry: usize,
     clock: Option<(&[f64], &[f64])>,
     steps: usize,
@@ -229,8 +230,8 @@ fn delivery_gradients_match_fixed_clock_repricing() {
         (-0.04, 0.08, 0.0, true),
     ] {
         let surface = futures_surface(near_rate, 0.05, increment);
-        let carry = surface.carry();
-        let market = TreeMarket::new(carry, &surface);
+        let carry = surface.view().carry();
+        let market = TreeMarket::new(carry, surface.view().pricing);
         let tangent = market.tangent_for_expiry(1, 75);
         for (kind, k) in [(Call, 92.0), (Put, 108.0)] {
             let sigma = 0.37;
@@ -241,7 +242,7 @@ fn delivery_gradients_match_fixed_clock_repricing() {
             // together and each discount independently.
             let reprice = |f, discounts, vol| {
                 let bumped = delivery_carry(f, [NEAR, FAR], discounts);
-                let tree = TreeMarket::new(&bumped, &surface).for_expiry(1, 75);
+                let tree = TreeMarket::new(&bumped, surface.view().pricing).for_expiry(1, 75);
                 let premium = tree.price(kind, k, vol).premium().value();
                 (european + premium).max(tree.floor.value(kind, k))
             };
@@ -274,8 +275,8 @@ fn delivery_gradients_match_fixed_clock_repricing() {
     // exercises on that date and has no exposure to the final discount.
     let times = [NEAR, 2., 3.];
     let surface = fixed_delivery(times, [0., -0.04, 0.05], [VARIANCE; 3]);
-    let carry = surface.carry();
-    let tangent = TreeMarket::new(carry, &surface).tangent_for_expiry(2, 75);
+    let carry = surface.view().carry();
+    let tangent = TreeMarket::new(carry, surface.view().pricing).tangent_for_expiry(2, 75);
     let sigma = (VARIANCE / times[2]).sqrt();
     let european = 20.;
     for kind in [Call, Put] {
@@ -564,7 +565,7 @@ fn check_earlier(
                 r.dividend_ex_time,
             );
             let carry = carry(&bumped);
-            let schedule = DeliverySchedule::Spot(carry.tree_schedule(&times));
+            let schedule = DeliverySchedule::Spot(tree_schedule(&carry, &times));
             let tree = ExerciseTree::from_carry(&carry, expiry, &schedule, clock, steps);
             tree.price(kind, strike, sigma).american
         };
@@ -803,7 +804,7 @@ fn tangent_uses_the_same_fitted_variance_clock_as_pricing() -> crate::Result<()>
         let d = (-0.04_f64 * t).exp();
         let carry = test_carry(spec, spot, &[row(t, 100.0 / d, d, Some(0.0), None)])?;
         let times = [0.0, t];
-        let schedule = carry.tree_schedule(&times);
+        let schedule = tree_schedule(&carry, &times);
         let tree =
             ExerciseTree::from_carry(&carry, 0, &DeliverySchedule::Spot(schedule), None, 120);
         let quotes = (80..=120)
@@ -815,8 +816,8 @@ fn tangent_uses_the_same_fitted_variance_clock_as_pricing() -> crate::Result<()>
     let mut chain = OptionChain::new(spec, 0.01, expiries);
     chain.spot_ref = spot;
     let surface = unfold(&chain)?.surface;
-    assert!(surface.carry().dividends().unwrap().is_empty());
-    let market = TreeMarket::new(surface.carry(), &surface);
+    assert!(surface.view().carry().dividends().unwrap().is_empty());
+    let market = TreeMarket::new(surface.view().carry(), surface.view().pricing);
     for j in 0..3 {
         let tree = market.for_expiry(j, 12);
         let tangent = market.tangent_for_expiry(j, 12);
@@ -828,7 +829,7 @@ fn tangent_uses_the_same_fitted_variance_clock_as_pricing() -> crate::Result<()>
             assert_abs_diff_eq!(result.price, ordinary.american, epsilon = 1e-12);
         }
     }
-    let calendar = build_tangent(surface.carry(), 2, None, 12);
+    let calendar = build_tangent(surface.view().carry(), 2, None, 12);
     let iv = surface.expiry(2).unwrap().iv(110.0)?.unwrap();
     let fitted = market.for_expiry(2, 12).price(Put, 110.0, iv);
     assert!((calendar.tree().price(Put, 110.0, iv).american - fitted.american).abs() > 1e-8);
@@ -854,7 +855,7 @@ fn scaling_the_entire_variance_clock_preserves_exercise_prices() {
             row(1., 100., 0.94, Some(payment), date),
         ];
         let carry = test_carry(ContractSpec::linear_spot(American), Some(100.), &rows).unwrap();
-        let schedule = DeliverySchedule::Spot(carry.tree_schedule(&times));
+        let schedule = DeliverySchedule::Spot(tree_schedule(&carry, &times));
         let reprice = |w: &[f64]| {
             ExerciseTree::from_carry(&carry, 2, &schedule, Some((&times, w)), steps)
                 .price(kind, strike, sigma)
@@ -954,9 +955,9 @@ fn fitted_dividend_surface_matches_scalar_pricing() -> crate::Result<()> {
     let chain = load_fixture("syn_american_discrete_div");
     let surface = unfold(&chain)?.surface;
     let maturity = surface.expiry(1).unwrap().maturity();
-    let dividends = surface.carry().dividends().unwrap();
+    let dividends = surface.view().carry().dividends().unwrap();
     assert!(dividends.iter().any(|event| event.latest == maturity));
-    let market = TreeMarket::new(surface.carry(), &surface);
+    let market = TreeMarket::new(surface.view().carry(), surface.view().pricing);
     for j in [1, 4] {
         let tree = market.for_expiry(j, 12);
         let tangent = market.tangent_for_expiry(j, 12);

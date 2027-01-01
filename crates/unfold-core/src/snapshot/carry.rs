@@ -16,20 +16,20 @@
 
 use exn::bail;
 
-use crate::ir::carry::CarryCurve;
+use crate::ir::carry::Carry;
 use crate::ir::carry::CarrySource;
 use crate::ir::carry::DividendSchedule;
 use crate::ir::carry::ForwardCurve;
+use crate::ir::carry::dividend_ratio;
 use crate::ir::carry::dividend_timing;
 use crate::ir::carry::fill_missing_forwards;
+use crate::ir::carry::off_midpoint_log_jump;
+use crate::ir::carry::smooth_log_ratio;
 use crate::ir::chain::DeliveryCalendar;
+use crate::ir::chain::MIN_DIVIDEND_EX_TIME;
+use crate::ir::chain::same_maturity;
 use crate::ir::contract::ContractSpec;
 use crate::ir::contract::ResolvedQuoteSelection as SnapshotQuoteSelection;
-use crate::ir::input::MIN_DIVIDEND_EX_TIME;
-use crate::ir::input::same_maturity;
-use crate::pricing::surface::dividend_ratio;
-use crate::pricing::surface::off_midpoint_log_jump;
-use crate::pricing::surface::smooth_log_ratio;
 use crate::support::error::Result;
 use crate::support::error::UnfoldError;
 use crate::support::error::non_negative;
@@ -48,6 +48,40 @@ pub(super) struct SnapshotExpiry<'a> {
     pub dividend_pv_step: Option<f64>,
     pub dividend_ex_time: Option<f64>,
     pub source: CarrySource,
+}
+
+pub(super) fn restore_carry(
+    spec: ContractSpec,
+    spot: Option<f64>,
+    rows: &[SnapshotExpiry<'_>],
+) -> Result<Carry> {
+    if let Some(value) = spot {
+        positive("spot", value)?;
+    }
+    let entries = rows
+        .iter()
+        .enumerate()
+        .map(|(j, e)| (j, e.maturity, e.label, e.delivery));
+    let nodes = ForwardCurve {
+        spec,
+        calendar: DeliveryCalendar::from_entries(spec, entries),
+        times: rows.iter().map(|e| e.maturity).collect(),
+        expiries: rows.iter().map(|e| e.label.map(str::to_owned)).collect(),
+        forwards: rows.iter().map(|e| e.forward).collect(),
+        sources: rows.iter().map(|e| e.source).collect(),
+    };
+    let inputs = CarryInputs { nodes, rows, spot };
+    let curve = if spec.is_inverse() {
+        inputs.restore_inverse()?
+    } else if spec.is_futures() {
+        inputs.restore_futures()?
+    } else {
+        inputs.restore_spot()?
+    };
+    if !has_finite_rates(&curve) {
+        bail!(UnfoldError::invalid_input("non-finite carry rates"));
+    }
+    Ok(curve)
 }
 
 fn same_forward(actual: f64, expected: f64) -> bool {
@@ -78,52 +112,17 @@ struct CarryInputs<'a> {
     spot: Option<f64>,
 }
 
-impl CarryCurve {
-    pub(super) fn from_snapshot(
-        spec: ContractSpec,
-        spot: Option<f64>,
-        rows: &[SnapshotExpiry<'_>],
-    ) -> Result<Self> {
-        if let Some(value) = spot {
-            positive("spot", value)?;
-        }
-        let entries = rows
-            .iter()
-            .enumerate()
-            .map(|(j, e)| (j, e.maturity, e.label, e.delivery));
-        let nodes = ForwardCurve {
-            spec,
-            calendar: DeliveryCalendar::from_entries(spec, entries),
-            times: rows.iter().map(|e| e.maturity).collect(),
-            expiries: rows.iter().map(|e| e.label.map(str::to_owned)).collect(),
-            forwards: rows.iter().map(|e| e.forward).collect(),
-            sources: rows.iter().map(|e| e.source).collect(),
-        };
-        let inputs = CarryInputs { nodes, rows, spot };
-        let curve = if spec.is_inverse() {
-            inputs.restore_inverse()?
-        } else if spec.is_futures() {
-            inputs.restore_futures()?
-        } else {
-            inputs.restore_spot()?
-        };
-        if !curve.has_finite_rates() {
-            bail!(UnfoldError::invalid_input("non-finite carry rates"));
-        }
-        Ok(curve)
-    }
-
-    fn has_finite_rates(&self) -> bool {
-        self.r
-            .iter()
-            .chain(&self.q)
-            .chain(&self.q_cont)
-            .all(|x| x.is_finite())
-    }
+fn has_finite_rates(carry: &Carry) -> bool {
+    carry
+        .r
+        .iter()
+        .chain(&carry.q)
+        .chain(&carry.q_cont)
+        .all(|x| x.is_finite())
 }
 
 impl CarryInputs<'_> {
-    fn restore_inverse(self) -> Result<CarryCurve> {
+    fn restore_inverse(self) -> Result<Carry> {
         let Self { nodes, rows, spot } = self;
         // Replay the fit with only direct observations, ignoring all claimed fills.
         let mut sources = nodes.sources.clone();
@@ -153,7 +152,7 @@ impl CarryInputs<'_> {
         Ok(nodes.inverse(spot))
     }
 
-    fn restore_spot(self) -> Result<CarryCurve> {
+    fn restore_spot(self) -> Result<Carry> {
         let Self { nodes, rows, spot } = self;
         let spot = spot.ok_or_else(|| UnfoldError::invalid_input("missing spot"))?;
         let (discounts, prepaid) = linear_columns(rows)?;
@@ -193,12 +192,12 @@ impl CarryInputs<'_> {
             ex_times.push(row.dividend_ex_time);
         }
         let schedule = DividendSchedule::from_published(&nodes.times, &discounts, steps, ex_times)?;
-        schedule.validate_interpolation(&nodes.times, &discounts, &prepaid, spot)?;
+        validate_interpolation(&schedule, &nodes.times, &discounts, &prepaid, spot)?;
         let names = vec![None; rows.len()];
         Ok(nodes.linear(names, discounts, prepaid, spot, Some(schedule)))
     }
 
-    fn restore_futures(self) -> Result<CarryCurve> {
+    fn restore_futures(self) -> Result<Carry> {
         let Self { nodes, rows, spot } = self;
         if spot.is_some()
             || rows
@@ -243,61 +242,64 @@ impl CarryInputs<'_> {
     }
 }
 
-impl DividendSchedule {
-    /// Check the interpolated forward and yield on both sides of each dividend jump.
-    fn validate_interpolation(
-        &self,
-        times: &[f64],
-        discounts: &[f64],
-        prepaid: &[f64],
-        spot: f64,
-    ) -> Result<()> {
-        for (j, &pv) in self.pv_steps.iter().enumerate().filter(|&(_, pv)| *pv > 0.) {
-            let left = j.checked_sub(1).map_or(spot, |i| prepaid[i]);
-            let right = prepaid[j];
-            let start = j.checked_sub(1).map_or(0.0, |i| times[i]);
-            let midpoint = start.midpoint(times[j]);
-            let timing = dividend_timing(times, discounts, j, self.ex_times[j]);
-            // Adjacent floats have no interior query. Listed times use exact nodes.
-            if timing.weight == 0. || timing.weight == 1. {
-                continue;
-            }
-            let smooth = smooth_log_ratio(left, right, spot, timing.weight);
-            let jump = match self.ex_times[j] {
-                Some(t) if t != midpoint => off_midpoint_log_jump(left, right, pv, timing.weight),
-                _ => {
-                    let ratio = dividend_ratio(left, right, pv);
-                    positive("dividend midpoint ratio", ratio)?;
-                    2.0 * ratio.ln()
-                }
-            };
-            non_negative("dividend log jump", jump)?;
-            for exponent in [timing.weight - 1., timing.weight] {
-                let log_a = smooth + exponent * jump;
-                if !(-log_a / timing.time).is_finite() {
-                    exn::bail!(UnfoldError::invalid_input("non-finite dividend yield"));
-                }
-                let a = (spot.ln() + log_a).exp();
-                positive("dividend prepaid forward", a)?;
-                positive(
-                    "dividend forward",
-                    (spot.ln() + log_a - timing.log_discount).exp(),
-                )?;
-            }
+/// Check the interpolated forward and yield on both sides of each dividend jump.
+fn validate_interpolation(
+    schedule: &DividendSchedule,
+    times: &[f64],
+    discounts: &[f64],
+    prepaid: &[f64],
+    spot: f64,
+) -> Result<()> {
+    for (j, &pv) in schedule
+        .pv_steps
+        .iter()
+        .enumerate()
+        .filter(|&(_, pv)| *pv > 0.)
+    {
+        let left = j.checked_sub(1).map_or(spot, |i| prepaid[i]);
+        let right = prepaid[j];
+        let start = j.checked_sub(1).map_or(0.0, |i| times[i]);
+        let midpoint = start.midpoint(times[j]);
+        let timing = dividend_timing(times, discounts, j, schedule.ex_times[j]);
+        // Adjacent floats have no interior query. Listed times use exact nodes.
+        if timing.weight == 0. || timing.weight == 1. {
+            continue;
         }
-        let mut totals = self.published.iter().zip(prepaid);
-        if totals.any(|(&pv, a)| pv >= spot || !(a + pv).is_finite()) {
-            exn::bail!(UnfoldError::invalid_input("invalid dividend schedule"));
+        let smooth = smooth_log_ratio(left, right, spot, timing.weight);
+        let jump = match schedule.ex_times[j] {
+            Some(t) if t != midpoint => off_midpoint_log_jump(left, right, pv, timing.weight),
+            _ => {
+                let ratio = dividend_ratio(left, right, pv);
+                positive("dividend midpoint ratio", ratio)?;
+                2.0 * ratio.ln()
+            }
+        };
+        non_negative("dividend log jump", jump)?;
+        for exponent in [timing.weight - 1., timing.weight] {
+            let log_a = smooth + exponent * jump;
+            if !(-log_a / timing.time).is_finite() {
+                exn::bail!(UnfoldError::invalid_input("non-finite dividend yield"));
+            }
+            let a = (spot.ln() + log_a).exp();
+            positive("dividend prepaid forward", a)?;
+            positive(
+                "dividend forward",
+                (spot.ln() + log_a - timing.log_discount).exp(),
+            )?;
         }
-        Ok(())
     }
+    let mut totals = schedule.published.iter().zip(prepaid);
+    if totals.any(|(&pv, a)| pv >= spot || !(a + pv).is_finite()) {
+        exn::bail!(UnfoldError::invalid_input("invalid dividend schedule"));
+    }
+    Ok(())
 }
 
 #[cfg(test)]
 use crate::support::testing::CarryRow;
 
 #[cfg(test)]
-impl CarryCurve {
+impl Carry {
     pub(crate) fn from_test_rows(
         spec: ContractSpec,
         spot: Option<f64>,
@@ -321,6 +323,6 @@ impl CarryCurve {
                 },
             })
             .collect::<Vec<_>>();
-        Self::from_snapshot(spec, spot, &rows)
+        restore_carry(spec, spot, &rows)
     }
 }

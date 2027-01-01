@@ -26,6 +26,7 @@ use crate::calibrate::american::Step;
 use crate::calibrate::basis::Basis;
 use crate::calibrate::basis::WingGuide;
 use crate::calibrate::calendar::Refinement;
+use crate::calibrate::candidate::Candidate;
 use crate::calibrate::config::GAP;
 use crate::calibrate::config::LOGNORMAL;
 use crate::calibrate::grid::DeliveryGrid;
@@ -40,7 +41,7 @@ use crate::calibrate::quotes::SparseSmoothing;
 use crate::calibrate::quotes::expand_outside;
 use crate::calibrate::quotes::observations;
 use crate::calibrate::quotes::weights;
-use crate::ir::carry::CarryCurve;
+use crate::ir::carry::Carry;
 use crate::ir::chain::DeliveryGroupId;
 use crate::ir::chain::DeliveryPair;
 use crate::ir::chain::PreparedChain;
@@ -51,13 +52,16 @@ use crate::ir::spline::CallSpline;
 use crate::ir::spline::ExpirySpline;
 use crate::ir::spline::SplineSolution;
 use crate::ir::spline::violations;
+use crate::ir::surface::SurfaceRef;
+use crate::prepare::map_expiries;
+use crate::prepare::worker_count;
+use crate::pricing::american::Anchor;
 use crate::pricing::american::TerminalPrices;
 use crate::pricing::black::implied_s_from_time_value;
 use crate::pricing::black::normalized_call_from_w;
 use crate::pricing::black::normalized_vega_sigma;
 use crate::pricing::calendar::CalendarPrice;
 use crate::pricing::calendar::CalendarPricers;
-use crate::pricing::surface::Surface;
 use crate::support::error::Result;
 use crate::support::error::ResultContextExt;
 use crate::support::error::SolverStatus;
@@ -65,20 +69,21 @@ use crate::support::error::UnfoldError;
 use crate::support::parallel::ScheduleOrder;
 use crate::support::parallel::map_indices;
 
-impl SplineSolution {
-    pub(super) fn new(curves: Vec<CallSpline>, observations: &[ExpiryObservations]) -> Self {
-        debug_assert_eq!(curves.len(), observations.len());
-        let slices = curves
-            .into_iter()
-            .zip(observations)
-            .map(|(curve, expiry)| ExpirySpline {
-                curve,
-                width: expiry.width,
-                quoted_strike_range: expiry.quoted_strike_range,
-            })
-            .collect();
-        Self { slices }
-    }
+pub(super) fn spline_solution(
+    curves: Vec<CallSpline>,
+    observations: &[ExpiryObservations],
+) -> SplineSolution {
+    debug_assert_eq!(curves.len(), observations.len());
+    let slices = curves
+        .into_iter()
+        .zip(observations)
+        .map(|(curve, expiry)| ExpirySpline {
+            curve,
+            width: expiry.width,
+            quoted_strike_range: expiry.quoted_strike_range,
+        })
+        .collect();
+    SplineSolution { slices }
 }
 
 pub(super) struct CalendarCut {
@@ -131,7 +136,7 @@ pub(crate) struct Probe<'a> {
     prepared: Vec<PilotShape>,
     pilot_cuts: Vec<CalendarCut>,
     pub(super) chain: &'a PreparedChain<'a>,
-    pub(super) carry: &'a CarryCurve,
+    pub(super) carry: &'a Carry,
     pub(super) ticks: Vec<f64>,
     pub(super) cfg: &'a SplineConfig,
     pub(super) observations: Vec<ExpiryObservations>,
@@ -141,7 +146,7 @@ pub(crate) struct Probe<'a> {
 impl<'a> Probe<'a> {
     pub(crate) fn fit(
         chain: &'a PreparedChain<'a>,
-        carry: &'a CarryCurve,
+        carry: &'a Carry,
         pilot: QuoteSelection,
         cfg: &'a SplineConfig,
         selection: &[ResolvedQuoteSelection],
@@ -160,7 +165,7 @@ impl<'a> Probe<'a> {
                 grids[index] = Some((grid, tick));
             }
         }
-        let fitted = chain.map_expiries(|j| {
+        let fitted = map_expiries(chain, |j| {
             let Some((grid, tick)) = grids[j].as_ref() else {
                 bail!(UnfoldError::solver_failure("missing delivery grid"));
             };
@@ -299,7 +304,7 @@ impl<'a> Probe<'a> {
                     jobs.entry(strike_bits).or_default().push(pair_index);
                 }
             }
-            let count = chain.worker_count(pairs.len()).min(jobs.len());
+            let count = worker_count(chain, pairs.len()).min(jobs.len());
             let mut batches = vec![Vec::new(); count];
             for (rank, (strike_bits, indices)) in jobs.into_iter().enumerate() {
                 batches[rank % count].extend(indices.into_iter().map(|pair_index| {
@@ -330,17 +335,17 @@ impl<'a> Probe<'a> {
     }
 
     pub(super) fn solution(&self) -> SplineSolution {
-        SplineSolution::new(self.curves.clone(), &self.observations)
+        spline_solution(self.curves.clone(), &self.observations)
     }
 
     pub(super) fn program(
         &self,
-        anchor: Option<&Surface>,
+        anchor: Option<Anchor<'_>>,
         calendar_cuts: &mut Vec<CalendarCut>,
-        surface: &impl Fn(SplineSolution, CarryCurve) -> Surface,
+        surface: &impl Fn(SplineSolution, Carry) -> Candidate,
         mut step: Option<&mut Step<'_>>,
         standalone_smoothing: Option<Smoothing>,
-    ) -> Result<(Surface, SolverStatus, TerminalPrices)> {
+    ) -> Result<(Candidate, SolverStatus, TerminalPrices)> {
         let probe = &self.curves;
         let obs = &self.observations;
         let carry = self.carry;
@@ -557,7 +562,7 @@ impl<'a> Probe<'a> {
                 }
                 None => carry.clone(),
             };
-            let candidate = surface(SplineSolution::new(curves, obs), next);
+            let candidate = surface(spline_solution(curves, obs), next);
             // Exercise depends on the final smile and ATM variance clock.
             // Reprice only after the quote and continuous-calendar cuts settle.
             let Some(active) = step.as_deref() else {
@@ -595,7 +600,7 @@ impl<'a> Probe<'a> {
         ))
     }
 
-    pub(super) fn checks_fixed_strikes(&self, candidate: &Surface) -> bool {
+    pub(super) fn checks_fixed_strikes(&self, candidate: &Candidate) -> bool {
         self.cfg.max_cal_refinements > 0 && !candidate.carry().calendar.pairs().is_empty()
     }
 
@@ -603,7 +608,7 @@ impl<'a> Probe<'a> {
     // add cuts, update repetition history or pollute another surface's cache.
     pub(super) fn check_calendar<'s>(
         &self,
-        candidate: &'s Surface,
+        candidate: &'s Candidate,
         step: &Step<'_>,
     ) -> Result<CalendarCheck<'s>> {
         let carry = candidate.carry();
@@ -611,7 +616,9 @@ impl<'a> Probe<'a> {
         let pairs = carry.calendar.pairs();
         let tolerance = step.calendar_tolerance(carry);
         let pricers = (0..candidate.n_expiries())
-            .map(|j| CalendarPricers::new(candidate, j).at_expiries([self.input_index(j)]))
+            .map(|j| {
+                CalendarPricers::new(candidate.pricing(), j).at_expiries([self.input_index(j)])
+            })
             .collect::<Result<Vec<_>>>()?;
         // The pair count already determined how much work can run in parallel.
         // Applying the threshold again to the batches would serialize large
@@ -677,7 +684,7 @@ impl<'a> Probe<'a> {
         &self,
         qp: &mut Qp,
         bases: &[Basis],
-        candidate: &Surface,
+        candidate: &Candidate,
         (step, solution): (&Step<'_>, &[f64]),
         history: &mut HashSet<FixedStrike>,
     ) -> Result<(usize, TerminalPrices)> {
@@ -780,9 +787,10 @@ impl<'a> Probe<'a> {
                         let index = [self.input_index(expiry)];
                         let pricer = match shifted.entry(expiry) {
                             Entry::Occupied(e) => e.into_mut(),
-                            Entry::Vacant(e) => {
-                                e.insert(CalendarPricers::new(surface, expiry).at_expiries(index)?)
-                            }
+                            Entry::Vacant(e) => e.insert(
+                                CalendarPricers::new(surface.pricing(), expiry)
+                                    .at_expiries(index)?,
+                            ),
                         };
                         Ok(price.shifted(pricer, *kind, *k).at_expiries(index)?.value())
                     };
@@ -837,22 +845,22 @@ struct PilotShape {
 /// A fixed pair of previous slices and their ATM variance interpolation weight.
 #[derive(Clone, Copy)]
 struct AnchorTarget<'a> {
-    surface: &'a Surface,
+    surface: SurfaceRef<'a>,
     lo: usize,
     hi: usize,
     alpha: f64,
 }
 
 impl<'a> AnchorTarget<'a> {
-    fn resolve(previous: Option<&'a Surface>, chain: &PreparedChain<'_>) -> Vec<Option<Self>> {
+    fn resolve(previous: Option<Anchor<'a>>, chain: &PreparedChain<'_>) -> Vec<Option<Self>> {
         let mut targets = vec![None; chain.expiries.len()];
         let Some(surface) = previous else {
             return targets;
         };
-        let previous_calendar = &surface.carry().calendar;
+        let previous_calendar = &surface.data.carry().calendar;
         for group in chain.calendar.groups() {
             let first = &chain.expiries[group.first_expiry()];
-            let Some(id) = previous_calendar.matching_group(surface.spec(), first) else {
+            let Some(id) = previous_calendar.matching_group(surface.data.spec(), first) else {
                 continue;
             };
             for &j in group.expiries() {
@@ -863,7 +871,8 @@ impl<'a> AnchorTarget<'a> {
     }
 
     /// Clamp to the matching group's endpoints and interpolate only in its own ATM variance.
-    fn group_anchor(surface: &'a Surface, id: DeliveryGroupId, t: f64) -> Self {
+    fn group_anchor(anchor: Anchor<'a>, id: DeliveryGroupId, t: f64) -> Self {
+        let surface = anchor.data;
         let group = surface.carry().calendar.group(id).expiries();
         let times = surface.maturities();
         let hi = group.partition_point(|&j| times[j] < t);
@@ -894,7 +903,7 @@ impl<'a> AnchorTarget<'a> {
             surface,
             lo: left,
             hi: right,
-            alpha: surface.variance_weight(id, lo, hi, t),
+            alpha: anchor.variance_weight(id, lo, hi, t),
         }
     }
 

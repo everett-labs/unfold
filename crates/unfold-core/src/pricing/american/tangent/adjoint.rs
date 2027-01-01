@@ -35,6 +35,7 @@ use crate::pricing::american::tangent::Payment;
 use crate::pricing::american::tangent::SpotSchedule;
 use crate::pricing::american::tangent::TangentLattice;
 use crate::pricing::american::tangent::TangentStep;
+use crate::pricing::american::unfloored_prepaid;
 use crate::support::error::Result;
 use crate::support::error::UnfoldError;
 
@@ -327,7 +328,7 @@ impl SpotAdjoint {
             .map(|(k, &pv)| Knot {
                 discount: carry.d[k],
                 forward: carry.f[k],
-                unfloored_prepaid: carry.unfloored_prepaid(k),
+                unfloored_prepaid: unfloored_prepaid(carry, k),
                 published: pv > 0.,
             })
             .collect();

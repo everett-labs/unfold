@@ -19,17 +19,19 @@ use serde::Serialize;
 
 use crate::ir::chain::PreparedChain;
 use crate::ir::contract::OptionKind;
-use crate::ir::input::OptionChain;
 use crate::ir::spline::resolve_density;
 use crate::ir::spline::violations;
 use crate::pricing::american::TerminalPrices;
+use crate::pricing::american::increasing_atm_variances;
+use crate::pricing::american::variance_clock;
 use crate::pricing::calendar::AmericanCalendarCheck;
 use crate::pricing::calendar::CalendarInversion;
 use crate::pricing::calendar::CalendarPricers;
 use crate::pricing::calendar::check_american_calendar;
-use crate::pricing::surface::Surface;
+use crate::query::cache::QuerySurface;
+use crate::query::expiry::listed_expiries;
 use crate::support::error::Result;
-use crate::support::error::non_negative;
+use crate::support::error::UnfoldError;
 
 /// Fixed-strike calendar check for American spot and futures options.
 ///
@@ -199,39 +201,8 @@ pub struct CalendarAudit {
     pub skipped_pairs: usize,
 }
 
-/// Check a fitted surface for shape, distribution and calendar violations.
-///
-/// `tol` applies to shape (including price, slope and density at the joins) and normalized
-/// calendar checks. The mass and first moment each have a fixed absolute tolerance of `1e-4`.
-///
-/// For American options, `american_tol` sets a minimum tolerance in premium units.
-/// The price scale is spot or the smallest forward among comparable futures pairs.
-/// The tick floor uses the smallest quote tick across the chain, including inherited
-/// defaults. Measure maturities from the same valuation time. Quotes must match
-/// maturity within `1e-12` years and, for futures, the explicit delivery ID.
-/// Without a chain or shared strikes the fixed-strike check has no verdict.
-///
-/// # Errors
-///
-/// Rejects invalid chains, contract conventions that differ from the surface,
-/// negative or non-finite tolerances and failed price queries. A completed
-/// check that finds a violation returns a report with [`AuditReport::passed`] set to `false`.
-pub fn audit_surface(
-    surface: &Surface,
-    chain: Option<&OptionChain>,
-    tol: f64,
-    american_tol: f64,
-) -> Result<AuditReport> {
-    non_negative("tol", tol)?;
-    non_negative("american_tol", american_tol)?;
-    let prepared = chain
-        .map(|input| input.prepare_for(surface.spec()))
-        .transpose()?;
-    audit_validated(surface, prepared.as_ref(), tol, american_tol, None)
-}
-
-pub(crate) fn audit_validated(
-    surface: &Surface,
+pub(crate) fn audit_surface_ref(
+    surface: QuerySurface<'_>,
     chain: Option<&PreparedChain<'_>>,
     tol: f64,
     american_tol: f64,
@@ -247,7 +218,8 @@ pub(crate) fn audit_validated(
     .then(|| {
         let tick = chain.map_or(0.0, PreparedChain::min_tick);
         let tolerance = CalendarPricers::surface_tolerance(surface.carry(), tick, american_tol);
-        check_american_calendar(surface, chain, tolerance, cache).map(AmericanCalendarAudit::from)
+        check_american_calendar(surface.pricing, chain, tolerance, cache)
+            .map(AmericanCalendarAudit::from)
     })
     .transpose()?;
 
@@ -265,7 +237,83 @@ pub(crate) fn audit_validated(
     })
 }
 
-fn audit_curves(surface: &Surface, tolerance: f64) -> (ShapeAudit, DistributionAudit) {
+pub(crate) fn validate_restored(surface: QuerySurface<'_>) -> Result<()> {
+    // Reject disconnected or economically unusable curves, leaving tighter
+    // tolerances and cross-expiry comparisons to audit_surface.
+    // Each derivative divides by another knot spacing and amplifies rounding.
+    const PRICE_JOIN: f64 = 1e-6;
+    const SLOPE_JOIN: f64 = 1e-5;
+    const DENSITY_JOIN: f64 = 1e-4;
+    const SLOPE_SLACK: f64 = 1e-2;
+    for (j, expiry) in listed_expiries(surface).enumerate() {
+        let curve = surface.curve(j);
+        let m = curve.measure();
+        let forward = expiry.forward();
+        let distribution = expiry.distribution();
+        let representable = |u: f64| {
+            let strike = u * forward;
+            strike > 0.
+                && strike.is_finite()
+                && (curve.density(u) / forward).is_finite()
+                && (distribution.normalized().density(u) / forward).is_finite()
+        };
+        if !m.all_finite
+                || m.unbounded_negative_left_tail
+                || surface.resolve_zero(m.min_premium) < 0.
+                || resolve_density(m.min_density) < 0.
+                || m.join_price_error > PRICE_JOIN
+                || m.join_slope_error > SLOPE_JOIN
+                || m.join_density_error > DENSITY_JOIN
+                || m.min_slope < -1. - SLOPE_SLACK
+                || m.max_slope > SLOPE_SLACK
+                || !(0.9..=1.1).contains(&m.mass)
+                || !(0.5..=1.5).contains(&m.mean)
+                || !forward.recip().is_finite()
+                || !representable(1.)
+                || !curve.breaks().iter().copied().all(representable)
+                || !expiry
+                    .checked_total_mass()
+                    .is_ok_and(|v| v.is_finite() && v > 0.)
+                // The smallest quantile can be finite only in log units.
+                || distribution.log_returns().quantile(f64::from_bits(1)).is_none()
+                || distribution.quantile(1. - f64::EPSILON / 2.).is_none()
+        {
+            exn::bail!(UnfoldError::invalid_input("unsafe curve").with_expiry_indices(vec![j]));
+        }
+    }
+    let selection = surface.resolved_quote_selection();
+    for pair in surface.carry().calendar.pairs() {
+        let (i, j) = (pair.earlier(), pair.later());
+        if selection[i] != selection[j] || !surface.curve(i).nests_within(surface.curve(j)) {
+            exn::bail!(
+                UnfoldError::invalid_input("inconsistent delivery").with_expiry_indices([i, j])
+            );
+        }
+    }
+    for group in surface.carry().calendar.groups() {
+        let indices = group.expiries();
+        let clock = increasing_atm_variances(surface.data, indices.iter().copied());
+        if !clock.iter().all(|v| v.is_finite())
+            || !clock.windows(2).all(|p| p[0] < p[1])
+            || (indices.len() > 1 && variance_clock(surface.data, indices, &clock).is_none())
+        {
+            exn::bail!(UnfoldError::invalid_input("invalid variance clock"));
+        }
+    }
+    if surface.spec().is_american() {
+        for group in surface.carry().calendar.groups() {
+            let clock = surface.pricing.tree_clock_for(group.id());
+            if !clock.variances.iter().all(|v| v.is_finite())
+                || !clock.variances.windows(2).all(|p| p[0] < p[1])
+            {
+                exn::bail!(UnfoldError::invalid_input("invalid tree variance clock"));
+            }
+        }
+    }
+    Ok(())
+}
+
+fn audit_curves(surface: QuerySurface<'_>, tolerance: f64) -> (ShapeAudit, DistributionAudit) {
     let mut all_finite = true;
     let mut tails_valid = true;
     let mut min_premium = 0.0_f64;
@@ -328,7 +376,7 @@ fn audit_curves(surface: &Surface, tolerance: f64) -> (ShapeAudit, DistributionA
 
 /// Compare only consecutive expiries in a delivery. Use zero as the
 /// reporting threshold so a later audit can apply a stricter tolerance.
-fn audit_calendar(surface: &Surface, tolerance: f64) -> CalendarAudit {
+fn audit_calendar(surface: QuerySurface<'_>, tolerance: f64) -> CalendarAudit {
     let calendar = &surface.carry().calendar;
     let pairs = calendar.pairs();
     let mut max_violation = 0.0_f64;

@@ -16,6 +16,7 @@
 //! The time grid, carry and cash dividends are shared by all strikes at an
 //! expiry. Roll back a European control alongside each American option.
 
+mod clock;
 mod grid;
 mod rollback;
 mod tangent;
@@ -26,17 +27,16 @@ use std::sync::Arc;
 
 use exn::bail;
 
-use crate::ir::carry::CarryCurve;
+use crate::ir::carry::Carry;
 use crate::ir::carry::DividendSchedule;
 use crate::ir::carry::ImpliedDividend;
 use crate::ir::chain::DeliveryGroup;
+use crate::ir::chain::MIN_DIVIDEND_EX_TIME;
 use crate::ir::contract::OptionKind;
-use crate::ir::input::MIN_DIVIDEND_EX_TIME;
 use crate::ir::prices::ContractPrice;
 use crate::pricing::american::grid::Lattice;
 use crate::pricing::american::tangent::Tangent;
 use crate::pricing::american::tangent::trace_fits;
-use crate::pricing::surface::Surface;
 use crate::support::error::Result;
 use crate::support::error::UnfoldError;
 use crate::support::error::positive;
@@ -44,6 +44,16 @@ use crate::support::numerics::interp_clamped;
 use crate::support::numerics::interp_clamped_by;
 use crate::support::numerics::log_ratio;
 use crate::support::numerics::monotone_lerp;
+
+pub(crate) use crate::pricing::american::clock::Anchor;
+pub(crate) use crate::pricing::american::clock::ExerciseGridMode;
+pub(crate) use crate::pricing::american::clock::PricingSurface;
+pub(crate) use crate::pricing::american::clock::TreeClocks;
+pub(crate) use crate::pricing::american::clock::exercise_iv;
+pub(crate) use crate::pricing::american::clock::exercise_iv_status;
+pub(crate) use crate::pricing::american::clock::increasing_atm_variances;
+pub(crate) use crate::pricing::american::clock::iv_at_ratio;
+pub(crate) use crate::pricing::american::clock::variance_clock;
 
 #[derive(Debug, PartialEq)]
 pub(crate) struct CashDividend<T = f64> {
@@ -99,85 +109,103 @@ impl<'a> TreeSchedule<'a> {
     }
 }
 
-impl DividendSchedule {
-    fn cash_flows_before(&self, maturity: f64) -> Vec<CashDividend> {
-        cash_events_before(&self.events, maturity)
-            .map(|event| CashDividend {
-                time: event.estimated_time,
-                amount: event.estimated_cash,
-            })
-            .collect()
+/// Yield and cash flows for the American tree. Once a discrete payment is
+/// included, use only the residual continuous yield to avoid double counting.
+pub(crate) fn tree_dividends(carry: &Carry, j: usize) -> (f64, Vec<CashDividend>) {
+    let Some(schedule) = carry.dividends.as_ref() else {
+        return (carry.q[j], Vec::new());
+    };
+    let cash_flows = cash_flows_before(schedule, carry.times[j]);
+    let yield_rate = if cash_flows.is_empty() {
+        carry.q[j]
+    } else {
+        carry.q_cont[j]
+    };
+    (yield_rate, cash_flows)
+}
+
+/// A delivery block must see the same discount path before and after merging.
+pub(crate) fn futures_discount_schedule<'a>(
+    carry: &Carry,
+    group: &DeliveryGroup,
+    times: &'a [f64],
+) -> TreeSchedule<'a> {
+    debug_assert_eq!(times.len(), group.expiries().len() + 1);
+    debug_assert_eq!(times[0], 0.0);
+    let mut log_discounts = Vec::with_capacity(times.len());
+    log_discounts.push(0.0);
+    for (k, &j) in group.expiries().iter().enumerate() {
+        debug_assert_eq!(times[k + 1], carry.times[j]);
+        log_discounts.push(carry.d[j].ln());
+    }
+    TreeSchedule {
+        times,
+        spot: 1.0,
+        max_prepaid: 1.0,
+        log_discounts,
+        log_prepaid: Vec::new(),
     }
 }
 
-impl CarryCurve {
-    /// Yield and cash flows for the American tree. Once a discrete payment is
-    /// included, use only the residual continuous yield to avoid double counting.
-    pub(crate) fn tree_dividends(&self, j: usize) -> (f64, Vec<CashDividend>) {
-        let Some(schedule) = self.dividends.as_ref() else {
-            return (self.q[j], Vec::new());
-        };
-        let cash_flows = schedule.cash_flows_before(self.times[j]);
-        let yield_rate = if cash_flows.is_empty() {
-            self.q[j]
-        } else {
-            self.q_cont[j]
-        };
-        (yield_rate, cash_flows)
+/// A knot below the tree floor has no sensitivity to its prepaid input.
+pub(crate) fn unfloored_prepaid(carry: &Carry, j: usize) -> Option<f64> {
+    let prepaid = carry.prepaid_with_published_dividends(j);
+    (prepaid / carry.s0 >= MIN_PREPAID_RATIO).then_some(prepaid)
+}
+
+/// Include t = 0 and add back the inferred dividend steps before log
+/// interpolation. The tree will escrow its own pre-expiry cash flows.
+pub(crate) fn tree_schedule<'a>(carry: &Carry, times: &'a [f64]) -> TreeSchedule<'a> {
+    debug_assert_eq!(&times[1..], carry.maturities());
+    let mut log_discounts = Vec::with_capacity(times.len());
+    let mut log_prepaid = Vec::with_capacity(times.len());
+    let mut max_prepaid = carry.s0;
+    log_discounts.push(0.0);
+    log_prepaid.push(0.0);
+    for j in 0..carry.times.len() {
+        log_discounts.push(carry.d[j].ln());
+        let prepaid = carry.prepaid_with_published_dividends(j);
+        max_prepaid = max_prepaid.max(prepaid);
+        log_prepaid.push(log_ratio(prepaid, carry.s0).max(MIN_PREPAID_RATIO.ln()));
+    }
+    TreeSchedule {
+        times,
+        spot: carry.s0,
+        max_prepaid,
+        log_discounts,
+        log_prepaid,
+    }
+}
+
+pub(crate) fn validate_tree_steps(steps: usize) -> Result<()> {
+    if !(2..=MAX_TREE_STEPS).contains(&steps) {
+        bail!(UnfoldError::invalid_input(format!(
+            "american.min_tree_steps must be in 2..={MAX_TREE_STEPS}, got {steps}"
+        )));
     }
 
-    /// A delivery block must see the same discount path before and after merging.
-    pub(crate) fn futures_discount_schedule<'a>(
-        &self,
-        group: &DeliveryGroup,
-        times: &'a [f64],
-    ) -> TreeSchedule<'a> {
-        debug_assert_eq!(times.len(), group.expiries().len() + 1);
-        debug_assert_eq!(times[0], 0.0);
-        let mut log_discounts = Vec::with_capacity(times.len());
-        log_discounts.push(0.0);
-        for (k, &j) in group.expiries().iter().enumerate() {
-            debug_assert_eq!(times[k + 1], self.times[j]);
-            log_discounts.push(self.d[j].ln());
-        }
-        TreeSchedule {
-            times,
-            spot: 1.0,
-            max_prepaid: 1.0,
-            log_discounts,
-            log_prepaid: Vec::new(),
-        }
+    Ok(())
+}
+
+// European surfaces can carry this setting through a snapshot without
+// ever allocating a tree. Check the triangular layout before calibration.
+pub(crate) fn validate_trace(steps: usize) -> Result<()> {
+    if !trace_fits(steps) {
+        bail!(UnfoldError::invalid_input(format!(
+            "american.min_tree_steps is too large for the adjoint trace, got {steps}"
+        )));
     }
 
-    /// A knot below the tree floor has no sensitivity to its prepaid input.
-    pub(crate) fn unfloored_prepaid(&self, j: usize) -> Option<f64> {
-        let prepaid = self.prepaid_with_published_dividends(j);
-        (prepaid / self.s0 >= MIN_PREPAID_RATIO).then_some(prepaid)
-    }
+    Ok(())
+}
 
-    /// Include t = 0 and add back the inferred dividend steps before log
-    /// interpolation. The tree will escrow its own pre-expiry cash flows.
-    pub(crate) fn tree_schedule<'a>(&self, times: &'a [f64]) -> TreeSchedule<'a> {
-        debug_assert_eq!(&times[1..], self.maturities());
-        let mut log_discounts = Vec::with_capacity(times.len());
-        let mut log_prepaid = Vec::with_capacity(times.len());
-        let mut max_prepaid = self.s0;
-        log_discounts.push(0.0);
-        log_prepaid.push(0.0);
-        for j in 0..self.times.len() {
-            log_discounts.push(self.d[j].ln());
-            let prepaid = self.prepaid_with_published_dividends(j);
-            max_prepaid = max_prepaid.max(prepaid);
-            log_prepaid.push(log_ratio(prepaid, self.s0).max(MIN_PREPAID_RATIO.ln()));
-        }
-        TreeSchedule {
-            times,
-            spot: self.s0,
-            max_prepaid,
-            log_discounts,
-            log_prepaid,
-        }
-    }
+fn cash_flows_before(schedule: &DividendSchedule, maturity: f64) -> Vec<CashDividend> {
+    cash_events_before(&schedule.events, maturity)
+        .map(|event| CashDividend {
+            time: event.estimated_time,
+            amount: event.estimated_cash,
+        })
+        .collect()
 }
 
 /// Bound the quadratic work of tree rollback and storage of the adjoint trace.
@@ -238,28 +266,6 @@ impl AmericanConfig {
     }
 }
 
-pub(crate) fn validate_tree_steps(steps: usize) -> Result<()> {
-    if !(2..=MAX_TREE_STEPS).contains(&steps) {
-        bail!(UnfoldError::invalid_input(format!(
-            "american.min_tree_steps must be in 2..={MAX_TREE_STEPS}, got {steps}"
-        )));
-    }
-
-    Ok(())
-}
-
-// European surfaces can carry this setting through a snapshot without
-// ever allocating a tree. Check the triangular layout before calibration.
-pub(crate) fn validate_trace(steps: usize) -> Result<()> {
-    if !trace_fits(steps) {
-        bail!(UnfoldError::invalid_input(format!(
-            "american.min_tree_steps is too large for the adjoint trace, got {steps}"
-        )));
-    }
-
-    Ok(())
-}
-
 fn spot_tree_steps(min_steps: usize, maturity: f64) -> usize {
     if maturity > 1.0 {
         min_steps.max((75.0 * maturity).round().min(150.0) as usize)
@@ -271,13 +277,13 @@ fn spot_tree_steps(min_steps: usize, maturity: f64) -> usize {
 /// Carry and volatility can come from different passes. All strikes and
 /// maturities on one delivery share its schedule.
 pub(crate) struct TreeMarket<'a> {
-    carry: &'a CarryCurve,
-    volatility: &'a Surface,
+    carry: &'a Carry,
+    volatility: PricingSurface<'a>,
     schedules: Vec<DeliverySchedule<'a>>,
 }
 
 impl<'a> TreeMarket<'a> {
-    pub(crate) fn new(carry: &'a CarryCurve, volatility: &'a Surface) -> Self {
+    pub(crate) fn new(carry: &'a Carry, volatility: PricingSurface<'a>) -> Self {
         let schedules = carry
             .calendar
             .groups()
@@ -304,12 +310,7 @@ impl<'a> TreeMarket<'a> {
         )
     }
 
-    pub(crate) fn pricing_tree(
-        surface: &Surface,
-        j: usize,
-        min_steps: usize,
-        refine: bool,
-    ) -> ExerciseTree {
+    pub(crate) fn pricing_tree(surface: PricingSurface<'_>, j: usize) -> ExerciseTree {
         let carry = surface.carry();
         let group = carry.calendar.group_of(j);
         let schedule = DeliverySchedule::new(carry, group, surface.delivery_tree_times(group.id()));
@@ -318,8 +319,8 @@ impl<'a> TreeMarket<'a> {
             j,
             &schedule,
             surface.atm_var_schedule(j),
-            min_steps,
-            refine,
+            surface.min_tree_steps,
+            surface.mode,
         )
     }
 
@@ -360,29 +361,36 @@ impl ExerciseTree {
     }
 
     fn from_carry(
-        carry: &CarryCurve,
+        carry: &Carry,
         j: usize,
         schedule: &DeliverySchedule<'_>,
         variance_clock: Option<(&[f64], &[f64])>,
         min_steps: usize,
     ) -> Self {
-        Self::build(carry, j, schedule, variance_clock, min_steps, false)
+        Self::build(
+            carry,
+            j,
+            schedule,
+            variance_clock,
+            min_steps,
+            ExerciseGridMode::Uniform,
+        )
     }
 
     fn build(
-        carry: &CarryCurve,
+        carry: &Carry,
         j: usize,
         schedule: &DeliverySchedule<'_>,
         variance_clock: Option<(&[f64], &[f64])>,
         min_steps: usize,
-        refine: bool,
+        mode: ExerciseGridMode,
     ) -> Self {
         let maturity = carry.times[j];
         let rate = carry.r[j];
         let forward = carry.f[j];
         let inputs = match schedule {
             DeliverySchedule::Spot(curve) => {
-                let (yield_rate, dividends) = carry.tree_dividends(j);
+                let (yield_rate, dividends) = tree_dividends(carry, j);
                 TreeInputs {
                     underlying: carry.s0,
                     forward,
@@ -411,7 +419,7 @@ impl ExerciseTree {
         };
         ExerciseTree {
             floor: ExerciseFloor::new(carry, j),
-            ..if refine {
+            ..if mode == ExerciseGridMode::Refined {
                 inputs.prepare_refined()
             } else {
                 inputs.prepare()
@@ -423,7 +431,7 @@ impl ExerciseTree {
 /// Contract-unit prices on one surface, keyed by expiry, tree resolution and refinement.
 #[derive(Default)]
 pub(crate) struct TerminalPrices {
-    trees: BTreeMap<(usize, usize, bool), TerminalTree>,
+    trees: BTreeMap<(usize, usize, ExerciseGridMode), TerminalTree>,
 }
 
 impl TerminalPrices {
@@ -438,7 +446,8 @@ impl TerminalPrices {
     }
 
     pub(crate) fn retain_refined(&mut self) {
-        self.trees.retain(|&(_, _, refine), _| refine);
+        self.trees
+            .retain(|&(_, _, mode), _| mode == ExerciseGridMode::Refined);
     }
 
     pub(crate) fn merge(&mut self, other: Self) {
@@ -456,11 +465,11 @@ impl TerminalPrices {
         &mut self,
         j: usize,
         min_steps: usize,
-        refine: bool,
+        mode: ExerciseGridMode,
         tree: impl FnOnce() -> Arc<ExerciseTree>,
     ) -> &mut TerminalTree {
         self.trees
-            .entry((j, min_steps, refine))
+            .entry((j, min_steps, mode))
             .or_insert_with(|| TerminalTree::new(tree()))
     }
 
@@ -469,9 +478,9 @@ impl TerminalPrices {
         &self,
         j: usize,
         min_steps: usize,
-        refine: bool,
+        mode: ExerciseGridMode,
     ) -> Option<&TerminalTree> {
-        self.trees.get(&(j, min_steps, refine))
+        self.trees.get(&(j, min_steps, mode))
     }
 }
 
@@ -525,7 +534,7 @@ impl ExerciseFloor {
         }
     }
 
-    pub(crate) fn new(carry: &CarryCurve, j: usize) -> Self {
+    pub(crate) fn new(carry: &Carry, j: usize) -> Self {
         if carry.is_futures() {
             let group = carry.calendar.group_of(j);
             if !carry.shares_futures_tree(group) {
@@ -558,15 +567,15 @@ enum DeliverySchedule<'a> {
 }
 
 impl<'a> DeliverySchedule<'a> {
-    fn new(carry: &CarryCurve, group: &DeliveryGroup, times: &'a [f64]) -> Self {
+    fn new(carry: &Carry, group: &DeliveryGroup, times: &'a [f64]) -> Self {
         if carry.is_futures() {
             Self::Futures(
                 carry
                     .shares_futures_tree(group)
-                    .then(|| carry.futures_discount_schedule(group, times)),
+                    .then(|| futures_discount_schedule(carry, group, times)),
             )
         } else {
-            Self::Spot(carry.tree_schedule(times))
+            Self::Spot(tree_schedule(carry, times))
         }
     }
 }

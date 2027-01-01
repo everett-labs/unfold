@@ -19,15 +19,15 @@ use std::path::Path;
 
 use serde::Deserialize;
 
-use crate::ir::carry::CarryCurve;
+use crate::ir::carry::Carry;
 use crate::ir::contract::ContractSpec;
 use crate::ir::contract::ExerciseStyle::American;
 use crate::ir::contract::OptionKind;
 use crate::ir::contract::OptionKind::Call;
 use crate::ir::contract::OptionKind::Put;
-use crate::ir::input::ExpiryQuotes;
-use crate::ir::input::OptionChain;
-use crate::ir::input::Quote;
+use crate::prepare::ExpiryQuotes;
+use crate::prepare::OptionChain;
+use crate::prepare::Quote;
 use crate::support::error::Result;
 
 pub(crate) fn load_fixture(name: &str) -> OptionChain {
@@ -169,6 +169,6 @@ pub(crate) fn test_carry(
     spec: ContractSpec,
     spot: Option<f64>,
     rows: &[CarryRow],
-) -> Result<CarryCurve> {
-    CarryCurve::from_test_rows(spec, spot, rows)
+) -> Result<Carry> {
+    Carry::from_test_rows(spec, spot, rows)
 }

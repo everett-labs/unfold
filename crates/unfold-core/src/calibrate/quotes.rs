@@ -25,7 +25,7 @@ use exn::bail;
 use crate::calibrate::SplineConfig;
 use crate::calibrate::qp::Qp;
 use crate::calibrate::qp::Row;
-use crate::ir::carry::CarryCurve;
+use crate::ir::carry::Carry;
 use crate::ir::chain::DeliverySlice;
 use crate::ir::chain::PreparedChain;
 use crate::ir::chain::Row as ChainRow;
@@ -239,7 +239,7 @@ impl LocalWidth {
 }
 
 pub(super) fn listed_ranges(
-    carry: &CarryCurve,
+    carry: &Carry,
     chain: &PreparedChain<'_>,
     selection: &[ResolvedQuoteSelection],
 ) -> Vec<Option<(f64, f64)>> {
@@ -259,7 +259,7 @@ pub(super) fn listed_ranges(
 
 pub(super) fn observations(
     chain: &PreparedChain<'_>,
-    carry: &CarryCurve,
+    carry: &Carry,
     pilot: QuoteSelection,
     selection: &[ResolvedQuoteSelection],
     cfg: &SplineConfig,
@@ -633,7 +633,7 @@ pub(super) enum SparseSmoothing {
 }
 
 impl SparseSmoothing {
-    pub(super) fn for_expiry(cfg: &SplineConfig, carry: &CarryCurve, expiry: usize) -> Self {
+    pub(super) fn for_expiry(cfg: &SplineConfig, carry: &Carry, expiry: usize) -> Self {
         if cfg.density_smooth == 0. {
             Self::Off
         } else if carry.calendar.group_of(expiry).expiries().len() > 1 {

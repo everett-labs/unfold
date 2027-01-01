@@ -38,27 +38,31 @@ use crate::calibrate::american::seed::spot_seed;
 use crate::calibrate::american::seed::supported_term;
 use crate::calibrate::american::step::CASH_L1;
 use crate::calibrate::american::step::huber;
+use crate::calibrate::american::trial_carry;
+use crate::calibrate::american::try_dividend_pv_steps;
 use crate::calibrate::american::weights::effective_min_tick;
 use crate::calibrate::american::weights::reliability as book_reliability;
 use crate::calibrate::american::weights::reliable_min_tick;
 use crate::calibrate::american::weights::standalone_smoothing as book_standalone_smoothing;
+use crate::calibrate::candidate::Candidate;
 use crate::calibrate::probe::CalendarCut;
 use crate::calibrate::probe::Probe;
 use crate::calibrate::qp::PredictorPolicy;
 use crate::calibrate::qp::SolveMode;
 use crate::calibrate::quotes::Smoothing;
-use crate::ir::carry::CarryCurve;
+use crate::ir::carry::Carry;
 use crate::ir::carry::MIN_PUBLISHED_DIVIDEND_RATIO;
 use crate::ir::chain::PreparedChain;
 use crate::ir::contract::OptionKind;
 use crate::ir::contract::ResolvedQuoteSelection;
 use crate::ir::spline::SplineSolution;
 use crate::prepare::Contrast;
+use crate::prepare::carry_caps;
 use crate::prepare::contrast as book_contrast;
 use crate::prepare::parity as book_parity;
 use crate::prepare::selected_rows;
+use crate::pricing::american::Anchor;
 use crate::pricing::calendar::ContractPricer;
-use crate::pricing::surface::Surface;
 use crate::support::error::ErrorKind::SolverFailure;
 use crate::support::error::Result;
 use crate::support::error::UnfoldError;
@@ -70,7 +74,7 @@ pub(super) fn fit(
     cfg: &AmericanFitConfig,
     selection: &[ResolvedQuoteSelection],
     bounds: &[(f64, f64)],
-    anchor: Option<&Surface>,
+    anchor: Option<Anchor<'_>>,
     cash_policy: CashPolicy,
 ) -> Result<(Accepted, usize)> {
     let raw = carry_seed.carry;
@@ -106,7 +110,7 @@ pub(super) fn fit(
                 bounds,
                 !cfg.allow_negative_rates,
             );
-            seed.base = raw.trial(chain, at.s0, f, d, at.try_dividend_pv_steps()?.to_vec())?;
+            seed.base = trial_carry(raw, chain, at.s0, f, d, try_dividend_pv_steps(at)?.to_vec())?;
             attempt(&seed, true, &mut cuts, &mut spent)?
         }
         other => other?,
@@ -118,7 +122,7 @@ fn publication_floor(spot: f64) -> f64 {
     (MIN_PUBLISHED_DIVIDEND_RATIO + DIVIDEND_FLOOR_TOL) * spot
 }
 
-fn support_at_floor(support: &[Option<f64>], old: &CarryCurve, new: &CarryCurve) -> bool {
+fn support_at_floor(support: &[Option<f64>], old: &Carry, new: &Carry) -> bool {
     let (Some(before), Some(after)) = (old.dividend_pv_steps(), new.dividend_pv_steps()) else {
         return false;
     };
@@ -137,11 +141,11 @@ enum Start<'a> {
 
 struct Driver<'a> {
     probe: Probe<'a>,
-    pilot: Surface,
+    pilot: Candidate,
     cfg: &'a AmericanFitConfig,
     selection: &'a [ResolvedQuoteSelection],
     bounds: &'a [(f64, f64)],
-    anchor: Option<&'a Surface>,
+    anchor: Option<Anchor<'a>>,
     spot_anchor: SpotAnchor,
     selected: Vec<bool>,
     standalone_smoothing: Option<Smoothing>,
@@ -159,11 +163,11 @@ impl<'a> Driver<'a> {
         selection: &'a [ResolvedQuoteSelection],
         seed: &'a Seed,
         bounds: &'a [(f64, f64)],
-        anchor: Option<&'a Surface>,
+        anchor: Option<Anchor<'a>>,
     ) -> Result<Self> {
         let base = &seed.base;
         let probe = Probe::fit(chain, base, cfg.quote_selection, &cfg.spline, selection)?;
-        let pilot = Surface::new(
+        let pilot = Candidate::new(
             probe.solution(),
             base.clone(),
             chain.spec,
@@ -241,7 +245,7 @@ impl<'a> Driver<'a> {
     ) -> Result<Accepted> {
         let plateau = seed.plateau;
         let at = selected.surface.carry();
-        let mut kept = at.try_dividend_pv_steps()?.to_vec();
+        let mut kept = try_dividend_pv_steps(at)?.to_vec();
         for pv in &mut kept {
             if *pv < at.s0 * MIN_PUBLISHED_DIVIDEND_RATIO {
                 *pv = 0.;
@@ -252,7 +256,7 @@ impl<'a> Driver<'a> {
             // terms require the payment itself to clear the full width of
             // the paired quotes. Selection noise is measured in half-widths.
             let long = kept.len() > 5;
-            let prior = seed.base.try_dividend_pv_steps()?;
+            let prior = try_dividend_pv_steps(&seed.base)?;
             for (j, v) in kept.iter_mut().enumerate().skip(1) {
                 let noise = seed.selection_noise[j];
                 let indistinct = if long {
@@ -338,7 +342,7 @@ impl<'a> Driver<'a> {
             )?;
             let at = fit.surface.carry();
             let floor = publication_floor(at.s0);
-            let cash = at.try_dividend_pv_steps()?;
+            let cash = try_dividend_pv_steps(at)?;
             // A flat discount curve can absorb a jump. A rejected step at
             // the floor can leave the accepted payment just above it. Check
             // unresolved payments against clean financing before pruning.
@@ -379,7 +383,7 @@ impl<'a> Driver<'a> {
                     support = pv.iter().map(|&p| (p > 0.).then_some(p)).collect();
                     // Refit on scaled coordinates after resetting the discount curve.
                     restart = true;
-                    let warm = at.trial(self.probe.chain, at.s0, f, d, pv)?;
+                    let warm = trial_carry(at, self.probe.chain, at.s0, f, d, pv)?;
                     fit.surface = fit.surface.with_carry(warm);
                     fit.basis = 0.0;
                     current = fit;
@@ -413,7 +417,7 @@ impl<'a> Driver<'a> {
         }
         let mut base_loss = None;
         for (j, expiry) in chain.expiries.iter().enumerate() {
-            let h = fit.surface.carry().try_dividend_pv_steps()?[j];
+            let h = try_dividend_pv_steps(fit.surface.carry())?[j];
             // On linked long terms, a candidate can survive selection above two
             // half-widths and then shrink below that window's paired-quote
             // width during debiasing. Any undeclared payment that finishes
@@ -450,7 +454,7 @@ impl<'a> Driver<'a> {
                     // A nested refit tests exactly one removal. It cannot
                     // certify another payment that fell below the same floor.
                     let at = alt.surface.carry();
-                    let cash = at.try_dividend_pv_steps()?;
+                    let cash = try_dividend_pv_steps(at)?;
                     let stable = support
                         .iter()
                         .enumerate()
@@ -482,11 +486,11 @@ impl<'a> Driver<'a> {
         Ok(fit)
     }
 
-    fn spread_loss(&self, s: &Surface) -> Result<f64> {
+    fn spread_loss(&self, s: &Candidate) -> Result<f64> {
         let chain = self.probe.chain;
         let mut loss = 0.;
         for (j, rows) in chain.expiry_rows().enumerate() {
-            let pricer = ContractPricer::try_new(s, j)?;
+            let pricer = ContractPricer::try_new(s.pricing(), j)?;
             for i in rows.filter(|&i| self.selected[i] && self.reliability[i] > 0.) {
                 let r = &chain.rows[i];
                 let v = pricer.price(r.kind, r.strike)?;
@@ -508,7 +512,7 @@ impl<'a> Driver<'a> {
         mode: DividendMode<'b>,
         phase: SpotPhase,
         predictor: PredictorPolicy,
-        initial: &'b Surface,
+        initial: &'b Candidate,
         trust: &'b Trust,
         basis: f64,
     ) -> Step<'b> {
@@ -545,8 +549,8 @@ impl<'a> Driver<'a> {
         }
     }
 
-    fn surface(&self, solution: SplineSolution, carry: CarryCurve) -> Surface {
-        Surface::new(
+    fn surface(&self, solution: SplineSolution, carry: Carry) -> Candidate {
+        Candidate::new(
             solution,
             carry,
             self.probe.chain.spec,
@@ -561,10 +565,10 @@ impl<'a> Driver<'a> {
         mode: DividendMode<'_>,
         phase: SpotPhase,
         predictor: PredictorPolicy,
-        current: &Surface,
+        current: &Candidate,
         trust: &Trust,
         basis: f64,
-    ) -> Option<(Surface, f64, bool)> {
+    ) -> Option<(Candidate, f64, bool)> {
         let mut step = self.step(mode, phase, predictor, current, trust, basis);
         let (s, c) = step.warm().ok()?;
         let next_basis = step.model.next_basis;
@@ -702,7 +706,7 @@ impl<'a> Driver<'a> {
         // feasible step on this support before accepting a certificate.
         let stage_cuts = cuts.len();
         let initial_basis = initial.map_or(0.0, |a| a.basis);
-        let mut warm_surface: Option<Surface> = None;
+        let mut warm_surface: Option<Candidate> = None;
         let mut warm_basis = initial_basis;
         let mut warm_passes = 0usize;
         let start_surface = initial.map_or(&self.pilot, |a| &a.surface);
@@ -914,7 +918,7 @@ impl StepHistory {
     }
 }
 
-fn pruned_support_at_floor(mode: DividendMode<'_>, old: &CarryCurve, new: &CarryCurve) -> bool {
+fn pruned_support_at_floor(mode: DividendMode<'_>, old: &Carry, new: &Carry) -> bool {
     match mode {
         DividendMode::Debias(support) => support_at_floor(support, old, new),
         DividendMode::Select { .. } => false,
@@ -998,7 +1002,7 @@ fn compare_steps(
 // so a smooth inversion is not mistaken for an isolated payment.
 // The returned function measures the implied payment in present-value units.
 fn forward_drift<'a>(
-    at: &'a CarryCurve,
+    at: &'a Carry,
     payments: Option<&[f64]>,
 ) -> Option<impl Fn(usize) -> f64 + use<'a>> {
     let clean = forward_slopes(at)
@@ -1047,9 +1051,9 @@ fn forward_drift<'a>(
     })
 }
 
-fn priceable(surface: &Surface, chain: &PreparedChain<'_>) -> bool {
+fn priceable(surface: &Candidate, chain: &PreparedChain<'_>) -> bool {
     chain.expiry_rows().enumerate().all(|(j, mut rows)| {
-        ContractPricer::try_new(surface, j).is_ok_and(|pricer| {
+        ContractPricer::try_new(surface.pricing(), j).is_ok_and(|pricer| {
             rows.all(|i| {
                 let k = chain.rows[i].strike;
                 pricer.european_price(OptionKind::Call, k).is_ok()
@@ -1071,7 +1075,7 @@ fn recover_cash(
     // Reserve room for later surviving events before rescuing earlier ones.
     let mut caps = times
         .iter()
-        .map(|&t| CarryCurve::caps(t).1 * spot)
+        .map(|&t| carry_caps(t).1 * spot)
         .collect::<Vec<_>>();
     for j in (1..caps.len()).rev() {
         caps[j - 1] = caps[j - 1].min(caps[j] - cash[j]);

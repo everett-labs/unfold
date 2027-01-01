@@ -37,6 +37,24 @@ use crate::support::error::Result;
 use crate::support::error::SolverStatus;
 use crate::support::error::UnfoldError;
 
+fn checked_status(
+    stage: &str,
+    status: ClarabelStatus,
+    iterations: u32,
+    solution: &[f64],
+) -> Result<SolverStatus> {
+    if solution.iter().all(|v| v.is_finite()) {
+        match status {
+            ClarabelStatus::Solved => return Ok(SolverStatus::Solved),
+            ClarabelStatus::AlmostSolved => return Ok(SolverStatus::AlmostSolved),
+            _ => {}
+        }
+    }
+    bail!(UnfoldError::solver_failure(format!(
+        "{stage} solver failed (status={status:?}, iterations={iterations})"
+    )))
+}
+
 // Limit each contribution to AᵀA to 1e6, even for steep density rows.
 pub(super) const COEFFICIENT_LIMIT: f64 = 1e3;
 
@@ -48,6 +66,7 @@ pub(crate) struct Row {
     reference_delta: f64,
     terms: Vec<(usize, f64)>,
 }
+
 impl Row {
     pub(super) fn has_terms(&self) -> bool {
         !self.terms.is_empty()
@@ -680,7 +699,7 @@ impl Qp {
             solver.solve();
         }
         let s = solver.solution;
-        match SolverStatus::checked("spline QP", s.status, s.iterations, &s.x) {
+        match checked_status("spline QP", s.status, s.iterations, &s.x) {
             Ok(status) => Ok((s.x, status)),
             Err(err)
                 if matches!(

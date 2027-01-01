@@ -147,7 +147,7 @@ use crate::ir::spline::CallSpline;
 use crate::pricing::black::DeltaBasis;
 use crate::pricing::black::black_forward_delta;
 use crate::pricing::black::black_otm_price_at_fixed_d1;
-use crate::pricing::surface::Surface;
+use crate::query::cache::QuerySurface;
 use crate::query::expiry::Mixture;
 use crate::query::expiry::Ratio;
 use crate::query::expiry::Source;
@@ -170,29 +170,27 @@ pub struct DeltaPoint {
     pub delta: f64,
 }
 
-impl DeltaBasis {
-    pub(super) fn multiplier(
-        self,
-        surface: &Surface,
-        discount: Option<f64>,
-        prepaid: Option<f64>,
-    ) -> Result<f64> {
-        let spec = surface.spec();
-        let spot = surface.carry().spot();
-        let m = match self {
-            Self::Forward => Some(1.),
-            Self::DiscountedForward if spec.is_inverse() => None,
-            Self::DiscountedForward if spec.is_futures_style_margin() => Some(1.),
-            Self::DiscountedForward => discount,
-            Self::Spot if spec.is_inverse() || spec.is_futures() => None,
-            Self::Spot => prepaid.zip(spot).map(|(a, s)| a / s),
-        };
-        let Some(m) = m else {
-            bail!(UnfoldError::invalid_input("unsupported delta basis"));
-        };
-        positive("delta multiplier", m)?;
-        Ok(m)
-    }
+pub(super) fn multiplier(
+    basis: DeltaBasis,
+    surface: QuerySurface<'_>,
+    discount: Option<f64>,
+    prepaid: Option<f64>,
+) -> Result<f64> {
+    let spec = surface.spec();
+    let spot = surface.carry().spot();
+    let m = match basis {
+        DeltaBasis::Forward => Some(1.),
+        DeltaBasis::DiscountedForward if spec.is_inverse() => None,
+        DeltaBasis::DiscountedForward if spec.is_futures_style_margin() => Some(1.),
+        DeltaBasis::DiscountedForward => discount,
+        DeltaBasis::Spot if spec.is_inverse() || spec.is_futures() => None,
+        DeltaBasis::Spot => prepaid.zip(spot).map(|(a, s)| a / s),
+    };
+    let Some(m) = m else {
+        bail!(UnfoldError::invalid_input("unsupported delta basis"));
+    };
+    positive("delta multiplier", m)?;
+    Ok(m)
 }
 
 fn fixed_d1(kind: OptionKind, delta: f64, m: f64) -> Result<Option<f64>> {

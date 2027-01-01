@@ -12,24 +12,28 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//! Fit a single chain with [`unfold`] or [`unfold_with`], or reuse an [`Engine`].
+//! Orchestrate calibration, diagnostics, and confidence checks.
 
-mod api;
 mod confidence;
+mod config;
+mod fit;
 mod metrics;
 mod pipeline;
 
-pub use crate::engine::api::Engine;
-pub use crate::engine::api::Fit;
-pub use crate::engine::api::FitConfig;
-pub use crate::engine::api::unfold;
-pub use crate::engine::api::unfold_with;
 pub use crate::engine::confidence::CalibrationConfidence;
 pub use crate::engine::confidence::ConfidenceLevel;
 pub use crate::engine::confidence::ConfidenceReason;
 pub use crate::engine::confidence::CounterfactualSensitivity;
 pub use crate::engine::confidence::SuspectStrike;
+pub use crate::engine::config::FitConfig;
 pub use crate::engine::metrics::Diagnostics;
 pub use crate::engine::metrics::QuoteFitMetrics;
 pub use crate::engine::metrics::Timing;
-pub use crate::engine::metrics::score_quotes;
+
+pub(crate) use crate::engine::fit::fit_validated;
+pub(crate) use crate::engine::metrics::evaluate_validated;
+
+#[cfg(test)]
+pub(crate) use crate::engine::pipeline::american_config;
+#[cfg(test)]
+pub(crate) use crate::engine::pipeline::american_seed;

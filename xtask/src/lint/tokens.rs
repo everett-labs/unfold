@@ -19,6 +19,7 @@ use proc_macro2::Spacing;
 use proc_macro2::Span;
 use proc_macro2::TokenStream;
 use proc_macro2::TokenTree;
+use syn::ItemImpl;
 use syn::ItemUse;
 
 pub(super) struct ScannedSegment {
@@ -34,6 +35,7 @@ pub(super) struct ScannedPath {
 }
 
 pub(super) enum ScannedItem<'a> {
+    Impl(&'a ItemImpl),
     Use(&'a ItemUse),
     Ident(&'a ScannedSegment),
     Path(&'a ScannedPath),
@@ -91,6 +93,10 @@ fn scan_group(
             continue;
         }
 
+        if let Some(item) = try_parse_impl(&trees, i) {
+            on_item(ScannedItem::Impl(&item));
+        }
+
         let leading_colon = is_double_colon(&trees, i);
         let start = if leading_colon { i + 2 } else { i };
 
@@ -129,6 +135,45 @@ fn scan_group(
 
         i += 1;
     }
+}
+
+// Parse just the header. A macro template's method bodies need not be valid Rust
+// until expansion. Continue scanning the original tokens for paths and nested impls.
+fn try_parse_impl(trees: &[TokenTree], start: usize) -> Option<ItemImpl> {
+    if !matches!(&trees[start], TokenTree::Ident(ident) if ident == "impl") {
+        return None;
+    }
+    // An opaque return type can also be immediately followed by a body.
+    if matches!(trees[..start].last(), Some(TokenTree::Punct(p)) if p.as_char()=='>') {
+        return None;
+    }
+    // Preserve outer attributes so test-only templates follow the AST scope rule.
+    let mut begin = start;
+    if matches!(trees[..begin].last(), Some(TokenTree::Ident(id)) if id == "unsafe") {
+        begin -= 1;
+    }
+    while let [.., TokenTree::Punct(hash), TokenTree::Group(attr)] = &trees[..begin] {
+        if hash.as_char() != '#' || attr.delimiter() != Delimiter::Bracket {
+            break;
+        }
+        begin -= 2;
+    }
+    let mut header: TokenStream = trees[begin..start].iter().cloned().collect();
+    for token in &trees[start..] {
+        match token {
+            TokenTree::Group(g) if g.delimiter() == Delimiter::Brace => {
+                header.extend([TokenTree::Group(proc_macro2::Group::new(
+                    Delimiter::Brace,
+                    TokenStream::new(),
+                ))]);
+                return syn::parse2(header).ok();
+            }
+            TokenTree::Punct(p) if p.as_char() == ';' => return None,
+            TokenTree::Punct(p) if p.as_char() == '$' => continue,
+            _ => header.extend([token.clone()]),
+        }
+    }
+    None
 }
 
 struct ParsedUseItem {

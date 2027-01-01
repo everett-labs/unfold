@@ -14,6 +14,32 @@
 
 //! Option chain validation, maturity sorting, strike pairing, and quote selection.
 
+use std::collections::BTreeMap;
+use std::collections::HashMap;
+use std::collections::HashSet;
+
+use crate::ir::chain::DeliveryCalendar;
+use crate::ir::chain::MAX_EXPIRIES;
+use crate::ir::chain::PreparedChain;
+use crate::ir::chain::PreparedExpiry;
+use crate::ir::chain::Row;
+use crate::ir::chain::StrikePair;
+use crate::ir::chain::same_maturity;
+use crate::ir::contract::ContractSpec;
+use crate::ir::contract::OptionKind;
+use crate::ir::contract::QuoteSelection;
+use crate::ir::prices::RawPrice;
+use crate::prepare::ExpiryQuotes;
+use crate::prepare::OptionChain;
+use crate::prepare::priors::prepare_declared_dividends;
+use crate::prepare::priors::prepare_rates;
+use crate::support::error::Result;
+use crate::support::error::ResultContextExt;
+use crate::support::error::UnfoldError;
+use crate::support::parallel::ScheduleOrder;
+use crate::support::parallel::available_workers;
+use crate::support::parallel::try_map_indices;
+
 // Keep both legs of executable carry pairs even for an OTM-only fit.
 pub(crate) fn is_selected(
     chain: &PreparedChain<'_>,
@@ -43,31 +69,22 @@ pub(crate) fn selected_rows(
         .collect()
 }
 
-use std::collections::BTreeMap;
-use std::collections::HashMap;
-use std::collections::HashSet;
+/// Expiries are independent until the joint solve. Schedule longer
+/// maturities first and restore input order, including the first error.
+pub(crate) fn map_expiries<T: Send>(
+    chain: &PreparedChain<'_>,
+    f: impl Fn(usize) -> Result<T> + Sync,
+) -> Result<Vec<T>> {
+    let n = chain.expiries.len();
+    try_map_indices(n, worker_count(chain, n), ScheduleOrder::Reverse, f)
+}
 
-use crate::ir::chain::DeliveryCalendar;
-use crate::ir::chain::PreparedChain;
-use crate::ir::chain::PreparedExpiry;
-use crate::ir::chain::PreparedRateCurve;
-use crate::ir::chain::Row;
-use crate::ir::chain::StrikePair;
-use crate::ir::contract::ContractSpec;
-use crate::ir::contract::OptionKind;
-use crate::ir::contract::QuoteSelection;
-use crate::ir::input::ExpiryQuotes;
-use crate::ir::input::MAX_EXPIRIES;
-use crate::ir::input::OptionChain;
-use crate::ir::input::same_maturity;
-use crate::ir::prices::RawPrice;
-use crate::prepare::priors::prepare_declared_dividends;
-use crate::support::error::Result;
-use crate::support::error::ResultContextExt;
-use crate::support::error::UnfoldError;
-use crate::support::parallel::ScheduleOrder;
-use crate::support::parallel::available_workers;
-use crate::support::parallel::try_map_indices;
+pub(crate) fn worker_count(chain: &PreparedChain<'_>, n: usize) -> usize {
+    if n < 4 || !chain.spec.is_american() {
+        return 1;
+    }
+    available_workers(n)
+}
 
 fn positive(x: f64) -> bool {
     x.is_finite() && x > 0.0
@@ -133,11 +150,24 @@ fn validate_quotes(expiry: &ExpiryQuotes, j: usize) -> Result<()> {
 }
 
 impl OptionChain {
+    /// Assemble a snapshot. [`unfold`](crate::unfold) validates it before fitting.
+    pub fn new(spec: ContractSpec, tick: f64, expiries: Vec<ExpiryQuotes>) -> Self {
+        Self {
+            spec,
+            tick,
+            spot_ref: None,
+            label: None,
+            rate_curve: Vec::new(),
+            declared_dividends: Vec::new(),
+            expiries,
+        }
+    }
+
     /// Check structure, contract uniqueness and quote validity. A valid snapshot
     /// may still lack enough bid/ask pairs for a fit.
     pub fn validate(&self) -> Result<()> {
         let sorted = self.validated_expiries()?;
-        PreparedRateCurve::new(self.spec, &self.rate_curve)?;
+        prepare_rates(self.spec, &self.rate_curve)?;
         prepare_declared_dividends(self.spec, &sorted, &self.declared_dividends)?;
         Ok(())
     }
@@ -154,7 +184,7 @@ impl OptionChain {
 
     pub(crate) fn prepare(&self) -> Result<PreparedChain<'_>> {
         let sorted = self.validated_expiries()?;
-        let rate_curve = PreparedRateCurve::new(self.spec, &self.rate_curve)?;
+        let rate_curve = prepare_rates(self.spec, &self.rate_curve)?;
         let declared_dividends =
             prepare_declared_dividends(self.spec, &sorted, &self.declared_dividends)?;
         let mut rows = Vec::with_capacity(sorted.iter().map(|(_, e)| e.quotes.len()).sum());
@@ -270,25 +300,6 @@ impl OptionChain {
             }
         }
         Ok(sorted)
-    }
-}
-
-impl PreparedChain<'_> {
-    /// Expiries are independent until the joint solve. Schedule longer
-    /// maturities first and restore input order, including the first error.
-    pub(crate) fn map_expiries<T: Send>(
-        &self,
-        f: impl Fn(usize) -> Result<T> + Sync,
-    ) -> Result<Vec<T>> {
-        let n = self.expiries.len();
-        try_map_indices(n, self.worker_count(n), ScheduleOrder::Reverse, f)
-    }
-
-    pub(crate) fn worker_count(&self, n: usize) -> usize {
-        if n < 4 || !self.spec.is_american() {
-            return 1;
-        }
-        available_workers(n)
     }
 }
 

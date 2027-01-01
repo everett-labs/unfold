@@ -16,14 +16,17 @@ use crate::calibrate::american::AmericanFitConfig;
 use crate::calibrate::american::AmericanSeed;
 use crate::calibrate::american::CashPolicy;
 use crate::calibrate::american::DividendMode;
+use crate::calibrate::american::trial_carry;
+use crate::calibrate::american::try_dividend_pv_steps;
 use crate::calibrate::american::weights::precision;
 use crate::calibrate::american::weights::selected_min_tick;
 use crate::calibrate::quotes::sort_nearest;
-use crate::ir::carry::CarryCurve;
+use crate::ir::carry::Carry;
 use crate::ir::carry::log_discount_between;
 use crate::ir::chain::PreparedChain;
 use crate::ir::contract::OptionKind;
 use crate::prepare::Parity;
+use crate::prepare::carry_caps;
 use crate::prepare::line;
 use crate::prepare::parity;
 use crate::prepare::selected_rows;
@@ -41,7 +44,7 @@ pub(super) enum SpotAnchor {
 
 pub(super) struct Seed {
     pub anchor: SpotAnchor,
-    pub base: CarryCurve,
+    pub base: Carry,
     pub plateau: bool,
     pub plateau_expiries: Vec<bool>,
     pub allowed: Vec<bool>,
@@ -60,7 +63,7 @@ impl Seed {
     }
 }
 
-pub(crate) fn supported_term(chain: &PreparedChain<'_>, base: &CarryCurve) -> bool {
+pub(crate) fn supported_term(chain: &PreparedChain<'_>, base: &Carry) -> bool {
     let n = base.f.len();
     base.dividends.is_some()
         && n >= 4
@@ -87,7 +90,7 @@ pub(crate) fn supported_term(chain: &PreparedChain<'_>, base: &CarryCurve) -> bo
         })
 }
 
-pub(super) fn slopes(at: &CarryCurve) -> Vec<f64> {
+pub(super) fn slopes(at: &Carry) -> Vec<f64> {
     (1..at.f.len())
         .map(|j| (at.f[j] / at.f[j - 1]).ln() / elapsed(&at.times, j))
         .collect()
@@ -109,7 +112,7 @@ pub(super) fn clamp_feasible(
         *value = value.clamp(lo, hi.min(prev));
         if monotone {
             prev = *value;
-            f[j] = f[j].min(CarryCurve::caps(times[j]).0 * spot / *value);
+            f[j] = f[j].min(carry_caps(times[j]).0 * spot / *value);
         }
     }
 }
@@ -140,7 +143,7 @@ pub(super) fn spot_seed(
         );
         return Ok(Seed {
             anchor,
-            base: raw.trial(chain, pilot.s0, forwards, discounts, vec![0.0; n])?,
+            base: trial_carry(raw, chain, pilot.s0, forwards, discounts, vec![0.0; n])?,
             plateau: false,
             plateau_expiries: vec![false; n],
             allowed: vec![false; n],
@@ -305,11 +308,11 @@ pub(super) fn spot_seed(
     };
     let mut total = 0.;
     for (v, &t) in h.iter_mut().zip(&pilot.times) {
-        *v = v.min((CarryCurve::caps(t).1 * spot - total).max(0.));
+        *v = v.min((carry_caps(t).1 * spot - total).max(0.));
         total += *v;
     }
-    let base = raw.trial(chain, spot, f, d, h)?;
-    let cash = base.try_dividend_pv_steps()?;
+    let base = trial_carry(raw, chain, spot, f, d, h)?;
+    let cash = try_dividend_pv_steps(&base)?;
     for (a, &pv) in allowed.iter_mut().zip(cash) {
         *a |= pv > 0.;
     }
@@ -441,7 +444,7 @@ fn crossing(points: &[Parity], fallback: f64, zero_cross: bool) -> Option<(f64, 
 )]
 fn crossing_rate(
     chain: &PreparedChain<'_>,
-    raw: &CarryCurve,
+    raw: &Carry,
     cfg: &AmericanFitConfig,
     books: &[Vec<Parity>],
     f: &[f64],
@@ -766,7 +769,7 @@ fn local_crossing(points: &[Parity], f: f64) -> Option<(f64, f64)> {
     (slope.abs() < 0.5 && price.is_finite() && price > 0.).then_some((price, error))
 }
 
-fn crossing_drop(books: &[Vec<Parity>], at: &CarryCurve, j: usize) -> bool {
+fn crossing_drop(books: &[Vec<Parity>], at: &Carry, j: usize) -> bool {
     let Some(next) = books.get(j + 1) else {
         return false;
     };
@@ -794,7 +797,7 @@ fn crossing_drop(books: &[Vec<Parity>], at: &CarryCurve, j: usize) -> bool {
 fn cash_evidence(
     chain: &PreparedChain<'_>,
     books: &[Vec<Parity>],
-    at: &CarryCurve,
+    at: &Carry,
     support: &[bool],
     j: usize,
 ) -> Option<f64> {
@@ -904,11 +907,11 @@ fn corroborated(mut drops: Vec<(f64, f64)>) -> bool {
 
 fn crossings(
     chain: &PreparedChain<'_>,
-    raw: &CarryCurve,
+    raw: &Carry,
     cfg: &AmericanFitConfig,
     books: &[Vec<Parity>],
     tick: f64,
-) -> Result<(CarryCurve, Vec<bool>, SpotAnchor)> {
+) -> Result<(Carry, Vec<bool>, SpotAnchor)> {
     let n = raw.f.len();
     let mut f = raw.f.clone();
     let mut rates = vec![];
@@ -940,7 +943,7 @@ fn crossings(
     let d0 = discount(0, rate);
     let front = f[0] * d0;
     let t0 = raw.times[0];
-    let (ac0, _) = CarryCurve::caps(t0);
+    let (ac0, _) = carry_caps(t0);
     let slack = (0.002 * front).max(4. * tick);
     let up = (cfg.max_rate * t0).exp().max(ac0);
     let plausible = |s: f64| {
@@ -985,7 +988,7 @@ fn crossings(
     } else {
         raw.s0
     });
-    let pilot = raw.trial(chain, spot, f, d, vec![0.; raw.f.len()])?;
+    let pilot = trial_carry(raw, chain, spot, f, d, vec![0.; raw.f.len()])?;
     Ok((pilot, support, anchor))
 }
 
@@ -1027,7 +1030,7 @@ struct InteriorDrops {
 struct DropScan<'a> {
     chain: &'a PreparedChain<'a>,
     books: &'a [Vec<Parity>],
-    pilot: &'a CarryCurve,
+    pilot: &'a Carry,
     support: &'a [bool],
     pair_uncertainty: &'a [f64],
     anchor: SpotAnchor,
@@ -1115,7 +1118,7 @@ impl DropScan<'_> {
 struct DeclaredRefutation<'a> {
     chain: &'a PreparedChain<'a>,
     books: &'a [Vec<Parity>],
-    base: &'a CarryCurve,
+    base: &'a Carry,
     base_h: &'a [f64],
     support: &'a [bool],
     endogenous_allowed: &'a [bool],
@@ -1146,7 +1149,7 @@ impl DeclaredRefutation<'_> {
             }
             let left_d = j.checked_sub(1).map_or(1.0, |i| self.base.d[i]);
             let d_ex = log_discount_between(left_d, self.base.d[j], decl.weight).exp();
-            let pv_cap = CarryCurve::caps(self.base.times[j]).1 * self.base.s0;
+            let pv_cap = carry_caps(self.base.times[j]).1 * self.base.s0;
             let raw_pv = cash_amount * d_ex;
             let pv_decl = if raw_pv.is_finite() {
                 raw_pv.min(pv_cap)
@@ -1311,6 +1314,7 @@ mod tests {
     use crate::RatePoint;
     use crate::calibrate::american::fit;
     use crate::calibrate::american::tests::spot::chain_at_rate;
+    use crate::engine::american_seed;
     use crate::ir::contract::ResolvedQuoteSelection;
     use crate::parity::screen_american;
     use crate::unfold;
@@ -1339,7 +1343,7 @@ mod tests {
             .collect::<Vec<_>>();
         spot_seed(
             &screened.working,
-            (&screened).into(),
+            american_seed(&screened),
             &cfg,
             &bounds,
             CashPolicy::Joint,
@@ -1401,7 +1405,7 @@ mod tests {
         clamp_feasible(100., &mut f, &mut d, &times, &bounds, true);
         assert_eq!(d, [0.99, 0.99, 0.95]);
         for j in 0..3 {
-            assert_eq!(f[j], CarryCurve::caps(times[j]).0 * 100. / d[j]);
+            assert_eq!(f[j], carry_caps(times[j]).0 * 100. / d[j]);
         }
 
         let mut f = [140.; 3];
@@ -1539,7 +1543,7 @@ mod tests {
         // Control: Joint policy detects the early-exercise plateau and opens a cash window.
         let joint_seed = spot_seed(
             &screened.working,
-            (&screened).into(),
+            american_seed(&screened),
             &cfg,
             &bounds,
             CashPolicy::Joint,
@@ -1554,7 +1558,7 @@ mod tests {
         // and produce an audit-passing surface with zero dividends.
         let smooth_seed = spot_seed(
             &screened.working,
-            (&screened).into(),
+            american_seed(&screened),
             &cfg,
             &bounds,
             CashPolicy::NoPayments,
@@ -1569,14 +1573,15 @@ mod tests {
         let solved = fit(
             &listed,
             &screened.working,
-            (&screened).into(),
+            american_seed(&screened),
             &cfg,
             &selection,
             None,
             CashPolicy::NoPayments,
         )?;
-        assert!(solved.surface.carry().dividends().unwrap().is_empty());
-        let audit = crate::audit_surface(&solved.surface, Some(&input), 1e-4, 0.0)?;
+        let surface = crate::Surface::from_test_fit(solved.surface, cfg.american.min_tree_steps);
+        assert!(surface.carry().dividends().unwrap().is_empty());
+        let audit = crate::audit_surface(&surface, Some(&input), 1e-4, 0.0)?;
         assert!(audit.passed, "{audit:?}");
         Ok(())
     }

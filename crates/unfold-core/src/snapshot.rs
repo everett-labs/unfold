@@ -18,3 +18,6 @@ mod carry;
 mod codec;
 
 pub use crate::snapshot::codec::SurfaceSnapshot;
+
+pub(crate) use crate::snapshot::codec::export;
+pub(crate) use crate::snapshot::codec::restore;

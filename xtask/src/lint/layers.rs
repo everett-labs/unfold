@@ -19,17 +19,22 @@
 //! Runtime caches such as `OnceLock` belong outside the intermediate representation.
 
 use std::fmt;
+use std::iter;
 
 use proc_macro2::Span;
 use proc_macro2::TokenStream;
 use syn::File;
+use syn::GenericArgument;
 use syn::Item;
+use syn::ItemImpl;
 use syn::ItemMod;
 use syn::ItemUse;
 use syn::Macro;
 use syn::Meta;
 use syn::Path;
+use syn::PathArguments;
 use syn::Token;
+use syn::Type;
 use syn::Visibility;
 use syn::punctuated::Punctuated;
 use syn::spanned::Spanned;
@@ -72,7 +77,7 @@ const LAYER_POLICIES: &[LayerPolicy] = &[
             Module("ir"),
         ],
         kind: Library(Ordered(&[
-            "prices", "contract", "input", "chain", "carry", "spline",
+            "prices", "contract", "chain", "carry", "spline", "surface",
         ])),
         forbidden_external: &["clarabel"],
     },
@@ -80,7 +85,7 @@ const LAYER_POLICIES: &[LayerPolicy] = &[
         module: "pricing",
         layer: "L2",
         allowed_internal: &[Module("support"), Module("ir"), Module("pricing")],
-        kind: Library(Ordered(&["black", "surface", "american", "calendar"])),
+        kind: Library(Ordered(&["black", "american", "calendar"])),
         forbidden_external: &["clarabel"],
     },
     LayerPolicy {
@@ -130,7 +135,7 @@ const LAYER_POLICIES: &[LayerPolicy] = &[
             Module("pricing"),
             Module("query"),
         ],
-        kind: Library(Unrestricted(&["audit", "carry", "expiry"])),
+        kind: Library(Unrestricted(&["audit", "cache", "carry", "expiry"])),
         forbidden_external: &["clarabel"],
     },
     LayerPolicy {
@@ -158,6 +163,24 @@ const LAYER_POLICIES: &[LayerPolicy] = &[
             Module("query"),
             Module("snapshot"),
             Module("engine"),
+        ],
+        kind: Facade,
+        forbidden_external: &["clarabel"],
+    },
+    LayerPolicy {
+        module: "api",
+        layer: "L5",
+        allowed_internal: &[
+            Module("support"),
+            Module("ir"),
+            Module("pricing"),
+            Module("prepare"),
+            Module("parity"),
+            Module("calibrate"),
+            Module("query"),
+            Module("snapshot"),
+            Module("engine"),
+            Module("api"),
         ],
         kind: Facade,
         forbidden_external: &["clarabel"],
@@ -208,6 +231,54 @@ impl Rule for LayerBoundaries {
                 Facade => check_facade_item(policy, item, ctx, diagnostics),
             }
         }
+    }
+
+    fn check_impl(
+        &self,
+        item: &ItemImpl,
+        ctx: &FileContext<'_>,
+        diagnostics: &mut Diagnostics<'_>,
+    ) {
+        let Some(policy) = active_policy(ctx) else {
+            return;
+        };
+        let src = policy.module;
+        if is_test_only(&item.attrs) {
+            return;
+        }
+        let ty = nominal_path(&item.self_ty);
+        if ty.is_some_and(|path| local_path(path, ctx, false)) {
+            return;
+        }
+        let name = ty.and_then(|path| path.segments.last()).map_or_else(
+            || "non-nominal type".to_owned(),
+            |segment| segment.ident.to_string(),
+        );
+        let Some((_, trait_path, _)) = &item.trait_ else {
+            diagnostics.report(
+                item.span(),
+                format_args!(
+                    "inherent impl for `{name}` must live in its defining top-level module, not `{src}`"
+                ),
+            );
+            return;
+        };
+        if local_path(trait_path, ctx, true) {
+            return;
+        }
+        let Some(last) = trait_path.segments.last() else {
+            return;
+        };
+        if has_local_input(item, &last.arguments, ctx) {
+            return;
+        }
+        diagnostics.report(
+            item.span(),
+            format_args!(
+                "orphan impl of `{}` for `{name}` in `{src}`: define the trait, self type or a trait argument in this top-level module",
+                last.ident
+            ),
+        );
     }
 
     fn check_mod(&self, item: &ItemMod, ctx: &FileContext<'_>, diagnostics: &mut Diagnostics<'_>) {
@@ -278,7 +349,7 @@ impl Rule for LayerBoundaries {
         if !leading_colon && path.segments.len() == 1 {
             let ident = &path.segments[0].ident;
             if let Some(policy) = active_policy(ctx) {
-                check_cache(
+                check_ir_name(
                     policy,
                     normalize_ident(&ident.to_string()),
                     ident.span(),
@@ -330,10 +401,11 @@ impl Rule for LayerBoundaries {
         for_each_macro(tokens, &mut |ident| check_include(ident, diagnostics));
         let check_ident = |name: &str, span, diagnostics: &mut Diagnostics<'_>| {
             if let Some(policy) = active_policy(ctx) {
-                check_cache(policy, name, span, ctx, diagnostics);
+                check_ir_name(policy, name, span, ctx, diagnostics);
             }
         };
         scan_tokens(tokens, &mut |item| match item {
+            ScannedItem::Impl(item) => self.check_impl(item, ctx, diagnostics),
             ScannedItem::Use(item) => self.check_use(item, ctx, diagnostics),
             ScannedItem::Ident(ident) => {
                 check_ident(&ident.name, ident.span, diagnostics);
@@ -426,6 +498,93 @@ struct LayerPolicy {
     allowed_internal: &'static [InternalTarget],
     kind: ModuleKind,
     forbidden_external: &'static [&'static str],
+}
+
+// For a foreign trait, inspect Self first, then each type argument in order.
+// An uncovered parameter before the first local input makes the impl orphaned.
+fn has_local_input(item: &ItemImpl, args: &PathArguments, ctx: &FileContext<'_>) -> bool {
+    let args = match args {
+        PathArguments::AngleBracketed(args) => Some(&args.args),
+        _ => None,
+    };
+    let types = args.into_iter().flatten().filter_map(|arg| match arg {
+        GenericArgument::Type(ty) => Some(ty),
+        _ => None,
+    });
+    let inputs = iter::once(item.self_ty.as_ref()).chain(types);
+    for path in inputs.filter_map(trait_input_path) {
+        if item.generics.type_params().any(|p| path.is_ident(&p.ident)) {
+            return false;
+        }
+        if local_path(path, ctx, false) {
+            return true;
+        }
+    }
+    false
+}
+
+// Box, like a reference, is fundamental for trait coherence.
+fn trait_input_path(ty: &Type) -> Option<&Path> {
+    let path = nominal_path(ty)?;
+    let last = path.segments.last()?;
+    let boxed = last.ident == "Box"
+        && (path.segments.len() == 1
+            || (path.segments.len() == 3
+                && path.segments[1].ident == "boxed"
+                && (path.segments[0].ident == "std" || path.segments[0].ident == "alloc")));
+    let (true, PathArguments::AngleBracketed(args)) = (boxed, &last.arguments) else {
+        return Some(path);
+    };
+    match args.args.first() {
+        Some(GenericArgument::Type(inner)) => trait_input_path(inner),
+        _ => Some(path),
+    }
+}
+
+// References preserve locality. A local type nested in Vec<Local> does not
+// make Vec local, nor does an associated type inherit its owner's locality.
+fn nominal_path(ty: &Type) -> Option<&Path> {
+    match ty {
+        Type::Reference(r) => nominal_path(&r.elem),
+        Type::Group(g) => nominal_path(&g.elem),
+        Type::Paren(p) => nominal_path(&p.elem),
+        Type::Path(p) if p.qself.is_none() => Some(&p.path),
+        _ => None,
+    }
+}
+
+fn local_path(path: &Path, ctx: &FileContext<'_>, is_trait: bool) -> bool {
+    let src = &ctx.module_path[0];
+    let defs = ctx.definitions.get(src);
+    let (Some(defs), Some(last)) = (defs, path.segments.last()) else {
+        return false;
+    };
+    if path.leading_colon.is_some() {
+        return false;
+    }
+    if path.segments.len() > 1
+        && !(path.segments[0].ident == "crate" && path.segments[1].ident == src.as_str())
+    {
+        return false;
+    }
+    let names = if is_trait { &defs.traits } else { &defs.types };
+    let name = normalize_ident(&last.ident.to_string()).to_owned();
+    let key = if path.segments.len() == 1 {
+        let mut key = ctx.module_path.to_vec();
+        key.push(name.clone());
+        key
+    } else {
+        path.segments
+            .iter()
+            .skip(1)
+            .map(|part| normalize_ident(&part.ident.to_string()).to_owned())
+            .collect()
+    };
+    match defs.bindings.get(&key) {
+        Some(Some(original)) => names.contains(original),
+        Some(None) => false,
+        None => names.contains(&name),
+    }
 }
 
 fn sets_path(meta: &Meta) -> bool {
@@ -658,18 +817,32 @@ fn report_forbidden_external(
     );
 }
 
-fn check_cache(
+fn check_ir_name(
     policy: &LayerPolicy,
     name: &str,
     span: Span,
     ctx: &FileContext<'_>,
     diagnostics: &mut Diagnostics<'_>,
 ) {
-    if policy.module == "ir" && name == "OnceLock" {
+    if policy.module == "ir"
+        && (matches!(
+            name,
+            "OnceLock"
+                | "LazyLock"
+                | "RefCell"
+                | "Cell"
+                | "OnceCell"
+                | "LazyCell"
+                | "UnsafeCell"
+                | "Mutex"
+                | "RwLock"
+                | "Arc"
+        ) || name.starts_with("Atomic"))
+    {
         diagnostics.report(
             span,
             format_args!(
-                "layer violation in `{}` (L1): `OnceLock` is forbidden in `ir`",
+                "layer violation in `{}` (L1): `{name}` is forbidden in `ir`",
                 source_label(ctx)
             ),
         );
@@ -687,8 +860,22 @@ fn check_path_ref(path: PathRef<'_>, ctx: &FileContext<'_>, diagnostics: &mut Di
     let Some(policy) = active_policy(ctx) else {
         return;
     };
+    if let ("ir", "std" | "core", Some(module @ ("cell" | "sync"))) = (
+        policy.module,
+        first,
+        path.segments.get(1).map(String::as_str),
+    ) {
+        diagnostics.report(
+            path.span,
+            format_args!(
+                "layer violation in `{}` (L1): `{first}::{module}` is forbidden in `ir`",
+                source_label(ctx)
+            ),
+        );
+        return;
+    }
     for segment in path.segments {
-        check_cache(policy, segment, path.span, ctx, diagnostics);
+        check_ir_name(policy, segment, path.span, ctx, diagnostics);
     }
 
     let (is_use, is_glob) = match path.kind {
@@ -893,9 +1080,9 @@ mod tests {
             let mut errors = Vec::new();
             let mut scan = CrateScan::new(name, Path::new("src"), &mut errors);
             scan.collect_source(
-                PathBuf::from("src/ir/input.rs"),
+                PathBuf::from("src/ir/chain.rs"),
                 SourceScope::Production,
-                vec!["ir".into(), "input".into()],
+                vec!["ir".into(), "chain".into()],
                 "use std::sync::OnceLock;",
             );
             scan.run(RULES);
@@ -921,7 +1108,7 @@ mod tests {
     use clarabel::solver::DefaultSolver;
 
     use crate::engine::unfold;
-    use crate::pricing::surface::Surface;
+    use crate::ir::surface::SurfaceRef;
     use crate::support::parallel::map_indices;
 
     #[test]
@@ -939,7 +1126,7 @@ mod tests {
 use clarabel::algebra::CscMatrix;
 use clarabel::solver::DefaultSolver;
 
-use crate::pricing::surface::Surface;
+use crate::ir::surface::SurfaceRef;
 use crate::prepare::Contrast;
 use crate::pricing::american::ExerciseTree;
 use crate::support::parallel::map_indices;
@@ -951,7 +1138,7 @@ use crate::support::parallel::map_indices;
         let parity_qp = r#"
 use clarabel::solver::DefaultSolver;
 
-use crate::ir::carry::CarryCurve;
+use crate::ir::carry::Carry;
 use crate::prepare::Contrast;
 use crate::pricing::black::black_price;
 use crate::support::error::Result;
@@ -959,7 +1146,7 @@ use crate::support::error::Result;
         assert!(scan_unfold(SourceScope::Production, &["parity", "qp"], parity_qp).is_empty());
 
         let pricing_calendar = r#"
-use crate::pricing::surface::Surface;
+use crate::ir::surface::SurfaceRef;
 use crate::pricing::american::ExerciseTree;
 use crate::pricing::black::black_price;
 use crate::support::error::Result;
@@ -1047,7 +1234,7 @@ pub mod config {
         let forward_ok = scan_unfold(
             SourceScope::Production,
             &["ir", "spline"],
-            "use crate::ir::carry::CarryCurve;\nuse crate::support::error::Result;\nuse crate::support::numerics::norm_cdf;",
+            "use crate::ir::carry::Carry;\nuse crate::support::error::Result;\nuse crate::support::numerics::norm_cdf;",
         );
         assert!(forward_ok.is_empty(), "{forward_ok:?}");
     }
@@ -1084,9 +1271,9 @@ pub mod config {
         for (layer, modules) in [
             (
                 "ir",
-                &["prices", "contract", "input", "chain", "carry", "spline"][..],
+                &["prices", "contract", "chain", "carry", "spline", "surface"][..],
             ),
-            ("pricing", &["black", "surface", "american", "calendar"][..]),
+            ("pricing", &["black", "american", "calendar"][..]),
         ] {
             for (i, src) in modules.iter().enumerate() {
                 for (j, dst) in modules.iter().enumerate() {
@@ -1124,10 +1311,10 @@ pub mod config {
                 source,
             );
             assert!(
-                matches!(&errors[..], [e] if e.contains("`OnceLock` is forbidden")),
+                !errors.is_empty() && errors.iter().all(|e| e.contains("is forbidden in `ir`")),
                 "{source}: {errors:?}"
             );
-            let allowed = scan_unfold(SourceScope::Production, &["pricing", "surface"], source);
+            let allowed = scan_unfold(SourceScope::Production, &["pricing", "american"], source);
             assert!(allowed.is_empty(), "{source}: {allowed:?}");
         }
     }
@@ -1139,7 +1326,7 @@ pub mod config {
             mod tests { use std::sync::OnceLock; }
             fn describe() { explain!("OnceLock"); }
         "#;
-        assert!(scan_unfold(SourceScope::Production, &["ir", "input"], source).is_empty());
+        assert!(scan_unfold(SourceScope::Production, &["ir", "chain"], source).is_empty());
         assert!(
             scan_unfold(
                 SourceScope::Test,
@@ -1320,7 +1507,7 @@ fn inline_uses() {
     fn libraries_require_registered_external_crate_visible_modules() {
         for (library, child) in [
             ("ir", "carry"),
-            ("pricing", "surface"),
+            ("pricing", "american"),
             ("support", "error"),
             ("query", "expiry"),
         ] {
@@ -1362,7 +1549,14 @@ fn inline_uses() {
 
     #[test]
     fn facades_reject_implementation_items_even_in_test_scope() {
-        for facade in ["prepare", "parity", "calibrate", "snapshot", "engine"] {
+        for facade in [
+            "prepare",
+            "parity",
+            "calibrate",
+            "snapshot",
+            "engine",
+            "api",
+        ] {
             for source in [
                 "fn run() {}",
                 "struct Data;",
@@ -1408,8 +1602,8 @@ fn inline_uses() {
             rejects(&["parity"], source, "glob re-exports");
         }
         for source in [
-            "pub(crate) use crate::ir::carry::CarryCurve;",
-            "pub use crate::{parity::screen::Foo, ir::carry::CarryCurve};",
+            "pub(crate) use crate::ir::carry::Carry;",
+            "pub use crate::{parity::screen::Foo, ir::carry::Carry};",
             "pub use std::fmt::Debug;",
             "pub use ::foreign::Foo;",
             "pub use crate::parity;",
@@ -1528,6 +1722,198 @@ fn inline_uses() {
         accepts(
             &["engine", "api"],
             r#"#[cfg(test)] include!("test.rs"); const TEXT: &str = include_str!("text");"#,
+        );
+    }
+
+    #[test]
+    fn ir_rejects_cell_and_sync_modules_even_behind_groups_and_macros() {
+        for source in [
+            "use std::cell::RefCell;",
+            "use core::{cell::{Cell as Slot}};",
+            "type Lock = std::sync::Mutex<u8>;",
+            "struct S { cache: std::sync::OnceLock<u8> }",
+            "fn read() { let _ = core::sync::atomic::AtomicBool::new(false); }",
+            "use std::sync as shared;",
+            "use core::cell::*;",
+            "make!(nested!(::core::sync::atomic::Ordering::Relaxed));",
+            "macro_rules! m { () => { use std::{sync::mpsc, cell::Ref}; } }",
+            "make!(RefCell<u8>, RwLock<u8>, Arc<u8>, LazyLock<u8>, AtomicUsize);",
+        ] {
+            rejects(&["ir", "surface"], source, "is forbidden in `ir`");
+            accepts(&["query", "cache"], source);
+            accepts(&["api", "surface"], source);
+        }
+        accepts(
+            &["ir", "surface"],
+            "use core::ops::Range; use std::iter::once;",
+        );
+    }
+
+    #[test]
+    fn api_assembles_lower_layers_without_creating_reverse_edges() {
+        accepts(&[], "mod api; pub use crate::api::Surface;");
+        accepts(
+            &["api"],
+            "mod surface; pub use crate::api::surface::Surface;",
+        );
+        accepts(
+            &["api", "surface"],
+            "use crate::ir::surface::SurfaceRef; use crate::engine::FitConfig;",
+        );
+        rejects(
+            &["engine", "fit"],
+            "use crate::api::Surface;",
+            "not an allowed dependency",
+        );
+        rejects(
+            &["api", "surface"],
+            "use clarabel::solver::DefaultSolver;",
+            "is forbidden",
+        );
+    }
+
+    #[test]
+    fn impl_ownership_is_collected_across_files_before_checking() {
+        let mut errors = Vec::new();
+        let mut scan = CrateScan::new("unfold-core", Path::new("src"), &mut errors);
+        for (module, file, source) in [
+            (
+                "prepare",
+                "quotes",
+                "impl Chain {} impl Local for Remote {} impl Remote {}",
+            ),
+            ("prepare", "input", "struct Chain; trait Local {}"),
+            ("ir", "chain", "struct Remote; impl Remote {}"),
+        ] {
+            scan.collect_source(
+                format!("src/{module}/{file}.rs").into(),
+                SourceScope::Production,
+                vec![module.into(), file.into()],
+                source,
+            );
+        }
+        scan.run(&[&LayerBoundaries]);
+        assert_eq!(errors.len(), 1, "{errors:?}");
+        assert!(errors[0].contains(
+            "inherent impl for `Remote` must live in its defining top-level module, not `prepare`"
+        ));
+    }
+
+    #[test]
+    fn only_nominal_definitions_confer_inherent_impl_ownership() {
+        let module = &["query", "expiry"];
+        accepts(
+            module,
+            "struct A<T>(T); impl<T> A<T> {} enum B {} impl B {} union C { v:u32 } impl C {}",
+        );
+        accepts(
+            module,
+            "mod inner { struct S; impl S {} } #[cfg(test)] impl Remote {}",
+        );
+        for source in [
+            "type Alias = Remote; impl Alias {}",
+            "type Alias<T> = Remote<T>; impl<T> Alias<T> {}",
+            "struct Local; impl Remote<Local> {}",
+            "struct Local; impl crate::ir::chain::Local {}",
+            "#[cfg(test)] struct Remote; impl Remote {}",
+            "fn f() { impl Remote {} }",
+        ] {
+            rejects(module, source, "inherent impl for");
+        }
+    }
+
+    #[test]
+    fn explicit_bindings_shadow_unrelated_local_names() {
+        let module = &["query", "expiry"];
+        accepts(
+            module,
+            "mod inner { pub struct A; } use crate::query::expiry::inner::A as Local; impl Local {}",
+        );
+        for source in [
+            "mod inner { struct A; } type A = Remote; impl A {}",
+            "mod inner { struct A; } use crate::ir::chain::A; impl A {}",
+            "mod inner { struct A; } use crate::ir::chain::Remote as A; impl A {}",
+        ] {
+            rejects(module, source, "inherent impl for");
+        }
+    }
+
+    #[test]
+    fn trait_impl_needs_local_trait_self_or_direct_argument() {
+        let module = &["api", "surface"];
+        accepts(
+            module,
+            r#"
+            struct Local;
+            trait Here {}
+            impl Here for Remote {}
+            impl fmt::Display for Local {}
+            impl From<&Local> for Remote {}
+            impl<'a> From<&'a mut Local> for Remote {}
+            impl Other<Remote, Local> for Foreign {}
+        "#,
+        );
+        for source in [
+            "impl fmt::Display for Remote {}",
+            "struct Local; impl Display for Remote<Local> {}",
+            "struct Local; impl From<Vec<Local>> for Remote {}",
+            "type Alias = Remote; impl From<&Alias> for Foreign {}",
+            "impl From<&Other> for Remote {}",
+        ] {
+            rejects(module, source, "orphan impl");
+        }
+    }
+
+    #[test]
+    fn trait_inputs_require_locality_before_an_uncovered_parameter() {
+        let module = &["api", "surface"];
+        accepts(module, "struct Local; impl Display for Box<Local> {}");
+        accepts(
+            module,
+            "struct Local; impl<T> Other<&Local, T> for Remote {}",
+        );
+        accepts(
+            module,
+            "struct Local; impl<T> Other<Vec<T>, Local> for Remote {}",
+        );
+        for source in [
+            "struct Local; impl<T> From<Local> for T {}",
+            "struct Local; impl<T> Other<&T, Local> for Remote {}",
+            "struct Local; impl<T> Other<Box<T>, Local> for Remote {}",
+        ] {
+            rejects(module, source, "orphan impl");
+        }
+    }
+
+    #[test]
+    fn macro_templates_check_impl_headers_independently_of_method_bodies() {
+        let module = &["query", "expiry"];
+        accepts(
+            module,
+            "struct Local; macro_rules! m { () => { impl Local {} } }",
+        );
+        accepts(
+            module,
+            "make!(fn f() -> impl Iterator<Item=u8> { values() });",
+        );
+        accepts(
+            module,
+            "macro_rules! m { () => { #[cfg(test)] impl Remote {} } }",
+        );
+        rejects(
+            module,
+            "macro_rules! m { ($body:block) => { impl Remote { fn run() $body } } }",
+            "inherent impl for `Remote`",
+        );
+        rejects(
+            module,
+            "outer!(inner!(impl Display for Remote {}));",
+            "orphan impl",
+        );
+        rejects(
+            module,
+            "macro_rules! m { () => { impl $crate::ir::chain::Remote {} } }",
+            "inherent impl for `Remote`",
         );
     }
 }

@@ -14,21 +14,33 @@
 
 //! Single-shot European joint spline calibration at fixed carry.
 
+use crate::calibrate::candidate::Candidate;
 use crate::calibrate::probe::Probe;
-use crate::ir::carry::CarryCurve;
-use crate::ir::spline::SplineSolution;
-use crate::pricing::surface::Surface;
+use crate::ir::contract::ResolvedQuoteSelection;
+use crate::ir::surface::FittedSurface;
+use crate::pricing::american::Anchor;
 use crate::support::error::Result;
 use crate::support::error::SolverStatus;
 
 impl Probe<'_> {
     pub(crate) fn solve(
         self,
-        anchor: Option<&Surface>,
-        surface: impl Fn(SplineSolution, CarryCurve) -> Surface,
-    ) -> Result<(Surface, SolverStatus)> {
+        anchor: Option<Anchor<'_>>,
+        selection: &[ResolvedQuoteSelection],
+        min_tree_steps: usize,
+    ) -> Result<(FittedSurface, SolverStatus)> {
+        let surface = |spline, carry| {
+            Candidate::new(
+                spline,
+                carry,
+                self.chain.spec,
+                selection.to_vec(),
+                min_tree_steps,
+                self.cfg.solver_tol,
+            )
+        };
         let (surface, status, _) = self.program(anchor, &mut Vec::new(), &surface, None, None)?;
-        Ok((surface, status))
+        Ok((surface.data, status))
     }
 }
 

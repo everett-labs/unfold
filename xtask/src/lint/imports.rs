@@ -166,7 +166,7 @@ fn scan_import_tokens(
     diagnostics: &mut Diagnostics<'_>,
 ) {
     scan_tokens(tokens, &mut |scanned| match scanned {
-        ScannedItem::Ident(_) => {}
+        ScannedItem::Ident(_) | ScannedItem::Impl(_) => {}
         ScannedItem::Use(item) => check_use_item(item, ctx, diagnostics),
         ScannedItem::Path(path) => {
             if path.leading_colon || path.preceded_by_dollar {

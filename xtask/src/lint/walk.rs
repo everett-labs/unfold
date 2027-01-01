@@ -15,6 +15,7 @@
 //! AST traversal that dispatches live nodes to lint rules, switching
 //! `#[cfg(test)]`-only subtrees from `SourceScope::Production` to `SourceScope::Test`.
 
+use std::collections::BTreeMap;
 use std::collections::BTreeSet;
 
 use syn::Arm;
@@ -47,6 +48,7 @@ use syn::punctuated::Punctuated;
 use syn::visit;
 use syn::visit::Visit;
 
+use crate::lint::Definitions;
 use crate::lint::Diagnostics;
 use crate::lint::FileContext;
 use crate::lint::Rule;
@@ -59,6 +61,7 @@ pub(super) struct WalkInput<'a> {
     pub module_path: Vec<String>,
     pub value_reexports: &'a BTreeSet<Vec<String>>,
     pub crate_modules: &'a BTreeSet<Vec<String>>,
+    pub definitions: &'a BTreeMap<String, Definitions>,
     pub root_reexports: &'a BTreeSet<String>,
     pub source: &'a str,
     pub rules: &'a [&'a dyn Rule],
@@ -74,6 +77,7 @@ pub(super) fn walk_file(file: &File, input: WalkInput<'_>, diagnostics: &mut Dia
         module_path: input.module_path,
         value_reexports: input.value_reexports,
         crate_modules: input.crate_modules,
+        definitions: input.definitions,
         root_reexports: input.root_reexports,
         source: input.source,
         rules: input.rules,
@@ -91,6 +95,7 @@ struct AstWalker<'a, 'b> {
     module_path: Vec<String>,
     value_reexports: &'a BTreeSet<Vec<String>>,
     crate_modules: &'a BTreeSet<Vec<String>>,
+    definitions: &'a BTreeMap<String, Definitions>,
     root_reexports: &'a BTreeSet<String>,
     source: &'a str,
     rules: &'a [&'a dyn Rule],
@@ -111,6 +116,7 @@ impl AstWalker<'_, '_> {
             is_crate_root: self.is_crate_root,
             value_reexports: self.value_reexports,
             crate_modules: self.crate_modules,
+            definitions: self.definitions,
             root_reexports: self.root_reexports,
             source: self.source,
         };
@@ -262,6 +268,11 @@ impl<'ast> Visit<'ast> for AstWalker<'_, '_> {
         self.in_block = true;
         visit::visit_block(self, block);
         self.in_block = prev;
+    }
+
+    fn visit_item_impl(&mut self, item: &'ast syn::ItemImpl) {
+        self.dispatch(|rule, ctx, diagnostics| rule.check_impl(item, ctx, diagnostics));
+        visit::visit_item_impl(self, item);
     }
 
     fn visit_item_mod(&mut self, item: &'ast ItemMod) {

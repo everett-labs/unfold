@@ -16,7 +16,7 @@
 
 use std::borrow::Cow;
 
-use crate::ir::carry::CarryCurve;
+use crate::ir::carry::Carry;
 use crate::ir::chain::PreparedChain;
 use crate::ir::chain::Row;
 use crate::ir::contract::OptionKind;
@@ -43,7 +43,7 @@ pub(crate) struct ExercisePlateau {
 /// Pre-screened chain, initial carry curve, and exercise-plateau windows for direct American fits.
 pub(crate) struct ScreenedCarry<'a> {
     pub working: Cow<'a, PreparedChain<'a>>,
-    pub carry: CarryCurve,
+    pub carry: Carry,
     pub plateaus: Vec<ExercisePlateau>,
 }
 

@@ -14,70 +14,71 @@
 
 //! Validate external rates and dividends and build linear carry from fitted inputs.
 
-use crate::ir::carry::CarryCurve;
+use crate::ir::carry::Carry;
 use crate::ir::carry::CarrySource;
 use crate::ir::carry::DividendSchedule;
 use crate::ir::carry::ForwardCurve;
 use crate::ir::carry::MIN_PUBLISHED_DIVIDEND_RATIO;
+use crate::ir::chain::MIN_DIVIDEND_EX_TIME;
 use crate::ir::chain::PreparedChain;
 use crate::ir::chain::PreparedDividend;
 use crate::ir::chain::PreparedRateCurve;
 use crate::ir::chain::RateNode;
+use crate::ir::chain::same_maturity;
 use crate::ir::contract::ContractSpec;
-use crate::ir::input::DeclaredDividend;
-use crate::ir::input::ExpiryQuotes;
-use crate::ir::input::MIN_DIVIDEND_EX_TIME;
-use crate::ir::input::RatePoint;
-use crate::ir::input::same_maturity;
+use crate::prepare::DeclaredDividend;
+use crate::prepare::ExpiryQuotes;
+use crate::prepare::RatePoint;
 use crate::support::error::Result;
 use crate::support::error::UnfoldError;
 
-impl PreparedRateCurve {
-    pub(crate) fn new(spec: ContractSpec, points: &[RatePoint]) -> Result<Option<Self>> {
-        if points.is_empty() {
-            return Ok(None);
-        }
-        if spec.is_futures_style_margin() || spec.is_inverse() {
-            exn::bail!(UnfoldError::invalid_input(
-                "rate_curve requires an upfront linear contract"
-            ));
-        }
-        let mut sorted = Vec::with_capacity(points.len());
-        for (i, point) in points.iter().enumerate() {
-            if !positive(point.maturity) || !point.zero_rate.is_finite() {
-                exn::bail!(UnfoldError::invalid_input(format!(
-                    "rate_curve[{i}]: maturity must be finite and positive and zero_rate must be finite"
-                )));
-            }
-            let log_discount = -point.zero_rate * point.maturity;
-            if !log_discount.is_finite() || !positive(log_discount.exp()) {
-                exn::bail!(UnfoldError::invalid_input(format!(
-                    "rate_curve[{i}]: implied discount factor must be finite and positive"
-                )));
-            }
-            sorted.push((
-                i,
-                RateNode {
-                    maturity: point.maturity,
-                    zero_rate: point.zero_rate,
-                    log_discount,
-                },
-            ));
-        }
-        sorted.sort_by(|(_, a), (_, b)| a.maturity.total_cmp(&b.maturity));
-        for pair in sorted.windows(2) {
-            let (i, a) = pair[0];
-            let (j, b) = pair[1];
-            if same_maturity(a.maturity, b.maturity) {
-                exn::bail!(UnfoldError::invalid_input(format!(
-                    "rate_curve[{i}] and rate_curve[{j}] have indistinguishable maturities"
-                )));
-            }
-        }
-        Ok(Some(Self::from_nodes(
-            sorted.into_iter().map(|(_, node)| node).collect(),
-        )))
+pub(super) fn prepare_rates(
+    spec: ContractSpec,
+    points: &[RatePoint],
+) -> Result<Option<PreparedRateCurve>> {
+    if points.is_empty() {
+        return Ok(None);
     }
+    if spec.is_futures_style_margin() || spec.is_inverse() {
+        exn::bail!(UnfoldError::invalid_input(
+            "rate_curve requires an upfront linear contract"
+        ));
+    }
+    let mut sorted = Vec::with_capacity(points.len());
+    for (i, point) in points.iter().enumerate() {
+        if !positive(point.maturity) || !point.zero_rate.is_finite() {
+            exn::bail!(UnfoldError::invalid_input(format!(
+                "rate_curve[{i}]: maturity must be finite and positive and zero_rate must be finite"
+            )));
+        }
+        let log_discount = -point.zero_rate * point.maturity;
+        if !log_discount.is_finite() || !positive(log_discount.exp()) {
+            exn::bail!(UnfoldError::invalid_input(format!(
+                "rate_curve[{i}]: implied discount factor must be finite and positive"
+            )));
+        }
+        sorted.push((
+            i,
+            RateNode {
+                maturity: point.maturity,
+                zero_rate: point.zero_rate,
+                log_discount,
+            },
+        ));
+    }
+    sorted.sort_by(|(_, a), (_, b)| a.maturity.total_cmp(&b.maturity));
+    for pair in sorted.windows(2) {
+        let (i, a) = pair[0];
+        let (j, b) = pair[1];
+        if same_maturity(a.maturity, b.maturity) {
+            exn::bail!(UnfoldError::invalid_input(format!(
+                "rate_curve[{i}] and rate_curve[{j}] have indistinguishable maturities"
+            )));
+        }
+    }
+    Ok(Some(PreparedRateCurve::from_nodes(
+        sorted.into_iter().map(|(_, node)| node).collect(),
+    )))
 }
 
 pub(crate) fn prepare_declared_dividends(
@@ -210,7 +211,7 @@ pub(crate) fn linear_curve(
     forwards: Vec<f64>,
     sources: Vec<CarrySource>,
     publication: Publication,
-) -> Result<CarryCurve> {
+) -> Result<Carry> {
     let spec = chain.spec;
     let LinearCarry {
         prepaid,
@@ -225,9 +226,7 @@ pub(crate) fn linear_curve(
         .collect();
     let dividends = (!spec.is_futures())
         .then(|| match publication {
-            Publication::Threshold => {
-                DividendSchedule::new(&times, &discounts, steps, ex_times, spot)
-            }
+            Publication::Threshold => dividend_schedule(&times, &discounts, steps, ex_times, spot),
             Publication::Frozen => {
                 DividendSchedule::from_published(&times, &discounts, steps, ex_times)
             }
@@ -249,34 +248,30 @@ pub(crate) fn linear_curve(
     .linear(deliveries, discounts, prepaid, spot, dividends))
 }
 
+pub(crate) fn carry_caps(t: f64) -> (f64, f64) {
+    (prepaid_cap(t), dividend_cap(t))
+}
+
+pub(crate) fn dividend_schedule(
+    times: &[f64],
+    discounts: &[f64],
+    mut pv_steps: Vec<f64>,
+    ex_times: Vec<Option<f64>>,
+    spot: f64,
+) -> Result<DividendSchedule> {
+    // Preserve solver coordinates for damping. Apply the reporting
+    // threshold only to the schedule used for pricing and yields.
+    let raw_steps = pv_steps.clone();
+    for step in &mut pv_steps {
+        if *step < MIN_PUBLISHED_DIVIDEND_RATIO * spot {
+            *step = 0.;
+        }
+    }
+    DividendSchedule::build(times, discounts, raw_steps, pv_steps, ex_times)
+}
+
 fn positive(x: f64) -> bool {
     x.is_finite() && x > 0.0
-}
-
-impl CarryCurve {
-    pub(crate) fn caps(t: f64) -> (f64, f64) {
-        (prepaid_cap(t), dividend_cap(t))
-    }
-}
-
-impl DividendSchedule {
-    pub(crate) fn new(
-        times: &[f64],
-        discounts: &[f64],
-        mut pv_steps: Vec<f64>,
-        ex_times: Vec<Option<f64>>,
-        spot: f64,
-    ) -> Result<Self> {
-        // Preserve solver coordinates for damping. Apply the reporting
-        // threshold only to the schedule used for pricing and yields.
-        let raw_steps = pv_steps.clone();
-        for step in &mut pv_steps {
-            if *step < MIN_PUBLISHED_DIVIDEND_RATIO * spot {
-                *step = 0.;
-            }
-        }
-        Self::build(times, discounts, raw_steps, pv_steps, ex_times)
-    }
 }
 
 #[cfg(test)]
@@ -292,7 +287,7 @@ mod tests {
             RatePoint::from_discount(0.25, (-0.03_f64 * 0.25).exp()),
             RatePoint::new(0.5, 0.04),
         ];
-        let curve = PreparedRateCurve::new(spec, &points)?.unwrap();
+        let curve = prepare_rates(spec, &points)?.unwrap();
         // Flat zero-rate extrapolation before the first node and after the last node.
         assert!((curve.zero_rate(0.1) - 0.03).abs() < 1e-14);
         assert!((curve.discount(0.1) - (-0.03_f64 * 0.1).exp()).abs() < 1e-14);

@@ -21,16 +21,17 @@ use crate::OptionKind::Call;
 use crate::OptionKind::Put;
 use crate::Quote;
 use crate::QuoteSelection;
+use crate::Surface;
 use crate::audit_surface;
 use crate::calibrate::american::AmericanFit;
-use crate::calibrate::american::AmericanFitConfig;
 use crate::calibrate::american::CashPolicy;
 use crate::calibrate::american::fit;
 use crate::engine::FitConfig;
+use crate::engine::american_config;
+use crate::engine::american_seed;
 use crate::ir::contract::ResolvedQuoteSelection;
 use crate::parity::screen_american;
 use crate::pricing::black::black_price;
-use crate::pricing::surface::Surface;
 use crate::support::error::Result;
 use crate::support::testing::CrrMarket as Market;
 use crate::support::testing::american_spot_chain_at_rate;
@@ -53,7 +54,7 @@ fn fit_american_spot(input: &OptionChain, cfg: &FitConfig) -> Result<Surface> {
 }
 
 fn fit_american_spot_with_passes(input: &OptionChain, cfg: &FitConfig) -> Result<(Surface, usize)> {
-    let american = AmericanFitConfig::from(cfg);
+    let american = american_config(cfg);
     let listed = input.prepare()?;
     let screened = screen_american(&listed, &cfg.carry, cfg.quote_selection)?;
     assert_eq!(listed.spec, ContractSpec::linear_spot(American));
@@ -67,12 +68,13 @@ fn fit_american_spot_with_passes(input: &OptionChain, cfg: &FitConfig) -> Result
     } = fit(
         &listed,
         &screened.working,
-        (&screened).into(),
+        american_seed(&screened),
         &american,
         &selection,
         None,
         CashPolicy::Joint,
     )?;
+    let surface = Surface::from_test_fit(surface, cfg.american.min_tree_steps);
     let audit = audit_surface(&surface, Some(input), 1e-4, 0.)?;
     assert!(audit.passed, "{audit:?}");
     if input.expiries.len() > 1 {

@@ -30,9 +30,11 @@ use crate::OptionKind::Put;
 use crate::PremiumStyle::FuturesStyle;
 use crate::Quote;
 use crate::QuoteSelection;
+use crate::Surface;
 use crate::audit_surface;
 use crate::calibrate::SplineConfig;
 use crate::calibrate::basis::Basis;
+use crate::calibrate::candidate::Candidate;
 use crate::calibrate::probe::coupled_cut;
 use crate::calibrate::qp::Qp;
 use crate::calibrate::qp::Row;
@@ -46,11 +48,12 @@ use crate::ir::contract::ResolvedQuoteSelection;
 use crate::ir::prices::NormalizedCall;
 use crate::ir::spline::ExpirySpline;
 use crate::ir::spline::SplineSolution;
+use crate::ir::surface::FittedSurface;
 use crate::parity::estimate;
 use crate::pricing::american::TerminalPrices;
 use crate::pricing::black::black_price;
 use crate::pricing::black::normalized_call_from_w;
-use crate::pricing::surface::Surface;
+use crate::query::expiry::listed_expiries;
 use crate::score_quotes;
 use crate::support::testing::load_fixture;
 use crate::unfold;
@@ -328,26 +331,28 @@ fn slightly_inverted_anchor() -> crate::Result<Surface> {
     let fit = unfold(&chain)?.surface;
 
     // Copy the first slice and introduce a tiny inversion independent of solver accuracy.
-    let first = fit.curve(0).clone();
+    let first = fit.view().curve(0).clone();
     let mut second = first.clone();
     for piece in &mut second.pieces {
         piece[0] -= 1e-12;
     }
-    Ok(Surface::new(
-        SplineSolution {
-            slices: [first, second]
-                .map(|curve| ExpirySpline {
-                    curve,
-                    width: 0.1,
-                    quoted_strike_range: None,
-                })
-                .into(),
-        },
-        fit.carry().clone(),
-        fit.spec(),
-        fit.resolved_quote_selection().to_vec(),
-        fit.default_min_tree_steps,
-        1e-10,
+    Ok(Surface::from_test_fit(
+        FittedSurface::new(
+            SplineSolution {
+                slices: [first, second]
+                    .map(|curve| ExpirySpline {
+                        curve,
+                        width: 0.1,
+                        quoted_strike_range: None,
+                    })
+                    .into(),
+            },
+            fit.view().carry().clone(),
+            fit.spec(),
+            fit.view().resolved_quote_selection().to_vec(),
+            1e-10,
+        ),
+        fit.view().pricing.min_tree_steps,
     ))
 }
 
@@ -396,7 +401,7 @@ fn terminal_prices_match_standalone_audit_and_scoring() -> crate::Result<()> {
         // An in-spread price can change without affecting the aggregate metrics.
         let mut cache = TerminalPrices::default();
         let mut checked = 0;
-        for expiry in fit.surface.expiries().skip(3) {
+        for expiry in listed_expiries(fit.surface.view()).skip(3) {
             checked += 1;
             let scoring = expiry.pricer();
             for kind in [Call, Put] {
@@ -799,12 +804,14 @@ fn shifting_tree_variance_preserves_spline_prices() {
     let controls = [0.01, 0.05, 0.11].map(|c| [0.001, c, 0.002]);
     let curves = controls.iter().map(|c| basis.solve(c)).collect();
     let surface = Surface::from_test_curves(&chain, curves, 1e-9);
-    let (times, vars) = surface.atm_var_schedule(2).unwrap();
+    let (data, steps) = surface.into_test_fit();
+    let surface = Candidate::from_fit(data, steps);
+    let (times, vars) = surface.pricing().atm_var_schedule(2).unwrap();
     let (times, mut expected) = (times.to_vec(), vars.to_vec());
     expected[2] += 0.005;
     let call = normalized_call_from_w(1., expected[2]);
     let shifted = surface.shift_clock(1, NormalizedCall::new(call));
-    let (knots, vars) = shifted.atm_var_schedule(2).unwrap();
+    let (knots, vars) = shifted.pricing().atm_var_schedule(2).unwrap();
     assert_eq!(knots, times);
     assert_abs_diff_eq!(vars, expected.as_slice(), epsilon = 1e-10);
     let solution = shifted.into_solution();

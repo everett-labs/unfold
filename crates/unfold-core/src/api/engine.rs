@@ -12,86 +12,20 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use std::time::Instant;
-
 use exn::bail;
 
-use crate::calibrate::CashPolicy;
-use crate::calibrate::SplineConfig;
-use crate::engine::confidence::assess;
-use crate::engine::metrics::Diagnostics;
-use crate::engine::metrics::Timing;
-use crate::engine::metrics::evaluate_validated;
-use crate::engine::pipeline::Calibrated;
-use crate::engine::pipeline::Calibration;
-use crate::ir::contract::QuoteSelection;
-use crate::ir::input::OptionChain;
-use crate::ir::spline::DEFAULT_SHAPE_TOLERANCE;
-use crate::parity::CarryConfig;
-use crate::pricing::american::AmericanConfig;
-use crate::pricing::calendar::CalendarPricers;
-use crate::pricing::surface::Surface;
+use crate::api::surface::Surface;
+use crate::engine::Diagnostics;
+use crate::engine::FitConfig;
+use crate::engine::QuoteFitMetrics;
+use crate::engine::evaluate_validated;
+use crate::engine::fit_validated;
+use crate::prepare::OptionChain;
 use crate::query::audit::AuditReport;
-use crate::query::audit::audit_validated;
+use crate::query::audit::audit_surface_ref;
 use crate::support::error::Result;
 use crate::support::error::UnfoldError;
-
-/// Settings shared by [`unfold_with`] and [`Engine`].
-///
-/// To use at least 300 tree steps for every American option in a chain,
-/// change one field on the default configuration.
-///
-/// ```
-/// # fn example(chain: unfold_core::OptionChain) -> unfold_core::Result<()> {
-/// use unfold_core::FitConfig;
-/// use unfold_core::unfold_with;
-///
-/// let mut config = FitConfig::default();
-/// config.american.min_tree_steps = 300;
-/// let fit = unfold_with(&chain, &config)?;
-/// # Ok(())
-/// # }
-/// ```
-///
-/// To change the tree size only when repricing, use
-/// [`Pricer::with_min_tree_steps`](crate::Pricer::with_min_tree_steps).
-#[derive(Debug, Clone)]
-pub struct FitConfig {
-    /// Quotes used for fitting and scoring. Defaults to [`QuoteSelection::ContractDefault`].
-    pub quote_selection: QuoteSelection,
-    /// Interest rate bounds for estimating forwards and discount factors.
-    pub carry: CarryConfig,
-    /// Tree size and stopping criteria for joint American calibration.
-    pub american: AmericanConfig,
-    /// Grid resolution, quote penalties, smoothing, tail behavior, solver
-    /// tolerances and anchoring to a previous fit.
-    pub spline: SplineConfig,
-    /// Run [`audit_surface`](crate::audit_surface) after fitting. Defaults to `true`. Quote errors
-    /// are measured even when the audit is disabled.
-    pub run_audit: bool,
-}
-
-impl Default for FitConfig {
-    fn default() -> Self {
-        Self {
-            quote_selection: QuoteSelection::default(),
-            carry: CarryConfig::default(),
-            american: AmericanConfig::default(),
-            spline: SplineConfig::default(),
-            run_audit: true,
-        }
-    }
-}
-
-impl FitConfig {
-    /// Check the carry, exercise and spline settings. Compatibility with the chain's
-    /// [`ContractSpec`](crate::ContractSpec) is checked when fitting.
-    pub fn validate(&self) -> Result<()> {
-        self.american.validate()?;
-        self.carry.validate()?;
-        self.spline.validate()
-    }
-}
+use crate::support::error::non_negative;
 
 /// The fitted surface, quote diagnostics and optional audit.
 ///
@@ -100,7 +34,8 @@ impl FitConfig {
 /// for distance to observed spreads.
 #[derive(Debug, Clone)]
 pub struct Fit {
-    /// Query prices, implied volatility and distributions via [`Surface::expiries`].
+    /// Query prices, implied volatility and distributions via
+    /// [`Surface::expiries`](crate::Surface::expiries).
     pub surface: Surface,
     /// Checks on the fitted surface. `None` when [`FitConfig::run_audit`] is `false`.
     pub audit: Option<AuditReport>,
@@ -162,9 +97,10 @@ impl Engine {
     /// (within `1e-12` years) applies only when both labels are absent. Unmatched
     /// futures receive no anchor penalty.
     ///
-    /// Requires a positive [`SplineConfig::anchor_weight`] and matching
-    /// [`ContractSpec`](crate::ContractSpec). The caller must supply a surface for the same
-    /// underlying.
+    /// Requires a positive
+    /// [`SplineConfig::anchor_weight`](crate::config::SplineConfig::anchor_weight) and matching
+    /// [`ContractSpec`](crate::ContractSpec). The caller must supply a surface for the
+    /// same underlying.
     pub fn fit_anchored(&self, chain: &OptionChain, anchor: &Surface) -> Result<Fit> {
         if self.config.spline.anchor_weight == 0.0 {
             bail!(UnfoldError::invalid_input(
@@ -179,106 +115,16 @@ impl Engine {
         Self::fit_validated(chain, &self.config, Some(anchor))
     }
 
-    pub(super) fn solve_counterfactual(
-        input: &OptionChain,
-        cfg: &FitConfig,
-        anchor: Option<&Surface>,
-        cash_policy: CashPolicy,
-    ) -> Option<Surface> {
-        let chain = input.prepare().ok()?;
-        let name = input.label.as_deref().unwrap_or("option chain");
-        let selection = cfg.quote_selection.resolve(chain.spec).ok()?;
-        let mut timing = Timing::default();
-        let Calibrated {
-            mut cache, surface, ..
-        } = Calibration {
-            chain: &chain,
-            name,
-            config: cfg,
-            selection: vec![selection; chain.expiries.len()],
-            anchor,
-            cash_policy,
-            timing: &mut timing,
-        }
-        .run()
-        .ok()?;
-        let audit = audit_validated(
-            &surface,
-            Some(&chain),
-            DEFAULT_SHAPE_TOLERANCE,
-            CalendarPricers::DEFAULT_TOLERANCE,
-            cache.as_mut(),
-        )
-        .ok()?;
-        audit.passed.then_some(surface)
-    }
-
     fn fit_validated(
         input: &OptionChain,
         cfg: &FitConfig,
         anchor: Option<&Surface>,
     ) -> Result<Fit> {
-        let start = Instant::now();
-        let chain = &input.prepare()?;
-        let name = input.label.as_deref().unwrap_or("option chain");
-        let selection = cfg.quote_selection.resolve(chain.spec)?;
-        let mut timing = Timing {
-            prepare: start.elapsed(),
-            ..Timing::default()
-        };
-
-        let Calibrated {
-            mut cache,
-            surface,
-            solver_status,
-            american_iterations,
-        } = Calibration {
-            chain,
-            name,
-            config: cfg,
-            selection: vec![selection; chain.expiries.len()],
-            anchor,
-            cash_policy: CashPolicy::Joint,
-            timing: &mut timing,
-        }
-        .run()?;
-
-        // prepare() validated this chain before fitting. Only standalone queries
-        // need to validate a separate snapshot.
-        let audit = if cfg.run_audit {
-            let t0 = Instant::now();
-            let report = audit_validated(
-                &surface,
-                Some(chain),
-                DEFAULT_SHAPE_TOLERANCE,
-                CalendarPricers::DEFAULT_TOLERANCE,
-                cache.as_mut(),
-            )?;
-            timing.audit = t0.elapsed();
-            Some(report)
-        } else {
-            None
-        };
-        let t0 = Instant::now();
-        let quote_fit = evaluate_validated(&surface, chain, 1e-4, cache.as_ref())?;
-        timing.quote_fit = t0.elapsed();
-        let confidence = assess(input, chain, &surface, audit.as_ref(), cfg, anchor);
-        timing.total = start.elapsed();
-
-        let diagnostics = Diagnostics {
-            n_expiries: surface.n_expiries(),
-            n_quotes: chain.rows.len(),
-            quote_fit,
-            timing,
-            solver_status,
-            american_iterations,
-            confidence,
-        };
-
+        let result = fit_validated(input, cfg, anchor.map(|s| s.view().anchor()))?;
         Ok(Fit {
-            surface,
-            audit,
-            diagnostics,
+            surface: Surface::new(result.surface, result.cache, cfg.american.min_tree_steps),
+            audit: result.audit,
+            diagnostics: result.diagnostics,
         })
     }
 }
@@ -364,8 +210,68 @@ pub fn unfold(chain: &OptionChain) -> Result<Fit> {
 /// # Errors
 ///
 /// In addition to the [errors from `unfold`](unfold#errors), returns an error
-/// for invalid settings or a [`QuoteSelection`] incompatible with the contract.
+/// for invalid settings or a [`QuoteSelection`](crate::QuoteSelection) incompatible with the
+/// contract.
 pub fn unfold_with(chain: &OptionChain, config: &FitConfig) -> Result<Fit> {
     config.validate()?;
     Engine::fit_validated(chain, config, None)
+}
+/// Check a fitted surface for shape, distribution and calendar violations.
+///
+/// `tol` applies to shape (including price, slope and density at the joins) and normalized
+/// calendar checks. The mass and first moment each have a fixed absolute tolerance of `1e-4`.
+///
+/// For American options, `american_tol` sets a minimum tolerance in premium units.
+/// The price scale is spot or the smallest forward among comparable futures pairs.
+/// The tick floor uses the smallest quote tick across the chain, including inherited
+/// defaults. Measure maturities from the same valuation time. Quotes must match
+/// maturity within `1e-12` years and, for futures, the explicit delivery ID.
+/// Without a chain or shared strikes the fixed-strike check has no verdict.
+///
+/// # Errors
+///
+/// Rejects invalid chains, contract conventions that differ from the surface,
+/// negative or non-finite tolerances and failed price queries. A completed
+/// check that finds a violation returns a report with [`AuditReport::passed`] set to `false`.
+pub fn audit_surface(
+    surface: &Surface,
+    chain: Option<&OptionChain>,
+    tol: f64,
+    american_tol: f64,
+) -> Result<AuditReport> {
+    non_negative("tol", tol)?;
+    non_negative("american_tol", american_tol)?;
+    let prepared = chain
+        .map(|input| input.prepare_for(surface.spec()))
+        .transpose()?;
+    audit_surface_ref(surface.view(), prepared.as_ref(), tol, american_tol, None)
+}
+
+/// Measure how far fitted prices fall outside quoted spreads.
+///
+/// Use [`Diagnostics::quote_fit`] for the original fit. Call this function to
+/// score another snapshot of the same contracts or change the tolerance.
+/// Measure both snapshots' maturities from the same valuation time. A tolerance
+/// of `1e-12` years absorbs rounding. Other maturities are skipped without interpolation.
+/// Futures require matching delivery IDs. If both IDs are unset, the expiry
+/// labels must also match, including when both labels are unset.
+/// Only quotes with both a bid and an ask count, subject to
+/// [`Surface::quote_selection`](crate::Surface::quote_selection). Each quote uses its own tick or
+/// the chain default.
+///
+/// `tol_ticks` adds slack to the two percentages only. The fit uses `1e-4`.
+///
+/// # Errors
+///
+/// Returns [`InsufficientQuotes`](crate::ErrorKind::InsufficientQuotes) if no spreads
+/// qualify. Rejects invalid chains, mismatched contract conventions, negative or
+/// non-finite tolerances and pricing errors.
+pub fn score_quotes(
+    surface: &Surface,
+    chain: &OptionChain,
+    tol_ticks: f64,
+) -> Result<QuoteFitMetrics> {
+    non_negative("tol_ticks", tol_ticks)?;
+    let prepared = chain.prepare_for(surface.spec())?;
+    evaluate_validated(surface.view(), &prepared, tol_ticks, None)
 }

@@ -22,13 +22,17 @@ use crate::OptionKind;
 use crate::PremiumStyle::Upfront;
 use crate::Quote;
 use crate::engine::FitConfig;
+use crate::engine::american_config;
+use crate::engine::american_seed;
 use crate::parity::CarryConfig;
 use crate::parity::screen_american;
+use crate::prepare::dividend_schedule;
 use crate::pricing::black::black_price;
+use crate::query::expiry::listed_expiry;
 
 impl Default for AmericanFitConfig {
     fn default() -> Self {
-        Self::from(&FitConfig::default())
+        american_config(&FitConfig::default())
     }
 }
 
@@ -77,19 +81,23 @@ fn only_a_damping_limited_step_releases_a_binding_floor() {
 fn fit_book(
     chain: &PreparedChain<'_>,
     cfg: &AmericanFitConfig,
-) -> Result<(CarryCurve, Surface, TerminalPrices)> {
+) -> Result<(Carry, Candidate, TerminalPrices)> {
     let screened = screen_american(chain, &cfg.carry_config(), cfg.quote_selection)?;
     let selection = vec![ResolvedQuoteSelection::OtmOnly; chain.expiries.len()];
     let solved = fit(
         chain,
         &screened.working,
-        (&screened).into(),
+        american_seed(&screened),
         cfg,
         &selection,
         None,
         CashPolicy::Joint,
     )?;
-    Ok((screened.carry, solved.surface, solved.cache))
+    Ok((
+        screened.carry,
+        Candidate::from_fit(solved.surface, cfg.american.min_tree_steps),
+        solved.cache,
+    ))
 }
 
 fn otm() -> AmericanFitConfig {
@@ -136,13 +144,15 @@ fn single_and_interleaved_delivery_fits() -> Result<()> {
     let (_, surface, _) = fit_book(&chain, &cfg)?;
     cfg.american.max_iterations = 1;
     assert!(fit_book(&chain, &cfg).is_err_and(|e| e.kind() == SolverFailure));
-    let range = surface.expiry(0).unwrap().quoted_strike_range();
+    let range = listed_expiry(surface.queries(), 0)
+        .unwrap()
+        .quoted_strike_range();
     assert_eq!(range, Some((90., 110.)));
     let input = OptionChain::new(spec, 0.01, expiries);
     let chain = input.prepare()?;
     let (raw, surface, cache) = fit_book(&chain, &otm())?;
     assert!(raw.d[0] < raw.d[1]);
-    let steps = surface.default_min_tree_steps;
+    let steps = surface.min_tree_steps;
     let carry = surface.carry();
     assert!(carry.d.windows(2).all(|w| w[0] >= w[1]));
     for (j, (f, hi)) in [(100., 110.), (125., 145.), (100., 110.)]
@@ -150,10 +160,8 @@ fn single_and_interleaved_delivery_fits() -> Result<()> {
         .enumerate()
     {
         assert!((carry.f[j] - f).abs() < 0.01);
-        let tree = cache
-            .for_scoring(j, steps, surface.refine_exercise)
-            .unwrap();
-        let expiry = surface.expiry(j).unwrap();
+        let tree = cache.for_scoring(j, steps, surface.pricing().mode).unwrap();
+        let expiry = listed_expiry(surface.queries(), j).unwrap();
         assert_eq!(expiry.quoted_strike_range(), Some((f - 10., hi)));
         let pricer = expiry.pricer();
         for r in &chain.rows[chain.expiries[j].rows.clone()] {
@@ -356,7 +364,7 @@ fn sparse_one_sided_american_futures_sqp_converges_under_strong_smoothing() -> R
 #[test]
 fn dividend_verification_tracks_both_sides_of_publication() {
     let schedule = |pv| {
-        DividendSchedule::new(
+        dividend_schedule(
             &[0.25, 0.5],
             &[0.99, 0.98],
             vec![pv, 1.],
@@ -375,13 +383,12 @@ fn dividend_verification_tracks_both_sides_of_publication() {
     assert_eq!((second.estimated_time, second.present_value), (0.375, 1.));
     assert_eq!(below.events, [*second]);
     assert_eq!(above.events[1], *second);
-    let [raw, effective] = above.changes(&below, 1);
+    let [raw, effective] = dividend_changes(&above, &below, 1);
     assert!(raw.abs() < 0.001 && effective > 0.05);
     assert!(
-        schedule(0.0502)
-            .changes(&above, 1)
+        dividend_changes(&schedule(0.0502), &above, 1)
             .iter()
             .all(|v| v.abs() < 0.001)
     );
-    assert!(below.changes(&schedule(0.04), 0)[0] > 0.001);
+    assert!(dividend_changes(&below, &schedule(0.04), 0)[0] > 0.001);
 }

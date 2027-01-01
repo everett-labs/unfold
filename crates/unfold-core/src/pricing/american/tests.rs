@@ -22,7 +22,6 @@ use std::f64::consts::TAU;
 use approx::abs_diff_eq;
 use approx::assert_abs_diff_eq;
 
-use crate::CarryCurve;
 use crate::ContractSpec;
 use crate::ExerciseStyle::American;
 use crate::ExpiryQuotes;
@@ -31,17 +30,25 @@ use crate::OptionChain;
 use crate::OptionKind;
 use crate::PremiumStyle::Upfront;
 use crate::Quote;
-use crate::ir::carry::DividendSchedule;
+use crate::Surface;
+use crate::ir::carry::Carry;
 use crate::ir::spline::CallSpline;
+use crate::prepare::dividend_schedule;
 use crate::pricing::american::CashDividend;
 use crate::pricing::american::DriftModel;
+use crate::pricing::american::ExerciseGridMode;
+use crate::pricing::american::ExerciseGridMode::Refined;
+use crate::pricing::american::ExerciseGridMode::Uniform;
 use crate::pricing::american::ExerciseTree;
+use crate::pricing::american::PricingSurface;
 use crate::pricing::american::TreeInputs;
 use crate::pricing::american::TreeMarket;
 use crate::pricing::american::TreeSchedule;
+use crate::pricing::american::cash_flows_before;
+use crate::pricing::american::tree_dividends;
 use crate::pricing::black::black_price;
 use crate::pricing::black::normalized_call_from_w;
-use crate::pricing::surface::Surface;
+use crate::query::carry::interpolate;
 use crate::support::testing::carry_row;
 use crate::support::testing::load_fixture;
 use crate::support::testing::test_carry;
@@ -52,11 +59,21 @@ const NEAR: f64 = 0.25;
 const FAR: f64 = 1.0;
 const VARIANCE: f64 = 0.20;
 
-fn delivery_carry<const N: usize>(
-    forward: f64,
-    times: [f64; N],
-    discounts: [f64; N],
-) -> CarryCurve {
+fn pricing_tree(
+    surface: &Surface,
+    index: usize,
+    min_tree_steps: usize,
+    mode: ExerciseGridMode,
+) -> ExerciseTree {
+    let pricing = PricingSurface {
+        min_tree_steps,
+        mode,
+        ..surface.view().pricing
+    };
+    TreeMarket::pricing_tree(pricing, index)
+}
+
+fn delivery_carry<const N: usize>(forward: f64, times: [f64; N], discounts: [f64; N]) -> Carry {
     let rows = times
         .into_iter()
         .zip(discounts)
@@ -133,14 +150,14 @@ fn check_flat_calendar(near_rate: f64) {
         let reference =
             near_binomial(kind, near_rate, 4096).midpoint(near_binomial(kind, near_rate, 4097));
         for steps in [75, 200, 201] {
-            for refine in [false, true] {
+            for refine in [Uniform, Refined] {
                 let [near, far] = [0, 1].map(|j| {
-                    let tree = TreeMarket::pricing_tree(&surface, j, steps, refine);
+                    let tree = pricing_tree(&surface, j, steps, refine);
                     tree.price(kind, 100., (VARIANCE / tree.maturity).sqrt())
                         .american
                 });
                 let context = format!(
-                    "{kind:?} rate={near_rate} steps={steps} refined={refine} near={near} far={far} reference={reference}"
+                    "{kind:?} rate={near_rate} steps={steps} refined={refine:?} near={near} far={far} reference={reference}"
                 );
                 assert!(far >= near, "{context}");
                 assert!(abs_diff_eq!(near, reference, epsilon = 0.01), "{context}");
@@ -165,8 +182,8 @@ fn futures_exercise_survives_both_sides_of_the_final_step() {
     // At 200 steps a coarse interval spends about 0.001 variance.
     for increment in [0.0001, 0.0015] {
         let surface = futures_surface(0.05, 0.14, increment);
-        let near = TreeMarket::pricing_tree(&surface, 0, 200, true);
-        let far = TreeMarket::pricing_tree(&surface, 1, 200, true);
+        let near = pricing_tree(&surface, 0, 200, Refined);
+        let far = pricing_tree(&surface, 1, 200, Refined);
         for kind in [OptionKind::Call, OptionKind::Put] {
             let near_price = near.price(kind, 100., (VARIANCE / NEAR).sqrt());
             assert!(
@@ -192,15 +209,15 @@ fn futures_keep_the_value_of_an_intermediate_discount_peak() {
             [0., -0.04, 0.05],
             [VARIANCE, VARIANCE, w],
         );
-        for refine in [false, true] {
-            let tree = TreeMarket::pricing_tree(&surface, 2, 75, refine);
+        for refine in [Uniform, Refined] {
+            let tree = pricing_tree(&surface, 2, 75, refine);
             for kind in [OptionKind::Call, OptionKind::Put] {
                 let price = tree.price(kind, 100., (w / end).sqrt()).american;
                 let bound = black_price(kind, 100., 100., 1., VARIANCE.sqrt(), (0.04 * peak).exp());
                 // The strictly increasing clock separates equal variances by 1e-9.
                 assert!(
                     price + 1e-6 >= bound,
-                    "{kind:?} peak={peak} refined={refine} price={price} bound={bound}"
+                    "{kind:?} peak={peak} refined={refine:?} price={price} bound={bound}"
                 );
             }
         }
@@ -210,8 +227,8 @@ fn futures_keep_the_value_of_an_intermediate_discount_peak() {
         let w = VARIANCE + 0.004;
         let surface = fixed_delivery([NEAR, 1., 4.], [0., rate, 0.05], [VARIANCE, VARIANCE, w]);
         for kind in [OptionKind::Call, OptionKind::Put] {
-            let [coarse, refined] = [false, true].map(|refine| {
-                TreeMarket::pricing_tree(&surface, 2, 75, refine)
+            let [coarse, refined] = [Uniform, Refined].map(|refine| {
+                pricing_tree(&surface, 2, 75, refine)
                     .price(kind, 100., (w / 4.).sqrt())
                     .american
             });
@@ -229,7 +246,7 @@ fn futures_keep_the_value_of_an_intermediate_discount_peak() {
 #[test]
 fn negative_rates_guarantee_discounted_intrinsic_on_the_same_delivery() {
     let surface = futures_surface(-0.04, 0.05, 0.08);
-    let tree = TreeMarket::pricing_tree(&surface, 1, 75, false);
+    let tree = pricing_tree(&surface, 1, 75, Uniform);
     for (kind, k) in [(OptionKind::Call, 50.0), (OptionKind::Put, 150.0)] {
         let price = tree.price(kind, k, 0.01).american;
         let bound = (0.04 * NEAR).exp() * 50.0;
@@ -1027,7 +1044,7 @@ fn check_spot_consistency(chain: &OptionChain, fit: &crate::Fit) -> crate::Resul
     let mut books: Vec<_> = chain.expiries.iter().collect();
     books.sort_by(|a, b| a.maturity.total_cmp(&b.maturity));
     assert_eq!(surface.expiries().len(), books.len());
-    let carry = surface.carry();
+    let carry = surface.view().carry();
     let spot = carry.spot().expect("spot carry");
     assert!(spot.is_finite() && spot > 0.);
     let strikes: Vec<_> = books
@@ -1059,10 +1076,11 @@ fn check_spot_consistency(chain: &OptionChain, fit: &crate::Fit) -> crate::Resul
             .map(|e| e.present_value)
             .sum();
         // The tree combines published cash payments with residual continuous carry.
-        let (yield_rate, dividends) = carry.tree_dividends(j);
+        let (yield_rate, dividends) = tree_dividends(carry, j);
         let mut tree_pv = 0.;
         for dividend in dividends {
-            tree_pv += dividend.amount * carry.interpolate(dividend.time)?.discount_factor.unwrap();
+            tree_pv +=
+                dividend.amount * interpolate(carry, dividend.time)?.discount_factor.unwrap();
         }
         assert_abs_diff_eq!(tree_pv, published, epsilon = 1e-9 * spot);
         assert_abs_diff_eq!(
@@ -1096,7 +1114,7 @@ fn tree_discounts_stay_finite_and_nonincreasing_on_flat_and_falling_spans() {
 
 #[test]
 fn dividend_windows_skip_gaps_and_reuse_cash_amounts_across_expiries() {
-    let schedule = DividendSchedule::new(
+    let schedule = dividend_schedule(
         &[0.25, 0.50, 0.75, 1.0],
         &[0.98, 0.96, 0.94, 0.92],
         vec![0.98_f64.sqrt(), 0.0, 2. * (0.96_f64 * 0.94).sqrt(), 0.0],
@@ -1113,9 +1131,9 @@ fn dividend_windows_skip_gaps_and_reuse_cash_amounts_across_expiries() {
     assert_eq!(second.estimated_time, 0.625);
     assert_abs_diff_eq!(first.estimated_cash, 1.0, epsilon = 1e-12);
     assert_abs_diff_eq!(second.estimated_cash, 2.0, epsilon = 1e-12);
-    let all = schedule.cash_flows_before(1.0);
+    let all = cash_flows_before(&schedule, 1.0);
     assert_eq!(all.len(), 2);
-    assert_eq!(schedule.cash_flows_before(0.25), all[..1]);
-    assert_eq!(schedule.cash_flows_before(0.50), all[..1]);
-    assert_eq!(schedule.cash_flows_before(0.75), all);
+    assert_eq!(cash_flows_before(&schedule, 0.25), all[..1]);
+    assert_eq!(cash_flows_before(&schedule, 0.50), all[..1]);
+    assert_eq!(cash_flows_before(&schedule, 0.75), all);
 }

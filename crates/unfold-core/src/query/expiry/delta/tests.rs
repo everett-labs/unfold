@@ -18,9 +18,9 @@ use crate::OptionKind;
 use crate::OptionKind::Call;
 use crate::OptionKind::Put;
 use crate::Result;
+use crate::Surface;
 use crate::ir::spline::CallSpline;
 use crate::pricing::black;
-use crate::pricing::surface::Surface;
 use crate::query::expiry::Mixture;
 use crate::query::expiry::Source;
 use crate::query::expiry::delta::Candidate;
@@ -33,6 +33,8 @@ use crate::query::expiry::delta::representable;
 use crate::query::expiry::delta::spline_cuts;
 use crate::query::expiry::delta::stationary_cuts;
 use crate::query::expiry::delta::violates_slope_bounds;
+use crate::query::expiry::interpolate_expiry;
+use crate::query::expiry::listed_expiry;
 use crate::support::numerics::norm_cdf;
 use crate::support::numerics::norm_cdf_inv;
 use crate::support::numerics::norm_pdf;
@@ -61,7 +63,7 @@ fn blended_wing_keeps_the_strict_put_next_to_the_join() -> Result<()> {
     let snapshot = Surface::from_test_curves(&chain, curves, 1e-8).to_snapshot();
     let surface = Surface::from_snapshot(snapshot)?;
     let t = surface.maturities();
-    let e = surface.interpolate_expiry((t[0] + t[1]) / 2.)?;
+    let e = interpolate_expiry(surface.view(), (t[0] + t[1]) / 2.)?;
     let source = e.source;
     let Source::Mixture(mix) = source else {
         unreachable!()
@@ -90,7 +92,7 @@ fn candidate_search_finds_all_three_crossings_including_the_decreasing_one() -> 
         0.1,
     );
     let surface = test_surface(curve);
-    let e = surface.expiry(0).unwrap();
+    let e = listed_expiry(surface.view(), 0).unwrap();
     let z = norm_cdf_inv(1.32e-4);
     let source = Source::Mixture(Mixture::Fitted(e));
     let query = Query { source, z };
@@ -119,7 +121,7 @@ fn decreasing_crossing_at_a_continuous_right_join_is_kept() -> Result<()> {
         1e-3,
     );
     let surface = test_surface(curve);
-    let e = surface.expiry(0).unwrap();
+    let e = listed_expiry(surface.view(), 0).unwrap();
     let z = -4.957167309482986;
     let source = Source::Mixture(Mixture::Fitted(e));
     let query = Query { source, z };
@@ -214,8 +216,8 @@ fn feasible_intervals_exclude_unrepresentable_strikes_on_both_branches() {
 
 fn equal_blend(surface: &Surface) -> Mixture<'_> {
     Mixture::Blended {
-        lo: surface.expiry(0).unwrap(),
-        hi: surface.expiry(1).unwrap(),
+        lo: listed_expiry(surface.view(), 0).unwrap(),
+        hi: listed_expiry(surface.view(), 1).unwrap(),
         weight: 0.5,
         forward: 1.,
     }
@@ -354,7 +356,7 @@ fn nested_wing_limits_recover_strikes_adjacent_to_all_four_joins() -> Result<()>
     ];
     let surface = Surface::from_test_curves(&load_fixture("ext_bimodal_event"), curves, 1e-8);
     let t = surface.maturities();
-    let e = surface.interpolate_expiry(t[0].midpoint(t[1]))?;
+    let e = interpolate_expiry(surface.view(), t[0].midpoint(t[1]))?;
     let Source::Mixture(mix) = e.source else {
         unreachable!()
     };
@@ -414,7 +416,7 @@ fn common_wing_turns_use_both_slopes_even_with_opposite_residuals() {
         let residual = |x: f64| {
             let q = (z * z + 2. * x.ln()).sqrt();
             let d2 = if positive { q } else { -q };
-            let slope = 0.5 * (surface.curve(0).slope(x) + surface.curve(1).slope(x));
+            let slope = 0.5 * (surface.view().curve(0).slope(x) + surface.view().curve(1).slope(x));
             norm_pdf(d2) + d2 * (norm_cdf(d2) + slope)
         };
         assert!(

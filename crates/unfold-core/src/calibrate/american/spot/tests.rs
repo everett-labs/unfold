@@ -17,9 +17,11 @@ use crate::calibrate::SplineConfig;
 use crate::calibrate::american::tests::spot::cash_error;
 use crate::calibrate::american::tests::spot::chain_at_rate;
 use crate::calibrate::american::tests::spot::check_prices;
+use crate::engine::american_seed;
 use crate::parity::screen_american;
 use crate::pricing::american::TerminalPrices;
 use crate::pricing::black::black_price;
+use crate::query::expiry::listed_expiry;
 use crate::support::error::SolverStatus;
 
 #[test]
@@ -69,7 +71,7 @@ fn kink_stationarity_requires_cancellation_in_the_full_metric() {
 #[test]
 fn financing_retry_reserves_later_cash_and_only_recovers_publishable_amounts() {
     let times = [0.1, 0.3, 0.31, 0.5];
-    let cap = CarryCurve::caps(times[2]).1 * 100.;
+    let cap = carry_caps(times[2]).1 * 100.;
     // The later payment must survive even though its implied drop is small.
     for (later, expected) in [(0.4, cap - 0.4), (cap - 0.049, 0.), (cap - 0.051, 0.051)] {
         let pv = recover_cash(
@@ -104,7 +106,13 @@ fn failed_calendar_refinements_leave_no_cuts_for_damped_retries() -> Result<()> 
     let screened = screen_american(&listed, &cfg.carry_config(), cfg.quote_selection)?;
     let chain = &screened.working;
     let bounds = times.map(|t| cfg.discount_bounds(chain.spec, t, false));
-    let seed = spot_seed(chain, (&screened).into(), &cfg, &bounds, CashPolicy::Joint)?;
+    let seed = spot_seed(
+        chain,
+        american_seed(&screened),
+        &cfg,
+        &bounds,
+        CashPolicy::Joint,
+    )?;
     let selection = [ResolvedQuoteSelection::All; 2];
     let mode = seed.select();
     let certify = |config: &AmericanFitConfig, proposed: &mut Vec<CalendarCut>| -> Result<()> {
@@ -154,11 +162,17 @@ fn nested_loss_discounts_wide_spread_and_low_reliability_misses() -> Result<()> 
     let bounds = times.map(|t| cfg.discount_bounds(input.spec, t, false));
     let selection = [ResolvedQuoteSelection::All; 3];
     let score =
-        |input: &crate::OptionChain, surface: Option<&Surface>, reliability: f64| -> Result<_> {
+        |input: &crate::OptionChain, surface: Option<&Candidate>, reliability: f64| -> Result<_> {
             let listed = input.prepare()?;
             let screened = screen_american(&listed, &cfg.carry_config(), cfg.quote_selection)?;
             let chain = &screened.working;
-            let seed = spot_seed(chain, (&screened).into(), &cfg, &bounds, CashPolicy::Joint)?;
+            let seed = spot_seed(
+                chain,
+                american_seed(&screened),
+                &cfg,
+                &bounds,
+                CashPolicy::Joint,
+            )?;
             let mut driver = Driver::new(chain, &cfg, &selection, &seed, &bounds, None)?;
             let i = chain.expiries[0]
                 .rows
@@ -174,8 +188,7 @@ fn nested_loss_discounts_wide_spread_and_low_reliability_misses() -> Result<()> 
             Ok((driver.pilot, loss))
         };
     let (reference, _) = score(&input, None, 1.)?;
-    let price = reference
-        .expiry(0)
+    let price = listed_expiry(reference.queries(), 0)
         .unwrap()
         .pricer()
         .price(OptionKind::Call, 100.)?;
@@ -224,7 +237,13 @@ fn short_term_prepaid_dividend_above_spot_uncertainty_survives_nested_pruning() 
     let chain = &screened.working;
     let raw = &screened.carry;
     let bounds = times.map(|t| cfg.discount_bounds(chain.spec, t, false));
-    let mut seed = spot_seed(chain, (&screened).into(), &cfg, &bounds, CashPolicy::Joint)?;
+    let mut seed = spot_seed(
+        chain,
+        american_seed(&screened),
+        &cfg,
+        &bounds,
+        CashPolicy::Joint,
+    )?;
     assert!(
         2. * seed.selection_noise[2] > pv && pv > 0.001 * seed.base.s0,
         "expected pv={pv} inside (uncertainty, 2 * selection_noise]: {:?}",
@@ -236,7 +255,7 @@ fn short_term_prepaid_dividend_above_spot_uncertainty_survives_nested_pruning() 
         .enumerate()
         .map(|(j, &dj)| (100. - if j >= 2 { pv } else { 0. }) / dj)
         .collect();
-    seed.base = raw.trial(chain, 100., f, d, vec![0., 0., pv, 0.])?;
+    seed.base = trial_carry(raw, chain, 100., f, d, vec![0., 0., pv, 0.])?;
     let selection = [ResolvedQuoteSelection::All; 4];
     let driver = Driver::new(chain, &cfg, &selection, &seed, &bounds, None)?;
     let selected = Accepted {
@@ -272,7 +291,7 @@ fn nested_pruning_checks_tiny_undeclared_payment_even_without_selection_noise() 
     let f: Vec<f64> = d.iter().map(|&dj| 100. / dj).collect();
     let seed = Seed {
         anchor: SpotAnchor::Anchored,
-        base: raw.trial(chain, 100. + tiny, f, d, vec![tiny, 0., 0.])?,
+        base: trial_carry(raw, chain, 100. + tiny, f, d, vec![tiny, 0., 0.])?,
         plateau: false,
         plateau_expiries: vec![false; 3],
         allowed: vec![true, false, false],
@@ -326,18 +345,24 @@ fn cash_polish_recovers_the_jump_without_shrinkage() -> Result<()> {
     let screened = screen_american(&listed, &cfg.carry_config(), cfg.quote_selection)?;
     let chain = &screened.working;
     let bounds = times.map(|t| cfg.discount_bounds(chain.spec, t, false));
-    let seed = spot_seed(chain, (&screened).into(), &cfg, &bounds, CashPolicy::Joint)?;
+    let seed = spot_seed(
+        chain,
+        american_seed(&screened),
+        &cfg,
+        &bounds,
+        CashPolicy::Joint,
+    )?;
     let selection = [ResolvedQuoteSelection::All; 4];
     let driver = Driver::new(chain, &cfg, &selection, &seed, &bounds, None)?;
     let mut cuts = vec![];
     let mut spent = 0;
     let mode = seed.select();
     let selected = driver.stage(mode, Start::Pilot, false, &mut cuts, &mut spent)?;
-    let before = cash_error(&selected.surface);
+    let before = cash_error(&selected.surface.published());
     let full = driver.polish(selected, &seed, false, &mut cuts, &mut spent)?;
-    let after = cash_error(&full.surface);
+    let after = cash_error(&full.surface.published());
     assert!(after < 0.05 && after < before, "{before} -> {after}");
-    check_prices(&input, &full.surface)
+    check_prices(&input, &full.surface.published())
 }
 
 #[test]
@@ -353,7 +378,8 @@ fn one_binding_payment_cannot_end_a_refit_of_two_payments() -> Result<()> {
     let (chain, raw) = (&screened.working, &screened.carry);
     let floor = 100. * MIN_PUBLISHED_DIVIDEND_RATIO;
     let carry = |last| {
-        raw.trial(
+        trial_carry(
+            raw,
             chain,
             100.,
             vec![100.; 3],
@@ -385,7 +411,14 @@ fn debias_recertifies_after_removing_a_spurious_payment() -> Result<()> {
     // can already discard the payment, so supply it explicitly.
     let seed = Seed {
         anchor: SpotAnchor::Anchored,
-        base: raw.trial(chain, 100., vec![100.; 3], vec![1.; 3], vec![0., 0.2, 0.])?,
+        base: trial_carry(
+            raw,
+            chain,
+            100.,
+            vec![100.; 3],
+            vec![1.; 3],
+            vec![0., 0.2, 0.],
+        )?,
         plateau: false,
         plateau_expiries: vec![false; 3],
         allowed: vec![false, true, false],
@@ -434,7 +467,7 @@ fn debias_recertifies_after_removing_a_spurious_payment() -> Result<()> {
     assert!(events.is_empty(), "{events:?}");
     // The reduced model needs two feasible trials of its own.
     assert!(passes >= pruned + 2);
-    let audit = crate::audit_surface(&surface, Some(&input), 1e-4, 0.)?;
+    let audit = crate::audit_surface(&surface.published(), Some(&input), 1e-4, 0.)?;
     assert!(audit.passed, "{audit:?}");
     cfg.american.max_iterations = passes - 1;
     assert!(run(&cfg, true).is_err_and(|e| e.kind() == SolverFailure));
@@ -462,7 +495,13 @@ fn wide_spread_chain_converges_promptly_under_scaled_restart() -> Result<()> {
     let screened = screen_american(&listed, &cfg.carry_config(), cfg.quote_selection)?;
     let chain = &screened.working;
     let bounds = times.map(|t| cfg.discount_bounds(chain.spec, t, false));
-    let seed = spot_seed(chain, (&screened).into(), &cfg, &bounds, CashPolicy::Joint)?;
+    let seed = spot_seed(
+        chain,
+        american_seed(&screened),
+        &cfg,
+        &bounds,
+        CashPolicy::Joint,
+    )?;
     let selection = [ResolvedQuoteSelection::All; 6];
     let driver = Driver::new(chain, &cfg, &selection, &seed, &bounds, None)?;
     let mut cuts = vec![];
@@ -473,7 +512,7 @@ fn wide_spread_chain_converges_promptly_under_scaled_restart() -> Result<()> {
         spent <= 15,
         "scaled restart on 200-tick wide chain took {spent} iterations"
     );
-    let audit = crate::audit_surface(&fit.surface, Some(&input), 1e-4, 0.)?;
+    let audit = crate::audit_surface(&fit.surface.published(), Some(&input), 1e-4, 0.)?;
     assert!(audit.passed, "{audit:?}");
     Ok(())
 }

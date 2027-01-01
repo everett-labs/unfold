@@ -20,18 +20,21 @@ use std::sync::OnceLock;
 
 use exn::bail;
 
-use crate::ir::carry::CarryCurve;
+use crate::ir::carry::Carry;
 use crate::ir::chain::DeliveryPair;
 use crate::ir::chain::PreparedChain;
 use crate::ir::contract::OptionKind;
 use crate::ir::prices::ContractPrice;
 use crate::ir::prices::NormalizedCall;
+use crate::ir::surface::SurfaceRef;
+use crate::pricing::american::ExerciseGridMode;
 use crate::pricing::american::ExerciseTree;
+use crate::pricing::american::PricingSurface;
 use crate::pricing::american::TerminalPrices;
 use crate::pricing::american::TreeMarket;
+use crate::pricing::american::exercise_iv;
 use crate::pricing::american::validate_tree_steps;
 use crate::pricing::black::usable_iv;
-use crate::pricing::surface::Surface;
 use crate::support::error::Result;
 use crate::support::error::ResultContextExt;
 use crate::support::error::UnfoldError;
@@ -47,25 +50,21 @@ pub(crate) enum PriceInput {
 
 /// Surface-level contract pricer for one expiry, independent of coordinate views.
 pub(crate) struct ContractPricer<'a> {
-    surface: &'a Surface,
+    surface: PricingSurface<'a>,
     index: usize,
-    min_tree_steps: usize,
-    refine: bool,
     tree: OnceLock<Arc<ExerciseTree>>,
 }
 
 impl<'a> ContractPricer<'a> {
-    pub(crate) fn new(surface: &'a Surface, index: usize) -> Self {
+    pub(crate) fn new(surface: PricingSurface<'a>, index: usize) -> Self {
         Self {
             surface,
             index,
-            min_tree_steps: surface.default_min_tree_steps,
-            refine: surface.refine_exercise,
             tree: OnceLock::new(),
         }
     }
 
-    pub(crate) fn try_new(surface: &'a Surface, index: usize) -> Result<Self> {
+    pub(crate) fn try_new(surface: PricingSurface<'a>, index: usize) -> Result<Self> {
         if index >= surface.n_expiries() {
             bail!(UnfoldError::solver_failure(format!(
                 "expiry index {index} out of range (len {})",
@@ -76,38 +75,32 @@ impl<'a> ContractPricer<'a> {
     }
 
     pub(crate) fn clone_settings(&self) -> Self {
-        Self {
-            surface: self.surface,
-            index: self.index,
-            min_tree_steps: self.min_tree_steps,
-            refine: self.refine,
-            tree: OnceLock::new(),
-        }
+        Self::new(self.surface, self.index)
     }
 
     pub(crate) fn min_tree_steps(&self) -> usize {
-        self.min_tree_steps
+        self.surface.min_tree_steps
     }
 
     pub(crate) fn with_refined_exercise(mut self) -> Self {
-        if !self.refine {
+        if self.surface.mode == ExerciseGridMode::Uniform {
             self.tree = OnceLock::new();
-            self.refine = true;
+            self.surface.mode = ExerciseGridMode::Refined;
         }
         self
     }
 
     pub(crate) fn with_min_tree_steps(mut self, steps: usize) -> Result<Self> {
         validate_tree_steps(steps)?;
-        if steps != self.min_tree_steps {
+        if steps != self.surface.min_tree_steps {
             self.tree = OnceLock::new();
-            self.min_tree_steps = steps;
+            self.surface.min_tree_steps = steps;
         }
         Ok(self)
     }
 
     pub(crate) fn normalized_price_at_ratio(
-        surface: &Surface,
+        surface: SurfaceRef<'_>,
         index: usize,
         kind: OptionKind,
         x: f64,
@@ -140,7 +133,7 @@ impl<'a> ContractPricer<'a> {
         x: f64,
         normalized_units: bool,
     ) -> Result<f64> {
-        let normalized = Self::normalized_price_at_ratio(self.surface, self.index, kind, x);
+        let normalized = Self::normalized_price_at_ratio(self.surface.data, self.index, kind, x);
         let price = if normalized_units {
             normalized
         } else {
@@ -181,9 +174,12 @@ impl<'a> ContractPricer<'a> {
         };
         // Calendar workers share the same immutable exercise grid while
         // owning disjoint prices. Each cache acquires a grid only on demand.
-        let entry = cache.for_audit(self.index, self.min_tree_steps, self.refine, || {
-            Arc::clone(self.exercise_tree())
-        });
+        let entry = cache.for_audit(
+            self.index,
+            self.surface.min_tree_steps,
+            self.surface.mode,
+            || Arc::clone(self.exercise_tree()),
+        );
         if let Some(price) = entry.get(kind, strike) {
             return Ok(price);
         }
@@ -198,9 +194,9 @@ impl<'a> ContractPricer<'a> {
         strike: f64,
         cache: Option<&TerminalPrices>,
     ) -> Result<ContractPrice> {
-        let Some(entry) =
-            cache.and_then(|c| c.for_scoring(self.index, self.min_tree_steps, self.refine))
-        else {
+        let Some(entry) = cache.and_then(|c| {
+            c.for_scoring(self.index, self.surface.min_tree_steps, self.surface.mode)
+        }) else {
             return self.contract_price(kind, strike, None);
         };
         if let Some(price) = entry.get(kind, strike) {
@@ -238,7 +234,7 @@ impl<'a> ContractPricer<'a> {
             }
         };
         let tree = tree.unwrap_or_else(|| self.exercise_tree());
-        let sigma = self.surface.exercise_iv(self.index, strike);
+        let sigma = exercise_iv(self.surface.data, self.index, strike);
         let price = Self::exercise_price(tree, kind, strike, sigma, european, scale)?;
         Ok((price, european))
     }
@@ -256,14 +252,8 @@ impl<'a> ContractPricer<'a> {
     }
 
     fn exercise_tree(&self) -> &Arc<ExerciseTree> {
-        self.tree.get_or_init(|| {
-            Arc::new(TreeMarket::pricing_tree(
-                self.surface,
-                self.index,
-                self.min_tree_steps,
-                self.refine,
-            ))
-        })
+        self.tree
+            .get_or_init(|| Arc::new(TreeMarket::pricing_tree(self.surface, self.index)))
     }
 
     // Terminal prices are shared across views. Always use contract units.
@@ -329,7 +319,7 @@ pub(crate) struct CalendarPricers<'a> {
 }
 
 impl<'a> CalendarPricers<'a> {
-    pub(crate) fn new(surface: &'a Surface, index: usize) -> Result<Self> {
+    pub(crate) fn new(surface: PricingSurface<'a>, index: usize) -> Result<Self> {
         const REFINED: usize = 200;
         let pricer = |n| {
             ContractPricer::try_new(surface, index)?
@@ -350,7 +340,7 @@ impl<'a> CalendarPricers<'a> {
     }
 
     // Only deliveries contributing a comparison can set the premium scale.
-    pub(crate) fn scale(carry: &CarryCurve) -> f64 {
+    pub(crate) fn scale(carry: &Carry) -> f64 {
         if !carry.is_futures() {
             return carry.s0;
         }
@@ -362,7 +352,7 @@ impl<'a> CalendarPricers<'a> {
             .fold(f64::INFINITY, f64::min)
     }
 
-    pub(crate) fn surface_tolerance(carry: &CarryCurve, tick: f64, minimum: f64) -> f64 {
+    pub(crate) fn surface_tolerance(carry: &Carry, tick: f64, minimum: f64) -> f64 {
         Self::tolerance(Self::scale(carry), tick, minimum)
     }
 
@@ -519,7 +509,7 @@ enum CalendarResolution {
 
 /// Compare American prices at fixed listed strikes, in contract units.
 pub(crate) fn check_american_calendar(
-    surface: &Surface,
+    surface: PricingSurface<'_>,
     chain: Option<&PreparedChain<'_>>,
     tolerance: f64,
     mut cache: Option<&mut TerminalPrices>,
@@ -599,7 +589,7 @@ fn calendar_step(call: f64, scale: f64, x: f64, maturity: f64, gap: f64) -> Opti
 impl AmericanCalendarCheck {
     fn check_pair(
         &mut self,
-        surface: &Surface,
+        surface: PricingSurface<'_>,
         pair: DeliveryPair,
         inputs: [&[usize]; 2],
         strikes: &[f64],

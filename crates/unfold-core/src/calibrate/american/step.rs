@@ -32,43 +32,50 @@ use crate::calibrate::american::DividendMode::Select;
 use crate::calibrate::american::SpotMode;
 use crate::calibrate::american::SpotPhase;
 use crate::calibrate::american::Step;
+use crate::calibrate::american::dividend_changes;
 use crate::calibrate::american::seed::SpotAnchor;
 use crate::calibrate::american::seed::supported_term;
 use crate::calibrate::american::shifted_curve_rate;
+use crate::calibrate::american::trial_carry;
+use crate::calibrate::american::trial_published;
 use crate::calibrate::american::weights::dynamic_expiry_weights;
 use crate::calibrate::american::weights::effective_min_tick;
 use crate::calibrate::american::weights::pilot_support;
 use crate::calibrate::american::weights::precision;
 use crate::calibrate::american::weights::reliable_min_tick;
 use crate::calibrate::basis::Basis;
+use crate::calibrate::candidate::Candidate;
 use crate::calibrate::config::GAP;
 use crate::calibrate::config::LOGNORMAL;
+use crate::calibrate::probe::spline_solution;
 use crate::calibrate::qp::Qp;
 use crate::calibrate::qp::Row;
 use crate::calibrate::quotes::GUARD;
 use crate::calibrate::quotes::PendingLoss;
-use crate::ir::carry::CarryCurve;
+use crate::ir::carry::Carry;
 use crate::ir::carry::CarrySource::JointFit;
 use crate::ir::carry::CarrySource::SpotReference;
 use crate::ir::carry::MIN_PUBLISHED_DIVIDEND_RATIO;
 use crate::ir::carry::log_discount_between;
 use crate::ir::chain::PreparedChain;
 use crate::ir::chain::PreparedRateCurve;
+use crate::ir::chain::RATE_DEADBAND;
 use crate::ir::chain::Row as ChainRow;
 use crate::ir::contract::OptionKind;
 use crate::ir::contract::ResolvedQuoteSelection;
-use crate::ir::input::RATE_DEADBAND;
 use crate::ir::prices::NormalizedCall;
 use crate::ir::prices::RawSpread;
 use crate::ir::spline::SplineSolution;
 use crate::ir::spline::violations;
+use crate::prepare::carry_caps;
+use crate::prepare::map_expiries;
 use crate::pricing::american::TerminalPrices;
 use crate::pricing::american::TreeMarket;
+use crate::pricing::american::exercise_iv_status;
 use crate::pricing::black::normalized_vega_sigma;
 use crate::pricing::black::total_variance;
 use crate::pricing::calendar::CalendarPricers;
 use crate::pricing::calendar::ContractPricer;
-use crate::pricing::surface::Surface;
 use crate::support::error::Result;
 use crate::support::error::UnfoldError;
 use crate::support::numerics::log_ratio;
@@ -97,7 +104,7 @@ pub(super) struct DividendPrior {
 }
 
 pub(super) struct Extrapolated {
-    pub surface: Surface,
+    pub surface: Candidate,
     pub basis: f64,
     pub change: f64,
     pub residual: f64,
@@ -250,7 +257,7 @@ impl Variables<'_> {
 pub(super) struct Tangents(Vec<OnceLock<Vec<QuoteTangent>>>);
 
 impl Tangents {
-    pub(super) fn new(surface: &Surface) -> Self {
+    pub(super) fn new(surface: &Candidate) -> Self {
         Self((0..surface.n_expiries()).map(|_| OnceLock::new()).collect())
     }
 }
@@ -272,7 +279,7 @@ struct DecodedCarry {
 }
 
 impl DecodedCarry {
-    fn from_curve(at: &CarryCurve) -> Self {
+    fn from_curve(at: &Carry) -> Self {
         Self {
             spot: at.s0,
             forward: at.f.clone(),
@@ -281,13 +288,20 @@ impl DecodedCarry {
         }
     }
 
-    fn trial(self, at: &CarryCurve, chain: &PreparedChain<'_>) -> Result<CarryCurve> {
-        at.trial(chain, self.spot, self.forward, self.discount, self.payments)
+    fn trial(self, at: &Carry, chain: &PreparedChain<'_>) -> Result<Carry> {
+        trial_carry(
+            at,
+            chain,
+            self.spot,
+            self.forward,
+            self.discount,
+            self.payments,
+        )
     }
 
     fn bounded(
         mut self,
-        at: Option<&CarryCurve>,
+        at: Option<&Carry>,
         spot_times: Option<&[f64]>,
         monotone: bool,
         bounds: &[(f64, f64)],
@@ -318,7 +332,7 @@ impl DecodedCarry {
             *d = d.clamp(lo, upper);
             previous = *d;
             let Some(times) = spot_times else { continue };
-            let (ac, hc) = CarryCurve::caps(times[j]);
+            let (ac, hc) = carry_caps(times[j]);
             let (max_a, max_h) = (ac * self.spot, hc * self.spot);
             // Check both paths so successive roundoff corrections cannot hide a breach.
             let h = &mut self.payments[j];
@@ -1240,7 +1254,7 @@ impl<'a> Step<'a> {
 
         let dh = self.payment(qp, mode, j, pv_j, tick, regime.slope.regularizes_term());
         state.total = state.total.clone() + (Row::constant(pv_j) + dh.clone());
-        let (ac, hc) = CarryCurve::caps(t);
+        let (ac, hc) = carry_caps(t);
         qp.le_in_ticks(state.total.clone(), s.clone() * hc, tick);
         let a = Row::constant(at.a[j]) + df * at.d[j] + d_step.dd.clone() * f;
         if monotone {
@@ -1621,7 +1635,7 @@ fn expiry_parity_precision(rows: &[LinearQuote<'_>], forward: f64) -> f64 {
 }
 
 impl<'a> Step<'a> {
-    pub(super) fn warm(&mut self) -> Result<(SplineSolution, CarryCurve)> {
+    pub(super) fn warm(&mut self) -> Result<(SplineSolution, Carry)> {
         let mut qp = Qp::default();
         let linear = self.prepare(&mut qp)?;
         let chain = self.probe.chain;
@@ -1681,7 +1695,7 @@ impl<'a> Step<'a> {
         let carry = raw
             .bounded(Some(at), times, !self.cfg.allow_negative_rates, self.bounds)?
             .trial(at, chain)?;
-        let curves = chain.map_expiries(|j| {
+        let curves = map_expiries(chain, |j| {
             let mut qp = Qp::default();
             let curve = self.current.curve(j);
             let basis = Basis::probe_like(&mut qp, curve);
@@ -1737,7 +1751,7 @@ impl<'a> Step<'a> {
             }
             Ok(basis.solve(&qp.probe(loss)?))
         })?;
-        Ok((SplineSolution::new(curves, &self.probe.observations), carry))
+        Ok((spline_solution(curves, &self.probe.observations), carry))
     }
 
     pub(in crate::calibrate) fn build(
@@ -1763,7 +1777,7 @@ impl<'a> Step<'a> {
             let f = at.f[j];
             // Even the first maturity sets later exercise dates. Control its
             // unquoted ATM direction independently of today's exercise policy.
-            if self.current.shares_tree_clock(j) {
+            if self.current.pricing().shares_tree_clock(j) {
                 let unit = self.probe.ticks[j].max(f * 1e-5);
                 // Center in the basis itself. Re-evaluating the spline at
                 // the same point can differ by a rounding unit.
@@ -1887,7 +1901,7 @@ impl<'a> Step<'a> {
         self.model.record_extrapolation(qp, solution, tol);
     }
 
-    pub(in crate::calibrate) fn decode(&mut self, x: &[f64]) -> Result<CarryCurve> {
+    pub(in crate::calibrate) fn decode(&mut self, x: &[f64]) -> Result<Carry> {
         let at = self.current.carry();
         let before = DecodedCarry::from_curve(at);
         let mut raw = before.clone();
@@ -1928,7 +1942,7 @@ impl<'a> Step<'a> {
         }
     }
 
-    pub(in crate::calibrate) fn calendar_tolerance(&self, carry: &CarryCurve) -> f64 {
+    pub(in crate::calibrate) fn calendar_tolerance(&self, carry: &Carry) -> f64 {
         match self.calendar_limit {
             Some(limit) => limit.including(carry).tolerance(),
             None => CalendarPricers::surface_tolerance(
@@ -1959,9 +1973,9 @@ impl<'a> Step<'a> {
 
     pub(in crate::calibrate) fn calendar_columns(
         &self,
-        trial: &Surface,
+        trial: &Candidate,
         bases: &[Basis],
-        mut visit: impl FnMut(Row, &Surface),
+        mut visit: impl FnMut(Row, &Candidate),
     ) -> Result<()> {
         let chain = self.probe.chain;
         let bump = 0.1 * chain.min_tick();
@@ -1996,7 +2010,7 @@ impl<'a> Step<'a> {
                     }
                 }
             }
-            let carry = at.trial_published(chain, s, f, d, pv)?;
+            let carry = trial_published(at, chain, s, f, d, pv)?;
             shifted = shifted.with_carry(carry);
             visit(row.clone() * inverse, &shifted);
         }
@@ -2019,9 +2033,9 @@ impl<'a> Step<'a> {
 
     pub(super) fn extrapolate(
         &self,
-        trial: &Surface,
+        trial: &Candidate,
         alpha: f64,
-        make: &impl Fn(SplineSolution, CarryCurve) -> Surface,
+        make: &impl Fn(SplineSolution, Carry) -> Candidate,
     ) -> Result<Option<Extrapolated>> {
         let chain = self.probe.chain;
         let curves = (0..chain.expiries.len())
@@ -2075,7 +2089,7 @@ impl<'a> Step<'a> {
             return Ok(None);
         };
         let next_basis = self.basis + alpha * (self.model.next_basis - self.basis);
-        let candidate = make(SplineSolution::new(curves, &self.probe.observations), carry);
+        let candidate = make(spline_solution(curves, &self.probe.observations), carry);
         let mut cache = if !self.probe.checks_fixed_strikes(&candidate) {
             TerminalPrices::default()
         } else {
@@ -2096,7 +2110,11 @@ impl<'a> Step<'a> {
         }))
     }
 
-    pub(super) fn verify(&self, trial: &Surface, cache: &mut TerminalPrices) -> Result<(f64, f64)> {
+    pub(super) fn verify(
+        &self,
+        trial: &Candidate,
+        cache: &mut TerminalPrices,
+    ) -> Result<(f64, f64)> {
         self.verify_with(trial, self.model.change, self.model.next_basis, cache)
     }
 
@@ -2415,7 +2433,7 @@ impl<'a> Step<'a> {
             };
             let left_d = j.checked_sub(1).map_or(1.0, |i| at.d[i]);
             let d_ex = log_discount_between(left_d, at.d[j], decl.weight).exp();
-            let pv_cap = CarryCurve::caps(at.times[j]).1 * at.s0;
+            let pv_cap = carry_caps(at.times[j]).1 * at.s0;
             let raw_pv = cash_amount * d_ex;
             let target_pv = if raw_pv.is_finite() {
                 raw_pv.min(pv_cap)
@@ -2529,7 +2547,7 @@ impl<'a> Step<'a> {
         self.dividend_change_with(|j, h0| h0 + self.model.payments[j].eval(x))
     }
 
-    fn exact_dividend_change(&self, trial: &CarryCurve) -> f64 {
+    fn exact_dividend_change(&self, trial: &Carry) -> f64 {
         let Some(new_pv) = trial.raw_dividend_pv_steps() else {
             return 0.0;
         };
@@ -2565,9 +2583,9 @@ impl<'a> Step<'a> {
         let chain = self.probe.chain;
         let at = self.current.carry();
         let (f, t) = (at.f[j], at.times[j]);
-        let tangent = market.tangent_for_expiry(j, self.current.default_min_tree_steps);
+        let tangent = market.tangent_for_expiry(j, self.current.min_tree_steps);
         let curve = self.current.curve(j);
-        let pricer = ContractPricer::try_new(self.current, j)?;
+        let pricer = ContractPricer::try_new(self.current.pricing(), j)?;
         let mut rows = chain.expiries[j]
             .rows
             .clone()
@@ -2578,7 +2596,7 @@ impl<'a> Step<'a> {
         for group in rows.chunk_by(|&a, &b| chain.rows[a].strike == chain.rows[b].strike) {
             let k = chain.rows[group[0]].strike;
             let x = k / f;
-            let (sigma, inverted) = self.current.exercise_iv_status(j, k);
+            let (sigma, inverted) = exercise_iv_status(self.current.data.as_ref(), j, k);
             let vega = normalized_vega_sigma(x, total_variance(sigma, t), t) * at.a[j];
             let call = curve.call(x);
             let delta = call - x * curve.slope(x);
@@ -2642,7 +2660,7 @@ impl<'a> Step<'a> {
     fn linearize(&self) -> Result<Vec<Vec<LinearQuote<'a>>>> {
         let chain = self.probe.chain;
         let at = self.current.carry();
-        let market = LazyLock::new(|| TreeMarket::new(at, self.current));
+        let market = LazyLock::new(|| TreeMarket::new(at, self.current.pricing()));
         let plateau = self.spot.is_some_and(|s| s.plateau);
         let unresolved = self.dynamic_weights.map_or(0., |_| {
             if self
@@ -2656,7 +2674,7 @@ impl<'a> Step<'a> {
                 (2. - 2. * (0..at.f.len()).map(|i| precision(chain, i)).sum::<f64>()).clamp(0., 1.)
             }
         });
-        chain.map_expiries(|j| {
+        map_expiries(chain, |j| {
             let fresh = OnceLock::new();
             let cache = self.tangents.map_or(&fresh, |t| &t.0[j]);
             let rows = match cache.get() {
@@ -2670,7 +2688,8 @@ impl<'a> Step<'a> {
             let group = at.calendar.group_of(j).expiries();
             let earlier = &group[..group.partition_point(|&i| i < j)];
             let transfer_wide = self.long_spot_anchor() == Some(SpotAnchor::Unanchored)
-                && self.current.resolved_quote_selection()[j] == ResolvedQuoteSelection::All;
+                && self.current.data.as_ref().resolved_quote_selection()[j]
+                    == ResolvedQuoteSelection::All;
             let mut out = Vec::with_capacity(rows.len());
             let mut priced = Vec::with_capacity(rows.len());
             for q in rows {
@@ -2765,7 +2784,7 @@ impl<'a> Step<'a> {
         })
     }
 
-    fn trial(&self, carry: DecodedCarry) -> Result<CarryCurve> {
+    fn trial(&self, carry: DecodedCarry) -> Result<Carry> {
         let at = self.current.carry();
         let chain = self.probe.chain;
         if let Some(Debias(support)) = self.spot.map(|s| s.mode) {
@@ -2790,7 +2809,8 @@ impl<'a> Step<'a> {
         // Selection optimizes continuous payments. On supported long terms
         // defer the publication threshold to polish so the trial tree stays
         // continuous as a payment crosses the floor.
-        at.trial_published(
+        trial_published(
+            at,
             chain,
             carry.spot,
             carry.forward,
@@ -2801,7 +2821,7 @@ impl<'a> Step<'a> {
 
     fn verify_with(
         &self,
-        trial: &Surface,
+        trial: &Candidate,
         reg_change: f64,
         next_basis: f64,
         cache: &mut TerminalPrices,
@@ -2809,9 +2829,9 @@ impl<'a> Step<'a> {
         let old = self.current.carry();
         let new = trial.carry();
         let chain = self.probe.chain;
-        let batches = chain.map_expiries(|j| {
+        let batches = map_expiries(chain, |j| {
             let quotes = &self.model.quotes[j];
-            let pricer = ContractPricer::try_new(trial, j)?;
+            let pricer = ContractPricer::try_new(trial.pricing(), j)?;
             let mut local_cache = TerminalPrices::default();
             let mut reprice = |kind, k| -> Result<(f64, f64)> {
                 let price = pricer.audit_price(kind, k, Some(&mut local_cache))?.value();
@@ -2825,7 +2845,7 @@ impl<'a> Step<'a> {
                     bail!(UnfoldError::invalid_input("missing spot dividend schedule"));
                 };
                 carry_move = carry_move.max((new.s0 - old.s0).abs());
-                for delta in before.changes(after, j) {
+                for delta in dividend_changes(before, after, j) {
                     carry_move = carry_move.max(delta.abs());
                 }
                 // Selection limits the fitting loss, but every listed contract must converge.
@@ -2846,7 +2866,9 @@ impl<'a> Step<'a> {
                     } else {
                         let prev = match previous {
                             Some(ref prev) => prev,
-                            None => previous.insert(ContractPricer::try_new(self.current, j)?),
+                            None => {
+                                previous.insert(ContractPricer::try_new(self.current.pricing(), j)?)
+                            }
                         };
                         let value = prev.price(r.kind, k)?;
                         let opposite = if r.opposite.is_none() {
@@ -2920,7 +2942,7 @@ impl<'a> Step<'a> {
     }
 
     #[cfg(test)]
-    fn exact_rate_change(&self, trial: &CarryCurve) -> f64 {
+    fn exact_rate_change(&self, trial: &Carry) -> f64 {
         self.rate_change_with(self.model.next_basis, |j| trial.d[j].ln())
     }
 }

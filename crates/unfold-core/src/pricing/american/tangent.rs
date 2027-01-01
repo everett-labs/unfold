@@ -18,7 +18,7 @@ mod adjoint;
 
 use std::ops;
 
-use crate::ir::carry::CarryCurve;
+use crate::ir::carry::Carry;
 use crate::ir::contract::OptionKind;
 use crate::pricing::american::CashDividend;
 use crate::pricing::american::DeliverySchedule;
@@ -45,6 +45,7 @@ use crate::pricing::american::tangent::adjoint::Point;
 use crate::pricing::american::tangent::adjoint::Span;
 use crate::pricing::american::tangent::adjoint::SpotAdjoint;
 use crate::pricing::american::tangent::adjoint::Trace;
+use crate::pricing::american::unfloored_prepaid;
 use crate::pricing::black::MIN_VARIANCE;
 use crate::pricing::black::black_price;
 use crate::pricing::black::black_slopes;
@@ -282,7 +283,7 @@ pub(super) fn trace_fits(steps: usize) -> bool {
 
 impl Tangent {
     pub(super) fn from_carry(
-        carry: &CarryCurve,
+        carry: &Carry,
         expiry: usize,
         schedule: &DeliverySchedule<'_>,
         tree: ExerciseTree,
@@ -915,7 +916,7 @@ fn knot_weight(times: &[f64], expiry: usize, time: f64) -> f64 {
 }
 
 struct SpotSchedule<'a> {
-    carry: &'a CarryCurve,
+    carry: &'a Carry,
     expiry: usize,
     schedule: &'a TreeSchedule<'a>,
     spot: Jet,
@@ -990,7 +991,7 @@ impl SpotSchedule<'_> {
             // The origin and any floored knots move proportionally to spot.
             let knot = k
                 .checked_sub(1)
-                .and_then(|j| self.carry.unfloored_prepaid(j));
+                .and_then(|j| unfloored_prepaid(self.carry, j));
             let Some(value) = knot else {
                 prepaid.grad.spot += prepaid.value * weight / self.spot.value;
                 continue;

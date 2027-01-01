@@ -29,12 +29,12 @@ use ricemath_quad::gauss_kronrod;
 use ricemath_quad::qags;
 
 use crate::query::expiry::Coordinate;
-use crate::query::expiry::Expiry;
+use crate::query::expiry::ExpiryView;
 use crate::query::expiry::Mixture;
 use crate::query::expiry::Ratio;
 use crate::query::expiry::Source;
 use crate::query::expiry::distribution::ComponentScale;
-use crate::query::expiry::distribution::Distribution;
+use crate::query::expiry::distribution::DistributionView;
 use crate::query::expiry::distribution::Domain;
 use crate::query::expiry::distribution::Segment;
 use crate::query::expiry::distribution::Shape;
@@ -49,7 +49,7 @@ const DEFAULT_MAX_EVALUATIONS: usize = 100_000;
 const RULE_NODES: usize = 15;
 const TAIL: [(f64, f64); 4] = [(0.5, 1.), (0.25, 0.5), (0.125, 0.25), (0., 0.125)];
 
-/// Configuration for [`Distribution::expectation_with`].
+/// Configuration for [`Distribution::expectation_with`](crate::Distribution::expectation_with).
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct ExpectationOptions<'a> {
     /// Known kinks, discontinuities or narrow feature boundaries in the active
@@ -108,7 +108,8 @@ impl<'a> ExpectationOptions<'a> {
     }
 }
 
-/// Numerical result and diagnostics from [`Distribution::expectation_with`].
+/// Numerical result and diagnostics from
+/// [`Distribution::expectation_with`](crate::Distribution::expectation_with).
 #[derive(Debug, Clone, Copy, PartialEq, serde::Serialize)]
 pub struct ExpectationEstimate {
     /// Estimated undiscounted expectation `E[f(X)]`.
@@ -119,41 +120,13 @@ pub struct ExpectationEstimate {
     pub evaluations: usize,
 }
 
-impl<'a> Distribution<'a> {
-    /// Undiscounted expectation `E[f(X)]` using [`ExpectationOptions::default`].
-    ///
-    /// The argument is a price, a [normalized ratio](Self::normalized), or
-    /// [log moneyness](Self::log_returns). Fitted, blended and contracted views use
-    /// the normalized forward measure (also for inverse contracts), restricted by
-    /// any active [condition](Self::condition).
-    ///
-    /// The payoff must be deterministic in its argument and absolutely integrable.
-    /// Evaluation order and count are unspecified. Open quadrature avoids excluded
-    /// boundaries. Sharp kinks, discontinuities and narrow pulses may need explicit
-    /// [breakpoints](Self::expectation_with) or higher precision and can escape adaptive sampling.
-    /// Finite samples can detect some divergent tails but cannot prove integrability.
-    ///
-    /// Returns [`SolverFailure`](crate::ErrorKind::SolverFailure) for non-finite
-    /// payoffs, suspected divergent tails, exhausted convergence or evaluation
-    /// budgets, or unrepresentable samples. This includes intervals without a
-    /// representable strict interior (even closed one-ULP intervals). For very
-    /// shallow power tails, try [log returns](Self::log_returns) to avoid underflow.
-    pub fn expectation(&self, f: impl FnMut(f64) -> f64) -> Result<f64> {
+impl<'a> DistributionView<'a> {
+    pub(crate) fn expectation(&self, f: impl FnMut(f64) -> f64) -> Result<f64> {
         self.expectation_with(ExpectationOptions::default(), f)
             .map(|estimate| estimate.value)
     }
 
-    /// Undiscounted [expectation](Self::expectation) with explicit breakpoints,
-    /// tolerances, evaluation budget and integration diagnostics.
-    ///
-    /// The payoff is never sampled on a declared breakpoint. If an interior
-    /// breakpoint is one float from an included condition endpoint, its
-    /// intervening mass uses the endpoint as the only available sample.
-    /// Invalid options and distinct active breaks that collapse in the
-    /// integration coordinate return [`InvalidInput`](crate::ErrorKind::InvalidInput). An
-    /// insufficient budget or unattainable tolerance returns
-    /// [`SolverFailure`](crate::ErrorKind::SolverFailure).
-    pub fn expectation_with(
+    pub(crate) fn expectation_with(
         &self,
         options: ExpectationOptions<'_>,
         f: impl FnMut(f64) -> f64,
@@ -172,7 +145,7 @@ impl<'a> Distribution<'a> {
         };
         let mut parents = Vec::new();
         let mut missing = Vec::new();
-        let mut add = |e: Expiry, scale: ComponentScale, segment: Segment<'a>| {
+        let mut add = |e: ExpiryView, scale: ComponentScale, segment: Segment<'a>| {
             let piece = segment.piece;
             let weight = scale.apply(piece.checked_mass()?, total);
             // Check the original wing before clipping or blending can erase its mass.
@@ -315,7 +288,7 @@ impl<'a> Map<'a> {
         }
     }
 
-    fn project(self, view: &Distribution, u: f64) -> (f64, f64) {
+    fn project(self, view: &DistributionView, u: f64) -> (f64, f64) {
         let p = self.segment.piece;
         let forward = view.source.forward();
         let display = |z| {
@@ -467,7 +440,7 @@ fn anchor_ulp(anchor: f64, scale: f64) -> f64 {
 }
 
 impl<'a> Panel<'a> {
-    fn interior(self, view: &Distribution) -> impl Fn(f64) -> bool {
+    fn interior(self, view: &DistributionView) -> impl Fn(f64) -> bool {
         let a = self.map.project(view, self.lo).0;
         let b = self.map.project(view, self.hi).0;
         let (left, right) = (a.min(b), a.max(b));
@@ -491,7 +464,7 @@ impl<'a> Panel<'a> {
         }
     }
 
-    fn representable(self, view: &Distribution, edge: f64, grid: Grid) -> bool {
+    fn representable(self, view: &DistributionView, edge: f64, grid: Grid) -> bool {
         let interior = self.interior(view);
         grid.intervals(self).all(|(lo, hi)| {
             let dx = edge * (hi - lo);
@@ -505,7 +478,7 @@ impl<'a> Panel<'a> {
     // extrapolates across subdivisions of this same open interval.
     fn refine_endpoint(
         self,
-        view: &Distribution,
+        view: &DistributionView,
         f: &mut impl FnMut(f64) -> f64,
         budget: usize,
         scale: f64,
@@ -577,7 +550,7 @@ impl<'a> Panel<'a> {
 
     fn evaluate(
         self,
-        view: &Distribution,
+        view: &DistributionView,
         f: &mut impl FnMut(f64) -> f64,
         grid: Grid,
         extra_budget: usize,
@@ -851,7 +824,7 @@ impl Guard {
 }
 
 fn solve<'a>(
-    view: &Distribution,
+    view: &DistributionView,
     mut maps: Vec<Map<'a>>,
     mut f: impl FnMut(f64) -> f64,
     options: ExpectationOptions<'_>,
@@ -1034,6 +1007,7 @@ mod tests {
     use super::*;
     use crate::ErrorKind::SolverFailure;
     use crate::query::expiry::distribution::PowerWing;
+    use crate::query::expiry::listed_expiry;
     use crate::support::testing::load_fixture;
 
     const K: f64 = 1e17;
@@ -1054,8 +1028,8 @@ mod tests {
     #[test]
     fn coincident_power_bounds_retain_a_log_interior() -> crate::Result<()> {
         let surface = crate::unfold(&load_fixture("ext_bimodal_event"))?.surface;
-        let d = surface.expiry(0).unwrap().distribution();
-        let maps = |view: &Distribution| {
+        let d = listed_expiry(surface.view(), 0).unwrap().distribution();
+        let maps = |view: &DistributionView| {
             Map::split(view, coincident_segment(), 1., &[]).collect::<Result<_>>()
         };
         let budget = |max_evaluations| ExpectationOptions {
@@ -1085,7 +1059,10 @@ mod tests {
     #[test]
     fn coincident_power_bounds_split_at_the_log_break() -> crate::Result<()> {
         let surface = crate::unfold(&load_fixture("ext_bimodal_event"))?.surface;
-        let log = surface.expiry(0).unwrap().distribution().log_returns();
+        let log = listed_expiry(surface.view(), 0)
+            .unwrap()
+            .distribution()
+            .log_returns();
         let cut = 5e-18;
         let maps = Map::split(&log, coincident_segment(), 1., &[cut]).collect::<Result<_>>()?;
         let estimate = solve(&log, maps, |y| f64::from(y > cut), Default::default())?;

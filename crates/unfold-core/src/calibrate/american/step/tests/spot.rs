@@ -47,27 +47,33 @@ use crate::calibrate::american::step::Tangents;
 use crate::calibrate::american::step::Variables;
 use crate::calibrate::american::step::expiry_discount_information;
 use crate::calibrate::american::step::perturb;
+use crate::calibrate::american::trial_carry;
 use crate::calibrate::american::weights::precision;
 use crate::calibrate::basis::Basis;
+use crate::calibrate::candidate::Candidate;
 use crate::calibrate::probe::Probe;
+use crate::calibrate::probe::spline_solution;
 use crate::calibrate::qp::PredictorPolicy;
 use crate::calibrate::qp::Qp;
 use crate::calibrate::qp::Row;
 use crate::calibrate::quotes::expand_outside;
-use crate::ir::carry::CarryCurve;
+use crate::engine::american_seed;
+use crate::ir::carry::Carry;
 use crate::ir::chain::PreparedChain;
+use crate::ir::chain::RATE_DEADBAND;
 use crate::ir::contract::ResolvedQuoteSelection;
-use crate::ir::input::RATE_DEADBAND;
 use crate::ir::prices::NormalizedCall;
 use crate::ir::spline::SplineSolution;
 use crate::parity::estimate;
 use crate::parity::screen_american;
+use crate::prepare::carry_caps;
 use crate::pricing::american::TerminalPrices;
 use crate::pricing::black::black_price;
 use crate::pricing::calendar::CalendarPricers;
 use crate::pricing::calendar::check_american_calendar;
-use crate::pricing::surface::Surface;
-use crate::query::audit::audit_validated;
+use crate::query::audit::audit_surface_ref;
+use crate::query::expiry::listed_expiries;
+use crate::query::expiry::listed_expiry;
 use crate::support::error::Result;
 use crate::support::error::SolverStatus;
 
@@ -85,16 +91,16 @@ const ACTIVE: DividendMode<'static> = Select {
 const SUPPORT: DividendMode<'static> = Debias(&[None, Some(2.5), None]);
 const BOUNDS: [(f64, f64); 3] = [(0.9, 1.); 3];
 
-fn make(solution: SplineSolution, carry: CarryCurve) -> Surface {
+fn make(solution: SplineSolution, carry: Carry) -> Candidate {
     let steps = CONFIG.american.min_tree_steps;
     let tol = CONFIG.spline.solver_tol;
     let selection = vec![ResolvedQuoteSelection::All; carry.maturities().len()];
-    Surface::new(solution, carry, SPEC, selection, steps, tol)
+    Candidate::new(solution, carry, SPEC, selection, steps, tol)
 }
 
 fn fit<'a>(
     c: &'a PreparedChain<'a>,
-    at: &'a CarryCurve,
+    at: &'a Carry,
     cfg: &'a AmericanFitConfig,
 ) -> Result<Probe<'a>> {
     let pilot = QuoteSelection::All;
@@ -103,11 +109,14 @@ fn fit<'a>(
 }
 
 // Fit Black smiles, then reprice the book with the American cash event.
-fn fixture() -> Result<(OptionChain, Surface)> {
+fn fixture() -> Result<(OptionChain, Candidate)> {
     fixture_with_cash(TIMES, 2.5)
 }
 
-fn fixture_with_cash<const N: usize>(times: [f64; N], cash: f64) -> Result<(OptionChain, Surface)> {
+fn fixture_with_cash<const N: usize>(
+    times: [f64; N],
+    cash: f64,
+) -> Result<(OptionChain, Candidate)> {
     let d = times.map(|t| (-0.05 * t).exp());
     let mut f = d.map(|discount| (100. - cash) / discount);
     f[0] = 100. / d[0];
@@ -128,9 +137,13 @@ fn fixture_with_cash<const N: usize>(times: [f64; N], cash: f64) -> Result<(Opti
     input.spot_ref = Some(100.);
     let chain = input.prepare()?;
     let base = estimate(&chain, &CONFIG.carry_config())?;
-    let carry = base.trial(&chain, 100., f.to_vec(), d.to_vec(), payments)?;
+    let carry = trial_carry(&base, &chain, 100., f.to_vec(), d.to_vec(), payments)?;
     let reference = make(fit(&chain, &carry, &CONFIG)?.solution(), carry);
-    for (expiry, slice) in input.expiries.iter_mut().zip(reference.expiries()) {
+    for (expiry, slice) in input
+        .expiries
+        .iter_mut()
+        .zip(listed_expiries(reference.queries()))
+    {
         let pricer = slice.pricer();
         for q in &mut expiry.quotes {
             let price = pricer.price(q.kind, q.strike)?;
@@ -140,7 +153,7 @@ fn fixture_with_cash<const N: usize>(times: [f64; N], cash: f64) -> Result<(Opti
     Ok((input, reference))
 }
 
-fn spot_step<'a>(probe: &'a Probe<'a>, current: &'a Surface, mode: DividendMode<'a>) -> Step<'a> {
+fn spot_step<'a>(probe: &'a Probe<'a>, current: &'a Candidate, mode: DividendMode<'a>) -> Step<'a> {
     Step {
         calendar_limit: None,
         spot: Some(SpotMode {
@@ -185,7 +198,7 @@ fn build(step: &mut Step<'_>) -> Result<(Qp, [Basis; 3])> {
 
 // Move only cash and discount in the middle window. With fixed forwards
 // the prepaid-forward linearization is exact in both directions.
-fn middle_move(mut step: Step<'_>, dh: f64, dd: f64) -> Result<(CarryCurve, f64)> {
+fn middle_move(mut step: Step<'_>, dh: f64, dd: f64) -> Result<(Carry, f64)> {
     let (qp, _) = build(&mut step)?;
     let mut x = vec![0.; qp.num_vars()];
     for &(var, column, scale) in &step.model.free_carry {
@@ -233,9 +246,9 @@ fn retry_rebuilds_calendar_moves_and_quote_loss_independent_of_book_order() -> c
         };
         let (up, down) = (shifted(h)?, shifted(-h)?);
         for kind in [Call, Put] {
-            let gap = |s: &Surface| -> Result<f64> {
-                Ok(s.expiry(0).unwrap().price(kind, 95.)?
-                    - s.expiry(2).unwrap().price(kind, 95.)?)
+            let gap = |s: &Candidate| -> Result<f64> {
+                Ok(listed_expiry(s.queries(), 0).unwrap().price(kind, 95.)?
+                    - listed_expiry(s.queries(), 2).unwrap().price(kind, 95.)?)
             };
             let expected = (gap(&up)? - gap(&down)?) / (2. * h);
             let movement = step.calendar_move(0, 2, kind, 95.).unwrap();
@@ -277,7 +290,12 @@ fn common_discount_matches_a_parallel_rate_shift_at_fixed_prepaid() -> Result<()
             .iter()
             .find(|q| q.row.kind == kind && q.row.strike == strike)
             .unwrap();
-        let price = |s: &Surface| s.expiry(j).unwrap().pricer().price(kind, strike);
+        let price = |s: &Candidate| {
+            listed_expiry(s.queries(), j)
+                .unwrap()
+                .pricer()
+                .price(kind, strike)
+        };
         let rate_slope = (price(&up)? - price(&down)?) / (2. * h);
         assert_abs_diff_eq!(
             -at.times[j] * at.d[j] * q.common_dd,
@@ -390,7 +408,7 @@ fn selection_has_zero_round_trip_cost_across_cash_publication() -> Result<()> {
     let chain = &screened.working;
     let seed = spot_seed(
         chain,
-        (&screened).into(),
+        american_seed(&screened),
         &CONFIG,
         &BOUNDS,
         CashPolicy::Joint,
@@ -419,7 +437,7 @@ fn declared_cash_alone_unlocks_payment_without_changing_discount_curvature_cost(
         let chain = &screened.working;
         let seed = spot_seed(
             chain,
-            (&screened).into(),
+            american_seed(&screened),
             &CONFIG,
             &BOUNDS,
             CashPolicy::Joint,
@@ -463,10 +481,10 @@ fn debias_removes_stale_cash_without_shrinking_the_supported_event() -> Result<(
     let bounds = target.d.iter().map(|&d| (d, d)).collect::<Vec<_>>();
     let with_cash = |pv, stale| {
         let (f, d) = (target.f.clone(), target.d.clone());
-        target.trial(&chain, 100., f, d, vec![0., pv, stale])
+        trial_carry(target, &chain, 100., f, d, vec![0., pv, stale])
     };
     let current = reference.clone().with_carry(with_cash(2.45, 1.5)?);
-    let run = |current: &Surface, fixed_prior: Option<f64>, stale, mode| -> Result<_> {
+    let run = |current: &Candidate, fixed_prior: Option<f64>, stale, mode| -> Result<_> {
         let base = with_cash(fixed_prior.unwrap_or_default(), stale)?;
         let probe = fit(&chain, &base, &cfg)?;
         let mut step = spot_step(&probe, current, mode);
@@ -482,21 +500,21 @@ fn debias_removes_stale_cash_without_shrinking_the_supported_event() -> Result<(
             return Ok((carry, step.model.change, None));
         }
         let curves = bases.iter().map(|b| b.solve(&x)).collect();
-        let trial = make(SplineSolution::new(curves, &probe.observations), carry);
+        let trial = make(spline_solution(curves, &probe.observations), carry);
         let (change, _) = step.verify(&trial, &mut TerminalPrices::default())?;
         assert!(
             step.model.predicted < 0.,
             "prediction {}",
             step.model.predicted
         );
-        let loss = |s: &Surface| -> Result<f64> {
+        let loss = |s: &Candidate| -> Result<f64> {
             let mut sum = 0.;
             let huber = |r: f64| {
                 let a = r.abs();
                 if a <= 1. { 0.5 * a * a } else { a - 0.5 }
             };
             let noise = TICK.hypot(0.005);
-            for (e, slice) in input.expiries.iter().zip(s.expiries()) {
+            for (e, slice) in input.expiries.iter().zip(listed_expiries(s.queries())) {
                 let pricer = slice.pricer();
                 for q in &e.quotes {
                     let mid = q.bid.unwrap().midpoint(q.ask.unwrap());
@@ -507,7 +525,7 @@ fn debias_removes_stale_cash_without_shrinking_the_supported_event() -> Result<(
             Ok(sum)
         };
         // Fixed discounts make the prepaid linearization exact.
-        let cost = |c: &CarryCurve| {
+        let cost = |c: &Carry| {
             let h = c.dividend_pv_steps().unwrap();
             let mut value = 0.1 * ((c.s0 - 100.) / TICK).powi(2);
             let delta = (h[1] - 2.5) / TICK;
@@ -587,8 +605,8 @@ fn debias_removes_stale_cash_without_shrinking_the_supported_event() -> Result<(
     Ok(())
 }
 
-fn gaps(surface: &Surface, strikes: &[f64]) -> Result<Vec<f64>> {
-    let prices = (0..surface.n_expiries()).map(|j| CalendarPricers::new(surface, j));
+fn gaps(surface: &Candidate, strikes: &[f64]) -> Result<Vec<f64>> {
+    let prices = (0..surface.n_expiries()).map(|j| CalendarPricers::new(surface.pricing(), j));
     let tol = CalendarPricers::DEFAULT_TOLERANCE;
     let tolerance = CalendarPricers::tolerance(surface.carry().s0, TICK, tol);
     let mut result = vec![];
@@ -604,7 +622,7 @@ fn gaps(surface: &Surface, strikes: &[f64]) -> Result<Vec<f64>> {
     Ok(result)
 }
 
-fn inverted_middle(reference: &Surface, chain: &PreparedChain<'_>) -> Result<Surface> {
+fn inverted_middle(reference: &Candidate, chain: &PreparedChain<'_>) -> Result<Candidate> {
     let base = reference.carry();
     let mut raw = DecodedCarry::from_curve(base);
     // Equal normalized smiles leave no cushion when the middle forward drops.
@@ -621,9 +639,8 @@ fn adjacent_pairs_price_each_candidate_like_an_independent_audit_and_scorer() ->
     // Four adjacent pairs allow the comparisons to run in parallel.
     const MATURITIES: [f64; 5] = [0.25, 0.5, 0.75, 1., 1.25];
     const QUOTES: usize = MATURITIES.len() * STRIKES.len() * 2;
-    let (input, mut reference) = fixture_with_cash(MATURITIES, 2.5)?;
+    let (input, reference) = fixture_with_cash(MATURITIES, 2.5)?;
     // Published scoring uses the refined exercise policy of the calendar trees.
-    reference.refine_exercise = true;
     let (chain, base) = (input.prepare()?, reference.carry());
     let probe = fit(&chain, base, &CONFIG)?;
     let mode = Debias(&[None, Some(2.5), None, None, None]);
@@ -635,11 +652,11 @@ fn adjacent_pairs_price_each_candidate_like_an_independent_audit_and_scorer() ->
     };
     // Neighboring pairs request the same middle contracts. First check an
     // inverted trial, then return to the original accepted prices.
-    let mut trial = inverted_middle(&reference, &chain)?;
-    trial.refine_exercise = true;
+    let trial = inverted_middle(&reference, &chain)?;
     for (surface, passes) in [(&trial, false), (&reference, true)] {
         let mut check = probe.check_calendar(surface, &step)?;
-        let audit = crate::audit_surface(surface, Some(&input), 1e-6, 1e-3)?;
+        let published = surface.published();
+        let audit = crate::audit_surface(&published, Some(&input), 1e-6, 1e-3)?;
         let calendar = audit.american_calendar.as_ref().unwrap();
         assert_eq!(calendar.passed, Some(passes), "{calendar:?}");
         assert_eq!(
@@ -651,7 +668,7 @@ fn adjacent_pairs_price_each_candidate_like_an_independent_audit_and_scorer() ->
         // The audit alone reports the maximum. Compare every cut with a
         // serial scan in delivery order, without reusing any cached prices.
         let pricers = (0..surface.n_expiries())
-            .map(|j| CalendarPricers::new(surface, j))
+            .map(|j| CalendarPricers::new(surface.pricing(), j))
             .collect::<Result<Vec<_>>>()?;
         let mut expected = Vec::new();
         for &pair in surface.carry().calendar.pairs() {
@@ -693,7 +710,7 @@ fn adjacent_pairs_price_each_candidate_like_an_independent_audit_and_scorer() ->
             })
             .collect::<Vec<_>>();
         assert_eq!(actual, expected);
-        for expiry in surface.expiries() {
+        for expiry in listed_expiries(published.view()) {
             let pricer = expiry.pricer().with_min_tree_steps(75)?;
             for k in STRIKES {
                 for kind in [Call, Put] {
@@ -702,7 +719,13 @@ fn adjacent_pairs_price_each_candidate_like_an_independent_audit_and_scorer() ->
                 }
             }
         }
-        let cached = audit_validated(surface, Some(&chain), 1e-6, 1e-3, Some(&mut check.cache))?;
+        let cached = audit_surface_ref(
+            published.view(),
+            Some(&chain),
+            1e-6,
+            1e-3,
+            Some(&mut check.cache),
+        )?;
         assert_eq!(
             serde_json::to_string(&cached).unwrap(),
             serde_json::to_string(&audit).unwrap()
@@ -716,7 +739,7 @@ fn coupled_calendar_repairs_broad_inversions() -> Result<()> {
     let (input, reference) = fixture()?;
     let (chain, base) = (input.prepare()?, reference.carry());
     let current = inverted_middle(&reference, &chain)?;
-    let run = |budget, phase| -> Result<Surface> {
+    let run = |budget, phase| -> Result<Candidate> {
         let mut cfg = AmericanFitConfig::default();
         cfg.spline.max_cal_refinements = budget;
         let probe = fit(&chain, base, &cfg)?;
@@ -822,7 +845,7 @@ fn fixed_strike_cuts_clears_uncertified_put_inversions_within_budget() -> Result
         "expected uncertified starting iterate with ITM put inversions"
     );
 
-    let run = |budget: usize| -> Result<Surface> {
+    let run = |budget: usize| -> Result<Candidate> {
         let mut cfg = AmericanFitConfig::default();
         cfg.spline.max_cal_refinements = budget;
         let probe = fit(&chain, base, &cfg)?;
@@ -926,7 +949,7 @@ fn calendar_differences_freeze_publication_at_the_threshold() -> Result<()> {
         assert_eq!(direction.eval(&x), direction.eval(&zero));
         assert_eq!(shifted.carry().dividend_pv_steps().unwrap()[2], 0.);
     }
-    let payment = |s: &Surface| s.carry().dividend_pv_steps().unwrap()[1];
+    let payment = |s: &Candidate| s.carry().dividend_pv_steps().unwrap()[1];
     let spot = columns.iter().find(|(_, s)| s.carry().s0 > 100.).unwrap();
     assert_eq!(payment(&spot.1), 0.05);
     assert!(columns.iter().any(|(_, s)| payment(s) > 0.05));
@@ -952,7 +975,7 @@ fn verified_moves_include_unselected_premium_and_finer_tick_price() -> Result<()
         }
         let chain = input.prepare()?;
         let probe = fit(&chain, reference.carry(), &CONFIG)?;
-        let measure = |trial: &Surface, selected_strike: Option<f64>| -> Result<f64> {
+        let measure = |trial: &Candidate, selected_strike: Option<f64>| -> Result<f64> {
             let mut selected = [false; ROWS];
             for i in chain.expiries[1].rows.clone() {
                 let r = &chain.rows[i];
@@ -967,10 +990,10 @@ fn verified_moves_include_unselected_premium_and_finer_tick_price() -> Result<()
             }
             Ok(ticks * fine)
         };
-        let before = reference.expiry(1).unwrap().pricer();
+        let before = listed_expiry(reference.queries(), 1).unwrap().pricer();
         let atm = NormalizedCall::new(reference.curve(0).call(1.) * 0.8);
         let clock = reference.clone().shift_clock(0, atm);
-        let after = clock.expiry(1).unwrap().pricer();
+        let after = listed_expiry(clock.queries(), 1).unwrap().pricer();
         let premium = |kind| -> Result<f64> {
             let old = before.early_exercise_premium(kind, k)?;
             Ok((after.early_exercise_premium(kind, k)? - old).abs())
@@ -981,7 +1004,7 @@ fn verified_moves_include_unselected_premium_and_finer_tick_price() -> Result<()
         let mut sol = reference.clone().into_solution();
         sol.slices[1].curve = reference.curve(2).clone();
         let smile = make(sol, reference.carry().clone());
-        let after = smile.expiry(1).unwrap().pricer();
+        let after = listed_expiry(smile.queries(), 1).unwrap().pricer();
         let change =
             |kind| -> Result<f64> { Ok((after.price(kind, k)? - before.price(kind, k)?).abs()) };
         let (call, put) = (change(Call)?, change(Put)?);
@@ -1037,7 +1060,8 @@ fn coupled_calendar_handles_missing_slopes() -> Result<()> {
     }
     let chain = input.prepare()?;
     let base = estimate(&chain, &CONFIG.carry_config())?;
-    let carry = base.trial(
+    let carry = trial_carry(
+        &base,
         &chain,
         100.,
         vec![100., 90. / 0.96, 90. / 0.95],
@@ -1049,7 +1073,7 @@ fn coupled_calendar_handles_missing_slopes() -> Result<()> {
     let violations = gaps(&current, &[k])?;
     assert_eq!(violations.len(), 1);
     for j in 1..current.n_expiries() {
-        let pricer = CalendarPricers::new(&current, j)?;
+        let pricer = CalendarPricers::new(current.pricing(), j)?;
         let price = pricer.refined(Call, k, None)?;
         assert_eq!(pricer.slope(Call, k, price, violations[0])?, None);
     }
@@ -1073,7 +1097,7 @@ fn dividend_prior_freezes_potential_and_matches_qp_objective() -> Result<()> {
     let carry_at = |pv, d1| {
         let mut d = target.d.clone();
         d[1] = d1;
-        target.trial(&chain, 100., target.f.clone(), d, vec![0., pv, 0.])
+        trial_carry(target, &chain, 100., target.f.clone(), d, vec![0., pv, 0.])
     };
     let carry_a = carry_at(2.0, target.d[1])?;
     let carry_b = carry_at(2.6, target.d[1] - 0.01)?;
@@ -1239,7 +1263,7 @@ fn spot_extrapolation_measures_prepaid_and_dividend_slack_in_ticks() -> Result<(
     let tol = CONFIG.spline.solver_tol;
     let room = 4. * tol * TICK;
     let mut raw = DecodedCarry::from_curve(base);
-    raw.forward[0] = (raw.spot * CarryCurve::caps(TIMES[0]).0 - room) / raw.discount[0];
+    raw.forward[0] = (raw.spot * carry_caps(TIMES[0]).0 - room) / raw.discount[0];
     raw.payments[1] = room;
     let current = reference.clone().with_carry(raw.trial(base, &chain)?);
     let mut step = spot_step(&probe, &current, ACTIVE);
@@ -1286,7 +1310,11 @@ fn acceleration_rejects_only_the_candidate_with_a_listed_inversion() -> Result<(
                 q.strike += 0.25;
             }
         }
-        for (expiry, slice) in input.expiries.iter_mut().zip(target.expiries()) {
+        for (expiry, slice) in input
+            .expiries
+            .iter_mut()
+            .zip(listed_expiries(target.queries()))
+        {
             let pricer = slice.pricer();
             for q in &mut expiry.quotes {
                 let v = pricer.price(q.kind, q.strike)?;
@@ -1346,13 +1374,13 @@ fn acceleration_rejects_only_the_candidate_with_a_listed_inversion() -> Result<(
             assert!(trial.change < before, "{} >= {before}", trial.change);
         }
         let cached = check_american_calendar(
-            accepted,
+            accepted.pricing(),
             Some(&chain),
             step.calendar_tolerance(accepted.carry()),
             Some(&mut trial.candidate.cache),
         )?;
         assert_eq!(cached.passed, Some(true), "{cached:?}");
-        let audit = crate::audit_surface(accepted, Some(&input), 1e-4, 0.)?;
+        let audit = crate::audit_surface(&accepted.published(), Some(&input), 1e-4, 0.)?;
         assert!(audit.passed, "{audit:?}");
     }
     Ok(())

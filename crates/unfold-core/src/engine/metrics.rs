@@ -22,9 +22,9 @@ use serde::Serialize;
 
 use crate::engine::confidence::CalibrationConfidence;
 use crate::ir::chain::PreparedChain;
-use crate::ir::input::OptionChain;
 use crate::pricing::american::TerminalPrices;
-use crate::pricing::surface::Surface;
+use crate::query::cache::QuerySurface;
+use crate::query::expiry::matching_expiry;
 use crate::support::error::Result;
 use crate::support::error::ResultContextExt;
 use crate::support::error::SolverStatus;
@@ -144,36 +144,8 @@ mod milliseconds {
     }
 }
 
-/// Measure how far fitted prices fall outside quoted spreads.
-///
-/// Use [`Diagnostics::quote_fit`] for the original fit. Call this function to
-/// score another snapshot of the same contracts or change the tolerance.
-/// Measure both snapshots' maturities from the same valuation time. A tolerance
-/// of `1e-12` years absorbs rounding. Other maturities are skipped without interpolation.
-/// Futures require matching delivery IDs. If both IDs are unset, the expiry
-/// labels must also match, including when both labels are unset.
-/// Only quotes with both a bid and an ask count, subject to [`Surface::quote_selection`].
-/// Each quote uses its own tick or the chain default.
-///
-/// `tol_ticks` adds slack to the two percentages only. The fit uses `1e-4`.
-///
-/// # Errors
-///
-/// Returns [`InsufficientQuotes`](crate::ErrorKind::InsufficientQuotes) if no spreads
-/// qualify. Rejects invalid chains, mismatched contract conventions, negative or
-/// non-finite tolerances and pricing errors.
-pub fn score_quotes(
-    surface: &Surface,
-    chain: &OptionChain,
-    tol_ticks: f64,
-) -> Result<QuoteFitMetrics> {
-    non_negative("tol_ticks", tol_ticks)?;
-    let prepared = chain.prepare_for(surface.spec())?;
-    evaluate_validated(surface, &prepared, tol_ticks, None)
-}
-
-pub(super) fn evaluate_validated(
-    surface: &Surface,
+pub(crate) fn evaluate_validated(
+    surface: QuerySurface<'_>,
     chain: &PreparedChain<'_>,
     tol_ticks: f64,
     cache: Option<&TerminalPrices>,
@@ -185,7 +157,7 @@ pub(super) fn evaluate_validated(
     expiries.sort_unstable_by_key(|expiry| expiry.input_index);
     for expiry in expiries {
         let i = expiry.input_index;
-        let Some((j, fitted)) = surface.matching_expiry(expiry) else {
+        let Some((j, fitted)) = matching_expiry(surface, expiry) else {
             continue;
         };
         let pricer = fitted.pricer();

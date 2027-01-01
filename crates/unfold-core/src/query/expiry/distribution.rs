@@ -19,6 +19,7 @@ mod integration;
 mod moments;
 mod variance;
 
+use std::fmt;
 use std::ops::Bound;
 use std::ops::Bound::Excluded;
 use std::ops::Bound::Included;
@@ -29,11 +30,11 @@ use exn::bail;
 
 use crate::ir::contract::OptionKind;
 use crate::ir::spline::resolve_density;
-use crate::pricing::surface::Cumulative;
-use crate::pricing::surface::Tails;
+use crate::query::cache::Cumulative;
+use crate::query::cache::Tails;
 use crate::query::expiry::Contraction;
 use crate::query::expiry::Coordinate;
-use crate::query::expiry::Expiry;
+use crate::query::expiry::ExpiryView;
 use crate::query::expiry::Mixture;
 use crate::query::expiry::Ratio;
 use crate::query::expiry::Source;
@@ -479,17 +480,17 @@ fn log_exponential_moment(log_u: f64, s: f64) -> Result<f64> {
 }
 
 impl<'a> Mixture<'a> {
-    fn distribution_components(self) -> impl Iterator<Item = (f64, Expiry<'a>)> {
+    fn distribution_components(self) -> impl Iterator<Item = (f64, ExpiryView<'a>)> {
         self.components().filter(|(w, _)| *w > 0.)
     }
 
-    fn distribution_sum(self, f: impl Fn(Expiry<'a>) -> f64) -> f64 {
+    fn distribution_sum(self, f: impl Fn(ExpiryView<'a>) -> f64) -> f64 {
         self.distribution_components().map(|(w, e)| w * f(e)).sum()
     }
 
     // A single fitted law keeps raw units throughout conditioning. In a
     // blend each expiry must contribute its clock weight at full support.
-    fn measure_components(self) -> impl Iterator<Item = (ComponentScale, Expiry<'a>)> {
+    fn measure_components(self) -> impl Iterator<Item = (ComponentScale, ExpiryView<'a>)> {
         self.distribution_components().map(move |(weight, e)| {
             let scale = match self {
                 Self::Fitted(_) => ComponentScale::raw(weight),
@@ -499,7 +500,7 @@ impl<'a> Mixture<'a> {
         })
     }
 
-    fn conditioned(self, c: Condition, f: impl Fn(Expiry<'a>) -> f64) -> f64 {
+    fn conditioned(self, c: Condition, f: impl Fn(ExpiryView<'a>) -> f64) -> f64 {
         // Match condition's sum before dividing so the full interval is exactly one.
         let sum = self
             .measure_components()
@@ -524,39 +525,24 @@ impl<'a> Mixture<'a> {
     }
 }
 
-/// Risk-neutral distribution of the terminal underlying price for one expiry.
-///
-/// Queries start in price units. Use [`normalized()`](Self::normalized) for
-/// forward ratios or [`log_returns()`](Self::log_returns) for their natural logs.
-/// Each view uses the same European-equivalent curve, including for American
-/// options. For inverse contracts, premiums are in coins, but the distribution
-/// describes the price of one coin in the quote currency. Probabilities use the
-/// quote currency's forward measure, assuming no discounting in coins.
-///
-/// Density, probabilities and quantiles use the same unit-mass distribution.
-/// Each fitted component treats negative knot densities within the default
-/// shape tolerance (1e-6 in forward ratios) as zero and divides the density
-/// by its total resolved mass before blending.
-///
-/// ```
-/// # fn example(expiry: unfold_core::Expiry<'_>) -> unfold_core::Result<()> {
-/// let dist = expiry.distribution();
-/// let lower = dist.quantile(0.10);
-/// let upper = dist.quantile(0.90);
-/// let within_10_pct = dist.normalized().prob_between(0.9, 1.1);
-/// let downside = dist.condition(..expiry.forward())?;
-/// let quartiles = downside.quantiles(&[0.25, 0.50, 0.75]);
-/// # Ok(())
-/// # }
-/// ```
-#[derive(Clone, Copy, Debug)]
-pub struct Distribution<'a> {
+#[derive(Clone, Copy)]
+pub(crate) struct DistributionView<'a> {
     source: Source<'a>,
     coordinate: Coordinate,
     condition: Option<Condition>,
 }
 
-impl<'a> Distribution<'a> {
+impl fmt::Debug for DistributionView<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Distribution")
+            .field("source", &self.source)
+            .field("coordinate", &self.coordinate)
+            .field("condition", &self.condition)
+            .finish()
+    }
+}
+
+impl<'a> DistributionView<'a> {
     pub(super) fn new(source: Source<'a>) -> Self {
         Self {
             source,
@@ -565,26 +551,21 @@ impl<'a> Distribution<'a> {
         }
     }
 
-    /// Use the ratio to the forward, so a strike `K` is queried at `K / F`.
-    pub fn normalized(&self) -> Self {
+    pub(crate) fn normalized(&self) -> Self {
         Self {
             coordinate: Coordinate::Normalized,
             ..*self
         }
     }
 
-    /// Use `ln(K / F)` relative to the forward at this expiry, even from a normalized view.
-    pub fn log_returns(&self) -> Self {
+    pub(crate) fn log_returns(&self) -> Self {
         Self {
             coordinate: Coordinate::LogMoneyness,
             ..*self
         }
     }
 
-    /// Restrict this view in its current units. Open endpoints have zero
-    /// density. Further restrictions intersect this one. Explicit bounds
-    /// must be finite and the retained mass must be positive and normal.
-    pub fn condition(&self, range: impl RangeBounds<f64>) -> Result<Self> {
+    pub(crate) fn condition(&self, range: impl RangeBounds<f64>) -> Result<Self> {
         let start = range.start_bound();
         let end = range.end_bound();
         if matches!((start, end), (Included(a) | Excluded(a), Included(b) | Excluded(b)) if a >= b)
@@ -631,30 +612,23 @@ impl<'a> Distribution<'a> {
         })
     }
 
-    /// Densities in input order.
-    pub fn densities(&self, values: &[f64]) -> Vec<f64> {
+    pub(crate) fn densities(&self, values: &[f64]) -> Vec<f64> {
         values.iter().map(|&x| self.density(x)).collect()
     }
 
-    /// Cumulative probabilities in input order.
-    pub fn cdfs(&self, values: &[f64]) -> Vec<f64> {
+    pub(crate) fn cdfs(&self, values: &[f64]) -> Vec<f64> {
         values.iter().map(|&x| self.cdf(x)).collect()
     }
 
-    /// Survival probabilities in input order.
-    pub fn probs_above(&self, values: &[f64]) -> Vec<f64> {
+    pub(crate) fn probs_above(&self, values: &[f64]) -> Vec<f64> {
         values.iter().map(|&x| self.prob_above(x)).collect()
     }
 
-    /// Invert probabilities in input order, including uniform samples in (0, 1).
-    pub fn quantiles(&self, probs: &[f64]) -> Vec<Option<f64>> {
+    pub(crate) fn quantiles(&self, probs: &[f64]) -> Vec<Option<f64>> {
         probs.iter().map(|&p| self.quantile(p)).collect()
     }
 
-    /// Probability density per unit of the active coordinate. Integrating it
-    /// over an interval gives [`prob_between`](Self::prob_between), including
-    /// after conditioning.
-    pub fn density(&self, value: f64) -> f64 {
+    pub(crate) fn density(&self, value: f64) -> f64 {
         if value.is_nan() {
             return value;
         }
@@ -671,27 +645,19 @@ impl<'a> Distribution<'a> {
         }
     }
 
-    /// Probability of finishing at or below `value` in the active coordinate.
-    pub fn cdf(&self, value: f64) -> f64 {
+    pub(crate) fn cdf(&self, value: f64) -> f64 {
         self.below(self.point(value))
     }
 
-    /// Probability of finishing above `value`, retaining precision in the right tail.
-    pub fn prob_above(&self, value: f64) -> f64 {
+    pub(crate) fn prob_above(&self, value: f64) -> f64 {
         self.above(self.point(value))
     }
 
-    /// Probability of finishing in `(lo, hi]`. Empty or reversed intervals have zero mass.
-    pub fn prob_between(&self, lo: f64, hi: f64) -> f64 {
+    pub(crate) fn prob_between(&self, lo: f64, hi: f64) -> f64 {
         self.probability(self.point(lo), self.point(hi))
     }
 
-    /// Fitted probability inside [the selected strike span](Expiry::quoted_strike_range)
-    /// in any coordinate view. Coverage includes gaps between strikes and does
-    /// not measure market confidence or how well quotes identify the density.
-    /// Returns zero for a single strike and `None` for blends, contractions or without a two-sided
-    /// quote.
-    pub fn quoted_mass(&self) -> Option<f64> {
+    pub(crate) fn quoted_mass(&self) -> Option<f64> {
         let expiry = match self.source {
             Source::Mixture(Mixture::Fitted(e)) => e,
             Source::Mixture(Mixture::Blended { .. }) | Source::Contracted(_) => return None,
@@ -701,10 +667,7 @@ impl<'a> Distribution<'a> {
         Some(self.probability(Ratio(lo / forward).into(), Ratio(hi / forward).into()))
     }
 
-    /// Smallest value whose CDF reaches `p`, in the active coordinate.
-    /// Returns `None` for probabilities outside (0, 1), invalid component
-    /// mass, or an unrepresentable quantile in the active coordinate.
-    pub fn quantile(&self, p: f64) -> Option<f64> {
+    pub(crate) fn quantile(&self, p: f64) -> Option<f64> {
         if !(0.0 < p && p < 1.0) {
             return None;
         }
@@ -1128,7 +1091,7 @@ impl Endpoint {
         }
     }
 
-    fn display(self, view: &Distribution) -> f64 {
+    fn display(self, view: &DistributionView) -> f64 {
         if self.coordinate == view.coordinate {
             self.value
         } else {
@@ -1221,7 +1184,7 @@ impl ComponentScale {
         }
     }
 
-    fn blended(weight: f64, expiry: Expiry<'_>) -> Self {
+    fn blended(weight: f64, expiry: ExpiryView<'_>) -> Self {
         let cumulative = expiry.cumulative();
         Self {
             weight,
@@ -1252,7 +1215,7 @@ impl ComponentScale {
     }
 }
 
-impl<'a> Expiry<'a> {
+impl<'a> ExpiryView<'a> {
     pub(crate) fn checked_total_mass(self) -> Result<f64> {
         self.pieces(Ratio::ZERO, Ratio::INFINITY)
             .map(Piece::checked_mass)
@@ -1441,7 +1404,7 @@ impl<'a> Expiry<'a> {
     }
 
     fn cumulative(self) -> &'a Cumulative {
-        self.surface.cumulative[self.index].get_or_init(|| Cumulative::new(self))
+        self.surface.cache.cumulative[self.index].get_or_init(|| Cumulative::new(self))
     }
 
     fn tails(self, point: Point) -> Tails {
@@ -1514,7 +1477,7 @@ struct LinearDensity {
 }
 
 impl LinearDensity {
-    fn new(expiry: Expiry<'_>, i: usize) -> Self {
+    fn new(expiry: ExpiryView<'_>, i: usize) -> Self {
         let curve = expiry.surface.curve(expiry.index);
         let h = curve.breaks()[i + 1] - curve.breaks()[i];
         let [_, _, c, d] = curve.pieces[i];
@@ -1570,7 +1533,7 @@ fn linear_quantile(l: f64, r: f64, p: f64) -> f64 {
 }
 
 impl Cumulative {
-    fn new(expiry: Expiry<'_>) -> Self {
+    fn new(expiry: ExpiryView<'_>) -> Self {
         let len = expiry.surface.curve(expiry.index).breaks().len();
         let mut nodes = vec![Tails::default(); len];
         let mut total = 0.;

@@ -32,7 +32,7 @@ use crate::prepare::selected_rows;
 use crate::pricing::black::normalized_call_from_w;
 use crate::unfold;
 
-fn prepare_european_obs(chain: &OptionChain) -> Result<(CarryCurve, Vec<ExpiryObservations>)> {
+fn prepare_european_obs(chain: &OptionChain) -> Result<(Carry, Vec<ExpiryObservations>)> {
     let prepared = chain.prepare()?;
     let carry = estimate(&prepared, &Default::default())?;
     let obs = observations(
@@ -359,7 +359,7 @@ fn corroborated_parity_conflict_scales_smoothing_and_only_conflicting_pair_noise
     assert_abs_diff_eq!(clean_obs[0].noise_multiplier, 1.0, epsilon = 1e-12);
 
     let expected_base_noise =
-        |carry: &CarryCurve, obs: &ExpiryObservations, o: &Observation, half_spread: f64| {
+        |carry: &Carry, obs: &ExpiryObservations, o: &Observation, half_spread: f64| {
             let vega = carry.premium_scale(0)
                 * normalized_vega_sigma(o.x, obs.width.powi(2), carry.times[0]);
             o.tick

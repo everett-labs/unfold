@@ -15,5 +15,6 @@
 //! Read-only surface queries, pricing views, terminal distributions, and surface audits.
 
 pub(crate) mod audit;
+pub(crate) mod cache;
 pub(crate) mod carry;
 pub(crate) mod expiry;

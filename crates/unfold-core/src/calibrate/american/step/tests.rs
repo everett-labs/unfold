@@ -33,10 +33,12 @@ use crate::calibrate::american::fit;
 use crate::calibrate::american::propagate_bounds;
 use crate::calibrate::probe::Probe;
 use crate::calibrate::qp::PredictorPolicy;
+use crate::engine::american_seed;
 use crate::parity::CarryConfig;
 use crate::parity::estimate;
 use crate::parity::screen_american;
 use crate::prepare::selected_rows;
+use crate::query::expiry::listed_expiry;
 use crate::support::error::SolverStatus;
 
 fn levels(spot: f64, f: f64, discount: Vec<f64>, payments: Vec<f64>) -> DecodedCarry {
@@ -206,8 +208,8 @@ fn pair_terms_handle_locked_wide_and_invalid_pairs() -> Result<()> {
 
 #[test]
 fn spot_bounds_check_raw_and_snapped_cash() -> Result<()> {
-    let max_h = CarryCurve::caps(SPOT_TIMES[1]).1 * 100.;
-    let max_a = CarryCurve::caps(SPOT_TIMES[0]).0 * 100.;
+    let max_h = carry_caps(SPOT_TIMES[1]).1 * 100.;
+    let max_a = carry_caps(SPOT_TIMES[0]).0 * 100.;
     let cash = |a, b| levels(100., 100., vec![1.; 3], vec![a, b, 0.]);
     let rejects = |raw| assert!(bounded(raw, true).is_err_and(|e| e.kind() == SolverFailure));
     for excess in [0.009, 0.011] {
@@ -246,7 +248,14 @@ fn spot_bounds_check_raw_and_snapped_cash() -> Result<()> {
     );
     let prev_chain = prev_input.prepare()?;
     let base = estimate(&prev_chain, &CarryConfig::default())?;
-    let at = base.trial(&prev_chain, 100., vec![100.; 3], vec![0.95; 3], vec![0.; 3])?;
+    let at = trial_carry(
+        &base,
+        &prev_chain,
+        100.,
+        vec![100.; 3],
+        vec![0.95; 3],
+        vec![0.; 3],
+    )?;
     let df = 5.;
     let dd = (max_a - at.a[0] - at.d[0] * df) / at.f[0];
     let mut bilinear = levels(100., at.f[0] + df, vec![at.d[0] + dd; 3], vec![0.; 3]);
@@ -278,7 +287,7 @@ fn realized_merit_uses_snapped_forward_and_payment() -> Result<()> {
     const TICK: f64 = 0.01;
     let at = levels(100., 100., vec![1.; 3], vec![0.; 3]);
     let mut raw = at.clone();
-    let cap = CarryCurve::caps(SPOT_TIMES[0]).0 * at.spot;
+    let cap = carry_caps(SPOT_TIMES[0]).0 * at.spot;
     raw.forward[0] = cap + 0.008;
     raw.payments[1] = -0.009;
     let mut qp = Qp::default();
@@ -389,7 +398,7 @@ enum StepCase {
 fn futures_step<'a>(
     probe: &'a Probe<'a>,
     cfg: &'a AmericanFitConfig,
-    current: &'a Surface,
+    current: &'a Candidate,
     bounds: &'a [(f64, f64)],
     selected: &'a [bool],
     reliability: &'a [f64],
@@ -446,13 +455,20 @@ fn line_search_checks_repriced_gain_and_full_step_convergence() -> crate::Result
     let probe = Probe::fit(&chain, &base, All, &cfg.spline, &selection)?;
     let steps = cfg.american.min_tree_steps;
     let tol = cfg.spline.solver_tol;
-    let make = |s, c| Surface::new(s, c, input.spec, selection.to_vec(), steps, tol);
+    let make = |s, c| Candidate::new(s, c, input.spec, selection.to_vec(), steps, tol);
     let current = make(probe.solution(), base.clone());
     let mut step = futures_step(&probe, &cfg, &current, &[(0.9, 1.)], &[false; 2], &[1.; 2]);
     step.damping = Trust::INITIAL;
     // Isolate a quadratic loss on a one-unit forward move.
     let start = base.f[0];
-    let moved = base.trial(&chain, base.s0, vec![start + 1.], base.d.clone(), vec![])?;
+    let moved = trial_carry(
+        &base,
+        &chain,
+        base.s0,
+        vec![start + 1.],
+        base.d.clone(),
+        vec![],
+    )?;
     step.model.quotes.push(vec![]);
     step.model.pairs.push(vec![]);
     step.model.reg_solution = vec![1.];
@@ -574,7 +590,7 @@ fn single_comparable_delivery_tracks_the_trial_forward_on_both_sides_of_the_seed
         &cfg.spline,
         &selection,
     )?;
-    let current = Surface::new(
+    let current = Candidate::new(
         probe.solution(),
         base.clone(),
         input.spec,
@@ -601,7 +617,14 @@ fn single_comparable_delivery_tracks_the_trial_forward_on_both_sides_of_the_seed
     for (full, raw) in [(&chain, &base), (&mixed, &seed)] {
         step.calendar_limit = CalendarLimit::for_futures(full, raw, &cfg.spline);
         for forward in [95., 105.] {
-            let trial = base.trial(&chain, base.s0, vec![forward; 2], base.d.clone(), vec![])?;
+            let trial = trial_carry(
+                &base,
+                &chain,
+                base.s0,
+                vec![forward; 2],
+                base.d.clone(),
+                vec![],
+            )?;
             approx::assert_abs_diff_eq!(
                 step.calendar_tolerance(&trial),
                 1e-4 * forward,
@@ -622,10 +645,10 @@ fn futures_calendar_moves_both_legs_with_one_forward() -> crate::Result<()> {
     let chain = input.prepare()?;
     let cfg = AmericanFitConfig::default();
     let base = estimate(&chain, &cfg.carry_config())?;
-    let carry = base.trial(&chain, base.s0, vec![100.; 2], vec![1.; 2], vec![])?;
+    let carry = trial_carry(&base, &chain, base.s0, vec![100.; 2], vec![1.; 2], vec![])?;
     let selection = [ResolvedQuoteSelection::All; 2];
     let probe = Probe::fit(&chain, &carry, QuoteSelection::All, &cfg.spline, &selection)?;
-    let current = Surface::new(
+    let current = Candidate::new(
         probe.solution(),
         carry.clone(),
         spec,
@@ -670,8 +693,9 @@ fn futures_calendar_moves_both_legs_with_one_forward() -> crate::Result<()> {
     }
 
     // At zero rates, direct repricing isolates the shared forward derivative.
-    let gap = |s: &Surface| -> Result<f64> {
-        Ok(s.expiry(0).unwrap().price(Call, 100.)? - s.expiry(1).unwrap().price(Call, 100.)?)
+    let gap = |s: &Candidate| -> Result<f64> {
+        Ok(listed_expiry(s.queries(), 0).unwrap().price(Call, 100.)?
+            - listed_expiry(s.queries(), 1).unwrap().price(Call, 100.)?)
     };
     let delta = gap(shifted)? - gap(&current)?;
     assert!(
@@ -692,14 +716,14 @@ fn futures_calendar_moves_both_legs_with_one_forward() -> crate::Result<()> {
 
 fn verify_mixed_tick_step(
     step: &Step<'_>,
-    current: &Surface,
-    trial: &Surface,
+    current: &Candidate,
+    trial: &Candidate,
     strike: f64,
     fine: f64,
     fine_call: bool,
 ) -> Result<()> {
-    let before = current.expiry(0).unwrap().pricer();
-    let after = trial.expiry(0).unwrap().pricer();
+    let before = listed_expiry(current.queries(), 0).unwrap().pricer();
+    let after = listed_expiry(trial.queries(), 0).unwrap().pricer();
     let delta = |kind| -> Result<_> {
         let price = before.price(kind, strike)? - after.price(kind, strike)?;
         let old = before.early_exercise_premium(kind, strike)?;
@@ -718,11 +742,11 @@ fn verify_mixed_tick_step(
 
 fn verify_regularized_step(
     chain: &PreparedChain<'_>,
-    carry: &CarryCurve,
+    carry: &Carry,
     reliability: &[f64],
     step: &Step<'_>,
-    current: &Surface,
-    trial: &Surface,
+    current: &Candidate,
+    trial: &Candidate,
     fixed: f64,
 ) -> Result<()> {
     assert_eq!(trial.carry().d[0], fixed);
@@ -737,8 +761,8 @@ fn verify_regularized_step(
     let regularizer = cost(trial.carry().f[0], fixed) - cost(carry.f[0], carry.d[0]);
     let (change, movement) = step.verify(trial, &mut TerminalPrices::default())?;
     assert!(step.model.predicted < 0. && change < 0.);
-    let before = current.expiry(0).unwrap().pricer();
-    let after = trial.expiry(0).unwrap().pricer();
+    let before = listed_expiry(current.queries(), 0).unwrap().pricer();
+    let after = listed_expiry(trial.queries(), 0).unwrap().pricer();
     let (mut largest, mut loss_change) = (0_f64, 0.);
     for (r, weight) in chain.rows.iter().zip(reliability) {
         let mid = r.raw_spread().unwrap().midpoint().value();
@@ -749,7 +773,7 @@ fn verify_regularized_step(
         let a = before.price(r.kind, r.strike)?;
         let b = after.price(r.kind, r.strike)?;
         loss_change += weight * (loss(b) - loss(a));
-        let parity = |c: &CarryCurve| c.d[0] * (c.f[0] - r.strike);
+        let parity = |c: &Carry| c.d[0] * (c.f[0] - r.strike);
         let new = trial.carry();
         largest = largest
             .max((new.f[0] - carry.f[0]).abs() / r.tick)
@@ -812,7 +836,7 @@ fn check_step(case: StepCase) -> Result<()> {
     let probe = Probe::fit(&chain, &carry, policy, &cfg.spline, &selection)?;
     let tol = cfg.spline.solver_tol;
     let steps = cfg.american.min_tree_steps;
-    let surface = |s, c| Surface::new(s, c, spec, selection.to_vec(), steps, tol);
+    let surface = |s, c| Candidate::new(s, c, spec, selection.to_vec(), steps, tol);
     let mut solution = probe.solution();
     let fixed = if compact_support {
         // A convex spline with zero call value beyond 1.08 forwards.
@@ -825,7 +849,7 @@ fn check_step(case: StepCase) -> Result<()> {
     } else {
         0.9855
     };
-    let discount = |d| carry.trial(&chain, carry.s0, vec![100.], vec![d], vec![]);
+    let discount = |d| trial_carry(&carry, &chain, carry.s0, vec![100.], vec![d], vec![]);
     let current = surface(solution, if mixed { discount(0.6)? } else { carry.clone() });
     let reliability = chain
         .rows
@@ -847,7 +871,7 @@ fn check_step(case: StepCase) -> Result<()> {
     if compact_support {
         let mut x = vec![0.; qp.num_vars()];
         x[spline_vars] = 0.01; // Forward shift in ticks, holding the spline fixed.
-        let solution = SplineSolution::new(vec![basis.solve(&x)], &probe.observations);
+        let solution = spline_solution(vec![basis.solve(&x)], &probe.observations);
         let trial = surface(solution, step.decode(&x)?);
         let shift = trial.carry().f[0] - carry.f[0];
         approx::assert_abs_diff_eq!(shift, 0.01 * input.tick, epsilon = 1e-12);
@@ -855,9 +879,12 @@ fn check_step(case: StepCase) -> Result<()> {
             .iter()
             .find(|m| m.row.strike == 110.)
             .unwrap();
-        let price = |s: &Surface| {
-            assert!(!s.exercise_iv_status(0, 110.).1);
-            s.expiry(0).unwrap().pricer().price(OptionKind::Call, 110.)
+        let price = |s: &Candidate| {
+            assert!(!exercise_iv_status(s.data.as_ref(), 0, 110.).1);
+            listed_expiry(s.queries(), 0)
+                .unwrap()
+                .pricer()
+                .price(OptionKind::Call, 110.)
         };
         let (a, b) = (price(&current)?, price(&trial)?);
         assert!(a > 0. && b > 0. && (b - a).abs() > 1e-9);
@@ -869,7 +896,7 @@ fn check_step(case: StepCase) -> Result<()> {
         loss.expand(&mut qp);
     }
     let (x, _) = qp.solve(tol)?;
-    let solution = SplineSolution::new(vec![basis.solve(&x)], &probe.observations);
+    let solution = spline_solution(vec![basis.solve(&x)], &probe.observations);
     let trial = surface(solution, step.decode(&x)?);
     verify_regularized_step(&chain, &carry, &reliability, &step, &current, &trial, fixed)
 }
@@ -1082,14 +1109,14 @@ fn rate_prior_predicted_and_verified_merit_match_huber_deadband() -> Result<()> 
         cfg.spline.noise_floor_vp = 0.;
         let carry = estimate(&chain, &cfg.carry_config())?;
         let at_d = times.iter().map(|&t| (-true_rate * t).exp()).collect();
-        let at_carry = carry.trial(&chain, carry.s0, vec![100.; 4], at_d, vec![])?;
+        let at_carry = trial_carry(&carry, &chain, carry.s0, vec![100.; 4], at_d, vec![])?;
         let policy = QuoteSelection::OtmOnly;
         let selected = selected_rows(&chain, &at_carry.f, policy);
         let selection = vec![ResolvedQuoteSelection::OtmOnly; 4];
         let probe = Probe::fit(&chain, &at_carry, policy, &cfg.spline, &selection)?;
         let tol = cfg.spline.solver_tol;
         let steps = cfg.american.min_tree_steps;
-        let make = |s, c| Surface::new(s, c, spec, selection.clone(), steps, tol);
+        let make = |s, c| Candidate::new(s, c, spec, selection.clone(), steps, tol);
         let current = make(probe.solution(), at_carry.clone());
         let bounds = times.map(|t| cfg.discount_bounds(spec, t, false));
         let reliability = vec![1.; chain.rows.len()];
@@ -1132,7 +1159,7 @@ fn rate_prior_predicted_and_verified_merit_match_huber_deadband() -> Result<()> 
         let curves = bases.iter().map(|b| b.solve(&x)).collect();
         let next_carry = step.decode(&x)?;
         let trial = make(
-            SplineSolution::new(curves, &probe.observations),
+            spline_solution(curves, &probe.observations),
             next_carry.clone(),
         );
         let predicted_rate_change = step.predicted_rate_change(&x);
@@ -1229,7 +1256,7 @@ fn rate_prior_predicted_and_verified_merit_match_huber_deadband() -> Result<()> 
         let (verified_change, _) = step.verify(&trial, &mut TerminalPrices::default())?;
         let mut non_funding_verified = step.model.change;
         for (j, quotes) in step.model.quotes.iter().enumerate() {
-            let pricer = trial.expiry(j).unwrap().pricer();
+            let pricer = listed_expiry(trial.queries(), j).unwrap().pricer();
             let mut repriced = Vec::with_capacity(quotes.len());
             for m in quotes {
                 let price = pricer.price(m.row.kind, m.row.strike)?;
@@ -1261,7 +1288,8 @@ fn rate_prior_predicted_and_verified_merit_match_huber_deadband() -> Result<()> 
                     (-z * t).exp()
                 })
                 .collect();
-            let agreed_carry = carry.trial(&chain, carry.s0, vec![101.; 4], curve_d, vec![])?;
+            let agreed_carry =
+                trial_carry(&carry, &chain, carry.s0, vec![101.; 4], curve_d, vec![])?;
             let agreed_surface = make(probe.solution(), agreed_carry);
             for basis_active in [false, true] {
                 let mut latch_step = Step {
@@ -1373,10 +1401,10 @@ fn single_expiry_funding_prior_freeze_preserves_potential_and_converges() -> Res
     let probe = Probe::fit(book, raw, cfg.quote_selection, &cfg.spline, &selection)?;
     let tol = cfg.spline.solver_tol;
     let tree_steps = cfg.american.min_tree_steps;
-    let make = |s, c| Surface::new(s, c, spec, selection.to_vec(), tree_steps, tol);
+    let make = |s, c| Candidate::new(s, c, spec, selection.to_vec(), tree_steps, tol);
     let d0 = (-true_rate * t).exp();
-    let carry_below = raw.trial(book, raw.s0, vec![100.], vec![d0 - 2e-4], vec![])?;
-    let carry_above = raw.trial(book, raw.s0, vec![100.1], vec![d0 + 2e-4], vec![])?;
+    let carry_below = trial_carry(raw, book, raw.s0, vec![100.], vec![d0 - 2e-4], vec![])?;
+    let carry_above = trial_carry(raw, book, raw.s0, vec![100.1], vec![d0 + 2e-4], vec![])?;
     let surface_below = make(probe.solution(), carry_below);
     let surface_above = make(probe.solution(), carry_above);
     let bounds = [cfg.discount_bounds(spec, t, false)];
@@ -1495,7 +1523,7 @@ fn single_expiry_funding_prior_freeze_preserves_potential_and_converges() -> Res
     } = fit(
         &chain,
         book,
-        (&screened).into(),
+        american_seed(&screened),
         &cfg,
         &selection,
         None,
@@ -1505,6 +1533,7 @@ fn single_expiry_funding_prior_freeze_preserves_potential_and_converges() -> Res
         passes <= 20,
         "single-expiry -200bp fit took {passes} iterations"
     );
+    let surface = crate::Surface::from_test_fit(surface, cfg.american.min_tree_steps);
     let audit = crate::audit_surface(&surface, Some(&input), 1e-4, 0.)?;
     assert!(audit.passed, "{audit:?}");
     Ok(())

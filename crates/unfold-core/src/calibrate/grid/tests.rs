@@ -22,6 +22,7 @@ use crate::ExpiryQuotes;
 use crate::OptionChain;
 use crate::Quote;
 use crate::pricing::black::normalized_call_from_w;
+use crate::query::expiry::listed_expiry;
 use crate::support::numerics::norm_cdf;
 use crate::unfold;
 
@@ -59,7 +60,7 @@ fn one_bad_put_does_not_steer_a_curved_wing() -> Result<()> {
             fit.audit
         );
         // Compare prices beyond the join so the fitted level cancels.
-        let e = fit.surface.expiry(0).unwrap();
+        let e = listed_expiry(fit.surface.view(), 0).unwrap();
         let ratio = e.european_price(crate::OptionKind::Put, 15.)?
             / e.european_price(crate::OptionKind::Put, 20.)?;
         let expected = 0.75_f64.powf(5. + 2. * 0.3_f64.ln());
@@ -144,7 +145,11 @@ fn sparse_skew_uses_outer_puts_even_when_the_third_strike_is_in_the_body() -> Re
         } else {
             4. + 2. * strikes[0].ln()
         };
-        assert_abs_diff_eq!(fit.surface.curve(0).tails().0, expected, epsilon = 1e-8);
+        assert_abs_diff_eq!(
+            fit.surface.view().curve(0).tails().0,
+            expected,
+            epsilon = 1e-8
+        );
     }
     Ok(())
 }
@@ -170,7 +175,7 @@ fn a_cheaper_outer_put_does_not_relax_flat_smile_decay() -> Result<()> {
         );
         let fit = unfold(&chain)?;
         assert!(fit.audit.as_ref().unwrap().passed, "{:?}", fit.audit);
-        Ok(fit.surface.curve(0).tails().0)
+        Ok(fit.surface.view().curve(0).tails().0)
     };
     let flat = power(0.25, 0.25)?;
     for (outer, inner) in [(0.24, 0.25), (0.24, 0.24), (0.23, 0.24)] {
@@ -210,7 +215,7 @@ fn quoted_tail_slopes_are_invariant_to_currency_units() -> crate::Result<()> {
             tick,
             vec![expiry],
         );
-        Ok(unfold(&chain)?.surface.curve(0).tails())
+        Ok(unfold(&chain)?.surface.view().curve(0).tails())
     };
     let spreads = tails(1., false)?;
     let bids = tails(1., true)?;
@@ -251,7 +256,7 @@ fn a_fifth_call_spread_cannot_override_two_slower_outer_bids() -> Result<()> {
         );
         let fit = unfold(&chain)?;
         assert!(fit.audit.as_ref().unwrap().passed, "{:?}", fit.audit);
-        Ok(fit.surface.curve(0).tails().1)
+        Ok(fit.surface.view().curve(0).tails().1)
     };
     let bound = 2_f64.ln() / 0.3;
     let spreads = rate(5, false)?;
@@ -280,7 +285,7 @@ fn two_independent_put_strikes_are_needed_to_broaden_a_sparse_tail() -> Result<(
         );
         let fit = unfold(&chain)?;
         assert!(fit.audit.as_ref().unwrap().passed, "{:?}", fit.audit);
-        Ok(fit.surface.curve(0).tails().0)
+        Ok(fit.surface.view().curve(0).tails().0)
     };
     let single = power(&[60.])?;
     let repeated = power(&[60., 60. + 1e-12])?;
@@ -322,14 +327,14 @@ fn sparse_later_expiry_inherits_joins_and_can_steepen_earlier_tails() -> Result<
         vec![make_expiry(0.2, 1., 0.001, &strikes)],
     );
     let standalone = unfold(&chain)?;
-    let (power, rate) = standalone.surface.curve(0).tails();
+    let (power, rate) = standalone.surface.view().curve(0).tails();
     chain
         .expiries
         .push(make_expiry(0.2, 1.1, 0.001, &[95., 100., 105.]));
     let fit = unfold(&chain)?;
     assert!(fit.audit.as_ref().unwrap().passed, "{:?}", fit.audit);
-    let near = fit.surface.curve(0);
-    let far = fit.surface.curve(1);
+    let near = fit.surface.view().curve(0);
+    let far = fit.surface.view().curve(1);
     assert_eq!(near.breaks().first(), far.breaks().first());
     assert_eq!(near.breaks().last(), far.breaks().last());
     assert!(
@@ -362,7 +367,7 @@ fn check_outer_calls(spread: impl Fn(f64, f64) -> (f64, f64)) -> Result<()> {
     );
     let fit = unfold(&chain)?;
     assert!(fit.audit.as_ref().unwrap().passed, "{:?}", fit.audit);
-    let e = fit.surface.expiry(0).unwrap();
+    let e = listed_expiry(fit.surface.view(), 0).unwrap();
     let join = 1.8 * 0.14_f64.exp();
     let price = |strike| e.european_price(crate::OptionKind::Call, strike);
     let rate = (price(220.)? / price(240.)?).ln() / 0.2;
@@ -427,8 +432,8 @@ fn later_expiry_without_selected_quotes_cannot_steepen_observed_tails() -> Resul
     chain.expiries.push(empty);
     let joint = unfold(&chain)?;
     assert!(joint.audit.as_ref().unwrap().passed, "{:?}", joint.audit);
-    let (power, rate) = standalone.surface.curve(0).tails();
-    let (new_power, new_rate) = joint.surface.curve(0).tails();
+    let (power, rate) = standalone.surface.view().curve(0).tails();
+    let (new_power, new_rate) = joint.surface.view().curve(0).tails();
     assert_abs_diff_eq!(power, new_power, epsilon = f64::EPSILON.sqrt());
     assert_abs_diff_eq!(rate, new_rate, epsilon = f64::EPSILON.sqrt());
     Ok(())
@@ -459,8 +464,8 @@ fn later_expiry_without_selected_quotes_broadens_tails_to_its_own_width() -> Res
     let chain = quoted_then_empty(vol, 0.01, maturity);
     let fit = unfold(&chain)?;
     assert!(fit.audit.as_ref().unwrap().passed, "{:?}", fit.audit);
-    let (near_power, near_rate) = fit.surface.curve(0).tails();
-    let far = fit.surface.curve(1);
+    let (near_power, near_rate) = fit.surface.view().curve(0).tails();
+    let far = fit.surface.view().curve(1);
     let (far_power, far_rate) = far.tails();
     assert!(far_power < near_power, "{far_power} vs {near_power}");
     assert!(far_rate < near_rate, "{far_rate} vs {near_rate}");
@@ -505,7 +510,7 @@ fn later_expiry_without_selected_quotes_handles_extreme_extrapolated_width() -> 
     // the strike and both tail slopes reach their estimation floors.
     let fit = unfold(&quoted_then_empty(80., 1e-6, 1.))?;
     assert!(fit.audit.as_ref().unwrap().passed, "{:?}", fit.audit);
-    assert_eq!(fit.surface.curve(1).tails(), (2., 2.));
+    assert_eq!(fit.surface.view().curve(1).tails(), (2., 2.));
     Ok(())
 }
 
@@ -528,8 +533,8 @@ fn empty_first_expiry_uses_its_own_width_and_respects_explicit_tails() -> Result
     );
     let fit = unfold(&chain)?;
     assert!(fit.audit.as_ref().unwrap().passed, "{:?}", fit.audit);
-    let near = fit.surface.curve(0);
-    let far = fit.surface.curve(1);
+    let near = fit.surface.view().curve(0);
+    let far = fit.surface.view().curve(1);
     assert!(
         near.breaks()[0] > far.breaks()[0] && near.breaks().last() < far.breaks().last(),
         "{:?} vs {:?}",
@@ -549,7 +554,7 @@ fn empty_first_expiry_uses_its_own_width_and_respects_explicit_tails() -> Result
     cfg.spline.right_tail_lambda = Some(0.75);
     let fixed = crate::unfold_with(&chain, &cfg)?;
     for i in 0..2 {
-        assert_eq!(fixed.surface.curve(i).tails(), (1.75, 0.75));
+        assert_eq!(fixed.surface.view().curve(i).tails(), (1.75, 0.75));
     }
     Ok(())
 }
@@ -605,9 +610,9 @@ fn high_vol_leaps_extends_left_join_past_mode_while_keeping_bounded_modes() -> R
         "{:?}",
         short_only.audit
     );
-    let near = fit.surface.curve(0);
-    let far = fit.surface.curve(1);
-    let standalone = short_only.surface.curve(0);
+    let near = fit.surface.view().curve(0);
+    let far = fit.surface.view().curve(1);
+    let standalone = short_only.surface.view().curve(0);
     assert_eq!(near.breaks().first(), standalone.breaks().first());
     assert_eq!(near.breaks().last(), standalone.breaks().last());
     assert_eq!(near.tails(), standalone.tails());
@@ -633,10 +638,13 @@ fn high_vol_leaps_extends_left_join_past_mode_while_keeping_bounded_modes() -> R
 
     // Default tail exponent stays >= 2 so density remains bounded at 0+ and
     // every expiry in the shared delivery keeps a well-defined mode.
-    let (power, _) = fit.surface.curve(1).tails();
+    let (power, _) = fit.surface.view().curve(1).tails();
     assert!(power >= 2.0, "default left power dropped below 2: {power}");
     for j in 0..2 {
-        let mode = fit.surface.expiry(j).unwrap().distribution().mode()?;
+        let mode = listed_expiry(fit.surface.view(), j)
+            .unwrap()
+            .distribution()
+            .mode()?;
         assert!(
             mode.is_some(),
             "expiry {j} lost its distribution mode under shared high-vol delivery"
@@ -646,7 +654,7 @@ fn high_vol_leaps_extends_left_join_past_mode_while_keeping_bounded_modes() -> R
     // Left join extends past the high-vol lognormal mode exp(-1.5 * w^2) so
     // the spline resolves the left mode instead of truncating it into the tail.
     let w_leaps = 1.05 * 2.0_f64.sqrt();
-    let left_join = fit.surface.curve(1).breaks()[0];
+    let left_join = fit.surface.view().curve(1).breaks()[0];
     assert!(
         left_join < (-1.5 * w_leaps * w_leaps).exp(),
         "left join {left_join} did not clear lognormal mode {}",
