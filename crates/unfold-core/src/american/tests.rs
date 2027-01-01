@@ -40,7 +40,7 @@ use crate::black::black_price;
 use crate::black::normalized_call_from_w;
 use crate::carry::CashDividend;
 use crate::carry::TreeSchedule;
-use crate::spline_qp::Curve;
+use crate::spline_qp::CallSpline;
 use crate::support::testing::load_fixture;
 use crate::unfold;
 use crate::unfold_with;
@@ -74,10 +74,10 @@ fn futures_surface(near_rate: f64, far_rate: f64, increment: f64) -> Surface {
     )
 }
 
-fn uniform_curve(w: f64) -> Curve {
+fn uniform_curve(w: f64) -> CallSpline {
     // Uniform density on [1-h, 1+h] gives an ATM call of h/4.
     let h = 4.0 * normalized_call_from_w(1.0, w);
-    Curve::from_pieces(
+    CallSpline::from_pieces(
         vec![1.0 - h, 1.0 + h],
         vec![[h, -2.0 * h, h, 0.0]],
         0.0,

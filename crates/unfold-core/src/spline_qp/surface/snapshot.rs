@@ -28,7 +28,6 @@ use serde::de::Error as DeError;
 use serde::ser::Error;
 
 use crate::american::validate_tree_steps;
-use crate::audit::measure_curve;
 use crate::carry::CarryCurve;
 use crate::carry::CarrySource;
 use crate::carry::SnapshotExpiry;
@@ -42,7 +41,7 @@ use crate::chain::UnderlyingKind;
 use crate::chain::same_maturity;
 use crate::chain::serialize_finite;
 use crate::expiry::resolve_density;
-use crate::spline_qp::Curve;
+use crate::spline_qp::CallSpline;
 use crate::spline_qp::ExpirySpline;
 use crate::spline_qp::SplineSolution;
 use crate::spline_qp::Surface;
@@ -276,7 +275,7 @@ impl ExpirySnapshot {
             bail!(UnfoldError::invalid_input("invalid controls or tail"));
         }
         positive("right_tail_lambda", self.right_tail_lambda)?;
-        let curve = Curve::from_controls(
+        let curve = CallSpline::from_controls(
             grid,
             self.controls,
             self.left_tail_put,
@@ -442,7 +441,7 @@ impl Surface {
         const SLOPE_SLACK: f64 = 1e-2;
         for (j, expiry) in self.expiries().enumerate() {
             let curve = self.curve(j);
-            let m = measure_curve(curve);
+            let m = curve.measure();
             let forward = expiry.forward();
             let distribution = expiry.distribution();
             let representable = |u: f64| {

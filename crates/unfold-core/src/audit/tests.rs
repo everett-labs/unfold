@@ -23,14 +23,14 @@ use crate::OptionKind::Put;
 use crate::Surface;
 use crate::audit::audit_surface;
 use crate::expiry::DEFAULT_SHAPE_TOLERANCE;
-use crate::spline_qp::Curve;
+use crate::spline_qp::CallSpline;
 use crate::support::testing::load_fixture;
 use crate::unfold;
 use crate::unfold_with;
 
 const SOLVER_TOL: f64 = 1.0 / (1 << 30) as f64;
 
-fn single(curve: Curve) -> Surface {
+fn single(curve: CallSpline) -> Surface {
     let mut chain = load_fixture("ext_bimodal_event");
     chain.expiries.truncate(1);
     Surface::from_test_curves(&chain, vec![curve], SOLVER_TOL)
@@ -38,12 +38,12 @@ fn single(curve: Curve) -> Surface {
 
 // Triangular probability density on [1/2, 3/2] with peak 2 at the forward.
 // Both wings meet zero time value, zero time-value slope and zero density.
-fn triangle() -> Curve {
+fn triangle() -> CallSpline {
     triangle_with_put(2.0, 0.0)
 }
 
-fn triangle_with_put(power: f64, put: f64) -> Curve {
-    Curve::from_pieces(
+fn triangle_with_put(power: f64, put: f64) -> CallSpline {
+    CallSpline::from_pieces(
         vec![0.5, 1.0, 1.5],
         vec![
             [0.5, -0.5, 0.0, 1.0 / 12.0],
@@ -231,7 +231,7 @@ fn mode_ties_respect_open_endpoints_and_plateaus() -> crate::Result<()> {
     use std::ops::Bound::Unbounded;
 
     // Density is flat up to 1, falls to zero, then rises to the same height.
-    let surface = single(Curve::from_pieces(
+    let surface = single(CallSpline::from_pieces(
         vec![0.5, 1., 1.5, 2.],
         vec![
             [0., 0., 0.125, 0.],
@@ -254,7 +254,7 @@ fn mode_ties_respect_open_endpoints_and_plateaus() -> crate::Result<()> {
 #[test]
 fn log_mode_is_the_vertex_between_knots() -> crate::Result<()> {
     // On [1/2,3/2] the log density is proportional to x*(3/2-x).
-    let surface = single(Curve::from_pieces(
+    let surface = single(CallSpline::from_pieces(
         vec![0.5, 1.5],
         vec![[0., 0., 0.5, -1. / 6.]],
         0.,
@@ -310,7 +310,7 @@ fn wing_quadrature_resolves_extreme_decay_rates() -> crate::Result<()> {
     // For tiny rates log(X)+log(rate) tends to log(Exp(1)).
     // For large rates rate*(X-2) is Exp(1) and log is locally linear.
     for rate in [1e-100, 1e-14, 1e14] {
-        let surface = single(Curve::from_pieces(
+        let surface = single(CallSpline::from_pieces(
             vec![0.5, 2.0],
             vec![[0.; 4]],
             0.,
@@ -483,7 +483,7 @@ fn a_negative_price_between_nonnegative_knots_fails_shape() -> crate::Result<()>
                     0.375
                 }
             };
-            let surface = single(Curve::from_pieces(grid, pieces, 0.0, 0.0, 2.0, 4.0));
+            let surface = single(CallSpline::from_pieces(grid, pieces, 0.0, 0.0, 2.0, 4.0));
             let report = audit_surface(&surface, None, 1e-6, 0.0)?;
             let pricer = surface.expiry(0).unwrap().pricer().normalized();
             assert_eq!(report.shape.passed, minimum >= -SOLVER_TOL);
@@ -559,7 +559,7 @@ fn conditioning_a_blend_checks_the_wing_outside_the_retained_range() -> crate::R
 #[test]
 fn conditional_quantiles_cross_both_wings() -> crate::Result<()> {
     // Constant density 3/4 between joins, with 1/8 in each wing.
-    let surface = single(Curve::from_pieces(
+    let surface = single(CallSpline::from_pieces(
         vec![0.5, 1., 1.5],
         vec![
             [0.53125, -0.4375, 0.09375, 0.],
@@ -718,7 +718,7 @@ fn analytic_tails_contribute_to_both_raw_moments_before_normalization() -> crate
         (3.0, 4.0, 1.0 + 1.0 / 16.0, 1.0 + 1.0 / 32.0),
         (2.0, 2.0, 1.0 - 1.0 / 16.0, 1.0 - 3.0 / 32.0),
     ] {
-        let surface = single(Curve::from_pieces(
+        let surface = single(CallSpline::from_pieces(
             vec![0.5, 1.5],
             vec![[0.53125, -0.875, 0.375, 0.0]],
             1.0 / 32.0,
@@ -763,7 +763,7 @@ fn interleaved_calendar_checks_only_the_shared_interior() -> crate::Result<()> {
 
     // The unrelated middle expiry would swamp the 1/32 interior crossing
     // at x = 1. Neither related expiry has a knot there.
-    let near = Curve::from_pieces(
+    let near = CallSpline::from_pieces(
         vec![0.5, 0.75, 1.5],
         vec![[0.625, -0.125, 0.0, 0.0], [0.5, -0.375, 0.0, 0.0]],
         0.125,
@@ -771,7 +771,7 @@ fn interleaved_calendar_checks_only_the_shared_interior() -> crate::Result<()> {
         3.0,
         4.0,
     );
-    let far = Curve::from_pieces(
+    let far = CallSpline::from_pieces(
         vec![0.5, 1.5],
         vec![[0.65625, -0.75, 0.25, 0.0]],
         0.15625,

@@ -32,13 +32,13 @@ use crate::expiry::delta::representable;
 use crate::expiry::delta::spline_cuts;
 use crate::expiry::delta::stationary_cuts;
 use crate::expiry::delta::violates_slope_bounds;
-use crate::spline_qp::Curve;
+use crate::spline_qp::CallSpline;
 use crate::support::numerics::norm_cdf;
 use crate::support::numerics::norm_cdf_inv;
 use crate::support::numerics::norm_pdf;
 use crate::support::testing::load_fixture;
 
-fn test_surface(curve: Curve) -> Surface {
+fn test_surface(curve: CallSpline) -> Surface {
     let mut chain = load_fixture("ext_bimodal_event");
     chain.expiries.truncate(1);
     Surface::from_test_curves(&chain, vec![curve], 1e-8)
@@ -48,7 +48,7 @@ fn test_surface(curve: Curve) -> Surface {
 fn blended_wing_keeps_the_strict_put_next_to_the_join() -> Result<()> {
     let curve = |put, lift| {
         let controls = [0.75, 2. / 3., 5. / 12., 0., 0., 0., 0.];
-        Curve::from_controls(
+        CallSpline::from_controls(
             &[0.25, 0.5, 1., 1.5, 1.75],
             controls.map(|c| c + lift).to_vec(),
             put,
@@ -82,7 +82,7 @@ fn blended_wing_keeps_the_strict_put_next_to_the_join() -> Result<()> {
 
 #[test]
 fn candidate_search_finds_all_three_crossings_including_the_decreasing_one() -> Result<()> {
-    let curve = Curve::from_controls(
+    let curve = CallSpline::from_controls(
         &[0.25, 0.5, 1., 1.5, 1.75],
         vec![0.75, 2. / 3., 5. / 12., 7e-6, 2e-6, 4.25e-6, 5e-6],
         0.,
@@ -111,7 +111,7 @@ fn candidate_search_finds_all_three_crossings_including_the_decreasing_one() -> 
 fn decreasing_crossing_at_a_continuous_right_join_is_kept() -> Result<()> {
     // The final span has slope +6e-6 at the join. Adjacent s values
     // skip x = 5, with a positive residual before and a negative one after.
-    let curve = Curve::from_controls(
+    let curve = CallSpline::from_controls(
         &[0.25, 0.5, 1., 5. - 1. / 128., 5.],
         vec![0.75, 2. / 3., 5. / 12., 0.01, 0., 4.375e-9, 2e-8],
         0.,
@@ -240,7 +240,7 @@ fn mixed_spans_find_three_crossings_on_each_side_of_the_short_spline() -> Result
     let left = span(0.35, 4.);
     let right = span(1.65, -4.);
     let line = |a, b| [a, b - a, 0., 0.];
-    let wide = Curve::from_pieces(
+    let wide = CallSpline::from_pieces(
         vec![0.25, 0.34, 0.36, 1., 1.64, 1.66, 1.75],
         vec![
             line(0.75, left[0]),
@@ -282,9 +282,9 @@ fn mixed_spans_find_three_crossings_on_each_side_of_the_short_spline() -> Result
     Ok(())
 }
 
-fn joined_curve(l: f64, r: f64, put: f64, call: f64, alpha: f64, rate: f64) -> Curve {
+fn joined_curve(l: f64, r: f64, put: f64, call: f64, alpha: f64, rate: f64) -> CallSpline {
     let start = 1. - l + put;
-    Curve::from_pieces(
+    CallSpline::from_pieces(
         vec![l, 1., r],
         vec![[start, 0.1 - start, 0., 0.], [0.1, call - 0.1, 0., 0.]],
         put,
@@ -301,7 +301,7 @@ fn inner_wings_create_crossings_even_with_bounded_outer_slopes() -> Result<()> {
     // Each alternates above and below twice the Black premium minus the inner wing.
     let left = [0.9 + 32e-11, -0.7, 742e-11, 227e-11];
     let line = |a, b| [a, b - a, 0., 0.];
-    let outer = Curve::from_pieces(
+    let outer = CallSpline::from_pieces(
         vec![0.1, 0.8, 1., 1.1, 20.],
         vec![
             left,

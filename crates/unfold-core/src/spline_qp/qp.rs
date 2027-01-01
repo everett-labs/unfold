@@ -41,7 +41,7 @@ use crate::support::error::UnfoldError;
 pub(super) const COEFFICIENT_LIMIT: f64 = 1e3;
 
 #[derive(Clone, Debug, Default)]
-pub struct Row {
+pub(crate) struct Row {
     const_term: f64,
     // Value at the accepted iterate minus the value at zero solver step.
     // A mandatory move changes the latter even without a free variable.
@@ -313,7 +313,7 @@ impl PredictorPolicy {
 }
 
 #[derive(Default, Clone)]
-pub struct Qp {
+pub(crate) struct Qp {
     linear: Vec<f64>,
     var_expiry: Vec<Option<usize>>,
     hessian: Hessian,
@@ -1057,7 +1057,7 @@ impl Qp {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::spline_qp::spline::Basis;
+    use crate::spline_qp::basis::Basis;
     use crate::support::error::ErrorKind;
 
     #[test]

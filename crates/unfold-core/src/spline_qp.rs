@@ -15,6 +15,7 @@
 //! Fit a stiff single-expiry distribution, then jointly estimate smooth
 //! densities with continuous calendar constraints on each delivery.
 
+mod basis;
 mod calendar;
 pub(crate) mod direct;
 mod grid;
@@ -42,6 +43,8 @@ use crate::chain::QuoteSelection;
 use crate::chain::ResolvedQuoteSelection;
 use crate::expiry::CalendarPrice;
 use crate::expiry::CalendarPricers;
+use crate::spline_qp::basis::Basis;
+use crate::spline_qp::basis::WingGuide;
 use crate::spline_qp::calendar::Refinement;
 use crate::spline_qp::direct::Step;
 use crate::spline_qp::grid::DeliveryGrid;
@@ -56,8 +59,6 @@ use crate::spline_qp::quotes::SparseSmoothing;
 use crate::spline_qp::quotes::expand_outside;
 use crate::spline_qp::quotes::observations;
 use crate::spline_qp::quotes::weights;
-use crate::spline_qp::spline::Basis;
-use crate::spline_qp::spline::WingGuide;
 use crate::spline_qp::surface::AnchorTarget;
 use crate::support::error::Result;
 use crate::support::error::ResultContextExt;
@@ -71,8 +72,7 @@ use crate::support::parallel::map_indices;
 pub use crate::spline_qp::surface::Surface;
 pub use crate::spline_qp::surface::snapshot::SurfaceSnapshot;
 
-pub(crate) use crate::spline_qp::spline::Curve;
-pub(crate) use crate::spline_qp::spline::stationary;
+pub(crate) use crate::spline_qp::spline::CallSpline;
 pub(crate) use crate::spline_qp::spline::violations;
 
 const GAP: f64 = 1e-8;
@@ -164,7 +164,7 @@ impl SplineConfig {
 
 #[derive(Debug, Clone)]
 struct ExpirySpline {
-    curve: Curve,
+    curve: CallSpline,
     width: f64,
     quoted_strike_range: Option<(f64, f64)>,
 }
@@ -174,7 +174,7 @@ pub(crate) struct SplineSolution {
 }
 
 impl SplineSolution {
-    fn new(curves: Vec<Curve>, observations: &[ExpiryObservations]) -> Self {
+    fn new(curves: Vec<CallSpline>, observations: &[ExpiryObservations]) -> Self {
         debug_assert_eq!(curves.len(), observations.len());
         let slices = curves
             .into_iter()
@@ -251,7 +251,7 @@ pub(crate) struct Probe<'a> {
     ticks: Vec<f64>,
     cfg: &'a SplineConfig,
     observations: Vec<ExpiryObservations>,
-    curves: Vec<Curve>,
+    curves: Vec<CallSpline>,
 }
 
 impl<'a> Probe<'a> {

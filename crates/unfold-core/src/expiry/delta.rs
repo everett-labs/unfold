@@ -29,7 +29,7 @@ use crate::chain::OptionKind::Call;
 use crate::expiry::Mixture;
 use crate::expiry::Ratio;
 use crate::expiry::Source;
-use crate::spline_qp::Curve;
+use crate::spline_qp::CallSpline;
 use crate::spline_qp::Surface;
 use crate::support::error::Result;
 use crate::support::error::UnfoldError;
@@ -179,7 +179,7 @@ fn abs_d2(z: f64, turn: f64, x: f64) -> f64 {
 }
 
 impl<'a> Mixture<'a> {
-    fn active(self) -> impl Iterator<Item = (f64, &'a Curve)> {
+    fn active(self) -> impl Iterator<Item = (f64, &'a CallSpline)> {
         self.components()
             .filter(|(w, _)| *w != 0.)
             .map(|(w, e)| (w, e.surface.curve(e.index)))
@@ -259,7 +259,7 @@ struct Power {
 }
 
 impl Power {
-    fn new(curve: &Curve) -> Self {
+    fn new(curve: &CallSpline) -> Self {
         Self {
             join: curve.breaks()[0],
             alpha: curve.tails().0,
@@ -286,7 +286,7 @@ struct Exponential {
 }
 
 impl Exponential {
-    fn new(curve: &Curve) -> Self {
+    fn new(curve: &CallSpline) -> Self {
         Self {
             join: curve.join_bounds().1,
             rate: curve.tails().1,

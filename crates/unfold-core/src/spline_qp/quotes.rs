@@ -35,7 +35,7 @@ use crate::chain::Row as ChainRow;
 use crate::prices::EuropeanCall;
 use crate::prices::RawPrice;
 use crate::prices::RawSpread;
-use crate::spline_qp::Curve;
+use crate::spline_qp::CallSpline;
 use crate::spline_qp::SplineConfig;
 use crate::spline_qp::direct::contrast as book_contrast;
 use crate::spline_qp::qp::Qp;
@@ -1099,7 +1099,7 @@ pub(super) struct SmoothingSample {
 
 pub(super) fn weights(
     rows: &[Observation],
-    probe: &Curve,
+    probe: &CallSpline,
     price_scale: f64,
     w: f64,
     density_smooth: f64,
@@ -1121,7 +1121,7 @@ pub(super) fn weights(
 
 pub(super) fn weights_from_samples(
     rows: &[SmoothingSample],
-    probe: &Curve,
+    probe: &CallSpline,
     price_scale: f64,
     w: f64,
     density_smooth: f64,

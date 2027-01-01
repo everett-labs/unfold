@@ -43,6 +43,7 @@ use crate::prices::NormalizedCall;
 use crate::spline_qp::Probe;
 use crate::spline_qp::SplineSolution;
 use crate::spline_qp::Surface;
+use crate::spline_qp::basis::Basis;
 use crate::spline_qp::direct::CashPolicy;
 use crate::spline_qp::direct::CutStatus;
 use crate::spline_qp::direct::DirectConfig;
@@ -67,7 +68,6 @@ use crate::spline_qp::qp::PredictorPolicy;
 use crate::spline_qp::qp::Qp;
 use crate::spline_qp::qp::Row;
 use crate::spline_qp::quotes::expand_outside;
-use crate::spline_qp::spline::Basis;
 use crate::support::error::Result;
 use crate::support::error::SolverStatus;
 

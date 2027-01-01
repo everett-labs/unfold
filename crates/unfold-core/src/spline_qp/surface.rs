@@ -33,7 +33,7 @@ use crate::chain::QuoteSelection;
 use crate::chain::ResolvedQuoteSelection;
 use crate::expiry::Cumulative;
 use crate::prices::NormalizedCall;
-use crate::spline_qp::Curve;
+use crate::spline_qp::CallSpline;
 use crate::spline_qp::ExpirySpline;
 use crate::spline_qp::SplineSolution;
 use crate::spline_qp::quotes::listed_ranges;
@@ -234,7 +234,7 @@ impl Surface {
         self.slices[j].quoted_strike_range
     }
 
-    pub(crate) fn curve(&self, j: usize) -> &Curve {
+    pub(crate) fn curve(&self, j: usize) -> &CallSpline {
         &self.slices[j].curve
     }
 
@@ -537,7 +537,7 @@ impl Surface {
     /// coefficients, including violations the constrained fit would exclude.
     pub(crate) fn from_test_curves(
         chain: &crate::OptionChain,
-        curves: Vec<Curve>,
+        curves: Vec<CallSpline>,
         solver_tol: f64,
     ) -> Self {
         use crate::carry::estimate_carry;
@@ -567,8 +567,8 @@ impl Surface {
 mod tests {
     use super::*;
     use crate::black::normalized_call_from_w;
+    use crate::spline_qp::basis::Basis;
     use crate::spline_qp::qp::Qp;
-    use crate::spline_qp::spline::Basis;
     use crate::support::testing::load_fixture;
 
     #[test]

@@ -29,6 +29,7 @@ use crate::prices::RawPrice;
 use crate::spline_qp::LOGNORMAL;
 use crate::spline_qp::SplineConfig;
 use crate::spline_qp::Surface;
+use crate::spline_qp::basis::Basis;
 use crate::spline_qp::direct::DirectConfig;
 use crate::spline_qp::qp::Qp;
 use crate::spline_qp::qp::Row as QpRow;
@@ -40,7 +41,6 @@ use crate::spline_qp::quotes::local_weights;
 use crate::spline_qp::quotes::nearest_four;
 use crate::spline_qp::quotes::selected_rows;
 use crate::spline_qp::quotes::weights_from_samples;
-use crate::spline_qp::spline::Basis;
 use crate::support::error::Result;
 use crate::support::numerics::median;
 

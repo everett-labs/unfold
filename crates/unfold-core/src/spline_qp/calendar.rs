@@ -19,7 +19,7 @@ use std::collections::btree_map::Entry;
 
 use crate::chain::DeliveryPair;
 use crate::spline_qp::CalendarCut;
-use crate::spline_qp::Curve;
+use crate::spline_qp::CallSpline;
 use crate::spline_qp::GAP;
 use crate::spline_qp::violations;
 
@@ -67,7 +67,7 @@ impl Refinement {
     pub(super) fn separate(
         &mut self,
         pair: DeliveryPair,
-        curves: &[Curve],
+        curves: &[CallSpline],
         round: usize,
     ) -> Option<Separation> {
         let (early, late) = (&curves[pair.earlier()], &curves[pair.later()]);
@@ -135,14 +135,14 @@ mod tests {
 
     // Each adjacent gap is (r² - (x - center)²) / 16. Binary fractions
     // put the peak and the two contacts exactly on representable strikes.
-    fn smiles(center: f64, r: f64) -> [Curve; 3] {
+    fn smiles(center: f64, r: f64) -> [CallSpline; 3] {
         let u = center - 0.5;
         array::from_fn(|i| {
             let weight = i as f64 / 16.;
             let put = 0.0625 + weight * (u * u - r * r);
             let call = 0.0625 + weight * ((1. - u).powi(2) - r * r);
             let piece = [0.5 + put, -0.875 - 2. * weight * u, 0.375 + weight, 0.];
-            Curve::from_pieces(vec![0.5, 1.5], vec![piece], put, call, 2., 1.)
+            CallSpline::from_pieces(vec![0.5, 1.5], vec![piece], put, call, 2., 1.)
         })
     }
 
