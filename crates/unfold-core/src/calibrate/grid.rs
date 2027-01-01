@@ -20,7 +20,7 @@ use exn::bail;
 use unfold_math::erfcx;
 use unfold_math::log_ratio;
 use unfold_math::median;
-use unfold_pricing::black::implied_s_from_time_value;
+use unfold_pricing::implied_s_from_time_value;
 
 use crate::calibrate::SplineConfig;
 use crate::calibrate::quotes::ExpiryObservations;

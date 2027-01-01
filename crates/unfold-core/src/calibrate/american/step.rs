@@ -22,8 +22,8 @@ use exn::bail;
 use unfold_math::log_ratio;
 use unfold_math::median;
 use unfold_math::norm_cdf;
-use unfold_pricing::black::normalized_vega_sigma;
-use unfold_pricing::black::total_variance;
+use unfold_pricing::normalized_vega_sigma;
+use unfold_pricing::total_variance;
 
 use crate::calibrate::american::DIVIDEND_FLOOR_TOL;
 use crate::calibrate::american::DividendMode;

@@ -14,7 +14,7 @@
 
 use unfold_math::median;
 use unfold_pricing::american::ExerciseTree;
-use unfold_pricing::black::implied_s_from_time_value;
+use unfold_pricing::implied_s_from_time_value;
 
 use crate::book::Parity;
 use crate::calibrate::american::AmericanFitConfig;

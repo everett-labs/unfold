@@ -272,11 +272,7 @@ impl VisibilityIndex {
             if leaf.is_glob || leaf.is_anonymous {
                 continue;
             }
-            let path: Vec<_> = leaf
-                .segments
-                .iter()
-                .map(|s| normalize_ident(s).to_owned())
-                .collect();
+            let path = leaf.segments;
             let Some(name) = path.last() else { continue };
             if facade && path.first().is_some_and(|s| s == "crate") && path.get(1) == module.first()
             {
@@ -502,12 +498,7 @@ impl Production {
         let mut leaves = Vec::new();
         flatten_use_tree(&item.tree, &mut Vec::new(), &mut leaves);
         for leaf in leaves {
-            let path: Vec<_> = leaf
-                .segments
-                .iter()
-                .map(|s| normalize_ident(s).to_owned())
-                .collect();
-            let key = local_path(module, &path);
+            let key = local_path(module, &leaf.segments);
             // A re-export exposes the leaf. Only the importer needs to be
             // able to traverse the modules leading to it.
             for len in 1..key.len() {

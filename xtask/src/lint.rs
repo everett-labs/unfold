@@ -62,7 +62,9 @@ use crate::lint::walk::item_attrs;
 use crate::lint::walk::walk_file;
 
 pub(super) fn check() -> io::Result<()> {
-    let mut errors = Vec::new();
+    // Index all libraries before walking any consumers, regardless of directory order.
+    let mut scans = Vec::new();
+    let mut workspace_modules = WorkspaceModules::new();
     for parent in ["crates", "bindings"] {
         let dir = Path::new(ROOT).join(parent);
         for entry in fs::read_dir(dir)? {
@@ -71,11 +73,20 @@ pub(super) fn check() -> io::Result<()> {
             let crate_name = crate_name.to_string_lossy();
             let src = entry.path().join("src");
             if src.is_dir() {
-                check_crate(&crate_name, &src, &mut errors)?;
+                let scan = collect_crate(&crate_name, &src)?;
+                if parent == "crates" && src.join("lib.rs").is_file() {
+                    workspace_modules
+                        .insert(crate_name.replace('-', "_"), scan.crate_modules.clone());
+                }
+                scans.push(scan);
             }
         }
     }
-    check_crate("xtask", &Path::new(ROOT).join("xtask/src"), &mut errors)?;
+    scans.push(collect_crate("xtask", &Path::new(ROOT).join("xtask/src"))?);
+    let mut errors = Vec::new();
+    for scan in scans {
+        errors.extend(scan.run(RULES, &workspace_modules));
+    }
     if !errors.is_empty() {
         errors.sort();
         for error in errors {
@@ -101,6 +112,7 @@ pub(super) struct FileContext<'a> {
     module_path: &'a [String],
     is_crate_root: bool,
     crate_modules: &'a BTreeSet<Vec<String>>,
+    workspace_modules: &'a WorkspaceModules,
     visibility: &'a VisibilityIndex,
     definitions: &'a BTreeMap<String, Definitions>,
     root_reexports: &'a BTreeSet<String>,
@@ -115,6 +127,8 @@ const RULES: &[&dyn Rule] = &[
     &VisibilityHygiene,
     &WideTupleParameters,
 ];
+
+type WorkspaceModules = BTreeMap<String, BTreeSet<Vec<String>>>;
 
 #[derive(Default)]
 struct Definitions {
@@ -133,28 +147,24 @@ struct ParsedSource {
     file: File,
 }
 
-struct CrateScan<'a> {
-    crate_name: &'a str,
-    src_root: &'a Path,
+#[derive(Default)]
+struct CrateScan {
+    crate_name: String,
+    src_root: PathBuf,
     crate_modules: BTreeSet<Vec<String>>,
     root_reexports: BTreeSet<String>,
     visibility: VisibilityIndex,
     definitions: BTreeMap<String, Definitions>,
     parsed: Vec<ParsedSource>,
-    errors: &'a mut Vec<String>,
+    errors: Vec<String>,
 }
 
-impl<'a> CrateScan<'a> {
-    fn new(crate_name: &'a str, src_root: &'a Path, errors: &'a mut Vec<String>) -> Self {
+impl CrateScan {
+    fn new(crate_name: &str, src_root: &Path) -> Self {
         Self {
-            crate_name,
-            src_root,
-            crate_modules: BTreeSet::new(),
-            root_reexports: BTreeSet::new(),
-            visibility: VisibilityIndex::default(),
-            definitions: BTreeMap::new(),
-            parsed: Vec::new(),
-            errors,
+            crate_name: crate_name.to_owned(),
+            src_root: src_root.to_owned(),
+            ..Self::default()
         }
     }
 
@@ -176,7 +186,7 @@ impl<'a> CrateScan<'a> {
 
     fn collect_file(&mut self, path: &Path, scope: SourceScope) -> io::Result<()> {
         let relative = path.strip_prefix(ROOT).unwrap_or(path).to_path_buf();
-        let module_path = module_path_for(self.src_root, path);
+        let module_path = module_path_for(&self.src_root, path);
         let source = fs::read_to_string(path)?;
         self.collect_source(relative, scope, module_path, &source);
         Ok(())
@@ -198,7 +208,7 @@ impl<'a> CrateScan<'a> {
                         self.crate_modules.insert(module_path.clone());
                     }
                     self.collect_modules(&file.items, &module_path);
-                    if enforces_layers(self.crate_name) {
+                    if enforces_layers(&self.crate_name) {
                         collect_definitions(&file.items, &module_path, &mut self.definitions);
                     }
                 }
@@ -213,7 +223,7 @@ impl<'a> CrateScan<'a> {
             Err(err) => {
                 let mut diagnostics = Diagnostics {
                     path: &relative,
-                    errors: self.errors,
+                    errors: &mut self.errors,
                 };
                 diagnostics.report(
                     err.span(),
@@ -224,7 +234,7 @@ impl<'a> CrateScan<'a> {
     }
 
     fn collect_modules(&mut self, items: &[Item], prefix: &[String]) {
-        self.visibility.collect(self.crate_name, items, prefix);
+        self.visibility.collect(&self.crate_name, items, prefix);
         for item in items {
             if let Item::Mod(module) = item {
                 if is_test_only(&module.attrs) {
@@ -240,21 +250,22 @@ impl<'a> CrateScan<'a> {
         }
     }
 
-    fn run(mut self, rules: &[&dyn Rule]) {
+    fn run(mut self, rules: &[&dyn Rule], workspace_modules: &WorkspaceModules) -> Vec<String> {
         self.root_reexports
             .retain(|name| !self.crate_modules.contains(&vec![name.clone()]));
         for entry in self.parsed {
             let mut diagnostics = Diagnostics {
                 path: &entry.relative,
-                errors: self.errors,
+                errors: &mut self.errors,
             };
             walk_file(
                 &entry.file,
                 WalkInput {
-                    crate_name: self.crate_name,
+                    crate_name: &self.crate_name,
                     scope: entry.scope,
                     module_path: entry.module_path,
                     crate_modules: &self.crate_modules,
+                    workspace_modules,
                     visibility: &self.visibility,
                     definitions: &self.definitions,
                     root_reexports: &self.root_reexports,
@@ -264,15 +275,15 @@ impl<'a> CrateScan<'a> {
                 &mut diagnostics,
             );
         }
-        self.visibility.finish(self.errors);
+        self.visibility.finish(&mut self.errors);
+        self.errors
     }
 }
 
-fn check_crate(crate_name: &str, src: &Path, errors: &mut Vec<String>) -> io::Result<()> {
-    let mut scan = CrateScan::new(crate_name, src, errors);
+fn collect_crate(crate_name: &str, src: &Path) -> io::Result<CrateScan> {
+    let mut scan = CrateScan::new(crate_name, src);
     scan.collect_dir(src, SourceScope::Production)?;
-    scan.run(RULES);
-    Ok(())
+    Ok(scan)
 }
 
 fn module_path_for(src_root: &Path, file: &Path) -> Vec<String> {
@@ -378,10 +389,9 @@ fn collect_bindings(import: &ItemUse, path: &[String], defs: &mut Definitions) {
         if leaf.is_glob || leaf.is_anonymous {
             continue;
         }
-        let Some(name) = leaf.segments.last() else {
+        let Some(name) = leaf.segments.last().cloned() else {
             continue;
         };
-        let name = normalize_ident(name).to_owned();
         let mut key = path.to_vec();
         key.push(leaf.rename.unwrap_or_else(|| name.clone()));
         let local = leaf.segments.first().is_some_and(|root| root == "crate")
@@ -430,14 +440,14 @@ struct UseLeaf {
 fn flatten_use_tree(tree: &UseTree, prefix: &mut Vec<String>, out: &mut Vec<UseLeaf>) {
     match tree {
         UseTree::Path(path) => {
-            prefix.push(path.ident.to_string());
+            prefix.push(normalize_ident(&path.ident.to_string()).to_owned());
             flatten_use_tree(&path.tree, prefix, out);
             prefix.pop();
         }
         UseTree::Name(name) => {
             let mut segments = prefix.clone();
             if name.ident != "self" || segments.is_empty() {
-                segments.push(name.ident.to_string());
+                segments.push(normalize_ident(&name.ident.to_string()).to_owned());
             }
             out.push(UseLeaf {
                 segments,
@@ -450,7 +460,7 @@ fn flatten_use_tree(tree: &UseTree, prefix: &mut Vec<String>, out: &mut Vec<UseL
         UseTree::Rename(rename) => {
             let mut segments = prefix.clone();
             if rename.ident != "self" || segments.is_empty() {
-                segments.push(rename.ident.to_string());
+                segments.push(normalize_ident(&rename.ident.to_string()).to_owned());
             }
             out.push(UseLeaf {
                 segments,

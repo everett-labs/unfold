@@ -23,8 +23,8 @@ use exn::bail;
 use unfold_math::erfcx;
 use unfold_math::norm_cdf_inv;
 use unfold_math::norm_pdf;
-use unfold_pricing::black::black_forward_delta;
-use unfold_pricing::black::black_otm_price_at_fixed_d1;
+use unfold_pricing::black_forward_delta;
+use unfold_pricing::black_otm_price_at_fixed_d1;
 
 use crate::contract::DeltaBasis;
 use crate::contract::OptionKind;

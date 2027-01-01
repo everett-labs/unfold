@@ -20,9 +20,8 @@
 //!   forbidden except in restricted visibility such as `pub(in crate::parent)`.
 //! - Production code outside the crate root must import items from their defining modules rather
 //!   than through crate-root re-exports (`use crate::Reexport;` or inline `crate::Reexport::...`).
-//! - Production code must not bare-import local modules in private or restricted `use` items (`use
-//!   crate::foo::bar;`, `pub(crate) use crate::foo::bar;`) or hide non-enum `use` statements inside
-//!   function/block bodies (`pub use crate::foo::bar;` public module re-exports remain allowed).
+//! - Private and restricted production imports must name items within a local module or workspace
+//!   library. Public module re-exports remain allowed. Non-enum imports belong at module level.
 //! - Test code may use inline local paths and `use super::*;` to access tested private items. Other
 //!   relative `super::` and `self::` imports and paths are forbidden.
 //! - Contiguous `use` runs must be grouped and blank-line separated by `(visibility, origin)`:
@@ -206,10 +205,11 @@ fn check_production_use(item: &ItemUse, ctx: &FileContext<'_>, diagnostics: &mut
     flatten_use_tree(&item.tree, &mut Vec::new(), &mut leaves);
 
     for leaf in leaves {
-        let Some(first) = leaf.segments.first().map(String::as_str) else {
+        let Some((first, rel)) = leaf.segments.split_first() else {
             continue;
         };
-        match first {
+        let check_bare = !is_public && !leaf.is_glob;
+        match first.as_str() {
             "super" => diagnostics.report(
                 leaf.span,
                 "use `crate::...` instead of relative `super::...` import",
@@ -219,9 +219,7 @@ fn check_production_use(item: &ItemUse, ctx: &FileContext<'_>, diagnostics: &mut
                 "use `crate::...` instead of relative `self::...` import",
             ),
             "crate" => {
-                let rel = &leaf.segments[1..];
-                if !is_public && !leaf.is_glob && !rel.is_empty() && ctx.crate_modules.contains(rel)
-                {
+                if check_bare && !rel.is_empty() && ctx.crate_modules.contains(rel) {
                     diagnostics.report(
                         leaf.span,
                         format_args!(
@@ -238,6 +236,21 @@ fn check_production_use(item: &ItemUse, ctx: &FileContext<'_>, diagnostics: &mut
                     leaf.span,
                     format_args!(
                         "qualify local import with `crate::...` instead of bare child module `{first}`"
+                    ),
+                );
+            }
+            _ if check_bare
+                && ctx
+                    .workspace_modules
+                    .get(first)
+                    .is_some_and(|modules| rel.is_empty() || modules.contains(rel)) =>
+            {
+                let kind = if rel.is_empty() { "crate" } else { "module" };
+                diagnostics.report(
+                    leaf.span,
+                    format_args!(
+                        "do not bare-import workspace {kind} `{}`; import specific items instead",
+                        leaf.segments.join("::")
                     ),
                 );
             }

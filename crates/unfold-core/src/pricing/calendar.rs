@@ -19,7 +19,7 @@ use std::cmp::Ordering;
 use std::collections::BTreeSet;
 
 use exn::bail;
-use unfold_pricing::black::usable_iv;
+use unfold_pricing::usable_iv;
 
 use crate::contract::OptionKind;
 use crate::ir::carry::Carry;

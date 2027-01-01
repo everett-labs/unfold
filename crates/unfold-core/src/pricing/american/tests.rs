@@ -25,7 +25,7 @@ use unfold_pricing::american::CashDividend;
 use unfold_pricing::american::DriftModel;
 use unfold_pricing::american::ExerciseTree;
 use unfold_pricing::american::TreeInputs;
-use unfold_pricing::black::normalized_call_from_w;
+use unfold_pricing::normalized_call_from_w;
 
 use crate::CarryQuery;
 use crate::ContractSpec;

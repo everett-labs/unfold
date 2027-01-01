@@ -20,6 +20,7 @@
 
 use std::fmt;
 use std::iter;
+use std::slice::from_ref;
 
 use proc_macro2::Span;
 use proc_macro2::TokenStream;
@@ -234,21 +235,24 @@ impl Rule for LayerBoundaries {
         if !enforces_layers(ctx.crate_name) {
             return;
         }
+        // check_pricing_root validates exports separately from OptionKind's dependencies.
+        if ctx.crate_name == PRICING
+            && ctx.is_crate_root
+            && !ctx.in_block
+            && matches!(item.vis, Visibility::Public(_))
+        {
+            return;
+        }
         if !matches!(item.vis, Visibility::Inherited) {
             check_export_location(item.vis.span(), ctx, diagnostics);
         }
         let mut leaves = Vec::new();
         flatten_use_tree(&item.tree, &mut Vec::new(), &mut leaves);
         for leaf in leaves {
-            let segments: Vec<String> = leaf
-                .segments
-                .iter()
-                .map(|seg| normalize_ident(seg).to_owned())
-                .collect();
             check_path_ref(
                 PathRef {
                     leading_colon: item.leading_colon.is_some(),
-                    segments: &segments,
+                    segments: &leaf.segments,
                     span: leaf.span,
                     kind: PathKind::Use {
                         is_glob: leaf.is_glob,
@@ -268,7 +272,7 @@ impl Rule for LayerBoundaries {
         if ctx.in_visibility {
             return;
         }
-        if !leading_colon && path.segments.len() == 1 {
+        if !ctx.is_crate_root && !leading_colon && path.segments.len() == 1 {
             let ident = &path.segments[0].ident;
             if let Some(policy) = active_policy(ctx) {
                 check_ir_name(
@@ -321,17 +325,24 @@ impl Rule for LayerBoundaries {
             return;
         }
         for_each_macro(tokens, &mut |ident| check_include(ident, diagnostics));
-        let check_ident = |name: &str, span, diagnostics: &mut Diagnostics<'_>| {
-            if let Some(policy) = active_policy(ctx) {
-                check_ir_name(policy, name, span, ctx, diagnostics);
-            }
-        };
         scan_tokens(tokens, &mut |item| match item {
             ScannedItem::Impl(item) => self.check_impl(item, ctx, diagnostics),
             ScannedItem::Use(item) => self.check_use(item, ctx, diagnostics),
             ScannedItem::UnparsedExport(span) => check_export_location(span, ctx, diagnostics),
             ScannedItem::Ident(ident) => {
-                check_ident(&ident.name, ident.span, diagnostics);
+                // A standalone `crate` can be a visibility token in `pub(crate)`.
+                if ident.name != "crate" {
+                    check_path_ref(
+                        PathRef {
+                            leading_colon: false,
+                            segments: from_ref(&ident.name),
+                            span: ident.span,
+                            kind: PathKind::Inline,
+                        },
+                        ctx,
+                        diagnostics,
+                    );
+                }
             }
             ScannedItem::Path(path) => {
                 let Some(first) = path.segments.first() else {
@@ -342,8 +353,10 @@ impl Rule for LayerBoundaries {
                 }
                 if path.preceded_by_dollar && first.name != "crate" {
                     // The metavariable is unknown, but a literal suffix still names a type.
-                    for segment in &path.segments[1..] {
-                        check_ident(&segment.name, segment.span, diagnostics);
+                    if let Some(policy) = active_policy(ctx) {
+                        for segment in &path.segments[1..] {
+                            check_ir_name(policy, &segment.name, segment.span, ctx, diagnostics);
+                        }
                     }
                     return;
                 }
@@ -754,6 +767,24 @@ fn is_public_use(item: &Item) -> bool {
     matches!(item, Item::Use(u) if matches!(u.vis, Visibility::Public(_)))
 }
 
+fn is_named_leaf_export(crate_name: &str, export: &ItemUse) -> bool {
+    if !matches!(export.vis, Visibility::Public(_)) || export.leading_colon.is_some() {
+        return false;
+    }
+    let mut leaves = Vec::new();
+    flatten_use_tree(&export.tree, &mut Vec::new(), &mut leaves);
+    !leaves.is_empty()
+        && leaves.iter().all(|leaf| {
+            let [root, module, _] = &leaf.segments[..] else {
+                return false;
+            };
+            !leaf.is_glob
+                && !leaf.is_anonymous
+                && root == "crate"
+                && policy_for(crate_name, module).is_some_and(|p| matches!(p.kind, Leaf))
+        })
+}
+
 fn check_math_root(items: &[Item], diagnostics: &mut Diagnostics<'_>) {
     for item in items {
         let registered = match item {
@@ -763,16 +794,7 @@ fn check_math_root(items: &[Item], diagnostics: &mut Diagnostics<'_>) {
                     && matches!(module.vis, Visibility::Inherited)
                     && policy_for(MATH, normalize_ident(&raw)).is_some()
             }
-            Item::Use(export) if is_public_use(item) && export.leading_colon.is_none() => {
-                let mut leaves = Vec::new();
-                flatten_use_tree(&export.tree, &mut Vec::new(), &mut leaves);
-                !leaves.is_empty() && leaves.iter().all(|leaf| {
-                    !leaf.is_glob && !leaf.is_anonymous && matches!(
-                        &leaf.segments[..],
-                        [root, module, _] if root == "crate" && policy_for(MATH, normalize_ident(module)).is_some()
-                    )
-                })
-            }
+            Item::Use(export) => is_named_leaf_export(MATH, export),
             _ => false,
         };
         if !registered {
@@ -789,10 +811,15 @@ fn check_pricing_root(items: &[Item], diagnostics: &mut Diagnostics<'_>) {
         let registered = match item {
             Item::Mod(module) => {
                 let raw = module.ident.to_string();
+                let kind = policy_for(PRICING, normalize_ident(&raw)).map(|p| p.kind);
                 module.content.is_none()
-                    && matches!(module.vis, Visibility::Public(_))
-                    && policy_for(PRICING, normalize_ident(&raw)).is_some()
+                    && matches!(
+                        (&module.vis, kind),
+                        (Visibility::Inherited, Some(Leaf))
+                            | (Visibility::Public(_), Some(Branch(_)))
+                    )
             }
+            Item::Use(export) => is_named_leaf_export(PRICING, export),
             Item::Enum(kind) => {
                 kind.ident == "OptionKind" && matches!(kind.vis, Visibility::Public(_))
             }
@@ -805,7 +832,7 @@ fn check_pricing_root(items: &[Item], diagnostics: &mut Diagnostics<'_>) {
         if !registered {
             diagnostics.report(
                 item.span(),
-                "`lib.rs` permits only registered public external modules, the `OptionKind` enum and its inherent impl",
+                "`lib.rs` permits only `mod black;`, named public re-exports from `crate::black`, `pub mod american;`, the `OptionKind` enum and its inherent impl",
             );
         }
     }
@@ -913,11 +940,7 @@ fn check_facade_export(
     ctx: &FileContext<'_>,
     diagnostics: &mut Diagnostics<'_>,
 ) {
-    let segments: Vec<_> = leaf
-        .segments
-        .iter()
-        .map(|s| normalize_ident(s).to_owned())
-        .collect();
+    let segments = leaf.segments;
     if leaf.is_glob {
         diagnostics.report(leaf.span, "glob re-exports are forbidden in facades");
     } else if leaf.is_anonymous {
@@ -1137,6 +1160,9 @@ fn check_path_ref(path: PathRef<'_>, ctx: &FileContext<'_>, diagnostics: &mut Di
             ctx,
             diagnostics,
         );
+    } else if ctx.is_crate_root && !path.leading_colon && ctx.root_reexports.contains(first) {
+        // Root exports are also in scope without a `crate::` prefix inside OptionKind.
+        check_internal(policy, path.segments, path.span, is_glob, ctx, diagnostics);
     } else if (is_use || path.leading_colon || path.segments.len() >= 2)
         && policy.forbidden_external.contains(&first)
     {
@@ -1164,7 +1190,7 @@ fn check_internal(
         return;
     };
     // Crate-root re-exports are reported with a more specific diagnostic by `imports.rs`.
-    if ctx.root_reexports.contains(target_top) {
+    if !ctx.is_crate_root && ctx.root_reexports.contains(target_top) {
         return;
     }
 
@@ -1309,8 +1335,7 @@ mod tests {
         module_path: &[&str],
         source: &str,
     ) -> Vec<String> {
-        let mut errors = Vec::new();
-        let mut scan = CrateScan::new(crate_name, Path::new("src"), &mut errors);
+        let mut scan = CrateScan::new(crate_name, Path::new("src"));
         if crate_name == "unfold-core" && module_path.first() != Some(&"parity") {
             scan.collect_source(
                 "src/parity.rs".into(),
@@ -1329,8 +1354,7 @@ mod tests {
         };
         let path: Vec<String> = module_path.iter().map(|s| (*s).to_owned()).collect();
         scan.collect_source(rel, scope, path, source);
-        scan.run(&[&LayerBoundaries]);
-        errors
+        scan.run(&[&LayerBoundaries], &Default::default())
     }
 
     #[test]
@@ -1342,15 +1366,14 @@ mod tests {
             "xtask",
             "bindings",
         ] {
-            let mut errors = Vec::new();
-            let mut scan = CrateScan::new(name, Path::new("src"), &mut errors);
+            let mut scan = CrateScan::new(name, Path::new("src"));
             scan.collect_source(
                 PathBuf::from("src/ir/chain.rs"),
                 SourceScope::Production,
                 vec!["ir".into(), "chain".into()],
                 "use std::sync::OnceLock;",
             );
-            scan.run(RULES);
+            let errors = scan.run(RULES, &Default::default());
             assert_eq!(
                 errors.len(),
                 usize::from(matches!(
@@ -1729,9 +1752,33 @@ pub mod config {
     }
 
     #[test]
+    fn pricing_root_exposes_named_black_items_and_the_american_module() {
+        let errors = scan_pricing(
+            &[],
+            "mod black; pub mod american; pub use crate::black::BlackTerms; pub use crate::black::black_price;",
+        );
+        assert!(errors.is_empty(), "{errors:?}");
+        for source in [
+            "pub mod black;",
+            "pub use crate::black::*;",
+            "pub use crate::black::black_price as _;",
+            "pub use crate::american::ExerciseTree;",
+            "mod american;",
+            "mod unknown;",
+            "pub use unfold_math::norm_cdf;",
+        ] {
+            let errors = scan_pricing(&[], source);
+            assert!(
+                matches!(&errors[..], [e] if e.contains("named public re-exports")),
+                "{source}: {errors:?}"
+            );
+        }
+    }
+
+    #[test]
     fn pricing_option_kind_is_shared_but_cannot_depend_on_kernels_or_serde() {
         let root =
-            "pub mod black; pub mod american; pub enum OptionKind { Call, Put } impl OptionKind {}";
+            "mod black; pub mod american; pub enum OptionKind { Call, Put } impl OptionKind {}";
         let errors = scan_pricing(&[], root);
         assert!(errors.is_empty(), "{errors:?}");
         let errors = scan_pricing(
@@ -1747,10 +1794,36 @@ pub mod config {
             matches!(&errors[..], [e] if e.contains("external crate `serde`")),
             "{errors:?}"
         );
-        let errors = scan_pricing(
-            &[],
-            "impl OptionKind { fn leak() { crate::american::run(); } }",
-        );
+        for body in [
+            "crate::american::run();",
+            "use crate::black::black_price;",
+            "crate::black::black_price();",
+            "crate::black_price();",
+            "black_price();",
+        ] {
+            let source = format!(
+                "pub use crate::black::black_price; impl OptionKind {{ fn leak() {{ {body} }} }}"
+            );
+            let errors = scan_pricing(&[], &source);
+            assert!(
+                matches!(&errors[..], [e] if e.contains("not an allowed dependency")),
+                "{body}: {errors:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn pricing_macros_cannot_reach_black_exports_inside_option_kind() {
+        let scan = |value: &str| {
+            let source = format!(
+                "pub use crate::black::MIN_VARIANCE;
+                 impl OptionKind {{ fn check(x: f64) {{ debug_assert!({value} > 0.0); }} }}"
+            );
+            scan_pricing(&[], &source)
+        };
+        let errors = scan("x");
+        assert!(errors.is_empty(), "{errors:?}");
+        let errors = scan("MIN_VARIANCE");
         assert!(
             matches!(&errors[..], [e] if e.contains("not an allowed dependency")),
             "{errors:?}"
@@ -2201,8 +2274,7 @@ fn inline_uses() {
 
     #[test]
     fn same_named_function_cannot_mask_a_facade_submodule() {
-        let mut errors = Vec::new();
-        let mut scan = CrateScan::new("unfold-core", Path::new("src"), &mut errors);
+        let mut scan = CrateScan::new("unfold-core", Path::new("src"));
         scan.collect_source(
             "src/parity.rs".into(),
             SourceScope::Production,
@@ -2221,7 +2293,7 @@ fn inline_uses() {
             vec!["engine".into(), "pipeline".into()],
             "use crate::parity::estimate;\nuse crate::parity::estimate::hidden;",
         );
-        scan.run(RULES);
+        let errors = scan.run(RULES, &Default::default());
         assert!(
             errors
                 .iter()
@@ -2329,8 +2401,7 @@ fn inline_uses() {
 
     #[test]
     fn impl_ownership_is_collected_across_files_before_checking() {
-        let mut errors = Vec::new();
-        let mut scan = CrateScan::new("unfold-core", Path::new("src"), &mut errors);
+        let mut scan = CrateScan::new("unfold-core", Path::new("src"));
         for (module, file, source) in [
             (
                 "book",
@@ -2347,7 +2418,7 @@ fn inline_uses() {
                 source,
             );
         }
-        scan.run(&[&LayerBoundaries]);
+        let errors = scan.run(&[&LayerBoundaries], &Default::default());
         assert_eq!(errors.len(), 1, "{errors:?}");
         assert!(errors[0].contains(
             "inherent impl for `Remote` must live in its defining top-level module, not `book`"
