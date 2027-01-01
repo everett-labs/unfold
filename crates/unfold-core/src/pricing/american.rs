@@ -104,7 +104,7 @@ impl<'a> TreeMarket<'a> {
     }
 
     pub(super) fn pricing_tree(surface: PricingSurface<'_>, j: usize) -> ExerciseTree {
-        let carry = surface.carry();
+        let carry = surface.carry;
         let group = carry.calendar.group_of(j);
         let schedule = DeliverySchedule::new(carry, group, surface.delivery_tree_times(group.id()));
         ExerciseTree::build(
@@ -429,7 +429,7 @@ fn tree_dividends(carry: &Carry, j: usize) -> (f64, Vec<CashDividend>) {
 /// Include t = 0 and add back the inferred dividend steps before log
 /// interpolation. The tree will escrow its own pre-expiry cash flows.
 fn tree_schedule<'a>(carry: &Carry, times: &'a [f64]) -> TreeSchedule<'a> {
-    debug_assert_eq!(&times[1..], carry.maturities());
+    debug_assert_eq!(&times[1..], &carry.times);
     let mut log_discounts = Vec::with_capacity(times.len());
     let mut log_prepaid = Vec::with_capacity(times.len());
     let mut max_prepaid = carry.s0;

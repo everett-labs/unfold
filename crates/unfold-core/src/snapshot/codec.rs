@@ -101,10 +101,10 @@ impl SurfaceSnapshot {
     }
 
     pub(crate) fn export(data: SurfaceRef<'_>, default_min_tree_steps: usize) -> Self {
-        let carry = data.carry();
-        let linear = !data.spec().is_inverse();
+        let carry = data.carry;
+        let linear = !data.spec.is_inverse();
         let expiries = data
-            .slices()
+            .slices
             .iter()
             .enumerate()
             .map(|(j, slice)| {
@@ -112,16 +112,16 @@ impl SurfaceSnapshot {
                 let (left_tail_alpha, right_tail_lambda) = curve.tails();
                 ExpirySnapshot {
                     maturity: carry.times[j],
-                    label: carry.labels()[j].clone(),
-                    delivery: carry.deliveries()[j].clone(),
-                    quote_selection: data.resolved_quote_selection()[j],
+                    label: carry.expiries[j].clone(),
+                    delivery: carry.deliveries[j].clone(),
+                    quote_selection: data.quote_selection[j],
                     forward: carry.f[j],
                     // Margin contracts also price with the actual solver values.
                     prepaid_forward: linear.then(|| carry.a[j]),
                     discount_factor: linear.then(|| carry.d[j]),
                     dividend_pv_step: carry.dividend_pv_steps().map(|steps| steps[j]),
                     dividend_ex_time: carry.dividend_ex_time(j),
-                    carry_source: carry.sources()[j].into(),
+                    carry_source: carry.sources[j].into(),
                     width: slice.width,
                     quoted_strike_range: slice.quoted_strike_range,
                     breakpoints: curve.breaks().to_vec(),
@@ -134,10 +134,10 @@ impl SurfaceSnapshot {
             .collect();
         Self {
             version: Self::SCHEMA_VERSION,
-            spec: data.spec(),
-            spot: carry.spot(),
+            spec: data.spec,
+            spot: carry.spot,
             default_min_tree_steps: default_min_tree_steps as u64,
-            solver_tol: data.solver_tol(),
+            solver_tol: data.solver_tol,
             expiries,
         }
     }

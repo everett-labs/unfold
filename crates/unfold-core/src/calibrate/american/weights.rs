@@ -183,7 +183,7 @@ pub(super) fn reliability(
     let mut weights = vec![0.; chain.rows.len()];
     for (j, rows) in chain.expiry_rows().enumerate() {
         let (f, d, t) = (carry.f[j], carry.d[j], carry.times[j]);
-        let selection = pilot.data.as_ref().resolved_quote_selection()[j];
+        let selection = pilot.data.quote_selection[j];
         let pricer = ContractPricer::try_new(pilot.pricing(), j)?;
         // On a funded spot term with no pairs, discarding every deep ITM
         // quote would leave a whole wing without any price observations.

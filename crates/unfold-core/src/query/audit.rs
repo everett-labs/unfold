@@ -211,13 +211,13 @@ pub(crate) fn audit_surface_ref(
     let (shape, distribution) = audit_curves(surface, tol);
     let multiple = surface.n_expiries() > 1;
     let calendar = multiple.then(|| audit_calendar(surface, tol));
-    let spec = surface.spec();
+    let spec = surface.spec;
     let american_calendar = (multiple
         && spec.is_american()
-        && !surface.carry().calendar.pairs().is_empty())
+        && !surface.carry.calendar.pairs().is_empty())
     .then(|| {
         let tick = chain.map_or(0.0, PreparedChain::min_tick);
-        let tolerance = CalendarPricers::surface_tolerance(surface.carry(), tick, american_tol);
+        let tolerance = CalendarPricers::surface_tolerance(surface.carry, tick, american_tol);
         check_american_calendar(surface.pricing, chain, tolerance, cache)
             .map(AmericanCalendarAudit::from)
     })
@@ -281,16 +281,16 @@ pub(crate) fn validate_restored(surface: QuerySurface<'_>) -> Result<()> {
             exn::bail!(UnfoldError::invalid_input("unsafe curve").with_expiry_indices(vec![j]));
         }
     }
-    let selection = surface.resolved_quote_selection();
-    for pair in surface.carry().calendar.pairs() {
-        let (i, j) = (pair.earlier(), pair.later());
+    let selection = surface.quote_selection;
+    for pair in surface.carry.calendar.pairs() {
+        let (i, j) = (pair.earlier, pair.later);
         if selection[i] != selection[j] || !surface.curve(i).nests_within(surface.curve(j)) {
             exn::bail!(
                 UnfoldError::invalid_input("inconsistent delivery").with_expiry_indices([i, j])
             );
         }
     }
-    for group in surface.carry().calendar.groups() {
+    for group in surface.carry.calendar.groups() {
         let indices = group.expiries();
         let clock = increasing_atm_variances(surface.data, indices.iter().copied());
         if !clock.iter().all(|v| v.is_finite())
@@ -300,8 +300,8 @@ pub(crate) fn validate_restored(surface: QuerySurface<'_>) -> Result<()> {
             exn::bail!(UnfoldError::invalid_input("invalid variance clock"));
         }
     }
-    if surface.spec().is_american() {
-        for group in surface.carry().calendar.groups() {
+    if surface.spec.is_american() {
+        for group in surface.carry.calendar.groups() {
             let clock = surface.pricing.tree_clock_for(group.id());
             if !clock.variances.iter().all(|v| v.is_finite())
                 || !clock.variances.windows(2).all(|p| p[0] < p[1])
@@ -377,15 +377,11 @@ fn audit_curves(surface: QuerySurface<'_>, tolerance: f64) -> (ShapeAudit, Distr
 /// Compare only consecutive expiries in a delivery. Use zero as the
 /// reporting threshold so a later audit can apply a stricter tolerance.
 fn audit_calendar(surface: QuerySurface<'_>, tolerance: f64) -> CalendarAudit {
-    let calendar = &surface.carry().calendar;
+    let calendar = &surface.carry.calendar;
     let pairs = calendar.pairs();
     let mut max_violation = 0.0_f64;
     for pair in pairs {
-        for (_, gap) in violations(
-            surface.curve(pair.earlier()),
-            surface.curve(pair.later()),
-            0.0,
-        ) {
+        for (_, gap) in violations(surface.curve(pair.earlier), surface.curve(pair.later), 0.0) {
             max_violation = if gap.is_finite() {
                 max_violation.max(gap)
             } else {

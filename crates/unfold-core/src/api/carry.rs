@@ -41,7 +41,7 @@ impl fmt::Debug for CarryCurve {
         f.debug_struct("CarryCurve")
             .field("spec", &self.data.spec)
             .field("expiries", &self.data.expiries)
-            .field("deliveries", &self.data.deliveries())
+            .field("deliveries", &self.data.deliveries)
             .field("calendar", &self.data.calendar)
             .field("times", &self.data.times)
             .field("d", &self.data.d)
@@ -50,10 +50,10 @@ impl fmt::Debug for CarryCurve {
             .field("r", &self.data.r)
             .field("q", &self.data.q)
             .field("s0", &self.data.s0)
-            .field("spot", &self.data.spot())
+            .field("spot", &self.data.spot)
             .field("dividends", &self.data.dividends)
             .field("q_cont", &self.data.q_cont)
-            .field("sources", &self.data.sources())
+            .field("sources", &self.data.sources)
             .finish()
     }
 }
@@ -61,29 +61,29 @@ impl fmt::Debug for CarryCurve {
 impl CarryCurve {
     /// Expiry labels supplied with the quotes, ordered by maturity.
     pub fn labels(&self) -> &[Option<String>] {
-        self.data.labels()
+        &self.data.expiries
     }
 
     /// Futures delivery identifiers in maturity order. Each missing identifier
     /// denotes an independent expiry for futures. Spot entries are all `None`.
     pub fn deliveries(&self) -> &[Option<String>] {
-        self.data.deliveries()
+        &self.data.deliveries
     }
 
     /// Times to expiry in years.
     pub fn maturities(&self) -> &[f64] {
-        self.data.maturities()
+        &self.data.times
     }
 
     /// Fitted spot for linear spot options, the supplied spot reference for
     /// inverse options, and `None` for futures.
     pub fn spot(&self) -> Option<f64> {
-        self.data.spot()
+        self.data.spot
     }
 
     /// Forward prices F(T).
     pub fn forwards(&self) -> &[f64] {
-        self.data.forwards()
+        &self.data.f
     }
 
     /// Discount factors D(T) for upfront linear contracts.
@@ -117,7 +117,7 @@ impl CarryCurve {
 
     /// Origin of each forward, including any missing-data fallback.
     pub fn sources(&self) -> &[CarrySource] {
-        self.data.sources()
+        &self.data.sources
     }
 
     /// Interpolate with smooth dividends and no explicit delivery.

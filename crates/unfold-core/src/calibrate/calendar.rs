@@ -65,7 +65,7 @@ impl Refinement {
         curves: &[CallSpline],
         round: usize,
     ) -> Option<Separation> {
-        let (early, late) = (&curves[pair.earlier()], &curves[pair.later()]);
+        let (early, late) = (&curves[pair.earlier], &curves[pair.later]);
         let peaks = violations(early, late, GAP);
         // A repeated violation still needs another solve, even when its
         // comparison is already present. Count only violations from the scan.

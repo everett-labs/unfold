@@ -124,7 +124,7 @@ pub(crate) fn interpolate_expiry_with<'a>(
     maturity: f64,
     query: CarryQuery<'_>,
 ) -> Result<InterpolatedExpiryView<'a>> {
-    let (carry, group) = interpolate_in_group(view.carry(), maturity, query)?;
+    let (carry, group) = interpolate_in_group(view.carry, maturity, query)?;
     let indices = group.expiries();
     let expiry = |index| ExpiryView {
         surface: view,
@@ -239,45 +239,39 @@ macro_rules! smile_queries {
 
 impl<'a> ExpiryView<'a> {
     pub(crate) fn label(&self) -> Option<&'a str> {
-        self.surface.carry().labels()[self.index].as_deref()
+        self.surface.carry.expiries[self.index].as_deref()
     }
 
     pub(crate) fn delivery(&self) -> Option<&'a str> {
-        self.surface.carry().deliveries()[self.index].as_deref()
+        self.surface.carry.deliveries[self.index].as_deref()
     }
 
     pub(crate) fn maturity(&self) -> f64 {
-        self.surface.carry().maturities()[self.index]
+        self.surface.carry.times[self.index]
     }
 
     pub(crate) fn forward(&self) -> f64 {
-        self.surface.carry().forwards()[self.index]
+        self.surface.carry.f[self.index]
     }
 
     pub(crate) fn discount_factor(&self) -> Option<f64> {
-        self.surface
-            .carry()
-            .discount_factors()
-            .map(|d| d[self.index])
+        self.surface.carry.discount_factors().map(|d| d[self.index])
     }
 
     pub(crate) fn prepaid_forward(&self) -> Option<f64> {
-        self.surface
-            .carry()
-            .prepaid_forwards()
-            .map(|a| a[self.index])
+        self.surface.carry.prepaid_forwards().map(|a| a[self.index])
     }
 
     pub(crate) fn zero_rate(&self) -> Option<f64> {
-        self.surface.carry().zero_rates().map(|r| r[self.index])
+        self.surface.carry.zero_rates().map(|r| r[self.index])
     }
 
     pub(crate) fn implied_yield(&self) -> Option<f64> {
-        self.surface.carry().implied_yields().map(|q| q[self.index])
+        self.surface.carry.implied_yields().map(|q| q[self.index])
     }
 
     pub(crate) fn carry_source(&self) -> CarrySource {
-        self.surface.carry().sources()[self.index]
+        self.surface.carry.sources[self.index]
     }
 
     pub(crate) fn quoted_strike_range(&self) -> Option<(f64, f64)> {
@@ -612,11 +606,11 @@ impl Source<'_> {
     fn premium_scale(self, prepaid: Option<f64>) -> f64 {
         let expiry = match self {
             // Preserve the stored solver scale even for futures-style margin.
-            Self::Mixture(Mixture::Fitted(e)) => return e.surface.carry().premium_scale(e.index),
+            Self::Mixture(Mixture::Fitted(e)) => return e.surface.carry.premium_scale(e.index),
             Self::Mixture(Mixture::Blended { lo, .. }) => lo,
             Self::Contracted(c) => c.expiry,
         };
-        if expiry.surface.spec().is_inverse() {
+        if expiry.surface.spec.is_inverse() {
             1.
         } else {
             prepaid.unwrap_or_else(|| self.forward())

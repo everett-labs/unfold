@@ -41,7 +41,7 @@ impl FittedSurface {
         solver_tol: f64,
     ) -> Self {
         let SplineSolution { slices } = spline;
-        debug_assert_eq!(slices.len(), carry.maturities().len());
+        debug_assert_eq!(slices.len(), carry.times.len());
         debug_assert_eq!(slices.len(), quote_selection.len());
         Self {
             carry,
@@ -78,15 +78,7 @@ impl<'a> SurfaceRef<'a> {
     }
 
     pub(crate) fn maturities(self) -> &'a [f64] {
-        self.carry.maturities()
-    }
-
-    pub(crate) fn carry(self) -> &'a Carry {
-        self.carry
-    }
-
-    pub(crate) fn spec(self) -> ContractSpec {
-        self.spec
+        &self.carry.times
     }
 
     pub(crate) fn quote_selection(self) -> QuoteSelection {
@@ -98,10 +90,6 @@ impl<'a> SurfaceRef<'a> {
             ResolvedQuoteSelection::All => QuoteSelection::All,
             ResolvedQuoteSelection::OtmOnly => QuoteSelection::OtmOnly,
         }
-    }
-
-    pub(crate) fn resolved_quote_selection(self) -> &'a [ResolvedQuoteSelection] {
-        self.quote_selection
     }
 
     pub(crate) fn matching_expiry_index(self, expiry: &PreparedExpiry<'_>) -> Option<usize> {
@@ -138,13 +126,5 @@ impl<'a> SurfaceRef<'a> {
 
     pub(crate) fn reference_iv(self, j: usize) -> f64 {
         self.slices[j].width / self.maturities()[j].sqrt()
-    }
-
-    pub(crate) fn slices(self) -> &'a [ExpirySpline] {
-        self.slices
-    }
-
-    pub(crate) fn solver_tol(self) -> f64 {
-        self.solver_tol
     }
 }

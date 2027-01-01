@@ -327,9 +327,9 @@ fn slightly_inverted_anchor() -> crate::Result<Surface> {
                     })
                     .into(),
             },
-            fit.view().carry().clone(),
+            fit.view().carry.clone(),
             fit.spec(),
-            fit.view().resolved_quote_selection().to_vec(),
+            fit.view().quote_selection.to_vec(),
             1e-10,
         ),
         fit.view().pricing.min_tree_steps,

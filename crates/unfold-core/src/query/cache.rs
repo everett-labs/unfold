@@ -71,7 +71,7 @@ impl QueryCache {
         Self {
             cumulative: vec![OnceLock::new(); n],
             tail_deltas: vec![OnceLock::new(); n],
-            anchor_clocks: vec![OnceLock::new(); data.carry().calendar.groups().len()],
+            anchor_clocks: vec![OnceLock::new(); data.carry.calendar.groups().len()],
             tree_clocks: TreeClocks::new(data),
         }
     }

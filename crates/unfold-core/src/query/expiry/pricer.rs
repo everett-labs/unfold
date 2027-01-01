@@ -99,7 +99,7 @@ impl<'a> PricerView<'a> {
 
     pub(crate) fn early_exercise_premium(&self, kind: OptionKind, strike: f64) -> Result<f64> {
         let input = self.price_input(strike)?;
-        if !self.expiry.surface.spec().is_american() {
+        if !self.expiry.surface.spec.is_american() {
             if let PriceInput::ContractStrike(k) = input {
                 self.inner.validate_contract_strike(k)?;
             }

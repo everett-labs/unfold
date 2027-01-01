@@ -482,7 +482,7 @@ fn line_search_checks_repriced_gain_and_full_step_convergence() -> crate::Result
                 (candidate, SolverStatus::Solved, TerminalPrices::default()),
             )?;
             trial.accelerate(&step, &make, outer);
-            Ok(trial.candidate.surface.carry().forwards()[0])
+            Ok(trial.candidate.surface.carry().f[0])
         };
 
     // The minimum at 1.5 is feasible and improves the loss in every case.
@@ -679,9 +679,9 @@ fn futures_calendar_moves_both_legs_with_one_forward() -> crate::Result<()> {
     })?;
     let (_, shifted) = columns
         .iter()
-        .find(|(_, s)| s.carry().forwards()[0] > 100.)
+        .find(|(_, s)| s.carry().f[0] > 100.)
         .expect("shared forward perturbation");
-    let forwards = shifted.carry().forwards();
+    let forwards = &shifted.carry().f;
     assert_eq!(forwards[0], forwards[1]);
     for j in [0, 1] {
         assert!(

@@ -1449,7 +1449,7 @@ mod tests {
             ..CarryConfig::default()
         };
         let carry = ParitySolver::new(&cfg).estimate(&chain.prepare()?)?;
-        for (&f, source) in carry.forwards().iter().zip(carry.sources()) {
+        for (&f, source) in carry.f.iter().zip(&carry.sources) {
             assert!(abs_diff_eq!(f, 100.0, epsilon = 1e-6), "{carry:?}");
             assert!(matches!(source, CarrySource::JointFit { .. }));
         }
@@ -1474,8 +1474,8 @@ mod tests {
         assert!(matches!(result, Err(e) if e.kind() == ErrorKind::InsufficientQuotes));
         chain.spot_ref = Some(101.0);
         let carry = ParitySolver::new(&cfg).estimate(&chain.prepare()?)?;
-        assert_eq!(carry.sources(), &[CarrySource::SpotReference]);
-        assert_eq!(carry.forwards(), &[101.0]);
+        assert_eq!(carry.sources, [CarrySource::SpotReference]);
+        assert_eq!(carry.f, [101.0]);
         Ok(())
     }
 

@@ -73,13 +73,13 @@ pub(super) fn american_seed_with_plateaus(
             .filter(|(_, counts)| indices.iter().all(|&j| chain.pairs[j].len() == counts[j]))
         {
             for &j in indices {
-                slots[j] = Some((prior.f[j], prior.d[j], prior.a[j], prior.sources()[j]));
+                slots[j] = Some((prior.f[j], prior.d[j], prior.a[j], prior.sources[j]));
             }
             continue;
         }
         let seed = ParitySolver::new(cfg).estimate(&chain.delivery_block(group))?;
         for (i, &j) in indices.iter().enumerate() {
-            slots[j] = Some((seed.f[i], seed.d[i], seed.a[i], seed.sources()[i]));
+            slots[j] = Some((seed.f[i], seed.d[i], seed.a[i], seed.sources[i]));
         }
     }
     let mut forwards = Vec::with_capacity(slots.len());
@@ -238,9 +238,9 @@ mod tests {
         let listed = |carry: &Carry, j: usize| {
             interpolate_with(
                 carry,
-                carry.maturities()[j],
+                carry.times[j],
                 CarryQuery {
-                    delivery: carry.deliveries()[j].as_deref(),
+                    delivery: carry.deliveries[j].as_deref(),
                     ..Default::default()
                 },
             )
@@ -251,7 +251,7 @@ mod tests {
                 let reference = ParitySolver::new(&cfg).estimate(&input.prepare()?)?;
                 for (i, j) in indices.into_iter().enumerate() {
                     assert_eq!(listed(seed, j)?, listed(&reference, i)?);
-                    assert_eq!(seed.sources()[j], reference.sources()[i]);
+                    assert_eq!(seed.sources[j], reference.sources[i]);
                 }
             }
             Ok(())
@@ -266,7 +266,7 @@ mod tests {
         let screened = OptionChain::new(spec, 0.01, books.to_vec());
         let next = american_seed(&screened.prepare()?, &cfg, false, Some((&prior, &counts)))?;
         check(&next, &books)?;
-        assert!(prior.forwards()[0] - next.forwards()[0] > 0.01);
+        assert!(prior.f[0] - next.f[0] > 0.01);
         for j in [1, 3] {
             assert_eq!(listed(&next, j)?, listed(&prior, j)?);
         }

@@ -281,7 +281,7 @@ mod tests {
             assert_eq!(block.calendar.groups().len(), 1);
             assert_eq!(block.calendar.group_of(0).expiries(), &[0, 1]);
             let [pair]: [_; 1] = block.calendar.pairs().try_into().unwrap();
-            assert_eq!((pair.earlier(), pair.later()), (0, 1));
+            assert_eq!((pair.earlier, pair.later), (0, 1));
             for (j, index) in indices.into_iter().enumerate() {
                 let book = &input.expiries[index];
                 let e = &block.expiries[j];

@@ -94,7 +94,7 @@ const BOUNDS: [(f64, f64); 3] = [(0.9, 1.); 3];
 fn make(solution: SplineSolution, carry: Carry) -> Candidate {
     let steps = CONFIG.american.min_tree_steps;
     let tol = CONFIG.spline.solver_tol;
-    let selection = vec![ResolvedQuoteSelection::All; carry.maturities().len()];
+    let selection = vec![ResolvedQuoteSelection::All; carry.times.len()];
     Candidate::new(solution, carry, SPEC, selection, steps, tol)
 }
 
@@ -676,8 +676,8 @@ fn adjacent_pairs_price_each_candidate_like_an_independent_audit_and_scorer() ->
         for &pair in surface.carry().calendar.pairs() {
             for strike in STRIKES {
                 for kind in [Call, Put] {
-                    let prices = pricers[pair.earlier()].compare(
-                        &pricers[pair.later()],
+                    let prices = pricers[pair.earlier].compare(
+                        &pricers[pair.later],
                         kind,
                         strike,
                         check.tolerance,

@@ -176,8 +176,8 @@ pub(super) fn multiplier(
     discount: Option<f64>,
     prepaid: Option<f64>,
 ) -> Result<f64> {
-    let spec = surface.spec();
-    let spot = surface.carry().spot();
+    let spec = surface.spec;
+    let spot = surface.carry.spot;
     let m = match basis {
         DeltaBasis::Forward => Some(1.),
         DeltaBasis::DiscountedForward if spec.is_inverse() => None,

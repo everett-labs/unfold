@@ -372,7 +372,7 @@ impl<'a> Step<'a> {
     }
 
     fn carry_evidence(&self, j: usize) -> (usize, Option<f64>) {
-        match self.current.carry().sources()[j] {
+        match self.current.carry().sources[j] {
             JointFit {
                 parity_pairs,
                 public_forward_weight,
@@ -415,7 +415,7 @@ impl<'a> Step<'a> {
         let anchored = if pairs == 0 {
             !has_reference
         } else {
-            matches!(at.sources()[j], SpotReference)
+            matches!(at.sources[j], SpotReference)
                 || (regime.anchor == Some(SpotAnchor::Fixed) && chain.pairs[j].len() <= 3)
         };
         let active = match mode {
@@ -1365,7 +1365,7 @@ impl<'a> Step<'a> {
             return Ok(None);
         }
         for &pair in self.probe.carry.calendar.pairs() {
-            let (i, j) = (pair.earlier(), pair.later());
+            let (i, j) = (pair.earlier, pair.later);
             if !violations(&curves[i], &curves[j], GAP).is_empty() {
                 return Ok(None);
             }
@@ -1452,7 +1452,7 @@ impl<'a> Step<'a> {
         let chain = self.probe.chain;
         let at = self.current.carry();
         let pub_prec = if self.spot.is_none() {
-            match at.sources()[j] {
+            match at.sources[j] {
                 JointFit {
                     public_forward_weight: Some(w),
                     ..
@@ -2005,8 +2005,7 @@ impl<'a> Step<'a> {
             let group = at.calendar.group_of(j).expiries();
             let earlier = &group[..group.partition_point(|&i| i < j)];
             let transfer_wide = self.long_spot_anchor() == Some(SpotAnchor::Unanchored)
-                && self.current.data.as_ref().resolved_quote_selection()[j]
-                    == ResolvedQuoteSelection::All;
+                && self.current.data.quote_selection[j] == ResolvedQuoteSelection::All;
             let mut out = Vec::with_capacity(rows.len());
             let mut priced = Vec::with_capacity(rows.len());
             for q in rows {

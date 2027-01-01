@@ -170,7 +170,7 @@ pub(super) fn assess(
     cfg: &FitConfig,
     anchor: Option<Anchor<'_>>,
 ) -> CalibrationConfidence {
-    let carry = surface.carry();
+    let carry = surface.carry;
     let mut level = ConfidenceLevel::Informational;
     let mut reasons = Vec::new();
 
@@ -484,7 +484,7 @@ impl CounterfactualContext<'_> {
             measure_sensitivity(self.surface, check_surface.view(), self.chain.min_tick());
         let has_div = check_surface
             .view()
-            .carry()
+            .carry
             .dividends()
             .is_some_and(|divs| !divs.is_empty());
         if check_sensitivity.unstable_dividends || !has_div {
@@ -521,12 +521,11 @@ fn measure_sensitivity(
     alt: QuerySurface<'_>,
     min_tick: f64,
 ) -> CounterfactualSensitivity {
-    let base_carry = base.carry();
-    let alt_carry = alt.carry();
-    let forward_ticks =
-        saturating_non_neg(max_abs_diff(base_carry.forwards(), alt_carry.forwards()) / min_tick);
+    let base_carry = base.carry;
+    let alt_carry = alt.carry;
+    let forward_ticks = saturating_non_neg(max_abs_diff(&base_carry.f, &alt_carry.f) / min_tick);
     let spot_ticks = saturating_non_neg(
-        (base_carry.spot().unwrap_or(0.0) - alt_carry.spot().unwrap_or(0.0)).abs() / min_tick,
+        (base_carry.spot.unwrap_or(0.0) - alt_carry.spot.unwrap_or(0.0)).abs() / min_tick,
     );
     let discount_bp = saturating_non_neg(
         max_abs_diff(
@@ -613,12 +612,12 @@ fn smooth_candidate(chain: &PreparedChain<'_>, surface: QuerySurface<'_>) -> boo
     if !chain.spec.is_american() || chain.spec.is_futures() {
         return false;
     }
-    let carry = surface.carry();
+    let carry = surface.carry;
     let expiry_count = chain.expiries.len();
     if expiry_count < 4 || carry.dividends().is_none_or(<[_]>::is_empty) {
         return false;
     }
-    let Some(spot) = carry.spot().filter(|&val| val.is_finite() && val > 0.0) else {
+    let Some(spot) = carry.spot.filter(|&val| val.is_finite() && val > 0.0) else {
         return false;
     };
     let (Some(pv_steps), Some(discounts)) = (carry.dividend_pv_steps(), carry.discount_factors())
@@ -632,8 +631,8 @@ fn smooth_candidate(chain: &PreparedChain<'_>, surface: QuerySurface<'_>) -> boo
         return false;
     }
 
-    let forwards = carry.forwards();
-    let maturities = carry.maturities();
+    let forwards = &carry.f;
+    let maturities = &carry.times;
     if AmericanSolver::supported_term(chain, carry) {
         let mut slopes: Vec<f64> = (1..expiry_count)
             .filter_map(|idx| {
@@ -758,8 +757,8 @@ fn assess_carry_identification(
     let mut weak_forwards = Vec::new();
     let mut weak_discounts = Vec::new();
 
-    for (expiry_index, &source) in carry.sources().iter().enumerate() {
-        let forward = carry.forwards()[expiry_index];
+    for (expiry_index, &source) in carry.sources.iter().enumerate() {
+        let forward = carry.f[expiry_index];
         let mut info = 0.0_f64;
         let mut leverage = 0.0_f64;
 
@@ -880,11 +879,11 @@ fn assess_dividend_disagreement(
     if !has_declared_amount {
         return (Vec::new(), None, false);
     }
-    let carry = surface.carry();
+    let carry = surface.carry;
     let (Some(pv_steps), Some(discounts), Some(spot)) = (
         carry.dividend_pv_steps(),
         carry.discount_factors(),
-        carry.spot(),
+        carry.spot,
     ) else {
         return (Vec::new(), None, false);
     };
@@ -919,8 +918,8 @@ fn assess_dividend_disagreement(
         // Use the same evidence for tick and spread. Keep both legs of live pairs and
         // exclude unpaired deep ITM quotes that receive zero reliability in the fit.
         let rows = &chain.rows[expiry.rows.clone()];
-        let forward = carry.forwards()[expiry_index];
-        let selection = surface.resolved_quote_selection()[expiry_index];
+        let forward = carry.f[expiry_index];
+        let selection = surface.quote_selection[expiry_index];
         let eligible = rows.iter().filter(|row| {
             let x = row.strike / forward;
             let unpaired_deep_itm = !chain.spec.is_futures_style_margin()
@@ -989,7 +988,7 @@ fn find_actionable_suspects(
     let mut suspects = Vec::new();
     for expiry_index in 0..chain.expiries.len() {
         let live = live_pairs(chain, expiry_index);
-        let forward = carry.forwards()[expiry_index];
+        let forward = carry.f[expiry_index];
         if let Some(candidate) = rank_expiry(chain, expiry_index, cfg, &live, forward) {
             suspects.push(candidate);
         }
@@ -1238,7 +1237,7 @@ fn find_thin_suspect(chain: &PreparedChain<'_>, carry: &Carry) -> Option<Suspect
                 peers: 0,
                 parity: 0.0,
             };
-            if is_actionable(chain, candidate, carry.forwards()[expiry_index]) {
+            if is_actionable(chain, candidate, carry.f[expiry_index]) {
                 return Some(candidate);
             }
         }

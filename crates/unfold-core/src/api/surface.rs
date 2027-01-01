@@ -250,7 +250,7 @@ impl Surface {
     }
 
     pub(crate) fn with_carry(mut self, carry: Carry) -> Self {
-        assert_eq!(self.maturities(), carry.maturities());
+        assert_eq!(self.maturities(), &carry.times);
         self.carry = CarryCurve { data: carry };
         self
     }

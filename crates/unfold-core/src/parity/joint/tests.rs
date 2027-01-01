@@ -46,7 +46,7 @@ fn american_discount_is_continuous_when_a_pair_loses_support() -> crate::Result<
     let outside = fit_curve(boundary + 1e-7)?;
     for (curve, count) in [(&inside, 5), (&outside, 4)] {
         for (j, expected) in [5, count].into_iter().enumerate() {
-            let crate::CarrySource::JointFit { parity_pairs, .. } = curve.sources()[j] else {
+            let crate::CarrySource::JointFit { parity_pairs, .. } = curve.sources[j] else {
                 panic!("expected a parity fit");
             };
             assert_eq!(parity_pairs, expected);
