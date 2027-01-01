@@ -23,7 +23,7 @@ use crate::contract::QuoteSelection;
 use crate::contract::UnderlyingKind;
 
 /// Dense numerical inputs shared by all calibration passes. Labels never index rows.
-#[derive(Clone)]
+#[derive(Debug, Clone)]
 pub(crate) struct PreparedChain<'a> {
     pub(crate) calendar: DeliveryCalendar,
     pub(crate) expiries: Vec<PreparedExpiry<'a>>,
@@ -39,34 +39,38 @@ impl PreparedChain<'_> {
     /// Maximum number of distinct expiries accepted in a single option chain.
     pub(crate) const MAX_EXPIRIES: usize = 256;
 
-    /// Compact a delivery's row indices without losing original error indices.
-    pub(crate) fn delivery_block(&self, group: &DeliveryGroup) -> Self {
-        let mut rows = vec![];
-        let mut pairs = vec![];
-        let mut expiries = vec![];
-        for &j in group.expiries() {
-            let e = &self.expiries[j];
+    /// Extract a standalone subchain for one delivery group, preserving input indices.
+    pub(crate) fn delivery_block(&self, group: DeliveryGroupId) -> Self {
+        let members = self.calendar.group(group).expiries();
+        let row_count = members.iter().map(|&j| self.expiries[j].rows.len()).sum();
+        let mut rows = Vec::with_capacity(row_count);
+        let mut pairs = Vec::with_capacity(members.len());
+        let mut expiries = Vec::with_capacity(members.len());
+
+        for &j in members {
+            let expiry = &self.expiries[j];
             let start = rows.len();
-            let index = |i| start + (i - e.rows.start);
-            rows.extend(self.rows[e.rows.clone()].iter().map(|r| Row {
-                opposite: r.opposite.map(index),
-                ..*r
-            }));
-            pairs.push(
-                self.pairs[j]
-                    .iter()
-                    .map(|p| StrikePair {
-                        strike: p.strike,
-                        call: index(p.call),
-                        put: index(p.put),
-                    })
-                    .collect(),
-            );
+            let remap = |i| start + (i - expiry.rows.start);
+
+            let slice = &self.rows[expiry.rows.start..expiry.rows.end];
+            let remapped_rows = slice.iter().map(|&row| Row {
+                opposite: row.opposite.map(remap),
+                ..row
+            });
+            rows.extend(remapped_rows);
+
+            let remapped_pairs = self.pairs[j].iter().map(|&pair| StrikePair {
+                strike: pair.strike,
+                call: remap(pair.call),
+                put: remap(pair.put),
+            });
+            pairs.push(remapped_pairs.collect());
             expiries.push(PreparedExpiry {
                 rows: start..rows.len(),
-                ..*e
+                ..*expiry
             });
         }
+
         Self {
             calendar: DeliveryCalendar::new(self.spec, &expiries),
             expiries,
@@ -80,7 +84,9 @@ impl PreparedChain<'_> {
 
     /// Contiguous row ranges in maturity order, before any stage filters quotes.
     pub(crate) fn expiry_rows(&self) -> impl Iterator<Item = Range<usize>> + '_ {
-        self.expiries.iter().map(|expiry| expiry.rows.clone())
+        self.expiries
+            .iter()
+            .map(|expiry| expiry.rows.start..expiry.rows.end)
     }
 
     pub(crate) fn has_parity_pair(&self, row: &Row) -> bool {
@@ -95,7 +101,7 @@ impl PreparedChain<'_> {
         })
     }
 
-    // Keep both legs of executable carry pairs even for an OTM-only fit.
+    /// Keep both legs of executable carry pairs even for an OTM-only fit.
     pub(crate) fn is_selected(&self, row: &Row, forward: f64, selection: QuoteSelection) -> bool {
         (row.bid.is_some() || row.ask.is_some())
             && (selection != QuoteSelection::OtmOnly
@@ -105,14 +111,16 @@ impl PreparedChain<'_> {
 
     pub(crate) fn selected_rows(&self, forwards: &[f64], selection: QuoteSelection) -> Vec<bool> {
         debug_assert_eq!(forwards.len(), self.expiries.len());
-        self.expiry_rows()
-            .enumerate()
-            .flat_map(|(j, rows)| {
-                self.rows[rows]
-                    .iter()
-                    .map(move |r| self.is_selected(r, forwards[j], selection))
-            })
-            .collect()
+
+        let mut selected = Vec::with_capacity(self.rows.len());
+        for (expiry, &forward) in self.expiries.iter().zip(forwards) {
+            let slice = &self.rows[expiry.rows.start..expiry.rows.end];
+            let flags = slice
+                .iter()
+                .map(|row| self.is_selected(row, forward, selection));
+            selected.extend(flags);
+        }
+        selected
     }
 
     pub(crate) fn min_tick(&self) -> f64 {
@@ -127,7 +135,8 @@ impl PreparedChain<'_> {
     }
 }
 
-#[derive(Clone)]
+/// Expiry metadata and its contiguous range of quote rows.
+#[derive(Debug, Clone)]
 pub(crate) struct PreparedExpiry<'a> {
     pub(crate) maturity: f64,
     pub(crate) label: Option<&'a str>,
@@ -139,7 +148,7 @@ pub(crate) struct PreparedExpiry<'a> {
 }
 
 impl PreparedExpiry<'_> {
-    // Duplicate detection and snapshot matching must use the same tolerance.
+    /// Duplicate detection and snapshot matching must use the same tolerance.
     pub(crate) fn same_maturity(a: f64, b: f64) -> bool {
         (a - b).abs() <= 1e-12
     }
@@ -149,7 +158,8 @@ impl PreparedExpiry<'_> {
     }
 }
 
-#[derive(Clone, Copy)]
+/// Listed option at one strike with its available bid and ask.
+#[derive(Debug, Clone, Copy)]
 pub(crate) struct Row {
     pub(crate) strike: f64,
     pub(crate) kind: OptionKind,
@@ -169,7 +179,8 @@ impl Row {
     }
 }
 
-#[derive(Clone, Copy)]
+/// Two-sided quote in the original premium units.
+#[derive(Debug, Clone, Copy)]
 pub(crate) struct RawSpread {
     pub(crate) bid: RawPrice,
     pub(crate) ask: RawPrice,
@@ -189,21 +200,19 @@ impl RawSpread {
     }
 }
 
-#[derive(Clone, Copy)]
+/// Option premium in the original quote units.
+#[derive(Debug, Clone, Copy)]
 pub(crate) struct RawPrice(pub(crate) f64);
 
-/// Indices into the unfiltered row and exercise-premium arrays.
-#[derive(Clone, Copy)]
+/// Matched call and put indices into the chain row array.
+#[derive(Debug, Clone, Copy)]
 pub(crate) struct StrikePair {
     pub(crate) strike: f64,
     pub(crate) call: usize,
     pub(crate) put: usize,
 }
 
-/// Validated, maturity-sorted external risk-free zero-rate curve.
-///
-/// Interpolates log-linearly in discount factors between adjacent nodes and
-/// extrapolates flat zero rates before the first node and after the last node.
+/// External zero-rate curve with validated nodes in maturity order.
 #[derive(Debug, Clone)]
 pub(crate) struct PreparedRateCurve {
     nodes: Vec<RateNode>,
@@ -214,6 +223,7 @@ impl PreparedRateCurve {
         debug_assert!(!nodes.is_empty());
         debug_assert!(nodes.iter().all(|node| node.maturity.is_finite()));
         debug_assert!(nodes.windows(2).all(|w| w[0].maturity < w[1].maturity));
+
         Self { nodes }
     }
 
@@ -235,6 +245,7 @@ impl PreparedRateCurve {
         self.log_discount(maturity).exp()
     }
 
+    /// Interpolate log discounts between nodes and hold zero rates flat beyond the endpoints.
     fn lookup(&self, maturity: f64) -> RateLookup {
         let i = self.nodes.partition_point(|n| n.maturity < maturity);
         if i == 0 {
@@ -257,6 +268,7 @@ impl PreparedRateCurve {
     }
 }
 
+/// Zero rate and log discount factor at one curve maturity.
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct RateNode {
     pub(crate) maturity: f64,
@@ -273,7 +285,7 @@ pub(crate) struct PreparedDividend {
 }
 
 /// Expiry metadata needed to group deliveries in maturity order.
-#[derive(Clone, Copy)]
+#[derive(Debug, Clone, Copy)]
 pub(crate) struct CalendarEntry<'a> {
     pub(crate) input_index: usize,
     pub(crate) maturity: f64,
@@ -281,7 +293,7 @@ pub(crate) struct CalendarEntry<'a> {
     pub(crate) delivery: Option<&'a str>,
 }
 
-/// Partition a validated, maturity-sorted chain for carry, spline and audit.
+/// Delivery groups and calendar pairs for a chain in maturity order.
 #[derive(Debug, Clone)]
 pub(crate) struct DeliveryCalendar {
     groups: Vec<DeliveryGroup>,
@@ -292,69 +304,33 @@ pub(crate) struct DeliveryCalendar {
 
 impl DeliveryCalendar {
     pub(crate) fn new(spec: ContractSpec, expiries: &[PreparedExpiry<'_>]) -> Self {
-        Self::from_entries(
-            spec,
-            expiries.iter().map(|e| CalendarEntry {
-                input_index: e.input_index,
-                maturity: e.maturity,
-                label: e.label,
-                delivery: e.delivery,
-            }),
-        )
+        let entries = expiries.iter().map(|expiry| CalendarEntry {
+            input_index: expiry.input_index,
+            maturity: expiry.maturity,
+            label: expiry.label,
+            delivery: expiry.delivery,
+        });
+        Self::from_entries(spec, entries)
     }
 
     pub(crate) fn from_entries<'a>(
         spec: ContractSpec,
         entries: impl ExactSizeIterator<Item = CalendarEntry<'a>>,
     ) -> Self {
-        let mut groups = Vec::new();
-        let mut expiry_group = Vec::with_capacity(entries.len());
-        let mut spot = None;
-        let mut named = BTreeMap::new();
-        for (j, entry) in entries.enumerate() {
-            let mut create_group = |key| {
-                let id = DeliveryGroupId(groups.len());
-                groups.push(DeliveryGroup {
-                    id,
-                    key,
-                    expiries: Vec::new(),
-                });
-                id
-            };
-            let id = match (spec.underlying(), entry.delivery) {
-                (UnderlyingKind::Spot, _) => {
-                    *spot.get_or_insert_with(|| create_group(DeliveryKey::Spot))
-                }
-                (UnderlyingKind::Futures, Some(name)) => *named
-                    .entry(name)
-                    .or_insert_with(|| create_group(DeliveryKey::Named(name.to_owned()))),
-                (UnderlyingKind::Futures, None) => create_group(DeliveryKey::Unnamed {
-                    input_index: entry.input_index,
-                    label: entry.label.map(str::to_owned),
-                    maturity: entry.maturity,
-                }),
-            };
-            groups[id.index()].expiries.push(j);
-            expiry_group.push(id);
-        }
-        debug_assert!(!expiry_group.is_empty());
-        let mut pairs: Vec<_> = groups
-            .iter()
-            .flat_map(DeliveryGroup::calendar_pairs)
-            .collect();
-        pairs.sort_unstable();
-        // A comparison spanning another delivery does not cover either adjacent transition.
-        let adjacent = pairs
-            .iter()
-            .filter(|pair| pair.later == pair.earlier + 1)
-            .count();
-        let skipped_pairs = expiry_group.len().saturating_sub(1 + adjacent);
-        Self {
-            groups,
-            expiry_group,
-            pairs,
-            skipped_pairs,
-        }
+        let calendar = match spec.underlying() {
+            UnderlyingKind::Spot => Self::spot(entries.len()),
+            UnderlyingKind::Futures => Self::futures(entries),
+        };
+
+        let group_sizes = calendar.groups.iter().map(|group| group.expiries.len());
+        debug_assert!(!calendar.expiry_group.is_empty());
+        debug_assert_eq!(group_sizes.sum::<usize>(), calendar.expiry_group.len());
+
+        calendar
+    }
+
+    pub(crate) fn n_expiries(&self) -> usize {
+        self.expiry_group.len()
     }
 
     pub(crate) fn groups(&self) -> &[DeliveryGroup] {
@@ -365,8 +341,8 @@ impl DeliveryCalendar {
         &self.groups[id.index()]
     }
 
-    pub(crate) fn group_of(&self, expiry: usize) -> &DeliveryGroup {
-        self.group(self.expiry_group[expiry])
+    pub(crate) fn group_of(&self, j: usize) -> &DeliveryGroup {
+        self.group(self.expiry_group[j])
     }
 
     pub(crate) fn pairs(&self) -> &[DeliveryPair] {
@@ -387,9 +363,78 @@ impl DeliveryCalendar {
             .find(|group| group.key().matches_anchor(spec, expiry))
             .map(DeliveryGroup::id)
     }
+
+    fn spot(n: usize) -> Self {
+        let id = DeliveryGroupId(0);
+        let group = DeliveryGroup {
+            id,
+            key: DeliveryKey::Spot,
+            expiries: (0..n).collect(),
+        };
+        let pairs = group.calendar_pairs().collect();
+
+        Self {
+            groups: if n == 0 { Vec::new() } else { vec![group] },
+            expiry_group: vec![id; n],
+            pairs,
+            skipped_pairs: 0,
+        }
+    }
+
+    fn futures<'a>(entries: impl ExactSizeIterator<Item = CalendarEntry<'a>>) -> Self {
+        let mut groups: Vec<DeliveryGroup> = Vec::new();
+        let mut expiry_group = Vec::with_capacity(entries.len());
+        let mut named: BTreeMap<&str, DeliveryGroupId> = BTreeMap::new();
+
+        for (j, entry) in entries.enumerate() {
+            let id = DeliveryGroupId(groups.len());
+            let key = match entry.delivery {
+                Some(name) => {
+                    if let Some(&existing) = named.get(name) {
+                        groups[existing.index()].expiries.push(j);
+                        expiry_group.push(existing);
+                        continue;
+                    }
+                    named.insert(name, id);
+                    DeliveryKey::Named(name.to_owned())
+                }
+                None => DeliveryKey::Unnamed {
+                    input_index: entry.input_index,
+                    label: entry.label.map(str::to_owned),
+                    maturity: entry.maturity,
+                },
+            };
+            groups.push(DeliveryGroup {
+                id,
+                key,
+                expiries: vec![j],
+            });
+            expiry_group.push(id);
+        }
+
+        let mut pairs: Vec<_> = groups
+            .iter()
+            .flat_map(DeliveryGroup::calendar_pairs)
+            .collect();
+        pairs.sort_unstable();
+
+        // A comparison spanning another delivery does not cover either adjacent transition.
+        let adjacent = pairs
+            .iter()
+            .filter(|pair| pair.later == pair.earlier + 1)
+            .count();
+        let skipped_pairs = expiry_group.len().saturating_sub(1 + adjacent);
+
+        Self {
+            groups,
+            expiry_group,
+            pairs,
+            skipped_pairs,
+        }
+    }
 }
 
-/// Members are always nonempty and ordered by increasing maturity.
+/// Nonempty set of expiries for one delivery in increasing maturity order.
 #[derive(Debug, Clone)]
 pub(crate) struct DeliveryGroup {
     id: DeliveryGroupId,
@@ -404,6 +449,13 @@ impl DeliveryGroup {
 
     pub(crate) fn expiries(&self) -> &[usize] {
         &self.expiries
+    }
+
+    pub(crate) fn shares_futures_tree(&self, spec: ContractSpec) -> bool {
+        spec.is_american()
+            && spec.is_futures()
+            && !spec.is_futures_style_margin()
+            && self.expiries.len() > 1
     }
 
     /// Spot shares one chain-wide group, so it cannot isolate a delivery failure.
@@ -429,6 +481,7 @@ impl DeliveryGroup {
 
     pub(crate) fn slice<'a, T>(&'a self, all: &'a [T]) -> DeliverySlice<'a, T> {
         debug_assert!(self.last_expiry() < all.len());
+
         DeliverySlice { group: self, all }
     }
 
@@ -459,6 +512,7 @@ impl DeliveryGroup {
 }
 
 /// A nonempty view of expiry data in one delivery, retaining chain indices.
+#[derive(Debug)]
 pub(crate) struct DeliverySlice<'a, T> {
     pub(crate) group: &'a DeliveryGroup,
     all: &'a [T],
@@ -480,7 +534,7 @@ impl<'a, T> DeliverySlice<'a, T> {
 
     pub(crate) fn iter(&self) -> impl Iterator<Item = (usize, &'a T)> + 'a + use<'a, T> {
         let all = self.all;
-        self.group.expiries.iter().map(move |&i| (i, &all[i]))
+        self.group.expiries.iter().map(move |&j| (j, &all[j]))
     }
 }
 
@@ -491,6 +545,7 @@ pub(crate) struct DeliveryPair {
     pub(crate) later: usize,
 }
 
+/// Index of a delivery group within its calendar.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub(crate) struct DeliveryGroupId(usize);
 
@@ -500,6 +555,7 @@ impl DeliveryGroupId {
     }
 }
 
+/// Contract identity for spot, named futures and independent futures.
 #[derive(Debug, Clone)]
 pub(super) enum DeliveryKey {
     Spot,
@@ -538,7 +594,8 @@ impl DeliveryKey {
     }
 }
 
-// Preserve flat rates directly, in particular at zero maturity.
+/// Flat zero rate or interpolated log discount, preserving rates at zero maturity.
+#[derive(Debug)]
 enum RateLookup {
     Flat(f64),
     LogDiscount(f64),

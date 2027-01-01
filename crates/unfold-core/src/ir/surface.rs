@@ -21,7 +21,8 @@ use crate::ir::chain::PreparedExpiry;
 use crate::ir::spline::CallSpline;
 use crate::ir::spline::ExpirySpline;
 
-#[derive(Clone, Debug)]
+/// Fitted carry, quote selections and call splines in maturity order.
+#[derive(Debug, Clone)]
 pub(crate) struct FittedSurface {
     pub(crate) carry: Carry,
     pub(crate) quote_selection: Vec<ResolvedQuoteSelection>,
@@ -39,6 +40,7 @@ impl FittedSurface {
         debug_assert!(!slices.is_empty());
         debug_assert_eq!(slices.len(), carry.times.len());
         debug_assert_eq!(slices.len(), quote_selection.len());
+
         Self {
             carry,
             quote_selection,
@@ -57,7 +59,8 @@ impl FittedSurface {
     }
 }
 
-#[derive(Clone, Copy, Debug)]
+/// Borrowed view of a fitted surface for lookup and evaluation.
+#[derive(Debug, Clone, Copy)]
 pub(crate) struct SurfaceRef<'a> {
     pub(crate) carry: &'a Carry,
     pub(crate) quote_selection: &'a [ResolvedQuoteSelection],
@@ -86,19 +89,16 @@ impl<'a> SurfaceRef<'a> {
     }
 
     pub(crate) fn matching_expiry_index(self, expiry: &PreparedExpiry<'_>) -> Option<usize> {
-        self.maturities()
-            .iter()
-            .enumerate()
-            .find_map(|(j, &maturity)| {
-                (expiry.matches_maturity(maturity)
-                    && self
-                        .carry
-                        .calendar
-                        .group_of(j)
-                        .key()
-                        .matches_contract(self.carry.spec, expiry))
-                .then_some(j)
-            })
+        for (j, &maturity) in self.maturities().iter().enumerate() {
+            if !expiry.matches_maturity(maturity) {
+                continue;
+            }
+            let key = self.carry.calendar.group_of(j).key();
+            if key.matches_contract(self.carry.spec, expiry) {
+                return Some(j);
+            }
+        }
+        None
     }
 
     pub(crate) fn curve(self, j: usize) -> &'a CallSpline {

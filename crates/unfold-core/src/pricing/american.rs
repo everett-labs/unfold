@@ -345,7 +345,7 @@ impl ExerciseFloor {
     fn new(carry: &Carry, j: usize) -> Self {
         if carry.spec.is_futures() {
             let group = carry.calendar.group_of(j);
-            if !carry.shares_futures_tree(group) {
+            if !group.shares_futures_tree(carry.spec) {
                 return Self::immediate(carry.f[j]);
             }
             return Self {
@@ -559,8 +559,8 @@ impl<'a> DeliverySchedule<'a> {
     fn new(carry: &Carry, group: &DeliveryGroup, times: &'a [f64]) -> Self {
         if carry.spec.is_futures() {
             Self::Futures(
-                carry
-                    .shares_futures_tree(group)
+                group
+                    .shares_futures_tree(carry.spec)
                     .then(|| futures_discount_schedule(carry, group, times)),
             )
         } else {

@@ -529,7 +529,7 @@ impl DeliverySolver<'_> {
         spent: usize,
     ) -> Result<(SolvedDelivery, Vec<SolvedDiscount>)> {
         let indices = group.expiries();
-        let local = self.chain.delivery_block(group);
+        let local = self.chain.delivery_block(group.id());
         let initial = delivery_carry(self.raw, &local, indices);
         let select: Vec<_> = indices.iter().map(|&j| self.selection[j]).collect();
         let limits: Vec<(f64, f64)> = indices.iter().map(|&j| self.bounds[j]).collect();
@@ -604,8 +604,7 @@ impl DeliverySolver<'_> {
                 {
                     continue;
                 }
-                let group = self.chain.calendar.group(delivery.group);
-                let local = self.listed.delivery_block(group);
+                let local = self.listed.delivery_block(delivery.group);
                 let check = check_american_calendar(
                     delivery.fit.surface.pricing(),
                     Some(&local),
@@ -613,6 +612,7 @@ impl DeliverySolver<'_> {
                     Some(&mut delivery.fit.cache),
                 )?;
                 if check.passed == Some(false) {
+                    let group = self.chain.calendar.group(delivery.group);
                     let (fixed_curve_shift, spent) = (delivery.fixed_curve_shift, delivery.spent);
                     let updated = self.refit_delivery(group, fixed_curve_shift, spent)?;
                     self.deliveries[idx] = updated;

@@ -256,7 +256,7 @@ fn tree_clock(
     group: &DeliveryGroup,
     shift: Option<(usize, f64)>,
 ) -> TreeClock {
-    if surface.carry.spec.is_futures() && !surface.carry.shares_futures_tree(group) {
+    if surface.carry.spec.is_futures() && !group.shares_futures_tree(surface.carry.spec) {
         return TreeClock::default();
     }
     let indices = group.expiries();

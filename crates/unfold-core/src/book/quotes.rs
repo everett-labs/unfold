@@ -276,7 +276,7 @@ mod tests {
         let groups = chain.calendar.groups();
         assert_eq!(groups.len(), 2);
         for (group, indices) in groups.iter().zip([[1, 2], [3, 0]]) {
-            let block = chain.delivery_block(group);
+            let block = chain.delivery_block(group.id());
             block.assert_consistent();
             assert_eq!(block.rows.len(), 6);
             assert_eq!(block.calendar.groups().len(), 1);

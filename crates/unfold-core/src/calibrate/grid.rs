@@ -131,7 +131,7 @@ impl DeliveryGrid {
             .map(|(index, _)| ticks[index])
             .fold(f64::INFINITY, f64::min);
         let max_intervals = cfg.max_intervals;
-        let shared_tree = carry.shares_futures_tree(group.group);
+        let shared_tree = group.group.shares_futures_tree(carry.spec);
         Ok(group
             .iter()
             .zip(members)
